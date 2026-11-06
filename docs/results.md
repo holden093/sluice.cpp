@@ -25,3 +25,79 @@ tests/verify_reference.sh models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf build-clean
 | Min layer cosine | 0.985978 | 0.986164 |
 | Min logit cosine | 0.996071 | 0.995361 |
 | Top token match, 17 steps | 1.0000 | 1.0000 |
+
+## Phase 1: Measure
+
+Added stage and pool timers to `--stats`, `--warm-tokens`, `--bench-fill-context`, the prompts in `tests/data/bench/`, a top-k sampler in `src/sampler.c`, and `tools/bench.py`. Commands: `python3 -I tools/bench.py stages|batch|context 3`. All runs: 8 threads, 3 alternated rounds, median (range). Load was 7-10 throughout, including the user's unrelated test runs, so ranges are wide. llama.cpp ran with `REF_NO_DUMP=1`, since its dump callback splits the graph.
+
+### Generation time per token
+
+Warm, context 1,024 filled, 8.2 GiB cache, 14.47 tok/s (14.07-16.15):
+
+| Stage | ms/token |
+|---|---|
+| DeltaNet | 22.8 |
+| Experts | 21.4 |
+| Attention | 8.0 |
+| I/O (99.0% hit rate) | 5.8 |
+| LM head | 5.4 |
+| Sampling, greedy | 0.4 |
+| Main-thread pool wait, overlaps the above | 13.1 |
+
+- **LM head:** about 8% of a token, or 5.4 ms, against 21.4 ms for routed experts. The dot-count estimate was about half of the experts' work, and it measures closer to a quarter. The optional LM head experiments in Phase 8 are not justified.
+- **Sampling:** top-k costs 0.26 ms per token against 38.25 ms for the full sort it replaced (`build/test_sampler`), which matters for every non-greedy token.
+- **Pool wait:** 13.1 ms per token in this run, medians of 26-79 ms in the realistic runs below, and up to 415 ms in contended runs. Generation is sensitive to other load: code cold ranged from 1.95 to 9.54 tok/s while the pytest runs were active.
+
+### Attention against context
+
+8.2 GiB cache, 60 tokens, warm, using `--bench-fill-context`:
+
+| KV cells | Gen tok/s | Attention ms/token | KV scan ms/token | Hit rate | Peak RSS GiB |
+|---|---|---|---|---|---|
+| 1,024 | 14.47 (14.07-16.15) | 8.0 | 3.1 | 99.0% | 10.11 |
+| 8,192 | 9.11 (8.98-10.29) | 39.5 | 33.3 | 96.8% | 10.28 |
+| 32,768 | 4.87 (4.73-4.91) | 140.7 | 135.4 | 96.9% | 10.75 |
+| 65,536 | 2.81 (2.81-2.88) | 280.2 | 274.6 | 96.8% | 11.37 |
+| 131,072 | 1.49 (1.37-1.59) | 579.6 | 572.8 | 97.4% | 12.62 |
+
+The scan grows linearly, about 4.3 ms per 1,000 cells per token. It dominates beyond about 8K cells.
+
+### Realistic prompts
+
+8.2 GiB cache, context 8,192, stopping at end of turn. Warm means `--warm-tokens 500`.
+
+| Prompt | Prompt tok/s | Gen tokens | Gen tok/s | Gen hit rate | Gen I/O ms/token |
+|---|---|---|---|---|---|
+| code, 32 tokens, cold | 11.47 (7.12-11.58) | 300 | 7.68 (1.95-9.54) | 95.1% | 31.1 |
+| code, warm | 18.74 (18.54-21.01) | 300 | 7.39 (2.22-10.93) | 96.6% | 17.6 |
+| prose, 30 tokens, cold | 10.40 (6.84-10.77) | 300 | 7.11 (6.68-11.42) | 96.8% | 21.8 |
+| prose, warm | 16.60 (15.87-16.83) | 300 | 9.24 (8.41-14.33) | 99.4% | 5.1 |
+| agent, 1,253 tokens, cold | 24.31 (23.40-26.64) | 39 | 8.89 (7.43-9.32) | 90.2% | 33.9 |
+| agent, warm | 26.53 (25.65-28.46) | 39 | 10.88 (8.01-10.89) | 90.3% | 28.8 |
+
+### Batch size
+
+150 prompt tokens, warm. The engine had a 100% hit rate. llama.cpp had a warm page cache.
+
+| Batch size | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|
+| llama.cpp tok/s | 11.47 (10.89-13.20) | 19.52 (17.40-20.58) | 18.89 (17.41-19.38) | 22.89 (22.46-23.67) | 27.44 (26.06-27.55) |
+| Engine tok/s | 17.85 (11.30-18.50) | 22.22 (18.14-25.38) | 23.04 (19.62-28.43) | 23.62 (20.20-30.68) | 26.81 (26.39-34.18) |
+
+The engine's baseline dips at sizes 2 and 4 do not reproduce: it now rises steadily, so they were noise, probably from one run each and cold-I/O subtraction. llama.cpp's 2-to-3 step is inside the overlapping ranges.
+
+### ATTN_SKIP
+
+It skipped only 0.13-0.24% of values, not "most of the cost" as its comment claimed. Speed with it off was within noise (context 1,024: 15.49 against 14.24 tok/s; context 32,768: 4.64 against 4.74). The reference test with it off gave the same four metrics as with it on, to the printed digits, and passed. Removed.
+
+### Small issues
+
+- Fixed: `ec_destroy` unmap, unused `load_ctx.dest`, `ec_acquire` allocation, `vec_softmax` scalar, slow top-8 selection, `model_decode` allocation, `rope_apply` per-head recomputation.
+- Not fixed, on purpose: `vec_sigmoid` stays scalar. A vectorized version gave a minimum layer cosine of 0.968365 against a floor of 0.986164 and failed the reference test. ggml uses libm's `expf` there. Thresholds were not changed.
+
+### Plan revisions from these numbers
+
+- **The 8 tok/s floor limits context to about 8K-10K cells today.** At 32K, generation is 4.87 tok/s. Phase 7's 32K-128K sweep can only pass if the KV scan gets much cheaper.
+- **Added to Phase 5: a KV scan kernel.** Sixteen query heads share two KV heads, and each scans the whole KV separately, converting F16 each time. Handling all queries of a KV head per block of cells should reduce memory traffic and conversion. This is an unmeasured hypothesis, and it must pass the reference test.
+- **Phase 5's pool item stays open.** Pool wait is significant, especially under other load.
+- **Phase 8's optional LM head experiments are dropped**, since the LM head is only about 8% of a token.

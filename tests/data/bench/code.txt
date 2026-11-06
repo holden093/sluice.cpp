@@ -1,0 +1,7 @@
+<|im_start|>user
+Write a complete C implementation of a red-black tree with insert, delete and search, with comments.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

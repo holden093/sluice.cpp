@@ -14,7 +14,7 @@ set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 
 add_library(enginecore STATIC
     src/util.c src/gguf.c src/tables.c src/quant.c src/tokenizer.c
-    src/pool.c src/expert_cache.c src/model.c)
+    src/pool.c src/expert_cache.c src/model.c src/sampler.c)
 target_include_directories(enginecore PUBLIC src)
 target_link_libraries(enginecore PUBLIC m pthread)
 
@@ -29,8 +29,15 @@ target_compile_options(test_expert_cache PRIVATE -UNDEBUG)
 target_link_libraries(test_expert_cache PRIVATE enginecore)
 add_test(NAME expert_cache COMMAND test_expert_cache)
 
+add_executable(test_sampler tests/test_sampler.c)
+target_compile_options(test_sampler PRIVATE -UNDEBUG)
+target_link_libraries(test_sampler PRIVATE enginecore)
+add_test(NAME sampler COMMAND test_sampler)
+
 # Pass -DENGINE_TEST_MODEL=path.gguf after running tools/build_reference.sh.
 if(ENGINE_TEST_MODEL)
     add_test(NAME reference
              COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+    add_test(NAME cli
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/test_cli.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
 endif()

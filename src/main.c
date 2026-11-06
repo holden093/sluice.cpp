@@ -1,16 +1,16 @@
 #define _GNU_SOURCE
 #include "gguf.h"
 #include "model.h"
+#include "sampler.h"
 #include "tokenizer.h"
 #include "util.h"
 
-#include <math.h>
 #include <string.h>
 #include <sys/resource.h>
 
 typedef struct {
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts;
-    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos;
+    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context;
     size_t cache_mib;
     float temp, top_p;
     uint64_t seed;
@@ -30,7 +30,12 @@ static void usage(void) {
         "  --top-p F           (default 0.95)\n"
         "  --seed N            (default 1)\n"
         "  --ignore-eos        keep generating past end of turn, for benchmarks\n"
-        "  --stats             print memory and timing to stderr\n"
+        "  --stats             print memory and per-stage timing to stderr\n"
+        "  --warm-tokens N     before timing, decode N tokens (the prompt, then greedy\n"
+        "                      output) and reset the state, keeping the expert cache warm\n"
+        "  --bench-fill-context N\n"
+        "                      timing only: after the prompt, fill the KV cache to N cells\n"
+        "                      with copies. Output is meaningless, so none is printed\n"
         "  --dump-tokens FILE  write prompt token ids, one per line, and exit\n"
         "  --tokens FILE       read prompt token ids, one per line, instead of text\n"
         "  --dump-logits FILE  write the logits of every decode step (raw F32)\n"
@@ -61,6 +66,8 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--seed")) a.seed = (uint64_t)atoll(VAL());
         else if (!strcmp(s, "--ignore-eos")) a.ignore_eos = 1;
         else if (!strcmp(s, "--stats")) a.stats = 1;
+        else if (!strcmp(s, "--warm-tokens")) a.warm_tokens = atoi(VAL());
+        else if (!strcmp(s, "--bench-fill-context")) a.fill_context = atoi(VAL());
         else if (!strcmp(s, "--dump-tokens")) a.dump_tokens = VAL();
         else if (!strcmp(s, "--dump-logits")) a.dump_logits = VAL();
         else if (!strcmp(s, "--dump-layers")) a.dump_layers = VAL();
@@ -69,6 +76,8 @@ static args parse_args(int argc, char **argv) {
 #undef VAL
     }
     if (!a.model || (!a.prompt && !a.prompt_file && !a.tokens_file)) usage();
+    if (a.fill_context && (a.dump_logits || a.dump_layers || a.dump_experts))
+        die("--bench-fill-context makes results meaningless, so it cannot be used with --dump-*");
     return a;
 }
 
@@ -103,57 +112,33 @@ static int *read_token_ids(const char *path, int *n) {
     return ids;
 }
 
-static uint64_t rng_state;
-static double rng_uniform(void) {
-    uint64_t x = rng_state;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    rng_state = x;
-    return (double)(x >> 11) * (1.0 / 9007199254740992.0);
+typedef struct {
+    model_timers t;
+    expert_stats e;
+    double sampling, wall;
+} snapshot;
+
+static snapshot take_snapshot(const model *m, double sampling) {
+    return (snapshot){model_get_timers(m), model_expert_stats(m), sampling, now_sec()};
 }
 
-typedef struct { float v; int id; } scored;
-static int cmp_scored(const void *a, const void *b) {
-    float x = ((const scored *)a)->v, y = ((const scored *)b)->v;
-    return (y > x) - (y < x);
+static void print_stage_line(const char *name, double prompt, double gen, double prompt_total, double gen_total, int n_gen) {
+    fprintf(stderr, "  %-14s %9.3f %5.1f%% %9.3f %5.1f%% %9.2f\n", name, prompt, prompt_total > 0 ? 100 * prompt / prompt_total : 0,
+            gen, gen_total > 0 ? 100 * gen / gen_total : 0, n_gen ? 1000 * gen / n_gen : 0);
 }
 
-static int sample(const float *logits, int n, const args *a, scored *buf) {
-    if (a->temp <= 0) {
-        int best = 0;
-        for (int i = 1; i < n; i++) if (logits[i] > logits[best]) best = i;
-        return best;
-    }
-    for (int i = 0; i < n; i++) buf[i] = (scored){logits[i] / a->temp, i};
-    qsort(buf, (size_t)n, sizeof *buf, cmp_scored);
-    int k = a->top_k > 0 && a->top_k < n ? a->top_k : n;
-    double sum = 0;
-    const float m = buf[0].v;
-    for (int i = 0; i < k; i++) { buf[i].v = expf(buf[i].v - m); sum += buf[i].v; }
-    double cum = 0;
-    int keep = k;
-    for (int i = 0; i < k; i++) {
-        cum += buf[i].v / sum;
-        if (cum >= a->top_p) { keep = i + 1; break; }
-    }
-    sum = 0;
-    for (int i = 0; i < keep; i++) sum += buf[i].v;
-    double r = rng_uniform() * sum;
-    for (int i = 0; i < keep; i++) {
-        r -= buf[i].v;
-        if (r <= 0) return buf[i].id;
-    }
-    return buf[keep - 1].id;
+static void print_phase_io(const char *name, const expert_stats *from, const expert_stats *to) {
+    const uint64_t h = to->hits - from->hits, n = h + to->misses - from->misses;
+    fprintf(stderr, "%-11s hit rate %.1f%%, %.2f GiB read, %.2f s of I/O\n", name, n ? 100.0 * (double)h / (double)n : 0.0,
+            (double)(to->bytes_read - from->bytes_read) / (1 << 30), to->io_seconds - from->io_seconds);
 }
 
-static void print_stats(const model *m, double t_load, double t_prompt, int n_prompt, double t_gen, int n_gen, expert_stats at_gen) {
-    expert_stats s = model_expert_stats(m);
-    uint64_t gh = s.hits - at_gen.hits, gm = s.misses - at_gen.misses;
-    uint64_t gtotal = gh + gm;
+static void print_stats(const model *m, double t_load, const snapshot *s0, const snapshot *s1, const snapshot *s2, int n_prompt, int n_gen) {
+    const expert_stats s = s2->e;
+    const double t_prompt = s1->wall - s0->wall, t_gen = s2->wall - s1->wall;
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
-    uint64_t total = s.hits + s.misses;
+    const uint64_t total = s.hits + s.misses;
     fprintf(stderr, "\nload        %.2f s\n", t_load);
     fprintf(stderr, "prompt      %d tokens in %.2f s (%.2f tok/s)\n", n_prompt, t_prompt, t_prompt > 0 ? n_prompt / t_prompt : 0);
     fprintf(stderr, "generation  %d tokens in %.2f s (%.2f tok/s)\n", n_gen, t_gen, t_gen > 0 ? n_gen / t_gen : 0);
@@ -163,14 +148,43 @@ static void print_stats(const model *m, double t_load, double t_prompt, int n_pr
             total ? 100.0 * (double)s.hits / (double)total : 0.0, (unsigned long long)s.hits, (unsigned long long)s.misses, (unsigned long long)s.evictions);
     fprintf(stderr, "nvme reads  %.2f GiB in %.2f s (%.2f GB/s)\n", (double)s.bytes_read / (1 << 30), s.io_seconds,
             s.io_seconds > 0 ? (double)s.bytes_read / s.io_seconds / 1e9 : 0);
-    fprintf(stderr, "generation  hit rate %.1f%%, %.2f GiB read, %.2f s of I/O\n",
-            gtotal ? 100.0 * (double)gh / (double)gtotal : 0.0, (double)(s.bytes_read - at_gen.bytes_read) / (1 << 30), s.io_seconds - at_gen.io_seconds);
+    print_phase_io("prompt", &s0->e, &s1->e);
+    print_phase_io("generation", &s1->e, &s2->e);
+
+    const model_timers *a = &s0->t, *b = &s1->t, *c = &s2->t;
+    fprintf(stderr, "  %-14s %9s %6s %9s %6s %9s\n", "stage", "prompt s", "", "gen s", "", "gen ms/tok");
+#define STAGE(name, field) \
+    do { \
+        print_stage_line(name, b->field - a->field, c->field - b->field, t_prompt, t_gen, n_gen); \
+        sum_p += b->field - a->field; \
+        sum_g += c->field - b->field; \
+    } while (0)
+    double sum_p = 0, sum_g = 0;
+    STAGE("embed", embed);
+    STAGE("routing", routing);
+    STAGE("experts", experts);
+    STAGE("shared", shared);
+    STAGE("deltanet", deltanet);
+    STAGE("attention", attention);
+    STAGE("lm_head", lm_head);
+    STAGE("io", io);
+#undef STAGE
+    const double samp_p = s1->sampling - s0->sampling, samp_g = s2->sampling - s1->sampling;
+    print_stage_line("sampling", samp_p, samp_g, t_prompt, t_gen, n_gen);
+    print_stage_line("other", t_prompt - sum_p - samp_p, t_gen - sum_g - samp_g, t_prompt, t_gen, n_gen);
+    print_stage_line("(attn scan)", b->attention_scan - a->attention_scan, c->attention_scan - b->attention_scan, t_prompt, t_gen, n_gen);
+    print_stage_line("(pool wake)", b->pool_wake - a->pool_wake, c->pool_wake - b->pool_wake, t_prompt, t_gen, n_gen);
+    print_stage_line("(pool wait)", b->pool_wait - a->pool_wait, c->pool_wait - b->pool_wait, t_prompt, t_gen, n_gen);
+    const double wall_p = b->pool_wall - a->pool_wall, wall_g = c->pool_wall - b->pool_wall;
+    const int th = model_n_threads(m);
+    fprintf(stderr, "pool        prompt %llu runs, workers busy %.1f%%; generation %llu runs, workers busy %.1f%%\n",
+            (unsigned long long)(b->pool_runs - a->pool_runs), wall_p > 0 ? 100 * (b->pool_busy - a->pool_busy) / (wall_p * th) : 0,
+            (unsigned long long)(c->pool_runs - b->pool_runs), wall_g > 0 ? 100 * (c->pool_busy - b->pool_busy) / (wall_g * th) : 0);
     fprintf(stderr, "peak rss    %.2f GiB\n", (double)ru.ru_maxrss / (1 << 20));
 }
 
 int main(int argc, char **argv) {
     args a = parse_args(argc, argv);
-    rng_state = a.seed * 0x9E3779B97F4A7C15ull + 1;
 
     double t0 = now_sec();
     gguf *g = gguf_open(a.model);
@@ -206,11 +220,34 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (n_ids == 0) die("empty prompt");
-    if (n_ids + a.n_predict > a.n_ctx) die("prompt (%d) + n_predict (%d) exceeds context %d", n_ids, a.n_predict, a.n_ctx);
+    const int n_start = a.fill_context > n_ids ? a.fill_context : n_ids;
+    if (n_start + a.n_predict > a.n_ctx) die("prompt (%d) + n_predict (%d) exceeds context %d", n_start, a.n_predict, a.n_ctx);
+    if (a.warm_tokens > a.n_ctx) die("--warm-tokens %d exceeds context %d", a.warm_tokens, a.n_ctx);
 
     model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads};
     model *m = model_load(a.model, g, &mp);
     double t_load = now_sec() - t0;
+
+    const int nv = model_n_vocab(m);
+    float *logits = xaligned((size_t)nv * 4);
+    sampler_scored *sbuf = xmalloc((size_t)nv * sizeof *sbuf);
+    sampler smp;
+    sampler_init(&smp, a.temp, a.top_k, a.top_p, a.seed);
+
+    if (a.warm_tokens > 0) {
+        const int n_warm_prompt = a.warm_tokens < n_ids ? a.warm_tokens : n_ids;
+        for (int i = 0; i < n_warm_prompt; i += a.n_ubatch) {
+            const int n = n_warm_prompt - i < a.n_ubatch ? n_warm_prompt - i : a.n_ubatch;
+            model_decode(m, ids + i, n, logits);
+        }
+        sampler greedy;
+        sampler_init(&greedy, 0, 0, 0, 1);
+        for (int i = n_warm_prompt; i < a.warm_tokens; i++) {
+            int tok = sampler_sample(&greedy, logits, nv, sbuf);
+            model_decode(m, &tok, 1, logits);
+        }
+        model_reset(m);
+    }
 
     FILE *f_logits = NULL, *f_layers = NULL, *f_experts = NULL;
     if (a.dump_logits && !(f_logits = fopen(a.dump_logits, "wb"))) die_errno("open %s", a.dump_logits);
@@ -218,35 +255,35 @@ int main(int argc, char **argv) {
     if (a.dump_experts && !(f_experts = fopen(a.dump_experts, "wb"))) die_errno("open %s", a.dump_experts);
     model_set_debug(m, f_layers, f_experts);
 
-    const int nv = model_n_vocab(m);
-    float *logits = xaligned((size_t)nv * 4);
-    scored *sbuf = xmalloc((size_t)nv * sizeof *sbuf);
-
-    double t1 = now_sec();
+    const snapshot s0 = take_snapshot(m, 0);
     for (int i = 0; i < n_ids; i += a.n_ubatch) {
         int n = n_ids - i < a.n_ubatch ? n_ids - i : a.n_ubatch;
         model_decode(m, ids + i, n, logits);
     }
-    double t_prompt = now_sec() - t1;
+    if (a.fill_context) model_bench_fill_context(m, n_start);
+    const snapshot s1 = take_snapshot(m, 0);
     if (f_logits) fwrite(logits, 4, (size_t)nv, f_logits);
 
-    double t2 = now_sec();
-    const expert_stats at_gen = model_expert_stats(m);
+    double t_sampling = 0;
     int n_gen = 0;
     char piece[512];
     for (; n_gen < a.n_predict; n_gen++) {
-        int tok = sample(logits, nv, &a, sbuf);
+        const double ts = now_sec();
+        int tok = sampler_sample(&smp, logits, nv, sbuf);
+        t_sampling += now_sec() - ts;
         if (!a.ignore_eos && tokenizer_is_eog(tk, tok)) break;
-        size_t w = tokenizer_decode(tk, tok, piece, sizeof piece);
-        fwrite(piece, 1, w, stdout);
-        fflush(stdout);
+        if (!a.fill_context) {
+            size_t w = tokenizer_decode(tk, tok, piece, sizeof piece);
+            fwrite(piece, 1, w, stdout);
+            fflush(stdout);
+        }
         model_decode(m, &tok, 1, logits);
         if (f_logits) fwrite(logits, 4, (size_t)nv, f_logits);
     }
-    double t_gen = now_sec() - t2;
-    putchar('\n');
+    const snapshot s2 = take_snapshot(m, t_sampling);
+    if (!a.fill_context) putchar('\n');
 
-    if (a.stats) print_stats(m, t_load, t_prompt, n_ids, t_gen, n_gen, at_gen);
+    if (a.stats) print_stats(m, t_load, &s0, &s1, &s2, n_ids, n_gen);
 
     if (f_logits) fclose(f_logits);
     if (f_layers) fclose(f_layers);

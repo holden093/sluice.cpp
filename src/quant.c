@@ -398,6 +398,7 @@ void vec_silu(int n, float *y, const float *x) {
     for (; i < n; i++) y[i] = x[i] / (1.0f + expf(-x[i]));
 }
 
+// Scalar on purpose: ggml uses libm's expf here, and the polynomial fails the reference test.
 void vec_sigmoid(int n, float *y, const float *x) {
     for (int i = 0; i < n; i++) y[i] = 1.0f / (1.0f + expf(-x[i]));
 }
@@ -405,8 +406,16 @@ void vec_sigmoid(int n, float *y, const float *x) {
 void vec_softmax(int n, float *y, const float *x) {
     float m = -INFINITY;
     for (int i = 0; i < n; i++) if (x[i] > m) m = x[i];
+    const __m256 vm = _mm256_set1_ps(m), neg_inf = _mm256_set1_ps(-INFINITY);
     double sum = 0;
-    for (int i = 0; i < n; i++) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256 e = _mm256_andnot_ps(_mm256_cmp_ps(v, neg_inf, _CMP_EQ_OQ), v_exp(_mm256_sub_ps(v, vm)));
+        _mm256_storeu_ps(y + i, e);
+        sum += (double)hsum8(e);
+    }
+    for (; i < n; i++) {
         float v = x[i] == -INFINITY ? 0.0f : expf(x[i] - m);
         y[i] = v;
         sum += v;

@@ -16,10 +16,6 @@
 #define N_ROUTED 8
 #define ROWS_PER_TASK 64
 
-// Softmax attention weights below this share of the max are skipped when
-// mixing values. They cannot change the result in F32 and they are most of the cost.
-#define ATTN_SKIP 1e-7f
-
 typedef struct {
     const gguf_tensor *t;
     uint8_t *data;
@@ -78,6 +74,9 @@ struct model {
     uint8_t *arena;
     size_t arena_cap, arena_used;
     float **attn_scores; // per thread, [n_ctx]
+    float *rope_table;   // [n_rot / 2][2], cos and sin for the current position
+
+    model_timers t;
 
     FILE *dbg_layer, *dbg_experts;
 };
@@ -294,6 +293,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->arena = mmap(NULL, m->arena_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (m->arena == MAP_FAILED) die_errno("mmap scratch arena");
 
+    m->rope_table = xaligned((size_t)m->n_rot * sizeof(float));
     m->attn_scores = xcalloc((size_t)p->n_threads, sizeof *m->attn_scores);
     for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * sizeof(float));
     return m;
@@ -309,12 +309,14 @@ void model_free(model *m) {
     munmap(m->arena, m->arena_cap);
     for (int i = 0; i < m->n_threads; i++) free(m->attn_scores[i]);
     free(m->attn_scores);
+    free(m->rope_table);
     free(m->layers);
     free(m);
 }
 
 int model_n_vocab(const model *m) { return m->n_vocab; }
 int model_n_past(const model *m) { return m->n_past; }
+int model_n_threads(const model *m) { return m->n_threads; }
 expert_stats model_expert_stats(const model *m) {
     expert_stats t = {0};
     for (int i = 0; i < m->n_caches; i++) {
@@ -330,6 +332,45 @@ expert_stats model_expert_stats(const model *m) {
     return t;
 }
 size_t model_resident_bytes(const model *m) { return m->resident; }
+
+model_timers model_get_timers(const model *m) {
+    model_timers t = m->t;
+    t.io = model_expert_stats(m).io_seconds;
+    const pool_stats ps = pool_get_stats(m->pool);
+    t.pool_wake = ps.wake_seconds;
+    t.pool_wait = ps.wait_seconds;
+    t.pool_wall = ps.wall_seconds;
+    t.pool_busy = ps.busy_seconds;
+    t.pool_runs = ps.runs;
+    return t;
+}
+
+void model_reset(model *m) {
+    const size_t conv_bytes = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
+    const size_t s_bytes = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->layers[il];
+        if (!l->recurrent) continue;
+        memset(l->conv_state, 0, conv_bytes);
+        memset(l->dn_state, 0, s_bytes);
+    }
+    m->n_past = 0;
+}
+
+void model_bench_fill_context(model *m, int n_cells) {
+    if (m->n_past == 0) die("bench context fill needs at least one decoded token");
+    if (n_cells < m->n_past || n_cells > m->n_ctx) die("bench context fill to %d: position is %d, context is %d", n_cells, m->n_past, m->n_ctx);
+    const size_t cell = (size_t)m->n_head_kv * (size_t)m->head_dim;
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->layers[il];
+        if (l->recurrent) continue;
+        for (int r = m->n_past; r < n_cells; r++) {
+            memcpy(l->kv_k + (size_t)r * cell, l->kv_k + (size_t)(r % m->n_past) * cell, cell * sizeof(uint16_t));
+            memcpy(l->kv_v + (size_t)r * cell, l->kv_v + (size_t)(r % m->n_past) * cell, cell * sizeof(uint16_t));
+        }
+    }
+    m->n_past = n_cells;
+}
 void model_set_debug(model *m, FILE *layer_out, FILE *experts_out) { m->dbg_layer = layer_out; m->dbg_experts = experts_out; }
 
 //
@@ -514,18 +555,26 @@ static void attn_linear(model *m, layer *l, const float *x, int n, float *out) {
 // Full attention
 //
 
-static void rope_apply(const model *m, float *head, int pos) {
-    // With text positions, all IMRoPE sections share one position, so this is
-    // plain NEOX-style rotation of the first n_rot dimensions.
+// With text positions, all IMRoPE sections share one position, so this is
+// plain NEOX-style rotation of the first n_rot dimensions.
+static void rope_prepare(const model *m, int pos) {
     const int half = m->n_rot / 2;
     const float theta_scale = powf(m->freq_base, -2.0f / (float)m->n_rot);
     float theta = (float)pos;
     for (int i = 0; i < half; i++) {
-        const float c = cosf(theta), s = sinf(theta);
+        m->rope_table[2 * i] = cosf(theta);
+        m->rope_table[2 * i + 1] = sinf(theta);
+        theta *= theta_scale;
+    }
+}
+
+static void rope_apply(const model *m, float *head) {
+    const int half = m->n_rot / 2;
+    for (int i = 0; i < half; i++) {
+        const float c = m->rope_table[2 * i], s = m->rope_table[2 * i + 1];
         const float x0 = head[i], x1 = head[i + half];
         head[i] = x0 * c - x1 * s;
         head[i + half] = x0 * s + x1 * c;
-        theta *= theta_scale;
     }
 }
 
@@ -564,8 +613,7 @@ static void attn_task(void *arg, int task, int thread) {
     }
     const float isum = (float)(1.0 / sum);
     memset(o, 0, (size_t)D * 4);
-    for (int r = 0; r < n_kv; r++)
-        if (s[r] > ATTN_SKIP) mad_f16(D, o, Vv + (size_t)r * stride, s[r] * isum);
+    for (int r = 0; r < n_kv; r++) mad_f16(D, o, Vv + (size_t)r * stride, s[r] * isum);
 }
 
 static void attn_full(model *m, layer *l, const float *x, int n, int pos0, float *out) {
@@ -582,17 +630,18 @@ static void attn_full(model *m, layer *l, const float *x, int n, int pos0, float
     float *gate = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
     for (int t = 0; t < n; t++) {
         const float *full = qfull + (size_t)t * (size_t)H * (size_t)D * 2;
+        rope_prepare(m, pos0 + t);
         for (int h = 0; h < H; h++) {
             float *qh = q + ((size_t)t * (size_t)H + (size_t)h) * (size_t)D;
             const float *qs = full + (size_t)h * (size_t)D * 2;
             rms_norm_mul(D, qh, qs, l->q_norm, m->rms_eps);
-            rope_apply(m, qh, pos0 + t);
+            rope_apply(m, qh);
             memcpy(gate + ((size_t)t * (size_t)H + (size_t)h) * (size_t)D, qs + D, (size_t)D * 4);
         }
         for (int h = 0; h < HK; h++) {
             float *kh = k + ((size_t)t * (size_t)HK + (size_t)h) * (size_t)D;
             rms_norm_mul(D, kh, kh, l->k_norm, m->rms_eps);
-            rope_apply(m, kh, pos0 + t);
+            rope_apply(m, kh);
         }
         const size_t cell = (size_t)(pos0 + t) * (size_t)HK * (size_t)D;
         f32_to_f16(HK * D, l->kv_k + cell, k + (size_t)t * (size_t)HK * (size_t)D);
@@ -601,7 +650,9 @@ static void attn_full(model *m, layer *l, const float *x, int n, int pos0, float
 
     float *a = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
     attn_ctx c = {m, l, n, pos0, q, a};
+    const double t_scan = now_sec();
     pool_run(m->pool, attn_task, &c, n * H);
+    m->t.attention_scan += now_sec() - t_scan;
 
     vec_sigmoid(n * H * D, gate, gate);
     for (int i = 0; i < n * H * D; i++) a[i] *= gate[i];
@@ -688,6 +739,7 @@ static void moe_down_task(void *arg, int task, int thread) {
 
 static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
     const int E = m->n_expert, D = m->n_embd, F = m->n_ff;
+    const double t_route = now_sec();
 
     float *logits = arena_alloc(m, (size_t)n * (size_t)E * 4);
     mat_mul(m, &l->gate_inp, x, n, logits);
@@ -697,15 +749,14 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
     float *probs = arena_alloc(m, (size_t)E * 4);
     for (int t = 0; t < n; t++) {
         vec_softmax(E, probs, logits + (size_t)t * (size_t)E);
+        // Top N_ROUTED in descending order. Among ties the lower id ranks first.
         int *top = ids + t * N_ROUTED;
-        for (int i = 0; i < N_ROUTED; i++) {
-            int best = -1;
-            for (int e = 0; e < E; e++) {
-                int taken = 0;
-                for (int j = 0; j < i; j++) taken |= top[j] == e;
-                if (!taken && (best < 0 || probs[e] > probs[best])) best = e;
-            }
-            top[i] = best;
+        int found = 0;
+        for (int e = 0; e < E; e++) {
+            if (found == N_ROUTED && !(probs[e] > probs[top[N_ROUTED - 1]])) continue;
+            int j = found < N_ROUTED ? found++ : N_ROUTED - 1;
+            for (; j > 0 && probs[e] > probs[top[j - 1]]; j--) top[j] = top[j - 1];
+            top[j] = e;
         }
         float sum = 0;
         for (int i = 0; i < N_ROUTED; i++) sum += probs[top[i]];
@@ -742,7 +793,9 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
 
     expert_ptrs *ptrs = arena_alloc(m, (size_t)n_groups * sizeof(expert_ptrs));
     expert_cache *cache = m->caches[m->layer_cache[il]];
+    m->t.routing += now_sec() - t_route;
     ec_acquire(cache, m->layer_local[il], uniq, n_groups, n > 1, ptrs);
+    const double t_experts = now_sec();
 
     // Up and gate share the Q8_K input format, so they share one quantization.
     moe_ctx c = {.m = m, .l = l, .n_groups = n_groups, .group_start = group_start, .members = members, .ptrs = ptrs};
@@ -776,6 +829,9 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
             vec_mad(D, o, c.down + ((size_t)t * N_ROUTED + (size_t)s) * (size_t)D, weights[t * N_ROUTED + s]);
     }
 
+    const double t_shared = now_sec();
+    m->t.experts += t_shared - t_experts;
+
     // Shared expert
     float *sh_up = arena_alloc(m, (size_t)n * (size_t)l->up_shexp.n_out * 4);
     float *sh_gate = arena_alloc(m, (size_t)n * (size_t)l->gate_shexp.n_out * 4);
@@ -790,6 +846,7 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
         float g = 1.0f / (1.0f + expf(-vec_dot(D, l->gate_inp_shexp, row)));
         vec_mad(D, out + (size_t)t * (size_t)D, sh_down + (size_t)t * (size_t)D, g);
     }
+    m->t.shared += now_sec() - t_shared;
 }
 
 //
@@ -802,18 +859,18 @@ void model_decode(model *m, const int *tokens, int n, float *logits_out) {
     const int D = m->n_embd;
     const int pos0 = m->n_past;
 
+    double t_stage = now_sec();
     m->arena_used = 0;
-    float *x = arena_alloc(m, (size_t)n * (size_t)D * 4);
+    float *cur = arena_alloc(m, (size_t)n * (size_t)D * 4);
+    float *next = arena_alloc(m, (size_t)n * (size_t)D * 4);
     uint8_t *row_buf = arena_alloc(m, m->embd_row);
     for (int t = 0; t < n; t++) {
         read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
-        q8_0_decode_row(row_buf, x + (size_t)t * (size_t)D, D);
+        q8_0_decode_row(row_buf, cur + (size_t)t * (size_t)D, D);
     }
+    m->t.embed += now_sec() - t_stage;
 
     size_t mark_base = m->arena_used;
-    float *cur = xaligned((size_t)n * (size_t)D * 4);
-    float *next = xaligned((size_t)n * (size_t)D * 4);
-    memcpy(cur, x, (size_t)n * (size_t)D * 4);
 
     for (int il = 0; il < m->n_layer; il++) {
         layer *l = &m->layers[il];
@@ -824,8 +881,14 @@ void model_decode(model *m, const int *tokens, int n, float *logits_out) {
             rms_norm_mul(D, norm + (size_t)t * (size_t)D, cur + (size_t)t * (size_t)D, l->attn_norm, m->rms_eps);
 
         float *attn = arena_alloc(m, (size_t)n * (size_t)D * 4);
-        if (l->recurrent) attn_linear(m, l, norm, n, attn);
-        else attn_full(m, l, norm, n, pos0, attn);
+        t_stage = now_sec();
+        if (l->recurrent) {
+            attn_linear(m, l, norm, n, attn);
+            m->t.deltanet += now_sec() - t_stage;
+        } else {
+            attn_full(m, l, norm, n, pos0, attn);
+            m->t.attention += now_sec() - t_stage;
+        }
 
         // Only the last token's logits are used, so the last layer's FFN skips the rest.
         const int crop = il == m->n_layer - 1 ? n - 1 : 0;
@@ -854,11 +917,11 @@ void model_decode(model *m, const int *tokens, int n, float *logits_out) {
     }
 
     // cur holds one row: the last token after the cropped last layer.
+    t_stage = now_sec();
     float *final_row = arena_alloc(m, (size_t)D * 4);
     rms_norm_mul(D, final_row, cur, m->output_norm, m->rms_eps);
     mat_mul(m, &m->output, final_row, 1, logits_out);
+    m->t.lm_head += now_sec() - t_stage;
 
-    free(cur);
-    free(next);
     m->n_past += n;
 }

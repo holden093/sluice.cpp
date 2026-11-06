@@ -18,6 +18,7 @@ typedef struct {
     pool *p;
     int index;
     pthread_t thread;
+    _Alignas(64) double busy;
 } worker;
 
 struct pool {
@@ -26,6 +27,7 @@ struct pool {
     pool_fn fn;
     void *ctx;
     int n_tasks;
+    pool_stats stats;
     _Alignas(64) atomic_int next;
     _Alignas(64) atomic_uint generation;
     _Alignas(64) atomic_int active;
@@ -41,11 +43,13 @@ static void futex_wake_all(atomic_uint *addr) {
 }
 
 static void drain(pool *p, int thread) {
+    const double t0 = now_sec();
     for (;;) {
         int i = atomic_fetch_add_explicit(&p->next, 1, memory_order_relaxed);
-        if (i >= p->n_tasks) return;
+        if (i >= p->n_tasks) break;
         p->fn(p->ctx, i, thread);
     }
+    p->workers[thread].busy += now_sec() - t0;
 }
 
 static void pin_cpu(int cpu) {
@@ -105,6 +109,7 @@ void pool_run(pool *p, pool_fn fn, void *ctx, int n_tasks) {
         for (int i = 0; i < n_tasks; i++) fn(ctx, i, 0);
         return;
     }
+    const double t0 = now_sec();
     p->fn = fn;
     p->ctx = ctx;
     p->n_tasks = n_tasks;
@@ -112,7 +117,20 @@ void pool_run(pool *p, pool_fn fn, void *ctx, int n_tasks) {
     atomic_store_explicit(&p->active, p->n_threads - 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&p->generation, 1, memory_order_release);
     futex_wake_all(&p->generation);
+    const double t1 = now_sec();
 
     drain(p, 0);
+    const double t2 = now_sec();
     while (atomic_load_explicit(&p->active, memory_order_acquire) != 0) _mm_pause();
+    const double t3 = now_sec();
+    p->stats.runs++;
+    p->stats.wake_seconds += t1 - t0;
+    p->stats.wait_seconds += t3 - t2;
+    p->stats.wall_seconds += t3 - t0;
+}
+
+pool_stats pool_get_stats(const pool *p) {
+    pool_stats s = p->stats;
+    for (int i = 0; i < p->n_threads; i++) s.busy_seconds += p->workers[i].busy;
+    return s;
 }

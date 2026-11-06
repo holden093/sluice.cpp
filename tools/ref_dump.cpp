@@ -42,10 +42,15 @@ int main(int argc, char **argv) {
     for (int id; in >> id;) tokens.push_back(id);
     if (tokens.empty()) { fprintf(stderr, "no tokens\n"); return 1; }
 
-    g_layers = fopen((prefix + ".layers").c_str(), "wb");
-    g_experts = fopen((prefix + ".experts").c_str(), "wb");
-    FILE *f_logits = fopen((prefix + ".logits").c_str(), "wb");
-    if (!g_layers || !g_experts || !f_logits) { perror("open output"); return 1; }
+    // REF_NO_DUMP=1 is for timing: the eval callback splits the graph and writes files.
+    const bool dump = !getenv("REF_NO_DUMP");
+    FILE *f_logits = nullptr;
+    if (dump) {
+        g_layers = fopen((prefix + ".layers").c_str(), "wb");
+        g_experts = fopen((prefix + ".experts").c_str(), "wb");
+        f_logits = fopen((prefix + ".logits").c_str(), "wb");
+        if (!g_layers || !g_experts || !f_logits) { perror("open output"); return 1; }
+    }
 
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
@@ -58,7 +63,7 @@ int main(int argc, char **argv) {
     cp.n_ubatch = (uint32_t)n_ubatch;
     cp.n_threads = 8;
     cp.n_threads_batch = 8;
-    cp.cb_eval = on_eval;
+    if (dump) cp.cb_eval = on_eval;
     llama_context *ctx = llama_init_from_model(model, cp);
     if (!ctx) { fprintf(stderr, "context failed\n"); return 1; }
 
@@ -70,7 +75,7 @@ int main(int argc, char **argv) {
         llama_batch b = llama_batch_get_one(tokens.data() + i, n);
         if (llama_decode(ctx, b)) { fprintf(stderr, "decode failed\n"); return 1; }
     }
-    fwrite(llama_get_logits_ith(ctx, -1), 4, (size_t)nv, f_logits);
+    if (dump) fwrite(llama_get_logits_ith(ctx, -1), 4, (size_t)nv, f_logits);
     const auto t1 = std::chrono::steady_clock::now();
 
     // Greedy continuation, so both engines walk the same tokens when they agree.
@@ -80,7 +85,7 @@ int main(int argc, char **argv) {
         for (int i = 1; i < nv; i++) if (l[i] > l[best]) best = i;
         llama_batch b = llama_batch_get_one(&best, 1);
         if (llama_decode(ctx, b)) { fprintf(stderr, "decode failed\n"); return 1; }
-        fwrite(llama_get_logits_ith(ctx, -1), 4, (size_t)nv, f_logits);
+        if (dump) fwrite(llama_get_logits_ith(ctx, -1), 4, (size_t)nv, f_logits);
     }
     const auto t2 = std::chrono::steady_clock::now();
     const double tp = std::chrono::duration<double>(t1 - t0).count();
@@ -88,9 +93,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "ref prompt %zu tokens in %.2f s (%.2f tok/s), generation %d tokens in %.2f s (%.2f tok/s)\n",
             tokens.size(), tp, (double)tokens.size() / tp, n_gen, tg, tg > 0 ? n_gen / tg : 0.0);
 
-    fclose(f_logits);
-    fclose(g_layers);
-    fclose(g_experts);
+    if (dump) {
+        fclose(f_logits);
+        fclose(g_layers);
+        fclose(g_experts);
+    }
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();

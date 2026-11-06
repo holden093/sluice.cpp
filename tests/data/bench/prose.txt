@@ -1,0 +1,7 @@
+<|im_start|>user
+Write a long, original short story about a lighthouse keeper who finds an unusual message.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

@@ -47,7 +47,7 @@ To reproduce: `tools/bench_cache.sh model.gguf prompt.ids build/ref_dump`.
 ## Tests
 
 ```sh
-ctest --test-dir build                        # expert cache unit test
+ctest --test-dir build                        # unit tests, plus reference and CLI tests with -DENGINE_TEST_MODEL
 tools/build_reference.sh                      # builds llama.cpp into reference/ and build/ref_dump
 tests/verify_reference.sh model.gguf build    # tokenizer, routing, layers and logits against llama.cpp
 ```

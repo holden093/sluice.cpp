@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Runs benchmark settings under the plan's measurement rules.
+
+Usage: python3 -I tools/bench.py <experiment> [reps] [args]
+
+Settings alternate round by round. Each run records load average and package
+temperature. Raw output goes to build/bench/<experiment>.jsonl, and the summary
+prints the median and range of each metric.
+"""
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+
+MODEL = os.environ.get("MODEL", "models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
+ENGINE = "build/engine"
+REF = "build/ref_dump"
+BENCH = "tests/data/bench"
+OUT = "build/bench"
+
+
+def package_temp():
+    base = "/sys/class/thermal"
+    for z in sorted(os.listdir(base)):
+        try:
+            if open(f"{base}/{z}/type").read().strip() == "x86_pkg_temp":
+                return int(open(f"{base}/{z}/temp").read()) / 1000
+        except OSError:
+            pass
+    return 0.0
+
+
+def ensure_ids(name):
+    """Token ids of a bench prompt, or a first-N slice written as name@N."""
+    os.makedirs(OUT, exist_ok=True)
+    base, _, count = name.partition("@")
+    path = f"{OUT}/{name}.ids"
+    if not os.path.exists(path):
+        src = f"{OUT}/{base}.full.ids"
+        if not os.path.exists(src):
+            subprocess.run([ENGINE, "-m", MODEL, "-f", f"{BENCH}/{base}.txt", "--dump-tokens", src], check=True)
+        ids = open(src).read().split()
+        if count:
+            ids = ids[: int(count)]
+        with open(path, "w") as f:
+            f.write("\n".join(ids) + "\n")
+    return path
+
+
+def engine_cmd(prompt, n=300, cache=8192, ctx=4096, ubatch=512, extra=(), ignore_eos=False):
+    cmd = [ENGINE, "-m", MODEL, "--tokens", ensure_ids(prompt), "-n", str(n), "--temp", "0", "-c", str(ctx),
+           "-b", str(ubatch), "--cache-mib", str(cache), "--stats"]
+    if ignore_eos:
+        cmd.append("--ignore-eos")
+    return cmd + [str(x) for x in extra]
+
+
+def ref_cmd(prompt, n=300, ubatch=512):
+    return [REF, MODEL, ensure_ids(prompt), str(n), str(ubatch), f"{OUT}/ref_unused"]
+
+
+NUM = r"([-\d.]+)"
+PATTERNS = {
+    "prompt_toks": rf"^prompt\s+{NUM} tokens in",
+    "prompt_s": rf"^prompt\s+\d+ tokens in {NUM} s",
+    "prompt_tps": rf"^prompt\s+\d+ tokens in [\d.]+ s \({NUM} tok/s",
+    "gen_toks": rf"^generation\s+{NUM} tokens in",
+    "gen_tps": rf"^generation\s+\d+ tokens in [\d.]+ s \({NUM} tok/s",
+    "prompt_hit": rf"^prompt\s+hit rate {NUM}%",
+    "prompt_gib": rf"^prompt\s+hit rate [\d.]+%, {NUM} GiB",
+    "prompt_io": rf"^prompt\s+hit rate [\d.]+%, [\d.]+ GiB read, {NUM} s",
+    "gen_hit": rf"^generation\s+hit rate {NUM}%",
+    "gen_gib": rf"^generation\s+hit rate [\d.]+%, {NUM} GiB",
+    "gen_io": rf"^generation\s+hit rate [\d.]+%, [\d.]+ GiB read, {NUM} s",
+    "rss": rf"^peak rss\s+{NUM} GiB",
+    "ref_prompt_tps": rf"^ref prompt \d+ tokens in [\d.]+ s \({NUM} tok/s",
+    "ref_gen_tps": rf"generation \d+ tokens in [\d.]+ s \({NUM} tok/s",
+    "drafted": rf"^draft\s+{NUM} drafted",
+    "accepted": rf"^draft\s+\d+ drafted, {NUM} accepted",
+}
+STAGES = ["embed", "routing", "experts", "shared", "deltanet", "attention", "lm_head", "io", "sampling", "other",
+          "(attn scan)", "(pool wake)", "(pool wait)"]
+
+
+def parse(text):
+    r = {}
+    for k, pat in PATTERNS.items():
+        m = re.search(pat, text, re.M)
+        if m:
+            r[k] = float(m.group(1))
+    for st in STAGES:
+        m = re.search(rf"^\s+{re.escape(st)}\s+([\d.-]+)\s+[\d.-]+%\s+([\d.-]+)\s+[\d.-]+%\s+([\d.-]+)", text, re.M)
+        if m:
+            r[f"p:{st}"] = float(m.group(1))
+            r[f"g:{st}"] = float(m.group(2))
+            r[f"gms:{st}"] = float(m.group(3))
+    m = re.search(r"workers busy ([\d.]+)%; generation \d+ runs, workers busy ([\d.]+)%", text)
+    if m:
+        r["busy_p"], r["busy_g"] = float(m.group(1)), float(m.group(2))
+    return r
+
+
+def run_one(cmd, env=None):
+    t0 = time.time()
+    p = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **(env or {})})
+    if p.returncode:
+        raise SystemExit(f"failed ({p.returncode}): {' '.join(cmd)}\n{p.stderr[-2000:]}")
+    return parse(p.stderr), p.stdout, time.time() - t0
+
+
+def run_matrix(name, settings, reps, keys):
+    """settings: list of (label, cmd, env). Alternates through them, reps rounds."""
+    os.makedirs(OUT, exist_ok=True)
+    results = {s[0]: [] for s in settings}
+    with open(f"{OUT}/{name}.jsonl", "a") as log:
+        for rep in range(reps):
+            for label, cmd, env in settings:
+                load, temp = os.getloadavg()[0], package_temp()
+                r, _, wall = run_one(cmd, env)
+                r.update(label=label, rep=rep, load=load, temp=temp, wall=wall)
+                results[label].append(r)
+                log.write(json.dumps(r) + "\n")
+                log.flush()
+                brief = " ".join(f"{k}={r[k]:g}" for k in keys if k in r)
+                print(f"[{rep}] {label}: load {load:.1f} temp {temp:.0f}C wall {wall:.0f}s {brief}", file=sys.stderr, flush=True)
+    summarize(results, keys)
+    return results
+
+
+def med_range(vals):
+    return f"{statistics.median(vals):.2f} ({min(vals):.2f}-{max(vals):.2f})"
+
+
+def summarize(results, keys):
+    print("| Setting | Load | Temp | " + " | ".join(keys) + " |")
+    print("|---|---|---|" + "---|" * len(keys))
+    for label, rows in results.items():
+        cells = [med_range([r[k] for r in rows]) if all(k in r for r in rows) else "n/a" for k in keys]
+        load = statistics.median(r["load"] for r in rows)
+        temp = statistics.median(r["temp"] for r in rows)
+        print(f"| {label} | {load:.1f} | {temp:.0f} | " + " | ".join(cells) + " |")
+
+
+REF_ENV = {"REF_NO_DUMP": "1"}
+
+
+def exp_batch(reps):
+    # 150 prompt tokens per batch size. The engine warms with the same tokens first;
+    # llama.cpp has a warm page cache from its previous rounds.
+    settings = []
+    for b in (1, 2, 3, 4, 8):
+        settings.append((f"llama b={b}", ref_cmd("long@150", 0, b), REF_ENV))
+        settings.append((f"engine b={b}", engine_cmd("long@150", 0, 16000, 4096, b, ["--warm-tokens", 150]), None))
+    run_matrix("batch", settings, reps, ["ref_prompt_tps", "prompt_tps", "prompt_hit", "prompt_io", "p:experts", "p:attention", "p:deltanet", "p:shared", "p:routing", "p:(pool wait)"])
+
+
+def exp_context(reps):
+    settings = []
+    for ctx in (1024, 8192, 32768, 65536, 131072):
+        settings.append((f"ctx {ctx}", engine_cmd("code", 60, 8192, ctx + 512, 512,
+                         ["--warm-tokens", 200, "--bench-fill-context", ctx], True), None))
+    run_matrix("context", settings, reps, ["gen_tps", "gen_hit", "gms:attention", "gms:(attn scan)", "gms:experts", "gms:deltanet", "gms:lm_head", "gms:sampling", "gms:io", "gms:(pool wait)", "rss"])
+
+
+def exp_stages(reps):
+    # Realistic work: stop at end of turn. Cold start, then the same prompt warmed.
+    settings = []
+    for p in ("code", "prose", "agent"):
+        settings.append((f"{p} cold", engine_cmd(p, 300, 8192, 8192), None))
+        settings.append((f"{p} warm", engine_cmd(p, 300, 8192, 8192, 512, ["--warm-tokens", 500]), None))
+    run_matrix("stages", settings, reps, ["prompt_toks", "prompt_tps", "gen_toks", "gen_tps", "gen_hit", "busy_g",
+                                          "gms:routing", "gms:experts", "gms:shared", "gms:deltanet", "gms:attention", "gms:lm_head", "gms:io", "gms:sampling", "gms:other", "gms:(pool wait)", "gms:(pool wake)"])
+
+
+if __name__ == "__main__":
+    fn = globals().get("exp_" + sys.argv[1]) if len(sys.argv) > 1 else None
+    if not fn:
+        raise SystemExit("experiments: " + ", ".join(k[4:] for k in globals() if k.startswith("exp_")))
+    fn(int(sys.argv[2]) if len(sys.argv) > 2 else 3)

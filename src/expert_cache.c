@@ -5,14 +5,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #define SECTOR 4096u
 #define NIL (-1)
-
-typedef struct {
-    uint32_t offset[3]; // within the slot, of each aligned slice
-} slot_layout;
 
 typedef struct {
     int layer, expert; // owner, or layer == NIL when free
@@ -34,7 +31,7 @@ struct expert_cache {
     int *pinned;
     int n_pinned;
     int in_batch;
-    slot_layout *layouts;
+    int *miss_idx, *miss_slot, *miss_expert; // scratch for ec_acquire
     expert_stats stats;
 };
 
@@ -105,6 +102,9 @@ expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, i
     for (int i = 0; i < max_slots; i++) c->map[i] = NIL;
     c->lru_head = c->lru_tail = NIL;
     c->pinned = xmalloc((size_t)n_experts * sizeof(int));
+    c->miss_idx = xmalloc((size_t)n_experts * sizeof(int));
+    c->miss_slot = xmalloc((size_t)n_experts * sizeof(int));
+    c->miss_expert = xmalloc((size_t)n_experts * sizeof(int));
     c->stats.slots = c->n_slots;
     c->stats.slot_bytes = slot_bytes;
     return c;
@@ -112,6 +112,10 @@ expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, i
 
 void ec_destroy(expert_cache *c) {
     close(c->fd);
+    munmap(c->mem, (size_t)c->n_slots * c->slot_bytes);
+    free(c->miss_idx);
+    free(c->miss_slot);
+    free(c->miss_expert);
     free(c->specs);
     free(c->slots);
     free(c->map);
@@ -136,7 +140,6 @@ typedef struct {
     int layer;
     const int *slots;
     const int *experts;
-    const uint8_t **dest;
 } load_ctx;
 
 // Thread-safe: each slice has one writer, and a task only touches its slot.
@@ -159,16 +162,13 @@ static void load_task(void *arg, int task, int thread) {
     uint64_t span = aligned_span(off, bytes);
     uint8_t *dst = c->mem + (size_t)l->slots[idx] * c->slot_bytes + start;
     read_full(c->fd, dst, (size_t)span, base);
-    l->dest[task] = dst + (off - base);
 }
 
 void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch, expert_ptrs *out) {
     if (c->n_pinned) die("ec_acquire with experts still pinned");
     c->in_batch = in_batch;
 
-    int *miss_idx = xmalloc((size_t)n * sizeof(int));
-    int *miss_slot = xmalloc((size_t)n * sizeof(int));
-    int *miss_expert = xmalloc((size_t)n * sizeof(int));
+    int *miss_idx = c->miss_idx, *miss_slot = c->miss_slot, *miss_expert = c->miss_expert;
     int nmiss = 0;
 
     // Pin the hits first, so that no miss can evict an expert this layer needs.
@@ -197,8 +197,7 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
 
     const expert_layer_spec *sp = &c->specs[layer];
     if (nmiss) {
-        const uint8_t **dest = xmalloc((size_t)nmiss * 3 * sizeof *dest);
-        load_ctx l = {c, layer, miss_slot, miss_expert, dest};
+        load_ctx l = {c, layer, miss_slot, miss_expert};
         double t0 = now_sec();
         pool_run(c->pool, load_task, &l, nmiss * 3);
         c->stats.io_seconds += now_sec() - t0;
@@ -208,7 +207,6 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
                                    aligned_span(sp->up_off + (uint64_t)e * sp->up_bytes, sp->up_bytes) +
                                    aligned_span(sp->down_off + (uint64_t)e * sp->down_bytes, sp->down_bytes);
         }
-        free(dest);
     }
 
     size_t up_start = align_up(sp->gate_bytes) + SECTOR;
@@ -223,9 +221,6 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
         out[i].up = base + up_start + (u - align_down(u));
         out[i].down = base + down_start + (d - align_down(d));
     }
-    free(miss_idx);
-    free(miss_slot);
-    free(miss_expert);
 }
 
 void ec_release(expert_cache *c) {
