@@ -38,6 +38,10 @@ add_test(NAME sampler COMMAND test_sampler)
 if(ENGINE_TEST_MODEL)
     add_test(NAME reference
              COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+    add_executable(test_rollback tests/test_rollback.c)
+    target_compile_options(test_rollback PRIVATE -UNDEBUG)
+    target_link_libraries(test_rollback PRIVATE enginecore)
+    add_test(NAME rollback COMMAND test_rollback ${ENGINE_TEST_MODEL})
     add_test(NAME cli
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_cli.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
 endif()

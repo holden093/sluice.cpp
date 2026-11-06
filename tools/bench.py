@@ -175,6 +175,12 @@ def exp_stages(reps):
                                           "gms:routing", "gms:experts", "gms:shared", "gms:deltanet", "gms:attention", "gms:lm_head", "gms:io", "gms:sampling", "gms:other", "gms:(pool wait)", "gms:(pool wake)"])
 
 
+def exp_compare(reps):
+    # Generation against an older binary at build-base/b/engine, same settings, warm.
+    cmd = engine_cmd("code", 100, 8192, 4096, 512, ["--warm-tokens", 200], True)
+    run_matrix("compare", [("base", ["build-base/b/engine"] + cmd[1:], None), ("current", cmd, None)], reps, ["gen_tps", "gen_hit", "prompt_tps"])
+
+
 if __name__ == "__main__":
     fn = globals().get("exp_" + sys.argv[1]) if len(sys.argv) > 1 else None
     if not fn:

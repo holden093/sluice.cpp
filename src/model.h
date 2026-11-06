@@ -33,6 +33,29 @@ int model_n_threads(const model *m);
 // n must not exceed n_ubatch, and the context must have room.
 void model_decode(model *m, const int *tokens, int n, float *logits);
 
+// Decodes tokens at the current position without computing logits. The last
+// n_output rows get an output, read with model_row_h and model_row_logits until
+// the next decode. The last n_keep tokens can be undone with model_rollback.
+// Keeping costs about 63 MiB per token, so pass 0 when it is not needed.
+void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep);
+
+// Row 0 is the first of the n_output rows. h is the state after output_norm, [n_embd].
+const float *model_row_h(const model *m, int row);
+void model_row_logits(model *m, int row, float *logits);
+
+// Undoes the last n tokens of the latest model_decode_rows, up to its n_keep.
+// The other kept points are gone afterwards.
+void model_rollback(model *m, int n);
+
+// Recurrent state, conv state, position and token history. A state stays usable
+// only while the KV cells below its position hold its tokens, and
+// model_state_load returns 0 and changes nothing when they do not.
+typedef struct model_state model_state;
+model_state *model_state_new(const model *m);
+void model_state_free(model_state *s);
+void model_state_save(const model *m, model_state *s);
+int model_state_load(model *m, const model_state *s);
+
 // Clears KV position, recurrent state and conv state. The expert cache stays warm.
 void model_reset(model *m);
 

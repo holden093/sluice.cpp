@@ -101,3 +101,27 @@ It skipped only 0.13-0.24% of values, not "most of the cost" as its comment clai
 - **Added to Phase 5: a KV scan kernel.** Sixteen query heads share two KV heads, and each scans the whole KV separately, converting F16 each time. Handling all queries of a KV head per block of cells should reduce memory traffic and conversion. This is an unmeasured hypothesis, and it must pass the reference test.
 - **Phase 5's pool item stays open.** Pool wait is significant, especially under other load.
 - **Phase 8's optional LM head experiments are dropped**, since the LM head is only about 8% of a token.
+
+## Phase 2: Rollback
+
+Added `model_decode_rows` (snapshots for the last `n_keep` tokens, `h` per output row), `model_row_logits`, `model_rollback`, and `model_state_save`/`model_state_load`. `tests/test_rollback.c` runs on the real model.
+
+| Check | Max logit difference (peak about 13.6) |
+|---|---|
+| Decode [p], [a, b, c], roll back 2, decode [b, c] | 0 |
+| Roll back a whole batch | 0 |
+| Roll back 1 of 3 kept | 0 |
+| Last output row against direct decode | 0 |
+| Middle output row against decoding only that far | 0 |
+| State load, then decode | 0 |
+
+A state whose KV cells were overwritten is refused. Generation with `n_keep` = 0 against the Phase 1 binary, `python3 -I tools/bench.py compare 3`, code prompt, warm, 8.2 GiB cache, load 5-7:
+
+| Binary | Gen tok/s | Prompt tok/s |
+|---|---|---|
+| Phase 1 | 17.07 (16.96-17.84) | 33.16 (31.68-33.38) |
+| Phase 2 | 16.79 (16.52-17.31) | 31.39 (29.68-32.29) |
+
+The difference is within noise. `ctest`, 5 of 5 passed, including the reference test (routing 0.8508 against a 0.8340 floor, layer cosine 0.981601 against 0.986164, logit cosine 0.994497 against 0.995361, top token 1.0).
+
+This quiet-machine run reached 17 tok/s, against 14.5 in Phase 1's context sweep at load 8, so load matters as much as many of the changes under test.

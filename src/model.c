@@ -34,6 +34,7 @@ typedef struct {
     float *ssm_dt, *ssm_a, *ssm_norm;
     float *conv_state; // [channels][kernel - 1]
     float *dn_state;   // [heads][S][S]
+    float *conv_snap, *dn_snap; // [snap_cap] of the above, index k - 1 undoes k tokens
 
     // Full attention
     matrix wq, wk, wv, wo;
@@ -57,6 +58,13 @@ struct model {
     float rms_eps, freq_base;
     int n_rot;
     int n_ctx, n_ubatch, n_past;
+    int *kv_tokens;  // [n_ctx] token held by each KV cell
+    int n_kv_valid;  // cells of kv_tokens that match the current history
+    int snap_cap, n_kept;
+    size_t conv_bytes, dn_bytes; // recurrent state of one layer
+    int n_recurrent;
+    float *h;        // [n_h][n_embd], valid until the next decode
+    int n_h;
 
     int embd_fd;
     uint64_t embd_off;
@@ -239,13 +247,14 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             F32(ssm_dt, "ssm_dt.bias");
             F32(ssm_a, "ssm_a");
             F32(ssm_norm, "ssm_norm.weight");
-            size_t conv_bytes = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
-            size_t s_bytes = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
-            l->conv_state = xaligned(conv_bytes);
-            memset(l->conv_state, 0, conv_bytes);
-            l->dn_state = xaligned(s_bytes);
-            memset(l->dn_state, 0, s_bytes);
-            m->resident += conv_bytes + s_bytes;
+            m->conv_bytes = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
+            m->dn_bytes = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
+            l->conv_state = xaligned(m->conv_bytes);
+            memset(l->conv_state, 0, m->conv_bytes);
+            l->dn_state = xaligned(m->dn_bytes);
+            memset(l->dn_state, 0, m->dn_bytes);
+            m->resident += m->conv_bytes + m->dn_bytes;
+            m->n_recurrent++;
         } else {
             MAT(wq, "attn_q.weight");
             MAT(wk, "attn_k.weight");
@@ -294,6 +303,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (m->arena == MAP_FAILED) die_errno("mmap scratch arena");
 
     m->rope_table = xaligned((size_t)m->n_rot * sizeof(float));
+    m->kv_tokens = xmalloc((size_t)p->n_ctx * sizeof(int));
     m->attn_scores = xcalloc((size_t)p->n_threads, sizeof *m->attn_scores);
     for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * sizeof(float));
     return m;
@@ -310,6 +320,11 @@ void model_free(model *m) {
     for (int i = 0; i < m->n_threads; i++) free(m->attn_scores[i]);
     free(m->attn_scores);
     free(m->rope_table);
+    free(m->kv_tokens);
+    for (int il = 0; il < m->n_layer; il++) {
+        free(m->layers[il].conv_snap);
+        free(m->layers[il].dn_snap);
+    }
     free(m->layers);
     free(m);
 }
@@ -346,15 +361,92 @@ model_timers model_get_timers(const model *m) {
 }
 
 void model_reset(model *m) {
-    const size_t conv_bytes = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
-    const size_t s_bytes = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
     for (int il = 0; il < m->n_layer; il++) {
         layer *l = &m->layers[il];
         if (!l->recurrent) continue;
-        memset(l->conv_state, 0, conv_bytes);
-        memset(l->dn_state, 0, s_bytes);
+        memset(l->conv_state, 0, m->conv_bytes);
+        memset(l->dn_state, 0, m->dn_bytes);
     }
     m->n_past = 0;
+    m->n_kept = 0;
+}
+
+static void ensure_snapshots(model *m, int n_keep) {
+    if (n_keep <= m->snap_cap) return;
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->layers[il];
+        if (!l->recurrent) continue;
+        free(l->conv_snap);
+        free(l->dn_snap);
+        l->conv_snap = xaligned((size_t)n_keep * m->conv_bytes);
+        l->dn_snap = xaligned((size_t)n_keep * m->dn_bytes);
+    }
+    m->resident += (size_t)(n_keep - m->snap_cap) * (size_t)m->n_recurrent * (m->conv_bytes + m->dn_bytes);
+    m->snap_cap = n_keep;
+}
+
+void model_rollback(model *m, int n) {
+    if (n <= 0 || n > m->n_kept) die("rollback of %d tokens: %d kept", n, m->n_kept);
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->layers[il];
+        if (!l->recurrent) continue;
+        memcpy(l->conv_state, (char *)l->conv_snap + (size_t)(n - 1) * m->conv_bytes, m->conv_bytes);
+        memcpy(l->dn_state, (char *)l->dn_snap + (size_t)(n - 1) * m->dn_bytes, m->dn_bytes);
+    }
+    m->n_past -= n;
+    m->n_kv_valid = m->n_past;
+    m->n_kept = 0;
+    m->n_h = 0;
+}
+
+struct model_state {
+    int n_past;
+    int *tokens;
+    char *conv, *dn; // one block per recurrent layer, in layer order
+};
+
+model_state *model_state_new(const model *m) {
+    model_state *s = xcalloc(1, sizeof *s);
+    s->tokens = xmalloc((size_t)m->n_ctx * sizeof(int));
+    s->conv = xaligned((size_t)m->n_recurrent * m->conv_bytes);
+    s->dn = xaligned((size_t)m->n_recurrent * m->dn_bytes);
+    return s;
+}
+
+void model_state_free(model_state *s) {
+    free(s->tokens);
+    free(s->conv);
+    free(s->dn);
+    free(s);
+}
+
+void model_state_save(const model *m, model_state *s) {
+    s->n_past = m->n_past;
+    memcpy(s->tokens, m->kv_tokens, (size_t)m->n_past * sizeof(int));
+    int r = 0;
+    for (int il = 0; il < m->n_layer; il++) {
+        const layer *l = &m->layers[il];
+        if (!l->recurrent) continue;
+        memcpy(s->conv + (size_t)r * m->conv_bytes, l->conv_state, m->conv_bytes);
+        memcpy(s->dn + (size_t)r * m->dn_bytes, l->dn_state, m->dn_bytes);
+        r++;
+    }
+}
+
+int model_state_load(model *m, const model_state *s) {
+    if (s->n_past > m->n_kv_valid || memcmp(s->tokens, m->kv_tokens, (size_t)s->n_past * sizeof(int)) != 0) return 0;
+    int r = 0;
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->layers[il];
+        if (!l->recurrent) continue;
+        memcpy(l->conv_state, s->conv + (size_t)r * m->conv_bytes, m->conv_bytes);
+        memcpy(l->dn_state, s->dn + (size_t)r * m->dn_bytes, m->dn_bytes);
+        r++;
+    }
+    m->n_past = s->n_past;
+    m->n_kept = 0;
+    m->n_h = 0;
+    return 1;
 }
 
 void model_bench_fill_context(model *m, int n_cells) {
@@ -369,7 +461,10 @@ void model_bench_fill_context(model *m, int n_cells) {
             memcpy(l->kv_v + (size_t)r * cell, l->kv_v + (size_t)(r % m->n_past) * cell, cell * sizeof(uint16_t));
         }
     }
+    for (int r = m->n_past; r < n_cells; r++) m->kv_tokens[r] = m->kv_tokens[r % m->n_past];
     m->n_past = n_cells;
+    m->n_kv_valid = n_cells;
+    m->n_kept = 0;
 }
 void model_set_debug(model *m, FILE *layer_out, FILE *experts_out) { m->dbg_layer = layer_out; m->dbg_experts = experts_out; }
 
@@ -429,7 +524,7 @@ static void rms_norm_mul(int dim, float *y, const float *x, const float *w, floa
 typedef struct {
     model *m;
     layer *l;
-    int n;
+    int n, n_keep;
     float *qkv;    // [n][inner + 2*groups*state], after conv and silu
     float *gamma;  // [n][vheads], exp argument
     float *beta;   // [n][vheads]
@@ -446,7 +541,10 @@ static void gdn_task(void *arg, int h, int thread) {
     float *state = c->l->dn_state + (size_t)h * (size_t)S * (size_t)S;
     const float scale = 1.0f / sqrtf((float)S);
     float delta[S];
+    const size_t state_bytes = (size_t)S * (size_t)S * sizeof(float);
+    const size_t snap_head = (size_t)h * state_bytes;
 
+    if (c->n_keep == c->n) memcpy((char *)c->l->dn_snap + (size_t)(c->n - 1) * m->dn_bytes + snap_head, state, state_bytes);
     for (int t = 0; t < c->n; t++) {
         const float *base = c->qkv + (size_t)t * (size_t)row;
         const float *q = base + (h % G) * S;
@@ -459,6 +557,10 @@ static void gdn_task(void *arg, int h, int thread) {
         for (int j = 0; j < S; j++) delta[j] = (v[j] - vec_dot(S, state + j * S, k)) * b;
         for (int j = 0; j < S; j++) vec_mad(S, state + j * S, k, delta[j]);
         for (int j = 0; j < S; j++) o[j] = vec_dot(S, state + j * S, q) * scale;
+
+        // Undoing n - 1 - t tokens lands here.
+        const int undo = c->n - 1 - t;
+        if (undo >= 1 && undo <= c->n_keep) memcpy((char *)c->l->dn_snap + (size_t)(undo - 1) * m->dn_bytes + snap_head, state, state_bytes);
     }
 }
 
@@ -488,7 +590,7 @@ static void conv_task(void *arg, int task, int thread) {
 
 static float softplus(float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
 
-static void attn_linear(model *m, layer *l, const float *x, int n, float *out) {
+static void attn_linear(model *m, layer *l, const float *x, int n, int n_keep, float *out) {
     const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads;
     const int channels = m->ssm_inner + 2 * G * S;
     const int K = m->ssm_kernel;
@@ -516,6 +618,8 @@ static void attn_linear(model *m, layer *l, const float *x, int n, float *out) {
         memcpy(row, l->conv_state + (size_t)ch * (size_t)(K - 1), (size_t)(K - 1) * 4);
         for (int t = 0; t < n; t++) row[K - 1 + t] = qkv[(size_t)t * (size_t)channels + (size_t)ch];
         memcpy(l->conv_state + (size_t)ch * (size_t)(K - 1), row + n, (size_t)(K - 1) * 4);
+        for (int k = 1; k <= n_keep; k++)
+            memcpy((char *)l->conv_snap + (size_t)(k - 1) * m->conv_bytes + (size_t)ch * (size_t)(K - 1) * 4, row + n - k, (size_t)(K - 1) * 4);
     }
     float *conv = arena_alloc(m, (size_t)n * (size_t)channels * 4);
     conv_ctx cc = {l, n, K, channels, conv_in, conv};
@@ -535,7 +639,7 @@ static void attn_linear(model *m, layer *l, const float *x, int n, float *out) {
     }
 
     float *attn = arena_alloc(m, (size_t)n * (size_t)m->ssm_inner * 4);
-    gdn_ctx g = {m, l, n, conv, gamma, beta, attn};
+    gdn_ctx g = {m, l, n, n_keep, conv, gamma, beta, attn};
     pool_run(m->pool, gdn_task, &g, V);
 
     // Gated norm per head, then output projection.
@@ -853,11 +957,16 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
 // Decode
 //
 
-void model_decode(model *m, const int *tokens, int n, float *logits_out) {
+void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep) {
+    if (n_output < 1 || n_output > n || n_keep < 0 || n_keep > n) die("bad decode: %d tokens, %d outputs, %d kept", n, n_output, n_keep);
     if (n <= 0 || n > m->n_ubatch) die("batch of %d tokens exceeds ubatch %d", n, m->n_ubatch);
     if (m->n_past + n > m->n_ctx) die("context full: %d + %d > %d", m->n_past, n, m->n_ctx);
     const int D = m->n_embd;
     const int pos0 = m->n_past;
+
+    ensure_snapshots(m, n_keep);
+    m->n_kept = n_keep;
+    m->n_h = 0;
 
     double t_stage = now_sec();
     m->arena_used = 0;
@@ -865,6 +974,7 @@ void model_decode(model *m, const int *tokens, int n, float *logits_out) {
     float *next = arena_alloc(m, (size_t)n * (size_t)D * 4);
     uint8_t *row_buf = arena_alloc(m, m->embd_row);
     for (int t = 0; t < n; t++) {
+        m->kv_tokens[pos0 + t] = tokens[t];
         read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
         q8_0_decode_row(row_buf, cur + (size_t)t * (size_t)D, D);
     }
@@ -883,15 +993,15 @@ void model_decode(model *m, const int *tokens, int n, float *logits_out) {
         float *attn = arena_alloc(m, (size_t)n * (size_t)D * 4);
         t_stage = now_sec();
         if (l->recurrent) {
-            attn_linear(m, l, norm, n, attn);
+            attn_linear(m, l, norm, n, n_keep, attn);
             m->t.deltanet += now_sec() - t_stage;
         } else {
             attn_full(m, l, norm, n, pos0, attn);
             m->t.attention += now_sec() - t_stage;
         }
 
-        // Only the last token's logits are used, so the last layer's FFN skips the rest.
-        const int crop = il == m->n_layer - 1 ? n - 1 : 0;
+        // Only the output rows are used, so the last layer's FFN skips the rest.
+        const int crop = il == m->n_layer - 1 ? n - n_output : 0;
         const int nf = n - crop;
         float *sa = arena_alloc(m, (size_t)nf * (size_t)D * 4);
         float *post = arena_alloc(m, (size_t)nf * (size_t)D * 4);
@@ -916,12 +1026,33 @@ void model_decode(model *m, const int *tokens, int n, float *logits_out) {
         float *tmp = cur; cur = next; next = tmp;
     }
 
-    // cur holds one row: the last token after the cropped last layer.
+    // cur holds the output rows after the cropped last layer.
     t_stage = now_sec();
-    float *final_row = arena_alloc(m, (size_t)D * 4);
-    rms_norm_mul(D, final_row, cur, m->output_norm, m->rms_eps);
-    mat_mul(m, &m->output, final_row, 1, logits_out);
+    m->h = arena_alloc(m, (size_t)n_output * (size_t)D * 4);
+    for (int t = 0; t < n_output; t++)
+        rms_norm_mul(D, m->h + (size_t)t * (size_t)D, cur + (size_t)t * (size_t)D, m->output_norm, m->rms_eps);
+    m->n_h = n_output;
     m->t.lm_head += now_sec() - t_stage;
 
     m->n_past += n;
+    m->n_kv_valid = m->n_past;
+}
+
+const float *model_row_h(const model *m, int row) {
+    if (row < 0 || row >= m->n_h) die("no output row %d: %d available", row, m->n_h);
+    return m->h + (size_t)row * (size_t)m->n_embd;
+}
+
+void model_row_logits(model *m, int row, float *logits) {
+    const float *h = model_row_h(m, row);
+    const double t0 = now_sec();
+    const size_t mark = m->arena_used;
+    mat_mul(m, &m->output, h, 1, logits);
+    m->arena_used = mark;
+    m->t.lm_head += now_sec() - t0;
+}
+
+void model_decode(model *m, const int *tokens, int n, float *logits_out) {
+    model_decode_rows(m, tokens, n, 1, 0);
+    model_row_logits(m, 0, logits_out);
 }
