@@ -78,6 +78,10 @@ PATTERNS = {
     "rss": rf"^peak rss\s+{NUM} GiB",
     "ref_prompt_tps": rf"^ref prompt \d+ tokens in [\d.]+ s \({NUM} tok/s",
     "ref_gen_tps": rf"generation \d+ tokens in [\d.]+ s \({NUM} tok/s",
+    "first_token": rf"^first token\s+{NUM} s",
+    "reused": rf"^prompt cache reused {NUM} of",
+    "pc_gib": rf"^prompt cache reused \d+ of \d+ tokens, wrote {NUM} GiB",
+    "pc_write_s": rf"^prompt cache reused \d+ of \d+ tokens, wrote [\d.]+ GiB in {NUM} s",
     "drafted": rf"^draft\s+{NUM} drafted",
     "accepted": rf"^draft\s+\d+ drafted, {NUM} accepted",
 }
@@ -173,6 +177,19 @@ def exp_stages(reps):
         settings.append((f"{p} warm", engine_cmd(p, 300, 8192, 8192, 512, ["--warm-tokens", 500]), None))
     run_matrix("stages", settings, reps, ["prompt_toks", "prompt_tps", "gen_toks", "gen_tps", "gen_hit", "busy_g",
                                           "gms:routing", "gms:experts", "gms:shared", "gms:deltanet", "gms:attention", "gms:lm_head", "gms:io", "gms:sampling", "gms:other", "gms:(pool wait)", "gms:(pool wake)"])
+
+
+def exp_reuse(reps):
+    # One final message changes between runs. Each process starts with an empty expert cache.
+    pc = f"{OUT}/reuse.pc"
+    seed = engine_cmd("agent", 16, 8192, 8192, 512, ["--prompt-cache", pc])
+    settings = [
+        ("no cache", engine_cmd("agent2", 16, 8192, 8192), None),
+        ("seed run", ["bash", "-c", f'rm -f {pc}; exec "$@"', "_"] + seed, None),
+        ("cached", engine_cmd("agent2", 16, 8192, 8192, 512, ["--prompt-cache", pc]), None),
+    ]
+    run_matrix("reuse", settings, reps, ["first_token", "prompt_s", "prompt_toks", "reused", "pc_gib", "pc_write_s", "gen_tps", "gen_hit"])
+    os.remove(pc)
 
 
 def exp_compare(reps):

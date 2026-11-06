@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "gguf.h"
 #include "model.h"
+#include "prompt_cache.h"
 #include "sampler.h"
 #include "tokenizer.h"
 #include "util.h"
@@ -8,8 +9,12 @@
 #include <string.h>
 #include <sys/resource.h>
 
+// About 66 MiB per checkpoint, so about 15 checkpoints.
+#define PROMPT_CACHE_BUDGET_MIB 1024
+#define PROMPT_CACHE_INTERVAL 128
+
 typedef struct {
-    const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts;
+    const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path;
     int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context;
     size_t cache_mib;
     float temp, top_p;
@@ -31,6 +36,7 @@ static void usage(void) {
         "  --seed N            (default 1)\n"
         "  --ignore-eos        keep generating past end of turn, for benchmarks\n"
         "  --stats             print memory and per-stage timing to stderr\n"
+        "  --prompt-cache FILE reuse the common prefix with the previous run, saved in FILE\n"
         "  --warm-tokens N     before timing, decode N tokens (the prompt, then greedy\n"
         "                      output) and reset the state, keeping the expert cache warm\n"
         "  --bench-fill-context N\n"
@@ -66,6 +72,7 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--seed")) a.seed = (uint64_t)atoll(VAL());
         else if (!strcmp(s, "--ignore-eos")) a.ignore_eos = 1;
         else if (!strcmp(s, "--stats")) a.stats = 1;
+        else if (!strcmp(s, "--prompt-cache")) a.prompt_cache_path = VAL();
         else if (!strcmp(s, "--warm-tokens")) a.warm_tokens = atoi(VAL());
         else if (!strcmp(s, "--bench-fill-context")) a.fill_context = atoi(VAL());
         else if (!strcmp(s, "--dump-tokens")) a.dump_tokens = VAL();
@@ -78,6 +85,8 @@ static args parse_args(int argc, char **argv) {
     if (!a.model || (!a.prompt && !a.prompt_file && !a.tokens_file)) usage();
     if (a.fill_context && (a.dump_logits || a.dump_layers || a.dump_experts))
         die("--bench-fill-context makes results meaningless, so it cannot be used with --dump-*");
+    if (a.prompt_cache_path && (a.warm_tokens || a.fill_context))
+        die("--prompt-cache cannot be used with --warm-tokens or --bench-fill-context");
     return a;
 }
 
@@ -133,13 +142,14 @@ static void print_phase_io(const char *name, const expert_stats *from, const exp
             (double)(to->bytes_read - from->bytes_read) / (1 << 30), to->io_seconds - from->io_seconds);
 }
 
-static void print_stats(const model *m, double t_load, const snapshot *s0, const snapshot *s1, const snapshot *s2, int n_prompt, int n_gen) {
+static void print_stats(const model *m, double t_start, double t_load, const snapshot *s0, const snapshot *s1, const snapshot *s2, int n_prompt, int n_gen) {
     const expert_stats s = s2->e;
     const double t_prompt = s1->wall - s0->wall, t_gen = s2->wall - s1->wall;
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
     const uint64_t total = s.hits + s.misses;
     fprintf(stderr, "\nload        %.2f s\n", t_load);
+    fprintf(stderr, "first token %.2f s after start\n", s1->wall - t_start);
     fprintf(stderr, "prompt      %d tokens in %.2f s (%.2f tok/s)\n", n_prompt, t_prompt, t_prompt > 0 ? n_prompt / t_prompt : 0);
     fprintf(stderr, "generation  %d tokens in %.2f s (%.2f tok/s)\n", n_gen, t_gen, t_gen > 0 ? n_gen / t_gen : 0);
     fprintf(stderr, "resident    %.2f GiB fixed tensors and state\n", (double)model_resident_bytes(m) / (1 << 30));
@@ -255,10 +265,23 @@ int main(int argc, char **argv) {
     if (a.dump_experts && !(f_experts = fopen(a.dump_experts, "wb"))) die_errno("open %s", a.dump_experts);
     model_set_debug(m, f_layers, f_experts);
 
+    prompt_cache *pc = NULL;
+    const uint64_t identity = gguf_identity(g);
+    if (a.prompt_cache_path) {
+        pc = pc_create(m, (size_t)PROMPT_CACHE_BUDGET_MIB << 20, PROMPT_CACHE_INTERVAL);
+        const char *err = pc_load(pc, a.prompt_cache_path, identity);
+        if (err) die("prompt cache %s refused: %s. Delete it to start over", a.prompt_cache_path, err);
+    }
+
     const snapshot s0 = take_snapshot(m, 0);
-    for (int i = 0; i < n_ids; i += a.n_ubatch) {
-        int n = n_ids - i < a.n_ubatch ? n_ids - i : a.n_ubatch;
-        model_decode(m, ids + i, n, logits);
+    int n_reused = 0;
+    if (pc) {
+        n_reused = pc_decode_prompt(pc, ids, n_ids, a.n_ubatch, logits);
+    } else {
+        for (int i = 0; i < n_ids; i += a.n_ubatch) {
+            int n = n_ids - i < a.n_ubatch ? n_ids - i : a.n_ubatch;
+            model_decode(m, ids + i, n, logits);
+        }
     }
     if (a.fill_context) model_bench_fill_context(m, n_start);
     const snapshot s1 = take_snapshot(m, 0);
@@ -278,12 +301,21 @@ int main(int argc, char **argv) {
             fflush(stdout);
         }
         model_decode(m, &tok, 1, logits);
+        if (pc) pc_after_token(pc);
         if (f_logits) fwrite(logits, 4, (size_t)nv, f_logits);
     }
     const snapshot s2 = take_snapshot(m, t_sampling);
     if (!a.fill_context) putchar('\n');
 
-    if (a.stats) print_stats(m, t_load, &s0, &s1, &s2, n_ids, n_gen);
+    if (a.stats) print_stats(m, t0, t_load, &s0, &s1, &s2, n_ids, n_gen);
+    if (pc) {
+        pc_checkpoint(pc);
+        const double ts = now_sec();
+        const uint64_t written = pc_save(pc, a.prompt_cache_path, identity);
+        if (a.stats) fprintf(stderr, "prompt cache reused %d of %d tokens, wrote %.2f GiB in %.2f s, %d checkpoints\n", n_reused, n_ids,
+                             (double)written / (1 << 30), now_sec() - ts, pc_n_checkpoints(pc));
+        pc_free(pc);
+    }
 
     if (f_logits) fclose(f_logits);
     if (f_layers) fclose(f_layers);

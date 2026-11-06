@@ -28,6 +28,7 @@ void model_free(model *m);
 int model_n_vocab(const model *m);
 int model_n_past(const model *m);
 int model_n_threads(const model *m);
+int model_n_ctx(const model *m);
 
 // Decodes tokens at the current position and writes the last token's logits.
 // n must not exceed n_ubatch, and the context must have room.
@@ -55,6 +56,20 @@ model_state *model_state_new(const model *m);
 void model_state_free(model_state *s);
 void model_state_save(const model *m, model_state *s);
 int model_state_load(model *m, const model_state *s);
+
+// For the prompt cache file. model_state_data returns the state's recurrent and conv
+// values as one block. model_state_set_position marks a block just filled from disk
+// as belonging to the first pos tokens of the current history.
+void *model_state_data(const model_state *s, size_t *bytes);
+void model_state_set_position(const model *m, model_state *s, int pos);
+
+// Tokens held by the valid KV cells. model_set_history replaces them, leaving the
+// position at 0 with cleared state. Their cells must be written by the caller.
+const int *model_history(const model *m, int *n);
+void model_set_history(model *m, const int *tokens, int n);
+size_t model_kv_cell_bytes(const model *m);
+void model_kv_cell_read(const model *m, int cell, void *out);
+void model_kv_cell_write(model *m, int cell, const void *in);
 
 // Clears KV position, recurrent state and conv state. The expert cache stays warm.
 void model_reset(model *m);

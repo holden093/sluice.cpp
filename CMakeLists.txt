@@ -14,7 +14,7 @@ set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 
 add_library(enginecore STATIC
     src/util.c src/gguf.c src/tables.c src/quant.c src/tokenizer.c
-    src/pool.c src/expert_cache.c src/model.c src/sampler.c)
+    src/pool.c src/expert_cache.c src/model.c src/sampler.c src/prompt_cache.c)
 target_include_directories(enginecore PUBLIC src)
 target_link_libraries(enginecore PUBLIC m pthread)
 
@@ -42,6 +42,10 @@ if(ENGINE_TEST_MODEL)
     target_compile_options(test_rollback PRIVATE -UNDEBUG)
     target_link_libraries(test_rollback PRIVATE enginecore)
     add_test(NAME rollback COMMAND test_rollback ${ENGINE_TEST_MODEL})
+    add_executable(test_prompt_cache tests/test_prompt_cache.c)
+    target_compile_options(test_prompt_cache PRIVATE -UNDEBUG)
+    target_link_libraries(test_prompt_cache PRIVATE enginecore)
+    add_test(NAME prompt_cache COMMAND test_prompt_cache ${ENGINE_TEST_MODEL})
     add_test(NAME cli
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_cli.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
 endif()

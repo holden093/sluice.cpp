@@ -182,3 +182,9 @@ void gguf_string_array(const gguf_kv *kv, const uint8_t **out) {
         p += 8 + n;
     }
 }
+
+uint64_t gguf_identity(const gguf *g) {
+    uint64_t h = 0xcbf29ce484222325ull ^ g->file_size;
+    for (size_t i = 0; i < g->header_size; i++) h = (h ^ g->header[i]) * 0x100000001b3ull;
+    return h;
+}

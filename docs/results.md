@@ -125,3 +125,18 @@ A state whose KV cells were overwritten is refused. Generation with `n_keep` = 0
 The difference is within noise. `ctest`, 5 of 5 passed, including the reference test (routing 0.8508 against a 0.8340 floor, layer cosine 0.981601 against 0.986164, logit cosine 0.994497 against 0.995361, top token 1.0).
 
 This quiet-machine run reached 17 tok/s, against 14.5 in Phase 1's context sweep at load 8, so load matters as much as many of the changes under test.
+
+## Phase 3: Prompt reuse
+
+Added `src/prompt_cache.c` and `--prompt-cache FILE`: checkpoints every 128 tokens and at each prompt's end, within a 1 GiB budget, which is 15 checkpoints at about 66 MiB each. When the budget is reached, older checkpoints are spaced more widely. The file has fixed offsets, so a save writes only changed cells and new checkpoints. It carries a model identity and CRC-32C checksums over the header, tokens, every KV cell and every checkpoint.
+
+`tests/test_prompt_cache.c`, real model: logits after reuse, after a changed ending, from the live state and after loading the file all had a max difference of 0 from decoding from scratch. Refused with an error: another model, another version, and a corrupt header, token history, KV cell or checkpoint, and a truncated file. A second save with no changes wrote 0 bytes.
+
+`python3 -I tools/bench.py reuse 3`, agent prompt of 1,252 tokens with its final message changed (the first differing token is number 1181), 8.2 GiB cache, 3 rounds, load about 8. Every process starts with an empty expert cache:
+
+| Setting | Seconds to first token | Prompt s | Tokens reused | Cache file writes GiB |
+|---|---|---|---|---|
+| No cache | 39.66 (39.57-41.60) | 38.60 (38.54-40.60) | 0 | none |
+| Cached | 6.70 (6.24-6.70) | 4.89 (4.81-4.90) | 1,152 | 0.12 |
+
+This is 83% less time to first token. The cached run decoded 100 tokens. Reuse resumes from the latest checkpoint before the change, so up to 127 unchanged tokens can be decoded again. The first run, which fills the file, wrote 0.70 GiB in 0.68 s. `ctest`: 6 of 6 passed.

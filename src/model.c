@@ -332,6 +332,7 @@ void model_free(model *m) {
 int model_n_vocab(const model *m) { return m->n_vocab; }
 int model_n_past(const model *m) { return m->n_past; }
 int model_n_threads(const model *m) { return m->n_threads; }
+int model_n_ctx(const model *m) { return m->n_ctx; }
 expert_stats model_expert_stats(const model *m) {
     expert_stats t = {0};
     for (int i = 0; i < m->n_caches; i++) {
@@ -402,46 +403,101 @@ void model_rollback(model *m, int n) {
 struct model_state {
     int n_past;
     int *tokens;
-    char *conv, *dn; // one block per recurrent layer, in layer order
+    char *data;      // per recurrent layer, in layer order: conv, then dn
+    size_t bytes;
 };
 
 model_state *model_state_new(const model *m) {
     model_state *s = xcalloc(1, sizeof *s);
     s->tokens = xmalloc((size_t)m->n_ctx * sizeof(int));
-    s->conv = xaligned((size_t)m->n_recurrent * m->conv_bytes);
-    s->dn = xaligned((size_t)m->n_recurrent * m->dn_bytes);
+    s->bytes = (size_t)m->n_recurrent * (m->conv_bytes + m->dn_bytes);
+    s->data = xaligned(s->bytes);
     return s;
 }
 
 void model_state_free(model_state *s) {
     free(s->tokens);
-    free(s->conv);
-    free(s->dn);
+    free(s->data);
     free(s);
 }
 
 void model_state_save(const model *m, model_state *s) {
     s->n_past = m->n_past;
     memcpy(s->tokens, m->kv_tokens, (size_t)m->n_past * sizeof(int));
-    int r = 0;
+    char *p = s->data;
     for (int il = 0; il < m->n_layer; il++) {
         const layer *l = &m->layers[il];
         if (!l->recurrent) continue;
-        memcpy(s->conv + (size_t)r * m->conv_bytes, l->conv_state, m->conv_bytes);
-        memcpy(s->dn + (size_t)r * m->dn_bytes, l->dn_state, m->dn_bytes);
-        r++;
+        memcpy(p, l->conv_state, m->conv_bytes);
+        memcpy(p + m->conv_bytes, l->dn_state, m->dn_bytes);
+        p += m->conv_bytes + m->dn_bytes;
+    }
+}
+
+void *model_state_data(const model_state *s, size_t *bytes) {
+    *bytes = s->bytes;
+    return s->data;
+}
+
+void model_state_set_position(const model *m, model_state *s, int pos) {
+    s->n_past = pos;
+    memcpy(s->tokens, m->kv_tokens, (size_t)pos * sizeof(int));
+}
+
+const int *model_history(const model *m, int *n) {
+    *n = m->n_kv_valid;
+    return m->kv_tokens;
+}
+
+void model_set_history(model *m, const int *tokens, int n) {
+    if (n > m->n_ctx) die("history of %d tokens exceeds context %d", n, m->n_ctx);
+    model_reset(m);
+    if (n) memcpy(m->kv_tokens, tokens, (size_t)n * sizeof(int));
+    m->n_kv_valid = n;
+    m->n_h = 0;
+}
+
+size_t model_kv_cell_bytes(const model *m) {
+    size_t layers = 0;
+    for (int il = 0; il < m->n_layer; il++) layers += !m->layers[il].recurrent;
+    return layers * 2 * (size_t)m->n_head_kv * (size_t)m->head_dim * sizeof(uint16_t);
+}
+
+void model_kv_cell_read(const model *m, int cell, void *out) {
+    const size_t stride = (size_t)m->n_head_kv * (size_t)m->head_dim;
+    char *p = out;
+    for (int il = 0; il < m->n_layer; il++) {
+        const layer *l = &m->layers[il];
+        if (l->recurrent) continue;
+        memcpy(p, l->kv_k + (size_t)cell * stride, stride * sizeof(uint16_t));
+        p += stride * sizeof(uint16_t);
+        memcpy(p, l->kv_v + (size_t)cell * stride, stride * sizeof(uint16_t));
+        p += stride * sizeof(uint16_t);
+    }
+}
+
+void model_kv_cell_write(model *m, int cell, const void *in) {
+    const size_t stride = (size_t)m->n_head_kv * (size_t)m->head_dim;
+    const char *p = in;
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->layers[il];
+        if (l->recurrent) continue;
+        memcpy(l->kv_k + (size_t)cell * stride, p, stride * sizeof(uint16_t));
+        p += stride * sizeof(uint16_t);
+        memcpy(l->kv_v + (size_t)cell * stride, p, stride * sizeof(uint16_t));
+        p += stride * sizeof(uint16_t);
     }
 }
 
 int model_state_load(model *m, const model_state *s) {
     if (s->n_past > m->n_kv_valid || memcmp(s->tokens, m->kv_tokens, (size_t)s->n_past * sizeof(int)) != 0) return 0;
-    int r = 0;
+    const char *p = s->data;
     for (int il = 0; il < m->n_layer; il++) {
         layer *l = &m->layers[il];
         if (!l->recurrent) continue;
-        memcpy(l->conv_state, s->conv + (size_t)r * m->conv_bytes, m->conv_bytes);
-        memcpy(l->dn_state, s->dn + (size_t)r * m->dn_bytes, m->dn_bytes);
-        r++;
+        memcpy(l->conv_state, p, m->conv_bytes);
+        memcpy(l->dn_state, p + m->conv_bytes, m->dn_bytes);
+        p += m->conv_bytes + m->dn_bytes;
     }
     m->n_past = s->n_past;
     m->n_kept = 0;

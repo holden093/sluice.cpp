@@ -2,7 +2,7 @@
 
 A C inference engine for Qwen3.6-35B-A3B (GGUF arch `qwen35moe`), built for one laptop: Core Ultra 7 258V, 32 GiB RAM, PCIe 4 NVMe. It keeps routed experts in a fixed-size RAM cache and streams the rest from NVMe with `O_DIRECT`, so its memory use is set by you and page-cache eviction cannot slow it down.
 
-The CLI generates text. MTP, a server, prompt caching and iGPU offload are not implemented yet. See the [plan](docs/plan.md).
+The CLI generates text and can reuse a shared prompt prefix between runs with `--prompt-cache FILE`. MTP, a server and iGPU offload are not implemented yet. See the [plan](docs/plan.md).
 
 ## Build and run
 

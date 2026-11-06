@@ -2,6 +2,7 @@
 #include "util.h"
 
 #include <errno.h>
+#include <immintrin.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -83,4 +84,16 @@ double now_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+uint32_t crc32c(const void *data, size_t n) {
+    const unsigned char *p = data;
+    uint64_t c = 0xFFFFFFFFu;
+    for (; n >= 8; n -= 8, p += 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        c = _mm_crc32_u64(c, v);
+    }
+    for (; n; n--, p++) c = _mm_crc32_u8((uint32_t)c, *p);
+    return (uint32_t)c ^ 0xFFFFFFFFu;
 }
