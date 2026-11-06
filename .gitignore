@@ -1,0 +1,10 @@
+# Model weights
+*.gguf
+*.gguf.part
+
+# Build output, including test dumps
+build/
+build-*/
+
+# llama.cpp checkout, recreated by tools/build_reference.sh
+reference/

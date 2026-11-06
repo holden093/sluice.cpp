@@ -1,0 +1,36 @@
+cmake_minimum_required(VERSION 3.20)
+project(engine C)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_EXTENSIONS ON)
+
+# Built for this machine only: AVX-VNNI-INT8 and F16C are required.
+add_compile_options(-march=native -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
+set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
+
+add_library(enginecore STATIC
+    src/util.c src/gguf.c src/tables.c src/quant.c src/tokenizer.c
+    src/pool.c src/expert_cache.c src/model.c)
+target_include_directories(enginecore PUBLIC src)
+target_link_libraries(enginecore PUBLIC m pthread)
+
+add_executable(engine src/main.c)
+target_link_libraries(engine PRIVATE enginecore)
+
+enable_testing()
+
+# assert() must stay active in tests, whatever the build type.
+add_executable(test_expert_cache tests/test_expert_cache.c)
+target_compile_options(test_expert_cache PRIVATE -UNDEBUG)
+target_link_libraries(test_expert_cache PRIVATE enginecore)
+add_test(NAME expert_cache COMMAND test_expert_cache)
+
+# Pass -DENGINE_TEST_MODEL=path.gguf after running tools/build_reference.sh.
+if(ENGINE_TEST_MODEL)
+    add_test(NAME reference
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+endif()

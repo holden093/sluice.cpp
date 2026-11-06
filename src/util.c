@@ -1,0 +1,86 @@
+#define _GNU_SOURCE
+#include "util.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+void die(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("error: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    exit(1);
+}
+
+void die_errno(const char *fmt, ...) {
+    int e = errno;
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("error: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, ": %s\n", strerror(e));
+    va_end(ap);
+    exit(1);
+}
+
+void *xmalloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p) die("out of memory allocating %zu bytes", n);
+    return p;
+}
+
+void *xcalloc(size_t n, size_t sz) {
+    void *p = calloc(n ? n : 1, sz ? sz : 1);
+    if (!p) die("out of memory allocating %zu bytes", n * sz);
+    return p;
+}
+
+char *xstrdup(const char *s) {
+    char *p = strdup(s);
+    if (!p) die("out of memory");
+    return p;
+}
+
+void *xaligned(size_t n) {
+    void *p = NULL;
+    if (posix_memalign(&p, 64, n ? n : 64)) die("out of memory allocating %zu bytes", n);
+    return p;
+}
+
+void *map_locked(size_t n) {
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) die_errno("mmap %zu bytes", n);
+    madvise(p, n, MADV_HUGEPAGE);
+    if (mlock2(p, n, MLOCK_ONFAULT)) {
+        // Inference still works unlocked. It can only get slower under memory pressure.
+        fprintf(stderr, "warning: mlock2 failed (%s), memory can be swapped\n", strerror(errno));
+    }
+    return p;
+}
+
+void read_full(int fd, void *buf, size_t n, uint64_t off) {
+    char *p = buf;
+    while (n) {
+        ssize_t r = pread(fd, p, n, (off_t)off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            die_errno("pread at offset %llu", (unsigned long long)off);
+        }
+        if (r == 0) die("unexpected end of file at offset %llu", (unsigned long long)off);
+        p += r;
+        off += (uint64_t)r;
+        n -= (size_t)r;
+    }
+}
+
+double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}

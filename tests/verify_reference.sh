@@ -1,0 +1,21 @@
+#!/bin/bash
+# End-to-end check against llama.cpp: tokenizer, routing, layers and logits.
+# Usage: tests/verify_reference.sh model.gguf [build dir]. Needs tools/build_reference.sh first.
+set -eu
+model=$1
+build=${2:-build}
+here=$(cd "$(dirname "$0")" && pwd)
+out=$build/verify
+mkdir -p "$out"
+
+"$build/engine" -m "$model" -f "$here/data/tok_corpus.txt" --dump-tokens "$out/corpus.ids"
+cmp "$out/corpus.ids" "$here/data/tok_corpus.ids"
+echo "tokenizer: PASS"
+
+prompt=$here/data/verify_prompt.txt
+"$build/engine" -m "$model" -f "$prompt" --dump-tokens "$out/p.ids"
+"$build/ref_dump" "$model" "$out/p.ids" 16 512 "$out/ref" 2>&1 | grep 'ref prompt'
+GGML_CPU_TILED_MM=0 "$build/ref_dump" "$model" "$out/p.ids" 16 512 "$out/noise" 2>&1 | grep 'ref prompt'
+"$build/engine" -m "$model" --tokens "$out/p.ids" -n 16 --temp 0 -c 4096 --cache-mib 6144 --stats \
+    --dump-logits "$out/eng.logits" --dump-layers "$out/eng.layers" --dump-experts "$out/eng.experts" >/dev/null
+python3 -I "$here/compare_logits.py" "$out/eng" "$out/ref" "$out/noise"

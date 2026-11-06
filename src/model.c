@@ -1,0 +1,864 @@
+// Forward pass of Qwen3.5/3.6 MoE (GGUF arch qwen35moe). The math follows
+// llama.cpp's src/models/qwen35moe.cpp and delta-net-base.cpp.
+//
+// Shapes: every activation matrix is [n_tokens][dim], one row per token.
+#define _GNU_SOURCE
+#include "model.h"
+#include "quant.h"
+#include "util.h"
+
+#include <fcntl.h>
+#include <math.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define N_ROUTED 8
+#define ROWS_PER_TASK 64
+
+// Softmax attention weights below this share of the max are skipped when
+// mixing values. They cannot change the result in F32 and they are most of the cost.
+#define ATTN_SKIP 1e-7f
+
+typedef struct {
+    const gguf_tensor *t;
+    uint8_t *data;
+    int n_in, n_out;
+    size_t row_bytes;
+    quant_dot_fn dot;
+} matrix;
+
+typedef struct {
+    int recurrent;
+    float *attn_norm, *post_norm;
+
+    // Linear attention (Gated DeltaNet)
+    matrix wqkv, wqkv_gate, ssm_beta, ssm_alpha, ssm_out;
+    float *ssm_conv1d; // [channels][kernel]
+    float *ssm_dt, *ssm_a, *ssm_norm;
+    float *conv_state; // [channels][kernel - 1]
+    float *dn_state;   // [heads][S][S]
+
+    // Full attention
+    matrix wq, wk, wv, wo;
+    float *q_norm, *k_norm;
+    uint16_t *kv_k, *kv_v; // [ctx][heads_kv][head_dim]
+
+    // MoE
+    matrix gate_inp, gate_shexp, up_shexp, down_shexp;
+    float *gate_inp_shexp;
+    uint32_t type_gate, type_up, type_down;
+    size_t row_gate, row_up, row_down;
+    quant_dot_fn dot_gate, dot_up, dot_down;
+} layer;
+
+struct model {
+    pool *pool;
+    int n_threads;
+    int n_vocab, n_embd, n_layer, n_expert, n_ff;
+    int n_head, n_head_kv, head_dim;
+    int ssm_state, ssm_groups, ssm_vheads, ssm_kernel, ssm_inner;
+    float rms_eps, freq_base;
+    int n_rot;
+    int n_ctx, n_ubatch, n_past;
+
+    int embd_fd;
+    uint64_t embd_off;
+    size_t embd_row;
+
+    layer *layers;
+    float *output_norm;
+    matrix output;
+    // One pool per expert size, since a cache has a single slot size.
+    expert_cache **caches;
+    int n_caches;
+    int *layer_cache, *layer_local; // per layer: pool index, index within pool
+    size_t resident;
+
+    uint8_t *arena;
+    size_t arena_cap, arena_used;
+    float **attn_scores; // per thread, [n_ctx]
+
+    FILE *dbg_layer, *dbg_experts;
+};
+
+//
+// Arena: scratch for one decode. Pages are only committed when touched.
+//
+
+static void *arena_alloc(model *m, size_t n) {
+    size_t a = (m->arena_used + 63) & ~(size_t)63;
+    if (a + n > m->arena_cap) die("scratch arena exhausted: reduce --ubatch");
+    m->arena_used = a + n;
+    return m->arena + a;
+}
+
+//
+// Loading
+//
+
+static const gguf_tensor *need_tensor(const gguf *g, const char *name) {
+    const gguf_tensor *t = gguf_find_tensor(g, name);
+    if (!t) die("model is missing tensor %s", name);
+    return t;
+}
+
+static void *load_bytes(model *m, int fd, const gguf_tensor *t) {
+    void *p = xaligned(t->size);
+    read_full(fd, p, t->size, t->offset);
+    m->resident += t->size;
+    return p;
+}
+
+static float *load_f32(model *m, int fd, const gguf *g, const char *name) {
+    const gguf_tensor *t = need_tensor(g, name);
+    if (t->type != T_F32) die("tensor %s: expected F32, found type %u", name, t->type);
+    return load_bytes(m, fd, t);
+}
+
+static void load_matrix(model *m, int fd, const gguf *g, const char *name, matrix *out) {
+    const gguf_tensor *t = need_tensor(g, name);
+    out->t = t;
+    out->n_in = (int)t->ne[0];
+    out->n_out = (int)t->ne[1];
+    out->row_bytes = gguf_row_bytes(t->type, t->ne[0]);
+    out->dot = quant_dot_for(t->type);
+    out->data = load_bytes(m, fd, t);
+}
+
+static void layer_name(char *buf, size_t cap, int il, const char *suffix) { snprintf(buf, cap, "blk.%d.%s", il, suffix); }
+
+// Groups layers by expert size and splits the budget by each group's share of the
+// model. A pool that would be too small for one whole layer gets that much anyway.
+static void create_caches(model *m, const char *path, size_t budget, const expert_layer_spec *specs) {
+    m->caches = xcalloc((size_t)m->n_layer, sizeof *m->caches);
+    m->layer_cache = xcalloc((size_t)m->n_layer, sizeof(int));
+    m->layer_local = xcalloc((size_t)m->n_layer, sizeof(int));
+    uint64_t *group_bytes = xcalloc((size_t)m->n_layer, sizeof(uint64_t));
+    uint64_t *group_key = xcalloc((size_t)m->n_layer, sizeof(uint64_t));
+    uint64_t total = 0;
+    int n_groups = 0;
+
+    for (int il = 0; il < m->n_layer; il++) {
+        const expert_layer_spec *s = &specs[il];
+        const uint64_t key = (uint64_t)s->gate_bytes + s->up_bytes + s->down_bytes;
+        int g = 0;
+        while (g < n_groups && group_key[g] != key) g++;
+        if (g == n_groups) group_key[n_groups++] = key;
+        m->layer_cache[il] = g;
+        group_bytes[g] += key * (uint64_t)m->n_expert;
+        total += key * (uint64_t)m->n_expert;
+    }
+
+    expert_layer_spec *sub = xcalloc((size_t)m->n_layer, sizeof *sub);
+    for (int g = 0; g < n_groups; g++) {
+        int n_sub = 0;
+        for (int il = 0; il < m->n_layer; il++) {
+            if (m->layer_cache[il] != g) continue;
+            m->layer_local[il] = n_sub;
+            sub[n_sub++] = specs[il];
+        }
+        size_t share = (size_t)((double)budget * ((double)group_bytes[g] / (double)total));
+        const size_t one_layer = (size_t)(group_key[g] + 3 * 8192) * (size_t)m->n_expert;
+        if (share < one_layer) share = one_layer;
+        m->caches[g] = ec_create(m->pool, path, share, n_sub, m->n_expert, sub);
+    }
+    m->n_caches = n_groups;
+    free(sub);
+    free(group_bytes);
+    free(group_key);
+}
+
+model *model_load(const char *path, const gguf *g, const model_params *p) {
+    model *m = xcalloc(1, sizeof *m);
+    m->n_threads = p->n_threads;
+    m->pool = pool_create(p->n_threads);
+    m->n_ctx = p->n_ctx;
+    m->n_ubatch = p->n_ubatch;
+
+    const gguf_kv *arch = gguf_find_kv(g, "general.architecture");
+    if (!arch) die("model has no architecture key");
+    uint64_t alen;
+    memcpy(&alen, arch->data, 8);
+    if (alen != 9 || memcmp(arch->data + 8, "qwen35moe", 9) != 0) die("only the qwen35moe architecture is supported");
+
+    m->n_embd = (int)gguf_u32(g, "qwen35moe.embedding_length");
+    m->n_expert = (int)gguf_u32(g, "qwen35moe.expert_count");
+    m->n_ff = (int)gguf_u32(g, "qwen35moe.expert_feed_forward_length");
+    m->n_head = (int)gguf_u32(g, "qwen35moe.attention.head_count");
+    m->n_head_kv = (int)gguf_u32(g, "qwen35moe.attention.head_count_kv");
+    m->head_dim = (int)gguf_u32(g, "qwen35moe.attention.key_length");
+    m->ssm_state = (int)gguf_u32(g, "qwen35moe.ssm.state_size");
+    m->ssm_groups = (int)gguf_u32(g, "qwen35moe.ssm.group_count");
+    m->ssm_vheads = (int)gguf_u32(g, "qwen35moe.ssm.time_step_rank");
+    m->ssm_kernel = (int)gguf_u32(g, "qwen35moe.ssm.conv_kernel");
+    m->ssm_inner = (int)gguf_u32(g, "qwen35moe.ssm.inner_size");
+    m->rms_eps = gguf_f32(g, "qwen35moe.attention.layer_norm_rms_epsilon");
+    m->freq_base = gguf_f32(g, "qwen35moe.rope.freq_base");
+    m->n_rot = (int)gguf_u32(g, "qwen35moe.rope.dimension_count");
+
+    uint32_t n_block = gguf_u32(g, "qwen35moe.block_count");
+    uint32_t n_mtp = gguf_find_kv(g, "qwen35moe.nextn_predict_layers") ? gguf_u32(g, "qwen35moe.nextn_predict_layers") : 0;
+    m->n_layer = (int)(n_block - n_mtp);
+    uint32_t attn_every = gguf_u32(g, "qwen35moe.full_attention_interval");
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) die_errno("open %s", path);
+
+    const gguf_tensor *embd = need_tensor(g, "token_embd.weight");
+    if (embd->type != T_Q8_0) die("token_embd.weight: expected Q8_0");
+    m->n_vocab = (int)embd->ne[1];
+    m->embd_fd = fd;
+    m->embd_off = embd->offset;
+    m->embd_row = gguf_row_bytes(embd->type, embd->ne[0]);
+
+    m->layers = xcalloc((size_t)m->n_layer, sizeof *m->layers);
+    expert_layer_spec *specs = xcalloc((size_t)m->n_layer, sizeof *specs);
+    char buf[128];
+
+#define F32(field, suffix) (layer_name(buf, sizeof buf, il, suffix), l->field = load_f32(m, fd, g, buf))
+#define MAT(field, suffix) (layer_name(buf, sizeof buf, il, suffix), load_matrix(m, fd, g, buf, &l->field))
+
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->layers[il];
+        l->recurrent = (uint32_t)(il + 1) % attn_every != 0;
+        F32(attn_norm, "attn_norm.weight");
+        F32(post_norm, "post_attention_norm.weight");
+        MAT(gate_inp, "ffn_gate_inp.weight");
+        MAT(gate_shexp, "ffn_gate_shexp.weight");
+        MAT(up_shexp, "ffn_up_shexp.weight");
+        MAT(down_shexp, "ffn_down_shexp.weight");
+        F32(gate_inp_shexp, "ffn_gate_inp_shexp.weight");
+
+        if (l->recurrent) {
+            MAT(wqkv, "attn_qkv.weight");
+            MAT(wqkv_gate, "attn_gate.weight");
+            MAT(ssm_beta, "ssm_beta.weight");
+            MAT(ssm_alpha, "ssm_alpha.weight");
+            MAT(ssm_out, "ssm_out.weight");
+            F32(ssm_conv1d, "ssm_conv1d.weight");
+            F32(ssm_dt, "ssm_dt.bias");
+            F32(ssm_a, "ssm_a");
+            F32(ssm_norm, "ssm_norm.weight");
+            size_t conv_bytes = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
+            size_t s_bytes = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
+            l->conv_state = xaligned(conv_bytes);
+            memset(l->conv_state, 0, conv_bytes);
+            l->dn_state = xaligned(s_bytes);
+            memset(l->dn_state, 0, s_bytes);
+            m->resident += conv_bytes + s_bytes;
+        } else {
+            MAT(wq, "attn_q.weight");
+            MAT(wk, "attn_k.weight");
+            MAT(wv, "attn_v.weight");
+            MAT(wo, "attn_output.weight");
+            F32(q_norm, "attn_q_norm.weight");
+            F32(k_norm, "attn_k_norm.weight");
+            size_t kv_bytes = (size_t)p->n_ctx * (size_t)(m->n_head_kv * m->head_dim) * sizeof(uint16_t);
+            l->kv_k = map_locked(kv_bytes);
+            l->kv_v = map_locked(kv_bytes);
+        }
+
+        const gguf_tensor *g_e, *u_e, *d_e;
+        layer_name(buf, sizeof buf, il, "ffn_gate_exps.weight");
+        g_e = need_tensor(g, buf);
+        layer_name(buf, sizeof buf, il, "ffn_up_exps.weight");
+        u_e = need_tensor(g, buf);
+        layer_name(buf, sizeof buf, il, "ffn_down_exps.weight");
+        d_e = need_tensor(g, buf);
+        l->type_gate = g_e->type;
+        l->type_up = u_e->type;
+        l->type_down = d_e->type;
+        l->row_gate = gguf_row_bytes(g_e->type, g_e->ne[0]);
+        l->row_up = gguf_row_bytes(u_e->type, u_e->ne[0]);
+        l->row_down = gguf_row_bytes(d_e->type, d_e->ne[0]);
+        l->dot_gate = quant_dot_for(g_e->type);
+        l->dot_up = quant_dot_for(u_e->type);
+        l->dot_down = quant_dot_for(d_e->type);
+        specs[il] = (expert_layer_spec){
+            .gate_off = g_e->offset, .gate_bytes = (uint32_t)(g_e->size / (uint64_t)m->n_expert),
+            .up_off = u_e->offset, .up_bytes = (uint32_t)(u_e->size / (uint64_t)m->n_expert),
+            .down_off = d_e->offset, .down_bytes = (uint32_t)(d_e->size / (uint64_t)m->n_expert),
+        };
+    }
+#undef F32
+#undef MAT
+
+    m->output_norm = load_f32(m, fd, g, "output_norm.weight");
+    load_matrix(m, fd, g, "output.weight", &m->output);
+
+    create_caches(m, path, p->expert_cache_bytes, specs);
+    free(specs);
+
+    m->arena_cap = (size_t)1 << 36; // virtual reservation
+    m->arena = mmap(NULL, m->arena_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m->arena == MAP_FAILED) die_errno("mmap scratch arena");
+
+    m->attn_scores = xcalloc((size_t)p->n_threads, sizeof *m->attn_scores);
+    for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * sizeof(float));
+    return m;
+}
+
+void model_free(model *m) {
+    pool_destroy(m->pool);
+    for (int i = 0; i < m->n_caches; i++) ec_destroy(m->caches[i]);
+    free(m->caches);
+    free(m->layer_cache);
+    free(m->layer_local);
+    close(m->embd_fd);
+    munmap(m->arena, m->arena_cap);
+    for (int i = 0; i < m->n_threads; i++) free(m->attn_scores[i]);
+    free(m->attn_scores);
+    free(m->layers);
+    free(m);
+}
+
+int model_n_vocab(const model *m) { return m->n_vocab; }
+int model_n_past(const model *m) { return m->n_past; }
+expert_stats model_expert_stats(const model *m) {
+    expert_stats t = {0};
+    for (int i = 0; i < m->n_caches; i++) {
+        const expert_stats s = ec_stats(m->caches[i]);
+        t.hits += s.hits;
+        t.misses += s.misses;
+        t.evictions += s.evictions;
+        t.bytes_read += s.bytes_read;
+        t.io_seconds += s.io_seconds;
+        t.pool_bytes += (size_t)s.slots * s.slot_bytes;
+        t.used_bytes += (size_t)s.slots_used * s.slot_bytes;
+    }
+    return t;
+}
+size_t model_resident_bytes(const model *m) { return m->resident; }
+void model_set_debug(model *m, FILE *layer_out, FILE *experts_out) { m->dbg_layer = layer_out; m->dbg_experts = experts_out; }
+
+//
+// Matrix multiply: out[t][r] = dot(row r of m, in[t])
+//
+
+typedef struct {
+    const matrix *w;
+    int n;
+    const float *in;
+    float *out;
+    uint8_t *q;
+    size_t qbytes;
+} mm_ctx;
+
+static void mm_quant_task(void *arg, int task, int thread) {
+    (void)thread;
+    mm_ctx *c = arg;
+    quant_input(c->w->t->type, c->in + (size_t)task * (size_t)c->w->n_in, c->q + (size_t)task * c->qbytes, c->w->n_in);
+}
+
+static void mm_row_task(void *arg, int task, int thread) {
+    (void)thread;
+    mm_ctx *c = arg;
+    const matrix *w = c->w;
+    int r0 = task * ROWS_PER_TASK;
+    int r1 = r0 + ROWS_PER_TASK < w->n_out ? r0 + ROWS_PER_TASK : w->n_out;
+    for (int t = 0; t < c->n; t++) {
+        const uint8_t *q = c->q + (size_t)t * c->qbytes;
+        float *o = c->out + (size_t)t * (size_t)w->n_out;
+        for (int r = r0; r < r1; r++) o[r] = w->dot(w->n_in, w->data + (size_t)r * w->row_bytes, q);
+    }
+}
+
+static void mat_mul(model *m, const matrix *w, const float *in, int n, float *out) {
+    mm_ctx c = {.w = w, .n = n, .in = in, .out = out};
+    c.qbytes = quant_input_bytes(w->t->type, w->n_in);
+    c.q = arena_alloc(m, c.qbytes * (size_t)n);
+    pool_run(m->pool, mm_quant_task, &c, n);
+    pool_run(m->pool, mm_row_task, &c, (w->n_out + ROWS_PER_TASK - 1) / ROWS_PER_TASK);
+}
+
+// rms_norm(x) * w, per row of dim values.
+static void rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps) {
+    double sum = 0;
+    for (int i = 0; i < dim; i++) sum += (double)(x[i] * x[i]);
+    const float scale = 1.0f / sqrtf((float)(sum / dim) + eps);
+    if (w) for (int i = 0; i < dim; i++) y[i] = x[i] * scale * w[i];
+    else for (int i = 0; i < dim; i++) y[i] = x[i] * scale;
+}
+
+//
+// Gated DeltaNet
+//
+
+typedef struct {
+    model *m;
+    layer *l;
+    int n;
+    float *qkv;    // [n][inner + 2*groups*state], after conv and silu
+    float *gamma;  // [n][vheads], exp argument
+    float *beta;   // [n][vheads]
+    float *out;    // [n][vheads][state]
+} gdn_ctx;
+
+static void gdn_task(void *arg, int h, int thread) {
+    (void)thread;
+    gdn_ctx *c = arg;
+    model *m = c->m;
+    const int S = m->ssm_state;
+    const int G = m->ssm_groups;
+    const int row = m->ssm_inner + 2 * G * S;
+    float *state = c->l->dn_state + (size_t)h * (size_t)S * (size_t)S;
+    const float scale = 1.0f / sqrtf((float)S);
+    float delta[S];
+
+    for (int t = 0; t < c->n; t++) {
+        const float *base = c->qkv + (size_t)t * (size_t)row;
+        const float *q = base + (h % G) * S;
+        const float *k = base + G * S + (h % G) * S;
+        const float *v = base + 2 * G * S + h * S;
+        float *o = c->out + ((size_t)t * (size_t)m->ssm_vheads + (size_t)h) * (size_t)S;
+
+        vec_scale(S * S, state, expf(c->gamma[(size_t)t * (size_t)m->ssm_vheads + (size_t)h]));
+        const float b = c->beta[(size_t)t * (size_t)m->ssm_vheads + (size_t)h];
+        for (int j = 0; j < S; j++) delta[j] = (v[j] - vec_dot(S, state + j * S, k)) * b;
+        for (int j = 0; j < S; j++) vec_mad(S, state + j * S, k, delta[j]);
+        for (int j = 0; j < S; j++) o[j] = vec_dot(S, state + j * S, q) * scale;
+    }
+}
+
+typedef struct {
+    const layer *l;
+    int n, K, channels;
+    const float *in; // [channels][K - 1 + n]
+    float *out;      // [n][channels]
+} conv_ctx;
+
+static void conv_task(void *arg, int task, int thread) {
+    (void)thread;
+    conv_ctx *c = arg;
+    const int cols = c->K - 1 + c->n;
+    int c0 = task * 256;
+    int c1 = c0 + 256 < c->channels ? c0 + 256 : c->channels;
+    for (int ch = c0; ch < c1; ch++) {
+        const float *w = c->l->ssm_conv1d + (size_t)ch * (size_t)c->K;
+        const float *s = c->in + (size_t)ch * (size_t)cols;
+        for (int t = 0; t < c->n; t++) {
+            float sum = 0;
+            for (int i = 0; i < c->K; i++) sum += s[t + i] * w[i];
+            c->out[(size_t)t * (size_t)c->channels + (size_t)ch] = sum;
+        }
+    }
+}
+
+static float softplus(float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
+
+static void attn_linear(model *m, layer *l, const float *x, int n, float *out) {
+    const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads;
+    const int channels = m->ssm_inner + 2 * G * S;
+    const int K = m->ssm_kernel;
+
+    float *qkv = arena_alloc(m, (size_t)n * (size_t)channels * 4);
+    mat_mul(m, &l->wqkv, x, n, qkv);
+    float *z = arena_alloc(m, (size_t)n * (size_t)m->ssm_inner * 4);
+    mat_mul(m, &l->wqkv_gate, x, n, z);
+
+    float *beta = arena_alloc(m, (size_t)n * (size_t)V * 4);
+    mat_mul(m, &l->ssm_beta, x, n, beta);
+    vec_sigmoid(n * V, beta, beta);
+
+    float *gamma = arena_alloc(m, (size_t)n * (size_t)V * 4);
+    mat_mul(m, &l->ssm_alpha, x, n, gamma);
+    for (int t = 0; t < n; t++)
+        for (int h = 0; h < V; h++)
+            gamma[t * V + h] = softplus(gamma[t * V + h] + l->ssm_dt[h]) * l->ssm_a[h];
+
+    // Conv over [saved state, this batch], then store the last K-1 values per channel.
+    const int cols = K - 1 + n;
+    float *conv_in = arena_alloc(m, (size_t)channels * (size_t)cols * 4);
+    for (int ch = 0; ch < channels; ch++) {
+        float *row = conv_in + (size_t)ch * (size_t)cols;
+        memcpy(row, l->conv_state + (size_t)ch * (size_t)(K - 1), (size_t)(K - 1) * 4);
+        for (int t = 0; t < n; t++) row[K - 1 + t] = qkv[(size_t)t * (size_t)channels + (size_t)ch];
+        memcpy(l->conv_state + (size_t)ch * (size_t)(K - 1), row + n, (size_t)(K - 1) * 4);
+    }
+    float *conv = arena_alloc(m, (size_t)n * (size_t)channels * 4);
+    conv_ctx cc = {l, n, K, channels, conv_in, conv};
+    pool_run(m->pool, conv_task, &cc, (channels + 255) / 256);
+    vec_silu(n * channels, conv, conv);
+
+    // L2-normalize q and k per head: rms_norm with eps/n, then scale by 1/sqrt(n).
+    const float eps_l2 = m->rms_eps / (float)S;
+    const float l2_scale = 1.0f / sqrtf((float)S);
+    for (int t = 0; t < n; t++) {
+        float *base = conv + (size_t)t * (size_t)channels;
+        for (int h = 0; h < 2 * G; h++) {
+            float *hd = base + h * S;
+            rms_norm_mul(S, hd, hd, NULL, eps_l2);
+            vec_scale(S, hd, l2_scale);
+        }
+    }
+
+    float *attn = arena_alloc(m, (size_t)n * (size_t)m->ssm_inner * 4);
+    gdn_ctx g = {m, l, n, conv, gamma, beta, attn};
+    pool_run(m->pool, gdn_task, &g, V);
+
+    // Gated norm per head, then output projection.
+    vec_silu(n * m->ssm_inner, z, z);
+    for (int t = 0; t < n; t++) {
+        for (int h = 0; h < V; h++) {
+            float *o = attn + ((size_t)t * (size_t)V + (size_t)h) * (size_t)S;
+            const float *zh = z + ((size_t)t * (size_t)V + (size_t)h) * (size_t)S;
+            rms_norm_mul(S, o, o, l->ssm_norm, m->rms_eps);
+            for (int j = 0; j < S; j++) o[j] *= zh[j];
+        }
+    }
+    mat_mul(m, &l->ssm_out, attn, n, out);
+}
+
+//
+// Full attention
+//
+
+static void rope_apply(const model *m, float *head, int pos) {
+    // With text positions, all IMRoPE sections share one position, so this is
+    // plain NEOX-style rotation of the first n_rot dimensions.
+    const int half = m->n_rot / 2;
+    const float theta_scale = powf(m->freq_base, -2.0f / (float)m->n_rot);
+    float theta = (float)pos;
+    for (int i = 0; i < half; i++) {
+        const float c = cosf(theta), s = sinf(theta);
+        const float x0 = head[i], x1 = head[i + half];
+        head[i] = x0 * c - x1 * s;
+        head[i + half] = x0 * s + x1 * c;
+        theta *= theta_scale;
+    }
+}
+
+typedef struct {
+    model *m;
+    layer *l;
+    int n, pos0;
+    const float *q;  // [n][heads][head_dim]
+    float *out;      // [n][heads][head_dim]
+} attn_ctx;
+
+static void attn_task(void *arg, int task, int thread) {
+    attn_ctx *c = arg;
+    model *m = c->m;
+    const int D = m->head_dim, H = m->n_head;
+    const int t = task / H, h = task % H;
+    const int n_kv = c->pos0 + t + 1;
+    const int kh = h / (H / m->n_head_kv);
+    const uint16_t *K = c->l->kv_k + (size_t)kh * (size_t)D;
+    const uint16_t *Vv = c->l->kv_v + (size_t)kh * (size_t)D;
+    const size_t stride = (size_t)m->n_head_kv * (size_t)D;
+    const float *q = c->q + ((size_t)t * (size_t)H + (size_t)h) * (size_t)D;
+    float *o = c->out + ((size_t)t * (size_t)H + (size_t)h) * (size_t)D;
+    float *s = m->attn_scores[thread];
+    const float kq_scale = 1.0f / sqrtf((float)D);
+
+    float mx = -INFINITY;
+    for (int r = 0; r < n_kv; r++) {
+        s[r] = dot_f16_f32(D, K + (size_t)r * stride, q) * kq_scale;
+        if (s[r] > mx) mx = s[r];
+    }
+    double sum = 0;
+    for (int r = 0; r < n_kv; r++) {
+        s[r] = expf(s[r] - mx);
+        sum += s[r];
+    }
+    const float isum = (float)(1.0 / sum);
+    memset(o, 0, (size_t)D * 4);
+    for (int r = 0; r < n_kv; r++)
+        if (s[r] > ATTN_SKIP) mad_f16(D, o, Vv + (size_t)r * stride, s[r] * isum);
+}
+
+static void attn_full(model *m, layer *l, const float *x, int n, int pos0, float *out) {
+    const int D = m->head_dim, H = m->n_head, HK = m->n_head_kv;
+
+    float *qfull = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 2 * 4);
+    mat_mul(m, &l->wq, x, n, qfull);
+    float *k = arena_alloc(m, (size_t)n * (size_t)HK * (size_t)D * 4);
+    mat_mul(m, &l->wk, x, n, k);
+    float *v = arena_alloc(m, (size_t)n * (size_t)HK * (size_t)D * 4);
+    mat_mul(m, &l->wv, x, n, v);
+
+    float *q = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
+    float *gate = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
+    for (int t = 0; t < n; t++) {
+        const float *full = qfull + (size_t)t * (size_t)H * (size_t)D * 2;
+        for (int h = 0; h < H; h++) {
+            float *qh = q + ((size_t)t * (size_t)H + (size_t)h) * (size_t)D;
+            const float *qs = full + (size_t)h * (size_t)D * 2;
+            rms_norm_mul(D, qh, qs, l->q_norm, m->rms_eps);
+            rope_apply(m, qh, pos0 + t);
+            memcpy(gate + ((size_t)t * (size_t)H + (size_t)h) * (size_t)D, qs + D, (size_t)D * 4);
+        }
+        for (int h = 0; h < HK; h++) {
+            float *kh = k + ((size_t)t * (size_t)HK + (size_t)h) * (size_t)D;
+            rms_norm_mul(D, kh, kh, l->k_norm, m->rms_eps);
+            rope_apply(m, kh, pos0 + t);
+        }
+        const size_t cell = (size_t)(pos0 + t) * (size_t)HK * (size_t)D;
+        f32_to_f16(HK * D, l->kv_k + cell, k + (size_t)t * (size_t)HK * (size_t)D);
+        f32_to_f16(HK * D, l->kv_v + cell, v + (size_t)t * (size_t)HK * (size_t)D);
+    }
+
+    float *a = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
+    attn_ctx c = {m, l, n, pos0, q, a};
+    pool_run(m->pool, attn_task, &c, n * H);
+
+    vec_sigmoid(n * H * D, gate, gate);
+    for (int i = 0; i < n * H * D; i++) a[i] *= gate[i];
+    mat_mul(m, &l->wo, a, n, out);
+}
+
+//
+// MoE feed-forward
+//
+
+typedef struct {
+    int token, slot;
+} member;
+
+typedef struct {
+    model *m;
+    layer *l;
+    int n_groups;
+    const int *group_start;   // [n_groups + 1]
+    const member *members;    // grouped by expert
+    const expert_ptrs *ptrs;  // [n_groups]
+    const uint8_t *xq;        // quantized input, [n][qx]
+    size_t qx;
+    float *up, *gate;         // [n][8][n_ff]
+    uint8_t *hq;              // quantized hidden, [n][8][qh]
+    size_t qh;
+    float *down;              // [n][8][n_embd]
+    int n_tasks_per_group;
+    int rows;
+} moe_ctx;
+
+static void moe_up_gate_task(void *arg, int task, int thread) {
+    (void)thread;
+    moe_ctx *c = arg;
+    model *m = c->m;
+    const layer *l = c->l;
+    const int g = task / c->n_tasks_per_group;
+    const int r0 = (task % c->n_tasks_per_group) * ROWS_PER_TASK;
+    const int r1 = r0 + ROWS_PER_TASK < m->n_ff ? r0 + ROWS_PER_TASK : m->n_ff;
+    const expert_ptrs *e = &c->ptrs[g];
+    for (int i = c->group_start[g]; i < c->group_start[g + 1]; i++) {
+        const member me = c->members[i];
+        const uint8_t *q = c->xq + (size_t)me.token * c->qx;
+        const size_t base = ((size_t)me.token * N_ROUTED + (size_t)me.slot) * (size_t)m->n_ff;
+        float *up = c->up + base, *gate = c->gate + base;
+        for (int r = r0; r < r1; r++) {
+            up[r] = l->dot_up(m->n_embd, e->up + (size_t)r * l->row_up, q);
+            gate[r] = l->dot_gate(m->n_embd, e->gate + (size_t)r * l->row_gate, q);
+        }
+    }
+}
+
+// Runs over all members: activation, then quantize for the down projection.
+static void moe_hidden_task(void *arg, int i, int thread) {
+    (void)thread;
+    moe_ctx *c = arg;
+    model *m = c->m;
+    const member me = c->members[i];
+    const size_t idx = (size_t)me.token * N_ROUTED + (size_t)me.slot;
+    float *gate = c->gate + idx * (size_t)m->n_ff;
+    const float *up = c->up + idx * (size_t)m->n_ff;
+    vec_silu(m->n_ff, gate, gate);
+    for (int r = 0; r < m->n_ff; r++) gate[r] *= up[r];
+    quant_input(c->l->type_down, gate, c->hq + idx * c->qh, m->n_ff);
+}
+
+static void moe_down_task(void *arg, int task, int thread) {
+    (void)thread;
+    moe_ctx *c = arg;
+    model *m = c->m;
+    const layer *l = c->l;
+    const int g = task / c->n_tasks_per_group;
+    const int r0 = (task % c->n_tasks_per_group) * ROWS_PER_TASK;
+    const int r1 = r0 + ROWS_PER_TASK < m->n_embd ? r0 + ROWS_PER_TASK : m->n_embd;
+    const expert_ptrs *e = &c->ptrs[g];
+    for (int i = c->group_start[g]; i < c->group_start[g + 1]; i++) {
+        const member me = c->members[i];
+        const size_t idx = (size_t)me.token * N_ROUTED + (size_t)me.slot;
+        const uint8_t *q = c->hq + idx * c->qh;
+        float *down = c->down + idx * (size_t)m->n_embd;
+        for (int r = r0; r < r1; r++) down[r] = l->dot_down(m->n_ff, e->down + (size_t)r * l->row_down, q);
+    }
+}
+
+static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
+    const int E = m->n_expert, D = m->n_embd, F = m->n_ff;
+
+    float *logits = arena_alloc(m, (size_t)n * (size_t)E * 4);
+    mat_mul(m, &l->gate_inp, x, n, logits);
+
+    int *ids = arena_alloc(m, (size_t)n * N_ROUTED * sizeof(int));
+    float *weights = arena_alloc(m, (size_t)n * N_ROUTED * 4);
+    float *probs = arena_alloc(m, (size_t)E * 4);
+    for (int t = 0; t < n; t++) {
+        vec_softmax(E, probs, logits + (size_t)t * (size_t)E);
+        int *top = ids + t * N_ROUTED;
+        for (int i = 0; i < N_ROUTED; i++) {
+            int best = -1;
+            for (int e = 0; e < E; e++) {
+                int taken = 0;
+                for (int j = 0; j < i; j++) taken |= top[j] == e;
+                if (!taken && (best < 0 || probs[e] > probs[best])) best = e;
+            }
+            top[i] = best;
+        }
+        float sum = 0;
+        for (int i = 0; i < N_ROUTED; i++) sum += probs[top[i]];
+        if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;
+        for (int i = 0; i < N_ROUTED; i++) weights[t * N_ROUTED + i] = probs[top[i]] / sum;
+    }
+    if (m->dbg_experts) fwrite(ids, sizeof(int), (size_t)n * N_ROUTED, m->dbg_experts);
+
+    // Group by expert so each expert's weights are read once for all its tokens.
+    int *count = arena_alloc(m, (size_t)E * sizeof(int));
+    memset(count, 0, (size_t)E * sizeof(int));
+    for (int i = 0; i < n * N_ROUTED; i++) count[ids[i]]++;
+    int n_groups = 0;
+    int *group_of = arena_alloc(m, (size_t)E * sizeof(int));
+    int *uniq = arena_alloc(m, (size_t)E * sizeof(int));
+    int *group_start = arena_alloc(m, (size_t)(E + 1) * sizeof(int));
+    int total = 0;
+    for (int e = 0; e < E; e++) {
+        if (!count[e]) continue;
+        group_of[e] = n_groups;
+        uniq[n_groups] = e;
+        group_start[n_groups++] = total;
+        total += count[e];
+    }
+    group_start[n_groups] = total;
+    int *fill = arena_alloc(m, (size_t)n_groups * sizeof(int));
+    memcpy(fill, group_start, (size_t)n_groups * sizeof(int));
+    member *members = arena_alloc(m, (size_t)total * sizeof(member));
+    for (int t = 0; t < n; t++)
+        for (int s = 0; s < N_ROUTED; s++) {
+            int gi = group_of[ids[t * N_ROUTED + s]];
+            members[fill[gi]++] = (member){t, s};
+        }
+
+    expert_ptrs *ptrs = arena_alloc(m, (size_t)n_groups * sizeof(expert_ptrs));
+    expert_cache *cache = m->caches[m->layer_cache[il]];
+    ec_acquire(cache, m->layer_local[il], uniq, n_groups, n > 1, ptrs);
+
+    // Up and gate share the Q8_K input format, so they share one quantization.
+    moe_ctx c = {.m = m, .l = l, .n_groups = n_groups, .group_start = group_start, .members = members, .ptrs = ptrs};
+    c.qx = quant_input_bytes(l->type_up, D);
+    uint8_t *xq = arena_alloc(m, (size_t)n * c.qx);
+    matrix dummy = {.t = NULL, .n_in = D};
+    gguf_tensor t_type = {.type = l->type_up};
+    dummy.t = &t_type;
+    mm_ctx qc = {.w = &dummy, .n = n, .in = x, .q = xq, .qbytes = c.qx};
+    pool_run(m->pool, mm_quant_task, &qc, n);
+    c.xq = xq;
+
+    c.up = arena_alloc(m, (size_t)n * N_ROUTED * (size_t)F * 4);
+    c.gate = arena_alloc(m, (size_t)n * N_ROUTED * (size_t)F * 4);
+    c.qh = quant_input_bytes(l->type_down, F);
+    c.hq = arena_alloc(m, (size_t)n * N_ROUTED * c.qh);
+    c.down = arena_alloc(m, (size_t)n * N_ROUTED * (size_t)D * 4);
+
+    c.n_tasks_per_group = (F + ROWS_PER_TASK - 1) / ROWS_PER_TASK;
+    pool_run(m->pool, moe_up_gate_task, &c, n_groups * c.n_tasks_per_group);
+    pool_run(m->pool, moe_hidden_task, &c, total);
+    c.n_tasks_per_group = (D + ROWS_PER_TASK - 1) / ROWS_PER_TASK;
+    pool_run(m->pool, moe_down_task, &c, n_groups * c.n_tasks_per_group);
+
+    ec_release(cache);
+
+    memset(out, 0, (size_t)n * (size_t)D * 4);
+    for (int t = 0; t < n; t++) {
+        float *o = out + (size_t)t * (size_t)D;
+        for (int s = 0; s < N_ROUTED; s++)
+            vec_mad(D, o, c.down + ((size_t)t * N_ROUTED + (size_t)s) * (size_t)D, weights[t * N_ROUTED + s]);
+    }
+
+    // Shared expert
+    float *sh_up = arena_alloc(m, (size_t)n * (size_t)l->up_shexp.n_out * 4);
+    float *sh_gate = arena_alloc(m, (size_t)n * (size_t)l->gate_shexp.n_out * 4);
+    float *sh_down = arena_alloc(m, (size_t)n * (size_t)D * 4);
+    mat_mul(m, &l->up_shexp, x, n, sh_up);
+    mat_mul(m, &l->gate_shexp, x, n, sh_gate);
+    vec_silu(n * l->gate_shexp.n_out, sh_gate, sh_gate);
+    for (int i = 0; i < n * l->gate_shexp.n_out; i++) sh_gate[i] *= sh_up[i];
+    mat_mul(m, &l->down_shexp, sh_gate, n, sh_down);
+    for (int t = 0; t < n; t++) {
+        const float *row = x + (size_t)t * (size_t)D;
+        float g = 1.0f / (1.0f + expf(-vec_dot(D, l->gate_inp_shexp, row)));
+        vec_mad(D, out + (size_t)t * (size_t)D, sh_down + (size_t)t * (size_t)D, g);
+    }
+}
+
+//
+// Decode
+//
+
+void model_decode(model *m, const int *tokens, int n, float *logits_out) {
+    if (n <= 0 || n > m->n_ubatch) die("batch of %d tokens exceeds ubatch %d", n, m->n_ubatch);
+    if (m->n_past + n > m->n_ctx) die("context full: %d + %d > %d", m->n_past, n, m->n_ctx);
+    const int D = m->n_embd;
+    const int pos0 = m->n_past;
+
+    m->arena_used = 0;
+    float *x = arena_alloc(m, (size_t)n * (size_t)D * 4);
+    uint8_t *row_buf = arena_alloc(m, m->embd_row);
+    for (int t = 0; t < n; t++) {
+        read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
+        q8_0_decode_row(row_buf, x + (size_t)t * (size_t)D, D);
+    }
+
+    size_t mark_base = m->arena_used;
+    float *cur = xaligned((size_t)n * (size_t)D * 4);
+    float *next = xaligned((size_t)n * (size_t)D * 4);
+    memcpy(cur, x, (size_t)n * (size_t)D * 4);
+
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->layers[il];
+        m->arena_used = mark_base;
+
+        float *norm = arena_alloc(m, (size_t)n * (size_t)D * 4);
+        for (int t = 0; t < n; t++)
+            rms_norm_mul(D, norm + (size_t)t * (size_t)D, cur + (size_t)t * (size_t)D, l->attn_norm, m->rms_eps);
+
+        float *attn = arena_alloc(m, (size_t)n * (size_t)D * 4);
+        if (l->recurrent) attn_linear(m, l, norm, n, attn);
+        else attn_full(m, l, norm, n, pos0, attn);
+
+        // Only the last token's logits are used, so the last layer's FFN skips the rest.
+        const int crop = il == m->n_layer - 1 ? n - 1 : 0;
+        const int nf = n - crop;
+        float *sa = arena_alloc(m, (size_t)nf * (size_t)D * 4);
+        float *post = arena_alloc(m, (size_t)nf * (size_t)D * 4);
+        for (int t = 0; t < nf; t++) {
+            const float *a = attn + (size_t)(t + crop) * (size_t)D;
+            const float *c = cur + (size_t)(t + crop) * (size_t)D;
+            float *s = sa + (size_t)t * (size_t)D;
+            for (int i = 0; i < D; i++) s[i] = a[i] + c[i];
+            rms_norm_mul(D, post + (size_t)t * (size_t)D, s, l->post_norm, m->rms_eps);
+        }
+
+        float *ff = arena_alloc(m, (size_t)nf * (size_t)D * 4);
+        ffn(m, l, il, post, nf, ff);
+
+        for (int t = 0; t < nf; t++) {
+            float *o = next + (size_t)t * (size_t)D;
+            const float *f = ff + (size_t)t * (size_t)D;
+            const float *s = sa + (size_t)t * (size_t)D;
+            for (int i = 0; i < D; i++) o[i] = f[i] + s[i];
+        }
+        if (m->dbg_layer) fwrite(next, 4, (size_t)nf * (size_t)D, m->dbg_layer);
+        float *tmp = cur; cur = next; next = tmp;
+    }
+
+    // cur holds one row: the last token after the cropped last layer.
+    float *final_row = arena_alloc(m, (size_t)D * 4);
+    rms_norm_mul(D, final_row, cur, m->output_norm, m->rms_eps);
+    mat_mul(m, &m->output, final_row, 1, logits_out);
+
+    free(cur);
+    free(next);
+    m->n_past += n;
+}
