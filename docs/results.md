@@ -406,3 +406,7 @@ Engine short-prompt speed includes reading experts from NVMe, and llama.cpp's ha
 - Phase 7: no recommended default context, since nothing reached the floor while power-limited. Stress pressure was not zero. Sustained run incomplete.
 - Phase 8: go/no-go failed. Prose acceptance at length 3 is 8.6 points above the reference, outside the 5-point check. A real smaller head pool and the long-context rerun were not run.
 - Phase 9: not run. It needs a decision on a shader compiler.
+
+## User decisions after the final comparison
+
+On 2026-11-07 the user decided: no full re-measurement, the iGPU trial goes ahead using podman for any missing tool, and no repacked model file for now. The trial is handed to a new agent, with its brief in `docs/next-agent-prompt.md`.
