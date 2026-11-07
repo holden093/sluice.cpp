@@ -27,7 +27,8 @@ static void usage(void) {
     fprintf(stderr,
         "usage: engine -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
         "  --chat              wrap the prompt in the chat template\n"
-        "  --gpu               decode on the integrated GPU; experts still stream from NVMe\n"
+        "  --cpu               decode on the CPU only (default: the integrated GPU, see --gpu)\n"
+        "  --gpu               decode on the integrated GPU, the default; experts still stream from NVMe\n"
         "  -n N                tokens to generate (default 128)\n"
         "  -c N                context size (default 32768)\n"
         "  -b N                prompt batch size (default 512)\n"
@@ -68,7 +69,7 @@ static void usage(void) {
 
 static args parse_args(int argc, char **argv) {
     args a = {.n_predict = 128, .n_ctx = 32768, .n_ubatch = 512, .n_threads = 8, .top_k = 20,
-              .cache_mib = 6144, .temp = 0.6f, .top_p = 0.95f, .draft_p_min = 0.0f, .seed = 1};
+              .cache_mib = 6144, .gpu = 1, .temp = 0.6f, .top_p = 0.95f, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
@@ -105,6 +106,7 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--dump-attn-from")) a.dump_attn_from = atoi(VAL());
         else if (!strcmp(s, "--dump-kv")) a.dump_kv = VAL();
         else if (!strcmp(s, "--gpu")) a.gpu = 1;
+        else if (!strcmp(s, "--cpu")) a.gpu = 0;
         else usage();
 #undef VAL
     }

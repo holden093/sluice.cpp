@@ -52,7 +52,7 @@ SSD with `O_DIRECT`, 1.39 MiB random reads: 1.65 GB/s at 1 in flight, 4.7 GB/s a
 
 Do not reopen these without asking the user.
 
-- C, CPU first, a custom engine. The iGPU is considered only in the Phase 9 trial. llama.cpp is only a test reference and a source for the math, and is never linked into the engine.
+- C, a custom engine. The CPU came first; since 2026-11-07, by the user's decision, the integrated GPU (`--gpu`, see results.md) is the default and `--cpu` the fallback. llama.cpp is only a test reference and a source for the math, and is never linked into the engine.
 - KV cache and recurrent state stay in RAM.
 - The MTP head is fully resident (about 0.4 GiB locked). Measure a smaller pool once in Phase 8, but keep this default unless the numbers clearly disagree.
 - Context grows incrementally. The search must track both RAM and speed.

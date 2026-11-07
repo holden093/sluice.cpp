@@ -148,7 +148,7 @@ static void open_device(gpu *g) {
         // llvmpipe is listed too, and would run on the CPU.
         if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) g->phys = devs[i];
     }
-    if (!g->phys) die("--gpu: no integrated GPU found");
+    if (!g->phys) die("no integrated GPU found: run with --cpu");
     if (pr.apiVersion < VK_API_VERSION_1_3) die("--gpu: %s supports Vulkan %u.%u, 1.3 is needed", pr.deviceName, VK_VERSION_MAJOR(pr.apiVersion), VK_VERSION_MINOR(pr.apiVersion));
     fprintf(stderr, "gpu         %s\n", pr.deviceName);
     VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};

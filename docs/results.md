@@ -642,6 +642,11 @@ The short prompts gain least. They are cold, and their 95-97% hit rate leaves NV
 
 ### Left open
 
-- `--gpu` is not the default. The numbers favour it, but making it the default changes the plan's "CPU first" decision, so the user decides.
 - Elementwise steps follow the CPU's order but not bit for bit. Only the reference test bounds them.
 - Prefill misses are read on the CPU while the GPU waits, as on the CPU path. Overlapping them is not done.
+
+## User decision: GPU by default
+
+On 2026-11-07 the user made the GPU the default. `--cpu` selects the CPU path, and `--gpu` stays accepted. Without an integrated GPU the engine stops and points to `--cpu`. The ctest `reference` now runs with `--cpu`, and `reference_gpu` runs the default. `ctest`: 12 of 12 passed.
+
+Prefill on the GPU, 1,314-token prompt, single runs: 105.0 tok/s warm with an 8 GiB cache (I/O 3.5 s of 12.5 s), 79.2 cold (I/O 6.7 of 16.6 s), 141.9 with every expert cached. `-b 1024` gave 111.5 and `-b 2048` 127.1, mostly from less I/O, since each expert is then read once per larger batch. Of the GPU time, matrix kernels are 74%, the DeltaNet update 11%, and input quantization 6%.

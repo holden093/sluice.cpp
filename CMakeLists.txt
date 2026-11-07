@@ -74,8 +74,8 @@ endif()
 # Pass -DENGINE_TEST_MODEL=path.gguf after running tools/build_reference.sh.
 if(ENGINE_TEST_MODEL)
     add_test(NAME reference
-             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
-    # The same check with the forward pass on the GPU. Skipped without an integrated GPU.
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR} --cpu)
+    # The same check on the GPU, the default. Skipped without an integrated GPU.
     add_test(NAME reference_gpu
              COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR} --gpu)
     set_tests_properties(reference_gpu PROPERTIES SKIP_RETURN_CODE 77)

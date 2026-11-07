@@ -309,12 +309,12 @@ def exp_gpu(reps):
     settings = []
     for ctx in (8192, 32768, 131072):
         cmd = engine_cmd("code", 60, 8192, ctx + 512, 512, ["--mem-target-gib", 16, "--warm-tokens", 200, "--bench-fill-context", ctx], True)
-        settings += [(f"cpu gen {ctx}", cmd, None), (f"gpu gen {ctx}", cmd + ["--gpu"], None)]
+        settings += [(f"cpu gen {ctx}", cmd + ["--cpu"], None), (f"gpu gen {ctx}", cmd, None)]
     cmd = engine_cmd("long", 1, 8192, 4096, 512, ["--warm-tokens", 1314], True)
-    settings += [("cpu long prompt", cmd, None), ("gpu long prompt", cmd + ["--gpu"], None)]
+    settings += [("cpu long prompt", cmd + ["--cpu"], None), ("gpu long prompt", cmd, None)]
     for p in ("code", "prose", "natural"):
         cmd = engine_cmd(p, 300, 8192, 8192)
-        settings += [(f"cpu {p}", cmd, None), (f"gpu {p}", cmd + ["--gpu"], None)]
+        settings += [(f"cpu {p}", cmd + ["--cpu"], None), (f"gpu {p}", cmd, None)]
     run_matrix("gpu", settings, reps, ["prompt_toks", "prompt_tps", "gen_toks", "gen_tps", "gen_hit", "first_token", "rss", "child_rss"])
 
 

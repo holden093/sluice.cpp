@@ -1,6 +1,6 @@
 # Engine: project notes
 
-Custom C inference engine for Qwen3.6-35B-A3B GGUF (arch `qwen35moe`) on one machine: Core Ultra 7 258V (4P+4E, no SMT), 32 GiB LPDDR5X, PCIe 4 NVMe. It runs on the CPU, or with `--gpu` on the integrated GPU, and streams routed experts from NVMe.
+Custom C inference engine for Qwen3.6-35B-A3B GGUF (arch `qwen35moe`) on one machine: Core Ultra 7 258V (4P+4E, no SMT), 32 GiB LPDDR5X, PCIe 4 NVMe. It runs on the integrated GPU by default, or on the CPU with `--cpu`, and streams routed experts from NVMe.
 
 Work follows `docs/plan.md`. Results go in `docs/results.md`.
 
@@ -13,7 +13,7 @@ Work follows `docs/plan.md`. Results go in `docs/results.md`.
 - `src/pool.c`: thread pool with dynamic task claiming. Threads are pinned, `cpu0-3` are P-cores.
 - `src/expert_cache.c`: O_DIRECT expert cache. One cache has one slot size.
 - `src/model.c`: forward pass, resident tensors, and the MTP head, which is `layers[n_layer]` and is loaded only when drafting. Its internal types are in `src/model_impl.h`, shared only with `src/gpu.c`.
-- `src/gpu.c` and `src/shaders/`: the `--gpu` backend, the whole forward pass in Vulkan compute, with each shader naming the CPU code it follows. Shaders are compiled by `src/shaders/build.sh` in a podman container and committed as `.spv`; `cmake/embed_spv.cmake` embeds them. Rerun the script after changing a shader. The two paths share all state, and decodes with rollback points fall back to the CPU.
+- `src/gpu.c` and `src/shaders/`: the GPU backend, the default (`--cpu` turns it off), the whole forward pass in Vulkan compute, with each shader naming the CPU code it follows. Shaders are compiled by `src/shaders/build.sh` in a podman container and committed as `.spv`; `cmake/embed_spv.cmake` embeds them. Rerun the script after changing a shader. The two paths share all state, and decodes with rollback points fall back to the CPU.
 - `src/governor.c`: memory governor logic, driven by readings so tests can script it. `src/main.c` feeds it between layers.
 - `src/prompt_cache.c`: prefix reuse through recurrent-state checkpoints, and the cache file. Saving rewrites only what changed.
 - `src/sampler.c`: greedy and top-k/top-p sampling.
@@ -36,6 +36,6 @@ Any kernel rewrite must pass the reference test, and a GPU kernel change must al
 
 - The build uses `-march=native`. AVX-VNNI-INT8, F16C and FMA are required.
 - `vec_sigmoid` and the attention softmax use libm `expf` on purpose. The polynomial failed the reference test in both. On the GPU, `exp_acc` stands in for `expf` and `exp_poly` for the polynomial.
-- The engine links the Vulkan loader. `--gpu` needs an integrated GPU with Vulkan 1.3, 16-wide subgroups and `VK_EXT_external_memory_host`.
+- The engine links the Vulkan loader. The GPU path needs an integrated GPU with Vulkan 1.3, 16-wide subgroups and `VK_EXT_external_memory_host`.
 - Keep the KV cache in RAM. Do not stream it: that would turn reads into constant SSD writes.
 - Model files are large and live outside version control.
