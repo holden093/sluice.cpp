@@ -303,6 +303,21 @@ def exp_compare(reps):
     run_matrix("compare", [("base", ["build-base/b/engine"] + cmd[1:], None), ("current", cmd, None)], reps, ["gen_tps", "gen_hit", "prompt_tps"])
 
 
+def exp_gpu(reps):
+    # CPU against --gpu, same settings, alternated. Generation at filled contexts, the long
+    # prompt warm, and the short prompts cold to end of turn.
+    settings = []
+    for ctx in (8192, 32768, 131072):
+        cmd = engine_cmd("code", 60, 8192, ctx + 512, 512, ["--mem-target-gib", 16, "--warm-tokens", 200, "--bench-fill-context", ctx], True)
+        settings += [(f"cpu gen {ctx}", cmd, None), (f"gpu gen {ctx}", cmd + ["--gpu"], None)]
+    cmd = engine_cmd("long", 1, 8192, 4096, 512, ["--warm-tokens", 1314], True)
+    settings += [("cpu long prompt", cmd, None), ("gpu long prompt", cmd + ["--gpu"], None)]
+    for p in ("code", "prose", "natural"):
+        cmd = engine_cmd(p, 300, 8192, 8192)
+        settings += [(f"cpu {p}", cmd, None), (f"gpu {p}", cmd + ["--gpu"], None)]
+    run_matrix("gpu", settings, reps, ["prompt_toks", "prompt_tps", "gen_toks", "gen_tps", "gen_hit", "first_token", "rss", "child_rss"])
+
+
 if __name__ == "__main__":
     fn = globals().get("exp_" + sys.argv[1]) if len(sys.argv) > 1 else None
     if not fn:
