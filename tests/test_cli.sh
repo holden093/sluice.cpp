@@ -41,9 +41,27 @@ check "bench fill prints no text" $?
 [ $? -ne 0 ]
 check "bench fill refuses dumps" $?
 
-"${base[@]}" --bench-fill-context 4095 >/dev/null 2>&1
+"${base[@]}" --bench-fill-context 5000 >/dev/null 2>&1
 [ $? -ne 0 ]
 check "bench fill refuses a size past the context" $?
+
+# Context: a full context ends generation cleanly, and an oversized prompt is refused.
+n_ids=$(wc -l <"$out/p.ids")
+"$build/engine" -m "$model" --tokens "$out/p.ids" -n 50 --temp 0 --ignore-eos -c $((n_ids + 3)) --cache-mib 4096 --stats >"$out/ctx.txt" 2>"$out/ctx.err"
+[ $? -eq 0 ] && grep -q 'context full at' "$out/ctx.err" && grep -Eq '^generation +3 tokens' "$out/ctx.err"
+check "a full context ends generation cleanly" $?
+"$build/engine" -m "$model" --tokens "$out/p.ids" -n 1 --temp 0 -c $((n_ids - 1)) --cache-mib 4096 >/dev/null 2>"$out/ctx2.err"
+[ $? -ne 0 ] && grep -q 'exceeds context' "$out/ctx2.err"
+check "an oversized prompt is refused" $?
+
+# The governor keeps the process near its target, and does not change results.
+"$build/engine" -m "$model" --tokens "$out/p.ids" -n 4 --temp 0 --ignore-eos -c 4096 --mem-target-gib 5 --stats >"$out/gov.txt" 2>"$out/gov.err"
+check "governor run" $?
+cmp "$out/cold.txt" "$out/gov.txt"
+check "governor keeps results" $?
+rss=$(awk '/^peak rss/ { print $3 }' "$out/gov.err")
+awk -v r="$rss" 'BEGIN { exit !(r <= 5.5) }'
+check "governor holds rss near 5 GiB ($rss GiB)" $?
 
 # Expert counts: a run writes them, and the next run preloads from them.
 counts="$out/c.counts"

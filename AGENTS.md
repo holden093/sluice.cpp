@@ -13,10 +13,12 @@ Work follows `docs/plan.md`. Results go in `docs/results.md`.
 - `src/pool.c`: thread pool with dynamic task claiming. Threads are pinned, `cpu0-3` are P-cores.
 - `src/expert_cache.c`: O_DIRECT expert cache. One cache has one slot size.
 - `src/model.c`: forward pass and resident tensors. Layer 40 (the MTP block) is not loaded yet.
+- `src/governor.c`: memory governor logic, driven by readings so tests can script it. `src/main.c` feeds it between layers.
 - `src/prompt_cache.c`: prefix reuse through recurrent-state checkpoints, and the cache file. Saving rewrites only what changed.
 - `src/sampler.c`: greedy and top-k/top-p sampling.
 - `src/main.c`: CLI and `--stats` reporting.
 - `tools/bench.py`: benchmark experiments under the plan's measurement rules. Raw output goes to `build/bench/`.
+- `tools/sim_cache.py`: replays expert traces through eviction policies. `tools/memhog.py` and `tools/bench_sustained.py`: stress and sustained runs.
 - `tools/ref_dump.cpp`: runs llama.cpp and dumps results in the same format as `engine --dump-*`.
 - `reference/`: llama.cpp checkout for tests and for reading the math. It is never linked into the engine.
 

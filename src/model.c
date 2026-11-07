@@ -87,6 +87,9 @@ struct model {
     expert_cache **caches;
     int n_caches;
     int *layer_cache, *layer_local; // per layer: pool index, index within pool
+    double *cache_share;            // per pool, share of the model
+    void (*tick)(void *);
+    void *tick_ctx;
     uint32_t *expert_counts;        // [n_layer][n_expert]
     size_t resident;
 
@@ -163,6 +166,7 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
     m->caches = xcalloc((size_t)m->n_layer, sizeof *m->caches);
     m->layer_cache = xcalloc((size_t)m->n_layer, sizeof(int));
     m->layer_local = xcalloc((size_t)m->n_layer, sizeof(int));
+    m->cache_share = xcalloc((size_t)m->n_layer, sizeof(double));
     uint64_t *group_bytes = xcalloc((size_t)m->n_layer, sizeof(uint64_t));
     uint64_t *group_key = xcalloc((size_t)m->n_layer, sizeof(uint64_t));
     uint64_t total = 0;
@@ -187,7 +191,8 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
             m->layer_local[il] = n_sub;
             sub[n_sub++] = specs[il];
         }
-        size_t share = (size_t)((double)budget * ((double)group_bytes[g] / (double)total));
+        m->cache_share[g] = (double)group_bytes[g] / (double)total;
+        size_t share = (size_t)((double)budget * m->cache_share[g]);
         const size_t one_layer = (size_t)(group_key[g] + 3 * 8192) * (size_t)m->n_expert;
         if (share < one_layer) share = one_layer;
         m->caches[g] = ec_create(m->pool, path, share, n_sub, m->n_expert, sub);
@@ -341,6 +346,7 @@ void model_free(model *m) {
     free(m->caches);
     free(m->layer_cache);
     free(m->layer_local);
+    free(m->cache_share);
     free(m->expert_counts);
     close(m->embd_fd);
     munmap(m->arena, m->arena_cap);
@@ -397,6 +403,41 @@ void model_reset(model *m) {
     }
     m->n_past = 0;
     m->n_kept = 0;
+}
+
+void model_set_cache_budget(model *m, size_t bytes) {
+    for (int i = 0; i < m->n_caches; i++) {
+        const expert_stats s = ec_stats(m->caches[i]);
+        ec_set_slots(m->caches[i], (int)((double)bytes * m->cache_share[i] / (double)s.slot_bytes));
+    }
+}
+
+void model_cache_limits(const model *m, size_t *min_bytes, size_t *max_bytes) {
+    *min_bytes = *max_bytes = 0;
+    for (int i = 0; i < m->n_caches; i++) {
+        const expert_stats s = ec_stats(m->caches[i]);
+        *min_bytes += (size_t)m->n_expert * s.slot_bytes;
+        *max_bytes += (size_t)s.max_slots * s.slot_bytes;
+    }
+}
+
+size_t model_cache_resident(const model *m) {
+    size_t total = 0;
+    for (int i = 0; i < m->n_caches; i++) {
+        const expert_stats s = ec_stats(m->caches[i]);
+        total += (size_t)s.slots_used * s.slot_bytes;
+    }
+    return total;
+}
+
+void model_set_tick(model *m, void (*fn)(void *), void *ctx) {
+    m->tick = fn;
+    m->tick_ctx = ctx;
+}
+
+void model_trim_scratch(model *m) {
+    if (madvise(m->arena, m->arena_cap, MADV_DONTNEED)) die_errno("madvise scratch");
+    m->n_h = 0;
 }
 
 typedef struct {
@@ -1354,6 +1395,7 @@ void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_k
     for (int il = 0; il < m->n_layer; il++) {
         layer *l = &m->layers[il];
         m->arena_used = mark_base;
+        if (m->tick) m->tick(m->tick_ctx);
 
         float *norm = arena_alloc(m, (size_t)n * (size_t)D * 4);
         for (int t = 0; t < n; t++)

@@ -91,6 +91,8 @@ PATTERNS = {
     "pc_write_s": rf"^prompt cache reused \d+ of \d+ tokens, wrote [\d.]+ GiB in {NUM} s",
     "preload_gib": rf"^preload\s+{NUM} GiB",
     "preload_s": rf"^preload\s+[\d.]+ GiB in {NUM} s",
+    "gov_low": rf"^governor\s+target [\d.]+ GiB, cache now [\d.]+ GiB, lowest {NUM} GiB",
+    "gov_shrinks": rf"^governor.*, {NUM} shrinks",
     "drafted": rf"^draft\s+{NUM} drafted",
     "accepted": rf"^draft\s+\d+ drafted, {NUM} accepted",
 }
@@ -251,6 +253,15 @@ def exp_prompt_io(reps):
         for ub in (512, 1024, 2048):
             settings.append((f"cache {cache} b={ub}", engine_cmd("long", 1, cache, 4096, ub, [], True), None))
     run_matrix("prompt_io", settings, reps, ["prompt_s", "prompt_io", "prompt_gib", "prompt_hit", "prompt_tps", "rss"])
+
+
+def exp_sweep(reps):
+    # Largest context under the 16 GiB target. KV is filled with copies, so timing only.
+    settings = []
+    for ctx in (8192, 16384, 32768, 65536, 98304, 131072):
+        settings.append((f"ctx {ctx}", engine_cmd("code", 60, 8192, ctx + 512, 512,
+                         ["--mem-target-gib", 16, "--warm-tokens", 200, "--bench-fill-context", ctx], True), None))
+    run_matrix("sweep", settings, reps, ["gen_tps", "gen_hit", "gen_io", "rss", "gov_low", "gov_shrinks", "gms:attention"])
 
 
 def exp_compare(reps):

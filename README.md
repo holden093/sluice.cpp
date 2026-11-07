@@ -30,6 +30,8 @@ Memory is locked as it is touched, so the desktop cannot push it to swap.
 | KV cache | about 20 KiB per token of context |
 | Expert cache | `--cache-mib`, at least one layer per expert size (about 0.9 GiB in total) |
 
+With `--mem-target-gib N`, the governor keeps the whole process near N GiB. The cache gives way as the KV grows, shrinks when the system is short of memory, and recovers slowly afterwards. Context grows up to `-c`, and a full context ends generation with a message.
+
 ## Benchmarks
 
 Prompt of 1,314 tokens, then 300 greedy tokens generated past end of turn. Context 4,096, 8 threads, one run each, with a normal desktop running. llama.cpp is commit `669204e` with its best kernels and a warm page cache, and its RSS was not measured.

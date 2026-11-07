@@ -24,7 +24,11 @@ struct expert_cache {
     expert_layer_spec *specs;
     uint8_t *mem;
     size_t slot_bytes;
-    int n_slots, n_used;
+    int n_slots;  // current limit
+    int max_slots;
+    int n_used;   // slots ever handed out, including those on the free list
+    int *free_slots;
+    int n_free;
     slot *slots;
     int *map; // [layer * n_experts + expert] -> slot or NIL
     int lru_head, lru_tail;
@@ -89,12 +93,15 @@ expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, i
         die("expert cache of %zu MiB is too small: one layer needs %llu MiB",
             bytes >> 20, (unsigned long long)(slot_bytes * (uint64_t)n_experts) >> 20);
     }
-    int max_slots = n_layers * n_experts;
+    const int max_slots = n_layers * n_experts;
     if (c->n_slots > max_slots) c->n_slots = max_slots;
+    c->max_slots = max_slots;
 
-    c->mem = map_locked((size_t)c->n_slots * slot_bytes);
-    c->slots = xcalloc((size_t)c->n_slots, sizeof *c->slots);
-    for (int i = 0; i < c->n_slots; i++) {
+    // Room for every expert. Only touched pages use memory, so the cache can grow.
+    c->mem = map_locked((size_t)max_slots * slot_bytes);
+    c->slots = xcalloc((size_t)max_slots, sizeof *c->slots);
+    c->free_slots = xmalloc((size_t)max_slots * sizeof(int));
+    for (int i = 0; i < max_slots; i++) {
         c->slots[i].layer = NIL;
         c->slots[i].prev = c->slots[i].next = NIL;
     }
@@ -112,7 +119,8 @@ expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, i
 
 void ec_destroy(expert_cache *c) {
     close(c->fd);
-    munmap(c->mem, (size_t)c->n_slots * c->slot_bytes);
+    munmap(c->mem, (size_t)c->max_slots * c->slot_bytes);
+    free(c->free_slots);
     free(c->miss_idx);
     free(c->miss_slot);
     free(c->miss_expert);
@@ -123,9 +131,12 @@ void ec_destroy(expert_cache *c) {
     free(c);
 }
 
-// Claims a slot: a never-used one, else the coldest slot in the list.
+// Claims a slot: a free one, else a never-used one, else the coldest slot in the list.
 static int take_slot(expert_cache *c) {
-    if (c->n_used < c->n_slots) return c->n_used++;
+    if (c->n_used - c->n_free < c->n_slots) {
+        if (c->n_free) return c->free_slots[--c->n_free];
+        return c->n_used++;
+    }
     int s = c->lru_tail;
     if (s == NIL) die("expert cache has no free slot");
     lru_unlink(c, s);
@@ -234,8 +245,35 @@ void ec_release(expert_cache *c) {
     c->n_pinned = 0;
 }
 
+// A locked page cannot be dropped, so unlock around it, leaving the range locked on fault.
+static void release_slot_memory(const expert_cache *c, int s) {
+    uint8_t *p = c->mem + (size_t)s * c->slot_bytes;
+    if (munlock(p, c->slot_bytes)) die_errno("munlock expert slot");
+    if (madvise(p, c->slot_bytes, MADV_DONTNEED)) die_errno("madvise expert slot");
+    if (mlock2(p, c->slot_bytes, MLOCK_ONFAULT)) die_errno("mlock2 expert slot");
+}
+
+void ec_set_slots(expert_cache *c, int n) {
+    if (c->n_pinned) die("ec_set_slots with experts pinned");
+    if (n < c->n_experts) n = c->n_experts;
+    if (n > c->max_slots) n = c->max_slots;
+    while (c->n_used - c->n_free > n) {
+        const int s = c->lru_tail;
+        lru_unlink(c, s);
+        slot *x = &c->slots[s];
+        c->map[x->layer * c->n_experts + x->expert] = NIL;
+        x->layer = NIL;
+        release_slot_memory(c, s);
+        c->free_slots[c->n_free++] = s;
+        c->stats.evictions++;
+    }
+    c->n_slots = n;
+    c->stats.slots = n;
+}
+
 expert_stats ec_stats(const expert_cache *c) {
     expert_stats s = c->stats;
-    s.slots_used = c->n_used;
+    s.slots_used = c->n_used - c->n_free;
+    s.max_slots = c->max_slots;
     return s;
 }

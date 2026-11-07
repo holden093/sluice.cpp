@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "gguf.h"
+#include "governor.h"
 #include "model.h"
 #include "prompt_cache.h"
 #include "sampler.h"
@@ -17,6 +18,7 @@ typedef struct {
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path;
     int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context;
     size_t cache_mib, preload_mib;
+    double mem_target_gib;
     float temp, top_p;
     uint64_t seed;
 } args;
@@ -36,6 +38,9 @@ static void usage(void) {
         "  --seed N            (default 1)\n"
         "  --ignore-eos        keep generating past end of turn, for benchmarks\n"
         "  --stats             print memory and per-stage timing to stderr\n"
+        "  --mem-target-gib F  keep the whole process near this size, shrinking the expert\n"
+        "                      cache as context grows or the system runs short of memory.\n"
+        "                      Replaces --cache-mib\n"
         "  --prompt-cache FILE reuse the common prefix with the previous run, saved in FILE\n"
         "  --expert-counts FILE\n"
         "                      remember expert use between runs (default FILE.counts\n"
@@ -76,6 +81,7 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--seed")) a.seed = (uint64_t)atoll(VAL());
         else if (!strcmp(s, "--ignore-eos")) a.ignore_eos = 1;
         else if (!strcmp(s, "--stats")) a.stats = 1;
+        else if (!strcmp(s, "--mem-target-gib")) a.mem_target_gib = atof(VAL());
         else if (!strcmp(s, "--prompt-cache")) a.prompt_cache_path = VAL();
         else if (!strcmp(s, "--expert-counts")) a.counts_path = VAL();
         else if (!strcmp(s, "--preload-mib")) a.preload_mib = (size_t)atoll(VAL());
@@ -136,6 +142,37 @@ typedef struct {
 
 static snapshot take_snapshot(const model *m, double sampling) {
     return (snapshot){model_get_timers(m), model_expert_stats(m), sampling, now_sec()};
+}
+
+typedef struct {
+    governor g;
+    model *m;
+    double last;
+    size_t min_budget, max_rss;
+} mem_tick;
+
+static size_t process_rss(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) die_errno("open /proc/self/statm");
+    unsigned long long total, resident;
+    if (fscanf(f, "%llu %llu", &total, &resident) != 2) die("cannot parse /proc/self/statm");
+    fclose(f);
+    return (size_t)resident * 4096;
+}
+
+static void mem_tick_fn(void *arg) {
+    mem_tick *t = arg;
+    const double now = now_sec();
+    if (now - t->last < 0.25) return;
+    t->last = now;
+    gov_reading r = {.now = now};
+    const size_t rss = process_rss(), cache = model_cache_resident(t->m);
+    r.non_cache = rss > cache ? rss - cache : 0;
+    gov_read_system(&r);
+    const size_t budget = gov_update(&t->g, &r);
+    model_set_cache_budget(t->m, budget);
+    if (budget < t->min_budget) t->min_budget = budget;
+    if (rss > t->max_rss) t->max_rss = rss;
 }
 
 static void print_stage_line(const char *name, double prompt, double gen, double prompt_total, double gen_total, int n_gen) {
@@ -239,11 +276,22 @@ int main(int argc, char **argv) {
     }
     if (n_ids == 0) die("empty prompt");
     const int n_start = a.fill_context > n_ids ? a.fill_context : n_ids;
-    if (n_start + a.n_predict > a.n_ctx) die("prompt (%d) + n_predict (%d) exceeds context %d", n_start, a.n_predict, a.n_ctx);
+    if (n_start > a.n_ctx) die("prompt of %d tokens exceeds context %d", n_start, a.n_ctx);
     if (a.warm_tokens > a.n_ctx) die("--warm-tokens %d exceeds context %d", a.warm_tokens, a.n_ctx);
 
+    if (a.mem_target_gib > 0) a.cache_mib = (size_t)(a.mem_target_gib * 1024);
     model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads};
     model *m = model_load(a.model, g, &mp);
+
+    mem_tick mt = {.m = m};
+    if (a.mem_target_gib > 0) {
+        size_t min_cache, max_cache;
+        model_cache_limits(m, &min_cache, &max_cache);
+        gov_init(&mt.g, (size_t)(a.mem_target_gib * (double)(1 << 30)), min_cache, max_cache);
+        mt.min_budget = max_cache;
+        mem_tick_fn(&mt);
+        model_set_tick(m, mem_tick_fn, &mt);
+    }
     double t_load = now_sec() - t0;
 
     const uint64_t identity = gguf_identity(g);
@@ -311,6 +359,7 @@ int main(int argc, char **argv) {
         }
     }
     if (a.fill_context) model_bench_fill_context(m, n_start);
+    model_trim_scratch(m);
     const snapshot s1 = take_snapshot(m, 0);
     if (f_logits) fwrite(logits, 4, (size_t)nv, f_logits);
 
@@ -318,6 +367,10 @@ int main(int argc, char **argv) {
     int n_gen = 0;
     char piece[512];
     for (; n_gen < a.n_predict; n_gen++) {
+        if (model_n_past(m) >= a.n_ctx) {
+            fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", a.n_ctx);
+            break;
+        }
         const double ts = now_sec();
         int tok = sampler_sample(&smp, logits, nv, sbuf);
         t_sampling += now_sec() - ts;
@@ -336,6 +389,9 @@ int main(int argc, char **argv) {
 
     if (a.stats) {
         print_stats(m, t0, t_load, &s0, &s1, &s2, n_ids, n_gen);
+        if (a.mem_target_gib > 0)
+            fprintf(stderr, "governor    target %.1f GiB, cache now %.2f GiB, lowest %.2f GiB, %d shrinks, %d grows, highest rss seen %.2f GiB\n",
+                    a.mem_target_gib, (double)mt.g.budget / (1 << 30), (double)mt.min_budget / (1 << 30), mt.g.shrinks, mt.g.grows, (double)mt.max_rss / (1 << 30));
         if (counts_path) fprintf(stderr, "preload     %.2f GiB in %.2f s\n", (double)preloaded / (1 << 30), t_preload);
     }
     if (counts_path) model_counts_save(m, counts_path, identity);

@@ -22,6 +22,14 @@ static void check(const uint8_t *p, uint64_t off, size_t n) {
 
 static expert_layer_spec specs[N_LAYERS];
 
+static size_t statm_rss(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    unsigned long long total, resident;
+    assert(f && fscanf(f, "%llu %llu", &total, &resident) == 2);
+    fclose(f);
+    return (size_t)resident * 4096;
+}
+
 static void check_expert(const expert_ptrs *e, int layer, int id) {
     check(e->gate, specs[layer].gate_off + (uint64_t)id * GATE, GATE);
     check(e->up, specs[layer].up_off + (uint64_t)id * UP, UP);
@@ -104,6 +112,56 @@ int main(int argc, char **argv) {
     assert(last.hits == after.hits + 1 && "scan-loaded experts must evict first");
 
     ec_destroy(c);
+
+    // Shrink and grow while running.
+    expert_cache *g = ec_create(p, path, slot * N_LAYERS * N_EXPERTS, N_LAYERS, N_EXPERTS, specs);
+    assert(ec_stats(g).slots == N_LAYERS * N_EXPERTS);
+    for (int l = 0; l < N_LAYERS; l++) request(g, l, all, N_EXPERTS, 0);
+    s = ec_stats(g);
+    assert(s.slots_used == N_LAYERS * N_EXPERTS && s.evictions == 0);
+
+    // Layer 0 was used longest ago, so shrinking drops it first. Layer 2 stays resident.
+    size_t rss_full = statm_rss();
+    ec_set_slots(g, N_EXPERTS);
+    s = ec_stats(g);
+    assert(s.slots == N_EXPERTS && s.slots_used == N_EXPERTS && s.evictions == 2 * N_EXPERTS);
+    size_t rss_small = statm_rss();
+    printf("rss %zu -> %zu KiB after shrinking\n", rss_full >> 10, rss_small >> 10);
+    assert(rss_small < rss_full && "shrinking must return memory");
+    uint64_t misses = s.misses;
+    request(g, 2, all, N_EXPERTS, 0);
+    s = ec_stats(g);
+    assert(s.misses == misses && "the most recent layer must survive");
+
+    // Below one layer is refused by rounding up, since a layer must fit pinned.
+    ec_set_slots(g, 1);
+    assert(ec_stats(g).slots == N_EXPERTS);
+
+    // At the smaller size, new requests evict, and released slots read correctly again.
+    request(g, 0, all, N_EXPERTS, 0);
+    s = ec_stats(g);
+    assert(s.slots_used == N_EXPERTS && s.misses == misses + N_EXPERTS);
+
+    // Growing brings room back without evicting, and data stays correct.
+    uint64_t ev = s.evictions;
+    ec_set_slots(g, N_LAYERS * N_EXPERTS);
+    request(g, 1, all, N_EXPERTS, 0);
+    request(g, 2, all, N_EXPERTS, 0);
+    s = ec_stats(g);
+    assert(s.evictions == ev && s.slots_used == N_LAYERS * N_EXPERTS);
+    request(g, 0, all, N_EXPERTS, 0);
+
+    // Beyond the whole model is capped, and repeated cycles keep working.
+    ec_set_slots(g, 1000);
+    assert(ec_stats(g).slots == N_LAYERS * N_EXPERTS);
+    for (int cycle = 0; cycle < 5; cycle++) {
+        ec_set_slots(g, N_EXPERTS);
+        for (int l = 0; l < N_LAYERS; l++) request(g, l, all, N_EXPERTS, 0);
+        ec_set_slots(g, N_LAYERS * N_EXPERTS);
+        for (int l = 0; l < N_LAYERS; l++) request(g, l, all, N_EXPERTS, 0);
+    }
+    ec_destroy(g);
+
     pool_destroy(p);
     unlink(path);
     puts("PASS");

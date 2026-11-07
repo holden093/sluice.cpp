@@ -14,7 +14,7 @@ set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 
 add_library(enginecore STATIC
     src/util.c src/gguf.c src/tables.c src/quant.c src/tokenizer.c
-    src/pool.c src/expert_cache.c src/model.c src/sampler.c src/prompt_cache.c)
+    src/pool.c src/expert_cache.c src/model.c src/sampler.c src/prompt_cache.c src/governor.c)
 target_include_directories(enginecore PUBLIC src)
 target_link_libraries(enginecore PUBLIC m pthread)
 
@@ -33,6 +33,11 @@ add_executable(test_sampler tests/test_sampler.c)
 target_compile_options(test_sampler PRIVATE -UNDEBUG)
 target_link_libraries(test_sampler PRIVATE enginecore)
 add_test(NAME sampler COMMAND test_sampler)
+
+add_executable(test_governor tests/test_governor.c)
+target_compile_options(test_governor PRIVATE -UNDEBUG)
+target_link_libraries(test_governor PRIVATE enginecore)
+add_test(NAME governor COMMAND test_governor)
 
 add_executable(test_kernels tests/test_kernels.c)
 target_compile_options(test_kernels PRIVATE -UNDEBUG)

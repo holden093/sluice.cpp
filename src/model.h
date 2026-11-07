@@ -80,6 +80,18 @@ void model_bench_fill_context(model *m, int n_cells);
 
 model_timers model_get_timers(const model *m);
 
+// Expert cache budget, split across the pools in proportion to their share of the
+// model. Each pool keeps room for one layer. Resident is what is in use now.
+void model_set_cache_budget(model *m, size_t bytes);
+void model_cache_limits(const model *m, size_t *min_bytes, size_t *max_bytes);
+size_t model_cache_resident(const model *m);
+
+// Called on the decoding thread between layers, when the cache can be resized.
+void model_set_tick(model *m, void (*fn)(void *), void *ctx);
+
+// Returns decode scratch memory to the system.
+void model_trim_scratch(model *m);
+
 // Use counts of each expert, remembered between runs. model_counts_load returns NULL
 // on success or when the file does not exist, otherwise the reason it was ignored.
 const char *model_counts_load(model *m, const char *path, uint64_t identity);
