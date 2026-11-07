@@ -10,7 +10,9 @@ Usage: python3 -I tools/igpu_bench.py <experiment> [rounds]
   concurrent              engine alone, engine with GPU loop, engine with paced GPU loop
   paired                  engine alone and with a paced GPU loop, 32K, for more rounds
   prefill                 engine on the long prompt, alone and with a batched GPU loop
-  sustained [minutes]     engine and GPU loop together, for the sustained check
+  prefill_paced           engine on the long prompt, alone and with a paced batched GPU loop
+  sustained [minutes]     engine and paced GPU loop together, for the sustained check
+  sustained_full [min]    the same with the GPU loop never idle
 
 Raw output goes to build/igpu/<experiment>.jsonl.
 """
@@ -268,13 +270,29 @@ def exp_prefill(rounds):
     alternate("prefill", settings, rounds, ["prompt_tps", "p_scan_s", "p_attention_s", "prompt_s", "gpu_ms", "run_gpu_mhz", "run_temp_max"])
 
 
+def exp_prefill_paced(rounds):
+    # A fill to 32K averages 16K cells. The 34 ms gap is the non-scan time per layer for 16 tokens.
+    cmd = bench.engine_cmd("long", 1, 8192, 4096, 512, ["--warm-tokens", 1314], True)
+    alternate("prefill_paced", [("prefill", engine_with(cmd, None)),
+                                ("prefill + paced gpu 16384", engine_with(cmd, tool_cmd("gpu", 16384, GPU_LONG, batch=16, gap=34000)))],
+              rounds, ["prompt_tps", "p_scan_s", "p_attention_s", "prompt_s", "gpu_ms", "run_gpu_mhz", "run_temp_max"])
+
+
 def exp_sustained(minutes):
+    sustained(minutes, 9000, "sustained_paced")
+
+
+def exp_sustained_full(minutes):
+    sustained(minutes, 0, "sustained_full")
+
+
+def sustained(minutes, gap, name):
     # Both sides run the whole time: the engine in repeated generation runs at 32K cells.
     if status() != "Charging" and power() < 5:
         print(f"warning: battery {bench.battery()}%, {status()}, {power():.1f} W", file=sys.stderr)
     end = time.time() + minutes * 60
     cells = 32768
-    loop = Loop(tool_cmd("gpu", cells, minutes * 60 + 600))
+    loop = Loop(tool_cmd("gpu", cells, minutes * 60 + 600, gap=gap))
     loop.wait_ready()
     t0 = time.time()
     try:
@@ -286,11 +304,11 @@ def exp_sustained(minutes):
             r, _, wall = bench.run_one(engine_gen(cells, 300))
             gen_s = r["gen_toks"] / r["gen_tps"]
             row = {"t_min": (time.time() - t0) / 60, "gen_tps": r["gen_tps"], "scan_ms": r.get("gms:(attn scan)"), "gen_hit": r.get("gen_hit"),
-                   "gpu_ms": loop.median_since(time.time() - gen_s), "wall": wall, "temp_end": bench.package_temp(), "gpu_mhz_end": gpu_freq(), **s, "label": "sustained"}
-            log("sustained", row)
+                   "gpu_ms": loop.median_since(time.time() - gen_s), "wall": wall, "temp_end": bench.package_temp(), "gpu_mhz_end": gpu_freq(), **s, "label": name}
+            log(name, row)
     finally:
         loop.stop()
-    with open(f"{OUT}/sustained_ticks.json", "w") as f:
+    with open(f"{OUT}/{name}_ticks.json", "w") as f:
         json.dump([[t - t0, v] for t, v in loop.ticks], f)
 
 
@@ -298,4 +316,4 @@ if __name__ == "__main__":
     fn = globals().get("exp_" + sys.argv[1]) if len(sys.argv) > 1 else None
     if not fn:
         raise SystemExit(__doc__)
-    fn(int(sys.argv[2]) if len(sys.argv) > 2 else (15 if sys.argv[1] == "sustained" else 3))
+    fn(int(sys.argv[2]) if len(sys.argv) > 2 else (15 if sys.argv[1].startswith("sustained") else 3))
