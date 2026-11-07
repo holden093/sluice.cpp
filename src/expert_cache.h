@@ -41,3 +41,7 @@ void ec_release(expert_cache *c);
 void ec_set_slots(expert_cache *c, int n);
 
 expert_stats ec_stats(const expert_cache *c);
+
+// The cache's slot memory: base, bytes reserved for every slot, and bytes per slot. It never
+// moves, so the GPU backend can import it.
+void ec_memory(const expert_cache *c, uint8_t **base, size_t *bytes, size_t *slot_bytes);

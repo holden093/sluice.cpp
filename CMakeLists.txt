@@ -12,11 +12,22 @@ set(CMAKE_C_EXTENSIONS ON)
 add_compile_options(-march=native -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 
+# The GPU backend (--gpu) needs the Vulkan loader and headers. Its shaders are compiled by
+# src/shaders/build.sh and committed as .spv, which are embedded here.
+find_library(VULKAN_LOADER NAMES libvulkan.so.1 vulkan REQUIRED)
+find_path(VULKAN_INCLUDE vulkan/vulkan.h REQUIRED)
+file(GLOB SPV_FILES ${CMAKE_SOURCE_DIR}/src/shaders/*.spv)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/gpu_spv.c
+    COMMAND ${CMAKE_COMMAND} -DDIR=${CMAKE_SOURCE_DIR}/src/shaders -DOUT=${CMAKE_BINARY_DIR}/gpu_spv.c -P ${CMAKE_SOURCE_DIR}/cmake/embed_spv.cmake
+    DEPENDS ${SPV_FILES} ${CMAKE_SOURCE_DIR}/cmake/embed_spv.cmake)
+
 add_library(enginecore STATIC
     src/util.c src/gguf.c src/tables.c src/quant.c src/tokenizer.c
-    src/pool.c src/expert_cache.c src/model.c src/sampler.c src/prompt_cache.c src/governor.c)
-target_include_directories(enginecore PUBLIC src)
-target_link_libraries(enginecore PUBLIC m pthread)
+    src/pool.c src/expert_cache.c src/model.c src/sampler.c src/prompt_cache.c src/governor.c
+    src/gpu.c ${CMAKE_BINARY_DIR}/gpu_spv.c)
+target_include_directories(enginecore PUBLIC src ${VULKAN_INCLUDE})
+target_link_libraries(enginecore PUBLIC m pthread ${VULKAN_LOADER})
+set_source_files_properties(${CMAKE_BINARY_DIR}/gpu_spv.c PROPERTIES COMPILE_OPTIONS "-w")
 
 add_executable(engine src/main.c)
 target_link_libraries(engine PRIVATE enginecore)
@@ -45,8 +56,6 @@ target_link_libraries(test_kernels PRIVATE enginecore)
 add_test(NAME kernels COMMAND test_kernels)
 
 # Phase 9 trial. Standalone: the engine does not link Vulkan. The test skips with no iGPU.
-find_library(VULKAN_LOADER NAMES libvulkan.so.1 vulkan)
-find_path(VULKAN_INCLUDE vulkan/vulkan.h)
 if(VULKAN_LOADER AND VULKAN_INCLUDE)
     add_executable(igpu_attn tools/igpu_attn.c)
     target_include_directories(igpu_attn PRIVATE ${VULKAN_INCLUDE})

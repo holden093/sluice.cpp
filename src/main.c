@@ -16,7 +16,7 @@
 
 typedef struct {
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
-    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from;
+    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib;
     float temp, top_p, draft_p_min;
@@ -27,6 +27,7 @@ static void usage(void) {
     fprintf(stderr,
         "usage: engine -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
         "  --chat              wrap the prompt in the chat template\n"
+        "  --gpu               decode on the integrated GPU; experts still stream from NVMe\n"
         "  -n N                tokens to generate (default 128)\n"
         "  -c N                context size (default 32768)\n"
         "  -b N                prompt batch size (default 512)\n"
@@ -103,6 +104,7 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--dump-attn")) a.dump_attn = VAL();
         else if (!strcmp(s, "--dump-attn-from")) a.dump_attn_from = atoi(VAL());
         else if (!strcmp(s, "--dump-kv")) a.dump_kv = VAL();
+        else if (!strcmp(s, "--gpu")) a.gpu = 1;
         else usage();
 #undef VAL
     }
@@ -234,6 +236,7 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
     STAGE("attention", attention);
     STAGE("lm_head", lm_head);
     STAGE("io", io);
+    STAGE("gpu", gpu);
 #undef STAGE
     sum_p += b->mtp - a->mtp;
     sum_g += c->mtp - b->mtp;
@@ -295,7 +298,7 @@ int main(int argc, char **argv) {
     if (a.warm_tokens > a.n_ctx) die("--warm-tokens %d exceeds context %d", a.warm_tokens, a.n_ctx);
 
     if (a.mem_target_gib > 0) a.cache_mib = (size_t)(a.mem_target_gib * 1024);
-    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads, .mtp = a.draft_max > 0 || a.dump_mtp};
+    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads, .mtp = a.draft_max > 0 || a.dump_mtp, .gpu = a.gpu};
     model *m = model_load(a.model, g, &mp);
 
     mem_tick mt = {.m = m};

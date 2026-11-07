@@ -1,0 +1,13 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// s[cell][j] = exp(s[cell][j] - max[j]), with expf's accuracy as in softmax_cells_x8.
+#include "common.glsl"
+#include "attn.glsl"
+layout(local_size_x = 256) in;
+
+void main() {
+    const uint cell = gl_WorkGroupID.x * 256 + gl_LocalInvocationIndex;
+    if (cell >= scan_n()) return;
+    Floats S = Floats(scratch());
+    for (uint j = 0; j < 8; j++) S.f[cell * 8 + j] = exp_acc(S.f[cell * 8 + j] - S.f[off_top() + j]);
+}

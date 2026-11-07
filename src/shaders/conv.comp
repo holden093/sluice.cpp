@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// DeltaNet conv of attn_linear in src/model.c, one thread per channel, over the batch:
+//   row = [conv_state (K - 1 values) | qkv[t][ch] for each token]
+//   out[t][ch] = silu(sum over i of row[t + i] * w[ch][i])
+// then conv_state keeps the last K - 1 values of row. K is at most 8.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform P { uint64_t qkv, state, w, out_; uint n, channels, k; } p;
+
+void main() {
+    const uint ch = gl_GlobalInvocationID.x;
+    if (ch >= p.channels) return;
+    const uint K = p.k;
+    Floats S = Floats(p.state), W = Floats(p.w), Q = Floats(p.qkv), O = Floats(p.out_);
+    float win[8], w[8];
+    for (uint i = 0; i < 8; i++) {
+        win[i] = i + 1 < K ? S.f[ch * (K - 1) + i] : 0.0;
+        w[i] = i < K ? W.f[ch * K + i] : 0.0;
+    }
+    for (uint t = 0; t < p.n; t++) {
+        win[K - 1] = Q.f[t * p.channels + ch];
+        float s = 0.0;
+        for (uint i = 0; i < 8; i++) if (i < K) s += win[i] * w[i];
+        O.f[t * p.channels + ch] = silu_poly(s);
+        for (uint i = 0; i + 1 < 8; i++) if (i + 1 < K) win[i] = win[i + 1];
+    }
+    for (uint i = 0; i + 1 < K; i++) S.f[ch * (K - 1) + i] = win[i];
+}

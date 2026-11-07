@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// s[cell][j] = dot(key[cell], q[j]) * (1 / sqrt(dim)), one thread per cell.
+#include "common.glsl"
+#include "attn.glsl"
+layout(local_size_x = 32) in;
+
+void main() {
+    const uint cell = gl_WorkGroupID.x * 32 + gl_LocalInvocationIndex;
+    if (cell >= scan_n()) return;
+    const uint D = p.dim;
+    Uvec4s K = Uvec4s(p.kv_k + (uint64_t(scan_kh()) * p.n_ctx + cell) * D * 2);
+    Vec4s Q = Vec4s(p.q + uint64_t(head_row()) * D * 4);
+    vec4 acc[8];
+    for (uint j = 0; j < 8; j++) acc[j] = vec4(0.0);
+    for (uint d = 0; d < D / 8; d++) {
+        const uvec4 kw = K.v[d];
+        const vec4 k0 = vec4(unpackHalf2x16(kw.x), unpackHalf2x16(kw.y));
+        const vec4 k1 = vec4(unpackHalf2x16(kw.z), unpackHalf2x16(kw.w));
+        for (uint j = 0; j < 8; j++) {
+            acc[j] = fma(k0, Q.v[j * D / 4 + 2 * d], acc[j]);
+            acc[j] = fma(k1, Q.v[j * D / 4 + 2 * d + 1], acc[j]);
+        }
+    }
+    const float scale = div_rn(1.0, sqrt_rn(float(D)));
+    Floats S = Floats(scratch());
+    for (uint j = 0; j < 8; j++) S.f[cell * 8 + j] = (acc[j].x + acc[j].y + acc[j].z + acc[j].w) * scale;
+}

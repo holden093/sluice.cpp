@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Elementwise steps of src/model.c, over n values. op:
+//   0 attention gate: y[i] = x[i] * sigmoid(b[i + (i / d + 1) * d]). b is the [q | gate]
+//     projection, d values per half, as vec_sigmoid then the multiply in attn_full.
+//   1 expert activation: y = silu(x) * b, as vec_silu (polynomial exp) then the multiply.
+//   2 sigmoid: y = sigmoid(x), as vec_sigmoid (libm expf). DeltaNet beta.
+//   3 DeltaNet gamma: y = softplus(x + b[i % d]) * c[i % d], b = ssm_dt, c = ssm_a.
+//   4 silu: y = silu(x), as vec_silu.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform P { uint64_t x, y, b, c; uint n, d, op; } p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65535u * 256u;
+    if (i >= p.n) return;
+    const float v = Floats(p.x).f[i];
+    float r;
+    if (p.op == 0) {
+        r = v * sigmoid_acc(Floats(p.b).f[i + (i / p.d + 1) * p.d]);
+    } else if (p.op == 1) {
+        r = silu_poly(v) * Floats(p.b).f[i];
+    } else if (p.op == 2) {
+        r = sigmoid_acc(v);
+    } else if (p.op == 3) {
+        const float a = v + Floats(p.b).f[i % p.d];
+        const float sp = a > 20.0 ? a : log(1.0 + exp_acc(a));
+        r = sp * Floats(p.c).f[i % p.d];
+    } else {
+        r = silu_poly(v);
+    }
+    Floats(p.y).f[i] = r;
+}

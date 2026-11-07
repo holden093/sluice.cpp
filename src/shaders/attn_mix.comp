@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// op 0: part[g][j][dim] = sum over cells of group g of (s[cell][j] * isum[j]) * v[cell][dim],
+//       as mad_f16_x8. Group x is the 32-dim slice, y is g, one thread per dim.
+// op 1: out[head j][dim] = sum over groups of part. Group x is the slice, y is j.
+#include "common.glsl"
+#include "attn.glsl"
+layout(local_size_x = 32) in;
+
+void main() {
+    const uint slice = gl_WorkGroupID.x, d = gl_LocalInvocationIndex, D = p.dim;
+    const uint n = scan_n();
+    Floats S = Floats(scratch());
+    if (p.op == 0) {
+        const uint g = gl_WorkGroupID.y;
+        if (g >= groups_of(n)) return;
+        const uint r0 = g * CELLS, r1 = min(r0 + CELLS, n);
+        Shorts V = Shorts(p.kv_v + ((uint64_t(scan_kh()) * (D / 32) + slice) * p.n_ctx) * 64);
+        float isum[8], acc[8];
+        for (uint j = 0; j < 8; j++) {
+            isum[j] = S.f[off_top() + 8 + j];
+            acc[j] = 0.0;
+        }
+        for (uint r = r0; r < r1; r++) {
+            const float v = half_of(uint(V.s[r * 32 + d]));
+            for (uint j = 0; j < 8; j++) acc[j] = fma(S.f[r * 8 + j] * isum[j], v, acc[j]);
+        }
+        for (uint j = 0; j < 8; j++) S.f[off_part() + (g * 8 + j) * D + slice * 32 + d] = acc[j];
+    } else {
+        const uint j = gl_WorkGroupID.y, at = slice * 32 + d;
+        float r = 0.0;
+        for (uint g = 0; g < groups_of(n); g++) r += S.f[off_part() + (g * 8 + j) * D + at];
+        Floats(p.out_).f[(head_row() + j) * D + at] = r;
+    }
+}

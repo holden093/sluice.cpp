@@ -12,12 +12,14 @@ typedef struct {
     size_t expert_cache_bytes;
     int n_threads;
     int mtp; // load the MTP draft head, and run it on every decoded token
+    int gpu; // decode on the integrated GPU (src/gpu.c) where it can, else on the CPU
 } model_params;
 
 // Cumulative seconds on the main thread, except the pool's busy total, which
 // sums all threads. io and the pool fields overlap the stages they run inside.
 typedef struct {
     double embed, routing, experts, shared, deltanet, deltanet_update, attention, attention_scan, lm_head, mtp;
+    double gpu; // waiting for the GPU, which covers all stages except embed and routing
     double io;
     double pool_wake, pool_wait, pool_wall, pool_busy;
     uint64_t pool_runs;

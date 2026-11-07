@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "model_impl.h"
+#include "gpu.h"
 
 //
 // Arena: scratch for one decode. Pages are only committed when touched.
@@ -294,10 +295,12 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->kv_tokens = xmalloc((size_t)p->n_ctx * sizeof(int));
     m->attn_scores = xcalloc((size_t)p->n_threads, sizeof *m->attn_scores);
     for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * 8 * sizeof(float));
+    if (p->gpu) m->gpu = gpu_create(m);
     return m;
 }
 
 void model_free(model *m) {
+    gpu_destroy(m->gpu);
     pool_destroy(m->pool);
     for (int i = 0; i < m->n_caches; i++) ec_destroy(m->caches[i]);
     free(m->caches);
@@ -898,16 +901,18 @@ static void attn_linear(model *m, layer *l, const float *x, int n, int n_keep, f
 
 // With text positions, all IMRoPE sections share one position, so this is
 // plain NEOX-style rotation of the first n_rot dimensions.
-static void rope_prepare(const model *m, int pos) {
+void model_rope_table(const model *m, int pos, float *out) {
     const int half = m->n_rot / 2;
     const float theta_scale = powf(m->freq_base, -2.0f / (float)m->n_rot);
     float theta = (float)pos;
     for (int i = 0; i < half; i++) {
-        m->rope_table[2 * i] = cosf(theta);
-        m->rope_table[2 * i + 1] = sinf(theta);
+        out[2 * i] = cosf(theta);
+        out[2 * i + 1] = sinf(theta);
         theta *= theta_scale;
     }
 }
+
+static void rope_prepare(const model *m, int pos) { model_rope_table(m, pos, m->rope_table); }
 
 static void rope_apply(const model *m, float *head) {
     const int half = m->n_rot / 2;
@@ -1391,6 +1396,13 @@ void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_k
     if (n_output < 1 || n_output > n || n_keep < 0 || n_keep > n) die("bad decode: %d tokens, %d outputs, %d kept", n, n_output, n_keep);
     if (n <= 0 || n > m->n_ubatch) die("batch of %d tokens exceeds ubatch %d", n, m->n_ubatch);
     if (m->n_past + n > m->n_ctx) die("context full: %d + %d > %d", m->n_past, n, m->n_ctx);
+    // The GPU path keeps no rollback points, so drafting falls back to the CPU. Both paths
+    // share all state, so they can alternate.
+    if (m->gpu && n_keep == 0 && !m->dbg_attn) {
+        gpu_decode_rows(m, tokens, n, n_output);
+        return;
+    }
+    m->gpu_logits = 0;
     const int D = m->n_embd;
     const int pos0 = m->n_past;
 
@@ -1476,6 +1488,10 @@ const float *model_row_h(const model *m, int row) {
 
 void model_row_logits(model *m, int row, float *logits) {
     const float *h = model_row_h(m, row);
+    if (row < m->gpu_logits) {
+        memcpy(logits, gpu_row_logits(m->gpu, row), (size_t)m->n_vocab * sizeof(float));
+        return;
+    }
     const double t0 = now_sec();
     const size_t mark = m->arena_used;
     mat_mul(m, &m->output, h, 1, logits);

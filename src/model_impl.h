@@ -118,6 +118,7 @@ struct model {
     size_t res_cap, res_used;
 
     struct gpu *gpu; // NULL unless the model was loaded with model_params.gpu
+    int gpu_logits;  // output rows of the last decode whose logits the GPU computed
 };
 
 // KV layout keeps each scan's reads contiguous, so the prefetcher can follow them.
@@ -130,3 +131,6 @@ static inline uint16_t *kv_value(const model *m, const layer *l, int kh, int sli
     return l->kv_v + (((size_t)kh * slices + (size_t)slice) * (size_t)m->n_ctx + (size_t)cell) * MIX_DIMS_PER_TASK;
 }
 
+
+// cos and sin of each rotated pair at pos, [n_rot / 2][2]. Shared with the GPU backend.
+void model_rope_table(const model *m, int pos, float *out);

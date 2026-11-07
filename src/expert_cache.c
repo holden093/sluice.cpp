@@ -277,3 +277,9 @@ expert_stats ec_stats(const expert_cache *c) {
     s.max_slots = c->max_slots;
     return s;
 }
+
+void ec_memory(const expert_cache *c, uint8_t **base, size_t *bytes, size_t *slot_bytes) {
+    *base = c->mem;
+    *bytes = (size_t)c->max_slots * c->slot_bytes;
+    *slot_bytes = c->slot_bytes;
+}

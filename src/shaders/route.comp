@@ -1,0 +1,70 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Routing of ffn() in src/model.c, one group per token: vec_softmax over the router logits
+// (polynomial exp), the top 8 in descending order with lower ids first among ties, then the
+// 8 weights divided by their sum, at least 6.103515625e-5. Writes ids[t][8], weights[t][8].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform P { uint64_t logits, ids, weights; uint n_expert; } p;
+
+shared float red[256];
+shared float best_v[256];
+shared uint best_i[256];
+shared float prob[256];
+
+void main() {
+    const uint t = gl_LocalInvocationIndex, tok = gl_WorkGroupID.x, E = p.n_expert;
+    const float v = t < E ? Floats(p.logits).f[tok * E + t] : uintBitsToFloat(0xff800000u);
+    red[t] = v;
+    barrier();
+    for (uint k = 128; k > 0; k >>= 1) {
+        if (t < k) red[t] = max(red[t], red[t + k]);
+        barrier();
+    }
+    const float mx = red[0];
+    barrier();
+    const float e = t < E ? exp_poly(v - mx) : 0.0;
+    red[t] = e;
+    barrier();
+    for (uint k = 128; k > 0; k >>= 1) {
+        if (t < k) red[t] += red[t + k];
+        barrier();
+    }
+    const float inv = div_rn(1.0, red[0]);
+    prob[t] = t < E ? e * inv : -1.0;
+    barrier();
+
+    float sum = 0.0;
+    uint my_id = 0;
+    float my_v = 0.0;
+    for (uint r = 0; r < 8; r++) {
+        best_v[t] = prob[t];
+        best_i[t] = t;
+        barrier();
+        for (uint k = 128; k > 0; k >>= 1) {
+            if (t < k) {
+                const float a = best_v[t], b = best_v[t + k];
+                if (b > a || (b == a && best_i[t + k] < best_i[t])) {
+                    best_v[t] = b;
+                    best_i[t] = best_i[t + k];
+                }
+            }
+            barrier();
+        }
+        const uint id = best_i[0];
+        const float pv = best_v[0];
+        sum += pv;
+        if (t == r) {
+            my_id = id;
+            my_v = pv;
+        }
+        barrier();
+        if (t == id) prob[t] = -1.0;
+        barrier();
+    }
+    if (t < 8) {
+        Uints(p.ids).u[tok * 8 + t] = my_id;
+        Floats(p.weights).f[tok * 8 + t] = div_rn(my_v, max(sum, 6.103515625e-5));
+    }
+}

@@ -96,7 +96,7 @@ PATTERNS = {
     "drafted": rf"^draft\s+{NUM} drafted",
     "accepted": rf"^draft\s+\d+ drafted, {NUM} accepted",
 }
-STAGES = ["embed", "routing", "experts", "shared", "deltanet", "attention", "lm_head", "mtp head", "io", "sampling", "other",
+STAGES = ["embed", "routing", "experts", "shared", "deltanet", "attention", "lm_head", "mtp head", "io", "gpu", "sampling", "other",
           "(gdn update)", "(attn scan)", "(pool wake)", "(pool wait)"]
 
 
