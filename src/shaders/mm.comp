@@ -31,7 +31,12 @@ layout(push_constant) uniform P {
     uint n_in, n_rows, row_bytes, n, y_stride, rows, x_stride, xblk;
 } p;
 
-#define TPR 16
+#ifndef TPR
+#define TPR 16 // lanes per row; subgroups must hold at least this many
+#endif
+#if defined(TYPE_IQ3_S)
+shared uint grid_s[512]; // iq3s_grid, read once per group
+#endif
 
 // kvalues_iq4nl as bytes: -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113.
 const uvec4 kv_packed = uvec4(0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
@@ -45,14 +50,25 @@ struct sub { uint w[8]; int lo, hi; float d; };
 sub decode(uint64_t row, uint sb) {
     sub r;
 #if defined(TYPE_Q8_0)
-    Shorts B = Shorts(row);
-    const uint o = sb * 17; // 34-byte blocks, in 16-bit units
-    for (uint i = 0; i < 8; i++) r.w[i] = uint(B.s[o + 1 + 2 * i]) | (uint(B.s[o + 2 + 2 * i]) << 16);
+    // 34-byte blocks: an even block starts on a word, an odd one 2 bytes into one. Rows are
+    // word aligned, so 9 word loads cover a block either way.
+    Uints B = Uints(row);
+    const uint k = (sb * 34) >> 2;
+    if ((sb & 1u) == 0) {
+        uint w0 = B.u[k];
+        r.d = half_of(w0);
+        for (uint i = 0; i < 8; i++) {
+            const uint w1 = B.u[k + 1 + i];
+            r.w[i] = (w0 >> 16) | (w1 << 16);
+            w0 = w1;
+        }
+    } else {
+        r.d = half_of(B.u[k] >> 16);
+        for (uint i = 0; i < 8; i++) r.w[i] = B.u[k + 1 + i];
+    }
     r.lo = r.hi = 1;
-    r.d = half_of(uint(B.s[o]));
 #elif defined(TYPE_IQ3_S)
     Shorts B = Shorts(row);
-    Uints G = Uints(p.grid);
     const uint ib = sb & 7u, o = (sb >> 3) * 55; // 110-byte blocks
     const uint qh = (uint(B.s[o + 33 + ib / 2]) >> (8 * (ib & 1u))) & 255u;
     const uint sc = (uint(B.s[o + 53 + ib / 4]) >> (8 * ((ib / 2) & 1u))) & 255u;
@@ -62,7 +78,7 @@ sub decode(uint64_t row, uint sb) {
         const uint qs = uint(B.s[o + 1 + ib * 4 + g2]);
         for (uint h = 0; h < 2; h++) {
             const uint g = g2 * 2 + h;
-            const uint grid = G.u[((qs >> (8 * h)) & 255u) | ((qh << (8 - g)) & 256u)];
+            const uint grid = grid_s[((qs >> (8 * h)) & 255u) | ((qh << (8 - g)) & 256u)];
             uint word = 0;
             for (uint k = 0; k < 4; k++) {
                 const int mag = int((grid >> (8 * k)) & 255u);
@@ -121,6 +137,10 @@ int dot4(uint a, uint b) { return dotPacked4x8EXT(int(a), int(b)); }
 #endif
 
 void main() {
+#if defined(TYPE_IQ3_S)
+    for (uint i = gl_LocalInvocationIndex; i < 512; i += 64) grid_s[i] = Uints(p.grid).u[i];
+    barrier();
+#endif
     const uint subs = p.n_in / 32;
     const uint t = gl_LocalInvocationIndex;
     const uint lane = t % TPR;

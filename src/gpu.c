@@ -16,7 +16,8 @@
 #include <vulkan/vulkan.h>
 
 #define NT 8            // input rows per tile, as in mm.comp
-#define MV_ROWS 4       // weight rows per thread for long rows, as MAXR in mm.comp
+#define MV_ROWS 4       // weight rows per thread, as MAXR in mm.comp
+#define MM_TPR 16       // threads per weight row, as TPR in mm.comp
 #define SCAN_CELLS 256  // as CELLS in attn.glsl
 #define SCAN_SCRATCH_MAX ((size_t)256 << 20)
 #define CHUNK_TARGET ((size_t)64 << 20) // expert cache memory is imported in pieces this big
@@ -153,8 +154,9 @@ static void open_device(gpu *g) {
     VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p13};
     vkGetPhysicalDeviceProperties2(g->phys, &p2);
-    // mm.comp adds 16 lanes in a subgroup.
-    if (p13.minSubgroupSize < 16) die("--gpu: subgroups of %u lanes, 16 are needed", p13.minSubgroupSize);
+    // mm.comp adds 16 lanes in a subgroup of exactly 16.
+    if (p13.minSubgroupSize > MM_TPR || p13.maxSubgroupSize < MM_TPR || !(p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT))
+        die("--gpu: compute subgroups of %u lanes are not available", MM_TPR);
     vkGetPhysicalDeviceMemoryProperties(g->phys, &g->memp);
     uint32_t nq = 16;
     VkQueueFamilyProperties qf[16];
@@ -163,7 +165,8 @@ static void open_device(gpu *g) {
     for (uint32_t i = 0; i < nq && g->family == UINT32_MAX; i++) if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) g->family = i;
     if (g->family == UINT32_MAX) die("--gpu: no compute queue");
 
-    VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .shaderIntegerDotProduct = VK_TRUE};
+    VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .shaderIntegerDotProduct = VK_TRUE,
+                                            .subgroupSizeControl = VK_TRUE};
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13, .shaderInt8 = VK_TRUE,
                                             .storageBuffer8BitAccess = VK_TRUE, .bufferDeviceAddress = VK_TRUE, .timelineSemaphore = VK_TRUE};
     VkPhysicalDeviceVulkan11Features f11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12, .storageBuffer16BitAccess = VK_TRUE};
@@ -192,6 +195,10 @@ static void open_device(gpu *g) {
         VK(vkCreateShaderModule(g->dev, &sm, NULL, &mod));
         VkComputePipelineCreateInfo cp = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = g->layout,
                                           .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main"}};
+        // Matrix kernels add 16 lanes per row in one subgroup, and run fastest with subgroups of
+        // exactly 16 (measured with GPU_CHECK_TIME, see docs/results.md).
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = MM_TPR};
+        if (p >= P_MM_F32) cp.stage.pNext = &rs;
         VK(vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &cp, NULL, &g->pipes[p]));
         vkDestroyShaderModule(g->dev, mod, NULL);
         free(code);
@@ -293,10 +300,9 @@ static int mm_pipe(uint32_t type) {
     return -1;
 }
 
-static uint32_t mm_rows_per_thread(int n_in) { return n_in <= 512 ? 1 : MV_ROWS; }
+static uint32_t mm_rows_per_thread(int n_in) { (void)n_in; return MV_ROWS; }
 
-// 16 threads per row, as TPR in mm.comp, so 4 row groups of 64 threads.
-static uint32_t mm_row_groups(int n_in, int n_rows) { return groups((size_t)n_rows, 4 * (size_t)mm_rows_per_thread(n_in)); }
+static uint32_t mm_row_groups(int n_in, int n_rows) { return groups((size_t)n_rows, (64 / MM_TPR) * (size_t)mm_rows_per_thread(n_in)); }
 
 static mm_push mm_args(const gpu *g, uint32_t type, int n_in, int n_rows, uint64_t x, uint64_t xd, uint64_t y, int y_stride) {
     return (mm_push){.x = x, .xd = xd, .y = y, .grid = g->grid.addr, .n_in = (uint32_t)n_in, .n_rows = (uint32_t)n_rows,
@@ -373,7 +379,7 @@ static void attention_scan(gpu *g, VkCommandBuffer c, int il, int n, int pos0) {
         const uint32_t R = groups((size_t)max_kv, SCAN_CELLS), z = (uint32_t)(nt * HK);
         scan_push p = {g->kv[2 * il].addr, g->kv[2 * il + 1].addr, g->a.big2, g->scan.addr, g->a.big3, (uint32_t)m->n_ctx, (uint32_t)pos0, (uint32_t)t0,
                        (uint32_t)m->n_head, (uint32_t)HK, (uint32_t)D, (uint32_t)scan_floats(max_kv, D), (uint32_t)max_kv, 0};
-        run(g, c, P_SCORE, &p, sizeof p, groups((size_t)max_kv, 32), 1, z);
+        run(g, c, P_SCORE, &p, sizeof p, groups((size_t)max_kv, 256), 1, z);
         barrier(c);
         for (uint32_t op = 0; op < 4; op++) {
             if (op == 2) {
@@ -385,7 +391,7 @@ static void attention_scan(gpu *g, VkCommandBuffer c, int il, int n, int pos0) {
             barrier(c);
         }
         p.op = 0;
-        run(g, c, P_MIX, &p, sizeof p, (uint32_t)(D / 32), R, z);
+        run(g, c, P_MIX, &p, sizeof p, R, 1, z);
         barrier(c);
         p.op = 1;
         run(g, c, P_MIX, &p, sizeof p, (uint32_t)(D / 32), 8, z);
@@ -584,6 +590,8 @@ gpu *gpu_create(model *m) {
         if (l->up_shexp.n_out > FS) FS = l->up_shexp.n_out;
         if (l->type_gate == T_Q8_0 || l->type_up == T_Q8_0 || l->type_down == T_Q8_0 || l->type_gate != l->type_up) die("--gpu: unexpected expert types in layer %d", il);
     }
+    // The attention shaders use one thread per dim of a head, and 8 query heads per KV head.
+    if (HD != 256 || H != 8 * HK) die("--gpu: attention heads of %d dims, %d per KV head", HD, H / HK);
     check_type(m->output.t->type, "output");
 
     g->res = import(g, m->res, m->res_cap, "resident tensors");
@@ -817,8 +825,16 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     double t_cpu = 0, io0 = model_expert_stats(m).io_seconds;
     expert_cache *pinned = NULL;
     for (int il = 0; il < L; il++) {
-        VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g->sem_gpu, .pValues = &val[il]};
-        VK(vkWaitSemaphores(g->dev, &wi, UINT64_MAX));
+        // Poll first: a blocking wait adds the thread's wake-up time to every layer, and the CPU
+        // has nothing else to do. After 20 ms it blocks, so a long prefill layer does not spin.
+        const double tw = now_sec();
+        uint64_t done = 0;
+        do VK(vkGetSemaphoreCounterValue(g->dev, g->sem_gpu, &done));
+        while (done < val[il] && now_sec() - tw < 0.02);
+        if (done < val[il]) {
+            VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g->sem_gpu, .pValues = &val[il]};
+            VK(vkWaitSemaphores(g->dev, &wi, UINT64_MAX));
+        }
         const double tc = now_sec();
         // Layer il - 1 is finished, so its experts can go and its output is in cur.
         if (pinned) ec_release(pinned);
@@ -863,7 +879,7 @@ static int check_case(gpu *g, VkCommandBuffer c, region *io, const char *what, u
     unsigned seed = (unsigned)(n_in * 31 + n_rows + n);
     for (int i = 0; i < n * n_in; i++) x[i] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * (i % 97 == 0 ? 8.0f : 1.0f);
     const uint64_t xa = io->addr, ya = io->addr + (uint64_t)8 * 8192 * 4;
-    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VK(vkResetCommandBuffer(c, 0));
     VK(vkBeginCommandBuffer(c, &bi));
     uint64_t q = xa, qd = 0;
@@ -876,13 +892,27 @@ static int check_case(gpu *g, VkCommandBuffer c, region *io, const char *what, u
     mm_push p = mm_args(g, type, n_in, n_rows, q, qd, ya, n_rows);
     p.w = w_addr;
     p.n = (uint32_t)n;
-    run(g, c, n == 1 ? mv_pipe(type) : mm_pipe(type), &p, sizeof p, groups((size_t)n, n == 1 ? 1 : NT), mm_row_groups(n_in, n_rows), 1);
+    // GPU_CHECK_TIME=1 repeats the kernel, for its time alone.
+    const int reps = getenv("GPU_CHECK_TIME") ? 100 : 1;
+    for (int i = 0; i < reps; i++) {
+        run(g, c, n == 1 ? mv_pipe(type) : mm_pipe(type), &p, sizeof p, groups((size_t)n, n == 1 ? 1 : NT), mm_row_groups(n_in, n_rows), 1);
+        barrier(c);
+    }
     to_host(c);
     VK(vkEndCommandBuffer(c));
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c};
-    VK(vkQueueSubmit(g->queue, 1, &si, g->fence));
-    VK(vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX));
-    VK(vkResetFences(g->dev, 1, &g->fence));
+    // Timed runs go last, after the GPU clock has had time to rise.
+    double t0 = 0;
+    for (int k = 0; k < (reps > 1 ? 6 : 1); k++) {
+        t0 = now_sec();
+        VK(vkQueueSubmit(g->queue, 1, &si, g->fence));
+        VK(vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX));
+        VK(vkResetFences(g->dev, 1, &g->fence));
+    }
+    if (reps > 1) {
+        const double us = (now_sec() - t0) / reps * 1e6;
+        fprintf(stderr, "  %.1f us, %.1f GB/s of weights\n", us, (double)gguf_row_bytes(type, n_in) * n_rows / us * 1e-3);
+    }
 
     // The CPU's quantization and dot products, and the GPU's quantized bytes against them.
     const size_t qb = quant_input_bytes(type, n_in);
