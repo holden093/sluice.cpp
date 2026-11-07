@@ -224,3 +224,31 @@ Against the Phase 4 binary, 3 alternated rounds, power-limited, load 9:
 Pool overhead: no change made. Waking workers costs about 0.3-0.5 ms per token. Pool wait comes from imbalance between P and E cores and from other load, which a cheaper dispatch would not fix.
 
 Reference test: PASS (routing 0.8508 against 0.8340, layer cosine 0.981601 against 0.986164, logit cosine 0.994497 against 0.995361, top token 1.0).
+
+## Phase 6: Prompt I/O
+
+Machine still power-limited (battery 0%, about 2.2 GHz). Long prompt, 1,314 tokens, cold. Foreground is the Phase 5 binary. Background adds 8 reader threads loading all of the next layer's non-resident experts while the current layer computes, in batches of 128 tokens or more. `python3 -I tools/bench.py prompt_io 3`, alternated, load 8-12:
+
+| Cache, batch | Reader | Prompt s | Main thread I/O wait s | GiB read | Hit rate | Read GB/s |
+|---|---|---|---|---|---|---|
+| 2.7 GiB, 512 | foreground | 52.11 (48.84-52.33) | 9.47 | 26.57 | 10.2% | 3.01 |
+| 2.7 GiB, 512 | background | 51.33 (49.67-52.03) | 0.52 | 37.87 | 7.9% | 1.63 |
+| 4.5 GiB, 512 | foreground | 50.47 (49.98-50.72) | 8.19 | 23.88 | 19.4% | 3.13 |
+| 4.5 GiB, 512 | background | 50.42 (50.34-51.51) | 0.56 | 34.24 | 16.1% | 1.59 |
+| 8.2 GiB, 512 | foreground | 48.39 (48.26-61.91) | 6.20 | 17.62 | 40.6% | 3.05 |
+| 8.2 GiB, 512 | background | 50.50 (50.06-50.80) | 0.95 | 26.81 | 32.6% | 1.58 |
+| 8.2 GiB, 2048 | foreground | 51.31 (50.34-51.52) | 4.16 | 11.88 | 0.0% | 3.07 |
+| 8.2 GiB, 2048 | background | 52.59 (52.16-53.02) | 0.75 | 13.68 | 0.0% | 1.55 |
+
+Foreground read rates are computed from the table's GiB and I/O seconds.
+
+**The background reader is rejected: it does not improve prompt time.** It removes the wait, but reads 15-52% more data, evicts experts that would have been hits, and competes with the pinned compute threads for all 8 cores, which holds it to about 1.6 GB/s. The code is kept on the local branch `phase6-background-reader`.
+
+**The 3.5 GB/s target is missed**, at about 3.0-3.1 GB/s with the CPU limit and load 8-12. A single run at lower load reached 3.38 GB/s, and Phase 4a's preload reached about 6 GB/s when quiet, so the drive is not the limit.
+
+Other items:
+- Item 2, evicting a layer's prompt-loaded experts after use: already the behaviour, since batch-loaded experts go to the cold end of the LRU list. No change.
+- Item 3, batch size: 2048 reads 11.88 GiB against 17.62-26.57 at 512, for the same prompt time, within noise, and 0.24 GiB more RSS. The default stays 512.
+- Item 4, repacked model file: **not created**, which needs the user's approval. I/O is at most 19% of prefill, so even a large rate gain would save little. I do not recommend it.
+
+Reference test: unchanged, since no main-branch code changed in this phase. No prompt time improvement was achieved, so this phase's check is not met.
