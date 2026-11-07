@@ -1,6 +1,6 @@
 # Engine: project notes
 
-Custom C inference engine for Qwen3.6-35B-A3B GGUF (arch `qwen35moe`) on one machine: Core Ultra 7 258V (4P+4E, no SMT), 32 GiB LPDDR5X, PCIe 4 NVMe. It runs on the CPU and streams routed experts from NVMe.
+Custom C inference engine for Qwen3.6-35B-A3B GGUF (arch `qwen35moe`) on one machine: Core Ultra 7 258V (4P+4E, no SMT), 32 GiB LPDDR5X, PCIe 4 NVMe. It runs on the CPU, or with `--gpu` on the integrated GPU, and streams routed experts from NVMe.
 
 Work follows `docs/plan.md`. Results go in `docs/results.md`.
 
