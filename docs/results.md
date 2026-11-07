@@ -252,3 +252,99 @@ Other items:
 - Item 4, repacked model file: **not created**, which needs the user's approval. I/O is at most 19% of prefill, so even a large rate gain would save little. I do not recommend it.
 
 Reference test: unchanged, since no main-branch code changed in this phase. No prompt time improvement was achieved, so this phase's check is not met.
+
+## Phase 7: Memory governor and context growth
+
+Added `src/governor.c`, `--mem-target-gib`, a resizable expert cache (`ec_set_slots`, which returns evicted memory to the system), and context growth up to `-c`, with a clean stop and a message when full. `tests/test_governor.c` scripts the decisions. `tests/test_expert_cache.c` covers shrink and grow on the synthetic file, including returned memory and correct data after regrowth. Defaults recorded: speed floor 8 tok/s, memory target 16 GiB.
+
+Context sweep, power-limited (see Phase 5), 16 GiB target, warm, 60 tokens, KV filled with copies, `python3 -I tools/bench.py sweep 3`, load 8-9:
+
+| KV cells | Gen tok/s | Gen hit rate | Gen I/O s | Peak RSS GiB | Lowest cache budget GiB | Shrinks | Attention ms/token |
+|---|---|---|---|---|---|---|---|
+| 8,192 | 5.45 (5.28-6.47) | 97.9% (85.6-97.9) | 1.65 | 11.13 | 13.81 (3.63-13.81) | 0 (0-6) | 45.5 |
+| 16,384 | 5.34 (4.89-5.43) | 98.3% (92.9-98.3) | 0.80 | 11.16 | 13.65 (5.64-13.65) | 0 (0-4) | 76.0 |
+| 32,768 | 4.06 (3.97-4.23) | 97.8% | 0.78 | 11.60 | 13.34 | 0 | 128.9 |
+| 65,536 | 2.64 (2.57-2.89) | 96.3% (88.7-97.8) | 1.87 | 11.84 | 6.51 (4.47-12.71) | 3 (0-5) | 242.0 |
+| 98,304 | 2.30 (2.21-2.36) | 98.4% (93.4-98.4) | 1.32 | 12.71 | 9.67 (5.58-9.67) | 1 (1-4) | 322.2 |
+| 131,072 | 1.79 (1.75-1.81) | 91.9% (88.9-94.0) | 1.93 | 12.91 | 4.46 (2.86-5.58) | 5 (4-7) | 437.4 |
+
+All sizes stay well under the memory target. Shrinks with no competing program come from system pressure readings, so the governor sometimes gives up cache without a clear need. Its 5% threshold on `full avg10` may be too sensitive on this machine, where that value often rises when swap is in use.
+
+**Recommended default context: not settled.** No filled size reached the 8 tok/s floor while power-limited, not even 8,192 cells. Filled cells also understate nothing about speed but may differ from real attention. On a healthy machine the same ratio as Phase 2's run (17 against about 9 tok/s) would put about 32K cells near the floor, which is a projection. The default stays 32,768 until a healthy run decides it.
+
+Stress run: engine at a 16 GiB target generating 1,500 tokens, with `tools/memhog.py 1.2 90` taking 20 GiB alongside it, ending with `MemAvailable` near 2 GiB:
+
+| Measure | Result |
+|---|---|
+| Engine exit | Normal, no OOM kill (`rc=0`). The kernel log was not readable without privileges, but the hog and engine both finished |
+| Lowest cache budget | 1.25 GiB, the minimum, with 12 shrinks and 25 grows |
+| Peak RSS | 13.06 GiB |
+| Generation | 5.40 tok/s overall, 76.0% hit rate, 158.30 GiB read |
+| Peak memory pressure, `full avg10` | 11.12% |
+
+**The "no significant pressure" part of the check is not clearly met.** Pressure peaked at 11.12% while the hog was faulting in 20 GiB. It started at 2.66% before the hog began and read 0.00 during the hold and after the release, so it was transient, but it was not absent.
+
+## Phase 8: MTP
+
+Steps 1-3 done. Added `Q3_K`, `Q4_K` and `BF16` kernels (`tests/test_kernels.c` compares them with scalar versions that follow ggml's generic code), the head with fully resident experts, catch-up on accepted rows only, `--draft-max`, `--draft-p-min` (default 0, as in llama.cpp), `--dump-mtp`, and head KV and pending `h` in saved prompt state. `tools/ref_mtp.cpp` drives llama.cpp's MTP context, and `tests/compare_mtp.py` compares per step.
+
+Head against llama.cpp, 3 draft steps per token, 12 steps:
+
+| Metric | Engine | Noise floor |
+|---|---|---|
+| Min `h` cosine | 0.697200 | 0.692087 |
+| Min logit cosine | 0.837718 | 0.833618 |
+| Top token match | 0.8333 | 0.7500 |
+
+Result: PASS. The noise floor itself is wide here. Greedy output with `--draft-max` 1 and 3 is byte-identical to `--draft-max 0` in `tests/test_cli.sh`.
+
+Acceptance against the llama.cpp table, 300 tokens:
+
+| Draft length | Code, engine | Code, llama.cpp | Prose, engine | Prose, llama.cpp |
+|---|---|---|---|---|
+| 1 | 91.0% (142/156) | 90% | 74.9% (128/171) | 70% |
+| 2 | 85.5% (188/220) | 83% | 62.9% (166/264) | 59% |
+| 3 | 77.4% (209/270) | 75% | 52.6% (183/348) | 44% |
+
+Five of six are within the required 5 points. **Prose at length 3 misses, at +8.6 points.** The engine accepts more than the reference there. The cause was not investigated.
+
+Decision table, `python3 -I tools/bench.py mtp 3`, power-limited, load 8-10, gen tok/s:
+
+| Prompt, cache, start | Off | 1 | 2 | 3 | Best gain |
+|---|---|---|---|---|---|
+| code, 8.2 GiB, cold | 7.73 (7.20-7.76) | 8.14 (7.69-8.21) | 8.43 (7.62-8.44) | 8.88 (8.52-9.11) | +14.9% |
+| code, 8.2 GiB, warm | 8.11 (8.08-8.17) | 8.31 (8.19-8.33) | 8.59 (8.49-8.63) | 9.27 (9.09-9.27) | +14.3% |
+| code, 4.5 GiB, cold | 6.52 (6.43-6.56) | 7.07 (6.89-7.11) | 7.38 (7.32-7.40) | 7.99 (7.97-8.03) | +22.5% |
+| code, 4.5 GiB, warm | 6.56 (6.55-6.58) | 7.12 (7.08-7.16) | 7.33 (7.30-7.42) | 7.91 (7.84-7.96) | +20.6% |
+| prose, 8.2 GiB, cold | 8.43 (8.21-8.51) | 8.14 (8.08-8.15) | 7.79 (7.65-7.82) | 7.95 (7.81-8.02) | -3.4% |
+| prose, 8.2 GiB, warm | 9.91 (9.88-9.98) | 8.88 (8.49-8.93) | 8.26 (8.23-8.28) | 8.41 (8.25-8.43) | -10.4% |
+| prose, 4.5 GiB, cold | 7.25 (7.19-7.28) | 7.06 (7.04-7.14) | 6.81 (6.77-6.85) | 6.93 (6.88-6.94) | -2.6% |
+| prose, 4.5 GiB, warm | 7.33 (7.28-7.41) | 7.10 (7.08-7.17) | 6.74 (6.63-6.78) | 6.93 (6.82-6.96) | -3.1% |
+
+**Go/no-go: NO-GO.** At 8.2 GiB the best fixed length gains 14-15% on code against the required 25%, and every length loses on prose. MTP stays behind `--draft-max`, off by default, and step 5 is skipped.
+
+Why, in ms per token, 8.2 GiB, warm:
+
+| Stage | Code, off | Code, 3 | Prose, off | Prose, 1 | Prose, 3 |
+|---|---|---|---|---|---|
+| Experts | 33.9 | 34.2 | 31.2 | 34.3 | 41.4 |
+| DeltaNet | 41.1 | 24.9 | 37.2 | 35.4 | 30.5 |
+| Attention | 10.5 | 5.4 | 9.6 | 9.5 | 6.4 |
+| Shared | 5.7 | 3.5 | 5.2 | 5.1 | 4.5 |
+| LM head | 11.5 | 9.8 | 12.5 | 10.6 | 9.6 |
+| MTP head | 0 | 11.2 | 0 | 8.5 | 14.7 |
+| I/O | 15.5 | 13.6 | 0.2 | 3.7 | 4.7 |
+
+Batching saves on DeltaNet and attention, but routed experts barely gain, since tokens in a short batch rarely share experts, and they get worse with rejected rows. The MTP head adds 8-15 ms per token. These gains and losses come from one power-limited run, and llama.cpp's larger gains in the baseline table started from a lower base and tiled kernels. A healthy re-run could shift the result, but a 10-point swing would be needed on code alone.
+
+Other steps:
+- **Smaller head pool:** not run as a real pool. The head used 190 of 256 experts on code and 206 on prose in 300 tokens, so a pool could save at most about 0.1 GiB, or 26% of 0.4 GiB. The default stays fully resident. This is an estimate from use counts, not the measurement the plan asks for.
+- **Step 5, adaptive drafting:** skipped by the go/no-go.
+- **Step 6, repeat at long context:** not run. `--bench-fill-context` copies cells, so a draft's acceptance there is meaningless, and a real long prompt is impractical while drafting is off by default.
+- **Optional experiments:** the LM head ones were already dropped in Phase 1. The others were not tried.
+
+## Phase 9: iGPU trial
+
+**Stopped at step 2, waiting for the user.** Candidate from steps 1's numbers: the attention KV scan. It is the largest cost past about 8K cells (118 ms per token at 32K, 427 ms at 128K while power-limited), while the LM head is about 8% and prompt batches depend on routed experts, which stay on the CPU.
+
+Toolchain, checked on PATH: `glslc`, `glslangValidator`, `spirv-as`, `spirv-val`, `clspv` and `dxc` are all absent. `vulkaninfo`, `/usr/include/vulkan/vulkan.h`, `libvulkan.so.1` and the Intel Mesa driver are present. The plan says to ask before adding a shader compiler, so nothing was installed, and files inside container image layers were not used. No trial was run.

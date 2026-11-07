@@ -171,9 +171,9 @@ static float generic_q4(int n, const q4k *x, const q8k *y) {
         }
         const float d = half_to_float(x[b].d) * y[b].d;
         const float dmin = half_to_float(x[b].dmin) * y[b].d;
-        const double t = (double)total * (double)d, u = (double)dmin * (double)summs;
-        sum += t - u;
-        term_size += fabs(t) + fabs(u);
+        const double t = (double)total * (double)d, t_min = (double)dmin * (double)summs;
+        sum += t - t_min;
+        term_size += fabs(t) + fabs(t_min);
     }
     return (float)sum;
 }

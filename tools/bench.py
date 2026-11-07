@@ -119,11 +119,19 @@ def parse(text):
 
 
 def run_one(cmd, env=None):
+    # wait4 gives this child's own peak RSS, for engines that do not report it.
     t0 = time.time()
-    p = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **(env or {})})
-    if p.returncode:
-        raise SystemExit(f"failed ({p.returncode}): {' '.join(cmd)}\n{p.stderr[-2000:]}")
-    return parse(p.stderr), p.stdout, time.time() - t0
+    os.makedirs(OUT, exist_ok=True)
+    err_path = f"{OUT}/last.err"
+    with open(err_path, "w") as err, open(os.devnull, "w") as null:
+        p = subprocess.Popen(cmd, stdout=null, stderr=err, env={**os.environ, **(env or {})})
+        _, status, ru = os.wait4(p.pid, 0)
+    text = open(err_path, errors="replace").read()
+    if status:
+        raise SystemExit(f"failed ({status}): {' '.join(cmd)}\n{text[-2000:]}")
+    r = parse(text)
+    r["child_rss"] = ru.ru_maxrss / (1 << 20)
+    return r, "", time.time() - t0
 
 
 def run_matrix(name, settings, reps, keys):
@@ -274,6 +282,19 @@ def exp_mtp(reps):
                     extra = extra0 + (["--draft-max", d] if d else [])
                     settings.append((f"{p} {cache} {'warm' if warm else 'cold'} d={d}", engine_cmd(p, 300, cache, 8192, 512, extra), None))
     run_matrix("mtp", settings, reps, ["gen_toks", "gen_tps", "drafted", "accepted", "gen_hit", "gms:mtp head", "rss"])
+
+
+def exp_final(reps):
+    # The plan's baseline tables. Long prompt: past end of turn, so both engines do identical work.
+    settings = [("llama long", ref_cmd("long", 300), REF_ENV)]
+    for cache in (16000, 8192, 4096, 2048):
+        settings.append((f"engine long {cache}", engine_cmd("long", 300, cache, 4096, 512, [], True), None))
+    # Natural prompts, also past end of turn for identical work, from a fresh process.
+    for p in ("code", "prose", "natural"):
+        settings.append((f"llama {p}", ref_cmd(p, 300), REF_ENV))
+        settings.append((f"engine {p} 16000", engine_cmd(p, 300, 16000, 8192, 512, [], True), None))
+        settings.append((f"engine {p} 8192", engine_cmd(p, 300, 8192, 8192, 512, [], True), None))
+    run_matrix("final", settings, reps, ["ref_prompt_tps", "ref_gen_tps", "prompt_tps", "gen_tps", "gen_hit", "child_rss", "first_token"])
 
 
 def exp_compare(reps):
