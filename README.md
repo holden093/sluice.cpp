@@ -56,7 +56,7 @@ build/engine -m model.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cac
 - `--prompt-cache FILE` is the largest gain for repeated prompts. Delete the file if it is refused.
 - `--draft-max` is off by default. MTP gained 14-15% on code and lost on prose at 8.2 GiB, short of the 25% it needed. It can still help code-only work, especially at smaller caches.
 - `--preload-mib` helps little below a whole-model preload.
-- The default context is 32,768 until a run at full power settles it. At full context speed falls below llama.cpp without MTP, because attention grows with context.
+- The default context is 32,768 until a run at full power settles it. Speed falls as context fills, because attention cost grows with it: 4.06 tok/s at 32K cells while power-limited.
 
 To reproduce: `python3 -I tools/bench.py final 3`.
 
