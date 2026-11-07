@@ -4,7 +4,7 @@
 // Reuses KV cells and recurrent state between prompts that share a prefix.
 //
 // Recurrent state cannot rewind, so reuse resumes from checkpoints: at every
-// `interval` tokens and at the end of each prompt. Checkpoints near the end of the
+// `interval` tokens, and at and just before the end of each prompt. Checkpoints near the end of the
 // history are kept in preference to older ones when the budget is reached.
 typedef struct prompt_cache prompt_cache;
 

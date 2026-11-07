@@ -15,11 +15,11 @@
 #define PROMPT_CACHE_INTERVAL 128
 
 typedef struct {
-    const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path;
-    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context;
+    const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp;
+    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context, draft_max;
     size_t cache_mib, preload_mib;
     double mem_target_gib;
-    float temp, top_p;
+    float temp, top_p, draft_p_min;
     uint64_t seed;
 } args;
 
@@ -38,6 +38,9 @@ static void usage(void) {
         "  --seed N            (default 1)\n"
         "  --ignore-eos        keep generating past end of turn, for benchmarks\n"
         "  --stats             print memory and per-stage timing to stderr\n"
+        "  --draft-max N       draft up to N tokens per step with the MTP head (default 0, off)\n"
+        "  --draft-p-min F     stop a draft below this top probability (default 0, as in llama.cpp)\n"
+        "  --dump-mtp FILE     for each generated token, write 3 draft steps of logits and h (raw F32)\n"
         "  --mem-target-gib F  keep the whole process near this size, shrinking the expert\n"
         "                      cache as context grows or the system runs short of memory.\n"
         "                      Replaces --cache-mib\n"
@@ -61,7 +64,7 @@ static void usage(void) {
 
 static args parse_args(int argc, char **argv) {
     args a = {.n_predict = 128, .n_ctx = 32768, .n_ubatch = 512, .n_threads = 8, .top_k = 20,
-              .cache_mib = 6144, .temp = 0.6f, .top_p = 0.95f, .seed = 1};
+              .cache_mib = 6144, .temp = 0.6f, .top_p = 0.95f, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
@@ -81,6 +84,9 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--seed")) a.seed = (uint64_t)atoll(VAL());
         else if (!strcmp(s, "--ignore-eos")) a.ignore_eos = 1;
         else if (!strcmp(s, "--stats")) a.stats = 1;
+        else if (!strcmp(s, "--draft-max")) a.draft_max = atoi(VAL());
+        else if (!strcmp(s, "--draft-p-min")) a.draft_p_min = (float)atof(VAL());
+        else if (!strcmp(s, "--dump-mtp")) a.dump_mtp = VAL();
         else if (!strcmp(s, "--mem-target-gib")) a.mem_target_gib = atof(VAL());
         else if (!strcmp(s, "--prompt-cache")) a.prompt_cache_path = VAL();
         else if (!strcmp(s, "--expert-counts")) a.counts_path = VAL();
@@ -223,9 +229,12 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
     STAGE("lm_head", lm_head);
     STAGE("io", io);
 #undef STAGE
+    sum_p += b->mtp - a->mtp;
+    sum_g += c->mtp - b->mtp;
     const double samp_p = s1->sampling - s0->sampling, samp_g = s2->sampling - s1->sampling;
     print_stage_line("sampling", samp_p, samp_g, t_prompt, t_gen, n_gen);
     print_stage_line("other", t_prompt - sum_p - samp_p, t_gen - sum_g - samp_g, t_prompt, t_gen, n_gen);
+    print_stage_line("mtp head", b->mtp - a->mtp, c->mtp - b->mtp, t_prompt, t_gen, n_gen);
     print_stage_line("(gdn update)", b->deltanet_update - a->deltanet_update, c->deltanet_update - b->deltanet_update, t_prompt, t_gen, n_gen);
     print_stage_line("(attn scan)", b->attention_scan - a->attention_scan, c->attention_scan - b->attention_scan, t_prompt, t_gen, n_gen);
     print_stage_line("(pool wake)", b->pool_wake - a->pool_wake, c->pool_wake - b->pool_wake, t_prompt, t_gen, n_gen);
@@ -280,7 +289,7 @@ int main(int argc, char **argv) {
     if (a.warm_tokens > a.n_ctx) die("--warm-tokens %d exceeds context %d", a.warm_tokens, a.n_ctx);
 
     if (a.mem_target_gib > 0) a.cache_mib = (size_t)(a.mem_target_gib * 1024);
-    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads};
+    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads, .mtp = a.draft_max > 0 || a.dump_mtp};
     model *m = model_load(a.model, g, &mp);
 
     mem_tick mt = {.m = m};
@@ -366,7 +375,93 @@ int main(int argc, char **argv) {
     double t_sampling = 0;
     int n_gen = 0;
     char piece[512];
-    for (; n_gen < a.n_predict; n_gen++) {
+    uint64_t n_drafted = 0, n_accepted = 0, n_rounds = 0;
+    if (a.draft_max > 0) {
+        const int D = model_n_embd(m);
+        const int n_max = a.draft_max;
+        float *dlogits = xaligned((size_t)nv * 4);
+        float *dh = xaligned((size_t)D * 4);
+        float *rows = xaligned((size_t)(n_max + 2) * (size_t)D * 4);
+        int *batch = xmalloc((size_t)(n_max + 1) * sizeof(int));
+        int done = 0;
+        double ts = now_sec();
+        int tok = sampler_sample(&smp, logits, nv, sbuf);
+        t_sampling += now_sec() - ts;
+        while (!done) {
+            if (!a.ignore_eos && tokenizer_is_eog(tk, tok)) break;
+            if (n_gen >= a.n_predict) break;
+            if (!a.fill_context) {
+                size_t w = tokenizer_decode(tk, tok, piece, sizeof piece);
+                fwrite(piece, 1, w, stdout);
+                fflush(stdout);
+            }
+            n_gen++;
+            if (n_gen >= a.n_predict) break;
+            if (model_n_past(m) >= a.n_ctx) {
+                fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", a.n_ctx);
+                break;
+            }
+
+            // Draft from the head, starting at the token that is about to be decoded.
+            int room = a.n_ctx - model_n_past(m) - 1, want = a.n_predict - n_gen - 1;
+            int limit = n_max < room ? n_max : room;
+            if (want < limit) limit = want;
+            if (limit < 0) limit = 0;
+            int n_draft = 0;
+            batch[0] = tok;
+            memcpy(dh, model_mtp_pending_h(m), (size_t)D * 4);
+            while (n_draft < limit) {
+                model_mtp_step(m, batch[n_draft], dh, dlogits, dh);
+                float top_p_value;
+                const int d = sampler_draft(dlogits, nv, &top_p_value);
+                if (top_p_value < a.draft_p_min) break;
+                batch[++n_draft] = d;
+            }
+            model_mtp_rewind(m);
+            n_drafted += (uint64_t)n_draft;
+            n_rounds++;
+
+            // Verify. Rows are sampled in order, stopping at the first difference.
+            model_decode_rows(m, batch, n_draft + 1, n_draft + 1, n_draft);
+            memcpy(rows, model_mtp_pending_h(m), (size_t)D * 4);
+            int r = 0, next = 0;
+            for (;; r++) {
+                model_row_logits(m, r, logits);
+                memcpy(rows + (size_t)(r + 1) * (size_t)D, model_row_h(m, r), (size_t)D * 4);
+                if (f_logits) fwrite(logits, 4, (size_t)nv, f_logits);
+                ts = now_sec();
+                next = sampler_sample(&smp, logits, nv, sbuf);
+                t_sampling += now_sec() - ts;
+                if (r == n_draft || next != batch[r + 1]) break;
+                n_accepted++;
+                // An accepted draft is the next output.
+                if (!a.ignore_eos && tokenizer_is_eog(tk, next)) { done = 1; }
+                if (!done && !a.fill_context) {
+                    size_t w = tokenizer_decode(tk, next, piece, sizeof piece);
+                    fwrite(piece, 1, w, stdout);
+                    fflush(stdout);
+                }
+                if (!done) n_gen++;
+                if (done) break;
+            }
+            if (r < n_draft) model_rollback(m, n_draft - r);
+            model_mtp_catchup(m, batch, rows, r + 1, rows + (size_t)(r + 1) * (size_t)D);
+            if (pc) pc_after_token(pc);
+            tok = next;
+        }
+        free(dlogits);
+        free(dh);
+        free(rows);
+        free(batch);
+    }
+    FILE *f_mtp = NULL;
+    if (a.dump_mtp && !(f_mtp = fopen(a.dump_mtp, "wb"))) die_errno("open %s", a.dump_mtp);
+    float *mtp_logits = NULL, *mtp_h = NULL;
+    if (f_mtp) {
+        mtp_logits = xaligned((size_t)nv * 4);
+        mtp_h = xaligned((size_t)model_n_embd(m) * 4);
+    }
+    for (; a.draft_max == 0 && n_gen < a.n_predict; n_gen++) {
         if (model_n_past(m) >= a.n_ctx) {
             fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", a.n_ctx);
             break;
@@ -380,14 +475,32 @@ int main(int argc, char **argv) {
             fwrite(piece, 1, w, stdout);
             fflush(stdout);
         }
+        if (f_mtp) {
+            // Three draft steps from here, each logits then h, for the reference comparison.
+            memcpy(mtp_h, model_mtp_pending_h(m), (size_t)model_n_embd(m) * 4);
+            int step_tok = tok;
+            for (int step = 0; step < 3; step++) {
+                model_mtp_step(m, step_tok, mtp_h, mtp_logits, mtp_h);
+                fwrite(mtp_logits, 4, (size_t)nv, f_mtp);
+                fwrite(mtp_h, 4, (size_t)model_n_embd(m), f_mtp);
+                step_tok = sampler_sample(&(sampler){.temp = 0}, mtp_logits, nv, sbuf);
+            }
+            model_mtp_rewind(m);
+        }
         model_decode(m, &tok, 1, logits);
         if (pc) pc_after_token(pc);
         if (f_logits) fwrite(logits, 4, (size_t)nv, f_logits);
     }
     const snapshot s2 = take_snapshot(m, t_sampling);
+    if (f_mtp) fclose(f_mtp);
+    free(mtp_logits);
+    free(mtp_h);
     if (!a.fill_context) putchar('\n');
 
     if (a.stats) {
+        if (a.draft_max > 0)
+            fprintf(stderr, "draft       %llu drafted, %llu accepted, %llu rounds (%.1f%% acceptance), %d head experts used\n", (unsigned long long)n_drafted,
+                    (unsigned long long)n_accepted, (unsigned long long)n_rounds, n_drafted ? 100.0 * (double)n_accepted / (double)n_drafted : 0.0, model_mtp_experts_used(m));
         print_stats(m, t0, t_load, &s0, &s1, &s2, n_ids, n_gen);
         if (a.mem_target_gib > 0)
             fprintf(stderr, "governor    target %.1f GiB, cache now %.2f GiB, lowest %.2f GiB, %d shrinks, %d grows, highest rss seen %.2f GiB\n",

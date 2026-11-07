@@ -63,6 +63,29 @@ rss=$(awk '/^peak rss/ { print $3 }' "$out/gov.err")
 awk -v r="$rss" 'BEGIN { exit !(r <= 5.5) }'
 check "governor holds rss near 5 GiB ($rss GiB)" $?
 
+# MTP: drafting does not change greedy output, also with a prompt cache in play.
+code="$here/data/bench/code.txt"
+"$build/engine" -m "$model" -f "$code" -n 40 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 >"$out/d0.txt" 2>/dev/null
+for n in 1 3; do
+    "$build/engine" -m "$model" -f "$code" -n 40 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max $n --stats >"$out/d$n.txt" 2>"$out/d$n.err"
+    cmp "$out/d0.txt" "$out/d$n.txt"
+    check "draft-max $n keeps greedy output" $?
+    grep -Eq '^generation +40 tokens' "$out/d$n.err"
+    check "draft-max $n generates the requested count" $?
+done
+grep -Eq '^draft +[1-9][0-9]* drafted, [1-9][0-9]* accepted' "$out/d3.err"
+check "drafts are made and accepted" $?
+pcf="$out/d.pc"
+"$build/engine" -m "$model" -f "$code" -n 20 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max 2 --prompt-cache "$pcf" >"$out/p1.txt" 2>/dev/null
+"$build/engine" -m "$model" -f "$code" -n 40 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max 2 --prompt-cache "$pcf" --stats >"$out/p2.txt" 2>"$out/p2.err"
+cmp "$out/d0.txt" "$out/p2.txt"
+check "draft output survives a saved prompt cache" $?
+grep -Eq '^prompt cache reused [1-9]' "$out/p2.err"
+check "draft run reuses its prompt" $?
+"$build/engine" -m "$model" -f "$code" -n 2 --temp 0 -c 4096 --cache-mib 4096 --prompt-cache "$pcf" >/dev/null 2>"$out/p3.err"
+[ $? -ne 0 ] && grep -q 'refused' "$out/p3.err"
+check "a cache with head state is refused without the head" $?
+
 # Expert counts: a run writes them, and the next run preloads from them.
 counts="$out/c.counts"
 "${base[@]}" --expert-counts "$counts" --stats 2>"$out/s1.err" >"$out/s1.txt"

@@ -100,6 +100,143 @@ static void check_kind(const kind *k) {
     for (int j = 0; j < 4; j++) free(q[j]);
 }
 
+// Scalar versions, following ggml's generic Q3_K and Q4_K kernels. The vector kernels'
+// integer sums must equal these, so results match within float accumulation.
+typedef struct { float d; int8_t qs[256]; int16_t bsums[16]; } q8k;
+typedef struct { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales[12]; uint16_t d; } __attribute__((packed)) q3k;
+typedef struct { uint16_t d, dmin; uint8_t scales[12]; uint8_t qs[128]; } __attribute__((packed)) q4k;
+
+static float half_to_float(uint16_t h) {
+    uint16_t v[8] = {h};
+    float f[8];
+    f16_to_f32(8, f, v);
+    return f[0];
+}
+
+// Size of the terms summed, which sets how much float rounding can move the result.
+static double term_size;
+
+static float generic_q3(int n, const q3k *x, const q8k *y) {
+    double sum = 0;
+    term_size = 0;
+    for (int b = 0; b < n / 256; b++) {
+        int8_t a[256];
+        int8_t *w = a;
+        uint8_t m = 1;
+        for (int j = 0; j < 256; j += 128) {
+            for (int shift = 0; shift < 8; shift += 2) {
+                for (int l = 0; l < 32; l++) w[l] = (int8_t)(((x[b].qs[j / 128 * 32 + l] >> shift) & 3) - ((x[b].hmask[l] & m) ? 0 : 4));
+                w += 32;
+                m = (uint8_t)(m << 1);
+            }
+        }
+        uint32_t aux[3], s[4];
+        memcpy(aux, x[b].scales, 12);
+        s[0] = (aux[0] & 0x0f0f0f0f) | (((aux[2] >> 0) & 0x03030303) << 4);
+        s[1] = (aux[1] & 0x0f0f0f0f) | (((aux[2] >> 2) & 0x03030303) << 4);
+        s[2] = ((aux[0] >> 4) & 0x0f0f0f0f) | (((aux[2] >> 4) & 0x03030303) << 4);
+        s[3] = ((aux[1] >> 4) & 0x0f0f0f0f) | (((aux[2] >> 6) & 0x03030303) << 4);
+        const uint8_t *sc = (const uint8_t *)s;
+        int64_t total = 0;
+        for (int j = 0; j < 16; j++)
+            for (int l = 0; l < 16; l++)
+                total += (int64_t)((int)sc[j] - 32) * a[j * 16 + l] * y[b].qs[j * 16 + l];
+        const double t = (double)total * (double)(half_to_float(x[b].d) * y[b].d);
+        sum += t;
+        term_size += fabs(t);
+    }
+    return (float)sum;
+}
+
+static float generic_q4(int n, const q4k *x, const q8k *y) {
+    double sum = 0;
+    term_size = 0;
+    for (int b = 0; b < n / 256; b++) {
+        uint32_t u[4];
+        memcpy(u, x[b].scales, 12);
+        u[3] = ((u[2] >> 4) & 0x0f0f0f0f) | (((u[1] >> 6) & 0x03030303) << 4);
+        const uint32_t uaux = u[1] & 0x3f3f3f3f;
+        u[1] = (u[2] & 0x0f0f0f0f) | (((u[0] >> 6) & 0x03030303) << 4);
+        u[2] = uaux;
+        u[0] &= 0x3f3f3f3f;
+        const uint8_t *scales = (const uint8_t *)u, *mins = (const uint8_t *)&u[2];
+        int64_t total = 0, summs = 0;
+        for (int j = 0; j < 8; j++) {
+            summs += (int64_t)mins[j] * ((int)y[b].bsums[2 * j] + y[b].bsums[2 * j + 1]);
+            for (int l = 0; l < 32; l++) {
+                const int idx = j * 32 + l;
+                const int v = (j & 1) ? x[b].qs[(j / 2) * 32 + l] >> 4 : x[b].qs[(j / 2) * 32 + l] & 15;
+                total += (int64_t)scales[j] * v * y[b].qs[idx];
+            }
+        }
+        const float d = half_to_float(x[b].d) * y[b].d;
+        const float dmin = half_to_float(x[b].dmin) * y[b].d;
+        const double t = (double)total * (double)d, u = (double)dmin * (double)summs;
+        sum += t - u;
+        term_size += fabs(t) + fabs(u);
+    }
+    return (float)sum;
+}
+
+static void close_enough(const char *name, float got, float want) {
+    const float tol = 1e-5f * (float)term_size + 1e-6f;
+    if (fabsf(got - want) > tol) die("%s: %.9g, expected %.9g", name, (double)got, (double)want);
+}
+
+static void check_head_kernels(void) {
+    enum { N_Q3 = 2048, N_Q4 = 512 };
+    q3k *r3 = xaligned((N_Q3 / 256) * sizeof(q3k));
+    q4k *r4 = xaligned((N_Q4 / 256) * sizeof(q4k));
+    float *x = xaligned(N_Q3 * 4);
+    q8k *y = xaligned((N_Q3 / 256) * sizeof(q8k));
+    quant_dot_fn d3 = quant_dot_for(T_Q3_K), d4 = quant_dot_for(T_Q4_K), db = quant_dot_for(T_BF16);
+    for (int round = 0; round < 300; round++) {
+        const int edge = round < 15 ? round % 5 : 0;
+        fill_input(x, N_Q3, edge);
+        quant_input(T_Q3_K, x, y, N_Q3);
+        for (size_t i = 0; i < (N_Q3 / 256) * sizeof(q3k); i++) ((uint8_t *)r3)[i] = edge == 1 ? 0 : (edge == 2 ? 0xff : (uint8_t)next_u32());
+        for (int b = 0; b < N_Q3 / 256; b++) r3[b].d = (uint16_t)(0x3000 + (next_u32() & 0x0fff));
+        const float want3 = generic_q3(N_Q3, r3, y);
+        close_enough("Q3_K", d3(N_Q3, r3, y), want3);
+        for (size_t i = 0; i < (N_Q4 / 256) * sizeof(q4k); i++) ((uint8_t *)r4)[i] = edge == 1 ? 0 : (edge == 2 ? 0xff : (uint8_t)next_u32());
+        for (int b = 0; b < N_Q4 / 256; b++) {
+            r4[b].d = (uint16_t)(0x3000 + (next_u32() & 0x0fff));
+            r4[b].dmin = (uint16_t)(0x3000 + (next_u32() & 0x0fff));
+        }
+        const float want4 = generic_q4(N_Q4, r4, y);
+        close_enough("Q4_K", d4(N_Q4, r4, y), want4);
+    }
+
+    // BF16: rounding of the input, and the dot.
+    enum { N_B = 2048 };
+    uint16_t *qb = xaligned(N_B * 2), *rb = xaligned(N_B * 2);
+    assert(quant_input_bytes(T_BF16, N_B) == N_B * 2);
+    for (int round = 0; round < 50; round++) {
+        double want = 0;
+        for (int i = 0; i < N_B; i++) {
+            x[i] = rand_float(3.0f);
+            const float wf = rand_float(1.0f);
+            uint32_t u;
+            memcpy(&u, &wf, 4);
+            rb[i] = (uint16_t)((u + (0x7fff + ((u >> 16) & 1))) >> 16);
+        }
+        quant_input(T_BF16, x, qb, N_B);
+        for (int i = 0; i < N_B; i++) {
+            uint32_t a = (uint32_t)rb[i] << 16, c = (uint32_t)qb[i] << 16;
+            float fa, fc;
+            memcpy(&fa, &a, 4);
+            memcpy(&fc, &c, 4);
+            // The stored value keeps the top 16 bits, so it stays within one step of the input.
+            if (fabsf(fc - x[i]) > fabsf(x[i]) * 0.01f + 1e-3f) die("BF16 rounding: %g from %g", (double)fc, (double)x[i]);
+            want += (double)(fa * fc);
+        }
+        term_size = (double)N_B;
+        close_enough("BF16", db(N_B, rb, qb), (float)want);
+    }
+    free(r3); free(r4); free(x); free(y); free(qb); free(rb);
+    puts("Q3_K, Q4_K and BF16 match the scalar versions");
+}
+
 // The eight-head attention kernels against one head at a time.
 static void check_attention(void) {
     enum { D = 256, CELLS = 300 };
@@ -165,6 +302,7 @@ int main(void) {
     for (size_t i = 0; i < sizeof KINDS / sizeof KINDS[0]; i++) check_kind(&KINDS[i]);
     assert(quant_dot4_for(T_F32) == NULL);
     check_attention();
+    check_head_kernels();
     puts("PASS");
     return 0;
 }

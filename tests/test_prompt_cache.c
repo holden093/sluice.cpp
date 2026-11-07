@@ -88,9 +88,9 @@ int main(int argc, char **argv) {
     assert(reused == 80);
     expect_close("reuse after a changed ending", got, direct);
 
-    // An identical prompt reuses up to its last checkpoint before the final token.
+    // An identical prompt reuses everything but its final token.
     reused = pc_decode_prompt(c, b, N_PROMPT, UBATCH, got);
-    assert(reused == 80);
+    assert(reused == N_PROMPT - 1);
     expect_close("same prompt again", got, direct);
 
     // A prefix extended by more tokens continues from the live state.

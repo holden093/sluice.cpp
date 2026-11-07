@@ -19,3 +19,7 @@ cmake --build "$r/build" --target llama llama-tokenize llama-server
 g++ -O2 -std=c++17 tools/ref_dump.cpp -I"$r/include" -I"$r/ggml/include" \
     "$r/build/src/libllama.a" "$r/build/ggml/src/libggml.a" "$r/build/ggml/src/libggml-cpu.a" \
     "$r/build/ggml/src/libggml-base.a" -fopenmp -lpthread -ldl -o "$build/ref_dump"
+g++ -O2 -std=c++17 tools/ref_mtp.cpp -I"$r/include" -I"$r/src" -I"$r/common" -I"$r/ggml/include" -I"$r/vendor" \
+    "$r/build/common/libllama-common.a" "$r/build/common/libllama-common-base.a" "$r/build/src/libllama.a" \
+    "$r/build/ggml/src/libggml.a" "$r/build/ggml/src/libggml-cpu.a" "$r/build/ggml/src/libggml-base.a" \
+    -fopenmp -lpthread -ldl -o "$build/ref_mtp"

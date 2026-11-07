@@ -84,3 +84,27 @@ int sampler_sample(sampler *s, const float *logits, int n, sampler_scored *buf) 
     }
     return buf[keep - 1].id;
 }
+
+int sampler_draft(const float *logits, int n, float *top_p) {
+    enum { K = 10 };
+    sampler_scored heap[K];
+    const int k = n < K ? n : K;
+    float mx = -INFINITY;
+    int best = 0;
+    for (int i = 0; i < k; i++) heap[i] = (sampler_scored){logits[i], i};
+    for (int i = k / 2 - 1; i >= 0; i--) sift_down(heap, k, i);
+    for (int i = 0; i < n; i++) {
+        if (logits[i] > mx) { mx = logits[i]; best = i; }
+        if (i >= k) {
+            const sampler_scored x = {logits[i], i};
+            if (ranks_before(x, heap[0])) {
+                heap[0] = x;
+                sift_down(heap, k, 0);
+            }
+        }
+    }
+    double sum = 0;
+    for (int i = 0; i < k; i++) sum += exp((double)(heap[i].v - mx));
+    *top_p = (float)(1.0 / sum);
+    return best;
+}

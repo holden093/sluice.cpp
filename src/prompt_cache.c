@@ -132,12 +132,13 @@ int pc_decode_prompt(prompt_cache *c, const int *ids, int n, int n_ubatch, float
         int j = i + n_ubatch < n ? i + n_ubatch : n;
         const int next_ck = (i / c->interval + 1) * c->interval;
         if (next_ck < j) j = next_ck;
-        model_decode_rows(m, ids + i, j - i, 1, 0);
+        // Stop before the last token too, so resending this prompt can skip all the rest.
+        if (i < n - 1 && j > n - 1) j = n - 1;
+        model_decode(m, ids + i, j - i, logits);
         i = j;
-        if (i < n && i % c->interval == 0) pc_checkpoint(c);
+        if (i < n && (i % c->interval == 0 || i == n - 1)) pc_checkpoint(c);
     }
     pc_checkpoint(c);
-    model_row_logits(m, 0, logits);
     return resume;
 }
 

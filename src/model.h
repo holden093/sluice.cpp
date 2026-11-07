@@ -11,12 +11,13 @@ typedef struct {
     int n_ubatch;
     size_t expert_cache_bytes;
     int n_threads;
+    int mtp; // load the MTP draft head, and run it on every decoded token
 } model_params;
 
 // Cumulative seconds on the main thread, except the pool's busy total, which
 // sums all threads. io and the pool fields overlap the stages they run inside.
 typedef struct {
-    double embed, routing, experts, shared, deltanet, deltanet_update, attention, attention_scan, lm_head;
+    double embed, routing, experts, shared, deltanet, deltanet_update, attention, attention_scan, lm_head, mtp;
     double io;
     double pool_wake, pool_wait, pool_wall, pool_busy;
     uint64_t pool_runs;
@@ -43,6 +44,23 @@ void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_k
 // Row 0 is the first of the n_output rows. h is the state after output_norm, [n_embd].
 const float *model_row_h(const model *m, int row);
 void model_row_logits(model *m, int row, float *logits);
+
+// MTP draft head. model_decode runs it on every token, so its KV and pending h stay
+// in step. For model_decode_rows the caller does this with model_mtp_catchup.
+//
+// model_mtp_step decodes tok with h_in at the head's next position, and writes its
+// logits and next h. h_in and h_out may be the same buffer.
+void model_mtp_step(model *m, int tok, const float *h_in, float *logits, float *h_out);
+// Moves the head back to the main model's position, dropping drafted cells.
+void model_mtp_rewind(model *m);
+// Decodes accepted tokens, each paired with the main h of the position before it.
+// h_in is [n][n_embd], and pending h becomes h_next.
+void model_mtp_catchup(model *m, const int *tokens, const float *h_in, int n, const float *h_next);
+// h of the last decoded position, zero at the start of a sequence.
+const float *model_mtp_pending_h(const model *m);
+int model_n_embd(const model *m);
+// Experts of the head that have been used, out of 256.
+int model_mtp_experts_used(const model *m);
 
 // Undoes the last n tokens of the latest model_decode_rows, up to its n_keep.
 // The other kept points are gone afterwards.

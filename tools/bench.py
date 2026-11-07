@@ -96,7 +96,7 @@ PATTERNS = {
     "drafted": rf"^draft\s+{NUM} drafted",
     "accepted": rf"^draft\s+\d+ drafted, {NUM} accepted",
 }
-STAGES = ["embed", "routing", "experts", "shared", "deltanet", "attention", "lm_head", "io", "sampling", "other",
+STAGES = ["embed", "routing", "experts", "shared", "deltanet", "attention", "lm_head", "mtp head", "io", "sampling", "other",
           "(gdn update)", "(attn scan)", "(pool wake)", "(pool wait)"]
 
 
@@ -262,6 +262,18 @@ def exp_sweep(reps):
         settings.append((f"ctx {ctx}", engine_cmd("code", 60, 8192, ctx + 512, 512,
                          ["--mem-target-gib", 16, "--warm-tokens", 200, "--bench-fill-context", ctx], True), None))
     run_matrix("sweep", settings, reps, ["gen_tps", "gen_hit", "gen_io", "rss", "gov_low", "gov_shrinks", "gms:attention"])
+
+
+def exp_mtp(reps):
+    settings = []
+    for p in ("code", "prose"):
+        for cache in (8192, 4096):
+            for warm in (False, True):
+                extra0 = ["--warm-tokens", 500] if warm else []
+                for d in (0, 1, 2, 3):
+                    extra = extra0 + (["--draft-max", d] if d else [])
+                    settings.append((f"{p} {cache} {'warm' if warm else 'cold'} d={d}", engine_cmd(p, 300, cache, 8192, 512, extra), None))
+    run_matrix("mtp", settings, reps, ["gen_toks", "gen_tps", "drafted", "accepted", "gen_hit", "gms:mtp head", "rss"])
 
 
 def exp_compare(reps):
