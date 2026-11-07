@@ -19,6 +19,7 @@ Work follows `docs/plan.md`. Results go in `docs/results.md`.
 - `src/main.c`: CLI and `--stats` reporting.
 - `tools/bench.py`: benchmark experiments under the plan's measurement rules. Raw output goes to `build/bench/`.
 - `tools/sim_cache.py`: replays expert traces through eviction policies. `tools/memhog.py` and `tools/bench_sustained.py`: stress and sustained runs.
+- `tools/igpu_attn.c`, `tools/igpu_gpu.c` and `tools/igpu/`: standalone iGPU trials (Phase 9, and a whole token on the GPU), with shaders built in a container by `tools/igpu/build_shaders.sh` and committed as `.spv`. `tools/igpu_bench.py` runs their measurements. The engine does not link Vulkan.
 - `tools/ref_dump.cpp` and `tools/ref_mtp.cpp`: run llama.cpp and dump results in the same format as `engine --dump-*` and `--dump-mtp`.
 - `reference/`: llama.cpp checkout for tests and for reading the math. It is never linked into the engine.
 

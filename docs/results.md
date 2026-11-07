@@ -497,3 +497,90 @@ Engine short-prompt speed includes reading experts from NVMe, and llama.cpp's ha
 ## User decisions after the final comparison
 
 On 2026-11-07 the user decided: no full re-measurement, the iGPU trial goes ahead using podman for any missing tool, and no repacked model file for now. The trial is handed to a new agent, with its brief in `docs/next-agent-prompt.md`.
+
+## GPU-only trial
+
+On 2026-11-07, after Phase 9, the user asked whether running a whole token on one device avoids the contention that failed Phase 9, with experts still streamed from NVMe. They approved a standalone test outside the plan's scope. The plan's "Decisions already made" are unchanged: nothing reached the engine.
+
+**Result: the whole generated token on the GPU, with the CPU idle, is about 2-3x the engine's generation speed in the same rounds.** At 32K cells: an estimated 13.6 tok/s against 4.56 tok/s for the engine. This was measured in a standalone tool with timing stand-ins for the small steps, and it is not reference-tested, so it is an estimate, not a port.
+
+### What was built
+
+`tools/igpu_gpu.c`, with shaders in `tools/igpu/` (`mv.comp` compiled per weight type, `route`, `act`, `combine`, `gdn`, `rmsnorm`, `touch`, plus the Phase 9 scan). Same container build: `tools/igpu/build_shaders.sh`.
+
+- The dense weights (1.87 GiB) and the expert cache slots are anonymous RAM imported with `VK_EXT_external_memory_host` and reached through buffer device addresses, with no second copy. Slots use the layout of `src/expert_cache.c` and are filled with `O_DIRECT`, as the engine fills them.
+- One token is 1,013 dispatches and 594 barriers over all 40 layers. That covers the real kernels for every projection, routing, the 8 routed experts and the shared expert, the DeltaNet update, the attention scan (Phase 9 shaders), RMS norms and the LM head.
+- **Timing stand-ins**, which read and write the same number of values but do not compute the model: conv and silu, L2 norm, the gamma and beta transform, the gated norm, RoPE and KV store, the attention gate, and argmax. Layers with Q3_K or Q4_K experts run the IQ3_S or IQ4_XS kernel on their bytes. KV contents are random F16.
+- **Handoff:** each layer is two submissions. The first ends with routing, which signals a timeline semaphore. The CPU then reads the ids, looks up the slots, writes the slot addresses, and signals a second timeline that the next submission waits on. Expert ids are the engine's real ids from `engine --dump-experts` (64 generated tokens), mapped onto 24 slots per layer, so each token reads 8 distinct experts per layer.
+- **Miss mode:** every 5th layer, the CPU reads one more expert from NVMe with `O_DIRECT` into a spare slot before signalling, 8 misses per token. Each miss reads a different expert.
+
+### Checks, all on real tensors
+
+`igpu_gpu --verify-kernels --verify-gdn` (also a ctest when `ENGINE_TEST_MODEL` is set). The inputs are chosen so that the engine's 8-bit input quantization is exact. The GPU must then equal the engine's dot product to float rounding:
+
+| Kernel, tensor | Rows | Largest difference / largest value |
+|---|---|---|
+| IQ3_S expert gate, layer 0, from a cache slot | 512 | 1.4e-7 |
+| IQ4_XS expert down, layer 0 | 2,048 | 1.1e-7 |
+| Q6_K expert down, layer 34 | 2,048 | 1.3e-7 |
+| IQ4_XS expert gate, layer 39 | 512 | 9.7e-8 |
+| Q8_0 `attn_qkv`, `ssm_out`, layer 0 | 8,192, 2,048 | 2.0e-7, 1.2e-7 |
+| F32 router, layer 0 | 256 | 7.5e-8 |
+| Q6_K LM head, first 8,192 rows | 8,192 | 2.2e-7 |
+| DeltaNet update, 4 steps, against `gdn_task`'s math | 524,288 state values | at most 3.7e-7 |
+
+`--verify-moe` runs one real layer: a real hidden state from `--dump-layers`, routing on the GPU, the GPU's ids used to fill the table, then the experts. GPU routing picked the same 8 experts as the CPU on layers 0, 3, 20, 34 and 39, with weights within 9e-8. The layer output differs from the CPU path by 0.28-1.57% of its largest value, cosine at least 0.99973. That difference is expected: the CPU quantizes inputs to 8 bits, and the GPU uses F32. A port would still have to pass the reference test.
+
+`--verify-handoff`: one token with and without the per-layer handoff gives bit-identical logits.
+
+### Kernel speed
+
+`igpu_gpu --profile --cells 32768`, each kernel alone, repeated. My first matrix kernel used one row per 64 threads and byte loads, and it ran at 13-44 GB/s. Keeping x in registers for 4 rows per thread, using 16- and 32-bit loads, and packing the IQ4_XS table cut the token from about 103 to about 55 ms. The checks above were rerun after each change and gave identical results.
+
+| Kernel | First version | Final |
+|---|---|---|
+| Q8_0 2048×8192 | 0.464 ms, 38 GB/s | 0.207 ms, 86 GB/s |
+| 8 experts gate and up, IQ3_S | 0.540 ms, 13 GB/s | 0.143 ms, 50 GB/s |
+| 8 experts down, IQ4_XS | 0.207 ms, 22 GB/s | 0.137 ms, 33 GB/s |
+| Q6_K LM head | 18.1 ms, 23 GB/s | 9.0 ms, 47 GB/s |
+| Attention scan, 32K cells, one layer | 1.07 ms, 63 GB/s | same |
+| DeltaNet update, one layer | 0.052 ms | same |
+
+### Measured against the engine
+
+`python3 -I tools/igpu_bench.py gpu_only_cool 4`: 4 alternated rounds, each run starting after waiting for the package to drop below 70 C, at most 3 minutes. The engine generates 60 tokens on the code prompt with the KV filled to N cells, an 8 GiB cache and 8 threads. The GPU tool runs for 20 s. Two other processes on the desktop were using 85-100% CPU throughout, not touched, so the engine is slower than in Phase 9's rounds (6.88 tok/s at 32K then).
+
+| Setting | Tok/s | ms/token | Start temp C | Load |
+|---|---|---|---|---|
+| Engine, 8K | 6.39 (4.85-7.31) | 156.5 | 67 | 3.8 |
+| GPU, handoff, 8K | 18.88 (18.85-18.91) | 52.98 | 68 | 5.7 |
+| GPU, 8 misses per token, 8K | 15.68 (14.89-16.04) | 63.80 | 64 | 4.0 |
+| Engine, 32K | 4.56 (3.85-5.47) | 219.6 | 66 | 3.6 |
+| GPU, handoff, 32K | 16.50 (16.39-16.62) | 60.62 | 62 | 4.4 |
+| GPU, 8 misses per token, 32K | 14.16 (13.64-14.55) | 70.60 | 68 | 3.6 |
+
+An earlier 3-round set without cool-down (`gpu_only 3`) also covered 128K: engine 1.53 (1.35-2.21) tok/s, GPU with handoff 9.17 (8.66-10.77). A single submission per token, with no handoff, was 1-9 ms per token faster than with handoffs.
+
+**Estimate at the engine's hit rate.** The engine's generation hit rate was 96.8%, which is 10.2 misses per token. A miss costs the GPU path 1.25 ms at 32K ((70.60 - 60.62) / 8) and 1.35 ms at 8K. Adding the engine's sampling time (0.26 ms):
+
+| Cells | Engine, measured | GPU-only, estimated | Change |
+|---|---|---|---|
+| 8,192 | 6.39 tok/s | 1000 / (52.98 + 10.2 × 1.35 + 0.28) = 14.9 tok/s | +133% |
+| 32,768 | 4.56 tok/s | 1000 / (60.62 + 10.2 × 1.25 + 0.26) = 13.6 tok/s | +198% |
+
+Against the best engine run of the session at 32K (7.90 tok/s, in Phase 9's paired rounds), the 32K estimate is still +72%.
+
+**Prefill:** not ported. The GPU kernels handle one token. Prefill would stay on the CPU, so it would be unchanged. The engine's KV layout and DeltaNet state are the ones these kernels read, so switching devices between prefill and generation needs no copy. A port would have to confirm that.
+
+**Memory:** the same as the engine. Weights and cache slots are imported, not copied: 1.87 GiB of dense weights in this tool, against 1.94 GiB of fixed tensors and state in the engine.
+
+**Sustained:** `gpu_only_sustained 20`, handoff mode at 32K, 20 minutes, 17,966 tokens, `rc=0`, median 60.28 ms per token (16.59 tok/s). By 5-minute block: 16.49, 12.19, 16.64 and 16.66 tok/s. During minutes 5-10 the GPU clock fell to a median of 1,150 MHz with `pl1`/`pl2` power limits, while the other desktop load ran. Afterwards it ran at 1,950 MHz again. The package peaked at 96 C, starting from 95 C because of that other load. Speed held apart from that one throttled block.
+
+### What this does not show
+
+- It is not a port. Stand-ins replace the small steps. Their real versions are small, but they could add a few ms per token.
+- No reference test was run. The GPU uses F32 inputs where the CPU quantizes to 8 bits, so logits will differ from the engine's within the noise that `tests/compare_logits.py` measures, or not. That has to be tested, not assumed.
+- Misses here are at most one per layer and read serially per layer. The engine reads a layer's misses in parallel.
+- The engine numbers are low because of other desktop load. The GPU depended less on it.
+
+Integrating this would mean a second backend: every layer's small steps, prefill hand-over, cache misses inside the engine, and the reference test. That is outside the plan and needs the user's decision.
