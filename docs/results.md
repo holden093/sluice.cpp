@@ -270,13 +270,13 @@ Context sweep, power-limited (see Phase 5), 16 GiB target, warm, 60 tokens, KV f
 
 All sizes stay well under the memory target. Shrinks with no competing program come from system pressure readings, so the governor sometimes gives up cache without a clear need. Its 5% threshold on `full avg10` may be too sensitive on this machine, where that value often rises when swap is in use.
 
-**Recommended default context: not settled.** No filled size reached the 8 tok/s floor while power-limited, not even 8,192 cells. Filled cells also understate nothing about speed but may differ from real attention. On a healthy machine the same ratio as Phase 2's run (17 against about 9 tok/s) would put about 32K cells near the floor, which is a projection. The default stays 32,768 until a healthy run decides it.
+**Recommended default context: not settled.** No filled size reached the 8 tok/s floor while power-limited, not even 8,192 cells. Filled cells are copies, so real attention could behave differently. On a healthy machine the same ratio as Phase 2's run (17 against about 9 tok/s) would put about 32K cells near the floor, which is a projection. The default stays 32,768 until a healthy run decides it.
 
 Stress run: engine at a 16 GiB target generating 1,500 tokens, with `tools/memhog.py 1.2 90` taking 20 GiB alongside it, ending with `MemAvailable` near 2 GiB:
 
 | Measure | Result |
 |---|---|
-| Engine exit | Normal, no OOM kill (`rc=0`). The kernel log was not readable without privileges, but the hog and engine both finished |
+| Engine exit | Normal (`rc=0`), and the hog finished too. A search of the kernel log for OOM messages returned nothing |
 | Lowest cache budget | 1.25 GiB, the minimum, with 12 shrinks and 25 grows |
 | Peak RSS | 13.06 GiB |
 | Generation | 5.40 tok/s overall, 76.0% hit rate, 158.30 GiB read |
@@ -345,6 +345,64 @@ Other steps:
 
 ## Phase 9: iGPU trial
 
-**Stopped at step 2, waiting for the user.** Candidate from steps 1's numbers: the attention KV scan. It is the largest cost past about 8K cells (118 ms per token at 32K, 427 ms at 128K while power-limited), while the LM head is about 8% and prompt batches depend on routed experts, which stay on the CPU.
+**Stopped at step 2, waiting for the user.** Candidate from step 1's numbers: the attention KV scan. It is the largest cost past about 8K cells (118 ms per token at 32K, 427 ms at 128K while power-limited), while the LM head is about 8% and prompt batches depend on routed experts, which stay on the CPU.
 
 Toolchain, checked on PATH: `glslc`, `glslangValidator`, `spirv-as`, `spirv-val`, `clspv` and `dxc` are all absent. `vulkaninfo`, `/usr/include/vulkan/vulkan.h`, `libvulkan.so.1` and the Intel Mesa driver are present. The plan says to ask before adding a shader compiler, so nothing was installed, and files inside container image layers were not used. No trial was run.
+
+Later fix to Phase 3: a checkpoint is now also taken just before a prompt's last token, so resending an identical prompt reuses all but that token. `tests/test_prompt_cache.c` covers it.
+
+## Phase 7 sustained run: cut short by power loss
+
+`python3 -I tools/bench_sustained.py 2 build/bench/sustained.log --mem-target-gib 16`: repeated 1,000-token runs on the code prompt, context 2,048. **The laptop ran out of charge at about 66.5 minutes, so this is not the required 2 hours.** All 33 logged runs succeeded.
+
+| Minutes | Gen tok/s, median (range) | Temp C | Hit rate | Max RSS GiB | Max `full avg10` |
+|---|---|---|---|---|---|
+| 2-23 | 8.55 (7.68-8.81) | 49-57 | 98.2% | 14.39 | 4.3 |
+| 25-45 | 8.85 (8.39-8.92) | 49-58 | 98.2% | 14.39 | 0.4 |
+| 47-66 | 8.82 (8.72-8.92) | 49-58 | 98.2% | 14.39 | 0.6 |
+
+Speed was flat and showed no decline. This was under the power limit, so it says little about thermal throttling at full power.
+
+The cause of the limit: the battery read 0% and critical at 6.3 V and charged at only 1.7 W, so the machine was running at the edge of its supply. After the restart it charged at 30 W. Why the charging rate changed is unknown. Reported as a machine problem for the user to check.
+
+## Final comparison
+
+**All of this was measured power-limited, on the 2026-11-07 run.** `python3 -I tools/bench.py final 3`, 8 threads, 3 alternated rounds, median (range), load 7-9, package 48-58 C. All runs generate past end of turn so both engines do identical work. Each process starts with an empty expert cache, and llama.cpp had a warm page cache.
+
+Long prompt, 1,314 tokens, then 300 tokens:
+
+| Engine | Expert cache | Peak RSS GiB | Prompt tok/s | Gen tok/s | Gen hit rate |
+|---|---|---|---|---|---|
+| llama.cpp | n/a | 17.05, includes the mapped model file | 37.07 (36.03-42.33) | 6.92 (6.88-7.52) | n/a |
+| Engine | all experts, `--cache-mib 16000` | 14.71 | 25.95 (23.68-26.75) | 8.38 (8.13-8.40) | 99.5% |
+| Engine | 8.2 GiB | 10.16 | 26.92 (26.19-27.79) | 7.17 (6.87-7.24) | 95.1% |
+| Engine | 4.5 GiB | 6.50 | 26.74 (25.85-26.78) | 5.91 (5.86-5.94) | 83.0% |
+| Engine | 2.7 GiB | 4.69 | 26.40 (26.09-26.80) | 5.27 (5.24-5.27) | 70.0% |
+
+Short prompts, 300 tokens:
+
+| Prompt | llama.cpp prompt tok/s | llama.cpp gen tok/s | Engine prompt tok/s, 8.2 GiB | Engine gen tok/s, 8.2 GiB | Gen hit rate | Engine RSS GiB |
+|---|---|---|---|---|---|---|
+| code | 20.39 (19.87-20.51) | 7.41 (7.39-7.51) | 12.73 (11.91-13.07) | 7.67 (7.49-8.08) | 95.1% | 10.24 |
+| prose | 19.11 (18.95-19.20) | 7.52 (7.51-7.52) | 11.78 (10.59-12.37) | 8.29 (7.73-8.62) | 96.8% | 10.11 |
+| natural | 19.65 (18.83-21.35) | 7.47 (7.19-7.50) | 11.85 (10.99-12.77) | 8.20 (7.98-8.54) | 97.1% | 10.16 |
+
+Engine short-prompt speed includes reading experts from NVMe, and llama.cpp's has no equivalent cost with its warm page cache.
+
+### The four goals
+
+| Goal | Result | Basis |
+|---|---|---|
+| Generation speed | **Met, by a modest margin.** | +21% with all experts cached (8.38 against 6.92), +4% on the long prompt at 8.2 GiB (within noise), +3-10% on short prompts at 8.2 GiB. Below 8.2 GiB the engine is slower |
+| Prompt processing | **Not met for a first read.** Met for repeats. | First read: 26-27 against 37 tok/s on the long prompt, 12-13 against 19-20 on short prompts, which are cold. A repeated prompt with a changed ending: 39.66 to 6.70 s to first token with `--prompt-cache`. llama.cpp's own reuse was not measured |
+| Memory pressure | **Met.** | A chosen RSS from 4.69 GiB, locked memory, and a governor that shrank to its minimum under a 20 GiB competitor without failing. llama.cpp's 17.05 GiB counts its mapped file, which the kernel can reclaim, so the figures are not directly comparable. Pressure peaked at 11.12% in that stress run |
+| Stability | **Not shown.** | 33 of 33 runs succeeded and speed stayed flat for 66.5 minutes, but the 2-hour run did not finish, and it ran power-limited |
+
+### Plan checks not met or left open
+
+- Phase 4a: generation I/O falls by half only with all experts cached, not at 8.2 GiB.
+- Phase 5: 40 tok/s target not confirmed. A warm run under the power limit reached 29.71.
+- Phase 6: 3.5 GB/s not reached, about 3.0-3.1 GB/s, and no prompt time gain.
+- Phase 7: no recommended default context, since nothing reached the floor while power-limited. Stress pressure was not zero. Sustained run incomplete.
+- Phase 8: go/no-go failed. Prose acceptance at length 3 is 8.6 points above the reference, outside the 5-point check. A real smaller head pool and the long-context rerun were not run.
+- Phase 9: not run. It needs a decision on a shader compiler.

@@ -2,7 +2,7 @@
 
 A C inference engine for Qwen3.6-35B-A3B (GGUF arch `qwen35moe`), built for one laptop: Core Ultra 7 258V, 32 GiB RAM, PCIe 4 NVMe. It keeps routed experts in a fixed-size RAM cache and streams the rest from NVMe with `O_DIRECT`, so its memory use is set by you and page-cache eviction cannot slow it down.
 
-The CLI generates text and can reuse a shared prompt prefix between runs with `--prompt-cache FILE`. MTP, a server and iGPU offload are not implemented yet. See the [plan](docs/plan.md).
+The CLI generates text, reuses a shared prompt prefix between runs with `--prompt-cache FILE`, holds a memory target with `--mem-target-gib`, and can draft with the MTP head using `--draft-max`. A server and iGPU offload are not implemented. See the [plan](docs/plan.md).
 
 ## Build and run
 
@@ -34,24 +34,36 @@ With `--mem-target-gib N`, the governor keeps the whole process near N GiB. The 
 
 ## Benchmarks
 
-Prompt of 1,314 tokens, then 300 greedy tokens generated past end of turn. Context 4,096, 8 threads, one run each, with a normal desktop running. llama.cpp is commit `669204e` with its best kernels and a warm page cache, and its RSS was not measured.
+Measured with the CPU power-limited at about 2.2 GHz, because of a battery fault that day, so absolute speeds are low. Prompt of 1,314 tokens, then 300 greedy tokens generated past end of turn. 8 threads, 3 alternated rounds, medians. Each process starts with an empty expert cache. llama.cpp is commit `669204e` with its best kernels and a warm page cache, and its RSS includes the mapped model file.
 
-| Engine | Expert cache | Peak RSS | Prompt tok/s | Generation tok/s | Generation hit rate |
+| Engine | Expert cache | Peak RSS GiB | Prompt tok/s | Generation tok/s | Generation hit rate |
 |---|---|---|---|---|---|
-| llama.cpp | n/a | not measured | 46.5 | 8.2 | n/a |
-| this engine | 14.3 GiB | 14.8 GiB | 23.0 | 12.9 | 99.5% |
-| this engine | 8.2 GiB | 10.3 GiB | 21.7 | 11.1 | 95.2% |
-| this engine | 4.5 GiB | 6.6 GiB | 20.9 | 8.0 | 83.1% |
-| this engine | 2.7 GiB | 4.8 GiB | 20.5 | 5.9 | 70.3% |
+| llama.cpp | n/a | 17.05 | 37.07 | 6.92 | n/a |
+| this engine | all experts | 14.71 | 25.95 | 8.38 | 99.5% |
+| this engine | 8.2 GiB | 10.16 | 26.92 | 7.17 | 95.1% |
+| this engine | 4.5 GiB | 6.50 | 26.74 | 5.91 | 83.0% |
+| this engine | 2.7 GiB | 4.69 | 26.40 | 5.27 | 70.0% |
 
-This table is the favourable case: the long prompt has already warmed the cache, and text generated past end of turn may repeat more than normal output. On a short prompt with natural output and a 14.3 GiB cache, starting cold, the engine got 8.06 and 8.66 tok/s against llama.cpp's 7.72 and 6.79, with a 95.8% hit rate.
+The engine is ahead on generation with enough cache and on memory, and behind on a first read of a prompt. Resending a prompt with a changed ending took 6.70 s to first token with `--prompt-cache`, against 39.66 s without it. Full results, including what did not work, are in [docs/results.md](docs/results.md).
 
-To reproduce: `tools/bench_cache.sh model.gguf prompt.ids build/ref_dump`.
+## Recommended settings
+
+```sh
+build/engine -m model.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cache cache.bin --stats
+```
+
+- `--mem-target-gib 16` holds the whole process near 16 GiB and gives way to the rest of the system.
+- `--prompt-cache FILE` is the largest gain for repeated prompts. Delete the file if it is refused.
+- `--draft-max` is off by default. MTP gained 14-15% on code and lost on prose at 8.2 GiB, short of the 25% it needed. It can still help code-only work, especially at smaller caches.
+- `--preload-mib` helps little below a whole-model preload.
+- The default context is 32,768 until a run at full power settles it. At full context speed falls below llama.cpp without MTP, because attention grows with context.
+
+To reproduce: `python3 -I tools/bench.py final 3`.
 
 ## Tests
 
 ```sh
-ctest --test-dir build                        # unit tests, plus reference and CLI tests with -DENGINE_TEST_MODEL
+ctest --test-dir build                        # unit tests, plus model tests with -DENGINE_TEST_MODEL
 tools/build_reference.sh                      # builds llama.cpp into reference/ and build/ref_dump
 tests/verify_reference.sh model.gguf build    # tokenizer, routing, layers and logits against llama.cpp
 ```
