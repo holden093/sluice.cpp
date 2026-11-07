@@ -167,3 +167,23 @@ Counts came from one pass over code, prose and agent. `natural` was held out. Fr
 At 8.2 GiB a frequency count does not reach the target, because cold reads are mostly a long tail of rarely used experts. It also barely pays: about 0.5 s more to first token against about 1 s less generation I/O over 300 tokens. Preload stays opt-in. Its clear use is a whole-model preload when 15.6 GiB is acceptable.
 
 Preload reached about 3-4.2 GB/s (6 GiB in 1.05 s when quiet), against 1.5-1.6 GB/s for generation misses. Generation misses read few experts at a time.
+
+## Phase 4b: Eviction policy
+
+Traces came from `--dump-experts` on code, prose and agent, 300-token limit, then `python3 -I tools/sim_cache.py trace.experts:N:512`. The real run and the LRU simulation agree to the printed digit at all nine points, so the 1-point check passes:
+
+| Prompt | Cache MiB | Real LRU gen | Sim LRU gen | Sim LFU gen | Sim hybrid gen | Real LRU prompt | Sim LRU prompt |
+|---|---|---|---|---|---|---|---|
+| code | 2048 | 68.9% | 68.9% | 69.4% | 72.2% | 0.0% | 0.0% |
+| code | 4096 | 86.1% | 86.1% | 84.8% | 86.1% | 0.0% | 0.0% |
+| code | 8192 | 95.1% | 95.1% | 95.2% | 95.2% | 0.0% | 0.0% |
+| prose | 2048 | 77.7% | 77.7% | 77.6% | 79.7% | 0.0% | 0.0% |
+| prose | 4096 | 91.7% | 91.7% | 92.0% | 92.2% | 0.0% | 0.0% |
+| prose | 8192 | 96.8% | 96.8% | 96.8% | 96.8% | 0.0% | 0.0% |
+| agent | 2048 | 66.7% | 66.7% | 64.3% | 67.6% | 11.1% | 11.1% |
+| agent | 4096 | 82.6% | 82.6% | 81.2% | 80.9% | 20.8% | 20.8% |
+| agent | 8192 | 91.7% | 91.7% | 94.4% | 91.7% | 41.5% | 41.5% |
+
+**No policy qualifies, so LRU stays.** At 4.5 GiB the best gain is hybrid on prose, +0.5 points, against the required 3. Hybrid's larger gain, +3.3 on code, is at 2.7 GiB, which is not the gate. Agent at 8.2 GiB gets +2.7 with LFU, but with 39 generated tokens and a loss of 1.4 at 4.5 GiB.
+
+Hot sets differ by task. Across code and prose, 3,562 of 8,275 distinct experts used in generation are common (Jaccard 0.430). The hottest experts overlap very little: Jaccard 0.003 for the top 10%, 0.034 for the top 25%, 0.154 for the top 50%. In the code trace, 500 experts cover 45.6% of uses, 2,000 cover 78.3% and 4,500 cover 96.0%, and 1,051 of 6,725 are used once. This explains the limited preload gain in Phase 4a.
