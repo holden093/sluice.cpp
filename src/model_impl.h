@@ -1,0 +1,132 @@
+// Internals of the model, shared by src/model.c and the GPU backend in src/gpu.c.
+// Nothing outside those two files includes this.
+#pragma once
+#include "expert_cache.h"
+#include "gguf.h"
+#include "model.h"
+#include "pool.h"
+#include "quant.h"
+
+#include <stdio.h>
+
+#define N_ROUTED 8
+#define ROWS_PER_TASK 64
+// Fewer inputs than this use single dots. See results.md, Phase 5.
+#define DOT4_MIN_INPUTS 4
+// Batches at least this long load experts as a scan, next to be evicted.
+#define SCAN_MIN_TOKENS 16
+// Cells per task when a scan is split across threads.
+#define SCAN_CELLS_PER_TASK 1024
+// Value dims per task. 32 F16 values are one cache line.
+#define MIX_DIMS_PER_TASK 32
+
+typedef struct {
+    const gguf_tensor *t;
+    uint8_t *data;
+    int n_in, n_out;
+    size_t row_bytes;
+    quant_dot_fn dot;
+    quant_dot4_fn dot4;
+} matrix;
+
+typedef struct {
+    int recurrent;
+    float *attn_norm, *post_norm;
+
+    // Linear attention (Gated DeltaNet)
+    matrix wqkv, wqkv_gate, ssm_beta, ssm_alpha, ssm_out;
+    float *ssm_conv1d; // [channels][kernel]
+    float *ssm_dt, *ssm_a, *ssm_norm;
+    float *conv_state; // [channels][kernel - 1]
+    float *dn_state;   // [heads][S][S]
+    float *conv_snap, *dn_snap; // [snap_cap] of the above, index k - 1 undoes k tokens
+
+    // Full attention
+    matrix wq, wk, wv, wo;
+    float *q_norm, *k_norm;
+    uint16_t *kv_k; // [heads_kv][ctx][head_dim]
+    uint16_t *kv_v; // [heads_kv][head_dim / MIX_DIMS_PER_TASK][ctx][MIX_DIMS_PER_TASK]
+
+    // MoE
+    matrix gate_inp, gate_shexp, up_shexp, down_shexp;
+    matrix gate_inp_shexp;
+    uint8_t *mem_gate, *mem_up, *mem_down; // whole expert tensors, MTP head only
+    size_t expert_bytes_gate, expert_bytes_up, expert_bytes_down;
+    uint32_t type_gate, type_up, type_down;
+    size_t row_gate, row_up, row_down;
+    quant_dot_fn dot_gate, dot_up, dot_down;
+    quant_dot4_fn dot4_gate, dot4_up, dot4_down;
+} layer;
+
+struct model {
+    pool *pool;
+    int n_threads;
+    int n_vocab, n_embd, n_layer, n_expert, n_ff;
+    int n_head, n_head_kv, head_dim;
+    int ssm_state, ssm_groups, ssm_vheads, ssm_kernel, ssm_inner;
+    float rms_eps, freq_base;
+    int n_rot;
+    int n_ctx, n_ubatch, n_past;
+    int *kv_tokens;  // [n_ctx] token held by each KV cell
+    int n_kv_valid;  // cells of kv_tokens that match the current history
+    int snap_cap, n_kept;
+    size_t conv_bytes, dn_bytes; // recurrent state of one layer
+    int n_recurrent;
+    float *h;        // [n_h][n_embd], valid until the next decode
+    int n_h;
+
+    int embd_fd;
+    uint64_t embd_off;
+    size_t embd_row;
+
+    layer *layers;
+    float *output_norm;
+    matrix output;
+    // One pool per expert size, since a cache has a single slot size.
+    expert_cache **caches;
+    int n_caches;
+    int *layer_cache, *layer_local; // per layer: pool index, index within pool
+    double *cache_share;            // per pool, share of the model
+    void (*tick)(void *);
+    void *tick_ctx;
+    uint32_t *expert_counts;        // [n_layer][n_expert]
+    size_t resident;
+
+    // MTP head. It is layers[n_layer], with its own KV. mtp_past is its next position.
+    int mtp, head, n_load;
+    int mtp_past;
+    uint8_t head_used[256];
+    matrix eh_proj;
+    float *enorm, *hnorm, *shared_head_norm;
+    float *mtp_pending; // [n_embd]
+    float *mtp_rows;    // [n_ubatch + 1][n_embd], copies of main h for catch-up
+    int *mtp_batch_tokens;
+
+    uint8_t *arena;
+    size_t arena_cap, arena_used;
+    float **attn_scores; // per thread, [n_ctx][8]
+    float *rope_table;   // [n_rot / 2][2], cos and sin for the current position
+
+    model_timers t;
+
+    FILE *dbg_layer, *dbg_experts, *dbg_attn;
+    int dbg_attn_from;
+
+    // Resident tensors and recurrent state, in one page-aligned locked region so the GPU
+    // can import it. res_used is the bytes handed out so far.
+    uint8_t *res;
+    size_t res_cap, res_used;
+
+    struct gpu *gpu; // NULL unless the model was loaded with model_params.gpu
+};
+
+// KV layout keeps each scan's reads contiguous, so the prefetcher can follow them.
+static inline uint16_t *kv_key(const model *m, const layer *l, int kh, int cell) {
+    return l->kv_k + ((size_t)kh * (size_t)m->n_ctx + (size_t)cell) * (size_t)m->head_dim;
+}
+
+static inline uint16_t *kv_value(const model *m, const layer *l, int kh, int slice, int cell) {
+    const size_t slices = (size_t)m->head_dim / MIX_DIMS_PER_TASK;
+    return l->kv_v + (((size_t)kh * slices + (size_t)slice) * (size_t)m->n_ctx + (size_t)cell) * MIX_DIMS_PER_TASK;
+}
+

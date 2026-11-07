@@ -14,123 +14,11 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define N_ROUTED 8
-#define ROWS_PER_TASK 64
-// Fewer inputs than this use single dots. See results.md, Phase 5.
-#define DOT4_MIN_INPUTS 4
-// Batches at least this long load experts as a scan, next to be evicted.
-#define SCAN_MIN_TOKENS 16
-// Cells per task when a scan is split across threads.
-#define SCAN_CELLS_PER_TASK 1024
-// Value dims per task. 32 F16 values are one cache line.
-#define MIX_DIMS_PER_TASK 32
-
-typedef struct {
-    const gguf_tensor *t;
-    uint8_t *data;
-    int n_in, n_out;
-    size_t row_bytes;
-    quant_dot_fn dot;
-    quant_dot4_fn dot4;
-} matrix;
-
-typedef struct {
-    int recurrent;
-    float *attn_norm, *post_norm;
-
-    // Linear attention (Gated DeltaNet)
-    matrix wqkv, wqkv_gate, ssm_beta, ssm_alpha, ssm_out;
-    float *ssm_conv1d; // [channels][kernel]
-    float *ssm_dt, *ssm_a, *ssm_norm;
-    float *conv_state; // [channels][kernel - 1]
-    float *dn_state;   // [heads][S][S]
-    float *conv_snap, *dn_snap; // [snap_cap] of the above, index k - 1 undoes k tokens
-
-    // Full attention
-    matrix wq, wk, wv, wo;
-    float *q_norm, *k_norm;
-    uint16_t *kv_k; // [heads_kv][ctx][head_dim]
-    uint16_t *kv_v; // [heads_kv][head_dim / MIX_DIMS_PER_TASK][ctx][MIX_DIMS_PER_TASK]
-
-    // MoE
-    matrix gate_inp, gate_shexp, up_shexp, down_shexp;
-    matrix gate_inp_shexp;
-    uint8_t *mem_gate, *mem_up, *mem_down; // whole expert tensors, MTP head only
-    size_t expert_bytes_gate, expert_bytes_up, expert_bytes_down;
-    uint32_t type_gate, type_up, type_down;
-    size_t row_gate, row_up, row_down;
-    quant_dot_fn dot_gate, dot_up, dot_down;
-    quant_dot4_fn dot4_gate, dot4_up, dot4_down;
-} layer;
-
-struct model {
-    pool *pool;
-    int n_threads;
-    int n_vocab, n_embd, n_layer, n_expert, n_ff;
-    int n_head, n_head_kv, head_dim;
-    int ssm_state, ssm_groups, ssm_vheads, ssm_kernel, ssm_inner;
-    float rms_eps, freq_base;
-    int n_rot;
-    int n_ctx, n_ubatch, n_past;
-    int *kv_tokens;  // [n_ctx] token held by each KV cell
-    int n_kv_valid;  // cells of kv_tokens that match the current history
-    int snap_cap, n_kept;
-    size_t conv_bytes, dn_bytes; // recurrent state of one layer
-    int n_recurrent;
-    float *h;        // [n_h][n_embd], valid until the next decode
-    int n_h;
-
-    int embd_fd;
-    uint64_t embd_off;
-    size_t embd_row;
-
-    layer *layers;
-    float *output_norm;
-    matrix output;
-    // One pool per expert size, since a cache has a single slot size.
-    expert_cache **caches;
-    int n_caches;
-    int *layer_cache, *layer_local; // per layer: pool index, index within pool
-    double *cache_share;            // per pool, share of the model
-    void (*tick)(void *);
-    void *tick_ctx;
-    uint32_t *expert_counts;        // [n_layer][n_expert]
-    size_t resident;
-
-    // MTP head. It is layers[n_layer], with its own KV. mtp_past is its next position.
-    int mtp, head, n_load;
-    int mtp_past;
-    uint8_t head_used[256];
-    matrix eh_proj;
-    float *enorm, *hnorm, *shared_head_norm;
-    float *mtp_pending; // [n_embd]
-    float *mtp_rows;    // [n_ubatch + 1][n_embd], copies of main h for catch-up
-    int *mtp_batch_tokens;
-
-    uint8_t *arena;
-    size_t arena_cap, arena_used;
-    float **attn_scores; // per thread, [n_ctx][8]
-    float *rope_table;   // [n_rot / 2][2], cos and sin for the current position
-
-    model_timers t;
-
-    FILE *dbg_layer, *dbg_experts, *dbg_attn;
-    int dbg_attn_from;
-};
+#include "model_impl.h"
 
 //
 // Arena: scratch for one decode. Pages are only committed when touched.
 //
-
-// KV layout keeps each scan's reads contiguous, so the prefetcher can follow them.
-static uint16_t *kv_key(const model *m, const layer *l, int kh, int cell) {
-    return l->kv_k + ((size_t)kh * (size_t)m->n_ctx + (size_t)cell) * (size_t)m->head_dim;
-}
-
-static uint16_t *kv_value(const model *m, const layer *l, int kh, int slice, int cell) {
-    const size_t slices = (size_t)m->head_dim / MIX_DIMS_PER_TASK;
-    return l->kv_v + (((size_t)kh * slices + (size_t)slice) * (size_t)m->n_ctx + (size_t)cell) * MIX_DIMS_PER_TASK;
-}
 
 static void *arena_alloc(model *m, size_t n) {
     size_t a = (m->arena_used + 63) & ~(size_t)63;
@@ -149,11 +37,31 @@ static const gguf_tensor *need_tensor(const gguf *g, const char *name) {
     return t;
 }
 
+// Resident memory never moves or shrinks, so a bump allocator is enough.
+static void *res_alloc(model *m, size_t n) {
+    const size_t a = (m->res_used + 255) & ~(size_t)255;
+    if (a + n > m->res_cap) die("resident region exhausted");
+    m->res_used = a + n;
+    return m->res + a;
+}
+
 static void *load_bytes(model *m, int fd, const gguf_tensor *t) {
-    void *p = xaligned(t->size);
+    void *p = res_alloc(m, t->size);
     read_full(fd, p, t->size, t->offset);
     m->resident += t->size;
     return p;
+}
+
+// Upper bound of resident bytes: every tensor except routed experts and the embeddings,
+// which are read on demand, plus room for alignment and recurrent state.
+static size_t resident_bound(const gguf *g, size_t state_bytes) {
+    size_t total = state_bytes;
+    for (int i = 0; i < g->n_tensors; i++) {
+        const gguf_tensor *t = &g->tensors[i];
+        if (strstr(t->name, "_exps.") || !strcmp(t->name, "token_embd.weight")) continue;
+        total += t->size + 256;
+    }
+    return total;
 }
 
 static float *load_f32(model *m, int fd, const gguf *g, const char *name) {
@@ -266,6 +174,12 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->head = m->n_layer;
     m->n_load = m->n_layer + (m->mtp ? 1 : 0);
     m->layers = xcalloc((size_t)m->n_load, sizeof *m->layers);
+    {
+        const size_t conv = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
+        const size_t dn = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
+        m->res_cap = (resident_bound(g, (size_t)m->n_load * (conv + dn + 512)) + 4095) & ~(size_t)4095;
+        m->res = map_locked(m->res_cap);
+    }
     expert_layer_spec *specs = xcalloc((size_t)m->n_load, sizeof *specs);
     char buf[128];
 
@@ -295,9 +209,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             F32(ssm_norm, "ssm_norm.weight");
             m->conv_bytes = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
             m->dn_bytes = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
-            l->conv_state = xaligned(m->conv_bytes);
+            l->conv_state = res_alloc(m, m->conv_bytes);
             memset(l->conv_state, 0, m->conv_bytes);
-            l->dn_state = xaligned(m->dn_bytes);
+            l->dn_state = res_alloc(m, m->dn_bytes);
             memset(l->dn_state, 0, m->dn_bytes);
             m->resident += m->conv_bytes + m->dn_bytes;
             m->n_recurrent++;
@@ -401,6 +315,15 @@ void model_free(model *m) {
         free(m->layers[il].conv_snap);
         free(m->layers[il].dn_snap);
     }
+    for (int il = 0; il < m->n_load; il++) {
+        layer *l = &m->layers[il];
+        if (l->kv_k) {
+            const size_t kv_bytes = (size_t)m->n_ctx * (size_t)(m->n_head_kv * m->head_dim) * sizeof(uint16_t);
+            munmap(l->kv_k, kv_bytes);
+            munmap(l->kv_v, kv_bytes);
+        }
+    }
+    munmap(m->res, m->res_cap);
     free(m->layers);
     free(m);
 }
