@@ -12,6 +12,11 @@ void quant_input(uint32_t weight_type, const float *x, void *out, int n);
 typedef float (*quant_dot_fn)(int n, const void *row, const void *input);
 quant_dot_fn quant_dot_for(uint32_t weight_type);
 
+// Dots of one weight row with four inputs, decoding the row once. Results equal
+// four single dots exactly. NULL for types without one.
+typedef void (*quant_dot4_fn)(int n, const void *row, const void *const *inputs, float *out);
+quant_dot4_fn quant_dot4_for(uint32_t weight_type);
+
 // F32 dot products and scaling.
 float vec_dot(int n, const float *a, const float *b);
 void vec_mad(int n, float *y, const float *x, float a);
@@ -32,3 +37,11 @@ void f16_to_f32(int n, float *y, const uint16_t *x);
 float dot_f16_f32(int n, const uint16_t *k, const float *q);
 // y += a * F16 x
 void mad_f16(int n, float *y, const uint16_t *x, float a);
+
+// Attention kernels for eight query heads sharing one F16 key or value head.
+// out[j] = dot(k, q + j * q_stride)
+void dot_f16_f32_x8(int n, const uint16_t *k, const float *q, int q_stride, float *out);
+// For each of n cells of 8 scores: s = exp(s - max), and sums[j] += s[j].
+void softmax_cells_x8(int n, float *s, const float *max, double *sums);
+// (y + j * y_stride)[i] += a[j] * x[i]
+void mad_f16_x8(int n, float *y, int y_stride, const uint16_t *x, const float *a);

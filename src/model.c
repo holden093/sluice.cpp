@@ -16,6 +16,12 @@
 
 #define N_ROUTED 8
 #define ROWS_PER_TASK 64
+// Fewer inputs than this use single dots. See results.md, Phase 5.
+#define DOT4_MIN_INPUTS 4
+// Cells per task when a scan is split across threads.
+#define SCAN_CELLS_PER_TASK 1024
+// Value dims per task. 32 F16 values are one cache line.
+#define MIX_DIMS_PER_TASK 32
 
 typedef struct {
     const gguf_tensor *t;
@@ -23,6 +29,7 @@ typedef struct {
     int n_in, n_out;
     size_t row_bytes;
     quant_dot_fn dot;
+    quant_dot4_fn dot4;
 } matrix;
 
 typedef struct {
@@ -40,7 +47,8 @@ typedef struct {
     // Full attention
     matrix wq, wk, wv, wo;
     float *q_norm, *k_norm;
-    uint16_t *kv_k, *kv_v; // [ctx][heads_kv][head_dim]
+    uint16_t *kv_k; // [heads_kv][ctx][head_dim]
+    uint16_t *kv_v; // [heads_kv][head_dim / MIX_DIMS_PER_TASK][ctx][MIX_DIMS_PER_TASK]
 
     // MoE
     matrix gate_inp, gate_shexp, up_shexp, down_shexp;
@@ -48,6 +56,7 @@ typedef struct {
     uint32_t type_gate, type_up, type_down;
     size_t row_gate, row_up, row_down;
     quant_dot_fn dot_gate, dot_up, dot_down;
+    quant_dot4_fn dot4_gate, dot4_up, dot4_down;
 } layer;
 
 struct model {
@@ -83,7 +92,7 @@ struct model {
 
     uint8_t *arena;
     size_t arena_cap, arena_used;
-    float **attn_scores; // per thread, [n_ctx]
+    float **attn_scores; // per thread, [n_ctx][8]
     float *rope_table;   // [n_rot / 2][2], cos and sin for the current position
 
     model_timers t;
@@ -94,6 +103,16 @@ struct model {
 //
 // Arena: scratch for one decode. Pages are only committed when touched.
 //
+
+// KV layout keeps each scan's reads contiguous, so the prefetcher can follow them.
+static uint16_t *kv_key(const model *m, const layer *l, int kh, int cell) {
+    return l->kv_k + ((size_t)kh * (size_t)m->n_ctx + (size_t)cell) * (size_t)m->head_dim;
+}
+
+static uint16_t *kv_value(const model *m, const layer *l, int kh, int slice, int cell) {
+    const size_t slices = (size_t)m->head_dim / MIX_DIMS_PER_TASK;
+    return l->kv_v + (((size_t)kh * slices + (size_t)slice) * (size_t)m->n_ctx + (size_t)cell) * MIX_DIMS_PER_TASK;
+}
 
 static void *arena_alloc(model *m, size_t n) {
     size_t a = (m->arena_used + 63) & ~(size_t)63;
@@ -132,6 +151,7 @@ static void load_matrix(model *m, int fd, const gguf *g, const char *name, matri
     out->n_out = (int)t->ne[1];
     out->row_bytes = gguf_row_bytes(t->type, t->ne[0]);
     out->dot = quant_dot_for(t->type);
+    out->dot4 = quant_dot4_for(t->type);
     out->data = load_bytes(m, fd, t);
 }
 
@@ -285,6 +305,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         l->dot_gate = quant_dot_for(g_e->type);
         l->dot_up = quant_dot_for(u_e->type);
         l->dot_down = quant_dot_for(d_e->type);
+        l->dot4_gate = quant_dot4_for(g_e->type);
+        l->dot4_up = quant_dot4_for(u_e->type);
+        l->dot4_down = quant_dot4_for(d_e->type);
         specs[il] = (expert_layer_spec){
             .gate_off = g_e->offset, .gate_bytes = (uint32_t)(g_e->size / (uint64_t)m->n_expert),
             .up_off = u_e->offset, .up_bytes = (uint32_t)(u_e->size / (uint64_t)m->n_expert),
@@ -308,7 +331,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->rope_table = xaligned((size_t)m->n_rot * sizeof(float));
     m->kv_tokens = xmalloc((size_t)p->n_ctx * sizeof(int));
     m->attn_scores = xcalloc((size_t)p->n_threads, sizeof *m->attn_scores);
-    for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * sizeof(float));
+    for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * 8 * sizeof(float));
     return m;
 }
 
@@ -557,29 +580,30 @@ size_t model_kv_cell_bytes(const model *m) {
     return layers * 2 * (size_t)m->n_head_kv * (size_t)m->head_dim * sizeof(uint16_t);
 }
 
+// The file format stays per cell: for each layer, all keys, then all values.
 void model_kv_cell_read(const model *m, int cell, void *out) {
-    const size_t stride = (size_t)m->n_head_kv * (size_t)m->head_dim;
-    char *p = out;
+    const int D = m->head_dim, slices = D / MIX_DIMS_PER_TASK;
+    uint16_t *p = out;
     for (int il = 0; il < m->n_layer; il++) {
         const layer *l = &m->layers[il];
         if (l->recurrent) continue;
-        memcpy(p, l->kv_k + (size_t)cell * stride, stride * sizeof(uint16_t));
-        p += stride * sizeof(uint16_t);
-        memcpy(p, l->kv_v + (size_t)cell * stride, stride * sizeof(uint16_t));
-        p += stride * sizeof(uint16_t);
+        for (int kh = 0; kh < m->n_head_kv; kh++, p += D) memcpy(p, kv_key(m, l, kh, cell), (size_t)D * sizeof(uint16_t));
+        for (int kh = 0; kh < m->n_head_kv; kh++)
+            for (int sl = 0; sl < slices; sl++, p += MIX_DIMS_PER_TASK)
+                memcpy(p, kv_value(m, l, kh, sl, cell), MIX_DIMS_PER_TASK * sizeof(uint16_t));
     }
 }
 
 void model_kv_cell_write(model *m, int cell, const void *in) {
-    const size_t stride = (size_t)m->n_head_kv * (size_t)m->head_dim;
-    const char *p = in;
+    const int D = m->head_dim, slices = D / MIX_DIMS_PER_TASK;
+    const uint16_t *p = in;
     for (int il = 0; il < m->n_layer; il++) {
-        layer *l = &m->layers[il];
+        const layer *l = &m->layers[il];
         if (l->recurrent) continue;
-        memcpy(l->kv_k + (size_t)cell * stride, p, stride * sizeof(uint16_t));
-        p += stride * sizeof(uint16_t);
-        memcpy(l->kv_v + (size_t)cell * stride, p, stride * sizeof(uint16_t));
-        p += stride * sizeof(uint16_t);
+        for (int kh = 0; kh < m->n_head_kv; kh++, p += D) memcpy(kv_key(m, l, kh, cell), p, (size_t)D * sizeof(uint16_t));
+        for (int kh = 0; kh < m->n_head_kv; kh++)
+            for (int sl = 0; sl < slices; sl++, p += MIX_DIMS_PER_TASK)
+                memcpy(kv_value(m, l, kh, sl, cell), p, MIX_DIMS_PER_TASK * sizeof(uint16_t));
     }
 }
 
@@ -602,13 +626,16 @@ int model_state_load(model *m, const model_state *s) {
 void model_bench_fill_context(model *m, int n_cells) {
     if (m->n_past == 0) die("bench context fill needs at least one decoded token");
     if (n_cells < m->n_past || n_cells > m->n_ctx) die("bench context fill to %d: position is %d, context is %d", n_cells, m->n_past, m->n_ctx);
-    const size_t cell = (size_t)m->n_head_kv * (size_t)m->head_dim;
+    const int slices = m->head_dim / MIX_DIMS_PER_TASK;
     for (int il = 0; il < m->n_layer; il++) {
         layer *l = &m->layers[il];
         if (l->recurrent) continue;
-        for (int r = m->n_past; r < n_cells; r++) {
-            memcpy(l->kv_k + (size_t)r * cell, l->kv_k + (size_t)(r % m->n_past) * cell, cell * sizeof(uint16_t));
-            memcpy(l->kv_v + (size_t)r * cell, l->kv_v + (size_t)(r % m->n_past) * cell, cell * sizeof(uint16_t));
+        for (int kh = 0; kh < m->n_head_kv; kh++) {
+            for (int r = m->n_past; r < n_cells; r++) {
+                memcpy(kv_key(m, l, kh, r), kv_key(m, l, kh, r % m->n_past), (size_t)m->head_dim * sizeof(uint16_t));
+                for (int sl = 0; sl < slices; sl++)
+                    memcpy(kv_value(m, l, kh, sl, r), kv_value(m, l, kh, sl, r % m->n_past), MIX_DIMS_PER_TASK * sizeof(uint16_t));
+            }
         }
     }
     for (int r = m->n_past; r < n_cells; r++) m->kv_tokens[r] = m->kv_tokens[r % m->n_past];
@@ -643,6 +670,22 @@ static void mm_row_task(void *arg, int task, int thread) {
     const matrix *w = c->w;
     int r0 = task * ROWS_PER_TASK;
     int r1 = r0 + ROWS_PER_TASK < w->n_out ? r0 + ROWS_PER_TASK : w->n_out;
+    if (c->n >= DOT4_MIN_INPUTS && w->dot4) {
+        for (int r = r0; r < r1; r++) {
+            const uint8_t *row = w->data + (size_t)r * w->row_bytes;
+            int t = 0;
+            for (; t + 4 <= c->n; t += 4) {
+                const void *in[4] = {c->q + (size_t)t * c->qbytes, c->q + (size_t)(t + 1) * c->qbytes,
+                                     c->q + (size_t)(t + 2) * c->qbytes, c->q + (size_t)(t + 3) * c->qbytes};
+                float res[4];
+                w->dot4(w->n_in, row, in, res);
+                for (int j = 0; j < 4; j++) c->out[(size_t)(t + j) * (size_t)w->n_out + (size_t)r] = res[j];
+            }
+            for (; t < c->n; t++)
+                c->out[(size_t)t * (size_t)w->n_out + (size_t)r] = w->dot(w->n_in, row, c->q + (size_t)t * c->qbytes);
+        }
+        return;
+    }
     for (int t = 0; t < c->n; t++) {
         const uint8_t *q = c->q + (size_t)t * c->qbytes;
         float *o = c->out + (size_t)t * (size_t)w->n_out;
@@ -790,7 +833,9 @@ static void attn_linear(model *m, layer *l, const float *x, int n, int n_keep, f
 
     float *attn = arena_alloc(m, (size_t)n * (size_t)m->ssm_inner * 4);
     gdn_ctx g = {m, l, n, n_keep, conv, gamma, beta, attn};
+    const double t_update = now_sec();
     pool_run(m->pool, gdn_task, &g, V);
+    m->t.deltanet_update += now_sec() - t_update;
 
     // Gated norm per head, then output projection.
     vec_silu(n * m->ssm_inner, z, z);
@@ -832,6 +877,92 @@ static void rope_apply(const model *m, float *head) {
     }
 }
 
+// One KV head's scan for one token. All query heads of a KV head run together, so
+// the KV cache is read once per KV head rather than once per query head.
+typedef struct {
+    const model *m;
+    const layer *l;
+    int kh;
+    const float *q;        // [8][head_dim]
+    float *o;              // [8][head_dim]
+    float *s;              // [n_kv][8]
+    int n_kv;
+    float (*chunk_max)[8];
+    double (*chunk_sum)[8];
+    float isum[8];
+    float max[8];
+} scan_ctx;
+
+static void scan_cells(scan_ctx *c, int task) {
+    const model *m = c->m;
+    const int D = m->head_dim;
+    const uint16_t *K = kv_key(m, c->l, c->kh, 0);
+    const float kq_scale = 1.0f / sqrtf((float)D);
+    const int r0 = task * SCAN_CELLS_PER_TASK;
+    const int r1 = r0 + SCAN_CELLS_PER_TASK < c->n_kv ? r0 + SCAN_CELLS_PER_TASK : c->n_kv;
+    float mx[8];
+    for (int j = 0; j < 8; j++) mx[j] = -INFINITY;
+    for (int r = r0; r < r1; r++) {
+        float *s = c->s + (size_t)r * 8;
+        dot_f16_f32_x8(D, K + (size_t)r * (size_t)D, c->q, D, s);
+        for (int j = 0; j < 8; j++) {
+            s[j] *= kq_scale;
+            if (s[j] > mx[j]) mx[j] = s[j];
+        }
+    }
+    memcpy(c->chunk_max[task], mx, sizeof mx);
+}
+
+static void scan_cells_task(void *arg, int task, int thread) {
+    (void)thread;
+    scan_cells(arg, task);
+}
+
+static void softmax_cells(scan_ctx *c, int task) {
+    const int r0 = task * SCAN_CELLS_PER_TASK;
+    const int r1 = r0 + SCAN_CELLS_PER_TASK < c->n_kv ? r0 + SCAN_CELLS_PER_TASK : c->n_kv;
+    memset(c->chunk_sum[task], 0, sizeof c->chunk_sum[task]);
+    softmax_cells_x8(r1 - r0, c->s + (size_t)r0 * 8, c->max, c->chunk_sum[task]);
+}
+
+static void softmax_cells_task(void *arg, int task, int thread) {
+    (void)thread;
+    softmax_cells(arg, task);
+}
+
+static void mix_dims(scan_ctx *c, int task) {
+    const model *m = c->m;
+    const int D = m->head_dim;
+    const uint16_t *V = kv_value(m, c->l, c->kh, task, 0);
+    const int d0 = task * MIX_DIMS_PER_TASK;
+    for (int r = 0; r < c->n_kv; r++) {
+        float a[8];
+        for (int j = 0; j < 8; j++) a[j] = c->s[(size_t)r * 8 + (size_t)j] * c->isum[j];
+        mad_f16_x8(MIX_DIMS_PER_TASK, c->o + d0, D, V + (size_t)r * MIX_DIMS_PER_TASK, a);
+    }
+}
+
+static void mix_dims_task(void *arg, int task, int thread) {
+    (void)thread;
+    mix_dims(arg, task);
+}
+
+static void scan_reduce_max(scan_ctx *c, int n_chunks) {
+    for (int j = 0; j < 8; j++) {
+        float mx = -INFINITY;
+        for (int i = 0; i < n_chunks; i++) if (c->chunk_max[i][j] > mx) mx = c->chunk_max[i][j];
+        c->max[j] = mx;
+    }
+}
+
+static void scan_reduce_sum(scan_ctx *c, int n_chunks) {
+    for (int j = 0; j < 8; j++) {
+        double sum = 0;
+        for (int i = 0; i < n_chunks; i++) sum += c->chunk_sum[i][j];
+        c->isum[j] = (float)(1.0 / sum);
+    }
+}
+
 typedef struct {
     model *m;
     layer *l;
@@ -840,34 +971,59 @@ typedef struct {
     float *out;      // [n][heads][head_dim]
 } attn_ctx;
 
-static void attn_task(void *arg, int task, int thread) {
+static void attn_fill_scan(const attn_ctx *c, int t, int kh, float *s, float (*chunk_max)[8], double (*chunk_sum)[8], scan_ctx *sc) {
+    const model *m = c->m;
+    const int D = m->head_dim, H = m->n_head;
+    const int group = H / m->n_head_kv;
+    *sc = (scan_ctx){
+        .m = m,
+        .l = c->l,
+        .kh = kh,
+        .q = c->q + ((size_t)t * (size_t)H + (size_t)(kh * group)) * (size_t)D,
+        .o = c->out + ((size_t)t * (size_t)H + (size_t)(kh * group)) * (size_t)D,
+        .s = s,
+        .n_kv = c->pos0 + t + 1,
+        .chunk_max = chunk_max,
+        .chunk_sum = chunk_sum,
+    };
+    memset(sc->o, 0, (size_t)group * (size_t)D * 4);
+}
+
+// Enough tokens to keep every thread busy: one task per token and KV head.
+static void attn_token_task(void *arg, int task, int thread) {
     attn_ctx *c = arg;
     model *m = c->m;
-    const int D = m->head_dim, H = m->n_head;
-    const int t = task / H, h = task % H;
+    const int t = task / m->n_head_kv, kh = task % m->n_head_kv;
     const int n_kv = c->pos0 + t + 1;
-    const int kh = h / (H / m->n_head_kv);
-    const uint16_t *K = c->l->kv_k + (size_t)kh * (size_t)D;
-    const uint16_t *Vv = c->l->kv_v + (size_t)kh * (size_t)D;
-    const size_t stride = (size_t)m->n_head_kv * (size_t)D;
-    const float *q = c->q + ((size_t)t * (size_t)H + (size_t)h) * (size_t)D;
-    float *o = c->out + ((size_t)t * (size_t)H + (size_t)h) * (size_t)D;
-    float *s = m->attn_scores[thread];
-    const float kq_scale = 1.0f / sqrtf((float)D);
+    const int n_chunks = (n_kv + SCAN_CELLS_PER_TASK - 1) / SCAN_CELLS_PER_TASK;
+    float (*chunk_max)[8] = xmalloc((size_t)n_chunks * sizeof *chunk_max);
+    double (*chunk_sum)[8] = xmalloc((size_t)n_chunks * sizeof *chunk_sum);
+    scan_ctx sc;
+    attn_fill_scan(c, t, kh, m->attn_scores[thread], chunk_max, chunk_sum, &sc);
+    for (int i = 0; i < n_chunks; i++) scan_cells(&sc, i);
+    scan_reduce_max(&sc, n_chunks);
+    for (int i = 0; i < n_chunks; i++) softmax_cells(&sc, i);
+    scan_reduce_sum(&sc, n_chunks);
+    const int n_mix = m->head_dim / MIX_DIMS_PER_TASK;
+    for (int i = 0; i < n_mix; i++) mix_dims(&sc, i);
+    free(chunk_max);
+    free(chunk_sum);
+}
 
-    float mx = -INFINITY;
-    for (int r = 0; r < n_kv; r++) {
-        s[r] = dot_f16_f32(D, K + (size_t)r * stride, q) * kq_scale;
-        if (s[r] > mx) mx = s[r];
-    }
-    double sum = 0;
-    for (int r = 0; r < n_kv; r++) {
-        s[r] = expf(s[r] - mx);
-        sum += s[r];
-    }
-    const float isum = (float)(1.0 / sum);
-    memset(o, 0, (size_t)D * 4);
-    for (int r = 0; r < n_kv; r++) mad_f16(D, o, Vv + (size_t)r * stride, s[r] * isum);
+// Few tokens: split each scan across the threads.
+static void attn_scan_parallel(attn_ctx *c, int t, int kh) {
+    model *m = c->m;
+    const int n_kv = c->pos0 + t + 1;
+    const int n_chunks = (n_kv + SCAN_CELLS_PER_TASK - 1) / SCAN_CELLS_PER_TASK;
+    float (*chunk_max)[8] = arena_alloc(m, (size_t)n_chunks * sizeof *chunk_max);
+    double (*chunk_sum)[8] = arena_alloc(m, (size_t)n_chunks * sizeof *chunk_sum);
+    scan_ctx sc;
+    attn_fill_scan(c, t, kh, m->attn_scores[0], chunk_max, chunk_sum, &sc);
+    pool_run(m->pool, scan_cells_task, &sc, n_chunks);
+    scan_reduce_max(&sc, n_chunks);
+    pool_run(m->pool, softmax_cells_task, &sc, n_chunks);
+    scan_reduce_sum(&sc, n_chunks);
+    pool_run(m->pool, mix_dims_task, &sc, m->head_dim / MIX_DIMS_PER_TASK);
 }
 
 static void attn_full(model *m, layer *l, const float *x, int n, int pos0, float *out) {
@@ -897,15 +1053,23 @@ static void attn_full(model *m, layer *l, const float *x, int n, int pos0, float
             rms_norm_mul(D, kh, kh, l->k_norm, m->rms_eps);
             rope_apply(m, kh);
         }
-        const size_t cell = (size_t)(pos0 + t) * (size_t)HK * (size_t)D;
-        f32_to_f16(HK * D, l->kv_k + cell, k + (size_t)t * (size_t)HK * (size_t)D);
-        f32_to_f16(HK * D, l->kv_v + cell, v + (size_t)t * (size_t)HK * (size_t)D);
+        for (int kh = 0; kh < HK; kh++) {
+            const size_t head = ((size_t)t * (size_t)HK + (size_t)kh) * (size_t)D;
+            f32_to_f16(D, kv_key(m, l, kh, pos0 + t), k + head);
+            for (int sl = 0; sl < D / MIX_DIMS_PER_TASK; sl++)
+                f32_to_f16(MIX_DIMS_PER_TASK, kv_value(m, l, kh, sl, pos0 + t), v + head + (size_t)sl * MIX_DIMS_PER_TASK);
+        }
     }
 
     float *a = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
     attn_ctx c = {m, l, n, pos0, q, a};
     const double t_scan = now_sec();
-    pool_run(m->pool, attn_task, &c, n * H);
+    if (n * HK >= m->n_threads) {
+        pool_run(m->pool, attn_token_task, &c, n * HK);
+    } else {
+        for (int t = 0; t < n; t++)
+            for (int kh = 0; kh < HK; kh++) attn_scan_parallel(&c, t, kh);
+    }
     m->t.attention_scan += now_sec() - t_scan;
 
     vec_sigmoid(n * H * D, gate, gate);
@@ -947,7 +1111,35 @@ static void moe_up_gate_task(void *arg, int task, int thread) {
     const int r0 = (task % c->n_tasks_per_group) * ROWS_PER_TASK;
     const int r1 = r0 + ROWS_PER_TASK < m->n_ff ? r0 + ROWS_PER_TASK : m->n_ff;
     const expert_ptrs *e = &c->ptrs[g];
-    for (int i = c->group_start[g]; i < c->group_start[g + 1]; i++) {
+    const int i0 = c->group_start[g], i1 = c->group_start[g + 1];
+    if (i1 - i0 >= DOT4_MIN_INPUTS && l->dot4_up && l->dot4_gate) {
+        for (int r = r0; r < r1; r++) {
+            const uint8_t *row_up = e->up + (size_t)r * l->row_up, *row_gate = e->gate + (size_t)r * l->row_gate;
+            int i = i0;
+            for (; i + 4 <= i1; i += 4) {
+                const void *in[4];
+                for (int j = 0; j < 4; j++) in[j] = c->xq + (size_t)c->members[i + j].token * c->qx;
+                float res_up[4], res_gate[4];
+                l->dot4_up(m->n_embd, row_up, in, res_up);
+                l->dot4_gate(m->n_embd, row_gate, in, res_gate);
+                for (int j = 0; j < 4; j++) {
+                    const member me = c->members[i + j];
+                    const size_t at = ((size_t)me.token * N_ROUTED + (size_t)me.slot) * (size_t)m->n_ff + (size_t)r;
+                    c->up[at] = res_up[j];
+                    c->gate[at] = res_gate[j];
+                }
+            }
+            for (; i < i1; i++) {
+                const member me = c->members[i];
+                const uint8_t *q = c->xq + (size_t)me.token * c->qx;
+                const size_t at = ((size_t)me.token * N_ROUTED + (size_t)me.slot) * (size_t)m->n_ff + (size_t)r;
+                c->up[at] = l->dot_up(m->n_embd, row_up, q);
+                c->gate[at] = l->dot_gate(m->n_embd, row_gate, q);
+            }
+        }
+        return;
+    }
+    for (int i = i0; i < i1; i++) {
         const member me = c->members[i];
         const uint8_t *q = c->xq + (size_t)me.token * c->qx;
         const size_t base = ((size_t)me.token * N_ROUTED + (size_t)me.slot) * (size_t)m->n_ff;
@@ -982,7 +1174,30 @@ static void moe_down_task(void *arg, int task, int thread) {
     const int r0 = (task % c->n_tasks_per_group) * ROWS_PER_TASK;
     const int r1 = r0 + ROWS_PER_TASK < m->n_embd ? r0 + ROWS_PER_TASK : m->n_embd;
     const expert_ptrs *e = &c->ptrs[g];
-    for (int i = c->group_start[g]; i < c->group_start[g + 1]; i++) {
+    const int i0 = c->group_start[g], i1 = c->group_start[g + 1];
+    if (i1 - i0 >= DOT4_MIN_INPUTS && l->dot4_down) {
+        for (int r = r0; r < r1; r++) {
+            const uint8_t *row = e->down + (size_t)r * l->row_down;
+            int i = i0;
+            for (; i + 4 <= i1; i += 4) {
+                const void *in[4];
+                size_t idx[4];
+                for (int j = 0; j < 4; j++) {
+                    idx[j] = (size_t)c->members[i + j].token * N_ROUTED + (size_t)c->members[i + j].slot;
+                    in[j] = c->hq + idx[j] * c->qh;
+                }
+                float res[4];
+                l->dot4_down(m->n_ff, row, in, res);
+                for (int j = 0; j < 4; j++) c->down[idx[j] * (size_t)m->n_embd + (size_t)r] = res[j];
+            }
+            for (; i < i1; i++) {
+                const size_t idx1 = (size_t)c->members[i].token * N_ROUTED + (size_t)c->members[i].slot;
+                c->down[idx1 * (size_t)m->n_embd + (size_t)r] = l->dot_down(m->n_ff, row, c->hq + idx1 * c->qh);
+            }
+        }
+        return;
+    }
+    for (int i = i0; i < i1; i++) {
         const member me = c->members[i];
         const size_t idx = (size_t)me.token * N_ROUTED + (size_t)me.slot;
         const uint8_t *q = c->hq + idx * c->qh;

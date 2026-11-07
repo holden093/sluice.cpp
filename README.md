@@ -20,6 +20,8 @@ Each token uses 8 of 256 experts per layer. Non-expert tensors stay in RAM, exce
 
 Eviction is LRU, with one change: an expert first loaded during a multi-token batch is the next to be evicted, so a long prompt cannot flush the hot set.
 
+Prompt batches decode each weight row once for four tokens at a time. The KV cache is stored by head, and by slice for values, so a scan reads contiguous memory, and all query heads of a KV head scan it together.
+
 Memory is locked as it is touched, so the desktop cannot push it to swap.
 
 | Part | Size |

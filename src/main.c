@@ -189,6 +189,7 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
     const double samp_p = s1->sampling - s0->sampling, samp_g = s2->sampling - s1->sampling;
     print_stage_line("sampling", samp_p, samp_g, t_prompt, t_gen, n_gen);
     print_stage_line("other", t_prompt - sum_p - samp_p, t_gen - sum_g - samp_g, t_prompt, t_gen, n_gen);
+    print_stage_line("(gdn update)", b->deltanet_update - a->deltanet_update, c->deltanet_update - b->deltanet_update, t_prompt, t_gen, n_gen);
     print_stage_line("(attn scan)", b->attention_scan - a->attention_scan, c->attention_scan - b->attention_scan, t_prompt, t_gen, n_gen);
     print_stage_line("(pool wake)", b->pool_wake - a->pool_wake, c->pool_wake - b->pool_wake, t_prompt, t_gen, n_gen);
     print_stage_line("(pool wait)", b->pool_wait - a->pool_wait, c->pool_wait - b->pool_wait, t_prompt, t_gen, n_gen);

@@ -187,3 +187,40 @@ Traces came from `--dump-experts` on code, prose and agent, 300-token limit, the
 **No policy qualifies, so LRU stays.** At 4.5 GiB the best gain is hybrid on prose, +0.5 points, against the required 3. Hybrid's larger gain, +3.3 on code, is at 2.7 GiB, which is not the gate. Agent at 8.2 GiB gets +2.7 with LFU, but with 39 generated tokens and a loss of 1.4 at 4.5 GiB.
 
 Hot sets differ by task. Across code and prose, 3,562 of 8,275 distinct experts used in generation are common (Jaccard 0.430). The hottest experts overlap very little: Jaccard 0.003 for the top 10%, 0.034 for the top 25%, 0.154 for the top 50%. In the code trace, 500 experts cover 45.6% of uses, 2,000 cover 78.3% and 4,500 cover 96.0%, and 1,051 of 6,725 are used once. This explains the limited preload gain in Phase 4a.
+
+## Phase 5: Prompt kernels
+
+**Machine state: from about 01:30 on 2026-11-07 the CPU was power-limited.** The battery reads 0% (critical, 6.3 V, charging at 1.7 W), and cores ran near 2.2 GHz under load. Phase 2's generation run reached 17 tok/s, and the same binary now reaches about 9. Alternated comparisons below are valid against each other, but absolute numbers are low and must be re-measured.
+
+Changes:
+- `IQ3_S` uses a hardware gather rather than scalar grid lookups. Integer results are identical.
+- Four-input kernels for `IQ3_S`, `IQ4_XS` and `Q8_0` decode a weight row once. Used only with 4 or more inputs, so single-token generation keeps the single dots. `Q6_K` has none: it appears only in 3 of 40 layers' down projections.
+- KV scan: all 8 query heads of a KV head scan together, split by cells and value slices across threads when there are few tokens. The KV is stored as `[head][cell]` for keys and `[head][slice][cell]` for values, so reads are contiguous.
+
+Rejected: swapping row and token loops alone gave 32.85 (32.01-33.69) against 33.94 (31.32-36.56) tok/s, no gain, so reverted. Cache misses on weights were not the bottleneck. The polynomial `exp` in the attention softmax gave a minimum layer cosine of 0.978297 against a required 0.981164 and failed the reference test. With libm `expf`, all four metrics equal the previous run exactly, which also confirms the other changes are exact.
+
+`tests/test_kernels.c`: every new kernel equals the single-input one exactly on random and edge-case data.
+
+| Kernel | Single, ns per result | Four inputs, ns per result | Speedup |
+|---|---|---|---|
+| `Q8_0`, 2048 | 82 | 58 | 1.40x |
+| `IQ3_S`, 2048 | 155 | 68 | 2.28x |
+| `IQ4_XS`, 512 | 22 | 13 | 1.60x |
+
+Against the Phase 4 binary, 3 alternated rounds, power-limited, load 9:
+
+| Measure | Phase 4 | Phase 5 | Change |
+|---|---|---|---|
+| Long prompt tok/s, 1,314 tokens, warm | 19.37 (19.28-21.69) | 29.71 (29.61-30.62) | +53% |
+| Experts in that prompt, s | 36.04 | 17.07 | -53% |
+| DeltaNet in that prompt, s | 19.78 | 17.36 | -12% |
+| Generation tok/s, 4K context, warm | 8.46 (8.01-8.57) | 9.24 (8.27-9.43) | +9% |
+| Gen tok/s, 8K cells | 5.78 (5.71-6.49) | 6.45 (6.33-7.01) | +12% |
+| Gen tok/s, 32K cells | 3.06 (2.95-3.12) | 4.28 (4.24-4.28) | +40% |
+| Gen tok/s, 128K cells | 1.05 (1.03-1.05) | 1.83 (1.82-1.85) | +74% |
+
+**The 40 tok/s target is not confirmed.** The measured 29.71 tok/s was power-limited. The same long prompt reached 36.88 tok/s on the Phase 4 binary before the limit, so the target looks reachable, but that is a projection and needs a healthy run.
+
+Pool overhead: no change made. Waking workers costs about 0.3-0.5 ms per token. Pool wait comes from imbalance between P and E cores and from other load, which a cheaper dispatch would not fix.
+
+Reference test: PASS (routing 0.8508 against 0.8340, layer cosine 0.981601 against 0.986164, logit cosine 0.994497 against 0.995361, top token 1.0).

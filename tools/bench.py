@@ -22,6 +22,13 @@ BENCH = "tests/data/bench"
 OUT = "build/bench"
 
 
+def battery():
+    try:
+        return int(open("/sys/class/power_supply/BAT0/capacity").read())
+    except OSError:
+        return -1
+
+
 def package_temp():
     base = "/sys/class/thermal"
     for z in sorted(os.listdir(base)):
@@ -88,7 +95,7 @@ PATTERNS = {
     "accepted": rf"^draft\s+\d+ drafted, {NUM} accepted",
 }
 STAGES = ["embed", "routing", "experts", "shared", "deltanet", "attention", "lm_head", "io", "sampling", "other",
-          "(attn scan)", "(pool wake)", "(pool wait)"]
+          "(gdn update)", "(attn scan)", "(pool wake)", "(pool wait)"]
 
 
 def parse(text):
@@ -126,12 +133,12 @@ def run_matrix(name, settings, reps, keys):
             for label, cmd, env in settings:
                 load, temp = os.getloadavg()[0], package_temp()
                 r, _, wall = run_one(cmd, env)
-                r.update(label=label, rep=rep, load=load, temp=temp, wall=wall)
+                r.update(label=label, rep=rep, load=load, temp=temp, wall=wall, battery=battery())
                 results[label].append(r)
                 log.write(json.dumps(r) + "\n")
                 log.flush()
                 brief = " ".join(f"{k}={r[k]:g}" for k in keys if k in r)
-                print(f"[{rep}] {label}: load {load:.1f} temp {temp:.0f}C wall {wall:.0f}s {brief}", file=sys.stderr, flush=True)
+                print(f"[{rep}] {label}: batt {r['battery']} load {load:.1f} temp {temp:.0f}C wall {wall:.0f}s {brief}", file=sys.stderr, flush=True)
     summarize(results, keys)
     return results
 
@@ -220,6 +227,30 @@ def exp_preload_full(reps):
             settings.append((f"{p} {cache} preload", ["bash", "-c", f'cp {counts} {OUT}/preload_run.counts; exec "$@"', "_"]
                              + engine_cmd(p, 300, cache, 8192, 512, ["--expert-counts", f"{OUT}/preload_run.counts", "--preload-mib", cache]), None))
     run_matrix("preload_full", settings, reps, ["first_token", "gen_tps", "gen_io", "gen_gib", "gen_hit", "prompt_io", "preload_s", "preload_gib", "rss"])
+
+
+def exp_long(reps):
+    # Prompt throughput, long prompt, warm, against an older binary at build-base/b/engine.
+    cmd = engine_cmd("long", 1, 16000, 4096, 512, ["--warm-tokens", 1314], True)
+    run_matrix("long", [("base", ["build-base/b/engine"] + cmd[1:], None), ("current", cmd, None)], reps,
+               ["prompt_tps", "p:experts", "p:deltanet", "p:attention", "p:shared", "p:routing", "p:(pool wait)"])
+
+
+def exp_ctx_compare(reps):
+    settings = []
+    for ctx in (8192, 32768, 131072):
+        cmd = engine_cmd("code", 40, 8192, ctx + 512, 512, ["--warm-tokens", 200, "--bench-fill-context", ctx], True)
+        settings.append((f"base {ctx}", ["build-base/b/engine"] + cmd[1:], None))
+        settings.append((f"current {ctx}", cmd, None))
+    run_matrix("ctx_compare", settings, reps, ["gen_tps", "gms:attention", "gms:(attn scan)", "gms:(pool wait)"])
+
+
+def exp_prompt_io(reps):
+    settings = []
+    for cache in (2048, 4096, 8192):
+        for ub in (512, 1024, 2048):
+            settings.append((f"cache {cache} b={ub}", engine_cmd("long", 1, cache, 4096, ub, [], True), None))
+    run_matrix("prompt_io", settings, reps, ["prompt_s", "prompt_io", "prompt_gib", "prompt_hit", "prompt_tps", "rss"])
 
 
 def exp_compare(reps):

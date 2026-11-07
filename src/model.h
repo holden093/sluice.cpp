@@ -16,7 +16,7 @@ typedef struct {
 // Cumulative seconds on the main thread, except the pool's busy total, which
 // sums all threads. io and the pool fields overlap the stages they run inside.
 typedef struct {
-    double embed, routing, experts, shared, deltanet, attention, attention_scan, lm_head;
+    double embed, routing, experts, shared, deltanet, deltanet_update, attention, attention_scan, lm_head;
     double io;
     double pool_wake, pool_wait, pool_wall, pool_busy;
     uint64_t pool_runs;

@@ -34,6 +34,11 @@ target_compile_options(test_sampler PRIVATE -UNDEBUG)
 target_link_libraries(test_sampler PRIVATE enginecore)
 add_test(NAME sampler COMMAND test_sampler)
 
+add_executable(test_kernels tests/test_kernels.c)
+target_compile_options(test_kernels PRIVATE -UNDEBUG)
+target_link_libraries(test_kernels PRIVATE enginecore)
+add_test(NAME kernels COMMAND test_kernels)
+
 # Pass -DENGINE_TEST_MODEL=path.gguf after running tools/build_reference.sh.
 if(ENGINE_TEST_MODEL)
     add_test(NAME reference
