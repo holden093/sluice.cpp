@@ -11,6 +11,9 @@ Usage: python3 -I tools/igpu_bench.py <experiment> [rounds]
   paired                  engine alone and with a paced GPU loop, 32K, for more rounds
   prefill                 engine on the long prompt, alone and with a batched GPU loop
   prefill_paced           engine on the long prompt, alone and with a paced batched GPU loop
+  gpu_only                engine alone against the whole token on the GPU, per context
+  gpu_only_cool           gpu_only at 8K and 32K, each run after a cool-down
+  gpu_only_sustained [m]  the GPU-only token loop at 32K, with temperature and clock
   sustained [minutes]     engine and paced GPU loop together, for the sustained check
   sustained_full [min]    the same with the GPU loop never idle
 
@@ -143,11 +146,21 @@ def table(rows, key, fields):
         print(f"| {label} | {statistics.median(r['load'] for r in sel):.1f} | {statistics.median(r['temp'] for r in sel):.0f} | {statistics.median(r['gpu_mhz'] for r in sel):.0f} | " + " | ".join(cells) + " |")
 
 
-def alternate(name, settings, rounds, fields, key="Setting"):
+def cool_down(limit=70.0, longest=180):
+    """Waits until the package is below limit C, at most `longest` seconds. Returns the wait."""
+    t0 = time.time()
+    while bench.package_temp() >= limit and time.time() - t0 < longest:
+        time.sleep(5)
+    return time.time() - t0
+
+
+def alternate(name, settings, rounds, fields, key="Setting", cool=False):
     rows = []
     for rep in range(rounds):
         for label, fn in settings:
+            waited = cool_down() if cool else 0.0
             s = state()
+            s["cool_wait_s"] = waited
             r = fn()
             r.update(s, label=label, rep=rep)
             rows.append(r)
@@ -312,8 +325,72 @@ def sustained(minutes, gap, name):
         json.dump([[t - t0, v] for t, v in loop.ticks], f)
 
 
+GPU_TOOL = "build/igpu_gpu"
+MISS_EVERY = 5  # 8 misses per token
+
+
+def gpu_only_cmd(mode, cells, seconds, report=0):
+    cmd = [GPU_TOOL, "--model", bench.MODEL, "--bench", mode, "--cells", str(cells), "--seconds", str(seconds), "--miss-every", str(MISS_EVERY)]
+    return cmd + (["--report-sec", str(report)] if report else [])
+
+
+def gpu_only_run(mode, cells, seconds=20):
+    def go():
+        sampler = Sampler()
+        try:
+            out = subprocess.run(gpu_only_cmd(mode, cells, seconds), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        finally:
+            sampled = sampler.stop()
+        if out.returncode:
+            raise SystemExit(f"failed: {mode} {cells}\n{out.stdout[-2000:]}")
+        r = parse_kv([line for line in out.stdout.splitlines() if line.startswith("RESULT")][-1])
+        return {"ms": r["median_ms_per_token"], "tok_s": r["tok_s"], "min": r["min"], "max": r["max"], "misses": r["misses_per_token"], **sampled}
+    return go
+
+
+def engine_gen_run(cells):
+    def go():
+        sampler = Sampler()
+        try:
+            r, _, wall = bench.run_one(bench.engine_cmd("code", 60, 8192, cells + 512, 512, ["--warm-tokens", 200, "--bench-fill-context", cells], True))
+        finally:
+            sampled = sampler.stop()
+        return {"tok_s": r["gen_tps"], "ms": 1000 / r["gen_tps"], "gen_hit": r.get("gen_hit"), "io_ms": r.get("gms:io"), "sampling_ms": r.get("gms:sampling"),
+                "scan_ms": r.get("gms:(attn scan)"), "wall": wall, **sampled}
+    return go
+
+
+def exp_gpu_only(rounds):
+    # Engine on the CPU against the whole token on the GPU, with the CPU idle. Same cache size.
+    settings = []
+    for c in CONTEXTS:
+        settings += [(f"engine {c}", engine_gen_run(c)), (f"gpu none {c}", gpu_only_run("none", c)),
+                     (f"gpu handoff {c}", gpu_only_run("handoff", c)), (f"gpu miss {c}", gpu_only_run("miss", c))]
+    alternate("gpu_only", settings, rounds, ["tok_s", "ms", "gen_hit", "io_ms", "sampling_ms", "misses", "run_gpu_mhz", "run_temp_max"])
+
+
+def exp_gpu_only_cool(rounds):
+    # As gpu_only at 8K and 32K, each run starting below 70 C where possible.
+    settings = []
+    for c in (8192, 32768):
+        settings += [(f"engine {c}", engine_gen_run(c)), (f"gpu handoff {c}", gpu_only_run("handoff", c)), (f"gpu miss {c}", gpu_only_run("miss", c))]
+    alternate("gpu_only_cool", settings, rounds, ["tok_s", "ms", "gen_hit", "io_ms", "misses", "run_temp_max", "temp", "load", "cool_wait_s"], cool=True)
+
+
+def exp_gpu_only_sustained(minutes):
+    s = state()
+    sampler = Sampler()
+    out = subprocess.run(gpu_only_cmd("handoff", 32768, minutes * 60, report=30), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    sampled = sampler.stop()
+    with open(f"{OUT}/gpu_only_sustained.out", "w") as f:
+        f.write(out.stdout)
+    ticks = [parse_kv(line) for line in out.stdout.splitlines() if line.startswith("TICK")]
+    log("gpu_only_sustained", {"rc": out.returncode, "ticks": [[t["elapsed"], t["median_ms"]] for t in ticks], **s, **sampled, "label": "sustained",
+                               "temp_series": sampler.temp, "freq_series": sampler.freq})
+
+
 if __name__ == "__main__":
     fn = globals().get("exp_" + sys.argv[1]) if len(sys.argv) > 1 else None
     if not fn:
         raise SystemExit(__doc__)
-    fn(int(sys.argv[2]) if len(sys.argv) > 2 else (15 if sys.argv[1].startswith("sustained") else 3))
+    fn(int(sys.argv[2]) if len(sys.argv) > 2 else (15 if "sustained" in sys.argv[1] else 3))
