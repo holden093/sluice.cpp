@@ -12,14 +12,15 @@ Work follows `docs/plan.md`. Results go in `docs/results.md`.
 - `src/tokenizer.c`: GPT-2 BPE with the qwen35 pre-tokenizer.
 - `src/pool.c`: thread pool with dynamic task claiming. Threads are pinned, `cpu0-3` are P-cores.
 - `src/expert_cache.c`: O_DIRECT expert cache. One cache has one slot size.
-- `src/model.c`: forward pass, resident tensors, and the MTP head, which is `layers[n_layer]` and is loaded only when drafting.
+- `src/model.c`: forward pass, resident tensors, and the MTP head, which is `layers[n_layer]` and is loaded only when drafting. Its internal types are in `src/model_impl.h`, shared only with `src/gpu.c`.
+- `src/gpu.c` and `src/shaders/`: the `--gpu` backend, the whole forward pass in Vulkan compute, with each shader naming the CPU code it follows. Shaders are compiled by `src/shaders/build.sh` in a podman container and committed as `.spv`; `cmake/embed_spv.cmake` embeds them. Rerun the script after changing a shader. The two paths share all state, and decodes with rollback points fall back to the CPU.
 - `src/governor.c`: memory governor logic, driven by readings so tests can script it. `src/main.c` feeds it between layers.
 - `src/prompt_cache.c`: prefix reuse through recurrent-state checkpoints, and the cache file. Saving rewrites only what changed.
 - `src/sampler.c`: greedy and top-k/top-p sampling.
 - `src/main.c`: CLI and `--stats` reporting.
 - `tools/bench.py`: benchmark experiments under the plan's measurement rules. Raw output goes to `build/bench/`.
 - `tools/sim_cache.py`: replays expert traces through eviction policies. `tools/memhog.py` and `tools/bench_sustained.py`: stress and sustained runs.
-- `tools/igpu_attn.c`, `tools/igpu_gpu.c` and `tools/igpu/`: standalone iGPU trials (Phase 9, and a whole token on the GPU), with shaders built in a container by `tools/igpu/build_shaders.sh` and committed as `.spv`. `tools/igpu_bench.py` runs their measurements. The engine does not link Vulkan.
+- `tools/igpu_attn.c`, `tools/igpu_gpu.c` and `tools/igpu/`: standalone iGPU trials (Phase 9, and a whole token on the GPU) that came before `src/gpu.c`, with their own shaders built by `tools/igpu/build_shaders.sh`. `tools/igpu_bench.py` runs their measurements.
 - `tools/ref_dump.cpp` and `tools/ref_mtp.cpp`: run llama.cpp and dump results in the same format as `engine --dump-*` and `--dump-mtp`.
 - `reference/`: llama.cpp checkout for tests and for reading the math. It is never linked into the engine.
 
@@ -29,11 +30,12 @@ Run `ctest` in the build directory. With `-DENGINE_TEST_MODEL=<gguf>`, it also r
 
 Do not expect bit-exact results or tighten the thresholds in `tests/compare_logits.py` without new evidence. Float noise near 1e-7 flips 8-bit quantization rounding, and that grows through the layers. llama.cpp disagrees with itself by the same amount between its tiled and non-tiled kernels. The test measures that noise floor on every run.
 
-Any kernel rewrite must pass the reference test. To debug a divergence, use `tools/layer_diff.py` to find the first layer that differs, then compare that layer's tensors by the names in llama.cpp's `cb()` calls.
+Any kernel rewrite must pass the reference test, and a GPU kernel change must also pass `test_gpu` (ctest `gpu_kernels`), which compares every GPU matrix kernel and input quantization with the CPU's on real weights. Quantized inputs must equal the CPU's exactly: Vulkan's division is not correctly rounded, so quantization scales use `div_exact`. To debug a divergence, use `tools/layer_diff.py` to find the first layer that differs, then compare that layer's tensors by the names in llama.cpp's `cb()` calls.
 
 ## Constraints
 
 - The build uses `-march=native`. AVX-VNNI-INT8, F16C and FMA are required.
-- `vec_sigmoid` and the attention softmax use libm `expf` on purpose. The polynomial failed the reference test in both.
+- `vec_sigmoid` and the attention softmax use libm `expf` on purpose. The polynomial failed the reference test in both. On the GPU, `exp_acc` stands in for `expf` and `exp_poly` for the polynomial.
+- The engine links the Vulkan loader. `--gpu` needs an integrated GPU with Vulkan 1.3, 16-wide subgroups and `VK_EXT_external_memory_host`.
 - Keep the KV cache in RAM. Do not stream it: that would turn reads into constant SSD writes.
 - Model files are large and live outside version control.

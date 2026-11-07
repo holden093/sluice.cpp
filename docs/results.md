@@ -492,7 +492,7 @@ Engine short-prompt speed includes reading experts from NVMe, and llama.cpp's ha
 - Phase 6: 3.5 GB/s not reached, about 3.0-3.1 GB/s, and no prompt time gain.
 - Phase 7: no recommended default context, since nothing reached the floor while power-limited. Stress pressure was not zero. Sustained run incomplete.
 - Phase 8: go/no-go failed. Prose acceptance at length 3 is 8.6 points above the reference, outside the 5-point check. A real smaller head pool and the long-context rerun were not run.
-- Phase 9: go/no-go failed. The GPU scan is 5.4x faster alone, but the estimated generation gain under concurrent load is +28% with a -17% to +121% spread, prefill gets slower with the GPU busy, and sustained speed did not hold. Not integrated.
+- Phase 9: go/no-go failed. The GPU scan is 5.4x faster alone, but the estimated generation gain under concurrent load is +28% with a -17% to +121% spread, prefill gets slower with the GPU busy, and sustained speed did not hold. Not integrated. The whole forward pass on the GPU, `--gpu`, later passed: see "GPU backend".
 
 ## User decisions after the final comparison
 
@@ -584,3 +584,64 @@ Against the best engine run of the session at 32K (7.90 tok/s, in Phase 9's pair
 - The engine numbers are low because of other desktop load. The GPU depended less on it.
 
 Integrating this would mean a second backend: every layer's small steps, prefill hand-over, cache misses inside the engine, and the reference test. That is outside the plan and needs the user's decision.
+
+## GPU backend (`--gpu`)
+
+On 2026-11-07 the user asked to port prefill and generation to the GPU directly, without first measuring prefill in the standalone tool. `--gpu` runs the whole forward pass on the integrated GPU. The CPU path is unchanged and still the default.
+
+**Result: faster than the CPU everywhere measured.** +76% generation at 32K cells, +217% at 128K, and +154% on the 1,314-token prompt. The reference test passes with `--gpu`, closer to llama.cpp than the CPU path.
+
+### Design
+
+- `src/gpu.c` and `src/shaders/` (compiled by `src/shaders/build.sh` in the same Alpine container, committed as `.spv`, and embedded by `cmake/embed_spv.cmake`). `src/model_impl.h` now holds the model's internal types, shared by `model.c` and `gpu.c`.
+- No copies. Resident tensors and recurrent state now live in one page-aligned locked region. That region, each attention layer's KV, and the expert cache memory are imported with `VK_EXT_external_memory_host`. The cache is imported in 64 MiB pieces as slots come into use. The CPU and GPU paths share all state, so either can run any decode.
+- Experts still stream from NVMe on the CPU. Each layer is two submissions. After routing, the GPU signals a timeline semaphore. The CPU polls it, pins and loads that layer's experts with `ec_acquire`, writes their addresses, member lists and an indirect dispatch size, then signals the GPU to continue. The previous layer's experts are released at the next handoff, when the GPU has finished with them. The memory governor runs at each handoff.
+- Inputs are quantized as the CPU quantizes them (Q8_0, Q8_K), so dot products use the same integer math (`dotPacked4x8EXT`). Float sums are added in a different order. Exp follows the CPU where it matters: the AVX2 polynomial for silu and routing, and a close match to libm `expf` for the attention softmax, sigmoid and the DeltaNet decay.
+- Falls back to the CPU for decodes that keep rollback points (MTP draft verification) and for `--dump-attn`.
+
+### Checks
+
+- `tests/test_gpu.c` (ctest `gpu_kernels`) runs every matrix kernel on real weights, for 1 and 13 inputs, against the CPU's `quant_input` and dot products. It covers Q8_0, F32, Q6_K, and IQ3_S, IQ4_XS and Q6_K experts read from cache slots. **It found a real bug.** The GPU's quantization scales were sometimes one ulp off, because Vulkan's division and even its float64 division are not correctly rounded. That flipped about 0.1% of int8 inputs. A build with this bug passed the reference test once, by luck, and failed after an unrelated change (layer cosine 0.9717). The fix divides the mantissas as integers and rounds to nearest even by hand (`div_exact` in `src/shaders/common.glsl`). Now every quantized byte and scale equals the CPU's, and every dot product is within 7.9e-7 relative.
+- Reference test with `--gpu` (ctest `reference_gpu`): **PASS.** Routing 0.8412 against 0.8340, min layer cosine 0.987678 against 0.986164, min logit cosine 0.996881 against 0.995361, top token 1.0 over 17 steps. MTP part: PASS. The CPU path's figures were 0.981601 and 0.994497.
+- Prompt cache with `--gpu`: the second run reused 1,252 of 1,253 tokens (first token 1.82 s against 27.64 s), and both outputs equal a plain `--gpu` run byte for byte. `--draft-max 2` with `--gpu`: 92.6% acceptance.
+- Memory governor with `--gpu` and `tools/memhog.py 2.0 60`: exit 0, 36 shrinks to the 1.25 GiB minimum, no OOM, no GPU errors in the kernel log. With 15 shrinks under the hog, 700 generated tokens were identical to a run without it, so experts reloaded into released slots reach the GPU correctly.
+- `ctest`: 12 of 12 passed.
+
+### Tuning, `ENGINE_GPU_PROFILE=1` and `GPU_CHECK_TIME=1`
+
+Generation at 32K went 8.08 → 10.79 → 11.88 → 12.28 → 13.0 → 13.6 → 14.2 tok/s in single runs, from these changes:
+- a single-token kernel variant (an 8-row tile was mostly empty work);
+- 16 lanes per weight row with a subgroup clustered add, instead of a shared-memory tree;
+- packed int8 dots;
+- word loads for Q8_0, and the IQ3_S grid in shared memory;
+- subgroups pinned to 16. With 16 lanes and 16-wide subgroups, Q8_0 2048×8192 runs at 89 GB/s and 4096×2048 at 133 GB/s alone. 32-wide subgroups were 8-25% slower;
+- polling the handoff semaphore instead of blocking (+5%);
+- the attention mix and score kernels with weights and queries in shared memory (15 → 11.4 ms per token at 32K).
+
+Kernel timings in a short run are only valid once the GPU clock has risen. The first `GPU_CHECK_TIME` numbers varied 2x until it timed only the last of 6 submissions.
+
+### Measured against the CPU
+
+`python3 -I tools/bench.py gpu 3`: 3 alternated rounds, median (range). 8 GiB cache, `--mem-target-gib 16` for generation, load 5.6-8.7, package 65-91 C, charger connected.
+
+| Setting | CPU | `--gpu` | Change |
+|---|---|---|---|
+| Generation, 8,192 cells, 60 tokens | 10.90 (5.77-11.37) tok/s | 14.55 (12.23-15.63) | +33% |
+| Generation, 32,768 cells | 6.81 (4.94-7.68) | 12.00 (11.60-12.86) | +76% |
+| Generation, 131,072 cells | 2.94 (2.54-3.39) | 9.31 (7.68-9.67) | +217% |
+| Long prompt, 1,314 tokens, warm | 41.96 (41.88-51.40) tok/s | 106.74 (105.73-108.06) | +154% |
+| Long prompt, first token | 64.00 s | 27.99 s | -56% |
+| code, 300 tokens, cold: prompt / generation | 14.92 / 11.50 | 16.17 / 12.49 | +8% / +9% |
+| prose | 12.52 / 10.06 | 13.75 / 15.65 | +10% / +56% |
+| natural | 14.93 / 12.75 | 18.79 / 14.58 | +26% / +14% |
+| Peak RSS, short prompts | 10.11-10.25 GiB | 10.70-10.89 GiB | +0.6 GiB |
+
+The short prompts gain least. They are cold, and their 95-97% hit rate leaves NVMe reads that take the same time on either path. The extra 0.42 GiB is GPU activations and attention scratch, sized for `-b 512`. Attention scratch grows with context, up to 256 MiB.
+
+**Sustained:** `python3 -I tools/bench_sustained.py 0.34 build/bench/sustained_gpu.log --mem-target-gib 16 --gpu`, 1,000-token runs on the code prompt at context 2,048, 21.6 minutes. All 19 runs succeeded: 13.0-17.5 tok/s, with the first five at 13.0-15.6 and the last five at 14.1-17.5, hit rate 98.2%, RSS 14.90 GiB, package 67-91 C. There was no decline. This was not alternated with a CPU run. The 2-hour run of Phase 7 was not repeated, per the user's decision against a full re-measurement.
+
+### Left open
+
+- `--gpu` is not the default. The numbers favour it, but making it the default changes the plan's "CPU first" decision, so the user decides.
+- Elementwise steps follow the CPU's order but not bit for bit. Only the reference test bounds them.
+- Prefill misses are read on the CPU while the GPU waits, as on the CPU path. Overlapping them is not done.
