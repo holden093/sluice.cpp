@@ -53,6 +53,13 @@ if(VULKAN_LOADER AND VULKAN_INCLUDE)
     target_link_libraries(igpu_attn PRIVATE enginecore ${VULKAN_LOADER})
     add_test(NAME igpu_attn COMMAND igpu_attn --synthetic --spv ${CMAKE_SOURCE_DIR}/tools/igpu)
     set_tests_properties(igpu_attn PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(igpu_gpu tools/igpu_gpu.c)
+    target_include_directories(igpu_gpu PRIVATE ${VULKAN_INCLUDE})
+    target_link_libraries(igpu_gpu PRIVATE enginecore ${VULKAN_LOADER})
+    if(ENGINE_TEST_MODEL)
+        add_test(NAME igpu_gpu COMMAND igpu_gpu --model ${ENGINE_TEST_MODEL} --verify-kernels --verify-gdn --spv ${CMAKE_SOURCE_DIR}/tools/igpu)
+        set_tests_properties(igpu_gpu PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 endif()
 
 # Pass -DENGINE_TEST_MODEL=path.gguf after running tools/build_reference.sh.

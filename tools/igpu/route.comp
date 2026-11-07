@@ -1,0 +1,67 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Routing of one token, as ffn() in src/model.c: softmax over 256 logits, the top 8 in
+// descending order with lower ids first among ties, then weights normalized over the 8.
+// Writes ids to out (uint [8]) and weights to out + 32 bytes (float [8]).
+#include "bda.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform P { uint64_t logits, out_; uint n; } p;
+
+shared float prob[256];
+shared float best_v[256];
+shared uint best_i[256];
+shared float red[256];
+
+void main() {
+    const uint t = gl_LocalInvocationIndex;
+    Floats L = Floats(p.logits);
+    const float v = t < p.n ? L.f[t] : uintBitsToFloat(0xff800000u);
+    red[t] = v;
+    barrier();
+    for (uint k = 128; k > 0; k >>= 1) {
+        if (t < k) red[t] = max(red[t], red[t + k]);
+        barrier();
+    }
+    const float mx = red[0];
+    barrier();
+    const float e = t < p.n ? exp(v - mx) : 0.0;
+    red[t] = e;
+    barrier();
+    for (uint k = 128; k > 0; k >>= 1) {
+        if (t < k) red[t] += red[t + k];
+        barrier();
+    }
+    prob[t] = t < p.n ? e / red[0] : -1.0;
+    barrier();
+
+    Uints O = Uints(p.out_);
+    Floats W = Floats(p.out_ + 32);
+    float sum = 0.0;
+    for (uint r = 0; r < 8; r++) {
+        best_v[t] = prob[t];
+        best_i[t] = t;
+        barrier();
+        for (uint k = 128; k > 0; k >>= 1) {
+            if (t < k) {
+                const float a = best_v[t], b = best_v[t + k];
+                if (b > a || (b == a && best_i[t + k] < best_i[t])) {
+                    best_v[t] = b;
+                    best_i[t] = best_i[t + k];
+                }
+            }
+            barrier();
+        }
+        const uint id = best_i[0];
+        const float pv = best_v[0];
+        sum += pv;
+        if (t == 0) {
+            O.u[r] = id;
+            W.f[r] = pv;
+        }
+        barrier();
+        if (t == id) prob[t] = -1.0;
+        barrier();
+    }
+    if (t < 8) W.f[t] = W.f[t] / max(sum, 6.103515625e-5);
+}

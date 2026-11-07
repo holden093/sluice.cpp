@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// out[i] = resid[i] + sum over 8 of w[s] * down[s][i] + sigmoid(shared_gate) * shared_down[i].
+// route holds the weights at byte 32, as route.comp writes them. resid may be 0 for none.
+#include "bda.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform P { uint64_t down, route, shared_down, shared_gate, resid, out_; uint n; } p;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    Floats D = Floats(p.down);
+    Floats W = Floats(p.route + 32);
+    float r = 0.0;
+    for (uint s = 0; s < 8; s++) r += W.f[s] * D.f[s * p.n + i];
+    const float g = 1.0 / (1.0 + exp(-Floats(p.shared_gate).f[0]));
+    r += g * Floats(p.shared_down).f[i];
+    if (p.resid != 0) r += Floats(p.resid).f[i];
+    Floats(p.out_).f[i] = r;
+}
