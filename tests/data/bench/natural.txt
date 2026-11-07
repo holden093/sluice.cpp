@@ -1,0 +1,7 @@
+<|im_start|>user
+Explain in plain language how a bicycle stays upright while moving, then describe how a beginner should practise riding one safely.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

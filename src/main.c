@@ -14,9 +14,9 @@
 #define PROMPT_CACHE_INTERVAL 128
 
 typedef struct {
-    const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path;
+    const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path;
     int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context;
-    size_t cache_mib;
+    size_t cache_mib, preload_mib;
     float temp, top_p;
     uint64_t seed;
 } args;
@@ -37,6 +37,10 @@ static void usage(void) {
         "  --ignore-eos        keep generating past end of turn, for benchmarks\n"
         "  --stats             print memory and per-stage timing to stderr\n"
         "  --prompt-cache FILE reuse the common prefix with the previous run, saved in FILE\n"
+        "  --expert-counts FILE\n"
+        "                      remember expert use between runs (default FILE.counts\n"
+        "                      beside --prompt-cache)\n"
+        "  --preload-mib N     before the first decode, load this much of the most used experts\n"
         "  --warm-tokens N     before timing, decode N tokens (the prompt, then greedy\n"
         "                      output) and reset the state, keeping the expert cache warm\n"
         "  --bench-fill-context N\n"
@@ -73,6 +77,8 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--ignore-eos")) a.ignore_eos = 1;
         else if (!strcmp(s, "--stats")) a.stats = 1;
         else if (!strcmp(s, "--prompt-cache")) a.prompt_cache_path = VAL();
+        else if (!strcmp(s, "--expert-counts")) a.counts_path = VAL();
+        else if (!strcmp(s, "--preload-mib")) a.preload_mib = (size_t)atoll(VAL());
         else if (!strcmp(s, "--warm-tokens")) a.warm_tokens = atoi(VAL());
         else if (!strcmp(s, "--bench-fill-context")) a.fill_context = atoi(VAL());
         else if (!strcmp(s, "--dump-tokens")) a.dump_tokens = VAL();
@@ -87,6 +93,7 @@ static args parse_args(int argc, char **argv) {
         die("--bench-fill-context makes results meaningless, so it cannot be used with --dump-*");
     if (a.prompt_cache_path && (a.warm_tokens || a.fill_context))
         die("--prompt-cache cannot be used with --warm-tokens or --bench-fill-context");
+    if (a.preload_mib && !a.counts_path && !a.prompt_cache_path) die("--preload-mib needs --expert-counts or --prompt-cache");
     return a;
 }
 
@@ -238,6 +245,26 @@ int main(int argc, char **argv) {
     model *m = model_load(a.model, g, &mp);
     double t_load = now_sec() - t0;
 
+    const uint64_t identity = gguf_identity(g);
+    char counts_default[4096];
+    const char *counts_path = a.counts_path;
+    if (!counts_path && a.prompt_cache_path) {
+        snprintf(counts_default, sizeof counts_default, "%s.counts", a.prompt_cache_path);
+        counts_path = counts_default;
+    }
+    size_t preloaded = 0;
+    double t_preload = 0;
+    if (counts_path) {
+        // Only a hint, so a bad file costs speed, never a run.
+        const char *err = model_counts_load(m, counts_path, identity);
+        if (err) fprintf(stderr, "warning: ignoring expert counts %s: %s\n", counts_path, err);
+        if (a.preload_mib) {
+            const double tp = now_sec();
+            preloaded = model_preload(m, a.preload_mib << 20);
+            t_preload = now_sec() - tp;
+        }
+    }
+
     const int nv = model_n_vocab(m);
     float *logits = xaligned((size_t)nv * 4);
     sampler_scored *sbuf = xmalloc((size_t)nv * sizeof *sbuf);
@@ -266,7 +293,6 @@ int main(int argc, char **argv) {
     model_set_debug(m, f_layers, f_experts);
 
     prompt_cache *pc = NULL;
-    const uint64_t identity = gguf_identity(g);
     if (a.prompt_cache_path) {
         pc = pc_create(m, (size_t)PROMPT_CACHE_BUDGET_MIB << 20, PROMPT_CACHE_INTERVAL);
         const char *err = pc_load(pc, a.prompt_cache_path, identity);
@@ -307,7 +333,11 @@ int main(int argc, char **argv) {
     const snapshot s2 = take_snapshot(m, t_sampling);
     if (!a.fill_context) putchar('\n');
 
-    if (a.stats) print_stats(m, t0, t_load, &s0, &s1, &s2, n_ids, n_gen);
+    if (a.stats) {
+        print_stats(m, t0, t_load, &s0, &s1, &s2, n_ids, n_gen);
+        if (counts_path) fprintf(stderr, "preload     %.2f GiB in %.2f s\n", (double)preloaded / (1 << 30), t_preload);
+    }
+    if (counts_path) model_counts_save(m, counts_path, identity);
     if (pc) {
         pc_checkpoint(pc);
         const double ts = now_sec();

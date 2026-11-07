@@ -82,6 +82,8 @@ PATTERNS = {
     "reused": rf"^prompt cache reused {NUM} of",
     "pc_gib": rf"^prompt cache reused \d+ of \d+ tokens, wrote {NUM} GiB",
     "pc_write_s": rf"^prompt cache reused \d+ of \d+ tokens, wrote [\d.]+ GiB in {NUM} s",
+    "preload_gib": rf"^preload\s+{NUM} GiB",
+    "preload_s": rf"^preload\s+[\d.]+ GiB in {NUM} s",
     "drafted": rf"^draft\s+{NUM} drafted",
     "accepted": rf"^draft\s+\d+ drafted, {NUM} accepted",
 }
@@ -190,6 +192,34 @@ def exp_reuse(reps):
     ]
     run_matrix("reuse", settings, reps, ["first_token", "prompt_s", "prompt_toks", "reused", "pc_gib", "pc_write_s", "gen_tps", "gen_hit"])
     os.remove(pc)
+
+
+def exp_preload(reps):
+    # Counts come from one pass over code, prose and agent. natural is held out of training.
+    counts = f"{OUT}/preload.counts"
+    if os.path.exists(counts):
+        os.remove(counts)
+    for p in ("code", "prose", "agent"):
+        run_one(engine_cmd(p, 300, 8192, 8192, 512, ["--expert-counts", counts]))
+    settings = []
+    for p in ("code", "prose", "natural"):
+        settings.append((f"{p} cold", engine_cmd(p, 300, 8192, 8192), None))
+        settings.append((f"{p} preload", engine_cmd(p, 300, 8192, 8192, 512, ["--expert-counts", f"{OUT}/preload_run.counts", "--preload-mib", 6144]), None))
+    # Each run must start from the trained counts, not the ones the previous run updated.
+    settings = [(l, (["bash", "-c", f'cp {counts} {OUT}/preload_run.counts; exec "$@"', "_"] + c) if "preload" in l else c, e) for l, c, e in settings]
+    run_matrix("preload", settings, reps, ["first_token", "gen_toks", "gen_tps", "gen_io", "gen_gib", "gen_hit", "prompt_io", "preload_s", "preload_gib", "rss"])
+
+
+def exp_preload_full(reps):
+    # Uses the counts trained by exp_preload. The preload budget equals the cache.
+    counts = f"{OUT}/preload.counts"
+    settings = []
+    for p in ("code", "prose", "natural"):
+        for cache in (8192, 16000):
+            settings.append((f"{p} {cache} cold", engine_cmd(p, 300, cache, 8192), None))
+            settings.append((f"{p} {cache} preload", ["bash", "-c", f'cp {counts} {OUT}/preload_run.counts; exec "$@"', "_"]
+                             + engine_cmd(p, 300, cache, 8192, 512, ["--expert-counts", f"{OUT}/preload_run.counts", "--preload-mib", cache]), None))
+    run_matrix("preload_full", settings, reps, ["first_token", "gen_tps", "gen_io", "gen_gib", "gen_hit", "prompt_io", "preload_s", "preload_gib", "rss"])
 
 
 def exp_compare(reps):

@@ -80,6 +80,14 @@ void model_bench_fill_context(model *m, int n_cells);
 
 model_timers model_get_timers(const model *m);
 
+// Use counts of each expert, remembered between runs. model_counts_load returns NULL
+// on success or when the file does not exist, otherwise the reason it was ignored.
+const char *model_counts_load(model *m, const char *path, uint64_t identity);
+void model_counts_save(const model *m, const char *path, uint64_t identity);
+
+// Loads the most used experts into the cache, up to this many bytes. Returns the bytes loaded.
+size_t model_preload(model *m, size_t bytes);
+
 // Totals over the expert pools.
 expert_stats model_expert_stats(const model *m);
 size_t model_resident_bytes(const model *m);

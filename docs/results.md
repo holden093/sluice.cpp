@@ -140,3 +140,30 @@ Added `src/prompt_cache.c` and `--prompt-cache FILE`: checkpoints every 128 toke
 | Cached | 6.70 (6.24-6.70) | 4.89 (4.81-4.90) | 1,152 | 0.12 |
 
 This is 83% less time to first token. The cached run decoded 100 tokens. Reuse resumes from the latest checkpoint before the change, so up to 127 unchanged tokens can be decoded again. The first run, which fills the file, wrote 0.70 GiB in 0.68 s. `ctest`: 6 of 6 passed.
+
+## Phase 4a: Remember hot experts
+
+Added expert use counts per layer, `--expert-counts FILE` (default `FILE.counts` beside `--prompt-cache`), and `--preload-mib N`, which blocks at startup. A missing counts file starts empty. A corrupt or mismatched file is ignored with a warning, since it is only a hint. `tests/test_cli.sh` covers these, and that preloading does not change the output.
+
+Counts came from one pass over code, prose and agent. `natural` was held out. Fresh process, 300 tokens, 3 rounds, load about 8, `python3 -I tools/bench.py preload_full 3`:
+
+| Prompt, cache, setting | Seconds to first token | Gen tok/s | Gen I/O s | Gen GiB read | Gen hit rate | Peak RSS GiB |
+|---|---|---|---|---|---|---|
+| code, 8.2 GiB, cold | 3.86 (3.41-4.05) | 14.03 (13.71-14.25) | 4.51 (4.29-4.60) | 6.64 | 95.1% | 10.18 |
+| code, 8.2 GiB, preload 8 GiB | 4.35 (3.86-4.37) | 14.68 (13.98-14.85) | 3.52 (3.50-3.58) | 4.93 | 96.3% | 10.19 |
+| code, all experts, cold | 3.31 (3.06-3.32) | 13.11 (12.46-14.15) | 3.98 (3.87-4.46) | 5.70 | 95.8% | 12.03 |
+| code, all experts, preload | 6.86 (6.16-8.42) | 15.24 (14.73-15.53) | 0.00 | 0.00 | 100.0% | 15.57 |
+| prose, 8.2 GiB, cold | 3.81 (3.63-4.02) | 13.97 (13.15-14.52) | 3.08 (3.02-3.14) | 4.24 | 96.8% | 10.04 |
+| prose, 8.2 GiB, preload 8 GiB | 4.32 (4.10-4.40) | 14.07 (13.77-15.42) | 2.01 (1.87-2.04) | 2.41 | 98.2% | 10.12 |
+| prose, all experts, cold | 3.30 (3.26-3.30) | 13.68 (13.25-14.19) | 2.88 (2.86-2.96) | 4.21 | 96.9% | 10.57 |
+| prose, all experts, preload | 6.69 (5.73-7.21) | 14.01 (13.97-17.42) | 0.00 | 0.00 | 100.0% | 15.57 |
+| natural, 8.2 GiB, cold | 4.29 (4.00-4.37) | 13.35 (13.21-15.08) | 3.12 (2.77-3.13) | 3.92 | 97.1% | 10.10 |
+| natural, 8.2 GiB, preload 8 GiB | 4.77 (4.47-4.85) | 15.03 (13.59-15.39) | 2.43 (2.39-2.46) | 3.28 | 97.5% | 10.16 |
+| natural, all experts, cold | 3.58 (3.52-3.64) | 14.62 (13.20-15.18) | 2.72 (2.72-2.91) | 3.89 | 97.1% | 10.71 |
+| natural, all experts, preload | 6.46 (5.93-7.65) | 15.84 (14.36-16.69) | 0.14 (0.12-0.16) | 0.08 | 99.9% | 15.69 |
+
+**The check is met only with the full cache.** At 8.2 GiB, generation I/O falls 22-35%, short of the required half. An earlier 6 GiB preload gave 11-25% in `build/bench/preload.md`. With all experts resident (13.53 GiB, `--cache-mib 16000`), I/O falls to about zero, at a cost of 15.6 GiB RSS and 3-4 s more startup.
+
+At 8.2 GiB a frequency count does not reach the target, because cold reads are mostly a long tail of rarely used experts. It also barely pays: about 0.5 s more to first token against about 1 s less generation I/O over 300 tokens. Preload stays opt-in. Its clear use is a whole-model preload when 15.6 GiB is acceptable.
+
+Preload reached about 3-4.2 GB/s (6 GiB in 1.05 s when quiet), against 1.5-1.6 GB/s for generation misses. Generation misses read few experts at a time.

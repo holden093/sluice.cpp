@@ -7,6 +7,7 @@
 #include "quant.h"
 #include "util.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <string.h>
@@ -77,6 +78,7 @@ struct model {
     expert_cache **caches;
     int n_caches;
     int *layer_cache, *layer_local; // per layer: pool index, index within pool
+    uint32_t *expert_counts;        // [n_layer][n_expert]
     size_t resident;
 
     uint8_t *arena;
@@ -296,6 +298,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     load_matrix(m, fd, g, "output.weight", &m->output);
 
     create_caches(m, path, p->expert_cache_bytes, specs);
+    m->expert_counts = xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint32_t));
     free(specs);
 
     m->arena_cap = (size_t)1 << 36; // virtual reservation
@@ -315,6 +318,7 @@ void model_free(model *m) {
     free(m->caches);
     free(m->layer_cache);
     free(m->layer_local);
+    free(m->expert_counts);
     close(m->embd_fd);
     munmap(m->arena, m->arena_cap);
     for (int i = 0; i < m->n_threads; i++) free(m->attn_scores[i]);
@@ -370,6 +374,96 @@ void model_reset(model *m) {
     }
     m->n_past = 0;
     m->n_kept = 0;
+}
+
+typedef struct {
+    char magic[8];
+    uint64_t identity;
+    uint32_t n_layer, n_expert, crc, pad;
+} counts_header;
+
+static const char COUNTS_MAGIC[8] = "ENGEC01";
+
+const char *model_counts_load(model *m, const char *path, uint64_t identity) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return errno == ENOENT ? NULL : strerror(errno);
+    const size_t n = (size_t)m->n_layer * (size_t)m->n_expert;
+    uint32_t *counts = xmalloc(n * sizeof(uint32_t));
+    counts_header h;
+    const char *err = NULL;
+    if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, COUNTS_MAGIC, sizeof COUNTS_MAGIC)) err = "not an expert counts file";
+    else if (h.identity != identity) err = "made for another model file";
+    else if (h.n_layer != (uint32_t)m->n_layer || h.n_expert != (uint32_t)m->n_expert) err = "made for another layout";
+    else if (fread(counts, sizeof(uint32_t), n, f) != n) err = "file is truncated";
+    else if (crc32c(counts, n * sizeof(uint32_t)) != h.crc) err = "file is corrupt";
+    if (!err) memcpy(m->expert_counts, counts, n * sizeof(uint32_t));
+    free(counts);
+    fclose(f);
+    return err;
+}
+
+void model_counts_save(const model *m, const char *path, uint64_t identity) {
+    const size_t n = (size_t)m->n_layer * (size_t)m->n_expert;
+    counts_header h = {.identity = identity, .n_layer = (uint32_t)m->n_layer, .n_expert = (uint32_t)m->n_expert};
+    memcpy(h.magic, COUNTS_MAGIC, sizeof COUNTS_MAGIC);
+    h.crc = crc32c(m->expert_counts, n * sizeof(uint32_t));
+    FILE *f = fopen(path, "wb");
+    if (!f) die_errno("open %s", path);
+    if (fwrite(&h, sizeof h, 1, f) != 1 || fwrite(m->expert_counts, sizeof(uint32_t), n, f) != n || fclose(f)) die_errno("write %s", path);
+}
+
+typedef struct {
+    uint32_t count;
+    int layer, expert;
+} hot_expert;
+
+static int cmp_hot(const void *pa, const void *pb) {
+    const hot_expert *a = pa, *b = pb;
+    if (a->count != b->count) return a->count > b->count ? -1 : 1;
+    if (a->layer != b->layer) return a->layer - b->layer;
+    return a->expert - b->expert;
+}
+
+size_t model_preload(model *m, size_t bytes) {
+    const int E = m->n_expert;
+    hot_expert *hot = xmalloc((size_t)m->n_layer * (size_t)E * sizeof *hot);
+    int n_hot = 0;
+    for (int il = 0; il < m->n_layer; il++)
+        for (int e = 0; e < E; e++) {
+            const uint32_t count = m->expert_counts[(size_t)il * (size_t)E + (size_t)e];
+            if (count) hot[n_hot++] = (hot_expert){count, il, e};
+        }
+    qsort(hot, (size_t)n_hot, sizeof *hot, cmp_hot);
+
+    int *free_slots = xmalloc((size_t)m->n_caches * sizeof(int));
+    for (int i = 0; i < m->n_caches; i++) {
+        const expert_stats s = ec_stats(m->caches[i]);
+        free_slots[i] = s.slots - s.slots_used;
+    }
+    int *ids = xmalloc((size_t)m->n_layer * (size_t)E * sizeof(int));
+    int *n_ids = xcalloc((size_t)m->n_layer, sizeof(int));
+    size_t loaded = 0;
+    for (int i = 0; i < n_hot; i++) {
+        const int il = hot[i].layer, pc = m->layer_cache[il];
+        const size_t slot = ec_stats(m->caches[pc]).slot_bytes;
+        if (free_slots[pc] == 0 || loaded + slot > bytes) continue;
+        free_slots[pc]--;
+        loaded += slot;
+        ids[il * E + n_ids[il]++] = hot[i].expert;
+    }
+    expert_ptrs *ptrs = xmalloc((size_t)E * sizeof *ptrs);
+    for (int il = 0; il < m->n_layer; il++) {
+        if (!n_ids[il]) continue;
+        expert_cache *c = m->caches[m->layer_cache[il]];
+        ec_acquire(c, m->layer_local[il], ids + il * E, n_ids[il], 0, ptrs);
+        ec_release(c);
+    }
+    free(ptrs);
+    free(n_ids);
+    free(ids);
+    free(free_slots);
+    free(hot);
+    return loaded;
 }
 
 static void ensure_snapshots(model *m, int n_keep) {
@@ -953,6 +1047,10 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
 
     expert_ptrs *ptrs = arena_alloc(m, (size_t)n_groups * sizeof(expert_ptrs));
     expert_cache *cache = m->caches[m->layer_cache[il]];
+    for (int i = 0; i < n_groups; i++) {
+        uint32_t *count_e = &m->expert_counts[(size_t)il * (size_t)E + (size_t)uniq[i]];
+        if (*count_e != UINT32_MAX) (*count_e)++;
+    }
     m->t.routing += now_sec() - t_route;
     ec_acquire(cache, m->layer_local[il], uniq, n_groups, n > 1, ptrs);
     const double t_experts = now_sec();

@@ -45,5 +45,35 @@ check "bench fill refuses dumps" $?
 [ $? -ne 0 ]
 check "bench fill refuses a size past the context" $?
 
+# Expert counts: a run writes them, and the next run preloads from them.
+counts="$out/c.counts"
+"${base[@]}" --expert-counts "$counts" --stats 2>"$out/s1.err" >"$out/s1.txt"
+[ -s "$counts" ] && ! grep -q warning "$out/s1.err"
+check "missing counts file starts empty" $?
+grep -Eq '^preload +0.00 GiB' "$out/s1.err"
+check "no preload without counts" $?
+"${base[@]}" --expert-counts "$counts" --preload-mib 1024 --stats 2>"$out/s2.err" >"$out/s2.txt"
+pre=$(awk '/^preload/ { print $2 }' "$out/s2.err")
+awk -v p="$pre" 'BEGIN { exit !(p > 0.5 && p <= 1.0) }'
+check "preload loads up to its budget ($pre GiB)" $?
+cmp "$out/s1.txt" "$out/s2.txt"
+check "preload keeps results" $?
+a=$(awk '/^generation +hit rate/ { print $4 }' "$out/s1.err" | tr -d '%,'); b=$(awk '/^generation +hit rate/ { print $4 }' "$out/s2.err" | tr -d '%,')
+echo "generation hit rate $a -> $b"
+
+cp "$counts" "$out/good.counts"
+printf 'X' | dd of="$counts" bs=1 seek=9 conv=notrunc status=none # identity
+"${base[@]}" --expert-counts "$counts" --preload-mib 1024 --stats 2>"$out/s3.err" >/dev/null
+[ $? -eq 0 ] && grep -q 'warning: ignoring expert counts.*another model' "$out/s3.err" && grep -Eq '^preload +0.00 GiB' "$out/s3.err"
+check "counts for another model are ignored" $?
+cp "$out/good.counts" "$counts"
+printf 'X' | dd of="$counts" bs=1 seek=4000 conv=notrunc status=none
+"${base[@]}" --expert-counts "$counts" --preload-mib 1024 --stats 2>"$out/s4.err" >/dev/null
+[ $? -eq 0 ] && grep -q 'warning: ignoring expert counts.*corrupt' "$out/s4.err"
+check "corrupt counts are ignored" $?
+"${base[@]}" --preload-mib 1024 >/dev/null 2>&1
+[ $? -ne 0 ]
+check "preload without a counts file is refused" $?
+
 rm -rf "$out"
 exit $fail
