@@ -29,6 +29,26 @@ def battery():
         return -1
 
 
+def battery_status():
+    try:
+        return open("/sys/class/power_supply/BAT0/status").read().strip()
+    except OSError:
+        return "unknown"
+
+
+def ac_online():
+    try:
+        return int(open("/sys/class/power_supply/ADP1/online").read())
+    except (OSError, ValueError):
+        return -1
+
+
+def check_power(context):
+    """Stop if the charger is out or the battery is draining (plan, Measurement rules)."""
+    if ac_online() == 0 or battery_status() == "Discharging":
+        raise SystemExit(f"power: AC online={ac_online()}, battery {battery()}% {battery_status()}, stopped at {context}")
+
+
 def package_temp():
     base = "/sys/class/thermal"
     for z in sorted(os.listdir(base)):
@@ -41,7 +61,12 @@ def package_temp():
 
 
 def ensure_ids(name):
-    """Token ids of a bench prompt, or a first-N slice written as name@N."""
+    """Token ids of a bench prompt, or a first-N slice written as name@N.
+    An explicit path ending in .ids is used as it stands, and must exist."""
+    if name.endswith(".ids"):
+        if not os.path.exists(name):
+            raise SystemExit(f"missing ids file: {name}")
+        return name
     os.makedirs(OUT, exist_ok=True)
     base, _, count = name.partition("@")
     path = f"{OUT}/{name}.ids"
@@ -135,20 +160,39 @@ def run_one(cmd, env=None):
 
 
 def run_matrix(name, settings, reps, keys):
-    """settings: list of (label, cmd, env). Alternates through them, reps rounds."""
+    """settings: list of (label, cmd, env) or (label, cmd, env, extras). Alternates
+    through them, reps rounds. With ENGINE_BASE=<path>, each engine setting also runs
+    once per rep with that binary, labelled "<label> (base)". A setting stays next to
+    its (base) copy, but the order within the pair alternates by rep (even reps run
+    the current binary first, odd reps the base), so a first-run penalty cannot
+    always fall on one binary."""
     os.makedirs(OUT, exist_ok=True)
-    results = {s[0]: [] for s in settings}
+    base = os.environ.get("ENGINE_BASE", "")
+    pairs = []
+    for s in settings:
+        if base and s[1][0] == ENGINE:
+            pairs.append([s, (s[0] + " (base)", [base] + s[1][1:], *s[2:])])
+        else:
+            pairs.append([s])
+    check_power(f"before {name}")
+    results = {s[0]: [] for pair in pairs for s in pair}
     with open(f"{OUT}/{name}.jsonl", "a") as log:
         for rep in range(reps):
-            for label, cmd, env in settings:
-                load, temp = os.getloadavg()[0], package_temp()
-                r, _, wall = run_one(cmd, env)
-                r.update(label=label, rep=rep, load=load, temp=temp, wall=wall, battery=battery())
-                results[label].append(r)
-                log.write(json.dumps(r) + "\n")
-                log.flush()
-                brief = " ".join(f"{k}={r[k]:g}" for k in keys if k in r)
-                print(f"[{rep}] {label}: batt {r['battery']} load {load:.1f} temp {temp:.0f}C wall {wall:.0f}s {brief}", file=sys.stderr, flush=True)
+            for pair in pairs:
+                for s in (pair if rep % 2 == 0 else pair[::-1]):
+                    label, cmd, env = s[0], s[1], s[2]
+                    extras = s[3] if len(s) > 3 else {}
+                    load, temp = os.getloadavg()[0], package_temp()
+                    r, _, wall = run_one(cmd, env)
+                    r.update(extras)
+                    r.update(label=label, rep=rep, load=load, temp=temp, wall=wall, battery=battery(),
+                             ac_online=ac_online(), battery_status=battery_status())
+                    results[label].append(r)
+                    log.write(json.dumps(r) + "\n")
+                    log.flush()
+                    brief = " ".join(f"{k}={r[k]:g}" for k in keys if k in r)
+                    print(f"[{rep}] {label}: batt {r['battery']} load {load:.1f} temp {temp:.0f}C wall {wall:.0f}s {brief}", file=sys.stderr, flush=True)
+                    check_power(f"{name} rep {rep} {label}")
     summarize(results, keys)
     return results
 
@@ -303,6 +347,34 @@ def exp_compare(reps):
     run_matrix("compare", [("base", ["build-base/b/engine"] + cmd[1:], None), ("current", cmd, None)], reps, ["gen_tps", "gen_hit", "prompt_tps"])
 
 
+REAL8K = "build/igpu/real8k.ids"  # 8,192 real ids (Phase 9); fixed, do not regenerate
+
+
+def exp_prefill(reps):
+    # Phase 10 Step 1: GPU prefill baseline. Warm and cold follow the "GPU backend"
+    # numbers in results.md (the "gpu 3" run): the same prompt ids, warm decodes them
+    # once first with --warm-tokens, cold runs a new process with an empty expert
+    # cache. Each at -c 131072, -b 2048, 16 generated tokens, with a fixed 8 GiB cache
+    # and with the governor on --mem-target-gib 16. ENGINE_BASE alternates two engine
+    # binaries. Extra arguments on the command line filter settings by label substring.
+    filt = sys.argv[3:]
+    settings = []
+    for label, ids, warm in (("long warm", "long", ["--warm-tokens", 1314]),
+                             ("long cold", "long", []),
+                             ("real8k warm", REAL8K, ["--warm-tokens", 8192]),
+                             ("real8k cold", REAL8K, [])):
+        for cache, extra, gov in (("cache 8192 fixed", [], {"gov_low": 8.0}),
+                                  ("governor 16", ["--mem-target-gib", 16], {})):
+            cmd = engine_cmd(ids, 16, 8192, 131072, 2048, warm + extra, True)
+            settings.append((f"{label} {cache}", cmd, None, gov))
+    if filt:
+        settings = [s for s in settings if all(f in s[0] for f in filt)]
+        if not settings:
+            raise SystemExit("no prefill setting matches: " + " ".join(filt))
+    run_matrix("prefill", settings, reps, ["prompt_toks", "prompt_tps", "first_token", "prompt_hit",
+                                           "prompt_gib", "prompt_io", "p:io", "p:gpu", "rss", "gov_low", "gov_shrinks"])
+
+
 def exp_gpu(reps):
     # CPU against --gpu, same settings, alternated. Generation at filled contexts, the long
     # prompt warm, and the short prompts cold to end of turn.
@@ -322,4 +394,5 @@ if __name__ == "__main__":
     fn = globals().get("exp_" + sys.argv[1]) if len(sys.argv) > 1 else None
     if not fn:
         raise SystemExit("experiments: " + ", ".join(k[4:] for k in globals() if k.startswith("exp_")))
-    fn(int(sys.argv[2]) if len(sys.argv) > 2 else 3)
+    args = sys.argv[2:] or ["3"]
+    fn(int(args[0]))

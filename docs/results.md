@@ -679,3 +679,32 @@ The 8,192-token real prompt (`build/igpu/real8k.ids`, see Phase 9) at `-c 131072
 | 8192 | 2.79 GiB | 15.27-15.29 GiB | 117.91, 111.83 | 13.31 GiB | 6.29, 7.53 | 62.63, 65.31 |
 
 Larger batches read less from NVMe, but GPU time grows by about as much, so the total barely changes: +2-3% at 4096 for 0.64 GiB more, nothing at 8192 for 1.91 GiB more. **The default stays 2048.** At this prompt length, prefill is GPU-bound (about 57 s of GPU time against 12 s of I/O), so plan Phase 10 Steps 4-5 (matrix kernels) matter more than the batch size. Step 2 (prefetch) would hide the remaining I/O at any batch size.
+
+## Phase 10 Step 1: prefill baseline
+
+`python3 -I tools/bench.py prefill` (`exp_prefill` added to `tools/bench.py`). Prefill is what this phase optimizes, so this records the baseline for the current build. All settings: `-c 131072`, `-b 2048` (default), GPU path (default), `--stats`, 16 generated tokens, greedy. Warm and cold follow the semantics of the "Measured against the CPU" table above (`python3 -I tools/bench.py gpu 3`): warm decodes the same ids first with `--warm-tokens`, cold runs a new process with an empty expert cache. Prompts: the 1,314-token `long` prompt (as in the GPU table), and `build/igpu/real8k.ids`, 8,192 real ids (Phase 9), sha256 `32524210452794ab2a891a38738553900464f4d87b160e9caf7716a884637dd3` (fixed, not regenerated). 3 alternated reps, median (range). Raw records in `build/bench/prefill.jsonl` (26 lines: 24 from this run plus 2 from the `ENGINE_BASE` demo below; `docs/roadmap/phase10-evidence/S1/round-1/parse_check.py` checks every line has all fields). AC connected, battery 100% (not charging), per-run load 2.70-7.25 and package temperature 57-88 C over the 24 matrix records (`docs/roadmap/phase10-evidence/S1/round-2/ranges.py`). No main.c change: `--stats` already prints everything the table needs, and records now also carry `ac_online` and `battery_status`.
+
+| Prompt, cache | Prompt tok/s | First token s | I/O s | GPU s | Hit % | GiB read | Peak RSS GiB | Lowest cache GiB |
+|---|---|---|---|---|---|---|---|---|
+| long warm, 8 GiB fixed | 120.93 (116.04-123.12) | 28.59 | 1.81 | 8.89 | 61.3 | 4.61 | 13.50 | 8 (fixed) |
+| long warm, gov 16 | 110.77 (100.40-111.45) | 28.49 | 3.03 | 8.84 | 27.7 (19.9-42.7) | 8.55 | 12.81 | 3.43 (2.74-5.36) |
+| long cold, 8 GiB fixed | 86.86 (76.71-89.08) | 16.04 | 5.17 | 9.68 | 0.0 | 11.82 | 13.50 | 8 (fixed) |
+| long cold, gov 16 | 85.44 (82.47-90.72) | 16.64 | 5.24 | 9.72 | 0.0 | 11.82 | 12.25 | 3.44 (2.20-4.30) |
+| real8k warm, 8 GiB fixed | 113.23 (111.68-115.38) | 151.49 | 9.90 | 62.23 | 56.6 | 21.40 | 13.44 | 8 (fixed) |
+| real8k warm, gov 16 | 115.33 (102.74-115.70) | 151.47 | 10.46 | 63.00 | 54.0 (43.8-72.2) | 22.60 | 15.77 | 4.29 (3.43-6.71) |
+| real8k cold, 8 GiB fixed | 105.53 (100.12-110.87) | 78.93 | 13.92 | 63.18 | 41.7 | 28.68 | 13.44 | 8 (fixed) |
+| real8k cold, gov 16 | 105.64 (103.80-107.81) | 78.80 | 12.70 | 63.88 | 46.9 (23.5-47.5) | 26.08 | 15.77 | 8.35 (4.30-8.39) |
+
+First token is time after process start; warm runs pay the warm-up decode inside it. The cold 1,314-token prompt has 0 hits at `-b 2048` because the whole prompt is one batch. The governor shrank the cache to 2.20 GiB at the worst rep under `--mem-target-gib 16`, which is what the phase has to survive. `gov_shrinks` was 1-6 per run. Real8k warm at fixed 8 GiB reaches 113 tok/s close to the 116.9 of the `-b 2048` row in "Prompt batch 4096 and 8192" above, so the baseline is consistent.
+
+**ENGINE_BASE alternation.** `run_matrix` now duplicates every `build/engine` setting per rep with the binary in `ENGINE_BASE`, labelled `(base)`, for later steps to measure against the previous commit. Each setting stays next to its `(base)` copy, but the order within the pair alternates by rep: even reps run the current binary first, odd reps the `(base)` copy. Without `ENGINE_BASE` the order is unchanged. The reason is first-run bias: with the old fixed order the review measured 92.53 against 115.80 tok/s with the same binary on both sides, and every later step compares current against base. Demo, 2 reps, long warm at fixed cache, `ENGINE_BASE` a copy of `build/engine` (`ENGINE_BASE=build/engine-base-copy python3 -I tools/bench.py prefill 2 long warm fixed`): current 95.04 and 127.77, base 131.43 and 123.74 tok/s, the pair order visible swapped between reps 0 and 1 (log `docs/roadmap/phase10-evidence/S1/round-2/prefill_demo.log`). The demo's four records were removed afterwards (the binary copy too), so `build/bench/prefill.jsonl` still holds only the 26 baseline lines.
+
+**Generation baseline.** The GPU-path generation at 8K, 32K and 131K comes from the existing experiment `exp_gpu` (`python3 -I tools/bench.py gpu 3`, the run behind the "Measured against the CPU" table above); it already covers all three contexts on the GPU path, so nothing was added. Rerun now, 3 alternated reps (`build/bench/gpu.jsonl`, last 42 lines):
+
+| Setting | GPU tok/s | CPU tok/s |
+|---|---|---|
+| gen, 8,192 cells | 12.96 (10.15-13.58) | 8.02 (7.39-8.78) |
+| gen, 32,768 cells | 11.45 (11.29-11.66) | 5.53 (5.28-6.33) |
+| gen, 131,072 cells | 7.98 (7.63-9.11) | 2.72 (2.57-2.94) |
+
+These GPU medians sit slightly under the 14.55 / 12.00 / 9.31 of the earlier table at the same settings; the desktop was busier now: per-run load 3.29-9.78 over the 42 new `gpu.jsonl` records against 4.71-9.16 over the 42 records of the older run (the text above that table gives 5.6-8.7, a range of per-setting medians); `ranges.py` computes them. No failures. src/main.c was not touched, so `ctest` was not rerun; `python3 -I -m py_compile tools/bench.py` passes.
