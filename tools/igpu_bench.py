@@ -8,6 +8,7 @@ Usage: python3 -I tools/igpu_bench.py <experiment> [rounds]
   alone                   the scan alone: CPU, GPU, GPU with idle gaps, per context
   batch                   the scan in prompt batches, alone: CPU and GPU, per context
   concurrent              engine alone, engine with GPU loop, engine with paced GPU loop
+  paired                  engine alone and with a paced GPU loop, 32K, for more rounds
   prefill                 engine on the long prompt, alone and with a batched GPU loop
   sustained [minutes]     engine and GPU loop together, for the sustained check
 
@@ -250,6 +251,13 @@ def exp_concurrent(rounds):
                      (f"engine + gpu {c}", engine_with(cmd, tool_cmd("gpu", c, GPU_LONG))),
                      (f"engine + paced gpu {c}", engine_with(cmd, tool_cmd("gpu", c, GPU_LONG, gap=15000)))]
     alternate("concurrent", settings, rounds, ["gen_tps", "scan_ms", "attention_ms", "gpu_ms", "gen_hit", "run_gpu_mhz", "run_temp_max"])
+
+
+def exp_paired(rounds):
+    # 32K only, more rounds. The 9 ms gap is the measured non-scan time per attention layer.
+    cmd = engine_gen(32768)
+    alternate("paired", [("engine 32768", engine_with(cmd, None)), ("engine + paced gpu 32768", engine_with(cmd, tool_cmd("gpu", 32768, GPU_LONG, gap=9000)))],
+              rounds, ["gen_tps", "scan_ms", "attention_ms", "gpu_ms", "gen_hit", "run_temp_max"])
 
 
 def exp_prefill(rounds):
