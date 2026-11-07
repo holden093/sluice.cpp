@@ -42,7 +42,7 @@ With `--mem-target-gib N`, the governor keeps the whole process near N GiB. The 
 | Prompt, 1,314 tokens | 41.96 tok/s | 106.74 tok/s |
 | Short prompts, generation | 10.1-12.8 tok/s | 12.5-15.7 tok/s |
 
-The GPU is the default, and `--cpu` selects the CPU. Shaders are compiled by `src/shaders/build.sh` in a container and committed as `.spv`, so building needs only the Vulkan headers and loader. `ENGINE_GPU_PROFILE=1` prints GPU time per kernel at exit.
+The GPU is the default, and `--cpu` selects the CPU. The prompt batch defaults to 2048 tokens (`-b`), which reads each expert once per larger batch. At `-c 131072` it costs 0.88 GiB of GPU working memory, against 0.40 GiB at `-b 512`. Shaders are compiled by `src/shaders/build.sh` in a container and committed as `.spv`, so building needs only the Vulkan headers and loader. `ENGINE_GPU_PROFILE=1` prints GPU time per kernel at exit.
 
 ## Benchmarks
 

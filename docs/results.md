@@ -650,3 +650,18 @@ The short prompts gain least. They are cold, and their 95-97% hit rate leaves NV
 On 2026-11-07 the user made the GPU the default. `--cpu` selects the CPU path, and `--gpu` stays accepted. Without an integrated GPU the engine stops and points to `--cpu`. The ctest `reference` now runs with `--cpu`, and `reference_gpu` runs the default. `ctest`: 12 of 12 passed.
 
 Prefill on the GPU, 1,314-token prompt, single runs: 105.0 tok/s warm with an 8 GiB cache (I/O 3.5 s of 12.5 s), 79.2 cold (I/O 6.7 of 16.6 s), 141.9 with every expert cached. `-b 1024` gave 111.5 and `-b 2048` 127.1, mostly from less I/O, since each expert is then read once per larger batch. Of the GPU time, matrix kernels are 74%, the DeltaNet update 11%, and input quantization 6%.
+
+## Prompt batch 2048 by default, and the model file on btrfs
+
+The user made `-b 2048` the default (it was 512). At `-c 131072`, the 1,314-token prompt, warm, with `--mem-target-gib 16`, 2 alternated rounds:
+
+| `-b` | GPU activations and scratch | Peak RSS | Prompt tok/s | I/O s |
+|---|---|---|---|---|
+| 512 | 0.40 GiB | 10.38, 12.97 GiB | 69.69, 73.93 | 8.74, 8.60 |
+| 2048 | 0.88 GiB | 11.24, 13.63 GiB | 96.83, 111.60 | 3.37, 3.11 |
+
+So the cost at full context is **0.48 GiB more GPU working memory** (0.88 against 0.40 GiB). Attention scratch is the same in both, 15 tokens per dispatch at 131K. The KV at 131,072 cells is 2.5 GiB in both and is touched only as it fills. Other programs were using about 11 GiB of RAM, so the governor shrank the cache to 1.25-2.74 GiB and absolute speeds are low. The gain comes mostly from I/O: a larger batch reads each expert once for more tokens. `ctest`: 12 of 12 passed.
+
+The model file on btrfs (`/var`, `compress=zstd:1,ssd,discard=async`), checked with `filefrag -v` (`compsize` needs root):
+- 12.9 MiB of 17.4 GB is in compressed extents (128 KiB each, scattered). The rest is in 194 uncompressed extents, mean 89 MiB, largest 914 MiB. No `+C` (nodatacow) attribute, so btrfs verifies a crc32c for each 4 KiB block read.
+- btrfs has no counterpart to ZFS `recordsize`. Extents are variable and already large here, so a file-level "chunk size" would not change how experts are read. What does matter is the size and number of reads in flight: each expert is 3 `pread`s of 0.2-0.6 MB with `O_DIRECT`, at most 8 at once (the pool threads). The device takes at most 256 KiB per request (`max_sectors_kb`), with `nr_requests` 1023. Phase 6 measured 3.0-3.1 GB/s. The next step is in plan Phase 10.

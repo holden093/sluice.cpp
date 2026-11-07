@@ -1,47 +1,32 @@
-Run Phase 9, the iGPU trial, from `docs/plan.md` in this repository. It is the only remaining phase.
+Run Phase 10, GPU prefill and expert streaming, from `docs/plan.md` in this repository.
 
-Read `AGENTS.md`, `README.md`, the "Phase 9" and "Measurement rules" sections of `docs/plan.md`, and the "Phase 5", "Phase 7", "Phase 9" and "Final comparison" sections of `docs/results.md` first. Phases 0-8 are committed on `main`.
+Read `AGENTS.md`, `README.md`, the "Measurement rules", "Working rules" and "Phase 10" sections of `docs/plan.md`, and the "GPU backend", "User decision: GPU by default" and "Prompt batch 2048 by default" sections of `docs/results.md` first. Everything up to them is committed on `main`.
 
 ## Decisions the user already made
 
-- **The trial goes ahead.** Use podman if a tool is missing. This answers the plan's question about a shader compiler: `glslc`, `glslangValidator` and `spirv-as` are not on the host, so build shaders in a container. Do not install anything on the host, and do not take files out of container image layers by hand.
-- **No full re-measurement.** Do not rerun the final comparison, context sweep, MTP table or 2-hour sustained run from Phases 7 and 8. Phase 9's own measurements are still required.
-- **No repacked model file for now.** Do not create it.
-- Do not reopen anything else under "Decisions already made" in the plan without asking.
+- The GPU backend is the default. `--cpu` is the fallback. `-b 2048` is the default prompt batch. The target context is 131,072.
+- Speed is the priority. Overlapping NVMe reads with GPU work is the approach to take for expert streaming (plan Step 2, the user's choice). The user also agreed to Steps 3-6.
+- No repacked model file. Ask before a nodatacow copy of the model, before any system setting change (`max_sectors_kb`, mount options, `chattr`), and before installing anything. Use podman for tools, as for the shader compiler.
+- No full re-measurement of earlier phases. Measure each step of Phase 10.
 
-## State of the work
+## How the GPU backend works, briefly
 
-- The candidate is the attention KV scan. It is the largest cost past about 8K cells: 118 ms per token at 32K and 427 ms at 128K, power-limited. Confirm this choice in `docs/results.md`, and say why if you change it.
-- No recommended context was settled. Use 32,768, the engine's default, as "the recommended context", and also report 8K and 128K if they cost little to add.
-- The CPU scan to compare with is `attn_token_task` and `attn_scan_parallel` in `src/model.c`, with `dot_f16_f32_x8`, `softmax_cells_x8` and `mad_f16_x8` in `src/quant.c`. The KV is stored as F16: keys `[head][cell][head_dim]`, values `[head][slice][cell][32]`. Eight query heads share each of the 2 KV heads. See `kv_key` and `kv_value`.
-- The softmax uses libm `expf` on the CPU because the polynomial failed the reference test. A GPU `exp` will differ, so a GPU result must be judged by the reference test if it ever reaches the engine, not assumed equal. Never change the thresholds in `tests/compare_logits.py`.
-- The host has the Vulkan loader, headers, `vulkaninfo` and the Mesa driver for "Intel(R) Graphics (LNL)", Vulkan 1.4. llvmpipe is also listed, so select the integrated GPU explicitly and record which device ran.
-- podman 5.8.9 works. No image with a shader compiler is known to be present, so you may need to pull or build one. Mount only the shader source directory, write the `.spv` into the repository, and record the image and the exact command in `docs/results.md`. Keep the `.spv` in `tools/` with its source, so the trial runs without podman.
-
-## What to deliver
-
-Follow Phase 9 steps 1-4 and its go/no-go. In short:
-
-1. A standalone test in `tools/`, not in the engine, using real KV tensors and queries. Export them from a real decode, and keep large files under `build/`.
-2. Results compared with the CPU version within float rounding. Record the largest difference.
-3. Whether zero-copy shared memory works with this driver.
-4. The operation measured alone, then with the CPU running real inference at the same time, under the Measurement rules: at least 3 alternated rounds, median and range, with load and temperature recorded. Include a sustained run of at least 15 minutes.
-5. An estimate of whole-system generation and prefill speed from the concurrent measurement, stated as an estimate.
-
-Integrate only if generation or prefill gets at least 25% faster at the recommended context, with no loss in the other, and sustained speed holds. Then follow the plan's "If it passes" list. Otherwise leave the test in `tools/`, record the numbers, and stop. This is a time-limited trial, not a port.
-
-Append commands, numbers and failures to `docs/results.md`, update the Phase 9 row of open items and `README.md` if the result changes them, and commit with a short message. Do not push.
+- `src/gpu.c` records each decode as two submissions per layer. Part A runs norm, attention or DeltaNet, the post norm, routing and the shared expert, and ends by signalling a timeline semaphore. The CPU then polls it, reads the routed ids, calls `ec_acquire` (which reads misses from NVMe), and writes slot addresses, member lists and indirect dispatch sizes. It signals back, and part B runs the routed experts and the residual. The previous layer's pins are released at the next handoff.
+- Weights (one page-aligned region, `m->res`), KV, recurrent state and expert cache memory are imported with `VK_EXT_external_memory_host`, so both paths share all state. Expert cache memory is imported in 64 MiB pieces on first use (`cache_addr`).
+- Shaders are in `src/shaders/`, each naming the CPU code it follows. Rebuild with `src/shaders/build.sh` (podman, Alpine 3.22 glslang), commit the `.spv` files, and CMake embeds them.
 
 ## Things that will bite you
 
-- **Power.** The laptop ran out of charge during the last long run, after charging at only 1.7 W with the battery at 0%. Before any long run, read `/sys/class/power_supply/BAT0/{capacity,status,power_now}` and core frequencies. Earlier absolute numbers were measured with cores near 2.2 GHz, so compare only with runs you make yourself, alternated. If the battery is critical or charging only weakly, stop and tell the user rather than running for long. Commit before long runs.
-- **Other load.** The machine is a live desktop, and the user runs other agents and test suites. Record load, and do not touch other processes.
-- **`pkill -f`** can match your own shell if the pattern appears in your command line. Use exact PIDs.
+- **Exactness.** GPU input quantization must equal the CPU's bit for bit. `tests/test_gpu.c` (ctest `gpu_kernels`) checks every matrix kernel. Vulkan's division, and even its float64 division, is not correctly rounded, so quantization scales use `div_exact`. A build with a one-ulp scale error once passed the reference test by luck. Never change `tests/compare_logits.py`.
+- **GPU clock.** Short kernel timings are wrong until the clock rises. `GPU_CHECK_TIME=1` times only the last of 6 submissions. `ENGINE_GPU_PROFILE=1` puts a timestamp after every dispatch, which serializes them, so its totals run a little high.
+- **Subgroups.** Matrix kernels require subgroups of exactly 16 (`MM_TPR`, `TPR`). 32 was 8-25% slower.
+- **Memory.** Other programs use up to 11 GiB on this desktop, and the governor then shrinks the cache to its 1.25 GiB minimum. Record the governor's lowest cache with every prefill number, and also measure with a fixed `--cache-mib`.
+- **Power.** Before long runs, check `/sys/class/power_supply/ADP1/online` and `BAT0/{capacity,status}`. The battery stops charging at 80-90%, which is normal. Stop and tell the user if it is draining.
+- **Other load.** Record load and temperature, alternate settings, and do not touch other processes. `pkill -f` can match your own shell, so use exact PIDs.
 - **Prompts.** If a command waits on a permission prompt, stop and tell the user.
-- **Rootless podman and the GPU.** Run the GPU test on the host. Use the container only to compile shaders.
 
 ## Tests
 
-`ctest --test-dir build` must pass, and it includes the reference test when configured with `-DENGINE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. Run `tools/build_reference.sh` first if `build/ref_dump` or `build/ref_mtp` is missing. A standalone tool needs its own check of GPU against CPU results. Report the actual output, and never describe a test as passing unless you saw it pass.
+`ctest --test-dir build` must pass: 12 tests, including `reference` (CPU), `reference_gpu` and `gpu_kernels`. Configure with `-DENGINE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. Run `tools/build_reference.sh` first if `build/ref_dump` or `build/ref_mtp` is missing. Every step that changes data movement must also show identical output, byte for byte, against the commit before it, for a long prompt. Report actual output, and never describe a test as passing unless you saw it pass.
 
-Finish by stating plainly whether the go/no-go passed, with the numbers, and what was left undone.
+Append commands, numbers and failures to `docs/results.md`, keep `README.md` and `AGENTS.md` in step with structural changes, and commit each step with a short message. Do not push. Finish by stating which steps were kept, with numbers, and what was left undone.

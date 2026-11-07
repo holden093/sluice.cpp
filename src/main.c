@@ -31,7 +31,7 @@ static void usage(void) {
         "  --gpu               decode on the integrated GPU, the default; experts still stream from NVMe\n"
         "  -n N                tokens to generate (default 128)\n"
         "  -c N                context size (default 32768)\n"
-        "  -b N                prompt batch size (default 512)\n"
+        "  -b N                prompt batch size (default 2048)\n"
         "  -t N                threads (default 8)\n"
         "  --cache-mib N       expert cache in MiB (default 6144)\n"
         "  --temp F            temperature, 0 for greedy (default 0.6)\n"
@@ -68,7 +68,7 @@ static void usage(void) {
 }
 
 static args parse_args(int argc, char **argv) {
-    args a = {.n_predict = 128, .n_ctx = 32768, .n_ubatch = 512, .n_threads = 8, .top_k = 20,
+    args a = {.n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .top_k = 20,
               .cache_mib = 6144, .gpu = 1, .temp = 0.6f, .top_p = 0.95f, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
