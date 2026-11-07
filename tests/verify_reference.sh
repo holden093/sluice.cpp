@@ -1,10 +1,16 @@
 #!/bin/bash
 # End-to-end check against llama.cpp: tokenizer, routing, layers and logits.
 # Usage: tests/verify_reference.sh model.gguf [build dir]. Needs tools/build_reference.sh first.
-# VERIFY_ENGINE_ARGS adds engine flags, to test a setting against the reference.
+# VERIFY_ENGINE_ARGS, or a third argument, adds engine flags to test a setting against the
+# reference. With --gpu it exits 77 (skipped) when there is no integrated GPU.
 set -eu
 model=$1
 build=${2:-build}
+VERIFY_ENGINE_ARGS=${3:-${VERIFY_ENGINE_ARGS:-}}
+if [[ " $VERIFY_ENGINE_ARGS " == *" --gpu "* ]] && ! vulkaninfo --summary 2>/dev/null | grep -q PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; then
+    echo "no integrated GPU: skipped"
+    exit 77
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 out=$build/verify
 mkdir -p "$out"

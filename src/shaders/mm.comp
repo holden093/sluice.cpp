@@ -1,8 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
 // y[out row][row] = dot(weight row, input row) for a batch of input rows. Compiled once per
-// weight type (TYPE_F32, TYPE_Q8_0, TYPE_IQ3_S, TYPE_IQ4_XS, TYPE_Q6_K).
+// weight type (TYPE_F32, TYPE_Q8_0, TYPE_IQ3_S, TYPE_IQ4_XS, TYPE_Q6_K) and tile size NT:
+// 8 for batches, 1 for single tokens, where a larger tile only adds empty work.
 //
 // Quantized types take inputs quantized by quant.comp, as src/quant.c does: int8 values in
 // x and one scale per block in xd. Each 32-value sub-block gives an exact integer dot
@@ -14,11 +16,14 @@
 // tile i is tiles[i] = (group, m0, count) and the weights are at table[group]; otherwise
 // tile i covers members i * NT onward of n, and the weights are at w. A member's input row
 // is in_idx[member] and its output row out_idx[member], or the member itself when 0.
-// Group y is a block of 64 / tpr * rows weight rows: tpr threads share a row's sub-blocks,
-// and each thread decodes `rows` rows and applies them to the tile's inputs.
+// Group y is a block of 4 * rows weight rows: 16 threads share a row's sub-blocks, and each
+// thread decodes `rows` rows and applies them to the tile's inputs. The 16 threads add up
+// with a clustered subgroup add, so subgroups must hold at least 16 (Xe2's minimum).
 #include "common.glsl"
 layout(local_size_x = 64) in;
+#ifndef NT
 #define NT 8
+#endif
 #define MAXR 4
 
 layout(push_constant) uniform P {
@@ -26,7 +31,7 @@ layout(push_constant) uniform P {
     uint n_in, n_rows, row_bytes, n, y_stride, rows, x_stride, xblk;
 } p;
 
-shared float red[MAXR * NT][64];
+#define TPR 16
 
 // kvalues_iq4nl as bytes: -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113.
 const uvec4 kv_packed = uvec4(0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
@@ -112,15 +117,14 @@ sub decode(uint64_t row, uint sb) {
     return r;
 }
 
-int dot4(uint a, uint b) { return dotEXT(unpack8(int(a)), unpack8(int(b))); }
+int dot4(uint a, uint b) { return dotPacked4x8EXT(int(a), int(b)); }
 #endif
 
 void main() {
     const uint subs = p.n_in / 32;
-    const uint tpr = min(64u, subs);
     const uint t = gl_LocalInvocationIndex;
-    const uint lane = t % tpr;
-    const uint row0 = (gl_WorkGroupID.y * (64 / tpr) + t / tpr) * p.rows;
+    const uint lane = t % TPR;
+    const uint row0 = (gl_WorkGroupID.y * (64 / TPR) + t / TPR) * p.rows;
     uint m0, count;
     uint64_t base;
     if (p.tiles != 0) {
@@ -140,7 +144,7 @@ void main() {
     for (uint r = 0; r < MAXR; r++)
         for (uint i = 0; i < NT; i++) acc[r][i] = 0.0;
 
-    for (uint sb = lane; sb < subs; sb += tpr) {
+    for (uint sb = lane; sb < subs; sb += TPR) {
 #if defined(TYPE_F32)
         for (uint r = 0; r < MAXR; r++) {
             if (r >= p.rows || row0 + r >= p.n_rows) continue;
@@ -176,20 +180,14 @@ void main() {
 #endif
     }
 
-    for (uint r = 0; r < MAXR; r++)
-        for (uint i = 0; i < NT; i++) red[r * NT + i][t] = acc[r][i];
-    barrier();
-    for (uint k = tpr / 2; k > 0; k >>= 1) {
-        if (lane < k)
-            for (uint j = 0; j < MAXR * NT; j++) red[j][t] += red[j][t + k];
-        barrier();
-    }
-    // The tpr lanes of a row group share the writes.
-    const uint first = t - lane;
-    for (uint j = lane; j < p.rows * NT; j += tpr) {
-        const uint r = j / NT, i = j % NT;
-        if (i >= count || row0 + r >= p.n_rows) continue;
-        const uint out_row = p.out_idx != 0 ? Uints(p.out_idx).u[m0 + i] : m0 + i;
-        Floats(p.y).f[out_row * p.y_stride + row0 + r] = red[r * NT + i][first];
+    // Every lane gets the sums, and lane j % 16 writes value j.
+    for (uint r = 0; r < MAXR; r++) {
+        if (r >= p.rows) continue;
+        for (uint i = 0; i < NT; i++) {
+            const float v = subgroupClusteredAdd(acc[r][i], TPR);
+            if ((r * NT + i) % TPR != lane || i >= count || row0 + r >= p.n_rows) continue;
+            const uint out_row = p.out_idx != 0 ? Uints(p.out_idx).u[m0 + i] : m0 + i;
+            Floats(p.y).f[out_row * p.y_stride + row0 + r] = v;
+        }
     }
 }

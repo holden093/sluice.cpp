@@ -45,13 +45,13 @@ void main() {
             q = 0;
             if (lane == 0) Floats(p.d).f[bi] = 0.0;
         } else {
-            const float iscale = div_rn(-127.0, mx);
+            const float iscale = div_exact(-127.0, mx);
             q = min(int(roundEven(iscale * v)), 127);
-            if (lane == 0) Floats(p.d).f[bi] = div_rn(1.0, iscale);
+            if (lane == 0) Floats(p.d).f[bi] = div_exact(1.0, iscale);
         }
     } else {
-        const uint dh = f16_rte(div_rn(amax, 127.0));
-        const float mul = amax != 0.0 ? div_rn(127.0, amax) : 0.0;
+        const uint dh = f16_rte(div_exact(amax, 127.0));
+        const float mul = amax != 0.0 ? div_exact(127.0, amax) : 0.0;
         q = clamp(int(roundEven(v * mul)), -128, 127);
         if (lane == 0) Floats(p.d).f[bi] = half_of(dh);
     }

@@ -19,3 +19,7 @@ void gpu_decode_rows(struct model *m, const int *tokens, int n, int n_output);
 
 // Logits of output row `row` of the last GPU decode, for row < model.gpu_logits.
 const float *gpu_row_logits(const gpu *g, int row);
+
+// For tests/test_gpu.c: each GPU matrix kernel against the CPU's quantization and dot
+// products on real weights. Prints one line per case and returns 1 if all match.
+int gpu_check_kernels(struct model *m);

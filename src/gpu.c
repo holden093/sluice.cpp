@@ -9,6 +9,7 @@
 #include "tables.h"
 #include "util.h"
 
+#include <immintrin.h>
 #include <math.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -27,10 +28,11 @@ extern const int gpu_spv_count;
 
 enum {
     P_QUANT, P_RMS, P_EW, P_CONV, P_GDN, P_ROPE, P_SCORE, P_REDUCE, P_SOFTMAX, P_MIX, P_ROUTE, P_COMBINE,
-    P_MM_F32, P_MM_Q8_0, P_MM_IQ3_S, P_MM_IQ4_XS, P_MM_Q6_K, N_PIPES
+    P_MM_F32, P_MM_Q8_0, P_MM_IQ3_S, P_MM_IQ4_XS, P_MM_Q6_K, P_MV_F32, P_MV_Q8_0, P_MV_IQ3_S, P_MV_IQ4_XS, P_MV_Q6_K, N_PIPES
 };
 static const char *const pipe_names[N_PIPES] = {"quant", "rmsnorm", "ew", "conv", "gdn", "rope", "attn_score", "attn_reduce", "attn_softmax",
-                                                "attn_mix", "route", "combine", "mm_f32", "mm_q8_0", "mm_iq3_s", "mm_iq4_xs", "mm_q6_k"};
+                                                "attn_mix", "route", "combine", "mm_f32", "mm_q8_0", "mm_iq3_s", "mm_iq4_xs", "mm_q6_k",
+                                                "mv_f32", "mv_q8_0", "mv_iq3_s", "mv_iq4_xs", "mv_q6_k"};
 
 typedef struct {
     uint8_t *host;
@@ -78,6 +80,15 @@ struct gpu {
     cache_map *caches;
     acts a;
     int scan_tokens; // tokens per scan dispatch, limited by the scratch size
+
+    // ENGINE_GPU_PROFILE=1: a timestamp after every dispatch, totals per kernel at exit.
+    // Each dispatch then waits for the one before, so totals are a little high.
+    int profile;
+    VkQueryPool queries;
+    uint32_t n_queries, max_queries;
+    int *query_pipe;
+    double pipe_ms[N_PIPES], record_ms, decodes;
+    uint64_t pipe_runs[N_PIPES];
 };
 
 //
@@ -139,6 +150,11 @@ static void open_device(gpu *g) {
     if (!g->phys) die("--gpu: no integrated GPU found");
     if (pr.apiVersion < VK_API_VERSION_1_3) die("--gpu: %s supports Vulkan %u.%u, 1.3 is needed", pr.deviceName, VK_VERSION_MAJOR(pr.apiVersion), VK_VERSION_MINOR(pr.apiVersion));
     fprintf(stderr, "gpu         %s\n", pr.deviceName);
+    VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p13};
+    vkGetPhysicalDeviceProperties2(g->phys, &p2);
+    // mm.comp adds 16 lanes in a subgroup.
+    if (p13.minSubgroupSize < 16) die("--gpu: subgroups of %u lanes, 16 are needed", p13.minSubgroupSize);
     vkGetPhysicalDeviceMemoryProperties(g->phys, &g->memp);
     uint32_t nq = 16;
     VkQueueFamilyProperties qf[16];
@@ -235,11 +251,21 @@ static void from_host(VkCommandBuffer c) {
     vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &b, 0, NULL, 0, NULL);
 }
 
+static void stamp(gpu *g, VkCommandBuffer c, int pipe) {
+    if (!g->profile) return;
+    if (g->n_queries == g->max_queries) die("gpu: profile query pool full");
+    VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
+    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+    vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->queries, g->n_queries);
+    g->query_pipe[g->n_queries++] = pipe;
+}
+
 static void run(gpu *g, VkCommandBuffer c, int pipe, const void *push, uint32_t bytes, uint32_t x, uint32_t y, uint32_t z) {
     if (x > 65535 || y > 65535 || z > 65535) die("gpu: dispatch of %u x %u x %u groups", x, y, z);
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipes[pipe]);
     vkCmdPushConstants(c, g->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, bytes, push);
     if (x && y && z) vkCmdDispatch(c, x, y, z);
+    stamp(g, c, pipe);
 }
 
 static uint32_t groups(size_t n, size_t size) { return (uint32_t)((n + size - 1) / size); }
@@ -269,10 +295,8 @@ static int mm_pipe(uint32_t type) {
 
 static uint32_t mm_rows_per_thread(int n_in) { return n_in <= 512 ? 1 : MV_ROWS; }
 
-static uint32_t mm_row_groups(int n_in, int n_rows) {
-    const int tpr = n_in / 32 < 64 ? n_in / 32 : 64;
-    return groups((size_t)n_rows, (size_t)(64 / tpr) * mm_rows_per_thread(n_in));
-}
+// 16 threads per row, as TPR in mm.comp, so 4 row groups of 64 threads.
+static uint32_t mm_row_groups(int n_in, int n_rows) { return groups((size_t)n_rows, 4 * (size_t)mm_rows_per_thread(n_in)); }
 
 static mm_push mm_args(const gpu *g, uint32_t type, int n_in, int n_rows, uint64_t x, uint64_t xd, uint64_t y, int y_stride) {
     return (mm_push){.x = x, .xd = xd, .y = y, .grid = g->grid.addr, .n_in = (uint32_t)n_in, .n_rows = (uint32_t)n_rows,
@@ -280,26 +304,32 @@ static mm_push mm_args(const gpu *g, uint32_t type, int n_in, int n_rows, uint64
                      .x_stride = (uint32_t)n_in, .xblk = type == T_Q8_0 ? 32u : 256u};
 }
 
+// The tile of one input row, for single tokens.
+static int mv_pipe(uint32_t type) { return mm_pipe(type) - P_MM_F32 + P_MV_F32; }
+
 // out[t][row] = matrix row . input row t, for n rows of input.
 static void mm_dense(gpu *g, VkCommandBuffer c, const matrix *w, uint64_t x, uint64_t xd, uint64_t y, int n) {
     mm_push p = mm_args(g, w->t->type, w->n_in, w->n_out, x, xd, y, w->n_out);
     p.w = res_addr(g, w->data);
     p.n = (uint32_t)n;
-    run(g, c, mm_pipe(w->t->type), &p, sizeof p, groups((size_t)n, NT), mm_row_groups(w->n_in, w->n_out), 1);
+    const int nt = n == 1 ? 1 : NT;
+    run(g, c, n == 1 ? mv_pipe(w->t->type) : mm_pipe(w->t->type), &p, sizeof p, groups((size_t)n, (size_t)nt), mm_row_groups(w->n_in, w->n_out), 1);
 }
 
 // Routed experts: tiles and tables are written by the CPU at the layer's handoff, and so is
 // the dispatch size, read from indirect.
 static void mm_experts(gpu *g, VkCommandBuffer c, uint32_t type, int n_in, int n_rows, uint64_t table, uint64_t in_idx, uint64_t x, uint64_t xd,
-                       uint64_t y, size_t indirect) {
+                       uint64_t y, size_t indirect, int single) {
     mm_push p = mm_args(g, type, n_in, n_rows, x, xd, y, n_rows);
     p.table = table;
     p.tiles = g->a.tiles;
     p.in_idx = in_idx;
     p.out_idx = g->a.mem_row;
-    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipes[mm_pipe(type)]);
+    const int pipe = single ? mv_pipe(type) : mm_pipe(type);
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipes[pipe]);
     vkCmdPushConstants(c, g->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
     vkCmdDispatchIndirect(c, g->act.buf, (g->a.indirect - g->act.addr) + indirect);
+    stamp(g, c, pipe);
 }
 
 typedef struct {
@@ -450,23 +480,30 @@ static void record_a(gpu *g, VkCommandBuffer c, int il, int n, int pos0) {
     barrier(c);
     mm_dense(g, c, &l->down_shexp, a->qshid, a->qshidd, a->sh_down, n);
     to_host(c);
+    stamp(g, c, -2);
 }
 
 // Routed experts, then the layer's output into cur.
-static void record_b(gpu *g, VkCommandBuffer c, int il, int n) {
+// Single-token tiles when each expert has one member: one token, or one output row of the
+// last layer. handoff makes its tiles the same way.
+static int single_tiles(int n_routed_rows) { return n_routed_rows == 1; }
+
+static void record_b(gpu *g, VkCommandBuffer c, int il, int n, int n_output) {
     model *m = g->m;
     const layer *l = &m->layers[il];
     acts *a = &g->a;
     const int D = m->n_embd, F = m->n_ff;
+    const int single = single_tiles(il == m->n_layer - 1 ? n_output : n);
     from_host(c);
-    mm_experts(g, c, l->type_gate, D, F, a->tab_gate, a->mem_tok, a->qx, a->qxd, a->gate, 0);
-    mm_experts(g, c, l->type_up, D, F, a->tab_up, a->mem_tok, a->qx, a->qxd, a->up, 0);
+    stamp(g, c, -1);
+    mm_experts(g, c, l->type_gate, D, F, a->tab_gate, a->mem_tok, a->qx, a->qxd, a->gate, 0, single);
+    mm_experts(g, c, l->type_up, D, F, a->tab_up, a->mem_tok, a->qx, a->qxd, a->up, 0, single);
     barrier(c);
     ew(g, c, 1, a->gate, a->hid, a->up, 0, (size_t)n * N_ROUTED * F, 1);
     barrier(c);
     quant(g, c, l->type_down, a->hid, n * N_ROUTED, F, F, a->qhid, a->qhidd);
     barrier(c);
-    mm_experts(g, c, l->type_down, F, D, a->tab_down, a->mem_row, a->qhid, a->qhidd, a->down, sizeof(VkDispatchIndirectCommand));
+    mm_experts(g, c, l->type_down, F, D, a->tab_down, a->mem_row, a->qhid, a->qhidd, a->down, sizeof(VkDispatchIndirectCommand), single);
     barrier(c);
     struct { uint64_t down, weights, shared_down, shared_gate, sa, out; uint32_t n; } cp = {a->down, a->weights, a->sh_down, a->sh_g, a->sa, a->cur, (uint32_t)D};
     run(g, c, P_COMBINE, &cp, sizeof cp, groups((size_t)D, 256), (uint32_t)n, 1);
@@ -491,7 +528,29 @@ static void record_head(gpu *g, VkCommandBuffer c, int n, int n_output) {
 static VkCommandBuffer begin(gpu *g, int i) {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VK(vkBeginCommandBuffer(g->cmds[i], &bi));
+    if (g->profile && i == 0) {
+        vkCmdResetQueryPool(g->cmds[i], g->queries, 0, g->max_queries);
+        g->n_queries = 0;
+        stamp(g, g->cmds[i], -1);
+    }
     return g->cmds[i];
+}
+
+static void profile_collect(gpu *g) {
+    if (!g->profile || g->n_queries < 2) return;
+    uint64_t *ts = xmalloc((size_t)g->n_queries * sizeof *ts);
+    VK(vkGetQueryPoolResults(g->dev, g->queries, 0, g->n_queries, (size_t)g->n_queries * sizeof *ts, ts, sizeof *ts, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+    VkPhysicalDeviceProperties pr;
+    vkGetPhysicalDeviceProperties(g->phys, &pr);
+    for (uint32_t i = 1; i < g->n_queries; i++) {
+        const int p = g->query_pipe[i];
+        // A gap across the CPU's handoff is not a kernel's time.
+        if (p < 0) continue;
+        g->pipe_ms[p] += (double)(ts[i] - ts[i - 1]) * pr.limits.timestampPeriod * 1e-6;
+        g->pipe_runs[p]++;
+    }
+    free(ts);
+    g->decodes++;
 }
 
 //
@@ -570,7 +629,7 @@ gpu *gpu_create(model *m) {
     BYTES(qbig, N * big); F32(qbigd, N * big / 32); BYTES(qhid, N * N_ROUTED * F); F32(qhidd, N * N_ROUTED * F / 32);
     BYTES(qshid, N * FS); F32(qshidd, N * FS / 32); BYTES(qh, GPU_LOGIT_ROWS * D); F32(qhd, GPU_LOGIT_ROWS * D / 32);
     BYTES(tab_gate, E * 8); BYTES(tab_up, E * 8); BYTES(tab_down, E * 8);
-    BYTES(tiles, (N * N_ROUTED / NT + E) * 16); F32(mem_tok, N * N_ROUTED); F32(mem_row, N * N_ROUTED);
+    BYTES(tiles, (N * N_ROUTED + E) * 16); F32(mem_tok, N * N_ROUTED); F32(mem_row, N * N_ROUTED);
     BYTES(indirect, 2 * sizeof(VkDispatchIndirectCommand));
 #undef F32
 #undef BYTES
@@ -579,6 +638,13 @@ gpu *gpu_create(model *m) {
     for (size_t i = 0; i < sizeof o / sizeof(uint64_t); i++) fields[i] += g->act.addr;
     g->a = o;
 
+    g->profile = getenv("ENGINE_GPU_PROFILE") && atoi(getenv("ENGINE_GPU_PROFILE"));
+    if (g->profile) {
+        g->max_queries = 16384;
+        g->query_pipe = xmalloc(g->max_queries * sizeof(int));
+        VkQueryPoolCreateInfo qp = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = g->max_queries};
+        VK(vkCreateQueryPool(g->dev, &qp, NULL, &g->queries));
+    }
     g->cmds = xcalloc((size_t)(2 * m->n_layer + 1), sizeof *g->cmds);
     VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
                                        .commandBufferCount = (uint32_t)(2 * m->n_layer + 1)};
@@ -590,6 +656,16 @@ gpu *gpu_create(model *m) {
 void gpu_destroy(gpu *g) {
     if (!g) return;
     VK(vkDeviceWaitIdle(g->dev));
+    if (g->profile) {
+        double total = 0;
+        for (int p = 0; p < N_PIPES; p++) total += g->pipe_ms[p];
+        fprintf(stderr, "gpu profile over %.0f decodes, ms per decode (recording %.2f):\n", g->decodes, g->record_ms / g->decodes);
+        for (int p = 0; p < N_PIPES; p++)
+            if (g->pipe_runs[p])
+                fprintf(stderr, "  %-13s %9.3f ms %5.1f%%  %6.1f runs\n", pipe_names[p], g->pipe_ms[p] / g->decodes, 100 * g->pipe_ms[p] / total, (double)g->pipe_runs[p] / g->decodes);
+        vkDestroyQueryPool(g->dev, g->queries, NULL);
+        free(g->query_pipe);
+    }
     model *m = g->m;
     for (int i = 0; i < m->n_caches; i++) {
         for (int j = 0; j < g->caches[i].n_pieces; j++) release(g, &g->caches[i].pieces[j], 0);
@@ -668,14 +744,15 @@ static void handoff(gpu *g, int il, int n, int crop) {
     uint64_t *tg = act_host(g, a->tab_gate), *tu = act_host(g, a->tab_up), *td = act_host(g, a->tab_down);
     uint32_t *tiles = act_host(g, a->tiles);
     uint32_t n_tiles = 0;
+    const int nt = single_tiles(n - crop) ? 1 : NT;
     for (int i = 0; i < n_groups; i++) {
         tg[i] = cache_addr(g, ci, ptrs[i].gate);
         tu[i] = cache_addr(g, ci, ptrs[i].up);
         td[i] = cache_addr(g, ci, ptrs[i].down);
-        for (int m0 = start[i]; m0 < start[i + 1]; m0 += NT, n_tiles++) {
+        for (int m0 = start[i]; m0 < start[i + 1]; m0 += nt, n_tiles++) {
             tiles[4 * n_tiles] = (uint32_t)i;
             tiles[4 * n_tiles + 1] = (uint32_t)m0;
-            tiles[4 * n_tiles + 2] = (uint32_t)(start[i + 1] - m0 < NT ? start[i + 1] - m0 : NT);
+            tiles[4 * n_tiles + 2] = (uint32_t)(start[i + 1] - m0 < nt ? start[i + 1] - m0 : nt);
             tiles[4 * n_tiles + 3] = 0;
         }
     }
@@ -706,17 +783,19 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     m->t.embed += t_embed - t0;
 
     VK(vkResetCommandPool(g->dev, g->pool, 0));
+    const double t_record = now_sec();
     for (int il = 0; il < L; il++) {
         VkCommandBuffer c = begin(g, 2 * il);
         record_a(g, c, il, n, pos0);
         VK(vkEndCommandBuffer(c));
         c = begin(g, 2 * il + 1);
-        record_b(g, c, il, n);
+        record_b(g, c, il, n, n_output);
         VK(vkEndCommandBuffer(c));
     }
     VkCommandBuffer head = begin(g, 2 * L);
     record_head(g, head, n, n_output);
     VK(vkEndCommandBuffer(head));
+    g->record_ms += (now_sec() - t_record) * 1000;
 
     const uint64_t base = g->timeline;
     VkSubmitInfo *si = xcalloc((size_t)(2 * L + 1), sizeof *si);
@@ -753,6 +832,7 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     }
     VK(vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX));
     VK(vkResetFences(g->dev, 1, &g->fence));
+    profile_collect(g);
     if (pinned) ec_release(pinned);
     g->timeline = base + (uint64_t)L;
     if (m->dbg_layer) fwrite(cur + (size_t)(n - n_output) * (size_t)D, 4, (size_t)n_output * (size_t)D, m->dbg_layer);
@@ -769,4 +849,140 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     const double io = model_expert_stats(m).io_seconds - io0, t_end = now_sec();
     m->t.routing += t_cpu - io;
     m->t.gpu += (t_end - t_embed) - t_cpu;
+}
+
+//
+// Kernel check, for tests/test_gpu.c
+//
+
+typedef struct { double max_abs, max_ref; } check_diff;
+
+static int check_case(gpu *g, VkCommandBuffer c, region *io, const char *what, uint32_t type, uint64_t w_addr, const uint8_t *w_host, int n_in, int n_rows, int n) {
+    model *m = g->m;
+    float *x = (float *)io->host, *y = x + (size_t)8 * 8192;
+    unsigned seed = (unsigned)(n_in * 31 + n_rows + n);
+    for (int i = 0; i < n * n_in; i++) x[i] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * (i % 97 == 0 ? 8.0f : 1.0f);
+    const uint64_t xa = io->addr, ya = io->addr + (uint64_t)8 * 8192 * 4;
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VK(vkResetCommandBuffer(c, 0));
+    VK(vkBeginCommandBuffer(c, &bi));
+    uint64_t q = xa, qd = 0;
+    if (type != T_F32) {
+        q = g->a.qbig;
+        qd = g->a.qbigd;
+        quant(g, c, type, xa, n, n_in, n_in, q, qd);
+        barrier(c);
+    }
+    mm_push p = mm_args(g, type, n_in, n_rows, q, qd, ya, n_rows);
+    p.w = w_addr;
+    p.n = (uint32_t)n;
+    run(g, c, n == 1 ? mv_pipe(type) : mm_pipe(type), &p, sizeof p, groups((size_t)n, n == 1 ? 1 : NT), mm_row_groups(n_in, n_rows), 1);
+    to_host(c);
+    VK(vkEndCommandBuffer(c));
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c};
+    VK(vkQueueSubmit(g->queue, 1, &si, g->fence));
+    VK(vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX));
+    VK(vkResetFences(g->dev, 1, &g->fence));
+
+    // The CPU's quantization and dot products, and the GPU's quantized bytes against them.
+    const size_t qb = quant_input_bytes(type, n_in);
+    uint8_t *cq = xaligned(qb * (size_t)n + 64);
+    long bad_q = 0;
+    for (int t = 0; t < n; t++) {
+        quant_input(type, x + (size_t)t * (size_t)n_in, cq + (size_t)t * qb, n_in);
+        if (type == T_F32) continue;
+        const int blk = type == T_Q8_0 ? 32 : 256;
+        const int8_t *gq = (const int8_t *)act_host(g, q) + (size_t)t * (size_t)n_in;
+        const float *gd = (const float *)act_host(g, qd) + (size_t)t * (size_t)(n_in / blk);
+        for (int b = 0; b < n_in / blk; b++) {
+            const uint8_t *cb = cq + (size_t)t * qb + (size_t)b * (type == T_Q8_0 ? 34 : 292);
+            float d;
+            int8_t vals[256];
+            if (type == T_Q8_0) {
+                uint16_t h;
+                memcpy(&h, cb, 2);
+                d = _cvtsh_ss(h);
+                memcpy(vals, cb + 2, 32);
+            } else {
+                memcpy(&d, cb, 4);
+                memcpy(vals, cb + 4, 256);
+            }
+            if (memcmp(&d, &gd[b], 4)) {
+                if (getenv("GPU_CHECK_VERBOSE") && bad_q < 3) {
+                    const float *xb = x + (size_t)t * (size_t)n_in + (size_t)b * (size_t)blk;
+                    float mx = 0, amax = 0;
+                    for (int i = 0; i < blk; i++) if (fabsf(xb[i]) > amax) { amax = fabsf(xb[i]); mx = xb[i]; }
+                    fprintf(stderr, "  row %d block %d scale cpu %a gpu %a mx %a\n", t, b, (double)d, (double)gd[b], (double)mx);
+                }
+                bad_q++;
+            }
+            for (int i = 0; i < blk; i++) {
+                if (vals[i] != gq[b * blk + i] && getenv("GPU_CHECK_VERBOSE") && bad_q < 3)
+                    fprintf(stderr, "  row %d value %d cpu %d gpu %d x %.9g\n", t, b * blk + i, vals[i], gq[b * blk + i], x[(size_t)t * (size_t)n_in + (size_t)(b * blk + i)]);
+                bad_q += vals[i] != gq[b * blk + i];
+            }
+        }
+    }
+    quant_dot_fn dot = quant_dot_for(type);
+    const size_t row_bytes = gguf_row_bytes(type, n_in);
+    check_diff d = {0};
+    for (int t = 0; t < n; t++)
+        for (int r = 0; r < n_rows; r++) {
+            const double ref = dot(n_in, w_host + (size_t)r * row_bytes, cq + (size_t)t * qb);
+            const double got = y[(size_t)t * (size_t)n_rows + (size_t)r];
+            if (fabs(got - ref) > d.max_abs || !isfinite(got)) d.max_abs = isfinite(got) ? fabs(got - ref) : INFINITY;
+            if (fabs(ref) > d.max_ref) d.max_ref = fabs(ref);
+        }
+    free(cq);
+    const double rel = d.max_ref > 0 ? d.max_abs / d.max_ref : d.max_abs;
+    const int ok = rel <= 1e-5 && bad_q == 0;
+    fprintf(stderr, "%-34s n=%d  max diff / max value %.2e  quantized values differing %ld  %s\n", what, n, rel, bad_q, ok ? "ok" : "FAIL");
+    (void)m;
+    return ok;
+}
+
+int gpu_check_kernels(model *m) {
+    gpu *g = m->gpu;
+    region io = import_new(g, (size_t)8 * 8192 * 4 * 2 + (size_t)8 * 248320 * 4, "check");
+    VkCommandBuffer c;
+    VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g->family};
+    VkCommandPool cmd_pool;
+    VK(vkCreateCommandPool(g->dev, &cpi, NULL, &cmd_pool));
+    VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cmd_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VK(vkAllocateCommandBuffers(g->dev, &cai, &c));
+    int ok = 1;
+    const int ns[2] = {1, 13};
+    for (int k = 0; k < 2; k++) {
+        const int n = ns[k];
+        const layer *l0 = &m->layers[0], *l3 = &m->layers[3];
+#define DENSE(what, mat, rows) ok &= check_case(g, c, &io, what, (mat).t->type, res_addr(g, (mat).data), (mat).data, (mat).n_in, rows, n)
+        DENSE("q8_0 attn_qkv, layer 0", l0->wqkv, l0->wqkv.n_out);
+        DENSE("q8_0 ssm_out, layer 0", l0->ssm_out, l0->ssm_out.n_out);
+        DENSE("q8_0 ffn_down_shexp, layer 0", l0->down_shexp, l0->down_shexp.n_out);
+        DENSE("q8_0 attn_k, layer 3", l3->wk, l3->wk.n_out);
+        DENSE("f32 router, layer 0", l0->gate_inp, l0->gate_inp.n_out);
+        DENSE("f32 ssm_alpha, layer 0", l0->ssm_alpha, l0->ssm_alpha.n_out);
+        DENSE("f32 shared expert gate, layer 0", l0->gate_inp_shexp, l0->gate_inp_shexp.n_out);
+        DENSE("q6_k output, first 4099 rows", m->output, 4099);
+#undef DENSE
+        // Routed experts, read into the cache as decoding reads them.
+        const int layers[3] = {0, 34, 39};
+        for (int i = 0; i < 3; i++) {
+            const int il = layers[i], e = 5 + i;
+            const layer *l = &m->layers[il];
+            expert_cache *cache = m->caches[m->layer_cache[il]];
+            expert_ptrs ptr;
+            ec_acquire(cache, m->layer_local[il], &e, 1, 0, &ptr);
+            const int ci = m->layer_cache[il];
+            char what[64];
+            snprintf(what, sizeof what, "expert gate type %u, layer %d", l->type_gate, il);
+            ok &= check_case(g, c, &io, what, l->type_gate, cache_addr(g, ci, ptr.gate), ptr.gate, m->n_embd, m->n_ff, n);
+            snprintf(what, sizeof what, "expert down type %u, layer %d", l->type_down, il);
+            ok &= check_case(g, c, &io, what, l->type_down, cache_addr(g, ci, ptr.down), ptr.down, m->n_ff, m->n_embd, n);
+            ec_release(cache);
+        }
+    }
+    vkDestroyCommandPool(g->dev, cmd_pool, NULL);
+    release(g, &io, 1);
+    return ok;
 }

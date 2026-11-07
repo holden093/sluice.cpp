@@ -75,6 +75,10 @@ endif()
 if(ENGINE_TEST_MODEL)
     add_test(NAME reference
              COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+    # The same check with the forward pass on the GPU. Skipped without an integrated GPU.
+    add_test(NAME reference_gpu
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR} --gpu)
+    set_tests_properties(reference_gpu PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(test_rollback tests/test_rollback.c)
     target_compile_options(test_rollback PRIVATE -UNDEBUG)
     target_link_libraries(test_rollback PRIVATE enginecore)
@@ -83,6 +87,10 @@ if(ENGINE_TEST_MODEL)
     target_compile_options(test_prompt_cache PRIVATE -UNDEBUG)
     target_link_libraries(test_prompt_cache PRIVATE enginecore)
     add_test(NAME prompt_cache COMMAND test_prompt_cache ${ENGINE_TEST_MODEL})
+    add_executable(test_gpu tests/test_gpu.c)
+    target_link_libraries(test_gpu PRIVATE enginecore)
+    add_test(NAME gpu_kernels COMMAND test_gpu ${ENGINE_TEST_MODEL})
+    set_tests_properties(gpu_kernels PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME cli
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_cli.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
 endif()

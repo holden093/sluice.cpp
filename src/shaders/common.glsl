@@ -42,6 +42,36 @@ float div_rn(float a, float b) {
     return q + r / b;
 }
 
+// a / b rounded exactly as IEEE float division, for quantization scales, where one ulp
+// changes the result. Integer long division of the mantissas, rounded to nearest even by
+// hand, so it depends on neither the GPU's division nor its fma. Normal operands and
+// results only, which is all quantization divides; anything else falls back to a / b.
+float div_exact(float a, float b) {
+    const uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+    const int ea = int((ua >> 23) & 255u), eb = int((ub >> 23) & 255u);
+    if (ea == 0 || ea == 255 || eb == 0 || eb == 255) return a / b;
+    const uint64_t ma = uint64_t((ua & 0x7fffffu) | 0x800000u), mb = uint64_t((ub & 0x7fffffu) | 0x800000u);
+    const uint64_t num = ma << 40;
+    const uint64_t q = num / mb;
+    const bool sticky = num - q * mb != 0ul;
+    // ma / mb is in (1/2, 2), so q is in (2^39, 2^41).
+    int e = ea - eb + 127;
+    uint shift = 17u;
+    if (q < (1ul << 40)) {
+        shift = 16u;
+        e -= 1;
+    }
+    uint64_t mant = q >> shift;
+    const uint64_t rest = q & ((1ul << shift) - 1ul), half_ulp = 1ul << (shift - 1u);
+    if (rest > half_ulp || (rest == half_ulp && (sticky || (mant & 1ul) != 0ul))) mant++;
+    if (mant == (1ul << 24)) {
+        mant >>= 1;
+        e++;
+    }
+    if (e <= 0 || e >= 255) return a / b;
+    return uintBitsToFloat(((ua ^ ub) & 0x80000000u) | (uint(e) << 23) | uint(mant & 0x7ffffful));
+}
+
 float sqrt_rn(float x) {
     precise float s = sqrt(x);
     precise float r = fma(-s, s, x);
