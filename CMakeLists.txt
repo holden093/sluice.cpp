@@ -44,6 +44,17 @@ target_compile_options(test_kernels PRIVATE -UNDEBUG)
 target_link_libraries(test_kernels PRIVATE enginecore)
 add_test(NAME kernels COMMAND test_kernels)
 
+# Phase 9 trial. Standalone: the engine does not link Vulkan. The test skips with no iGPU.
+find_library(VULKAN_LOADER NAMES libvulkan.so.1 vulkan)
+find_path(VULKAN_INCLUDE vulkan/vulkan.h)
+if(VULKAN_LOADER AND VULKAN_INCLUDE)
+    add_executable(igpu_attn tools/igpu_attn.c)
+    target_include_directories(igpu_attn PRIVATE ${VULKAN_INCLUDE})
+    target_link_libraries(igpu_attn PRIVATE enginecore ${VULKAN_LOADER})
+    add_test(NAME igpu_attn COMMAND igpu_attn --synthetic --spv ${CMAKE_SOURCE_DIR}/tools/igpu)
+    set_tests_properties(igpu_attn PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # Pass -DENGINE_TEST_MODEL=path.gguf after running tools/build_reference.sh.
 if(ENGINE_TEST_MODEL)
     add_test(NAME reference

@@ -8,3 +8,6 @@ build-*/
 
 # llama.cpp checkout, recreated by tools/build_reference.sh
 reference/
+
+# Python bytecode
+__pycache__/

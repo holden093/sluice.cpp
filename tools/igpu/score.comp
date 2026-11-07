@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// s[cell][j] = dot(key[cell], q[j]) * scale. One invocation per cell.
+#include "common.glsl"
+layout(local_size_x = 32) in;
+
+void main() {
+    const uint cell = gl_WorkGroupID.x * 32 + gl_LocalInvocationIndex;
+    if (cell >= n_kv) return;
+    const uint n4 = dim / 4;
+    vec4 acc[8];
+    for (int j = 0; j < 8; j++) acc[j] = vec4(0.0);
+    for (uint d = 0; d < n4; d++) {
+        const vec4 k = vec4(kv4[kv + cell * n4 + d]);
+        for (uint j = 0; j < 8; j++) {
+            const uint b = q + j * dim + d * 4;
+            acc[j] += k * vec4(f[b], f[b + 1], f[b + 2], f[b + 3]);
+        }
+    }
+    const float sc = uintBitsToFloat(scale);
+    for (uint j = 0; j < 8; j++) f[s + cell * 8 + j] = (acc[j].x + acc[j].y + acc[j].z + acc[j].w) * sc;
+}

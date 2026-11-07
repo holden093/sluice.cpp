@@ -114,7 +114,8 @@ struct model {
 
     model_timers t;
 
-    FILE *dbg_layer, *dbg_experts;
+    FILE *dbg_layer, *dbg_experts, *dbg_attn;
+    int dbg_attn_from;
 };
 
 //
@@ -742,6 +743,26 @@ void model_bench_fill_context(model *m, int n_cells) {
     m->n_kept = 0;
 }
 void model_set_debug(model *m, FILE *layer_out, FILE *experts_out) { m->dbg_layer = layer_out; m->dbg_experts = experts_out; }
+void model_set_attn_dump(model *m, FILE *out, int from_pos) { m->dbg_attn = out; m->dbg_attn_from = from_pos; }
+
+// Header: n_past, head_dim, n_head, n_head_kv, attention layers. Then for each layer,
+// keys [kh][cell][head_dim], then values [kh][slice][cell][MIX_DIMS_PER_TASK], both F16.
+void model_dump_kv(const model *m, FILE *out) {
+    int n_layers = 0;
+    for (int il = 0; il < m->n_layer; il++) n_layers += !m->layers[il].recurrent;
+    const int hdr[5] = {m->n_past, m->head_dim, m->n_head, m->n_head_kv, n_layers};
+    fwrite(hdr, sizeof hdr, 1, out);
+    const int slices = m->head_dim / MIX_DIMS_PER_TASK;
+    for (int il = 0; il < m->n_layer; il++) {
+        const layer *l = &m->layers[il];
+        if (l->recurrent) continue;
+        for (int kh = 0; kh < m->n_head_kv; kh++) {
+            fwrite(kv_key(m, l, kh, 0), 2, (size_t)m->n_past * (size_t)m->head_dim, out);
+        }
+        for (int kh = 0; kh < m->n_head_kv; kh++)
+            for (int sl = 0; sl < slices; sl++) fwrite(kv_value(m, l, kh, sl, 0), 2, (size_t)m->n_past * MIX_DIMS_PER_TASK, out);
+    }
+}
 
 //
 // Matrix multiply: out[t][r] = dot(row r of m, in[t])
@@ -1169,6 +1190,13 @@ static void attn_full(model *m, layer *l, const float *x, int n, int pos0, float
             for (int kh = 0; kh < HK; kh++) attn_scan_parallel(&c, t, kh);
     }
     m->t.attention_scan += now_sec() - t_scan;
+    if (m->dbg_attn && pos0 >= m->dbg_attn_from) {
+        // One record: layer, n, pos0, queries [n][H][D], scan results [n][H][D].
+        const int hdr[3] = {(int)(l - m->layers), n, pos0};
+        fwrite(hdr, sizeof hdr, 1, m->dbg_attn);
+        fwrite(q, 4, (size_t)n * (size_t)H * (size_t)D, m->dbg_attn);
+        fwrite(a, 4, (size_t)n * (size_t)H * (size_t)D, m->dbg_attn);
+    }
 
     vec_sigmoid(n * H * D, gate, gate);
     for (int i = 0; i < n * H * D; i++) a[i] *= gate[i];

@@ -124,3 +124,7 @@ size_t model_resident_bytes(const model *m);
 
 // Debug dumps of each layer's output and routed experts, in the reference tool's format.
 void model_set_debug(model *m, FILE *layer_out, FILE *experts_out);
+// For tools/igpu_attn: each attention scan at or after from_pos (queries and results),
+// and the attention layers' KV cells. See model.c for the formats.
+void model_set_attn_dump(model *m, FILE *out, int from_pos);
+void model_dump_kv(const model *m, FILE *out);

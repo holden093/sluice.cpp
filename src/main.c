@@ -15,8 +15,8 @@
 #define PROMPT_CACHE_INTERVAL 128
 
 typedef struct {
-    const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp;
-    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context, draft_max;
+    const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
+    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from;
     size_t cache_mib, preload_mib;
     double mem_target_gib;
     float temp, top_p, draft_p_min;
@@ -58,7 +58,10 @@ static void usage(void) {
         "  --tokens FILE       read prompt token ids, one per line, instead of text\n"
         "  --dump-logits FILE  write the logits of every decode step (raw F32)\n"
         "  --dump-layers FILE  write each layer's output (raw F32)\n"
-        "  --dump-experts FILE write routed expert ids (raw I32)\n");
+        "  --dump-experts FILE write routed expert ids (raw I32)\n"
+        "  --dump-attn FILE    write each attention scan's queries and results, for tools/igpu_attn\n"
+        "  --dump-attn-from N  only scans at position N or later\n"
+        "  --dump-kv FILE      write the attention layers' KV cells at the end of the run\n");
     exit(2);
 }
 
@@ -97,6 +100,9 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--dump-logits")) a.dump_logits = VAL();
         else if (!strcmp(s, "--dump-layers")) a.dump_layers = VAL();
         else if (!strcmp(s, "--dump-experts")) a.dump_experts = VAL();
+        else if (!strcmp(s, "--dump-attn")) a.dump_attn = VAL();
+        else if (!strcmp(s, "--dump-attn-from")) a.dump_attn_from = atoi(VAL());
+        else if (!strcmp(s, "--dump-kv")) a.dump_kv = VAL();
         else usage();
 #undef VAL
     }
@@ -349,6 +355,9 @@ int main(int argc, char **argv) {
     if (a.dump_layers && !(f_layers = fopen(a.dump_layers, "wb"))) die_errno("open %s", a.dump_layers);
     if (a.dump_experts && !(f_experts = fopen(a.dump_experts, "wb"))) die_errno("open %s", a.dump_experts);
     model_set_debug(m, f_layers, f_experts);
+    FILE *f_attn = NULL;
+    if (a.dump_attn && !(f_attn = fopen(a.dump_attn, "wb"))) die_errno("open %s", a.dump_attn);
+    model_set_attn_dump(m, f_attn, a.dump_attn_from);
 
     prompt_cache *pc = NULL;
     if (a.prompt_cache_path) {
@@ -520,6 +529,13 @@ int main(int argc, char **argv) {
     if (f_logits) fclose(f_logits);
     if (f_layers) fclose(f_layers);
     if (f_experts) fclose(f_experts);
+    if (f_attn) fclose(f_attn);
+    if (a.dump_kv) {
+        FILE *f = fopen(a.dump_kv, "wb");
+        if (!f) die_errno("open %s", a.dump_kv);
+        model_dump_kv(m, f);
+        fclose(f);
+    }
     free(ids);
     free(sbuf);
     free(logits);
