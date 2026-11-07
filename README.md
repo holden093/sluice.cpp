@@ -2,7 +2,7 @@
 
 A C inference engine for Qwen3.6-35B-A3B (GGUF arch `qwen35moe`), built for one laptop: Core Ultra 7 258V, 32 GiB RAM, PCIe 4 NVMe. It keeps routed experts in a fixed-size RAM cache and streams the rest from NVMe with `O_DIRECT`, so its memory use is set by you and page-cache eviction cannot slow it down.
 
-The CLI generates text, reuses a shared prompt prefix between runs with `--prompt-cache FILE`, holds a memory target with `--mem-target-gib`, and can draft with the MTP head using `--draft-max`. A server and iGPU offload are not implemented. See the [plan](docs/plan.md).
+The CLI generates text, reuses a shared prompt prefix between runs with `--prompt-cache FILE`, holds a memory target with `--mem-target-gib`, and can draft with the MTP head using `--draft-max`. A server and iGPU offload are not implemented: the iGPU trial in `tools/igpu_attn.c` found the attention scan 5.4x faster alone, but not reliably faster while the CPU runs inference beside it. See the [plan](docs/plan.md).
 
 ## Build and run
 

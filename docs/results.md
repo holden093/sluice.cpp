@@ -349,6 +349,93 @@ Other steps:
 
 Toolchain, checked on PATH: `glslc`, `glslangValidator`, `spirv-as`, `spirv-val`, `clspv` and `dxc` are all absent. `vulkaninfo`, `/usr/include/vulkan/vulkan.h`, `libvulkan.so.1` and the Intel Mesa driver are present. The plan says to ask before adding a shader compiler, so nothing was installed, and files inside container image layers were not used. No trial was run.
 
+### Trial, 2026-11-07
+
+**Go/no-go: FAILED. Not integrated.** The estimated generation gain at 32K is +28%, just over the 25% gate, but its rounds range from -17% to +121%. Prefill gets slower with the GPU busy. Sustained speed did not hold. The test stays in `tools/`.
+
+Candidate confirmed: the attention KV scan. At 32K cells it is 71-75 ms of about 145 ms per generated token in this session's runs, about half. Prompt batches and the LM head were not chosen, for the reasons above.
+
+Toolchain, per the user's decision: shaders compile in a container, and nothing was installed on the host. `tools/igpu/build_shaders.sh` runs `podman run --rm --network=host --security-opt label=disable -v tools/igpu:/src docker.io/library/alpine:3.22` with `apk add glslang spirv-tools`, then `glslangValidator -V --target-env vulkan1.2` and `spirv-val` on each shader (glslang 11:15.2.0). Only `tools/igpu` is mounted. The `.spv` files are committed next to their sources.
+
+Device: `Intel(R) Graphics (LNL)`, integrated, Mesa 26.2.5, picked by device type. llvmpipe is skipped. The GPU test ran on the host.
+
+What was built:
+- `tools/igpu_attn.c`: the scan on the GPU in 5 compute shaders (score, reduce, softmax, mix, mix_sum), and on the CPU with the engine's kernels and chunking. All scans of one layer go in one submission. It verifies or measures. ctest runs `igpu_attn --synthetic`, which skips with code 77 when there is no integrated GPU.
+- `engine --dump-attn FILE --dump-attn-from N --dump-kv FILE`: exports each attention scan's queries and results, and the attention layers' KV. The compute path is unchanged, and the reference test still passes.
+- `tools/igpu_bench.py`: alternated rounds, with load, package temperature, GPU clock, throttle reasons and battery recorded for each run.
+
+Data, kept under `build/igpu/`:
+- `real8k`: a real 8,192-token prompt (README, plan, results, `model.c`), then 30 greedy tokens. Scans from position 7,680 on: 310 records, 86,720 heads.
+- `fill32k`: the code prompt filled to 32,768 cells with `--bench-fill-context`, then 12 tokens.
+
+**Results against the CPU** (`python3 -I tools/igpu_bench.py verify`). The tool's CPU scan equals the engine exactly, with a difference of 0. Between GPU and CPU, each 8-head group is compared:
+
+| Data | Largest abs difference | Largest difference / head max | Lowest cosine |
+|---|---|---|---|
+| real8k | 2.890e-04 | 5.423e-05 | 1.000000000 |
+| fill32k | 2.127e-03 | 1.683e-04 | 0.999999997 |
+| synthetic, ctest | 1.825e-07 | 2.214e-06 | 1.000000000 |
+
+The GPU `exp` is not libm `expf`, so any integration would still have to pass the reference test.
+
+**Zero-copy works.** `VK_EXT_external_memory_host` imports an ordinary `mmap` buffer as memory type 1 (device-local, host-visible, coherent). The CPU writes the KV after import, and the GPU reads it correctly with no copy or flush. GPU alone at 32K, 3 rounds: import 14.69 (14.62-15.46) ms, Vulkan allocation with host caching 14.36 (14.35-14.60), without caching 14.28 (14.16-14.36). There is no difference, so import is used.
+
+**The operation alone**, ms per token over all 10 attention layers, 3 alternated rounds of 20 s each, load 3-7, package 61-86 C (`alone`, `batch`):
+
+| Cells | CPU decode | GPU decode | GPU decode, 15 ms gap per layer | CPU, 16-token batch | GPU, 16-token batch |
+|---|---|---|---|---|---|
+| 8,192 | 27.87 (18.42-29.77) | 4.94 (4.93-5.02) | 17.20 (17.00-17.33) | 7.55 (6.91-7.69) | 2.33 (2.20-2.34) |
+| 32,768 | 78.53 (76.50-82.56) | 14.57 (12.44-14.64) | 38.63 (38.45-39.14) | 30.14 (29.72-30.21) | 10.55 (10.08-10.56) |
+| 131,072 | 290.79 (238.87-302.19) | 53.41 (45.65-55.63) | 83.63 (83.60-113.08) | 120.33 (116.41-120.60) | 40.42 (40.38-42.50) |
+
+Alone, the GPU is 5.4x faster at decode and 2.9x faster in batches. With gaps between layers, as the engine would leave them, it gets about 2.6x slower: the clock drops while idle and has to ramp up again.
+
+**Concurrent, generation.** The engine generated 60 tokens at a filled context (`--mem-target-gib 16`, warm) while the tool ran the GPU scan alongside it on the same KV. The estimate replaces the engine's measured CPU scan time with the GPU loop's measured time during the same run: `1000 / (ms per token - CPU scan ms + GPU scan ms)`. This is an estimate, not a run of an integrated engine.
+
+3 alternated rounds, load 8-12 (`concurrent`):
+
+| Cells | Engine alone tok/s | With GPU always busy, measured | Estimate | With GPU paced (15 ms gap), measured | Estimate |
+|---|---|---|---|---|---|
+| 8,192 | 6.58 (3.88-11.89) | 3.41 (2.78-8.99) | 3.98 | 10.37 (5.09-11.36) | 10.66 |
+| 32,768 | 6.07 (5.83-6.80) | 2.68 (2.47-3.67) | 3.83 | 3.30 (2.79-6.32) | 4.13 |
+| 131,072 | 2.26 (1.75-2.97) | 1.19 (0.82-1.89) | 2.26 | 1.57 (1.52-2.76) | 2.89 |
+
+A GPU that is always busy roughly halves the engine. Its CPU scan grows from 75 to 130 ms at 32K, and the throttle reports `pl1`: the two share the power budget and memory bandwidth.
+
+The paced setting matters most, so it was repeated at 32K for 8 alternated rounds, with the 9 ms gap measured as the engine's non-scan time per attention layer. Load 8-11 (`paired`):
+
+| Setting | Gen tok/s | CPU scan ms/token | GPU scan ms/token, concurrent | Peak temp C |
+|---|---|---|---|---|
+| Engine alone | 6.88 (4.31-7.90) | 71.03 (60.23-87.24) | n/a | 84 (73-92) |
+| Engine + paced GPU | 6.57 (3.53-7.67) | 72.91 (60.42-97.43) | 32.91 (32.40-34.33) | 86 (72-91) |
+
+The estimate is 8.81 (4.54-9.75) tok/s against 6.88, which is **+28%**. Per round, against that round's engine-alone run, the change ranges from -17% to +121%. Under load the GPU scan is 32.9 ms, against 14.6 ms alone.
+
+**Concurrent, prefill.** The long prompt (1,314 tokens, warm) ran with the GPU running 16-token batches alongside (`prefill`, `prefill_paced`). The scan is only 0.5 s of a 28-31 s prompt here, so there is little to gain. The GPU work slows the CPU instead:
+
+| Setting | Prompt tok/s |
+|---|---|
+| Alone, 3 rounds | 46.09 (42.57-47.09) |
+| GPU batches at 8K / 32K / 128K, never idle | 31.04 / 30.43 / 34.59 |
+| Alone, 5 rounds | 41.66 (41.10-45.25) |
+| GPU batches at 16K, paced 34 ms per layer | 37.62 (36.98-44.80) |
+
+Prefill would have to keep its scan on the CPU, with the GPU idle, to avoid a loss. A 32K fill would gain at most the scan share of its prompt time, which was not measured on a real 32K prompt.
+
+**Sustained**, engine generating 300 tokens per run at 32K cells with the GPU loop running alongside (`sustained 20`, `sustained_full 15`):
+
+| Run | Minutes | Gen tok/s by run | CPU scan ms | GPU scan ms | Power |
+|---|---|---|---|---|---|
+| Paced GPU | 0-16 | 6.2-7.8, flat | 61-77 | 32.2-34.4 | charging |
+| Paced GPU | 16-21 | 5.76, 4.98, 4.87, 5.57 | 71-85 | GPU loop exited at 17.5 min | charger stopped at 80% |
+| GPU never idle | 0-16 | 6.42, falling to 3.36-3.97 | 67, rising to 106-114 | 19-38 | on battery, `pl1` |
+
+Speed did not hold in either run. In the paced run, the engine slowed at about 16 minutes while the GPU loop was still running, and it stayed slow after the loop stopped, so the GPU alone does not explain the drop. Why the GPU loop exited is unknown: the driver kept only its `TICK` lines, the kernel log shows no GPU error, and there was no core dump. The same loop run alone for 22 minutes (`igpu_attn --bench gpu --cells 32768 --gap-us 9000 --seconds 1320`) finished normally with `rc=0`, a median of 39.99 ms per token, and 30 s medians of 29-44 ms.
+
+Power during the trial: the battery charged at 20-32 W from 9% to 80%, then read "Not charging" at 0 W, which looks like a charge limit. Cores ran at 2.3-4.3 GHz, so these numbers are not comparable with the power-limited runs above.
+
+What was left undone: no integration, since the gate failed. There was no run at a real 32K prompt, and filled cells repeat the first 32 tokens, though the real 8K data matched just as well.
+
 Later fix to Phase 3: a checkpoint is now also taken just before a prompt's last token, so resending an identical prompt reuses all but that token. `tests/test_prompt_cache.c` covers it.
 
 ## Phase 7 sustained run: cut short by power loss
@@ -405,7 +492,7 @@ Engine short-prompt speed includes reading experts from NVMe, and llama.cpp's ha
 - Phase 6: 3.5 GB/s not reached, about 3.0-3.1 GB/s, and no prompt time gain.
 - Phase 7: no recommended default context, since nothing reached the floor while power-limited. Stress pressure was not zero. Sustained run incomplete.
 - Phase 8: go/no-go failed. Prose acceptance at length 3 is 8.6 points above the reference, outside the 5-point check. A real smaller head pool and the long-context rerun were not run.
-- Phase 9: not run. It needs a decision on a shader compiler.
+- Phase 9: go/no-go failed. The GPU scan is 5.4x faster alone, but the estimated generation gain under concurrent load is +28% with a -17% to +121% spread, prefill gets slower with the GPU busy, and sustained speed did not hold. Not integrated.
 
 ## User decisions after the final comparison
 
