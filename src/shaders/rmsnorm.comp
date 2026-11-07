@@ -13,12 +13,14 @@ layout(push_constant) uniform P {
     uint64_t x, y, w, add, sum, mul;
     uint n, inner, x_outer, x_inner, y_outer, y_inner;
     float eps, post;
+    uint rows;
 } p;
 
 shared float red[256];
 
 void main() {
     const uint t = gl_LocalInvocationIndex, r = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u;
+    if (r >= p.rows) return;
     const uint xo = (r / p.inner) * p.x_outer + (r % p.inner) * p.x_inner;
     const uint yo = (r / p.inner) * p.y_outer + (r % p.inner) * p.y_inner;
     Floats X = Floats(p.x);

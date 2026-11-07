@@ -279,9 +279,9 @@ static uint32_t groups(size_t n, size_t size) { return (uint32_t)((n + size - 1)
 
 // Input quantization for a weight type: Q8_0, or Q8_K for the K and IQ types.
 static void quant(gpu *g, VkCommandBuffer c, uint32_t wtype, uint64_t x, int rows, int dim, int x_stride, uint64_t qs, uint64_t d) {
-    struct { uint64_t x, qs, d; uint32_t dim, x_stride, op; } p = {x, qs, d, (uint32_t)dim, (uint32_t)x_stride, wtype == T_Q8_0};
+    struct { uint64_t x, qs, d; uint32_t dim, x_stride, op, rows; } p = {x, qs, d, (uint32_t)dim, (uint32_t)x_stride, wtype == T_Q8_0, (uint32_t)rows};
     if (dim % 256) die("gpu: quantized input of %d values", dim);
-    run(g, c, P_QUANT, &p, sizeof p, (uint32_t)(dim / 256), (uint32_t)rows, 1);
+    run(g, c, P_QUANT, &p, sizeof p, (uint32_t)(dim / 256), rows < 65535 ? (uint32_t)rows : 65535u, groups((size_t)rows, 65535));
 }
 
 typedef struct {
@@ -342,12 +342,15 @@ typedef struct {
     uint64_t x, y, w, add, sum, mul;
     uint32_t n, inner, x_outer, x_inner, y_outer, y_inner;
     float eps, post;
+    uint32_t rows;
 } rms_push;
 
 static void rmsnorm(gpu *g, VkCommandBuffer c, rms_push p, int rows) {
     if (!p.inner) p.inner = 1;
     if (p.post == 0) p.post = 1.0f;
-    run(g, c, P_RMS, &p, sizeof p, (uint32_t)rows, 1, 1);
+    p.rows = (uint32_t)rows;
+    // Rows past 65535 go to group y, as r = x + y * 65535 in the shader.
+    run(g, c, P_RMS, &p, sizeof p, rows < 65535 ? (uint32_t)rows : 65535u, groups((size_t)rows, 65535), 1);
 }
 
 // Rows of n values, each normed with w.
@@ -357,7 +360,8 @@ static rms_push rms_rows(uint64_t x, uint64_t y, const float *w_host, const gpu 
 
 static void ew(gpu *g, VkCommandBuffer c, int op, uint64_t x, uint64_t y, uint64_t b, uint64_t cc, size_t n, int d) {
     struct { uint64_t x, y, b, c; uint32_t n, d, op; } p = {x, y, b, cc, (uint32_t)n, (uint32_t)d, (uint32_t)op};
-    run(g, c, P_EW, &p, sizeof p, groups(n, 256), 1, 1);
+    const uint32_t gx = groups(n, 256);
+    run(g, c, P_EW, &p, sizeof p, gx < 65535 ? gx : 65535u, groups(gx, 65535), 1);
 }
 
 static size_t scan_floats(int max_kv, int dim) {

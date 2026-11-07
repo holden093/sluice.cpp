@@ -665,3 +665,17 @@ So the cost at full context is **0.48 GiB more GPU working memory** (0.88 agains
 The model file on btrfs (`/var`, `compress=zstd:1,ssd,discard=async`), checked with `filefrag -v` (`compsize` needs root):
 - 12.9 MiB of 17.4 GB is in compressed extents (128 KiB each, scattered). The rest is in 194 uncompressed extents, mean 89 MiB, largest 914 MiB. No `+C` (nodatacow) attribute, so btrfs verifies a crc32c for each 4 KiB block read.
 - btrfs has no counterpart to ZFS `recordsize`. Extents are variable and already large here, so a file-level "chunk size" would not change how experts are read. What does matter is the size and number of reads in flight: each expert is 3 `pread`s of 0.2-0.6 MB with `O_DIRECT`, at most 8 at once (the pool threads). The device takes at most 256 KiB per request (`max_sectors_kb`), with `nr_requests` 1023. Phase 6 measured 3.0-3.1 GB/s. The next step is in plan Phase 10.
+
+## Prompt batch 4096 and 8192
+
+At `-b 4096` the GPU path stopped with `gpu: dispatch of 65536 x 1 x 1 groups`, and at 8192 with 131072 groups, because elementwise, norm and quantization dispatches had one group per row or per 256 values. They now spread over a second grid dimension (`ew`, `rmsnorm`, `quant`, with a row bound in the shader). `test_gpu`: PASS. 16 tokens after the 8,192-token prompt are byte-identical at `-b 2048` and `-b 8192`.
+
+The 8,192-token real prompt (`build/igpu/real8k.ids`, see Phase 9) at `-c 131072`, `--cache-mib 8192`, 2 alternated rounds, load 2.8-5.0:
+
+| `-b` | GPU activations and scratch | Peak RSS | Prompt tok/s | NVMe read | I/O s | GPU s |
+|---|---|---|---|---|---|---|
+| 2048 | 0.88 GiB | 13.38 GiB | 116.86, 111.55 | 28.68 GiB | 12.30, 13.56 | 57.28, 59.05 |
+| 4096 | 1.52 GiB | 14.02 GiB | 120.64, 114.29 | 18.97 GiB | 8.09, 9.51 | 59.37, 61.62 |
+| 8192 | 2.79 GiB | 15.27-15.29 GiB | 117.91, 111.83 | 13.31 GiB | 6.29, 7.53 | 62.63, 65.31 |
+
+Larger batches read less from NVMe, but GPU time grows by about as much, so the total barely changes: +2-3% at 4096 for 0.64 GiB more, nothing at 8192 for 1.91 GiB more. **The default stays 2048.** At this prompt length, prefill is GPU-bound (about 57 s of GPU time against 12 s of I/O), so plan Phase 10 Steps 4-5 (matrix kernels) matter more than the batch size. Step 2 (prefetch) would hide the remaining I/O at any batch size.

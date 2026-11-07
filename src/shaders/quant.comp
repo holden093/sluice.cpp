@@ -6,17 +6,19 @@
 //     iscale = -127 / mx, q = round_even(iscale * x) capped at 127, d = 1 / iscale.
 //   Q8_0 (op 1), 32 values: d = f16(amax / 127), q = round_even(x * 127 / amax). The
 //     scale is stored as the float value of its f16, which is what the dot products use.
-// Group x is a group of 256 values in the row, group y the row. 256 threads, one per value.
+// Group x is a group of 256 values in the row, groups y and z the row (y + z * 65535).
+// 256 threads, one per value.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 
-layout(push_constant) uniform P { uint64_t x, qs, d; uint dim, x_stride, op; } p;
+layout(push_constant) uniform P { uint64_t x, qs, d; uint dim, x_stride, op, rows; } p;
 
 shared float amax_s[256];
 shared uint idx_s[256];
 
 void main() {
-    const uint t = gl_LocalInvocationIndex, row = gl_WorkGroupID.y;
+    const uint t = gl_LocalInvocationIndex, row = gl_WorkGroupID.y + gl_WorkGroupID.z * 65535u;
+    if (row >= p.rows) return;
     const uint i = gl_WorkGroupID.x * 256 + t;
     const float v = Floats(p.x).f[row * p.x_stride + i];
     const uint block = p.op == 0 ? 256u : 32u;
