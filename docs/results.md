@@ -936,8 +936,50 @@ Conclusions:
   threads.
 - Governor-minimum need (2.97 GB/s average, 3.95 worst layer; probe header 3.00 and 3.97): `pool 8`
   (3.00) just meets the average and not the worst layer; settings at depth 16 (3.98, 4.01) meet
-  both by a few percent; depth 32 and 64 (4.78-4.82) meet both with 20% to spare.
+  both by about 1%; depth 32 and 64 (4.78-4.82) meet both with 20% to spare.
 - `--cache-mib 8192` need measured in S1: 1.12 GB/s (real8k warm) and 1.51 GB/s (long warm) are met
   by every setting from depth 2 up (1.6 GB/s), and by `pool 8`.
 
 Prefill is unchanged by this step and is still 256 tok/s short of 400.
+
+## Phase 10 Step 3b: batch expert reads through reader threads
+
+Design: each `expert_cache` owns 32 plain pthreads (`EC_READERS`), created in `ec_create` with an
+explicit affinity of every online CPU (without it they inherit CPU 0, because `pool_create` pins its
+caller) and stopped and joined in `ec_destroy`. They sleep on a condition variable between runs. A
+batch `ec_acquire` with misses (`in_batch` 1) and every `ec_prefetch` publish their `load_task`
+list, wake the readers, which claim tasks from an atomic counter, and wait until every reader has
+finished the run. `in_batch` 0 acquires (decode) still use `pool_run`, so single-token code is the
+base's. Slot layout, LRU, prefetch rules and `ec_memory` are unchanged.
+
+Checks: `test_expert_cache` (T14 now asserts the memory release in `ec_prefetch`; T15: 192 reads per
+layer, 24 rounds of batch acquire, prefetch, shrink and grow, thread count restored after
+`ec_destroy`) and all 13 ctest tests pass, including `reference` and `reference_gpu`. Stdout and
+logits equal the base (05db139) for the 1,314-token prompt and `real8k.ids`, with `--cache-mib 8192`
+and with `--mem-target-gib 16`. During a real8k prompt each of the 3 caches has 32 reader threads
+allowed on CPUs 0-7, and the engine pool workers keep one CPU each, as at base.
+
+`bench.py prefill 4`, new against base, median tok/s and `io` stage seconds (best prefill in the
+run: 135.56 tok/s, 2.95x short of 400, 264 tok/s):
+
+| setting | new tok/s | base tok/s | new io | base io |
+|---|---|---|---|---|
+| long warm, governor 16 | 120.44 | 114.11 | 1.73 | 2.33 |
+| long cold, governor 16 | 103.71 | 94.85 | 2.74 | 4.07 |
+| real8k warm, governor 16 | 116.27 | 114.92 | 5.42 | 5.81 |
+| real8k cold, governor 16 | 112.04 | 104.95 | 7.95 | 12.48 |
+| long warm, 8192 fixed | 129.50 | 133.46 | 0.00 | 0.00 |
+| long cold, 8192 fixed | 127.97 | 129.31 | 0.01 | 0.01 |
+| real8k warm, 8192 fixed | 121.80 | 122.12 | 0.00 | 0.00 |
+| real8k cold, 8192 fixed | 121.37 | 120.90 | 0.07 | 0.03 |
+
+With the governor, prefill is 1% to 9% faster and `io` time falls 7% to 36%. With 8192 MiB fixed it
+is within 1% except long warm, 3% lower in these 4 reps (new range 124.20-132.25, base
+132.00-134.28); a re-measurement with 6 reps (`bench.py prefill 6 'long warm' '8192'`, review) gave
+new 132.00 (94.01-134.06) against base 131.93 (124.84-134.21) tok/s, prompt hit 100%, `io` 0.00 s
+both, `p:gpu` 9.72 against 9.75 s: equal. With all hits the readers do no reads there. Generation at 8K (4 reps): governor 16 15.71 against 15.54 tok/s; fixed 8192 15.23
+against 15.41 (the new range has one low rep, 7.36; base's lowest is 10.87).
+
+Go/no-go: prefill is faster where reads block (governor), `reference_gpu` passes, and 8K generation
+is equal within the ranges. Prefill is still far from 400 tok/s; reads are not its main cost any
+more (`p:gpu` is 9-10 s of the 1,314-token prompt).

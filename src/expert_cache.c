@@ -4,12 +4,16 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #define SECTOR 4096u
 #define NIL (-1)
+#define EC_READERS 32
 
 typedef struct {
     int layer, expert; // owner, or layer == NIL when free
@@ -17,8 +21,22 @@ typedef struct {
     int pinned, fresh, prefetched;
 } slot;
 
+typedef struct load_ctx load_ctx;
+static void *reader_main(void *arg);
+
 struct expert_cache {
     pool *pool;
+    // Reader threads for batch reads and prefetches: plain threads on every CPU, asleep between runs.
+    pthread_t readers[EC_READERS];
+    int n_readers;
+    pthread_mutex_t rmu;
+    pthread_cond_t rwake, rdone;
+    int stop;
+    long run_id;             // bumped for each run, under rmu
+    const load_ctx *run_ctx; // the run's context
+    int run_tasks;           // its task count
+    atomic_int run_next;     // next unclaimed task
+    int run_pending;         // readers that have not finished the current run, under rmu
     int fd;
     int n_layers, n_experts;
     expert_layer_spec *specs;
@@ -116,10 +134,38 @@ expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, i
     c->pf_slot = xmalloc((size_t)n_experts * sizeof(int));
     c->stats.slots = c->n_slots;
     c->stats.slot_bytes = slot_bytes;
+
+    pthread_mutex_init(&c->rmu, NULL);
+    pthread_cond_init(&c->rwake, NULL);
+    pthread_cond_init(&c->rdone, NULL);
+    // Without an explicit mask the readers would inherit the creating thread's single CPU.
+    cpu_set_t all;
+    long n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n_cpu < 1) n_cpu = 1;
+    CPU_ZERO(&all);
+    for (long i = 0; i < n_cpu && i < CPU_SETSIZE; i++) CPU_SET((int)i, &all);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    const int aerr = pthread_attr_setaffinity_np(&attr, sizeof all, &all);
+    if (aerr) { errno = aerr; die_errno("pthread_attr_setaffinity_np expert reader"); }
+    for (int i = 0; i < EC_READERS; i++) {
+        const int err = pthread_create(&c->readers[i], &attr, reader_main, c);
+        if (err) { errno = err; die_errno("pthread_create expert reader"); }
+        c->n_readers++;
+    }
+    pthread_attr_destroy(&attr);
     return c;
 }
 
 void ec_destroy(expert_cache *c) {
+    pthread_mutex_lock(&c->rmu);
+    c->stop = 1;
+    pthread_cond_broadcast(&c->rwake);
+    pthread_mutex_unlock(&c->rmu);
+    for (int i = 0; i < c->n_readers; i++) pthread_join(c->readers[i], NULL);
+    pthread_mutex_destroy(&c->rmu);
+    pthread_cond_destroy(&c->rwake);
+    pthread_cond_destroy(&c->rdone);
     close(c->fd);
     munmap(c->mem, (size_t)c->max_slots * c->slot_bytes);
     free(c->free_slots);
@@ -172,12 +218,12 @@ static void drop_prefetched(expert_cache *c) {
     c->n_pf = 0;
 }
 
-typedef struct {
+struct load_ctx {
     expert_cache *c;
     int layer;
     const int *slots;
     const int *experts;
-} load_ctx;
+};
 
 // Thread-safe: each slice has one writer, and a task only touches its slot.
 static void load_task(void *arg, int task, int thread) {
@@ -199,6 +245,42 @@ static void load_task(void *arg, int task, int thread) {
     uint64_t span = aligned_span(off, bytes);
     uint8_t *dst = c->mem + (size_t)l->slots[idx] * c->slot_bytes + start;
     read_full(c->fd, dst, (size_t)span, base);
+}
+
+static void *reader_main(void *arg) {
+    expert_cache *c = arg;
+    long seen = 0;
+    pthread_mutex_lock(&c->rmu);
+    for (;;) {
+        while (!c->stop && c->run_id == seen) pthread_cond_wait(&c->rwake, &c->rmu);
+        if (c->stop) break;
+        seen = c->run_id;
+        const load_ctx *l = c->run_ctx;
+        const int tasks = c->run_tasks;
+        pthread_mutex_unlock(&c->rmu);
+        for (;;) {
+            const int t = atomic_fetch_add(&c->run_next, 1);
+            if (t >= tasks) break;
+            load_task((void *)l, t, 0);
+        }
+        pthread_mutex_lock(&c->rmu);
+        if (--c->run_pending == 0) pthread_cond_signal(&c->rdone);
+    }
+    pthread_mutex_unlock(&c->rmu);
+    return NULL;
+}
+
+// Runs load_task for tasks 0..tasks-1 on the reader threads and returns when all have finished.
+static void readers_run(expert_cache *c, const load_ctx *l, int tasks) {
+    pthread_mutex_lock(&c->rmu);
+    c->run_ctx = l;
+    c->run_tasks = tasks;
+    atomic_store(&c->run_next, 0);
+    c->run_pending = c->n_readers;
+    c->run_id++;
+    pthread_cond_broadcast(&c->rwake);
+    while (c->run_pending) pthread_cond_wait(&c->rdone, &c->rmu);
+    pthread_mutex_unlock(&c->rmu);
 }
 
 void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch, expert_ptrs *out) {
@@ -247,7 +329,8 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
     if (nmiss) {
         load_ctx l = {c, layer, miss_slot, miss_expert};
         double t0 = now_sec();
-        pool_run(c->pool, load_task, &l, nmiss * 3);
+        if (in_batch) readers_run(c, &l, nmiss * 3);
+        else pool_run(c->pool, load_task, &l, nmiss * 3);
         c->stats.io_seconds += now_sec() - t0;
         for (int m = 0; m < nmiss; m++) {
             int e = miss_expert[m];
@@ -317,7 +400,7 @@ void ec_prefetch(expert_cache *c, int layer, const int *ids, int n) {
     const expert_layer_spec *sp = &c->specs[layer];
     load_ctx l = {c, layer, load_slot, load_expert};
     double t0 = now_sec();
-    pool_run(c->pool, load_task, &l, nload * 3);
+    readers_run(c, &l, nload * 3);
     c->stats.prefetch_seconds += now_sec() - t0;
     for (int m = 0; m < nload; m++) {
         const int e = load_expert[m];

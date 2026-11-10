@@ -9,6 +9,7 @@
 // of a layer's experts are resident together. Eviction is LRU, except that during
 // multi-token batches a newly loaded expert becomes the next eviction candidate.
 // A prompt touches nearly every expert, and this stops it flushing the hot set.
+// Batch reads and prefetches use 32 reader threads per cache; single-token reads use the pool.
 
 typedef struct expert_cache expert_cache;
 

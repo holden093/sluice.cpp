@@ -36,6 +36,39 @@ static void check_expert(const expert_ptrs *e, int layer, int id) {
     check(e->down, specs[layer].down_off + (uint64_t)id * DOWN, DOWN);
 }
 
+static void check_expert2(const expert_ptrs *e, const expert_layer_spec *sp, int layer, int id, int g, int u, int d) {
+    check(e->gate, sp[layer].gate_off + (uint64_t)id * g, (size_t)g);
+    check(e->up, sp[layer].up_off + (uint64_t)id * u, (size_t)u);
+    check(e->down, sp[layer].down_off + (uint64_t)id * d, (size_t)d);
+}
+
+static int proc_threads(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    char line[256];
+    int n = -1;
+    assert(f);
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "Threads: %d", &n) == 1) break;
+    }
+    fclose(f);
+    assert(n > 0);
+    return n;
+}
+
+// The kernel drops a joined thread from the count a moment after the join: wait until the count
+// has not changed over 10 reads 5 ms apart (at most about 2 s).
+static int stable_threads(void) {
+    int last = proc_threads(), same = 0;
+    for (int i = 0; i < 400 && same < 10; i++) {
+        usleep(5000);
+        const int n = proc_threads();
+        if (n == last) same++;
+        else { last = n; same = 0; }
+    }
+    assert(same == 10 && "thread count did not settle");
+    return last;
+}
+
 static void request(expert_cache *c, int layer, const int *ids, int n, int batch) {
     expert_ptrs out[N_EXPERTS];
     ec_acquire(c, layer, ids, n, batch, out);
@@ -382,13 +415,72 @@ int main(int argc, char **argv) {
     // T14 (X1): a prefetch frees the unused slots of the previous one.
     expert_cache *p14 = ec_create(p, path, slot * 8, N_LAYERS, N_EXPERTS, specs);
     ec_prefetch(p14, 0, all, 4);
+    size_t rss14_before = statm_rss();
     ec_prefetch(p14, 1, hot, 2);
+    size_t rss14_after = statm_rss();
+    printf("rss %zu -> %zu KiB after the second prefetch\n", rss14_before >> 10, rss14_after >> 10);
+    assert(rss14_after + 32 * 1024 <= rss14_before && "a prefetch must return the dropped slots' memory");
     s = ec_stats(p14);
     assert(s.slots_used == 2 && s.evictions == 0 && s.prefetched == 6 && "only the second prefetch stays");
     request(p14, 0, all, 4, 0);
     s = ec_stats(p14);
     assert(s.misses == 4 && s.hits == 0 && "the first prefetch's experts were freed");
     ec_destroy(p14);
+
+    // T15: more reads per layer (192) than reader threads, many rounds, shrink and grow, and the
+    // reader threads are gone after ec_destroy.
+    enum { E2 = 64, L2 = 4, G2 = 700, U2 = 900, D2 = 1100 };
+    expert_layer_spec sp2[L2];
+    uint64_t off2 = 777;
+    for (int l = 0; l < L2; l++) {
+        sp2[l].gate_off = off2; sp2[l].gate_bytes = G2; off2 += (uint64_t)G2 * E2 + 13;
+        sp2[l].up_off = off2; sp2[l].up_bytes = U2; off2 += (uint64_t)U2 * E2 + 29;
+        sp2[l].down_off = off2; sp2[l].down_bytes = D2; off2 += (uint64_t)D2 * E2 + 7;
+    }
+    char path2[4100];
+    snprintf(path2, sizeof path2, "%s.tmp2", argv[0]);
+    size_t size2 = (size_t)off2 + 8192;
+    uint8_t *data2 = xmalloc(size2);
+    for (size_t i = 0; i < size2; i++) data2[i] = byte_at(i);
+    f = fopen(path2, "wb");
+    if (!f || fwrite(data2, 1, size2, f) != size2) die_errno("write %s", path2);
+    fclose(f);
+    free(data2);
+
+    int all64[E2];
+    for (int e = 0; e < E2; e++) all64[e] = e;
+    int threads_before = stable_threads();
+    const size_t slot2 = 3 * (4096 + 4096);
+    expert_cache *q2 = ec_create(p, path2, slot2 * 192 + slot2 / 2, L2, E2, sp2);
+    assert(ec_stats(q2).slot_bytes == slot2 && ec_stats(q2).slots == 192);
+    expert_ptrs o2[E2];
+    for (int r = 0; r < 24; r++) {
+        const int l = r % L2, nx = (r + 1) % L2;
+        ec_acquire(q2, l, all64, E2, 1, o2);
+        for (int e = 0; e < E2; e++) check_expert2(&o2[e], sp2, l, e, G2, U2, D2);
+        ec_release(q2);
+        ec_prefetch(q2, nx, all64, E2);
+        expert_stats a = ec_stats(q2);
+        ec_acquire(q2, nx, all64, E2, 1, o2);
+        for (int e = 0; e < E2; e++) check_expert2(&o2[e], sp2, nx, e, G2, U2, D2);
+        ec_release(q2);
+        expert_stats b = ec_stats(q2);
+        assert(b.misses == a.misses && b.hits >= a.hits + E2 && "prefetched experts hit");
+        if (r % 2) {
+            ec_set_slots(q2, E2);
+            assert(ec_stats(q2).slots == E2);
+            ec_set_slots(q2, 192);
+        }
+        int one2[1] = {(r * 7) % E2};
+        ec_acquire(q2, l, one2, 1, 1, o2);
+        check_expert2(&o2[0], sp2, l, one2[0], G2, U2, D2);
+        ec_release(q2);
+    }
+    ec_destroy(q2);
+    // The kernel drops a joined thread from the count just after the join returns: allow it a moment.
+    for (int i = 0; i < 200 && proc_threads() != threads_before; i++) usleep(5000);
+    assert(proc_threads() == threads_before && "ec_destroy must stop its reader threads");
+    unlink(path2);
 
     pool_destroy(p);
     unlink(path);
