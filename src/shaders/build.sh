@@ -17,6 +17,9 @@ podman run --rm --network=host --security-opt label=disable -v "$here:/src" dock
         build -DTYPE_$(echo $t | tr a-z A-Z) -o mm_$t.spv mm.comp
         build -DTYPE_$(echo $t | tr a-z A-Z) -DNT=1 -o mv_$t.spv mm.comp
     done
+    for t in q8_0 iq3_s iq4_xs q6_k; do
+        build -DTYPE_$(echo $t | tr a-z A-Z) -o mt_$t.spv mt.comp
+    done
     for f in *.spv; do spirv-val --target-env vulkan1.3 $f; done
     ls *.spv | wc -l
 '

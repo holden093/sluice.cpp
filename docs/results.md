@@ -974,12 +974,135 @@ run: 135.56 tok/s, 2.95x short of 400, 264 tok/s):
 | real8k cold, 8192 fixed | 121.37 | 120.90 | 0.07 | 0.03 |
 
 With the governor, prefill is 1% to 9% faster and `io` time falls 7% to 36%. With 8192 MiB fixed it
-is within 1% except long warm, 3% lower in these 4 reps (new range 124.20-132.25, base
-132.00-134.28); a re-measurement with 6 reps (`bench.py prefill 6 'long warm' '8192'`, review) gave
-new 132.00 (94.01-134.06) against base 131.93 (124.84-134.21) tok/s, prompt hit 100%, `io` 0.00 s
-both, `p:gpu` 9.72 against 9.75 s: equal. With all hits the readers do no reads there. Generation at 8K (4 reps): governor 16 15.71 against 15.54 tok/s; fixed 8192 15.23
-against 15.41 (the new range has one low rep, 7.36; base's lowest is 10.87).
+is within 1% except long warm, which was re-measured with 6 reps (`bench.py prefill 6 'long warm'
+'8192'`, review): new 132.00 (94.01-134.06) against base 131.93 (124.84-134.21) tok/s, prompt hit
+100%, `io` 0.00 s both, `p:gpu` 9.72 against 9.75 s: equal. With all hits the readers do no reads
+there. Generation at 8K (4 reps): governor 16 15.71 against 15.54 tok/s; fixed 8192 15.23 against
+15.41 (the new range has one low rep, 7.36; base's lowest is 10.87).
 
 Go/no-go: prefill is faster where reads block (governor), `reference_gpu` passes, and 8K generation
 is equal within the ranges. Prefill is still far from 400 tok/s; reads are not its main cost any
 more (`p:gpu` is 9-10 s of the 1,314-token prompt).
+
+## Phase 10 Step 4: tiled matrix kernel for batches
+
+`src/shaders/mt.comp` (`mt_q8_0`, `mt_iq3_s`, `mt_iq4_xs`, `mt_q6_k`) takes batches of 64 tokens or
+more (`MT_MIN`), dense and routed experts. A group of 256 threads covers 64 weight rows by 64 input
+rows (`MT_BM`, `MT_BN`; the handoff builds expert tiles of 64 members). It walks the rows 4
+sub-blocks (`KB`) at a time: all threads decode the weight sub-blocks of the step once into shared
+memory (int8 words, scale, integer sub-scales; about 24 KiB with the IQ3_S grid), load the inputs'
+int8 words and scales, and each thread multiplies 4 rows by 4 inputs with `dotPacked4x8EXT`. The
+integer math is the same as `mm.comp`'s: per 32-value sub-block `acc += (d_w * dx) * float(lo * s_lo + hi * s_hi)`.
+For Q8_0, IQ3_S and IQ4_XS `s_lo == s_hi`, so the shader sums all 8 dot products and multiplies once
+(the same integer); Q6_K keeps `lo` and `hi` apart. Only the order of the float additions changes: one
+thread adds a (row, input) pair's sub-blocks in order, where `mm.comp` adds 16 lane partials with
+`subgroupClusteredAdd`. F32 matrices and batches under 64 tokens keep `mm.comp` (8-input tiles);
+`mv_*` and its dispatch are unchanged. Subgroups are 16 as for the other matrix kernels.
+
+Tests (`tests/test_gpu.c`, ctest `gpu_kernels`; the check now runs n = 1, 13, 64 and 97, with the
+input buffer sized by `n_ubatch` = 128): every quantized type on real weights at 64 (one whole tile)
+and 97 (a whole tile and a partial one); an expert case through `tiles`, `in_idx`, `out_idx`, a
+`table` of 4 experts and an indirect dispatch, 1, 40, 7 and 70 members (70 = one whole tile and
+one partial), permuted input and output rows, output pre-filled with NaN, for the gate and down
+matrix of layers 0, 34 and 39 (IQ3_S, IQ4_XS, Q6_K). 62 cases pass, relative difference 1e-7 to
+5e-7 against the CPU (limit 1e-5), quantized inputs identical. Fail-first
+(`failfirst.err`, in `docs/roadmap/phase10-evidence/S4/round-1/`): with the tests and the handoff
+asking for tiles of 32 (the first size tried) but still dispatching the old kernel, which does 8
+inputs per group, 28 cases failed: the 6 expert cases (inf: unwritten output rows) and the 22
+quantized dense cases at n = 64 and 97 (max difference about 1); a run with tiles of 8 on the old
+kernel (`harness-oldkernel.err`) passed all 62, so the new cases do not need the new kernel to be wrong.
+Mutations (`mut/`, each rebuilt, each fails `gpu_kernels`): T1 last sub-block of a row dropped (28
+cases fail), T2 count of a full tile in a partial tile (6, the expert cases), T3 `lo`/`hi` scales
+swapped (8, the Q6_K cases), T4 barrier between staging and use removed (28), T5 table index minus
+one (6), T6 `out_idx` row plus one (6). The restored shader and `.spv` files have the same
+SHA-256 as before the mutations (`mut/orig.sha256`, `mut/after.sha256`).
+`ctest --test-dir build` on the final code: 13 of 13 pass (`ctest.log`), including `reference`,
+`reference_gpu` and `gpu_kernels`. The 44-token prompt of `reference_gpu` is under `MT_MIN`, so it does
+not run the tiled kernel; a build with `MT_MIN` 2 run through `tests/verify_reference.sh --gpu`
+(`reference_gpu_mtmin2.log`) passes too: min logit cos 0.995843 against the noise floor 0.995361,
+routing match 0.8196 against 0.8340, top token match 1.0.
+
+Kernel timing (`GPU_CHECK_TIME=1 GPU_CHECK_NMAX=2048`, last of 6 submissions; old is
+`GPU_CHECK_OLD=1`, `mm.comp`; `kernel-timing.txt`): at n = 512 the new kernel is 2.5 to 4.4 times
+faster, at n = 2048 2.6 to 4.5 (q8_0 attn_qkv 55.96 against 19.02 ms, ssm_out 27.71 against 9.52,
+q6_k output (4099 rows) 45.85 against 12.33, IQ3_S expert gate 4.31 against 1.41, IQ4_XS expert down
+6.46 against 1.45, Q6_K expert down 7.09 against 1.70). 34 G int8 multiply-adds in 19 ms is about 1.8 T
+a second; with the scale and conversion work around every 8 dot products this vector path is
+near its ceiling, and what is left is for the XMX kernel (S5). Tuning (`tune/`, `tune.sh`),
+2048-token timing of the q8_0 qkv matrix in ms, and the long warm prompt in tok/s where measured:
+64 rows x 32 inputs x KB 8 49.1 (mapping lanes over rows) then 34.4 (lanes over a row's sub-blocks);
+64x64 KB 8 28.3; 64x64 KB 4 18.7 (219 tok/s); 64x64 KB 2 20.6; 64x128 KB 4 19.7 (200 tok/s); 64x32 KB 4
+34.8 (186 tok/s); 4x8 and 8x4 register tiles per thread 57-61 (spills); 128x64 8x4 KB 4 26.4 (189 tok/s);
+loading the next step into registers while computing 20.1; chained `dotPacked4x8AccSatEXT` 19.0 (same).
+Removing the decode or the input loads in turn changed the time by under 20%: the compute loop
+(shared-memory reads, 4 x 4 x 8 dot products and the float steps) sets the time.
+`MT_MIN` from warm prompt times (3 reps, `tune/minsweep.txt`, fixed 8 GiB): at 32 tokens the tiled
+kernel was slower (median about 0.5 against 0.4 s), at 64 and 128 equal, at 200 1.43 against 1.76 s,
+at 256 1.70 against 2.24, at 512 2.87 against 4.28; `MT_MIN` is 64.
+
+Prefill, 1,314-token prompt, warm, `--cache-mib 8192`, one run each, the power state was not logged per
+run (see below): 211-219 tok/s with the tiled kernel against 127-131 for the base build (`d0e5201`).
+`ENGINE_GPU_PROFILE=1`, long prompt, `-n 1`, cold, ms per decode averaged over 2 decodes
+(`profile-compare.txt`): matrix kernels 3257 -> 1407 ms (q8_0 1374 -> 554, IQ3_S 943 -> 422,
+IQ4_XS 714 -> 233, Q6_K 42 -> 14; F32 `mm` unchanged at 150), everything listed 4533 -> 2713 ms
+(gdn 618 -> 637, quant 270 -> 285 are the next costs).
+Greedy 32 tokens of the long prompt (`greedy-base.out`, `greedy-new.out`): the text is equal for
+the first 20 tokens and then differs ("a software library designed for running Large" against "a
+high-performance library designed for Large"); the logits of the two builds have cosine >= 0.9977
+over steps 0 to 26 (the first 26 have the same top token; step 26, a top-two gap of 0.28 in base, is
+where the top token changes and the later steps compare different contexts) (`logits-compare.txt`).
+That is the size of the noise floor of `reference_gpu` (routing flips between near-equal experts),
+not a kernel error: the matrix kernels pass `gpu_kernels` at 1e-7.
+
+Speed, run after a power outage once AC was back (`bench.py prefill 4` with `ENGINE_BASE=build/base-s4-src/build/engine`,
+`d0e5201`; raw `prefill.jsonl`, `prefill4.out`; tok/s median, new against base):
+
+| Setting | new | base | gpu stage s (new / base) |
+|---|---|---|---|
+| long warm, 8192 fixed | 213.40 (169.52-222.23) | 131.36 (110.68-133.75) | 5.90 / 9.73 |
+| long cold, 8192 fixed | 180.79 | 116.91 | 6.71 / 10.58 |
+| long warm, governor 16 | 173.72 | 116.20 | 5.28 / 8.98 |
+| long cold, governor 16 | 133.61 | 99.32 | 5.65 / 9.25 |
+| real8k warm, 8192 fixed | 207.79 | 123.50 | 38.72 / 65.52 |
+| real8k cold, 8192 fixed | 199.25 | 123.41 | 39.76 / 65.02 |
+| real8k warm, governor 16 | 170.82 | 115.37 | 36.47 / 64.12 |
+| real8k cold, governor 16 | 159.33 | 108.25 | 36.87 / 63.53 |
+
+Every setting is faster (1.3 to 1.7 times). The best prefill is 213.4 tok/s (long warm, 8192 fixed; one rep
+reached 222.2), 53% of 400 and 187 tok/s short. Load was 5-14 and the package 75-82 C, the same for both
+binaries (alternating order). Generation at 8K (4 reps, `gen8k.py`, `gen8k.out`): governor 16 15.71
+(15.44-16.63) against 15.41 (14.60-16.52) tok/s, fixed 8192 16.12 (16.03-16.13) against 16.15
+(15.99-16.24): not slower. Short prompts, prompt seconds, median of 4 (`short4-medians.txt`): code cold
+1.79 / 1.83 (fixed / governor) against 1.79 / 1.89, code warm 0.51 / 0.51 against 0.49 / 0.51 (equal within
+the ranges), long@200 cold 5.31 / 5.58 against 6.14 / 5.90, warm 1.67 / 2.56 against 1.94 / 3.17.
+Prefetch sweep (3 reps, `sweep-medians.txt`, `pf-medians.txt`): prompt seconds new against base at 512
+tokens warm fixed 3.24 / 4.59, 1024 5.15 / 8.45, 2048 8.42 / 14.99; cold fixed 6.62 / 8.26, 6.53 / 9.68,
+9.56 / 16.17. `PREFETCH_MIN_TOKENS` against the new kernel (same binary but for the constant): prefetch
+on at 512 tokens (threshold 256) is 7% faster cold (5.33 against 5.74 s) but 43% slower warm (4.52 against
+3.15 s); prefetch off at 1024 and 2048 (threshold 4096) is slower (7.65 against 6.49 s cold and 5.26 against
+5.17 warm at 1024; 11.31 against 9.57 and 8.85 against 8.41 at 2048). 1024 still holds.
+
+Where the wall time goes, warm 1,314-token prompt, `--cache-mib 8192`, new build (`ENGINE_GPU_TIMING=1`,
+new: a timestamp pair at the start and end of each of the 81 command buffers, no barriers added; one line
+per batch of 1024 rows or more; `gap-timing.txt`, 3 runs, the second line of each is the measured prompt):
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| wall prompt (decode) s | 6.82 | 6.35 | 6.12 |
+| GPU busy, sum of buffers s (A / B / head) | 4.91 (3.45 / 1.45 / 0.01) | 4.91 (3.49 / 1.41 / 0.01) | 4.85 (3.44 / 1.41 / 0.01) |
+| GPU idle between buffers s | 1.90 | 1.43 | 1.27 |
+| CPU waiting for the GPU s | 4.67 | 4.33 | 4.17 |
+| CPU handoffs (t_cpu) s | 0.32 | 0.33 | 0.30 |
+| CPU in `gpu_prefetch_layer` calls s | 1.80 | 1.67 | 1.63 |
+
+Wall = GPU busy + GPU idle (1.3-1.9 s, 21-28%); embed 0.002 s and recording 0.005 s are negligible. The
+busy time includes the barriers inside each buffer and is not the sum of kernel times (the serialized
+`ENGINE_GPU_PROFILE` total is higher). The CPU side adds up to the wall time: waiting 4.2-4.7 + handoffs
+0.3 + prefetch calls 1.6-1.8. The idle gaps happen where the GPU has finished part A and waits for the
+handoff: the handoff (about 8 ms a layer) always idles it, and the prefetch call (about 40 ms a layer;
+what it does there was not profiled further) runs after the semaphore signal, so
+if it outlasts the GPU's next part A the CPU is late to the next poll; that is the likely source of the
+1.0-1.6 s of idle beyond the handoffs, not measured separately. With the governor (prefetch off, not warm: hit rate 34-43%) the idle is 2.1-2.2 s
+against handoffs of 1.7-1.9 s, mostly NVMe reads in the handoff. So at most about 1.3-1.9 s of 6.1-6.8 s
+is recoverable by overlap (a prefetch that does not delay the poll, or a poll thread apart from it); the
+rest is GPU work: 4.9 s, of which gdn, quant and attention are the part the tiled kernel did not touch.

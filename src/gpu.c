@@ -18,6 +18,9 @@
 #define NT 8            // input rows per tile, as in mm.comp
 #define MV_ROWS 4       // weight rows per thread, as MAXR in mm.comp
 #define MM_TPR 16       // threads per weight row, as TPR in mm.comp
+#define MT_BM 64        // weight rows per group in mt.comp (BM there)
+#define MT_BN 64        // input rows per tile in mt.comp (BN there)
+#define MT_MIN 64       // batches of at least this many rows use the tiled kernel
 #define SCAN_CELLS 256  // as CELLS in attn.glsl
 #define SCAN_SCRATCH_MAX ((size_t)256 << 20)
 #define CHUNK_TARGET ((size_t)64 << 20) // expert cache memory is imported in pieces this big
@@ -29,11 +32,12 @@ extern const int gpu_spv_count;
 
 enum {
     P_QUANT, P_RMS, P_EW, P_CONV, P_GDN, P_ROPE, P_SCORE, P_REDUCE, P_SOFTMAX, P_MIX, P_ROUTE, P_COMBINE,
-    P_MM_F32, P_MM_Q8_0, P_MM_IQ3_S, P_MM_IQ4_XS, P_MM_Q6_K, P_MV_F32, P_MV_Q8_0, P_MV_IQ3_S, P_MV_IQ4_XS, P_MV_Q6_K, N_PIPES
+    P_MM_F32, P_MM_Q8_0, P_MM_IQ3_S, P_MM_IQ4_XS, P_MM_Q6_K, P_MV_F32, P_MV_Q8_0, P_MV_IQ3_S, P_MV_IQ4_XS, P_MV_Q6_K,
+    P_MT_Q8_0, P_MT_IQ3_S, P_MT_IQ4_XS, P_MT_Q6_K, N_PIPES
 };
 static const char *const pipe_names[N_PIPES] = {"quant", "rmsnorm", "ew", "conv", "gdn", "rope", "attn_score", "attn_reduce", "attn_softmax",
                                                 "attn_mix", "route", "combine", "mm_f32", "mm_q8_0", "mm_iq3_s", "mm_iq4_xs", "mm_q6_k",
-                                                "mv_f32", "mv_q8_0", "mv_iq3_s", "mv_iq4_xs", "mv_q6_k"};
+                                                "mv_f32", "mv_q8_0", "mv_iq3_s", "mv_iq4_xs", "mv_q6_k", "mt_q8_0", "mt_iq3_s", "mt_iq4_xs", "mt_q6_k"};
 
 typedef struct {
     uint8_t *host;
@@ -85,6 +89,10 @@ struct gpu {
     // ENGINE_GPU_PROFILE=1: a timestamp after every dispatch, totals per kernel at exit.
     // Each dispatch then waits for the one before, so totals are a little high.
     int profile;
+    // ENGINE_GPU_TIMING=1: a timestamp pair per command buffer, no barriers added, and a CPU/GPU time
+    // split printed after every batch of 1024 rows or more.
+    int timing;
+    VkQueryPool tq;
     VkQueryPool queries;
     uint32_t n_queries, max_queries;
     int *query_pipe;
@@ -313,29 +321,62 @@ static mm_push mm_args(const gpu *g, uint32_t type, int n_in, int n_rows, uint64
 // The tile of one input row, for single tokens.
 static int mv_pipe(uint32_t type) { return mm_pipe(type) - P_MM_F32 + P_MV_F32; }
 
+// Input rows per tile, and the kernel, for a batch of n rows: one for a single token, 8 for
+// small batches, MT_BN for batches of MT_MIN rows or more (not F32, which has no tiled kernel).
+static int tile_rows(uint32_t type, int n) {
+    if (n == 1) return 1;
+    return type != T_F32 && n >= MT_MIN ? MT_BN : NT;
+}
+
+// How many groups run along the weight rows for a kernel with that tile.
+static uint32_t batch_row_groups(int tile, int n_in, int n_rows) { return tile == MT_BN ? groups((size_t)n_rows, MT_BM) : mm_row_groups(n_in, n_rows); }
+
+// The tiled kernels have no F32 variant; tile_rows never picks MT_BN for F32.
+static int mt_pipe(uint32_t type) { return mm_pipe(type) - P_MM_Q8_0 + P_MT_Q8_0; }
+
+static int batch_pipe(uint32_t type, int tile) { return tile == 1 ? mv_pipe(type) : tile == MT_BN ? mt_pipe(type) : mm_pipe(type); }
+
 // out[t][row] = matrix row . input row t, for n rows of input.
 static void mm_dense(gpu *g, VkCommandBuffer c, const matrix *w, uint64_t x, uint64_t xd, uint64_t y, int n) {
     mm_push p = mm_args(g, w->t->type, w->n_in, w->n_out, x, xd, y, w->n_out);
     p.w = res_addr(g, w->data);
     p.n = (uint32_t)n;
-    const int nt = n == 1 ? 1 : NT;
-    run(g, c, n == 1 ? mv_pipe(w->t->type) : mm_pipe(w->t->type), &p, sizeof p, groups((size_t)n, (size_t)nt), mm_row_groups(w->n_in, w->n_out), 1);
+    const int nt = tile_rows(w->t->type, n);
+    run(g, c, batch_pipe(w->t->type, nt), &p, sizeof p, groups((size_t)n, (size_t)nt), batch_row_groups(nt, w->n_in, w->n_out), 1);
+}
+
+// Splits each expert's members start[i] .. start[i + 1] into tiles of nt, as the kernels read
+// them: tiles[k] = (expert group, first member, members, 0). Returns the number of tiles.
+static uint32_t build_tiles(uint32_t *tiles, const int *start, int n_groups, int nt) {
+    uint32_t n_tiles = 0;
+    for (int i = 0; i < n_groups; i++)
+        for (int m0 = start[i]; m0 < start[i + 1]; m0 += nt, n_tiles++) {
+            tiles[4 * n_tiles] = (uint32_t)i;
+            tiles[4 * n_tiles + 1] = (uint32_t)m0;
+            tiles[4 * n_tiles + 2] = (uint32_t)(start[i + 1] - m0 < nt ? start[i + 1] - m0 : nt);
+            tiles[4 * n_tiles + 3] = 0;
+        }
+    return n_tiles;
 }
 
 // Routed experts: tiles and tables are written by the CPU at the layer's handoff, and so is
 // the dispatch size, read from indirect.
+static void run_indirect(gpu *g, VkCommandBuffer c, int pipe, const mm_push *p, VkBuffer buf, VkDeviceSize offset) {
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipes[pipe]);
+    vkCmdPushConstants(c, g->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof *p, p);
+    vkCmdDispatchIndirect(c, buf, offset);
+    stamp(g, c, pipe);
+}
+
+// nr is the number of routed rows of the batch: it picks the tile, which handoff must build too.
 static void mm_experts(gpu *g, VkCommandBuffer c, uint32_t type, int n_in, int n_rows, uint64_t table, uint64_t in_idx, uint64_t x, uint64_t xd,
-                       uint64_t y, size_t indirect, int single) {
+                       uint64_t y, size_t indirect, int nr) {
     mm_push p = mm_args(g, type, n_in, n_rows, x, xd, y, n_rows);
     p.table = table;
     p.tiles = g->a.tiles;
     p.in_idx = in_idx;
     p.out_idx = g->a.mem_row;
-    const int pipe = single ? mv_pipe(type) : mm_pipe(type);
-    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, g->pipes[pipe]);
-    vkCmdPushConstants(c, g->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
-    vkCmdDispatchIndirect(c, g->act.buf, (g->a.indirect - g->act.addr) + indirect);
-    stamp(g, c, pipe);
+    run_indirect(g, c, batch_pipe(type, tile_rows(type, nr)), &p, g->act.buf, (g->a.indirect - g->act.addr) + indirect);
 }
 
 typedef struct {
@@ -494,26 +535,24 @@ static void record_a(gpu *g, VkCommandBuffer c, int il, int n, int pos0) {
 }
 
 // Routed experts, then the layer's output into cur.
-// Single-token tiles when each expert has one member: one token, or one output row of the
-// last layer. handoff makes its tiles the same way.
-static int single_tiles(int n_routed_rows) { return n_routed_rows == 1; }
-
+// The tile of each expert is tile_rows of the routed rows: one token, or one output row of the
+// last layer, gets single-token tiles. handoff makes its tiles the same way.
 static void record_b(gpu *g, VkCommandBuffer c, int il, int n, int n_output) {
     model *m = g->m;
     const layer *l = &m->layers[il];
     acts *a = &g->a;
     const int D = m->n_embd, F = m->n_ff;
-    const int single = single_tiles(il == m->n_layer - 1 ? n_output : n);
+    const int nr = il == m->n_layer - 1 ? n_output : n;
     from_host(c);
     stamp(g, c, -1);
-    mm_experts(g, c, l->type_gate, D, F, a->tab_gate, a->mem_tok, a->qx, a->qxd, a->gate, 0, single);
-    mm_experts(g, c, l->type_up, D, F, a->tab_up, a->mem_tok, a->qx, a->qxd, a->up, 0, single);
+    mm_experts(g, c, l->type_gate, D, F, a->tab_gate, a->mem_tok, a->qx, a->qxd, a->gate, 0, nr);
+    mm_experts(g, c, l->type_up, D, F, a->tab_up, a->mem_tok, a->qx, a->qxd, a->up, 0, nr);
     barrier(c);
     ew(g, c, 1, a->gate, a->hid, a->up, 0, (size_t)n * N_ROUTED * F, 1);
     barrier(c);
     quant(g, c, l->type_down, a->hid, n * N_ROUTED, F, F, a->qhid, a->qhidd);
     barrier(c);
-    mm_experts(g, c, l->type_down, F, D, a->tab_down, a->mem_row, a->qhid, a->qhidd, a->down, sizeof(VkDispatchIndirectCommand), single);
+    mm_experts(g, c, l->type_down, F, D, a->tab_down, a->mem_row, a->qhid, a->qhidd, a->down, sizeof(VkDispatchIndirectCommand), nr);
     barrier(c);
     struct { uint64_t down, weights, shared_down, shared_gate, sa, out; uint32_t n; } cp = {a->down, a->weights, a->sh_down, a->sh_g, a->sa, a->cur, (uint32_t)D};
     run(g, c, P_COMBINE, &cp, sizeof cp, groups((size_t)D, 256), (uint32_t)n, 1);
@@ -538,12 +577,44 @@ static void record_head(gpu *g, VkCommandBuffer c, int n, int n_output) {
 static VkCommandBuffer begin(gpu *g, int i) {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VK(vkBeginCommandBuffer(g->cmds[i], &bi));
+    if (g->timing) {
+        if (i == 0) vkCmdResetQueryPool(g->cmds[i], g->tq, 0, 2 * (2 * (uint32_t)g->m->n_layer + 1));
+        vkCmdWriteTimestamp(g->cmds[i], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g->tq, 2 * (uint32_t)i);
+    }
     if (g->profile && i == 0) {
         vkCmdResetQueryPool(g->cmds[i], g->queries, 0, g->max_queries);
         g->n_queries = 0;
         stamp(g, g->cmds[i], -1);
     }
     return g->cmds[i];
+}
+
+static void finish(gpu *g, int i) {
+    if (g->timing) vkCmdWriteTimestamp(g->cmds[i], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->tq, 2 * (uint32_t)i + 1);
+    VK(vkEndCommandBuffer(g->cmds[i]));
+}
+
+// Where the time of a big batch goes: the GPU's busy time (timestamp pairs of the command buffers,
+// which hold every kernel and the barriers between them) against the gaps between buffers, where
+// it waits for the CPU, and the CPU's side of the handoffs.
+static void timing_report(gpu *g, int n, double t0, double t_embed, double t_sub, double t_loop, double t_fence, double t_cpu, double t_wait, double t_pf) {
+    const uint32_t nb = 2 * (uint32_t)g->m->n_layer + 1;
+    uint64_t *ts = xmalloc((size_t)nb * 2 * sizeof *ts);
+    VK(vkGetQueryPoolResults(g->dev, g->tq, 0, 2 * nb, (size_t)nb * 2 * sizeof *ts, ts, sizeof *ts, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+    VkPhysicalDeviceProperties pr;
+    vkGetPhysicalDeviceProperties(g->phys, &pr);
+    const double per = (double)pr.limits.timestampPeriod * 1e-9;
+    double busy = 0, busy_a = 0, busy_b = 0;
+    for (uint32_t i = 0; i < nb; i++) {
+        const double d = (double)(ts[2 * i + 1] - ts[2 * i]) * per;
+        busy += d;
+        if (i < nb - 1) (i % 2 ? &busy_b : &busy_a)[0] += d;
+    }
+    const double span = (double)(ts[2 * nb - 1] - ts[0]) * per;
+    fprintf(stderr, "gpu timing n=%d: decode %.3f s = embed %.3f + record %.3f + run %.3f; run: GPU busy %.3f s (part A %.3f, part B %.3f, head %.3f), "
+            "GPU idle between buffers %.3f s (span %.3f s); CPU: waiting for the GPU %.3f s, handoffs %.3f s, prefetch calls %.3f s, after the last handoff %.3f s\n",
+            n, t_fence - t0, t_embed - t0, t_sub - t_embed, t_fence - t_sub, busy, busy_a, busy_b, busy - busy_a - busy_b, span - busy, span, t_wait, t_cpu, t_pf, t_fence - t_loop);
+    free(ts);
 }
 
 static void profile_collect(gpu *g) {
@@ -650,6 +721,11 @@ gpu *gpu_create(model *m) {
     for (size_t i = 0; i < sizeof o / sizeof(uint64_t); i++) fields[i] += g->act.addr;
     g->a = o;
 
+    g->timing = getenv("ENGINE_GPU_TIMING") && atoi(getenv("ENGINE_GPU_TIMING"));
+    if (g->timing) {
+        VkQueryPoolCreateInfo qp = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * (2 * (uint32_t)m->n_layer + 1)};
+        VK(vkCreateQueryPool(g->dev, &qp, NULL, &g->tq));
+    }
     g->profile = getenv("ENGINE_GPU_PROFILE") && atoi(getenv("ENGINE_GPU_PROFILE"));
     if (g->profile) {
         g->max_queries = 16384;
@@ -755,22 +831,19 @@ static void handoff(gpu *g, int il, int n, int crop) {
     ec_acquire(m->caches[ci], m->layer_local[il], uniq, n_groups, n - crop >= SCAN_MIN_TOKENS, ptrs);
     uint64_t *tg = act_host(g, a->tab_gate), *tu = act_host(g, a->tab_up), *td = act_host(g, a->tab_down);
     uint32_t *tiles = act_host(g, a->tiles);
-    uint32_t n_tiles = 0;
-    const int nt = single_tiles(n - crop) ? 1 : NT;
+    // All three matrices share the tiles: their types are never F32, so tile_rows agrees.
+    const layer *ly = &m->layers[il];
+    const int nt = tile_rows(ly->type_gate, n - crop);
+    if (nt != tile_rows(ly->type_up, n - crop) || nt != tile_rows(ly->type_down, n - crop)) die("gpu: layer %d expert types differ in tile size", il);
     for (int i = 0; i < n_groups; i++) {
         tg[i] = cache_addr(g, ci, ptrs[i].gate);
         tu[i] = cache_addr(g, ci, ptrs[i].up);
         td[i] = cache_addr(g, ci, ptrs[i].down);
-        for (int m0 = start[i]; m0 < start[i + 1]; m0 += nt, n_tiles++) {
-            tiles[4 * n_tiles] = (uint32_t)i;
-            tiles[4 * n_tiles + 1] = (uint32_t)m0;
-            tiles[4 * n_tiles + 2] = (uint32_t)(start[i + 1] - m0 < nt ? start[i + 1] - m0 : nt);
-            tiles[4 * n_tiles + 3] = 0;
-        }
     }
+    const uint32_t n_tiles = build_tiles(tiles, start, n_groups, nt);
     VkDispatchIndirectCommand *ind = act_host(g, a->indirect);
-    ind[0] = (VkDispatchIndirectCommand){n_tiles, mm_row_groups(D, F), 1};
-    ind[1] = (VkDispatchIndirectCommand){n_tiles, mm_row_groups(F, D), 1};
+    ind[0] = (VkDispatchIndirectCommand){n_tiles, batch_row_groups(nt, D, F), 1};
+    ind[1] = (VkDispatchIndirectCommand){n_tiles, batch_row_groups(nt, F, D), 1};
 }
 
 // Batches under this many tokens do not prefetch: measured (docs/results.md, Phase 10 Step 2),
@@ -829,14 +902,14 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     for (int il = 0; il < L; il++) {
         VkCommandBuffer c = begin(g, 2 * il);
         record_a(g, c, il, n, pos0);
-        VK(vkEndCommandBuffer(c));
+        finish(g, 2 * il);
         c = begin(g, 2 * il + 1);
         record_b(g, c, il, n, n_output);
-        VK(vkEndCommandBuffer(c));
+        finish(g, 2 * il + 1);
     }
     VkCommandBuffer head = begin(g, 2 * L);
     record_head(g, head, n, n_output);
-    VK(vkEndCommandBuffer(head));
+    finish(g, 2 * L);
     g->record_ms += (now_sec() - t_record) * 1000;
 
     const uint64_t base = g->timeline;
@@ -857,7 +930,8 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     VK(vkQueueSubmit(g->queue, (uint32_t)(2 * L + 1), si, g->fence));
     gpu_prefetch_layer(m, 0, n);
 
-    double t_cpu = 0, io0 = model_expert_stats(m).io_seconds;
+    double t_cpu = 0, t_wait = 0, t_pf = 0, io0 = model_expert_stats(m).io_seconds;
+    const double t_sub = now_sec();
     expert_cache *pinned = NULL;
     for (int il = 0; il < L; il++) {
         // Poll first: a blocking wait adds the thread's wake-up time to every layer, and the CPU
@@ -871,6 +945,7 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
             VK(vkWaitSemaphores(g->dev, &wi, UINT64_MAX));
         }
         const double tc = now_sec();
+        t_wait += tc - tw;
         // Layer il - 1 is finished, so its experts can go and its output is in cur.
         if (pinned) ec_release(pinned);
         pinned = m->caches[m->layer_cache[il]];
@@ -882,10 +957,15 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
         t_cpu += now_sec() - tc;
         // The GPU runs layer il's experts and layer il + 1's attention now; read that
         // layer's misses from NVMe in this window. Its time is not handoff time.
+        const double tp = now_sec();
         if (il + 1 < L) gpu_prefetch_layer(m, il + 1, il + 1 == L - 1 ? n_output : n);
+        t_pf += now_sec() - tp;
     }
+    const double t_loop = now_sec();
     VK(vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX));
     VK(vkResetFences(g->dev, 1, &g->fence));
+    const double t_fence = now_sec();
+    if (g->timing && n >= 1024) timing_report(g, n, t0, t_embed, t_sub, t_loop, t_fence, t_cpu, t_wait, t_pf);
     profile_collect(g);
     if (pinned) ec_release(pinned);
     g->timeline = base + (uint64_t)L;
@@ -911,50 +991,52 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
 
 typedef struct { double max_abs, max_ref; } check_diff;
 
-static int check_case(gpu *g, VkCommandBuffer c, region *io, const char *what, uint32_t type, uint64_t w_addr, const uint8_t *w_host, int n_in, int n_rows, int n) {
-    model *m = g->m;
-    float *x = (float *)io->host, *y = x + (size_t)8 * 8192;
-    unsigned seed = (unsigned)(n_in * 31 + n_rows + n);
+// The check's buffer: x and y hold up to CHECK_ROW floats per input row, then comes room for
+// the tables, tiles, member lists and dispatch size of the expert case.
+#define CHECK_ROW 16384
+#define CHECK_AUX ((size_t)1 << 20)
+#define AUX_IND 128     // offsets in the aux part: expert table, dispatch size, tiles, member lists
+#define AUX_TILES 256
+#define AUX_IN 8192
+#define AUX_OUT (AUX_IN + 4096 * 4)
+
+static size_t check_bytes(int nmax) { return (size_t)nmax * CHECK_ROW * 4 * 2 + CHECK_AUX; }
+
+// Big batches compare only their first and last rows with the CPU, whose dot products are slow.
+static int compared(int t, int n) { return n <= 128 || t < 16 || t >= n - 16; }
+
+static void fill_inputs(float *x, int n, int n_in, unsigned seed) {
     for (int i = 0; i < n * n_in; i++) x[i] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * (i % 97 == 0 ? 8.0f : 1.0f);
-    const uint64_t xa = io->addr, ya = io->addr + (uint64_t)8 * 8192 * 4;
-    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    VK(vkResetCommandBuffer(c, 0));
-    VK(vkBeginCommandBuffer(c, &bi));
-    uint64_t q = xa, qd = 0;
-    if (type != T_F32) {
-        q = g->a.qbig;
-        qd = g->a.qbigd;
-        quant(g, c, type, xa, n, n_in, n_in, q, qd);
-        barrier(c);
-    }
-    mm_push p = mm_args(g, type, n_in, n_rows, q, qd, ya, n_rows);
-    p.w = w_addr;
-    p.n = (uint32_t)n;
-    // GPU_CHECK_TIME=1 repeats the kernel, for its time alone.
-    const int reps = getenv("GPU_CHECK_TIME") ? 100 : 1;
-    for (int i = 0; i < reps; i++) {
-        run(g, c, n == 1 ? mv_pipe(type) : mm_pipe(type), &p, sizeof p, groups((size_t)n, n == 1 ? 1 : NT), mm_row_groups(n_in, n_rows), 1);
-        barrier(c);
-    }
-    to_host(c);
-    VK(vkEndCommandBuffer(c));
+}
+
+static void submit_wait(gpu *g, VkCommandBuffer c, int times, double *last) {
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c};
     // Timed runs go last, after the GPU clock has had time to rise.
-    double t0 = 0;
-    for (int k = 0; k < (reps > 1 ? 6 : 1); k++) {
-        t0 = now_sec();
+    for (int k = 0; k < times; k++) {
+        const double t0 = now_sec();
         VK(vkQueueSubmit(g->queue, 1, &si, g->fence));
         VK(vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX));
         VK(vkResetFences(g->dev, 1, &g->fence));
+        *last = now_sec() - t0;
     }
-    if (reps > 1) {
-        const double us = (now_sec() - t0) / reps * 1e6;
-        fprintf(stderr, "  %.1f us, %.1f GB/s of weights\n", us, (double)gguf_row_bytes(type, n_in) * n_rows / us * 1e-3);
-    }
+}
 
-    // The CPU's quantization and dot products, and the GPU's quantized bytes against them.
-    const size_t qb = quant_input_bytes(type, n_in);
-    uint8_t *cq = xaligned(qb * (size_t)n + 64);
+static void begin_check(VkCommandBuffer c) {
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK(vkResetCommandBuffer(c, 0));
+    VK(vkBeginCommandBuffer(c, &bi));
+}
+
+static int report(const char *what, int n, const check_diff *d, long bad_q) {
+    const double rel = d->max_ref > 0 ? d->max_abs / d->max_ref : d->max_abs;
+    const int ok = rel <= 1e-5 && bad_q == 0;
+    fprintf(stderr, "%-34s n=%d  max diff / max value %.2e  quantized values differing %ld  %s\n", what, n, rel, bad_q, ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// The CPU quantizes the n input rows x into cq (qb bytes a row). Returns how many of the GPU's
+// values and scales, at q and qd, differ from the CPU's.
+static long check_quant(gpu *g, uint32_t type, const float *x, int n, int n_in, uint64_t q, uint64_t qd, uint8_t *cq, size_t qb) {
     long bad_q = 0;
     for (int t = 0; t < n; t++) {
         quant_input(type, x + (size_t)t * (size_t)n_in, cq + (size_t)t * qb, n_in);
@@ -991,27 +1073,127 @@ static int check_case(gpu *g, VkCommandBuffer c, region *io, const char *what, u
             }
         }
     }
+    return bad_q;
+}
+
+static int check_case(gpu *g, VkCommandBuffer c, region *io, const char *what, uint32_t type, uint64_t w_addr, const uint8_t *w_host, int n_in, int n_rows, int n) {
+    const int nmax = g->m->n_ubatch;
+    if (n > nmax || n_in > CHECK_ROW || n_rows > CHECK_ROW) die("gpu check: %d rows of %d x %d", n, n_in, n_rows);
+    float *x = (float *)io->host, *y = x + (size_t)nmax * CHECK_ROW;
+    fill_inputs(x, n, n_in, (unsigned)(n_in * 31 + n_rows + n));
+    const uint64_t xa = io->addr, ya = io->addr + (uint64_t)nmax * CHECK_ROW * 4;
+    begin_check(c);
+    uint64_t q = xa, qd = 0;
+    if (type != T_F32) {
+        q = g->a.qbig;
+        qd = g->a.qbigd;
+        quant(g, c, type, xa, n, n_in, n_in, q, qd);
+        barrier(c);
+    }
+    mm_push p = mm_args(g, type, n_in, n_rows, q, qd, ya, n_rows);
+    p.w = w_addr;
+    p.n = (uint32_t)n;
+    // GPU_CHECK_TIME=1 repeats the kernel, for its time alone. GPU_CHECK_OLD=1 runs mm.comp
+    // where the tiled kernel would run.
+    // Fewer repeats for big batches: a long command buffer hangs the GPU.
+    const int reps = getenv("GPU_CHECK_TIME") ? (n < 256 ? 100 : 25600 / n) : 1;
+    const int tile = getenv("GPU_CHECK_OLD") && n > 1 ? NT : tile_rows(type, n);
+    for (int i = 0; i < reps; i++) {
+        run(g, c, batch_pipe(type, tile), &p, sizeof p, groups((size_t)n, (size_t)tile), batch_row_groups(tile, n_in, n_rows), 1);
+        barrier(c);
+    }
+    to_host(c);
+    VK(vkEndCommandBuffer(c));
+    double last = 0;
+    submit_wait(g, c, reps > 1 ? 6 : 1, &last);
+    if (reps > 1) {
+        const double us = last / reps * 1e6;
+        fprintf(stderr, "  %.1f us, %.1f GB/s of weights\n", us, (double)gguf_row_bytes(type, n_in) * n_rows / us * 1e-3);
+    }
+
+    // The CPU's quantization and dot products, and the GPU's quantized bytes against them.
+    const size_t qb = quant_input_bytes(type, n_in);
+    uint8_t *cq = xaligned(qb * (size_t)n + 64);
+    const long bad_q = check_quant(g, type, x, n, n_in, q, qd, cq, qb);
     quant_dot_fn dot = quant_dot_for(type);
     const size_t row_bytes = gguf_row_bytes(type, n_in);
     check_diff d = {0};
-    for (int t = 0; t < n; t++)
+    for (int t = 0; t < n; t++) {
+        if (!compared(t, n)) continue;
         for (int r = 0; r < n_rows; r++) {
             const double ref = dot(n_in, w_host + (size_t)r * row_bytes, cq + (size_t)t * qb);
             const double got = y[(size_t)t * (size_t)n_rows + (size_t)r];
             if (fabs(got - ref) > d.max_abs || !isfinite(got)) d.max_abs = isfinite(got) ? fabs(got - ref) : INFINITY;
             if (fabs(ref) > d.max_ref) d.max_ref = fabs(ref);
         }
+    }
     free(cq);
-    const double rel = d.max_ref > 0 ? d.max_abs / d.max_ref : d.max_abs;
-    const int ok = rel <= 1e-5 && bad_q == 0;
-    fprintf(stderr, "%-34s n=%d  max diff / max value %.2e  quantized values differing %ld  %s\n", what, n, rel, bad_q, ok ? "ok" : "FAIL");
-    (void)m;
-    return ok;
+    return report(what, n, &d, bad_q);
+}
+
+// Routed experts as record_b runs them: ne experts with cnt[e] members each, in one dispatch of
+// tiles read through table, in_idx and out_idx, and an indirect dispatch size. Member m takes
+// input row in_idx[m] of n_inputs and writes output row out_idx[m], a permutation.
+static int check_experts(gpu *g, VkCommandBuffer c, region *io, const char *what, uint32_t type, int n_in, int n_rows, int ne, const uint64_t *w_addr,
+                         const uint8_t *const *w_host, const int *cnt, int n_inputs) {
+    const int nmax = g->m->n_ubatch;
+    int start[17] = {0}, total = 0;
+    for (int e = 0; e < ne; e++) start[e + 1] = total += cnt[e];
+    if (ne > 16 || n_inputs > nmax || total > 4096 || total * n_rows > nmax * CHECK_ROW || n_inputs * n_in > nmax * CHECK_ROW) die("gpu check: experts too big");
+    float *x = (float *)io->host, *y = x + (size_t)nmax * CHECK_ROW;
+    fill_inputs(x, n_inputs, n_in, (unsigned)(n_in * 37 + n_rows + total));
+    const uint64_t xa = io->addr, ya = io->addr + (uint64_t)nmax * CHECK_ROW * 4, aux = ya + (uint64_t)nmax * CHECK_ROW * 4;
+    uint8_t *aux_host = io->host + (size_t)nmax * CHECK_ROW * 8;
+    uint64_t *table = (uint64_t *)aux_host;
+    VkDispatchIndirectCommand *ind = (VkDispatchIndirectCommand *)(aux_host + AUX_IND);
+    uint32_t *tiles = (uint32_t *)(aux_host + AUX_TILES), *in_idx = (uint32_t *)(aux_host + AUX_IN), *out_idx = (uint32_t *)(aux_host + AUX_OUT);
+    for (int e = 0; e < ne; e++) table[e] = w_addr[e];
+    for (int mb = 0; mb < total; mb++) {
+        in_idx[mb] = (uint32_t)((mb * 7 + 3) % n_inputs);
+        out_idx[mb] = (uint32_t)((mb * 5 + 1) % total);
+    }
+    for (size_t i = 0; i < (size_t)total * (size_t)n_rows; i++) y[i] = NAN;
+    const int tile = tile_rows(type, total);
+    const uint32_t n_tiles = build_tiles(tiles, start, ne, tile);
+    if (n_tiles > 256) die("gpu check: %u tiles", n_tiles);
+    *ind = (VkDispatchIndirectCommand){n_tiles, batch_row_groups(tile, n_in, n_rows), 1};
+
+    begin_check(c);
+    quant(g, c, type, xa, n_inputs, n_in, n_in, g->a.qbig, g->a.qbigd);
+    barrier(c);
+    mm_push p = mm_args(g, type, n_in, n_rows, g->a.qbig, g->a.qbigd, ya, n_rows);
+    p.table = aux;
+    p.tiles = aux + AUX_TILES;
+    p.in_idx = aux + AUX_IN;
+    p.out_idx = aux + AUX_OUT;
+    p.n = (uint32_t)total;
+    run_indirect(g, c, batch_pipe(type, tile), &p, io->buf, (VkDeviceSize)(aux_host + AUX_IND - io->host));
+    to_host(c);
+    VK(vkEndCommandBuffer(c));
+    double last = 0;
+    submit_wait(g, c, 1, &last);
+
+    const size_t qb = quant_input_bytes(type, n_in), row_bytes = gguf_row_bytes(type, n_in);
+    uint8_t *cq = xaligned(qb * (size_t)n_inputs + 64);
+    const long bad_q = check_quant(g, type, x, n_inputs, n_in, g->a.qbig, g->a.qbigd, cq, qb);
+    quant_dot_fn dot = quant_dot_for(type);
+    check_diff d = {0};
+    for (int e = 0; e < ne; e++)
+        for (int mb = start[e]; mb < start[e + 1]; mb++)
+            for (int r = 0; r < n_rows; r++) {
+                const double ref = dot(n_in, w_host[e] + (size_t)r * row_bytes, cq + (size_t)in_idx[mb] * qb);
+                const double got = y[(size_t)out_idx[mb] * (size_t)n_rows + (size_t)r];
+                if (fabs(got - ref) > d.max_abs || !isfinite(got)) d.max_abs = isfinite(got) ? fabs(got - ref) : INFINITY;
+                if (fabs(ref) > d.max_ref) d.max_ref = fabs(ref);
+            }
+    free(cq);
+    return report(what, total, &d, bad_q);
 }
 
 int gpu_check_kernels(model *m) {
     gpu *g = m->gpu;
-    region io = import_new(g, (size_t)8 * 8192 * 4 * 2 + (size_t)8 * 248320 * 4, "check");
+    const int nmax = m->n_ubatch;
+    region io = import_new(g, check_bytes(nmax), "check");
     VkCommandBuffer c;
     VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g->family};
     VkCommandPool cmd_pool;
@@ -1019,9 +1201,13 @@ int gpu_check_kernels(model *m) {
     VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cmd_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     VK(vkAllocateCommandBuffers(g->dev, &cai, &c));
     int ok = 1;
-    const int ns[2] = {1, 13};
-    for (int k = 0; k < 2; k++) {
+    // 1: the single-token kernel; 13: mm.comp with a partial tile; 64 and 97: the tiled kernel
+    // (MT_BN rows a tile), a whole tile and a partial second one; 512 and 2048 only with
+    // GPU_CHECK_TIME=1, which times them.
+    const int ns[6] = {1, 13, 64, 97, 512, 2048};
+    for (int k = 0; k < 6; k++) {
         const int n = ns[k];
+        if (n > nmax || (n > 97) != (getenv("GPU_CHECK_TIME") != NULL)) continue; // the big sizes are for timing
         const layer *l0 = &m->layers[0], *l3 = &m->layers[3];
 #define DENSE(what, mat, rows) ok &= check_case(g, c, &io, what, (mat).t->type, res_addr(g, (mat).data), (mat).data, (mat).n_in, rows, n)
         DENSE("q8_0 attn_qkv, layer 0", l0->wqkv, l0->wqkv.n_out);
@@ -1047,6 +1233,34 @@ int gpu_check_kernels(model *m) {
             ok &= check_case(g, c, &io, what, l->type_gate, cache_addr(g, ci, ptr.gate), ptr.gate, m->n_embd, m->n_ff, n);
             snprintf(what, sizeof what, "expert down type %u, layer %d", l->type_down, il);
             ok &= check_case(g, c, &io, what, l->type_down, cache_addr(g, ci, ptr.down), ptr.down, m->n_ff, m->n_embd, n);
+            ec_release(cache);
+        }
+    }
+    // Expert tiles, built as the handoff builds them: four experts with 1, 40, 7 and 70 members
+    // (70 is a whole tile and a partial one), at 118 routed rows, which the tiled kernel takes.
+    const int ids[4] = {5, 17, 60, 101}, cnt[4] = {1, 40, 7, 70};
+    if (nmax >= 118 && !getenv("GPU_CHECK_TIME")) {
+        const int layers[3] = {0, 34, 39};
+        for (int i = 0; i < 3; i++) {
+            const int il = layers[i];
+            const layer *l = &m->layers[il];
+            expert_cache *cache = m->caches[m->layer_cache[il]];
+            expert_ptrs ptr[4];
+            ec_acquire(cache, m->layer_local[il], ids, 4, 0, ptr);
+            const int ci = m->layer_cache[il];
+            uint64_t ga[4], da[4];
+            const uint8_t *gh[4], *dh[4];
+            for (int e = 0; e < 4; e++) {
+                ga[e] = cache_addr(g, ci, ptr[e].gate);
+                da[e] = cache_addr(g, ci, ptr[e].down);
+                gh[e] = ptr[e].gate;
+                dh[e] = ptr[e].down;
+            }
+            char what[64];
+            snprintf(what, sizeof what, "experts gate type %u, layer %d", l->type_gate, il);
+            ok &= check_experts(g, c, &io, what, l->type_gate, m->n_embd, m->n_ff, 4, ga, gh, cnt, 97);
+            snprintf(what, sizeof what, "experts down type %u, layer %d", l->type_down, il);
+            ok &= check_experts(g, c, &io, what, l->type_down, m->n_ff, m->n_embd, 4, da, dh, cnt, 97);
             ec_release(cache);
         }
     }
