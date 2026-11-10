@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 enum { N_LAYERS = 3, N_EXPERTS = 4, GATE = 5000, UP = 6000, DOWN = 7000 };
@@ -28,6 +29,21 @@ static size_t statm_rss(void) {
     assert(f && fscanf(f, "%llu %llu", &total, &resident) == 2);
     fclose(f);
     return (size_t)resident * 4096;
+}
+
+// Resident pages of a cache's slot memory. Only for regions under 2 MiB, which transparent huge pages cannot map.
+static size_t resident_pages(const expert_cache *c) {
+    uint8_t *base;
+    size_t bytes, slot_bytes;
+    ec_memory(c, &base, &bytes, &slot_bytes);
+    assert(bytes < ((size_t)2 << 20));
+    const size_t n = bytes / 4096;
+    unsigned char *vec = xmalloc(n);
+    assert(mincore(base, bytes, vec) == 0);
+    size_t r = 0;
+    for (size_t i = 0; i < n; i++) r += vec[i] & 1;
+    free(vec);
+    return r;
 }
 
 static void check_expert(const expert_ptrs *e, int layer, int id) {
@@ -402,30 +418,63 @@ int main(int argc, char **argv) {
     assert(ec_stats(p12).slots_used == 5);
     ec_destroy(p12);
 
-    // T13 (X2): an acquire that drops unused prefetched slots returns their memory.
+    // T13 (X2): an acquire that drops unused prefetched slots keeps their pages, so that reusing a
+    // slot does not fault and the GPU's import of the cache memory is not invalidated. A part is read
+    // from its page-aligned start and spans 2 or 3 pages here (5000, 6000, 7000 bytes), so a slot
+    // touches 6 to 9 pages when fresh, and a reused slot adds at most one page per part: 3.
     expert_cache *p13 = ec_create(p, path, slot * 8, N_LAYERS, N_EXPERTS, specs);
     ec_prefetch(p13, 1, all, 4);
-    size_t rss_before = statm_rss();
+    size_t res13_0 = resident_pages(p13);
+    assert(res13_0 >= 4 * 6);
     request(p13, 1, one, 1, 0); // uses one, drops three
-    size_t rss_after = statm_rss();
-    printf("rss %zu -> %zu KiB after dropping 3 prefetched slots\n", rss_before >> 10, rss_after >> 10);
-    assert(rss_after + 48 * 1024 <= rss_before && "dropping prefetched slots must return memory");
+    size_t res13_1 = resident_pages(p13);
+    printf("resident pages %zu -> %zu after dropping 3 prefetched slots\n", res13_0, res13_1);
+    assert(res13_1 >= res13_0 && "dropped slots must keep their pages");
+    request(p13, 1, rest, 3, 0); // three misses into the dropped slots
+    size_t res13_2 = resident_pages(p13);
+    printf("resident pages %zu after reusing them\n", res13_2);
+    assert(res13_2 - res13_1 <= 3 * 3 && "reused slots add at most one page per part");
+    assert(res13_2 - res13_1 < 3 * 6 && "three fresh slots would add at least 18 pages");
     ec_destroy(p13);
 
-    // T14 (X1): a prefetch frees the unused slots of the previous one.
+    // T14 (X1): a prefetch frees the unused slots of the previous one, keeping their pages, and
+    // the next loads reuse them.
     expert_cache *p14 = ec_create(p, path, slot * 8, N_LAYERS, N_EXPERTS, specs);
     ec_prefetch(p14, 0, all, 4);
-    size_t rss14_before = statm_rss();
+    size_t res14_0 = resident_pages(p14);
     ec_prefetch(p14, 1, hot, 2);
-    size_t rss14_after = statm_rss();
-    printf("rss %zu -> %zu KiB after the second prefetch\n", rss14_before >> 10, rss14_after >> 10);
-    assert(rss14_after + 32 * 1024 <= rss14_before && "a prefetch must return the dropped slots' memory");
+    size_t res14_1 = resident_pages(p14);
+    printf("resident pages %zu -> %zu after the second prefetch\n", res14_0, res14_1);
+    assert(res14_1 >= res14_0 && "a prefetch must not lower the resident count");
+    assert(res14_1 - res14_0 <= 2 * 3 && "the two loads reuse dropped slots: at most one more page per part");
+    assert(res14_1 - res14_0 < 2 * 6 && "two fresh slots would add at least 12 pages");
     s = ec_stats(p14);
     assert(s.slots_used == 2 && s.evictions == 0 && s.prefetched == 6 && "only the second prefetch stays");
     request(p14, 0, all, 4, 0);
     s = ec_stats(p14);
     assert(s.misses == 4 && s.hits == 0 && "the first prefetch's experts were freed");
     ec_destroy(p14);
+
+    // T16: a shrink returns the pages free slots kept, and only a shrink does.
+    expert_cache *p16 = ec_create(p, path, slot * 8, N_LAYERS, N_EXPERTS, specs);
+    ec_prefetch(p16, 1, all, 4);
+    request(p16, 1, one, 1, 0); // three free slots keep their pages
+    size_t res16_0 = resident_pages(p16);
+    ec_set_slots(p16, 8);       // same size: nothing changes
+    assert(resident_pages(p16) == res16_0 && "an unchanged size must not release pages");
+    ec_set_slots(p16, 10);      // growing releases nothing
+    assert(resident_pages(p16) == res16_0 && "growing must not release pages");
+    ec_set_slots(p16, 8);
+    ec_set_slots(p16, N_EXPERTS); // a shrink with no eviction needed (one slot is in use)
+    size_t res16_1 = resident_pages(p16);
+    printf("resident pages %zu -> %zu after shrinking over 3 free slots\n", res16_0, res16_1);
+    assert(res16_1 + 3 * 6 <= res16_0 && "the shrink must release the three kept slots");
+    s = ec_stats(p16);
+    assert(s.evictions == 0 && s.slots_used == 1 && s.slots == N_EXPERTS);
+    ec_set_slots(p16, N_EXPERTS);
+    assert(resident_pages(p16) == res16_1 && "the same size again changes nothing");
+    request(p16, 1, rest, 3, 0); // the released slots are still usable
+    ec_destroy(p16);
 
     // T15: more reads per layer (192) than reader threads, many rounds, shrink and grow, and the
     // reader threads are gone after ec_destroy.

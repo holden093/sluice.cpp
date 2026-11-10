@@ -34,7 +34,7 @@ With `--mem-target-gib N`, the governor keeps the whole process near N GiB. The 
 
 ## GPU
 
-`--gpu` imports the weights, KV, recurrent state and expert cache into the GPU without copies, so memory use stays almost the same (about 0.6 GiB more). After each layer's routing, the GPU waits while the CPU loads that layer's experts; during a prompt batch of at least 1024 tokens, without `--mem-target-gib` (the governor), the CPU prefetches the next layer's experts from NVMe while the GPU runs the current layer. Batch reads and prefetches use 32 reader threads per cache. It needs Vulkan 1.3, an integrated GPU with 16-wide subgroups, and `VK_EXT_external_memory_host`, and has been tested only on the Arc 140V with Mesa 26.2.5. CPU against `--gpu`, 3 alternated rounds, medians:
+`--gpu` imports the weights, KV, recurrent state and expert cache into the GPU without copies, so memory use stays almost the same (about 0.6 GiB more). After each layer's routing, the GPU waits while the CPU loads that layer's experts; during a prompt batch of at least 1024 tokens, without `--mem-target-gib` (the governor), the CPU prefetches the next layer's experts from NVMe while the GPU runs the current layer; unused prefetched slots keep their pages until the cache shrinks. Batch reads and prefetches use 32 reader threads per cache. It needs Vulkan 1.3, an integrated GPU with 16-wide subgroups, and `VK_EXT_external_memory_host`, and has been tested only on the Arc 140V with Mesa 26.2.5. CPU against `--gpu`, 3 alternated rounds, medians:
 
 | Measure | CPU | `--gpu` |
 |---|---|---|

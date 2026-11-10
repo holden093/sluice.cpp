@@ -19,6 +19,7 @@ typedef struct {
     int layer, expert; // owner, or layer == NIL when free
     int prev, next;    // LRU list links, MRU at head
     int pinned, fresh, prefetched;
+    int paged; // 1 from the load until the memory is released: the slot's pages may be resident
 } slot;
 
 typedef struct load_ctx load_ctx;
@@ -196,11 +197,12 @@ static int take_slot(expert_cache *c) {
 }
 
 // A locked page cannot be dropped, so unlock around it, leaving the range locked on fault.
-static void release_slot_memory(const expert_cache *c, int s) {
+static void release_slot_memory(expert_cache *c, int s) {
     uint8_t *p = c->mem + (size_t)s * c->slot_bytes;
     if (munlock(p, c->slot_bytes)) die_errno("munlock expert slot");
     if (madvise(p, c->slot_bytes, MADV_DONTNEED)) die_errno("madvise expert slot");
     if (mlock2(p, c->slot_bytes, MLOCK_ONFAULT)) die_errno("mlock2 expert slot");
+    c->slots[s].paged = 0;
 }
 
 // Frees the prefetched slots nobody has acquired: unmap, back on the free list. Not evictions.
@@ -311,14 +313,12 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
             c->stats.misses++;
         }
     }
-    // Prefetched experts this layer did not use are dropped; the memory of those the misses
-    // do not reuse goes back to the system.
-    const int n_free_before = c->n_free;
+    // Prefetched experts this layer did not use are dropped; their slots keep their pages for the next load.
     if (c->n_pf) drop_prefetched(c);
     for (int m = 0; m < nmiss; m++) {
         int s = take_slot(c);
         int e = ids[miss_idx[m]];
-        c->slots[s] = (slot){.layer = layer, .expert = e, .prev = NIL, .next = NIL, .pinned = 1, .fresh = 1, .prefetched = 0};
+        c->slots[s] = (slot){.layer = layer, .expert = e, .prev = NIL, .next = NIL, .pinned = 1, .fresh = 1, .prefetched = 0, .paged = 1};
         c->map[layer * c->n_experts + e] = s;
         c->pinned[c->n_pinned++] = s;
         miss_slot[m] = s;
@@ -339,8 +339,6 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
                                    aligned_span(sp->down_off + (uint64_t)e * sp->down_bytes, sp->down_bytes);
         }
     }
-
-    for (int i = n_free_before; i < c->n_free; i++) release_slot_memory(c, c->free_slots[i]);
 
     size_t up_start = align_up(sp->gate_bytes) + SECTOR;
     size_t down_start = up_start + align_up(sp->up_bytes) + SECTOR;
@@ -368,7 +366,6 @@ void ec_release(expert_cache *c) {
 }
 
 void ec_prefetch(expert_cache *c, int layer, const int *ids, int n) {
-    const int n_free_before = c->n_free;
     drop_prefetched(c);
     // Present experts go to the MRU end first, so take_slot cannot evict one of them
     // while this call fills the cache.
@@ -388,14 +385,13 @@ void ec_prefetch(expert_cache *c, int layer, const int *ids, int n) {
         const int e = ids[i];
         if (c->map[layer * c->n_experts + e] != NIL) continue;
         const int s = take_slot(c);
-        c->slots[s] = (slot){.layer = layer, .expert = e, .prev = NIL, .next = NIL, .fresh = 1, .prefetched = 1};
+        c->slots[s] = (slot){.layer = layer, .expert = e, .prev = NIL, .next = NIL, .fresh = 1, .prefetched = 1, .paged = 1};
         c->map[layer * c->n_experts + e] = s;
         lru_push_mru(c, s);
         c->pf_slot[c->n_pf++] = s;
         load_slot[nload] = s;
         load_expert[nload++] = e;
     }
-    for (int i = n_free_before; i < c->n_free; i++) release_slot_memory(c, c->free_slots[i]);
     if (!nload) return;
     const expert_layer_spec *sp = &c->specs[layer];
     load_ctx l = {c, layer, load_slot, load_expert};
@@ -425,6 +421,13 @@ void ec_set_slots(expert_cache *c, int n) {
         release_slot_memory(c, s);
         c->free_slots[c->n_free++] = s;
         c->stats.evictions++;
+    }
+    // A shrink also returns the pages that free slots kept, so at most n slots hold pages. An
+    // unchanged or larger size releases nothing: the governor calls this every tick.
+    if (n < c->n_slots) {
+        for (int i = 0; i < c->n_free; i++) {
+            if (c->slots[c->free_slots[i]].paged) release_slot_memory(c, c->free_slots[i]);
+        }
     }
     c->n_slots = n;
     c->stats.slots = n;

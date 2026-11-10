@@ -1017,7 +1017,7 @@ swapped (8, the Q6_K cases), T4 barrier between staging and use removed (28), T5
 one (6), T6 `out_idx` row plus one (6). The restored shader and `.spv` files have the same
 SHA-256 as before the mutations (`mut/orig.sha256`, `mut/after.sha256`).
 `ctest --test-dir build` on the final code: 13 of 13 pass (`ctest.log`), including `reference`,
-`reference_gpu` and `gpu_kernels`. The 44-token prompt of `reference_gpu` is under `MT_MIN`, so it does
+`reference_gpu` and `gpu_kernels`. The 37-token prompt of `reference_gpu` is under `MT_MIN`, so it does
 not run the tiled kernel; a build with `MT_MIN` 2 run through `tests/verify_reference.sh --gpu`
 (`reference_gpu_mtmin2.log`) passes too: min logit cos 0.995843 against the noise floor 0.995361,
 routing match 0.8196 against 0.8340, top token match 1.0.
@@ -1106,3 +1106,58 @@ if it outlasts the GPU's next part A the CPU is late to the next poll; that is t
 against handoffs of 1.7-1.9 s, mostly NVMe reads in the handoff. So at most about 1.3-1.9 s of 6.1-6.8 s
 is recoverable by overlap (a prefetch that does not delay the poll, or a poll thread apart from it); the
 rest is GPU work: 4.9 s, of which gdn, quant and attention are the part the tiled kernel did not touch.
+
+## Phase 10 Step 4b: keep the pages of dropped prefetch slots
+
+**Round 1 (measurement).** A scratch copy of S4 (commit 3a97c81) timed every layer of the warm 1,314-token
+prompt (`--cache-mib 8192`, `ENGINE_GPU_TIMING=1`, 3 runs; `docs/roadmap/phase10-evidence/S4b/round-1/part1-table.txt`).
+The prefetch call is almost all reader time (non-read part 0.001 s in total). It takes 1.5-27 ms in layers
+1-21 and about 74-91 ms from layer 22 on, against windows of 105-140 ms; only a few layers in run 3 run over (sum of
+overruns 0.000 / 0.000 / 0.035 s, wall 6.24-6.45 s). A read two windows ahead would not help. So the prefetch call
+does not make the CPU late to the next handoff, and a non-blocking prefetch would gain under 2% of wall time.
+The GPU gaps before each part B (1.19-1.36 s in total) are mostly 20-55 ms per layer (from 1.9 ms, up to 290 ms in
+the cold pass), and the handoff is 0.2-14 ms.
+
+**Cause (review, `docs/roadmap/phase10-evidence/S4b/review/gap-breakdown.md`).** With GPU timestamps mapped to the CPU
+clock, the 1.26-1.40 s of gaps in the warm pass is: notice 0.004-0.005 s, handoff 0.24 s, the `vkSignalSemaphore`
+call 0.02-0.05 s, and launch latency (signal returns to part B starting) 0.97-1.12 s, 17-43 ms per layer. With
+`release_slot_memory` returning at once (`RV_NODN`) the gaps fall to 0.02-0.05 s and the wall to 5.03 s (about 261
+tok/s against 204-209), output identical. With no prefetch in the loop (`RV_NOPF`) the launch latency is 0.01 s but
+the handoff takes the reads (1.1-1.45 s). The inferred mechanism (not traced in the kernel): releasing pages of
+the cache memory that the GPU imports (`VK_EXT_external_memory_host`) makes the driver revalidate the import
+before the next GPU job.
+
+**Round 2 (the change).** Slots dropped from unused prefetches now keep their pages: `ec_acquire` and
+`ec_prefetch` no longer call `release_slot_memory` after `drop_prefetched`. A per-slot `paged` flag marks slots
+whose pages may be resident (set at load, cleared at release). `ec_set_slots` releases the evicted slots as
+before and, when the size shrinks, every free slot still marked `paged`; an unchanged or larger size releases
+nothing (the governor calls it every tick). Kept pages are not counted in `slots_used`. Tests: T13 and T14 now
+assert with `mincore` that the resident count does not fall and that reuse adds at most one page per part;
+new T16 checks that a shrink returns the kept pages and an unchanged size does not.
+Output is byte for byte the same as S4 (stdout and `--dump-logits`, `long.ids` and `real8k.ids`, `--cache-mib 8192`
+and `--mem-target-gib 16`).
+
+Warm 1,314 tokens, `--cache-mib 8192`, `ENGINE_GPU_TIMING=1`, 3 runs alternated (`round-2/gt-summary.txt`):
+
+| | base (3a97c81) | new |
+|---|---|---|
+| wall s | 5.95-5.98 | 4.71-5.04 |
+| GPU idle between buffers s | 1.10-1.13 | 0.02-0.14 |
+| handoffs s | 0.23-0.27 | 0.002-0.004 |
+| tok/s | 219.6-221.0 | 260.6-278.8 |
+
+`tools/bench.py prefill 4` medians (tok/s, new vs base): long warm fixed 262.7 vs 217.3; long cold fixed 233.6 vs 191.7;
+real8k warm fixed 223.4 vs 205.2; real8k cold fixed 217.5 vs 199.9. Under `--mem-target-gib 16` (no prefetch, the
+change cannot act except in `ec_set_slots`): long warm 166.8 vs 170.1, long cold 136.9 vs 136.3, real8k warm 174.3
+vs 175.5, real8k cold 158.7 vs 166.5; ranges overlap in every case and the base itself ranges 152.8-179.0
+(`ENGINE_GPU_TIMING` governor runs, 4 each: wall 8.02-8.23 s new, 7.17-8.60 s base). Peak RSS: 13.51 GiB both under
+`--cache-mib 8192` (so the kept pages add nothing there beyond the 8 GiB cache); 13.89 vs 13.60 GiB under the governor
+(ranges overlap). 8K generation: 16.45 vs 16.45 tok/s governor, 16.13 vs 16.13 fixed. Short prompts (32 and 200
+tokens, no prefetch below 1024 tokens): within noise, including a 4-rep recheck of `long@200` cold. Distance
+from 400 tok/s on the long warm prompt: about 137 tok/s (262.7 median; 276 at best).
+Governor still shrinks (memhog 2.0 60 against real8k, one run per build): lowest cache 1.25 GiB both, shrinks 11
+new and 19 base, engine and hog exit 0, no OOM in the kernel log. The engine's `VmRSS` stayed at its peak in both runs
+(12.44 and 12.48 GiB), so the "1 GiB RSS fall" time could not be computed.
+
+Kept: prefill is faster at `--cache-mib 8192`, no setting is slower beyond noise, generation and short prompts are
+unchanged, `reference_gpu` passes, output is identical.

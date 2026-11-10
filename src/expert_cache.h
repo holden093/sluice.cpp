@@ -46,12 +46,15 @@ void ec_release(expert_cache *c);
 // slot counts as a hit for the next ec_acquire of that layer and goes to the cold end
 // when that acquire happens in a batch, as if the acquire had read it. The reads are
 // charged to the prefetch stats, never to misses, bytes_read or io_seconds. Slots left unused
-// when the next ec_acquire or ec_prefetch runs are freed (not counted as evictions). Only the
+// when the next ec_acquire or ec_prefetch runs are freed (not counted as evictions) but keep
+// their pages for the next load: releasing pages of memory the GPU imports stalls its next job.
+// Kept pages are not counted in slots_used. Only the
 // decoding thread calls it, like the rest of the cache.
 void ec_prefetch(expert_cache *c, int layer, const int *ids, int n);
 
 // Changes the cache to hold n slots, at least one layer's worth. Shrinking evicts the
-// coldest experts and returns their memory to the system. Nothing may be pinned.
+// coldest experts and returns their memory to the system, and that of free slots that still
+// hold pages. A size that is not smaller releases nothing. Nothing may be pinned.
 void ec_set_slots(expert_cache *c, int n);
 
 expert_stats ec_stats(const expert_cache *c);
