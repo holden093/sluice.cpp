@@ -55,6 +55,10 @@ target_compile_options(test_kernels PRIVATE -UNDEBUG)
 target_link_libraries(test_kernels PRIVATE enginecore)
 add_test(NAME kernels COMMAND test_kernels)
 
+# Phase 10 Step 3a: read-rate probe (pool, pthreads, io_uring) over the real expert spans.
+add_executable(io_probe tools/io_probe.c)
+target_link_libraries(io_probe PRIVATE enginecore)
+
 # Phase 9 trial. Standalone: the engine does not link Vulkan. The test skips with no iGPU.
 if(VULKAN_LOADER AND VULKAN_INCLUDE)
     add_executable(igpu_attn tools/igpu_attn.c)
@@ -73,6 +77,7 @@ endif()
 
 # Pass -DENGINE_TEST_MODEL=path.gguf after running tools/build_reference.sh.
 if(ENGINE_TEST_MODEL)
+    add_test(NAME io_probe COMMAND io_probe ${ENGINE_TEST_MODEL} --check)
     add_test(NAME reference
              COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR} --cpu)
     # The same check on the GPU, the default. Skipped without an integrated GPU.

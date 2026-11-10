@@ -880,3 +880,64 @@ byte-identical, 8K generation and the governor-on paths equal base. One residual
 generation after the prompt reads 5.7% under base (within noise). The governor interaction (why
 prefetch raises PSI stall time) is deferred, so prefetch is off whenever `--mem-target-gib` is
 given. S2 alone does not approach the 400 tok/s target.
+
+## Phase 10 Step 3a: read-rate probe
+
+`tools/io_probe.c` (tool only; the engine is unchanged) reads the model's real routed-expert spans
+as `load_task` does: per layer, 768 reads (expert, then gate/up/down), each the 4096-aligned span
+of one part, `O_RDONLY | O_DIRECT`, all of a layer's reads done before the next layer starts. Each
+measurement reads consecutive layers (6 layers, at least 2 GiB, 2.26 GB) and the starting layer
+moves on each measurement. Methods: `pool 8` (the current `pool_run` pattern), `threads D` (plain
+pthreads on CPUs 0-7, atomic claim, barrier per layer), `uring D` (raw `io_uring`, D reads in
+flight; each measurement opens, uses and closes its ring on a new pthread on CPUs 0-7). One
+untimed pass (`pool 8`, layers 0-5) precedes the timings. 3 reps, 15 settings per rep, reverse
+order on odd reps. Evidence: `docs/roadmap/phase10-evidence/S3a/round-2/` (`probe.out`).
+On AC, load average 6.8-8.4 during the run. `--check` locates each checked part again from the
+tensor table and compares it with a buffered read (passes; mutants with a shifted read, expert
+`e + 1` and reversed part order all fail it).
+
+Round 1 reported `uring` flat at about 2.4 GB/s and concluded that only deeper `threads` queues
+beat `pool 8`. That was an artefact: the probe opened a startup ring, and every ring measured
+after it in the same process flattened (cause inferred, not traced; likely the task's io-wq
+sizing). The fresh-process runs in round 2 (`fresh.log`) reach the same rates as the rings inside
+the full run: median in-process / fresh-process GB/s at depth 8, 32, 64: 2.99 / 3.01, 4.73 / 4.73,
+4.76 / 4.73. A separate finding: the first measurement in any process reads slower (about 3.5 GB/s
+at depth 32 and 64 instead of 4.7, seen with `uring`; later measurements in the same process
+reach 4.7), which is why the untimed warm-up pass was added (diagnostics in `old/`). I did not isolate which of ring-per-thread and the removal
+of the startup ring matters on its own.
+
+Per layer (IQ4_XS file): layers 0-33, 35-37: 1458176 raw bytes per expert, 376438784 span bytes,
+need 2.94 GB/s at 400 tok/s (0.128 s per layer); layers 34, 38: 454033408 span bytes, 3.55 GB/s;
+layer 39: 508559360 span bytes, 3.97 GB/s. Total 15.34 GB (14.29 GiB), batch average need
+3.00 GB/s (5.12 s). These are 0.7-1% above the figures first expected. Device rating: 5 GB/s.
+
+| setting | GB/s median (range) | ratio to pool 8 |
+|---|---|---|
+| pool 8 | 3.00 (2.99-3.02) | 1.00 |
+| threads 1 / 2 / 4 | 0.85 / 1.64 / 2.47 | 0.28 / 0.55 / 0.83 |
+| threads 8 | 3.05 (2.87-3.10) | 1.02 |
+| threads 16 | 3.98 (3.55-3.99) | 1.33 |
+| threads 32 | 4.78 (3.90-4.80) | 1.60 |
+| threads 64 | 4.82 (4.43-4.82) | 1.61 |
+| uring 1 / 2 / 4 | 0.83 / 1.61 / 2.37 | 0.28 / 0.54 / 0.79 |
+| uring 8 | 3.07 (3.04-3.07) | 1.02 |
+| uring 16 | 4.01 (3.94-4.06) | 1.34 |
+| uring 32 | 4.79 (4.70-4.79) | 1.60 |
+| uring 64 | 4.82 (4.80-4.82) | 1.61 |
+
+Conclusions:
+- S3b's condition (best at least 1.20x `pool 8`) is met by both families at depth 32 and above.
+  Best `threads` is `threads 64`: 4.82 GB/s (range 4.43-4.82), 1.61x `pool 8`. Best `uring` is
+  `uring 64`: 4.82 GB/s (4.80-4.82), 1.61x. They are equal within their ranges, and `threads 32`
+  / `uring 32` (4.78 / 4.79) are within 1% of them, so the rate does not favour `io_uring`; the
+  simpler change is a deeper pool (32-64 reads in flight). Also `io_uring` does not beat the
+  pool at the same depth (1.02x at 8). To get the `uring` rate the engine would need a reading
+  thread that owns its ring and keeps 32 or more reads in flight; for `threads`, 32-64 reader
+  threads.
+- Governor-minimum need (2.97 GB/s average, 3.95 worst layer; probe header 3.00 and 3.97): `pool 8`
+  (3.00) just meets the average and not the worst layer; settings at depth 16 (3.98, 4.01) meet
+  both by a few percent; depth 32 and 64 (4.78-4.82) meet both with 20% to spare.
+- `--cache-mib 8192` need measured in S1: 1.12 GB/s (real8k warm) and 1.51 GB/s (long warm) are met
+  by every setting from depth 2 up (1.6 GB/s), and by `pool 8`.
+
+Prefill is unchanged by this step and is still 256 tok/s short of 400.
