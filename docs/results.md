@@ -708,3 +708,175 @@ First token is time after process start; warm runs pay the warm-up decode inside
 | gen, 131,072 cells | 7.98 (7.63-9.11) | 2.72 (2.57-2.94) |
 
 These GPU medians sit slightly under the 14.55 / 12.00 / 9.31 of the earlier table at the same settings; the desktop was busier now: per-run load 3.29-9.78 over the 42 new `gpu.jsonl` records against 4.71-9.16 over the 42 records of the older run (the text above that table gives 5.6-8.7, a range of per-setting medians); `ranges.py` computes them. No failures. src/main.c was not touched, so `ctest` was not rerun; `python3 -I -m py_compile tools/bench.py` passes.
+
+## Phase 10 Step 2: expert prefetch
+
+**Design.** `ec_prefetch` reads the next layer's experts from NVMe while the GPU runs the current
+one. `gpu_decode_rows` prefetches layer 0 after `vkQueueSubmit` and layer il + 1 after part B is
+signalled, for batches of at least `PREFETCH_MIN_TOKENS` (src/gpu.c, set to 1024 by the sweep
+below). Candidates are all 256 experts of the layer, ordered by `expert_counts` descending, ties
+by id. Room is `n_slots - n_pinned - moved`; it never evicts a pinned slot or one of the layer's
+own present experts. Loaded slots go in at the MRU end. Prefetch reads are charged to their own
+stats (`prefetched`, `prefetch_bytes`, `prefetch_seconds`, `prefetch_used`), so `io` stays the time
+the GPU waits; `--stats` prints a `prefetch` line. Round 2 added: the cache records the slots a
+prefetch loaded (`pf_slot`), and the next `ec_acquire` (or `ec_prefetch`) frees the ones that were
+not used (unmapped, back on the free list, memory returned, not counted as evictions). The
+`--cpu` path and the governor minimum are unchanged. Single-token decode has no outstanding
+prefetched slot, so `ec_acquire` does what it did before.
+
+**Round-1 diagnosis, corrected.** The 8K generation setting has two prompt batches over
+`SCAN_MIN_TOKENS`, both the 32-token `code` prompt: the warm-up prompt and the timed prompt. The
+other 168 warm-up tokens are single-token decodes and `--bench-fill-context` only copies KV rows.
+The candidate cap `min(256, tokens * 8)` is 256 at 32 tokens, so each batch read every expert of
+every layer, while a 32-token batch routes about 82 per layer (round 1: 17351 read, 6588 used,
+62% unused). Loaded slots went in at the MRU end and stayed above the hot single-token set:
+evictions 840 -> 18436, generation hit 96.9% -> 85.9%. Under `--mem-target-gib 16` they filled
+free slots, RSS rose, and the governor shrank the cache. The prefetch also ran on the decoding
+thread and outlasted the GPU's layer at 32 tokens: the timed 32-token prompt took 3.19-4.40 s
+against 0.28-0.37 s. (The round-1 text "the 200-token warm-up batch" was wrong.)
+
+**Threshold sweep** (`docs/roadmap/phase10-evidence/S2/round-2/sweep.py`, `sweep-a/b/c.jsonl`; `ENGINE_BASE=build/base-src/build/engine`,
+`PREFETCH_MIN_TOKENS` = 16 for the sweep, 2 reps alternated, `-c 131072 -b 2048`, 1 generated
+token). Median prompt seconds, new / base, for cold and warm, at the fixed 8 GiB cache (F) and
+with `--mem-target-gib 16` (G); `*` marks new above base:
+
+| Prompt | cold F | cold G | warm F | warm G |
+|---|---|---|---|---|
+| code (32) | 12.92 / 6.51 * | 7.46 / 3.76 * | 4.55 / 0.43 * | 4.77 / 0.55 * |
+| 64 | 8.67 / 6.36 * | 8.08 / 6.15 * | 3.92 / 0.64 * | 5.00 / 0.64 * |
+| 128 | 10.19 / 9.57 * | 9.38 / 8.12 * | 6.17 / 1.19 * | 5.78 / 2.39 * |
+| 200 | 10.17 / 10.48 | 7.73 / 7.96 | 3.54 / 1.80 * | 5.18 / 3.25 * |
+| 256 | 8.98 / 8.12 * | 8.71 / 7.83 * | 3.70 / 2.33 * | 5.10 / 3.81 * |
+| 512 | 9.71 / 11.27 | 9.09 / 10.91 | 5.29 / 4.77 * | 5.64 / 7.51 |
+| 1024 | 15.42 / 16.52 | 10.93 / 14.59 | 8.37 / 9.73 | 9.86 / 10.16 |
+| 1,314 | 14.57 / 16.36 | 13.79 / 15.53 | 9.15 / 10.84 | 10.55 / 12.59 |
+| 2048 (real8k) | 19.64 / 22.75 | 19.95 / 20.88 | 13.75 / 15.39 | 13.72 / 17.11 |
+
+Rule: the smallest measured N at which, from N up, new is not above base in all four columns.
+That is 1024, so `PREFETCH_MIN_TOKENS = 1024`. The margin at 1024 warm G is small (9.86 against
+10.16, 2 reps).
+
+**Round-2 checks** (threshold 1024, prefetch on with or without the governor; the governor-on numbers are superseded by round 4 below):
+- `ctest` 12/12 passed (`ctest.log`, 217 s); `test_expert_cache` PASS.
+- Tests: T1-T6 kept, T7 rewritten (its older resident expert is a non-prefetched slot), T8 (room
+  reduced by present experts), T9 (a second acquire is no new use and releases at MRU), T10
+  (loaded slots stay mapped), T11 (unused prefetched slots dropped, not evicted). Fail-first
+  (`failfirst-tests.log`): the old cache code fails T11 (`slots_used == 1`).
+- Mutations (`mutations.log`, `mut/mut_*.log`; each applied to a scratch copy, then deleted):
+  M1 room ignores `n_pinned` -> T2; M2 wrong expert offset -> T1 ("wrong byte"); M3 no `map`
+  update -> T1 block; M4 no MRU move -> T4; M5 prefetch counted in `misses` -> T1 block; M6
+  `fresh` cleared on a prefetched hit -> T7; R4b room ignores `moved` -> T8; R8 `prefetched` not
+  cleared -> T9; R14 loaded slots at the cold end -> T10; no drop -> T11; drop before the hit
+  loop -> T1 (not T11); drop counted as eviction -> T2 (not T11). `mut_M1_pinned_slot.log` is a
+  first M1 patch that did not change behavior (exit 0), kept for the record. M7 (gpu.c
+  prefetches layer il, scratch source copy): `prefetch 3156 experts, 252 used`, prompt I/O 1.97 s
+  against 0.00 s (`stats-m7.log`, `stats-new.log`).
+- Byte-for-byte (`cmp.log`): 1,314-token prompt and `real8k.ids`, `-c 131072 -b 2048
+  --cache-mib 8192`, 32 greedy tokens, stdout and `--dump-logits` identical to base; the 1,314
+  prompt once more with `--mem-target-gib 16`, identical. Dumps deleted.
+- Stats check, long prompt warm at 8 GiB (`stats-*.log`): new prompt 8.90 s, I/O 0.00 s, hit
+  100%, `prefetch 15087 experts, 12191 used`, `routing` 0.174 s; base 10.10 s, I/O 1.96 s, hit
+  61.3%, `routing` 0.011 s. The drop adds about 0.16 s to routing.
+
+**Prefill, new against base** (`prefill 4`, 4 reps alternated, `prefill.jsonl`,
+`prefill-medians.md`; tok/s median (range)):
+
+| Setting | New | Base | New I/O s | Base I/O s |
+|---|---|---|---|---|
+| long warm 8 GiB | 141.75 (94.35-148.46) | 129.77 (92.45-131.87) | 0.00 | 2.04 |
+| long warm gov 16 | 145.16 (140.50-150.69) | 108.97 (106.68-109.34) | 0.00 | 3.84 |
+| long cold 8 GiB | 105.55 (94.30-115.95) | 88.05 (83.77-92.54) | 0.02 | 5.95 |
+| long cold gov 16 | 109.78 (107.60-123.44) | 91.32 (88.84-93.84) | 0.02 | 5.41 |
+| real8k warm 8 GiB | 128.94 (112.44-131.87) | 119.78 (115.46-123.60) | 0.00 | 10.00 |
+| real8k warm gov 16 | 132.13 (101.45-133.94) | 108.55 (83.59-118.82) | 0.00 | 13.72 |
+| real8k cold 8 GiB | 122.47 (111.59-126.21) | 108.57 (103.23-109.96) | 0.09 | 14.85 |
+| real8k cold gov 16 | 126.46 (121.48-127.40) | 102.44 (101.24-103.02) | 0.08 | 19.39 |
+
+All eight settings are faster than base (the system was busier than in round 1; compare within
+the table).
+
+**Short prompts** (`short4.jsonl`, 4 reps alternated, median prompt s, new / base). No prefetch
+runs below 1024 tokens (`prefetch 0 experts`), so the code path is the base's:
+code cold F 3.03 / 3.13, cold G 3.02 / 2.94, warm F 0.62 / 0.53, warm G 0.50 / 0.55;
+long@200 cold F 9.04 / 8.75, cold G 8.47 / 8.29, warm F 1.95 / 1.95, warm G 3.81 / 3.38.
+Four medians are slightly above base; the ranges overlap (e.g. code warm F 0.53-0.83 against
+0.42-0.57, long@200 warm G 3.55-3.92 against 3.16-4.05).
+
+**8K generation** (`gen8k.py`, `gen8k2.jsonl`, 4 reps alternated, `prefetch 0 experts`):
+governor 16: 14.85 (14.00-15.61) new, 14.55 (13.63-15.69) base tok/s, gen hit 97.7% both, RSS
+11.59 both, lowest cache 13.13 both; fixed 8 GiB: 16.23 (15.73-16.26) against 16.29
+(15.56-16.50), hit 96.9% both. Not slower.
+
+**Generation after a prefetching prompt, round 2** (`docs/roadmap/phase10-evidence/S2/round-2/aftergen.py`): with the
+governor on, generation was slower than base in three of four settings (long gov 5.89 vs 7.65
+tok/s, real8k gov 5.50 vs 9.93, long 8 GiB 11.13 vs 12.07, real8k 8 GiB level). Review 2
+(`docs/roadmap/phase10-evidence/S2/review-2/`) corrected the explanation given at the time. Every shrink came from system PSI
+`full avg10 >= 5`, not from memory: MemAvailable stayed at 11.8 GiB or more in every sampled run,
+and peak RSS was level (new 12.24-12.94 GiB, base 12.25-12.94). The prompt with prefetch spent
+about twice as long over the PSI threshold (real8k gov: 219-279 over-threshold 10 Hz samples
+against 119-139 for base, with a prompt 15 s shorter; PSI full total 4.75 s against 1.71 s in one
+vmstat-bracketed run), so the governor shrank 9-13 times against 6-7, ending at 1.25-1.41 GiB
+against 2.19-2.74, with gen hit 61-66% against 79-83.5%. The memory the drop releases
+(`release_slot_memory`) is not the cause: a variant without it had 3.17M minor faults instead of
+5.3M and the same shrinks and speed. The long 8 GiB figure is within noise: generation I/O is
+level (2.55 against 2.52 GiB read, 1.29-1.70 against 1.42-1.56 s), and the low median came from
+one run's GPU stage (6.205 s against 3.1-3.7 s). The kernel mechanism behind the extra PSI stall is
+not established (round 3, the diagnosis, was cancelled).
+
+## Round 4: prefetch only when the governor is off
+
+Decision (user, 2026-11-09): the governor interaction is deferred. `gpu_prefetch_layer` returns
+at once when `m->tick` is set, which only `--mem-target-gib` does, so with the governor the code
+path is the base's; without it (`--cache-mib N`) prefetch runs as before for batches of at least
+`PREFETCH_MIN_TOKENS` = 1024. Round 3's diagnostic instrumentation, `MADV_NOHUGEPAGE` experiment
+and its test T16 were removed; `src/governor.*` and `tests/test_governor.c` equal HEAD. Kept from
+round 3: tests T12-T14 (a shrink between prefetch and acquire, memory returned by the drop, two
+prefetches without an acquire) and the `n_expert > 256` guard in `gpu_prefetch_layer`.
+
+Checks on the final code (`docs/roadmap/phase10-evidence/S2/round-4/`, no source edit after them): `ctest` 12/12; mutations
+M1-M6, R4b, R8, R14, the three T11 mutations, X1, X2, X4 and X6 each fail a named test
+(`mutations.log`); M7 (prefetch layer il): `prefetch 3156 experts, 252 used`, prompt I/O 2.06 s
+against 0.00 s (`stats-*.log`). G1 (remove the `m->tick` check, scratch copy): real8k with
+`--mem-target-gib 16` prefetches 37654 experts, the real code 0 (`g1-gov.log`,
+`g1-mutant-gov.log`); with `--cache-mib 8192` it prefetches 25314 (`g1-fixed.log`). `cmp` of
+stdout and `--dump-logits` against base is identical for the 1,314-token prompt and `real8k.ids`
+at 8 GiB and the 1,314 prompt at `--mem-target-gib 16` (`cmp.log`).
+
+**Prefill, 4 reps alternated** (`prefill-medians.md`, tok/s median, new / base):
+
+| Setting | New | Base | Ratio |
+|---|---|---|---|
+| long warm 8 GiB | 143.84 | 128.92 | 1.12x |
+| long warm gov 16 | 110.43 | 108.07 | 1.02x |
+| long cold 8 GiB | 84.72 | 82.91 | 1.02x |
+| long cold gov 16 | 91.34 | 85.55 | 1.07x |
+| real8k warm 8 GiB | 130.03 | 112.58 | 1.16x |
+| real8k warm gov 16 | 109.57 | 108.75 | 1.01x |
+| real8k cold 8 GiB | 122.89 | 107.53 | 1.14x |
+| real8k cold gov 16 | 102.47 | 104.69 | 0.98x |
+
+The fixed-cache settings are faster (the cold long one by 2%, with a wide range 62-123 against
+77-93; this machine was loaded). The governor settings share base's code path; the one median
+below base (real8k cold gov, -2%) is inside the ranges. The best number, 143.84 tok/s (long warm,
+8 GiB), is 256 tok/s short of the 400 tok/s target (36% of it).
+
+**Generation after a prompt** (`aftergen.out`, 4 reps, tok/s median (range), new / base):
+long 8 GiB 11.33 (10.85-11.62) / 12.01 (11.23-12.43), gen hit 90.6 / 90.7, prefetch 9984 read,
+8536 used; long gov 9.89 / 9.37, hit 85.7 / 84.0, shrinks 3 / 4, lowest cache 5.37 / 4.83 GiB,
+prefetch 0; real8k 8 GiB 12.21 / 12.34, hit 91.3 / 91.5, prefetch 25314 / 21562; real8k gov 12.09 /
+12.34, hit 91.5 / 94.2, shrinks 2.5 / 1.5, lowest 6.03 / 7.53, prefetch 0. The long 8 GiB median
+is 5.7% under base with overlapping ranges and level hit rate, as in review 2 (a noise result);
+the governor settings are the base code path.
+
+**8K generation** (`gen8k.out`, prefetch 0 experts): governor 13.38 / 13.43 tok/s, fixed 14.75 /
+14.09, hit 97.7 and 96.9 both, shrinks 0. **Short prompts** (`short4-medians.txt`, 4 reps, median
+prompt s, new / base; prefetch is off below 1024 tokens): code cold 1.98 / 2.06 fixed, 1.81 / 1.81
+gov; warm 0.29 / 0.28 and 0.29 / 0.29; long@200 cold 6.05 / 5.89 and 5.67 / 5.50, warm 1.90 / 1.75
+and 2.65 / 2.64. The long@200 medians are 1-9% above base inside overlapping ranges, the same
+code path.
+
+**Go/no-go: kept.** Prefill is faster with a fixed cache and level with the governor, output is
+byte-identical, 8K generation and the governor-on paths equal base. One residual: long 8 GiB
+generation after the prompt reads 5.7% under base (within noise). The governor interaction (why
+prefetch raises PSI stall time) is deferred, so prefetch is off whenever `--mem-target-gib` is
+given. S2 alone does not approach the 400 tok/s target.

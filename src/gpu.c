@@ -773,6 +773,36 @@ static void handoff(gpu *g, int il, int n, int crop) {
     ind[1] = (VkDispatchIndirectCommand){n_tiles, mm_row_groups(F, D), 1};
 }
 
+// Batches under this many tokens do not prefetch: measured (docs/results.md, Phase 10 Step 2),
+// smaller ones read experts they do not route and finish later than without it.
+#define PREFETCH_MIN_TOKENS 1024
+
+// Reads the next layer's experts while the GPU runs: candidates are all of the layer's
+// experts, hottest (expert_counts, fed by every handoff) first, ties by id. The acquire
+// frees the ones it does not use. Slots already present move to the MRU end; the rest
+// are read up to the room left by the pinned layer, and a later ec_acquire hits them.
+static void gpu_prefetch_layer(model *m, int j, int tokens) {
+    if (m->tick) return; // the governor is on: prefetch raises PSI full stall time and the governor shrinks on PSI (review-2)
+    if (tokens < PREFETCH_MIN_TOKENS) return;
+    const int E = m->n_expert;
+    int cand[256];
+    if (E > 256) die("prefetch candidates hold at most 256 experts, the model has %d", E);
+    const uint32_t *cnt = &m->expert_counts[(size_t)j * (size_t)E];
+    for (int e = 0; e < E; e++) cand[e] = e;
+    for (int e = 0; e < E; e++) { // insertion sort: count descending, id ascending
+        const int v = cand[e];
+        int k = e - 1;
+        while (k >= 0) {
+            const uint32_t a = cnt[cand[k]];
+            if (a > cnt[v] || (a == cnt[v] && cand[k] < v)) break;
+            cand[k + 1] = cand[k];
+            k--;
+        }
+        cand[k + 1] = v;
+    }
+    ec_prefetch(m->caches[m->layer_cache[j]], m->layer_local[j], cand, E);
+}
+
 void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     gpu *g = m->gpu;
     const int D = m->n_embd, L = m->n_layer, pos0 = m->n_past;
@@ -825,6 +855,7 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     }
     si[2 * L] = (VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g->cmds[2 * L]};
     VK(vkQueueSubmit(g->queue, (uint32_t)(2 * L + 1), si, g->fence));
+    gpu_prefetch_layer(m, 0, n);
 
     double t_cpu = 0, io0 = model_expert_stats(m).io_seconds;
     expert_cache *pinned = NULL;
@@ -849,6 +880,9 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
         VkSemaphoreSignalInfo sg = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = g->sem_host, .value = val[il]};
         VK(vkSignalSemaphore(g->dev, &sg));
         t_cpu += now_sec() - tc;
+        // The GPU runs layer il's experts and layer il + 1's attention now; read that
+        // layer's misses from NVMe in this window. Its time is not handoff time.
+        if (il + 1 < L) gpu_prefetch_layer(m, il + 1, il + 1 == L - 1 ? n_output : n);
     }
     VK(vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX));
     VK(vkResetFences(g->dev, 1, &g->fence));

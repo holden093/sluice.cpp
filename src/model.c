@@ -350,6 +350,10 @@ expert_stats model_expert_stats(const model *m) {
         t.evictions += s.evictions;
         t.bytes_read += s.bytes_read;
         t.io_seconds += s.io_seconds;
+        t.prefetched += s.prefetched;
+        t.prefetch_used += s.prefetch_used;
+        t.prefetch_bytes += s.prefetch_bytes;
+        t.prefetch_seconds += s.prefetch_seconds;
         t.pool_bytes += (size_t)s.slots * s.slot_bytes;
         t.used_bytes += (size_t)s.slots_used * s.slot_bytes;
     }

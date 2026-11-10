@@ -24,6 +24,8 @@ typedef struct {
 typedef struct {
     uint64_t hits, misses, evictions, bytes_read;
     double io_seconds;
+    uint64_t prefetched, prefetch_used, prefetch_bytes; // reads done by ec_prefetch, the hits
+    double prefetch_seconds;                            // that used them, and their cost
     int slots, slots_used, max_slots;
     size_t slot_bytes;
     size_t pool_bytes, used_bytes; // totals, filled by model_expert_stats
@@ -35,6 +37,17 @@ void ec_destroy(expert_cache *c);
 // ids must hold unique experts. Fills out[i] for ids[i].
 void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch, expert_ptrs *out);
 void ec_release(expert_cache *c);
+
+// Reads candidate experts ahead of time, without pinning them. ids are the experts of
+// one cache-local layer, in priority order, unique. Experts already present move to the
+// MRU end (unpinned ones only) so later evictions in this call cannot take them; at most
+// n_slots - n_pinned - moved absent experts are then loaded, in ids order. A prefetched
+// slot counts as a hit for the next ec_acquire of that layer and goes to the cold end
+// when that acquire happens in a batch, as if the acquire had read it. The reads are
+// charged to the prefetch stats, never to misses, bytes_read or io_seconds. Slots left unused
+// when the next ec_acquire or ec_prefetch runs are freed (not counted as evictions). Only the
+// decoding thread calls it, like the rest of the cache.
+void ec_prefetch(expert_cache *c, int layer, const int *ids, int n);
 
 // Changes the cache to hold n slots, at least one layer's worth. Shrinking evicts the
 // coldest experts and returns their memory to the system. Nothing may be pinned.

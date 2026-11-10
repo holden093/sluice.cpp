@@ -14,7 +14,7 @@
 typedef struct {
     int layer, expert; // owner, or layer == NIL when free
     int prev, next;    // LRU list links, MRU at head
-    int pinned, fresh;
+    int pinned, fresh, prefetched;
 } slot;
 
 struct expert_cache {
@@ -36,6 +36,7 @@ struct expert_cache {
     int n_pinned;
     int in_batch;
     int *miss_idx, *miss_slot, *miss_expert; // scratch for ec_acquire
+    int *pf_slot, n_pf; // slots ec_prefetch loaded and no acquire has taken yet
     expert_stats stats;
 };
 
@@ -112,6 +113,7 @@ expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, i
     c->miss_idx = xmalloc((size_t)n_experts * sizeof(int));
     c->miss_slot = xmalloc((size_t)n_experts * sizeof(int));
     c->miss_expert = xmalloc((size_t)n_experts * sizeof(int));
+    c->pf_slot = xmalloc((size_t)n_experts * sizeof(int));
     c->stats.slots = c->n_slots;
     c->stats.slot_bytes = slot_bytes;
     return c;
@@ -124,6 +126,7 @@ void ec_destroy(expert_cache *c) {
     free(c->miss_idx);
     free(c->miss_slot);
     free(c->miss_expert);
+    free(c->pf_slot);
     free(c->specs);
     free(c->slots);
     free(c->map);
@@ -144,6 +147,29 @@ static int take_slot(expert_cache *c) {
     c->map[x->layer * c->n_experts + x->expert] = NIL;
     c->stats.evictions++;
     return s;
+}
+
+// A locked page cannot be dropped, so unlock around it, leaving the range locked on fault.
+static void release_slot_memory(const expert_cache *c, int s) {
+    uint8_t *p = c->mem + (size_t)s * c->slot_bytes;
+    if (munlock(p, c->slot_bytes)) die_errno("munlock expert slot");
+    if (madvise(p, c->slot_bytes, MADV_DONTNEED)) die_errno("madvise expert slot");
+    if (mlock2(p, c->slot_bytes, MLOCK_ONFAULT)) die_errno("mlock2 expert slot");
+}
+
+// Frees the prefetched slots nobody has acquired: unmap, back on the free list. Not evictions.
+static void drop_prefetched(expert_cache *c) {
+    for (int i = 0; i < c->n_pf; i++) {
+        const int s = c->pf_slot[i];
+        slot *x = &c->slots[s];
+        if (!x->prefetched || x->pinned) continue;
+        lru_unlink(c, s);
+        c->map[x->layer * c->n_experts + x->expert] = NIL;
+        x->layer = NIL;
+        x->prefetched = 0;
+        c->free_slots[c->n_free++] = s;
+    }
+    c->n_pf = 0;
 }
 
 typedef struct {
@@ -187,8 +213,15 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
         int s = c->map[layer * c->n_experts + ids[i]];
         if (s != NIL) {
             lru_unlink(c, s);
+            // A prefetched slot was read early: it still counts fresh, so releasing it
+            // in a batch puts it at the cold end like one this call loaded.
+            const int was_pf = c->slots[s].prefetched;
+            if (was_pf) {
+                c->slots[s].prefetched = 0;
+                c->stats.prefetch_used++;
+            }
             c->slots[s].pinned = 1;
-            c->slots[s].fresh = 0;
+            c->slots[s].fresh = was_pf;
             c->pinned[c->n_pinned++] = s;
             c->stats.hits++;
         } else {
@@ -196,10 +229,14 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
             c->stats.misses++;
         }
     }
+    // Prefetched experts this layer did not use are dropped; the memory of those the misses
+    // do not reuse goes back to the system.
+    const int n_free_before = c->n_free;
+    if (c->n_pf) drop_prefetched(c);
     for (int m = 0; m < nmiss; m++) {
         int s = take_slot(c);
         int e = ids[miss_idx[m]];
-        c->slots[s] = (slot){.layer = layer, .expert = e, .prev = NIL, .next = NIL, .pinned = 1, .fresh = 1};
+        c->slots[s] = (slot){.layer = layer, .expert = e, .prev = NIL, .next = NIL, .pinned = 1, .fresh = 1, .prefetched = 0};
         c->map[layer * c->n_experts + e] = s;
         c->pinned[c->n_pinned++] = s;
         miss_slot[m] = s;
@@ -219,6 +256,8 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
                                    aligned_span(sp->down_off + (uint64_t)e * sp->down_bytes, sp->down_bytes);
         }
     }
+
+    for (int i = n_free_before; i < c->n_free; i++) release_slot_memory(c, c->free_slots[i]);
 
     size_t up_start = align_up(sp->gate_bytes) + SECTOR;
     size_t down_start = up_start + align_up(sp->up_bytes) + SECTOR;
@@ -245,12 +284,48 @@ void ec_release(expert_cache *c) {
     c->n_pinned = 0;
 }
 
-// A locked page cannot be dropped, so unlock around it, leaving the range locked on fault.
-static void release_slot_memory(const expert_cache *c, int s) {
-    uint8_t *p = c->mem + (size_t)s * c->slot_bytes;
-    if (munlock(p, c->slot_bytes)) die_errno("munlock expert slot");
-    if (madvise(p, c->slot_bytes, MADV_DONTNEED)) die_errno("madvise expert slot");
-    if (mlock2(p, c->slot_bytes, MLOCK_ONFAULT)) die_errno("mlock2 expert slot");
+void ec_prefetch(expert_cache *c, int layer, const int *ids, int n) {
+    const int n_free_before = c->n_free;
+    drop_prefetched(c);
+    // Present experts go to the MRU end first, so take_slot cannot evict one of them
+    // while this call fills the cache.
+    int moved = 0;
+    for (int i = 0; i < n; i++) {
+        int s = c->map[layer * c->n_experts + ids[i]];
+        if (s != NIL && !c->slots[s].pinned) {
+            lru_unlink(c, s);
+            lru_push_mru(c, s);
+            moved++;
+        }
+    }
+    const int room = c->n_slots - c->n_pinned - moved;
+    int *load_slot = c->miss_slot, *load_expert = c->miss_expert; // scratch: n <= n_experts
+    int nload = 0;
+    for (int i = 0; i < n && nload < room; i++) {
+        const int e = ids[i];
+        if (c->map[layer * c->n_experts + e] != NIL) continue;
+        const int s = take_slot(c);
+        c->slots[s] = (slot){.layer = layer, .expert = e, .prev = NIL, .next = NIL, .fresh = 1, .prefetched = 1};
+        c->map[layer * c->n_experts + e] = s;
+        lru_push_mru(c, s);
+        c->pf_slot[c->n_pf++] = s;
+        load_slot[nload] = s;
+        load_expert[nload++] = e;
+    }
+    for (int i = n_free_before; i < c->n_free; i++) release_slot_memory(c, c->free_slots[i]);
+    if (!nload) return;
+    const expert_layer_spec *sp = &c->specs[layer];
+    load_ctx l = {c, layer, load_slot, load_expert};
+    double t0 = now_sec();
+    pool_run(c->pool, load_task, &l, nload * 3);
+    c->stats.prefetch_seconds += now_sec() - t0;
+    for (int m = 0; m < nload; m++) {
+        const int e = load_expert[m];
+        c->stats.prefetch_bytes += aligned_span(sp->gate_off + (uint64_t)e * sp->gate_bytes, sp->gate_bytes) +
+                                   aligned_span(sp->up_off + (uint64_t)e * sp->up_bytes, sp->up_bytes) +
+                                   aligned_span(sp->down_off + (uint64_t)e * sp->down_bytes, sp->down_bytes);
+    }
+    c->stats.prefetched += nload;
 }
 
 void ec_set_slots(expert_cache *c, int n) {
@@ -263,6 +338,7 @@ void ec_set_slots(expert_cache *c, int n) {
         slot *x = &c->slots[s];
         c->map[x->layer * c->n_experts + x->expert] = NIL;
         x->layer = NIL;
+        x->prefetched = 0;
         release_slot_memory(c, s);
         c->free_slots[c->n_free++] = s;
         c->stats.evictions++;
