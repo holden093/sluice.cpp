@@ -21,6 +21,9 @@
 #define MT_BM 64        // weight rows per group in mt.comp and mx.comp (BM there)
 #define MT_BN 64        // input rows per tile in mt.comp and mx.comp (BN there)
 #define MT_MIN 64       // batches of at least this many rows use the tiled kernel
+#define GDN2_MIN 4      // batches of at least this many tokens use gdn2.comp, shorter ones gdn.comp (measured with GPU_CHECK_TIME)
+#define GDN2_SGS 4      // subgroups a group has in gdn2.comp (SGS there)
+#define GDN2_RPS 8      // state rows a subgroup owns in gdn2.comp (RPS there)
 #define SCAN_CELLS 256  // as CELLS in attn.glsl
 #define SCAN_SCRATCH_MAX ((size_t)256 << 20)
 #define CHUNK_TARGET ((size_t)64 << 20) // expert cache memory is imported in pieces this big
@@ -31,12 +34,12 @@ extern const spv_blob gpu_spv[];
 extern const int gpu_spv_count;
 
 enum {
-    P_QUANT, P_RMS, P_EW, P_CONV, P_GDN, P_ROPE, P_SCORE, P_REDUCE, P_SOFTMAX, P_MIX, P_ROUTE, P_COMBINE,
+    P_QUANT, P_RMS, P_EW, P_CONV, P_GDN, P_ROPE, P_SCORE, P_REDUCE, P_SOFTMAX, P_MIX, P_ROUTE, P_COMBINE, P_GDN2,
     P_MM_F32, P_MM_Q8_0, P_MM_IQ3_S, P_MM_IQ4_XS, P_MM_Q6_K, P_MV_F32, P_MV_Q8_0, P_MV_IQ3_S, P_MV_IQ4_XS, P_MV_Q6_K,
     P_MT_Q8_0, P_MT_IQ3_S, P_MT_IQ4_XS, P_MT_Q6_K, P_MX_Q8_0, P_MX_IQ3_S, P_MX_IQ4_XS, N_PIPES
 };
 static const char *const pipe_names[N_PIPES] = {"quant", "rmsnorm", "ew", "conv", "gdn", "rope", "attn_score", "attn_reduce", "attn_softmax",
-                                                "attn_mix", "route", "combine", "mm_f32", "mm_q8_0", "mm_iq3_s", "mm_iq4_xs", "mm_q6_k",
+                                                "attn_mix", "route", "combine", "gdn2", "mm_f32", "mm_q8_0", "mm_iq3_s", "mm_iq4_xs", "mm_q6_k",
                                                 "mv_f32", "mv_q8_0", "mv_iq3_s", "mv_iq4_xs", "mv_q6_k", "mt_q8_0", "mt_iq3_s", "mt_iq4_xs", "mt_q6_k",
                                                 "mx_q8_0", "mx_iq3_s", "mx_iq4_xs"};
 
@@ -243,7 +246,7 @@ static void open_device(gpu *g) {
         // Matrix kernels add 16 lanes per row in one subgroup, and run fastest with subgroups of
         // exactly 16 (measured with GPU_CHECK_TIME, see docs/results.md).
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = MM_TPR};
-        if (p >= P_MM_F32) cp.stage.pNext = &rs;
+        if (p >= P_MM_F32 || p == P_GDN2) cp.stage.pNext = &rs;
         VK(vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &cp, NULL, &g->pipes[p]));
         vkDestroyShaderModule(g->dev, mod, NULL);
         free(code);
@@ -321,6 +324,16 @@ static void run(gpu *g, VkCommandBuffer c, int pipe, const void *push, uint32_t 
 }
 
 static uint32_t groups(size_t n, size_t size) { return (uint32_t)((n + size - 1) / size); }
+
+// The Gated DeltaNet update (gdn.comp): group x is the head, group y a block of 16 state rows.
+typedef struct { uint64_t state, conv, gamma, beta, out; uint32_t n, groups, heads, channels; } gdn_push;
+static const int gdn_pipes[] = {P_GDN, P_GDN2};
+static const char *const gdn_names[] = {"gdn", "gdn2"};
+#define N_GDN ((int)(sizeof gdn_pipes / sizeof gdn_pipes[0]))
+
+static void gdn_dispatch(gpu *g, VkCommandBuffer c, int pipe, const gdn_push *gp) {
+    run(g, c, pipe, gp, sizeof *gp, gp->heads, pipe == P_GDN2 ? 128 / (GDN2_SGS * GDN2_RPS) : 128 / 16, 1);
+}
 
 // Input quantization for a weight type: Q8_0, or Q8_K for the K and IQ types.
 static void quant(gpu *g, VkCommandBuffer c, uint32_t wtype, uint64_t x, int rows, int dim, int x_stride, uint64_t qs, uint64_t d) {
@@ -516,10 +529,9 @@ static void record_a(gpu *g, VkCommandBuffer c, int il, int n, int pos0) {
                                  .y_outer = (uint32_t)ch, .y_inner = (uint32_t)S, .eps = m->rms_eps / (float)S, .post = 1.0f / sqrtf((float)S)},
                 n * 2 * G);
         barrier(c);
-        struct { uint64_t state, conv, gamma, beta, out; uint32_t n, groups, heads, channels; } gp = {res_addr(g, l->dn_state), a->big4, a->gamma, a->beta, a->big3,
-                                                                                                     (uint32_t)n, (uint32_t)G, (uint32_t)V, (uint32_t)ch};
+        gdn_push gp = {res_addr(g, l->dn_state), a->big4, a->gamma, a->beta, a->big3, (uint32_t)n, (uint32_t)G, (uint32_t)V, (uint32_t)ch};
         if (S != 128) die("gpu: DeltaNet state of %d", S);
-        run(g, c, P_GDN, &gp, sizeof gp, (uint32_t)V, (uint32_t)(S / 16), 1);
+        gdn_dispatch(g, c, n >= GDN2_MIN ? P_GDN2 : P_GDN, &gp);
         barrier(c);
         rmsnorm(g, c, (rms_push){.x = a->big3, .y = a->big3, .w = res_addr(g, l->ssm_norm), .mul = a->big2, .n = (uint32_t)S, .inner = 1, .x_outer = (uint32_t)S,
                                  .y_outer = (uint32_t)S, .eps = m->rms_eps},
@@ -1232,6 +1244,131 @@ static int check_experts(gpu *g, VkCommandBuffer c, region *io, const char *what
     return report(what, total, &d, bad_q);
 }
 
+// Gated DeltaNet kernels against a copy of gdn_task's math (src/model.c) in plain float loops,
+// on real-shaped inputs: the model's heads and groups, q and k of unit length per group, random
+// v, gamma <= 0, beta in [0, 1) and a random initial state. Compares every output and the final
+// state. n = 1, 13, 97 and 512 tokens; GPU_CHECK_TIME=1 adds 2, 4, 8 and 2048 and times every size.
+static void gdn_cpu(const model *m, const float *conv, const float *gamma, const float *beta, float *state, float *out, int n) {
+    const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
+    const float scale = 1.0f / sqrtf((float)S);
+    float delta[128];
+    for (int h = 0; h < V; h++) {
+        float *st = state + (size_t)h * S * S;
+        for (int t = 0; t < n; t++) {
+            const float *base = conv + (size_t)t * (size_t)ch;
+            const float *q = base + (h % G) * S, *k = base + G * S + (h % G) * S, *v = base + 2 * G * S + h * S;
+            const float decay = expf(gamma[(size_t)t * (size_t)V + (size_t)h]), b = beta[(size_t)t * (size_t)V + (size_t)h];
+            for (int i = 0; i < S * S; i++) st[i] *= decay;
+            for (int j = 0; j < S; j++) {
+                float d = 0;
+                for (int i = 0; i < S; i++) d += st[j * S + i] * k[i];
+                delta[j] = (v[j] - d) * b;
+            }
+            for (int j = 0; j < S; j++)
+                for (int i = 0; i < S; i++) st[j * S + i] = fmaf(k[i], delta[j], st[j * S + i]);
+            float *o = out + ((size_t)t * (size_t)V + (size_t)h) * (size_t)S;
+            for (int j = 0; j < S; j++) {
+                float d = 0;
+                for (int i = 0; i < S; i++) d += st[j * S + i] * q[i];
+                o[j] = d * scale;
+            }
+        }
+    }
+}
+
+static int check_gdn_pipe(gpu *g, VkCommandBuffer c, int pipe, const char *name, int n, const float *state0, const float *ref_out, const float *ref_state,
+                          region *io, size_t off_conv, size_t off_gamma, size_t off_beta, size_t off_out, size_t off_state) {
+    const model *m = g->m;
+    const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
+    float *out = (float *)(io->host + off_out), *state = (float *)(io->host + off_state);
+    memcpy(state, state0, (size_t)V * S * S * 4);
+    for (size_t i = 0; i < (size_t)n * V * S; i++) out[i] = NAN;
+    gdn_push gp = {io->addr + off_state, io->addr + off_conv, io->addr + off_gamma, io->addr + off_beta, io->addr + off_out, (uint32_t)n, (uint32_t)G, (uint32_t)V, (uint32_t)ch};
+    begin_check(c);
+    gdn_dispatch(g, c, pipe, &gp);
+    barrier(c);
+    to_host(c);
+    VK(vkEndCommandBuffer(c));
+    double last = 0;
+    submit_wait(g, c, 1, &last);
+    check_diff d = {0};
+    for (size_t i = 0; i < (size_t)n * V * S; i++) {
+        const double got = out[i], ref = ref_out[i];
+        if (getenv("GPU_CHECK_VERBOSE") && fabs(got - ref) > 1e-3 && d.max_abs < 1e-3)
+            fprintf(stderr, "  first bad output: token %zu head %zu row %zu gpu %g cpu %g\n", i / ((size_t)V * S), i / S % (size_t)V, i % S, got, ref);
+        if (fabs(got - ref) > d.max_abs || !isfinite(got)) d.max_abs = isfinite(got) ? fabs(got - ref) : INFINITY;
+        if (fabs(ref) > d.max_ref) d.max_ref = fabs(ref);
+    }
+    check_diff ds = {0};
+    for (size_t i = 0; i < (size_t)V * S * S; i++) {
+        const double got = state[i], ref = ref_state[i];
+        if (fabs(got - ref) > ds.max_abs || !isfinite(got)) ds.max_abs = isfinite(got) ? fabs(got - ref) : INFINITY;
+        if (fabs(ref) > ds.max_ref) ds.max_ref = fabs(ref);
+    }
+    char what[64];
+    snprintf(what, sizeof what, "%s outputs", name);
+    int ok = report(what, n, &d, 0);
+    snprintf(what, sizeof what, "%s final state", name);
+    ok &= report(what, n, &ds, 0);
+    if (getenv("GPU_CHECK_TIME")) {
+        const int reps = n < 256 ? 100 : 25600 / n;
+        begin_check(c);
+        for (int i = 0; i < reps; i++) {
+            gdn_dispatch(g, c, pipe, &gp);
+            barrier(c);
+        }
+        VK(vkEndCommandBuffer(c));
+        submit_wait(g, c, 6, &last);
+        fprintf(stderr, "  %s: %.1f us a layer at n=%d (%.2f us a token)\n", name, last / reps * 1e6, n, last / reps * 1e6 / n);
+    }
+    return ok;
+}
+
+static int check_gdn(gpu *g, VkCommandBuffer c) {
+    const model *m = g->m;
+    const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
+    if (S != 128) die("gpu check: DeltaNet state of %d", S);
+    const int timing = getenv("GPU_CHECK_TIME") != NULL;
+    const int ns[8] = {1, 2, 4, 8, 13, 97, 512, 2048};
+    const size_t nmax = timing ? 2048 : 512;
+    const size_t off_conv = 0, off_gamma = off_conv + nmax * (size_t)ch * 4, off_beta = off_gamma + nmax * (size_t)V * 4, off_out = off_beta + nmax * (size_t)V * 4,
+                 off_state = off_out + nmax * (size_t)V * S * 4, bytes = off_state + (size_t)V * S * S * 4;
+    region io = import_new(g, bytes, "gdn check");
+    float *conv = (float *)(io.host + off_conv), *gamma = (float *)(io.host + off_gamma), *beta = (float *)(io.host + off_beta);
+    float *state0 = xaligned((size_t)V * S * S * 4), *ref_state = xaligned((size_t)V * S * S * 4), *ref_out = xaligned(nmax * (size_t)V * S * 4);
+    unsigned seed = 12345;
+    const float inv = 1.0f / (float)RAND_MAX;
+    for (size_t t = 0; t < nmax; t++) {
+        float *row = conv + t * (size_t)ch;
+        for (int i = 0; i < ch; i++) row[i] = ((float)rand_r(&seed) * inv - 0.5f) * 2.0f;
+        for (int part = 0; part < 2 * G; part++) { // unit length q and k per group
+            float *p = row + part * S, sum = 0;
+            for (int i = 0; i < S; i++) sum += p[i] * p[i];
+            const float s = 1.0f / sqrtf(sum);
+            for (int i = 0; i < S; i++) p[i] *= s;
+        }
+        for (int h = 0; h < V; h++) {
+            gamma[t * (size_t)V + (size_t)h] = -((float)rand_r(&seed) * inv) * 0.3f;
+            beta[t * (size_t)V + (size_t)h] = (float)rand_r(&seed) * inv;
+        }
+    }
+    for (size_t i = 0; i < (size_t)V * S * S; i++) state0[i] = ((float)rand_r(&seed) * inv - 0.5f) * 0.2f;
+    int ok = 1;
+    for (int k = 0; k < 8; k++) {
+        const int n = ns[k];
+        if (!timing && (n > 512 || (n > 1 && n < 13))) continue; // 2 to 8 and 2048 only for timing
+        memcpy(ref_state, state0, (size_t)V * S * S * 4);
+        gdn_cpu(m, conv, gamma, beta, ref_state, ref_out, n);
+        for (int v = 0; v < N_GDN; v++)
+            ok &= check_gdn_pipe(g, c, gdn_pipes[v], gdn_names[v], n, state0, ref_out, ref_state, &io, off_conv, off_gamma, off_beta, off_out, off_state);
+    }
+    free(state0);
+    free(ref_state);
+    free(ref_out);
+    release(g, &io, 1);
+    return ok;
+}
+
 int gpu_check_kernels(model *m) {
     gpu *g = m->gpu;
     const int nmax = m->n_ubatch;
@@ -1306,6 +1443,7 @@ int gpu_check_kernels(model *m) {
             ec_release(cache);
         }
     }
+    ok &= check_gdn(g, c);
     vkDestroyCommandPool(g->dev, cmd_pool, NULL);
     release(g, &io, 1);
     return ok;

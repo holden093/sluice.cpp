@@ -10,7 +10,7 @@ podman run --rm --network=host --security-opt label=disable -v "$here:/src" dock
     glslangValidator --version | head -1
     cd /src
     build() { glslangValidator -V --target-env vulkan1.3 "$@" >/dev/null || { glslangValidator -V --target-env vulkan1.3 "$@"; exit 1; }; }
-    for s in quant rmsnorm ew conv gdn rope attn_score attn_reduce attn_softmax attn_mix route combine; do
+    for s in quant rmsnorm ew conv gdn gdn2 rope attn_score attn_reduce attn_softmax attn_mix route combine; do
         build -o $s.spv $s.comp
     done
     for t in f32 q8_0 iq3_s iq4_xs q6_k; do

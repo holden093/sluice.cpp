@@ -1268,3 +1268,50 @@ this model meets all three (reviewer's scan and surviving mutations T4-T6: `S5/r
 Remaining, for the planner: the staging is still about 8.5 of the kernel's 11.5 ms (q8_0 attn_qkv), and the matrix
 steps with the scale epilogue the rest; an `mt.comp` with 16-byte weight loads was not measured here (the reviewer's
 variant: 17.6 ms against 18.9). Gains on `mt.comp` itself belong to the pending S4c step.
+
+## Phase 10 Step 6a: DeltaNet kernel for batches (`gdn2.comp`)
+
+Evidence: `docs/roadmap/phase10-evidence/S6a/round-1/`. Base: worktree `build/base-s6a-src` at 38d2e9a. AC connected for every run.
+
+**Problem.** After S5 the gdn class was 29% of the warm 1,314-token prompt (1,300-1,312 ms over 30 layers, about 33 us a token). `gdn.comp` keeps one column of 16 state rows per thread, so each token needs two reductions of 16 values across the 128 threads, each with shared memory and 3 barriers.
+
+**Design.** `src/shaders/gdn2.comp`: one subgroup of 16 owns `RPS` whole state rows; thread `l` holds columns `l`, `l+16`, ... (8 per row). A dot product is a sum in the thread plus one `subgroupAdd`, so there is no shared memory and no barrier. A group has `SGS` subgroups; group x is the head, group y a block of `SGS * RPS` rows. The pipeline requires subgroup size 16 (`P_GDN2`, like the matrix kernels). Per row and token the math is the same, in the same order: `row *= exp_acc(gamma)`; `delta = (v_j - dot(row, k)) * beta`; `row = fma(k, delta, row)`; `out = dot(row, q) * scale`. Only the order of the float sum inside each dot product changed. `gdn.comp` is kept for batches under `GDN2_MIN` = 4 tokens, so single-token decode runs the same kernel as before.
+
+**Test.** `gpu_check_kernels` now has a gdn case (`check_gdn` in `src/gpu.c`): the model's 32 heads and 16 groups, S = 128, unit q and k per group, random v, gamma <= 0, beta in [0, 1), random initial state, n = 1, 13, 97 and 512 (and 2, 4, 8, 2048 with `GPU_CHECK_TIME=1`). It compares every output and the final state with a plain-float copy of `gdn_task`'s math, at 1e-5 relative to the largest value, for both kernels. Fail-first: with `gdn.comp` modified to decay after the update, the old kernel fails all 8 comparisons (`failfirst-G1-oldkernel.log`, 8e-2 to 2.2e-1); unmodified it passes at 4e-7 to 6e-7 (`test-oldkernel-sanity.log`). The new kernel passes at 4e-7 to 6e-7 (`timing-final.log`).
+
+**Variants** (`GPU_CHECK_TIME=1`, us a token, last of 6 submissions, `variants/*.log`; the old kernel measured 33-35 us at both sizes in these runs):
+
+| RPS x SGS | rows/group | n = 512 | n = 2048 |
+|---|---|---|---|
+| 1 x 8 | 8 | 20.2 | 27.2 |
+| 1 x 4 | 4 | 20.7 | 30.7 |
+| 2 x 8 | 16 | 12.0 | 14.9 |
+| 2 x 4 | 8 | 10.1 | 15.7 |
+| 2 x 2 | 4 | 10.0 | 17.1 |
+| 2 x 1 | 2 | 11.4 | 16.7 |
+| 4 x 8 | 32 | 11.2 | 15.5 |
+| 4 x 4 | 16 | 13.8 | 16.2 |
+| 4 x 2 | 8 | 11.7 | 15.6 |
+| 8 x 8 | 64 | 11.4 | 11.5 |
+| **8 x 4** | **32** | **11.7** | **11.3** |
+| 8 x 2 | 16 | 12.2 | 11.3 |
+| 8 x 1 | 8 | 11.8 | 11.4 |
+| 16 x 2, 16 x 1 | | 39-40 | 37-38 |
+
+Registers: 16 rows a subgroup (128 state floats a thread) spills. Loading the next token's q and k one step ahead was slower (8 x 4: 16.3 / 14.2; `variants/pf-*.log`) and was dropped. Chosen: RPS 8, SGS 4. Note: the first variant runs (RPS 1, 4, 8 in the first session) were invalid; `gdn2.spv` was not in CMake's configure-time glob, so the engine kept embedding the first build. After `cmake -S . -B build` every variant above was embedded and passed.
+
+**Small batches** (`timing-final.log`, us a layer, old / new): n = 1 34.9 / 88.6; 2 68.7 / 85.6; 4 119.5 / 103.1; 8 239.5 / 147.1; 13 379 / 195; 97 3,193 / 1,282; 512 26,992 / 6,479; 2048 117,286 / 23,308. The new kernel loses at n = 1 and 2 (too few rows in flight), wins from 4, hence `GDN2_MIN` = 4. (The old kernel timed 33 us a token in the engine and 35-57 in `test_gpu`; the check's clock is not stable.)
+
+**Mutations** (on `gdn2.comp`, each rebuilt, `test_gpu` run, `.spv` restored and sha256 compared, `mutation-G*.diff/.log`): G1 decay after the update: 8 of 8 comparisons FAIL; G2 one column missing in one row's first dot: 8 of 8 FAIL; G3 state not written back: outputs ok, final state FAIL at all n; G4 q and k of head `h` instead of `h % G`: 8 of 8 FAIL; G5 tokens 1 and 2 swapped: n = 1 ok, n = 13, 97, 512 outputs FAIL (state also at 13). Final `gdn2.spv` sha256 54ed153a... restored each time.
+
+**Checks on the final code.** `src/shaders/build.sh` (30 .spv; only `gdn2.spv` is new, the others have the same sha256); `ctest`: 14 of 14 pass, including `gpu_kernels`, `gpu_kernels_mt`, `reference`, `reference_gpu` (`ctest-final.log`).
+
+**Greedy 32 tokens, long prompt.** Not identical to the base (`greedy-*.out`): the first 26 generated tokens match, then the 27th differs ("a high-performance library" against "a software library"); at the step before it (the 26th token's logits) the base's top-2 logit gap is 0.31 and the new kernel's argmax already differs (`logits-compare.txt`). The prompt's last-token logits: new GPU against CPU max |diff| 0.76, mean 0.107; base GPU against CPU 0.71 and 0.096 (`logits-row0-vs-cpu.txt`), so the new kernel sits at the base's noise level. This is the summation order of the two dot products, which the brief allows; `reference_gpu` decides and passes.
+
+**gdn time, warm 1,314 tokens** (`ENGINE_GPU_PROFILE`, 3 runs alternated, per prompt pass, `profile-timing-summary.txt`): base 1,300 / 1,304 / 1,312 ms; new (`gdn2` plus the 2 single-token decodes' `gdn`) 406 / 409 / 413 ms. `ENGINE_GPU_TIMING` prompt wall (3 runs): new 3.447 / 3.452 / 3.446 s (GPU busy 3.405-3.432 s), 381 tok/s; base 4.438 / 5.092 (GPU idle 0.7 s) / 4.412 s (busy 4.34-4.38 s), 296-298 tok/s.
+
+**Speed** (`bench.py prefill 4`, `bench-prefill.out`, median new / base tok/s): long warm fixed 365.1 / 299.0 (new range 337.8-378.2); long warm governor 253.2 / 220.0; long cold fixed 343.9 / 275.3; long cold governor 177.9 / 157.5; real8k warm fixed 296.6 / 245.8; real8k warm governor 250.3 / 211.4; real8k cold fixed 291.8 / 242.5; real8k cold governor 222.6 / 191.9. Nothing is slower. **Best prefill: long warm 365 tok/s in the matrix (381 in the three timing runs), 35 tok/s (19) below 400; real8k warm 297 tok/s, 103 below 400.**
+
+**Generation** (`gen.py`, 4 reps alternated, governor 16, new / base tok/s, `gen.out`): 8K 16.22 / 16.32; 32K 14.46 / 14.46; 131K 9.70 / 9.77. Equal within the ranges (single-token decode runs `gdn.comp`, unchanged). **Short prompts** (`short.out`, 4 reps, prompt seconds, new / base): code 32 tokens cold fixed 1.31 / 1.30, warm fixed 0.46 / 0.47; long@200 cold fixed 2.21 / 2.29, warm fixed 1.10 / 1.23. Not slower.
+
+**What is left.** gdn is now about 410 ms of the 3.4 s prompt (12%); at 11 us a token the layer is bound by the serial chain per token (two subgroup reductions, loads), not by memory. A chunked delta rule would change the math order beyond the dot products and was not tried. 400 tok/s needs about 3.3 s for 1,314 tokens; the prompt is at 3.45 s.
