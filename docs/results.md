@@ -1315,3 +1315,109 @@ Registers: 16 rows a subgroup (128 state floats a thread) spills. Loading the ne
 **Generation** (`gen.py`, 4 reps alternated, governor 16, new / base tok/s, `gen.out`): 8K 16.22 / 16.32; 32K 14.46 / 14.46; 131K 9.70 / 9.77. Equal within the ranges (single-token decode runs `gdn.comp`, unchanged). **Short prompts** (`short.out`, 4 reps, prompt seconds, new / base): code 32 tokens cold fixed 1.31 / 1.30, warm fixed 0.46 / 0.47; long@200 cold fixed 2.21 / 2.29, warm fixed 1.10 / 1.23. Not slower.
 
 **What is left.** gdn is now about 410 ms of the 3.4 s prompt (12%); at 11 us a token the layer is bound by the serial chain per token (two subgroup reductions, loads), not by memory. A chunked delta rule would change the math order beyond the dot products and was not tried. 400 tok/s needs about 3.3 s for 1,314 tokens; the prompt is at 3.45 s.
+
+## Phase 10 SY1: SYCL trial
+
+Question: would a SYCL backend beat the Vulkan one on this iGPU? Standalone trials only; no engine file changed. Code in
+`tools/sycl/` (README there), raw logs in `docs/roadmap/phase10-evidence/SY1/round-1/`.
+
+**What was run.** Image `docker.io/intel/oneapi-basekit:latest`, digest `sha256:79a5e333ff6f773793d124b78047001c51cbcd53035e5100313abf2f771af95a`,
+13.2 GB (`image.txt`, `pull.log`); rootless podman, `--device /dev/dri --group-add keep-groups`, no `--privileged`, repository mounted at
+its own path. The GPU is visible without host changes: `sycl-ls` lists `[level_zero:gpu] Intel(R) Arc(TM) Graphics 20.4.4 [1.14.37020+3]`
+(also OpenCL GPU) (`sycl-ls.txt`). Compiler `icpx` Intel oneAPI DPC++/C++ 2025.3.3 (2025.3.3.20260319). The Level Zero stack is the
+container's own: `libze-intel-gpu1` 26.05.37020.3, loader `libze1` 1.27.0, IGC 2.28.4 (`l0-packages.txt`); only the kernel driver is the
+host's. Vulkan numbers use the host Mesa driver (`Intel(R) Graphics (LNL)`). `joint_matrix` int8 combination reported: s8 x s8 -> s32,
+M up to 8, N 16, K 32 (also u8/s8 mixes, and fp16/bf16 shapes; `bench-1.out`), the same 8x16x32 as Vulkan's. Subgroup sizes 16, 32; kernels
+use 16. Every timing: median of 5 runs after 3 warm-ups, SYCL event profiling / Vulkan timestamp queries, except the oneDNN back-to-back figures (host wall clock over 20 calls, 3 repeats).
+
+**Raw table** (sizes M = N = K; TOPS = 2MNK / time). Round 2 re-ran the GEMMs three times, alternated across backends
+(`SY1/round-2/`: `tools/sycl/gemm_rounds.sh`, `rounds.log`, `jm-*-r*.out`, `vk-*-r*.out`, `dnnl-*-r*.out`, each run with its conditions line).
+Each cell is the range over the three rounds of that round's median of 5 timed runs after 3 warm-ups; the configuration that was best
+in each round is named. SYCL and Vulkan ran three tile configurations each (4x2 group 2x4, 2x4 group 4x2, 2x2 group 4x4). The round-1 best was 4x2 group 2x4 for both;
+the round-1 runner-up was 2x4 group 4x2 for SYCL at 2048 and for Vulkan at both sizes, and 2x2 group 4x4 for SYCL at 4096
+(`round-1/bench-1.out`, `vk-gemm-*.out`); all three configurations were run at both sizes. Every `joint_matrix` and Vulkan result passed the host check (sampled rows); each configuration's
+correctness was also checked in round 1.
+
+| | 4096^3 | 2048^3 |
+|---|---|---|
+| SYCL `joint_matrix` int8 GEMM (global loads, B in packed layout) | 20.02-20.31 TOPS; best in all 3 rounds: tile 4x2 group 2x4 (2x4 group 4x2: 19.73-20.11) | 15.67-23.70 TOPS; best: tile 2x4 group 4x2 (23.70), 4x2 group 2x4 (15.67), 2x4 group 4x2 (19.71) in rounds 1-3 |
+| oneDNN 3.9 int8 matmul (`jit:gemm:any`), event median of 5 single calls | 41.5-50.1 TOPS (2.74-3.31 ms) | 21.1-27.8 TOPS (0.62-0.81 ms) |
+| oneDNN, 20 calls back to back, wall per call (3 repeats per round) | 45.8-47.1 TOPS (2.92-3.00 ms) | 22.9-34.4 TOPS (0.50-0.75 ms; all but one repeat 29.4-34.4) |
+| Vulkan cooperative matrix int8 GEMM (global loads, B column-major) | 8.76-8.81 TOPS; best in all 3 rounds: tile 4x2 group 2x4 | 8.32-10.37 TOPS; best in all 3 rounds: tile 4x2 group 2x4 (the second reviewer's rerun gave 6.51, `review-2/vk-2048.out`) |
+
+Round 1 (single session, best of 10 configurations; `SY1/round-1/bench-1.out`, `dnnl-*.out`, `vk-gemm-*.out`) gave SYCL 18.99 / 30.55, oneDNN event
+48.58 / 16.97 and Vulkan 8.72 / 10.99 TOPS at 4096 / 2048. The reviewer's reruns (`SY1/review/logs`) gave SYCL 20.2-20.3 / 30.7-34.1, oneDNN
+48.6-50 at 4096, Vulkan 8.77-8.89 / 7.3-10.8. The SYCL 2048 figure therefore varies from 15.7 to 34.1 TOPS across sessions and rounds
+(runs are 0.5-1 ms), and one SYCL configuration (tile 2x4 group 4x2, 4096) took 16.23 ms in round 1 and 6.83 ms in the review, so rankings
+between SYCL configurations at 2048 are not stable. Most other configurations are far below the best (SYCL tile 4x4 1.2-1.4 TOPS; Vulkan 2.4-6.2 at 4096 and 3.1-7.0 at 2048, `round-1/vk-gemm-*.out`, `round-2/vk-*-r*.out`). A first Vulkan version (B row-major, host-visible memory) was replaced by the device-local, column-major-B one used here; its
+measurements were not logged and are not reported.
+
+**oneDNN, event time against back to back.** At 4096^3 the two timings are close but not equal and differ in both directions: round 2 gave
+event medians of 2.74-3.31 ms against back-to-back wall times of 2.92-3.00 ms (`round-2/dnnl-4096-r*.out`; in round 3 the event is 11% slower
+than the back-to-back, in round 1 faster), and the second reviewer's rerun gave an event median of 2.85 ms (48.2 TOPS) against back-to-back
+3.29-3.33 ms (41.3-41.7 TOPS), 15% apart (`SY1/review-2/dnnl-4096.out`). So they differ by up to 11-15% either way, and the back-to-back
+figure depends on the session. At 2048^3 the single-call event median (0.62-0.81 ms in round 2, 1.23 ms in the second reviewer's rerun
+(`review-2/dnnl-2048.out`), about 1.0 ms in round 1, hence 16.97 TOPS there) is higher than the back-to-back wall time per call (0.50-0.75 ms
+in round 2, 8 of 9 repeats 0.50-0.58 ms; 0.52 ms in the rerun after one 0.79 ms repeat). The likely cause, not measured here, is that each timed
+run is one primitive that is submitted and waited for, so the GPU idles between calls and the call is short; an event covers GPU execution
+only, and whether the primitive runs more than one kernel per execute was not checked (no `ONEDNN_VERBOSE` or Level Zero trace). The
+back-to-back figure is the primitive's rate when calls follow each other. The practical int8 peak measured on this GPU is oneDNN at
+4096^3: 41.3-50.1 TOPS (event 41.5-50.1 and back-to-back 45.8-47.1 in round 2; event 48.2 and back-to-back 41.3-41.7 in the rerun; 48.6-50 in
+the first review).
+
+Memory (`bench-1.out`, 1 GiB buffer, results checked against the host): read-sum 99.3 GB/s (10.82 ms); copy kernel 98.4 GB/s read plus
+write, i.e. 49.2 GB/s of data copied (21.83 ms); `q.memcpy` device to device 101.0 GB/s read plus write (21.26 ms).
+
+**Q8_0 kernel** (`tools/sycl/q8.cpp`, SYCL; `mx.comp` through `build/test_gpu`, last of 6 submissions): blk.0.attn_qkv.weight, Q8_0,
+2048 x 8192 (8192 rows of 64 blocks of 34 bytes, file offset 977442592, read from the model; sha256 of the copied bytes in
+`qkv-sha256.txt`), random int8 inputs with one float scale per 32 values (seed 20261111; saved to `build/sycl/q8_x_n*.bin`). The SYCL
+kernel is a port of `mx.comp`'s scheme: 64 x 64 tile, 16 subgroups of 16, each 2 x 1 tiles of 8x16, 4 sub-blocks per stage staged in
+shared local memory (weights by three aligned 16-byte loads and byte shifts per 34-byte block, inputs into the packed B layout), one
+`joint_matrix_mad` per sub-block, then `(wd * dx) * float(int32)` added to a float accumulator per sub-block, in that order (no sum of
+int32 tiles across sub-blocks). Not tuned beyond that: one shape, no profiling. Three alternating rounds (`compare.log`):
+
+| n | `mx.comp` ms (3 rounds) | SYCL ms (3 rounds) | median ratio SYCL / `mx.comp` | `mx.comp` TOPS | SYCL TOPS |
+|---|---|---|---|---|---|
+| 512 | 3.059, 3.029, 2.986 | 7.125, 7.132, 7.198 | 2.35 (slower) | 5.67 | 2.41 |
+| 2048 | 12.325, 12.948, 12.300 | 27.754, 27.898, 27.346 | 2.25 (slower) | 5.57 | 2.47 |
+
+Accuracy (`sycl-q8-n*-r*.out`): against a float host computation of the same math (sub-blocks in order, every one of the 8192 rows, 32
+inputs spread across n; 262,144 outputs), max absolute error 3.8e-6 (n = 512) and 2.9e-6 (n = 2048), which is 1.6e-7 and 1.4e-7 of the
+largest output (the engine's `test_gpu` metric; its tolerance is 1e-5); max error divided by the sum of the absolute terms 1.7e-7 and
+1.9e-7. PASS in all six runs. `mx.comp` in the same sessions: 3.2e-7 and 2.7e-7 of the largest value (`vk-r*.err`). The `mx.comp` time is what `test_gpu` prints with `GPU_CHECK_TIME=1`
+(`src/gpu.c:1150-1166`): one command buffer holding one input quantization, then `25600 / n` repeats of the kernel (50 at n = 512, 12 at
+n = 2048) with a barrier after each, and a copy to the host; it is submitted 6 times and the wall time of the last submission is divided by
+the repeats, so it includes one input quantization and the copy, spread over the repeats. The SYCL time is the median of 5 single-dispatch
+event times with the inputs already quantized. The reviewer's back-to-back SYCL check (`SY1/review/logs/q8-wall-*.out`: 7.02-7.11 ms at
+n = 512, 28.06-28.74 ms at n = 2048, 20 calls per wall measurement) matches the event medians, so the 2.25-2.35x ratio stands. In this session `mx.comp` ran at 3.0 / 12.3 ms against 2.93 / 11.51 in the Step 5 record above.
+
+**Conditions** (program output lines `[load ... pkg_temp_C ...]` in each log): AC power throughout (`ADP1/online` 1; `BAT0/status` Charging or
+"Not charging", never Discharging; `round-1/power.txt`, `round-2/power.txt`, `round-2/rounds.log`). Q8_0 runs (round 1, `compare.log`): load
+average 1.7-2.7 from non-engine host processes, package temperature 62-72 C before the timings, up to 81 C at one round start. Round-2 GEMM
+runs: load average 2.34-2.86 (round starts and per-run lines); per-configuration lines, SYCL `jm-*` package temperature 65-78 C, Vulkan `vk-*` 60-72 C, oneDNN `dnnl-*` conditions lines per repeat; the exact values are in the logs. Nothing else of the engine ran at the same time.
+One machine, one day.
+
+**What the numbers say.**
+- For this kernel the SYCL port is 2.25-2.35x slower than `mx.comp` (n = 512 and 2048), with the same numerical result. IGC reports
+  `.spill size 4416` for the port in 128-GRF mode (`SY1/review/logs/igc-summary.txt`), which explains the gap. SYCL tile 4x4 GEMMs
+  compile to a non-unrolled loop with one `dpas` (hence 1.2-1.4 TOPS).
+- `mx.comp` on attn_qkv runs at 5.6-5.7 TOPS (review rerun: 3.18 ms at n = 512, 12.74 ms at n = 2048), about 11-12% of oneDNN's 48.6-50 TOPS
+  at 4096^3.
+- Mesa 26.2.6 emits DPAS for `VK_KHR_cooperative_matrix` (128 GRF, no spills; 8 `dpas.8x8` per K step in the plain GEMM,
+  `SY1/review/logs/vk-asm-native.txt`) but lowers `coopMatLoad` from global memory to per-lane 4-byte loads (32 `load.ugm.d32` plus about
+  170 address and ALU instructions per K step), where IGC uses 2D block loads (`load_block2d`, 6 per K step for tile 4x2,
+  `igc-summary.txt`). That matches the plain GEMM being 2.2-3x faster in SYCL at the same design (SYCL 20 against Vulkan 8.8 at 4096).
+- `mx.comp`'s Q8_0 loop body is 1488 instructions for 8 DPAS, about 186 per DPAS: 291 predicated, 286 compares (bounds checks and decode
+  selects), 91 sends, 114 mul and 64 mad for the per-32-value scale step; each subgroup holds 2 x 1 accumulator tiles
+  (`SY1/review/logs/mx-q8-loop.txt`).
+- Per the review, most of the gap to peak is kernel design (instructions per DPAS, small register tile, per-sub-block scale step), with
+  Mesa's load lowering secondary; the two were not split exactly (no `mx.comp` variants were built).
+- Headroom: `mx.comp` 5.6-5.7 TOPS against 8.3-10.4 for the plain Vulkan loop, 15.7-23.7 (2048) and 20 (4096) for the plain SYCL loop
+  and 41.5-50.1 for oneDNN at 4096. This trial does not show how much of the SYCL raw rate survives a Q8_0 kernel with staging and
+  per-sub-block scaling (this port kept 2.5 of 15.7-23.7 TOPS at 2048, and spills).
+- Memory: a 1 GiB read streams at about 99 GB/s, a copy at about 98 GB/s read plus write. `mx.comp` on n = 512 reads 17.8 MB of weights
+  in 3.0 ms (5.9 GB/s), so it is not memory-bound at these sizes.
+- No recommendation here; the lead and the user decide.
+
+Not run: SYCL versions of the other kernels (IQ3_S, IQ4_XS, `mm`, DeltaNet); a profiler (timeline) run of the SYCL Q8_0 kernel (the compiler figures above are from the reviewer's IGC and Mesa output); AOT compilation for the
+device (JIT only); an end-to-end token path.
