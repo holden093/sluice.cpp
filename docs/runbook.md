@@ -1,0 +1,266 @@
+# Runbook
+
+For the person who sets up and runs the engine. It assumes you know Linux and a shell, not the engine's code. Every command runs from the repository root. The engine writes its messages and statistics to stderr and the generated text to stdout.
+
+Every error message below begins with `error: ` and ends the run with exit code 1. A run with a bad option prints the usage text and exits with code 2.
+
+## 1. Check the prerequisites
+
+1. Check that the machine runs Linux on an x86-64 CPU.
+2. Check the CPU flags.
+
+   ```sh
+   gcc -march=native -Q --help=target | grep avxvnniint8
+   grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(f16c|fma)$'
+   ```
+
+   The build needs AVX-VNNI-INT8 (the code uses `_mm256_dpbssd_epi32`), F16C and FMA. The `gcc` command must print a line with `[enabled]` (on the test machine: `-mavxvnniint8 [enabled]`). Do not test AVX-VNNI-INT8 through `/proc/cpuinfo`: on the test machine the kernel lists `avx_vnni` and not `avx_vnni_int8`, although the feature is enabled. The second command must print `f16c` and `fma`. Without the feature, the build stops with a compiler error (the target option is not enabled for the intrinsic), not with an illegal instruction. An illegal instruction at run time means the binary was built on another machine and copied here; build it on this machine.
+3. Check the build tools.
+
+   ```sh
+   cmake --version; gcc --version; ninja --version
+   ls /usr/include/vulkan/vulkan.h; ls /usr/lib64/libvulkan.so.1
+   ```
+
+   CMake must be 3.20 or newer. The CMake build needs a C11 compiler, `vulkan/vulkan.h` and `libvulkan.so.1` (it stops with an error if either is missing). The paths above are the Fedora ones; on another system, find the files with your package manager. Ninja is optional: drop `-G Ninja` from the configure command to use CMake's default generator.
+4. If you want the GPU path (the default), check the Vulkan device.
+
+   ```sh
+   vulkaninfo --summary
+   ```
+
+   You need a device of type `PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU` with API version 1.3 or newer.
+5. Check the device's extensions and subgroup sizes.
+
+   ```sh
+   vulkaninfo | grep -E 'VK_EXT_external_memory_host|VK_KHR_cooperative_matrix|minSubgroupSize|maxSubgroupSize|subgroupSize'
+   ```
+
+   `VK_EXT_external_memory_host` is required. The compute subgroup range must include 16. `VK_KHR_cooperative_matrix` is optional; with it, and with a signed int8 8x16x32 subgroup-scope shape, the engine uses a faster kernel for batches (section 7).
+6. If a GPU requirement fails, run with `--cpu` (section 4).
+7. Check the free disk space for the model file (18.2 GB for the tested file).
+
+   ```sh
+   df -h models
+   ```
+
+8. Check the free RAM.
+
+   ```sh
+   free -h
+   ```
+
+   The test machine has 32 GiB. The engine locks the memory it uses (`mlock2`). If that fails it prints `warning: mlock2 failed (...), memory can be swapped`; in that case raise the locked-memory limit (`ulimit -l`) or accept that the memory can be swapped.
+
+## 2. Get the model file
+
+1. Use the file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. It is the only file the project tests, and the tests expect it at `models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`.
+2. Download the file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (18.2 GB) from <https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF> and put it in `models/`.
+3. After section 3, check that the file is a readable GGUF file by dumping the prompt's token ids.
+
+   ```sh
+   build/engine -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -p "hello" --dump-tokens /dev/stdout
+   ```
+
+   It reads the header and the tokenizer, prints token ids, one per line, and exits without loading the weights. A file that is not GGUF stops with `error: <path> is not a GGUF file`. The architecture check (`only the qwen35moe architecture is supported`) happens when the model loads, in a normal run.
+
+## 3. Build
+
+1. Configure.
+
+   ```sh
+   cmake -S . -B build -G Ninja
+   ```
+
+2. Build.
+
+   ```sh
+   cmake --build build
+   ```
+
+3. Check that `build/engine` exists and that running it without arguments prints the usage text.
+
+   ```sh
+   build/engine
+   ```
+
+4. If a `.spv` shader file was added to `src/shaders/` (for example after a `git pull`), run step 1 once more. CMake reads the list of `.spv` files at configure time, and without it the engine keeps embedding the old set.
+5. If you change a shader source (`.comp`), rebuild its `.spv` files. This needs `podman` and network access to pull the `alpine:3.22` image the script uses.
+
+   ```sh
+   src/shaders/build.sh
+   ```
+
+   Then run step 1 and step 2. The `.spv` files are committed, so you do not need this step to build the unchanged engine.
+
+## 4. First run
+
+1. Run a short prompt with statistics.
+
+   ```sh
+   build/engine -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --chat -p "Why is the sky blue?" -n 128 --cache-mib 8192 --stats
+   ```
+
+2. If you have no usable GPU, add `--cpu`.
+3. Read the start-up lines on stderr. A GPU run prints `gpu         <device name>`, then `coopmat int8 8x16x32 on` or `off`, then a line with the GPU activation and scratch memory.
+4. Wait for the text. The first run reads experts from NVMe and is slower than later runs; the file system keeps no cache for it, because the engine reads with `O_DIRECT`.
+5. Read the `--stats` block that follows the text. Each line is below.
+
+| Line | Meaning |
+|---|---|
+| `load` | Seconds to open the model and set up. |
+| `first token` | Seconds from process start to the first generated token. |
+| `prompt` | Prompt tokens, seconds and tokens per second. |
+| `generation` | Generated tokens, seconds and tokens per second. |
+| `resident` | GiB of fixed tensors and recurrent state held in RAM. |
+| `cache` | GiB of the expert cache in use, and its size. |
+| `experts` | Expert cache hit rate, with hits, misses and evictions. |
+| `nvme reads` | GiB read from the drive, I/O seconds, and GB/s. |
+| `prefetch` | Experts prefetched, GiB, seconds, and how many were used. It is 0 on the CPU path, for prompts under 1,024 tokens, and with `--mem-target-gib`. |
+| `prompt`, `generation` (second pair) | Hit rate, GiB read and I/O seconds for each phase. |
+| stage table | Seconds and share of the prompt and of generation per stage (`embed`, `routing`, `experts`, `shared`, `deltanet`, `attention`, `lm_head`, `io`, `gpu`, `sampling`, `other`, `mtp head`), then four sub-timers in parentheses. |
+| `pool` | Thread-pool runs and the percentage of time the workers were busy, for prompt and generation. |
+| `peak rss` | Highest resident memory of the process, in GiB. |
+| `draft` | With `--draft-max`: drafted and accepted tokens and the acceptance rate. |
+| `governor` | With `--mem-target-gib`: the target, the cache size now and at its lowest, shrinks, grows and the highest RSS seen. |
+| `preload` | With expert counts in use: GiB preloaded and seconds. |
+| `prompt cache reused` | With `--prompt-cache`: tokens reused, GiB written, seconds, checkpoints. |
+
+## 5. Choose the memory settings
+
+1. If the machine is shared with a desktop, use `--mem-target-gib 16`. The engine keeps the process near 16 GiB, shrinks the expert cache as the context grows or the system runs short of memory (available memory under 1.5 GiB, or memory stall time at or above 5%), and grows it back slowly. Prefetch is off.
+2. If the machine is idle and you want the fastest long prompts, use `--cache-mib 8192`. Prefetch is on for GPU prompt batches of 1,024 tokens or more.
+3. Do not give both options. `--mem-target-gib` replaces `--cache-mib`.
+4. If you give neither option, the expert cache is fixed at 6144 MiB (the `--cache-mib` default), and prefetch is on, as with any fixed cache.
+5. If the run stops with `expert cache of N MiB is too small`, raise `--cache-mib` (section 10).
+6. Choose the context with `-c` (default 32768). The KV cache takes about 20 KiB per token of context, so `-c 131072` takes about 2.5 GiB. Speed falls as the context fills.
+7. Leave `-b` at its default of 2048 unless you have measured a better value. A larger batch reads each expert once per batch; at `-c 131072`, `-b 2048` takes 0.88 GiB of GPU working memory against 0.40 GiB at `-b 512`.
+8. Leave `-t` at 8, the test machine's core count.
+9. Keep `--draft-max` off unless you work on code only; it gained 14-15% on code and lost on prose in the measurements.
+
+## 6. Use the prompt cache
+
+1. Add `--prompt-cache FILE` to the runs that share a prompt prefix.
+
+   ```sh
+   build/engine -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cache cache.bin --stats
+   ```
+
+2. Expect the first run to write the file. The file holds checkpoints every 128 tokens within a 1 GiB budget, and the first run for a 1,252-token prompt wrote 0.70 GiB in the Phase 3 test. A second run with the same prompt and a changed ending reuses the longest common prefix, resuming from the last checkpoint before the first difference, so up to 127 unchanged tokens can be decoded again.
+3. The engine also keeps a file of expert-use counts next to the cache file (`cache.bin.counts`). It uses the file to choose experts to preload with `--preload-mib N`. `--preload-mib` needs `--expert-counts FILE` or `--prompt-cache`.
+4. If the run stops with `prompt cache <file> refused: <reason>. Delete it to start over`, delete the file and run again. The reasons the code gives are: file too short, not a complete prompt cache file, made by another engine version, made for another model file, header is corrupt, state sizes do not match this model, file is truncated, token history is corrupt, cell checksums are corrupt, KV cell is corrupt, and checkpoint is corrupt.
+5. If you replace the model file or rebuild with a changed engine version, delete the cache file.
+6. Do not combine `--prompt-cache` with `--warm-tokens` or `--bench-fill-context`; the engine refuses.
+7. If the run prints `warning: ignoring expert counts <file>: <reason>`, the counts file is stale; the run goes on without it and writes a new one.
+
+## 7. Environment switches and `--cpu`
+
+| Switch | Effect | When to use it |
+|---|---|---|
+| `--cpu` | Runs everything on the CPU. | There is no integrated GPU with Vulkan 1.3, or you need the CPU result to compare. |
+| `ENGINE_GPU_NO_COOPMAT=1` | Forces the tiled kernel `mt.comp` instead of the cooperative-matrix kernel `mx.comp`. The start-up line then says `coopmat int8 8x16x32 off`. | You suspect the cooperative-matrix kernel, or you want to compare. |
+| `ENGINE_GPU_PROFILE=1` | Prints GPU time per kernel at exit. | You tune or diagnose speed. It adds a barrier per dispatch, so totals run slower. |
+| `ENGINE_GPU_TIMING=1` | Prints the GPU busy and idle time of each big batch. | You check whether the GPU waits for the CPU. |
+
+Set a switch in front of the command, for example `ENGINE_GPU_TIMING=1 build/engine ...`. The code reads the two timing switches as numbers: any non-zero value turns them on.
+
+## 8. Run the tests
+
+1. Run the tests that need no model. They take about one second together.
+
+   ```sh
+   ctest --test-dir build -R '^(expert_cache|sampler|governor|kernels)$' --output-on-failure
+   ```
+
+2. To run every test registered without a model, run `ctest --test-dir build`. It also runs `igpu_attn`, which uses the GPU and is skipped (exit code 77) when there is none.
+3. To enable the model tests, configure with the model path.
+
+   ```sh
+   cmake -S . -B build -G Ninja -DENGINE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+   ```
+
+4. Build the reference (llama.cpp at a pinned commit, under `reference/`). It needs `git`, network access to github.com, a C++ compiler and Ninja, and builds llama.cpp and two helper programs. The script is `tools/build_reference.sh`.
+
+   ```sh
+   tools/build_reference.sh
+   ```
+
+5. Build the engine and the tests again.
+
+   ```sh
+   cmake --build build
+   ```
+
+6. Run the full set. It reads the model many times and takes a long time: about 3.5 minutes for the 12 tests at the start of Phase 10 (206.89 s, `docs/roadmap/phase10-evidence/scout/ctest.log`); the suite has 14 tests now and takes longer. Run it when the machine is on AC power and idle.
+
+   ```sh
+   ctest --test-dir build --output-on-failure
+   ```
+
+   The model tests are `io_probe`, `reference` (CPU), `reference_gpu`, `rollback`, `prompt_cache`, `gpu_kernels`, `gpu_kernels_mt` (the same with `ENGINE_GPU_NO_COOPMAT=1`), `igpu_gpu` and `cli`. All 14 tests passed at the last step in results.md (Phase 10 Step 6a).
+7. To run only the reference comparison by hand:
+
+   ```sh
+   tests/verify_reference.sh models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf build
+   tests/verify_reference.sh models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf build --cpu
+   ```
+
+   Without `--cpu`, it prints `no integrated GPU: skipped` and exits with 77 when `vulkaninfo --summary` shows no integrated GPU.
+8. Do not tighten the thresholds in `tests/compare_logits.py`. The results cannot be bit-exact (see README.md).
+9. After a change to a GPU kernel, `gpu_kernels` must pass.
+
+## 9. Benchmark
+
+1. Connect the charger. `tools/bench.py` stops with `power: AC online=0, battery N% Discharging, stopped at <context>` when the charger is out or the battery is draining.
+2. Close other heavy programs. Each record keeps the load average and the package temperature, and a busy desktop changes the results by tens of percent.
+3. Run the prefill benchmark with 4 repetitions.
+
+   ```sh
+   python3 -I tools/bench.py prefill 4
+   ```
+
+   It measures the 1,314-token `long` prompt (`tests/data/bench/long.txt`) and the 8,192-token `build/igpu/real8k.ids`, warm and cold, with `--cache-mib 8192` and with `--mem-target-gib 16`, at `-c 131072 -b 2048`. The 8,192-token ids file is not in the repository (it was produced in Phase 9); add the filter `long` to run only the 1,314-token prompt: `python3 -I tools/bench.py prefill 4 long`.
+4. To compare against an earlier build, copy the old binary and set `ENGINE_BASE`.
+
+   ```sh
+   ENGINE_BASE=/path/to/old/engine python3 -I tools/bench.py prefill 4
+   ```
+
+   Each setting then runs next to a `(base)` copy, and the order inside each pair alternates from round to round, which removes the bias of the first run.
+5. Read the median and range that the script prints. Raw records are in `build/bench/prefill.jsonl`. Treat differences smaller than the range as noise.
+6. Other experiments are in `tools/bench.py`: `gpu` (generation at 8K, 32K and 131K cells, GPU against CPU), `reuse`, `mtp` and others; run `python3 -I tools/bench.py <name> 3`.
+7. For a long run to check speed and temperature over time, use `tools/bench_sustained.py <hours> <log>`. To test the governor under memory pressure, run `tools/memhog.py` beside the engine.
+
+## 10. Troubleshoot
+
+| Message | Cause | Action |
+|---|---|---|
+| usage text, exit 2 | Unknown option, missing value, no `-m`, or no prompt (`-p`, `-f` or `--tokens`). | Check the option against the usage text (`build/engine`). |
+| `error: open <path>: No such file or directory` | The model, prompt or output path does not exist. | Check the path (section 2). |
+| `error: <path> is not a GGUF file` | The file is not GGUF (for example a partial download). | Replace the model file. |
+| `error: unsupported GGUF version N` | The file is not GGUF version 3. | Use a GGUF v3 file. |
+| `error: only the qwen35moe architecture is supported` | The model is another architecture. | Use the Qwen3.6-35B-A3B file. |
+| `error: tensor <name> extends past end of file` | The file is truncated. | Download it again. |
+| `error: expert cache of N MiB is too small: one layer needs M MiB` | `--cache-mib` is under one layer's experts. | Raise `--cache-mib` to the M value or more, or use `--mem-target-gib`. |
+| `error: no integrated GPU found: run with --cpu` | Vulkan found no integrated GPU. | Check section 1 steps 4 and 5, or use `--cpu`. |
+| `error: --gpu: <device> supports Vulkan X.Y, 1.3 is needed` | The driver is too old. | Update the driver or use `--cpu`. |
+| `error: --gpu: compute subgroups of 16 lanes are not available` | The GPU cannot run 16-wide subgroups. | Use `--cpu`. |
+| `error: --gpu: no compute queue` | The device has no compute queue. | Use `--cpu`. |
+| `error: --gpu: VK_EXT_external_memory_host is missing` | The driver lacks the extension. | Update the driver or use `--cpu`. |
+| `error: shader <name> is not built in` | A `.spv` file is missing from the build. | Run `cmake -S . -B build` and build again (section 3 step 4). |
+| `error: --gpu: no GPU kernel for the weight type of ...` | The model file uses a weight type the GPU path does not support. | Use the tested model file, or `--cpu`. |
+| `error: prompt of N tokens exceeds context M` | The prompt is longer than `-c`. | Raise `-c` or shorten the prompt. |
+| `error: empty prompt` | The prompt has no tokens. | Give a prompt. |
+| `context full at N tokens: generation stopped` | Generation reached `-c`. This is a message, not an error (exit code 0). | Raise `-c` for longer output. |
+| `error: context full: A + B > C` | A decode step does not fit in the context. | Raise `-c`. |
+| `error: prompt cache <file> refused: <reason>. Delete it to start over` | The cache file does not match the model or engine, or is damaged. | Delete the file (section 6). |
+| `error: prompt cache file changed while in use` | Another process wrote the file during the run. | Run one engine per cache file. |
+| `error: --prompt-cache cannot be used with --warm-tokens or --bench-fill-context` | Incompatible options. | Drop one. |
+| `error: --preload-mib needs --expert-counts or --prompt-cache` | `--preload-mib` has no counts file. | Add one of them. |
+| `error: --bench-fill-context makes results meaningless, so it cannot be used with --dump-*` | Incompatible options. | Drop one. |
+| `error: --draft-max needs a model with one MTP block, found N` | The model has no single MTP block. | Use the tested model, or drop `--draft-max`. |
+| `warning: mlock2 failed (<reason>), memory can be swapped` | The locked-memory limit is too low. | Raise the limit with `ulimit -l`, or accept swapping. |
+| `error: mlock2 expert slot: <reason>` | The cache could not lock a slot. | Raise the locked-memory limit. |
+| `error: out of memory allocating N bytes` | The system cannot give the memory. | Lower `--cache-mib`, `-c` or `-b`, or free memory. |
+
+If a message is not in this table, search `src/` for its text (`grep -rn 'die(' src/`) and read the code around it.
