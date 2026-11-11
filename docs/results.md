@@ -1161,3 +1161,110 @@ new and 19 base, engine and hog exit 0, no OOM in the kernel log. The engine's `
 
 Kept: prefill is faster at `--cache-mib 8192`, no setting is slower beyond noise, generation and short prompts are
 unchanged, `reference_gpu` passes, output is identical.
+
+## Phase 10 Step 5: cooperative-matrix int8 kernel
+
+Round 1 tried a first cooperative-matrix kernel and stopped (it was 0.55-0.98x of `mt.comp`). Round 2 tried a second,
+stronger one, which passes Part 1 and is kept for Q8_0, IQ3_S and IQ4_XS. Q6_K stays on `mt.comp`. Evidence:
+`docs/roadmap/phase10-evidence/S5/round-1/` (first trial, `trial/`) and `round-2/` (second trial, `trial/`, final run).
+
+**Profile of the base** (S4b commit f068deb, long warm prompt, `--cache-mib 8192`, `-n 1 --warm-tokens 1314`; the profile
+averages 3 decodes: the warm pass, the prompt and the one generated token; 3 runs agree within 0.5%;
+`round-1/base-PROFILE-*.err`). Total 3271-3287 ms per decode (the profile adds a barrier per dispatch): `mt_*`
+1453-1464 ms (44.4-44.5%: q8_0 664, iq3_s 494, iq4_xs 278, q6_k 18), gdn + conv 843-847, quant 352, mm_f32 191-194,
+attention 187-189, mv 20. `ENGINE_GPU_TIMING` (`round-1/base-TIMING-*.err`): prompt 4.86-4.88 s (269.4-270.2 tok/s),
+GPU busy 4.815-4.854 s, idle 0.019-0.044 s. So `mt_*` is about 44% of wall time.
+
+**Device**: `VK_KHR_cooperative_matrix` rev 2, six shapes; the s8 x s8 + s32 -> s32 entry is M8 N16 K32, subgroup scope
+(also u8; no mixed sign; two f16 and two bf16 shapes; `round-1/coopmat.txt`). It runs with `requiredSubgroupSize` 16
+(the pipelines use the engine's existing subgroup-16 creation, so the Rule holds); glslang 15.2.0 in the container
+compiles `GL_KHR_cooperative_matrix` and `spirv-val` passes.
+
+**Where `mt.comp`'s time goes** (review measurements, q8_0 attn_qkv, n = 2048, `GPU_CHECK_TIME`, last of 6; reviewer's
+`mtv.comp` variants, `S5/review/evidence/summary.txt`): full 18.9-19.2 ms; staging alone (compute loop removed) 9.8 /
+10.3 (`q8_nocomp.err`, `q8_nocomp_r2.err`); compute with its barriers and no staging 13.6 / 13.1 (12.5 without the
+output write; `q8_nostage*.err`). The two overlap by about 4 ms, so compute is the larger part. 16-byte weight loads cut
+staging alone to 5.5 ms (`q8_nocomp_wraw.err`) but the full kernel only to 17.6 ms (`q8_wraw.err`).
+
+**Round 1 trial** (`mx.v2/v3/v4.comp`, 128 threads, 64 x 64 tile): each 4096-MAC step stored its s32 tile to shared
+memory (`coopMatStore`), then a subgroup barrier and a per-lane finish. It passed the check but was slower than
+`mt.comp` at n = 2048 for every type (`round-1/trial/time-v2.err`, `time-v3.err`; v2 -> v3, a different subgroup layout,
+helped: Q6_K output 33.5 -> 21.9 ms, Q6_K down layer 34 4.32 -> 3.05, IQ4_XS gate layer 39 2.21 -> 1.59, but did not
+reach `mt.comp`; the shared-memory stride made no difference). At n = 512 its ratios to `mt.comp` were 0.33-0.84 (Q6_K
+output 0.33, Q6_K down 0.35 and 0.34). The first-round figures that rested on the lost v1/e1/e2/mte2 sources are dropped.
+
+**Round 2 trial** (`round-2/trial/`, sources `a1.comp` ... `a8.comp`; `mx2.comp` is the shared source and
+each `<name>.comp` is that source with its defines prepended; each has `check-<name>.err` and `time-<name>.err`, whose
+second line is the `coopmat ... on` line): 
+- Epilogue: element-wise matrix operations in registers, no store of the s32 tile. For each cooperative step (8 rows x 16
+  inputs x one 32-value sub-block) `C = A * B`, then `v = C * sc` (an int32 matrix of the same shape and use as C, loaded
+  from shared memory with `coopMatLoad`, stride 0, column-major, so element [r][n] is the scale of weight row r; Q8_0
+  skips it, its scale is 1), `acc += (wd * dx) * float(v)` where `wd` (stride 0, column-major) and `dx` (stride 0,
+  row-major, element [r][n] = input n) are float matrices and `acc` is a float accumulator matrix. This keeps the
+  extension's ordering freedom (the kernel never learns which (row, input) an element is) and the per-sub-block math.
+  The accumulator is stored once at the end, through shared memory, since `out_idx` scatters the input rows. I chose it
+  over "store several sub-blocks, one barrier" because it needs no shared round trip at all and it measured faster than
+  round 1's store-and-finish (1.4-1.8x of `mt.comp`, against 0.55-0.98x).
+- Threads: 256 (16 subgroups of 16), as `mt.comp`.
+- Staging: Q8_0 weights with three 16-byte (`uvec4`) loads per 34-byte sub-block, aligned down to 16, bytes shifted in
+  registers (no load past the row end: a sub-block always touches exactly 3 chunks and rows are multiples of 16 bytes);
+  inputs as in `mt.comp` (16-byte loads); IQ3_S/IQ4_XS decode as `mt.comp`. Staging alone (matrix steps skipped, `a1n`):
+  8.54 ms for q8_0 attn_qkv at n = 2048, against `mt.comp`'s 9.8-10.3 ms (`trial/time-a1n.err` against `time-base.err`:
+  `mt.comp` 18.5 ms in that session).
+- Shapes tried (BM x BN, subgroup tiles, KB; ratio to `mt.comp` at n = 2048 for q8_0 attn_qkv / q8_0 ssm_out / IQ3_S
+  gate layer 0 / IQ4_XS gate layer 39 against `time-base.err`; the others are in the logs): a1 64 x 64, 2 x 1 tiles, KB 4:
+  1.61 / 1.52 / 1.40 / 1.45; a2 KB 8: 1.06 / 0.95 / 1.03 / 1.06; a3 128 x 64, 2 x 2 tiles: 1.18 / 1.13 / 1.15 / 1.09;
+  a4 64 x 128, 2 x 2 tiles: 1.31 / 1.30 / 1.30 / 1.21; a5 64 x 64 with 512 threads: 1.07 / 1.05 / 1.14 / 0.92; a6 KB 2:
+  1.18 / 1.24 / 1.06 / 1.12; a7 32 x 64: 0.93 / 1.01 / 0.66 / 1.05; a8 64 x 64, 1 x 2 tiles: 1.54 / 1.43 / 1.44 / 1.34.
+  The larger shapes and KB 8 lost (cause not investigated); a1 is kept. Times between runs
+  vary by a few percent, so ratios are good to about 0.1.
+- Q6_K (two products per sub-block, `hi = sum - lo`, in a1): 0.90 for the output matrix and 1.02 for the layer 34 expert down; not
+  faster, so it is not in the engine kernel.
+
+**Final kernel** (`src/shaders/mx.comp`, a1 without Q6_K; `gpu.c` selects it for non-F32 batches of `MT_MIN` rows or
+more of Q8_0, IQ3_S, IQ4_XS, dense and expert tiles, same 64 x 64 tile as `mt.comp`, so `tile_rows`, `build_tiles` and
+`batch_row_groups` did not change). Enabled when the device lists the extension, the feature and the s8 M8 N16 K32
+subgroup-scope shape; `ENGINE_GPU_NO_COOPMAT=1` forces `mt.comp`; one stderr line `coopmat int8 8x16x32 on|off`.
+Kernel timing, n = 2048 / 512 ms, `mt.comp` -> `mx.comp` (`trial/time-base.err`, `time-final.err`, `table-final.txt`):
+q8_0 attn_qkv 18.53 -> 11.51 / 4.35 -> 2.93; ssm_out 8.90 -> 5.58; ffn_down_shexp 1.22 -> 0.87; attn_k 1.34 -> 0.91;
+IQ3_S gate (layers 0, 34) 1.40 -> 0.98, 1.40 -> 0.97; IQ4_XS down (layer 0) 1.43 -> 0.93; IQ4_XS gate
+(layer 39) 1.58 -> 1.13. Output of the check equals `mt.comp`'s to the printed digits (the float adds keep the same
+order).
+
+**Tests** (`round-2/ctest.log`, 14 of 14 pass, including `reference`, `reference_gpu`, `gpu_kernels` and the new
+`gpu_kernels_mt`, which sets `ENGINE_GPU_NO_COOPMAT=1`; `gpu_kernels-on.err` starts with `coopmat ... on`,
+`gpu_kernels_mt-off.err` with `off`). Fail-first (`failfirst-test_gpu.err`): with the integer scale removed from the
+IQ types, 12 cases fail. `reference_gpu` with `MT_MIN` 2 in a scratch build (`reference_gpu_mtmin2.log`, exit 0): PASS,
+the same numbers as S4's. Mutations (each rebuilt, `mut-<name>.err`/`.diff`): C1 s32 tile accumulated over two
+sub-blocks before the scale: 20 `gpu_kernels` cases fail; C3 weight-row scale loaded as if per input: 20 fail; C4
+barrier between staging and matrix loads removed: 20 fail; C5 last sub-block skipped: 20 fail; C6 members beyond a
+partial tile's count written: 4 expert cases fail; C7 `ENGINE_GPU_NO_COOPMAT` ignored: `gpu_kernels_mt` still passes,
+its log (`mut-C7-ctest.log`) says `on` against `off` above. C2 (Q6_K `hi` scaled by `s_lo`) does not exist: Q6_K is not
+in the kernel. Greedy 32 tokens of the long prompt: byte-identical to the base (`greedy-*.out`).
+
+**Speed** (`bench.py prefill 4`, `round-2/prefill4.out`, new / base medians in tok/s, ranges in the file): long warm
+fixed 328.3 / 286.1 (best 343.3, not reproduced: see below); long warm governor 211.4 / 193.1; long cold fixed 223.2 / 200.0; long cold governor
+155.6 / 154.3; real8k warm fixed 264.2 / 229.4 (best 274.9); real8k warm governor 203.0 / 185.5; real8k cold fixed
+250.1 / 220.5; real8k cold governor 192.0 / 176.3. Nothing is slower. Per kernel in the long warm profile (new / base ms
+per decode): q8_0 378-436 / 643-752, iq3_s 358-412 / 480-562, iq4_xs 220-249 / 270-315 (`round-2/*-PROFILE-*.err`).
+`ENGINE_GPU_TIMING` long warm: 4.41-4.45 s on two of three runs (298 and 296 tok/s), 5.24 s on the third (GPU idle
+0.7 s); base 4.89-5.23 s. 8K generation (`gen8k.out`): 13.16 / 13.25 governor and 13.21 / 13.11 fixed (new / base),
+not slower. Short prompts (`short.out`, 4 reps): 32 tokens 0.45-0.51 s warm new against 0.41-0.48 s base, ranges
+overlap (a 32-token batch does not use the kernel); 200 tokens faster (warm fixed 1.40 / 1.54 s). `MT_MIN`
+(`mtmin/summary.txt`, 3 reps): at 32 tokens the tiled path with `mx.comp` is not faster than `mm.comp` (0.28-0.40 s
+against 0.28 s), at 64 and 128 tokens `mx.comp` beats `mt.comp` (0.40 against 0.45 s; 0.65 against 0.73 s); kept 64.
+The long warm 8192-fixed figure (328.3 / 286.1, +15%) did not reproduce. The reviewer's re-measurements with the same
+command and base, alternated: 4 reps new 280.3 (209-332) / base 266.9 (263-278) (`S5/review-2/ev/prefill.out`,
+`prefill-reps.txt`); 6 reps new 287.8 (243-321) / base 270.0 (251-284), new faster in 5 of 6 pairs
+(`prefill-long6.out`, `prefill-long6-reps.txt`). So the gain on the long warm prompt is +5-7%, the median is about 110
+tok/s short of 400 (not 72), and the faster direction holds. Real8k warm fixed reproduced (reviewer 261.6 / 233.7, mine
+264.2 / 229.4, best 274.9), 136-138 tok/s short of 400.
+
+Not tested: the `mx.comp` row guards (`gr < n_rows` on weight loads, `row < n_rows` on output), the tail step when
+`n_in / 32` is not a multiple of `KB`, and the Q8_0 16-byte staging's assumption that `row_bytes` is a multiple of 16
+(`n_in` a multiple of 256). No test has an `mx` matrix that violates them, because every Q8_0, IQ3_S and IQ4_XS tensor of
+this model meets all three (reviewer's scan and surviving mutations T4-T6: `S5/review-2/ev/mutations-a.txt`).
+
+Remaining, for the planner: the staging is still about 8.5 of the kernel's 11.5 ms (q8_0 attn_qkv), and the matrix
+steps with the scale epilogue the rest; an `mt.comp` with 16-byte weight loads was not measured here (the reviewer's
+variant: 17.6 ms against 18.9). Gains on `mt.comp` itself belong to the pending S4c step.

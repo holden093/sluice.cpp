@@ -96,6 +96,9 @@ if(ENGINE_TEST_MODEL)
     target_link_libraries(test_gpu PRIVATE enginecore)
     add_test(NAME gpu_kernels COMMAND test_gpu ${ENGINE_TEST_MODEL})
     set_tests_properties(gpu_kernels PROPERTIES SKIP_RETURN_CODE 77)
+    # the same checks with the cooperative-matrix kernels (mx.comp) off, so mt.comp stays tested
+    add_test(NAME gpu_kernels_mt COMMAND test_gpu ${ENGINE_TEST_MODEL})
+    set_tests_properties(gpu_kernels_mt PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT ENGINE_GPU_NO_COOPMAT=1)
     add_test(NAME cli
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_cli.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
 endif()

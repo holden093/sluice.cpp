@@ -18,8 +18,8 @@
 #define NT 8            // input rows per tile, as in mm.comp
 #define MV_ROWS 4       // weight rows per thread, as MAXR in mm.comp
 #define MM_TPR 16       // threads per weight row, as TPR in mm.comp
-#define MT_BM 64        // weight rows per group in mt.comp (BM there)
-#define MT_BN 64        // input rows per tile in mt.comp (BN there)
+#define MT_BM 64        // weight rows per group in mt.comp and mx.comp (BM there)
+#define MT_BN 64        // input rows per tile in mt.comp and mx.comp (BN there)
 #define MT_MIN 64       // batches of at least this many rows use the tiled kernel
 #define SCAN_CELLS 256  // as CELLS in attn.glsl
 #define SCAN_SCRATCH_MAX ((size_t)256 << 20)
@@ -33,11 +33,12 @@ extern const int gpu_spv_count;
 enum {
     P_QUANT, P_RMS, P_EW, P_CONV, P_GDN, P_ROPE, P_SCORE, P_REDUCE, P_SOFTMAX, P_MIX, P_ROUTE, P_COMBINE,
     P_MM_F32, P_MM_Q8_0, P_MM_IQ3_S, P_MM_IQ4_XS, P_MM_Q6_K, P_MV_F32, P_MV_Q8_0, P_MV_IQ3_S, P_MV_IQ4_XS, P_MV_Q6_K,
-    P_MT_Q8_0, P_MT_IQ3_S, P_MT_IQ4_XS, P_MT_Q6_K, N_PIPES
+    P_MT_Q8_0, P_MT_IQ3_S, P_MT_IQ4_XS, P_MT_Q6_K, P_MX_Q8_0, P_MX_IQ3_S, P_MX_IQ4_XS, N_PIPES
 };
 static const char *const pipe_names[N_PIPES] = {"quant", "rmsnorm", "ew", "conv", "gdn", "rope", "attn_score", "attn_reduce", "attn_softmax",
                                                 "attn_mix", "route", "combine", "mm_f32", "mm_q8_0", "mm_iq3_s", "mm_iq4_xs", "mm_q6_k",
-                                                "mv_f32", "mv_q8_0", "mv_iq3_s", "mv_iq4_xs", "mv_q6_k", "mt_q8_0", "mt_iq3_s", "mt_iq4_xs", "mt_q6_k"};
+                                                "mv_f32", "mv_q8_0", "mv_iq3_s", "mv_iq4_xs", "mv_q6_k", "mt_q8_0", "mt_iq3_s", "mt_iq4_xs", "mt_q6_k",
+                                                "mx_q8_0", "mx_iq3_s", "mx_iq4_xs"};
 
 typedef struct {
     uint8_t *host;
@@ -75,6 +76,7 @@ struct gpu {
     PFN_vkGetMemoryHostPointerPropertiesEXT host_props;
     VkPipelineLayout layout;
     VkPipeline pipes[N_PIPES];
+    int coopmat; // the device has the int8 8 x 16 x 32 cooperative matrix, and the mx_* pipelines exist
     VkCommandPool pool;
     VkCommandBuffer *cmds;
     VkFence fence;
@@ -179,11 +181,45 @@ static void open_device(gpu *g) {
                                             .storageBuffer8BitAccess = VK_TRUE, .bufferDeviceAddress = VK_TRUE, .timelineSemaphore = VK_TRUE};
     VkPhysicalDeviceVulkan11Features f11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12, .storageBuffer16BitAccess = VK_TRUE};
     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11, .features = {.shaderInt64 = VK_TRUE, .shaderInt16 = VK_TRUE}};
+    // The cooperative-matrix kernels (mx.comp) need the extension, its feature, and the int8
+    // 8 x 16 x 32 subgroup-scope shape. Without them the device is created as before.
+    g->coopmat = 0;
+    if (!getenv("ENGINE_GPU_NO_COOPMAT")) {
+        uint32_t ne = 0;
+        VK(vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, NULL));
+        VkExtensionProperties *ep = xmalloc(ne * sizeof *ep);
+        VK(vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, ep));
+        int has_ext = 0;
+        for (uint32_t i = 0; i < ne; i++) if (!strcmp(ep[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_ext = 1;
+        free(ep);
+        if (has_ext) {
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR cf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+            VkPhysicalDeviceFeatures2 qf2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &cf};
+            vkGetPhysicalDeviceFeatures2(g->phys, &qf2);
+            PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR getp =
+                (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(g->inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+            if (cf.cooperativeMatrix && getp) {
+                uint32_t np = 0;
+                VK(getp(g->phys, &np, NULL));
+                VkCooperativeMatrixPropertiesKHR *cp = xmalloc(np * sizeof *cp);
+                for (uint32_t i = 0; i < np; i++) cp[i] = (VkCooperativeMatrixPropertiesKHR){.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
+                VK(getp(g->phys, &np, cp));
+                for (uint32_t i = 0; i < np; i++)
+                    if (cp[i].MSize == 8 && cp[i].NSize == 16 && cp[i].KSize == 32 && cp[i].AType == VK_COMPONENT_TYPE_SINT8_KHR && cp[i].BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                        cp[i].CType == VK_COMPONENT_TYPE_SINT32_KHR && cp[i].ResultType == VK_COMPONENT_TYPE_SINT32_KHR && cp[i].scope == VK_SCOPE_SUBGROUP_KHR)
+                        g->coopmat = 1;
+                free(cp);
+            }
+        }
+    }
+    fprintf(stderr, "coopmat int8 8x16x32 %s\n", g->coopmat ? "on" : "off");
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g->family, .queueCount = 1, .pQueuePriorities = &prio};
-    const char *exts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
+    const char *exts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, .cooperativeMatrix = VK_TRUE};
+    if (g->coopmat) f13.pNext = &cmf;
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 1, .ppEnabledExtensionNames = exts};
+                              .enabledExtensionCount = g->coopmat ? 2 : 1, .ppEnabledExtensionNames = exts};
     VK(vkCreateDevice(g->phys, &dci, NULL, &g->dev));
     vkGetDeviceQueue(g->dev, g->family, 0, &g->queue);
     g->host_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(g->dev, "vkGetMemoryHostPointerPropertiesEXT");
@@ -193,6 +229,7 @@ static void open_device(gpu *g) {
     VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
     VK(vkCreatePipelineLayout(g->dev, &pl, NULL, &g->layout));
     for (int p = 0; p < N_PIPES; p++) {
+        if (p >= P_MX_Q8_0 && !g->coopmat) continue;
         const spv_blob *b = NULL;
         for (int i = 0; i < gpu_spv_count && !b; i++) if (!strcmp(gpu_spv[i].name, pipe_names[p])) b = &gpu_spv[i];
         if (!b) die("shader %s is not built in", pipe_names[p]);
@@ -332,9 +369,14 @@ static int tile_rows(uint32_t type, int n) {
 static uint32_t batch_row_groups(int tile, int n_in, int n_rows) { return tile == MT_BN ? groups((size_t)n_rows, MT_BM) : mm_row_groups(n_in, n_rows); }
 
 // The tiled kernels have no F32 variant; tile_rows never picks MT_BN for F32.
-static int mt_pipe(uint32_t type) { return mm_pipe(type) - P_MM_Q8_0 + P_MT_Q8_0; }
+// With the cooperative matrix, Q8_0, IQ3_S and IQ4_XS use mx.comp (same tile as mt.comp); Q6_K
+// and everything else keep mt.comp.
+static int mt_pipe(const gpu *g, uint32_t type) {
+    const int k = mm_pipe(type) - P_MM_Q8_0;
+    return g->coopmat && type != T_Q6_K ? P_MX_Q8_0 + k : P_MT_Q8_0 + k;
+}
 
-static int batch_pipe(uint32_t type, int tile) { return tile == 1 ? mv_pipe(type) : tile == MT_BN ? mt_pipe(type) : mm_pipe(type); }
+static int batch_pipe(const gpu *g, uint32_t type, int tile) { return tile == 1 ? mv_pipe(type) : tile == MT_BN ? mt_pipe(g, type) : mm_pipe(type); }
 
 // out[t][row] = matrix row . input row t, for n rows of input.
 static void mm_dense(gpu *g, VkCommandBuffer c, const matrix *w, uint64_t x, uint64_t xd, uint64_t y, int n) {
@@ -342,7 +384,7 @@ static void mm_dense(gpu *g, VkCommandBuffer c, const matrix *w, uint64_t x, uin
     p.w = res_addr(g, w->data);
     p.n = (uint32_t)n;
     const int nt = tile_rows(w->t->type, n);
-    run(g, c, batch_pipe(w->t->type, nt), &p, sizeof p, groups((size_t)n, (size_t)nt), batch_row_groups(nt, w->n_in, w->n_out), 1);
+    run(g, c, batch_pipe(g, w->t->type, nt), &p, sizeof p, groups((size_t)n, (size_t)nt), batch_row_groups(nt, w->n_in, w->n_out), 1);
 }
 
 // Splits each expert's members start[i] .. start[i + 1] into tiles of nt, as the kernels read
@@ -376,7 +418,7 @@ static void mm_experts(gpu *g, VkCommandBuffer c, uint32_t type, int n_in, int n
     p.tiles = g->a.tiles;
     p.in_idx = in_idx;
     p.out_idx = g->a.mem_row;
-    run_indirect(g, c, batch_pipe(type, tile_rows(type, nr)), &p, g->act.buf, (g->a.indirect - g->act.addr) + indirect);
+    run_indirect(g, c, batch_pipe(g, type, tile_rows(type, nr)), &p, g->act.buf, (g->a.indirect - g->act.addr) + indirect);
 }
 
 typedef struct {
@@ -1099,7 +1141,7 @@ static int check_case(gpu *g, VkCommandBuffer c, region *io, const char *what, u
     const int reps = getenv("GPU_CHECK_TIME") ? (n < 256 ? 100 : 25600 / n) : 1;
     const int tile = getenv("GPU_CHECK_OLD") && n > 1 ? NT : tile_rows(type, n);
     for (int i = 0; i < reps; i++) {
-        run(g, c, batch_pipe(type, tile), &p, sizeof p, groups((size_t)n, (size_t)tile), batch_row_groups(tile, n_in, n_rows), 1);
+        run(g, c, batch_pipe(g, type, tile), &p, sizeof p, groups((size_t)n, (size_t)tile), batch_row_groups(tile, n_in, n_rows), 1);
         barrier(c);
     }
     to_host(c);
@@ -1167,7 +1209,7 @@ static int check_experts(gpu *g, VkCommandBuffer c, region *io, const char *what
     p.in_idx = aux + AUX_IN;
     p.out_idx = aux + AUX_OUT;
     p.n = (uint32_t)total;
-    run_indirect(g, c, batch_pipe(type, tile), &p, io->buf, (VkDeviceSize)(aux_host + AUX_IND - io->host));
+    run_indirect(g, c, batch_pipe(g, type, tile), &p, io->buf, (VkDeviceSize)(aux_host + AUX_IND - io->host));
     to_host(c);
     VK(vkEndCommandBuffer(c));
     double last = 0;
