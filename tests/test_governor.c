@@ -85,6 +85,95 @@ int main(void) {
     }
     assert(g.budget == 14 * GIB);
 
+    // Round 7: the reading counts memory outside RSS (SYCL cache pieces) and memory freed but not yet returned.
+    // gov_non_cache: host case (no pieces) is rss - cache; with pieces it adds them; clamped at 0.
+    assert(gov_non_cache(6 * GIB, 0, 4 * GIB) == 2 * GIB);
+    assert(gov_non_cache(GIB, 5 * GIB, 4 * GIB + GIB / 2) == GIB + GIB / 2);
+    assert(gov_non_cache(GIB, 0, 4 * GIB) == 0);
+    assert(gov_non_cache(GIB, 2 * GIB, 4 * GIB) == 0);
+    {
+        // A target-7 governor whose reading holds pieces gets target minus the true non-cache, not the whole target.
+        governor t7;
+        gov_init(&t7, 7 * GIB, GIB, 14 * GIB);
+        gov_reading q = calm(0, gov_non_cache(GIB, 5 * GIB, 4 * GIB + GIB / 2)); // rss 1, pieces 5, cache 4.5: non-cache 1.5
+        assert(gov_update(&t7, &q) == 7 * GIB - (GIB + GIB / 2));
+        q = calm(1, gov_non_cache(GIB, 0, 4 * GIB + GIB / 2)); // the old reading, pieces unseen: non-cache 0
+        assert(gov_update(&t7, &q) == 7 * GIB && "the old formula lets the budget reach the whole target");
+    }
+    {
+        gov_return w = {0};
+        assert(gov_returning(&w, 100, 0) == 0);                    // the first call only records
+        assert(gov_returning(&w, 101, 0) == 0);
+        assert(gov_returning(&w, 102, 2 * GIB) == 2 * GIB);        // a free of 2 GiB
+        assert(gov_returning(&w, 110, 2 * GIB) == 2 * GIB);        // still inside the window
+        assert(gov_returning(&w, 116.9, 2 * GIB) == 2 * GIB);
+        assert(gov_returning(&w, 117.1, 2 * GIB) == 0);            // 15 s after it: returned
+        assert(gov_returning(&w, 118, 2 * GIB) == 0);
+        assert(gov_returning(&w, 120, 3 * GIB) == GIB);            // a new free of 1 GiB
+        assert(gov_returning(&w, 130, 4 * GIB) == 2 * GIB);        // a second free inside the window adds and restarts it
+        assert(gov_returning(&w, 144, 4 * GIB) == 2 * GIB);        // 14 s after the restart
+        assert(gov_returning(&w, 145.1, 4 * GIB) == 0);
+        gov_return w2 = {0};
+        assert(gov_returning(&w2, 5, 7 * GIB) == 0 && "frees before the governor started do not count");
+    }
+    {
+        // Memory that is returning counts as available, but only inside a pressure episode (within RETURN_WINDOW of the
+        // last pressure): frees from the target path must not hide later pressure (round 7 memhog run).
+        governor a;
+        gov_init(&a, 16 * GIB, GIB, 14 * GIB);
+        gov_reading q = calm(10, 2 * GIB);
+        q.mem_available = GIB;
+        q.returning = GIB;
+        assert(gov_update(&a, &q) < 14 * GIB && a.shrinks == 1);   // no episode yet: the first step is taken at once
+        q.now = 13;
+        assert(gov_update(&a, &q) < 14 * GIB && a.shrinks == 1);   // episode: 1 + 1 GiB >= 1.5 GiB, no further step
+        q.now = 16;
+        q.returning = GIB / 4;
+        assert(gov_update(&a, &q) < 14 * GIB && a.shrinks == 2);   // 1.25 GiB < 1.5 GiB: a step
+        q.now = 40;                                                 // the episode is over (>= 15 s since the last pressure)
+        q.returning = GIB;
+        assert(gov_update(&a, &q) < 14 * GIB && a.shrinks == 3);   // available 1 GiB alone is pressure again
+        // PSI is ignored while memory returns inside an episode, if available + returning is enough.
+        governor b;
+        gov_init(&b, 16 * GIB, GIB, 14 * GIB);
+        q = calm(10, 2 * GIB);
+        q.psi_full_avg10 = 50;
+        assert(gov_update(&b, &q) < 14 * GIB && b.shrinks == 1);   // PSI 50 starts the episode
+        q.now = 13;
+        q.returning = GIB;
+        assert(gov_update(&b, &q) < 14 * GIB && b.shrinks == 1);   // returning: PSI ignored
+        q.now = 16;
+        q.returning = 0;
+        assert(gov_update(&b, &q) < 14 * GIB && b.shrinks == 2);   // without returning, PSI 50 steps
+        // A pressure tick without a step (inside SHRINK_INTERVAL) extends the episode: it runs from the last pressure,
+        // not from the last step.
+        governor f;
+        gov_init(&f, 16 * GIB, GIB, 14 * GIB);
+        q = calm(0, 2 * GIB);
+        q.psi_full_avg10 = 50;
+        assert(gov_update(&f, &q) < 14 * GIB && f.shrinks == 1);   // step at t=0
+        q.now = 1;
+        assert(gov_update(&f, &q) < 14 * GIB && f.shrinks == 1);   // pressure at t=1, no step: last_pressure = 1
+        q.now = 15.5;
+        q.returning = GIB;
+        q.mem_available = GIB;
+        assert(gov_update(&f, &q) < 14 * GIB && f.shrinks == 1);   // 14.5 s after the last pressure: still an episode, no step
+        // Without an episode, returning does not hide PSI.
+        governor e;
+        gov_init(&e, 16 * GIB, GIB, 14 * GIB);
+        q = calm(10, 2 * GIB);
+        q.psi_full_avg10 = 50;
+        q.returning = GIB;
+        assert(gov_update(&e, &q) < 14 * GIB && e.shrinks == 1);
+        // The target path does not look at returning.
+        governor c1, c2;
+        gov_init(&c1, 16 * GIB, GIB, 14 * GIB);
+        gov_init(&c2, 16 * GIB, GIB, 14 * GIB);
+        gov_reading r1 = calm(1, 6 * GIB), r2 = calm(1, 6 * GIB);
+        r2.returning = 3 * GIB;
+        assert(gov_update(&c1, &r1) == gov_update(&c2, &r2) && c1.budget == 10 * GIB);
+    }
+
     // The system reading parses this machine's files.
     gov_reading sys = {0};
     gov_read_system(&sys);

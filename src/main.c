@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "gguf.h"
 #include "governor.h"
+#include <time.h>
 #include "model.h"
 #include "prompt_cache.h"
 #include "sampler.h"
@@ -164,7 +165,8 @@ typedef struct {
     governor g;
     model *m;
     double last;
-    size_t min_budget, max_rss;
+    size_t min_budget, max_rss; // max_rss: peak process memory, RSS plus cache pieces
+    gov_return ret;
 } mem_tick;
 
 static size_t process_rss(void) {
@@ -183,12 +185,27 @@ static void mem_tick_fn(void *arg) {
     t->last = now;
     gov_reading r = {.now = now};
     const size_t rss = process_rss(), cache = model_cache_resident(t->m);
-    r.non_cache = rss > cache ? rss - cache : 0;
+    // Cache pieces outside RSS (the round-7 malloc_shared pieces; none now: locked anonymous pieces are in RSS, like the
+    // host build's) are added to it, and their frees count as returning.
+    size_t live_bytes;
+    uint64_t freed_bytes;
+    model_cache_outside_rss(t->m, &live_bytes, &freed_bytes);
+    r.non_cache = gov_non_cache(rss, live_bytes, cache);
+    r.returning = gov_returning(&t->ret, now, freed_bytes);
     gov_read_system(&r);
     const size_t budget = gov_update(&t->g, &r);
     model_set_cache_budget(t->m, budget);
+    static int gov_log = -1;
+    if (gov_log < 0) gov_log = getenv("ENGINE_GOV_LOG") != NULL;
+    if (gov_log) { // one line per tick (at most every 0.25 s), wall-clock stamped, for pressure runs
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        fprintf(stderr, "gov t=%ld.%03ld process_mib=%zu budget_mib=%zu shrinks=%d returning_mib=%zu avail_mib=%zu psi=%.2f\n", (long)ts.tv_sec,
+                ts.tv_nsec / 1000000, (rss + live_bytes) >> 20, budget >> 20, t->g.shrinks, r.returning >> 20,
+                r.mem_available == SIZE_MAX ? (size_t)0 : r.mem_available >> 20, r.psi_full_avg10);
+    }
     if (budget < t->min_budget) t->min_budget = budget;
-    if (rss > t->max_rss) t->max_rss = rss;
+    if (rss + live_bytes > t->max_rss) t->max_rss = rss + live_bytes;
 }
 
 static void print_stage_line(const char *name, double prompt, double gen, double prompt_total, double gen_total, int n_gen) {
@@ -519,7 +536,7 @@ int main(int argc, char **argv) {
                     (unsigned long long)n_accepted, (unsigned long long)n_rounds, n_drafted ? 100.0 * (double)n_accepted / (double)n_drafted : 0.0, model_mtp_experts_used(m));
         print_stats(m, t0, t_load, &s0, &s1, &s2, n_ids, n_gen);
         if (a.mem_target_gib > 0)
-            fprintf(stderr, "governor    target %.1f GiB, cache now %.2f GiB, lowest %.2f GiB, %d shrinks, %d grows, highest rss seen %.2f GiB\n",
+            fprintf(stderr, "governor    target %.1f GiB, cache now %.2f GiB, lowest %.2f GiB, %d shrinks, %d grows, highest process memory seen %.2f GiB\n",
                     a.mem_target_gib, (double)mt.g.budget / (1 << 30), (double)mt.min_budget / (1 << 30), mt.g.shrinks, mt.g.grows, (double)mt.max_rss / (1 << 30));
         if (counts_path) fprintf(stderr, "preload     %.2f GiB in %.2f s\n", (double)preloaded / (1 << 30), t_preload);
     }

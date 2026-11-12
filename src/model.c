@@ -14,6 +14,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#ifdef ENGINE_SYCL
+#include "sycl/sycl_mem.h"
+#endif
 #include "model_impl.h"
 #include "gpu.h"
 
@@ -128,6 +131,16 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
 }
 
 model *model_load(const char *path, const gguf *g, const model_params *p) {
+#ifdef ENGINE_SYCL
+    // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are sycl::malloc_shared
+    // pieces; without one this is the plain map_locked behavior.
+    if (sy_available()) {
+        ec_use_shared_pieces(1, 0);
+    } else {
+        fprintf(stderr, "note: no SYCL device (%s), using plain memory\n", sy_error());
+        ec_use_shared_pieces(0, 0);
+    }
+#endif
     model *m = xcalloc(1, sizeof *m);
     m->n_threads = p->n_threads;
     m->pool = pool_create(p->n_threads);
@@ -179,7 +192,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         const size_t conv = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
         const size_t dn = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
         m->res_cap = (resident_bound(g, (size_t)m->n_load * (conv + dn + 512)) + 4095) & ~(size_t)4095;
-        m->res = map_locked(m->res_cap);
+        m->res = map_shared(m->res_cap);
     }
     expert_layer_spec *specs = xcalloc((size_t)m->n_load, sizeof *specs);
     char buf[128];
@@ -224,8 +237,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             F32(q_norm, "attn_q_norm.weight");
             F32(k_norm, "attn_k_norm.weight");
             size_t kv_bytes = (size_t)p->n_ctx * (size_t)(m->n_head_kv * m->head_dim) * sizeof(uint16_t);
-            l->kv_k = map_locked(kv_bytes);
-            l->kv_v = map_locked(kv_bytes);
+            l->kv_k = map_shared(kv_bytes);
+            l->kv_v = map_shared(kv_bytes);
         }
 
         const gguf_tensor *g_e, *u_e, *d_e;
@@ -256,9 +269,12 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             l->expert_bytes_gate = specs[il].gate_bytes;
             l->expert_bytes_up = specs[il].up_bytes;
             l->expert_bytes_down = specs[il].down_bytes;
-            l->mem_gate = map_locked(g_e->size);
-            l->mem_up = map_locked(u_e->size);
-            l->mem_down = map_locked(d_e->size);
+            l->mem_gate = map_shared(g_e->size);
+            l->mem_up = map_shared(u_e->size);
+            l->mem_down = map_shared(d_e->size);
+            l->mem_bytes[0] = g_e->size;
+            l->mem_bytes[1] = u_e->size;
+            l->mem_bytes[2] = d_e->size;
             read_full(fd, l->mem_gate, g_e->size, g_e->offset);
             read_full(fd, l->mem_up, u_e->size, u_e->offset);
             read_full(fd, l->mem_down, d_e->size, d_e->offset);
@@ -320,13 +336,18 @@ void model_free(model *m) {
     }
     for (int il = 0; il < m->n_load; il++) {
         layer *l = &m->layers[il];
+        if (l->mem_gate) {
+            unmap_shared(l->mem_gate, l->mem_bytes[0]);
+            unmap_shared(l->mem_up, l->mem_bytes[1]);
+            unmap_shared(l->mem_down, l->mem_bytes[2]);
+        }
         if (l->kv_k) {
             const size_t kv_bytes = (size_t)m->n_ctx * (size_t)(m->n_head_kv * m->head_dim) * sizeof(uint16_t);
-            munmap(l->kv_k, kv_bytes);
-            munmap(l->kv_v, kv_bytes);
+            unmap_shared(l->kv_k, kv_bytes);
+            unmap_shared(l->kv_v, kv_bytes);
         }
     }
-    munmap(m->res, m->res_cap);
+    unmap_shared(m->res, m->res_cap);
     free(m->layers);
     free(m);
 }
@@ -386,11 +407,56 @@ void model_reset(model *m) {
     if (m->mtp) memset(m->mtp_pending, 0, (size_t)m->n_embd * sizeof(float));
 }
 
+static int piece_log(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("ENGINE_PIECE_LOG") != NULL;
+    return on;
+}
+static long n_decodes; // model_decode_rows calls so far, for the piece log
+
 void model_set_cache_budget(model *m, size_t bytes) {
     for (int i = 0; i < m->n_caches; i++) {
         const expert_stats s = ec_stats(m->caches[i]);
         ec_set_slots(m->caches[i], (int)((double)bytes * m->cache_share[i] / (double)s.slot_bytes));
     }
+    if (piece_log()) {
+        const expert_pieces p = model_cache_pieces(m);
+        if (p.pending) fprintf(stderr, "pieces: decode %ld: shrink to %zu MiB, %d pending, %d live, none freed here\n", n_decodes, bytes >> 20, p.pending, p.live);
+    }
+}
+
+void model_cache_piece_bytes(const model *m, size_t *live_bytes, uint64_t *freed_bytes) {
+    *live_bytes = 0;
+    *freed_bytes = 0;
+    for (int i = 0; i < m->n_caches; i++) {
+        const expert_pieces p = ec_pieces(m->caches[i]);
+        *live_bytes += (size_t)p.live * p.piece_bytes;
+        *freed_bytes += p.freed * p.piece_bytes;
+    }
+}
+
+void model_cache_outside_rss(const model *m, size_t *live_bytes, uint64_t *freed_bytes) {
+    *live_bytes = 0;
+    *freed_bytes = 0;
+    for (int i = 0; i < m->n_caches; i++) {
+        const expert_pieces p = ec_pieces(m->caches[i]);
+        if (!p.outside_rss) continue;
+        *live_bytes += (size_t)p.live * p.piece_bytes;
+        *freed_bytes += p.freed * p.piece_bytes;
+    }
+}
+
+expert_pieces model_cache_pieces(const model *m) {
+    expert_pieces t = {0};
+    for (int i = 0; i < m->n_caches; i++) {
+        const expert_pieces p = ec_pieces(m->caches[i]);
+        t.shared |= p.shared;
+        t.live += p.live;
+        t.pending += p.pending;
+        t.allocated += p.allocated;
+        t.freed += p.freed;
+    }
+    return t;
 }
 
 void model_cache_limits(const model *m, size_t *min_bytes, size_t *max_bytes) {
@@ -1396,7 +1462,20 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
 // Decode
 //
 
+static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep);
+
 void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep) {
+    n_decodes++;
+    decode_rows(m, tokens, n, n_output, n_keep);
+    // The GPU is idle here: the only place expert cache pieces emptied by a shrink are freed (sycl::free waits
+    // for all GPU work in the context, so it never runs from the governor tick or inside a forward). A cache that
+    // grew meanwhile took its pending pieces back instead.
+    int freed = 0;
+    for (int i = 0; i < m->n_caches; i++) freed += ec_flush_frees(m->caches[i]);
+    if (freed && piece_log()) fprintf(stderr, "pieces: decode %ld done: flush freed %d pieces\n", n_decodes, freed);
+}
+
+static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep) {
     if (n_output < 1 || n_output > n || n_keep < 0 || n_keep > n) die("bad decode: %d tokens, %d outputs, %d kept", n, n_output, n_keep);
     if (n <= 0 || n > m->n_ubatch) die("batch of %d tokens exceeds ubatch %d", n, m->n_ubatch);
     if (m->n_past + n > m->n_ctx) die("context full: %d + %d > %d", m->n_past, n, m->n_ctx);

@@ -51,6 +51,7 @@ typedef struct {
     matrix gate_inp, gate_shexp, up_shexp, down_shexp;
     matrix gate_inp_shexp;
     uint8_t *mem_gate, *mem_up, *mem_down; // whole expert tensors, MTP head only
+    size_t mem_bytes[3];                    // their mapped sizes, for model_free
     size_t expert_bytes_gate, expert_bytes_up, expert_bytes_down;
     uint32_t type_gate, type_up, type_down;
     size_t row_gate, row_up, row_down;

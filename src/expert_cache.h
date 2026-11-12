@@ -59,6 +59,38 @@ void ec_set_slots(expert_cache *c, int n);
 
 expert_stats ec_stats(const expert_cache *c);
 
-// The cache's slot memory: base, bytes reserved for every slot, and bytes per slot. It never
+// SYCL cache memory (ENGINE_SYCL builds). Switched on before ec_create, the cache holds no single region:
+// its slots live in pieces of locked anonymous memory imported into Level Zero (64 MiB by default, or one slot if larger; piece_bytes
+// overrides it, 0 = default), each of floor(piece / slot_bytes) whole slots, slot s in piece s / slots_per_piece.
+// A piece is allocated when take_slot first needs a slot in it. A shrink (ec_set_slots) empties the pieces above
+// the kept ones, clearing every slot, map and prefetch entry that points into them, and parks them on a pending
+// list; nothing is freed there, so a free never lands inside a forward (the pieces are imported locked anonymous
+// mappings, released and unmapped by ec_flush_frees). ec_flush_frees frees the pending pieces and is called only
+// where the GPU is idle (the end of model_decode_rows). A grow before the
+// flush takes a pending piece back instead of allocating. Returns the setting now in force (0 without SYCL).
+int ec_use_shared_pieces(int on, size_t piece_bytes);
+// Returns the number of pieces freed.
+int ec_flush_frees(expert_cache *c);
+
+typedef struct {
+    int shared, slots_per_piece;
+    size_t piece_bytes;
+    int live, pending;            // allocated pieces (pending ones included), and the emptied ones awaiting the flush
+    int outside_rss;              // 1 if the pieces are memory the kernel does not count in RSS (and can swap); 0 for locked anonymous memory
+    uint64_t allocated, freed;    // pieces allocated and freed so far
+} expert_pieces;
+expert_pieces ec_pieces(const expert_cache *c);
+// Address of slot s (any mode). Valid while the slot's piece is live.
+uint8_t *ec_slot_ptr(const expert_cache *c, int s);
+// Pending pieces whose memory the SYCL runtime still resolves, i.e. not yet freed (for tests).
+int ec_pending_unfreed(const expert_cache *c);
+// 1 if p lies inside a live piece that is not pending (any mode: the whole region when not shared).
+int ec_piece_contains(const expert_cache *c, const void *p);
+// Address of piece i (shared mode), NULL if it is not allocated or i is out of range (for tests).
+uint8_t *ec_piece_ptr(const expert_cache *c, int i);
+// Consistency of the slot, map, LRU-free-list and prefetch tables; prints each problem. Returns the problem count.
+int ec_check(const expert_cache *c);
+
+// The cache's slot memory (not with ec_use_shared_pieces: dies): base, bytes reserved for every slot, and bytes per slot. It never
 // moves, so the GPU backend can import it.
 void ec_memory(const expert_cache *c, uint8_t **base, size_t *bytes, size_t *slot_bytes);

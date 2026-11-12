@@ -105,6 +105,15 @@ model_timers model_get_timers(const model *m);
 void model_set_cache_budget(model *m, size_t bytes);
 void model_cache_limits(const model *m, size_t *min_bytes, size_t *max_bytes);
 size_t model_cache_resident(const model *m);
+// Expert cache pieces summed over the caches (SYCL builds with a device; all zero otherwise): live, pending
+// (emptied by a shrink, freed at the end of the next decode), allocated and freed so far.
+expert_pieces model_cache_pieces(const model *m);
+// Bytes of the cache pieces allocated now (pending ones included, they are still allocated) and cumulative bytes freed.
+// Both 0 when the cache is not in shared pieces. Pieces are outside RSS, so the governor adds them to its reading.
+void model_cache_piece_bytes(const model *m, size_t *live_bytes, uint64_t *freed_bytes);
+// The same, only for caches whose pieces are outside RSS (what the governor must add to RSS, and what returns late):
+// 0 when the pieces are locked anonymous memory, which RSS already counts.
+void model_cache_outside_rss(const model *m, size_t *live_bytes, uint64_t *freed_bytes);
 
 // Called on the decoding thread between layers, when the cache can be resized.
 void model_set_tick(model *m, void (*fn)(void *), void *ctx);

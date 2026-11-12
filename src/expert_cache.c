@@ -11,6 +11,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#ifdef ENGINE_SYCL
+#include "sycl/sycl_mem.h"
+#endif
+
 #define SECTOR 4096u
 #define NIL (-1)
 #define EC_READERS 32
@@ -42,6 +46,12 @@ struct expert_cache {
     int n_layers, n_experts;
     expert_layer_spec *specs;
     uint8_t *mem;
+    // Shared-piece mode (ec_use_shared_pieces): mem is NULL and slot s is piece[s / spp] + (s % spp) * slot_bytes.
+    int shared, spp, n_pieces, n_live, n_pending;
+    size_t piece_bytes;
+    uint8_t **piece;
+    uint8_t *pstate; // per piece: PC_NONE, PC_LIVE, PC_PENDING
+    uint64_t pieces_allocated, pieces_freed;
     size_t slot_bytes;
     int n_slots;  // current limit
     int max_slots;
@@ -58,6 +68,28 @@ struct expert_cache {
     int *pf_slot, n_pf; // slots ec_prefetch loaded and no acquire has taken yet
     expert_stats stats;
 };
+
+#define PIECES_OUTSIDE_RSS 0 /* locked anonymous pieces are in RSS; round 7's malloc_shared pieces were not (1) */
+enum { PC_NONE = 0, PC_LIVE = 1, PC_PENDING = 2 };
+static int g_shared_pieces;
+static size_t g_piece_override;
+
+int ec_use_shared_pieces(int on, size_t piece_bytes) {
+#ifdef ENGINE_SYCL
+    g_shared_pieces = on ? 1 : 0;
+    g_piece_override = piece_bytes;
+#else
+    (void)on; (void)piece_bytes;
+    g_shared_pieces = 0;
+#endif
+    return g_shared_pieces;
+}
+
+static inline uint8_t *slot_ptr(const expert_cache *c, int s) {
+    if (!c->shared) return c->mem + (size_t)s * c->slot_bytes;
+    return c->piece[s / c->spp] + (size_t)(s % c->spp) * c->slot_bytes;
+}
+uint8_t *ec_slot_ptr(const expert_cache *c, int s) { return slot_ptr(c, s); }
 
 static inline uint64_t align_down(uint64_t v) { return v & ~(uint64_t)(SECTOR - 1); }
 static inline uint64_t align_up(uint64_t v) { return (v + SECTOR - 1) & ~(uint64_t)(SECTOR - 1); }
@@ -85,6 +117,30 @@ static void lru_push_cold(expert_cache *c, int s) {
     x->prev = c->lru_tail;
     if (c->lru_tail != NIL) c->slots[c->lru_tail].next = s; else c->lru_head = s;
     c->lru_tail = s;
+}
+
+// A piece is the engine's own locked anonymous mapping (map_shared: map_locked, mlock2 ONFAULT, like the host build's
+// cache), imported once into Level Zero at the same address, so a SYCL kernel reads and writes it. It is counted in RSS
+// and cannot be swapped (round 8: malloc_shared pieces were swapped under memory pressure, 47k-113k major faults and up
+// to 3.4M pages written to swap in the reviewer's runs). Each piece is a fresh mapping, never a re-import of a range.
+// Freeing releases the import and unmaps it at once; the memory is back in MemAvailable immediately.
+static uint8_t *piece_alloc(size_t bytes) {
+#ifdef ENGINE_SYCL
+    uint8_t *p = map_shared(bytes);
+    if (((uintptr_t)p & (SECTOR - 1)) || sy_usable_bytes(p) < bytes) die("expert cache piece is misaligned or not imported at its full size");
+    return p;
+#else
+    (void)bytes;
+    die("no SYCL in this build");
+#endif
+}
+
+static void piece_free(uint8_t *p, size_t bytes) {
+#ifdef ENGINE_SYCL
+    unmap_shared(p, bytes);
+#else
+    (void)p; (void)bytes;
+#endif
 }
 
 expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, int n_experts, const expert_layer_spec *specs) {
@@ -117,8 +173,19 @@ expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, i
     if (c->n_slots > max_slots) c->n_slots = max_slots;
     c->max_slots = max_slots;
 
-    // Room for every expert. Only touched pages use memory, so the cache can grow.
-    c->mem = map_locked((size_t)max_slots * slot_bytes);
+    if (g_shared_pieces) {
+        size_t pb = g_piece_override ? g_piece_override : (size_t)64 << 20;
+        c->spp = (int)(pb / slot_bytes);
+        if (c->spp < 1) c->spp = 1;
+        c->piece_bytes = (size_t)c->spp * slot_bytes;
+        c->n_pieces = (max_slots + c->spp - 1) / c->spp;
+        c->piece = xcalloc((size_t)c->n_pieces, sizeof *c->piece);
+        c->pstate = xcalloc((size_t)c->n_pieces, 1);
+        c->shared = 1;
+    } else {
+        // Room for every expert. Only touched pages use memory, so the cache can grow.
+        c->mem = map_locked((size_t)max_slots * slot_bytes);
+    }
     c->slots = xcalloc((size_t)max_slots, sizeof *c->slots);
     c->free_slots = xmalloc((size_t)max_slots * sizeof(int));
     for (int i = 0; i < max_slots; i++) {
@@ -168,7 +235,13 @@ void ec_destroy(expert_cache *c) {
     pthread_cond_destroy(&c->rwake);
     pthread_cond_destroy(&c->rdone);
     close(c->fd);
-    munmap(c->mem, (size_t)c->max_slots * c->slot_bytes);
+    if (c->shared) {
+        for (int i = 0; i < c->n_pieces; i++) if (c->piece[i]) piece_free(c->piece[i], c->piece_bytes); // the GPU is idle at teardown
+        free(c->piece);
+        free(c->pstate);
+    } else {
+        munmap(c->mem, (size_t)c->max_slots * c->slot_bytes);
+    }
     free(c->free_slots);
     free(c->miss_idx);
     free(c->miss_slot);
@@ -181,24 +254,41 @@ void ec_destroy(expert_cache *c) {
     free(c);
 }
 
+// The slot's piece must be allocated before the slot is used: a pending piece is taken back, a missing one allocated.
+static void ensure_piece(expert_cache *c, int s) {
+    const int i = s / c->spp;
+    if (c->pstate[i] == PC_LIVE) return;
+    if (c->pstate[i] == PC_PENDING) {
+        c->pstate[i] = PC_LIVE;
+        c->n_pending--;
+        return;
+    }
+    c->piece[i] = piece_alloc(c->piece_bytes);
+    c->pstate[i] = PC_LIVE;
+    c->n_live++;
+    c->pieces_allocated++;
+}
+
 // Claims a slot: a free one, else a never-used one, else the coldest slot in the list.
 static int take_slot(expert_cache *c) {
+    int s;
     if (c->n_used - c->n_free < c->n_slots) {
-        if (c->n_free) return c->free_slots[--c->n_free];
-        return c->n_used++;
+        s = c->n_free ? c->free_slots[--c->n_free] : c->n_used++;
+    } else {
+        s = c->lru_tail;
+        if (s == NIL) die("expert cache has no free slot");
+        lru_unlink(c, s);
+        slot *x = &c->slots[s];
+        c->map[x->layer * c->n_experts + x->expert] = NIL;
+        c->stats.evictions++;
     }
-    int s = c->lru_tail;
-    if (s == NIL) die("expert cache has no free slot");
-    lru_unlink(c, s);
-    slot *x = &c->slots[s];
-    c->map[x->layer * c->n_experts + x->expert] = NIL;
-    c->stats.evictions++;
+    if (c->shared) ensure_piece(c, s);
     return s;
 }
 
 // A locked page cannot be dropped, so unlock around it, leaving the range locked on fault.
 static void release_slot_memory(expert_cache *c, int s) {
-    uint8_t *p = c->mem + (size_t)s * c->slot_bytes;
+    uint8_t *p = slot_ptr(c, s);
     if (munlock(p, c->slot_bytes)) die_errno("munlock expert slot");
     if (madvise(p, c->slot_bytes, MADV_DONTNEED)) die_errno("madvise expert slot");
     if (mlock2(p, c->slot_bytes, MLOCK_ONFAULT)) die_errno("mlock2 expert slot");
@@ -245,7 +335,7 @@ static void load_task(void *arg, int task, int thread) {
     off += (uint64_t)l->experts[idx] * bytes;
     uint64_t base = align_down(off);
     uint64_t span = aligned_span(off, bytes);
-    uint8_t *dst = c->mem + (size_t)l->slots[idx] * c->slot_bytes + start;
+    uint8_t *dst = slot_ptr(c, l->slots[idx]) + start;
     read_full(c->fd, dst, (size_t)span, base);
 }
 
@@ -344,7 +434,7 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
     size_t down_start = up_start + align_up(sp->up_bytes) + SECTOR;
     for (int i = 0; i < n; i++) {
         int e = ids[i];
-        const uint8_t *base = c->mem + (size_t)c->map[layer * c->n_experts + e] * c->slot_bytes;
+        const uint8_t *base = slot_ptr(c, c->map[layer * c->n_experts + e]);
         uint64_t g = sp->gate_off + (uint64_t)e * sp->gate_bytes;
         uint64_t u = sp->up_off + (uint64_t)e * sp->up_bytes;
         uint64_t d = sp->down_off + (uint64_t)e * sp->down_bytes;
@@ -407,10 +497,45 @@ void ec_prefetch(expert_cache *c, int layer, const int *ids, int n) {
     c->stats.prefetched += nload;
 }
 
+// Shared mode: empties every live piece above the kept ones. All the tables that name its slots are cleared
+// before the piece goes on the pending list, so no later lookup can reach it. Nothing is freed here.
+static void empty_high_pieces(expert_cache *c, int n) {
+    const int keep = (n + c->spp - 1) / c->spp;
+    const int limit = keep * c->spp;
+    int emptied = 0;
+    for (int i = keep; i < c->n_pieces; i++) {
+        if (c->pstate[i] != PC_LIVE) continue;
+        for (int s = i * c->spp; s < (i + 1) * c->spp && s < c->max_slots && s < c->n_used; s++) {
+            slot *x = &c->slots[s];
+            if (x->layer == NIL) continue;
+            if (x->pinned) die("ec_set_slots with a pinned slot");
+            lru_unlink(c, s);
+            c->map[x->layer * c->n_experts + x->expert] = NIL;
+            x->layer = NIL;
+            x->prefetched = 0;
+            c->stats.evictions++;
+        }
+        c->pstate[i] = PC_PENDING;
+        c->n_pending++;
+        emptied++;
+    }
+    if (c->n_used > limit) {
+        int w = 0;
+        for (int i = 0; i < c->n_free; i++) if (c->free_slots[i] < limit) c->free_slots[w++] = c->free_slots[i];
+        c->n_free = w;
+        c->n_used = limit;
+    }
+    int w = 0;
+    for (int i = 0; i < c->n_pf; i++) if (c->pf_slot[i] < limit) c->pf_slot[w++] = c->pf_slot[i];
+    c->n_pf = w;
+    (void)emptied;
+}
+
 void ec_set_slots(expert_cache *c, int n) {
     if (c->n_pinned) die("ec_set_slots with experts pinned");
     if (n < c->n_experts) n = c->n_experts;
     if (n > c->max_slots) n = c->max_slots;
+    if (c->shared) empty_high_pieces(c, n);
     while (c->n_used - c->n_free > n) {
         const int s = c->lru_tail;
         lru_unlink(c, s);
@@ -418,19 +543,115 @@ void ec_set_slots(expert_cache *c, int n) {
         c->map[x->layer * c->n_experts + x->expert] = NIL;
         x->layer = NIL;
         x->prefetched = 0;
-        release_slot_memory(c, s);
+        if (!c->shared) release_slot_memory(c, s);
         c->free_slots[c->n_free++] = s;
         c->stats.evictions++;
     }
     // A shrink also returns the pages that free slots kept, so at most n slots hold pages. An
     // unchanged or larger size releases nothing: the governor calls this every tick.
-    if (n < c->n_slots) {
+    if (n < c->n_slots && !c->shared) {
         for (int i = 0; i < c->n_free; i++) {
             if (c->slots[c->free_slots[i]].paged) release_slot_memory(c, c->free_slots[i]);
         }
     }
     c->n_slots = n;
     c->stats.slots = n;
+}
+
+// Frees the pending pieces: each is an imported locked anonymous mapping, released from Level Zero and unmapped. This
+// runs only where the GPU is idle: model_decode_rows calls it after the last layer, never from the governor tick or a forward.
+int ec_flush_frees(expert_cache *c) {
+    if (!c->shared || !c->n_pending) return 0;
+    int freed = 0;
+    for (int i = 0; i < c->n_pieces; i++) {
+        if (c->pstate[i] != PC_PENDING) continue;
+        piece_free(c->piece[i], c->piece_bytes);
+        c->piece[i] = NULL;
+        c->pstate[i] = PC_NONE;
+        c->n_live--;
+        c->n_pending--;
+        c->pieces_freed++;
+        freed++;
+    }
+    return freed;
+}
+
+expert_pieces ec_pieces(const expert_cache *c) {
+    return (expert_pieces){.shared = c->shared, .outside_rss = c->shared && PIECES_OUTSIDE_RSS, .slots_per_piece = c->spp, .piece_bytes = c->piece_bytes, .live = c->n_live,
+                           .pending = c->n_pending, .allocated = c->pieces_allocated, .freed = c->pieces_freed};
+}
+
+int ec_pending_unfreed(const expert_cache *c) {
+    int n = 0;
+#ifdef ENGINE_SYCL
+    for (int i = 0; i < c->n_pieces; i++)
+        if (c->pstate[i] == PC_PENDING && c->piece[i] && sy_usable_bytes(c->piece[i]) >= c->piece_bytes) n++;
+#else
+    (void)c;
+#endif
+    return n;
+}
+
+uint8_t *ec_piece_ptr(const expert_cache *c, int i) {
+    return c->shared && i >= 0 && i < c->n_pieces ? c->piece[i] : NULL;
+}
+
+int ec_piece_contains(const expert_cache *c, const void *p) {
+    const uint8_t *q = p;
+    if (!c->shared) return q >= c->mem && q < c->mem + (size_t)c->max_slots * c->slot_bytes;
+    for (int i = 0; i < c->n_pieces; i++)
+        if (c->pstate[i] == PC_LIVE && q >= c->piece[i] && q < c->piece[i] + c->piece_bytes) return 1;
+    return 0;
+}
+
+int ec_check(const expert_cache *c) {
+    int bad = 0;
+#define BAD(...) (bad++, fprintf(stderr, "ec_check: " __VA_ARGS__), fputc('\n', stderr))
+#define USABLE(s) (!c->shared || c->pstate[(s) / c->spp] == PC_LIVE)
+    int in_use = 0;
+    for (int s = 0; s < c->max_slots; s++) {
+        const slot *x = &c->slots[s];
+        if (x->layer == NIL) continue;
+        in_use++;
+        if (s >= c->n_used) BAD("slot %d in use beyond n_used %d", s, c->n_used);
+        else if (!USABLE(s)) BAD("slot %d in use in an emptied or freed piece", s);
+        if (c->map[x->layer * c->n_experts + x->expert] != s) BAD("slot %d (L%d e%d) not in the map", s, x->layer, x->expert);
+    }
+    for (int i = 0; i < c->max_slots; i++) {
+        const int s = c->map[i];
+        if (s == NIL) continue;
+        if (s < 0 || s >= c->max_slots || c->slots[s].layer != i / c->n_experts || c->slots[s].expert != i % c->n_experts)
+            BAD("map entry %d points at slot %d that does not own it", i, s);
+        else if (!USABLE(s)) BAD("map entry %d points into an emptied or freed piece", i);
+    }
+    for (int i = 0; i < c->n_free; i++) {
+        const int s = c->free_slots[i];
+        if (s < 0 || s >= c->n_used) BAD("free list entry %d beyond n_used", s);
+        else {
+            if (c->slots[s].layer != NIL) BAD("free list entry %d is in use", s);
+            if (!USABLE(s)) BAD("free list entry %d in an emptied or freed piece", s);
+        }
+    }
+    if (in_use + c->n_free != c->n_used) BAD("in use %d + free %d != n_used %d", in_use, c->n_free, c->n_used);
+    for (int i = 0; i < c->n_pf; i++) {
+        const int s = c->pf_slot[i];
+        if (s < 0 || s >= c->max_slots || !USABLE(s)) BAD("prefetch record %d points into an emptied or freed piece", s);
+    }
+    for (int s = c->lru_head; s != NIL; s = c->slots[s].next) {
+        if (c->slots[s].layer == NIL || !USABLE(s)) BAD("LRU entry %d free or in a dead piece", s);
+    }
+    if (c->shared) {
+        int live = 0, pend = 0;
+        for (int i = 0; i < c->n_pieces; i++) {
+            live += c->pstate[i] != PC_NONE;
+            pend += c->pstate[i] == PC_PENDING;
+            if ((c->pstate[i] == PC_NONE) != (c->piece[i] == NULL)) BAD("piece %d state and pointer disagree", i);
+        }
+        if (live != c->n_live || pend != c->n_pending) BAD("piece counts %d/%d != %d/%d", live, pend, c->n_live, c->n_pending);
+    }
+#undef USABLE
+#undef BAD
+    return bad;
 }
 
 expert_stats ec_stats(const expert_cache *c) {
@@ -441,6 +662,7 @@ expert_stats ec_stats(const expert_cache *c) {
 }
 
 void ec_memory(const expert_cache *c, uint8_t **base, size_t *bytes, size_t *slot_bytes) {
+    if (c->shared) die("ec_memory: the SYCL expert cache has no single region, use ec_slot_ptr");
     *base = c->mem;
     *bytes = (size_t)c->max_slots * c->slot_bytes;
     *slot_bytes = c->slot_bytes;

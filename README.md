@@ -23,6 +23,11 @@ What it is not:
 ```sh
 cmake -S . -B build -G Ninja
 cmake --build build
+```
+
+Build options: `ENGINE_VULKAN` (default ON, the GPU backend) and `ENGINE_SYCL` (default OFF; needs `-DENGINE_VULKAN=OFF`, icpx and Level Zero; see `tools/sycl/host_build.sh`, which builds and tests natively; `tools/sycl/engine_build.sh` does it in the oneAPI container).
+
+```sh
 build/engine -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --chat -p "Why is the sky blue?" --cache-mib 8192 --stats
 ```
 

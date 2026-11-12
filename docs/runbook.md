@@ -122,7 +122,7 @@ Every error message below begins with `error: ` and ends the run with exit code 
 | `pool` | Thread-pool runs and the percentage of time the workers were busy, for prompt and generation. |
 | `peak rss` | Highest resident memory of the process, in GiB. |
 | `draft` | With `--draft-max`: drafted and accepted tokens and the acceptance rate. |
-| `governor` | With `--mem-target-gib`: the target, the cache size now and at its lowest, shrinks, grows and the highest RSS seen. |
+| `governor` | With `--mem-target-gib`: the target, the cache size now and at its lowest, shrinks, grows and the highest process memory seen (RSS, plus the SYCL cache pieces, which are outside RSS). |
 | `preload` | With expert counts in use: GiB preloaded and seconds. |
 | `prompt cache reused` | With `--prompt-cache`: tokens reused, GiB written, seconds, checkpoints. |
 
@@ -190,6 +190,8 @@ Set a switch in front of the command, for example `ENGINE_GPU_TIMING=1 build/eng
    ```sh
    cmake --build build
    ```
+
+   Optional SYCL build (`ENGINE_SYCL=ON`, `ENGINE_VULKAN=OFF`; never both). Natively on the host: `tools/sycl/host_build.sh [ctest args]` configures `build-sycl/` (gcc for C, the oneAPI `icpx` for `src/sycl/*.cpp`), builds, builds `ref_dump`/`ref_mtp` there if a model is present and missing, and runs ctest. Every run of a `build-sycl` binary needs `LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib` (libumf is found only through it). C is built with gcc, not icx (icx uses fast-math), and the icpx link needs `-no-intel-lib=libimf` (set in CMake), otherwise the binary carries Intel's `expf`/`exp`/`logf`/`powf` and the CPU results change. `tools/sycl/engine_build.sh` reproduces the build in the oneAPI container (`build-sycl-container/`): it runs with `--security-opt seccomp=unconfined` because podman's default profile blocks `io_uring_setup`, which `io_probe` needs, builds `ref_dump`/`ref_mtp` with the container's gcc in `reference/llama.cpp/build-container` (the host `ref_dump` needs a newer glibc), and sets `ENGINE_SYCL_UNMAP_DELAY_MS=2000`: the container's driver 1.14.37020 crashes at exit if imported memory is munmapped within about a second of its free, the host driver does not (unset or 0 = immediate munmap). Piece frees can be traced with `ENGINE_PIECE_LOG=1`. `ENGINE_GOV_LOG=1` prints one governor line per tick (process memory, budget, pressure steps, memory returning, MemAvailable, PSI). With the SYCL cache the pieces are in RSS like the host cache, so `--mem-target-gib` bounds the process as on the host build; importing the KV commits the whole `-c` context at start (about 2.5 GiB at 128K), which the target must leave room for. The expert cache pieces are locked anonymous memory imported into Level Zero (counted in RSS, not swappable); memory freed by a shrink leaves the process at the end of the decode and is back in MemAvailable at once. (Round 7's `sycl::malloc_shared` pieces returned about 11 s late and were swapped under pressure; the governor's `returning` mechanism for late returns stays but is unused now.)
 
 6. Run the full set. It reads the model many times and takes a long time: about 3.5 minutes for the 12 tests at the start of Phase 10 (206.89 s, `docs/roadmap/phase10-evidence/scout/ctest.log`); the suite has 14 tests now and takes longer. Run it when the machine is on AC power and idle.
 
