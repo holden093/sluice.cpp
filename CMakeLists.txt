@@ -44,7 +44,7 @@ endif()
 if(ENGINE_SYCL)
     enable_language(CXX)
     set(CMAKE_CXX_STANDARD 17)
-    list(APPEND ENGINE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp)
+    list(APPEND ENGINE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp)
     list(APPEND ENGINE_LIBS ze_loader)
 endif()
 
@@ -64,12 +64,15 @@ if(ENGINE_SYCL)
     # expf on purpose, AGENTS.md), and the CPU results change. Every target linked by icpx gets both options.
     target_compile_definitions(enginecore PUBLIC ENGINE_SYCL=1)
     # Device division and sqrt are not IEEE-correct by default (up to 2 ulp off the CPU's). Quantization scales must
-    # equal the CPU's bit for bit, so the kernels need -foffload-fp32-prec-div and -foffload-fp32-prec-sqrt, at the
-    # compile of every unit with SYCL kernels AND at the link (the device image is finished there; flags at the compile
-    # alone leave division inexact). -fp-model=precise stops the compiler rewriting x / 127 as a multiplication.
-    # tests/test_sycl_kernels.cpp checks all this with a self-test.
+    # equal the CPU's bit for bit. The device image is finished at the link, so -foffload-fp32-prec-div and
+    # -foffload-fp32-prec-sqrt take effect there (without them at the link division stays inexact: mutation F_link of
+    # the Y1 review fails); they are also passed at the compile of the unit with SYCL kernels, for consistency (mutation
+    # F_comp passes without them there). -fp-model=precise is required at the compile: it stops the compiler rewriting
+    # x / 127 as a multiplication (mutation F_prec fails). tests/test_sycl_kernels.cpp checks the result with a self-test.
     set_source_files_properties(src/sycl/sycl_mem.cpp PROPERTIES COMPILE_OPTIONS "-fsycl")
     set_source_files_properties(src/sycl/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     target_link_options(enginecore PUBLIC -fsycl -no-intel-lib=libimf -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
 endif()
 
@@ -169,5 +172,7 @@ if(ENGINE_SYCL)
         target_link_libraries(test_sycl_kernels PRIVATE enginecore)
         add_test(NAME sycl_kernels COMMAND test_sycl_kernels ${ENGINE_TEST_MODEL})
         set_tests_properties(sycl_kernels PROPERTIES SKIP_RETURN_CODE 77)
+        # the real-layer expert case reads tests/data/experts-l18-1314.i32 (layer 18 of an engine --dump-experts file, tools/sycl/cut_layer.py); a missing file fails the test
+        set_tests_properties(sycl_kernels PROPERTIES ENVIRONMENT "SYCL_LAYER_DUMP=${CMAKE_SOURCE_DIR}/tests/data/experts-l18-1314.i32")
     endif()
 endif()

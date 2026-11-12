@@ -1,14 +1,20 @@
-// Y1: SYCL kernels against the CPU on real model weights, mirroring gpu_check_kernels (src/gpu.c) for n = 1:
-// the same dense and routed-expert cases, the same CPU reference (src/quant.c), the same compare (max diff / max
-// value <= 1e-5, quantized inputs exact). Also a float exactness self-test (device division and sqrt equal the
-// CPU's bit for bit). SYCL_CHECK_TIME=1 times every kernel layout. Needs a Level Zero GPU and a model
+// Y1/Y2: SYCL kernels against the CPU on real model weights, mirroring gpu_check_kernels (src/gpu.c): the same dense
+// and routed-expert cases, the same CPU reference (src/quant.c), the same compare (max diff / max value <= 1e-5,
+// quantized inputs exact). n = 1 runs the single-token kernels (Y1); n = 1, 13, 64, 97, 512 and 2048 run the batch
+// kernels (Y2, every configuration), dense and as routed-expert tiles (experts {5, 17, 60, 101}, members {1, 40, 7, 70}
+// of 97 inputs, scattered in_idx and out_idx, NaN-filled output). Also a float exactness self-test (device division
+// and sqrt equal the CPU's bit for bit). SYCL_CHECK_TIME=1 times every kernel layout (n = 512 and 2048 and the expert
+// tiles for the batch kernels); SYCL_CHECK_NMAX=n skips sizes above n. Y3a (rmsnorm, ew, conv, gdn, rope, route, combine): SYCL_CHECK_CASE=text
+// runs only kernels whose name contains it, SYCL_CHECK_Y3A_ONLY=1 skips the Y1/Y2 cases. Needs a Level Zero GPU and a model
 // (skips with 77 without). Usage: test_sycl_kernels model.gguf
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <immintrin.h>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -38,6 +44,8 @@ static int report(const char *what, int n, const check_diff &d, long bad_q) {
 }
 
 struct bufs { float *x, *y, *d; int8_t *q; };
+#define MAX_N 2048
+#define MAX_ROWS 8192
 
 // The CPU quantizes x into cq (qb bytes); returns how many of the device's values and scales (q, d) differ.
 static long check_quant(uint32_t type, const float *x, int n_in, const int8_t *q, const float *d, uint8_t *cq) {
@@ -219,6 +227,1732 @@ static int fp_selftest() {
     return ok;
 }
 
+
+// ---- Y2: batch kernels -------------------------------------------------------------------------------------------
+
+struct bigbufs {
+    float *x, *y, *d;
+    int8_t *q;
+    uint32_t *tiles, *in_idx, *out_idx;
+    const void **table;
+};
+
+// As gpu.c: all inputs while n <= 128, else the first and last 16.
+static bool compared(int t, int n) { return n <= 128 || t < 16 || t >= n - 16; }
+
+static long check_quant_n(uint32_t type, const float *x, int n, int n_in, const int8_t *q, const float *d, uint8_t *cq) {
+    long bad = 0;
+    const size_t qb = quant_input_bytes(type, n_in);
+    const int blk = type == T_Q8_0 ? 32 : 256, nb = n_in / blk;
+    for (int t = 0; t < n; t++) bad += check_quant(type, x + (size_t)t * n_in, n_in, q + (size_t)t * n_in, d + (size_t)t * nb, cq + (size_t)t * qb);
+    return bad;
+}
+
+// Quantizes all n inputs at once on the device (rows are blocks of one array), as the engine will.
+static void quant_batch(uint32_t type, const bigbufs &b, int n, int n_in) {
+    if (type == T_Q8_0) sk_quant_q8_0(b.x, b.q, b.d, n * n_in);
+    else sk_quant_q8_k(b.x, b.q, b.d, n * n_in);
+}
+
+static double compare_rows(const double *ref, const float *y, int n, int n_rows, check_diff *d) {
+    for (int t = 0; t < n; t++) {
+        if (!compared(t, n)) continue;
+        for (int r = 0; r < n_rows; r++) {
+            const double got = y[(size_t)t * n_rows + r], want = ref[(size_t)t * n_rows + r];
+            if (fabs(got - want) > d->max_abs || !std::isfinite(got)) d->max_abs = std::isfinite(got) ? fabs(got - want) : INFINITY;
+            if (fabs(want) > d->max_ref) d->max_ref = fabs(want);
+        }
+    }
+    return d->max_abs;
+}
+
+// Dense: y[t * n_rows + r] for n inputs against every row, every configuration of the type and sk_mm itself.
+static int check_dense(const bigbufs &b, const char *what, uint32_t type, const uint8_t *w_host, int n_in, int n_rows, int n) {
+    if (getenv("SYCL_CHECK_CASE") && !strstr(what, getenv("SYCL_CHECK_CASE"))) return 1;
+    if ((size_t)n * n_in > (size_t)MAX_N * 4096 || (size_t)n * n_rows > (size_t)MAX_N * MAX_ROWS) die("sycl check: %d x %d x %d too big", n, n_in, n_rows);
+    const size_t row_bytes = gguf_row_bytes(type, n_in);
+    if (sy_usable_bytes(w_host) < row_bytes * (size_t)n_rows) die("sycl check: weights of %s are not device memory", what);
+    fill_inputs(b.x, n, n_in, (unsigned)(n_in * 31 + n_rows + n));
+    const bool timing = getenv("SYCL_CHECK_TIME") != nullptr;
+    const size_t qb = quant_input_bytes(type, n_in);
+    uint8_t *cq = (uint8_t *)aligned_alloc(64, ((qb * (size_t)n) + 63) & ~(size_t)63);
+    int ok = 1;
+    long bad_q = 0;
+    if (type != T_F32) {
+        for (size_t i = 0; i < (size_t)n * n_in; i++) b.q[i] = 99;
+        for (size_t i = 0; i < (size_t)n * n_in / 32; i++) b.d[i] = NAN;
+        quant_batch(type, b, n, n_in);
+        sk_wait();
+        bad_q = check_quant_n(type, b.x, n, n_in, b.q, b.d, cq);
+    }
+    {
+        char nm[160];
+        snprintf(nm, sizeof nm, "%s quantization (%s)", type_name(type), what);
+        check_diff z = {0, 0};
+        if (type != T_F32) ok &= report(nm, n, z, bad_q);
+    }
+    quant_dot_fn dot = quant_dot_for(type);
+    std::vector<double> ref((size_t)n * n_rows, 0.0);
+    double max_ref = 0;
+    if (type == T_F32) {
+        for (int t = 0; t < n; t++)
+            if (compared(t, n))
+                for (int r = 0; r < n_rows; r++) ref[(size_t)t * n_rows + r] = dot(n_in, w_host + (size_t)r * row_bytes, (const uint8_t *)(b.x + (size_t)t * n_in));
+    } else {
+        for (int t = 0; t < n; t++)
+            if (compared(t, n))
+                for (int r = 0; r < n_rows; r++) ref[(size_t)t * n_rows + r] = dot(n_in, w_host + (size_t)r * row_bytes, cq + (size_t)t * qb);
+    }
+    (void)max_ref;
+    const int nv = sk_mm_variants(type);
+    for (int v = -1; v < nv; v++) { // -1: sk_mm (single-token kernels below SK_MM_MIN_N)
+        for (size_t i = 0; i < (size_t)n * n_rows; i++) b.y[i] = NAN;
+        if (v < 0) sk_mm(type, w_host, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n);
+        else sk_mm_variant(type, v, w_host, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n);
+        sk_wait();
+        check_diff d = {0, 0};
+        compare_rows(ref.data(), b.y, n, n_rows, &d);
+        char nm[200];
+        if (v < 0) snprintf(nm, sizeof nm, "%s [sk_mm]", what);
+        else snprintf(nm, sizeof nm, "%s [%s]%s", what, sk_mm_variant_name(type, v), v == sk_mm_default(type) ? "*" : "");
+        ok &= report(nm, n, d, 0);
+        if (timing && n < 512 && v >= 0) { // small batches: every batch kernel against one sk_mv per input
+            const double bt = time_us([&] { sk_mm_variant(type, v, w_host, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n); }, 12);
+            const size_t dstride = type == T_Q8_0 ? n_in / 32 : n_in / 256;
+            const double mt = v != 0 ? 0.0 : time_us([&] {
+                for (int t = 0; t < n; t++)
+                    sk_mv(type, w_host, row_bytes, b.x + (size_t)t * n_in, b.q + (size_t)t * n_in, b.d + t * dstride, b.y + (size_t)t * n_rows, n_in, n_rows);
+            }, 12);
+            fprintf(stderr, "  TIME small %s %s n=%d: batch kernel [%s] %.1f us, %d x sk_mv %.1f us\n", type_name(type), what, n, sk_mm_variant_name(type, v), bt, n, v == 0 ? mt : 0.0);
+        }
+        if (timing && n >= 512) {
+            auto run = [&] {
+                if (v < 0) sk_mm(type, w_host, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n);
+                else sk_mm_variant(type, v, w_host, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n);
+            };
+            const double single = time_us(run, 1);
+            const double back = time_us(run, 12);
+            fprintf(stderr, "  TIME mm %s %s [%s] n=%d: %.1f us single, %.1f us back-to-back, %.2f TOPS\n", type_name(type), what, v < 0 ? "default (sk_mm)" : sk_mm_variant_name(type, v), n, single, back,
+                    2.0 * n_rows * (double)n * n_in / back * 1e-6);
+        }
+    }
+    free(cq);
+    return ok;
+}
+
+// Splits each expert's members into tiles as the handoff does (gpu.c build_tiles).
+static uint32_t build_tiles(uint32_t *tiles, const int *start, int n_groups, int nt) {
+    uint32_t n_tiles = 0;
+    for (int i = 0; i < n_groups; i++)
+        for (int m0 = start[i]; m0 < start[i + 1]; m0 += nt, n_tiles++) {
+            tiles[4 * n_tiles] = (uint32_t)i;
+            tiles[4 * n_tiles + 1] = (uint32_t)m0;
+            tiles[4 * n_tiles + 2] = (uint32_t)(start[i + 1] - m0 < nt ? start[i + 1] - m0 : nt);
+            tiles[4 * n_tiles + 3] = 0;
+        }
+    return n_tiles;
+}
+
+// Routed experts as gpu.c check_experts: ne experts with cnt[e] members each, n_inputs input rows; member m reads input
+// in_idx[m] and writes output row out_idx[m] (a permutation); the output is NaN-filled and a guard of NaN rows after it,
+// where out_idx points the unused tile columns' members, must stay NaN.
+static int check_experts(const bigbufs &b, const char *what, uint32_t type, int n_in, int n_rows, int ne, const void *const *w_host, const int *cnt, int n_inputs) {
+    int start[17] = {0}, total = 0;
+    for (int e = 0; e < ne; e++) start[e + 1] = total += cnt[e];
+    const size_t row_bytes = gguf_row_bytes(type, n_in);
+    const int guard = SK_TILE;
+    fill_inputs(b.x, n_inputs, n_in, (unsigned)(n_in * 37 + n_rows + total));
+    for (int mb = 0; mb < total + guard; mb++) {
+        b.in_idx[mb] = (uint32_t)((mb * 7 + 3) % n_inputs);
+        b.out_idx[mb] = mb < total ? (uint32_t)((mb * 5 + 1) % total) : (uint32_t)mb;
+    }
+    for (int e = 0; e < ne; e++) b.table[e] = w_host[e];
+    const uint32_t n_tiles = build_tiles(b.tiles, start, ne, SK_TILE);
+    for (size_t i = 0; i < (size_t)(total + guard) * n_rows; i++) b.y[i] = NAN;
+    const size_t qb = quant_input_bytes(type, n_in);
+    uint8_t *cq = (uint8_t *)aligned_alloc(64, ((qb * (size_t)n_inputs) + 63) & ~(size_t)63);
+    long bad_q = 0;
+    if (type != T_F32) {
+        for (size_t i = 0; i < (size_t)n_inputs * n_in; i++) b.q[i] = 99;
+        for (size_t i = 0; i < (size_t)n_inputs * n_in / 32; i++) b.d[i] = NAN;
+        if (type == T_Q8_0) sk_quant_q8_0(b.x, b.q, b.d, n_inputs * n_in);
+        else sk_quant_q8_k(b.x, b.q, b.d, n_inputs * n_in);
+        sk_wait();
+        bad_q = check_quant_n(type, b.x, n_inputs, n_in, b.q, b.d, cq);
+    }
+    quant_dot_fn dot = quant_dot_for(type);
+    std::vector<double> ref((size_t)total * n_rows);
+    for (int e = 0; e < ne; e++)
+        for (int mb = start[e]; mb < start[e + 1]; mb++)
+            for (int r = 0; r < n_rows; r++) {
+                const uint8_t *wr = (const uint8_t *)w_host[e] + (size_t)r * row_bytes;
+                ref[(size_t)mb * n_rows + r] = type == T_F32 ? dot(n_in, wr, (const uint8_t *)(b.x + (size_t)b.in_idx[mb] * n_in)) : dot(n_in, wr, cq + (size_t)b.in_idx[mb] * qb);
+            }
+    int ok = 1;
+    if (type != T_F32) {
+        check_diff z = {0, 0};
+        char nm[200];
+        snprintf(nm, sizeof nm, "%s quantization", what);
+        ok &= report(nm, n_inputs, z, bad_q);
+    }
+    const int nv = sk_mm_variants(type);
+    for (int v = -1; v < nv; v++) { // -1: sk_mm_experts
+        for (size_t i = 0; i < (size_t)(total + guard) * n_rows; i++) b.y[i] = NAN;
+        if (v < 0) sk_mm_experts(type, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n_rows);
+        else sk_mm_experts_variant(type, v, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n_rows);
+        sk_wait();
+        check_diff d = {0, 0};
+        for (int mb = 0; mb < total; mb++)
+            for (int r = 0; r < n_rows; r++) {
+                const double got = b.y[(size_t)b.out_idx[mb] * n_rows + r], want = ref[(size_t)mb * n_rows + r];
+                if (fabs(got - want) > d.max_abs || !std::isfinite(got)) d.max_abs = std::isfinite(got) ? fabs(got - want) : INFINITY;
+                if (fabs(want) > d.max_ref) d.max_ref = fabs(want);
+            }
+        long guard_bad = 0;
+        for (size_t i = (size_t)total * n_rows; i < (size_t)(total + guard) * n_rows; i++) guard_bad += !std::isnan(b.y[i]);
+        char nm[200];
+        if (v < 0) snprintf(nm, sizeof nm, "%s [sk_mm_experts]", what);
+        else snprintf(nm, sizeof nm, "%s [%s]%s", what, sk_mm_variant_name(type, v), v == sk_mm_default(type) ? "*" : "");
+        ok &= report(nm, total, d, guard_bad);
+        if (getenv("SYCL_CHECK_TIME")) {
+            auto run = [&] {
+                if (v < 0) sk_mm_experts(type, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n_rows);
+                else sk_mm_experts_variant(type, v, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n_rows);
+            };
+            const double single = time_us(run, 1);
+            const double back = time_us(run, 12);
+            fprintf(stderr, "  TIME mm-experts %s %s [%s] %d tiles: %.1f us single, %.1f us back-to-back, %.2f TOPS (members x rows x n_in)\n", type_name(type), what,
+                    v < 0 ? "default (sk_mm_experts)" : sk_mm_variant_name(type, v), (int)n_tiles, single, back, 2.0 * n_rows * (double)total * n_in / back * 1e-6);
+        }
+    }
+    free(cq);
+    return ok;
+}
+
+
+// ---- A whole layer's routed experts at the real member counts ------------------------------------------------------------
+// The engine's --dump-experts file (raw int32, layers 0..38 of a prompt batch of n tokens with 8 ids each) gives the experts a
+// token routes to; the members of the layer's present experts are built as the handoff builds them (members sorted by expert,
+// tokens ascending), the tiles with build_tiles, one matrix (gate, up or down) at a time with the layer's real tensors.
+// SYCL_LAYER_DUMP=file SYCL_LAYER_N=1314 SYCL_LAYER_IL=18 (defaults: n 1314, layer 18); SYCL_LAYER_ALL=1 times every layer 0..38.
+struct layer_members {
+    int n_present = 0, total = 0, n_tokens = 0;
+    std::vector<int> ids, start, tok, pos; // present expert ids, member ranges, per member token and id slot position (token * 8 + slot)
+};
+
+static layer_members build_members(const int *rows, int n) {
+    layer_members lm;
+    lm.n_tokens = n;
+    std::vector<int> count(256, 0);
+    for (int i = 0; i < n * 8; i++) count[rows[i]]++;
+    lm.start.push_back(0);
+    for (int e = 0; e < 256; e++) {
+        if (!count[e]) continue;
+        lm.ids.push_back(e);
+        lm.total += count[e];
+        lm.start.push_back(lm.total);
+    }
+    lm.n_present = (int)lm.ids.size();
+    lm.tok.resize((size_t)lm.total);
+    lm.pos.resize((size_t)lm.total);
+    std::vector<int> fill(256, 0), first(256, 0);
+    for (int g = 0; g < lm.n_present; g++) first[lm.ids[g]] = lm.start[g];
+    for (int i = 0; i < n * 8; i++) {
+        const int e = rows[i], at = first[e] + fill[e]++;
+        lm.tok[(size_t)at] = i / 8;
+        lm.pos[(size_t)at] = i;
+    }
+    return lm;
+}
+
+// One matrix of the layer: type, n_in, n_rows, per-present-expert weights; down takes one input row per member (n * 8 rows).
+// Times sk_mm_experts and every configuration when timing; checks a sample of members against the CPU when sample is set.
+static int run_layer_matrix(const bigbufs &b, const char *what, uint32_t type, int n_in, int n_rows, const layer_members &lm, const void *const *w_host, bool down, bool sample,
+                            bool all_variants, double *default_us) {
+    const size_t row_bytes = gguf_row_bytes(type, n_in);
+    const int n_inputs = down ? lm.n_tokens * 8 : lm.n_tokens;
+    if ((size_t)n_inputs * n_in > (size_t)MAX_N * 4096 || (size_t)lm.total * n_rows > (size_t)MAX_N * MAX_ROWS * 2 || lm.total > (1 << 15) || lm.n_present > 256) die("layer case too big");
+    for (int mb = 0; mb < lm.total; mb++) {
+        b.in_idx[mb] = (uint32_t)(down ? lm.pos[(size_t)mb] : lm.tok[(size_t)mb]);
+        b.out_idx[mb] = (uint32_t)lm.pos[(size_t)mb];
+    }
+    for (int g = 0; g < lm.n_present; g++) b.table[g] = w_host[g];
+    const uint32_t n_tiles = build_tiles(b.tiles, lm.start.data(), lm.n_present, SK_TILE);
+    fill_inputs(b.x, n_inputs, n_in, (unsigned)(n_in * 41 + n_rows + lm.total));
+    if (type == T_Q8_0) sk_quant_q8_0(b.x, b.q, b.d, n_inputs * n_in);
+    else sk_quant_q8_k(b.x, b.q, b.d, n_inputs * n_in);
+    sk_wait();
+    int ok = 1;
+    std::vector<int> picked;
+    if (sample) {
+        for (int g = 0; g < lm.n_present; g++) {
+            picked.push_back(lm.start[g]);
+            picked.push_back(lm.start[g + 1] - 1);
+        }
+        for (int mb = 0; mb < lm.total; mb += 61) picked.push_back(mb);
+    }
+    std::vector<int> grp_of((size_t)lm.total);
+    for (int g = 0; g < lm.n_present; g++)
+        for (int mb = lm.start[g]; mb < lm.start[g + 1]; mb++) grp_of[(size_t)mb] = g;
+    std::vector<double> ref;
+    uint8_t *cq = nullptr;
+    const size_t qb = quant_input_bytes(type, n_in);
+    if (sample) {
+        cq = (uint8_t *)aligned_alloc(64, ((qb * (size_t)n_inputs) + 63) & ~(size_t)63);
+        const long bad_q = check_quant_n(type, b.x, n_inputs, n_in, b.q, b.d, cq);
+        check_diff z = {0, 0};
+        char nm[160];
+        snprintf(nm, sizeof nm, "%s quantization", what);
+        ok &= report(nm, n_inputs, z, bad_q);
+        quant_dot_fn dot = quant_dot_for(type);
+        ref.resize(picked.size() * (size_t)n_rows);
+        for (size_t k = 0; k < picked.size(); k++) {
+            const int mb = picked[k];
+            for (int r = 0; r < n_rows; r++) ref[k * n_rows + r] = dot(n_in, (const uint8_t *)w_host[grp_of[(size_t)mb]] + (size_t)r * row_bytes, cq + (size_t)b.in_idx[mb] * qb);
+        }
+    }
+    const int nv = all_variants ? sk_mm_variants(type) : 0;
+    for (int v = -1; v < nv; v++) {
+        for (size_t i = 0; i < (size_t)lm.total * n_rows; i++) b.y[i] = NAN;
+        // SYCL_LAYER_VARIANT=k: the default row runs configuration k of the type instead of sk_mm_experts' own pick (sweeps)
+        const int forced = getenv("SYCL_LAYER_VARIANT") ? atoi(getenv("SYCL_LAYER_VARIANT")) : -1;
+        auto run = [&] {
+            if (v < 0 && forced < 0) sk_mm_experts(type, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n_rows);
+            else sk_mm_experts_variant(type, v < 0 ? forced : v, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n_rows);
+        };
+        run();
+        sk_wait();
+        if (sample) {
+            check_diff d = {0, 0};
+            for (size_t k = 0; k < picked.size(); k++)
+                for (int r = 0; r < n_rows; r++) {
+                    const double got = b.y[(size_t)b.out_idx[picked[k]] * n_rows + r], want = ref[k * n_rows + r];
+                    if (fabs(got - want) > d.max_abs || !std::isfinite(got)) d.max_abs = std::isfinite(got) ? fabs(got - want) : INFINITY;
+                    if (fabs(want) > d.max_ref) d.max_ref = fabs(want);
+                }
+            // every member's rows must have been written
+            long unwritten = 0;
+            for (int mb = 0; mb < lm.total; mb += 7) unwritten += std::isnan(b.y[(size_t)b.out_idx[mb] * n_rows + n_rows - 1]);
+            char nm[200];
+            if (v < 0) snprintf(nm, sizeof nm, "%s [sk_mm_experts]", what);
+            else snprintf(nm, sizeof nm, "%s [%s]", what, sk_mm_variant_name(type, v));
+            ok &= report(nm, lm.total, d, unwritten);
+        }
+        if (getenv("SYCL_CHECK_TIME")) {
+            const double single = time_us(run, 1);
+            const double back = time_us(run, 6);
+            if (v < 0 && default_us) *default_us = back;
+            fprintf(stderr, "  TIME layer %s %s [%s] %d members %d experts %d tiles: %.1f us single, %.1f us back-to-back, %.2f TOPS\n", type_name(type), what,
+                    v < 0 ? "default (sk_mm_experts)" : sk_mm_variant_name(type, v), lm.total, lm.n_present, (int)n_tiles, single, back, 2.0 * n_rows * (double)lm.total * n_in / back * 1e-6);
+        }
+    }
+    free(cq);
+    return ok;
+}
+
+static int check_layer(const bigbufs &b, model *m, const int *rows_layer, int n, int il, bool sample, bool all_variants, double *sum_us) {
+    const layer *l = &m->layers[il];
+    const layer_members lm = build_members(rows_layer, n);
+    expert_cache *cache = m->caches[m->layer_cache[il]];
+    std::vector<expert_ptrs> ptr((size_t)lm.n_present);
+    ec_acquire(cache, m->layer_local[il], lm.ids.data(), lm.n_present, 0, ptr.data());
+    std::vector<const void *> gw((size_t)lm.n_present), uw((size_t)lm.n_present), dw((size_t)lm.n_present);
+    for (int g = 0; g < lm.n_present; g++) {
+        gw[(size_t)g] = ptr[(size_t)g].gate;
+        uw[(size_t)g] = ptr[(size_t)g].up;
+        dw[(size_t)g] = ptr[(size_t)g].down;
+    }
+    char what[96];
+    int ok = 1;
+    double t[3] = {0, 0, 0};
+    snprintf(what, sizeof what, "layer %d gate type %u", il, l->type_gate);
+    ok &= run_layer_matrix(b, what, l->type_gate, m->n_embd, m->n_ff, lm, gw.data(), false, sample, all_variants, &t[0]);
+    snprintf(what, sizeof what, "layer %d up type %u", il, l->type_up);
+    ok &= run_layer_matrix(b, what, l->type_up, m->n_embd, m->n_ff, lm, uw.data(), false, sample, all_variants, &t[1]);
+    snprintf(what, sizeof what, "layer %d down type %u", il, l->type_down);
+    ok &= run_layer_matrix(b, what, l->type_down, m->n_ff, m->n_embd, lm, dw.data(), true, sample, all_variants, &t[2]);
+    ec_release(cache);
+    if (getenv("SYCL_CHECK_TIME"))
+        fprintf(stderr, "  TIME layer-sum layer %d types %u/%u/%u %d members %d experts: gate %.1f up %.1f down %.1f total %.1f us (sk_mm_experts)\n", il, l->type_gate, l->type_up, l->type_down, lm.total,
+                lm.n_present, t[0], t[1], t[2], t[0] + t[1] + t[2]);
+    if (sum_us) *sum_us += t[0] + t[1] + t[2];
+    return ok;
+}
+
+// ---- Y3a: the remaining non-attention kernels (kernels_misc.cpp) against the CPU --------------------------------------------
+// Real shapes of the model (D, head_dim, DeltaNet S/G/V/channels, F, experts), real norm / conv / dt / a weights, random
+// activations with fixed seeds, NaN-filled outputs. Tolerance max diff / max value <= 1e-5 (as report()), except where stated:
+// ops that must equal the CPU bit for bit (ew silu, quantized bytes) count every differing value. SYCL_CHECK_CASE=text runs only
+// the kernels whose name contains it; SYCL_CHECK_Y3A_ONLY=1 skips the Y1/Y2 cases.
+
+static float *shf(size_t n) {
+    float *p = (float *)sy_alloc_shared(n * 4 + 64);
+    if (!p) die("sycl check: %zu floats: %s", n, sy_error());
+    return p;
+}
+static void fillr(float *p, size_t n, unsigned seed, float scale, bool spikes) {
+    for (size_t i = 0; i < n; i++) p[i] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * 2.0f * scale * (spikes && i % 97 == 0 ? 8.0f : 1.0f);
+}
+static void nanfill(float *p, size_t n) {
+    for (size_t i = 0; i < n; i++) p[i] = NAN;
+}
+static float *copy_dev(const float *host, size_t n) {
+    float *p = shf(n);
+    memcpy(p, host, n * 4);
+    return p;
+}
+
+struct cmpacc { double max_abs = 0, max_ref = 0, max_rel = 0; long bits = 0, count = 0; }; // max_rel: largest |dev - ref| / |ref| over values with |ref| >= 1e-30
+static void cmp_add(cmpacc &c, const float *dev, const float *ref, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        c.count++;
+        if (memcmp(&dev[i], &ref[i], 4) != 0) c.bits++;
+        const double a = dev[i], r = ref[i];
+        if (std::isnan(a) && std::isnan(r)) continue;
+        double d = fabs(a - r);
+        if (std::isnan(a) != std::isnan(r) || !(d <= INFINITY)) d = INFINITY;
+        if (a == r) d = 0;
+        if (d > c.max_abs) c.max_abs = d;
+        if (std::isfinite(r) && fabs(r) > c.max_ref) c.max_ref = fabs(r);
+        if (std::isfinite(r) && fabs(r) >= 1e-30 && d / fabs(r) > c.max_rel) c.max_rel = d / fabs(r);
+    }
+}
+// Relative bound of the kernels that use the exp_acc port (sigmoid, softplus): within 1 ulp of expf, measured 1.3e-7 at most.
+static const double EXP_ACC_TOL = 5e-7, EXP_ACC_ELEM = 8e-7; // and per element: 8e-7 is 13 ulp; sycl::native::exp is off by up to 64
+static bool y3a_case(const char *what) {
+    const char *f = getenv("SYCL_CHECK_CASE");
+    return !f || strstr(what, f) != nullptr;
+}
+// bad: values that must be bit-exact and are not. tol: the relative bound.
+static int y3a_rep(const char *what, const char *var, int n, const cmpacc &c, double tol, long bad, double elem_tol = INFINITY) {
+    const double rel = c.max_ref > 0 ? c.max_abs / c.max_ref : c.max_abs;
+    const int ok = rel <= tol && c.max_rel <= elem_tol && bad == 0;
+    fprintf(stderr, "%-30s %-22s n=%-5d max diff / max value %.2e  worst element %.2e  not bit-equal %ld of %ld  must-be-exact violations %ld  %s\n", what, var, n, rel, c.max_rel, c.bits, c.count, bad, ok ? "ok" : "FAIL");
+    return ok;
+}
+static bool y3a_time() { return getenv("SYCL_CHECK_TIME") != nullptr; }
+template <class F> static void y3a_timing(const char *kernel, const char *shape, const char *var, F enqueue, int reps) {
+    if (!y3a_time()) return;
+    fprintf(stderr, "  TIME y3a %s %s %s: %.1f us\n", kernel, shape, var, time_us(enqueue, reps));
+}
+
+// ---- CPU references (src/model.c's static functions, copied) ----
+static void cpu_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps) {
+    double sum = 0;
+    for (int i = 0; i < dim; i++) sum += (double)(x[i] * x[i]);
+    const float scale = 1.0f / sqrtf((float)(sum / dim) + eps);
+    if (w) for (int i = 0; i < dim; i++) y[i] = x[i] * scale * w[i];
+    else for (int i = 0; i < dim; i++) y[i] = x[i] * scale;
+}
+static float cpu_softplus(float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
+
+// ---- rmsnorm ----
+struct rmscfg {
+    const char *what;
+    int n, inner, x_outer, x_inner, y_outer, y_inner;
+    int rows_per_token; // rows = ntok * rows_per_token
+    const float *w;     // device copy of the weights or null
+    bool add, mul, inplace;
+    float eps, post;
+    size_t x_per_token, y_per_token;
+    bool mul_silu;
+};
+
+static int check_rms(const rmscfg &c, int v, int ntok) {
+    const int rows = ntok * c.rows_per_token;
+    const size_t xlen = c.x_per_token * (size_t)ntok, ylen = c.y_per_token * (size_t)ntok;
+    float *x = shf(xlen), *add = shf(xlen), *sum = shf(xlen), *mul = shf(ylen), *y = shf(ylen);
+    fillr(x, xlen, 77u + (unsigned)ntok, 2.0f, true);
+    fillr(add, xlen, 5u + (unsigned)ntok, 3.0f, false);
+    fillr(mul, ylen, 9u, 1.0f, false);
+    nanfill(sum, xlen);
+    nanfill(y, ylen);
+    float *xdev = x;
+    if (c.inplace) {
+        memcpy(y, x, xlen * 4); // y has the layout of x here
+        xdev = y;
+    }
+    sk_rms p = {xdev, y, c.w, c.add ? add : nullptr, c.add ? sum : nullptr, c.mul ? mul : nullptr, c.n, c.inner, c.x_outer, c.x_inner, c.y_outer, c.y_inner, rows, c.eps, c.post, c.mul_silu ? 1 : 0};
+    auto run = [&] { if (v < 0) sk_rmsnorm(&p); else sk_rmsnorm_variant(v, &p); };
+    run();
+    sk_wait();
+    // reference
+    std::vector<float> yref(ylen, NAN), sref(xlen, NAN), tmp(c.n), zs(c.mul ? ylen : 0);
+    if (c.mul_silu) vec_silu((int)ylen, zs.data(), mul);
+    if (c.inplace) memcpy(yref.data(), x, xlen * 4); // channels no row covers keep their values
+    for (int r = 0; r < rows; r++) {
+        const size_t xo = (size_t)(r / c.inner) * c.x_outer + (size_t)(r % c.inner) * c.x_inner, yo = (size_t)(r / c.inner) * c.y_outer + (size_t)(r % c.inner) * c.y_inner;
+        for (int i = 0; i < c.n; i++) {
+            tmp[i] = c.add ? x[xo + i] + add[xo + i] : x[xo + i];
+            if (c.add) sref[xo + i] = tmp[i];
+        }
+        double s = 0;
+        for (int i = 0; i < c.n; i++) s += (double)(tmp[i] * tmp[i]);
+        const float scale = 1.0f / sqrtf((float)(s / c.n) + c.eps);
+        for (int i = 0; i < c.n; i++) {
+            float f = tmp[i] * scale;
+            if (c.w) f *= c.w[i];
+            if (c.post != 1.0f) f *= c.post;
+            if (c.mul) f *= c.mul_silu ? zs[yo + i] : mul[yo + i];
+            yref[yo + i] = f;
+        }
+    }
+    cmpacc d;
+    cmp_add(d, y, yref.data(), ylen);
+    if (c.add) cmp_add(d, sum, sref.data(), xlen);
+    char var[48];
+    snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_rmsnorm_variant_name(v));
+    // The compensated sum and the CPU's double sum each round, so a scale can be 1 ulp off in rare rows (check_rms_real counts them on real data). On these fixed, seeded inputs
+    // the compensated layouts were measured to give 0 differing floats, which is deterministic and pinned here (mutation NV1, a plain float sum, fails it); the plain float
+    // layout (the Vulkan sum order) is only held to 1e-5.
+    const bool exact = v < 0 || strstr(var, "compensated") != nullptr;
+    char what_nm[80];
+    snprintf(what_nm, sizeof what_nm, "%s%s", c.what, exact ? " [0 differing, measured]" : "");
+    int ok = y3a_rep(what_nm, var, ntok, d, 1e-5, exact ? d.bits : 0);
+    // sums of the residual are plain float adds: exact
+    if (c.add) {
+        cmpacc e;
+        cmp_add(e, sum, sref.data(), xlen);
+        if (e.bits) { fprintf(stderr, "  residual sum not bit-equal: %ld  FAIL\n", e.bits); ok = 0; }
+    }
+    // Fused quantization (rows of D only: contiguous y, no add/mul variants needed)
+    if (v < 0 && c.inner == 1 && c.y_outer == c.n && !c.inplace && c.n % 256 == 0 && !c.mul) {
+        for (int k = 0; k < 2; k++) {
+            const uint32_t wt = k == 0 ? T_Q8_0 : T_IQ3_S;
+            const int blk = k == 0 ? 32 : 256;
+            int8_t *q = (int8_t *)sy_alloc_shared(ylen + 64);
+            float *dd = shf(ylen / blk);
+            float *y2 = shf(ylen);
+            memset(q, 99, ylen);
+            nanfill(dd, ylen / blk);
+            nanfill(y2, ylen);
+            sk_rms p2 = p;
+            p2.y = y2;
+            sk_rmsnorm_quant(wt, &p2, q, dd);
+            sk_wait();
+            cmpacc f;
+            cmp_add(f, y2, y, ylen);
+            uint8_t *cq = (uint8_t *)aligned_alloc(64, ((quant_input_bytes(wt, c.n) * (size_t)rows) + 63) & ~(size_t)63);
+            const long bad = check_quant_n(wt, y2, rows, c.n, q, dd, cq) + (long)f.bits;
+            char nm[64];
+            snprintf(nm, sizeof nm, "%s +quant %s", c.what, k == 0 ? "q8_0" : "q8_k");
+            ok &= y3a_rep(nm, var, ntok, f, 0.0, bad);
+            if (y3a_time() && (ntok == 1 || ntok == 1314 || ntok == 2048)) {
+                char shape[80];
+                snprintf(shape, sizeof shape, "%s n=%d", nm, ntok);
+                y3a_timing("rmsnorm", shape, "fused", [&] { sk_rmsnorm_quant(wt, &p2, q, dd); }, ntok > 100 ? 20 : 200);
+                y3a_timing("rmsnorm", shape, "norm then sk_quant (two kernels)", [&] { sk_rmsnorm(&p2); if (k == 0) sk_quant_q8_0(y2, q, dd, (int)ylen); else sk_quant_q8_k(y2, q, dd, (int)ylen); }, ntok > 100 ? 20 : 200);
+            }
+            free(cq);
+            sy_free(q); sy_free(dd); sy_free(y2);
+        }
+    }
+    if (y3a_time() && (ntok == 1 || ntok == 1314 || ntok == 2048)) {
+        char shape[64];
+        snprintf(shape, sizeof shape, "%s n=%d", c.what, ntok);
+        y3a_timing("rmsnorm", shape, var, [&] { run(); }, ntok > 100 ? 20 : 200);
+    }
+    sy_free(x); sy_free(add); sy_free(sum); sy_free(mul); sy_free(y);
+    return ok;
+}
+
+static long ulp_dist(float a, float b) {
+    if (a == b) return 0;
+    if (std::isnan(a) || std::isnan(b)) return 1 << 30;
+    int32_t x, y;
+    memcpy(&x, &a, 4);
+    memcpy(&y, &b, 4);
+    if (x < 0) x = (int32_t)0x80000000 - x;
+    if (y < 0) y = (int32_t)0x80000000 - y;
+    return labs((long)x - (long)y);
+}
+// Real data (optional, SYCL_CHECK_LAYERS=<--dump-layers file of the 1,314-token prompt from a CPU run>, SYCL_CHECK_LAYERS_N rows a layer, default 1314): the output of layer il
+// (il = 0..38) through the device rmsnorm (default layout) with the attn_norm weights of layer il + 1, against the CPU's rms_norm_mul on every row. The compensated float sum and
+// the CPU's double sum each round, so the scale is within 1 ulp of the CPU's by construction; this counts the rows where it is not equal. A scale one ulp off changes many of the
+// 2,048 products, so "row has a differing output" = "row's scale differs", and the largest output difference in ulp bounds the scale difference.
+static int check_rms_real(model *m) {
+    const char *path = getenv("SYCL_CHECK_LAYERS");
+    if (!path || !y3a_case("rmsnorm")) return 1;
+    const int D = m->n_embd, n = getenv("SYCL_CHECK_LAYERS_N") ? atoi(getenv("SYCL_CHECK_LAYERS_N")) : 1314;
+    FILE *f = fopen(path, "rb");
+    if (!f) die("sycl check: cannot open %s", path);
+    float *x = shf((size_t)n * D), *y = shf((size_t)n * D);
+    std::vector<float> ref(D);
+    long rows = 0;
+    long rows_bad[2] = {0, 0}, max_ulp[2] = {0, 0};
+    for (int il = 0; il < 39; il++) {
+        if (fread(x, 4, (size_t)n * D, f) != (size_t)n * D) die("sycl check: %s is short at layer %d", path, il);
+        float *w = copy_dev(m->layers[il + 1].attn_norm, D);
+        for (int pass = 0; pass < 2; pass++) { // with the real weights, and without (y = x * scale)
+            nanfill(y, (size_t)n * D);
+            sk_rms p = {x, y, pass == 0 ? w : nullptr, nullptr, nullptr, nullptr, D, 1, D, 0, D, 0, n, m->rms_eps, 1.0f, 0};
+            sk_rmsnorm(&p);
+            sk_wait();
+            for (int r = 0; r < n; r++) {
+                cpu_rms_norm_mul(D, ref.data(), x + (size_t)r * D, pass == 0 ? m->layers[il + 1].attn_norm : nullptr, m->rms_eps);
+                long worst = 0;
+                for (int i = 0; i < D; i++) worst = std::max(worst, ulp_dist(y[(size_t)r * D + i], ref[i]));
+                rows_bad[pass] += worst != 0;
+                max_ulp[pass] = std::max(max_ulp[pass], worst);
+            }
+        }
+        rows += n;
+        sy_free(w);
+    }
+    fclose(f);
+    fprintf(stderr, "rmsnorm real data (%s): %ld rows (39 layers x %d), real attn_norm weights: rows with a differing output (scale differs) %ld, largest output difference %ld ulp; without weights: rows %ld, %ld ulp  %s\n",
+            path, rows, n, rows_bad[0], max_ulp[0], rows_bad[1], max_ulp[1], max_ulp[0] <= 2 && max_ulp[1] <= 1 ? "ok" : "FAIL");
+    sy_free(x); sy_free(y);
+    return max_ulp[0] <= 2 && max_ulp[1] <= 1;
+}
+
+static int check_rmsnorm_all(model *m, const std::vector<int> &ns) {
+    if (!y3a_case("rmsnorm")) return 1;
+    const int D = m->n_embd, H = m->n_head, HK = m->n_head_kv, HD = m->head_dim, S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
+    const layer *l0 = &m->layers[0], *l3 = &m->layers[3];
+    float *w_attn = copy_dev(l0->attn_norm, D), *w_post = copy_dev(l0->post_norm, D), *w_q = copy_dev(l3->q_norm, HD), *w_k = copy_dev(l3->k_norm, HD), *w_ssm = copy_dev(l0->ssm_norm, S);
+    const float eps = m->rms_eps;
+    int ok = 1;
+    const int nv = sk_rmsnorm_variants();
+    for (int v = -1; v < nv; v++)
+        for (int n : ns) {
+            ok &= check_rms({"rmsnorm attn D", D, 1, D, 0, D, 0, 1, w_attn, false, false, false, eps, 1.0f, (size_t)D, (size_t)D}, v, n);
+            ok &= check_rms({"rmsnorm post +residual", D, 1, D, 0, D, 0, 1, w_post, true, false, false, eps, 1.0f, (size_t)D, (size_t)D}, v, n);
+            ok &= check_rms({"rmsnorm q_norm strided", HD, H, H * 2 * HD, 2 * HD, H * HD, HD, H, w_q, false, false, false, eps, 1.0f, (size_t)H * 2 * HD, (size_t)H * HD}, v, n);
+            ok &= check_rms({"rmsnorm k_norm in place", HD, 1, HD, 0, HD, 0, HK, w_k, false, false, true, eps, 1.0f, (size_t)HK * HD, (size_t)HK * HD}, v, n);
+            ok &= check_rms({"rmsnorm L2 q,k in place", S, 2 * G, ch, S, ch, S, 2 * G, nullptr, false, false, true, eps / (float)S, 1.0f / sqrtf((float)S), (size_t)ch, (size_t)ch}, v, n);
+            ok &= check_rms({"rmsnorm gated ssm *z", S, 1, S, 0, S, 0, V, w_ssm, false, true, false, eps, 1.0f, (size_t)V * S, (size_t)V * S, false}, v, n);
+            ok &= check_rms({"rmsnorm gated ssm *silu(z)", S, 1, S, 0, S, 0, V, w_ssm, false, true, false, eps, 1.0f, (size_t)V * S, (size_t)V * S, true}, v, n);
+        }
+    sy_free(w_attn); sy_free(w_post); sy_free(w_q); sy_free(w_k); sy_free(w_ssm);
+    return ok;
+}
+
+// ---- ew ----
+static int check_ew_op(int op, int v, size_t nvals, int d, const float *dt, const float *aa, const char *what, int ntok) {
+    const bool inplace = op == 0 || op == 2 || op == 4;
+    float *x = shf(nvals), *y = shf(nvals), *b = shf(op == 0 ? 2 * nvals + 2 * (size_t)d : nvals), *c = shf(d > 0 ? d : 1);
+    fillr(x, nvals, 31u + (unsigned)op, 3.0f, true);
+    x[0] = 1.5f;
+    if (nvals > 8) { x[1] = 100.0f; x[2] = -100.0f; x[3] = 25.0f; x[4] = -30.0f; x[5] = 0.0f; x[6] = 88.0f; x[7] = -88.0f; }
+    fillr(b, op == 0 ? 2 * nvals + 2 * (size_t)d : nvals, 17u, 4.0f, false);
+    if (op == 0) { b[nvals + d] = 100.0f; b[d + 3] = -100.0f; }
+    if (op == 3) { memcpy(b, dt, (size_t)d * 4); memcpy(c, aa, (size_t)d * 4); } else fillr(c, d > 0 ? d : 1, 3u, 1.0f, false);
+    nanfill(y, nvals);
+    std::vector<float> xin(x, x + nvals), ref(nvals);
+    if (inplace) memcpy(y, x, nvals * 4);
+    float *xd = inplace ? y : x;
+    auto run = [&] { if (v < 0) sk_ew(op, xd, y, b, c, nvals, d); else sk_ew_variant(v, op, xd, y, b, c, nvals, d); };
+    run();
+    sk_wait();
+    switch (op) {
+        case 0: for (size_t i = 0; i < nvals; i++) ref[i] = xin[i] * (1.0f / (1.0f + expf(-b[i + (i / d + 1) * d]))); break;
+        case 1: { std::vector<float> t(nvals); vec_silu((int)nvals, t.data(), xin.data()); for (size_t i = 0; i < nvals; i++) ref[i] = t[i] * b[i]; break; }
+        case 2: vec_sigmoid((int)nvals, ref.data(), xin.data()); break;
+        case 3: for (size_t i = 0; i < nvals; i++) ref[i] = cpu_softplus(xin[i] + b[i % d]) * c[i % d]; break;
+        default: vec_silu((int)nvals, ref.data(), xin.data()); break;
+    }
+    cmpacc cm;
+    cmp_add(cm, y, ref.data(), nvals);
+    char var[48];
+    snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_ew_variant_name(v));
+    char nm[64];
+    snprintf(nm, sizeof nm, "ew op%d %s", op, what);
+    // the polynomial exp port is bit-exact with the CPU's vec_silu on its vector part (multiples of 8 values; its tail uses expf)
+    long bad = 0;
+    if (op == 1 || op == 4)
+        for (size_t i = 0; i < nvals / 8 * 8; i++) bad += memcmp(&y[i], &ref[i], 4) != 0;
+    // exp_acc is within 1 ulp of expf: measured 1.3e-7 at most; 5e-7 still rejects sycl::native::exp (up to 64 ulp)
+    int ok = y3a_rep(nm, var, ntok, cm, (op == 1 || op == 4) ? 1e-5 : EXP_ACC_TOL, bad, (op == 0 || op == 2) ? EXP_ACC_ELEM : INFINITY); // per element only for the sigmoids; softplus and the combine's sums amplify a 1-ulp exp error
+    if (y3a_time() && !inplace && (ntok == 1 || ntok == 1314 || ntok == 2048)) {
+        char shape[64];
+        snprintf(shape, sizeof shape, "ew op%d %s n=%d", op, what, ntok);
+        y3a_timing("ew", shape, var, [&] { run(); }, ntok > 100 ? 20 : 200);
+    }
+    sy_free(x); sy_free(y); sy_free(b); sy_free(c);
+    return ok;
+}
+
+static int check_ew_all(model *m, const std::vector<int> &ns) {
+    if (!y3a_case("ew")) return 1;
+    const int H = m->n_head, HD = m->head_dim, V = m->ssm_vheads, F = m->n_ff, FS = m->layers[0].up_shexp.n_out;
+    const layer *l0 = &m->layers[0];
+    float *dt = copy_dev(l0->ssm_dt, V), *aa = copy_dev(l0->ssm_a, V);
+    int ok = 1;
+    for (int v = -1; v < sk_ew_variants(); v++)
+        for (int n : ns) {
+            ok &= check_ew_op(0, v, (size_t)n * H * HD, HD, dt, aa, "attn gate", n);
+            ok &= check_ew_op(1, v, (size_t)n * 8 * F, 1, dt, aa, "routed hidden", n);
+            ok &= check_ew_op(1, v, (size_t)n * FS, 1, dt, aa, "shared hidden", n);
+            ok &= check_ew_op(2, v, (size_t)n * V, V, dt, aa, "beta", n);
+            ok &= check_ew_op(3, v, (size_t)n * V, V, dt, aa, "gamma", n);
+            ok &= check_ew_op(4, v, (size_t)n * m->ssm_inner, 1, dt, aa, "z silu", n);
+        }
+    // odd sizes: the vector layouts must not read or write past n
+    for (int v = -1; v < sk_ew_variants(); v++)
+        for (size_t nv : {(size_t)1, (size_t)3, (size_t)37, (size_t)1023})
+            for (int op : {1, 2, 4}) ok &= check_ew_op(op, v, nv, 1, dt, aa, "odd size", (int)nv);
+    sy_free(dt); sy_free(aa);
+    return ok;
+}
+
+// ew_ssm (ops 2, 3, 4 of one DeltaNet layer in one launch) and the ew + quantization fusions.
+static int check_ew_fused(model *m, const std::vector<int> &ns) {
+    if (!y3a_case("ew")) return 1;
+    const int H = m->n_head, HD = m->head_dim, V = m->ssm_vheads, F = m->n_ff, FS = m->layers[0].up_shexp.n_out;
+    const layer *l0 = &m->layers[0];
+    float *dt = copy_dev(l0->ssm_dt, V), *aa = copy_dev(l0->ssm_a, V);
+    int ok = 1;
+    for (int n : ns) {
+        const size_t nv = (size_t)n * V, nz = (size_t)n * m->ssm_inner;
+        float *beta = shf(nv), *alpha = shf(nv), *gamma = shf(nv), *z = shf(nz);
+        fillr(beta, nv, 1, 3.0f, false);
+        fillr(alpha, nv, 2, 3.0f, false);
+        fillr(z, nz, 3, 3.0f, true);
+        nanfill(gamma, nv);
+        std::vector<float> rb(nv), rg(nv), rz(nz);
+        vec_sigmoid((int)nv, rb.data(), beta);
+        for (size_t i = 0; i < nv; i++) rg[i] = cpu_softplus(alpha[i] + l0->ssm_dt[i % V]) * l0->ssm_a[i % V];
+        vec_silu((int)nz, rz.data(), z);
+        auto run = [&] { sk_ew_ssm(beta, alpha, gamma, dt, aa, z, nv, V, nz); };
+        std::vector<float> b0(beta, beta + nv), z0(z, z + nz);
+        run();
+        sk_wait();
+        cmpacc c1, c2, c3;
+        cmp_add(c1, beta, rb.data(), nv);
+        cmp_add(c2, gamma, rg.data(), nv);
+        cmp_add(c3, z, rz.data(), nz);
+        ok &= y3a_rep("ew_ssm beta", "fused", n, c1, EXP_ACC_TOL, 0, EXP_ACC_ELEM);
+        ok &= y3a_rep("ew_ssm gamma", "fused", n, c2, EXP_ACC_TOL, 0);
+        ok &= y3a_rep("ew_ssm z (exact)", "fused", n, c3, 1e-5, c3.bits);
+        if (y3a_time() && (n == 1 || n == 1314 || n == 2048)) {
+            memcpy(beta, b0.data(), nv * 4);
+            memcpy(z, z0.data(), nz * 4);
+            char shape[48];
+            snprintf(shape, sizeof shape, "ew_ssm n=%d", n);
+            y3a_timing("ew", shape, "fused", [&] { run(); }, n > 100 ? 20 : 200);
+        }
+        sy_free(beta); sy_free(alpha); sy_free(gamma); sy_free(z);
+    }
+    // op 0 / op 1 followed by quantization: q and d equal the CPU quantization of the unfused device result (bit for bit); op 1 also equals the
+    // CPU quantization of the CPU result, since the polynomial exp is bit-exact.
+    struct qc { int op; uint32_t wt; size_t per; int dd; const char *what; } qcs[3] = {{0, T_Q8_0, (size_t)H * HD, HD, "attn gate +q8_0"},
+                                                                               {1, T_IQ3_S, (size_t)8 * F, 1, "routed hidden +q8_k"},
+                                                                               {1, T_Q8_0, (size_t)FS, 1, "shared hidden +q8_0"}};
+    for (int n : ns)
+        for (auto &c : qcs) {
+            const size_t nv = (size_t)n * c.per, blk = c.wt == T_Q8_0 ? 32 : 256;
+            float *x = shf(nv), *b = shf(c.op == 0 ? 2 * nv + 2 * (size_t)c.dd : nv), *y = shf(nv), *cc = shf(1);
+            fillr(x, nv, 41, 3.0f, true);
+            fillr(b, c.op == 0 ? 2 * nv + 2 * (size_t)c.dd : nv, 43, 4.0f, true);
+            int8_t *q = (int8_t *)sy_alloc_shared(nv + 64);
+            float *d = shf(nv / blk);
+            memset(q, 99, nv);
+            nanfill(d, nv / blk);
+            sk_ew_quant(c.op, c.wt, x, b, q, d, nv, c.dd);
+            sk_ew(c.op, x, y, b, cc, nv, c.dd);
+            sk_wait();
+            uint8_t *cq = (uint8_t *)aligned_alloc(64, (quant_input_bytes(c.wt, (int)blk) * (nv / blk) + 63) & ~(size_t)63);
+            // quant rows of blk values: check_quant_n over nv / blk rows of blk values
+            long bad = check_quant_n(c.wt, y, (int)(nv / blk), (int)blk, q, d, cq);
+            long bad_cpu = 0;
+            if (c.op == 1) {
+                std::vector<float> t(nv), r(nv);
+                vec_silu((int)nv, t.data(), x);
+                for (size_t i = 0; i < nv; i++) r[i] = t[i] * b[i];
+                bad_cpu = check_quant_n(c.wt, r.data(), (int)(nv / blk), (int)blk, q, d, cq);
+            }
+            cmpacc z;
+            fprintf(stderr, "%-30s %-22s n=%-5d quantized values differing from the CPU quantization of the unfused device result %ld, of the CPU result %ld  %s\n", c.what, "fused", n, bad,
+                    bad_cpu, bad == 0 && bad_cpu == 0 ? "ok" : "FAIL");
+            ok &= bad == 0 && bad_cpu == 0;
+            if (y3a_time() && (n == 1 || n == 1314 || n == 2048)) {
+                char shape[64];
+                snprintf(shape, sizeof shape, "%s n=%d", c.what, n);
+                y3a_timing("ew", shape, "fused", [&] { sk_ew_quant(c.op, c.wt, x, b, q, d, nv, c.dd); }, n > 100 ? 20 : 200);
+                y3a_timing("ew", shape, "unfused ew only", [&] { sk_ew(c.op, x, y, b, cc, nv, c.dd); }, n > 100 ? 20 : 200);
+                y3a_timing("ew", shape, "unfused ew + sk_quant", [&] {
+                    sk_ew(c.op, x, y, b, cc, nv, c.dd);
+                    if (c.wt == T_Q8_0) sk_quant_q8_0(y, q, d, (int)nv); else sk_quant_q8_k(y, q, d, (int)nv);
+                }, n > 100 ? 20 : 200);
+            }
+            (void)z;
+            free(cq);
+            sy_free(x); sy_free(b); sy_free(y); sy_free(cc); sy_free(q); sy_free(d);
+        }
+    sy_free(dt); sy_free(aa);
+    return ok;
+}
+
+// ---- conv (+ L2 norm of q and k) ----
+static int check_conv(model *m, int v, int n, int l2) {
+    const int S = m->ssm_state, G = m->ssm_groups, ch = m->ssm_inner + 2 * G * S, K = m->ssm_kernel;
+    const layer *l0 = &m->layers[0];
+    float *w = copy_dev(l0->ssm_conv1d, (size_t)ch * K);
+    const size_t nq = (size_t)n * ch;
+    float *qkv = shf(nq), *out = shf(nq), *state = shf((size_t)ch * (K - 1));
+    fillr(qkv, nq, 101u + (unsigned)n, 2.0f, true);
+    fillr(state, (size_t)ch * (K - 1), 202, 1.0f, false);
+    nanfill(out, nq);
+    std::vector<float> st0(state, state + (size_t)ch * (K - 1));
+    const float eps_l2 = m->rms_eps / (float)S, l2s = 1.0f / sqrtf((float)S);
+    auto run = [&] {
+        if (v < 0) sk_conv(qkv, state, w, out, n, ch, K, l2 ? 2 * G : 0, S, eps_l2, l2s);
+        else sk_conv_variant(v, qkv, state, w, out, n, ch, K, l2 ? 2 * G : 0, S, eps_l2, l2s);
+    };
+    run();
+    sk_wait();
+    // reference: model.c attn_linear
+    const int cols = K - 1 + n;
+    std::vector<float> in((size_t)ch * cols), conv(nq), sref((size_t)ch * (K - 1));
+    for (int c = 0; c < ch; c++) {
+        float *row = in.data() + (size_t)c * cols;
+        memcpy(row, st0.data() + (size_t)c * (K - 1), (size_t)(K - 1) * 4);
+        for (int t = 0; t < n; t++) row[K - 1 + t] = qkv[(size_t)t * ch + c];
+        memcpy(sref.data() + (size_t)c * (K - 1), row + n, (size_t)(K - 1) * 4);
+        for (int t = 0; t < n; t++) {
+            float sum = 0;
+            for (int i = 0; i < K; i++) sum += row[t + i] * l0->ssm_conv1d[(size_t)c * K + i];
+            conv[(size_t)t * ch + c] = sum;
+        }
+    }
+    vec_silu((int)nq, conv.data(), conv.data());
+    if (l2)
+        for (int t = 0; t < n; t++)
+            for (int h = 0; h < 2 * G; h++) {
+                float *hd = conv.data() + (size_t)t * ch + (size_t)h * S;
+                cpu_rms_norm_mul(S, hd, hd, nullptr, eps_l2);
+                vec_scale(S, hd, l2s);
+            }
+    cmpacc d, s;
+    cmp_add(d, out, conv.data(), nq);
+    cmp_add(s, state, sref.data(), sref.size());
+    char var[48];
+    snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_conv_variant_name(v));
+    char nm[48];
+    snprintf(nm, sizeof nm, l2 ? "conv+silu+L2 (K=%d)" : "conv+silu (K=%d)", K);
+    int ok = y3a_rep(nm, var, n, d, 0.0, d.bits); // silu is the bit-exact polynomial and the products are summed in the CPU's order
+    ok &= y3a_rep("conv state (exact)", var, n, s, 0.0, s.bits);
+    if (y3a_time() && (n == 1 || n == 1314 || n == 2048)) {
+        char shape[64];
+        snprintf(shape, sizeof shape, "%s n=%d", nm, n);
+        y3a_timing("conv", shape, var, [&] { run(); }, n > 100 ? 20 : 200);
+    }
+    sy_free(w); sy_free(qkv); sy_free(out); sy_free(state);
+    return ok;
+}
+
+static int check_conv_all(model *m, const std::vector<int> &ns) {
+    if (!y3a_case("conv")) return 1;
+    int ok = 1;
+    for (int v = -1; v < sk_conv_variants(); v++)
+        for (int n : ns)
+            for (int l2 = 0; l2 < 2; l2++) ok &= check_conv(m, v, n, l2);
+    for (int n : {2, 3}) ok &= check_conv(m, -1, n, 1); // fewer tokens than K - 1 or equal: the state mixes into the window
+    return ok;
+}
+
+// ---- gdn ----
+static void gdn_ref(const model *m, const float *conv, const float *gamma, const float *beta, float *state, float *out, int n) {
+    const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, row = m->ssm_inner + 2 * G * S;
+    const float scale = 1.0f / sqrtf((float)S);
+    auto head = [&](int h) {
+        float *st = state + (size_t)h * S * S;
+        float delta[128];
+        for (int t = 0; t < n; t++) {
+            const float *base = conv + (size_t)t * row;
+            const float *q = base + (h % G) * S, *k = base + G * S + (h % G) * S, *vv = base + 2 * G * S + h * S;
+            float *o = out + ((size_t)t * V + h) * S;
+            vec_scale(S * S, st, expf(gamma[(size_t)t * V + h]));
+            const float b = beta[(size_t)t * V + h];
+            for (int j = 0; j < S; j++) delta[j] = (vv[j] - vec_dot(S, st + j * S, k)) * b;
+            for (int j = 0; j < S; j++) vec_mad(S, st + j * S, k, delta[j]);
+            for (int j = 0; j < S; j++) o[j] = vec_dot(S, st + j * S, q) * scale;
+        }
+    };
+    std::vector<std::thread> th;
+    for (int w = 0; w < 4; w++) th.emplace_back([&, w] { for (int h = w; h < V; h += 4) head(h); });
+    for (auto &t : th) t.join();
+}
+
+static int check_gdn_all(model *m, const std::vector<int> &ns_in) {
+    if (!y3a_case("gdn")) return 1;
+    const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
+    if (S != 128) die("sycl check: DeltaNet state of %d", S);
+    std::vector<int> ns = ns_in;
+    for (int n : {2, 3, 4}) ns.push_back(n);
+    const int nmax = 2048;
+    float *conv = shf((size_t)nmax * ch), *gamma = shf((size_t)nmax * V), *beta = shf((size_t)nmax * V);
+    unsigned seed = 12345;
+    const float inv = 1.0f / (float)RAND_MAX;
+    const layer *l0 = &m->layers[0];
+    for (int t = 0; t < nmax; t++) {
+        float *row = conv + (size_t)t * ch;
+        for (int i = 0; i < ch; i++) row[i] = ((float)rand_r(&seed) * inv - 0.5f) * 2.0f;
+        for (int part = 0; part < 2 * G; part++) {
+            float *p = row + part * S, sum = 0;
+            for (int i = 0; i < S; i++) sum += p[i] * p[i];
+            const float s = 1.0f / sqrtf(sum);
+            for (int i = 0; i < S; i++) p[i] *= s;
+        }
+        for (int h = 0; h < V; h++) { // the model's gamma: softplus(alpha + dt) * a, with the real dt and a
+            const float alpha = ((float)rand_r(&seed) * inv - 0.5f) * 4.0f;
+            gamma[(size_t)t * V + h] = cpu_softplus(alpha + l0->ssm_dt[h]) * l0->ssm_a[h];
+            beta[(size_t)t * V + h] = (float)rand_r(&seed) * inv;
+        }
+    }
+    float *state = shf((size_t)V * S * S), *out = shf((size_t)nmax * V * S);
+    std::vector<float> state0((size_t)V * S * S), rstate((size_t)V * S * S), rout((size_t)nmax * V * S);
+    for (auto &x : state0) x = ((float)rand_r(&seed) * inv - 0.5f) * 0.2f;
+    int ok = 1;
+    for (int n : ns) {
+        rstate = state0;
+        gdn_ref(m, conv, gamma, beta, rstate.data(), rout.data(), n);
+        for (int v = -1; v < sk_gdn_variants(); v++) {
+            // large batches: the default, the gdn.comp port and the slow gdn2.comp port only (all layouts run at n <= 97, and when timing)
+            if (n > 97 && !y3a_time() && v != -1 && v != 0 && v != 1 && v != 3) continue;
+            memcpy(state, state0.data(), state0.size() * 4);
+            nanfill(out, (size_t)n * V * S);
+            auto run = [&] { if (v < 0) sk_gdn(state, conv, gamma, beta, out, n, G, V, ch); else sk_gdn_variant(v, state, conv, gamma, beta, out, n, G, V, ch); };
+            run();
+            sk_wait();
+            cmpacc d, s;
+            cmp_add(d, out, rout.data(), (size_t)n * V * S);
+            cmp_add(s, state, rstate.data(), rstate.size());
+            char var[48];
+            snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_gdn_variant_name(v));
+            ok &= y3a_rep("gdn output", var, n, d, 1e-5, 0);
+            ok &= y3a_rep("gdn final state", var, n, s, 1e-5, 0);
+            if (y3a_time() && (n == 1 || n == 4 || n == 97 || n == 512 || n == 1314 || n == 2048)) {
+                char shape[48];
+                snprintf(shape, sizeof shape, "gdn n=%d", n);
+                y3a_timing("gdn", shape, var, [&] { run(); }, n > 100 ? 4 : 50);
+            }
+        }
+    }
+    if (y3a_time()) { // the 1314-token prompt: not a power of two, not a multiple of anything
+        const int n = 1314;
+        for (int v = -1; v < sk_gdn_variants(); v++) {
+            char var[48];
+            snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_gdn_variant_name(v));
+            char shape[48];
+            snprintf(shape, sizeof shape, "gdn n=%d", n);
+            y3a_timing("gdn", shape, var, [&] { if (v < 0) sk_gdn(state, conv, gamma, beta, out, n, G, V, ch); else sk_gdn_variant(v, state, conv, gamma, beta, out, n, G, V, ch); }, 4);
+        }
+    }
+    sy_free(conv); sy_free(gamma); sy_free(beta); sy_free(state); sy_free(out);
+    return ok;
+}
+
+// ---- rope ----
+static int check_rope(model *m, int v, int n, int pos0) {
+    const int H = m->n_head, HK = m->n_head_kv, D = m->head_dim, nr = m->n_rot, n_ctx = pos0 + n + 5;
+    const size_t nq = (size_t)n * H * D, nk = (size_t)n * HK * D;
+    float *q = shf(nq), *k = shf(nk), *vv = shf(nk), *rope = shf((size_t)n * nr);
+    fillr(q, nq, 1, 2.0f, false);
+    fillr(k, nk, 2, 2.0f, false);
+    fillr(vv, nk, 3, 2.0f, false);
+    for (int t = 0; t < n; t++) model_rope_table(m, pos0 + t, rope + (size_t)t * nr);
+    const size_t kvn = (size_t)HK * n_ctx * D;
+    uint16_t *kk = (uint16_t *)sy_alloc_shared(kvn * 2 + 64), *kv = (uint16_t *)sy_alloc_shared(kvn * 2 + 64);
+    memset(kk, 0xff, kvn * 2);
+    memset(kv, 0xff, kvn * 2);
+    std::vector<float> q0(q, q + nq), k0(k, k + nk);
+    auto run = [&] {
+        if (v < 0) sk_rope(q, k, vv, rope, kk, kv, n, H, HK, D, nr, n_ctx, pos0);
+        else sk_rope_variant(v, q, k, vv, rope, kk, kv, n, H, HK, D, nr, n_ctx, pos0);
+    };
+    run();
+    sk_wait();
+    // reference: rope_apply (separate multiplies; volatile stops contraction), then f32_to_f16 into the key / value layout
+    auto apply = [&](float *head, const float *tab) {
+        const int half = nr / 2;
+        for (int i = 0; i < half; i++) {
+            volatile float a = head[i] * tab[2 * i], b = head[i + half] * tab[2 * i + 1], c = head[i] * tab[2 * i + 1], d = head[i + half] * tab[2 * i];
+            head[i] = a - b;
+            head[i + half] = c + d;
+        }
+    };
+    std::vector<float> qr(q0), kr(k0);
+    std::vector<uint16_t> kkr(kvn, 0xffff), kvr(kvn, 0xffff);
+    const int slices = D / 32;
+    for (int t = 0; t < n; t++) {
+        const float *tab = rope + (size_t)t * nr;
+        for (int h = 0; h < H; h++) apply(qr.data() + ((size_t)t * H + h) * D, tab);
+        for (int h = 0; h < HK; h++) {
+            float *kh = kr.data() + ((size_t)t * HK + h) * D;
+            apply(kh, tab);
+            f32_to_f16(D, kkr.data() + ((size_t)h * n_ctx + pos0 + t) * D, kh);
+            for (int sl = 0; sl < slices; sl++) f32_to_f16(32, kvr.data() + (((size_t)h * slices + sl) * n_ctx + pos0 + t) * 32, vv + ((size_t)t * HK + h) * D + sl * 32);
+        }
+    }
+    cmpacc dq;
+    cmp_add(dq, q, qr.data(), nq);
+    long bad_kv = 0;
+    for (size_t i = 0; i < kvn; i++) bad_kv += kk[i] != kkr[i] || kv[i] != kvr[i];
+    char var[48];
+    snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_rope_variant_name(v));
+    int ok = y3a_rep("rope q (exact)", var, n, dq, 0.0, dq.bits);
+    fprintf(stderr, "%-30s %-22s n=%-5d pos0=%d F16 key / value cache words differing from the CPU's (all cells, untouched ones included) %ld  %s\n", "rope k, v -> kv cache", var, n, pos0, bad_kv,
+            bad_kv == 0 ? "ok" : "FAIL");
+    ok &= bad_kv == 0;
+    if (y3a_time() && (n == 1 || n == 1314 || n == 2048)) {
+        char shape[48];
+        snprintf(shape, sizeof shape, "rope n=%d", n);
+        y3a_timing("rope", shape, var, [&] { run(); }, n > 100 ? 20 : 200);
+    }
+    sy_free(q); sy_free(k); sy_free(vv); sy_free(rope); sy_free(kk); sy_free(kv);
+    return ok;
+}
+
+static int check_rope_all(model *m, const std::vector<int> &ns) {
+    if (!y3a_case("rope")) return 1;
+    int ok = 1;
+    for (int v = -1; v < sk_rope_variants(); v++)
+        for (int n : ns) ok &= check_rope(m, v, n, n == 1 ? 12345 : 37);
+    return ok;
+}
+
+// ---- route ----
+static int check_route(model *m, int v, int n) {
+    const int E = m->n_expert;
+    float *lg = shf((size_t)n * E);
+    uint32_t *ids = (uint32_t *)sy_alloc_shared((size_t)n * 8 * 4 + 64);
+    float *w = shf((size_t)n * 8);
+    unsigned seed = 999u + (unsigned)n;
+    for (size_t i = 0; i < (size_t)n * E; i++) lg[i] = (((float)rand_r(&seed) / (float)RAND_MAX) + ((float)rand_r(&seed) / (float)RAND_MAX) - 1.0f) * 6.0f;
+    // ties: all equal; pairs; 6 levels; ties across the 8th place; a clear maximum at the last id
+    for (int t = 0; t < n && t < 64; t++) {
+        float *r = lg + (size_t)t * E;
+        switch (t % 8) {
+            case 0: for (int e = 0; e < E; e++) r[e] = 1.5f; break;
+            case 1: for (int e = 0; e < E; e++) r[e] = (float)(e / 2) * 0.01f; break;
+            case 2: for (int e = 0; e < E; e++) r[e] = (float)(rand_r(&seed) % 6) * 0.5f; break;
+            case 3: for (int e = 0; e < E; e++) r[e] = e < 7 ? 3.0f : (e % 3 == 0 ? 2.0f : -1.0f); break; // 7 clear, then ties for place 8
+            case 4: for (int e = 0; e < E; e++) r[e] = e == E - 1 ? 9.0f : (float)(rand_r(&seed) % 3); break;
+            case 5: for (int e = 0; e < E; e++) r[e] = e % 2 ? 4.0f : 4.0f; break;
+            case 6: for (int e = 0; e < E; e++) r[e] = -80.0f - (float)(e % 5); break; // tiny probabilities after the max
+            default: break;
+        }
+    }
+    memset(ids, 0xff, (size_t)n * 8 * 4);
+    nanfill(w, (size_t)n * 8);
+    auto run = [&] { if (v < 0) sk_route(lg, ids, w, n, E); else sk_route_variant(v, lg, ids, w, n, E); };
+    run();
+    sk_wait();
+    std::vector<float> probs(E), wref((size_t)n * 8);
+    long bad_ids = 0;
+    for (int t = 0; t < n; t++) {
+        vec_softmax(E, probs.data(), lg + (size_t)t * E);
+        int top[8];
+        int found = 0;
+        for (int e = 0; e < E; e++) {
+            if (found == 8 && !(probs[e] > probs[top[7]])) continue;
+            int j = found < 8 ? found++ : 7;
+            for (; j > 0 && probs[e] > probs[top[j - 1]]; j--) top[j] = top[j - 1];
+            top[j] = e;
+        }
+        float sum = 0;
+        for (int i = 0; i < 8; i++) sum += probs[top[i]];
+        if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;
+        for (int i = 0; i < 8; i++) {
+            wref[(size_t)t * 8 + i] = probs[top[i]] / sum;
+            bad_ids += ids[(size_t)t * 8 + i] != (uint32_t)top[i];
+        }
+    }
+    cmpacc d;
+    cmp_add(d, w, wref.data(), (size_t)n * 8);
+    char var[48];
+    snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_route_variant_name(v));
+    int ok = y3a_rep("route weights (+ids exact)", var, n, d, EXP_ACC_TOL, bad_ids);
+    if (y3a_time() && (n == 1 || n == 1314 || n == 2048)) {
+        char shape[48];
+        snprintf(shape, sizeof shape, "route n=%d", n);
+        y3a_timing("route", shape, var, [&] { run(); }, n > 100 ? 20 : 200);
+    }
+    sy_free(lg); sy_free(ids); sy_free(w);
+    return ok;
+}
+
+static int check_route_all(model *m, const std::vector<int> &ns) {
+    if (!y3a_case("route")) return 1;
+    int ok = 1;
+    for (int v = -1; v < sk_route_variants(); v++)
+        for (int n : ns) ok &= check_route(m, v, n);
+    return ok;
+}
+
+// ---- combine ----
+static int check_combine(model *m, int v, int n) {
+    const int D = m->n_embd;
+    float *down = shf((size_t)n * 8 * D), *w = shf((size_t)n * 8), *sd = shf((size_t)n * D), *sg = shf(n), *sa = shf((size_t)n * D), *out = shf((size_t)n * D);
+    fillr(down, (size_t)n * 8 * D, 1, 2.0f, true);
+    fillr(w, (size_t)n * 8, 2, 0.2f, false);
+    fillr(sd, (size_t)n * D, 3, 2.0f, false);
+    fillr(sg, n, 4, 6.0f, false);
+    fillr(sa, (size_t)n * D, 5, 3.0f, false);
+    nanfill(out, (size_t)n * D);
+    auto run = [&] { if (v < 0) sk_combine(down, w, sd, sg, sa, out, n, D); else sk_combine_variant(v, down, w, sd, sg, sa, out, n, D); };
+    run();
+    sk_wait();
+    std::vector<float> ref((size_t)n * D);
+    for (int t = 0; t < n; t++) {
+        const float sig = 1.0f / (1.0f + expf(-sg[t]));
+        for (int i = 0; i < D; i++) {
+            float o = 0;
+            for (int s = 0; s < 8; s++) o = fmaf(w[t * 8 + s], down[((size_t)t * 8 + s) * D + i], o);
+            o = fmaf(sig, sd[(size_t)t * D + i], o);
+            ref[(size_t)t * D + i] = o + sa[(size_t)t * D + i];
+        }
+    }
+    cmpacc d;
+    cmp_add(d, out, ref.data(), (size_t)n * D);
+    char var[48];
+    snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_combine_variant_name(v));
+    int ok = y3a_rep("combine", var, n, d, EXP_ACC_TOL, 0);
+    if (y3a_time() && (n == 1 || n == 1314 || n == 2048)) {
+        char shape[48];
+        snprintf(shape, sizeof shape, "combine n=%d", n);
+        y3a_timing("combine", shape, var, [&] { run(); }, n > 100 ? 20 : 200);
+    }
+    sy_free(down); sy_free(w); sy_free(sd); sy_free(sg); sy_free(sa); sy_free(out);
+    return ok;
+}
+
+static int check_combine_all(model *m, const std::vector<int> &ns) {
+    if (!y3a_case("combine")) return 1;
+    int ok = 1;
+    for (int v = -1; v < sk_combine_variants(); v++)
+        for (int n : ns) ok &= check_combine(m, v, n);
+    return ok;
+}
+
+// ---- Y3a round 2: which exp each kernel uses ----------------------------------------------------------------------------------
+// exp_acc and exp_poly are both within 1-2 ulp of exp, so a tolerance cannot tell them apart. These cases are bit-exact against a CPU reference built with the
+// same port, on inputs where the two ports give different results (the count is logged and must be > 0), so swapping the port at any call site fails one.
+static float exp_acc_host(float x) { // the shader's exp_acc (src/shaders/common.glsl), as the SYCL port
+    if (x > 88.72283935546875f) return INFINITY;
+    if (x < -103.97207641601562f) return 0.0f;
+    const float n = rintf(x * 1.4426950408889634f);
+    float r = fmaf(n, -0.693145751953125f, x);
+    r = fmaf(n, -1.4286067653302226e-06f, r);
+    float p = 1.9841270e-4f;
+    p = fmaf(p, r, 1.3888889e-3f);
+    p = fmaf(p, r, 8.3333333e-3f);
+    p = fmaf(p, r, 4.1666667e-2f);
+    p = fmaf(p, r, 1.6666667e-1f);
+    p = fmaf(p, r, 0.5f);
+    p = fmaf(p, r, 1.0f);
+    p = fmaf(p, r, 1.0f);
+    const int ni = (int)n;
+    return ldexpf(ldexpf(p, ni / 2), ni - ni / 2);
+}
+static float f_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static uint32_t u_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static float exp_poly_host(float x) { // a scalar copy of v_exp (src/quant.c), checked against vec_silu below
+    const float z = fmaf(x, f_bits(0x3fb8aa3bu), f_bits(0x4b400000u));
+    const float n = z - f_bits(0x4b400000u);
+    const float b = fmaf(-n, f_bits(0x35bfbe8eu), fmaf(-n, f_bits(0x3f317200u), x));
+    const uint32_t e = u_bits(z) << 23;
+    const float k = f_bits(e + 0x3f800000u);
+    const float u = b * b;
+    const float j = fmaf(fmaf(fmaf(f_bits(0x3c072010u), b, f_bits(0x3d2b9f17u)), u, fmaf(f_bits(0x3e2aaf33u), b, f_bits(0x3efffedbu))), u, f_bits(0x3f7ffff6u) * b);
+    if (!(fabsf(n) > 126.0f)) return fmaf(j, k, k);
+    const uint32_t g = n <= 0.0f ? 0x82000000u : 0u;
+    const float s1 = f_bits(g + 0x7f000000u), s2 = f_bits(e - g);
+    if (fabsf(n) > 192.0f) return s1 * s1;
+    return fmaf(s2, j, s2) * s1;
+}
+static int pin_rep(const char *what, const char *var, int n, long bad, long differ) {
+    const int ok = bad == 0 && differ > 0;
+    fprintf(stderr, "%-34s %-30s n=%-5d device vs same-port CPU reference not bit-equal %ld; values where the two ports differ %ld  %s\n", what, var, n, bad, differ, ok ? "ok" : "FAIL");
+    return ok;
+}
+
+static int check_exp_sweep() {
+    if (!y3a_case("exp")) return 1;
+    const size_t n = (size_t)4 << 20;
+    float *x = shf(n), *yp = shf(n), *ya = shf(n), *yl = shf(n);
+    unsigned seed = 2026;
+    size_t k = 0;
+    for (; k < n - 64; k++) x[k] = -104.0f + 193.0f * ((float)rand_r(&seed) / (float)RAND_MAX);
+    const float edges[] = {0.0f, -0.0f, 1e-30f, -1e-30f, 1e-8f, -1e-8f, 87.3f, -87.3f, 88.72283935546875f, -103.97207641601562f, 126 * 0.6931472f, -126 * 0.6931472f, 133.0f, -133.0f,
+                           -150.0f, -200.0f, 100.0f, 1.0f, -1.0f, 0.5f, -0.5f, 20.0f, -20.0f};
+    for (float e : edges) {
+        x[k++] = e;
+        x[k++] = nextafterf(e, 1e30f);
+        x[k++] = nextafterf(e, -1e30f);
+    }
+    while (k < n) x[k++] = 0.0f;
+    sk_exp_ports(0, x, yp, n);
+    sk_exp_ports(1, x, ya, n);
+    sk_wait();
+    long bad_poly = 0, bad_acc = 0, bad_silu = 0, far = 0, differ = 0, acc_vs_exp_max = 0;
+    std::vector<float> silu(n), sref(n);
+    for (size_t i = 0; i < n; i++) {
+        const float hp = exp_poly_host(x[i]), ha = exp_acc_host(x[i]);
+        bad_poly += u_bits(hp) != u_bits(yp[i]);
+        bad_acc += u_bits(ha) != u_bits(ya[i]);
+        differ += u_bits(hp) != u_bits(ha);
+        const long u = ulp_dist(ha, expf(x[i]));
+        if (u > acc_vs_exp_max) acc_vs_exp_max = u;
+        far += u > 1;
+        sref[i] = x[i] / (1.0f + hp);
+    }
+    vec_silu((int)n, silu.data(), x);
+    // the CPU's v_exp: vec_silu(x) = x / (1 + v_exp(-x)), so the scalar copy is checked at -x
+    std::vector<float> xn(n), sn(n);
+    for (size_t i = 0; i < n; i++) xn[i] = -x[i];
+    for (size_t i = 0; i < n; i++) sn[i] = x[i] / (1.0f + exp_poly_host(xn[i]));
+    for (size_t i = 0; i < n; i++) bad_silu += u_bits(sn[i]) != u_bits(silu[i]);
+    fprintf(stderr, "exp sweep: %zu inputs in [-104, 89] plus edges; device exp_poly vs host v_exp copy not bit-equal %ld; host v_exp copy vs vec_silu not bit-equal %ld; device exp_acc vs host copy "
+                    "not bit-equal %ld; host exp_acc vs glibc expf: max %ld ulp, %ld inputs more than 1 ulp off; inputs where exp_poly and exp_acc differ: %ld (%.1f%%)  %s\n",
+            n, bad_poly, bad_silu, bad_acc, acc_vs_exp_max, far, differ, 100.0 * (double)differ / (double)n, bad_poly + bad_silu + bad_acc + far == 0 && differ > 0 ? "ok" : "FAIL");
+    int ok = bad_poly + bad_silu + bad_acc + far == 0 && differ > 0;
+    // sycl::log against glibc logf on 1 + exp_acc(a), a in [-30, 20] (softplus): measured, not required equal
+    float *a = shf(1 << 20), *l = shf(1 << 20);
+    for (int i = 0; i < (1 << 20); i++) a[i] = 1.0f + exp_acc_host(-30.0f + 50.0f * ((float)rand_r(&seed) / (float)RAND_MAX));
+    sk_exp_ports(2, a, l, 1 << 20);
+    sk_wait();
+    long log_diff = 0, log_max = 0;
+    for (int i = 0; i < (1 << 20); i++) {
+        const long u = ulp_dist(l[i], logf(a[i]));
+        log_diff += u != 0;
+        if (u > log_max) log_max = u;
+    }
+    fprintf(stderr, "log probe: device sycl::log vs glibc logf on 1 + exp_acc(a), 2^20 inputs: %ld not bit-equal, max %ld ulp\n", log_diff, log_max);
+    sy_free(x); sy_free(yp); sy_free(ya); sy_free(yl); sy_free(a); sy_free(l);
+    return ok;
+}
+
+// ew ops 0, 2 (sigmoid_acc), op 3 (softplus_dev), ew_ssm beta and gamma, combine's sigmoid
+static int check_exp_sites_ew(model *m) {
+    if (!y3a_case("exp")) return 1;
+    int ok = 1;
+    const size_t n = (size_t)1 << 20;
+    const int d = 256;
+    for (int v = -1; v < sk_ew_variants(); v++) {
+        char var[48];
+        snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_ew_variant_name(v));
+        float *x = shf(n), *y = shf(n), *b = shf(2 * n + 2 * d), *c = shf(d);
+        fillr(x, n, 11, 12.0f, false);
+        fillr(b, 2 * n + 2 * d, 13, 12.0f, false);
+        for (int i = 0; i < d; i++) c[i] = 1.0f;
+        // op 2: sigmoid
+        {
+            std::vector<float> xs(x, x + n);
+            memcpy(y, x, n * 4);
+            if (v < 0) sk_ew(2, y, y, b, c, n, d); else sk_ew_variant(v, 2, y, y, b, c, n, d);
+            sk_wait();
+            long bad = 0, differ = 0;
+            for (size_t i = 0; i < n; i++) {
+                const float ra = 1.0f / (1.0f + exp_acc_host(-xs[i])), rp = 1.0f / (1.0f + exp_poly_host(-xs[i]));
+                bad += u_bits(ra) != u_bits(y[i]);
+                differ += u_bits(ra) != u_bits(rp);
+            }
+            ok &= pin_rep("ew op2 sigmoid (exp_acc)", var, (int)(n / 1024), bad, differ);
+        }
+        // op 0: x * sigmoid(gate)
+        {
+            memcpy(y, x, n * 4);
+            if (v < 0) sk_ew(0, y, y, b, c, n, d); else sk_ew_variant(v, 0, y, y, b, c, n, d);
+            sk_wait();
+            long bad = 0, differ = 0;
+            for (size_t i = 0; i < n; i++) {
+                const float g = b[i + (i / d + 1) * d];
+                const float ra = x[i] * (1.0f / (1.0f + exp_acc_host(-g))), rp = x[i] * (1.0f / (1.0f + exp_poly_host(-g)));
+                bad += u_bits(ra) != u_bits(y[i]);
+                differ += u_bits(ra) != u_bits(rp);
+            }
+            ok &= pin_rep("ew op0 gate sigmoid (exp_acc)", var, (int)(n / 1024), bad, differ);
+        }
+        // op 3: softplus(x + 0) * 1 : logf(1 + exp_acc(a)) when a <= 20
+        {
+            for (int i = 0; i < d; i++) b[i] = 0.0f;
+            for (size_t i = 0; i < n; i++) x[i] = x[i] * 1.8f; // [-21.6, 21.6]: both branches
+            if (v < 0) sk_ew(3, x, y, b, c, n, d); else sk_ew_variant(v, 3, x, y, b, c, n, d);
+            sk_wait();
+            long bad = 0, differ = 0;
+            for (size_t i = 0; i < n; i++) {
+                const float a = x[i];
+                const float ra = a > 20.0f ? a : logf(1.0f + exp_acc_host(a)), rp = a > 20.0f ? a : logf(1.0f + exp_poly_host(a));
+                // sycl::log is not bit-equal to logf (1 ulp on 1.7% of inputs, log probe above), so softplus is pinned on the inputs where the 1-ulp exp difference is amplified
+                // by the rounding of 1 + e into 8 or more ulp of the result: there the device must be within 1 ulp of the exp_acc result, and so 7 or more ulp from the exp_poly one
+                if (ulp_dist(ra, rp) >= 8) {
+                    differ++;
+                    bad += ulp_dist(ra, y[i]) > 1;
+                }
+            }
+            ok &= pin_rep("ew op3 softplus (exp_acc, <=1 ulp)", var, (int)(n / 1024), bad, differ);
+        }
+        sy_free(x); sy_free(y); sy_free(b); sy_free(c);
+    }
+    // ew_ssm: beta (sigmoid) and gamma (softplus * a) in one launch
+    {
+        const int V = m->ssm_vheads;
+        const size_t nv = (size_t)V * 4096;
+        float *beta = shf(nv), *alpha = shf(nv), *gamma = shf(nv), *dt = shf(V), *aa = shf(V), *z = shf(8);
+        fillr(beta, nv, 21, 12.0f, false);
+        fillr(alpha, nv, 22, 22.0f, false);
+        for (int i = 0; i < V; i++) { dt[i] = 0.0f; aa[i] = 1.0f; }
+        std::vector<float> b0(beta, beta + nv);
+        sk_ew_ssm(beta, alpha, gamma, dt, aa, z, nv, V, 0);
+        sk_wait();
+        long bad_b = 0, diff_b = 0, bad_g = 0, diff_g = 0;
+        for (size_t i = 0; i < nv; i++) {
+            const float ra = 1.0f / (1.0f + exp_acc_host(-b0[i])), rp = 1.0f / (1.0f + exp_poly_host(-b0[i]));
+            bad_b += u_bits(ra) != u_bits(beta[i]);
+            diff_b += u_bits(ra) != u_bits(rp);
+            const float a = alpha[i] + 0.0f;
+            const float ga = a > 20.0f ? a : logf(1.0f + exp_acc_host(a)), gp = a > 20.0f ? a : logf(1.0f + exp_poly_host(a));
+            if (ulp_dist(ga, gp) >= 8) { // as ew op3: pinned where the exp difference is amplified
+                diff_g++;
+                bad_g += ulp_dist(ga, gamma[i]) > 1;
+            }
+        }
+        ok &= pin_rep("ew_ssm beta sigmoid (exp_acc)", "fused", (int)(nv / 1024), bad_b, diff_b);
+        ok &= pin_rep("ew_ssm gamma softplus (exp_acc, <=1ulp)", "fused", (int)(nv / 1024), bad_g, diff_g);
+        sy_free(beta); sy_free(alpha); sy_free(gamma); sy_free(dt); sy_free(aa); sy_free(z);
+    }
+    // combine: routed weights 0, shared_down 1, sa 0: the output is sigmoid(shared_gate)
+    for (int v = -1; v < sk_combine_variants(); v++) {
+        const int D = m->n_embd, nt = 2048;
+        float *down = shf((size_t)nt * 8 * D), *w = shf((size_t)nt * 8), *sd = shf((size_t)nt * D), *sg = shf(nt), *sa = shf((size_t)nt * D), *out = shf((size_t)nt * D);
+        fillr(down, (size_t)nt * 8 * D, 1, 2.0f, false);
+        for (size_t i = 0; i < (size_t)nt * 8; i++) w[i] = 0.0f;
+        for (size_t i = 0; i < (size_t)nt * D; i++) { sd[i] = 1.0f; sa[i] = 0.0f; }
+        fillr(sg, nt, 5, 12.0f, false);
+        nanfill(out, (size_t)nt * D);
+        if (v < 0) sk_combine(down, w, sd, sg, sa, out, nt, D); else sk_combine_variant(v, down, w, sd, sg, sa, out, nt, D);
+        sk_wait();
+        long bad = 0, differ = 0;
+        for (int t = 0; t < nt; t++) {
+            const float ra = 1.0f / (1.0f + exp_acc_host(-sg[t])), rp = 1.0f / (1.0f + exp_poly_host(-sg[t]));
+            differ += u_bits(ra) != u_bits(rp);
+            for (int i = 0; i < D; i++) bad += u_bits(ra) != u_bits(out[(size_t)t * D + i]);
+        }
+        char var[48];
+        snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_combine_variant_name(v));
+        ok &= pin_rep("combine sigmoid (exp_acc)", var, nt, bad, differ);
+        sy_free(down); sy_free(w); sy_free(sd); sy_free(sg); sy_free(sa); sy_free(out);
+    }
+    return ok;
+}
+
+// route: both layouts; per token one expert at the max, one at max - d in the same 8-aligned group (so the CPU's double sum adds one float), the rest at max - 200.
+static int check_exp_route(model *m) {
+    if (!y3a_case("exp")) return 1;
+    const int E = m->n_expert, n = 4096;
+    int ok = 1;
+    float *lg = shf((size_t)n * E);
+    uint32_t *ids = (uint32_t *)sy_alloc_shared((size_t)n * 8 * 4 + 64);
+    float *w = shf((size_t)n * 8);
+    unsigned seed = 4242;
+    for (int t = 0; t < n; t++) {
+        const float mx = (((float)rand_r(&seed) / (float)RAND_MAX) - 0.5f) * 10.0f, dd = 0.05f + 12.0f * ((float)rand_r(&seed) / (float)RAND_MAX);
+        float *r = lg + (size_t)t * E;
+        for (int e = 0; e < E; e++) r[e] = mx - 200.0f;
+        const int grp = (int)(rand_r(&seed) % (unsigned)(E / 8)), i1 = (int)(rand_r(&seed) % 8), i2 = (i1 + 1 + (int)(rand_r(&seed) % 7)) % 8;
+        r[grp * 8 + i1] = mx;
+        r[grp * 8 + i2] = mx - dd;
+    }
+    // references: vec_softmax (the CPU), and the same softmax with each port in float
+    auto top8 = [&](const float *probs, float *wt, int *tid) {
+        int top[8], found = 0;
+        for (int e = 0; e < E; e++) {
+            if (found == 8 && !(probs[e] > probs[top[7]])) continue;
+            int j = found < 8 ? found++ : 7;
+            for (; j > 0 && probs[e] > probs[top[j - 1]]; j--) top[j] = top[j - 1];
+            top[j] = e;
+        }
+        float sum = 0;
+        for (int i = 0; i < 8; i++) sum += probs[top[i]];
+        if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;
+        for (int i = 0; i < 8; i++) { wt[i] = probs[top[i]] / sum; tid[i] = top[i]; }
+    };
+    std::vector<float> cpu((size_t)n * 8), pol((size_t)n * 8), acc((size_t)n * 8), probs(E);
+    std::vector<int> cid((size_t)n * 8);
+    long midpoints = 0, differ = 0;
+    for (int t = 0; t < n; t++) {
+        const float *r = lg + (size_t)t * E;
+        vec_softmax(E, probs.data(), r);
+        top8(probs.data(), &cpu[(size_t)t * 8], &cid[(size_t)t * 8]);
+        for (int pass = 0; pass < 2; pass++) {
+            float mx = -INFINITY, s = 0;
+            for (int e = 0; e < E; e++) mx = fmaxf(mx, r[e]);
+            for (int e = 0; e < E; e++) { probs[e] = pass ? exp_acc_host(r[e] - mx) : exp_poly_host(r[e] - mx); s += probs[e]; }
+            const float inv = 1.0f / s;
+            for (int e = 0; e < E; e++) probs[e] *= inv;
+            int tid[8];
+            top8(probs.data(), pass ? &acc[(size_t)t * 8] : &pol[(size_t)t * 8], tid);
+        }
+        for (int i = 0; i < 8; i++) {
+            midpoints += u_bits(pol[(size_t)t * 8 + i]) != u_bits(cpu[(size_t)t * 8 + i]);
+            differ += u_bits(acc[(size_t)t * 8 + i]) != u_bits(cpu[(size_t)t * 8 + i]);
+        }
+    }
+    fprintf(stderr, "route pin inputs: %d tokens; the CPU's double-sum vec_softmax weights vs the float-sum exp_poly emulation: %ld of %d not bit-equal (double-rounding midpoints; must be 0); exp_acc emulation vs CPU: %ld not bit-equal\n",
+            n, midpoints, n * 8, differ);
+    ok &= midpoints == 0;
+    for (int v = 0; v < sk_route_variants(); v++) {
+        memset(ids, 0xff, (size_t)n * 8 * 4);
+        nanfill(w, (size_t)n * 8);
+        sk_route_variant(v, lg, ids, w, n, E);
+        sk_wait();
+        long bad = 0;
+        for (size_t i = 0; i < (size_t)n * 8; i++) bad += u_bits(w[i]) != u_bits(cpu[i]) || ids[i] != (uint32_t)cid[i];
+        char nm[64];
+        snprintf(nm, sizeof nm, "route softmax (%s)", v == 0 ? "route.comp layout, exp_poly" : "sub-group layout, exp_poly");
+        ok &= pin_rep(nm, sk_route_variant_name(v), n, bad, differ);
+    }
+    sy_free(lg); sy_free(ids); sy_free(w);
+    return ok;
+}
+
+// gdn decay of every layout: beta 0 leaves the state at state * exp_acc(gamma) per token
+static int check_exp_gdn(model *m) {
+    if (!y3a_case("exp")) return 1;
+    const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S, n = 8;
+    int ok = 1;
+    float *conv = shf((size_t)n * ch), *gamma = shf((size_t)n * V), *beta = shf((size_t)n * V), *out = shf((size_t)n * V * S), *state = shf((size_t)V * S * S);
+    fillr(conv, (size_t)n * ch, 31, 1.0f, false);
+    fillr(gamma, (size_t)n * V, 32, 1.5f, false);
+    for (size_t i = 0; i < (size_t)n * V; i++) beta[i] = 0.0f;
+    std::vector<float> st0((size_t)V * S * S), ra((size_t)V * S * S), rp((size_t)V * S * S);
+    unsigned seed = 77;
+    for (auto &x : st0) { do x = (((float)rand_r(&seed) / (float)RAND_MAX) - 0.5f) * 2.0f; while (x == 0.0f); }
+    ra = st0;
+    rp = st0;
+    for (int t = 0; t < n; t++)
+        for (int h = 0; h < V; h++) {
+            const float da = exp_acc_host(gamma[(size_t)t * V + h]), dp = exp_poly_host(gamma[(size_t)t * V + h]);
+            for (int i = 0; i < S * S; i++) {
+                ra[(size_t)h * S * S + i] *= da;
+                rp[(size_t)h * S * S + i] *= dp;
+            }
+        }
+    long differ = 0;
+    for (size_t i = 0; i < ra.size(); i++) differ += u_bits(ra[i]) != u_bits(rp[i]);
+    for (int v = -1; v < sk_gdn_variants(); v++) {
+        memcpy(state, st0.data(), st0.size() * 4);
+        if (v < 0) sk_gdn(state, conv, gamma, beta, out, n, G, V, ch); else sk_gdn_variant(v, state, conv, gamma, beta, out, n, G, V, ch);
+        sk_wait();
+        long bad = 0;
+        for (size_t i = 0; i < ra.size(); i++) bad += u_bits(ra[i]) != u_bits(state[i]);
+        char var[64];
+        snprintf(var, sizeof var, "%s", v < 0 ? "default" : sk_gdn_variant_name(v));
+        ok &= pin_rep("gdn decay (exp_acc), state", var, n, bad, differ);
+    }
+    sy_free(conv); sy_free(gamma); sy_free(beta); sy_free(out); sy_free(state);
+    return ok;
+}
+
+static int check_y3a(model *m) {
+    std::vector<int> ns = {1, 13, 97, 512, 2048};
+    if (y3a_time()) ns.push_back(1314);
+    const int nmax = getenv("SYCL_CHECK_NMAX") ? atoi(getenv("SYCL_CHECK_NMAX")) : MAX_N;
+    std::vector<int> use;
+    for (int n : ns) if (n <= nmax) use.push_back(n);
+    int ok = 1;
+    ok &= check_exp_sweep();
+    ok &= check_exp_sites_ew(m);
+    ok &= check_exp_route(m);
+    ok &= check_exp_gdn(m);
+    ok &= check_rmsnorm_all(m, use);
+    ok &= check_rms_real(m);
+    ok &= check_ew_all(m, use);
+    ok &= check_ew_fused(m, use);
+    ok &= check_conv_all(m, use);
+    ok &= check_gdn_all(m, use);
+    ok &= check_rope_all(m, use);
+    ok &= check_route_all(m, use);
+    ok &= check_combine_all(m, use);
+    return ok;
+}
+
+// ---- Y3b: attention (kernels_attn.cpp) against the CPU's scan (src/model.c scan_cells / softmax_cells / mix_dims, copied with the quant.c kernels) ----
+// Real-shaped random data (fixed seed): K, V in the engine's F16 KV layout, q floats; score std about 2 with spikes (the running max moves), so the
+// online softmax rescales. Contexts (pos0 + n) 64, 1314, 8192, 32768, 131072 for n = 1, 13, 97, 512, 2048 (n <= context), plus prefix-0 batches. A few
+// tokens per case are checked against the CPU (all outputs are checked finite: the output starts NaN-filled), cells past the last valid one hold NaN.
+// The error is max over (token, head) of max |dev - ref| / max |ref| of that head; the Vulkan path's math (float, 256-cell chunks, vec4 lanes)
+// is reimplemented on the host and measured on the same inputs.
+static const double ATTN_TOL = 4e-6;     // bound for the SYCL kernel (measured values in results.md SYCL Y3b)
+static const double ATTN_VK_SLACK = 2.0; // and at most this factor over the Vulkan emulation's error on the same case
+
+static void cpu_attn_scan(const uint16_t *kk, const uint16_t *kv, int n_ctx, int D, int kh, const float *q, int ncells, float *out) { // q: 8 rows of D
+    std::vector<float> s((size_t)ncells * 8);
+    const uint16_t *K = kk + (size_t)kh * n_ctx * D;
+    const float kq_scale = 1.0f / sqrtf((float)D);
+    float mx[8];
+    for (int j = 0; j < 8; j++) mx[j] = -INFINITY;
+    for (int r = 0; r < ncells; r++) {
+        float *sr = s.data() + (size_t)r * 8;
+        dot_f16_f32_x8(D, K + (size_t)r * D, q, D, sr);
+        for (int j = 0; j < 8; j++) {
+            sr[j] *= kq_scale;
+            if (sr[j] > mx[j]) mx[j] = sr[j];
+        }
+    }
+    const int chunks = (ncells + 1023) / 1024;
+    std::vector<double> cs((size_t)chunks * 8, 0.0);
+    for (int c = 0; c < chunks; c++) {
+        const int r0 = c * 1024, r1 = std::min(r0 + 1024, ncells);
+        softmax_cells_x8(r1 - r0, s.data() + (size_t)r0 * 8, mx, cs.data() + (size_t)c * 8);
+    }
+    float isum[8];
+    for (int j = 0; j < 8; j++) {
+        double sum = 0;
+        for (int c = 0; c < chunks; c++) sum += cs[(size_t)c * 8 + j];
+        isum[j] = (float)(1.0 / sum);
+    }
+    memset(out, 0, 8 * (size_t)D * 4);
+    for (int sl = 0; sl < D / 32; sl++) {
+        const uint16_t *V = kv + (((size_t)kh * (D / 32) + sl) * n_ctx) * 32;
+        for (int r = 0; r < ncells; r++) {
+            float a[8];
+            for (int j = 0; j < 8; j++) a[j] = s[(size_t)r * 8 + j] * isum[j];
+            mad_f16_x8(32, out + sl * 32, D, V + (size_t)r * 32, a);
+        }
+    }
+}
+
+static float h2f(uint16_t h) { return _cvtsh_ss(h); }
+// The Vulkan shaders' math (attn_score, attn_reduce, attn_softmax, attn_mix), in float on the host.
+static void vk_attn_scan(const uint16_t *kk, const uint16_t *kv, int n_ctx, int D, int kh, const float *q, int ncells, float *out) {
+    std::vector<float> s((size_t)ncells * 8);
+    const uint16_t *K = kk + (size_t)kh * n_ctx * D;
+    const float scale = 1.0f / sqrtf((float)D);
+    const int R = (ncells + 255) / 256;
+    for (int r = 0; r < ncells; r++) {
+        for (int j = 0; j < 8; j++) {
+            float acc[4] = {0, 0, 0, 0};
+            for (int d = 0; d < D / 8; d++)
+                for (int i = 0; i < 4; i++) {
+                    acc[i] = fmaf(h2f(K[(size_t)r * D + 8 * d + i]), q[j * D + 8 * d + i], acc[i]);
+                    acc[i] = fmaf(h2f(K[(size_t)r * D + 8 * d + 4 + i]), q[j * D + 8 * d + 4 + i], acc[i]);
+                }
+            s[(size_t)r * 8 + j] = (acc[0] + acc[1] + acc[2] + acc[3]) * scale;
+        }
+    }
+    float top[8], isum[8];
+    for (int j = 0; j < 8; j++) {
+        top[j] = -INFINITY;
+        for (int r = 0; r < ncells; r++) top[j] = std::max(top[j], s[(size_t)r * 8 + j]);
+    }
+    for (size_t i = 0; i < s.size(); i++) s[i] = exp_acc_host(s[i] - top[i % 8]);
+    auto tree = [](float *v) { // red[t] += red[t + k], k = 128 .. 1
+        for (int k = 128; k > 0; k >>= 1)
+            for (int t = 0; t < k; t++) v[t] += v[t + k];
+        return v[0];
+    };
+    for (int j = 0; j < 8; j++) {
+        std::vector<float> cs(R);
+        for (int g = 0; g < R; g++) {
+            float v[256];
+            for (int t = 0; t < 256; t++) v[t] = g * 256 + t < ncells ? s[(size_t)(g * 256 + t) * 8 + j] : 0.0f;
+            cs[g] = tree(v);
+        }
+        float v[256];
+        for (int t = 0; t < 256; t++) {
+            v[t] = 0;
+            for (int g = t; g < R; g += 256) v[t] += cs[g];
+        }
+        isum[j] = 1.0f / tree(v);
+    }
+    for (int j = 0; j < 8; j++)
+        for (int d = 0; d < D; d++) {
+            const uint16_t *V = kv + (((size_t)kh * (D / 32) + d / 32) * n_ctx) * 32 + d % 32;
+            float tot = 0;
+            for (int g = 0; g < R; g++) {
+                float acc = 0;
+                for (int r = g * 256; r < std::min(g * 256 + 256, ncells); r++) acc = fmaf(s[(size_t)r * 8 + j] * isum[j], h2f(V[(size_t)r * 32]), acc);
+                tot += acc;
+            }
+            out[j * D + d] = tot;
+        }
+}
+
+struct attn_data {
+    int n_ctx, D, HK, H;
+    uint16_t *kk, *kv;
+};
+
+static attn_data attn_make(int n_ctx) {
+    attn_data a = {n_ctx, 256, 2, 16, nullptr, nullptr};
+    const size_t kvn = (size_t)a.HK * n_ctx * a.D;
+    a.kk = (uint16_t *)sy_alloc_shared(kvn * 2 + 64);
+    a.kv = (uint16_t *)sy_alloc_shared(kvn * 2 + 64);
+    if (!a.kk || !a.kv) die("sycl check: attention KV of %d cells: %s", n_ctx, sy_error());
+    std::vector<float> tmp(256);
+    unsigned seed = 12345;
+    for (int kh = 0; kh < a.HK; kh++)
+        for (int c = 0; c < n_ctx; c++) {
+            const float sp = c % 331 == 7 ? 3.0f : 1.0f;
+            for (int i = 0; i < 256; i++) tmp[i] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * 5.0f * sp;
+            f32_to_f16(256, a.kk + ((size_t)kh * n_ctx + c) * 256, tmp.data());
+            for (int sl = 0; sl < 8; sl++) {
+                for (int i = 0; i < 32; i++) tmp[i] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * 2.0f;
+                f32_to_f16(32, a.kv + (((size_t)kh * 8 + sl) * n_ctx + c) * 32, tmp.data());
+            }
+        }
+    return a;
+}
+
+struct attn_err { double sycl = 0, vk = 0, elem = 0; };
+
+// One case: pos0, n. Returns ok. variants: all (or only the default when all_var is false).
+static int check_attn_case(const attn_data &a, int pos0, int n, bool all_var, int nsplit) {
+    const int D = a.D, H = a.H, HK = a.HK, ctx = pos0 + n;
+    float *q = shf((size_t)n * H * D), *out = shf((size_t)n * H * D);
+    fillr(q, (size_t)n * H * D, 777u + (unsigned)n, 2.5f, true);
+    // cells past the last valid one: NaN halves (not for a context that fills the cache)
+    const uint16_t nanh = 0x7e00;
+    std::vector<uint16_t> save_k, save_v;
+    const int pad = std::min(a.n_ctx - ctx, 80);
+    for (int kh = 0; kh < HK && pad > 0; kh++) {
+        for (int c = ctx; c < ctx + pad; c++) {
+            for (int i = 0; i < 256; i++) { save_k.push_back(a.kk[((size_t)kh * a.n_ctx + c) * 256 + i]); a.kk[((size_t)kh * a.n_ctx + c) * 256 + i] = nanh; }
+            for (int sl = 0; sl < 8; sl++)
+                for (int i = 0; i < 32; i++) { const size_t o = (((size_t)kh * 8 + sl) * a.n_ctx + c) * 32 + i; save_v.push_back(a.kv[o]); a.kv[o] = nanh; }
+        }
+    }
+    // tokens to check
+    std::vector<int> toks;
+    const int ns = ctx > 4096 ? 4 : 10;
+    for (int i = 0; i < ns; i++) toks.push_back(i == 0 ? 0 : i == 1 ? n - 1 : (int)((long)(i - 1) * (n - 1) / (ns - 1)));
+    std::sort(toks.begin(), toks.end());
+    toks.erase(std::unique(toks.begin(), toks.end()), toks.end());
+    std::vector<float> ref((size_t)toks.size() * HK * 8 * D), vkr(ref.size());
+    attn_err e;
+    for (size_t ti = 0; ti < toks.size(); ti++)
+        for (int kh = 0; kh < HK; kh++) {
+            const float *qr = q + ((size_t)toks[ti] * H + (size_t)kh * 8) * D;
+            cpu_attn_scan(a.kk, a.kv, a.n_ctx, D, kh, qr, pos0 + toks[ti] + 1, ref.data() + ((size_t)ti * HK + kh) * 8 * D);
+            if (ti < (ctx > 4096 ? 2u : 4u) || ti + 1 == toks.size())
+                vk_attn_scan(a.kk, a.kv, a.n_ctx, D, kh, qr, pos0 + toks[ti] + 1, vkr.data() + ((size_t)ti * HK + kh) * 8 * D);
+            else
+                memcpy(vkr.data() + ((size_t)ti * HK + kh) * 8 * D, ref.data() + ((size_t)ti * HK + kh) * 8 * D, 8 * (size_t)D * 4);
+        }
+    auto rel = [&](const float *dev, size_t ti, int kh, double *elem) { // max over heads of max|dev-ref| / max|ref|
+        double worst = 0;
+        for (int j = 0; j < 8; j++) {
+            const float *r = ref.data() + (((size_t)ti * HK + kh) * 8 + j) * D;
+            double mr = 0, md = 0;
+            for (int d = 0; d < D; d++) mr = std::max(mr, (double)fabsf(r[d]));
+            for (int d = 0; d < D; d++) {
+                double df = fabs((double)dev[j * D + d] - r[d]);
+                if (std::isnan(dev[j * D + d])) df = INFINITY;
+                md = std::max(md, df);
+                if (fabs(r[d]) > 0.05 * mr) *elem = std::max(*elem, df / fabs(r[d]));
+            }
+            worst = std::max(worst, md / mr);
+        }
+        return worst;
+    };
+    for (size_t ti = 0; ti < toks.size(); ti++)
+        for (int kh = 0; kh < HK; kh++) {
+            double el = 0;
+            e.vk = std::max(e.vk, rel(vkr.data() + ((size_t)ti * HK + kh) * 8 * D, ti, kh, &el));
+        }
+    int ok = 1;
+    const sk_attn_args p = {q, a.kk, a.kv, out, n, pos0, H, HK, D, a.n_ctx};
+    const int nv = all_var ? sk_attn_variants() : 1;
+    for (int vi = -1; vi < nv; vi++) {
+        if (vi >= 0 && !all_var) break;
+        if (all_var && vi < 0) continue;
+        nanfill(out, (size_t)n * H * D);
+        auto run = [&] {
+            if (vi < 0 && nsplit < 0) sk_attn(&p);
+            else sk_attn_variant(vi < 0 ? sk_attn_default(n) : vi, &p, nsplit < 0 ? 0 : nsplit);
+        };
+        run();
+        sk_wait();
+        size_t nonfinite = 0;
+        for (size_t i = 0; i < (size_t)n * H * D; i++) nonfinite += !std::isfinite(out[i]);
+        attn_err ev;
+        ev.vk = e.vk;
+        for (size_t ti = 0; ti < toks.size(); ti++)
+            for (int kh = 0; kh < HK; kh++) ev.sycl = std::max(ev.sycl, rel(out + ((size_t)toks[ti] * H + (size_t)kh * 8) * D, ti, kh, &ev.elem));
+        const bool good = nonfinite == 0 && ev.sycl <= ATTN_TOL && ev.sycl <= std::max(ATTN_VK_SLACK * ev.vk, 1e-6);
+        char var[64];
+        snprintf(var, sizeof var, "%s%s", vi < 0 || !all_var ? "default" : sk_attn_variant_name(vi), nsplit >= 0 ? " split" : "");
+        fprintf(stderr, "attention %-26s pos0=%-6d n=%-5d split=%-3d  sycl err %.2e  vulkan-math err %.2e  worst element(>5%% of max) %.2e  non-finite %zu  %s\n", var, pos0, n, nsplit, ev.sycl, ev.vk, ev.elem, nonfinite,
+                good ? "ok" : "FAIL");
+        ok &= good;
+        if (!good && getenv("SYCL_CHECK_DEBUG")) for (int j = 0; j < 8; j++) {
+            fprintf(stderr, "  head %d:", j);
+            for (int d = 0; d < 6; d++) fprintf(stderr, " %.4f/%.4f", out[((size_t)toks[0] * H) * D + (size_t)j * D + d], ref[(size_t)j * D + d]);
+            fprintf(stderr, "\n");
+        }
+        if (y3a_time() && (n == 1 || n == 2048 || ctx == 1314) && (nsplit < 0)) {
+            char shape[64];
+            snprintf(shape, sizeof shape, "attention ctx=%d n=%d", ctx, n);
+            y3a_timing("attention", shape, var, run, n > 100 ? (ctx > 20000 ? 3 : 10) : 50);
+        }
+    }
+    // restore the cells
+    size_t ik = 0, iv = 0;
+    for (int kh = 0; kh < HK && pad > 0; kh++)
+        for (int c = ctx; c < ctx + pad; c++) {
+            for (int i = 0; i < 256; i++) a.kk[((size_t)kh * a.n_ctx + c) * 256 + i] = save_k[ik++];
+            for (int sl = 0; sl < 8; sl++)
+                for (int i = 0; i < 32; i++) a.kv[(((size_t)kh * 8 + sl) * a.n_ctx + c) * 32 + i] = save_v[iv++];
+        }
+    sy_free(q);
+    sy_free(out);
+    return ok;
+}
+
+// SYCL_CHECK_ATTN_BENCH="ctx,n[,variant[,nsplit]]": times the kernel only (no reference) on random data of that shape.
+static void attn_bench(const char *spec) {
+    int ctx = 8192, n = 2048, var = -1, ns = 0;
+    sscanf(spec, "%d,%d,%d,%d", &ctx, &n, &var, &ns);
+    const attn_data a = attn_make(ctx);
+    float *q = shf((size_t)n * a.H * a.D), *out = shf((size_t)n * a.H * a.D);
+    fillr(q, (size_t)n * a.H * a.D, 5u, 2.5f, true);
+    const sk_attn_args p = {q, a.kk, a.kv, out, n, ctx - n, a.H, a.HK, a.D, a.n_ctx};
+    for (int v = (var < 0 ? 0 : var); v < (var < 0 ? sk_attn_variants() : var + 1); v++) {
+        auto run = [&] { sk_attn_variant(v, &p, ns); };
+        run();
+        sk_wait();
+        const double us = time_us(run, ctx > 20000 ? 3 : 10);
+        fprintf(stderr, "BENCH ctx=%d n=%d split=%d %-18s %.1f us\n", ctx, n, ns, sk_attn_variant_name(v), us);
+    }
+}
+
+static int check_y3b(model *m) {
+    (void)m;
+    if (getenv("SYCL_CHECK_ATTN_BENCH")) { attn_bench(getenv("SYCL_CHECK_ATTN_BENCH")); return 1; }
+    if (!y3a_case("attention")) return 1;
+    const int ctxmax = getenv("SYCL_CHECK_CTXMAX") ? atoi(getenv("SYCL_CHECK_CTXMAX")) : 131072;
+    const int nmax = getenv("SYCL_CHECK_NMAX") ? atoi(getenv("SYCL_CHECK_NMAX")) : MAX_N;
+    const attn_data a = attn_make(ctxmax);
+    int ok = 1;
+    const bool all_var = !getenv("SYCL_CHECK_ATTN_DEFAULT_ONLY");
+    for (int ctx : {64, 1314, 8192, 32768, 131072}) {
+        if (ctx > ctxmax) continue;
+        for (int n : {1, 13, 97, 512, 2048}) {
+            if (n > ctx || n > nmax) continue;
+            // the full variant sweep on the small and medium contexts; the largest only the default, to bound the run time
+            ok &= check_attn_case(a, ctx - n, n, all_var && ctx <= 8192, -1);
+            if (ctx > 8192 || (n > 13 && ctx > 1314)) continue;
+        }
+    }
+    // prefix 0 (the batch starts the cache), partial tiles, forced splits
+    for (int n : {97, 512, 2048})
+        if (n <= ctxmax && n <= nmax) ok &= check_attn_case(a, 0, n, n <= 512 && all_var, -1);
+    if (getenv("SYCL_CHECK_DEBUG")) { int c = atoi(getenv("SYCL_CHECK_DEBUG")); ok &= check_attn_case(a, c - 1, 1, true, -1); return ok; }
+    ok &= check_attn_case(a, 1301, 13, false, 1);
+    ok &= check_attn_case(a, 1301, 13, false, 3);
+    ok &= check_attn_case(a, 1313, 1, false, 7);
+    ok &= check_attn_case(a, 0, 1, false, 4);
+    ok &= check_attn_case(a, 63, 1, false, 2);
+    if (ctxmax >= 8192) ok &= check_attn_case(a, 8191, 1, false, 16);
+    sy_free(a.kk);
+    sy_free(a.kv);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: test_sycl_kernels model.gguf\n");
@@ -235,6 +1969,20 @@ int main(int argc, char **argv) {
     model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)2048 << 20, .n_threads = 4, .mtp = 0, .gpu = 0};
     model *m = model_load(argv[1], g, &mp);
 
+    if (getenv("SYCL_CHECK_Y3B_ONLY")) {
+        ok &= check_y3b(m);
+        model_free(m);
+        gguf_close(g);
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+    if (getenv("SYCL_CHECK_Y3A_ONLY")) {
+        ok &= check_y3a(m);
+        model_free(m);
+        gguf_close(g);
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     bufs b;
     b.x = (float *)sy_alloc_shared((size_t)CHECK_ROW * 4);
     b.y = (float *)sy_alloc_shared((size_t)CHECK_ROW * 4);
@@ -272,7 +2020,161 @@ int main(int argc, char **argv) {
 
     ok &= quant_ties(b);
 
+    // Y2: the batch kernels.
+    bigbufs bb;
+    bb.x = (float *)sy_alloc_shared((size_t)MAX_N * 4096 * 4);
+    bb.y = (float *)sy_alloc_shared((size_t)MAX_N * MAX_ROWS * 4 * 2);
+    bb.d = (float *)sy_alloc_shared((size_t)MAX_N * 4096 / 32 * 4);
+    bb.q = (int8_t *)sy_alloc_shared((size_t)MAX_N * 4096);
+    bb.tiles = (uint32_t *)sy_alloc_shared(4 * 4 * 512);
+    bb.in_idx = (uint32_t *)sy_alloc_shared(4 << 15);
+    bb.out_idx = (uint32_t *)sy_alloc_shared(4 << 15);
+    bb.table = (const void **)sy_alloc_shared(8 * 256);
+    if (!bb.x || !bb.y || !bb.d || !bb.q || !bb.tiles || !bb.in_idx || !bb.out_idx || !bb.table) die("sycl check: batch buffers: %s", sy_error());
+    const int nmax = getenv("SYCL_CHECK_NMAX") ? atoi(getenv("SYCL_CHECK_NMAX")) : MAX_N;
+    const int ns[13] = {1, 2, 4, 8, 13, 16, 32, 64, 97, 128, 256, 512, 2048};
+    for (int k = 0; k < 13; k++) {
+        const int nb = ns[k];
+        if (nb > nmax) continue;
+        if (!getenv("SYCL_CHECK_TIME") && (nb == 2 || nb == 4 || nb == 8 || nb == 16 || nb == 32 || nb == 128 || nb == 256)) continue; // sizes only for the small-batch timing
+#define DENSE_N(what, mat, rows) ok &= check_dense(bb, what, (mat).t->type, (mat).data, (mat).n_in, rows, nb)
+        DENSE_N("q8_0 attn_qkv, layer 0", l0->wqkv, l0->wqkv.n_out);
+        DENSE_N("q8_0 ssm_out, layer 0", l0->ssm_out, l0->ssm_out.n_out);
+        DENSE_N("q8_0 ffn_down_shexp, layer 0", l0->down_shexp, l0->down_shexp.n_out);
+        DENSE_N("q8_0 attn_k, layer 3", l3->wk, l3->wk.n_out);
+        DENSE_N("f32 router, layer 0", l0->gate_inp, l0->gate_inp.n_out);
+        DENSE_N("f32 ssm_alpha, layer 0", l0->ssm_alpha, l0->ssm_alpha.n_out);
+        DENSE_N("f32 shared expert gate, layer 0", l0->gate_inp_shexp, l0->gate_inp_shexp.n_out);
+        DENSE_N("q6_k output, first 4099 rows", m->output, 4099);
+#undef DENSE_N
+        if (nb == 97 || nb == 512) {
+            // n_rows % 32 in 1..24 (and 8 rows alone): the last row group of every pre configuration must read inside the decoded
+            // rows; the scratch is freed first so the call allocates exactly what it needs.
+            const int pad_rows[3] = {8, 4101, 4120};
+            for (int r = 0; r < 3; r++) {
+                sk_mm_reset_scratch();
+                char what[64];
+                snprintf(what, sizeof what, "q6_k output, first %d rows", pad_rows[r]);
+                ok &= check_dense(bb, what, m->output.t->type, m->output.data, m->output.n_in, pad_rows[r], nb);
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            const int il = layers[i], e = 5 + i;
+            const layer *l = &m->layers[il];
+            expert_cache *cache = m->caches[m->layer_cache[il]];
+            expert_ptrs ptr;
+            ec_acquire(cache, m->layer_local[il], &e, 1, 0, &ptr);
+            char what[64];
+            snprintf(what, sizeof what, "expert gate type %u, layer %d", l->type_gate, il);
+            ok &= check_dense(bb, what, l->type_gate, ptr.gate, m->n_embd, m->n_ff, nb);
+            snprintf(what, sizeof what, "expert down type %u, layer %d", l->type_down, il);
+            ok &= check_dense(bb, what, l->type_down, ptr.down, m->n_ff, m->n_embd, nb);
+            ec_release(cache);
+        }
+    }
+    // Routed-expert tiles, as the handoff builds them: four experts with 1, 40, 7 and 70 members (70 is a whole tile and a
+    // partial one) of 97 inputs.
+    {
+        const int ids[4] = {5, 17, 60, 101}, cnt[4] = {1, 40, 7, 70}, cnt_big[4] = {130, 70, 64, 9}, cnt_huge[4] = {512, 448, 320, 256};
+        for (int i = 0; i < 3; i++) {
+            const int il = layers[i];
+            const layer *l = &m->layers[il];
+            expert_cache *cache = m->caches[m->layer_cache[il]];
+            expert_ptrs ptr[4];
+            ec_acquire(cache, m->layer_local[il], ids, 4, 0, ptr);
+            const void *gh[4], *dh[4];
+            for (int e = 0; e < 4; e++) {
+                gh[e] = ptr[e].gate;
+                dh[e] = ptr[e].down;
+            }
+            char what[96];
+            snprintf(what, sizeof what, "experts gate type %u, layer %d", l->type_gate, il);
+            ok &= check_experts(bb, what, l->type_gate, m->n_embd, m->n_ff, 4, gh, cnt, 97);
+            snprintf(what, sizeof what, "experts down type %u, layer %d", l->type_down, il);
+            ok &= check_experts(bb, what, l->type_down, m->n_ff, m->n_embd, 4, dh, cnt, 97);
+            // 273 members of the same 4 experts (68 a matrix) and, for layer 0, 1,536 (384 a matrix: sk_mm_experts takes the decode-pass design)
+            snprintf(what, sizeof what, "experts gate type %u, layer %d, 273 members", l->type_gate, il);
+            ok &= check_experts(bb, what, l->type_gate, m->n_embd, m->n_ff, 4, gh, cnt_big, 97);
+            snprintf(what, sizeof what, "experts down type %u, layer %d, 273 members", l->type_down, il);
+            ok &= check_experts(bb, what, l->type_down, m->n_ff, m->n_embd, 4, dh, cnt_big, 97);
+            if (i == 0) {
+                snprintf(what, sizeof what, "experts gate type %u, layer %d, 1536 members", l->type_gate, il);
+                ok &= check_experts(bb, what, l->type_gate, m->n_embd, m->n_ff, 4, gh, cnt_huge, 97);
+                snprintf(what, sizeof what, "experts down type %u, layer %d, 1536 members", l->type_down, il);
+                ok &= check_experts(bb, what, l->type_down, m->n_ff, m->n_embd, 4, dh, cnt_huge, 97);
+            }
+            ec_release(cache);
+        }
+    }
+    // n_in = 2112 (66 sub-blocks, not a multiple of the KB = 4 stage): synthetic Q8_0 experts through sk_mm_experts and every
+    // configuration, so the next-stage prefetch of the fused kernels meets a partial last stage. The prefetch has no visible
+    // result: that it stays inside the block is shown by reading its guard (sb0 + 2 * KB <= subs), no mutation kills it.
+    {
+        const int pn_in = 2112, pn_rows = 96, pne = 4;
+        const size_t prow = gguf_row_bytes(T_Q8_0, pn_in);
+        std::vector<void *> pw;
+        unsigned seed = 77;
+        for (int e = 0; e < pne; e++) {
+            uint8_t *w = (uint8_t *)sy_alloc_shared(prow * pn_rows);
+            if (!w) die("sycl check: weights: %s", sy_error());
+            for (int r = 0; r < pn_rows; r++)
+                for (int sb = 0; sb < pn_in / 32; sb++) {
+                    uint8_t *blk = w + (size_t)r * prow + (size_t)sb * 34;
+                    const uint16_t h = _cvtss_sh(0.002f + 0.0001f * (float)(rand_r(&seed) % 40), 0);
+                    memcpy(blk, &h, 2);
+                    for (int i = 0; i < 32; i++) blk[2 + i] = (uint8_t)(rand_r(&seed) & 255);
+                }
+            pw.push_back(w);
+        }
+        const int pcnt[4] = {70, 9, 33, 1};
+        ok &= check_experts(bb, "q8_0 experts, n_in 2112 (66 sub-blocks)", T_Q8_0, pn_in, pn_rows, pne, (const void *const *)pw.data(), pcnt, 97);
+        for (void *w : pw) sy_free(w);
+    }
+    // A whole layer at the real member counts. SYCL_LAYER_DUMP is either the committed fixture (one layer, n x 8 ids; layer
+    // SYCL_LAYER_IL, default 18, for the tensors) or a full 39-layer engine --dump-experts file (layer SYCL_LAYER_IL; with
+    // SYCL_LAYER_ALL=1 all of them are timed). A missing or short file fails the test.
+    {
+        const char *dump = getenv("SYCL_LAYER_DUMP");
+        if (!dump) dump = "tests/data/experts-l18-1314.i32";
+        const int ln = getenv("SYCL_LAYER_N") ? atoi(getenv("SYCL_LAYER_N")) : 1314;
+        const int lil = getenv("SYCL_LAYER_IL") ? atoi(getenv("SYCL_LAYER_IL")) : 18;
+        FILE *f = fopen(dump, "rb");
+        if (!f) {
+            fprintf(stderr, "layer case FAIL: cannot open the expert dump %s\n", dump);
+            ok = 0;
+        } else {
+            fseek(f, 0, SEEK_END);
+            const long bytes = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            const size_t one = (size_t)ln * 8, full = (size_t)39 * ln * 8;
+            if ((size_t)bytes < one * 4) {
+                fprintf(stderr, "layer case FAIL: %s has %ld bytes, one layer of %d tokens needs %zu\n", dump, bytes, ln, one * 4);
+                ok = 0;
+            } else {
+                const bool is_full = (size_t)bytes >= full * 4;
+                std::vector<int> rows(is_full ? full : one);
+                if (fread(rows.data(), 4, rows.size(), f) != rows.size()) die("sycl check: cannot read %s", dump);
+                const int *layer_rows = rows.data() + (is_full ? (size_t)lil * one : 0);
+                const bool all = getenv("SYCL_LAYER_ALL") != nullptr;
+                if (all && !is_full) {
+                    fprintf(stderr, "layer case FAIL: SYCL_LAYER_ALL needs a full 39-layer dump, %s has one layer\n", dump);
+                    ok = 0;
+                } else if (!all) {
+                    ok &= check_layer(bb, m, layer_rows, ln, lil, true, getenv("SYCL_CHECK_TIME") != nullptr, nullptr);
+                } else {
+                    double sum = 0;
+                    for (int il = 0; il < 39; il++) ok &= check_layer(bb, m, rows.data() + (size_t)il * one, ln, il, false, false, &sum);
+                    fprintf(stderr, "  TIME layer-total layers 0..38 at %d tokens: %.1f us (gate+up+down)\n", ln, sum);
+                }
+            }
+            fclose(f);
+        }
+    }
+    sy_free(bb.x); sy_free(bb.y); sy_free(bb.d); sy_free(bb.q); sy_free(bb.tiles); sy_free(bb.in_idx); sy_free(bb.out_idx); sy_free(bb.table);
+
     sy_free(b.x); sy_free(b.y); sy_free(b.d); sy_free(b.q);
+    ok &= check_y3a(m);
+    ok &= check_y3b(m);
     model_free(m);
     gguf_close(g);
     printf("%s\n", ok ? "PASS" : "FAIL");

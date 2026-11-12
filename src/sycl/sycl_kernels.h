@@ -1,10 +1,11 @@
 #pragma once
-// SYCL kernels (Y1): input quantization and single-token matrix-vector products, checked against the CPU by
+// SYCL kernels (Y1, Y2): input quantization, single-token matrix-vector products and batch products, checked against the CPU by
 // tests/test_sycl_kernels.cpp. Only compiled with ENGINE_SYCL. Every pointer must be memory the device can read
 // (and, for outputs, write) at that address: malloc_shared/host memory, imported regions (map_shared) or
 // expert cache pieces. Calls only enqueue on an in-order queue; sk_wait() waits for them.
 //
-// The kernels need -foffload-fp32-prec-div -foffload-fp32-prec-sqrt (CMakeLists.txt): without them device
+// The kernels need -foffload-fp32-prec-div -foffload-fp32-prec-sqrt at the link (where the device image is finished;
+// CMakeLists.txt passes them at the compile too, for consistency) and -fp-model=precise at the compile: otherwise device
 // division and sqrt differ from the CPU's by up to 2 ulp, and a scale one ulp off changes quantized values.
 #include <stddef.h>
 #include <stdint.h>
@@ -28,11 +29,140 @@ const char *sk_mv_variant_name(uint32_t type, int v);
 int sk_mv_default(uint32_t type);
 void sk_mv_variant(uint32_t type, int v, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows);
 
+// Batch products (Y2). Weights as above (rows row_bytes apart, n_in % 64 == 0; Q8_0 weights need 16-byte aligned rows,
+// F32 weights 16-byte aligned rows). Inputs: n inputs of n_in values, row t at x + t * n_in (F32) or as sk_quant_q8_0 /
+// sk_quant_q8_k wrote them for all n * n_in values at once (q + t * n_in, d + t * n_in / 32 or / 256).
+// Per (row, input, 32-value sub-block) the integer dot is exact; then acc += (d_w * dx) * float(sum * scale): the math of
+// sk_mv, with only the float summation order changed. The int8 products run on joint_matrix 8x16x32.
+// The pointers (also the tables below) must be device-readable memory, as for sk_mv.
+//
+// Dense: y[t * n_rows + r] = dot(weight row r, input t) for t < n, r < n_rows.
+void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n);
+// Routed experts. tiles[4 * i] = (group, first member, members, 0) for i < n_tiles, at most SK_TILE members each;
+// member m takes input row in_idx[m] and writes output row out_idx[m] (y[out_idx[m] * y_stride + r]); its weights are
+// table[group] (rows row_bytes apart). A tile never writes members beyond its count. n_inputs rows were quantized.
+#define SK_TILE 64
+void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
+                   size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride);
+// The same with a chosen kernel configuration v, 0 <= v < sk_mm_variants(type) (the name lists the design and tile shape);
+// sk_mm and sk_mm_experts pick one from the batch size (sk_mm_default is the one for large batches).
+int sk_mm_variants(uint32_t type);
+const char *sk_mm_variant_name(uint32_t type, int v);
+int sk_mm_default(uint32_t type);
+void sk_mm_variant(uint32_t type, int v, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n);
+void sk_mm_experts_variant(uint32_t type, int v, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
+                           size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride);
+// Frees the batch kernels' device scratch (tests: the next call then allocates exactly what it needs).
+void sk_mm_reset_scratch(void);
+// Batches below this many inputs: sk_mm runs sk_mv per input (measured, results.md SYCL Y2).
+#define SK_MM_MIN_N 3
+
 // Waits for all enqueued kernels; dies with the SYCL error if one failed.
 void sk_wait(void);
 
 // Float exactness self-test: div[i] = a[i] / b[i], sq[i] = sqrtf(a[i]), rcp127[i] = 127 / b[i], d127[i] = a[i] / 127 on the device.
 void sk_fp_selftest(const float *a, const float *b, float *div, float *sq, float *rcp127, float *d127, int n);
+
+
+// ---- Y3a: the remaining non-attention kernels (kernels_misc.cpp). Each follows the Vulkan shader of the same name and its CPU
+// twin in src/model.c; tests/test_sycl_kernels.cpp checks each against the CPU on real-shaped inputs (norm, conv and DeltaNet
+// parameters from the model). *_variant(v, ...) runs layout v, 0 <= v < *_variants(); the plain call uses the fastest measured.
+// Pointers must be device-readable (see above).
+
+// rms_norm_mul of src/model.c over `rows` rows of n values: y = x * (1 / sqrt(mean(x * x) + eps)) * w * post * mul. w (n values),
+// mul (y's layout), add and sum are optional (NULL), post is a constant (0 means 1). With add set, x + add is normed and also
+// written to sum. Row r of x (and add, sum) is at x + (r / inner) * x_outer + (r % inner) * x_inner floats, y and mul likewise with y's
+// strides (inner 0 means 1). The sum of squares is exact to about 2^-44 relative (compensated float), so the scale equals the CPU's
+// double-sum one except in rare rounding-boundary cases (results.md SYCL Y3a). x == y (in place) is allowed.
+typedef struct {
+    const float *x; float *y; const float *w, *add; float *sum; const float *mul;
+    int n, inner, x_outer, x_inner, y_outer, y_inner, rows;
+    float eps, post;
+    int mul_silu; // nonzero: mul holds z and the factor is silu(z) (the gated DeltaNet norm), exact as the CPU's vec_silu
+} sk_rms;
+void sk_rmsnorm(const sk_rms *p);
+int sk_rmsnorm_variants(void);
+const char *sk_rmsnorm_variant_name(int v);
+int sk_rmsnorm_default(void);
+void sk_rmsnorm_variant(int v, const sk_rms *p);
+// The same, and the rows of y are quantized as sk_quant_q8_0 (wtype T_Q8_0) or sk_quant_q8_k (any other quantized weight type):
+// q[row * n + i], d[row * n / block + b]. y must be contiguous rows (y_outer == n, inner 1), n % block == 0. y is written too.
+void sk_rmsnorm_quant(uint32_t wtype, const sk_rms *p, int8_t *q, float *d);
+
+// Elementwise steps (ew.comp), n values. op: 0 attention gate y[i] = x[i] * sigmoid(b[i + (i / d + 1) * d]); 1 expert activation
+// y = silu(x) * b (polynomial exp, bit-exact with the CPU's vec_silu); 2 sigmoid; 3 DeltaNet gamma y = softplus(x + b[i % d]) * c[i % d];
+// 4 silu. In place (y == x) is allowed. Sigmoid, softplus use the exp_acc port (within 1 ulp of expf).
+void sk_ew(int op, const float *x, float *y, const float *b, const float *c, size_t n, int d);
+int sk_ew_variants(void);
+const char *sk_ew_variant_name(int v);
+void sk_ew_variant(int v, int op, const float *x, float *y, const float *b, const float *c, size_t n, int d);
+// ops 2, 3 and 4 of one DeltaNet layer in one launch: beta = sigmoid(beta) (n_vh values), gamma = softplus(alpha + dt[i % V]) * a[i % V],
+// z = silu(z) (n_z values).
+void sk_ew_ssm(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z);
+// ew op 0 or 1 followed by quantization of the result as sk_quant_*(wtype): only q and d are written (n % block == 0).
+void sk_ew_quant(int op, uint32_t wtype, const float *x, const float *b, int8_t *q, float *d, size_t n, int dd);
+
+// DeltaNet conv of attn_linear (conv_task, then vec_silu): row = [state (K - 1) | qkv[t][ch]], out[t][ch] = silu(sum_i row[t + i] * w[ch][i]),
+// state keeps the last K - 1 values. K <= 8. With l2_heads > 0 the first l2_heads heads of S channels of every token are then L2-normed
+// (rms_norm with eps l2_eps, then times l2_post) as the CPU does after the conv.
+void sk_conv(const float *qkv, float *state, const float *w, float *out, int n, int channels, int K, int l2_heads, int S, float l2_eps, float l2_post);
+int sk_conv_variants(void);
+const char *sk_conv_variant_name(int v);
+void sk_conv_variant(int v, const float *qkv, float *state, const float *w, float *out, int n, int channels, int K, int l2_heads, int S, float l2_eps, float l2_post);
+
+// Gated DeltaNet update (gdn_task) for n tokens in order, state [heads][128][128] updated in place; conv is the conv output [n][channels]
+// (q, k of group h % groups, v of head h), out [n][heads][128]. Per state row and token in order; only the two dot products' summation
+// order differs from the CPU. The plain call picks the fastest layout for n (a small-batch one below 4 tokens).
+void sk_gdn(float *state, const float *conv, const float *gamma, const float *beta, float *out, int n, int groups, int heads, int channels);
+int sk_gdn_variants(void);
+const char *sk_gdn_variant_name(int v);
+void sk_gdn_variant(int v, float *state, const float *conv, const float *gamma, const float *beta, float *out, int n, int groups, int heads, int channels);
+
+// NEOX rope of the first n_rot dims of each q head, in place; k (kv_heads heads, not modified) rotated the same way and v of every token stored as F16 at cell
+// pos0 + t in the layout of kv_key / kv_value (src/model_impl.h). rope holds cos, sin per pair for each token, [t][n_rot / 2][2].
+void sk_rope(float *q, float *k, const float *v, const float *rope, uint16_t *kv_k, uint16_t *kv_v, int n, int heads, int kv_heads, int dim, int n_rot, int n_ctx,
+             int pos0);
+int sk_rope_variants(void);
+const char *sk_rope_variant_name(int v);
+void sk_rope_variant(int v, float *q, float *k, const float *v_, const float *rope, uint16_t *kv_k, uint16_t *kv_v, int n, int heads, int kv_heads, int dim, int n_rot, int n_ctx,
+                     int pos0);
+
+// Routing of ffn(): softmax of the n_expert (<= 256) logits of each token (polynomial exp, the CPU's vec_softmax), the top 8 in descending
+// order with the lower id first among ties, the 8 weights divided by their sum (at least 6.103515625e-5). ids[t * 8 + i], weights[t * 8 + i].
+void sk_route(const float *logits, uint32_t *ids, float *weights, int n, int n_expert);
+int sk_route_variants(void);
+const char *sk_route_variant_name(int v);
+void sk_route_variant(int v, const float *logits, uint32_t *ids, float *weights, int n, int n_expert);
+
+// End of a layer: out[t][i] = sum over s < 8 of weights[t][s] * down[t * 8 + s][i] (fused, in slot order) + sigmoid(shared_gate[t]) * shared_down[t][i], plus sa[t][i].
+void sk_combine(const float *down, const float *weights, const float *shared_down, const float *shared_gate, const float *sa, float *out, int n_tok, int D);
+int sk_combine_variants(void);
+const char *sk_combine_variant_name(int v);
+void sk_combine_variant(int v, const float *down, const float *weights, const float *shared_down, const float *shared_gate, const float *sa, float *out, int n_tok, int D);
+
+// ---- Y3b: attention (kernels_attn.cpp). The scan of attn_full in src/model.c for n tokens at positions pos0 .. pos0 + n - 1 (token t attends cells
+// 0 .. pos0 + t; no other masking): out[t][head] = softmax(q[t][head] . K^T / sqrt(dim)) V, head_dim 256, 8 query heads per KV head (kv_head = head / 8).
+// q, out: floats [n][heads][dim]. kv_k, kv_v: F16 in the layout of kv_key / kv_value (src/model_impl.h), n_ctx cells per KV head; only cells < pos0 + n
+// are read. Flash-style: one pass over the KV per tile of tokens, online softmax (exp_acc), joint_matrix half 16x16x16 with q and p split into
+// two halves each (hi + lo) so the products carry float precision; n small runs split-K (cells over work-groups, then a reduction), which uses
+// a scratch grown on demand (sk_attn_reset_scratch frees it). Results equal the CPU's up to float rounding (bound in results.md SYCL Y3b).
+typedef struct {
+    const float *q;
+    const uint16_t *kv_k, *kv_v;
+    float *out;
+    int n, pos0, heads, kv_heads, dim, n_ctx;
+} sk_attn_args;
+void sk_attn(const sk_attn_args *p);
+int sk_attn_variants(void);
+const char *sk_attn_variant_name(int v);
+int sk_attn_default(int n);
+// nsplit 0: automatic (split-K when the tile count is small), else forced (1 = none).
+void sk_attn_variant(int v, const sk_attn_args *p, int nsplit);
+void sk_attn_reset_scratch(void);
+
+// Test-only: y[i] = port(x[i]) on the device for i < n. port 0: exp_poly (the bit-exact port of the CPU's v_exp: silu, softmax), 1: exp_acc (the port of the
+// shader's expf stand-in: sigmoid, softplus, DeltaNet decay), 2: sycl::log (softplus' log). tests/test_sycl_kernels.cpp pins each port, and through it each call site.
+void sk_exp_ports(int port, const float *x, float *y, size_t n);
 
 #ifdef __cplusplus
 }

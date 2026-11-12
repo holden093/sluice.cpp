@@ -132,8 +132,8 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
 
 model *model_load(const char *path, const gguf *g, const model_params *p) {
 #ifdef ENGINE_SYCL
-    // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are sycl::malloc_shared
-    // pieces; without one this is the plain map_locked behavior.
+    // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are pieces: locked
+    // anonymous mappings imported once (map_shared); without one this is the plain map_locked behavior.
     if (sy_available()) {
         ec_use_shared_pieces(1, 0);
     } else {
