@@ -159,6 +159,8 @@ int sk_attn_default(int n);
 // nsplit 0: automatic (split-K when the tile count is small), else forced (1 = none).
 void sk_attn_variant(int v, const sk_attn_args *p, int nsplit);
 void sk_attn_reset_scratch(void);
+// Test-only: y[i] = the attention softmax's exp (bit-identical with the exp_acc port) on the device.
+void sk_attn_exp(const float *x, float *y, size_t n);
 
 // Test-only: y[i] = port(x[i]) on the device for i < n. port 0: exp_poly (the bit-exact port of the CPU's v_exp: silu, softmax), 1: exp_acc (the port of the
 // shader's expf stand-in: sigmoid, softplus, DeltaNet decay), 2: sycl::log (softplus' log). tests/test_sycl_kernels.cpp pins each port, and through it each call site.

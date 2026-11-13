@@ -1747,3 +1747,70 @@ Review of round 1 (REWORK): the 5e-7 / 8e-7 bounds caught `sycl::native::exp` bu
 - **rmsnorm on real data**: `build/engine --cpu ... --dump-layers` of the 1,314-token prompt (CPU), the outputs of layers 0-38 through the device default layout with the next layer's `attn_norm` weights, against `rms_norm_mul` per row (`SYCL_CHECK_LAYERS=...`, optional in the test): 51,246 rows, 0 rows with a differing output (so 0 rows with a differing scale), largest output difference 0 ulp, also 0 without weights. The wording in the rmsnorm bullet above and in AGENTS.md is now: scale within 1 ulp of the CPU's by construction, measured bit-exact on the tested shapes and on these rows; the ctest case keeps 0 differing floats on its fixed inputs as a pinned measurement.
 - **AGENTS.md gdn note** corrected to match this section (4-row strided layout `spill=576`; 8- and 16-row contiguous slow from register pressure; the `gdn2.comp` port `spill=0`).
 - Checks on the final code: native ctest 11/11, `ctest -R sycl_kernels` 3/3, `SYCL_CHECK_Y3A_ONLY=1` 791 ok / 0 FAIL, host Vulkan ctest 14/14, IGC dump 50 kernels all `spill=0` (the test-only exp entry included). No kernel changed, so no timing rerun.
+
+## SYCL Y3b: attention (flash-style prefill kernel, split-K decode)
+
+Round 1. `src/sycl/kernels_attn.cpp`, interface `sk_attn` / `sk_attn_variant` in `sycl_kernels.h`. Evidence: `docs/roadmap/sycl-evidence/Y3b/round-1/`.
+
+### Design
+- Model facts checked in code: 16 query heads, 2 KV heads (8 query heads per KV head), head_dim 256, 10 attention layers; K `[kh][cell][256]` F16, V `[kh][8 slices][cell][32]` F16; score scale `1/sqrtf(D)`; token t of a batch at pos0 attends cells 0 .. pos0 + t. `scan_cells` has no other mask (no sliding window, no sinks).
+- One kernel, `attn_flash<TQ, BK, SGS>`: a work-group owns TQ consecutive tokens x the 8 query heads of one KV head (NQ = 8 TQ columns), and in split-K mode a chunk of cells. It streams the KV in blocks of BK cells, once per tile. Phase 1: S^T[cell][query] with `joint_matrix` half 16x16x16 (A = 16 cells x 16 dims straight from the KV, B = q^T packed, fp32 accumulate). The CPU's q is float, so q = hi + lo (two halves, 22 bits) and both parts are multiplied; K is exact F16. `attn_packq` packs q^T into global scratch first, so local memory holds no Q. Phase 2: online softmax per query column (running max and sum), p = `exp_fast`, a copy of `exp_acc` that adds the exponent to the bit pattern (bit-identical: 0 of 1,048,576 inputs differ; 495,665 of them differ from `exp_poly`, which the test pins); 2048 p is kept as two halves. Phase 3: O = alpha O + P V, A = P (hi, lo) from local memory, B = V straight from the KV (the load does the VNNI transform). The accumulator rescale (alpha = exp(m_old - m_new)) goes through a local-memory tile (store, scale, load): scaling the accumulator through `get_wi_data` and then using it in `joint_matrix_mad` gave wrong results in the compiler used (identical micro-tests passed; the cause is not known). The denominator l is summed with Kahan compensation (round 2: the plain fp32 sum over thousands of blocks was the long-context error). Output O / (2048 l).
+- Tails: K rows and V tiles past the last valid cell are zero-staged in local memory, so no cell >= pos0 + n is read (the test puts NaN halves there).
+- Split-K: `nsplit` chunks of BK-aligned cells in separate work-groups write (m, l, O); `attn_reduce` (one work-group per tile, KV head and query column) combines them. `pick_split` gives enough work-groups (about 256) for small batches, at most 16 splits and 512 cells per split. Round 1 also cut every scan at 32,768 cells to bound the error; round 2 removed that cap (the error came from the plain fp32 sum of l, now compensated). Timing without the cap at full or mixed clock: 2,048 tokens at ctx 32,768 3,082 ms (full) against 3,186 ms with it (mixed); at ctx 131,072 14.07 s (mixed, 1,750 MHz) against 18.03 s (throttled); no run showed the cap faster. The reviewer's R4 mutation (cap removed) is moot.
+- 256 GRFs per thread (`grf_size<256>`; with 128 the kernels spill). IGC spills (`igc-summary.txt`): 0 for the two defaults; non-default variants tq4 bk128 sg8 3,520 B, tq8 bk64 sg16 1,408, tq8 bk128 sg16 2,560, tq4 bk256 sg16 512 (never selected).
+
+### Tiles tried (8,192-token prompt's last batch: n = 2,048 at pos0 6,144, one layer, full clock, no sampler)
+| design | ms |
+|---|---|
+| v0: Q^T in local memory, 8 groups of 16 cells per block, rescale by `get_wi_data` (wrong), spills (128 GRF) | 379 (tq4 bk64 sg8) |
+| + 256 GRF: tq4 bk128 sg8 / tq4 bk128 sg16 / tq2 bk128 sg8 | 281 / 165 / 214 |
+| + exp_fast, row pad BK + 2 (bank conflicts) | 141 (tq4 bk128 sg16) |
+| + K/V scratch aliased (local memory 121 -> 99 KiB) | tq4 bk256 sg16 109, tq2 bk128 sg16 104 |
+| + Q^T in global scratch (local memory about 52 KiB, two work-groups resident), phase 1 split into (16 cells x 16 queries) units so all 16 sub-groups work | tq4 bk128 sg16 **77**, tq2 bk128 sg8 81, tq2 bk256 sg16 92, tq4 bk256 sg16 130, tq8 bk64/128 sg16 136/149 (spills), tq4 bk128 sg8 143, tq2 bk128 sg16 117 |
+GRF 128 variants: tq2 sg8 101, tq4 sg16 93 (worse). Breakdown of the 77 ms with phases switched off (tq4 bk128 sg16): QK^T 32, PV 27, exp 5.6, rescale 5, the rest (phase 2 memory traffic, barriers, epilogue) 23. Occupancy was the main lever (local memory per work-group under 64 KiB); XMX use is still about 3 TFLOP/s of the hi/lo work, far under peak. A K = 32 / 32 x 64 `joint_matrix` shape and keeping S in registers (A = Q, B = K^T through a transposed load) were not tried.
+Defaults (`sk_attn_default`): n <= 4 tq2 bk128 sg16, otherwise tq4 bk128 sg16, measured at ctx 1,314 and 8,192 for n = 13, 97, 512 (`bench-mid-n.log`: tq4 bk128 sg16 best at n = 13 (155 us / 1,103 us) and n = 512; tq2 bk128 sg8 ties at n = 97).
+
+### Tests (`check_y3b`, ctest `sycl_kernels`)
+Random F16 K/V (seeded, key spikes every 331 cells so the running max moves), q float with spikes, contexts (pos0 + n) 64, 1,314, 8,192, 32,768, 131,072 for n = 1, 13, 97, 512, 2,048 (n <= context), prefix-0 batches n = 97, 512, 2,048, partial tiles (n = 13, 97), forced splits (1, 2, 3, 4, 7, 16), NaN-filled output (all outputs must be finite, every one written), NaN halves in the cells past the last valid one, all 8 variants for contexts up to 8,192 and the default above. Four to ten tokens per case are compared with the CPU scan (`scan_cells` / `softmax_cells` / `mix_dims` copied with the quant.c kernels), with the Vulkan shaders' math reimplemented in float on the host, and with a double-precision reference. Error = max over (token, head) of max |dev - ref| / max |ref| of that head. Pass: finite; SYCL vs CPU <= 4e-6 + 1e-9 x context; SYCL vs CPU <= 1.5 x (Vulkan math vs CPU) + 2e-6 (round 1: 4x; the worst measured ratio is 1.5 at 1,314 cells n 13); and for contexts >= 32,768, with the default split and with one forced split, every n in {1, 13, 97, 512, 2,048}: SYCL vs exact <= 2.5 x (Vulkan math vs exact) + 2e-6 (F = 2.5, A = 2e-6 chosen from the fixed kernel's worst case 4.2e-6 against 2.5 x 1.5e-6 + 2e-6 = 5.8e-6 at 131,071 / n 1 / 1 split, and so that round 1's kernel fails). Exp pin: the softmax exp equals `exp_acc` bit for bit on 1 Mi inputs. Real KV from an engine run (`--dump-kv`) was not used.
+
+Fail-first (round 2): the new long-context cases against the unchanged round-1 kernel (`round-2/fail-first.log`, sha256 of both files in it): 12 cases FAIL (default split 2.5e-5 vs exact at 32,256 / n 512, 2.0e-5 at 129,024 / n 2,048; one split 1.4e-4, 1.1e-4, 7.4e-5, 1.0e-4, 7.1e-5 at 131K), no build error. Round 1's STUB mutation ran after the kernel was written, so that one was not test-first; the round-2 cases were.
+
+Max error over the variants on the final kernel (`round-2/y3b-final-run.log`; the 32,768 and 131,072 rows are the default kernel only, 1-split rows in the log; at 1,314 / 8,192 the max over 8 variants):
+| context | n | SYCL vs CPU | Vulkan math vs CPU | SYCL vs exact | CPU vs exact | Vulkan math vs exact |
+|---|---|---|---|---|---|---|
+| 1,314 | 1 / 13 / 97 / 512 | 2.3e-6 / 3.5e-6 / 2.8e-6 / 2.6e-6 | 2.3e-6 / 2.4e-6 / 2.5e-6 / 2.8e-6 | 0.9e-6 / 2.1e-6 / 1.3e-6 / 2.1e-6 | 1.9e-6 / 3.3e-6 / 2.9e-6 / 2.5e-6 | 1.2e-6 / 3.3e-6 / 2.4e-6 / 2.3e-6 |
+| 8,192 | 1 / 13 / 97 / 512 / 2,048 | 4.9e-6 / 5.6e-6 / 6.3e-6 / 6.8e-6 / 5.5e-6 | 5.1e-6 / 5.6e-6 / 5.7e-6 / 6.4e-6 / 4.7e-6 | 0.9e-6 / 1.6e-6 / 1.8e-6 / 2.5e-6 / 2.0e-6 | 4.8e-6 / 5.4e-6 / 6.4e-6 / 6.1e-6 / 5.0e-6 | 1.6e-6 / 4.6e-6 / 4.4e-6 / 5.9e-6 / 5.0e-6 |
+| 32,768 | 1 / 13 / 97 / 512 / 2,048 | 7.5e-6 / 7.8e-6 / 8.2e-6 / 9.3e-6 / 1.2e-5 | 6.9e-6 / 8.7e-6 / 7.0e-6 / 9.1e-6 / 1.1e-5 | 1.4e-6 / 2.3e-6 / 1.9e-6 / 3.0e-6 / 3.0e-6 | 7.3e-6 / 8.4e-6 / 8.4e-6 / 8.8e-6 / 1.1e-5 | 1.1e-6 / 7.3e-6 / 8.4e-6 / 7.6e-6 / 7.5e-6 |
+| 131,072 | 1 / 13 / 97 / 512 / 2,048 | 9.1e-6 / 1.0e-5 / 1.1e-5 / 1.9e-5 / 1.2e-5 | 9.5e-6 / 9.4e-6 / 1.2e-5 / 1.7e-5 / 1.1e-5 | 3.2e-6 / 2.9e-6 / 3.2e-6 / 5.7e-6 / 5.5e-6 | 1.0e-5 / 9.9e-6 / 1.1e-5 / 1.7e-5 / 1.0e-5 | 1.5e-6 / 7.2e-6 / 9.7e-6 / 8.1e-6 / 6.8e-6 |
+| 131,072, 1 split forced | 1 / 13 / 97 / 512 / 2,048 | 1.1e-5 / 1.0e-5 / 1.1e-5 / 1.9e-5 / 1.2e-5 | same | 4.2e-6 / 5.3e-6 / 5.5e-6 / 5.7e-6 / 5.5e-6 | same | same |
+Accuracy: up to 8,192 cells SYCL is as close to the exact result as the Vulkan math or closer; at 32K-131K cells it is within 2.5 x Vulkan's + 2e-6 of the exact result (worst 5.7e-6 against 8.1e-6; at n = 1 131K it is 3.2e-6 / 4.2e-6 against Vulkan math's 1.5e-6, the one place where the math is not better). "SYCL vs CPU" is mostly the CPU's own float error (CPU vs exact is as large). Cause of round 1's growth: the fp32 running sum of l (rounding error accumulated over thousands of blocks, 1e-4 at 130K); with the Kahan compensation one serial scan gives 4.2e-6. Cost of the compensation: none measurable (below).
+
+### Mutations (disposable tree `build/y3b/mut-tree`, logs with sha256 in `round-2/mutation-logs/`, final source)
+| mutation | first failing case |
+|---|---|
+| STUB (`run_variant` returns at once; still after the kernel) | every case: non-finite output (131 FAIL lines) |
+| L1 plain fp32 sum for l (compensation removed) | pos0 32,256 n 512, 2.4e-5 vs exact (13 FAIL lines: the long-context cases only) |
+| A1 mask off by one | pos0 51 n 13 (91) |
+| A2 no accumulator rescale | pos0 1313 n 1 (106) |
+| A3 scale missing / A3b squared / A4 K of the wrong KV head | pos0 63 n 1 (130 each) |
+| A5 last KV block skipped / A8 values from the next slice | pos0 63 n 1 (131 each) |
+| A6 `exp_poly` in the softmax | only "attention softmax exp = exp_acc port bit for bit" (495,665 inputs differ) |
+| A7 split-K reduction drops the last partial | pos0 1313 n 1 (60) |
+| R4 (32,768 cap removed) | moot: the cap no longer exists |
+
+### Speed (per layer-call; 10 attention layers; `round-2/timing/`, 20 ms clock sampler, ADP1 = 1 at every job start; sessions of one pair of jobs after 2.5-7 minutes of rest, because PL1 throttles after about 40 s of sustained load; the table lists full-clock (median busy 1,950 MHz, no pl1) jobs unless stated)
+| shape | SYCL final (ms, 10 layers) | SYCL round-1 kernel | Vulkan (host build, `ENGINE_GPU_PROFILE`, same session type) |
+|---|---|---|---|
+| prompt 1,314 | 72.3 | 74.2 | 263.3 ms per prompt |
+| 8,192 prompt, per batch (ctx 2,048 / 4,096 / 6,144 / 8,192) | 149.0 / 333.9 / 523.1 / 749.0 = 1,755 | 148.7 / 333.4 / 549.3 / 744.0 | 525 / 1,422 / 2,310 / 3,129 = 7,386 ms (prompt of 8,192; 4,256 for 6,144, 1,947 for 4,096, 525 for 2,048) |
+| decode n = 1, ctx 1,314 / 8,192 / 32,768 / 131,072 | 0.97 / 2.21 / 7.82 / 27.7 ms | 0.98 / 2.18 / 7.60 / 27.7 | 1.50 ms per token at 1,314; 2.38 at 2,048; 3.83 at 4,096 (5.7 at 8,192, 6,144 pair not reliable); 4.7-5.7 at 8K (scout-9) |
+| 2,048 at ctx 32,768 / 131,072 | 3,082 (full) / 14,069 (mixed) | 3,186 (mixed) / 18,031 (throttled) | not measured |
+The compensation costs nothing measurable (all full-clock pairs within 1-5% either way, the sign varies). Jobs not at full clock are in the logs by state (the first session S, tag-S files: 2,048-8,192 batches at 1,550-1,750 MHz, and the Vulkan 6,144 / 8,192 `-n 40` runs of tags V6144 / V8192 at 1,800-1,900 MHz, replaced by the full-clock reruns W6144 / W8192). ADP1 read 0 once in the 32,768 / 2,048 pair and once in the first 1,314 job of session S (both noted; the other jobs read 1 throughout). Vulkan prompt figure: prompt = (t_A - tok x (d_A - pd)) / 2 with pd = 2 ceil(N / 2,048) prompt decodes (round 1 used 2 for every N, which made its 8K Vulkan figures wrong); the per-token term is unreliable at 6,144 (1.8 ms, a full-clock but noisy pair).
+Corrections to round 1: the "2,054 / 2,066 ms" of scout-9 is the attention time of one 2,048-token batch (the batch at pos0 6,144 in scout-9's run), not of the whole 8K prompt; the whole 8,192-token prompt costs about 7.4 s of Vulkan attention (the reviewer measured 7,560 ms; this round 7,386 ms), against 1.76 s for SYCL: 4.2x faster. The 1,314-token prompt is 3.6x faster (263 against 72 ms).
+Estimated time saved (attention kernel sums): 1,314-token prompt about 190 ms; 8,192-token prompt about 5.6 s (7,386 - 1,755 ms); decode per token about 0.5 ms at 1.3K context and 2-3 ms at 8K (Vulkan's 8K decode figure is scout-9's 4.7-5.7 ms; SYCL 2.2 ms). The stretch (700-800 tok/s prefill) needs the 8K prompt's attention near 500 ms; 1.76 s remains (a sixth of the Vulkan time but still about 6% of a 27 s prompt). The SYCL cost per batch grows with the context (the work does), which is expected, not a defect; round 1's "flat per cell-token" explanation was an artifact of the wrong baseline.
+
+### Not done / not measured
+- Real KV and queries from an engine run (`--dump-kv`, `--dump-attn`) as a test input; a Vulkan attention timing at 32K/131K.
+- A KV layout change; K = 32 / 32 x 64 `joint_matrix` shapes; S and P kept in registers; a SIMT decode kernel (decode pads 8 real query columns to 16).
+- `nm` / `LD_DEBUG` comparison (link options unchanged; one source added).
+- The cause of the `get_wi_data` result (the rescale is a local-memory tile).

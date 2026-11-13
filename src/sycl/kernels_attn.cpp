@@ -2,15 +2,18 @@
 //
 // A work-group owns a tile of TQ consecutive tokens x the 8 query heads of one KV head (NQ = 8 * TQ query columns) and, in split-K mode, a range of
 // cells. It streams the F16 KV in blocks of BK cells, once per tile:
-//   phase 1  S^T[cell][query] = K[cell][:] . q[query][:]   joint_matrix half 16x16x16 (A = 16 cells x 16 dims straight from the KV, B = Q^T packed in
-//            local memory), fp32 accumulate. The CPU's q is float: it is split q = hi + lo (two halves, 22 bits) and both parts are multiplied, so
-//            the product is exact up to the fp32 accumulation. K is exact F16.
-//   phase 2  online softmax per query column (running max m, sum l): p = exp_acc(s * scale - m) (the port of expf the engine's GPU path uses; the
-//            CPU uses libm expf), masked per query to cells <= pos0 + t. p goes to local memory as 2048 * p split into two halves (hi + lo).
-//   phase 3  O[query][dim] = alpha * O + P V   joint_matrix half, A = P (hi and lo), B = V straight from the KV (row-major 16 cells x 16 dims of a
-//            32-dim slice), the accumulators rescaled by alpha = exp(m_old - m_new) whenever the running max moves.
-// The output is O / (2048 * l). With nsplit > 1 each work-group handles BK-aligned chunks of cells and writes (m, l, O) partials; sk_attn reduces them
-// (decode: n small). Rows past the last valid cell are staged with zero fill, so the kernel never reads a cell >= pos0 + n.
+//   pre-pass  attn_packq: q = hi + lo (two halves, 22 bits) packed as the B operand (Q^T) in global scratch, so local memory holds no Q.
+//   phase 1   S^T[cell][query] = K[cell][:] . q[query][:]  joint_matrix half 16x16x16, fp32 accumulate: A = 16 cells x 16 dims straight from the KV, B = Q^T
+//             hi, then lo. One (16 cells x 16 queries) tile per sub-group and unit; K is exact F16, so the product is exact up to the fp32 accumulation.
+//   phase 2   online softmax per query column (running max m, sum l): p = exp(s * scale - m) with the bit-identical copy of the exp_acc port (the engine's
+//             GPU expf stand-in; the CPU uses libm expf), masked per query to cells <= pos0 + t. 2048 p is stored as two halves (hi + lo).
+//   phase 3   O[query][dim] = alpha * O + P V  joint_matrix half, A = P (hi and lo) from local memory, B = V straight from the KV (row-major 16 cells x 16 dims of
+//             a 32-dim slice, VNNI by the load); the accumulator is rescaled by alpha = exp(m_old - m_new) through a local-memory tile when the max moves
+//             (get_wi_data writes to a matrix that later feeds joint_matrix_mad were wrong in the compiler used, so the rescale is a store / scale / load).
+// The output is O / (2048 * l). With nsplit > 1 each work-group handles a BK-aligned chunk of cells and writes (m, l, O) partials; attn_reduce combines them
+// (decode and small batches, where there are too few tiles to fill the GPU). The softmax denominator l is summed with Kahan compensation (the plain fp32 sum
+// over thousands of blocks gave 1e-4 against the exact result at 130K cells; with it one serial scan is as accurate as Vulkan's math). Rows past the last valid cell are staged
+// with zero fill (K rows in local memory, V tiles likewise), so the kernel never reads a cell >= pos0 + n. 256 GRFs per thread (no spills for the defaults).
 // Device math: see kernels_misc.cpp (division/sqrt IEEE-exact with the flags of CMakeLists.txt; never native::exp).
 #include "sycl_kernels.h"
 #include "sycl_dev.hpp"
@@ -20,7 +23,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 
 extern "C" {
 #include "util.h"
@@ -78,14 +80,13 @@ using jBp = mxe::joint_matrix<sycl::sub_group, half, mxe::use::b, 16, 16, mxe::l
 using jC = mxe::joint_matrix<sycl::sub_group, float, mxe::use::accumulator, 16, 16>;
 
 template <class T> inline auto GP(const T *p) { return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p); }
-template <class T> inline auto GPW(T *p) { return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p); }
 template <class T> inline auto LP(T *p) { return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(p); }
 
 struct AttnArgs {
     const float *q;
     const half *kk, *kv, *qp; // qp: Q^T hi / lo packed by attn_packq
     float *out, *ws;
-    int n, pos0, heads, HK, n_ctx, nsplit, tiles, dbg;
+    int n, pos0, heads, HK, n_ctx, nsplit, tiles;
 };
 
 struct AttnVariant {
@@ -179,6 +180,7 @@ template <int TQ, int BK, int SGS, int GRF = 256> void attn_flash(const AttnArgs
             const int lq = a.pos0 + tq + 1;
             const half *Kb = a.kk + static_cast<size_t>(kh) * a.n_ctx * D;
 
+            float lcomp = 0.0f; // Kahan compensation of lrun, owned by the cgi == 0 threads
             jC acc[C::MT][C::NN];
             _Pragma("unroll") for (int i = 0; i < C::MT; i++)
                 _Pragma("unroll") for (int j = 0; j < C::NN; j++) mxe::joint_matrix_fill(sg, acc[i][j], 0.0f);
@@ -202,7 +204,7 @@ template <int TQ, int BK, int SGS, int GRF = 256> void attn_flash(const AttnArgs
                         }
                         sycl::group_barrier(sg);
                     }
-                    for (int ks = 0; ks < ((a.dbg & 1) ? 0 : D / 16); ks++) {
+                    for (int ks = 0; ks < D / 16; ks++) {
                         jA ka;
                         if (tail) mxe::joint_matrix_load(sg, ka, LP(ks_st + ks * 16), D);
                         else mxe::joint_matrix_load(sg, ka, GP(Kb + static_cast<size_t>(cell0) * D + ks * 16), D);
@@ -233,7 +235,7 @@ template <int TQ, int BK, int SGS, int GRF = 256> void attn_flash(const AttnArgs
                 float sum = 0.0f;
                 for (int i = 0; i < CPT; i++) {
                     const int c = cgi * CPT + i;
-                    const float p = (a.dbg & 2) ? sv[i] : cb + c < cend_q ? exp_fast(sv[i] - mnew) : 0.0f;
+                    const float p = cb + c < cend_q ? exp_fast(sv[i] - mnew) : 0.0f;
                     sum += p;
                     const float ps = p * PSCALE;
                     const half hi = static_cast<half>(ps);
@@ -245,14 +247,19 @@ template <int TQ, int BK, int SGS, int GRF = 256> void attn_flash(const AttnArgs
                 if (cgi == 0) {
                     const float al = mnew == -INFINITY ? 1.0f : exp_acc(mold - mnew);
                     float l = lrun[jq] * al;
-                    for (int c2 = 0; c2 < CG; c2++) l += sums[c2 * NQ + jq];
+                    lcomp *= al;
+                    for (int c2 = 0; c2 < CG; c2++) {
+                        const float y = sums[c2 * NQ + jq] - lcomp, t = l + y;
+                        lcomp = (t - l) - y;
+                        l = t;
+                    }
                     lrun[jq] = l;
                     mrun[jq] = mnew;
                     alph[jq] = al;
                 }
                 sycl::group_barrier(it.get_group());
                 // ---- phase 3
-                if (b > 0 && !(a.dbg & 8)) {
+                if (b > 0) {
                     _Pragma("unroll") for (int mt = 0; mt < C::MT; mt++)
                         _Pragma("unroll") for (int nn = 0; nn < C::NN; nn++) {
                             mxe::joint_matrix_store(sg, acc[mt][nn], LP(rst), 16, mxe::layout::row_major);
@@ -264,7 +271,7 @@ template <int TQ, int BK, int SGS, int GRF = 256> void attn_flash(const AttnArgs
                         }
                 }
                 const int nks = (sycl::min(c_end, cb + BK) - cb + 15) / 16;
-                for (int ks = 0; ks < ((a.dbg & 4) ? 0 : nks); ks++) {
+                for (int ks = 0; ks < nks; ks++) {
                     const int cell0 = cb + ks * 16;
                     const bool tail = cell0 + 16 > lim;
                     _Pragma("unroll") for (int nn = 0; nn < C::NN; nn++) {
@@ -318,35 +325,33 @@ template <int TQ, int BK, int SGS, int GRF = 256> void attn_flash(const AttnArgs
     });
 }
 
-// Split-K reduction: out = sum_s w_s O_s / sum_s w_s l_s, w_s = exp(m_s - max m).
+// Split-K reduction: out = sum_s w_s O_s / sum_s w_s l_s, w_s = exp(m_s - max m). One work-group per (tile, kv head, query column), a thread per dim.
 template <int TQ> void attn_reduce(const AttnArgs &a) {
     constexpr int NQ = 8 * TQ;
-    const size_t groups = static_cast<size_t>(a.tiles) * a.HK;
+    const size_t groups = static_cast<size_t>(a.tiles) * a.HK * NQ;
     Q().parallel_for(sycl::nd_range<1>(groups * 256, 256), [=](sycl::nd_item<1> it) {
         const int g = static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
-        const int tile = g / a.HK, kh = g % a.HK;
-        const float *w0 = a.ws + static_cast<size_t>(g) * a.nsplit * (NQ * (D + 2));
-        for (int j = 0; j < NQ; j++) {
-            const int t = tile * TQ + j / 8;
-            if (t >= a.n) break;
-            float M = -INFINITY;
-            for (int s = 0; s < a.nsplit; s++) M = sycl::fmax(M, w0[static_cast<size_t>(s) * (NQ * (D + 2)) + j]);
-            float num = 0.0f, den = 0.0f;
-            for (int s = 0; s < a.nsplit; s++) {
-                const float *w = w0 + static_cast<size_t>(s) * (NQ * (D + 2));
-                const float ms = w[j];
-                const float wt = ms == -INFINITY ? 0.0f : exp_acc(ms - M);
-                den += wt * w[NQ + j];
-                num += wt * w[2 * NQ + j * D + tid];
-            }
-            a.out[(static_cast<size_t>(t) * a.heads + static_cast<size_t>(kh) * 8 + j % 8) * D + tid] = num / den;
+        const int j = g % NQ, tk = g / NQ, tile = tk / a.HK, kh = tk % a.HK;
+        const int t = tile * TQ + j / 8;
+        if (t >= a.n) return;
+        const float *w0 = a.ws + static_cast<size_t>(tk) * a.nsplit * (NQ * (D + 2));
+        float M = -INFINITY;
+        for (int s = 0; s < a.nsplit; s++) M = sycl::fmax(M, w0[static_cast<size_t>(s) * (NQ * (D + 2)) + j]);
+        float num = 0.0f, den = 0.0f;
+        for (int s = 0; s < a.nsplit; s++) {
+            const float *w = w0 + static_cast<size_t>(s) * (NQ * (D + 2));
+            const float ms = w[j];
+            const float wt = ms == -INFINITY ? 0.0f : exp_acc(ms - M);
+            den += wt * w[NQ + j];
+            num += wt * w[2 * NQ + j * D + tid];
         }
+        a.out[(static_cast<size_t>(t) * a.heads + static_cast<size_t>(kh) * 8 + j % 8) * D + tid] = num / den;
     });
 }
 
 #define VAR(TQ, BK, SGS, ...) {"tq" #TQ " bk" #BK " sg" #SGS #__VA_ARGS__, attn_packq<TQ>, attn_flash<TQ, BK, SGS, ##__VA_ARGS__>, attn_reduce<TQ>, TQ}
 const AttnVariant variants[] = {
-    VAR(2, 128, 8), VAR(4, 128, 8), VAR(4, 128, 16), VAR(2, 128, 16), VAR(4, 256, 16), VAR(4, 256, 8), VAR(2, 256, 16), VAR(8, 64, 16), VAR(8, 128, 16), VAR(2, 128, 8, 128), VAR(2, 128, 16, 128), VAR(4, 128, 16, 128),
+    VAR(2, 128, 8), VAR(4, 128, 8), VAR(4, 128, 16), VAR(2, 128, 16), VAR(4, 256, 16), VAR(2, 256, 16), VAR(8, 64, 16), VAR(8, 128, 16),
 };
 constexpr int N_VAR = sizeof variants / sizeof variants[0];
 
@@ -377,20 +382,18 @@ float *ws_get(size_t floats) {
     return g_ws;
 }
 
-// Cells per split: aim for about 256 work-groups; at most one chunk of BK cells per split (BK = 64 here), at most 512 splits.
+// Splits (cells over work-groups) for a small batch: enough work-groups to fill the GPU, at least 512 cells each, at most 16 (measured, results.md SYCL Y3b).
 int pick_split(int tiles, int HK, int lim) {
     const int per = tiles * HK;
-    if (per >= 128) return 1;
-    int s = (256 + per - 1) / per;
-    s = std::min(s, std::max(1, lim / 128));
-    return std::max(1, std::min(s, 512));
+    const int want = (256 + per - 1) / per;
+    return std::max(1, std::min(want, std::min(16, lim / 512)));
 }
 
 void run_variant(int v, const sk_attn_args *p, int nsplit_force) {
     if (v < 0 || v >= N_VAR) die("sycl attention: variant %d of %d", v, N_VAR);
     if (p->dim != D || p->heads != 8 * p->kv_heads) die("sycl attention: dim %d heads %d kv_heads %d (need dim 256, 8 query heads per KV head)", p->dim, p->heads, p->kv_heads);
     if (p->n <= 0) return;
-    AttnArgs a = {p->q, reinterpret_cast<const half *>(p->kv_k), reinterpret_cast<const half *>(p->kv_v), nullptr, p->out, nullptr, p->n, p->pos0, p->heads, p->kv_heads, p->n_ctx, 1, 0, getenv("SK_ATTN_DBG") ? atoi(getenv("SK_ATTN_DBG")) : 0};
+    AttnArgs a = {p->q, reinterpret_cast<const half *>(p->kv_k), reinterpret_cast<const half *>(p->kv_v), nullptr, p->out, nullptr, p->n, p->pos0, p->heads, p->kv_heads, p->n_ctx, 1, 0};
     const int tq = variants[v].tq;
     a.tiles = (p->n + tq - 1) / tq;
     const int lim = p->pos0 + p->n;
@@ -411,9 +414,12 @@ const char *sk_attn_variant_name(int v) {
     if (v < 0 || v >= N_VAR) die("sycl attention: variant %d of %d", v, N_VAR);
     return variants[v].name;
 }
-int sk_attn_default(int n) { return n >= 64 ? 1 : 0; }
+int sk_attn_default(int n) { return n <= 4 ? 3 : 2; }
 void sk_attn_variant(int v, const sk_attn_args *p, int nsplit) { run_variant(v, p, nsplit); }
 void sk_attn(const sk_attn_args *p) { run_variant(sk_attn_default(p->n), p, 0); }
+void sk_attn_exp(const float *x, float *y, size_t n) {
+    Q().parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { y[i] = exp_fast(x[i]); });
+}
 void sk_attn_reset_scratch(void) {
     sk_wait();
     if (g_ws) sycl::free(g_ws, Q());

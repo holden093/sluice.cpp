@@ -1676,8 +1676,12 @@ static int check_y3a(model *m) {
 // tokens per case are checked against the CPU (all outputs are checked finite: the output starts NaN-filled), cells past the last valid one hold NaN.
 // The error is max over (token, head) of max |dev - ref| / max |ref| of that head; the Vulkan path's math (float, 256-cell chunks, vec4 lanes)
 // is reimplemented on the host and measured on the same inputs.
-static const double ATTN_TOL = 4e-6;     // bound for the SYCL kernel (measured values in results.md SYCL Y3b)
-static const double ATTN_VK_SLACK = 2.0; // and at most this factor over the Vulkan emulation's error on the same case
+// Bound of the SYCL kernel's error against the CPU's, growing with the context (float sums over the cells; measured in results.md SYCL Y3b): the Vulkan
+// path's math has the same growth. And at most ATTN_VK_SLACK times the Vulkan emulation's error on the same case, plus 2e-6.
+static double attn_tol(int ctx) { return 4e-6 + 1e-9 * ctx; }
+static const double ATTN_VK_SLACK = 1.5; // measured worst ratio 1.5 (1,314 cells, n 13: 3.6e-6 vs 2.4e-6), plus the 2e-6
+// Long contexts (>= 32,768 cells) also against the exact double result: SYCL <= ATTN_X_F x (Vulkan math vs exact) + ATTN_X_A, with the default split and with one split.
+static const double ATTN_X_F = 2.5, ATTN_X_A = 2e-6;
 
 static void cpu_attn_scan(const uint16_t *kk, const uint16_t *kv, int n_ctx, int D, int kh, const float *q, int ncells, float *out) { // q: 8 rows of D
     std::vector<float> s((size_t)ncells * 8);
@@ -1772,6 +1776,38 @@ static void vk_attn_scan(const uint16_t *kk, const uint16_t *kv, int n_ctx, int 
         }
 }
 
+// Double-precision attention of one scan (exact up to the F16 inputs): shows how far the CPU's own float result is from the truth.
+static void exact_attn_scan(const uint16_t *kk, const uint16_t *kv, int n_ctx, int D, int kh, const float *q, int ncells, float *out) {
+    std::vector<double> s((size_t)ncells * 8);
+    const uint16_t *K = kk + (size_t)kh * n_ctx * D;
+    std::vector<float> kf(D);
+    for (int r = 0; r < ncells; r++) {
+        f16_to_f32(D, kf.data(), K + (size_t)r * D);
+        for (int j = 0; j < 8; j++) {
+            double a = 0;
+            for (int d = 0; d < D; d++) a += (double)kf[d] * (double)q[j * D + d];
+            s[(size_t)r * 8 + j] = a / 16.0 * (D == 256 ? 1.0 : 16.0 / sqrt((double)D));
+        }
+    }
+    for (int j = 0; j < 8; j++) {
+        double mx = -INFINITY, sum = 0;
+        for (int r = 0; r < ncells; r++) mx = std::max(mx, s[(size_t)r * 8 + j]);
+        for (int r = 0; r < ncells; r++) { s[(size_t)r * 8 + j] = exp(s[(size_t)r * 8 + j] - mx); sum += s[(size_t)r * 8 + j]; }
+        for (int r = 0; r < ncells; r++) s[(size_t)r * 8 + j] /= sum;
+    }
+    std::vector<double> acc((size_t)8 * D, 0.0);
+    std::vector<float> vf(32);
+    for (int sl = 0; sl < D / 32; sl++) {
+        const uint16_t *V = kv + (((size_t)kh * (D / 32) + sl) * n_ctx) * 32;
+        for (int r = 0; r < ncells; r++) {
+            f16_to_f32(32, vf.data(), V + (size_t)r * 32);
+            for (int j = 0; j < 8; j++)
+                for (int i = 0; i < 32; i++) acc[(size_t)j * D + sl * 32 + i] += s[(size_t)r * 8 + j] * (double)vf[i];
+        }
+    }
+    for (size_t i = 0; i < acc.size(); i++) out[i] = (float)acc[i];
+}
+
 struct attn_data {
     int n_ctx, D, HK, H;
     uint16_t *kk, *kv;
@@ -1823,6 +1859,9 @@ static int check_attn_case(const attn_data &a, int pos0, int n, bool all_var, in
     std::sort(toks.begin(), toks.end());
     toks.erase(std::unique(toks.begin(), toks.end()), toks.end());
     std::vector<float> ref((size_t)toks.size() * HK * 8 * D), vkr(ref.size());
+    std::vector<float> exa(ref.size());
+    for (size_t ti = 0; ti < toks.size(); ti++)
+        for (int kh = 0; kh < HK; kh++) exact_attn_scan(a.kk, a.kv, a.n_ctx, D, kh, q + ((size_t)toks[ti] * H + (size_t)kh * 8) * D, pos0 + toks[ti] + 1, exa.data() + ((size_t)ti * HK + kh) * 8 * D);
     attn_err e;
     for (size_t ti = 0; ti < toks.size(); ti++)
         for (int kh = 0; kh < HK; kh++) {
@@ -1833,10 +1872,11 @@ static int check_attn_case(const attn_data &a, int pos0, int n, bool all_var, in
             else
                 memcpy(vkr.data() + ((size_t)ti * HK + kh) * 8 * D, ref.data() + ((size_t)ti * HK + kh) * 8 * D, 8 * (size_t)D * 4);
         }
+    const float *refp = ref.data();
     auto rel = [&](const float *dev, size_t ti, int kh, double *elem) { // max over heads of max|dev-ref| / max|ref|
         double worst = 0;
         for (int j = 0; j < 8; j++) {
-            const float *r = ref.data() + (((size_t)ti * HK + kh) * 8 + j) * D;
+            const float *r = refp + (((size_t)ti * HK + kh) * 8 + j) * D;
             double mr = 0, md = 0;
             for (int d = 0; d < D; d++) mr = std::max(mr, (double)fabsf(r[d]));
             for (int d = 0; d < D; d++) {
@@ -1855,6 +1895,19 @@ static int check_attn_case(const attn_data &a, int pos0, int n, bool all_var, in
             e.vk = std::max(e.vk, rel(vkr.data() + ((size_t)ti * HK + kh) * 8 * D, ti, kh, &el));
         }
     int ok = 1;
+    // errors against the exact (double) result: the CPU's float path, the Vulkan math, and below the SYCL kernel
+    double cpu_x = 0, vk_x = 0;
+    {
+        const float *save = refp;
+        refp = exa.data();
+        for (size_t ti = 0; ti < toks.size(); ti++)
+            for (int kh = 0; kh < HK; kh++) {
+                double el = 0;
+                cpu_x = std::max(cpu_x, rel(save + ((size_t)ti * HK + kh) * 8 * D, ti, kh, &el));
+                vk_x = std::max(vk_x, rel(vkr.data() + ((size_t)ti * HK + kh) * 8 * D, ti, kh, &el));
+            }
+        refp = save;
+    }
     const sk_attn_args p = {q, a.kk, a.kv, out, n, pos0, H, HK, D, a.n_ctx};
     const int nv = all_var ? sk_attn_variants() : 1;
     for (int vi = -1; vi < nv; vi++) {
@@ -1871,12 +1924,23 @@ static int check_attn_case(const attn_data &a, int pos0, int n, bool all_var, in
         for (size_t i = 0; i < (size_t)n * H * D; i++) nonfinite += !std::isfinite(out[i]);
         attn_err ev;
         ev.vk = e.vk;
+        double sy_x = 0;
+        {
+            const float *save = refp;
+            refp = exa.data();
+            for (size_t ti = 0; ti < toks.size(); ti++)
+                for (int kh = 0; kh < HK; kh++) {
+                    double el = 0;
+                    sy_x = std::max(sy_x, rel(out + ((size_t)toks[ti] * H + (size_t)kh * 8) * D, ti, kh, &el));
+                }
+            refp = save;
+        }
         for (size_t ti = 0; ti < toks.size(); ti++)
             for (int kh = 0; kh < HK; kh++) ev.sycl = std::max(ev.sycl, rel(out + ((size_t)toks[ti] * H + (size_t)kh * 8) * D, ti, kh, &ev.elem));
-        const bool good = nonfinite == 0 && ev.sycl <= ATTN_TOL && ev.sycl <= std::max(ATTN_VK_SLACK * ev.vk, 1e-6);
+        const bool good = nonfinite == 0 && ev.sycl <= attn_tol(ctx) && ev.sycl <= ATTN_VK_SLACK * ev.vk + 2e-6 && (ctx < 32768 || sy_x <= ATTN_X_F * vk_x + ATTN_X_A);
         char var[64];
         snprintf(var, sizeof var, "%s%s", vi < 0 || !all_var ? "default" : sk_attn_variant_name(vi), nsplit >= 0 ? " split" : "");
-        fprintf(stderr, "attention %-26s pos0=%-6d n=%-5d split=%-3d  sycl err %.2e  vulkan-math err %.2e  worst element(>5%% of max) %.2e  non-finite %zu  %s\n", var, pos0, n, nsplit, ev.sycl, ev.vk, ev.elem, nonfinite,
+        fprintf(stderr, "attention %-26s pos0=%-6d n=%-5d split=%-3d  sycl err %.2e  vulkan-math err %.2e  worst element(>5%% of max) %.2e  non-finite %zu  | vs exact(double): sycl %.2e cpu %.2e vulkan-math %.2e  %s\n", var, pos0, n, nsplit, ev.sycl, ev.vk, ev.elem, nonfinite, sy_x, cpu_x, vk_x,
                 good ? "ok" : "FAIL");
         ok &= good;
         if (!good && getenv("SYCL_CHECK_DEBUG")) for (int j = 0; j < 8; j++) {
@@ -1903,7 +1967,8 @@ static int check_attn_case(const attn_data &a, int pos0, int n, bool all_var, in
     return ok;
 }
 
-// SYCL_CHECK_ATTN_BENCH="ctx,n[,variant[,nsplit]]": times the kernel only (no reference) on random data of that shape.
+// SYCL_CHECK_ATTN_BENCH="ctx,n[,variant[,nsplit]]": times the kernel only (no reference) on random data of that shape; variant -1: every variant, -2: the
+// default selection (sk_attn). The repetitions fill about 1.5 s of GPU time, so a 20 ms clock sampler sees the clock state of the measurement.
 static void attn_bench(const char *spec) {
     int ctx = 8192, n = 2048, var = -1, ns = 0;
     sscanf(spec, "%d,%d,%d,%d", &ctx, &n, &var, &ns);
@@ -1911,13 +1976,46 @@ static void attn_bench(const char *spec) {
     float *q = shf((size_t)n * a.H * a.D), *out = shf((size_t)n * a.H * a.D);
     fillr(q, (size_t)n * a.H * a.D, 5u, 2.5f, true);
     const sk_attn_args p = {q, a.kk, a.kv, out, n, ctx - n, a.H, a.HK, a.D, a.n_ctx};
-    for (int v = (var < 0 ? 0 : var); v < (var < 0 ? sk_attn_variants() : var + 1); v++) {
-        auto run = [&] { sk_attn_variant(v, &p, ns); };
+    for (int v = (var == -1 ? 0 : var == -2 ? -2 : var); v < (var == -1 ? sk_attn_variants() : var == -2 ? -1 : var + 1); v++) {
+        auto run = [&] {
+            if (v == -2) sk_attn(&p);
+            else sk_attn_variant(v, &p, ns);
+        };
         run();
         sk_wait();
-        const double us = time_us(run, ctx > 20000 ? 3 : 10);
-        fprintf(stderr, "BENCH ctx=%d n=%d split=%d %-18s %.1f us\n", ctx, n, ns, sk_attn_variant_name(v), us);
+        const double est = time_us(run, 5);
+        const int reps = (int)std::min(2000.0, std::max(5.0, 1.5e6 / est));
+        const double us = time_us(run, reps);
+        fprintf(stderr, "BENCH ctx=%d n=%d split=%d %-18s %.1f us (%d reps)\n", ctx, n, ns, v == -2 ? "default" : sk_attn_variant_name(v), us, reps);
     }
+}
+
+// The softmax's exp must be the exp_acc port bit for bit (not exp_poly, not native::exp): a sweep over the whole range, with the number of inputs where
+// the two ports differ (the pin: a kernel using exp_poly fails here).
+static int check_attn_exp() {
+    const size_t n = 1 << 20;
+    float *x = shf(n), *y = shf(n);
+    unsigned seed = 99;
+    for (size_t i = 0; i < n; i++) {
+        float v = ((float)rand_r(&seed) / (float)RAND_MAX) * -110.0f;
+        if (i % 7 == 0) v = -((float)rand_r(&seed) / (float)RAND_MAX) * 20.0f;
+        if (i % 1000 == 0) v = -0.0f - (float)(i / 1000) * 0.0625f;
+        x[i] = v;
+    }
+    nanfill(y, n);
+    sk_attn_exp(x, y, n);
+    sk_wait();
+    long bad = 0, differ = 0;
+    for (size_t i = 0; i < n; i++) {
+        const float r = exp_acc_host(x[i]), pl = exp_poly_host(x[i]);
+        bad += memcmp(&r, &y[i], 4) != 0;
+        differ += memcmp(&r, &pl, 4) != 0;
+    }
+    const int ok = bad == 0 && differ > 1000;
+    fprintf(stderr, "attention softmax exp = exp_acc port bit for bit: %ld of %zu inputs differ; inputs where exp_poly differs from exp_acc (pin) %ld  %s\n", bad, n, differ, ok ? "ok" : "FAIL");
+    sy_free(x);
+    sy_free(y);
+    return ok;
 }
 
 static int check_y3b(model *m) {
@@ -1928,6 +2026,8 @@ static int check_y3b(model *m) {
     const int nmax = getenv("SYCL_CHECK_NMAX") ? atoi(getenv("SYCL_CHECK_NMAX")) : MAX_N;
     const attn_data a = attn_make(ctxmax);
     int ok = 1;
+    if (getenv("SYCL_CHECK_ONE")) { int p0 = 0, n1 = 1, ns = -1, v = -1; sscanf(getenv("SYCL_CHECK_ONE"), "%d,%d,%d,%d", &p0, &n1, &ns, &v); ok &= check_attn_case(a, p0, n1, v >= 0, ns); return ok; }
+    ok &= check_attn_exp();
     const bool all_var = !getenv("SYCL_CHECK_ATTN_DEFAULT_ONLY");
     for (int ctx : {64, 1314, 8192, 32768, 131072}) {
         if (ctx > ctxmax) continue;
@@ -1942,6 +2042,9 @@ static int check_y3b(model *m) {
     for (int n : {97, 512, 2048})
         if (n <= ctxmax && n <= nmax) ok &= check_attn_case(a, 0, n, n <= 512 && all_var, -1);
     if (getenv("SYCL_CHECK_DEBUG")) { int c = atoi(getenv("SYCL_CHECK_DEBUG")); ok &= check_attn_case(a, c - 1, 1, true, -1); return ok; }
+    for (int ctx : {32768, 131072})
+        for (int n : {1, 13, 97, 512, 2048})
+            if (ctx <= ctxmax && n <= nmax) ok &= check_attn_case(a, ctx - n, n, false, 1);
     ok &= check_attn_case(a, 1301, 13, false, 1);
     ok &= check_attn_case(a, 1301, 13, false, 3);
     ok &= check_attn_case(a, 1313, 1, false, 7);
