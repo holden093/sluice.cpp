@@ -17,6 +17,12 @@ set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 # The SYCL cache is pieces, and gpu.c imports the cache as one region, so the two do not combine.
 option(ENGINE_VULKAN "Build the Vulkan GPU backend" ON)
 option(ENGINE_SYCL "Build the SYCL memory layer (needs icpx and Level Zero)" OFF)
+# Device code is compiled ahead of time for this GPU (Lunar Lake, Xe2): without it the first run of a new binary JIT-compiles every kernel (7 s
+# in the Y4 round-1 review). "" gives the old spir64 JIT build. The binary then runs only on that GPU (a different one fails to find a kernel).
+set(ENGINE_SYCL_TARGET "intel_gpu_lnl_m" CACHE STRING "icpx -fsycl-targets value for the SYCL kernels, empty for JIT")
+if(ENGINE_SYCL_TARGET)
+    set(SYCL_AOT -fsycl-targets=${ENGINE_SYCL_TARGET})
+endif()
 if(ENGINE_SYCL AND ENGINE_VULKAN)
     message(FATAL_ERROR "ENGINE_SYCL=ON needs -DENGINE_VULKAN=OFF: gpu.c imports the expert cache as one region and the SYCL cache is pieces")
 endif()
@@ -37,14 +43,14 @@ if(ENGINE_VULKAN)
         DEPENDS ${SPV_FILES} ${CMAKE_SOURCE_DIR}/cmake/embed_spv.cmake)
     list(APPEND ENGINE_SOURCES src/gpu.c ${CMAKE_BINARY_DIR}/gpu_spv.c)
     list(APPEND ENGINE_LIBS ${VULKAN_LOADER})
-else()
+elseif(NOT ENGINE_SYCL)
     list(APPEND ENGINE_SOURCES src/sycl/gpu_stub.c)
 endif()
 
 if(ENGINE_SYCL)
     enable_language(CXX)
     set(CMAKE_CXX_STANDARD 17)
-    list(APPEND ENGINE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp)
+    list(APPEND ENGINE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/gpu_sycl.cpp)
     list(APPEND ENGINE_LIBS ze_loader)
 endif()
 
@@ -69,11 +75,13 @@ if(ENGINE_SYCL)
     # the Y1 review fails); they are also passed at the compile of the unit with SYCL kernels, for consistency (mutation
     # F_comp passes without them there). -fp-model=precise is required at the compile: it stops the compiler rewriting
     # x / 127 as a multiplication (mutation F_prec fails). tests/test_sycl_kernels.cpp checks the result with a self-test.
-    set_source_files_properties(src/sycl/sycl_mem.cpp PROPERTIES COMPILE_OPTIONS "-fsycl")
-    set_source_files_properties(src/sycl/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
-    set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
-    set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
-    target_link_options(enginecore PUBLIC -fsycl -no-intel-lib=libimf -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
+    set_source_files_properties(src/sycl/sycl_mem.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT}")
+    # gpu_sycl.cpp (Y4, the SYCL GPU backend) has host float code (1 / sqrtf(S)) that must equal gcc's: no fast-math.
+    set_source_files_properties(src/sycl/gpu_sycl.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise")
+    set_source_files_properties(src/sycl/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    target_link_options(enginecore PUBLIC -fsycl ${SYCL_AOT} -no-intel-lib=libimf -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
 endif()
 
 add_executable(engine src/main.c)
@@ -128,11 +136,10 @@ if(ENGINE_TEST_MODEL)
     add_test(NAME reference
              COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR} --cpu)
     # The same check on the GPU, the default. Skipped without an integrated GPU.
-    if(ENGINE_VULKAN)
-        add_test(NAME reference_gpu
-                 COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR} --gpu)
-        set_tests_properties(reference_gpu PROPERTIES SKIP_RETURN_CODE 77)
-    endif()
+    # (Vulkan, or SYCL in a build with ENGINE_SYCL=ON.)
+    add_test(NAME reference_gpu
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR} --gpu)
+    set_tests_properties(reference_gpu PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(test_rollback tests/test_rollback.c)
     target_compile_options(test_rollback PRIVATE -UNDEBUG)
     target_link_libraries(test_rollback PRIVATE enginecore)
@@ -157,7 +164,7 @@ endif()
 # Y0: the SYCL memory layer (fixed regions, expert cache pieces). The test skips (77) with no Level Zero GPU.
 if(ENGINE_SYCL)
     add_executable(test_sycl_mem tests/test_sycl_mem.cpp)
-    target_compile_options(test_sycl_mem PRIVATE -UNDEBUG -fsycl)
+    target_compile_options(test_sycl_mem PRIVATE -UNDEBUG -fsycl ${SYCL_AOT})
     target_link_libraries(test_sycl_mem PRIVATE enginecore)
     if(ENGINE_TEST_MODEL)
         add_test(NAME sycl_mem COMMAND test_sycl_mem ${ENGINE_TEST_MODEL})
@@ -168,10 +175,16 @@ if(ENGINE_SYCL)
     # Y1: SYCL kernels against the CPU on real weights. -fp-model=precise keeps the host reference division exact.
     if(ENGINE_TEST_MODEL)
         add_executable(test_sycl_kernels tests/test_sycl_kernels.cpp)
-        target_compile_options(test_sycl_kernels PRIVATE -UNDEBUG -fsycl -fp-model=precise)
+        target_compile_options(test_sycl_kernels PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
         target_link_libraries(test_sycl_kernels PRIVATE enginecore)
         add_test(NAME sycl_kernels COMMAND test_sycl_kernels ${ENGINE_TEST_MODEL})
         set_tests_properties(sycl_kernels PROPERTIES SKIP_RETURN_CODE 77)
+        # Y4: the SYCL forward pass against the CPU path, rollback fallback and the deferred piece frees inside a GPU decode.
+        add_executable(test_sycl_gpu tests/test_sycl_gpu.cpp)
+        target_compile_options(test_sycl_gpu PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+        target_link_libraries(test_sycl_gpu PRIVATE enginecore)
+        add_test(NAME sycl_gpu COMMAND test_sycl_gpu ${ENGINE_TEST_MODEL})
+        set_tests_properties(sycl_gpu PROPERTIES SKIP_RETURN_CODE 77)
         # the real-layer expert case reads tests/data/experts-l18-1314.i32 (layer 18 of an engine --dump-experts file, tools/sycl/cut_layer.py); a missing file fails the test
         set_tests_properties(sycl_kernels PROPERTIES ENVIRONMENT "SYCL_LAYER_DUMP=${CMAKE_SOURCE_DIR}/tests/data/experts-l18-1314.i32")
     endif()

@@ -300,6 +300,11 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     }
 
     create_caches(m, path, p->expert_cache_bytes, specs);
+#ifdef ENGINE_SYCL
+    // A fixed cache (no governor) imports all its pieces now, so no import stalls the GPU during a prompt; with the governor they grow lazily.
+    if (p->fixed_cache && sy_available())
+        for (int i = 0; i < m->n_caches; i++) ec_preallocate(m->caches[i]);
+#endif
     m->expert_counts = xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint32_t));
     free(specs);
 
@@ -375,6 +380,7 @@ expert_stats model_expert_stats(const model *m) {
         t.prefetch_used += s.prefetch_used;
         t.prefetch_bytes += s.prefetch_bytes;
         t.prefetch_seconds += s.prefetch_seconds;
+        t.prefetch_wait_seconds += s.prefetch_wait_seconds;
         t.pool_bytes += (size_t)s.slots * s.slot_bytes;
         t.used_bytes += (size_t)s.slots_used * s.slot_bytes;
     }
@@ -455,6 +461,7 @@ expert_pieces model_cache_pieces(const model *m) {
         t.pending += p.pending;
         t.allocated += p.allocated;
         t.freed += p.freed;
+        t.limit_pieces += p.limit_pieces;
     }
     return t;
 }

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <sys/mman.h>
 #include <memory>
 #include <string>
@@ -19,6 +20,7 @@ std::string g_error = "not initialized";
 std::string g_name;
 int g_state = -1; // -1 not tried, 0 failed, 1 ready
 std::map<void *, std::vector<void *>> g_imports; // region -> imported chunks
+std::mutex g_mu; // g_imports, g_zombies and g_free_calls: the expert cache's allocator threads import pieces while the main thread frees or counts them
 struct Zombie { void *p; size_t n; double t; };
 std::vector<Zombie> g_zombies; // freed imports whose munmap is deferred
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -30,7 +32,7 @@ double unmap_delay() {
     if (d < 0) { const char *e = getenv("ENGINE_SYCL_UNMAP_DELAY_MS"); d = e ? atof(e) / 1000.0 : 0; }
     return d;
 }
-void reap_zombies() {
+void reap_zombies() { // g_mu held
     const double t = now_s();
     size_t w = 0;
     for (const Zombie &z : g_zombies) {
@@ -102,7 +104,7 @@ const char *sy_device_name(void) { return g_name.c_str(); }
 
 void *sy_alloc_shared(size_t bytes) {
     if (!sy_available()) return nullptr;
-    reap_zombies();
+    { std::lock_guard<std::mutex> lk(g_mu); reap_zombies(); }
     try {
         return sycl::malloc_shared(bytes, *g_queue);
     } catch (const sycl::exception &e) {
@@ -112,10 +114,10 @@ void *sy_alloc_shared(size_t bytes) {
 }
 
 size_t g_free_calls = 0;
-size_t sy_free_calls(void) { return g_free_calls; }
+size_t sy_free_calls(void) { std::lock_guard<std::mutex> lk(g_mu); return g_free_calls; }
 
 void sy_free(void *p) {
-    if (p) { g_free_calls++; sycl::free(p, *g_queue); }
+    if (p) { { std::lock_guard<std::mutex> lk(g_mu); g_free_calls++; } sycl::free(p, *g_queue); }
 }
 
 size_t sy_usable_bytes(const void *p) {
@@ -127,7 +129,7 @@ size_t sy_usable_bytes(const void *p) {
 
 size_t sy_import_region(void *p, size_t bytes) {
     if (!sy_available()) return 0;
-    reap_zombies();
+    { std::lock_guard<std::mutex> lk(g_mu); reap_zombies(); }
     bytes = (bytes + PAGE - 1) & ~(PAGE - 1);
     std::vector<void *> chunks;
     ze_result_t rc;
@@ -146,23 +148,31 @@ size_t sy_import_region(void *p, size_t bytes) {
             chunks.push_back(c);
         }
     }
-    g_imports[p] = chunks;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_imports[p] = chunks;
+    }
     return chunks.size();
 }
 
-void sy_release_region(void *p) {
+static void release_locked(void *p) { // g_mu held
     auto it = g_imports.find(p);
     if (it == g_imports.end()) return;
     g_free_calls++; // counts released regions as well as sy_free calls: the cache's pieces are imported regions now
     for (void *c : it->second) zeMemFree(g_ctx, c);
     g_imports.erase(it);
 }
+void sy_release_region(void *p) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    release_locked(p);
+}
 
-size_t sy_live_imports(void) { return g_imports.size(); }
+size_t sy_live_imports(void) { std::lock_guard<std::mutex> lk(g_mu); return g_imports.size(); }
 
 int sy_unmap_region(void *p, size_t n) {
+    std::lock_guard<std::mutex> lk(g_mu);
     if (!g_imports.count(p)) return 0;
-    sy_release_region(p);
+    release_locked(p);
     if (unmap_delay() <= 0) {
         munmap(p, n);
         return 1;

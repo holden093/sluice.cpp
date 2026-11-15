@@ -6,9 +6,15 @@
 // RAM cache of routed experts, filled from NVMe with O_DIRECT.
 //
 // Requests are per layer. Requested experts are pinned until ec_release, so all
-// of a layer's experts are resident together. Eviction is LRU, except that during
-// multi-token batches a newly loaded expert becomes the next eviction candidate.
-// A prompt touches nearly every expert, and this stops it flushing the hot set.
+// of a layer's experts are resident together. Eviction is LRU for single-token decodes.
+// During multi-token batches, once the SYCL backend has switched it on with ec_set_quota (not under the
+// governor, and never in the Vulkan build, which keeps the Y4 rules), the cache keeps a per-layer quota
+// q = (slots - 2 * experts per layer) / layers: one pinned layer and one layer's acquire reserve are
+// left out. A batch load takes its victim from a layer holding more than q (the least used expert
+// by ec_set_key, ties the coldest), else the coldest slot; never a pinned, read-ahead or protected
+// slot. A batch-loaded expert of a layer within its quota is kept like a used one, one of an
+// over-quota layer becomes the next eviction candidate. So the layers share the cache evenly and
+// each re-reads the same share of its experts per prompt, instead of the late layers re-reading all.
 // Batch reads and prefetches use 32 reader threads per cache; single-token reads use the pool.
 
 typedef struct expert_cache expert_cache;
@@ -26,7 +32,8 @@ typedef struct {
     uint64_t hits, misses, evictions, bytes_read;
     double io_seconds;
     uint64_t prefetched, prefetch_used, prefetch_bytes; // reads done by ec_prefetch, the hits
-    double prefetch_seconds;                            // that used them, and their cost
+    double prefetch_seconds;                            // that used them, and their cost (the run's duration, added at ec_prefetch_wait)
+    double prefetch_wait_seconds;                       // time the decoding thread was blocked in ec_prefetch_wait on an unfinished run
     int slots, slots_used, max_slots;
     size_t slot_bytes;
     size_t pool_bytes, used_bytes; // totals, filled by model_expert_stats
@@ -51,6 +58,34 @@ void ec_release(expert_cache *c);
 // Kept pages are not counted in slots_used. Only the
 // decoding thread calls it, like the rest of the cache.
 void ec_prefetch(expert_cache *c, int layer, const int *ids, int n);
+// Waits until every queued prefetch read has finished (no-op if none is in flight). ec_prefetch, ec_set_slots, ec_flush_frees and
+// ec_destroy call it first; ec_acquire waits for the reads of its own layer and the earlier ones (all of them after an ec_prefetch).
+void ec_prefetch_wait(expert_cache *c);
+// Like ec_prefetch, for reading several layers ahead: it does not wait for earlier reads and keeps the slots earlier calls read ahead (an
+// acquire of a layer drops the unused ones of that layer and the earlier ones). Those slots are not eviction victims and the room rule
+// counts them. Rule, at every call: the pinned layer, the slots held for the layers ahead (read ahead and unused, plus protected) and this
+// call's loads stay at most n_slots, and at most n_slots - n_experts when the call is for a layer other than the expected next acquire
+// (ec_expect_next). The present experts of the layer are protected (not victims) in ids order as far as that budget goes, until an acquire of
+// their layer or a later one; the rest stay ordinary victims; then absent experts are loaded in ids order as far as the budget goes. So a call
+// for a farther layer never takes resident experts of a nearer one. Condition for "the next acquire always finds n_experts slots that are free
+// or neither read ahead nor protected": the acquire is for the expected layer, at any cache size from n_experts slots and any depth; an acquire
+// of another layer drops everything read ahead and protected first (counted by ec_readahead_dropped), so it finds the whole cache. With no
+// budget a call reads and protects nothing.
+void ec_prefetch_ahead(expert_cache *c, int layer, const int *ids, int n);
+// The caller's ordering key of one layer's experts (n_experts entries, owned by the caller, read live, may be NULL; higher = more worth keeping):
+// during batches the quota takes the lowest-key expert of an over-quota layer first, ties by LRU. This is the only order the cache keeps; the
+// SYCL backend uses the same key to order its read-ahead candidates. Without a key every expert counts 0, so it is the coldest first.
+void ec_set_key(expert_cache *c, int layer, const uint64_t *key);
+// Switches the per-layer quota for batches on or off (default off; off = the plain rules of the Y4 build: a batch load is the next victim and
+// victims are the coldest slots). Only the SYCL backend switches it on, for batches that read ahead (no governor); prefetch calls never do.
+void ec_set_quota(expert_cache *c, int on);
+// The cache-local layer the next ec_acquire is expected to be (default 0; every acquire sets it to the layer after its own, wrapping). The room
+// rule of ec_prefetch_ahead gives the call for that layer the full room and reserves a layer for calls beyond it. The SYCL backend calls it with 0
+// before the first read-ahead call of a batch. An acquire of any other layer first waits for all reads and drops every slot read ahead by
+// ec_prefetch_ahead and every protection, so the rule holds whatever the order of acquires.
+void ec_expect_next(expert_cache *c, int layer);
+// Read-ahead slots dropped by acquires that came out of order (0 in normal passes). Printed at ec_destroy under ENGINE_GPU_TIMING.
+uint64_t ec_readahead_dropped(const expert_cache *c);
 
 // Changes the cache to hold n slots, at least one layer's worth. Shrinking evicts the
 // coldest experts and returns their memory to the system, and that of free slots that still
@@ -69,6 +104,9 @@ expert_stats ec_stats(const expert_cache *c);
 // where the GPU is idle (the end of model_decode_rows). A grow before the
 // flush takes a pending piece back instead of allocating. Returns the setting now in force (0 without SYCL).
 int ec_use_shared_pieces(int on, size_t piece_bytes);
+// Shared-piece mode, fixed cache: allocates every piece of the current slot limit now (in parallel) and returns when all are live. Call right after ec_create,
+// before the cache is used; afterwards nothing is imported while the GPU runs. A cache with the governor is not preallocated and grows lazily.
+void ec_preallocate(expert_cache *c);
 // Returns the number of pieces freed.
 int ec_flush_frees(expert_cache *c);
 
@@ -78,6 +116,8 @@ typedef struct {
     int live, pending;            // allocated pieces (pending ones included), and the emptied ones awaiting the flush
     int outside_rss;              // 1 if the pieces are memory the kernel does not count in RSS (and can swap); 0 for locked anonymous memory
     uint64_t allocated, freed;    // pieces allocated and freed so far
+    int limit_pieces;             // pieces the current slot limit needs
+    uint64_t allocated_by_helpers; // of those, allocated by the allocator threads (a load's pieces are made in parallel, see reserve_fresh), not by the thread that needed them
 } expert_pieces;
 expert_pieces ec_pieces(const expert_cache *c);
 // Address of slot s (any mode). Valid while the slot's piece is live.

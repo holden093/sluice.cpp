@@ -8,8 +8,11 @@
 #include "sycl_kernels.h"
 #include "sycl_dev.hpp"
 #include "sycl_mem.h"
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
+#include <initializer_list>
+#include <type_traits>
 #include <vector>
 #include <sycl/ext/oneapi/dot_product.hpp>
 
@@ -259,6 +262,147 @@ template <int R, int SGS, int SPW> void mv_f32_b(const MvArgs &a) {
     });
 }
 
+
+// ---- Small batches (Y4 rounds 2 and 3): n inputs with sk_mv's summation order. The batch of an engine decode below 64 tokens must give every
+// token the result a single-token decode gives (the CPU's dot4/x8 equal its single dot, Vulkan's mm.comp equals mv for n < 64), so a token's
+// logits do not depend on how the tokens were chunked. These are the default sk_mv layouts (mv_quant, mv_f32_a) for several inputs: the lane
+// mapping over the sub-blocks, each lane's adds and the sub-group reduction are sk_mv's, so every input's result is bit-identical to sk_mv's
+// whatever else is in the batch. The rows' sub-group takes its R rows' weights through the cache once for all the inputs: one launch, and each
+// sub-group goes over the inputs in chunks of NI (4, then 2 and 1 for the rest), so the weights come from memory once (round 2 launched a kernel
+// per chunk and read them n / NI times). The weight block of a sub-block is decoded once per chunk and used for NI inputs.
+struct MvnArgs {
+    const uint8_t *w;
+    size_t row_bytes;
+    const float *x;
+    const int8_t *q;
+    const float *d;
+    float *y;
+    int n_in, n_rows, n;
+    int slice;   // inputs a work-group covers (a multiple of the kernel's NI); slices = ceil(n / slice) share the row groups
+    const uint32_t *grid;
+};
+
+#ifndef MVN_GROUPS
+#define MVN_GROUPS 256 // work-groups to aim for
+#endif
+#ifndef MVN_MIN_SLICE
+#define MVN_MIN_SLICE 16 // inputs a slice has at least
+#endif
+// Work-group slices of the inputs: enough work-groups to fill the GPU (rows alone give few for the small F32 matrices), but each slice has at least
+// MVN_MIN_SLICE inputs so the weights are still read from memory about once. Returns the inputs a slice covers, a multiple of NI.
+int mvn_slice(int n, size_t row_groups, int NI) {
+    size_t want = (MVN_GROUPS + row_groups - 1) / row_groups;
+    size_t max_slices = static_cast<size_t>((n + MVN_MIN_SLICE - 1) / MVN_MIN_SLICE);
+    size_t slices = std::max<size_t>(1, std::min(want, max_slices));
+    int per = static_cast<int>((static_cast<size_t>(n) + slices - 1) / slices);
+    return (per + NI - 1) / NI * NI;
+}
+
+template <uint32_t T, int R, int SGS, int SPW, int NI> void mvn_quant(const MvnArgs &a) {
+    constexpr uint32_t xblk = T == T_Q8_0 ? 32 : 256;
+    const size_t groups = (static_cast<size_t>(a.n_rows) + R * SPW - 1) / (R * SPW);
+    const uint8_t *w = a.w;
+    const size_t row_bytes = a.row_bytes;
+    const int8_t *xq = a.q;
+    const float *xd = a.d;
+    float *y = a.y;
+    const uint32_t subs = static_cast<uint32_t>(a.n_in) / 32, n_rows = static_cast<uint32_t>(a.n_rows), n_in = static_cast<uint32_t>(a.n_in), n_all = static_cast<uint32_t>(a.n);
+    const uint32_t *grid = a.grid;
+    const uint32_t slice = static_cast<uint32_t>(a.slice), n_slices = (n_all + slice - 1) / slice;
+    Q().parallel_for(sycl::nd_range<1>(groups * n_slices * SPW * SGS, SPW * SGS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SGS)]] {
+        sycl::sub_group sg = it.get_sub_group();
+        const uint32_t lane = sg.get_local_linear_id();
+        const uint32_t wg = static_cast<uint32_t>(it.get_group(0));
+        const uint32_t rg = wg % static_cast<uint32_t>(groups), sl = wg / static_cast<uint32_t>(groups);
+        const uint32_t row0 = (rg * SPW + sg.get_group_linear_id()) * R;
+        const uint32_t lo_in = sl * slice, hi_in = lo_in + slice < n_all ? lo_in + slice : n_all;
+        auto chunk = [&](auto ni, uint32_t i0) {
+            constexpr int N = decltype(ni)::value;
+            float acc[R][N];
+            for (int r = 0; r < R; r++)
+                for (int k = 0; k < N; k++) acc[r][k] = 0.0f;
+            for (uint32_t sb = lane; sb < subs; sb += SGS) {
+                uint32_t xw[N][8];
+                float dx[N];
+                for (int k = 0; k < N; k++) {
+                    const uint32_t *X = reinterpret_cast<const uint32_t *>(xq + static_cast<size_t>(i0 + k) * n_in + static_cast<size_t>(sb) * 32);
+                    for (int j = 0; j < 8; j++) xw[k][j] = X[j];
+                    dx[k] = xd[static_cast<size_t>(i0 + k) * (n_in / xblk) + sb * 32 / xblk];
+                }
+                for (int r = 0; r < R; r++) {
+                    if (row0 + r >= n_rows) continue;
+                    const Sub s = decode<T>(w + static_cast<size_t>(row0 + r) * row_bytes, sb, grid);
+                    for (int k = 0; k < N; k++) {
+                        int lo = 0, hi = 0;
+                        for (int j = 0; j < 4; j++) lo += dot4(s.w[j], xw[k][j]);
+                        for (int j = 4; j < 8; j++) hi += dot4(s.w[j], xw[k][j]);
+                        acc[r][k] += (s.d * dx[k]) * static_cast<float>(lo * s.lo + hi * s.hi);
+                    }
+                }
+            }
+            for (int r = 0; r < R; r++)
+                for (int k = 0; k < N; k++) {
+                    const float v = sycl::reduce_over_group(sg, acc[r][k], sycl::plus<float>());
+                    if (lane == 0 && row0 + r < n_rows) y[static_cast<size_t>(i0 + k) * n_rows + row0 + r] = v;
+                }
+        };
+        uint32_t i0 = lo_in;
+        for (; i0 + NI <= hi_in; i0 += NI) chunk(std::integral_constant<int, NI>(), i0);
+        if (NI >= 4 && hi_in - i0 >= 2) { chunk(std::integral_constant<int, 2>(), i0); i0 += 2; }
+        if (hi_in - i0 >= 2) { chunk(std::integral_constant<int, 2>(), i0); i0 += 2; }
+        if (hi_in - i0 >= 1) chunk(std::integral_constant<int, 1>(), i0);
+    });
+}
+
+template <int R, int SGS, int SPW, int NI> void mvn_f32_a(const MvnArgs &a) {
+    const size_t groups = (static_cast<size_t>(a.n_rows) + R * SPW - 1) / (R * SPW);
+    const uint8_t *w = a.w;
+    const size_t row_bytes = a.row_bytes;
+    const float *x = a.x;
+    float *y = a.y;
+    const uint32_t subs = static_cast<uint32_t>(a.n_in) / 32, n_rows = static_cast<uint32_t>(a.n_rows), n_in = static_cast<uint32_t>(a.n_in), n_all = static_cast<uint32_t>(a.n);
+    const uint32_t slice = static_cast<uint32_t>(a.slice), n_slices = (n_all + slice - 1) / slice;
+    Q().parallel_for(sycl::nd_range<1>(groups * n_slices * SPW * SGS, SPW * SGS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SGS)]] {
+        sycl::sub_group sg = it.get_sub_group();
+        const uint32_t lane = sg.get_local_linear_id();
+        const uint32_t wg = static_cast<uint32_t>(it.get_group(0));
+        const uint32_t rg = wg % static_cast<uint32_t>(groups), sl = wg / static_cast<uint32_t>(groups);
+        const uint32_t row0 = (rg * SPW + sg.get_group_linear_id()) * R;
+        const uint32_t lo_in = sl * slice, hi_in = lo_in + slice < n_all ? lo_in + slice : n_all;
+        auto chunk = [&](auto ni, uint32_t i0) {
+            constexpr int N = decltype(ni)::value;
+            float acc[R][N];
+            for (int r = 0; r < R; r++)
+                for (int k = 0; k < N; k++) acc[r][k] = 0.0f;
+            for (uint32_t sb = lane; sb < subs; sb += SGS) {
+                sycl::float4 xv[N][8];
+                for (int k = 0; k < N; k++) {
+                    const sycl::float4 *X = reinterpret_cast<const sycl::float4 *>(x + static_cast<size_t>(i0 + k) * n_in) + static_cast<size_t>(sb) * 8;
+                    for (int j = 0; j < 8; j++) xv[k][j] = X[j];
+                }
+                for (int r = 0; r < R; r++) {
+                    if (row0 + r >= n_rows) continue;
+                    const sycl::float4 *W = reinterpret_cast<const sycl::float4 *>(w + static_cast<size_t>(row0 + r) * row_bytes) + static_cast<size_t>(sb) * 8;
+                    for (int k = 0; k < N; k++) {
+                        float sum = 0.0f;
+                        for (int j = 0; j < 8; j++) sum += sycl::dot(W[j], xv[k][j]);
+                        acc[r][k] += sum;
+                    }
+                }
+            }
+            for (int r = 0; r < R; r++)
+                for (int k = 0; k < N; k++) {
+                    const float v = sycl::reduce_over_group(sg, acc[r][k], sycl::plus<float>());
+                    if (lane == 0 && row0 + r < n_rows) y[static_cast<size_t>(i0 + k) * n_rows + row0 + r] = v;
+                }
+        };
+        uint32_t i0 = lo_in;
+        for (; i0 + NI <= hi_in; i0 += NI) chunk(std::integral_constant<int, NI>(), i0);
+        if (hi_in - i0 >= 2) { chunk(std::integral_constant<int, 2>(), i0); i0 += 2; }
+        if (hi_in - i0 >= 1) chunk(std::integral_constant<int, 1>(), i0);
+    });
+}
+
 struct Variant { const char *name; MvFn fn; };
 
 #define QUANT_VARIANTS(T) \
@@ -313,6 +457,8 @@ struct MmArgs {
     float *wdpre;                     // their scales [group][row / 8][sub-block][8]
     int *lopre, *hipre;               // integer scales (first and second 16 values)
     uint32_t n_groups;
+    const uint8_t *const *table2;     // experts, mm_expert only: a second weight table; the work-groups past the first set write y2 with it
+    float *y2;
 };
 typedef void (*MmFn)(const MmArgs &, uint32_t n_tiles);
 
@@ -534,6 +680,449 @@ template <uint32_t T, int TM, int TN, int KB, int WR, int WC, int MAP = 0, int P
         });
     });
 }
+
+// Routed-expert kernel (Y5b): mm_quant with TM = 1, TN = 4, KB = 4, 16 sub-groups of 8 rows, row-wise decode and prefetch, but a
+// sub-group takes up to NT consecutive tiles of one expert and decodes each stage's weights once for all of them (mm_quant
+// decoded them again for every tile). A tile is a leader when the count of tiles of its expert before it is a multiple of NT; the
+// others return. Every output column still sums its 32-value sub-blocks in the same order, so a row does not depend on how the
+// members were split into tiles. With table2 set the launch has twice the row groups: the second half runs the second table into y2.
+template <uint32_t T, int NT, bool SINGLE_ONLY = false, int GRF = (NT == 1 ? 0 : 256)> void mm_expert(const MmArgs &a, uint32_t n_tiles) {
+    constexpr bool Q6 = T == T_Q6_K, Q80 = T == T_Q8_0;
+    constexpr int TN = 4, KB = 4, WR = 16, RR = 8, NA = Q6 ? 2 : 1, SCN = KB * RR, WSW = NA * SCN * 8;
+    const uint32_t n_rg = (a.n_rows + RR - 1) / RR, n_wgr = (n_rg + WR - 1) / WR, sets = a.table2 ? 2 : 1;
+    const MmArgs ar = a;
+    Q().submit([&](sycl::handler &h) {
+        sycl::local_accessor<int8_t, 1> wsb(static_cast<size_t>(WR) * WSW * 4, h);
+        sycl::local_accessor<float, 1> wsd(static_cast<size_t>(WR) * SCN, h);
+        sycl::local_accessor<int, 1> wsc(static_cast<size_t>(WR) * SCN * (Q80 ? 1 : NA), h);
+        const sycl::nd_range<2> range({n_wgr * sets, static_cast<size_t>(n_tiles) * WR * 16}, {1, static_cast<size_t>(WR) * 16});
+        auto kern = [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+            sycl::sub_group sg = it.get_sub_group();
+            const uint32_t lane = sg.get_local_linear_id(), sgi = sg.get_group_linear_id();
+            const uint32_t g = static_cast<uint32_t>(it.get_group(1));
+            const uint32_t set = static_cast<uint32_t>(it.get_group(0)) / n_wgr;
+            const uint32_t rg = (static_cast<uint32_t>(it.get_group(0)) % n_wgr) * WR + sgi;
+            if (rg >= n_rg) return;
+            const TileDesc t0 = tile_of(ar.tiles, ar.n, g);
+            uint32_t before = 0; // tiles of this expert just before g
+            while (ar.tiles && before < g && ar.tiles[4 * (g - 1 - before)] == t0.group) before++;
+            if (before % NT != 0) return;
+            if constexpr (SINGLE_ONLY) // only the tiles of experts with one tile (the others belong to mm_expert_shared)
+                if (ar.tiles && (before != 0 || (g + 1 < n_tiles && ar.tiles[4 * (g + 1)] == t0.group))) return;
+            TileDesc td[NT];
+            uint32_t nt = 0;
+            _Pragma("unroll")
+            for (; nt < NT && g + nt < n_tiles; nt++) {
+                td[nt] = tile_of(ar.tiles, ar.n, g + nt);
+                if (nt > 0 && (!ar.tiles || td[nt].group != t0.group)) break;
+            }
+            const uint8_t *wbase = ar.table ? (set ? ar.table2 : ar.table)[t0.group] : ar.w;
+            float *const yo = set ? ar.y2 : ar.y;
+            const uint32_t row0 = rg * RR, n_rows = ar.n_rows;
+            const uint32_t subs = ar.n_in / 32;
+            const size_t row_bytes = ar.row_bytes;
+
+            auto wsp = wsb.template get_multi_ptr<sycl::access::decorated::no>();
+            uint32_t *W32 = reinterpret_cast<uint32_t *>(wsp.get()) + static_cast<size_t>(sgi) * WSW;
+            float *D = wsd.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * SCN;
+            int *C = wsc.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * SCN * (Q80 ? 1 : NA);
+
+            jm_cf acc[NT][TN];
+            for (int u = 0; u < NT; u++)
+                for (int j = 0; j < TN; j++) mxe::joint_matrix_fill(sg, acc[u][j], 0.0f);
+
+            for (uint32_t sb0 = 0; sb0 < subs; sb0 += KB) {
+                for (uint32_t uu = lane; uu < static_cast<uint32_t>(SCN); uu += 16) {
+                    const uint32_t r = uu / KB, s = uu % KB, u = s * RR + r, sbi = sb0 + s, gr = row0 + r;
+                    Sub d;
+                    if (gr < n_rows && sbi < subs) {
+                        d = decode<T>(wbase + static_cast<size_t>(gr) * row_bytes, sbi, ar.grid);
+                    } else {
+                        for (int k = 0; k < 8; k++) d.w[k] = 0;
+                        d.lo = d.hi = 0;
+                        d.d = 0.0f;
+                    }
+                    D[u] = d.d;
+                    if constexpr (Q6) {
+                        uint32_t *lo = W32 + static_cast<size_t>(s * RR + r) * 8, *hi = lo + static_cast<size_t>(SCN) * 8;
+                        for (int k = 0; k < 4; k++) { lo[k] = d.w[k]; lo[4 + k] = 0; hi[k] = 0; hi[4 + k] = d.w[4 + k]; }
+                        C[u] = d.lo;
+                        C[SCN + u] = d.hi;
+                    } else {
+                        uint32_t *o = W32 + static_cast<size_t>(u) * 8;
+                        for (int k = 0; k < 8; k++) o[k] = d.w[k];
+                        if constexpr (!Q80) C[u] = d.lo;
+                    }
+                }
+                if (sb0 + 2 * KB <= subs) {
+                    _Pragma("unroll")
+                    for (uint32_t u = 0; u < NT; u++) {
+                        if (u >= nt) continue;
+                        const uint32_t nl = sycl::min(static_cast<uint32_t>(TN), (td[u].count + 15) / 16);
+                        for (uint32_t j = 0; j < nl; j++) {
+                            const size_t blk = static_cast<size_t>(g + u) * 4 + j;
+                            mxe::joint_matrix_prefetch<KB * 8, 64>(sg, reinterpret_cast<const int8_t *>(ar.bp) + (blk * subs + sb0 + KB) * 512, 64, mxe::layout::row_major,
+                                                                   sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::prefetch_hint_L1});
+                        }
+                    }
+                }
+                sycl::group_barrier(sg);
+                const uint32_t nsb = sycl::min(static_cast<uint32_t>(KB), subs - sb0);
+                for (uint32_t s = 0; s < nsb; s++) {
+                    const uint32_t sb = sb0 + s;
+                    jm_a am[NA];
+                    for (int na = 0; na < NA; na++)
+                        mxe::joint_matrix_load(sg, am[na], wsp + (static_cast<size_t>(sgi) * WSW + static_cast<size_t>((na * KB + s) * RR) * 8) * 4, 32);
+                    _Pragma("unroll")
+                    for (uint32_t u = 0; u < NT; u++) {
+                        if (u >= nt) continue;
+                        const uint32_t nl = sycl::min(static_cast<uint32_t>(TN), (td[u].count + 15) / 16);
+                        jm_b bj[TN];
+                        float dxj[TN];
+                        for (int j = 0; j < TN; j++) {
+                            if (static_cast<uint32_t>(j) >= nl) continue;
+                            const size_t blk = static_cast<size_t>(g + u) * 4 + j;
+                            mxe::joint_matrix_load(sg, bj[j], sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(reinterpret_cast<const int8_t *>(ar.bp) + (blk * subs + sb) * 512), 64);
+                            dxj[j] = ar.dp[(blk * subs + sb) * 16 + lane];
+                        }
+                        for (int j = 0; j < TN; j++) {
+                            if (static_cast<uint32_t>(j) >= nl) continue;
+                            jm_b &b = bj[j];
+                            const float dx = dxj[j];
+                            jm_ci mc;
+                            mxe::joint_matrix_fill(sg, mc, 0);
+                            mxe::joint_matrix_mad(sg, mc, am[0], b, mc);
+                            auto wm = sycl::ext::oneapi::detail::get_wi_data(sg, mc);
+                            auto wa = sycl::ext::oneapi::detail::get_wi_data(sg, acc[u][j]);
+                            const float *Ds = D + s * RR;
+                            if constexpr (Q6) {
+                                jm_ci mh;
+                                mxe::joint_matrix_fill(sg, mh, 0);
+                                mxe::joint_matrix_mad(sg, mh, am[1], b, mh);
+                                auto wh = sycl::ext::oneapi::detail::get_wi_data(sg, mh);
+                                const int *Cs = C + s * RR;
+                                for (int e = 0; e < 8; e++) {
+                                    const int v = static_cast<int>(wm[e]) * Cs[e] + static_cast<int>(wh[e]) * Cs[SCN + e];
+                                    wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
+                                }
+                            } else {
+                                const int *Cs = C + s * RR;
+                                for (int e = 0; e < 8; e++) {
+                                    int v = static_cast<int>(wm[e]);
+                                    if constexpr (!Q80) v *= Cs[e];
+                                    wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
+                                }
+                            }
+                        }
+                    }
+                }
+                sycl::group_barrier(sg);
+            }
+            _Pragma("unroll")
+                    for (uint32_t u = 0; u < NT; u++) {
+                        if (u >= nt) continue;
+                const uint32_t nl = sycl::min(static_cast<uint32_t>(TN), (td[u].count + 15) / 16);
+                for (int j = 0; j < TN; j++) {
+                    if (static_cast<uint32_t>(j) >= nl) continue;
+                    const uint32_t col = j * 16 + lane;
+                    if (col >= td[u].count) continue;
+                    const uint32_t m = td[u].m0 + col, orow = ar.out_idx ? ar.out_idx[m] : m;
+                    auto wa = sycl::ext::oneapi::detail::get_wi_data(sg, acc[u][j]);
+                    store8(yo + static_cast<size_t>(orow) * ar.y_stride + row0, wa, row0, n_rows);
+                }
+            }
+        };
+        // GRF 0: the default register file (128 GRFs of 64 bytes on Xe2: the 4 accumulators of a tile are 4 x 8 = 32 GRFs, NT tiles 32 x NT);
+        // else the large-GRF mode with that many registers a thread (half the resident threads at 256).
+        if constexpr (GRF == 0) h.parallel_for(range, kern);
+        else h.parallel_for(range, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<GRF>}, kern);
+    });
+}
+
+// Routed experts with several tiles (Y5b): a work-group of 16 sub-groups = RGS = 4 row groups (32 rows) x up to NTS = 4 tiles of one
+// expert. The 256 threads decode a stage's weights of the 32 rows once into local memory (one item each), a work-group barrier,
+// then the sub-group (row group, tile) runs the matrix steps for its tile with the shared A operands; so an expert's weights are
+// decoded once per chain of 4 tiles instead of once per tile. Handles the chains of experts with more than one tile
+// (mm_expert<T, 1, true> takes the others); a dense call (no tiles) is left to it. Same per-column math as mm_expert.
+template <uint32_t T, int KB> void mm_expert_shared(const MmArgs &a, uint32_t n_tiles) {
+    constexpr bool Q6 = T == T_Q6_K, Q80 = T == T_Q8_0;
+    constexpr int RGS = 4, NTS = 4, TN = 4, RR = 8, NA = Q6 ? 2 : 1, SCN = KB * RR, WSW = NA * SCN * 8, WG = RGS * NTS * 16;
+    static_assert(RGS * SCN == 256, "one decode item a thread");
+    if (!a.tiles) return;
+    const uint32_t n_rg = (a.n_rows + RR - 1) / RR, n_wgr = (n_rg + RGS - 1) / RGS, sets = a.table2 ? 2 : 1;
+    const MmArgs ar = a;
+    Q().submit([&](sycl::handler &h) {
+        sycl::local_accessor<int8_t, 1> wsb(static_cast<size_t>(RGS) * WSW * 4, h);
+        sycl::local_accessor<float, 1> wsd(static_cast<size_t>(RGS) * SCN, h);
+        sycl::local_accessor<int, 1> wsc(static_cast<size_t>(RGS) * SCN * (Q80 ? 1 : NA), h);
+        h.parallel_for(sycl::nd_range<2>({n_wgr * sets, static_cast<size_t>(n_tiles) * WG}, {1, static_cast<size_t>(WG)}),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+            sycl::sub_group sg = it.get_sub_group();
+            const uint32_t lane = sg.get_local_linear_id(), sgi = sg.get_group_linear_id(), tid = static_cast<uint32_t>(it.get_local_linear_id());
+            const uint32_t g = static_cast<uint32_t>(it.get_group(1));
+            const uint32_t set = static_cast<uint32_t>(it.get_group(0)) / n_wgr, rgbase = (static_cast<uint32_t>(it.get_group(0)) % n_wgr) * RGS;
+            const TileDesc t0 = tile_of(ar.tiles, ar.n, g);
+            uint32_t before = 0; // tiles of this expert just before g
+            while (before < g && ar.tiles[4 * (g - 1 - before)] == t0.group) before++;
+            const bool next_same = g + 1 < n_tiles && ar.tiles[4 * (g + 1)] == t0.group;
+            if (before % NTS != 0 || (before == 0 && !next_same)) return; // a follower, or an expert with one tile; uniform over the work-group
+            uint32_t nt = 1;
+            while (nt < NTS && g + nt < n_tiles && ar.tiles[4 * (g + nt)] == t0.group) nt++;
+            const uint32_t rgi = sgi % RGS, ti = sgi / RGS, rg = rgbase + rgi;
+            const bool act = ti < nt && rg < n_rg;
+            const TileDesc td = tile_of(ar.tiles, ar.n, g + (ti < nt ? ti : 0));
+            const uint32_t nl = sycl::min(static_cast<uint32_t>(TN), (td.count + 15) / 16);
+            const uint8_t *wbase = (set ? ar.table2 : ar.table)[t0.group];
+            float *const yo = set ? ar.y2 : ar.y;
+            const uint32_t row0 = rg * RR, n_rows = ar.n_rows, subs = ar.n_in / 32;
+            const size_t row_bytes = ar.row_bytes;
+
+            auto wsp = wsb.template get_multi_ptr<sycl::access::decorated::no>();
+            uint32_t *Wall = reinterpret_cast<uint32_t *>(wsp.get());
+            float *Dall = wsd.template get_multi_ptr<sycl::access::decorated::no>().get();
+            int *Call = wsc.template get_multi_ptr<sycl::access::decorated::no>().get();
+            const uint32_t dg = tid / SCN, du = tid % SCN, dr = du / KB, ds = du % KB, dgr = (rgbase + dg) * RR + dr; // this thread's decode item
+
+            jm_cf acc[TN];
+            for (int j = 0; j < TN; j++) mxe::joint_matrix_fill(sg, acc[j], 0.0f);
+
+            for (uint32_t sb0 = 0; sb0 < subs; sb0 += KB) {
+                {
+                    const uint32_t u = ds * RR + dr, sbi = sb0 + ds;
+                    Sub d;
+                    if (dgr < n_rows && sbi < subs) {
+                        d = decode<T>(wbase + static_cast<size_t>(dgr) * row_bytes, sbi, ar.grid);
+                    } else {
+                        for (int k = 0; k < 8; k++) d.w[k] = 0;
+                        d.lo = d.hi = 0;
+                        d.d = 0.0f;
+                    }
+                    uint32_t *W32 = Wall + static_cast<size_t>(dg) * WSW;
+                    Dall[dg * SCN + u] = d.d;
+                    int *C = Call + static_cast<size_t>(dg) * SCN * (Q80 ? 1 : NA);
+                    if constexpr (Q6) {
+                        uint32_t *lo = W32 + static_cast<size_t>(u) * 8, *hi = lo + static_cast<size_t>(SCN) * 8;
+                        for (int k = 0; k < 4; k++) { lo[k] = d.w[k]; lo[4 + k] = 0; hi[k] = 0; hi[4 + k] = d.w[4 + k]; }
+                        C[u] = d.lo;
+                        C[SCN + u] = d.hi;
+                    } else {
+                        uint32_t *o = W32 + static_cast<size_t>(u) * 8;
+                        for (int k = 0; k < 8; k++) o[k] = d.w[k];
+                        if constexpr (!Q80) C[u] = d.lo;
+                    }
+                }
+                if (act && sb0 + 2 * KB <= subs) {
+                    for (uint32_t j = 0; j < nl; j++) {
+                        const size_t blk = static_cast<size_t>(g + ti) * 4 + j;
+                        for (int pr = 0; pr < KB * 8; pr += 32) // at most 32 rows a prefetch
+                            mxe::joint_matrix_prefetch<32, 64>(sg, reinterpret_cast<const int8_t *>(ar.bp) + (blk * subs + sb0 + KB) * 512 + pr * 64, 64, mxe::layout::row_major,
+                                                               sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::prefetch_hint_L1});
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (act) {
+                    const float *D = Dall + rgi * SCN;
+                    const int *C = Call + static_cast<size_t>(rgi) * SCN * (Q80 ? 1 : NA);
+                    const uint32_t nsb = sycl::min(static_cast<uint32_t>(KB), subs - sb0);
+                    for (uint32_t s = 0; s < nsb; s++) {
+                        const uint32_t sb = sb0 + s;
+                        jm_a am[NA];
+                        for (int na = 0; na < NA; na++)
+                            mxe::joint_matrix_load(sg, am[na], wsp + (static_cast<size_t>(rgi) * WSW + static_cast<size_t>((na * KB + s) * RR) * 8) * 4, 32);
+                        jm_b bj[TN];
+                        float dxj[TN];
+                        for (int j = 0; j < TN; j++) {
+                            if (static_cast<uint32_t>(j) >= nl) continue;
+                            const size_t blk = static_cast<size_t>(g + ti) * 4 + j;
+                            mxe::joint_matrix_load(sg, bj[j], sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(reinterpret_cast<const int8_t *>(ar.bp) + (blk * subs + sb) * 512), 64);
+                            dxj[j] = ar.dp[(blk * subs + sb) * 16 + lane];
+                        }
+                        for (int j = 0; j < TN; j++) {
+                            if (static_cast<uint32_t>(j) >= nl) continue;
+                            jm_b &b = bj[j];
+                            const float dx = dxj[j];
+                            jm_ci mc;
+                            mxe::joint_matrix_fill(sg, mc, 0);
+                            mxe::joint_matrix_mad(sg, mc, am[0], b, mc);
+                            auto wm = sycl::ext::oneapi::detail::get_wi_data(sg, mc);
+                            auto wa = sycl::ext::oneapi::detail::get_wi_data(sg, acc[j]);
+                            const float *Ds = D + s * RR;
+                            if constexpr (Q6) {
+                                jm_ci mh;
+                                mxe::joint_matrix_fill(sg, mh, 0);
+                                mxe::joint_matrix_mad(sg, mh, am[1], b, mh);
+                                auto wh = sycl::ext::oneapi::detail::get_wi_data(sg, mh);
+                                const int *Cs = C + s * RR;
+                                for (int e = 0; e < 8; e++) {
+                                    const int v = static_cast<int>(wm[e]) * Cs[e] + static_cast<int>(wh[e]) * Cs[SCN + e];
+                                    wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
+                                }
+                            } else {
+                                const int *Cs = C + s * RR;
+                                for (int e = 0; e < 8; e++) {
+                                    int v = static_cast<int>(wm[e]);
+                                    if constexpr (!Q80) v *= Cs[e];
+                                    wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
+                                }
+                            }
+                        }
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            if (act) {
+                for (int j = 0; j < TN; j++) {
+                    if (static_cast<uint32_t>(j) >= nl) continue;
+                    const uint32_t col = j * 16 + lane;
+                    if (col >= td.count) continue;
+                    const uint32_t m = td.m0 + col, orow = ar.out_idx ? ar.out_idx[m] : m;
+                    auto wa = sycl::ext::oneapi::detail::get_wi_data(sg, acc[j]);
+                    store8(yo + static_cast<size_t>(orow) * ar.y_stride + row0, wa, row0, n_rows);
+                }
+            }
+        });
+    });
+}
+
+// Sweep-only variant (not the default, which is mm_expert<T, 1>): single-tile experts and multi-tile chains in two launches.
+template <uint32_t T> void mm_expert_hybrid(const MmArgs &a, uint32_t n_tiles) {
+    mm_expert<T, 1, true>(a, n_tiles);
+    mm_expert_shared<T, 8>(a, n_tiles);
+}
+
+// Decode-once for the down projection (Y5b round 2): a work-group of WR independent sub-groups, each owning 8 weight rows. A sub-group
+// decodes its rows over the whole K (n_in) once into its own local memory (no work-group barrier), then runs EVERY tile of the expert
+// one after the other (tile loop outside the K loop, one tile's 4 accumulators = 32 GRFs live, default register file), so the decode is
+// paid once per expert instead of once per tile. Local memory a sub-group: NA * subs * 8 rows * 32 B of int8 + subs * 8 * 4 B of scales
+// + NA * subs * 8 * 4 B of integer scales (n_in = 512, IQ4_XS: 4096 + 512 + 512 = 5,120 B; Q6_K, two A halves: 8,192 + 512 + 1,024 B; the
+// gate/up K of 2,048 is four times that). Per column the math is mm_expert's (the same 32-value sub-blocks in the same order), so rows
+// do not depend on the tile split. MULTI_ONLY: only experts with more than one tile (mm_expert<T, 1, true> takes the others); a dense
+// call (no tiles) is then left to it. Same fused-table support as mm_expert.
+template <uint32_t T, int WR, bool MULTI_ONLY> void mm_expert_down(const MmArgs &a, uint32_t n_tiles) {
+    constexpr bool Q6 = T == T_Q6_K, Q80 = T == T_Q8_0;
+    constexpr int RR = 8, NA = Q6 ? 2 : 1, TN = 4;
+    if (MULTI_ONLY && !a.tiles) return;
+    const uint32_t subs = a.n_in / 32, SCN = subs * RR;
+    const uint32_t n_rg = (a.n_rows + RR - 1) / RR, n_wgr = (n_rg + WR - 1) / WR, sets = a.table2 ? 2 : 1;
+    const size_t a_bytes = static_cast<size_t>(NA) * SCN * 32, d_n = SCN, c_n = Q80 ? 1 : static_cast<size_t>(NA) * SCN;
+    const MmArgs ar = a;
+    Q().submit([&](sycl::handler &h) {
+        sycl::local_accessor<int8_t, 1> wsb(WR * a_bytes, h);
+        sycl::local_accessor<float, 1> wsd(WR * d_n, h);
+        sycl::local_accessor<int, 1> wsc(WR * c_n, h);
+        h.parallel_for(sycl::nd_range<2>({n_wgr * sets, static_cast<size_t>(n_tiles) * WR * 16}, {1, static_cast<size_t>(WR) * 16}),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+            sycl::sub_group sg = it.get_sub_group();
+            const uint32_t lane = sg.get_local_linear_id(), sgi = sg.get_group_linear_id();
+            const uint32_t g = static_cast<uint32_t>(it.get_group(1));
+            const uint32_t set = static_cast<uint32_t>(it.get_group(0)) / n_wgr;
+            const uint32_t rg = (static_cast<uint32_t>(it.get_group(0)) % n_wgr) * WR + sgi;
+            if (rg >= n_rg) return;
+            const TileDesc t0 = tile_of(ar.tiles, ar.n, g);
+            uint32_t before = 0;
+            while (ar.tiles && before < g && ar.tiles[4 * (g - 1 - before)] == t0.group) before++;
+            if (before != 0) return; // only the first tile of an expert starts its chain
+            uint32_t nt = 1;
+            while (ar.tiles && g + nt < n_tiles && ar.tiles[4 * (g + nt)] == t0.group) nt++;
+            if (MULTI_ONLY && nt < 2) return;
+            const uint8_t *wbase = ar.table ? (set ? ar.table2 : ar.table)[t0.group] : ar.w;
+            float *const yo = set ? ar.y2 : ar.y;
+            const uint32_t row0 = rg * RR, n_rows = ar.n_rows;
+            const size_t row_bytes = ar.row_bytes;
+
+            auto wsp = wsb.template get_multi_ptr<sycl::access::decorated::no>();
+            uint32_t *W32 = reinterpret_cast<uint32_t *>(wsp.get()) + static_cast<size_t>(sgi) * (a_bytes / 4);
+            float *D = wsd.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * d_n;
+            int *C = wsc.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * c_n;
+            for (uint32_t uu = lane; uu < SCN; uu += 16) { // row-wise: consecutive lanes take consecutive sub-blocks of one row
+                const uint32_t r = uu / subs, s = uu % subs, u = s * RR + r, gr = row0 + r;
+                Sub d;
+                if (gr < n_rows) {
+                    d = decode<T>(wbase + static_cast<size_t>(gr) * row_bytes, s, ar.grid);
+                } else {
+                    for (int k = 0; k < 8; k++) d.w[k] = 0;
+                    d.lo = d.hi = 0;
+                    d.d = 0.0f;
+                }
+                D[u] = d.d;
+                if constexpr (Q6) {
+                    uint32_t *lo = W32 + static_cast<size_t>(u) * 8, *hi = lo + static_cast<size_t>(SCN) * 8;
+                    for (int k = 0; k < 4; k++) { lo[k] = d.w[k]; lo[4 + k] = 0; hi[k] = 0; hi[4 + k] = d.w[4 + k]; }
+                    C[u] = d.lo;
+                    C[SCN + u] = d.hi;
+                } else {
+                    uint32_t *o = W32 + static_cast<size_t>(u) * 8;
+                    for (int k = 0; k < 8; k++) o[k] = d.w[k];
+                    if constexpr (!Q80) C[u] = d.lo;
+                }
+            }
+            sycl::group_barrier(sg);
+            for (uint32_t tt = 0; tt < nt; tt++) {
+                const TileDesc td = tile_of(ar.tiles, ar.n, g + tt);
+                const uint32_t nl = sycl::min(static_cast<uint32_t>(TN), (td.count + 15) / 16);
+                jm_cf acc[TN];
+                for (int j = 0; j < TN; j++) mxe::joint_matrix_fill(sg, acc[j], 0.0f);
+                for (uint32_t s = 0; s < subs; s++) {
+                    jm_a am[NA];
+                    for (int na = 0; na < NA; na++)
+                        mxe::joint_matrix_load(sg, am[na], wsp + (static_cast<size_t>(sgi) * (a_bytes / 4) + static_cast<size_t>(na * subs + s) * RR * 8) * 4, 32);
+                    jm_b bj[TN];
+                    float dxj[TN];
+                    for (int j = 0; j < TN; j++) {
+                        if (static_cast<uint32_t>(j) >= nl) continue;
+                        const size_t blk = static_cast<size_t>(g + tt) * 4 + j;
+                        mxe::joint_matrix_load(sg, bj[j], sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(reinterpret_cast<const int8_t *>(ar.bp) + (blk * subs + s) * 512), 64);
+                        dxj[j] = ar.dp[(blk * subs + s) * 16 + lane];
+                    }
+                    for (int j = 0; j < TN; j++) {
+                        if (static_cast<uint32_t>(j) >= nl) continue;
+                        jm_b &b = bj[j];
+                        const float dx = dxj[j];
+                        jm_ci mc;
+                        mxe::joint_matrix_fill(sg, mc, 0);
+                        mxe::joint_matrix_mad(sg, mc, am[0], b, mc);
+                        auto wm = sycl::ext::oneapi::detail::get_wi_data(sg, mc);
+                        auto wa = sycl::ext::oneapi::detail::get_wi_data(sg, acc[j]);
+                        const float *Ds = D + s * RR;
+                        if constexpr (Q6) {
+                            jm_ci mh;
+                            mxe::joint_matrix_fill(sg, mh, 0);
+                            mxe::joint_matrix_mad(sg, mh, am[1], b, mh);
+                            auto wh = sycl::ext::oneapi::detail::get_wi_data(sg, mh);
+                            const int *Cs = C + s * RR;
+                            for (int e = 0; e < 8; e++) {
+                                const int v = static_cast<int>(wm[e]) * Cs[e] + static_cast<int>(wh[e]) * Cs[SCN + e];
+                                wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
+                            }
+                        } else {
+                            const int *Cs = C + s * RR;
+                            for (int e = 0; e < 8; e++) {
+                                int v = static_cast<int>(wm[e]);
+                                if constexpr (!Q80) v *= Cs[e];
+                                wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
+                            }
+                        }
+                    }
+                }
+                for (int j = 0; j < TN; j++) {
+                    if (static_cast<uint32_t>(j) >= nl) continue;
+                    const uint32_t col = j * 16 + lane;
+                    if (col >= td.count) continue;
+                    const uint32_t m = td.m0 + col, orow = ar.out_idx ? ar.out_idx[m] : m;
+                    auto wa = sycl::ext::oneapi::detail::get_wi_data(sg, acc[j]);
+                    store8(yo + static_cast<size_t>(orow) * ar.y_stride + row0, wa, row0, n_rows);
+                }
+            }
+        });
+    });
+}
+
+// Sweep-only: single-tile experts with mm_expert<T, 1, true>, the others with the decode-once-over-K kernel.
+template <uint32_t T, int WR> void mm_expert_down_hybrid(const MmArgs &a, uint32_t n_tiles) {
+    mm_expert<T, 1, true>(a, n_tiles);
+    mm_expert_down<T, WR, true>(a, n_tiles);
+}
+
 
 // F32 weights on float input: a classic register-tiled product, 64 rows by 64 members a work-group of 256 threads (a 4 x 4
 // block each), the k loop in fma order per output, K stepping 16 through local memory.
@@ -779,9 +1368,14 @@ struct MmVariant { const char *name; MmFn fn; bool pre; uint32_t rr; }; // rr: r
 #define MMFK(T, TM, TN, KB, WR, WC) {"fused " #TM "x" #TN " kb" #KB " wg" #WR "x" #WC " prefetch rowwise", mm_quant<T, TM, TN, KB, WR, WC, 1, 1>, false, 0}
 // R: row-wise decode without the prefetch
 #define MMFR(T, TM, TN, KB, WR, WC) {"fused " #TM "x" #TN " kb" #KB " wg" #WR "x" #WC " rowwise", mm_quant<T, TM, TN, KB, WR, WC, 1, 0>, false, 0}
+#define MMN(T, NT) {"expert 1x4 x" #NT " tiles kb4 wg16x1", mm_expert<T, NT>, false, 0}
+#define MMN2(T, GRF) {"expert 1x4 x2 tiles kb4 wg16x1 grf" #GRF " (sweep only)", mm_expert<T, 2, false, GRF>, false, 0}
+#define MMD(T, WR) {"expert decode-once over K, wg" #WR " (sweep only)", mm_expert_down<T, WR, false>, false, 0}
+#define MMDH(T, WR) {"expert single-tile 1x4 + decode-once over K wg" #WR " (sweep only)", mm_expert_down_hybrid<T, WR>, false, 0}
+#define MMH(T) {"expert hybrid: single-tile 1x4 + shared decode 4 rows x 4 tiles", mm_expert_hybrid<T>, false, 0}
 #define MM_QUANT_VARIANTS(T) MMR(T, 1, 4, 8, 1), MMR(T, 2, 2, 4, 2), MMU(T, 2, 2, 4, 2, 4), MMR(T, 2, 4, 4, 1), MMR(T, 4, 2, 4, 1), \
     MMF(T, 1, 4, 4, 2), MMF(T, 1, 4, 16, 1), MMFP(T, 1, 4, 4, 16, 1), MMFP(T, 1, 4, 2, 16, 1), MMFK(T, 1, 4, 4, 16, 1), MMF(T, 2, 2, 4, 2), MMF(T, 2, 4, 4, 1), \
-    MMFK(T, 1, 4, 4, 8, 1), MMFK(T, 1, 4, 4, 4, 1), MMFK(T, 1, 4, 2, 16, 1), MMFR(T, 1, 4, 4, 16, 1)
+    MMFK(T, 1, 4, 4, 8, 1), MMFK(T, 1, 4, 4, 4, 1), MMFK(T, 1, 4, 2, 16, 1), MMFR(T, 1, 4, 4, 16, 1), MMN(T, 1), MMH(T), MMN2(T, 256), MMN2(T, 128), MMD(T, 1), MMD(T, 2), MMDH(T, 1), MMDH(T, 2)
 const MmVariant mv_q8_0[] = {MM_QUANT_VARIANTS(T_Q8_0)};
 const MmVariant mv_iq3_s[] = {MM_QUANT_VARIANTS(T_IQ3_S)};
 const MmVariant mv_iq4_xs[] = {MM_QUANT_VARIANTS(T_IQ4_XS)};
@@ -789,7 +1383,7 @@ const MmVariant mv_q6_k[] = {MM_QUANT_VARIANTS(T_Q6_K)};
 const MmVariant mv_f32b[] = {{"64x64 k16 4x4", mm_f32, false, 0}, {"thin 8 rows a sub-group", mm_f32_thin, false, 0}};
 // Defaults (index into the tables above): the "pre" kernel for large batches, the "fused" one for small ones. The table's first
 // five entries are "pre", the last three "fused" for every quantized type.
-constexpr int MM_PRE_DEF = 1, MM_FUSED_DEF = 5, MM_FUSED_EXPERT_DEF = 9, MM_DEF_F32 = 0;
+constexpr int MM_PRE_DEF = 1, MM_FUSED_DEF = 5, MM_FUSED_EXPERT_DEF = 16, MM_DEF_F32 = 0;
 
 const MmVariant *mm_table(uint32_t type, int *n, int *def) {
     switch (type) {
@@ -912,12 +1506,15 @@ void sk_mm_experts_variant(uint32_t type, int v, const void *const *table, const
     mm_run(type, v, a, static_cast<uint32_t>(n_tiles));
 }
 
+static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n);
+
 void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n) {
+    if (n == 1) {
+        sk_mv(type, w, row_bytes, x, q, d, y, n_in, n_rows);
+        return;
+    }
     if (n < SK_MM_MIN_N) {
-        const size_t dstride = type == T_Q8_0 ? n_in / 32 : n_in / 256;
-        for (int t = 0; t < n; t++)
-            sk_mv(type, w, row_bytes, x ? x + static_cast<size_t>(t) * n_in : nullptr, q ? q + static_cast<size_t>(t) * n_in : nullptr, d ? d + t * dstride : nullptr,
-                  y + static_cast<size_t>(t) * n_rows, n_in, n_rows);
+        sk_mv_small(type, w, row_bytes, x, q, d, y, n_in, n_rows, n);
         return;
     }
     sk_mm_variant(type, mm_pick(type, static_cast<uint32_t>(n), row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), false), w, row_bytes, x, q, d, y, n_in, n_rows, n);
@@ -938,6 +1535,30 @@ void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tile
     int v = mm_pick(type, members / groups, row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), true);
     if (!compact && type != T_F32 && v == MM_PRE_DEF) v = MM_FUSED_EXPERT_DEF;
     sk_mm_experts_variant(type, v, table, tiles, n_tiles, in_idx, out_idx, row_bytes, x, q, d, y, n_in, n_rows, y_stride);
+}
+
+void sk_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *table_a, const void *const *table_b, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx,
+                    const uint32_t *out_idx, size_t row_bytes_a, size_t row_bytes_b, const float *x, const int8_t *q, const float *d, float *y_a, float *y_b, int n_in, int n_rows, int y_stride) {
+    uint32_t members = 0, groups = 1;
+    for (int i = 0; i < n_tiles; i++) {
+        members += tiles[4 * i + 2];
+        groups = std::max(groups, tiles[4 * i] + 1);
+    }
+    const int v = mm_pick(type_a, members / groups, row_bytes_a * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), true);
+    // two launches unless both tables are one type and row size and the fused-expert kernel is the pick (not the decoded-weights design or F32)
+    if (type_a != type_b || row_bytes_a != row_bytes_b || type_a == T_F32 || v != MM_FUSED_EXPERT_DEF) {
+        sk_mm_experts(type_a, table_a, tiles, n_tiles, in_idx, out_idx, row_bytes_a, x, q, d, y_a, n_in, n_rows, y_stride);
+        sk_mm_experts(type_b, table_b, tiles, n_tiles, in_idx, out_idx, row_bytes_b, x, q, d, y_b, n_in, n_rows, y_stride);
+        return;
+    }
+    MmArgs a = {};
+    a.table = reinterpret_cast<const uint8_t *const *>(table_a);
+    a.table2 = reinterpret_cast<const uint8_t *const *>(table_b);
+    a.tiles = tiles; a.in_idx = in_idx; a.out_idx = out_idx;
+    a.x = x; a.q = q; a.d = d; a.y = y_a; a.y2 = y_b;
+    a.row_bytes = row_bytes_a;
+    a.n_in = n_in; a.n_rows = n_rows; a.y_stride = y_stride;
+    mm_run(type_a, v, a, static_cast<uint32_t>(n_tiles));
 }
 
 int sk_mv_variants(uint32_t type) {
@@ -974,6 +1595,38 @@ void sk_mv_variant(uint32_t type, int v, const void *w, size_t row_bytes, const 
 
 void sk_mv(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows) {
     sk_mv_variant(type, sk_mv_default(type), w, row_bytes, x, q, d, y, n_in, n_rows);
+}
+
+#ifndef MVN_F32_R
+#define MVN_F32_R 2
+#endif
+#ifndef MVN_F32_N
+#define MVN_F32_N 2
+#endif
+#ifndef MVN_ROWS
+#define MVN_ROWS 4
+#endif
+// n inputs (1 < n < SK_MM_MIN_N) with sk_mv's default layout and summation order (see mvn_quant). Inputs and outputs as sk_mm.
+static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n) {
+    const uint8_t *wp = static_cast<const uint8_t *>(w);
+    if (n_in % 64 != 0) die("sycl kernels: n_in %d is not a multiple of 64", n_in);
+    if (reinterpret_cast<uintptr_t>(wp) % 4 != 0 || row_bytes % 2 != 0) die("sycl kernels: weights are not word aligned");
+    if (type == T_F32 && (reinterpret_cast<uintptr_t>(wp) % 16 != 0 || row_bytes % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0))
+        die("sycl kernels: f32 weights or input are not 16-byte aligned");
+    MvnArgs a = {wp, row_bytes, x, q, d, y, n_in, n_rows, n, 0, nullptr};
+    // The lane mapping of the defaults of table() (Q8_0 and IQ3_S sg32, IQ4_XS and Q6_K sg16, F32 "A" sg16) fixes each row's summation order; the rows a
+    // sub-group takes do not, so the quantized types take MVN_ROWS rows (the inputs are loaded once for all of them) where sk_mv takes 1 (Q8_0, IQ3_S, Q6_K).
+    switch (type) {
+        case T_Q8_0: a.slice = mvn_slice(n, (n_rows + 7) / 8, 2); mvn_quant<T_Q8_0, 4, 32, 2, 2>(a); break;
+        case T_IQ3_S: { // no dense IQ3_S matrix in the model (its routed experts take sk_mm_experts); the multi-input kernel spills at SIMD32, so each input runs sk_mv
+            for (int t = 0; t < n; t++) sk_mv(type, w, row_bytes, nullptr, q + static_cast<size_t>(t) * n_in, d + static_cast<size_t>(t) * (n_in / 256), y + static_cast<size_t>(t) * n_rows, n_in, n_rows);
+            break;
+        }
+        case T_IQ4_XS: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_IQ4_XS, 4, 16, 4, 4>(a); break;
+        case T_Q6_K: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_Q6_K, MVN_ROWS, 16, 4, 4>(a); break;
+        case T_F32: a.slice = mvn_slice(n, (n_rows + 4 * MVN_F32_R - 1) / (4 * MVN_F32_R), MVN_F32_N); mvn_f32_a<MVN_F32_R, 16, 4, MVN_F32_N>(a); break;
+        default: die("sycl kernels: no matrix kernel for weight type %u", type);
+    }
 }
 
 void sk_wait(void) {

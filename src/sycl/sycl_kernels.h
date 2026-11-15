@@ -44,6 +44,12 @@ void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const
 #define SK_TILE 64
 void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
                    size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride);
+// Two matrices of the routed experts on the same inputs and tiles in one launch (Y5b: gate and up): weights table_a / table_b of types
+// type_a / type_b (rows row_bytes_a / row_bytes_b apart), outputs y_a / y_b; every value equals what two sk_mm_experts calls write. One
+// fused launch (one pack of the inputs) when both are one type and row size and the fused-expert kernel is the pick; else two launches.
+// The inputs must be quantized in a format both types read (the model's gate and up share a type: the engine rejects others at load).
+void sk_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *table_a, const void *const *table_b, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx,
+                    const uint32_t *out_idx, size_t row_bytes_a, size_t row_bytes_b, const float *x, const int8_t *q, const float *d, float *y_a, float *y_b, int n_in, int n_rows, int y_stride);
 // The same with a chosen kernel configuration v, 0 <= v < sk_mm_variants(type) (the name lists the design and tile shape);
 // sk_mm and sk_mm_experts pick one from the batch size (sk_mm_default is the one for large batches).
 int sk_mm_variants(uint32_t type);
@@ -52,10 +58,13 @@ int sk_mm_default(uint32_t type);
 void sk_mm_variant(uint32_t type, int v, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n);
 void sk_mm_experts_variant(uint32_t type, int v, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
                            size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride);
+// The key the cache orders experts by (Y5b): the persistent counts first, this session's token counts break ties.
+static inline uint64_t sk_order_key(uint32_t persistent_count, uint32_t session_heat) { return ((uint64_t)persistent_count << 32) | session_heat; }
 // Frees the batch kernels' device scratch (tests: the next call then allocates exactly what it needs).
 void sk_mm_reset_scratch(void);
-// Batches below this many inputs: sk_mm runs sk_mv per input (measured, results.md SYCL Y2).
-#define SK_MM_MIN_N 3
+// Batches below this many inputs (Vulkan's MT_MIN): sk_mm gives every input the result sk_mv gives it, bit for bit (one input: sk_mv; 2 or more: a
+// multi-input kernel with sk_mv's default layout and summation order), so a token's result does not depend on the chunking (results.md SYCL Y4).
+#define SK_MM_MIN_N 64
 
 // Waits for all enqueued kernels; dies with the SYCL error if one failed.
 void sk_wait(void);

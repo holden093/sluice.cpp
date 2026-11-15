@@ -466,6 +466,8 @@ static layer_members build_members(const int *rows, int n) {
 }
 
 // One matrix of the layer: type, n_in, n_rows, per-present-expert weights; down takes one input row per member (n * 8 rows).
+static const void *const *g_up_table; // check_layer: the layer's up tables while the gate matrix runs (times sk_mm_experts2 against two launches)
+
 // Times sk_mm_experts and every configuration when timing; checks a sample of members against the CPU when sample is set.
 static int run_layer_matrix(const bigbufs &b, const char *what, uint32_t type, int n_in, int n_rows, const layer_members &lm, const void *const *w_host, bool down, bool sample,
                             bool all_variants, double *default_us) {
@@ -546,6 +548,18 @@ static int run_layer_matrix(const bigbufs &b, const char *what, uint32_t type, i
                     v < 0 ? "default (sk_mm_experts)" : sk_mm_variant_name(type, v), lm.total, lm.n_present, (int)n_tiles, single, back, 2.0 * n_rows * (double)lm.total * n_in / back * 1e-6);
         }
     }
+    if (g_up_table && getenv("SYCL_CHECK_TIME")) { // Y5b: gate + up in one launch against two launches, on this matrix's inputs and tiles
+        for (int e = 0; e < lm.n_present; e++) b.table[e] = w_host[e];
+        for (int e = 0; e < lm.n_present; e++) b.table[lm.n_present + e] = g_up_table[e];
+        float *yb = b.y + (size_t)MAX_N * MAX_ROWS;
+        auto two = [&] {
+            sk_mm_experts(type, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n_rows);
+            sk_mm_experts(type, b.table + lm.n_present, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, yb, n_in, n_rows, n_rows);
+        };
+        auto one = [&] { sk_mm_experts2(type, type, b.table, b.table + lm.n_present, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, row_bytes, b.x, b.q, b.d, b.y, yb, n_in, n_rows, n_rows); };
+        const double t2 = time_us(two, 6), t1 = time_us(one, 6);
+        fprintf(stderr, "  TIME layer gate+up %s: two sk_mm_experts launches %.1f us, sk_mm_experts2 %.1f us\n", type_name(type), t2, t1);
+    }
     free(cq);
     return ok;
 }
@@ -566,7 +580,9 @@ static int check_layer(const bigbufs &b, model *m, const int *rows_layer, int n,
     int ok = 1;
     double t[3] = {0, 0, 0};
     snprintf(what, sizeof what, "layer %d gate type %u", il, l->type_gate);
+    g_up_table = uw.data();
     ok &= run_layer_matrix(b, what, l->type_gate, m->n_embd, m->n_ff, lm, gw.data(), false, sample, all_variants, &t[0]);
+    g_up_table = nullptr;
     snprintf(what, sizeof what, "layer %d up type %u", il, l->type_up);
     ok &= run_layer_matrix(b, what, l->type_up, m->n_embd, m->n_ff, lm, uw.data(), false, sample, all_variants, &t[1]);
     snprintf(what, sizeof what, "layer %d down type %u", il, l->type_down);
@@ -584,6 +600,201 @@ static int check_layer(const bigbufs &b, model *m, const int *rows_layer, int n,
 // activations with fixed seeds, NaN-filled outputs. Tolerance max diff / max value <= 1e-5 (as report()), except where stated:
 // ops that must equal the CPU bit for bit (ew silu, quantized bytes) count every differing value. SYCL_CHECK_CASE=text runs only
 // the kernels whose name contains it; SYCL_CHECK_Y3A_ONLY=1 skips the Y1/Y2 cases.
+
+
+// ---- Y4 round 2: batch/single invariance below 64 rows. For a batch of n < 64 inputs every row equals, bit for bit, the row
+// sk_mv (the single-token path) computes for that input, so a token's result does not depend on how the tokens were chunked.
+static int check_inv_dense(const bigbufs &b, const char *what, uint32_t type, const uint8_t *w, int n_in, int n_rows, int n) {
+    const size_t row_bytes = gguf_row_bytes(type, n_in);
+    fill_inputs(b.x, n, n_in, (unsigned)(n_in * 29 + n_rows + n));
+    if (type != T_F32) quant_batch(type, b, n, n_in);
+    float *y2 = b.y + (size_t)MAX_N * MAX_ROWS;
+    for (size_t i = 0; i < (size_t)n * n_rows; i++) b.y[i] = y2[i] = NAN;
+    sk_mm(type, w, row_bytes, b.x, type == T_F32 ? nullptr : b.q, type == T_F32 ? nullptr : b.d, b.y, n_in, n_rows, n);
+    const size_t dstride = type == T_Q8_0 ? n_in / 32 : n_in / 256;
+    for (int t = 0; t < n; t++)
+        sk_mv(type, w, row_bytes, type == T_F32 ? b.x + (size_t)t * n_in : nullptr, type == T_F32 ? nullptr : b.q + (size_t)t * n_in, type == T_F32 ? nullptr : b.d + t * dstride,
+              y2 + (size_t)t * n_rows, n_in, n_rows);
+    sk_wait();
+    long bad = 0;
+    for (size_t i = 0; i < (size_t)n * n_rows; i++) bad += memcmp(&b.y[i], &y2[i], 4) != 0;
+    fprintf(stderr, "%-44s n=%d  rows differing from sk_mv in any bit %ld  %s\n", what, n, bad, bad ? "FAIL" : "ok");
+    if (getenv("SYCL_CHECK_TIME")) { // Y4 round 3: the small-batch path's time per call (SYCL_CHECK_TIME=1 SYCL_CHECK_INV_ONLY=1)
+        auto run = [&] { sk_mm(type, w, row_bytes, b.x, type == T_F32 ? nullptr : b.q, type == T_F32 ? nullptr : b.d, b.y, n_in, n_rows, n); };
+        const double us = time_us(run, 8);
+        fprintf(stderr, "  TIME small-batch %s n=%d: %.1f us, %.1f GB/s of weights read once\n", what, n, us, (double)row_bytes * n_rows / us * 1e-3);
+    }
+    return bad == 0;
+}
+
+// Routed experts: a batch (members of several experts in tiles) against every member run alone as a one-member tile.
+static int check_inv_experts(const bigbufs &b, const char *what, uint32_t type, int n_in, int n_rows, int ne, const void *const *w_host, const int *cnt) {
+    int start[17] = {0}, total = 0;
+    for (int e = 0; e < ne; e++) start[e + 1] = total += cnt[e];
+    const size_t row_bytes = gguf_row_bytes(type, n_in);
+    fill_inputs(b.x, total, n_in, (unsigned)(n_in * 41 + n_rows + total));
+    quant_batch(type, b, total, n_in);
+    for (int mb = 0; mb < total; mb++) { b.in_idx[mb] = (uint32_t)mb; b.out_idx[mb] = (uint32_t)mb; }
+    for (int e = 0; e < ne; e++) b.table[e] = w_host[e];
+    float *y2 = b.y + (size_t)MAX_N * MAX_ROWS;
+    for (size_t i = 0; i < (size_t)total * n_rows; i++) b.y[i] = y2[i] = NAN;
+    const uint32_t n_tiles = build_tiles(b.tiles, start, ne, SK_TILE);
+    sk_mm_experts(type, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n_rows);
+    sk_wait();
+    for (int e = 0; e < ne; e++)
+        for (int mb = start[e]; mb < start[e + 1]; mb++) {
+            uint32_t tile[4] = {0, (uint32_t)mb, 1, 0};
+            // group 0 = this expert; the member's input row and output row are its own
+            const void *tab[1] = {w_host[e]};
+            memcpy(b.tiles + 4 * 400, tile, sizeof tile);
+            memcpy(b.table + 200, tab, sizeof tab);
+            sk_mm_experts(type, b.table + 200, b.tiles + 4 * 400, 1, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, y2, n_in, n_rows, n_rows);
+            sk_wait();
+        }
+    long bad = 0;
+    for (size_t i = 0; i < (size_t)total * n_rows; i++) bad += memcmp(&b.y[i], &y2[i], 4) != 0;
+    fprintf(stderr, "%-44s %d members: values differing from one-member calls in any bit %ld  %s\n", what, total, bad, bad ? "FAIL" : "ok");
+    return bad == 0;
+}
+
+
+// Y5b: (1) every member's output row is bit-identical however an expert's members are split into tiles (64, 17, 40, 3), (2)
+// sk_mm_experts2 (gate and up in one launch) writes exactly what two sk_mm_experts calls write.
+static int check_y5b(const bigbufs &b, const char *what, uint32_t type, int n_in, int n_rows, int ne, const void *const *wa_host, const void *const *wb_host, const int *cnt) {
+    int start[17] = {0}, total = 0;
+    for (int e = 0; e < ne; e++) start[e + 1] = total += cnt[e];
+    const size_t row_bytes = gguf_row_bytes(type, n_in);
+    const int n_inputs = 97;
+    fill_inputs(b.x, n_inputs, n_in, (unsigned)(n_in * 43 + n_rows + total));
+    quant_batch(type, b, n_inputs, n_in);
+    for (int mb = 0; mb < total; mb++) {
+        b.in_idx[mb] = (uint32_t)((mb * 7 + 3) % n_inputs);
+        b.out_idx[mb] = (uint32_t)((mb * 5 + 1) % total);
+    }
+    const size_t plane = (size_t)MAX_N * MAX_ROWS / 2;
+    float *y0 = b.y, *y1 = b.y + plane, *y2 = b.y + 2 * plane, *y3 = b.y + 3 * plane;
+    int ok = 1;
+    const int splits[4] = {SK_TILE, 17, 40, 3};
+    const void *tab_a[16], *tab_b[16];
+    for (int e = 0; e < ne; e++) { tab_a[e] = wa_host[e]; tab_b[e] = wb_host[e]; }
+    for (int e = 0; e < ne; e++) b.table[e] = tab_a[e];
+    for (int k = 0; k < 4; k++) {
+        const uint32_t n_tiles = build_tiles(b.tiles, start, ne, splits[k]);
+        if (n_tiles > 512) die("sycl check: %u tiles", n_tiles);
+        float *y = k == 0 ? y0 : y1;
+        for (size_t i = 0; i < (size_t)total * n_rows; i++) y[i] = NAN;
+        sk_mm_experts(type, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, y, n_in, n_rows, n_rows);
+        sk_wait();
+        if (k == 0) continue;
+        long bad = 0;
+        for (size_t i = 0; i < (size_t)total * n_rows; i++) bad += memcmp(&y0[i], &y[i], 4) != 0;
+        fprintf(stderr, "%-44s %d members: tiles of %d vs tiles of %d, values differing in any bit %ld  %s\n", what, total, SK_TILE, splits[k], bad, bad ? "FAIL" : "ok");
+        ok &= bad == 0;
+    }
+    // gate + up in one launch against two launches (tiles of SK_TILE)
+    const uint32_t n_tiles = build_tiles(b.tiles, start, ne, SK_TILE);
+    for (int e = 0; e < ne; e++) b.table[e] = tab_b[e];
+    for (size_t i = 0; i < (size_t)total * n_rows; i++) y1[i] = NAN;
+    sk_mm_experts(type, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, b.x, b.q, b.d, y1, n_in, n_rows, n_rows);
+    sk_wait();
+    for (int e = 0; e < ne; e++) { b.table[e] = tab_a[e]; b.table[ne + e] = tab_b[e]; }
+    for (size_t i = 0; i < (size_t)total * n_rows; i++) y2[i] = y3[i] = NAN;
+    sk_mm_experts2(type, type, b.table, b.table + ne, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, row_bytes, row_bytes, b.x, b.q, b.d, y2, y3, n_in, n_rows, n_rows);
+    sk_wait();
+    long bad_a = 0, bad_b = 0;
+    for (size_t i = 0; i < (size_t)total * n_rows; i++) {
+        bad_a += memcmp(&y0[i], &y2[i], 4) != 0;
+        bad_b += memcmp(&y1[i], &y3[i], 4) != 0;
+    }
+    fprintf(stderr, "%-44s %d members: fused gate+up vs two launches, values differing in any bit: first %ld second %ld  %s\n", what, total, bad_a, bad_b, bad_a || bad_b ? "FAIL" : "ok");
+    return ok && !bad_a && !bad_b;
+}
+
+// Y5b round 2: two tables of different types (the case runs gate/down pairs 21/23 on layer 0, 21/14 on layer 34, 23/14 on layer 39; same n_in and rows) through sk_mm_experts2 equal two sk_mm_experts calls bit for bit.
+// The weights are real expert tensors read with their own row strides (the first n_in values of the first n_rows rows).
+static int check_y5b_mixed(const bigbufs &b, const char *what, uint32_t type_a, const void *const *wa_host, size_t stride_a, uint32_t type_b, const void *const *wb_host, size_t stride_b,
+                           int n_in, int n_rows, int ne, const int *cnt) {
+    int start[17] = {0}, total = 0;
+    for (int e = 0; e < ne; e++) start[e + 1] = total += cnt[e];
+    const int n_inputs = 97;
+    fill_inputs(b.x, n_inputs, n_in, (unsigned)(n_in * 47 + n_rows + total));
+    quant_batch(type_a, b, n_inputs, n_in); // IQ3_S, IQ4_XS and Q6_K all read Q8_K inputs (only Q8_0 reads Q8_0; the case passes for the 21/14 and 23/14 pairs)
+    for (int mb = 0; mb < total; mb++) {
+        b.in_idx[mb] = (uint32_t)((mb * 7 + 3) % n_inputs);
+        b.out_idx[mb] = (uint32_t)((mb * 5 + 1) % total);
+    }
+    const size_t plane = (size_t)MAX_N * MAX_ROWS / 2;
+    float *y0 = b.y, *y1 = b.y + plane, *y2 = b.y + 2 * plane, *y3 = b.y + 3 * plane;
+    const uint32_t n_tiles = build_tiles(b.tiles, start, ne, SK_TILE);
+    for (int e = 0; e < ne; e++) { b.table[e] = wa_host[e]; b.table[ne + e] = wb_host[e]; }
+    for (size_t i = 0; i < (size_t)total * n_rows; i++) y0[i] = y1[i] = y2[i] = y3[i] = NAN;
+    sk_mm_experts(type_a, b.table, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, stride_a, b.x, b.q, b.d, y0, n_in, n_rows, n_rows);
+    sk_mm_experts(type_b, b.table + ne, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, stride_b, b.x, b.q, b.d, y1, n_in, n_rows, n_rows);
+    sk_mm_experts2(type_a, type_b, b.table, b.table + ne, b.tiles, (int)n_tiles, b.in_idx, b.out_idx, stride_a, stride_b, b.x, b.q, b.d, y2, y3, n_in, n_rows, n_rows);
+    sk_wait();
+    long bad_a = 0, bad_b = 0, nan_a = 0;
+    for (size_t i = 0; i < (size_t)total * n_rows; i++) {
+        bad_a += memcmp(&y0[i], &y2[i], 4) != 0;
+        bad_b += memcmp(&y1[i], &y3[i], 4) != 0;
+        nan_a += std::isnan(y0[i]) || std::isnan(y1[i]);
+    }
+    fprintf(stderr, "%-44s %d members: types %u/%u through sk_mm_experts2 vs two launches, values differing in any bit: first %ld second %ld (unwritten %ld)  %s\n", what, total, type_a, type_b, bad_a, bad_b, nan_a,
+            bad_a || bad_b || nan_a ? "FAIL" : "ok");
+    return !bad_a && !bad_b && !nan_a;
+}
+
+static int check_invariance(model *m, const bigbufs &bb) {
+    int ok = 1;
+    const layer *l0 = &m->layers[0], *l3 = &m->layers[3];
+    const int ns[7] = {2, 3, 8, 17, 32, 48, 63};
+    for (int k = 0; k < 7; k++) {
+        const int n = ns[k];
+#define INV(what, mat, rows) ok &= check_inv_dense(bb, what, (mat).t->type, (mat).data, (mat).n_in, rows, n)
+        INV("inv q8_0 attn_qkv, layer 0", l0->wqkv, l0->wqkv.n_out);
+        INV("inv q8_0 ssm_out, layer 0", l0->ssm_out, l0->ssm_out.n_out);
+        INV("inv q8_0 ffn_down_shexp, layer 0", l0->down_shexp, l0->down_shexp.n_out);
+        INV("inv q8_0 attn_k, layer 3", l3->wk, l3->wk.n_out);
+        INV("inv f32 router, layer 0", l0->gate_inp, l0->gate_inp.n_out);
+        INV("inv f32 ssm_alpha, layer 0", l0->ssm_alpha, l0->ssm_alpha.n_out);
+        INV("inv f32 shared expert gate, layer 0", l0->gate_inp_shexp, l0->gate_inp_shexp.n_out);
+        INV("inv q6_k output, first 4099 rows", m->output, 4099);
+#undef INV
+        const int layers[3] = {0, 34, 39};
+        for (int i = 0; i < 3; i++) {
+            const int il = layers[i], e = 5 + i;
+            const layer *l = &m->layers[il];
+            expert_cache *cache = m->caches[m->layer_cache[il]];
+            expert_ptrs ptr;
+            ec_acquire(cache, m->layer_local[il], &e, 1, 0, &ptr);
+            char what[64];
+            snprintf(what, sizeof what, "inv expert gate type %u, layer %d", l->type_gate, il);
+            ok &= check_inv_dense(bb, what, l->type_gate, ptr.gate, m->n_embd, m->n_ff, n);
+            snprintf(what, sizeof what, "inv expert down type %u, layer %d", l->type_down, il);
+            ok &= check_inv_dense(bb, what, l->type_down, ptr.down, m->n_ff, m->n_embd, n);
+            ec_release(cache);
+        }
+    }
+    // routed experts of a batch below 64 tokens (8 ids a token): members of 4 experts, 1 to 70 each
+    const int ids[4] = {5, 17, 60, 101};
+    const int cnts[3][4] = {{7, 5, 3, 1}, {40, 7, 1, 16}, {63, 63, 20, 9}};
+    for (int il : {0, 34, 39}) {
+        const layer *l = &m->layers[il];
+        expert_cache *cache = m->caches[m->layer_cache[il]];
+        expert_ptrs ptr[4];
+        ec_acquire(cache, m->layer_local[il], ids, 4, 0, ptr);
+        const void *gh[4], *dh[4];
+        for (int e = 0; e < 4; e++) { gh[e] = ptr[e].gate; dh[e] = ptr[e].down; }
+        for (int c = 0; c < 3; c++) {
+            char what[96];
+            snprintf(what, sizeof what, "inv experts gate type %u, layer %d, set %d", l->type_gate, il, c);
+            ok &= check_inv_experts(bb, what, l->type_gate, m->n_embd, m->n_ff, 4, gh, cnts[c]);
+            snprintf(what, sizeof what, "inv experts down type %u, layer %d, set %d", l->type_down, il, c);
+            ok &= check_inv_experts(bb, what, l->type_down, m->n_ff, m->n_embd, 4, dh, cnts[c]);
+        }
+        ec_release(cache);
+    }
+    return ok;
+}
 
 static float *shf(size_t n) {
     float *p = (float *)sy_alloc_shared(n * 4 + 64);
@@ -2121,7 +2332,7 @@ int main(int argc, char **argv) {
         ec_release(cache);
     }
 
-    ok &= quant_ties(b);
+    if (!getenv("SYCL_LAYER_ONLY")) ok &= quant_ties(b);
 
     // Y2: the batch kernels.
     bigbufs bb;
@@ -2129,11 +2340,19 @@ int main(int argc, char **argv) {
     bb.y = (float *)sy_alloc_shared((size_t)MAX_N * MAX_ROWS * 4 * 2);
     bb.d = (float *)sy_alloc_shared((size_t)MAX_N * 4096 / 32 * 4);
     bb.q = (int8_t *)sy_alloc_shared((size_t)MAX_N * 4096);
-    bb.tiles = (uint32_t *)sy_alloc_shared(4 * 4 * 512);
+    bb.tiles = (uint32_t *)sy_alloc_shared(4 * 4 * 4096);
     bb.in_idx = (uint32_t *)sy_alloc_shared(4 << 15);
     bb.out_idx = (uint32_t *)sy_alloc_shared(4 << 15);
-    bb.table = (const void **)sy_alloc_shared(8 * 256);
+    bb.table = (const void **)sy_alloc_shared(8 * 1024);
     if (!bb.x || !bb.y || !bb.d || !bb.q || !bb.tiles || !bb.in_idx || !bb.out_idx || !bb.table) die("sycl check: batch buffers: %s", sy_error());
+    if (!getenv("SYCL_LAYER_ONLY")) ok &= check_invariance(m, bb);
+    if (!getenv("SYCL_LAYER_ONLY")) {
+    if (getenv("SYCL_CHECK_INV_ONLY")) { // only the batch/single invariance cases (Y4 round 2)
+        model_free(m);
+        gguf_close(g);
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     const int nmax = getenv("SYCL_CHECK_NMAX") ? atoi(getenv("SYCL_CHECK_NMAX")) : MAX_N;
     const int ns[13] = {1, 2, 4, 8, 13, 16, 32, 64, 97, 128, 256, 512, 2048};
     for (int k = 0; k < 13; k++) {
@@ -2200,6 +2419,19 @@ int main(int argc, char **argv) {
             ok &= check_experts(bb, what, l->type_gate, m->n_embd, m->n_ff, 4, gh, cnt_big, 97);
             snprintf(what, sizeof what, "experts down type %u, layer %d, 273 members", l->type_down, il);
             ok &= check_experts(bb, what, l->type_down, m->n_ff, m->n_embd, 4, dh, cnt_big, 97);
+            {
+                const void *uh[4];
+                for (int e = 0; e < 4; e++) uh[e] = ptr[e].up;
+                const int cnt_multi[4] = {200, 150, 129, 77};
+                snprintf(what, sizeof what, "y5b tile split+fused, layer %d, 273 members", il);
+                ok &= check_y5b(bb, what, l->type_gate, m->n_embd, m->n_ff, 4, gh, uh, cnt_big);
+                snprintf(what, sizeof what, "y5b tile split+fused, layer %d, 556 members", il);
+                ok &= check_y5b(bb, what, l->type_gate, m->n_embd, m->n_ff, 4, gh, uh, cnt_multi);
+                if (l->type_gate != l->type_down) { // gate and down tensors (21/23 on layer 0, 21/14 on layer 34, 23/14 on layer 39) as two matrices of different types, 512 inputs, 512 rows
+                    snprintf(what, sizeof what, "y5b mixed types, layer %d, 273 members", il);
+                    ok &= check_y5b_mixed(bb, what, l->type_gate, gh, gguf_row_bytes(l->type_gate, m->n_embd), l->type_down, dh, gguf_row_bytes(l->type_down, m->n_ff), 512, 512, 4, cnt_big);
+                }
+            }
             if (i == 0) {
                 snprintf(what, sizeof what, "experts gate type %u, layer %d, 1536 members", l->type_gate, il);
                 ok &= check_experts(bb, what, l->type_gate, m->n_embd, m->n_ff, 4, gh, cnt_huge, 97);
@@ -2233,6 +2465,7 @@ int main(int argc, char **argv) {
         ok &= check_experts(bb, "q8_0 experts, n_in 2112 (66 sub-blocks)", T_Q8_0, pn_in, pn_rows, pne, (const void *const *)pw.data(), pcnt, 97);
         for (void *w : pw) sy_free(w);
     }
+    }
     // A whole layer at the real member counts. SYCL_LAYER_DUMP is either the committed fixture (one layer, n x 8 ids; layer
     // SYCL_LAYER_IL, default 18, for the tensors) or a full 39-layer engine --dump-experts file (layer SYCL_LAYER_IL; with
     // SYCL_LAYER_ALL=1 all of them are timed). A missing or short file fails the test.
@@ -2263,7 +2496,7 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "layer case FAIL: SYCL_LAYER_ALL needs a full 39-layer dump, %s has one layer\n", dump);
                     ok = 0;
                 } else if (!all) {
-                    ok &= check_layer(bb, m, layer_rows, ln, lil, true, getenv("SYCL_CHECK_TIME") != nullptr, nullptr);
+                    ok &= check_layer(bb, m, layer_rows, ln, lil, !getenv("SYCL_LAYER_NOSAMPLE"), getenv("SYCL_LAYER_VARIANTS") != nullptr, nullptr);
                 } else {
                     double sum = 0;
                     for (int il = 0; il < 39; il++) ok &= check_layer(bb, m, rows.data() + (size_t)il * one, ln, il, false, false, &sum);
@@ -2274,6 +2507,10 @@ int main(int argc, char **argv) {
         }
     }
     sy_free(bb.x); sy_free(bb.y); sy_free(bb.d); sy_free(bb.q); sy_free(bb.tiles); sy_free(bb.in_idx); sy_free(bb.out_idx); sy_free(bb.table);
+    if (getenv("SYCL_LAYER_ONLY")) { // only the layer case (timing): tools/sycl/y5b_layer.sh
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
 
     sy_free(b.x); sy_free(b.y); sy_free(b.d); sy_free(b.q);
     ok &= check_y3a(m);

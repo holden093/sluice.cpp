@@ -302,6 +302,31 @@ int main(int argc, char **argv) {
     }
     printf("C3 reuse: ok\n");
 
+    // C4 (Y4 round 2): a load needing several new pieces gets them from the allocator threads in parallel (reserve_fresh), not one after
+    // the other from the thread that takes the slots. Pieces of 4 slots: one layer of 32 experts needs 8 fresh pieces, and the
+    // helpers make all of them (~28 ms each in the engine). Exactly the pieces the slots touch are allocated.
+    {
+        expect(ec_use_shared_pieces(1, 4 * slot) == 1, "ec_use_shared_pieces with small pieces");
+        expert_cache *d = ec_create(p, path, slot * N_LAYERS * N_EXPERTS, N_LAYERS, N_EXPERTS, specs);
+        expect(ec_pieces(d).slots_per_piece == 4, "small pieces of 4 slots");
+        request(d, 0, all_ids());
+        const expert_pieces q = ec_pieces(d);
+        printf("C4 a layer of %d experts in pieces of 4: %d live, %llu allocated, %llu by the allocator threads\n", N_EXPERTS, q.live, (unsigned long long)q.allocated,
+               (unsigned long long)q.allocated_by_helpers);
+        expect(q.live == N_EXPERTS / 4 && q.allocated == (uint64_t)(N_EXPERTS / 4), "exactly the pieces the slots touch are allocated");
+        expect(q.allocated_by_helpers == q.allocated, "pieces of the load were allocated by the taker, one after the other, not by the allocator threads");
+        expect(ec_check(d) == 0, "tables after a parallel allocation");
+        // the same for a prefetch (the cold prompt's path): the next layer's 32 experts take 8 more pieces
+        ec_prefetch(d, 1, all_ids().data(), N_EXPERTS);
+        const expert_pieces q2 = ec_pieces(d);
+        printf("C4 after a prefetch of the next layer: %d live, %llu allocated, %llu by the allocator threads\n", q2.live, (unsigned long long)q2.allocated, (unsigned long long)q2.allocated_by_helpers);
+        expect(q2.live == N_EXPERTS / 2 && q2.allocated == (uint64_t)(N_EXPERTS / 2), "exactly the pieces the prefetch's slots touch are allocated");
+        expect(q2.allocated_by_helpers == q2.allocated, "pieces of the prefetch were allocated by the thread that took the slots, not by the allocator threads");
+        expect(ec_check(d) == 0, "tables after a parallel allocation in a prefetch");
+        ec_destroy(d);
+        expect(ec_use_shared_pieces(1, 0) == 1, "ec_use_shared_pieces back to the default piece size");
+    }
+
     // C5 (review-4 low 1): prefetch records and free slots in the pieces a shrink empties. After the shrink and
     // after the flush the tables are clean, and every slot handed out when the cache is refilled with other experts
     // lies in a live, non-pending piece and holds the file's data.
@@ -336,6 +361,59 @@ int main(int argc, char **argv) {
         ec_destroy(d);
     }
     printf("C5 prefetch records and free slots in emptied pieces: ok\n");
+
+    // C6 (Y5a): the prefetch does not block, against the piece cache. Pieces of 4 slots, so a layer of 32 experts lies in 8 pieces. Every
+    // consumer waits for the reads it needs: acquire (batch and single token), prefetch, set_slots, flush_frees (a piece is never freed while
+    // a reader writes into it) and destroy; two layers ahead; the tables stay consistent. Each case 20 times.
+    {
+        expect(ec_use_shared_pieces(1, 4 * slot) == 1, "ec_use_shared_pieces with small pieces (C6)");
+        const size_t cap = slot * N_LAYERS * N_EXPERTS;
+        for (int rep = 0; rep < 20; rep++) {
+            std::vector<expert_ptrs> out(N_EXPERTS);
+            // (a) acquire right after a prefetch
+            expert_cache *d = ec_create(p, path, cap, N_LAYERS, N_EXPERTS, specs);
+            ec_prefetch(d, 1, all_ids().data(), N_EXPERTS);
+            expect(ec_stats(d).prefetch_seconds == 0.0, "C6a: ec_prefetch returned after accounting its run");
+            ec_acquire(d, 1, all_ids().data(), N_EXPERTS, 1, out.data());
+            for (int e = 0; e < N_EXPERTS; e++) check_expert(out[e], 1, e);
+            ec_release(d);
+            expect(ec_stats(d).prefetch_seconds > 0.0 && ec_stats(d).misses == 0, "C6a: the acquire waited for the run");
+            // (b) a shrink right after a prefetch empties the pieces above the kept ones; no reader may still write there
+            ec_prefetch(d, 2, all_ids().data(), N_EXPERTS);
+            ec_set_slots(d, N_EXPERTS);
+            expect(ec_check(d) == 0, "C6b: tables after the shrink");
+            // (c) the flush right after: the pending pieces are freed with no read in flight
+            ec_prefetch(d, 3, all_ids().data(), N_EXPERTS);
+            ec_set_slots(d, N_EXPERTS);
+            ec_flush_frees(d);
+            expect(ec_check(d) == 0 && ec_pending_unfreed(d) == 0, "C6c: tables after shrink and flush");
+            request(d, 5, perm_ids(rep));
+            // (d) two prefetches back to back, then the second layer
+            ec_set_slots(d, N_LAYERS * N_EXPERTS);
+            ec_prefetch(d, 6, all_ids().data(), N_EXPERTS);
+            ec_prefetch(d, 7, all_ids().data(), N_EXPERTS);
+            ec_acquire(d, 7, all_ids().data(), N_EXPERTS, 1, out.data());
+            for (int e = 0; e < N_EXPERTS; e++) check_expert(out[e], 7, e);
+            ec_release(d);
+            // (e) a single-token acquire right after a prefetch of its layer, then two layers ahead in order
+            ec_prefetch(d, 8, all_ids().data(), N_EXPERTS);
+            std::vector<int> one = {rep % N_EXPERTS};
+            request(d, 8, one);
+            ec_prefetch_ahead(d, 9, all_ids().data(), N_EXPERTS);
+            ec_prefetch_ahead(d, 10, all_ids().data(), N_EXPERTS);
+            for (int l = 9; l <= 10; l++) {
+                ec_acquire(d, l, all_ids().data(), N_EXPERTS, 1, out.data());
+                for (int e = 0; e < N_EXPERTS; e++) check_expert(out[e], l, e);
+                ec_release(d);
+            }
+            expect(ec_check(d) == 0, "C6e: tables");
+            // (f) destroy right after a prefetch
+            ec_prefetch(d, 11, all_ids().data(), N_EXPERTS);
+            ec_destroy(d);
+        }
+        printf("C6 non-blocking prefetch against the piece cache: ok\n");
+        expect(ec_use_shared_pieces(1, 0) == 1, "ec_use_shared_pieces back to the default piece size (C6)");
+    }
 
     // C4: a kernel over cache slots and a fixed region in one dispatch.
     {

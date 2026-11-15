@@ -16,10 +16,10 @@ import sys
 import time
 
 MODEL = os.environ.get("MODEL", "models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
-ENGINE = "build/engine"
+ENGINE = os.environ.get("ENGINE", "build/engine")  # ENGINE=build-sycl/engine for the SYCL build (run with its LD_LIBRARY_PATH, docs/runbook.md)
 REF = "build/ref_dump"
 BENCH = "tests/data/bench"
-OUT = "build/bench"
+OUT = os.environ.get("BENCH_OUT", "build/bench")
 
 
 def battery():
@@ -183,8 +183,9 @@ def run_matrix(name, settings, reps, keys):
                     label, cmd, env = s[0], s[1], s[2]
                     extras = s[3] if len(s) > 3 else {}
                     load, temp = os.getloadavg()[0], package_temp()
+                    t_start = time.time()
                     r, _, wall = run_one(cmd, env)
-                    r.update(extras)
+                    r.update(extras, t_start=t_start, t_end=time.time())
                     r.update(label=label, rep=rep, load=load, temp=temp, wall=wall, battery=battery(),
                              ac_online=ac_online(), battery_status=battery_status())
                     results[label].append(r)
@@ -377,7 +378,9 @@ def exp_prefill(reps):
 
 def exp_gpu(reps):
     # CPU against --gpu, same settings, alternated. Generation at filled contexts, the long
-    # prompt warm, and the short prompts cold to end of turn.
+    # prompt warm, and the short prompts cold to end of turn. Extra arguments on the command
+    # line filter settings by label substring (e.g. "gpu" leaves out the cpu runs).
+    filt = sys.argv[3:]
     settings = []
     for ctx in (8192, 32768, 131072):
         cmd = engine_cmd("code", 60, 8192, ctx + 512, 512, ["--mem-target-gib", 16, "--warm-tokens", 200, "--bench-fill-context", ctx], True)
@@ -387,6 +390,10 @@ def exp_gpu(reps):
     for p in ("code", "prose", "natural"):
         cmd = engine_cmd(p, 300, 8192, 8192)
         settings += [(f"cpu {p}", cmd + ["--cpu"], None), (f"gpu {p}", cmd, None)]
+    if filt:
+        settings = [s for s in settings if all(f in s[0] for f in filt)]
+        if not settings:
+            raise SystemExit("no gpu setting matches: " + " ".join(filt))
     run_matrix("gpu", settings, reps, ["prompt_toks", "prompt_tps", "gen_toks", "gen_tps", "gen_hit", "first_token", "rss", "child_rss"])
 
 

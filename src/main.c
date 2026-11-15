@@ -235,8 +235,8 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
             total ? 100.0 * (double)s.hits / (double)total : 0.0, (unsigned long long)s.hits, (unsigned long long)s.misses, (unsigned long long)s.evictions);
     fprintf(stderr, "nvme reads  %.2f GiB in %.2f s (%.2f GB/s)\n", (double)s.bytes_read / (1 << 30), s.io_seconds,
             s.io_seconds > 0 ? (double)s.bytes_read / s.io_seconds / 1e9 : 0);
-    fprintf(stderr, "prefetch    %llu experts, %.2f GiB, %.2f s, %llu used\n", (unsigned long long)s.prefetched,
-            (double)s.prefetch_bytes / (1 << 30), s.prefetch_seconds, (unsigned long long)s.prefetch_used);
+    fprintf(stderr, "prefetch    %llu experts, %.2f GiB, %.2f s, %llu used, %.2f s waited\n", (unsigned long long)s.prefetched,
+            (double)s.prefetch_bytes / (1 << 30), s.prefetch_seconds, (unsigned long long)s.prefetch_used, s.prefetch_wait_seconds);
     print_phase_io("prompt", &s0->e, &s1->e);
     print_phase_io("generation", &s1->e, &s2->e);
 
@@ -319,7 +319,8 @@ int main(int argc, char **argv) {
     if (a.warm_tokens > a.n_ctx) die("--warm-tokens %d exceeds context %d", a.warm_tokens, a.n_ctx);
 
     if (a.mem_target_gib > 0) a.cache_mib = (size_t)(a.mem_target_gib * 1024);
-    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads, .mtp = a.draft_max > 0 || a.dump_mtp, .gpu = a.gpu};
+    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads, .mtp = a.draft_max > 0 || a.dump_mtp, .gpu = a.gpu,
+                      .fixed_cache = a.mem_target_gib <= 0};
     model *m = model_load(a.model, g, &mp);
 
     mem_tick mt = {.m = m};

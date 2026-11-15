@@ -1,5 +1,6 @@
 #pragma once
-// GPU backend: the forward pass on the integrated GPU through Vulkan, behind --gpu. Weights,
+// GPU backend: the forward pass on the integrated GPU, the default (--cpu turns it off): Vulkan (src/gpu.c) in the default build, SYCL
+// (src/sycl/gpu_sycl.cpp) in a build with ENGINE_SYCL=ON, which replaces it and implements this same interface. Weights,
 // KV, recurrent state and expert cache slots stay where the CPU path keeps them, imported
 // without copies, so the two paths share all state and either can run any decode. Experts
 // are still loaded by the CPU from NVMe: after each layer's routing the GPU waits while the
