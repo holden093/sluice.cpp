@@ -127,6 +127,7 @@ size_t sy_usable_bytes(const void *p) {
     return size - (size_t)((const char *)p - (const char *)base);
 }
 
+static size_t g_total_imports; // regions imported so far, released or not (g_mu)
 size_t sy_import_region(void *p, size_t bytes) {
     if (!sy_available()) return 0;
     { std::lock_guard<std::mutex> lk(g_mu); reap_zombies(); }
@@ -151,6 +152,7 @@ size_t sy_import_region(void *p, size_t bytes) {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_imports[p] = chunks;
+        g_total_imports++;
     }
     return chunks.size();
 }
@@ -167,6 +169,7 @@ void sy_release_region(void *p) {
     release_locked(p);
 }
 
+size_t sy_total_imports(void) { std::lock_guard<std::mutex> lk(g_mu); return g_total_imports; }
 size_t sy_live_imports(void) { std::lock_guard<std::mutex> lk(g_mu); return g_imports.size(); }
 
 int sy_unmap_region(void *p, size_t n) {

@@ -12,6 +12,7 @@ typedef struct {
     size_t expert_cache_bytes;
     int n_threads;
     int mtp; // load the MTP draft head, and run it on every decoded token
+    int draft_max; // --draft-max: the largest n_keep of a verify decode; a GPU backend that keeps rollback points allocates and imports its snapshots at load
     int gpu; // decode on the integrated GPU (src/gpu.c) where it can, else on the CPU
     int fixed_cache; // the expert cache keeps its size (no governor, no --mem-target-gib): a SYCL build then allocates every cache piece at load
 } model_params;

@@ -796,6 +796,158 @@ static int check_invariance(model *m, const bigbufs &bb) {
     return ok;
 }
 
+// ---- Y5d: the few-member expert kernel (decode: 8 members, 8 experts; 2-3 token verify: up to 24 members). Every row equals, bit for bit,
+// what the joint_matrix expert kernel (mm_expert, "expert 1x4 x1 tiles", the base's pick for these calls) writes, for gate+up (sk_mm_experts2)
+// and down (sk_mm_experts) on real layers (IQ3_S gate/up with IQ4_XS down, IQ3_S with Q6_K, IQ4_XS with Q6_K), random expert ids with
+// overlap between the tokens, scattered input and output rows, NaN-filled outputs. The path taken is checked with sk_experts_last().
+static int find_variant(uint32_t type, const char *name) {
+    for (int v = 0; v < sk_mm_variants(type); v++)
+        if (strcmp(sk_mm_variant_name(type, v), name) == 0) return v;
+    die("sycl check: no batch configuration '%s' for type %u", name, type);
+}
+
+static long bits_differ(const float *a, const float *c, size_t n) {
+    long bad = 0;
+    for (size_t i = 0; i < n; i++) bad += memcmp(&a[i], &c[i], 4) != 0;
+    return bad;
+}
+
+static int check_y5d_layer(model *m, const bigbufs &bb, int il, int n_tok, unsigned seed, bool expect_mv, int pool = 11) {
+    // IQ3_S gate/up with a tile of several members keeps the joint_matrix kernels (sk_mm_experts: the few-member kernel loses there); everything else small takes the few-member kernel
+    bool expect_gu = expect_mv;
+    const layer *l = &m->layers[il];
+    const int D = m->n_embd, F = m->n_ff, nm = n_tok * 8;
+    int rows[8 * 8];
+    unsigned rs = seed;
+    for (int t = 0; t < n_tok; t++)
+        for (int s = 0; s < 8;) { // 8 distinct ids a token from a pool of 11 (the tokens share experts), or from all 256
+            const int e = (20 + (int)(rand_r(&rs) % (unsigned)pool) * 13) % 256;
+            bool dup = false;
+            for (int k = 0; k < s; k++) dup |= rows[t * 8 + k] == e;
+            if (!dup) rows[t * 8 + s++] = e;
+        }
+    const layer_members lm = build_members(rows, n_tok);
+    for (int g = 0; g < lm.n_present; g++)
+        if (l->type_gate == T_IQ3_S && lm.start[g + 1] - lm.start[g] > 1) expect_gu = false;
+    expert_cache *cache = m->caches[m->layer_cache[il]];
+    std::vector<expert_ptrs> ptr((size_t)lm.n_present);
+    ec_acquire(cache, m->layer_local[il], lm.ids.data(), lm.n_present, 0, ptr.data());
+    const int np = lm.n_present;
+    for (int g = 0; g < np; g++) {
+        bb.table[g] = ptr[(size_t)g].gate;
+        bb.table[np + g] = ptr[(size_t)g].up;
+        bb.table[2 * np + g] = ptr[(size_t)g].down;
+    }
+    for (int mb = 0; mb < lm.total; mb++) {
+        bb.in_idx[mb] = (uint32_t)lm.tok[(size_t)mb];
+        bb.out_idx[mb] = (uint32_t)lm.pos[(size_t)mb];
+        bb.in_idx[1024 + mb] = (uint32_t)lm.pos[(size_t)mb];
+    }
+    const uint32_t n_tiles = build_tiles(bb.tiles, lm.start.data(), np, SK_TILE);
+    const size_t plane = 1 << 18;
+    float *y[6];
+    for (int k = 0; k < 6; k++) {
+        y[k] = bb.y + k * plane;
+        for (size_t i = 0; i < (size_t)nm * (k < 4 ? F : D); i++) y[k][i] = NAN;
+    }
+    int ok = 1;
+    char what[120];
+    // gate + up
+    fill_inputs(bb.x, n_tok, D, (unsigned)(seed * 7 + 1));
+    quant_batch(l->type_gate, bb, n_tok, D);
+    const size_t rb_g = gguf_row_bytes(l->type_gate, D), rb_u = gguf_row_bytes(l->type_up, D), rb_d = gguf_row_bytes(l->type_down, F);
+    sk_mm_experts2(l->type_gate, l->type_up, bb.table, bb.table + np, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb_g, rb_u, nullptr, bb.q, bb.d, y[0], y[1], D, F, F);
+    const int last_gu = sk_experts_last();
+    sk_wait();
+    const int vg = find_variant(l->type_gate, "expert 1x4 x1 tiles kb4 wg16x1");
+    sk_mm_experts_variant(l->type_gate, vg, bb.table, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb_g, nullptr, bb.q, bb.d, y[2], D, F, F);
+    sk_mm_experts_variant(l->type_up, vg, bb.table + np, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb_u, nullptr, bb.q, bb.d, y[3], D, F, F);
+    sk_wait();
+    long bad_g = bits_differ(y[0], y[2], (size_t)nm * F), bad_u = bits_differ(y[1], y[3], (size_t)nm * F);
+    long nan_g = 0;
+    for (size_t i = 0; i < (size_t)nm * F; i++) nan_g += std::isnan(y[0][i]) || std::isnan(y[1][i]);
+    snprintf(what, sizeof what, "y5d layer %d gate/up types %u/%u, %d tokens", il, l->type_gate, l->type_up, n_tok);
+    fprintf(stderr, "%-52s %d members %d experts: values differing from mm_expert in any bit gate %ld up %ld (NaN %ld), kernel %s  %s\n", what, lm.total, np, bad_g, bad_u, nan_g,
+            last_gu == SK_EXP_MV ? "mv" : "mm", bad_g || bad_u || nan_g || (last_gu == SK_EXP_MV) != expect_gu ? "FAIL" : "ok");
+    ok &= !bad_g && !bad_u && !nan_g && (last_gu == SK_EXP_MV) == expect_gu;
+    // informational: rows that differ from sk_mv's lane-strided sum order (the experts sum sub-block by sub-block)
+    {
+        float *ys = y[4];
+        long diff_mv = 0;
+        const int mb = lm.start[0];
+        sk_mv(l->type_gate, ptr[0].gate, rb_g, nullptr, bb.q + (size_t)bb.in_idx[mb] * D, bb.d + (size_t)bb.in_idx[mb] * (D / 256), ys, D, F);
+        sk_wait();
+        for (int r = 0; r < F; r++) diff_mv += memcmp(&ys[r], &y[0][(size_t)bb.out_idx[mb] * F + r], 4) != 0;
+        fprintf(stderr, "  (info) member %d gate rows differing from sk_mv: %ld of %d\n", mb, diff_mv, F);
+    }
+    // down: one input row a member (the activated hidden values)
+    fill_inputs(bb.x, nm, F, (unsigned)(seed * 11 + 3));
+    quant_batch(l->type_down, bb, nm, F);
+    sk_mm_experts(l->type_down, bb.table + 2 * np, bb.tiles, (int)n_tiles, bb.in_idx + 1024, bb.out_idx, rb_d, nullptr, bb.q, bb.d, y[4], F, D, D);
+    const int last_dn = sk_experts_last();
+    sk_wait();
+    const int vd = find_variant(l->type_down, "expert 1x4 x1 tiles kb4 wg16x1");
+    sk_mm_experts_variant(l->type_down, vd, bb.table + 2 * np, bb.tiles, (int)n_tiles, bb.in_idx + 1024, bb.out_idx, rb_d, nullptr, bb.q, bb.d, y[5], F, D, D);
+    sk_wait();
+    const long bad_d = bits_differ(y[4], y[5], (size_t)nm * D);
+    long nan_d = 0;
+    for (size_t i = 0; i < (size_t)nm * D; i++) nan_d += std::isnan(y[4][i]);
+    snprintf(what, sizeof what, "y5d layer %d down type %u, %d tokens", il, l->type_down, n_tok);
+    fprintf(stderr, "%-52s %d members %d experts: values differing from mm_expert in any bit %ld (NaN %ld), kernel %s  %s\n", what, lm.total, np, bad_d, nan_d, last_dn == SK_EXP_MV ? "mv" : "mm",
+            bad_d || nan_d || (last_dn == SK_EXP_MV) != expect_mv ? "FAIL" : "ok");
+    ok &= !bad_d && !nan_d && (last_dn == SK_EXP_MV) == expect_mv;
+    if (getenv("SYCL_CHECK_TIME")) { // per call: the pick (few-member kernel) against the joint_matrix kernel, back to back; GB/s of the weights read
+        auto gu_new = [&] { sk_mm_experts2(l->type_gate, l->type_up, bb.table, bb.table + np, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb_g, rb_u, nullptr, bb.q, bb.d, y[0], y[1], D, F, F); };
+        auto dn_new = [&] { sk_mm_experts(l->type_down, bb.table + 2 * np, bb.tiles, (int)n_tiles, bb.in_idx + 1024, bb.out_idx, rb_d, nullptr, bb.q, bb.d, y[4], F, D, D); };
+        auto gu_mm = [&] {
+            sk_mm_experts_variant(l->type_gate, vg, bb.table, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb_g, nullptr, bb.q, bb.d, y[2], D, F, F);
+            sk_mm_experts_variant(l->type_up, vg, bb.table + np, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb_u, nullptr, bb.q, bb.d, y[3], D, F, F);
+        };
+        auto dn_mm = [&] { sk_mm_experts_variant(l->type_down, vd, bb.table + 2 * np, bb.tiles, (int)n_tiles, bb.in_idx + 1024, bb.out_idx, rb_d, nullptr, bb.q, bb.d, y[5], F, D, D); };
+        const double mb_gu = (double)np * F * (rb_g + rb_u), mb_dn = (double)np * D * rb_d; // each present expert's matrix read once
+        fill_inputs(bb.x, n_tok, D, (unsigned)(seed * 7 + 1));
+        quant_batch(l->type_gate, bb, n_tok, D);
+        const double a1 = time_us(gu_new, 20), a2 = time_us(gu_mm, 20);
+        fill_inputs(bb.x, nm, F, (unsigned)(seed * 11 + 3));
+        quant_batch(l->type_down, bb, nm, F);
+        const double b1 = time_us(dn_new, 20), b2 = time_us(dn_mm, 20);
+        fprintf(stderr, "  TIME y5d layer %d %d tokens: gate+up few-member %.1f us (%.1f GB/s) vs mm_expert x2 %.1f us (%.1f GB/s); down few-member %.1f us (%.1f GB/s) vs mm_expert %.1f us (%.1f GB/s)\n",
+                il, n_tok, a1, mb_gu / a1 * 1e-3, a2, mb_gu / a2 * 1e-3, b1, mb_dn / b1 * 1e-3, b2, mb_dn / b2 * 1e-3);
+    }
+    ec_release(cache);
+    return ok;
+}
+
+static int check_y5d(model *m, const bigbufs &bb) {
+    int ok = 1;
+    for (int il : {0, 34, 39})
+        for (int n_tok = 1; n_tok <= 3; n_tok++) ok &= check_y5d_layer(m, bb, il, n_tok, (unsigned)(il * 17 + n_tok), true);
+    // control: an 8-token batch (about 50 experts, more than SK_EXP_MV_TILES tiles) keeps the joint_matrix kernels and gives the same bits
+    ok &= check_y5d_layer(m, bb, 0, 8, 777, false, 256);
+    // control: an expert with 70 members (two tiles) takes the batch kernels
+    {
+        const int il = 0;
+        const layer *l = &m->layers[il];
+        const int D = m->n_embd, F = m->n_ff, e = 41;
+        expert_cache *cache = m->caches[m->layer_cache[il]];
+        expert_ptrs ptr;
+        ec_acquire(cache, m->layer_local[il], &e, 1, 0, &ptr);
+        bb.table[0] = ptr.gate;
+        const int start[2] = {0, 70};
+        fill_inputs(bb.x, 70, D, 4242);
+        quant_batch(l->type_gate, bb, 70, D);
+        for (int mb = 0; mb < 70; mb++) bb.in_idx[mb] = bb.out_idx[mb] = (uint32_t)mb;
+        const uint32_t nt = build_tiles(bb.tiles, start, 1, SK_TILE);
+        sk_mm_experts(l->type_gate, bb.table, bb.tiles, (int)nt, bb.in_idx, bb.out_idx, gguf_row_bytes(l->type_gate, D), nullptr, bb.q, bb.d, bb.y, D, F, F);
+        const int last = sk_experts_last();
+        sk_wait();
+        ec_release(cache);
+        fprintf(stderr, "%-52s kernel %s  %s\n", "y5d control: 70 members of one expert", last == SK_EXP_MV ? "mv" : "mm", last == SK_EXP_MM ? "ok" : "FAIL");
+        ok &= last == SK_EXP_MM;
+    }
+    return ok;
+}
+
 static float *shf(size_t n) {
     float *p = (float *)sy_alloc_shared(n * 4 + 64);
     if (!p) die("sycl check: %zu floats: %s", n, sy_error());
@@ -1036,6 +1188,103 @@ static int check_rmsnorm_all(model *m, const std::vector<int> &ns) {
             ok &= check_rms({"rmsnorm gated ssm *silu(z)", S, 1, S, 0, S, 0, V, w_ssm, false, true, false, eps, 1.0f, (size_t)V * S, (size_t)V * S, true}, v, n);
         }
     sy_free(w_attn); sy_free(w_post); sy_free(w_q); sy_free(w_k); sy_free(w_ssm);
+    return ok;
+}
+
+// ---- fused gated norm + quantization (Y5c): the kernel sk_rmsnorm_quant picks and launches, and its result bit-exact with the CPU ----
+struct gqcase {
+    const char *what;
+    uint32_t wt;
+    int n;
+    bool gated, add, inplace;
+    int misalign; // 0 none, 1 x (and y) one float off 16 bytes, 2 q one 8 bytes off
+    int want;     // the kernel the pick and the launch must be (SK_RMSQ_*)
+};
+static int check_gated_quant_case(const gqcase &c, int rows, const float *wdev) {
+    const int n = c.n;
+    const size_t len = (size_t)rows * n;
+    const int blk = c.wt == T_Q8_0 ? 32 : 256;
+    float *xb = shf(len + 8), *z = shf(len), *yb = shf(len + 8), *ad = shf(len), *sum = shf(len), *dd = shf(len / blk);
+    int8_t *qb = (int8_t *)sy_alloc_shared(len + 64);
+    float *x = xb + (c.misalign == 1 ? 1 : 0);
+    float *y = c.inplace ? x : yb + (c.misalign == 1 ? 1 : 0);
+    int8_t *q = qb + (c.misalign == 2 ? 8 : 0);
+    fillr(x, len, 31u + (unsigned)n, 2.0f, true);
+    fillr(z, len, 7u + (unsigned)n, 1.0f, false);
+    fillr(ad, len, 11u + (unsigned)n, 3.0f, false);
+    std::vector<float> xin(x, x + len);
+    if (!c.inplace) nanfill(y, len);
+    nanfill(sum, len);
+    nanfill(dd, len / blk);
+    memset(q, 99, len);
+    sk_rms p = {x, y, wdev, c.add ? ad : nullptr, c.add ? sum : nullptr, c.gated ? z : nullptr, n, 1, n, 0, n, 0, rows, 1e-6f, 1.0f, c.gated ? 1 : 0};
+    int ok = 1;
+    const int pick = sk_rmsnorm_quant_pick(c.wt, &p, q, dd);
+    sk_rmsnorm_quant(c.wt, &p, q, dd);
+    sk_wait();
+    const int last = sk_rmsnorm_quant_last();
+    if (pick != c.want || last != c.want) {
+        fprintf(stderr, "%-34s n=%-5d kernel: pick %d, launched %d, want %d  FAIL\n", c.what, n, pick, last, c.want);
+        ok = 0;
+    }
+    std::vector<float> yref(len), sref(len), zs(c.gated ? len : 0), tmp(n);
+    if (c.gated) vec_silu((int)len, zs.data(), z);
+    for (int r = 0; r < rows; r++) {
+        for (int i = 0; i < n; i++) {
+            tmp[i] = c.add ? xin[(size_t)r * n + i] + ad[(size_t)r * n + i] : xin[(size_t)r * n + i];
+            sref[(size_t)r * n + i] = tmp[i];
+        }
+        double s = 0;
+        for (int i = 0; i < n; i++) s += (double)(tmp[i] * tmp[i]);
+        const float scale = 1.0f / sqrtf((float)(s / n) + 1e-6f);
+        for (int i = 0; i < n; i++) {
+            float f = tmp[i] * scale;
+            if (wdev) f *= wdev[i];
+            if (c.gated) f *= zs[(size_t)r * n + i];
+            yref[(size_t)r * n + i] = f;
+        }
+    }
+    cmpacc f;
+    cmp_add(f, y, yref.data(), len);
+    long bad_sum = 0;
+    if (c.add) {
+        cmpacc e;
+        cmp_add(e, sum, sref.data(), len);
+        bad_sum = e.bits;
+    }
+    uint8_t *cq = (uint8_t *)aligned_alloc(64, ((quant_input_bytes(c.wt, n) * (size_t)rows) + 63) & ~(size_t)63);
+    // the CPU quantizes its own normalized rows; quantized bytes and scales must be equal
+    const long bad = check_quant_n(c.wt, yref.data(), rows, n, q, dd, cq);
+    char nm[96];
+    snprintf(nm, sizeof nm, "%s%s%s%s", c.what, c.inplace ? " in place" : "", c.add ? " +add" : "", c.misalign ? " misaligned" : "");
+    ok &= y3a_rep(nm, c.wt == T_Q8_0 ? "q8_0" : "q8_k", n, f, 1e-5, f.bits + bad + bad_sum);
+    free(cq);
+    sy_free(xb); sy_free(z); sy_free(yb); sy_free(ad); sy_free(sum); sy_free(dd); sy_free(qb);
+    return ok;
+}
+
+static int check_gated_quant(model *m) {
+    if (!y3a_case("gatedquant")) return 1;
+    const int S = m->ssm_state, V = m->ssm_vheads;
+    float *w_ssm = copy_dev(m->layers[0].ssm_norm, S);
+    float *w_rnd = shf(2048);
+    fillr(w_rnd, 2048, 3u, 1.5f, false);
+    int ok = 1;
+    for (int ntok : {1, 3, 64, 1314}) {
+        // the engine's call (gpu_sycl.cpp record_a): 128-value Q8_0 rows, gated, in place, aligned
+        ok &= check_gated_quant_case({"gated ssm norm*silu(z) +quant", T_Q8_0, S, true, false, true, 0, SK_RMSQ_ROW128}, ntok * V, w_ssm);
+        ok &= check_gated_quant_case({"gated ssm norm*silu(z) +quant", T_Q8_0, S, true, false, false, 0, SK_RMSQ_ROW128}, ntok * V, w_ssm);
+        ok &= check_gated_quant_case({"gated ssm norm*silu(z) +quant", T_Q8_0, S, true, false, true, 1, SK_RMSQ_WG16}, ntok * V, w_ssm);
+        ok &= check_gated_quant_case({"gated ssm norm*silu(z) +quant", T_Q8_0, S, true, false, true, 2, SK_RMSQ_WG16}, ntok * V, w_ssm);
+        ok &= check_gated_quant_case({"norm n=128 +quant", T_Q8_0, S, false, true, false, 0, SK_RMSQ_WG16}, ntok * V, w_ssm);
+        ok &= check_gated_quant_case({"gated ssm norm*silu(z) +quant", T_Q8_0, S, true, true, false, 0, SK_RMSQ_WG16}, ntok * V, w_ssm);
+        ok &= check_gated_quant_case({"norm n=256 +quant", T_Q8_0, 256, false, false, false, 0, SK_RMSQ_WG16}, ntok * 4, w_rnd);
+        ok &= check_gated_quant_case({"norm n=512 +quant", T_Q8_0, 512, false, false, false, 0, SK_RMSQ_WG256}, ntok * 4, w_rnd);
+        ok &= check_gated_quant_case({"norm n=2048 +quant", T_Q8_0, 2048, false, false, false, 0, SK_RMSQ_WG256}, ntok * 2, w_rnd);
+        ok &= check_gated_quant_case({"norm n=256 +quant", T_IQ3_S, 256, false, false, false, 0, SK_RMSQ_WG256_K}, ntok * 4, w_rnd);
+        ok &= check_gated_quant_case({"norm n=512 +quant", T_IQ3_S, 512, false, false, false, 0, SK_RMSQ_WG256_K}, ntok * 4, w_rnd);
+    }
+    sy_free(w_ssm); sy_free(w_rnd);
     return ok;
 }
 
@@ -1870,6 +2119,7 @@ static int check_y3a(model *m) {
     ok &= check_exp_route(m);
     ok &= check_exp_gdn(m);
     ok &= check_rmsnorm_all(m, use);
+    ok &= check_gated_quant(m);
     ok &= check_rms_real(m);
     ok &= check_ew_all(m, use);
     ok &= check_ew_fused(m, use);
@@ -2346,6 +2596,13 @@ int main(int argc, char **argv) {
     bb.table = (const void **)sy_alloc_shared(8 * 1024);
     if (!bb.x || !bb.y || !bb.d || !bb.q || !bb.tiles || !bb.in_idx || !bb.out_idx || !bb.table) die("sycl check: batch buffers: %s", sy_error());
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_invariance(m, bb);
+    if (!getenv("SYCL_LAYER_ONLY")) ok &= check_y5d(m, bb);
+    if (getenv("SYCL_CHECK_Y5D_ONLY")) {
+        model_free(m);
+        gguf_close(g);
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     if (!getenv("SYCL_LAYER_ONLY")) {
     if (getenv("SYCL_CHECK_INV_ONLY")) { // only the batch/single invariance cases (Y4 round 2)
         model_free(m);

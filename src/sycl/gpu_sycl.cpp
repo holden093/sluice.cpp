@@ -52,6 +52,7 @@ struct gpu {
     char *issued;       // [layer]: the read of the layer has been queued in this decode
     int quota_env;      // ENGINE_SYCL_QUOTA: -1 rule, 0 off, 1 on (tuning)
     double classic_below; // ENGINE_SYCL_CLASSIC_BELOW (tuning): caches with fewer layers' worth of slots than this use ec_prefetch
+    uint64_t seq, pf0_seq, wait0_seq; // order marks of the last decode: the queueing of layer 0's reads and the CPU's first wait for the GPU (gpu_sycl_layer0_prefetch_first)
     int no_prefetch; // ENGINE_SYCL_NO_PREFETCH=1: no prefetch at all (to time what it costs the CPU side; the handoff test, which needs the CPU to wait right after the enqueue)
     int drain;  // ENGINE_SYCL_HANDOFF=drain: the CPU waits for all enqueued work at each handoff
     int timing; // ENGINE_GPU_TIMING=1: a CPU-side time split after every batch of 1024 rows or more; 2: also a per-layer table
@@ -123,10 +124,13 @@ void record_a(gpu *g, int il, int n, int pos0) {
         prof(g, "deltanet elementwise");
         if (m->ssm_kernel > 8) die("gpu: conv kernel of %d", m->ssm_kernel);
         // conv, then the L2 norm of each q and k head: rms_norm with eps / S, then 1 / sqrt(S)
+        const int keep = m->gpu_keep; // Y5e: rollback points (a verify batch)
+        if (keep > 0) sk_conv_snap(a->big1, l->conv_state, l->conv_snap, n, ch, m->ssm_kernel, keep);
         sk_conv(a->big1, l->conv_state, l->ssm_conv1d, a->big4, n, ch, m->ssm_kernel, 2 * G, S, m->rms_eps / (float)S, 1.0f / sqrtf((float)S));
         prof(g, "deltanet conv+l2");
         if (S != 128) die("gpu: DeltaNet state of %d", S);
-        sk_gdn(l->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
+        if (keep > 0) sk_gdn_snap(l->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch, l->dn_snap, keep);
+        else sk_gdn(l->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
         prof(g, "deltanet update");
         {
             sk_rms p = rms_rows(a->big3, a->big3, l->ssm_norm, S, m->rms_eps, n * V);
@@ -363,6 +367,7 @@ void gpu_prefetch_pump(model *m, int il, int n, int n_output) {
         const int d = g->cache_depth[m->layer_cache[j]];
         if (j > il + (d < 1 ? 1 : d)) continue;
         g->issued[j] = 1;
+        if (j == 0) g->pf0_seq = ++g->seq;
         gpu_prefetch_layer(m, j, j == L - 1 ? n_output : n);
     }
 }
@@ -378,6 +383,8 @@ uint64_t gpu_sycl_order_key(const model *m, int il, int e, uint32_t *heat) {
     return m->gpu->key[i];
 }
 
+int gpu_sycl_layer0_prefetch_first(const model *m) { return m->gpu && m->gpu->pf0_seq != 0 && m->gpu->wait0_seq != 0 && m->gpu->pf0_seq < m->gpu->wait0_seq; }
+
 gpu *gpu_create(model *m) {
     if (!sy_available()) {
         fprintf(stderr, "note: no SYCL GPU (%s), decoding on the CPU\n", sy_error());
@@ -385,6 +392,7 @@ gpu *gpu_create(model *m) {
     }
     gpu *g = (gpu *)xcalloc(1, sizeof *g);
     g->m = m;
+    m->gpu_rollback = 1;
     g->heat = (uint32_t *)xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint32_t));
     g->key = (uint64_t *)xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint64_t));
     const int N = m->n_ubatch, D = m->n_embd, F = m->n_ff, E = m->n_expert, H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
@@ -484,6 +492,7 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     m->n_kept = 0;
     m->n_h = 0;
     m->gpu_logits = 0;
+    if (m->gpu_keep > 0 && n >= SK_MM_MIN_N) die("gpu: a decode with rollback points of %d tokens (batch invariance needs fewer than %d)", n, SK_MM_MIN_N);
 
     uint8_t *row_buf = (uint8_t *)xaligned(m->embd_row);
     for (int t = 0; t < n; t++) {
@@ -517,12 +526,14 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     }
     for (int ic = 0; ic < m->n_caches; ic++) ec_expect_next(m->caches[ic], 0); // the pass starts at local layer 0 of every cache
     memset(g->issued, 0, (size_t)L);
+    g->pf0_seq = g->wait0_seq = 0;
     gpu_prefetch_pump(m, -1, n, n_output);
     t_pf += now_sec() - tc;
     expert_cache *pinned = NULL;
     for (int il = 0; il < L; il++) {
         // Layer il - 1 (its experts and output) is finished once the routing of layer il is, in queue order.
         const double tw = now_sec();
+        if (il == 0) g->wait0_seq = ++g->seq;
         sk_wait();
         const double tc2 = now_sec();
         t_wait += tc2 - tw;

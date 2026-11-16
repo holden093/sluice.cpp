@@ -39,6 +39,8 @@ void sy_release_region(void *p);
 int sy_unmap_region(void *p, size_t n);
 // Regions imported and not yet released (for leak tests).
 size_t sy_live_imports(void);
+// Regions imported since the process started (never decreases): a free and re-import shows here, not in sy_live_imports.
+size_t sy_total_imports(void);
 
 #ifdef __cplusplus
 }

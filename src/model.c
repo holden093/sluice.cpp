@@ -110,6 +110,34 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
         total += key * (uint64_t)m->n_expert;
     }
 
+    // A group that is only a few layers (the model's odd-sized layers: 2 of 40) and whose layers, together with those of the other such groups, fit in 1/8 of the budget gets slots for every one of
+    // them, so a prompt pass does not read those layers again from the SSD while the GPU waits (docs/results.md 'SYCL Y5c'); the other groups
+    // split the rest by their share of the remaining bytes. Only with the SYCL backend (the Vulkan build keeps the byte share split).
+    size_t inc_total = 0, boost_total = 0;
+    size_t *want = xcalloc((size_t)n_groups, sizeof *want);
+    int *boosted = xcalloc((size_t)n_groups, sizeof *boosted);
+    uint64_t rest_bytes = 0;
+#ifdef ENGINE_SYCL
+    if (getenv("ENGINE_FULL_SMALL_CACHE") == NULL || atoi(getenv("ENGINE_FULL_SMALL_CACHE")) != 0) {
+        for (int g = 0; g < n_groups; g++) {
+            int nl = 0;
+            for (int il = 0; il < m->n_layer; il++) nl += m->layer_cache[il] == g;
+            const size_t one_layer = (size_t)(group_key[g] + 3 * 8192) * (size_t)m->n_expert;
+            const size_t full = one_layer * (size_t)nl;
+            size_t old = (size_t)((double)budget * ((double)group_bytes[g] / (double)total));
+            if (old < one_layer) old = one_layer;
+            if (n_groups > 1 && nl <= 2 && full > old && boost_total + full <= budget / 8) {
+                boosted[g] = 1;
+                want[g] = full;
+                boost_total += full;
+                inc_total += full - old;
+            }
+        }
+    }
+#endif
+    for (int g = 0; g < n_groups; g++)
+        if (!boosted[g]) rest_bytes += group_bytes[g];
+
     expert_layer_spec *sub = xcalloc((size_t)m->n_layer, sizeof *sub);
     for (int g = 0; g < n_groups; g++) {
         int n_sub = 0;
@@ -118,18 +146,27 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
             m->layer_local[il] = n_sub;
             sub[n_sub++] = specs[il];
         }
-        m->cache_share[g] = (double)group_bytes[g] / (double)total;
-        size_t share = (size_t)((double)budget * m->cache_share[g]);
+        size_t share;
+        if (boosted[g]) {
+            share = want[g];
+        } else {
+            share = (size_t)((double)budget * ((double)group_bytes[g] / (double)total));
+            if (inc_total) share -= (size_t)((double)inc_total * ((double)group_bytes[g] / (double)rest_bytes));
+        }
+        m->cache_share[g] = boosted[g] || inc_total ? (double)share / (double)(budget ? budget : 1) : (double)group_bytes[g] / (double)total;
         const size_t one_layer = (size_t)(group_key[g] + 3 * 8192) * (size_t)m->n_expert;
         if (share < one_layer) share = one_layer;
         m->caches[g] = ec_create(m->pool, path, share, n_sub, m->n_expert, sub);
     }
     m->n_caches = n_groups;
     free(sub);
+    free(want);
+    free(boosted);
     free(group_bytes);
     free(group_key);
 }
 
+static void ensure_snapshots(model *m, int n_keep);
 model *model_load(const char *path, const gguf *g, const model_params *p) {
 #ifdef ENGINE_SYCL
     // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are pieces: locked
@@ -317,8 +354,12 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->attn_scores = xcalloc((size_t)p->n_threads, sizeof *m->attn_scores);
     for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * 8 * sizeof(float));
     if (p->gpu) m->gpu = gpu_create(m);
+    // Rollback points for the verify decodes, allocated (and imported into the GPU) once now, never during a decode. A decode asking for more regrows them (CPU path or a batch of 64+ rows).
+    if (m->gpu && m->gpu_rollback && p->mtp && p->draft_max > 0) ensure_snapshots(m, p->draft_max < 63 ? p->draft_max : 63);
     return m;
 }
+
+static void free_snapshots(model *m);
 
 void model_free(model *m) {
     gpu_destroy(m->gpu);
@@ -335,10 +376,7 @@ void model_free(model *m) {
     free(m->attn_scores);
     free(m->rope_table);
     free(m->kv_tokens);
-    for (int il = 0; il < m->n_layer; il++) {
-        free(m->layers[il].conv_snap);
-        free(m->layers[il].dn_snap);
-    }
+    free_snapshots(m);
     for (int il = 0; il < m->n_load; il++) {
         layer *l = &m->layers[il];
         if (l->mem_gate) {
@@ -584,17 +622,40 @@ size_t model_preload(model *m, size_t bytes) {
     return loaded;
 }
 
+// With a GPU backend that keeps rollback points the snapshots are shared (imported) memory, since its kernels write them.
+static size_t snap_map_bytes(size_t bytes) { return (bytes + 4095) & ~(size_t)4095; }
+
+static void free_snapshots(model *m) {
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->layers[il];
+        if (m->gpu_rollback) {
+            if (l->conv_snap) unmap_shared(l->conv_snap, snap_map_bytes((size_t)m->snap_cap * m->conv_bytes));
+            if (l->dn_snap) unmap_shared(l->dn_snap, snap_map_bytes((size_t)m->snap_cap * m->dn_bytes));
+        } else {
+            free(l->conv_snap);
+            free(l->dn_snap);
+        }
+        l->conv_snap = l->dn_snap = NULL;
+    }
+}
+
 static void ensure_snapshots(model *m, int n_keep) {
     if (n_keep <= m->snap_cap) return;
+    const int old_cap = m->snap_cap;
+    free_snapshots(m);
     for (int il = 0; il < m->n_layer; il++) {
         layer *l = &m->layers[il];
         if (!l->recurrent) continue;
-        free(l->conv_snap);
-        free(l->dn_snap);
-        l->conv_snap = xaligned((size_t)n_keep * m->conv_bytes);
-        l->dn_snap = xaligned((size_t)n_keep * m->dn_bytes);
+        if (m->gpu_rollback) {
+            l->conv_snap = map_shared(snap_map_bytes((size_t)n_keep * m->conv_bytes));
+            l->dn_snap = map_shared(snap_map_bytes((size_t)n_keep * m->dn_bytes));
+        } else {
+            l->conv_snap = xaligned((size_t)n_keep * m->conv_bytes);
+            l->dn_snap = xaligned((size_t)n_keep * m->dn_bytes);
+        }
     }
-    m->resident += (size_t)(n_keep - m->snap_cap) * (size_t)m->n_recurrent * (m->conv_bytes + m->dn_bytes);
+    (void)old_cap;
+    m->resident += (size_t)(n_keep - old_cap) * (size_t)m->n_recurrent * (m->conv_bytes + m->dn_bytes);
     m->snap_cap = n_keep;
 }
 
@@ -1486,10 +1547,14 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
     if (n_output < 1 || n_output > n || n_keep < 0 || n_keep > n) die("bad decode: %d tokens, %d outputs, %d kept", n, n_output, n_keep);
     if (n <= 0 || n > m->n_ubatch) die("batch of %d tokens exceeds ubatch %d", n, m->n_ubatch);
     if (m->n_past + n > m->n_ctx) die("context full: %d + %d > %d", m->n_past, n, m->n_ctx);
-    // The GPU path keeps no rollback points, so drafting falls back to the CPU. Both paths
-    // share all state, so they can alternate.
-    if (m->gpu && n_keep == 0 && !m->dbg_attn) {
+    // The Vulkan path keeps no rollback points, so drafting falls back to the CPU there. The SYCL path keeps them for
+    // batches below the 64 rows where each row equals the single-token result. Both paths share all state (snapshots
+    // included), so they can alternate.
+    if (m->gpu && !m->dbg_attn && (n_keep == 0 || (m->gpu_rollback && n < 64))) {
+        if (n_keep > 0) ensure_snapshots(m, n_keep);
+        m->gpu_keep = n_keep;
         gpu_decode_rows(m, tokens, n, n_output);
+        m->n_kept = n_keep;
         return;
     }
     m->gpu_logits = 0;

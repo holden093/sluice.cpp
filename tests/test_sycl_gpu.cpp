@@ -2,7 +2,7 @@
 // Usage: test_sycl_gpu model.gguf   (exit 77: no SYCL GPU)
 //  T1 batch and single-token decodes on the GPU model equal the CPU model's logits (cosine, top token), so every layer's KV, state,
 //     routing, experts, combine and output rows are right: a mistake in any of them drops the cosine far below the CPU-vs-GPU noise.
-//  T2 rollback: a decode with n_keep > 0 falls back to the CPU on a GPU model, and model_rollback then restores it.
+//  T2 rollback: a decode with n_keep > 0 runs on the GPU (Y5e; it fell back to the CPU before) and model_rollback then restores it.
 //  T3 deferral: a tick that shrinks the cache inside a GPU decode frees no piece before the decode returns, and frees them all then.
 //  T4 (Y4 round 2) invariance: for a batch of n < 64 tokens the output row of every token is bit-identical whether the tokens are decoded
 //     as one batch, as n - 1 then 1, or as n single tokens, at a short context and at one past the attention split threshold.
@@ -21,6 +21,12 @@
 //     in three groups: (1) experts routed in the last pass (written by the per-layer handoff); (2) experts with heat from the first pass and not
 //     routed in the last (written by the rebuild at the start of the pass); (3) experts never routed this session, heat 0 (the rebuild is the
 //     only writer: key = counts << 32, nonzero). A call site that builds a heat-only or counts-only key, or a missing rebuild, fails on its group.
+//  T14 (Y5e) MTP verify and rollback on the GPU: (a) greedy generation of 64 tokens with drafts of depth 1, 2 and 3 equals the no-draft output token for token,
+//     on a code and a prose prompt; (b) drafts replaced by wrong tokens (every round rejected) still give the no-draft output; (c) the verify decodes ran on the
+//     GPU (their logits came from it: gpu_logits == rows), not on the CPU; (d) after a kept batch of 2..4 tokens and a rollback of 1..3 of them, the recurrent
+//     state, the KV cells and the position equal those of the same tokens decoded one at a time, in every bit.
+//  T15 (Y5e round 2) no import during generation: a model loaded for drafting (draft_max 3, fixed cache) holds its rollback snapshots from load (snap_cap 3), and
+//     neither the number of live imported regions nor the cumulative number of imports (a free and re-import) changes while generating 48 tokens at depth 1, 2 and 3 (round 1 imported 60 regions on the first verify).
 //  T6 prefetch: a decode of 1,100 tokens prefetches with no tick installed and not at all with a tick (the governor on).
 #define _GNU_SOURCE
 #include <cmath>
@@ -33,6 +39,7 @@
 extern "C" {
 #include "gguf.h"
 #include "model_impl.h"
+#include "tokenizer.h"
 #include "util.h"
 }
 #include "sycl/gpu_sycl_test.h"
@@ -121,6 +128,213 @@ static void t4_invariance(model *m, const char *ctx_name, int prefix) {
         EXPECT(bad01 == 0 && bad02 == 0, "T4 %s n=%d: batch, (n-1)+1 and singles differ", ctx_name, n);
     }
     model_state_free(st);
+}
+
+// ---- T13 (Y5d) few-member expert kernel ----
+// Logits of 32 single-token decodes and four 3-token batches (the shapes of the decode and of a 3-row verify), after a 40-token prompt, with the
+// few-member expert kernel and with the joint_matrix kernels: every logit equal in every bit, and the first run's last expert call was the
+// few-member kernel (a dispatch back to the old path fails here).
+static std::vector<float> y5d_logits(model *m, int nv, int *last_kernel) {
+    std::vector<float> all, l(nv);
+    model_reset(m);
+    int toks[40];
+    for (int i = 0; i < 40; i++) toks[i] = 1500 + 97 * i;
+    model_decode_rows(m, toks, 40, 1, 0);
+    for (int i = 0; i < 32; i++) {
+        const int t = 7000 + 131 * i;
+        model_decode(m, &t, 1, l.data());
+        all.insert(all.end(), l.begin(), l.end());
+    }
+    *last_kernel = sk_experts_last();
+    for (int b = 0; b < 4; b++) {
+        int t3[3] = {9000 + 17 * b, 9100 + 29 * b, 9200 + 31 * b};
+        model_decode_rows(m, t3, 3, 3, 0);
+        for (int r = 0; r < 3; r++) { model_row_logits(m, r, l.data()); all.insert(all.end(), l.begin(), l.end()); }
+    }
+    return all;
+}
+
+static void t13_few_member_experts(model *m, int nv) {
+    int k_on = 0, k_off = 0;
+    sk_experts_allow_mv(1);
+    const std::vector<float> on = y5d_logits(m, nv, &k_on);
+    sk_experts_allow_mv(0);
+    const std::vector<float> off = y5d_logits(m, nv, &k_off);
+    sk_experts_allow_mv(1);
+    long bad = 0;
+    for (size_t i = 0; i < on.size(); i++) bad += memcmp(&on[i], &off[i], 4) != 0;
+    printf("T13 few-member experts: logits differing in any bit %ld of %zu; last expert kernel with it on %s, off %s\n", bad, on.size(), k_on == SK_EXP_MV ? "few-member" : "joint_matrix",
+           k_off == SK_EXP_MV ? "few-member" : "joint_matrix");
+    EXPECT(k_on == SK_EXP_MV, "T13: a single-token decode did not run the few-member expert kernel");
+    EXPECT(k_off == SK_EXP_MM, "T13: with the kernel switched off the joint_matrix kernels did not run (the comparison would be vacuous)");
+    EXPECT(bad == 0, "T13: the few-member expert kernel changed %ld logits", bad);
+}
+
+
+// ---- T14 (Y5e) ----
+static int argmax_of(const float *l, int n) {
+    int t = 0;
+    for (int i = 1; i < n; i++) if (l[i] > l[t]) t = i;
+    return t;
+}
+
+struct DraftStats { long rounds = 0, drafted = 0, accepted = 0, gpu_verifies = 0, verifies = 0; };
+
+// Greedy generation of n_gen tokens after the prompt. depth 0: one token at a time. depth > 0: the draft loop of src/main.c (draft from the head, verify as one batch
+// with n_keep = n_draft, accept while the sampled row equals the draft, roll back the rest, catch the head up). wrong: every draft token is replaced by a token the
+// model will not produce (a forced rejection of every draft).
+static std::vector<int> t14_generate(model *m, const std::vector<int> &prompt, int n_gen, int depth, bool wrong, DraftStats *st) {
+    const int nv = model_n_vocab(m), D = model_n_embd(m);
+    std::vector<float> logits(nv), dlogits(nv), dh(D), rows((size_t)(depth + 2) * D);
+    std::vector<int> out, batch(depth + 1);
+    model_reset(m);
+    model_decode(m, prompt.data(), (int)prompt.size(), logits.data());
+    int tok = argmax_of(logits.data(), nv);
+    if (depth == 0) {
+        for (;;) {
+            out.push_back(tok);
+            if ((int)out.size() >= n_gen) break;
+            model_decode(m, &tok, 1, logits.data());
+            tok = argmax_of(logits.data(), nv);
+        }
+        return out;
+    }
+    for (;;) {
+        out.push_back(tok);
+        if ((int)out.size() >= n_gen) break;
+        const int want = n_gen - (int)out.size() - 1;
+        const int limit = depth < want ? depth : (want < 0 ? 0 : want);
+        int n_draft = 0;
+        batch[0] = tok;
+        memcpy(dh.data(), model_mtp_pending_h(m), (size_t)D * 4);
+        while (n_draft < limit) {
+            model_mtp_step(m, batch[n_draft], dh.data(), dlogits.data(), dh.data());
+            batch[++n_draft] = wrong ? 3 + 5 * n_draft : argmax_of(dlogits.data(), nv);
+        }
+        model_mtp_rewind(m);
+        st->rounds++;
+        st->drafted += n_draft;
+        model_decode_rows(m, batch.data(), n_draft + 1, n_draft + 1, n_draft);
+        st->verifies++;
+        st->gpu_verifies += m->gpu_logits == n_draft + 1;
+        memcpy(rows.data(), model_mtp_pending_h(m), (size_t)D * 4);
+        int r = 0, next = 0;
+        for (;; r++) {
+            model_row_logits(m, r, logits.data());
+            memcpy(rows.data() + (size_t)(r + 1) * D, model_row_h(m, r), (size_t)D * 4);
+            next = argmax_of(logits.data(), nv);
+            if (r == n_draft || next != batch[r + 1]) break;
+            st->accepted++;
+            out.push_back(next);
+        }
+        if (r < n_draft) model_rollback(m, n_draft - r);
+        model_mtp_catchup(m, batch.data(), rows.data(), r + 1, rows.data() + (size_t)(r + 1) * D);
+        tok = next;
+    }
+    return out;
+}
+
+// (d): the position, recurrent state and KV cells after a kept batch of n tokens and a rollback of `back`, against the first n - back tokens decoded one by one.
+static void t14_state_after_rollback(model *m, int nv, int n, int back) {
+    const int toks[4] = {4100, 23, 9087, 15001};
+    int pre[12];
+    for (int i = 0; i < 12; i++) pre[i] = 800 + 131 * i;
+    std::vector<float> l(nv);
+    const size_t cb = model_kv_cell_bytes(m);
+    std::vector<char> ka, kb;
+    model_state *sa = model_state_new(m), *sb = model_state_new(m);
+    model_reset(m);
+    model_decode_rows(m, pre, 12, 1, 0);
+    model_decode_rows(m, toks, n, n, n - 1);
+    EXPECT(m->gpu_logits == n, "T14 (d): the kept batch of %d did not run on the GPU (gpu_logits %d)", n, m->gpu_logits);
+    model_rollback(m, back);
+    const int pa = model_n_past(m);
+    model_state_save(m, sa);
+    for (int c = 0; c < pa; c++) { ka.resize((size_t)(c + 1) * cb); model_kv_cell_read(m, c, ka.data() + (size_t)c * cb); }
+    model_reset(m);
+    model_decode_rows(m, pre, 12, 1, 0);
+    for (int i = 0; i < n - back; i++) model_decode_rows(m, toks + i, 1, 1, 0);
+    const int pb = model_n_past(m);
+    model_state_save(m, sb);
+    for (int c = 0; c < pb; c++) { kb.resize((size_t)(c + 1) * cb); model_kv_cell_read(m, c, kb.data() + (size_t)c * cb); }
+    size_t na, nb;
+    const void *da = model_state_data(sa, &na), *db = model_state_data(sb, &nb);
+    const bool st_ok = pa == pb && na == nb && !memcmp(da, db, na);
+    const bool kv_ok = ka.size() == kb.size() && !memcmp(ka.data(), kb.data(), ka.size());
+    printf("T14 (d) batch %d, rollback %d: n_past %d / %d, recurrent state equal %d, %d KV cells equal %d\n", n, back, pa, pb, (int)st_ok, pa, (int)kv_ok);
+    EXPECT(pa == pb, "T14 (d) batch %d rollback %d: n_past %d against %d", n, back, pa, pb);
+    EXPECT(st_ok, "T14 (d) batch %d rollback %d: recurrent state differs from the one-by-one decode", n, back);
+    EXPECT(kv_ok, "T14 (d) batch %d rollback %d: KV cells differ from the one-by-one decode", n, back);
+    model_state_free(sa);
+    model_state_free(sb);
+}
+
+static void t14_mtp_verify(const char *path) {
+    gguf *g = gguf_open(path);
+    model_params p = {.n_ctx = 1024, .n_ubatch = 128, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 1, .gpu = 1};
+    model *m = model_load(path, g, &p);
+    if (!m->gpu) { EXPECT(0, "T14: no GPU backend"); return; }
+    tokenizer *tk = tokenizer_create(g);
+    const int nv = model_n_vocab(m);
+    const char *texts[2] = {
+        "```python\ndef fibonacci(n):\n    if n < 2:\n        return n\n    return fibonacci(n - 1) + fibonacci(n - 2)\n\n\ndef factorial(n):\n    if n < 2:\n        return 1\n    return n * factorial(n - 1)\n\n\ndef gcd(a, b):\n",
+        "The history of the lighthouse is a long one. For centuries, sailors relied on fires built on headlands to find their way home through storms, and slowly the keepers of those fires became"};
+    const char *names[2] = {"code", "prose"};
+    const int N = 64;
+    for (int pi = 0; pi < 2; pi++) {
+        int n_ids;
+        int *ids = tokenizer_encode(tk, texts[pi], strlen(texts[pi]), &n_ids);
+        std::vector<int> prompt(ids, ids + n_ids);
+        free(ids);
+        DraftStats s0;
+        const std::vector<int> ref = t14_generate(m, prompt, N, 0, false, &s0);
+        for (int depth = 1; depth <= 3; depth++) {
+            DraftStats st;
+            const std::vector<int> got = t14_generate(m, prompt, N, depth, false, &st);
+            printf("T14 (a) %s, depth %d: output equal %d, %ld rounds, %ld/%ld drafts accepted, %ld of %ld verify decodes on the GPU\n", names[pi], depth, (int)(got == ref), st.rounds,
+                   st.accepted, st.drafted, st.gpu_verifies, st.verifies);
+            EXPECT(got == ref, "T14 (a) %s depth %d: the draft output differs from the no-draft output", names[pi], depth);
+            EXPECT(st.verifies > 0 && st.gpu_verifies == st.verifies, "T14 (c) %s depth %d: %ld of %ld verify decodes ran on the GPU", names[pi], depth, st.gpu_verifies, st.verifies);
+            EXPECT(st.accepted > 0 || pi == 1, "T14 (a) %s depth %d: no draft was accepted (the check would not exercise the accept path)", names[pi], depth);
+            DraftStats sw;
+            const std::vector<int> gotw = t14_generate(m, prompt, N, depth, true, &sw);
+            printf("T14 (b) %s, depth %d, every draft wrong: output equal %d, %ld rounds, %ld accepted, %ld of %ld verify decodes on the GPU\n", names[pi], depth, (int)(gotw == ref), sw.rounds,
+                   sw.accepted, sw.gpu_verifies, sw.verifies);
+            EXPECT(gotw == ref, "T14 (b) %s depth %d: forced rejections changed the output", names[pi], depth);
+            EXPECT(sw.accepted == 0 && sw.rounds > 0, "T14 (b) %s depth %d: %ld wrong drafts were accepted", names[pi], depth, sw.accepted);
+            EXPECT(sw.gpu_verifies == sw.verifies, "T14 (c) forced %s depth %d: %ld of %ld verify decodes on the GPU", names[pi], depth, sw.gpu_verifies, sw.verifies);
+        }
+    }
+    for (int n = 2; n <= 4; n++)
+        for (int back = 1; back < n; back++) t14_state_after_rollback(m, nv, n, back);
+    tokenizer_free(tk);
+    model_free(m);
+}
+
+
+// ---- T15 (Y5e round 2) ----
+static void t15_no_import_during_generation(const char *path) {
+    gguf *g = gguf_open(path);
+    model_params p = {.n_ctx = 1024, .n_ubatch = 128, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 1, .draft_max = 3, .gpu = 1, .fixed_cache = 1};
+    model *m = model_load(path, g, &p);
+    if (!m->gpu) { EXPECT(0, "T15: no GPU backend"); return; }
+    EXPECT(m->snap_cap == 3, "T15: snapshots hold %d slots after load, expected 3", m->snap_cap);
+    const size_t before = sy_live_imports(), total_before = sy_total_imports();
+    std::vector<int> prompt(40);
+    unsigned seed = 99;
+    for (int i = 0; i < 40; i++) prompt[i] = (int)(rand_r(&seed) % (unsigned)(model_n_vocab(m) - 1000)) + 500;
+    long verifies = 0;
+    for (int depth : {1, 2, 3}) {
+        DraftStats st;
+        t14_generate(m, prompt, 48, depth, false, &st);
+        verifies += st.verifies;
+    }
+    const size_t after = sy_live_imports(), total_after = sy_total_imports();
+    printf("T15 snapshot slots %d from load; live imported regions before generation %zu, after %zu; imports made so far %zu, after %zu (%ld verify decodes)\n", m->snap_cap, before, after, total_before, total_after, verifies);
+    EXPECT(verifies > 0, "T15: no verify decode ran");
+    EXPECT(after == before, "T15: %zu regions were imported during generation", after - before);
+    EXPECT(total_after == total_before, "T15: %zu regions were imported during generation (a free and re-import counts)", total_after - total_before);
+    model_free(m);
 }
 
 // ---- T5 / T6 ----
@@ -222,9 +436,60 @@ static void t7_fixed_cache(const char *path) {
     model_free(m2);
 }
 
+// ---- T11 (Y5c) the exact slot counts per cache at each creation budget; T12 layer 0's reads are queued before the first wait ----
+// Slots of the three caches (37 layers; layers 34 + 38; one layer) of create_caches for the creation budget in MiB (main.c passes --cache-mib, or
+// --mem-target-gib x 1024 with the governor). With ENGINE_FULL_SMALL_CACHE=0 (= HEAD's split) and on the round-1 base the counts are:
+//   600: 388/257/256   2048: 1325/257/256   4096: 2650/257/256   8192: 5301/286/256   10240: 6626/358/256   16384: 9472/512/256
+// The boost (the 2-layer group gets all of its layers' slots when that fits in 1/8 of the budget and grows it) changes only 8192 and 10240:
+//   8192: 5035/512/256   10240: 6444/512/256   (16384: HEAD already holds 512 for the 2-layer group, no boost). Any other budget that changes is a failure (mutation MD: budget / 8 -> budget / 2).
+struct splitcase { size_t mib; int slots[3]; };
+static const splitcase split_cases[] = {
+    {600, {388, 257, 256}}, {2048, {1325, 257, 256}}, {4096, {2650, 257, 256}}, {8192, {5035, 512, 256}}, {10240, {6444, 512, 256}}, {16384, {9472, 512, 256}},
+};
+static void t11_t12_second_cache(const char *path) {
+    for (const splitcase &sc : split_cases) {
+        gguf *g = gguf_open(path);
+        model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = sc.mib << 20, .n_threads = 8, .mtp = 0, .gpu = 1};
+        model *m = model_load(path, g, &p);
+        const int E = m->n_expert;
+        EXPECT(m->n_caches == 3, "T11: expected three caches (%d)", m->n_caches);
+        std::vector<int> nl(m->n_caches, 0), slots(m->n_caches, 0);
+        for (int ic = 0; ic < m->n_caches && ic < 3; ic++) {
+            for (int il = 0; il < m->n_layer; il++) nl[ic] += m->layer_cache[il] == ic;
+            slots[ic] = ec_stats(m->caches[ic]).slots;
+            printf("T11 %zu MiB: cache %d has %d layers, %d slots (expected %d; %d experts a layer)\n", sc.mib, ic, nl[ic], slots[ic], sc.slots[ic], E);
+            EXPECT(slots[ic] == sc.slots[ic], "T11: at %zu MiB cache %d has %d slots, expected %d", sc.mib, ic, slots[ic], sc.slots[ic]);
+        }
+        if (sc.mib == 8192) {
+            std::vector<int> toks(1100);
+            unsigned seed = 5;
+            const int nv = model_n_vocab(m);
+            for (int i = 0; i < 1100; i++) toks[i] = (int)(rand_r(&seed) % (unsigned)(nv - 1000)) + 500;
+            model_decode_rows(m, toks.data(), 1100, 1, 0);
+            EXPECT(gpu_sycl_layer0_prefetch_first(m), "T12: layer 0's reads were not queued before the CPU's first wait for the GPU");
+            std::vector<uint64_t> miss0(m->n_caches);
+            for (int ic = 0; ic < m->n_caches; ic++) miss0[ic] = ec_stats(m->caches[ic]).misses;
+            model_reset(m);
+            model_decode_rows(m, toks.data(), 1100, 1, 0);
+            for (int ic = 0; ic < m->n_caches; ic++) {
+                const uint64_t d = ec_stats(m->caches[ic]).misses - miss0[ic];
+                printf("T11 second pass: cache %d (%d layers) %llu misses\n", ic, nl[ic], (unsigned long long)d);
+                if (nl[ic] <= 2) EXPECT(d == 0, "T11: the second pass of a 1,100-token prompt read %llu experts into cache %d again", (unsigned long long)d, ic);
+            }
+        }
+        model_free(m);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) die("usage: test_sycl_gpu model.gguf");
     if (!sy_available()) { printf("no SYCL GPU: %s\n", sy_error()); return 77; }
+    if (getenv("SYCL_GPU_ONLY_T14")) { // tuning: only T14
+        t14_mtp_verify(argv[1]);
+        t15_no_import_during_generation(argv[1]);
+        printf(failures ? "test_sycl_gpu (T14 only): %d FAILED\n" : "test_sycl_gpu (T14 only): PASS\n", failures);
+        return failures ? 1 : 0;
+    }
     // T9: the ordering key
     EXPECT(sk_order_key(5, 1) > sk_order_key(4, 1000000), "T9: a larger persistent count must outrank any session heat");
     EXPECT(sk_order_key(3, 10) > sk_order_key(3, 2), "T9: equal counts: the larger session heat must rank first");
@@ -264,9 +529,9 @@ int main(int argc, char **argv) {
             model_decode(m, t, 4, direct.data());
             model_reset(m);
             model_decode(m, t, 1, got.data());
-            model_decode_rows(m, t + 1, 3, 3, 2); // n_keep > 0: must run on the CPU
+            model_decode_rows(m, t + 1, 3, 3, 2); // n_keep > 0: runs on the GPU (Y5e)
             EXPECT(model_n_past(m) == 4, "n_past after the kept decode is %d", model_n_past(m));
-            EXPECT(m->gpu_logits == 0, "a decode with n_keep > 0 ran on the GPU (gpu_logits %d)", m->gpu_logits);
+            EXPECT(m->gpu_logits == 3, "a decode with n_keep > 0 did not run on the GPU (gpu_logits %d)", m->gpu_logits);
             model_rollback(m, 2);
             EXPECT(model_n_past(m) == 2, "n_past after the rollback is %d", model_n_past(m));
             model_decode(m, t + 2, 2, got.data());
@@ -277,6 +542,8 @@ int main(int argc, char **argv) {
             EXPECT(c > 0.99 && td == tg, "rolled-back decode differs from the direct one (cosine %.6f)", c);
             model_reset(m);
         }
+        // T13 (Y5d): the few-member expert kernel against the joint_matrix kernels (before T3, whose tick context is a dead stack frame afterwards)
+        t13_few_member_experts(m, nv);
         // T3: a shrink inside a GPU decode frees nothing until the decode returns
         {
             struct Tick { model *m; size_t budget; int shrunk, ticks_after, bad_ticks, pending_at_shrink; uint64_t freed_at_shrink; } tc = {};
@@ -317,8 +584,11 @@ int main(int argc, char **argv) {
         t4_invariance(m, "context 3000", 3000);
         model_free(m);
     }
+    t14_mtp_verify(argv[1]);
+    t15_no_import_during_generation(argv[1]);
     t7_fixed_cache(argv[1]);
     t10_keys(argv[1]);
+    t11_t12_second_cache(argv[1]);
     // T5 / T6
     {
         const BigRun a = big_run(argv[1], nullptr, 0), d = big_run(argv[1], "drain", 0), t = big_run(argv[1], nullptr, 1);

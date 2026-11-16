@@ -75,6 +75,20 @@ for n in 1 3; do
 done
 grep -Eq '^draft +[1-9][0-9]* drafted, [1-9][0-9]* accepted' "$out/d3.err"
 check "drafts are made and accepted" $?
+# Drafting stops exactly where no drafting stops when the context fills (the generation runs into -c): stdout byte for byte, depths 1 to 3, five context sizes.
+"$build/engine" -m "$model" -f "$code" --dump-tokens "$out/code.ids"
+n_code=$(wc -l <"$out/code.ids")
+for extra in 21 22 23 24 25; do
+    c=$((n_code + extra))
+    "$build/engine" -m "$model" --tokens "$out/code.ids" -n 200 --temp 0 --ignore-eos -c $c --cache-mib 4096 >"$out/x0.txt" 2>"$out/x0.err"
+    [ $? -eq 0 ] && grep -q 'context full at' "$out/x0.err" && [ -s "$out/x0.txt" ]
+    check "-c $c: no-draft generation runs into the context" $?
+    for n in 1 2 3; do
+        "$build/engine" -m "$model" --tokens "$out/code.ids" -n 200 --temp 0 --ignore-eos -c $c --cache-mib 4096 --draft-max $n >"$out/x$n.txt" 2>/dev/null
+        cmp "$out/x0.txt" "$out/x$n.txt"
+        check "-c $c: draft-max $n stops where no-draft stops" $?
+    done
+done
 pcf="$out/d.pc"
 "$build/engine" -m "$model" -f "$code" -n 20 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max 2 --prompt-cache "$pcf" >"$out/p1.txt" 2>/dev/null
 "$build/engine" -m "$model" -f "$code" -n 40 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max 2 --prompt-cache "$pcf" --stats >"$out/p2.txt" 2>"$out/p2.err"

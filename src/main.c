@@ -319,7 +319,7 @@ int main(int argc, char **argv) {
     if (a.warm_tokens > a.n_ctx) die("--warm-tokens %d exceeds context %d", a.warm_tokens, a.n_ctx);
 
     if (a.mem_target_gib > 0) a.cache_mib = (size_t)(a.mem_target_gib * 1024);
-    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads, .mtp = a.draft_max > 0 || a.dump_mtp, .gpu = a.gpu,
+    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads, .mtp = a.draft_max > 0 || a.dump_mtp, .draft_max = a.draft_max, .gpu = a.gpu,
                       .fixed_cache = a.mem_target_gib <= 0};
     model *m = model_load(a.model, g, &mp);
 
@@ -422,8 +422,13 @@ int main(int argc, char **argv) {
         int tok = sampler_sample(&smp, logits, nv, sbuf);
         t_sampling += now_sec() - ts;
         while (!done) {
-            if (!a.ignore_eos && tokenizer_is_eog(tk, tok)) break;
+            // Same order as the no-draft loop below: the token is sampled for position n_past, and a full context stops before it is printed.
             if (n_gen >= a.n_predict) break;
+            if (model_n_past(m) >= a.n_ctx) {
+                fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", a.n_ctx);
+                break;
+            }
+            if (!a.ignore_eos && tokenizer_is_eog(tk, tok)) break;
             if (!a.fill_context) {
                 size_t w = tokenizer_decode(tk, tok, piece, sizeof piece);
                 fwrite(piece, 1, w, stdout);
@@ -431,10 +436,6 @@ int main(int argc, char **argv) {
             }
             n_gen++;
             if (n_gen >= a.n_predict) break;
-            if (model_n_past(m) >= a.n_ctx) {
-                fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", a.n_ctx);
-                break;
-            }
 
             // Draft from the head, starting at the token that is about to be decoded.
             int room = a.n_ctx - model_n_past(m) - 1, want = a.n_predict - n_gen - 1;

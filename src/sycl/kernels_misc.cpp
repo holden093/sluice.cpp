@@ -133,6 +133,9 @@ inline void quant256(sycl::sub_group sg, uint32_t lane, const float (&v)[16], in
 // ==== rmsnorm ================================================================================================================
 inline size_t row_off(uint32_t r, uint32_t inner, uint32_t outer, uint32_t in_) { return static_cast<size_t>(r / inner) * outer + static_cast<size_t>(r % inner) * in_; }
 
+// The kernel sk_rmsnorm_quant called last: each launcher below records its own ID (sk_rmsnorm_quant_last), so a swapped launch is seen by the tests.
+static int rmsq_last = 0;
+
 struct RmsArgs {
     const float *x, *w, *add, *mul;
     float *y, *sum;
@@ -145,8 +148,11 @@ struct RmsArgs {
 
 // One work-group of WG threads per row. VW values per access (1 or 4). Values of up to KMAX groups per thread stay in registers between the two passes.
 // QK 32 / 256 fuses the quantization of the row into the kernel (the row goes through local memory).
-template <int WG, int VW, bool COMP, int QK> void rms_wg(const RmsArgs &a) {
-    constexpr int KMAX = 2048 / (WG * VW) > 0 ? 2048 / (WG * VW) : 1;
+template <int WG, int VW, bool COMP, int QK, int KM = 0> void rms_wg(const RmsArgs &a) {
+    if constexpr (QK == 32 && WG == 16) rmsq_last = SK_RMSQ_WG16;
+    else if constexpr (QK == 32 && WG == 256) rmsq_last = SK_RMSQ_WG256;
+    else if constexpr (QK == 256 && WG == 256) rmsq_last = SK_RMSQ_WG256_K;
+    constexpr int KMAX = KM ? KM : (2048 / (WG * VW) > 0 ? 2048 / (WG * VW) : 1);
     constexpr int NSG = WG / 16;
     Q().submit([&](sycl::handler &h) {
         sycl::local_accessor<FF, 1> red(sycl::range<1>(NSG), h);
@@ -371,6 +377,59 @@ template <bool COMP, int VW> void rms_sg(const RmsArgs &a) {
     });
 }
 
+// Rows of 128 values with Q8_0 fusion (the DeltaNet gated norm): a sub-group a row (8 rows a work-group), a lane owns 8 contiguous values, 4 lanes a 32-value block,
+// no local memory and no barriers. Same math as rms_wg<.., 32>: compensated sum of squares, y = x * scale * w * silu(z), the block quantization of sk_quant_q8_0.
+// The host calls it only when every pointer is 16-byte aligned.
+void rms_row128_q8(const RmsArgs &a) {
+    rmsq_last = SK_RMSQ_ROW128;
+    constexpr int RPW = 8;
+    const RmsArgs c = a;
+    const size_t groups = (c.rows + RPW - 1) / RPW;
+    Q().parallel_for(sycl::nd_range<1>(groups * RPW * 16, RPW * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        sycl::sub_group sg = it.get_sub_group();
+        const uint32_t lane = sg.get_local_linear_id();
+        const uint32_t r = it.get_group(0) * RPW + sg.get_group_linear_id();
+        if (r >= c.rows) return;
+        const size_t xo = static_cast<size_t>(r) * 128 + lane * 8;
+        float v[8];
+        {
+            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4 *>(c.x + xo), x1 = *reinterpret_cast<const sycl::float4 *>(c.x + xo + 4);
+            v[0] = x0.x(); v[1] = x0.y(); v[2] = x0.z(); v[3] = x0.w(); v[4] = x1.x(); v[5] = x1.y(); v[6] = x1.z(); v[7] = x1.w();
+        }
+        FF acc = {0.0f, 0.0f};
+        for (int e = 0; e < 8; e++) acc = ff_add_f(acc, v[e] * v[e], true);
+        acc = sg_sum(sg, acc, true);
+        const float scale = 1.0f / sycl::sqrt(ff_val(acc) / 128.0f + c.eps);
+        float o[8], amax = 0.0f;
+        for (int e = 0; e < 8; e++) {
+            float f = v[e] * scale;
+            if (c.w) f *= c.w[lane * 8 + e];
+            if (c.post != 1.0f) f *= c.post;
+            if (c.mul) f *= c.mul_silu ? silu_poly(c.mul[xo + e]) : c.mul[xo + e];
+            o[e] = f;
+            amax = sycl::fmax(amax, sycl::fabs(f));
+        }
+        *reinterpret_cast<sycl::float4 *>(c.y + xo) = sycl::float4(o[0], o[1], o[2], o[3]);
+        *reinterpret_cast<sycl::float4 *>(c.y + xo + 4) = sycl::float4(o[4], o[5], o[6], o[7]);
+        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 1));
+        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 2));
+        const float mul = amax != 0.0f ? 127.0f / amax : 0.0f;
+        uint32_t words[2];
+        for (int i = 0; i < 2; i++) {
+            uint32_t wv = 0;
+            for (int e = 0; e < 4; e++) {
+                const float a0 = sycl::rint(o[4 * i + e] * mul);
+                wv |= (static_cast<uint32_t>(static_cast<int8_t>(sycl::clamp(a0, -128.0f, 127.0f))) & 255u) << (8 * e);
+            }
+            words[i] = wv;
+        }
+        uint32_t *qw = reinterpret_cast<uint32_t *>(c.q + xo);
+        qw[0] = words[0];
+        qw[1] = words[1];
+        if ((lane & 3) == 0) c.dq[static_cast<size_t>(r) * 4 + lane / 4] = static_cast<float>(static_cast<sycl::half>(amax / 127.0f));
+    });
+}
+
 struct RmsVariant { const char *name; void (*fn)(const RmsArgs &); bool vec; };
 const RmsVariant rms_variants[] = {
     {"wg256 compensated", rms_wg<256, 1, true, 0>, false},
@@ -563,9 +622,11 @@ const char *const conv_names[N_CONV] = {"thread per value + separate L2", "head 
 //   row *= exp(gamma); delta = (v[j] - dot(row, k)) * beta; row += k * delta; o[j] = dot(row, q) / sqrt(S)
 // A sub-group of 16 owns RPS whole rows (lane: 8 columns, CONTIG: lane * 8 + i, else i * 16 + lane); a dot is a sum in the lane, then one sub-group sum. No local
 // memory, no barrier. SGS sub-groups a work-group. PF: the next token's q, k, v row, gamma and beta are loaded before the current token's arithmetic.
-struct GdnArgs { float *state; const float *conv, *gamma, *beta; float *out; uint32_t n, groups, heads, channels; float scale; };
+// snap (SNAP variants, Y5e): rollback points. After token t the state is also stored to snap[undo - 1] with undo = n - 1 - t when 1 <= undo <= n_keep (and the state
+// before the batch to snap[n - 1] when n_keep == n), the layout of dn_snap in src/model.c: [undo - 1][heads][S][S].
+struct GdnArgs { float *state; const float *conv, *gamma, *beta; float *out; uint32_t n, groups, heads, channels; float scale; float *snap = nullptr; uint32_t n_keep = 0; };
 
-template <int SGS, int RPS, bool CONTIG, bool PF, bool BFLY = false> void gdn_sg(const GdnArgs &a) {
+template <int SGS, int RPS, bool CONTIG, bool PF, bool BFLY = false, bool SNAP = false> void gdn_sg(const GdnArgs &a) {
     constexpr uint32_t S = 128, COLS = 8;
     static_assert(S % (SGS * RPS) == 0);
     constexpr uint32_t NY = S / (SGS * RPS);
@@ -609,6 +670,19 @@ template <int SGS, int RPS, bool CONTIG, bool PF, bool BFLY = false> void gdn_sg
             bet = c.beta[static_cast<size_t>(t) * c.heads + h];
             dec = exp_acc(gam); // in PF mode this runs while the previous token's arithmetic is in flight
         };
+        // the state rows of this sub-group to one rollback point
+        auto store_point = [&](uint32_t undo) {
+            float *Sn = c.snap + (static_cast<size_t>(undo - 1) * c.heads + h) * S * S;
+            for (uint32_t r = 0; r < RPS; r++) {
+                sycl::float4 *P = reinterpret_cast<sycl::float4 *>(Sn + static_cast<size_t>(j0 + r) * S + lane * COLS);
+                P[0] = sycl::float4(row[r][0], row[r][1], row[r][2], row[r][3]);
+                P[1] = sycl::float4(row[r][4], row[r][5], row[r][6], row[r][7]);
+            }
+        };
+        if constexpr (SNAP) {
+            static_assert(CONTIG);
+            if (c.n <= c.n_keep) store_point(c.n);
+        }
         if (c.n > 0) load_tok(0);
         for (uint32_t t = 0; t < c.n; t++) {
             float qc[COLS], kc[COLS], vc[RPS];
@@ -651,6 +725,10 @@ template <int SGS, int RPS, bool CONTIG, bool PF, bool BFLY = false> void gdn_sg
             for (uint32_t r = 0; r < RPS; r++)
                 if (lane == r) mine = o[r];
             if (lane < RPS) c.out[(static_cast<size_t>(t) * c.heads + h) * S + j0 + lane] = mine * c.scale;
+            if constexpr (SNAP) {
+                const uint32_t undo = c.n - 1 - t;
+                if (undo >= 1 && undo <= c.n_keep) store_point(undo);
+            }
             if (!PF && t + 1 < c.n) load_tok(t + 1);
         }
         for (uint32_t r = 0; r < RPS; r++) {
@@ -989,6 +1067,18 @@ void sk_rmsnorm(const sk_rms *p) {
     rms_variants[v].fn(a);
 }
 
+// The kernel sk_rmsnorm_quant launches, from the one rule here (tests call it and read sk_rmsnorm_quant_last): Q8_0 rows of 128 values with no residual add, x == the row
+// stride, all pointers 16-byte aligned (the DeltaNet gated norm, in place): rms_row128_q8; other Q8_0 rows of up to 256 values: rms_wg<16>; longer Q8_0 rows: 256 threads;
+// Q8_K rows: 256 threads.
+int sk_rmsnorm_quant_pick(uint32_t wtype, const sk_rms *p, const int8_t *q, const float *d) {
+    const RmsArgs a = rms_args(p);
+    if (wtype == T_Q8_0 && a.n == 128 && a.x_outer == 128 && !a.add && rms_can_vec(a) && aligned16(q) && aligned16(d)) return SK_RMSQ_ROW128;
+    if (wtype == T_Q8_0) return a.n <= 256 ? SK_RMSQ_WG16 : SK_RMSQ_WG256;
+    return SK_RMSQ_WG256_K;
+}
+
+int sk_rmsnorm_quant_last(void) { return rmsq_last; }
+
 void sk_rmsnorm_quant(uint32_t wtype, const sk_rms *p, int8_t *q, float *d) {
     RmsArgs a = rms_args(p);
     a.q = q;
@@ -996,8 +1086,13 @@ void sk_rmsnorm_quant(uint32_t wtype, const sk_rms *p, int8_t *q, float *d) {
     const int qk = wtype == T_Q8_0 ? 32 : 256;
     if (a.rows == 0) return;
     if (a.n % qk != 0 || a.n > 2048 || a.inner != 1 || a.y_outer != a.n) die("sycl kernels: rmsnorm_quant of rows of %u values (y_outer %u, inner %u)", a.n, a.y_outer, a.inner);
-    if (qk == 32) rms_wg<256, 1, true, 32>(a);
-    else rms_wg<256, 1, true, 256>(a);
+    const int kind = sk_rmsnorm_quant_pick(wtype, p, q, d);
+    switch (kind) {
+        case SK_RMSQ_ROW128: rms_row128_q8(a); break;
+        case SK_RMSQ_WG16: rms_wg<16, 1, true, 32, 16>(a); break;
+        case SK_RMSQ_WG256: rms_wg<256, 1, true, 32>(a); break;
+        default: rms_wg<256, 1, true, 256>(a); break;
+    }
 }
 
 int sk_ew_variants(void) { return 2; }
@@ -1076,6 +1171,36 @@ void sk_gdn_variant(int v, float *state, const float *conv, const float *gamma, 
 }
 void sk_gdn(float *state, const float *conv, const float *gamma, const float *beta, float *out, int n, int groups, int heads, int channels) {
     sk_gdn_variant(GDN_DEFAULT, state, conv, gamma, beta, out, n, groups, heads, channels);
+}
+// The default layout (sg16 4 rows x4 contiguous, the same arithmetic) that also stores the rollback points; snap holds n_keep states of heads * 128 * 128 floats.
+void sk_gdn_snap(float *state, const float *conv, const float *gamma, const float *beta, float *out, int n, int groups, int heads, int channels, float *snap, int n_keep) {
+    static_assert(GDN_DEFAULT == 3);
+    if (n < 0 || n_keep < 0 || (n_keep > 0 && !snap)) die("sycl kernels: gdn snap n %d keep %d", n, n_keep);
+    if (n == 0) return;
+    if (n_keep == 0) { sk_gdn(state, conv, gamma, beta, out, n, groups, heads, channels); return; }
+    if (reinterpret_cast<uintptr_t>(state) % 16 != 0 || reinterpret_cast<uintptr_t>(snap) % 16 != 0 || channels % 4 != 0 || reinterpret_cast<uintptr_t>(conv) % 16 != 0) die("sycl kernels: gdn state, snap or conv not 16-byte aligned");
+    GdnArgs a = {state, conv, gamma, beta, out, static_cast<uint32_t>(n), static_cast<uint32_t>(groups), static_cast<uint32_t>(heads), static_cast<uint32_t>(channels), 0.0f, snap, static_cast<uint32_t>(n_keep)};
+    a.scale = 1.0f / sqrtf(128.0f);
+    gdn_sg<4, 4, true, false, false, true>(a);
+}
+
+// Rollback points of the conv state (Y5e): snap[k - 1] (k = 1..n_keep) is the state after undoing k tokens: the K - 1 columns n - k.. of [old state | this batch's qkv]
+// of every channel (the loop in attn_linear, src/model.c). Run before sk_conv, which updates the state.
+void sk_conv_snap(const float *qkv, const float *state, float *snap, int n, int channels, int K, int n_keep) {
+    if (n <= 0 || n_keep <= 0) return;
+    if (K < 2 || K > 8 || n_keep > n) die("sycl kernels: conv snap n %d keep %d K %d", n, n_keep, K);
+    const uint32_t Ku = static_cast<uint32_t>(K), nu = static_cast<uint32_t>(n), ch_n = static_cast<uint32_t>(channels);
+    const size_t total = static_cast<size_t>(n_keep) * ch_n, groups = (total + 255) / 256;
+    Q().parallel_for(sycl::nd_range<1>(groups * 256, 256), [=](sycl::nd_item<1> it) {
+        const size_t g = it.get_global_linear_id();
+        if (g >= total) return;
+        const uint32_t k = static_cast<uint32_t>(g / ch_n) + 1, ch = static_cast<uint32_t>(g % ch_n);
+        float *dst = snap + (static_cast<size_t>(k - 1) * ch_n + ch) * (Ku - 1);
+        for (uint32_t i = 0; i + 1 < Ku; i++) {
+            const uint32_t col = nu - k + i;
+            dst[i] = col < Ku - 1 ? state[static_cast<size_t>(ch) * (Ku - 1) + col] : qkv[static_cast<size_t>(col - (Ku - 1)) * ch_n + ch];
+        }
+    });
 }
 
 int sk_rope_variants(void) { return 2; }

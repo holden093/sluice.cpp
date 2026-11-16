@@ -71,6 +71,8 @@ struct model {
     int *kv_tokens;  // [n_ctx] token held by each KV cell
     int n_kv_valid;  // cells of kv_tokens that match the current history
     int snap_cap, n_kept;
+    int gpu_rollback; // the GPU backend keeps rollback points (SYCL, Y5e): a decode with n_keep > 0 of fewer than 64 tokens runs on it, and the snapshots are shared memory it writes
+    int gpu_keep;     // n_keep of the decode the GPU backend is running (set by decode_rows before gpu_decode_rows)
     size_t conv_bytes, dn_bytes; // recurrent state of one layer
     int n_recurrent;
     float *h;        // [n_h][n_embd], valid until the next decode

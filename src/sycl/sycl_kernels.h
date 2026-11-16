@@ -58,6 +58,15 @@ int sk_mm_default(uint32_t type);
 void sk_mm_variant(uint32_t type, int v, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n);
 void sk_mm_experts_variant(uint32_t type, int v, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
                            size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride);
+// Which kernel family the last sk_mm_experts / sk_mm_experts2 call launched (Y5d; one rule: the call launches exactly this): SK_EXP_MM the
+// joint_matrix batch kernels, SK_EXP_MV the few-member kernel (at most SK_EXP_MV_TILES tiles of at most SK_EXP_MV_MEMBERS members each: the decode and the
+// 2-3 token verify), which sums each row in the same sub-block order as mm_expert, so the two give identical bits.
+#define SK_EXP_MV_MEMBERS 3
+#define SK_EXP_MV_TILES 24
+enum { SK_EXP_NONE = 0, SK_EXP_MM, SK_EXP_MV };
+int sk_experts_last(void);
+// Test hook: 0 makes sk_mm_experts / sk_mm_experts2 always launch the joint_matrix kernels (as SK_EXP_NOMV=1 does), 1 allows the few-member kernel again.
+void sk_experts_allow_mv(int on);
 // The key the cache orders experts by (Y5b): the persistent counts first, this session's token counts break ties.
 static inline uint64_t sk_order_key(uint32_t persistent_count, uint32_t session_heat) { return ((uint64_t)persistent_count << 32) | session_heat; }
 // Frees the batch kernels' device scratch (tests: the next call then allocates exactly what it needs).
@@ -97,6 +106,10 @@ void sk_rmsnorm_variant(int v, const sk_rms *p);
 // The same, and the rows of y are quantized as sk_quant_q8_0 (wtype T_Q8_0) or sk_quant_q8_k (any other quantized weight type):
 // q[row * n + i], d[row * n / block + b]. y must be contiguous rows (y_outer == n, inner 1), n % block == 0. y is written too.
 void sk_rmsnorm_quant(uint32_t wtype, const sk_rms *p, int8_t *q, float *d);
+// The kernel sk_rmsnorm_quant launches for these arguments (one rule; it launches exactly this), and the kernel its launch switch called last (set in each launcher).
+enum { SK_RMSQ_ROW128 = 1, SK_RMSQ_WG16, SK_RMSQ_WG256, SK_RMSQ_WG256_K };
+int sk_rmsnorm_quant_pick(uint32_t wtype, const sk_rms *p, const int8_t *q, const float *d);
+int sk_rmsnorm_quant_last(void);
 
 // Elementwise steps (ew.comp), n values. op: 0 attention gate y[i] = x[i] * sigmoid(b[i + (i / d + 1) * d]); 1 expert activation
 // y = silu(x) * b (polynomial exp, bit-exact with the CPU's vec_silu); 2 sigmoid; 3 DeltaNet gamma y = softplus(x + b[i % d]) * c[i % d];
@@ -123,6 +136,9 @@ void sk_conv_variant(int v, const float *qkv, float *state, const float *w, floa
 // (q, k of group h % groups, v of head h), out [n][heads][128]. Per state row and token in order; only the two dot products' summation
 // order differs from the CPU. The plain call picks the fastest layout for n (a small-batch one below 4 tokens).
 void sk_gdn(float *state, const float *conv, const float *gamma, const float *beta, float *out, int n, int groups, int heads, int channels);
+// Y5e rollback points: the same arithmetic as sk_gdn / sk_conv, and the states after undoing 1..n_keep tokens stored to snap (layouts of dn_snap / conv_snap in src/model.c).
+void sk_gdn_snap(float *state, const float *conv, const float *gamma, const float *beta, float *out, int n, int groups, int heads, int channels, float *snap, int n_keep);
+void sk_conv_snap(const float *qkv, const float *state, float *snap, int n, int channels, int K, int n_keep);
 int sk_gdn_variants(void);
 const char *sk_gdn_variant_name(int v);
 void sk_gdn_variant(int v, float *state, const float *conv, const float *gamma, const float *beta, float *out, int n, int groups, int heads, int channels);

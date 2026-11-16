@@ -8,6 +8,8 @@ extern "C" {
 struct model;
 // The ordering key the backend holds for expert e of layer il, and the session heat it was built from (0 and 0 without a GPU backend).
 uint64_t gpu_sycl_order_key(const struct model *m, int il, int e, uint32_t *heat);
+// 1 when, in the last decode, layer 0's reads were queued before the CPU first waited for the GPU (0 if they were not queued or after).
+int gpu_sycl_layer0_prefetch_first(const struct model *m);
 #ifdef __cplusplus
 }
 #endif
