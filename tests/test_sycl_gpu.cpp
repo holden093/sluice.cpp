@@ -35,6 +35,8 @@
 #include <algorithm>
 #include <cstring>
 #include <vector>
+#include <fcntl.h>
+#include <unistd.h>
 
 extern "C" {
 #include "gguf.h"
@@ -337,6 +339,92 @@ static void t15_no_import_during_generation(const char *path) {
     model_free(m);
 }
 
+// ---- T16 (Y5f) planar IQ3_S expert slots ----
+struct PlanarRun {
+    std::vector<float> rows;
+    uint64_t repacks = 0, reads = 0; // hook calls, and experts read (misses + prefetched) over the caches that have the hook (those with IQ3_S gate/up layers)
+    int hooked = 0;                  // caches with the hook
+    std::vector<uint64_t> cache_repacks, cache_reads;
+    int slot_bad = 0, slot_checked = 0;
+};
+
+// A 1,100-token pass twice (the second warm: prefetch and read-ahead), single-token decodes, and a 3-row verify-sized batch; then the gate and up slots of experts
+// of layers 0 and 34 (IQ3_S) are compared with sk_iq3s_repack of the bytes in the file: a slot repacked twice or not at all differs.
+static PlanarRun t16_run(const char *path, const char *planar) {
+    setenv("ENGINE_SYCL_PLANAR", planar, 1);
+    gguf *g = gguf_open(path);
+    model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)8192 << 20, .n_threads = 8, .mtp = 0, .gpu = 1};
+    model *m = model_load(path, g, &p);
+    unsetenv("ENGINE_SYCL_PLANAR");
+    const int D = m->n_embd, nv = model_n_vocab(m);
+    std::vector<int> toks(1100);
+    unsigned seed = 4242;
+    for (int i = 0; i < 1100; i++) toks[i] = (int)(rand_r(&seed) % (unsigned)(nv - 1000)) + 500;
+    PlanarRun out;
+    auto take = [&](int rows) { for (int r = 0; r < rows; r++) { const float *h = model_row_h(m, r); out.rows.insert(out.rows.end(), h, h + D); } };
+    model_decode_rows(m, toks.data(), 1100, 4, 0);
+    take(4);
+    model_reset(m);
+    model_decode_rows(m, toks.data(), 1100, 4, 0);
+    take(4);
+    for (int i = 0; i < 6; i++) {
+        model_decode_rows(m, toks.data() + 1000 + i, 1, 1, 0);
+        take(1);
+    }
+    model_decode_rows(m, toks.data() + 1010, 3, 3, 0);
+    take(3);
+    for (int ic = 0; ic < m->n_caches; ic++) {
+        const expert_stats s = ec_stats(m->caches[ic]);
+        out.cache_repacks.push_back(s.repacks);
+        out.cache_reads.push_back(ec_repacked(m->caches[ic]) ? s.misses + s.prefetched : 0);
+        out.hooked += ec_repacked(m->caches[ic]);
+        out.repacks += s.repacks;
+        out.reads += ec_repacked(m->caches[ic]) ? s.misses + s.prefetched : 0;
+    }
+    const int fd = open(path, O_RDONLY);
+    for (int il : {0, 34}) {
+        const layer *l = &m->layers[il];
+        char name[96];
+        expert_cache *cache = m->caches[m->layer_cache[il]];
+        const int ids[4] = {3, 9, 40, 77};
+        expert_ptrs ptr[4];
+        ec_acquire(cache, m->layer_local[il], ids, 4, 0, ptr);
+        for (int w = 0; w < 2; w++) {
+            snprintf(name, sizeof name, "blk.%d.ffn_%s_exps.weight", il, w ? "up" : "gate");
+            const gguf_tensor *t = gguf_find_tensor(g, name);
+            const size_t eb = (size_t)(t->size / (uint64_t)m->n_expert), rb = w ? l->row_up : l->row_gate;
+            std::vector<uint8_t> want(eb);
+            for (int k = 0; k < 4; k++) {
+                read_full(fd, want.data(), eb, t->offset + (uint64_t)ids[k] * eb);
+                if (strcmp(planar, "0") != 0) sk_iq3s_repack(want.data(), eb / rb, (uint32_t)D);
+                const uint8_t *slot = w ? ptr[k].up : ptr[k].gate;
+                out.slot_checked++;
+                out.slot_bad += memcmp(slot, want.data(), eb) != 0;
+            }
+        }
+        ec_release(cache);
+    }
+    close(fd);
+    model_free(m);
+    return out;
+}
+
+static void t16_planar_slots(const char *path) {
+    const PlanarRun on = t16_run(path, "1"), off = t16_run(path, "0");
+    const bool same = on.rows.size() == off.rows.size() && !memcmp(on.rows.data(), off.rows.data(), on.rows.size() * 4);
+    printf("T16 planar slots: rows bit-identical to the GGUF layout %d (%zu floats); hook calls %llu for %llu experts read (3 parts each); GGUF-layout run: %llu hook calls; slots matching the file's %s bytes: %d of %d (off run: %d of %d)\n",
+           (int)same, on.rows.size(), (unsigned long long)on.repacks, (unsigned long long)on.reads, (unsigned long long)off.repacks, "repacked", on.slot_checked - on.slot_bad, on.slot_checked,
+           off.slot_checked - off.slot_bad, off.slot_checked);
+    EXPECT(on.rows.size() > 0 && same, "T16: planar slots changed the rows");
+    EXPECT(on.reads > 0 && on.hooked == 2 && off.hooked == 0, "T16: %d caches hooked with the hook on (2 expected: the IQ3_S/IQ4_XS and IQ3_S/Q6_K groups), %d with it off", on.hooked, off.hooked);
+    EXPECT(on.repacks == 3 * on.reads, "T16: %llu hook calls for %llu experts read (one a part read expected)", (unsigned long long)on.repacks, (unsigned long long)on.reads);
+    for (size_t ic = 0; ic < on.cache_reads.size(); ic++)
+        EXPECT(on.cache_repacks[ic] == 3 * on.cache_reads[ic], "T16: cache %zu: %llu hook calls for %llu experts read", ic, (unsigned long long)on.cache_repacks[ic], (unsigned long long)on.cache_reads[ic]);
+    EXPECT(off.repacks == 0, "T16: with ENGINE_SYCL_PLANAR=0 the hook ran %llu times", (unsigned long long)off.repacks);
+    EXPECT(on.slot_bad == 0, "T16: %d of %d slots are not the planar form of the file's bytes (a slot repacked twice, or not at all)", on.slot_bad, on.slot_checked);
+    EXPECT(off.slot_bad == 0, "T16: %d of %d slots differ from the file with the hook off", off.slot_bad, off.slot_checked);
+}
+
 // ---- T5 / T6 ----
 struct BigRun { std::vector<float> rows; uint64_t prefetched; double pf_seconds, pf_wait; };
 static BigRun big_run(const char *path, const char *handoff, int with_tick, int second_pass = 0) {
@@ -484,6 +572,11 @@ static void t11_t12_second_cache(const char *path) {
 int main(int argc, char **argv) {
     if (argc != 2) die("usage: test_sycl_gpu model.gguf");
     if (!sy_available()) { printf("no SYCL GPU: %s\n", sy_error()); return 77; }
+    if (getenv("SYCL_GPU_ONLY_T16")) { // Y5f mutations: only the planar slots
+        t16_planar_slots(argv[1]);
+        printf(failures ? "test_sycl_gpu (T16 only): %d FAILED\n" : "test_sycl_gpu (T16 only): PASS\n", failures);
+        return failures ? 1 : 0;
+    }
     if (getenv("SYCL_GPU_ONLY_T14")) { // tuning: only T14
         t14_mtp_verify(argv[1]);
         t15_no_import_during_generation(argv[1]);
@@ -584,6 +677,7 @@ int main(int argc, char **argv) {
         t4_invariance(m, "context 3000", 3000);
         model_free(m);
     }
+    t16_planar_slots(argv[1]);
     t14_mtp_verify(argv[1]);
     t15_no_import_during_generation(argv[1]);
     t7_fixed_cache(argv[1]);

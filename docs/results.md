@@ -2249,6 +2249,75 @@ Evidence: `docs/roadmap/sycl-evidence/Y5e/round-2/`.
 ### Y5e round 3 (review rework)
 
 Evidence: `docs/roadmap/sycl-evidence/Y5e/round-3/`.
-- **T15 counts every import.** `sy_total_imports()` (cumulative, in `sycl_mem`) is compared before and after generation as well as `sy_live_imports()`. Fail-first, 3 runs each, test sha256 `467bab8f...` in `t15-failfirst.sha256`: the reviewer's S1 (`n_keep < snap_cap`: free and re-import at every full-depth verify) fails 3/3 (720 imports during generation, live count unchanged), the round-1 behaviour (no load-time allocation) fails 3/3 (60 live, 180 cumulative). The tree passes (`ctest-sycl.log`, `t15-pass.log`).
+- **T15 counts every import.** `sy_total_imports()` (cumulative, in `sycl_mem`) is compared before and after generation as well as `sy_live_imports()`. Fail-first, 3 runs each, test sha256 `467bab8f...` in `t15-failfirst.sha256`: the reviewer's S1 (`n_keep < snap_cap`: free and re-import at every full-depth verify) fails 3/3 (720 imports during generation, live count unchanged), the round-1 behaviour (no load-time allocation) fails 3/3 (60 live, 180 cumulative). The tree passes as part of ctest `sycl_gpu` (`ctest-sycl.log`; the round saved no separate T15 pass log, and the `t15-pass.log` this line cited before Y5f does not exist).
 - **Context edge in ctest.** `tests/test_cli.sh`: the code prompt at `-c` = prompt + 21..25, `-n 200`, `--draft-max` 1-3 against no-draft stdout (the no-draft run must stop on the context). Fail-first on the round-1 binary: 15/15 FAIL (`cli-failfirst-r1.log`); reviewer's mutation A (`>` for `>=` in the draft loop) fails ctest `cli` (15 FAIL lines), B (`room` without the `- 1`) fails it (11 FAIL lines) (`mutations/A`, `mutations/B`); the tree passes.
 - **`--draft-max` 64 and above** is documented, not capped (AGENTS.md): the 64+-row verifies run on the CPU path and regrow the snapshots.
+
+
+## SYCL Y5f: planar IQ3_S routed gate+up slots, output head layout (round 1)
+
+Evidence: `docs/roadmap/sycl-evidence/Y5f/round-1/` (`logs/`, `mutations/`, `submission.json`). Base for every pair: f088d76 (`build/y5f/engine-head`, sha256 `99eea4f3...`); new: `build/y5f/engine-new` (`b7590cf8...`). Power `ADP1/online` = 1 in every run; the host was loaded (load average 5-15, other jobs) and the GPU clock moved between runs, so builds alternate within a session and every run records load and clock (`runs.jsonl`, `y5f_summary.py`). Method: `tools/sycl/y5f_paired.py` (8 pairs, base first on even pairs), `--warm-tokens` as before, greedy, 128 tokens.
+
+### Part 0: is HEAD faster than 9725f75?
+
+Yes, but by less than the Y5d/Y5e reviews said. 8 alternated pairs, 9725f75 (`build/y5f/engine-base`) against f088d76 (`logs/p0-summary.txt`):
+
+| cell | 9725f75 median tok/s | f088d76 median tok/s | per-pair difference median | f088d76 faster in |
+|---|---|---|---|---|
+| 1,314 prompt, generation | 18.09 | 19.93 | +2.15 (+1.70 on the 4 pairs with both clocks at 1,950 MHz) | 7 of 8 |
+| real 8K, generation | 16.28 | 18.89 | +2.12 | 8 of 8 |
+
+The reviewed margin was +2.5; the measured median is +1.8 (1,314) and +2.6 (real 8K) on medians, +2.1 per pair, under load 7-17 and with GPU clocks between 1,400 and 1,950 MHz in the loaded pairs. Absolute tok/s is 18-20, not the ~22 of the Y5d/Y5e speed tables. **The 4.4 ms (other classes slower than scout-14) is not explained.** The per-class profile of the two builds (3 runs of -n 129 minus -n 1 each, `logs/p0-profile.txt`) is dominated by noise (the min-max ranges of the same class overlap by more than the difference in most rows, and the GPU clock sampled at run start was 450-1,450 MHz in several runs, `logs/p0prof/runs.txt`); in it the routed experts are clearly faster (down 6.2 -> 2.4 ms) while several other classes read higher (dense Q8_0 matrices 13.4 -> 15.3, attn_norm+quant 0.9 -> 1.9, DeltaNet update 1.8 -> 2.4 ms), but the ranges overlap and the class grouping moved between builds (Y5c's fused gated norm), so I do not attribute them to a regression, to host load or to the clock. Not determined.
+
+### Part 1: planar IQ3_S layout
+
+Design. Routed gate and up experts of the layers with IQ3_S (39 of 40; layers 0-38) are repacked once after each NVMe read: `ec_set_repack` (`src/expert_cache.c`) calls a hook on the reading thread right after each part's read and before the read counts as finished (`load_part` is the one place every slot fill goes through: pool tasks, reader threads, prefetch, read-ahead), so no cache path can hand out an unhooked slot. `gpu_sycl.cpp` installs it on the caches that hold IQ3_S gate/up layers (two of three), where it runs `sk_iq3s_repack` on the part's rows in place. Layout: per 512 values (two 110-byte GGUF blocks = 220 bytes, word aligned) the streams qs (2 x 64 B), qh (2 x 8), signs (2 x 32), scales (2 x 4), d (2 x 2), in that order; a sub-block is found from its index alone (no row-length argument), every load is an aligned 32-bit one. Slot size, slot count and cache capacity are unchanged (the permutation keeps the 110 bytes per block). `decode` and `decode_x` read it (`T_IQ3_S_P`); `mv_experts` and every `mm_quant`/`mm_pre` configuration up to "expert hybrid" are instantiated for it (`mv_iq3_s_p`; the sweep-only designs are not), and `decode_weights`. Dense IQ3_S (not used by the model) and the CPU keep the GGUF layout; a cache with the hook dies if the CPU path would read it, and `--draft-max 63` or more (64-row CPU verifies) and `--dump-attn` turn the layout off at load with a note (round 2). The repack runs next to the read: on the 32 reader threads for batch reads and prefetches, but on the pool, inside the decode's wait, for single-token misses, so there it is on the critical path (measured by the Y5f review: generation I/O per 128 tokens median 0.69 -> 0.72 s at real 8K, no difference at 1,314).
+
+Kernel (`SYCL_CHECK_TIME=1 SYCL_CHECK_Y5F_ONLY=1`, 3 runs, gate+up of 8 experts, 7.2 MB, `logs/t3-time.log`): layer 0 GGUF layout 127.6-131.3 us (55-57 GB/s) -> planar 86.0-100.4 us (72-84 GB/s); layer 34 134.1-167.9 us (43-54 GB/s) -> planar 84.8-87.2 us (83-85 GB/s). Scout-15's probe predicted 82-86 us (decode + planar loads); reached.
+
+Engine (profile runs, `logs/profile-summary.txt`, 3 reps, noisy): experts gate+up 7.66 -> 5.05 ms/token (-2.6; 281.2 MB at 55.7 GB/s instead of 36.7), output head 5.70 -> 5.28 ms (Part 2), the other classes within the noise of the method.
+
+Speed, `y5f_paired.py` against f088d76, final binary (`logs/speed-summary.txt`; both clocks at 1,950 MHz in every pair except 6 of the 8 real-8K pairs; load 5-15):
+
+| cell | f088d76 median | new median | per-pair difference median | new faster in |
+|---|---|---|---|---|
+| 1,314 generation (8 pairs) | 21.21 | 22.66 | +1.45 | 8 of 8 |
+| real 8K generation (8 pairs, clock below 1,950 in 6) | 19.95 | 20.25 | +1.03 | 6 of 8 |
+| code d0 generation (4) | 21.20 | 22.70 | +1.49 | 4 of 4 |
+| code d1 generation (4) | 24.65 | 25.54 | +0.87 | 4 of 4 |
+| cold 1,314 generation (8) | 17.21 | 18.04 | +0.81 | 8 of 8 |
+| warm 1,314 prefill (8) | 741.3 | 756.7 | +18.3 | 6 of 8 |
+| cold 1,314 prefill (8) | 296.8 | 295.8 | -2.0 (min -128, max +71: NVMe-bound, noise) | 3 of 8 |
+| real 8K prefill (8, clock below 1,950 in 6) | 576.9 | 564.6 | -1.5 (min -81, max +113) | 4 of 8 |
+
+Prefill is not shown faster or slower beyond the spread: warm 1,314 +2.1% on medians, cold 1,314 0.3% and real 8K 2.1% below on medians with pair differences from -128 to +113 tok/s (load and clock; the real-8K pairs ran mostly below 1,950 MHz). The planar change does not touch the prefill kernels' arithmetic, only the decode of IQ3_S slots, and the repack cost lands on the reader threads (prefetch, batches) or the pool (single-token misses); I could not show a prefill slowdown, but the real-8K median being 2.1% lower is recorded, not explained. Generation is faster by 0.9-1.5 tok/s in every cell where the clock was 1,950 MHz (Part 1's gate+up saving 2.6 ms of 44 ms/token = 5.9% plus the head 0.4 ms).
+
+Tests (written first). `test_sycl_kernels` `check_y5f` (planar vs GGUF layout, bit for bit, on real layers 0 and 34: the decode shape of 8 experts with 1 member (few-member kernel), 70 members of one expert and 300 members of 3 experts through the default pick and through every configuration up to "expert hybrid"; repack round trip exact; `sk_experts_planar_last()` is 1 for planar calls and 0 for GGUF calls). Fail-first on the stage with the API present and the kernels ignoring the flag: 115 FAIL lines, bits differing, "planar ran 0" (`logs/t1-failfirst.log`, test sha256 `9062c855...`; the test later gained the timing block and the head case, see below). `test_expert_cache` T33 (hook on pool reads, batch reads, prefetch, read-ahead, hits, reloads after eviction; the hook sleeps first and adds 1 to each byte, so a missed hook, a late hook or a second hook show as -1/+1 bytes): fail-first against f088d76's sources with the new test file (`logs/t4-failfirst.log`, sha256 `b6ecb0fc...`): assertion `ec_set_repack missing`; passes in the tree (`logs/t5-pass.log`). `test_sycl_gpu` T16 (planar run against `ENGINE_SYCL_PLANAR=0` run: rows of a 1,100-token batch twice, single tokens and a 3-row batch bit-identical; hook calls == 3 x experts read in each hooked cache, 0 with the hook off; the gate and up slots of 4 experts of layers 0 and 34 equal `sk_iq3s_repack` of the file's bytes, 16 of 16): no fail-first run, because it does not compile against f088d76 (`ec_stats().repacks`, `sk_iq3s_repack`); its mutations (P5) below show it fails when the invariant breaks. T16's first run failed on my own wrong expectation (it counted the unhooked IQ3_S-less cache for layer 39: 0 hook calls); fixed in the test before any logged pass (disclosed; `logs/t7-*`).
+
+Mutations (`tools/sycl/y5f_mutate.py`, disposable copies in `build/y5f/mut`, deleted; `mutations/<name>/{patch.diff,build.log,run.log,exit-code.txt,test.sha256}`): all caught.
+| mutation | test | what fails |
+|---|---|---|
+| P1 hook skipped for prefetched slots | T33 | `layer 2 expert 0 part 0 byte 0: 18, want 19` |
+| P2 hook after the part counts as read | T33 | `layer 1 expert 0 part 0 byte 0: 43, want 44` |
+| P3 planar sub-block read one place off (both decodes) | `check_y5f` | mv 5154 bits differ, every configuration differs |
+| P4 batch kernels still read the GGUF layout | `check_y5f` | batch configurations differ (NaN 482) |
+| P5 repack twice (gpu_sycl hook) | T16 | rows differ, 16 of 16 slots not planar-of-file |
+| P5b hook called twice (cache) | T33 | `byte 0: 70, want 69` |
+| H1 head default `r1 sg32` | `check_y5f_head` | 148,034 and 150,404 logits differ |
+| F_link (no `-foffload-fp32-prec-*`) | fp self-test | a/b differing 303,836 |
+
+### Part 2: output head
+
+The head (Q6_K, 248,320 rows) ran `sk_mv` "r1 sg16". "r4 sg16" has the same lane mapping (sub-block i, i+16, ... per lane, one reduction per row), so it gives the same bits: `check_y5f_head` compares all 248,320 logits of two inputs, 0 differ. It is now the default (`DEF_Q6_K = 2`). `r1 sg32` (the other fast layout of scout-15) changes the lane mapping and the logits (H1: 148,034 differ), so it is not used. Fail-first: default still r1 -> 2 FAIL lines (`logs/t8-failfirst.log`, test sha256 `ce0cfdf5...`). Head in the engine profile 5.70 -> 5.28 ms/token (-0.4). Kernel GB/s in scout-15's test: 71.0 -> 77.8.
+
+### Checks
+
+SYCL ctest 13/13 (`logs/ctest-sycl.log`), Vulkan ctest 14/14 (`logs/ctest-vulkan.log`). Byte for byte against f088d76 (`logs/cmp`, final binary): stdout and `--dump-logits` (includes the prefill's output row) identical for 1,314 (128,133,120 bytes), real 8K, code d1 and d2 (198,656,000 bytes), and 1,314 with `--mem-target-gib 16`. (Round 1 had `--dump-attn` die; round 2 turns planar off for it, see below.) `--draft-max 63` prints the note and runs (`logs/dump-attn-planar.log`, `draft63.log`).
+
+### Distance from the ceiling
+
+1,314 generation 22.66 tok/s = 44.1 ms/token on this host and load. 30 tok/s would be 33.3 ms: 10.8 ms short. What is left (scout-15): NVMe misses 4.4 ms (a bigger cache, end-of-Y5 sweep), dense Q8_0 and head at 78-89 GB/s of an assumed 100 GB/s ceiling, 40 waits. 30 tok/s is not reachable on this machine with these kernels; a GPU draft head (needs Q3_K/Q4_K kernels) is estimated at about 1 ms per draft step (scout-15), not done.
+
+### Y5f round 2 (review rework)
+
+Evidence: `docs/roadmap/sycl-evidence/Y5f/round-2/`. SK_PLANAR comment in `sycl_kernels.h` now describes the 220-byte chunks. Repack wording corrected (pool for single-token misses, measured cost above). `model_gpu_always(m)` reads `m->draft_max` / `m->dump_attn` (set from `model_params` at load; no file-level variable), placed above create_caches' comment block. `--dump-attn` turns planar off with a stderr note instead of dying; `tests/test_cli.sh` runs `--dump-attn` and compares its stdout and dump with the `ENGINE_SYCL_PLANAR=0` run.

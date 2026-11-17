@@ -96,6 +96,7 @@ struct model {
     size_t resident;
 
     // MTP head. It is layers[n_layer], with its own KV. mtp_past is its next position.
+    int draft_max, dump_attn; // model_params at load: whether a decode can fall back to the CPU (model_gpu_always)
     int mtp, head, n_load;
     int mtp_past;
     uint8_t head_used[256];

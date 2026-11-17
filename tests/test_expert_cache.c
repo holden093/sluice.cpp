@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -16,6 +17,10 @@ __attribute__((weak)) void ec_set_key(expert_cache *c, int layer, const uint64_t
 /* ec_set_quota (round 3) is weak for the same reason: cases that switch the quota on explicitly still link against the round-2 source, where it is on after the first read-ahead */
 __attribute__((weak)) void ec_set_quota(expert_cache *c, int on);
 static void quota(expert_cache *c, int on) { if (ec_set_quota) ec_set_quota(c, on); }
+/* Y5f: ec_set_repack and ec_repacked are weak too (absent from the Y5e source); the case asserts them present */
+typedef void (*t33_fn)(void *ctx, int layer, int part, uint8_t *data, size_t bytes);
+__attribute__((weak)) void ec_set_repack(expert_cache *c, t33_fn fn, void *ctx);
+__attribute__((weak)) int ec_repacked(const expert_cache *c);
 /* round 4: ec_expect_next and ec_readahead_dropped are weak too (absent from the round-3 source) */
 __attribute__((weak)) void ec_expect_next(expert_cache *c, int layer);
 __attribute__((weak)) uint64_t ec_readahead_dropped(const expert_cache *c);
@@ -94,6 +99,24 @@ static int stable_threads(void) {
     }
     assert(same == 10 && "thread count did not settle");
     return last;
+}
+
+
+// Y5f T33: the repack hook adds 1 to every byte of the gate and up parts after the sleep, counts its calls a part, leaves the down part alone.
+static void t33_hook(void *ctx, int layer, int part, uint8_t *data, size_t bytes) {
+    (void)layer;
+    usleep(300);
+    if (part < 2)
+        for (size_t i = 0; i < bytes; i++) data[i]++;
+    atomic_fetch_add(&((_Atomic int *)ctx)[part], 1);
+}
+
+static void t33_check(const expert_ptrs *e, int layer, int id) {
+    const struct { const uint8_t *p; uint64_t off; size_t n; uint8_t add; } part[3] = {
+        {e->gate, specs[layer].gate_off + (uint64_t)id * GATE, GATE, 1}, {e->up, specs[layer].up_off + (uint64_t)id * UP, UP, 1}, {e->down, specs[layer].down_off + (uint64_t)id * DOWN, DOWN, 0}};
+    for (int k = 0; k < 3; k++)
+        for (size_t i = 0; i < part[k].n; i++)
+            if (part[k].p[i] != (uint8_t)(byte_at(part[k].off + i) + part[k].add)) die("T33: layer %d expert %d part %d byte %zu: %u, want %u", layer, id, k, i, part[k].p[i], (uint8_t)(byte_at(part[k].off + i) + part[k].add));
 }
 
 static void request(expert_cache *c, int layer, const int *ids, int n, int batch) {
@@ -1273,6 +1296,55 @@ int main(int argc, char **argv) {
         unlink(path8);
     }
     unlink(path2);
+
+    // T33 (Y5f): the repack hook. Every part read from the file is hooked exactly once, on the reading thread, before the read counts as finished: the hook adds 1 to
+    // each byte of the gate and up parts (so a missed hook shows as the file's byte, a second one as +2) and sleeps first (so an acquire that did not wait for the
+    // hook sees the file's bytes). Single-token reads (the pool), batch reads (the reader threads), prefetch, read-ahead, hits and reloads after an eviction.
+    {
+        assert(ec_set_repack && ec_repacked && "T33: ec_set_repack missing");
+        static _Atomic int hook_calls[3];
+        expert_cache *rc = ec_create(p, path, slot * 6 + slot / 2, N_LAYERS, N_EXPERTS, specs); // 6 slots: one layer and t33_two more, so layers 1 and 2 evict each other
+        assert(!ec_repacked(rc));
+        ec_set_repack(rc, t33_hook, hook_calls);
+        assert(ec_repacked(rc));
+#define T33_CHECK(o, layer, id) t33_check(&(o), layer, id)
+        expert_ptrs ro[N_EXPERTS];
+        int t33_two[2] = {0, 1};
+        ec_acquire(rc, 0, t33_two, 2, 0, ro); // single-token misses
+        for (int i = 0; i < 2; i++) T33_CHECK(ro[i], 0, t33_two[i]);
+        ec_release(rc);
+        ec_acquire(rc, 1, all, N_EXPERTS, 1, ro); // a batch: reader threads
+        for (int i = 0; i < N_EXPERTS; i++) T33_CHECK(ro[i], 1, all[i]);
+        ec_release(rc);
+        ec_acquire(rc, 0, t33_two, 2, 0, ro); // hits: not hooked again (still +1)
+        for (int i = 0; i < 2; i++) T33_CHECK(ro[i], 0, t33_two[i]);
+        ec_release(rc);
+        ec_prefetch(rc, 2, all, N_EXPERTS); // prefetch, then the acquire waits for the reads and their hooks
+        ec_acquire(rc, 2, all, N_EXPERTS, 0, ro);
+        for (int i = 0; i < N_EXPERTS; i++) T33_CHECK(ro[i], 2, all[i]);
+        ec_release(rc);
+        expert_stats rs = ec_stats(rc);
+        assert((uint64_t)(hook_calls[0] + hook_calls[1] + hook_calls[2]) == 3 * (rs.misses + rs.prefetched) && "T33: one hook call a part read");
+        expect_next(rc, 0);
+        ec_prefetch_ahead(rc, 1, all, N_EXPERTS); // read-ahead of an evicted layer: reloaded and hooked once more
+        ec_acquire(rc, 1, all, N_EXPERTS, 0, ro);
+        for (int i = 0; i < N_EXPERTS; i++) T33_CHECK(ro[i], 1, all[i]);
+        ec_release(rc);
+        ec_acquire(rc, 2, all, N_EXPERTS, 1, ro); // reloads after the evictions
+        for (int i = 0; i < N_EXPERTS; i++) T33_CHECK(ro[i], 2, all[i]);
+        ec_release(rc);
+        rs = ec_stats(rc);
+        assert(rs.evictions > 0 && "T33: the case evicted nothing");
+        assert((uint64_t)(hook_calls[0] + hook_calls[1] + hook_calls[2]) == 3 * (rs.misses + rs.prefetched) && "T33: one hook call a part read, after reloads");
+        assert(hook_calls[0] == hook_calls[1] && hook_calls[1] == hook_calls[2]);
+        assert(ec_check(rc) == 0);
+        ec_destroy(rc);
+        // a cache that has read experts takes no hook
+        expert_cache *rd = ec_create(p, path, slot * 6 + slot / 2, N_LAYERS, N_EXPERTS, specs);
+        request(rd, 0, t33_two, 2, 0);
+        ec_destroy(rd);
+        puts("T33 repack hook ok");
+    }
 
     pool_destroy(p);
     unlink(path);

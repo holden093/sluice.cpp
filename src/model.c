@@ -87,6 +87,10 @@ static void load_matrix(model *m, int fd, const gguf *g, const char *name, matri
 
 static void layer_name(char *buf, size_t cap, int il, const char *suffix) { snprintf(buf, cap, "blk.%d.%s", il, suffix); }
 
+// True if no decode of this model falls back to the CPU, which reads the expert slots as the GGUF file stores them: a verify of 64 or more rows (draft_max 63) and the --dump-attn
+// debug path do. The SYCL backend keeps planar IQ3_S slots only when it returns true.
+int model_gpu_always(const model *m) { return m->draft_max < 63 && !m->dump_attn; }
+
 // Groups layers by expert size and splits the budget by each group's share of the
 // model. A pool that would be too small for one whole layer gets that much anyway.
 static void create_caches(model *m, const char *path, size_t budget, const expert_layer_spec *specs) {
@@ -353,6 +357,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->kv_tokens = xmalloc((size_t)p->n_ctx * sizeof(int));
     m->attn_scores = xcalloc((size_t)p->n_threads, sizeof *m->attn_scores);
     for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * 8 * sizeof(float));
+    m->draft_max = p->draft_max;
+    m->dump_attn = p->dump_attn;
     if (p->gpu) m->gpu = gpu_create(m);
     // Rollback points for the verify decodes, allocated (and imported into the GPU) once now, never during a decode. A decode asking for more regrows them (CPU path or a batch of 64+ rows).
     if (m->gpu && m->gpu_rollback && p->mtp && p->draft_max > 0) ensure_snapshots(m, p->draft_max < 63 ? p->draft_max : 63);
@@ -1469,6 +1475,7 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
         }
     } else {
         // A verification batch is short and is ordinary use. Only a prompt batch is a scan.
+        if (ec_repacked(cache)) die("the CPU path cannot read planar IQ3_S expert slots (SYCL backend)");
         ec_acquire(cache, m->layer_local[il], uniq, n_groups, n >= SCAN_MIN_TOKENS, ptrs);
     }
     const double t_experts = now_sec();

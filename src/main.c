@@ -319,7 +319,7 @@ int main(int argc, char **argv) {
     if (a.warm_tokens > a.n_ctx) die("--warm-tokens %d exceeds context %d", a.warm_tokens, a.n_ctx);
 
     if (a.mem_target_gib > 0) a.cache_mib = (size_t)(a.mem_target_gib * 1024);
-    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads, .mtp = a.draft_max > 0 || a.dump_mtp, .draft_max = a.draft_max, .gpu = a.gpu,
+    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads, .mtp = a.draft_max > 0 || a.dump_mtp, .draft_max = a.draft_max, .gpu = a.gpu, .dump_attn = a.dump_attn != NULL,
                       .fixed_cache = a.mem_target_gib <= 0};
     model *m = model_load(a.model, g, &mp);
 

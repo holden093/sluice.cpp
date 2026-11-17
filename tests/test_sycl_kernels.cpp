@@ -2517,6 +2517,151 @@ static int check_y3b(model *m) {
     return ok;
 }
 
+// Y5f: planar IQ3_S routed-expert rows (sk_iq3s_repack, SK_PLANAR). (1) The repack is a permutation and unpack is its exact inverse. (2) Every sk_mm_experts2 /
+// sk_mm_experts_variant call on planar copies of a real layer's gate/up slots writes the same bits as the call on the GGUF-layout slots: the decode (1-3 tokens,
+// the few-member kernel), 70 members of one expert, 300 members of each of three experts, and every configuration up to "expert hybrid" (the pre and fused
+// kernels). (3) The planar path really ran (sk_experts_planar_last), and the GGUF-layout call did not report it.
+static int check_y5f_layer(model *m, const bigbufs &bb, int il, const char *what, const int *eids, const int *cnt, int ne, bool few) {
+    const layer *l = &m->layers[il];
+    const int D = m->n_embd, F = m->n_ff;
+    expert_cache *cache = m->caches[m->layer_cache[il]];
+    std::vector<expert_ptrs> ptr((size_t)ne);
+    ec_acquire(cache, m->layer_local[il], eids, ne, 0, ptr.data());
+    const size_t rb = gguf_row_bytes(T_IQ3_S, D), mat = rb * (size_t)F;
+    const void *tab_o[2][8], *tab_p[2][8];
+    for (int g = 0; g < ne; g++)
+        for (int w = 0; w < 2; w++) {
+            const uint8_t *src = w ? ptr[(size_t)g].up : ptr[(size_t)g].gate;
+            uint8_t *o = (uint8_t *)sy_alloc_shared(mat), *p = (uint8_t *)sy_alloc_shared(mat);
+            if (!o || !p) die("sycl check: y5f copies: %s", sy_error());
+            memcpy(o, src, mat);
+            memcpy(p, src, mat);
+            sk_iq3s_repack(p, (size_t)F, (uint32_t)D);
+            std::vector<uint8_t> back(p, p + mat);
+            sk_iq3s_unpack(back.data(), (size_t)F, (uint32_t)D);
+            if (memcmp(back.data(), o, mat) != 0 || memcmp(p, o, mat) == 0) {
+                fprintf(stderr, "%-52s repack round trip / permutation FAIL (expert %d %s)\n", what, eids[g], w ? "up" : "gate");
+                ec_release(cache);
+                return 0;
+            }
+            tab_o[w][g] = o;
+            tab_p[w][g] = p;
+        }
+    int start[9] = {0}, total = 0;
+    for (int g = 0; g < ne; g++) start[g + 1] = total += cnt[g];
+    const int n_in_rows = total;
+    for (int mb = 0; mb < total; mb++) bb.in_idx[mb] = bb.out_idx[mb] = (uint32_t)mb;
+    for (int g = 0; g < ne; g++) {
+        bb.table[g] = tab_o[0][g];
+        bb.table[ne + g] = tab_o[1][g];
+        bb.table[2 * ne + g] = tab_p[0][g];
+        bb.table[3 * ne + g] = tab_p[1][g];
+    }
+    fill_inputs(bb.x, n_in_rows, D, (unsigned)(il * 31 + total));
+    quant_batch(T_IQ3_S, bb, n_in_rows, D);
+    const uint32_t n_tiles = build_tiles(bb.tiles, start, ne, SK_TILE);
+    const size_t plane = (size_t)total * F;
+    float *y[4];
+    for (int k = 0; k < 4; k++) {
+        y[k] = bb.y + k * plane;
+        for (size_t i = 0; i < plane; i++) y[k][i] = NAN;
+    }
+    int ok = 1;
+    // the default pick, gate + up in one call
+    sk_mm_experts2(T_IQ3_S, T_IQ3_S, bb.table, bb.table + ne, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb, rb, nullptr, bb.q, bb.d, y[0], y[1], D, F, F);
+    const int last_o = sk_experts_last(), pl_o = sk_experts_planar_last();
+    sk_wait();
+    sk_mm_experts2(T_IQ3_S | SK_PLANAR, T_IQ3_S | SK_PLANAR, bb.table + 2 * ne, bb.table + 3 * ne, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb, rb, nullptr, bb.q, bb.d, y[2], y[3], D, F, F);
+    const int last_p = sk_experts_last(), pl_p = sk_experts_planar_last();
+    sk_wait();
+    const long bad = bits_differ(y[0], y[2], plane) + bits_differ(y[1], y[3], plane);
+    long nan = 0;
+    for (size_t i = 0; i < plane; i++) nan += std::isnan(y[2][i]) || std::isnan(y[3][i]);
+    const bool kernel_ok = last_p == last_o && (last_p == SK_EXP_MV) == few;
+    fprintf(stderr, "%-52s %d members %d experts: bits differing from the GGUF layout %ld (NaN %ld), kernel %s, planar ran %d (GGUF call %d)  %s\n", what, total, ne, bad, nan,
+            last_p == SK_EXP_MV ? "mv" : "mm", pl_p, pl_o, bad || nan || !kernel_ok || pl_p != 1 || pl_o != 0 ? "FAIL" : "ok");
+    ok &= !bad && !nan && kernel_ok && pl_p == 1 && pl_o == 0;
+    if (getenv("SYCL_CHECK_TIME") && few) { // Y5f: gate+up of the decode, GGUF layout against planar, back to back, GB/s of the weights read
+        auto go = [&] { sk_mm_experts2(T_IQ3_S, T_IQ3_S, bb.table, bb.table + ne, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb, rb, nullptr, bb.q, bb.d, y[0], y[1], D, F, F); };
+        auto gp = [&] { sk_mm_experts2(T_IQ3_S | SK_PLANAR, T_IQ3_S | SK_PLANAR, bb.table + 2 * ne, bb.table + 3 * ne, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb, rb, nullptr, bb.q, bb.d, y[2], y[3], D, F, F); };
+        double a1 = 1e9, a2 = 1e9;
+        for (int r = 0; r < 5; r++) { a1 = std::min(a1, time_us(go, 20)); a2 = std::min(a2, time_us(gp, 20)); }
+        const double bytes = (double)ne * 2 * mat;
+        fprintf(stderr, "  TIME y5f layer %d gate+up of %d experts: GGUF layout %.1f us (%.1f GB/s), planar %.1f us (%.1f GB/s)\n", il, ne, a1, bytes / a1 * 1e-3, a2, bytes / a2 * 1e-3);
+    }
+    // every configuration through the matrix unit's kernels (sweep-only designs past "expert hybrid" excluded)
+    const int nv = find_variant(T_IQ3_S, "expert hybrid: single-tile 1x4 + shared decode 4 rows x 4 tiles") + 1;
+    for (int v = 0; v < nv; v++) {
+        for (int k = 0; k < 4; k++)
+            for (size_t i = 0; i < plane; i++) y[k][i] = NAN;
+        // "pre" configurations decode every group 0..groups-1 (all have tiles here)
+        sk_mm_experts_variant(T_IQ3_S, v, bb.table, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb, nullptr, bb.q, bb.d, y[0], D, F, F);
+        const int pl0 = sk_experts_planar_last();
+        sk_wait();
+        sk_mm_experts_variant(T_IQ3_S | SK_PLANAR, v, bb.table + 2 * ne, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb, nullptr, bb.q, bb.d, y[2], D, F, F);
+        const int pl1 = sk_experts_planar_last();
+        sk_wait();
+        const long b2 = bits_differ(y[0], y[2], plane);
+        long nan2 = 0;
+        for (size_t i = 0; i < plane; i++) nan2 += std::isnan(y[2][i]);
+        if (b2 || nan2 || pl1 != 1 || pl0 != 0) {
+            fprintf(stderr, "%-52s configuration '%s': bits differing %ld (NaN %ld), planar ran %d (GGUF call %d)  FAIL\n", what, sk_mm_variant_name(T_IQ3_S, v), b2, nan2, pl1, pl0);
+            ok = 0;
+        }
+    }
+    ec_release(cache);
+    (void)l;
+    return ok;
+}
+
+static int check_y5f(model *m, const bigbufs &bb) {
+    int ok = 1;
+    for (int il : {0, 34}) {
+        char what[96];
+        const int e8[8] = {20, 33, 46, 59, 72, 85, 98, 111}, c8[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+        snprintf(what, sizeof what, "y5f layer %d few-member (8 experts, 1 member each)", il);
+        ok &= check_y5f_layer(m, bb, il, what, e8, c8, 8, true);
+        const int e1[1] = {41}, c70[1] = {70};
+        snprintf(what, sizeof what, "y5f layer %d 70 members of one expert", il);
+        ok &= check_y5f_layer(m, bb, il, what, e1, c70, 1, false);
+        const int e3[3] = {5, 17, 60}, c300[3] = {300, 300, 300};
+        snprintf(what, sizeof what, "y5f layer %d 300 members of 3 experts", il);
+        ok &= check_y5f_layer(m, bb, il, what, e3, c300, 3, false);
+    }
+    return ok;
+}
+
+// Y5f part 2: the output head (Q6_K, 248,320 rows) with 4 rows a sub-group ("r4 sg16") against the layout it replaced as the default ("r1 sg16"): the lane mapping, and so each
+// row's summation order, is the same, so every logit has the same bits. Also checks that the default is that layout.
+static int check_y5f_head(model *m, const bufs &b) {
+    const int n_in = m->output.n_in, n_rows = m->output.n_out;
+    int v_old = -1, v_new = -1;
+    for (int v = 0; v < sk_mv_variants(T_Q6_K); v++) {
+        if (!strcmp(sk_mv_variant_name(T_Q6_K, v), "r1 sg16")) v_old = v;
+        if (!strcmp(sk_mv_variant_name(T_Q6_K, v), "r4 sg16")) v_new = v;
+    }
+    float *y0 = (float *)sy_alloc_shared((size_t)n_rows * 4), *y1 = (float *)sy_alloc_shared((size_t)n_rows * 4);
+    if (!y0 || !y1 || v_old < 0 || v_new < 0) die("sycl check: head buffers");
+    int ok = 1;
+    for (unsigned seed : {5u, 6u}) {
+        fill_inputs(b.x, 1, n_in, seed);
+        sk_quant_q8_k(b.x, b.q, b.d, n_in);
+        for (int i = 0; i < n_rows; i++) y0[i] = y1[i] = NAN;
+        sk_mv_variant(T_Q6_K, v_old, m->output.data, gguf_row_bytes(T_Q6_K, n_in), nullptr, b.q, b.d, y0, n_in, n_rows);
+        sk_mv_variant(T_Q6_K, v_new, m->output.data, gguf_row_bytes(T_Q6_K, n_in), nullptr, b.q, b.d, y1, n_in, n_rows);
+        sk_wait();
+        const long bad = bits_differ(y0, y1, (size_t)n_rows);
+        fprintf(stderr, "%-52s %d rows, seed %u: logits differing in any bit between 'r1 sg16' and 'r4 sg16': %ld  %s\n", "y5f head Q6_K", n_rows, seed, bad, bad ? "FAIL" : "ok");
+        ok &= !bad;
+        sk_mv(T_Q6_K, m->output.data, gguf_row_bytes(T_Q6_K, n_in), nullptr, b.q, b.d, y0, n_in, n_rows); // the default
+        sk_wait();
+        const long bad_def = bits_differ(y0, y1, (size_t)n_rows);
+        fprintf(stderr, "%-52s default layout is '%s': %ld logits differ from 'r4 sg16'  %s\n", "y5f head Q6_K", sk_mv_variant_name(T_Q6_K, sk_mv_default(T_Q6_K)), bad_def, bad_def || sk_mv_default(T_Q6_K) != v_new ? "FAIL" : "ok");
+        ok &= !bad_def && sk_mv_default(T_Q6_K) == v_new;
+    }
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: test_sycl_kernels model.gguf\n");
@@ -2595,8 +2740,17 @@ int main(int argc, char **argv) {
     bb.out_idx = (uint32_t *)sy_alloc_shared(4 << 15);
     bb.table = (const void **)sy_alloc_shared(8 * 1024);
     if (!bb.x || !bb.y || !bb.d || !bb.q || !bb.tiles || !bb.in_idx || !bb.out_idx || !bb.table) die("sycl check: batch buffers: %s", sy_error());
+    if (getenv("SYCL_CHECK_Y5F_ONLY")) {
+        ok &= check_y5f_head(m, b);
+        ok &= check_y5f(m, bb);
+        model_free(m);
+        gguf_close(g);
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_invariance(m, bb);
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_y5d(m, bb);
+    if (!getenv("SYCL_LAYER_ONLY")) ok &= check_y5f(m, bb);
     if (getenv("SYCL_CHECK_Y5D_ONLY")) {
         model_free(m);
         gguf_close(g);

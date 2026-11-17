@@ -44,6 +44,9 @@ static void *allocator_main(void *arg);
 
 struct expert_cache {
     pool *pool;
+    ec_repack_fn repack;     // ec_set_repack: run on each part right after its read
+    void *repack_ctx;
+    atomic_ullong repacks;   // hook calls
     // Reader threads for batch reads and prefetches: plain threads on every CPU, asleep between runs.
     pthread_t readers[EC_READERS];
     int n_readers;
@@ -517,6 +520,10 @@ static void load_part(expert_cache *c, int layer, int slot_idx, int expert, int 
     uint64_t span = aligned_span(off, bytes);
     uint8_t *dst = slot_ptr(c, slot_idx) + start;
     read_full(c->fd, dst, (size_t)span, base);
+    if (c->repack) {
+        c->repack(c->repack_ctx, layer, part, dst + (off - base), bytes);
+        atomic_fetch_add(&c->repacks, 1);
+    }
 }
 
 static void pool_task(void *arg, int task, int thread) {
@@ -1015,8 +1022,17 @@ int ec_check(const expert_cache *c) {
     return bad;
 }
 
+void ec_set_repack(expert_cache *c, ec_repack_fn fn, void *ctx) {
+    if (fn && (c->stats.misses || c->stats.prefetched)) die("ec_set_repack: the cache has already read experts");
+    c->repack = fn;
+    c->repack_ctx = ctx;
+}
+
+int ec_repacked(const expert_cache *c) { return c->repack != NULL; }
+
 expert_stats ec_stats(const expert_cache *c) {
     expert_stats s = c->stats;
+    s.repacks = atomic_load(&c->repacks);
     s.slots_used = c->n_used - c->n_free;
     s.max_slots = c->max_slots;
     return s;

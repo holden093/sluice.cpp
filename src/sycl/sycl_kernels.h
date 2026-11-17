@@ -65,6 +65,16 @@ void sk_mm_experts_variant(uint32_t type, int v, const void *const *table, const
 #define SK_EXP_MV_TILES 24
 enum { SK_EXP_NONE = 0, SK_EXP_MM, SK_EXP_MV };
 int sk_experts_last(void);
+// Y5f planar IQ3_S routed-expert rows. OR-ed into the type argument of sk_mm_experts / sk_mm_experts2 / sk_mm_experts_variant (T_IQ3_S only), SK_PLANAR says the
+// weight rows are in the planar layout of sk_iq3s_repack. Each row is cut into chunks of 512 values (two 110-byte GGUF blocks = 220 bytes, so n_in % 512 == 0 and every chunk
+// starts on a word); a chunk holds its own streams in this order: qs (2 x 64 bytes), qh (2 x 8), signs (2 x 32), scales (2 x 4), d (2 x 2), each in block order: the same bytes, so a slot and its size
+// do not change. A sub-block sb is found from its chunk (sb / 16) alone, not from the row length. Every value the kernels decode is the same as from the GGUF layout, so the outputs are bit-identical; the loads are aligned 32-bit ones.
+#define SK_PLANAR 0x100u
+// Rewrites `rows` rows of IQ3_S weights (n_in values each, n_in % 512 == 0) from the GGUF layout to the planar one, in place; sk_iq3s_unpack is the exact inverse.
+void sk_iq3s_repack(uint8_t *data, size_t rows, uint32_t n_in);
+void sk_iq3s_unpack(uint8_t *data, size_t rows, uint32_t n_in);
+// 1 if the last expert call (sk_experts_last) read planar rows.
+int sk_experts_planar_last(void);
 // Test hook: 0 makes sk_mm_experts / sk_mm_experts2 always launch the joint_matrix kernels (as SK_EXP_NOMV=1 does), 1 allows the few-member kernel again.
 void sk_experts_allow_mv(int on);
 // The key the cache orders experts by (Y5b): the persistent counts first, this session's token counts break ties.

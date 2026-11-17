@@ -62,6 +62,9 @@ inline uint32_t kbyte(uint32_t q) {
     return (kv[q >> 2] >> (8 * (q & 3u))) & 255u;
 }
 
+// Internal type of planar IQ3_S rows (SK_PLANAR | T_IQ3_S): the kernels' T.
+constexpr uint32_t T_IQ3_S_P = SK_PLANAR | T_IQ3_S;
+
 // One sub-block of a weight row: 32 int8 values packed in w, integer scales for the first and second 16 values,
 // and the block's float scale.
 struct Sub { uint32_t w[8]; int lo, hi; float d; };
@@ -109,6 +112,29 @@ template <uint32_t T> inline Sub decode(const uint8_t *row, uint32_t sb, const u
         }
         r.lo = r.hi = static_cast<int>(1 + 2 * ls);
         r.d = half_f(ld16(B + o));
+    } else if constexpr (T == T_IQ3_S_P) {
+        const uint32_t *B = reinterpret_cast<const uint32_t *>(row) + (sb >> 4) * 55; // 220-byte planar chunks of 16 sub-blocks, in words
+        const uint32_t i = sb & 15u;
+        const uint32_t qh = (B[32 + (i >> 2)] >> (8 * (i & 3u))) & 255u;
+        const uint32_t sc = (B[52 + (i >> 3)] >> (8 * ((i >> 1) & 3u))) & 255u;
+        const uint32_t ls = (i & 1u) != 0 ? sc >> 4 : sc & 15u;
+        const uint32_t signs = B[36 + i];
+        for (uint32_t g2 = 0; g2 < 4; g2++) {
+            const uint32_t qs = (B[i * 2 + (g2 >> 1)] >> (16 * (g2 & 1u))) & 0xffffu;
+            for (uint32_t h = 0; h < 2; h++) {
+                const uint32_t g = g2 * 2 + h;
+                const uint32_t gv = grid[((qs >> (8 * h)) & 255u) | ((qh << (8 - g)) & 256u)];
+                uint32_t word = 0;
+                for (uint32_t k = 0; k < 4; k++) {
+                    const int mag = static_cast<int>((gv >> (8 * k)) & 255u);
+                    const int v = ((signs >> (g * 4 + k)) & 1u) != 0 ? -mag : mag;
+                    word |= (static_cast<uint32_t>(v) & 255u) << (8 * k);
+                }
+                r.w[g] = word;
+            }
+        }
+        r.lo = r.hi = static_cast<int>(1 + 2 * ls);
+        r.d = half_f((B[54] >> (16 * (i >> 3))) & 0xffffu);
     } else if constexpr (T == T_IQ4_XS) {
         const uint32_t *B = reinterpret_cast<const uint32_t *>(row);
         const uint32_t ib = sb & 7u, o = (sb >> 3) * 34; // 136-byte blocks, in words
@@ -419,7 +445,7 @@ const Variant v_f32[] = {
 };
 
 // Default layout per type (index into the table), the fastest measured (results.md, SYCL Y1).
-constexpr int DEF_Q8_0 = 3, DEF_IQ3_S = 3, DEF_IQ4_XS = 2, DEF_Q6_K = 0, DEF_F32 = 1;
+constexpr int DEF_Q8_0 = 3, DEF_IQ3_S = 3, DEF_IQ4_XS = 2, DEF_Q6_K = 2, DEF_F32 = 1;
 
 const Variant *table(uint32_t type, int *n, int *def) {
     switch (type) {
@@ -1382,6 +1408,26 @@ template <uint32_t T> inline Sub decode_x(const uint8_t *row, uint32_t sb, const
         r.lo = r.hi = static_cast<int>(1 + 2 * ls);
         r.d = half_f(ld16(B + o));
         return r;
+    } else if constexpr (T == T_IQ3_S_P) {
+        Sub r;
+        const uint32_t *B = reinterpret_cast<const uint32_t *>(row) + (sb >> 4) * 55;
+        const uint32_t i = sb & 15u;
+        const uint32_t qh = (B[32 + (i >> 2)] >> (8 * (i & 3u))) & 255u;
+        const uint32_t sc = (B[52 + (i >> 3)] >> (8 * ((i >> 1) & 3u))) & 255u;
+        const uint32_t ls = (i & 1u) != 0 ? sc >> 4 : sc & 15u;
+        const uint32_t signs = B[36 + i];
+        for (uint32_t g2 = 0; g2 < 4; g2++) {
+            const uint32_t qs = (B[i * 2 + (g2 >> 1)] >> (16 * (g2 & 1u))) & 0xffffu;
+            for (uint32_t h = 0; h < 2; h++) {
+                const uint32_t g = g2 * 2 + h;
+                const uint32_t gv = grid[((qs >> (8 * h)) & 255u) | ((qh << (8 - g)) & 256u)];
+                const uint32_t mask = (((signs >> (g * 4)) & 15u) * 0x00204081u & 0x01010101u) * 255u;
+                r.w[g] = (gv ^ mask) + (mask & 0x01010101u);
+            }
+        }
+        r.lo = r.hi = static_cast<int>(1 + 2 * ls);
+        r.d = half_f((B[54] >> (16 * (i >> 3))) & 0xffffu);
+        return r;
     } else if constexpr (T == T_IQ4_XS) {
         // k4[b] = kvalues_iq4nl[b & 15] | kvalues_iq4nl[b >> 4] << 8 (local memory): four lookups give the low and the high nibbles' values of a word
         Sub r;
@@ -1415,6 +1461,7 @@ template <uint32_t T> inline Sub decode_x(const uint8_t *row, uint32_t sb, const
 // reduction): the experts' order is the sequential one, which is why the outputs of a decode do not change. With table2 set the launch has
 // twice the row groups: the second half runs the second table into y2. Integer part as sk_mv: lo * scale_lo + hi * scale_hi (IQ3_S and
 // IQ4_XS: equal scales, which is mm_expert's sum * scale).
+int g_experts_planar = 0; // the last expert call read planar IQ3_S rows (sk_experts_planar_last)
 int g_experts_last = SK_EXP_NONE; // the kernel family of the last expert call (sk_experts_last)
 int g_experts_mv = getenv("SK_EXP_NOMV") == nullptr; // SK_EXP_NOMV=1 or sk_experts_allow_mv(0): always the joint_matrix kernels (diagnostic, tests)
 constexpr int MVX_SGW = 4; // sub-groups a work-group
@@ -1537,8 +1584,9 @@ ExpFn mv_experts_pick(uint32_t type, const MmArgs &a, uint32_t n_tiles) {
     if (most > static_cast<uint32_t>(SK_EXP_MV_MEMBERS)) return nullptr;
     // IQ3_S with several members a tile: its grid-lookup decode is paid per member here, and the matrix unit's kernel wins (gate+up of 2-3 tokens, layers 0 and 34: 318-354 us with the old fused kernel, Y5d round-1 logs/time-y5d-summary.txt; a run with this kernel there, about 500-620 us, was taken before the rule and its log was not kept);
     // one member a tile (the decode) and the other types win with this kernel (results.md SYCL Y5d)
-    if (type == T_IQ3_S && most > 1) return nullptr;
+    if ((type & ~SK_PLANAR) == T_IQ3_S && most > 1) return nullptr;
     switch (type) {
+        case T_IQ3_S_P: return most == 1 ? mv_experts<T_IQ3_S_P, 1, MVX_ROWS> : mv_experts<T_IQ3_S_P, SK_EXP_MV_MEMBERS, MVX_ROWS>;
         case T_IQ3_S: return most == 1 ? mv_experts<T_IQ3_S, 1, MVX_ROWS> : mv_experts<T_IQ3_S, SK_EXP_MV_MEMBERS, MVX_ROWS>;
         case T_IQ4_XS: return most == 1 ? mv_experts<T_IQ4_XS, 1, MVX_ROWS> : mv_experts<T_IQ4_XS, SK_EXP_MV_MEMBERS, MVX_ROWS>;
         case T_Q6_K: return most == 1 ? mv_experts<T_Q6_K, 1, MVX_ROWS> : mv_experts<T_Q6_K, SK_EXP_MV_MEMBERS, MVX_ROWS>;
@@ -1567,6 +1615,11 @@ struct MmVariant { const char *name; MmFn fn; bool pre; uint32_t rr; }; // rr: r
     MMFK(T, 1, 4, 4, 8, 1), MMFK(T, 1, 4, 4, 4, 1), MMFK(T, 1, 4, 2, 16, 1), MMFR(T, 1, 4, 4, 16, 1), MMN(T, 1), MMH(T), MMN2(T, 256), MMN2(T, 128), MMD(T, 1), MMD(T, 2), MMDH(T, 1), MMDH(T, 2)
 const MmVariant mv_q8_0[] = {MM_QUANT_VARIANTS(T_Q8_0)};
 const MmVariant mv_iq3_s[] = {MM_QUANT_VARIANTS(T_IQ3_S)};
+// planar IQ3_S: the configurations up to "expert hybrid" (same indices as mv_iq3_s; the sweep-only designs after it are not instantiated)
+#define MM_QUANT_VARIANTS_P(T) MMR(T, 1, 4, 8, 1), MMR(T, 2, 2, 4, 2), MMU(T, 2, 2, 4, 2, 4), MMR(T, 2, 4, 4, 1), MMR(T, 4, 2, 4, 1), \
+    MMF(T, 1, 4, 4, 2), MMF(T, 1, 4, 16, 1), MMFP(T, 1, 4, 4, 16, 1), MMFP(T, 1, 4, 2, 16, 1), MMFK(T, 1, 4, 4, 16, 1), MMF(T, 2, 2, 4, 2), MMF(T, 2, 4, 4, 1), \
+    MMFK(T, 1, 4, 4, 8, 1), MMFK(T, 1, 4, 4, 4, 1), MMFK(T, 1, 4, 2, 16, 1), MMFR(T, 1, 4, 4, 16, 1), MMN(T, 1), MMH(T)
+const MmVariant mv_iq3_s_p[] = {MM_QUANT_VARIANTS_P(T_IQ3_S_P)};
 const MmVariant mv_iq4_xs[] = {MM_QUANT_VARIANTS(T_IQ4_XS)};
 const MmVariant mv_q6_k[] = {MM_QUANT_VARIANTS(T_Q6_K)};
 const MmVariant mv_f32b[] = {{"64x64 k16 4x4", mm_f32, false, 0}, {"thin 8 rows a sub-group", mm_f32_thin, false, 0}};
@@ -1576,6 +1629,7 @@ constexpr int MM_PRE_DEF = 1, MM_FUSED_DEF = 5, MM_FUSED_EXPERT_DEF = 16, MM_DEF
 
 const MmVariant *mm_table(uint32_t type, int *n, int *def) {
     switch (type) {
+        case T_IQ3_S_P: *n = sizeof mv_iq3_s_p / sizeof *mv_iq3_s_p; *def = MM_PRE_DEF; return mv_iq3_s_p;
         case T_F32: *n = sizeof mv_f32b / sizeof *mv_f32b; *def = MM_DEF_F32; return mv_f32b;
         case T_Q8_0: *n = sizeof mv_q8_0 / sizeof *mv_q8_0; *def = MM_PRE_DEF; return mv_q8_0;
         case T_IQ3_S: *n = sizeof mv_iq3_s / sizeof *mv_iq3_s; *def = MM_PRE_DEF; return mv_iq3_s;
@@ -1601,10 +1655,15 @@ int mm_pick(uint32_t type, uint32_t members_per_matrix, size_t matrix_bytes, uin
     return members_per_matrix >= min_n ? MM_PRE_DEF : MM_FUSED_DEF;
 }
 
-void mm_run(uint32_t type, int v, MmArgs a, uint32_t n_tiles) {
+void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
     if (a.tiles) g_experts_last = SK_EXP_MM;
+    const bool planar = (type_in & SK_PLANAR) != 0;
+    if (planar && (type_in & ~SK_PLANAR) != T_IQ3_S) die("sycl kernels: SK_PLANAR is for IQ3_S only (type %u)", type_in & ~SK_PLANAR);
+    if (planar && !a.tiles) die("sycl kernels: planar IQ3_S rows are for the routed-expert kernels");
+    g_experts_planar = planar;
+    const uint32_t type = type_in & ~SK_PLANAR;
     int n, def;
-    const MmVariant *t = mm_table(type, &n, &def);
+    const MmVariant *t = mm_table(type_in, &n, &def);
     if (v < 0 || v >= n) die("sycl kernels: batch kernel %d of %d", v, n);
     if (a.n_in % 64 != 0) die("sycl kernels: n_in %u is not a multiple of 64", a.n_in);
     if (n_tiles == 0) return;
@@ -1635,7 +1694,7 @@ void mm_run(uint32_t type, int v, MmArgs a, uint32_t n_tiles) {
             a.hipre = type == T_Q6_K ? static_cast<int *>(scratch(g_hi, ns * 4)) : nullptr;
             switch (type) {
                 case T_Q8_0: decode_weights<T_Q8_0>(a); break;
-                case T_IQ3_S: decode_weights<T_IQ3_S>(a); break;
+                case T_IQ3_S: if (planar) decode_weights<T_IQ3_S_P>(a); else decode_weights<T_IQ3_S>(a); break;
                 case T_IQ4_XS: decode_weights<T_IQ4_XS>(a); break;
                 default: decode_weights<T_Q6_K>(a); break;
             }
@@ -1650,6 +1709,31 @@ void mm_run(uint32_t type, int v, MmArgs a, uint32_t n_tiles) {
 extern "C" {
 
 int sk_experts_last(void) { return g_experts_last; }
+int sk_experts_planar_last(void) { return g_experts_planar; }
+
+// Planar IQ3_S rows (sk_iq3s_repack): every 512 values (two 110-byte GGUF blocks, 220 bytes) become the streams qs (2 x 64 bytes), qh (2 x 8), signs (2 x 32),
+// scales (2 x 4) and d (2 x 2), in that order and in block order (the GGUF block is d, qs[64], qh[8], signs[32], scales[4]). A chunk starts on a word, and the
+// layout of a sub-block depends on its chunk only, not on the row length.
+static void iq3s_permute(uint8_t *data, size_t rows, uint32_t n_in, bool pack) {
+    if (n_in % 512 != 0) die("sycl kernels: planar IQ3_S rows need n_in %% 512 == 0 (%u)", n_in);
+    const size_t nc = n_in / 512;
+    uint8_t tmp[220];
+    for (size_t c = 0; c < rows * nc; c++) {
+        uint8_t *ch = data + c * 220;
+        memcpy(tmp, ch, 220);
+        for (size_t b = 0; b < 2; b++) {
+            uint8_t *g = pack ? tmp + b * 110 : ch + b * 110; // the GGUF block: source when packing, destination when unpacking
+            uint8_t *pl = pack ? ch : tmp;                    // the planar chunk: destination when packing, source when unpacking
+            const struct { size_t gof, pof, n; } part[5] = {{0, 216 + 2 * b, 2}, {2, 64 * b, 64}, {66, 128 + 8 * b, 8}, {74, 144 + 32 * b, 32}, {106, 208 + 4 * b, 4}};
+            for (const auto &pt : part) {
+                if (pack) memcpy(pl + pt.pof, g + pt.gof, pt.n);
+                else memcpy(g + pt.gof, pl + pt.pof, pt.n);
+            }
+        }
+    }
+}
+void sk_iq3s_repack(uint8_t *data, size_t rows, uint32_t n_in) { iq3s_permute(data, rows, n_in, true); }
+void sk_iq3s_unpack(uint8_t *data, size_t rows, uint32_t n_in) { iq3s_permute(data, rows, n_in, false); }
 void sk_experts_allow_mv(int on) { g_experts_mv = on != 0; }
 
 void sk_mm_reset_scratch(void) {
@@ -1718,14 +1802,17 @@ static bool experts_mv(uint32_t type, MmArgs a, uint32_t n_tiles) {
     const ExpFn f = mv_experts_pick(type, a, n_tiles);
     if (!f) return false;
     if (a.row_bytes % 4 != 0) die("sycl kernels: rows are not word aligned");
-    a.grid = type == T_IQ3_S ? grid_dev() : nullptr;
+    a.grid = (type & ~SK_PLANAR) == T_IQ3_S ? grid_dev() : nullptr;
     g_experts_last = SK_EXP_MV;
+    g_experts_planar = (type & SK_PLANAR) != 0;
     f(a, n_tiles);
     return true;
 }
 
 void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
                    size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride) {
+    const uint32_t type_full = type;
+    type &= ~SK_PLANAR;
     {
         MmArgs a = {};
         a.table = reinterpret_cast<const uint8_t *const *>(table);
@@ -1733,7 +1820,7 @@ void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tile
         a.x = x; a.q = q; a.d = d; a.y = y;
         a.row_bytes = row_bytes;
         a.n_in = n_in; a.n_rows = n_rows; a.y_stride = y_stride;
-        if (experts_mv(type, a, static_cast<uint32_t>(n_tiles))) return;
+        if (experts_mv(type_full, a, static_cast<uint32_t>(n_tiles))) return;
     }
     // The table must hold the groups the tiles use (group g = table[g]); groups = highest group + 1. "pre" decodes every group
     // 0..groups - 1, so it is only picked when each of them has a tile (the handoff's table is compact: present experts only).
@@ -1747,11 +1834,15 @@ void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tile
     const bool compact = static_cast<uint32_t>(std::count(used.begin(), used.end(), 1)) == groups;
     int v = mm_pick(type, members / groups, row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), true);
     if (!compact && type != T_F32 && v == MM_PRE_DEF) v = MM_FUSED_EXPERT_DEF;
-    sk_mm_experts_variant(type, v, table, tiles, n_tiles, in_idx, out_idx, row_bytes, x, q, d, y, n_in, n_rows, y_stride);
+    sk_mm_experts_variant(type_full, v, table, tiles, n_tiles, in_idx, out_idx, row_bytes, x, q, d, y, n_in, n_rows, y_stride);
 }
 
 void sk_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *table_a, const void *const *table_b, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx,
                     const uint32_t *out_idx, size_t row_bytes_a, size_t row_bytes_b, const float *x, const int8_t *q, const float *d, float *y_a, float *y_b, int n_in, int n_rows, int y_stride) {
+    const uint32_t full_a = type_a, full_b = type_b;
+    if ((full_a & SK_PLANAR) != (full_b & SK_PLANAR)) die("sycl kernels: gate and up must both be planar or both not");
+    type_a &= ~SK_PLANAR;
+    type_b &= ~SK_PLANAR;
     uint32_t members = 0, groups = 1;
     for (int i = 0; i < n_tiles; i++) {
         members += tiles[4 * i + 2];
@@ -1765,13 +1856,13 @@ void sk_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *table_a
         a.x = x; a.q = q; a.d = d; a.y = y_a; a.y2 = y_b;
         a.row_bytes = row_bytes_a;
         a.n_in = n_in; a.n_rows = n_rows; a.y_stride = y_stride;
-        if (experts_mv(type_a, a, static_cast<uint32_t>(n_tiles))) return;
+        if (experts_mv(full_a, a, static_cast<uint32_t>(n_tiles))) return;
     }
     const int v = mm_pick(type_a, members / groups, row_bytes_a * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), true);
     // two launches unless both tables are one type and row size and the fused-expert kernel is the pick (not the decoded-weights design or F32)
     if (type_a != type_b || row_bytes_a != row_bytes_b || type_a == T_F32 || v != MM_FUSED_EXPERT_DEF) {
-        sk_mm_experts(type_a, table_a, tiles, n_tiles, in_idx, out_idx, row_bytes_a, x, q, d, y_a, n_in, n_rows, y_stride);
-        sk_mm_experts(type_b, table_b, tiles, n_tiles, in_idx, out_idx, row_bytes_b, x, q, d, y_b, n_in, n_rows, y_stride);
+        sk_mm_experts(full_a, table_a, tiles, n_tiles, in_idx, out_idx, row_bytes_a, x, q, d, y_a, n_in, n_rows, y_stride);
+        sk_mm_experts(full_b, table_b, tiles, n_tiles, in_idx, out_idx, row_bytes_b, x, q, d, y_b, n_in, n_rows, y_stride);
         return;
     }
     MmArgs a = {};
@@ -1781,7 +1872,7 @@ void sk_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *table_a
     a.x = x; a.q = q; a.d = d; a.y = y_a; a.y2 = y_b;
     a.row_bytes = row_bytes_a;
     a.n_in = n_in; a.n_rows = n_rows; a.y_stride = y_stride;
-    mm_run(type_a, v, a, static_cast<uint32_t>(n_tiles));
+    mm_run(full_a, v, a, static_cast<uint32_t>(n_tiles));
 }
 
 int sk_mv_variants(uint32_t type) {

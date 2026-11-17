@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 extern "C" {
 #include "gpu.h"
@@ -22,6 +23,8 @@ extern "C" {
 #include "sycl/gpu_sycl_test.h"
 #include "sycl/sycl_kernels.h"
 #include "sycl/sycl_mem.h"
+
+extern "C" int model_gpu_always(const model *m); // src/model.c: no decode falls back to the CPU
 
 namespace {
 
@@ -39,8 +42,17 @@ struct Acts {
 
 }
 
+// ec_set_repack context of one cache (Y5f): which of its cache-local layers hold planar IQ3_S gate/up rows, and their geometry.
+struct RepackCtx {
+    const char *planar; // [cache-local layer]
+    uint32_t n_in;
+    size_t row_gate, row_up;
+};
+
 struct gpu {
     model *m;
+    char *planar;      // [layer]: the layer's gate/up slots are stored planar (SK_PLANAR), see ec_set_repack
+    RepackCtx *repack; // [cache]
     uint8_t *act;
     size_t act_bytes;
     Acts a;
@@ -197,13 +209,23 @@ void record_shared(gpu *g, int il, int n) {
     prof(g, "shared expert");
 }
 
+// ec_set_repack hook: the gate and up parts of a planar layer's expert (IQ3_S rows of n_in values) become the planar layout right after their read.
+void repack_hook(void *ctx, int layer, int part, uint8_t *data, size_t bytes) {
+    const RepackCtx *r = (const RepackCtx *)ctx;
+    if (part > 1 || !r->planar[layer]) return;
+    const size_t row = part ? r->row_up : r->row_gate;
+    if (bytes % row != 0) die("gpu: expert part of %zu bytes is not whole rows of %zu", bytes, row);
+    sk_iq3s_repack(data, bytes / row, r->n_in);
+}
+
 // Routed experts, then the layer's output into cur.
 void record_b(gpu *g, int il, int n, int n_tiles) {
     model *m = g->m;
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
     const int D = m->n_embd, F = m->n_ff;
-    sk_mm_experts2(l->type_gate, l->type_up, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, l->row_up, nullptr, a->qx, a->qxd, a->gate, a->up, D, F, F);
+    const uint32_t pl = g->planar[il] ? SK_PLANAR : 0;
+    sk_mm_experts2(l->type_gate | pl, l->type_up | pl, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, l->row_up, nullptr, a->qx, a->qxd, a->gate, a->up, D, F, F);
     prof(g, "experts gate+up");
     sk_ew_quant(1, l->type_down, a->gate, a->up, a->qhid, a->qhidd, (size_t)n * N_ROUTED * F, 1);
     prof(g, "experts silu+quant");
@@ -409,6 +431,40 @@ gpu *gpu_create(model *m) {
         if (l->type_gate == T_Q8_0 || l->type_up == T_Q8_0 || l->type_down == T_Q8_0 || l->type_gate != l->type_up) die("--gpu: unexpected expert types in layer %d", il);
         if (l->gate_inp.t->type != T_F32 || l->gate_inp_shexp.t->type != T_F32) die("--gpu: layer %d router weights are not F32", il);
     }
+    // Planar IQ3_S gate/up slots (Y5f): repacked once after each NVMe read by the cache's hook, read by the planar kernels. Not when the CPU may decode with the same slots.
+    g->planar = (char *)xcalloc((size_t)m->n_layer, 1);
+    {
+        const char *pe = getenv("ENGINE_SYCL_PLANAR");
+        int on = pe ? atoi(pe) != 0 : 1;
+        if (on && !model_gpu_always(m)) {
+            on = 0;
+            fprintf(stderr, "note: --draft-max 63 or more (verify batches of 64 rows) and --dump-attn decode on the CPU: IQ3_S expert slots stay in the GGUF layout\n");
+        }
+        g->repack = (RepackCtx *)xcalloc((size_t)m->n_caches, sizeof *g->repack);
+        std::vector<std::vector<char>> loc((size_t)m->n_caches);
+        for (int il = 0; il < m->n_layer; il++) {
+            const layer *l = &m->layers[il];
+            std::vector<char> &v = loc[(size_t)m->layer_cache[il]];
+            if ((size_t)m->layer_local[il] >= v.size()) v.resize((size_t)m->layer_local[il] + 1, 0);
+            if (on && l->type_gate == T_IQ3_S && l->type_up == T_IQ3_S && D % 512 == 0) {
+                g->planar[il] = 1;
+                v[(size_t)m->layer_local[il]] = 1;
+                g->repack[m->layer_cache[il]].n_in = (uint32_t)D;
+                g->repack[m->layer_cache[il]].row_gate = l->row_gate;
+                g->repack[m->layer_cache[il]].row_up = l->row_up;
+            }
+        }
+        for (int ic = 0; ic < m->n_caches; ic++) {
+            bool any = false;
+            for (char c : loc[(size_t)ic]) any |= c != 0;
+            if (!any) continue;
+            // the flags live as long as the gpu (the hook reads them from the reader threads)
+            char *copy = (char *)xmalloc(loc[(size_t)ic].size());
+            memcpy(copy, loc[(size_t)ic].data(), loc[(size_t)ic].size());
+            g->repack[ic].planar = copy;
+            ec_set_repack(m->caches[ic], repack_hook, &g->repack[ic]);
+        }
+    }
     if (HD != 256 || H != 8 * HK) die("--gpu: attention heads of %d dims, %d per KV head", HD, H / HK);
     check_type(m->output.t->type, "output");
 
@@ -476,6 +532,13 @@ void gpu_destroy(gpu *g) {
     sk_mm_reset_scratch();
     sk_attn_reset_scratch();
     unmap_shared(g->act, g->act_bytes);
+    for (int ic = 0; ic < g->m->n_caches; ic++)
+        if (g->repack[ic].planar) {
+            ec_set_repack(g->m->caches[ic], NULL, NULL); // dies if the cache read experts: the hook is off before its context is freed
+            free((void *)g->repack[ic].planar);
+        }
+    free(g->repack);
+    free(g->planar);
     free(g->heat);
     free(g->key);
     free(g->issued);

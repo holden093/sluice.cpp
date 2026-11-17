@@ -130,5 +130,13 @@ check "corrupt counts are ignored" $?
 [ $? -ne 0 ]
 check "preload without a counts file is refused" $?
 
+# --dump-attn decodes on the CPU: a SYCL build must run it (planar expert slots off) and give the output of the ENGINE_SYCL_PLANAR=0 run.
+"${base[@]}" --dump-attn "$out/a1.attn" >"$out/a1.txt" 2>"$out/a1.err"
+rc1=$?
+ENGINE_SYCL_PLANAR=0 "${base[@]}" --dump-attn "$out/a0.attn" >"$out/a0.txt" 2>/dev/null
+rc0=$?
+[ $rc1 -eq 0 ] && [ $rc0 -eq 0 ] && cmp "$out/a1.txt" "$out/a0.txt" && cmp "$out/a1.attn" "$out/a0.attn"
+check "--dump-attn runs and equals the unpacked-layout run" $?
+
 rm -rf "$out"
 exit $fail

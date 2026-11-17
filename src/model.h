@@ -14,6 +14,7 @@ typedef struct {
     int mtp; // load the MTP draft head, and run it on every decoded token
     int draft_max; // --draft-max: the largest n_keep of a verify decode; a GPU backend that keeps rollback points allocates and imports its snapshots at load
     int gpu; // decode on the integrated GPU (src/gpu.c) where it can, else on the CPU
+    int dump_attn; // --dump-attn: the CPU decodes (the attention dump is a CPU debug path), so a GPU backend must leave the expert slots in the GGUF layout
     int fixed_cache; // the expert cache keeps its size (no governor, no --mem-target-gib): a SYCL build then allocates every cache piece at load
 } model_params;
 
