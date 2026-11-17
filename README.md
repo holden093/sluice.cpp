@@ -47,6 +47,7 @@ build/engine -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -f prompt.txt --chat \
 - With neither option, the expert cache is fixed at 6144 MiB (the `--cache-mib` default), and prefetch is on.
 - `--prompt-cache FILE` reuses the common prefix of the previous run. Delete the file if the engine refuses it.
 - `--draft-max` (drafting with the MTP head) is off by default. With the verify on the GPU (Y5e) it gained 13-15% on code at depth 1 and nothing on prose or after a long prompt at an 8 GiB cache; its output equals the no-draft output.
+- Power cap and cache size for day-to-day use: 25/30 W package limit with `--cache-mib 8192` (alternatives for maximum speed and for quiet, the commands to set and check the cap, and how to re-run the sweep are in [docs/runbook.md](docs/runbook.md) section 11; the numbers are in docs/results.md 'Power and cache sweep (Y5s)').
 - The default context is 32,768 tokens (`-c`), and the default prompt batch is 2,048 (`-b`).
 
 ## Performance

@@ -2321,3 +2321,71 @@ SYCL ctest 13/13 (`logs/ctest-sycl.log`), Vulkan ctest 14/14 (`logs/ctest-vulkan
 ### Y5f round 2 (review rework)
 
 Evidence: `docs/roadmap/sycl-evidence/Y5f/round-2/`. SK_PLANAR comment in `sycl_kernels.h` now describes the 220-byte chunks. Repack wording corrected (pool for single-token misses, measured cost above). `model_gpu_always(m)` reads `m->draft_max` / `m->dump_attn` (set from `model_params` at load; no file-level variable), placed above create_caches' comment block. `--dump-attn` turns planar off with a stderr note instead of dying; `tests/test_cli.sh` runs `--dump-attn` and compares its stdout and dump with the `ENGINE_SYCL_PLANAR=0` run.
+
+
+## Power and cache sweep (Y5s)
+
+Full sweep run by the user with `tools/sycl/sweep_power.sh` on 2026-11-17 (results `docs/roadmap/sycl-evidence/sweep/20261117-103058/`, analysis `docs/roadmap/sycl-evidence/Y5s/analysis/report.md` and `analysis.json`). 5 package limits (PL1/PL2 W, set on both RAPL zones) x 4 caches (`--cache-mib` 4096, 8192, 10240 and `--mem-target-gib 16`) x 6 cells, `-c 131072 -b 2048` (code d1: `-c 8192`, `--draft-max 1`); tok/s: warm and cold 1,314 prompt and real 8K prompt (prefill), 128 tokens after 1,314 and at real 8K (gen1314, gen8k), code d1 (200 tokens). W and J/token are of the phase measured (package energy_uj between the engine's own phase boundaries); "J/tok gen" is generation, "J/tok (8k)" is the real-8K prefill. Probes ran alongside gen1314 and long (tick lateness p99, compile p50, 512 MiB touch p99).
+
+| limit | cache | warm 1314 | cold 1314 | real8k | gen1314 | gen8k | code d1 | prefill W (8k) | J/tok (8k) | gen W (8k) | J/tok gen | T max | fan | RSS GiB | probe tick p99 ms | compile p50 s | touch p99 s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 35-37 | 4096 | 515 | 396 | 615 | 12.6 | 11.8 | 14.7 | 33.7 | 0.055 | 25.6 | 2.18 | 92 | 3000 | 9.9 | 0.64 / 0.88 | 0.4 / 0.4 | 0.78 / 0.81 |
+| 35-37 | 8192 | 737 | 302 | 583 | 21.6 | 21.0 | 23.2 | 32.2 | 0.055 | 29.0 | 1.38 | 91 | 3000 | 13.6 | 1.47 / 0.45 | 0.4 / 0.3 | 0.80 / 0.86 |
+| 35-37 | 10240 | 750 | 374 | 589 | 23.4 | 21.3 | 26.6 | 31.3 | 0.053 | 28.6 | 1.34 | 87 | 2950 | 15.6 | 0.67 / 0.88 | 0.4 / 0.4 | 0.83 / 0.83 |
+| 35-37 | gov | 485 | 125 | 444 | 20.9 | 22.9 | 26.6 | 26.9 | 0.060 | 28.9 | 1.26 | 88 | 2950 | 15.3 | 0.60 / 1.32 | 0.3 / 0.4 | 0.81 / 0.62 |
+| 25-30 | 4096 | 510 | 405 | 594 | 12.7 | 11.9 | 14.9 | 29.5 | 0.050 | 24.1 | 2.01 | 84 | 2700 | 9.9 | 1.31 / 0.99 | 0.4 / 0.4 | 0.81 / 0.82 |
+| 25-30 | 8192 | 653 | 295 | 615 | 21.6 | 20.4 | 22.7 | 29.8 | 0.048 | 24.5 | 1.20 | 84 | 2950 | 13.6 | 0.39 / 0.47 | 0.4 / 0.3 | 0.80 / 0.78 |
+| 25-30 | 10240 | 603 | 227 | 631 | 23.4 | 21.3 | 27.1 | 28.2 | 0.045 | 24.5 | 1.15 | 86 | 2950 | 15.6 | 0.66 / 0.73 | 0.4 / 0.3 | 0.73 / 0.85 |
+| 25-30 | gov | 377 | 134 | 418 | 21.3 | 20.0 | 25.8 | 25.6 | 0.061 | 24.6 | 1.23 | 86 | 2950 | 15.9 | 0.12 / 0.61 | 0.3 / 0.4 | 0.73 / 0.65 |
+| 20-25 | 4096 | 508 | 403 | 500 | 12.1 | 11.7 | 14.2 | 19.8 | 0.040 | 19.8 | 1.69 | 85 | 2700 | 9.9 | 0.62 / 0.39 | 0.4 / 0.4 | 1.01 / 0.95 |
+| 20-25 | 8192 | 528 | 397 | 514 | 19.7 | 18.9 | 20.8 | 19.9 | 0.039 | 19.8 | 1.04 | 80 | 2650 | 13.6 | 0.40 / 0.40 | 0.4 / 0.4 | 1.38 / 0.70 |
+| 20-25 | 10240 | 580 | 340 | 466 | 20.2 | 19.5 | 23.8 | 19.9 | 0.043 | 19.8 | 1.01 | 83 | 2650 | 15.6 | 0.48 / 0.54 | 0.5 / 0.4 | 1.42 / 0.86 |
+| 20-25 | gov | 536 | 119 | 408 | 19.4 | 17.6 | 23.5 | 19.8 | 0.049 | 19.8 | 1.13 | 85 | 2650 | 15.9 | 0.61 / 1.23 | 0.4 / 0.4 | 1.00 / 0.98 |
+| 15-20 | 4096 | 451 | 391 | 392 | 10.4 | 9.9 | 12.1 | 15.0 | 0.038 | 14.9 | 1.51 | 73 | 2650 | 9.9 | 2.36 / 2.00 | 0.7 / 0.7 | 1.61 / 1.36 |
+| 15-20 | 8192 | 421 | 374 | 405 | 16.0 | 15.3 | 16.7 | 14.9 | 0.037 | 14.9 | 0.98 | 65 | 2350 | 13.6 | 1.86 / 0.98 | 0.6 / 0.7 | 1.49 / 1.55 |
+| 15-20 | 10240 | 417 | 232 | 396 | 16.1 | 15.4 | 18.7 | 14.9 | 0.038 | 14.9 | 0.97 | 70 | 2350 | 15.6 | 1.39 / 2.84 | 0.6 / 0.7 | 1.95 / 1.62 |
+| 15-20 | gov | 333 | 113 | 302 | 16.5 | 14.0 | 18.9 | 15.0 | 0.050 | 15.0 | 1.07 | 69 | 2350 | 15.8 | 0.53 / 0.97 | 0.5 / 0.5 | 1.31 / 1.30 |
+| 10-15 | 4096 | 185 | 200 | 197 | 6.9 | 6.9 | 8.3 | 10.0 | 0.051 | 9.9 | 1.44 | 62 | 2250 | 9.9 | 2.00 / 2.21 | 0.9 / 0.9 | 2.28 / 1.84 |
+| 10-15 | 8192 | 216 | 156 | 225 | 9.5 | 8.8 | 10.5 | 9.9 | 0.044 | 10.0 | 1.14 | 60 | 2300 | 13.6 | 1.37 / 2.38 | 0.8 / 0.8 | 2.01 / 2.67 |
+| 10-15 | 10240 | 226 | 172 | 209 | 9.8 | 9.4 | 10.9 | 9.9 | 0.048 | 10.0 | 1.05 | 58 | 2300 | 15.6 | 2.21 / 0.98 | 0.8 / 0.8 | 1.86 / 2.63 |
+| 10-15 | gov | 209 | 117 | 202 | 9.3 | 9.0 | 11.8 | 10.0 | 0.049 | 10.0 | 1.11 | 59 | 2300 | 15.9 | 1.22 / 2.58 | 0.8 / 0.8 | 1.71 / 2.14 |
+
+Change against 35/37, median over the 4 caches:
+
+| limit | warm 1314 | cold 1314 | real8k | gen1314 | gen8k | code d1 |
+|---|---|---|---|---|---|---|
+| 25-30 | -15.5% | 0.1% | 1.0% | 0.3% | -1.5% | -0.4% |
+| 20-25 | -12.0% | -1.5% | -15.2% | -7.9% | -9.3% | -10.3% |
+| 15-20 | -37.1% | -5.2% | -32.4% | -23.3% | -27.4% | -28.5% |
+| 10-15 | -66.9% | -48.8% | -63.0% | -55.6% | -56.9% | -55.4% |
+
+Responsiveness, median over caches and the two probed cells (engine off in brackets):
+
+| limit | tick p99 ms | task p99 ms | compile p50 s | touch p50 s | touch p99 s |
+|---|---|---|---|---|---|
+| 35-37 | 0.77 (1.46*) | 2.9 (3.5) | 0.40 (0.30) | 0.73 (0.63) | 0.81 (0.66) |
+| 25-30 | 0.64 (0.15) | 2.6 (3.3) | 0.40 (0.30) | 0.68 (0.63) | 0.79 (0.92) |
+| 20-25 | 0.51 (0.15) | 3.0 (2.7) | 0.40 (0.30) | 0.72 (0.62) | 0.99 (0.64) |
+| 15-20 | 1.63 (0.20) | 5.5 (3.4) | 0.65 (0.30) | 1.37 (0.56) | 1.52 (0.65) |
+| 10-15 | 2.11 (0.31) | 7.9 (3.1) | 0.80 (0.30) | 1.81 (0.59) | 2.08 (0.75) |
+
+Memory: MemAvailable minimum during the runs 12.4 GiB (4096), 9.2 (8192), 7.6 (10240), 7.4 (governor); RSS max 9.9, 13.6, 15.6 GiB, governor 13.5-15.9.
+
+### Data quality
+
+- One run per cell (reps 1), 60 + 60 rows, every rc 0, PL1/PL2 read back equal to the target in every row. The host carried other load throughout (load average median ~10, max 21), so noise is large: prefill differences under ~15% and generation differences under ~6% between single cells are within noise (probed vs unprobed repeats: warm 1,314 |p90| 12.5%, gen1314 |p90| 6.3%; one governor warm run varied by 46%). Conclusions use medians over the 4 caches.
+- The user stopped thermald before the run and restarted it after. Limits read at the start: MSR 35/37 W and MMIO 35/37 W (PL4 96 W), so every 35/37 row had both zones at 35/37. A read-only check after the run, with thermald active again, read MSR 35/37 W and MMIO PL1 30 W / PL2 37 W (`docs/roadmap/sycl-evidence/Y5s/analysis/report.md`, section 4, thermald); earlier the same MMIO PL1 had read 20 W at 02:55 and 30 W at 03:23 on 2026-11-17, so thermald changes the value over time. The effects of thermald running were not measured.
+- The run took 2.0 h (10:30:58 to 12:30:39) at `--reps 1`; the script's estimate for that (3.6 h) was too high.
+- Compile probe resolution is 0.1 s; the 35/37 engine-off tick probe is an outlier (host load).
+- Energy: 27,769 samples over 7,181 s, one wrap per zone, MSR and MMIO agree to < 1 J.
+
+### Findings
+
+- Generation draws 28.5 W at the median at 35/37 (maximum 29.6 W; 27.4 W median at 25/30, max 29.0 = PL2): 35/37 is effectively uncapped for generation, so 25/30 costs it nothing (gen1314 +0.3%, gen8k -1.5%, code -0.4%) and cold 1,314 / real 8K prefill are equal (0.1%, +1.0%). The cap acts in prefill only: warm 1,314 -15.5% median (noise-sensitive), ~4 W and 6 C less.
+- Below 20 W the desktop gets slower, not faster: at 15/20 and 10/15 a short compile takes 2-2.7x its idle time, the 512 MiB touch 2.4-3x, the 4 ms task p99 doubles (CPU and GPU share the package budget). From 35/37 to 20/25 the engine costs the desktop the same small amount (compile +0.1 s, touch +0.05-0.1 s, tick p99 < 1 ms). 20/25 misses the 10% rule (generation -8 to -10%, real8k -15%); 15/20 is -23 to -37% and 10/15 -49 to -67%.
+- The cache matters more than the cap: 4096 halves generation (12.6 vs 21.6 tok/s at 35/37) and lowers prefill ~30%; 10240 adds 8% generation and 15-19% on code d1 over 8192 for +2 GiB RSS (15.6 vs 13.6) and 1.6 GiB less MemAvailable at the minimum; probes show no clear cache effect.
+- The governor (`--mem-target-gib 16`) is not a middle ground: RSS 13.5-15.9 GiB (up to 16.3 at its peak, above the 10240 fixed cache), warm prefill -20 to -40%, cold 1,314 at 113-134 tok/s against 227-405 for the fixed caches, generation similar to 8192.
+- With thermald running it sets the MMIO PL1 itself; it has read 20 W and 30 W on 2026-11-17, and 30 W after the run (`docs/roadmap/sycl-evidence/Y5s/analysis/report.md`, section 4), while the MSR zone stays 35 W (the sweep itself ran with thermald stopped, both zones 35/37). The hardware applies the lower of the two, so the effective PL1 is the lower zone: a setting of 25 W on both zones holds only while thermald's MMIO PL1 is at least 25 W (it has read 20 W, and then the effective limit is 20 W, expected to be close to the quiet setting (20/25 W; not measured with thermald's values, and PL2 would differ from the quiet setting's 25 W)), and a 35 W setting is capped at the MMIO value (30 W when thermald sets 30 W). Not measured with thermald running.
+- Cold 1,314 barely depends on the cap (GPU waits on NVMe, clock median 0-800 MHz); 4096 was the fastest cold at 35/37 (396 vs 302 at 8192), unexplained with one run each.
+
+Decision (user, 2026-11-17): documented default **25/30 W + `--cache-mib 8192`**; alternatives 35/37 W + 10240 MiB (maximum speed) and 20/25 W + 8192 (quiet); avoid 15/20 W and below; documented only (no persistent unit). See `docs/runbook.md` section 11.

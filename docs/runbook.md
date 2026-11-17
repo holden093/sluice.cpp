@@ -136,6 +136,7 @@ Every error message below begins with `error: ` and ends the run with exit code 
 6. Choose the context with `-c` (default 32768). The KV cache takes about 20 KiB per token of context, so `-c 131072` takes about 2.5 GiB. Speed falls as the context fills.
 7. Leave `-b` at its default of 2048 unless you have measured a better value. A larger batch reads each expert once per batch; at `-c 131072`, `-b 2048` takes 0.88 GiB of GPU working memory against 0.40 GiB at `-b 512`.
 8. Leave `-t` at 8, the test machine's core count.
+   For the package power cap and the cache size to use day to day, see section 11.
 9. Keep `--draft-max` off unless you work on code only. Since Y5e the verify and rollback run on the GPU (a 2-4 row batch with rollback points; 63 MiB of snapshots a draft depth, GPU memory shared with the CPU). Measured at an 8 GiB cache (docs/results.md 'SYCL Y5e'): code +13-15% at `--draft-max 1` (22.7-23.6 tok/s against 19.8-20.8), +3-10% at 2 and +4-18% at 3 (3-run cells); prose -1 to -2% at 1 and -12 to -27% at 2-3; greedy text after a long prompt: no gain at any depth. Use 1 for code. Greedy and seeded sampled output equal the no-draft output.
 
 ## 6. Use the prompt cache
@@ -274,3 +275,64 @@ Set a switch in front of the command, for example `ENGINE_GPU_TIMING=1 build/eng
 | `error: out of memory allocating N bytes` | The system cannot give the memory. | Lower `--cache-mib`, `-c` or `-b`, or free memory. |
 
 If a message is not in this table, search `src/` for its text (`grep -rn 'die(' src/`) and read the code around it.
+
+## 11. Recommended settings (power cap and cache) and the power sweep
+
+Measured by the full sweep of 2026-11-17 (docs/results.md 'Power and cache sweep (Y5s)'; one run per cell, on a loaded host, so read small differences as noise).
+
+### The three settings
+
+| Use | Package PL1/PL2 | Cache | Generation after 1,314 / at 8K / code d1 (tok/s) | Prefill warm 1,314 / real 8K (tok/s) | RSS | Notes |
+|---|---|---|---|---|---|---|
+| **Default (computer in use)** | **25/30 W** | `--cache-mib 8192` | 21.6 / 20.4 / 22.7 | 653 / 615 | 13.6 GiB | about 28-30 W, peak 84 C; generation within 1% of 35/37; desktop as responsive as without a cap |
+| Maximum speed (plugged in) | 35/37 W (as found) | `--cache-mib 10240` | 23.4 / 21.3 / 26.6 | 750 / 589 | 15.6 GiB | peak 87-92 C, fan 3000 rpm; 25/30 with 10240 gives the same generation |
+| Quiet | 20/25 W | `--cache-mib 8192` | 19.7 / 18.9 / 20.8 (-9%) | 528 / 514 | 13.6 GiB | about 20 W, 1.0 J/token, peak 80 C, fan 2650 rpm |
+
+- Do not use 15/20 W or below while the computer is in use: generation -23 to -56%, and a compile or a memory-heavy task on the desktop takes 2-3 times longer than with 25/30 (CPU and GPU share the package budget).
+- Generation draws 28.5 W at the median at 35/37 (maximum 29.6 W), so a cap of 25/30 costs generation next to nothing; it acts in prefill. The cache size matters more than the cap: 4096 MiB halves generation. `--mem-target-gib 16` is not a middle ground (prefill -20 to -40%, similar memory).
+
+### Set and check the cap (you run these; the engine never does)
+
+The package has two RAPL zones, `intel-rapl:0` and `intel-rapl-mmio:0`. Set both; the hardware applies the lower limit. thermald rewrites the MMIO PL1 (it read 20 W at 02:55 and 30 W at 03:23 on 2026-11-17, 28 minutes apart; the MSR zone stays at 35/37), so the lower zone wins. The effective PL1 is the lower of the two zones: 25 W holds only while thermald's MMIO PL1 is at least 25 W. It has read 20 W, and then the effective limit is 20 W, expected to be close to the quiet setting (20/25 W; not measured with thermald's values, and PL2 would differ from the quiet setting's 25 W). A 35 W setting is capped at the MMIO value (30 W when thermald sets 30).
+
+```sh
+# set 25/30 W on both zones (PL1 constraint_0, PL2 constraint_1)
+for z in intel-rapl:0 intel-rapl-mmio:0; do
+  echo 25000000 | sudo tee /sys/class/powercap/$z/constraint_0_power_limit_uw
+  echo 30000000 | sudo tee /sys/class/powercap/$z/constraint_1_power_limit_uw
+done
+# check (the values are in microwatts); look again after a suspend/resume or a thermald restart
+grep . /sys/class/powercap/intel-rapl:0/constraint_[01]_power_limit_uw /sys/class/powercap/intel-rapl-mmio:0/constraint_[01]_power_limit_uw
+```
+
+The effective PL1 is the lower of the two `constraint_0` values in that output: 25 W is in force when the MSR zone reads 25000000 and the MMIO zone reads 25000000 or more (for example 30000000, as thermald sets it now). If the MMIO value is lower (thermald has set 20 W before), that is the real cap; set it again and read it back, and read it again before a long job.
+
+The setting is not persistent: a reboot returns the firmware and thermald values, and thermald or the firmware may rewrite it. Run the check before a long job. There is no systemd unit for it.
+
+What the zones read, and why. The 2026-11-17 sweep ran with thermald stopped (you stopped it before the run and restarted it after): it started at MSR 35/37 W and MMIO 35/37 W (PL4 96 W). With thermald running it sets the MMIO PL1 itself and the value changes over time: it has read 20 W (02:55) and 30 W (03:23) on 2026-11-17, and 30 W (MSR 35/37) in a read-only check after the run with thermald active again (`docs/roadmap/sycl-evidence/Y5s/analysis/report.md`). Back to factory therefore means writing 35/37 to both zones and restarting thermald, which may lower the MMIO PL1 again (it read 30 W after the run; the MSR zone stays at 35/37 and the lower zone wins, so the effective PL1 is then 30 W). Writing the MMIO PL1 is redundant while thermald runs, because it sets that value itself. A reboot also returns the firmware and thermald values.
+
+```sh
+for z in intel-rapl:0 intel-rapl-mmio:0; do
+  echo 35000000 | sudo tee /sys/class/powercap/$z/constraint_0_power_limit_uw
+  echo 37000000 | sudo tee /sys/class/powercap/$z/constraint_1_power_limit_uw
+done
+sudo systemctl restart thermald     # it may set the MMIO PL1 back to 30 W
+```
+
+The cache size is the engine flag: `--cache-mib 8192` or `--cache-mib 10240`.
+
+### Run the sweep again
+
+You start it; agents never run it with sudo. It needs the charger connected. The full instructions are in `docs/roadmap/sycl-evidence/Y5s/round-3/how-to-run.md`.
+
+```sh
+tools/sycl/sweep_power.sh --dry-run                 # no root; prints every action in order, restore included
+sudo tools/sycl/sweep_power.sh --quick              # about 3-5 minutes: one change to 25/30 W, one cell, restore
+sudo tools/sycl/sweep_power.sh --reps 1             # the 2026-11-17 run: 5 limits x 4 caches x 6 cells x 1 rep, 2.0 h (10:30:58-12:30:39); the script's estimate said 3.6 h, so it overestimated here
+sudo tools/sycl/sweep_power.sh                      # default 2 reps, about twice that
+python3 -I tools/sycl/sweep_summary.py docs/roadmap/sycl-evidence/sweep/<timestamp>   # the table, as your user
+sudo tools/sycl/sweep_restore.sh                    # after a crash: restores the saved values
+tools/sycl/sweep_selftest.sh                        # no root: safety self-test on fake powercap trees
+```
+
+Safety: during the run it writes only `constraint_0/1_power_limit_uw` (PL1/PL2) of the two zones, each write read back at once (a refusal or a mismatch aborts and restores); the restore also writes back every value it saved, that is the PL4, the time windows and `enabled` as well, with the values it found. Before the first write it saves the values found (zones resolved to their `/sys/devices` directory and name) in a root-owned 0700 directory under `/var/lib/sluice-sweep`, validates the file with the restore script's own check, and runs root-owned copies of its two scripts. It restores on normal end, error, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT (signals are ignored during the restore), refuses a restore file that is not root-owned, is a symlink or group/world-writable, or has any path outside the whitelist. The engine and all measurements run as your user; root only reads `energy_uj` and writes those files and its own state directories. If something else (thermald) rewrites the limits twice in one limit block, the sweep stops and restores. thermald was stopped by you for the 2026-11-17 run and restarted after it; stop it the same way before a new run if you want the same conditions.
