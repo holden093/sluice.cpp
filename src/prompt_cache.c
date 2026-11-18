@@ -231,7 +231,7 @@ const char *pc_load(prompt_cache *c, const char *path, uint64_t identity) {
     const char *err = NULL;
     if (!read_at(fd, &h, sizeof h, 0)) err = "file is too short";
     else if (memcmp(h.magic, MAGIC, sizeof MAGIC)) err = "not a complete prompt cache file";
-    else if (h.version != FORMAT_VERSION) err = "made by another engine version";
+    else if (h.version != FORMAT_VERSION) err = "made by another sluice version";
     else if (h.identity != identity) err = "made for another model file";
     else if (crc32c(&h, offsetof(file_header, header_crc)) != h.header_crc) err = "header is corrupt";
     else if (h.n_tokens > MAX_CELLS || h.n_checkpoints > MAX_CHECKPOINTS) err = "header is corrupt";

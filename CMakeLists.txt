@@ -1,5 +1,62 @@
 cmake_minimum_required(VERSION 3.20)
-project(engine C)
+
+# sluice is a SYCL / Level Zero program: a plain configure builds the SYCL backend (the default GPU path) and needs the
+# oneAPI DPC++ compiler (icpx), the Level Zero loader and UMF. -DSLUICE_SYCL=OFF builds a CPU-only sluice (no oneAPI).
+option(SLUICE_SYCL "Build the SYCL GPU backend (needs the oneAPI icpx, Level Zero and UMF); OFF builds a CPU-only sluice" ON)
+set(SLUICE_ONEAPI_ROOT "" CACHE PATH "oneAPI root to search for icpx and UMF (default: $ONEAPI_ROOT, then /opt/intel/oneapi, then PATH)")
+# Device code is compiled ahead of time for this GPU (Lunar Lake, Xe2): without it the first run of a new binary JIT-compiles every kernel (7 s
+# in the Y4 round-1 review). "" gives the old spir64 JIT build. The binary then runs only on that GPU (a different one fails to find a kernel).
+set(SLUICE_SYCL_TARGET "intel_gpu_lnl_m" CACHE STRING "icpx -fsycl-targets value for the SYCL kernels, empty for JIT")
+
+# The compilers are chosen before project(): C by gcc, C++ (src/sycl/*.cpp) by icpx. An icx-built C part has different float
+# results (icx defaults to fast-math), so icx is never used for C.
+if(SLUICE_SYCL)
+    set(_oneapi_roots "")
+    if(SLUICE_ONEAPI_ROOT)
+        list(APPEND _oneapi_roots ${SLUICE_ONEAPI_ROOT})
+        set(_no_path NO_DEFAULT_PATH)
+        set(_path_note "")
+    else()
+        if(DEFINED ENV{ONEAPI_ROOT})
+            list(APPEND _oneapi_roots $ENV{ONEAPI_ROOT})
+        endif()
+        list(APPEND _oneapi_roots /opt/intel/oneapi)
+        set(_no_path "")
+        set(_path_note " and PATH")
+    endif()
+    if(NOT CMAKE_CXX_COMPILER)
+        set(_icpx_hints "")
+        foreach(_r ${_oneapi_roots})
+            file(GLOB _versions ${_r}/compiler/*/bin)
+            list(SORT _versions ORDER DESCENDING)
+            list(APPEND _icpx_hints ${_r}/compiler/latest/bin ${_versions})
+        endforeach()
+        find_program(SLUICE_ICPX icpx HINTS ${_icpx_hints} ${_no_path})
+        if(NOT SLUICE_ICPX)
+            message(FATAL_ERROR "sluice needs the oneAPI DPC++ compiler `icpx` for its SYCL backend, and none was found "
+                "(searched ${_oneapi_roots}${_path_note}).\n"
+                "  - Install the Intel oneAPI DPC++/C++ compiler, or point -DSLUICE_ONEAPI_ROOT=<dir> at it "
+                "(or source setvars.sh so that icpx is on PATH).\n"
+                "  - For a CPU-only build without oneAPI configure with -DSLUICE_SYCL=OFF.")
+        endif()
+        set(CMAKE_CXX_COMPILER ${SLUICE_ICPX})
+    elseif(NOT EXISTS "${CMAKE_CXX_COMPILER}")
+        find_program(_cxx_given ${CMAKE_CXX_COMPILER} ${_no_path})
+        if(NOT _cxx_given)
+            message(FATAL_ERROR "CMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER} was not found; the SYCL backend needs the oneAPI icpx. "
+                "Fix the path, or configure with -DSLUICE_SYCL=OFF for a CPU-only sluice without oneAPI.")
+        endif()
+    endif()
+    if(NOT CMAKE_C_COMPILER)
+        find_program(SLUICE_GCC gcc)
+        if(SLUICE_GCC)
+            set(CMAKE_C_COMPILER ${SLUICE_GCC})
+        endif()
+    endif()
+    project(sluice C CXX)
+else()
+    project(sluice C)
+endif()
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
@@ -12,180 +69,202 @@ set(CMAKE_C_EXTENSIONS ON)
 add_compile_options(-march=native -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 
-# Backends. ENGINE_VULKAN (default) is the integrated-GPU backend (--gpu, src/gpu.c). ENGINE_SYCL builds the
-# SYCL memory layer (src/sycl/) with icpx: configure with -DCMAKE_CXX_COMPILER=icpx (see tools/sycl/engine_build.sh).
-# The SYCL cache is pieces, and gpu.c imports the cache as one region, so the two do not combine.
-option(ENGINE_VULKAN "Build the Vulkan GPU backend" ON)
-option(ENGINE_SYCL "Build the SYCL memory layer (needs icpx and Level Zero)" OFF)
-# Device code is compiled ahead of time for this GPU (Lunar Lake, Xe2): without it the first run of a new binary JIT-compiles every kernel (7 s
-# in the Y4 round-1 review). "" gives the old spir64 JIT build. The binary then runs only on that GPU (a different one fails to find a kernel).
-set(ENGINE_SYCL_TARGET "intel_gpu_lnl_m" CACHE STRING "icpx -fsycl-targets value for the SYCL kernels, empty for JIT")
-if(ENGINE_SYCL_TARGET)
-    set(SYCL_AOT -fsycl-targets=${ENGINE_SYCL_TARGET})
-endif()
-if(ENGINE_SYCL AND ENGINE_VULKAN)
-    message(FATAL_ERROR "ENGINE_SYCL=ON needs -DENGINE_VULKAN=OFF: gpu.c imports the expert cache as one region and the SYCL cache is pieces")
+if(SLUICE_SYCL)
+    set(CMAKE_CXX_STANDARD 17)
+    if(SLUICE_SYCL_TARGET)
+        set(SYCL_AOT -fsycl-targets=${SLUICE_SYCL_TARGET})
+    endif()
+    # The oneAPI runtime: libsycl and libur_loader live in the compiler's lib directory (next to bin/icpx), libumf in the umf
+    # component (paths are kept unresolved: the lib directory holds symlinks that are relative to it). The binary records both directories as RPATH (link options below) and links libumf itself, so it runs
+    # without LD_LIBRARY_PATH.
+    get_filename_component(_icpx_real "${CMAKE_CXX_COMPILER}" ABSOLUTE)
+    get_filename_component(_icpx_bin ${_icpx_real} DIRECTORY)
+    get_filename_component(_compiler_root ${_icpx_bin} DIRECTORY)
+    get_filename_component(_components ${_compiler_root} DIRECTORY)
+    get_filename_component(_components ${_components} DIRECTORY)
+    set(_umf_hints "")
+    foreach(_r ${_oneapi_roots} ${_components})
+        file(GLOB _umf_versions ${_r}/umf/*/lib)
+        list(SORT _umf_versions ORDER DESCENDING)
+        list(APPEND _umf_hints ${_r}/umf/latest/lib ${_umf_versions})
+    endforeach()
+    find_library(SLUICE_SYCL_LIB NAMES sycl HINTS ${_compiler_root}/lib NO_DEFAULT_PATH)
+    find_library(SLUICE_UR_LIB NAMES ur_loader HINTS ${_compiler_root}/lib NO_DEFAULT_PATH)
+    find_library(SLUICE_UMF_LIB NAMES umf HINTS ${_umf_hints})
+    find_library(SLUICE_HWLOC_LIB NAMES libhwloc.so.15 hwloc HINTS ${_compiler_root}/lib ${_components}/tcm/latest/lib)
+    find_library(SLUICE_ZE_LIB NAMES ze_loader)
+    find_path(SLUICE_ZE_INCLUDE level_zero/ze_api.h)
+    set(_missing "")
+    if(NOT SLUICE_SYCL_LIB OR NOT SLUICE_UR_LIB)
+        string(APPEND _missing "  - libsycl / libur_loader next to icpx (${_compiler_root}/lib)\n")
+    endif()
+    if(NOT SLUICE_UMF_LIB OR NOT SLUICE_HWLOC_LIB)
+        string(APPEND _missing "  - libumf and libhwloc (oneAPI umf and tcm components, searched ${_umf_hints})\n")
+    endif()
+    if(NOT SLUICE_ZE_LIB OR NOT SLUICE_ZE_INCLUDE)
+        string(APPEND _missing "  - the Level Zero loader library and headers (libze_loader, level_zero/ze_api.h; package level-zero-devel)\n")
+    endif()
+    if(_missing)
+        message(FATAL_ERROR "sluice cannot build its SYCL backend; missing:\n${_missing}"
+            "Install them (Intel oneAPI DPC++ compiler and runtime, Level Zero), or configure with -DSLUICE_SYCL=OFF for a CPU-only sluice.")
+    endif()
+    get_filename_component(SLUICE_SYCL_LIBDIR ${SLUICE_SYCL_LIB} DIRECTORY)
+    get_filename_component(SLUICE_UMF_LIBDIR ${SLUICE_UMF_LIB} DIRECTORY)
+    get_filename_component(SLUICE_HWLOC_LIBDIR ${SLUICE_HWLOC_LIB} DIRECTORY)
+    # libhwloc may sit elsewhere (tbb/<version>/lib in the oneAPI container), so its directory is an RPATH entry too.
+    set(CMAKE_BUILD_RPATH ${SLUICE_SYCL_LIBDIR} ${SLUICE_UMF_LIBDIR} ${SLUICE_HWLOC_LIBDIR})
+    list(REMOVE_DUPLICATES CMAKE_BUILD_RPATH)
+    message(STATUS "sluice SYCL backend: icpx ${CMAKE_CXX_COMPILER}, runtime ${SLUICE_SYCL_LIBDIR}, umf ${SLUICE_UMF_LIBDIR}, target '${SLUICE_SYCL_TARGET}'")
 endif()
 
-set(ENGINE_SOURCES
+set(SLUICE_SOURCES
     src/util.c src/gguf.c src/tables.c src/quant.c src/tokenizer.c
     src/pool.c src/expert_cache.c src/model.c src/sampler.c src/prompt_cache.c src/governor.c)
-set(ENGINE_LIBS m pthread)
+set(SLUICE_LIBS m pthread)
 
-# The Vulkan backend needs the loader and headers. Its shaders are compiled by
-# src/shaders/build.sh and committed as .spv, which are embedded here.
-if(ENGINE_VULKAN)
-    find_library(VULKAN_LOADER NAMES libvulkan.so.1 vulkan REQUIRED)
-    find_path(VULKAN_INCLUDE vulkan/vulkan.h REQUIRED)
-    file(GLOB SPV_FILES ${CMAKE_SOURCE_DIR}/src/shaders/*.spv)
-    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/gpu_spv.c
-        COMMAND ${CMAKE_COMMAND} -DDIR=${CMAKE_SOURCE_DIR}/src/shaders -DOUT=${CMAKE_BINARY_DIR}/gpu_spv.c -P ${CMAKE_SOURCE_DIR}/cmake/embed_spv.cmake
-        DEPENDS ${SPV_FILES} ${CMAKE_SOURCE_DIR}/cmake/embed_spv.cmake)
-    list(APPEND ENGINE_SOURCES src/gpu.c ${CMAKE_BINARY_DIR}/gpu_spv.c)
-    list(APPEND ENGINE_LIBS ${VULKAN_LOADER})
-elseif(NOT ENGINE_SYCL)
-    list(APPEND ENGINE_SOURCES src/sycl/gpu_stub.c)
+if(SLUICE_SYCL)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/gpu_sycl.cpp)
+    # libumf and libhwloc (which libumf needs) are linked in, kept although no symbol of them is used: the SYCL loader dlopens its
+    # Level Zero adapter, whose own RUNPATH does not reach the umf directory, and libumf's RUNPATH does not reach libhwloc, so
+    # they are found only because the program has already loaded them through its RPATH. Without this, device discovery fails
+    # ("no SYCL device") unless LD_LIBRARY_PATH names the directories.
+    list(APPEND SLUICE_LIBS ${SLUICE_ZE_LIB} -Wl,--push-state,--no-as-needed ${SLUICE_HWLOC_LIB} ${SLUICE_UMF_LIB} -Wl,--pop-state)
+else()
+    # CPU-only: the GPU backend is a stub that makes sluice decode on the CPU.
+    list(APPEND SLUICE_SOURCES src/sycl/gpu_stub.c)
 endif()
 
-if(ENGINE_SYCL)
-    enable_language(CXX)
-    set(CMAKE_CXX_STANDARD 17)
-    list(APPEND ENGINE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/gpu_sycl.cpp)
-    list(APPEND ENGINE_LIBS ze_loader)
-endif()
-
-add_library(enginecore STATIC ${ENGINE_SOURCES})
-target_include_directories(enginecore PUBLIC src)
-target_link_libraries(enginecore PUBLIC ${ENGINE_LIBS})
-if(ENGINE_VULKAN)
-    target_include_directories(enginecore PUBLIC ${VULKAN_INCLUDE})
-    set_source_files_properties(${CMAKE_BINARY_DIR}/gpu_spv.c PROPERTIES COMPILE_OPTIONS "-w")
-endif()
-if(ENGINE_SYCL)
-    # The C sources stay C11 and are built by the C compiler you configure (tools/sycl/engine_build.sh uses gcc).
-    # An icx-built engine has different float results (icx defaults to fast-math), so do not use icx for C.
-    # Only sycl_mem.cpp (and tests/test_sycl_mem.cpp) are C++ with -fsycl. The link is done by icpx, which needs
-    # -fsycl for libsycl. -no-intel-lib=libimf is required there: otherwise icpx links Intel's libimf statically
-    # and the binary defines its own expf/exp/logf/powf, replacing glibc's (vec_sigmoid and the softmax use libm
-    # expf on purpose, AGENTS.md), and the CPU results change. Every target linked by icpx gets both options.
-    target_compile_definitions(enginecore PUBLIC ENGINE_SYCL=1)
+add_library(sluicecore STATIC ${SLUICE_SOURCES})
+target_include_directories(sluicecore PUBLIC src)
+target_link_libraries(sluicecore PUBLIC ${SLUICE_LIBS})
+if(SLUICE_SYCL)
+    target_include_directories(sluicecore PUBLIC ${SLUICE_ZE_INCLUDE})
+    # The C sources stay C11 and are built by gcc. Only the src/sycl/*.cpp units (and tests/test_sycl_*.cpp) are C++ with -fsycl.
+    # The link is done by icpx, which needs -fsycl for libsycl. -no-intel-lib=libimf is required there: otherwise icpx links
+    # Intel's libimf statically and the binary defines its own expf/exp/logf/powf, replacing glibc's (vec_sigmoid and the
+    # softmax use libm expf on purpose, AGENTS.md), and the CPU results change. Every target linked by icpx gets all options.
+    target_compile_definitions(sluicecore PUBLIC SLUICE_SYCL=1)
     # Device division and sqrt are not IEEE-correct by default (up to 2 ulp off the CPU's). Quantization scales must
-    # equal the CPU's bit for bit. The device image is finished at the link, so -foffload-fp32-prec-div and
-    # -foffload-fp32-prec-sqrt take effect there (without them at the link division stays inexact: mutation F_link of
-    # the Y1 review fails); they are also passed at the compile of the unit with SYCL kernels, for consistency (mutation
-    # F_comp passes without them there). -fp-model=precise is required at the compile: it stops the compiler rewriting
-    # x / 127 as a multiplication (mutation F_prec fails). tests/test_sycl_kernels.cpp checks the result with a self-test.
+    # equal the CPU's bit for bit. -foffload-fp32-prec-div and -foffload-fp32-prec-sqrt matter at the LINK, with AOT and with
+    # JIT (Y6 round 2, fresh builds: flags at compile and link: pass; link only: pass; compile only: the fp self-test at the
+    # start of test_sycl_kernels FAILS; neither: FAILS; dropping them from the link of an existing build and rebuilding fails
+    # too). They are also passed at the compile of the kernels*.cpp units; that changes no result and is kept for consistency.
+    # -fp-model=precise is required at the compile: it stops the compiler rewriting x / 127 as a multiplication (Y1 mutation
+    # F_prec fails; not re-measured in Y6). tests/test_sycl_kernels.cpp checks the result with the fp self-test.
+    # Either -foffload-fp32-prec-div or -foffload-fp32-prec-sqrt alone enables the same IGC option (precise division and sqrt
+    # together); both are listed for clarity.
     set_source_files_properties(src/sycl/sycl_mem.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT}")
-    # gpu_sycl.cpp (Y4, the SYCL GPU backend) has host float code (1 / sqrtf(S)) that must equal gcc's: no fast-math.
+    # gpu_sycl.cpp (the SYCL GPU backend) has host float code (1 / sqrtf(S)) that must equal gcc's: no fast-math.
     set_source_files_properties(src/sycl/gpu_sycl.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise")
     set_source_files_properties(src/sycl/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
-    target_link_options(enginecore PUBLIC -fsycl ${SYCL_AOT} -no-intel-lib=libimf -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
+    # --disable-new-dtags makes the RPATH (the oneAPI lib directories, CMAKE_BUILD_RPATH) a DT_RPATH, which also covers the
+    # libraries the program's own libraries need (libsycl's dependencies; a DT_RUNPATH would not).
+    target_link_options(sluicecore PUBLIC -fsycl ${SYCL_AOT} -no-intel-lib=libimf -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -Wl,--disable-new-dtags)
 endif()
 
-add_executable(engine src/main.c)
-target_link_libraries(engine PRIVATE enginecore)
+add_executable(sluice src/main.c)
+target_link_libraries(sluice PRIVATE sluicecore)
 
 enable_testing()
+
+# Y6 checks, no model needed: no old names left in tracked files, and (SYCL builds) a plain configure selects SYCL and a
+# missing oneAPI stops cmake with a message. check_cmake configures the repository three times in build/check_cmake.
+add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOURCE_DIR})
+if(SLUICE_SYCL)
+    add_test(NAME cmake_config COMMAND ${CMAKE_SOURCE_DIR}/tests/check_cmake.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/check_cmake)
+endif()
 
 # assert() must stay active in tests, whatever the build type.
 add_executable(test_expert_cache tests/test_expert_cache.c)
 target_compile_options(test_expert_cache PRIVATE -UNDEBUG)
-target_link_libraries(test_expert_cache PRIVATE enginecore)
+target_link_libraries(test_expert_cache PRIVATE sluicecore)
 add_test(NAME expert_cache COMMAND test_expert_cache)
 
 add_executable(test_sampler tests/test_sampler.c)
 target_compile_options(test_sampler PRIVATE -UNDEBUG)
-target_link_libraries(test_sampler PRIVATE enginecore)
+target_link_libraries(test_sampler PRIVATE sluicecore)
 add_test(NAME sampler COMMAND test_sampler)
 
 add_executable(test_governor tests/test_governor.c)
 target_compile_options(test_governor PRIVATE -UNDEBUG)
-target_link_libraries(test_governor PRIVATE enginecore)
+target_link_libraries(test_governor PRIVATE sluicecore)
 add_test(NAME governor COMMAND test_governor)
 
 add_executable(test_kernels tests/test_kernels.c)
 target_compile_options(test_kernels PRIVATE -UNDEBUG)
-target_link_libraries(test_kernels PRIVATE enginecore)
+target_link_libraries(test_kernels PRIVATE sluicecore)
 add_test(NAME kernels COMMAND test_kernels)
 
 # Phase 10 Step 3a: read-rate probe (pool, pthreads, io_uring) over the real expert spans.
 add_executable(io_probe tools/io_probe.c)
-target_link_libraries(io_probe PRIVATE enginecore)
+target_link_libraries(io_probe PRIVATE sluicecore)
 
-# Phase 9 trial. Standalone: the engine does not link Vulkan. The test skips with no iGPU.
-if(ENGINE_VULKAN)
-    add_executable(igpu_attn tools/igpu_attn.c)
-    target_include_directories(igpu_attn PRIVATE ${VULKAN_INCLUDE})
-    target_link_libraries(igpu_attn PRIVATE enginecore ${VULKAN_LOADER})
-    add_test(NAME igpu_attn COMMAND igpu_attn --synthetic --spv ${CMAKE_SOURCE_DIR}/tools/igpu)
-    set_tests_properties(igpu_attn PROPERTIES SKIP_RETURN_CODE 77)
-    add_executable(igpu_gpu tools/igpu_gpu.c)
-    target_include_directories(igpu_gpu PRIVATE ${VULKAN_INCLUDE})
-    target_link_libraries(igpu_gpu PRIVATE enginecore ${VULKAN_LOADER})
-    if(ENGINE_TEST_MODEL)
-        add_test(NAME igpu_gpu COMMAND igpu_gpu --model ${ENGINE_TEST_MODEL} --verify-kernels --verify-gdn --spv ${CMAKE_SOURCE_DIR}/tools/igpu)
-        set_tests_properties(igpu_gpu PROPERTIES SKIP_RETURN_CODE 77)
-    endif()
-endif()
-
-# Pass -DENGINE_TEST_MODEL=path.gguf after running tools/build_reference.sh.
-if(ENGINE_TEST_MODEL)
-    add_test(NAME io_probe COMMAND io_probe ${ENGINE_TEST_MODEL} --check)
+# Pass -DSLUICE_TEST_MODEL=path.gguf. The reference and reference_gpu tests build ref_dump/ref_mtp into the build directory on demand
+# (tests/verify_reference.sh runs tools/build_reference.sh); they fail, not skip, with the command to run if reference/llama.cpp is missing.
+if(SLUICE_TEST_MODEL)
+    add_test(NAME io_probe COMMAND io_probe ${SLUICE_TEST_MODEL} --check)
     add_test(NAME reference
-             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR} --cpu)
-    # The same check on the GPU, the default. Skipped without an integrated GPU.
-    # (Vulkan, or SYCL in a build with ENGINE_SYCL=ON.)
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR} --cpu)
+    # The same check on the GPU (SYCL), the default. Skipped without a SYCL GPU and in a CPU-only build.
     add_test(NAME reference_gpu
-             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR} --gpu)
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR} --gpu)
     set_tests_properties(reference_gpu PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(test_draft_limit tests/test_draft_limit.c)
+    target_compile_options(test_draft_limit PRIVATE -UNDEBUG)
+    target_link_libraries(test_draft_limit PRIVATE sluicecore)
+    add_test(NAME draft_limit COMMAND test_draft_limit ${SLUICE_TEST_MODEL})
     add_executable(test_rollback tests/test_rollback.c)
     target_compile_options(test_rollback PRIVATE -UNDEBUG)
-    target_link_libraries(test_rollback PRIVATE enginecore)
-    add_test(NAME rollback COMMAND test_rollback ${ENGINE_TEST_MODEL})
+    target_link_libraries(test_rollback PRIVATE sluicecore)
+    add_test(NAME rollback COMMAND test_rollback ${SLUICE_TEST_MODEL})
     add_executable(test_prompt_cache tests/test_prompt_cache.c)
     target_compile_options(test_prompt_cache PRIVATE -UNDEBUG)
-    target_link_libraries(test_prompt_cache PRIVATE enginecore)
-    add_test(NAME prompt_cache COMMAND test_prompt_cache ${ENGINE_TEST_MODEL})
-    if(ENGINE_VULKAN)
-        add_executable(test_gpu tests/test_gpu.c)
-        target_link_libraries(test_gpu PRIVATE enginecore)
-        add_test(NAME gpu_kernels COMMAND test_gpu ${ENGINE_TEST_MODEL})
-        set_tests_properties(gpu_kernels PROPERTIES SKIP_RETURN_CODE 77)
-        # the same checks with the cooperative-matrix kernels (mx.comp) off, so mt.comp stays tested
-        add_test(NAME gpu_kernels_mt COMMAND test_gpu ${ENGINE_TEST_MODEL})
-        set_tests_properties(gpu_kernels_mt PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT ENGINE_GPU_NO_COOPMAT=1)
-    endif()
+    target_link_libraries(test_prompt_cache PRIVATE sluicecore)
+    add_test(NAME prompt_cache COMMAND test_prompt_cache ${SLUICE_TEST_MODEL})
+    add_test(NAME draft62 COMMAND ${CMAKE_SOURCE_DIR}/tests/test_draft62.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     add_test(NAME cli
-             COMMAND ${CMAKE_SOURCE_DIR}/tests/test_cli.sh ${ENGINE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/test_cli.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
 endif()
 
 # Y0: the SYCL memory layer (fixed regions, expert cache pieces). The test skips (77) with no Level Zero GPU.
-if(ENGINE_SYCL)
+if(SLUICE_SYCL)
     add_executable(test_sycl_mem tests/test_sycl_mem.cpp)
     target_compile_options(test_sycl_mem PRIVATE -UNDEBUG -fsycl ${SYCL_AOT})
-    target_link_libraries(test_sycl_mem PRIVATE enginecore)
-    if(ENGINE_TEST_MODEL)
-        add_test(NAME sycl_mem COMMAND test_sycl_mem ${ENGINE_TEST_MODEL})
+    target_link_libraries(test_sycl_mem PRIVATE sluicecore)
+    if(SLUICE_TEST_MODEL)
+        add_test(NAME sycl_mem COMMAND test_sycl_mem ${SLUICE_TEST_MODEL})
     else()
         add_test(NAME sycl_mem COMMAND test_sycl_mem)
     endif()
     set_tests_properties(sycl_mem PROPERTIES SKIP_RETURN_CODE 77)
+    # Fails (not skips) when the GPU is not found, unless SLUICE_TEST_ALLOW_NO_GPU=1; see tests/check_gpu.sh.
+    add_test(NAME gpu_present COMMAND ${CMAKE_SOURCE_DIR}/tests/check_gpu.sh $<TARGET_FILE:test_sycl_mem>)
+    set_tests_properties(gpu_present PROPERTIES SKIP_RETURN_CODE 77)
     # Y1: SYCL kernels against the CPU on real weights. -fp-model=precise keeps the host reference division exact.
-    if(ENGINE_TEST_MODEL)
+    if(SLUICE_TEST_MODEL)
         add_executable(test_sycl_kernels tests/test_sycl_kernels.cpp)
         target_compile_options(test_sycl_kernels PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
-        target_link_libraries(test_sycl_kernels PRIVATE enginecore)
-        add_test(NAME sycl_kernels COMMAND test_sycl_kernels ${ENGINE_TEST_MODEL})
+        target_link_libraries(test_sycl_kernels PRIVATE sluicecore)
+        add_test(NAME sycl_kernels COMMAND test_sycl_kernels ${SLUICE_TEST_MODEL})
         set_tests_properties(sycl_kernels PROPERTIES SKIP_RETURN_CODE 77)
         # Y4: the SYCL forward pass against the CPU path, rollback fallback and the deferred piece frees inside a GPU decode.
         add_executable(test_sycl_gpu tests/test_sycl_gpu.cpp)
         target_compile_options(test_sycl_gpu PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
-        target_link_libraries(test_sycl_gpu PRIVATE enginecore)
-        add_test(NAME sycl_gpu COMMAND test_sycl_gpu ${ENGINE_TEST_MODEL})
+        target_link_libraries(test_sycl_gpu PRIVATE sluicecore)
+        add_test(NAME sycl_gpu COMMAND test_sycl_gpu ${SLUICE_TEST_MODEL})
         set_tests_properties(sycl_gpu PROPERTIES SKIP_RETURN_CODE 77)
-        # the real-layer expert case reads tests/data/experts-l18-1314.i32 (layer 18 of an engine --dump-experts file, tools/sycl/cut_layer.py); a missing file fails the test
+        # the real-layer expert case reads tests/data/experts-l18-1314.i32 (layer 18 of a sluice --dump-experts file, tools/sycl/cut_layer.py); a missing file fails the test
         set_tests_properties(sycl_kernels PROPERTIES ENVIRONMENT "SYCL_LAYER_DUMP=${CMAKE_SOURCE_DIR}/tests/data/experts-l18-1314.i32")
     endif()
 endif()
+
+# Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook.md section 8) share
+# one lock, so `ctest -j` never runs two of them at the same time (four together were OOM-killed on the 32 GiB machine). The light
+# tests (names, cmake_config, gpu_present, expert_cache, sampler, governor, kernels, io_probe) still run in parallel.
+foreach(t reference reference_gpu rollback prompt_cache cli draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
+    if(TEST ${t})
+        set_tests_properties(${t} PROPERTIES RESOURCE_LOCK model)
+    endif()
+endforeach()

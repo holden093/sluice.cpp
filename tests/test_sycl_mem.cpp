@@ -126,7 +126,7 @@ static void kernel_guard(sycl::queue &q, const char *what) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (!sy_available()) { printf("no Level Zero GPU (%s): skipped\n", sy_error()); return 77; }
+    if (!sy_available()) { printf("no Level Zero GPU (%s): skipped (ctest gpu_present fails on a machine that should have the GPU; SLUICE_TEST_ALLOW_NO_GPU=1 accepts none)\n", sy_error()); return 77; }
     sycl::queue &q = sy_queue();
     printf("device %s\n", sy_device_name());
 
@@ -267,7 +267,7 @@ int main(int argc, char **argv) {
     expect(sy_free_calls() == frees_before_shrink + (size_t)(full_pieces - keep), "the flush did not free exactly the pending pieces");
     printf("C2 after the flush: %d live, %d pending, %llu freed\n", pc.live, pc.pending, (unsigned long long)pc.freed);
     expect(pc.live == keep && pc.pending == 0 && pc.freed == (uint64_t)(full_pieces - keep), "the flush frees the pending pieces");
-    // The pieces are the engine's own mappings now, so a free leaves the process at once: the freed addresses stop resolving
+    // The pieces are sluice's own mappings now, so a free leaves the process at once: the freed addresses stop resolving
     // in the runtime and VmLck falls by the freed pieces (round 7's malloc_shared pieces came back about 11 s later).
     for (uint8_t *pa : pend_addr) expect(sy_usable_bytes(pa) == 0, "a freed piece still resolves in the runtime (leaked)");
     expect(vmlck_mib() <= lck_full - (full_pieces - keep) * pb_mib + 1, "VmLck did not fall by the freed pieces: they were not unmapped");
@@ -304,7 +304,7 @@ int main(int argc, char **argv) {
 
     // C4 (Y4 round 2): a load needing several new pieces gets them from the allocator threads in parallel (reserve_fresh), not one after
     // the other from the thread that takes the slots. Pieces of 4 slots: one layer of 32 experts needs 8 fresh pieces, and the
-    // helpers make all of them (~28 ms each in the engine). Exactly the pieces the slots touch are allocated.
+    // helpers make all of them (~28 ms each in sluice). Exactly the pieces the slots touch are allocated.
     {
         expect(ec_use_shared_pieces(1, 4 * slot) == 1, "ec_use_shared_pieces with small pieces");
         expert_cache *d = ec_create(p, path, slot * N_LAYERS * N_EXPERTS, N_LAYERS, N_EXPERTS, specs);

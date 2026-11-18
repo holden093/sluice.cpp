@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-step GPU time per generated token from ENGINE_GPU_PROFILE runs: the profile of a run with -n 129 minus that of -n 1 (same warm pass),
+"""Per-step GPU time per generated token from SLUICE_GPU_PROFILE runs: the profile of a run with -n 129 minus that of -n 1 (same warm pass),
 divided by 128. Usage: y5d_profile.py DIR REPS   (files p-{base,new}-n{1,129}-r{1..REPS}.err). The steps run one at a time, so the sum is above the unprofiled GPU time."""
 import collections, re, statistics, sys
 

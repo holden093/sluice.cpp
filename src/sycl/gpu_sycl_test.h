@@ -1,4 +1,4 @@
-// Test access to the SYCL GPU backend's state (ENGINE_SYCL builds only; implemented in gpu_sycl.cpp).
+// Test access to the SYCL GPU backend's state (SLUICE_SYCL builds only; implemented in gpu_sycl.cpp).
 #ifndef GPU_SYCL_TEST_H
 #define GPU_SYCL_TEST_H
 #include <stdint.h>

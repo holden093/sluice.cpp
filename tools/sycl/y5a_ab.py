@@ -53,7 +53,7 @@ for k in list(C):
     if k.endswith("-gen") or k.startswith("fill") or k.startswith("p"): continue
     C[k + "-gov"] = (C[k][0], C[k][1] + ["--mem-target-gib", "16"])
     C[k + "-gov4"] = (C[k][0], C[k][1] + ["--mem-target-gib", "4"])
-env0 = {**os.environ, "LD_LIBRARY_PATH": "/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib", "ENGINE_GPU_TIMING": "1"}
+env0 = {**os.environ, "LD_LIBRARY_PATH": "/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib", "SLUICE_GPU_TIMING": "1"}
 def rd(p):
     try: return open(p).read().strip()
     except OSError: return ""

@@ -12,14 +12,14 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#ifdef ENGINE_SYCL
+#ifdef SLUICE_SYCL
 #include "sycl/sycl_mem.h"
 #endif
 
 #define SECTOR 4096u
 #define NIL (-1)
 #define EC_READERS 32
-// Shared-piece mode: a piece is a 64 MiB locked mapping imported into Level Zero, about 28 ms in the engine, and an import while GPU work is in flight
+// Shared-piece mode: a piece is a 64 MiB locked mapping imported into Level Zero, about 28 ms in sluice, and an import while GPU work is in flight
 // stalls the GPU (Y4 round 2 review: the cold 1,314-token prompt waited 1.0-2.4 s for it). The rule in force:
 //  - a fixed cache (model_params.fixed_cache, no governor) has every piece of its slot limit made at load by ec_preallocate, in parallel by the
 //    EC_ALLOCATORS allocator threads, and finished before model_load returns: nothing is imported afterwards;
@@ -65,10 +65,10 @@ struct expert_cache {
     int *layer_pend;         // [layer]: unfinished tasks of that layer
     int q_demand;            // the queued work is an ec_acquire's own reads (not a prefetch)
     double q_t0, q_acc;      // start of the busy period, and the finished prefetch busy periods not yet added to the stats
-    int pf_blocking;         // ENGINE_PREFETCH_BLOCKING: every prefetch call waits for its reads (the old behaviour; test and diagnosis)
+    int pf_blocking;         // SLUICE_PREFETCH_BLOCKING: every prefetch call waits for its reads (the old behaviour; test and diagnosis)
     int q_old;               // an ec_prefetch (not ahead) run is queued: its slots are dropped by any acquire, so acquire waits for all
     // Per-layer quota (batches only, see the head comment in expert_cache.h): switched on and off by ec_set_quota, which only the SYCL backend
-    // calls (never under the governor); a cache that is never switched on keeps the Y4 rules, the Vulkan build included.
+    // calls (never under the governor); a cache that is never switched on keeps the Y4 rules, a CPU-only build included.
     int expect;              // the cache-local layer the next acquire is expected to be: the one after the last acquired (wrapping), or what ec_expect_next said
     uint64_t dropped;        // read-ahead slots dropped by acquires that came out of order
     int quota_on;
@@ -115,7 +115,7 @@ static int g_shared_pieces;
 static size_t g_piece_override;
 
 int ec_use_shared_pieces(int on, size_t piece_bytes) {
-#ifdef ENGINE_SYCL
+#ifdef SLUICE_SYCL
     g_shared_pieces = on ? 1 : 0;
     g_piece_override = piece_bytes;
 #else
@@ -159,13 +159,13 @@ static void lru_push_cold(expert_cache *c, int s) {
     c->lru_tail = s;
 }
 
-// A piece is the engine's own locked anonymous mapping (map_shared: map_locked, mlock2 ONFAULT, like the host build's
+// A piece is sluice's own locked anonymous mapping (map_shared: map_locked, mlock2 ONFAULT, like the host build's
 // cache), imported once into Level Zero at the same address, so a SYCL kernel reads and writes it. It is counted in RSS
 // and cannot be swapped (round 8: malloc_shared pieces were swapped under memory pressure, 47k-113k major faults and up
 // to 3.4M pages written to swap in the reviewer's runs). Each piece is a fresh mapping, never a re-import of a range.
 // Freeing releases the import and unmaps it at once; the memory is back in MemAvailable immediately.
 static uint8_t *piece_alloc(size_t bytes) {
-#ifdef ENGINE_SYCL
+#ifdef SLUICE_SYCL
     uint8_t *p = map_shared(bytes);
     if (((uintptr_t)p & (SECTOR - 1)) || sy_usable_bytes(p) < bytes) die("expert cache piece is misaligned or not imported at its full size");
     return p;
@@ -176,7 +176,7 @@ static uint8_t *piece_alloc(size_t bytes) {
 }
 
 static void piece_free(uint8_t *p, size_t bytes) {
-#ifdef ENGINE_SYCL
+#ifdef SLUICE_SYCL
     unmap_shared(p, bytes);
 #else
     (void)p; (void)bytes;
@@ -250,7 +250,7 @@ expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, i
     c->expect = 0;
     c->key = xcalloc((size_t)n_layers, sizeof(*c->key));
     c->pr_slot = xmalloc((size_t)max_slots * sizeof(int));
-    c->pf_blocking = getenv("ENGINE_PREFETCH_BLOCKING") != NULL; // test/diagnostic switch: ec_prefetch waits for its own reads (the old behaviour)
+    c->pf_blocking = getenv("SLUICE_PREFETCH_BLOCKING") != NULL; // test/diagnostic switch: ec_prefetch waits for its own reads (the old behaviour)
     c->stats.slots = c->n_slots;
     c->stats.slot_bytes = slot_bytes;
 
@@ -285,7 +285,7 @@ expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, i
 
 void ec_destroy(expert_cache *c) {
     ec_prefetch_wait(c);
-    if (c->dropped && getenv("ENGINE_GPU_TIMING")) fprintf(stderr, "expert cache: %llu read-ahead slots dropped by out-of-order acquires\n", (unsigned long long)c->dropped);
+    if (c->dropped && getenv("SLUICE_GPU_TIMING")) fprintf(stderr, "expert cache: %llu read-ahead slots dropped by out-of-order acquires\n", (unsigned long long)c->dropped);
     if (c->shared) {
         pthread_mutex_lock(&c->pmu);
         c->al_stop = 1;
@@ -621,7 +621,7 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
             const int s = c->pf_slot[i];
             slot *x = &c->slots[s];
             if (!x->prefetched || x->pinned) continue;
-            if (!x->ahead) { c->pf_slot[w++] = s; continue; } // an ec_prefetch run (Vulkan) is dropped by the rule below, as in Y4
+            if (!x->ahead) { c->pf_slot[w++] = s; continue; } // an ec_prefetch run is dropped by the rule below, as in Y4
             lru_unlink(c, s);
             c->map[x->layer * c->n_experts + x->expert] = NIL;
             c->layer_n[x->layer]--;
@@ -767,7 +767,7 @@ static void prefetch_impl(expert_cache *c, int layer, const int *ids, int n, int
             if (!c->slots[s].protect) { c->slots[s].protect = 1; c->pr_slot[c->n_pr++] = s; room--; }
         }
     } else {
-        // ec_prefetch (the Vulkan path): the rule of the Y4 build. Present experts go to the MRU end first, so take_slot cannot evict one of them
+        // ec_prefetch (the classic path): the rule of the Y4 build. Present experts go to the MRU end first, so take_slot cannot evict one of them
         // while this call fills the cache.
         for (int i = 0; i < n; i++) {
             const int s = c->map[layer * c->n_experts + ids[i]];
@@ -935,7 +935,7 @@ expert_pieces ec_pieces(const expert_cache *c) {
 
 int ec_pending_unfreed(const expert_cache *c) {
     int n = 0;
-#ifdef ENGINE_SYCL
+#ifdef SLUICE_SYCL
     if (c->shared) pthread_mutex_lock((pthread_mutex_t *)&c->pmu);
     for (int i = 0; i < c->n_pieces; i++)
         if (c->pstate[i] == PC_PENDING && c->piece[i] && sy_usable_bytes(c->piece[i]) >= c->piece_bytes) n++;

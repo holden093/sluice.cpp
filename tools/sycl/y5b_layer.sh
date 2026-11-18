@@ -2,12 +2,12 @@
 # Y5b: times the routed-expert matrices of one layer (default: the committed layer-18 fixture) for the kernel configurations given,
 # alternating them for ROUNDS rounds, with the GPU clock (xe sysfs, read only) and the load average recorded per run.
 # Usage: tools/sycl/y5b_layer.sh OUTFILE "VARIANTS" [ROUNDS]     e.g. out.txt "9 16 17 18" 3
-# Env: HARNESS (default build-sycl/test_sycl_kernels, which has the SYCL_LAYER_ONLY / SYCL_LAYER_NOSAMPLE modes),
+# Env: HARNESS (default build/test_sycl_kernels, which has the SYCL_LAYER_ONLY / SYCL_LAYER_NOSAMPLE modes),
 #      DUMP, N, IL (layer case), REST (seconds before a run, default 25), MODEL.
 cd "$(dirname "$0")/../.."
 export LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib
 out=$1; variants=$2; rounds=${3:-3}
-M=${MODEL:-models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf}; H=${HARNESS:-build-sycl/test_sycl_kernels}
+M=${MODEL:-models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf}; H=${HARNESS:-build/test_sycl_kernels}
 FREQ=/sys/class/drm/card1/device/tile0/gt0/freq0
 for r in $(seq 1 "$rounds"); do
   for v in $variants; do

@@ -16,7 +16,7 @@ import sys
 import time
 
 MODEL = os.environ.get("MODEL", "models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
-ENGINE = os.environ.get("ENGINE", "build/engine")  # ENGINE=build-sycl/engine for the SYCL build (run with its LD_LIBRARY_PATH, docs/runbook.md)
+SLUICE = os.environ.get("SLUICE", "build/sluice")
 REF = "build/ref_dump"
 BENCH = "tests/data/bench"
 OUT = os.environ.get("BENCH_OUT", "build/bench")
@@ -73,7 +73,7 @@ def ensure_ids(name):
     if not os.path.exists(path):
         src = f"{OUT}/{base}.full.ids"
         if not os.path.exists(src):
-            subprocess.run([ENGINE, "-m", MODEL, "-f", f"{BENCH}/{base}.txt", "--dump-tokens", src], check=True)
+            subprocess.run([SLUICE, "-m", MODEL, "-f", f"{BENCH}/{base}.txt", "--dump-tokens", src], check=True)
         ids = open(src).read().split()
         if count:
             ids = ids[: int(count)]
@@ -83,7 +83,7 @@ def ensure_ids(name):
 
 
 def engine_cmd(prompt, n=300, cache=8192, ctx=4096, ubatch=512, extra=(), ignore_eos=False):
-    cmd = [ENGINE, "-m", MODEL, "--tokens", ensure_ids(prompt), "-n", str(n), "--temp", "0", "-c", str(ctx),
+    cmd = [SLUICE, "-m", MODEL, "--tokens", ensure_ids(prompt), "-n", str(n), "--temp", "0", "-c", str(ctx),
            "-b", str(ubatch), "--cache-mib", str(cache), "--stats"]
     if ignore_eos:
         cmd.append("--ignore-eos")
@@ -161,16 +161,16 @@ def run_one(cmd, env=None):
 
 def run_matrix(name, settings, reps, keys):
     """settings: list of (label, cmd, env) or (label, cmd, env, extras). Alternates
-    through them, reps rounds. With ENGINE_BASE=<path>, each engine setting also runs
+    through them, reps rounds. With SLUICE_BASE=<path>, each engine setting also runs
     once per rep with that binary, labelled "<label> (base)". A setting stays next to
     its (base) copy, but the order within the pair alternates by rep (even reps run
     the current binary first, odd reps the base), so a first-run penalty cannot
     always fall on one binary."""
     os.makedirs(OUT, exist_ok=True)
-    base = os.environ.get("ENGINE_BASE", "")
+    base = os.environ.get("SLUICE_BASE", "")
     pairs = []
     for s in settings:
-        if base and s[1][0] == ENGINE:
+        if base and s[1][0] == SLUICE:
             pairs.append([s, (s[0] + " (base)", [base] + s[1][1:], *s[2:])])
         else:
             pairs.append([s])
@@ -285,9 +285,9 @@ def exp_preload_full(reps):
 
 
 def exp_long(reps):
-    # Prompt throughput, long prompt, warm, against an older binary at build-base/b/engine.
+    # Prompt throughput, long prompt, warm, against an older binary at build-base/b/sluice.
     cmd = engine_cmd("long", 1, 16000, 4096, 512, ["--warm-tokens", 1314], True)
-    run_matrix("long", [("base", ["build-base/b/engine"] + cmd[1:], None), ("current", cmd, None)], reps,
+    run_matrix("long", [("base", ["build-base/b/sluice"] + cmd[1:], None), ("current", cmd, None)], reps,
                ["prompt_tps", "p:experts", "p:deltanet", "p:attention", "p:shared", "p:routing", "p:(pool wait)"])
 
 
@@ -295,7 +295,7 @@ def exp_ctx_compare(reps):
     settings = []
     for ctx in (8192, 32768, 131072):
         cmd = engine_cmd("code", 40, 8192, ctx + 512, 512, ["--warm-tokens", 200, "--bench-fill-context", ctx], True)
-        settings.append((f"base {ctx}", ["build-base/b/engine"] + cmd[1:], None))
+        settings.append((f"base {ctx}", ["build-base/b/sluice"] + cmd[1:], None))
         settings.append((f"current {ctx}", cmd, None))
     run_matrix("ctx_compare", settings, reps, ["gen_tps", "gms:attention", "gms:(attn scan)", "gms:(pool wait)"])
 
@@ -343,9 +343,9 @@ def exp_final(reps):
 
 
 def exp_compare(reps):
-    # Generation against an older binary at build-base/b/engine, same settings, warm.
+    # Generation against an older binary at build-base/b/sluice, same settings, warm.
     cmd = engine_cmd("code", 100, 8192, 4096, 512, ["--warm-tokens", 200], True)
-    run_matrix("compare", [("base", ["build-base/b/engine"] + cmd[1:], None), ("current", cmd, None)], reps, ["gen_tps", "gen_hit", "prompt_tps"])
+    run_matrix("compare", [("base", ["build-base/b/sluice"] + cmd[1:], None), ("current", cmd, None)], reps, ["gen_tps", "gen_hit", "prompt_tps"])
 
 
 REAL8K = "build/igpu/real8k.ids"  # 8,192 real ids (Phase 9); fixed, do not regenerate
@@ -356,7 +356,7 @@ def exp_prefill(reps):
     # numbers in results.md (the "gpu 3" run): the same prompt ids, warm decodes them
     # once first with --warm-tokens, cold runs a new process with an empty expert
     # cache. Each at -c 131072, -b 2048, 16 generated tokens, with a fixed 8 GiB cache
-    # and with the governor on --mem-target-gib 16. ENGINE_BASE alternates two engine
+    # and with the governor on --mem-target-gib 16. SLUICE_BASE alternates two engine
     # binaries. Extra arguments on the command line filter settings by label substring.
     filt = sys.argv[3:]
     settings = []

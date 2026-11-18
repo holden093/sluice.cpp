@@ -1,6 +1,6 @@
-// SYCL GPU backend (Y4): the forward pass of src/gpu.c with the sk_* kernels. The steps and their order follow record_a,
-// handoff, record_b and record_head there (and so model_decode_rows, attn_linear, attn_full and ffn in src/model.c).
-// Weights, KV, recurrent state and the expert cache pieces are the engine's own imported memory, so the kernels take
+// SYCL GPU backend (Y4): the forward pass with the sk_* kernels. The steps and their order are record_a,
+// handoff, record_b and record_head (they follow model_decode_rows, attn_linear, attn_full and ffn in src/model.c).
+// Weights, KV, recurrent state and the expert cache pieces are sluice's own imported memory, so the kernels take
 // the host pointers directly. The activations are one map_shared region (locked, in RSS, so the governor counts them).
 //
 // Per layer: part A (attention or DeltaNet, post norm, routing) is enqueued and the CPU waits for it with sk_wait. With the default Level Zero v2
@@ -8,7 +8,7 @@
 // SYCL_UR_USE_LEVEL_ZERO_V2=0, returns after the event's own kernel: Y4 round 2 review, logs/ev-legacy-adapter.log; not used here, a Y5 option), so a
 // wait for the routing alone is not available and the shared expert is enqueued after the handoff, not before the wait. The CPU reads the routed
 // ids, pins the experts (ec_acquire), writes the pointer tables and tiles, and enqueues the shared expert, part B (routed experts and the layer's
-// output) and the next layer's part A. ENGINE_SYCL_HANDOFF=drain enqueues the shared expert with part A instead (the wait then covers it).
+// output) and the next layer's part A. SLUICE_SYCL_HANDOFF=drain enqueues the shared expert with part A instead (the wait then covers it).
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -58,17 +58,17 @@ struct gpu {
     Acts a;
     uint32_t *heat; // [layer * n_expert + expert]: tokens routed to the expert in the batches of this session (saturating)
     uint64_t *key;  // [layer * n_expert + expert]: THE ordering key, (m->expert_counts << 32) | heat: the persistent counts first (a loaded --expert-counts / --prompt-cache file counts, as in Y4), the session's token counts to break ties. The read-ahead candidates are ordered by it (descending, then id) and the cache's quota takes the lowest key of an over-quota layer first (ec_set_key)
-    int ahead; // ENGINE_PREFETCH_AHEAD: upper bound of the layers read ahead of the layer being handed off (default PREFETCH_AHEAD)
+    int ahead; // SLUICE_PREFETCH_AHEAD: upper bound of the layers read ahead of the layer being handed off (default PREFETCH_AHEAD)
     int cache_depth[8]; // per cache, chosen at the start of a decode from its size (cache_policy): 0 = one layer ahead with ec_prefetch (the Y4 pattern), else the depth of ec_prefetch_ahead
     int cache_quota[8]; // per cache: the per-layer quota is on
     char *issued;       // [layer]: the read of the layer has been queued in this decode
-    int quota_env;      // ENGINE_SYCL_QUOTA: -1 rule, 0 off, 1 on (tuning)
-    double classic_below; // ENGINE_SYCL_CLASSIC_BELOW (tuning): caches with fewer layers' worth of slots than this use ec_prefetch
+    int quota_env;      // SLUICE_SYCL_QUOTA: -1 rule, 0 off, 1 on (tuning)
+    double classic_below; // SLUICE_SYCL_CLASSIC_BELOW (tuning): caches with fewer layers' worth of slots than this use ec_prefetch
     uint64_t seq, pf0_seq, wait0_seq; // order marks of the last decode: the queueing of layer 0's reads and the CPU's first wait for the GPU (gpu_sycl_layer0_prefetch_first)
-    int no_prefetch; // ENGINE_SYCL_NO_PREFETCH=1: no prefetch at all (to time what it costs the CPU side; the handoff test, which needs the CPU to wait right after the enqueue)
-    int drain;  // ENGINE_SYCL_HANDOFF=drain: the CPU waits for all enqueued work at each handoff
-    int timing; // ENGINE_GPU_TIMING=1: a CPU-side time split after every batch of 1024 rows or more; 2: also a per-layer table
-    // ENGINE_GPU_PROFILE=1: every step waits for the GPU (sk_wait) and its wall time is added to its kind; totals per kind at exit.
+    int no_prefetch; // SLUICE_SYCL_NO_PREFETCH=1: no prefetch at all (to time what it costs the CPU side; the handoff test, which needs the CPU to wait right after the enqueue)
+    int drain;  // SLUICE_SYCL_HANDOFF=drain: the CPU waits for all enqueued work at each handoff
+    int timing; // SLUICE_GPU_TIMING=1: a CPU-side time split after every batch of 1024 rows or more; 2: also a per-layer table
+    // SLUICE_GPU_PROFILE=1: every step waits for the GPU (sk_wait) and its wall time is added to its kind; totals per kind at exit.
     // The steps run one at a time, so the totals are a little above the unprofiled GPU time. Handoffs are not counted.
     int profile;
     const char *pname[24];
@@ -322,7 +322,7 @@ int handoff(gpu *g, int il, int n, int crop) {
 // Batches under this many tokens do not prefetch: measured (docs/results.md, Phase 10 Step 2).
 #define PREFETCH_MIN_TOKENS 1024
 
-// Upper bound of the layers read ahead of the one being handed off (measured, docs/results.md 'SYCL Y5a'); ENGINE_PREFETCH_AHEAD overrides it.
+// Upper bound of the layers read ahead of the one being handed off (measured, docs/results.md 'SYCL Y5a'); SLUICE_PREFETCH_AHEAD overrides it.
 #define PREFETCH_AHEAD 3
 
 // Read-ahead policy of one cache, from its size (slots / experts per layer = how many layers' worth it holds): see cache_policy.
@@ -333,7 +333,7 @@ void gpu_prefetch_layer(model *m, int j, int tokens);
 // previous run's unused slots dropped), the others ec_prefetch_ahead.
 void gpu_prefetch_layer(model *m, int j, int tokens) {
     if (m->tick) return; // the governor is on: prefetch raises PSI full stall time and the governor shrinks on PSI
-    if (m->gpu->no_prefetch) return; // ENGINE_SYCL_NO_PREFETCH=1
+    if (m->gpu->no_prefetch) return; // SLUICE_SYCL_NO_PREFETCH=1
     if (tokens < PREFETCH_MIN_TOKENS) return;
     const int E = m->n_expert;
     int cand[256];
@@ -434,11 +434,11 @@ gpu *gpu_create(model *m) {
     // Planar IQ3_S gate/up slots (Y5f): repacked once after each NVMe read by the cache's hook, read by the planar kernels. Not when the CPU may decode with the same slots.
     g->planar = (char *)xcalloc((size_t)m->n_layer, 1);
     {
-        const char *pe = getenv("ENGINE_SYCL_PLANAR");
+        const char *pe = getenv("SLUICE_SYCL_PLANAR");
         int on = pe ? atoi(pe) != 0 : 1;
         if (on && !model_gpu_always(m)) {
             on = 0;
-            fprintf(stderr, "note: --draft-max 63 or more (verify batches of 64 rows) and --dump-attn decode on the CPU: IQ3_S expert slots stay in the GGUF layout\n");
+            fprintf(stderr, "note: --dump-attn decodes on the CPU: IQ3_S expert slots stay in the GGUF layout\n");
         }
         g->repack = (RepackCtx *)xcalloc((size_t)m->n_caches, sizeof *g->repack);
         std::vector<std::vector<char>> loc((size_t)m->n_caches);
@@ -506,16 +506,16 @@ gpu *gpu_create(model *m) {
     P(tiles, uint32_t); P(mem_tok, uint32_t); P(mem_row, uint32_t);
 #undef P
     g->a = o;
-    const char *hm = getenv("ENGINE_SYCL_HANDOFF");
+    const char *hm = getenv("SLUICE_SYCL_HANDOFF");
     g->drain = hm && !strcmp(hm, "drain");
-    g->no_prefetch = getenv("ENGINE_SYCL_NO_PREFETCH") != NULL;
-    g->ahead = getenv("ENGINE_PREFETCH_AHEAD") ? atoi(getenv("ENGINE_PREFETCH_AHEAD")) : PREFETCH_AHEAD;
+    g->no_prefetch = getenv("SLUICE_SYCL_NO_PREFETCH") != NULL;
+    g->ahead = getenv("SLUICE_PREFETCH_AHEAD") ? atoi(getenv("SLUICE_PREFETCH_AHEAD")) : PREFETCH_AHEAD;
     if (g->ahead < 0) g->ahead = 0;
     g->issued = (char *)xcalloc((size_t)m->n_layer, 1);
-    g->quota_env = getenv("ENGINE_SYCL_QUOTA") ? atoi(getenv("ENGINE_SYCL_QUOTA")) : -1;
-    g->classic_below = getenv("ENGINE_SYCL_CLASSIC_BELOW") ? atof(getenv("ENGINE_SYCL_CLASSIC_BELOW")) : 0;
-    g->timing = getenv("ENGINE_GPU_TIMING") ? atoi(getenv("ENGINE_GPU_TIMING")) : 0;
-    g->profile = getenv("ENGINE_GPU_PROFILE") && atoi(getenv("ENGINE_GPU_PROFILE"));
+    g->quota_env = getenv("SLUICE_SYCL_QUOTA") ? atoi(getenv("SLUICE_SYCL_QUOTA")) : -1;
+    g->classic_below = getenv("SLUICE_SYCL_CLASSIC_BELOW") ? atof(getenv("SLUICE_SYCL_CLASSIC_BELOW")) : 0;
+    g->timing = getenv("SLUICE_GPU_TIMING") ? atoi(getenv("SLUICE_GPU_TIMING")) : 0;
+    g->profile = getenv("SLUICE_GPU_PROFILE") && atoi(getenv("SLUICE_GPU_PROFILE"));
     fprintf(stderr, "gpu         %s (SYCL), %.2f GiB activations, handoff: %s\n", sy_device_name(), (double)g->act_bytes / (1 << 30), g->drain ? "shared expert before the wait" : "shared expert after the handoff");
     return g;
 }
@@ -571,7 +571,7 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     double t_enq = 0, t_wait = 0, t_cpu = 0, t_pf = 0;
     const expert_stats st0 = model_expert_stats(m);
     const double io0 = st0.io_seconds;
-    double lay[128][6] = {}; // per layer, with ENGINE_GPU_TIMING=2: wait for the GPU, handoff, enqueue, prefetch call, prefetch wait inside the handoff, cycle (all s)
+    double lay[128][6] = {}; // per layer, with SLUICE_GPU_TIMING=2: wait for the GPU, handoff, enqueue, prefetch call, prefetch wait inside the handoff, cycle (all s)
     double tcyc = now_sec(), pw_prev = st0.prefetch_wait_seconds;
     double tc = now_sec();
     g->plast = tc;
@@ -659,11 +659,6 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     const double io = model_expert_stats(m).io_seconds - io0, t_end = now_sec();
     m->t.routing += t_cpu - io;
     m->t.gpu += (t_end - t_embed) - t_cpu;
-}
-
-int gpu_check_kernels(model *m) {
-    (void)m;
-    return 1; // the SYCL kernels are checked by tests/test_sycl_kernels.cpp
 }
 
 } // extern "C"

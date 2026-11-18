@@ -1,6 +1,6 @@
 #pragma once
 // SYCL kernels (Y1, Y2): input quantization, single-token matrix-vector products and batch products, checked against the CPU by
-// tests/test_sycl_kernels.cpp. Only compiled with ENGINE_SYCL. Every pointer must be memory the device can read
+// tests/test_sycl_kernels.cpp. Only compiled with SLUICE_SYCL. Every pointer must be memory the device can read
 // (and, for outputs, write) at that address: malloc_shared/host memory, imported regions (map_shared) or
 // expert cache pieces. Calls only enqueue on an in-order queue; sk_wait() waits for them.
 //
@@ -47,7 +47,7 @@ void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tile
 // Two matrices of the routed experts on the same inputs and tiles in one launch (Y5b: gate and up): weights table_a / table_b of types
 // type_a / type_b (rows row_bytes_a / row_bytes_b apart), outputs y_a / y_b; every value equals what two sk_mm_experts calls write. One
 // fused launch (one pack of the inputs) when both are one type and row size and the fused-expert kernel is the pick; else two launches.
-// The inputs must be quantized in a format both types read (the model's gate and up share a type: the engine rejects others at load).
+// The inputs must be quantized in a format both types read (the model's gate and up share a type: sluice rejects others at load).
 void sk_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *table_a, const void *const *table_b, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx,
                     const uint32_t *out_idx, size_t row_bytes_a, size_t row_bytes_b, const float *x, const int8_t *q, const float *d, float *y_a, float *y_b, int n_in, int n_rows, int y_stride);
 // The same with a chosen kernel configuration v, 0 <= v < sk_mm_variants(type) (the name lists the design and tile shape);
@@ -81,7 +81,7 @@ void sk_experts_allow_mv(int on);
 static inline uint64_t sk_order_key(uint32_t persistent_count, uint32_t session_heat) { return ((uint64_t)persistent_count << 32) | session_heat; }
 // Frees the batch kernels' device scratch (tests: the next call then allocates exactly what it needs).
 void sk_mm_reset_scratch(void);
-// Batches below this many inputs (Vulkan's MT_MIN): sk_mm gives every input the result sk_mv gives it, bit for bit (one input: sk_mv; 2 or more: a
+// Batches below this many inputs (the earlier GPU backend's tile threshold): sk_mm gives every input the result sk_mv gives it, bit for bit (one input: sk_mv; 2 or more: a
 // multi-input kernel with sk_mv's default layout and summation order), so a token's result does not depend on the chunking (results.md SYCL Y4).
 #define SK_MM_MIN_N 64
 
@@ -92,7 +92,7 @@ void sk_wait(void);
 void sk_fp_selftest(const float *a, const float *b, float *div, float *sq, float *rcp127, float *d127, int n);
 
 
-// ---- Y3a: the remaining non-attention kernels (kernels_misc.cpp). Each follows the Vulkan shader of the same name and its CPU
+// ---- Y3a: the remaining non-attention kernels (kernels_misc.cpp). Each follows the earlier GPU shader of the same name and its CPU
 // twin in src/model.c; tests/test_sycl_kernels.cpp checks each against the CPU on real-shaped inputs (norm, conv and DeltaNet
 // parameters from the model). *_variant(v, ...) runs layout v, 0 <= v < *_variants(); the plain call uses the fastest measured.
 // Pointers must be device-readable (see above).

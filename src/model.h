@@ -6,6 +6,10 @@
 
 typedef struct model model;
 
+// The largest draft_max model_load accepts (--draft-max): the verify batch (1 + drafts) stays below 64 rows, where the GPU path keeps rollback points, and the
+// rollback snapshots (about 63 MiB a slot, locked and imported into the GPU at load) stay bounded.
+#define MODEL_MAX_DRAFT 62
+
 typedef struct {
     int n_ctx;
     int n_ubatch;
@@ -13,7 +17,7 @@ typedef struct {
     int n_threads;
     int mtp; // load the MTP draft head, and run it on every decoded token
     int draft_max; // --draft-max: the largest n_keep of a verify decode; a GPU backend that keeps rollback points allocates and imports its snapshots at load
-    int gpu; // decode on the integrated GPU (src/gpu.c) where it can, else on the CPU
+    int gpu; // decode on the integrated GPU (src/sycl/gpu_sycl.cpp) where it can, else on the CPU
     int dump_attn; // --dump-attn: the CPU decodes (the attention dump is a CPU debug path), so a GPU backend must leave the expert slots in the GGUF layout
     int fixed_cache; // the expert cache keeps its size (no governor, no --mem-target-gib): a SYCL build then allocates every cache piece at load
 } model_params;
@@ -138,7 +142,7 @@ size_t model_resident_bytes(const model *m);
 
 // Debug dumps of each layer's output and routed experts, in the reference tool's format.
 void model_set_debug(model *m, FILE *layer_out, FILE *experts_out);
-// For tools/igpu_attn: each attention scan at or after from_pos (queries and results),
+// For debugging: each attention scan at or after from_pos (queries and results),
 // and the attention layers' KV cells. See model.c for the formats.
 void model_set_attn_dump(model *m, FILE *out, int from_pos);
 void model_dump_kv(const model *m, FILE *out);

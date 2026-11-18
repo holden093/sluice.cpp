@@ -1,4 +1,4 @@
-# Engine plan
+# sluice plan (formerly the engine plan)
 
 This is the execution plan for an agent working in this repository. Read `AGENTS.md` and `README.md` first, then follow the phases in order.
 

@@ -6,13 +6,13 @@ Usage: y5d_paired.py OUTDIR CELL PAIRS [--cmp]
   --cmp: also dump the logits of every step (greedy 128 tokens) and compare stdout and logits byte for byte (one pair; logits kept as sha256 only).
 Each run: ADP1/online, load average at start and end, the GPU clock (act_freq) and throttle reasons sampled every 50 ms by a thread of this
 script, the engine's stdout and stderr, exit code, tok/s of the prompt and of the generation. Raw files go to OUTDIR/CELL/, a line per run to
-OUTDIR/CELL/runs.jsonl. Binaries: build/y5d/engine-base (the tree before Y5d) and build-sycl/engine (the Y5d tree). Exact PIDs only: the
+OUTDIR/CELL/runs.jsonl. Binaries: build/y5d/engine-base (the tree before Y5d) and build/sluice (the Y5d tree). Exact PIDs only: the
 engine is a child of this script and nothing else is signalled."""
 import hashlib, json, os, statistics, subprocess, sys, threading, time
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 MODEL = os.path.join(REPO, "models", "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
-BIN = {"base": os.path.join(REPO, "build", "y5d", "engine-base"), "new": os.path.join(REPO, "build-sycl", "engine")}
+BIN = {"base": os.path.join(REPO, "build", "y5d", "engine-base"), "new": os.path.join(REPO, "build", "sluice")}
 ENV = dict(os.environ, LD_LIBRARY_PATH="/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib")
 FREQ = "/sys/class/drm/card1/device/tile0/gt0/freq0"
 CELLS = {  # ids file, warm tokens, extra args, tokens to generate

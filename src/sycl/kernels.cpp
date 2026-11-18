@@ -1,5 +1,5 @@
 // SYCL kernels (Y1, Y2). See sycl_kernels.h. The math follows src/quant.c (quantization) and the CPU quant_dot_*
-// functions per 32-value sub-block, as src/shaders/mm.comp does: an exact integer dot product of 32 values, scaled by
+// functions per 32-value sub-block, as the earlier GPU matrix shader did: an exact integer dot product of 32 values, scaled by
 // the weight's and the input's block scales; only the order of float additions differs from the CPU.
 //
 // Floating-point flags (CMakeLists.txt): the device image is finished at the link, so -foffload-fp32-prec-div and
@@ -289,8 +289,8 @@ template <int R, int SGS, int SPW> void mv_f32_b(const MvArgs &a) {
 }
 
 
-// ---- Small batches (Y4 rounds 2 and 3): n inputs with sk_mv's summation order. The batch of an engine decode below 64 tokens must give every
-// token the result a single-token decode gives (the CPU's dot4/x8 equal its single dot, Vulkan's mm.comp equals mv for n < 64), so a token's
+// ---- Small batches (Y4 rounds 2 and 3): n inputs with sk_mv's summation order. The batch of a sluice decode below 64 tokens must give every
+// token the result a single-token decode gives (the CPU's dot4/x8 equal its single dot, the earlier GPU matrix shader equalled mv for n < 64), so a token's
 // logits do not depend on how the tokens were chunked. These are the default sk_mv layouts (mv_quant, mv_f32_a) for several inputs: the lane
 // mapping over the sub-blocks, each lane's adds and the sub-group reduction are sk_mv's, so every input's result is bit-identical to sk_mv's
 // whatever else is in the batch. The rows' sub-group takes its R rows' weights through the cache once for all the inputs: one launch, and each

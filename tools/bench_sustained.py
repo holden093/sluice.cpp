@@ -14,7 +14,7 @@ hours, log = float(sys.argv[1]), sys.argv[2]
 extra = sys.argv[3:]
 MODEL = os.environ.get("MODEL", "models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
 ids = "build/bench/sustained.ids"
-subprocess.run(["build/engine", "-m", MODEL, "-f", "tests/data/bench/code.txt", "--dump-tokens", ids], check=True)
+subprocess.run(["build/sluice", "-m", MODEL, "-f", "tests/data/bench/code.txt", "--dump-tokens", ids], check=True)
 
 
 def temp():
@@ -40,7 +40,7 @@ with open(log, "a") as f:
     n = 0
     while time.time() - t0 < hours * 3600:
         n += 1
-        cmd = ["build/engine", "-m", MODEL, "--tokens", ids, "-n", "1000", "--temp", "0", "--ignore-eos", "-c", "2048", "--stats"] + extra
+        cmd = ["build/sluice", "-m", MODEL, "--tokens", ids, "-n", "1000", "--temp", "0", "--ignore-eos", "-c", "2048", "--stats"] + extra
         p = subprocess.run(cmd, capture_output=True, text=True)
         if p.returncode:
             f.write(f"run {n} FAILED rc={p.returncode}: {p.stderr[-300:]}\n")

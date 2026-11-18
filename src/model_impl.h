@@ -1,4 +1,4 @@
-// Internals of the model, shared by src/model.c and the GPU backend in src/gpu.c.
+// Internals of the model, shared by src/model.c and the GPU backend in src/sycl/gpu_sycl.cpp.
 // Nothing outside those two files includes this.
 #pragma once
 #include "expert_cache.h"

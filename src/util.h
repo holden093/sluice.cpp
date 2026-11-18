@@ -17,7 +17,7 @@ void *xaligned(size_t n);
 // Anonymous mapping that holds its pages in RAM as they are touched.
 void *map_locked(size_t n);
 
-// map_locked memory the SYCL backend can also use: with ENGINE_SYCL and a device it is imported once into
+// map_locked memory the SYCL backend can also use: with SLUICE_SYCL and a device it is imported once into
 // Level Zero (same address) and never released while mapped; else exactly map_locked. unmap_shared undoes it.
 void *map_shared(size_t n);
 void unmap_shared(void *p, size_t n);

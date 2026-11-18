@@ -6,7 +6,7 @@
 LIMIT: label such as 25-30 (only logged; sweep_power.sh sets it). CACHE: 4096 | 8192 | 10240 | gov (--mem-target-gib 16).
 CELL: long (warm 1,314 prefill), longcold (cold 1,314), real8k (8K prefill), gen1314 (128 tokens after the 1,314 prompt), gen8k (128 tokens at
 real 8K), code (--draft-max 1, code prompt, 200 tokens, -c 8192). Prefill cells generate 1 token; the others use --warm-tokens as y5f_paired.py.
-Engine: tools/sycl/engine.sh (build-sycl/engine). No counts file is used (no --prompt-cache / --expert-counts), so nothing is copied.
+Binary: build/sluice (its RPATH finds the oneAPI libraries). No counts file is used (no --prompt-cache / --expert-counts), so nothing is copied.
 Output: OUTDIR/{prefill,gen}.csv and, for --probe runs, {prefill,gen}_probe.csv (one row per run), raw OUTDIR/raw/<tag>.{out,err,samples.csv,probe.json}.
 Samplers every 100 ms: GPU act_freq + throttle reasons, x86_pkg_temp (thermal_zone10), coretemp hwmon10 temp1, acpi fan hwmon1, loadavg, MemAvailable,
 engine RSS (exact child PID). Energy: root's sampler file (--energy-log), unwrapped cumulatively, interpolated at the run start/end and at the phase boundaries (load, warm, prompt, generation).\n  sweep_cell.py collect SRC DEST   copies root's public files into the results dir (as the user)
@@ -120,7 +120,7 @@ def run(a):
     ids, warm, n, extra, draft = CELLS[cell]
     ctx = [] if "-c" in extra else ["-c", "131072", "-b", "2048"]
     cacheargs = CACHE_ARGS.get(cache) or ["--cache-mib", cache]
-    engine = a[a.index("--bin") + 1] if "--bin" in a else os.path.join(REPO, "tools", "sycl", "engine.sh")
+    engine = a[a.index("--bin") + 1] if "--bin" in a else os.path.join(REPO, "build", "sluice")
     args = [engine, "-m", MODEL, "--tokens", os.path.join(REPO, ids), "--warm-tokens", str(warm), "-n", str(n), "--temp", "0"] + ctx + cacheargs + [
         "--stats", "--ignore-eos", "--draft-max", str(draft)] + extra
     raw = os.path.join(outdir, "raw")

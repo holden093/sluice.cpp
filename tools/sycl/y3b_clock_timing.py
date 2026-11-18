@@ -2,11 +2,10 @@
 """Attention timing by GPU clock state (Y3b).
   run OUT TAG JOB...   runs the jobs in order with one 20 ms sampler of the xe sysfs frequency files (act_freq, throttle/reasons, ADP1/online; read only)
                        for the whole session. A job is "sycl:CTX,N" (test_sycl_kernels SYCL_CHECK_ATTN_BENCH=CTX,N,-2: the default selection, pos0 = CTX - N),
-                       "sycl1:CTX,N" (the same with the round-1 kernel binary), or "vk:LEN:NTOK" (build/engine, ENGINE_GPU_PROFILE=1, prompt = the first LEN tokens of
-                       real8k, NTOK generated tokens; LEN 1314, 2048, 4096, 6144, 8192).
+                       or "sycl1:CTX,N" (the same with the round-1 kernel binary).
                        Writes OUT/freq-TAG.txt, OUT/<job>-TAG.out/.err and OUT/jobs-TAG.txt (job, start, end, exit).
   analyze OUT TAG      per job the median busy act_freq, the throttle reasons seen, the state (full: median >= 1900 MHz and no pl1; throttled: median < 1700 and pl1;
-                       else mixed), the SYCL time per call and the Vulkan attention time (prompt and per token, from two runs with different NTOK)."""
+                       else mixed), and the SYCL time per call."""
 import os, re, statistics, subprocess, sys, threading, time
 
 repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
@@ -24,12 +23,9 @@ def cmd_for(job):
     env = dict(os.environ)
     if job.startswith("sycl:") or job.startswith("sycl1:"):  # sycl1: the round-1 kernel (build/y3b/test_sycl_kernels.round1)
         env.update(LD_LIBRARY_PATH=LD, SYCL_CHECK_Y3B_ONLY="1", SYCL_CHECK_ATTN_BENCH=job.split(":")[1] + ",-2")
-        exe = "build-sycl/test_sycl_kernels" if job.startswith("sycl:") else "build/y3b/test_sycl_kernels.round1"
+        exe = "build/test_sycl_kernels" if job.startswith("sycl:") else "build/y3b/test_sycl_kernels.round1"
         return [os.path.join(repo, exe), model], env
-    _, shape, ntok = job.split(":")  # vk:<prompt length>:<generated tokens>; ids = prefix of real8k, docs/roadmap/sycl-evidence/Y3b/review/timing/p<N>.ids
-    env["ENGINE_GPU_PROFILE"] = "1"
-    return [os.path.join(repo, "build/engine"), "-m", model, "--tokens", os.path.join(repo, "docs/roadmap/sycl-evidence/Y3b/review/timing/p%s.ids" % shape), "--warm-tokens", shape, "-b", "2048",
-            "--cache-mib", "8192", "--temp", "0", "-c", "131072", "-n", ntok], env
+    raise SystemExit("job " + job)
 
 def run(out, tag, jobs):
     os.makedirs(out, exist_ok=True)
@@ -74,19 +70,7 @@ def state(seg):
     pl1 = any("pl1" in x[2] for x in seg)
     return ("full" if med >= 1900 and not pl1 else "throttled" if med < 1700 and pl1 else "mixed"), med
 
-def vk_attn(path):
-    t = open(path).read()
-    m = re.search(r"gpu profile over (\d+) decodes", t)
-    n = int(m.group(1))
-    d = {}
-    for l in t[m.end():].splitlines():
-        r = re.match(r"\s+(attn_\w+)\s+([\d.]+) ms\s+[\d.]+%\s+([\d.]+) runs", l)
-        if r:
-            d[r.group(1)] = float(r.group(2)) * n
-    return n, sum(d.values())
-
 def analyze(out, tags):
-    vk = {}
     for tag in tags.split(","):
       sm = samples(os.path.join(out, "freq-%s.txt" % tag))
       for line in open(os.path.join(out, "jobs-%s.txt" % tag)):
@@ -100,22 +84,7 @@ def analyze(out, tags):
         if job.startswith("sycl"):
             m = re.search(r"BENCH .* default\s+([\d.]+) us", open(os.path.join(out, "%s-%s.err" % (name, tag))).read())
             res = "%s us per layer-call, x10 layers = %.2f ms" % (m.group(1), float(m.group(1)) * 10 / 1000) if m else "no result"
-        else:
-            _, shape, ntok = job.split(":")
-            nd, tot = vk_attn(os.path.join(out, "%s-%s.err" % (name, tag)))
-            vk.setdefault(shape, {})[int(ntok)] = (nd, tot)
-            res = "attention %.1f ms over %d decodes" % (tot, nd)
         print("%s %-24s rc %s %-9s median busy act_freq %5s MHz  throttle %s  ADP1 %s  %s" % (tag, job, rc, st, int(med), ",".join(reasons), ",".join(adp), res))
-    prev = 0.0
-    for shape in sorted(vk, key=int):
-        runs = vk[shape]
-        if len(runs) == 2:
-            pd = 2 * ((int(shape) + 2047) // 2048)  # warm + timed prompt, each ceil(N / 2048) decodes
-            (nA, (dA, tA)), (nB, (dB, tB)) = sorted(runs.items())
-            tok = (tB - tA) / (dB - dA)
-            prompt = (tA - tok * (dA - pd)) / 2
-            print("vulkan prompt %5s: attention per prompt %8.1f ms (+%.1f over the previous prefix), per generated token %.3f ms (-n %d and -n %d, %d prompt decodes)" % (shape, prompt, prompt - prev, tok, nA, nB, pd))
-            prev = prompt
 
 if __name__ == "__main__":
     if sys.argv[1] == "run":

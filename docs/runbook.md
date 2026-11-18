@@ -1,6 +1,6 @@
 # Runbook
 
-For the person who sets up and runs the engine. It assumes you know Linux and a shell, not the engine's code. Every command runs from the repository root. The engine writes its messages and statistics to stderr and the generated text to stdout.
+For the person who sets up and runs sluice. It assumes you know Linux and a shell, not sluice's code. Every command runs from the repository root. sluice writes its messages and statistics to stderr and the generated text to stdout.
 
 Every error message below begins with `error: ` and ends the run with exit code 1. A run with a bad option prints the usage text and exits with code 2.
 
@@ -18,26 +18,20 @@ Every error message below begins with `error: ` and ends the run with exit code 
 3. Check the build tools.
 
    ```sh
-   cmake --version; gcc --version; ninja --version
-   ls /usr/include/vulkan/vulkan.h; ls /usr/lib64/libvulkan.so.1
+   cmake --version; gcc --version
+   ls /opt/intel/oneapi/compiler/latest/bin/icpx; ls /usr/lib64/libze_loader.so.1 /usr/include/level_zero/ze_api.h
    ```
 
-   CMake must be 3.20 or newer. The CMake build needs a C11 compiler, `vulkan/vulkan.h` and `libvulkan.so.1` (it stops with an error if either is missing). The paths above are the Fedora ones; on another system, find the files with your package manager. Ninja is optional: drop `-G Ninja` from the configure command to use CMake's default generator.
-4. If you want the GPU path (the default), check the Vulkan device.
+   CMake must be 3.20 or newer. The build needs a C11 compiler (gcc), the Intel oneAPI DPC++ compiler `icpx` with its runtime and UMF (`/opt/intel/oneapi`, or the directory in `-DSLUICE_ONEAPI_ROOT=` or in `$ONEAPI_ROOT`, or `icpx` on `PATH`), and the Level Zero loader and headers (package `level-zero-devel` on Fedora). The paths above are the Fedora ones. If one is missing, `cmake -S . -B build` stops and names what it did not find. Without oneAPI, build a CPU-only sluice with `-DSLUICE_SYCL=OFF` (section 3); every run is then on the CPU.
+4. If you want the GPU path (the default), check that Level Zero sees the GPU.
 
    ```sh
-   vulkaninfo --summary
+   ls /dev/dri/renderD*; /opt/intel/oneapi/compiler/latest/bin/sycl-ls
    ```
 
-   You need a device of type `PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU` with API version 1.3 or newer.
-5. Check the device's extensions and subgroup sizes.
-
-   ```sh
-   vulkaninfo | grep -E 'VK_EXT_external_memory_host|VK_KHR_cooperative_matrix|minSubgroupSize|maxSubgroupSize|subgroupSize'
-   ```
-
-   `VK_EXT_external_memory_host` is required. The compute subgroup range must include 16. `VK_KHR_cooperative_matrix` is optional; with it, and with a signed int8 8x16x32 subgroup-scope shape, the engine uses a faster kernel for batches (section 7).
-6. If a GPU requirement fails, run with `--cpu` (section 4).
+   `sycl-ls` must list a `level_zero:gpu` device (on the test machine the Arc 140V). sluice uses the first Level Zero GPU. The device code is compiled ahead of time for Lunar Lake / Xe2 (`SLUICE_SYCL_TARGET`, section 3).
+5. If the GPU is missing, sluice prints `note: no SYCL GPU (...), decoding on the CPU` and runs on the CPU. Add `--cpu` (section 4) to run on the CPU on purpose.
+6. The routed-expert slots and the activations are locked memory that Level Zero imports. If imports fail, check the locked-memory limit (`ulimit -l`).
 7. Check the free disk space for the model file (18.2 GB for the tested file).
 
    ```sh
@@ -50,7 +44,7 @@ Every error message below begins with `error: ` and ends the run with exit code 
    free -h
    ```
 
-   The test machine has 32 GiB. The engine locks the memory it uses (`mlock2`). If that fails it prints `warning: mlock2 failed (...), memory can be swapped`; in that case raise the locked-memory limit (`ulimit -l`) or accept that the memory can be swapped.
+   The test machine has 32 GiB. Sluice locks the memory it uses (`mlock2`). If that fails it prints `warning: mlock2 failed (...), memory can be swapped`; in that case raise the locked-memory limit (`ulimit -l`) or accept that the memory can be swapped.
 
 ## 2. Get the model file
 
@@ -59,18 +53,20 @@ Every error message below begins with `error: ` and ends the run with exit code 
 3. After section 3, check that the file is a readable GGUF file by dumping the prompt's token ids.
 
    ```sh
-   build/engine -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -p "hello" --dump-tokens /dev/stdout
+   build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -p "hello" --dump-tokens /dev/stdout
    ```
 
    It reads the header and the tokenizer, prints token ids, one per line, and exits without loading the weights. A file that is not GGUF stops with `error: <path> is not a GGUF file`. The architecture check (`only the qwen35moe architecture is supported`) happens when the model loads, in a normal run.
 
 ## 3. Build
 
-1. Configure.
+1. Configure. A plain configure builds the SYCL backend: it picks gcc for the C sources and `icpx` for `src/sycl/*.cpp`, finds the oneAPI runtime and UMF, and sets the flags that the results depend on (`-no-intel-lib=libimf`, `-foffload-fp32-prec-div`/`-sqrt`, `-fp-model=precise`, ahead-of-time device code for `SLUICE_SYCL_TARGET`, default `intel_gpu_lnl_m`; the `-DSLUICE_SYCL_TARGET=` empty value gives a JIT build). Add `-DSLUICE_TEST_MODEL=<gguf>` for the model tests (section 8), `-DSLUICE_ONEAPI_ROOT=<dir>` to search another oneAPI install. If oneAPI is not found, cmake stops with a message naming what is missing.
 
    ```sh
-   cmake -S . -B build -G Ninja
+   cmake -S . -B build
    ```
+
+   For a CPU-only sluice without oneAPI: `cmake -S . -B build -DSLUICE_SYCL=OFF`. It builds `src/sycl/gpu_stub.c` instead of the SYCL backend and prints `note: this build has no GPU backend, decoding on the CPU`.
 
 2. Build.
 
@@ -78,32 +74,25 @@ Every error message below begins with `error: ` and ends the run with exit code 
    cmake --build build
    ```
 
-3. Check that `build/engine` exists and that running it without arguments prints the usage text.
+3. Check that `build/sluice` exists and that running it without arguments prints the usage text.
 
    ```sh
-   build/engine
+   build/sluice
    ```
 
-4. If a `.spv` shader file was added to `src/shaders/` (for example after a `git pull`), run step 1 once more. CMake reads the list of `.spv` files at configure time, and without it the engine keeps embedding the old set.
-5. If you change a shader source (`.comp`), rebuild its `.spv` files. This needs `podman` and network access to pull the `alpine:3.22` image the script uses.
-
-   ```sh
-   src/shaders/build.sh
-   ```
-
-   Then run step 1 and step 2. The `.spv` files are committed, so you do not need this step to build the unchanged engine.
+4. The binary records the oneAPI library directories as an RPATH (and links `libumf` and `libhwloc`, which the Level Zero adapter needs and cannot find otherwise), so it runs without `LD_LIBRARY_PATH`. Check with `readelf -d build/sluice | grep RPATH`. If you move the oneAPI install, configure again. A build directory made by an older checkout (it has the old option names in its cache) should be reconfigured from scratch (`rm build/CMakeCache.txt`).
 
 ## 4. First run
 
 1. Run a short prompt with statistics.
 
    ```sh
-   build/engine -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --chat -p "Why is the sky blue?" -n 128 --cache-mib 8192 --stats
+   build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --chat -p "Why is the sky blue?" -n 128 --cache-mib 8192 --stats
    ```
 
 2. If you have no usable GPU, add `--cpu`.
-3. Read the start-up lines on stderr. A GPU run prints `gpu         <device name>`, then `coopmat int8 8x16x32 on` or `off`, then a line with the GPU activation and scratch memory.
-4. Wait for the text. The first run reads experts from NVMe and is slower than later runs; the file system keeps no cache for it, because the engine reads with `O_DIRECT`.
+3. Read the start-up lines on stderr. A GPU run prints one line `gpu         <device name> (SYCL), <n> GiB activations, ...`.
+4. Wait for the text. The first run reads experts from NVMe and is slower than later runs; the file system keeps no cache for it, because sluice reads with `O_DIRECT`.
 5. Read the `--stats` block that follows the text. Each line is below.
 
 | Line | Meaning |
@@ -128,7 +117,7 @@ Every error message below begins with `error: ` and ends the run with exit code 
 
 ## 5. Choose the memory settings
 
-1. If the machine is shared with a desktop, use `--mem-target-gib 16`. The engine keeps the process near 16 GiB, shrinks the expert cache as the context grows or the system runs short of memory (available memory under 1.5 GiB, or memory stall time at or above 5%), and grows it back slowly. Prefetch is off.
+1. If the machine is shared with a desktop, use `--mem-target-gib 16`. Sluice keeps the process near 16 GiB, shrinks the expert cache as the context grows or the system runs short of memory (available memory under 1.5 GiB, or memory stall time at or above 5%), and grows it back slowly. Prefetch is off.
 2. If the machine is idle and you want the fastest long prompts, use `--cache-mib 8192`. Prefetch is on for GPU prompt batches of 1,024 tokens or more.
 3. Do not give both options. `--mem-target-gib` replaces `--cache-mib`.
 4. If you give neither option, the expert cache is fixed at 6144 MiB (the `--cache-mib` default), and prefetch is on, as with any fixed cache.
@@ -144,34 +133,33 @@ Every error message below begins with `error: ` and ends the run with exit code 
 1. Add `--prompt-cache FILE` to the runs that share a prompt prefix.
 
    ```sh
-   build/engine -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cache cache.bin --stats
+   build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cache cache.bin --stats
    ```
 
 2. Expect the first run to write the file. The file holds checkpoints every 128 tokens within a 1 GiB budget, and the first run for a 1,252-token prompt wrote 0.70 GiB in the Phase 3 test. A second run with the same prompt and a changed ending reuses the longest common prefix, resuming from the last checkpoint before the first difference, so up to 127 unchanged tokens can be decoded again.
-3. The engine also keeps a file of expert-use counts next to the cache file (`cache.bin.counts`). It uses the file to choose experts to preload with `--preload-mib N`. `--preload-mib` needs `--expert-counts FILE` or `--prompt-cache`.
-4. If the run stops with `prompt cache <file> refused: <reason>. Delete it to start over`, delete the file and run again. The reasons the code gives are: file too short, not a complete prompt cache file, made by another engine version, made for another model file, header is corrupt, state sizes do not match this model, file is truncated, token history is corrupt, cell checksums are corrupt, KV cell is corrupt, and checkpoint is corrupt.
-5. If you replace the model file or rebuild with a changed engine version, delete the cache file.
-6. Do not combine `--prompt-cache` with `--warm-tokens` or `--bench-fill-context`; the engine refuses.
+3. Sluice also keeps a file of expert-use counts next to the cache file (`cache.bin.counts`). It uses the file to choose experts to preload with `--preload-mib N`. `--preload-mib` needs `--expert-counts FILE` or `--prompt-cache`.
+4. If the run stops with `prompt cache <file> refused: <reason>. Delete it to start over`, delete the file and run again. The reasons the code gives are: file too short, not a complete prompt cache file, made by another sluice version, made for another model file, header is corrupt, state sizes do not match this model, file is truncated, token history is corrupt, cell checksums are corrupt, KV cell is corrupt, and checkpoint is corrupt.
+5. If you replace the model file or rebuild with a changed sluice version, delete the cache file.
+6. Do not combine `--prompt-cache` with `--warm-tokens` or `--bench-fill-context`; sluice refuses.
 7. If the run prints `warning: ignoring expert counts <file>: <reason>`, the counts file is stale; the run goes on without it and writes a new one.
 
 ## 7. Environment switches and `--cpu`
 
 | Switch | Effect | When to use it |
 |---|---|---|
-| `--cpu` | Runs everything on the CPU. | There is no integrated GPU with Vulkan 1.3, or you need the CPU result to compare. |
-| `ENGINE_GPU_NO_COOPMAT=1` | Forces the tiled kernel `mt.comp` instead of the cooperative-matrix kernel `mx.comp`. The start-up line then says `coopmat int8 8x16x32 off`. | You suspect the cooperative-matrix kernel, or you want to compare. |
-| `ENGINE_GPU_PROFILE=1` | Prints GPU time per kernel at exit. | You tune or diagnose speed. It adds a barrier per dispatch, so totals run slower. |
-| `ENGINE_GPU_TIMING=1` | Prints the GPU busy and idle time of each big batch (SYCL build: the CPU-side split, with `prefetch waits`; `2` also prints a per-layer table: wait for the GPU, handoff including the wait for unfinished reads, enqueue, prefetch call, prefetch wait, cycle, in ms). | You check whether the GPU waits for the CPU. |
-| `ENGINE_PREFETCH_AHEAD=N` | SYCL build: layers whose experts are read ahead of the layer being handed off (upper bound, default 3; the depth actually used per cache is min(this, floor(slots / experts per layer) - 2), at least 1, so `--cache-mib 600` reads one layer ahead whatever the setting; 0 uses the Y4 pattern; 4 reads more than an 8 GiB cache keeps and is slower). | You tune prefetch on a machine with a different NVMe or cache size. |
-| `ENGINE_FULL_SMALL_CACHE=0` | SYCL build: turns off the cache split that gives the 1- and 2-layer slot-size groups slots for all their layers when they fit in 1/8 of `--cache-mib` (budgets from about 8 GiB up to where the byte share already holds both layers differ, which includes `--mem-target-gib 10`: at 8192 MiB 5301 + 286 + 256 slots become 5035 + 512 + 256, at 10240 MiB 6626 + 358 + 256 become 6444 + 512 + 256; 600-4096 and 16384 MiB are unchanged). | You compare against the older split, or need the few hundred MiB back for the big cache. |
-| `ENGINE_SYCL_PLANAR=0/1` | SYCL build: 0 keeps the routed IQ3_S gate/up expert slots in the GGUF layout; default 1 stores them planar (repacked after each NVMe read: on the reader threads for batch reads and prefetches, on the pool inside the decode's wait for single-token misses; same bytes and slot size, same outputs bit for bit, generation about 1.4 tok/s faster). `--draft-max` 63 or more and `--dump-attn` turn it off by themselves (note on stderr). | You compare against the old layout. |
-| `ENGINE_SYCL_QUOTA=0/1` | SYCL build: forces the per-layer quota off or on (default: on when the quota share per layer is at least an eighth of a layer). | You tune the cache for a size that was not measured. |
-| `ENGINE_SYCL_CLASSIC_BELOW=W` | SYCL build: a cache that holds fewer than W layers' worth of slots (slots / experts per layer) reads one layer ahead with the Y4 call (`ec_prefetch`) instead of the read-ahead queue; default 0 (never). | Tuning only; at `--cache-mib 600` it measured the same as the default. |
-| `SK_EXP_NOMV=1` | SYCL build: single-token and 2-3 token routed experts run the `joint_matrix` kernels (the Y5c path) instead of the few-member kernel (`mv_experts`, Y5d). Both give the same bits; the old path is 4-6 ms/token slower. | Timing the old path, or ruling the new kernel out when a result looks wrong. |
-| `SYCL_LAYER_*` (test harness `test_sycl_kernels`, not the engine) | `SYCL_LAYER_DUMP`/`_N`/`_IL` choose the expert-id dump, its token count and the layer of the layer case; `SYCL_LAYER_ONLY=1` runs only that case, `SYCL_LAYER_NOSAMPLE=1` skips its CPU check, `SYCL_LAYER_VARIANT=k` forces table variant k; `SYCL_LAYER_VARIANTS=1` (with `SYCL_CHECK_TIME=1`) times every variant of each matrix - `SYCL_CHECK_TIME` alone no longer runs that sweep. `tools/sycl/y5b_layer.sh` drives them. |
-| `ENGINE_PREFETCH_BLOCKING=1` | Every prefetch waits for its own reads, as before the reads were queued in the background. | You compare against the old behaviour; the tests use it. |
+| `--cpu` | Runs everything on the CPU. | There is no usable Level Zero GPU, or you need the CPU result to compare. |
+| `SLUICE_GPU_PROFILE=1` | Prints GPU time per kind of step at exit. | You tune or diagnose speed. Every step waits for the GPU, so totals run slower. |
+| `SLUICE_GPU_TIMING=1` | Prints the GPU busy and idle time of each big batch (the CPU-side split, with `prefetch waits`; `2` also prints a per-layer table: wait for the GPU, handoff including the wait for unfinished reads, enqueue, prefetch call, prefetch wait, cycle, in ms). | You check whether the GPU waits for the CPU. |
+| `SLUICE_PREFETCH_AHEAD=N` | layers whose experts are read ahead of the layer being handed off (upper bound, default 3; the depth actually used per cache is min(this, floor(slots / experts per layer) - 2), at least 1, so `--cache-mib 600` reads one layer ahead whatever the setting; 0 uses the Y4 pattern; 4 reads more than an 8 GiB cache keeps and is slower). | You tune prefetch on a machine with a different NVMe or cache size. |
+| `SLUICE_FULL_SMALL_CACHE=0` | turns off the cache split that gives the 1- and 2-layer slot-size groups slots for all their layers when they fit in 1/8 of `--cache-mib` (budgets from about 8 GiB up to where the byte share already holds both layers differ, which includes `--mem-target-gib 10`: at 8192 MiB 5301 + 286 + 256 slots become 5035 + 512 + 256, at 10240 MiB 6626 + 358 + 256 become 6444 + 512 + 256; 600-4096 and 16384 MiB are unchanged). | You compare against the older split, or need the few hundred MiB back for the big cache. |
+| `SLUICE_SYCL_PLANAR=0/1` | 0 keeps the routed IQ3_S gate/up expert slots in the GGUF layout; default 1 stores them planar (repacked after each NVMe read: on the reader threads for batch reads and prefetches, on the pool inside the decode's wait for single-token misses; same bytes and slot size, same outputs bit for bit, generation about 1.4 tok/s faster). `--dump-attn` turns it off by itself (note on stderr). | You compare against the old layout. |
+| `SLUICE_SYCL_QUOTA=0/1` | forces the per-layer quota off or on (default: on when the quota share per layer is at least an eighth of a layer). | You tune the cache for a size that was not measured. |
+| `SLUICE_SYCL_CLASSIC_BELOW=W` | a cache that holds fewer than W layers' worth of slots (slots / experts per layer) reads one layer ahead with the Y4 call (`ec_prefetch`) instead of the read-ahead queue; default 0 (never). | Tuning only; at `--cache-mib 600` it measured the same as the default. |
+| `SK_EXP_NOMV=1` | single-token and 2-3 token routed experts run the `joint_matrix` kernels (the Y5c path) instead of the few-member kernel (`mv_experts`, Y5d). Both give the same bits; the old path is 4-6 ms/token slower. | Timing the old path, or ruling the new kernel out when a result looks wrong. |
+| `SYCL_LAYER_*` (test harness `test_sycl_kernels`, not sluice) | `SYCL_LAYER_DUMP`/`_N`/`_IL` choose the expert-id dump, its token count and the layer of the layer case; `SYCL_LAYER_ONLY=1` runs only that case, `SYCL_LAYER_NOSAMPLE=1` skips its CPU check, `SYCL_LAYER_VARIANT=k` forces table variant k; `SYCL_LAYER_VARIANTS=1` (with `SYCL_CHECK_TIME=1`) times every variant of each matrix - `SYCL_CHECK_TIME` alone no longer runs that sweep. `tools/sycl/y5b_layer.sh` drives them. |
+| `SLUICE_PREFETCH_BLOCKING=1` | Every prefetch waits for its own reads, as before the reads were queued in the background. | You compare against the old behaviour; the tests use it. |
 
-Set a switch in front of the command, for example `ENGINE_GPU_TIMING=1 build/engine ...`. The code reads the two timing switches as numbers: any non-zero value turns them on.
+Set a switch in front of the command, for example `SLUICE_GPU_TIMING=1 build/sluice ...`. The code reads the two timing switches as numbers: any non-zero value turns them on.
 
 ## 8. Run the tests
 
@@ -181,34 +169,33 @@ Set a switch in front of the command, for example `ENGINE_GPU_TIMING=1 build/eng
    ctest --test-dir build -R '^(expert_cache|sampler|governor|kernels)$' --output-on-failure
    ```
 
-2. To run every test registered without a model, run `ctest --test-dir build`. It also runs `igpu_attn`, which uses the GPU and is skipped (exit code 77) when there is none.
+2. To run every test registered without a model, run `ctest --test-dir build`. It also runs `names` (no old names left in tracked files) and, in a SYCL build, `cmake_config` (a plain configure selects SYCL; a missing oneAPI stops cmake with the `-DSLUICE_SYCL=OFF` message; it configures the repository three times under `build/check_cmake`, no build).
 3. To enable the model tests, configure with the model path.
 
    ```sh
-   cmake -S . -B build -G Ninja -DENGINE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+   cmake -S . -B build -DSLUICE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
    ```
 
-4. Build the reference (llama.cpp at a pinned commit, under `reference/`). It needs `git`, network access to github.com, a C++ compiler and Ninja, and builds llama.cpp and two helper programs. The script is `tools/build_reference.sh`.
+4. The reference (llama.cpp at a pinned commit, under `reference/`) is needed by `reference` and `reference_gpu`. You need not build it by hand: when `ref_dump`/`ref_mtp` are missing from the build directory, `tests/verify_reference.sh` runs `tools/build_reference.sh <build dir>` itself (builds llama.cpp in `reference/llama.cpp/build`, then the two helper programs into the build directory; a lock keeps parallel ctest runs from building twice; the default build is only the llama/ggml libraries and needs no network, `REF_SERVER=1 tools/build_reference.sh` also builds `llama-server` for `tools/bench_mtp_reference.py` and that downloads UI assets from huggingface.co; `reference` and `reference_gpu` write to `<build>/verify-cpu` and `<build>/verify-gpu`, so `ctest -j` is safe for them). If `reference/llama.cpp` does not exist the tests FAIL (they do not skip) and print the command to get it: `cd <repo> && tools/build_reference.sh build` (needs `git`, network access to github.com, a C++ compiler and Ninja). In a fresh build directory, `cmake -S . -B x -DSLUICE_TEST_MODEL=<gguf> && cmake --build x && ctest --test-dir x` therefore works with the checkout present.
 
-   ```sh
-   tools/build_reference.sh
-   ```
-
-5. Build the engine and the tests again.
+5. Build sluice and the tests again.
 
    ```sh
    cmake --build build
    ```
 
-   Optional SYCL build (`ENGINE_SYCL=ON`, `ENGINE_VULKAN=OFF`; never both). Natively on the host: `tools/sycl/host_build.sh [ctest args]` configures `build-sycl/` (gcc for C, the oneAPI `icpx` for `src/sycl/*.cpp`), builds, builds `ref_dump`/`ref_mtp` there if a model is present and missing, and runs ctest. Every run of a `build-sycl` binary needs `LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib` (libumf is found only through it). C is built with gcc, not icx (icx uses fast-math), and the icpx link needs `-no-intel-lib=libimf` (set in CMake), otherwise the binary carries Intel's `expf`/`exp`/`logf`/`powf` and the CPU results change. `tools/sycl/engine_build.sh` reproduces the build in the oneAPI container (`build-sycl-container/`): it runs with `--security-opt seccomp=unconfined` because podman's default profile blocks `io_uring_setup`, which `io_probe` needs, builds `ref_dump`/`ref_mtp` with the container's gcc in `reference/llama.cpp/build-container` (the host `ref_dump` needs a newer glibc), and sets `ENGINE_SYCL_UNMAP_DELAY_MS=2000`: the container's driver 1.14.37020 crashes at exit if imported memory is munmapped within about a second of its free, the host driver does not (unset or 0 = immediate munmap). The SYCL kernel test `sycl_kernels` has a real-layer case that reads `tests/data/experts-l18-1314.i32` (the routed-expert ids of layer 18 for a 1,314-token prompt, 1,314 x 8 int32); regenerate it with `build/engine -m <model> --tokens build/bench/long.ids --warm-tokens 1314 -n 1 --temp 0 -c 131072 -b 2048 --cache-mib 8192 --dump-experts dump.i32` and `python3 tools/sycl/cut_layer.py dump.i32 1314 18 tests/data/experts-l18-1314.i32` (the test fails if the file is missing). The attention check (`check_y3b`, part of `sycl_kernels`; `SYCL_CHECK_Y3B_ONLY=1` runs only it, `SYCL_CHECK_ATTN_DEFAULT_ONLY=1` only the default kernel selection, `SYCL_CHECK_CTXMAX=n` limits the context, `SYCL_CHECK_ONE=pos0,n,nsplit,all_variants` one case, `SYCL_CHECK_ATTN_BENCH=ctx,n[,variant|-1 all|-2 default[,nsplit]]` times a shape without a reference) builds a 131,072-cell random F16 KV (about 270 MiB shared memory) and takes about 35 s; time attention by clock state with `python3 -I tools/sycl/y3b_clock_timing.py run OUT TAG sycl:CTX,N ...` and `analyze OUT TAG`. The GPU throttles under sustained load (PL1): kernel timings must be taken per clock state (`tools/sycl/y2_clock_timing.py`). The Y3a kernels (rmsnorm, elementwise, conv, DeltaNet, rope, routing, combine) are checked in the same test (`SYCL_CHECK_Y3A_ONLY=1` runs only them, `SYCL_CHECK_CASE=rmsnorm|ew|conv|gdn|rope|route|combine` one kernel, `SYCL_CHECK_TIME=1` times every layout); `tools/sycl/y3a_clock_timing.py` times them and the Vulkan profile per clock state, `tools/sycl/y3a_summary.py` turns that into per-prompt estimates, `tools/sycl/y3a_mutate.py` runs the mutation checks. Device code is built ahead of time for this GPU (Lunar Lake / Xe2): the CMake cache variable `ENGINE_SYCL_TARGET` (default `intel_gpu_lnl_m`; `-DENGINE_SYCL_TARGET=` empty gives the JIT build, which compiles every kernel on the first run of a new binary) goes to every SYCL unit and the link; an AOT binary runs only on that GPU. A from-scratch build of the engine and the SYCL tests takes about 66 s (22 s JIT). Running it: `tools/sycl/engine.sh <engine options>` (sets that `LD_LIBRARY_PATH`, runs `build-sycl/engine`; `ENGINE_BIN` overrides the binary). In the SYCL build the default GPU path and `--gpu` run the SYCL forward pass (`src/sycl/gpu_sycl.cpp`), `--cpu` the CPU; there is no separate flag. The CPU waits for part A up to the routing, then does the handoff and enqueues the shared expert, the routed experts and the next layer's part A; `ENGINE_SYCL_HANDOFF=drain` enqueues the shared expert with part A instead (the wait then covers it; the handoff test `sycl_gpu` T5 compares the two), and `ENGINE_SYCL_NO_PREFETCH=1` turns the prefetch off, to time what it does for the CPU side. `ENGINE_GPU_TIMING=1` prints, for each batch of 1,024 tokens or more, the decode time split into CPU enqueue, waiting for the GPU, handoffs and prefetch calls; `ENGINE_GPU_PROFILE=1` makes every step wait for the GPU and prints the wall time per kind of step at exit (the steps run one at a time, so the total is above the unprofiled GPU time). `tools/bench.py` runs the SYCL engine with `ENGINE=build-sycl/engine` (and `ENGINE_BASE=build/engine` to alternate with the Vulkan build; `BENCH_OUT=dir` moves its raw output), both under the `LD_LIBRARY_PATH` above; `python3 -I tools/sycl/y4_clock.py run OUT <bench command>` samples the GPU clock (`act_freq`, `throttle/reasons`, `ADP1/online`) around it and `analyze OUT OUT/prefill.jsonl prompt_tps ...` reports each run by clock state, as the GPU throttles under sustained load. The ctest `sycl_gpu` (`tests/test_sycl_gpu.cpp`) checks the SYCL forward pass against the CPU path, the rollback fallback and the deferred piece frees inside a GPU decode; `tools/sycl/y4_compare_logits.py A.logits B.logits` compares two `--dump-logits` files. `tools/sycl/y4_rss_after_load.py ENGINE ARGS...` prints the process memory right after the load. With a fixed cache (`--cache-mib N`, or the default, no `--mem-target-gib`) a SYCL build makes every expert cache piece (64 MiB each) at load by 4 helper threads in parallel, so no import stalls the GPU during a prompt (a cold 1,314-token prompt was 1.0-2.4 s slower with the imports inside it): the load takes about 1.7 s longer (2.2-2.5 s against 0.65 s), and **the process holds the whole cache from the start: about 13.9 GiB resident at `--cache-mib 8192 -c 131072`** (5.4 GiB without the cache pieces: weights 2.0, KV 2.5 imported whole, activations 0.65). With `--mem-target-gib` the cache grows lazily as the prompt needs pieces (parallel, 4 helper threads) and the process holds about 5.4 GiB after load. `tools/sycl/y4_rss_after_load.py ENGINE ARGS...` prints the process memory right after the load. Prompts of 2-63 tokens give each token exactly the result of decoding it alone (the small-batch kernels keep `sk_mv`'s summation order). Piece frees can be traced with `ENGINE_PIECE_LOG=1`. `ENGINE_GOV_LOG=1` prints one governor line per tick (process memory, budget, pressure steps, memory returning, MemAvailable, PSI). With the SYCL cache the pieces are in RSS like the host cache, so `--mem-target-gib` bounds the process as on the host build; importing the KV commits the whole `-c` context at start (about 2.5 GiB at 128K), which the target must leave room for. The expert cache pieces are locked anonymous memory imported into Level Zero (counted in RSS, not swappable); memory freed by a shrink leaves the process at the end of the decode and is back in MemAvailable at once. (Round 7's `sycl::malloc_shared` pieces returned about 11 s late and were swapped under pressure; the governor's `returning` mechanism for late returns stays but is unused now.)
+   The SYCL build is the default (section 3). C is built with gcc, not icx (icx uses fast-math), and the icpx link needs `-no-intel-lib=libimf` (set in CMake), otherwise the binary carries Intel's `expf`/`exp`/`logf`/`powf` and the CPU results change. `tools/sycl/container_build.sh` reproduces the build in the oneAPI container (`build-container/`): it runs with `--security-opt seccomp=unconfined` because podman's default profile blocks `io_uring_setup`, which `io_probe` needs, builds `ref_dump`/`ref_mtp` with the container's gcc in `reference/llama.cpp/build-container` (the host `ref_dump` needs a newer glibc), and sets `SLUICE_SYCL_UNMAP_DELAY_MS=2000`: the container's driver 1.14.37020 crashes at exit if imported memory is munmapped within about a second of its free, the host driver does not (unset or 0 = immediate munmap). The SYCL kernel test `sycl_kernels` has a real-layer case that reads `tests/data/experts-l18-1314.i32` (the routed-expert ids of layer 18 for a 1,314-token prompt, 1,314 x 8 int32); regenerate it with `build/sluice -m <model> --tokens build/bench/long.ids --warm-tokens 1314 -n 1 --temp 0 -c 131072 -b 2048 --cache-mib 8192 --dump-experts dump.i32` and `python3 tools/sycl/cut_layer.py dump.i32 1314 18 tests/data/experts-l18-1314.i32` (the test fails if the file is missing). The attention check (`check_y3b`, part of `sycl_kernels`; `SYCL_CHECK_Y3B_ONLY=1` runs only it, `SYCL_CHECK_ATTN_DEFAULT_ONLY=1` only the default kernel selection, `SYCL_CHECK_CTXMAX=n` limits the context, `SYCL_CHECK_ONE=pos0,n,nsplit,all_variants` one case, `SYCL_CHECK_ATTN_BENCH=ctx,n[,variant|-1 all|-2 default[,nsplit]]` times a shape without a reference) builds a 131,072-cell random F16 KV (about 270 MiB shared memory) and takes about 35 s; time attention by clock state with `python3 -I tools/sycl/y3b_clock_timing.py run OUT TAG sycl:CTX,N ...` and `analyze OUT TAG`. The GPU throttles under sustained load (PL1): kernel timings must be taken per clock state (`tools/sycl/y2_clock_timing.py`). The Y3a kernels (rmsnorm, elementwise, conv, DeltaNet, rope, routing, combine) are checked in the same test (`SYCL_CHECK_Y3A_ONLY=1` runs only them, `SYCL_CHECK_CASE=rmsnorm|ew|conv|gdn|rope|route|combine` one kernel, `SYCL_CHECK_TIME=1` times every layout); `tools/sycl/y3a_clock_timing.py` times them per clock state, `tools/sycl/y3a_mutate.py` runs the mutation checks. Device code is built ahead of time for this GPU (Lunar Lake / Xe2): the CMake cache variable `SLUICE_SYCL_TARGET` (default `intel_gpu_lnl_m`; `-DSLUICE_SYCL_TARGET=` empty gives the JIT build, which compiles every kernel on the first run of a new binary) goes to every SYCL unit and the link; an AOT binary runs only on that GPU. A from-scratch build of sluice and the SYCL tests takes about 80 s (22 s JIT). Run it as `build/sluice <options>`. The default GPU path and `--gpu` run the SYCL forward pass (`src/sycl/gpu_sycl.cpp`), `--cpu` the CPU; there is no separate flag. The CPU waits for part A up to the routing, then does the handoff and enqueues the shared expert, the routed experts and the next layer's part A; `SLUICE_SYCL_HANDOFF=drain` enqueues the shared expert with part A instead (the wait then covers it; the handoff test `sycl_gpu` T5 compares the two), and `SLUICE_SYCL_NO_PREFETCH=1` turns the prefetch off, to time what it does for the CPU side. `SLUICE_GPU_TIMING=1` prints, for each batch of 1,024 tokens or more, the decode time split into CPU enqueue, waiting for the GPU, handoffs and prefetch calls; `SLUICE_GPU_PROFILE=1` makes every step wait for the GPU and prints the wall time per kind of step at exit (the steps run one at a time, so the total is above the unprofiled GPU time). `tools/bench.py` runs `build/sluice` (`SLUICE=path` picks another binary, `SLUICE_BASE=path` alternates with an older one; `BENCH_OUT=dir` moves its raw output); `python3 -I tools/sycl/y4_clock.py run OUT <bench command>` samples the GPU clock (`act_freq`, `throttle/reasons`, `ADP1/online`) around it and `analyze OUT OUT/prefill.jsonl prompt_tps ...` reports each run by clock state, as the GPU throttles under sustained load. The ctest `sycl_gpu` (`tests/test_sycl_gpu.cpp`) checks the SYCL forward pass against the CPU path, the rollback fallback and the deferred piece frees inside a GPU decode; `tools/sycl/y4_compare_logits.py A.logits B.logits` compares two `--dump-logits` files. `tools/sycl/y4_rss_after_load.py SLUICE ARGS...` prints the process memory right after the load. With a fixed cache (`--cache-mib N`, or the default, no `--mem-target-gib`) a SYCL build makes every expert cache piece (64 MiB each) at load by 4 helper threads in parallel, so no import stalls the GPU during a prompt (a cold 1,314-token prompt was 1.0-2.4 s slower with the imports inside it): the load takes about 1.7 s longer (2.2-2.5 s against 0.65 s), and **the process holds the whole cache from the start: about 13.9 GiB resident at `--cache-mib 8192 -c 131072`** (5.4 GiB without the cache pieces: weights 2.0, KV 2.5 imported whole, activations 0.65). With `--mem-target-gib` the cache grows lazily as the prompt needs pieces (parallel, 4 helper threads) and the process holds about 5.4 GiB after load. `tools/sycl/y4_rss_after_load.py SLUICE ARGS...` prints the process memory right after the load. Prompts of 2-63 tokens give each token exactly the result of decoding it alone (the small-batch kernels keep `sk_mv`'s summation order). Piece frees can be traced with `SLUICE_PIECE_LOG=1`. `SLUICE_GOV_LOG=1` prints one governor line per tick (process memory, budget, pressure steps, memory returning, MemAvailable, PSI). With the SYCL cache the pieces are in RSS like the host cache, so `--mem-target-gib` bounds the process as on the host build; importing the KV commits the whole `-c` context at start (about 2.5 GiB at 128K), which the target must leave room for. The expert cache pieces are locked anonymous memory imported into Level Zero (counted in RSS, not swappable); memory freed by a shrink leaves the process at the end of the decode and is back in MemAvailable at once. (Round 7's `sycl::malloc_shared` pieces returned about 11 s late and were swapped under pressure; the governor's `returning` mechanism for late returns stays but is unused now.)
 
-6. Run the full set. It reads the model many times and takes a long time: about 3.5 minutes for the 12 tests at the start of Phase 10 (206.89 s, `docs/roadmap/phase10-evidence/scout/ctest.log`); the suite has 14 tests now and takes longer. Run it when the machine is on AC power and idle.
+6. Run the full set. It reads the model many times and takes a long time: about 15 minutes for the SYCL build on the test machine (`sycl_gpu` and `sycl_kernels` take most of it). Run it when the machine is on AC power and idle.
 
    ```sh
    ctest --test-dir build --output-on-failure
    ```
 
-   The model tests are `io_probe`, `reference` (CPU), `reference_gpu`, `rollback`, `prompt_cache`, `gpu_kernels`, `gpu_kernels_mt` (the same with `ENGINE_GPU_NO_COOPMAT=1`), `igpu_gpu` and `cli`. All 14 tests passed at the last step in results.md (Phase 10 Step 6a).
+   The model tests are `io_probe`, `reference` (CPU), `reference_gpu`, `rollback`, `prompt_cache`, `cli`, `draft62`, `draft_limit`, `sycl_kernels` and `sycl_gpu`. The suite has 18 tests in a SYCL build: `names`, `cmake_config`, `gpu_present`, `expert_cache`, `sampler`, `governor`, `kernels`, `io_probe`, `reference`, `reference_gpu`, `rollback`, `prompt_cache`, `cli`, `draft_limit` (`model_load` itself refuses `draft_max` above 62), `draft62` (`--draft-max` 63 is refused, `--draft-max` 62 reaches a 63-row verify and equals the no-draft output), `sycl_mem`, `sycl_kernels` and `sycl_gpu` (the last three need the SYCL build; `sycl_kernels` and `sycl_gpu` need the model). A CPU-only build (`-DSLUICE_SYCL=OFF`) has 13: the same without `cmake_config`, `gpu_present` (not registered), `sycl_mem`, `sycl_kernels` and `sycl_gpu`; its `reference_gpu` skips (exit 77). `gpu_present` runs the `sycl_mem` test with `LD_LIBRARY_PATH` unset and FAILS (it does not skip) when the build finds no Level Zero GPU, so a binary that cannot load the oneAPI libraries cannot turn all GPU tests into silent skips. On a machine that has no GPU, set `SLUICE_TEST_ALLOW_NO_GPU=1`: `gpu_present` then reports a skip (exit 77) and the GPU tests skip with their reason printed (`no Level Zero GPU (<reason>): skipped`). All passed on the test machine at the Y6 step (SYCL 18/18 in about 15 minutes; CPU-only 12 passed and `reference_gpu` skipped, of 13, in about 6 minutes).
+   `ctest -j` is safe: the tests that load the model or hold GiBs share the ctest resource lock `model` and run one at a time, the light tests (`names`, `cmake_config`, `gpu_present`, `expert_cache`, `sampler`, `governor`, `kernels`, `io_probe`) run in parallel with them. Peak RSS of each model test (process tree, measured serially at Y6 round 5, `docs/roadmap/sycl-evidence/Y6/round-5/logs/peak-rss.tsv`): `reference` 17.4 GiB, `reference_gpu` 17.4, `sycl_gpu` 11.0, `draft62` 11.6 (measured in round 8), `cli` 8.2, `prompt_cache` 6.6, `sycl_mem` 4.3, `rollback` 4.0, `sycl_kernels` 3.0 (light: `gpu_present` 1.2, `io_probe` 0.6). Without the lock four of them together exceed 32 GiB and the kernel kills the run. These peaks count reclaimable model pages (the page cache of the mapped model file); a full `ctest -j4` uses about 12-13.5 GiB, because `sycl_gpu` holds locked memory that cannot be reclaimed (MemAvailable fell to 9.0-11.4 GiB from about 22 GiB in the measured runs, and to 10.5 GiB in a run under an 18 GiB cap, which passed): start with at least 14 GiB available.
+
+   When you run sluice tests or mutations from inside another application (an editor, OpenCode), run each in its own capped scope, so an out-of-memory kill stays inside it and does not take the application down: `systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 1800 <command>` (one model test at a time, `ctest -j1` or `-j2`). A mutated build that removes a memory limit can otherwise lock tens of GiB (round 8: `--draft-max 1000` without its cap locked 30 GB and the kernel killed the application's scope).
 7. To run only the reference comparison by hand:
 
    ```sh
@@ -216,9 +203,9 @@ Set a switch in front of the command, for example `ENGINE_GPU_TIMING=1 build/eng
    tests/verify_reference.sh models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf build --cpu
    ```
 
-   Without `--cpu`, it prints `no integrated GPU: skipped` and exits with 77 when `vulkaninfo --summary` shows no integrated GPU. In a SYCL build (the build directory's `CMakeCache.txt` has `ENGINE_SYCL:BOOL=ON`) it starts the engine once on the verify prompt: it prints `no SYCL GPU: skipped` and exits 77 only when the engine reports the "no SYCL GPU" note; it exits 1 when the engine dies or runs without reporting `(SYCL)`. ctest names the GPU run `reference_gpu` in both builds.
+   Without `--cpu`, in a SYCL build (the build directory's `CMakeCache.txt` has `SLUICE_SYCL:BOOL=ON`) it starts sluice once on the verify prompt: it prints `no SYCL GPU: skipped` and exits 77 only when sluice reports the "no SYCL GPU" note; it exits 1 when sluice dies or runs without reporting `(SYCL)`. In a CPU-only build (`SLUICE_SYCL=OFF`) it prints a skip note and exits 77. ctest names the GPU run `reference_gpu`.
 8. Do not tighten the thresholds in `tests/compare_logits.py`. The results cannot be bit-exact (see README.md).
-9. After a change to a GPU kernel, `gpu_kernels` must pass.
+9. After a change to a GPU kernel, `sycl_kernels` and `sycl_gpu` must pass.
 
 ## 9. Benchmark
 
@@ -231,44 +218,40 @@ Set a switch in front of the command, for example `ENGINE_GPU_TIMING=1 build/eng
    ```
 
    It measures the 1,314-token `long` prompt (`tests/data/bench/long.txt`) and the 8,192-token `build/igpu/real8k.ids`, warm and cold, with `--cache-mib 8192` and with `--mem-target-gib 16`, at `-c 131072 -b 2048`. The 8,192-token ids file is not in the repository (it was produced in Phase 9); add the filter `long` to run only the 1,314-token prompt: `python3 -I tools/bench.py prefill 4 long`.
-4. To compare against an earlier build, copy the old binary and set `ENGINE_BASE`.
+4. To compare against an earlier build, copy the old binary and set `SLUICE_BASE`.
 
    ```sh
-   ENGINE_BASE=/path/to/old/engine python3 -I tools/bench.py prefill 4
+   SLUICE_BASE=/path/to/old/sluice python3 -I tools/bench.py prefill 4
    ```
 
    Each setting then runs next to a `(base)` copy, and the order inside each pair alternates from round to round, which removes the bias of the first run.
 5. Read the median and range that the script prints. Raw records are in `build/bench/prefill.jsonl`. Treat differences smaller than the range as noise.
 6. Other experiments are in `tools/bench.py`: `gpu` (generation at 8K, 32K and 131K cells, GPU against CPU), `reuse`, `mtp` and others; run `python3 -I tools/bench.py <name> 3`.
-7. For a long run to check speed and temperature over time, use `tools/bench_sustained.py <hours> <log>`. To test the governor under memory pressure, run `tools/memhog.py` beside the engine.
+7. For a long run to check speed and temperature over time, use `tools/bench_sustained.py <hours> <log>`. To test the governor under memory pressure, run `tools/memhog.py` beside sluice.
 
 ## 10. Troubleshoot
 
 | Message | Cause | Action |
 |---|---|---|
-| usage text, exit 2 | Unknown option, missing value, no `-m`, or no prompt (`-p`, `-f` or `--tokens`). | Check the option against the usage text (`build/engine`). |
+| usage text, exit 2 | Unknown option, missing value, no `-m`, or no prompt (`-p`, `-f` or `--tokens`). | Check the option against the usage text (`build/sluice`). |
 | `error: open <path>: No such file or directory` | The model, prompt or output path does not exist. | Check the path (section 2). |
 | `error: <path> is not a GGUF file` | The file is not GGUF (for example a partial download). | Replace the model file. |
 | `error: unsupported GGUF version N` | The file is not GGUF version 3. | Use a GGUF v3 file. |
 | `error: only the qwen35moe architecture is supported` | The model is another architecture. | Use the Qwen3.6-35B-A3B file. |
 | `error: tensor <name> extends past end of file` | The file is truncated. | Download it again. |
 | `error: expert cache of N MiB is too small: one layer needs M MiB` | `--cache-mib` is under one layer's experts. | Raise `--cache-mib` to the M value or more, or use `--mem-target-gib`. |
-| `error: no integrated GPU found: run with --cpu` | Vulkan found no integrated GPU. | Check section 1 steps 4 and 5, or use `--cpu`. |
-| `error: --gpu: <device> supports Vulkan X.Y, 1.3 is needed` | The driver is too old. | Update the driver or use `--cpu`. |
-| `error: --gpu: compute subgroups of 16 lanes are not available` | The GPU cannot run 16-wide subgroups. | Use `--cpu`. |
-| `error: --gpu: no compute queue` | The device has no compute queue. | Use `--cpu`. |
-| `error: --gpu: VK_EXT_external_memory_host is missing` | The driver lacks the extension. | Update the driver or use `--cpu`. |
-| `error: shader <name> is not built in` | A `.spv` file is missing from the build. | Run `cmake -S . -B build` and build again (section 3 step 4). |
+| `note: no SYCL GPU (<reason>), decoding on the CPU` | Level Zero found no GPU with shared and host USM, or the device code does not match the GPU (the AOT target is Lunar Lake). | Check section 1 steps 4-5, or reconfigure with another `-DSLUICE_SYCL_TARGET=` (empty = JIT). |
 | `error: --gpu: no GPU kernel for the weight type of ...` | The model file uses a weight type the GPU path does not support. | Use the tested model file, or `--cpu`. |
 | `error: prompt of N tokens exceeds context M` | The prompt is longer than `-c`. | Raise `-c` or shorten the prompt. |
 | `error: empty prompt` | The prompt has no tokens. | Give a prompt. |
 | `context full at N tokens: generation stopped` | Generation reached `-c`. This is a message, not an error (exit code 0). | Raise `-c` for longer output. |
 | `error: context full: A + B > C` | A decode step does not fit in the context. | Raise `-c`. |
-| `error: prompt cache <file> refused: <reason>. Delete it to start over` | The cache file does not match the model or engine, or is damaged. | Delete the file (section 6). |
-| `error: prompt cache file changed while in use` | Another process wrote the file during the run. | Run one engine per cache file. |
+| `error: prompt cache <file> refused: <reason>. Delete it to start over` | The cache file does not match the model or this sluice, or is damaged. | Delete the file (section 6). |
+| `error: prompt cache file changed while in use` | Another process wrote the file during the run. | Run one sluice per cache file. |
 | `error: --prompt-cache cannot be used with --warm-tokens or --bench-fill-context` | Incompatible options. | Drop one. |
 | `error: --preload-mib needs --expert-counts or --prompt-cache` | `--preload-mib` has no counts file. | Add one of them. |
 | `error: --bench-fill-context makes results meaningless, so it cannot be used with --dump-*` | Incompatible options. | Drop one. |
+| `error: --draft-max N is above the limit of 62: ...` | Verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported. | Use `--draft-max` 62 or less (1 is the useful value on code). |
 | `error: --draft-max needs a model with one MTP block, found N` | The model has no single MTP block. | Use the tested model, or drop `--draft-max`. |
 | `warning: mlock2 failed (<reason>), memory can be swapped` | The locked-memory limit is too low. | Raise the limit with `ulimit -l`, or accept swapping. |
 | `error: mlock2 expert slot: <reason>` | The cache could not lock a slot. | Raise the locked-memory limit. |
@@ -291,7 +274,7 @@ Measured by the full sweep of 2026-11-17 (docs/results.md 'Power and cache sweep
 - Do not use 15/20 W or below while the computer is in use: generation -23 to -56%, and a compile or a memory-heavy task on the desktop takes 2-3 times longer than with 25/30 (CPU and GPU share the package budget).
 - Generation draws 28.5 W at the median at 35/37 (maximum 29.6 W), so a cap of 25/30 costs generation next to nothing; it acts in prefill. The cache size matters more than the cap: 4096 MiB halves generation. `--mem-target-gib 16` is not a middle ground (prefill -20 to -40%, similar memory).
 
-### Set and check the cap (you run these; the engine never does)
+### Set and check the cap (you run these; sluice never does)
 
 The package has two RAPL zones, `intel-rapl:0` and `intel-rapl-mmio:0`. Set both; the hardware applies the lower limit. thermald rewrites the MMIO PL1 (it read 20 W at 02:55 and 30 W at 03:23 on 2026-11-17, 28 minutes apart; the MSR zone stays at 35/37), so the lower zone wins. The effective PL1 is the lower of the two zones: 25 W holds only while thermald's MMIO PL1 is at least 25 W. It has read 20 W, and then the effective limit is 20 W, expected to be close to the quiet setting (20/25 W; not measured with thermald's values, and PL2 would differ from the quiet setting's 25 W). A 35 W setting is capped at the MMIO value (30 W when thermald sets 30).
 
@@ -319,7 +302,7 @@ done
 sudo systemctl restart thermald     # it may set the MMIO PL1 back to 30 W
 ```
 
-The cache size is the engine flag: `--cache-mib 8192` or `--cache-mib 10240`.
+The cache size is sluice flag: `--cache-mib 8192` or `--cache-mib 10240`.
 
 ### Run the sweep again
 
@@ -335,4 +318,4 @@ sudo tools/sycl/sweep_restore.sh                    # after a crash: restores th
 tools/sycl/sweep_selftest.sh                        # no root: safety self-test on fake powercap trees
 ```
 
-Safety: during the run it writes only `constraint_0/1_power_limit_uw` (PL1/PL2) of the two zones, each write read back at once (a refusal or a mismatch aborts and restores); the restore also writes back every value it saved, that is the PL4, the time windows and `enabled` as well, with the values it found. Before the first write it saves the values found (zones resolved to their `/sys/devices` directory and name) in a root-owned 0700 directory under `/var/lib/sluice-sweep`, validates the file with the restore script's own check, and runs root-owned copies of its two scripts. It restores on normal end, error, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT (signals are ignored during the restore), refuses a restore file that is not root-owned, is a symlink or group/world-writable, or has any path outside the whitelist. The engine and all measurements run as your user; root only reads `energy_uj` and writes those files and its own state directories. If something else (thermald) rewrites the limits twice in one limit block, the sweep stops and restores. thermald was stopped by you for the 2026-11-17 run and restarted after it; stop it the same way before a new run if you want the same conditions.
+Safety: during the run it writes only `constraint_0/1_power_limit_uw` (PL1/PL2) of the two zones, each write read back at once (a refusal or a mismatch aborts and restores); the restore also writes back every value it saved, that is the PL4, the time windows and `enabled` as well, with the values it found. Before the first write it saves the values found (zones resolved to their `/sys/devices` directory and name) in a root-owned 0700 directory under `/var/lib/sluice-sweep`, validates the file with the restore script's own check, and runs root-owned copies of its two scripts. It restores on normal end, error, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT (signals are ignored during the restore), refuses a restore file that is not root-owned, is a symlink or group/world-writable, or has any path outside the whitelist. Sluice and all measurements run as your user; root only reads `energy_uj` and writes those files and its own state directories. If something else (thermald) rewrites the limits twice in one limit block, the sweep stops and restores. thermald was stopped by you for the 2026-11-17 run and restarted after it; stop it the same way before a new run if you want the same conditions.

@@ -65,20 +65,20 @@ void *map_locked(size_t n) {
     return p;
 }
 
-#ifdef ENGINE_SYCL
+#ifdef SLUICE_SYCL
 #include "sycl/sycl_mem.h"
 #endif
 
 void *map_shared(size_t n) {
     void *p = map_locked(n);
-#ifdef ENGINE_SYCL
+#ifdef SLUICE_SYCL
     if (sy_available() && !sy_import_region(p, n)) die("SYCL import of %zu bytes failed: %s", n, sy_error());
 #endif
     return p;
 }
 
 void unmap_shared(void *p, size_t n) {
-#ifdef ENGINE_SYCL
+#ifdef SLUICE_SYCL
     if (sy_unmap_region(p, n)) return;
 #endif
     munmap(p, n);

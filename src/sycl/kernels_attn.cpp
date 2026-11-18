@@ -1,18 +1,18 @@
-// SYCL kernels Y3b: attention (the scan of attn_full in src/model.c, the Vulkan attn_score/softmax/reduce/mix shaders) as one flash-style kernel.
+// SYCL kernels Y3b: attention (the scan of attn_full in src/model.c, the earlier multi-shader GPU version) as one flash-style kernel.
 //
 // A work-group owns a tile of TQ consecutive tokens x the 8 query heads of one KV head (NQ = 8 * TQ query columns) and, in split-K mode, a range of
 // cells. It streams the F16 KV in blocks of BK cells, once per tile:
 //   pre-pass  attn_packq: q = hi + lo (two halves, 22 bits) packed as the B operand (Q^T) in global scratch, so local memory holds no Q.
 //   phase 1   S^T[cell][query] = K[cell][:] . q[query][:]  joint_matrix half 16x16x16, fp32 accumulate: A = 16 cells x 16 dims straight from the KV, B = Q^T
 //             hi, then lo. One (16 cells x 16 queries) tile per sub-group and unit; K is exact F16, so the product is exact up to the fp32 accumulation.
-//   phase 2   online softmax per query column (running max m, sum l): p = exp(s * scale - m) with the bit-identical copy of the exp_acc port (the engine's
+//   phase 2   online softmax per query column (running max m, sum l): p = exp(s * scale - m) with the bit-identical copy of the exp_acc port (sluice's
 //             GPU expf stand-in; the CPU uses libm expf), masked per query to cells <= pos0 + t. 2048 p is stored as two halves (hi + lo).
 //   phase 3   O[query][dim] = alpha * O + P V  joint_matrix half, A = P (hi and lo) from local memory, B = V straight from the KV (row-major 16 cells x 16 dims of
 //             a 32-dim slice, VNNI by the load); the accumulator is rescaled by alpha = exp(m_old - m_new) through a local-memory tile when the max moves
 //             (get_wi_data writes to a matrix that later feeds joint_matrix_mad were wrong in the compiler used, so the rescale is a store / scale / load).
 // The output is O / (2048 * l). With nsplit > 1 each work-group handles a BK-aligned chunk of cells and writes (m, l, O) partials; attn_reduce combines them
 // (decode and small batches, where there are too few tiles to fill the GPU). The softmax denominator l is summed with Kahan compensation (the plain fp32 sum
-// over thousands of blocks gave 1e-4 against the exact result at 130K cells; with it one serial scan is as accurate as Vulkan's math). Rows past the last valid cell are staged
+// over thousands of blocks gave 1e-4 against the exact result at 130K cells; with it one serial scan is as accurate as the earlier shaders' math). Rows past the last valid cell are staged
 // with zero fill (K rows in local memory, V tiles likewise), so the kernel never reads a cell >= pos0 + n. 256 GRFs per thread (no spills for the defaults).
 // Device math: see kernels_misc.cpp (division/sqrt IEEE-exact with the flags of CMakeLists.txt; never native::exp).
 #include "sycl_kernels.h"
@@ -416,7 +416,7 @@ const char *sk_attn_variant_name(int v) {
 }
 int sk_attn_default(int n) { return n <= 4 ? 3 : 2; }
 void sk_attn_variant(int v, const sk_attn_args *p, int nsplit) { run_variant(v, p, nsplit); }
-// Below 64 tokens (Vulkan's MT_MIN, SK_MM_MIN_N) every token runs as a single-token call at its own position: the variant and the split-K
+// Below 64 tokens (SK_MM_MIN_N) every token runs as a single-token call at its own position: the variant and the split-K
 // choice depend on the batch size, and they change the summation order, so a batch would not give a token the result a single-token decode gives.
 void sk_attn(const sk_attn_args *p) {
     if (p->n > 1 && p->n < SK_MM_MIN_N) {

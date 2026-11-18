@@ -50,7 +50,7 @@ def main():
     work = os.path.join(REPO, "build", "y5f", "mut")
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
-    for d in ("src", "tests", "tools", "cmake"):
+    for d in ("src", "tests", "tools"):
         shutil.copytree(os.path.join(REPO, d), os.path.join(work, d))
     shutil.copy(os.path.join(REPO, "CMakeLists.txt"), work)
     edits, target = PATCHES[name]
@@ -70,7 +70,7 @@ def main():
     open(os.path.join(out, "test.sha256"), "w").write(hashlib.sha256(open(os.path.join(work, tfile), "rb").read()).hexdigest() + "  %s\n" % tfile)
     log = os.path.join(out, "build.log")
     open(log, "w").close()
-    cfg = "cmake -S . -B b -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=/opt/intel/oneapi/compiler/2025.3/bin/icpx -DENGINE_SYCL=ON -DENGINE_VULKAN=OFF -DENGINE_TEST_MODEL=" + MODEL
+    cfg = "cmake -S . -B b -DCMAKE_C_COMPILER=gcc -DSLUICE_SYCL=ON -DSLUICE_TEST_MODEL=" + MODEL
     if sh(cfg, work, log) or sh("cmake --build b -j8 --target %s" % target, work, log):
         sys.exit("%s: build failed, see %s" % (name, log))
     env = dict(ENV)

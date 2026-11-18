@@ -1,4 +1,4 @@
-// Stands in for src/gpu.c when the engine is built without Vulkan (ENGINE_VULKAN=OFF): the
+// The GPU backend of a CPU-only build (SLUICE_SYCL=OFF), in place of gpu_sycl.cpp: the
 // default GPU decode falls back to the CPU with one stderr line.
 #include "gpu.h"
 #include "util.h"
@@ -19,9 +19,4 @@ void gpu_decode_rows(struct model *m, const int *tokens, int n, int n_output) {
 const float *gpu_row_logits(const gpu *g, int row) {
     (void)g; (void)row;
     die("gpu_row_logits without a GPU backend");
-}
-
-int gpu_check_kernels(struct model *m) {
-    (void)m;
-    return 1;
 }

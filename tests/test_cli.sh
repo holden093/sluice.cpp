@@ -9,8 +9,8 @@ mkdir -p "$out"
 fail=0
 check() { if [ "$2" -eq 0 ]; then echo "$1: PASS"; else echo "$1: FAIL"; fail=1; fi; }
 
-"$build/engine" -m "$model" -f "$here/data/verify_prompt.txt" --dump-tokens "$out/p.ids"
-base=("$build/engine" -m "$model" --tokens "$out/p.ids" -n 4 --temp 0 --ignore-eos -c 4096 --cache-mib 4096)
+"$build/sluice" -m "$model" -f "$here/data/verify_prompt.txt" --dump-tokens "$out/p.ids"
+base=("$build/sluice" -m "$model" --tokens "$out/p.ids" -n 4 --temp 0 --ignore-eos -c 4096 --cache-mib 4096)
 
 # A warmed run resets its state, so its results must equal a cold run exactly.
 "${base[@]}" --dump-logits "$out/cold.logits" >"$out/cold.txt" 2>/dev/null
@@ -47,15 +47,15 @@ check "bench fill refuses a size past the context" $?
 
 # Context: a full context ends generation cleanly, and an oversized prompt is refused.
 n_ids=$(wc -l <"$out/p.ids")
-"$build/engine" -m "$model" --tokens "$out/p.ids" -n 50 --temp 0 --ignore-eos -c $((n_ids + 3)) --cache-mib 4096 --stats >"$out/ctx.txt" 2>"$out/ctx.err"
+"$build/sluice" -m "$model" --tokens "$out/p.ids" -n 50 --temp 0 --ignore-eos -c $((n_ids + 3)) --cache-mib 4096 --stats >"$out/ctx.txt" 2>"$out/ctx.err"
 [ $? -eq 0 ] && grep -q 'context full at' "$out/ctx.err" && grep -Eq '^generation +3 tokens' "$out/ctx.err"
 check "a full context ends generation cleanly" $?
-"$build/engine" -m "$model" --tokens "$out/p.ids" -n 1 --temp 0 -c $((n_ids - 1)) --cache-mib 4096 >/dev/null 2>"$out/ctx2.err"
+"$build/sluice" -m "$model" --tokens "$out/p.ids" -n 1 --temp 0 -c $((n_ids - 1)) --cache-mib 4096 >/dev/null 2>"$out/ctx2.err"
 [ $? -ne 0 ] && grep -q 'exceeds context' "$out/ctx2.err"
 check "an oversized prompt is refused" $?
 
 # The governor keeps the process near its target, and does not change results.
-"$build/engine" -m "$model" --tokens "$out/p.ids" -n 4 --temp 0 --ignore-eos -c 4096 --mem-target-gib 5 --stats >"$out/gov.txt" 2>"$out/gov.err"
+"$build/sluice" -m "$model" --tokens "$out/p.ids" -n 4 --temp 0 --ignore-eos -c 4096 --mem-target-gib 5 --stats >"$out/gov.txt" 2>"$out/gov.err"
 check "governor run" $?
 cmp "$out/cold.txt" "$out/gov.txt"
 check "governor keeps results" $?
@@ -65,9 +65,9 @@ check "governor holds rss near 5 GiB ($rss GiB)" $?
 
 # MTP: drafting does not change greedy output, also with a prompt cache in play.
 code="$here/data/bench/code.txt"
-"$build/engine" -m "$model" -f "$code" -n 40 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 >"$out/d0.txt" 2>/dev/null
+"$build/sluice" -m "$model" -f "$code" -n 40 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 >"$out/d0.txt" 2>/dev/null
 for n in 1 3; do
-    "$build/engine" -m "$model" -f "$code" -n 40 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max $n --stats >"$out/d$n.txt" 2>"$out/d$n.err"
+    "$build/sluice" -m "$model" -f "$code" -n 40 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max $n --stats >"$out/d$n.txt" 2>"$out/d$n.err"
     cmp "$out/d0.txt" "$out/d$n.txt"
     check "draft-max $n keeps greedy output" $?
     grep -Eq '^generation +40 tokens' "$out/d$n.err"
@@ -76,27 +76,27 @@ done
 grep -Eq '^draft +[1-9][0-9]* drafted, [1-9][0-9]* accepted' "$out/d3.err"
 check "drafts are made and accepted" $?
 # Drafting stops exactly where no drafting stops when the context fills (the generation runs into -c): stdout byte for byte, depths 1 to 3, five context sizes.
-"$build/engine" -m "$model" -f "$code" --dump-tokens "$out/code.ids"
+"$build/sluice" -m "$model" -f "$code" --dump-tokens "$out/code.ids"
 n_code=$(wc -l <"$out/code.ids")
 for extra in 21 22 23 24 25; do
     c=$((n_code + extra))
-    "$build/engine" -m "$model" --tokens "$out/code.ids" -n 200 --temp 0 --ignore-eos -c $c --cache-mib 4096 >"$out/x0.txt" 2>"$out/x0.err"
+    "$build/sluice" -m "$model" --tokens "$out/code.ids" -n 200 --temp 0 --ignore-eos -c $c --cache-mib 4096 >"$out/x0.txt" 2>"$out/x0.err"
     [ $? -eq 0 ] && grep -q 'context full at' "$out/x0.err" && [ -s "$out/x0.txt" ]
     check "-c $c: no-draft generation runs into the context" $?
     for n in 1 2 3; do
-        "$build/engine" -m "$model" --tokens "$out/code.ids" -n 200 --temp 0 --ignore-eos -c $c --cache-mib 4096 --draft-max $n >"$out/x$n.txt" 2>/dev/null
+        "$build/sluice" -m "$model" --tokens "$out/code.ids" -n 200 --temp 0 --ignore-eos -c $c --cache-mib 4096 --draft-max $n >"$out/x$n.txt" 2>/dev/null
         cmp "$out/x0.txt" "$out/x$n.txt"
         check "-c $c: draft-max $n stops where no-draft stops" $?
     done
 done
 pcf="$out/d.pc"
-"$build/engine" -m "$model" -f "$code" -n 20 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max 2 --prompt-cache "$pcf" >"$out/p1.txt" 2>/dev/null
-"$build/engine" -m "$model" -f "$code" -n 40 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max 2 --prompt-cache "$pcf" --stats >"$out/p2.txt" 2>"$out/p2.err"
+"$build/sluice" -m "$model" -f "$code" -n 20 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max 2 --prompt-cache "$pcf" >"$out/p1.txt" 2>/dev/null
+"$build/sluice" -m "$model" -f "$code" -n 40 --temp 0 --ignore-eos -c 4096 --cache-mib 4096 --draft-max 2 --prompt-cache "$pcf" --stats >"$out/p2.txt" 2>"$out/p2.err"
 cmp "$out/d0.txt" "$out/p2.txt"
 check "draft output survives a saved prompt cache" $?
 grep -Eq '^prompt cache reused [1-9]' "$out/p2.err"
 check "draft run reuses its prompt" $?
-"$build/engine" -m "$model" -f "$code" -n 2 --temp 0 -c 4096 --cache-mib 4096 --prompt-cache "$pcf" >/dev/null 2>"$out/p3.err"
+"$build/sluice" -m "$model" -f "$code" -n 2 --temp 0 -c 4096 --cache-mib 4096 --prompt-cache "$pcf" >/dev/null 2>"$out/p3.err"
 [ $? -ne 0 ] && grep -q 'refused' "$out/p3.err"
 check "a cache with head state is refused without the head" $?
 
@@ -130,10 +130,10 @@ check "corrupt counts are ignored" $?
 [ $? -ne 0 ]
 check "preload without a counts file is refused" $?
 
-# --dump-attn decodes on the CPU: a SYCL build must run it (planar expert slots off) and give the output of the ENGINE_SYCL_PLANAR=0 run.
+# --dump-attn decodes on the CPU: a SYCL build must run it (planar expert slots off) and give the output of the SLUICE_SYCL_PLANAR=0 run.
 "${base[@]}" --dump-attn "$out/a1.attn" >"$out/a1.txt" 2>"$out/a1.err"
 rc1=$?
-ENGINE_SYCL_PLANAR=0 "${base[@]}" --dump-attn "$out/a0.attn" >"$out/a0.txt" 2>/dev/null
+SLUICE_SYCL_PLANAR=0 "${base[@]}" --dump-attn "$out/a0.attn" >"$out/a0.txt" 2>/dev/null
 rc0=$?
 [ $rc1 -eq 0 ] && [ $rc0 -eq 0 ] && cmp "$out/a1.txt" "$out/a0.txt" && cmp "$out/a1.attn" "$out/a0.attn"
 check "--dump-attn runs and equals the unpacked-layout run" $?

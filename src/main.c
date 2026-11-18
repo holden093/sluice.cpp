@@ -26,7 +26,7 @@ typedef struct {
 
 static void usage(void) {
     fprintf(stderr,
-        "usage: engine -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
+        "usage: sluice -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
         "  --chat              wrap the prompt in the chat template\n"
         "  --cpu               decode on the CPU only (default: the integrated GPU, see --gpu)\n"
         "  --gpu               decode on the integrated GPU, the default; experts still stream from NVMe\n"
@@ -41,7 +41,7 @@ static void usage(void) {
         "  --seed N            (default 1)\n"
         "  --ignore-eos        keep generating past end of turn, for benchmarks\n"
         "  --stats             print memory and per-stage timing to stderr\n"
-        "  --draft-max N       draft up to N tokens per step with the MTP head (default 0, off)\n"
+        "  --draft-max N       draft up to N tokens per step with the MTP head (default 0, off; at most 62)\n"
         "  --draft-p-min F     stop a draft below this top probability (default 0, as in llama.cpp)\n"
         "  --dump-mtp FILE     for each generated token, write 3 draft steps of logits and h (raw F32)\n"
         "  --mem-target-gib F  keep the whole process near this size, shrinking the expert\n"
@@ -62,7 +62,7 @@ static void usage(void) {
         "  --dump-logits FILE  write the logits of every decode step (raw F32)\n"
         "  --dump-layers FILE  write each layer's output (raw F32)\n"
         "  --dump-experts FILE write routed expert ids (raw I32)\n"
-        "  --dump-attn FILE    write each attention scan's queries and results, for tools/igpu_attn\n"
+        "  --dump-attn FILE    write each attention scan's queries and results, for debugging\n"
         "  --dump-attn-from N  only scans at position N or later\n"
         "  --dump-kv FILE      write the attention layers' KV cells at the end of the run\n");
     exit(2);
@@ -111,6 +111,7 @@ static args parse_args(int argc, char **argv) {
         else usage();
 #undef VAL
     }
+    if (a.draft_max > MODEL_MAX_DRAFT) die("--draft-max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", a.draft_max, MODEL_MAX_DRAFT);
     if (!a.model || (!a.prompt && !a.prompt_file && !a.tokens_file)) usage();
     if (a.fill_context && (a.dump_logits || a.dump_layers || a.dump_experts))
         die("--bench-fill-context makes results meaningless, so it cannot be used with --dump-*");
@@ -196,7 +197,7 @@ static void mem_tick_fn(void *arg) {
     const size_t budget = gov_update(&t->g, &r);
     model_set_cache_budget(t->m, budget);
     static int gov_log = -1;
-    if (gov_log < 0) gov_log = getenv("ENGINE_GOV_LOG") != NULL;
+    if (gov_log < 0) gov_log = getenv("SLUICE_GOV_LOG") != NULL;
     if (gov_log) { // one line per tick (at most every 0.25 s), wall-clock stamped, for pressure runs
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);

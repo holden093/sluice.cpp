@@ -7,16 +7,16 @@
 //  T4 (Y4 round 2) invariance: for a batch of n < 64 tokens the output row of every token is bit-identical whether the tokens are decoded
 //     as one batch, as n - 1 then 1, or as n single tokens, at a short context and at one past the attention split threshold.
 //  T5 handoff: a multi-layer decode (a batch of 1,100 tokens and single tokens) with the default handoff (the CPU waits for part A up to the
-//     routing, the shared expert is enqueued after the handoff) gives bit-identical rows to the same decode with ENGINE_SYCL_HANDOFF=drain (the
+//     routing, the shared expert is enqueued after the handoff) gives bit-identical rows to the same decode with SLUICE_SYCL_HANDOFF=drain (the
 //     shared expert enqueued before the wait). A wait that does not cover the routing kernel makes the CPU read stale ids, deterministically.
 //  T7 (Y4 round 3) fixed cache: a model loaded with fixed_cache has every piece of its slot limit live when model_load returns and allocates none during a
 //     1,100-token prompt; a model with a governor tick (not fixed) has none before its first decode.
-//  T8 (Y5a) non-blocking prefetch: the rows of a 1,100-token decode (twice, the second one warm) are bit-identical with ENGINE_PREFETCH_BLOCKING=1 (every
+//  T8 (Y5a) non-blocking prefetch: the rows of a 1,100-token decode (twice, the second one warm) are bit-identical with SLUICE_PREFETCH_BLOCKING=1 (every
 //     prefetch waits for its reads), with the reads one layer ahead and with several layers ahead; and in the warm decode the decoding thread waits
 //     for less time than the reads took (they ran during GPU work).
 //  T9 (Y5b) ordering key helper: sk_order_key ranks the persistent count first and breaks ties by the session heat (a heat-only or counts-only
-//     helper fails). It does not show that the engine uses it; T10 does.
-//  T10 (Y5b round 2, third group round 3) the keys the engine holds: with nonzero persistent expert counts preloaded, after a 1,100-token pass of
+//     helper fails). It does not show that sluice uses it; T10 does.
+//  T10 (Y5b round 2, third group round 3) the keys sluice holds: with nonzero persistent expert counts preloaded, after a 1,100-token pass of
 //     random tokens and a second 1,024-token pass over few distinct tokens, every key of every (layer, expert) equals sk_order_key(counts, heat),
 //     in three groups: (1) experts routed in the last pass (written by the per-layer handoff); (2) experts with heat from the first pass and not
 //     routed in the last (written by the rebuild at the start of the pass); (3) experts never routed this session, heat 0 (the rebuild is the
@@ -351,11 +351,11 @@ struct PlanarRun {
 // A 1,100-token pass twice (the second warm: prefetch and read-ahead), single-token decodes, and a 3-row verify-sized batch; then the gate and up slots of experts
 // of layers 0 and 34 (IQ3_S) are compared with sk_iq3s_repack of the bytes in the file: a slot repacked twice or not at all differs.
 static PlanarRun t16_run(const char *path, const char *planar) {
-    setenv("ENGINE_SYCL_PLANAR", planar, 1);
+    setenv("SLUICE_SYCL_PLANAR", planar, 1);
     gguf *g = gguf_open(path);
     model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)8192 << 20, .n_threads = 8, .mtp = 0, .gpu = 1};
     model *m = model_load(path, g, &p);
-    unsetenv("ENGINE_SYCL_PLANAR");
+    unsetenv("SLUICE_SYCL_PLANAR");
     const int D = m->n_embd, nv = model_n_vocab(m);
     std::vector<int> toks(1100);
     unsigned seed = 4242;
@@ -420,7 +420,7 @@ static void t16_planar_slots(const char *path) {
     EXPECT(on.repacks == 3 * on.reads, "T16: %llu hook calls for %llu experts read (one a part read expected)", (unsigned long long)on.repacks, (unsigned long long)on.reads);
     for (size_t ic = 0; ic < on.cache_reads.size(); ic++)
         EXPECT(on.cache_repacks[ic] == 3 * on.cache_reads[ic], "T16: cache %zu: %llu hook calls for %llu experts read", ic, (unsigned long long)on.cache_repacks[ic], (unsigned long long)on.cache_reads[ic]);
-    EXPECT(off.repacks == 0, "T16: with ENGINE_SYCL_PLANAR=0 the hook ran %llu times", (unsigned long long)off.repacks);
+    EXPECT(off.repacks == 0, "T16: with SLUICE_SYCL_PLANAR=0 the hook ran %llu times", (unsigned long long)off.repacks);
     EXPECT(on.slot_bad == 0, "T16: %d of %d slots are not the planar form of the file's bytes (a slot repacked twice, or not at all)", on.slot_bad, on.slot_checked);
     EXPECT(off.slot_bad == 0, "T16: %d of %d slots differ from the file with the hook off", off.slot_bad, off.slot_checked);
 }
@@ -428,7 +428,7 @@ static void t16_planar_slots(const char *path) {
 // ---- T5 / T6 ----
 struct BigRun { std::vector<float> rows; uint64_t prefetched; double pf_seconds, pf_wait; };
 static BigRun big_run(const char *path, const char *handoff, int with_tick, int second_pass = 0) {
-    if (handoff) setenv("ENGINE_SYCL_HANDOFF", handoff, 1); else unsetenv("ENGINE_SYCL_HANDOFF");
+    if (handoff) setenv("SLUICE_SYCL_HANDOFF", handoff, 1); else unsetenv("SLUICE_SYCL_HANDOFF");
     gguf *g = gguf_open(path);
     model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .gpu = 1};
     model *m = model_load(path, g, &p);
@@ -459,7 +459,7 @@ static BigRun big_run(const char *path, const char *handoff, int with_tick, int 
     return out;
 }
 
-// ---- T10: the keys the engine built ----
+// ---- T10: the keys sluice built ----
 static void t10_keys(const char *path) {
     gguf *g = gguf_open(path);
     model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .gpu = 1};
@@ -526,7 +526,7 @@ static void t7_fixed_cache(const char *path) {
 
 // ---- T11 (Y5c) the exact slot counts per cache at each creation budget; T12 layer 0's reads are queued before the first wait ----
 // Slots of the three caches (37 layers; layers 34 + 38; one layer) of create_caches for the creation budget in MiB (main.c passes --cache-mib, or
-// --mem-target-gib x 1024 with the governor). With ENGINE_FULL_SMALL_CACHE=0 (= HEAD's split) and on the round-1 base the counts are:
+// --mem-target-gib x 1024 with the governor). With SLUICE_FULL_SMALL_CACHE=0 (= HEAD's split) and on the round-1 base the counts are:
 //   600: 388/257/256   2048: 1325/257/256   4096: 2650/257/256   8192: 5301/286/256   10240: 6626/358/256   16384: 9472/512/256
 // The boost (the 2-layer group gets all of its layers' slots when that fits in 1/8 of the budget and grows it) changes only 8192 and 10240:
 //   8192: 5035/512/256   10240: 6444/512/256   (16384: HEAD already holds 512 for the 2-layer group, no boost). Any other budget that changes is a failure (mutation MD: budget / 8 -> budget / 2).
@@ -571,7 +571,7 @@ static void t11_t12_second_cache(const char *path) {
 
 int main(int argc, char **argv) {
     if (argc != 2) die("usage: test_sycl_gpu model.gguf");
-    if (!sy_available()) { printf("no SYCL GPU: %s\n", sy_error()); return 77; }
+    if (!sy_available()) { printf("no SYCL GPU: %s (skipped; ctest gpu_present fails on a machine that should have the GPU)\n", sy_error()); return 77; }
     if (getenv("SYCL_GPU_ONLY_T16")) { // Y5f mutations: only the planar slots
         t16_planar_slots(argv[1]);
         printf(failures ? "test_sycl_gpu (T16 only): %d FAILED\n" : "test_sycl_gpu (T16 only): PASS\n", failures);
@@ -697,14 +697,14 @@ int main(int argc, char **argv) {
     }
     // T8: non-blocking prefetch against the old blocking behaviour
     {
-        setenv("ENGINE_PREFETCH_BLOCKING", "1", 1);
+        setenv("SLUICE_PREFETCH_BLOCKING", "1", 1);
         const BigRun blk = big_run(argv[1], nullptr, 0, 1);
-        unsetenv("ENGINE_PREFETCH_BLOCKING");
-        setenv("ENGINE_PREFETCH_AHEAD", "1", 1);
+        unsetenv("SLUICE_PREFETCH_BLOCKING");
+        setenv("SLUICE_PREFETCH_AHEAD", "1", 1);
         const BigRun a1 = big_run(argv[1], nullptr, 0, 1);
-        setenv("ENGINE_PREFETCH_AHEAD", "4", 1);
+        setenv("SLUICE_PREFETCH_AHEAD", "4", 1);
         const BigRun a4 = big_run(argv[1], nullptr, 0, 1);
-        unsetenv("ENGINE_PREFETCH_AHEAD");
+        unsetenv("SLUICE_PREFETCH_AHEAD");
         const BigRun def = big_run(argv[1], nullptr, 0, 1);
         const bool e1 = blk.rows.size() == a1.rows.size() && !memcmp(blk.rows.data(), a1.rows.data(), blk.rows.size() * 4);
         const bool e4 = blk.rows.size() == a4.rows.size() && !memcmp(blk.rows.data(), a4.rows.data(), blk.rows.size() * 4);

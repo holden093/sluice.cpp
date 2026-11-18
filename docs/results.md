@@ -1,5 +1,7 @@
 # Results
 
+Note (Y6): the project is now called sluice (binary `build/sluice`, settings `SLUICE_*`, SYCL the default build, the Vulkan backend removed). The sections below are history and keep the names of their time: the binary `engine` (`build/engine`, `build-sycl/engine`), the `ENGINE_*` settings and the Vulkan backend.
+
 Started 2026-11-06. Reference: llama.cpp commit `669204ee2b9004845b34f26466a91d003edc98aa`.
 
 Model: `models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`.

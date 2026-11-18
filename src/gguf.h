@@ -2,7 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// GGML tensor types present in the model files this engine reads.
+// GGML tensor types present in the model files sluice reads.
 enum {
     T_F32 = 0, T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q6_K = 14,
     T_IQ3_S = 21, T_IQ4_XS = 23, T_BF16 = 30,

@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 // Spins bridge the gap between ops in one decode. After this, workers sleep,
-// so a blocked or idle engine leaves the cores cool for the desktop.
+// so a blocked or idle sluice leaves the cores cool for the desktop.
 #define SPIN_LIMIT 20000
 
 typedef struct {

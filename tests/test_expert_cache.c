@@ -881,13 +881,13 @@ int main(int argc, char **argv) {
 
     // T24 (round 3): the quota is switched on by ec_set_quota only, never by a prefetch call, and a cache with it off keeps the Y4 rule for batch
     // loads (the next victim). 3 layers of 4, 8 slots. (a) off: a batch load goes to the cold end and is the next victim, also after ec_prefetch
-    // calls (the Vulkan pattern). (b) on: a batch load of a layer within its quota is kept and the globally coldest slot is the next victim.
+    // calls (the classic ec_prefetch pattern). (b) on: a batch load of a layer within its quota is kept and the globally coldest slot is the next victim.
     if (!only || only == 24) {
         for (int on = 0; on < 2; on++) {
             expert_cache *xc = ec_create(p, path, slot * 8, N_LAYERS, N_EXPERTS, specs);
             expert_ptrs o6[N_EXPERTS];
             quota(xc, on);
-            if (!on) { // the Vulkan pattern: ec_prefetch of a layer nobody uses, then batch acquires and single-token decodes
+            if (!on) { // the classic pattern: ec_prefetch of a layer nobody uses, then batch acquires and single-token decodes
                 int e1[1] = {0};
                 ec_prefetch(xc, 2, e1, 1);
                 ec_prefetch_wait(xc);
@@ -934,7 +934,7 @@ int main(int argc, char **argv) {
 
     // T26 (round 3, extended in round 4): sweep. Prompt passes with the pump pattern at read-ahead depth 1-4, random routing and heat, decode tokens, shrink to the
     // minimum and regrow, from the minimum cache size (n_experts slots) up to every layer resident, odd sizes, one cache and two caches
-    // (layers split by parity, as the engine splits layers over caches); ec_check and the bytes after every step. It must never die.
+    // (layers split by parity, as sluice splits layers over caches); ec_check and the bytes after every step. It must never die.
     if (!only || only == 26) {
         enum { SL = 6, SE = 32, SG = 700, SU = 900, SD = 1100 };
         expert_layer_spec sps[SL];

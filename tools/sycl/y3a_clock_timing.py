@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Y3a timing by GPU clock state. Runs the Y3a timing cases of test_sycl_kernels (SYCL_CHECK_TIME=1 SYCL_CHECK_Y3A_ONLY=1) and, for the Vulkan
-side, build/engine with ENGINE_GPU_PROFILE=1, each under one 20 ms sampler of the xe sysfs files (act_freq, throttle/reasons, ADP1/online; read only).
-  run OUT TAG JOB...   JOB is "sycl" (the test), "vk-prompt" / "vk-prompt5" (1314-token prompt, 2 prompt decodes + 1 / 5 tokens: the difference is the prompt) or "vk-decode" (1-token prompt, 60 tokens).
-                       Writes OUT/freq-TAG.txt and OUT/<job>-TAG-<i>.err (every stderr line stamped with time.monotonic()).
+"""Y3a timing by GPU clock state. Runs the Y3a timing cases of test_sycl_kernels (SYCL_CHECK_TIME=1 SYCL_CHECK_Y3A_ONLY=1) under one 20 ms sampler of the xe sysfs files (act_freq, throttle/reasons, ADP1/online; read only).
+  run OUT TAG JOB...   JOB is "sycl" (the test). Writes OUT/freq-TAG.txt and OUT/<job>-TAG-<i>.err (every stderr line stamped with time.monotonic()).
   sycl OUT TAG...      every TIME line of the sycl runs, classified by the busy act_freq samples between the previous stamped line and its own:
                        full (median >= 1900 MHz), throttled (median < 1700 and pl1 seen), else mixed. Prints a table, one row per measurement:
                        us per state (median over runs).
-  vk OUT TAG...        the Vulkan profile (ms per decode by pipeline) of each vk run and its clock state (median act_freq of busy samples).
-Usage: y3a_clock_timing.py run|sycl|vk ..."""
+Usage: y3a_clock_timing.py run|sycl ..."""
 import glob, os, re, statistics, subprocess, sys, threading, time
 
 repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
@@ -20,7 +17,7 @@ def rd(p):
     except OSError:
         return "?"
 
-def run_session(out, tag, jobs, sycl_bin, vk_bin):
+def run_session(out, tag, jobs, sycl_bin):
     os.makedirs(out, exist_ok=True)
     stop = threading.Event()
     def sampler():
@@ -38,15 +35,6 @@ def run_session(out, tag, jobs, sycl_bin, vk_bin):
             if job == "sycl":
                 env.update(LD_LIBRARY_PATH=ld, SYCL_CHECK_TIME="1", SYCL_CHECK_Y3A_ONLY="1")
                 cmd = [sycl_bin, model]
-            elif job == "vk-prompt":
-                env.update(ENGINE_GPU_PROFILE="1")
-                cmd = [vk_bin, "-m", model, "--stats", "--tokens", "build/bench/long.ids", "--warm-tokens", "1314", "-b", "2048", "--cache-mib", "8192", "--temp", "0", "-c", "131072", "-n", "1"]
-            elif job == "vk-prompt5":
-                env.update(ENGINE_GPU_PROFILE="1")
-                cmd = [vk_bin, "-m", model, "--stats", "--tokens", "build/bench/long.ids", "--warm-tokens", "1314", "-b", "2048", "--cache-mib", "8192", "--temp", "0", "-c", "131072", "-n", "5"]
-            elif job == "vk-decode":
-                env.update(ENGINE_GPU_PROFILE="1")
-                cmd = [vk_bin, "-m", model, "--stats", "--tokens", "build/scout-9/one.ids", "--cache-mib", "8192", "--temp", "0", "-c", "131072", "-n", "60", "--ignore-eos"]
             else:
                 raise SystemExit("job " + job)
             path = os.path.join(out, "%s-%s-%d.err" % (job, tag, i))
@@ -127,34 +115,9 @@ def sycl_table(out, tags):
             cells += ["%.1f" % statistics.median(v) if v else "-", str(len(v))]
         print("| %s | %s | %s |" % (key[0], key[1], " | ".join(cells)))
 
-def vk_profile(out, tags):
-    for tag in tags:
-        samples = load_samples(os.path.join(out, "freq-%s.txt" % tag))
-        for err in sorted(glob.glob(os.path.join(out, "vk-*-%s-*.err" % tag))):
-            txt = open(err).read()
-            m = re.search(r"gpu profile over (\d+) decodes", txt)
-            if not m:
-                print(os.path.basename(err), "no profile")
-                continue
-            n = int(m.group(1))
-            start = float(re.search(r"start ([\d.]+)", txt).group(1))
-            end = float(re.search(r"# exit \d+ end ([\d.]+)", txt).group(1))
-            seg = [x for x in samples if start < x[0] <= end and x[1] >= 1000]
-            d = {}
-            for l in txt[m.end():].splitlines():
-                r = re.match(r"(?:[\d.]+ )?\s*(\w+)\s+([\d.]+) ms\s+[\d.]+%\s+([\d.]+) runs", l)
-                if r:
-                    d[r.group(1)] = (float(r.group(2)) * n, float(r.group(3)) * n)
-            acs = [x[1] for x in seg]
-            print("%s decodes %d state %s median act_freq %s AC0 samples %d" % (os.path.basename(err), n, state_of(seg), statistics.median(acs) if acs else None, sum(1 for x in samples if start < x[0] <= end and x[3] == "0")))
-            for k, (ms, runs) in sorted(d.items(), key=lambda kv: -kv[1][0]):
-                print("   %-14s %9.1f ms total over %d decodes  %6.0f runs" % (k, ms, n, runs))
-
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "run":
-        run_session(sys.argv[2], sys.argv[3], sys.argv[4:], os.path.join(repo, "build-sycl/test_sycl_kernels"), os.path.join(repo, "build/engine"))
+        run_session(sys.argv[2], sys.argv[3], sys.argv[4:], os.path.join(repo, "build/test_sycl_kernels"))
     elif cmd == "sycl":
         sycl_table(sys.argv[2], sys.argv[3:])
-    elif cmd == "vk":
-        vk_profile(sys.argv[2], sys.argv[3:])

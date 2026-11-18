@@ -3,7 +3,7 @@
 routed expert ids, layer-major) into a fixture for tests/test_sycl_kernels.cpp.
 Usage: cut_layer.py dump.i32 n layer out.i32
 The committed fixture: cut_layer.py docs/roadmap/sycl-evidence/Y2/round-2/experts-1314.i32 1314 18 tests/data/experts-l18-1314.i32
-(the dump came from: build/engine -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --tokens build/bench/long.ids --warm-tokens 1314 -n 1 --temp 0
+(the dump came from: build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --tokens build/bench/long.ids --warm-tokens 1314 -n 1 --temp 0
 -c 131072 -b 2048 --cache-mib 8192 --dump-experts dump.i32)"""
 import sys
 src, n, layer, dst = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]

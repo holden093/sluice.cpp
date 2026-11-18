@@ -14,7 +14,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#ifdef ENGINE_SYCL
+#ifdef SLUICE_SYCL
 #include "sycl/sycl_mem.h"
 #endif
 #include "model_impl.h"
@@ -87,9 +87,10 @@ static void load_matrix(model *m, int fd, const gguf *g, const char *name, matri
 
 static void layer_name(char *buf, size_t cap, int il, const char *suffix) { snprintf(buf, cap, "blk.%d.%s", il, suffix); }
 
-// True if no decode of this model falls back to the CPU, which reads the expert slots as the GGUF file stores them: a verify of 64 or more rows (draft_max 63) and the --dump-attn
-// debug path do. The SYCL backend keeps planar IQ3_S slots only when it returns true.
-int model_gpu_always(const model *m) { return m->draft_max < 63 && !m->dump_attn; }
+// True if no decode of this model falls back to the CPU, which reads the expert slots as the GGUF file stores them: the --dump-attn
+// debug path does. (--draft-max is capped at 62, so a verify never reaches the 64 rows the GPU path leaves to the CPU.) The SYCL backend
+// keeps planar IQ3_S slots only when it returns true.
+int model_gpu_always(const model *m) { return !m->dump_attn; }
 
 // Groups layers by expert size and splits the budget by each group's share of the
 // model. A pool that would be too small for one whole layer gets that much anyway.
@@ -116,13 +117,13 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
 
     // A group that is only a few layers (the model's odd-sized layers: 2 of 40) and whose layers, together with those of the other such groups, fit in 1/8 of the budget gets slots for every one of
     // them, so a prompt pass does not read those layers again from the SSD while the GPU waits (docs/results.md 'SYCL Y5c'); the other groups
-    // split the rest by their share of the remaining bytes. Only with the SYCL backend (the Vulkan build keeps the byte share split).
+    // split the rest by their share of the remaining bytes. Only with the SYCL backend (a CPU-only build keeps the byte share split).
     size_t inc_total = 0, boost_total = 0;
     size_t *want = xcalloc((size_t)n_groups, sizeof *want);
     int *boosted = xcalloc((size_t)n_groups, sizeof *boosted);
     uint64_t rest_bytes = 0;
-#ifdef ENGINE_SYCL
-    if (getenv("ENGINE_FULL_SMALL_CACHE") == NULL || atoi(getenv("ENGINE_FULL_SMALL_CACHE")) != 0) {
+#ifdef SLUICE_SYCL
+    if (getenv("SLUICE_FULL_SMALL_CACHE") == NULL || atoi(getenv("SLUICE_FULL_SMALL_CACHE")) != 0) {
         for (int g = 0; g < n_groups; g++) {
             int nl = 0;
             for (int il = 0; il < m->n_layer; il++) nl += m->layer_cache[il] == g;
@@ -172,7 +173,8 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
 
 static void ensure_snapshots(model *m, int n_keep);
 model *model_load(const char *path, const gguf *g, const model_params *p) {
-#ifdef ENGINE_SYCL
+    if (p->draft_max > MODEL_MAX_DRAFT) die("draft_max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", p->draft_max, MODEL_MAX_DRAFT);
+#ifdef SLUICE_SYCL
     // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are pieces: locked
     // anonymous mappings imported once (map_shared); without one this is the plain map_locked behavior.
     if (sy_available()) {
@@ -341,7 +343,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     }
 
     create_caches(m, path, p->expert_cache_bytes, specs);
-#ifdef ENGINE_SYCL
+#ifdef SLUICE_SYCL
     // A fixed cache (no governor) imports all its pieces now, so no import stalls the GPU during a prompt; with the governor they grow lazily.
     if (p->fixed_cache && sy_available())
         for (int i = 0; i < m->n_caches; i++) ec_preallocate(m->caches[i]);
@@ -360,8 +362,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->draft_max = p->draft_max;
     m->dump_attn = p->dump_attn;
     if (p->gpu) m->gpu = gpu_create(m);
-    // Rollback points for the verify decodes, allocated (and imported into the GPU) once now, never during a decode. A decode asking for more regrows them (CPU path or a batch of 64+ rows).
-    if (m->gpu && m->gpu_rollback && p->mtp && p->draft_max > 0) ensure_snapshots(m, p->draft_max < 63 ? p->draft_max : 63);
+    // Rollback points for the verify decodes (--draft-max is at most 62), allocated (and imported into the GPU) once now, never during a GPU decode.
+    if (m->gpu && m->gpu_rollback && p->mtp && p->draft_max > 0) ensure_snapshots(m, p->draft_max);
     return m;
 }
 
@@ -459,7 +461,7 @@ void model_reset(model *m) {
 
 static int piece_log(void) {
     static int on = -1;
-    if (on < 0) on = getenv("ENGINE_PIECE_LOG") != NULL;
+    if (on < 0) on = getenv("SLUICE_PIECE_LOG") != NULL;
     return on;
 }
 static long n_decodes; // model_decode_rows calls so far, for the piece log
@@ -1554,10 +1556,12 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
     if (n_output < 1 || n_output > n || n_keep < 0 || n_keep > n) die("bad decode: %d tokens, %d outputs, %d kept", n, n_output, n_keep);
     if (n <= 0 || n > m->n_ubatch) die("batch of %d tokens exceeds ubatch %d", n, m->n_ubatch);
     if (m->n_past + n > m->n_ctx) die("context full: %d + %d > %d", m->n_past, n, m->n_ctx);
-    // The Vulkan path keeps no rollback points, so drafting falls back to the CPU there. The SYCL path keeps them for
-    // batches below the 64 rows where each row equals the single-token result. Both paths share all state (snapshots
-    // included), so they can alternate.
-    if (m->gpu && !m->dbg_attn && (n_keep == 0 || (m->gpu_rollback && n < 64))) {
+    // A CPU-only build, or --cpu, has no GPU path, so drafting runs on the CPU. The SYCL path keeps rollback points for
+    // batches below the 64 rows where each row equals the single-token result; --draft-max (at most 62) never asks for more, and a
+    // kept batch of 64 or more rows is refused on the GPU (the CPU would read the planar expert slots). Both paths share all state
+    // (snapshots included), so they can alternate.
+    if (m->gpu && !m->dbg_attn && n_keep > 0 && n >= 64) die("a GPU verify decode keeps rollback points for at most 63 rows, got %d", n);
+    if (m->gpu && !m->dbg_attn) {
         if (n_keep > 0) ensure_snapshots(m, n_keep);
         m->gpu_keep = n_keep;
         gpu_decode_rows(m, tokens, n, n_output);

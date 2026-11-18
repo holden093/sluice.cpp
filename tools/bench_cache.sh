@@ -15,5 +15,5 @@ if [ -n "$ref" ]; then
 fi
 for mib in 16000 8192 4096 2048; do
     run "engine, cache $mib MiB, $n_gen tokens" \
-        build/engine -m "$model" --tokens "$prompt" -n "$n_gen" --temp 0 --ignore-eos -c 4096 --cache-mib "$mib" --stats
+        build/sluice -m "$model" --tokens "$prompt" -n "$n_gen" --temp 0 --ignore-eos -c 4096 --cache-mib "$mib" --stats
 done

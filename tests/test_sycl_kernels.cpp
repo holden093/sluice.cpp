@@ -1,4 +1,4 @@
-// Y1/Y2: SYCL kernels against the CPU on real model weights, mirroring gpu_check_kernels (src/gpu.c): the same dense
+// Y1/Y2: SYCL kernels against the CPU on real model weights, mirroring the removed Vulkan backend's self-check: the same dense
 // and routed-expert cases, the same CPU reference (src/quant.c), the same compare (max diff / max value <= 1e-5,
 // quantized inputs exact). n = 1 runs the single-token kernels (Y1); n = 1, 13, 64, 97, 512 and 2048 run the batch
 // kernels (Y2, every configuration), dense and as routed-expert tiles (experts {5, 17, 60, 101}, members {1, 40, 7, 70}
@@ -29,7 +29,7 @@ extern "C" {
 
 struct check_diff { double max_abs, max_ref; };
 
-// x holds up to CHECK_ROW floats, as in gpu.c.
+// x holds up to CHECK_ROW floats, as in the removed Vulkan backend's gpu.c.
 #define CHECK_ROW 16384
 
 static void fill_inputs(float *x, int n, int n_in, unsigned seed) {
@@ -237,7 +237,7 @@ struct bigbufs {
     const void **table;
 };
 
-// As gpu.c: all inputs while n <= 128, else the first and last 16.
+// As the removed gpu.c: all inputs while n <= 128, else the first and last 16.
 static bool compared(int t, int n) { return n <= 128 || t < 16 || t >= n - 16; }
 
 static long check_quant_n(uint32_t type, const float *x, int n, int n_in, const int8_t *q, const float *d, uint8_t *cq) {
@@ -248,7 +248,7 @@ static long check_quant_n(uint32_t type, const float *x, int n, int n_in, const 
     return bad;
 }
 
-// Quantizes all n inputs at once on the device (rows are blocks of one array), as the engine will.
+// Quantizes all n inputs at once on the device (rows are blocks of one array), as sluice will.
 static void quant_batch(uint32_t type, const bigbufs &b, int n, int n_in) {
     if (type == T_Q8_0) sk_quant_q8_0(b.x, b.q, b.d, n * n_in);
     else sk_quant_q8_k(b.x, b.q, b.d, n * n_in);
@@ -340,7 +340,7 @@ static int check_dense(const bigbufs &b, const char *what, uint32_t type, const 
     return ok;
 }
 
-// Splits each expert's members into tiles as the handoff does (gpu.c build_tiles).
+// Splits each expert's members into tiles as the handoff does (the removed gpu.c's build_tiles).
 static uint32_t build_tiles(uint32_t *tiles, const int *start, int n_groups, int nt) {
     uint32_t n_tiles = 0;
     for (int i = 0; i < n_groups; i++)
@@ -353,7 +353,7 @@ static uint32_t build_tiles(uint32_t *tiles, const int *start, int n_groups, int
     return n_tiles;
 }
 
-// Routed experts as gpu.c check_experts: ne experts with cnt[e] members each, n_inputs input rows; member m reads input
+// Routed experts as the removed gpu.c's check_experts: ne experts with cnt[e] members each, n_inputs input rows; member m reads input
 // in_idx[m] and writes output row out_idx[m] (a permutation); the output is NaN-filled and a guard of NaN rows after it,
 // where out_idx points the unused tile columns' members, must stay NaN.
 static int check_experts(const bigbufs &b, const char *what, uint32_t type, int n_in, int n_rows, int ne, const void *const *w_host, const int *cnt, int n_inputs) {
@@ -431,7 +431,7 @@ static int check_experts(const bigbufs &b, const char *what, uint32_t type, int 
 
 
 // ---- A whole layer's routed experts at the real member counts ------------------------------------------------------------
-// The engine's --dump-experts file (raw int32, layers 0..38 of a prompt batch of n tokens with 8 ids each) gives the experts a
+// Sluice's --dump-experts file (raw int32, layers 0..38 of a prompt batch of n tokens with 8 ids each) gives the experts a
 // token routes to; the members of the layer's present experts are built as the handoff builds them (members sorted by expert,
 // tokens ascending), the tiles with build_tiles, one matrix (gate, up or down) at a time with the layer's real tensors.
 // SYCL_LAYER_DUMP=file SYCL_LAYER_N=1314 SYCL_LAYER_IL=18 (defaults: n 1314, layer 18); SYCL_LAYER_ALL=1 times every layer 0..38.
@@ -1271,7 +1271,7 @@ static int check_gated_quant(model *m) {
     fillr(w_rnd, 2048, 3u, 1.5f, false);
     int ok = 1;
     for (int ntok : {1, 3, 64, 1314}) {
-        // the engine's call (gpu_sycl.cpp record_a): 128-value Q8_0 rows, gated, in place, aligned
+        // sluice's call (gpu_sycl.cpp record_a): 128-value Q8_0 rows, gated, in place, aligned
         ok &= check_gated_quant_case({"gated ssm norm*silu(z) +quant", T_Q8_0, S, true, false, true, 0, SK_RMSQ_ROW128}, ntok * V, w_ssm);
         ok &= check_gated_quant_case({"gated ssm norm*silu(z) +quant", T_Q8_0, S, true, false, false, 0, SK_RMSQ_ROW128}, ntok * V, w_ssm);
         ok &= check_gated_quant_case({"gated ssm norm*silu(z) +quant", T_Q8_0, S, true, false, true, 1, SK_RMSQ_WG16}, ntok * V, w_ssm);
@@ -1790,7 +1790,7 @@ static int check_combine_all(model *m, const std::vector<int> &ns) {
 // ---- Y3a round 2: which exp each kernel uses ----------------------------------------------------------------------------------
 // exp_acc and exp_poly are both within 1-2 ulp of exp, so a tolerance cannot tell them apart. These cases are bit-exact against a CPU reference built with the
 // same port, on inputs where the two ports give different results (the count is logged and must be > 0), so swapping the port at any call site fails one.
-static float exp_acc_host(float x) { // the shader's exp_acc (src/shaders/common.glsl), as the SYCL port
+static float exp_acc_host(float x) { // the shader's exp_acc (the removed shaders/common.glsl), as the SYCL port
     if (x > 88.72283935546875f) return INFINITY;
     if (x < -103.97207641601562f) return 0.0f;
     const float n = rintf(x * 1.4426950408889634f);
@@ -2132,7 +2132,7 @@ static int check_y3a(model *m) {
 }
 
 // ---- Y3b: attention (kernels_attn.cpp) against the CPU's scan (src/model.c scan_cells / softmax_cells / mix_dims, copied with the quant.c kernels) ----
-// Real-shaped random data (fixed seed): K, V in the engine's F16 KV layout, q floats; score std about 2 with spikes (the running max moves), so the
+// Real-shaped random data (fixed seed): K, V in sluice's F16 KV layout, q floats; score std about 2 with spikes (the running max moves), so the
 // online softmax rescales. Contexts (pos0 + n) 64, 1314, 8192, 32768, 131072 for n = 1, 13, 97, 512, 2048 (n <= context), plus prefix-0 batches. A few
 // tokens per case are checked against the CPU (all outputs are checked finite: the output starts NaN-filled), cells past the last valid one hold NaN.
 // The error is max over (token, head) of max |dev - ref| / max |ref| of that head; the Vulkan path's math (float, 256-cell chunks, vec4 lanes)
@@ -2182,7 +2182,8 @@ static void cpu_attn_scan(const uint16_t *kk, const uint16_t *kv, int n_ctx, int
 }
 
 static float h2f(uint16_t h) { return _cvtsh_ss(h); }
-// The Vulkan shaders' math (attn_score, attn_reduce, attn_softmax, attn_mix), in float on the host.
+// Host emulation of the math of the removed Vulkan backend's shaders (attn_score, attn_reduce, attn_softmax, attn_mix), in float: a test
+// oracle only (no Vulkan code is built or linked), kept because the SYCL error bounds below are stated against it.
 static void vk_attn_scan(const uint16_t *kk, const uint16_t *kv, int n_ctx, int D, int kh, const float *q, int ncells, float *out) {
     std::vector<float> s((size_t)ncells * 8);
     const uint16_t *K = kk + (size_t)kh * n_ctx * D;
@@ -2668,7 +2669,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (!sy_available()) {
-        printf("no Level Zero GPU (%s): skipped\n", sy_error());
+        printf("no Level Zero GPU (%s): skipped (ctest gpu_present fails on a machine that should have the GPU; SLUICE_TEST_ALLOW_NO_GPU=1 accepts none)\n", sy_error());
         return 77;
     }
     printf("device %s\n", sy_device_name());
@@ -2878,7 +2879,7 @@ int main(int argc, char **argv) {
     }
     }
     // A whole layer at the real member counts. SYCL_LAYER_DUMP is either the committed fixture (one layer, n x 8 ids; layer
-    // SYCL_LAYER_IL, default 18, for the tensors) or a full 39-layer engine --dump-experts file (layer SYCL_LAYER_IL; with
+    // SYCL_LAYER_IL, default 18, for the tensors) or a full 39-layer sluice --dump-experts file (layer SYCL_LAYER_IL; with
     // SYCL_LAYER_ALL=1 all of them are timed). A missing or short file fails the test.
     {
         const char *dump = getenv("SYCL_LAYER_DUMP");

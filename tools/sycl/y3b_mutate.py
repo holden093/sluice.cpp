@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Y3b mutation runner. Each mutation is a text patch of src/sycl/kernels_attn.cpp. For every mutation: the patched copy is written to
-<evidence>/mutations/<name>.cpp, copied into a disposable build tree (<tree>: a copy of the repo's CMakeLists.txt, cmake, src, tests, tools,
+<evidence>/mutations/<name>.cpp, copied into a disposable build tree (<tree>: a copy of the repo's CMakeLists.txt, src, tests, tools,
 configured with the host build's options), test_sycl_kernels is rebuilt and run (Y3b cases only), the log (with the sha256 of the mutated
 file, the test file and the unmutated file) and the diff are saved to <evidence>/mutation-logs/, the tree's kernels_attn.cpp is restored and
 the patched copy is deleted.
@@ -70,12 +70,12 @@ M = {"A1": a1, "A2": a2, "A3": a3, "A3b": a3b, "A4": a4, "A5": a5, "A6": a6, "A7
 env = dict(os.environ, LD_LIBRARY_PATH="/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib", SYCL_CHECK_Y3B_ONLY="1")
 if not os.path.isdir(os.path.join(tree, "build")):
     os.makedirs(tree, exist_ok=True)
-    for d in ("src", "tests", "cmake", "tools"):
+    for d in ("src", "tests", "tools"):
         shutil.copytree(os.path.join(repo, d), os.path.join(tree, d), dirs_exist_ok=True)
     shutil.copy(os.path.join(repo, "CMakeLists.txt"), tree)
     os.symlink(os.path.join(repo, "models"), os.path.join(tree, "models"))
-    subprocess.run(["cmake", "-S", tree, "-B", os.path.join(tree, "build"), "-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=/opt/intel/oneapi/compiler/2025.3/bin/icpx",
-                    "-DENGINE_SYCL=ON", "-DENGINE_VULKAN=OFF", "-DENGINE_TEST_MODEL=" + model], check=True, capture_output=True)
+    subprocess.run(["cmake", "-S", tree, "-B", os.path.join(tree, "build"), "-DCMAKE_C_COMPILER=gcc",
+                    "-DSLUICE_SYCL=ON", "-DSLUICE_TEST_MODEL=" + model], check=True, capture_output=True)
 os.makedirs(os.path.join(evid, "mutations"), exist_ok=True)
 os.makedirs(os.path.join(evid, "mutation-logs"), exist_ok=True)
 orig = os.path.join(tree, "src/sycl/kernels_attn.cpp")

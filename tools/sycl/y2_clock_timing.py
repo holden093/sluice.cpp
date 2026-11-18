@@ -3,8 +3,7 @@
   run     OUT TAG SEQ...   runs the sequence of jobs once, in order, with one 20 ms sampler of the xe sysfs frequency files
                            (act_freq, cur_freq, throttle/reasons, ADP1/online; read only) for the whole session, stamped with
                            time.monotonic(); every stderr line of a job is stamped the same way. A job is "sycl" (sk_mm_experts' own
-                           pick), "sycl:K" (configuration K of every type forced, SYCL_LAYER_VARIANT) or "vk" (the disposable
-                           test_gpu copy). Writes OUT/freq-TAG.txt and OUT/<job>-TAG-<i>.err.
+                           pick), "sycl:K" (configuration K of every type forced, SYCL_LAYER_VARIANT). Writes OUT/freq-TAG.txt and OUT/<job>-TAG-<i>.err.
   analyze OUT TAG...       classifies each layer of each run by the act_freq samples inside it and prints sums per state.
 A layer is "full" when the median of its busy samples (act_freq >= 1000: idle reads 0) is the maximum clock (1950 MHz; brief dips at layer boundaries do not matter), "throttled" when the median is below
 1700 MHz and throttle/reasons showed pl1, else "mixed". The interval of layer N is (stamp of layer N - 1, stamp of layer N]."""
@@ -21,7 +20,7 @@ def rd(p):
     except OSError:
         return "?"
 
-def run_session(out, tag, jobs, dump, vk_bin, sycl_bin):
+def run_session(out, tag, jobs, dump, sycl_bin):
     os.makedirs(out, exist_ok=True)
     stop = threading.Event()
     def sampler():
@@ -34,7 +33,6 @@ def run_session(out, tag, jobs, dump, vk_bin, sycl_bin):
     th.start()
     base = dict(os.environ)
     sy = dict(base, LD_LIBRARY_PATH="/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib", SYCL_LAYER_DUMP=dump, SYCL_LAYER_ALL="1", SYCL_CHECK_TIME="1", SYCL_CHECK_NMAX="1", SYCL_CHECK_CASE="zzz")
-    vk = dict(base, GPU_LAYER_DUMP=dump, GPU_CHECK_NMAX="2048")
     try:
         for i, job in enumerate(jobs):
             if job.startswith("sycl"):
@@ -43,7 +41,7 @@ def run_session(out, tag, jobs, dump, vk_bin, sycl_bin):
                     env["SYCL_LAYER_VARIANT"] = job.split(":")[1]
                 cmd = [sycl_bin, model]
             else:
-                env, cmd = vk, [vk_bin, model]
+                raise SystemExit("job " + job)
             path = os.path.join(out, "%s-%s-%d.err" % (job.replace(":", "_"), tag, i))
             p = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, cwd=repo)
             with open(path, "w") as f:
@@ -140,7 +138,7 @@ if __name__ == "__main__":
     if cmd == "run":
         out, tag, jobs = sys.argv[2], sys.argv[3], sys.argv[4:]
         dump = os.path.join(repo, "docs/roadmap/sycl-evidence/Y2/round-2/experts-1314.i32")
-        run_session(out, tag, jobs, dump, os.path.join(repo, "build/y2/vk-tree/build/test_gpu"), os.path.join(repo, "build-sycl/test_sycl_kernels"))
+        run_session(out, tag, jobs, dump, os.path.join(repo, "build/test_sycl_kernels"))
     elif cmd == "summary":
         summary(sys.argv[2], sys.argv[3:])
     else:

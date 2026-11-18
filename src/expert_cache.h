@@ -8,7 +8,7 @@
 // Requests are per layer. Requested experts are pinned until ec_release, so all
 // of a layer's experts are resident together. Eviction is LRU for single-token decodes.
 // During multi-token batches, once the SYCL backend has switched it on with ec_set_quota (not under the
-// governor, and never in the Vulkan build, which keeps the Y4 rules), the cache keeps a per-layer quota
+// governor, and never in a CPU-only build, which keeps the Y4 rules), the cache keeps a per-layer quota
 // q = (slots - 2 * experts per layer) / layers: one pinned layer and one layer's acquire reserve are
 // left out. A batch load takes its victim from a layer holding more than q (the least used expert
 // by ec_set_key, ties the coldest), else the coldest slot; never a pinned, read-ahead or protected
@@ -85,7 +85,7 @@ void ec_set_quota(expert_cache *c, int on);
 // before the first read-ahead call of a batch. An acquire of any other layer first waits for all reads and drops every slot read ahead by
 // ec_prefetch_ahead and every protection, so the rule holds whatever the order of acquires.
 void ec_expect_next(expert_cache *c, int layer);
-// Read-ahead slots dropped by acquires that came out of order (0 in normal passes). Printed at ec_destroy under ENGINE_GPU_TIMING.
+// Read-ahead slots dropped by acquires that came out of order (0 in normal passes). Printed at ec_destroy under SLUICE_GPU_TIMING.
 uint64_t ec_readahead_dropped(const expert_cache *c);
 
 // Changes the cache to hold n slots, at least one layer's worth. Shrinking evicts the
@@ -104,7 +104,7 @@ int ec_repacked(const expert_cache *c);
 
 expert_stats ec_stats(const expert_cache *c);
 
-// SYCL cache memory (ENGINE_SYCL builds). Switched on before ec_create, the cache holds no single region:
+// SYCL cache memory (SLUICE_SYCL builds). Switched on before ec_create, the cache holds no single region:
 // its slots live in pieces of locked anonymous memory imported into Level Zero (64 MiB by default, or one slot if larger; piece_bytes
 // overrides it, 0 = default), each of floor(piece / slot_bytes) whole slots, slot s in piece s / slots_per_piece.
 // A piece is allocated when take_slot first needs a slot in it. A shrink (ec_set_slots) empties the pieces above

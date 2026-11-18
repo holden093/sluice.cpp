@@ -1,13 +1,13 @@
-// SYCL kernels Y3a: rmsnorm, elementwise steps, DeltaNet conv, gated DeltaNet update, rope, routing and the layer combine. Each follows the Vulkan
-// shader of the same name (src/shaders/) and its CPU twin in src/model.c; tests/test_sycl_kernels.cpp checks every layout against the CPU.
+// SYCL kernels Y3a: rmsnorm, elementwise steps, DeltaNet conv, gated DeltaNet update, rope, routing and the layer combine. Each follows the earlier
+// GPU shader of the same name and its CPU twin in src/model.c; tests/test_sycl_kernels.cpp checks every layout against the CPU.
 //
 // Device math: division and sqrt are IEEE-exact with the flags of CMakeLists.txt (-fp-model=precise at the compile, -foffload-fp32-prec-div and
 // -foffload-fp32-prec-sqrt at the link), so 1.0f / sqrt(x) equals the CPU's 1.0f / sqrtf(x). exp_poly is a bit-exact port of ggml's AVX2
-// polynomial (src/quant.c v_exp, where the engine uses it: vec_silu, vec_softmax); exp_acc is the port of the shader's expf stand-in (within
-// 1 ulp of glibc expf, where the engine uses expf). sycl::native::exp and rsqrt are never used.
+// polynomial (src/quant.c v_exp, where sluice uses it: vec_silu, vec_softmax); exp_acc is the port of the shader's expf stand-in (within
+// 1 ulp of glibc expf, where sluice uses expf). sycl::native::exp and rsqrt are never used.
 //
 // Sums of squares (rmsnorm, the L2 norm of the conv, routing) are compensated float sums (error-free additions, ~2^-44 relative) because
-// the CPU sums in double; the "f32" layout sums plain floats as the Vulkan shader does.
+// the CPU sums in double; the "f32" layout sums plain floats as the earlier shader did.
 #include "sycl_kernels.h"
 #include "sycl_dev.hpp"
 #include "sycl_mem.h"
@@ -435,7 +435,7 @@ const RmsVariant rms_variants[] = {
     {"wg256 compensated", rms_wg<256, 1, true, 0>, false},
     {"wg128 float4 compensated", rms_wg<128, 4, true, 0>, true},
     {"sg16 row compensated", rms_sg<true, 1>, false},
-    {"wg256 plain float (Vulkan)", rms_wg<256, 1, false, 0>, false},
+    {"wg256 plain float", rms_wg<256, 1, false, 0>, false},
     {"wg64 float4 compensated", rms_wg<64, 4, true, 0>, true},
     {"wg128 compensated", rms_wg<128, 1, true, 0>, false},
     {"sg16 row float4 compensated", rms_sg<true, 4>, true},

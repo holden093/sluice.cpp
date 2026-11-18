@@ -25,11 +25,11 @@ struct Zombie { void *p; size_t n; double t; };
 std::vector<Zombie> g_zombies; // freed imports whose munmap is deferred
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 // Deferred munmap after zeMemFree, opt-in: the container's driver 1.14.37020 crashes at exit when imported memory is
-// munmapped within about a second of its free; the host driver (26.35, L0 1.17) does not. ENGINE_SYCL_UNMAP_DELAY_MS,
+// munmapped within about a second of its free; the host driver (26.35, L0 1.17) does not. SLUICE_SYCL_UNMAP_DELAY_MS,
 // read once, sets the delay; unset or 0 unmaps at once.
 double unmap_delay() {
     static double d = -1;
-    if (d < 0) { const char *e = getenv("ENGINE_SYCL_UNMAP_DELAY_MS"); d = e ? atof(e) / 1000.0 : 0; }
+    if (d < 0) { const char *e = getenv("SLUICE_SYCL_UNMAP_DELAY_MS"); d = e ? atof(e) / 1000.0 : 0; }
     return d;
 }
 void reap_zombies() { // g_mu held
