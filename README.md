@@ -35,6 +35,14 @@ The default GPU path and `--gpu` run the forward pass with SYCL kernels (`src/sy
 
 Run `build/sluice` with no arguments for the list of options. [docs/runbook.md](docs/runbook.md) goes through setup, the `--stats` output, memory settings and troubleshooting step by step.
 
+## Interactive use
+
+```sh
+build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -i -P chat -c 65536
+```
+
+`-i` holds a multi-turn conversation: each turn adds only its own tokens to the context, replies stream as they are generated, and the last terminal line is a status bar (preset and thinking, context used, generation speed, expert cache hit rate, free RAM, GPU clock). `/help` lists the commands (`/reset`, `/preset NAME`, `/think on|off|show|hide`, `/system TEXT`, `/stats`, `/quit`); Ctrl-C stops a reply. The context is fixed at start with `-c`. Details, the status bar fields and what stays in the context: [docs/runbook.md](docs/runbook.md) section 13.
+
 ## Presets
 
 ```sh

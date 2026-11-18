@@ -11,6 +11,11 @@ chat.assistant_prefix = <|im_start|>assistant\n
 chat.think_on = <think>\n
 chat.think_off = <think>\n\n</think>\n\n
 
+# interactive mode (-i): the optional system turn before the first user turn, and the end of an assistant turn that follows each reply
+chat.system_prefix = <|im_start|>system\n
+chat.system_suffix = <|im_end|>\n
+chat.assistant_suffix = <|im_end|>\n
+
 # --- end-of-turn tokens, looked up by name in the vocabulary (the GGUF's eos token always ends generation too)
 stop_tokens = <|im_end|>, <|endoftext|>
 

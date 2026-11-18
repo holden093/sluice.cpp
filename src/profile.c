@@ -29,6 +29,9 @@ static const struct {
     [PK_THINK_ON] = {"chat.think_on", K_STR},
     [PK_THINK_OFF] = {"chat.think_off", K_STR},
     [PK_STOP_TOKENS] = {"stop_tokens", K_STR},
+    [PK_SYSTEM_PREFIX] = {"chat.system_prefix", K_STR},
+    [PK_SYSTEM_SUFFIX] = {"chat.system_suffix", K_STR},
+    [PK_ASSISTANT_SUFFIX] = {"chat.assistant_suffix", K_STR},
 };
 
 const char *profile_key_name(int key) { return keys[key].name; }

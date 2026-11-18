@@ -5,10 +5,14 @@
 #include "model.h"
 #include "profile.h"
 #include "prompt_cache.h"
+#include "repl.h"
 #include "sampler.h"
 #include "tokenizer.h"
 #include "util.h"
 
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/resource.h>
 
@@ -17,9 +21,9 @@
 #define PROMPT_CACHE_INTERVAL 128
 
 typedef struct {
-    const char *preset;
+    const char *preset, *system;
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
-    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
+    int interactive, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib;
     float temp, top_p, min_p, presence, draft_p_min;
@@ -30,6 +34,9 @@ typedef struct {
 static void usage(void) {
     fprintf(stderr,
         "usage: sluice -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
+        "  -i, --interactive   a conversation in the terminal: no -p, -f or --tokens (docs/runbook.md section 13); /help lists the commands\n"
+        "  --system TEXT       with -i: the system prompt (/system changes it)\n"
+        "  --status on|off     with -i: the status bar on the last terminal line (default on, only on a terminal; off also stops all escape sequences)\n"
         "  --chat              wrap the prompt in the chat template\n"
         "  --cpu               decode on the CPU only (default: the integrated GPU, see --gpu)\n"
         "  --gpu               decode on the integrated GPU, the default; experts still stream from NVMe\n"
@@ -85,7 +92,15 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "-f")) a.prompt_file = VAL();
         else if (!strcmp(s, "--tokens")) a.tokens_file = VAL();
         else if (!strcmp(s, "--chat")) a.chat = 1;
-        else if (!strcmp(s, "-n")) a.n_predict = atoi(VAL());
+        else if (!strcmp(s, "-i") || !strcmp(s, "--interactive")) a.interactive = 1;
+        else if (!strcmp(s, "--system")) a.system = VAL();
+        else if (!strcmp(s, "--status")) {
+            const char *v = VAL();
+            if (!strcmp(v, "on")) a.status_off = 0;
+            else if (!strcmp(v, "off")) a.status_off = 1;
+            else die("--status takes on or off, not '%s'", v);
+        }
+        else if (!strcmp(s, "-n")) { a.n_predict = atoi(VAL()); a.n_given = 1; }
         else if (!strcmp(s, "-c")) a.n_ctx = atoi(VAL());
         else if (!strcmp(s, "-b")) a.n_ubatch = atoi(VAL());
         else if (!strcmp(s, "-t")) a.n_threads = atoi(VAL());
@@ -127,7 +142,11 @@ static args parse_args(int argc, char **argv) {
         else usage();
 #undef VAL
     }
-    if (!a.model || (!a.prompt && !a.prompt_file && !a.tokens_file)) usage();
+    if (!a.model || (!a.interactive && !a.prompt && !a.prompt_file && !a.tokens_file)) usage();
+    if (a.interactive && (a.prompt || a.prompt_file || a.tokens_file || a.chat || a.dump_tokens || a.dump_logits || a.dump_layers || a.dump_experts || a.dump_attn || a.dump_kv || a.dump_mtp ||
+                          a.prompt_cache_path || a.counts_path || a.preload_mib || a.warm_tokens || a.fill_context))
+        die("-i cannot be used with -p, -f, --tokens, --chat, --dump-*, --prompt-cache, --expert-counts, --preload-mib, --warm-tokens or --bench-fill-context");
+    if (!a.interactive && (a.system || a.status_off)) die("--system and --status need -i");
     if (a.fill_context && (a.dump_logits || a.dump_layers || a.dump_experts))
         die("--bench-fill-context makes results meaningless, so it cannot be used with --dump-*");
     if (a.prompt_cache_path && (a.warm_tokens || a.fill_context))
@@ -321,6 +340,73 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
     fprintf(stderr, "peak rss    %.2f GiB\n", (double)ru.ru_maxrss / (1 << 20));
 }
 
+// Loads the model and, with --mem-target-gib, starts the memory governor. Shared by the one-shot run and -i.
+static model *open_model(const args *a, const gguf *g, mem_tick *mt) {
+    model_params mp = {.n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch, .expert_cache_bytes = a->cache_mib << 20, .n_threads = a->n_threads, .mtp = a->draft_max > 0 || a->dump_mtp, .draft_max = a->draft_max, .gpu = a->gpu, .dump_attn = a->dump_attn != NULL,
+                      .fixed_cache = a->mem_target_gib <= 0};
+    model *m = model_load(a->model, g, &mp);
+    *mt = (mem_tick){.m = m};
+    if (a->mem_target_gib > 0) {
+        size_t min_cache, max_cache;
+        model_cache_limits(m, &min_cache, &max_cache);
+        gov_init(&mt->g, (size_t)(a->mem_target_gib * (double)(1 << 30)), min_cache, max_cache);
+        mt->min_budget = max_cache;
+        mem_tick_fn(mt);
+        model_set_tick(m, mem_tick_fn, mt);
+    }
+    return m;
+}
+
+typedef struct {
+    const args *a;
+    const gguf *g;
+} preset_ctx;
+
+static int change_preset(void *ctx, const char *name, settings *out, char *err, size_t errsz) {
+    const preset_ctx *p = ctx;
+    settings probe;
+    if (profile_resolve_default(p->g, name, &probe, err, errsz)) return -1; // an unknown preset is a message, not the end of the session
+    settings_free(&probe);
+    args b = *p->a;
+    b.preset = name;
+    resolve_settings(&b, p->g, out);
+    return 0;
+}
+
+static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) {
+    if (a->mem_target_gib > 0) a->cache_mib = (size_t)(a->mem_target_gib * 1024);
+    if (!a->n_given) a->n_predict = INT_MAX; // a reply ends at a stop token, Ctrl-C or a full context
+    // Ctrl-C and window resizes are for the main thread: blocked while the pool, reader and allocator threads are created, which inherit the mask.
+    sigset_t sigs, old_sigs;
+    sigemptyset(&sigs);
+    sigaddset(&sigs, SIGINT);
+    sigaddset(&sigs, SIGWINCH);
+    pthread_sigmask(SIG_BLOCK, &sigs, &old_sigs);
+    mem_tick mt;
+    model *m = open_model(a, g, &mt);
+    pthread_sigmask(SIG_SETMASK, &old_sigs, NULL);
+    const int nv = model_n_vocab(m);
+    float *logits = xaligned((size_t)nv * 4);
+    sampler_scored *sbuf = xmalloc((size_t)nv * sizeof *sbuf);
+    sampler smp;
+    sampler_init(&smp, a->temp, a->top_k, a->top_p, a->seed);
+    sampler_set_min_p(&smp, a->min_p);
+    sampler_set_presence(&smp, a->presence);
+    preset_ctx pc = {a, g};
+    repl_cfg c = {.m = m, .tk = tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = st, .preset = a->preset, .system = a->system, .n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch,
+                  .n_predict = a->n_predict, .draft_max = a->draft_max, .cache_mib = a->cache_mib, .draft_p_min = a->draft_p_min, .ignore_eos = a->ignore_eos, .stats = a->stats,
+                  .status = !a->status_off, .set_preset = change_preset, .set_preset_ctx = &pc};
+    repl_run(&c);
+    sampler_free(&smp);
+    settings_free(st);
+    free(sbuf);
+    free(logits);
+    model_free(m);
+    tokenizer_free(tk);
+    gguf_close((gguf *)g);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     args a = parse_args(argc, argv);
 
@@ -338,6 +424,8 @@ int main(int argc, char **argv) {
         }
         free(names);
     }
+
+    if (a.interactive) return run_interactive(&a, g, tk, &st);
 
     int *ids, n_ids;
     if (a.tokens_file) {
@@ -376,19 +464,8 @@ int main(int argc, char **argv) {
     if (a.warm_tokens > a.n_ctx) die("--warm-tokens %d exceeds context %d", a.warm_tokens, a.n_ctx);
 
     if (a.mem_target_gib > 0) a.cache_mib = (size_t)(a.mem_target_gib * 1024);
-    model_params mp = {.n_ctx = a.n_ctx, .n_ubatch = a.n_ubatch, .expert_cache_bytes = a.cache_mib << 20, .n_threads = a.n_threads, .mtp = a.draft_max > 0 || a.dump_mtp, .draft_max = a.draft_max, .gpu = a.gpu, .dump_attn = a.dump_attn != NULL,
-                      .fixed_cache = a.mem_target_gib <= 0};
-    model *m = model_load(a.model, g, &mp);
-
-    mem_tick mt = {.m = m};
-    if (a.mem_target_gib > 0) {
-        size_t min_cache, max_cache;
-        model_cache_limits(m, &min_cache, &max_cache);
-        gov_init(&mt.g, (size_t)(a.mem_target_gib * (double)(1 << 30)), min_cache, max_cache);
-        mt.min_budget = max_cache;
-        mem_tick_fn(&mt);
-        model_set_tick(m, mem_tick_fn, &mt);
-    }
+    mem_tick mt;
+    model *m = open_model(&a, g, &mt);
     double t_load = now_sec() - t0;
 
     const uint64_t identity = gguf_identity(g);
