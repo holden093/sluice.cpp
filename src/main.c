@@ -3,6 +3,7 @@
 #include "governor.h"
 #include <time.h>
 #include "model.h"
+#include "profile.h"
 #include "prompt_cache.h"
 #include "sampler.h"
 #include "tokenizer.h"
@@ -16,11 +17,13 @@
 #define PROMPT_CACHE_INTERVAL 128
 
 typedef struct {
+    const char *preset;
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
-    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
+    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib;
-    float temp, top_p, draft_p_min;
+    float temp, top_p, min_p, presence, draft_p_min;
+    unsigned given; // bit PK_x: the flag was on the command line, so it wins over every profile layer
     uint64_t seed;
 } args;
 
@@ -34,14 +37,18 @@ static void usage(void) {
         "  -c N                context size (default 32768)\n"
         "  -b N                prompt batch size (default 2048)\n"
         "  -t N                threads (default 8)\n"
-        "  --cache-mib N       expert cache in MiB (default 6144)\n"
-        "  --temp F            temperature, 0 for greedy (default 0.6)\n"
-        "  --top-k N           (default 20)\n"
-        "  --top-p F           (default 0.95)\n"
+        "  --cache-mib N       expert cache in MiB (default: the preset's, else 6144)\n"
+        "  -P, --preset NAME   settings of a preset of the model's profile and the source of each value; the flags below override\n"
+        "                      the preset. The presets come from the model's profile; an unknown name lists them (docs/runbook.md section 12)\n"        "  --temp F            temperature, 0 for greedy (default: the model's profile and GGUF)\n"
+        "  --top-k N           (default: the model's profile and GGUF)\n"
+        "  --top-p F           (default: the model's profile and GGUF)\n"
+        "  --min-p F           drop tokens below F times the best token's probability, 0 is off (default: the profile)\n"
+        "  --presence-penalty F  subtract F from the logit of each of the last 64 generated tokens, once per distinct token (default: the profile)\n"
+        "  --think on|off      with --chat: leave the thinking block open (on) or closed and empty (off) (default: the profile)\n"
         "  --seed N            (default 1)\n"
         "  --ignore-eos        keep generating past end of turn, for benchmarks\n"
         "  --stats             print memory and per-stage timing to stderr\n"
-        "  --draft-max N       draft up to N tokens per step with the MTP head (default 0, off; at most 62)\n"
+        "  --draft-max N       draft up to N tokens per step with the MTP head (default: the profile, 0 = off; at most 62)\n"
         "  --draft-p-min F     stop a draft below this top probability (default 0, as in llama.cpp)\n"
         "  --dump-mtp FILE     for each generated token, write 3 draft steps of logits and h (raw F32)\n"
         "  --mem-target-gib F  keep the whole process near this size, shrinking the expert\n"
@@ -69,8 +76,7 @@ static void usage(void) {
 }
 
 static args parse_args(int argc, char **argv) {
-    args a = {.n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .top_k = 20,
-              .cache_mib = 6144, .gpu = 1, .temp = 0.6f, .top_p = 0.95f, .draft_p_min = 0.0f, .seed = 1};
+    args a = {.n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
@@ -83,14 +89,24 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "-c")) a.n_ctx = atoi(VAL());
         else if (!strcmp(s, "-b")) a.n_ubatch = atoi(VAL());
         else if (!strcmp(s, "-t")) a.n_threads = atoi(VAL());
-        else if (!strcmp(s, "--cache-mib")) a.cache_mib = (size_t)atoll(VAL());
-        else if (!strcmp(s, "--temp")) a.temp = (float)atof(VAL());
-        else if (!strcmp(s, "--top-k")) a.top_k = atoi(VAL());
-        else if (!strcmp(s, "--top-p")) a.top_p = (float)atof(VAL());
+        else if (!strcmp(s, "--cache-mib")) { a.cache_mib = (size_t)atoll(VAL()); a.given |= 1u << PK_CACHE_MIB; }
+        else if (!strcmp(s, "--preset") || !strcmp(s, "-P")) a.preset = VAL();
+        else if (!strcmp(s, "--temp")) { a.temp = (float)atof(VAL()); a.given |= 1u << PK_TEMP; }
+        else if (!strcmp(s, "--top-k")) { a.top_k = atoi(VAL()); a.given |= 1u << PK_TOP_K; }
+        else if (!strcmp(s, "--top-p")) { a.top_p = (float)atof(VAL()); a.given |= 1u << PK_TOP_P; }
+        else if (!strcmp(s, "--min-p")) { a.min_p = (float)atof(VAL()); a.given |= 1u << PK_MIN_P; }
+        else if (!strcmp(s, "--presence-penalty")) { a.presence = (float)atof(VAL()); a.given |= 1u << PK_PRESENCE; }
+        else if (!strcmp(s, "--think")) {
+            const char *v = VAL();
+            if (!strcmp(v, "on")) a.think = 1;
+            else if (!strcmp(v, "off")) a.think = 0;
+            else die("--think takes on or off, not '%s'", v);
+            a.given |= 1u << PK_THINK;
+        }
         else if (!strcmp(s, "--seed")) a.seed = (uint64_t)atoll(VAL());
         else if (!strcmp(s, "--ignore-eos")) a.ignore_eos = 1;
         else if (!strcmp(s, "--stats")) a.stats = 1;
-        else if (!strcmp(s, "--draft-max")) a.draft_max = atoi(VAL());
+        else if (!strcmp(s, "--draft-max")) { a.draft_max = atoi(VAL()); a.given |= 1u << PK_DRAFT_MAX; }
         else if (!strcmp(s, "--draft-p-min")) a.draft_p_min = (float)atof(VAL());
         else if (!strcmp(s, "--dump-mtp")) a.dump_mtp = VAL();
         else if (!strcmp(s, "--mem-target-gib")) a.mem_target_gib = atof(VAL());
@@ -111,7 +127,6 @@ static args parse_args(int argc, char **argv) {
         else usage();
 #undef VAL
     }
-    if (a.draft_max > MODEL_MAX_DRAFT) die("--draft-max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", a.draft_max, MODEL_MAX_DRAFT);
     if (!a.model || (!a.prompt && !a.prompt_file && !a.tokens_file)) usage();
     if (a.fill_context && (a.dump_logits || a.dump_layers || a.dump_experts))
         die("--bench-fill-context makes results meaningless, so it cannot be used with --dump-*");
@@ -119,6 +134,34 @@ static args parse_args(int argc, char **argv) {
         die("--prompt-cache cannot be used with --warm-tokens or --bench-fill-context");
     if (a.preload_mib && !a.counts_path && !a.prompt_cache_path) die("--preload-mib needs --expert-counts or --prompt-cache");
     return a;
+}
+
+// Layers 1-3 and the preset from the model's profile files, then the flags (the last word). Fills the profile-driven fields of a.
+static void resolve_settings(args *a, const gguf *g, settings *st) {
+    char err[2048];
+    if (profile_resolve_default(g, a->preset, st, err, sizeof err)) die("%s", err);
+    static const struct { int key; const char *flag; } flags[] = {{PK_TEMP, "--temp"}, {PK_TOP_K, "--top-k"}, {PK_TOP_P, "--top-p"}, {PK_MIN_P, "--min-p"},
+        {PK_PRESENCE, "--presence-penalty"}, {PK_DRAFT_MAX, "--draft-max"}, {PK_CACHE_MIB, "--cache-mib"}, {PK_THINK, "--think"}};
+    const double flag_value[PK_N_NUM] = {[PK_TEMP] = a->temp, [PK_TOP_K] = a->top_k, [PK_TOP_P] = a->top_p, [PK_MIN_P] = a->min_p, [PK_PRESENCE] = a->presence,
+                                         [PK_DRAFT_MAX] = a->draft_max, [PK_CACHE_MIB] = (double)a->cache_mib, [PK_THINK] = a->think};
+    for (size_t i = 0; i < sizeof flags / sizeof *flags; i++) {
+        char src[64];
+        snprintf(src, sizeof src, "flag %s", flags[i].flag);
+        if (a->given & (1u << flags[i].key)) settings_set_num(st, flags[i].key, flag_value[flags[i].key], src);
+    }
+    a->temp = (float)st->v[PK_TEMP].num;
+    a->top_k = (int)st->v[PK_TOP_K].num;
+    a->top_p = (float)st->v[PK_TOP_P].num;
+    a->min_p = (float)st->v[PK_MIN_P].num;
+    a->presence = (float)st->v[PK_PRESENCE].num;
+    a->draft_max = (int)st->v[PK_DRAFT_MAX].num;
+    a->cache_mib = (size_t)st->v[PK_CACHE_MIB].num;
+    a->think = st->v[PK_THINK].num != 0;
+    if (a->draft_max > MODEL_MAX_DRAFT) die("--draft-max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", a->draft_max, MODEL_MAX_DRAFT);
+    if (a->preset) {
+        fprintf(stderr, "sluice: preset %s, effective settings and where each comes from:\n", a->preset);
+        settings_print(st, stderr);
+    }
 }
 
 static char *read_text(const char *path, size_t *len) {
@@ -283,7 +326,18 @@ int main(int argc, char **argv) {
 
     double t0 = now_sec();
     gguf *g = gguf_open(a.model);
+    settings st;
+    resolve_settings(&a, g, &st);
     tokenizer *tk = tokenizer_create(g);
+    if (st.v[PK_STOP_TOKENS].str) {
+        char *names = xstrdup(st.v[PK_STOP_TOKENS].str);
+        for (char *save, *tok = strtok_r(names, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            while (*tok == ' ') tok++;
+            for (char *e = tok + strlen(tok); e > tok && e[-1] == ' ';) *--e = 0;
+            if (*tok) tokenizer_add_stop(tk, tok);
+        }
+        free(names);
+    }
 
     int *ids, n_ids;
     if (a.tokens_file) {
@@ -294,11 +348,13 @@ int main(int argc, char **argv) {
         if (a.prompt_file) text = read_text(a.prompt_file, &len);
         else { text = xstrdup(a.prompt); len = strlen(text); }
         if (a.chat) {
-            static const char pre[] = "<|im_start|>user\n";
-            static const char post[] = "<|im_end|>\n<|im_start|>assistant\n<think>\n";
-            size_t total = sizeof pre - 1 + len + sizeof post - 1;
+            const char *pre = st.v[PK_USER_PREFIX].str, *suffix = st.v[PK_USER_SUFFIX].str, *asst = st.v[PK_ASSISTANT_PREFIX].str;
+            const char *think = st.v[a.think ? PK_THINK_ON : PK_THINK_OFF].str;
+            if (!pre || !suffix || !asst || !think)
+                die("--chat needs chat.user_prefix, chat.user_suffix, chat.assistant_prefix, chat.think_on and chat.think_off in the model's profile");
+            size_t total = strlen(pre) + len + strlen(suffix) + strlen(asst) + strlen(think);
             char *w = xmalloc(total + 1);
-            snprintf(w, total + 1, "%s%s%s", pre, text, post);
+            snprintf(w, total + 1, "%s%s%s%s%s", pre, text, suffix, asst, think);
             free(text);
             text = w;
             len = total;
@@ -360,6 +416,8 @@ int main(int argc, char **argv) {
     sampler_scored *sbuf = xmalloc((size_t)nv * sizeof *sbuf);
     sampler smp;
     sampler_init(&smp, a.temp, a.top_k, a.top_p, a.seed);
+    sampler_set_min_p(&smp, a.min_p);
+    sampler_set_presence(&smp, a.presence);
 
     if (a.warm_tokens > 0) {
         const int n_warm_prompt = a.warm_tokens < n_ids ? a.warm_tokens : n_ids;
@@ -436,6 +494,7 @@ int main(int argc, char **argv) {
                 fflush(stdout);
             }
             n_gen++;
+            sampler_accept(&smp, tok); // the presence penalty sees what was emitted, never a rejected draft
             if (n_gen >= a.n_predict) break;
 
             // Draft from the head, starting at the token that is about to be decoded.
@@ -477,7 +536,7 @@ int main(int argc, char **argv) {
                     fwrite(piece, 1, w, stdout);
                     fflush(stdout);
                 }
-                if (!done) n_gen++;
+                if (!done) { n_gen++; sampler_accept(&smp, next); }
                 if (done) break;
             }
             if (r < n_draft) model_rollback(m, n_draft - r);
@@ -506,6 +565,7 @@ int main(int argc, char **argv) {
         int tok = sampler_sample(&smp, logits, nv, sbuf);
         t_sampling += now_sec() - ts;
         if (!a.ignore_eos && tokenizer_is_eog(tk, tok)) break;
+        sampler_accept(&smp, tok);
         if (!a.fill_context) {
             size_t w = tokenizer_decode(tk, tok, piece, sizeof piece);
             fwrite(piece, 1, w, stdout);
@@ -564,6 +624,8 @@ int main(int argc, char **argv) {
         fclose(f);
     }
     free(ids);
+    sampler_free(&smp);
+    settings_free(&st);
     free(sbuf);
     free(logits);
     model_free(m);

@@ -319,3 +319,84 @@ tools/sycl/sweep_selftest.sh                        # no root: safety self-test 
 ```
 
 Safety: during the run it writes only `constraint_0/1_power_limit_uw` (PL1/PL2) of the two zones, each write read back at once (a refusal or a mismatch aborts and restores); the restore also writes back every value it saved, that is the PL4, the time windows and `enabled` as well, with the values it found. Before the first write it saves the values found (zones resolved to their `/sys/devices` directory and name) in a root-owned 0700 directory under `/var/lib/sluice-sweep`, validates the file with the restore script's own check, and runs root-owned copies of its two scripts. It restores on normal end, error, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT (signals are ignored during the restore), refuses a restore file that is not root-owned, is a symlink or group/world-writable, or has any path outside the whitelist. Sluice and all measurements run as your user; root only reads `energy_uj` and writes those files and its own state directories. If something else (thermald) rewrites the limits twice in one limit block, the sweep stops and restores. thermald was stopped by you for the 2026-11-17 run and restarted after it; stop it the same way before a new run if you want the same conditions.
+
+## 12. Presets and model profiles
+
+`-P NAME` / `--preset NAME` selects a preset: a named set of sampling, thinking, drafting and cache settings. The presets and every other model-specific value (the chat template, the thinking switch, the end-of-turn token names, the plain sampling defaults) are data in a profile file named after the GGUF's `general.architecture`, not code. A model whose architecture has no profile is refused with a message; there is no fallback to the Qwen profile.
+
+```sh
+build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -P coder --chat -p "Write a function that reverses a list." --stats
+```
+
+`--preset` prints each effective value and the layer it came from on stderr, once, before the model loads:
+
+```
+sluice: preset coder, effective settings and where each comes from:
+  temp              0.6      <- /path/to/profiles/qwen35moe.profile [preset coder]
+  draft_max         1        <- /path/to/profiles/qwen35moe.profile [preset coder]
+  ...
+```
+
+### The presets of `profiles/qwen35moe.profile`
+
+| Preset | Thinking | temp | top-p | top-k | min-p | presence penalty | `--draft-max` | `--cache-mib` |
+|---|---|---|---|---|---|---|---|---|
+| `coder` | on | 0.6 | 0.95 | 20 | 0 | 0 | 1 | 8192 |
+| `planner` | on | 1.0 | 0.95 | 20 | 0 | 0 | 0 | 8192 |
+| `chat` | off | 0.7 | 0.8 | 20 | 0 | 1.5 | 0 | 8192 |
+
+The values are unsloth's recommended settings for this model (thinking precise coding; thinking general; non-thinking general), `--draft-max 1` for code (Y5e: +14-17% on code, -5% on prose) and the 8192 MiB cache of section 11. A preset does not turn `--chat` on: thinking and the template matter only with `--chat`.
+
+### Flags
+
+- `--temp F`, `--top-k N`, `--top-p F`, `--min-p F` (0 = off; llama.cpp's rule: keep tokens with logit >= best logit + ln(F)), `--presence-penalty F` (llama.cpp's rule with a repeat penalty of 1 and a frequency penalty of 0: F is subtracted once from the logit of every distinct token among the last 64 generated tokens, before top-k; the prompt is not in the window, because vLLM and SGLang, the servers Qwen's recommended presence penalty of 1.5 comes from, apply it to the generated tokens only, whereas llama.cpp's window also holds the last prompt tokens, so its first 64 generated tokens would be penalized differently; accepted drafts count, rejected ones do not), `--think on|off`, `--draft-max N`, `--cache-mib N`: each overrides the preset or the profile value, and `--preset` shows it as `flag --NAME`. The presence penalty is applied on the CPU in the sampler, also with `--temp 0`. With `--draft-max`, the draft token stays the argmax of the MTP head (the penalty is not applied to it); verification samples the main model's rows with the penalized sampler, so the output keeps the no-draft token sequence when the logits are equal.
+- `--think off` (with `--chat`) ends the prompt with the template's closed empty block `<think>\n\n</think>\n\n` instead of the open `<think>\n`.
+
+### Layers (each overrides the one below it)
+
+Plain values, lowest to highest:
+
+1. Built-in neutral fallbacks, used only when nothing below gives a value: temp 1, top-k 0 (off), top-p 1, min-p 0, presence penalty 0, `--draft-max` 0, `--cache-mib` 6144, thinking on.
+2. The architecture profile's top-level keys (plain defaults, the chat template pieces, `stop_tokens`).
+3. The GGUF's `general.sampling.temp`, `top_k`, `top_p`, `min_p`, when present (this model: temp 1.0, top-p 0.95, top-k 20).
+4. The per-model profile's top-level keys.
+
+Presets, lowest to highest: the architecture profile's `[preset NAME]` section, then the per-model profile's `[preset NAME]` section.
+
+**A chosen preset's values beat all plain values (1-4); command-line flags beat everything.** (Layer 5, the user's config file of step C1, will go between the plain values and the flags.) So a plain value in a per-model file changes a model's behaviour only for the keys a chosen preset does not set. The shipped presets set temp, top-p, top-k, min-p, presence penalty, `--draft-max`, `--cache-mib` and thinking; to change a preset for one model, its per-model file carries its own `[preset NAME]` section.
+
+Without `--preset` the result is the plain values plus the flags: thinking on, no drafting, temp 1.0 / top-p 0.95 / top-k 20 from the GGUF. (Before profiles the plain default temperature was 0.6, main.c's own value; it is now the model's recommended 1.0. Runs with `--temp 0` are unaffected.) The printed source of each value is the profile file path with `[default]` or `[preset NAME]`, `gguf general.sampling.KEY`, `built-in fallback` or `flag --NAME`.
+
+Example, `profiles/qwen35moe/Qwen3.6-35B-A3B.profile` (the model's `general.basename`):
+
+```
+# plain: applies when no preset is chosen (and to keys no chosen preset sets)
+top_k = 40
+# changes the coder preset for this model only
+[preset coder]
+temp = 0.5
+top_k = 40
+```
+
+With `-P coder`, `temp` is 0.5 from `qwen35moe/Qwen3.6-35B-A3B.profile [preset coder]` and `top_k` is 40 from the same section; the plain `top_k = 40` alone would not have changed `coder`'s top-k of 20. Tests: `profile` and `presets` (a per-model `[preset coder]` value beats the architecture preset; a per-model plain value does not beat the preset).
+
+### Where profiles are found
+
+Search order for `<architecture>.profile` (for example `qwen35moe.profile`): if `SLUICE_PROFILE_DIR` is set, only that directory (an empty directory therefore gives the "no profile" error); otherwise `<directory of the running binary>/../share/sluice/profiles` if it exists (found through `/proc/self/exe`; `cmake --install --prefix P` lays out `P/bin/sluice` and `P/share/sluice/profiles`, so a binary installed under any prefix finds its own profiles, whatever the configure-time prefix), then the source tree's `profiles/` recorded at build time (what a build-tree binary uses). The per-model profile is looked for in the same directory as `<architecture>/<name>.profile`, `<name>` being the first that exists of `<basename>-<finetune>`, `<basename>`, `<size_label>` (the GGUF's `general.basename`, `general.finetune`, `general.size_label`; names with `/` are skipped).
+
+### File format
+
+`key = value` lines; `#` starts a whole-line comment (a trailing `# ...` becomes part of the value, and is an error for numbers); blank lines are ignored; `[preset NAME]` starts a preset section (keys before the first section are the plain defaults). String values understand `\n`, `\t` and `\\`. Keys: `temp`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `draft_max`, `cache_mib` (numbers; `top_k`, `draft_max` and `cache_mib` are whole), `think` (`on` or `off`); only in the top level: `chat.user_prefix`, `chat.user_suffix`, `chat.assistant_prefix`, `chat.think_on`, `chat.think_off` (the prompt of `--chat` is `user_prefix + text + user_suffix + assistant_prefix + think_on|think_off`), `stop_tokens` (comma-separated vocabulary texts; the GGUF's eos token always stops generation too, a name the vocabulary lacks is fatal). Errors name the file and line (`qwen35moe.profile:12: temp: 'abc' is not a number`): an unknown key or section, a line without `=`, a duplicate key or preset, a bad number or `on`/`off`, a bad escape, a string key inside a preset. A per-model file may only override presets the architecture profile defines.
+
+### Add a per-model override
+
+To change one value for one model, create `profiles/qwen35moe/Qwen3.6-35B-A3B.profile` (the `general.basename` of the GGUF) with only what differs:
+
+```
+top_k = 40
+[preset coder]
+temp = 0.5
+```
+
+None is shipped. The layer rules above say where a value must go (a preset's keys belong in the `[preset NAME]` section).
+

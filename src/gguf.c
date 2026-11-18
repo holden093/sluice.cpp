@@ -173,6 +173,17 @@ float gguf_f32(const gguf *g, const char *key) {
     return v;
 }
 
+char *gguf_string(const gguf *g, const char *key) {
+    const gguf_kv *kv = gguf_find_kv(g, key);
+    if (!kv || kv->type != 8) return NULL;
+    uint64_t n;
+    memcpy(&n, kv->data, 8);
+    char *s = xmalloc(n + 1);
+    memcpy(s, kv->data + 8, n);
+    s[n] = 0;
+    return s;
+}
+
 void gguf_string_array(const gguf_kv *kv, const uint8_t **out) {
     const uint8_t *p = kv->data;
     for (uint64_t i = 0; i < kv->n; i++) {

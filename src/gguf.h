@@ -43,6 +43,8 @@ const gguf_kv *gguf_find_kv(const gguf *g, const char *key);
 const gguf_tensor *gguf_find_tensor(const gguf *g, const char *name);
 uint32_t gguf_u32(const gguf *g, const char *key);
 float gguf_f32(const gguf *g, const char *key);
+// A string value as a malloc'd C string, or NULL if the key is absent or not a string.
+char *gguf_string(const gguf *g, const char *key);
 
 // Hash of the file size and all metadata, which includes every tensor's type and offset.
 uint64_t gguf_identity(const gguf *g);

@@ -29,7 +29,8 @@ struct tokenizer {
     table tokens, merges;
     int *specials;
     int n_specials;
-    int eos, im_end, endoftext;
+    int eos;
+    int stop[TOKENIZER_MAX_STOP], n_stop;
     uint8_t byte_to_cp[256][3];
     uint8_t byte_to_cp_len[256];
     int16_t cp_to_byte[512];
@@ -131,8 +132,6 @@ tokenizer *tokenizer_create(const gguf *g) {
     qsort_r(t->specials, (size_t)t->n_specials, sizeof(int), cmp_special_len, t);
 
     t->eos = (int)gguf_u32(g, "tokenizer.ggml.eos_token_id");
-    t->im_end = table_get(&t->tokens, "<|im_end|>", 10);
-    t->endoftext = table_get(&t->tokens, "<|endoftext|>", 13);
 
     init_byte_map(t);
     return t;
@@ -149,8 +148,17 @@ void tokenizer_free(tokenizer *t) {
 
 int tokenizer_lookup(const tokenizer *t, const char *text) { return table_get(&t->tokens, text, strlen(text)); }
 
+void tokenizer_add_stop(tokenizer *t, const char *name) {
+    const int id = tokenizer_lookup(t, name);
+    if (id < 0) die("stop token '%s' (from the model profile) is not in the vocabulary", name);
+    if (t->n_stop == TOKENIZER_MAX_STOP) die("more than %d stop tokens", TOKENIZER_MAX_STOP);
+    t->stop[t->n_stop++] = id;
+}
+
 int tokenizer_is_eog(const tokenizer *t, int token) {
-    return token == t->eos || token == t->im_end || token == t->endoftext;
+    if (token == t->eos) return 1;
+    for (int i = 0; i < t->n_stop; i++) if (token == t->stop[i]) return 1;
+    return 0;
 }
 
 static uint32_t cpt_flags(uint32_t cp) {

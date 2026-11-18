@@ -119,7 +119,7 @@ endif()
 
 set(SLUICE_SOURCES
     src/util.c src/gguf.c src/tables.c src/quant.c src/tokenizer.c
-    src/pool.c src/expert_cache.c src/model.c src/sampler.c src/prompt_cache.c src/governor.c)
+    src/pool.c src/expert_cache.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c)
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
@@ -136,6 +136,10 @@ endif()
 
 add_library(sluicecore STATIC ${SLUICE_SOURCES})
 target_include_directories(sluicecore PUBLIC src)
+# Where src/profile.c looks for profiles (docs/runbook.md section 12): $SLUICE_PROFILE_DIR; else <binary dir>/../share/sluice/profiles when it
+# exists (the layout of cmake --install, wherever the prefix is); else the source tree's profiles/ recorded here.
+target_compile_definitions(sluicecore PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
+install(DIRECTORY profiles/ DESTINATION share/sluice/profiles)
 target_link_libraries(sluicecore PUBLIC ${SLUICE_LIBS})
 if(SLUICE_SYCL)
     target_include_directories(sluicecore PUBLIC ${SLUICE_ZE_INCLUDE})
@@ -166,6 +170,9 @@ endif()
 
 add_executable(sluice src/main.c)
 target_link_libraries(sluice PRIVATE sluicecore)
+# The binary keeps the oneAPI library directories it was linked with (CMAKE_BUILD_RPATH) as its RPATH once installed.
+set_target_properties(sluice PROPERTIES INSTALL_RPATH "${CMAKE_BUILD_RPATH}")
+install(TARGETS sluice RUNTIME DESTINATION bin)
 
 enable_testing()
 
@@ -186,6 +193,16 @@ add_executable(test_sampler tests/test_sampler.c)
 target_compile_options(test_sampler PRIVATE -UNDEBUG)
 target_link_libraries(test_sampler PRIVATE sluicecore)
 add_test(NAME sampler COMMAND test_sampler)
+
+add_executable(test_sampler_penalty tests/test_sampler_penalty.c)
+target_compile_options(test_sampler_penalty PRIVATE -UNDEBUG)
+target_link_libraries(test_sampler_penalty PRIVATE sluicecore)
+add_test(NAME sampler_penalty COMMAND test_sampler_penalty)
+
+add_executable(test_profile tests/test_profile.c)
+target_compile_options(test_profile PRIVATE -UNDEBUG)
+target_link_libraries(test_profile PRIVATE sluicecore)
+add_test(NAME profile COMMAND test_profile ${CMAKE_BINARY_DIR}/profile_test)
 
 add_executable(test_governor tests/test_governor.c)
 target_compile_options(test_governor PRIVATE -UNDEBUG)
@@ -223,6 +240,8 @@ if(SLUICE_TEST_MODEL)
     target_compile_options(test_prompt_cache PRIVATE -UNDEBUG)
     target_link_libraries(test_prompt_cache PRIVATE sluicecore)
     add_test(NAME prompt_cache COMMAND test_prompt_cache ${SLUICE_TEST_MODEL})
+    add_test(NAME presets COMMAND ${CMAKE_SOURCE_DIR}/tests/test_presets.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+    add_test(NAME install_profiles COMMAND ${CMAKE_SOURCE_DIR}/tests/test_install.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     add_test(NAME draft62 COMMAND ${CMAKE_SOURCE_DIR}/tests/test_draft62.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     add_test(NAME cli
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_cli.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})

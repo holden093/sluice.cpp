@@ -35,6 +35,14 @@ The default GPU path and `--gpu` run the forward pass with SYCL kernels (`src/sy
 
 Run `build/sluice` with no arguments for the list of options. [docs/runbook.md](docs/runbook.md) goes through setup, the `--stats` output, memory settings and troubleshooting step by step.
 
+## Presets
+
+```sh
+build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -P coder -p "Write a function that reverses a list." --chat
+```
+
+`-P coder|planner|chat` loads a preset of the model's profile (`profiles/qwen35moe.profile`: sampling, thinking on or off, `--draft-max`, `--cache-mib 8192`) and prints each value with its source; flags override it. Values, layers and how to override them per model: [docs/runbook.md](docs/runbook.md) section 12.
+
 ## Recommended settings
 
 ```sh
