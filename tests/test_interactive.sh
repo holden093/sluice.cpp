@@ -205,6 +205,25 @@ for sc in bar sigint_reply sigint_prompt sigint_prompt sigint_prompt sigint_prom
     check "pty $sc" "${PIPESTATUS[0]}"
 done
 
+# 12b. The line editor under a pseudo-terminal (keys, collapsed pastes, /paste, /file, resize, stdin a pipe, restore on every exit path), and the
+# token ids of each editor session equal those of the same messages typed in a piped session (pty_drive.py writes ed_NAME.piped and ed_NAME.pty.ids).
+for sc in ed_keys ed_paste ed_thresh ed_slash ed_slash_short ed_ctl ed_cmd_mixed ed_reset ed_file ed_resize ed_pipe_stdin ed_restore:quit ed_restore:eof ed_restore:ctrlc ed_restore:sigterm ed_restore:sighup ed_restore:die; do
+    python3 -I "$here/pty_drive.py" "$sc" "$S" "$model" "$out" | tee "$out/pty_${sc/:/_}.log"
+    check "pty $sc" "${PIPESTATUS[0]}"
+done
+for c in keys paste thresh reset file resize; do
+    case $c in paste|file) ctx=16384 ;; *) ctx=4096 ;; esac
+    if [ -s "$out/ed_$c.piped" ] && [ -s "$out/ed_$c.pty.ids" ]; then
+        SLUICE_TEST_DUMP_HISTORY="$out/ed_$c.piped.ids" "$S" -m "$model" -i -P chat --temp 0 -c "$ctx" --cache-mib 4096 -n 2 --stats --think off <"$out/ed_$c.piped" >"$out/ed_$c.piped.out" 2>"$out/ed_$c.piped.err"
+        cmp "$out/ed_$c.piped.ids" "$out/ed_$c.pty.ids" && [ -s "$out/ed_$c.piped.ids" ]
+    else false; fi
+    check "editor session '$c': the model got the same token ids as the same messages in a piped session" $?
+done
+# piped: /paste and /file are answered in plain text, no escape sequence anywhere
+printf '/paste 1\n/file x\n/quit\n' | "$S" "${base[@]}" -i >"$out/pp.out" 2>"$out/pp.err"
+grep -q 'no paste #1 in this conversation' "$out/pp.err" && grep -q '/file works in the interactive editor only' "$out/pp.err" && ! grep -q "$ESC" "$out/pp.out" "$out/pp.err"
+check "piped /paste and /file: plain messages, no escape sequences" $?
+
 # 13. One-shot runs print the same bytes as the base commit's binary
 if [ -n "${HEAD_SLUICE:-}" ]; then
     for variant in "plain|-f $here/data/bench/long.txt -n 128 --temp 0" "chat|--chat -p Hello -n 40 --temp 0" "coder|--chat -p Hello -n 40 --temp 0 -P coder"; do

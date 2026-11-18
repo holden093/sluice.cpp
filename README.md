@@ -41,7 +41,7 @@ Run `build/sluice` with no arguments for the list of options. [docs/runbook.md](
 build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -i -P chat -c 65536
 ```
 
-`-i` holds a multi-turn conversation: each turn adds only its own tokens to the context, replies stream as they are generated, and the last terminal line is a status bar (preset and thinking, context used, generation speed, expert cache hit rate, free RAM, GPU clock). `/help` lists the commands (`/reset`, `/preset NAME`, `/think on|off|show|hide`, `/system TEXT`, `/stats`, `/quit`); Ctrl-C stops a reply. The context is fixed at start with `-c`. Details, the status bar fields and what stays in the context: [docs/runbook.md](docs/runbook.md) section 13.
+`-i` holds a multi-turn conversation: each turn adds only its own tokens to the context, replies stream as they are generated, and the last terminal line is a status bar (preset and thinking, context used, generation speed, expert cache hit rate, free RAM, GPU clock). `/help` lists the commands (`/reset`, `/preset NAME`, `/think on|off|show|hide`, `/system TEXT`, `/stats`, `/quit`); Ctrl-C stops a reply. The context is fixed at start with `-c`. On a terminal the prompt is a small line editor (history with Up/Down, Alt-Enter for a new line); long bracketed pastes show as `[pasted #1 · 4,096 chars · 83 lines]` and `/file PATH` inserts a text file, the model gets the full text (`/paste N` prints a paste). Details, the status bar fields and what stays in the context: [docs/runbook.md](docs/runbook.md) section 13.
 
 ## Presets
 
