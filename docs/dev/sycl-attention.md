@@ -1,0 +1,13 @@
+# SYCL attention
+
+`sk_attn` is the one flash-style attention kernel, with split-K for small batches, its numerical rules and the `check_y3b` harness. The kernels share the interface of [sycl-kernels.md](sycl-kernels.md); the backend that calls `sk_attn` is [gpu-backend.md](gpu-backend.md); measurements are in [../results.md](../results.md).
+
+## Flash kernel
+
+`kernels_attn.cpp` (Y3b, the `sycl_kernels.h` header: `sk_attn`, `sk_attn_variant`): attention for n tokens, one flash-style kernel `attn_flash<TQ, BK, SGS>` (a work-group = TQ tokens x the 8 query heads of one KV head = 8 TQ query columns, streams the F16 KV in blocks of BK cells once per tile, sub-groups SGS x 16): `joint_matrix` half 16x16x16 with the float q and the softmax weights p each split into two halves (hi + lo, so the products carry float precision; K and V are exact F16), phase 1 S^T = K q^T (`attn_packq` writes q^T hi/lo packed in global scratch, so local memory holds no Q), phase 2 online softmax with `exp_fast` (bit-identical copy of the `exp_acc` port, pinned by `check_attn_exp`; never `exp_poly`/native), phase 3 O += P V with the accumulator rescaled through a local-memory tile when the running max moves (**writing the accumulator through `get_wi_data` before further `joint_matrix_mad` gave wrong results with this compiler; do not**); 256 GRFs per thread (`grf_size<256>`; 128 spills), `sk_attn_default(n)` picks tq2 bk128 sg16 for n <= 4 and tq4 bk128 sg16 above (both spill 0; other variants spill and are only for the sweep); the softmax denominator l is summed with Kahan compensation (the plain fp32 sum gave 1e-4 against the exact result at 130K cells, 4e-6 with it); split-K (`pick_split`, small batches only; no cap on long scans) writes (m, l, O) partials to a grown-on-demand scratch and `attn_reduce` combines them; rows past the last valid cell are zero-staged, so no cell >= pos0 + n is read.
+
+Occupancy decides the speed: local memory under 64 KiB per work-group (two resident) took the 8K batch from 140 to 77 ms.
+
+## Harness, timing and mutations
+
+Harness `check_y3b` (`SYCL_CHECK_Y3B_ONLY=1`, `SYCL_CHECK_ATTN_DEFAULT_ONLY=1`, `SYCL_CHECK_CTXMAX`, `SYCL_CHECK_ONE=pos0,n,nsplit,all_variants`, `SYCL_CHECK_ATTN_BENCH=ctx,n[,variant|-1 all|-2 default[,nsplit]]`): CPU `scan` copied from model.c + quant.c, the host emulation of the earlier backend's shader math (a test oracle, no such code is built), and an exact double reference, on random F16 KV at contexts up to 131,072; time with `tools/sycl/y3b_clock_timing.py` (jobs `sycl:CTX,N`; sessions of one or two jobs after minutes of rest, PL1 throttles after about 40 s of load), mutate with `tools/sycl/y3b_mutate.py`.

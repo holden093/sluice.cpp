@@ -1,0 +1,71 @@
+# Expert cache
+
+**Expert cache.** A fixed pool of slots in RAM, filled with `O_DIRECT` reads, so page-cache eviction cannot slow it. The detailed notes follow, moved without loss from the project notes: layout, slots and readers; prefetch and read-ahead; the room rule and budgets; depth, quota and the ordering key; pages and pieces; the repack hook; and the cache split. Measurements quoted here are in [../results.md](../results.md); operator settings are in [../runbook.md](../runbook.md).
+
+## Layout, slots and readers
+
+`src/expert_cache.c`: O_DIRECT expert cache. One cache has one slot size. Batch reads and prefetches use 32 reader threads per cache (`EC_READERS`, all CPUs); single-token reads use the pool.
+
+## Prefetch and read-ahead
+
+During a GPU prompt batch of at least 1024 tokens (`PREFETCH_MIN_TOKENS`, gpu_sycl.cpp), and only without `--mem-target-gib`, it reads experts ahead while the GPU runs the current layer, without blocking the decoding thread: `ec_prefetch` / `ec_prefetch_ahead` pick the slots and update the tables on the decoding thread, queue the reads (a queue in the cache struct, claimed task by task by the 32 readers) and return; `ec_acquire` waits for the reads of its own layer and the earlier ones (`ec_prefetch_wait` waits for all; `ec_prefetch`, `ec_set_slots`, `ec_flush_frees` and `ec_destroy` call it first), so no table is touched while a reader writes a slot.
+
+Stats `prefetch_seconds` (busy time of the queue, added at a wait) and `prefetch_wait_seconds` (time the decoding thread was blocked).
+
+`SLUICE_PREFETCH_BLOCKING=1` makes every prefetch wait for its reads (the old behaviour, used by tests).
+
+The SYCL backend that calls these prefetch and acquire points is [gpu-backend.md](gpu-backend.md).
+
+## Room rule and budgets
+
+`ec_prefetch_ahead` keeps the slots earlier calls read ahead (`ahead` flag: not eviction victims, counted in the room rule, which also keeps a layer free for the next acquire; an acquire of layer L drops the unused ones of layers <= L) and protects the resident experts of the layer it is called for (`protect` flag, same status, until an acquire of that layer or a later one), so read-ahead never evicts anything resident for the layers up to the farthest one read ahead.
+
+Budget at every call: pinned layer + slots held for the layers ahead (read ahead and unused, protected) + this call's loads <= n_slots, and <= n_slots - n_experts when the call is for a layer other than the expected next acquire (`expect`: the layer after the last acquired one, wrapping; the SYCL backend sets it to 0 with `ec_expect_next` before the first read-ahead call of a batch), protection and loads both stop where the budget ends; so an acquire of the expected layer finds n_experts slots that are free or neither read ahead nor protected, at any cache size from n_experts slots and any depth (a call with no room reads nothing, no die).
+
+An acquire of any other layer (`--preload-mib` acquires only layers with picks) first waits for all reads and drops every read-ahead slot and protection (`ec_readahead_dropped` counts them, printed at ec_destroy under `SLUICE_GPU_TIMING`; 0 in normal passes).
+
+An `ec_acquire` of a layer other than the expected one is the safety net described above; `ec_expect_next` must be called before the first read-ahead call of a batch.
+
+## Depth, quota and the ordering key
+
+Depth and quota per cache (`cache_policy` in gpu_sycl.cpp, from slots / experts per layer = layers' worth w): depth min(`PREFETCH_AHEAD` 3 or `SLUICE_PREFETCH_AHEAD`, max(1, floor(w) - 2)), quota on when q >= experts / 8 (`SLUICE_SYCL_QUOTA` 0/1 forces, `SLUICE_PREFETCH_AHEAD=0` or `SLUICE_SYCL_CLASSIC_BELOW=w` use the Y4 pattern of `ec_prefetch`); at `--cache-mib 600` (w 1.7) that is depth 1 with the quota off, and the candidate order and the victims follow the same key as Y4's counts: the cold 1,314 prompt with a counts file reads as many GiB as Y4 (2.45 GiB, hit 79.1% with the same file), without one 3.60 GiB (69.2%), also as Y4; forcing depth 3 there reads 10.6 GiB instead of 2.4 and runs 232 vs 336 tok/s.
+
+Per-layer quota (`ec_set_quota`, called only by gpu_sycl.cpp for batches of >= 1,024 tokens with no governor; the governor and a CPU-only build keep the Y4 rules, a batch load is the next victim): during batches (in_batch acquires, both prefetch calls) a victim comes from a layer holding more than q = (slots - 2 x experts) / layers, the lowest-key expert first (`ec_set_key`; the one key, `g->key` in gpu_sycl.cpp, is `(m->expert_counts << 32) | session token count`: the persistent counts first, as in Y4, so a loaded `--expert-counts` / `--prompt-cache` file counts, the session's counts break ties; it also orders the read-ahead candidates, descending then id, and the cache keeps no other order), ties the coldest, never a pinned, read-ahead or protected slot; a batch load into a layer within its quota is kept (not pushed to the cold end); single-token decodes keep the global LRU.
+
+Every layer then re-reads about the same share per prompt (layers 22-39 no longer re-read their whole 0.35-0.44 GiB), and the resident set after a prompt favours the hot experts (generation hit rate 95.0 vs 94.1% after the 1,314-token prompt); `ec_prefetch` (the classic path) drops the previous run's unused slots as before, and the next acquire waits for all of it.
+
+Eviction is LRU, except that an expert first loaded during a multi-token batch is evicted first, so a long prompt cannot flush the hot set.
+
+`sk_order_key` (sycl_kernels.h) builds the expert ordering key for both gpu_sycl.cpp sites; ctest `sycl_gpu` T9 tests the helper and T10 the keys sluice holds after real decodes (`gpu_sycl_order_key`, gpu_sycl_test.h).
+
+## Pages, pieces, grow and shrink
+
+The next acquire frees the unused slots but keeps their pages (releasing pages of memory the GPU imports stalls its next job); only a shrink (`ec_set_slots`) returns them.
+
+With `SLUICE_SYCL` (and a device) the cache has no single region (a fixed cache, `model_params.fixed_cache`, has all its pieces made at load by `ec_preallocate`, in parallel by 4 allocator threads, so no import happens during a prompt; with the governor pieces grow lazily and `reserve_fresh` makes the pieces a load needs in parallel before its slots are taken; `pmu` protects the piece table): its slots live in 64 MiB pieces allocated when first needed (`ec_use_shared_pieces`, `ec_slot_ptr`; `ec_memory` dies).
+
+A piece is sluice's own locked anonymous mapping (`map_shared`: `map_locked`, `mlock2(MLOCK_ONFAULT)`, like the host cache) imported once into Level Zero at the same address, never a re-import: it counts in RSS and cannot be swapped (`sycl::malloc_shared` pieces were swapped under memory pressure and `mlock` is a no-op on them), and a free (`unmap_shared`) leaves the process at once.
+
+A shrink only empties the pieces above the kept ones (clearing map, slot, LRU, free-list and prefetch entries) and puts them on a pending list; `ec_flush_frees` frees them, and runs only at the end of `model_decode_rows`, so a free never lands inside a forward (a free of a malloc_shared piece waited for all GPU work in the context; an import release does not, but the rule stays).
+
+Never free from the governor tick or inside a forward.
+
+A grow before the flush takes pending pieces back.
+
+Expert cache pieces cost ~28 ms each (`map_locked` + the Level Zero import) and an import stalls the GPU, so a fixed cache has all of them made at load (`ec_preallocate`, `fixed_cache`; ~13.9 GiB resident at 8192 MiB) and the governor mode makes them in parallel before a load needs them (`reserve_fresh`).
+
+## Repack hook
+
+**Repack hook (Y5f):** `ec_set_repack(cache, fn, ctx)` makes `load_part` call `fn(ctx, layer, part, data, bytes)` on the reading thread right after each part's read and before the read counts as finished (pool tasks, reader threads, prefetch, read-ahead alike), so every acquire or wait that returns has hooked bytes in all its slots, once per read (a slot read again for another expert is hooked again); `ec_repacked` says a hook is set (the CPU path in model.c dies on such a cache); `expert_stats.repacks` counts the calls.
+
+It must be set before the first read.
+
+The planar IQ3_S gate/up repack that is set through this hook is in [sycl-kernels.md](sycl-kernels.md).
+
+## Cache split (create_caches)
+
+`create_caches` (SYCL build only, `SLUICE_FULL_SMALL_CACHE=0` turns it off) gives a slot-size group of at most 2 layers slots for all its layers when that grows it and the groups together take at most 1/8 of `--cache-mib` (8192 MiB: layers 34 and 38 get 512 slots, taken from the big cache, 5301 -> 5035 slots; 600/2048/4096 MiB unchanged), so a prompt pass no longer re-reads them (stall 80 ms + 12 ms -> 0).
+
+At 8192 MiB 5301 + 286 + 256 slots become 5035 + 512 + 256, at 10240 MiB 6626 + 358 + 256 become 6444 + 512 + 256; 600-4096 and 16384 MiB are unchanged.
+
+A CPU-only build's split is unchanged.
