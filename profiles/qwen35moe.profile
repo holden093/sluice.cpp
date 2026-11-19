@@ -15,6 +15,8 @@ chat.think_off = <think>\n\n</think>\n\n
 chat.system_prefix = <|im_start|>system\n
 chat.system_suffix = <|im_end|>\n
 chat.assistant_suffix = <|im_end|>\n
+# the token that closes a thinking block (looked up by name; interactive mode ends the thinking display at it)
+chat.think_close = </think>
 
 # --- end-of-turn tokens, looked up by name in the vocabulary (the GGUF's eos token always ends generation too)
 stop_tokens = <|im_end|>, <|endoftext|>

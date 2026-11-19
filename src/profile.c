@@ -32,6 +32,7 @@ static const struct {
     [PK_SYSTEM_PREFIX] = {"chat.system_prefix", K_STR},
     [PK_SYSTEM_SUFFIX] = {"chat.system_suffix", K_STR},
     [PK_ASSISTANT_SUFFIX] = {"chat.assistant_suffix", K_STR},
+    [PK_THINK_CLOSE] = {"chat.think_close", K_STR},
 };
 
 const char *profile_key_name(int key) { return keys[key].name; }

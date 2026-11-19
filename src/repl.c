@@ -102,7 +102,7 @@ typedef struct {
     int live_n;
     double last_draw;
     int hook_turn, hook_last, attempts; // SLUICE_TEST_INTERRUPT_PREFILL=K[:last]: Ctrl-C in the prefill of the K-th turn tried, after its first batch (more than one batch) or after its last batch (test only)
-    model_state *saved;         // the state before a turn longer than a batch, restored when Ctrl-C drops the turn
+    model_state *saved;         // the state before every turn, restored when Ctrl-C drops the turn
     int test_interrupt_after; // SLUICE_TEST_INTERRUPT_AFTER: acts as Ctrl-C after this many generated tokens of the first reply (test only)
     char *hint_preset;
 } rstate;
@@ -347,7 +347,7 @@ static stop_reason generate(int lim, int *n_gen_out) {
             int room = lim - model_n_past(c->m) - 1, want = c->n_predict - n_gen - 1;
             int limit = n_max < room ? n_max : room;
             if (want < limit) limit = want;
-            if (limit < 0) limit = 0;
+            if (limit < 0 || g_int) limit = 0; // Ctrl-C during this token: no drafts, the reply ends here
             int n_draft = 0;
             batch[0] = tok;
             memcpy(dh, model_mtp_pending_h(c->m), (size_t)D * 4);
@@ -372,6 +372,13 @@ static stop_reason generate(int lim, int *n_gen_out) {
                 if (!c->ignore_eos && tokenizer_is_eog(c->tk, next)) { done = 1; why = STOP_EOS; }
                 if (!done) { emit_tok(next); n_gen++; sampler_accept(c->smp, next); }
                 if (done) break;
+                if (g_int) { // Ctrl-C: keep the tokens up to this one, roll back the rest of the accepted batch
+                    r++;
+                    model_row_logits(c->m, r, c->logits);
+                    memcpy(rows + (size_t)(r + 1) * (size_t)D, model_row_h(c->m, r), (size_t)D * 4);
+                    next = batch[r]; // not emitted: the loop head sees g_int and stops
+                    break;
+                }
             }
             if (r < n_draft) model_rollback(c->m, n_draft - r);
             model_mtp_catchup(c->m, batch, rows, r + 1, rows + (size_t)(r + 1) * (size_t)D);
@@ -1187,7 +1194,7 @@ int repl_run(repl_cfg *c) {
     p_conv = 0;
     R.system = c->system ? xstrdup(c->system) : NULL;
     R.show_think = 1;
-    R.think_end = tokenizer_lookup(c->tk, "</think>");
+    R.think_end = tokenizer_lookup(c->tk, c->st->v[PK_THINK_CLOSE].str);
     const char *ia = getenv("SLUICE_TEST_INTERRUPT_AFTER");
     R.test_interrupt_after = ia ? atoi(ia) : 0;
     const char *ip = getenv("SLUICE_TEST_INTERRUPT_PREFILL");

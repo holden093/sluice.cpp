@@ -193,6 +193,15 @@ done
 printf 'Tell a long story.\nName a color.\n' | SLUICE_TEST_INTERRUPT_AFTER=3 SLUICE_TEST_DUMP_HISTORY="$out/dint.ids" "$S" "${base[@]}" -i --stats --think off --ignore-eos -n 6 --draft-max 2 >"$out/dint.out" 2>"$out/dint.err"
 grep -q '^turn 1: .*stop interrupted' "$out/dint.err" && grep -q '^turn 2: ' "$out/dint.err"
 check "Ctrl-C with drafting returns to the prompt and the next turn runs" $?
+# Ctrl-C with drafting stops at the same token as without drafting: same stdout, same context ids, same next turn (N emitted tokens)
+for N in 1 2 3 5; do
+    for d in 0 1 2; do
+        printf 'Tell a long story.\nName a color.\n' | SLUICE_TEST_INTERRUPT_AFTER=$N SLUICE_TEST_DUMP_HISTORY="$out/di$N-$d.ids" "$S" "${base[@]}" -i --stats --think off --ignore-eos -n 12 --draft-max $d >"$out/di$N-$d.out" 2>"$out/di$N-$d.err"
+    done
+    cmp "$out/di$N-0.out" "$out/di$N-1.out" && cmp "$out/di$N-0.out" "$out/di$N-2.out" && cmp "$out/di$N-0.ids" "$out/di$N-1.ids" && cmp "$out/di$N-0.ids" "$out/di$N-2.ids" \
+        && grep -q '^turn 1: .*generated '"$N"' tokens.*stop interrupted' "$out/di$N-2.err" && grep -q '^turn 2: ' "$out/di$N-2.err"
+    check "Ctrl-C after $N emitted tokens: --draft-max 1 and 2 give the stdout, context ids and next turn of --draft-max 0" $?
+done
 
 # 11d. The 90% warning (stderr line; the bar field is in the pty cases)
 printf 'Name a color.\n' | "$S" -m "$model" --temp 0 --cache-mib 4096 -c 40 -i --think off --ignore-eos -n 19 >"$out/w90.out" 2>"$out/w90.err"
@@ -200,7 +209,7 @@ grep -Eq '^ctx 9[0-9]% - /reset' "$out/w90.err"
 check "a context at 90% or more prints the warning" $?
 
 # 12. Status bar and signals under a pseudo-terminal (the two signal cases repeat: a race shows up as a miss)
-for sc in bar sigint_reply sigint_prompt sigint_prompt sigint_prompt sigint_prompt sigint_prompt sigterm sighup status_off dumb winch winch winch winch winch warn90 die prefill_int; do
+for sc in bar sigint_reply sigint_coder sigint_prompt sigint_prompt sigint_prompt sigint_prompt sigint_prompt sigterm sighup status_off dumb winch winch winch winch winch warn90 die prefill_int; do
     python3 -I "$here/pty_drive.py" "$sc" "$S" "$model" "$out" | tee "$out/pty_$sc.log"
     check "pty $sc" "${PIPESTATUS[0]}"
 done

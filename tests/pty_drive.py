@@ -1,6 +1,6 @@
 """Drives `sluice -i` under a pseudo-terminal for tests/test_interactive.sh.
 Usage: python3 -I tests/pty_drive.py SCENARIO SLUICE MODEL OUTDIR
-Scenarios: ed_keys, ed_paste, ed_thresh, ed_slash, ed_slash_short, ed_ctl, ed_cmd_mixed, ed_reset, ed_file, ed_resize, ed_pipe_stdin, ed_restore:MODE (quit eof ctrlc sigterm sighup die), bar, sigint_reply, sigint_prompt, sigterm, sighup, status_off, dumb, winch, warn90, die, prefill_int. Prints "name: PASS" or "name: FAIL (why)"; exit 0 when it passed."""
+Scenarios: ed_keys, ed_paste, ed_thresh, ed_slash, ed_slash_short, ed_ctl, ed_cmd_mixed, ed_reset, ed_file, ed_resize, ed_pipe_stdin, ed_restore:MODE (quit eof ctrlc sigterm sighup die), bar, sigint_reply, sigint_coder, sigint_prompt, sigterm, sighup, status_off, dumb, winch, warn90, die, prefill_int. Prints "name: PASS" or "name: FAIL (why)"; exit 0 when it passed."""
 import codecs, fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
 
 scenario, sluice, model, outdir = sys.argv[1:5]
@@ -323,6 +323,28 @@ elif scenario == "sigint_reply":
     if not ok: result(False, "did not return to the prompt and quit cleanly: %r" % st)
     if b"stop interrupted" not in s.out: result(False, "stats line lacks 'stop interrupted'")
     result(s.out.endswith(RESTORE), "terminal not restored")
+
+elif scenario == "sigint_coder":
+    # Ctrl-C during a drafted reply (-P coder): back at the prompt, the next turn runs on a consistent context and its reply is not garbage
+    s = Session(["-P", "coder", "--ignore-eos", "-n", "600", "--stats"])
+    if not ready(s): result(False, "no prompt")
+    mark = len(s.out)
+    s.send(b"Write a very long story about a lighthouse.\r")
+    if not s.wait_for(b"tok/s", start=mark + 50): result(False, "no live rate in the bar")
+    time.sleep(2)
+    s.send(b"\x03")
+    if not s.wait_for(b"(interrupted)", timeout=120, start=mark): result(False, "no (interrupted) after Ctrl-C")
+    if not s.wait_for(b"> ", start=len(s.out) - 200): result(False, "no prompt after Ctrl-C")
+    mark2 = len(s.out)
+    s.send(b"/think off\r")
+    time.sleep(1)
+    s.send(b"Reply with the single word: pong\r")
+    if not s.wait_for(b"turn 2:", timeout=180, start=mark2): result(False, "the turn after the interrupt did not complete")
+    s.send(b"/quit\r")
+    st = s.finish()
+    ok = st is not None and os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0
+    if not ok: result(False, "did not quit cleanly: %r" % st)
+    result(b"stop interrupted" in s.out and s.out.endswith(RESTORE), "no 'stop interrupted' or terminal not restored")
 
 elif scenario == "sigint_prompt":
     s = Session([])

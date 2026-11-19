@@ -64,6 +64,7 @@ int main(int argc, char **argv) {
         "\n"
         "chat.user_prefix = <|im_start|>user\\n\n"
         "chat.think_off = <think>\\n\\n</think>\\n\\n\n"
+        "chat.think_close = </end-think>\n"
         "stop_tokens = <|im_end|>, <|endoftext|>\n"
         "think = on\n"
         "[preset a]\n"
@@ -73,7 +74,7 @@ int main(int argc, char **argv) {
         "presence_penalty = 1.5\n";
     // A trailing comment on a number is an error: comments are whole lines.
     profile *p = profile_parse(good, "good.profile", err, sizeof err);
-    assert(!p && strstr(err, "good.profile:10:") && strstr(err, "not a number"));
+    assert(!p && strstr(err, "good.profile:11:") && strstr(err, "not a number"));
     char *fixed = xstrdup(good);
     char *hash = strstr(fixed, "  # trailing");
     *hash = 0;
@@ -99,6 +100,7 @@ int main(int argc, char **argv) {
     assert(!strcmp(SRC(st, PK_TOP_K), "good.profile [default]"));
     assert(!strcmp(st.v[PK_USER_PREFIX].str, "<|im_start|>user\n"));
     assert(!strcmp(st.v[PK_THINK_OFF].str, "<think>\n\n</think>\n\n"));
+    assert(!strcmp(st.v[PK_THINK_CLOSE].str, "</end-think>"));
     assert(!strcmp(st.v[PK_STOP_TOKENS].str, "<|im_end|>, <|endoftext|>"));
     settings_apply(&st, p, 1, "good.profile");
     assert(NUM(st, PK_THINK) == 0 && NUM(st, PK_PRESENCE) == 1.5 && NUM(st, PK_TEMP) == 1.0);
