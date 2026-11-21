@@ -233,6 +233,36 @@ printf '/paste 1\n/file x\n/quit\n' | "$S" "${base[@]}" -i >"$out/pp.out" 2>"$ou
 grep -q 'no paste #1 in this conversation' "$out/pp.err" && grep -q '/file works in the interactive editor only' "$out/pp.err" && ! grep -q "$ESC" "$out/pp.out" "$out/pp.err"
 check "piped /paste and /file: plain messages, no escape sequences" $?
 
+# 12c. U1a: the terminal module and the chat module. A ZWJ cluster is one 2-cell cluster in the editor; two restores registered with term.c both run on SIGTERM.
+for sc in ed_width ed_width_cjk ed_width_vs_nl ed_restore_two ed_keyc0:esc ed_keyc0:ss3 ed_keyc0:csi; do
+    python3 -I "$here/pty_drive.py" "$sc" "$S" "$model" "$out" | tee "$out/pty_$sc.log"
+    check "pty $sc" "${PIPESTATUS[0]}"
+done
+# A restore string over the slot size is refused (not cut): the test switch asks for a 200-byte one.
+printf '' | SLUICE_TEST_EXTRA_RESTORE=oversize "$S" "${base[@]}" -i >"$out/ov.out" 2>"$out/ov.err"
+rc=$?
+[ "$rc" -eq 1 ] && grep -q 'terminal restore string is too long' "$out/ov.err"
+check "term_restore_set refuses a string over the slot size (exit $rc)" $?
+# The chat module through its callbacks: repl.c records each callback in SLUICE_TEST_CHAT_TRACE; consecutive equal lines are collapsed (a reply is a run of tokens).
+trace_run() { # NAME INPUT ENV [flags]
+    local name=$1 input=$2 envv=$3
+    shift 3
+    printf '%b' "$input" | env "$envv" SLUICE_TEST_CHAT_TRACE="$out/$name.trace" "$S" "${base[@]}" -i --stats --think off --ignore-eos "$@" >"$out/$name.out" 2>"$out/$name.err"
+    sed -e 's/^message err turn .*/message err stats/' -e 's/^message err |interrupted before.*/message err dropped/' "$out/$name.trace" | uniq >"$out/$name.seq"
+}
+trace_run tr2 'Name a color.\nName another one.\n' X=1 -n 3
+printf 'token\nreply_end\nmessage err stats\nturn_end 0\ntoken\nreply_end\nmessage err stats\nturn_end 0\n' | cmp - "$out/tr2.seq" && [ "$(grep -c '^token$' "$out/tr2.trace")" -eq 6 ]
+check "chat callbacks: two turns give tokens, reply_end, the stats message and turn_end 0, each in order (6 tokens)" $?
+trace_run trd 'Name a color.\nName another one.\n' SLUICE_TEST_INTERRUPT_PREFILL=1:last -n 3
+printf 'message err dropped\nturn_end 1\ntoken\nreply_end\nmessage err stats\nturn_end 0\n' | cmp - "$out/trd.seq" && [ "$(grep -c '^token$' "$out/trd.trace")" -eq 3 ]
+check "chat callbacks: Ctrl-C before the first reply token drops the turn (no token, one message, turn_end 1), the next turn runs" $?
+trace_run trk 'Name a color.\n' SLUICE_TEST_INTERRUPT_AFTER=1 -n 6
+printf 'token\nreply_end\nmessage err (interrupted)|\nmessage err stats\nturn_end 0\n' | cmp - "$out/trk.seq" && [ "$(grep -c '^token$' "$out/trk.trace")" -eq 1 ]
+check "chat callbacks: Ctrl-C after the first reply token keeps the turn (one token, '(interrupted)', turn_end 0)" $?
+trace_run trc '/reset\n/system Be terse.\n' X=1
+printf 'new_conversation\nmessage out new conversation|\nnew_conversation\nmessage out system prompt set; new conversation|\n' | cmp - "$out/trc.seq"
+check "chat callbacks: /reset and /system report a new conversation" $?
+
 # 13. One-shot runs print the same bytes as the base commit's binary
 if [ -n "${HEAD_SLUICE:-}" ]; then
     for variant in "plain|-f $here/data/bench/long.txt -n 128 --temp 0" "chat|--chat -p Hello -n 40 --temp 0" "coder|--chat -p Hello -n 40 --temp 0 -P coder"; do

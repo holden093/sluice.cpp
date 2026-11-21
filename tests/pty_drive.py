@@ -1,10 +1,14 @@
 """Drives `sluice -i` under a pseudo-terminal for tests/test_interactive.sh.
 Usage: python3 -I tests/pty_drive.py SCENARIO SLUICE MODEL OUTDIR
-Scenarios: ed_keys, ed_paste, ed_thresh, ed_slash, ed_slash_short, ed_ctl, ed_cmd_mixed, ed_reset, ed_file, ed_resize, ed_pipe_stdin, ed_restore:MODE (quit eof ctrlc sigterm sighup die), bar, sigint_reply, sigint_coder, sigint_prompt, sigterm, sighup, status_off, dumb, winch, warn90, die, prefill_int. Prints "name: PASS" or "name: FAIL (why)"; exit 0 when it passed."""
+Scenarios of the full-screen interface (--tui, the driver starts it instead of -i): tui_dumb, tui_layout, tui_restore:MODE (quit eof ctrlc sigterm sighup segv die), tui_winch, tui_input, tui_scroll, tui_esc, tui_gap, tui_never, tui_keyc0:PREFIX and ed_keyc0:PREFIX (prefix esc, ss3, csi: abc in the box, the prefix, Ctrl-C 20 ms later clears the box on the first press; --tui and -i), tui_paste_cross, tui_ctrlc_drop, tui_ctrlc_keep, tui_equal and tui_equal:think. U2 (a reply fed from a file by the test hook /feed): tui_md, tui_md_stream, tui_think, tui_typed, tui_chips, tui_panels, tui_keyhelp, tui_mouse, tui_stderr, tui_leak:ctrlc and :sigint (the box after a stale half sequence), tui_reset:cmd and :ctrlr (the pane after a new conversation), tui_utf8 (one-byte pieces), tui_stderr:burst, tui_pollgap (a measurement).
+Scenarios: ed_keys, ed_paste, ed_thresh, ed_slash, ed_slash_short, ed_ctl, ed_cmd_mixed, ed_reset, ed_file, ed_resize, ed_pipe_stdin, ed_restore:MODE (quit eof ctrlc sigterm sighup die), ed_width, ed_width_cjk, ed_width_vs_nl, ed_restore_two, bar, sigint_reply, sigint_coder, sigint_prompt, sigterm, sighup, status_off, dumb, winch, warn90, die, prefill_int. Prints "name: PASS" or "name: FAIL (why)"; exit 0 when it passed."""
 import codecs, fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
 
 scenario, sluice, model, outdir = sys.argv[1:5]
 ROWS, COLS = 24, 80
+FLAG = "--tui" if scenario.startswith("tui") else "-i"
+MODEL_ARG = "/nonexistent.gguf" if scenario == "tui_dumb" else model
+SESSIONS = []
 SET_REGION = b"\x1b[1;%dr" % (ROWS - 1)
 RESTORE = b"\x1b[0m\x1b[r\x1b[%d;1H\x1b[2K" % ROWS
 
@@ -14,7 +18,7 @@ def spawn(extra, env_extra=None):
     if not env["SLUICE_PROFILE_DIR"]:
         del env["SLUICE_PROFILE_DIR"]
     env.update(env_extra or {})
-    argv = [sluice, "-m", model, "-i", "-P", "chat", "--temp", "0", "-c", "4096", "--cache-mib", "4096"] + extra
+    argv = [sluice, "-m", MODEL_ARG, FLAG, "-P", "chat", "--temp", "0", "-c", "4096", "--cache-mib", "4096"] + extra
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
@@ -25,6 +29,7 @@ def spawn(extra, env_extra=None):
 class Session:
     def __init__(self, extra, env_extra=None):
         self.pid, self.fd = spawn(extra, env_extra)
+        SESSIONS.append(self)
         self.out = b""
         self.status = None
 
@@ -69,6 +74,13 @@ class Session:
 
 
 def result(ok, why=""):
+    for t in SESSIONS:  # a failed scenario leaves no sluice behind
+        try:
+            if os.waitpid(t.pid, os.WNOHANG) == (0, 0):
+                os.kill(t.pid, signal.SIGKILL)
+                os.waitpid(t.pid, 0)
+        except (ChildProcessError, ProcessLookupError):
+            pass
     print("%s: %s" % (scenario, "PASS" if ok else "FAIL (%s)" % why))
     sys.exit(0 if ok else 1)
 
@@ -93,6 +105,8 @@ class Screen:
     def __init__(self, rows, cols):
         self.rows, self.cols = rows, cols
         self.g = [[" "] * cols for _ in range(rows)]
+        self.at = [[0] * cols for _ in range(rows)]  # the SGR state of each cell: bold 1, italic 2, reverse 4, dim 8, cyan 16
+        self.sg = 0
         self.cx = self.cy = 0
         self.pend = False
         self.top, self.bot = 0, rows - 1
@@ -102,6 +116,7 @@ class Screen:
 
     def resize(self, rows, cols):
         self.g = [(r + [" "] * cols)[:cols] for r in self.g][:rows] + [[" "] * cols for _ in range(max(0, rows - len(self.g)))]
+        self.at = [(r + [0] * cols)[:cols] for r in self.at][:rows] + [[0] * cols for _ in range(max(0, rows - len(self.at)))]
         self.rows, self.cols, self.top, self.bot = rows, cols, 0, rows - 1
         self.cx, self.cy = min(self.cx, cols - 1), min(self.cy, rows - 1)
 
@@ -109,6 +124,8 @@ class Screen:
         if self.cy == self.bot:
             del self.g[self.top]
             self.g.insert(self.bot, [" "] * self.cols)
+            del self.at[self.top]
+            self.at.insert(self.bot, [0] * self.cols)
         elif self.cy < self.rows - 1:
             self.cy += 1
 
@@ -118,6 +135,7 @@ class Screen:
             self.lf()
             self.pend = False
         self.g[self.cy][self.cx] = ch
+        self.at[self.cy][self.cx] = self.sg
         if self.cx == self.cols - 1:
             self.pend = True
         else:
@@ -150,6 +168,17 @@ class Screen:
 
     def csi(self, par, f):
         if par.startswith("?"): return
+        if f == "m":
+            for x in ([int(v) if v else 0 for v in par.split(";")] if par else [0]):
+                if x == 0: self.sg = 0
+                elif x == 1: self.sg |= 1
+                elif x == 2: self.sg |= 8
+                elif x == 3: self.sg |= 2
+                elif x == 7: self.sg |= 4
+                elif x == 22: self.sg &= ~(1 | 8)
+                elif x == 36: self.sg |= 16
+                elif x == 39: self.sg &= ~16
+            return
         a = [int(x) if x else 0 for x in par.split(";")] if par else []
         n = a[0] if a and a[0] else 1
         self.pend = False if f in "ABCDGH" else self.pend
@@ -162,19 +191,22 @@ class Screen:
         elif f == "K":
             k = a[0] if a else 0
             lo, hi = (self.cx, self.cols) if k == 0 else (0, self.cols)
-            for i in range(lo, hi): self.g[self.cy][i] = " "
+            for i in range(lo, hi): self.g[self.cy][i] = " "; self.at[self.cy][i] = 0
         elif f == "J":
             k = a[0] if a else 0
             rows = range(self.cy, self.rows) if k == 0 else range(self.rows)
             for r in rows:
                 for i in range(self.cols):
-                    if not (k == 0 and r == self.cy and i < self.cx): self.g[r][i] = " "
+                    if not (k == 0 and r == self.cy and i < self.cx): self.g[r][i] = " "; self.at[r][i] = 0
         elif f == "r":
             self.top, self.bot = (a[0] - 1, a[1] - 1) if len(a) >= 2 else (0, self.rows - 1)
             self.cx = self.cy = 0
 
     def lines(self):
         return ["".join(r).rstrip() for r in self.g]
+
+    def attrs(self, y, x0, x1):
+        return set(self.at[y][x0:x1])
 
 
 def screen_of(s, rows=ROWS, cols=COLS):
@@ -936,6 +968,1218 @@ elif scenario.startswith("ed_restore:"):
         if st is None or not os.WIFSIGNALED(st) or os.WTERMSIG(st) != sig: bad.append("not killed by the signal: %r" % st)
     elif st is None or not os.WIFEXITED(st) or os.WEXITSTATUS(st) != want_exit: bad.append("exit %r, wanted %d" % (st, want_exit))
     if mode == "die" and b"error: open" not in s.out: bad.append("no die() message")
+    result(not bad, "; ".join(bad))
+
+elif scenario == "ed_width":
+    # U1a: a ZWJ sequence is one 2-cell cluster. The editor ends a redraw with ESC [ N G (cursor to column N): prompt 2 + one cluster 2 = column 5.
+    import re
+    def last_col(buf): return int(re.findall(rb"\x1b\[(\d+)G", buf)[-1])
+    s = Session(EXTRA)
+    if not ready(s): result(False, "no prompt")
+    bad = []
+    mark = len(s.out)
+    s.send("\U0001F468\u200d\U0001F469".encode())  # man ZWJ woman
+    settle(s, 0.3)
+    if last_col(s.out[mark:]) != 5: bad.append("family cluster put the cursor at column %d, wanted 5" % last_col(s.out[mark:]))
+    mark = len(s.out)
+    s.send("\u65e5".encode())  # a wide character after it: 2 more cells
+    settle(s, 0.3)
+    if last_col(s.out[mark:]) != 7: bad.append("after a wide character the cursor is at column %d, wanted 7" % last_col(s.out[mark:]))
+    mark = len(s.out)
+    s.send(BS)  # deletes the wide character: back at the end of the cluster
+    settle(s, 0.3)
+    if last_col(s.out[mark:]) != 5: bad.append("cursor at column %d after deleting the wide character, wanted 5" % last_col(s.out[mark:]))
+    s.send(b"\x15/quit\r")
+    st = s.finish()
+    if st is None or not os.WIFEXITED(st) or os.WEXITSTATUS(st) != 0: bad.append("exit %r" % st)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "ed_width_cjk":
+    # U1a round 2: a ZWJ joins only emoji. "a" ZWJ <wide CJK character> keeps the wide character's 2 cells (as at b8ed2e2): prompt 2 + 1 + 0 + 2 = column 6 (CHA 6).
+    # An emoji ZWJ <CJK> and a CJK ZWJ <emoji> do not join either.
+    import re
+    def last_col(buf): return int(re.findall(rb"\x1b\[(\d+)G", buf)[-1])
+    s = Session(EXTRA)
+    if not ready(s): result(False, "no prompt")
+    bad = []
+    for text, want in (("a\u200d\u65e5", 6),):
+        mark = len(s.out)
+        s.send(text.encode())
+        settle(s, 0.3)
+        if last_col(s.out[mark:]) != want: bad.append("%r: cursor at column %d, wanted %d" % (text, last_col(s.out[mark:]), want))
+        s.send(b"\x15")
+        settle(s, 0.3)
+    for text, want in (("\U0001F468\u200d\u65e5", 7), ("\u65e5\u200d\U0001F469", 7)):  # 2 + 2 + 0 + 2 = 6, CHA 7
+        mark = len(s.out)
+        s.send(text.encode())
+        settle(s, 0.3)
+        if last_col(s.out[mark:]) != want: bad.append("%r: cursor at column %d, wanted %d" % (text, last_col(s.out[mark:]), want))
+        s.send(b"\x15")
+        settle(s, 0.3)
+    s.send(b"/quit\r")
+    st = s.finish()
+    if st is None or not os.WIFEXITED(st) or os.WEXITSTATUS(st) != 0: bad.append("exit %r" % st)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "ed_width_vs_nl":
+    # U1a round 3. A variation selector between the emoji and the joiner is transparent: U+1F3F3 U+FE0F U+200D U+1F308 is one 2-cell cluster (prompt 2 + 2 = CHA 5).
+    # The cluster state ends at a newline: emoji ZWJ Ctrl-J emoji puts the cursor at CHA 5 on the second row (". " 2 + 2), as at b8ed2e2.
+    import re
+    def last_col(buf): return int(re.findall(rb"\x1b\[(\d+)G", buf)[-1])
+    s = Session(EXTRA)
+    if not ready(s): result(False, "no prompt")
+    bad = []
+    for name, keys, want in (("rainbow flag", "\U0001F3F3\ufe0f\u200d\U0001F308".encode(), 5), ("family with VS", "\U0001F468\ufe0f\u200d\U0001F469".encode(), 5),
+                             ("emoji ZWJ newline emoji", "\U0001F468\u200d".encode() + b"\n" + "\U0001F469".encode(), 5)):
+        mark = len(s.out)
+        s.send(keys)
+        settle(s, 0.3)
+        if last_col(s.out[mark:]) != want: bad.append("%s: cursor at column %d, wanted %d" % (name, last_col(s.out[mark:]), want))
+        s.send(b"\x15")
+        settle(s, 0.3)
+    s.send(b"/quit\r")
+    st = s.finish()
+    if st is None or not os.WIFEXITED(st) or os.WEXITSTATUS(st) != 0: bad.append("exit %r" % st)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "ed_restore_two":
+    # U1a: two restores registered with term.c (the test's marker and the bar's scroll region) both run on SIGTERM, in registration order, before the re-raise.
+    s = Session(EXTRA, {"SLUICE_TEST_EXTRA_RESTORE": "1"})
+    if not ready(s): result(False, "no prompt")
+    marker = b"\x1b]0;extra-restore\x07"
+    os.kill(s.pid, signal.SIGTERM)
+    st = s.finish()
+    bad = restored(s, "sigterm")
+    if s.out.count(marker) != 1: bad.append("the second restore ran %d times, wanted 1" % s.out.count(marker))
+    elif s.out.rfind(RESTORE) < s.out.rfind(marker): bad.append("the restores ran out of order")
+    if st is None or not os.WIFSIGNALED(st) or os.WTERMSIG(st) != signal.SIGTERM: bad.append("not killed by SIGTERM: %r" % st)
+    result(not bad, "; ".join(bad))
+
+# ---- the full-screen interface (--tui). Its frames place every row with an absolute cursor move, so the Screen above shows what the user sees.
+LEAVE = b"\x1b[0m\x1b[?25h\x1b[?1049l"  # --tui-mouse off
+LEAVE_MOUSE = b"\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1049l"  # the default: mouse reporting on, switched off first
+ALT_ON = b"\x1b[?1049h"
+PGUP, PGDN = b"\x1b[5~", b"\x1b[6~"
+BAR_ROW, BOX_ROW, RULE_ROW = ROWS - 1, ROWS - 2, ROWS - 3  # with a one-row input box
+
+
+def tui_start(extra=None, env=None):
+    s = Session(extra if extra is not None else EXTRA, env)
+    if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
+    settle(s, 0.5)
+    return s
+
+
+def snap(s):
+    """The screen after the last complete frame (a frame starts with ESC[?25l ESC[0m): output read mid-frame would show half-drawn rows."""
+    i = s.out.rfind(b"\x1b[?25l\x1b[0m")
+    sc = Screen(ROWS, COLS)
+    sc.feed(s.out[:i] if i > 0 else s.out)
+    return sc
+
+
+def ctx_of(sc):
+    import re
+    m = re.search(r"ctx ([\d,]+)/", sc.lines()[ROWS - 1])
+    return int(m.group(1).replace(",", "")) if m else -1
+
+
+def tui_end(s, bad, want_exit=0):
+    st = s.finish()
+    if st is None or not os.WIFEXITED(st) or os.WEXITSTATUS(st) != want_exit: bad.append("exit %r" % st)
+    if b"\x00" in s.out: bad.append("a NUL byte in the output at %d" % s.out.index(b"\x00"))
+    return st
+
+
+if scenario == "tui_dumb":
+    # TERM=dumb on a real terminal: refused before the model file is opened (the path does not exist and its error never appears)
+    s = Session([], {"TERM": "dumb"})
+    st = s.finish(timeout=30)
+    bad = []
+    if st is None or not os.WIFEXITED(st) or os.WEXITSTATUS(st) != 1: bad.append("exit %r, wanted 1" % st)
+    if b"Use -i for interactive mode" not in s.out: bad.append("no message naming -i: %r" % s.out[-200:])
+    if b"nonexistent" in s.out: bad.append("the model file was opened")
+    if ALT_ON in s.out: bad.append("alternate screen entered")
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_layout":
+    s = tui_start(["-n", "6", "--stats", "--think", "off"])
+    bad = []
+    sc = screen_of(s)
+    L = sc.lines()
+    if s.out.count(ALT_ON) != 1: bad.append("alternate screen entered %d times" % s.out.count(ALT_ON))
+    if "context 4,096 tokens" not in L[0]: bad.append("no context line at the top: %r" % L[0])
+    if "ctx 0/4,096" not in L[BAR_ROW]: bad.append("bar %r" % L[BAR_ROW])
+    if not L[RULE_ROW].startswith("─" * 10): bad.append("rule row %r" % L[RULE_ROW])
+    if L[BOX_ROW] != ">": bad.append("input row %r" % L[BOX_ROW])
+    if (sc.cx, sc.cy) != (2, BOX_ROW): bad.append("cursor at %r" % ((sc.cx, sc.cy),))
+    mark = len(s.out)
+    s.send(b"Name a color.\r")
+    if not s.wait_for(b"turn 1:", start=mark, timeout=240): result(False, "the turn did not complete")
+    settle(s, 0.5)
+    L = screen_of(s).lines()
+    if "> Name a color." not in L: bad.append("the message is not in the conversation: %r" % L[:8])
+    i = L.index("> Name a color.") if "> Name a color." in L else 0
+    if not L[i + 1].strip(): bad.append("no reply under the message")
+    if "gen --" in L[BAR_ROW] or "gen" not in L[BAR_ROW]: bad.append("bar without a rate after a reply: %r" % L[BAR_ROW])
+    s.send(b"/quit\r")
+    tui_end(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario.startswith("tui_restore:"):
+    mode = scenario.split(":")[1]
+    extra = {"SLUICE_TEST_DUMP_HISTORY": "/nonexistent-dir-for-the-test/h.ids"} if mode == "die" else {}
+    s = Session(EXTRA, extra)
+    before = termios.tcgetattr(s.fd)[:4]
+    if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
+    settle(s, 0.5)
+    if tc_flags(s.fd) & termios.ICANON: result(False, "not in raw mode while the editor waits")
+    s.send(b"half a line")
+    settle(s, 0.3)
+    want_exit, sig = 0, None
+    if mode == "quit": s.send(b"\x15/quit\r")
+    elif mode == "eof": s.send(b"\x15\x04")
+    elif mode == "ctrlc":
+        s.send(b"\x03")  # clears the line
+        settle(s, 0.3)
+        s.send(b"\x03")  # the hint
+        if not s.wait_for(b"press Ctrl-C again"): result(False, "no hint")
+        s.send(b"\x03")
+    elif mode == "die": s.send(b"\x15/quit\r"); want_exit = 1
+    elif mode in ("sigterm", "sighup", "segv"):
+        sig = {"sigterm": signal.SIGTERM, "sighup": signal.SIGHUP, "segv": signal.SIGSEGV}[mode]
+        os.kill(s.pid, sig)
+    else: result(False, "unknown mode")
+    st = s.finish()
+    bad = []
+    after = termios.tcgetattr(s.fd)[:4]
+    if after != before: bad.append("terminal modes differ from before the run: %r -> %r" % (before, after))
+    if s.out.count(ALT_ON) != 1: bad.append("alternate screen entered %d times" % s.out.count(ALT_ON))
+    if mode == "die":  # the message is written on the normal screen, after the alternate screen is left
+        if s.out.rfind(b"error: open") < s.out.rfind(b"\x1b[?1049l") or s.out.rfind(b"error: open") < 0: bad.append("the die() message is not on the normal screen: %r" % s.out[-120:])
+    elif not s.out.endswith(LEAVE_MOUSE): bad.append("the alternate screen was not left last: %r" % s.out[-50:])
+    if s.out.rfind(PASTE_OFF) < s.out.rfind(PASTE_ON) or s.out.rfind(PASTE_ON) < 0: bad.append("bracketed paste not switched off at the end")
+    if s.out.rfind(PASTE_OFF) > s.out.rfind(b"\x1b[?1049l"): bad.append("the alternate screen was left before raw mode was undone")
+    if sig:
+        if st is None or not os.WIFSIGNALED(st) or os.WTERMSIG(st) != sig: bad.append("not killed by the signal: %r" % st)
+    elif st is None or not os.WIFEXITED(st) or os.WEXITSTATUS(st) != want_exit: bad.append("exit %r, wanted %d" % (st, want_exit))
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_winch":
+    s = tui_start()
+    bad = []
+
+    def resized(rows, cols):
+        mark = len(s.out)
+        fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        os.kill(s.pid, signal.SIGWINCH)
+        s.wait_for(b"\x1b[", start=mark, timeout=10)
+        settle(s, 0.5)
+        sc = Screen(rows, cols)
+        sc.feed(s.out[mark:])
+        return sc, len(s.out) - mark
+
+    for rows, cols in ((30, 100), (12, 40), (24, 80)):
+        sc, n = resized(rows, cols)
+        L = sc.lines()
+        if n == 0: bad.append("%dx%d: nothing was redrawn" % (cols, rows)); continue
+        if "ctx" not in L[rows - 1]: bad.append("%dx%d: bar row %r" % (cols, rows, L[rows - 1]))
+        if not L[rows - 3].startswith("─" * 10): bad.append("%dx%d: rule row %r" % (cols, rows, L[rows - 3]))
+        if L[rows - 2] != ">": bad.append("%dx%d: input row %r" % (cols, rows, L[rows - 2]))
+        if (sc.cx, sc.cy) != (2, rows - 2): bad.append("%dx%d: cursor at %r" % (cols, rows, (sc.cx, sc.cy)))
+        if "context 4,096 tokens" not in L[0]: bad.append("%dx%d: conversation row 0 %r" % (cols, rows, L[0]))
+    sc, n = resized(5, 19)
+    if "terminal too small" not in sc.lines()[0]: bad.append("no 'terminal too small' at 19x5: %r" % sc.lines()[:2])
+    sc, n = resized(24, 80)
+    if "ctx" not in sc.lines()[23]: bad.append("the layout did not come back after the small window")
+    s.send(b"/quit\r")
+    tui_end(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_input":
+    s = tui_start(["-n", "2", "--stats", "--think", "off"])
+    bad = []
+
+    def rows_now(): return screen_of(s).lines()
+
+    s.send(b"a" + ALT_ENTER + b"b")
+    settle(s, 0.4)
+    L = rows_now()
+    if (L[ROWS - 3], L[ROWS - 2]) != ("> a", ". b"): bad.append("a two-line input is not shown as two rows: %r" % L[ROWS - 5:ROWS - 1])
+    if not L[ROWS - 4].startswith("─" * 10): bad.append("the rule did not move up: %r" % L[ROWS - 4])
+    s.send(b"\x15")
+    settle(s, 0.3)
+    s.send(b"l0" + b"".join(ALT_ENTER + b"l%d" % i for i in range(1, 10)))  # 10 lines: the box stops at a third of the rows (8)
+    settle(s, 0.4)
+    sc = screen_of(s)
+    L = sc.lines()
+    h = ROWS - 2 - 8
+    if not L[h].startswith("─" * 10): bad.append("the box did not stop growing at 8 rows: %r" % L[h])
+    if (L[h + 1], L[ROWS - 2]) != (". l2", ". l9"): bad.append("the box does not scroll to the cursor row: %r .. %r" % (L[h + 1], L[ROWS - 2]))
+    if sc.cy != ROWS - 2: bad.append("cursor row %d" % sc.cy)
+    s.send(b"\x15")
+    settle(s, 0.3)
+    if rows_now()[ROWS - 2] != ">": bad.append("Ctrl-U did not clear the box")
+    for line, expect in ((b"/help", b"/stats"), (b"/stats", b"conversation  "), (b"/think show", b"thinking text shown"), (b"/reset", b"new conversation"), (b"/bogus", b"unknown command")):
+        mark = len(s.out)
+        s.send(line + ENTER)
+        if not s.wait_for(expect, start=mark, timeout=30): bad.append("%s: no %r" % (line, expect))
+        settle(s, 0.3)
+        if line in (b"/help", b"/stats"):  # U2: these two open a panel, which takes the keys until Esc
+            s.send(b"\x1b")
+            settle(s, 0.4)
+    mark = len(s.out)
+    s.send(b"/file /nonexistent-dir-for-the-test/x.txt" + ENTER)
+    settle(s, 0.5)
+    if not any("/file: cannot read '/nonexistent-dir-for-the-test/x.txt'" in r for r in rows_now()): bad.append("the /file error is not in the conversation pane: %r" % rows_now()[-6:])
+    big = os.path.join(outdir, "big.txt")
+    open(big, "wb").write(b"a" * (1048576 + 1))
+    s.send(b"/file " + big.encode() + ENTER)
+    settle(s, 0.5)
+    if "thelimitis1MiB" not in "".join(rows_now()).replace(" ", ""): bad.append("the over-limit /file message is not in the conversation pane: %r" % rows_now()[-8:])
+    os.unlink(big)
+    text = mk_text(5, 400, "p")
+    mark = len(s.out)
+    send_paste(s, text.encode())
+    settle(s, 0.4)
+    lab = label(1, text)
+    if lab not in rows_now()[ROWS - 2]: bad.append("no chip in the box: %r" % rows_now()[ROWS - 2])
+    s.send(ENTER)
+    if not s.wait_for(b"turn 1:", start=mark, timeout=240): result(False, "the pasted turn did not complete")
+    settle(s, 0.5)
+    mark = len(s.out)
+    s.send(b"/paste 1" + ENTER)
+    if not s.wait_for(b"p04-", start=mark, timeout=30): bad.append("/paste 1 did not print the paste")
+    settle(s, 0.3)
+    s.send(b"\x1b")  # U2: /paste N is a pop-up
+    settle(s, 0.4)
+    s.send(b"/quit\r")
+    tui_end(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_scroll":
+    s = tui_start(["--ignore-eos", "-n", "4000", "--think", "off"])
+    bad = []
+    s.send(b"Write a very long story about a lighthouse.\r")
+    end = time.time() + 240
+    while time.time() < end and ctx_of(snap(s)) < 700:
+        s.pump(0.3)
+    if ctx_of(snap(s)) < 700: result(False, "the reply did not stream (ctx %d)" % ctx_of(snap(s)))
+    h = ROWS - 3  # the conversation rows; the rule is row h
+    def pane(): return snap(s).lines()[:h]
+    a = pane()
+    if not any(a[h - 3:]) or "scrolled" in snap(s).lines()[h]: result(False, "not following before the test: %r" % a[-2:])
+    mark = len(s.out)
+    s.send(PGUP)
+    settle(s, 0.4, timeout=2)
+    sc1 = snap(s)
+    b1 = sc1.lines()[:h]
+    if b1 == a: bad.append("PgUp during the reply did not change the view")
+    if "scrolled, End follows" not in sc1.lines()[h]: bad.append("no scroll hint in the rule: %r" % sc1.lines()[h])
+    c1 = ctx_of(sc1)
+    time.sleep(2.0)
+    s.pump(0.3)
+    sc2 = snap(s)
+    if sc2.lines()[:h] != b1: bad.append("the view moved while scrolled up")
+    if ctx_of(sc2) <= c1: bad.append("the reply stopped streaming while scrolled (ctx %d -> %d)" % (c1, ctx_of(sc2)))
+    s.send(b"\x1b[H")  # Home
+    settle(s, 0.4, timeout=2)
+    if "context 4,096 tokens" not in snap(s).lines()[0]: bad.append("Home did not show the start: %r" % snap(s).lines()[0])
+    s.send(PGDN)
+    settle(s, 0.4, timeout=2)
+    if "context 4,096 tokens" in snap(s).lines()[0]: bad.append("PgDn did not move down from the start")
+    s.send(b"\x1b[F")  # End
+    settle(s, 0.4, timeout=2)
+    sc3 = snap(s)
+    if "scrolled" in sc3.lines()[h]: bad.append("End did not resume following: %r" % sc3.lines()[h])
+    if sc3.lines()[:h] == b1: bad.append("End did not show the newest text")
+    s.send(b"\x03")
+    if not s.wait_for(b"(interrupted)", timeout=60, start=mark): bad.append("Ctrl-C did not stop the reply")
+    settle(s, 0.5)
+    s.send(b"/quit\r")
+    tui_end(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_esc":
+    # a lone Escape during a reply must not block the keys behind it: PgUp still scrolls, Ctrl-C still stops the reply at once
+    s = tui_start(["--ignore-eos", "-n", "4000", "--stats", "--think", "off"])
+    bad = []
+    mark = len(s.out)
+    s.send(b"Write a very long story about a lighthouse.\r")
+    end = time.time() + 240
+    while time.time() < end and ctx_of(snap(s)) < 700:
+        s.pump(0.3)
+    h = ROWS - 3
+    s.send(b"\x1b")
+    time.sleep(0.4)
+    s.send(PGUP)
+    settle(s, 0.5, timeout=2)
+    if "scrolled, End follows" not in snap(s).lines()[h]: bad.append("PgUp after a lone ESC did not scroll: %r tail %r" % (snap(s).lines()[h], s.out[-300:]))
+    s.send(b"\x1b[F")
+    settle(s, 0.5, timeout=2)
+    for i in range(8):  # ESC and PgUp 20 ms apart (both are read by one poll): PgUp is not an Alt-key
+        s.send(b"\x1b")
+        time.sleep(0.02)
+        s.send(PGUP)
+        t_end = time.time() + 3
+        while time.time() < t_end and "scrolled, End follows" not in snap(s).lines()[h]: s.pump(0.1)
+        if "scrolled, End follows" not in snap(s).lines()[h]: bad.append("ESC then PgUp 20 ms later did not scroll (try %d)" % i); break
+        s.send(b"\x1b[F")
+        t_end = time.time() + 3
+        while time.time() < t_end and "scrolled" in snap(s).lines()[h]: s.pump(0.1)
+    s.send(b"\x1b")
+    time.sleep(0.02)
+    c0 = ctx_of(snap(s))
+    s.send(b"\x03")  # ESC and Ctrl-C 20 ms apart: not Alt-Ctrl-C
+    if not s.wait_for(b"(interrupted)", timeout=30, start=mark): result(False, "Ctrl-C 20 ms after a lone ESC did not stop the reply (ctx at Ctrl-C %d)" % c0)
+    settle(s, 0.5)
+    c1 = ctx_of(screen_of(s))
+    if c1 - c0 > 100: bad.append("the reply ran on after Ctrl-C: ctx %d -> %d" % (c0, c1))
+    s.send(b"/quit\r")
+    tui_end(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_gap":
+    # PgUp whose bytes arrive spread out (a slow link) during a reply: the half sequence waits for the rest as long as bytes keep coming
+    s = tui_start(["--ignore-eos", "-n", "4000", "--stats", "--think", "off"])
+    bad = []
+    s.send(b"Write a very long story about a lighthouse.\r")
+    end = time.time() + 240
+    while time.time() < end and ctx_of(snap(s)) < 700:
+        s.pump(0.3)
+    h = ROWS - 3
+    import threading
+    stop = threading.Event()  # the terminal output is drained all the time: a full pty buffer would stall the reply and with it the key polls
+    def drain():
+        while not stop.is_set(): s.pump(0.02)
+    threading.Thread(target=drain, daemon=True).start()
+    for gap in (0.03, 0.045):
+        lost = 0
+        for i in range(10):
+            for b in (b"\x1b", b"[", b"5", b"~"):
+                s.send(b)
+                time.sleep(gap)
+            t_end = time.time() + 3
+            while time.time() < t_end and "scrolled, End follows" not in snap(s).lines()[h]: time.sleep(0.05)
+            if "scrolled, End follows" not in snap(s).lines()[h]: lost += 1
+            s.send(b"\x1b[F")
+            t_end = time.time() + 3
+            while time.time() < t_end and "scrolled" in snap(s).lines()[h]: time.sleep(0.05)
+        if lost: bad.append("%d of 10 PgUp with %d ms between its bytes were lost" % (lost, int(gap * 1000)))
+    s.send(b"\x03")
+    stop.set()
+    time.sleep(0.2)
+    if not s.wait_for(b"(interrupted)", timeout=40): bad.append("Ctrl-C did not stop the reply")
+    settle(s, 0.5)
+    s.send(b"/quit\r")
+    tui_end(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_never":
+    # a key sequence that never completes (ESC [ 5) during a reply: it times out, PgUp afterwards scrolls, Ctrl-C stops the reply; Ctrl-C inside the half sequence acts at once
+    s = tui_start(["--ignore-eos", "-n", "4000", "--stats", "--think", "off"])
+    bad = []
+    h = ROWS - 3
+    def stream_to(n):
+        end = time.time() + 240
+        while time.time() < end and ctx_of(snap(s)) < n: s.pump(0.3)
+    def scrolled(): 
+        t_end = time.time() + 3
+        while time.time() < t_end and "scrolled, End follows" not in snap(s).lines()[h]: s.pump(0.1)
+        return "scrolled, End follows" in snap(s).lines()[h]
+    # During a reply the keys are read once per token, so the timeout of a half sequence is max(50 ms, one token gap).
+    def ended(timeout=30):
+        # the turn is over when the box is back to its prompt (a full redraw repaints old "(interrupted)" lines, so the marker text proves nothing about this turn);
+        # returns the box row after the output was quiet for 0.5 s, i.e. after the editor replayed the keys held during the reply, or None. Nothing is cleared here.
+        t_end = time.time() + timeout
+        while time.time() < t_end:
+            s.pump(0.1)
+            if screen_of(s).lines()[BOX_ROW].startswith(">"):
+                settle(s, 0.5)
+                return screen_of(s).lines()[BOX_ROW]
+        return None
+    def clear_box():
+        s.send(b"\x15")  # Ctrl-U
+        settle(s, 0.3)
+    s.send(b"Write a very long story about a lighthouse.\r")
+    stream_to(700)
+    # a stale half sequence is dropped, so printable bytes typed later during the reply must not complete it into a scroll key
+    typed = ""  # the printable bytes sent during the reply: they are held and land in the box when it ends
+    for pre, suf, name in ((b"\x1b[5", b"~", "ESC [ 5 then ~"), (b"\x1bO", b"H", "ESC O then H"), (b"\x1b", b"OH", "Escape then OH")):
+        for i in range(5):
+            s.send(pre)
+            c0 = ctx_of(snap(s))
+            time.sleep(0.3)
+            t_end = time.time() + 20
+            while time.time() < t_end and ctx_of(snap(s)) < c0 + 8: s.pump(0.1)  # several tokens (polls, with a stalled token or two) went by, so the stale drop had its chance
+            s.send(suf)
+            typed += suf.decode()
+            time.sleep(1.0)
+            s.pump(0.1)
+            if "scrolled" in snap(s).lines()[h]:
+                bad.append("%s (0.3 s apart) scrolled the view (try %d): the stale sequence was completed" % (name, i))
+                s.send(b"\x1b[F")
+                time.sleep(0.5)
+                break
+    for i in range(5):
+        s.send(b"\x1b[5")
+        time.sleep(0.3)
+        s.send(PGUP)
+        if not scrolled(): bad.append("PgUp 0.3 s after a half sequence did not scroll (try %d)" % i); break
+        s.send(b"\x1b[F")
+        t_end = time.time() + 3
+        while time.time() < t_end and "scrolled" in snap(s).lines()[h]: s.pump(0.1)
+    for i in range(5):  # ESC O never completed: PgUp 0.3 s later scrolls (the SS3 prefix must not swallow the ESC of PgUp or leak)
+        s.send(b"\x1bO")
+        time.sleep(0.3)
+        s.send(PGUP)
+        if not scrolled(): bad.append("PgUp 0.3 s after ESC O did not scroll (try %d)" % i); break
+        s.send(b"\x1b[F")
+        t_end = time.time() + 3
+        while time.time() < t_end and "scrolled" in snap(s).lines()[h]: s.pump(0.1)
+    mark = len(s.out)
+    s.send(b"\x1b[5")
+    time.sleep(0.3)
+    s.send(b"\x03")
+    box = ended()
+    if box is None: result(False, "Ctrl-C 0.3 s after a half sequence did not stop the reply")
+    # the box holds exactly the printable bytes typed during the reply: the stale half sequences left nothing of their own (checked before anything clears the box)
+    if not bad and box != "> " + typed: bad.append("the box after the reply is %r, wanted %r: a stale half sequence leaked" % (box, "> " + typed))
+    clear_box()
+    base = ctx_of(screen_of(s))
+    mark = len(s.out)
+    s.send(b"Write another very long story about a ship.\r")
+    stream_to(base + 150)
+    s.send(b"\x1b[5")
+    time.sleep(0.02)
+    s.send(b"\x03")
+    box = ended()
+    if box is None: bad.append("Ctrl-C 20 ms inside a half sequence did not stop the reply on the first press")
+    elif box != ">": bad.append("Ctrl-C 20 ms inside a half sequence left %r in the box" % box)
+    for pre, name in ((b"\x1bO", "ESC O"), (b"\x1b", "ESC")):  # Ctrl-C right after a lone prefix stops a reply on the first press
+        base = ctx_of(screen_of(s))
+        mark = len(s.out)
+        s.send(b"Write yet another very long story about a tower.\r")
+        stream_to(base + 150)
+        s.send(pre)
+        time.sleep(0.02)
+        s.send(b"\x03")
+        box = ended()
+        if box is None: bad.append("Ctrl-C 20 ms after %s did not stop the reply on the first press" % name)
+        elif box != ">": bad.append("Ctrl-C 20 ms after %s left %r in the box" % (name, box))
+    # a half sequence sent during a reply and nothing after it: the box is empty when the reply ends, nothing leaks into the next message
+    base = ctx_of(screen_of(s))
+    mark = len(s.out)
+    s.send(b"Write one more very long story about a bridge.\r")
+    stream_to(base + 150)
+    s.send(b"\x1b[5")
+    time.sleep(0.3)
+    os.kill(s.pid, signal.SIGINT)
+    box = ended()
+    if box is None: bad.append("SIGINT did not end the turn")
+    elif box != ">": bad.append("a half sequence left text in the box: %r" % box)
+    s.send(b"/quit\r")
+    tui_end(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario.startswith("tui_keyc0:") or scenario.startswith("ed_keyc0:"):
+    # at the prompt: abc in the box, a lone prefix, Ctrl-C 20 ms later: the box is cleared on the first press (then a Ctrl-C on the empty box gives the hint)
+    name = scenario.split(":")[1]
+    pre = {"esc": b"\x1b", "ss3": b"\x1bO", "csi": b"\x1b[5"}[name]
+    if scenario.startswith("tui_"): s = tui_start(["--stats"])
+    else:
+        s = Session(["--stats"])
+        if not ready(s): result(False, "no prompt")
+    bad = []
+    s.send(b"abc")
+    settle(s, 0.3)
+    s.send(pre)
+    time.sleep(0.02)
+    s.send(b"\x03")
+    settle(s, 0.5)
+    mark = len(s.out)
+    s.send(b"\x03")
+    if not s.wait_for(b"press Ctrl-C again", timeout=10, start=mark): bad.append("the first Ctrl-C after %s did not clear the box (the second one did not give the hint)" % name)
+    if name == "csi":  # a half sequence that never completes is dropped whole after 50 ms: its bytes never become text
+        s.send(b"\x15")
+        settle(s, 0.3)
+        s.send(b"ab\x1b[5")
+        time.sleep(0.3)
+        s.send(b"x")
+        settle(s, 0.5)
+        rows = "\n".join(screen_of(s).lines())
+        if "abx" not in rows or "[5" in rows: bad.append("a stale half sequence left text or swallowed a key: %r" % [r for r in screen_of(s).lines() if "ab" in r])
+    s.send(b"\x15/quit\r")
+    s.finish()
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_paste_cross":
+    # a bracketed paste that begins during a reply and ends after it: one literal paste in the box (its CR is not Enter), and Ctrl-C works in the next turn
+    s = tui_start(["--ignore-eos", "-n", "4000", "--stats", "--think", "off"])
+    bad = []
+    mark = len(s.out)
+    s.send(b"Write a very long story about a lighthouse.\r")
+    end = time.time() + 240
+    while time.time() < end and ctx_of(snap(s)) < 120:
+        s.pump(0.3)
+    s.send(b"\x1b[200~abc\r")
+    time.sleep(0.5)
+    os.kill(s.pid, signal.SIGINT)  # ends the turn; the paste is still open
+    if not s.wait_for(b"(interrupted)", timeout=40, start=mark): result(False, "SIGINT did not end the turn")
+    settle(s, 0.5)
+    s.send(b"def\x1b[201~")
+    settle(s, 0.5)
+    L = screen_of(s).lines()
+    if (L[ROWS - 3], L[ROWS - 2]) != ("> abc", ". def"): bad.append("the paste is not one literal paste in the box: %r" % L[ROWS - 5:ROWS - 1])
+    if b"turn 2:" in s.out: bad.append("the pasted CR sent a message")
+    s.send(b"\x15")
+    settle(s, 0.3)
+    mark = len(s.out)
+    base = ctx_of(screen_of(s))
+    s.send(b"Write another very long story about a ship.\r")
+    end = time.time() + 240
+    while time.time() < end and ctx_of(snap(s)) < base + 150:
+        s.pump(0.3)
+    c0 = ctx_of(snap(s))
+    s.send(b"\x03")
+    if not s.wait_for(b"turn 2:", timeout=40, start=mark): bad.append("Ctrl-C did not stop the second reply (ctx at Ctrl-C %d)" % c0)
+    s.send(b"/quit\r")
+    tui_end(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_ctrlc_drop":
+    # Ctrl-C (the byte 0x03) during the prefill, before the first reply token: the turn is dropped and the context is as before it (as -i)
+    ids = ids_path("tui_drop")
+    if os.path.exists(ids): os.unlink(ids)
+    s = Session(["-b", "64", "--stats", "-n", "4", "--think", "off"], {"SLUICE_TEST_DUMP_HISTORY": ids})
+    if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
+    settle(s, 0.5)
+    words = b"alpha beta gamma delta epsilon zeta eta theta iota kappa lambda "
+    line = (words * 3)[:200] + b" \\\r"
+    mark = len(s.out)
+    for _ in range(60):
+        s.send(line)
+        s.pump(0.02)
+    s.send(b"the end\r")
+    time.sleep(1.0)
+    s.send(b"\x03")
+    bad = []
+    if not s.wait_for(b"turn dropped", timeout=40, start=mark): result(False, "no 'turn dropped' after Ctrl-C during the prefill")
+    settle(s, 0.5)
+    if b"press Ctrl-C again" in s.out[mark:]: bad.append("a spurious 'press Ctrl-C again' hint")
+    s.send(b"/quit\r")
+    tui_end(s, bad)
+    n_ids = len(open(ids).read().split()) if os.path.exists(ids) else -1
+    if n_ids != 0: bad.append("the dropped turn left %d tokens in the context" % n_ids)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_ctrlc_keep":
+    # Ctrl-C after the first reply token: the partial reply is kept, the turn is closed, the prompt comes back (as -i)
+    ids = ids_path("tui_keep")
+    if os.path.exists(ids): os.unlink(ids)
+    s = Session(["--ignore-eos", "-n", "4000", "--stats", "--think", "off"], {"SLUICE_TEST_DUMP_HISTORY": ids})
+    if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
+    settle(s, 0.5)
+    mark = len(s.out)
+    s.send(b"Write a very long story about a lighthouse.\r")
+    end = time.time() + 240
+    while time.time() < end and ctx_of(snap(s)) < 120:
+        s.pump(0.3)
+    c = ctx_of(snap(s))
+    s.send(b"\x03")
+    bad = []
+    if not s.wait_for(b"(interrupted)", timeout=40, start=mark): result(False, "Ctrl-C did not stop the reply (ctx %d)" % c)
+    if not s.wait_for(b"stop interrupted", timeout=20, start=mark): bad.append("stats line lacks 'stop interrupted'")
+    settle(s, 0.5)
+    if b"turn dropped" in s.out: bad.append("the turn was dropped")
+    L = screen_of(s).lines()  # idle: the whole output, every frame is complete
+    if L[BOX_ROW] != ">": bad.append("no prompt after Ctrl-C: %r" % L[BOX_ROW])
+    s.send(b"/quit\r")
+    tui_end(s, bad)
+    n_ids = len(open(ids).read().split()) if os.path.exists(ids) else -1
+    if n_ids < c: bad.append("the partial reply was not kept: %d tokens in the context, %d at Ctrl-C" % (n_ids, c))
+    result(not bad, "; ".join(bad))
+
+elif scenario in ("tui_equal", "tui_equal:think"):
+    # two greedy turns: the context of --tui holds the same token ids as -i's
+    msgs = ["List the numbers from one to five.", "Now list them in French."]
+    think = "on" if scenario.endswith(":think") else "off"  # with thinking on the reply goes through the thinking block of the pane
+    flags = ["-P", "chat", "--temp", "0", "-c", "4096", "--cache-mib", "4096", "-n", "20" if think == "off" else "60", "--think", think]
+    ids_i, ids_t = ids_path("equal_i" + scenario[9:].replace(":", "_")), ids_path("equal_t" + scenario[9:].replace(":", "_"))
+    for f in (ids_i, ids_t):
+        if os.path.exists(f): os.unlink(f)
+    env = dict(os.environ, SLUICE_TEST_DUMP_HISTORY=ids_i)
+    r = subprocess.run([sluice, "-m", model, "-i"] + flags, input=("\n".join(msgs) + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=600)
+    if r.returncode != 0: result(False, "the -i run exited %d" % r.returncode)
+    s = Session(["-n", "20" if think == "off" else "60", "--stats", "--think", think], {"SLUICE_TEST_DUMP_HISTORY": ids_t})
+    if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
+    settle(s, 0.5)
+    for i, m in enumerate(msgs):
+        mark = len(s.out)
+        s.send(m.encode() + ENTER)
+        if not s.wait_for(b"turn %d:" % (i + 1), start=mark, timeout=240): result(False, "turn %d did not complete" % (i + 1))
+        settle(s, 0.5)
+    s.send(b"/quit\r")
+    bad = []
+    tui_end(s, bad)
+    a = open(ids_i).read().split() if os.path.exists(ids_i) else []
+    b = open(ids_t).read().split() if os.path.exists(ids_t) else []
+    if len(a) < 40: bad.append("the -i context has only %d tokens" % len(a))
+    if a != b: bad.append("the contexts differ: -i %d tokens, --tui %d tokens" % (len(a), len(b)))
+    result(not bad, "; ".join(bad))
+
+# ---- U2: conversation rendering and panels. A reply is fed from a file (the hook SLUICE_TEST_TUI_FEED and the command /feed; no model needed for the text,
+# but the model is loaded as in every tui scenario). Markers in the file: \x01B \x01E begin and end a thinking block, \x01H holds until Ctrl-C, \x01T ends a piece (a token),
+# \x01S writes 300 KB to stderr.
+import unicodedata
+BOLD, ITAL, INV, DIM, CYAN = 1, 2, 4, 8, 16
+PANE = ROWS - 3
+
+
+def cw(ch):
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+def wrap(text, width=COLS, hang=0):
+    rows, cur, col = [], "", 0
+    for ch in text:
+        w = cw(ch)
+        if col + w > width:
+            rows.append(cur)
+            cur, col = " " * hang, hang
+        cur += ch
+        col += w
+    rows.append(cur)
+    return rows
+
+
+def feed_start(extra=None, env=None):
+    path = os.path.join(outdir, "feed_%s.txt" % scenario.replace(":", "_"))
+    e = {"SLUICE_TEST_TUI_FEED": path, "SLUICE_TEST_TUI_FEED_MS": "0"}
+    e.update(env or {})
+    return tui_start(extra if extra is not None else ["-n", "2", "--think", "off"], e), path
+
+
+def wait_idle(s, timeout=60):
+    """The box is back (cursor shown in the last frame) and the output is quiet."""
+    end = time.time() + timeout
+    while time.time() < end:
+        settle(s, 0.4, timeout=5)
+        i = s.out.rfind(b"\x1b[?25l\x1b[0m")
+        if i >= 0 and b"\x1b[?25h" in s.out[i:]: return True
+    return False
+
+
+def run_feed(s, path, data, hold=False, timeout=60):
+    open(path, "wb").write(data)
+    s.send(b"/feed\r")
+    if hold:  # the reply is held and the bar redraws every 250 ms, so the output never goes quiet: wait a fixed second
+        global HOLD
+        HOLD = True
+        end = time.time() + 1.2
+        while time.time() < end: s.pump(0.05)
+        return True
+    return wait_idle(s, timeout)
+
+
+HOLD = False  # a reply is held: the bar redraws all the time, so the last frame may be half written
+
+
+def shot(s):
+    """The screen now: the whole output once it is quiet; while a reply is held, the screen after the last complete frame."""
+    return snap(s) if HOLD else screen_of(s)
+
+
+def pane_of(s):
+    sc = shot(s)
+    return sc, sc.lines()[:PANE]
+
+
+def find_row(lines, text, start=0):
+    for i in range(start, len(lines)):
+        if lines[i] == text: return i
+    return -1
+
+
+def stop_reply(s):
+    global HOLD
+    HOLD = False
+    s.send(b"\x03")
+    return wait_idle(s)
+
+
+def quit_session(s, bad):
+    s.send(b"\x15/quit\r")
+    tui_end(s, bad)
+
+
+if scenario == "tui_md":
+    # light markdown, rendered while the text streams in one-byte pieces: headings, lists with a hanging indent, code frame without reflow, inline marks, CJK, a fence that closes
+    s, path = feed_start(env={"SLUICE_TEST_TUI_FEED_CHUNK": "1"})
+    bad = []
+    item = "- 日本語の項目日本語の項目日本語の項目日本語の項目日本語の項目 and then a long tail of ordinary words that wraps past the right edge of the pane"
+    code = "x = 1  # " + "long " * 20 + "end"
+    text = "\n".join(["# Title", "Some **bold** and *ital* and `code` here, 100% plain: 2 * 3 * 4.", "- item one", item, "1. first", "2) second", "```py", code, "```", "after **close** ok", "unclosed **mark and `tick"]) + "\n"
+    if not run_feed(s, path, text.encode()): result(False, "the feed did not finish")
+    sc, L = pane_of(s)
+    i = find_row(L, "> /feed")
+    if i < 0: result(False, "no '> /feed' row: %r" % L)
+    want = ["Title", "Some bold and ital and code here, 100% plain: 2 * 3 * 4.", "• item one"]
+    want += wrap("• " + item[2:], COLS, 2)
+    want += ["1. first", "2) second", "┌─ py", ("│ " + code)[:COLS], "└─", "after close ok", "unclosed **mark and `tick"]
+    got = L[i + 1:i + 1 + len(want)]
+    if got != want: bad.append("rows differ:\n  got  %r\n  want %r" % (got, want))
+    else:
+        r = i + 1
+        def at(row, sub, text_row): return text_row.index(sub)
+        if sc.attrs(r, 0, 5) != {BOLD}: bad.append("heading not bold: %r" % sc.attrs(r, 0, 5))
+        t = want[1]
+        b0, i0, c0 = t.index("bold"), t.index("ital"), t.index("code")
+        if sc.attrs(r + 1, b0, b0 + 4) != {BOLD}: bad.append("**bold** attrs %r" % sc.attrs(r + 1, b0, b0 + 4))
+        if sc.attrs(r + 1, i0, i0 + 4) != {ITAL}: bad.append("*ital* attrs %r" % sc.attrs(r + 1, i0, i0 + 4))
+        if sc.attrs(r + 1, c0, c0 + 4) != {INV}: bad.append("`code` attrs %r" % sc.attrs(r + 1, c0, c0 + 4))
+        if sc.attrs(r + 1, 0, b0) != {0}: bad.append("plain text before the marks has attrs %r" % sc.attrs(r + 1, 0, b0))
+        n_item = len(wrap("• " + item[2:], COLS, 2))
+        if n_item < 2: bad.append("the CJK item did not wrap (%d rows)" % n_item)
+        fr = r + 3 + n_item + 2
+        if sc.attrs(fr, 0, 5) != {DIM}: bad.append("frame top not dim: %r" % sc.attrs(fr, 0, 5))
+        if sc.attrs(fr + 1, 2, 10) != {0} or sc.attrs(fr + 1, 0, 1) != {DIM}: bad.append("code row attrs %r %r" % (sc.attrs(fr + 1, 0, 1), sc.attrs(fr + 1, 2, 10)))
+        if sc.attrs(fr + 2, 0, 2) != {DIM}: bad.append("frame bottom not dim")
+        cl = fr + 3
+        if sc.attrs(cl, 6, 11) != {BOLD}: bad.append("text after the closed fence not rendered as markdown (bold %r)" % sc.attrs(cl, 6, 11))
+        if sc.attrs(cl + 1, 0, 10) != {0}: bad.append("an unclosed mark was styled: %r" % sc.attrs(cl + 1, 0, 10))
+    # the conversation is untouched: the box is empty, nothing was sent to the model
+    if ctx_of(sc) != 0: bad.append("the context changed (%d)" % ctx_of(sc))
+    quit_session(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_md_stream":
+    # a fence that is not closed yet while the reply streams renders as code (the rest of the text, marks included, stays literal); the held reply is then stopped
+    s, path = feed_start()
+    bad = []
+    run_feed(s, path, b"Intro line\n```c\nint x = 1;\n**not bold yet** and `half\x01H", hold=True)
+    sc, L = pane_of(s)
+    i = find_row(L, "Intro line")
+    if i < 0 or L[i + 1:i + 4] != ["┌─ c", "│ int x = 1;", "│ **not bold yet** and `half"]: bad.append("mid-stream rows: %r" % L[max(i, 0):max(i, 0) + 5])
+    elif sc.attrs(i + 3, 2, 8) != {0}: bad.append("code in an unclosed fence has attrs %r" % sc.attrs(i + 3, 2, 8))
+    if "└─" in L: bad.append("a closing frame was drawn for an unclosed fence")
+    if not stop_reply(s): bad.append("Ctrl-C did not end the held reply")
+    sc, L = pane_of(s)
+    if "(interrupted)" not in L: bad.append("no (interrupted) after Ctrl-C")
+    quit_session(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_think":
+    # thinking: its last line live while it streams, one dim line once closed, Ctrl-T shows or hides all of them
+    s, path = feed_start()
+    bad = []
+    run_feed(s, path, b"\x01Bfirst\x01Tsecond line\n\x01Tthird\x01H", hold=True)
+    sc, L = pane_of(s)
+    i = find_row(L, "▸ thinking · 3 tokens")
+    if i < 0: result(False, "no live header: %r" % L)
+    if L[i + 1] != "  third": bad.append("last line live: %r" % L[i + 1])
+    if sc.attrs(i, 0, 21) != {DIM}: bad.append("header attrs %r" % sc.attrs(i, 0, 21))
+    if not stop_reply(s): bad.append("Ctrl-C did not end the held reply")
+    sc, L = pane_of(s)
+    i = find_row(L, "▸ thinking · 3 tokens")
+    if i < 0 or L[i + 1] == "  third": bad.append("a closed block still shows its last line: %r" % L[max(i, 0):max(i, 0) + 3])
+    run_feed(s, path, b"\x01Bone\x01Ttwo\x01T\x01Ereply **ok**\n")
+    sc, L = pane_of(s)
+    j = find_row(L, "▸ thinking · 2 tokens")
+    if j < 0 or L[j + 1] != "reply ok": bad.append("collapsed block and reply: %r" % L[max(j, 0):max(j, 0) + 3])
+    if "onetwo" in " ".join(L): bad.append("a collapsed block shows its text")
+    s.send(b"\x14")  # Ctrl-T
+    settle(s, 0.5)
+    sc, L = pane_of(s)
+    j = find_row(L, "▾ thinking · 2 tokens")
+    if j < 0 or L[j + 1] != "  onetwo" or L[j + 2] != "reply ok": bad.append("Ctrl-T did not show the block: %r" % L[max(j, 0):max(j, 0) + 3])
+    i = find_row(L, "▾ thinking · 3 tokens")
+    if i < 0 or L[i + 1:i + 3] != ["  firstsecond line", "  third"]: bad.append("Ctrl-T did not show the older block: %r" % L[max(i, 0):max(i, 0) + 3])
+    s.send(b"\x14")
+    settle(s, 0.5)
+    sc, L = pane_of(s)
+    if find_row(L, "▸ thinking · 2 tokens") < 0 or find_row(L, "▸ thinking · 3 tokens") < 0 or "  onetwo" in L: bad.append("the second Ctrl-T did not hide them: %r" % L)
+    quit_session(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_typed":
+    # keys typed during a reply are not lost: they wait and land in the box when the reply ends; Home with text typed ahead moves the cursor
+    s, path = feed_start()
+    bad = []
+    run_feed(s, path, b"text\x01H", hold=True)
+    s.send(b"ab")
+    time.sleep(0.2)
+    s.send(b"\x1b[H")
+    time.sleep(0.2)
+    s.send(b"X")
+    time.sleep(0.3)
+    if not stop_reply(s): bad.append("Ctrl-C did not end the held reply")
+    sc, L = pane_of(s)
+    box = shot(s).lines()[BOX_ROW]
+    if box != "> Xab": bad.append("the box after the reply: %r (wanted '> Xab')" % box)
+    quit_session(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_chips":
+    # a long paste and a file are chips in the conversation; /paste N opens the paste in a pop-up that Esc closes
+    s, path = feed_start()
+    bad = []
+    note_path = os.path.join(outdir, "chip_note.txt")
+    open(note_path, "w").write("line one\nline two\n")
+    s.send(b"/feed ")
+    send_paste(s, b"p" * 300)
+    settle(s, 0.3)
+    s.send(b"\r")
+    open(path, "wb").write(b"fed\n")
+    wait_idle(s)
+    sc, L = pane_of(s)
+    chip = "[pasted #1 · 300 chars · 1 line]"
+    row = "> /feed " + chip
+    i = find_row(L, row)
+    if i < 0: result(False, "no chip row: %r" % L)
+    if sc.attrs(i, 8, 8 + len(chip)) != {BOLD | CYAN}: bad.append("chip attrs %r" % sc.attrs(i, 8, 8 + len(chip)))
+    if "p" * 30 in " ".join(L): bad.append("the paste text is in the conversation")
+    s.send(b"/file " + note_path.encode() + b"\r")
+    settle(s, 0.4)
+    s.send(HOME + b"/feed ")
+    settle(s, 0.3)
+    s.send(b"\r")
+    wait_idle(s)
+    sc, L = pane_of(s)
+    if find_row(L, "> /feed [file chip_note.txt · 18 B]") < 0: bad.append("no file chip row: %r" % [r for r in L if "feed" in r])
+    s.send(b"/paste 1\r")
+    settle(s, 0.6)
+    sc = shot(s)
+    L = sc.lines()
+    top = [r for r in L if r.strip().startswith("┌─ paste #1")]
+    if not top: bad.append("no pop-up: %r" % L[:6])
+    elif not any("pppppppppp" in r for r in L): bad.append("the paste is not in the pop-up")
+    if b"\x1b[?25h" in s.out[s.out.rfind(b"\x1b[?25l\x1b[0m"):]: bad.append("the cursor is shown while a panel is open")
+    s.send(b"\x1b")
+    wait_idle(s)
+    sc = shot(s)
+    L = sc.lines()
+    if any(r.strip().startswith("┌─") for r in L): bad.append("the pop-up did not close on Esc")
+    if "> /paste 1" not in L[:PANE]: bad.append("the command line is not in the conversation")
+    if L[BOX_ROW] != ">" or (sc.cx, sc.cy) != (2, BOX_ROW): bad.append("box/cursor after the pop-up: %r %r" % (L[BOX_ROW], (sc.cx, sc.cy)))
+    quit_session(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_panels":
+    # F1 help, Ctrl-P preset picker, /stats, /settings, Ctrl-R confirm: each opens over the conversation and closes with Esc; the screen is the same after
+    s, path = feed_start(["-n", "2", "--think", "off", "--stats"])
+    bad = []
+    def panel_rows(sc):
+        return [r for r in sc.lines()[:PANE]]
+    def closed_ok(why, before):
+        wait_idle(s)
+        sc = shot(s)
+        L = sc.lines()
+        if any(r.strip().startswith("┌─") for r in L): bad.append("%s: the panel did not close" % why)
+        if L[BOX_ROW] != ">" or (sc.cx, sc.cy) != (2, BOX_ROW): bad.append("%s: box/cursor after closing: %r %r" % (why, L[BOX_ROW], (sc.cx, sc.cy)))
+        return sc
+    before = shot(s).lines()[:PANE]
+    s.send(b"\x1bOP")  # F1
+    settle(s, 0.6)
+    L = shot(s).lines()
+    if not any(r.strip().startswith("┌─ help") for r in L) or not any("Ctrl-P" in r and "preset" in r for r in L) or not any("/stats" in r for r in L): bad.append("F1 help: %r" % L[:12])
+    s.send(b"\x1b")
+    sc = closed_ok("help", before)
+    if sc.lines()[:PANE] != before: bad.append("help: the conversation changed under the panel")
+    s.send(b"\x10")  # Ctrl-P
+    settle(s, 0.6)
+    sc = shot(s)
+    L = sc.lines()
+    k = [i for i, r in enumerate(L) if r.strip("│ ").startswith("▶ ")]
+    names = [r.strip("│ ").strip() for r in L[:PANE] if r.strip().startswith("│ ")]
+    if len(k) != 1 or "▶ chat" not in L[k[0]] or "coder" not in " ".join(names) or "planner" not in " ".join(names): bad.append("picker: %r" % L[:8])
+    elif sc.attrs(k[0], 3, 9) != {INV}: bad.append("the selected preset is not highlighted")
+    s.send(b"\x1b[A")  # Up: planner
+    settle(s, 0.4)
+    L = shot(s).lines()
+    if not any("▶ planner" in r for r in L): bad.append("Up did not select planner: %r" % L[:8])
+    s.send(b"\r")
+    wait_idle(s)
+    sc = shot(s)
+    L = sc.lines()
+    if "preset planner for the next turns" not in L[:PANE]: bad.append("the picker did not apply planner: %r" % L[:PANE])
+    if "planner," not in L[BAR_ROW]: bad.append("bar after the picker: %r" % L[BAR_ROW])
+    s.send(b"\x10\x1b[A\x1b[A\x1b[B\x1b")  # coder, back to planner, Esc: nothing applied
+    wait_idle(s)
+    if "planner," not in shot(s).lines()[BAR_ROW]: bad.append("Esc in the picker applied a preset: %r" % shot(s).lines()[BAR_ROW])
+    s.send(b"/stats\r")
+    settle(s, 0.6)
+    L = shot(s).lines()
+    if not any(r.strip().startswith("┌─ stats") for r in L) or not any("conversation" in r for r in L) or not any("expert cache" in r for r in L): bad.append("/stats panel: %r" % L[:12])
+    s.send(b"\x1b")
+    closed_ok("stats", None)
+    s.send(b"/settings\r")
+    settle(s, 0.6)
+    L = shot(s).lines()
+    txt = " ".join(r.strip("│ ").strip() for r in L[:PANE])
+    if not any(r.strip().startswith("┌─ settings") for r in L) or "temp" not in txt or "top_p" not in txt or "<-" not in txt or "preset planner" not in txt: bad.append("/settings panel: %r" % L[:12])
+    s.send(b"\x1b")
+    closed_ok("settings", None)
+    s.send(b"\x12")  # Ctrl-R
+    settle(s, 0.5)
+    L = shot(s).lines()
+    if not any(r.strip().startswith("┌─ reset") for r in L) or not any("y = reset" in r for r in L): bad.append("Ctrl-R confirm: %r" % L[:8])
+    s.send(b"n")
+    closed_ok("reset n", None)
+    if "new conversation" in shot(s).lines()[:PANE]: bad.append("n reset the conversation")
+    s.send(b"\x12")
+    settle(s, 0.4)
+    s.send(b"y")
+    closed_ok("reset y", None)
+    if "new conversation" not in shot(s).lines()[:PANE]: bad.append("y did not reset the conversation: %r" % shot(s).lines()[:PANE])
+    # a panel takes every key: a letter typed with it open does not reach the box
+    s.send(b"\x1bOP")
+    settle(s, 0.4)
+    s.send(b"zz")
+    s.send(b"\x1b")
+    closed_ok("keys", None)
+    if shot(s).lines()[BOX_ROW] != ">": bad.append("keys typed with a panel open reached the box: %r" % shot(s).lines()[BOX_ROW])
+    quit_session(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_keyhelp":
+    # the one-line key help is under the conversation while the box is empty, and gone while text is typed
+    s, path = feed_start()
+    bad = []
+    L = shot(s).lines()
+    if "F1 help" not in L[RULE_ROW] or "Ctrl-P" not in L[RULE_ROW] or "Ctrl-T" not in L[RULE_ROW] or "Ctrl-R" not in L[RULE_ROW]: bad.append("no key help with an empty box: %r" % L[RULE_ROW])
+    s.send(b"hi")
+    settle(s, 0.4)
+    L = shot(s).lines()
+    if "F1 help" in L[RULE_ROW] or L[BOX_ROW] != "> hi": bad.append("key help with text in the box: %r %r" % (L[RULE_ROW], L[BOX_ROW]))
+    quit_session(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_mouse":
+    # the wheel scrolls, a click folds a thinking line, Ctrl-Home/End scroll with text in the box; mouse reporting is on from the start and off on the way out
+    s, path = feed_start()
+    bad = []
+    if s.out.count(b"\x1b[?1000h\x1b[?1006h") != 1: bad.append("mouse reporting not switched on once")
+    body = b"".join(b"line %02d\n" % n for n in range(40))
+    run_feed(s, path, b"\x01Bt1\x01E" + body)
+    sc, L0 = pane_of(s)
+    if "line 39" not in L0: bad.append("not following after the feed")
+    s.send(b"\x1b[<64;10;5M")
+    settle(s, 0.5)
+    sc, L1 = pane_of(s)
+    if L1 == L0 or "scrolled, End follows" not in sc.lines()[PANE]: bad.append("the wheel up did not scroll: %r" % sc.lines()[PANE])
+    for _ in range(3): s.send(b"\x1b[<64;10;5M")
+    settle(s, 0.5)
+    L2 = pane_of(s)[1]
+    s.send(b"\x1b[<65;10;5M")
+    settle(s, 0.5)
+    L3 = pane_of(s)[1]
+    if L3 == L2: bad.append("the wheel down did not scroll")
+    for _ in range(20): s.send(b"\x1b[<65;10;5M")
+    settle(s, 0.6)
+    sc, L4 = pane_of(s)
+    if "scrolled" in sc.lines()[PANE] or L4 != L0: bad.append("the wheel down to the end did not resume following")
+    s.send(b"abc")
+    s.send(b"\x1b[1;5H")  # Ctrl-Home
+    settle(s, 0.5)
+    sc, L5 = pane_of(s)
+    if "context 4,096 tokens" not in L5[0] or shot(s).lines()[BOX_ROW] != "> abc": bad.append("Ctrl-Home with text in the box: %r %r" % (L5[0], shot(s).lines()[BOX_ROW]))
+    j = find_row(L5, "▸ thinking · 1 tokens")
+    if j < 0: bad.append("no thinking header at the top: %r" % L5)
+    else:
+        s.send(b"\x1b[<0;5;%dM\x1b[<0;5;%dm" % (j + 1, j + 1))
+        settle(s, 0.5)
+        L6 = pane_of(s)[1]
+        if L6[j] != "▾ thinking · 1 tokens" or L6[j + 1] != "  t1": bad.append("a click did not open the block: %r" % L6[j:j + 2])
+        s.send(b"\x1b[<0;5;%dM\x1b[<0;5;%dm" % (j + 1, j + 1))
+        settle(s, 0.5)
+        if pane_of(s)[1][j] != "▸ thinking · 1 tokens": bad.append("a second click did not close the block")
+        s.send(b"\x1b[<0;5;%dM\x1b[<0;5;%dm" % (j + 3, j + 3))  # a click on ordinary text does nothing
+        settle(s, 0.4)
+        if pane_of(s)[1][j] != "▸ thinking · 1 tokens": bad.append("a click on text changed the block")
+    s.send(b"\x1b[1;5F")  # Ctrl-End
+    settle(s, 0.5)
+    if pane_of(s)[1] != L0: bad.append("Ctrl-End did not follow")
+    s.send(b"\x15/quit\r")
+    tui_end(s, bad)
+    if not s.out.endswith(LEAVE_MOUSE): bad.append("not left with mouse reporting off last: %r" % s.out[-60:])
+    if s.out.rfind(b"\x1b[?1000l") < s.out.rfind(b"\x1b[?1000h") or s.out.rfind(b"\x1b[?1006l") < s.out.rfind(b"\x1b[?1006h"): bad.append("mouse reporting not switched off after on")
+    # --tui-mouse off: never switched on, the plain leave sequence
+    s2 = Session(["-n", "2", "--think", "off", "--tui-mouse", "off"])
+    if not s2.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame (mouse off)")
+    settle(s2, 0.5)
+    s2.send(b"\x1b[<64;10;5M")
+    settle(s2, 0.3)
+    s2.send(b"/quit\r")
+    tui_end(s2, bad)
+    if b"\x1b[?1000h" in s2.out or b"\x1b[?1006h" in s2.out: bad.append("--tui-mouse off still switched mouse reporting on")
+    if not s2.out.endswith(LEAVE): bad.append("--tui-mouse off: not left with the plain sequence: %r" % s2.out[-60:])
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_stderr":
+    # the captured stderr is bounded while the session runs and the replay says how much was cut
+    s, path = feed_start()
+    bad = []
+    def memfd_size(pid):
+        for fd in os.listdir("/proc/%d/fd" % pid):
+            try:
+                if "sluice-stderr" in os.readlink("/proc/%d/fd/%s" % (pid, fd)): return os.stat("/proc/%d/fd/%s" % (pid, fd)).st_size
+            except OSError:
+                pass
+        return -1
+    run_feed(s, path, b"x\x01S\x01H", hold=True)
+    time.sleep(2.5)
+    s.pump(0.2)
+    size = memfd_size(s.pid)
+    if size < 0: bad.append("no stderr capture file found")
+    elif size > 80 * 1024: bad.append("the captured stderr is %d bytes after 300 KB were written" % size)
+    if not stop_reply(s): bad.append("Ctrl-C did not end the held reply")
+    s.send(b"\x15/quit\r")
+    tui_end(s, bad)
+    out = s.out[s.out.rfind(LEAVE_MOUSE):]
+    if b"bytes of earlier error output were cut]" not in out: bad.append("no note about the cut stderr after the screen was left")
+    if b"stderr line 299" not in out: bad.append("the newest stderr line is missing")
+    if b"stderr line 000" in out: bad.append("the oldest stderr line was kept")
+    if len(out) > 100 * 1024: bad.append("the replay is %d bytes" % len(out))
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_pollgap":
+    # measurement (not a limit): the gap between two ticks of the key poll during a real reply
+    log = os.path.join(outdir, "pollgap.log")
+    s = tui_start(["--ignore-eos", "-n", "150", "--stats", "--think", "off"], {"SLUICE_TEST_POLL_LOG": log})
+    bad = []
+    mark = len(s.out)
+    s.send(b"Write a story about a lighthouse.\r")
+    if not s.wait_for(b"turn 1:", start=mark, timeout=240) or not wait_idle(s): bad.append("the turn did not complete")
+    s.send(b"\x15/quit\r")
+    tui_end(s, bad)
+    rows = [l.split() for l in open(log).read().splitlines()] if os.path.exists(log) else []
+    for live, name in ((1, "generation"), (0, "prefill and idle")):
+        g = sorted(float(a) for a, b in rows if int(b) == live)
+        if not g:
+            if live: bad.append("no %s ticks logged" % name)
+            continue
+        pct = lambda p: g[min(len(g) - 1, int(p * len(g)))]
+        print("pollgap %s: n=%d p50=%.1f p90=%.1f p99=%.1f max=%.1f ms, over 100 ms: %d, over 300 ms: %d" % (name, len(g), pct(0.5), pct(0.9), pct(0.99), g[-1], sum(1 for v in g if v > 100), sum(1 for v in g if v > 300)))
+    result(not bad, "; ".join(bad))
+
+elif scenario in ("tui_leak:ctrlc", "tui_leak:sigint"):
+    # a half sequence ESC [ 5 sent during a reply and nothing after it: when the reply ends the box is empty (no byte of the stale sequence was typed). The box is read before anything clears it.
+    s, path = feed_start()
+    bad = []
+    run_feed(s, path, b"text\x01H", hold=True)
+    s.send(b"\x1b[5")
+    time.sleep(0.4)
+    if scenario.endswith("ctrlc"): s.send(b"\x03")
+    else: os.kill(s.pid, signal.SIGINT)
+    HOLD = False
+    if not wait_idle(s): bad.append("the held reply did not end")
+    box = shot(s).lines()[BOX_ROW]
+    if box != ">": bad.append("box after the reply: %r (wanted '>')" % box)
+    quit_session(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario in ("tui_reset:cmd", "tui_reset:ctrlr"):
+    # a new conversation empties the pane (old messages, replies, stats lines, the start line) and the context counter starts again; the next turn works
+    s, feed_path = feed_start(["-n", "6", "--stats", "--think", "off"])
+    bad = []
+    def turn(msg, n):
+        mark = len(s.out)
+        s.send(msg + b"\r")
+        return s.wait_for(b"turn %d:" % n, start=mark, timeout=240) and wait_idle(s)
+    if not (turn(b"Say the word zebra.", 1) and turn(b"Say the word otter.", 2)): result(False, "the turns did not complete")
+    old = [r for r in screen_of(s).lines()[:PANE] if r.strip()]
+    if not any("zebra" in r for r in old) or not any("otter" in r for r in old) or len(old) < 6: result(False, "no conversation to clear: %r" % old)
+    if ctx_of(screen_of(s)) <= 0: bad.append("the context counter did not move")
+    # a reply longer than the pane, then the view is scrolled up: the reset must bring the view back to the top of the new conversation, following again
+    run_feed(s, feed_path, b"".join(b"fed line %02d\n" % n for n in range(60)))
+    s.send(PGUP + PGUP)
+    settle(s, 0.5)
+    if "scrolled, End follows" not in screen_of(s).lines()[PANE]: bad.append("the pane did not scroll up before the reset: %r" % screen_of(s).lines()[PANE])
+    if scenario.endswith("cmd"): s.send(b"/reset\r")
+    else:
+        s.send(b"\x12")
+        settle(s, 0.5)
+        s.send(b"y")
+    wait_idle(s)
+    sc = screen_of(s)
+    L = sc.lines()[:PANE]
+    left = [r for r in old if r in L]
+    if left: bad.append("old rows are still in the pane: %r" % left)
+    if "zebra" in " ".join(L) or "otter" in " ".join(L): bad.append("an old message is still in the pane: %r" % L[:6])
+    if [r for r in L if r.strip()] != ["new conversation"]: bad.append("the pane after the reset: %r" % [r for r in L if r.strip()])
+    if ctx_of(sc) != 0: bad.append("the context counter after the reset is %d" % ctx_of(sc))
+    if "scrolled" in sc.lines()[PANE]: bad.append("still scrolled after the reset: %r" % sc.lines()[PANE])
+    if L[0] != "new conversation": bad.append("the new conversation does not start at the top of the pane: %r" % L[:3])
+    if not turn(b"Say the word fox.", 3): bad.append("the first turn of the new conversation did not complete")
+    elif ctx_of(screen_of(s)) <= 0 or not any("fox" in r for r in screen_of(s).lines()[:PANE]): bad.append("the new conversation does not work")
+    quit_session(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_utf8":
+    # multi-byte characters split at every byte boundary across token callbacks (one byte per piece), in thinking and in the reply, with the think-close tag right after and
+    # right before an emoji: nothing is lost or garbled while streaming, after the block closes, and after Ctrl-T folds and unfolds it
+    s, path = feed_start(env={"SLUICE_TEST_TUI_FEED_CHUNK": "1"})
+    bad = []
+    run_feed(s, path, "\x01Bpre 😀 日本</think>\x01E😀 post 日本語 é\n".encode())
+    run_feed(s, path, "\x01Ba😀</think>\x01E😀b\n".encode())
+    n1, n2 = len("pre 😀 日本</think>".encode()), len("a😀</think>".encode())
+    def check(expanded, why):
+        L = pane_of(s)[1]
+        mark = "▾" if expanded else "▸"
+        h1, h2 = find_row(L, "%s thinking · %d tokens" % (mark, n1)), find_row(L, "%s thinking · %d tokens" % (mark, n2))
+        if h1 < 0 or h2 < 0: bad.append("%s: headers: %r" % (why, L)); return
+        r1 = h1 + 1
+        if expanded:
+            if L[h1 + 1] != "  pre 😀 日本": bad.append("%s: thinking text 1: %r" % (why, L[h1 + 1]))
+            r1 += 1
+            if L[h2 + 1] != "  a😀": bad.append("%s: thinking text 2: %r" % (why, L[h2 + 1]))
+        if L[r1] != "😀 post 日本語 é": bad.append("%s: reply 1: %r" % (why, L[r1]))
+        if "😀b" not in L: bad.append("%s: reply 2 missing: %r" % (why, L))
+    check(False, "after the feed")
+    s.send(b"\x14")
+    settle(s, 0.5)
+    check(True, "after Ctrl-T")
+    s.send(b"\x14")
+    settle(s, 0.5)
+    check(False, "after Ctrl-T again")
+    quit_session(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_stderr:burst":
+    # another thread writes to stderr all the time while the capture is trimmed: the replay has no NUL bytes (no hole where the file was cut) and the cut is reported
+    s, path = feed_start(env={"SLUICE_TEST_TRIM_PAUSE_US": "30000"})
+    bad = []
+    run_feed(s, path, b"x\x01W\x01H", hold=True)
+    def memfd_path(pid):
+        for fd in os.listdir("/proc/%d/fd" % pid):
+            try:
+                if "sluice-stderr" in os.readlink("/proc/%d/fd/%s" % (pid, fd)): return "/proc/%d/fd/%s" % (pid, fd)
+            except OSError:
+                pass
+        return None
+    holes, reads = 0, 0
+    end = time.time() + 4.5
+    while time.time() < end:  # the capture file itself, between the trims (a hole made by a trim stays in it until the next trim)
+        s.pump(0.1)
+        mp = memfd_path(s.pid)
+        if mp:
+            try:
+                data = open(mp, "rb").read()
+            except OSError:
+                continue
+            reads += 1
+            if b"\x00" in data: holes += 1
+    if reads < 20: bad.append("the capture file was read only %d times" % reads)
+    if holes: bad.append("the capture file had NUL bytes in %d of %d reads" % (holes, reads))
+    if not stop_reply(s): bad.append("Ctrl-C did not end the held reply")
+    s.send(b"\x15/quit\r")
+    tui_end(s, bad)  # also fails on any NUL byte in the output
+    out = s.out[s.out.rfind(LEAVE_MOUSE):]
+    if b"\x00" in out: bad.append("NUL bytes in the replay")
+    if b"bytes of earlier error output were cut]" not in out: bad.append("no note about the cut stderr")
+    if b"burst line" not in out: bad.append("no burst line in the replay")
+    if len(out) > 100 * 1024: bad.append("the replay is %d bytes" % len(out))
     result(not bad, "; ".join(bad))
 
 else:

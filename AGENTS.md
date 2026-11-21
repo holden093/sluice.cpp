@@ -47,7 +47,7 @@ Everything an agent must follow without following a link is above; each area's n
 | GPU backend | [docs/dev/gpu-backend.md](docs/dev/gpu-backend.md) | gpu_sycl.cpp: the SYCL forward pass, its per-layer flow and waits, imported memory, rollback and snapshots, the MTP draft head, timing switches. |
 | Model core | [docs/dev/model.md](docs/dev/model.md) | model.c and the CPU core: parser and tokenizer, CPU quantization kernels, thread pool, forward pass and MTP head, governor, prompt cache, sampler, CLI and stats. |
 | Profiles | [docs/dev/profiles.md](docs/dev/profiles.md) | model profiles as data: format, the setting layers and presets, search order and install; operator tables stay in docs/runbook.md section 12. |
-| Interactive mode | [docs/dev/interactive.md](docs/dev/interactive.md) | repl.c: turns on one loaded model, the status bar, signals and terminal restore, the built-in line editor, pastes and files. |
+| Interactive mode | [docs/dev/interactive.md](docs/dev/interactive.md) | repl.c (the `-i` UI and status bar), tui.c (the `--tui` full-screen UI: layout, scrolling, frames), chat.c (the turn logic, UI-neutral, with callbacks), term.c (terminal restore and its registry, signals, raw mode, keys, the line editor, pastes and files). |
 | Testing | [docs/dev/testing.md](docs/dev/testing.md) | tests: what the kernel and model tests guard, test hooks and switches, reference tools, mutation tooling, capped scopes. |
 | Tools | [docs/dev/tools.md](docs/dev/tools.md) | measurement tools: bench.py, sim_cache.py, memhog.py, bench_sustained.py, the power-sweep scripts. |
 | Runbook | [docs/runbook.md](docs/runbook.md) | operator procedures. |

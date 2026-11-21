@@ -8,6 +8,7 @@
 #include "repl.h"
 #include "sampler.h"
 #include "tokenizer.h"
+#include "tui.h"
 #include "util.h"
 
 #include <limits.h>
@@ -23,7 +24,7 @@
 typedef struct {
     const char *preset, *system;
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
-    int interactive, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
+    int interactive, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib;
     float temp, top_p, min_p, presence, draft_p_min;
@@ -35,6 +36,8 @@ static void usage(void) {
     fprintf(stderr,
         "usage: sluice -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
         "  -i, --interactive   a conversation in the terminal: no -p, -f or --tokens (docs/runbook.md section 13); /help lists the commands\n"
+        "  --tui-mouse on|off  mouse wheel and clicks in --tui (default on; off leaves the terminal's own text selection alone)\n"
+        "  --tui               the full-screen interface on the alternate screen (docs/runbook.md section 14): the same flags as -i; needs a terminal and a usable TERM\n"
         "  --system TEXT       with -i: the system prompt (/system changes it)\n"
         "  --status on|off     with -i: the status bar on the last terminal line (default on, only on a terminal; off also stops all escape sequences)\n"
         "  --chat              wrap the prompt in the chat template\n"
@@ -83,7 +86,7 @@ static void usage(void) {
 }
 
 static args parse_args(int argc, char **argv) {
-    args a = {.n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
+    args a = {.tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
@@ -93,6 +96,8 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--tokens")) a.tokens_file = VAL();
         else if (!strcmp(s, "--chat")) a.chat = 1;
         else if (!strcmp(s, "-i") || !strcmp(s, "--interactive")) a.interactive = 1;
+        else if (!strcmp(s, "--tui")) a.interactive = a.tui = 1;
+        else if (!strcmp(s, "--tui-mouse")) { const char *v = VAL(); if (!strcmp(v, "on")) a.tui_mouse = 1; else if (!strcmp(v, "off")) a.tui_mouse = 0; else die("--tui-mouse takes on or off"); }
         else if (!strcmp(s, "--system")) a.system = VAL();
         else if (!strcmp(s, "--status")) {
             const char *v = VAL();
@@ -396,7 +401,8 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
     repl_cfg c = {.m = m, .tk = tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = st, .preset = a->preset, .system = a->system, .n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch,
                   .n_predict = a->n_predict, .draft_max = a->draft_max, .cache_mib = a->cache_mib, .draft_p_min = a->draft_p_min, .ignore_eos = a->ignore_eos, .stats = a->stats,
                   .status = !a->status_off, .set_preset = change_preset, .set_preset_ctx = &pc};
-    repl_run(&c);
+    if (a->tui) tui_run(&c, a->tui_mouse);
+    else repl_run(&c);
     sampler_free(&smp);
     settings_free(st);
     free(sbuf);
@@ -409,6 +415,7 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
 
 int main(int argc, char **argv) {
     args a = parse_args(argc, argv);
+    if (a.tui && tui_refuse()) return 1; // before the model file is opened
 
     double t0 = now_sec();
     gguf *g = gguf_open(a.model);
