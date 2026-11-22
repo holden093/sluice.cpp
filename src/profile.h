@@ -36,6 +36,9 @@ void profile_free(profile *p);
 int profile_n_presets(const profile *p);
 const char *profile_preset_name(const profile *p, int i);
 int profile_find_preset(const profile *p, const char *name); // index, or -1
+// The presets of the architecture profile that profile_resolve parsed last (the names -P and /preset accept); NULL for an index out of range.
+int profile_resolved_n_presets(void);
+const char *profile_resolved_preset_name(int i);
 
 // The neutral fallbacks: temp 1, top_k 0 (off), top_p 1, min_p 0, presence 0, draft_max 0, cache_mib 6144, think on. No strings.
 void settings_init(settings *st);

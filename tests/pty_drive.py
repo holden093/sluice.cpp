@@ -1,6 +1,6 @@
 """Drives `sluice -i` under a pseudo-terminal for tests/test_interactive.sh.
 Usage: python3 -I tests/pty_drive.py SCENARIO SLUICE MODEL OUTDIR
-Scenarios of the full-screen interface (--tui, the driver starts it instead of -i): tui_dumb, tui_layout, tui_restore:MODE (quit eof ctrlc sigterm sighup segv die), tui_winch, tui_input, tui_scroll, tui_esc, tui_gap, tui_never, tui_keyc0:PREFIX and ed_keyc0:PREFIX (prefix esc, ss3, csi: abc in the box, the prefix, Ctrl-C 20 ms later clears the box on the first press; --tui and -i), tui_paste_cross, tui_ctrlc_drop, tui_ctrlc_keep, tui_equal and tui_equal:think. U2 (a reply fed from a file by the test hook /feed): tui_md, tui_md_stream, tui_think, tui_typed, tui_chips, tui_panels, tui_keyhelp, tui_mouse, tui_stderr, tui_leak:ctrlc and :sigint (the box after a stale half sequence), tui_reset:cmd and :ctrlr (the pane after a new conversation), tui_utf8 (one-byte pieces), tui_stderr:burst, tui_pollgap (a measurement).
+Scenarios of the full-screen interface (--tui, the driver starts it instead of -i): tui_dumb, tui_layout, tui_restore:MODE (quit eof ctrlc sigterm sighup segv die), tui_winch, tui_input, tui_scroll, tui_esc, tui_gap, tui_never, tui_keyc0:PREFIX and ed_keyc0:PREFIX (prefix esc, ss3, csi: abc in the box, the prefix, Ctrl-C 20 ms later clears the box on the first press; --tui and -i), tui_paste_cross, tui_ctrlc_drop, tui_ctrlc_keep, tui_equal and tui_equal:think. U2 (a reply fed from a file by the test hook /feed): tui_md, tui_md_stream, tui_think, tui_typed, tui_chips, tui_panels, tui_keyhelp, tui_mouse, tui_stderr, tui_leak:ctrlc and :sigint (the box after a stale half sequence), tui_smallpanel, tui_reset:cmd and :ctrlr (the pane after a new conversation), tui_utf8 (one-byte pieces), tui_stderr:burst, tui_pollgap (a measurement).
 Scenarios: ed_keys, ed_paste, ed_thresh, ed_slash, ed_slash_short, ed_ctl, ed_cmd_mixed, ed_reset, ed_file, ed_resize, ed_pipe_stdin, ed_restore:MODE (quit eof ctrlc sigterm sighup die), ed_width, ed_width_cjk, ed_width_vs_nl, ed_restore_two, bar, sigint_reply, sigint_coder, sigint_prompt, sigterm, sighup, status_off, dumb, winch, warn90, die, prefill_int. Prints "name: PASS" or "name: FAIL (why)"; exit 0 when it passed."""
 import codecs, fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
 
@@ -2180,6 +2180,51 @@ elif scenario == "tui_stderr:burst":
     if b"bytes of earlier error output were cut]" not in out: bad.append("no note about the cut stderr")
     if b"burst line" not in out: bad.append("no burst line in the replay")
     if len(out) > 100 * 1024: bad.append("the replay is %d bytes" % len(out))
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_stderr:marks":
+    # lines written to stderr by another thread while the trim waits (SLUICE_TEST_TRIM_PAUSE_US holds the window between its first fstat and the dup2 open): every one is in the replay exactly once
+    s, path = feed_start(env={"SLUICE_TEST_TRIM_PAUSE_US": "500000"})
+    bad = []
+    run_feed(s, path, b"x\x01M\x01H", hold=True)
+    time.sleep(5.0)  # the filler, the first trim (within a second, then half a second of pause) and 3000 lines at one a millisecond
+    s.pump(0.2)
+    if not stop_reply(s): bad.append("Ctrl-C did not end the held reply")
+    s.send(b"\x15/quit\r")
+    tui_end(s, bad)
+    import re
+    out = s.out[s.out.rfind(LEAVE_MOUSE):]
+    seen = {}
+    for m in re.finditer(rb"MARKER (\d{5})\n", out.replace(b"\r\n", b"\n")):
+        seen[int(m.group(1))] = seen.get(int(m.group(1)), 0) + 1
+    missing = [n for n in range(3000) if n not in seen]
+    twice = [n for n, c in seen.items() if c != 1]
+    if missing: bad.append("%d of 3000 marker lines are missing from the replay (first %r, last %r)" % (len(missing), missing[:3], missing[-3:]))
+    if twice: bad.append("%d marker lines appear more than once" % len(twice))
+    if b"bytes of earlier error output were cut]" not in out: bad.append("no note about the cut stderr (the trim did not run)")
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_smallpanel":
+    # U3a: a panel opened in a pane under 4 rows is a "terminal too small" line (not an invisible panel that takes the keys); Esc closes it
+    s = tui_start()
+    bad = []
+    fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 40, 0, 0))
+    os.kill(s.pid, signal.SIGWINCH)
+    settle(s, 0.6)
+    mark = len(s.out)
+    s.send(b"\x1bOP")  # F1
+    settle(s, 0.6)
+    sc = Screen(6, 40)
+    sc.feed(s.out[mark:])
+    if "terminal too small - Esc closes" not in sc.lines()[0]: bad.append("no 'terminal too small' line for the panel in a 3-row pane: %r" % sc.lines())
+    mark = len(s.out)
+    s.send(b"\x1b")
+    settle(s, 0.6)
+    sc = Screen(6, 40)
+    sc.feed(s.out[mark:])
+    if "terminal too small" in " ".join(sc.lines()): bad.append("Esc did not close the panel: %r" % sc.lines())
+    s.send(b"/quit\r")
+    tui_end(s, bad)
     result(not bad, "; ".join(bad))
 
 else:

@@ -275,6 +275,19 @@ static void list_presets(const profile *p, char *out, size_t cap) {
     if (!p->n_presets) snprintf(out, cap, "none");
 }
 
+// The presets of the architecture profile that profile_resolve parsed last (what -P and /preset accept), kept for the preset picker of the full-screen interface.
+static char **resolved_presets;
+static int n_resolved_presets;
+static void record_presets(const profile *p) {
+    for (int i = 0; i < n_resolved_presets; i++) free(resolved_presets[i]);
+    free(resolved_presets);
+    n_resolved_presets = p->n_presets;
+    resolved_presets = n_resolved_presets ? xmalloc((size_t)n_resolved_presets * sizeof *resolved_presets) : NULL;
+    for (int i = 0; i < n_resolved_presets; i++) resolved_presets[i] = xstrdup(p->presets[i]);
+}
+int profile_resolved_n_presets(void) { return n_resolved_presets; }
+const char *profile_resolved_preset_name(int i) { return i >= 0 && i < n_resolved_presets ? resolved_presets[i] : NULL; }
+
 int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const char *preset, settings *st, char *err, size_t errsz) {
     settings_init(st);
     char *arch = gguf_string(g, "general.architecture");
@@ -304,6 +317,7 @@ int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const ch
     snprintf(arch_path, sizeof arch_path, "%s", path);
     arch_p = profile_parse(text, path, err, errsz);
     if (!arch_p) goto done;
+    record_presets(arch_p);
     free(text);
     text = NULL;
 

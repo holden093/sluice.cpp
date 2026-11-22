@@ -457,7 +457,11 @@ static int panel_width(void) { return W - 2 < 78 ? W - 2 : 78; }
 
 static void draw_panel(buf *f, int h) {
     const int pw = panel_width(), inner = pw - 4, col = (W - pw) / 2 + 1;
-    if (inner < 8 || h < 4) return;
+    if (inner < 8 || h < 4) { // no room for the box: say so on the first row, the panel still closes with Esc
+        static const char msg[] = "terminal too small - Esc closes";
+        b_f(f, "\033[1;1H\033[2K\033[7m%.*s\033[0m", W < (int)sizeof msg - 1 ? W : (int)sizeof msg - 1, msg);
+        return;
+    }
     if (P.kind == P_PICK) {
         P.s.t.n = 0;
         for (int i = 0; i < P.n_opt; i++) { b_str(&P.s.t, P.sel == i ? "▶ " : "  "); b_str(&P.s.t, P.opt[i]); b_str(&P.s.t, "\n"); }
@@ -680,25 +684,11 @@ static void open_settings(void) {
     free(mp);
 }
 
-static void open_picker(void) { // the preset names come from the error of an unknown preset: "...; available: a, b, c"
+static void open_picker(void) {
     const repl_cfg *c = C->c;
-    char err[2048];
-    settings probe;
-    char **names = NULL;
-    int n = 0;
-    if (c->set_preset && c->set_preset(c->set_preset_ctx, "\x01-none", &probe, err, sizeof err)) {
-        const char *a = strstr(err, "available: ");
-        for (a = a ? a + 11 : NULL; a && *a;) {
-            const char *e = strstr(a, ", ");
-            const size_t l = e ? (size_t)(e - a) : strlen(a);
-            names = realloc(names, (size_t)(n + 1) * sizeof *names);
-            if (!names) die("out of memory");
-            names[n] = strndup(a, l);
-            if (!names[n]) die("out of memory");
-            n++;
-            a = e ? e + 2 : NULL;
-        }
-    }
+    const int n = profile_resolved_n_presets();
+    char **names = n ? xmalloc((size_t)n * sizeof *names) : NULL;
+    for (int i = 0; i < n; i++) names[i] = xstrdup(profile_resolved_preset_name(i));
     if (!n) { free(names); note("no presets to choose from\n"); return; }
     panel_open(P_PICK, "presets", "");
     P.opt = names;
@@ -911,12 +901,19 @@ static void ui_new_conversation(void *u) {
 // ---- commands: the panels and /paste need the editor's objects (/file is the editor's own), everything else is the chat module's
 
 // Test only (SLUICE_TEST_TUI_FEED=path): the command /feed puts the file into the conversation as a reply, piece by piece through the same callbacks as
-// generated tokens, without the model. \001B and \001E begin and end a thinking block, \001H holds until Ctrl-C, \001T ends a piece (a token), \001S writes 300 lines of 1000 bytes to stderr, \001W starts a thread that keeps writing lines to stderr until the feed ends.
+// generated tokens, without the model. \001B and \001E begin and end a thinking block, \001H holds until Ctrl-C, \001T ends a piece (a token), \001S writes 300 lines of 1000 bytes to stderr, \001W starts a thread that keeps writing lines to stderr until the feed ends, \001M a thread that writes 200 KB of filler and then 3000 numbered MARKER lines.
 // SLUICE_TEST_TUI_FEED_CHUNK=N also cuts the pieces every N bytes, SLUICE_TEST_TUI_FEED_MS=N waits N ms after each piece (default 2).
 static volatile int burst_stop;
 static void *burst_main(void *a) { // \001W: writes lines to stderr as fast as it can, from another thread, until the feed ends (the stderr trim must not leave holes)
     (void)a;
     for (long n = 0; !burst_stop; n++) { fprintf(stderr, "burst line %ld %0970d\n", n, 0); usleep(50); }
+    return NULL;
+}
+
+static void *marker_main(void *a) { // \001M: 200 KB of filler, then 3000 numbered lines, one every millisecond: the stderr trim must keep each exactly once, also those written while it waits
+    (void)a;
+    for (int k = 0; k < 200; k++) fprintf(stderr, "filler %03d %01000d\n", k, 0);
+    for (int n = 0; n < 3000 && !burst_stop; n++) { fprintf(stderr, "MARKER %05d\n", n); usleep(1000); }
     return NULL;
 }
 
@@ -942,6 +939,7 @@ static void feed_run(void) {
             if (m == 'B') ui_think(NULL, CHAT_THINK_BEGIN);
             else if (m == 'E') ui_think(NULL, CHAT_THINK_END);
             else if (m == 'S') { for (int k = 0; k < 300; k++) fprintf(stderr, "stderr line %03d %0980d\n", k, 0); fflush(stderr); }
+            else if (m == 'M' && !bursting) { burst_stop = 0; bursting = !pthread_create(&burst, NULL, marker_main, NULL); }
             else if (m == 'W' && !bursting) { burst_stop = 0; bursting = !pthread_create(&burst, NULL, burst_main, NULL); }
             else if (m == 'H') while (!ui_interrupted(NULL)) { ui_status(NULL); usleep(10000); }
             continue;

@@ -94,7 +94,10 @@ void term_capture_stderr(void) {
 }
 
 // The kept tail goes to a new memfd (O_APPEND like the first) that replaces fd 2 with dup2; the flags and the offset of the shared open file description are never touched,
-// so a write from another thread cannot land past the end and leave a hole. A write that happens between the read of the tail and the dup2 goes to the old file and is lost.
+// so a write from another thread cannot land past the end and leave a hole. The window is the time from the first fstat to the dup2 (microseconds; the test switch
+// SLUICE_TEST_TRIM_PAUSE_US holds it open): what other threads write to the old file in it is copied to the new file afterwards (after the newer lines, so out of
+// order; every byte stays). After the copy only a write that is already running on the old file at the second fstat can be lost: at most the line of that one write,
+// not counted in the cut note.
 void term_stderr_trim(void) {
     const int mem = g_err_mem;
     if (mem < 0) return;
@@ -111,6 +114,16 @@ void term_stderr_trim(void) {
     g_err_cut += (long)from;
     g_err_mem = nm;
     dup2(nm, 2);
+    // The copy of the window: what was written to the old file after the first fstat is appended to the new one.
+    struct stat sb2;
+    if (!fstat(mem, &sb2) && sb2.st_size > sb.st_size) {
+        char buf[4096];
+        for (off_t o = sb.st_size; o < sb2.st_size;) {
+            const ssize_t r = pread(mem, buf, sizeof buf < (size_t)(sb2.st_size - o) ? sizeof buf : (size_t)(sb2.st_size - o), o);
+            if (r <= 0 || write(nm, buf, (size_t)r) != r) break;
+            o += r;
+        }
+    }
     close(mem);
 }
 
