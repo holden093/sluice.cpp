@@ -164,6 +164,54 @@ static void ui_new_conversation(void *u) {
     term_paste_new_conversation();
 }
 
+// ---- tool calls (docs/dev/tools-calling.md): printed as lines; approval is one key on the terminal
+
+static void ui_tool_call(void *u, int n, const char *summary) {
+    (void)u;
+    tr("tool_call %d %s", n, summary);
+    printf("[tool %d] %s\n", n, summary);
+    fflush(stdout);
+}
+
+static int ui_tool_approve(void *u, const tool_call *c, const char *why, const char *cls) {
+    (void)u;
+    (void)c;
+    (void)cls;
+    tr("tool_approve %s", why);
+    if (!isatty(0) || !isatty(1)) { printf("[tool] not allowed without a terminal to ask on (%s)\n", why); fflush(stdout); return 0; }
+    printf("[tool] allow this call? %s [y]es / [n]o / [a]lways for this kind: ", why);
+    fflush(stdout);
+    int answer = 0;
+    while (!answer) {
+        if (term_int) { answer = -1; break; }
+        const int w = term_wait(200);
+        if (w < 0) { answer = -1; break; }
+        while (term_pending() && !answer) {
+            term_key k;
+            const term_key_kind kind = term_key_decode(&k);
+            if (kind == TK_CHAR && (k.cp == 'y' || k.cp == 'Y')) answer = 1;
+            else if (kind == TK_CHAR && (k.cp == 'a' || k.cp == 'A')) answer = 2;
+            else if (kind == TK_CHAR && (k.cp == 'n' || k.cp == 'N')) answer = -1;
+            else if (kind == TK_ENTER || kind == TK_CTRL_C) answer = -1;
+        }
+    }
+    printf("%s\n", answer == 1 ? "yes" : answer == 2 ? "always" : "no");
+    fflush(stdout);
+    return answer > 0 ? answer : 0;
+}
+
+static void ui_tool_result(void *u, int n, const char *summary, const char *result, int status, int user) {
+    (void)u;
+    (void)summary;
+    tr("tool_result %d %d", n, status);
+    static const char *const word[] = {"ran", "not allowed by the user", "refused", "error"};
+    size_t lines = 0;
+    for (const char *p = result; *p; p++) lines += *p == '\n';
+    printf("[tool %d] %s: %zu lines, %zu bytes\n", n, word[status], lines, strlen(result));
+    if (user) { fputs(result, stdout); if (*result && result[strlen(result) - 1] != '\n') fputc('\n', stdout); }
+    fflush(stdout);
+}
+
 // ---- commands: /paste and /file need the editor's objects, everything else is the chat module's
 
 // Returns 1 to quit.
@@ -194,7 +242,8 @@ static void fmt_ctx_line(const repl_cfg *c) {
 
 int repl_run(repl_cfg *c) {
     const chat_ui ui = {.u = NULL, .token = ui_token, .think = ui_think, .reply_end = ui_reply_end, .message = ui_message, .status = ui_status, .turn_end = ui_turn_end,
-                        .interrupted = ui_interrupted, .interrupt_clear = ui_interrupt_clear, .new_conversation = ui_new_conversation};
+                        .interrupted = ui_interrupted, .interrupt_clear = ui_interrupt_clear, .new_conversation = ui_new_conversation,
+                        .tool_call = ui_tool_call, .tool_approve = ui_tool_approve, .tool_result = ui_tool_result};
     C = chat_new(c, &ui);
     const char *tp = getenv("SLUICE_TEST_CHAT_TRACE");
     if (tp && !(trace = fopen(tp, "w"))) die_errno("open %s", tp);

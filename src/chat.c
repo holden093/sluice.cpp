@@ -124,6 +124,7 @@ chat *chat_new(repl_cfg *c, const chat_ui *ui) {
     ch->ui = *ui;
     ch->system = c->system ? xstrdup(c->system) : NULL;
     ch->show_think = 1;
+    ch->tp = tools_active(c->st) ? tool_parser_new(c->st) : NULL;
     ch->think_end = tokenizer_lookup(c->tk, c->st->v[PK_THINK_CLOSE].str);
     const char *ia = getenv("SLUICE_TEST_INTERRUPT_AFTER");
     ch->test_interrupt_after = ia ? atoi(ia) : 0;
@@ -135,6 +136,8 @@ chat *chat_new(repl_cfg *c, const chat_ui *ui) {
 
 void chat_free(chat *ch) {
     if (!ch) return;
+    tool_parser_free(ch->tp);
+    for (int i = 0; i < ch->n_always; i++) free(ch->always[i]);
     free(ch->system);
     free(ch->hint_preset);
     if (ch->saved) model_state_free(ch->saved);
@@ -153,6 +156,7 @@ static void emit_tok(chat *ch, int tok) {
     const size_t w = tokenizer_decode(ch->c->tk, tok, piece, sizeof piece);
     const int hidden = ch->in_think && !ch->show_think;
     ch->ui.token(ch->ui.u, piece, w, hidden);
+    if (ch->tp && !ch->in_think) tool_parser_feed(ch->tp, piece, w); // the call is in the text the model wrote after its thinking
     if (ch->in_think && tok == ch->think_end) {
         ch->in_think = 0;
         if (ch->show_think) think_ev(ch, CHAT_THINK_END);
@@ -279,18 +283,134 @@ static int encode_suffix(chat *ch, int **ids) {
     return n;
 }
 
-void chat_run_turn(chat *ch, const char *text) {
+// ---- tool calls
+
+static int class_allowed(const chat *ch, const char *cls) {
+    for (int i = 0; i < ch->n_always; i++) if (!strcmp(ch->always[i], cls)) return 1;
+    return 0;
+}
+
+// Runs one call (asking when the rules say so) and returns the result text for the model.
+// user: the call was typed with /tool.
+static char *run_one_call(chat *ch, const tool_call *c, int user, int *status_out) {
+    char summary[300], why[256], cls[64];
+    tools_describe(c, summary, sizeof summary);
+    const int n = ++ch->tool_n;
+    if (ch->ui.tool_call) ch->ui.tool_call(ch->ui.u, n, summary);
+    int status = 0, allow = 0, need = 0;
+    char *res = NULL;
+    const tool_verdict v = tools_check(c, why, sizeof why, cls, sizeof cls, &need);
+    if (c->error || !c->name) status = 3;
+    if (v == TV_REFUSE) {
+        status = 2;
+        char t[400];
+        snprintf(t, sizeof t, "error: refused: %s. Tools only read inside the project root.", why);
+        res = xstrdup(t);
+    } else if (v == TV_ASK && !class_allowed(ch, cls)) {
+        const int a = ch->ui.tool_approve ? ch->ui.tool_approve(ch->ui.u, c, why, cls) : 0;
+        if (a == 2 && ch->n_always < 16) ch->always[ch->n_always++] = xstrdup(cls);
+        if (a > 0) allow = need; // the approval opens what the call's own target needs, nothing more
+        else {
+            status = 1;
+            char t[400];
+            snprintf(t, sizeof t, "error: the user did not allow this call (%s)", why);
+            res = xstrdup(t);
+        }
+    } else if (v == TV_ASK) allow = need;
+    if (!res) {
+        int cut = 0;
+        res = tools_execute(c, allow, &cut);
+        if (!status && !strncmp(res, "error: ", 7)) status = 3;
+    }
+    if (status_out) *status_out = status;
+    if (ch->ui.tool_result) ch->ui.tool_result(ch->ui.u, n, summary, res, status, user);
+    return res;
+}
+
+static char *xstrndup_(const char *s, size_t n) { char *r = xmalloc(n + 1); memcpy(r, s, n); r[n] = 0; return r; }
+
+#define TOOL_TURN_BYTES (64 * 1024) // the results of one user turn together
+
+static char *run_tool_call(chat *ch, const tool_call *c) {
+    if (ch->tool_turn_calls >= tools_max_calls()) { // a call beyond the limit is answered with an error, in the result turn like any result, and the model answers
+        char t[200];
+        snprintf(t, sizeof t, "error: tool call limit reached (%d calls this turn); answer with what you have", tools_max_calls());
+        ch->tool_n++;
+        if (ch->ui.tool_result) ch->ui.tool_result(ch->ui.u, ch->tool_n, c->name ? c->name : "(malformed call)", t, 2, 0);
+        return xstrdup(t);
+    }
+    ch->tool_turn_calls++;
+    char *res = run_one_call(ch, c, 0, NULL);
+    size_t len = strlen(res);
+    if (ch->tool_turn_bytes + len > TOOL_TURN_BYTES) {
+        const size_t room = TOOL_TURN_BYTES > ch->tool_turn_bytes ? TOOL_TURN_BYTES - ch->tool_turn_bytes : 0;
+        size_t l = room < len ? room : len;
+        while (l && ((unsigned char)res[l] & 0xc0) == 0x80) l--;
+        char *r2 = xmalloc(l + 100);
+        snprintf(r2, l + 100, "%.*s\n[cut: the results of this turn reached 64 KiB]", (int)l, res);
+        free(res);
+        res = r2;
+        len = strlen(res);
+    }
+    ch->tool_turn_bytes += len;
+    return res;
+}
+
+// The text of the next pass after tool calls: the user turn with the results, the assistant prefix and the thinking switch. The results are cut to what fits the context (with a
+// note in each cut result), keeping room for the assistant suffix and a reply; NULL (after a message) when even the shortest cut does not fit.
+#define REPLY_RESERVE 256
+static char *tool_follow_up(chat *ch, char *const *results, int n) {
     repl_cfg *c = ch->c;
     settings *st = c->st;
-    const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str;
-    const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str, *as = st->v[PK_ASSISTANT_SUFFIX].str;
+    const char *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str;
     const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
-    if (!up || !us || !ap || !think || !as) { msg(ch, CHAT_ERR, "error: the model's profile lacks chat.user_prefix, user_suffix, assistant_prefix, assistant_suffix, think_on or think_off\n"); return; }
-    const int with_system = ch->turns == 0 && ch->system && *ch->system;
-    if (with_system && (!sp || !ss)) { msg(ch, CHAT_ERR, "error: a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile\n"); return; }
-    const size_t cap = strlen(text) + strlen(up) + strlen(us) + strlen(ap) + strlen(think) + (with_system ? strlen(sp) + strlen(ch->system) + strlen(ss) : 0) + 1;
-    char *w = xmalloc(cap);
-    snprintf(w, cap, "%s%s%s%s%s%s%s%s", with_system ? sp : "", with_system ? ch->system : "", with_system ? ss : "", up, text, us, ap, think);
+    int *suf;
+    const int n_suf = encode_suffix(ch, &suf);
+    free(suf);
+    const int room = c->n_ctx - model_n_past(c->m) - n_suf - MIN_REPLY - REPLY_RESERVE;
+    size_t cap = 0;
+    for (int i = 0; i < n; i++) if (strlen(results[i]) > cap) cap = strlen(results[i]);
+    char **cutr = xmalloc((size_t)n * sizeof *cutr);
+    for (int attempt = 0;; attempt++) {
+        for (int i = 0; i < n; i++) {
+            const size_t len = strlen(results[i]);
+            if (len <= cap) { cutr[i] = xstrdup(results[i]); continue; }
+            size_t l = cap;
+            while (l && ((unsigned char)results[i][l] & 0xc0) == 0x80) l--;
+            cutr[i] = xmalloc(l + 64);
+            snprintf(cutr[i], l + 64, "%.*s\n[cut: the result was cut to fit the context]", (int)l, results[i]);
+        }
+        char *turn = tools_response_turn(st, cutr, n);
+        for (int i = 0; i < n; i++) free(cutr[i]);
+        const size_t cp = strlen(turn) + strlen(us) + strlen(ap) + strlen(think) + 1;
+        char *w = xmalloc(cp);
+        snprintf(w, cp, "%s%s%s%s", turn, us, ap, think);
+        free(turn);
+        int n_ids = 0;
+        int *ids = tokenizer_encode(c->tk, w, strlen(w), &n_ids);
+        free(ids);
+        if (n_ids <= room) {
+            free(cutr);
+            if (attempt) msg(ch, CHAT_ERR, "note: the tool results were cut to fit the context (%d of %d tokens left)\n", c->n_ctx - model_n_past(c->m), c->n_ctx);
+            return w;
+        }
+        free(w);
+        if (cap <= 32 || room <= 0) {
+            free(cutr);
+            msg(ch, CHAT_ERR, "the context is full: the tool results do not fit even cut (%d of %d tokens left). /reset starts a new conversation\n", c->n_ctx - model_n_past(c->m), c->n_ctx);
+            return NULL;
+        }
+        cap /= 2;
+    }
+}
+
+// One model pass: the prompt text w (owned) is encoded, prefilled, the reply generated and the assistant suffix added. 0: done (ch->last_why says how the reply stopped),
+// 1: Ctrl-C dropped it before the first reply token, 2: it does not fit the context.
+static int run_prompt(chat *ch, char *w) {
+    repl_cfg *c = ch->c;
+    settings *st = c->st;
+    (void)st;
+    if (ch->tp) tool_parser_reset(ch->tp);
     int n_ids;
     int *ids = tokenizer_encode(c->tk, w, strlen(w), &n_ids);
     free(w);
@@ -305,7 +425,7 @@ void chat_run_turn(chat *ch, const char *text) {
         msg(ch, CHAT_ERR, "this turn (%s tokens) does not fit: the context holds %s of %s tokens. Nothing was added; /reset starts a new conversation\n", a, b, d);
         free(ids);
         free(suf);
-        return;
+        return 2;
     }
     chat_int_clear(ch);
     if (ch->test_interrupt_after == 0) ch->test_interrupt_after = -1;
@@ -331,7 +451,7 @@ void chat_run_turn(chat *ch, const char *text) {
         free(ids);
         free(suf);
         if (ch->ui.turn_end) ch->ui.turn_end(ch->ui.u, 1);
-        return;
+        return 1;
     }
     const int ctx_after_prompt = n_before + n_ids;
     const double t2 = now_sec();
@@ -357,6 +477,58 @@ void chat_run_turn(chat *ch, const char *text) {
             n_before, ctx_after_prompt, t1 - t0, n_gen, t2 - t1, t2 > t1 ? n_gen / (t2 - t1) : 0.0, stop_name[why],
             model_n_past(c->m), c->n_ctx);
     if (ch->ui.turn_end) ch->ui.turn_end(ch->ui.u, 0);
+    if (ch->tp) tool_parser_finish(ch->tp);
+    ch->last_why = (int)why;
+    return 0;
+}
+
+
+void chat_run_turn(chat *ch, const char *text) {
+    repl_cfg *c = ch->c;
+    settings *st = c->st;
+    const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str;
+    const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str, *as = st->v[PK_ASSISTANT_SUFFIX].str;
+    const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
+    if (!up || !us || !ap || !think || !as) { msg(ch, CHAT_ERR, "error: the model's profile lacks chat.user_prefix, user_suffix, assistant_prefix, assistant_suffix, think_on or think_off\n"); return; }
+    char *tools_block = ch->turns == 0 && ch->tp ? tools_system_block(st) : NULL; // the first turn of a conversation tells the model about the tools
+    const char *join = st->v[PK_TOOL_SYSTEM_JOIN].str;
+    const int has_sys = ch->system && *ch->system;
+    const int with_system = ch->turns == 0 && (has_sys || tools_block);
+    if (with_system && (!sp || !ss)) { msg(ch, CHAT_ERR, "error: a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile\n"); free(tools_block); return; }
+    const size_t cap = strlen(text) + strlen(up) + strlen(us) + strlen(ap) + strlen(think) + (with_system ? strlen(sp) + (has_sys ? strlen(ch->system) : 0) + strlen(ss) : 0) +
+                       (tools_block ? strlen(tools_block) + (has_sys && join ? strlen(join) : 0) : 0) + 1;
+    char *w = xmalloc(cap);
+    snprintf(w, cap, "%s%s%s%s%s%s%s%s%s%s", with_system ? sp : "", tools_block ? tools_block : "", tools_block && has_sys && join ? join : "", with_system && has_sys ? ch->system : "", with_system ? ss : "", up, text, us, ap, think);
+    free(tools_block);
+    ch->tool_turn_calls = 0;
+    ch->tool_turn_bytes = 0;
+    int rc = run_prompt(ch, w);
+    int limit_passes = 0;
+    while (rc == 0 && ch->tp && ch->last_why != STOP_INT && tool_parser_count(ch->tp) > 0) {
+        const int nc = tool_parser_count(ch->tp);
+        if (ch->tool_turn_calls >= tools_max_calls() && ++limit_passes > 3) { // the model keeps calling after the limit errors: say so and end the turn
+            msg(ch, CHAT_ERR, "(tool call limit of %d reached: the model kept calling tools; the turn is stopped)\n", tools_max_calls());
+            break;
+        }
+        char **results = xmalloc((size_t)nc * sizeof *results);
+        int n_res = 0, stopped = 0;
+        for (int i = 0; i < nc; i++) {
+            if (chat_int(ch)) { stopped = 1; break; }
+            results[n_res++] = run_tool_call(ch, tool_parser_call(ch->tp, i));
+        }
+        if (stopped || chat_int(ch)) {
+            for (int i = 0; i < n_res; i++) free(results[i]);
+            free(results);
+            chat_int_clear(ch);
+            msg(ch, CHAT_ERR, "(tool calls interrupted)\n");
+            break;
+        }
+        w = tool_follow_up(ch, results, n_res);
+        for (int i = 0; i < n_res; i++) free(results[i]);
+        free(results);
+        if (!w) break;
+        rc = run_prompt(ch, w);
+    }
 }
 
 // ---- commands
@@ -436,10 +608,31 @@ char *chat_split_command(char *line) {
     return arg;
 }
 
+// /tool NAME k=v ...: the user runs a tool; it goes through the same checks and approval as the model's calls, and nothing goes to the model.
+static void tool_command(chat *ch, const char *arg) {
+    tool_call c = {0};
+    char *a = xstrdup(arg);
+    char *save = NULL, *w = strtok_r(a, " \t", &save);
+    if (!w) { msg(ch, CHAT_OUT, "usage: /tool NAME [k=v ...]  (tools: list_dir path=, read_file path= start_line= max_lines=, find_files pattern=, search text= path=)\n"); free(a); return; }
+    c.name = xstrdup(w);
+    while ((w = strtok_r(NULL, " \t", &save)) && c.n < TOOL_MAX_ARGS) {
+        char *eq = strchr(w, '=');
+        if (!eq) { msg(ch, CHAT_ERR, "/tool: '%s' is not k=v\n", w); tool_call_free(&c); free(a); return; }
+        c.k[c.n] = xstrndup_(w, (size_t)(eq - w));
+        c.v[c.n++] = xstrdup(eq + 1);
+    }
+    free(a);
+    free(run_one_call(ch, &c, 1, NULL));
+    tool_call_free(&c);
+}
+
 // Returns 1 to quit.
 int chat_command(chat *ch, const char *line, const char *arg) {
     repl_cfg *c = ch->c;
-    if (!strcmp(line, "/help")) ch->ui.message(ch->ui.u, CHAT_OUT, help_text);
+    if (!strcmp(line, "/help")) {
+        ch->ui.message(ch->ui.u, CHAT_OUT, help_text);
+        if (ch->tp) ch->ui.message(ch->ui.u, CHAT_OUT, "/tool NAME [k=v ...]   run a tool yourself, like the model would (list_dir, read_file, find_files, search; nothing goes to the model)\n");
+    } else if (!strcmp(line, "/tool") && ch->tp) tool_command(ch, arg);
     else if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) return 1;
     else if (!strcmp(line, "/reset")) { chat_new_conversation(ch); msg(ch, CHAT_OUT, "new conversation\n"); }
     else if (!strcmp(line, "/stats")) stats_view(ch);

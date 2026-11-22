@@ -1,5 +1,6 @@
 #pragma once
 #include "repl.h"
+#include "tools.h"
 
 // The turn logic of the interactive modes, with no terminal in it: a conversation on one loaded model (template pieces, prefill, generation with
 // or without drafting, the state saved before every turn, the Ctrl-C rule, context limits, the commands that do not need a terminal). A UI (repl.c's
@@ -26,6 +27,13 @@ typedef struct {
     int (*interrupted)(void *u);                                     // nonzero while a Ctrl-C is pending (a signal flag, or a key polled by the UI)
     void (*interrupt_clear)(void *u);                                // the pending Ctrl-C has been taken
     void (*new_conversation)(void *u);                               // /reset or /system started a new conversation
+    // Tool calling (only called when tools are active: --tools is not off and the profile supports them). n numbers the calls of the session from 1.
+    void (*tool_call)(void *u, int n, const char *summary);          // a call is about to run (or to be asked about): "read_file path=src/term.c"
+    // 0: no, 1: yes, 2: yes, and always for this class (the same tool and kind of path) in this session. NULL: every call that needs approval is denied.
+    int (*tool_approve)(void *u, const tool_call *c, const char *why, const char *cls);
+    // The call is done. status: 0 ran, 1 the user said no, 2 refused (never allowed), 3 malformed or unknown. result: the text the model gets (or the error text); user: the call was
+    // typed by the user with /tool, so nothing of it goes to the model.
+    void (*tool_result)(void *u, int n, const char *summary, const char *result, int status, int user);
 } chat_ui;
 
 typedef struct chat {
@@ -44,6 +52,10 @@ typedef struct chat {
     model_state *saved;          // the state before every turn, restored when Ctrl-C drops the turn
     int test_interrupt_after;           // SLUICE_TEST_INTERRUPT_AFTER: acts as Ctrl-C after this many generated tokens of the first reply (test only)
     char *hint_preset;
+    tool_parser *tp;             // NULL unless tools are active
+    char *always[16];            // classes the user allowed for the session
+    int n_always, tool_n, last_why, tool_turn_calls;
+    size_t tool_turn_bytes;
 } chat;
 
 typedef struct {
@@ -57,7 +69,7 @@ chat *chat_new(repl_cfg *c, const chat_ui *ui);
 void chat_free(chat *ch);
 void chat_run_turn(chat *ch, const char *text);   // one user message through the model; reports through the callbacks
 char *chat_split_command(char *line);             // cuts a command line at its first blank in place and returns the trimmed argument
-int chat_command(chat *ch, const char *line, const char *arg); // /help /quit /exit /reset /stats /system /think /preset or an unknown one; 1 to quit
+int chat_command(chat *ch, const char *line, const char *arg); // /help /quit /exit /reset /stats /system /think /preset /tool or an unknown one; 1 to quit
 void chat_new_conversation(chat *ch);
 void chat_status_get(const chat *ch, chat_status *s);
 // The status bar's fields in priority order (both UIs draw them): f[i] up to 96 bytes, warn[i] set when the field

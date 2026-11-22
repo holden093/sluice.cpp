@@ -119,7 +119,7 @@ endif()
 
 set(SLUICE_SOURCES
     src/util.c src/gguf.c src/tables.c src/quant.c src/tokenizer.c
-    src/pool.c src/expert_cache.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/repl.c src/term.c src/chat.c src/tui.c)
+    src/pool.c src/expert_cache.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
@@ -248,12 +248,21 @@ if(SLUICE_TEST_MODEL)
     # The interactive mode (-i), piped and under a pseudo-terminal (needs python3). HEAD_SLUICE/HEAD_PROFILE_DIR in the environment add the byte comparison with an older binary.
     add_test(NAME interactive
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_interactive.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+    # Tool calling with the model (piped -i): the prompt with tools off, approval without a terminal, the call limit, one end-to-end task.
+    add_test(NAME tools_model
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tools_model.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     # The full-screen interface (--tui) under a pseudo-terminal (needs python3).
     add_test(NAME tui
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tui.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
 endif()
 
 # The full-screen interface (--tui): the refusals need no model (python3 for the TERM=dumb pseudo-terminal case).
+# The tool-calling module (parser, tool list, the four tools and their scope rules): no model needed.
+add_executable(test_tools tests/test_tools.c)
+target_compile_options(test_tools PRIVATE -UNDEBUG)
+target_link_libraries(test_tools PRIVATE sluicecore)
+add_test(NAME tools COMMAND test_tools ${CMAKE_SOURCE_DIR}/profiles/qwen35moe.profile ${CMAKE_BINARY_DIR}/test_tools_work)
+
 add_test(NAME tui_refuse COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tui.sh --fast ${CMAKE_BINARY_DIR})
 
 # Y0: the SYCL memory layer (fixed regions, expert cache pieces). The test skips (77) with no Level Zero GPU.
@@ -291,7 +300,7 @@ endif()
 # Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook.md section 8) share
 # one lock, so `ctest -j` never runs two of them at the same time (four together were OOM-killed on the 32 GiB machine). The light
 # tests (names, cmake_config, gpu_present, expert_cache, sampler, governor, kernels, io_probe) still run in parallel.
-foreach(t reference reference_gpu rollback prompt_cache cli interactive tui draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
+foreach(t reference reference_gpu rollback prompt_cache cli interactive tools_model tui draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES RESOURCE_LOCK model)
     endif()

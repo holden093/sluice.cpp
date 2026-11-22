@@ -41,7 +41,7 @@ build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -i -P chat -c 65536
 
 `-i` opens interactive mode: a multi-turn conversation on one loaded model whose last terminal line is a status bar; `-P chat` picks the chat preset; `-c 65536` fixes the context size at start.
 
-For the full-screen version (conversation with light markdown and folding thinking, input box, status bar, panels and mouse, on the alternate screen) use `--tui` in place of `-i`: [docs/runbook.md](docs/runbook.md) section 14.
+For the full-screen version (conversation with light markdown and folding thinking, input box, status bar, panels and mouse, on the alternate screen) use `--tui` in place of `-i`: [docs/runbook.md](docs/runbook.md) section 14. With `--tools` the model can read the project (list, read, find, search; read-only, inside one directory, with approval for hidden files): section 15.
 
 ### Interactive use
 

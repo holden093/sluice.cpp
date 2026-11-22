@@ -33,6 +33,21 @@ static const struct {
     [PK_SYSTEM_SUFFIX] = {"chat.system_suffix", K_STR},
     [PK_ASSISTANT_SUFFIX] = {"chat.assistant_suffix", K_STR},
     [PK_THINK_CLOSE] = {"chat.think_close", K_STR},
+    [PK_TOOL_SUPPORTED] = {"tool.supported", K_STR},
+    [PK_TOOL_SYSTEM_HEAD] = {"tool.system_head", K_STR},
+    [PK_TOOL_ITEM_PREFIX] = {"tool.item_prefix", K_STR},
+    [PK_TOOL_SYSTEM_TAIL] = {"tool.system_tail", K_STR},
+    [PK_TOOL_SYSTEM_JOIN] = {"tool.system_join", K_STR},
+    [PK_TOOL_CALL_OPEN] = {"tool.call_open", K_STR},
+    [PK_TOOL_CALL_CLOSE] = {"tool.call_close", K_STR},
+    [PK_TOOL_FUNCTION_OPEN] = {"tool.function_open", K_STR},
+    [PK_TOOL_FUNCTION_CLOSE] = {"tool.function_close", K_STR},
+    [PK_TOOL_PARAM_OPEN] = {"tool.param_open", K_STR},
+    [PK_TOOL_PARAM_CLOSE] = {"tool.param_close", K_STR},
+    [PK_TOOL_NAME_END] = {"tool.name_end", K_STR},
+    [PK_TOOL_RESPONSE_TURN] = {"tool.response_turn", K_STR},
+    [PK_TOOL_RESPONSE_OPEN] = {"tool.response_open", K_STR},
+    [PK_TOOL_RESPONSE_CLOSE] = {"tool.response_close", K_STR},
 };
 
 const char *profile_key_name(int key) { return keys[key].name; }

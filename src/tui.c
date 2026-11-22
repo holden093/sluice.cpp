@@ -62,7 +62,7 @@ enum { F_BOLD = 1, F_ITAL = 2, F_INV = 4, F_DIM = 8, F_CYAN = 16 };
 typedef struct { uint32_t cp; unsigned fl; } cell;
 typedef struct { size_t off, len; int cols, head; } srow; // a row of a segment: its bytes in the segment's row buffer, its width in cells, and whether it is a thinking header
 
-typedef enum { S_NOTE, S_USER, S_REPLY, S_THINK, S_PANEL } skind;
+typedef enum { S_NOTE, S_USER, S_REPLY, S_THINK, S_PANEL, S_TOOL } skind;
 typedef struct {
     skind kind;
     buf t;          // the text (control characters removed)
@@ -266,7 +266,7 @@ static void plain_render(seg *s, unsigned fl, int chips) {
         while (p < le) {
             size_t q = le;
             unsigned cf = f;
-            if (chips && (t[p] == '[') && (le - p > 8) && (!memcmp(t + p, "[pasted #", 9) || !memcmp(t + p, "[file ", 6))) {
+            if (chips && (t[p] == '[') && (le - p > 8) && (!memcmp(t + p, "[pasted #", 9) || !memcmp(t + p, "[file ", 6) || !memcmp(t + p, "[result #", 9))) {
                 const char *e = memchr(t + p, ']', le - p);
                 if (e) { q = (size_t)(e - t) + 1; cf = f | F_CYAN; }
             } else if (chips) {
@@ -326,6 +326,7 @@ static void seg_layout(seg *s) {
     case S_NOTE: plain_render(s, 0, 0); break;
     case S_PANEL: plain_render(s, 0, 0); break;
     case S_USER: plain_render(s, F_BOLD, 1); break;
+    case S_TOOL: plain_render(s, F_DIM, 1); break;
     case S_REPLY: md_render(s); break;
     case S_THINK: think_render(s); break;
     }
@@ -346,6 +347,8 @@ static size_t in_n;
 static int in_rows = 1, in_crow, in_ccol = 2;
 static double last_frame;
 static volatile int ctrlc;            // a 0x03 byte was read while a reply streamed
+static int approving;                 // a tool call waits for y / n / a: the box shows approve_text
+static char approve_text[512];
 static int vis_seg[256];              // the segment of each visible pane row (for a click), -1 when none
 static int vis_head[256];
 
@@ -546,7 +549,7 @@ static void draw_frame(void) {
     const char *ip = in_p ? in_p : "";
     size_t iln = in_p ? in_n : 0;
     int first = in_crow >= ih ? in_crow - ih + 1 : 0;
-    if (busy) { ip = "  generating - Ctrl-C stops the reply"; iln = strlen(ip); first = 0; }
+    if (busy) { ip = approving ? approve_text : "  generating - Ctrl-C stops the reply"; iln = strlen(ip); first = 0; }
     const char *const end = ip + iln;
     int k = 0;
     const char *p = ip;
@@ -786,6 +789,74 @@ static void ui_think(void *u, chat_think_ev ev) {
     }
 }
 static void ui_reply_end(void *u) { (void)u; note("\n"); cur_reply = -1; draw_frame(); }
+// ---- tool calls: a line in the conversation for the call and one for its result (a chip; /result N shows the whole result in a panel), approval in the input box
+
+typedef struct { char *summary, *result; int status; } trec;
+static trec *tres;
+static int ntres, ctres;
+
+static void tool_line(const char *text) {
+    const int i = seg_new(S_TOOL);
+    seg_text(&segs[i], text, strlen(text));
+    cur_reply = -1;
+}
+static void ui_tool_call(void *u, int n, const char *summary) {
+    (void)u;
+    char t[400];
+    snprintf(t, sizeof t, "▸ tool %d · %s\n", n, summary);
+    tool_line(t);
+    draw_frame();
+}
+static void ui_tool_result(void *u, int n, const char *summary, const char *result, int status, int user) {
+    (void)u;
+    (void)n;
+    if (ntres == ctres) { ctres = ctres ? ctres * 2 : 16; tres = realloc(tres, (size_t)ctres * sizeof *tres); if (!tres) die("out of memory"); }
+    tres[ntres++] = (trec){xstrdup(summary), xstrdup(result), status};
+    const int num = ntres; // the number /result takes: the results of this conversation, from 1
+    size_t lines = 0;
+    for (const char *p = result; *p; p++) lines += *p == '\n';
+    char a[24], t[300];
+    fmt_int(a, sizeof a, (long)strlen(result));
+    static const char *const word[] = {"ran", "not allowed", "refused", "error"};
+    snprintf(t, sizeof t, "  [result #%d · %s · %zu lines · %s bytes]\n", num, word[status], lines, a);
+    tool_line(t);
+    if (user) {
+        char title[32];
+        snprintf(title, sizeof title, "result #%d", num);
+        panel_open(P_TEXT, title, result);
+    }
+    draw_frame();
+}
+static int ui_tool_approve(void *u, const tool_call *c, const char *why, const char *cls) {
+    (void)u;
+    (void)c;
+    (void)cls;
+    snprintf(approve_text, sizeof approve_text, "  allow this call? %.300s - y yes, n no, a always for this kind", why);
+    approving = 1;
+    draw_frame();
+    int answer = -1;
+    double partial = 0;
+    while (answer < 0) {
+        if (term_winch && sync_size()) dirty = 1;
+        if (term_wait(100) < 0) { answer = 0; break; }
+        if (dirty) draw_frame();
+        while (term_pending() && answer < 0) {
+            term_key k;
+            const term_key_kind kind = term_key_decode(&k);
+            if (kind == TK_MORE_ESC || kind == TK_MORE_UTF8) { if (!partial) partial = now_sec(); else if (now_sec() - partial > 0.05) { term_discard(term_partial_len()); partial = 0; } break; }
+            partial = 0;
+            if (kind == TK_CHAR && (k.cp == 'y' || k.cp == 'Y')) answer = 1;
+            else if (kind == TK_CHAR && (k.cp == 'a' || k.cp == 'A')) answer = 2;
+            else if ((kind == TK_CHAR && (k.cp == 'n' || k.cp == 'N')) || kind == TK_ENTER) answer = 0;
+            else if (kind == TK_CTRL_C) { ctrlc = 1; answer = 0; }
+        }
+        if (term_pending() && answer < 0) { const double now = now_sec(); if (partial && now - partial > 0.05) { term_discard(term_partial_len()); partial = 0; } }
+    }
+    approving = 0;
+    draw_frame();
+    return answer;
+}
+
 static void ui_message(void *u, chat_msg_kind kind, const char *text) {
     (void)u;
     (void)kind;
@@ -890,6 +961,8 @@ static void ui_new_conversation(void *u) {
     term_paste_new_conversation();
     for (size_t i = 0; i < nsegs; i++) seg_free(&segs[i]);
     nsegs = 0;
+    for (int i = 0; i < ntres; i++) { free(tres[i].summary); free(tres[i].result); }
+    ntres = 0;
     cur_reply = cur_think = -1;
     in_think = 0;
     follow = 1;
@@ -982,6 +1055,14 @@ static int run_command(char *line) { // 1 to quit
         }
         return 0;
     }
+    if (!strcmp(line, "/result")) {
+        char *end;
+        const long n = strtol(arg, &end, 10);
+        if (!*arg || *end) note("usage: /result N (the number in a [result #N] chip)\n");
+        else if (n < 1 || n > ntres) { char m[80]; snprintf(m, sizeof m, "no tool result #%ld in this conversation\n", n); note(m); }
+        else { char title[32]; snprintf(title, sizeof title, "result #%ld", n); panel_open(P_TEXT, title, tres[n - 1].result); }
+        return 0;
+    }
     if (!strcmp(line, "/file")) { note("/file works in the input box only\n"); return 0; }
     if (!strcmp(line, "/stats")) { command_panel("stats", "/stats", NULL); return 0; }
     if (!strcmp(line, "/help")) { open_help(); return 0; }
@@ -1000,7 +1081,8 @@ int tui_refuse(void) {
 
 int tui_run(repl_cfg *c, int mouse) {
     const chat_ui ui = {.u = NULL, .token = ui_token, .think = ui_think, .reply_end = ui_reply_end, .message = ui_message, .status = ui_status, .turn_end = ui_turn_end,
-                        .interrupted = ui_interrupted, .interrupt_clear = ui_interrupt_clear, .new_conversation = ui_new_conversation};
+                        .interrupted = ui_interrupted, .interrupt_clear = ui_interrupt_clear, .new_conversation = ui_new_conversation,
+                        .tool_call = ui_tool_call, .tool_approve = ui_tool_approve, .tool_result = ui_tool_result};
     C = chat_new(c, &ui);
     mouse_on = mouse;
     const char *pl = getenv("SLUICE_TEST_POLL_LOG");
@@ -1093,6 +1175,8 @@ int tui_run(repl_cfg *c, int mouse) {
     free(segs);
     free(cl);
     free(cap.p);
+    for (int i = 0; i < ntres; i++) { free(tres[i].summary); free(tres[i].result); }
+    free(tres);
     free(in_p);
     free(held.p);
     return 0;

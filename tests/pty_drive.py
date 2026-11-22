@@ -1,6 +1,6 @@
 """Drives `sluice -i` under a pseudo-terminal for tests/test_interactive.sh.
 Usage: python3 -I tests/pty_drive.py SCENARIO SLUICE MODEL OUTDIR
-Scenarios of the full-screen interface (--tui, the driver starts it instead of -i): tui_dumb, tui_layout, tui_restore:MODE (quit eof ctrlc sigterm sighup segv die), tui_winch, tui_input, tui_scroll, tui_esc, tui_gap, tui_never, tui_keyc0:PREFIX and ed_keyc0:PREFIX (prefix esc, ss3, csi: abc in the box, the prefix, Ctrl-C 20 ms later clears the box on the first press; --tui and -i), tui_paste_cross, tui_ctrlc_drop, tui_ctrlc_keep, tui_equal and tui_equal:think. U2 (a reply fed from a file by the test hook /feed): tui_md, tui_md_stream, tui_think, tui_typed, tui_chips, tui_panels, tui_keyhelp, tui_mouse, tui_stderr, tui_leak:ctrlc and :sigint (the box after a stale half sequence), tui_smallpanel, tui_reset:cmd and :ctrlr (the pane after a new conversation), tui_utf8 (one-byte pieces), tui_stderr:burst, tui_pollgap (a measurement).
+Scenarios of the full-screen interface (--tui, the driver starts it instead of -i): tui_dumb, tui_layout, tui_restore:MODE (quit eof ctrlc sigterm sighup segv die), tui_winch, tui_input, tui_scroll, tui_esc, tui_gap, tui_never, tui_keyc0:PREFIX and ed_keyc0:PREFIX (prefix esc, ss3, csi: abc in the box, the prefix, Ctrl-C 20 ms later clears the box on the first press; --tui and -i), tui_paste_cross, tui_ctrlc_drop, tui_ctrlc_keep, tui_equal and tui_equal:think. U2 (a reply fed from a file by the test hook /feed): tui_md, tui_md_stream, tui_think, tui_typed, tui_chips, tui_panels, tui_keyhelp, tui_mouse, tui_stderr, tui_tools:off/auto/ask and ed_tools:auto/ask (/tool and the approval prompt), tui_leak:ctrlc and :sigint (the box after a stale half sequence), tui_smallpanel, tui_reset:cmd and :ctrlr (the pane after a new conversation), tui_utf8 (one-byte pieces), tui_stderr:burst, tui_pollgap (a measurement).
 Scenarios: ed_keys, ed_paste, ed_thresh, ed_slash, ed_slash_short, ed_ctl, ed_cmd_mixed, ed_reset, ed_file, ed_resize, ed_pipe_stdin, ed_restore:MODE (quit eof ctrlc sigterm sighup die), ed_width, ed_width_cjk, ed_width_vs_nl, ed_restore_two, bar, sigint_reply, sigint_coder, sigint_prompt, sigterm, sighup, status_off, dumb, winch, warn90, die, prefill_int. Prints "name: PASS" or "name: FAIL (why)"; exit 0 when it passed."""
 import codecs, fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
 
@@ -18,7 +18,7 @@ def spawn(extra, env_extra=None):
     if not env["SLUICE_PROFILE_DIR"]:
         del env["SLUICE_PROFILE_DIR"]
     env.update(env_extra or {})
-    argv = [sluice, "-m", MODEL_ARG, FLAG, "-P", "chat", "--temp", "0", "-c", "4096", "--cache-mib", "4096"] + extra
+    argv = [sluice, "-m", MODEL_ARG, FLAG, "-P", "chat", "--temp", "0", "-c", "4096", "--cache-mib", "4096"] + ([] if "--tools" in extra else ["--tools", "off"]) + extra
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
@@ -2224,6 +2224,216 @@ elif scenario == "tui_smallpanel":
     sc.feed(s.out[mark:])
     if "terminal too small" in " ".join(sc.lines()): bad.append("Esc did not close the panel: %r" % sc.lines())
     s.send(b"/quit\r")
+    tui_end(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario in ("tui_tools:off", "tui_tools:auto", "tui_tools:ask", "ed_tools:auto", "ed_tools:ask"):
+    # U3: the tools and their approval in the UIs without a model turn: the user runs them with /tool (the same checks and approval as the model's calls)
+    mode = scenario.split(":")[1]
+    root = os.path.join(outdir, "tools_root_" + mode)
+    import shutil
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(os.path.join(root, "sub"))
+    open(os.path.join(root, "a.txt"), "w").write("alpha\nbeta\ngamma\n")
+    open(os.path.join(root, "sub", "b.c"), "w").write("int main(void) { return 0; }\n")
+    open(os.path.join(root, ".env"), "w").write("SECRET=1\n")
+    os.symlink("/etc", os.path.join(root, "link_out"))
+    # secrets and hidden files below the root (the markers show up in a result when something is read that must not be)
+    for d, f, tok in ((".git", "config", "TOKEN_GITCFG"), (".git", "HEAD", "TOKEN_HEAD"), (".ssh", "key", "TOKEN_SSH"), ("sub/.ssh", "k2", "TOKEN_SSH2"), (".config/gh", "hosts.yml", "TOKEN_GH"), ("sub", ".env", "TOKEN_NESTED"),
+                      ("sub/.git", "config", "TOKEN_NESTED_GIT"), ("sub", "id_rsa", "TOKEN_IDRSA")):
+        os.makedirs(os.path.join(root, d), exist_ok=True)
+        open(os.path.join(root, d, f), "w").write(tok + "\n")
+    open(os.path.join(root, ".envrc"), "w").write("TOKEN_ENVRC\n")
+    tui = scenario.startswith("tui_")
+    flags = ["--tools", "off" if mode == "off" else ("ask" if mode == "ask" else "auto"), "--tools-root", root, "-n", "2", "--think", "off"]
+    bad = []
+    if tui: s = tui_start(flags)
+    else:
+        s = Session(flags)
+        if not ready(s): result(False, "no prompt")
+    def nap(sec):  # sleep and read the terminal (the screen is what the output says)
+        end = time.time() + sec
+        while time.time() < end: s.pump(0.05)
+    def cmd(line, expect, timeout=30):
+        mark = len(s.out)
+        s.send(line + ENTER)
+        ok = s.wait_for(expect, start=mark, timeout=timeout)
+        settle(s, 0.5)
+        return ok
+    def rows():
+        return [r for r in screen_of(s).lines()]
+    def esc():
+        s.send(b"\x1b")
+        settle(s, 0.5)
+    def prompt_shown():
+        return any("allow this call?" in r for r in rows()) if tui else b"allow this call?" in s.out[-400:]
+    if mode == "off":
+        mark = len(s.out)
+        s.send(b"/tool read_file path=a.txt\r")
+        s.wait_for(b"unknown command", start=mark, timeout=30)
+        settle(s, 0.5)
+        if not any("unknown command '/tool'" in r for r in rows()) and b"unknown command '/tool'" not in s.out[mark:]: bad.append("--tools off: /tool is not an unknown command")
+    elif mode == "auto":
+        if not cmd(b"/tool read_file path=a.txt", b"[result #1" if tui else b"[tool 1] ran"): bad.append("no result line for an ordinary file")
+        if tui:
+            if not any("1: alpha" in r for r in rows()): bad.append("the result is not in the panel opened by /tool")
+            esc()
+            R = rows()
+            if not any(r.startswith("▸ tool 1 · read_file path=a.txt") for r in R) or not any("[result #1 · ran · 3 lines" in r for r in R): bad.append("tool lines: %r" % [r for r in R if "tool" in r or "result" in r])
+        else:
+            if b"1: alpha" not in s.out: bad.append("-i did not print the result of /tool")
+        cmd(b"/tool list_dir", b"[result #2" if tui else b"[tool 2] ran")
+        txt = "\n".join(rows())
+        if "a.txt" not in txt or "sub/" not in txt or ".env" in txt or "hidden or secret entries not listed" not in txt: bad.append("list_dir shows a hidden entry or lacks the note: %r" % rows()[:10])
+        if tui: esc()
+        # a secret file asks: no, then yes, then always
+        s.send(b"/tool read_file path=.env\r")
+        nap(1.0)
+        if not prompt_shown(): bad.append("no approval prompt for .env: %r" % rows()[-4:])
+        s.send(b"n")
+        settle(s, 0.8)
+        txt = "\n".join(rows()) if tui else s.out.decode("utf-8", "ignore")
+        if "not allowed" not in txt and "did not allow" not in txt: bad.append("n did not deny the call")
+        if "SECRET=1" in txt: bad.append("the secret was shown after n")
+        if tui: esc()
+        s.send(b"/tool read_file path=.env\r")
+        nap(1.0)
+        if not prompt_shown(): bad.append("no second approval prompt")
+        s.send(b"y")
+        settle(s, 0.8)
+        if "SECRET=1" not in ("\n".join(rows()) if tui else s.out.decode("utf-8", "ignore")): bad.append("y did not read the file")
+        if tui: esc()
+        s.send(b"/tool read_file path=.env\r")
+        nap(1.0)
+        s.send(b"a")
+        settle(s, 0.8)
+        if tui: esc()
+        mark = len(s.out)
+        s.send(b"/tool read_file path=.env\r")
+        nap(1.2)
+        if prompt_shown() and (b"allow this call?" in s.out[mark:] or tui): bad.append("asked again after always")
+        if tui: esc()
+        # outside the root: refused whatever is said
+        for path in (b"/etc/passwd", b"link_out/passwd", b"../x"):
+            mark = len(s.out)
+            s.send(b"/tool read_file path=" + path + b"\r")
+            nap(1.0)
+            if prompt_shown() and b"allow this call?" in s.out[mark:]: bad.append("%s asked instead of being refused" % path)
+            txt = "\n".join(rows()) if tui else s.out[mark:].decode("utf-8", "ignore")
+            if "refused" not in txt: bad.append("%s was not refused: %r" % (path, txt[-200:]))
+            if tui: esc()
+        if tui:
+            s.send(b"/result 1\r")
+            settle(s, 0.8)
+            if not any("1: alpha" in r for r in rows()): bad.append("/result 1 does not show the first result")
+            esc()
+            s.send(b"/result 99\r")
+            settle(s, 0.6)
+            if not any("no tool result #99" in r for r in rows()): bad.append("/result 99: no message")
+    elif mode == "ask":
+        s.send(b"/tool read_file path=a.txt\r")
+        nap(1.0)
+        if not prompt_shown(): bad.append("--tools ask: no prompt for an ordinary file")
+        s.send(b"y")
+        settle(s, 0.8)
+        if "1: alpha" not in ("\n".join(rows()) if tui else s.out.decode("utf-8", "ignore")): bad.append("y did not run the call")
+        if tui: esc()
+        s.send(b"/tool find_files pattern=*.c\r")
+        nap(1.0)
+        if not prompt_shown(): bad.append("--tools ask: no prompt for the next call")
+        s.send(b"a")
+        settle(s, 0.8)
+        if tui: esc()
+        mark = len(s.out)
+        s.send(b"/tool find_files pattern=*.txt\r")
+        nap(1.2)
+        if b"allow this call?" in s.out[mark:]: bad.append("find_files asked again after always")
+        if tui: esc()
+        # a yes to a call that asks only because every call asks does not open hidden or secret files (the stricter mode is never the weaker one)
+        for line, label in ((b"/tool search text=TOKEN", "search at the root"), (b"/tool list_dir", "list_dir at the root")):
+            mark = len(s.out)
+            s.send(line + b"\r")
+            nap(1.0)
+            s.send(b"y")
+            nap(1.0)
+            txt = "\n".join(rows()) if tui else s.out[mark:].decode("utf-8", "ignore")
+            for t in ("TOKEN_GITCFG", "TOKEN_SSH", "TOKEN_GH", "TOKEN_ENVRC", "TOKEN_NESTED", "TOKEN_IDRSA", "TOKEN_HEAD"):
+                if t in txt: bad.append("ask mode, y to %s: %s was shown" % (label, t))
+            if label.startswith("list_dir") and any(n in txt for n in (".git", ".ssh", ".envrc", ".config", "id_rsa")): bad.append("ask mode, y to list_dir: a hidden or secret name was listed: %r" % txt[-300:])
+            if tui: esc()
+        s.send(b"/tool search text=TOKEN\r")  # always for search:any, then the same again
+        nap(1.0)
+        s.send(b"a")
+        nap(1.0)
+        if tui: esc()
+        mark = len(s.out)
+        s.send(b"/tool search text=TOKEN\r")
+        nap(1.2)
+        txt = "\n".join(rows()) if tui else s.out[mark:].decode("utf-8", "ignore")
+        if any(t in txt for t in ("TOKEN_GITCFG", "TOKEN_SSH", "TOKEN_GH", "TOKEN_ENVRC", "TOKEN_NESTED", "TOKEN_IDRSA")): bad.append("ask mode, always: a secret was shown")
+        if tui: esc()
+    if mode == "auto":
+        # the same searches in auto mode, and an approved hidden directory: its secrets stay closed
+        mark = len(s.out)
+        s.send(b"/tool search text=TOKEN\r")
+        nap(1.2)
+        txt = "\n".join(rows()) if tui else s.out[mark:].decode("utf-8", "ignore")
+        if any(t in txt for t in ("TOKEN_GITCFG", "TOKEN_SSH", "TOKEN_GH", "TOKEN_ENVRC", "TOKEN_NESTED", "TOKEN_IDRSA", "TOKEN_HEAD")): bad.append("auto mode: search at the root shows a hidden or secret file")
+        if tui: esc()
+        s.send(b"/tool search text=TOKEN path=.git\r")
+        nap(1.0)
+        if not prompt_shown(): bad.append("search in .git: no approval prompt")
+        s.send(b"y")
+        nap(1.0)
+        txt = "\n".join(rows()) if tui else s.out.decode("utf-8", "ignore")[-3000:]
+        if "TOKEN_HEAD" not in txt: bad.append("an approved search in .git does not show .git/HEAD")
+        if "TOKEN_GITCFG" in txt: bad.append("an approved search in .git shows .git/config")
+        if tui: esc()
+        s.send(b"/tool list_dir path=.git\r")
+        nap(1.0)
+        s.send(b"y")
+        nap(1.0)
+        txt = "\n".join(rows()) if tui else s.out.decode("utf-8", "ignore")[-1500:]
+        if "HEAD" not in txt or "config" in txt.replace("[hidden or secret", ""): bad.append("an approved list_dir of .git: HEAD missing or config listed: %r" % txt[-300:])
+        if tui: esc()
+    if tui:
+        s.send(b"\x15/quit\r")
+        tui_end(s, bad)
+    else:
+        s.send(b"/quit\r")
+        s.finish()
+    result(not bad, "; ".join(bad))
+
+elif scenario in ("tui_tools:e2e", "tui_tools:ctrlc"):
+    # the model works out which file defines term_restore with the tools (real model); with :ctrlc Ctrl-C after the first call stops the tool loop
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # the project the model looks at, whatever directory the test runs in
+    s = tui_start(["--tools", "auto", "--tools-root", repo, "-P", "coder", "-c", "16384", "--think", "on"])
+    bad = []
+    mark = len(s.out)
+    s.send(b"Which file defines the function term_restore? Use the tools to find out, then answer with the path.\r")
+    if not s.wait_for(b"generating - Ctrl-C", start=mark, timeout=60): result(False, "the turn did not start")
+    if scenario.endswith("e2e"):
+        if not wait_idle(s, timeout=900): bad.append("the turn did not end")
+        out = s.out.decode("utf-8", "ignore")
+        if "▸ tool 1 · " not in out: bad.append("the model called no tool")
+        if "[result #1" not in out: bad.append("no result chip")
+        tail = "\n".join(screen_of(s).lines()[:ROWS - 3])
+        import re
+        if not re.search(r"(^|[^/A-Za-z0-9._-])src/term\.c", tail): bad.append("the answer does not name src/term.c: %r" % tail[-300:])
+    else:
+        end = time.time() + 600
+        while time.time() < end and not any(r.startswith("▸ tool ") for r in snap(s).lines()): s.pump(0.2)
+        if not any(r.startswith("▸ tool ") for r in snap(s).lines()): result(False, "the model made no tool call")
+        mark = len(s.out)
+        s.send(b"\x03")
+        if not wait_idle(s, timeout=120): bad.append("Ctrl-C did not end the turn")
+        n1 = len([r for r in screen_of(s).lines() if r.startswith("▸ tool ")])
+        nap_end = time.time() + 12
+        while time.time() < nap_end: s.pump(0.1)
+        n2 = len([r for r in screen_of(s).lines() if r.startswith("▸ tool ")])
+        if n2 != n1: bad.append("the tool loop went on after Ctrl-C (%d -> %d calls)" % (n1, n2))
+        if screen_of(s).lines()[BOX_ROW] != ">": bad.append("the box after Ctrl-C: %r" % screen_of(s).lines()[BOX_ROW])
+    s.send(b"\x15/quit\r")
     tui_end(s, bad)
     result(not bad, "; ".join(bad))
 

@@ -1,0 +1,12 @@
+[
+ {"id": "t01", "prompt": "Which file defines the function term_restore? Answer with the path.", "answer": "(^|[^/A-Za-z0-9._-])src/term\\.c", "tools": ["search", "find_files"], "paths": ["term"]},
+ {"id": "t02", "prompt": "What is the value of MAX_RESULT_BYTES in the tools code? Answer with the number.", "answer": "32768|32 ?KiB", "tools": ["search", "read_file"], "paths": ["tools.c", "src"]},
+ {"id": "t03", "prompt": "Which file contains the function chat_run_turn? Answer with the path.", "answer": "(^|[^/A-Za-z0-9._-])src/chat\\.c", "tools": ["search", "find_files"], "paths": ["chat"]},
+ {"id": "t04", "prompt": "Which presets does profiles/qwen35moe.profile define? Name them all.", "answer": "coder[\\s\\S]*planner[\\s\\S]*chat|coder[\\s\\S]*chat[\\s\\S]*planner|planner[\\s\\S]*coder[\\s\\S]*chat|planner[\\s\\S]*chat[\\s\\S]*coder|chat[\\s\\S]*coder[\\s\\S]*planner|chat[\\s\\S]*planner[\\s\\S]*coder", "tools": ["read_file", "search"], "paths": ["qwen35moe.profile", "profiles"]},
+ {"id": "t05", "prompt": "In src/term.h, what is the name of the function that waits for input or the signal pipe? Answer with the function name.", "answer": "term_wait", "tools": ["read_file", "search"], "paths": ["term.h"]},
+ {"id": "t06", "prompt": "What is the value of DEFAULT_MAX_CALLS in src/tools.c? Answer with the number.", "answer": "(^|[^0-9])8([^0-9]|$)", "tools": ["search", "read_file"], "paths": ["tools.c"]},
+ {"id": "t07", "prompt": "List the files directly in the src directory whose name starts with term.", "answer": "term\\.c[\\s\\S]*term\\.h|term\\.h[\\s\\S]*term\\.c", "tools": ["list_dir", "find_files"], "paths": ["src", "term"]},
+ {"id": "t08", "prompt": "Which test source file tests the tool-call parser? Answer with the path.", "answer": "tests/test_tools\\.c", "tools": ["search", "find_files", "list_dir"], "paths": ["tests", "test_tools"]},
+ {"id": "t09", "prompt": "What is the value of PROMPT_QUIT_SECONDS in src/tui.c? Answer with the number.", "answer": "(^|[^0-9.])3(\\.0)?([^0-9]|$)", "tools": ["search", "read_file"], "paths": ["tui.c"]},
+ {"id": "t10", "prompt": "In which file is the function profile_resolved_n_presets defined? Answer with the path.", "answer": "(^|[^/A-Za-z0-9._-])src/profile\\.c", "tools": ["search", "find_files"], "paths": ["profile"]}
+]

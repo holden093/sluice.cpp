@@ -18,6 +18,26 @@ chat.assistant_suffix = <|im_end|>\n
 # the token that closes a thinking block (looked up by name; interactive mode ends the thinking display at it)
 chat.think_close = </think>
 
+# --- tool calling (src/tools.c, docs/dev/tools-calling.md): the GGUF chat template's XML-style form.
+# The system turn of the first message is system_prefix + system_head + one item_prefix + JSON per tool + system_tail (+ system_join + the system prompt) + system_suffix.
+# The model's call is call_open function_open NAME name_end (param_open NAME name_end \nVALUE\n param_close)* function_close call_close; the results go back in one user turn:
+# response_turn, then response_open + result + response_close for each result, then chat.user_suffix.
+tool.supported = on
+tool.system_head = # Tools\n\nYou have access to the following functions:\n\n<tools>
+tool.item_prefix = \n
+tool.system_tail = \n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>
+tool.system_join = \n\n
+tool.call_open = <tool_call>
+tool.call_close = </tool_call>
+tool.function_open = <function=
+tool.function_close = </function>
+tool.param_open = <parameter=
+tool.param_close = </parameter>
+tool.name_end = >
+tool.response_turn = <|im_start|>user
+tool.response_open = \n<tool_response>\n
+tool.response_close = \n</tool_response>
+
 # --- end-of-turn tokens, looked up by name in the vocabulary (the GGUF's eos token always ends generation too)
 stop_tokens = <|im_end|>, <|endoftext|>
 

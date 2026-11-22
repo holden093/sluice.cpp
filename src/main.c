@@ -8,6 +8,7 @@
 #include "repl.h"
 #include "sampler.h"
 #include "tokenizer.h"
+#include "tools.h"
 #include "tui.h"
 #include "util.h"
 
@@ -24,7 +25,7 @@
 typedef struct {
     const char *preset, *system;
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
-    int interactive, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
+    int tools_mode, tools_max_calls; const char *tools_root; int interactive, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib;
     float temp, top_p, min_p, presence, draft_p_min;
@@ -36,6 +37,9 @@ static void usage(void) {
     fprintf(stderr,
         "usage: sluice -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
         "  -i, --interactive   a conversation in the terminal: no -p, -f or --tokens (docs/runbook.md section 13); /help lists the commands\n"
+        "  --tools off|ask|auto  the model may call read-only tools (list_dir, read_file, find_files, search) in -i and --tui: ask = every call is approved, auto = inside the root without\n"
+        "                      asking, hidden and secret files ask; off = no tools. Default: auto with --tui, off with -i (docs/runbook.md section 15)\n"
+        "  --tools-root DIR    the directory the tools may read (default: the working directory); --tools-max-calls N  calls per user turn (default 8)\n"
         "  --tui-mouse on|off  mouse wheel and clicks in --tui (default on; off leaves the terminal's own text selection alone)\n"
         "  --tui               the full-screen interface on the alternate screen (docs/runbook.md section 14): the same flags as -i; needs a terminal and a usable TERM\n"
         "  --system TEXT       with -i: the system prompt (/system changes it)\n"
@@ -97,6 +101,9 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--chat")) a.chat = 1;
         else if (!strcmp(s, "-i") || !strcmp(s, "--interactive")) a.interactive = 1;
         else if (!strcmp(s, "--tui")) a.interactive = a.tui = 1;
+        else if (!strcmp(s, "--tools")) { const char *v = VAL(); if (!strcmp(v, "off")) a.tools_mode = 1; else if (!strcmp(v, "ask")) a.tools_mode = 2; else if (!strcmp(v, "auto")) a.tools_mode = 3; else die("--tools takes off, ask or auto"); }
+        else if (!strcmp(s, "--tools-root")) a.tools_root = VAL();
+        else if (!strcmp(s, "--tools-max-calls")) a.tools_max_calls = atoi(VAL());
         else if (!strcmp(s, "--tui-mouse")) { const char *v = VAL(); if (!strcmp(v, "on")) a.tui_mouse = 1; else if (!strcmp(v, "off")) a.tui_mouse = 0; else die("--tui-mouse takes on or off"); }
         else if (!strcmp(s, "--system")) a.system = VAL();
         else if (!strcmp(s, "--status")) {
@@ -151,6 +158,7 @@ static args parse_args(int argc, char **argv) {
     if (a.interactive && (a.prompt || a.prompt_file || a.tokens_file || a.chat || a.dump_tokens || a.dump_logits || a.dump_layers || a.dump_experts || a.dump_attn || a.dump_kv || a.dump_mtp ||
                           a.prompt_cache_path || a.counts_path || a.preload_mib || a.warm_tokens || a.fill_context))
         die("-i cannot be used with -p, -f, --tokens, --chat, --dump-*, --prompt-cache, --expert-counts, --preload-mib, --warm-tokens or --bench-fill-context");
+    if (!a.interactive && (a.tools_mode || a.tools_root || a.tools_max_calls)) die("--tools, --tools-root and --tools-max-calls need -i or --tui");
     if (!a.interactive && (a.system || a.status_off)) die("--system and --status need -i");
     if (a.fill_context && (a.dump_logits || a.dump_layers || a.dump_experts))
         die("--bench-fill-context makes results meaningless, so it cannot be used with --dump-*");
@@ -417,6 +425,7 @@ int main(int argc, char **argv) {
     args a = parse_args(argc, argv);
     if (a.tui && tui_refuse()) return 1; // before the model file is opened
 
+    tools_configure(a.tools_mode == 2 ? TOOLS_ASK : a.tools_mode == 3 || (a.tools_mode == 0 && a.tui) ? TOOLS_AUTO : TOOLS_OFF, a.tools_root, a.tools_max_calls);
     double t0 = now_sec();
     gguf *g = gguf_open(a.model);
     settings st;

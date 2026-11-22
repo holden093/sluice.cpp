@@ -96,8 +96,8 @@ void term_capture_stderr(void) {
 // The kept tail goes to a new memfd (O_APPEND like the first) that replaces fd 2 with dup2; the flags and the offset of the shared open file description are never touched,
 // so a write from another thread cannot land past the end and leave a hole. The window is the time from the first fstat to the dup2 (microseconds; the test switch
 // SLUICE_TEST_TRIM_PAUSE_US holds it open): what other threads write to the old file in it is copied to the new file afterwards (after the newer lines, so out of
-// order; every byte stays). After the copy only a write that is already running on the old file at the second fstat can be lost: at most the line of that one write,
-// not counted in the cut note.
+// order; every byte stays). After the copy only a write that is already running on the old file at the second fstat can be lost (one such write per writer thread: with several threads writing at that
+// instant each can lose a line; the lost bytes are not counted in the cut note). The copy of the window can also cut another thread's line in two, a byte is not lost by it.
 void term_stderr_trim(void) {
     const int mem = g_err_mem;
     if (mem < 0) return;
