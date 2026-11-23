@@ -84,6 +84,8 @@ void term_use_editor(int on); // 1: lines come from the built-in editor (stdin a
 char *term_read_message(int tty, int *interrupted, int *is_command);
 void term_paste_new_conversation(void);
 int term_paste_find(long n, const char **text, size_t *len);
+const char *term_paste_label(long n); // the label of paste or file #n, NULL when there is none
+void term_number_files(int on);       // 1: /file chips are numbered like pastes (the --tui UI); 0 (default): -i's unnumbered labels
 // The last message of term_read_message as it looked in the box: each paste or file as its label. NULL when it had none (plain line input) or no message was read.
 const char *term_message_display(void);
 void term_free(void);

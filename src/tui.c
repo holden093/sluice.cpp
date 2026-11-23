@@ -351,6 +351,7 @@ static int approving;                 // a tool call waits for y / n / a: the bo
 static char approve_text[512];
 static int vis_seg[256];              // the segment of each visible pane row (for a click), -1 when none
 static int vis_head[256];
+static int vis_row[256];              // the row's index in its segment
 
 static int seg_new(skind kind) {
     if (nsegs == csegs) { csegs = csegs ? csegs * 2 : 64; segs = realloc(segs, csegs * sizeof *segs); if (!segs) die("out of memory"); }
@@ -397,7 +398,7 @@ static int sync_size(void) { // 1 when the size changed
 
 static int input_height(void) {
     int ih = busy ? 1 : in_rows;
-    const int cap = R / 3 > 1 ? R / 3 : 1;
+    const int cap = R / 2 > 1 ? R / 2 : 1; // up to half the screen rows, then the box scrolls
     return ih > cap ? cap : ih;
 }
 static int pane_height(void) { return R - 2 - input_height(); }
@@ -528,7 +529,7 @@ static void draw_frame(void) {
             for (size_t r = top > g ? (size_t)(top - g) : 0; r < s->nrows && i < h; r++, i++) {
                 b_f(&f, "\033[%d;1H\033[2K", i + 1);
                 b_add(&f, s->rb.p + s->rows[r].off, s->rows[r].len);
-                if (i < 256) { vis_seg[i] = (int)si; vis_head[i] = s->rows[r].head; }
+                if (i < 256) { vis_seg[i] = (int)si; vis_head[i] = s->rows[r].head; vis_row[i] = (int)r; }
             }
             g += (long)s->nrows;
         }
@@ -603,6 +604,41 @@ static void think_toggle_all(void) {
 }
 
 // A mouse report: the wheel scrolls the pane (or the panel), a left click on a thinking header folds or unfolds it. 1 when it was used.
+static void open_paste(long n); // /paste N and a click on a chip
+
+// The number of the paste or file chip under column `col` (0-based) of row r of segment s, 0 when there is none: the row's text without its escape sequences.
+static long chip_at(const seg *s, size_t r, int col) {
+    const char *p = s->rb.p + s->rows[r].off;
+    const size_t n = s->rows[r].len;
+    char *plain = xmalloc(n + 1);
+    int *start = xmalloc((n + 1) * sizeof *start);
+    size_t np = 0;
+    int c = 0;
+    term_wstate ws = {0, 0};
+    for (size_t i = 0; i < n;) {
+        if (p[i] == '\033') { while (i < n && p[i] != 'm') i++; i++; continue; }
+        uint32_t cp;
+        const int l = term_u8dec((const unsigned char *)p + i, n - i, &cp);
+        const size_t step = l > 0 ? (size_t)l : 1;
+        const int w = l > 0 ? term_cell_width(cp, &ws) : 0;
+        for (size_t k = 0; k < step && i + k < n; k++) { plain[np] = p[i + k]; start[np++] = c; }
+        c += w;
+        i += step;
+    }
+    plain[np] = 0;
+    long found = 0;
+    for (size_t i = 0; i < np && !found; i++) {
+        if (plain[i] != '[' || (strncmp(plain + i, "[pasted #", 9) && strncmp(plain + i, "[file #", 7))) continue;
+        const char *e = memchr(plain + i, ']', np - i);
+        if (!e) continue;
+        const size_t ei = (size_t)(e - plain);
+        if (col >= start[i] && col <= start[ei]) found = strtol(plain + i + (plain[i + 1] == 'p' ? 9 : 7), NULL, 10);
+    }
+    free(plain);
+    free(start);
+    return found;
+}
+
 static int pane_mouse(const term_key *k) {
     const int wheel = (k->mb & 64) ? ((k->mb & 1) ? 1 : -1) : 0;
     if (P.kind != P_NONE) {
@@ -617,6 +653,9 @@ static int pane_mouse(const term_key *k) {
             s->exp = !s->exp;
             s->gen++;
             dirty = 1;
+        } else if (row >= 0 && row < pane_height() && row < 256 && vis_seg[row] >= 0 && segs[vis_seg[row]].kind == S_USER) { // a paste or file chip of a sent message opens like /paste N
+            const long n = chip_at(&segs[vis_seg[row]], (size_t)vis_row[row], k->mx - 1);
+            if (n > 0) open_paste(n);
         }
     }
     return 1;
@@ -666,7 +705,7 @@ static void open_help(void) {
         "Ctrl-R                reset the conversation (asks y/n)\n"
         "PgUp PgDn             scroll the conversation; so do Home and End while the box is empty, Ctrl-Home and Ctrl-End always, and the mouse wheel\n"
         "/settings             the settings in force and where each comes from (a panel)\n"
-        "/stats                the statistics (a panel); /paste N shows a paste or file in full (a panel)\n"
+        "/stats                the statistics (a panel); /paste N shows a paste or file in full (a panel); so does a click on its chip in a sent message\n"
         "/preset               without a name: the preset picker\n"
         "\n";
     command_panel("help", "/help", keys);
@@ -1035,24 +1074,31 @@ static void feed_run(void) {
     ui_reply_end(NULL);
 }
 
+// The paste or file #n in a panel (titled with its label), or a note when there is none.
+static void open_paste(long n) {
+    const char *text = NULL;
+    size_t len = 0;
+    if (!term_paste_find(n, &text, &len)) { char m[64]; snprintf(m, sizeof m, "no paste #%ld in this conversation\n", n); note(m); return; }
+    char title[160];
+    const char *lb = term_paste_label(n);
+    if (lb && *lb == '[') {
+        const char *e = strstr(lb, " \xc2\xb7");
+        snprintf(title, sizeof title, "%.*s", (int)(e ? (size_t)(e - lb - 1) : strlen(lb) - 2), lb + 1);
+    } else snprintf(title, sizeof title, "paste #%ld", n);
+    char *t = xmalloc(len + 1);
+    memcpy(t, text, len);
+    t[len] = 0;
+    panel_open(P_TEXT, title, t);
+    free(t);
+}
+
 static int run_command(char *line) { // 1 to quit
     char *arg = chat_split_command(line);
     if (!strcmp(line, "/paste")) {
         char *end;
         const long n = strtol(arg, &end, 10);
-        const char *text = NULL;
-        size_t len = 0;
         if (!*arg || *end) note("usage: /paste N\n");
-        else if (!term_paste_find(n, &text, &len)) { char m[64]; snprintf(m, sizeof m, "no paste #%ld in this conversation\n", n); note(m); }
-        else {
-            char title[32];
-            snprintf(title, sizeof title, "paste #%ld", n);
-            char *t = xmalloc(len + 1);
-            memcpy(t, text, len);
-            t[len] = 0;
-            panel_open(P_TEXT, title, t);
-            free(t);
-        }
+        else open_paste(n);
         return 0;
     }
     if (!strcmp(line, "/result")) {
@@ -1085,6 +1131,7 @@ int tui_run(repl_cfg *c, int mouse) {
                         .tool_call = ui_tool_call, .tool_approve = ui_tool_approve, .tool_result = ui_tool_result};
     C = chat_new(c, &ui);
     mouse_on = mouse;
+    term_number_files(1);
     const char *pl = getenv("SLUICE_TEST_POLL_LOG");
     if (pl && !(poll_log = fopen(pl, "w"))) die_errno("open %s", pl);
     term_init();

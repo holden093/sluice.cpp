@@ -1188,6 +1188,17 @@ elif scenario == "tui_winch":
         if L[rows - 2] != ">": bad.append("%dx%d: input row %r" % (cols, rows, L[rows - 2]))
         if (sc.cx, sc.cy) != (2, rows - 2): bad.append("%dx%d: cursor at %r" % (cols, rows, (sc.cx, sc.cy)))
         if "context 4,096 tokens" not in L[0]: bad.append("%dx%d: conversation row 0 %r" % (cols, rows, L[0]))
+    s.send(b"l0" + b"".join(ALT_ENTER + b"l%d" % i for i in range(1, 40)))  # a long message: the box grows to half the rows of the current size, whatever the size
+    settle(s, 0.4)
+    for rows, cols in ((30, 100), (12, 40), (24, 80)):
+        sc, n = resized(rows, cols)
+        L = sc.lines()
+        h = rows - 2 - rows // 2
+        if not L[h].startswith("─" * 10): bad.append("%dx%d: with a long message the rule is not at row %d: %r" % (cols, rows, h, L[h]))
+        if not L[h + 1].startswith(". l") and not L[h + 1].startswith("> l"): bad.append("%dx%d: no box text under the rule: %r" % (cols, rows, L[h + 1]))
+        if sc.cy != rows - 2: bad.append("%dx%d: cursor row %d" % (cols, rows, sc.cy))
+    s.send(b"\x15")
+    settle(s, 0.4)
     sc, n = resized(5, 19)
     if "terminal too small" not in sc.lines()[0]: bad.append("no 'terminal too small' at 19x5: %r" % sc.lines()[:2])
     sc, n = resized(24, 80)
@@ -1209,13 +1220,15 @@ elif scenario == "tui_input":
     if not L[ROWS - 4].startswith("─" * 10): bad.append("the rule did not move up: %r" % L[ROWS - 4])
     s.send(b"\x15")
     settle(s, 0.3)
-    s.send(b"l0" + b"".join(ALT_ENTER + b"l%d" % i for i in range(1, 10)))  # 10 lines: the box stops at a third of the rows (8)
+    cap = ROWS // 2  # the box grows up to half the screen rows (12 of 24), then scrolls
+    nl = cap + 2
+    s.send(b"l0" + b"".join(ALT_ENTER + b"l%d" % i for i in range(1, nl)))
     settle(s, 0.4)
     sc = screen_of(s)
     L = sc.lines()
-    h = ROWS - 2 - 8
-    if not L[h].startswith("─" * 10): bad.append("the box did not stop growing at 8 rows: %r" % L[h])
-    if (L[h + 1], L[ROWS - 2]) != (". l2", ". l9"): bad.append("the box does not scroll to the cursor row: %r .. %r" % (L[h + 1], L[ROWS - 2]))
+    h = ROWS - 2 - cap
+    if not L[h].startswith("─" * 10): bad.append("the box did not stop growing at %d rows: %r" % (cap, L[h]))
+    if (L[h + 1], L[ROWS - 2]) != (". l2", ". l%d" % (nl - 1)): bad.append("the box does not scroll to the cursor row: %r .. %r" % (L[h + 1], L[ROWS - 2]))
     if sc.cy != ROWS - 2: bad.append("cursor row %d" % sc.cy)
     s.send(b"\x15")
     settle(s, 0.3)
@@ -1846,12 +1859,14 @@ elif scenario == "tui_chips":
     s.send(b"\r")
     wait_idle(s)
     sc, L = pane_of(s)
-    if find_row(L, "> /feed [file chip_note.txt · 18 B]") < 0: bad.append("no file chip row: %r" % [r for r in L if "feed" in r])
+    fchip = "> /feed [file #2 chip_note.txt · 18 B]"  # --tui numbers a file chip like a paste, so /paste 2 and a click open it
+    fi = find_row(L, fchip)
+    if fi < 0: bad.append("no file chip row: %r" % [r for r in L if "feed" in r])
     s.send(b"/paste 1\r")
     settle(s, 0.6)
     sc = shot(s)
     L = sc.lines()
-    top = [r for r in L if r.strip().startswith("┌─ paste #1")]
+    top = [r for r in L if r.strip().startswith("┌─ pasted #1")]
     if not top: bad.append("no pop-up: %r" % L[:6])
     elif not any("pppppppppp" in r for r in L): bad.append("the paste is not in the pop-up")
     if b"\x1b[?25h" in s.out[s.out.rfind(b"\x1b[?25l\x1b[0m"):]: bad.append("the cursor is shown while a panel is open")
@@ -1862,6 +1877,29 @@ elif scenario == "tui_chips":
     if any(r.strip().startswith("┌─") for r in L): bad.append("the pop-up did not close on Esc")
     if "> /paste 1" not in L[:PANE]: bad.append("the command line is not in the conversation")
     if L[BOX_ROW] != ">" or (sc.cx, sc.cy) != (2, BOX_ROW): bad.append("box/cursor after the pop-up: %r %r" % (L[BOX_ROW], (sc.cx, sc.cy)))
+    # the file chip: /paste 2 shows the file's content, and so does a click on its chip; Esc closes
+    for how in ("cmd", "click"):
+        if how == "cmd": s.send(b"/paste 2\r")
+        elif fi >= 0: s.send(b"\x1b[<0;12;%dM\x1b[<0;12;%dm" % (fi + 1, fi + 1))
+        else: break
+        settle(s, 0.6)
+        L = shot(s).lines()
+        if not any(r.strip().startswith("┌─ file #2 chip_note.txt") for r in L): bad.append("file chip by %s: no pop-up titled with the file: %r" % (how, L[:6]))
+        elif not (any("line one" in r for r in L) and any("line two" in r for r in L)): bad.append("file chip by %s: the file's content is not in the pop-up: %r" % (how, L[:8]))
+        s.send(b"\x1b")
+        wait_idle(s)
+        if any(r.strip().startswith("┌─") for r in shot(s).lines()): bad.append("file chip by %s: Esc did not close the pop-up" % how)
+        if how == "cmd":
+            sc, L = pane_of(s)
+            fi = find_row(L, fchip)
+    # a click on the paste chip opens the paste too
+    pi = find_row(pane_of(s)[1], row)
+    if pi >= 0:
+        s.send(b"\x1b[<0;14;%dM\x1b[<0;14;%dm" % (pi + 1, pi + 1))
+        settle(s, 0.6)
+        if not any(r.strip().startswith("┌─ pasted #1") for r in shot(s).lines()): bad.append("a click on the paste chip did not open it")
+        s.send(b"\x1b")
+        wait_idle(s)
     quit_session(s, bad)
     result(not bad, "; ".join(bad))
 

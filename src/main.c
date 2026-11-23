@@ -25,7 +25,7 @@
 typedef struct {
     const char *preset, *system;
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
-    int tools_mode, tools_max_calls; const char *tools_root; int interactive, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
+    int tools_mode, tools_max_calls; const char *tools_root; int interactive, i_given, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib;
     float temp, top_p, min_p, presence, draft_p_min;
@@ -99,7 +99,7 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "-f")) a.prompt_file = VAL();
         else if (!strcmp(s, "--tokens")) a.tokens_file = VAL();
         else if (!strcmp(s, "--chat")) a.chat = 1;
-        else if (!strcmp(s, "-i") || !strcmp(s, "--interactive")) a.interactive = 1;
+        else if (!strcmp(s, "-i") || !strcmp(s, "--interactive")) a.interactive = a.i_given = 1;
         else if (!strcmp(s, "--tui")) a.interactive = a.tui = 1;
         else if (!strcmp(s, "--tools")) { const char *v = VAL(); if (!strcmp(v, "off")) a.tools_mode = 1; else if (!strcmp(v, "ask")) a.tools_mode = 2; else if (!strcmp(v, "auto")) a.tools_mode = 3; else die("--tools takes off, ask or auto"); }
         else if (!strcmp(s, "--tools-root")) a.tools_root = VAL();
@@ -154,6 +154,7 @@ static args parse_args(int argc, char **argv) {
         else usage();
 #undef VAL
     }
+    if (a.i_given && a.tui) die("-i and --tui are two different interfaces: use one of them (-i the line interface, --tui the full-screen one)");
     if (!a.model || (!a.interactive && !a.prompt && !a.prompt_file && !a.tokens_file)) usage();
     if (a.interactive && (a.prompt || a.prompt_file || a.tokens_file || a.chat || a.dump_tokens || a.dump_logits || a.dump_layers || a.dump_experts || a.dump_attn || a.dump_kv || a.dump_mtp ||
                           a.prompt_cache_path || a.counts_path || a.preload_mib || a.warm_tokens || a.fill_context))

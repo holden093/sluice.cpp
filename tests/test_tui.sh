@@ -43,6 +43,14 @@ if [ "$fast" -eq 1 ]; then
         check "--tui with TERM $t: the same refusal before the model opens, exit 1 (got $rc)" $?
     done
 
+    for ord in "-i --tui" "--tui -i" "--interactive --tui"; do
+        # -i with --tui is refused at once, in either order, before the model file is opened (the model file does not exist)
+        "$S" -m "$NO_MODEL" $ord </dev/null >"$out/both.out" 2>"$out/both.err"
+        rc=$?
+        [ $rc -ne 0 ] && grep -qF -- "-i and --tui are two different interfaces" "$out/both.err" && ! grep -qi 'nonexistent' "$out/both.err" "$out/both.out"
+        check "'$ord' is refused before the model opens, non-zero exit (got $rc)" $?
+    done
+
     python3 -I "$here/pty_drive.py" tui_dumb "$S" "$NO_MODEL" "$out" | tee "$out/pty_tui_dumb.log"
     check "pty tui_dumb" "${PIPESTATUS[0]}"
 else

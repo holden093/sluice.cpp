@@ -211,6 +211,7 @@ static void install_handlers(void) {
 // Pastes and files inserted in the editor. An object lives until the session ends (a recalled history line may still hold it); `num` is the number
 // shown in the label and used by /paste (0 for a file), `conv` the conversation it belongs to: /reset starts the numbering again at 1.
 typedef struct { char *text; size_t len; char *label; int num, conv; } paste_t;
+static int number_files; // 1 (--tui): a /file chip is numbered like a paste, "[file #N name · size]", so /paste N and a click can open it; -i keeps the unnumbered label
 static paste_t **pastes;
 static size_t npastes, cpastes;
 static int p_next = 1, p_conv;
@@ -748,9 +749,10 @@ static int ed_load_file(const char *arg) {
             fmt_size(sz, sizeof sz, got);
             const size_t ln = strlen(base) + 64;
             char *label = xmalloc(ln);
-            snprintf(label, ln, "[file %s · %s]", base, sz);
+            if (number_files) snprintf(label, ln, "[file #%d %s · %s]", p_next, base, sz);
+            else snprintf(label, ln, "[file %s · %s]", base, sz);
             buf[got] = 0;
-            idx = add_paste(buf, got, label, 0);
+            idx = add_paste(buf, got, label, number_files);
             buf = NULL;
         }
     }
@@ -974,6 +976,15 @@ char *term_read_message(int tty, int *interrupted, int *is_command) {
 void term_paste_new_conversation(void) {
     p_next = 1;
     p_conv++;
+}
+
+void term_number_files(int on) { number_files = on; }
+
+// The label ("[pasted #N ...]", "[file #N ...]") of object #n of the current conversation, or NULL.
+const char *term_paste_label(long n) {
+    const paste_t *found = NULL;
+    if (n > 0) for (size_t i = 0; i < npastes; i++) if (pastes[i]->conv == p_conv && pastes[i]->num == n) found = pastes[i];
+    return found ? found->label : NULL;
 }
 
 // The paste or file object #n of the current conversation, or 0.
