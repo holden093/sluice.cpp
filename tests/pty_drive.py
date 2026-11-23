@@ -1063,6 +1063,32 @@ PGUP, PGDN = b"\x1b[5~", b"\x1b[6~"
 BAR_ROW, BOX_ROW, RULE_ROW = ROWS - 1, ROWS - 2, ROWS - 3  # with a one-row input box
 
 
+# UF fix 2: text from outside (file names, file contents, paths in messages) never reaches the terminal as control bytes
+def names_tree(outdir, tag):
+    import shutil
+    root = os.path.join(outdir, "names_root_" + tag)
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    rb = root.encode()
+    # names with an ESC sequence, CR, BEL, invalid UTF-8, a C1 character (valid UTF-8 U+0085): every one holds the word NEEDLE
+    for nm in (b"a\x1b[31mred.txt", b"b\rcr.txt", b"c\x07bel.txt", b"d\xffbad.txt", b"e\xc2\x85c1.txt"):
+        open(rb + b"/" + nm, "wb").write(b"NEEDLE here\n")
+    # a file whose text holds control bytes: ESC sequences, CR, BEL, a C1 character, a tab
+    open(os.path.join(root, "ctl.txt"), "wb").write(b"x\x1b[31mREDTEXT\x1b[0m\rCRTEXT\x07BELTEXT\xc2\x85C1TEXT\ttab\nline two\n")
+    fdir = os.path.join(root, "fdir")
+    os.makedirs(fdir)
+    longname = "é" * 40 + ".txt"  # 40 two-byte characters: over the old 63-byte title cut
+    widename = "漢" * 30 + ".txt"  # 30 double-width characters (60 cells)
+    open(os.path.join(fdir, longname), "w").write("long name file\n")
+    open(os.path.join(fdir, widename), "w").write("wide name file\n")
+    open(os.path.join(fdir, "evil\nINJECT.txt"), "w").write("newline name file\n")
+    return root, fdir, longname, widename
+
+
+RAW_BAD = (b"\x1b[31mred", b"\x1b[31mREDTEXT", b"b\rcr", b"\rCRTEXT", b"\x07", b"\xff", b"\xc2\x85")
+
+
+
 def tui_start(extra=None, env=None):
     s = Session(extra if extra is not None else EXTRA, env)
     if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
@@ -2473,6 +2499,122 @@ elif scenario in ("tui_tools:e2e", "tui_tools:ctrlc"):
         if screen_of(s).lines()[BOX_ROW] != ">": bad.append("the box after Ctrl-C: %r" % screen_of(s).lines()[BOX_ROW])
     s.send(b"\x15/quit\r")
     tui_end(s, bad)
+    result(not bad, "; ".join(bad))
+
+elif scenario in ("tui_names", "ed_names"):
+    tui = scenario == "tui_names"
+    root, fdir, longname, widename = names_tree(outdir, scenario)
+    flags = ["--tools", "auto", "--tools-root", root, "-n", "2", "--think", "off"]
+    bad = []
+    if tui: s = tui_start(flags)
+    else:
+        s = Session(flags)
+        if not ready(s): result(False, "no prompt")
+    def nap(sec):
+        end = time.time() + sec
+        while time.time() < end: s.pump(0.05)
+    def rows():
+        return [r for r in screen_of(s).lines()]
+    def esc():
+        s.send(b"\x1b")
+        settle(s, 0.5)
+    def raw_check(mark, what):
+        out = s.out[mark:]
+        for b in RAW_BAD:
+            if b in out: bad.append("%s: raw %r reached the terminal" % (what, b))
+        try: out.decode("utf-8")
+        except UnicodeDecodeError as e: bad.append("%s: the output is not valid UTF-8 (%s)" % (what, e))
+    # 1. tool results that show the names and the contents: list_dir, find_files, search, read_file
+    for line, what in ((b"/tool list_dir", "list_dir"), (b"/tool find_files pattern=*.txt", "find_files"), (b"/tool search text=NEEDLE", "search"), (b"/tool read_file path=ctl.txt", "read_file")):
+        mark = len(s.out)
+        s.send(line + ENTER)
+        nap(1.5)
+        if tui:  # the result is a chip in the conversation; /result N shows it in a panel
+            rn = 1 + ["list_dir", "find_files", "search", "read_file"].index(what)
+            s.send(b"\x1b")
+            nap(0.6)
+            s.send(b"/result %d" % rn + ENTER)
+            nap(1.0)
+        raw_check(mark, what)
+        if tui:
+            txt = "\n".join(rows())
+            if what == "read_file":
+                if " " in txt: pass
+                if "�[31mREDTEXT" not in txt: bad.append("read_file: the ESC of the file text is not shown as a placeholder: %r" % txt[-400:])
+            esc()
+        else:
+            txt = s.out[mark:].decode("utf-8", "ignore")
+            if what == "read_file" and "�[31mREDTEXT" not in txt: bad.append("read_file: the ESC of the file text is not shown as a placeholder: %r" % txt[-300:])
+        if what in ("list_dir", "find_files", "search") and "red.txt" not in txt: bad.append("%s: the name with the ESC sequence is not listed: %r" % (what, txt[-300:]))
+    # 2. file chips of names that are long, wide, or hold a newline; /paste N opens them in --tui
+    names = [("long", os.path.join(fdir, longname)), ("wide", os.path.join(fdir, widename))]
+    for tag, path in names:
+        mark = len(s.out)
+        s.send(b"/file " + path.encode() + ENTER)
+        nap(1.0)
+        txt = "\n".join(rows()) if tui else s.out[mark:].decode("utf-8", "ignore")
+        if "[file" not in txt: bad.append("%s: no file chip: %r" % (tag, txt[-300:]))
+        raw_check(mark, "/file " + tag)
+        if tui:
+            s.send(b"\x15")
+            settle(s, 0.3)
+    if tui:
+        for n, tag in ((1, "long"), (2, "wide")):
+            mark = len(s.out)
+            s.send(b"/paste %d" % n + ENTER)
+            nap(1.0)
+            raw_check(mark, "/paste %d (%s)" % (n, tag))
+            L = rows()
+            top = [i for i, r in enumerate(L) if "┌─" in r]
+            bot = [i for i, r in enumerate(L) if "└─" in r]
+            if not top or not bot: bad.append("%s: no panel: %r" % (tag, L[:5]))
+            else:
+                if not L[top[0]].rstrip().endswith("┐"): bad.append("%s: the top border is broken: %r" % (tag, L[top[0]]))
+                if not L[bot[0]].rstrip().endswith("┘"): bad.append("%s: the bottom border is broken: %r" % (tag, L[bot[0]]))
+                if tag == "long" and len(L[top[0]].rstrip()) != len(L[bot[0]].rstrip()): bad.append("long: top and bottom border differ in width: %r %r" % (L[top[0]], L[bot[0]]))
+                if "long name file" not in "\n".join(L) and tag == "long": bad.append("long: the file's content is not in the panel")
+                if "�" in L[top[0]]: bad.append("%s: the title holds a placeholder: %r" % (tag, L[top[0]]))
+            esc()
+        # a narrow window: the title of the long name is cut to the box, the borders still close
+        fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, 40, 0, 0))
+        os.kill(s.pid, signal.SIGWINCH)
+        settle(s, 0.8)
+        mark = len(s.out)
+        s.send(b"/paste 1" + ENTER)
+        nap(1.0)
+        raw_check(mark, "/paste 1 at 40 columns")
+        sc40 = Screen(ROWS, 40)
+        sc40.feed(s.out[s.out.rfind(b"\x1b[2J"):] if b"\x1b[2J" in s.out[mark - 4000:] else s.out)
+        L40 = sc40.lines()
+        top = [r for r in L40 if "┌─" in r]
+        bot = [r for r in L40 if "└─" in r]
+        if not top or not bot: bad.append("40 columns: no panel: %r" % L40[:4])
+        elif not top[0].rstrip().endswith("┐") or len(top[0].rstrip()) != len(bot[0].rstrip()): bad.append("40 columns: the borders do not close: %r %r" % (top[0], bot[0]))
+        esc()
+        fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+        os.kill(s.pid, signal.SIGWINCH)
+        settle(s, 0.8)
+        # a file name with a newline (typed with Alt-Enter in the path): the title is one row and nothing lands outside the panel
+        mark = len(s.out)
+        s.send(b"/file " + os.path.join(fdir, "evil").encode() + ALT_ENTER + b"INJECT.txt" + ENTER)
+        nap(1.0)
+        raw_check(mark, "/file evil")
+        if not any("evil�INJECT.txt" in r for r in rows()): bad.append("the chip of the name with a newline is not one row with a placeholder: %r" % rows()[-5:])
+        s.send(b"\x15")
+        settle(s, 0.3)
+        s.send(b"/paste 3" + ENTER)
+        nap(1.0)
+        L = rows()
+        for r in L:
+            if "INJECT" in r and "┌─" not in r and "file" not in r: bad.append("a row outside the panel title shows the injected text: %r" % r)
+        top = [r for r in L if "┌─" in r]
+        if top and not top[0].rstrip().endswith("┐"): bad.append("evil: the top border is broken: %r" % top[0])
+        esc()
+        s.send(b"\x15/quit\r")
+        tui_end(s, bad)
+    else:
+        s.send(b"\x15/quit\r")
+        s.finish()
     result(not bad, "; ".join(bad))
 
 else:

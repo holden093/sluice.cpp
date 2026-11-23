@@ -234,7 +234,7 @@ grep -q 'no paste #1 in this conversation' "$out/pp.err" && grep -q '/file works
 check "piped /paste and /file: plain messages, no escape sequences" $?
 
 # 12c. U1a: the terminal module and the chat module. A ZWJ cluster is one 2-cell cluster in the editor; two restores registered with term.c both run on SIGTERM.
-for sc in ed_width ed_width_cjk ed_width_vs_nl ed_restore_two ed_keyc0:esc ed_keyc0:ss3 ed_keyc0:csi ed_tools:auto ed_tools:ask; do
+for sc in ed_width ed_width_cjk ed_width_vs_nl ed_restore_two ed_keyc0:esc ed_keyc0:ss3 ed_keyc0:csi ed_tools:auto ed_tools:ask ed_names; do
     python3 -I "$here/pty_drive.py" "$sc" "$S" "$model" "$out" | tee "$out/pty_$sc.log"
     check "pty $sc" "${PIPESTATUS[0]}"
 done

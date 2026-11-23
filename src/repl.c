@@ -143,8 +143,10 @@ static void ui_message(void *u, chat_msg_kind kind, const char *text) {
         t[o] = 0;
         tr("message %s %s", kind == CHAT_OUT ? "out" : "err", t);
     }
-    if (kind == CHAT_OUT) { fputs(text, stdout); fflush(stdout); }
-    else fputs(text, stderr);
+    char *safe = term_clean(text, strlen(text), 1, 0); // a message can quote a path or a file name
+    if (kind == CHAT_OUT) { fputs(safe, stdout); fflush(stdout); }
+    else fputs(safe, stderr);
+    free(safe);
 }
 
 static void ui_status(void *u) { (void)u; bar_tick(); }
@@ -169,7 +171,9 @@ static void ui_new_conversation(void *u) {
 static void ui_tool_call(void *u, int n, const char *summary) {
     (void)u;
     tr("tool_call %d %s", n, summary);
-    printf("[tool %d] %s\n", n, summary);
+    char *cs = term_clean(summary, strlen(summary), 0, 0);
+    printf("[tool %d] %s\n", n, cs);
+    free(cs);
     fflush(stdout);
 }
 
@@ -178,8 +182,10 @@ static int ui_tool_approve(void *u, const tool_call *c, const char *why, const c
     (void)c;
     (void)cls;
     tr("tool_approve %s", why);
-    if (!isatty(0) || !isatty(1)) { printf("[tool] not allowed without a terminal to ask on (%s)\n", why); fflush(stdout); return 0; }
-    printf("[tool] allow this call? %s [y]es / [n]o / [a]lways for this kind: ", why);
+    char *cw = term_clean(why, strlen(why), 0, 0);
+    if (!isatty(0) || !isatty(1)) { printf("[tool] not allowed without a terminal to ask on (%s)\n", cw); fflush(stdout); free(cw); return 0; }
+    printf("[tool] allow this call? %s [y]es / [n]o / [a]lways for this kind: ", cw);
+    free(cw);
     fflush(stdout);
     int answer = 0;
     while (!answer) {
@@ -208,7 +214,12 @@ static void ui_tool_result(void *u, int n, const char *summary, const char *resu
     size_t lines = 0;
     for (const char *p = result; *p; p++) lines += *p == '\n';
     printf("[tool %d] %s: %zu lines, %zu bytes\n", n, word[status], lines, strlen(result));
-    if (user) { fputs(result, stdout); if (*result && result[strlen(result) - 1] != '\n') fputc('\n', stdout); }
+    if (user) {
+        char *safe = term_clean(result, strlen(result), 1, 0); // file text and names are shown, never obeyed
+        fputs(safe, stdout);
+        if (*safe && safe[strlen(safe) - 1] != '\n') fputc('\n', stdout);
+        free(safe);
+    }
     fflush(stdout);
 }
 

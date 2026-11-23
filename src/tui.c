@@ -371,8 +371,10 @@ static void seg_text(seg *s, const char *p, size_t n) { // control characters ne
 }
 
 static void note(const char *text) {
+    char *safe = term_clean(text, strlen(text), 1, 0);
     const int i = seg_new(S_NOTE);
-    seg_text(&segs[i], text, strlen(text));
+    seg_text(&segs[i], safe, strlen(safe));
+    free(safe);
 }
 
 static int total_rows(void) {
@@ -430,7 +432,7 @@ static void scroll_key(term_key_kind k) {
 typedef enum { P_NONE, P_TEXT, P_PICK, P_CONFIRM } pkind;
 static struct {
     pkind kind;
-    char title[64];
+    char title[256];  // safe text (term_clean), at most the panel width in cells
     seg s;            // the text, laid out at the box width
     long scroll;
     int sel, n_opt;
@@ -450,9 +452,13 @@ static void panel_close(void) {
 static void panel_open(pkind kind, const char *title, const char *text) {
     panel_close();
     P.kind = kind;
-    snprintf(P.title, sizeof P.title, "%s", title);
+    char *ct = term_clean(title, strlen(title), 0, 60);
+    snprintf(P.title, sizeof P.title, "%s", ct);
+    free(ct);
     P.s = (seg){.kind = S_PANEL, .hilite = -1, .laid_gen = -1};
-    seg_text(&P.s, text, strlen(text));
+    char *body = term_clean(text, strlen(text), 1, 0); // a file, a tool result or a message may hold anything
+    seg_text(&P.s, body, strlen(body));
+    free(body);
     dirty = 1;
 }
 static int panel_width(void) { return W - 2 < 78 ? W - 2 : 78; }
@@ -480,9 +486,11 @@ static void draw_panel(buf *f, int h) {
     if (P.scroll < 0) P.scroll = 0;
     const char *hint = P.kind == P_PICK ? "Up/Down, Enter applies, Esc closes" : P.kind == P_CONFIRM ? "y yes, n or Esc no" : "Esc closes";
     int row = 1;
-    b_f(f, "\033[%d;1H\033[2K\033[%d;%dH\033[0m\033[7m┌─ %s ", row, row, col, P.title);
+    char *title = term_clean(P.title, strlen(P.title), 0, pw - 6 > 8 ? pw - 6 : 8); // never wider than the box, cut on a character boundary
+    b_f(f, "\033[%d;1H\033[2K\033[%d;%dH\033[0m\033[7m┌─ %s ", row, row, col, title);
     row++;
-    int used = 4 + (int)strlen(P.title); // title bytes are ASCII
+    int used = 4 + term_text_cells(title);
+    free(title);
     for (; used < pw - 1; used++) b_str(f, "─");
     b_str(f, "┐\033[0m");
     for (int i = 0; i < vis; i++) {
@@ -841,8 +849,10 @@ static void tool_line(const char *text) {
 }
 static void ui_tool_call(void *u, int n, const char *summary) {
     (void)u;
-    char t[400];
-    snprintf(t, sizeof t, "▸ tool %d · %s\n", n, summary);
+    char t[800];
+    char *cs = term_clean(summary, strlen(summary), 0, 0);
+    snprintf(t, sizeof t, "▸ tool %d · %s\n", n, cs);
+    free(cs);
     tool_line(t);
     draw_frame();
 }
@@ -870,7 +880,9 @@ static int ui_tool_approve(void *u, const tool_call *c, const char *why, const c
     (void)u;
     (void)c;
     (void)cls;
-    snprintf(approve_text, sizeof approve_text, "  allow this call? %.300s - y yes, n no, a always for this kind", why);
+    char *cw = term_clean(why, strlen(why), 0, 0);
+    snprintf(approve_text, sizeof approve_text, "  allow this call? %.300s - y yes, n no, a always for this kind", cw);
+    free(cw);
     approving = 1;
     draw_frame();
     int answer = -1;
@@ -900,7 +912,7 @@ static void ui_message(void *u, chat_msg_kind kind, const char *text) {
     (void)u;
     (void)kind;
     if (capturing) b_str(&cap, text);
-    else note(text);
+    else note(text); // note() makes the text safe
 }
 
 // Keys polled while a reply streams: the pane keys (scrolling, the mouse, Ctrl-T) work, Ctrl-C stops the reply, every other typed key is held (`held`) and

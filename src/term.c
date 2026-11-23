@@ -392,6 +392,72 @@ static int cpw(uint32_t c) {
     return 1;
 }
 
+// Text that comes from outside (a file name or path, a tool call, a tool result, an error that quotes a path) made safe for the terminal: C0 controls (ESC, CR, BEL, ...),
+// DEL, C1 controls, NUL, invalid or incomplete UTF-8 and the bidi / line-separator controls each become U+FFFD; multiline keeps LF and TAB. max_cells > 0: the result is at most
+// that many terminal cells wide (the cell rules of the editor) and a longer text is cut at a character boundary, with an ellipsis. Returns a malloc'd string.
+static int cp_width(uint32_t c, term_wstate *st);
+char *term_clean(const char *s, size_t n, int multiline, int max_cells) {
+    sbuf o = {0};
+    size_t cap = n + 1;
+    size_t *off = xmalloc(cap * sizeof *off); // the byte offset in o of each character, and the cells before it
+    int *cells = xmalloc((cap + 1) * sizeof *cells);
+    int *zero = xmalloc(cap * sizeof *zero); // the character adds no cells (a joiner's partner, a combining mark)
+    size_t nc = 0;
+    int tot = 0;
+    term_wstate ws = {0, 0};
+    for (size_t i = 0; i < n;) {
+        uint32_t cp;
+        const int l = u8dec((const unsigned char *)s + i, n - i, &cp);
+        size_t step = l > 0 ? (size_t)l : 1;
+        const int bad = l <= 0 || cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029 || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) || cp == 0x200e ||
+                        cp == 0x200f || cp == 0x061c;
+        if (!bad || (multiline && (cp == '\n' || cp == '\t'))) { /* kept */ } else cp = 0xfffd;
+        const int w = (cp == '\n' || cp == '\t') ? 1 : cp_width(cp, &ws);
+        off[nc] = o.n;
+        cells[nc] = tot;
+        zero[nc] = w == 0;
+        nc++;
+        char u[4];
+        const size_t ul = u8enc(cp, u);
+        sb_add(&o, u, ul);
+        tot += w;
+        i += step;
+    }
+    cells[nc] = tot;
+    char *res;
+    if (max_cells > 0 && tot > max_cells) { // the longest prefix of at most max_cells-1 cells that ends before a character that has width (never between a joiner and its partner)
+        size_t keep = 0;
+        for (size_t k = 0; k <= nc; k++) if (cells[k] <= max_cells - 1 && (k == nc || !zero[k])) keep = k;
+        const size_t bytes = keep < nc ? off[keep] : o.n;
+        res = xmalloc(bytes + 4);
+        memcpy(res, o.p, bytes);
+        memcpy(res + bytes, "\xe2\x80\xa6", 4); // the ellipsis and the end of the string
+    } else {
+        res = xmalloc(o.n + 1);
+        if (o.n) memcpy(res, o.p, o.n);
+        res[o.n] = 0;
+    }
+    free(o.p);
+    free(off);
+    free(cells);
+    free(zero);
+    return res;
+}
+
+// The width in terminal cells of text that term_clean has made safe.
+int term_text_cells(const char *s) {
+    term_wstate ws = {0, 0};
+    int c = 0;
+    for (size_t i = 0, n = strlen(s); i < n;) {
+        uint32_t cp;
+        const int l = u8dec((const unsigned char *)s + i, n - i, &cp);
+        if (l <= 0) { i++; c++; continue; }
+        c += cp_width(cp, &ws);
+        i += (size_t)l;
+    }
+    return c;
+}
+
 int term_u8dec(const unsigned char *p, size_t n, uint32_t *cp) { return u8dec(p, n, cp); }
 int term_cpw(uint32_t cp) { return cpw(cp); }
 
@@ -410,7 +476,7 @@ static int add_paste(char *text, size_t len, char *label, int numbered) {
 // A zero-width joiner between two emoji joins them into one cluster: the second adds no cells. Any other code point after a joiner keeps its own width.
 typedef term_wstate wstate; // last_emoji: the last visible code point was an emoji; joined: it was followed by a joiner
 static int is_emoji(uint32_t c) { return c >= 0x1f300 && c <= 0x1faff; }
-static int cp_width(uint32_t c, wstate *st) {
+static int cp_width(uint32_t c, term_wstate *st) {
     int w = cpw(c);
     if (c == 0x200d) { st->joined = st->last_emoji; return w; }
     if (c >= 0xfe00 && c <= 0xfe0f) return w; // a variation selector leaves the cluster state as it was
@@ -708,9 +774,11 @@ static void ed_note(const char *fmt, ...) {
     va_start(ap, fmt);
     if (vasprintf(&t, fmt, ap) < 0) die("out of memory");
     va_end(ap);
-    if (ui_hooks.note) ui_hooks.note(t);
-    else fputs(t, stderr);
+    char *safe = term_clean(t, strlen(t), 1, 0); // the message quotes a path the user typed or a file name
     free(t);
+    if (ui_hooks.note) ui_hooks.note(safe);
+    else fputs(safe, stderr);
+    free(safe);
 }
 
 // /file PATH: returns the object index, or -1 after a message on stderr.
@@ -747,10 +815,12 @@ static int ed_load_file(const char *arg) {
             const char *base = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
             char sz[32];
             fmt_size(sz, sizeof sz, got);
-            const size_t ln = strlen(base) + 64;
+            char *cbase = term_clean(base, strlen(base), 0, 0); // a file name may hold anything: it is shown, never obeyed
+            const size_t ln = strlen(cbase) + 64;
             char *label = xmalloc(ln);
-            if (number_files) snprintf(label, ln, "[file #%d %s · %s]", p_next, base, sz);
-            else snprintf(label, ln, "[file %s · %s]", base, sz);
+            if (number_files) snprintf(label, ln, "[file #%d %s · %s]", p_next, cbase, sz);
+            else snprintf(label, ln, "[file %s · %s]", cbase, sz);
+            free(cbase);
             buf[got] = 0;
             idx = add_paste(buf, got, label, number_files);
             buf = NULL;

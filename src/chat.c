@@ -94,7 +94,9 @@ int chat_bar_fields(const chat *ch, char f[][96], int *warn) {
     const repl_cfg *c = ch->c;
     chat_status cs;
     chat_status_get(ch, &cs);
-    snprintf(f[n++], 96, "%s, think %s", c->preset ? c->preset : "no preset", c->st->v[PK_THINK].num != 0 ? "on" : "off");
+    char *pn = term_clean(c->preset ? c->preset : "no preset", strlen(c->preset ? c->preset : "no preset"), 0, 40); // the preset name comes from -P or a profile file
+    snprintf(f[n++], 96, "%s, think %s", pn, c->st->v[PK_THINK].num != 0 ? "on" : "off");
+    free(pn);
     char a[24], b[24];
     fmt_int(a, sizeof a, cs.n_past);
     fmt_int(b, sizeof b, cs.n_ctx);
