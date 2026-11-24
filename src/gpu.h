@@ -6,6 +6,8 @@
 // are still loaded by the CPU from NVMe: after each layer's routing the GPU waits while the
 // CPU pins that layer's experts and writes their addresses.
 
+#include <stddef.h>
+
 struct model;
 typedef struct gpu gpu;
 
@@ -17,6 +19,9 @@ void gpu_destroy(gpu *g);
 // computes their logits, and sets model.gpu_logits to their count.
 void gpu_decode_rows(struct model *m, const int *tokens, int n, int n_output);
 #define GPU_LOGIT_ROWS 8
+
+// Imported regions so far and still live (SLUICE_TEST_MEM_TRACE, tests/soak.py); 0 and 0 without a GPU backend.
+void gpu_import_counts(size_t *total, size_t *live);
 
 // Logits of output row `row` of the last GPU decode, for row < model.gpu_logits.
 const float *gpu_row_logits(const gpu *g, int row);

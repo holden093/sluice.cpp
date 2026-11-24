@@ -16,6 +16,8 @@ void gpu_decode_rows(struct model *m, const int *tokens, int n, int n_output) {
     die("gpu_decode_rows without a GPU backend");
 }
 
+void gpu_import_counts(size_t *total, size_t *live) { *total = 0; *live = 0; }
+
 const float *gpu_row_logits(const gpu *g, int row) {
     (void)g; (void)row;
     die("gpu_row_logits without a GPU backend");

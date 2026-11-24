@@ -69,6 +69,20 @@ set(CMAKE_C_EXTENSIONS ON)
 add_compile_options(-march=native -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 
+# Leak and memory-error checks (docs/dev/testing.md): -DSLUICE_SANITIZE=address (or undefined, address,undefined) with
+# -DSLUICE_SYCL=OFF instruments the C sources. Nothing is mlocked in such a build (ASan makes munlock a no-op, which would make
+# MADV_DONTNEED fail on a locked range). Never for a measurement build.
+set(SLUICE_SANITIZE "" CACHE STRING "-fsanitize= value for a CPU-only checking build (address, undefined, ...); empty for none")
+if(SLUICE_SANITIZE)
+    if(SLUICE_SYCL)
+        message(FATAL_ERROR "SLUICE_SANITIZE needs a CPU-only build: configure with -DSLUICE_SYCL=OFF (icpx's sanitizer instruments the device code and reports on imported memory)")
+    endif()
+    add_compile_options(-fsanitize=${SLUICE_SANITIZE} -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=${SLUICE_SANITIZE})
+    add_compile_definitions(SLUICE_NO_MLOCK=1)
+    message(STATUS "sluice: sanitizer build (-fsanitize=${SLUICE_SANITIZE}), memory is not locked")
+endif()
+
 if(SLUICE_SYCL)
     set(CMAKE_CXX_STANDARD 17)
     if(SLUICE_SYCL_TARGET)
@@ -251,6 +265,11 @@ if(SLUICE_TEST_MODEL)
     # Tool calling with the model (piped -i): the prompt with tools off, approval without a terminal, the call limit, one end-to-end task.
     add_test(NAME tools_model
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tools_model.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+    # A -DSLUICE_SANITIZE build: -i sessions (cycles, Ctrl-C hooks, drafting, tools) under LeakSanitizer.
+    if(SLUICE_SANITIZE)
+        add_test(NAME leaks COMMAND ${CMAKE_SOURCE_DIR}/tests/test_leaks.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+        set_tests_properties(leaks PROPERTIES RESOURCE_LOCK model)
+    endif()
     # The full-screen interface (--tui) under a pseudo-terminal (needs python3).
     add_test(NAME tui
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tui.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})

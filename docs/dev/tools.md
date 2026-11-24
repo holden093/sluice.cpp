@@ -8,7 +8,7 @@ Measurement tools: bench.py, sim_cache.py, memhog.py, bench_sustained.py and the
 
 ## sim_cache.py, memhog.py, bench_sustained.py
 
-`tools/sim_cache.py`: replays expert traces through eviction policies. `tools/memhog.py` and `tools/bench_sustained.py`: stress and sustained runs.
+`tools/sim_cache.py`: replays expert traces through eviction policies. `tools/memhog.py` and `tools/bench_sustained.py`: stress and sustained runs. `tools/soak.py`: a long piped `-i` session (hundreds of turns, `/reset`, `/preset`, `/think`, optional memhog and governor) that samples VmRSS, VmLck and the SYCL import counters per turn into a CSV and fails on a leak or a tok/s drift (rules and command: [../runbook.md](../runbook.md) section 13; the counters need `SLUICE_TEST_MEM_TRACE`, which it sets).
 
 ## Power sweep scripts (Y5s)
 

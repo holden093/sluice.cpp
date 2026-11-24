@@ -398,6 +398,11 @@ void gpu_prefetch_pump(model *m, int il, int n, int n_output) {
 
 extern "C" {
 
+void gpu_import_counts(size_t *total, size_t *live) {
+    *total = sy_total_imports();
+    *live = sy_live_imports();
+}
+
 uint64_t gpu_sycl_order_key(const model *m, int il, int e, uint32_t *heat) {
     if (!m->gpu) { *heat = 0; return 0; }
     const size_t i = (size_t)il * (size_t)m->n_expert + (size_t)e;

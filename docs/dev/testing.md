@@ -44,3 +44,13 @@ The model tests are `io_probe`, `reference` (CPU), `reference_gpu`, `rollback` (
 ## Mutation tooling and capped scopes
 
 The mutation scripts (each named in its area's document: `tools/sycl/y3a_mutate.py`, `y3b_mutate.py`, `y5b_mutate.py`, `y5d_mutate.py`) run deliberate wrong-kernel builds and check the tests catch them. Run tests and mutations that start from inside another application in their own capped scope, one model test at a time — the rule with the exact `systemd-run` scope command stays in [../../AGENTS.md](../../AGENTS.md); the procedure is [../runbook.md](../runbook.md) section 8. A mutated build that removes a memory limit can otherwise lock tens of GiB (round 8: `--draft-max 1000` without its cap locked 30 GB and the kernel killed the application's scope).
+
+## Soak test, leak check and test switch (E2)
+
+`SLUICE_TEST_MEM_TRACE=1` (chat.c, with `--stats`): one stderr line `mem N: imports total T live L` after each `turn N:` line, from `gpu_import_counts` (gpu.h; `sy_total_imports` and `sy_live_imports` in the SYCL build, 0 and 0 in the stub). Unset it does nothing; case 11e of tests/test_interactive.sh checks both, with stdout and context ids equal.
+
+`tools/soak.py` (operator tool, rules in [../runbook.md](../runbook.md) section 13) drives the soak. Total imports must not move after turn 2 because a fixed cache makes all its 64 MiB pieces at load (`ec_preallocate`); with the governor they grow only when it grows the cache again, and live imports fall at each shrink.
+
+`-DSLUICE_SANITIZE=address` (CMakeLists.txt, needs `-DSLUICE_SYCL=OFF`; the icpx sanitizer instruments the device code and reports on imported memory) adds `-fsanitize` to the C sources, the test `leaks` (tests/test_leaks.sh) and `SLUICE_NO_MLOCK`: `map_locked` does not `mlock2` and `release_slot_memory` does not `munlock`/`mlock2`, because the sanitizer runtime turns `munlock` into a no-op and `MADV_DONTNEED` then fails on a locked range (results.md, Y4). The normal build is unchanged. The test needs `llvm-symbolizer` (found next to icx) for readable stacks. It runs `-i` sessions with `/reset`, `/preset`, `/think`, `/system`, both Ctrl-C hooks (keep, drop, the state save of a long turn), drafting on and off and the tools; the one-shot runs are not checked: they keep the tokenizer, settings and profile until exit (one allocation each, no per-turn growth). The first run found one real leak, fixed in `model_free`: `mtp_pending` and `mtp_rows` (8 KiB and 16 MiB, once at exit, only with drafting).
+
+`test_interactive.sh` runs each session under `timeout 900`.

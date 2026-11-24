@@ -20,7 +20,7 @@ ESC=$(printf '\033')
 run() {
     local name=$1 input=$2
     shift 2
-    printf '%b' "$input" | SLUICE_TEST_DUMP_HISTORY="$out/$name.ids" "$S" "${base[@]}" -i --stats "$@" >"$out/$name.out" 2>"$out/$name.err"
+    printf '%b' "$input" | SLUICE_TEST_DUMP_HISTORY="$out/$name.ids" timeout 900 "$S" "${base[@]}" -i --stats "$@" >"$out/$name.out" 2>"$out/$name.err"
 }
 # field NAME TURN: "prompt context_before context_after generated" of a turn's stats line
 field() { sed -n "s/^turn $2: prompt \([0-9]*\) tokens (context \([0-9]*\) -> \([0-9]*\)).*generated \([0-9]*\) tokens.*/\1 \2 \3 \4/p" "$out/$1.err"; }
@@ -160,7 +160,7 @@ LONG='Please remember this long sentence: alpha beta gamma delta epsilon zeta et
 drop_case() { # NAME HOOK INPUT_WITH_TURN INPUT_WITHOUT [flags]: the session with the hook equals the one without the interrupted turn
     local name=$1 hook=$2 with=$3 without=$4
     shift 4
-    printf '%b' "$with" | SLUICE_TEST_INTERRUPT_PREFILL=$hook SLUICE_TEST_DUMP_HISTORY="$out/$name.ids" "$S" "${base[@]}" -i --stats --think off -n 12 "$@" >"$out/$name.out" 2>"$out/$name.err"
+    printf '%b' "$with" | SLUICE_TEST_INTERRUPT_PREFILL=$hook SLUICE_TEST_DUMP_HISTORY="$out/$name.ids" timeout 900 "$S" "${base[@]}" -i --stats --think off -n 12 "$@" >"$out/$name.out" 2>"$out/$name.err" # F1: 20 runs alone and 10 under load never failed (docs/results.md); a hang now fails after 15 min instead of blocking ctest
     run "$name-ref" "$without" --think off -n 12 "$@"
     grep -q 'turn dropped' "$out/$name.err" && cmp "$out/$name.out" "$out/$name-ref.out" && cmp "$out/$name.ids" "$out/$name-ref.ids" && [ -s "$out/$name-ref.ids" ]
 }
@@ -207,6 +207,12 @@ done
 printf 'Name a color.\n' | "$S" -m "$model" --temp 0 --cache-mib 4096 -c 40 -i --think off --ignore-eos -n 19 >"$out/w90.out" 2>"$out/w90.err"
 grep -Eq '^ctx 9[0-9]% - /reset' "$out/w90.err"
 check "a context at 90% or more prints the warning" $?
+
+# 11e. SLUICE_TEST_MEM_TRACE=1 (tools/soak.py): one "mem N: imports total T live L" stderr line per turn with --stats; stdout and context ids unchanged; nothing without it
+run mt0 'Name a color.\nName another one.\n' --think off -n 6
+printf 'Name a color.\nName another one.\n' | SLUICE_TEST_MEM_TRACE=1 SLUICE_TEST_DUMP_HISTORY="$out/mt1.ids" "$S" "${base[@]}" -i --stats --think off -n 6 >"$out/mt1.out" 2>"$out/mt1.err"
+cmp "$out/mt0.out" "$out/mt1.out" && cmp "$out/mt0.ids" "$out/mt1.ids" && ! grep -q '^mem ' "$out/mt0.err" && [ "$(grep -Ec '^mem [12]: imports total [0-9]+ live [0-9]+$' "$out/mt1.err")" -eq 2 ]
+check "SLUICE_TEST_MEM_TRACE prints the import counters after each turn and changes nothing else" $?
 
 # 12. Status bar and signals under a pseudo-terminal (the two signal cases repeat: a race shows up as a miss)
 for sc in bar sigint_reply sigint_coder sigint_prompt sigint_prompt sigint_prompt sigint_prompt sigint_prompt sigterm sighup status_off dumb winch winch winch winch winch warn90 die prefill_int; do

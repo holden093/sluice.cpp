@@ -384,6 +384,8 @@ void model_free(model *m) {
     free(m->attn_scores);
     free(m->rope_table);
     free(m->kv_tokens);
+    free(m->mtp_pending);
+    free(m->mtp_rows);
     free_snapshots(m);
     for (int il = 0; il < m->n_load; il++) {
         layer *l = &m->layers[il];

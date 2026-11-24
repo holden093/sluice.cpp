@@ -470,9 +470,13 @@ static int take_slot(expert_cache *c, int batch) {
 // A locked page cannot be dropped, so unlock around it, leaving the range locked on fault.
 static void release_slot_memory(expert_cache *c, int s) {
     uint8_t *p = slot_ptr(c, s);
+#ifndef SLUICE_NO_MLOCK // -DSLUICE_SANITIZE: nothing is locked (util.c map_locked)
     if (munlock(p, c->slot_bytes)) die_errno("munlock expert slot");
+#endif
     if (madvise(p, c->slot_bytes, MADV_DONTNEED)) die_errno("madvise expert slot");
+#ifndef SLUICE_NO_MLOCK
     if (mlock2(p, c->slot_bytes, MLOCK_ONFAULT)) die_errno("mlock2 expert slot");
+#endif
     c->slots[s].paged = 0;
 }
 

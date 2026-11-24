@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 // The turn logic of the interactive modes (-i, later the full-screen interface), with no terminal output: see chat.h.
 #include "chat.h"
+#include "gpu.h"
 #include "term.h"
 #include "util.h"
 
@@ -478,6 +479,11 @@ static int run_prompt(chat *ch, char *w) {
         msg(ch, CHAT_ERR, "turn %d: prompt %d tokens (context %d -> %d) in %.2f s, generated %d tokens in %.2f s (%.2f tok/s), stop %s, context now %d/%d\n", ch->sess_turns, n_done,
             n_before, ctx_after_prompt, t1 - t0, n_gen, t2 - t1, t2 > t1 ? n_gen / (t2 - t1) : 0.0, stop_name[why],
             model_n_past(c->m), c->n_ctx);
+    if (c->stats && getenv("SLUICE_TEST_MEM_TRACE")) { // test only (tools/soak.py): the SYCL imports after each turn
+        size_t imp_total, imp_live;
+        gpu_import_counts(&imp_total, &imp_live);
+        msg(ch, CHAT_ERR, "mem %d: imports total %zu live %zu\n", ch->sess_turns, imp_total, imp_live);
+    }
     if (ch->ui.turn_end) ch->ui.turn_end(ch->ui.u, 0);
     if (ch->tp) tool_parser_finish(ch->tp);
     ch->last_why = (int)why;

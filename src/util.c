@@ -58,10 +58,12 @@ void *map_locked(size_t n) {
     void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) die_errno("mmap %zu bytes", n);
     madvise(p, n, MADV_HUGEPAGE);
+#ifndef SLUICE_NO_MLOCK // -DSLUICE_SANITIZE only: ASan makes munlock a no-op, so a locked range could not be dropped (docs/dev/testing.md)
     if (mlock2(p, n, MLOCK_ONFAULT)) {
         // Inference still works unlocked. It can only get slower under memory pressure.
         fprintf(stderr, "warning: mlock2 failed (%s), memory can be swapped\n", strerror(errno));
     }
+#endif
     return p;
 }
 
