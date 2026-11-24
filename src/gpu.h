@@ -20,7 +20,7 @@ void gpu_destroy(gpu *g);
 void gpu_decode_rows(struct model *m, const int *tokens, int n, int n_output);
 #define GPU_LOGIT_ROWS 8
 
-// Imported regions so far and still live (SLUICE_TEST_MEM_TRACE, tests/soak.py); 0 and 0 without a GPU backend.
+// Imported regions so far and still live (SLUICE_TEST_MEM_TRACE, tools/soak.py); 0 and 0 without a GPU backend.
 void gpu_import_counts(size_t *total, size_t *live);
 
 // Logits of output row `row` of the last GPU decode, for row < model.gpu_logits.

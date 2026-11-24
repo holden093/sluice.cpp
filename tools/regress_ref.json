@@ -1,0 +1,96 @@
+{
+ "conditions": {
+  "date": "2026-11-24 11:55:59 +0100",
+  "commit": "c7bce3c",
+  "dirty": true,
+  "binary_sha256": "6be0cc285fbe9ac3959f1f247b6f45a695c6fc5cff2775343e347f6746ef2be0",
+  "model": "models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+  "real8k_sha256": "32524210452794ab2a891a38738553900464f4d87b160e9caf7716a884637dd3",
+  "settings": "-c 131072 -b 2048 --cache-mib 8192 --draft-max 0 --temp 0 --ignore-eos -n 128, warm 1442 / 8320 tokens, GPU path",
+  "reps": 3,
+  "power_before": {
+   "pl1_msr_w": 35,
+   "pl2_msr_w": 37,
+   "pl1_mmio_w": 30,
+   "pl2_mmio_w": 37,
+   "ac_online": 1,
+   "battery": "80% Not charging"
+  },
+  "power_after": {
+   "pl1_msr_w": 35,
+   "pl2_msr_w": 37,
+   "pl1_mmio_w": 30,
+   "pl2_mmio_w": 37,
+   "ac_online": 1,
+   "battery": "80% Not charging"
+  },
+  "load_start": 2.66,
+  "load_per_run": [
+   2.66,
+   10.12,
+   13.27,
+   6.18,
+   9.27,
+   11.67
+  ],
+  "temp_c_per_run": [
+   49,
+   85,
+   91,
+   69,
+   80,
+   78
+  ],
+  "ac_online": [
+   1
+  ],
+  "wall_s": 257,
+  "loaded": true
+ },
+ "metrics": {
+  "prefill_1314": {
+   "median": 760.64,
+   "min": 569.59,
+   "max": 780.82,
+   "n": 3,
+   "values": [
+    760.64,
+    780.82,
+    569.59
+   ]
+  },
+  "gen_1314": {
+   "median": 22.78,
+   "min": 22.68,
+   "max": 23.16,
+   "n": 3,
+   "values": [
+    22.68,
+    23.16,
+    22.78
+   ]
+  },
+  "prefill_real8k": {
+   "median": 722.72,
+   "min": 695.96,
+   "max": 726.11,
+   "n": 3,
+   "values": [
+    726.11,
+    695.96,
+    722.72
+   ]
+  },
+  "gen_8k": {
+   "median": 21.97,
+   "min": 21.51,
+   "max": 22.24,
+   "n": 3,
+   "values": [
+    22.24,
+    21.97,
+    21.51
+   ]
+  }
+ }
+}

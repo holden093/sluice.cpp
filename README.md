@@ -7,6 +7,7 @@ What it is not:
 - It is a command-line tool. There is no server.
 - It runs one model architecture (`qwen35moe`). Other models are refused.
 - It has been tested on one machine (the one above, with the Arc 140V GPU). Other hardware may work, but nobody has checked.
+- Against llama.cpp (commit 669204e; CPU, SYCL and its cross-vendor graphics-API GPU backend), on this laptop, warm, same GGUF and prompts, greedy, 3 alternated reps while the machine was shared and loaded: with sluice at `--cache-mib 8192` (experts computed on the GPU from its RAM cache, 13.6 GiB resident, all locked) and llama.cpp with its experts in host memory and computed on the CPU (`-ngl 99 --n-cpu-moe 99`; all layers on the GPU was not run, for memory), sluice was 3-4 times faster at prefill (718 against 189 tok/s at 1,314 tokens, 688 against 177 at real 8K) and 3 times at generation after 1,314 tokens (21.5 against 7.0 tok/s); cold (file dropped from the page cache) the ratios were about 2 times in prefill and 1.6 times in generation. llama.cpp's mapped file is reclaimable page cache and sluice's cache is not, so the memory use is not directly comparable; llama.cpp options such as `--moe-cache-mib` were probed once only. Details and caveats: [docs/results.md](docs/results.md), section E3.
 - llama.cpp is the test reference (a pinned checkout under `reference/`) and the source of the tables in `src/tables.c`. It is never linked into sluice.
 
 ## Requirements

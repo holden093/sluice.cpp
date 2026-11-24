@@ -2,7 +2,8 @@
 # Leak and memory-error check on a sanitizer build (cmake -DSLUICE_SYCL=OFF -DSLUICE_SANITIZE=address, docs/dev/testing.md). Usage:
 #   tests/test_leaks.sh model.gguf [build dir]
 # Piped -i sessions with /reset, /preset, /think, /system and /stats cycles, the Ctrl-C hooks (drop, keep, the long-turn state save), drafting on and
-# off, the tools, and one-shot runs, each under LeakSanitizer: a session fails on any sanitizer report or a nonzero exit.
+# off, the tools and a full-context stop, each under LeakSanitizer: a session fails on any sanitizer report or a nonzero exit. One-shot runs
+# (no -i) are not covered on purpose (see the end of this file).
 set -u
 model=$1
 build=${2:-build}

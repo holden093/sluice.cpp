@@ -15,6 +15,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import memwatch  # noqa: E402
+
 MODEL = os.environ.get("MODEL", "models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
 SLUICE = os.environ.get("SLUICE", "build/sluice")
 REF = "build/ref_dump"
@@ -47,6 +50,20 @@ def check_power(context):
     """Stop if the charger is out or the battery is draining (plan, Measurement rules)."""
     if ac_online() == 0 or battery_status() == "Discharging":
         raise SystemExit(f"power: AC online={ac_online()}, battery {battery()}% {battery_status()}, stopped at {context}")
+
+
+def power_limits():
+    """Effective PL1 and PL2 in watts: the lower of the two RAPL zones (the hardware applies the lower), None when unreadable."""
+    out = []
+    for c in (0, 1):
+        vals = []
+        for zone in ("intel-rapl:0", "intel-rapl-mmio:0"):
+            try:
+                vals.append(int(open(f"/sys/class/powercap/{zone}/constraint_{c}_power_limit_uw").read()) // 1000000)
+            except (OSError, ValueError):
+                pass
+        out.append(min(vals) if vals else None)
+    return tuple(out)
 
 
 def package_temp():
@@ -150,11 +167,18 @@ def run_one(cmd, env=None):
     err_path = f"{OUT}/last.err"
     with open(err_path, "w") as err, open(os.devnull, "w") as null:
         p = subprocess.Popen(cmd, stdout=null, stderr=err, env={**os.environ, **(env or {})})
+        # MemAvailable watchdog (tools/memwatch.py): kills this run below 3 GiB; BENCH_MEMWATCH=0 turns it off
+        w = memwatch.Watch(p.kill, float(os.environ.get("BENCH_MEMWATCH_GIB", "3"))) if os.environ.get("BENCH_MEMWATCH", "1") != "0" else None
         _, status, ru = os.wait4(p.pid, 0)
+        mw = w.stop() if w else None
     text = open(err_path, errors="replace").read()
+    if mw and mw["fired"]:
+        raise SystemExit(f"memwatch fired at {mw['fired_at_gib']} GiB MemAvailable: {' '.join(cmd)}")
     if status:
         raise SystemExit(f"failed ({status}): {' '.join(cmd)}\n{text[-2000:]}")
     r = parse(text)
+    if mw:
+        r["memavail_min_gib"] = mw["avail_min_gib"]
     r["child_rss"] = ru.ru_maxrss / (1 << 20)
     return r, "", time.time() - t0
 
@@ -183,9 +207,11 @@ def run_matrix(name, settings, reps, keys):
                     label, cmd, env = s[0], s[1], s[2]
                     extras = s[3] if len(s) > 3 else {}
                     load, temp = os.getloadavg()[0], package_temp()
+                    pl_before = power_limits()
                     t_start = time.time()
                     r, _, wall = run_one(cmd, env)
                     r.update(extras, t_start=t_start, t_end=time.time())
+                    r.update(pl1_before_w=pl_before[0], pl2_before_w=pl_before[1], pl1_after_w=power_limits()[0], pl2_after_w=power_limits()[1])
                     r.update(label=label, rep=rep, load=load, temp=temp, wall=wall, battery=battery(),
                              ac_online=ac_online(), battery_status=battery_status())
                     results[label].append(r)

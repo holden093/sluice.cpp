@@ -197,6 +197,9 @@ if(SLUICE_SYCL)
     add_test(NAME cmake_config COMMAND ${CMAKE_SOURCE_DIR}/tests/check_cmake.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/check_cmake)
 endif()
 
+# tools/regress.py verdict rule and tools/memwatch.py, synthetic numbers (needs python3).
+add_test(NAME regress COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_regress.py)
+
 # assert() must stay active in tests, whatever the build type.
 add_executable(test_expert_cache tests/test_expert_cache.c)
 target_compile_options(test_expert_cache PRIVATE -UNDEBUG)

@@ -1,10 +1,18 @@
 # Measurement tools
 
-Measurement tools: bench.py, sim_cache.py, memhog.py, bench_sustained.py and the power-sweep scripts. The numbers they produced are in [../results.md](../results.md); how to run benchmarks is [../runbook.md](../runbook.md) section 9; tests and mutations are [testing.md](testing.md).
+Measurement tools: bench.py, regress.py, memwatch.py, sim_cache.py, memhog.py, bench_sustained.py and the power-sweep scripts. The numbers they produced are in [../results.md](../results.md); how to run benchmarks is [../runbook.md](../runbook.md) section 9; tests and mutations are [testing.md](testing.md).
 
 ## bench.py
 
 `tools/bench.py`: benchmark experiments under the plan's measurement rules. Raw output goes to `build/bench/`.
+
+## regress.py
+
+`tools/regress.py`: the quick speed-regression check (about 5 minutes). It reuses `bench.run_matrix` (alternation, load and temperature per run, AC stop, raw records in `build/bench/regress.jsonl`) for two settings of the sweep's cells (`tools/sycl/sweep_cell.py`: `-c 131072 -b 2048 --cache-mib 8192 --draft-max 0`, 128 generated tokens, warm): the 1,314-token prompt (warm 1442) and `build/igpu/real8k.ids` (warm 8320). Each run gives a prompt tok/s and a generation tok/s: four metrics, at least 3 alternated reps. The verdict per metric compares the median with the one in `tools/regress_ref.json` (written by `--write-ref`, with commit, settings, power limits, load, temperature, AC state and date): PASS, WARN (a drop between half the band and the band) or FAIL (a drop beyond the band). The band is the largest of the documented noise rule (15% prefill, 6% generation) and the relative range (max-min)/median of this run's reps and of the reference's reps. With `SLUICE_BASE=<binary>` every setting also runs with the base binary and the verdict is the paired comparison (the reference is only printed). It reads the effective PL1/PL2 (the lower RAPL zone) before and after every run; when they differ from the reference's by more than 1 W, or change during the run, a would-be FAIL is printed as WARN ("power limit differs ... not a regression verdict"; exit 0), and the readings are stored in each run record (`pl1_before_w`, ...). It refuses to start when the load average is above 2 (`--force` runs anyway and marks the verdicts, or a reference written with `--write-ref`, as loaded), and it says how to restore `real8k.ids` (not in git) when it is missing. Run it inside the model lock and a capped scope (runbook section 9). Exit 0, 1 when a metric FAILs, 2 when it did not start.
+
+## memwatch.py
+
+`tools/memwatch.py`: the MemAvailable watchdog for model runs. As a module (`memwatch.Watch(kill, min_gib)`), `tools/bench.py` `run_one` (so `regress.py` too) starts it for every run it launches: it samples `/proc/meminfo` every 0.5 s, calls `kill` (the run's process) when MemAvailable is below 3 GiB in two samples in a row, and the record gets `memavail_min_gib`; `BENCH_MEMWATCH=0` (or `regress.py --no-memwatch`) turns it off, `BENCH_MEMWATCH_GIB` sets the limit. As a command it sits beside a named scope: `memwatch.py NAME.scope LOG [--min-gib 3] [--container NAME]` kills the scope (`systemctl --user kill`, `podman kill` for a container) and appends one JSON line (lowest MemAvailable, fired) to LOG. Why it exists: runbook section 9 (a llama.cpp GPU backend pinned memory outside the cgroup cap). `tests/test_regress.py` (ctest `regress`) checks it, and the verdict rule of `regress.py`, with synthetic numbers.
 
 ## sim_cache.py, memhog.py, bench_sustained.py
 

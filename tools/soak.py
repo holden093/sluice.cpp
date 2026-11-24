@@ -16,7 +16,7 @@ Rules (exit 1 when one fails; the first /reset is the baseline, every later /res
            values net of live*64 MiB (bound: one piece, 64 MiB)
   total    imports total constant from turn 2 on (the fixed cache makes all its pieces at load, so nothing imports during a turn);
            with the governor it may grow, only by a grow's re-imports: it is reported, not failed
-  tps      per turn type, the mean tok/s of the last 10% of turns >= (1 - --tps-band) of the first 10%'s (default band 0.25);
+  tps      per turn type and 2,048-token context band (6 turns at least), the mean tok/s of the last 10% of turns >= (1 - --tps-band) of the first 10%'s (default band 0.25);
            not checked with --memhog (pressure changes the speed on purpose)
   exit     sluice exits 0 on /quit, no turn times out
 """
@@ -179,7 +179,6 @@ with open(args.csv, "w", newline="") as f:
     w.writerows(rows)
 
 if rc != 0: failures.append("exit: sluice returned %r" % rc)
-gov = re.search(r"governor .*?(\d+) shrinks, (\d+) grows", pr.err.decode("utf-8", "replace"))
 mib = lambda kib: kib / 1024.0
 if len(checkpoints) >= 2:
     base = checkpoints[0]
@@ -210,13 +209,19 @@ else:
     totals = {r["imp_total"] for r in rows[1:]}
     if len(totals) > 1: failures.append("total: imports total changed after turn 2: %s" % sorted(totals))
 tps = {}
+unchecked = []
+# Compare like with like: the speed of a turn falls with its context (a long turn raises it by about 1.5K tokens), so a turn type is compared
+# only within one 2,048-token band of the context after the turn (a /reset starts the bands again), first 10% of the band's turns against the last 10%.
 for typ in ("short", "long", "think"):
-    sel = [r for r in rows if r["type"] == typ and r["gen_tok"] >= 16 and r["gen_tps"] > 0]
-    if len(sel) < 6: continue
-    k = max(2, len(sel) // 10)
-    first, last = sum(r["gen_tps"] for r in sel[:k]) / k, sum(r["gen_tps"] for r in sel[-k:]) / k
-    tps[typ] = (first, last)
-    if not args.memhog and last < first * (1 - args.tps_band): failures.append("tps: %s turns %.2f tok/s at the start, %.2f at the end (band %.0f%%)" % (typ, first, last, args.tps_band * 100))
+    n_before = len(tps)
+    for band in sorted({r["ctx"] // 2048 for r in rows}):
+        sel = [r for r in rows if r["type"] == typ and r["ctx"] // 2048 == band and r["gen_tok"] >= 16 and r["gen_tps"] > 0]
+        if len(sel) < 6: continue
+        k = max(2, len(sel) // 10)
+        first, last = sum(r["gen_tps"] for r in sel[:k]) / k, sum(r["gen_tps"] for r in sel[-k:]) / k
+        tps[(typ, band * 2048)] = (first, last)
+        if not args.memhog and last < first * (1 - args.tps_band): failures.append("tps: %s turns at context %d-%d: %.2f tok/s at the start, %.2f at the end (band %.0f%%)" % (typ, band * 2048, band * 2048 + 2047, first, last, args.tps_band * 100))
+    if len(tps) == n_before: unchecked.append(typ)
 
 a, z = rows[1] if len(rows) > 1 else rows[0], rows[-1]
 print("\nsoak summary: %d turns in %.0f s, %d /reset checkpoints, rc %r" % (len(rows), time.time() - t0, len(checkpoints), rc))
@@ -225,9 +230,10 @@ print("  RSS    turn 2 %.1f MiB, end %.1f MiB, max growth over the first /reset 
 print("  VmLck  turn 2 %.1f MiB, end %.1f MiB, max growth over the first /reset %.1f MiB" % (
     mib(a["vmlck_kib"]), mib(z["vmlck_kib"]), max([mib(c["lck"] - checkpoints[0]["lck"]) for c in checkpoints[1:]] or [0])))
 print("  imports total/live: turn 2 %d/%d, end %d/%d" % (a["imp_total"], a["imp_live"], z["imp_total"], z["imp_live"]))
-for typ, (f, l) in tps.items(): print("  tok/s %-5s first 10%% %.2f, last 10%% %.2f" % (typ, f, l))
+for (typ, lo), (f, l) in tps.items(): print("  tok/s %-5s context %5d-%5d: first 10%% %.2f, last 10%% %.2f" % (typ, lo, lo + 2047, f, l))
+for typ in unchecked: print("  tok/s %s: not enough like-context turns (6 in one 2,048-token context band), drift NOT checked for this type" % typ)
+print("  tok/s rule: %d of 3 turn types checked, %d not checked" % (3 - len(unchecked), len(unchecked)))
 print("  load average at the end (other tenants of the machine move tok/s): %s" % open("/proc/loadavg").read().split()[:3])
-if gov: print("  governor: %s shrinks, %s grows" % gov.groups())
 if failures:
     print("FAILED:")
     for x in failures: print("  " + x)
