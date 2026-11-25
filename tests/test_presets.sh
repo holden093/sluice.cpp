@@ -4,6 +4,7 @@
 set -u
 model=$1
 build=${2:-build}
+. "$(dirname "${BASH_SOURCE[0]}")/isolate_config.sh"
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 out=$build/presets

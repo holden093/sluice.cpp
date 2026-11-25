@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Model-free check of tools/regress.py verdict() and tools/memwatch.py (synthetic numbers). Run: python3 -I tests/test_regress.py"""
 import os
+import re
 import sys
 import time
 
@@ -45,9 +46,108 @@ for readings, kind in (([(25, 30)] * 4, None), ([(25, 30), (24.5, 30)], None), (
     if word.startswith("FAIL") != want_fail or (not want_fail and not word.startswith("WARN (power limit")):
         bad += 1
         print("BAD power_word", kind, word)
+# the readings come from the run records: a power limit that changed only during the run (the after readings) is seen
+rows = [{"pl1_before_w": 25, "pl2_before_w": 30, "pl1_after_w": 25, "pl2_after_w": 30}, {"pl1_before_w": 25, "pl2_before_w": 30, "pl1_after_w": 20, "pl2_after_w": 30}]
+readings = regress.pl_readings(rows)
+if readings != [(25, 30), (25, 30), (25, 30), (20, 30)]:
+    bad += 1
+    print("BAD pl_readings", readings)
+if regress.power_check((25, 30), readings)[0] != "changed":
+    bad += 1
+    print("BAD an after-run power change is not reported:", regress.power_check((25, 30), readings))
 if regress.effective_pl({"pl1_msr_w": 35, "pl2_msr_w": 37, "pl1_mmio_w": 20, "pl2_mmio_w": 37}) != (20, 37):
     bad += 1
     print("BAD effective_pl is not the lower zone")
+
+# a user's config file never reaches a measurement: the commands the tools build carry --no-config, and every run gets an empty XDG_CONFIG_HOME
+import bench  # noqa: E402
+import tempfile  # noqa: E402
+
+with tempfile.TemporaryDirectory() as td:
+    ids = os.path.join(td, "p.ids")
+    open(ids, "w").write("1\n")
+    bench.OUT = td
+    open(os.path.join(td, "long.ids"), "w").write("1\n")  # ensure_ids finds it: no sluice is run
+    cmds = [bench.engine_cmd(ids), bench.engine_cmd(ids, 128, 8192, 131072, 2048, ["--warm-tokens", 1442], True)] + [s[1] for s in regress.settings(None)]
+    for c in cmds:
+        if c[0] != bench.SLUICE or "--no-config" not in c:
+            bad += 1
+            print("BAD a built sluice command line has no --no-config:", c)
+    env = bench.isolated_env()
+    xdg = env.get("XDG_CONFIG_HOME", "")
+    if not (os.path.isdir(xdg) and not os.listdir(xdg)):
+        bad += 1
+        print("BAD isolated_env is not an empty directory:", env)
+    # a base binary (it may predate --no-config) gets the command without the flag, relying on the environment
+    base_cmd = bench.with_binary("old/sluice", cmds[0])
+    if base_cmd[0] != "old/sluice" or "--no-config" in base_cmd or base_cmd[1:] != [a for a in cmds[0][1:] if a != "--no-config"]:
+        bad += 1
+        print("BAD with_binary:", base_cmd)
+# the launchers that are scripts (no importable builder) name it in their source
+tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools")
+for f in ("soak.py", "bench_sustained.py", "tools_reliability.py", "bench_cache.sh"):
+    src = open(os.path.join(tools_dir, f)).read()
+    if not re.search(r"\"--no-config\"|[\s]--no-config\s+-m", src) or "XDG_CONFIG_HOME" not in src:  # in an argv list or a command line, not only in a comment
+        bad += 1
+        print("BAD", f, "does not isolate the user's config (--no-config and XDG_CONFIG_HOME)")
+
+# bench.run_one passes the empty XDG_CONFIG_HOME to the child: the only guard for a SLUICE_BASE binary that predates --no-config
+class _FakeProc:
+    pid = 1
+
+    def __init__(self, cmd, **kw):
+        seen.append(kw.get("env", {}))
+
+
+seen = []
+real_popen, real_wait4 = bench.subprocess.Popen, bench.os.wait4
+with tempfile.TemporaryDirectory() as td:
+    bench.OUT = td
+    os.environ["BENCH_MEMWATCH"] = "0"
+    bench.subprocess.Popen = _FakeProc
+    bench.os.wait4 = lambda pid, opt: (pid, 0, type("RU", (), {"ru_maxrss": 1 << 20})())
+    try:
+        bench.run_one(["old/sluice", "-m", "x"])
+    finally:
+        bench.subprocess.Popen, bench.os.wait4 = real_popen, real_wait4
+    xdg = seen[0].get("XDG_CONFIG_HOME", "") if seen else ""
+    if not (xdg and os.path.isdir(xdg) and not os.listdir(xdg)):
+        bad += 1
+        print("BAD run_one does not pass an empty XDG_CONFIG_HOME to the child:", xdg)
+
+# tools/sycl/sweep_cell.py (run by sweep_power.sh as `sudo -u USER -H`, which keeps HOME): the command carries --no-config, the child gets an empty XDG_CONFIG_HOME
+import importlib.util  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("sweep_cell", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "sycl", "sweep_cell.py"))
+sc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sc)
+cmd = sc.engine_args("build/sluice", False, "x.ids", 1, 1, [], ["--cache-mib", "8192"], 0, [])
+if "--no-config" not in cmd or cmd[0] != "build/sluice":
+    bad += 1
+    print("BAD sweep_cell command has no --no-config:", cmd)
+if "--no-config" in sc.engine_args("old/sluice", True, "x.ids", 1, 1, [], [], 0, []):
+    bad += 1
+    print("BAD sweep_cell passes --no-config to an explicit --bin binary (it may predate the option)")
+with tempfile.TemporaryDirectory() as td:
+    env = sc.child_env(td)
+    xdg = env.get("XDG_CONFIG_HOME", "")
+    if not (os.path.isdir(xdg) and not os.listdir(xdg)):
+        bad += 1
+        print("BAD sweep_cell child env has no empty XDG_CONFIG_HOME:", xdg)
+if not re.search(r"Popen\(args, [^\n]*env=child_env\(", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "sycl", "sweep_cell.py")).read()):
+    bad += 1
+    print("BAD sweep_cell starts sluice without env=child_env(...)")
+# the other tools/sycl launchers (they run old and new binaries) name the isolation in their source
+sycl_dir = os.path.join(tools_dir, "sycl")
+for f in ("y5d_paired.py", "y5e_paired.py", "y5f_paired.py", "y5e_cmp.py", "y5e_ctx.py", "y5a_ab.py", "y5a_ab.sh", "y5f_profile_runs.sh"):
+    src = open(os.path.join(sycl_dir, f)).read()
+    if not re.search(r"XDG_CONFIG_HOME[=\"': ]+\"?/nonexistent-sluice-config", src):
+        bad += 1
+        print("BAD", f, "does not set XDG_CONFIG_HOME for the sluice child")
+for f in ("y5d_paired.py", "y5e_paired.py", "y5f_paired.py"):
+    if '["--no-config"] if which == "new"' not in open(os.path.join(sycl_dir, f)).read():
+        bad += 1
+        print("BAD", f, "does not pass --no-config to the new binary")
 
 # memwatch: a limit above any MemAvailable fires and calls kill() once; a limit of 0 never fires
 hits = []

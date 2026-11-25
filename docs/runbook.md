@@ -233,7 +233,7 @@ Set a switch in front of the command, for example `SLUICE_GPU_TIMING=1 build/slu
    flock build/model-run.lock systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 1800 python3 -I tools/regress.py
    ```
 
-   It runs the four sweep metrics (warm 1,314 and real 8K prefill, generation after each) in at least 3 alternated reps and prints PASS, WARN or FAIL per metric against `tools/regress_ref.json`. FAIL only means a drop beyond the noise band (the larger of 15% for prefill or 6% for generation and the reps' relative range). `SLUICE_BASE=/path/to/old/sluice` compares against a base binary in the same session instead. It refuses to start above load 2 and needs `build/igpu/real8k.ids` (not in git; the script says how to restore it). A different power limit than the reference's is named in the output: set the same cap before you compare, or rewrite the reference (`--write-ref`, on a quiet machine, after a change you accept as the new speed) and record it in `docs/results.md`.
+   It runs the four sweep metrics (warm 1,314 and real 8K prefill, generation after each) in at least 3 alternated reps and prints PASS, WARN or FAIL per metric against `tools/regress_ref.json`. FAIL only means a drop beyond the noise band (the larger of 15% for prefill or 6% for generation and the reps' relative range). `SLUICE_BASE=/path/to/old/sluice` compares against a base binary in the same session instead. It refuses to start above load 2 and needs `build/igpu/real8k.ids` (not in git; the script says how to restore it). A different power limit than the reference's is named in the output: when PL1 or PL2 (the lower of the MSR and MMIO zones) differs from the reference's by more than 1 W, or changes between the readings taken before and after the runs, every would-be FAIL is printed as `WARN (power limit ...; not a regression verdict)` and the exit code stays 0, because a lower cap, not the code, may have caused the drop. Set the same cap before you compare, or rewrite the reference (`--write-ref`, on a quiet machine, after a change you accept as the new speed) and record it in `docs/results.md`.
    A verdict marked `loaded` (the run or the reference was taken above load 2) must be repeated on a quiet machine before you trust a FAIL: on a loaded machine one slow patch can hit three reps of one binary in a row (results.md, E3). `tools/regress.py` and `tools/bench.py` watch MemAvailable while a run is live (`tools/memwatch.py`: they kill the run below 3 GiB and log the lowest value; `--no-memwatch` or `BENCH_MEMWATCH=0` turns it off, `BENCH_MEMWATCH_GIB` sets the limit). For other model runs start the watchdog beside a named scope: `python3 -I tools/memwatch.py NAME.scope watch.jsonl --min-gib 3 &` and `systemd-run --user --scope --unit=NAME -p MemoryMax=16G -p MemorySwapMax=0 ...`.
    **Warning, if you repeat the llama.cpp comparison (E3 B1):** llama.cpp's graphics-API GPU backend (built with `-DGGML_VULKAN=ON`), run with `-ngl 99 --n-cpu-moe 99 -c 131072`, holds 16-23 GiB of GPU-visible memory outside the process's RSS and outside the cgroup cap, and left MemAvailable at 0.7-2.4 GiB on this 32 GiB laptop in 11 of 12 runs; the session crashed after those runs on 2026-11-24 (gnome-shell aborted; the cause was not diagnosed, this is the probable one). Run any llama.cpp GPU backend only under `tools/memwatch.py` (stop below 3 GiB), in a 14G scope, with a lower context or fewer GPU layers, and never two model runs at once (`flock build/model-run.lock`). The B1 harness (`b1.py`, `detok.py`) is in `docs/roadmap/epic-evidence/E3/round-1/`; it is not a committed tool.
 8. For a long run to check speed and temperature over time, use `tools/bench_sustained.py <hours> <log>`. To test the governor under memory pressure, run `tools/memhog.py` beside sluice.
@@ -371,10 +371,11 @@ Plain values, lowest to highest:
 2. The architecture profile's top-level keys (plain defaults, the chat template pieces, `stop_tokens`).
 3. The GGUF's `general.sampling.temp`, `top_k`, `top_p`, `min_p`, when present (this model: temp 1.0, top-p 0.95, top-k 20).
 4. The per-model profile's top-level keys.
+5. The preset the config file names with `preset` (a default: its values only fill what the config itself leaves open), then the config file's own values (section 16): its top-level keys, then its `[model NAME]` section for this model. They beat every plain value above, so a setting you make once applies to every model whatever the profile says.
 
 Presets, lowest to highest: the architecture profile's `[preset NAME]` section, then the per-model profile's `[preset NAME]` section.
 
-**A chosen preset's values beat all plain values (1-4); command-line flags beat everything.** (Layer 5, the user's config file of step C1, will go between the plain values and the flags.) So a plain value in a per-model file changes a model's behaviour only for the keys a chosen preset does not set. The shipped presets set temp, top-p, top-k, min-p, presence penalty, `--draft-max`, `--cache-mib` and thinking; to change a preset for one model, its per-model file carries its own `[preset NAME]` section.
+**A preset you choose (`-P`, `/preset`) beats all plain values (1-5) and everything in the config file; command-line flags beat everything.** The full order, lowest to highest: built-in < architecture profile < GGUF < per-model profile < preset named in the config file < config file (top level, then `[model NAME]`) < preset chosen with `-P` or `/preset` < flags. The preset the config names is only a default, so what you write in the config wins over it (otherwise every key the preset sets, and the shipped presets set all eight, would make your config lines dead); a preset you choose at run time must do what it says, and a config key that the preset does not set stays in force. The shipped presets set temp, top-p, top-k, min-p, presence penalty, `--draft-max`, `--cache-mib` and thinking; to change a preset for one model, its per-model file carries its own `[preset NAME]` section.
 
 Without `--preset` the result is the plain values plus the flags: thinking on, no drafting, temp 1.0 / top-p 0.95 / top-k 20 from the GGUF. (Before profiles the plain default temperature was 0.6, main.c's own value; it is now the model's recommended 1.0. Runs with `--temp 0` are unaffected.) The printed source of each value is the profile file path with `[default]` or `[preset NAME]`, `gguf general.sampling.KEY`, `built-in fallback` or `flag --NAME`.
 
@@ -541,3 +542,48 @@ build/sluice -m ... -i --tools auto --tools-root ~/project
 
 **Tests.** `tools` (the parser, the tool list, the scope rules; no model), `tools_model` (piped `-i`: the prompt with tools off, approval without a terminal, the call limit, one task) and the `tui_tools:*` and `ed_tools:*` scenarios of `tui` and `interactive` (section 8). The reliability of the model with the tools is measured in docs/results.md.
 
+## 16. The config file (settings once)
+
+sluice reads `$XDG_CONFIG_HOME/sluice/config`, or `~/.config/sluice/config` when `XDG_CONFIG_HOME` is unset or empty. `--config FILE` reads another file (a missing file is an error); `--no-config` ignores the default file. A missing default file is fine and silent. When a file is used, the first line on stderr names it (`sluice: config /home/you/.config/sluice/config`; never on stdout). The file has the profile syntax (section 12): `key = value` lines, whole-line `#` comments, no trailing comments. Every problem is an error `FILE:LINE: message` that stops sluice before the model file is opened: an unknown key (a typo is never ignored), an unknown section, a duplicate key, a bad value, and the options that belong on the command line.
+
+A working example:
+
+```
+# ~/.config/sluice/config
+model = ~/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+preset = coder
+cache_mib = 6144
+ctx = 32768
+tools = ask
+tui_mouse = off
+
+[model Qwen3.6-35B-A3B]
+temp = 0.5
+```
+
+Every line takes effect: the `coder` preset is the default for the settings the file does not give (top-p, top-k, min-p, presence penalty, `--draft-max`, thinking), `cache_mib = 6144` replaces the preset's 8192 and `temp = 0.5` replaces its 0.6 for this model. `sluice -P planner` or `/preset planner` then replaces all of these with the planner preset's values for the keys it sets, and the config's other keys stay.
+
+Keys at the top level:
+
+| Key | Same as | Values |
+|---|---|---|
+| `model` | `-m` (`~` is your home directory; only at the top level) | path |
+| `preset` | `-P` | a preset of the model's profile |
+| `temp`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `draft_max`, `cache_mib`, `think` | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--presence-penalty`, `--draft-max`, `--cache-mib`, `--think` | as the flags; `think` is `on` or `off`; `top_k` up to 2147483647, `draft_max` up to 62, `cache_mib` up to 1073741824 |
+| `ctx`, `batch`, `threads` | `-c`, `-b`, `-t` | whole numbers, 1 to 2147483647 |
+| `device` | `--gpu`, `--cpu` | `gpu` or `cpu` |
+| `mem_target_gib` | `--mem-target-gib` | a number from 0 (off) to 1048576 |
+| `tools` | `--tools` with `--tui` | `off`, `ask` or `auto` |
+| `tools_i` | `--tools` with `-i` | `off`, `ask` or `auto` |
+| `tools_max_calls` | `--tools-max-calls` | whole number, 1 to 2147483647 |
+| `tui_mouse`, `status` | `--tui-mouse`, `--status` | `on` or `off` |
+
+`tools` and `tools_i` are two keys because the defaults differ (auto with `--tui`, off with `-i`) and `auto` in a config that was written for the full-screen interface should not silently switch tools on in a plain `-i` session; a key that is not named keeps its mode's default. `tools`, `tools_i`, `tools_max_calls` and `status` are ignored by a one-shot run (`-p`, `-f`, `--tokens`), where the flags are an error.
+
+Refused, each with a message naming why (`'tokens' is a per-run option; give it on the command line`): per-run options (`-p`, `-f`, `--tokens`, `--chat`, `-n`, `--seed`, `--system`, `--dump-*`, `--prompt-cache`, `--expert-counts`, `--preload-mib`, `--stats`, `--warm-tokens`), test and benchmark switches (`--bench-fill-context`, `--ignore-eos`) and `--tools-root` (it widens what the model may read, so it is a decision of one run). The names are the flag names with `_` for `-` and without the dashes (`dump_logits`).
+
+**Per-model sections.** `[model NAME]` applies after the GGUF is opened, to the model whose name is NAME. The names are those of the per-model profile (section 12): `general.basename` and `general.finetune` as `basename-finetune`, `general.basename`, `general.size_label`; the file is not hashed. A model can match several sections (`Qwen3.6-35B-A3B` and `35B-A3B`); the more specific name, in that order, has the last word. A section's keys override the top level (any key but `model`). A section for another model is not an error.
+
+**Precedence**, lowest to highest: built-in < architecture profile < GGUF `general.sampling.*` < per-model profile < the preset named by the config's `preset` < config file (top level, then the matching `[model NAME]` section) < preset chosen with `-P` or `/preset` < flags. Machine keys (`ctx`, `batch`, `threads`, `device`, `mem_target_gib`, tools, mouse, status, `model`) have no profile layer: a flag beats the config. `-P` (or `/preset`) becomes the preset shown and sits above the config, so it decides every key it sets; for the keys neither it nor the config's own values set, the preset the config names still applies; flags win over all. `--preset` (also printed at start when the config names a preset) and `/settings` print a config value as `<- config FILE:LINE`. `/preset NAME` in `-i` and `--tui` re-resolves all of it, so the config keeps its values for the keys the new preset does not set. A number outside its range (`ctx = 3e9`), an unknown `preset` and the other bad values are errors with the file and line.
+
+`--help` lists `--config` and `--no-config`. The test harnesses set `XDG_CONFIG_HOME` to an empty directory (`tests/isolate_config.sh`), so no test reads your file. The measurement tools (`tools/bench.py` and with it `tools/regress.py`, `soak.py`, `bench_sustained.py`, `tools_reliability.py`, `bench_cache.sh`, and in `tools/sycl/` `sweep_cell.py` (the power sweep, which runs as `sudo -u USER -H` and so keeps your home), the `y5*_paired.py`, `y5e_cmp.py`, `y5e_ctx.py`, `y5a_ab.*` and `y5f_profile_runs.sh` launchers) start sluice with an empty or missing `XDG_CONFIG_HOME` and, for the current binary, `--no-config` (a base or older binary that may predate `--no-config` gets only the environment), so your file never changes a measurement, a sweep table or the speed-regression verdict; `tests/test_regress.py` checks the command lines, the environment `run_one` and `sweep_cell.py` pass, and the launcher sources.

@@ -30,12 +30,18 @@ typedef struct {
     double mem_target_gib;
     float temp, top_p, min_p, presence, draft_p_min;
     unsigned given; // bit PK_x: the flag was on the command line, so it wins over every profile layer
+    unsigned mgiven; // bit CK_x: the machine flag (-m, -P, -c, -b, -t, --cpu/--gpu, --mem-target-gib, --tools, --tools-max-calls, --tui-mouse, --status) was on the command line, so it wins over the config file
+    const char *config_path;
+    int no_config;
+    const cfgvals *cfg; // the config file's values for this model (NULL without a config file)
     uint64_t seed;
 } args;
 
 static void usage(void) {
     fprintf(stderr,
         "usage: sluice -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
+        "  --config FILE       read settings from FILE instead of ~/.config/sluice/config; --no-config ignores that file. The file sets defaults the flags override (docs/runbook.md section 16)\n"
+        "                      (-m may be left out when the file has a 'model' key)\n"
         "  -i, --interactive   a conversation in the terminal: no -p, -f or --tokens (docs/runbook.md section 13); /help lists the commands\n"
         "  --tools off|ask|auto  the model may call read-only tools (list_dir, read_file, find_files, search) in -i and --tui: ask = every call is approved, auto = inside the root without\n"
         "                      asking, hidden and secret files ask; off = no tools. Default: auto with --tui, off with -i (docs/runbook.md section 15)\n"
@@ -94,30 +100,33 @@ static args parse_args(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
-        if (!strcmp(s, "-m")) a.model = VAL();
+        if (!strcmp(s, "-m")) { a.model = VAL(); a.mgiven |= 1u << CK_MODEL; }
+        else if (!strcmp(s, "--config")) a.config_path = VAL();
+        else if (!strcmp(s, "--no-config")) a.no_config = 1;
         else if (!strcmp(s, "-p")) a.prompt = VAL();
         else if (!strcmp(s, "-f")) a.prompt_file = VAL();
         else if (!strcmp(s, "--tokens")) a.tokens_file = VAL();
         else if (!strcmp(s, "--chat")) a.chat = 1;
         else if (!strcmp(s, "-i") || !strcmp(s, "--interactive")) a.interactive = a.i_given = 1;
         else if (!strcmp(s, "--tui")) a.interactive = a.tui = 1;
-        else if (!strcmp(s, "--tools")) { const char *v = VAL(); if (!strcmp(v, "off")) a.tools_mode = 1; else if (!strcmp(v, "ask")) a.tools_mode = 2; else if (!strcmp(v, "auto")) a.tools_mode = 3; else die("--tools takes off, ask or auto"); }
+        else if (!strcmp(s, "--tools")) { const char *v = VAL(); if (!strcmp(v, "off")) a.tools_mode = 1; else if (!strcmp(v, "ask")) a.tools_mode = 2; else if (!strcmp(v, "auto")) a.tools_mode = 3; else die("--tools takes off, ask or auto"); a.mgiven |= 1u << CK_TOOLS; }
         else if (!strcmp(s, "--tools-root")) a.tools_root = VAL();
-        else if (!strcmp(s, "--tools-max-calls")) a.tools_max_calls = atoi(VAL());
-        else if (!strcmp(s, "--tui-mouse")) { const char *v = VAL(); if (!strcmp(v, "on")) a.tui_mouse = 1; else if (!strcmp(v, "off")) a.tui_mouse = 0; else die("--tui-mouse takes on or off"); }
+        else if (!strcmp(s, "--tools-max-calls")) { a.tools_max_calls = atoi(VAL()); a.mgiven |= 1u << CK_TOOLS_MAX_CALLS; }
+        else if (!strcmp(s, "--tui-mouse")) { const char *v = VAL(); if (!strcmp(v, "on")) a.tui_mouse = 1; else if (!strcmp(v, "off")) a.tui_mouse = 0; else die("--tui-mouse takes on or off"); a.mgiven |= 1u << CK_TUI_MOUSE; }
         else if (!strcmp(s, "--system")) a.system = VAL();
         else if (!strcmp(s, "--status")) {
             const char *v = VAL();
             if (!strcmp(v, "on")) a.status_off = 0;
             else if (!strcmp(v, "off")) a.status_off = 1;
             else die("--status takes on or off, not '%s'", v);
+            a.mgiven |= 1u << CK_STATUS;
         }
         else if (!strcmp(s, "-n")) { a.n_predict = atoi(VAL()); a.n_given = 1; }
-        else if (!strcmp(s, "-c")) a.n_ctx = atoi(VAL());
-        else if (!strcmp(s, "-b")) a.n_ubatch = atoi(VAL());
-        else if (!strcmp(s, "-t")) a.n_threads = atoi(VAL());
+        else if (!strcmp(s, "-c")) { a.n_ctx = atoi(VAL()); a.mgiven |= 1u << CK_CTX; }
+        else if (!strcmp(s, "-b")) { a.n_ubatch = atoi(VAL()); a.mgiven |= 1u << CK_BATCH; }
+        else if (!strcmp(s, "-t")) { a.n_threads = atoi(VAL()); a.mgiven |= 1u << CK_THREADS; }
         else if (!strcmp(s, "--cache-mib")) { a.cache_mib = (size_t)atoll(VAL()); a.given |= 1u << PK_CACHE_MIB; }
-        else if (!strcmp(s, "--preset") || !strcmp(s, "-P")) a.preset = VAL();
+        else if (!strcmp(s, "--preset") || !strcmp(s, "-P")) { a.preset = VAL(); a.mgiven |= 1u << CK_PRESET; }
         else if (!strcmp(s, "--temp")) { a.temp = (float)atof(VAL()); a.given |= 1u << PK_TEMP; }
         else if (!strcmp(s, "--top-k")) { a.top_k = atoi(VAL()); a.given |= 1u << PK_TOP_K; }
         else if (!strcmp(s, "--top-p")) { a.top_p = (float)atof(VAL()); a.given |= 1u << PK_TOP_P; }
@@ -136,7 +145,7 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--draft-max")) { a.draft_max = atoi(VAL()); a.given |= 1u << PK_DRAFT_MAX; }
         else if (!strcmp(s, "--draft-p-min")) a.draft_p_min = (float)atof(VAL());
         else if (!strcmp(s, "--dump-mtp")) a.dump_mtp = VAL();
-        else if (!strcmp(s, "--mem-target-gib")) a.mem_target_gib = atof(VAL());
+        else if (!strcmp(s, "--mem-target-gib")) { a.mem_target_gib = atof(VAL()); a.mgiven |= 1u << CK_MEM_TARGET_GIB; }
         else if (!strcmp(s, "--prompt-cache")) a.prompt_cache_path = VAL();
         else if (!strcmp(s, "--expert-counts")) a.counts_path = VAL();
         else if (!strcmp(s, "--preload-mib")) a.preload_mib = (size_t)atoll(VAL());
@@ -149,13 +158,14 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--dump-attn")) a.dump_attn = VAL();
         else if (!strcmp(s, "--dump-attn-from")) a.dump_attn_from = atoi(VAL());
         else if (!strcmp(s, "--dump-kv")) a.dump_kv = VAL();
-        else if (!strcmp(s, "--gpu")) a.gpu = 1;
-        else if (!strcmp(s, "--cpu")) a.gpu = 0;
+        else if (!strcmp(s, "--gpu")) { a.gpu = 1; a.mgiven |= 1u << CK_DEVICE; }
+        else if (!strcmp(s, "--cpu")) { a.gpu = 0; a.mgiven |= 1u << CK_DEVICE; }
         else usage();
 #undef VAL
     }
     if (a.i_given && a.tui) die("-i and --tui are two different interfaces: use one of them (-i the line interface, --tui the full-screen one)");
-    if (!a.model || (!a.interactive && !a.prompt && !a.prompt_file && !a.tokens_file)) usage();
+    if (a.config_path && a.no_config) die("--config and --no-config exclude each other");
+    if (!a.interactive && !a.prompt && !a.prompt_file && !a.tokens_file) usage();
     if (a.interactive && (a.prompt || a.prompt_file || a.tokens_file || a.chat || a.dump_tokens || a.dump_logits || a.dump_layers || a.dump_experts || a.dump_attn || a.dump_kv || a.dump_mtp ||
                           a.prompt_cache_path || a.counts_path || a.preload_mib || a.warm_tokens || a.fill_context))
         die("-i cannot be used with -p, -f, --tokens, --chat, --dump-*, --prompt-cache, --expert-counts, --preload-mib, --warm-tokens or --bench-fill-context");
@@ -169,10 +179,31 @@ static args parse_args(int argc, char **argv) {
     return a;
 }
 
-// Layers 1-3 and the preset from the model's profile files, then the flags (the last word). Fills the profile-driven fields of a.
+// The config file's machine keys, for the ones no flag gave. The settings keys (temp ... think) and the preset go through resolve_settings.
+static void apply_config(args *a, const cfgvals *cv) {
+#define FREE(k) (cv->v[k].set && !(a->mgiven & (1u << (k))))
+    if (FREE(CK_CTX)) a->n_ctx = (int)cv->v[CK_CTX].num;
+    if (FREE(CK_BATCH)) a->n_ubatch = (int)cv->v[CK_BATCH].num;
+    if (FREE(CK_THREADS)) a->n_threads = (int)cv->v[CK_THREADS].num;
+    if (FREE(CK_DEVICE)) a->gpu = !strcmp(cv->v[CK_DEVICE].str, "gpu");
+    if (FREE(CK_MEM_TARGET_GIB)) a->mem_target_gib = cv->v[CK_MEM_TARGET_GIB].num;
+    if (FREE(CK_TUI_MOUSE)) a->tui_mouse = cv->v[CK_TUI_MOUSE].num != 0;
+    if (a->interactive) { // these keys mean something only in -i and --tui; a one-shot run ignores them (its flags are an error there)
+        const int tk = a->tui ? CK_TOOLS : CK_TOOLS_I;
+        if (cv->v[tk].set && !(a->mgiven & (1u << CK_TOOLS))) a->tools_mode = !strcmp(cv->v[tk].str, "off") ? 1 : !strcmp(cv->v[tk].str, "ask") ? 2 : 3;
+        if (FREE(CK_TOOLS_MAX_CALLS)) a->tools_max_calls = (int)cv->v[CK_TOOLS_MAX_CALLS].num;
+        if (FREE(CK_STATUS)) a->status_off = cv->v[CK_STATUS].num == 0;
+    }
+#undef FREE
+}
+
+// The preset to show: the one chosen with -P (or /preset), else the one the config file names.
+static const char *shown_preset(const args *a) { return a->preset ? a->preset : a->cfg && a->cfg->v[CK_PRESET].set ? a->cfg->v[CK_PRESET].str : NULL; }
+
+// Layers 1-3, the config file and the preset from the model's profile files, then the flags (the last word). Fills the profile-driven fields of a.
 static void resolve_settings(args *a, const gguf *g, settings *st) {
     char err[2048];
-    if (profile_resolve_default(g, a->preset, st, err, sizeof err)) die("%s", err);
+    if (profile_resolve_default(g, a->preset, a->cfg, st, err, sizeof err)) die("%s", err);
     static const struct { int key; const char *flag; } flags[] = {{PK_TEMP, "--temp"}, {PK_TOP_K, "--top-k"}, {PK_TOP_P, "--top-p"}, {PK_MIN_P, "--min-p"},
         {PK_PRESENCE, "--presence-penalty"}, {PK_DRAFT_MAX, "--draft-max"}, {PK_CACHE_MIB, "--cache-mib"}, {PK_THINK, "--think"}};
     const double flag_value[PK_N_NUM] = {[PK_TEMP] = a->temp, [PK_TOP_K] = a->top_k, [PK_TOP_P] = a->top_p, [PK_MIN_P] = a->min_p, [PK_PRESENCE] = a->presence,
@@ -191,8 +222,8 @@ static void resolve_settings(args *a, const gguf *g, settings *st) {
     a->cache_mib = (size_t)st->v[PK_CACHE_MIB].num;
     a->think = st->v[PK_THINK].num != 0;
     if (a->draft_max > MODEL_MAX_DRAFT) die("--draft-max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", a->draft_max, MODEL_MAX_DRAFT);
-    if (a->preset) {
-        fprintf(stderr, "sluice: preset %s, effective settings and where each comes from:\n", a->preset);
+    if (shown_preset(a)) {
+        fprintf(stderr, "sluice: preset %s, effective settings and where each comes from:\n", shown_preset(a));
         settings_print(st, stderr);
     }
 }
@@ -379,7 +410,7 @@ typedef struct {
 static int change_preset(void *ctx, const char *name, settings *out, char *err, size_t errsz) {
     const preset_ctx *p = ctx;
     settings probe;
-    if (profile_resolve_default(p->g, name, &probe, err, errsz)) return -1; // an unknown preset is a message, not the end of the session
+    if (profile_resolve_default(p->g, name, p->a->cfg, &probe, err, errsz)) return -1; // an unknown preset is a message, not the end of the session
     settings_free(&probe);
     args b = *p->a;
     b.preset = name;
@@ -407,7 +438,7 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
     sampler_set_min_p(&smp, a->min_p);
     sampler_set_presence(&smp, a->presence);
     preset_ctx pc = {a, g};
-    repl_cfg c = {.m = m, .tk = tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = st, .preset = a->preset, .system = a->system, .n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch,
+    repl_cfg c = {.m = m, .tk = tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = st, .preset = shown_preset(a), .system = a->system, .n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch,
                   .n_predict = a->n_predict, .draft_max = a->draft_max, .cache_mib = a->cache_mib, .draft_p_min = a->draft_p_min, .ignore_eos = a->ignore_eos, .stats = a->stats,
                   .status = !a->status_off, .set_preset = change_preset, .set_preset_ctx = &pc};
     if (a->tui) tui_run(&c, a->tui_mouse);
@@ -424,13 +455,37 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
 
 int main(int argc, char **argv) {
     args a = parse_args(argc, argv);
+    // The config file: a parse error stops here, before anything else is opened. Its top level may name the model.
+    profile *cfg_file = NULL;
+    char *model_copy = NULL; // the config's model path, in a.model
+    char cfg_used[4096], cfg_err[2048];
+    if (!a.no_config) {
+        const int rc = config_load(a.config_path, cfg_used, sizeof cfg_used, &cfg_file, cfg_err, sizeof cfg_err);
+        if (rc < 0) die("%s", cfg_err);
+        if (rc == 0) fprintf(stderr, "sluice: config %s\n", cfg_used);
+    }
+    cfgvals cv;
+    memset(&cv, 0, sizeof cv);
+    if (cfg_file) {
+        config_effective(cfg_file, NULL, 0, &cv);
+        if (!a.model && cv.v[CK_MODEL].set) a.model = model_copy = xstrdup(cv.v[CK_MODEL].str);
+    }
+    if (!a.model) usage();
     if (a.tui && tui_refuse()) return 1; // before the model file is opened
 
-    tools_configure(a.tools_mode == 2 ? TOOLS_ASK : a.tools_mode == 3 || (a.tools_mode == 0 && a.tui) ? TOOLS_AUTO : TOOLS_OFF, a.tools_root, a.tools_max_calls);
     double t0 = now_sec();
     gguf *g = gguf_open(a.model);
+    if (cfg_file) { // the [model NAME] sections apply once the GGUF says which model this is
+        char names[3][512];
+        const int n_names = profile_model_names(g, names);
+        cfgvals_free(&cv);
+        config_effective(cfg_file, (const char(*)[512])names, n_names, &cv);
+        apply_config(&a, &cv);
+        a.cfg = &cv;
+    }
     settings st;
     resolve_settings(&a, g, &st);
+    tools_configure(a.tools_mode == 2 ? TOOLS_ASK : a.tools_mode == 3 || (a.tools_mode == 0 && a.tui) ? TOOLS_AUTO : TOOLS_OFF, a.tools_root, a.tools_max_calls);
     tokenizer *tk = tokenizer_create(g);
     if (st.v[PK_STOP_TOKENS].str) {
         char *names = xstrdup(st.v[PK_STOP_TOKENS].str);
@@ -442,7 +497,13 @@ int main(int argc, char **argv) {
         free(names);
     }
 
-    if (a.interactive) return run_interactive(&a, g, tk, &st);
+    if (a.interactive) {
+        const int rc = run_interactive(&a, g, tk, &st);
+        profile_free(cfg_file);
+        cfgvals_free(&cv);
+        free(model_copy);
+        return rc;
+    }
 
     int *ids, n_ids;
     if (a.tokens_file) {
@@ -691,6 +752,7 @@ int main(int argc, char **argv) {
         if (a.draft_max > 0)
             fprintf(stderr, "draft       %llu drafted, %llu accepted, %llu rounds (%.1f%% acceptance), %d head experts used\n", (unsigned long long)n_drafted,
                     (unsigned long long)n_accepted, (unsigned long long)n_rounds, n_drafted ? 100.0 * (double)n_accepted / (double)n_drafted : 0.0, model_mtp_experts_used(m));
+        fprintf(stderr, "settings    context %d, batch %d, threads %d, %s\n", a.n_ctx, a.n_ubatch, a.n_threads, a.gpu ? "gpu" : "cpu");
         print_stats(m, t0, t_load, &s0, &s1, &s2, n_ids, n_gen);
         if (a.mem_target_gib > 0)
             fprintf(stderr, "governor    target %.1f GiB, cache now %.2f GiB, lowest %.2f GiB, %d shrinks, %d grows, highest process memory seen %.2f GiB\n",
@@ -725,5 +787,8 @@ int main(int argc, char **argv) {
     model_free(m);
     tokenizer_free(tk);
     gguf_close(g);
+    profile_free(cfg_file);
+    cfgvals_free(&cv);
+    free(model_copy);
     return 0;
 }

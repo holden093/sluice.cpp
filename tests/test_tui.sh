@@ -11,6 +11,7 @@ fast=0
 model=""
 build="build"
 if [ "${1:-}" = "--fast" ]; then fast=1; build=${2:-build}; else model=${1:-}; build=${2:-build}; fi
+. "$(dirname "${BASH_SOURCE[0]}")/isolate_config.sh"
 if [ "$fast" -eq 0 ] && [ -z "$model" ]; then
     echo "usage: tests/test_tui.sh <model.gguf> [build dir] | tests/test_tui.sh --fast [build dir]" >&2
     exit 1
@@ -54,7 +55,7 @@ if [ "$fast" -eq 1 ]; then
     python3 -I "$here/pty_drive.py" tui_dumb "$S" "$NO_MODEL" "$out" | tee "$out/pty_tui_dumb.log"
     check "pty tui_dumb" "${PIPESTATUS[0]}"
 else
-    for sc in tui_layout tui_restore:quit tui_restore:eof tui_restore:ctrlc tui_restore:sigterm tui_restore:sighup tui_restore:segv tui_restore:die tui_winch tui_input tui_scroll tui_esc tui_gap tui_never tui_keyc0:esc tui_keyc0:ss3 tui_keyc0:csi tui_paste_cross \
+    for sc in tui_config tui_layout tui_restore:quit tui_restore:eof tui_restore:ctrlc tui_restore:sigterm tui_restore:sighup tui_restore:segv tui_restore:die tui_winch tui_input tui_scroll tui_esc tui_gap tui_never tui_keyc0:esc tui_keyc0:ss3 tui_keyc0:csi tui_paste_cross \
               tui_ctrlc_drop tui_ctrlc_keep tui_equal tui_equal:think \
               tui_md tui_md_stream tui_think tui_typed tui_chips tui_names tui_panels tui_keyhelp tui_mouse tui_stderr tui_leak:ctrlc tui_leak:sigint tui_reset:cmd tui_reset:ctrlr tui_utf8 tui_stderr:burst tui_stderr:marks tui_smallpanel tui_tools:off tui_tools:auto tui_tools:ask tui_tools:e2e tui_tools:ctrlc tui_pollgap; do
         python3 -I "$here/pty_drive.py" "$sc" "$S" "$model" "$out" | tee "$out/pty_${sc/:/_}.log"

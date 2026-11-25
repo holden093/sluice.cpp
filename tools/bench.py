@@ -77,6 +77,19 @@ def package_temp():
     return 0.0
 
 
+def isolated_env():
+    """The environment every run gets: an empty XDG_CONFIG_HOME, so a user's ~/.config/sluice/config cannot change what is measured, even for a
+    binary that predates --no-config (the commands also carry --no-config)."""
+    d = os.path.abspath(f"{OUT}/xdg-empty")
+    os.makedirs(d, exist_ok=True)
+    return {"XDG_CONFIG_HOME": d}
+
+
+def with_binary(path, cmd):
+    """cmd run by another (older) binary: it may not know --no-config, the isolated environment covers it."""
+    return [path] + [a for a in cmd[1:] if a != "--no-config"]
+
+
 def ensure_ids(name):
     """Token ids of a bench prompt, or a first-N slice written as name@N.
     An explicit path ending in .ids is used as it stands, and must exist."""
@@ -90,7 +103,7 @@ def ensure_ids(name):
     if not os.path.exists(path):
         src = f"{OUT}/{base}.full.ids"
         if not os.path.exists(src):
-            subprocess.run([SLUICE, "-m", MODEL, "-f", f"{BENCH}/{base}.txt", "--dump-tokens", src], check=True)
+            subprocess.run([SLUICE, "--no-config", "-m", MODEL, "-f", f"{BENCH}/{base}.txt", "--dump-tokens", src], check=True, env={**os.environ, **isolated_env()})
         ids = open(src).read().split()
         if count:
             ids = ids[: int(count)]
@@ -100,7 +113,7 @@ def ensure_ids(name):
 
 
 def engine_cmd(prompt, n=300, cache=8192, ctx=4096, ubatch=512, extra=(), ignore_eos=False):
-    cmd = [SLUICE, "-m", MODEL, "--tokens", ensure_ids(prompt), "-n", str(n), "--temp", "0", "-c", str(ctx),
+    cmd = [SLUICE, "--no-config", "-m", MODEL, "--tokens", ensure_ids(prompt), "-n", str(n), "--temp", "0", "-c", str(ctx),
            "-b", str(ubatch), "--cache-mib", str(cache), "--stats"]
     if ignore_eos:
         cmd.append("--ignore-eos")
@@ -166,7 +179,7 @@ def run_one(cmd, env=None):
     os.makedirs(OUT, exist_ok=True)
     err_path = f"{OUT}/last.err"
     with open(err_path, "w") as err, open(os.devnull, "w") as null:
-        p = subprocess.Popen(cmd, stdout=null, stderr=err, env={**os.environ, **(env or {})})
+        p = subprocess.Popen(cmd, stdout=null, stderr=err, env={**os.environ, **(env or {}), **isolated_env()})
         # MemAvailable watchdog (tools/memwatch.py): kills this run below 3 GiB; BENCH_MEMWATCH=0 turns it off
         w = memwatch.Watch(p.kill, float(os.environ.get("BENCH_MEMWATCH_GIB", "3"))) if os.environ.get("BENCH_MEMWATCH", "1") != "0" else None
         _, status, ru = os.wait4(p.pid, 0)
@@ -195,7 +208,7 @@ def run_matrix(name, settings, reps, keys):
     pairs = []
     for s in settings:
         if base and s[1][0] == SLUICE:
-            pairs.append([s, (s[0] + " (base)", [base] + s[1][1:], *s[2:])])
+            pairs.append([s, (s[0] + " (base)", with_binary(base, s[1]), *s[2:])])
         else:
             pairs.append([s])
     check_power(f"before {name}")
@@ -313,7 +326,7 @@ def exp_preload_full(reps):
 def exp_long(reps):
     # Prompt throughput, long prompt, warm, against an older binary at build-base/b/sluice.
     cmd = engine_cmd("long", 1, 16000, 4096, 512, ["--warm-tokens", 1314], True)
-    run_matrix("long", [("base", ["build-base/b/sluice"] + cmd[1:], None), ("current", cmd, None)], reps,
+    run_matrix("long", [("base", with_binary("build-base/b/sluice", cmd), None), ("current", cmd, None)], reps,
                ["prompt_tps", "p:experts", "p:deltanet", "p:attention", "p:shared", "p:routing", "p:(pool wait)"])
 
 
@@ -321,7 +334,7 @@ def exp_ctx_compare(reps):
     settings = []
     for ctx in (8192, 32768, 131072):
         cmd = engine_cmd("code", 40, 8192, ctx + 512, 512, ["--warm-tokens", 200, "--bench-fill-context", ctx], True)
-        settings.append((f"base {ctx}", ["build-base/b/sluice"] + cmd[1:], None))
+        settings.append((f"base {ctx}", with_binary("build-base/b/sluice", cmd), None))
         settings.append((f"current {ctx}", cmd, None))
     run_matrix("ctx_compare", settings, reps, ["gen_tps", "gms:attention", "gms:(attn scan)", "gms:(pool wait)"])
 
@@ -371,7 +384,7 @@ def exp_final(reps):
 def exp_compare(reps):
     # Generation against an older binary at build-base/b/sluice, same settings, warm.
     cmd = engine_cmd("code", 100, 8192, 4096, 512, ["--warm-tokens", 200], True)
-    run_matrix("compare", [("base", ["build-base/b/sluice"] + cmd[1:], None), ("current", cmd, None)], reps, ["gen_tps", "gen_hit", "prompt_tps"])
+    run_matrix("compare", [("base", with_binary("build-base/b/sluice", cmd), None), ("current", cmd, None)], reps, ["gen_tps", "gen_hit", "prompt_tps"])
 
 
 REAL8K = "build/igpu/real8k.ids"  # 8,192 real ids (Phase 9); fixed, do not regenerate

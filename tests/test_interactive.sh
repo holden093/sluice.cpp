@@ -6,6 +6,7 @@
 set -u
 model=$1
 build=${2:-build}
+. "$(dirname "${BASH_SOURCE[0]}")/isolate_config.sh"
 here=$(cd "$(dirname "$0")" && pwd)
 out=$build/interactive
 rm -rf "$out"
@@ -215,7 +216,7 @@ cmp "$out/mt0.out" "$out/mt1.out" && cmp "$out/mt0.ids" "$out/mt1.ids" && ! grep
 check "SLUICE_TEST_MEM_TRACE prints the import counters after each turn and changes nothing else" $?
 
 # 12. Status bar and signals under a pseudo-terminal (the two signal cases repeat: a race shows up as a miss)
-for sc in bar sigint_reply sigint_coder sigint_prompt sigint_prompt sigint_prompt sigint_prompt sigint_prompt sigterm sighup status_off dumb winch winch winch winch winch warn90 die prefill_int; do
+for sc in bar sigint_reply sigint_coder sigint_prompt sigint_prompt sigint_prompt sigint_prompt sigint_prompt sigterm sighup status_off status_cfg status_cfg_flag dumb winch winch winch winch winch warn90 die prefill_int; do
     python3 -I "$here/pty_drive.py" "$sc" "$S" "$model" "$out" | tee "$out/pty_$sc.log"
     check "pty $sc" "${PIPESTATUS[0]}"
 done

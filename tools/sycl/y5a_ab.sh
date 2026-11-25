@@ -14,7 +14,7 @@ for ((r = 0; r < reps; r++)); do
     label=${spec%%=*}; rest=${spec#*=}; eng=${rest%%:*}; envs=""
     [ "$rest" != "$eng" ] && envs=${rest#*:}
     f="$out/$label-$r"
-    ( [ -n "$envs" ] && export ${envs//,/ }; SLUICE_GPU_TIMING=1 $eng -m $M --tokens $ids -n 16 --temp 0 -c 131072 -b 2048 --cache-mib $cache --stats --ignore-eos --warm-tokens $warm $extra > $f.out 2> $f.err )
+    ( [ -n "$envs" ] && export ${envs//,/ }; XDG_CONFIG_HOME=/nonexistent-sluice-config SLUICE_GPU_TIMING=1 $eng -m $M --tokens $ids -n 16 --temp 0 -c 131072 -b 2048 --cache-mib $cache --stats --ignore-eos --warm-tokens $warm $extra > $f.out 2> $f.err )
     act=$(cat $fd/act_freq 2>/dev/null); thr=$(cat $fd/throttle/reasons 2>/dev/null | tr '\n' ' ')
     echo "$label r$r $(grep -E '^prompt  ' $f.err | head -1 | sed 's/prompt *//') load $(cut -d' ' -f1 /proc/loadavg) act_freq_after=$act throttle=$thr"
   done

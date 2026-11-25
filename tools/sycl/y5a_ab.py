@@ -76,7 +76,7 @@ for r in range(reps):
             if float(load) > 3: print(f"# load average {load} > 3 before {f}: loaded block", flush=True)
             with open(f + ".out", "w") as o, open(f + ".err", "w") as e:
                 subprocess.run([eng, "-m", M, "--tokens", ids, "-n", os.environ.get("AB_N", "16"), "--temp", "0", "-c", "131072", "-b", "2048", "--cache-mib", os.environ.get("AB_CACHE", "8192"),
-                                "--stats", "--ignore-eos"] + extra + os.environ.get("AB_EXTRA", "").split(), stdout=o, stderr=e, env={**env0, **ev})
+                                "--stats", "--ignore-eos"] + extra + os.environ.get("AB_EXTRA", "").split(), stdout=o, stderr=e, env={**env0, "XDG_CONFIG_HOME": "/nonexistent-sluice-config", **ev})  # no user config file in a measurement
             stop[0] = True; th.join()
             load_after = open("/proc/loadavg").read().split()[0]
             err = open(f + ".err").read()

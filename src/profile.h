@@ -31,6 +31,17 @@ typedef struct {
 
 typedef struct profile profile;
 
+// The config file (docs/runbook.md section 16): the profile syntax with its own keys. The first eight keys are the settings of the PK_ numbers.
+enum {
+    CK_TEMP = PK_TEMP, CK_TOP_K, CK_TOP_P, CK_MIN_P, CK_PRESENCE, CK_DRAFT_MAX, CK_CACHE_MIB, CK_THINK,
+    CK_MODEL = PK_N_NUM, CK_PRESET, CK_CTX, CK_BATCH, CK_THREADS, CK_DEVICE, CK_MEM_TARGET_GIB, CK_TOOLS, CK_TOOLS_I, CK_TOOLS_MAX_CALLS, CK_TUI_MOUSE, CK_STATUS,
+    CK_N
+};
+// The values in force for one model: the top level, then the matching [model NAME] sections. src reads "config FILE:LINE"; strings are text (device, tools, preset, model with ~ expanded).
+typedef struct {
+    setting v[CK_N];
+} cfgvals;
+
 const char *profile_key_name(int key);
 
 // Parses profile text. NAME labels the text in errors, which read "NAME:LINE: message" (written to err; NULL is returned).
@@ -55,9 +66,22 @@ void settings_apply_gguf(settings *st, const gguf *g);
 // Resolves all layers for a model: the architecture profile <dir>/<general.architecture>.profile from the first of dirs that has it,
 // then <dir>/<arch>/<name>.profile for the first of basename-finetune, basename, size_label that exists. preset may be NULL.
 // Returns 0, or -1 with a message in err (a missing architecture profile, a parse error, an unknown preset with the available ones).
-int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const char *preset, settings *st, char *err, size_t errsz);
+// cfg (may be NULL) is the user's config file: it goes above every plain value and above the preset its own `preset` key names (a default), and below a preset chosen with `preset` (-P, /preset) and the flags, which main.c sets after.
+int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const char *preset, const cfgvals *cfg, settings *st, char *err, size_t errsz);
 // The same with the built-in search order: $SLUICE_PROFILE_DIR if set (only that), else <binary dir>/../share/sluice/profiles when it exists (the cmake --install layout), then the source tree's profiles/.
-int profile_resolve_default(const gguf *g, const char *preset, settings *st, char *err, size_t errsz);
+int profile_resolve_default(const gguf *g, const char *preset, const cfgvals *cfg, settings *st, char *err, size_t errsz);
+
+// Applies the numeric settings the config file names (sources "config FILE:LINE").
+void settings_apply_cfg(settings *st, const cfgvals *cfg);
+// The names a model is known by, most specific first: basename-finetune, basename, size_label (those the GGUF has). Used for the per-model profile and [model NAME] sections.
+int profile_model_names(const gguf *g, char names[3][512]);
+profile *config_parse(const char *text, const char *name, char *err, size_t errsz);
+// Reads a config file: PATH, or $XDG_CONFIG_HOME/sluice/config, else ~/.config/sluice/config when PATH is NULL. Returns 0 (parsed, *out set, used = the path), 1 (the default file does not exist: nothing to apply),
+// or -1 with a message in err (an explicit file that cannot be read, a parse error "FILE:LINE: message").
+int config_load(const char *path, char *used, size_t usedsz, profile **out, char *err, size_t errsz);
+// The effective values for a model whose names are names[0..n) (profile_model_names): top level, then the sections, the most specific name last.
+void config_effective(const profile *c, const char (*names)[512], int n_names, cfgvals *out);
+void cfgvals_free(cfgvals *cv);
 
 // One line per number and thinking: "  key  value <- source".
 void settings_print(const settings *st, FILE *f);

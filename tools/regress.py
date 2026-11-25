@@ -156,6 +156,11 @@ def power_word(word, why):
     return word
 
 
+def pl_readings(rows):
+    """The (PL1, PL2) read before each run followed by those read after each run, from the run records."""
+    return [(r["pl1_before_w"], r["pl2_before_w"]) for r in rows] + [(r["pl1_after_w"], r["pl2_after_w"]) for r in rows]
+
+
 def main():
     argv = sys.argv[1:]
     reps = int(argv[argv.index("--reps") + 1]) if "--reps" in argv else 3
@@ -200,7 +205,7 @@ def main():
         if label + " (base)" in results:
             basem[name] = summarize_metric([r[key] for r in results[label + " (base)"]])
     rows = [r for rs in results.values() for r in rs if not r["label"].endswith("(base)")]
-    readings = [(r["pl1_before_w"], r["pl2_before_w"]) for r in rows] + [(r["pl1_after_w"], r["pl2_after_w"]) for r in rows]
+    readings = pl_readings(rows)
     cond = {
         "pl_readings_w": readings,
         "date": time.strftime("%Y-%m-%d %H:%M:%S %z"),

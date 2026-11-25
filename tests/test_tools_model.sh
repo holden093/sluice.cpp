@@ -8,6 +8,7 @@
 set -u
 model=${1:-}
 build=${2:-build}
+. "$(dirname "${BASH_SOURCE[0]}")/isolate_config.sh"
 if [ -z "$model" ]; then echo "usage: tests/test_tools_model.sh <model.gguf> [build dir]" >&2; exit 1; fi
 S="$build/sluice"
 root=$(cd "$(dirname "$0")/.." && pwd) # the project: the tools read it, whatever the directory the test runs in

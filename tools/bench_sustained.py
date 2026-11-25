@@ -14,7 +14,11 @@ hours, log = float(sys.argv[1]), sys.argv[2]
 extra = sys.argv[3:]
 MODEL = os.environ.get("MODEL", "models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
 ids = "build/bench/sustained.ids"
-subprocess.run(["build/sluice", "-m", MODEL, "-f", "tests/data/bench/code.txt", "--dump-tokens", ids], check=True)
+# a user's config file must not change what is measured: --no-config, and an empty XDG_CONFIG_HOME for an older binary
+XDG_EMPTY = os.path.abspath("build/bench/xdg-empty")
+os.makedirs(XDG_EMPTY, exist_ok=True)
+ENV = dict(os.environ, XDG_CONFIG_HOME=XDG_EMPTY)
+subprocess.run(["build/sluice", "--no-config", "-m", MODEL, "-f", "tests/data/bench/code.txt", "--dump-tokens", ids], check=True, env=ENV)
 
 
 def temp():
@@ -40,8 +44,8 @@ with open(log, "a") as f:
     n = 0
     while time.time() - t0 < hours * 3600:
         n += 1
-        cmd = ["build/sluice", "-m", MODEL, "--tokens", ids, "-n", "1000", "--temp", "0", "--ignore-eos", "-c", "2048", "--stats"] + extra
-        p = subprocess.run(cmd, capture_output=True, text=True)
+        cmd = ["build/sluice", "--no-config", "-m", MODEL, "--tokens", ids, "-n", "1000", "--temp", "0", "--ignore-eos", "-c", "2048", "--stats"] + extra
+        p = subprocess.run(cmd, capture_output=True, text=True, env=ENV)
         if p.returncode:
             f.write(f"run {n} FAILED rc={p.returncode}: {p.stderr[-300:]}\n")
             f.flush()

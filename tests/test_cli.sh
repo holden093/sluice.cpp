@@ -3,6 +3,7 @@
 set -u
 model=$1
 build=${2:-build}
+. "$(dirname "${BASH_SOURCE[0]}")/isolate_config.sh"
 here=$(cd "$(dirname "$0")" && pwd)
 out=$build/cli
 mkdir -p "$out"

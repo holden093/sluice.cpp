@@ -1,20 +1,30 @@
 #include "profile.h"
 
+#include "model.h"
 #include "util.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-typedef enum { K_NUM, K_WHOLE, K_BOOL, K_STR } key_kind;
+typedef enum { K_NUM, K_WHOLE, K_BOOL, K_STR, K_NONNEG } key_kind;
 
-static const struct {
+// One key of a file format: profiles and the config file are parsed by the same loop with their own tables (docs/dev/profiles.md).
+typedef struct {
     const char *name;
     key_kind kind;
-} keys[PK_N] = {
+    int top_only;       // not allowed inside a section
+    int min1;           // K_WHOLE: at least 1
+    const char *choices; // K_STR: the allowed values, '|' separated (NULL: any text)
+    double max;         // numbers: the largest value allowed (0: no limit)
+} key_def;
+
+static const key_def keys[PK_N] = {
     [PK_TEMP] = {"temp", K_NUM},
     [PK_TOP_K] = {"top_k", K_WHOLE},
     [PK_TOP_P] = {"top_p", K_NUM},
@@ -53,18 +63,32 @@ static const struct {
 const char *profile_key_name(int key) { return keys[key].name; }
 
 typedef struct {
-    int preset; // -1 for the top level
+    int preset; // the section: -1 for the top level
     int key;
+    int line;
     double num;
     char *str;
 } pentry;
 
 struct profile {
-    char **presets;
+    char *name; // what the text was called, "NAME:LINE" in errors and sources
+    char **presets; // the sections: presets in a profile, model names in a config file
     int n_presets;
     pentry *e;
     int n_e;
 };
+
+typedef struct { const char *name, *why; } refused_key;
+
+// The two formats: `key = value` lines and `#` comment lines are the same; the key table and the one kind of section differ.
+typedef struct {
+    const key_def *keys;
+    int n_keys;
+    const char *section;      // the word in "[WORD NAME]"
+    const char *section_noun; // for "KEY is not allowed in a NOUN"
+    int str_top_only;         // string keys only at the top level
+    const refused_key *refused; // keys that are known but not allowed here, with the reason; terminated by a NULL name
+} grammar;
 
 static void fail(char *err, size_t errsz, const char *name, int line, const char *fmt, ...) __attribute__((format(printf, 5, 6)));
 static void fail(char *err, size_t errsz, const char *name, int line, const char *fmt, ...) {
@@ -97,13 +121,14 @@ static char *unescape(const char *s, char *bad) {
     return out;
 }
 
-static int find_key(const char *name) {
-    for (int i = 0; i < PK_N; i++) if (!strcmp(keys[i].name, name)) return i;
+static int find_key(const grammar *gr, const char *name) {
+    for (int i = 0; i < gr->n_keys; i++) if (!strcmp(gr->keys[i].name, name)) return i;
     return -1;
 }
 
 void profile_free(profile *p) {
     if (!p) return;
+    free(p->name);
     for (int i = 0; i < p->n_presets; i++) free(p->presets[i]);
     for (int i = 0; i < p->n_e; i++) free(p->e[i].str);
     free(p->presets);
@@ -119,8 +144,10 @@ int profile_find_preset(const profile *p, const char *name) {
     return -1;
 }
 
-profile *profile_parse(const char *text, const char *name, char *err, size_t errsz) {
+static profile *parse_text(const grammar *gr, const char *text, const char *name, char *err, size_t errsz) {
     profile *p = xcalloc(1, sizeof *p);
+    p->name = xstrdup(name);
+    const size_t slen = strlen(gr->section);
     int cap_e = 0, section = -1, line_no = 0;
     const char *cur = text;
     while (*cur) {
@@ -140,13 +167,13 @@ profile *profile_parse(const char *text, const char *name, char *err, size_t err
             if (!close || close[1]) { fail(err, errsz, name, line_no, "section header without ']'"); goto bad; }
             *close = 0;
             char *head = trim(s + 1);
-            if (strncmp(head, "preset", 6) || (head[6] && !isspace((unsigned char)head[6]))) {
+            if (strncmp(head, gr->section, slen) || (head[slen] && !isspace((unsigned char)head[slen]))) {
                 fail(err, errsz, name, line_no, "unknown section '[%s]'", head);
                 goto bad;
             }
-            char *pname = trim(head + 6);
-            if (!*pname) { fail(err, errsz, name, line_no, "preset name missing"); goto bad; }
-            if (profile_find_preset(p, pname) >= 0) { fail(err, errsz, name, line_no, "duplicate preset '%s'", pname); goto bad; }
+            char *pname = trim(head + slen);
+            if (!*pname) { fail(err, errsz, name, line_no, "%s name missing", gr->section); goto bad; }
+            if (profile_find_preset(p, pname) >= 0) { fail(err, errsz, name, line_no, "duplicate %s '%s'", gr->section, pname); goto bad; }
             p->presets = realloc(p->presets, (size_t)(p->n_presets + 1) * sizeof *p->presets);
             if (!p->presets) die("out of memory");
             p->presets[p->n_presets] = xstrdup(pname);
@@ -160,19 +187,36 @@ profile *profile_parse(const char *text, const char *name, char *err, size_t err
         *eq = 0;
         char *key = trim(s), *val = trim(eq + 1);
         if (!*key) { fail(err, errsz, name, line_no, "empty key"); goto bad; }
-        const int k = find_key(key);
-        if (k < 0) { fail(err, errsz, name, line_no, "unknown key '%s'", key); goto bad; }
-        if (section >= 0 && keys[k].kind == K_STR) { fail(err, errsz, name, line_no, "%s is not allowed in a preset", key); goto bad; }
+        const int k = find_key(gr, key);
+        if (k < 0) {
+            for (int i = 0; gr->refused && gr->refused[i].name; i++)
+                if (!strcmp(gr->refused[i].name, key)) { fail(err, errsz, name, line_no, "'%s' is a %s", key, gr->refused[i].why); goto bad; }
+            fail(err, errsz, name, line_no, "unknown key '%s'", key);
+            goto bad;
+        }
+        const key_def *kd = &gr->keys[k];
+        if (section >= 0 && ((gr->str_top_only && kd->kind == K_STR) || kd->top_only)) { fail(err, errsz, name, line_no, "%s is not allowed in a %s", key, gr->section_noun); goto bad; }
         for (int i = 0; i < p->n_e; i++)
             if (p->e[i].preset == section && p->e[i].key == k) { fail(err, errsz, name, line_no, "duplicate key '%s'", key); goto bad; }
         if (!*val) { fail(err, errsz, name, line_no, "%s: empty value", key); goto bad; }
 
-        pentry ent = {.preset = section, .key = k};
-        if (keys[k].kind == K_STR) {
+        pentry ent = {.preset = section, .key = k, .line = line_no};
+        if (kd->kind == K_STR && kd->choices) {
+            const size_t vl = strlen(val);
+            int ok = 0;
+            for (const char *c = kd->choices; *c && !ok;) {
+                const char *bar = strchr(c, '|');
+                const size_t cl = bar ? (size_t)(bar - c) : strlen(c);
+                if (cl == vl && !strncmp(c, val, cl)) ok = 1;
+                c += cl + (bar ? 1 : 0);
+            }
+            if (!ok) { fail(err, errsz, name, line_no, "%s: '%s' must be one of %s", key, val, kd->choices); goto bad; }
+            ent.str = xstrdup(val);
+        } else if (kd->kind == K_STR) {
             char bad_ch = 0;
             ent.str = unescape(val, &bad_ch);
             if (!ent.str) { fail(err, errsz, name, line_no, "%s: unknown escape '\\%c'", key, bad_ch); goto bad; }
-        } else if (keys[k].kind == K_BOOL) {
+        } else if (kd->kind == K_BOOL) {
             if (!strcmp(val, "on")) ent.num = 1;
             else if (!strcmp(val, "off")) ent.num = 0;
             else { fail(err, errsz, name, line_no, "%s: '%s' must be on or off", key, val); goto bad; }
@@ -180,10 +224,13 @@ profile *profile_parse(const char *text, const char *name, char *err, size_t err
             char *end;
             ent.num = strtod(val, &end);
             if (*end || !isfinite(ent.num)) { fail(err, errsz, name, line_no, "%s: '%s' is not a number", key, val); goto bad; }
-            if (keys[k].kind == K_WHOLE && (ent.num != floor(ent.num) || ent.num < 0)) {
+            if (kd->kind == K_WHOLE && (ent.num != floor(ent.num) || ent.num < 0)) {
                 fail(err, errsz, name, line_no, "%s: '%s' must be a whole number", key, val);
                 goto bad;
             }
+            if (kd->kind == K_WHOLE && kd->min1 && ent.num < 1) { fail(err, errsz, name, line_no, "%s: '%s' must be at least 1", key, val); goto bad; }
+            if (kd->kind == K_NONNEG && ent.num < 0) { fail(err, errsz, name, line_no, "%s: '%s' must not be negative", key, val); goto bad; }
+            if (kd->max > 0 && ent.num > kd->max) { fail(err, errsz, name, line_no, "%s: '%s' must be at most %.0f", key, val, kd->max); goto bad; }
         }
         if (p->n_e == cap_e) {
             cap_e = cap_e ? 2 * cap_e : 32;
@@ -200,6 +247,10 @@ profile *profile_parse(const char *text, const char *name, char *err, size_t err
     }
     return p;
 }
+
+static const grammar profile_grammar = {keys, PK_N, "preset", "preset", 1, NULL};
+
+profile *profile_parse(const char *text, const char *name, char *err, size_t errsz) { return parse_text(&profile_grammar, text, name, err, errsz); }
 
 void settings_set_num(settings *st, int key, double v, const char *src) {
     setting *s = &st->v[key];
@@ -266,6 +317,113 @@ void settings_apply_gguf(settings *st, const gguf *g) {
     }
 }
 
+// ---- the config file (docs/runbook.md section 16): the profile syntax with its own keys and [model NAME] sections
+
+// Limits: the whole-number keys fit an int (the values are converted without overflow), cache_mib and mem_target_gib are far above any memory, draft_max is the model's limit.
+#define CKEY(id, nm, ...) [id] = {nm, __VA_ARGS__}
+#define CK_GIB_MAX (1 << 20)
+#define CK_MIB_MAX (1 << 30)
+static const key_def config_keys[CK_N] = {
+    CKEY(CK_TEMP, "temp", K_NUM), CKEY(CK_TOP_K, "top_k", K_WHOLE, 0, 0, NULL, INT_MAX), CKEY(CK_TOP_P, "top_p", K_NUM), CKEY(CK_MIN_P, "min_p", K_NUM),
+    CKEY(CK_PRESENCE, "presence_penalty", K_NUM), CKEY(CK_DRAFT_MAX, "draft_max", K_WHOLE, 0, 0, NULL, MODEL_MAX_DRAFT), CKEY(CK_CACHE_MIB, "cache_mib", K_WHOLE, 0, 0, NULL, CK_MIB_MAX),
+    CKEY(CK_THINK, "think", K_BOOL),
+    CKEY(CK_MODEL, "model", K_STR, 1), CKEY(CK_PRESET, "preset", K_STR), CKEY(CK_CTX, "ctx", K_WHOLE, 0, 1, NULL, INT_MAX), CKEY(CK_BATCH, "batch", K_WHOLE, 0, 1, NULL, INT_MAX),
+    CKEY(CK_THREADS, "threads", K_WHOLE, 0, 1, NULL, INT_MAX), CKEY(CK_DEVICE, "device", K_STR, 0, 0, "gpu|cpu"), CKEY(CK_MEM_TARGET_GIB, "mem_target_gib", K_NONNEG, 0, 0, NULL, CK_GIB_MAX),
+    CKEY(CK_TOOLS, "tools", K_STR, 0, 0, "off|ask|auto"), CKEY(CK_TOOLS_I, "tools_i", K_STR, 0, 0, "off|ask|auto"), CKEY(CK_TOOLS_MAX_CALLS, "tools_max_calls", K_WHOLE, 0, 1, NULL, INT_MAX),
+    CKEY(CK_TUI_MOUSE, "tui_mouse", K_BOOL), CKEY(CK_STATUS, "status", K_BOOL),
+};
+#undef CKEY
+
+#define PER_RUN "per-run option; give it on the command line"
+#define BENCH "test or benchmark switch; give it on the command line"
+static const refused_key config_refused[] = {
+    {"p", PER_RUN}, {"f", PER_RUN}, {"n", PER_RUN}, {"prompt", PER_RUN}, {"tokens", PER_RUN}, {"chat", PER_RUN}, {"seed", PER_RUN}, {"system", PER_RUN},
+    {"dump_tokens", PER_RUN}, {"dump_logits", PER_RUN}, {"dump_layers", PER_RUN}, {"dump_experts", PER_RUN}, {"dump_attn", PER_RUN}, {"dump_attn_from", PER_RUN},
+    {"dump_kv", PER_RUN}, {"dump_mtp", PER_RUN}, {"prompt_cache", PER_RUN}, {"expert_counts", PER_RUN}, {"preload_mib", PER_RUN}, {"stats", PER_RUN}, {"warm_tokens", PER_RUN},
+    {"bench_fill_context", BENCH}, {"ignore_eos", BENCH},
+    {"tools_root", "per-run option (it widens what the model may read); give it on the command line"},
+    {NULL, NULL},
+};
+static const grammar config_grammar = {config_keys, CK_N, "model", "[model] section", 0, config_refused};
+
+profile *config_parse(const char *text, const char *name, char *err, size_t errsz) { return parse_text(&config_grammar, text, name, err, errsz); }
+
+static void cfg_set(cfgvals *out, const profile *c, const pentry *e) {
+    setting *s = &out->v[e->key];
+    free(s->str);
+    s->str = e->str ? xstrdup(e->str) : NULL;
+    s->num = e->num;
+    s->set = 1;
+    snprintf(s->src, sizeof s->src, "config %s:%d", c->name, e->line);
+}
+
+void config_effective(const profile *c, const char (*names)[512], int n_names, cfgvals *out) {
+    memset(out, 0, sizeof *out);
+    for (int i = 0; i < c->n_e; i++)
+        if (c->e[i].preset < 0) cfg_set(out, c, &c->e[i]);
+    // the least specific name first, so the most specific section (basename-finetune) has the last word, as with the per-model profile files
+    for (int ni = n_names - 1; ni >= 0; ni--) {
+        const int sec = profile_find_preset(c, names[ni]);
+        if (sec < 0) continue;
+        for (int i = 0; i < c->n_e; i++)
+            if (c->e[i].preset == sec) cfg_set(out, c, &c->e[i]);
+    }
+    setting *m = &out->v[CK_MODEL];
+    const char *home = getenv("HOME");
+    if (m->str && m->str[0] == '~' && (m->str[1] == '/' || !m->str[1]) && home && *home) {
+        char *full = xmalloc(strlen(home) + strlen(m->str));
+        sprintf(full, "%s%s", home, m->str + 1);
+        free(m->str);
+        m->str = full;
+    }
+}
+
+void cfgvals_free(cfgvals *cv) {
+    for (int i = 0; i < CK_N; i++) free(cv->v[i].str);
+    memset(cv, 0, sizeof *cv);
+}
+
+void settings_apply_cfg(settings *st, const cfgvals *cfg) {
+    for (int i = 0; i < PK_N_NUM; i++)
+        if (cfg->v[i].set) settings_set_num(st, i, cfg->v[i].num, cfg->v[i].src);
+}
+
+int config_load(const char *path, char *used, size_t usedsz, profile **out, char *err, size_t errsz) {
+    *out = NULL;
+    used[0] = 0;
+    const int explicit = path != NULL;
+    char dflt[4096];
+    if (!explicit) {
+        const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+        if (xdg && *xdg) snprintf(dflt, sizeof dflt, "%s/sluice/config", xdg);
+        else if (home && *home) snprintf(dflt, sizeof dflt, "%s/.config/sluice/config", home);
+        else return 1;
+        path = dflt;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (!explicit && errno == ENOENT) return 1;
+        snprintf(err, errsz, "cannot read config file %s: %s", path, strerror(errno));
+        return -1;
+    }
+    char *text = NULL;
+    size_t n = 0, cap = 0;
+    for (;;) {
+        if (n + 4096 + 1 > cap) { cap = cap ? 2 * cap : 8192; text = realloc(text, cap); if (!text) die("out of memory"); }
+        const size_t got = fread(text + n, 1, 4096, f);
+        n += got;
+        if (got < 4096) break;
+    }
+    const int bad = ferror(f);
+    fclose(f);
+    if (bad) { free(text); snprintf(err, errsz, "cannot read config file %s", path); return -1; }
+    text[n] = 0;
+    snprintf(used, usedsz, "%s", path);
+    *out = config_parse(text, path, err, errsz);
+    free(text);
+    return *out ? 0 : -1;
+}
+
 static char *read_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -290,6 +448,15 @@ static void list_presets(const profile *p, char *out, size_t cap) {
     if (!p->n_presets) snprintf(out, cap, "none");
 }
 
+// A preset: the architecture profile's section, then the per-model profile's section of the same name.
+static void apply_preset(settings *st, const profile *arch_p, const profile *model_p, const char *name, const char *arch_path, const char *model_path) {
+    settings_apply(st, arch_p, profile_find_preset(arch_p, name), arch_path);
+    if (model_p) {
+        const int mi = profile_find_preset(model_p, name);
+        if (mi >= 0) settings_apply(st, model_p, mi, model_path);
+    }
+}
+
 // The presets of the architecture profile that profile_resolve parsed last (what -P and /preset accept), kept for the preset picker of the full-screen interface.
 static char **resolved_presets;
 static int n_resolved_presets;
@@ -303,10 +470,21 @@ static void record_presets(const profile *p) {
 int profile_resolved_n_presets(void) { return n_resolved_presets; }
 const char *profile_resolved_preset_name(int i) { return i >= 0 && i < n_resolved_presets ? resolved_presets[i] : NULL; }
 
-int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const char *preset, settings *st, char *err, size_t errsz) {
+int profile_model_names(const gguf *g, char names[3][512]) {
+    char *basename = gguf_string(g, "general.basename"), *size_label = gguf_string(g, "general.size_label"), *finetune = gguf_string(g, "general.finetune");
+    int n = 0;
+    if (basename && finetune) snprintf(names[n++], 512, "%s-%s", basename, finetune);
+    if (basename) snprintf(names[n++], 512, "%s", basename);
+    if (size_label) snprintf(names[n++], 512, "%s", size_label);
+    free(basename);
+    free(size_label);
+    free(finetune);
+    return n;
+}
+
+int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const char *preset, const cfgvals *cfg, settings *st, char *err, size_t errsz) {
     settings_init(st);
     char *arch = gguf_string(g, "general.architecture");
-    char *basename = gguf_string(g, "general.basename"), *size_label = gguf_string(g, "general.size_label"), *finetune = gguf_string(g, "general.finetune");
     profile *arch_p = NULL, *model_p = NULL;
     char *text = NULL, *model_dir = NULL, model_label[2048], arch_label[1100], path[4200], arch_path[4200], model_path[4200];
     int rc = -1;
@@ -338,10 +516,7 @@ int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const ch
 
     // The per-model profile: the first of basename-finetune, basename, size_label that exists.
     char cand[3][512];
-    int n_cand = 0;
-    if (basename && finetune) snprintf(cand[n_cand++], sizeof cand[0], "%s-%s", basename, finetune);
-    if (basename) snprintf(cand[n_cand++], sizeof cand[0], "%s", basename);
-    if (size_label) snprintf(cand[n_cand++], sizeof cand[0], "%s", size_label);
+    const int n_cand = profile_model_names(g, cand);
     for (int i = 0; i < n_cand && !text; i++) {
         if (!safe_name(cand[i])) continue;
         snprintf(model_label, sizeof model_label, "%s/%s.profile", arch, cand[i]);
@@ -370,23 +545,24 @@ int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const ch
         }
     }
 
+    // The preset the config file names is a default: it sits below what the config itself says. A preset chosen with -P or /preset sits above the config.
+    const char *cfg_preset = cfg && cfg->v[CK_PRESET].set ? cfg->v[CK_PRESET].str : NULL;
+    if (cfg_preset && profile_find_preset(arch_p, cfg_preset) < 0) {
+        char avail[1024];
+        list_presets(arch_p, avail, sizeof avail);
+        snprintf(err, errsz, "%s: unknown preset '%s' for architecture '%s'; available: %s", cfg->v[CK_PRESET].src, cfg_preset, arch, avail);
+        goto done;
+    }
     settings_apply(st, arch_p, -1, arch_path);
     settings_apply_gguf(st, g);
     if (model_p) settings_apply(st, model_p, -1, model_path);
-    if (pi >= 0) {
-        settings_apply(st, arch_p, pi, arch_path);
-        if (model_p) {
-            const int mi = profile_find_preset(model_p, preset);
-            if (mi >= 0) settings_apply(st, model_p, mi, model_path);
-        }
-    }
+    if (cfg_preset) apply_preset(st, arch_p, model_p, cfg_preset, arch_path, model_path);
+    if (cfg) settings_apply_cfg(st, cfg); // the user's config file: above every plain value and the preset it names, below a chosen preset and the flags
+    if (pi >= 0) apply_preset(st, arch_p, model_p, preset, arch_path, model_path);
     rc = 0;
 done:
     if (rc) settings_free(st);
     free(arch);
-    free(basename);
-    free(size_label);
-    free(finetune);
     free(text);
     free(model_dir);
     profile_free(arch_p);
@@ -394,9 +570,9 @@ done:
     return rc;
 }
 
-int profile_resolve_default(const gguf *g, const char *preset, settings *st, char *err, size_t errsz) {
+int profile_resolve_default(const gguf *g, const char *preset, const cfgvals *cfg, settings *st, char *err, size_t errsz) {
     const char *env = getenv("SLUICE_PROFILE_DIR");
-    if (env && *env) return profile_resolve(g, &env, 1, preset, st, err, errsz);
+    if (env && *env) return profile_resolve(g, &env, 1, preset, cfg, st, err, errsz);
     // The installed layout is <prefix>/bin/sluice and <prefix>/share/sluice/profiles; a build-tree binary has no such sibling directory.
     char installed[4096];
     const char *dirs[2];
@@ -417,7 +593,7 @@ int profile_resolve_default(const gguf *g, const char *preset, settings *st, cha
         }
     }
     dirs[n++] = SLUICE_PROFILE_SRC_DIR;
-    return profile_resolve(g, dirs, n, preset, st, err, errsz);
+    return profile_resolve(g, dirs, n, preset, cfg, st, err, errsz);
 }
 
 void settings_print(const settings *st, FILE *f) {

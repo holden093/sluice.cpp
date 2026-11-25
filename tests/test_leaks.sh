@@ -7,6 +7,7 @@
 set -u
 model=$1
 build=${2:-build}
+. "$(dirname "${BASH_SOURCE[0]}")/isolate_config.sh"
 out=$build/leaks
 rm -rf "$out"
 mkdir -p "$out"
@@ -45,6 +46,21 @@ session drop_short 'Name a color.\nName a number.\nName another one.\n' SLUICE_T
 session drop_twice "Name a color.\n$LONG one.\n$LONG two.\nName another one.\n" SLUICE_TEST_INTERRUPT_PREFILL=3 -- -b 24 --draft-max 2
 session tools 'Name a color.\n/tool list_dir path=.\n/tool read_file path=README.md max_lines=3\n/tool find_files pattern=*.md\n/tool search text=sluice path=.\n/reset\nName a color.\n' -- --tools auto --tools-root "$(cd "$(dirname "$0")/.." && pwd)"
 session full 'Name a color.\nName another one.\n' -- -c 40 --ignore-eos -n 30
+
+# a session started from a config file (model, preset and sampling from the file, a [model] section that does not match): its allocations are freed too
+cat >"$out/leaks.conf" <<EOF
+model = $model
+preset = coder
+temp = 0
+ctx = 4096
+cache_mib = 2048
+tools_i = auto
+[model Some-Other-Model]
+temp = 0.5
+EOF
+printf '%b' 'Name a color.\n/preset planner\nName a number.\n/stats\n' | "$S" --config "$out/leaks.conf" -i --stats --think off -n 6 >"$out/config.out" 2>"$out/config.err"
+rc=$?
+if [ $rc -eq 0 ] && grep -q "^sluice: config $out/leaks.conf\$" "$out/config.err" && ! grep -Eq 'Sanitizer|ERROR: ' "$out/config.err"; then echo "config: PASS"; else echo "config: FAIL (exit $rc, see $out/config.err)"; fail=1; fi
 
 # Not covered on purpose: the one-shot runs (no -i) keep the tokenizer, the settings and the profile until the process ends and free none of
 # them (one allocation each, ~100 MiB in all, no per-turn growth: there are no turns); only the -i session, which a user leaves open, is checked.

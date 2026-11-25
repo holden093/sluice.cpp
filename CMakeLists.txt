@@ -258,6 +258,7 @@ if(SLUICE_TEST_MODEL)
     target_link_libraries(test_prompt_cache PRIVATE sluicecore)
     add_test(NAME prompt_cache COMMAND test_prompt_cache ${SLUICE_TEST_MODEL})
     add_test(NAME presets COMMAND ${CMAKE_SOURCE_DIR}/tests/test_presets.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+    add_test(NAME config COMMAND ${CMAKE_SOURCE_DIR}/tests/test_config.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     add_test(NAME install_profiles COMMAND ${CMAKE_SOURCE_DIR}/tests/test_install.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     add_test(NAME draft62 COMMAND ${CMAKE_SOURCE_DIR}/tests/test_draft62.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     add_test(NAME cli
@@ -322,7 +323,7 @@ endif()
 # Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook.md section 8) share
 # one lock, so `ctest -j` never runs two of them at the same time (four together were OOM-killed on the 32 GiB machine). The light
 # tests (names, cmake_config, gpu_present, expert_cache, sampler, governor, kernels, io_probe) still run in parallel.
-foreach(t reference reference_gpu rollback prompt_cache cli interactive tools_model tui draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
+foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES RESOURCE_LOCK model)
     endif()

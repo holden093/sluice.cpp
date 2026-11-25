@@ -8,6 +8,7 @@
 set -eu
 model=$1
 build=${2:-build}
+. "$(dirname "${BASH_SOURCE[0]}")/isolate_config.sh"
 VERIFY_SLUICE_ARGS=${3:-${VERIFY_SLUICE_ARGS:-}}
 here=$(cd "$(dirname "$0")" && pwd)
 if [[ " $VERIFY_SLUICE_ARGS " != *" --cpu "* ]]; then

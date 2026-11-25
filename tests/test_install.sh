@@ -4,6 +4,7 @@
 set -u
 model=$(realpath "$1")
 build=$(cd "${2:-build}" && pwd)
+. "$(dirname "${BASH_SOURCE[0]}")/isolate_config.sh"
 work=$build/install_check
 rm -rf "$work"
 mkdir -p "$work"

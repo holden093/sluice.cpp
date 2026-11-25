@@ -19,6 +19,8 @@ def spawn(extra, env_extra=None):
         del env["SLUICE_PROFILE_DIR"]
     env.update(env_extra or {})
     argv = [sluice, "-m", MODEL_ARG, FLAG, "-P", "chat", "--temp", "0", "-c", "4096", "--cache-mib", "4096"] + ([] if "--tools" in extra else ["--tools", "off"]) + extra
+    if scenario == "tui_config":  # no -m, -P, -c, --cache-mib, --tools: all of it comes from the config file
+        argv = [sluice, FLAG, "--config", os.path.join(outdir, "tui.conf")] + extra
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
@@ -399,8 +401,11 @@ elif scenario in ("sigterm", "sighup"):
     if st is None or not os.WIFSIGNALED(st) or os.WTERMSIG(st) != sig: result(False, "not killed by the signal: %r" % st)
     result(s.out.endswith(RESTORE), "terminal not restored: %r" % s.out[-60:])
 
-elif scenario in ("status_off", "dumb"):
-    extra = ["-n", "4"] + (["--status", "off"] if scenario == "status_off" else [])
+elif scenario in ("status_off", "dumb", "status_cfg", "status_cfg_flag"):
+    # status_cfg: `status = off` in the config file switches the bar off like --status off; status_cfg_flag: --status on beats the config
+    cfgpath = os.path.join(outdir, "status.conf")
+    open(cfgpath, "w").write("status = off\n")
+    extra = ["-n", "4"] + (["--status", "off"] if scenario == "status_off" else ["--config", cfgpath] + (["--status", "on"] if scenario == "status_cfg_flag" else []) if scenario.startswith("status_cfg") else [])
     s = Session(extra, {"TERM": "dumb"} if scenario == "dumb" else None)
     if not s.wait_for(b"/help lists") or not s.wait_for(b"> "): result(False, "no prompt")
     s.send(b"Say hi.\r")
@@ -409,6 +414,8 @@ elif scenario in ("status_off", "dumb"):
     s.send(b"/quit\r")
     st = s.finish()
     if st is None or not os.WIFEXITED(st): result(False, "no clean exit")
+    if scenario == "status_cfg_flag":
+        result(SET_REGION in s.out, "--status on did not beat the config's status = off: no status bar")
     result(b"\x1b" not in s.out, "escape sequences in the output: %r" % s.out[s.out.index(b"\x1b"):][:40] if b"\x1b" in s.out else "")
 
 elif scenario == "winch":
@@ -1126,6 +1133,33 @@ if scenario == "tui_dumb":
     if b"Use -i for interactive mode" not in s.out: bad.append("no message naming -i: %r" % s.out[-200:])
     if b"nonexistent" in s.out: bad.append("the model file was opened")
     if ALT_ON in s.out: bad.append("alternate screen entered")
+    result(not bad, "; ".join(bad))
+
+elif scenario == "tui_config":
+    # --tui starts without -m: model, context, cache, sampling, thinking, mouse and tools come from the config file; /settings names it as the source
+    open(os.path.join(outdir, "tui.conf"), "w").write("model = %s\ntemp = 0\nctx = 4096\ncache_mib = 4096\nthink = off\ntools = ask\ntools_i = off\ntui_mouse = off\n" % model)
+    s = tui_start(["-n", "6"])
+    bad = []
+    L = screen_of(s).lines()
+    if "context 4,096 tokens" not in L[0]: bad.append("no 4,096 context line at the top: %r" % L[0])
+    if "ctx 0/4,096" not in L[BAR_ROW]: bad.append("bar %r" % L[BAR_ROW])
+    if b"\x1b[?1000h" in s.out or b"\x1b[?1006h" in s.out: bad.append("tui_mouse = off in the config still switched mouse reporting on")
+    s.send(b"/settings\r")
+    settle(s, 0.5)
+    text = "\n".join(screen_of(s).lines())
+    if "<- config" not in text or "tui.conf:2" not in text: bad.append("/settings does not name the config file as a source: %r" % text[-400:])
+    s.send(b"\x1b")
+    settle(s, 0.3)
+    # tools = ask is the --tui mode (tools_i = off is the -i mode): a call asks for approval. Mutant tools <-> tools_i: no prompt (auto runs it) 
+    mark = len(s.out)
+    s.send(b"/tool list_dir path=.\r")
+    if not s.wait_for(b"allow this call?", start=mark, timeout=30): bad.append("tools = ask in the config: no approval prompt in --tui")
+    s.send(b"n")
+    settle(s, 0.8)
+    s.send(b"\x1b")
+    settle(s, 0.5)
+    s.send(b"/quit\r")
+    tui_end(s, bad)
     result(not bad, "; ".join(bad))
 
 elif scenario == "tui_layout":

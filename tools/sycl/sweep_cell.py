@@ -112,6 +112,20 @@ def read_pl():
             d["%s_%s_w" % (n, key)] = int(v) // 1000000 if v.isdigit() else None
     return d
 
+def engine_args(engine, explicit_bin, ids, warm, n, ctx, cacheargs, draft, extra):
+    """The sluice command line of a cell. --no-config keeps the user's ~/.config/sluice/config out of the sweep (sweep_power.sh runs this as `sudo -u USER -H`, which
+    keeps HOME); an explicit --bin may be a binary that predates the option, which child_env covers."""
+    return [engine] + ([] if explicit_bin else ["--no-config"]) + ["-m", MODEL, "--tokens", os.path.join(REPO, ids), "--warm-tokens", str(warm), "-n", str(n), "--temp", "0"] + ctx + cacheargs + [
+        "--stats", "--ignore-eos", "--draft-max", str(draft)] + extra
+
+
+def child_env(outdir):
+    """The environment of sluice: an empty XDG_CONFIG_HOME (sudo's env reset drops a caller's, so it is set here, in a directory the cell's user can write)."""
+    d = os.path.join(os.path.abspath(outdir), "xdg-empty")
+    os.makedirs(d, exist_ok=True)
+    return dict(os.environ, XDG_CONFIG_HOME=d)
+
+
 def run(a):
     outdir, limit, cache, cell = a[0], a[1], a[2], a[3]
     rep = int(a[a.index("--rep") + 1]) if "--rep" in a else 1
@@ -121,8 +135,7 @@ def run(a):
     ctx = [] if "-c" in extra else ["-c", "131072", "-b", "2048"]
     cacheargs = CACHE_ARGS.get(cache) or ["--cache-mib", cache]
     engine = a[a.index("--bin") + 1] if "--bin" in a else os.path.join(REPO, "build", "sluice")
-    args = [engine, "-m", MODEL, "--tokens", os.path.join(REPO, ids), "--warm-tokens", str(warm), "-n", str(n), "--temp", "0"] + ctx + cacheargs + [
-        "--stats", "--ignore-eos", "--draft-max", str(draft)] + extra
+    args = engine_args(engine, "--bin" in a, ids, warm, n, ctx, cacheargs, draft, extra)
     raw = os.path.join(outdir, "raw")
     os.makedirs(raw, exist_ok=True)
     tag = "%s-L%s-C%s-r%d%s" % (cell, limit, cache, rep, "-probe" if probe else "")
@@ -145,7 +158,7 @@ def run(a):
     th.start()
     t0 = time.time()
     with open(os.path.join(raw, tag + ".out"), "wb") as fo, open(os.path.join(raw, tag + ".err"), "wb") as fe:
-        p = subprocess.Popen(args, cwd=REPO, stdout=fo, stderr=fe)
+        p = subprocess.Popen(args, cwd=REPO, stdout=fo, stderr=fe, env=child_env(outdir))
         child["pid"] = p.pid
         signal.signal(signal.SIGTERM, lambda *_: (p.terminate(), None))  # exact child PID only
         rc = p.wait()

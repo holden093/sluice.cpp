@@ -96,9 +96,11 @@ class Proc:
         return d
 
 
-env = dict(os.environ, SLUICE_TEST_MEM_TRACE="1")
+xdg_empty = os.path.abspath(args.csv + ".xdg-empty")  # a user's config file must not change what is measured (--no-config; the empty XDG_CONFIG_HOME also covers an older binary)
+os.makedirs(xdg_empty, exist_ok=True)
+env = dict(os.environ, SLUICE_TEST_MEM_TRACE="1", XDG_CONFIG_HOME=xdg_empty)
 for k in ("SLUICE_TEST_INTERRUPT_AFTER", "SLUICE_TEST_INTERRUPT_PREFILL"): env.pop(k, None)
-argv = [os.path.abspath(args.sluice), "-m", os.path.abspath(args.model), "-i", "-P", "chat", "--temp", "0", "--think", "off",
+argv = [os.path.abspath(args.sluice), "--no-config", "-m", os.path.abspath(args.model), "-i", "-P", "chat", "--temp", "0", "--think", "off",
         "-n", str(args.max_tokens), "-c", str(args.context), "--stats"] + args.sluice_args
 governor = "--mem-target-gib" in args.sluice_args
 pr = Proc(argv, env)

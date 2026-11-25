@@ -19,7 +19,8 @@ MODEL = os.path.join(REPO, "models", "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
 BIN = {"base": os.environ.get("Y5E_BASE") or os.path.join(REPO, "build", "y5e", "engine-base"), "new": os.path.join(REPO, "build", "sluice")}
 MODES = {"greedy": ["--temp", "0"], "t10": ["--temp", "1.0", "--top-p", "0.95", "--top-k", "20"], "t06": ["--temp", "0.6", "--top-p", "0.95", "--top-k", "20"],
          "t07": ["--temp", "0.7", "--top-p", "0.8", "--top-k", "20"]}
-ENV = dict(os.environ, LD_LIBRARY_PATH="/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib")
+# no user config file in a measurement: a missing XDG_CONFIG_HOME directory means no file (the old binaries predate --no-config, the new one also gets the flag)
+ENV = dict(os.environ, LD_LIBRARY_PATH="/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib", XDG_CONFIG_HOME="/nonexistent-sluice-config")
 FREQ = "/sys/class/drm/card1/device/tile0/gt0/freq0"
 CELLS = {  # ids file, warm tokens, extra args, tokens to generate
     "long": ("build/bench/long.ids", 1442, [], 128),
@@ -39,7 +40,7 @@ def rd(p):
 def one(out, cell, mode, draft, which, tag, cmp):
     ids, warm, extra, n = CELLS[cell]
     ctx = [] if "-c" in extra else ["-c", "131072", "-b", "2048"]
-    args = [BIN[which], "-m", MODEL, "--tokens", os.path.join(REPO, ids), "--warm-tokens", str(warm), "-n", str(n)] + MODES[mode] + ctx + [
+    args = [BIN[which]] + (["--no-config"] if which == "new" else []) + ["-m", MODEL, "--tokens", os.path.join(REPO, ids), "--warm-tokens", str(warm), "-n", str(n)] + MODES[mode] + ctx + [
             "--cache-mib", "8192", "--stats", "--ignore-eos", "--draft-max", str(draft)] + extra
     logits = os.path.join(out, tag + ".logits")
     if cmp:

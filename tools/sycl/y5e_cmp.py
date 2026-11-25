@@ -7,7 +7,8 @@ import hashlib, os, subprocess, sys
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 MODEL = os.path.join(REPO, "models", "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
-ENV = dict(os.environ, LD_LIBRARY_PATH="/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib")
+# no user config file in a measurement: a missing XDG_CONFIG_HOME directory means no file (the old binaries predate --no-config, the new one also gets the flag)
+ENV = dict(os.environ, LD_LIBRARY_PATH="/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib", XDG_CONFIG_HOME="/nonexistent-sluice-config")
 
 def run(engine, out, prompt, d):
     tag = os.path.join(out, "%s-d%d" % (prompt, d))

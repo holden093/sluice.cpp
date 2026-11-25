@@ -28,9 +28,12 @@ for t in tasks:
         out, err, wall, rc = open(os.path.join(outdir, t["id"] + ".out")).read(), open(os.path.join(outdir, t["id"] + ".err")).read(), walls[t["id"]], 0
     else:
         cmd = ["flock", os.path.join(repo, "build/model-run.lock"), "systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "timeout", "1800",
-               sluice, "-m", model, "-i", "-P", preset, "--tools", "auto", "--tools-root", repo, "-c", "32768", "--cache-mib", "4096", "--stats", "--seed", "1"]
+               sluice, "--no-config", "-m", model, "-i", "-P", preset, "--tools", "auto", "--tools-root", repo, "-c", "32768", "--cache-mib", "4096", "--stats", "--seed", "1"]
         t0 = time.time()
-        r = subprocess.run(cmd, input=(t["prompt"] + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2400)
+        # a user's config file must not change the measurement: --no-config, and an empty XDG_CONFIG_HOME for an older binary
+        xdg_empty = os.path.abspath(os.path.join(outdir, "xdg-empty"))
+        os.makedirs(xdg_empty, exist_ok=True)
+        r = subprocess.run(cmd, input=(t["prompt"] + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2400, env=dict(os.environ, XDG_CONFIG_HOME=xdg_empty))
         wall, rc = time.time() - t0, r.returncode
         out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
         open(os.path.join(outdir, t["id"] + ".out"), "w").write(out)

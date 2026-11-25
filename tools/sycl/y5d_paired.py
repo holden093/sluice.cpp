@@ -13,7 +13,8 @@ import hashlib, json, os, statistics, subprocess, sys, threading, time
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 MODEL = os.path.join(REPO, "models", "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf")
 BIN = {"base": os.path.join(REPO, "build", "y5d", "engine-base"), "new": os.path.join(REPO, "build", "sluice")}
-ENV = dict(os.environ, LD_LIBRARY_PATH="/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib")
+# no user config file in a measurement: a missing XDG_CONFIG_HOME directory means no file (the old binaries predate --no-config, the new one also gets the flag)
+ENV = dict(os.environ, LD_LIBRARY_PATH="/opt/intel/oneapi/compiler/2025.3/lib:/opt/intel/oneapi/umf/1.0/lib", XDG_CONFIG_HOME="/nonexistent-sluice-config")
 FREQ = "/sys/class/drm/card1/device/tile0/gt0/freq0"
 CELLS = {  # ids file, warm tokens, extra args, tokens to generate
     "long": ("build/bench/long.ids", 1442, [], 128),
@@ -33,7 +34,7 @@ def rd(p):
 
 def one(out, cell, which, tag, cmp):
     ids, warm, extra, n = CELLS[cell]
-    args = [BIN[which], "-m", MODEL, "--tokens", os.path.join(REPO, ids), "--warm-tokens", str(warm), "-n", str(n), "--temp", "0", "-c", "131072", "-b", "2048",
+    args = [BIN[which]] + (["--no-config"] if which == "new" else []) + ["-m", MODEL, "--tokens", os.path.join(REPO, ids), "--warm-tokens", str(warm), "-n", str(n), "--temp", "0", "-c", "131072", "-b", "2048",
             "--cache-mib", "8192", "--stats", "--ignore-eos"] + extra
     logits = os.path.join(out, tag + ".logits")
     if cmp:

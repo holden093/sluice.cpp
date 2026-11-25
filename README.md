@@ -32,7 +32,7 @@ Without oneAPI, add `-DSLUICE_SYCL=OFF` to the configure command for a CPU-only 
 build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --chat -p "Why is the sky blue?" --cache-mib 8192 --stats
 ```
 
-Run `build/sluice` with no arguments for the list of options. [docs/runbook.md](docs/runbook.md) goes through setup, the `--stats` output, memory settings and troubleshooting step by step.
+Settings you always use (the model, the preset, the cache size, ...) can be put once in `~/.config/sluice/config` ([docs/runbook.md](docs/runbook.md) section 16); flags override it. Run `build/sluice` with no arguments for the list of options. [docs/runbook.md](docs/runbook.md) goes through setup, the `--stats` output, memory settings and troubleshooting step by step.
 
 ## Quick start
 
