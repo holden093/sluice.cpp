@@ -132,7 +132,7 @@ if(SLUICE_SYCL)
 endif()
 
 set(SLUICE_SOURCES
-    src/util.c src/gguf.c src/tables.c src/quant.c src/tokenizer.c
+    src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/tokenizer.c
     src/pool.c src/expert_cache.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
 set(SLUICE_LIBS m pthread)
 
@@ -220,6 +220,11 @@ add_executable(test_profile tests/test_profile.c)
 target_compile_options(test_profile PRIVATE -UNDEBUG)
 target_link_libraries(test_profile PRIVATE sluicecore)
 add_test(NAME profile COMMAND test_profile ${CMAKE_BINARY_DIR}/profile_test)
+
+add_executable(test_arch tests/test_arch.c)
+target_compile_options(test_arch PRIVATE -UNDEBUG)
+target_link_libraries(test_arch PRIVATE sluicecore)
+add_test(NAME arch COMMAND test_arch)
 
 add_executable(test_governor tests/test_governor.c)
 target_compile_options(test_governor PRIVATE -UNDEBUG)

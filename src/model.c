@@ -58,11 +58,11 @@ static void *load_bytes(model *m, int fd, const gguf_tensor *t) {
 
 // Upper bound of resident bytes: every tensor except routed experts and the embeddings,
 // which are read on demand, plus room for alignment and recurrent state.
-static size_t resident_bound(const gguf *g, size_t state_bytes) {
+static size_t resident_bound(const arch_desc *arch, const gguf *g, size_t state_bytes) {
     size_t total = state_bytes;
     for (int i = 0; i < g->n_tensors; i++) {
         const gguf_tensor *t = &g->tensors[i];
-        if (strstr(t->name, "_exps.") || !strcmp(t->name, "token_embd.weight")) continue;
+        if (arch->streamed(t->name)) continue;
         total += t->size + 256;
     }
     return total;
@@ -84,8 +84,6 @@ static void load_matrix(model *m, int fd, const gguf *g, const char *name, matri
     out->dot4 = quant_dot4_for(t->type);
     out->data = load_bytes(m, fd, t);
 }
-
-static void layer_name(char *buf, size_t cap, int il, const char *suffix) { snprintf(buf, cap, "blk.%d.%s", il, suffix); }
 
 // True if no decode of this model falls back to the CPU, which reads the expert slots as the GGUF file stores them: the --dump-attn
 // debug path does. (--draft-max is capped at 62, so a verify never reaches the 64 rows the GPU path leaves to the CPU.) The SYCL backend
@@ -174,6 +172,10 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
 static void ensure_snapshots(model *m, int n_keep);
 model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (p->draft_max > MODEL_MAX_DRAFT) die("draft_max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", p->draft_max, MODEL_MAX_DRAFT);
+    // The architecture first: an unknown one is refused before anything is allocated.
+    char arch_err[256];
+    const arch_desc *arch = arch_from_gguf(g, arch_err, sizeof arch_err);
+    if (!arch) die("%s", arch_err);
 #ifdef SLUICE_SYCL
     // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are pieces: locked
     // anonymous mappings imported once (map_shared); without one this is the plain map_locked behavior.
@@ -185,42 +187,38 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     }
 #endif
     model *m = xcalloc(1, sizeof *m);
+    m->arch = arch;
     m->n_threads = p->n_threads;
     m->pool = pool_create(p->n_threads);
     m->n_ctx = p->n_ctx;
     m->n_ubatch = p->n_ubatch;
 
-    const gguf_kv *arch = gguf_find_kv(g, "general.architecture");
-    if (!arch) die("model has no architecture key");
-    uint64_t alen;
-    memcpy(&alen, arch->data, 8);
-    if (alen != 9 || memcmp(arch->data + 8, "qwen35moe", 9) != 0) die("only the qwen35moe architecture is supported");
-
-    m->n_embd = (int)gguf_u32(g, "qwen35moe.embedding_length");
-    m->n_expert = (int)gguf_u32(g, "qwen35moe.expert_count");
-    m->n_ff = (int)gguf_u32(g, "qwen35moe.expert_feed_forward_length");
-    m->n_head = (int)gguf_u32(g, "qwen35moe.attention.head_count");
-    m->n_head_kv = (int)gguf_u32(g, "qwen35moe.attention.head_count_kv");
-    m->head_dim = (int)gguf_u32(g, "qwen35moe.attention.key_length");
-    m->ssm_state = (int)gguf_u32(g, "qwen35moe.ssm.state_size");
-    m->ssm_groups = (int)gguf_u32(g, "qwen35moe.ssm.group_count");
-    m->ssm_vheads = (int)gguf_u32(g, "qwen35moe.ssm.time_step_rank");
-    m->ssm_kernel = (int)gguf_u32(g, "qwen35moe.ssm.conv_kernel");
-    m->ssm_inner = (int)gguf_u32(g, "qwen35moe.ssm.inner_size");
-    m->rms_eps = gguf_f32(g, "qwen35moe.attention.layer_norm_rms_epsilon");
-    m->freq_base = gguf_f32(g, "qwen35moe.rope.freq_base");
-    m->n_rot = (int)gguf_u32(g, "qwen35moe.rope.dimension_count");
-
-    uint32_t n_block = gguf_u32(g, "qwen35moe.block_count");
-    uint32_t n_mtp = gguf_find_kv(g, "qwen35moe.nextn_predict_layers") ? gguf_u32(g, "qwen35moe.nextn_predict_layers") : 0;
-    m->n_layer = (int)(n_block - n_mtp);
-    uint32_t attn_every = gguf_u32(g, "qwen35moe.full_attention_interval");
+    arch_params ap;
+    m->arch->read_params(m->arch, g, &ap);
+    m->n_embd = ap.n_embd;
+    m->n_expert = ap.n_expert;
+    m->n_ff = ap.n_ff;
+    m->n_head = ap.n_head;
+    m->n_head_kv = ap.n_head_kv;
+    m->head_dim = ap.head_dim;
+    m->ssm_state = ap.ssm_state;
+    m->ssm_groups = ap.ssm_groups;
+    m->ssm_vheads = ap.ssm_vheads;
+    m->ssm_kernel = ap.ssm_kernel;
+    m->ssm_inner = ap.ssm_inner;
+    m->rms_eps = ap.rms_eps;
+    m->freq_base = ap.freq_base;
+    m->n_rot = ap.n_rot;
+    const uint32_t n_mtp = ap.n_mtp;
+    m->n_layer = (int)(ap.n_block - n_mtp);
+    const uint32_t attn_every = ap.attn_every;
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) die_errno("open %s", path);
 
-    const gguf_tensor *embd = need_tensor(g, "token_embd.weight");
-    if (embd->type != T_Q8_0) die("token_embd.weight: expected Q8_0");
+    char buf[128];
+    const gguf_tensor *embd = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_TOKEN_EMBD));
+    if (embd->type != T_Q8_0) die("%s: expected Q8_0", buf);
     m->n_vocab = (int)embd->ne[1];
     m->embd_fd = fd;
     m->embd_off = embd->offset;
@@ -234,36 +232,34 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     {
         const size_t conv = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
         const size_t dn = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
-        m->res_cap = (resident_bound(g, (size_t)m->n_load * (conv + dn + 512)) + 4095) & ~(size_t)4095;
+        m->res_cap = (resident_bound(m->arch, g, (size_t)m->n_load * (conv + dn + 512)) + 4095) & ~(size_t)4095;
         m->res = map_shared(m->res_cap);
     }
     expert_layer_spec *specs = xcalloc((size_t)m->n_load, sizeof *specs);
-    char buf[128];
-
-#define F32(field, suffix) (layer_name(buf, sizeof buf, il, suffix), l->field = load_f32(m, fd, g, buf))
-#define MAT(field, suffix) (layer_name(buf, sizeof buf, il, suffix), load_matrix(m, fd, g, buf, &l->field))
+#define F32(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), l->field = load_f32(m, fd, g, buf))
+#define MAT(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, fd, g, buf, &l->field))
 
     for (int il = 0; il < m->n_load; il++) {
         layer *l = &m->layers[il];
         l->recurrent = il != m->head && (uint32_t)(il + 1) % attn_every != 0;
-        F32(attn_norm, "attn_norm.weight");
-        F32(post_norm, "post_attention_norm.weight");
-        MAT(gate_inp, "ffn_gate_inp.weight");
-        MAT(gate_shexp, "ffn_gate_shexp.weight");
-        MAT(up_shexp, "ffn_up_shexp.weight");
-        MAT(down_shexp, "ffn_down_shexp.weight");
-        MAT(gate_inp_shexp, "ffn_gate_inp_shexp.weight");
+        F32(attn_norm, ARCH_T_ATTN_NORM);
+        F32(post_norm, ARCH_T_POST_NORM);
+        MAT(gate_inp, ARCH_T_GATE_INP);
+        MAT(gate_shexp, ARCH_T_GATE_SHEXP);
+        MAT(up_shexp, ARCH_T_UP_SHEXP);
+        MAT(down_shexp, ARCH_T_DOWN_SHEXP);
+        MAT(gate_inp_shexp, ARCH_T_GATE_INP_SHEXP);
 
         if (l->recurrent) {
-            MAT(wqkv, "attn_qkv.weight");
-            MAT(wqkv_gate, "attn_gate.weight");
-            MAT(ssm_beta, "ssm_beta.weight");
-            MAT(ssm_alpha, "ssm_alpha.weight");
-            MAT(ssm_out, "ssm_out.weight");
-            F32(ssm_conv1d, "ssm_conv1d.weight");
-            F32(ssm_dt, "ssm_dt.bias");
-            F32(ssm_a, "ssm_a");
-            F32(ssm_norm, "ssm_norm.weight");
+            MAT(wqkv, ARCH_T_SSM_QKV);
+            MAT(wqkv_gate, ARCH_T_SSM_GATE);
+            MAT(ssm_beta, ARCH_T_SSM_BETA);
+            MAT(ssm_alpha, ARCH_T_SSM_ALPHA);
+            MAT(ssm_out, ARCH_T_SSM_OUT);
+            F32(ssm_conv1d, ARCH_T_SSM_CONV1D);
+            F32(ssm_dt, ARCH_T_SSM_DT);
+            F32(ssm_a, ARCH_T_SSM_A);
+            F32(ssm_norm, ARCH_T_SSM_NORM);
             m->conv_bytes = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
             m->dn_bytes = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
             l->conv_state = res_alloc(m, m->conv_bytes);
@@ -273,23 +269,23 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             m->resident += m->conv_bytes + m->dn_bytes;
             m->n_recurrent++;
         } else {
-            MAT(wq, "attn_q.weight");
-            MAT(wk, "attn_k.weight");
-            MAT(wv, "attn_v.weight");
-            MAT(wo, "attn_output.weight");
-            F32(q_norm, "attn_q_norm.weight");
-            F32(k_norm, "attn_k_norm.weight");
+            MAT(wq, ARCH_T_ATTN_Q);
+            MAT(wk, ARCH_T_ATTN_K);
+            MAT(wv, ARCH_T_ATTN_V);
+            MAT(wo, ARCH_T_ATTN_OUT);
+            F32(q_norm, ARCH_T_Q_NORM);
+            F32(k_norm, ARCH_T_K_NORM);
             size_t kv_bytes = (size_t)p->n_ctx * (size_t)(m->n_head_kv * m->head_dim) * sizeof(uint16_t);
             l->kv_k = map_shared(kv_bytes);
             l->kv_v = map_shared(kv_bytes);
         }
 
         const gguf_tensor *g_e, *u_e, *d_e;
-        layer_name(buf, sizeof buf, il, "ffn_gate_exps.weight");
+        arch_tensor_name(m->arch, buf, sizeof buf, il, ARCH_T_GATE_EXPS);
         g_e = need_tensor(g, buf);
-        layer_name(buf, sizeof buf, il, "ffn_up_exps.weight");
+        arch_tensor_name(m->arch, buf, sizeof buf, il, ARCH_T_UP_EXPS);
         u_e = need_tensor(g, buf);
-        layer_name(buf, sizeof buf, il, "ffn_down_exps.weight");
+        arch_tensor_name(m->arch, buf, sizeof buf, il, ARCH_T_DOWN_EXPS);
         d_e = need_tensor(g, buf);
         l->type_gate = g_e->type;
         l->type_up = u_e->type;
@@ -327,16 +323,16 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 #undef F32
 #undef MAT
 
-    m->output_norm = load_f32(m, fd, g, "output_norm.weight");
-    load_matrix(m, fd, g, "output.weight", &m->output);
+    m->output_norm = load_f32(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT_NORM));
+    load_matrix(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT), &m->output);
     if (m->mtp) {
-        snprintf(buf, sizeof buf, "blk.%d.nextn.eh_proj.weight", m->head);
+        arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_EH_PROJ);
         load_matrix(m, fd, g, buf, &m->eh_proj);
-        snprintf(buf, sizeof buf, "blk.%d.nextn.enorm.weight", m->head);
+        arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_ENORM);
         m->enorm = load_f32(m, fd, g, buf);
-        snprintf(buf, sizeof buf, "blk.%d.nextn.hnorm.weight", m->head);
+        arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_HNORM);
         m->hnorm = load_f32(m, fd, g, buf);
-        snprintf(buf, sizeof buf, "blk.%d.nextn.shared_head_norm.weight", m->head);
+        arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_SHARED_HEAD_NORM);
         m->shared_head_norm = load_f32(m, fd, g, buf);
         m->mtp_pending = xcalloc((size_t)m->n_embd, sizeof(float));
         m->mtp_rows = xaligned((size_t)(p->n_ubatch + 1) * (size_t)m->n_embd * sizeof(float));

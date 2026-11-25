@@ -1,6 +1,7 @@
 // Internals of the model, shared by src/model.c and the GPU backend in src/sycl/gpu_sycl.cpp.
 // Nothing outside those two files includes this.
 #pragma once
+#include "arch.h"
 #include "expert_cache.h"
 #include "gguf.h"
 #include "model.h"
@@ -60,6 +61,7 @@ typedef struct {
 } layer;
 
 struct model {
+    const arch_desc *arch; // chosen at load from general.architecture; used at load time only
     pool *pool;
     int n_threads;
     int n_vocab, n_embd, n_layer, n_expert, n_ff;

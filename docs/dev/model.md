@@ -2,6 +2,12 @@
 
 **Memory.** Fixed tensors and recurrent state take 1.9 GiB, the KV cache about 20 KiB per token of context, and the expert cache `--cache-mib`. The CPU-side pieces of sluice: the GGUF parser and tokenizer, the CPU quantization kernels and their tables, the thread pool, the forward pass and the MTP head, the memory governor, the prompt cache, the sampler, and the CLI. The GPU forward pass is [gpu-backend.md](gpu-backend.md); the O_DIRECT cache the governor steers is [expert-cache.md](expert-cache.md); profiles are [profiles.md](profiles.md); the interactive mode is [interactive.md](interactive.md); the operator tables are in [../runbook.md](../runbook.md).
 
+## Architectures
+
+`src/arch.h`, `src/arch.c`: the load-time registry. `model_load` reads `general.architecture`, finds the descriptor with `arch_from_gguf` and refuses anything else before it opens the file or allocates: `unsupported model architecture 'X' (supported: qwen35moe)` (`tests/test_arch.c` runs this on a fake GGUF). A descriptor (`arch_desc`) gives the name, the GGUF key prefix, `read_params` (the hyperparameters into an `arch_params`, which `model_load` copies into the model; a missing key dies naming the key), `tensor_name` (an `arch_tensor` id and a layer index to the GGUF tensor name) and `streamed` (tensors read on demand, left out of the resident bound). Keys are formed with `arch_key(desc, buf, cap, "ssm.conv_kernel")`. Everything runs at load time only: the forward pass does not call through the descriptor.
+
+`src/arch_qwen35moe.c` is the only descriptor so far and holds every `qwen35moe.*` key and every `blk.N.*` tensor name; the core (`model.c`) has none of them. To register an architecture, add `src/arch_<name>.c` with one `arch_desc`, list it in `SLUICE_SOURCES` (CMakeLists.txt), declare it in `arch.h` and add it to `registry` in `arch.c`. What the architecture does at run time (schedule, expert counts, attention shape, tokenizer, GPU kernels) is still qwen35moe's, and a descriptor alone does not make another architecture run (the E4c steps move those behind the descriptor one at a time).
+
 ## Parser and tokenizer
 
 `src/gguf.c`: GGUF parser. The header stays in memory because the tokenizer points into it.

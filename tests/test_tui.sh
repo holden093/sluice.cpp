@@ -80,8 +80,8 @@ if [ "$fast" -eq 1 ]; then
     }
     refuse tui_p "-p/-f/--tokens/--chat run once; --tui is interactive: use one or the other" --tui -p hi
     refuse tui_f "use one or the other" --tui -f /dev/null
-    refuse system "--system and --status need --tui" --system x -p hi
-    refuse status "--system and --status need --tui" --status off -p hi
+    refuse system "--system needs --tui" --system x -p hi
+    refuse status "--status has no effect here" --status off -p hi
     refuse tools "--tools, --tools-root and --tools-max-calls need --tui" --tools auto -p hi
     refuse tools_root "need --tui" --tools-root /tmp -p hi
     refuse tools_max "need --tui" --tools-max-calls 3 -p hi

@@ -170,7 +170,8 @@ static args parse_args(int argc, char **argv) {
                           a.prompt_cache_path || a.counts_path || a.preload_mib || a.warm_tokens || a.fill_context))
         die("-p/-f/--tokens/--chat run once; --tui is interactive: use one or the other (--dump-*, --prompt-cache, --expert-counts, --preload-mib, --warm-tokens and --bench-fill-context are for one-shot runs)");
     if (!a.interactive && (a.tools_mode || a.tools_root || a.tools_max_calls)) die("--tools, --tools-root and --tools-max-calls need --tui");
-    if (!a.interactive && (a.system || a.status_off)) die("--system and --status need --tui");
+    if (!a.interactive && a.system) die("--system needs --tui");
+    if (!a.interactive && a.status_off) die("--status has no effect here: --tui ignores it and a one-shot run has no status bar");
     if (a.fill_context && (a.dump_logits || a.dump_layers || a.dump_experts))
         die("--bench-fill-context makes results meaningless, so it cannot be used with --dump-*");
     if (a.prompt_cache_path && (a.warm_tokens || a.fill_context))
