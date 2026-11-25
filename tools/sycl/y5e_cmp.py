@@ -41,4 +41,5 @@ def main():
     print("y5e_cmp: %s" % ("PASS" if bad == 0 else "%d FAILED" % bad))
     sys.exit(1 if bad else 0)
 
-main()
+if __name__ == "__main__":
+    main()

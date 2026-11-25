@@ -122,4 +122,5 @@ def main():
         same_log = by["base"][0].get("logits_sha256") == by["new"][0].get("logits_sha256") and by["base"][0].get("logits_sha256") is not None
         print("%s: stdout identical %s, logits identical %s (%s bytes)" % (cell, same_out, same_log, by["base"][0].get("logits_bytes")))
 
-main()
+if __name__ == "__main__":
+    main()

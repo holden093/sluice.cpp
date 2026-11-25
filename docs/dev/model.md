@@ -44,8 +44,8 @@ The operator procedure is [../runbook.md](../runbook.md) section 6.
 
 `src/main.c`: CLI and `--stats` reporting.
 
-`-i` goes to `run_interactive` (loads the model through `open_model`, shared with the one-shot run, and calls `repl_run`); the one-shot path is unchanged.
+`-i` (only with `SLUICE_TEST_REPL=1`; otherwise `parse_args` refuses it) and `--tui` go to `run_interactive` (loads the model through `open_model`, shared with the one-shot run, and calls `repl_run`); the one-shot path is unchanged.
 
 `main` reads the config file first (`config_load`; a parse error is a `die` before the GGUF is opened; the top-level `model` is the default for `-m`), opens the GGUF, then `config_effective` merges the top level with the `[model NAME]` sections that match `profile_model_names` of the GGUF and `apply_config` sets the machine keys (`ctx`, `batch`, `threads`, `device`, `mem_target_gib`, tools, `tui_mouse`, `status`) that no flag gave (`args.mgiven`, bit `CK_x`, marks the flags that win). `resolve_settings` applies the profile layers, the preset the config names, the config values (`args.cfg`, inside `profile_resolve`, so `/preset` keeps them), the preset chosen with `-P` or `/preset` and then the flags. `--stats` prints a `settings` line (context, batch, threads, device as requested) so a test can see what the config gave. `main` frees the config objects on the `-i` and one-shot exits (the leak test loads a config) (`args.given` marks explicit flags). Details: [profiles.md](profiles.md).
 
-The interactive mode behind `-i` is [interactive.md](interactive.md).
+The interactive modes (`--tui`; the test-only `-i`) are [interactive.md](interactive.md).

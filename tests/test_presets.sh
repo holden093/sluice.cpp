@@ -118,6 +118,17 @@ has '^  temp +1 +<- gguf general\.sampling\.temp$' && has '^  top_k +20 +<- gguf
     && has '^  min_p +0 +<- .*/qwen35moe\.profile \[default\]$'
 check "the GGUF's general.sampling.* beats the architecture profile's defaults" $?
 
+# The architecture profile's top-level cache_mib (8192, as the three presets) is the default of a start without a preset or flag: a preset that sets no cache shows it
+cp "$repo/profiles/qwen35moe.profile" "$out/prof/qwen35moe.profile"
+printf '[preset bare]\ndraft_max = 0\n' >>"$out/prof/qwen35moe.profile"
+SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P bare
+has '^  cache_mib +8192 +<- .*/qwen35moe\.profile \[default\]$'
+check "the plain default cache_mib is 8192, from the architecture profile's top level" $?
+sed -i '0,/^cache_mib = 8192$/{/^cache_mib = 8192$/d}' "$out/prof/qwen35moe.profile" # the first one is the top-level key
+SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P bare
+has '^  cache_mib +6144 +<- built-in fallback$'
+check "without the profile's cache_mib the built-in 6144 applies (the fallback is still there)" $?
+
 # stop tokens come from the profile: a name the vocabulary lacks is fatal
 cp "$repo/profiles/qwen35moe.profile" "$out/prof/qwen35moe.profile"
 sed -i 's/^stop_tokens = .*/stop_tokens = <|no_such_token|>/' "$out/prof/qwen35moe.profile"

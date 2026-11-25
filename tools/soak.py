@@ -8,7 +8,7 @@ turns. After every turn it samples /proc/<pid>/status (VmRSS, VmLck, VmHWM) and 
 sluice print ("mem N: imports total T live L"; 0 and 0 on a CPU-only build) into the CSV. Flags after -- go to sluice (e.g. --draft-max 0,
 --mem-target-gib 20, --cpu).
 
-Rules (exit 1 when one fails; the first /reset is the baseline, every later /reset is checked against it):
+Rules (exit 1 when one fails; the first /reset cycle holds the one-time warm-up, so the baseline is the second /reset and every later one is checked against it; three /reset checkpoints at least):
   rss      VmRSS at each later /reset <= baseline + --rss-bound-mib (default 16) + the KV pages of any higher context reached since the baseline
   vmlck    VmLck at each later /reset <= baseline + --rss-bound-mib
   live     imports live at each later /reset == the baseline (without the governor). With the governor (--mem-target-gib) a shrink and a
@@ -21,6 +21,9 @@ Rules (exit 1 when one fails; the first /reset is the baseline, every later /res
   exit     sluice exits 0 on /quit, no turn times out
 """
 import argparse, csv, os, re, select, signal, subprocess, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import soak_rules
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], epilog="flags after -- go to sluice")
 ap.add_argument("--sluice", default="build/sluice")
@@ -98,7 +101,7 @@ class Proc:
 
 xdg_empty = os.path.abspath(args.csv + ".xdg-empty")  # a user's config file must not change what is measured (--no-config; the empty XDG_CONFIG_HOME also covers an older binary)
 os.makedirs(xdg_empty, exist_ok=True)
-env = dict(os.environ, SLUICE_TEST_MEM_TRACE="1", XDG_CONFIG_HOME=xdg_empty)
+env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_TEST_MEM_TRACE="1", XDG_CONFIG_HOME=xdg_empty)
 for k in ("SLUICE_TEST_INTERRUPT_AFTER", "SLUICE_TEST_INTERRUPT_PREFILL"): env.pop(k, None)
 argv = [os.path.abspath(args.sluice), "--no-config", "-m", os.path.abspath(args.model), "-i", "-P", "chat", "--temp", "0", "--think", "off",
         "-n", str(args.max_tokens), "-c", str(args.context), "--stats"] + args.sluice_args
@@ -182,28 +185,10 @@ with open(args.csv, "w", newline="") as f:
 
 if rc != 0: failures.append("exit: sluice returned %r" % rc)
 mib = lambda kib: kib / 1024.0
-if len(checkpoints) >= 2:
-    base = checkpoints[0]
-    bound = args.rss_bound_mib * 1024
-    if governor:
-        # the governor moves whole 64 MiB cache pieces, so RSS and VmLck are compared net of the live imports (64 MiB each), one piece of slack
-        gb = max(bound, 64 * 1024)
-        net = lambda c, k: c[k] - c["live"] * 64 * 1024
-        for c in checkpoints[1:]:
-            for k, name in (("rss", "rss"), ("lck", "vmlck")):
-                if net(c, k) > net(base, k) + gb: failures.append("%s: net of live imports %.1f MiB at the /reset after turn %d, baseline %.1f MiB (+%.0f allowed)" % (name, mib(net(c, k)), c["turn"], mib(net(base, k)), gb / 1024))
-        checkpoints_checked = []
-    else: checkpoints_checked = checkpoints[1:]
-    kvm = re.search(r"context ([\d,]+) tokens \(([\d.]+) GiB KV\)", pr.err.decode("utf-8", "replace"))
-    kv_kib_tok = float(kvm.group(2)) * 1024 * 1024 / int(kvm.group(1).replace(",", "")) if kvm else 0
-    for c in checkpoints_checked:
-        # KV pages are touched up to the highest context reached, so a later /reset may legitimately hold more than the baseline's
-        extra = (c["hi"] - base["hi"]) * kv_kib_tok
-        if c["rss"] > base["rss"] + bound + extra: failures.append("rss: %.1f MiB at the /reset after turn %d, baseline %.1f MiB (+%.1f allowed)" % (mib(c["rss"]), c["turn"], mib(base["rss"]), args.rss_bound_mib))
-        if c["lck"] > base["lck"] + bound: failures.append("vmlck: %.1f MiB at the /reset after turn %d, baseline %.1f MiB" % (mib(c["lck"]), c["turn"], mib(base["lck"])))
-        if not governor and c["live"] != base["live"]: failures.append("live: %d imports at the /reset after turn %d, baseline %d" % (c["live"], c["turn"], base["live"]))
-else:
-    failures.append("no two /reset checkpoints: raise --turns or lower --reset-every")
+kvm = re.search(r"context ([\d,]+) tokens \(([\d.]+) GiB KV\)", pr.err.decode("utf-8", "replace"))
+kv_kib_tok = float(kvm.group(2)) * 1024 * 1024 / int(kvm.group(1).replace(",", "")) if kvm else 0
+failures += soak_rules.check(checkpoints, args.rss_bound_mib, governor, kv_kib_tok)
+base_cp = soak_rules.baseline_and_checked(checkpoints)[0] or checkpoints[0]
 if governor:
     bad = [r["turn"] for r in rows if r["imp_live"] > r["imp_total"] or r["imp_live"] < 1]
     if bad: failures.append("live: not within 1..total at turns %s" % bad[:5])
@@ -227,10 +212,10 @@ for typ in ("short", "long", "think"):
 
 a, z = rows[1] if len(rows) > 1 else rows[0], rows[-1]
 print("\nsoak summary: %d turns in %.0f s, %d /reset checkpoints, rc %r" % (len(rows), time.time() - t0, len(checkpoints), rc))
-print("  RSS    turn 2 %.1f MiB, end %.1f MiB, max growth over the first /reset %.1f MiB, peak (VmHWM) %.1f MiB" % (
-    mib(a["rss_kib"]), mib(z["rss_kib"]), max([mib(c["rss"] - checkpoints[0]["rss"]) for c in checkpoints[1:]] or [0]), mib(z["vmhwm_kib"])))
-print("  VmLck  turn 2 %.1f MiB, end %.1f MiB, max growth over the first /reset %.1f MiB" % (
-    mib(a["vmlck_kib"]), mib(z["vmlck_kib"]), max([mib(c["lck"] - checkpoints[0]["lck"]) for c in checkpoints[1:]] or [0])))
+print("  RSS    turn 2 %.1f MiB, end %.1f MiB, max growth over the baseline /reset %.1f MiB, peak (VmHWM) %.1f MiB" % (
+    mib(a["rss_kib"]), mib(z["rss_kib"]), max([mib(c["rss"] - base_cp["rss"]) for c in checkpoints[1:]] or [0]), mib(z["vmhwm_kib"])))
+print("  VmLck  turn 2 %.1f MiB, end %.1f MiB, max growth over the baseline /reset %.1f MiB" % (
+    mib(a["vmlck_kib"]), mib(z["vmlck_kib"]), max([mib(c["lck"] - base_cp["lck"]) for c in checkpoints[1:]] or [0])))
 print("  imports total/live: turn 2 %d/%d, end %d/%d" % (a["imp_total"], a["imp_live"], z["imp_total"], z["imp_live"]))
 for (typ, lo), (f, l) in tps.items(): print("  tok/s %-5s context %5d-%5d: first 10%% %.2f, last 10%% %.2f" % (typ, lo, lo + 2047, f, l))
 for typ in unchecked: print("  tok/s %s: not enough like-context turns (6 in one 2,048-token context band), drift NOT checked for this type" % typ)

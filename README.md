@@ -37,12 +37,12 @@ Settings you always use (the model, the preset, the cache size, ...) can be put 
 ## Quick start
 
 ```sh
-build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -i -P chat -c 65536
+build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --tui -P chat -c 65536
 ```
 
-`-i` opens interactive mode: a multi-turn conversation on one loaded model whose last terminal line is a status bar; `-P chat` picks the chat preset; `-c 65536` fixes the context size at start.
+`--tui` opens the full-screen interface on the alternate screen: a multi-turn conversation on one loaded model, with light markdown and folding thinking, an input box, a status bar, panels and the mouse ([docs/runbook.md](docs/runbook.md) section 14); `-P chat` picks the chat preset; `-c 65536` fixes the context size at start. For one answer use `-p TEXT` or `-f FILE` (add `--chat` for the chat template).
 
-For the full-screen version (conversation with light markdown and folding thinking, input box, status bar, panels and mouse, on the alternate screen) use `--tui` in place of `-i`: [docs/runbook.md](docs/runbook.md) section 14. With `--tools auto` (or `ask`, or `off`) the model can read the project (list, read, find, search; read-only, inside one directory, with approval for hidden files): section 15. The default is `auto` with `--tui` and `off` with `-i`. `-i` and `--tui` are two interfaces; give one of them.
+With `--tools auto` (or `ask`, or `off`) the model can read the project (list, read, find, search; read-only, inside one directory, with approval for hidden files): section 15. The default is `auto`.
 
 ### Interactive use
 

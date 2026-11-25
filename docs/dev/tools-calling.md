@@ -1,6 +1,6 @@
 # Tool calling
 
-The model calls four read-only tools in `-i` and `--tui`. The module is `src/tools.c`/`tools.h`: UI-neutral (no terminal, no model), shared with the server plan (H4). The operator guide is [../runbook.md](../runbook.md) section 15.
+The model calls four read-only tools in `--tui` (and in the test-only `-i`). The module is `src/tools.c`/`tools.h`: UI-neutral (no terminal, no model), shared with the server plan (H4). The operator guide is [../runbook.md](../runbook.md) section 15.
 
 ## The pieces
 

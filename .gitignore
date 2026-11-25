@@ -1,6 +1,10 @@
 # Model weights
 *.gguf
 *.gguf.part
+models/
+
+# Private working notes and evidence: never published
+docs/roadmap/
 
 # Build output, including test dumps
 build/

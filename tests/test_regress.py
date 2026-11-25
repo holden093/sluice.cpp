@@ -137,17 +137,119 @@ with tempfile.TemporaryDirectory() as td:
 if not re.search(r"Popen\(args, [^\n]*env=child_env\(", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "sycl", "sweep_cell.py")).read()):
     bad += 1
     print("BAD sweep_cell starts sluice without env=child_env(...)")
-# the other tools/sycl launchers (they run old and new binaries) name the isolation in their source
+# the other tools/sycl launchers (they run old and new binaries): the python ones are run with a fake subprocess.run and the command and environment they pass are checked;
+# the shell ones (no importable builder) name the isolation in their source
 sycl_dir = os.path.join(tools_dir, "sycl")
-for f in ("y5d_paired.py", "y5e_paired.py", "y5f_paired.py", "y5e_cmp.py", "y5e_ctx.py", "y5a_ab.py", "y5a_ab.sh", "y5f_profile_runs.sh"):
+for f in ("y5a_ab.sh", "y5f_profile_runs.sh"):
     src = open(os.path.join(sycl_dir, f)).read()
     if not re.search(r"XDG_CONFIG_HOME[=\"': ]+\"?/nonexistent-sluice-config", src):
         bad += 1
         print("BAD", f, "does not set XDG_CONFIG_HOME for the sluice child")
-for f in ("y5d_paired.py", "y5e_paired.py", "y5f_paired.py"):
-    if '["--no-config"] if which == "new"' not in open(os.path.join(sycl_dir, f)).read():
+
+
+def load_sycl(name):
+    sp = importlib.util.spec_from_file_location(name, os.path.join(sycl_dir, name + ".py"))
+    mod = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mod)
+    return mod
+
+
+def capture(mod, fn, *a):
+    """Calls fn(*a) with mod.subprocess.run/Popen faked; returns the (args, env) of the first sluice start, or None when none was made."""
+    got = []
+
+    class FakeRun:
+        returncode = 0
+        pid = 1
+        stdout = stderr = b""
+
+        def __init__(self, args, **kw):
+            got.append((list(args), kw.get("env")))
+
+        def wait(self, *x, **k):
+            return 0
+
+        def poll(self):
+            return 0
+
+    real_run, real_popen = mod.subprocess.run, mod.subprocess.Popen
+    mod.subprocess.run = lambda args, **kw: FakeRun(args, **kw)
+    mod.subprocess.Popen = FakeRun
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                fn(d, *a)
+            except Exception:  # the launcher goes on to read files the fake run did not write: only the first start matters
+                pass
+    finally:
+        mod.subprocess.run, mod.subprocess.Popen = real_run, real_popen
+    return got[0] if got else None
+
+
+def check_launch(name, got, new_flag):
+    global bad
+    if got is None:
         bad += 1
-        print("BAD", f, "does not pass --no-config to the new binary")
+        print("BAD", name, "started no sluice under the fake subprocess")
+        return
+    args, env = got
+    if not env or env.get("XDG_CONFIG_HOME") != "/nonexistent-sluice-config":
+        bad += 1
+        print("BAD", name, "does not pass XDG_CONFIG_HOME=/nonexistent-sluice-config to the child:", (env or {}).get("XDG_CONFIG_HOME"))
+    if new_flag is not None and ("--no-config" in args) != new_flag:
+        bad += 1
+        print("BAD", name, "--no-config in the command is", "--no-config" in args, "want", new_flag)
+
+
+m_cmp = load_sycl("y5e_cmp")
+check_launch("y5e_cmp.run", capture(m_cmp, lambda d: m_cmp.run("old/sluice", d, "code", 1)), None)
+m_ctx = load_sycl("y5e_ctx")
+check_launch("y5e_ctx.run", capture(m_ctx, lambda d: m_ctx.run("old/sluice", d, 240, 1)), None)
+for name, cell in (("y5d_paired", "long"), ("y5e_paired", "code"), ("y5f_paired", "code")):
+    mod = load_sycl(name)
+    cell = next(iter(mod.CELLS))
+    for which in ("new", "base"):
+        if name == "y5d_paired":
+            fn = lambda d, w=which: mod.one(d, cell, w, "t", False)
+        else:
+            mode = next(iter(mod.MODES))
+            fn = lambda d, w=which: mod.one(d, cell, mode, 0, w, "t", False)
+        check_launch("%s.one(%s)" % (name, which), capture(mod, fn), which == "new")
+# y5a_ab.py builds its command inside a long main(): its source must name both the empty directory and the child's env
+src = open(os.path.join(sycl_dir, "y5a_ab.py")).read()
+if not re.search(r"env=\{\*\*env0, \"XDG_CONFIG_HOME\": \"/nonexistent-sluice-config\"", src):
+    bad += 1
+    print("BAD y5a_ab.py does not pass XDG_CONFIG_HOME to the sluice child")
+
+# tools/soak_rules.py (the rss/vmlck/live rules of tools/soak.py): the first /reset cycle is the one-time warm-up, the baseline is the second checkpoint
+import soak_rules  # noqa: E402
+
+MIB = 1024
+
+
+def cp(turn, rss, lck=8000, live=161, hi=1000):
+    return {"turn": turn, "rss": rss * MIB, "lck": lck * MIB, "live": live, "hi": hi}
+
+
+# the E4b soak: 8499 MiB at the first reset, then a flat 8902/8903 after the warm-up step: passes
+if soak_rules.check([cp(5, 8499), cp(10, 8902), cp(15, 8903)], 16, False, 0):
+    bad += 1
+    print("BAD a one-time warm-up step in the first cycle fails the rss rule:", soak_rules.check([cp(5, 8499), cp(10, 8902), cp(15, 8903)], 16, False, 0))
+# growth after the baseline still fails (rss, vmlck, live), and so does a session with fewer than three checkpoints
+for name, cps, want in (("rss growth", [cp(5, 8499), cp(10, 8902), cp(15, 8902 + 17)], "rss:"), ("vmlck growth", [cp(5, 8499), cp(10, 8902), cp(15, 8902, lck=8100)], "vmlck:"),
+                        ("live change", [cp(5, 8499), cp(10, 8902), cp(15, 8902, live=160)], "live:"), ("two checkpoints", [cp(5, 8499), cp(10, 9500)], "need three"),
+                        ("steady growth", [cp(5, 8499), cp(10, 8600), cp(15, 8700), cp(20, 8800)], "rss:")):
+    f = soak_rules.check(cps, 16, False, 0)
+    if not any(x.startswith(want) for x in f):
+        bad += 1
+        print("BAD soak rule", name, "did not fail with", want, ":", f)
+# KV pages of a higher context reached since the baseline are allowed; the governor compares net of the live pieces
+if soak_rules.check([cp(5, 8499), cp(10, 8902, hi=1000), cp(15, 8902 + 100, hi=2000)], 16, False, 0.1 * 1024):
+    bad += 1
+    print("BAD the KV allowance is not applied")
+if soak_rules.check([cp(5, 8499, live=100), cp(10, 8902, live=100), cp(15, 8902 + 64, live=101)], 16, True, 0):
+    bad += 1
+    print("BAD the governor's net comparison fails a grow of one piece")
 
 # memwatch: a limit above any MemAvailable fires and calls kill() once; a limit of 0 never fires
 hits = []

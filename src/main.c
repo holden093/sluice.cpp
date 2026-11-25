@@ -42,14 +42,12 @@ static void usage(void) {
         "usage: sluice -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
         "  --config FILE       read settings from FILE instead of ~/.config/sluice/config; --no-config ignores that file. The file sets defaults the flags override (docs/runbook.md section 16)\n"
         "                      (-m may be left out when the file has a 'model' key)\n"
-        "  -i, --interactive   a conversation in the terminal: no -p, -f or --tokens (docs/runbook.md section 13); /help lists the commands\n"
-        "  --tools off|ask|auto  the model may call read-only tools (list_dir, read_file, find_files, search) in -i and --tui: ask = every call is approved, auto = inside the root without\n"
-        "                      asking, hidden and secret files ask; off = no tools. Default: auto with --tui, off with -i (docs/runbook.md section 15)\n"
+        "  --tools off|ask|auto  the model may call read-only tools (list_dir, read_file, find_files, search) in --tui: ask = every call is approved, auto = inside the root without\n"
+        "                      asking, hidden and secret files ask; off = no tools. Default: auto (docs/runbook.md section 15)\n"
         "  --tools-root DIR    the directory the tools may read (default: the working directory); --tools-max-calls N  calls per user turn (default 8)\n"
         "  --tui-mouse on|off  mouse wheel and clicks in --tui (default on; off leaves the terminal's own text selection alone)\n"
-        "  --tui               the full-screen interface on the alternate screen (docs/runbook.md section 14): the same flags as -i; needs a terminal and a usable TERM\n"
-        "  --system TEXT       with -i: the system prompt (/system changes it)\n"
-        "  --status on|off     with -i: the status bar on the last terminal line (default on, only on a terminal; off also stops all escape sequences)\n"
+        "  --tui               the full-screen interface on the alternate screen (docs/runbook.md section 14): the interactive interface; needs a terminal and a usable TERM\n"
+        "  --system TEXT       with --tui: the system prompt (/system changes it)\n"
         "  --chat              wrap the prompt in the chat template\n"
         "  --cpu               decode on the CPU only (default: the integrated GPU, see --gpu)\n"
         "  --gpu               decode on the integrated GPU, the default; experts still stream from NVMe\n"
@@ -57,7 +55,7 @@ static void usage(void) {
         "  -c N                context size (default 32768)\n"
         "  -b N                prompt batch size (default 2048)\n"
         "  -t N                threads (default 8)\n"
-        "  --cache-mib N       expert cache in MiB (default: the preset's, else 6144)\n"
+        "  --cache-mib N       expert cache in MiB (default: the preset's, else the profile's 8192)\n"
         "  -P, --preset NAME   settings of a preset of the model's profile and the source of each value; the flags below override\n"
         "                      the preset. The presets come from the model's profile; an unknown name lists them (docs/runbook.md section 12)\n"        "  --temp F            temperature, 0 for greedy (default: the model's profile and GGUF)\n"
         "  --top-k N           (default: the model's profile and GGUF)\n"
@@ -163,14 +161,16 @@ static args parse_args(int argc, char **argv) {
         else usage();
 #undef VAL
     }
+    if (a.i_given && !getenv("SLUICE_TEST_REPL"))
+        die("-i is not a user option any more. For a conversation use --tui; for one answer use -p TEXT or -f FILE (add --chat for the chat template)");
     if (a.i_given && a.tui) die("-i and --tui are two different interfaces: use one of them (-i the line interface, --tui the full-screen one)");
     if (a.config_path && a.no_config) die("--config and --no-config exclude each other");
     if (!a.interactive && !a.prompt && !a.prompt_file && !a.tokens_file) usage();
     if (a.interactive && (a.prompt || a.prompt_file || a.tokens_file || a.chat || a.dump_tokens || a.dump_logits || a.dump_layers || a.dump_experts || a.dump_attn || a.dump_kv || a.dump_mtp ||
                           a.prompt_cache_path || a.counts_path || a.preload_mib || a.warm_tokens || a.fill_context))
-        die("-i cannot be used with -p, -f, --tokens, --chat, --dump-*, --prompt-cache, --expert-counts, --preload-mib, --warm-tokens or --bench-fill-context");
-    if (!a.interactive && (a.tools_mode || a.tools_root || a.tools_max_calls)) die("--tools, --tools-root and --tools-max-calls need -i or --tui");
-    if (!a.interactive && (a.system || a.status_off)) die("--system and --status need -i");
+        die("-p/-f/--tokens/--chat run once; --tui is interactive: use one or the other (--dump-*, --prompt-cache, --expert-counts, --preload-mib, --warm-tokens and --bench-fill-context are for one-shot runs)");
+    if (!a.interactive && (a.tools_mode || a.tools_root || a.tools_max_calls)) die("--tools, --tools-root and --tools-max-calls need --tui");
+    if (!a.interactive && (a.system || a.status_off)) die("--system and --status need --tui");
     if (a.fill_context && (a.dump_logits || a.dump_layers || a.dump_experts))
         die("--bench-fill-context makes results meaningless, so it cannot be used with --dump-*");
     if (a.prompt_cache_path && (a.warm_tokens || a.fill_context))

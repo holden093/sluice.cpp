@@ -49,6 +49,7 @@ min_p = 0
 presence_penalty = 0
 draft_max = 0
 think = on
+cache_mib = 8192
 
 # --- presets (-P NAME / --preset NAME): unsloth's recommended settings for this model, MTP drafting and the cache size from the
 # power and cache sweep (docs/runbook.md section 11).

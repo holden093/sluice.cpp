@@ -1,6 +1,6 @@
 #!/bin/bash
 # The full-screen interface (--tui). Usage: tests/test_tui.sh model.gguf [build dir] | tests/test_tui.sh --fast [build dir]
-# --fast (no model needed): --help lists --tui; a stdin that is not a terminal and a TERM that is unset or empty refuse with the message naming -i, before the
+# --fast (no model needed): --help lists --tui; a stdin that is not a terminal and a TERM that is unset or empty refuse with the message naming -p/-f, before the
 # model file is opened (proved with -m /nonexistent.gguf); TERM=dumb on a pseudo-terminal does the same.
 # Full mode: the screen under a pseudo-terminal (needs python3): the layout, the alternate screen left on every exit path, resize, the input box, scrolling
 # while a reply streams, Ctrl-C before and after the first token, and the same token ids as -i for a two-turn greedy conversation (thinking off and on).
@@ -23,7 +23,7 @@ mkdir -p "$out"
 fail=0
 check() { if [ "$2" -eq 0 ]; then echo "$1: PASS"; else echo "$1: FAIL"; fail=1; fi; }
 S="$build/sluice"
-MSG="the full-screen interface needs a terminal. Use -i for interactive mode."
+MSG="the full-screen interface needs a terminal. For one answer use -p, -f or --chat."
 NO_MODEL=/nonexistent.gguf
 
 if [ "$fast" -eq 1 ]; then
@@ -34,7 +34,7 @@ if [ "$fast" -eq 1 ]; then
     "$S" -m "$NO_MODEL" --tui </dev/null >"$out/pipe.out" 2>"$out/pipe.err"
     rc=$?
     [ $rc -eq 1 ] && grep -qF "$MSG" "$out/pipe.err" && ! grep -qi 'nonexistent' "$out/pipe.err" "$out/pipe.out"
-    check "--tui with stdin not a terminal: the message names -i, no model error, exit 1 (got $rc)" $?
+    check "--tui with stdin not a terminal: the message names -p/-f, no model error, exit 1 (got $rc)" $?
 
     for t in unset empty; do
         if [ "$t" = unset ]; then env -u TERM "$S" -m "$NO_MODEL" --tui </dev/null >"$out/t_$t.out" 2>"$out/t_$t.err"
@@ -51,6 +51,46 @@ if [ "$fast" -eq 1 ]; then
         [ $rc -ne 0 ] && grep -qF -- "-i and --tui are two different interfaces" "$out/both.err" && ! grep -qi 'nonexistent' "$out/both.err" "$out/both.out"
         check "'$ord' is refused before the model opens, non-zero exit (got $rc)" $?
     done
+
+    # -i is retired as a user option: without SLUICE_TEST_REPL it is refused with a message pointing to --tui and -p/-f/--chat, before the model opens
+    for ord in "-i" "--interactive"; do
+        env -u SLUICE_TEST_REPL "$S" -m "$NO_MODEL" $ord </dev/null >"$out/refi.out" 2>"$out/refi.err"
+        rc=$?
+        [ $rc -ne 0 ] && grep -qF -- "-i is not a user option any more" "$out/refi.err" && grep -qF -- "--tui" "$out/refi.err" && grep -qF -- "-p TEXT" "$out/refi.err" && ! grep -qi 'nonexistent' "$out/refi.err" "$out/refi.out"
+        check "'$ord' without the test switch: refused with the message, non-zero exit, before the model opens (got $rc)" $?
+    done
+    # item 2: without the test switch the -i refusal comes first, so no message offers -i as a choice
+    for ord in "-i --tui" "--tui -i"; do
+        env -u SLUICE_TEST_REPL "$S" -m "$NO_MODEL" $ord </dev/null >"$out/both2.out" 2>"$out/both2.err"
+        rc=$?
+        [ $rc -ne 0 ] && grep -qF -- "-i is not a user option any more" "$out/both2.err" && ! grep -qF -- "use one of them" "$out/both2.err" && ! grep -qi 'nonexistent' "$out/both2.err"
+        check "'$ord' without the test switch gets the -i refusal, not an offer of -i (got $rc)" $?
+    done
+    # user-facing refusals name --tui, never -i (checked before the model is opened: the model file does not exist), with the test switch unset and set
+    refuse() { # NAME WANT_TEXT ARGS...
+        local name=$1 want=$2 sw
+        shift 2
+        for sw in unset set; do
+            if [ $sw = unset ]; then env -u SLUICE_TEST_REPL "$S" -m "$NO_MODEL" "$@" </dev/null >"$out/r_$name.out" 2>"$out/r_$name.err"
+            else SLUICE_TEST_REPL=1 "$S" -m "$NO_MODEL" "$@" </dev/null >"$out/r_$name.out" 2>"$out/r_$name.err"; fi
+            rc=$?
+            [ $rc -ne 0 ] && grep -qF -- "$want" "$out/r_$name.err" && ! grep -qE -- '(^|[^-a-zA-Z])-i([^-a-zA-Z]|$)' "$out/r_$name.err" && ! grep -qi 'nonexistent' "$out/r_$name.err"
+            check "refusal '$name' ($sw switch) says '$want' and never names -i (got $rc)" $?
+        done
+    }
+    refuse tui_p "-p/-f/--tokens/--chat run once; --tui is interactive: use one or the other" --tui -p hi
+    refuse tui_f "use one or the other" --tui -f /dev/null
+    refuse system "--system and --status need --tui" --system x -p hi
+    refuse status "--system and --status need --tui" --status off -p hi
+    refuse tools "--tools, --tools-root and --tools-max-calls need --tui" --tools auto -p hi
+    refuse tools_root "need --tui" --tools-root /tmp -p hi
+    refuse tools_max "need --tui" --tools-max-calls 3 -p hi
+    "$S" --help >"$out/help2.out" 2>&1
+    ! grep -qE -- '(^| )-i[ ,]|--interactive' "$out/help2.out" && grep -qF -- 'section 14): the interactive interface' "$out/help2.out"
+    check "--help no longer lists -i" $?
+    SLUICE_TEST_REPL=1 "$S" -m "$NO_MODEL" -i </dev/null >"$out/swi.out" 2>"$out/swi.err"
+    grep -qi 'nonexistent' "$out/swi.err" && ! grep -qF "not a user option" "$out/swi.err"
+    check "-i with SLUICE_TEST_REPL=1 passes the refusal (reaches the model open)" $?
 
     python3 -I "$here/pty_drive.py" tui_dumb "$S" "$NO_MODEL" "$out" | tee "$out/pty_tui_dumb.log"
     check "pty tui_dumb" "${PIPESTATUS[0]}"

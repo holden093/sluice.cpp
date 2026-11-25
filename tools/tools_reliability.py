@@ -33,7 +33,7 @@ for t in tasks:
         # a user's config file must not change the measurement: --no-config, and an empty XDG_CONFIG_HOME for an older binary
         xdg_empty = os.path.abspath(os.path.join(outdir, "xdg-empty"))
         os.makedirs(xdg_empty, exist_ok=True)
-        r = subprocess.run(cmd, input=(t["prompt"] + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2400, env=dict(os.environ, XDG_CONFIG_HOME=xdg_empty))
+        r = subprocess.run(cmd, input=(t["prompt"] + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2400, env=dict(os.environ, XDG_CONFIG_HOME=xdg_empty, SLUICE_TEST_REPL="1"))
         wall, rc = time.time() - t0, r.returncode
         out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
         open(os.path.join(outdir, t["id"] + ".out"), "w").write(out)
