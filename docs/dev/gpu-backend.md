@@ -8,6 +8,8 @@
 
 `dbg_attn` and `--cpu` use the CPU path; a GPU decode with `n_keep > 0` and 64 or more rows dies (`decode_rows`).
 
+The backend is built for fixed counts: 8 experts used per token (`SY_MAX_ROUTED`; the CPU path's count is `n_used`, from the model), at most 256 experts per layer, 8 query heads per KV head and head size 256 (`model_impl.h`). `model_load` checks the model against them (`model_gpu_fit`) before any device work and refuses a model outside them with a message naming the count (`--cpu` still runs it); see model.md, Counts.
+
 ## Forward structure and per-layer flow
 
 gpu_sycl.cpp mirrors record_a / handoff / record_b / record_head with the sk_* kernels, taking host pointers (weights, KV and state are the imported regions, activations one `map_shared` region, expert slots the `ec_acquire` pointers).

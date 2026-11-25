@@ -11,6 +11,7 @@ static void read_params(const arch_desc *d, const gguf *g, arch_params *o) {
     o->n_embd = (int)U32("embedding_length");
     o->n_expert = (int)U32("expert_count");
     o->n_ff = (int)U32("expert_feed_forward_length");
+    o->n_expert_used = gguf_find_kv(g, arch_key(d, k, sizeof k, "expert_used_count")) ? (int)U32("expert_used_count") : d->default_expert_used;
     o->n_head = (int)U32("attention.head_count");
     o->n_head_kv = (int)U32("attention.head_count_kv");
     o->head_dim = (int)U32("attention.key_length");
@@ -57,6 +58,7 @@ static int streamed(const char *name) { return strstr(name, "_exps.") || !strcmp
 const arch_desc arch_qwen35moe = {
     .name = "qwen35moe",
     .key_prefix = "qwen35moe",
+    .default_expert_used = 8,
     .default_pretok = "qwen35",
     .read_params = read_params,
     .tensor_name = tensor_name,

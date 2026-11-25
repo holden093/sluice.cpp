@@ -10,7 +10,12 @@
 
 #include <stdio.h>
 
-#define N_ROUTED 8
+// What the GPU backend is built for (src/sycl): experts used per token, experts per layer, query heads per KV head and head size. model_load refuses
+// a GPU run of a model outside them (model_gpu_fit); the CPU path sizes everything from the model (n_used, n_expert, n_head / n_head_kv).
+#define SY_MAX_ROUTED 8
+#define SY_MAX_EXPERTS 256
+#define SY_GROUP 8
+#define SY_HEAD_DIM 256
 #define ROWS_PER_TASK 64
 // Fewer inputs than this use single dots. See results.md, Phase 5.
 #define DOT4_MIN_INPUTS 4
@@ -64,7 +69,7 @@ struct model {
     const arch_desc *arch; // chosen at load from general.architecture; used at load time only
     pool *pool;
     int n_threads;
-    int n_vocab, n_embd, n_layer, n_expert, n_ff;
+    int n_vocab, n_embd, n_layer, n_expert, n_used, n_ff; // n_used: experts used per token
     int n_head, n_head_kv, head_dim;
     int ssm_state, ssm_groups, ssm_vheads, ssm_kernel, ssm_inner;
     float rms_eps, freq_base;
@@ -101,7 +106,7 @@ struct model {
     int draft_max, dump_attn; // model_params at load: whether a decode can fall back to the CPU (model_gpu_always)
     int mtp, head, n_load;
     int mtp_past;
-    uint8_t head_used[256];
+    uint8_t *head_used; // [n_expert]
     matrix eh_proj;
     float *enorm, *hnorm, *shared_head_norm;
     float *mtp_pending; // [n_embd]
@@ -110,7 +115,7 @@ struct model {
 
     uint8_t *arena;
     size_t arena_cap, arena_used;
-    float **attn_scores; // per thread, [n_ctx][8]
+    float **attn_scores; // per thread, [n_ctx][n_head / n_head_kv rounded up to a multiple of 8]
     float *rope_table;   // [n_rot / 2][2], cos and sin for the current position
 
     model_timers t;
@@ -137,6 +142,9 @@ static inline uint16_t *kv_value(const model *m, const layer *l, int kh, int sli
     return l->kv_v + (((size_t)kh * slices + (size_t)slice) * (size_t)m->n_ctx + (size_t)cell) * MIX_DIMS_PER_TASK;
 }
 
+
+// 1 when the model is within the GPU backend's fixed counts, else 0 and the reason in why.
+int model_gpu_fit(const model *m, char *why, size_t cap);
 
 // cos and sin of each rotated pair at pos, [n_rot / 2][2]. Shared with the GPU backend.
 void model_rope_table(const model *m, int pos, float *out);

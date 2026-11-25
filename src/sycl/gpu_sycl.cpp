@@ -227,7 +227,7 @@ void record_b(gpu *g, int il, int n, int n_tiles) {
     const uint32_t pl = g->planar[il] ? SK_PLANAR : 0;
     sk_mm_experts2(l->type_gate | pl, l->type_up | pl, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, l->row_up, nullptr, a->qx, a->qxd, a->gate, a->up, D, F, F);
     prof(g, "experts gate+up");
-    sk_ew_quant(1, l->type_down, a->gate, a->up, a->qhid, a->qhidd, (size_t)n * N_ROUTED * F, 1);
+    sk_ew_quant(1, l->type_down, a->gate, a->up, a->qhid, a->qhidd, (size_t)n * SY_MAX_ROUTED * F, 1);
     prof(g, "experts silu+quant");
     sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, F, D, D);
     prof(g, "experts down");
@@ -267,13 +267,13 @@ int handoff(gpu *g, int il, int n, int crop) {
     const int E = m->n_expert;
     const uint32_t *ids = a->ids;
     if (m->dbg_experts) {
-        int *out = (int *)xmalloc((size_t)(n - crop) * N_ROUTED * sizeof(int));
-        for (int i = 0; i < (n - crop) * N_ROUTED; i++) out[i] = (int)ids[(size_t)crop * N_ROUTED + (size_t)i];
-        fwrite(out, sizeof(int), (size_t)(n - crop) * N_ROUTED, m->dbg_experts);
+        int *out = (int *)xmalloc((size_t)(n - crop) * SY_MAX_ROUTED * sizeof(int));
+        for (int i = 0; i < (n - crop) * SY_MAX_ROUTED; i++) out[i] = (int)ids[(size_t)crop * SY_MAX_ROUTED + (size_t)i];
+        fwrite(out, sizeof(int), (size_t)(n - crop) * SY_MAX_ROUTED, m->dbg_experts);
         free(out);
     }
     int count[256] = {0}, group_of[256], uniq[256], start[257], fill[256];
-    for (int i = crop * N_ROUTED; i < n * N_ROUTED; i++) {
+    for (int i = crop * SY_MAX_ROUTED; i < n * SY_MAX_ROUTED; i++) {
         if (ids[i] >= (uint32_t)E) die("gpu: layer %d routed to expert %u", il, ids[i]);
         count[ids[i]]++;
     }
@@ -288,10 +288,10 @@ int handoff(gpu *g, int il, int n, int crop) {
     start[n_groups] = total;
     memcpy(fill, start, (size_t)n_groups * sizeof(int));
     for (int t = crop; t < n; t++)
-        for (int s = 0; s < N_ROUTED; s++) {
-            const int i = fill[group_of[ids[t * N_ROUTED + s]]]++;
+        for (int s = 0; s < SY_MAX_ROUTED; s++) {
+            const int i = fill[group_of[ids[t * SY_MAX_ROUTED + s]]]++;
             a->mem_tok[i] = (uint32_t)t;
-            a->mem_row[i] = (uint32_t)(t * N_ROUTED + s);
+            a->mem_row[i] = (uint32_t)(t * SY_MAX_ROUTED + s);
         }
     for (int i = 0; i < n_groups; i++) {
         uint32_t *ht = &m->gpu->heat[(size_t)il * (size_t)E + (size_t)uniq[i]];
@@ -483,15 +483,15 @@ gpu *gpu_create(model *m) {
     TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4);                           // cur sa norm attn post
     TAKE(N * big, 4); TAKE(N * big, 4); TAKE(N * big, 4); TAKE(N * big, 4);                                    // big1..4
     TAKE(N * HK * HD, 4); TAKE(N * HK * HD, 4); TAKE(N * V, 4); TAKE(N * V, 4); TAKE(N * V, 4);                // k v alpha beta gamma
-    TAKE(N * E, 4); TAKE(N * N_ROUTED, 4); TAKE(N * N_ROUTED, 4);                                              // logits_r ids weights
-    TAKE(N * N_ROUTED * F, 4); TAKE(N * N_ROUTED * F, 4); TAKE(N * N_ROUTED * F, 4); TAKE(N * N_ROUTED * D, 4); // gate up hid down
+    TAKE(N * E, 4); TAKE(N * SY_MAX_ROUTED, 4); TAKE(N * SY_MAX_ROUTED, 4);                                              // logits_r ids weights
+    TAKE(N * SY_MAX_ROUTED * F, 4); TAKE(N * SY_MAX_ROUTED * F, 4); TAKE(N * SY_MAX_ROUTED * F, 4); TAKE(N * SY_MAX_ROUTED * D, 4); // gate up hid down
     TAKE(N * FS, 4); TAKE(N * FS, 4); TAKE(N * FS, 4); TAKE(N * D, 4); TAKE(N, 4);                             // sh_gate sh_up sh_hid sh_down sh_g
     TAKE(N * m->n_rot, 4); TAKE(N * D, 4); TAKE((size_t)GPU_LOGIT_ROWS * m->n_vocab, 4);                        // rope hout logits
     TAKE(N * D, 1); TAKE(N * D / 32, 4); TAKE(N * D, 1); TAKE(N * D / 32, 4);                                  // qx qxd qx0 qx0d
-    TAKE(N * big, 1); TAKE(N * big / 32, 4); TAKE(N * N_ROUTED * F, 1); TAKE(N * N_ROUTED * F / 32, 4);       // qbig qbigd qhid qhidd
+    TAKE(N * big, 1); TAKE(N * big / 32, 4); TAKE(N * SY_MAX_ROUTED * F, 1); TAKE(N * SY_MAX_ROUTED * F / 32, 4);       // qbig qbigd qhid qhidd
     TAKE(N * FS, 1); TAKE(N * FS / 32, 4); TAKE(GPU_LOGIT_ROWS * D, 1); TAKE(GPU_LOGIT_ROWS * D / 32, 4);      // qshid qshidd qh qhd
     TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *));                                 // tab_gate tab_up tab_down
-    TAKE(N * N_ROUTED + E, 16); TAKE(N * N_ROUTED, 4); TAKE(N * N_ROUTED, 4);                                   // tiles mem_tok mem_row
+    TAKE(N * SY_MAX_ROUTED + E, 16); TAKE(N * SY_MAX_ROUTED, 4); TAKE(N * SY_MAX_ROUTED, 4);                                   // tiles mem_tok mem_row
 #undef TAKE
     g->act_bytes = (at + 4095) & ~(size_t)4095;
     g->act = (uint8_t *)map_shared(g->act_bytes);

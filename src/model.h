@@ -68,7 +68,7 @@ void model_mtp_catchup(model *m, const int *tokens, const float *h_in, int n, co
 // h of the last decoded position, zero at the start of a sequence.
 const float *model_mtp_pending_h(const model *m);
 int model_n_embd(const model *m);
-// Experts of the head that have been used, out of 256.
+// Experts of the head that have been used (out of the model's expert count).
 int model_mtp_experts_used(const model *m);
 
 // Undoes the last n tokens of the latest model_decode_rows, up to its n_keep.

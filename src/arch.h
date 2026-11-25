@@ -10,6 +10,7 @@
 // Hyperparameters, as read from the GGUF.
 typedef struct {
     int n_embd, n_expert, n_ff;
+    int n_expert_used;    // experts routed per token
     int n_head, n_head_kv, head_dim;
     int ssm_state, ssm_groups, ssm_vheads, ssm_kernel, ssm_inner;
     float rms_eps, freq_base;
@@ -36,6 +37,7 @@ typedef struct arch_desc arch_desc;
 struct arch_desc {
     const char *name;       // the value of general.architecture
     const char *key_prefix; // GGUF keys of this architecture start with "<key_prefix>."
+    int default_expert_used;    // experts used per token when the GGUF has no <prefix>.expert_used_count
     const char *default_pretok; // the pre-tokenizer (src/pretok.h) used when the GGUF has no tokenizer.ggml.pre
     // Reads the hyperparameters; dies with the missing key's name when one is absent.
     void (*read_params)(const arch_desc *d, const gguf *g, arch_params *out);

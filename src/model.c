@@ -85,6 +85,16 @@ static void load_matrix(model *m, int fd, const gguf *g, const char *name, matri
     out->data = load_bytes(m, fd, t);
 }
 
+// The GPU backend is built for fixed counts (SY_* in model_impl.h). Returns 1 when the model is within them; else 0 and, in why, the first count that is not.
+int model_gpu_fit(const model *m, char *why, size_t cap) {
+    if (m->n_used != SY_MAX_ROUTED) snprintf(why, cap, "it routes %d experts per token, the GPU backend is built for %d", m->n_used, SY_MAX_ROUTED);
+    else if (m->n_expert > SY_MAX_EXPERTS) snprintf(why, cap, "it has %d experts per layer, the GPU backend handles at most %d", m->n_expert, SY_MAX_EXPERTS);
+    else if (m->n_head / m->n_head_kv != SY_GROUP) snprintf(why, cap, "it has %d query heads per KV head, the GPU backend is built for %d", m->n_head / m->n_head_kv, SY_GROUP);
+    else if (m->head_dim != SY_HEAD_DIM) snprintf(why, cap, "its head size is %d, the GPU backend is built for %d", m->head_dim, SY_HEAD_DIM);
+    else return 1;
+    return 0;
+}
+
 // True if no decode of this model falls back to the CPU, which reads the expert slots as the GGUF file stores them: the --dump-attn
 // debug path does. (--draft-max is capped at 62, so a verify never reaches the 64 rows the GPU path leaves to the CPU.) The SYCL backend
 // keeps planar IQ3_S slots only when it returns true.
@@ -170,6 +180,7 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
 }
 
 static void ensure_snapshots(model *m, int n_keep);
+static int attn_group_padded(const model *m);
 model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (p->draft_max > MODEL_MAX_DRAFT) die("draft_max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", p->draft_max, MODEL_MAX_DRAFT);
     // The architecture first: an unknown one is refused before anything is allocated.
@@ -198,6 +209,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->n_embd = ap.n_embd;
     m->n_expert = ap.n_expert;
     m->n_ff = ap.n_ff;
+    m->n_used = ap.n_expert_used;
     m->n_head = ap.n_head;
     m->n_head_kv = ap.n_head_kv;
     m->head_dim = ap.head_dim;
@@ -212,6 +224,12 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     const uint32_t n_mtp = ap.n_mtp;
     m->n_layer = (int)(ap.n_block - n_mtp);
     const uint32_t attn_every = ap.attn_every;
+    if (m->n_used < 1 || m->n_used > m->n_expert) die("%s: experts used per token is %d, the model has %d experts", path, m->n_used, m->n_expert);
+    if (m->n_head < 1 || m->n_head_kv < 1 || m->n_head % m->n_head_kv != 0) die("%s: %d query heads are not a multiple of %d KV heads", path, m->n_head, m->n_head_kv);
+    if (p->gpu) {
+        char why[256];
+        if (!model_gpu_fit(m, why, sizeof why)) die("the GPU backend cannot run this model: %s (use --cpu)", why);
+    }
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) die_errno("open %s", path);
@@ -345,6 +363,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         for (int i = 0; i < m->n_caches; i++) ec_preallocate(m->caches[i]);
 #endif
     m->expert_counts = xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint32_t));
+    m->head_used = xcalloc((size_t)m->n_expert, 1);
     free(specs);
 
     m->arena_cap = (size_t)1 << 36; // virtual reservation
@@ -354,7 +373,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->rope_table = xaligned((size_t)m->n_rot * sizeof(float));
     m->kv_tokens = xmalloc((size_t)p->n_ctx * sizeof(int));
     m->attn_scores = xcalloc((size_t)p->n_threads, sizeof *m->attn_scores);
-    for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * 8 * sizeof(float));
+    for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * (size_t)attn_group_padded(m) * sizeof(float));
     m->draft_max = p->draft_max;
     m->dump_attn = p->dump_attn;
     if (p->gpu) m->gpu = gpu_create(m);
@@ -378,6 +397,7 @@ void model_free(model *m) {
     munmap(m->arena, m->arena_cap);
     for (int i = 0; i < m->n_threads; i++) free(m->attn_scores[i]);
     free(m->attn_scores);
+    free(m->head_used);
     free(m->rope_table);
     free(m->kv_tokens);
     free(m->mtp_pending);
@@ -1069,19 +1089,24 @@ static void rope_apply(const model *m, float *head) {
 }
 
 // One KV head's scan for one token. All query heads of a KV head run together, so
-// the KV cache is read once per KV head rather than once per query head.
+// the KV cache is read once per KV head rather than once per query head. The kernels take eight heads at a time: a group of G query heads
+// is cut into slices of eight (GP = G rounded up to a multiple of 8, GS = GP / 8 slices); the slice's scores are [n_kv][8] in its own slab, and
+// a group that is not a multiple of eight runs its last slice on zero-padded copies of the queries and outputs. Each head is computed on its own
+// lane, so its arithmetic does not depend on G: with G = 8 (qwen35moe) there is one slice and the calls are the ones made before.
 typedef struct {
     const model *m;
     const layer *l;
     int kh;
-    const float *q;        // [8][head_dim]
-    float *o;              // [8][head_dim]
-    float *s;              // [n_kv][8]
+    int group, gp;         // query heads per KV head, and that rounded up to a multiple of 8
+    const float *q;        // [gp][head_dim]: the queries in place when group == gp, else a zero-padded copy
+    float *o;              // [gp][head_dim]: the outputs in place when group == gp, else a scratch the outputs are copied from
+    float *o_out;          // [group][head_dim], where the outputs go
+    float *s;              // [gp / 8][n_kv][8]
     int n_kv;
-    float (*chunk_max)[8];
-    double (*chunk_sum)[8];
-    float isum[8];
-    float max[8];
+    float *chunk_max;      // [n_chunks][gp]
+    double *chunk_sum;     // [n_chunks][gp]
+    float *isum;           // [gp]
+    float *max;            // [gp]
 } scan_ctx;
 
 static void scan_cells(scan_ctx *c, int task) {
@@ -1091,17 +1116,21 @@ static void scan_cells(scan_ctx *c, int task) {
     const float kq_scale = 1.0f / sqrtf((float)D);
     const int r0 = task * SCAN_CELLS_PER_TASK;
     const int r1 = r0 + SCAN_CELLS_PER_TASK < c->n_kv ? r0 + SCAN_CELLS_PER_TASK : c->n_kv;
-    float mx[8];
-    for (int j = 0; j < 8; j++) mx[j] = -INFINITY;
-    for (int r = r0; r < r1; r++) {
-        float *s = c->s + (size_t)r * 8;
-        dot_f16_f32_x8(D, K + (size_t)r * (size_t)D, c->q, D, s);
-        for (int j = 0; j < 8; j++) {
-            s[j] *= kq_scale;
-            if (s[j] > mx[j]) mx[j] = s[j];
+    for (int sl = 0; sl < c->gp / 8; sl++) {
+        float mx[8];
+        for (int j = 0; j < 8; j++) mx[j] = -INFINITY;
+        float *s0 = c->s + (size_t)sl * (size_t)c->n_kv * 8;
+        const float *q = c->q + (size_t)sl * 8 * (size_t)D;
+        for (int r = r0; r < r1; r++) {
+            float *s = s0 + (size_t)r * 8;
+            dot_f16_f32_x8(D, K + (size_t)r * (size_t)D, q, D, s);
+            for (int j = 0; j < 8; j++) {
+                s[j] *= kq_scale;
+                if (s[j] > mx[j]) mx[j] = s[j];
+            }
         }
+        memcpy(c->chunk_max + (size_t)task * (size_t)c->gp + (size_t)sl * 8, mx, sizeof mx);
     }
-    memcpy(c->chunk_max[task], mx, sizeof mx);
 }
 
 static void scan_cells_task(void *arg, int task, int thread) {
@@ -1112,8 +1141,10 @@ static void scan_cells_task(void *arg, int task, int thread) {
 static void softmax_cells(scan_ctx *c, int task) {
     const int r0 = task * SCAN_CELLS_PER_TASK;
     const int r1 = r0 + SCAN_CELLS_PER_TASK < c->n_kv ? r0 + SCAN_CELLS_PER_TASK : c->n_kv;
-    memset(c->chunk_sum[task], 0, sizeof c->chunk_sum[task]);
-    softmax_cells_x8(r1 - r0, c->s + (size_t)r0 * 8, c->max, c->chunk_sum[task]);
+    double *sum = c->chunk_sum + (size_t)task * (size_t)c->gp;
+    memset(sum, 0, (size_t)c->gp * sizeof *sum);
+    for (int sl = 0; sl < c->gp / 8; sl++)
+        softmax_cells_x8(r1 - r0, c->s + ((size_t)sl * (size_t)c->n_kv + (size_t)r0) * 8, c->max + sl * 8, sum + sl * 8);
 }
 
 static void softmax_cells_task(void *arg, int task, int thread) {
@@ -1126,10 +1157,13 @@ static void mix_dims(scan_ctx *c, int task) {
     const int D = m->head_dim;
     const uint16_t *V = kv_value(m, c->l, c->kh, task, 0);
     const int d0 = task * MIX_DIMS_PER_TASK;
-    for (int r = 0; r < c->n_kv; r++) {
-        float a[8];
-        for (int j = 0; j < 8; j++) a[j] = c->s[(size_t)r * 8 + (size_t)j] * c->isum[j];
-        mad_f16_x8(MIX_DIMS_PER_TASK, c->o + d0, D, V + (size_t)r * MIX_DIMS_PER_TASK, a);
+    for (int sl = 0; sl < c->gp / 8; sl++) {
+        const float *s0 = c->s + (size_t)sl * (size_t)c->n_kv * 8;
+        for (int r = 0; r < c->n_kv; r++) {
+            float a[8];
+            for (int j = 0; j < 8; j++) a[j] = s0[(size_t)r * 8 + (size_t)j] * c->isum[sl * 8 + j];
+            mad_f16_x8(MIX_DIMS_PER_TASK, c->o + (size_t)sl * 8 * (size_t)D + d0, D, V + (size_t)r * MIX_DIMS_PER_TASK, a);
+        }
     }
 }
 
@@ -1139,17 +1173,17 @@ static void mix_dims_task(void *arg, int task, int thread) {
 }
 
 static void scan_reduce_max(scan_ctx *c, int n_chunks) {
-    for (int j = 0; j < 8; j++) {
+    for (int j = 0; j < c->gp; j++) {
         float mx = -INFINITY;
-        for (int i = 0; i < n_chunks; i++) if (c->chunk_max[i][j] > mx) mx = c->chunk_max[i][j];
+        for (int i = 0; i < n_chunks; i++) if (c->chunk_max[(size_t)i * (size_t)c->gp + (size_t)j] > mx) mx = c->chunk_max[(size_t)i * (size_t)c->gp + (size_t)j];
         c->max[j] = mx;
     }
 }
 
 static void scan_reduce_sum(scan_ctx *c, int n_chunks) {
-    for (int j = 0; j < 8; j++) {
+    for (int j = 0; j < c->gp; j++) {
         double sum = 0;
-        for (int i = 0; i < n_chunks; i++) sum += c->chunk_sum[i][j];
+        for (int i = 0; i < n_chunks; i++) sum += c->chunk_sum[(size_t)i * (size_t)c->gp + (size_t)j];
         c->isum[j] = (float)(1.0 / sum);
     }
 }
@@ -1162,22 +1196,65 @@ typedef struct {
     float *out;      // [n][heads][head_dim]
 } attn_ctx;
 
-static void attn_fill_scan(const attn_ctx *c, int t, int kh, float *s, float (*chunk_max)[8], double (*chunk_sum)[8], scan_ctx *sc) {
+// Query heads per KV head rounded up to a multiple of 8: the scores of a scan are n_ctx * this per thread.
+static int attn_group_padded(const model *m) { return (m->n_head / m->n_head_kv + 7) / 8 * 8; }
+
+// The scratch of one scan: the chunk maxima and sums, the per-head max and 1/sum, and, for a group that is not a multiple of 8, the padded queries
+// and outputs. Doubles first, so every part is aligned.
+static size_t scan_scratch_bytes(const model *m, int n_chunks) {
+    const size_t gp = (size_t)attn_group_padded(m);
+    size_t b = (size_t)n_chunks * gp * sizeof(double) + ((size_t)n_chunks + 2) * gp * sizeof(float);
+    if (m->n_head / m->n_head_kv != (int)gp) b += 2 * gp * (size_t)m->head_dim * sizeof(float);
+    return (b + 63) & ~(size_t)63;
+}
+
+static void attn_fill_scan(const attn_ctx *c, int t, int kh, float *s, void *scratch, int n_chunks, scan_ctx *sc) {
     const model *m = c->m;
     const int D = m->head_dim, H = m->n_head;
-    const int group = H / m->n_head_kv;
+    const int group = H / m->n_head_kv, gp = attn_group_padded(m);
+    uint8_t *w = scratch;
+    double *chunk_sum = (double *)w;
+    w += (size_t)n_chunks * (size_t)gp * sizeof(double);
+    float *chunk_max = (float *)w;
+    w += (size_t)n_chunks * (size_t)gp * sizeof(float);
+    float *max = (float *)w;
+    w += (size_t)gp * sizeof(float);
+    float *isum = (float *)w;
+    w += (size_t)gp * sizeof(float);
+    const float *q = c->q + ((size_t)t * (size_t)H + (size_t)(kh * group)) * (size_t)D;
+    float *o_out = c->out + ((size_t)t * (size_t)H + (size_t)(kh * group)) * (size_t)D;
+    float *o = o_out;
+    if (group != gp) {
+        float *qpad = (float *)w;
+        o = qpad + (size_t)gp * (size_t)D;
+        memset(qpad, 0, (size_t)gp * (size_t)D * 4);
+        memcpy(qpad, q, (size_t)group * (size_t)D * 4);
+        q = qpad;
+        memset(o, 0, (size_t)gp * (size_t)D * 4);
+    } else {
+        memset(o, 0, (size_t)group * (size_t)D * 4);
+    }
     *sc = (scan_ctx){
         .m = m,
         .l = c->l,
         .kh = kh,
-        .q = c->q + ((size_t)t * (size_t)H + (size_t)(kh * group)) * (size_t)D,
-        .o = c->out + ((size_t)t * (size_t)H + (size_t)(kh * group)) * (size_t)D,
+        .group = group,
+        .gp = gp,
+        .q = q,
+        .o = o,
+        .o_out = o_out,
         .s = s,
         .n_kv = c->pos0 + t + 1,
         .chunk_max = chunk_max,
         .chunk_sum = chunk_sum,
+        .isum = isum,
+        .max = max,
     };
-    memset(sc->o, 0, (size_t)group * (size_t)D * 4);
+}
+
+// A group that is not a multiple of 8 computed in a padded scratch: copy its real heads out.
+static void scan_finish(const scan_ctx *sc) {
+    if (sc->o != sc->o_out) memcpy(sc->o_out, sc->o, (size_t)sc->group * (size_t)sc->m->head_dim * 4);
 }
 
 // Enough tokens to keep every thread busy: one task per token and KV head.
@@ -1187,18 +1264,17 @@ static void attn_token_task(void *arg, int task, int thread) {
     const int t = task / m->n_head_kv, kh = task % m->n_head_kv;
     const int n_kv = c->pos0 + t + 1;
     const int n_chunks = (n_kv + SCAN_CELLS_PER_TASK - 1) / SCAN_CELLS_PER_TASK;
-    float (*chunk_max)[8] = xmalloc((size_t)n_chunks * sizeof *chunk_max);
-    double (*chunk_sum)[8] = xmalloc((size_t)n_chunks * sizeof *chunk_sum);
+    void *scratch = xmalloc(scan_scratch_bytes(m, n_chunks));
     scan_ctx sc;
-    attn_fill_scan(c, t, kh, m->attn_scores[thread], chunk_max, chunk_sum, &sc);
+    attn_fill_scan(c, t, kh, m->attn_scores[thread], scratch, n_chunks, &sc);
     for (int i = 0; i < n_chunks; i++) scan_cells(&sc, i);
     scan_reduce_max(&sc, n_chunks);
     for (int i = 0; i < n_chunks; i++) softmax_cells(&sc, i);
     scan_reduce_sum(&sc, n_chunks);
     const int n_mix = m->head_dim / MIX_DIMS_PER_TASK;
     for (int i = 0; i < n_mix; i++) mix_dims(&sc, i);
-    free(chunk_max);
-    free(chunk_sum);
+    scan_finish(&sc);
+    free(scratch);
 }
 
 // Few tokens: split each scan across the threads.
@@ -1206,15 +1282,15 @@ static void attn_scan_parallel(attn_ctx *c, int t, int kh) {
     model *m = c->m;
     const int n_kv = c->pos0 + t + 1;
     const int n_chunks = (n_kv + SCAN_CELLS_PER_TASK - 1) / SCAN_CELLS_PER_TASK;
-    float (*chunk_max)[8] = arena_alloc(m, (size_t)n_chunks * sizeof *chunk_max);
-    double (*chunk_sum)[8] = arena_alloc(m, (size_t)n_chunks * sizeof *chunk_sum);
+    void *scratch = arena_alloc(m, scan_scratch_bytes(m, n_chunks));
     scan_ctx sc;
-    attn_fill_scan(c, t, kh, m->attn_scores[0], chunk_max, chunk_sum, &sc);
+    attn_fill_scan(c, t, kh, m->attn_scores[0], scratch, n_chunks, &sc);
     pool_run(m->pool, scan_cells_task, &sc, n_chunks);
     scan_reduce_max(&sc, n_chunks);
     pool_run(m->pool, softmax_cells_task, &sc, n_chunks);
     scan_reduce_sum(&sc, n_chunks);
     pool_run(m->pool, mix_dims_task, &sc, m->head_dim / MIX_DIMS_PER_TASK);
+    scan_finish(&sc);
 }
 
 static void attn_full(model *m, layer *l, const float *x, int n, int pos0, float *out) {
@@ -1322,7 +1398,7 @@ static void moe_up_gate_task(void *arg, int task, int thread) {
                 l->dot4_gate(m->n_embd, row_gate, in, res_gate);
                 for (int j = 0; j < 4; j++) {
                     const member me = c->members[i + j];
-                    const size_t at = ((size_t)me.token * N_ROUTED + (size_t)me.slot) * (size_t)m->n_ff + (size_t)r;
+                    const size_t at = ((size_t)me.token * m->n_used + (size_t)me.slot) * (size_t)m->n_ff + (size_t)r;
                     c->up[at] = res_up[j];
                     c->gate[at] = res_gate[j];
                 }
@@ -1330,7 +1406,7 @@ static void moe_up_gate_task(void *arg, int task, int thread) {
             for (; i < i1; i++) {
                 const member me = c->members[i];
                 const uint8_t *q = c->xq + (size_t)me.token * c->qx;
-                const size_t at = ((size_t)me.token * N_ROUTED + (size_t)me.slot) * (size_t)m->n_ff + (size_t)r;
+                const size_t at = ((size_t)me.token * m->n_used + (size_t)me.slot) * (size_t)m->n_ff + (size_t)r;
                 c->up[at] = l->dot_up(m->n_embd, row_up, q);
                 c->gate[at] = l->dot_gate(m->n_embd, row_gate, q);
             }
@@ -1340,7 +1416,7 @@ static void moe_up_gate_task(void *arg, int task, int thread) {
     for (int i = i0; i < i1; i++) {
         const member me = c->members[i];
         const uint8_t *q = c->xq + (size_t)me.token * c->qx;
-        const size_t base = ((size_t)me.token * N_ROUTED + (size_t)me.slot) * (size_t)m->n_ff;
+        const size_t base = ((size_t)me.token * m->n_used + (size_t)me.slot) * (size_t)m->n_ff;
         float *up = c->up + base, *gate = c->gate + base;
         for (int r = r0; r < r1; r++) {
             up[r] = l->dot_up(m->n_embd, e->up + (size_t)r * l->row_up, q);
@@ -1355,7 +1431,7 @@ static void moe_hidden_task(void *arg, int i, int thread) {
     moe_ctx *c = arg;
     model *m = c->m;
     const member me = c->members[i];
-    const size_t idx = (size_t)me.token * N_ROUTED + (size_t)me.slot;
+    const size_t idx = (size_t)me.token * m->n_used + (size_t)me.slot;
     float *gate = c->gate + idx * (size_t)m->n_ff;
     const float *up = c->up + idx * (size_t)m->n_ff;
     vec_silu(m->n_ff, gate, gate);
@@ -1381,7 +1457,7 @@ static void moe_down_task(void *arg, int task, int thread) {
                 const void *in[4];
                 size_t idx[4];
                 for (int j = 0; j < 4; j++) {
-                    idx[j] = (size_t)c->members[i + j].token * N_ROUTED + (size_t)c->members[i + j].slot;
+                    idx[j] = (size_t)c->members[i + j].token * m->n_used + (size_t)c->members[i + j].slot;
                     in[j] = c->hq + idx[j] * c->qh;
                 }
                 float res[4];
@@ -1389,7 +1465,7 @@ static void moe_down_task(void *arg, int task, int thread) {
                 for (int j = 0; j < 4; j++) c->down[idx[j] * (size_t)m->n_embd + (size_t)r] = res[j];
             }
             for (; i < i1; i++) {
-                const size_t idx1 = (size_t)c->members[i].token * N_ROUTED + (size_t)c->members[i].slot;
+                const size_t idx1 = (size_t)c->members[i].token * m->n_used + (size_t)c->members[i].slot;
                 c->down[idx1 * (size_t)m->n_embd + (size_t)r] = l->dot_down(m->n_ff, row, c->hq + idx1 * c->qh);
             }
         }
@@ -1397,7 +1473,7 @@ static void moe_down_task(void *arg, int task, int thread) {
     }
     for (int i = i0; i < i1; i++) {
         const member me = c->members[i];
-        const size_t idx = (size_t)me.token * N_ROUTED + (size_t)me.slot;
+        const size_t idx = (size_t)me.token * m->n_used + (size_t)me.slot;
         const uint8_t *q = c->hq + idx * c->qh;
         float *down = c->down + idx * (size_t)m->n_embd;
         for (int r = r0; r < r1; r++) down[r] = l->dot_down(m->n_ff, e->down + (size_t)r * l->row_down, q);
@@ -1411,32 +1487,32 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
     float *logits = arena_alloc(m, (size_t)n * (size_t)E * 4);
     mat_mul(m, &l->gate_inp, x, n, logits);
 
-    int *ids = arena_alloc(m, (size_t)n * N_ROUTED * sizeof(int));
-    float *weights = arena_alloc(m, (size_t)n * N_ROUTED * 4);
+    int *ids = arena_alloc(m, (size_t)n * m->n_used * sizeof(int));
+    float *weights = arena_alloc(m, (size_t)n * m->n_used * 4);
     float *probs = arena_alloc(m, (size_t)E * 4);
     for (int t = 0; t < n; t++) {
         vec_softmax(E, probs, logits + (size_t)t * (size_t)E);
-        // Top N_ROUTED in descending order. Among ties the lower id ranks first.
-        int *top = ids + t * N_ROUTED;
+        // Top n_used in descending order. Among ties the lower id ranks first.
+        int *top = ids + t * m->n_used;
         int found = 0;
         for (int e = 0; e < E; e++) {
-            if (found == N_ROUTED && !(probs[e] > probs[top[N_ROUTED - 1]])) continue;
-            int j = found < N_ROUTED ? found++ : N_ROUTED - 1;
+            if (found == m->n_used && !(probs[e] > probs[top[m->n_used - 1]])) continue;
+            int j = found < m->n_used ? found++ : m->n_used - 1;
             for (; j > 0 && probs[e] > probs[top[j - 1]]; j--) top[j] = top[j - 1];
             top[j] = e;
         }
         float sum = 0;
-        for (int i = 0; i < N_ROUTED; i++) sum += probs[top[i]];
+        for (int i = 0; i < m->n_used; i++) sum += probs[top[i]];
         if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;
-        for (int i = 0; i < N_ROUTED; i++) weights[t * N_ROUTED + i] = probs[top[i]] / sum;
+        for (int i = 0; i < m->n_used; i++) weights[t * m->n_used + i] = probs[top[i]] / sum;
     }
     const int is_head = il == m->head;
-    if (m->dbg_experts && !is_head) fwrite(ids, sizeof(int), (size_t)n * N_ROUTED, m->dbg_experts);
+    if (m->dbg_experts && !is_head) fwrite(ids, sizeof(int), (size_t)n * m->n_used, m->dbg_experts);
 
     // Group by expert so each expert's weights are read once for all its tokens.
     int *count = arena_alloc(m, (size_t)E * sizeof(int));
     memset(count, 0, (size_t)E * sizeof(int));
-    for (int i = 0; i < n * N_ROUTED; i++) count[ids[i]]++;
+    for (int i = 0; i < n * m->n_used; i++) count[ids[i]]++;
     int n_groups = 0;
     int *group_of = arena_alloc(m, (size_t)E * sizeof(int));
     int *uniq = arena_alloc(m, (size_t)E * sizeof(int));
@@ -1454,8 +1530,8 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
     memcpy(fill, group_start, (size_t)n_groups * sizeof(int));
     member *members = arena_alloc(m, (size_t)total * sizeof(member));
     for (int t = 0; t < n; t++)
-        for (int s = 0; s < N_ROUTED; s++) {
-            int gi = group_of[ids[t * N_ROUTED + s]];
+        for (int s = 0; s < m->n_used; s++) {
+            int gi = group_of[ids[t * m->n_used + s]];
             members[fill[gi]++] = (member){t, s};
         }
 
@@ -1491,11 +1567,11 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
     pool_run(m->pool, mm_quant_task, &qc, n);
     c.xq = xq;
 
-    c.up = arena_alloc(m, (size_t)n * N_ROUTED * (size_t)F * 4);
-    c.gate = arena_alloc(m, (size_t)n * N_ROUTED * (size_t)F * 4);
+    c.up = arena_alloc(m, (size_t)n * m->n_used * (size_t)F * 4);
+    c.gate = arena_alloc(m, (size_t)n * m->n_used * (size_t)F * 4);
     c.qh = quant_input_bytes(l->type_down, F);
-    c.hq = arena_alloc(m, (size_t)n * N_ROUTED * c.qh);
-    c.down = arena_alloc(m, (size_t)n * N_ROUTED * (size_t)D * 4);
+    c.hq = arena_alloc(m, (size_t)n * m->n_used * c.qh);
+    c.down = arena_alloc(m, (size_t)n * m->n_used * (size_t)D * 4);
 
     c.n_tasks_per_group = (F + ROWS_PER_TASK - 1) / ROWS_PER_TASK;
     pool_run(m->pool, moe_up_gate_task, &c, n_groups * c.n_tasks_per_group);
@@ -1508,8 +1584,8 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
     memset(out, 0, (size_t)n * (size_t)D * 4);
     for (int t = 0; t < n; t++) {
         float *o = out + (size_t)t * (size_t)D;
-        for (int s = 0; s < N_ROUTED; s++)
-            vec_mad(D, o, c.down + ((size_t)t * N_ROUTED + (size_t)s) * (size_t)D, weights[t * N_ROUTED + s]);
+        for (int s = 0; s < m->n_used; s++)
+            vec_mad(D, o, c.down + ((size_t)t * m->n_used + (size_t)s) * (size_t)D, weights[t * m->n_used + s]);
     }
 
     const double t_shared = now_sec();
