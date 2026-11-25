@@ -23,7 +23,7 @@ mkdir -p "$out"
 fail=0
 check() { if [ "$2" -eq 0 ]; then echo "$1: PASS"; else echo "$1: FAIL"; fail=1; fi; }
 S="$build/sluice"
-MSG="the full-screen interface needs a terminal. For one answer use -p, -f or --chat."
+MSG="the full-screen interface needs a terminal. For one answer use -p TEXT or -f FILE (add --chat for the chat template)."
 NO_MODEL=/nonexistent.gguf
 
 if [ "$fast" -eq 1 ]; then

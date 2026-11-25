@@ -1,14 +1,14 @@
-// GPT-2 style BPE with the qwen35 pre-tokenizer rules from llama.cpp's unicode.cpp.
+// GPT-2 style byte-level BPE. The pre-tokenizer that cuts text into words is chosen from the GGUF (src/pretok.h).
 #define _GNU_SOURCE
 #include "tokenizer.h"
-#include "tables.h"
+#include "arch.h"
+#include "pretok.h"
 #include "util.h"
 
 #include <stdint.h>
 #include <string.h>
 
 enum { TOK_CONTROL = 3, TOK_USER_DEFINED = 4 };
-enum { UF_WHITESPACE = 0x100 };
 
 typedef struct {
     const char *s;
@@ -29,6 +29,7 @@ struct tokenizer {
     table tokens, merges;
     int *specials;
     int n_specials;
+    const pretok_desc *pre;
     int eos;
     int stop[TOKENIZER_MAX_STOP], n_stop;
     uint8_t byte_to_cp[256][3];
@@ -93,12 +94,20 @@ static int cmp_special_len(const void *a, const void *b, void *arg) {
 }
 
 tokenizer *tokenizer_create(const gguf *g) {
+    // The pre-tokenizer first: an unknown one is refused before the vocabulary is read. The architecture is only needed for the default
+    // when the key is missing, so a model of an unregistered architecture that names its pre-tokenizer still gets one here (model_load refuses it).
+    char err[256];
+    const arch_desc *arch = arch_from_gguf(g, err, sizeof err);
+    const pretok_desc *pre = pretok_select(g, arch, err, sizeof err);
+    if (!pre) die("%s", err);
+
     const gguf_kv *toks = gguf_find_kv(g, "tokenizer.ggml.tokens");
     const gguf_kv *types = gguf_find_kv(g, "tokenizer.ggml.token_type");
     const gguf_kv *merges = gguf_find_kv(g, "tokenizer.ggml.merges");
     if (!toks || !types || !merges) die("model has no gpt2 tokenizer");
 
     tokenizer *t = xcalloc(1, sizeof *t);
+    t->pre = pre;
     t->n_tokens = (int)toks->n;
     t->strs = xcalloc(toks->n, sizeof *t->strs);
     t->lens = xcalloc(toks->n, sizeof *t->lens);
@@ -161,48 +170,6 @@ int tokenizer_is_eog(const tokenizer *t, int token) {
     return 0;
 }
 
-static uint32_t cpt_flags(uint32_t cp) {
-    int lo = 0, hi = unicode_n_ranges - 1;
-    while (lo < hi) {
-        int mid = (lo + hi + 1) / 2;
-        if (unicode_ranges[mid].start <= cp) lo = mid;
-        else hi = mid - 1;
-    }
-    uint32_t f = unicode_ranges[lo].flags;
-    int a = 0, b = unicode_n_whitespace - 1;
-    while (a <= b) {
-        int mid = (a + b) / 2;
-        if (unicode_whitespace[mid] == cp) { f |= UF_WHITESPACE; break; }
-        if (unicode_whitespace[mid] < cp) a = mid + 1;
-        else b = mid - 1;
-    }
-    return f;
-}
-
-static uint32_t cpt_lower(uint32_t cp) {
-    int a = 0, b = unicode_n_lower - 1;
-    while (a <= b) {
-        int mid = (a + b) / 2;
-        if (unicode_lower[mid].from == cp) return unicode_lower[mid].to;
-        if (unicode_lower[mid].from < cp) a = mid + 1;
-        else b = mid - 1;
-    }
-    return cp;
-}
-
-static uint32_t utf8_next(const char *s, size_t n, size_t *adv) {
-    const uint8_t *u = (const uint8_t *)s;
-    if (u[0] < 0x80) { *adv = 1; return u[0]; }
-    if ((u[0] & 0xE0) == 0xC0 && n >= 2) { *adv = 2; return ((u[0] & 0x1Fu) << 6) | (u[1] & 0x3Fu); }
-    if ((u[0] & 0xF0) == 0xE0 && n >= 3) { *adv = 3; return ((u[0] & 0x0Fu) << 12) | ((u[1] & 0x3Fu) << 6) | (u[2] & 0x3Fu); }
-    if ((u[0] & 0xF8) == 0xF0 && n >= 4) {
-        *adv = 4;
-        return ((u[0] & 0x07u) << 18) | ((u[1] & 0x3Fu) << 12) | ((u[2] & 0x3Fu) << 6) | (u[3] & 0x3Fu);
-    }
-    *adv = 1; // invalid UTF-8: keep the byte, classify it as U+FFFD
-    return 0xFFFD;
-}
-
 typedef struct {
     int *data;
     int n, cap;
@@ -256,7 +223,7 @@ static void bpe_word(const tokenizer *t, const char *word, size_t len, int_vec *
         // Unknown merged piece: emit each byte token.
         for (uint32_t p = sym[i]; p < sym[i + 1];) {
             size_t adv;
-            utf8_next(enc + p, sym[i + 1] - p, &adv);
+            pretok_utf8_next(enc + p, sym[i + 1] - p, &adv);
             id = table_get(&t->tokens, enc + p, adv);
             if (id >= 0) vec_push(out, id);
             p += (uint32_t)adv;
@@ -266,132 +233,26 @@ static void bpe_word(const tokenizer *t, const char *word, size_t len, int_vec *
 
 typedef struct {
     const tokenizer *t;
-    const char *text;
-    size_t len;
-    uint32_t *cps;
-    uint32_t *flags;
-    size_t *bytes; // byte offset of each code point
-    int n;
     int_vec *out;
-    char *enc;
+    char *enc, *keybuf;
     uint32_t *sym;
-    char *keybuf;
-} splitter;
+} word_ctx;
 
-static inline uint32_t get_flags(const splitter *s, int pos) { return pos < s->n ? s->flags[pos] : 0; }
-static inline uint32_t get_cpt(const splitter *s, int pos) { return pos < s->n ? s->cps[pos] : 0xFFFFFFFFu; }
-
-static void emit(splitter *s, int start, int end) {
-    if (end <= start) return;
-    bpe_word(s->t, s->text + s->bytes[start], s->bytes[end] - s->bytes[start], s->out, s->enc, s->sym, s->keybuf);
-}
-
-// The qwen35 regex as hand-written rules, mirroring unicode_regex_split_custom_qwen35.
-static void split_fragment(splitter *s) {
-    const uint32_t L = UFLAG_LETTER, M = UFLAG_ACCENT, N = UFLAG_NUMBER, W = UF_WHITESPACE;
-    int pos = 0;
-    while (pos < s->n) {
-        const uint32_t cpt = get_cpt(s, pos);
-        const uint32_t fl = get_flags(s, pos);
-
-        if (cpt == '\'' && pos + 1 < s->n) {
-            uint32_t c1 = cpt_lower(get_cpt(s, pos + 1));
-            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-                emit(s, pos, pos + 2);
-                pos += 2;
-                continue;
-            }
-            if (pos + 2 < s->n) {
-                uint32_t c2 = cpt_lower(get_cpt(s, pos + 2));
-                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
-                    emit(s, pos, pos + 3);
-                    pos += 3;
-                    continue;
-                }
-            }
-        }
-
-        if (!(cpt == '\r' || cpt == '\n' || (fl & N))) {
-            if ((fl & (L | M)) || (get_flags(s, pos + 1) & (L | M))) {
-                int e = pos + 1;
-                while (get_flags(s, e) & (L | M)) e++;
-                emit(s, pos, e);
-                pos = e;
-                continue;
-            }
-        }
-
-        if (fl & N) {
-            emit(s, pos, pos + 1);
-            pos++;
-            continue;
-        }
-
-        uint32_t f2 = cpt == ' ' ? get_flags(s, pos + 1) : fl;
-        if (!(f2 & (W | L | M | N)) && fl) {
-            int e = pos + (cpt == ' ');
-            while (!(f2 & (W | L | M | N)) && f2) f2 = get_flags(s, ++e);
-            uint32_t c2 = get_cpt(s, e);
-            while (c2 == '\r' || c2 == '\n') c2 = get_cpt(s, ++e);
-            emit(s, pos, e);
-            pos = e;
-            continue;
-        }
-
-        int nw = 0, last_nl = 0;
-        while (get_flags(s, pos + nw) & W) {
-            uint32_t c2 = get_cpt(s, pos + nw);
-            if (c2 == '\r' || c2 == '\n') last_nl = pos + nw + 1;
-            nw++;
-        }
-        if (last_nl > 0) {
-            emit(s, pos, last_nl);
-            pos = last_nl;
-            continue;
-        }
-        if (nw > 1 && get_cpt(s, pos + nw) != 0xFFFFFFFFu) {
-            emit(s, pos, pos + nw - 1);
-            pos += nw - 1;
-            continue;
-        }
-        if (nw > 0) {
-            emit(s, pos, pos + nw);
-            pos += nw;
-            continue;
-        }
-
-        emit(s, pos, pos + 1);
-        pos++;
-    }
+static void emit_word(void *ud, const char *word, size_t len) {
+    word_ctx *w = ud;
+    bpe_word(w->t, word, len, w->out, w->enc, w->sym, w->keybuf);
 }
 
 static void encode_fragment(const tokenizer *t, const char *text, size_t len, int_vec *out) {
     if (len == 0) return;
-    splitter s = {.t = t, .text = text, .len = len, .out = out};
-    s.cps = xmalloc((len + 1) * sizeof(uint32_t));
-    s.flags = xmalloc((len + 1) * sizeof(uint32_t));
-    s.bytes = xmalloc((len + 1) * sizeof(size_t));
-    size_t off = 0;
-    while (off < len) {
-        size_t adv;
-        uint32_t cp = utf8_next(text + off, len - off, &adv);
-        s.cps[s.n] = cp;
-        s.flags[s.n] = cpt_flags(cp);
-        s.bytes[s.n] = off;
-        s.n++;
-        off += adv;
-    }
-    s.bytes[s.n] = off;
-    s.enc = xmalloc(len * 2 + 8);
-    s.sym = xmalloc((len + 2) * sizeof(uint32_t));
-    s.keybuf = xmalloc(len * 2 + 8);
-    split_fragment(&s);
-    free(s.cps);
-    free(s.flags);
-    free(s.bytes);
-    free(s.enc);
-    free(s.sym);
-    free(s.keybuf);
+    word_ctx w = {.t = t, .out = out};
+    w.enc = xmalloc(len * 2 + 8);
+    w.sym = xmalloc((len + 2) * sizeof(uint32_t));
+    w.keybuf = xmalloc(len * 2 + 8);
+    t->pre->split(text, len, emit_word, &w);
+    free(w.enc);
+    free(w.sym);
+    free(w.keybuf);
 }
 
 int *tokenizer_encode(const tokenizer *t, const char *text, size_t len, int *n) {
@@ -433,7 +294,7 @@ size_t tokenizer_decode(const tokenizer *t, int token, char *out, size_t cap) {
     size_t w = 0;
     for (uint32_t p = 0; p < n && w < cap;) {
         size_t adv;
-        uint32_t cp = utf8_next(s + p, n - p, &adv);
+        uint32_t cp = pretok_utf8_next(s + p, n - p, &adv);
         p += (uint32_t)adv;
         if (cp < 512 && t->cp_to_byte[cp] >= 0) out[w++] = (char)t->cp_to_byte[cp];
     }

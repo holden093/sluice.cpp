@@ -36,6 +36,7 @@ typedef struct arch_desc arch_desc;
 struct arch_desc {
     const char *name;       // the value of general.architecture
     const char *key_prefix; // GGUF keys of this architecture start with "<key_prefix>."
+    const char *default_pretok; // the pre-tokenizer (src/pretok.h) used when the GGUF has no tokenizer.ggml.pre
     // Reads the hyperparameters; dies with the missing key's name when one is absent.
     void (*read_params)(const arch_desc *d, const gguf *g, arch_params *out);
     // The GGUF name of tensor t in layer il (il is ignored for the tensors outside the layers); writes it to buf and returns buf.

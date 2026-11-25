@@ -24,7 +24,7 @@ void arch_list(char *buf, size_t cap) {
 const arch_desc *arch_from_gguf(const gguf *g, char *err, size_t errsz) {
     char *name = gguf_string(g, "general.architecture");
     if (!name) {
-        snprintf(err, errsz, "model has no architecture key");
+        snprintf(err, errsz, gguf_find_kv(g, "general.architecture") ? "general.architecture is not a string" : "model has no architecture key");
         return NULL;
     }
     const arch_desc *d = arch_find(name);

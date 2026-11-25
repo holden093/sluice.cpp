@@ -12,7 +12,7 @@
 
 `src/gguf.c`: GGUF parser. The header stays in memory because the tokenizer points into it.
 
-`src/tokenizer.c`: GPT-2 BPE with the qwen35 pre-tokenizer.
+`src/tokenizer.c`: byte-level BPE (vocabulary, merges, special tokens, EOS and the profile's stop names). The pre-tokenizer that cuts text into the words BPE merges inside is chosen at load from the GGUF's `tokenizer.ggml.pre` (`src/pretok.h`, `src/pretok.c`); `src/pretok_qwen35.c` holds the qwen35 rules (the hand-written form of llama.cpp's `unicode_regex_split_custom_qwen35`) and the Unicode helpers they share live in `pretok.c`. An unregistered name stops `tokenizer_create` with `unsupported pre-tokenizer 'X' (tokenizer.ggml.pre; supported: qwen35)`, before the vocabulary is read. **A GGUF without `tokenizer.ggml.pre`** uses the architecture descriptor's `default_pretok` (`qwen35` for qwen35moe); a key that is not a string, or no key and no default, is an error. To add a pre-tokenizer, write `src/pretok_<name>.c` with one `pretok_desc` (`split` calls `emit` for each word of a fragment), declare it in `pretok.h`, add it to `registry` in `pretok.c` and to `SLUICE_SOURCES`; record the ids of the identity texts (`tests/data/tok/`) from a reference tokenizer. `tests/test_pretok.c` checks the selection (`pretok` test, no model) and, from the GGUF's vocabulary alone (no weights), that ten texts (the tests' prompts, `tests/data/tok_extra.txt` with multilingual, emoji, CJK, odd whitespace, invalid UTF-8 and special-token text, and the bench prompts) give the recorded ids id for id (`tokenize_ids`).
 
 ## CPU quantization kernels
 

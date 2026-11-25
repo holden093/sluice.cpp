@@ -132,7 +132,7 @@ if(SLUICE_SYCL)
 endif()
 
 set(SLUICE_SOURCES
-    src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/tokenizer.c
+    src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
     src/pool.c src/expert_cache.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
 set(SLUICE_LIBS m pthread)
 
@@ -226,6 +226,11 @@ target_compile_options(test_arch PRIVATE -UNDEBUG)
 target_link_libraries(test_arch PRIVATE sluicecore)
 add_test(NAME arch COMMAND test_arch)
 
+add_executable(test_pretok tests/test_pretok.c)
+target_compile_options(test_pretok PRIVATE -UNDEBUG)
+target_link_libraries(test_pretok PRIVATE sluicecore)
+add_test(NAME pretok COMMAND test_pretok)
+
 add_executable(test_governor tests/test_governor.c)
 target_compile_options(test_governor PRIVATE -UNDEBUG)
 target_link_libraries(test_governor PRIVATE sluicecore)
@@ -254,6 +259,8 @@ if(SLUICE_TEST_MODEL)
     target_compile_options(test_draft_limit PRIVATE -UNDEBUG)
     target_link_libraries(test_draft_limit PRIVATE sluicecore)
     add_test(NAME draft_limit COMMAND test_draft_limit ${SLUICE_TEST_MODEL})
+    # The tokenizer alone (the vocabulary, no weights): the texts of tests/data give the recorded ids id for id.
+    add_test(NAME tokenize_ids COMMAND test_pretok ${SLUICE_TEST_MODEL} ${CMAKE_SOURCE_DIR}/tests/data)
     add_executable(test_rollback tests/test_rollback.c)
     target_compile_options(test_rollback PRIVATE -UNDEBUG)
     target_link_libraries(test_rollback PRIVATE sluicecore)

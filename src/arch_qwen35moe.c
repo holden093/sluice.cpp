@@ -57,6 +57,7 @@ static int streamed(const char *name) { return strstr(name, "_exps.") || !strcmp
 const arch_desc arch_qwen35moe = {
     .name = "qwen35moe",
     .key_prefix = "qwen35moe",
+    .default_pretok = "qwen35",
     .read_params = read_params,
     .tensor_name = tensor_name,
     .streamed = streamed,

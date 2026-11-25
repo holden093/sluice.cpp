@@ -12,6 +12,15 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Counts the calloc calls model_load makes once counting is on: the model struct is allocated with xcalloc, so a refusal that leaves any is too late.
+extern void *__libc_calloc(size_t, size_t);
+static int counting, n_calloc;
+void *calloc(size_t n, size_t size) {
+    if (counting) n_calloc++;
+    return __libc_calloc(n, size);
+}
+static void report_calloc(void) { fprintf(stderr, "calloc calls before exit: %d\n", n_calloc); }
+
 static void expect_name(const arch_desc *d, int il, arch_tensor t, const char *want) {
     char buf[128];
     arch_tensor_name(d, buf, sizeof buf, il, t);
@@ -22,21 +31,23 @@ static void expect_name(const arch_desc *d, int il, arch_tensor t, const char *w
 }
 
 // A GGUF with one key, general.architecture = value (or no key when value is NULL).
-static gguf fake_gguf(const char *value, gguf_kv *kv, uint8_t *data, size_t cap) {
+// With nonstring set the key is a u32 instead of a string.
+static gguf fake_gguf(const char *value, gguf_kv *kv, uint8_t *data, size_t cap, int nonstring) {
     gguf g = {0};
-    if (!value) return g;
+    if (!value && !nonstring) return g;
+    if (nonstring) value = "x";
     uint64_t n = strlen(value);
     assert(8 + n <= cap);
     memcpy(data, &n, 8);
     memcpy(data + 8, value, n);
-    kv[0] = (gguf_kv){.key = "general.architecture", .type = 8, .data = data};
+    kv[0] = (gguf_kv){.key = "general.architecture", .type = nonstring ? 4 : 8, .data = data};
     g.n_kv = 1;
     g.kv = kv;
     return g;
 }
 
 // Runs model_load on a fake GGUF in a child and returns its stderr; *status is the exit status.
-static char *load_child(const char *value, int *status) {
+static char *load_child(const char *value, int nonstring, int *status) {
     int fds[2];
     assert(pipe(fds) == 0);
     pid_t pid = fork();
@@ -46,8 +57,10 @@ static char *load_child(const char *value, int *status) {
         dup2(fds[1], 2);
         gguf_kv kv[1];
         uint8_t data[64];
-        gguf g = fake_gguf(value, kv, data, sizeof data);
+        gguf g = fake_gguf(value, kv, data, sizeof data, nonstring);
         model_params p = {.n_ctx = 256, .n_ubatch = 16, .n_threads = 1};
+        atexit(report_calloc);
+        counting = 1;
         model_load("/nonexistent/model.gguf", &g, &p);
         _exit(0);
     }
@@ -97,24 +110,30 @@ int main(void) {
     gguf_kv kv[1];
     uint8_t data[64];
     char err[256];
-    gguf g = fake_gguf("qwen35moe", kv, data, sizeof data);
+    gguf g = fake_gguf("qwen35moe", kv, data, sizeof data, 0);
     assert(arch_from_gguf(&g, err, sizeof err) == q);
-    g = fake_gguf("llama", kv, data, sizeof data);
+    g = fake_gguf("llama", kv, data, sizeof data, 0);
     assert(!arch_from_gguf(&g, err, sizeof err));
     assert(strstr(err, "'llama'") && strstr(err, "supported: qwen35moe"));
-    g = fake_gguf(NULL, kv, data, sizeof data);
+    g = fake_gguf(NULL, kv, data, sizeof data, 0);
     assert(!arch_from_gguf(&g, err, sizeof err) && strstr(err, "no architecture key"));
 
-    // model_load refuses an unknown architecture, naming it and the supported ones, before it opens the file or allocates.
+    g = fake_gguf(NULL, kv, data, sizeof data, 1);
+    assert(!arch_from_gguf(&g, err, sizeof err) && strstr(err, "general.architecture is not a string"));
+
+    // model_load refuses an unknown architecture, naming it and the supported ones, before it opens the file or allocates anything:
+    // not one calloc call (the model struct) happens.
     int st;
-    char *msg = load_child("mamba2", &st);
+    char *msg = load_child("mamba2", 0, &st);
     assert(WIFEXITED(st) && WEXITSTATUS(st) == 1);
-    if (!strstr(msg, "unsupported model architecture 'mamba2'") || !strstr(msg, "supported: qwen35moe") || strstr(msg, "open ")) {
+    if (!strstr(msg, "unsupported model architecture 'mamba2'") || !strstr(msg, "supported: qwen35moe") || strstr(msg, "open ") || !strstr(msg, "calloc calls before exit: 0")) {
         fprintf(stderr, "unexpected refusal: %s\n", msg);
         assert(0);
     }
-    msg = load_child(NULL, &st);
-    assert(WIFEXITED(st) && WEXITSTATUS(st) == 1 && strstr(msg, "no architecture key"));
+    msg = load_child(NULL, 0, &st);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 1 && strstr(msg, "no architecture key") && strstr(msg, "calloc calls before exit: 0"));
+    msg = load_child(NULL, 1, &st);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 1 && strstr(msg, "general.architecture is not a string") && strstr(msg, "calloc calls before exit: 0"));
     puts("arch: PASS");
     return 0;
 }

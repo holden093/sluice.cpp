@@ -1133,7 +1133,7 @@ static int run_command(char *line) { // 1 to quit
 int tui_refuse(void) {
     const char *term = getenv("TERM");
     if (isatty(0) && isatty(1) && term && *term && strcmp(term, "dumb") != 0) return 0;
-    fprintf(stderr, "the full-screen interface needs a terminal. For one answer use -p, -f or --chat.\n");
+    fprintf(stderr, "the full-screen interface needs a terminal. For one answer use -p TEXT or -f FILE (add --chat for the chat template).\n");
     return 1;
 }
 

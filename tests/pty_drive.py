@@ -1130,7 +1130,7 @@ if scenario == "tui_dumb":
     st = s.finish(timeout=30)
     bad = []
     if st is None or not os.WIFEXITED(st) or os.WEXITSTATUS(st) != 1: bad.append("exit %r, wanted 1" % st)
-    if b"For one answer use -p, -f or --chat" not in s.out: bad.append("no message naming -p/-f: %r" % s.out[-200:])
+    if b"For one answer use -p TEXT or -f FILE (add --chat for the chat template)" not in s.out: bad.append("no message naming -p/-f: %r" % s.out[-200:])
     if b"nonexistent" in s.out: bad.append("the model file was opened")
     if ALT_ON in s.out: bad.append("alternate screen entered")
     result(not bad, "; ".join(bad))
