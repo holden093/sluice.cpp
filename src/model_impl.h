@@ -37,23 +37,50 @@ typedef struct {
     quant_dot4_fn dot4;
 } matrix;
 
+// The state of one slot of the schedule, by kind: a Gated DeltaNet slot keeps conv and DeltaNet state (advanced token by token, rolled back from snapshots),
+// a full-attention slot keeps KV cells. The kind's state_ops (src/state.c) allocate, reset, save, snapshot and serialise it.
 typedef struct {
-    int recurrent;
+    int kind;     // arch_kind of the slot's visits, -1 for a slot number no visit uses
+    float *conv_state; // [channels][kernel - 1]
+    float *dn_state;   // [heads][S][S]
+    float *conv_snap, *dn_snap; // [snap_cap] of the above, index k - 1 undoes k tokens
+    uint16_t *kv_k; // [heads_kv][ctx][head_dim]
+    uint16_t *kv_v; // [heads_kv][head_dim / MIX_DIMS_PER_TASK][ctx][MIX_DIMS_PER_TASK]
+} slot_state;
+
+typedef struct {
+    const char *name;
+    int recurrent;                                  // 1: fixed-size state (checkpoints, snapshots); 0: one entry per cache cell (KV)
+    size_t (*fixed_bytes)(const model *m);          // bytes of a slot's checkpoint state (0 for cell state)
+    size_t (*cell_bytes)(const model *m);           // bytes of one cache cell of one slot, in the prompt-cache file (0 for fixed state)
+    void (*alloc)(model *m, slot_state *s);         // at load: the slot's memory, zeroed where it is recurrent
+    void (*free)(model *m, slot_state *s);          // at model_free
+    void (*reset)(model *m, slot_state *s);         // a new sequence
+    void (*save)(const model *m, const slot_state *s, char *out);   // fixed_bytes of checkpoint state
+    void (*load)(model *m, slot_state *s, const char *in);
+    void (*snap_alloc)(model *m, slot_state *s, int n_keep);        // rollback points for n_keep tokens (shared memory when the GPU keeps them)
+    void (*snap_free)(model *m, slot_state *s);                     // those of snap_cap tokens
+    void (*restore)(model *m, slot_state *s, int n);                // undoes the last n tokens of the batch the snapshots were taken in
+    void (*cell_read)(const model *m, const slot_state *s, int cell, void *out);       // cell_bytes of the cell
+    void (*cell_write)(model *m, slot_state *s, int cell, const void *in);
+    void (*cell_fill)(model *m, slot_state *s, int from, int to);   // cells [from, to) repeat the first `from` cells (bench context fill)
+} state_ops;
+const state_ops *state_ops_for(int kind);
+// A block of the resident region (zeroed, never freed before the model): where recurrent state lives.
+void *model_res_alloc(model *m, size_t n);
+
+typedef struct {
+    int recurrent; // the layer's kind is Gated DeltaNet (its visits keep recurrent state); else full attention (KV cells)
     float *attn_norm, *post_norm;
 
     // Linear attention (Gated DeltaNet)
     matrix wqkv, wqkv_gate, ssm_beta, ssm_alpha, ssm_out;
     float *ssm_conv1d; // [channels][kernel]
     float *ssm_dt, *ssm_a, *ssm_norm;
-    float *conv_state; // [channels][kernel - 1]
-    float *dn_state;   // [heads][S][S]
-    float *conv_snap, *dn_snap; // [snap_cap] of the above, index k - 1 undoes k tokens
 
     // Full attention
     matrix wq, wk, wv, wo;
     float *q_norm, *k_norm;
-    uint16_t *kv_k; // [heads_kv][ctx][head_dim]
-    uint16_t *kv_v; // [heads_kv][head_dim / MIX_DIMS_PER_TASK][ctx][MIX_DIMS_PER_TASK]
 
     // MoE
     matrix gate_inp, gate_shexp, up_shexp, down_shexp;
@@ -84,8 +111,10 @@ struct model {
     int snap_cap, n_kept;
     int gpu_rollback; // the GPU backend keeps rollback points (SYCL, Y5e): a decode with n_keep > 0 of fewer than 64 tokens runs on it, and the snapshots are shared memory it writes
     int gpu_keep;     // n_keep of the decode the GPU backend is running (set by decode_rows before gpu_decode_rows)
-    size_t conv_bytes, dn_bytes; // recurrent state of one layer
-    int n_recurrent;
+    size_t conv_bytes, dn_bytes; // recurrent state of one slot of kind GDN
+    int n_recurrent;             // slots of recurrent state
+    slot_state *slots;           // [n_slots + 1 with the MTP head]: the state of each slot of the schedule, indexed by arch_step.slot; the MTP head's KV is the slot after them
+    int n_slots, head_slot;
     float *h;        // [n_h][n_embd], valid until the next decode
     int n_h;
 
@@ -137,13 +166,13 @@ struct model {
 };
 
 // KV layout keeps each scan's reads contiguous, so the prefetcher can follow them.
-static inline uint16_t *kv_key(const model *m, const layer *l, int kh, int cell) {
-    return l->kv_k + ((size_t)kh * (size_t)m->n_ctx + (size_t)cell) * (size_t)m->head_dim;
+static inline uint16_t *kv_key(const model *m, const slot_state *s, int kh, int cell) {
+    return s->kv_k + ((size_t)kh * (size_t)m->n_ctx + (size_t)cell) * (size_t)m->head_dim;
 }
 
-static inline uint16_t *kv_value(const model *m, const layer *l, int kh, int slice, int cell) {
+static inline uint16_t *kv_value(const model *m, const slot_state *s, int kh, int slice, int cell) {
     const size_t slices = (size_t)m->head_dim / MIX_DIMS_PER_TASK;
-    return l->kv_v + (((size_t)kh * slices + (size_t)slice) * (size_t)m->n_ctx + (size_t)cell) * MIX_DIMS_PER_TASK;
+    return s->kv_v + (((size_t)kh * slices + (size_t)slice) * (size_t)m->n_ctx + (size_t)cell) * MIX_DIMS_PER_TASK;
 }
 
 

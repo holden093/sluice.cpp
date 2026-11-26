@@ -63,6 +63,9 @@ static void dispatch(void) {
     arch_step swapped[3] = {plain[1], plain[0], plain[2]};
     q.sched = swapped;
     assert(!model_gpu_fit(&q, why, sizeof why) && strstr(why, "layer schedule"));
+    arch_step moved[3] = {plain[0], plain[1], {2, ARCH_KIND_ATTN, 5, 0, -1}}; // each layer once, in order, but layer 2 keeps its state in slot 5
+    q.sched = moved;
+    assert(!model_gpu_fit(&q, why, sizeof why) && strstr(why, "layer schedule"));
     q.sched = plain;
     q.n_sched = 2;
     assert(!model_gpu_fit(&q, why, sizeof why) && strstr(why, "layer schedule"));
@@ -71,6 +74,21 @@ static void dispatch(void) {
     bad.n_layer = 3; bad.sched = plain; bad.n_sched = 3;
     assert(!model_gpu_fit(&bad, why, sizeof why) && strstr(why, "routes 3 experts"));
     puts("gpu dispatch: qwen35moe's counts pick the top-8 kernels; 11 other count sets refused with their count; the schedule must be each layer once, in order");
+}
+
+// The handoff's per-expert arrays and the prefetch candidates are as long as the model's expert count (the group start offsets one more), so a model with
+// more experts than the stack arrays this replaced would have held gets arrays that long; a short allocation fails here, without a sanitizer.
+static void scratch(void) {
+    for (int e : {8, 60, 256, 300}) {
+        model m = fake(8, e, 16, 2, 256);
+        const gpu_scratch_sizes z = gpu_sycl_scratch_sizes(&m);
+        const size_t E = (size_t)e;
+        if (z.count != E || z.group_of != E || z.uniq != E || z.start != E + 1 || z.fill != E || z.cand != E || z.ptrs != E) {
+            fprintf(stderr, "scratch arrays for %d experts: count %zu group_of %zu uniq %zu start %zu fill %zu cand %zu ptrs %zu\n", e, z.count, z.group_of, z.uniq, z.start, z.fill, z.cand, z.ptrs);
+            exit(1);
+        }
+    }
+    puts("gpu buffers: the handoff arrays and prefetch candidates are n_expert long (the group starts n_expert + 1), for 8 to 300 experts");
 }
 
 static void layout(void) {
@@ -93,6 +111,7 @@ static void layout(void) {
 
 int main() {
     dispatch();
+    scratch();
     layout();
     puts("kernel_sets: PASS");
     return 0;

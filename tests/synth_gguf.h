@@ -108,6 +108,7 @@ typedef struct {
     int vocab, D, F, Fs;
     int has_kinds;        // kinds[il] (arch_kind) says what layer il is; else every second layer is full attention (the qwen35moe rule with interval 2)
     int kinds[16];
+    int mtp;              // one more block after the layers: an MTP (draft) head, full attention with the nextn tensors
     int has_src;          // src[il]: the layer whose weight values layer il gets (same numbers as that layer of another model with the same salt)
     int src[16];
     // set by write_model for the reference
@@ -138,7 +139,7 @@ SYN void write_model(const char *path, cfg *c) {
     w = gen("token_embd.weight", c->salt, (size_t)c->vocab, (size_t)D, 1.0f);
     add_q8(&ts, "token_embd.weight", D, c->vocab, 1, w, c->emb);
     free(w);
-    for (int il = 0; il < c->n_layer; il++) {
+    for (int il = 0; il < c->n_layer + c->mtp; il++) {
 #define NAME(s) (snprintf(nm, sizeof nm, "blk.%d.%s", il, s), nm)
 #define SNAME(s) (snprintf(nm, sizeof nm, "blk.%d.%s", il, s), snprintf(snm, sizeof snm, "blk.%d.%s", c->has_src ? c->src[il] : il, s), snm) // also sets nm, the tensor name
 #define F32T(s, n) do { float *v_ = ones(n, c->salt, SNAME(s)); add_f32(&ts, nm, n, v_); if (!strcmp(s, "post_attention_norm.weight")) c->post_norm = v_; else free(v_); } while (0)
@@ -155,7 +156,7 @@ SYN void write_model(const char *path, cfg *c) {
         Q8T("ffn_up_shexp.weight", D, Fs, 0.3f, 0);
         Q8T("ffn_down_shexp.weight", Fs, D, 0.3f, c->zero_out);
         Q8T("ffn_gate_inp_shexp.weight", D, 1, 0.3f, 0);
-        if (c->has_kinds ? c->kinds[il] == 0 : (il + 1) % 2) { // 0 = ARCH_KIND_GDN
+        if (il < c->n_layer && (c->has_kinds ? c->kinds[il] == 0 : (il + 1) % 2)) { // 0 = ARCH_KIND_GDN
             Q8T("attn_qkv.weight", D, CHANNELS, 0.3f, 0);
             Q8T("attn_gate.weight", D, INNER, 0.3f, 0);
             Q8T("ssm_beta.weight", D, VHEADS, 0.3f, 0);
@@ -207,6 +208,14 @@ SYN void write_model(const char *path, cfg *c) {
         add_q8(&ts, NAME("ffn_up_exps.weight"), D, F, E, ue, one_layer ? c->up_e : NULL);
         add_q8(&ts, NAME("ffn_down_exps.weight"), F, D, E, de, one_layer ? c->down_e : NULL);
         free(ge); free(ue); free(de);
+        if (il == c->n_layer && c->mtp) { // the draft head's own tensors
+            w = gen(SNAME("nextn.eh_proj.weight"), c->salt, (size_t)D, (size_t)D * 2, 0.3f);
+            add_q8(&ts, nm, D * 2, D, 1, w, NULL);
+            free(w);
+            F32T("nextn.enorm.weight", D);
+            F32T("nextn.hnorm.weight", D);
+            F32T("nextn.shared_head_norm.weight", D);
+        }
     }
 #undef NAME
 #undef SNAME
@@ -226,7 +235,7 @@ SYN void write_model(const char *path, cfg *c) {
     put_u32(&h, 0x46554747u);
     put_u32(&h, 3);
     put_u64(&h, (uint64_t)ts.n);
-    put_u64(&h, c->n_used < 0 ? 17 : 18);
+    put_u64(&h, (c->n_used < 0 ? 17 : 18) + (c->mtp ? 1 : 0));
     put_str(&h, "general.architecture"); put_u32(&h, 8); put_str(&h, "qwen35moe");
     kv_u32(&h, "qwen35moe.embedding_length", (uint32_t)D);
     kv_u32(&h, "qwen35moe.expert_count", (uint32_t)E);
@@ -243,7 +252,8 @@ SYN void write_model(const char *path, cfg *c) {
     kv_f32(&h, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
     kv_f32(&h, "qwen35moe.rope.freq_base", 10000.0f);
     kv_u32(&h, "qwen35moe.rope.dimension_count", 16);
-    kv_u32(&h, "qwen35moe.block_count", (uint32_t)c->n_layer);
+    kv_u32(&h, "qwen35moe.block_count", (uint32_t)(c->n_layer + c->mtp));
+    if (c->mtp) kv_u32(&h, "qwen35moe.nextn_predict_layers", 1);
     kv_u32(&h, "qwen35moe.full_attention_interval", 2);
     for (int i = 0; i < ts.n; i++) {
         const tinfo *t = &ts.t[i];

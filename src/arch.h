@@ -38,8 +38,8 @@ typedef enum { ARCH_KIND_GDN, ARCH_KIND_ATTN, ARCH_KIND_COUNT } arch_kind;
 typedef struct {
     int physical;   // the layer whose weights this visit uses (blk.<physical>)
     int kind;       // arch_kind: which whole-layer operations run
-    int slot;       // the state this visit reads and writes (conv/DeltaNet state or KV cells); visits of one physical layer share one slot, distinct layers do not
-    int pass;       // which visit of the physical layer this is (0 for the first; only 0 is accepted until each visit has its own state)
+    int slot;       // the state this visit reads and writes (conv/DeltaNet state or KV cells): one slot per visit, never shared
+    int pass;       // which visit of the physical layer this is: 0 for the first, 1 for its second, ...
     int prev_bank;  // schedule index of the visit whose state bank this one continues from, or -1 (always -1 for pass 0)
 } arch_step;
 #define ARCH_MAX_STEPS 512
@@ -71,8 +71,9 @@ void arch_list(char *buf, size_t cap);
 // "<key_prefix>.<suffix>" (a GGUF key of the architecture), written to buf and returned.
 char *arch_key(const arch_desc *d, char *buf, size_t cap, const char *suffix);
 // Checks a schedule against the n_layer physical layers. 1 when it is usable; else 0 and the reason in err. Rules: 1..ARCH_MAX_STEPS entries; physical in
-// range and every physical layer visited; a known kind; every layer visited once (pass 0): a second visit would share the layer's state slot, which is
-// refused until each visit has its own state; distinct layers have distinct slots; prev_bank is -1 or an index into the schedule, and -1 for pass 0.
+// range and every physical layer visited; a known kind; the visits of one layer have one kind and are numbered pass 0, 1, ... in order; every visit has a
+// state slot of its own (a slot holds one visit's state, so a layer visited again needs another slot); prev_bank is -1 or an index into the schedule, and -1
+// for pass 0.
 int arch_schedule_check(const arch_step *s, int n, int n_layer, char *err, size_t errsz);
 // Builds the descriptor's schedule and checks it. Same result convention.
 int arch_schedule(const arch_desc *d, const arch_params *p, int n_layer, arch_step *out, char *err, size_t errsz);

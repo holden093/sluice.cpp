@@ -4,8 +4,8 @@
 //   2. malformed schedules are refused with a reason.
 //   3. a model whose schedule permutes its layers (and so their kinds) gives, bit for bit, the logits of a model whose layers are the same weights stored in
 //      the schedule's order with the plain order; and the permutation is not the identity (the logits differ from the same file run in plain order).
-//   4. a layer visited twice (recurrent or full attention) is refused at load, whatever its pass numbers: until the state is per visit (E4c.6) the two
-//      visits would share one state, which no decode computes correctly.
+//   4. a layer visited twice on one state slot (recurrent or full attention) is refused at load, whatever its pass numbers: the visits would share one state,
+//      which no decode computes correctly. On slots of their own it runs (tests/test_state.c).
 //   5. the GPU backend refuses a schedule that is not the plain order (a SYCL build only).
 // Usage: test_schedule WORKDIR
 #define _GNU_SOURCE
@@ -82,21 +82,31 @@ static void test_validation(void) {
     memcpy(b, ok, sizeof b);
     b[2].prev_bank = 7;
     expect_refused("previous bank out of range", b, 3, 3, "continues from entry 7");
-    // A layer visited twice shares its state slot between the visits; until the state is per visit that is refused, whatever the kind and pass numbers.
-    const char *twice = "visits layer 1 twice with one state slot: not supported until per-visit state";
+    // A state slot holds one visit's state: a layer visited again needs a slot of its own, and is refused on a shared one, whatever the kind and pass numbers.
+    const char *twice = "visits layer 1 twice with one state slot";
     arch_step r[3] = {{0, ARCH_KIND_GDN, 0, 0, -1}, {1, ARCH_KIND_ATTN, 1, 0, -1}, {1, ARCH_KIND_ATTN, 1, 1, 1}};
-    expect_refused("a full-attention layer visited twice", r, 3, 2, twice);
+    expect_refused("a full-attention layer visited twice on one slot", r, 3, 2, twice);
     r[1].kind = r[2].kind = ARCH_KIND_GDN;
-    expect_refused("a recurrent layer visited twice", r, 3, 2, twice);
+    expect_refused("a recurrent layer visited twice on one slot", r, 3, 2, twice);
     r[2].pass = 0;
     r[2].prev_bank = -1;
-    expect_refused("a layer visited twice, both as pass 0", r, 3, 2, twice);
-    r[2].kind = ARCH_KIND_ATTN;
-    r[2].slot = 5;
-    expect_refused("a layer visited twice with another slot and kind", r, 3, 2, twice);
+    expect_refused("a layer visited twice on one slot, both as pass 0", r, 3, 2, twice);
     arch_step back[3] = {{0, ARCH_KIND_ATTN, 0, 0, -1}, {1, ARCH_KIND_ATTN, 1, 0, -1}, {0, ARCH_KIND_ATTN, 0, 1, 0}};
-    expect_refused("layers 0, 1, 0", back, 3, 2, "visits layer 0 twice");
-    puts("schedule: 15 malformed schedules and 5 layers visited twice refused with their reason");
+    expect_refused("layers 0, 1, 0 on one slot", back, 3, 2, "visits layer 0 twice with one state slot");
+    // ... and accepted on a slot of its own, for either kind
+    arch_step own[3] = {{0, ARCH_KIND_GDN, 0, 0, -1}, {1, ARCH_KIND_ATTN, 1, 0, -1}, {1, ARCH_KIND_ATTN, 2, 1, 1}};
+    assert(arch_schedule_check(own, 3, 2, err, sizeof err));
+    own[1].kind = own[2].kind = ARCH_KIND_GDN;
+    assert(arch_schedule_check(own, 3, 2, err, sizeof err));
+    own[2].kind = ARCH_KIND_ATTN;
+    expect_refused("a layer visited as two kinds", own, 3, 2, "with a different kind");
+    own[2].kind = ARCH_KIND_GDN;
+    own[2].pass = 0;
+    own[2].prev_bank = -1;
+    expect_refused("a second visit numbered pass 0", own, 3, 2, "expected pass 1");
+    arch_step share[3] = {{0, ARCH_KIND_GDN, 0, 0, -1}, {1, ARCH_KIND_GDN, 1, 0, -1}, {0, ARCH_KIND_GDN, 1, 1, 0}};
+    expect_refused("a second visit on another layer's slot", share, 3, 2, "layers 1 and 0 share state slot 1");
+    puts("schedule: 15 malformed schedules refused, layers visited twice refused on a shared slot and accepted on slots of their own");
 }
 
 // ---- 3, 4, 5 -------------------------------------------------------------------------------------------------------------------------------
@@ -220,7 +230,7 @@ static void check_repeat_refused(const char *dir, const char *what, int mode, in
     snprintf(m, sizeof m, "%d", mode);
     char out[1024];
     int st = run_child(out, sizeof out, "--load-child", path, m);
-    if (!WIFEXITED(st) || WEXITSTATUS(st) != 1 || !strstr(out, "twice with one state slot: not supported until per-visit state")) {
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 1 || !strstr(out, "twice with one state slot")) {
         fprintf(stderr, "repeat '%s': wanted a refusal at load, got status %d: %s\n", what, st, out);
         exit(1);
     }

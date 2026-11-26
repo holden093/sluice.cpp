@@ -51,7 +51,6 @@ struct RepackCtx {
 
 struct gpu {
     model *m;
-    const gpu_impl *impl; // the kernel set this model runs on (gpu_impl_for)
     // The handoff's scratch, sized from the model's expert count at load: per expert and per prefetch candidate
     int *h_count, *h_group_of, *h_uniq, *h_start, *h_fill, *cand;
     expert_ptrs *h_ptrs;
@@ -152,10 +151,11 @@ void a_tail(gpu *g, int il, int n) {
 }
 
 // ARCH_KIND_GDN: part A of a Gated DeltaNet layer.
-void record_a_gdn(gpu *g, int il, int n, int pos0) {
+void record_a_gdn(gpu *g, int il, int slot, int n, int pos0) {
     (void)pos0;
     model *m = g->m;
     const layer *l = &m->layers[il];
+    const slot_state *st = &m->slots[slot]; // the visit's conv and DeltaNet state
     Acts *a = &g->a;
     a_head(g, il, n);
     {
@@ -171,12 +171,12 @@ void record_a_gdn(gpu *g, int il, int n, int pos0) {
         if (m->ssm_kernel > 8) die("gpu: conv kernel of %d", m->ssm_kernel);
         // conv, then the L2 norm of each q and k head: rms_norm with eps / S, then 1 / sqrt(S)
         const int keep = m->gpu_keep; // Y5e: rollback points (a verify batch)
-        if (keep > 0) sk_conv_snap(a->big1, l->conv_state, l->conv_snap, n, ch, m->ssm_kernel, keep);
-        sk_conv(a->big1, l->conv_state, l->ssm_conv1d, a->big4, n, ch, m->ssm_kernel, 2 * G, S, m->rms_eps / (float)S, 1.0f / sqrtf((float)S));
+        if (keep > 0) sk_conv_snap(a->big1, st->conv_state, st->conv_snap, n, ch, m->ssm_kernel, keep);
+        sk_conv(a->big1, st->conv_state, l->ssm_conv1d, a->big4, n, ch, m->ssm_kernel, 2 * G, S, m->rms_eps / (float)S, 1.0f / sqrtf((float)S));
         prof(g, "deltanet conv+l2");
         if (S != 128) die("gpu: DeltaNet state of %d", S);
-        if (keep > 0) sk_gdn_snap(l->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch, l->dn_snap, keep);
-        else sk_gdn(l->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
+        if (keep > 0) sk_gdn_snap(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch, st->dn_snap, keep);
+        else sk_gdn(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
         prof(g, "deltanet update");
         {
             sk_rms p = rms_rows(a->big3, a->big3, l->ssm_norm, S, m->rms_eps, n * V);
@@ -191,9 +191,10 @@ void record_a_gdn(gpu *g, int il, int n, int pos0) {
 }
 
 // ARCH_KIND_ATTN: part A of a full-attention layer.
-void record_a_attn(gpu *g, int il, int n, int pos0) {
+void record_a_attn(gpu *g, int il, int slot, int n, int pos0) {
     model *m = g->m;
     const layer *l = &m->layers[il];
+    const slot_state *st = &m->slots[slot]; // the visit's KV cells
     Acts *a = &g->a;
     a_head(g, il, n);
     {
@@ -211,10 +212,10 @@ void record_a_attn(gpu *g, int il, int n, int pos0) {
             sk_rmsnorm(&pk);
         }
         prof(g, "attention norms");
-        sk_rope(a->big2, a->k, a->v, a->rope, l->kv_k, l->kv_v, n, H, HK, HD, m->n_rot, m->n_ctx, pos0);
+        sk_rope(a->big2, a->k, a->v, a->rope, st->kv_k, st->kv_v, n, H, HK, HD, m->n_rot, m->n_ctx, pos0);
         prof(g, "attention rope+kv");
         sk_attn_args ap = {};
-        ap.q = a->big2; ap.kv_k = l->kv_k; ap.kv_v = l->kv_v; ap.out = a->big3;
+        ap.q = a->big2; ap.kv_k = st->kv_k; ap.kv_v = st->kv_v; ap.out = a->big3;
         ap.n = n; ap.pos0 = pos0; ap.heads = H; ap.kv_heads = HK; ap.dim = HD; ap.n_ctx = m->n_ctx;
         sk_attn(&ap);
         prof(g, "attention scan");
@@ -288,6 +289,12 @@ size_t act_take(size_t *at, size_t bytes) {
 // Offsets of the activation buffers in the activation region, from the model's counts (n_used experts routed per token, n_expert experts, ...) and FS, the
 // widest shared expert. Returns the region's bytes, rounded up to a page. The routed buffers are n_ubatch * n_used wide, so a model that routes more
 // experts per token gets larger ones.
+// Elements of the handoff's per-expert arrays and of the prefetch candidate list (the model's expert count; the start offsets of the groups need one more).
+gpu_scratch_sizes gpu_scratch_lengths(const model *m) {
+    const size_t E = (size_t)m->n_expert;
+    return {E, E, E, E + 1, E, E, E};
+}
+
 size_t act_layout(const model *m, int FS, size_t off[64]) {
     size_t at = 0;
     int k = 0;
@@ -381,7 +388,7 @@ int handoff(gpu *g, int il, int n, int crop) {
 // the layer's output). The decode loop reaches them through this table, indexed by arch_kind, once per phase of each layer of a batch. Only part A differs
 // between the kinds today; the others are the shared ones.
 struct gpu_kind {
-    void (*record_a)(gpu *g, int il, int n, int pos0);
+    void (*record_a)(gpu *g, int il, int slot, int n, int pos0);
     int (*handoff)(gpu *g, int il, int n, int crop);
     void (*record_shared)(gpu *g, int il, int n);
     void (*record_b)(gpu *g, int il, int n, int n_tiles);
@@ -482,6 +489,8 @@ uint64_t gpu_sycl_order_key(const model *m, int il, int e, uint32_t *heat) {
     return m->gpu->key[i];
 }
 
+gpu_scratch_sizes gpu_sycl_scratch_sizes(const model *m) { return gpu_scratch_lengths(m); }
+
 size_t gpu_sycl_act_bytes(const model *m, int fs) {
     size_t off[64];
     return act_layout(m, fs, off);
@@ -548,16 +557,18 @@ gpu *gpu_create(model *m) {
     }
     {
         char why[256];
-        g->impl = gpu_impl_for(m, why, sizeof why);
-        if (!g->impl) die("the GPU backend cannot run this model: %s (use --cpu)", why);
+        if (!gpu_impl_for(m, why, sizeof why)) die("the GPU backend cannot run this model: %s (use --cpu)", why);
     }
-    g->h_count = (int *)xcalloc((size_t)E, sizeof(int));
-    g->h_group_of = (int *)xcalloc((size_t)E, sizeof(int));
-    g->h_uniq = (int *)xcalloc((size_t)E, sizeof(int));
-    g->h_start = (int *)xcalloc((size_t)E + 1, sizeof(int));
-    g->h_fill = (int *)xcalloc((size_t)E, sizeof(int));
-    g->cand = (int *)xcalloc((size_t)E, sizeof(int));
-    g->h_ptrs = (expert_ptrs *)xcalloc((size_t)E, sizeof(expert_ptrs));
+    {
+        const gpu_scratch_sizes z = gpu_scratch_lengths(m);
+        g->h_count = (int *)xcalloc(z.count, sizeof(int));
+        g->h_group_of = (int *)xcalloc(z.group_of, sizeof(int));
+        g->h_uniq = (int *)xcalloc(z.uniq, sizeof(int));
+        g->h_start = (int *)xcalloc(z.start, sizeof(int));
+        g->h_fill = (int *)xcalloc(z.fill, sizeof(int));
+        g->cand = (int *)xcalloc(z.cand, sizeof(int));
+        g->h_ptrs = (expert_ptrs *)xcalloc(z.ptrs, sizeof(expert_ptrs));
+    }
     check_type(m->output.t->type, "output");
 
     Acts o = {};
@@ -658,7 +669,7 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     double tcyc = now_sec(), pw_prev = st0.prefetch_wait_seconds;
     double tc = now_sec();
     g->plast = tc;
-    gpu_kinds[m->sched[0].kind].record_a(g, m->sched[0].physical, n, pos0);
+    gpu_kinds[m->sched[0].kind].record_a(g, m->sched[0].physical, m->sched[0].slot, n, pos0);
     t_enq += now_sec() - tc;
     tc = now_sec();
     // The per-layer quota is for batches that read ahead (no governor, prefetch on); any other decode keeps the plain rules.
@@ -705,7 +716,7 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
         g->plast = te;
         if (!g->drain) ops->record_shared(g, il, n);
         ops->record_b(g, il, n, n_tiles);
-        if (si + 1 < NS) gpu_kinds[m->sched[si + 1].kind].record_a(g, m->sched[si + 1].physical, n, pos0);
+        if (si + 1 < NS) gpu_kinds[m->sched[si + 1].kind].record_a(g, m->sched[si + 1].physical, m->sched[si + 1].slot, n, pos0);
         else record_head(g, n, n_output);
         t_enq += now_sec() - te;
         // The GPU runs layer il's experts and layer il + 1's attention now; start reading that layer's misses from NVMe in this window.

@@ -13,6 +13,9 @@ uint64_t gpu_sycl_order_key(const struct model *m, int il, int e, uint32_t *heat
 int gpu_sycl_layer0_prefetch_first(const struct model *m);
 // Bytes of the activation region of a model with these counts (n_used experts routed per token, ...) and widest shared expert fs; no device needed.
 size_t gpu_sycl_act_bytes(const struct model *m, int fs);
+// Elements of the handoff's per-expert arrays and of the prefetch candidate list the backend allocates for this model.
+typedef struct { size_t count, group_of, uniq, start, fill, cand, ptrs; } gpu_scratch_sizes;
+gpu_scratch_sizes gpu_sycl_scratch_sizes(const struct model *m);
 #ifdef __cplusplus
 }
 #endif

@@ -133,7 +133,7 @@ endif()
 
 set(SLUICE_SOURCES
     src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
-    src/pool.c src/expert_cache.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
+    src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
@@ -240,6 +240,11 @@ add_executable(test_schedule tests/test_schedule.c)
 target_compile_options(test_schedule PRIVATE -UNDEBUG)
 target_link_libraries(test_schedule PRIVATE sluicecore)
 add_test(NAME schedule COMMAND test_schedule ${CMAKE_BINARY_DIR}/schedule_test)
+
+add_executable(test_state tests/test_state.c)
+target_compile_options(test_state PRIVATE -UNDEBUG)
+target_link_libraries(test_state PRIVATE sluicecore)
+add_test(NAME state COMMAND test_state ${CMAKE_BINARY_DIR}/state_test)
 
 add_executable(test_governor tests/test_governor.c)
 target_compile_options(test_governor PRIVATE -UNDEBUG)

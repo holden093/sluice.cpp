@@ -18,7 +18,7 @@ A missing architecture profile is an error.
 
 ## Open items
 
-The per-architecture interface (P2, the E4c steps) is described in [model.md](model.md): the architecture descriptor with its keys, tensor names and layer schedule, the pre-tokenizer registry and the runtime counts. Still left: the GPU backend's fixed counts (`SY_*`), the state layouts and the cache order.
+The per-architecture interface (P2, the E4c steps) is described in [model.md](model.md): the architecture descriptor with its keys, tensor names and layer schedule, the pre-tokenizer registry and the runtime counts. Still left: the cache's order of layers (E4c.7) and the draft hooks (E4c.8); the GPU kernel sets (`gpu_impls`) and the state descriptors (`state_ops`) are in place.
 
 The config file's plan item (layer 4) is done; see the next section.
 
