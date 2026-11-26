@@ -236,6 +236,11 @@ target_compile_options(test_counts PRIVATE -UNDEBUG)
 target_link_libraries(test_counts PRIVATE sluicecore)
 add_test(NAME counts COMMAND test_counts ${CMAKE_BINARY_DIR}/counts_test)
 
+add_executable(test_schedule tests/test_schedule.c)
+target_compile_options(test_schedule PRIVATE -UNDEBUG)
+target_link_libraries(test_schedule PRIVATE sluicecore)
+add_test(NAME schedule COMMAND test_schedule ${CMAKE_BINARY_DIR}/schedule_test)
+
 add_executable(test_governor tests/test_governor.c)
 target_compile_options(test_governor PRIVATE -UNDEBUG)
 target_link_libraries(test_governor PRIVATE sluicecore)

@@ -67,6 +67,8 @@ typedef struct {
 
 struct model {
     const arch_desc *arch; // chosen at load from general.architecture; used at load time only
+    arch_step *sched;      // the layer schedule, built and checked at load by the descriptor
+    int n_sched;
     pool *pool;
     int n_threads;
     int n_vocab, n_embd, n_layer, n_expert, n_used, n_ff; // n_used: experts used per token

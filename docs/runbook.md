@@ -246,7 +246,9 @@ Set a switch in front of the command, for example `SLUICE_GPU_TIMING=1 build/slu
 | `error: open <path>: No such file or directory` | The model, prompt or output path does not exist. | Check the path (section 2). |
 | `error: <path> is not a GGUF file` | The file is not GGUF (for example a partial download). | Replace the model file. |
 | `error: unsupported GGUF version N` | The file is not GGUF version 3. | Use a GGUF v3 file. |
-| `error: only the qwen35moe architecture is supported` | The model is another architecture. | Use the Qwen3.6-35B-A3B file. |
+| `error: unsupported model architecture 'X' (supported: qwen35moe)` | The model is another architecture. | Use the Qwen3.6-35B-A3B file. |
+| `error: unsupported pre-tokenizer 'X' (tokenizer.ggml.pre; supported: qwen35)` | The GGUF names a pre-tokenizer sluice does not have. | Use the Qwen3.6-35B-A3B file. |
+| `error: the GPU backend cannot run this model: <count> (use --cpu)` | The model has counts the GPU backend is not built for: experts used per token other than 8, more than 256 experts, other than 8 query heads per KV head, a head size other than 256, or a layer schedule that is not each layer once in order. A CPU-only build does not check this (it decodes on the CPU). | Run it with `--cpu`. |
 | `error: tensor <name> extends past end of file` | The file is truncated. | Download it again. |
 | `error: expert cache of N MiB is too small: one layer needs M MiB` | `--cache-mib` is under one layer's experts. | Raise `--cache-mib` to the M value or more, or use `--mem-target-gib`. |
 | `note: no SYCL GPU (<reason>), decoding on the CPU` | Level Zero found no GPU with shared and host USM, or the device code does not match the GPU (the AOT target is Lunar Lake). | Check section 1 steps 4-5, or reconfigure with another `-DSLUICE_SYCL_TARGET=` (empty = JIT). |

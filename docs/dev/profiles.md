@@ -18,7 +18,7 @@ A missing architecture profile is an error.
 
 ## Open items
 
-Left for P2 (the per-architecture interface): the `qwen35moe` check and key prefix in model.c, `N_ROUTED`, the tensor names, the pre-tokenizer.
+The per-architecture interface (P2, the E4c steps) is described in [model.md](model.md): the architecture descriptor with its keys, tensor names and layer schedule, the pre-tokenizer registry and the runtime counts. Still left: the GPU backend's fixed counts (`SY_*`), the state layouts and the cache order.
 
 The config file's plan item (layer 4) is done; see the next section.
 

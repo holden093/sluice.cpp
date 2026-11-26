@@ -33,6 +33,17 @@ typedef enum {
     ARCH_T_COUNT
 } arch_tensor;
 
+// The layer schedule: the order in which the forward pass visits layers. One entry per visit.
+typedef enum { ARCH_KIND_GDN, ARCH_KIND_ATTN, ARCH_KIND_COUNT } arch_kind;
+typedef struct {
+    int physical;   // the layer whose weights this visit uses (blk.<physical>)
+    int kind;       // arch_kind: which whole-layer operations run
+    int slot;       // the state this visit reads and writes (conv/DeltaNet state or KV cells); visits of one physical layer share one slot, distinct layers do not
+    int pass;       // which visit of the physical layer this is (0 for the first; only 0 is accepted until each visit has its own state)
+    int prev_bank;  // schedule index of the visit whose state bank this one continues from, or -1 (always -1 for pass 0)
+} arch_step;
+#define ARCH_MAX_STEPS 512
+
 typedef struct arch_desc arch_desc;
 struct arch_desc {
     const char *name;       // the value of general.architecture
@@ -43,6 +54,9 @@ struct arch_desc {
     void (*read_params)(const arch_desc *d, const gguf *g, arch_params *out);
     // The GGUF name of tensor t in layer il (il is ignored for the tensors outside the layers); writes it to buf and returns buf.
     char *(*tensor_name)(char *buf, size_t cap, int il, arch_tensor t);
+    // Writes the schedule of a model with n_layer layers (not counting an MTP block) to out (room for ARCH_MAX_STEPS) and returns the number of
+    // entries, or -1 with the reason in err. The result is checked with arch_schedule_check.
+    int (*build_schedule)(const arch_desc *d, const arch_params *p, int n_layer, arch_step *out, char *err, size_t errsz);
     // True for tensors read from the file on demand (routed experts, embeddings) instead of being kept resident.
     int (*streamed)(const char *tensor_name);
 };
@@ -56,6 +70,13 @@ const arch_desc *arch_from_gguf(const gguf *g, char *err, size_t errsz);
 void arch_list(char *buf, size_t cap);
 // "<key_prefix>.<suffix>" (a GGUF key of the architecture), written to buf and returned.
 char *arch_key(const arch_desc *d, char *buf, size_t cap, const char *suffix);
+// Checks a schedule against the n_layer physical layers. 1 when it is usable; else 0 and the reason in err. Rules: 1..ARCH_MAX_STEPS entries; physical in
+// range and every physical layer visited; a known kind; every layer visited once (pass 0): a second visit would share the layer's state slot, which is
+// refused until each visit has its own state; distinct layers have distinct slots; prev_bank is -1 or an index into the schedule, and -1 for pass 0.
+int arch_schedule_check(const arch_step *s, int n, int n_layer, char *err, size_t errsz);
+// Builds the descriptor's schedule and checks it. Same result convention.
+int arch_schedule(const arch_desc *d, const arch_params *p, int n_layer, arch_step *out, char *err, size_t errsz);
+
 // A tensor's name, as the descriptor resolves it.
 char *arch_tensor_name(const arch_desc *d, char *buf, size_t cap, int il, arch_tensor t);
 

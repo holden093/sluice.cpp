@@ -85,12 +85,20 @@ static void load_matrix(model *m, int fd, const gguf *g, const char *name, matri
     out->data = load_bytes(m, fd, t);
 }
 
+static int sched_is_identity(const model *m) {
+    if (m->n_sched != m->n_layer) return 0;
+    for (int i = 0; i < m->n_sched; i++)
+        if (m->sched[i].physical != i || m->sched[i].pass != 0) return 0;
+    return 1;
+}
+
 // The GPU backend is built for fixed counts (SY_* in model_impl.h). Returns 1 when the model is within them; else 0 and, in why, the first count that is not.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
     if (m->n_used != SY_MAX_ROUTED) snprintf(why, cap, "it routes %d experts per token, the GPU backend is built for %d", m->n_used, SY_MAX_ROUTED);
     else if (m->n_expert > SY_MAX_EXPERTS) snprintf(why, cap, "it has %d experts per layer, the GPU backend handles at most %d", m->n_expert, SY_MAX_EXPERTS);
     else if (m->n_head / m->n_head_kv != SY_GROUP) snprintf(why, cap, "it has %d query heads per KV head, the GPU backend is built for %d", m->n_head / m->n_head_kv, SY_GROUP);
     else if (m->head_dim != SY_HEAD_DIM) snprintf(why, cap, "its head size is %d, the GPU backend is built for %d", m->head_dim, SY_HEAD_DIM);
+    else if (!sched_is_identity(m)) snprintf(why, cap, "its layer schedule is not each layer once, in order, which is all the GPU backend runs");
     else return 1;
     return 0;
 }
@@ -185,7 +193,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (p->draft_max > MODEL_MAX_DRAFT) die("draft_max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", p->draft_max, MODEL_MAX_DRAFT);
     // The architecture first: an unknown one is refused before anything is allocated.
     char arch_err[256];
-    const arch_desc *arch = arch_from_gguf(g, arch_err, sizeof arch_err);
+    const arch_desc *arch = p->arch_override ? p->arch_override : arch_from_gguf(g, arch_err, sizeof arch_err);
     if (!arch) die("%s", arch_err);
 #ifdef SLUICE_SYCL
     // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are pieces: locked
@@ -223,13 +231,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->n_rot = ap.n_rot;
     const uint32_t n_mtp = ap.n_mtp;
     m->n_layer = (int)(ap.n_block - n_mtp);
-    const uint32_t attn_every = ap.attn_every;
     if (m->n_used < 1 || m->n_used > m->n_expert) die("%s: experts used per token is %d, the model has %d experts", path, m->n_used, m->n_expert);
     if (m->n_head < 1 || m->n_head_kv < 1 || m->n_head % m->n_head_kv != 0) die("%s: %d query heads are not a multiple of %d KV heads", path, m->n_head, m->n_head_kv);
-    if (p->gpu) {
-        char why[256];
-        if (!model_gpu_fit(m, why, sizeof why)) die("the GPU backend cannot run this model: %s (use --cpu)", why);
-    }
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) die_errno("open %s", path);
@@ -241,6 +244,22 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->embd_fd = fd;
     m->embd_off = embd->offset;
     m->embd_row = gguf_row_bytes(embd->type, embd->ne[0]);
+
+    // The layer schedule: which layers the forward pass visits, in which order and as what kind. A layer's kind (recurrent or full attention) is the
+    // kind of its visits.
+    m->sched = xcalloc(ARCH_MAX_STEPS, sizeof *m->sched);
+    char sched_err[256];
+    m->n_sched = arch_schedule(m->arch, &ap, m->n_layer, m->sched, sched_err, sizeof sched_err);
+    if (m->n_sched < 0) die("%s: %s", path, sched_err);
+#ifdef SLUICE_SYCL
+    // A build with the GPU backend refuses a model it cannot run (a CPU-only build decodes every model on the CPU whatever the GPU flag says).
+    if (p->gpu) {
+        char why[256];
+        if (!model_gpu_fit(m, why, sizeof why)) die("the GPU backend cannot run this model: %s (use --cpu)", why);
+    }
+#endif
+    int *layer_kind = xcalloc((size_t)m->n_layer, sizeof(int));
+    for (int i = 0; i < m->n_sched; i++) layer_kind[m->sched[i].physical] = m->sched[i].kind;
 
     m->mtp = p->mtp;
     if (m->mtp && n_mtp != 1) die("--draft-max needs a model with one MTP block, found %u", n_mtp);
@@ -259,7 +278,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 
     for (int il = 0; il < m->n_load; il++) {
         layer *l = &m->layers[il];
-        l->recurrent = il != m->head && (uint32_t)(il + 1) % attn_every != 0;
+        l->recurrent = il != m->head && layer_kind[il] == ARCH_KIND_GDN;
         F32(attn_norm, ARCH_T_ATTN_NORM);
         F32(post_norm, ARCH_T_POST_NORM);
         MAT(gate_inp, ARCH_T_GATE_INP);
@@ -365,6 +384,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->expert_counts = xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint32_t));
     m->head_used = xcalloc((size_t)m->n_expert, 1);
     free(specs);
+    free(layer_kind);
 
     m->arena_cap = (size_t)1 << 36; // virtual reservation
     m->arena = mmap(NULL, m->arena_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -386,6 +406,7 @@ static void free_snapshots(model *m);
 
 void model_free(model *m) {
     gpu_destroy(m->gpu);
+    free(m->sched);
     pool_destroy(m->pool);
     for (int i = 0; i < m->n_caches; i++) ec_destroy(m->caches[i]);
     free(m->caches);
@@ -1368,10 +1389,10 @@ typedef struct {
     const expert_ptrs *ptrs;  // [n_groups]
     const uint8_t *xq;        // quantized input, [n][qx]
     size_t qx;
-    float *up, *gate;         // [n][8][n_ff]
-    uint8_t *hq;              // quantized hidden, [n][8][qh]
+    float *up, *gate;         // [n][n_used][n_ff]
+    uint8_t *hq;              // quantized hidden, [n][n_used][qh]
     size_t qh;
-    float *down;              // [n][8][n_embd]
+    float *down;              // [n][n_used][n_embd]
     int n_tasks_per_group;
     int rows;
 } moe_ctx;
@@ -1615,6 +1636,80 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
 
 static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep);
 
+// A visit of the schedule: one layer of one kind on one batch.
+typedef struct {
+    model *m;
+    layer *l;
+    int il;                // the physical layer
+    const float *cur;      // [n][n_embd] the layer's input
+    float *next;           // [n - crop][n_embd] its output
+    int n, n_keep, pos0;
+    int crop;              // rows the layer does not compute (the last layer of a batch computes the output rows only)
+} visit;
+
+// Everything after the mixer, shared by the kinds: residual, post norm, FFN, residual, and the layer dump.
+static void layer_tail(const visit *v, const float *attn) {
+    model *m = v->m;
+    const layer *l = v->l;
+    const int D = m->n_embd, n = v->n, crop = v->crop;
+    const int nf = n - crop;
+    float *sa = arena_alloc(m, (size_t)nf * (size_t)D * 4);
+    float *post = arena_alloc(m, (size_t)nf * (size_t)D * 4);
+    for (int t = 0; t < nf; t++) {
+        const float *a = attn + (size_t)(t + crop) * (size_t)D;
+        const float *c = v->cur + (size_t)(t + crop) * (size_t)D;
+        float *s = sa + (size_t)t * (size_t)D;
+        for (int i = 0; i < D; i++) s[i] = a[i] + c[i];
+        rms_norm_mul(D, post + (size_t)t * (size_t)D, s, l->post_norm, m->rms_eps);
+    }
+
+    float *ff = arena_alloc(m, (size_t)nf * (size_t)D * 4);
+    ffn(m, v->l, v->il, post, nf, ff);
+
+    for (int t = 0; t < nf; t++) {
+        float *o = v->next + (size_t)t * (size_t)D;
+        const float *f = ff + (size_t)t * (size_t)D;
+        const float *s = sa + (size_t)t * (size_t)D;
+        for (int i = 0; i < D; i++) o[i] = f[i] + s[i];
+    }
+    if (m->dbg_layer) fwrite(v->next, 4, (size_t)nf * (size_t)D, m->dbg_layer);
+}
+
+// The attention norm of every kind: the input rows, RMS-normalized with the layer's attn_norm.
+static float *layer_attn_input(const visit *v) {
+    model *m = v->m;
+    const int D = m->n_embd;
+    float *norm = arena_alloc(m, (size_t)v->n * (size_t)D * 4);
+    for (int t = 0; t < v->n; t++)
+        rms_norm_mul(D, norm + (size_t)t * (size_t)D, v->cur + (size_t)t * (size_t)D, v->l->attn_norm, m->rms_eps);
+    return norm;
+}
+
+// ARCH_KIND_GDN: Gated DeltaNet mixer, then the shared tail.
+static void layer_gdn(const visit *v) {
+    model *m = v->m;
+    float *norm = layer_attn_input(v);
+    float *attn = arena_alloc(m, (size_t)v->n * (size_t)m->n_embd * 4);
+    const double t_stage = now_sec();
+    attn_linear(m, v->l, norm, v->n, v->n_keep, attn);
+    m->t.deltanet += now_sec() - t_stage;
+    layer_tail(v, attn);
+}
+
+// ARCH_KIND_ATTN: full attention mixer, then the shared tail.
+static void layer_attn(const visit *v) {
+    model *m = v->m;
+    float *norm = layer_attn_input(v);
+    float *attn = arena_alloc(m, (size_t)v->n * (size_t)m->n_embd * 4);
+    const double t_stage = now_sec();
+    attn_full(m, v->l, norm, v->n, v->pos0, attn);
+    m->t.attention += now_sec() - t_stage;
+    layer_tail(v, attn);
+}
+
+// Indexed by arch_kind.
+static void (*const kind_forward[ARCH_KIND_COUNT])(const visit *) = {[ARCH_KIND_GDN] = layer_gdn, [ARCH_KIND_ATTN] = layer_attn};
+
 void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep) {
     n_decodes++;
     decode_rows(m, tokens, n, n_output, n_keep);
@@ -1664,48 +1759,15 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
 
     size_t mark_base = m->arena_used;
 
-    for (int il = 0; il < m->n_layer; il++) {
-        layer *l = &m->layers[il];
+    // The schedule, one visit per entry; the last visit is the one cropped to the output rows. One call per visit (one per layer and batch) runs the
+    // whole layer of the entry's kind.
+    for (int si = 0; si < m->n_sched; si++) {
+        const arch_step *st = &m->sched[si];
         m->arena_used = mark_base;
         if (m->tick) m->tick(m->tick_ctx);
-
-        float *norm = arena_alloc(m, (size_t)n * (size_t)D * 4);
-        for (int t = 0; t < n; t++)
-            rms_norm_mul(D, norm + (size_t)t * (size_t)D, cur + (size_t)t * (size_t)D, l->attn_norm, m->rms_eps);
-
-        float *attn = arena_alloc(m, (size_t)n * (size_t)D * 4);
-        t_stage = now_sec();
-        if (l->recurrent) {
-            attn_linear(m, l, norm, n, n_keep, attn);
-            m->t.deltanet += now_sec() - t_stage;
-        } else {
-            attn_full(m, l, norm, n, pos0, attn);
-            m->t.attention += now_sec() - t_stage;
-        }
-
-        // Only the output rows are used, so the last layer's FFN skips the rest.
-        const int crop = il == m->n_layer - 1 ? n - n_output : 0;
-        const int nf = n - crop;
-        float *sa = arena_alloc(m, (size_t)nf * (size_t)D * 4);
-        float *post = arena_alloc(m, (size_t)nf * (size_t)D * 4);
-        for (int t = 0; t < nf; t++) {
-            const float *a = attn + (size_t)(t + crop) * (size_t)D;
-            const float *c = cur + (size_t)(t + crop) * (size_t)D;
-            float *s = sa + (size_t)t * (size_t)D;
-            for (int i = 0; i < D; i++) s[i] = a[i] + c[i];
-            rms_norm_mul(D, post + (size_t)t * (size_t)D, s, l->post_norm, m->rms_eps);
-        }
-
-        float *ff = arena_alloc(m, (size_t)nf * (size_t)D * 4);
-        ffn(m, l, il, post, nf, ff);
-
-        for (int t = 0; t < nf; t++) {
-            float *o = next + (size_t)t * (size_t)D;
-            const float *f = ff + (size_t)t * (size_t)D;
-            const float *s = sa + (size_t)t * (size_t)D;
-            for (int i = 0; i < D; i++) o[i] = f[i] + s[i];
-        }
-        if (m->dbg_layer) fwrite(next, 4, (size_t)nf * (size_t)D, m->dbg_layer);
+        visit v = {.m = m, .l = &m->layers[st->physical], .il = st->physical, .cur = cur, .next = next, .n = n, .n_keep = n_keep, .pos0 = pos0,
+                   .crop = si == m->n_sched - 1 ? n - n_output : 0};
+        kind_forward[st->kind](&v);
         float *tmp = cur; cur = next; next = tmp;
     }
 

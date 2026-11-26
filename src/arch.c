@@ -37,6 +37,68 @@ const arch_desc *arch_from_gguf(const gguf *g, char *err, size_t errsz) {
     return d;
 }
 
+int arch_schedule_check(const arch_step *s, int n, int n_layer, char *err, size_t errsz) {
+    if (n < 1 || n > ARCH_MAX_STEPS) {
+        snprintf(err, errsz, "the layer schedule has %d entries (1..%d allowed)", n, ARCH_MAX_STEPS);
+        return 0;
+    }
+    int first[ARCH_MAX_STEPS];
+    if (n_layer < 1 || n_layer > ARCH_MAX_STEPS) {
+        snprintf(err, errsz, "the model has %d layers", n_layer);
+        return 0;
+    }
+    for (int i = 0; i < n_layer; i++) first[i] = -1;
+    for (int i = 0; i < n; i++) {
+        const arch_step *e = &s[i];
+        if (e->physical < 0 || e->physical >= n_layer) {
+            snprintf(err, errsz, "schedule entry %d visits layer %d, the model has %d layers", i, e->physical, n_layer);
+            return 0;
+        }
+        if (e->kind < 0 || e->kind >= ARCH_KIND_COUNT) {
+            snprintf(err, errsz, "schedule entry %d has an unknown layer kind %d", i, e->kind);
+            return 0;
+        }
+        if (e->slot < 0 || e->slot >= ARCH_MAX_STEPS) {
+            snprintf(err, errsz, "schedule entry %d has state slot %d", i, e->slot);
+            return 0;
+        }
+        if (e->prev_bank < -1 || e->prev_bank >= n || (e->pass == 0 && e->prev_bank != -1)) {
+            snprintf(err, errsz, "schedule entry %d continues from entry %d (pass %d)", i, e->prev_bank, e->pass);
+            return 0;
+        }
+        // Two visits of one layer would share its state slot (recurrent state or KV cells), and no decode computes that correctly: refused until each
+        // visit has its own state (E4c.6).
+        if (first[e->physical] >= 0) {
+            snprintf(err, errsz, "the layer schedule visits layer %d twice with one state slot: not supported until per-visit state (entries %d and %d)", e->physical, first[e->physical], i);
+            return 0;
+        }
+        first[e->physical] = i;
+        if (e->pass != 0) {
+            snprintf(err, errsz, "schedule entry %d is pass %d of layer %d, expected pass 0", i, e->pass, e->physical);
+            return 0;
+        }
+    }
+    for (int l = 0; l < n_layer; l++)
+        if (first[l] < 0) {
+            snprintf(err, errsz, "the layer schedule never visits layer %d", l);
+            return 0;
+        }
+    for (int l = 0; l < n_layer; l++) {
+        for (int k = l + 1; k < n_layer; k++)
+            if (s[first[l]].slot == s[first[k]].slot) {
+                snprintf(err, errsz, "layers %d and %d share state slot %d", l, k, s[first[l]].slot);
+                return 0;
+            }
+    }
+    return 1;
+}
+
+int arch_schedule(const arch_desc *d, const arch_params *p, int n_layer, arch_step *out, char *err, size_t errsz) {
+    const int n = d->build_schedule(d, p, n_layer, out, err, errsz);
+    if (n < 0) return -1;
+    return arch_schedule_check(out, n, n_layer, err, errsz) ? n : -1;
+}
+
 char *arch_key(const arch_desc *d, char *buf, size_t cap, const char *suffix) {
     snprintf(buf, cap, "%s.%s", d->key_prefix, suffix);
     return buf;

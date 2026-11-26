@@ -53,6 +53,22 @@ static char *tensor_name(char *buf, size_t cap, int il, arch_tensor t) {
     return buf;
 }
 
+// The identity schedule: layer il once, state slot il; every attn_every-th layer is full attention, the rest Gated DeltaNet.
+static int build_schedule(const arch_desc *d, const arch_params *p, int n_layer, arch_step *out, char *err, size_t errsz) {
+    (void)d;
+    if (p->attn_every < 1) {
+        snprintf(err, errsz, "full_attention_interval is %u", p->attn_every);
+        return -1;
+    }
+    if (n_layer > ARCH_MAX_STEPS) {
+        snprintf(err, errsz, "the model has %d layers, at most %d are supported", n_layer, ARCH_MAX_STEPS);
+        return -1;
+    }
+    for (int il = 0; il < n_layer; il++)
+        out[il] = (arch_step){.physical = il, .kind = (uint32_t)(il + 1) % p->attn_every != 0 ? ARCH_KIND_GDN : ARCH_KIND_ATTN, .slot = il, .pass = 0, .prev_bank = -1};
+    return n_layer;
+}
+
 static int streamed(const char *name) { return strstr(name, "_exps.") || !strcmp(name, "token_embd.weight"); }
 
 const arch_desc arch_qwen35moe = {
@@ -62,5 +78,6 @@ const arch_desc arch_qwen35moe = {
     .default_pretok = "qwen35",
     .read_params = read_params,
     .tensor_name = tensor_name,
+    .build_schedule = build_schedule,
     .streamed = streamed,
 };
