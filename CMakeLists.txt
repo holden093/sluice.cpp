@@ -322,6 +322,11 @@ if(SLUICE_SYCL)
     endif()
     set_tests_properties(sycl_mem PROPERTIES SKIP_RETURN_CODE 77)
     # Fails (not skips) when the GPU is not found, unless SLUICE_TEST_ALLOW_NO_GPU=1; see tests/check_gpu.sh.
+    # The kernel-set dispatch and the buffer sizes from the model's counts: no device, no model file.
+    add_executable(test_kernel_sets tests/test_kernel_sets.cpp)
+    target_compile_options(test_kernel_sets PRIVATE -UNDEBUG)
+    target_link_libraries(test_kernel_sets PRIVATE sluicecore)
+    add_test(NAME kernel_sets COMMAND test_kernel_sets)
     add_test(NAME gpu_present COMMAND ${CMAKE_SOURCE_DIR}/tests/check_gpu.sh $<TARGET_FILE:test_sycl_mem>)
     set_tests_properties(gpu_present PROPERTIES SKIP_RETURN_CODE 77)
     # Y1: SYCL kernels against the CPU on real weights. -fp-model=precise keeps the host reference division exact.

@@ -10,12 +10,14 @@
 
 #include <stdio.h>
 
-// What the GPU backend is built for (src/sycl): experts used per token, experts per layer, query heads per KV head and head size. model_load refuses
-// a GPU run of a model outside them (model_gpu_fit); the CPU path sizes everything from the model (n_used, n_expert, n_head / n_head_kv).
-#define SY_MAX_ROUTED 8
-#define SY_MAX_EXPERTS 256
-#define SY_GROUP 8
-#define SY_HEAD_DIM 256
+// The GPU kernel sets (src/sycl): each is specialised for a count of experts used per token (top-k routing), a most experts per layer, query heads per KV
+// head and a head size. gpu_impl_for picks the set that fits a model, or returns NULL and says which count has none (model_gpu_fit adds the layer schedule:
+// the GPU runs each layer once, in order). The CPU path sizes everything from the model and has no such limits.
+typedef struct {
+    const char *name;
+    int n_used, max_experts, group, head_dim;
+} gpu_impl;
+const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap);
 #define ROWS_PER_TASK 64
 // Fewer inputs than this use single dots. See results.md, Phase 5.
 #define DOT4_MIN_INPUTS 4

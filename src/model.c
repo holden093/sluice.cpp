@@ -85,6 +85,7 @@ static void load_matrix(model *m, int fd, const gguf *g, const char *name, matri
     out->data = load_bytes(m, fd, t);
 }
 
+// Each layer once, in order: the only schedule the GPU runs (until the cache sees visits, E4c.7).
 static int sched_is_identity(const model *m) {
     if (m->n_sched != m->n_layer) return 0;
     for (int i = 0; i < m->n_sched; i++)
@@ -92,15 +93,35 @@ static int sched_is_identity(const model *m) {
     return 1;
 }
 
-// The GPU backend is built for fixed counts (SY_* in model_impl.h). Returns 1 when the model is within them; else 0 and, in why, the first count that is not.
+// The kernel sets of the GPU backend. qwen35moe's: top-8 routing and combine (kernels_misc.cpp, at most 256 experts), attention with 8 query heads per KV
+// head of 256 dims (kernels_attn.cpp). A new set is a new line here and the kernels it names.
+static const gpu_impl gpu_impls[] = {
+    {"qwen35moe: top-8 routing, 8 query heads per KV head, head size 256", 8, 256, 8, 256},
+};
+
+// The set that runs this model on the GPU, or NULL with, in why, the first count the (first) set does not take.
+const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
+    const int group = m->n_head / m->n_head_kv;
+    const gpu_impl *first = &gpu_impls[0];
+    for (size_t i = 0; i < sizeof gpu_impls / sizeof *gpu_impls; i++) {
+        const gpu_impl *g = &gpu_impls[i];
+        if (m->n_used == g->n_used && m->n_expert <= g->max_experts && group == g->group && m->head_dim == g->head_dim) return g;
+    }
+    if (m->n_used != first->n_used) snprintf(why, cap, "it routes %d experts per token, the GPU backend is built for %d", m->n_used, first->n_used);
+    else if (m->n_expert > first->max_experts) snprintf(why, cap, "it has %d experts per layer, the GPU backend handles at most %d", m->n_expert, first->max_experts);
+    else if (group != first->group) snprintf(why, cap, "it has %d query heads per KV head, the GPU backend is built for %d", group, first->group);
+    else snprintf(why, cap, "its head size is %d, the GPU backend is built for %d", m->head_dim, first->head_dim);
+    return NULL;
+}
+
+// 1 when a GPU kernel set and the layer schedule fit the model; else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
-    if (m->n_used != SY_MAX_ROUTED) snprintf(why, cap, "it routes %d experts per token, the GPU backend is built for %d", m->n_used, SY_MAX_ROUTED);
-    else if (m->n_expert > SY_MAX_EXPERTS) snprintf(why, cap, "it has %d experts per layer, the GPU backend handles at most %d", m->n_expert, SY_MAX_EXPERTS);
-    else if (m->n_head / m->n_head_kv != SY_GROUP) snprintf(why, cap, "it has %d query heads per KV head, the GPU backend is built for %d", m->n_head / m->n_head_kv, SY_GROUP);
-    else if (m->head_dim != SY_HEAD_DIM) snprintf(why, cap, "its head size is %d, the GPU backend is built for %d", m->head_dim, SY_HEAD_DIM);
-    else if (!sched_is_identity(m)) snprintf(why, cap, "its layer schedule is not each layer once, in order, which is all the GPU backend runs");
-    else return 1;
-    return 0;
+    if (!gpu_impl_for(m, why, cap)) return 0;
+    if (!sched_is_identity(m)) {
+        snprintf(why, cap, "its layer schedule is not each layer once, in order, which is all the GPU backend runs");
+        return 0;
+    }
+    return 1;
 }
 
 // True if no decode of this model falls back to the CPU, which reads the expert slots as the GGUF file stores them: the --dump-attn
