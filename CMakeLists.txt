@@ -206,6 +206,11 @@ target_compile_options(test_expert_cache PRIVATE -UNDEBUG)
 target_link_libraries(test_expert_cache PRIVATE sluicecore)
 add_test(NAME expert_cache COMMAND test_expert_cache)
 
+add_executable(test_expert_visits tests/test_expert_visits.c)
+target_compile_options(test_expert_visits PRIVATE -UNDEBUG)
+target_link_libraries(test_expert_visits PRIVATE sluicecore)
+add_test(NAME expert_visits COMMAND test_expert_visits)
+
 add_executable(test_sampler tests/test_sampler.c)
 target_compile_options(test_sampler PRIVATE -UNDEBUG)
 target_link_libraries(test_sampler PRIVATE sluicecore)
@@ -245,6 +250,12 @@ add_executable(test_state tests/test_state.c)
 target_compile_options(test_state PRIVATE -UNDEBUG)
 target_link_libraries(test_state PRIVATE sluicecore)
 add_test(NAME state COMMAND test_state ${CMAKE_BINARY_DIR}/state_test)
+
+# A prompt-cache file written by the 698f758 build (tests/data/cache_698f758.pc, tests/data/cache_698f758.logits) still loads and is reused.
+add_executable(test_cache_compat tests/test_cache_compat.c)
+target_compile_options(test_cache_compat PRIVATE -UNDEBUG)
+target_link_libraries(test_cache_compat PRIVATE sluicecore)
+add_test(NAME cache_compat COMMAND test_cache_compat ${CMAKE_BINARY_DIR}/cache_compat_test ${CMAKE_SOURCE_DIR}/tests/data/cache_698f758.pc ${CMAKE_SOURCE_DIR}/tests/data/cache_698f758.logits)
 
 add_executable(test_governor tests/test_governor.c)
 target_compile_options(test_governor PRIVATE -UNDEBUG)

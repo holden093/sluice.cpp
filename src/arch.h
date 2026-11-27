@@ -40,7 +40,7 @@ typedef struct {
     int kind;       // arch_kind: which whole-layer operations run
     int slot;       // the state this visit reads and writes (conv/DeltaNet state or KV cells): one slot per visit, never shared
     int pass;       // which visit of the physical layer this is: 0 for the first, 1 for its second, ...
-    int prev_bank;  // schedule index of the visit whose state bank this one continues from, or -1 (always -1 for pass 0)
+    int prev_bank;  // schedule index of the visit whose state bank this one continues from, or -1 (always -1 for pass 0). Only range-checked until an architecture uses it: nothing reads it yet
 } arch_step;
 #define ARCH_MAX_STEPS 512
 

@@ -135,6 +135,10 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
     m->caches = xcalloc((size_t)m->n_layer, sizeof *m->caches);
     m->layer_cache = xcalloc((size_t)m->n_layer, sizeof(int));
     m->layer_local = xcalloc((size_t)m->n_layer, sizeof(int));
+    // The visits of the schedule, by cache: visit_cache[si] the cache of schedule position si, visit_local[si] its index among that cache's visits.
+    m->visit_cache = xcalloc((size_t)m->n_sched, sizeof(int));
+    m->visit_local = xcalloc((size_t)m->n_sched, sizeof(int));
+    m->layer_visit0 = xcalloc((size_t)m->n_layer, sizeof(int));
     m->cache_share = xcalloc((size_t)m->n_layer, sizeof(double));
     uint64_t *group_bytes = xcalloc((size_t)m->n_layer, sizeof(uint64_t));
     uint64_t *group_key = xcalloc((size_t)m->n_layer, sizeof(uint64_t));
@@ -198,7 +202,21 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
         m->cache_share[g] = boosted[g] || inc_total ? (double)share / (double)(budget ? budget : 1) : (double)group_bytes[g] / (double)total;
         const size_t one_layer = (size_t)(group_key[g] + 3 * 8192) * (size_t)m->n_expert;
         if (share < one_layer) share = one_layer;
-        m->caches[g] = ec_create(m->pool, path, share, n_sub, m->n_expert, sub);
+        // This cache's visits, in schedule order (a layer visited again appears again): requests name a visit, the layer gives the weights.
+        int *vis = xmalloc((size_t)m->n_sched * sizeof(int));
+        int nv = 0;
+        for (int si = 0; si < m->n_sched; si++) {
+            const int il = m->sched[si].physical;
+            if (m->layer_cache[il] != g) continue;
+            int first = 1;
+            for (int j = 0; j < nv; j++) first &= vis[j] != m->layer_local[il];
+            if (first) m->layer_visit0[il] = nv;
+            m->visit_cache[si] = g;
+            m->visit_local[si] = nv;
+            vis[nv++] = m->layer_local[il];
+        }
+        m->caches[g] = ec_create_visits(m->pool, path, share, n_sub, m->n_expert, sub, nv, vis);
+        free(vis);
     }
     m->n_caches = n_groups;
     free(sub);
@@ -439,6 +457,9 @@ void model_free(model *m) {
     free(m->caches);
     free(m->layer_cache);
     free(m->layer_local);
+    free(m->visit_cache);
+    free(m->visit_local);
+    free(m->layer_visit0);
     free(m->cache_share);
     free(m->expert_counts);
     close(m->embd_fd);
@@ -679,7 +700,7 @@ size_t model_preload(model *m, size_t bytes) {
     for (int il = 0; il < m->n_layer; il++) {
         if (!n_ids[il]) continue;
         expert_cache *c = m->caches[m->layer_cache[il]];
-        ec_acquire(c, m->layer_local[il], ids + il * E, n_ids[il], 0, ptrs);
+        ec_acquire(c, m->layer_visit0[il], ids + il * E, n_ids[il], 0, ptrs); // a layer's first visit
         ec_release(c);
     }
     free(ptrs);
@@ -1486,7 +1507,8 @@ static void moe_down_task(void *arg, int task, int thread) {
     }
 }
 
-static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
+// si: the schedule position of the visit (its cache visit index is visit_local[si]), -1 for the MTP head, which keeps its experts in memory.
+static void ffn(model *m, layer *l, int il, int si, const float *x, int n, float *out) {
     const int E = m->n_expert, D = m->n_embd, F = m->n_ff;
     const double t_route = now_sec();
 
@@ -1542,7 +1564,7 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
         }
 
     expert_ptrs *ptrs = arena_alloc(m, (size_t)n_groups * sizeof(expert_ptrs));
-    expert_cache *cache = is_head ? NULL : m->caches[m->layer_cache[il]];
+    expert_cache *cache = is_head ? NULL : m->caches[m->visit_cache[si]];
     for (int i = 0; i < n_groups && !is_head; i++) {
         uint32_t *count_e = &m->expert_counts[(size_t)il * (size_t)E + (size_t)uniq[i]];
         if (*count_e != UINT32_MAX) (*count_e)++;
@@ -1558,7 +1580,7 @@ static void ffn(model *m, layer *l, int il, const float *x, int n, float *out) {
     } else {
         // A verification batch is short and is ordinary use. Only a prompt batch is a scan.
         if (ec_repacked(cache)) die("the CPU path cannot read planar IQ3_S expert slots (SYCL backend)");
-        ec_acquire(cache, m->layer_local[il], uniq, n_groups, n >= SCAN_MIN_TOKENS, ptrs);
+        ec_acquire(cache, m->visit_local[si], uniq, n_groups, n >= SCAN_MIN_TOKENS, ptrs);
     }
     const double t_experts = now_sec();
 
@@ -1627,6 +1649,7 @@ typedef struct {
     layer *l;
     slot_state *st;        // the visit's state slot
     int il;                // the physical layer
+    int si;                // its position in the schedule
     const float *cur;      // [n][n_embd] the layer's input
     float *next;           // [n - crop][n_embd] its output
     int n, n_keep, pos0;
@@ -1650,7 +1673,7 @@ static void layer_tail(const visit *v, const float *attn) {
     }
 
     float *ff = arena_alloc(m, (size_t)nf * (size_t)D * 4);
-    ffn(m, v->l, v->il, post, nf, ff);
+    ffn(m, v->l, v->il, v->si, post, nf, ff);
 
     for (int t = 0; t < nf; t++) {
         float *o = v->next + (size_t)t * (size_t)D;
@@ -1751,7 +1774,7 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
         const arch_step *step = &m->sched[si];
         m->arena_used = mark_base;
         if (m->tick) m->tick(m->tick_ctx);
-        visit v = {.m = m, .l = &m->layers[step->physical], .st = &m->slots[step->slot], .il = step->physical, .cur = cur, .next = next, .n = n, .n_keep = n_keep, .pos0 = pos0,
+        visit v = {.m = m, .l = &m->layers[step->physical], .st = &m->slots[step->slot], .il = step->physical, .si = si, .cur = cur, .next = next, .n = n, .n_keep = n_keep, .pos0 = pos0,
                    .crop = si == m->n_sched - 1 ? n - n_output : 0};
         kind_forward[step->kind](&v);
         float *tmp = cur; cur = next; next = tmp;
@@ -1825,7 +1848,7 @@ static void mtp_forward(model *m, const int *tokens, const float *h_in, int n, f
         rms_norm_mul(D, post + (size_t)t * (size_t)D, s, l->post_norm, m->rms_eps);
     }
     float *ff = arena_alloc(m, (size_t)n * (size_t)D * 4);
-    ffn(m, l, m->head, post, n, ff);
+    ffn(m, l, m->head, -1, post, n, ff);
     float *tmp = arena_alloc(m, (size_t)D * 4);
     for (int t = 0; t < n; t++) {
         const float *f = ff + (size_t)t * (size_t)D, *s = sa + (size_t)t * (size_t)D;

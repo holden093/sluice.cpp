@@ -16,6 +16,10 @@ size_t gpu_sycl_act_bytes(const struct model *m, int fs);
 // Elements of the handoff's per-expert arrays and of the prefetch candidate list the backend allocates for this model.
 typedef struct { size_t count, group_of, uniq, start, fill, cand, ptrs; } gpu_scratch_sizes;
 gpu_scratch_sizes gpu_sycl_scratch_sizes(const struct model *m);
+// The arrays themselves, as the backend allocates them at load (the test checks that each is as long as its size says), and their release. ptrs holds expert_ptrs.
+typedef struct { gpu_scratch_sizes sz; int *count, *group_of, *uniq, *start, *fill, *cand; void *ptrs; } gpu_scratch;
+gpu_scratch gpu_sycl_scratch_new(const struct model *m);
+void gpu_sycl_scratch_free(gpu_scratch *s);
 #ifdef __cplusplus
 }
 #endif

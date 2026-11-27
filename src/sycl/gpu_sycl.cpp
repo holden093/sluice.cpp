@@ -52,8 +52,7 @@ struct RepackCtx {
 struct gpu {
     model *m;
     // The handoff's scratch, sized from the model's expert count at load: per expert and per prefetch candidate
-    int *h_count, *h_group_of, *h_uniq, *h_start, *h_fill, *cand;
-    expert_ptrs *h_ptrs;
+    gpu_scratch sc;
     char *planar;      // [layer]: the layer's gate/up slots are stored planar (SK_PLANAR), see ec_set_repack
     RepackCtx *repack; // [cache]
     uint8_t *act;
@@ -64,7 +63,7 @@ struct gpu {
     int ahead; // SLUICE_PREFETCH_AHEAD: upper bound of the layers read ahead of the layer being handed off (default PREFETCH_AHEAD)
     int cache_depth[8]; // per cache, chosen at the start of a decode from its size (cache_policy): 0 = one layer ahead with ec_prefetch (the Y4 pattern), else the depth of ec_prefetch_ahead
     int cache_quota[8]; // per cache: the per-layer quota is on
-    char *issued;       // [layer]: the read of the layer has been queued in this decode
+    char *issued;       // [schedule position]: the read of the visit has been queued in this decode
     int quota_env;      // SLUICE_SYCL_QUOTA: -1 rule, 0 off, 1 on (tuning)
     double classic_below; // SLUICE_SYCL_CLASSIC_BELOW (tuning): caches with fewer layers' worth of slots than this use ec_prefetch
     uint64_t seq, pf0_seq, wait0_seq; // order marks of the last decode: the queueing of layer 0's reads and the CPU's first wait for the GPU (gpu_sycl_layer0_prefetch_first)
@@ -324,7 +323,7 @@ void check_type(uint32_t type, const char *what) {
 
 // The CPU's part of a layer: find the routed experts of rows from crop on, pin and load them, and write their pointers,
 // the member lists and the tiles for record_b. Returns the number of tiles.
-int handoff(gpu *g, int il, int n, int crop) {
+int handoff(gpu *g, int il, int si, int n, int crop) { // il: the physical layer, si: its position in the schedule (the cache's visit)
     model *m = g->m;
     Acts *a = &g->a;
     const int E = m->n_expert;
@@ -336,7 +335,7 @@ int handoff(gpu *g, int il, int n, int crop) {
         fwrite(out, sizeof(int), (size_t)(n - crop) * (size_t)R, m->dbg_experts);
         free(out);
     }
-    int *count = g->h_count, *group_of = g->h_group_of, *uniq = g->h_uniq, *start = g->h_start, *fill = g->h_fill;
+    int *count = g->sc.count, *group_of = g->sc.group_of, *uniq = g->sc.uniq, *start = g->sc.start, *fill = g->sc.fill;
     memset(count, 0, (size_t)E * sizeof(int));
     for (int i = crop * R; i < n * R; i++) {
         if (ids[i] >= (uint32_t)E) die("gpu: layer %d routed to expert %u", il, ids[i]);
@@ -365,8 +364,8 @@ int handoff(gpu *g, int il, int n, int crop) {
         if (*ce != UINT32_MAX) (*ce)++;
         m->gpu->key[(size_t)il * (size_t)E + (size_t)uniq[i]] = sk_order_key(*ce, *ht);
     }
-    expert_ptrs *ptrs = g->h_ptrs;
-    ec_acquire(m->caches[m->layer_cache[il]], m->layer_local[il], uniq, n_groups, n - crop >= SCAN_MIN_TOKENS, ptrs);
+    expert_ptrs *ptrs = (expert_ptrs *)g->sc.ptrs;
+    ec_acquire(m->caches[m->visit_cache[si]], m->visit_local[si], uniq, n_groups, n - crop >= SCAN_MIN_TOKENS, ptrs);
     for (int i = 0; i < n_groups; i++) {
         a->tab_gate[i] = ptrs[i].gate;
         a->tab_up[i] = ptrs[i].up;
@@ -389,7 +388,7 @@ int handoff(gpu *g, int il, int n, int crop) {
 // between the kinds today; the others are the shared ones.
 struct gpu_kind {
     void (*record_a)(gpu *g, int il, int slot, int n, int pos0);
-    int (*handoff)(gpu *g, int il, int n, int crop);
+    int (*handoff)(gpu *g, int il, int si, int n, int crop);
     void (*record_shared)(gpu *g, int il, int n);
     void (*record_b)(gpu *g, int il, int n, int n_tiles);
 };
@@ -406,17 +405,18 @@ const gpu_kind gpu_kinds[ARCH_KIND_COUNT] = {
 #define PREFETCH_AHEAD 3
 
 // Read-ahead policy of one cache, from its size (slots / experts per layer = how many layers' worth it holds): see cache_policy.
-void gpu_prefetch_layer(model *m, int j, int tokens);
+void gpu_prefetch_layer(model *m, int sj, int tokens);
 
 // Queues the reads of layer j's experts and returns (the reads run while the GPU computes; the handoff of layer j waits for them): candidates
 // are all of the layer's experts, highest key first (the persistent expert counts, then this session's token counts: g->key), ties by id. A cache with depth 0 uses ec_prefetch, the Y4 pattern (one layer ahead, the
 // previous run's unused slots dropped), the others ec_prefetch_ahead.
-void gpu_prefetch_layer(model *m, int j, int tokens) {
+void gpu_prefetch_layer(model *m, int sj, int tokens) { // sj: a position of the schedule; the keys are those of its physical layer
+    const int j = m->sched[sj].physical;
     if (m->tick) return; // the governor is on: prefetch raises PSI full stall time and the governor shrinks on PSI
     if (m->gpu->no_prefetch) return; // SLUICE_SYCL_NO_PREFETCH=1
     if (tokens < PREFETCH_MIN_TOKENS) return;
     const int E = m->n_expert;
-    int *cand = m->gpu->cand;
+    int *cand = m->gpu->sc.cand;
     const uint64_t *cnt = &m->gpu->key[(size_t)j * (size_t)E];
     for (int e = 0; e < E; e++) cand[e] = e;
     for (int e = 0; e < E; e++) { // insertion sort: count descending, id ascending
@@ -430,9 +430,9 @@ void gpu_prefetch_layer(model *m, int j, int tokens) {
         }
         cand[k + 1] = v;
     }
-    const int ic = m->layer_cache[j];
-    if (m->gpu->cache_depth[ic] == 0) ec_prefetch(m->caches[ic], m->layer_local[j], cand, E);
-    else ec_prefetch_ahead(m->caches[ic], m->layer_local[j], cand, E);
+    const int ic = m->visit_cache[sj];
+    if (m->gpu->cache_depth[ic] == 0) ec_prefetch(m->caches[ic], m->visit_local[sj], cand, E);
+    else ec_prefetch_ahead(m->caches[ic], m->visit_local[sj], cand, E);
 }
 
 // Sets depth and quota of every cache from its size, at the start of a decode. Measured (docs/results.md 'SYCL Y5a round 4'): a cache that holds
@@ -443,8 +443,7 @@ void cache_policy(model *m) {
     gpu *g = m->gpu;
     const int E = m->n_expert;
     for (int ic = 0; ic < m->n_caches && ic < 8; ic++) {
-        int nl = 0;
-        for (int il = 0; il < m->n_layer; il++) nl += m->layer_cache[il] == ic;
+        const int nl = ec_n_visits(m->caches[ic]); // visits, not layers: the cache's quota weighs a layer by its visits
         const int slots = ec_stats(m->caches[ic]).slots;
         const double layers_worth = (double)slots / (double)E;
         int d = (int)layers_worth - 2;
@@ -459,17 +458,17 @@ void cache_policy(model *m) {
     }
 }
 
-// With layer il being handed off, queues the reads of the layers that are within their cache's depth of it and not queued yet.
-void gpu_prefetch_pump(model *m, int il, int n, int n_output) {
+// With schedule position si being handed off, queues the reads of the visits that are within their cache's depth of it and not queued yet.
+void gpu_prefetch_pump(model *m, int si, int n, int n_output) {
     gpu *g = m->gpu;
-    const int L = m->n_layer;
-    for (int j = il + 1 < 0 ? 0 : il + 1; j < L; j++) {
-        if (g->issued[j]) continue;
-        const int d = g->cache_depth[m->layer_cache[j]];
-        if (j > il + (d < 1 ? 1 : d)) continue;
-        g->issued[j] = 1;
-        if (j == 0) g->pf0_seq = ++g->seq;
-        gpu_prefetch_layer(m, j, j == L - 1 ? n_output : n);
+    const int NS = m->n_sched;
+    for (int sj = si + 1 < 0 ? 0 : si + 1; sj < NS; sj++) {
+        if (g->issued[sj]) continue;
+        const int d = g->cache_depth[m->visit_cache[sj]];
+        if (sj > si + (d < 1 ? 1 : d)) continue;
+        g->issued[sj] = 1;
+        if (sj == 0) g->pf0_seq = ++g->seq;
+        gpu_prefetch_layer(m, sj, sj == NS - 1 ? n_output : n);
     }
 }
 
@@ -491,6 +490,29 @@ uint64_t gpu_sycl_order_key(const model *m, int il, int e, uint32_t *heat) {
 
 gpu_scratch_sizes gpu_sycl_scratch_sizes(const model *m) { return gpu_scratch_lengths(m); }
 
+gpu_scratch gpu_sycl_scratch_new(const model *m) {
+    gpu_scratch s;
+    s.sz = gpu_scratch_lengths(m);
+    s.count = (int *)xcalloc(s.sz.count, sizeof(int));
+    s.group_of = (int *)xcalloc(s.sz.group_of, sizeof(int));
+    s.uniq = (int *)xcalloc(s.sz.uniq, sizeof(int));
+    s.start = (int *)xcalloc(s.sz.start, sizeof(int));
+    s.fill = (int *)xcalloc(s.sz.fill, sizeof(int));
+    s.cand = (int *)xcalloc(s.sz.cand, sizeof(int));
+    s.ptrs = xcalloc(s.sz.ptrs, sizeof(expert_ptrs));
+    return s;
+}
+
+void gpu_sycl_scratch_free(gpu_scratch *s) {
+    free(s->count);
+    free(s->group_of);
+    free(s->uniq);
+    free(s->start);
+    free(s->fill);
+    free(s->cand);
+    free(s->ptrs);
+}
+
 size_t gpu_sycl_act_bytes(const model *m, int fs) {
     size_t off[64];
     return act_layout(m, fs, off);
@@ -508,7 +530,7 @@ gpu *gpu_create(model *m) {
     m->gpu_rollback = 1;
     g->heat = (uint32_t *)xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint32_t));
     g->key = (uint64_t *)xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint64_t));
-    const int D = m->n_embd, E = m->n_expert;
+    const int D = m->n_embd;
     int FS = 0;
     for (int il = 0; il < m->n_layer; il++) {
         const layer *l = &m->layers[il];
@@ -559,16 +581,7 @@ gpu *gpu_create(model *m) {
         char why[256];
         if (!gpu_impl_for(m, why, sizeof why)) die("the GPU backend cannot run this model: %s (use --cpu)", why);
     }
-    {
-        const gpu_scratch_sizes z = gpu_scratch_lengths(m);
-        g->h_count = (int *)xcalloc(z.count, sizeof(int));
-        g->h_group_of = (int *)xcalloc(z.group_of, sizeof(int));
-        g->h_uniq = (int *)xcalloc(z.uniq, sizeof(int));
-        g->h_start = (int *)xcalloc(z.start, sizeof(int));
-        g->h_fill = (int *)xcalloc(z.fill, sizeof(int));
-        g->cand = (int *)xcalloc(z.cand, sizeof(int));
-        g->h_ptrs = (expert_ptrs *)xcalloc(z.ptrs, sizeof(expert_ptrs));
-    }
+    g->sc = gpu_sycl_scratch_new(m);
     check_type(m->output.t->type, "output");
 
     Acts o = {};
@@ -597,7 +610,7 @@ gpu *gpu_create(model *m) {
     g->no_prefetch = getenv("SLUICE_SYCL_NO_PREFETCH") != NULL;
     g->ahead = getenv("SLUICE_PREFETCH_AHEAD") ? atoi(getenv("SLUICE_PREFETCH_AHEAD")) : PREFETCH_AHEAD;
     if (g->ahead < 0) g->ahead = 0;
-    g->issued = (char *)xcalloc((size_t)m->n_layer, 1);
+    g->issued = (char *)xcalloc((size_t)m->n_sched, 1);
     g->quota_env = getenv("SLUICE_SYCL_QUOTA") ? atoi(getenv("SLUICE_SYCL_QUOTA")) : -1;
     g->classic_below = getenv("SLUICE_SYCL_CLASSIC_BELOW") ? atof(getenv("SLUICE_SYCL_CLASSIC_BELOW")) : 0;
     g->timing = getenv("SLUICE_GPU_TIMING") ? atoi(getenv("SLUICE_GPU_TIMING")) : 0;
@@ -628,13 +641,7 @@ void gpu_destroy(gpu *g) {
     free(g->heat);
     free(g->key);
     free(g->issued);
-    free(g->h_count);
-    free(g->h_group_of);
-    free(g->h_uniq);
-    free(g->h_start);
-    free(g->h_fill);
-    free(g->cand);
-    free(g->h_ptrs);
+    gpu_sycl_scratch_free(&g->sc);
     free(g);
 }
 
@@ -682,7 +689,7 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
         for (int il = 0; il < L; il++) ec_set_key(m->caches[m->layer_cache[il]], m->layer_local[il], &g->key[(size_t)il * (size_t)m->n_expert]);
     }
     for (int ic = 0; ic < m->n_caches; ic++) ec_expect_next(m->caches[ic], 0); // the pass starts at local layer 0 of every cache
-    memset(g->issued, 0, (size_t)L);
+    memset(g->issued, 0, (size_t)NS);
     g->pf0_seq = g->wait0_seq = 0;
     gpu_prefetch_pump(m, -1, n, n_output);
     t_pf += now_sec() - tc;
@@ -698,12 +705,12 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
         const double tc2 = now_sec();
         t_wait += tc2 - tw;
         if (pinned) ec_release(pinned);
-        pinned = m->caches[m->layer_cache[il]];
+        pinned = m->caches[m->visit_cache[si]];
         if (m->dbg_layer && il > 0) {
             fwrite(a->cur, 4, (size_t)n * (size_t)D, m->dbg_layer);
         }
         if (m->tick) m->tick(m->tick_ctx);
-        const int n_tiles = ops->handoff(g, il, n, si == NS - 1 ? n - n_output : 0);
+        const int n_tiles = ops->handoff(g, il, si, n, si == NS - 1 ? n - n_output : 0);
         t_cpu += now_sec() - tc2;
         const double te = now_sec();
         if (g->timing >= 2 && il < 128) {
@@ -722,7 +729,7 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
         // The GPU runs layer il's experts and layer il + 1's attention now; start reading that layer's misses from NVMe in this window.
         // ec_prefetch returns once the reads are started; the handoff of layer il + 1 (ec_acquire) waits for them.
         const double tp = now_sec();
-        gpu_prefetch_pump(m, il, n, n_output);
+        gpu_prefetch_pump(m, si, n, n_output);
         const double tq = now_sec();
         t_pf += tq - tp;
         if (g->timing >= 2 && il < 128) {

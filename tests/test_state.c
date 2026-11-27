@@ -276,6 +276,7 @@ static void test_repeat(const char *dir, const char *what, int kind, const int *
     // the two visits keep their own state
     if (kind == ARCH_KIND_GDN) assert(memcmp(ma->slots[0].dn_state, ma->slots[1].dn_state, ma->dn_bytes) != 0);
     else assert(memcmp(ma->slots[0].kv_k, ma->slots[1].kv_k, 2 * (size_t)ma->n_head_kv * (size_t)ma->head_dim * 2) != 0);
+    for (int ic = 0; ic < ma->n_caches; ic++) assert(ec_readahead_dropped(ma->caches[ic]) == 0); // the revisit's acquires are in visit order
     printf("state: %s on slots of its own is bit-identical to two layers with its weights (%d batches)\n", what, nb);
     model_free(ma);
     model_free(mb);

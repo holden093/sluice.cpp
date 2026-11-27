@@ -28,11 +28,12 @@
 #define EC_ALLOCATORS 4
 
 typedef struct {
-    int layer, slot, expert;
+    int visit, layer, slot, expert; // visit: the schedule position the read is for (its pending count); layer: whose weights
 } ec_ent;
 
 typedef struct {
-    int layer, expert; // owner, or layer == NIL when free
+    int layer, expert; // owner (a cache-local physical layer), or layer == NIL when free
+    int visit;         // while read ahead or protected: the visit it is held for (an acquire of that visit or a later one ends it)
     int prev, next;    // LRU list links, MRU at head
     int protect; // a resident expert of a layer read ahead: not a victim until an acquire of its layer (or a later one)
     int pinned, fresh, prefetched, ahead; // ahead: read by ec_prefetch_ahead, which only an acquire of this layer or a later one drops
@@ -62,14 +63,14 @@ struct expert_cache {
     long n_ent;              // entries appended so far
     long q_next;             // next unclaimed task
     int q_unfinished;        // tasks appended and not finished
-    int *layer_pend;         // [layer]: unfinished tasks of that layer
+    int *layer_pend;         // [visit]: unfinished tasks of reads for that visit
     int q_demand;            // the queued work is an ec_acquire's own reads (not a prefetch)
     double q_t0, q_acc;      // start of the busy period, and the finished prefetch busy periods not yet added to the stats
     int pf_blocking;         // SLUICE_PREFETCH_BLOCKING: every prefetch call waits for its reads (the old behaviour; test and diagnosis)
     int q_old;               // an ec_prefetch (not ahead) run is queued: its slots are dropped by any acquire, so acquire waits for all
     // Per-layer quota (batches only, see the head comment in expert_cache.h): switched on and off by ec_set_quota, which only the SYCL backend
     // calls (never under the governor); a cache that is never switched on keeps the Y4 rules, a CPU-only build included.
-    int expect;              // the cache-local layer the next acquire is expected to be: the one after the last acquired (wrapping), or what ec_expect_next said
+    int expect;              // the cache-local visit the next acquire is expected to be: the one after the last acquired (wrapping), or what ec_expect_next said
     uint64_t dropped;        // read-ahead slots dropped by acquires that came out of order
     int quota_on;
     const uint64_t **key;    // [layer]: the caller's use key of each expert (model-owned, may be NULL); the quota evicts the lowest key of a layer first
@@ -77,6 +78,7 @@ struct expert_cache {
     int *pr_slot, n_pr;      // slots protected by ec_prefetch_ahead (resident experts of the layers read ahead), until an acquire of their layer
     int fd;
     int n_layers, n_experts;
+    int n_visits, *vlayer, *vcount; // the visits of this cache in schedule order: vlayer[v] the (cache-local) layer visit v uses, vcount[l] how many visits layer l has
     expert_layer_spec *specs;
     uint8_t *mem;
     // Shared-piece mode (ec_use_shared_pieces): mem is NULL and slot s is piece[s / spp] + (s % spp) * slot_bytes.
@@ -184,9 +186,26 @@ static void piece_free(uint8_t *p, size_t bytes) {
 }
 
 expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, int n_experts, const expert_layer_spec *specs) {
+    int *identity = xmalloc((size_t)n_layers * sizeof(int));
+    for (int l = 0; l < n_layers; l++) identity[l] = l;
+    expert_cache *c = ec_create_visits(p, path, bytes, n_layers, n_experts, specs, n_layers, identity);
+    free(identity);
+    return c;
+}
+
+expert_cache *ec_create_visits(pool *p, const char *path, size_t bytes, int n_layers, int n_experts, const expert_layer_spec *specs, int n_visits, const int *visit_layer) {
     expert_cache *c = xcalloc(1, sizeof *c);
     c->pool = p;
     c->n_layers = n_layers;
+    c->n_visits = n_visits;
+    c->vlayer = xmalloc((size_t)n_visits * sizeof(int));
+    c->vcount = xcalloc((size_t)n_layers, sizeof(int));
+    for (int v = 0; v < n_visits; v++) {
+        if (visit_layer[v] < 0 || visit_layer[v] >= n_layers) die("expert cache: visit %d is of layer %d, the cache has %d layers", v, visit_layer[v], n_layers);
+        c->vlayer[v] = visit_layer[v];
+        c->vcount[visit_layer[v]]++;
+    }
+    for (int l = 0; l < n_layers; l++) if (!c->vcount[l]) die("expert cache: layer %d is never visited", l);
     c->n_experts = n_experts;
     c->specs = xmalloc((size_t)n_layers * sizeof *specs);
     memcpy(c->specs, specs, (size_t)n_layers * sizeof *specs);
@@ -245,7 +264,7 @@ expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, i
     c->pf_slot = xmalloc((size_t)max_slots * sizeof(int));
     c->ent_cap = max_slots + 128; // unfinished entries fit: at most one per slot, plus the few a reader has finished out of order
     c->ent = xmalloc((size_t)c->ent_cap * sizeof *c->ent);
-    c->layer_pend = xcalloc((size_t)n_layers, sizeof(int));
+    c->layer_pend = xcalloc((size_t)n_visits, sizeof(int));
     c->layer_n = xcalloc((size_t)n_layers, sizeof(int));
     c->expect = 0;
     c->key = xcalloc((size_t)n_layers, sizeof(*c->key));
@@ -318,6 +337,8 @@ void ec_destroy(expert_cache *c) {
     free(c->pf_slot);
     free(c->ent);
     free(c->layer_pend);
+    free(c->vlayer);
+    free(c->vcount);
     free(c->layer_n);
     free(c->key);
     free(c->pr_slot);
@@ -428,8 +449,9 @@ static void ensure_piece(expert_cache *c, int s) {
 
 // The per-layer quota of a batch: what a layer keeps of the limit after one pinned layer and one layer's acquire reserve, shared by the layers of
 // the cache. Layers holding more than this give up slots first.
-static int quota_of(const expert_cache *c) {
-    const int q = (c->n_slots - 2 * c->n_experts) / c->n_layers;
+// A layer weighs its visits: a layer visited k times of the cache's n_visits keeps k / n_visits of what is left (with one visit each, the same share).
+static int quota_of(const expert_cache *c, int layer) {
+    const int q = (int)((long)(c->n_slots - 2 * c->n_experts) * c->vcount[layer] / c->n_visits);
     return q < 1 ? 1 : q;
 }
 
@@ -442,12 +464,11 @@ static int take_slot(expert_cache *c, int batch) {
     } else {
         s = NIL;
         if (batch && c->quota_on) {
-            const int q = quota_of(c);
             uint64_t best = UINT64_MAX;
             for (int t = c->lru_tail; t != NIL; t = c->slots[t].prev) {
                 const slot *x = &c->slots[t];
                 if (x->prefetched || x->protect) continue;
-                if (c->layer_n[x->layer] <= q) continue;
+                if (c->layer_n[x->layer] <= quota_of(c, x->layer)) continue;
                 const uint64_t h = c->key[x->layer] ? c->key[x->layer][x->expert] : 0;
                 if (s == NIL || h < best) { s = t; best = h; if (!h) break; }
             }
@@ -481,14 +502,14 @@ static void release_slot_memory(expert_cache *c, int s) {
 }
 
 // Frees the prefetched slots nobody has acquired: unmap, back on the free list. Not evictions. Slots read by ec_prefetch_ahead stay when
-// their layer is above upto. Their reads have finished (the caller waited for them).
+// the visit they are read for is above upto. Their reads have finished (the caller waited for them).
 static void drop_prefetched(expert_cache *c, int upto) {
     int w = 0;
     for (int i = 0; i < c->n_pf; i++) {
         const int s = c->pf_slot[i];
         slot *x = &c->slots[s];
         if (!x->prefetched || x->pinned) continue;
-        if (x->ahead && x->layer > upto) { c->pf_slot[w++] = s; continue; }
+        if (x->ahead && x->visit > upto) { c->pf_slot[w++] = s; continue; }
         lru_unlink(c, s);
         c->map[x->layer * c->n_experts + x->expert] = NIL;
         c->layer_n[x->layer]--;
@@ -547,37 +568,37 @@ static void *reader_main(void *arg) {
         pthread_mutex_unlock(&c->rmu);
         load_part(c, e.layer, e.slot, e.expert, (int)(t % 3));
         pthread_mutex_lock(&c->rmu);
-        c->layer_pend[e.layer]--;
+        c->layer_pend[e.visit]--;
         if (--c->q_unfinished == 0 && !c->q_demand) c->q_acc += now_sec() - c->q_t0; // the busy period ends with its last read
-        if (c->layer_pend[e.layer] == 0 || c->q_unfinished == 0) pthread_cond_broadcast(&c->rdone);
+        if (c->layer_pend[e.visit] == 0 || c->q_unfinished == 0) pthread_cond_broadcast(&c->rdone);
     }
     pthread_mutex_unlock(&c->rmu);
     return NULL;
 }
 
 // Queues the reads of n experts of one layer and returns at once. demand: the reads are an ec_acquire's own (the queue must be empty).
-static void q_append(expert_cache *c, int layer, const int *slots, const int *experts, int n, int demand) {
+static void q_append(expert_cache *c, int visit, const int *slots, const int *experts, int n, int demand) {
     if (n <= 0) return;
     pthread_mutex_lock(&c->rmu);
     if (c->q_unfinished == 0) {
         c->q_demand = demand;
         c->q_t0 = now_sec();
     } else if (demand) die("expert cache: demand reads queued behind prefetch reads");
-    for (int i = 0; i < n; i++) c->ent[(c->n_ent++) % c->ent_cap] = (ec_ent){layer, slots[i], experts[i]};
+    for (int i = 0; i < n; i++) c->ent[(c->n_ent++) % c->ent_cap] = (ec_ent){visit, c->vlayer[visit], slots[i], experts[i]};
     c->q_unfinished += 3 * n;
-    c->layer_pend[layer] += 3 * n;
+    c->layer_pend[visit] += 3 * n;
     pthread_cond_broadcast(&c->rwake);
     pthread_mutex_unlock(&c->rmu);
 }
 
-// Blocks until the queued reads of layers 0..upto have finished (upto < 0: all of them). Returns the time spent blocked.
+// Blocks until the queued reads of visits 0..upto have finished (upto < 0: all of them). Returns the time spent blocked.
 static double q_wait(expert_cache *c, int upto) {
     pthread_mutex_lock(&c->rmu);
     const double t = now_sec();
     for (;;) {
         int busy = 0;
         if (upto < 0) busy = c->q_unfinished > 0;
-        else for (int l = 0; l <= upto && l < c->n_layers && !busy; l++) busy = c->layer_pend[l] > 0;
+        else for (int l = 0; l <= upto && l < c->n_visits && !busy; l++) busy = c->layer_pend[l] > 0;
         if (!busy) break;
         pthread_cond_wait(&c->rdone, &c->rmu);
     }
@@ -597,9 +618,13 @@ static void q_fold(expert_cache *c, double blocked) {
 
 void ec_set_key(expert_cache *c, int layer, const uint64_t *key) { c->key[layer] = key; }
 
+int ec_n_visits(const expert_cache *c) { return c->n_visits; }
+
+int ec_layer_quota(const expert_cache *c, int layer) { return quota_of(c, layer); }
+
 void ec_set_quota(expert_cache *c, int on) { c->quota_on = on != 0; }
 
-void ec_expect_next(expert_cache *c, int layer) { c->expect = layer; }
+void ec_expect_next(expert_cache *c, int visit) { c->expect = visit; }
 
 uint64_t ec_readahead_dropped(const expert_cache *c) { return c->dropped; }
 
@@ -608,14 +633,15 @@ void ec_prefetch_wait(expert_cache *c) {
     c->q_old = 0;
 }
 
-void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch, expert_ptrs *out) {
-    // The reads of this layer (and of earlier ones, whose unused slots are dropped below) must have finished; an ec_prefetch run is dropped
-    // wholesale, so all of it must. Reads of later layers (ec_prefetch_ahead) go on.
-    q_fold(c, q_wait(c, c->q_old ? -1 : layer));
+void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch, expert_ptrs *out) {
+    const int layer = c->vlayer[visit]; // whose weights; the visit is the position in the order
+    // The reads of this visit (and of earlier ones, whose unused slots are dropped below) must have finished; an ec_prefetch run is dropped
+    // wholesale, so all of it must. Reads of later visits (ec_prefetch_ahead) go on.
+    q_fold(c, q_wait(c, c->q_old ? -1 : visit));
     if (c->q_old && c->q_unfinished == 0) c->q_old = 0;
     if (c->n_pinned) die("ec_acquire with experts still pinned");
     c->in_batch = in_batch;
-    if (layer != c->expect) {
+    if (visit != c->expect) {
         // Out of order (model_preload acquires only layers with picks; a decode that starts anywhere): the room rule of the read-ahead calls
         // assumed another layer was next. Drop all read-ahead slots and protections, so this acquire sees the cache minus nothing held.
         q_fold(c, q_wait(c, -1));
@@ -639,13 +665,13 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
         for (int i = 0; i < c->n_pr; i++) c->slots[c->pr_slot[i]].protect = 0;
         c->n_pr = 0;
     }
-    c->expect = layer + 1 >= c->n_layers ? 0 : layer + 1;
-    { // the protection of the resident experts of this layer and the earlier ones ends here
+    c->expect = visit + 1 >= c->n_visits ? 0 : visit + 1;
+    { // the protection of the resident experts held for this visit and the earlier ones ends here
         int w = 0;
         for (int i = 0; i < c->n_pr; i++) {
             slot *x = &c->slots[c->pr_slot[i]];
             if (!x->protect) continue;
-            if (x->layer <= layer) { x->protect = 0; continue; }
+            if (x->visit <= visit) { x->protect = 0; continue; }
             c->pr_slot[w++] = c->pr_slot[i];
         }
         c->n_pr = w;
@@ -677,7 +703,7 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
         }
     }
     // Prefetched experts this layer did not use are dropped; their slots keep their pages for the next load.
-    if (c->n_pf) drop_prefetched(c, layer);
+    if (c->n_pf) drop_prefetched(c, visit);
     if (nmiss) q_fold(c, q_wait(c, -1)); // our own reads go behind none: the queue is empty (take_slot below also skips slots still being read)
     reserve_for(c, nmiss);
     for (int m = 0; m < nmiss; m++) {
@@ -696,7 +722,7 @@ void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch,
         struct load_ctx l = {c, layer, miss_slot, miss_expert};
         double t0 = now_sec();
         if (in_batch) {
-            q_append(c, layer, miss_slot, miss_expert, nmiss, 1);
+            q_append(c, visit, miss_slot, miss_expert, nmiss, 1);
             q_wait(c, -1);
         } else pool_run(c->pool, pool_task, &l, nmiss * 3);
         c->stats.io_seconds += now_sec() - t0;
@@ -728,14 +754,15 @@ void ec_release(expert_cache *c) {
         slot *x = &c->slots[s];
         x->pinned = 0;
         // A batch load is the next victim, unless its layer is under its quota: then it is kept like any used expert.
-        if (x->fresh && c->in_batch && !(c->quota_on && c->layer_n[x->layer] <= quota_of(c))) lru_push_cold(c, s);
+        if (x->fresh && c->in_batch && !(c->quota_on && c->layer_n[x->layer] <= quota_of(c, x->layer))) lru_push_cold(c, s);
         else lru_push_mru(c, s);
     }
     c->n_pinned = 0;
 }
 
 // Picks the slots for the absent experts of ids (room permitting), fills the tables, queues the reads and returns. ahead: ec_prefetch_ahead.
-static void prefetch_impl(expert_cache *c, int layer, const int *ids, int n, int ahead) {
+static void prefetch_impl(expert_cache *c, int visit, const int *ids, int n, int ahead) {
+    const int layer = c->vlayer[visit];
     // Slots read ahead and not yet used, and protected ones: count them (they are not victims), forget the records of ones that left.
     int n_out = 0, n_prot = 0, w = 0;
     for (int i = 0; i < c->n_pf; i++) {
@@ -760,7 +787,7 @@ static void prefetch_impl(expert_cache *c, int layer, const int *ids, int n, int
         // Then the acquire that follows (after the pinned layer's release) always has n_experts slots that are free or victims: its hits are
         // among the held ones, its misses find slots that are neither read ahead nor protected. A call with no budget reads and protects
         // nothing (the depth falls by itself); a call for the next acquire itself needs no reserve (nothing is held beyond it).
-        room = c->n_slots - c->n_pinned - n_out - n_prot - (layer == c->expect ? 0 : c->n_experts);
+        room = c->n_slots - c->n_pinned - n_out - n_prot - (visit == c->expect ? 0 : c->n_experts);
         // Present experts of this layer, in ids order, as far as the budget goes: to the MRU end, and protected until an acquire of their layer
         // (a later call for a farther layer must not take them); the rest stay ordinary victims.
         for (int i = 0; i < n && room > 0; i++) {
@@ -768,7 +795,8 @@ static void prefetch_impl(expert_cache *c, int layer, const int *ids, int n, int
             if (s == NIL || c->slots[s].pinned || c->slots[s].prefetched) continue;
             lru_unlink(c, s);
             lru_push_mru(c, s);
-            if (!c->slots[s].protect) { c->slots[s].protect = 1; c->pr_slot[c->n_pr++] = s; room--; }
+            if (!c->slots[s].protect) { c->slots[s].protect = 1; c->slots[s].visit = visit; c->pr_slot[c->n_pr++] = s; room--; }
+            else if (c->slots[s].visit < visit) c->slots[s].visit = visit; // held for a later visit of the layer too
         }
     } else {
         // ec_prefetch (the classic path): the rule of the Y4 build. Present experts go to the MRU end first, so take_slot cannot evict one of them
@@ -794,7 +822,7 @@ static void prefetch_impl(expert_cache *c, int layer, const int *ids, int n, int
         const int e = ids[i];
         if (c->map[layer * c->n_experts + e] != NIL) continue;
         const int s = take_slot(c, 1);
-        c->slots[s] = (slot){.layer = layer, .expert = e, .prev = NIL, .next = NIL, .fresh = 1, .prefetched = 1, .ahead = ahead, .protect = 0, .paged = 1};
+        c->slots[s] = (slot){.layer = layer, .visit = visit, .expert = e, .prev = NIL, .next = NIL, .fresh = 1, .prefetched = 1, .ahead = ahead, .protect = 0, .paged = 1};
         c->layer_n[layer]++;
         c->map[layer * c->n_experts + e] = s;
         lru_push_mru(c, s);
@@ -805,7 +833,7 @@ static void prefetch_impl(expert_cache *c, int layer, const int *ids, int n, int
     if (!nload) return;
     const expert_layer_spec *sp = &c->specs[layer];
     if (!ahead) c->q_old = 1;
-    q_append(c, layer, load_slot, load_expert, nload, 0);
+    q_append(c, visit, load_slot, load_expert, nload, 0);
     for (int m = 0; m < nload; m++) {
         const int e = load_expert[m];
         c->stats.prefetch_bytes += aligned_span(sp->gate_off + (uint64_t)e * sp->gate_bytes, sp->gate_bytes) +
@@ -816,15 +844,15 @@ static void prefetch_impl(expert_cache *c, int layer, const int *ids, int n, int
     if (c->pf_blocking) ec_prefetch_wait(c);
 }
 
-void ec_prefetch(expert_cache *c, int layer, const int *ids, int n) {
+void ec_prefetch(expert_cache *c, int visit, const int *ids, int n) {
     ec_prefetch_wait(c); // one run at a time; drop_prefetched frees slots the last run was filling
     drop_prefetched(c, INT_MAX);
-    prefetch_impl(c, layer, ids, n, 0);
+    prefetch_impl(c, visit, ids, n, 0);
 }
 
-void ec_prefetch_ahead(expert_cache *c, int layer, const int *ids, int n) {
+void ec_prefetch_ahead(expert_cache *c, int visit, const int *ids, int n) {
     if (c->q_old) ec_prefetch_wait(c); // an ec_prefetch run is not mixed with these
-    prefetch_impl(c, layer, ids, n, 1);
+    prefetch_impl(c, visit, ids, n, 1);
 }
 
 // Shared mode: empties every live piece above the kept ones. All the tables that name its slots are cleared

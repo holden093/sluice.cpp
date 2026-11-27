@@ -129,6 +129,8 @@ struct model {
     expert_cache **caches;
     int n_caches;
     int *layer_cache, *layer_local; // per layer: pool index, index within pool
+    int *visit_cache, *visit_local; // per schedule position: its pool and its index among that pool's visits (what the cache is asked for: ec_acquire's visit)
+    int *layer_visit0;              // per layer: the visit index (within its pool) of its first visit
     double *cache_share;            // per pool, share of the model
     void (*tick)(void *);
     void *tick_ctx;

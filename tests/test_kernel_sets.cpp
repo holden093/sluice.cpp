@@ -10,6 +10,7 @@ extern "C" {
 #include "sycl/gpu_sycl_test.h"
 
 #include <assert.h>
+#include <malloc.h>
 #include <initializer_list>
 #include <stdio.h>
 #include <string.h>
@@ -79,6 +80,7 @@ static void dispatch(void) {
 // The handoff's per-expert arrays and the prefetch candidates are as long as the model's expert count (the group start offsets one more), so a model with
 // more experts than the stack arrays this replaced would have held gets arrays that long; a short allocation fails here, without a sanitizer.
 static void scratch(void) {
+    // the arrays the backend allocates are as long as that (glibc's usable size is at least the request, and a short request shows)
     for (int e : {8, 60, 256, 300}) {
         model m = fake(8, e, 16, 2, 256);
         const gpu_scratch_sizes z = gpu_sycl_scratch_sizes(&m);
@@ -87,6 +89,19 @@ static void scratch(void) {
             fprintf(stderr, "scratch arrays for %d experts: count %zu group_of %zu uniq %zu start %zu fill %zu cand %zu ptrs %zu\n", e, z.count, z.group_of, z.uniq, z.start, z.fill, z.cand, z.ptrs);
             exit(1);
         }
+    }
+    for (int e : {8, 256, 300}) {
+        model m = fake(8, e, 16, 2, 256);
+        gpu_scratch s = gpu_sycl_scratch_new(&m);
+        const size_t E = (size_t)e, I = sizeof(int);
+        const struct { const void *p; size_t want; const char *name; } arr[] = {{s.count, E * I, "count"}, {s.group_of, E * I, "group_of"}, {s.uniq, E * I, "uniq"}, {s.start, (E + 1) * I, "start"},
+                                                                                {s.fill, E * I, "fill"}, {s.cand, E * I, "cand"}, {s.ptrs, E * sizeof(expert_ptrs), "ptrs"}};
+        for (const auto &a : arr)
+            if (malloc_usable_size((void *)a.p) < a.want) {
+                fprintf(stderr, "scratch array %s for %d experts: %zu bytes usable, %zu needed\n", a.name, e, malloc_usable_size((void *)a.p), a.want);
+                exit(1);
+            }
+        gpu_sycl_scratch_free(&s);
     }
     puts("gpu buffers: the handoff arrays and prefetch candidates are n_expert long (the group starts n_expert + 1), for 8 to 300 experts");
 }

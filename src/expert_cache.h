@@ -40,11 +40,19 @@ typedef struct {
     size_t pool_bytes, used_bytes; // totals, filled by model_expert_stats
 } expert_stats;
 
+// One visit per layer, in layer order (the plain schedule).
 expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, int n_experts, const expert_layer_spec *specs);
+// The cache's visits in schedule order: visit_layer[v] is the cache-local layer (0..n_layers-1, an index into specs) the v-th visit of this cache uses; a layer may
+// appear more than once (a revisit) and every layer must appear. Requests name a visit: it gives the order (what an acquire waits for, drops and releases,
+// what is expected next) while the layer gives the weights, the slot map and the quota identity. A layer visited k times of n_visits weighs k / n_visits in the quota.
+expert_cache *ec_create_visits(pool *p, const char *path, size_t bytes, int n_layers, int n_experts, const expert_layer_spec *specs, int n_visits, const int *visit_layer);
+int ec_n_visits(const expert_cache *c);
+// The per-layer quota of a batch for a cache-local layer, at the cache's current size: (slots - 2 * experts) * visits of the layer / visits of the cache, at least 1 (for tests).
+int ec_layer_quota(const expert_cache *c, int layer);
 void ec_destroy(expert_cache *c);
 
-// ids must hold unique experts. Fills out[i] for ids[i].
-void ec_acquire(expert_cache *c, int layer, const int *ids, int n, int in_batch, expert_ptrs *out);
+// ids must hold unique experts. Fills out[i] for ids[i]. The experts of visit (a cache-local visit index; the layer when every layer is visited once).
+void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch, expert_ptrs *out);
 void ec_release(expert_cache *c);
 
 // Reads candidate experts ahead of time, without pinning them. ids are the experts of
@@ -58,7 +66,7 @@ void ec_release(expert_cache *c);
 // their pages for the next load: releasing pages of memory the GPU imports stalls its next job.
 // Kept pages are not counted in slots_used. Only the
 // decoding thread calls it, like the rest of the cache.
-void ec_prefetch(expert_cache *c, int layer, const int *ids, int n);
+void ec_prefetch(expert_cache *c, int visit, const int *ids, int n);
 // Waits until every queued prefetch read has finished (no-op if none is in flight). ec_prefetch, ec_set_slots, ec_flush_frees and
 // ec_destroy call it first; ec_acquire waits for the reads of its own layer and the earlier ones (all of them after an ec_prefetch).
 void ec_prefetch_wait(expert_cache *c);
@@ -72,7 +80,7 @@ void ec_prefetch_wait(expert_cache *c);
 // or neither read ahead nor protected": the acquire is for the expected layer, at any cache size from n_experts slots and any depth; an acquire
 // of another layer drops everything read ahead and protected first (counted by ec_readahead_dropped), so it finds the whole cache. With no
 // budget a call reads and protects nothing.
-void ec_prefetch_ahead(expert_cache *c, int layer, const int *ids, int n);
+void ec_prefetch_ahead(expert_cache *c, int visit, const int *ids, int n);
 // The caller's ordering key of one layer's experts (n_experts entries, owned by the caller, read live, may be NULL; higher = more worth keeping):
 // during batches the quota takes the lowest-key expert of an over-quota layer first, ties by LRU. This is the only order the cache keeps; the
 // SYCL backend uses the same key to order its read-ahead candidates. Without a key every expert counts 0, so it is the coldest first.
@@ -84,7 +92,7 @@ void ec_set_quota(expert_cache *c, int on);
 // rule of ec_prefetch_ahead gives the call for that layer the full room and reserves a layer for calls beyond it. The SYCL backend calls it with 0
 // before the first read-ahead call of a batch. An acquire of any other layer first waits for all reads and drops every slot read ahead by
 // ec_prefetch_ahead and every protection, so the rule holds whatever the order of acquires.
-void ec_expect_next(expert_cache *c, int layer);
+void ec_expect_next(expert_cache *c, int visit);
 // Read-ahead slots dropped by acquires that came out of order (0 in normal passes). Printed at ec_destroy under SLUICE_GPU_TIMING.
 uint64_t ec_readahead_dropped(const expert_cache *c);
 
