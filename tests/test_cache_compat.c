@@ -54,17 +54,7 @@ int main(int argc, char **argv) {
     write_model(path, &c);
     gguf *g;
     model *m = load(path, &g);
-    // The file's identity is a hash of the whole (small) GGUF, whose float weights a compiler that fuses multiply-adds (-ffp-contract) rounds in the last place
-    // differently: the check uses the identity the file carries (bytes 24..31 of its header) instead of this build's own, which the writing run in the same
-    // build gives (tests/test_cache_compat.c --write). The file format, cells and checkpoints are what the test is about.
-    uint64_t identity = gguf_identity(g);
-    if (!write) {
-        FILE *h = fopen(pc_file, "rb");
-        uint8_t hdr[32];
-        assert(h && fread(hdr, 1, sizeof hdr, h) == sizeof hdr);
-        fclose(h);
-        memcpy(&identity, hdr + 24, 8);
-    }
+    const uint64_t identity = gguf_identity(g); // the same small GGUF in every build (tests/synth_gguf.h rounds its weights compiler-independently)
     int ids[N_PROMPT];
     prompt(ids, 0);
     float *lg = xaligned((size_t)model_n_vocab(m) * 4), *want = xaligned((size_t)model_n_vocab(m) * 4);

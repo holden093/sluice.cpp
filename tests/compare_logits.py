@@ -17,9 +17,13 @@ import array
 import math
 import sys
 
-N_VOCAB = 248320
-N_EMBD = 2048
-N_ROUTED = 8
+# The dumps carry no dimensions, so the model's are named here: the defaults are Qwen3.6-35B-A3B (the model the reference test runs); another model sets
+# SLUICE_N_VOCAB, SLUICE_N_EMBD and SLUICE_N_ROUTED (experts per token). The thresholds below do not depend on them.
+import os
+
+N_VOCAB = int(os.environ.get("SLUICE_N_VOCAB", 248320))
+N_EMBD = int(os.environ.get("SLUICE_N_EMBD", 2048))
+N_ROUTED = int(os.environ.get("SLUICE_N_ROUTED", 8))
 
 # Allowed shortfall against the measured noise floor.
 MARGIN_ROUTING = 0.05

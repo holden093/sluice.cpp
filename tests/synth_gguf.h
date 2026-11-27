@@ -126,7 +126,8 @@ SYN float *ones(int n, int salt, const char *name) {
     float *v = malloc((size_t)n * 4);
     assert(v);
     seed_name(name, salt);
-    for (int i = 0; i < n; i++) v[i] = 1.0f + 0.2f * rnd();
+    // the product goes through a volatile so no compiler fuses it with the add (-ffp-contract): the file's bytes, and so its model identity, are the same whichever compiler builds the test
+    for (int i = 0; i < n; i++) { volatile float t = 0.2f * rnd(); v[i] = 1.0f + t; }
     return v;
 }
 

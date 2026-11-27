@@ -540,6 +540,7 @@ gpu *gpu_create(model *m) {
         check_type(l->gate_inp.t->type, "router");
         check_type(l->gate_inp_shexp.t->type, "shared expert gate");
         if (l->up_shexp.n_out > FS) FS = l->up_shexp.n_out;
+        if (l->up_shexp.n_out % 64) die("the GPU backend cannot run this model: its shared expert width in layer %d is %d, not a multiple of 64 (use --cpu)", il, l->up_shexp.n_out); // batch kernels read n_in in 64s (kernels.cpp:1668)
         if (l->type_gate == T_Q8_0 || l->type_up == T_Q8_0 || l->type_down == T_Q8_0 || l->type_gate != l->type_up) die("--gpu: unexpected expert types in layer %d", il);
         if (l->gate_inp.t->type != T_F32 || l->gate_inp_shexp.t->type != T_F32) die("--gpu: layer %d router weights are not F32", il);
     }

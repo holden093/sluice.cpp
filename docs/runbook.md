@@ -264,6 +264,7 @@ Set a switch in front of the command, for example `SLUICE_GPU_TIMING=1 build/slu
 | `error: --bench-fill-context makes results meaningless, so it cannot be used with --dump-*` | Incompatible options. | Drop one. |
 | `error: --draft-max N is above the limit of 62: ...` | Verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported. | Use `--draft-max` 62 or less (1 is the useful value on code). |
 | `error: --draft-max needs a model with one MTP block, found N` | The model has no single MTP block. | Use the tested model, or drop `--draft-max`. |
+| `error: --draft-max needs draft operations, which architecture X does not have (use --draft-max 0)` | The model's architecture has no draft operations (no drafting). | Drop `--draft-max`; the model decodes without drafting. |
 | `warning: mlock2 failed (<reason>), memory can be swapped` | The locked-memory limit is too low. | Raise the limit with `ulimit -l`, or accept swapping. |
 | `error: mlock2 expert slot: <reason>` | The cache could not lock a slot. | Raise the locked-memory limit. |
 | `error: out of memory allocating N bytes` | The system cannot give the memory. | Lower `--cache-mib`, `-c` or `-b`, or free memory. |

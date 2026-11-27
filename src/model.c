@@ -93,35 +93,45 @@ static int sched_is_identity(const model *m) {
     return 1;
 }
 
-// The kernel sets of the GPU backend. qwen35moe's: top-8 routing and combine (kernels_misc.cpp, at most 256 experts), attention with 8 query heads per KV
-// head of 256 dims (kernels_attn.cpp). A new set is a new line here and the kernels it names.
+// The kernel sets of the GPU backend. qwen35moe's: top-8 routing and combine (kernels_misc.cpp, 8 to 256 experts), attention with 8 query heads per KV
+// head of 256 dims (kernels_attn.cpp), hidden size up to 2048 (fused rmsnorm+quant), DeltaNet state 128. A new set is a new line here and the kernels it names.
 static const gpu_impl gpu_impls[] = {
-    {"qwen35moe: top-8 routing, 8 query heads per KV head, head size 256", 8, 256, 8, 256},
+    {"qwen35moe: top-8 routing, 8 query heads per KV head, head size 256", .n_used = 8, .min_experts = 8, .max_experts = 256, .group = 8, .head_dim = 256,
+     .max_embd = 2048, .embd_multiple = 512, .ssm_state = 128, .min_conv = 2, .max_conv = 8},
 };
 
-// The set that runs this model on the GPU, or NULL with, in why, the first count the (first) set does not take.
-const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
+// 1 when the set takes the model; else 0 and, in why, the first thing it does not take.
+static int impl_fits(const gpu_impl *g, const model *m, char *why, size_t cap) {
     const int group = m->n_head / m->n_head_kv;
-    const gpu_impl *first = &gpu_impls[0];
-    for (size_t i = 0; i < sizeof gpu_impls / sizeof *gpu_impls; i++) {
-        const gpu_impl *g = &gpu_impls[i];
-        if (m->n_used == g->n_used && m->n_expert <= g->max_experts && group == g->group && m->head_dim == g->head_dim) return g;
-    }
-    if (m->n_used != first->n_used) snprintf(why, cap, "it routes %d experts per token, the GPU backend is built for %d", m->n_used, first->n_used);
-    else if (m->n_expert > first->max_experts) snprintf(why, cap, "it has %d experts per layer, the GPU backend handles at most %d", m->n_expert, first->max_experts);
-    else if (group != first->group) snprintf(why, cap, "it has %d query heads per KV head, the GPU backend is built for %d", group, first->group);
-    else snprintf(why, cap, "its head size is %d, the GPU backend is built for %d", m->head_dim, first->head_dim);
+    if (m->n_used != g->n_used) snprintf(why, cap, "it routes %d experts per token, the GPU backend is built for %d", m->n_used, g->n_used);
+    else if (m->n_expert > g->max_experts) snprintf(why, cap, "it has %d experts per layer, the GPU backend handles at most %d", m->n_expert, g->max_experts);
+    else if (m->n_expert < g->min_experts) snprintf(why, cap, "it has %d experts per layer, the GPU backend needs at least %d", m->n_expert, g->min_experts);
+    else if (group != g->group) snprintf(why, cap, "it has %d query heads per KV head, the GPU backend is built for %d", group, g->group);
+    else if (m->head_dim != g->head_dim) snprintf(why, cap, "its head size is %d, the GPU backend is built for %d", m->head_dim, g->head_dim);
+    else if (m->n_embd > g->max_embd) snprintf(why, cap, "its hidden size is %d, the GPU backend handles at most %d", m->n_embd, g->max_embd);
+    else if (m->n_embd % g->embd_multiple) snprintf(why, cap, "its hidden size %d is not a multiple of %d, which the GPU backend needs", m->n_embd, g->embd_multiple);
+    else if (m->n_ff % g->embd_multiple) snprintf(why, cap, "its expert width %d is not a multiple of %d, which the GPU backend needs", m->n_ff, g->embd_multiple);
+    else if (m->ssm_state && m->ssm_state != g->ssm_state) snprintf(why, cap, "its DeltaNet state size is %d, the GPU backend is built for %d", m->ssm_state, g->ssm_state);
+    else if (m->ssm_state && m->ssm_inner != m->ssm_vheads * m->ssm_state) snprintf(why, cap, "its DeltaNet inner size %d is not %d heads of %d", m->ssm_inner, m->ssm_vheads, m->ssm_state);
+    else if (m->ssm_state && (m->ssm_kernel < g->min_conv || m->ssm_kernel > g->max_conv)) snprintf(why, cap, "its DeltaNet conv width is %d, the GPU backend handles %d to %d", m->ssm_kernel, g->min_conv, g->max_conv);
+    else return 1;
+    return 0;
+}
+
+// The set that runs this model on the GPU, or NULL with, in why, the first thing the (first) set does not take.
+const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
+    for (size_t i = 0; i < sizeof gpu_impls / sizeof *gpu_impls; i++)
+        if (impl_fits(&gpu_impls[i], m, why, cap)) return &gpu_impls[i];
     return NULL;
 }
 
 // 1 when a GPU kernel set and the layer schedule fit the model; else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
-    if (!gpu_impl_for(m, why, cap)) return 0;
     if (!sched_is_identity(m)) {
         snprintf(why, cap, "its layer schedule is not each layer once, in order, which is all the GPU backend runs");
         return 0;
     }
-    return 1;
+    return gpu_impl_for(m, why, cap) != NULL;
 }
 
 // True if no decode of this model falls back to the CPU, which reads the expert slots as the GGUF file stores them: the --dump-attn
@@ -234,6 +244,19 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     char arch_err[256];
     const arch_desc *arch = p->arch_override ? p->arch_override : arch_from_gguf(g, arch_err, sizeof arch_err);
     if (!arch) die("%s", arch_err);
+    arch_params ap;
+    arch->read_params(arch, g, &ap);
+    // Drafting is optional per architecture: without draft ops, or without the blocks they need, --draft-max > 0 is refused (not clamped to 0). Before the
+    // thread pool, the file and any allocation.
+    if (p->mtp) {
+        if (!arch->draft) die("--draft-max needs draft operations, which architecture %s does not have (use --draft-max 0)", arch->name);
+        if (ap.n_mtp != (uint32_t)arch->draft->blocks) {
+            char need[32];
+            if (arch->draft->blocks == 1) snprintf(need, sizeof need, "one MTP block");
+            else snprintf(need, sizeof need, "%d MTP blocks", arch->draft->blocks);
+            die("--draft-max needs a model with %s, found %u", need, ap.n_mtp);
+        }
+    }
 #ifdef SLUICE_SYCL
     // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are pieces: locked
     // anonymous mappings imported once (map_shared); without one this is the plain map_locked behavior.
@@ -251,8 +274,6 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->n_ctx = p->n_ctx;
     m->n_ubatch = p->n_ubatch;
 
-    arch_params ap;
-    m->arch->read_params(m->arch, g, &ap);
     m->n_embd = ap.n_embd;
     m->n_expert = ap.n_expert;
     m->n_ff = ap.n_ff;
@@ -301,7 +322,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     for (int i = 0; i < m->n_sched; i++) layer_kind[m->sched[i].physical] = m->sched[i].kind;
 
     m->mtp = p->mtp;
-    if (m->mtp && n_mtp != 1) die("--draft-max needs a model with one MTP block, found %u", n_mtp);
+    if (m->mtp) m->draft = m->arch->draft;
     m->head = m->n_layer;
     m->conv_bytes = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
     m->dn_bytes = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
@@ -407,18 +428,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 
     m->output_norm = load_f32(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT_NORM));
     load_matrix(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT), &m->output);
-    if (m->mtp) {
-        arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_EH_PROJ);
-        load_matrix(m, fd, g, buf, &m->eh_proj);
-        arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_ENORM);
-        m->enorm = load_f32(m, fd, g, buf);
-        arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_HNORM);
-        m->hnorm = load_f32(m, fd, g, buf);
-        arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_SHARED_HEAD_NORM);
-        m->shared_head_norm = load_f32(m, fd, g, buf);
-        m->mtp_pending = xcalloc((size_t)m->n_embd, sizeof(float));
-        m->mtp_rows = xaligned((size_t)(p->n_ubatch + 1) * (size_t)m->n_embd * sizeof(float));
-    }
+    if (m->draft) m->draft->load(m, fd, g, p->n_ubatch);
 
     create_caches(m, path, p->expert_cache_bytes, specs);
 #ifdef SLUICE_SYCL
@@ -469,8 +479,7 @@ void model_free(model *m) {
     free(m->head_used);
     free(m->rope_table);
     free(m->kv_tokens);
-    free(m->mtp_pending);
-    free(m->mtp_rows);
+    if (m->draft) m->draft->free(m);
     free_snapshots(m);
     for (int il = 0; il < m->n_load; il++) {
         layer *l = &m->layers[il];
@@ -536,8 +545,7 @@ void model_reset(model *m) {
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->recurrent) state_ops_for(m->slots[i].kind)->reset(m, &m->slots[i]);
     m->n_past = 0;
     m->n_kept = 0;
-    m->mtp_past = 0;
-    if (m->mtp) memset(m->mtp_pending, 0, (size_t)m->n_embd * sizeof(float));
+    if (m->draft) m->draft->reset(m);
 }
 
 static int piece_log(void) {
@@ -732,7 +740,7 @@ void model_rollback(model *m, int n) {
     for (int i = 0; i < m->n_slots; i++)
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->recurrent) state_ops_for(m->slots[i].kind)->restore(m, &m->slots[i], n);
     m->n_past -= n;
-    m->mtp_past = m->mtp ? m->n_past : 0;
+    if (m->draft) m->draft->rollback(m);
     m->n_kv_valid = m->n_past;
     m->n_kept = 0;
     m->n_h = 0;
@@ -748,7 +756,7 @@ struct model_state {
 model_state *model_state_new(const model *m) {
     model_state *s = xcalloc(1, sizeof *s);
     s->tokens = xmalloc((size_t)m->n_ctx * sizeof(int));
-    s->bytes = (size_t)m->n_recurrent * (m->conv_bytes + m->dn_bytes) + (m->mtp ? (size_t)m->n_embd * sizeof(float) : 0); // the sum of the recurrent kinds' fixed_bytes
+    s->bytes = (size_t)m->n_recurrent * (m->conv_bytes + m->dn_bytes) + (m->draft ? m->draft->state_bytes(m) : 0); // the sum of the recurrent kinds' fixed_bytes
     s->data = xaligned(s->bytes);
     return s;
 }
@@ -770,7 +778,7 @@ void model_state_save(const model *m, model_state *s) {
         ops->save(m, st, p);
         p += ops->fixed_bytes(m);
     }
-    if (m->mtp) memcpy(p, m->mtp_pending, (size_t)m->n_embd * sizeof(float));
+    if (m->draft) m->draft->state_save(m, p);
 }
 
 void *model_state_data(const model_state *s, size_t *bytes) {
@@ -837,10 +845,7 @@ int model_state_load(model *m, const model_state *s) {
         ops->load(m, st, p);
         p += ops->fixed_bytes(m);
     }
-    if (m->mtp) {
-        memcpy(m->mtp_pending, p, (size_t)m->n_embd * sizeof(float));
-        m->mtp_past = s->n_past;
-    }
+    if (m->draft) m->draft->state_load(m, p, s->n_past);
     m->n_past = s->n_past;
     m->n_kept = 0;
     m->n_h = 0;
@@ -854,7 +859,7 @@ void model_bench_fill_context(model *m, int n_cells) {
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->cell_fill) state_ops_for(m->slots[i].kind)->cell_fill(m, &m->slots[i], m->n_past, n_cells);
     for (int r = m->n_past; r < n_cells; r++) m->kv_tokens[r] = m->kv_tokens[r % m->n_past];
     m->n_past = n_cells;
-    m->mtp_past = m->mtp ? n_cells : 0;
+    if (m->draft) m->draft->fill(m, n_cells);
     m->n_kv_valid = n_cells;
     m->n_kept = 0;
 }
@@ -1863,18 +1868,18 @@ static void mtp_forward(model *m, const int *tokens, const float *h_in, int n, f
     m->t.mtp += now_sec() - t0;
 }
 
-void model_mtp_step(model *m, int tok, const float *h_in, float *logits, float *h_out) {
+static void mtp_step(model *m, int tok, const float *h_in, float *logits, float *h_out) {
     float *in = xaligned((size_t)m->n_embd * sizeof(float));
     memcpy(in, h_in, (size_t)m->n_embd * sizeof(float));
     mtp_forward(m, &tok, in, 1, h_out, logits);
     free(in);
 }
 
-void model_mtp_rewind(model *m) { m->mtp_past = m->n_past; }
+static void mtp_rewind(model *m) { m->mtp_past = m->n_past; }
 
-const float *model_mtp_pending_h(const model *m) { return m->mtp_pending; }
+static const float *mtp_pending_h(const model *m) { return m->mtp_pending; }
 
-void model_mtp_catchup(model *m, const int *tokens, const float *h_in, int n, const float *h_next) {
+static void mtp_catchup(model *m, const int *tokens, const float *h_in, int n, const float *h_next) {
     // Accepted rows only reach here, after the caller rolled back the rest.
     m->mtp_past = m->n_past - n;
     float *h_out = xaligned((size_t)n * (size_t)m->n_embd * sizeof(float));
@@ -1883,16 +1888,68 @@ void model_mtp_catchup(model *m, const int *tokens, const float *h_in, int n, co
     memcpy(m->mtp_pending, h_next, (size_t)m->n_embd * sizeof(float));
 }
 
-void model_decode(model *m, const int *tokens, int n, float *logits_out) {
-    if (!m->mtp) {
-        model_decode_rows(m, tokens, n, 1, 0);
-        model_row_logits(m, 0, logits_out);
-        return;
-    }
+// The decode that keeps the head in step: the main model's rows, then the head over the accepted tokens with the previous pending hidden state.
+static void mtp_decode(model *m, const int *tokens, int n, float *logits_out) {
     const size_t D = (size_t)m->n_embd;
     model_decode_rows(m, tokens, n, n, 0);
     model_row_logits(m, n - 1, logits_out);
     memcpy(m->mtp_rows, m->mtp_pending, D * sizeof(float));
     for (int t = 0; t < n; t++) memcpy(m->mtp_rows + (size_t)(t + 1) * D, model_row_h(m, t), D * sizeof(float));
-    model_mtp_catchup(m, tokens, m->mtp_rows, n, m->mtp_rows + (size_t)n * D);
+    mtp_catchup(m, tokens, m->mtp_rows, n, m->mtp_rows + (size_t)n * D);
+}
+
+static void mtp_load(model *m, int fd, const gguf *g, int n_ubatch) {
+    char buf[128];
+    arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_EH_PROJ);
+    load_matrix(m, fd, g, buf, &m->eh_proj);
+    arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_ENORM);
+    m->enorm = load_f32(m, fd, g, buf);
+    arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_HNORM);
+    m->hnorm = load_f32(m, fd, g, buf);
+    arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_SHARED_HEAD_NORM);
+    m->shared_head_norm = load_f32(m, fd, g, buf);
+    m->mtp_pending = xcalloc((size_t)m->n_embd, sizeof(float));
+    m->mtp_rows = xaligned((size_t)(n_ubatch + 1) * (size_t)m->n_embd * sizeof(float));
+}
+static void mtp_free(model *m) {
+    free(m->mtp_pending);
+    free(m->mtp_rows);
+}
+static void mtp_reset(model *m) {
+    m->mtp_past = 0;
+    memset(m->mtp_pending, 0, (size_t)m->n_embd * sizeof(float));
+}
+static size_t mtp_state_bytes(const model *m) { return (size_t)m->n_embd * sizeof(float); }
+static void mtp_state_save(const model *m, void *dst) { memcpy(dst, m->mtp_pending, (size_t)m->n_embd * sizeof(float)); }
+static void mtp_state_load(model *m, const void *src, int n_past) {
+    memcpy(m->mtp_pending, src, (size_t)m->n_embd * sizeof(float));
+    m->mtp_past = n_past;
+}
+static void mtp_rollback(model *m) { m->mtp_past = m->n_past; }
+static void mtp_fill(model *m, int n_cells) { m->mtp_past = n_cells; }
+
+// qwen35moe's MTP head behind the draft operations, unchanged: one attention + MoE block that re-enters with the embedding of the next token and the main
+// model's hidden state.
+const draft_ops draft_mtp_ops = {
+    .name = "mtp", .blocks = 1, .load = mtp_load, .free = mtp_free, .reset = mtp_reset, .state_bytes = mtp_state_bytes, .state_save = mtp_state_save,
+    .state_load = mtp_state_load, .rollback = mtp_rollback, .fill = mtp_fill, .step = mtp_step, .rewind = mtp_rewind, .catchup = mtp_catchup,
+    .pending = mtp_pending_h, .decode = mtp_decode,
+};
+
+static const draft_ops *need_draft(const model *m) {
+    if (!m->draft) die("the draft head is not loaded");
+    return m->draft;
+}
+void model_mtp_step(model *m, int tok, const float *h_in, float *logits, float *h_out) { need_draft(m)->step(m, tok, h_in, logits, h_out); }
+void model_mtp_rewind(model *m) { need_draft(m)->rewind(m); }
+const float *model_mtp_pending_h(const model *m) { return need_draft(m)->pending(m); }
+void model_mtp_catchup(model *m, const int *tokens, const float *h_in, int n, const float *h_next) { need_draft(m)->catchup(m, tokens, h_in, n, h_next); }
+
+void model_decode(model *m, const int *tokens, int n, float *logits_out) {
+    if (!m->draft) {
+        model_decode_rows(m, tokens, n, 1, 0);
+        model_row_logits(m, 0, logits_out);
+        return;
+    }
+    m->draft->decode(m, tokens, n, logits_out);
 }

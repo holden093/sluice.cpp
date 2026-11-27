@@ -23,6 +23,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "arch.h"
 #include "gguf.h"
 #include "pool.h"
 #include "util.h"
@@ -47,6 +48,7 @@ typedef struct {
 typedef struct {
     int n_layer, n_expert;
     int n_reads;   // per layer
+    const arch_desc *d; // the model's architecture (tensor names)
     rd **reads;    // [layer][n_reads]
     uint64_t *sum; // span bytes per layer
     uint64_t *raw; // raw bytes per expert per layer
@@ -56,20 +58,25 @@ static uint64_t align_up(uint64_t x) { return (x + ALIGN - 1) & ~(ALIGN - 1); }
 
 static plan build_plan(const gguf *g) {
     plan p;
-    uint32_t n_block = gguf_u32(g, "qwen35moe.block_count");
-    uint32_t n_mtp = gguf_find_kv(g, "qwen35moe.nextn_predict_layers") ? gguf_u32(g, "qwen35moe.nextn_predict_layers") : 0;
-    p.n_layer = (int)(n_block - n_mtp);
-    p.n_expert = (int)gguf_u32(g, "qwen35moe.expert_count");
+    // The architecture descriptor reads the keys (block count, MTP blocks, experts per layer) and names the expert tensors, as model_load does.
+    char arch_err[256];
+    const arch_desc *d = arch_from_gguf(g, arch_err, sizeof arch_err);
+    if (!d) die("%s", arch_err);
+    arch_params ap;
+    d->read_params(d, g, &ap);
+    p.d = d;
+    p.n_layer = (int)(ap.n_block - ap.n_mtp);
+    p.n_expert = ap.n_expert;
     p.n_reads = p.n_expert * PARTS;
     p.reads = xcalloc((size_t)p.n_layer, sizeof *p.reads);
     p.sum = xcalloc((size_t)p.n_layer, sizeof *p.sum);
     p.raw = xcalloc((size_t)p.n_layer, sizeof *p.raw);
-    static const char *const parts[PARTS] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
+    static const arch_tensor parts[PARTS] = {ARCH_T_GATE_EXPS, ARCH_T_UP_EXPS, ARCH_T_DOWN_EXPS};
     for (int il = 0; il < p.n_layer; il++) {
         uint64_t part_off[PARTS], part_bytes[PARTS];
         for (int k = 0; k < PARTS; k++) {
             char name[96];
-            snprintf(name, sizeof name, "blk.%d.%s.weight", il, parts[k]);
+            arch_tensor_name(d, name, sizeof name, il, parts[k]);
             const gguf_tensor *t = gguf_find_tensor(g, name);
             if (!t) die("tensor %s not found", name);
             part_off[k] = t->offset;
@@ -362,9 +369,9 @@ static int cmp_double(const void *a, const void *b) {
 //
 
 static int check(const gguf *g, int fd, int fd2, char *buf, const plan *pl, size_t bufsize) {
-    static const char *const parts[PARTS] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
+    static const arch_tensor parts[PARTS] = {ARCH_T_GATE_EXPS, ARCH_T_UP_EXPS, ARCH_T_DOWN_EXPS};
     char name[96];
-    snprintf(name, sizeof name, "blk.0.%s.weight", parts[0]);
+    arch_tensor_name(pl->d, name, sizeof name, 0, parts[0]);
     const gguf_tensor *t0 = gguf_find_tensor(g, name);
     if (!t0) die("tensor %s not found", name);
     if (pl->reads[0][0].base != (t0->offset & ~(ALIGN - 1))) {
@@ -388,7 +395,7 @@ static int check(const gguf *g, int fd, int fd2, char *buf, const plan *pl, size
             for (int i = 0; i < pl->n_reads; i += CHECK_STRIDE) {
                 const rd *r = &pl->reads[il][i];
                 int e = i / PARTS, k = i % PARTS;
-                snprintf(name, sizeof name, "blk.%d.%s.weight", il, parts[k]);
+                arch_tensor_name(pl->d, name, sizeof name, il, parts[k]);
                 const gguf_tensor *t = gguf_find_tensor(g, name);
                 if (!t) die("tensor %s not found", name);
                 uint64_t part_bytes = t->size / (uint64_t)pl->n_expert;

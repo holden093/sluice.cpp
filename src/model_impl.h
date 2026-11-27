@@ -13,9 +13,14 @@
 // The GPU kernel sets (src/sycl): each is specialised for a count of experts used per token (top-k routing), a most experts per layer, query heads per KV
 // head and a head size. gpu_impl_for picks the set that fits a model, or returns NULL and says which count has none (model_gpu_fit adds the layer schedule:
 // the GPU runs each layer once, in order). The CPU path sizes everything from the model and has no such limits.
+// Every size the kernels of a set assume is a field here and is checked by gpu_impl_for at load (docs/dev/gpu-backend.md lists each with its source line).
 typedef struct {
     const char *name;
-    int n_used, max_experts, group, head_dim;
+    int n_used, min_experts, max_experts, group, head_dim;
+    int max_embd;        // hidden size: at most this (fused rmsnorm+quant row buffer, kernels_misc.cpp)
+    int embd_multiple;   // hidden size and expert width are multiples of this (planar IQ3_S rows, kernels.cpp)
+    int ssm_state;       // DeltaNet state rows/columns (gdn, conv-tile, gated-norm kernels), when the model has recurrent layers
+    int min_conv, max_conv; // conv kernel width
 } gpu_impl;
 const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap);
 #define ROWS_PER_TASK 64
@@ -140,6 +145,7 @@ struct model {
     // MTP head. It is layers[n_layer], with its own KV. mtp_past is its next position.
     int draft_max, dump_attn; // model_params at load: whether a decode can fall back to the CPU (model_gpu_always)
     int mtp, head, n_load;
+    const struct draft_ops *draft; // the arch's draft ops when drafting is on (mtp), else NULL
     int mtp_past;
     uint8_t *head_used; // [n_expert]
     matrix eh_proj;
@@ -183,3 +189,24 @@ int model_gpu_fit(const model *m, char *why, size_t cap);
 
 // cos and sin of each rotated pair at pos, [n_rot / 2][2]. Shared with the GPU backend.
 void model_rope_table(const model *m, int pos, float *out);
+
+// Draft operations of an architecture (arch_desc.draft). The core calls them at the points where drafting touches the model: load, free, reset, the
+// checkpoint (the pending hidden state travels with the recurrent state), rollback, the bench fill, the draft step, the verify hand-over (rewind,
+// catch-up) and the decode that keeps the head in step. qwen35moe's MTP head is draft_mtp_ops (model.c).
+typedef struct draft_ops {
+    const char *name;
+    int blocks;                                               // blocks at the end of the file the head needs (n_mtp must equal it)
+    void (*load)(model *m, int fd, const gguf *g, int n_ubatch);
+    void (*free)(model *m);
+    void (*reset)(model *m);                                  // new sequence: position 0, pending hidden state cleared
+    size_t (*state_bytes)(const model *m);                    // bytes the draft state adds to a checkpoint (after the recurrent slots)
+    void (*state_save)(const model *m, void *dst);
+    void (*state_load)(model *m, const void *src, int n_past);
+    void (*rollback)(model *m);                               // after model_rollback: the head's position follows the main model's
+    void (*fill)(model *m, int n_cells);                      // after the bench context fill
+    void (*step)(model *m, int tok, const float *h_in, float *logits, float *h_out);
+    void (*rewind)(model *m);
+    void (*catchup)(model *m, const int *tokens, const float *h_in, int n, const float *h_next);
+    const float *(*pending)(const model *m);
+    void (*decode)(model *m, const int *tokens, int n, float *logits_out); // model_decode with the head kept in step
+} draft_ops;

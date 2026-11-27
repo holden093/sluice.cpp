@@ -236,6 +236,11 @@ target_compile_options(test_pretok PRIVATE -UNDEBUG)
 target_link_libraries(test_pretok PRIVATE sluicecore)
 add_test(NAME pretok COMMAND test_pretok)
 
+add_executable(test_draft_ops tests/test_draft_ops.c)
+target_compile_options(test_draft_ops PRIVATE -UNDEBUG)
+target_link_libraries(test_draft_ops PRIVATE sluicecore)
+add_test(NAME draft_ops COMMAND test_draft_ops ${CMAKE_BINARY_DIR}/draft_ops_test)
+
 add_executable(test_counts tests/test_counts.c)
 target_compile_options(test_counts PRIVATE -UNDEBUG)
 target_link_libraries(test_counts PRIVATE sluicecore)

@@ -23,6 +23,8 @@ static model fake(int n_used, int n_expert, int n_head, int n_head_kv, int head_
     m.n_head = n_head;
     m.n_head_kv = n_head_kv;
     m.head_dim = head_dim;
+    // qwen35moe's other sizes: hidden 2048, expert width 512, DeltaNet 32 heads of 128 (inner 4096, 16 groups), conv width 4
+    m.n_embd = 2048; m.n_ff = 512; m.ssm_state = 128; m.ssm_vheads = 32; m.ssm_inner = 4096; m.ssm_groups = 16; m.ssm_kernel = 4;
     return m;
 }
 
@@ -55,6 +57,22 @@ static void dispatch(void) {
     expect_refused("head size 128", &hd128, "head size is 128");
     expect_refused("head size 512", &hd512, "head size is 512");
 
+    // the other sizes the kernels assume (docs/dev/gpu-backend.md, GPU kernel set sizes): each is refused with the dimension named
+    {
+        model e = fake(8, 256, 16, 2, 256);
+        e.n_embd = 2560; expect_refused("hidden size 2560", &e, "hidden size is 2560, the GPU backend handles at most 2048");
+        e = fake(8, 256, 16, 2, 256); e.n_embd = 4096; expect_refused("hidden size 4096", &e, "hidden size is 4096");
+        e = fake(8, 256, 16, 2, 256); e.n_embd = 2048; assert(gpu_impl_for(&e, why, sizeof why)); e.n_embd = 2000; expect_refused("hidden size 2000", &e, "hidden size 2000 is not a multiple of 512");
+        e = fake(8, 256, 16, 2, 256); e.n_ff = 700; expect_refused("expert width 700", &e, "expert width 700 is not a multiple of 512");
+        e = fake(8, 7, 16, 2, 256); expect_refused("7 experts", &e, "7 experts per layer, the GPU backend needs at least 8");
+        e = fake(8, 256, 16, 2, 256); e.ssm_state = 64; e.ssm_inner = 2048; expect_refused("DeltaNet state 64", &e, "DeltaNet state size is 64");
+        e = fake(8, 256, 16, 2, 256); e.ssm_inner = 4000; expect_refused("DeltaNet inner size", &e, "DeltaNet inner size 4000 is not 32 heads of 128");
+        e = fake(8, 256, 16, 2, 256); e.ssm_kernel = 9; expect_refused("conv width 9", &e, "conv width is 9");
+        e = fake(8, 256, 16, 2, 256); e.ssm_kernel = 1; expect_refused("conv width 1", &e, "conv width is 1");
+        e = fake(8, 256, 16, 2, 256); e.ssm_kernel = 2; assert(gpu_impl_for(&e, why, sizeof why)); e.ssm_kernel = 8; assert(gpu_impl_for(&e, why, sizeof why));
+        e = fake(8, 256, 16, 2, 256); e.ssm_state = 0; e.ssm_inner = 0; e.ssm_vheads = 0; e.ssm_kernel = 0; assert(gpu_impl_for(&e, why, sizeof why)); // no recurrent layers: no DeltaNet limits
+    }
+
     // the schedule: each layer once, in order
     arch_step plain[3] = {{0, ARCH_KIND_GDN, 0, 0, -1}, {1, ARCH_KIND_GDN, 1, 0, -1}, {2, ARCH_KIND_ATTN, 2, 0, -1}};
     q.n_layer = 3;
@@ -80,7 +98,6 @@ static void dispatch(void) {
 // The handoff's per-expert arrays and the prefetch candidates are as long as the model's expert count (the group start offsets one more), so a model with
 // more experts than the stack arrays this replaced would have held gets arrays that long; a short allocation fails here, without a sanitizer.
 static void scratch(void) {
-    // the arrays the backend allocates are as long as that (glibc's usable size is at least the request, and a short request shows)
     for (int e : {8, 60, 256, 300}) {
         model m = fake(8, e, 16, 2, 256);
         const gpu_scratch_sizes z = gpu_sycl_scratch_sizes(&m);
@@ -92,6 +109,7 @@ static void scratch(void) {
     }
     for (int e : {8, 256, 300}) {
         model m = fake(8, e, 16, 2, 256);
+        // the arrays the backend allocates are as long as the sizes say (glibc's usable size is at least the request, and a short request shows)
         gpu_scratch s = gpu_sycl_scratch_new(&m);
         const size_t E = (size_t)e, I = sizeof(int);
         const struct { const void *p; size_t want; const char *name; } arr[] = {{s.count, E * I, "count"}, {s.group_of, E * I, "group_of"}, {s.uniq, E * I, "uniq"}, {s.start, (E + 1) * I, "start"},

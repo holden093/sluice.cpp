@@ -80,4 +80,5 @@ const arch_desc arch_qwen35moe = {
     .tensor_name = tensor_name,
     .build_schedule = build_schedule,
     .streamed = streamed,
+    .draft = &draft_mtp_ops,
 };

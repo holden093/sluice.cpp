@@ -45,6 +45,10 @@ typedef struct {
 #define ARCH_MAX_STEPS 512
 
 typedef struct arch_desc arch_desc;
+// Optional draft operations (MTP drafting): defined in model_impl.h, implemented where the model's forward helpers are (model.c). An architecture
+// without them (draft == NULL) loads and runs without drafting; --draft-max > 0 is refused at load with a message naming the architecture.
+struct draft_ops;
+extern const struct draft_ops draft_mtp_ops; // qwen35moe's MTP head (model.c)
 struct arch_desc {
     const char *name;       // the value of general.architecture
     const char *key_prefix; // GGUF keys of this architecture start with "<key_prefix>."
@@ -59,6 +63,8 @@ struct arch_desc {
     int (*build_schedule)(const arch_desc *d, const arch_params *p, int n_layer, arch_step *out, char *err, size_t errsz);
     // True for tensors read from the file on demand (routed experts, embeddings) instead of being kept resident.
     int (*streamed)(const char *tensor_name);
+    // The draft operations, or NULL (no drafting).
+    const struct draft_ops *draft;
 };
 
 // The descriptor of an architecture, or NULL when it is not registered.
