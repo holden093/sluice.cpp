@@ -9,6 +9,8 @@
 // wait for the routing alone is not available and the shared expert is enqueued after the handoff, not before the wait. The CPU reads the routed
 // ids, pins the experts (ec_acquire), writes the pointer tables and tiles, and enqueues the shared expert, part B (routed experts and the layer's
 // output) and the next layer's part A. SLUICE_SYCL_HANDOFF=drain enqueues the shared expert with part A instead (the wait then covers it).
+#include <sycl/sycl.hpp>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +24,7 @@ extern "C" {
 }
 #include "sycl/gpu_sycl_test.h"
 #include "sycl/sycl_kernels.h"
+#include "sycl/sycl_guard.h"
 #include "sycl/sycl_mem.h"
 
 extern "C" int model_gpu_always(const model *m); // src/model.c: no decode falls back to the CPU
@@ -118,6 +121,7 @@ void record_shared(gpu *g, int il, int n);
 
 // Every kind starts with the attention norm and its quantization.
 void a_head(gpu *g, int il, int n) {
+    sk_layer = il;
     model *m = g->m;
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
@@ -250,6 +254,7 @@ void repack_hook(void *ctx, int layer, int part, uint8_t *data, size_t bytes) {
 
 // Routed experts, then the layer's output into cur.
 void record_b(gpu *g, int il, int n, int n_tiles) {
+    sk_layer = il;
     model *m = g->m;
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
@@ -520,7 +525,16 @@ size_t gpu_sycl_act_bytes(const model *m, int fs) {
 
 int gpu_sycl_layer0_prefetch_first(const model *m) { return m->gpu && m->gpu->pf0_seq != 0 && m->gpu->wait0_seq != 0 && m->gpu->pf0_seq < m->gpu->wait0_seq; }
 
+static gpu *create_impl(model *m);
 gpu *gpu_create(model *m) {
+    try {
+        return create_impl(m);
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
+}
+
+static gpu *create_impl(model *m) {
     if (!sy_available()) {
         fprintf(stderr, "note: no SYCL GPU (%s), decoding on the CPU\n", sy_error());
         return NULL;
@@ -540,7 +554,6 @@ gpu *gpu_create(model *m) {
         check_type(l->gate_inp.t->type, "router");
         check_type(l->gate_inp_shexp.t->type, "shared expert gate");
         if (l->up_shexp.n_out > FS) FS = l->up_shexp.n_out;
-        if (l->up_shexp.n_out % 64) die("the GPU backend cannot run this model: its shared expert width in layer %d is %d, not a multiple of 64 (use --cpu)", il, l->up_shexp.n_out); // batch kernels read n_in in 64s (kernels.cpp:1668)
         if (l->type_gate == T_Q8_0 || l->type_up == T_Q8_0 || l->type_down == T_Q8_0 || l->type_gate != l->type_up) die("--gpu: unexpected expert types in layer %d", il);
         if (l->gate_inp.t->type != T_F32 || l->gate_inp_shexp.t->type != T_F32) die("--gpu: layer %d router weights are not F32", il);
     }
@@ -648,8 +661,19 @@ void gpu_destroy(gpu *g) {
 
 const float *gpu_row_logits(const gpu *g, int row) { return g->a.logits + (size_t)row * (size_t)g->m->n_vocab; }
 
+static void decode_rows_impl(model *m, const int *tokens, int n, int n_output);
+// A sycl::exception from any submit or wait of the decode ends the run with one error naming the kernel and the memory state (sycl_guard.h).
 void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
+    try {
+        decode_rows_impl(m, tokens, n, n_output);
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
+}
+
+static void decode_rows_impl(model *m, const int *tokens, int n, int n_output) {
     gpu *g = m->gpu;
+    sk_layer = -1;
     // L layers (the physical arrays: caches, keys), NS visits of the schedule; the GPU runs each layer once, in order (model_gpu_fit), so they are equal.
     const int D = m->n_embd, L = m->n_layer, NS = m->n_sched, pos0 = m->n_past;
     Acts *a = &g->a;

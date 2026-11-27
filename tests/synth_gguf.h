@@ -108,6 +108,8 @@ typedef struct {
     int vocab, D, F, Fs;
     int has_kinds;        // kinds[il] (arch_kind) says what layer il is; else every second layer is full attention (the qwen35moe rule with interval 2)
     int kinds[16];
+    int n_rot;            // rope.dimension_count (0: 16)
+    int interval;         // full_attention_interval (0: 2); 1 makes every layer full attention
     int mtp;              // one more block after the layers: an MTP (draft) head, full attention with the nextn tensors
     int has_src;          // src[il]: the layer whose weight values layer il gets (same numbers as that layer of another model with the same salt)
     int src[16];
@@ -157,7 +159,7 @@ SYN void write_model(const char *path, cfg *c) {
         Q8T("ffn_up_shexp.weight", D, Fs, 0.3f, 0);
         Q8T("ffn_down_shexp.weight", Fs, D, 0.3f, c->zero_out);
         Q8T("ffn_gate_inp_shexp.weight", D, 1, 0.3f, 0);
-        if (il < c->n_layer && (c->has_kinds ? c->kinds[il] == 0 : (il + 1) % 2)) { // 0 = ARCH_KIND_GDN
+        if (il < c->n_layer && (c->has_kinds ? c->kinds[il] == 0 : (il + 1) % (c->interval ? c->interval : 2))) { // 0 = ARCH_KIND_GDN
             Q8T("attn_qkv.weight", D, CHANNELS, 0.3f, 0);
             Q8T("attn_gate.weight", D, INNER, 0.3f, 0);
             Q8T("ssm_beta.weight", D, VHEADS, 0.3f, 0);
@@ -252,10 +254,10 @@ SYN void write_model(const char *path, cfg *c) {
     kv_u32(&h, "qwen35moe.ssm.inner_size", INNER);
     kv_f32(&h, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
     kv_f32(&h, "qwen35moe.rope.freq_base", 10000.0f);
-    kv_u32(&h, "qwen35moe.rope.dimension_count", 16);
+    kv_u32(&h, "qwen35moe.rope.dimension_count", (uint32_t)(c->n_rot ? c->n_rot : 16));
     kv_u32(&h, "qwen35moe.block_count", (uint32_t)(c->n_layer + c->mtp));
     if (c->mtp) kv_u32(&h, "qwen35moe.nextn_predict_layers", 1);
-    kv_u32(&h, "qwen35moe.full_attention_interval", 2);
+    kv_u32(&h, "qwen35moe.full_attention_interval", (uint32_t)(c->interval ? c->interval : 2));
     for (int i = 0; i < ts.n; i++) {
         const tinfo *t = &ts.t[i];
         put_str(&h, t->name);

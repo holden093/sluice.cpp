@@ -1225,6 +1225,30 @@ elif scenario.startswith("tui_restore:"):
     elif st is None or not os.WIFEXITED(st) or os.WEXITSTATUS(st) != want_exit: bad.append("exit %r, wanted %d" % (st, want_exit))
     result(not bad, "; ".join(bad))
 
+elif scenario.startswith("tui_gpufail:"):
+    # E5.0: a GPU error in the first decode of a --tui session (SLUICE_TEST_SYCL_FAIL=KIND:KERNEL, KIND oor, lost or async): one error naming the kernel and the
+    # memory state on the normal screen after the alternate screen is left, the terminal modes as before, exit 1 (a return through exit(), not an abort)
+    kind = scenario.split(":")[1]
+    s = Session(EXTRA, {"SLUICE_TEST_SYCL_FAIL": "%s:sk_route" % kind})
+    before = termios.tcgetattr(s.fd)[:4]
+    if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
+    settle(s, 0.5)
+    s.send(b"hello\r")
+    st = s.finish(timeout=240)
+    bad = []
+    after = termios.tcgetattr(s.fd)[:4]
+    if after != before: bad.append("terminal modes differ from before the run: %r -> %r" % (before, after))
+    msg = s.out.rfind(b"error: GPU failure")
+    if msg < 0: bad.append("no GPU failure message: %r" % s.out[-200:])
+    elif msg < s.out.rfind(b"\x1b[?1049l"): bad.append("the message is not on the normal screen")
+    for want in (b"sk_route", b"MemAvailable", b"VmRSS", b"VmLck", b"imports"):
+        if want not in s.out[max(msg, 0):]: bad.append("message lacks %r" % want)
+    if kind == "async" and b"asynchronous" not in s.out[max(msg, 0):]: bad.append("not reported as asynchronous")
+    if s.out.count(ALT_ON) != 1: bad.append("alternate screen entered %d times" % s.out.count(ALT_ON))
+    if s.out.rfind(PASTE_OFF) < s.out.rfind(PASTE_ON) or s.out.rfind(PASTE_ON) < 0: bad.append("bracketed paste not switched off at the end")
+    if st is None or not os.WIFEXITED(st) or os.WEXITSTATUS(st) != 1: bad.append("exit %r, wanted a return with status 1 (an abort is a signal)" % (st,))
+    result(not bad, "; ".join(bad))
+
 elif scenario == "tui_winch":
     s = tui_start()
     bad = []

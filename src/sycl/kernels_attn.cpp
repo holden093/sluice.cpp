@@ -25,6 +25,7 @@
 #include <cstdio>
 
 extern "C" {
+#include "sycl_guard.h"
 #include "util.h"
 }
 
@@ -415,10 +416,12 @@ const char *sk_attn_variant_name(int v) {
     return variants[v].name;
 }
 int sk_attn_default(int n) { return n <= 4 ? 3 : 2; }
-void sk_attn_variant(int v, const sk_attn_args *p, int nsplit) { run_variant(v, p, nsplit); }
+void sk_attn_variant(int v, const sk_attn_args *p, int nsplit) {
+    sk_enter("sk_attn_variant"); run_variant(v, p, nsplit); }
 // Below 64 tokens (SK_MM_MIN_N) every token runs as a single-token call at its own position: the variant and the split-K
 // choice depend on the batch size, and they change the summation order, so a batch would not give a token the result a single-token decode gives.
 void sk_attn(const sk_attn_args *p) {
+    sk_enter("sk_attn");
     if (p->n > 1 && p->n < SK_MM_MIN_N) {
         for (int t = 0; t < p->n; t++) {
             sk_attn_args one = *p;
@@ -433,6 +436,7 @@ void sk_attn(const sk_attn_args *p) {
     run_variant(sk_attn_default(p->n), p, 0);
 }
 void sk_attn_exp(const float *x, float *y, size_t n) {
+    sk_enter("sk_attn_exp");
     Q().parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { y[i] = exp_fast(x[i]); });
 }
 void sk_attn_reset_scratch(void) {

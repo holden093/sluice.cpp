@@ -137,7 +137,7 @@ set(SLUICE_SOURCES
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
-    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/gpu_sycl.cpp)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     # libumf and libhwloc (which libumf needs) are linked in, kept although no symbol of them is used: the SYCL loader dlopens its
     # Level Zero adapter, whose own RUNPATH does not reach the umf directory, and libumf's RUNPATH does not reach libhwloc, so
     # they are found only because the program has already loaded them through its RPATH. Without this, device discovery fails
@@ -172,6 +172,7 @@ if(SLUICE_SYCL)
     # Either -foffload-fp32-prec-div or -foffload-fp32-prec-sqrt alone enables the same IGC option (precise division and sqrt
     # together); both are listed for clarity.
     set_source_files_properties(src/sycl/sycl_mem.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT}")
+    set_source_files_properties(src/sycl/sycl_guard.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT}")
     # gpu_sycl.cpp (the SYCL GPU backend) has host float code (1 / sqrtf(S)) that must equal gcc's: no fast-math.
     set_source_files_properties(src/sycl/gpu_sycl.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise")
     set_source_files_properties(src/sycl/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
@@ -320,6 +321,11 @@ if(SLUICE_TEST_MODEL)
     # The full-screen interface (--tui) under a pseudo-terminal (needs python3).
     add_test(NAME tui
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tui.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+    # E5.0: SYCL errors (injected OUT_OF_RESOURCES, DEVICE_LOST, asynchronous) end the run with one clear error, by return, the terminal restored.
+    if(SLUICE_SYCL)
+        add_test(NAME sycl_fail
+                 COMMAND ${CMAKE_SOURCE_DIR}/tests/test_sycl_fail.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+    endif()
 endif()
 
 # The full-screen interface (--tui): the refusals need no model (python3 for the TERM=dumb pseudo-terminal case).
@@ -371,7 +377,7 @@ endif()
 # Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook.md section 8) share
 # one lock, so `ctest -j` never runs two of them at the same time (four together were OOM-killed on the 32 GiB machine). The light
 # tests (names, cmake_config, gpu_present, expert_cache, sampler, governor, kernels, io_probe) still run in parallel.
-foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
+foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES RESOURCE_LOCK model)
     endif()

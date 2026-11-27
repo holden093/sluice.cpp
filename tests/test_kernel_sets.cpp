@@ -1,6 +1,6 @@
 // The GPU backend's choice of kernel set and the sizes of its buffers, without a device (a SYCL build; no model file):
-//   1. gpu_impl_for: qwen35moe's counts pick the top-8 kernels, any other count has no GPU implementation and says which; the limits are exact (256 and 257
-//      experts); model_gpu_fit adds the layer schedule (each layer once, in order).
+//   1. gpu_impl_for: qwen35moe's sizes pick the top-8 kernels; a model outside them (counts, hidden size, expert width, DeltaNet sizes, fewest and most experts)
+//      is refused naming the dimension; the limits are exact (256 and 257 experts); model_gpu_fit adds the layer schedule (each layer once, in order).
 //   2. the activation region is sized from the model's experts-used count: n_used + 4 experts per token make every routed buffer that much wider, not the
 //      constant that was compiled in.
 extern "C" {
@@ -23,6 +23,10 @@ static model fake(int n_used, int n_expert, int n_head, int n_head_kv, int head_
     m.n_head = n_head;
     m.n_head_kv = n_head_kv;
     m.head_dim = head_dim;
+    static arch_step gdn_layer[1] = {{0, ARCH_KIND_GDN, 0, 0, -1}}; // a model with a DeltaNet layer: the DeltaNet sizes below matter
+    m.sched = gdn_layer;
+    m.n_sched = 1;
+    m.n_layer = 1;
     // qwen35moe's other sizes: hidden 2048, expert width 512, DeltaNet 32 heads of 128 (inner 4096, 16 groups), conv width 4
     m.n_embd = 2048; m.n_ff = 512; m.ssm_state = 128; m.ssm_vheads = 32; m.ssm_inner = 4096; m.ssm_groups = 16; m.ssm_kernel = 4;
     return m;
@@ -63,14 +67,15 @@ static void dispatch(void) {
         e.n_embd = 2560; expect_refused("hidden size 2560", &e, "hidden size is 2560, the GPU backend handles at most 2048");
         e = fake(8, 256, 16, 2, 256); e.n_embd = 4096; expect_refused("hidden size 4096", &e, "hidden size is 4096");
         e = fake(8, 256, 16, 2, 256); e.n_embd = 2048; assert(gpu_impl_for(&e, why, sizeof why)); e.n_embd = 2000; expect_refused("hidden size 2000", &e, "hidden size 2000 is not a multiple of 512");
-        e = fake(8, 256, 16, 2, 256); e.n_ff = 700; expect_refused("expert width 700", &e, "expert width 700 is not a multiple of 512");
+        e = fake(8, 256, 16, 2, 256); e.n_ff = 700; expect_refused("expert width 700", &e, "expert width 700 is not a multiple of 64"); e.n_ff = 704; assert(gpu_impl_for(&e, why, sizeof why)); // 64 is enough
         e = fake(8, 7, 16, 2, 256); expect_refused("7 experts", &e, "7 experts per layer, the GPU backend needs at least 8");
         e = fake(8, 256, 16, 2, 256); e.ssm_state = 64; e.ssm_inner = 2048; expect_refused("DeltaNet state 64", &e, "DeltaNet state size is 64");
         e = fake(8, 256, 16, 2, 256); e.ssm_inner = 4000; expect_refused("DeltaNet inner size", &e, "DeltaNet inner size 4000 is not 32 heads of 128");
         e = fake(8, 256, 16, 2, 256); e.ssm_kernel = 9; expect_refused("conv width 9", &e, "conv width is 9");
         e = fake(8, 256, 16, 2, 256); e.ssm_kernel = 1; expect_refused("conv width 1", &e, "conv width is 1");
         e = fake(8, 256, 16, 2, 256); e.ssm_kernel = 2; assert(gpu_impl_for(&e, why, sizeof why)); e.ssm_kernel = 8; assert(gpu_impl_for(&e, why, sizeof why));
-        e = fake(8, 256, 16, 2, 256); e.ssm_state = 0; e.ssm_inner = 0; e.ssm_vheads = 0; e.ssm_kernel = 0; assert(gpu_impl_for(&e, why, sizeof why)); // no recurrent layers: no DeltaNet limits
+        static arch_step attn_only[1] = {{0, ARCH_KIND_ATTN, 0, 0, -1}};
+        e = fake(8, 256, 16, 2, 256); e.sched = attn_only; e.ssm_state = 64; e.ssm_inner = 4000; e.ssm_kernel = 9; assert(gpu_impl_for(&e, why, sizeof why)); // no DeltaNet layer: no DeltaNet limits
     }
 
     // the schedule: each layer once, in order
@@ -92,7 +97,7 @@ static void dispatch(void) {
     model bad = fake(3, 256, 16, 2, 256);
     bad.n_layer = 3; bad.sched = plain; bad.n_sched = 3;
     assert(!model_gpu_fit(&bad, why, sizeof why) && strstr(why, "routes 3 experts"));
-    puts("gpu dispatch: qwen35moe's counts pick the top-8 kernels; 11 other count sets refused with their count; the schedule must be each layer once, in order");
+    puts("gpu dispatch: qwen35moe's sizes pick the top-8 kernels; models outside them (counts, hidden size, expert width, DeltaNet sizes, minimum experts) are refused with the dimension; the schedule must be each layer once, in order");
 }
 
 // The handoff's per-expert arrays and the prefetch candidates are as long as the model's expert count (the group start offsets one more), so a model with

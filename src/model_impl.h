@@ -18,9 +18,11 @@ typedef struct {
     const char *name;
     int n_used, min_experts, max_experts, group, head_dim;
     int max_embd;        // hidden size: at most this (fused rmsnorm+quant row buffer, kernels_misc.cpp)
-    int embd_multiple;   // hidden size and expert width are multiples of this (planar IQ3_S rows, kernels.cpp)
+    int embd_multiple;   // hidden size is a multiple of this (the planar IQ3_S gate/up rows read n_in = hidden size in 512s, kernels.cpp)
+    int ff_multiple;     // expert width is a multiple of this (the batch kernels read n_in in 64s, kernels.cpp)
     int ssm_state;       // DeltaNet state rows/columns (gdn, conv-tile, gated-norm kernels), when the model has recurrent layers
     int min_conv, max_conv; // conv kernel width
+    int shexp_multiple;  // shared expert width is a multiple of this (batch kernels read n_in in 64s, kernels.cpp); checked from the tensor shapes at load
 } gpu_impl;
 const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap);
 #define ROWS_PER_TASK 64

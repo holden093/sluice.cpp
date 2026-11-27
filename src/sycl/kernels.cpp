@@ -11,6 +11,9 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <initializer_list>
 #include <type_traits>
 #include <vector>
@@ -19,6 +22,7 @@
 extern "C" {
 #include "gguf.h"
 #include "tables.h"
+#include "sycl_guard.h"
 #include "util.h"
 }
 
@@ -26,11 +30,37 @@ namespace {
 
 // Kernels run on their own in-order queue of the same device and context as the memory layer's, so successive
 // kernels run in order without events.
+// Asynchronous errors are recorded by the queue's handler and reported by the next sk_wait (sycl_guard.h).
+void async_handler(sycl::exception_list errors) {
+    for (const std::exception_ptr &p : errors) {
+        try {
+            std::rethrow_exception(p);
+        } catch (const std::exception &e) {
+            sk_record_async(e.what());
+        }
+    }
+}
+
+// Backstop: a SYCL exception that escaped every guarded entry point (an sk_* called outside gpu_create/gpu_decode_rows) is reported as one line and exits,
+// not an abort with a core dump. The guarded entries report with the kernel name and never get here.
+void on_terminate() {
+    try {
+        std::exception_ptr p = std::current_exception();
+        if (p) std::rethrow_exception(p);
+    } catch (const std::exception &e) {
+        fprintf(stderr, "error: uncaught exception outside a guarded GPU entry (last kernel %s): %s\n", sk_where, e.what());
+        exit(1);
+    } catch (...) {
+    }
+    abort();
+}
+
 sycl::queue &Q() {
     static sycl::queue *q = nullptr;
     if (!q) {
         sycl::queue &base = sy_queue();
-        q = new sycl::queue(base.get_context(), base.get_device(), sycl::property_list{sycl::property::queue::in_order()});
+        q = new sycl::queue(base.get_context(), base.get_device(), async_handler, sycl::property_list{sycl::property::queue::in_order()});
+        std::set_terminate(on_terminate);
     }
     return *q;
 }
@@ -1764,6 +1794,7 @@ const char *sk_mm_variant_name(uint32_t type, int v) {
 }
 
 void sk_mm_variant(uint32_t type, int v, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n) {
+    sk_enter("sk_mm_variant");
     MmArgs a = {};
     a.w = static_cast<const uint8_t *>(w);
     a.x = x; a.q = q; a.d = d; a.y = y;
@@ -1774,6 +1805,7 @@ void sk_mm_variant(uint32_t type, int v, const void *w, size_t row_bytes, const 
 
 void sk_mm_experts_variant(uint32_t type, int v, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
                            size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride) {
+    sk_enter("sk_mm_experts_variant");
     MmArgs a = {};
     a.table = reinterpret_cast<const uint8_t *const *>(table);
     a.tiles = tiles; a.in_idx = in_idx; a.out_idx = out_idx;
@@ -1786,6 +1818,7 @@ void sk_mm_experts_variant(uint32_t type, int v, const void *const *table, const
 static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n);
 
 void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n) {
+    sk_enter("sk_mm");
     if (n == 1) {
         sk_mv(type, w, row_bytes, x, q, d, y, n_in, n_rows);
         return;
@@ -1811,6 +1844,7 @@ static bool experts_mv(uint32_t type, MmArgs a, uint32_t n_tiles) {
 
 void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
                    size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride) {
+    sk_enter("sk_mm_experts");
     const uint32_t type_full = type;
     type &= ~SK_PLANAR;
     {
@@ -1839,6 +1873,7 @@ void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tile
 
 void sk_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *table_a, const void *const *table_b, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx,
                     const uint32_t *out_idx, size_t row_bytes_a, size_t row_bytes_b, const float *x, const int8_t *q, const float *d, float *y_a, float *y_b, int n_in, int n_rows, int y_stride) {
+    sk_enter("sk_mm_experts2");
     const uint32_t full_a = type_a, full_b = type_b;
     if ((full_a & SK_PLANAR) != (full_b & SK_PLANAR)) die("sycl kernels: gate and up must both be planar or both not");
     type_a &= ~SK_PLANAR;
@@ -1895,6 +1930,7 @@ const char *sk_mv_variant_name(uint32_t type, int v) {
 }
 
 void sk_mv_variant(uint32_t type, int v, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows) {
+    sk_enter("sk_mv_variant");
     int n, def;
     const Variant *t = table(type, &n, &def);
     if (v < 0 || v >= n) die("sycl kernels: layout %d of %d", v, n);
@@ -1908,6 +1944,7 @@ void sk_mv_variant(uint32_t type, int v, const void *w, size_t row_bytes, const 
 }
 
 void sk_mv(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows) {
+    sk_enter("sk_mv");
     sk_mv_variant(type, sk_mv_default(type), w, row_bytes, x, q, d, y, n_in, n_rows);
 }
 
@@ -1947,13 +1984,15 @@ void sk_wait(void) {
     try {
         Q().wait_and_throw();
     } catch (const sycl::exception &e) {
-        die("sycl kernel failed: %s", e.what());
+        sk_fail(e.what(), "");
     }
+    sk_check_async();
 }
 
 // Q8_K: one sub-group per 256-value block. Lane i takes values i, i + 16, ...; the value of largest magnitude
 // (the lowest index on ties, as the CPU's strict > scan) is found with a butterfly exchange of (magnitude, index).
 void sk_quant_q8_k(const float *x, int8_t *q, float *d, int n) {
+    sk_enter("sk_quant_q8_k");
     if (n % 256 != 0) die("sycl kernels: quant_q8_k of %d values", n);
     constexpr int SPW = 4;
     const uint32_t nb = static_cast<uint32_t>(n) / 256;
@@ -1992,6 +2031,7 @@ void sk_quant_q8_k(const float *x, int8_t *q, float *d, int n) {
 
 // Q8_0: one sub-group per 32-value block, two values a lane. The scale is the float of the f16 amax / 127.
 void sk_quant_q8_0(const float *x, int8_t *q, float *d, int n) {
+    sk_enter("sk_quant_q8_0");
     if (n % 32 != 0) die("sycl kernels: quant_q8_0 of %d values", n);
     constexpr int SPW = 4;
     const uint32_t nb = static_cast<uint32_t>(n) / 32;
@@ -2014,6 +2054,7 @@ void sk_quant_q8_0(const float *x, int8_t *q, float *d, int n) {
 }
 
 void sk_fp_selftest(const float *a, const float *b, float *div, float *sq, float *rcp127, float *d127, int n) {
+    sk_enter("sk_fp_selftest");
     Q().parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> i) {
         div[i] = a[i] / b[i];
         sq[i] = sycl::sqrt(a[i]);

@@ -97,11 +97,18 @@ static int sched_is_identity(const model *m) {
 // head of 256 dims (kernels_attn.cpp), hidden size up to 2048 (fused rmsnorm+quant), DeltaNet state 128. A new set is a new line here and the kernels it names.
 static const gpu_impl gpu_impls[] = {
     {"qwen35moe: top-8 routing, 8 query heads per KV head, head size 256", .n_used = 8, .min_experts = 8, .max_experts = 256, .group = 8, .head_dim = 256,
-     .max_embd = 2048, .embd_multiple = 512, .ssm_state = 128, .min_conv = 2, .max_conv = 8},
+     .max_embd = 2048, .embd_multiple = 512, .ff_multiple = 64, .ssm_state = 128, .min_conv = 2, .max_conv = 8, .shexp_multiple = 64},
 };
 
 // 1 when the set takes the model; else 0 and, in why, the first thing it does not take.
+static int has_gdn(const model *m) {
+    for (int i = 0; i < m->n_sched; i++)
+        if (m->sched[i].kind == ARCH_KIND_GDN) return 1;
+    return 0;
+}
+
 static int impl_fits(const gpu_impl *g, const model *m, char *why, size_t cap) {
+    const int gdn = has_gdn(m); // the DeltaNet sizes matter only to a model that has such layers
     const int group = m->n_head / m->n_head_kv;
     if (m->n_used != g->n_used) snprintf(why, cap, "it routes %d experts per token, the GPU backend is built for %d", m->n_used, g->n_used);
     else if (m->n_expert > g->max_experts) snprintf(why, cap, "it has %d experts per layer, the GPU backend handles at most %d", m->n_expert, g->max_experts);
@@ -110,10 +117,10 @@ static int impl_fits(const gpu_impl *g, const model *m, char *why, size_t cap) {
     else if (m->head_dim != g->head_dim) snprintf(why, cap, "its head size is %d, the GPU backend is built for %d", m->head_dim, g->head_dim);
     else if (m->n_embd > g->max_embd) snprintf(why, cap, "its hidden size is %d, the GPU backend handles at most %d", m->n_embd, g->max_embd);
     else if (m->n_embd % g->embd_multiple) snprintf(why, cap, "its hidden size %d is not a multiple of %d, which the GPU backend needs", m->n_embd, g->embd_multiple);
-    else if (m->n_ff % g->embd_multiple) snprintf(why, cap, "its expert width %d is not a multiple of %d, which the GPU backend needs", m->n_ff, g->embd_multiple);
-    else if (m->ssm_state && m->ssm_state != g->ssm_state) snprintf(why, cap, "its DeltaNet state size is %d, the GPU backend is built for %d", m->ssm_state, g->ssm_state);
-    else if (m->ssm_state && m->ssm_inner != m->ssm_vheads * m->ssm_state) snprintf(why, cap, "its DeltaNet inner size %d is not %d heads of %d", m->ssm_inner, m->ssm_vheads, m->ssm_state);
-    else if (m->ssm_state && (m->ssm_kernel < g->min_conv || m->ssm_kernel > g->max_conv)) snprintf(why, cap, "its DeltaNet conv width is %d, the GPU backend handles %d to %d", m->ssm_kernel, g->min_conv, g->max_conv);
+    else if (m->n_ff % g->ff_multiple) snprintf(why, cap, "its expert width %d is not a multiple of %d, which the GPU backend needs", m->n_ff, g->ff_multiple);
+    else if (gdn && m->ssm_state != g->ssm_state) snprintf(why, cap, "its DeltaNet state size is %d, the GPU backend is built for %d", m->ssm_state, g->ssm_state);
+    else if (gdn && m->ssm_inner != m->ssm_vheads * m->ssm_state) snprintf(why, cap, "its DeltaNet inner size %d is not %d heads of %d", m->ssm_inner, m->ssm_vheads, m->ssm_state);
+    else if (gdn && (m->ssm_kernel < g->min_conv || m->ssm_kernel > g->max_conv)) snprintf(why, cap, "its DeltaNet conv width is %d, the GPU backend handles %d to %d", m->ssm_kernel, g->min_conv, g->max_conv);
     else return 1;
     return 0;
 }
@@ -292,6 +299,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     const uint32_t n_mtp = ap.n_mtp;
     m->n_layer = (int)(ap.n_block - n_mtp);
     if (m->n_used < 1 || m->n_used > m->n_expert) die("%s: experts used per token is %d, the model has %d experts", path, m->n_used, m->n_expert);
+    if (m->n_rot < 2 || m->n_rot % 2 != 0 || m->n_rot > m->head_dim) die("%s: the rotary dimension count is %d, it must be even and at most the head size %d", path, m->n_rot, m->head_dim);
     if (m->n_head < 1 || m->n_head_kv < 1 || m->n_head % m->n_head_kv != 0) die("%s: %d query heads are not a multiple of %d KV heads", path, m->n_head, m->n_head_kv);
 
     int fd = open(path, O_RDONLY);
@@ -316,6 +324,13 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (p->gpu) {
         char why[256];
         if (!model_gpu_fit(m, why, sizeof why)) die("the GPU backend cannot run this model: %s (use --cpu)", why);
+        // The shared expert width is a weight shape: read from the tensor, before any weight is loaded or imported.
+        const gpu_impl *impl = gpu_impl_for(m, why, sizeof why);
+        for (int il = 0; il < m->n_layer; il++) {
+            const gguf_tensor *t = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, il, ARCH_T_UP_SHEXP));
+            if (t->ne[1] % (uint64_t)impl->shexp_multiple)
+                die("the GPU backend cannot run this model: its shared expert width in layer %d is %d, not a multiple of %d (use --cpu)", il, (int)t->ne[1], impl->shexp_multiple);
+        }
     }
 #endif
     int *layer_kind = xcalloc((size_t)m->n_layer, sizeof(int));

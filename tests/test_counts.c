@@ -264,7 +264,46 @@ static void check_gpu_refusal(const char *dir, const char *name, cfg c, const ch
     free_ref(&c);
 }
 
+// 4. a bad rotary dimension count (odd, or above the head size) is refused at load, whatever the backend, in a child
+static void check_rot_refusal(const char *dir, int n_rot) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/rot.gguf", dir);
+    cfg c = {.n_layer = 1, .n_expert = 8, .n_used = 3, .H = 8, .HK = 1, .Dh = 32, .salt = 3, .vocab = 64, .D = 64, .F = 32, .Fs = 32, .n_rot = n_rot};
+    write_model(path, &c);
+    int fds[2];
+    assert(pipe(fds) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], 2);
+        execl("/proc/self/exe", "test_counts", "--cpu-child", path, (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    char out[1024];
+    size_t n = 0;
+    ssize_t r;
+    while ((r = read(fds[0], out + n, sizeof out - 1 - n)) > 0) n += (size_t)r;
+    out[n] = 0;
+    close(fds[0]);
+    int st;
+    assert(waitpid(pid, &st, 0) == pid);
+    char want[128];
+    snprintf(want, sizeof want, "the rotary dimension count is %d, it must be even and at most the head size 32", n_rot);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 1 || !strstr(out, want)) {
+        fprintf(stderr, "rotary dimension count %d: wanted exit 1 and '%s', got status %d: %s\n", n_rot, want, st, out);
+        exit(1);
+    }
+    printf("rotary dimension count %d refused at load: %s", n_rot, strstr(out, "the rotary"));
+    free_ref(&c);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--cpu-child")) {
+        load(argv[2], 0);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "--gpu-child")) {
         load(argv[2], 1);
         return 0;
@@ -290,6 +329,12 @@ int main(int argc, char **argv) {
     check_gpu_refusal(argv[1], "9 experts used", c, "routes 9 experts per token");
     c = base; c.H = 4; c.Dh = 32; // fewer than 8 query heads per KV head
     check_gpu_refusal(argv[1], "4 query heads per KV head", c, "4 query heads per KV head");
+    // the shared expert width is checked from the tensor shape before any weight is loaded: a model the GPU takes in every other size (hidden size 512,
+    // expert width 512, no DeltaNet layer) with a shared expert of 48
+    c = base; c.interval = 1; c.D = 512; c.F = 512; c.Fs = 48; c.n_expert = 8; c.n_used = 8;
+    check_gpu_refusal(argv[1], "shared expert width 48", c, "shared expert width in layer 0 is 48, not a multiple of 64");
+    check_rot_refusal(argv[1], 15);
+    check_rot_refusal(argv[1], 64);
     puts("counts: PASS");
     return 0;
 }

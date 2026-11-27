@@ -17,6 +17,7 @@
 
 extern "C" {
 #include "gguf.h"
+#include "sycl_guard.h"
 #include "util.h"
 }
 
@@ -1052,6 +1053,7 @@ const char *sk_rmsnorm_variant_name(int v) {
 int sk_rmsnorm_default(void) { return 0; }
 
 void sk_rmsnorm_variant(int v, const sk_rms *p) {
+    sk_enter("sk_rmsnorm_variant");
     if (v < 0 || v >= N_RMS) die("sycl kernels: rmsnorm layout %d of %d", v, N_RMS);
     const RmsArgs a = rms_args(p);
     if (a.rows == 0) return;
@@ -1060,6 +1062,7 @@ void sk_rmsnorm_variant(int v, const sk_rms *p) {
 }
 
 void sk_rmsnorm(const sk_rms *p) {
+    sk_enter("sk_rmsnorm");
     const RmsArgs a = rms_args(p);
     if (a.rows == 0) return;
     int v = rms_pick(a);
@@ -1080,6 +1083,7 @@ int sk_rmsnorm_quant_pick(uint32_t wtype, const sk_rms *p, const int8_t *q, cons
 int sk_rmsnorm_quant_last(void) { return rmsq_last; }
 
 void sk_rmsnorm_quant(uint32_t wtype, const sk_rms *p, int8_t *q, float *d) {
+    sk_enter("sk_rmsnorm_quant");
     RmsArgs a = rms_args(p);
     a.q = q;
     a.dq = d;
@@ -1101,20 +1105,24 @@ const char *sk_ew_variant_name(int v) {
     return ew_names[v];
 }
 void sk_ew_variant(int v, int op, const float *x, float *y, const float *b, const float *c, size_t n, int d) {
+    sk_enter("sk_ew_variant");
     if (v < 0 || v >= 2 || op < 0 || op > 4) die("sycl kernels: ew layout %d op %d", v, op);
     if (n == 0) return;
     if (v == 1 && (!aligned16(x) || !aligned16(y))) v = 0;
     if ((op == 0 || op == 3) && d <= 0) die("sycl kernels: ew op %d with d %d", op, d);
     ew_fns[v][op](x, y, b, c, n, static_cast<uint32_t>(d > 0 ? d : 1));
 }
-void sk_ew(int op, const float *x, float *y, const float *b, const float *c, size_t n, int d) { sk_ew_variant(1, op, x, y, b, c, n, d); }
+void sk_ew(int op, const float *x, float *y, const float *b, const float *c, size_t n, int d) {
+    sk_enter("sk_ew"); sk_ew_variant(1, op, x, y, b, c, n, d); }
 
 void sk_ew_ssm(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z) {
+    sk_enter("sk_ew_ssm");
     if (n_vh + n_z == 0) return;
     ew_ssm_launch(beta, alpha, gamma, dt, a, z, n_vh, static_cast<uint32_t>(V), n_z);
 }
 
 void sk_ew_quant(int op, uint32_t wtype, const float *x, const float *b, int8_t *q, float *d, size_t n, int dd) {
+    sk_enter("sk_ew_quant");
     const int qk = wtype == T_Q8_0 ? 32 : 256;
     if (n % qk != 0 || (op != 0 && op != 1) || (op == 0 && dd <= 0)) die("sycl kernels: ew_quant op %d of %zu values", op, n);
     const uint32_t du = static_cast<uint32_t>(dd > 0 ? dd : 1);
@@ -1133,6 +1141,7 @@ const char *sk_conv_variant_name(int v) {
     return conv_names[v];
 }
 void sk_conv_variant(int v, const float *qkv, float *state, const float *w, float *out, int n, int channels, int K, int l2_heads, int S, float l2_eps, float l2_post) {
+    sk_enter("sk_conv_variant");
     if (v < 0 || v >= N_CONV || K < 2 || K > 8 || n < 0) die("sycl kernels: conv layout %d, K %d, n %d", v, K, n);
     if (n == 0) return;
     const bool tile_ok = K == 4 && S == 128 && channels % 128 == 0 && l2_heads * S <= channels;
@@ -1153,6 +1162,7 @@ void sk_conv_variant(int v, const float *qkv, float *state, const float *w, floa
     conv_state_update(qkv, state, n, channels, K);
 }
 void sk_conv(const float *qkv, float *state, const float *w, float *out, int n, int channels, int K, int l2_heads, int S, float l2_eps, float l2_post) {
+    sk_enter("sk_conv");
     sk_conv_variant(1, qkv, state, w, out, n, channels, K, l2_heads, S, l2_eps, l2_post);
 }
 
@@ -1162,6 +1172,7 @@ const char *sk_gdn_variant_name(int v) {
     return gdn_variants[v].name;
 }
 void sk_gdn_variant(int v, float *state, const float *conv, const float *gamma, const float *beta, float *out, int n, int groups, int heads, int channels) {
+    sk_enter("sk_gdn_variant");
     if (v < 0 || v >= N_GDN || n < 0) die("sycl kernels: gdn layout %d, n %d", v, n);
     if (n == 0) return;
     if (reinterpret_cast<uintptr_t>(state) % 16 != 0 || channels % 4 != 0 || reinterpret_cast<uintptr_t>(conv) % 16 != 0) die("sycl kernels: gdn state or conv not 16-byte aligned");
@@ -1170,10 +1181,12 @@ void sk_gdn_variant(int v, float *state, const float *conv, const float *gamma, 
     gdn_variants[v].fn(a);
 }
 void sk_gdn(float *state, const float *conv, const float *gamma, const float *beta, float *out, int n, int groups, int heads, int channels) {
+    sk_enter("sk_gdn");
     sk_gdn_variant(GDN_DEFAULT, state, conv, gamma, beta, out, n, groups, heads, channels);
 }
 // The default layout (sg16 4 rows x4 contiguous, the same arithmetic) that also stores the rollback points; snap holds n_keep states of heads * 128 * 128 floats.
 void sk_gdn_snap(float *state, const float *conv, const float *gamma, const float *beta, float *out, int n, int groups, int heads, int channels, float *snap, int n_keep) {
+    sk_enter("sk_gdn_snap");
     static_assert(GDN_DEFAULT == 3);
     if (n < 0 || n_keep < 0 || (n_keep > 0 && !snap)) die("sycl kernels: gdn snap n %d keep %d", n, n_keep);
     if (n == 0) return;
@@ -1187,6 +1200,7 @@ void sk_gdn_snap(float *state, const float *conv, const float *gamma, const floa
 // Rollback points of the conv state (Y5e): snap[k - 1] (k = 1..n_keep) is the state after undoing k tokens: the K - 1 columns n - k.. of [old state | this batch's qkv]
 // of every channel (the loop in attn_linear, src/model.c). Run before sk_conv, which updates the state.
 void sk_conv_snap(const float *qkv, const float *state, float *snap, int n, int channels, int K, int n_keep) {
+    sk_enter("sk_conv_snap");
     if (n <= 0 || n_keep <= 0) return;
     if (K < 2 || K > 8 || n_keep > n) die("sycl kernels: conv snap n %d keep %d K %d", n, n_keep, K);
     const uint32_t Ku = static_cast<uint32_t>(K), nu = static_cast<uint32_t>(n), ch_n = static_cast<uint32_t>(channels);
@@ -1209,6 +1223,7 @@ const char *sk_rope_variant_name(int v) {
     return rope_names[v];
 }
 void sk_rope_variant(int v, float *q, float *k, const float *vv, const float *rope, uint16_t *kv_k, uint16_t *kv_v, int n, int heads, int kv_heads, int dim, int n_rot, int n_ctx, int pos0) {
+    sk_enter("sk_rope_variant");
     if (v < 0 || v >= 2 || n < 0 || dim % 32 != 0 || n_rot % 2 != 0 || n_rot > dim) die("sycl kernels: rope layout %d, dim %d, n_rot %d", v, dim, n_rot);
     if (n == 0) return;
     RopeArgs a = {q, k, vv, rope, kv_k, kv_v, static_cast<uint32_t>(n), static_cast<uint32_t>(heads), static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(dim), static_cast<uint32_t>(n_rot),
@@ -1217,6 +1232,7 @@ void sk_rope_variant(int v, float *q, float *k, const float *vv, const float *ro
     else rope_flat(a);
 }
 void sk_rope(float *q, float *k, const float *vv, const float *rope, uint16_t *kv_k, uint16_t *kv_v, int n, int heads, int kv_heads, int dim, int n_rot, int n_ctx, int pos0) {
+    sk_enter("sk_rope");
     sk_rope_variant(1, q, k, vv, rope, kv_k, kv_v, n, heads, kv_heads, dim, n_rot, n_ctx, pos0);
 }
 
@@ -1226,12 +1242,14 @@ const char *sk_route_variant_name(int v) {
     return route_names[v];
 }
 void sk_route_variant(int v, const float *logits, uint32_t *ids, float *weights, int n, int n_expert) {
+    sk_enter("sk_route_variant");
     if (v < 0 || v >= 2 || n_expert < 8 || n_expert > 256 || n < 0) die("sycl kernels: route layout %d, %d experts", v, n_expert);
     if (n == 0) return;
     if (v == 0) route_wg(logits, ids, weights, n, n_expert);
     else route_sg(logits, ids, weights, n, n_expert);
 }
-void sk_route(const float *logits, uint32_t *ids, float *weights, int n, int n_expert) { sk_route_variant(1, logits, ids, weights, n, n_expert); }
+void sk_route(const float *logits, uint32_t *ids, float *weights, int n, int n_expert) {
+    sk_enter("sk_route"); sk_route_variant(1, logits, ids, weights, n, n_expert); }
 
 int sk_combine_variants(void) { return 2; }
 const char *sk_combine_variant_name(int v) {
@@ -1239,6 +1257,7 @@ const char *sk_combine_variant_name(int v) {
     return combine_names[v];
 }
 void sk_combine_variant(int v, const float *down, const float *weights, const float *shared_down, const float *shared_gate, const float *sa, float *out, int n_tok, int D) {
+    sk_enter("sk_combine_variant");
     if (v < 0 || v >= 2 || n_tok < 0) die("sycl kernels: combine layout %d", v);
     if (n_tok == 0) return;
     if (v == 1 && (D % 4 != 0 || !aligned16(down) || !aligned16(shared_down) || !aligned16(sa) || !aligned16(out))) v = 0;
@@ -1246,10 +1265,12 @@ void sk_combine_variant(int v, const float *down, const float *weights, const fl
     else combine_launch<4>(down, weights, shared_down, shared_gate, sa, out, n_tok, D);
 }
 void sk_combine(const float *down, const float *weights, const float *shared_down, const float *shared_gate, const float *sa, float *out, int n_tok, int D) {
+    sk_enter("sk_combine");
     sk_combine_variant(1, down, weights, shared_down, shared_gate, sa, out, n_tok, D);
 }
 
 void sk_exp_ports(int port, const float *x, float *y, size_t n) {
+    sk_enter("sk_exp_ports");
     if (port < 0 || port > 2) die("sycl kernels: exp port %d", port);
     if (n == 0) return;
     const size_t groups = (n + 255) / 256;
