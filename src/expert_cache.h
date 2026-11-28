@@ -111,6 +111,8 @@ void ec_set_repack(expert_cache *c, ec_repack_fn fn, void *ctx);
 int ec_repacked(const expert_cache *c);
 
 expert_stats ec_stats(const expert_cache *c);
+// Memory of the cache: bytes allocated (the pieces made so far, or the whole region in the plain mode) and the part of them resident in RAM now (mincore).
+void ec_mem_usage(const expert_cache *c, size_t *alloc, size_t *touched);
 
 // SYCL cache memory (SLUICE_SYCL builds). Switched on before ec_create, the cache holds no single region:
 // its slots live in pieces of locked anonymous memory imported into Level Zero (64 MiB by default, or one slot if larger; piece_bytes

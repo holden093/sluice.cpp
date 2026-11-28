@@ -128,6 +128,7 @@ size_t sy_usable_bytes(const void *p) {
 }
 
 static size_t g_total_imports; // regions imported so far, released or not (g_mu)
+static std::map<void *, size_t> g_import_bytes; // region -> bytes, for the live total (g_mu)
 size_t sy_import_region(void *p, size_t bytes) {
     if (!sy_available()) return 0;
     { std::lock_guard<std::mutex> lk(g_mu); reap_zombies(); }
@@ -152,6 +153,7 @@ size_t sy_import_region(void *p, size_t bytes) {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_imports[p] = chunks;
+        g_import_bytes[p] = bytes;
         g_total_imports++;
     }
     return chunks.size();
@@ -163,6 +165,7 @@ static void release_locked(void *p) { // g_mu held
     g_free_calls++; // counts released regions as well as sy_free calls: the cache's pieces are imported regions now
     for (void *c : it->second) zeMemFree(g_ctx, c);
     g_imports.erase(it);
+    g_import_bytes.erase(p);
 }
 void sy_release_region(void *p) {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -171,6 +174,12 @@ void sy_release_region(void *p) {
 
 size_t sy_total_imports(void) { std::lock_guard<std::mutex> lk(g_mu); return g_total_imports; }
 size_t sy_live_imports(void) { std::lock_guard<std::mutex> lk(g_mu); return g_imports.size(); }
+size_t sy_live_import_bytes(void) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    size_t t = 0;
+    for (const auto &e : g_import_bytes) t += e.second;
+    return t;
+}
 
 int sy_unmap_region(void *p, size_t n) {
     std::lock_guard<std::mutex> lk(g_mu);

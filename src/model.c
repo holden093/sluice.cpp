@@ -543,6 +543,90 @@ expert_stats model_expert_stats(const model *m) {
 }
 size_t model_resident_bytes(const model *m) { return m->resident; }
 
+// ---- memory by kind (E5.1) -------------------------------------------------------------------------------------------------------------------
+
+int model_mem_items(const model *m, mem_item *out) {
+    int n = 0;
+    const size_t state = (size_t)m->n_recurrent * (m->conv_bytes + m->dn_bytes);
+    // The resident region is locked whole (res_cap, of which res_used is handed out): its weights are what is not the recurrent state in the used part, and the
+    // unused tail (the bound of resident_bound over the tensors actually loaded) is locked too, so it has its own line.
+    const size_t res_used_t = mem_touched(m->res, m->res_used);
+    out[n++] = (mem_item){"resident weights", m->res_used - state, res_used_t > state ? res_used_t - state : 0, 1};
+    out[n++] = (mem_item){"recurrent state", state, state, 1};
+    out[n++] = (mem_item){"resident region, unused tail", m->res_cap - m->res_used, mem_touched((char *)m->res + m->res_used, m->res_cap - m->res_used), 1};
+    if (m->draft) {
+        const layer *h = &m->layers[m->head];
+        uint64_t a = 0, t = 0;
+        for (int i = 0; i < 3; i++) {
+            const uint8_t *p = i == 0 ? h->mem_gate : i == 1 ? h->mem_up : h->mem_down;
+            a += h->mem_bytes[i];
+            t += mem_touched(p, h->mem_bytes[i]);
+        }
+        out[n++] = (mem_item){"MTP head experts", a, t, 1};
+    }
+    size_t kva, kvt, sna, snt;
+    state_mem(m, &kva, &kvt, &sna, &snt);
+    out[n++] = (mem_item){"KV cache", kva, kvt, 1};
+    out[n++] = (mem_item){m->gpu_rollback ? "snapshots (drafting)" : "snapshots (drafting, heap)", sna, snt, m->gpu_rollback}; // shared (locked) only with a GPU rollback backend
+    size_t eca = 0, ect = 0;
+    for (int i = 0; i < m->n_caches; i++) {
+        size_t a, t;
+        ec_mem_usage(m->caches[i], &a, &t);
+        eca += a;
+        ect += t;
+    }
+    out[n++] = (mem_item){"expert cache", eca, ect, 1};
+    size_t acta = 0, actt = 0, gheap = 0;
+    if (m->gpu) gpu_mem(m->gpu, &acta, &actt, &gheap);
+    out[n++] = (mem_item){"activations (GPU)", acta, actt, 1};
+    out[n++] = (mem_item){"scratch arena (virtual)", m->arena_cap, mem_touched(m->arena, m->arena_cap), 0};
+    const size_t E = (size_t)m->n_expert, D = (size_t)m->n_embd;
+    size_t other = (size_t)m->n_threads * (size_t)m->n_ctx * (size_t)attn_group_padded(m) * sizeof(float) + (size_t)m->n_ctx * sizeof(int) + (size_t)m->n_rot * sizeof(float) +
+                   (size_t)m->n_layer * E * sizeof(uint32_t) + E + (m->mtp_pending ? D * sizeof(float) + (size_t)(m->n_ubatch + 1) * D * sizeof(float) : 0) +
+                   (size_t)m->n_load * sizeof(layer) + (size_t)(m->n_slots + 1) * sizeof(slot_state) + (size_t)ARCH_MAX_STEPS * sizeof(arch_step) + // the layer, slot and schedule arrays
+                   (size_t)m->n_layer * (3 * sizeof(int) + sizeof(double)) + (size_t)m->n_sched * 2 * sizeof(int) + gheap;                        // the cache maps, the GPU backend's heap arrays
+    out[n++] = (mem_item){"other host buffers", other, other, 0};
+    return n;
+}
+
+static double gib(uint64_t b) { return (double)b / (1 << 30); }
+
+static void proc_kb(const char *file, const char *key, double *gib_out) {
+    *gib_out = -1;
+    FILE *f = fopen(file, "r");
+    if (!f) return;
+    char line[256], fmt[64];
+    unsigned long long kb;
+    snprintf(fmt, sizeof fmt, "%s: %%llu kB", key);
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, fmt, &kb) == 1) { *gib_out = (double)kb / (1 << 20); break; }
+    fclose(f);
+}
+
+void model_mem_report(const model *m, const char *extra_kind, uint64_t extra_bytes, char *buf, size_t cap) {
+    mem_item it[MEM_MAX_ITEMS];
+    int n = model_mem_items(m, it);
+    if (extra_kind) it[n++] = (mem_item){extra_kind, extra_bytes, extra_bytes, 0};
+    size_t off = 0;
+#define ADD(...) do { if (off < cap) off += (size_t)snprintf(buf + off, cap - off, __VA_ARGS__); } while (0)
+    ADD("memory by kind (resident now / allocated)\n");
+    uint64_t locked = 0, all = 0; // locked: allocated bytes of the locked kinds (mlock counts a locked range whole, touched or not); all: resident bytes
+    for (int i = 0; i < n; i++) {
+        ADD("  %-24s %7.2f GiB / %7.2f GiB%s\n", it[i].kind, gib(it[i].touched), gib(it[i].alloc), it[i].locked ? "  locked" : "");
+        all += it[i].touched;
+        if (it[i].locked) locked += it[i].alloc;
+    }
+    double vmrss, vmlck;
+    proc_kb("/proc/self/status", "VmRSS", &vmrss);
+    proc_kb("/proc/self/status", "VmLck", &vmlck);
+    ADD("  locked kinds %.2f GiB allocated, VmLck %.2f GiB, difference %+.2f GiB (mlock counts a locked range whole)\n", gib(locked), vmlck, vmlck - gib(locked));
+    ADD("  all kinds    %.2f GiB resident, VmRSS %.2f GiB, difference %+.2f GiB (the difference: what is not counted above: the tokenizer tables, the profile and settings, the prompt text, the C library's heap overhead, the binary and its libraries, the GPU runtime, the page cache of file reads)\n", gib(all), vmrss, vmrss - gib(all));
+    size_t total, live;
+    gpu_import_counts(&total, &live);
+    ADD("  GPU imports  %zu live of %zu made, %.2f GiB (views of the locked memory above, not extra)\n", live, total, gib(gpu_import_live_bytes()));
+#undef ADD
+}
+
 model_timers model_get_timers(const model *m) {
     model_timers t = m->t;
     t.io = model_expert_stats(m).io_seconds;

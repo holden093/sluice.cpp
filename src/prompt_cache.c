@@ -68,6 +68,16 @@ void pc_free(prompt_cache *c) {
 
 int pc_n_checkpoints(const prompt_cache *c) { return c->n; }
 
+uint64_t pc_mem_bytes(const prompt_cache *c) {
+    uint64_t t = 0;
+    for (int i = 0; i < c->n; i++) {
+        size_t b;
+        model_state_data(c->ck[i].state, &b);
+        t += b + (uint64_t)model_n_ctx(c->m) * sizeof(int);
+    }
+    return t;
+}
+
 static void remove_at(prompt_cache *c, int i) {
     c->slot_used[c->ck[i].slot] = 0;
     model_state_free(c->ck[i].state);

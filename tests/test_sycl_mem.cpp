@@ -210,6 +210,22 @@ int main(int argc, char **argv) {
         printf("B fixed region: ok\n");
     }
 
+    // B2 (E5.1): the live import bytes follow imports and releases, against sizes the test records itself
+    {
+        const size_t b0 = sy_live_import_bytes(), n0 = sy_live_imports();
+        const size_t sz[3] = {8 * MiB, 16 * MiB + 4096, 24 * MiB};
+        void *r[3];
+        size_t sum = 0;
+        for (int i = 0; i < 3; i++) { r[i] = map_shared(sz[i]); sum += sz[i]; }
+        expect(sy_live_import_bytes() == b0 + sum && sy_live_imports() == n0 + 3, "live import bytes after three imports are the sizes imported");
+        unmap_shared(r[1], sz[1]);
+        expect(sy_live_import_bytes() == b0 + sum - sz[1] && sy_live_imports() == n0 + 2, "a release subtracts the region's bytes");
+        unmap_shared(r[0], sz[0]);
+        unmap_shared(r[2], sz[2]);
+        expect(sy_live_import_bytes() == b0 && sy_live_imports() == n0, "all released: back to the bytes before");
+        printf("B2 live import bytes: ok\n");
+    }
+
     // C: the cache as pieces.
     expect(ec_use_shared_pieces(1, 0) == 1, "ec_use_shared_pieces");
     const size_t slot = 3 * (303104 + 4096);

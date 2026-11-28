@@ -22,6 +22,9 @@ void gpu_decode_rows(struct model *m, const int *tokens, int n, int n_output);
 
 // Imported regions so far and still live (SLUICE_TEST_MEM_TRACE, tools/soak.py); 0 and 0 without a GPU backend.
 void gpu_import_counts(size_t *total, size_t *live);
+// Bytes of the imported regions that are live now (views of memory sluice owns, not extra memory), and the backend's own region: the activations, allocated and resident.
+size_t gpu_import_live_bytes(void);
+void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_bytes); // heap_bytes: the backend's C heap arrays (heat, keys, handoff scratch)
 
 // Logits of output row `row` of the last GPU decode, for row < model.gpu_logits.
 const float *gpu_row_logits(const gpu *g, int row);

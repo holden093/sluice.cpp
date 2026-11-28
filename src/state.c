@@ -6,6 +6,43 @@
 #include "util.h"
 
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+// Bytes of [p, p + len) that are resident (mincore, in whole pages): what the kernel has given the mapping so far. A mapping that cannot be queried counts 0.
+size_t mem_touched(const void *p, size_t len) {
+    if (!p || !len) return 0;
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t a = (uintptr_t)p & ~(uintptr_t)(page - 1), e = ((uintptr_t)p + len + page - 1) & ~(uintptr_t)(page - 1);
+    enum { CHUNK_PAGES = 1 << 16 };
+    unsigned char vec[CHUNK_PAGES];
+    size_t pages = 0;
+    for (uintptr_t x = a; x < e; x += (size_t)CHUNK_PAGES * page) {
+        const size_t n = (e - x) / page < CHUNK_PAGES ? (e - x) / page : CHUNK_PAGES;
+        if (mincore((void *)x, n * page, vec)) return pages * page;
+        for (size_t i = 0; i < n; i++) pages += vec[i] & 1;
+    }
+    return pages * page;
+}
+
+// The memory the slots hold, by what it is: the KV cells of the attention slots (allocated, resident) and the rollback snapshots of the recurrent ones.
+void state_mem(const model *m, size_t *kv_alloc, size_t *kv_touched, size_t *snap_alloc, size_t *snap_touched) {
+    *kv_alloc = *kv_touched = *snap_alloc = *snap_touched = 0;
+    for (int i = 0; i <= m->n_slots; i++) {
+        const slot_state *s = &m->slots[i];
+        if (s->kv_k) {
+            const size_t b = (size_t)m->n_ctx * (size_t)(m->n_head_kv * m->head_dim) * sizeof(uint16_t);
+            *kv_alloc += 2 * b;
+            *kv_touched += mem_touched(s->kv_k, b) + mem_touched(s->kv_v, b);
+        }
+        if (s->conv_snap) { // shared (map_shared, page-rounded) with a GPU rollback backend, else C heap, exactly as gdn_snap_alloc made them
+            const size_t c = m->gpu_rollback ? ((size_t)m->snap_cap * m->conv_bytes + 4095) & ~(size_t)4095 : (size_t)m->snap_cap * m->conv_bytes;
+            const size_t d = m->gpu_rollback ? ((size_t)m->snap_cap * m->dn_bytes + 4095) & ~(size_t)4095 : (size_t)m->snap_cap * m->dn_bytes;
+            *snap_alloc += c + d;
+            *snap_touched += mem_touched(s->conv_snap, c) + mem_touched(s->dn_snap, d);
+        }
+    }
+}
 
 // With a GPU backend that keeps rollback points the snapshots are shared (imported) memory, since its kernels write them.
 static size_t snap_map_bytes(size_t bytes) { return (bytes + 4095) & ~(size_t)4095; }

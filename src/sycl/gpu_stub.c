@@ -17,6 +17,8 @@ void gpu_decode_rows(struct model *m, const int *tokens, int n, int n_output) {
 }
 
 void gpu_import_counts(size_t *total, size_t *live) { *total = 0; *live = 0; }
+size_t gpu_import_live_bytes(void) { return 0; }
+void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_bytes) { (void)g; *act_alloc = *act_touched = *heap_bytes = 0; }
 
 const float *gpu_row_logits(const gpu *g, int row) {
     (void)g; (void)row;

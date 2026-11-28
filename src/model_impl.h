@@ -73,6 +73,8 @@ typedef struct {
     void (*cell_fill)(model *m, slot_state *s, int from, int to);   // cells [from, to) repeat the first `from` cells (bench context fill)
 } state_ops;
 const state_ops *state_ops_for(int kind);
+size_t mem_touched(const void *p, size_t len);
+void state_mem(const model *m, size_t *kv_alloc, size_t *kv_touched, size_t *snap_alloc, size_t *snap_touched);
 // A block of the resident region (zeroed, never freed before the model): where recurrent state lives.
 void *model_res_alloc(model *m, size_t n);
 

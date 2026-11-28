@@ -243,6 +243,24 @@ int main(int argc, char **argv) {
         ec_destroy(d);
         puts("expert visits: an acquire waits for the reads of its own visit and the earlier ones only (200 ms reads: the revisit gets its bytes, the earlier visit of the layer does not wait)");
     }
+    // 8. the memory accessor (E5.1): the cache reports what it allocated and what is resident; reads raise the resident part, a shrink gives it back
+    {
+        expert_cache *c = make(p, path, 16);
+        size_t alloc0, touched0, alloc1, touched1, alloc2, touched2;
+        ec_mem_usage(c, &alloc0, &touched0);
+        assert(alloc0 > 0 || ec_pieces(c).shared); // the plain mode holds its whole region from the start; shared pieces come when a slot needs them
+        assert(touched0 <= alloc0 || alloc0 == 0);
+        for (int v = 0; v < N_VISITS; v++) visit(c, v, all, 4, 0);
+        ec_mem_usage(c, &alloc1, &touched1);
+        assert(alloc1 >= alloc0 && touched1 <= alloc1 && touched1 > touched0);
+        assert(touched1 >= (size_t)ec_stats(c).slots_used * 4096); // each used slot holds at least its pages
+        ec_set_slots(c, 8);
+        ec_flush_frees(c);
+        ec_mem_usage(c, &alloc2, &touched2);
+        assert(touched2 < touched1 && touched2 <= alloc2); // the freed slots' memory is no longer counted
+        ec_destroy(c);
+        puts("expert visits: ec_mem_usage reports allocated and resident bytes; reads raise the resident part and a shrink gives it back");
+    }
     pool_destroy(p);
     unlink(path);
     puts("expert_visits: PASS");

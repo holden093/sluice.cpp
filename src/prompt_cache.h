@@ -22,6 +22,8 @@ void pc_after_token(prompt_cache *c);
 void pc_checkpoint(prompt_cache *c);
 
 int pc_n_checkpoints(const prompt_cache *c);
+// Heap bytes of the checkpoints held (each one's state and token list).
+uint64_t pc_mem_bytes(const prompt_cache *c);
 
 // Loads a saved cache into the model. Returns NULL on success or when the file does
 // not exist, otherwise the reason it was refused. A refused file leaves the cache empty.

@@ -1062,6 +1062,32 @@ void ec_set_repack(expert_cache *c, ec_repack_fn fn, void *ctx) {
 
 int ec_repacked(const expert_cache *c) { return c->repack != NULL; }
 
+static size_t resident_bytes(const void *p, size_t len) {
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    unsigned char vec[1 << 14];
+    size_t pages = 0;
+    for (size_t off = 0; off < len; off += sizeof vec * page) {
+        const size_t n = (len - off + page - 1) / page < sizeof vec ? (len - off + page - 1) / page : sizeof vec;
+        if (mincore((char *)p + off, n * page, vec)) return pages * page; // a piece freed meanwhile (governor): counts what was seen
+        for (size_t i = 0; i < n; i++) pages += vec[i] & 1;
+    }
+    return pages * page;
+}
+
+void ec_mem_usage(const expert_cache *c, size_t *alloc, size_t *touched) {
+    *alloc = *touched = 0;
+    if (!c->shared) {
+        *alloc = (size_t)c->max_slots * c->slot_bytes;
+        *touched = resident_bytes(c->mem, *alloc);
+        return;
+    }
+    for (int i = 0; i < c->n_pieces; i++) {
+        if (!c->piece[i]) continue;
+        *alloc += c->piece_bytes;
+        *touched += resident_bytes(c->piece[i], c->piece_bytes);
+    }
+}
+
 expert_stats ec_stats(const expert_cache *c) {
     expert_stats s = c->stats;
     s.repacks = atomic_load(&c->repacks);

@@ -755,6 +755,11 @@ int main(int argc, char **argv) {
                     (unsigned long long)n_accepted, (unsigned long long)n_rounds, n_drafted ? 100.0 * (double)n_accepted / (double)n_drafted : 0.0, model_mtp_experts_used(m));
         fprintf(stderr, "settings    context %d, batch %d, threads %d, %s\n", a.n_ctx, a.n_ubatch, a.n_threads, a.gpu ? "gpu" : "cpu");
         print_stats(m, t0, t_load, &s0, &s1, &s2, n_ids, n_gen);
+        {
+            char memr[2048];
+            model_mem_report(m, pc ? "prompt-cache checkpoints" : NULL, pc ? pc_mem_bytes(pc) : 0, memr, sizeof memr);
+            fputs(memr, stderr);
+        }
         if (a.mem_target_gib > 0)
             fprintf(stderr, "governor    target %.1f GiB, cache now %.2f GiB, lowest %.2f GiB, %d shrinks, %d grows, highest process memory seen %.2f GiB\n",
                     a.mem_target_gib, (double)mt.g.budget / (1 << 30), (double)mt.min_budget / (1 << 30), mt.g.shrinks, mt.g.grows, (double)mt.max_rss / (1 << 30));

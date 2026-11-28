@@ -143,6 +143,19 @@ size_t model_preload(model *m, size_t bytes);
 expert_stats model_expert_stats(const model *m);
 size_t model_resident_bytes(const model *m);
 
+// Where the memory is, by kind (E5.1). One item per kind: bytes allocated and the part resident in RAM now (mincore, read when asked, nothing counted in a hot
+// path); locked kinds are the sluice-owned regions (mlock ONFAULT: pages are locked as touched, but VmLck counts a locked range whole, so the allocated bytes of the locked kinds add up to VmLck). The scratch arena's alloc is its virtual reserve.
+typedef struct {
+    const char *kind;
+    uint64_t alloc, touched;
+    int locked;
+} mem_item;
+enum { MEM_MAX_ITEMS = 13 };
+int model_mem_items(const model *m, mem_item *out); // returns the number of items
+// The report as text: the items, the sum of the locked kinds against VmLck, the sum of all against VmRSS (both shown with the difference and what it is),
+// and the GPU imports. extra_kind/extra_bytes: one more host kind the caller owns (the prompt cache's checkpoints), or NULL.
+void model_mem_report(const model *m, const char *extra_kind, uint64_t extra_bytes, char *buf, size_t cap);
+
 // Debug dumps of each layer's output and routed experts, in the reference tool's format.
 void model_set_debug(model *m, FILE *layer_out, FILE *experts_out);
 // For debugging: each attention scan at or after from_pos (queries and results),

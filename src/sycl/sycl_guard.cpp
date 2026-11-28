@@ -8,6 +8,7 @@
 #include <atomic>
 #include <exception>
 #include <mutex>
+#include <stdexcept>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,15 +18,17 @@ extern "C" {
 const char *sk_where = "(none)";
 int sk_layer = -1;
 int sk_inject_on = 0;
+int sk_depth = 0;
 
 }
 
 namespace {
 
-// SLUICE_TEST_SYCL_FAIL=KIND:WHERE[:N]  KIND oor (OUT_OF_RESOURCES thrown by the entry), lost (DEVICE_LOST thrown by the entry), async (OUT_OF_RESOURCES recorded as an
+// SLUICE_TEST_SYCL_FAIL=KIND:WHERE[:N]  KIND oor (OUT_OF_RESOURCES thrown by the entry), lost (DEVICE_LOST thrown by the entry), escape (a std::runtime_error, which no guard
+// catches: it reaches the terminate backstop), async (OUT_OF_RESOURCES recorded as an
 // asynchronous error, reported at the next wait); WHERE a kernel name (sk_mm) or #N (the Nth sk_enter of the process); N the Nth call of that kernel (default 1).
 struct Inject {
-    int kind = 0; // 1 oor, 2 lost, 3 async
+    int kind = 0; // 1 oor, 2 lost, 3 async, 4 escape
     char where[64] = "";
     long nth = 1, seen = 0, total = 0;
     int by_index = 0;
@@ -47,9 +50,9 @@ struct Init {
             fprintf(stderr, "error: SLUICE_TEST_SYCL_FAIL=%s: wanted KIND:WHERE[:N]\n", s);
             exit(1);
         }
-        inj.kind = !strcmp(kind, "oor") ? 1 : !strcmp(kind, "lost") ? 2 : !strcmp(kind, "async") ? 3 : 0;
+        inj.kind = !strcmp(kind, "oor") ? 1 : !strcmp(kind, "lost") ? 2 : !strcmp(kind, "async") ? 3 : !strcmp(kind, "escape") ? 4 : 0;
         if (!inj.kind) {
-            fprintf(stderr, "error: SLUICE_TEST_SYCL_FAIL=%s: kind must be oor, lost or async\n", s);
+            fprintf(stderr, "error: SLUICE_TEST_SYCL_FAIL=%s: kind must be oor, lost, async or escape\n", s);
             exit(1);
         }
         char *colon = strchr(rest, ':');
@@ -129,6 +132,7 @@ void sk_inject_hit(const char *kernel) {
         });
         return;
     }
+    if (inj.kind == 4) throw std::runtime_error("injected: an exception no guard catches (SLUICE_TEST_SYCL_FAIL)");
     throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
                           inj.kind == 1 ? "injected: Native API failed. Native API returns: UR_RESULT_ERROR_OUT_OF_RESOURCES (SLUICE_TEST_SYCL_FAIL)"
                                         : "injected: Native API failed. Native API returns: UR_RESULT_ERROR_DEVICE_LOST (SLUICE_TEST_SYCL_FAIL)");

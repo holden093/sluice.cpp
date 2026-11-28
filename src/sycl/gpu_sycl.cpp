@@ -481,6 +481,17 @@ void gpu_prefetch_pump(model *m, int si, int n, int n_output) {
 
 extern "C" {
 
+size_t gpu_import_live_bytes(void) { return sy_live_import_bytes(); }
+
+void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_bytes) {
+    *act_alloc = g->act_bytes;
+    *act_touched = mem_touched(g->act, g->act_bytes);
+    const model *m = g->m;
+    const gpu_scratch_sizes &z = g->sc.sz;
+    *heap_bytes = (size_t)m->n_layer * (size_t)m->n_expert * (sizeof(uint32_t) + sizeof(uint64_t)) + // heat, key
+                  (z.count + z.group_of + z.uniq + z.start + z.fill + z.cand) * sizeof(int) + z.ptrs * sizeof(expert_ptrs) + (size_t)m->n_layer * 2; // handoff arrays, planar and issued flags
+}
+
 void gpu_import_counts(size_t *total, size_t *live) {
     *total = sy_total_imports();
     *live = sy_live_imports();
@@ -535,6 +546,7 @@ gpu *gpu_create(model *m) {
 }
 
 static gpu *create_impl(model *m) {
+    sk_enter("gpu_create"); // the injection point of the creation (SLUICE_TEST_SYCL_FAIL=oor:gpu_create)
     if (!sy_available()) {
         fprintf(stderr, "note: no SYCL GPU (%s), decoding on the CPU\n", sy_error());
         return NULL;

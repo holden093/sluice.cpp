@@ -1,7 +1,7 @@
 #!/bin/bash
 # E5.0: SYCL errors (OUT_OF_RESOURCES, DEVICE_LOST, an asynchronous error) are caught: one error that names the kernel and the memory state, a non-zero exit by
 # return (not an abort or a core dump), the terminal restored in --tui. The failures are injected by SLUICE_TEST_SYCL_FAIL=KIND:WHERE[:N] (src/sycl/sycl_guard.cpp;
-# KIND oor, lost, async; WHERE a kernel name or #N, the Nth kernel entry). Without it nothing changes. Usage: tests/test_sycl_fail.sh model.gguf [build dir]
+# KIND oor, lost, async, escape; WHERE a kernel name or #N, the Nth kernel entry). Without it nothing changes. Usage: tests/test_sycl_fail.sh model.gguf [build dir]
 set -u
 model=$(readlink -f "${1:?usage: tests/test_sycl_fail.sh model.gguf [build dir]}")
 build=$(readlink -f "${2:-build}")
@@ -48,11 +48,19 @@ expect lost_nth "sk_[a-z0-9_]*" "" "DEVICE_LOST"
 check "DEVICE_LOST thrown at the 40th kernel entry" $?
 
 run async_route async:sk_route:2
-expect async_route "sk_[a-z0-9_]*" " (asynchronous)" "OUT_OF_RESOURCES"
+expect async_route sk_route " (asynchronous)" "OUT_OF_RESOURCES"
 check "an asynchronous error recorded at the 2nd sk_route is reported at the next wait" $?
 
+run oor_create oor:gpu_create
+expect oor_create gpu_create "" "OUT_OF_RESOURCES"
+check "OUT_OF_RESOURCES thrown while the backend is created (gpu_create)" $?
+
+run escape_mm escape:sk_mm:2
+{ [ $rc -eq 1 ] && grep -q "^error: uncaught exception outside a guarded GPU entry (last kernel sk_mm): injected" escape_mm.err && ! grep -qi "terminate called\|Aborted\|core dumped" escape_mm.err && ! ls core* >/dev/null 2>&1; }
+check "an exception no guard catches reaches the terminate backstop: one line naming the kernel, exit 1, no abort" $?
+
 run lost_first lost:#1
-expect lost_first "sk_[a-z0-9_]*" "" "DEVICE_LOST"
+expect lost_first "[a-z0-9_]*" "" "DEVICE_LOST"
 check "DEVICE_LOST thrown at the very first kernel entry (at load or the first decode)" $?
 
 run oor_prefill oor:sk_mm:1 --cache-mib 600 -b 64

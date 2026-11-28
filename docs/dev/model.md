@@ -73,6 +73,8 @@ The operator procedure is [../runbook.md](../runbook.md) section 6.
 
 ## CLI and stats
 
+**Memory by kind (E5.1).** `model_mem_items` / `model_mem_report` (model.c) say where the memory is: per kind the bytes allocated (known sizes) and the bytes resident now (`mem_touched`, mincore, read when asked; nothing is counted in a hot path), from accessors next to the allocations: `state_mem` (KV cells and rollback snapshots, state.c), `ec_mem_usage` (expert cache pieces or region, expert_cache.c), `gpu_mem` (activations, gpu_sycl.cpp), `pc_mem_bytes` (prompt-cache checkpoints), `sy_live_import_bytes` (imports). `--stats` prints the report on stderr after the stage table and `/stats` appends it; the allocated bytes of the locked kinds are summed against `VmLck` (a locked range counts whole) and the resident bytes of all kinds against `VmRSS` (runbook, `memory by kind`).
+
 `src/main.c`: CLI and `--stats` reporting.
 
 `-i` (only with `SLUICE_TEST_REPL=1`; otherwise `parse_args` refuses it) and `--tui` go to `run_interactive` (loads the model through `open_model`, shared with the one-shot run, and calls `repl_run`); the one-shot path is unchanged.

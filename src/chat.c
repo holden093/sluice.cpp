@@ -549,7 +549,7 @@ void chat_new_conversation(chat *ch) {
 
 static void stats_view(chat *ch) {
     repl_cfg *c = ch->c;
-    char a[24], b[24], t[2048];
+    char a[24], b[24], t[4096];
     size_t o = 0;
     fmt_int(a, sizeof a, model_n_past(c->m));
     fmt_int(b, sizeof b, c->n_ctx);
@@ -577,6 +577,7 @@ static void stats_view(chat *ch) {
     char reasons[64];
     if (chat_gpu_state(&mhz, &thr, reasons, sizeof reasons)) ADD("gpu           %d MHz, throttle: %s\n", mhz, reasons);
     else ADD("gpu           clock not readable\n");
+    if (o < sizeof t) model_mem_report(c->m, NULL, 0, t + o, sizeof t - o);
 #undef ADD
     ch->ui.message(ch->ui.u, CHAT_OUT, t);
 }
