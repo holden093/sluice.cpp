@@ -43,6 +43,8 @@ typedef struct {
 
 static void *reader_main(void *arg);
 static void *allocator_main(void *arg);
+static void live_add(expert_cache *c);
+static void live_remove(expert_cache *c);
 
 struct expert_cache {
     pool *pool;
@@ -187,12 +189,27 @@ void ec_piece_times(double *map_s, double *import_s, unsigned long long *pieces)
     *pieces = atomic_load(&g_pieces_timed);
 }
 
+// Whether a piece asks for transparent huge pages (MADV_HUGEPAGE): no by default. A huge-page fault that cannot find a free 2 MiB block stalls in direct compaction and falls back, which made a regrow of 7.1 GiB take 3.8-4.2 s instead of 1.2-1.3 s (E5.4). SLUICE_TEST_PIECE_HUGE=1 asks again (read once).
+static int piece_huge(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SLUICE_TEST_PIECE_HUGE") ? atoi(getenv("SLUICE_TEST_PIECE_HUGE")) != 0 : 0;
+    return on;
+}
+
+// Test switch: SLUICE_TEST_PIECE_DELAY_MS=N (read once) makes every piece take N ms longer, so a growth in the background is still in flight when a message arrives.
+static int piece_delay_ms(void) {
+    static int ms = -1;
+    if (ms < 0) ms = getenv("SLUICE_TEST_PIECE_DELAY_MS") ? atoi(getenv("SLUICE_TEST_PIECE_DELAY_MS")) : 0;
+    return ms;
+}
+
 static uint8_t *piece_alloc(size_t bytes) {
 #ifdef SLUICE_SYCL
     uint8_t *p;
+    if (piece_delay_ms() > 0) usleep((useconds_t)piece_delay_ms() * 1000);
     if (piece_timing()) {
         const unsigned long long t0 = mono_ns();
-        p = map_locked(bytes);
+        p = map_locked_opt(bytes, piece_huge());
         static int prepop = -1;
         if (prepop < 0) prepop = getenv("SLUICE_TEST_PREPOPULATE") != NULL; // measurement only: fault the pages in on this thread first (MADV_POPULATE_WRITE, Linux 5.14)
         if (prepop && madvise(p, bytes, 23 /* MADV_POPULATE_WRITE */)) die_errno("madvise populate");
@@ -202,7 +219,8 @@ static uint8_t *piece_alloc(size_t bytes) {
         atomic_fetch_add(&g_ns_import, mono_ns() - t1);
         atomic_fetch_add(&g_pieces_timed, 1);
     } else {
-        p = map_shared(bytes);
+        p = map_locked_opt(bytes, piece_huge()); // map_shared's two steps
+        if (sy_available() && !sy_import_region(p, bytes)) die("SYCL import of %zu bytes failed: %s", bytes, sy_error());
     }
     if (((uintptr_t)p & (SECTOR - 1)) || sy_usable_bytes(p) < bytes) die("expert cache piece is misaligned or not imported at its full size");
     return p;
@@ -327,6 +345,7 @@ expert_cache *ec_create_visits(pool *p, const char *path, size_t bytes, int n_la
         c->n_readers++;
     }
     if (c->shared) {
+        live_add(c);
         static int n_alloc = -1; // read once
         if (n_alloc < 0) {
             const char *e = getenv("SLUICE_TEST_ALLOCATORS");
@@ -344,6 +363,7 @@ expert_cache *ec_create_visits(pool *p, const char *path, size_t bytes, int n_la
 
 void ec_destroy(expert_cache *c) {
     ec_prefetch_wait(c);
+    if (c->shared) live_remove(c);
     if (c->dropped && getenv("SLUICE_GPU_TIMING")) fprintf(stderr, "expert cache: %llu read-ahead slots dropped by out-of-order acquires\n", (unsigned long long)c->dropped);
     if (c->shared) {
         pthread_mutex_lock(&c->pmu);
@@ -409,8 +429,57 @@ static int alloc_wanted_locked(expert_cache *c, int helper) {
     return 1;
 }
 
+// exit() (die(), or a quit) with the background growth in flight: the process's exit handlers tear the SYCL runtime down under the allocator threads, which then fail
+// in an import (E5.4). This handler, registered after the runtime's own (so it runs first), stops new pieces and waits for the ones being made, for at most 3 s (a
+// piece the exiting thread is making itself would never finish). An allocator thread that calls exit() (die() in an import) skips it.
+#define EC_LIVE_MAX 16
+static expert_cache *g_live[EC_LIVE_MAX];
+static int g_n_live_caches;
+static pthread_mutex_t g_live_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread int t_is_allocator;
+
+static void quiesce_at_exit(void) {
+    if (t_is_allocator) return;
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += 3;
+    pthread_mutex_lock(&g_live_mu);
+    for (int i = 0; i < g_n_live_caches; i++) {
+        expert_cache *c = g_live[i];
+        pthread_mutex_lock(&c->pmu);
+        c->want_lo = c->want_hi = 0;
+        pthread_cond_broadcast(&c->pcv);
+        if (piece_timing()) { // test log (SLUICE_TEST_IDLE_LOG): how many pieces are in flight
+            int busy = 0;
+            for (int k = 0; k < c->n_pieces; k++) busy += c->pstate[k] == PC_BUSY;
+            if (busy) fprintf(stderr, "exit: waiting for %d expert cache pieces in flight\n", busy);
+        }
+        for (int k = 0; k < c->n_pieces; k++)
+            while (c->pstate[k] == PC_BUSY)
+                if (pthread_cond_timedwait(&c->pcv, &c->pmu, &dl)) break;
+        pthread_mutex_unlock(&c->pmu);
+    }
+    pthread_mutex_unlock(&g_live_mu);
+}
+
+static void live_add(expert_cache *c) {
+    static int registered;
+    pthread_mutex_lock(&g_live_mu);
+    if (!registered) { registered = 1; atexit(quiesce_at_exit); }
+    if (g_n_live_caches < EC_LIVE_MAX) g_live[g_n_live_caches++] = c;
+    pthread_mutex_unlock(&g_live_mu);
+}
+
+static void live_remove(expert_cache *c) {
+    pthread_mutex_lock(&g_live_mu);
+    for (int i = 0; i < g_n_live_caches; i++)
+        if (g_live[i] == c) { g_live[i] = g_live[--g_n_live_caches]; break; }
+    pthread_mutex_unlock(&g_live_mu);
+}
+
 static void *allocator_main(void *arg) {
     expert_cache *c = arg;
+    t_is_allocator = 1;
     pthread_mutex_lock(&c->pmu);
     while (!c->al_stop) {
         if (!alloc_wanted_locked(c, 1)) pthread_cond_wait(&c->pcv, &c->pmu);
@@ -1016,6 +1085,16 @@ void ec_regrow_wait(expert_cache *c) {
 }
 
 int ec_released(const expert_cache *c) { return c->rel_slots != 0; }
+
+int ec_start_small(expert_cache *c, int small_slots) {
+    if (!c->shared || c->rel_slots || c->n_used || c->n_live) return 0;
+    if (small_slots < c->n_experts) small_slots = c->n_experts;
+    if (small_slots >= c->n_slots) return 0;
+    c->rel_slots = c->n_slots;
+    c->rel_live = c->budget_pieces < c->n_pieces ? c->budget_pieces : c->n_pieces; // the pieces of the full size, made at the regrow
+    ec_set_slots(c, small_slots);
+    return 1;
+}
 int ec_n_pinned(const expert_cache *c) { return c->n_pinned; }
 
 // Frees the pending pieces: each is an imported locked anonymous mapping, released from Level Zero and unmapped. This

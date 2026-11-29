@@ -40,7 +40,7 @@ Settings you always use (the model, the preset, the cache size, ...) can be put 
 build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --tui -P chat -c 65536
 ```
 
-`--tui` opens the full-screen interface on the alternate screen: a multi-turn conversation on one loaded model, with light markdown and folding thinking, an input box, a status bar, panels and the mouse ([docs/runbook.md](docs/runbook.md) section 14); `-P chat` picks the chat preset; `-c 65536` fixes the context size at start. For one answer use `-p TEXT` or `-f FILE` (add `--chat` for the chat template).
+`--tui` opens the full-screen interface on the alternate screen: a multi-turn conversation on one loaded model, with light markdown and folding thinking, an input box, a status bar, panels and the mouse ([docs/runbook.md](docs/runbook.md) section 14); `-P chat` picks the chat preset; `-c 65536` fixes the context size at start. The expert cache starts small and grows in the background while you type (`--grow-background`). For one answer use `-p TEXT` or `-f FILE` (add `--chat` for the chat template).
 
 With `--tools auto` (or `ask`, or `off`) the model can read the project (list, read, find, search; read-only, inside one directory, with approval for hidden files): section 15. The default is `auto`.
 

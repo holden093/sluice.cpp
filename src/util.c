@@ -54,10 +54,10 @@ void *xaligned(size_t n) {
     return p;
 }
 
-void *map_locked(size_t n) {
+void *map_locked_opt(size_t n, int huge) {
     void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) die_errno("mmap %zu bytes", n);
-    madvise(p, n, MADV_HUGEPAGE);
+    if (huge) madvise(p, n, MADV_HUGEPAGE);
 #ifndef SLUICE_NO_MLOCK // -DSLUICE_SANITIZE only: ASan makes munlock a no-op, so a locked range could not be dropped (docs/dev/testing.md)
     if (mlock2(p, n, MLOCK_ONFAULT)) {
         // Inference still works unlocked. It can only get slower under memory pressure.
@@ -70,6 +70,8 @@ void *map_locked(size_t n) {
 #ifdef SLUICE_SYCL
 #include "sycl/sycl_mem.h"
 #endif
+
+void *map_locked(size_t n) { return map_locked_opt(n, 1); }
 
 void *map_shared(size_t n) {
     void *p = map_locked(n);

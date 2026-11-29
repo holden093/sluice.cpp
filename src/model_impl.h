@@ -147,13 +147,12 @@ struct model {
     size_t resident;
 
     // MTP head. It is layers[n_layer], with its own KV. mtp_past is its next position.
+    int starting;                     // the released state is the start small of model_params.start_cache_bytes (its regrow has not completed yet)
     int decoding, released, regrowing; // a model_decode_rows is running (the cache cannot be released then); the expert cache is released (idle) and not regrown yet; its regrow has begun
     size_t released_bytes;            // what the release gave back (resident bytes), for the status bar and /stats
     size_t (*regrow_cap)(void *ctx);  // the governor's budget at a regrow (0: none), asked by every regrow that names no size; set by model_set_regrow_hooks
     void (*regrow_done)(void *ctx);   // a regrow is complete (the governor restarts its no-pressure wait)
     void *regrow_ctx;
-    size_t pending_budget;            // a cache budget the governor asked for while the cache was released or regrowing: applied when the regrow is complete
-    int has_pending;
     int draft_max, dump_attn; // model_params at load: whether a decode can fall back to the CPU (model_gpu_always)
     int mtp, head, n_load;
     const struct draft_ops *draft; // the arch's draft ops when drafting is on (mtp), else NULL

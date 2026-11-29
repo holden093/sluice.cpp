@@ -447,6 +447,14 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 
     create_caches(m, path, p->expert_cache_bytes, specs);
 #ifdef SLUICE_SYCL
+    // Start small (E5.4): the cache is released from the start, its regrow is begun by the caller; a fixed cache then makes only the pieces of the small size now.
+    if (p->start_cache_bytes && sy_available()) {
+        for (int i = 0; i < m->n_caches; i++) {
+            const expert_stats s = ec_stats(m->caches[i]);
+            m->released |= ec_start_small(m->caches[i], (int)((double)p->start_cache_bytes * m->cache_share[i] / (double)s.slot_bytes));
+        }
+        m->starting = m->released;
+    }
     // A fixed cache (no governor) imports all its pieces now, so no import stalls the GPU during a prompt; with the governor they grow lazily.
     if (p->fixed_cache && sy_available())
         for (int i = 0; i < m->n_caches; i++) ec_preallocate(m->caches[i]);
@@ -610,7 +618,8 @@ void model_mem_report(const model *m, const char *extra_kind, uint64_t extra_byt
     size_t off = 0;
 #define ADD(...) do { if (off < cap) off += (size_t)snprintf(buf + off, cap - off, __VA_ARGS__); } while (0)
     ADD("memory by kind (resident now / allocated)\n");
-    if (model_cache_given_back(m)) ADD("  (the expert cache is given back while idle: %.0f MiB; it comes back at the next input)\n", (double)m->released_bytes / (1 << 20));
+    if (m->starting) ADD("  (the expert cache started small and is growing to its size)\n");
+    else if (model_cache_given_back(m)) ADD("  (the expert cache is given back while idle: %.0f MiB; it comes back at the next input)\n", (double)m->released_bytes / (1 << 20));
     else if (m->released) ADD("  (the expert cache is being regrown after an idle release)\n");
     uint64_t locked = 0, all = 0; // locked: allocated bytes of the locked kinds (mlock counts a locked range whole, touched or not); all: resident bytes
     for (int i = 0; i < n; i++) {
@@ -657,11 +666,7 @@ static int piece_log(void) {
 static long n_decodes; // model_decode_rows calls so far, for the piece log
 
 void model_set_cache_budget(model *m, size_t bytes) {
-    if (m->released) { // given back while idle or being regrown: the governor (this is its only door) changes nothing now; its last request is applied when the regrow is complete
-        m->pending_budget = bytes;
-        m->has_pending = 1;
-        return;
-    }
+    if (m->released) return; // given back while idle or being regrown (or the cache is starting small): the governor (this is its only door) changes nothing; the regrow takes its budget (regrow_cap)
     for (int i = 0; i < m->n_caches; i++) {
         const expert_stats s = ec_stats(m->caches[i]);
         ec_set_slots(m->caches[i], (int)((double)bytes * m->cache_share[i] / (double)s.slot_bytes));
@@ -757,11 +762,8 @@ void model_regrow_wait(model *m) {
     regrow_t0 = 0;
     m->released = 0;
     m->regrowing = 0;
+    m->starting = 0;
     if (m->regrow_done) m->regrow_done(m->regrow_ctx);
-    if (m->has_pending) { // a shrink the governor asked for during the release or the regrow: now, before any forward
-        m->has_pending = 0;
-        model_set_cache_budget(m, m->pending_budget);
-    }
 }
 
 void model_regrow_cache(model *m) {
@@ -770,7 +772,8 @@ void model_regrow_cache(model *m) {
 }
 
 int model_cache_released(const model *m) { return m->released; }
-int model_cache_given_back(const model *m) { return m->released && !m->regrowing; }
+int model_cache_starting(const model *m) { return m->starting; }
+int model_cache_given_back(const model *m) { return m->released && !m->regrowing && !m->starting; }
 size_t model_cache_released_bytes(const model *m) { return m->released_bytes; }
 
 void model_cache_piece_bytes(const model *m, size_t *live_bytes, uint64_t *freed_bytes) {

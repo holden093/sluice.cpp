@@ -33,6 +33,7 @@ typedef struct {
     size_t cache_mib, preload_mib;
     double mem_target_gib;
     double idle_release;  // --idle-release SECONDS: -1 not given (the default: IDLE_RELEASE_DEFAULT_S in --tui and -i, off in a one-shot run), 0 off
+    int grow_bg;          // --grow-background on|off: -1 not given (on in --tui and -i), 1 start with a small expert cache and grow it in the background, 0 load it at its full size
     size_t idle_floor_mib; // --idle-floor-mib: the cache's size while released (0: the smallest it can be)
     float temp, top_p, min_p, presence, draft_p_min;
     unsigned given; // bit PK_x: the flag was on the command line, so it wins over every profile layer
@@ -82,6 +83,9 @@ static void usage(void) {
         "                      expert cache back (the GPU imports too); it comes back at the next key.\n"
         "                      0 = never (default 300). The first prompt after a release is cold\n"
         "  --idle-floor-mib N  the cache's size while released (default: the smallest it can be)\n"
+        "  --grow-background on|off\n"
+        "                      --tui (GPU): start with a small expert cache (the idle floor) and\n"
+        "                      grow it to its size in the background (default on)\n"
         "  --prompt-cache FILE reuse the common prefix with the previous run, saved in FILE\n"
         "  --expert-counts FILE\n"
         "                      remember expert use between runs (default FILE.counts\n"
@@ -104,7 +108,7 @@ static void usage(void) {
 }
 
 static args parse_args(int argc, char **argv) {
-    args a = {.idle_release = -1, .tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
+    args a = {.idle_release = -1, .grow_bg = -1, .tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
@@ -160,6 +164,10 @@ static args parse_args(int argc, char **argv) {
             a.idle_release = strtod(v, &end);
             if (end == v || *end || !(a.idle_release >= 0) || a.idle_release > 1048576) die("--idle-release wants a number of seconds, 0 (never) to 1048576, not '%s'", v);
             a.mgiven |= 1u << CK_IDLE_RELEASE;
+        } else if (!strcmp(s, "--grow-background")) {
+            const char *v = VAL();
+            if (!strcmp(v, "on")) a.grow_bg = 1; else if (!strcmp(v, "off")) a.grow_bg = 0; else die("--grow-background takes on or off, not '%s'", v);
+            a.mgiven |= 1u << CK_GROW_BACKGROUND;
         } else if (!strcmp(s, "--idle-floor-mib")) {
             const char *v = VAL();
             char *end;
@@ -214,6 +222,7 @@ static void apply_config(args *a, const cfgvals *cv) {
     if (FREE(CK_MEM_TARGET_GIB)) a->mem_target_gib = cv->v[CK_MEM_TARGET_GIB].num;
     if (FREE(CK_IDLE_RELEASE)) a->idle_release = cv->v[CK_IDLE_RELEASE].num;
     if (FREE(CK_IDLE_FLOOR_MIB)) a->idle_floor_mib = (size_t)cv->v[CK_IDLE_FLOOR_MIB].num;
+    if (FREE(CK_GROW_BACKGROUND)) a->grow_bg = cv->v[CK_GROW_BACKGROUND].num != 0;
     if (FREE(CK_TUI_MOUSE)) a->tui_mouse = cv->v[CK_TUI_MOUSE].num != 0;
     if (a->interactive) { // these keys mean something only in -i and --tui; a one-shot run ignores them (its flags are an error there)
         const int tk = a->tui ? CK_TOOLS : CK_TOOLS_I;
@@ -427,7 +436,9 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
 // Loads the model and, with --mem-target-gib, starts the memory governor. Shared by the one-shot run and -i.
 static model *open_model(const args *a, const gguf *g, mem_tick *mt) {
     model_params mp = {.n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch, .expert_cache_bytes = a->cache_mib << 20, .n_threads = a->n_threads, .mtp = a->draft_max > 0 || a->dump_mtp, .draft_max = a->draft_max, .gpu = a->gpu, .dump_attn = a->dump_attn != NULL,
-                      .fixed_cache = a->mem_target_gib <= 0};
+                      .fixed_cache = a->mem_target_gib <= 0,
+                      // --tui and -i: start with the idle floor (at least one layer's experts) and grow in the background (run_interactive begins the regrow)
+                      .start_cache_bytes = a->interactive && a->gpu && a->grow_bg != 0 ? (a->idle_floor_mib ? a->idle_floor_mib << 20 : 1) : 0};
     model *m = model_load(a->model, g, &mp);
     *mt = (mem_tick){.m = m};
     if (a->mem_target_gib > 0) {
@@ -526,6 +537,9 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
     const double idle_s = a->idle_release >= 0 ? a->idle_release : IDLE_RELEASE_DEFAULT_S;
     if (idle_s > 0) term_idle_set(idle_s, idle_release_cb, idle_regrow_cb, &ic);
     if (a->mem_target_gib > 0) model_set_regrow_hooks(m, gov_regrow_cap, gov_regrow_done, &ic);
+    // The cache started small: its growth to the full size (or the governor's budget) runs in the background while the prompt is typed; the first forward waits for it.
+    // (SLUICE_TEST_GROW_HOLD, read here once: the tests leave it small until the first key, like after an idle release.)
+    if (model_cache_released(m) && !getenv("SLUICE_TEST_GROW_HOLD")) model_regrow_start(m);
     preset_ctx pc = {a, g};
     repl_cfg c = {.m = m, .tk = tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = st, .preset = shown_preset(a), .system = a->system, .n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch,
                   .n_predict = a->n_predict, .draft_max = a->draft_max, .cache_mib = a->cache_mib, .draft_p_min = a->draft_p_min, .ignore_eos = a->ignore_eos, .stats = a->stats,

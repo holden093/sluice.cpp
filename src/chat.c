@@ -105,7 +105,8 @@ int chat_bar_fields(const chat *ch, char f[][96], int *warn) {
     else snprintf(f[n++], 96, "ctx %s/%s (%d%%)", a, b, cs.ctx_pct);
     if (cs.gen_tps > 0) snprintf(f[n++], 96, "gen %.1f tok/s", cs.gen_tps);
     else snprintf(f[n++], 96, "gen --");
-    if (model_cache_given_back(c->m)) { warn[n] = 1; snprintf(f[n++], 96, "cache released %.1f GiB", (double)model_cache_released_bytes(c->m) / (1 << 30)); } // idle release (E5.2)
+    if (model_cache_starting(c->m)) snprintf(f[n++], 96, "cache growing"); // E5.4: started small, grows in the background
+    else if (model_cache_given_back(c->m)) { warn[n] = 1; snprintf(f[n++], 96, "cache released %.1f GiB", (double)model_cache_released_bytes(c->m) / (1 << 30)); } // idle release (E5.2)
     else if (cs.cache_hit >= 0) snprintf(f[n++], 96, "cache %.1f%%", cs.cache_hit);
     else snprintf(f[n++], 96, "cache --");
     const double av = chat_mem_available_gib();
@@ -581,7 +582,8 @@ static void stats_view(chat *ch) {
         ADD("drafting      up to %d per step, %llu drafted, %llu accepted (%.1f%%)\n", c->draft_max, (unsigned long long)ch->drafted, (unsigned long long)ch->accepted,
             ch->drafted ? 100.0 * (double)ch->accepted / (double)ch->drafted : 0.0);
     else ADD("drafting      off\n");
-    if (model_cache_given_back(c->m)) ADD("expert cache  released: %.0f MiB given back while idle, regrown at the next message (this command does not start it)\n", (double)model_cache_released_bytes(c->m) / (1 << 20));
+    if (model_cache_starting(c->m)) ADD("expert cache  started small and is growing to its size (the first message waits for it)\n");
+    else if (model_cache_given_back(c->m)) ADD("expert cache  released: %.0f MiB given back while idle, regrown at the next message (this command does not start it)\n", (double)model_cache_released_bytes(c->m) / (1 << 20));
     else ADD("expert cache  %.2f GiB of %.2f GiB used, hit rate %.1f%%, %.2f GiB read from NVMe\n", (double)es.used_bytes / (1 << 30), (double)es.pool_bytes / (1 << 30),
         hit_rate(&es) < 0 ? 0.0 : hit_rate(&es), (double)es.bytes_read / (1 << 30));
     const double av = chat_mem_available_gib();

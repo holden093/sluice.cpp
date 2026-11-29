@@ -122,15 +122,17 @@ int main(int argc, char **argv) {
         assert(model_release_cache(g, 0) != (size_t)-1 && model_expert_stats(g).pool_bytes == 6 * slot);
         model_regrow_cache(g);
         assert(model_expert_stats(g).pool_bytes == 12 * sl && !model_cache_released(g));
-        // (d) pressure during the release and during the regrow: the shrink the governor asks for is kept and applied when the regrow is complete
+        // (d) the governor's door is shut during the release and the regrow (it changes nothing; the regrow takes the governor's budget through the cap hook)
         assert(model_release_cache(g, 0) != (size_t)-1);
-        model_set_cache_budget(g, 10 * slot);                    // during the release: not applied, not lost
+        model_set_cache_budget(g, 10 * slot);                    // during the release: nothing
         assert(model_expert_stats(g).pool_bytes == 6 * slot);
         model_regrow_start(g);
-        model_set_cache_budget(g, 8 * slot);                     // during the regrow: the last request wins, applied after it
-        assert(model_expert_stats(g).pool_bytes == 12 * sl && model_cache_released(g)); // the regrow restored 12 slots at once: the request waits for its end
+        model_set_cache_budget(g, 8 * slot);                     // during the regrow: nothing, the regrow restores 12 slots
+        assert(model_expert_stats(g).pool_bytes == 12 * sl && model_cache_released(g));
         model_regrow_wait(g);
-        assert(!model_cache_released(g) && model_expert_stats(g).pool_bytes == 8 * slot);
+        assert(!model_cache_released(g) && model_expert_stats(g).pool_bytes == 12 * sl);
+        model_set_cache_budget(g, 8 * slot);                     // not released: applied
+        assert(model_expert_stats(g).pool_bytes == 8 * slot);
         // the hooks: the regrow stops at the governor's budget (cap) and tells the governor when it is complete (done)
         model_set_regrow_hooks(g, cap_fn, done_fn, NULL);
         g_cap_bytes = 7 * sl;
@@ -149,7 +151,7 @@ int main(int argc, char **argv) {
         model_free(g);
         model_free(b);
     }
-    puts("idle release: governor rules: the minimum is one layer's experts, a release keeps the governor's shrunk size, a shrink asked for during the release or the regrow is applied when the regrow is complete");
+    puts("idle release: governor rules: the minimum is one layer's experts, a release keeps the governor's shrunk size, the governor's door is shut during the release and the regrow");
     model_free(a);
 
     // a release inside a decode dies

@@ -1728,14 +1728,14 @@ elif scenario in ("tui_idle", "repl_idle", "repl_idle_gov"):
     gov = scenario == "repl_idle_gov"
     cache_flags = ["--mem-target-gib", "12"] if gov else ["--cache-mib", "4096"]
     min_drop = 1500 if gov else 3000
-    base = ["-P", "chat", "--temp", "0", "-c", "4096"] + cache_flags + ["-n", "20", "--think", "off", "--tools", "off", "--stats"]
+    base = ["-P", "chat", "--temp", "0", "-c", "4096"] + cache_flags + ["-n", "20", "--think", "off", "--tools", "off", "--stats", "--grow-background", "off"]
     bad, info = [], {}
     if scenario == "tui_idle":
         # three turns: typed, a bracketed paste (begins with ESC), the history recall (Up, Enter: begins with ESC); before each of the last two the cache is released
         steps = [("type", msgs[0]), ("type", msgs[1]), ("paste", msgs[1]), ("up", None)]
         def run(idle, ids):
             env = {"SLUICE_TEST_DUMP_HISTORY": ids, "SLUICE_TEST_ASSERT_NO_IMPORT": "1", "SLUICE_TEST_IDLE_LOG": "1"}
-            s = Session(["-n", "20", "--stats", "--think", "off", "--idle-release", str(idle)], env)
+            s = Session(["-n", "20", "--stats", "--think", "off", "--grow-background", "off", "--idle-release", str(idle)], env)
             if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
             settle(s, 0.5)
             lck0 = vmlck_mib(s.pid)
@@ -1866,6 +1866,150 @@ elif scenario in ("tui_idle", "repl_idle", "repl_idle_gov"):
     elif gov:  # the regrow came back to the governor's budget (its room rule with 7 GiB faked as taken), not to the size before the release (the governor then grows the cache by itself, in the decode)
         if not (500 <= i["lck_mid"] - i["lck_idle"] <= i["budget_mib"] + 300): bad.append("VmLck 1.2 s after the first key is %d MiB, %d MiB above the released %d: the regrow was not capped at the governor's budget of %d MiB" % (i["lck_mid"], i["lck_mid"] - i["lck_idle"], i["lck_idle"], i["budget_mib"]))
     elif any(abs(i["lck_after%d" % k] - lck0) > 128 for k in ((2, 3, 4) if scenario == "tui_idle" else (2,))): bad.append("VmLck after an answer is not back at the start's %d MiB: %s" % (lck0, {k: v for k, v in i.items() if k.startswith("lck_after")}))
+    result(not bad, "; ".join(bad))
+
+# E5.4: background growth of the expert cache (start small). tui_grow: --tui under a pty, a 4096 MiB cache, three runs of the same two greedy turns:
+#   ref      --grow-background off: the cache is at its full size from the start (its VmLck is the reference);
+#   hold     --grow-background on with SLUICE_TEST_GROW_HOLD (the growth is not begun at the start): the UI is ready with a small cache (VmLck a few GiB below the reference),
+#            it stays small without input, the first key of the message begins the growth, the turn waits for it (no piece imported inside a forward:
+#            SLUICE_TEST_ASSERT_NO_IMPORT kills the process otherwise), and after the turn VmLck is back at the reference;
+#   natural  --grow-background on: with no key at all the cache reaches the reference size in the background, then the turns run;
+#   rush     --grow-background on, the first message sent at the ready line while the growth is in flight: the forward waits for it (nothing imported inside it);
+# all of them give byte-identical context ids. repl_grow_gov: the -i test path with the governor (--mem-target-gib 12) and 7 GiB "taken by another process" (the test cap): the growth
+# stops at the governor's budget (the "regrow to at most N MiB" line) and VmLck rises by about that much, not to the full size.
+elif scenario in ("tui_grow", "repl_grow_gov"):
+    import re
+    msgs = ["List the numbers from one to five.", "Now list them in French."]
+    bad, info = [], {}
+    min_drop = 2500
+    if scenario == "tui_grow":
+        def run(mode):
+            ids = ids_path("grow_" + mode)
+            if os.path.exists(ids): os.unlink(ids)
+            env = {"SLUICE_TEST_DUMP_HISTORY": ids, "SLUICE_TEST_ASSERT_NO_IMPORT": "1", "SLUICE_TEST_IDLE_LOG": "1"}
+            if mode == "hold": env["SLUICE_TEST_GROW_HOLD"] = "1"
+            if mode == "rush": env["SLUICE_TEST_PIECE_DELAY_MS"] = "150"  # every piece takes 150 ms more: the growth (64 pieces over 4 threads, 2.4 s more) is still in flight when the message arrives
+            gflag = {"ref": ["--grow-background", "off"], "hold": ["--grow-background", "on"]}.get(mode, [])  # natural and rush: the default (on)
+            s = Session(["-n", "20", "--stats", "--think", "off"] + gflag, env)
+            if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame (%s)" % mode)
+            r = {"ids": ids, "lck_ready": vmlck_mib(s.pid)}
+            if mode == "rush":  # the first message at once, while the growth is in flight: the forward waits for it (no import inside it)
+                r["lck_target"] = info["ref"]["lck_full"]
+            elif mode == "natural":  # no key at all: the cache grows by itself
+                r["lck_target"] = info["ref"]["lck_full"]
+                r["lck_grown"] = wait_vmlck(s.pid, above=r["lck_target"] - 128, timeout=60)
+                if r["lck_grown"] is None: bad.append("natural: with no input the cache did not grow to the reference size (VmLck %d MiB, reference %d)" % (vmlck_mib(s.pid), r["lck_target"]))
+            if mode != "rush": settle(s, 0.5)  # (rush: the message goes at the ready line)
+            r["lck_full"] = vmlck_mib(s.pid)
+            if mode == "hold":
+                time.sleep(2.5)
+                r["lck_hold"] = vmlck_mib(s.pid)
+                s.send(b"/stats\r")  # a command: not the start of a message, the growth stays held
+                if not s.wait_for(b"started small and is growing", timeout=30): bad.append("hold: /stats does not say the cache started small and is growing")
+                s.send(b"\x1b")
+                settle(s, 0.3)
+                if vmlck_mib(s.pid) > r["lck_hold"] + 200: bad.append("hold: a command grew the cache")
+            for i, m in enumerate(msgs):
+                mark = len(s.out)
+                s.send(m.encode() + ENTER)
+                if not s.wait_for(b"turn %d:" % (i + 1), start=mark, timeout=240):
+                    s.finish(timeout=5)
+                    result(False, "%s: turn %d did not complete (the session ended with: %r)" % (mode, i + 1, s.out[-400:]))
+                settle(s, 0.5)
+                r["lck_after%d" % (i + 1)] = vmlck_mib(s.pid)
+            if mode != "ref":  # the growth is complete: /stats no longer says the cache is growing, and the status bar neither
+                s.send(b"/stats\r")
+                settle(s, 0.6)
+                txt = "\n".join(screen_of(s).lines())
+                if "started small" in txt or "cache growing" in txt: bad.append("%s: after the turns /stats or the status bar still says the cache is growing" % mode)
+                s.send(b"\x1b")
+                settle(s, 0.3)
+            s.send(b"/quit\r")
+            tui_end(s, bad)
+            open(os.path.join(outdir, "grow_%s.out" % mode), "wb").write(s.out)  # the raw session, for the log
+            # (the UI keeps stderr until it leaves the alternate screen, so the log lines are in the output only now)
+            if mode == "rush" and b"idle: regrow ready" not in s.out: bad.append("rush: the first forward did not wait for a growth in flight (no 'regrow ready' line): the cache did not start small by default")
+            return r
+        info["ref"] = run("ref")
+        info["hold"] = run("hold")
+        info["natural"] = run("natural")
+        info["rush"] = run("rush")
+        ref = info["ref"]["lck_full"]
+        h = info["hold"]
+        if ref - h["lck_ready"] < min_drop: bad.append("hold: the UI was ready with VmLck %d MiB, only %d MiB below the reference's %d: the cache did not start small" % (h["lck_ready"], ref - h["lck_ready"], ref))
+        if h["lck_hold"] > h["lck_ready"] + 200: bad.append("hold: without input the cache grew (%d -> %d MiB)" % (h["lck_ready"], h["lck_hold"]))
+        for mode in ("hold", "natural", "rush"):
+            if abs(info[mode]["lck_after1"] - ref) > 160 or abs(info[mode]["lck_after2"] - ref) > 160: bad.append("%s: VmLck after the turns (%d, %d MiB) is not the reference's %d MiB" % (mode, info[mode]["lck_after1"], info[mode]["lck_after2"], ref))
+        a = open(info["ref"]["ids"]).read().split() if os.path.exists(info["ref"]["ids"]) else []
+        if len(a) < 40: bad.append("the reference context has only %d tokens" % len(a))
+        for mode in ("hold", "natural", "rush"):
+            b = open(info[mode]["ids"]).read().split() if os.path.exists(info[mode]["ids"]) else []
+            if a != b: bad.append("%s: the answers differ from the fixed-size run: %d against %d tokens" % (mode, len(b), len(a)))
+        print("VmLck MiB: reference %d; hold: ready %d, held %d, after turns %d/%d; natural: ready %d, grown %s, after turns %d/%d; rush: ready %d, after turns %d/%d" % (
+            ref, h["lck_ready"], h["lck_hold"], h["lck_after1"], h["lck_after2"], info["natural"]["lck_ready"], info["natural"].get("lck_grown"), info["natural"]["lck_after1"], info["natural"]["lck_after2"], info["rush"]["lck_ready"], info["rush"]["lck_after1"], info["rush"]["lck_after2"]))
+    else:
+        def gov_run(grow):
+            env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_TEST_IDLE_LOG="1", SLUICE_TEST_GOV_EXTRA_MIB="7168")  # 7 GiB "taken by another process": the governor's room rule gives the budget
+            p = subprocess.Popen([sluice, "-m", model, "-i", "-P", "chat", "--temp", "0", "-c", "4096", "--mem-target-gib", "12", "-n", "20", "--think", "off", "--tools", "off", "--stats",
+                                  "--grow-background", grow], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            os.set_blocking(p.stderr.fileno(), False)
+            err = b""
+            end = time.time() + 240
+            while b"/help lists the commands" not in err and time.time() < end:
+                select.select([p.stderr], [], [], 0.2)
+                try: err += os.read(p.stderr.fileno(), 65536) or b""
+                except BlockingIOError: pass
+            if b"/help lists the commands" not in err: p.kill(); result(False, "no ready line (%s)" % grow)
+            time.sleep(4.0)  # the growth (about 1 s for the budget) is long done; a full-size growth would be too (no input is typed)
+            lck = vmlck_mib(p.pid)
+            try: err += os.read(p.stderr.fileno(), 65536) or b""
+            except BlockingIOError: pass
+            p.stdin.write(msgs[0].encode() + b"\n"); p.stdin.flush()
+            end = time.time() + 240
+            while b"turn 1:" not in err and time.time() < end:
+                select.select([p.stderr], [], [], 0.2)
+                try: err += os.read(p.stderr.fileno(), 65536) or b""
+                except BlockingIOError: pass
+            if b"turn 1:" not in err: p.kill(); result(False, "turn 1 did not complete (%s): %r" % (grow, err[-300:]))
+            p.stdin.close()
+            rc = p.wait(timeout=120)
+            if rc != 0: bad.append("the -i run (grow %s) exited %d: %s" % (grow, rc, err[-300:]))
+            return lck, err
+        base, _ = gov_run("off")  # no start small: the governed cache is made lazily, at the first decode: nothing of it is there yet
+        grown, err = gov_run("on")
+        mc = re.search(rb"regrow to at most (\d+) MiB started", err)
+        if not mc: bad.append("no governor budget was logged for the growth: the cache started small and grew to its full size")
+        else:
+            budget = int(mc.group(1))
+            info["budget"] = budget
+            if budget > 3500: bad.append("the governor's budget is %d MiB: 7 GiB taken by another process should leave it well under 3.5 GiB" % budget)
+            if not (budget - 700 <= grown - base <= budget + 300): bad.append("VmLck rose by %d MiB (%d -> %d) for a budget of %d MiB: the growth did not stop at the governor's budget" % (grown - base, base, grown, budget))
+        print("VmLck MiB: without the background growth %d, with it %d, governor's budget at the growth %s" % (base, grown, info.get("budget")))
+    result(not bad, "; ".join(bad))
+
+# E5.4: a die() (here the history file cannot be written) right after the ready line, while the background growth is still in flight (every piece takes 150 ms more): the process
+# must end with the message and exit 1, not crash (the exit handlers once tore the SYCL runtime down under the allocator threads: exit 139 or "free(): corrupted").
+elif scenario == "grow_die":
+    env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_TEST_IDLE_LOG="1", SLUICE_TEST_PIECE_DELAY_MS="150", SLUICE_TEST_DUMP_HISTORY="/nonexistent-dir-for-the-test/h.ids")
+    p = subprocess.Popen([sluice, "-m", model, "-i", "-P", "chat", "--temp", "0", "-c", "4096", "--cache-mib", "4096", "--tools", "off"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    os.set_blocking(p.stderr.fileno(), False)
+    err = b""
+    end = time.time() + 240
+    while b"/help lists the commands" not in err and time.time() < end:
+        select.select([p.stderr], [], [], 0.2)
+        try: err += os.read(p.stderr.fileno(), 65536) or b""
+        except BlockingIOError: pass
+    if b"/help lists the commands" not in err: p.kill(); result(False, "no ready line")
+    p.stdin.write(b"/quit\n"); p.stdin.flush()
+    p.stdin.close()
+    try: rc = p.wait(timeout=60)
+    except subprocess.TimeoutExpired: p.kill(); result(False, "the process did not end (a hang at exit)")
+    try: err += os.read(p.stderr.fileno(), 65536) or b""
+    except BlockingIOError: pass
+    bad = []
+    if rc != 1: bad.append("exit %d, wanted 1 (the history file cannot be written)" % rc)
+    if b"error: open" not in err: bad.append("no die() message: %r" % err[-200:])
+    if b"exit: waiting for" not in err: bad.append("the exit did not wait for the pieces in flight (no 'exit: waiting for' line): %r" % err[-300:])
     result(not bad, "; ".join(bad))
 
 elif scenario in ("tui_equal", "tui_equal:think"):

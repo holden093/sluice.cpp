@@ -22,6 +22,7 @@ typedef struct {
     int gpu; // decode on the integrated GPU (src/sycl/gpu_sycl.cpp) where it can, else on the CPU
     int dump_attn; // --dump-attn: the CPU decodes (the attention dump is a CPU debug path), so a GPU backend must leave the expert slots in the GGUF layout
     const struct arch_desc *arch_override; // tests: use this architecture descriptor instead of the one named by the GGUF (NULL: the GGUF's)
+    size_t start_cache_bytes; // 0: the cache starts at its full size; else (SYCL, interactive runs) it starts at this size and model_regrow_start brings it to its size in the background (E5.4)
     int fixed_cache; // the expert cache keeps its size (no governor, no --mem-target-gib): a SYCL build then allocates every cache piece at load
 } model_params;
 
@@ -121,13 +122,14 @@ void model_set_cache_budget(model *m, size_t bytes);
 // first, so no import happens inside a forward. While released the governor must not grow the cache: model_cache_released tells it.
 size_t model_release_cache(model *m, size_t floor_bytes);
 // The governor and the regrow: cap(ctx) is the budget a regrow that names no size is limited to (0: none), done(ctx) is called when a regrow is complete.
-// A budget asked for through model_set_cache_budget while the cache is released or regrowing is kept and applied when the regrow is complete, never inside a forward.
+// model_set_cache_budget does nothing while the cache is released or regrowing: the regrow takes the governor's budget through cap.
 void model_set_regrow_hooks(model *m, size_t (*cap)(void *ctx), void (*done)(void *ctx), void *ctx);
 void model_regrow_start(model *m);                      // to the size before the release
 void model_regrow_start_to(model *m, size_t max_bytes); // to at most max_bytes (the governor's budget; 0: no cap)
 void model_regrow_wait(model *m);
 void model_regrow_cache(model *m);
 int model_cache_released(const model *m);   // released and not regrown yet (a regrow that has begun counts: the governor leaves the cache alone)
+int model_cache_starting(const model *m); // the cache started small (model_params.start_cache_bytes) and has not reached its size yet (its growth may be held or under way)
 int model_cache_given_back(const model *m); // given back and its regrow not begun: what the status bar and /stats show
 size_t model_cache_released_bytes(const model *m);
 void model_cache_limits(const model *m, size_t *min_bytes, size_t *max_bytes);
