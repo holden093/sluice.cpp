@@ -1,0 +1,130 @@
+// The governor on scripted readings (E5.3), no model: the test hook SLUICE_TEST_GOV_SCRIPT feeds MemAvailable and PSI to gov_read_system, and the rules of the
+// governor with the idle release are checked on them. Usage: test_governor_script WORKDIR
+//   hook:  the readings follow the script (the last line not after the call's time applies, /proc before the first line); no getenv per tick (read once)
+//   (a)    a pause (a gap between ticks) does not let the governor grow at once: its no-pressure wait starts again
+//   (b)    sustained scripted pressure shrinks the budget to the smallest cache, which is the idle floor when that is larger, never below
+//   (c)    after a regrow (gov_restart_wait) there is no immediate 1.05x jump: the 30 s without pressure start again from the regrow
+#define _GNU_SOURCE
+#include "governor.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+
+#define GIB ((size_t)1 << 30)
+#define MIB ((size_t)1 << 20)
+
+// One tick at time t (seconds since the first reading), the process memory outside the cache non_cache: the system part comes from the script.
+static size_t tick(governor *g, double t0, double t, size_t non_cache) {
+    gov_reading r = {.now = t0 + t, .non_cache = non_cache};
+    gov_read_system(&r);
+    return gov_update(g, &r);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) { fprintf(stderr, "usage: test_governor_script WORKDIR\n"); return 1; }
+    mkdir(argv[1], 0777);
+    char path[512];
+    snprintf(path, sizeof path, "%s/script.txt", argv[1]);
+    FILE *f = fopen(path, "w");
+    assert(f);
+    // calm to 100 s, pressure (MemAvailable 1 GiB, below the governor's 1.5 GiB) from 100 s to 400 s, calm again after, PSI high from 600 s for 10 s
+    fputs("0 8192 0\n100 1024 0\n400 8192 0\n600 8192 30\n610 8192 0\n", f);
+    fclose(f);
+    setenv("SLUICE_TEST_GOV_SCRIPT", path, 1);
+
+    const double T0 = 1000; // absolute time of the first reading: the script's seconds count from it
+    gov_reading r = {.now = T0};
+    gov_read_system(&r);
+    assert(r.mem_available == 8192 * MIB && r.psi_full_avg10 == 0);
+    r.now = T0 + 50;
+    gov_read_system(&r);
+    assert(r.mem_available == 8192 * MIB);
+    r.now = T0 + 100;
+    gov_read_system(&r);
+    assert(r.mem_available == 1024 * MIB && r.psi_full_avg10 == 0);
+    r.now = T0 + 399.9;
+    gov_read_system(&r);
+    assert(r.mem_available == 1024 * MIB);
+    r.now = T0 + 400;
+    gov_read_system(&r);
+    assert(r.mem_available == 8192 * MIB);
+    r.now = T0 + 605;
+    gov_read_system(&r);
+    assert(r.psi_full_avg10 == 30);
+    r.now = T0 + 611;
+    gov_read_system(&r);
+    assert(r.psi_full_avg10 == 0);
+    puts("governor script: the readings follow the script, by seconds since the first call");
+
+    // (b) the floor. Target 16 GiB, model minimum 1 GiB, max 14 GiB; the idle floor 3 GiB is the smallest the governor may shrink to.
+    assert(gov_min_cache(GIB, 3 * GIB, 14 * GIB) == 3 * GIB && gov_min_cache(GIB, 0, 14 * GIB) == GIB && gov_min_cache(GIB, 20 * GIB, 14 * GIB) == 14 * GIB);
+    governor g;
+    gov_init(&g, 16 * GIB, gov_min_cache(GIB, 3 * GIB, 14 * GIB), 14 * GIB);
+    size_t b = tick(&g, T0, 0, 2 * GIB);
+    assert(b == 14 * GIB);
+    for (double t = 100; t < 400; t += 1) { // the scripted pressure: a step every 2 s (SHRINK_INTERVAL), 0.8x each
+        b = tick(&g, T0, t, 2 * GIB);
+        assert(b >= 3 * GIB);
+    }
+    assert(b == 3 * GIB && g.shrinks > 5);
+    puts("governor script: scripted pressure shrinks the budget to the idle floor and no further");
+
+    // the no-pressure wait: calm from 400 s, growth only 30 s later
+    b = tick(&g, T0, 410, 2 * GIB);
+    assert(b == 3 * GIB && g.grows == 0);
+    b = tick(&g, T0, 431, 2 * GIB);
+    assert(b > 3 * GIB && g.grows == 1);
+
+    // (c) a regrow restarts the wait: calm for 100 s, then the cache is regrown at 500 s; no jump at the next tick, the first growth 30 s after the regrow
+    governor h;
+    gov_init(&h, 16 * GIB, GIB, 14 * GIB);
+    tick(&h, T0, 0, 2 * GIB);
+    for (double t = 100; t < 400; t += 1) tick(&h, T0, t, 2 * GIB); // pressure: shrunk
+    const int shrinks = h.shrinks;
+    assert(shrinks > 0);
+    tick(&h, T0, 450, 2 * GIB);
+    tick(&h, T0, 470, 2 * GIB);
+    governor k = h;
+    gov_restart_wait(&k, T0 + 500); // the regrow at 500 s
+    const size_t before = k.pressure_limit;
+    assert(tick(&k, T0, 501, 2 * GIB) <= before && k.grows == h.grows); // no growth right after it
+    assert(tick(&k, T0, 520, 2 * GIB) <= before && k.grows == h.grows); // nor 20 s later
+    tick(&k, T0, 531, 2 * GIB);
+    assert(k.grows == h.grows + 1 && k.pressure_limit > before);        // 31 s after it: one step
+    puts("governor script: after a regrow the 30 s without pressure start again (no jump at the next tick)");
+
+    // (a) a pause: ticks at 700 s and then at 900 s (a 200 s gap, the user was away): calm both times, the governor was below its maximum
+    governor p;
+    gov_init(&p, 16 * GIB, GIB, 14 * GIB);
+    for (double t = 100; t < 400; t += 1) tick(&p, T0, t, 2 * GIB);
+    tick(&p, T0, 650, 2 * GIB); // first tick after the pressure: no wait over yet
+    const int grows0 = p.grows;
+    tick(&p, T0, 651, 2 * GIB);
+    // the same governor with a long pause before the next tick: the wait starts again at the tick after the gap
+    governor q = p;
+    tick(&q, T0, 900, 2 * GIB); // a 249 s gap
+    assert(q.grows == grows0 && "growth right after a pause");
+    tick(&q, T0, 925, 2 * GIB);
+    assert(q.grows == grows0);   // 25 s after the pause: still waiting
+    tick(&q, T0, 931, 2 * GIB);
+    assert(q.grows == grows0 + 1); // 31 s after it: grows
+    puts("governor script: a pause between ticks restarts the no-pressure wait (no growth at the first tick after it)");
+    // (d) pressure at the first tick after a pause, and right after a regrow, shrinks at once (the regrow cap is that first tick; as at 93d1e18)
+    {
+        governor u;
+        gov_init(&u, 16 * GIB, GIB, 14 * GIB);
+        tick(&u, T0, 0, 2 * GIB);                       // calm
+        tick(&u, T0, 50, 2 * GIB);
+        governor v = u;
+        size_t cut = tick(&v, T0, 120, 2 * GIB);        // the script's pressure (1 GiB available) is on from 100 s; a 70 s gap: the first tick shrinks
+        assert(cut < 14 * GIB && v.shrinks == 1 && "pressure at the first tick after a pause");
+        governor w = u;
+        gov_restart_wait(&w, T0 + 110);                 // a regrow just completed under pressure
+        assert(tick(&w, T0, 112, 2 * GIB) < 14 * GIB && w.shrinks == 1 && "pressure right after a regrow");
+    }
+    puts("governor script: pressure at the first tick after a pause or right after a regrow shrinks at once");
+    puts("governor_script: PASS");
+    return 0;
+}

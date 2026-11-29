@@ -25,7 +25,8 @@
 //    EC_ALLOCATORS allocator threads, and finished before model_load returns: nothing is imported afterwards;
 //  - with the governor the cache grows lazily: reserve_fresh asks, before a load's slots are taken, for exactly the pieces its fresh slots touch
 //    and the allocator threads make them in parallel while the taker waits. Nothing is allocated that the slots about to be taken do not need.
-#define EC_ALLOCATORS 4
+#define EC_ALLOCATORS 4     // the default; SLUICE_TEST_ALLOCATORS=N (1..EC_ALLOCATORS_MAX) changes it for the regrow thread-scaling measurement
+#define EC_ALLOCATORS_MAX 16
 
 typedef struct {
     int visit, layer, slot, expert; // visit: the schedule position the read is for (its pending count); layer: whose weights
@@ -90,7 +91,7 @@ struct expert_cache {
     uint64_t pieces_allocated, pieces_freed, pieces_by_helpers;
     pthread_mutex_t pmu;
     pthread_cond_t pcv;       // a piece changed state
-    pthread_t allocators[EC_ALLOCATORS];
+    pthread_t allocators[EC_ALLOCATORS_MAX];
     int n_allocators, al_stop;
     int want_lo, want_hi;     // pieces in [want_lo, want_hi) are being reserved for the load in progress
     int budget_pieces;        // pieces the current slot limit needs
@@ -192,6 +193,9 @@ static uint8_t *piece_alloc(size_t bytes) {
     if (piece_timing()) {
         const unsigned long long t0 = mono_ns();
         p = map_locked(bytes);
+        static int prepop = -1;
+        if (prepop < 0) prepop = getenv("SLUICE_TEST_PREPOPULATE") != NULL; // measurement only: fault the pages in on this thread first (MADV_POPULATE_WRITE, Linux 5.14)
+        if (prepop && madvise(p, bytes, 23 /* MADV_POPULATE_WRITE */)) die_errno("madvise populate");
         const unsigned long long t1 = mono_ns();
         if (sy_available() && !sy_import_region(p, bytes)) die("SYCL import of %zu bytes failed: %s", bytes, sy_error());
         atomic_fetch_add(&g_ns_map, t1 - t0);
@@ -323,7 +327,12 @@ expert_cache *ec_create_visits(pool *p, const char *path, size_t bytes, int n_la
         c->n_readers++;
     }
     if (c->shared) {
-        for (int i = 0; i < EC_ALLOCATORS; i++) {
+        static int n_alloc = -1; // read once
+        if (n_alloc < 0) {
+            const char *e = getenv("SLUICE_TEST_ALLOCATORS");
+            n_alloc = e && atoi(e) >= 1 && atoi(e) <= EC_ALLOCATORS_MAX ? atoi(e) : EC_ALLOCATORS;
+        }
+        for (int i = 0; i < n_alloc; i++) {
             const int err = pthread_create(&c->allocators[i], &attr, allocator_main, c);
             if (err) { errno = err; die_errno("pthread_create piece allocator"); }
             c->n_allocators++;

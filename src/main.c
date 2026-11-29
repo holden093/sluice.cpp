@@ -433,7 +433,8 @@ static model *open_model(const args *a, const gguf *g, mem_tick *mt) {
     if (a->mem_target_gib > 0) {
         size_t min_cache, max_cache;
         model_cache_limits(m, &min_cache, &max_cache);
-        gov_init(&mt->g, (size_t)(a->mem_target_gib * (double)(1 << 30)), min_cache, max_cache);
+        // never below the idle release's floor (--idle-floor-mib): the cache the user asked to keep is not shrunk by the governor either
+        gov_init(&mt->g, (size_t)(a->mem_target_gib * (double)(1 << 30)), gov_min_cache(min_cache, a->idle_floor_mib << 20, max_cache), max_cache);
         mt->min_budget = max_cache;
         mem_tick_fn(mt);
         model_set_tick(m, mem_tick_fn, mt);
@@ -478,18 +479,28 @@ static void idle_release_cb(void *arg) {
 
 static void idle_regrow_cb(void *arg) {
     idle_ctx *c = arg;
-    // With the governor the cache comes back to what it allows now (given what the system has free), not blindly to the size before the release: pieces made
-    // here are locked at once, and the governor's next tick (in a decode) could only shrink them after the fact.
-    size_t cap = 0;
-    if (c->mt) {
-        gov_reading r;
-        size_t rss, live;
-        // test only: another process took this much while the session was idle (the governor's reading of the process memory grows by it, so its own room rule
-        // gives the budget)
-        const char *extra = getenv("SLUICE_TEST_GOV_EXTRA_MIB");
-        cap = mem_budget_now(c->mt, now_sec(), extra ? (size_t)atoll(extra) << 20 : 0, &r, &rss, &live);
-    }
-    model_regrow_start_to(c->m, cap);
+    model_regrow_start(c->m); // the size comes from regrow_cap (the governor's budget) when there is a governor
+}
+
+// With the governor: what it allows at a regrow (given what the system has free), not blindly the size before the release; and when the regrow is complete the
+// governor's no-pressure wait starts again (no immediate 1.05x jump). The size before the release is the governor's own (the limit it held when the cache was given
+// back: ec_idle_release remembers the current limit).
+static size_t gov_regrow_cap(void *arg) {
+    idle_ctx *c = arg;
+    gov_reading r;
+    size_t rss, live;
+    // test only: another process took this much while the session was idle (the governor's reading of the process memory grows by it, so its own room rule
+    // gives the budget)
+    static int extra_mib = -2; // read once
+    if (extra_mib == -2) extra_mib = getenv("SLUICE_TEST_GOV_EXTRA_MIB") ? atoi(getenv("SLUICE_TEST_GOV_EXTRA_MIB")) : 0;
+    return mem_budget_now(c->mt, now_sec(), (size_t)extra_mib << 20, &r, &rss, &live);
+}
+
+static void gov_regrow_done(void *arg) {
+    idle_ctx *c = arg;
+    const double now = now_sec();
+    gov_restart_wait(&c->mt->g, now);
+    if (getenv("SLUICE_TEST_IDLE_LOG")) fprintf(stderr, "idle: the governor's no-pressure wait restarted (last pressure %.0f s ago)\n", now - c->mt->g.last_pressure);
 }
 
 static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) {
@@ -514,6 +525,7 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
     idle_ctx ic = {.m = m, .floor_bytes = a->idle_floor_mib << 20, .mt = a->mem_target_gib > 0 ? &mt : NULL};
     const double idle_s = a->idle_release >= 0 ? a->idle_release : IDLE_RELEASE_DEFAULT_S;
     if (idle_s > 0) term_idle_set(idle_s, idle_release_cb, idle_regrow_cb, &ic);
+    if (a->mem_target_gib > 0) model_set_regrow_hooks(m, gov_regrow_cap, gov_regrow_done, &ic);
     preset_ctx pc = {a, g};
     repl_cfg c = {.m = m, .tk = tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = st, .preset = shown_preset(a), .system = a->system, .n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch,
                   .n_predict = a->n_predict, .draft_max = a->draft_max, .cache_mib = a->cache_mib, .draft_p_min = a->draft_p_min, .ignore_eos = a->ignore_eos, .stats = a->stats,

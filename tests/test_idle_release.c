@@ -25,6 +25,11 @@ static model *load(const char *path) {
     return model_load(path, g, &p);
 }
 
+static size_t g_cap_bytes; // the stand-in for the governor: its budget at a regrow, and a count of the regrows it was told about
+static int g_dones;
+static size_t cap_fn(void *ctx) { (void)ctx; return g_cap_bytes; }
+static void done_fn(void *ctx) { (void)ctx; g_dones++; }
+
 static int same(const float *a, const float *b, int n) { return !memcmp(a, b, (size_t)n * sizeof(float)); }
 
 int main(int argc, char **argv) {
@@ -102,8 +107,50 @@ int main(int argc, char **argv) {
     assert(!model_cache_released(c2) && model_expert_stats(c2).pool_bytes == 8 * (full.pool_bytes / 24));
     puts("idle release: a regrow begun and not awaited does not block the next release; a regrow capped at the governor's budget restores at most that many slots");
     model_free(c2);
+
+    // The rules of the governor with the release (E5.3). One cache of 24 slots; the governor's budget is in bytes.
+    {
+        model *g = load(path);
+        model_decode(g, tok, 6, la);
+        const size_t sl = full.pool_bytes / 24;
+        // (b) the governor's smallest budget is one layer's experts (ec_set_slots' minimum): a budget of 0 gives 6 slots, never fewer
+        model_set_cache_budget(g, 0);
+        assert(model_expert_stats(g).pool_bytes == 6 * slot);
+        // (e) a release while the governor holds a shrunk size restores that size, not the original --cache-mib
+        model_set_cache_budget(g, 12 * slot);
+        assert(model_expert_stats(g).pool_bytes == 12 * slot);
+        assert(model_release_cache(g, 0) != (size_t)-1 && model_expert_stats(g).pool_bytes == 6 * slot);
+        model_regrow_cache(g);
+        assert(model_expert_stats(g).pool_bytes == 12 * sl && !model_cache_released(g));
+        // (d) pressure during the release and during the regrow: the shrink the governor asks for is kept and applied when the regrow is complete
+        assert(model_release_cache(g, 0) != (size_t)-1);
+        model_set_cache_budget(g, 10 * slot);                    // during the release: not applied, not lost
+        assert(model_expert_stats(g).pool_bytes == 6 * slot);
+        model_regrow_start(g);
+        model_set_cache_budget(g, 8 * slot);                     // during the regrow: the last request wins, applied after it
+        assert(model_expert_stats(g).pool_bytes == 12 * sl && model_cache_released(g)); // the regrow restored 12 slots at once: the request waits for its end
+        model_regrow_wait(g);
+        assert(!model_cache_released(g) && model_expert_stats(g).pool_bytes == 8 * slot);
+        // the hooks: the regrow stops at the governor's budget (cap) and tells the governor when it is complete (done)
+        model_set_regrow_hooks(g, cap_fn, done_fn, NULL);
+        g_cap_bytes = 7 * sl;
+        assert(model_release_cache(g, 0) != (size_t)-1);
+        model_regrow_start(g); // names no size: the governor's budget
+        model_regrow_wait(g);
+        assert(g_dones == 1 && model_expert_stats(g).pool_bytes == 7 * slot);
+        g_cap_bytes = 0; // no cap: the size before the release
+        assert(model_release_cache(g, 0) != (size_t)-1);
+        model_regrow_cache(g);
+        assert(g_dones == 2 && model_expert_stats(g).pool_bytes == 7 * slot);
+        g_cap_bytes = 20 * sl; // a cap above the size before changes nothing
+        assert(model_release_cache(g, 0) != (size_t)-1);
+        model_regrow_cache(g);
+        assert(g_dones == 3 && model_expert_stats(g).pool_bytes == 7 * slot);
+        model_free(g);
+        model_free(b);
+    }
+    puts("idle release: governor rules: the minimum is one layer's experts, a release keeps the governor's shrunk size, a shrink asked for during the release or the regrow is applied when the regrow is complete");
     model_free(a);
-    model_free(b);
 
     // a release inside a decode dies
     int fds[2];

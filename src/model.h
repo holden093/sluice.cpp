@@ -120,6 +120,9 @@ void model_set_cache_budget(model *m, size_t bytes);
 // model_regrow_wait returns when they are ready (model_regrow_cache does both). model_decode_rows waits for a regrow by itself and regrows a released model
 // first, so no import happens inside a forward. While released the governor must not grow the cache: model_cache_released tells it.
 size_t model_release_cache(model *m, size_t floor_bytes);
+// The governor and the regrow: cap(ctx) is the budget a regrow that names no size is limited to (0: none), done(ctx) is called when a regrow is complete.
+// A budget asked for through model_set_cache_budget while the cache is released or regrowing is kept and applied when the regrow is complete, never inside a forward.
+void model_set_regrow_hooks(model *m, size_t (*cap)(void *ctx), void (*done)(void *ctx), void *ctx);
 void model_regrow_start(model *m);                      // to the size before the release
 void model_regrow_start_to(model *m, size_t max_bytes); // to at most max_bytes (the governor's budget; 0: no cap)
 void model_regrow_wait(model *m);

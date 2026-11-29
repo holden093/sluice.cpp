@@ -1844,6 +1844,7 @@ elif scenario in ("tui_idle", "repl_idle", "repl_idle_gov"):
                 else:
                     r["ready"], r["waited"] = float(mm.group(1)), float(mm.group(2))
                     if r["ready"] < 1.0 or r["waited"] > r["ready"] - 1.0: bad.append("the regrow clock: ready %.2f s after its first key, waited %.2f s (the key came 1.2 s before the Enter, so the prompt waits at least 1 s less than the regrow took)" % (r["ready"], r["waited"]))
+                if gov and b"the governor's no-pressure wait restarted (last pressure 0 s ago)" not in err: bad.append("the governor's no-pressure wait was not restarted by the regrow")
                 if gov:
                     mc = re.search(rb"regrow to at most (\d+) MiB", err)
                     if not mc: bad.append("the governor's budget was not applied to the regrow")

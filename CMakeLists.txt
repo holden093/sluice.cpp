@@ -273,6 +273,12 @@ target_compile_options(test_governor PRIVATE -UNDEBUG)
 target_link_libraries(test_governor PRIVATE sluicecore)
 add_test(NAME governor COMMAND test_governor)
 
+# E5.3: the governor on scripted readings (the hook SLUICE_TEST_GOV_SCRIPT), its rules with the idle release. No model.
+add_executable(test_governor_script tests/test_governor_script.c)
+target_compile_options(test_governor_script PRIVATE -UNDEBUG)
+target_link_libraries(test_governor_script PRIVATE sluicecore)
+add_test(NAME governor_script COMMAND test_governor_script ${CMAKE_BINARY_DIR}/governor_script_test)
+
 add_executable(test_kernels tests/test_kernels.c)
 target_compile_options(test_kernels PRIVATE -UNDEBUG)
 target_link_libraries(test_kernels PRIVATE sluicecore)
@@ -326,6 +332,9 @@ if(SLUICE_TEST_MODEL)
     # The full-screen interface (--tui) under a pseudo-terminal (needs python3).
     add_test(NAME tui
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tui.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+    # E5.3: the governor in a real run on scripted readings (SLUICE_TEST_GOV_SCRIPT): shrinks under scripted pressure, not under calm, same text.
+    add_test(NAME governor_model
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/test_governor_model.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     # E5.1: the memory report by kind adds up to VmLck and VmRSS.
     add_test(NAME mem_report
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_mem_report.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
@@ -389,7 +398,7 @@ endif()
 # Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook.md section 8) share
 # one lock, so `ctest -j` never runs two of them at the same time (four together were OOM-killed on the 32 GiB machine). The light
 # tests (names, cmake_config, gpu_present, expert_cache, sampler, governor, kernels, io_probe) still run in parallel.
-foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail mem_report idle_pty draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
+foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail mem_report idle_pty governor_model draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES RESOURCE_LOCK model)
     endif()

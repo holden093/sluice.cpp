@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define PSI_HIGH 5.0                       // percent of time all tasks stalled on memory
@@ -12,6 +13,7 @@
 #define SHRINK_FACTOR 0.8
 #define GROW_FACTOR 1.05
 #define RETURN_WINDOW 15.0                 // seconds freed memory is assumed to be returning
+#define TICK_GAP 60.0                      // seconds between two ticks that mean the session was idle: the no-pressure wait starts again
 
 void gov_init(governor *g, size_t target, size_t min_cache, size_t max_cache) {
     memset(g, 0, sizeof *g);
@@ -22,6 +24,15 @@ void gov_init(governor *g, size_t target, size_t min_cache, size_t max_cache) {
     g->budget = max_cache;
     g->last_pressure = -1e30;
     g->last_change = -1e30;
+}
+
+size_t gov_min_cache(size_t model_min, size_t idle_floor, size_t max_cache) {
+    size_t m = idle_floor > model_min ? idle_floor : model_min;
+    return m > max_cache ? max_cache : m;
+}
+
+void gov_restart_wait(governor *g, double now) {
+    g->last_pressure = now; // only the grow wait: pressure seen right after a pause or a regrow still shrinks at once (the regrow cap is such a tick)
 }
 
 size_t gov_non_cache(size_t rss, size_t piece_bytes, size_t cache) {
@@ -45,6 +56,11 @@ size_t gov_returning(gov_return *w, double now, uint64_t freed_total) {
 }
 
 size_t gov_update(governor *g, const gov_reading *r) {
+    // Ticks come from decodes only (there is no background thread), so a long gap between two of them is the user's pause. Growth right after a pause is the
+    // first step of a prompt that is about to read experts anyway, but the 30 s without pressure were not observed: they start again. (After an idle release the
+    // regrow restarts them too: gov_restart_wait.)
+    if (g->last_tick > 0 && r->now - g->last_tick > TICK_GAP) gov_restart_wait(g, r->now);
+    g->last_tick = r->now > 0 ? r->now : g->last_tick;
     // While freed memory is on its way back after a pressure step, MemAvailable undercounts and PSI reflects the old
     // state: inside that episode (RETURN_WINDOW since the last pressure) only the available-plus-returning test applies.
     // Outside an episode returning is ignored, so frees from the target path cannot hide pressure from outside (the
@@ -77,7 +93,35 @@ size_t gov_update(governor *g, const gov_reading *r) {
     return budget;
 }
 
+// The scripted readings of SLUICE_TEST_GOV_SCRIPT, read once.
+typedef struct { double t; size_t avail; double psi; } script_line;
+static script_line script[256];
+static int n_script = -1;
+static double script_t0 = -1;
+static void load_script(void) {
+    n_script = 0;
+    const char *path = getenv("SLUICE_TEST_GOV_SCRIPT");
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "error: SLUICE_TEST_GOV_SCRIPT=%s: cannot open\n", path); exit(1); }
+    double t, psi;
+    unsigned long long mib;
+    while (n_script < 256 && fscanf(f, "%lf %llu %lf", &t, &mib, &psi) == 3) script[n_script++] = (script_line){t, (size_t)mib << 20, psi};
+    fclose(f);
+}
+
 void gov_read_system(gov_reading *r) {
+    if (n_script < 0) load_script();
+    if (n_script > 0) {
+        if (script_t0 < 0) script_t0 = r->now;
+        int k = -1;
+        for (int i = 0; i < n_script; i++) if (script[i].t <= r->now - script_t0) k = i;
+        if (k >= 0) {
+            r->psi_full_avg10 = script[k].psi;
+            r->mem_available = script[k].avail;
+            return;
+        }
+    }
     r->psi_full_avg10 = 0;
     r->mem_available = SIZE_MAX;
     FILE *f = fopen("/proc/pressure/memory", "r");

@@ -657,7 +657,11 @@ static int piece_log(void) {
 static long n_decodes; // model_decode_rows calls so far, for the piece log
 
 void model_set_cache_budget(model *m, size_t bytes) {
-    if (m->released) return; // the cache is given back while idle: the governor (this is its only door) neither grows nor shrinks it until the regrow
+    if (m->released) { // given back while idle or being regrown: the governor (this is its only door) changes nothing now; its last request is applied when the regrow is complete
+        m->pending_budget = bytes;
+        m->has_pending = 1;
+        return;
+    }
     for (int i = 0; i < m->n_caches; i++) {
         const expert_stats s = ec_stats(m->caches[i]);
         ec_set_slots(m->caches[i], (int)((double)bytes * m->cache_share[i] / (double)s.slot_bytes));
@@ -710,8 +714,15 @@ size_t model_release_cache(model *m, size_t floor_bytes) {
     return before > after ? before - after : 0;
 }
 
+void model_set_regrow_hooks(model *m, size_t (*cap)(void *ctx), void (*done)(void *ctx), void *ctx) {
+    m->regrow_cap = cap;
+    m->regrow_done = done;
+    m->regrow_ctx = ctx;
+}
+
 void model_regrow_start_to(model *m, size_t max_bytes) {
     if (!m->released || m->regrowing) return; // already under way: the clock and the begin are not repeated
+    if (!max_bytes && m->regrow_cap) max_bytes = m->regrow_cap(m->regrow_ctx); // the governor's budget, whoever starts the regrow (a key, a turn, a decode)
     regrow_t0 = now_sec();
     for (int i = 0; i < m->n_caches; i++) {
         int cap = 0;
@@ -746,6 +757,11 @@ void model_regrow_wait(model *m) {
     regrow_t0 = 0;
     m->released = 0;
     m->regrowing = 0;
+    if (m->regrow_done) m->regrow_done(m->regrow_ctx);
+    if (m->has_pending) { // a shrink the governor asked for during the release or the regrow: now, before any forward
+        m->has_pending = 0;
+        model_set_cache_budget(m, m->pending_budget);
+    }
 }
 
 void model_regrow_cache(model *m) {
@@ -1927,7 +1943,9 @@ void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_k
     if (m->released) model_regrow_cache(m);
     size_t imp0 = 0, imp1 = 0, live;
     if (assert_no_import()) gpu_import_counts(&imp0, &live);
-    if (getenv("SLUICE_TEST_RELEASE_IN_DECODE")) m->decoding = 1, model_release_cache(m, 0); // test hook: a release inside a decode dies
+    static int release_in_decode = -1; // read once
+    if (release_in_decode < 0) release_in_decode = getenv("SLUICE_TEST_RELEASE_IN_DECODE") != NULL;
+    if (release_in_decode) m->decoding = 1, model_release_cache(m, 0); // test hook: a release inside a decode dies
     m->decoding = 1;
     decode_rows(m, tokens, n, n_output, n_keep);
     m->decoding = 0;

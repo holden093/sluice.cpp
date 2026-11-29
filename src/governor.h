@@ -20,6 +20,7 @@ typedef struct {
     size_t target, min_cache, max_cache;
     size_t pressure_limit, budget;
     double last_pressure, last_change;
+    double last_tick;      // the previous gov_update (0: none yet)
     int shrinks, grows;
 } governor;
 
@@ -36,8 +37,17 @@ size_t gov_returning(gov_return *w, double now, uint64_t freed_total);
 
 void gov_init(governor *g, size_t target, size_t min_cache, size_t max_cache);
 
+// The smallest cache the governor may shrink to: the model's minimum (one layer's experts per cache, what ec_set_slots allows) or the idle release floor
+// (--idle-floor-mib), whichever is larger, never above max_cache.
+size_t gov_min_cache(size_t model_min, size_t idle_floor, size_t max_cache);
+
+// Restarts the no-pressure wait (RECOVER_AFTER) before the next growth; shrinking on pressure is not delayed: after an idle release's regrow, and by gov_update itself after a gap between ticks.
+void gov_restart_wait(governor *g, double now);
+
 // Returns the cache budget to apply now, always between min_cache and max_cache.
 size_t gov_update(governor *g, const gov_reading *r);
 
 // Reads /proc for the system parts of a reading. Missing files read as no pressure.
+// Test hook: SLUICE_TEST_GOV_SCRIPT=FILE (read once, at the first call; no effect when unset) replaces MemAvailable and PSI with scripted values: one line
+// "SECONDS MEM_AVAILABLE_MIB PSI_PERCENT" per change, SECONDS since the first call; the last line not after the call's time applies, before the first line /proc is read.
 void gov_read_system(gov_reading *r);
