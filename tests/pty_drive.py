@@ -1124,6 +1124,23 @@ def tui_end(s, bad, want_exit=0):
     return st
 
 
+def vmlck_mib(pid):
+    with open("/proc/%d/status" % pid) as f:
+        for line in f:
+            if line.startswith("VmLck:"): return int(line.split()[1]) // 1024
+    return -1
+
+
+def wait_vmlck(pid, below=None, above=None, timeout=60):
+    """Polls /proc/PID/status until VmLck is below / above a value (MiB); returns it, or None."""
+    end = time.time() + timeout
+    while time.time() < end:
+        v = vmlck_mib(pid)
+        if (below is not None and v < below) or (above is not None and v > above): return v
+        time.sleep(0.2)
+    return None
+
+
 if scenario == "tui_dumb":
     # TERM=dumb on a real terminal: refused before the model file is opened (the path does not exist and its error never appears)
     s = Session([], {"TERM": "dumb"})
@@ -1695,6 +1712,159 @@ elif scenario == "tui_ctrlc_keep":
     tui_end(s, bad)
     n_ids = len(open(ids).read().split()) if os.path.exists(ids) else -1
     if n_ids < c: bad.append("the partial reply was not kept: %d tokens in the context, %d at Ctrl-C" % (n_ids, c))
+    result(not bad, "; ".join(bad))
+
+# E5.2: idle release of the expert cache. --idle-release 2 with a 4096 MiB cache: after 2 s of no input VmLck (the kernel's number, not the report's) drops by about the
+# cache. Input that is not the start of a message leaves it released (a command line starting with "/" such as /stats, an escape sequence such as Page Up) and /stats says so; the
+# first key of a message regrows it (overlapping the typing: the log's "ready N s after it started" is the time since the first key, "waited" is what the prompt waited);
+# a key typed and erased, then a second idle period, releases it again (the regrow that was begun but not awaited is completed first); the second answer is byte-identical
+# to a run without release, VmLck is back after it, and no piece is imported inside a forward (SLUICE_TEST_ASSERT_NO_IMPORT). tui_idle: --tui under a pty; repl_idle: the -i
+# test path with piped input and a pause; repl_idle_gov: the same with the governor (--mem-target-gib 12) and a test cap on what it allows at the regrow (2000 MiB).
+elif scenario in ("tui_idle", "repl_idle", "repl_idle_gov"):
+    msgs = ["List the numbers from one to five.", "Now list them in French."]
+    ids_ref, ids_idle = ids_path(scenario + "_ref"), ids_path(scenario + "_idle")
+    for f in (ids_ref, ids_idle):
+        if os.path.exists(f): os.unlink(f)
+    gov = scenario == "repl_idle_gov"
+    cache_flags = ["--mem-target-gib", "12"] if gov else ["--cache-mib", "4096"]
+    min_drop = 1500 if gov else 3000
+    base = ["-P", "chat", "--temp", "0", "-c", "4096"] + cache_flags + ["-n", "20", "--think", "off", "--tools", "off", "--stats"]
+    bad, info = [], {}
+    if scenario == "tui_idle":
+        # three turns: typed, a bracketed paste (begins with ESC), the history recall (Up, Enter: begins with ESC); before each of the last two the cache is released
+        steps = [("type", msgs[0]), ("type", msgs[1]), ("paste", msgs[1]), ("up", None)]
+        def run(idle, ids):
+            env = {"SLUICE_TEST_DUMP_HISTORY": ids, "SLUICE_TEST_ASSERT_NO_IMPORT": "1", "SLUICE_TEST_IDLE_LOG": "1"}
+            s = Session(["-n", "20", "--stats", "--think", "off", "--idle-release", str(idle)], env)
+            if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
+            settle(s, 0.5)
+            lck0 = vmlck_mib(s.pid)
+            r = {"lck0": lck0}
+            for i, (how, m) in enumerate(steps):
+                if i >= 1 and idle > 0:  # the pause before this turn: the cache is given back
+                    r["lck_idle%d" % i] = wait_vmlck(s.pid, below=lck0 - min_drop, timeout=60)
+                    if r["lck_idle%d" % i] is None: result(False, "VmLck did not drop before turn %d (%d MiB at the start)" % (i + 1, lck0))
+                if i == 1 and idle > 0:
+                    r["lck_idle"] = r["lck_idle1"]
+                    floor = r["lck_idle"] + 200
+                    # a command and a scroll do not regrow, and /stats says the cache is given back
+                    mark = len(s.out)
+                    s.send(b"/stats\r")
+                    if not s.wait_for(b"expert cache  released:", start=mark, timeout=30): bad.append("/stats does not say the cache is released")
+                    s.send(b"\x1b")  # closes the /stats panel
+                    settle(s, 0.3)
+                    s.send(b"\x1b[5~")  # Page Up
+                    def peak_for(sec):
+                        peak, end = 0, time.time() + sec  # shorter than the idle time: a regrow that started would show (a later release would hide it)
+                        while time.time() < end:
+                            peak = max(peak, vmlck_mib(s.pid))
+                            time.sleep(0.1)
+                        return peak
+                    pk = peak_for(1.5)
+                    if pk > floor: bad.append("a command or a scroll regrew the cache (VmLck peaked at %d MiB, floor %d)" % (pk, r["lck_idle"]))
+                    time.sleep(3)  # a second idle period: it stays released
+                    if vmlck_mib(s.pid) > floor: bad.append("the cache did not stay released")
+                    if b"cache released" not in s.out: bad.append("no 'cache released' mark in the status bar")
+                    # an escape sequence split over two reads (ESC | [5~, 20 ms apart: inside the UI's own wait for the rest of a sequence) is not typing
+                    s.send(b"\x1b")
+                    time.sleep(0.02)
+                    s.send(b"[5~")
+                    pk = peak_for(1.5)
+                    if pk > floor: bad.append("an escape sequence split over two reads regrew the cache (VmLck peaked at %d MiB, floor %d)" % (pk, r["lck_idle"]))
+                    time.sleep(2.5)
+                    # a key typed and erased starts the regrow; the next idle period gives the cache back again
+                    s.send(b"q")
+                    r["lck_key"] = wait_vmlck(s.pid, above=lck0 - 600, timeout=60)
+                    if r["lck_key"] is None: bad.append("the first key did not regrow the cache")
+                    s.send(b"\x15")  # Ctrl-U: the box is empty again
+                    r["lck_again"] = wait_vmlck(s.pid, below=lck0 - min_drop, timeout=60)
+                    if r["lck_again"] is None: bad.append("a second idle period did not release the regrown cache again")
+                mark = len(s.out)
+                if how == "type": s.send(m.encode() + ENTER)
+                elif how == "paste": s.send(b"\x1b[200~" + m.encode() + b"\x1b[201~" + ENTER)
+                else: s.send(b"\x1b[A" + ENTER)  # Up: the last message again
+                if not s.wait_for(b"turn %d:" % (i + 1), start=mark, timeout=240):
+                    s.finish(timeout=5)
+                    result(False, "turn %d (%s) did not complete (the session ended with: %r)" % (i + 1, how, s.out[-400:]))
+                settle(s, 0.5)
+                r["lck_after%d" % (i + 1)] = vmlck_mib(s.pid)
+            if idle > 0:  # after the last turn (begun by Up) the cache is given back once more
+                r["lck_final"] = wait_vmlck(s.pid, below=lck0 - min_drop, timeout=60)
+                if r["lck_final"] is None: bad.append("after the turn begun by Up and Enter the idle release never fired again (VmLck stayed at %d MiB)" % vmlck_mib(s.pid))
+            s.send(b"/quit\r")
+            tui_end(s, bad)
+            return r
+        info["ref"], info["idle"] = run(0, ids_ref), run(2, ids_idle)
+    else:
+        def run(idle, ids):
+            env = dict(os.environ, SLUICE_TEST_DUMP_HISTORY=ids, SLUICE_TEST_REPL="1", SLUICE_TEST_IDLE_LOG="1")
+            if gov: env["SLUICE_TEST_GOV_EXTRA_MIB"] = "7168"  # while idle another process "took" 7 GiB: the governor's own room rule gives the budget at the regrow; it grows its cache inside decodes by design: no import assertion
+            else: env["SLUICE_TEST_ASSERT_NO_IMPORT"] = "1"
+            p = subprocess.Popen([sluice, "-m", model, "-i"] + base + ["--idle-release", str(idle)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            os.set_blocking(p.stderr.fileno(), False)
+            err = b""
+            def wait_err(needle, timeout=240):
+                nonlocal err
+                end = time.time() + timeout
+                while needle not in err and time.time() < end:
+                    select.select([p.stderr], [], [], 0.2)
+                    try: err += os.read(p.stderr.fileno(), 65536) or b""
+                    except BlockingIOError: pass
+                return needle in err
+            r = {}
+            for i, m in enumerate(msgs):
+                if i == 1 and idle > 0:
+                    r["lck_idle"] = wait_vmlck(p.pid, below=r["lck0"] - min_drop, timeout=60)
+                    if r["lck_idle"] is None: p.kill(); result(False, "VmLck did not drop (%d MiB after turn 1)" % r["lck0"])
+                    p.stdin.write(b"/stats\n"); p.stdin.flush()  # a command: no regrow
+                    time.sleep(3)
+                    if vmlck_mib(p.pid) > r["lck_idle"] + 200: bad.append("a command regrew the cache (VmLck %d MiB, released %d)" % (vmlck_mib(p.pid), r["lck_idle"]))
+                    wait_err(b"\x00", 0.5)
+                    if b"regrow" in err: bad.append("the regrow began for a command")
+                    # the first key of the message starts the regrow, the rest of the line comes 3 s later: the regrow overlaps the typing
+                    p.stdin.write(m[:4].encode()); p.stdin.flush()
+                    time.sleep(1.2)  # less than the idle time: a longer pause would release the regrown cache again before the Enter
+                    r["lck_mid"] = vmlck_mib(p.pid)  # the regrow (begun by the first key) is done or nearly: with the governor it stopped at its cap
+                    p.stdin.write(m[4:].encode() + b"\n"); p.stdin.flush()
+                else:
+                    p.stdin.write(m.encode() + b"\n"); p.stdin.flush()
+                if not wait_err(b"turn %d:" % (i + 1)):
+                    time.sleep(1); wait_err(b"\x00", 1)
+                    p.kill(); result(False, "turn %d did not complete (stderr: %r)" % (i + 1, err[-400:]))
+                time.sleep(0.5)
+                r["lck_after%d" % (i + 1)] = vmlck_mib(p.pid)
+                if i == 0: r["lck0"] = r["lck_after1"]
+            p.stdin.close()
+            rc = p.wait(timeout=120)
+            if rc != 0: bad.append("the -i run (idle %s) exited %d: %s" % (idle, rc, err[-300:]))
+            if idle > 0:
+                if b"idle: released" not in err: bad.append("no release logged")
+                mm = re.search(rb"regrow ready ([0-9.]+) s after it started \(waited ([0-9.]+) s\)", err)
+                if not mm: bad.append("no regrow timing logged")
+                else:
+                    r["ready"], r["waited"] = float(mm.group(1)), float(mm.group(2))
+                    if r["ready"] < 1.0 or r["waited"] > r["ready"] - 1.0: bad.append("the regrow clock: ready %.2f s after its first key, waited %.2f s (the key came 1.2 s before the Enter, so the prompt waits at least 1 s less than the regrow took)" % (r["ready"], r["waited"]))
+                if gov:
+                    mc = re.search(rb"regrow to at most (\d+) MiB", err)
+                    if not mc: bad.append("the governor's budget was not applied to the regrow")
+                    else:
+                        r["budget_mib"] = int(mc.group(1))
+                        if r["budget_mib"] > 3500: bad.append("the governor's budget at the regrow is %d MiB: 7 GiB taken while idle should leave it well under 3.5 GiB" % r["budget_mib"])
+            return r
+        import re
+        info["ref"], info["idle"] = run(0, ids_ref), run(2, ids_idle)
+    a = open(ids_ref).read().split() if os.path.exists(ids_ref) else []
+    b = open(ids_idle).read().split() if os.path.exists(ids_idle) else []
+    if len(a) < 40: bad.append("the reference context has only %d tokens" % len(a))
+    if a != b: bad.append("the answers differ with the release: %d against %d tokens" % (len(a), len(b)))
+    i = info["idle"]
+    lck0 = i["lck0"]
+    print("VmLck MiB: start %d, idle %s, after turn 2 %d%s" % (lck0, i.get("lck_idle"), i["lck_after2"], ", " + str({k: i[k] for k in ("lck_key", "lck_again", "lck_mid", "lck_final", "budget_mib", "ready", "waited") if k in i}) if len(i) > 4 else ""))
+    if i.get("lck_idle") is None or lck0 - i["lck_idle"] < min_drop: bad.append("the release returned only %s MiB" % (lck0 - (i.get("lck_idle") or lck0)))
+    if gov and "budget_mib" not in i: bad.append("no governor budget was logged at the regrow")
+    elif gov:  # the regrow came back to the governor's budget (its room rule with 7 GiB faked as taken), not to the size before the release (the governor then grows the cache by itself, in the decode)
+        if not (500 <= i["lck_mid"] - i["lck_idle"] <= i["budget_mib"] + 300): bad.append("VmLck 1.2 s after the first key is %d MiB, %d MiB above the released %d: the regrow was not capped at the governor's budget of %d MiB" % (i["lck_mid"], i["lck_mid"] - i["lck_idle"], i["lck_idle"], i["budget_mib"]))
+    elif any(abs(i["lck_after%d" % k] - lck0) > 128 for k in ((2, 3, 4) if scenario == "tui_idle" else (2,))): bad.append("VmLck after an answer is not back at the start's %d MiB: %s" % (lck0, {k: v for k, v in i.items() if k.startswith("lck_after")}))
     result(not bad, "; ".join(bad))
 
 elif scenario in ("tui_equal", "tui_equal:think"):

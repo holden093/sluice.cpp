@@ -17,7 +17,7 @@ What it is not:
 - For the default GPU path: a Level Zero GPU (the device code is built ahead of time for Lunar Lake / Xe2, `SLUICE_SYCL_TARGET`). Without such a GPU, use `--cpu`.
 - Build tools: CMake 3.20 or newer, gcc (C11), the Intel oneAPI DPC++ compiler `icpx` with its runtime and UMF (under `/opt/intel/oneapi`, or `-DSLUICE_ONEAPI_ROOT=<dir>`, or `icpx` on `PATH`), and the Level Zero loader and headers. Without oneAPI configure with `-DSLUICE_SYCL=OFF` for a CPU-only build.
 - The model file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (the file the project is tested with, 18.2 GB), listed at <https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF>, and free disk space for it.
-- RAM: 32 GiB on the test machine. The process peaked at 13.5 GiB resident at `--cache-mib 8192` in the prefill runs (results.md, Phase 10 Step 1) and can be held near a target with `--mem-target-gib`.
+- RAM: 32 GiB on the test machine. The process peaked at 13.5 GiB resident at `--cache-mib 8192` in the prefill runs (results.md, Phase 10 Step 1) and can be held near a target with `--mem-target-gib`; interactive sessions give the expert cache back after 5 minutes idle (`--idle-release`).
 
 ## Build and first run
 

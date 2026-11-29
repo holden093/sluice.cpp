@@ -261,6 +261,44 @@ int main(int argc, char **argv) {
         ec_destroy(c);
         puts("expert visits: ec_mem_usage reports allocated and resident bytes; reads raise the resident part and a shrink gives it back");
     }
+    // 9. idle release (E5.2): pinned experts refuse it cleanly, the floor is one layer's experts, a second release is refused, the regrow restores the size and
+    //    the bytes read afterwards are right
+    {
+        expert_cache *c = make(p, path, 16);
+        for (int v = 0; v < N_VISITS; v++) visit(c, v, all, 4, 0);
+        assert(ec_stats(c).slots == 16);
+        expert_ptrs out[N_EXPERTS];
+        ec_acquire(c, 0, all, 4, 0, out); // pinned
+        assert(ec_n_pinned(c) == 4 && ec_idle_release(c, 0) == -1 && !ec_released(c) && ec_stats(c).slots == 16); // refused, nothing changed
+        ec_release(c);
+        assert(ec_n_pinned(c) == 0);
+        const int freed = ec_idle_release(c, 0); // the floor 0 is raised to one layer's experts
+        assert(freed >= 0 && ec_released(c) && ec_stats(c).slots == N_EXPERTS);
+        assert(ec_idle_release(c, 0) == -1); // already released
+        size_t a_low, t_low, a_full, t_full;
+        ec_mem_usage(c, &a_low, &t_low);
+        ec_regrow_begin(c, 0);
+        ec_regrow_wait(c);
+        assert(!ec_released(c) && ec_stats(c).slots == 16 && ec_check(c) == 0);
+        ec_mem_usage(c, &a_full, &t_full);
+        assert(a_full >= a_low);
+        for (int v = 0; v < N_VISITS; v++) visit(c, v, all, 4, 0); // the weights read after the regrow are the file's
+        ec_regrow_begin(c, 0); // not released: nothing happens
+        ec_regrow_wait(c);
+        assert(ec_stats(c).slots == 16);
+        // a capped regrow (the governor's budget) restores at most that many slots, and the cache can be released again after a regrow
+        assert(ec_idle_release(c, 0) >= 0 && ec_stats(c).slots == N_EXPERTS);
+        ec_regrow_begin(c, 8);
+        ec_regrow_wait(c);
+        assert(!ec_released(c) && ec_stats(c).slots == 8 && ec_check(c) == 0);
+        for (int v = 0; v < N_VISITS; v++) visit(c, v, all, 4, 0);
+        assert(ec_idle_release(c, 0) >= 0 && ec_released(c) && ec_stats(c).slots == N_EXPERTS);
+        ec_regrow_begin(c, 100); // a cap above the size before the release changes nothing: back to 8
+        ec_regrow_wait(c);
+        assert(ec_stats(c).slots == 8);
+        ec_destroy(c);
+        puts("expert visits: idle release: refused while experts are pinned, floor = one layer's experts, a second release refused, regrow restores 16 slots and reads are right");
+    }
     pool_destroy(p);
     unlink(path);
     puts("expert_visits: PASS");

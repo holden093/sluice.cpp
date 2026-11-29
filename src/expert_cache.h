@@ -130,6 +130,18 @@ void ec_preallocate(expert_cache *c);
 // Returns the number of pieces freed.
 int ec_flush_frees(expert_cache *c);
 
+// Idle release (E5.2): with the GPU idle, ec_idle_release shrinks the cache to floor_slots (at least one layer's experts), frees the emptied pieces now (an explicit
+// flush) and remembers its size; it returns the pieces freed, or -1 and changes nothing when experts are pinned or the cache is already released.
+// ec_regrow_begin restores the size (or a smaller one) at once and starts making the pieces that were live, in parallel (allocator threads), and ec_regrow_wait returns when they
+// are ready, so no piece is imported inside a forward. ec_released says whether the cache is between the two (the governor must not grow it then).
+int ec_idle_release(expert_cache *c, int floor_slots);
+void ec_regrow_begin(expert_cache *c, int max_slots); // max_slots 0: the size before the release; else at most that many slots (the governor's budget)
+void ec_regrow_wait(expert_cache *c);
+int ec_released(const expert_cache *c);
+// Test/measurement (SLUICE_TEST_IDLE_LOG): seconds summed over the pieces made since the start, in mmap+mlock and in the import, and the count of pieces timed.
+void ec_piece_times(double *map_s, double *import_s, unsigned long long *pieces);
+int ec_n_pinned(const expert_cache *c);
+
 typedef struct {
     int shared, slots_per_piece;
     size_t piece_bytes;

@@ -147,6 +147,8 @@ struct model {
     size_t resident;
 
     // MTP head. It is layers[n_layer], with its own KV. mtp_past is its next position.
+    int decoding, released, regrowing; // a model_decode_rows is running (the cache cannot be released then); the expert cache is released (idle) and not regrown yet; its regrow has begun
+    size_t released_bytes;            // what the release gave back (resident bytes), for the status bar and /stats
     int draft_max, dump_attn; // model_params at load: whether a decode can fall back to the CPU (model_gpu_always)
     int mtp, head, n_load;
     const struct draft_ops *draft; // the arch's draft ops when drafting is on (mtp), else NULL

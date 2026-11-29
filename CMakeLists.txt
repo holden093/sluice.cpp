@@ -242,6 +242,11 @@ target_compile_options(test_draft_ops PRIVATE -UNDEBUG)
 target_link_libraries(test_draft_ops PRIVATE sluicecore)
 add_test(NAME draft_ops COMMAND test_draft_ops ${CMAKE_BINARY_DIR}/draft_ops_test)
 
+add_executable(test_idle_release tests/test_idle_release.c)
+target_compile_options(test_idle_release PRIVATE -UNDEBUG)
+target_link_libraries(test_idle_release PRIVATE sluicecore)
+add_test(NAME idle_release COMMAND test_idle_release ${CMAKE_BINARY_DIR}/idle_release_test)
+
 add_executable(test_counts tests/test_counts.c)
 target_compile_options(test_counts PRIVATE -UNDEBUG)
 target_link_libraries(test_counts PRIVATE sluicecore)
@@ -326,6 +331,10 @@ if(SLUICE_TEST_MODEL)
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_mem_report.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     # E5.0: SYCL errors (injected OUT_OF_RESOURCES, DEVICE_LOST, asynchronous) end the run with one clear error, by return, the terminal restored.
     if(SLUICE_SYCL)
+        # E5.2: idle release of the expert cache: VmLck (the kernel's count of the locked pieces) drops, regrows at the first key, the answer is identical; --tui
+        # under a pty and the -i test path. SYCL only: a CPU-only build's plain cache keeps its range locked (VmLck counts it whole) and gives back only RSS.
+        add_test(NAME idle_pty
+                 COMMAND ${CMAKE_SOURCE_DIR}/tests/test_idle_pty.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
         add_test(NAME sycl_fail
                  COMMAND ${CMAKE_SOURCE_DIR}/tests/test_sycl_fail.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     endif()
@@ -380,7 +389,7 @@ endif()
 # Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook.md section 8) share
 # one lock, so `ctest -j` never runs two of them at the same time (four together were OOM-killed on the 32 GiB machine). The light
 # tests (names, cmake_config, gpu_present, expert_cache, sampler, governor, kernels, io_probe) still run in parallel.
-foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail mem_report draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
+foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail mem_report idle_pty draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES RESOURCE_LOCK model)
     endif()

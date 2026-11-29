@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 volatile sig_atomic_t term_int, term_winch;
@@ -255,6 +256,8 @@ int term_geometry(int *rows, int *cols) {
 
 static char *ibuf;
 static size_t ilen, icap;
+static int idle_timeout(int timeout_ms); // the idle callbacks, below
+static void idle_input(const char *p, size_t n);
 
 // One line without its newline. NULL with *status -1 at end of input, -2 when Ctrl-C arrived while waiting.
 static char *read_line(int *status) {
@@ -279,11 +282,11 @@ static char *read_line(int *status) {
         if (term_winch && ui_hooks.winch) ui_hooks.winch();
         if (term_int) { term_int = 0; *status = -2; return NULL; }
         struct pollfd pf[2] = {{.fd = 0, .events = POLLIN}, {.fd = sig_pipe[0], .events = POLLIN}};
-        const int pr = poll(pf, 2, -1);
+        const int pr = poll(pf, 2, idle_timeout(-1));
         if (pf[1].revents) { char junk[64]; while (read(sig_pipe[0], junk, sizeof junk) > 0) {} }
         if (pr < 0 || !(pf[0].revents & (POLLIN | POLLHUP | POLLERR))) continue; // a signal: the flags are looked at above
         const ssize_t r = read(0, ibuf + ilen, icap - ilen);
-        if (r > 0) { ilen += (size_t)r; continue; }
+        if (r > 0) { idle_input(ibuf + ilen, (size_t)r); ilen += (size_t)r; continue; }
         if (r < 0 && errno == EINTR) continue;
         if (ilen) { // the last line has no newline
             char *line = xmalloc(ilen + 1);
@@ -604,6 +607,72 @@ void term_raw_enter(void) {
     if (tcsetattr(0, TCSANOW, &t)) die_errno("tcsetattr");
 }
 
+// ---- idle callbacks (term_idle_set)
+static double idle_s, idle_t0;
+static int idle_fired, idle_busy;
+static int idle_cmd;      // inside a command line (it began with "/"): until its Enter
+static int idle_esc;      // 0 outside an escape sequence, 1 after ESC, 2 inside a CSI or SS3 sequence (until its final byte)
+static double idle_esc_t; // when the ESC arrived
+static void (*idle_on)(void *), (*idle_active)(void *);
+static void *idle_ctx;
+static double idle_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+void term_idle_set(double seconds, void (*on_idle)(void *), void (*on_active)(void *), void *ctx) {
+    idle_s = seconds > 0 ? seconds : 0;
+    idle_on = on_idle;
+    idle_active = on_active;
+    idle_ctx = ctx;
+    idle_fired = 0;
+    idle_t0 = idle_now();
+}
+void term_idle_busy(int busy) {
+    idle_busy = busy;
+    if (!busy) { // a turn is over: the idle clock and its state are re-armed whatever started the input (a bracketed paste and a history recall begin with ESC)
+        idle_t0 = idle_now();
+        idle_fired = 0;
+        idle_cmd = 0;
+        idle_esc = 0;
+    }
+}
+// Before a wait: fires the idle callback when the time is up, and returns the poll timeout shortened to the time that is left (timeout_ms < 0: none).
+static int idle_timeout(int timeout_ms) {
+    if (idle_s <= 0 || idle_fired || idle_busy) return timeout_ms;
+    const double left = idle_s - (idle_now() - idle_t0);
+    if (left <= 0) {
+        idle_fired = 1;
+        if (idle_on) idle_on(idle_ctx);
+        return timeout_ms;
+    }
+    const int ms = (int)(left * 1000) + 1;
+    return timeout_ms < 0 || ms < timeout_ms ? ms : timeout_ms;
+}
+// Input arrived (n bytes at p): the idle clock restarts. The callback that undoes the idle work (the regrow) runs for the first key of a new message only: the bytes
+// are scanned with the state of an escape sequence kept across reads, so a sequence split over two reads (ESC | "[5~", as over a slow link) is not taken for typing
+// (a lone ESC is pending for 50 ms, as the UI's own wait for the rest of a sequence), and an escape sequence (an arrow, a mouse wheel, a function key) or a line that
+// starts with "/" (a command: it does not need the cache) leaves the cache given back, the rest of that command line too. A turn regrows it anyway before it starts.
+static void idle_input(const char *p, size_t n) {
+    if (idle_s <= 0) return;
+    const double now = idle_now();
+    idle_t0 = now;
+    if (idle_esc == 1 && now - idle_esc_t > 0.05) idle_esc = 0; // a lone ESC key: what follows is a new key
+    for (size_t i = 0; i < n; i++) {
+        const unsigned char b = (unsigned char)p[i];
+        if (idle_esc == 1) { idle_esc = (b == '[' || b == 'O') ? 2 : 0; continue; } // ESC + [ or O: a sequence; ESC + another byte: an Alt key
+        if (idle_esc == 2) { if (b >= 0x40 && b <= 0x7e) idle_esc = 0; continue; }
+        if (b == 0x1b) { idle_esc = 1; idle_esc_t = now; continue; }
+        if (b == '\n' || b == '\r') { idle_cmd = 0; continue; }
+        if (b < 0x20 || b == 0x7f || idle_cmd) continue;
+        if (b == '/') { idle_cmd = 1; continue; }
+        if (idle_fired) { // the first key of a message
+            idle_fired = 0;
+            if (idle_active) idle_active(idle_ctx);
+        }
+    }
+}
+
 void term_raw_pause(void) {
     if (g_ed_active) tcsetattr(0, TCSANOW, &ed_raw);
 }
@@ -618,11 +687,11 @@ int term_wait(int timeout_ms) {
         if (!ibuf) die("out of memory");
     }
     struct pollfd pf[2] = {{.fd = 0, .events = POLLIN}, {.fd = sig_pipe[0], .events = POLLIN}};
-    const int pr = poll(pf, 2, timeout_ms);
+    const int pr = poll(pf, 2, idle_timeout(timeout_ms));
     if (pf[1].revents) { char junk[64]; while (read(sig_pipe[0], junk, sizeof junk) > 0) {} }
     if (pr <= 0 || !(pf[0].revents & (POLLIN | POLLHUP | POLLERR))) return 0;
     const ssize_t r = read(0, ibuf + ilen, icap - ilen);
-    if (r > 0) { ilen += (size_t)r; return 1; }
+    if (r > 0) { idle_input(ibuf + ilen, (size_t)r); ilen += (size_t)r; return 1; }
     if (r < 0 && errno == EINTR) return 0;
     return -1;
 }

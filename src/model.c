@@ -610,9 +610,11 @@ void model_mem_report(const model *m, const char *extra_kind, uint64_t extra_byt
     size_t off = 0;
 #define ADD(...) do { if (off < cap) off += (size_t)snprintf(buf + off, cap - off, __VA_ARGS__); } while (0)
     ADD("memory by kind (resident now / allocated)\n");
+    if (model_cache_given_back(m)) ADD("  (the expert cache is given back while idle: %.0f MiB; it comes back at the next input)\n", (double)m->released_bytes / (1 << 20));
+    else if (m->released) ADD("  (the expert cache is being regrown after an idle release)\n");
     uint64_t locked = 0, all = 0; // locked: allocated bytes of the locked kinds (mlock counts a locked range whole, touched or not); all: resident bytes
     for (int i = 0; i < n; i++) {
-        ADD("  %-24s %7.2f GiB / %7.2f GiB%s\n", it[i].kind, gib(it[i].touched), gib(it[i].alloc), it[i].locked ? "  locked" : "");
+        ADD("  %-30s %7.2f GiB / %7.2f GiB%s\n", it[i].kind, gib(it[i].touched), gib(it[i].alloc), it[i].locked ? "  locked" : "");
         all += it[i].touched;
         if (it[i].locked) locked += it[i].alloc;
     }
@@ -655,6 +657,7 @@ static int piece_log(void) {
 static long n_decodes; // model_decode_rows calls so far, for the piece log
 
 void model_set_cache_budget(model *m, size_t bytes) {
+    if (m->released) return; // the cache is given back while idle: the governor (this is its only door) neither grows nor shrinks it until the regrow
     for (int i = 0; i < m->n_caches; i++) {
         const expert_stats s = ec_stats(m->caches[i]);
         ec_set_slots(m->caches[i], (int)((double)bytes * m->cache_share[i] / (double)s.slot_bytes));
@@ -664,6 +667,95 @@ void model_set_cache_budget(model *m, size_t bytes) {
         if (p.pending) fprintf(stderr, "pieces: decode %ld: shrink to %zu MiB, %d pending, %d live, none freed here\n", n_decodes, bytes >> 20, p.pending, p.live);
     }
 }
+
+static size_t cache_resident(const model *m) {
+    size_t t = 0;
+    for (int i = 0; i < m->n_caches; i++) {
+        size_t a, r;
+        ec_mem_usage(m->caches[i], &a, &r);
+        t += r;
+    }
+    return t;
+}
+
+static int idle_log(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SLUICE_TEST_IDLE_LOG") != NULL;
+    return on;
+}
+static double regrow_t0;
+static double rel_map0, rel_imp0; // the piece times at the release: a regrow reports what it made since
+static unsigned long long rel_n0;
+
+size_t model_release_cache(model *m, size_t floor_bytes) {
+    const double t_rel = now_sec();
+    if (m->decoding) die("model_release_cache inside a decode: the GPU is not idle");
+    if (m->released) { // a regrow that was begun and not awaited (a key, a command) is completed first, then the cache is given back again
+        if (!m->regrowing) return (size_t)-1;
+        model_regrow_wait(m);
+    }
+    for (int i = 0; i < m->n_caches; i++)
+        if (ec_n_pinned(m->caches[i])) return (size_t)-1;
+    const size_t before = cache_resident(m);
+    for (int i = 0; i < m->n_caches; i++) {
+        const expert_stats s = ec_stats(m->caches[i]);
+        ec_idle_release(m->caches[i], (int)((double)floor_bytes * m->cache_share[i] / (double)s.slot_bytes));
+    }
+    m->released = 1;
+    model_trim_scratch(m);
+    const size_t after = cache_resident(m);
+    m->released_bytes = before > after ? before - after : 0;
+    if (idle_log()) ec_piece_times(&rel_map0, &rel_imp0, &rel_n0);
+    if (idle_log()) fprintf(stderr, "idle: release took %.3f s\n", now_sec() - t_rel);
+    return before > after ? before - after : 0;
+}
+
+void model_regrow_start_to(model *m, size_t max_bytes) {
+    if (!m->released || m->regrowing) return; // already under way: the clock and the begin are not repeated
+    regrow_t0 = now_sec();
+    for (int i = 0; i < m->n_caches; i++) {
+        int cap = 0;
+        if (max_bytes) {
+            const expert_stats s = ec_stats(m->caches[i]);
+            cap = (int)((double)max_bytes * m->cache_share[i] / (double)s.slot_bytes);
+            if (cap < 1) cap = 1;
+        }
+        ec_regrow_begin(m->caches[i], cap);
+    }
+    m->regrowing = 1;
+    if (idle_log()) {
+        if (max_bytes) fprintf(stderr, "idle: regrow to at most %.0f MiB started\n", (double)max_bytes / (1 << 20));
+        else fprintf(stderr, "idle: regrow to the size before the release started\n");
+    }
+}
+
+void model_regrow_start(model *m) { model_regrow_start_to(m, 0); }
+
+void model_regrow_wait(model *m) {
+    if (!m->released) return;
+    if (!m->regrowing) model_regrow_start(m); // released and not begun (a decode or a turn comes first): begin it now
+    const double t_w = now_sec();
+    for (int i = 0; i < m->n_caches; i++) ec_regrow_wait(m->caches[i]);
+    if (idle_log()) fprintf(stderr, "idle: regrow ready %.3f s after it started (waited %.3f s)\n", now_sec() - (regrow_t0 > 0 ? regrow_t0 : t_w), now_sec() - t_w);
+    if (idle_log()) {
+        double ms, is;
+        unsigned long long n;
+        ec_piece_times(&ms, &is, &n);
+        fprintf(stderr, "idle: this regrow made %llu pieces: %.2f s in mmap+mlock and %.2f s in the import (summed over the allocator threads)\n", n - rel_n0, ms - rel_map0, is - rel_imp0);
+    }
+    regrow_t0 = 0;
+    m->released = 0;
+    m->regrowing = 0;
+}
+
+void model_regrow_cache(model *m) {
+    model_regrow_start(m);
+    model_regrow_wait(m);
+}
+
+int model_cache_released(const model *m) { return m->released; }
+int model_cache_given_back(const model *m) { return m->released && !m->regrowing; }
+size_t model_cache_released_bytes(const model *m) { return m->released_bytes; }
 
 void model_cache_piece_bytes(const model *m, size_t *live_bytes, uint64_t *freed_bytes) {
     *live_bytes = 0;
@@ -1823,9 +1915,26 @@ static void layer_attn(const visit *v) {
 // Indexed by arch_kind.
 static void (*const kind_forward[ARCH_KIND_COUNT])(const visit *) = {[ARCH_KIND_GDN] = layer_gdn, [ARCH_KIND_ATTN] = layer_attn};
 
+static int assert_no_import(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SLUICE_TEST_ASSERT_NO_IMPORT") != NULL;
+    return on;
+}
+
 void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep) {
     n_decodes++;
+    // A released cache is regrown before the forward starts (a regrow begun at the first key is awaited here): no piece is imported inside a forward.
+    if (m->released) model_regrow_cache(m);
+    size_t imp0 = 0, imp1 = 0, live;
+    if (assert_no_import()) gpu_import_counts(&imp0, &live);
+    if (getenv("SLUICE_TEST_RELEASE_IN_DECODE")) m->decoding = 1, model_release_cache(m, 0); // test hook: a release inside a decode dies
+    m->decoding = 1;
     decode_rows(m, tokens, n, n_output, n_keep);
+    m->decoding = 0;
+    if (assert_no_import()) {
+        gpu_import_counts(&imp1, &live);
+        if (imp1 != imp0) die("%zu regions were imported inside a forward (the cache is regrown before the prompt)", imp1 - imp0);
+    }
     // The GPU is idle here: the only place expert cache pieces emptied by a shrink are freed (sycl::free waits
     // for all GPU work in the context, so it never runs from the governor tick or inside a forward). A cache that
     // grew meanwhile took its pending pieces back instead.

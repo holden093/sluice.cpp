@@ -113,6 +113,20 @@ model_timers model_get_timers(const model *m);
 // Expert cache budget, split across the pools in proportion to their share of the
 // model. Each pool keeps room for one layer. Resident is what is in use now.
 void model_set_cache_budget(model *m, size_t bytes);
+
+// Idle release of the expert cache (E5.2). With the GPU idle (dies when called inside a decode) model_release_cache shrinks every expert cache to floor_bytes
+// (at least one layer's experts each), frees the emptied pieces now and trims the scratch arena; it returns the resident bytes given back, or (size_t)-1 and
+// changes nothing when experts are pinned or the model is already released. model_regrow_start restores the sizes and starts making the pieces (in parallel);
+// model_regrow_wait returns when they are ready (model_regrow_cache does both). model_decode_rows waits for a regrow by itself and regrows a released model
+// first, so no import happens inside a forward. While released the governor must not grow the cache: model_cache_released tells it.
+size_t model_release_cache(model *m, size_t floor_bytes);
+void model_regrow_start(model *m);                      // to the size before the release
+void model_regrow_start_to(model *m, size_t max_bytes); // to at most max_bytes (the governor's budget; 0: no cap)
+void model_regrow_wait(model *m);
+void model_regrow_cache(model *m);
+int model_cache_released(const model *m);   // released and not regrown yet (a regrow that has begun counts: the governor leaves the cache alone)
+int model_cache_given_back(const model *m); // given back and its regrow not begun: what the status bar and /stats show
+size_t model_cache_released_bytes(const model *m);
 void model_cache_limits(const model *m, size_t *min_bytes, size_t *max_bytes);
 size_t model_cache_resident(const model *m);
 // Expert cache pieces summed over the caches (SYCL builds with a device; all zero otherwise): live, pending

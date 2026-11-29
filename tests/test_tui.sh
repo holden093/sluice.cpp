@@ -44,6 +44,22 @@ if [ "$fast" -eq 1 ]; then
         check "--tui with TERM $t: the same refusal before the model opens, exit 1 (got $rc)" $?
     done
 
+    # E5.2: --idle-release and --idle-floor-mib refuse a negative or non-numeric value (the config keys do the same), before the model opens
+    for spec in "--idle-release -5" "--idle-release abc" "--idle-release nan" "--idle-release 1e999" "--idle-floor-mib -1" "--idle-floor-mib 1.5" "--idle-floor-mib x"; do
+        # shellcheck disable=SC2086
+        "$S" -m "$NO_MODEL" $spec -p x >"$out/idle_bad.out" 2>"$out/idle_bad.err"
+        rc=$?
+        [ $rc -eq 1 ] && grep -q "^error: --idle-\(release wants a number of seconds\|floor-mib wants a whole number\)" "$out/idle_bad.err" && ! grep -qi 'nonexistent' "$out/idle_bad.err"
+        check "'$spec' is refused with its message before the model opens (got $rc)" $?
+    done
+    for kv in "idle_release = -3" "idle_release = abc" "idle_floor_mib = -3" "idle_floor_mib = 1.5"; do
+        printf '%s\n' "$kv" >"$out/idle_bad.conf"
+        "$S" -m "$NO_MODEL" --config "$out/idle_bad.conf" -p x >"$out/idle_bad.out" 2>"$out/idle_bad.err"
+        rc=$?
+        [ $rc -eq 1 ] && grep -q "idle_\(release\|floor_mib\)" "$out/idle_bad.err" && ! grep -qi 'nonexistent' "$out/idle_bad.err"
+        check "config '$kv' is refused naming the key (got $rc)" $?
+    done
+
     for ord in "-i --tui" "--tui -i" "--interactive --tui"; do
         # -i with --tui is refused at once, in either order, before the model file is opened (the model file does not exist)
         "$S" -m "$NO_MODEL" $ord </dev/null >"$out/both.out" 2>"$out/both.err"

@@ -94,6 +94,7 @@ struct expert_cache {
     int n_allocators, al_stop;
     int want_lo, want_hi;     // pieces in [want_lo, want_hi) are being reserved for the load in progress
     int budget_pieces;        // pieces the current slot limit needs
+    int rel_slots, rel_live;  // ec_release: the slot limit and the live pieces before ec_idle_release (0: not released)
     size_t slot_bytes;
     int n_slots;  // current limit
     int max_slots;
@@ -166,9 +167,39 @@ static void lru_push_cold(expert_cache *c, int s) {
 // and cannot be swapped (round 8: malloc_shared pieces were swapped under memory pressure, 47k-113k major faults and up
 // to 3.4M pages written to swap in the reviewer's runs). Each piece is a fresh mapping, never a re-import of a range.
 // Freeing releases the import and unmaps it at once; the memory is back in MemAvailable immediately.
+// With SLUICE_TEST_IDLE_LOG the time of the two steps of a piece is summed (mmap + mlock, then the import into Level Zero, which pins and zero-fills its pages), for
+// the regrow time breakdown (ec_piece_times). Without it a piece is map_shared, as before.
+static atomic_ullong g_ns_map, g_ns_import, g_pieces_timed;
+static int piece_timing(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SLUICE_TEST_IDLE_LOG") != NULL;
+    return on;
+}
+static unsigned long long mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+void ec_piece_times(double *map_s, double *import_s, unsigned long long *pieces) {
+    *map_s = (double)atomic_load(&g_ns_map) * 1e-9;
+    *import_s = (double)atomic_load(&g_ns_import) * 1e-9;
+    *pieces = atomic_load(&g_pieces_timed);
+}
+
 static uint8_t *piece_alloc(size_t bytes) {
 #ifdef SLUICE_SYCL
-    uint8_t *p = map_shared(bytes);
+    uint8_t *p;
+    if (piece_timing()) {
+        const unsigned long long t0 = mono_ns();
+        p = map_locked(bytes);
+        const unsigned long long t1 = mono_ns();
+        if (sy_available() && !sy_import_region(p, bytes)) die("SYCL import of %zu bytes failed: %s", bytes, sy_error());
+        atomic_fetch_add(&g_ns_map, t1 - t0);
+        atomic_fetch_add(&g_ns_import, mono_ns() - t1);
+        atomic_fetch_add(&g_pieces_timed, 1);
+    } else {
+        p = map_shared(bytes);
+    }
     if (((uintptr_t)p & (SECTOR - 1)) || sy_usable_bytes(p) < bytes) die("expert cache piece is misaligned or not imported at its full size");
     return p;
 #else
@@ -933,6 +964,50 @@ void ec_set_slots(expert_cache *c, int n) {
     c->n_slots = n;
     c->stats.slots = n;
 }
+
+// Idle release (E5.2). The GPU must be idle and nothing pinned. Shrinks to floor_slots (at least one layer's experts, ec_set_slots clamps), frees the emptied
+// pieces now (a flush here, not at the end of a decode), and remembers the size to come back to. Returns the pieces freed, or -1 (nothing changed) when experts
+// are pinned or the cache is already released.
+int ec_idle_release(expert_cache *c, int floor_slots) {
+    if (c->n_pinned || c->rel_slots) return -1;
+    ec_prefetch_wait(c);
+    c->rel_slots = c->n_slots;
+    pthread_mutex_lock(&c->pmu);
+    c->rel_live = c->n_live;
+    pthread_mutex_unlock(&c->pmu);
+    ec_set_slots(c, floor_slots);
+    return ec_flush_frees(c);
+}
+
+// Starts bringing the cache back to its size before ec_idle_release (or to max_slots when that is smaller and above 0: the governor's budget): the slot limit is restored at once and the allocator threads make the pieces that were live
+// (in parallel); ec_regrow_wait returns when they are. Nothing happens in a cache that is not released.
+void ec_regrow_begin(expert_cache *c, int max_slots) {
+    if (!c->rel_slots) return;
+    ec_set_slots(c, max_slots > 0 && max_slots < c->rel_slots ? max_slots : c->rel_slots);
+    if (!c->shared) return;
+    pthread_mutex_lock(&c->pmu);
+    const int hi = c->rel_live < c->budget_pieces ? c->rel_live : c->budget_pieces; // never more than the limit now in force needs
+    c->want_lo = 0;
+    c->want_hi = hi < c->n_pieces ? hi : c->n_pieces;
+    pthread_cond_broadcast(&c->pcv);
+    pthread_mutex_unlock(&c->pmu);
+}
+
+void ec_regrow_wait(expert_cache *c) {
+    if (!c->rel_slots) return;
+    if (c->shared) {
+        pthread_mutex_lock(&c->pmu);
+        const int hi = c->want_hi;
+        for (int k = 0; k < hi; k++)
+            while (c->pstate[k] == PC_BUSY || c->pstate[k] == PC_NONE) pthread_cond_wait(&c->pcv, &c->pmu);
+        c->want_lo = c->want_hi = 0;
+        pthread_mutex_unlock(&c->pmu);
+    }
+    c->rel_slots = c->rel_live = 0;
+}
+
+int ec_released(const expert_cache *c) { return c->rel_slots != 0; }
+int ec_n_pinned(const expert_cache *c) { return c->n_pinned; }
 
 // Frees the pending pieces: each is an imported locked anonymous mapping, released from Level Zero and unmapped. This
 // runs only where the GPU is idle: model_decode_rows calls it after the last layer, never from the governor tick or a forward.

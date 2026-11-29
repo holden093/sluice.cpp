@@ -330,7 +330,8 @@ static const key_def config_keys[CK_N] = {
     CKEY(CK_MODEL, "model", K_STR, 1), CKEY(CK_PRESET, "preset", K_STR), CKEY(CK_CTX, "ctx", K_WHOLE, 0, 1, NULL, INT_MAX), CKEY(CK_BATCH, "batch", K_WHOLE, 0, 1, NULL, INT_MAX),
     CKEY(CK_THREADS, "threads", K_WHOLE, 0, 1, NULL, INT_MAX), CKEY(CK_DEVICE, "device", K_STR, 0, 0, "gpu|cpu"), CKEY(CK_MEM_TARGET_GIB, "mem_target_gib", K_NONNEG, 0, 0, NULL, CK_GIB_MAX),
     CKEY(CK_TOOLS, "tools", K_STR, 0, 0, "off|ask|auto"), CKEY(CK_TOOLS_I, "tools_i", K_STR, 0, 0, "off|ask|auto"), CKEY(CK_TOOLS_MAX_CALLS, "tools_max_calls", K_WHOLE, 0, 1, NULL, INT_MAX),
-    CKEY(CK_TUI_MOUSE, "tui_mouse", K_BOOL), CKEY(CK_STATUS, "status", K_BOOL),
+    CKEY(CK_TUI_MOUSE, "tui_mouse", K_BOOL), CKEY(CK_STATUS, "status", K_BOOL), CKEY(CK_IDLE_RELEASE, "idle_release", K_NONNEG, 0, 0, NULL, CK_GIB_MAX),
+    CKEY(CK_IDLE_FLOOR_MIB, "idle_floor_mib", K_WHOLE, 0, 0, NULL, CK_MIB_MAX),
 };
 #undef CKEY
 

@@ -9,6 +9,7 @@
 #include "sampler.h"
 #include "tokenizer.h"
 #include "tools.h"
+#include "term.h"
 #include "tui.h"
 #include "util.h"
 
@@ -17,6 +18,9 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/resource.h>
+
+// Interactive sessions give the expert cache back after this long without input (the first prompt after is cold: the regrow, then SSD reads).
+#define IDLE_RELEASE_DEFAULT_S 300
 
 // About 66 MiB per checkpoint, so about 15 checkpoints.
 #define PROMPT_CACHE_BUDGET_MIB 1024
@@ -28,6 +32,8 @@ typedef struct {
     int tools_mode, tools_max_calls; const char *tools_root; int interactive, i_given, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib;
+    double idle_release;  // --idle-release SECONDS: -1 not given (the default: IDLE_RELEASE_DEFAULT_S in --tui and -i, off in a one-shot run), 0 off
+    size_t idle_floor_mib; // --idle-floor-mib: the cache's size while released (0: the smallest it can be)
     float temp, top_p, min_p, presence, draft_p_min;
     unsigned given; // bit PK_x: the flag was on the command line, so it wins over every profile layer
     unsigned mgiven; // bit CK_x: the machine flag (-m, -P, -c, -b, -t, --cpu/--gpu, --mem-target-gib, --tools, --tools-max-calls, --tui-mouse, --status) was on the command line, so it wins over the config file
@@ -72,6 +78,10 @@ static void usage(void) {
         "  --mem-target-gib F  keep the whole process near this size, shrinking the expert\n"
         "                      cache as context grows or the system runs short of memory.\n"
         "                      Replaces --cache-mib\n"
+        "  --idle-release S    --tui and -i: after S seconds without input and no turn running, give the\n"
+        "                      expert cache back (the GPU imports too); it comes back at the next key.\n"
+        "                      0 = never (default 300). The first prompt after a release is cold\n"
+        "  --idle-floor-mib N  the cache's size while released (default: the smallest it can be)\n"
         "  --prompt-cache FILE reuse the common prefix with the previous run, saved in FILE\n"
         "  --expert-counts FILE\n"
         "                      remember expert use between runs (default FILE.counts\n"
@@ -94,7 +104,7 @@ static void usage(void) {
 }
 
 static args parse_args(int argc, char **argv) {
-    args a = {.tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
+    args a = {.idle_release = -1, .tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
@@ -144,6 +154,20 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--draft-p-min")) a.draft_p_min = (float)atof(VAL());
         else if (!strcmp(s, "--dump-mtp")) a.dump_mtp = VAL();
         else if (!strcmp(s, "--mem-target-gib")) { a.mem_target_gib = atof(VAL()); a.mgiven |= 1u << CK_MEM_TARGET_GIB; }
+        else if (!strcmp(s, "--idle-release")) {
+            const char *v = VAL();
+            char *end;
+            a.idle_release = strtod(v, &end);
+            if (end == v || *end || !(a.idle_release >= 0) || a.idle_release > 1048576) die("--idle-release wants a number of seconds, 0 (never) to 1048576, not '%s'", v);
+            a.mgiven |= 1u << CK_IDLE_RELEASE;
+        } else if (!strcmp(s, "--idle-floor-mib")) {
+            const char *v = VAL();
+            char *end;
+            const long long mib = strtoll(v, &end, 10);
+            if (end == v || *end || mib < 0 || mib > (1 << 30)) die("--idle-floor-mib wants a whole number of MiB, 0 to %d, not '%s'", 1 << 30, v);
+            a.idle_floor_mib = (size_t)mib;
+            a.mgiven |= 1u << CK_IDLE_FLOOR_MIB;
+        }
         else if (!strcmp(s, "--prompt-cache")) a.prompt_cache_path = VAL();
         else if (!strcmp(s, "--expert-counts")) a.counts_path = VAL();
         else if (!strcmp(s, "--preload-mib")) a.preload_mib = (size_t)atoll(VAL());
@@ -188,6 +212,8 @@ static void apply_config(args *a, const cfgvals *cv) {
     if (FREE(CK_THREADS)) a->n_threads = (int)cv->v[CK_THREADS].num;
     if (FREE(CK_DEVICE)) a->gpu = !strcmp(cv->v[CK_DEVICE].str, "gpu");
     if (FREE(CK_MEM_TARGET_GIB)) a->mem_target_gib = cv->v[CK_MEM_TARGET_GIB].num;
+    if (FREE(CK_IDLE_RELEASE)) a->idle_release = cv->v[CK_IDLE_RELEASE].num;
+    if (FREE(CK_IDLE_FLOOR_MIB)) a->idle_floor_mib = (size_t)cv->v[CK_IDLE_FLOOR_MIB].num;
     if (FREE(CK_TUI_MOUSE)) a->tui_mouse = cv->v[CK_TUI_MOUSE].num != 0;
     if (a->interactive) { // these keys mean something only in -i and --tui; a one-shot run ignores them (its flags are an error there)
         const int tk = a->tui ? CK_TOOLS : CK_TOOLS_I;
@@ -287,11 +313,8 @@ static size_t process_rss(void) {
     return (size_t)resident * 4096;
 }
 
-static void mem_tick_fn(void *arg) {
-    mem_tick *t = arg;
-    const double now = now_sec();
-    if (now - t->last < 0.25) return;
-    t->last = now;
+// What the governor would allow the cache now (it reads the process and the system and updates its state; it sets nothing). rss_p and live_p: the reading.
+static size_t mem_budget_now(mem_tick *t, double now, size_t extra_non_cache, gov_reading *rp, size_t *rss_p, size_t *live_p) {
     gov_reading r = {.now = now};
     const size_t rss = process_rss(), cache = model_cache_resident(t->m);
     // Cache pieces outside RSS (the round-7 malloc_shared pieces; none now: locked anonymous pieces are in RSS, like the
@@ -299,10 +322,25 @@ static void mem_tick_fn(void *arg) {
     size_t live_bytes;
     uint64_t freed_bytes;
     model_cache_outside_rss(t->m, &live_bytes, &freed_bytes);
-    r.non_cache = gov_non_cache(rss, live_bytes, cache);
+    r.non_cache = gov_non_cache(rss, live_bytes, cache) + extra_non_cache;
     r.returning = gov_returning(&t->ret, now, freed_bytes);
     gov_read_system(&r);
     const size_t budget = gov_update(&t->g, &r);
+    *rp = r;
+    *rss_p = rss;
+    *live_p = live_bytes;
+    return budget;
+}
+
+static void mem_tick_fn(void *arg) {
+    mem_tick *t = arg;
+    if (model_cache_released(t->m)) return; // idle release: the governor does not grow (or shrink) a cache that is given back
+    const double now = now_sec();
+    if (now - t->last < 0.25) return;
+    t->last = now;
+    gov_reading r;
+    size_t rss, live_bytes;
+    const size_t budget = mem_budget_now(t, now, 0, &r, &rss, &live_bytes);
     model_set_cache_budget(t->m, budget);
     static int gov_log = -1;
     if (gov_log < 0) gov_log = getenv("SLUICE_GOV_LOG") != NULL;
@@ -419,6 +457,41 @@ static int change_preset(void *ctx, const char *name, settings *out, char *err, 
     return 0;
 }
 
+typedef struct {
+    model *m;
+    size_t floor_bytes;
+    mem_tick *mt; // the governor, or NULL
+} idle_ctx;
+
+// After the idle time (no input, no turn running, so the GPU is idle): the expert cache is given back. The first key of the next input starts the regrow, which
+// overlaps the typing; model_decode_rows waits for it before the prompt is processed.
+static void idle_release_cb(void *arg) {
+    idle_ctx *c = arg;
+    const size_t back = model_release_cache(c->m, c->floor_bytes);
+    if (getenv("SLUICE_GOV_LOG") || getenv("SLUICE_TEST_IDLE_LOG")) fprintf(stderr, "idle: released %.0f MiB of the expert cache\n", back == (size_t)-1 ? 0.0 : (double)back / (1 << 20));
+    if (getenv("SLUICE_TEST_IDLE_LOG")) { // E5.1's report of the released state (a /stats typed now would start the regrow: its first key is input)
+        char rep[2048];
+        model_mem_report(c->m, NULL, 0, rep, sizeof rep);
+        fputs(rep, stderr);
+    }
+}
+
+static void idle_regrow_cb(void *arg) {
+    idle_ctx *c = arg;
+    // With the governor the cache comes back to what it allows now (given what the system has free), not blindly to the size before the release: pieces made
+    // here are locked at once, and the governor's next tick (in a decode) could only shrink them after the fact.
+    size_t cap = 0;
+    if (c->mt) {
+        gov_reading r;
+        size_t rss, live;
+        // test only: another process took this much while the session was idle (the governor's reading of the process memory grows by it, so its own room rule
+        // gives the budget)
+        const char *extra = getenv("SLUICE_TEST_GOV_EXTRA_MIB");
+        cap = mem_budget_now(c->mt, now_sec(), extra ? (size_t)atoll(extra) << 20 : 0, &r, &rss, &live);
+    }
+    model_regrow_start_to(c->m, cap);
+}
+
 static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) {
     if (a->mem_target_gib > 0) a->cache_mib = (size_t)(a->mem_target_gib * 1024);
     if (!a->n_given) a->n_predict = INT_MAX; // a reply ends at a stop token, Ctrl-C or a full context
@@ -438,6 +511,9 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
     sampler_init(&smp, a->temp, a->top_k, a->top_p, a->seed);
     sampler_set_min_p(&smp, a->min_p);
     sampler_set_presence(&smp, a->presence);
+    idle_ctx ic = {.m = m, .floor_bytes = a->idle_floor_mib << 20, .mt = a->mem_target_gib > 0 ? &mt : NULL};
+    const double idle_s = a->idle_release >= 0 ? a->idle_release : IDLE_RELEASE_DEFAULT_S;
+    if (idle_s > 0) term_idle_set(idle_s, idle_release_cb, idle_regrow_cb, &ic);
     preset_ctx pc = {a, g};
     repl_cfg c = {.m = m, .tk = tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = st, .preset = shown_preset(a), .system = a->system, .n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch,
                   .n_predict = a->n_predict, .draft_max = a->draft_max, .cache_mib = a->cache_mib, .draft_p_min = a->draft_p_min, .ignore_eos = a->ignore_eos, .stats = a->stats,

@@ -21,6 +21,10 @@ int term_cell_width(uint32_t cp, term_wstate *st); // the width of the next code
 
 // Self-pipe, signal handlers (fatal: restore, then re-raise; SIGINT and SIGWINCH: flag plus a byte in the pipe the prompt polls) and atexit(term_restore).
 void term_init(void);
+// Idle callbacks (E5.2): after `seconds` without input while no turn is running (term_idle_busy), on_idle(ctx) is called once, from the wait for input; the first input
+// byte after it calls on_active(ctx) once (before the byte is handled), so work that takes a moment (regrowing the expert cache) overlaps the typing. seconds 0: off.
+void term_idle_set(double seconds, void (*on_idle)(void *), void (*on_active)(void *), void *ctx);
+void term_idle_busy(int busy); // 1 while a turn runs; 0 restarts the idle clock
 // What a UI needs undone when the program ends, however it ends. A slot holds a byte string (the bar's scroll-region reset, later the alternate
 // screen); term_restore() writes every armed slot in registration order after raw mode and bracketed paste are off, and disarms it.
 // term_restore_set may be called again to replace the bytes (a resize) even while the slot is armed: the new bytes go into a second buffer and one
