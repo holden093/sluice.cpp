@@ -26,9 +26,23 @@ void gov_init(governor *g, size_t target, size_t min_cache, size_t max_cache) {
     g->last_change = -1e30;
 }
 
+void gov_set_start(governor *g, size_t start, double now) {
+    if (start < g->min_cache) start = g->min_cache;
+    if (start > g->max_cache) start = g->max_cache;
+    g->pressure_limit = start;
+    g->budget = start;
+    g->last_pressure = now; // the RECOVER_AFTER wait before the first growth starts now (a shrink is not delayed)
+}
+
 size_t gov_min_cache(size_t model_min, size_t idle_floor, size_t max_cache) {
     size_t m = idle_floor > model_min ? idle_floor : model_min;
     return m > max_cache ? max_cache : m;
+}
+
+size_t gov_filter(size_t applied, size_t budget, size_t min_cache, size_t max_cache) {
+    if (applied == 0 || budget == min_cache || budget == max_cache) return budget;
+    const size_t d = budget > applied ? budget - applied : applied - budget;
+    return d >= GOV_APPLY_STEP ? budget : applied;
 }
 
 void gov_restart_wait(governor *g, double now) {
@@ -110,6 +124,81 @@ static void load_script(void) {
     fclose(f);
 }
 
+// The cgroup chain of the process: the directories from its own cgroup up to the root of the hierarchy, found once.
+static char cg_dir[24][1100];
+static int cg_n = -1;
+static void cg_find(void) {
+    cg_n = 0;
+    const char *root = getenv("SLUICE_TEST_CGROUP_ROOT");
+    char rel[512] = "";
+    if (root && *root) {
+        const char *r = getenv("SLUICE_TEST_CGROUP_REL");
+        snprintf(rel, sizeof rel, "%s", r ? r : "");
+    } else {
+        root = "/sys/fs/cgroup";
+        FILE *f = fopen("/proc/self/cgroup", "r");
+        char line[1024];
+        while (f && fgets(line, sizeof line, f)) {
+            if (strncmp(line, "0::", 3)) continue; // the unified hierarchy
+            line[strcspn(line, "\n")] = 0;
+            snprintf(rel, sizeof rel, "%s", line + 3);
+            break;
+        }
+        if (f) fclose(f);
+        if (!rel[0]) return; // no cgroup v2: no limit
+    }
+    // own directory first, then each parent, up to the root
+    while (cg_n < 24) {
+        snprintf(cg_dir[cg_n++], sizeof cg_dir[0], "%s%s", root, rel);
+        char *slash = strrchr(rel, '/');
+        if (!slash) break;
+        *slash = 0;
+    }
+}
+
+// A cgroup file's number: SIZE_MAX for "max" and for a missing or unreadable file.
+static size_t cg_num(const char *dir, const char *file) {
+    char path[1200], buf[64];
+    snprintf(path, sizeof path, "%s/%s", dir, file);
+    FILE *f = fopen(path, "r");
+    if (!f) return SIZE_MAX;
+    size_t v = SIZE_MAX;
+    if (fgets(buf, sizeof buf, f) && strncmp(buf, "max", 3)) v = (size_t)strtoull(buf, NULL, 10);
+    fclose(f);
+    return v;
+}
+
+size_t gov_cgroup_room(void) {
+    if (cg_n < 0) cg_find();
+    size_t room = SIZE_MAX;
+    for (int i = 0; i < cg_n; i++) {
+        const size_t cur = cg_num(cg_dir[i], "memory.current");
+        if (cur == SIZE_MAX) continue;
+        const size_t lim[2] = {cg_num(cg_dir[i], "memory.max"), cg_num(cg_dir[i], "memory.high")};
+        for (int k = 0; k < 2; k++) {
+            if (lim[k] == SIZE_MAX) continue;
+            const size_t r = lim[k] > cur ? lim[k] - cur : 0;
+            if (r < room) room = r;
+        }
+    }
+    return room;
+}
+
+size_t gov_cgroup_limit(void) {
+    if (cg_n < 0) cg_find();
+    size_t lim = SIZE_MAX;
+    for (int i = 0; i < cg_n; i++) {
+        const size_t m = cg_num(cg_dir[i], "memory.max");
+        if (m < lim) lim = m;
+    }
+    return lim;
+}
+
+void gov_apply_cgroup(gov_reading *r) {
+    const size_t room = gov_cgroup_room(); // a limit on the process's cgroup (a systemd scope, a container) is the memory it has, whatever the system has free
+    if (room < r->mem_available) r->mem_available = room;
+}
+
 void gov_read_system(gov_reading *r) {
     if (n_script < 0) load_script();
     if (n_script > 0) {
@@ -142,4 +231,5 @@ void gov_read_system(gov_reading *r) {
         }
         fclose(f);
     }
+    gov_apply_cgroup(r);
 }

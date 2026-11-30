@@ -41,6 +41,16 @@ void gov_init(governor *g, size_t target, size_t min_cache, size_t max_cache);
 // (--idle-floor-mib), whichever is larger, never above max_cache.
 size_t gov_min_cache(size_t model_min, size_t idle_floor, size_t max_cache);
 
+// Starts the governor at `start` (between min_cache and max_cache) instead of at max_cache: it grows from there by its slow steps (GROW_FACTOR every GROW_INTERVAL, after
+// RECOVER_AFTER without pressure) while the system is calm. Used by the default governor of --tui (E5.5), so a burst of 17 GiB at the start does not look like pressure.
+void gov_set_start(governor *g, size_t start, double now); // the wait before the first growth counts from `now`
+
+// Hysteresis for the cache the governor applies (E5.5): the budget jitters by tens of MiB from tick to tick (process memory moves), and every change of the slot limit
+// empties pieces and interrupts the read-ahead. Returns the budget to apply: `applied` (what is in force, 0: none yet) unless the budget is at least GOV_APPLY_STEP away
+// from it or is one of the two limits (min_cache, max_cache).
+#define GOV_APPLY_STEP ((size_t)128 << 20)
+size_t gov_filter(size_t applied, size_t budget, size_t min_cache, size_t max_cache);
+
 // Restarts the no-pressure wait (RECOVER_AFTER) before the next growth; shrinking on pressure is not delayed: after an idle release's regrow, and by gov_update itself after a gap between ticks.
 void gov_restart_wait(governor *g, double now);
 
@@ -51,3 +61,11 @@ size_t gov_update(governor *g, const gov_reading *r);
 // Test hook: SLUICE_TEST_GOV_SCRIPT=FILE (read once, at the first call; no effect when unset) replaces MemAvailable and PSI with scripted values: one line
 // "SECONDS MEM_AVAILABLE_MIB PSI_PERCENT" per change, SECONDS since the first call; the last line not after the call's time applies, before the first line /proc is read.
 void gov_read_system(gov_reading *r);
+
+// The process's cgroup (v2) limits (E5.5 round 2): the memory the process may still take is the smallest of memory.max - memory.current and memory.high - memory.current over its own
+// cgroup and every ancestor (\"max\" or a missing file: no limit). gov_cgroup_room returns it, SIZE_MAX when nothing limits the process; gov_cgroup_limit returns the smallest memory.max
+// of the chain (SIZE_MAX: none), what the default target is capped by. gov_read_system takes the smaller of this and MemAvailable. The files are read at every call (a few small reads).
+// Test hook: SLUICE_TEST_CGROUP_ROOT=DIR and SLUICE_TEST_CGROUP_REL=/a/b (read once) look in DIR/a/b, DIR/a and DIR instead of /sys/fs/cgroup and /proc/self/cgroup.
+size_t gov_cgroup_room(void);
+size_t gov_cgroup_limit(void);
+void gov_apply_cgroup(gov_reading *r); // mem_available = the smaller of it and gov_cgroup_room() (gov_read_system calls it after the /proc readings, not on scripted ones)

@@ -30,6 +30,18 @@ static int g_dones;
 static size_t cap_fn(void *ctx) { (void)ctx; return g_cap_bytes; }
 static void done_fn(void *ctx) { (void)ctx; g_dones++; }
 
+// E5.5: the governor's tick runs between the layers of a forward; a budget it asks for there is applied when the decode is done, not under the read-ahead.
+static model *g_tick_model;
+static size_t g_tick_budget;
+static int g_ticks, g_tick_moved;
+static size_t g_pool_before;
+static void tick_fn(void *ctx) {
+    (void)ctx;
+    g_ticks++;
+    model_set_cache_budget(g_tick_model, g_tick_budget);
+    if (model_expert_stats(g_tick_model).pool_bytes != g_pool_before) g_tick_moved = 1; // the limit moved inside the forward
+}
+
 static int same(const float *a, const float *b, int n) { return !memcmp(a, b, (size_t)n * sizeof(float)); }
 
 int main(int argc, char **argv) {
@@ -148,6 +160,17 @@ int main(int argc, char **argv) {
         assert(model_release_cache(g, 0) != (size_t)-1);
         model_regrow_cache(g);
         assert(g_dones == 3 && model_expert_stats(g).pool_bytes == 7 * slot);
+        // E5.5: a budget asked for from the governor's tick inside a forward waits for the end of the decode
+        model_regrow_cache(g);
+        model_set_cache_budget(g, 20 * sl);
+        g_tick_model = g;
+        g_tick_budget = 9 * sl;
+        g_pool_before = model_expert_stats(g).pool_bytes;
+        model_set_tick(g, tick_fn, NULL);
+        model_decode(g, tok + 6, 4, la);
+        model_set_tick(g, NULL, NULL);
+        assert(g_ticks > 0 && !g_tick_moved && "the limit did not move inside the forward");
+        assert(model_expert_stats(g).pool_bytes == 9 * slot && "the budget asked for in the forward is applied when the decode is done");
         model_free(g);
         model_free(b);
     }

@@ -551,16 +551,16 @@ int main(int argc, char **argv) {
                 t->vmlck_last = vmlck_mib();
                 const expert_pieces q = model_cache_pieces(t->m);
                 t->ticks_after++;
-                if (q.pending == 0 || q.freed != t->freed_at_shrink) t->bad_ticks++;
+                if (q.pending != 0 || q.freed != t->freed_at_shrink) t->bad_ticks++; // E5.5: nothing is emptied or freed inside the forward
             };
             model_set_tick(m, tick, &tc);
             model_decode_rows(m, toks, 16, 1, 0);
             const expert_pieces p1 = model_cache_pieces(m);
             printf("M2 shrink inside the decode: %d pending (freed %llu); %d later ticks, %d with pieces freed or none pending; after the decode: %d live, %d pending, freed %llu\n",
                    tc.pending_at_shrink, (unsigned long long)tc.freed_at_shrink, tc.ticks_after, tc.bad_ticks, p1.live, p1.pending, (unsigned long long)p1.freed);
-            expect(tc.shrunk && tc.pending_at_shrink > 0, "the shrink inside the decode emptied no piece");
-            expect(tc.ticks_after > 10 && tc.bad_ticks == 0, "a piece was freed (or none pending) during the decode");
-            expect(p1.pending == 0 && p1.freed == tc.freed_at_shrink + (uint64_t)tc.pending_at_shrink, "the decode did not free the pending pieces when it returned");
+            expect(tc.shrunk && tc.pending_at_shrink == 0, "the shrink asked for inside the decode emptied a piece (it must wait for the end of the decode)");
+            expect(tc.ticks_after > 10 && tc.bad_ticks == 0, "a piece was emptied or freed during the decode");
+            expect(p1.pending == 0 && p1.freed > tc.freed_at_shrink, "the decode did not apply the deferred shrink and free the emptied pieces when it returned");
             size_t live1 = 0;
             uint64_t freed1 = 0;
             model_cache_piece_bytes(m, &live1, &freed1);

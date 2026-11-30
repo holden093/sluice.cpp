@@ -157,6 +157,8 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
     m->visit_local = xcalloc((size_t)m->n_sched, sizeof(int));
     m->layer_visit0 = xcalloc((size_t)m->n_layer, sizeof(int));
     m->cache_share = xcalloc((size_t)m->n_layer, sizeof(double));
+    m->cache_boost = xcalloc((size_t)m->n_layer, sizeof(size_t));
+    m->cache_rest = xcalloc((size_t)m->n_layer, sizeof(double));
     uint64_t *group_bytes = xcalloc((size_t)m->n_layer, sizeof(uint64_t));
     uint64_t *group_key = xcalloc((size_t)m->n_layer, sizeof(uint64_t));
     uint64_t total = 0;
@@ -216,6 +218,7 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
             share = (size_t)((double)budget * ((double)group_bytes[g] / (double)total));
             if (inc_total) share -= (size_t)((double)inc_total * ((double)group_bytes[g] / (double)rest_bytes));
         }
+        if (boosted[g]) { m->cache_boost[g] = want[g]; m->boost_total += want[g]; } else m->cache_rest[g] = (double)group_bytes[g] / (double)rest_bytes;
         m->cache_share[g] = boosted[g] || inc_total ? (double)share / (double)(budget ? budget : 1) : (double)group_bytes[g] / (double)total;
         const size_t one_layer = (size_t)(group_key[g] + 3 * 8192) * (size_t)m->n_expert;
         if (share < one_layer) share = one_layer;
@@ -241,6 +244,16 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
     free(boosted);
     free(group_bytes);
     free(group_key);
+}
+
+// The slot limit of pool i for a total of `bytes` of expert cache. A pool that holds all its layers' experts (the Y5c boost, 1/8 of the budget at most) keeps that
+// size while the budget is at least twice what the boosted pools take; below that they shrink with it. The other pools share the rest by their bytes.
+// (Scaling every pool by its share at creation, as before, took the boost away from the odd-sized layers the moment the governor lowered the budget: E5.5.)
+static int pool_slots(const model *m, int i, size_t bytes, size_t slot_bytes) {
+    double b;
+    if (m->cache_boost[i]) b = bytes >= 2 * m->boost_total ? (double)m->cache_boost[i] : (double)m->cache_boost[i] * (double)bytes / (2.0 * (double)m->boost_total);
+    else b = (double)(bytes > m->boost_total ? bytes - m->boost_total : 0) * m->cache_rest[i];
+    return (int)(b / (double)slot_bytes);
 }
 
 static void ensure_snapshots(model *m, int n_keep);
@@ -451,7 +464,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (p->start_cache_bytes && sy_available()) {
         for (int i = 0; i < m->n_caches; i++) {
             const expert_stats s = ec_stats(m->caches[i]);
-            m->released |= ec_start_small(m->caches[i], (int)((double)p->start_cache_bytes * m->cache_share[i] / (double)s.slot_bytes));
+            m->released |= ec_start_small(m->caches[i], pool_slots(m, i, p->start_cache_bytes, s.slot_bytes));
         }
         m->starting = m->released;
     }
@@ -494,6 +507,8 @@ void model_free(model *m) {
     free(m->visit_local);
     free(m->layer_visit0);
     free(m->cache_share);
+    free(m->cache_boost);
+    free(m->cache_rest);
     free(m->expert_counts);
     close(m->embd_fd);
     munmap(m->arena, m->arena_cap);
@@ -666,11 +681,19 @@ static int piece_log(void) {
 static long n_decodes; // model_decode_rows calls so far, for the piece log
 
 void model_set_cache_budget(model *m, size_t bytes) {
+    if (m->decoding) { // the governor's tick runs between the layers of a forward: the cache is resized at the end of the decode, not under the read-ahead
+        m->deferred_budget = bytes;
+        m->has_deferred = 1;
+        return;
+    }
     if (m->released) return; // given back while idle or being regrown (or the cache is starting small): the governor (this is its only door) changes nothing; the regrow takes its budget (regrow_cap)
+    int changed = 0;
     for (int i = 0; i < m->n_caches; i++) {
         const expert_stats s = ec_stats(m->caches[i]);
-        ec_set_slots(m->caches[i], (int)((double)bytes * m->cache_share[i] / (double)s.slot_bytes));
+        ec_set_slots(m->caches[i], pool_slots(m, i, bytes, s.slot_bytes));
+        if (ec_stats(m->caches[i]).slots != s.slots) changed = 1; // the limit after the clamps of ec_set_slots
     }
+    m->resizes += changed;
     if (piece_log()) {
         const expert_pieces p = model_cache_pieces(m);
         if (p.pending) fprintf(stderr, "pieces: decode %ld: shrink to %zu MiB, %d pending, %d live, none freed here\n", n_decodes, bytes >> 20, p.pending, p.live);
@@ -708,7 +731,7 @@ size_t model_release_cache(model *m, size_t floor_bytes) {
     const size_t before = cache_resident(m);
     for (int i = 0; i < m->n_caches; i++) {
         const expert_stats s = ec_stats(m->caches[i]);
-        ec_idle_release(m->caches[i], (int)((double)floor_bytes * m->cache_share[i] / (double)s.slot_bytes));
+        ec_idle_release(m->caches[i], pool_slots(m, i, floor_bytes, s.slot_bytes));
     }
     m->released = 1;
     model_trim_scratch(m);
@@ -733,7 +756,7 @@ void model_regrow_start_to(model *m, size_t max_bytes) {
         int cap = 0;
         if (max_bytes) {
             const expert_stats s = ec_stats(m->caches[i]);
-            cap = (int)((double)max_bytes * m->cache_share[i] / (double)s.slot_bytes);
+            cap = pool_slots(m, i, max_bytes, s.slot_bytes);
             if (cap < 1) cap = 1;
         }
         ec_regrow_begin(m->caches[i], cap);
@@ -820,11 +843,23 @@ void model_cache_limits(const model *m, size_t *min_bytes, size_t *max_bytes) {
     }
 }
 
+int model_cache_resizes(const model *m) { return m->resizes; }
+int model_n_pools(const model *m) { return m->n_caches; }
+uint64_t model_pool_quota_batches(const model *m, int i) { return ec_stats(m->caches[i]).quota_batches; }
+void model_pool_slots(const model *m, int i, int *slots, int *max_slots) {
+    const expert_stats s = ec_stats(m->caches[i]);
+    *slots = s.slots;
+    *max_slots = s.max_slots;
+}
+
 size_t model_cache_resident(const model *m) {
     size_t total = 0;
     for (int i = 0; i < m->n_caches; i++) {
         const expert_stats s = ec_stats(m->caches[i]);
-        total += (size_t)s.slots_used * s.slot_bytes;
+        const expert_pieces p = ec_pieces(m->caches[i]);
+        // Shared pieces are resident whole once imported (the import zero-fills them), whatever their slots hold: the cache's part of the process is the pieces made, not the slots in
+        // use (a regrow or a preallocation makes pieces ahead of use, and counting slots made the rest of the process look 13 GiB large: E5.5).
+        total += p.shared ? (size_t)p.live * p.piece_bytes : (size_t)s.slots_used * s.slot_bytes;
     }
     return total;
 }
@@ -1952,6 +1987,10 @@ void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_k
     m->decoding = 1;
     decode_rows(m, tokens, n, n_output, n_keep);
     m->decoding = 0;
+    if (m->has_deferred) { // the last budget the governor asked for during the forward
+        m->has_deferred = 0;
+        model_set_cache_budget(m, m->deferred_budget);
+    }
     if (assert_no_import()) {
         gpu_import_counts(&imp1, &live);
         if (imp1 != imp0) die("%zu regions were imported inside a forward (the cache is regrown before the prompt)", imp1 - imp0);

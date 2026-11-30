@@ -196,7 +196,7 @@ static int piece_huge(void) {
     return on;
 }
 
-// Test switch: SLUICE_TEST_PIECE_DELAY_MS=N (read once) makes every piece take N ms longer, so a growth in the background is still in flight when a message arrives.
+// Test switch: SLUICE_TEST_PIECE_DELAY_MS=N (read once) makes every piece take N ms longer (after its import), so a growth in the background is still in flight when a message or an exit arrives.
 static int piece_delay_ms(void) {
     static int ms = -1;
     if (ms < 0) ms = getenv("SLUICE_TEST_PIECE_DELAY_MS") ? atoi(getenv("SLUICE_TEST_PIECE_DELAY_MS")) : 0;
@@ -206,7 +206,6 @@ static int piece_delay_ms(void) {
 static uint8_t *piece_alloc(size_t bytes) {
 #ifdef SLUICE_SYCL
     uint8_t *p;
-    if (piece_delay_ms() > 0) usleep((useconds_t)piece_delay_ms() * 1000);
     if (piece_timing()) {
         const unsigned long long t0 = mono_ns();
         p = map_locked_opt(bytes, piece_huge());
@@ -221,6 +220,12 @@ static uint8_t *piece_alloc(size_t bytes) {
     } else {
         p = map_locked_opt(bytes, piece_huge()); // map_shared's two steps
         if (sy_available() && !sy_import_region(p, bytes)) die("SYCL import of %zu bytes failed: %s", bytes, sy_error());
+    }
+    if (piece_delay_ms() > 0) { // after the import: an exit now tears the runtime down under this thread, which then imports once more, as the next piece would
+        usleep((useconds_t)piece_delay_ms() * 1000);
+        void *probe = map_shared((size_t)1 << 20); // dies ("SYCL import ... failed") when the runtime is gone
+        unmap_shared(probe, (size_t)1 << 20);
+        if (piece_timing()) fprintf(stderr, "piece: finished its import after the delay\n"); // seen only when the exit waited for the piece in flight
     }
     if (((uintptr_t)p & (SECTOR - 1)) || sy_usable_bytes(p) < bytes) die("expert cache piece is misaligned or not imported at its full size");
     return p;
@@ -420,6 +425,13 @@ static int alloc_wanted_locked(expert_cache *c, int helper) {
     pthread_mutex_unlock(&c->pmu);
     uint8_t *p = piece_alloc(c->piece_bytes);
     pthread_mutex_lock(&c->pmu);
+    // test hook SLUICE_TEST_HOLD_PMU_MS=N and SLUICE_TEST_HOLD_PMU_AFTER=K (read once): the allocator that finishes the K-th piece holds the cache lock for N ms (an exit meanwhile must not hang)
+    static int hold_ms = -1, hold_after;
+    if (hold_ms < 0) {
+        hold_ms = getenv("SLUICE_TEST_HOLD_PMU_MS") ? atoi(getenv("SLUICE_TEST_HOLD_PMU_MS")) : 0;
+        hold_after = getenv("SLUICE_TEST_HOLD_PMU_AFTER") ? atoi(getenv("SLUICE_TEST_HOLD_PMU_AFTER")) : 1;
+    }
+    if (hold_ms > 0 && c->pieces_allocated + 1 == (unsigned long long)hold_after) { const int ms = hold_ms; hold_ms = 0; usleep((useconds_t)ms * 1000); }
     c->piece[i] = p;
     c->pstate[i] = PC_LIVE;
     c->n_live++;
@@ -443,10 +455,20 @@ static void quiesce_at_exit(void) {
     struct timespec dl;
     clock_gettime(CLOCK_REALTIME, &dl);
     dl.tv_sec += 3;
-    pthread_mutex_lock(&g_live_mu);
+    if (pthread_mutex_trylock(&g_live_mu)) return; // a thread is adding or removing a cache: not worth a hang at exit
     for (int i = 0; i < g_n_live_caches; i++) {
         expert_cache *c = g_live[i];
-        pthread_mutex_lock(&c->pmu);
+        // pmu with the same 3 s limit: a thread that holds it for good (a die() inside an allocator, a test hook) must not hang the exit
+        while (pthread_mutex_trylock(&c->pmu)) {
+            struct timespec now;
+            clock_gettime(CLOCK_REALTIME, &now);
+            if (now.tv_sec > dl.tv_sec || (now.tv_sec == dl.tv_sec && now.tv_nsec >= dl.tv_nsec)) {
+                if (piece_timing()) fprintf(stderr, "exit: gave up waiting for the expert cache lock after 3 s\n");
+                pthread_mutex_unlock(&g_live_mu);
+                return;
+            }
+            usleep(1000);
+        }
         c->want_lo = c->want_hi = 0;
         pthread_cond_broadcast(&c->pcv);
         if (piece_timing()) { // test log (SLUICE_TEST_IDLE_LOG): how many pieces are in flight
@@ -639,7 +661,15 @@ struct load_ctx {
 };
 
 // Reads part (0 gate, 1 up, 2 down) of one expert into its slot. Thread-safe: each part has one writer.
+// Test switch: SLUICE_TEST_READ_DELAY_MS=N (read once) makes every expert part read take N ms longer, so a read-ahead is still in flight when a test looks.
+static int read_delay_ms(void) {
+    static int ms = -1;
+    if (ms < 0) ms = getenv("SLUICE_TEST_READ_DELAY_MS") ? atoi(getenv("SLUICE_TEST_READ_DELAY_MS")) : 0;
+    return ms;
+}
+
 static void load_part(expert_cache *c, int layer, int slot_idx, int expert, int part) {
+    if (read_delay_ms() > 0) usleep((useconds_t)read_delay_ms() * 1000);
     const expert_layer_spec *sp = &c->specs[layer];
     uint64_t off;
     uint32_t bytes;
@@ -731,7 +761,10 @@ int ec_n_visits(const expert_cache *c) { return c->n_visits; }
 
 int ec_layer_quota(const expert_cache *c, int layer) { return quota_of(c, layer); }
 
-void ec_set_quota(expert_cache *c, int on) { c->quota_on = on != 0; }
+void ec_set_quota(expert_cache *c, int on) {
+    c->quota_on = on != 0;
+    c->stats.quota_batches += on != 0;
+}
 
 void ec_expect_next(expert_cache *c, int visit) { c->expect = visit; }
 
@@ -1006,10 +1039,12 @@ static void empty_high_pieces(expert_cache *c, int n) {
 }
 
 void ec_set_slots(expert_cache *c, int n) {
-    ec_prefetch_wait(c); // empty_high_pieces and the eviction loop change slots the run may still be filling
-    if (c->n_pinned) die("ec_set_slots with experts pinned");
     if (n < c->n_experts) n = c->n_experts;
     if (n > c->max_slots) n = c->max_slots;
+    // An unchanged limit changes nothing and waits for nothing (E5.5): the governor calls this every tick, and the wait below stalled the read-ahead pipeline each time.
+    if (n == c->n_slots) return;
+    ec_prefetch_wait(c); // empty_high_pieces and the eviction loop change slots the run may still be filling
+    if (c->n_pinned) die("ec_set_slots with experts pinned");
     if (c->shared) {
         if (n >= c->n_slots) { // a larger limit lets the allocators work up to it again
             pthread_mutex_lock(&c->pmu);

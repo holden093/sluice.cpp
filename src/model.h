@@ -114,6 +114,10 @@ model_timers model_get_timers(const model *m);
 // Expert cache budget, split across the pools in proportion to their share of the
 // model. Each pool keeps room for one layer. Resident is what is in use now.
 void model_set_cache_budget(model *m, size_t bytes);
+int model_n_pools(const model *m);
+void model_pool_slots(const model *m, int i, int *slots, int *max_slots);
+uint64_t model_pool_quota_batches(const model *m, int i); // batches that ran with pool i's per-layer quota // pool i's slot limit now and its most (every expert of its layers)
+int model_cache_resizes(const model *m); // how many calls of model_set_cache_budget changed a cache's slot limit
 
 // Idle release of the expert cache (E5.2). With the GPU idle (dies when called inside a decode) model_release_cache shrinks every expert cache to floor_bytes
 // (at least one layer's experts each), frees the emptied pieces now and trims the scratch arena; it returns the resident bytes given back, or (size_t)-1 and

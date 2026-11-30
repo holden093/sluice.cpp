@@ -31,9 +31,10 @@ typedef struct {
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
     int tools_mode, tools_max_calls; const char *tools_root; int interactive, i_given, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
-    double mem_target_gib;
+    double mem_target_gib; // --mem-target-gib: -1 not given (the governor is on by default in --tui and -i: auto_mem_target), 0 off
     double idle_release;  // --idle-release SECONDS: -1 not given (the default: IDLE_RELEASE_DEFAULT_S in --tui and -i, off in a one-shot run), 0 off
     int grow_bg;          // --grow-background on|off: -1 not given (on in --tui and -i), 1 start with a small expert cache and grow it in the background, 0 load it at its full size
+    size_t gov_start_mib; // the default governor starts the cache at this size (the preset's --cache-mib) and grows it; 0: at its most
     size_t idle_floor_mib; // --idle-floor-mib: the cache's size while released (0: the smallest it can be)
     float temp, top_p, min_p, presence, draft_p_min;
     unsigned given; // bit PK_x: the flag was on the command line, so it wins over every profile layer
@@ -78,7 +79,9 @@ static void usage(void) {
         "  --dump-mtp FILE     for each generated token, write 3 draft steps of logits and h (raw F32)\n"
         "  --mem-target-gib F  keep the whole process near this size, shrinking the expert\n"
         "                      cache as context grows or the system runs short of memory.\n"
-        "                      Replaces --cache-mib\n"
+        "                      Replaces --cache-mib. On by default in interactive runs (the\n"
+        "                      GPU, without --cache-mib): up to 24 GiB, 75% of RAM and of the\n"
+        "                      cgroup memory.max at most. 0 = off\n"
         "  --idle-release S    --tui and -i: after S seconds without input and no turn running, give the\n"
         "                      expert cache back (the GPU imports too); it comes back at the next key.\n"
         "                      0 = never (default 300). The first prompt after a release is cold\n"
@@ -108,7 +111,7 @@ static void usage(void) {
 }
 
 static args parse_args(int argc, char **argv) {
-    args a = {.idle_release = -1, .grow_bg = -1, .tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
+    args a = {.idle_release = -1, .grow_bg = -1, .mem_target_gib = -1, .tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
@@ -213,6 +216,29 @@ static args parse_args(int argc, char **argv) {
 }
 
 // The config file's machine keys, for the ones no flag gave. The settings keys (temp ... think) and the preset go through resolve_settings.
+// The governor's target when neither --mem-target-gib nor a cache size was given (E5.5): in --tui and -i on the GPU the cache follows the memory the system has free, up to
+// about 24 GiB for the whole process (75% of RAM on a smaller machine). A --cache-mib on the command line or in the config file (the user chose a size) keeps the fixed cache, and
+// --mem-target-gib 0 turns the governor off.
+static double auto_mem_target(const args *a, const cfgvals *cv) {
+#ifdef SLUICE_SYCL
+    if (!a->interactive || !a->gpu || (a->given & (1u << PK_CACHE_MIB)) || cv->v[PK_CACHE_MIB].set) return 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    unsigned long long kb = 0;
+    char line[256];
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "MemTotal: %llu", &kb) == 1) break;
+    if (f) fclose(f);
+    double total = (double)kb / (1 << 20);
+    const size_t cg = gov_cgroup_limit(); // a memory.max of the process's cgroup (a systemd scope) is the memory it has
+    if (cg != SIZE_MAX && (double)cg / (1 << 30) < total) total = (double)cg / (1 << 30);
+    const double gib = total * 0.75;
+    return kb ? (gib < 24 ? gib : 24) : 0;
+#else
+    (void)a; (void)cv;
+    return 0;
+#endif
+}
+
 static void apply_config(args *a, const cfgvals *cv) {
 #define FREE(k) (cv->v[k].set && !(a->mgiven & (1u << (k))))
     if (FREE(CK_CTX)) a->n_ctx = (int)cv->v[CK_CTX].num;
@@ -309,8 +335,12 @@ typedef struct {
     governor g;
     model *m;
     double last;
+    size_t applied, min_cache, max_cache; // the budget in force (gov_filter), and the limits
     size_t min_budget, max_rss; // max_rss: peak process memory, RSS plus cache pieces
     gov_return ret;
+    unsigned long calls, ticks; // calls of mem_tick_fn, and the ones that read the system (at most every 0.25 s)
+    double tick_s;              // time spent in those
+    double call_s;              // time spent in the calls that returned at once (not 0.25 s since the last reading)
 } mem_tick;
 
 static size_t process_rss(void) {
@@ -331,7 +361,10 @@ static size_t mem_budget_now(mem_tick *t, double now, size_t extra_non_cache, go
     size_t live_bytes;
     uint64_t freed_bytes;
     model_cache_outside_rss(t->m, &live_bytes, &freed_bytes);
-    r.non_cache = gov_non_cache(rss, live_bytes, cache) + extra_non_cache;
+    static int jitter_mib = -1; // test hook SLUICE_TEST_GOV_JITTER_MIB=N (read once): the process memory moves by up to N MiB from reading to reading, as it does with the KV and the activations
+    if (jitter_mib < 0) jitter_mib = getenv("SLUICE_TEST_GOV_JITTER_MIB") ? atoi(getenv("SLUICE_TEST_GOV_JITTER_MIB")) : 0;
+    static unsigned n_read;
+    r.non_cache = gov_non_cache(rss, live_bytes, cache) + extra_non_cache + (jitter_mib ? (size_t)((n_read++ * 37u) % (unsigned)jitter_mib) << 20 : 0);
     r.returning = gov_returning(&t->ret, now, freed_bytes);
     gov_read_system(&r);
     const size_t budget = gov_update(&t->g, &r);
@@ -345,12 +378,18 @@ static void mem_tick_fn(void *arg) {
     mem_tick *t = arg;
     if (model_cache_released(t->m)) return; // idle release: the governor does not grow (or shrink) a cache that is given back
     const double now = now_sec();
-    if (now - t->last < 0.25) return;
+    t->calls++;
+    if (now - t->last < 0.25) {
+        t->call_s += now_sec() - now;
+        return;
+    }
     t->last = now;
+    t->ticks++;
     gov_reading r;
     size_t rss, live_bytes;
     const size_t budget = mem_budget_now(t, now, 0, &r, &rss, &live_bytes);
-    model_set_cache_budget(t->m, budget);
+    t->applied = gov_filter(t->applied, budget, t->min_cache, t->max_cache);
+    model_set_cache_budget(t->m, t->applied);
     static int gov_log = -1;
     if (gov_log < 0) gov_log = getenv("SLUICE_GOV_LOG") != NULL;
     if (gov_log) { // one line per tick (at most every 0.25 s), wall-clock stamped, for pressure runs
@@ -362,6 +401,7 @@ static void mem_tick_fn(void *arg) {
     }
     if (budget < t->min_budget) t->min_budget = budget;
     if (rss + live_bytes > t->max_rss) t->max_rss = rss + live_bytes;
+    t->tick_s += now_sec() - now;
 }
 
 static void print_stage_line(const char *name, double prompt, double gen, double prompt_total, double gen_total, int n_gen) {
@@ -393,6 +433,15 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
             s.io_seconds > 0 ? (double)s.bytes_read / s.io_seconds / 1e9 : 0);
     fprintf(stderr, "prefetch    %llu experts, %.2f GiB, %.2f s, %llu used, %.2f s waited\n", (unsigned long long)s.prefetched,
             (double)s.prefetch_bytes / (1 << 30), s.prefetch_seconds, (unsigned long long)s.prefetch_used, s.prefetch_wait_seconds);
+    {   // the pools of the cache: a pool at its most holds every expert of its layers (the odd-sized layers do, E5.5)
+        fprintf(stderr, "pools      ");
+        for (int i = 0; i < model_n_pools(m); i++) {
+            int sl, mx;
+            model_pool_slots(m, i, &sl, &mx);
+            fprintf(stderr, " %d: %d of %d slots%s, quota in %llu batches;", i, sl, mx, sl >= mx ? " (all)" : "", (unsigned long long)model_pool_quota_batches(m, i));
+        }
+        fputc('\n', stderr);
+    }
     print_phase_io("prompt", &s0->e, &s1->e);
     print_phase_io("generation", &s1->e, &s2->e);
 
@@ -446,7 +495,11 @@ static model *open_model(const args *a, const gguf *g, mem_tick *mt) {
         model_cache_limits(m, &min_cache, &max_cache);
         // never below the idle release's floor (--idle-floor-mib): the cache the user asked to keep is not shrunk by the governor either
         gov_init(&mt->g, (size_t)(a->mem_target_gib * (double)(1 << 30)), gov_min_cache(min_cache, a->idle_floor_mib << 20, max_cache), max_cache);
+        if (getenv("SLUICE_GOV_LOG")) fprintf(stderr, "gov target_mib=%zu min_mib=%zu max_mib=%zu\n", (size_t)(a->mem_target_gib * 1024), mt->g.min_cache >> 20, max_cache >> 20);
+        if (a->gov_start_mib) gov_set_start(&mt->g, a->gov_start_mib << 20, now_sec());
         mt->min_budget = max_cache;
+        mt->min_cache = gov_min_cache(min_cache, a->idle_floor_mib << 20, max_cache);
+        mt->max_cache = max_cache;
         mem_tick_fn(mt);
         model_set_tick(m, mem_tick_fn, mt);
     }
@@ -514,6 +567,13 @@ static void gov_regrow_done(void *arg) {
     if (getenv("SLUICE_TEST_IDLE_LOG")) fprintf(stderr, "idle: the governor's no-pressure wait restarted (last pressure %.0f s ago)\n", now - c->mt->g.last_pressure);
 }
 
+// Test hook SLUICE_TEST_DIE_AFTER_MS=N (read once): a thread calls die() N ms after the model is loaded, wherever the main thread is (the exit with the cache growing).
+static void *die_after_main(void *arg) {
+    usleep((useconds_t)(size_t)arg * 1000);
+    die("test hook SLUICE_TEST_DIE_AFTER_MS");
+    return NULL;
+}
+
 static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) {
     if (a->mem_target_gib > 0) a->cache_mib = (size_t)(a->mem_target_gib * 1024);
     if (!a->n_given) a->n_predict = INT_MAX; // a reply ends at a stop token, Ctrl-C or a full context
@@ -525,6 +585,11 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
     pthread_sigmask(SIG_BLOCK, &sigs, &old_sigs);
     mem_tick mt;
     model *m = open_model(a, g, &mt);
+    if (getenv("SLUICE_TEST_DIE_AFTER_MS")) {
+        pthread_t td;
+        pthread_create(&td, NULL, die_after_main, (void *)(size_t)atoi(getenv("SLUICE_TEST_DIE_AFTER_MS")));
+        pthread_detach(td);
+    }
     pthread_sigmask(SIG_SETMASK, &old_sigs, NULL);
     const int nv = model_n_vocab(m);
     float *logits = xaligned((size_t)nv * 4);
@@ -586,8 +651,11 @@ int main(int argc, char **argv) {
         apply_config(&a, &cv);
         a.cfg = &cv;
     }
+    const int auto_gov = a.mem_target_gib < 0;
+    if (auto_gov) a.mem_target_gib = auto_mem_target(&a, &cv);
     settings st;
     resolve_settings(&a, g, &st);
+    if (auto_gov && a.mem_target_gib > 0) a.gov_start_mib = a.cache_mib; // the preset's size (8192): the default governor starts there and grows with the free memory
     tools_configure(a.tools_mode == 2 ? TOOLS_ASK : a.tools_mode == 3 || (a.tools_mode == 0 && a.tui) ? TOOLS_AUTO : TOOLS_OFF, a.tools_root, a.tools_max_calls);
     tokenizer *tk = tokenizer_create(g);
     if (st.v[PK_STOP_TOKENS].str) {
@@ -865,6 +933,8 @@ int main(int argc, char **argv) {
         if (a.mem_target_gib > 0)
             fprintf(stderr, "governor    target %.1f GiB, cache now %.2f GiB, lowest %.2f GiB, %d shrinks, %d grows, highest process memory seen %.2f GiB\n",
                     a.mem_target_gib, (double)mt.g.budget / (1 << 30), (double)mt.min_budget / (1 << 30), mt.g.shrinks, mt.g.grows, (double)mt.max_rss / (1 << 30));
+        if (a.mem_target_gib > 0)
+            fprintf(stderr, "governor    %lu calls (%.1f ms in all), %lu ticks read the system (%.1f ms in all, %.2f ms each), %d resizes of the cache\n", mt.calls, 1000 * mt.call_s, mt.ticks, 1000 * mt.tick_s, mt.ticks ? 1000 * mt.tick_s / (double)mt.ticks : 0.0, model_cache_resizes(m));
         if (counts_path) fprintf(stderr, "preload     %.2f GiB in %.2f s\n", (double)preloaded / (1 << 30), t_preload);
     }
     if (counts_path) model_counts_save(m, counts_path, identity);

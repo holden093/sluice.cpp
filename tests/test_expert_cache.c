@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* the fail-first log runs this test against sources without ec_set_key: a weak declaration lets it link and fail on the assertion */
@@ -158,6 +160,32 @@ int main(int argc, char **argv) {
     free(data);
 
     pool *p = pool_create(2);
+
+    // T34 (E5.5), in a child with SLUICE_TEST_READ_DELAY_MS (every part read takes 150 ms more, read once at the first read): ec_set_slots with the limit it already has changes
+    // nothing and waits for nothing, so the governor's tick (which calls it every time) does not stall a read-ahead in flight; a different limit waits for the reads.
+    if (argc == 2 && !strcmp(argv[1], "--nowait")) {
+        const size_t sl = 3 * (8192 + 4096);
+        expert_cache *w = ec_create(p, path, sl * N_LAYERS * N_EXPERTS, N_LAYERS, N_EXPERTS, specs);
+        int all4[N_EXPERTS] = {0, 1, 2, 3};
+        struct timespec t0, t1;
+        ec_prefetch(w, 1, all4, N_EXPERTS); // reads in flight (about 150 ms)
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 200; i++) ec_set_slots(w, N_LAYERS * N_EXPERTS);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const double same_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        assert(same_ms < 60 && "an unchanged limit waits for nothing");
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        ec_set_slots(w, N_LAYERS * N_EXPERTS - 1); // another limit waits for the reads in flight
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const double diff_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        assert(diff_ms > 60 && "a changed limit waits for the reads in flight");
+        assert(ec_stats(w).slots == N_LAYERS * N_EXPERTS - 1);
+        ec_destroy(w);
+        pool_destroy(p);
+        unlink(path);
+        printf("T34 ec_set_slots: 200 calls with the same limit took %.1f ms, the call that changed it %.0f ms (reads in flight)\n", same_ms, diff_ms);
+        return 0;
+    }
 
     // Room for one layer plus one expert: the smallest size that can evict.
     size_t slot = 3 * (8192 + 4096); // each slice rounds up to 8192, plus one alignment page
@@ -1348,6 +1376,17 @@ int main(int argc, char **argv) {
 
     pool_destroy(p);
     unlink(path);
+    {   // T34: a child process with the read delay (the setting is read once, at the first read)
+        fflush(stdout);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            setenv("SLUICE_TEST_READ_DELAY_MS", "150", 1);
+            execl(argv[0], argv[0], "--nowait", (char *)NULL);
+            _exit(127);
+        }
+        int st = 0;
+        assert(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && "T34 child");
+    }
     puts("PASS");
     return 0;
 }

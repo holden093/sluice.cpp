@@ -417,7 +417,6 @@ void gpu_prefetch_layer(model *m, int sj, int tokens);
 // previous run's unused slots dropped), the others ec_prefetch_ahead.
 void gpu_prefetch_layer(model *m, int sj, int tokens) { // sj: a position of the schedule; the keys are those of its physical layer
     const int j = m->sched[sj].physical;
-    if (m->tick) return; // the governor is on: prefetch raises PSI full stall time and the governor shrinks on PSI
     if (m->gpu->no_prefetch) return; // SLUICE_SYCL_NO_PREFETCH=1
     if (tokens < PREFETCH_MIN_TOKENS) return;
     const int E = m->n_expert;
@@ -716,8 +715,8 @@ static void decode_rows_impl(model *m, const int *tokens, int n, int n_output) {
     gpu_kinds[m->sched[0].kind].record_a(g, m->sched[0].physical, m->sched[0].slot, n, pos0);
     t_enq += now_sec() - tc;
     tc = now_sec();
-    // The per-layer quota is for batches that read ahead (no governor, prefetch on); any other decode keeps the plain rules.
-    const int reads_ahead = !m->tick && !g->no_prefetch && n >= PREFETCH_MIN_TOKENS;
+    // The per-layer quota is for batches that read ahead (prefetch on, with the governor or without: the governor's cache is as fast as a fixed one since E5.5); any other decode keeps the plain rules.
+    const int reads_ahead = !g->no_prefetch && n >= PREFETCH_MIN_TOKENS;
     cache_policy(m);
     for (int ic = 0; ic < m->n_caches; ic++) ec_set_quota(m->caches[ic], reads_ahead && g->cache_quota[ic]);
     // The persistent counts may have been loaded (--expert-counts, --prompt-cache) or changed by the CPU path since the last batch: rebuild the key.

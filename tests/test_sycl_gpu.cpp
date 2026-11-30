@@ -27,7 +27,7 @@
 //     state, the KV cells and the position equal those of the same tokens decoded one at a time, in every bit.
 //  T15 (Y5e round 2) no import during generation: a model loaded for drafting (draft_max 3, fixed cache) holds its rollback snapshots from load (snap_cap 3), and
 //     neither the number of live imported regions nor the cumulative number of imports (a free and re-import) changes while generating 48 tokens at depth 1, 2 and 3 (round 1 imported 60 regions on the first verify).
-//  T6 prefetch: a decode of 1,100 tokens prefetches with no tick installed and not at all with a tick (the governor on).
+//  T6 prefetch: a decode of 1,100 tokens prefetches with no tick installed and with one (the governor on: since E5.5 it no longer turns the read-ahead off); the rows are the same.
 #define _GNU_SOURCE
 #include <cmath>
 #include <cstdio>
@@ -637,7 +637,7 @@ int main(int argc, char **argv) {
         }
         // T13 (Y5d): the few-member expert kernel against the joint_matrix kernels (before T3, whose tick context is a dead stack frame afterwards)
         t13_few_member_experts(m, nv);
-        // T3: a shrink inside a GPU decode frees nothing until the decode returns
+        // T3: a shrink asked for inside a GPU decode (the governor's tick) is applied, and its pieces freed, when the decode returns (E5.5)
         {
             struct Tick { model *m; size_t budget; int shrunk, ticks_after, bad_ticks, pending_at_shrink; uint64_t freed_at_shrink; } tc = {};
             tc.m = m;
@@ -661,16 +661,16 @@ int main(int argc, char **argv) {
                 }
                 const expert_pieces q = model_cache_pieces(t->m);
                 t->ticks_after++;
-                if (q.pending == 0 || q.freed != t->freed_at_shrink) t->bad_ticks++;
+                if (q.pending != 0 || q.freed != t->freed_at_shrink) t->bad_ticks++; // E5.5: nothing is emptied or freed inside the forward
             };
             model_set_tick(m, tick, &tc);
             model_decode_rows(m, toks, 32, 1, 0);
             const expert_pieces p1 = model_cache_pieces(m);
             printf("T3 shrink inside the GPU decode: %d pending at the shrink, %d later ticks (%d with a free or nothing pending); after: %d live, %d pending, freed %llu -> %llu\n",
                    tc.pending_at_shrink, tc.ticks_after, tc.bad_ticks, p1.live, p1.pending, (unsigned long long)tc.freed_at_shrink, (unsigned long long)p1.freed);
-            EXPECT(tc.shrunk && tc.pending_at_shrink > 0, "the shrink inside the decode emptied no piece");
-            EXPECT(tc.ticks_after > 10 && tc.bad_ticks == 0, "a piece was freed (or none pending) during the GPU decode");
-            EXPECT(p1.pending == 0 && p1.freed == tc.freed_at_shrink + (uint64_t)tc.pending_at_shrink, "the decode did not free the pending pieces when it returned");
+            EXPECT(tc.shrunk && tc.pending_at_shrink == 0, "the shrink asked for inside the decode emptied a piece (it must wait for the end of the decode)");
+            EXPECT(tc.ticks_after > 10 && tc.bad_ticks == 0, "a piece was emptied or freed during the GPU decode");
+            EXPECT(p1.pending == 0 && p1.freed > tc.freed_at_shrink, "the decode did not apply the deferred shrink and free the emptied pieces when it returned");
         }
         // T4: invariance below 64 rows
         t4_invariance(m, "short context", 5);
@@ -692,7 +692,7 @@ int main(int argc, char **argv) {
         EXPECT(eq_ad, "T5: the routing-only wait and the full drain give different rows");
         printf("T6 prefetched experts: no tick %llu, with a tick %llu; rows with the tick equal %d\n", (unsigned long long)a.prefetched, (unsigned long long)t.prefetched, (int)eq_at);
         EXPECT(a.prefetched > 0, "T6: a 1,100-token GPU decode without a tick prefetched nothing (the check would be vacuous)");
-        EXPECT(t.prefetched == 0, "T6: a GPU decode with a tick installed prefetched %llu experts", (unsigned long long)t.prefetched);
+        EXPECT(t.prefetched > 0, "T6: a GPU decode with a tick installed prefetched %llu experts (the governor must not turn the read-ahead off)", (unsigned long long)t.prefetched);
         EXPECT(eq_at, "T6: prefetch changed the rows");
     }
     // T8: non-blocking prefetch against the old blocking behaviour

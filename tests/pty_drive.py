@@ -1989,27 +1989,85 @@ elif scenario in ("tui_grow", "repl_grow_gov"):
 
 # E5.4: a die() (here the history file cannot be written) right after the ready line, while the background growth is still in flight (every piece takes 150 ms more): the process
 # must end with the message and exit 1, not crash (the exit handlers once tore the SYCL runtime down under the allocator threads: exit 139 or "free(): corrupted").
-elif scenario == "grow_die":
-    env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_TEST_IDLE_LOG="1", SLUICE_TEST_PIECE_DELAY_MS="150", SLUICE_TEST_DUMP_HISTORY="/nonexistent-dir-for-the-test/h.ids")
+elif scenario in ("grow_die", "grow_die_lock"):
+    # A die() (a test thread, SLUICE_TEST_DIE_AFTER_MS) with the background growth in flight: every piece takes 1200 ms more after its import (150 in the lock case), so the allocator threads are inside the
+    # runtime's reach when exit() tears it down (exit 139 or "free(): corrupted" before the exit handler of expert_cache.c); the process must end with the message and exit 1.
+    # grow_die_lock: an allocator thread holds the cache lock for 20 s from the 30th piece on (SLUICE_TEST_HOLD_PMU_MS): the exit handler gives up on it after 3 s and the process still ends.
+    env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_TEST_IDLE_LOG="1", SLUICE_TEST_PIECE_DELAY_MS="150" if scenario == "grow_die_lock" else "1200", SLUICE_TEST_DIE_AFTER_MS="1500" if scenario == "grow_die_lock" else "400")
+    if scenario == "grow_die_lock": env.update(SLUICE_TEST_HOLD_PMU_MS="20000", SLUICE_TEST_HOLD_PMU_AFTER="30")  # the growth is under way (the 4096 MiB cache starts with about 16 pieces)
     p = subprocess.Popen([sluice, "-m", model, "-i", "-P", "chat", "--temp", "0", "-c", "4096", "--cache-mib", "4096", "--tools", "off"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     os.set_blocking(p.stderr.fileno(), False)
-    err = b""
-    end = time.time() + 240
-    while b"/help lists the commands" not in err and time.time() < end:
-        select.select([p.stderr], [], [], 0.2)
-        try: err += os.read(p.stderr.fileno(), 65536) or b""
-        except BlockingIOError: pass
-    if b"/help lists the commands" not in err: p.kill(); result(False, "no ready line")
-    p.stdin.write(b"/quit\n"); p.stdin.flush()
-    p.stdin.close()
+    t0 = time.time()
     try: rc = p.wait(timeout=60)
     except subprocess.TimeoutExpired: p.kill(); result(False, "the process did not end (a hang at exit)")
+    dt = time.time() - t0
+    err = b""
     try: err += os.read(p.stderr.fileno(), 65536) or b""
     except BlockingIOError: pass
     bad = []
-    if rc != 1: bad.append("exit %d, wanted 1 (the history file cannot be written)" % rc)
-    if b"error: open" not in err: bad.append("no die() message: %r" % err[-200:])
-    if b"exit: waiting for" not in err: bad.append("the exit did not wait for the pieces in flight (no 'exit: waiting for' line): %r" % err[-300:])
+    if rc != 1: bad.append("exit %d, wanted 1 (die)" % rc)
+    if b"error: test hook SLUICE_TEST_DIE_AFTER_MS" not in err: bad.append("no die() message: %r" % err[-200:])
+    k = err.find(b"error: test hook SLUICE_TEST_DIE_AFTER_MS")
+    if scenario == "grow_die" and (k < 0 or b"piece: finished its import after the delay" not in err[k:]): bad.append("the exit did not wait for the pieces in flight: none finished after the die() message")
+    if scenario == "grow_die_lock":
+        if b"gave up waiting" not in err: bad.append("no 'gave up waiting' line: %r" % err[-300:])
+        if dt > 18: bad.append("the exit took %.1f s: it waited for the lock held for 20 s" % dt)
+    if b"orrupt" in err or b"Segmentation" in err or b"SYCL import" in err: bad.append("the process crashed or an import failed at exit: %r" % err[-300:])
+    result(not bad, "; ".join(bad))
+
+# E5.5: the memory governor is on by default in -i and --tui on the GPU: no flags give its target of 24 GiB (75% of RAM at most), a cache starting at the preset's 8192 MiB (the first
+# governor line of SLUICE_GOV_LOG); --mem-target-gib 0 and --cache-mib turn it off; a one-shot run (-p) does not have it.
+elif scenario == "default_gov":
+    import re
+    def run(extra, one_shot=False):
+        env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_GOV_LOG="1")
+        argv = [sluice, "-m", model, "-P", "chat", "--temp", "0", "-c", "4096", "--think", "off"] + (["-p", "List the numbers from one to three."] if one_shot else ["--tools", "off", "-i"]) + extra
+        r = subprocess.run(argv, input=b"List the numbers from one to three.\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=600)
+        return r.returncode, r.stderr.decode(errors="replace")
+    bad = []
+    rc, e = run(["-n", "12"])
+    m = re.search(r"gov t=\S+ process_mib=\d+ budget_mib=(\d+)", e)
+    if rc != 0 or not m: bad.append("default -i: no governor line (exit %d)" % rc)
+    elif int(m.group(1)) != 8192: bad.append("default -i: the governor starts at %s MiB, not the preset's 8192" % m.group(1))
+    rc, e = run(["-n", "12", "--mem-target-gib", "0"])
+    if rc != 0 or "gov t=" in e: bad.append("--mem-target-gib 0 did not turn the governor off")
+    rc, e = run(["-n", "12", "--cache-mib", "4096"])
+    if rc != 0 or "gov t=" in e: bad.append("--cache-mib did not keep the fixed cache")
+    rc, e = run(["-n", "12", "--mem-target-gib", "14"])
+    m = re.search(r"gov t=\S+ process_mib=\d+ budget_mib=(\d+)", e)
+    if rc != 0 or not m or int(m.group(1)) <= 8192: bad.append("an explicit --mem-target-gib 14 starts at its most, not at 8192: %r" % (m.group(1) if m else None))
+    rc, e = run(["-n", "12"], one_shot=True) # a one-shot run (-p) keeps the fixed cache: no governor
+    if rc != 0 or "gov t=" in e: bad.append("a one-shot run has the governor (exit %d)" % rc)
+    result(not bad, "; ".join(bad))
+
+# E5.5 round 2: the governor honours the cgroup limit. This scenario runs inside a systemd scope with MemoryMax=12G (tests/test_governor_cgroup.sh starts it so): the default governor (no
+# flags) takes its target from memory.max (75% of 12 GiB), five turns of about 1,300 tokens run in it, it is not OOM-killed, the process memory it logs stays under the limit, the
+# scope's memory.peak is below memory.max, and the first budgets are below what a 24 GiB target would give.
+elif scenario == "cgroup_gov":
+    import re
+    rel = [l.strip()[3:] for l in open("/proc/self/cgroup") if l.startswith("0::")][0]
+    cg = "/sys/fs/cgroup" + rel
+    mx = open(cg + "/memory.max").read().strip()
+    if mx == "max": result(False, "not in a capped scope (memory.max is max): run tests/test_governor_cgroup.sh")
+    limit_mib = int(mx) >> 20
+    txt = " ".join(open("src/model.c", errors="replace").read().split())
+    msgs = [txt[2000 + 11000 * i:2000 + 11000 * i + 5200] for i in range(5)]
+    env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_GOV_LOG="1")
+    argv = [sluice, "-m", model, "-P", "chat", "--temp", "0", "-c", "8192", "--think", "off", "--tools", "off", "-i", "-n", "8", "--stats"]
+    r = subprocess.run(argv, input=("\n".join(msgs) + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=900)
+    err = r.stderr.decode(errors="replace")
+    peak = int(open(cg + "/memory.peak").read()) >> 20
+    procs = [int(x) for x in re.findall(r"process_mib=(\d+)", err)]
+    bad = []
+    mt = re.search(r"gov target_mib=(\d+)", err)
+    if not mt: bad.append("no governor target line")
+    elif int(mt.group(1)) > 0.76 * limit_mib: bad.append("the default target %s MiB is above 75%% of the cgroup limit of %d MiB" % (mt.group(1), limit_mib))
+    if r.returncode != 0: bad.append("exit %d (killed by the OOM killer: %s)" % (r.returncode, "yes" if r.returncode in (-9, 137) else "no"))
+    if err.count("turn ") < 5: bad.append("only %d of 5 turns completed" % err.count("turn "))
+    if not procs: bad.append("no governor log line")
+    elif max(procs) > 0.92 * limit_mib: bad.append("the process reached %d MiB of the %d MiB limit" % (max(procs), limit_mib))
+    if peak > 0.97 * limit_mib: bad.append("memory.peak %d MiB is at the limit of %d MiB" % (peak, limit_mib))
+    print("cgroup limit %d MiB, memory.peak %d MiB, highest process memory logged %s MiB, %d governor lines, %d turns" % (limit_mib, peak, max(procs) if procs else None, len(procs), err.count("turn ")))
     result(not bad, "; ".join(bad))
 
 elif scenario in ("tui_equal", "tui_equal:think"):

@@ -141,12 +141,18 @@ struct model {
     int *visit_cache, *visit_local; // per schedule position: its pool and its index among that pool's visits (what the cache is asked for: ec_acquire's visit)
     int *layer_visit0;              // per layer: the visit index (within its pool) of its first visit
     double *cache_share;            // per pool, share of the model
+    size_t *cache_boost;            // per pool: bytes of a pool that holds all its layers' experts (the Y5c rule, create_caches), else 0: it keeps that size when the budget changes
+    double *cache_rest;             // per pool: its share of what the budget has left after the boosted pools
+    size_t boost_total;
     void (*tick)(void *);
     void *tick_ctx;
     uint32_t *expert_counts;        // [n_layer][n_expert]
     size_t resident;
 
     // MTP head. It is layers[n_layer], with its own KV. mtp_past is its next position.
+    size_t deferred_budget;           // a budget the governor asked for inside a decode: applied when the decode is done (E5.5)
+    int has_deferred;
+    int resizes;                      // model_set_cache_budget calls that changed a cache's slot limit (the governor's resizes, reported with --stats)
     int starting;                     // the released state is the start small of model_params.start_cache_bytes (its regrow has not completed yet)
     int decoding, released, regrowing; // a model_decode_rows is running (the cache cannot be released then); the expert cache is released (idle) and not regrown yet; its regrow has begun
     size_t released_bytes;            // what the release gave back (resident bytes), for the status bar and /stats

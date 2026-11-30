@@ -125,6 +125,84 @@ int main(int argc, char **argv) {
         assert(tick(&w, T0, 112, 2 * GIB) < 14 * GIB && w.shrinks == 1 && "pressure right after a regrow");
     }
     puts("governor script: pressure at the first tick after a pause or right after a regrow shrinks at once");
+    // (E5.5 round 2) the cgroup limits: the room is the smallest of memory.max - memory.current and memory.high - memory.current over the cgroup and its ancestors; "max" and
+    // missing files mean no limit; the fake tree is read through the test hook, MemAvailable is bounded by it
+    {
+        char root[600], d1[700], d2[800];
+        snprintf(root, sizeof root, "%s/cg", argv[1]);
+        snprintf(d1, sizeof d1, "%s/a", root);
+        snprintf(d2, sizeof d2, "%s/a/b", root);
+        mkdir(root, 0777); mkdir(d1, 0777); mkdir(d2, 0777);
+        #define WR(dir, name, text) do { char pth[900]; snprintf(pth, sizeof pth, "%s/%s", dir, name); FILE *ff = fopen(pth, "w"); assert(ff); fputs(text "\n", ff); fclose(ff); } while (0)
+        WR(d2, "memory.current", "4294967296");   // 4 GiB used by the process's cgroup
+        WR(d2, "memory.max", "max");              // no limit of its own
+        WR(d1, "memory.current", "6442450944");   // 6 GiB in the parent
+        WR(d1, "memory.max", "17179869184");      // 16 GiB: room 10 GiB
+        WR(d1, "memory.high", "8589934592");      // 8 GiB high: room 2 GiB
+        WR(root, "memory.current", "1073741824"); // the top has no limit file: skipped
+        setenv("SLUICE_TEST_CGROUP_ROOT", root, 1);
+        setenv("SLUICE_TEST_CGROUP_REL", "/a/b", 1);
+        assert(gov_cgroup_room() == 2 * GIB && "the smallest room over the chain is the parent's memory.high");
+        assert(gov_cgroup_limit() == 16 * GIB && "the smallest memory.max of the chain");
+        WR(d1, "memory.high", "max");
+        assert(gov_cgroup_room() == 10 * GIB && "without memory.high the parent's memory.max applies");
+        WR(d1, "memory.current", "17179869184"); // the parent is at its limit
+        assert(gov_cgroup_room() == 0);
+        WR(d1, "memory.current", "6442450944");
+        WR(d1, "memory.max", "max");
+        assert(gov_cgroup_room() == SIZE_MAX && gov_cgroup_limit() == SIZE_MAX && "no memory.max or memory.high anywhere: no limit");
+        WR(d1, "memory.max", "17179869184");
+        // gov_read_system with MemAvailable above the room reads the room (the scripted hook is lifted for this reading)
+        gov_reading rc = {.now = 1, .mem_available = 20 * GIB};
+        gov_apply_cgroup(&rc);
+        assert(rc.mem_available == 10 * GIB && "MemAvailable is bounded by the cgroup's room");
+        rc.mem_available = 3 * GIB;
+        gov_apply_cgroup(&rc);
+        assert(rc.mem_available == 3 * GIB && "a smaller MemAvailable stays");
+        puts("governor script: the cgroup's room bounds MemAvailable, memory.max the default target");
+        unsetenv("SLUICE_TEST_CGROUP_ROOT");
+    }
+    // (E5.5) the default governor starts at a given size and grows from there by its slow steps, 30 s after the last pressure
+    {
+        governor s;
+        gov_init(&s, 24 * GIB, GIB, 14 * GIB);
+        gov_set_start(&s, 8 * GIB, T0);
+        gov_reading rs = {.now = T0 + 1, .non_cache = 5 * GIB, .mem_available = 16 * GIB};
+        assert(gov_update(&s, &rs) == 8 * GIB && s.grows == 0 && "starts at 8 GiB, not at its most");
+        rs.now = T0 + 20;
+        assert(gov_update(&s, &rs) == 8 * GIB && "no growth in the first 30 s");
+        rs.now = T0 + 31;
+        const size_t g1 = gov_update(&s, &rs);
+        assert(g1 > 8 * GIB && (double)g1 < 8.5 * (double)GIB && s.grows == 1 && "one slow step after 30 s");
+        for (int t = 40; t < 600; t += 5) { rs.now = T0 + t; gov_update(&s, &rs); }
+        assert(s.budget == 14 * GIB && "it reaches its most");
+        gov_set_start(&s, 100 * GIB, T0 + 700);
+        assert(s.budget == 14 * GIB && "a start above the most is the most");
+        puts("governor script: the default governor starts at its given size and grows from there");
+    }
+    // (E5.5) hysteresis: the budget the governor applies moves only by GOV_APPLY_STEP or more, or to one of its two limits
+    {
+        const size_t mn = GIB, mx = 14 * GIB, A = 8 * GIB;
+        assert(gov_filter(0, 8 * GIB + 5, mn, mx) == 8 * GIB + 5 && "nothing applied yet: the first budget");
+        assert(gov_filter(A, A + 10 * MIB, mn, mx) == A && gov_filter(A, A - 10 * MIB, mn, mx) == A && "jitter of tens of MiB changes nothing");
+        assert(gov_filter(A, A + GOV_APPLY_STEP - 1, mn, mx) == A && gov_filter(A, A - GOV_APPLY_STEP + 1, mn, mx) == A);
+        assert(gov_filter(A, A + GOV_APPLY_STEP, mn, mx) == A + GOV_APPLY_STEP && gov_filter(A, A - GOV_APPLY_STEP, mn, mx) == A - GOV_APPLY_STEP && "a step of the size is applied");
+        assert(gov_filter(mx - 20 * MIB, mx, mn, mx) == mx && gov_filter(mn + 20 * MIB, mn, mn, mx) == mn && "the limits are reached exactly");
+        // on scripted readings with jitter the applied budget changes a few times, not at every tick
+        governor j;
+        gov_init(&j, 16 * GIB, mn, mx);
+        size_t applied = 0;
+        int changes = 0;
+        for (int t = 0; t < 400; t++) {
+            gov_reading rj = {.now = T0 + t, .non_cache = 6 * GIB + (size_t)((t * 37) % 90) * MIB, .mem_available = 8 * GIB}; // 16 GiB target: room about 10 GiB, jitter of 90 MiB
+            const size_t bj = gov_update(&j, &rj);
+            const size_t next = gov_filter(applied, bj, mn, mx);
+            if (next != applied) changes++;
+            applied = next;
+        }
+        assert(changes <= 3 && "hysteresis: the cache is not resized at every tick");
+        puts("governor script: the applied budget ignores jitter below GOV_APPLY_STEP and reaches the limits exactly");
+    }
     puts("governor_script: PASS");
     return 0;
 }

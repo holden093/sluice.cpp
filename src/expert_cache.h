@@ -7,8 +7,7 @@
 //
 // Requests are per layer. Requested experts are pinned until ec_release, so all
 // of a layer's experts are resident together. Eviction is LRU for single-token decodes.
-// During multi-token batches, once the SYCL backend has switched it on with ec_set_quota (not under the
-// governor, and never in a CPU-only build, which keeps the Y4 rules), the cache keeps a per-layer quota
+// During multi-token batches, once the SYCL backend has switched it on with ec_set_quota (with the governor too since E5.5, and never in a CPU-only build, which keeps the Y4 rules), the cache keeps a per-layer quota
 // q = (slots - 2 * experts per layer) / layers: one pinned layer and one layer's acquire reserve are
 // left out. A batch load takes its victim from a layer holding more than q (the least used expert
 // by ec_set_key, ties the coldest), else the coldest slot; never a pinned, read-ahead or protected
@@ -31,6 +30,7 @@ typedef struct {
 typedef struct {
     uint64_t hits, misses, evictions, bytes_read;
     double io_seconds;
+    uint64_t quota_batches;                             // ec_set_quota(on) calls: the batches that ran with the per-layer quota (--stats 'pools' line, the governor test)
     uint64_t prefetched, prefetch_used, prefetch_bytes; // reads done by ec_prefetch, the hits
     double prefetch_seconds;                            // that used them, and their cost (the run's duration, added at ec_prefetch_wait)
     double prefetch_wait_seconds;                       // time the decoding thread was blocked in ec_prefetch_wait on an unfinished run

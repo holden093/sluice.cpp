@@ -347,6 +347,9 @@ if(SLUICE_TEST_MODEL)
         # E5.4: background growth (start small): VmLck, held growth, no import inside a forward, identical answers; the governor's budget caps it.
         add_test(NAME grow_pty
                  COMMAND ${CMAKE_SOURCE_DIR}/tests/test_grow_pty.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+        # E5.5 round 2: the governor honours the cgroup limit (a 12 GiB systemd scope, five turns, no OOM kill).
+        add_test(NAME governor_cgroup
+                 COMMAND ${CMAKE_SOURCE_DIR}/tests/test_governor_cgroup.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
         add_test(NAME sycl_fail
                  COMMAND ${CMAKE_SOURCE_DIR}/tests/test_sycl_fail.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     endif()
@@ -401,7 +404,7 @@ endif()
 # Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook.md section 8) share
 # one lock, so `ctest -j` never runs two of them at the same time (four together were OOM-killed on the 32 GiB machine). The light
 # tests (names, cmake_config, gpu_present, expert_cache, sampler, governor, kernels, io_probe) still run in parallel.
-foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail mem_report idle_pty grow_pty governor_model draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
+foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail mem_report idle_pty grow_pty governor_model governor_cgroup draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES RESOURCE_LOCK model)
     endif()

@@ -2,7 +2,7 @@
 # E5.4: background growth of the expert cache (--grow-background, on by default in --tui and -i): the cache starts small (VmLck a few GiB below the full size), grows in the
 # background with no input, a held growth begins at the first key and the turn waits for it (no piece imported inside a forward), the answers are byte-identical to a
 # fixed-size run (tui_grow, --tui under a pty); with the governor the growth stops at its budget (repl_grow_gov, the -i test path); a die() while the growth is in flight
-# ends with its message and exit 1 (grow_die).
+# ends with its message and exit 1 (grow_die), also when a thread holds the cache lock for good (grow_die_lock: the exit gives up after 3 s).
 # Usage: tests/test_grow_pty.sh model.gguf [build dir]
 set -u
 model=$(readlink -f "${1:?usage: tests/test_grow_pty.sh model.gguf [build dir]}")
@@ -13,7 +13,7 @@ out=$build/grow_pty
 rm -rf "$out"
 mkdir -p "$out"
 fail=0
-for sc in tui_grow repl_grow_gov grow_die; do
+for sc in tui_grow repl_grow_gov grow_die grow_die_lock default_gov; do
     python3 -I "$here/pty_drive.py" "$sc" "$build/sluice" "$model" "$out" | tee "$out/$sc.log"
     [ "${PIPESTATUS[0]}" -eq 0 ] || fail=1
 done
