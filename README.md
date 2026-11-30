@@ -65,6 +65,10 @@ The runbook covers running them; [docs/dev/testing.md](docs/dev/testing.md) list
 - [docs/plan.md](docs/plan.md): the plan and the decisions already made.
 - [AGENTS.md](AGENTS.md): the router and rules for contributors, pointing to [docs/dev/](docs/dev/) for the per-subsystem notes.
 
+## How it was made
+
+sluice was written with AI coding agents (Anthropic's Claude models, and others for some reviews and scouting) under close direction from its author. The author set the goals, the design decisions and the constraints, chose between options, and approved each plan. Agents wrote the code and the tests; every change was checked by an independent AI reviewer against a written plan, with the reference test against llama.cpp, kernel checks and measurements on real hardware. Results in docs/results.md come from those runs on the author's machine.
+
 ## License
 
 MIT; see [LICENSE](LICENSE). `src/tables.c` contains tables copied from llama.cpp (also MIT, Copyright (c) 2023-2026 The ggml authors) by `tools/gen_tables.py`; the notice is in LICENSE.
