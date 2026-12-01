@@ -510,6 +510,10 @@ void model_free(model *m) {
     free(m->cache_boost);
     free(m->cache_rest);
     free(m->expert_counts);
+    free(m->hot_counts);
+    free(m->pre_ids);
+    free(m->pre_n);
+    free(m->pre_pos);
     close(m->embd_fd);
     munmap(m->arena, m->arena_cap);
     for (int i = 0; i < m->n_threads; i++) free(m->attn_scores[i]);
@@ -962,6 +966,123 @@ size_t model_preload(model *m, size_t bytes) {
     free(free_slots);
     free(hot);
     return loaded;
+}
+
+const char *model_arch_name(const model *m) { return m->arch->name; }
+
+int model_hot_list_load(model *m, const char *path, char *err, size_t errsz) {
+    FILE *f = fopen(path, "r");
+    if (!f) { snprintf(err, errsz, "cannot open %s", path); return -1; }
+    const size_t n = (size_t)m->n_layer * (size_t)m->n_expert;
+    uint32_t *c = xcalloc(n, sizeof *c);
+    char line[256];
+    int ok_dims = 1;
+    size_t rows = 0;
+    while (fgets(line, sizeof line, f)) {
+        int nl, ne, il, e;
+        unsigned long long v;
+        if (line[0] == '#') {
+            if (sscanf(line, "# layers %d experts %d", &nl, &ne) == 2 && (nl != m->n_layer || ne != m->n_expert)) ok_dims = 0;
+            continue;
+        }
+        if (sscanf(line, "%d %d %llu", &il, &e, &v) != 3 || il < 0 || il >= m->n_layer || e < 0 || e >= m->n_expert) continue;
+        c[(size_t)il * (size_t)m->n_expert + (size_t)e] = v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+        rows++;
+    }
+    fclose(f);
+    if (!ok_dims || !rows) {
+        free(c);
+        snprintf(err, errsz, !rows ? "%s lists no experts" : "%s is for another layer or expert count", path);
+        return -1;
+    }
+    free(m->hot_counts);
+    m->hot_counts = c;
+    m->pre_state = 1;
+    return 0;
+}
+
+void model_preload_start(model *m) {
+    if (m->pre_state == 1) m->pre_state = 2; // planned at its first step: the pools' room is known only when the cache has grown
+}
+
+size_t model_preload_loaded(const model *m) { return m->pre_loaded; }
+
+void model_preload_cancel(model *m) {
+    if (m->pre_state == 2) m->pre_state = 3;
+}
+
+int model_regrow_ready(const model *m) {
+    if (!m->released) return 1;
+    if (!m->regrowing) return 0;
+    for (int i = 0; i < m->n_caches; i++)
+        if (!ec_regrow_ready(m->caches[i])) return 0;
+    return 1;
+}
+
+// The plan, as model_preload makes it: the listed experts by count (then layer, expert) while their pool has a free slot, layer by layer in rank order.
+static void preload_plan(model *m) {
+    const int E = m->n_expert;
+    hot_expert *hot = xmalloc((size_t)m->n_layer * (size_t)E * sizeof *hot);
+    int n_hot = 0;
+    for (int il = 0; il < m->n_layer; il++)
+        for (int e = 0; e < E; e++) {
+            const uint32_t count = m->hot_counts[(size_t)il * (size_t)E + (size_t)e];
+            if (count) hot[n_hot++] = (hot_expert){count, il, e};
+        }
+    qsort(hot, (size_t)n_hot, sizeof *hot, cmp_hot);
+    int *free_slots = xmalloc((size_t)m->n_caches * sizeof(int));
+    for (int i = 0; i < m->n_caches; i++) {
+        const expert_stats s = ec_stats(m->caches[i]);
+        free_slots[i] = s.slots - s.slots_used;
+    }
+    m->pre_ids = xmalloc((size_t)m->n_layer * (size_t)E * sizeof(int));
+    m->pre_n = xcalloc((size_t)m->n_layer, sizeof(int));
+    m->pre_pos = xcalloc((size_t)m->n_layer, sizeof(int));
+    m->pre_bytes = 0;
+    for (int i = 0; i < n_hot; i++) {
+        const int il = hot[i].layer, pc = m->layer_cache[il];
+        if (free_slots[pc] == 0) continue;
+        free_slots[pc]--;
+        m->pre_bytes += ec_stats(m->caches[pc]).slot_bytes;
+        m->pre_ids[il * E + m->pre_n[il]++] = hot[i].expert;
+    }
+    free(free_slots);
+    free(hot);
+    m->pre_il = 0;
+    m->pre_t0 = now_sec();
+}
+
+int model_preload_step(model *m, int max_experts) {
+    if (m->pre_state != 2) return 0;
+    if (m->decoding) die("model_preload_step inside a decode: the GPU is not idle");
+    if (m->released) { // the cache is growing at start: wait for the pieces, never make them here. A cache given back by an idle release is the user's to regrow: the preload ends
+        if (!m->starting) { m->pre_state = 3; return 0; }
+        if (!model_regrow_ready(m)) return 2;
+        model_regrow_wait(m);
+    }
+    if (!m->pre_ids) preload_plan(m);
+    const int E = m->n_expert;
+    while (m->pre_il < m->n_layer) {
+        const int il = m->pre_il;
+        expert_cache *c = m->caches[m->layer_cache[il]];
+        const expert_stats s = ec_stats(c);
+        int n = m->pre_n[il] - m->pre_pos[il];
+        const int room = s.slots - s.slots_used; // only free slots: a prompt that came first keeps what it loaded
+        if (n > room) n = room;
+        if (n > max_experts) n = max_experts;
+        if (n <= 0) { m->pre_il++; continue; }
+        expert_ptrs *ptrs = xmalloc((size_t)n * sizeof *ptrs);
+        ec_acquire(c, m->layer_visit0[il], m->pre_ids + (size_t)il * (size_t)E + m->pre_pos[il], n, 0, ptrs);
+        ec_release(c);
+        free(ptrs);
+        m->pre_pos[il] += n;
+        m->pre_loaded += (size_t)n * s.slot_bytes;
+        if (m->pre_pos[il] >= m->pre_n[il]) m->pre_il++;
+        return 1;
+    }
+    m->pre_state = 3;
+    if (idle_log() || getenv("SLUICE_GOV_LOG")) fprintf(stderr, "preload: %.2f GiB of the hot list in %.2f s\n", (double)m->pre_loaded / (1 << 30), now_sec() - m->pre_t0);
+    return 0;
 }
 
 // The rollback points of the recurrent slots (the kind's snap_alloc: shared memory when the GPU backend keeps them).
@@ -1977,6 +2098,12 @@ static int assert_no_import(void) {
 
 void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep) {
     n_decodes++;
+    static int trace_marks = -1; // test hook SLUICE_TEST_TRACE_MARKS (read once): with an expert dump, every decode starts with the marker -1, n, n_output (a session trace: tools/sim_hot.py)
+    if (trace_marks < 0) trace_marks = getenv("SLUICE_TEST_TRACE_MARKS") != NULL;
+    if (trace_marks && m->dbg_experts) {
+        const int mark[3] = {-1, n, n_output};
+        fwrite(mark, sizeof(int), 3, m->dbg_experts);
+    }
     // A released cache is regrown before the forward starts (a regrow begun at the first key is awaited here): no piece is imported inside a forward.
     if (m->released) model_regrow_cache(m);
     size_t imp0 = 0, imp1 = 0, live;

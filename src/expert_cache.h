@@ -138,6 +138,7 @@ int ec_idle_release(expert_cache *c, int floor_slots);
 void ec_regrow_begin(expert_cache *c, int max_slots); // max_slots 0: the size before the release; else at most that many slots (the governor's budget)
 void ec_regrow_wait(expert_cache *c);
 int ec_released(const expert_cache *c);
+int ec_regrow_ready(const expert_cache *c); // a regrow that has begun has all its pieces (ec_regrow_wait would not wait); 1 for a cache that is not released
 // Start small (E5.4): right after ec_create, the cache starts as if released at size small_slots (at least one layer's experts) and remembers the size ec_create gave it:
 // the pieces for the small size are made by ec_preallocate (a fixed cache) or when needed, and ec_regrow_begin / ec_regrow_wait bring it to the full size (or the governor's
 // budget) like after an idle release. Returns 1 when the cache started small (a shared-piece cache that is larger than that), 0 when nothing changed.

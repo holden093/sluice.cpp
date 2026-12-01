@@ -147,6 +147,13 @@ struct model {
     void (*tick)(void *);
     void *tick_ctx;
     uint32_t *expert_counts;        // [n_layer][n_expert]
+    // The hot-list preload (E5.6): a list of counters [n_layer][n_expert], and the plan that fills the cache's free slots in its rank order, a chunk at a time while the UI waits for input
+    uint32_t *hot_counts;
+    int pre_state;                  // 0 none, 1 list loaded (not planned), 2 planned and running, 3 done or cancelled
+    int *pre_ids, *pre_n, *pre_pos; // [layer][n_expert] experts in rank order, how many, how many done
+    int pre_il;
+    size_t pre_bytes, pre_loaded;
+    double pre_t0;
     size_t resident;
 
     // MTP head. It is layers[n_layer], with its own KV. mtp_past is its next position.

@@ -63,7 +63,7 @@ size_t gov_update(governor *g, const gov_reading *r);
 void gov_read_system(gov_reading *r);
 
 // The process's cgroup (v2) limits (E5.5 round 2): the memory the process may still take is the smallest of memory.max - memory.current and memory.high - memory.current over its own
-// cgroup and every ancestor (\"max\" or a missing file: no limit). gov_cgroup_room returns it, SIZE_MAX when nothing limits the process; gov_cgroup_limit returns the smallest memory.max
+// cgroup and every ancestor (\"max\" or a missing file: no limit). gov_cgroup_room returns it, SIZE_MAX when nothing limits the process; gov_cgroup_limit returns the smallest memory.max or memory.high
 // of the chain (SIZE_MAX: none), what the default target is capped by. gov_read_system takes the smaller of this and MemAvailable. The files are read at every call (a few small reads).
 // Test hook: SLUICE_TEST_CGROUP_ROOT=DIR and SLUICE_TEST_CGROUP_REL=/a/b (read once) look in DIR/a/b, DIR/a and DIR instead of /sys/fs/cgroup and /proc/self/cgroup.
 size_t gov_cgroup_room(void);

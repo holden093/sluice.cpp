@@ -25,6 +25,8 @@ void term_init(void);
 // byte after it calls on_active(ctx) once (before the byte is handled), so work that takes a moment (regrowing the expert cache) overlaps the typing. seconds 0: off.
 void term_idle_set(double seconds, void (*on_idle)(void *), void (*on_active)(void *), void *ctx);
 void term_idle_busy(int busy); // 1 while a turn runs; 0 restarts the idle clock
+int term_busy(void);            // a turn is running (term_idle_busy(1))
+void term_bg_set(int (*step)(void *), void *ctx); // background work while the UI waits for input, never during a turn (see term.c)
 // What a UI needs undone when the program ends, however it ends. A slot holds a byte string (the bar's scroll-region reset, later the alternate
 // screen); term_restore() writes every armed slot in registration order after raw mode and bracketed paste are off, and disarms it.
 // term_restore_set may be called again to replace the bytes (a resize) even while the slot is armed: the new bytes go into a second buffer and one

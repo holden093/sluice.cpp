@@ -115,6 +115,7 @@ model_timers model_get_timers(const model *m);
 // model. Each pool keeps room for one layer. Resident is what is in use now.
 void model_set_cache_budget(model *m, size_t bytes);
 int model_n_pools(const model *m);
+int model_regrow_ready(const model *m); // a regrow has begun and its pieces are all there (model_regrow_wait would not wait)
 void model_pool_slots(const model *m, int i, int *slots, int *max_slots);
 uint64_t model_pool_quota_batches(const model *m, int i); // batches that ran with pool i's per-layer quota // pool i's slot limit now and its most (every expert of its layers)
 int model_cache_resizes(const model *m); // how many calls of model_set_cache_budget changed a cache's slot limit
@@ -127,6 +128,16 @@ int model_cache_resizes(const model *m); // how many calls of model_set_cache_bu
 size_t model_release_cache(model *m, size_t floor_bytes);
 // The governor and the regrow: cap(ctx) is the budget a regrow that names no size is limited to (0: none), done(ctx) is called when a regrow is complete.
 // model_set_cache_budget does nothing while the cache is released or regrowing: the regrow takes the governor's budget through cap.
+// The hot-list preload (E5.6, ds4's idea): model_hot_list_load reads a list of "layer expert count" lines (a '#' line may name 'layers N experts M': it must match the model); model_preload_start
+// arms it; model_preload_step (the UI's idle loop, between turns, never inside a decode) acquires one chunk of the hottest experts into free slots (never evicts: only free slots under the
+// current limit are filled, so the governor's budget holds) and returns 1 while there is more to do now, 2 while it must wait (a cache growing at start, a released cache), 0 when done.
+// Returns the bytes loaded so far; the experts load layer by layer, each layer in rank order, as model_preload does.
+int model_hot_list_load(model *m, const char *path, char *err, size_t errsz);
+void model_preload_start(model *m);
+int model_preload_step(model *m, int max_experts);
+void model_preload_cancel(model *m);
+size_t model_preload_loaded(const model *m);
+const char *model_arch_name(const model *m);
 void model_set_regrow_hooks(model *m, size_t (*cap)(void *ctx), void (*done)(void *ctx), void *ctx);
 void model_regrow_start(model *m);                      // to the size before the release
 void model_regrow_start_to(model *m, size_t max_bytes); // to at most max_bytes (the governor's budget; 0: no cap)

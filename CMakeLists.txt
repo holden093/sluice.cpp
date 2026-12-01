@@ -277,6 +277,13 @@ add_test(NAME governor COMMAND test_governor)
 add_executable(test_governor_script tests/test_governor_script.c)
 target_compile_options(test_governor_script PRIVATE -UNDEBUG)
 target_link_libraries(test_governor_script PRIVATE sluicecore)
+# E5.6: the offline cache study (tools/sim_hot.py) on a synthetic trace; needs python3, no model.
+add_test(NAME sim_hot COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_sim_hot.py)
+# E5.6: the hot-list preload on a synthetic model (order, free slots only, chunks, cancel, a step inside a decode dies). No model.
+add_executable(test_preload tests/test_preload.c)
+target_compile_options(test_preload PRIVATE -UNDEBUG)
+target_link_libraries(test_preload PRIVATE sluicecore)
+add_test(NAME preload COMMAND test_preload ${CMAKE_BINARY_DIR}/preload_test)
 add_test(NAME governor_script COMMAND test_governor_script ${CMAKE_BINARY_DIR}/governor_script_test)
 
 add_executable(test_kernels tests/test_kernels.c)

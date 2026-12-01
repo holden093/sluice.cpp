@@ -1132,11 +1132,19 @@ def vmlck_mib(pid):
 
 
 def wait_vmlck(pid, below=None, above=None, timeout=60):
-    """Polls /proc/PID/status until VmLck is below / above a value (MiB); returns it, or None."""
+    """Polls /proc/PID/status until VmLck is below / above a value (MiB); returns it, or None. A drop (below) is returned only once the release has settled: two readings 0.5 s
+    apart are equal (the first reading under the threshold comes while the release is still dropping)."""
     end = time.time() + timeout
     while time.time() < end:
         v = vmlck_mib(pid)
-        if (below is not None and v < below) or (above is not None and v > above): return v
+        if below is not None and v < below:
+            while time.time() < end:
+                time.sleep(0.5)
+                w = vmlck_mib(pid)
+                if w == v: return v
+                v = w
+            return None
+        if above is not None and v > above: return v
         time.sleep(0.2)
     return None
 
@@ -1800,7 +1808,7 @@ elif scenario in ("tui_idle", "repl_idle", "repl_idle_gov"):
             env = dict(os.environ, SLUICE_TEST_DUMP_HISTORY=ids, SLUICE_TEST_REPL="1", SLUICE_TEST_IDLE_LOG="1")
             if gov: env["SLUICE_TEST_GOV_EXTRA_MIB"] = "7168"  # while idle another process "took" 7 GiB: the governor's own room rule gives the budget at the regrow; it grows its cache inside decodes by design: no import assertion
             else: env["SLUICE_TEST_ASSERT_NO_IMPORT"] = "1"
-            p = subprocess.Popen([sluice, "-m", model, "-i"] + base + ["--idle-release", str(idle)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            p = subprocess.Popen([sluice, "-m", model, "-i"] + base + ["--idle-release", str(idle)] + (["--preload-hot", "off"] if gov else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
             os.set_blocking(p.stderr.fileno(), False)
             err = b""
             def wait_err(needle, timeout=240):
@@ -1951,7 +1959,7 @@ elif scenario in ("tui_grow", "repl_grow_gov"):
         def gov_run(grow):
             env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_TEST_IDLE_LOG="1", SLUICE_TEST_GOV_EXTRA_MIB="7168")  # 7 GiB "taken by another process": the governor's room rule gives the budget
             p = subprocess.Popen([sluice, "-m", model, "-i", "-P", "chat", "--temp", "0", "-c", "4096", "--mem-target-gib", "12", "-n", "20", "--think", "off", "--tools", "off", "--stats",
-                                  "--grow-background", grow], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                                  "--grow-background", grow, "--preload-hot", "off"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
             os.set_blocking(p.stderr.fileno(), False)
             err = b""
             end = time.time() + 240
@@ -2068,6 +2076,87 @@ elif scenario == "cgroup_gov":
     elif max(procs) > 0.92 * limit_mib: bad.append("the process reached %d MiB of the %d MiB limit" % (max(procs), limit_mib))
     if peak > 0.97 * limit_mib: bad.append("memory.peak %d MiB is at the limit of %d MiB" % (peak, limit_mib))
     print("cgroup limit %d MiB, memory.peak %d MiB, highest process memory logged %s MiB, %d governor lines, %d turns" % (limit_mib, peak, max(procs) if procs else None, len(procs), err.count("turn ")))
+    result(not bad, "; ".join(bad))
+
+# E5.6: the hot-list preload. repl_preload (the -i test path, SLUICE_TEST_PRELOAD_SYNC: the whole list before the first prompt): with --preload-hot on the cache holds the list's experts before
+# the first prompt (/stats: used GiB close to the pool's), with off it is empty, and the context ids of two greedy turns are the same. tui_preload (--tui under a pty): the cache fills by itself while
+# nobody types (no key at all), a turn typed at once, while the preload is still going, completes without the preload running inside it (the self-check in main.c dies if it does), and the
+# answers are byte-identical to the run without preload.
+elif scenario in ("repl_preload", "tui_preload"):
+    import re
+    msgs = ["List the numbers from one to five.", "Now list them in French."]
+    bad, info = [], {}
+    used_re = re.compile(r"expert cache\s+([\d.]+) GiB of ([\d.]+) GiB used")
+
+    def used_of(text):
+        m = used_re.search(text)
+        return (float(m.group(1)), float(m.group(2))) if m else None
+    if scenario == "repl_preload":
+        def run(mode):
+            ids = ids_path("preload_" + mode)
+            if os.path.exists(ids): os.unlink(ids)
+            env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_TEST_DUMP_HISTORY=ids, SLUICE_TEST_IDLE_LOG="1", SLUICE_TEST_PRELOAD_SYNC="1")
+            argv = [sluice, "-m", model, "-i", "-P", "chat", "--temp", "0", "-c", "4096", "--cache-mib", "4096", "-n", "20", "--think", "off", "--tools", "off", "--grow-background", "on", "--preload-hot", mode]
+            r = subprocess.run(argv, input=("/stats\n" + "\n".join(msgs) + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=600)
+            if r.returncode != 0: bad.append("%s: exit %d: %s" % (mode, r.returncode, r.stderr[-300:]))
+            out = r.stdout.decode(errors="replace")
+            used = used_of(out)
+            if used is None and "started small and is growing" in out: used = (0.0, 0.0)  # the cache has not grown yet: nothing in it (without the preload nothing waits for the growth)
+            return {"ids": ids, "used": used, "err": r.stderr.decode(errors="replace")}
+        info["off"], info["on"] = run("off"), run("on")
+        u_off, u_on = info["off"]["used"], info["on"]["used"]
+        if not u_off or not u_on: bad.append("no 'expert cache X GiB of Y GiB used' line in /stats (%r, %r)" % (u_off, u_on))
+        else:
+            if u_off[0] > 0.3: bad.append("without the preload the cache holds %.2f GiB before the first prompt" % u_off[0])
+            if u_on[0] < 0.9 * u_on[1]: bad.append("with the preload the cache holds %.2f of %.2f GiB before the first prompt" % u_on)
+        if "preload:" not in info["on"]["err"]: bad.append("no 'preload:' line in the log")
+        if "preload:" in info["off"]["err"]: bad.append("--preload-hot off still preloaded")
+        print("expert cache before the first prompt: off %r, on %r" % (u_off, u_on))
+    else:
+        def run(mode, hurry):
+            ids = ids_path("tpreload_%s_%d" % (mode, hurry))
+            if os.path.exists(ids): os.unlink(ids)
+            env = {"SLUICE_TEST_DUMP_HISTORY": ids, "SLUICE_TEST_ASSERT_NO_IMPORT": "1", "SLUICE_TEST_IDLE_LOG": "1"}
+            s = Session(["-n", "20", "--stats", "--think", "off", "--grow-background", "on", "--preload-hot", mode], env)
+            if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
+            r = {"ids": ids, "used": None}
+            if not hurry and mode == "on":  # nobody types: the cache fills by itself; /stats (a command) looks at it
+                end = time.time() + 60
+                while time.time() < end:
+                    time.sleep(2.0)
+                    mark = len(s.out)
+                    s.send(b"/stats\r")
+                    s.wait_for(b"expert cache", start=mark, timeout=30)
+                    settle(s, 0.4)
+                    r["used"] = used_of("\n".join(screen_of(s).lines()))
+                    s.send(b"\x1b")
+                    settle(s, 0.3)
+                    if r["used"] and r["used"][0] >= 0.9 * r["used"][1]: break
+            for i, m in enumerate(msgs):
+                mark = len(s.out)
+                s.send(m.encode() + ENTER)
+                if not s.wait_for(b"turn %d:" % (i + 1), start=mark, timeout=240):
+                    s.finish(timeout=5)
+                    result(False, "%s: turn %d did not complete (%r)" % (mode, i + 1, s.out[-300:]))
+                settle(s, 0.5)
+            s.send(b"/quit\r")
+            tui_end(s, bad)
+            return r
+        ref = run("off", 0)
+        auto = run("on", 0)
+        hurry = run("on", 1)
+        if not auto["used"] or auto["used"][0] < 0.9 * auto["used"][1]: bad.append("nobody typing: the cache did not fill from the hot list (%r)" % (auto["used"],))
+        a = open(ref["ids"]).read().split() if os.path.exists(ref["ids"]) else []
+        if len(a) < 40: bad.append("the reference context has only %d tokens" % len(a))
+        for name, r in (("filled by itself", auto), ("hurried", hurry)):
+            b = open(r["ids"]).read().split() if os.path.exists(r["ids"]) else []
+            if a != b: bad.append("%s: the answers differ from the run without preload (%d against %d tokens)" % (name, len(b), len(a)))
+        print("expert cache used with the preload and nobody typing: %r" % (auto["used"],))
+    if scenario == "repl_preload":
+        a = open(info["off"]["ids"]).read().split() if os.path.exists(info["off"]["ids"]) else []
+        b = open(info["on"]["ids"]).read().split() if os.path.exists(info["on"]["ids"]) else []
+        if len(a) < 40: bad.append("the reference context has only %d tokens" % len(a))
+        if a != b: bad.append("the answers differ with the preload (%d against %d tokens)" % (len(b), len(a)))
     result(not bad, "; ".join(bad))
 
 elif scenario in ("tui_equal", "tui_equal:think"):

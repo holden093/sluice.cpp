@@ -34,7 +34,7 @@ typedef struct profile profile;
 // The config file (docs/runbook.md section 16): the profile syntax with its own keys. The first eight keys are the settings of the PK_ numbers.
 enum {
     CK_TEMP = PK_TEMP, CK_TOP_K, CK_TOP_P, CK_MIN_P, CK_PRESENCE, CK_DRAFT_MAX, CK_CACHE_MIB, CK_THINK,
-    CK_MODEL = PK_N_NUM, CK_PRESET, CK_CTX, CK_BATCH, CK_THREADS, CK_DEVICE, CK_MEM_TARGET_GIB, CK_TOOLS, CK_TOOLS_I, CK_TOOLS_MAX_CALLS, CK_TUI_MOUSE, CK_STATUS, CK_IDLE_RELEASE, CK_IDLE_FLOOR_MIB, CK_GROW_BACKGROUND,
+    CK_MODEL = PK_N_NUM, CK_PRESET, CK_CTX, CK_BATCH, CK_THREADS, CK_DEVICE, CK_MEM_TARGET_GIB, CK_TOOLS, CK_TOOLS_I, CK_TOOLS_MAX_CALLS, CK_TUI_MOUSE, CK_STATUS, CK_IDLE_RELEASE, CK_IDLE_FLOOR_MIB, CK_GROW_BACKGROUND, CK_PRELOAD_HOT,
     CK_N
 };
 // The values in force for one model: the top level, then the matching [model NAME] sections. src reads "config FILE:LINE"; strings are text (device, tools, preset, model with ~ expanded).
@@ -85,3 +85,7 @@ void cfgvals_free(cfgvals *cv);
 
 // One line per number and thinking: "  key  value <- source".
 void settings_print(const settings *st, FILE *f);
+
+// A file that ships next to the profiles (the hot list, E5.6): looked for where profile_resolve_default looks (SLUICE_PROFILE_DIR, the installed share/sluice/profiles, the source tree's).
+// Returns 0 and the path when the file exists, -1 when it does not.
+int profile_find_file(const char *name, char *path, size_t pathsz);

@@ -333,6 +333,7 @@ static const key_def config_keys[CK_N] = {
     CKEY(CK_TUI_MOUSE, "tui_mouse", K_BOOL), CKEY(CK_STATUS, "status", K_BOOL), CKEY(CK_IDLE_RELEASE, "idle_release", K_NONNEG, 0, 0, NULL, CK_GIB_MAX),
     CKEY(CK_IDLE_FLOOR_MIB, "idle_floor_mib", K_WHOLE, 0, 0, NULL, CK_MIB_MAX),
     CKEY(CK_GROW_BACKGROUND, "grow_background", K_BOOL),
+    CKEY(CK_PRELOAD_HOT, "preload_hot", K_BOOL),
 };
 #undef CKEY
 
@@ -596,6 +597,31 @@ int profile_resolve_default(const gguf *g, const char *preset, const cfgvals *cf
     }
     dirs[n++] = SLUICE_PROFILE_SRC_DIR;
     return profile_resolve(g, dirs, n, preset, cfg, st, err, errsz);
+}
+
+int profile_find_file(const char *name, char *path, size_t pathsz) {
+    const char *env = getenv("SLUICE_PROFILE_DIR");
+    if (env && *env) {
+        snprintf(path, pathsz, "%s/%s", env, name);
+        return access(path, R_OK) == 0 ? 0 : -1;
+    }
+    char exe[4000];
+    const ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (len > 0) {
+        exe[len] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            slash = strrchr(exe, '/');
+            if (slash) {
+                *slash = 0;
+                snprintf(path, pathsz, "%s/share/sluice/profiles/%s", exe, name);
+                if (access(path, R_OK) == 0) return 0;
+            }
+        }
+    }
+    snprintf(path, pathsz, "%s/%s", SLUICE_PROFILE_SRC_DIR, name);
+    return access(path, R_OK) == 0 ? 0 : -1;
 }
 
 void settings_print(const settings *st, FILE *f) {

@@ -33,6 +33,7 @@ typedef struct {
     size_t cache_mib, preload_mib;
     double mem_target_gib; // --mem-target-gib: -1 not given (the governor is on by default in --tui and -i: auto_mem_target), 0 off
     double idle_release;  // --idle-release SECONDS: -1 not given (the default: IDLE_RELEASE_DEFAULT_S in --tui and -i, off in a one-shot run), 0 off
+    int preload_hot;      // --preload-hot on|off: -1 not given (on in --tui and -i on the GPU when the model has a hot list), 1 fill the cache from the hot list while the UI waits, 0 do not
     int grow_bg;          // --grow-background on|off: -1 not given (on in --tui and -i), 1 start with a small expert cache and grow it in the background, 0 load it at its full size
     size_t gov_start_mib; // the default governor starts the cache at this size (the preset's --cache-mib) and grows it; 0: at its most
     size_t idle_floor_mib; // --idle-floor-mib: the cache's size while released (0: the smallest it can be)
@@ -86,6 +87,11 @@ static void usage(void) {
         "                      expert cache back (the GPU imports too); it comes back at the next key.\n"
         "                      0 = never (default 300). The first prompt after a release is cold\n"
         "  --idle-floor-mib N  the cache's size while released (default: the smallest it can be)\n"
+        "  --preload-hot on|off\n"
+        "                      interactive runs (GPU): while the prompt waits for input, fill the\n"
+        "                      free slots of the expert cache with the most used experts of the\n"
+        "                      model's hot list (profiles/<arch>.hotlist), never during a turn\n"
+        "                      (default on when the list exists)\n"
         "  --grow-background on|off\n"
         "                      --tui (GPU): start with a small expert cache (the idle floor) and\n"
         "                      grow it to its size in the background (default on)\n"
@@ -111,7 +117,7 @@ static void usage(void) {
 }
 
 static args parse_args(int argc, char **argv) {
-    args a = {.idle_release = -1, .grow_bg = -1, .mem_target_gib = -1, .tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
+    args a = {.idle_release = -1, .grow_bg = -1, .preload_hot = -1, .mem_target_gib = -1, .tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
@@ -171,6 +177,10 @@ static args parse_args(int argc, char **argv) {
             const char *v = VAL();
             if (!strcmp(v, "on")) a.grow_bg = 1; else if (!strcmp(v, "off")) a.grow_bg = 0; else die("--grow-background takes on or off, not '%s'", v);
             a.mgiven |= 1u << CK_GROW_BACKGROUND;
+        } else if (!strcmp(s, "--preload-hot")) {
+            const char *v = VAL();
+            if (!strcmp(v, "on")) a.preload_hot = 1; else if (!strcmp(v, "off")) a.preload_hot = 0; else die("--preload-hot takes on or off, not '%s'", v);
+            a.mgiven |= 1u << CK_PRELOAD_HOT;
         } else if (!strcmp(s, "--idle-floor-mib")) {
             const char *v = VAL();
             char *end;
@@ -249,6 +259,7 @@ static void apply_config(args *a, const cfgvals *cv) {
     if (FREE(CK_IDLE_RELEASE)) a->idle_release = cv->v[CK_IDLE_RELEASE].num;
     if (FREE(CK_IDLE_FLOOR_MIB)) a->idle_floor_mib = (size_t)cv->v[CK_IDLE_FLOOR_MIB].num;
     if (FREE(CK_GROW_BACKGROUND)) a->grow_bg = cv->v[CK_GROW_BACKGROUND].num != 0;
+    if (FREE(CK_PRELOAD_HOT)) a->preload_hot = cv->v[CK_PRELOAD_HOT].num != 0;
     if (FREE(CK_TUI_MOUSE)) a->tui_mouse = cv->v[CK_TUI_MOUSE].num != 0;
     if (a->interactive) { // these keys mean something only in -i and --tui; a one-shot run ignores them (its flags are an error there)
         const int tk = a->tui ? CK_TOOLS : CK_TOOLS_I;
@@ -574,6 +585,43 @@ static void *die_after_main(void *arg) {
     return NULL;
 }
 
+// The hot-list preload of an interactive run (E5.6): the list of profiles/<arch>.hotlist (SLUICE_TEST_HOTLIST=FILE for the tests) is loaded when the model is on the GPU and the setting
+// allows it; the UI's idle loop then fills the cache's free slots a chunk at a time (term_bg_set), never during a turn. SLUICE_TEST_PRELOAD_SYNC makes the start wait until it is done
+// (the tests look at the filled cache before the first prompt).
+static int preload_bg_step(void *arg) {
+    if (term_busy()) die("the hot-list preload ran during a turn"); // term.c calls it between turns only: a self-check
+    return model_preload_step((model *)arg, 24);
+}
+
+static void setup_preload(const args *a, model *m) {
+#ifndef SLUICE_SYCL
+    (void)a; (void)m; // the GPU build's cache pieces are resident at once; a host cache would read the list at start for nothing
+    return;
+#endif
+    if (!a->interactive || !a->gpu || a->preload_hot == 0) return;
+    char path[4096], err[256], name[128];
+    const char *test = getenv("SLUICE_TEST_HOTLIST");
+    if (test && *test) snprintf(path, sizeof path, "%s", test);
+    else {
+        snprintf(name, sizeof name, "%s.hotlist", model_arch_name(m));
+        if (profile_find_file(name, path, sizeof path)) {
+            if (a->preload_hot == 1) fprintf(stderr, "warning: --preload-hot: no hot list %s next to the profiles\n", name);
+            return;
+        }
+    }
+    if (model_hot_list_load(m, path, err, sizeof err)) {
+        fprintf(stderr, "warning: hot list ignored: %s\n", err);
+        return;
+    }
+    model_preload_start(m);
+    if (getenv("SLUICE_TEST_PRELOAD_SYNC")) {
+        model_regrow_cache(m); // the cache at its size first (the start small's growth), then the whole list
+        while (model_preload_step(m, 24)) {}
+        return;
+    }
+    term_bg_set(preload_bg_step, m);
+}
+
 static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) {
     if (a->mem_target_gib > 0) a->cache_mib = (size_t)(a->mem_target_gib * 1024);
     if (!a->n_given) a->n_predict = INT_MAX; // a reply ends at a stop token, Ctrl-C or a full context
@@ -585,6 +633,11 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
     pthread_sigmask(SIG_BLOCK, &sigs, &old_sigs);
     mem_tick mt;
     model *m = open_model(a, g, &mt);
+    FILE *f_trace = NULL; // test hook SLUICE_TEST_TRACE_EXPERTS=FILE: the routed expert ids of the whole session (with SLUICE_TEST_TRACE_MARKS: one marker per decode)
+    if (getenv("SLUICE_TEST_TRACE_EXPERTS")) {
+        if (!(f_trace = fopen(getenv("SLUICE_TEST_TRACE_EXPERTS"), "wb"))) die_errno("open %s", getenv("SLUICE_TEST_TRACE_EXPERTS"));
+        model_set_debug(m, NULL, f_trace);
+    }
     if (getenv("SLUICE_TEST_DIE_AFTER_MS")) {
         pthread_t td;
         pthread_create(&td, NULL, die_after_main, (void *)(size_t)atoi(getenv("SLUICE_TEST_DIE_AFTER_MS")));
@@ -602,6 +655,7 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
     const double idle_s = a->idle_release >= 0 ? a->idle_release : IDLE_RELEASE_DEFAULT_S;
     if (idle_s > 0) term_idle_set(idle_s, idle_release_cb, idle_regrow_cb, &ic);
     if (a->mem_target_gib > 0) model_set_regrow_hooks(m, gov_regrow_cap, gov_regrow_done, &ic);
+    setup_preload(a, m);
     // The cache started small: its growth to the full size (or the governor's budget) runs in the background while the prompt is typed; the first forward waits for it.
     // (SLUICE_TEST_GROW_HOLD, read here once: the tests leave it small until the first key, like after an idle release.)
     if (model_cache_released(m) && !getenv("SLUICE_TEST_GROW_HOLD")) model_regrow_start(m);
@@ -616,6 +670,7 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
     free(sbuf);
     free(logits);
     model_free(m);
+    if (f_trace) fclose(f_trace);
     tokenizer_free(tk);
     gguf_close((gguf *)g);
     return 0;

@@ -2557,3 +2557,61 @@ Machine: Core Ultra 7 258V, 32 GiB, AC, PL1 35 W (effective 30 to 20 W while a r
 A governed run under outside pressure is slower by design: in the reviewer's third pair of the E5.5 round another program's memory made the governor shrink (prefill -17%, generation -29% against the fixed cache); that is the governor doing its job (it gives the memory back), not a regression. In a cgroup the governor now counts the cgroup's limit as the memory it has (E5.5 round 2): a default `--tui` session in a 12 GiB scope runs five turns with `memory.peak` 9.2 GiB (`E5/5/round-2/test_governor_cgroup.log`); the round-1 binary reached the limit.
 
 The warm-prefill gap of the governor, 20 to 40% in the plan, was real (35 to 37% at equal size); after E5.5 it is inside the noise (3% rule). Not measured: a fixed cache of 14.6 GiB against the governor at a target of 24 GiB (the fixed run took MemAvailable below 3 GiB and memwatch stopped it: this desktop has 9 to 12 GiB in other programs).
+
+## E5.6: X1, expert cache ideas from ds4 (2026-11-30, round 2): the hot-list preload built, decay and seeded counters not
+
+Question: do (b) hotness decay (halve the per-expert counters every 16, 64 or 256 decode tokens), (c) a built-in hot list, as seeded counters or, as ds4 does it, as a preload of the top-N experts at start, or (d) ds4's prefill read rule (selected experts sorted into file order, adjacent reads merged) improve the cache enough to build? Method: traces of the real routing on the GPU (`SLUICE_TEST_TRACE_EXPERTS` / `--dump-experts` with `SLUICE_TEST_TRACE_MARKS`): a mixed `-i` session of 9 turns that changes topic (code, prose, Italian, maths, a 1,731-token code paste, a 1,433-token documentation paste, maths in English, Italian, code again; 668 decodes) and the cold 1,314-token and 8K prompts with 128 generated tokens; replayed by `tools/sim_hot.py` at 4, 8 and 14 GiB with the real `take_slot` rule: the pools as `create_caches`, LRU, in batches of 16 tokens or more a fresh load is the next victim unless its layer is within its quota (decided at release, in the order of the pinned list), and in batches of 1,024 tokens or more the quota with the key `counts << 32 | heat`: from the cold end, any slot of any layer over its quota, the lowest key, ties the coldest. (Round 1 took the layer with the largest excess; that was wrong and hid the loss of key decay.) Validation against the real 1,314 prompt at 8 GiB: decode hit rate 95.05% simulated against 94.7% real, 2.9 against 3.03 GiB read in generation. What the replay does not model is the read-ahead (13.8 GiB prefetched against 12.0 GiB of simulated prefill misses), and the read-ahead also takes its order from the key, so a key decay would reorder it too; that effect is not in the numbers. The reviewer's partial rule gave 94.72% / 3,106 MiB; the remaining difference is the read-ahead.
+
+Today's policy and the preload (`docs/roadmap/epic-evidence/E5/6/round-2/sim_hot.md` has every variant; "Preload MiB" is read once at start, not in the run; "nan" = the trace has no short prompts):
+
+| Trace | Cache MiB | Policy | Decode hit | Prefill (>=1,024 tokens) hit | Short prompt hit | MiB read in the run | Preload MiB | Read + preload MiB |
+|---|---|---|---|---|---|---|---|---|
+| session | 4096 | today | 85.71% | 25.23% | 33.75% | 96873 | 0 | 96873 |
+| session | 4096 | preload | 85.90% | 25.23% | 39.55% | 92956 | 4488 | 97444 |
+| session | 8192 | today | 95.67% | 57.27% | 60.39% | 45416 | 0 | 45416 |
+| session | 8192 | preload | 96.03% | 57.22% | 72.73% | 37367 | 8255 | 45622 |
+| session | 14336 | today | 99.69% | 98.10% | 77.71% | 14041 | 0 | 14041 |
+| session | 14336 | preload | 99.92% | 99.09% | 99.63% | 670 | 14167 | 14837 |
+| long | 4096 | today | 84.73% | 0.00% | nan% | 20796 | 0 | 20796 |
+| long | 4096 | preload | 85.28% | 19.44% | nan% | 18058 | 4573 | 22631 |
+| long | 8192 | today | 95.05% | 0.00% | nan% | 14908 | 0 | 14908 |
+| long | 8192 | preload | 95.73% | 49.65% | nan% | 8498 | 8340 | 16838 |
+| long | 14336 | today | 99.22% | 0.00% | nan% | 12507 | 0 | 12507 |
+| long | 14336 | preload | 99.91% | 98.93% | nan% | 181 | 14266 | 14447 |
+| real8k | 4096 | today | 82.99% | 19.10% | nan% | 49997 | 0 | 49997 |
+| real8k | 4096 | preload | 83.20% | 24.76% | nan% | 46995 | 4571 | 51567 |
+| real8k | 8192 | today | 94.80% | 44.27% | nan% | 30829 | 0 | 30829 |
+| real8k | 8192 | preload | 95.01% | 57.03% | nan% | 24321 | 8338 | 32660 |
+| real8k | 14336 | today | 99.78% | 72.77% | nan% | 13716 | 0 | 13716 |
+| real8k | 14336 | preload | 99.98% | 99.13% | nan% | 446 | 14237 | 14683 |
+
+Gate: a variant builds if it reads 3% fewer MiB in the run (or hits 3 points more in decode) at some size and loses no more than 1% of the reads (or 1 point of hit rate) anywhere, against today, per trace and size. The code applies the "+3 points" clause it prints. Result (a positive percentage is fewer reads):
+
+- keydecay16: no gain; loses 6.1% of the reads at session@8192. keydecay64: loses 3.4% at session@8192. keydecay256: no gain, no loss.
+- lfu16: loses 1.5% (session@4096) and 6.1% (session@8192). lfu64: loses 8.9% and 2.7%. lfu256: loses 21.6% and 7.2%, 7.7 points of hit rate at session@4096.
+- today+seed (counters seeded from the other traces, leave-one-out, scaled to 64): gains 4.2% on long@8192 but loses 2.3% on real8k@8192: fails. The decay variants with a seed fail the same way.
+- preload (the cache filled at start from the same list, today's policy afterwards): fewer reads in the run everywhere, +4.0 / +17.7 / +95.2% on the session at 4 / 8 / 14 GiB, +13.2 / +43.0 / +98.6% on the cold 1,314 prompt, +6.0 / +21.1 / +96.7% on the 8K; decode hit rate +0.19 to +0.69 points; no loss anywhere: **passes**. The cold-prompt hit rate (prefill of 1,024 tokens or more) goes from 0% to 19% (4 GiB), 50% (8 GiB), 99% (14 GiB) on the 1,314 prompt. preload+seed adds up to 7 points of reads on the 1,314 prompt and loses 0.6 to 0.7 points of decode hit rate on the 8K: not worth a second mechanism. preload50 (half of each pool) passes too and gains half as much.
+
+The cost of the preload: its bytes are about the size of the cache (8.3 GiB at 8 GiB, 4.5 at 4, 14.2 at 14), read once at start. Reads in the run plus the preload are 0.5 to 13% higher at 4 and 8 GiB (session@8192 +0.5%, 1,314 prompt@8192 +13%) and 6 to 15% higher at 14 GiB: the net bytes do not fall (the preload reads experts a trace never asks for); the gain is that the reads move out of the first prompt into the idle time after start. The built preload fills only free slots up to the governor's budget, so it never reads more than the cache holds.
+
+Decision: (b) no; (c) seeded counters no; (c) as a preload **yes, built**. The preload is a setting, `--preload-hot on|off` (config key `preload_hot`), default on in `--tui` and `-i` on the GPU when `profiles/<arch>.hotlist` exists (`profiles/qwen35moe.hotlist`, made by `tools/make_hotlist.py` from the three traces: 10139 of the 10240 experts, counts 1 to 64; the same traces are the ones the gate was run on, so the gain on other prompts is the unmeasured part). Sluice before this: `--expert-counts FILE` only loads counts as a hint for the key, and `--preload-mib N` (with `--expert-counts` or `--prompt-cache`) calls `model_preload`, which acquires the top-N counted experts before the first decode of a one-shot run; `-i` and `--tui` refuse both. Built: `model_hot_list_load`, `model_preload_start`, `model_preload_step`: after the start-small growth has its pieces, the UI's idle loop (`term_bg_set`) loads chunks of 24 experts, layer by layer in rank order, between turns and never inside a turn (the `idle_busy` guard, a `die` self-check in `main.c`, and `model_preload_step` dies inside a decode); only free slots are filled, nothing is evicted, so the governor's budget and a prompt that came first are kept. After an idle release the plan is not redone (the first turn regrows the cache as before).
+
+Paired measurement on the real model (`-i` piped, fixed `--cache-mib 8192`, delay 12 s before the first prompt, five turns of about 1,300 tokens, 4 alternating pairs, load 1.75 to 1.97, AC, PL1 35 W, the model file in the page cache; evidence `round-2/pm-*`): UI ready 0.79 to 0.83 s in both modes; the preload line (8.3 GiB loaded) arrives 4.64 to 4.77 s after launch; turn 1 (cold) prompt 4.26 to 4.30 s without, 1.92 to 2.45 s with (-44% on the median); turns 2 to 5 equal; turn 1 generation +3 to +5% tok/s. A user who types within the first 5 s meets a partly filled cache (the pty test `tui_preload` types at once: the answer is byte-identical and the preload never runs inside the turn). Held-out check by the reviewer (prompts on topics not in the traces, the shipped list, same set-up): a GPL licence text of 1,036 tokens, cold first prompt 4.25 s off, 1.68 s on; Python `json.decoder` code of 1,494 tokens, 3.24 s off, 2.41 s on (noisy load); second turns equal. Not measured: a cold page cache.
+
+(d) The read rule, replayed on the misses of the batches of 1,024 tokens or more at gap 0 (only experts with consecutive ids merge; bridging gaps of one or three experts reads 3 to 74% more bytes, so it is out):
+
+| Trace and cache | Prefill reads, sluice -> merged (gap 0) | Bytes |
+|---|---|---|
+| session 4096 | 38646 -> 13110 (-66.1%) | 18199 -> 18100 MiB (-0.5%) |
+| session 8192 | 22086 -> 13461 (-39.1%) | 10433 -> 10399 MiB (-0.3%) |
+| session 14336 | 981 -> 954 (-2.8%) | 461 -> 461 MiB (-0.0%) |
+| long 4096 | 25602 -> 3738 (-85.4%) | 12093 -> 12008 MiB (-0.7%) |
+| long 8192 | 25602 -> 3738 (-85.4%) | 12093 -> 12008 MiB (-0.7%) |
+| long 14336 | 25602 -> 3738 (-85.4%) | 12093 -> 12008 MiB (-0.7%) |
+| real8k 4096 | 85866 -> 23088 (-73.1%) | 40571 -> 40326 MiB (-0.6%) |
+| real8k 8192 | 59151 -> 22755 (-61.5%) | 28033 -> 27891 MiB (-0.5%) |
+| real8k 14336 | 28899 -> 4806 (-83.4%) | 13660 -> 13566 MiB (-0.7%) |
+
+Reads fall by 3 to 85%, the bytes by 0 to 0.7%. The SSD side: `tools/ssd_read_sizes.py` (O_DIRECT, 32 threads, random offsets): 0.59 MiB reads 2.52 GB/s, 1.17 MiB and larger 4.5 to 4.7 GB/s; the real read pattern is not random and `tools/ssd_replay.py` replays it; the round-1 result stands (it saves about 0.2 s of a 4.3 s cold prompt at the measured rate): (d) not built. For E5.8: rank it low; a cheap variant, issuing the same reads in id order, can be measured alone.
+
+Carried: the default target is capped by `memory.high` too (`gov_cgroup_limit`, unit test). New code: `ec_regrow_ready`, `model_hot_list_load/preload_*`, `term_bg_set`/`term_busy`, `profile_find_file`, `main.c` (`--preload-hot`, `setup_preload`), tests `preload` (unit), `repl_preload` and `tui_preload` (pty, in `grow_pty`), `sim_hot` (the victim rule and batches of 1,024 tokens), 14 mutants killed (round 3: the 12 listed in round 2 plus an idle release ending the preload and the preload's room rule).

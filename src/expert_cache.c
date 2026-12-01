@@ -1121,6 +1121,17 @@ void ec_regrow_wait(expert_cache *c) {
 
 int ec_released(const expert_cache *c) { return c->rel_slots != 0; }
 
+int ec_regrow_ready(const expert_cache *c) {
+    if (!c->rel_slots || !c->shared) return 1;
+    expert_cache *w = (expert_cache *)c; // the lock is not part of the cache's state
+    pthread_mutex_lock(&w->pmu);
+    int ready = 1;
+    for (int k = 0; k < c->want_hi; k++)
+        if (c->pstate[k] == PC_BUSY || c->pstate[k] == PC_NONE) { ready = 0; break; }
+    pthread_mutex_unlock(&w->pmu);
+    return ready;
+}
+
 int ec_start_small(expert_cache *c, int small_slots) {
     if (!c->shared || c->rel_slots || c->n_used || c->n_live) return 0;
     if (small_slots < c->n_experts) small_slots = c->n_experts;

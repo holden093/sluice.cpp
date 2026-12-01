@@ -188,8 +188,9 @@ size_t gov_cgroup_limit(void) {
     if (cg_n < 0) cg_find();
     size_t lim = SIZE_MAX;
     for (int i = 0; i < cg_n; i++) {
-        const size_t m = cg_num(cg_dir[i], "memory.max");
+        const size_t m = cg_num(cg_dir[i], "memory.max"), h = cg_num(cg_dir[i], "memory.high"); // memory.high is the limit the kernel throttles at: the target stays under it too
         if (m < lim) lim = m;
+        if (h < lim) lim = h;
     }
     return lim;
 }

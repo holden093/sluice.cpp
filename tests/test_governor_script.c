@@ -143,8 +143,9 @@ int main(int argc, char **argv) {
         setenv("SLUICE_TEST_CGROUP_ROOT", root, 1);
         setenv("SLUICE_TEST_CGROUP_REL", "/a/b", 1);
         assert(gov_cgroup_room() == 2 * GIB && "the smallest room over the chain is the parent's memory.high");
-        assert(gov_cgroup_limit() == 16 * GIB && "the smallest memory.max of the chain");
+        assert(gov_cgroup_limit() == 8 * GIB && "the smallest memory.max or memory.high of the chain: the parent's memory.high of 8 GiB");
         WR(d1, "memory.high", "max");
+        assert(gov_cgroup_limit() == 16 * GIB && "without memory.high the smallest memory.max");
         assert(gov_cgroup_room() == 10 * GIB && "without memory.high the parent's memory.max applies");
         WR(d1, "memory.current", "17179869184"); // the parent is at its limit
         assert(gov_cgroup_room() == 0);

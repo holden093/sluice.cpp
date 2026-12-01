@@ -637,8 +637,27 @@ void term_idle_busy(int busy) {
         idle_esc = 0;
     }
 }
-// Before a wait: fires the idle callback when the time is up, and returns the poll timeout shortened to the time that is left (timeout_ms < 0: none).
+// Background work for the idle UI (E5.6): step() runs once before every wait for input, never while a turn runs; it returns 1 (more to do now: the wait is not entered), 2 (waiting for
+// something: a short wait) or 0 (done: it is not called again). The work is a chunk of tens of milliseconds, so a key is seen at once.
+static int (*bg_step)(void *);
+static void *bg_ctx;
+int term_busy(void) { return idle_busy; }
+void term_bg_set(int (*step)(void *), void *ctx) {
+    bg_step = step;
+    bg_ctx = ctx;
+}
+static int idle_timeout_inner(int timeout_ms);
 static int idle_timeout(int timeout_ms) {
+    if (bg_step && !idle_busy) {
+        const int r = bg_step(bg_ctx);
+        if (r == 0) bg_step = NULL;
+        else if (r == 1) timeout_ms = 0;
+        else if (timeout_ms < 0 || timeout_ms > 20) timeout_ms = 20;
+    }
+    return idle_timeout_inner(timeout_ms);
+}
+// Before a wait: fires the idle callback when the time is up, and returns the poll timeout shortened to the time that is left (timeout_ms < 0: none).
+static int idle_timeout_inner(int timeout_ms) {
     if (idle_s <= 0 || idle_fired || idle_busy) return timeout_ms;
     const double left = idle_s - (idle_now() - idle_t0);
     if (left <= 0) {
