@@ -102,7 +102,7 @@ if [ "$fast" -eq 1 ]; then
     refuse tools_root "need --tui" --tools-root /tmp -p hi
     refuse tools_max "need --tui" --tools-max-calls 3 -p hi
     "$S" --help >"$out/help2.out" 2>&1
-    ! grep -qE -- '(^| )-i[ ,]|--interactive' "$out/help2.out" && grep -qF -- 'section 14): the interactive interface' "$out/help2.out"
+    ! grep -qE -- '(^| )-i[ ,]|--interactive' "$out/help2.out" && grep -qF -- 'docs/runbook/running.md): the interactive interface' "$out/help2.out"
     check "--help no longer lists -i" $?
     SLUICE_TEST_REPL=1 "$S" -m "$NO_MODEL" -i </dev/null >"$out/swi.out" 2>"$out/swi.err"
     grep -qi 'nonexistent' "$out/swi.err" && ! grep -qF "not a user option" "$out/swi.err"

@@ -3,7 +3,7 @@
 
 #include <stdio.h>
 
-// Model profiles: data files, `key = value` lines, `#` comments, `[preset NAME]` sections (profiles/, docs/runbook.md section 12).
+// Model profiles: data files, `key = value` lines, `#` comments, `[preset NAME]` sections (profiles/, docs/runbook/settings.md).
 // Settings are layered (the more specific wins): neutral built-in fallback, architecture profile, the GGUF's general.sampling.*,
 // per-model profile, then a preset (the architecture profile's section, then the per-model profile's section of the same name),
 // then the command line (main.c sets those with settings_set_num). Every value keeps the name of the layer it came from.
@@ -31,7 +31,7 @@ typedef struct {
 
 typedef struct profile profile;
 
-// The config file (docs/runbook.md section 16): the profile syntax with its own keys. The first eight keys are the settings of the PK_ numbers.
+// The config file (docs/runbook/settings.md): the profile syntax with its own keys. The first eight keys are the settings of the PK_ numbers.
 enum {
     CK_TEMP = PK_TEMP, CK_TOP_K, CK_TOP_P, CK_MIN_P, CK_PRESENCE, CK_DRAFT_MAX, CK_CACHE_MIB, CK_THINK,
     CK_MODEL = PK_N_NUM, CK_PRESET, CK_CTX, CK_BATCH, CK_THREADS, CK_DEVICE, CK_MEM_TARGET_GIB, CK_TOOLS, CK_TOOLS_I, CK_TOOLS_MAX_CALLS, CK_TUI_MOUSE, CK_STATUS, CK_IDLE_RELEASE, CK_IDLE_FLOOR_MIB, CK_GROW_BACKGROUND, CK_PRELOAD_HOT,

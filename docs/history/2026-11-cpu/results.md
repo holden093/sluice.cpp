@@ -1,0 +1,410 @@
+# Results: 2026-11 CPU engine (Phases 0 to 8, the sustained run, the final comparison)
+
+> History. This file keeps the measurements of one finished phase as they were written: The CPU engine and its first measurements, 6 to 7 November 2026. The names of that time stay: the binary `engine`, the `ENGINE_*` settings and the step names. For the numbers that hold today, read [results](../../results.md).
+
+Note (Y6): the project is now called sluice (binary `build/sluice`, settings `SLUICE_*`, SYCL the default build, the Vulkan backend removed). The sections below are history and keep the names of their time: the binary `engine` (`build/engine`, `build-sycl/engine`), the `ENGINE_*` settings and the Vulkan backend.
+
+Paths under `docs/roadmap/` in this history are the author's working notes and evidence; they are not published with the repository.
+
+Started 2026-11-06. Reference: llama.cpp commit `669204ee2b9004845b34f26466a91d003edc98aa`.
+
+Model: `models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`.
+
+Defaults from "Questions for the user" in `docs/plan.md`, used unless noted: speed floor 8 tok/s, memory target 16 GiB, no repacked model file, no shader compiler installed, decisions under "Decisions already made" kept.
+
+## Phase 0: Baseline commit
+
+Commit `15bb26e`. Clean build in a new directory:
+
+```sh
+cmake -S . -B build-clean -G Ninja && cmake --build build-clean
+ctest --test-dir build-clean
+tools/build_reference.sh build-clean
+tests/verify_reference.sh models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf build-clean
+```
+
+`ctest`: 1 of 1 passed. Reference test: PASS.
+
+| Metric | Engine | Noise floor |
+|---|---|---|
+| Routing match | 0.8594 | 0.8340 |
+| Min layer cosine | 0.985978 | 0.986164 |
+| Min logit cosine | 0.996071 | 0.995361 |
+| Top token match, 17 steps | 1.0000 | 1.0000 |
+
+## Phase 1: Measure
+
+Added stage and pool timers to `--stats`, `--warm-tokens`, `--bench-fill-context`, the prompts in `tests/data/bench/`, a top-k sampler in `src/sampler.c`, and `tools/bench.py`. Commands: `python3 -I tools/bench.py stages|batch|context 3`. All runs: 8 threads, 3 alternated rounds, median (range). Load was 7-10 throughout, including the user's unrelated test runs, so ranges are wide. llama.cpp ran with `REF_NO_DUMP=1`, since its dump callback splits the graph.
+
+### Generation time per token
+
+Warm, context 1,024 filled, 8.2 GiB cache, 14.47 tok/s (14.07-16.15):
+
+| Stage | ms/token |
+|---|---|
+| DeltaNet | 22.8 |
+| Experts | 21.4 |
+| Attention | 8.0 |
+| I/O (99.0% hit rate) | 5.8 |
+| LM head | 5.4 |
+| Sampling, greedy | 0.4 |
+| Main-thread pool wait, overlaps the above | 13.1 |
+
+- **LM head:** about 8% of a token, or 5.4 ms, against 21.4 ms for routed experts. The dot-count estimate was about half of the experts' work, and it measures closer to a quarter. The optional LM head experiments in Phase 8 are not justified.
+- **Sampling:** top-k costs 0.26 ms per token against 38.25 ms for the full sort it replaced (`build/test_sampler`), which matters for every non-greedy token.
+- **Pool wait:** 13.1 ms per token in this run, medians of 26-79 ms in the realistic runs below, and up to 415 ms in contended runs. Generation is sensitive to other load: code cold ranged from 1.95 to 9.54 tok/s while the pytest runs were active.
+
+### Attention against context
+
+8.2 GiB cache, 60 tokens, warm, using `--bench-fill-context`:
+
+| KV cells | Gen tok/s | Attention ms/token | KV scan ms/token | Hit rate | Peak RSS GiB |
+|---|---|---|---|---|---|
+| 1,024 | 14.47 (14.07-16.15) | 8.0 | 3.1 | 99.0% | 10.11 |
+| 8,192 | 9.11 (8.98-10.29) | 39.5 | 33.3 | 96.8% | 10.28 |
+| 32,768 | 4.87 (4.73-4.91) | 140.7 | 135.4 | 96.9% | 10.75 |
+| 65,536 | 2.81 (2.81-2.88) | 280.2 | 274.6 | 96.8% | 11.37 |
+| 131,072 | 1.49 (1.37-1.59) | 579.6 | 572.8 | 97.4% | 12.62 |
+
+The scan grows linearly, about 4.3 ms per 1,000 cells per token. It dominates beyond about 8K cells.
+
+### Realistic prompts
+
+8.2 GiB cache, context 8,192, stopping at end of turn. Warm means `--warm-tokens 500`.
+
+| Prompt | Prompt tok/s | Gen tokens | Gen tok/s | Gen hit rate | Gen I/O ms/token |
+|---|---|---|---|---|---|
+| code, 32 tokens, cold | 11.47 (7.12-11.58) | 300 | 7.68 (1.95-9.54) | 95.1% | 31.1 |
+| code, warm | 18.74 (18.54-21.01) | 300 | 7.39 (2.22-10.93) | 96.6% | 17.6 |
+| prose, 30 tokens, cold | 10.40 (6.84-10.77) | 300 | 7.11 (6.68-11.42) | 96.8% | 21.8 |
+| prose, warm | 16.60 (15.87-16.83) | 300 | 9.24 (8.41-14.33) | 99.4% | 5.1 |
+| agent, 1,253 tokens, cold | 24.31 (23.40-26.64) | 39 | 8.89 (7.43-9.32) | 90.2% | 33.9 |
+| agent, warm | 26.53 (25.65-28.46) | 39 | 10.88 (8.01-10.89) | 90.3% | 28.8 |
+
+### Batch size
+
+150 prompt tokens, warm. The engine had a 100% hit rate. llama.cpp had a warm page cache.
+
+| Batch size | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|
+| llama.cpp tok/s | 11.47 (10.89-13.20) | 19.52 (17.40-20.58) | 18.89 (17.41-19.38) | 22.89 (22.46-23.67) | 27.44 (26.06-27.55) |
+| Engine tok/s | 17.85 (11.30-18.50) | 22.22 (18.14-25.38) | 23.04 (19.62-28.43) | 23.62 (20.20-30.68) | 26.81 (26.39-34.18) |
+
+The engine's baseline dips at sizes 2 and 4 do not reproduce: it now rises steadily, so they were noise, probably from one run each and cold-I/O subtraction. llama.cpp's 2-to-3 step is inside the overlapping ranges.
+
+### ATTN_SKIP
+
+It skipped only 0.13-0.24% of values, not "most of the cost" as its comment claimed. Speed with it off was within noise (context 1,024: 15.49 against 14.24 tok/s; context 32,768: 4.64 against 4.74). The reference test with it off gave the same four metrics as with it on, to the printed digits, and passed. Removed.
+
+### Small issues
+
+- Fixed: `ec_destroy` unmap, unused `load_ctx.dest`, `ec_acquire` allocation, `vec_softmax` scalar, slow top-8 selection, `model_decode` allocation, `rope_apply` per-head recomputation.
+- Not fixed, on purpose: `vec_sigmoid` stays scalar. A vectorized version gave a minimum layer cosine of 0.968365 against a floor of 0.986164 and failed the reference test. ggml uses libm's `expf` there. Thresholds were not changed.
+
+### Plan revisions from these numbers
+
+- **The 8 tok/s floor limits context to about 8K-10K cells today.** At 32K, generation is 4.87 tok/s. Phase 7's 32K-128K sweep can only pass if the KV scan gets much cheaper.
+- **Added to Phase 5: a KV scan kernel.** Sixteen query heads share two KV heads, and each scans the whole KV separately, converting F16 each time. Handling all queries of a KV head per block of cells should reduce memory traffic and conversion. This is an unmeasured hypothesis, and it must pass the reference test.
+- **Phase 5's pool item stays open.** Pool wait is significant, especially under other load.
+- **Phase 8's optional LM head experiments are dropped**, since the LM head is only about 8% of a token.
+
+## Phase 2: Rollback
+
+Added `model_decode_rows` (snapshots for the last `n_keep` tokens, `h` per output row), `model_row_logits`, `model_rollback`, and `model_state_save`/`model_state_load`. `tests/test_rollback.c` runs on the real model.
+
+| Check | Max logit difference (peak about 13.6) |
+|---|---|
+| Decode [p], [a, b, c], roll back 2, decode [b, c] | 0 |
+| Roll back a whole batch | 0 |
+| Roll back 1 of 3 kept | 0 |
+| Last output row against direct decode | 0 |
+| Middle output row against decoding only that far | 0 |
+| State load, then decode | 0 |
+
+A state whose KV cells were overwritten is refused. Generation with `n_keep` = 0 against the Phase 1 binary, `python3 -I tools/bench.py compare 3`, code prompt, warm, 8.2 GiB cache, load 5-7:
+
+| Binary | Gen tok/s | Prompt tok/s |
+|---|---|---|
+| Phase 1 | 17.07 (16.96-17.84) | 33.16 (31.68-33.38) |
+| Phase 2 | 16.79 (16.52-17.31) | 31.39 (29.68-32.29) |
+
+The difference is within noise. `ctest`, 5 of 5 passed, including the reference test (routing 0.8508 against a 0.8340 floor, layer cosine 0.981601 against 0.986164, logit cosine 0.994497 against 0.995361, top token 1.0).
+
+This quiet-machine run reached 17 tok/s, against 14.5 in Phase 1's context sweep at load 8, so load matters as much as many of the changes under test.
+
+## Phase 3: Prompt reuse
+
+Added `src/prompt_cache.c` and `--prompt-cache FILE`: checkpoints every 128 tokens and at each prompt's end, within a 1 GiB budget, which is 15 checkpoints at about 66 MiB each. When the budget is reached, older checkpoints are spaced more widely. The file has fixed offsets, so a save writes only changed cells and new checkpoints. It carries a model identity and CRC-32C checksums over the header, tokens, every KV cell and every checkpoint.
+
+`tests/test_prompt_cache.c`, real model: logits after reuse, after a changed ending, from the live state and after loading the file all had a max difference of 0 from decoding from scratch. Refused with an error: another model, another version, and a corrupt header, token history, KV cell or checkpoint, and a truncated file. A second save with no changes wrote 0 bytes.
+
+`python3 -I tools/bench.py reuse 3`, agent prompt of 1,252 tokens with its final message changed (the first differing token is number 1181), 8.2 GiB cache, 3 rounds, load about 8. Every process starts with an empty expert cache:
+
+| Setting | Seconds to first token | Prompt s | Tokens reused | Cache file writes GiB |
+|---|---|---|---|---|
+| No cache | 39.66 (39.57-41.60) | 38.60 (38.54-40.60) | 0 | none |
+| Cached | 6.70 (6.24-6.70) | 4.89 (4.81-4.90) | 1,152 | 0.12 |
+
+This is 83% less time to first token. The cached run decoded 100 tokens. Reuse resumes from the latest checkpoint before the change, so up to 127 unchanged tokens can be decoded again. The first run, which fills the file, wrote 0.70 GiB in 0.68 s. `ctest`: 6 of 6 passed.
+
+## Phase 4a: Remember hot experts
+
+Added expert use counts per layer, `--expert-counts FILE` (default `FILE.counts` beside `--prompt-cache`), and `--preload-mib N`, which blocks at startup. A missing counts file starts empty. A corrupt or mismatched file is ignored with a warning, since it is only a hint. `tests/test_cli.sh` covers these, and that preloading does not change the output.
+
+Counts came from one pass over code, prose and agent. `natural` was held out. Fresh process, 300 tokens, 3 rounds, load about 8, `python3 -I tools/bench.py preload_full 3`:
+
+| Prompt, cache, setting | Seconds to first token | Gen tok/s | Gen I/O s | Gen GiB read | Gen hit rate | Peak RSS GiB |
+|---|---|---|---|---|---|---|
+| code, 8.2 GiB, cold | 3.86 (3.41-4.05) | 14.03 (13.71-14.25) | 4.51 (4.29-4.60) | 6.64 | 95.1% | 10.18 |
+| code, 8.2 GiB, preload 8 GiB | 4.35 (3.86-4.37) | 14.68 (13.98-14.85) | 3.52 (3.50-3.58) | 4.93 | 96.3% | 10.19 |
+| code, all experts, cold | 3.31 (3.06-3.32) | 13.11 (12.46-14.15) | 3.98 (3.87-4.46) | 5.70 | 95.8% | 12.03 |
+| code, all experts, preload | 6.86 (6.16-8.42) | 15.24 (14.73-15.53) | 0.00 | 0.00 | 100.0% | 15.57 |
+| prose, 8.2 GiB, cold | 3.81 (3.63-4.02) | 13.97 (13.15-14.52) | 3.08 (3.02-3.14) | 4.24 | 96.8% | 10.04 |
+| prose, 8.2 GiB, preload 8 GiB | 4.32 (4.10-4.40) | 14.07 (13.77-15.42) | 2.01 (1.87-2.04) | 2.41 | 98.2% | 10.12 |
+| prose, all experts, cold | 3.30 (3.26-3.30) | 13.68 (13.25-14.19) | 2.88 (2.86-2.96) | 4.21 | 96.9% | 10.57 |
+| prose, all experts, preload | 6.69 (5.73-7.21) | 14.01 (13.97-17.42) | 0.00 | 0.00 | 100.0% | 15.57 |
+| natural, 8.2 GiB, cold | 4.29 (4.00-4.37) | 13.35 (13.21-15.08) | 3.12 (2.77-3.13) | 3.92 | 97.1% | 10.10 |
+| natural, 8.2 GiB, preload 8 GiB | 4.77 (4.47-4.85) | 15.03 (13.59-15.39) | 2.43 (2.39-2.46) | 3.28 | 97.5% | 10.16 |
+| natural, all experts, cold | 3.58 (3.52-3.64) | 14.62 (13.20-15.18) | 2.72 (2.72-2.91) | 3.89 | 97.1% | 10.71 |
+| natural, all experts, preload | 6.46 (5.93-7.65) | 15.84 (14.36-16.69) | 0.14 (0.12-0.16) | 0.08 | 99.9% | 15.69 |
+
+**The check is met only with the full cache.** At 8.2 GiB, generation I/O falls 22-35%, short of the required half. An earlier 6 GiB preload gave 11-25% in `build/bench/preload.md`. With all experts resident (13.53 GiB, `--cache-mib 16000`), I/O falls to about zero, at a cost of 15.6 GiB RSS and 3-4 s more startup.
+
+At 8.2 GiB a frequency count does not reach the target, because cold reads are mostly a long tail of rarely used experts. It also barely pays: about 0.5 s more to first token against about 1 s less generation I/O over 300 tokens. Preload stays opt-in. Its clear use is a whole-model preload when 15.6 GiB is acceptable.
+
+Preload reached about 3-4.2 GB/s (6 GiB in 1.05 s when quiet), against 1.5-1.6 GB/s for generation misses. Generation misses read few experts at a time.
+
+## Phase 4b: Eviction policy
+
+Traces came from `--dump-experts` on code, prose and agent, 300-token limit, then `python3 -I tools/sim_cache.py trace.experts:N:512`. The real run and the LRU simulation agree to the printed digit at all nine points, so the 1-point check passes:
+
+| Prompt | Cache MiB | Real LRU gen | Sim LRU gen | Sim LFU gen | Sim hybrid gen | Real LRU prompt | Sim LRU prompt |
+|---|---|---|---|---|---|---|---|
+| code | 2048 | 68.9% | 68.9% | 69.4% | 72.2% | 0.0% | 0.0% |
+| code | 4096 | 86.1% | 86.1% | 84.8% | 86.1% | 0.0% | 0.0% |
+| code | 8192 | 95.1% | 95.1% | 95.2% | 95.2% | 0.0% | 0.0% |
+| prose | 2048 | 77.7% | 77.7% | 77.6% | 79.7% | 0.0% | 0.0% |
+| prose | 4096 | 91.7% | 91.7% | 92.0% | 92.2% | 0.0% | 0.0% |
+| prose | 8192 | 96.8% | 96.8% | 96.8% | 96.8% | 0.0% | 0.0% |
+| agent | 2048 | 66.7% | 66.7% | 64.3% | 67.6% | 11.1% | 11.1% |
+| agent | 4096 | 82.6% | 82.6% | 81.2% | 80.9% | 20.8% | 20.8% |
+| agent | 8192 | 91.7% | 91.7% | 94.4% | 91.7% | 41.5% | 41.5% |
+
+**No policy qualifies, so LRU stays.** At 4.5 GiB the best gain is hybrid on prose, +0.5 points, against the required 3. Hybrid's larger gain, +3.3 on code, is at 2.7 GiB, which is not the gate. Agent at 8.2 GiB gets +2.7 with LFU, but with 39 generated tokens and a loss of 1.4 at 4.5 GiB.
+
+Hot sets differ by task. Across code and prose, 3,562 of 8,275 distinct experts used in generation are common (Jaccard 0.430). The hottest experts overlap very little: Jaccard 0.003 for the top 10%, 0.034 for the top 25%, 0.154 for the top 50%. In the code trace, 500 experts cover 45.6% of uses, 2,000 cover 78.3% and 4,500 cover 96.0%, and 1,051 of 6,725 are used once. This explains the limited preload gain in Phase 4a.
+
+## Phase 5: Prompt kernels
+
+**Machine state: from about 01:30 on 2026-11-07 the CPU was power-limited.** The battery reads 0% (critical, 6.3 V, charging at 1.7 W), and cores ran near 2.2 GHz under load. Phase 2's generation run reached 17 tok/s, and the same binary now reaches about 9. Alternated comparisons below are valid against each other, but absolute numbers are low and must be re-measured.
+
+Changes:
+- `IQ3_S` uses a hardware gather rather than scalar grid lookups. Integer results are identical.
+- Four-input kernels for `IQ3_S`, `IQ4_XS` and `Q8_0` decode a weight row once. Used only with 4 or more inputs, so single-token generation keeps the single dots. `Q6_K` has none: it appears only in 3 of 40 layers' down projections.
+- KV scan: all 8 query heads of a KV head scan together, split by cells and value slices across threads when there are few tokens. The KV is stored as `[head][cell]` for keys and `[head][slice][cell]` for values, so reads are contiguous.
+
+Rejected: swapping row and token loops alone gave 32.85 (32.01-33.69) against 33.94 (31.32-36.56) tok/s, no gain, so reverted. Cache misses on weights were not the bottleneck. The polynomial `exp` in the attention softmax gave a minimum layer cosine of 0.978297 against a required 0.981164 and failed the reference test. With libm `expf`, all four metrics equal the previous run exactly, which also confirms the other changes are exact.
+
+`tests/test_kernels.c`: every new kernel equals the single-input one exactly on random and edge-case data.
+
+| Kernel | Single, ns per result | Four inputs, ns per result | Speedup |
+|---|---|---|---|
+| `Q8_0`, 2048 | 82 | 58 | 1.40x |
+| `IQ3_S`, 2048 | 155 | 68 | 2.28x |
+| `IQ4_XS`, 512 | 22 | 13 | 1.60x |
+
+Against the Phase 4 binary, 3 alternated rounds, power-limited, load 9:
+
+| Measure | Phase 4 | Phase 5 | Change |
+|---|---|---|---|
+| Long prompt tok/s, 1,314 tokens, warm | 19.37 (19.28-21.69) | 29.71 (29.61-30.62) | +53% |
+| Experts in that prompt, s | 36.04 | 17.07 | -53% |
+| DeltaNet in that prompt, s | 19.78 | 17.36 | -12% |
+| Generation tok/s, 4K context, warm | 8.46 (8.01-8.57) | 9.24 (8.27-9.43) | +9% |
+| Gen tok/s, 8K cells | 5.78 (5.71-6.49) | 6.45 (6.33-7.01) | +12% |
+| Gen tok/s, 32K cells | 3.06 (2.95-3.12) | 4.28 (4.24-4.28) | +40% |
+| Gen tok/s, 128K cells | 1.05 (1.03-1.05) | 1.83 (1.82-1.85) | +74% |
+
+**The 40 tok/s target is not confirmed.** The measured 29.71 tok/s was power-limited. The same long prompt reached 36.88 tok/s on the Phase 4 binary before the limit, so the target looks reachable, but that is a projection and needs a healthy run.
+
+Pool overhead: no change made. Waking workers costs about 0.3-0.5 ms per token. Pool wait comes from imbalance between P and E cores and from other load, which a cheaper dispatch would not fix.
+
+Reference test: PASS (routing 0.8508 against 0.8340, layer cosine 0.981601 against 0.986164, logit cosine 0.994497 against 0.995361, top token 1.0).
+
+## Phase 6: Prompt I/O
+
+Machine still power-limited (battery 0%, about 2.2 GHz). Long prompt, 1,314 tokens, cold. Foreground is the Phase 5 binary. Background adds 8 reader threads loading all of the next layer's non-resident experts while the current layer computes, in batches of 128 tokens or more. `python3 -I tools/bench.py prompt_io 3`, alternated, load 8-12:
+
+| Cache, batch | Reader | Prompt s | Main thread I/O wait s | GiB read | Hit rate | Read GB/s |
+|---|---|---|---|---|---|---|
+| 2.7 GiB, 512 | foreground | 52.11 (48.84-52.33) | 9.47 | 26.57 | 10.2% | 3.01 |
+| 2.7 GiB, 512 | background | 51.33 (49.67-52.03) | 0.52 | 37.87 | 7.9% | 1.63 |
+| 4.5 GiB, 512 | foreground | 50.47 (49.98-50.72) | 8.19 | 23.88 | 19.4% | 3.13 |
+| 4.5 GiB, 512 | background | 50.42 (50.34-51.51) | 0.56 | 34.24 | 16.1% | 1.59 |
+| 8.2 GiB, 512 | foreground | 48.39 (48.26-61.91) | 6.20 | 17.62 | 40.6% | 3.05 |
+| 8.2 GiB, 512 | background | 50.50 (50.06-50.80) | 0.95 | 26.81 | 32.6% | 1.58 |
+| 8.2 GiB, 2048 | foreground | 51.31 (50.34-51.52) | 4.16 | 11.88 | 0.0% | 3.07 |
+| 8.2 GiB, 2048 | background | 52.59 (52.16-53.02) | 0.75 | 13.68 | 0.0% | 1.55 |
+
+Foreground read rates are computed from the table's GiB and I/O seconds.
+
+**The background reader is rejected: it does not improve prompt time.** It removes the wait, but reads 15-52% more data, evicts experts that would have been hits, and competes with the pinned compute threads for all 8 cores, which holds it to about 1.6 GB/s. The code is kept on the local branch `phase6-background-reader`.
+
+**The 3.5 GB/s target is missed**, at about 3.0-3.1 GB/s with the CPU limit and load 8-12. A single run at lower load reached 3.38 GB/s, and Phase 4a's preload reached about 6 GB/s when quiet, so the drive is not the limit.
+
+Other items:
+- Item 2, evicting a layer's prompt-loaded experts after use: already the behaviour, since batch-loaded experts go to the cold end of the LRU list. No change.
+- Item 3, batch size: 2048 reads 11.88 GiB against 17.62-26.57 at 512, for the same prompt time, within noise, and 0.24 GiB more RSS. The default stays 512.
+- Item 4, repacked model file: **not created**, which needs the user's approval. I/O is at most 19% of prefill, so even a large rate gain would save little. I do not recommend it.
+
+Reference test: unchanged, since no main-branch code changed in this phase. No prompt time improvement was achieved, so this phase's check is not met.
+
+## Phase 7: Memory governor and context growth
+
+Added `src/governor.c`, `--mem-target-gib`, a resizable expert cache (`ec_set_slots`, which returns evicted memory to the system), and context growth up to `-c`, with a clean stop and a message when full. `tests/test_governor.c` scripts the decisions. `tests/test_expert_cache.c` covers shrink and grow on the synthetic file, including returned memory and correct data after regrowth. Defaults recorded: speed floor 8 tok/s, memory target 16 GiB.
+
+Context sweep, power-limited (see Phase 5), 16 GiB target, warm, 60 tokens, KV filled with copies, `python3 -I tools/bench.py sweep 3`, load 8-9:
+
+| KV cells | Gen tok/s | Gen hit rate | Gen I/O s | Peak RSS GiB | Lowest cache budget GiB | Shrinks | Attention ms/token |
+|---|---|---|---|---|---|---|---|
+| 8,192 | 5.45 (5.28-6.47) | 97.9% (85.6-97.9) | 1.65 | 11.13 | 13.81 (3.63-13.81) | 0 (0-6) | 45.5 |
+| 16,384 | 5.34 (4.89-5.43) | 98.3% (92.9-98.3) | 0.80 | 11.16 | 13.65 (5.64-13.65) | 0 (0-4) | 76.0 |
+| 32,768 | 4.06 (3.97-4.23) | 97.8% | 0.78 | 11.60 | 13.34 | 0 | 128.9 |
+| 65,536 | 2.64 (2.57-2.89) | 96.3% (88.7-97.8) | 1.87 | 11.84 | 6.51 (4.47-12.71) | 3 (0-5) | 242.0 |
+| 98,304 | 2.30 (2.21-2.36) | 98.4% (93.4-98.4) | 1.32 | 12.71 | 9.67 (5.58-9.67) | 1 (1-4) | 322.2 |
+| 131,072 | 1.79 (1.75-1.81) | 91.9% (88.9-94.0) | 1.93 | 12.91 | 4.46 (2.86-5.58) | 5 (4-7) | 437.4 |
+
+All sizes stay well under the memory target. Shrinks with no competing program come from system pressure readings, so the governor sometimes gives up cache without a clear need. Its 5% threshold on `full avg10` may be too sensitive on this machine, where that value often rises when swap is in use.
+
+**Recommended default context: not settled.** No filled size reached the 8 tok/s floor while power-limited, not even 8,192 cells. Filled cells are copies, so real attention could behave differently. On a healthy machine the same ratio as Phase 2's run (17 against about 9 tok/s) would put about 32K cells near the floor, which is a projection. The default stays 32,768 until a healthy run decides it.
+
+Stress run: engine at a 16 GiB target generating 1,500 tokens, with `tools/memhog.py 1.2 90` taking 20 GiB alongside it, ending with `MemAvailable` near 2 GiB:
+
+| Measure | Result |
+|---|---|
+| Engine exit | Normal (`rc=0`), and the hog finished too. A search of the kernel log for OOM messages returned nothing |
+| Lowest cache budget | 1.25 GiB, the minimum, with 12 shrinks and 25 grows |
+| Peak RSS | 13.06 GiB |
+| Generation | 5.40 tok/s overall, 76.0% hit rate, 158.30 GiB read |
+| Peak memory pressure, `full avg10` | 11.12% |
+
+**The "no significant pressure" part of the check is not clearly met.** Pressure peaked at 11.12% while the hog was faulting in 20 GiB. It started at 2.66% before the hog began and read 0.00 during the hold and after the release, so it was transient, but it was not absent.
+
+## Phase 8: MTP
+
+Steps 1-3 done. Added `Q3_K`, `Q4_K` and `BF16` kernels (`tests/test_kernels.c` compares them with scalar versions that follow ggml's generic code), the head with fully resident experts, catch-up on accepted rows only, `--draft-max`, `--draft-p-min` (default 0, as in llama.cpp), `--dump-mtp`, and head KV and pending `h` in saved prompt state. `tools/ref_mtp.cpp` drives llama.cpp's MTP context, and `tests/compare_mtp.py` compares per step.
+
+Head against llama.cpp, 3 draft steps per token, 12 steps:
+
+| Metric | Engine | Noise floor |
+|---|---|---|
+| Min `h` cosine | 0.697200 | 0.692087 |
+| Min logit cosine | 0.837718 | 0.833618 |
+| Top token match | 0.8333 | 0.7500 |
+
+Result: PASS. The noise floor itself is wide here. Greedy output with `--draft-max` 1 and 3 is byte-identical to `--draft-max 0` in `tests/test_cli.sh`.
+
+Acceptance against the llama.cpp table, 300 tokens:
+
+| Draft length | Code, engine | Code, llama.cpp | Prose, engine | Prose, llama.cpp |
+|---|---|---|---|---|
+| 1 | 91.0% (142/156) | 90% | 74.9% (128/171) | 70% |
+| 2 | 85.5% (188/220) | 83% | 62.9% (166/264) | 59% |
+| 3 | 77.4% (209/270) | 75% | 52.6% (183/348) | 44% |
+
+Five of six are within the required 5 points. **Prose at length 3 misses, at +8.6 points.** The engine accepts more than the reference there. The cause was not investigated.
+
+Decision table, `python3 -I tools/bench.py mtp 3`, power-limited, load 8-10, gen tok/s:
+
+| Prompt, cache, start | Off | 1 | 2 | 3 | Best gain |
+|---|---|---|---|---|---|
+| code, 8.2 GiB, cold | 7.73 (7.20-7.76) | 8.14 (7.69-8.21) | 8.43 (7.62-8.44) | 8.88 (8.52-9.11) | +14.9% |
+| code, 8.2 GiB, warm | 8.11 (8.08-8.17) | 8.31 (8.19-8.33) | 8.59 (8.49-8.63) | 9.27 (9.09-9.27) | +14.3% |
+| code, 4.5 GiB, cold | 6.52 (6.43-6.56) | 7.07 (6.89-7.11) | 7.38 (7.32-7.40) | 7.99 (7.97-8.03) | +22.5% |
+| code, 4.5 GiB, warm | 6.56 (6.55-6.58) | 7.12 (7.08-7.16) | 7.33 (7.30-7.42) | 7.91 (7.84-7.96) | +20.6% |
+| prose, 8.2 GiB, cold | 8.43 (8.21-8.51) | 8.14 (8.08-8.15) | 7.79 (7.65-7.82) | 7.95 (7.81-8.02) | -3.4% |
+| prose, 8.2 GiB, warm | 9.91 (9.88-9.98) | 8.88 (8.49-8.93) | 8.26 (8.23-8.28) | 8.41 (8.25-8.43) | -10.4% |
+| prose, 4.5 GiB, cold | 7.25 (7.19-7.28) | 7.06 (7.04-7.14) | 6.81 (6.77-6.85) | 6.93 (6.88-6.94) | -2.6% |
+| prose, 4.5 GiB, warm | 7.33 (7.28-7.41) | 7.10 (7.08-7.17) | 6.74 (6.63-6.78) | 6.93 (6.82-6.96) | -3.1% |
+
+**Go/no-go: NO-GO.** At 8.2 GiB the best fixed length gains 14-15% on code against the required 25%, and every length loses on prose. MTP stays behind `--draft-max`, off by default, and step 5 is skipped.
+
+Why, in ms per token, 8.2 GiB, warm:
+
+| Stage | Code, off | Code, 3 | Prose, off | Prose, 1 | Prose, 3 |
+|---|---|---|---|---|---|
+| Experts | 33.9 | 34.2 | 31.2 | 34.3 | 41.4 |
+| DeltaNet | 41.1 | 24.9 | 37.2 | 35.4 | 30.5 |
+| Attention | 10.5 | 5.4 | 9.6 | 9.5 | 6.4 |
+| Shared | 5.7 | 3.5 | 5.2 | 5.1 | 4.5 |
+| LM head | 11.5 | 9.8 | 12.5 | 10.6 | 9.6 |
+| MTP head | 0 | 11.2 | 0 | 8.5 | 14.7 |
+| I/O | 15.5 | 13.6 | 0.2 | 3.7 | 4.7 |
+
+Batching saves on DeltaNet and attention, but routed experts barely gain, since tokens in a short batch rarely share experts, and they get worse with rejected rows. The MTP head adds 8-15 ms per token. These gains and losses come from one power-limited run, and llama.cpp's larger gains in the baseline table started from a lower base and tiled kernels. A healthy re-run could shift the result, but a 10-point swing would be needed on code alone.
+
+Other steps:
+- **Smaller head pool:** not run as a real pool. The head used 190 of 256 experts on code and 206 on prose in 300 tokens, so a pool could save at most about 0.1 GiB, or 26% of 0.4 GiB. The default stays fully resident. This is an estimate from use counts, not the measurement the plan asks for.
+- **Step 5, adaptive drafting:** skipped by the go/no-go.
+- **Step 6, repeat at long context:** not run. `--bench-fill-context` copies cells, so a draft's acceptance there is meaningless, and a real long prompt is impractical while drafting is off by default.
+- **Optional experiments:** the LM head ones were already dropped in Phase 1. The others were not tried.
+
+## Phase 7 sustained run: cut short by power loss
+
+`python3 -I tools/bench_sustained.py 2 build/bench/sustained.log --mem-target-gib 16`: repeated 1,000-token runs on the code prompt, context 2,048. **The laptop ran out of charge at about 66.5 minutes, so this is not the required 2 hours.** All 33 logged runs succeeded.
+
+| Minutes | Gen tok/s, median (range) | Temp C | Hit rate | Max RSS GiB | Max `full avg10` |
+|---|---|---|---|---|---|
+| 2-23 | 8.55 (7.68-8.81) | 49-57 | 98.2% | 14.39 | 4.3 |
+| 25-45 | 8.85 (8.39-8.92) | 49-58 | 98.2% | 14.39 | 0.4 |
+| 47-66 | 8.82 (8.72-8.92) | 49-58 | 98.2% | 14.39 | 0.6 |
+
+Speed was flat and showed no decline. This was under the power limit, so it says little about thermal throttling at full power.
+
+The cause of the limit: the battery read 0% and critical at 6.3 V and charged at only 1.7 W, so the machine was running at the edge of its supply. After the restart it charged at 30 W. Why the charging rate changed is unknown. Reported as a machine problem for the user to check.
+
+## Final comparison
+
+**All of this was measured power-limited, on the 2026-11-07 run.** `python3 -I tools/bench.py final 3`, 8 threads, 3 alternated rounds, median (range), load 7-9, package 48-58 C. All runs generate past end of turn so both engines do identical work. Each process starts with an empty expert cache, and llama.cpp had a warm page cache.
+
+Long prompt, 1,314 tokens, then 300 tokens:
+
+| Engine | Expert cache | Peak RSS GiB | Prompt tok/s | Gen tok/s | Gen hit rate |
+|---|---|---|---|---|---|
+| llama.cpp | n/a | 17.05, includes the mapped model file | 37.07 (36.03-42.33) | 6.92 (6.88-7.52) | n/a |
+| Engine | all experts, `--cache-mib 16000` | 14.71 | 25.95 (23.68-26.75) | 8.38 (8.13-8.40) | 99.5% |
+| Engine | 8.2 GiB | 10.16 | 26.92 (26.19-27.79) | 7.17 (6.87-7.24) | 95.1% |
+| Engine | 4.5 GiB | 6.50 | 26.74 (25.85-26.78) | 5.91 (5.86-5.94) | 83.0% |
+| Engine | 2.7 GiB | 4.69 | 26.40 (26.09-26.80) | 5.27 (5.24-5.27) | 70.0% |
+
+Short prompts, 300 tokens:
+
+| Prompt | llama.cpp prompt tok/s | llama.cpp gen tok/s | Engine prompt tok/s, 8.2 GiB | Engine gen tok/s, 8.2 GiB | Gen hit rate | Engine RSS GiB |
+|---|---|---|---|---|---|---|
+| code | 20.39 (19.87-20.51) | 7.41 (7.39-7.51) | 12.73 (11.91-13.07) | 7.67 (7.49-8.08) | 95.1% | 10.24 |
+| prose | 19.11 (18.95-19.20) | 7.52 (7.51-7.52) | 11.78 (10.59-12.37) | 8.29 (7.73-8.62) | 96.8% | 10.11 |
+| natural | 19.65 (18.83-21.35) | 7.47 (7.19-7.50) | 11.85 (10.99-12.77) | 8.20 (7.98-8.54) | 97.1% | 10.16 |
+
+Engine short-prompt speed includes reading experts from NVMe, and llama.cpp's has no equivalent cost with its warm page cache.
+
+### The four goals
+
+| Goal | Result | Basis |
+|---|---|---|
+| Generation speed | **Met, by a modest margin.** | +21% with all experts cached (8.38 against 6.92), +4% on the long prompt at 8.2 GiB (within noise), +3-10% on short prompts at 8.2 GiB. Below 8.2 GiB the engine is slower |
+| Prompt processing | **Not met for a first read.** Met for repeats. | First read: 26-27 against 37 tok/s on the long prompt, 12-13 against 19-20 on short prompts, which are cold. A repeated prompt with a changed ending: 39.66 to 6.70 s to first token with `--prompt-cache`. llama.cpp's own reuse was not measured |
+| Memory pressure | **Met.** | A chosen RSS from 4.69 GiB, locked memory, and a governor that shrank to its minimum under a 20 GiB competitor without failing. llama.cpp's 17.05 GiB counts its mapped file, which the kernel can reclaim, so the figures are not directly comparable. Pressure peaked at 11.12% in that stress run |
+| Stability | **Not shown.** | 33 of 33 runs succeeded and speed stayed flat for 66.5 minutes, but the 2-hour run did not finish, and it ran power-limited |
+
+### Plan checks not met or left open
+
+- Phase 4a: generation I/O falls by half only with all experts cached, not at 8.2 GiB.
+- Phase 5: 40 tok/s target not confirmed. A warm run under the power limit reached 29.71.
+- Phase 6: 3.5 GB/s not reached, about 3.0-3.1 GB/s, and no prompt time gain.
+- Phase 7: no recommended default context, since nothing reached the floor while power-limited. Stress pressure was not zero. Sustained run incomplete.
+- Phase 8: go/no-go failed. Prose acceptance at length 3 is 8.6 points above the reference, outside the 5-point check. A real smaller head pool and the long-context rerun were not run.
+- Phase 9: go/no-go failed. The GPU scan is 5.4x faster alone, but the estimated generation gain under concurrent load is +28% with a -17% to +121% spread, prefill gets slower with the GPU busy, and sustained speed did not hold. Not integrated. The whole forward pass on the GPU, `--gpu`, later passed: see "GPU backend".
+
+## User decisions after the final comparison
+
+On 2026-11-07 the user decided: no full re-measurement, the iGPU trial goes ahead using podman for any missing tool, and no repacked model file for now. The trial is handed to a new agent, with its brief in `docs/next-agent-prompt.md`.

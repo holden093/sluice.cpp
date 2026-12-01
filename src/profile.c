@@ -317,7 +317,7 @@ void settings_apply_gguf(settings *st, const gguf *g) {
     }
 }
 
-// ---- the config file (docs/runbook.md section 16): the profile syntax with its own keys and [model NAME] sections
+// ---- the config file (docs/runbook/settings.md): the profile syntax with its own keys and [model NAME] sections
 
 // Limits: the whole-number keys fit an int (the values are converted without overflow), cache_mib and mem_target_gib are far above any memory, draft_max is the model's limit.
 #define CKEY(id, nm, ...) [id] = {nm, __VA_ARGS__}
@@ -506,7 +506,7 @@ int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const ch
         size_t n = (size_t)snprintf(err, errsz, "no profile for architecture '%s' (looked for %s in:", arch, arch_label);
         for (int i = 0; i < n_dirs && n < errsz; i++) n += (size_t)snprintf(err + n, errsz - n, " %s", dirs[i]);
         if (!n_dirs && n < errsz) n += (size_t)snprintf(err + n, errsz - n, " no directory");
-        if (n < errsz) snprintf(err + n, errsz - n, "); a model of this architecture needs a profile, see docs/runbook.md section 12");
+        if (n < errsz) snprintf(err + n, errsz - n, "); a model of this architecture needs a profile, see docs/runbook/settings.md");
         goto done;
     }
     snprintf(path, sizeof path, "%s/%s", model_dir, arch_label);

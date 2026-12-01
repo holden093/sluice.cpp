@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Soak test of a piped `sluice -i` session: many turns, leak and drift checks (docs/dev/tools.md, docs/runbook.md section 13).
+"""Soak test of a piped `sluice -i` session: many turns, leak and drift checks (docs/dev/tools.md, docs/runbook/running.md).
 
   tools/soak.py --sluice build/sluice --model M.gguf --csv out.csv --turns 500 --reset-every 50 [--memhog 6] -- [sluice flags]
 

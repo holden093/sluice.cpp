@@ -37,10 +37,10 @@ cmp -s "$out/default.out" "$out/off.out"
 check "-i without --tools and with --tools off print the same" $?
 
 [ "${TOOLS_MODEL_QUICK:-}" = 1 ] && exit $fail # the prompt checks only (mutation runs)
-printf '/tool read_file path=docs/runbook.md\n/tool read_file path=.git/config\n/tool read_file path=/etc/passwd\n' | "$S" "${base[@]}" -i -n 2 --think off --tools ask --tools-root "$root" >"$out/ask.out" 2>"$out/ask.err"
+printf '/tool read_file path=docs/runbook/running.md\n/tool read_file path=.git/config\n/tool read_file path=/etc/passwd\n' | "$S" "${base[@]}" -i -n 2 --think off --tools ask --tools-root "$root" >"$out/ask.out" 2>"$out/ask.err"
 grep -q "not allowed without a terminal" "$out/ask.out" && ! grep -q "root:" "$out/ask.out" && grep -q "refused" "$out/ask.out"
 check "-i --tools ask piped: calls that need approval are denied, /etc/passwd refused" $?
-printf '/tool read_file path=docs/runbook.md max_lines=3\n/tool read_file path=.git/config\n/tool find_files pattern=term.[ch]\n/tool nonsense\n' | "$S" "${base[@]}" -i -n 2 --think off --tools auto --tools-root "$root" >"$out/auto_tool.out" 2>"$out/auto_tool.err"
+printf '/tool read_file path=docs/runbook/running.md max_lines=3\n/tool read_file path=.git/config\n/tool find_files pattern=term.[ch]\n/tool nonsense\n' | "$S" "${base[@]}" -i -n 2 --think off --tools auto --tools-root "$root" >"$out/auto_tool.out" 2>"$out/auto_tool.err"
 grep -q "^\[tool 1\] ran: " "$out/auto_tool.out" && grep -q "not allowed without a terminal" "$out/auto_tool.out" && grep -q "^src/term.c$" "$out/auto_tool.out" && grep -q "unknown tool" "$out/auto_tool.out"
 check "-i --tools auto piped: /tool runs inside the root, asks (denied) for .git/config, finds files, errors are results" $?
 
@@ -54,7 +54,7 @@ printf '%s\n' "$task2" | "$S" "${base[@]}" -P coder -i --tools auto --tools-root
 [ "$(grep -c '^\[tool [0-9]*\] ran' "$out/limit.out")" -eq 1 ] && grep -q '^\[tool [0-9]*\] refused' "$out/limit.out" && ! tail -n 6 "$out/limit.out" | grep -q '<tool_call>' && [ -n "$(tail -n 3 "$out/limit.out" | tr -d '[:space:]')" ]
 check "--tools-max-calls 1: one call runs, the next one gets the limit error, and an answer follows (no raw call at the end)" $?
 # a result that does not fit the context is cut to what fits and the turn goes on
-printf '%s\n' 'Use read_file to read docs/runbook.md with max_lines=400 and tell me its first heading.' | "$S" -m "$model" -P chat --temp 0 -c 3000 --cache-mib 4096 --stats -i --tools auto --tools-root "$root" --think off >"$out/fit.out" 2>"$out/fit.err"
+printf '%s\n' 'Use read_file to read docs/runbook/running.md with max_lines=400 and tell me its first heading.' | "$S" -m "$model" -P chat --temp 0 -c 3000 --cache-mib 4096 --stats -i --tools auto --tools-root "$root" --think off >"$out/fit.out" 2>"$out/fit.err"
 grep -q 'cut to fit the context' "$out/fit.err" && ! grep -q 'does not fit' "$out/fit.err" && grep -q '^\[tool 1\] ran' "$out/fit.out" && ! tail -n 4 "$out/fit.out" | grep -q '<tool_call>' && tail -n 4 "$out/fit.out" | grep -qi 'runbook'
 check "a result that does not fit the context (-c 3000) is cut to fit, the model answers" $?
 exit $fail

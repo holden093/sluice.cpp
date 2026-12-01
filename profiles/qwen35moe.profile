@@ -1,5 +1,5 @@
 # sluice architecture profile for general.architecture = qwen35moe (Qwen3.6-35B-A3B and relatives).
-# Data, not code: docs/runbook.md section 12 describes the format, the layers and how to override a value per model.
+# Data, not code: docs/runbook/settings.md describes the format, the layers and how to override a value per model.
 # Lines are `key = value`; `#` starts a whole-line comment; string values understand \n, \t and \\.
 
 # --- chat template (the GGUF's tokenizer.chat_template, as one user turn with no system prompt)
@@ -52,7 +52,7 @@ think = on
 cache_mib = 8192
 
 # --- presets (-P NAME / --preset NAME): unsloth's recommended settings for this model, MTP drafting and the cache size from the
-# power and cache sweep (docs/runbook.md section 11).
+# power and cache sweep (docs/runbook/memory.md).
 [preset coder]
 think = on
 temp = 0.6

@@ -1,0 +1,76 @@
+# Runbook: Troubleshooting
+
+Find your symptom first. If you have an exact error message, go to [Troubleshoot](#troubleshoot) at the end of this page.
+
+## Symptoms
+
+### The program is slow
+
+1. Find out whether the run is warm or cold. The first prompt after the start reads experts from the SSD, so it is slower. Send the same prompt again. If the second one is much faster, the cold cache was the cause. See [Slow first answer](#the-first-answer-is-slow).
+2. Make sure that the load of the computer is low. Run `uptime`. A load average above 2 before the run means that other programs take CPU time and memory bandwidth. Close them or wait. The numbers in [results](../results.md) were measured with a load below 2 at the start.
+3. Read the power limit. Run `cat /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw /sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw`. The lower value wins. At 20 W, an 8K prompt is about 25% slower than at 30 W. See [Recommended settings](memory.md#recommended-settings-power-cap-and-cache-and-the-power-sweep) to set the cap.
+4. Read the size of the expert cache. Run with `--stats` and look at the hit rate of the cache. A small cache gives slow generation: 13 tok/s with 4 GiB, 20 tok/s with 8 GiB, 26 tok/s with 12 GiB. If the memory allows it, raise `--cache-mib` (one-shot runs) or `--mem-target-gib` (interactive runs). See [Choose the memory settings](memory.md#choose-the-memory-settings).
+5. Make sure that the GPU is in use. The start-up lines name the device. If they say `decoding on the CPU`, see [The GPU is not found](#the-gpu-is-not-found).
+
+### The program is killed for memory
+
+Symptoms: the program ends with `Killed`, the terminal closes, or `journalctl --user` says `The kernel OOM killer killed some processes`.
+
+1. Read the memory limit of the place where the program runs. In a systemd scope or a container, run `cat /sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/self/cgroup)/memory.max`. A number there is the memory that the program has, whatever the computer has free.
+2. Read the target. With `--mem-target-gib`, the program keeps its own size near that number. A target above 75% of the cgroup limit is lowered with a warning. The cgroup also counts memory that the program does not count (the GPU runtime and the kernel), about 2 GiB more.
+3. Lower the cache. Use `--mem-target-gib 12` or a fixed `--cache-mib 4096`. A fixed `--cache-mib` is never lowered by the governor, so choose a value that fits.
+4. Lower the context (`-c`) and the batch (`-b`). The KV cache takes about 20 KiB per token of context.
+5. Close other large programs. The desktop with a browser can use 9 to 12 GiB.
+6. Look at `memory by kind` in `--stats` (or `/stats`). It shows where the memory is.
+
+### The GPU is not found
+
+The program prints `note: no SYCL GPU (...), decoding on the CPU` and runs on the CPU.
+
+1. Make sure that the GPU device exists. Run `ls /dev/dri/renderD*`.
+2. Make sure that Level Zero lists the GPU. Run `/opt/intel/oneapi/compiler/latest/bin/sycl-ls`. It must list a `level_zero:gpu` device. If it does not, install the Level Zero loader and the Intel compute runtime for your system.
+3. Make sure that the build has the GPU backend. A binary built with `-DSLUICE_SYCL=OFF` has none and prints `this build has no GPU backend`. Build again without that option and with oneAPI installed. See [Build](setup.md#build).
+4. Read the device code target. It is built for Lunar Lake (`SLUICE_SYCL_TARGET`, `intel_gpu_lnl_m`). On another GPU, configure with an empty `-DSLUICE_SYCL_TARGET=` (the device code is then built at run time).
+5. The variable `SLUICE_TEST_ALLOW_NO_GPU=1` is for the tests only. It lets the test `gpu_present` pass on a machine without a GPU. Do not set it to run the program.
+
+### The first answer is slow
+
+1. In `--tui` and `-i`, the first prompt after the start is cold. The preload fills the cache with the most used experts in the first seconds. With it, a prompt of 1,314 tokens takes about 2.5 s after the interface is ready for 12 s. Without it, the same prompt takes 4.3 s. A prompt sent at the moment that the interface is ready takes 4.3 s too.
+2. Make sure that the preload is on. `--preload-hot on` turns it on. The line `preload: X GiB of the hot list in Y s` shows with `SLUICE_TEST_IDLE_LOG=1`. If the hot list file is missing, the program prints a warning.
+3. After the idle time (300 s by default), the program gives the cache back. The first message after that waits about 1.3 s for the regrow, and the preload does not run again. Set `--idle-release 0` to never release the cache, or a larger number of seconds.
+4. If the model file is not in the page cache of the system, the first run reads it from the SSD. This is slower (288 tok/s of prefill against 750). Reading the file once (`cat` to `/dev/null`) fills the page cache, if the free RAM allows it.
+
+## Troubleshoot
+
+| Message | Cause | Action |
+|---|---|---|
+| usage text, exit 2 | Unknown option, missing value, no `-m`, or no prompt (`-p`, `-f` or `--tokens`). | Compare the option with the usage text (`build/sluice`). |
+| `error: open <path>: No such file or directory` | The model, prompt or output path does not exist. | Make sure that the path is right ([Get the model file](setup.md#get-the-model-file)). |
+| `error: <path> is not a GGUF file` | The file is not GGUF (for example a partial download). | Replace the model file. |
+| `error: unsupported GGUF version N` | The file is not GGUF version 3. | Use a GGUF v3 file. |
+| `error: unsupported model architecture 'X' (supported: qwen35moe)` | The model is another architecture. | Use the Qwen3.6-35B-A3B file. |
+| `error: unsupported pre-tokenizer 'X' (tokenizer.ggml.pre; supported: qwen35)` | The GGUF names a pre-tokenizer sluice does not have. | Use the Qwen3.6-35B-A3B file. |
+| `error: the GPU backend cannot run this model: <reason> (use --cpu)` | The model has a size the GPU kernels are not built for. The reason names it: `it routes N experts per token, the GPU backend is built for 8`, `it has N experts per layer, the GPU backend handles at most 256` / `needs at least 8`, `it has N query heads per KV head, ... built for 8`, `its head size is N, ... built for 256`, `its hidden size is N, the GPU backend handles at most 2048`, `its hidden size N is not a multiple of 512` / `its expert width N is not a multiple of 64`, `its DeltaNet state size is N, ... built for 128`, `its DeltaNet inner size N is not H heads of 128`, `its DeltaNet conv width is N, the GPU backend handles 2 to 8`, `its shared expert width in layer L is N, not a multiple of 64`, or `its layer schedule is not each layer once, in order`. A CPU-only build does not check this (it decodes on the CPU). | Run it with `--cpu`. |
+| `error: <file>: the rotary dimension count is N, it must be even and at most the head size M` | The GGUF's `rope.dimension_count` is odd or above the head size (checked at load, CPU and GPU). | The file is damaged or not a supported model. |
+| `error: GPU failure in <kernel> (layer N): <driver text>` followed by `memory: MemAvailable ... GiB, VmRSS ... GiB, VmLck ... GiB, imports L live of T total` | The GPU driver failed a submit or a wait (`OUT_OF_RESOURCES`, `DEVICE_LOST`), usually because the host ran out of memory while sluice held imported memory. `GPU failure (asynchronous)` is an error the driver reported after the submit, found at the next wait (the kernel named is the last one submitted when it was recorded). Sluice exits with status 1 (no core dump) and restores the terminal first. | Free memory (close other programs), lower `--cache-mib` or use `--mem-target-gib`, or run with `--cpu`. If it repeats with memory free, report the line. |
+| `error: tensor <name> extends past end of file` | The file is truncated. | Download it again. |
+| `error: expert cache of N MiB is too small: one layer needs M MiB` | `--cache-mib` is under one layer's experts. | Raise `--cache-mib` to the M value or more, or use `--mem-target-gib`. |
+| `note: no SYCL GPU (<reason>), decoding on the CPU` | Level Zero found no GPU with shared and host USM, or the device code does not match the GPU (the AOT target is Lunar Lake). | Follow steps 4 and 5 of [Check the prerequisites](setup.md#check-the-prerequisites), or reconfigure with another `-DSLUICE_SYCL_TARGET=` (empty = JIT). |
+| `error: --gpu: no GPU kernel for the weight type of ...` | The model file uses a weight type the GPU path does not support. | Use the tested model file, or `--cpu`. |
+| `error: prompt of N tokens exceeds context M` | The prompt is longer than `-c`. | Raise `-c` or shorten the prompt. |
+| `error: empty prompt` | The prompt has no tokens. | Give a prompt. |
+| `context full at N tokens: generation stopped` | Generation reached `-c`. This is a message, not an error (exit code 0). | Raise `-c` for longer output. |
+| `error: context full: A + B > C` | A decode step does not fit in the context. | Raise `-c`. |
+| `error: prompt cache <file> refused: <reason>. Delete it to start over` | The cache file does not match the model or this sluice, or is damaged. | Delete the file ([Use the prompt cache](running.md#use-the-prompt-cache)). |
+| `error: prompt cache file changed while in use` | Another process wrote the file during the run. | Run one sluice per cache file. |
+| `error: --prompt-cache cannot be used with --warm-tokens or --bench-fill-context` | Incompatible options. | Drop one. |
+| `error: --preload-mib needs --expert-counts or --prompt-cache` | `--preload-mib` has no counts file. | Add one of them. |
+| `error: --bench-fill-context makes results meaningless, so it cannot be used with --dump-*` | Incompatible options. | Drop one. |
+| `error: --draft-max N is above the limit of 62: ...` | Verify batches are at most 63 rows (the current token plus up to 62 drafts). Drafting more is not supported. | Use `--draft-max` 62 or less (1 is the useful value on code). |
+| `error: --draft-max needs a model with one MTP block, found N` | The model has no single MTP block. | Use the tested model, or drop `--draft-max`. |
+| `error: --draft-max needs draft operations, which architecture X does not have (use --draft-max 0)` | The model's architecture has no draft operations (no drafting). | Drop `--draft-max`. The model decodes without drafting. |
+| `warning: mlock2 failed (<reason>), memory can be swapped` | The locked-memory limit is too low. | Raise the limit with `ulimit -l`, or accept swapping. |
+| `error: mlock2 expert slot: <reason>` | The cache could not lock a slot. | Raise the locked-memory limit. |
+| `error: out of memory allocating N bytes` | The system cannot give the memory. | Lower `--cache-mib`, `-c` or `-b`, or free memory. |
+
+If a message is not in this table, search `src/` for its text (`grep -rn 'die(' src/`) and read the code around it.

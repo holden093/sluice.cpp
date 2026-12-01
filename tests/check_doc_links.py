@@ -9,7 +9,9 @@ import sys
 
 repo = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 try:
-    files = subprocess.run(["git", "ls-files", "*.md"], cwd=repo, capture_output=True, text=True, check=True).stdout.split("\n")
+    # tracked files plus new ones that are not ignored (docs/roadmap/ is ignored)
+    files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "*.md"], cwd=repo, capture_output=True, text=True, check=True).stdout.split("\n")
+    files = sorted(set(files))
 except (OSError, subprocess.CalledProcessError) as e:
     print("FAIL: cannot list the Markdown files with git (%s)" % e)
     sys.exit(1)
@@ -81,6 +83,9 @@ for path in files:
                 continue  # mailto: and the like
             file_part, _, frag = t.partition("#")
             target = path if not file_part else os.path.normpath(os.path.join(os.path.dirname(path), file_part))
+            if target == ".." or target.startswith("../"):
+                bad.append("%s:%d: %s leaves the repository (resolves to %s)" % (path, n, t, target))
+                continue
             full = os.path.join(repo, target)
             if not os.path.exists(full):
                 bad.append("%s:%d: %s -> %s does not exist" % (path, n, t, target))

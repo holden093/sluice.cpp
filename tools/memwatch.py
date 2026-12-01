@@ -8,7 +8,7 @@ CLI (beside a named scope):  python3 -I tools/memwatch.py UNIT.scope LOG [--min-
   Start the scope with: systemd-run --user --scope --unit=NAME -p MemoryMax=16G -p MemorySwapMax=0 ...  (UNIT = NAME.scope).
 Module (tools/bench.py, tools/regress.py): Watch(kill, min_gib) samples in a thread and calls kill() once; stop() returns the record.
 Why: the GPU memory of some backends (a llama.cpp GPU backend) is outside the process RSS and the cgroup cap, and a run that eats all
-MemAvailable stalls the desktop (docs/runbook.md section 9, results.md E3)."""
+MemAvailable stalls the desktop (docs/runbook/tests.md, results.md E3)."""
 import json
 import signal
 import subprocess

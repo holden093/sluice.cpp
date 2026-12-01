@@ -150,7 +150,7 @@ endif()
 
 add_library(sluicecore STATIC ${SLUICE_SOURCES})
 target_include_directories(sluicecore PUBLIC src)
-# Where src/profile.c looks for profiles (docs/runbook.md section 12): $SLUICE_PROFILE_DIR; else <binary dir>/../share/sluice/profiles when it
+# Where src/profile.c looks for profiles (docs/runbook/settings.md): $SLUICE_PROFILE_DIR; else <binary dir>/../share/sluice/profiles when it
 # exists (the layout of cmake --install, wherever the prefix is); else the source tree's profiles/ recorded here.
 target_compile_definitions(sluicecore PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
 install(DIRECTORY profiles/ DESTINATION share/sluice/profiles)
@@ -413,7 +413,7 @@ if(SLUICE_SYCL)
     endif()
 endif()
 
-# Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook.md section 8) share
+# Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook/tests.md) share
 # one lock, so `ctest -j` never runs two of them at the same time (four together were OOM-killed on the 32 GiB machine). The light
 # tests (names, cmake_config, gpu_present, expert_cache, sampler, governor, kernels, io_probe) still run in parallel.
 foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail mem_report idle_pty grow_pty governor_model governor_cgroup draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)

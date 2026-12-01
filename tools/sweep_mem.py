@@ -3,12 +3,12 @@
 mode meets the same text.
 
 Usage:
-  sweep_mem.py run SLUICE MODEL OUTDIR MODE DELAY     one session -> OUTDIR/result.json (run it inside the model lock, a capped scope and memwatch: docs/runbook.md section 9)
+  sweep_mem.py run SLUICE MODEL OUTDIR MODE DELAY     one session -> OUTDIR/result.json (run it inside the model lock, a capped scope and memwatch: docs/runbook/tests.md)
   sweep_mem.py table RESULT.json...                   the markdown table of finished runs
 MODE: fixed4096 | fixed8192 | fixed12288 (--cache-mib N, no governor) | gov (the interactive default: governor, start small, preload) | gov16 (--mem-target-gib 16) | cpu (--cpu).
 DELAY: seconds between the ready line and the first prompt (typing time; 0 = at once).
 
-Turns (the text is docs/runbook.md, one line per message; -c 16384, -n 128, greedy, --think off, --tools off):
+Turns (the text is docs/history/2026-11-epic/sweep-text.txt, the old single-file runbook, one line per message; -c 16384, -n 128, greedy, --think off, --tools off):
   1 and 2: about 1,300 tokens each (turn 1 is the first prompt after launch; turn 2 the same size with the cache warm), 3: about 8,000 tokens, 4 to 8: five short mixed turns.
 Cells: time to the ready line, each turn's prompt and generation rate from its stats line, peak VmRSS and VmLck (/proc status every 0.2 s), the lowest MemAvailable
 (/proc/meminfo), the load average at the start and the end, and the sha256 of the context ids (SLUICE_TEST_DUMP_HISTORY): greedy answers must be identical in every mode.
@@ -40,7 +40,8 @@ SHORT = [
 
 
 def messages():
-    txt = " ".join(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "runbook.md"), errors="replace").read().split())
+    # a fixed text, so that a rerun sends the same messages as the runs of the results table: the runbook as it was on 2026-12-01 (before the documentation was reorganized)
+    txt = " ".join(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "history", "2026-11-epic", "sweep-text.txt"), errors="replace").read().split())
     return [txt[2000:7200], txt[13000:18200], txt[30000:62800]] + SHORT
 
 

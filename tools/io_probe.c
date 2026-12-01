@@ -3,7 +3,7 @@
 // a layer at a time, all of a layer's reads done before the next layer starts), with three
 // methods: the engine's thread pool, plain pthreads, and raw io_uring. It reports GB/s per
 // method and queue depth, so the ring's gain over the current pattern can be decided.
-// The engine does not link this. See docs/results.md, Phase 10 Step 3a.
+// The engine does not link this. See docs/history/2026-11-gpu/results.md, Phase 10 Step 3a.
 //
 //   io_probe MODEL [--reps N] [--gib G] [--check]
 //

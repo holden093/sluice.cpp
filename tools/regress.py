@@ -2,7 +2,7 @@
 """Quick speed-regression check (about 5 minutes, GPU path).
 
 Usage: python3 -I tools/regress.py [--reps N] [--force] [--write-ref] [--ref FILE] [--no-memwatch]
-Run it inside the model lock and a capped scope (docs/runbook.md section 9). Settings are the
+Run it inside the model lock and a capped scope (docs/runbook/tests.md). Settings are the
 sweep's cells (tools/sycl/sweep_cell.py): -c 131072 -b 2048, --cache-mib 8192, --draft-max 0,
 greedy, 128 generated tokens, warm (--warm-tokens 1442 on the 1,314-token prompt, 8320 on the
 real 8K ids). Each run gives two numbers, so two settings give four metrics:
@@ -11,7 +11,7 @@ real 8K ids). Each run gives two numbers, so two settings give four metrics:
 The settings alternate (tools/bench.py run_matrix), >= 3 reps. Verdict per metric:
   PASS  no drop beyond half the band, WARN a drop between half the band and the band,
   FAIL  a drop beyond the band. The band is the largest of the documented noise rule
-        (15% prefill, 6% generation, docs/runbook.md section 11) and the relative range
+        (15% prefill, 6% generation, docs/runbook/memory.md) and the relative range
         (max-min)/median of this run's reps and of the reference's reps.
 With SLUICE_BASE=<binary> every setting also runs with that binary and the verdict compares the
 two (paired: the same drift hits both); the stored reference is then only printed.
@@ -35,7 +35,7 @@ import bench  # noqa: E402
 REF_FILE = os.path.join(HERE, "regress_ref.json")
 REAL8K_SHA = "32524210452794ab2a891a38738553900464f4d87b160e9caf7716a884637dd3"
 MAX_LOAD = 2.0
-FLOOR = {"prefill": 0.15, "gen": 0.06}  # the documented noise rule (results.md Y5s, runbook section 11)
+FLOOR = {"prefill": 0.15, "gen": 0.06}  # the documented noise rule (results.md Y5s, docs/runbook/memory.md)
 # metric -> (setting label, bench.parse key, kind)
 METRICS = {
     "prefill_1314": ("long", "prompt_tps", "prefill"),

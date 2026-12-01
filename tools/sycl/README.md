@@ -3,7 +3,7 @@
 Standalone trials of Intel's SYCL (`joint_matrix`) from before the SYCL backend (`src/sycl/`). Nothing here
 is linked into sluice. The compiler lives only in a container
 (`docker.io/intel/oneapi-basekit:latest`), run rootless with `--device /dev/dri --group-add keep-groups`.
-Results: `docs/results.md`, "Phase 10 SY1: SYCL trial".
+Results: `docs/history/2026-11-sycl/results.md`, "Phase 10 SY1: SYCL trial".
 
 - `build.sh <src.cpp> <out> [flags]` and `run.sh <binary> [args]`: compile and run inside the container; the
   repository is mounted at its own path, outputs go to `build/sycl/`.

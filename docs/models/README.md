@@ -1,0 +1,14 @@
+# Models
+
+sluice runs one model family today. A new family needs an architecture descriptor and a profile file (see [model core](../dev/model.md) and [profiles](../dev/profiles.md)).
+
+| Model | Architecture | GGUF file | RAM needed | Status | Page |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B | `qwen35moe` | `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (18.2 GB) | tested on 32 GiB (see the page) | supported | [Qwen3.6-35B-A3B](qwen3.6-35b-a3b.md) |
+| Qwen3.8 (larger files) | not yet tested | not yet chosen | more than 32 GiB for the files that are known | planned | none |
+
+Status words:
+
+- supported: the tests pass on this model and the numbers in [results](../results.md) are measured on it.
+- experimental: it loads and runs, but the tests do not cover it.
+- planned: nothing runs yet.

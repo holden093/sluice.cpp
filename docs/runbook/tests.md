@@ -1,0 +1,174 @@
+# Runbook: Tests and benchmarks
+
+## Run the tests
+
+1. Run the tests that need no model. They take about one second together.
+
+   ```sh
+   ctest --test-dir build -R '^(expert_cache|sampler|governor|kernels)$' --output-on-failure
+   ```
+
+2. To run every test that needs no model, run `ctest --test-dir build`. It also runs `names` (no old names are left in the tracked files). In a SYCL build, it also runs `cmake_config`. That test makes sure that a plain configure selects SYCL and that a missing oneAPI stops cmake with the `-DSLUICE_SYCL=OFF` message. It configures the repository three times under `build/check_cmake` and builds nothing.
+3. To enable the model tests, configure with the model path.
+
+   ```sh
+   cmake -S . -B build -DSLUICE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+   ```
+
+4. The tests `reference` and `reference_gpu` need the reference. The reference is llama.cpp at a pinned commit, under `reference/`. You do not have to build it by hand. When `ref_dump` or `ref_mtp` is missing from the build directory, `tests/verify_reference.sh` runs `tools/build_reference.sh <build dir>`. That script:
+
+   - builds llama.cpp in `reference/llama.cpp/build`, then the two helper programs into the build directory.
+   - uses a lock, so parallel ctest runs do not build twice.
+   - builds only the llama and ggml libraries by default. This needs no network. `REF_SERVER=1 tools/build_reference.sh` also builds `llama-server` for `tools/bench_mtp_reference.py`, and that build downloads UI assets from huggingface.co.
+
+   `reference` and `reference_gpu` write to `<build>/verify-cpu` and `<build>/verify-gpu`, so `ctest -j` is safe for them. If `reference/llama.cpp` does not exist, the tests FAIL (they do not skip) and print the command to get it: `cd <repo> && tools/build_reference.sh build`. The command needs `git`, network access to github.com, a C++ compiler and Ninja. With the checkout present, this works in a fresh build directory: `cmake -S . -B x -DSLUICE_TEST_MODEL=<gguf> && cmake --build x && ctest --test-dir x`.
+
+5. Build sluice and the tests again.
+
+   ```sh
+   cmake --build build
+   ```
+
+   The SYCL build is the default ([Build](setup.md#build)). The next subsection lists the facts about the SYCL build and its tests.
+
+6. Run the full set. It reads the model many times and takes a long time: about 15 minutes for the SYCL build on the test machine (`sycl_gpu` and `sycl_kernels` take most of it). Run it when the machine is on AC power and idle.
+
+   ```sh
+   ctest --test-dir build --output-on-failure
+   ```
+
+   [testing](../dev/testing.md) has the full list of tests, what each test guards, and the number of tests per kind of build. Three facts about the full set:
+
+   - `gpu_present` runs the `sycl_mem` test with `LD_LIBRARY_PATH` unset. It FAILS (it does not skip) when the build finds no Level Zero GPU. A binary that cannot load the oneAPI libraries therefore cannot turn all GPU tests into silent skips.
+   - On a machine that has no GPU, set `SLUICE_TEST_ALLOW_NO_GPU=1`. Then `gpu_present` reports a skip (exit 77), and the GPU tests skip with their reason (`no Level Zero GPU (<reason>): skipped`).
+   - All tests passed on the test machine at the time of the rename to sluice. The SYCL build passed 18 of 18 tests in about 15 minutes. The CPU-only build passed 12 of 13 tests and skipped `reference_gpu`, in about 6 minutes.
+
+   `ctest -j` is safe. The tests that load the model or hold many GiB share the ctest resource lock `model`, and they run one at a time. The light tests (`names`, `cmake_config`, `gpu_present`, `expert_cache`, `sampler`, `governor`, `kernels`, `io_probe`) run in parallel with them.
+
+   The peak RSS of each model test (process tree, measured serially) is:
+
+   - `reference` 17.4 GiB, `reference_gpu` 17.4 GiB
+   - `sycl_gpu` 11.0 GiB, `draft62` 11.6 GiB
+   - `cli` 8.2 GiB, `prompt_cache` 6.6 GiB
+   - `sycl_mem` 4.3 GiB, `rollback` 4.0 GiB, `sycl_kernels` 3.0 GiB
+   - light tests: `gpu_present` 1.2 GiB, `io_probe` 0.6 GiB
+
+   Without the lock, four of these tests together exceed 32 GiB, and the kernel kills the run. These peaks include reclaimable model pages (the page cache of the mapped model file). A full `ctest -j4` uses about 12 to 13.5 GiB, because `sycl_gpu` holds locked memory that the system cannot reclaim. In the measured runs, MemAvailable fell from about 22 GiB to 9.0 to 11.4 GiB. In a run under an 18 GiB cap it fell to 10.5 GiB, and that run passed. Start with at least 14 GiB of available memory.
+
+   If you run sluice tests or mutations from inside another application (an editor, OpenCode), run each one in its own capped scope. An out-of-memory kill then stays inside the scope and does not take the application down. The rule is in [AGENTS.md](../../AGENTS.md#constraints). Run one model test at a time (`ctest -j1` or `-j2`):
+
+   ```sh
+   systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 1800 <command>
+   ```
+
+7. To run only the reference comparison by hand, run these commands:
+
+   ```sh
+   tests/verify_reference.sh models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf build
+   tests/verify_reference.sh models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf build --cpu
+   ```
+
+   Without `--cpu`, in a SYCL build (the `CMakeCache.txt` of the build directory has `SLUICE_SYCL:BOOL=ON`), the script starts sluice once on the verify prompt. It prints `no SYCL GPU: skipped` and exits 77 only when sluice reports the note "no SYCL GPU". It exits 1 when sluice dies or runs without a report of `(SYCL)`. In a CPU-only build (`SLUICE_SYCL=OFF`), it prints a skip note and exits 77. ctest names the GPU run `reference_gpu`.
+8. Do not tighten the thresholds in `tests/compare_logits.py`. The results cannot be bit-exact. The rule and its reason are in [AGENTS.md](../../AGENTS.md#verification-rules).
+9. After a change to a GPU kernel, `sycl_kernels` and `sycl_gpu` must pass. The rule is in [AGENTS.md](../../AGENTS.md#verification-rules).
+
+## Facts about the SYCL build and its tests
+
+### Build
+
+- C is built with gcc, not icx, because icx uses fast-math.
+- The icpx link needs `-no-intel-lib=libimf` (CMake sets it). Without it, the binary carries the `expf`, `exp`, `logf` and `powf` of Intel, and the CPU results change.
+- Device code is built ahead of time for this GPU (Lunar Lake / Xe2). The CMake cache variable `SLUICE_SYCL_TARGET` (default `intel_gpu_lnl_m`) goes to every SYCL unit and to the link. An empty `-DSLUICE_SYCL_TARGET=` gives the JIT build, which compiles every kernel on the first run of a new binary. An AOT binary runs only on that GPU.
+- A build of sluice and the SYCL tests from scratch takes about 80 s (22 s for the JIT build).
+- `tools/sycl/container_build.sh` makes the same build in the oneAPI container (`build-container/`). It does this:
+  - It runs with `--security-opt seccomp=unconfined`, because the default profile of podman blocks `io_uring_setup`, which `io_probe` needs.
+  - It builds `ref_dump` and `ref_mtp` with the gcc of the container in `reference/llama.cpp/build-container`. The `ref_dump` of the host needs a newer glibc.
+  - It sets `SLUICE_SYCL_UNMAP_DELAY_MS=2000`. The driver 1.14.37020 of the container crashes at exit if imported memory is unmapped within about a second of its free. The host driver does not crash. A value of 0 (or unset) unmaps at once.
+
+### Run
+
+- Run the program as `build/sluice <options>`. The default GPU path and `--gpu` run the SYCL forward pass (`src/sycl/gpu_sycl.cpp`). `--cpu` runs the CPU path. There is no separate flag.
+- The CPU waits for part A up to the routing. Then it does the handoff and enqueues the shared expert, the routed experts and part A of the next layer.
+- `SLUICE_SYCL_HANDOFF=drain` enqueues the shared expert with part A instead. The wait then covers it. The handoff test `sycl_gpu` T5 compares the two.
+- `SLUICE_SYCL_NO_PREFETCH=1` turns the prefetch off, to time what it does for the CPU side.
+- `SLUICE_GPU_TIMING=1` prints, for each batch of 1,024 tokens or more, the decode time split into CPU enqueue, waiting for the GPU, handoffs and prefetch calls.
+- `SLUICE_GPU_PROFILE=1` makes every step wait for the GPU. At exit, it prints the wall time per kind of step. The steps run one at a time, so the total is above the unprofiled GPU time.
+- `SLUICE_PIECE_LOG=1` traces the frees of pieces.
+- `SLUICE_GOV_LOG=1` prints one governor line per tick: process memory, budget, pressure steps, memory returning, MemAvailable and PSI.
+
+### Tests and tools
+
+- `sycl_kernels` has a real-layer case. It reads `tests/data/experts-l18-1314.i32`, the routed-expert ids of layer 18 for a prompt of 1,314 tokens (1,314 x 8 int32). The test fails if the file is missing. Regenerate the file with these two commands:
+
+  ```sh
+  build/sluice -m <model> --tokens build/bench/long.ids --warm-tokens 1314 -n 1 --temp 0 -c 131072 -b 2048 --cache-mib 8192 --dump-experts dump.i32
+  python3 tools/sycl/cut_layer.py dump.i32 1314 18 tests/data/experts-l18-1314.i32
+  ```
+
+- The attention check (`check_y3b`) is part of `sycl_kernels`. It builds a random F16 KV of 131,072 cells (about 270 MiB of shared memory) and takes about 35 s. These variables control it:
+  - `SYCL_CHECK_Y3B_ONLY=1` runs only this check.
+  - `SYCL_CHECK_ATTN_DEFAULT_ONLY=1` runs only the default kernel selection.
+  - `SYCL_CHECK_CTXMAX=n` limits the context.
+  - `SYCL_CHECK_ONE=pos0,n,nsplit,all_variants` runs one case.
+  - `SYCL_CHECK_ATTN_BENCH=ctx,n[,variant|-1 all|-2 default[,nsplit]]` times a shape without a reference.
+- The same test checks the small kernels (rmsnorm, elementwise, conv, DeltaNet, rope, routing, combine). These variables control that check:
+  - `SYCL_CHECK_Y3A_ONLY=1` runs only the small kernels.
+  - `SYCL_CHECK_CASE=rmsnorm|ew|conv|gdn|rope|route|combine` runs one kernel.
+  - `SYCL_CHECK_TIME=1` times every layout.
+- The GPU throttles under sustained load (PL1). Take kernel timings per clock state:
+  - `python3 -I tools/sycl/y3b_clock_timing.py run OUT TAG sycl:CTX,N ...` and `analyze OUT TAG` time attention.
+  - `tools/sycl/y3a_clock_timing.py` times the small kernels per clock state. `tools/sycl/y3a_mutate.py` runs their mutation checks.
+  - `tools/sycl/y2_clock_timing.py` times the matrix kernels.
+  - `python3 -I tools/sycl/y4_clock.py run OUT <bench command>` samples the GPU clock (`act_freq`, `throttle/reasons`, `ADP1/online`) around a benchmark. `analyze OUT OUT/prefill.jsonl prompt_tps ...` then reports each run by clock state.
+- `tools/bench.py` runs `build/sluice`. `SLUICE=path` picks another binary, `SLUICE_BASE=path` alternates with an older one, and `BENCH_OUT=dir` moves its raw output.
+- The ctest `sycl_gpu` (`tests/test_sycl_gpu.cpp`) checks the SYCL forward pass against the CPU path, the rollback fallback, and the deferred frees of pieces inside a GPU decode.
+- `tools/sycl/y4_compare_logits.py A.logits B.logits` compares two `--dump-logits` files.
+- `tools/sycl/y4_rss_after_load.py SLUICE ARGS...` prints the process memory right after the load.
+
+### Memory of the SYCL build
+
+- With a fixed cache (`--cache-mib N`, or the default without `--mem-target-gib`), a SYCL build makes every expert cache piece (64 MiB each) at load, with 4 helper threads in parallel. No import then stalls the GPU during a prompt. With the imports inside the prompt, a cold prompt of 1,314 tokens was 1.0 to 2.4 s slower.
+- The load takes about 1.7 s longer for this (2.2 to 2.5 s against 0.65 s). The process holds the whole cache from the start: about 13.9 GiB resident at `--cache-mib 8192 -c 131072`. Without the cache pieces it is 5.4 GiB: weights 2.0, KV 2.5 (imported whole), activations 0.65.
+- With `--mem-target-gib`, the cache grows lazily as the prompt needs pieces (in parallel, with 4 helper threads). The process holds about 5.4 GiB after the load.
+- The pieces of the cache are in RSS, as in the host cache, so `--mem-target-gib` bounds the process as in the host build. They are locked anonymous memory that is imported into Level Zero. They count in RSS and the system cannot swap them.
+- The import of the KV commits the whole `-c` context at the start (about 2.5 GiB at 128K). The target must leave room for it.
+- Memory that a shrink frees leaves the process at the end of the decode and is back in MemAvailable at once. An earlier design used `sycl::malloc_shared` pieces. They returned about 11 s late and the system swapped them under pressure. The `returning` mechanism of the governor for late returns is still in the code, but nothing uses it now.
+- Prompts of 2 to 63 tokens give each token exactly the result of its decode alone, because the small-batch kernels keep the summation order of `sk_mv`.
+
+## Benchmark
+
+1. Connect the charger. `tools/bench.py` stops with `power: AC online=0, battery N% Discharging, stopped at <context>` when the charger is out or the battery drains.
+2. Close other heavy programs. Each record keeps the load average and the package temperature. A busy desktop changes the results by tens of percent.
+3. Run the prefill benchmark with 4 repetitions.
+
+   ```sh
+   python3 -I tools/bench.py prefill 4
+   ```
+
+   It measures the `long` prompt of 1,314 tokens (`tests/data/bench/long.txt`) and the 8,192-token `build/igpu/real8k.ids`, warm and cold, with `--cache-mib 8192` and with `--mem-target-gib 16`, at `-c 131072 -b 2048`. The file of 8,192 token ids is not in the repository (it came from an early GPU trial). To run only the prompt of 1,314 tokens, add the filter `long`: `python3 -I tools/bench.py prefill 4 long`.
+4. To compare against an earlier build, copy the old binary and set `SLUICE_BASE`.
+
+   ```sh
+   SLUICE_BASE=/path/to/old/sluice python3 -I tools/bench.py prefill 4
+   ```
+
+   Each setting then runs next to a `(base)` copy. The order inside each pair alternates from round to round, which removes the bias of the first run.
+5. Read the median and the range that the script prints. The raw records are in `build/bench/prefill.jsonl`. Treat differences that are smaller than the range as noise.
+6. `tools/bench.py` has other experiments: `gpu` (generation at 8K, 32K and 131K cells, GPU against CPU), `reuse`, `mtp` and others. Run `python3 -I tools/bench.py <name> 3`.
+7. For a quick check (about 5 minutes) that a change did not slow sluice down, use `tools/regress.py`:
+
+   ```sh
+   flock build/model-run.lock systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 1800 python3 -I tools/regress.py
+   ```
+
+   The script runs the four sweep metrics (warm prefill of 1,314 tokens and of real 8K, and the generation after each) in at least 3 alternated repetitions. It prints PASS, WARN or FAIL for each metric against `tools/regress_ref.json`. FAIL means a drop beyond the noise band. The band is the larger of two values: 15% for prefill or 6% for generation, and the relative range of the repetitions.
+
+   - `SLUICE_BASE=/path/to/old/sluice` compares against a base binary in the same session instead.
+   - The script refuses to start above load 2. It needs `build/igpu/real8k.ids` (not in git). The script says how to restore it.
+   - The output names a power limit that differs from the reference. Two cases count: PL1 or PL2 (the lower of the MSR and MMIO zones) differs from the reference by more than 1 W, or it changes between the readings before and after the runs. In both cases, the script prints every verdict that would be a FAIL as `WARN (power limit ...; not a regression verdict)`, and the exit code stays 0. A lower cap, not the code, can have caused the drop. Set the same cap before you compare. Or rewrite the reference with `--write-ref` on a quiet machine, after a change that you accept as the new speed, and record it in [results](../results.md).
+   - A verdict marked `loaded` (the run or the reference was taken above load 2) must be repeated on a quiet machine before you trust a FAIL. On a loaded machine, one slow patch can hit three repetitions of one binary in a row ([history](../history/2026-11-epic/results.md)).
+   - `tools/regress.py` and `tools/bench.py` watch MemAvailable while a run is live (`tools/memwatch.py`). They kill the run below 3 GiB and log the lowest value. `--no-memwatch` or `BENCH_MEMWATCH=0` turns this off, and `BENCH_MEMWATCH_GIB` sets the limit.
+   - For other model runs, start the watchdog beside a named scope: `python3 -I tools/memwatch.py NAME.scope watch.jsonl --min-gib 3 &` and `systemd-run --user --scope --unit=NAME -p MemoryMax=16G -p MemorySwapMax=0 ...`.
+
+   Warning, if you repeat the comparison with llama.cpp: do not run the graphics-API GPU backend of llama.cpp (built with `-DGGML_VULKAN=ON`) without a watchdog. With `-ngl 99 --n-cpu-moe 99 -c 131072`, it holds 16 to 23 GiB of GPU-visible memory outside the RSS of the process and outside the cgroup cap. On this 32 GiB laptop, it left MemAvailable at 0.7 to 2.4 GiB in 11 of 12 runs. The session crashed after those runs on 2026-11-24 (gnome-shell aborted). The cause was not diagnosed, and this is the probable one. Run any llama.cpp GPU backend only under `tools/memwatch.py` (stop below 3 GiB), in a 14G scope, with a lower context or fewer GPU layers. Never run two model runs at once (`flock build/model-run.lock`). The harness of that comparison is not a committed tool.
+8. For a long run that shows speed and temperature over time, use `tools/bench_sustained.py <hours> <log>`. To test the governor under memory pressure, run `tools/memhog.py` beside sluice.

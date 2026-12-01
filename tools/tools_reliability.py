@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tool-reliability measurement (docs/results.md, plan Decisions 2026-11-20).
+"""Tool-reliability measurement (docs/history/2026-11-epic/results.md, the section on tool calling).
 Usage: python3 -I tools/tools_reliability.py SLUICE MODEL OUTDIR [PRESET] [TASKS.json]
        python3 -I tools/tools_reliability.py --rescore OUTDIR [TASKS.json]   (scores the saved outputs again, no model)
 Runs every task of tools/tools_tasks.json as one piped `sluice -i --tools auto` session (a fresh process per task, the repository as the tools root) and records, per task:

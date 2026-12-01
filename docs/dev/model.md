@@ -1,6 +1,6 @@
 # The CPU core
 
-**Memory.** Fixed tensors and recurrent state take 1.9 GiB, the KV cache about 20 KiB per token of context, and the expert cache `--cache-mib`. The CPU-side pieces of sluice: the GGUF parser and tokenizer, the CPU quantization kernels and their tables, the thread pool, the forward pass and the MTP head, the memory governor, the prompt cache, the sampler, and the CLI. The GPU forward pass is [gpu-backend.md](gpu-backend.md); the O_DIRECT cache the governor steers is [expert-cache.md](expert-cache.md); profiles are [profiles.md](profiles.md); the interactive mode is [interactive.md](interactive.md); the operator tables are in [../runbook.md](../runbook.md).
+**Memory.** Fixed tensors and recurrent state take 1.9 GiB, the KV cache about 20 KiB per token of context, and the expert cache `--cache-mib`. The CPU-side pieces of sluice: the GGUF parser and tokenizer, the CPU quantization kernels and their tables, the thread pool, the forward pass and the MTP head, the memory governor, the prompt cache, the sampler, and the CLI. The GPU forward pass is [gpu-backend.md](gpu-backend.md); the O_DIRECT cache the governor steers is [expert-cache.md](expert-cache.md); profiles are [profiles.md](profiles.md); the interactive mode is [interactive.md](interactive.md); the operator tables are in [runbook](../runbook/README.md).
 
 ## Architectures
 
@@ -67,7 +67,7 @@ Its internal types are in `src/model_impl.h`, shared only with `src/sycl/gpu_syc
 
 **Prompt cache.** `--prompt-cache` saves the KV cache and recurrent-state checkpoints. A resent prompt with a changed ending resumes from the last checkpoint before the change (6.70 s to first token against 39.66 s in the Phase 3 test).
 
-The operator procedure is [../runbook.md](../runbook.md) section 6.
+The operator procedure is [Use the prompt cache](../runbook/running.md#use-the-prompt-cache).
 
 ## Sampler
 

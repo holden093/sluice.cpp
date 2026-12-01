@@ -1,0 +1,159 @@
+# Runbook: Set up sluice
+
+## Check the prerequisites
+
+1. Make sure that the machine runs Linux on an x86-64 CPU.
+2. Make sure that the CPU has the flags that the build needs.
+
+   ```sh
+   gcc -march=native -Q --help=target | grep avxvnniint8
+   grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(f16c|fma)$'
+   ```
+
+   The build needs AVX-VNNI-INT8 (the code uses `_mm256_dpbssd_epi32`), F16C and FMA. The `gcc` command must print a line with `[enabled]`. On the test machine, the line is `-mavxvnniint8 [enabled]`. The second command must print `f16c` and `fma`.
+
+   Do not test AVX-VNNI-INT8 through `/proc/cpuinfo`. On the test machine, the kernel lists `avx_vnni` and not `avx_vnni_int8`, but the feature is enabled.
+
+   If the CPU lacks a feature, the build stops with a compiler error (the target option is not enabled for the intrinsic). It does not produce an illegal instruction. An illegal instruction at run time means that someone built the binary on another machine and copied it here. Build it on this machine.
+3. Make sure that the build tools are present.
+
+   ```sh
+   cmake --version; gcc --version
+   ls /opt/intel/oneapi/compiler/latest/bin/icpx; ls /usr/lib64/libze_loader.so.1 /usr/include/level_zero/ze_api.h
+   ```
+
+   The build needs these tools:
+
+   - CMake 3.20 or newer.
+   - A C11 compiler (gcc).
+   - The Intel oneAPI DPC++ compiler `icpx` with its runtime and UMF. It can be in `/opt/intel/oneapi`, in the directory of `-DSLUICE_ONEAPI_ROOT=` or `$ONEAPI_ROOT`, or on `PATH`.
+   - The Level Zero loader and headers (package `level-zero-devel` on Fedora).
+
+   The paths above are the Fedora paths. If a tool is missing, `cmake -S . -B build` stops and names what it did not find. Without oneAPI, build a CPU-only sluice with `-DSLUICE_SYCL=OFF` ([Build](setup.md#build)). Every run is then on the CPU.
+4. If you want the GPU path (the default), make sure that Level Zero sees the GPU.
+
+   ```sh
+   ls /dev/dri/renderD*; /opt/intel/oneapi/compiler/latest/bin/sycl-ls
+   ```
+
+   `sycl-ls` must list a `level_zero:gpu` device (on the test machine, the Arc 140V). sluice uses the first Level Zero GPU. The device code is compiled ahead of time for Lunar Lake / Xe2 (`SLUICE_SYCL_TARGET`, [Build](setup.md#build)).
+5. If the GPU is missing, sluice prints `note: no SYCL GPU (...), decoding on the CPU` and runs on the CPU. Add `--cpu` ([First run](setup.md#first-run)) to run on the CPU on purpose.
+6. The slots of the routed experts and the activations are locked memory that Level Zero imports. If the imports fail, make sure that the locked-memory limit is high enough (`ulimit -l`).
+7. Make sure that the disk has room for the model file (18.2 GB for the tested file).
+
+   ```sh
+   df -h models
+   ```
+
+8. Make sure that enough RAM is free.
+
+   ```sh
+   free -h
+   ```
+
+   The test machine has 32 GiB. sluice locks the memory that it uses (`mlock2`). If the lock fails, sluice prints `warning: mlock2 failed (...), memory can be swapped`. In that case, raise the locked-memory limit (`ulimit -l`) or accept that the system can swap the memory.
+
+## Get the model file
+
+The facts about the model (file name, size, checksum, profile, recommended settings) are on its page in [models](../models/README.md). This section shows the steps.
+
+1. Use the file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. It is the only file that the project tests, and the tests expect it at `models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`.
+2. Download the file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (18.2 GB) from <https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF>. Put it in `models/`.
+3. After the [Build](setup.md#build), make sure that the file is a readable GGUF file. Dump the token ids of a prompt.
+
+   ```sh
+   build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -p "hello" --dump-tokens /dev/stdout
+   ```
+
+   The command reads the header and the tokenizer, prints the token ids (one per line), and exits without a load of the weights. If the file is not GGUF, the command stops with `error: <path> is not a GGUF file`. The check of the architecture (`only the qwen35moe architecture is supported`) happens when the model loads in a normal run.
+
+## Build
+
+1. Configure the build.
+
+   ```sh
+   cmake -S . -B build
+   ```
+
+   A plain configure builds the SYCL backend. It picks gcc for the C sources and `icpx` for `src/sycl/*.cpp`. It finds the oneAPI runtime and UMF. It sets the flags that the results depend on:
+
+   - `-no-intel-lib=libimf`
+   - `-foffload-fp32-prec-div` and `-foffload-fp32-prec-sqrt`
+   - `-fp-model=precise`
+   - ahead-of-time device code for `SLUICE_SYCL_TARGET` (default `intel_gpu_lnl_m`). The empty value `-DSLUICE_SYCL_TARGET=` gives a JIT build.
+
+   Add `-DSLUICE_TEST_MODEL=<gguf>` for the model tests ([Run the tests](tests.md#run-the-tests)). Add `-DSLUICE_ONEAPI_ROOT=<dir>` to search another oneAPI install. If cmake does not find oneAPI, it stops with a message that names what is missing.
+
+   For a CPU-only sluice without oneAPI, run `cmake -S . -B build -DSLUICE_SYCL=OFF`. This builds `src/sycl/gpu_stub.c` instead of the SYCL backend. The program then prints `note: this build has no GPU backend, decoding on the CPU`.
+
+2. Build.
+
+   ```sh
+   cmake --build build
+   ```
+
+3. Make sure that `build/sluice` exists and that it prints the usage text when you run it without arguments.
+
+   ```sh
+   build/sluice
+   ```
+
+4. The binary records the oneAPI library directories as an RPATH. It also links `libumf` and `libhwloc`, which the Level Zero adapter needs and cannot find otherwise. The binary therefore runs without `LD_LIBRARY_PATH`. Make sure of the RPATH with `readelf -d build/sluice | grep RPATH`.
+
+   If you move the oneAPI install, configure again. If an older checkout made the build directory (its cache has the old option names), configure from scratch with `rm build/CMakeCache.txt`.
+
+## First run
+
+1. Run a short prompt with statistics.
+
+   ```sh
+   build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --chat -p "Why is the sky blue?" -n 128 --cache-mib 8192 --stats
+   ```
+
+2. If you have no usable GPU, add `--cpu`.
+3. Read the start-up lines on stderr. A GPU run prints one line `gpu         <device name> (SYCL), <n> GiB activations, ...`.
+4. Wait for the text. The first run reads experts from NVMe, so it is slower than later runs. The file system keeps no cache for these reads, because sluice reads with `O_DIRECT`.
+5. Read the `--stats` block that follows the text. The table lists each line.
+
+| Line | Meaning |
+|---|---|
+| `load` | Seconds to open the model and set up. |
+| `first token` | Seconds from process start to the first generated token. |
+| `prompt` | Prompt tokens, seconds and tokens per second. |
+| `generation` | Generated tokens, seconds and tokens per second. |
+| `resident` | GiB of fixed tensors and recurrent state held in RAM. |
+| `cache` | GiB of the expert cache in use, and its size. |
+| `experts` | Expert cache hit rate, with hits, misses and evictions. |
+| `nvme reads` | GiB read from the drive, I/O seconds, and GB/s. |
+| `prefetch` | Experts prefetched, GiB, seconds that the readers were busy, how many were used, and seconds that the decoding thread waited for unfinished reads (`waited`). The prefetch does not block the decoding thread. If `waited` is below the seconds, the reads overlapped GPU work. The value is 0 on the CPU path, for prompts under 1,024 tokens, and with `--mem-target-gib`. |
+| `prompt`, `generation` (second pair) | Hit rate, GiB read and I/O seconds for each phase. |
+| stage table | Seconds and share of the prompt and of generation per stage (`embed`, `routing`, `experts`, `shared`, `deltanet`, `attention`, `lm_head`, `io`, `gpu`, `sampling`, `other`, `mtp head`), then four sub-timers in parentheses. |
+| `pool` | Thread-pool runs and the percentage of time that the workers were busy, for prompt and generation. |
+| `peak rss` | Highest resident memory of the process, in GiB. |
+| `draft` | With `--draft-max`: drafted and accepted tokens and the acceptance rate. |
+| `governor` | With `--mem-target-gib`, in one-shot runs only (`-p`, `-f`, `--tokens`). `-i` and `--tui` print no such line at exit. The line shows the target, the cache size now and at its lowest, the shrinks, the grows, and the highest process memory seen (RSS, plus the SYCL cache pieces, which are outside RSS). A second line gives the calls of the governor, its ticks (time spent to read the system) and how many times it resized the cache. |
+| `pools` | The pools of the expert cache (layers with the same expert size share one pool): the slot limit of each pool out of its most. `(all)` means that the pool holds every expert of its layers. |
+| `preload` | With expert counts in use: GiB preloaded and seconds. |
+| `prompt cache reused` | With `--prompt-cache`: tokens reused, GiB written, seconds, checkpoints. |
+| `memory by kind` | Where the memory is (printed after the stage table and in `/stats`). See the list below the table. |
+
+The line `memory by kind` shows, for each kind, the GiB that are resident now and the GiB that are allocated. The kinds are:
+
+- resident weights
+- recurrent state
+- the unused tail of the resident region (it is locked too)
+- MTP head experts (with `--draft-max`)
+- KV cache (the resident part grows with the context, because sluice locks only the pages that it touched)
+- rollback snapshots (drafting). With the GPU backend, they are locked memory. They are listed as `snapshots (drafting, heap)`, and sluice does not count them as locked on `--cpu` and in a CPU-only build.
+- expert cache
+- activations (GPU)
+- the scratch arena (a virtual reserve of 64 GiB)
+- `other host buffers`. This counts the heap arrays of the model (attention scores, token list, layer, slot and schedule arrays, the cache maps) and of the GPU backend (heat, keys, handoff arrays).
+- with `--prompt-cache`, the prompt-cache checkpoints
+
+Two sum lines follow the kinds:
+
+- The allocated bytes of the locked kinds against `VmLck`. A locked range counts whole in `VmLck`, so the two agree to the page (measured: +0.00 GiB).
+- The resident bytes of all kinds against `VmRSS`, each with the difference. The `VmRSS` difference (about 0.2 to 0.3 GiB) is the memory that the report does not count: the tokenizer tables, the profile and the settings, the heap overhead of the C library, the binary and its libraries, the GPU runtime, and the page cache of file reads.
+
+The last line counts the GPU imports (live regions, GiB, imported minus released). They are views of the locked memory above, not extra memory, and they equal `VmLck`.

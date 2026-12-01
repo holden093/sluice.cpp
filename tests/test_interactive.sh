@@ -161,7 +161,7 @@ LONG='Please remember this long sentence: alpha beta gamma delta epsilon zeta et
 drop_case() { # NAME HOOK INPUT_WITH_TURN INPUT_WITHOUT [flags]: the session with the hook equals the one without the interrupted turn
     local name=$1 hook=$2 with=$3 without=$4
     shift 4
-    printf '%b' "$with" | SLUICE_TEST_INTERRUPT_PREFILL=$hook SLUICE_TEST_DUMP_HISTORY="$out/$name.ids" timeout 900 "$S" "${base[@]}" -i --stats --think off -n 12 "$@" >"$out/$name.out" 2>"$out/$name.err" # F1: 20 runs alone and 10 under load never failed (docs/results.md); a hang now fails after 15 min instead of blocking ctest
+    printf '%b' "$with" | SLUICE_TEST_INTERRUPT_PREFILL=$hook SLUICE_TEST_DUMP_HISTORY="$out/$name.ids" timeout 900 "$S" "${base[@]}" -i --stats --think off -n 12 "$@" >"$out/$name.out" 2>"$out/$name.err" # F1: 20 runs alone and 10 under load never failed (docs/history/2026-11-epic/results.md); a hang now fails after 15 min instead of blocking ctest
     run "$name-ref" "$without" --think off -n 12 "$@"
     grep -q 'turn dropped' "$out/$name.err" && cmp "$out/$name.out" "$out/$name-ref.out" && cmp "$out/$name.ids" "$out/$name-ref.ids" && [ -s "$out/$name-ref.ids" ]
 }

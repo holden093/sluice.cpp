@@ -1,7 +1,7 @@
 # Model weights
 *.gguf
 *.gguf.part
-models/
+/models/
 
 # Private working notes and evidence: never published
 docs/roadmap/

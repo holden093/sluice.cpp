@@ -403,10 +403,10 @@ const gpu_kind gpu_kinds[ARCH_KIND_COUNT] = {
     {record_a_attn, handoff, record_shared, record_b},  // ARCH_KIND_ATTN
 };
 
-// Batches under this many tokens do not prefetch: measured (docs/results.md, Phase 10 Step 2).
+// Batches under this many tokens do not prefetch: measured (docs/history/2026-11-gpu/results.md, Phase 10 Step 2).
 #define PREFETCH_MIN_TOKENS 1024
 
-// Upper bound of the layers read ahead of the one being handed off (measured, docs/results.md 'SYCL Y5a'); SLUICE_PREFETCH_AHEAD overrides it.
+// Upper bound of the layers read ahead of the one being handed off (measured, docs/history/2026-11-sycl/results.md 'SYCL Y5a'); SLUICE_PREFETCH_AHEAD overrides it.
 #define PREFETCH_AHEAD 3
 
 // Read-ahead policy of one cache, from its size (slots / experts per layer = how many layers' worth it holds): see cache_policy.
@@ -439,7 +439,7 @@ void gpu_prefetch_layer(model *m, int sj, int tokens) { // sj: a position of the
     else ec_prefetch_ahead(m->caches[ic], m->visit_local[sj], cand, E);
 }
 
-// Sets depth and quota of every cache from its size, at the start of a decode. Measured (docs/results.md 'SYCL Y5a round 4'): a cache that holds
+// Sets depth and quota of every cache from its size, at the start of a decode. Measured (docs/history/2026-11-sycl/results.md 'SYCL Y5a round 4'): a cache that holds
 // fewer than about three layers' worth of slots thrashes when it reads more than one layer ahead and gains nothing from the quota (whose
 // share per layer, (slots - 2 experts) / layers, is then under an eighth of a layer); depth d needs the pinned layer, d layers ahead and one
 // acquire reserve beside it, i.e. slots >= (d + 2) layers.

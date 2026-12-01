@@ -1,6 +1,6 @@
 # Expert cache
 
-**Expert cache.** A fixed pool of slots in RAM, filled with `O_DIRECT` reads, so page-cache eviction cannot slow it. The detailed notes follow, moved without loss from the project notes: layout, slots and readers; prefetch and read-ahead; the room rule and budgets; depth, quota and the ordering key; pages and pieces; the repack hook; and the cache split. Measurements quoted here are in [../results.md](../results.md); operator settings are in [../runbook.md](../runbook.md).
+**Expert cache.** A fixed pool of slots in RAM, filled with `O_DIRECT` reads, so page-cache eviction cannot slow it. The detailed notes follow, moved without loss from the project notes: layout, slots and readers; prefetch and read-ahead; the room rule and budgets; depth, quota and the ordering key; pages and pieces; the repack hook; and the cache split. Measurements quoted here are in [../results.md](../results.md); operator settings are in [runbook](../runbook/README.md).
 
 ## Layout, slots and readers
 

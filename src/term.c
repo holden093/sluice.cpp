@@ -312,7 +312,7 @@ static void prompt(int tty, const char *p) {
 // Display width: 0 for combining marks and zero-width characters, 2 for the East Asian wide and emoji ranges in cpw(), 1 otherwise (no full wcwidth
 // table; the one cluster rule is the zero-width joiner between two emoji, see cp_width: a family emoji is one 2-cell cluster; any other wide character after
 // a joiner, flags and skin-tone modifiers still count by their code points). Lines wrap at the window width; an input taller than the scroll
-// region is not redrawn correctly. Keys: see docs/runbook.md section 13.
+// region is not redrawn correctly. Keys: see docs/runbook/running.md.
 
 #define PASTE_MIN_CHARS 200 // a paste with more characters or more than PASTE_MIN_LINES lines collapses to a label
 #define PASTE_MIN_LINES 3

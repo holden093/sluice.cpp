@@ -176,7 +176,7 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
     }
 
     // A group that is only a few layers (the model's odd-sized layers: 2 of 40) and whose layers, together with those of the other such groups, fit in 1/8 of the budget gets slots for every one of
-    // them, so a prompt pass does not read those layers again from the SSD while the GPU waits (docs/results.md 'SYCL Y5c'); the other groups
+    // them, so a prompt pass does not read those layers again from the SSD while the GPU waits (docs/history/2026-11-sycl/results.md 'SYCL Y5c'); the other groups
     // split the rest by their share of the remaining bytes. Only with the SYCL backend (a CPU-only build keeps the byte share split).
     size_t inc_total = 0, boost_total = 0;
     size_t *want = xcalloc((size_t)n_groups, sizeof *want);

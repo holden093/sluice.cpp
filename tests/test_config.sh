@@ -1,5 +1,5 @@
 #!/bin/bash
-# The config file (docs/runbook.md section 16) on the real model. Usage: tests/test_config.sh model.gguf [build dir]
+# The config file (docs/runbook/settings.md) on the real model. Usage: tests/test_config.sh model.gguf [build dir]
 # Most checks stop at --dump-tokens or at the context check (before the model weights are loaded); the last ones decode a few tokens, one is a piped -i session that starts
 # without -m. The unit test (ctest profile) covers the parser and every error message.
 set -u
@@ -203,7 +203,7 @@ itool() { # NAME CONFIGLINES [flags]: piped -i, one /tool call; stdout in NAME.o
     local name=$1 lines=$2
     shift 2
     { cat "$out/base.conf"; printf '%b' "$lines"; } >"$out/$name.conf"
-    printf '/tool read_file path=docs/runbook.md max_lines=3\n' | "$S" --config "$out/$name.conf" -i -n 2 --tools-root "$root" "$@" >"$out/$name.out" 2>"$out/$name.err"
+    printf '/tool read_file path=docs/runbook/README.md max_lines=3\n' | "$S" --config "$out/$name.conf" -i -n 2 --tools-root "$root" "$@" >"$out/$name.out" 2>"$out/$name.err"
 }
 itool tools_only 'tools = ask\n'
 grep -q "unknown command '/tool'" "$out/tools_only.err"
@@ -231,13 +231,14 @@ threads = 3
 device = cpu
 mem_target_gib = 12
 EOF
-SLUICE_TEST_CGROUP_ROOT="$out/nocg" SLUICE_TEST_CGROUP_REL="" "$S" --config "$out/m.conf" -p hi -n 1 --temp 0 --stats >/dev/null 2>"$out/m.err"
+# No cgroup limit applies to the two runs that set --mem-target-gib or read it from the config: a fake cgroup tree without limit files (an explicit target above 75% of the scope's limit is lowered),
+# so the test does not depend on the size of the scope it runs in. The variables are set for these two commands only.
+nocg="$out/nocg"
+mkdir -p "$nocg"
+SLUICE_TEST_CGROUP_ROOT="$nocg" SLUICE_TEST_CGROUP_REL="" "$S" --config "$out/m.conf" -p hi -n 1 --temp 0 --stats >/dev/null 2>"$out/m.err"
 grep -q '^settings    context 2048, batch 512, threads 3, cpu$' "$out/m.err" && grep -q '^governor    target 12\.0 GiB' "$out/m.err"
 check "ctx, batch, threads, device and mem_target_gib come from the config" $?
-# No cgroup limit applies to these runs (a fake cgroup tree without limit files): an explicit target above 75% of the scope's limit would be lowered (E5.7), and the test must not depend on the size of the scope it runs in.
-mkdir -p "$out/nocg"
-export SLUICE_TEST_CGROUP_ROOT="$out/nocg" SLUICE_TEST_CGROUP_REL=""
-"$S" --config "$out/m.conf" -p hi -n 1 --temp 0 --stats -c 1024 -b 256 -t 2 --gpu --mem-target-gib 14 >/dev/null 2>"$out/m2.err"
+SLUICE_TEST_CGROUP_ROOT="$nocg" SLUICE_TEST_CGROUP_REL="" "$S" --config "$out/m.conf" -p hi -n 1 --temp 0 --stats -c 1024 -b 256 -t 2 --gpu --mem-target-gib 14 >/dev/null 2>"$out/m2.err"
 grep -q '^settings    context 1024, batch 256, threads 2, gpu$' "$out/m2.err" && grep -q '^governor    target 14\.0 GiB' "$out/m2.err"
 check "-c, -b, -t, --gpu and --mem-target-gib beat the config" $?
 
