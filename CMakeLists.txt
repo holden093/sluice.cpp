@@ -279,6 +279,8 @@ target_compile_options(test_governor_script PRIVATE -UNDEBUG)
 target_link_libraries(test_governor_script PRIVATE sluicecore)
 # E5.6: the offline cache study (tools/sim_hot.py) on a synthetic trace; needs python3, no model.
 add_test(NAME sim_hot COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_sim_hot.py)
+# E5.7: the pty tests' wait-until-stable helper (tests/pty_drive.py wait_stable) on a fake value; no model.
+add_test(NAME pty_helper COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/pty_drive.py helper_selftest x x ${CMAKE_BINARY_DIR})
 # E5.6: the hot-list preload on a synthetic model (order, free slots only, chunks, cancel, a step inside a decode dies). No model.
 add_executable(test_preload tests/test_preload.c)
 target_compile_options(test_preload PRIVATE -UNDEBUG)

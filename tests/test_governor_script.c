@@ -160,6 +160,21 @@ int main(int argc, char **argv) {
         rc.mem_available = 3 * GIB;
         gov_apply_cgroup(&rc);
         assert(rc.mem_available == 3 * GIB && "a smaller MemAvailable stays");
+        // E5.7 round 2: an explicit target is capped to 75% of the limit, and the room below the limit caps the budget itself (cache now + room - 1.5 GiB), so one reading at the start of a growth stops short
+        assert(rc.cg_limited && rc.cg_room == 10 * GIB);
+        assert(gov_cgroup_target_cap() == 12 * GIB && "75% of the 16 GiB limit");
+        governor gc;
+        gov_init(&gc, 16 * GIB, GIB, 14 * GIB);
+        gov_reading rg = {.now = 5, .non_cache = 3 * GIB, .mem_available = 20 * GIB, .cache = 2 * GIB};
+        assert(gov_update(&gc, &rg) == 13 * GIB && "not limited: the target's room, 16 - 3 GiB");
+        rg.cg_limited = 1;
+        rg.cg_room = 4 * GIB;
+        assert(gov_update(&gc, &rg) == 2 * GIB + 4 * GIB - 1536 * MIB && "limited: the cache now plus the room less the desktop's 1.5 GiB");
+        rg.cg_room = GIB;
+        assert(gov_update(&gc, &rg) == 2 * GIB && "less than 1.5 GiB of room: no growth (the budget is the cache now)");
+        rg.cache = 12 * GIB;
+        rg.cg_room = 6 * GIB;
+        assert(gov_update(&gc, &rg) == 13 * GIB && "a room that is enough leaves the target's budget");
         puts("governor script: the cgroup's room bounds MemAvailable, memory.max the default target");
         unsetenv("SLUICE_TEST_CGROUP_ROOT");
     }

@@ -101,6 +101,12 @@ size_t gov_update(governor *g, const gov_reading *r) {
 
     const size_t room = g->target > r->non_cache ? g->target - r->non_cache : 0;
     size_t budget = room < g->pressure_limit ? room : g->pressure_limit;
+    // The cgroup's room caps the budget too (not only the pressure test above): the cache may grow by what the cgroup has left minus the desktop's share, so a single reading
+    // at the start of a background growth already stops short of the limit.
+    if (r->cg_limited) {
+        const size_t grow = r->cg_room > AVAILABLE_LOW ? r->cg_room - AVAILABLE_LOW : 0;
+        if (budget > r->cache + grow) budget = r->cache + grow;
+    }
     if (budget < g->min_cache) budget = g->min_cache;
     if (budget > g->max_cache) budget = g->max_cache;
     g->budget = budget;
@@ -197,7 +203,14 @@ size_t gov_cgroup_limit(void) {
 
 void gov_apply_cgroup(gov_reading *r) {
     const size_t room = gov_cgroup_room(); // a limit on the process's cgroup (a systemd scope, a container) is the memory it has, whatever the system has free
+    r->cg_limited = room != SIZE_MAX;
+    r->cg_room = room;
     if (room < r->mem_available) r->mem_available = room;
+}
+
+size_t gov_cgroup_target_cap(void) {
+    const size_t lim = gov_cgroup_limit();
+    return lim == SIZE_MAX ? SIZE_MAX : lim / 4 * 3;
 }
 
 void gov_read_system(gov_reading *r) {

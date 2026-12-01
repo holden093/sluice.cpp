@@ -377,6 +377,7 @@ static size_t mem_budget_now(mem_tick *t, double now, size_t extra_non_cache, go
     static unsigned n_read;
     r.non_cache = gov_non_cache(rss, live_bytes, cache) + extra_non_cache + (jitter_mib ? (size_t)((n_read++ * 37u) % (unsigned)jitter_mib) << 20 : 0);
     r.returning = gov_returning(&t->ret, now, freed_bytes);
+    r.cache = cache;
     gov_read_system(&r);
     const size_t budget = gov_update(&t->g, &r);
     *rp = r;
@@ -710,6 +711,14 @@ int main(int argc, char **argv) {
     if (auto_gov) a.mem_target_gib = auto_mem_target(&a, &cv);
     settings st;
     resolve_settings(&a, g, &st);
+    if (!auto_gov && a.mem_target_gib > 0) { // an explicit target stays inside the cgroup it runs in: 75% of its limit, as the default target does
+        const size_t cap = gov_cgroup_target_cap();
+        if (cap != SIZE_MAX && a.mem_target_gib * (double)(1 << 30) > (double)cap) {
+            fprintf(stderr, "warning: --mem-target-gib %g is above 75%% of this cgroup's memory limit (%.1f GiB of %.1f GiB): using %.1f GiB\n", a.mem_target_gib, (double)cap / (1 << 30),
+                    (double)gov_cgroup_limit() / (1 << 30), (double)cap / (1 << 30));
+            a.mem_target_gib = (double)cap / (1 << 30);
+        }
+    }
     if (auto_gov && a.mem_target_gib > 0) a.gov_start_mib = a.cache_mib; // the preset's size (8192): the default governor starts there and grows with the free memory
     tools_configure(a.tools_mode == 2 ? TOOLS_ASK : a.tools_mode == 3 || (a.tools_mode == 0 && a.tui) ? TOOLS_AUTO : TOOLS_OFF, a.tools_root, a.tools_max_calls);
     tokenizer *tk = tokenizer_create(g);

@@ -234,8 +234,8 @@ EOF
 "$S" --config "$out/m.conf" -p hi -n 1 --temp 0 --stats >/dev/null 2>"$out/m.err"
 grep -q '^settings    context 2048, batch 512, threads 3, cpu$' "$out/m.err" && grep -q '^governor    target 12\.0 GiB' "$out/m.err"
 check "ctx, batch, threads, device and mem_target_gib come from the config" $?
-"$S" --config "$out/m.conf" -p hi -n 1 --temp 0 --stats -c 1024 -b 256 -t 2 --gpu --mem-target-gib 14 >/dev/null 2>"$out/m2.err"
-grep -q '^settings    context 1024, batch 256, threads 2, gpu$' "$out/m2.err" && grep -q '^governor    target 14\.0 GiB' "$out/m2.err"
+"$S" --config "$out/m.conf" -p hi -n 1 --temp 0 --stats -c 1024 -b 256 -t 2 --gpu --mem-target-gib 9 >/dev/null 2>"$out/m2.err"
+grep -q '^settings    context 1024, batch 256, threads 2, gpu$' "$out/m2.err" && grep -q '^governor    target 9.0 GiB' "$out/m2.err"
 check "-c, -b, -t, --gpu and --mem-target-gib beat the config" $?
 
 # 12. tools_max_calls from the config: one call runs, the next is refused, the model answers; --tools-max-calls 3 beats it

@@ -20,6 +20,10 @@ Measurement tools: bench.py, regress.py, memwatch.py, sim_cache.py, memhog.py, b
 
 `tools/make_hotlist.py OUT.hotlist TRACE...`: builds the hot list `profiles/<arch>.hotlist` (the preload of `--preload-hot`) from routing traces: per trace the counts per (layer, expert) scaled to 64, summed, scaled to 64 again. `tools/sim_hot.py` also replays the preload (`preload`, `preload+seed`, `preload50`) with today's real `take_slot` rule.
 
+## sweep_mem.py (E5.7)
+
+`tools/sweep_mem.py run SLUICE MODEL OUTDIR MODE DELAY` runs one `-i` session (test path, piped input) of eight fixed turns (1.5K, 1.4K, 9.5K tokens, five short mixed ones; `-c 16384 -n 128`, greedy) in a mode (`fixed4096|fixed8192|fixed12288|gov|gov16|cpu`) and writes `result.json`: ready time, each turn's prompt and generation rate, peak VmRSS and VmLck, lowest MemAvailable, load at start and during, the sha256 of the context ids (equal in every GPU mode) and `stderr.txt`; `table RESULT.json...` prints the markdown table. Run it like any model run (flock, a capped scope, `tools/memwatch.py`); load below 2 at the start is the caller's job (the evidence's `run_all.sh` waits for it). An explicit `--mem-target-gib` is capped to 75% of the scope's limit (with a warning).
+
 ## sim_cache.py, memhog.py, bench_sustained.py
 
 `tools/sim_cache.py`: replays expert traces through eviction policies. `tools/memhog.py` and `tools/bench_sustained.py`: stress and sustained runs. `tools/soak.py`: a long piped `-i` session (sets `SLUICE_TEST_REPL=1` itself) (hundreds of turns, `/reset`, `/preset`, `/think`, optional memhog and governor) that samples VmRSS, VmLck and the SYCL import counters per turn into a CSV and fails on a leak or a tok/s drift (rules and command: [../runbook.md](../runbook.md) section 13; the counters need `SLUICE_TEST_MEM_TRACE`, which it sets).

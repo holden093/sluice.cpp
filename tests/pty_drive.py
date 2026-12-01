@@ -217,16 +217,32 @@ def screen_of(s, rows=ROWS, cols=COLS):
     return sc
 
 
-def settle(s, quiet=0.4, timeout=20):
+def wait_stable(read, interval=0.5, timeout=60, s=None):
+    """The one wait-until-stable of the pty tests: calls read() (a value: VmLck, a token count, the length of the output, a screen row) until it returns the same value over
+    `interval` seconds; returns that value, or None when `timeout` passes first. With a session, its output is read in the meantime. A test that reads a value after a change
+    (a release, a regrow, a reply, a redraw) reads it through this, not after a fixed sleep: the first reading after the change may come while it is still going on."""
     end = time.time() + timeout
-    last = len(s.out)
+    v = read()
     t = time.time()
     while time.time() < end:
-        s.pump(0.1)
-        if len(s.out) != last:
-            last, t = len(s.out), time.time()
-        elif time.time() - t >= quiet:
-            return
+        if s is not None: s.pump(0.1)
+        else: time.sleep(0.1)
+        w = read()
+        if w != v:
+            v, t = w, time.time()
+        elif time.time() - t >= interval:
+            return v
+    return None
+
+
+def drain(s, seconds):
+    """Reads the session's output for `seconds`."""
+    end = time.time() + seconds
+    while time.time() < end: s.pump(0.05)
+
+
+def settle(s, quiet=0.4, timeout=20):
+    wait_stable(lambda: len(s.out), quiet, timeout, s)
 
 
 def await_prompt(s, start):
@@ -1131,23 +1147,49 @@ def vmlck_mib(pid):
     return -1
 
 
+def stable_vmlck(pid, s=None, interval=0.5, timeout=30, read=None):
+    """VmLck (MiB) once it has not changed over `interval` seconds (a release or a regrow in flight is over); a value that does not settle fails the scenario with a message.
+    read: the reading, a test hook (default vmlck_mib)."""
+    read = read or vmlck_mib
+    v = wait_stable(lambda: read(pid), interval, timeout, s)
+    if v is None: result(False, "VmLck of pid %d did not settle within %d s (last reading %d MiB): a release or a regrow that never ends" % (pid, timeout, read(pid)))
+    return v
+
+
 def wait_vmlck(pid, below=None, above=None, timeout=60):
-    """Polls /proc/PID/status until VmLck is below / above a value (MiB); returns it, or None. A drop (below) is returned only once the release has settled: two readings 0.5 s
-    apart are equal (the first reading under the threshold comes while the release is still dropping)."""
+    """Polls /proc/PID/status until VmLck is below / above a value (MiB); returns it, or None. A drop (below) is returned only once the release has settled (wait_stable)."""
     end = time.time() + timeout
     while time.time() < end:
         v = vmlck_mib(pid)
         if below is not None and v < below:
-            while time.time() < end:
-                time.sleep(0.5)
-                w = vmlck_mib(pid)
-                if w == v: return v
-                v = w
-            return None
+            return wait_stable(lambda: vmlck_mib(pid), 0.5, max(1.0, end - time.time()))
         if above is not None and v > above: return v
         time.sleep(0.2)
     return None
 
+
+if scenario in ("helper_selftest", "helper_selftest_moving"):
+    # wait_stable on a fake value (no model): it changes at 0.2, 0.4, 0.6 and 0.8 s from the start, then stays. wait_stable(interval 0.5) must return the last value (the one it
+    # settles on), not the first reading after the first change; with a timeout shorter than the settling it returns None; stable_vmlck reads a real process (this one).
+    t0 = time.time()
+    fake = lambda: min(4, int((time.time() - t0) / 0.2))
+    v = wait_stable(fake, 0.5, 10)
+    bad = []
+    if v != 4: bad.append("wait_stable returned %r, the value it settles on is 4" % (v,))
+    if time.time() - t0 < 1.2: bad.append("wait_stable returned after %.2f s, before the value had been unchanged for 0.5 s" % (time.time() - t0))
+    t0 = time.time()
+    if wait_stable(fake, 0.5, 0.6) is not None: bad.append("wait_stable did not time out on a value that was still changing")
+    if wait_stable(lambda: 7, 0.3, 5) != 7: bad.append("a constant value is returned")
+    # stable_vmlck on a value that never settles fails the scenario (a child run: result() exits) and says why; one that settles returns it
+    cnt = [0]
+    def moving(pid): cnt[0] += 1; return cnt[0]
+    if stable_vmlck(os.getpid(), read=lambda pid: 5, interval=0.2, timeout=3) != 5: bad.append("stable_vmlck did not return a settled value")
+    if scenario == "helper_selftest":
+        r = subprocess.run([sys.executable, "-I", os.path.abspath(sys.argv[0]), "helper_selftest_moving", "x", "x", outdir], capture_output=True, text=True)
+        if r.returncode == 0 or "did not settle" not in r.stdout: bad.append("stable_vmlck on a moving value did not fail with its message (exit %d: %r)" % (r.returncode, r.stdout[-200:]))
+    else:
+        stable_vmlck(os.getpid(), read=moving, interval=0.5, timeout=1)
+    result(not bad, "; ".join(bad))
 
 if scenario == "tui_dumb":
     # TERM=dumb on a real terminal: refused before the model file is opened (the path does not exist and its error never appears)
@@ -1389,11 +1431,16 @@ elif scenario == "tui_scroll":
     if ctx_of(snap(s)) < 700: result(False, "the reply did not stream (ctx %d)" % ctx_of(snap(s)))
     h = ROWS - 3  # the conversation rows; the rule is row h
     def pane(): return snap(s).lines()[:h]
+    def view_stable(cond):
+        # the key is read once per token (slowly under load): first until the screen shows its effect, then until the view has not changed over 0.4 s
+        t_end = time.time() + 20
+        while time.time() < t_end and not cond(snap(s).lines()): s.pump(0.1)
+        return wait_stable(lambda: tuple(snap(s).lines()[:h]), 0.4, 20, s)
     a = pane()
     if not any(a[h - 3:]) or "scrolled" in snap(s).lines()[h]: result(False, "not following before the test: %r" % a[-2:])
     mark = len(s.out)
     s.send(PGUP)
-    settle(s, 0.4, timeout=2)
+    view_stable(lambda l: "scrolled, End follows" in l[h])  # scrolled up the view stands still, however slowly the tokens come
     sc1 = snap(s)
     b1 = sc1.lines()[:h]
     if b1 == a: bad.append("PgUp during the reply did not change the view")
@@ -1405,13 +1452,15 @@ elif scenario == "tui_scroll":
     if sc2.lines()[:h] != b1: bad.append("the view moved while scrolled up")
     if ctx_of(sc2) <= c1: bad.append("the reply stopped streaming while scrolled (ctx %d -> %d)" % (c1, ctx_of(sc2)))
     s.send(b"\x1b[H")  # Home
-    settle(s, 0.4, timeout=2)
+    view_stable(lambda l: "context 4,096 tokens" in l[0])
     if "context 4,096 tokens" not in snap(s).lines()[0]: bad.append("Home did not show the start: %r" % snap(s).lines()[0])
     s.send(PGDN)
-    settle(s, 0.4, timeout=2)
+    view_stable(lambda l: "context 4,096 tokens" not in l[0])
     if "context 4,096 tokens" in snap(s).lines()[0]: bad.append("PgDn did not move down from the start")
     s.send(b"\x1b[F")  # End
-    settle(s, 0.4, timeout=2)
+    t_end = time.time() + 15
+    while time.time() < t_end and "scrolled" in snap(s).lines()[h]: s.pump(0.1)  # following again (the pane moves with the reply: only the rule row is read)
+    drain(s, 0.3)
     sc3 = snap(s)
     if "scrolled" in sc3.lines()[h]: bad.append("End did not resume following: %r" % sc3.lines()[h])
     if sc3.lines()[:h] == b1: bad.append("End did not show the newest text")
@@ -1529,9 +1578,10 @@ elif scenario == "tui_never":
     typed = ""  # the printable bytes sent during the reply: they are held and land in the box when it ends
     for pre, suf, name in ((b"\x1b[5", b"~", "ESC [ 5 then ~"), (b"\x1bO", b"H", "ESC O then H"), (b"\x1b", b"OH", "Escape then OH")):
         for i in range(5):
+            drain(s, 0.3)  # the output that came meanwhile is read first: the count below is the count at the key, not an old one
             s.send(pre)
+            drain(s, 0.3)  # a sleep does not read the pty: a count taken before it is stale and the wait below would be over at once
             c0 = ctx_of(snap(s))
-            time.sleep(0.3)
             t_end = time.time() + 20
             while time.time() < t_end and ctx_of(snap(s)) < c0 + 8: s.pump(0.1)  # several tokens (polls, with a stalled token or two) went by, so the stale drop had its chance
             s.send(suf)
@@ -1746,7 +1796,7 @@ elif scenario in ("tui_idle", "repl_idle", "repl_idle_gov"):
             s = Session(["-n", "20", "--stats", "--think", "off", "--grow-background", "off", "--idle-release", str(idle)], env)
             if not s.wait_for(b"/help lists the commands", timeout=240): result(False, "no first frame")
             settle(s, 0.5)
-            lck0 = vmlck_mib(s.pid)
+            lck0 = stable_vmlck(s.pid, s)
             r = {"lck0": lck0}
             for i, (how, m) in enumerate(steps):
                 if i >= 1 and idle > 0:  # the pause before this turn: the cache is given back
@@ -1795,7 +1845,7 @@ elif scenario in ("tui_idle", "repl_idle", "repl_idle_gov"):
                     s.finish(timeout=5)
                     result(False, "turn %d (%s) did not complete (the session ended with: %r)" % (i + 1, how, s.out[-400:]))
                 settle(s, 0.5)
-                r["lck_after%d" % (i + 1)] = vmlck_mib(s.pid)
+                r["lck_after%d" % (i + 1)] = stable_vmlck(s.pid, s)
             if idle > 0:  # after the last turn (begun by Up) the cache is given back once more
                 r["lck_final"] = wait_vmlck(s.pid, below=lck0 - min_drop, timeout=60)
                 if r["lck_final"] is None: bad.append("after the turn begun by Up and Enter the idle release never fired again (VmLck stayed at %d MiB)" % vmlck_mib(s.pid))
@@ -1839,8 +1889,7 @@ elif scenario in ("tui_idle", "repl_idle", "repl_idle_gov"):
                 if not wait_err(b"turn %d:" % (i + 1)):
                     time.sleep(1); wait_err(b"\x00", 1)
                     p.kill(); result(False, "turn %d did not complete (stderr: %r)" % (i + 1, err[-400:]))
-                time.sleep(0.5)
-                r["lck_after%d" % (i + 1)] = vmlck_mib(p.pid)
+                r["lck_after%d" % (i + 1)] = stable_vmlck(p.pid)
                 if i == 0: r["lck0"] = r["lck_after1"]
             p.stdin.close()
             rc = p.wait(timeout=120)
@@ -1908,15 +1957,15 @@ elif scenario in ("tui_grow", "repl_grow_gov"):
                 r["lck_grown"] = wait_vmlck(s.pid, above=r["lck_target"] - 128, timeout=60)
                 if r["lck_grown"] is None: bad.append("natural: with no input the cache did not grow to the reference size (VmLck %d MiB, reference %d)" % (vmlck_mib(s.pid), r["lck_target"]))
             if mode != "rush": settle(s, 0.5)  # (rush: the message goes at the ready line)
-            r["lck_full"] = vmlck_mib(s.pid)
+            r["lck_full"] = stable_vmlck(s.pid, s)
             if mode == "hold":
                 time.sleep(2.5)
-                r["lck_hold"] = vmlck_mib(s.pid)
+                r["lck_hold"] = stable_vmlck(s.pid, s)
                 s.send(b"/stats\r")  # a command: not the start of a message, the growth stays held
                 if not s.wait_for(b"started small and is growing", timeout=30): bad.append("hold: /stats does not say the cache started small and is growing")
                 s.send(b"\x1b")
                 settle(s, 0.3)
-                if vmlck_mib(s.pid) > r["lck_hold"] + 200: bad.append("hold: a command grew the cache")
+                if stable_vmlck(s.pid, s) > r["lck_hold"] + 200: bad.append("hold: a command grew the cache")
             for i, m in enumerate(msgs):
                 mark = len(s.out)
                 s.send(m.encode() + ENTER)
@@ -1924,7 +1973,7 @@ elif scenario in ("tui_grow", "repl_grow_gov"):
                     s.finish(timeout=5)
                     result(False, "%s: turn %d did not complete (the session ended with: %r)" % (mode, i + 1, s.out[-400:]))
                 settle(s, 0.5)
-                r["lck_after%d" % (i + 1)] = vmlck_mib(s.pid)
+                r["lck_after%d" % (i + 1)] = stable_vmlck(s.pid, s)
             if mode != "ref":  # the growth is complete: /stats no longer says the cache is growing, and the status bar neither
                 s.send(b"/stats\r")
                 settle(s, 0.6)
@@ -1969,7 +2018,7 @@ elif scenario in ("tui_grow", "repl_grow_gov"):
                 except BlockingIOError: pass
             if b"/help lists the commands" not in err: p.kill(); result(False, "no ready line (%s)" % grow)
             time.sleep(4.0)  # the growth (about 1 s for the budget) is long done; a full-size growth would be too (no input is typed)
-            lck = vmlck_mib(p.pid)
+            lck = stable_vmlck(p.pid)
             try: err += os.read(p.stderr.fileno(), 65536) or b""
             except BlockingIOError: pass
             p.stdin.write(msgs[0].encode() + b"\n"); p.stdin.flush()
@@ -2076,6 +2125,44 @@ elif scenario == "cgroup_gov":
     elif max(procs) > 0.92 * limit_mib: bad.append("the process reached %d MiB of the %d MiB limit" % (max(procs), limit_mib))
     if peak > 0.97 * limit_mib: bad.append("memory.peak %d MiB is at the limit of %d MiB" % (peak, limit_mib))
     print("cgroup limit %d MiB, memory.peak %d MiB, highest process memory logged %s MiB, %d governor lines, %d turns" % (limit_mib, peak, max(procs) if procs else None, len(procs), err.count("turn ")))
+    result(not bad, "; ".join(bad))
+
+# E5.7 round 2: an explicit --mem-target-gib at the size of the cgroup (16 GiB in a 16 GiB scope; the scope's limit is read from its memory.max) is capped to 75% of the limit with one warning
+# line, and the session (background growth after 12 s of typing time, then five turns) is not OOM-killed and memory.peak stays under the limit. The log is kept in OUTDIR/cgroup_target.err.
+elif scenario == "cgroup_target":
+    import re
+    rel = [l.strip()[3:] for l in open("/proc/self/cgroup") if l.startswith("0::")][0]
+    cg = "/sys/fs/cgroup" + rel
+    mx = open(cg + "/memory.max").read().strip()
+    if mx == "max": result(False, "not in a capped scope (memory.max is max): run tests/test_governor_cgroup.sh")
+    limit_mib = int(mx) >> 20
+    txt = " ".join(open("src/model.c", errors="replace").read().split())
+    msgs = [txt[2000 + 11000 * i:2000 + 11000 * i + 5200] for i in range(5)]
+    env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_GOV_LOG="1", SLUICE_TEST_IDLE_LOG="1")
+    argv = [sluice, "-m", model, "-P", "chat", "--temp", "0", "-c", "8192", "--think", "off", "--tools", "off", "-i", "-n", "8", "--stats", "--mem-target-gib", str(limit_mib // 1024)]
+    errpath = os.path.join(outdir, "cgroup_target.err")
+    errf = open(errpath, "wb")  # sluice writes its log into the file itself: an OOM kill of the scope keeps what it said
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, env=env)
+    time.sleep(12)  # typing time: the background growth (and the preload) run with no turn
+    try:
+        p.stdin.write(("\n".join(msgs) + "\n").encode()); p.stdin.close()
+    except BrokenPipeError: pass
+    try: p.communicate(timeout=900)
+    except subprocess.TimeoutExpired:
+        p.kill(); p.communicate()
+    errf.close()
+    err = open(errpath, errors="replace").read()
+    peak = int(open(cg + "/memory.peak").read()) >> 20
+    procs = [int(x) for x in re.findall(r"process_mib=(\d+)", err)]
+    bad = []
+    if "warning: --mem-target-gib" not in err or "75%" not in err: bad.append("no warning line about the target above 75% of the cgroup limit")
+    mt = re.search(r"gov target_mib=(\d+)", err)
+    if not mt: bad.append("no governor target line")
+    elif int(mt.group(1)) > 0.76 * limit_mib: bad.append("the target %s MiB is above 75%% of the cgroup limit of %d MiB" % (mt.group(1), limit_mib))
+    if p.returncode != 0: bad.append("exit %d (killed by the OOM killer: %s)" % (p.returncode, "yes" if p.returncode in (-9, 137) else "no"))
+    if err.count("turn ") < 5: bad.append("only %d of 5 turns completed" % err.count("turn "))
+    if peak > 0.95 * limit_mib: bad.append("memory.peak %d MiB is within 5%% of the limit of %d MiB" % (peak, limit_mib))
+    print("cgroup limit %d MiB, memory.peak %d MiB, highest process memory logged %s MiB, %d turns, exit %s" % (limit_mib, peak, max(procs) if procs else None, err.count("turn "), p.returncode))
     result(not bad, "; ".join(bad))
 
 # E5.6: the hot-list preload. repl_preload (the -i test path, SLUICE_TEST_PRELOAD_SYNC: the whole list before the first prompt): with --preload-hot on the cache holds the list's experts before

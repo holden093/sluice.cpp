@@ -14,6 +14,9 @@ typedef struct {
     size_t mem_available;  // MemAvailable
     double psi_full_avg10; // /proc/pressure/memory, percent
     size_t returning;      // bytes freed recently but not yet back in MemAvailable (see gov_returning)
+    size_t cache;          // the expert cache's size now (with cg_limited: the room below counts it)
+    int cg_limited;        // the process's cgroup has a limit (gov_apply_cgroup set it)
+    size_t cg_room;        // with cg_limited: memory.max / memory.high minus memory.current, the smallest over the cgroup chain
 } gov_reading;
 
 typedef struct {
@@ -68,4 +71,7 @@ void gov_read_system(gov_reading *r);
 // Test hook: SLUICE_TEST_CGROUP_ROOT=DIR and SLUICE_TEST_CGROUP_REL=/a/b (read once) look in DIR/a/b, DIR/a and DIR instead of /sys/fs/cgroup and /proc/self/cgroup.
 size_t gov_cgroup_room(void);
 size_t gov_cgroup_limit(void);
+// The most an explicit target may be: 75% of gov_cgroup_limit() (the rule of the default target; the 25% is for what the target does not count: the KV cache and activations
+// that are not yet touched when the process is read, the GPU runtime's own memory, kernel memory), SIZE_MAX when no cgroup limit applies.
+size_t gov_cgroup_target_cap(void);
 void gov_apply_cgroup(gov_reading *r); // mem_available = the smaller of it and gov_cgroup_room() (gov_read_system calls it after the /proc readings, not on scripted ones)
