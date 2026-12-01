@@ -12,6 +12,8 @@ Work follows `docs/plan.md`. Results go in `docs/results.md`. The operator runbo
 
 Run `ctest` in the build directory. With `-DSLUICE_TEST_MODEL=<gguf>`, it also runs `tests/verify_reference.sh`.
 
+`doc_links` and `doc_flags` (no model) check that every link and anchor of the tracked Markdown files resolves and that `docs/runbook.md` names every `--help` option and config key: a new flag needs its runbook line.
+
 Do not expect bit-exact results or tighten the thresholds in `tests/compare_logits.py` without new evidence. Float noise near 1e-7 flips 8-bit quantization rounding, and that grows through the layers. llama.cpp disagrees with itself by the same amount between its tiled and non-tiled kernels. The test measures that noise floor on every run.
 
 Any kernel rewrite must pass the reference test, and a GPU kernel change must also pass `sycl_kernels` and `sycl_gpu` (they compare every SYCL kernel, the quantization of the inputs and the whole forward pass with the CPU's on real weights). Quantized inputs must equal the CPU's exactly: device division and sqrt are not correctly rounded by default, so the SYCL build uses `-foffload-fp32-prec-div/-sqrt` and `-fp-model=precise`.

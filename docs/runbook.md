@@ -134,7 +134,7 @@ Every error message below begins with `error: ` and ends the run with exit code 
 7. Leave `-b` at its default of 2048 unless you have measured a better value. A larger batch reads each expert once per batch; at `-c 131072`, `-b 2048` takes 0.88 GiB of GPU working memory against 0.40 GiB at `-b 512`.
 8. Leave `-t` at 8, the test machine's core count.
    For the package power cap and the cache size to use day to day, see section 11.
-9. Keep `--draft-max` off unless you work on code only. Since Y5e the verify and rollback run on the GPU (how it works: [GPU backend](dev/gpu-backend.md)). Measured at an 8 GiB cache (docs/results.md 'SYCL Y5e'): code +13-15% at `--draft-max 1` (22.7-23.6 tok/s against 19.8-20.8), +3-10% at 2 and +4-18% at 3 (3-run cells); prose -1 to -2% at 1 and -12 to -27% at 2-3; greedy text after a long prompt: no gain at any depth. Use 1 for code. Greedy and seeded sampled output equal the no-draft output.
+9. `--draft-p-min F` (default 0, as in llama.cpp) stops a draft below that top probability; leave it at 0 unless you tune drafting. Keep `--draft-max` off unless you work on code only. Since Y5e the verify and rollback run on the GPU (how it works: [GPU backend](dev/gpu-backend.md)). Measured at an 8 GiB cache (docs/results.md 'SYCL Y5e'): code +13-15% at `--draft-max 1` (22.7-23.6 tok/s against 19.8-20.8), +3-10% at 2 and +4-18% at 3 (3-run cells); prose -1 to -2% at 1 and -12 to -27% at 2-3; greedy text after a long prompt: no gain at any depth. Use 1 for code. Greedy and seeded sampled output equal the no-draft output.
 
 ## 6. Use the prompt cache
 
@@ -156,6 +156,10 @@ Every error message below begins with `error: ` and ends the run with exit code 
 | Switch | Effect | When to use it |
 |---|---|---|
 | `--cpu` | Runs everything on the CPU. | There is no usable Level Zero GPU, or you need the CPU result to compare. |
+| `--dump-layers FILE` | Writes each layer's output (raw F32). | You compare layers with another implementation (`tools/layer_diff.py`). |
+| `--dump-kv FILE` | Writes the attention layers' KV cells at the end of the run. | You debug the KV cache. |
+| `--dump-attn-from N` | With `--dump-attn FILE`: only the scans at position N or later. | You debug attention on a long context without a huge dump. |
+| `--dump-mtp FILE` | Writes, for each generated token, 3 draft steps of logits and h (raw F32). | You compare the MTP head with another implementation. |
 | `SLUICE_GPU_PROFILE=1` | Prints GPU time per kind of step at exit. | You tune or diagnose speed. Every step waits for the GPU, so totals run slower. |
 | `SLUICE_GPU_TIMING=1` | Prints the GPU busy and idle time of each big batch (the CPU-side split, with `prefetch waits`; `2` also prints a per-layer table: wait for the GPU, handoff including the wait for unfinished reads, enqueue, prefetch call, prefetch wait, cycle, in ms). | You check whether the GPU waits for the CPU. |
 | `SLUICE_PREFETCH_AHEAD=N` | layers whose experts are read ahead of the layer being handed off (upper bound, default 3; how the depth actually used per cache is derived from it: [expert cache](dev/expert-cache.md); 0 uses the Y4 pattern; 4 reads more than an 8 GiB cache keeps and is slower). | You tune prefetch on a machine with a different NVMe or cache size. |

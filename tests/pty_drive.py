@@ -2161,6 +2161,9 @@ elif scenario == "cgroup_target":
     elif int(mt.group(1)) > 0.76 * limit_mib: bad.append("the target %s MiB is above 75%% of the cgroup limit of %d MiB" % (mt.group(1), limit_mib))
     if p.returncode != 0: bad.append("exit %d (killed by the OOM killer: %s)" % (p.returncode, "yes" if p.returncode in (-9, 137) else "no"))
     if err.count("turn ") < 5: bad.append("only %d of 5 turns completed" % err.count("turn "))
+    budgets = [int(x) for x in re.findall(r"budget_mib=(\d+)", err)]
+    if not budgets: bad.append("no governor tick line")
+    elif min(budgets) < 0.35 * limit_mib: bad.append("the governor's budget fell to %d MiB (limit %d MiB): the room cap counted the cache as zero or the cgroup room wrongly" % (min(budgets), limit_mib))
     if peak > 0.95 * limit_mib: bad.append("memory.peak %d MiB is within 5%% of the limit of %d MiB" % (peak, limit_mib))
     print("cgroup limit %d MiB, memory.peak %d MiB, highest process memory logged %s MiB, %d turns, exit %s" % (limit_mib, peak, max(procs) if procs else None, err.count("turn "), p.returncode))
     result(not bad, "; ".join(bad))
