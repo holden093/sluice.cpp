@@ -19,3 +19,23 @@ The `sycl_kernels` self-test named here is part of the kernel check harness, des
 ## AOT target and JIT fallback
 
 Device code is compiled ahead of time for Lunar Lake (`SLUICE_SYCL_TARGET`, default `intel_gpu_lnl_m`, empty = JIT; the first run of a JIT binary compiles every kernel, 16 s instead of 6 s for a cold 1,314-token prompt); the offload flags are needed at the link in both modes (see above).
+
+## Ubuntu container with oneAPI 2026.2 (checked 2 December 2026)
+
+- Run `source /opt/intel/oneapi/setvars.sh` in the shell before `cmake` and `cmake --build`. The compiler is `icpx` 2026.2.1 and the runtime is `libsycl.so.9`. A binary that an older oneAPI built links `libsycl.so.8` and does not start, so build again.
+- The ahead-of-time device code needs the program `ocloc`. It is in the package `intel-ocloc`. Without it, the build stops with `ocloc tool could not be found`. Build again after you change the GPU runtime, so that the device code comes from the new `ocloc`.
+- The GPU runtime of Ubuntu 26.04 itself (compute-runtime 26.05.37020, driver 1.14.37020) gives wrong results here. With it, `sycl_kernels` fails the q8_0 quantization check (64 values differ), `reference_gpu` is below the noise floor, `sycl_gpu` stops with `UR_RESULT_ERROR_OUT_OF_RESOURCES`, and some tests crash at exit.
+- The PPA `ppa:kobuk-team/intel-graphics` provides both the GPU runtime (26.40.40196.15, driver 1.18.40196) and a newer Level Zero loader (`libze1` and `libze-dev` 1.34.0). Install all of them:
+
+  ```sh
+  sudo add-apt-repository ppa:kobuk-team/intel-graphics
+  sudo apt update
+  sudo apt install libze-intel-gpu1 intel-opencl-icd intel-ocloc libze1 libze-dev
+  ```
+
+  Then build sluice again. With these versions, all 53 tests of the SYCL build pass, and the golden outputs of the GPU path are identical to the earlier ones.
+- Make sure of the versions: `sycl-ls` must list the `level_zero:gpu` device with a driver version of 1.18.40196 or newer, and `dpkg -l libze1` must show 1.34 or newer.
+- The loader matters. With the PPA GPU runtime but the loader 1.28.2 of Ubuntu, the test `sycl_mem` crashes with a segmentation fault after the line `A allocator: ok`. The crash is a call of a null function pointer in the v2 adapter of oneAPI 2026.2 (`libur_adapter_level_zero_v2.so.0`, `ur_command_list_manager::queryGraphCaptureActive`). The adapter calls `zeCommandListIsGraphCaptureEnabledExp`, a function of the graph extension that the old loader does not know. `SYCL_UR_USE_LEVEL_ZERO_V2=0` (the older adapter) avoided the crash. The legacy driver (24.35) was not the cause.
+- `tools/sycl/min_v2.cpp` is kept as a reproducer of that crash. It is not part of the build. Build it with `icpx -fsycl tools/sycl/min_v2.cpp -lze_loader -o build/min_v2` and run `build/min_v2 import`. It prints `step 2 (imported region): ok` with a good loader.
+- The test `mem_report` needs numbers with a decimal point. `tests/test_mem_report.sh` sets `LC_ALL=C` and forces numeric comparisons, because the default `awk` of Ubuntu (`mawk`) otherwise reads `10.97` as 10 in an Italian locale and compares fields as text.
+- In a container, the cgroup path of the process can start with `/..`. The governor of sluice then finds the host's cgroup tree through `/proc/self/mountinfo` (see [model core](model.md)) and reads the limits of the scope as on the host. If it cannot, it prints one warning and uses the limit of the namespace root and the available memory. The test `governor_cgroup` runs its full limit check in the container (it says `SKIPPED`, not `PASS`, if it cannot find the cgroup directory). `cgroup_escape` tests the lookup with fake trees.

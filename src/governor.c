@@ -1,9 +1,11 @@
 #include "governor.h"
 
+#include <dirent.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define PSI_HIGH 5.0                       // percent of time all tasks stalled on memory
 #define AVAILABLE_LOW ((size_t)1536 << 20) // leave the desktop this much
@@ -133,6 +135,74 @@ static void load_script(void) {
 // The cgroup chain of the process: the directories from its own cgroup up to the root of the hierarchy, found once.
 static char cg_dir[24][1100];
 static int cg_n = -1;
+static int cg_hidden; // the process's own cgroup is outside the namespace the mount shows (cg_find)
+// The host's cgroup tree, for a process whose cgroup namespace hides its own cgroup (a container started by distrobox or toolbox, which also mount the host's tree).
+// The path in /proc/self/cgroup is then relative to the namespace root and starts with `up` components "/.." (the own cgroup is `up` levels above the root, in a sibling
+// branch). The rule: (1) a cgroup2 mount in /proc/self/mountinfo whose root field is only "/.." components, at least `up` of them, shows the host's tree, D levels above the
+// namespace root (D = the number of "/.."). (2) The namespace root is the directory at depth D in that tree that has the inode of the namespace root as we see it
+// (/sys/fs/cgroup; a cgroup directory has the same inode in every mount). (3) The own cgroup is that directory with its last `up` components removed and the rest of the
+// path added; its ancestors are the directories above it, up to the mount. Limits are then read exactly as on the host. If there is no such mount, no directory has the
+// inode, or the directory does not exist, the lookup fails and the caller falls back.
+static int cg_find_ino(const char *dir, int depth, int want, unsigned long long ino, char *out, size_t outsz) {
+    if (depth == want) {
+        struct stat st;
+        if (stat(dir, &st) || (unsigned long long)st.st_ino != ino) return 0;
+        snprintf(out, outsz, "%s", dir);
+        return 1;
+    }
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *e;
+    int found = 0;
+    while (!found && (e = readdir(d))) {
+        if (e->d_name[0] == '.' || (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN)) continue;
+        char sub[1100];
+        if (snprintf(sub, sizeof sub, "%s/%s", dir, e->d_name) >= (int)sizeof sub) continue;
+        found = cg_find_ino(sub, depth + 1, want, ino, out, outsz);
+    }
+    closedir(d);
+    return found;
+}
+
+// rel starts with "/..". On success: own = the host-tree directory of the own cgroup, mount = the mount point of the host's tree.
+static int cg_host_tree(const char *rel, char *own, size_t ownsz, char *mount, size_t mountsz) {
+    int up = 0;
+    const char *tail = rel;
+    while (!strncmp(tail, "/..", 3) && (tail[3] == '/' || tail[3] == 0)) { up++; tail += 3; }
+    if (!up || strstr(tail, "/..")) return 0;
+    const char *nsroot = getenv("SLUICE_TEST_CGROUP_NSROOT");
+    if (!nsroot || !*nsroot) nsroot = "/sys/fs/cgroup";
+    const char *mi = getenv("SLUICE_TEST_CGROUP_MOUNTINFO");
+    if (!mi || !*mi) mi = "/proc/self/mountinfo";
+    struct stat nst;
+    if (stat(nsroot, &nst)) return 0;
+    FILE *f = fopen(mi, "r");
+    if (!f) return 0;
+    char line[2048];
+    int ok = 0;
+    while (!ok && fgets(line, sizeof line, f)) {
+        char root[512], mp[512];
+        if (sscanf(line, "%*s %*s %*s %511s %511s", root, mp) != 2) continue;
+        if (!strstr(line, " - cgroup2 ")) continue;
+        int dd = 0;
+        const char *r = root;
+        while (!strncmp(r, "/..", 3) && (r[3] == '/' || r[3] == 0)) { dd++; r += 3; }
+        if (*r || dd < up) continue; // the root must be only "/.." and reach at least as far up as the own cgroup
+        char nsdir[1100];
+        if (!cg_find_ino(mp, 0, dd, (unsigned long long)nst.st_ino, nsdir, sizeof nsdir)) continue;
+        // nsdir = mp/c1/.../cD: remove the last `up` components, add the tail
+        char *cut = nsdir + strlen(nsdir);
+        for (int k = 0; k < up && cut > nsdir + strlen(mp); k++) { while (cut > nsdir && *--cut != '/') {} }
+        *cut = 0;
+        if (snprintf(own, ownsz, "%s%s", nsdir, tail) >= (int)ownsz) continue;
+        snprintf(mount, mountsz, "%s", mp);
+        struct stat ost;
+        ok = !stat(own, &ost);
+    }
+    fclose(f);
+    return ok;
+}
+
 static void cg_find(void) {
     cg_n = 0;
     const char *root = getenv("SLUICE_TEST_CGROUP_ROOT");
@@ -153,6 +223,25 @@ static void cg_find(void) {
         if (f) fclose(f);
         if (!rel[0]) return; // no cgroup v2: no limit
     }
+    if (strstr(rel, "/..")) {
+        char own[1100], mount[512];
+        if (cg_host_tree(rel, own, sizeof own, mount, sizeof mount)) {
+            // the own directory first, then each parent, up to the mount of the host's tree
+            while (cg_n < 24) {
+                snprintf(cg_dir[cg_n++], sizeof cg_dir[0], "%s", own);
+                char *slash = strrchr(own, '/');
+                if (!slash || (size_t)(slash - own) < strlen(mount)) break;
+                *slash = 0;
+            }
+            return;
+        }
+        // not found: the own cgroup's limits cannot be read from here. Joining the path to the mount would name directories that do not exist, so the limit of the namespace root is
+        // read instead, and one warning says so.
+        cg_hidden = 1;
+        fprintf(stderr, "warning: the memory limit of this process's cgroup (%s) is outside this cgroup namespace and the host's cgroup tree was not found, so it is not used; "
+                        "only the limit of the namespace root and the system's available memory are used (set --mem-target-gib or --cache-mib yourself)\n", rel);
+        rel[0] = 0;
+    }
     // own directory first, then each parent, up to the root
     while (cg_n < 24) {
         snprintf(cg_dir[cg_n++], sizeof cg_dir[0], "%s%s", root, rel);
@@ -172,6 +261,11 @@ static size_t cg_num(const char *dir, const char *file) {
     if (fgets(buf, sizeof buf, f) && strncmp(buf, "max", 3)) v = (size_t)strtoull(buf, NULL, 10);
     fclose(f);
     return v;
+}
+
+int gov_cgroup_hidden(void) {
+    if (cg_n < 0) cg_find();
+    return cg_hidden;
 }
 
 size_t gov_cgroup_room(void) {

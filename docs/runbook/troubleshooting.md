@@ -16,7 +16,7 @@ Find your symptom first. If you have an exact error message, go to [Troubleshoot
 
 Symptoms: the program ends with `Killed`, the terminal closes, or `journalctl --user` says `The kernel OOM killer killed some processes`.
 
-1. Read the memory limit of the place where the program runs. In a systemd scope or a container, run `cat /sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/self/cgroup)/memory.max`. A number there is the memory that the program has, whatever the computer has free.
+1. Read the memory limit of the place where the program runs. In a systemd scope or a container, run `cat /sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/self/cgroup)/memory.max`. If the path starts with `/..` (a container), that directory does not exist there: read the same path under the host's tree instead, `cat /run/host/sys/fs/cgroup/<the path of the scope in the host tree>/memory.max` (distrobox and toolbox mount the host's tree at `/run/host/sys/fs/cgroup`), or run `systemctl --user show <scope> -p MemoryMax` on the host. A number is the memory that the program has, whatever the computer has free. sluice prints one warning at the start if it cannot see this limit.
 2. Read the target. With `--mem-target-gib`, the program keeps its own size near that number. A target above 75% of the cgroup limit is lowered with a warning. The cgroup also counts memory that the program does not count (the GPU runtime and the kernel), about 2 GiB more.
 3. Lower the cache. Use `--mem-target-gib 12` or a fixed `--cache-mib 4096`. A fixed `--cache-mib` is never lowered by the governor, so choose a value that fits.
 4. Lower the context (`-c`) and the batch (`-b`). The KV cache takes about 20 KiB per token of context.
@@ -32,6 +32,15 @@ The program prints `note: no SYCL GPU (...), decoding on the CPU` and runs on th
 3. Make sure that the build has the GPU backend. A binary built with `-DSLUICE_SYCL=OFF` has none and prints `this build has no GPU backend`. Build again without that option and with oneAPI installed. See [Build](setup.md#build).
 4. Read the device code target. It is built for Lunar Lake (`SLUICE_SYCL_TARGET`, `intel_gpu_lnl_m`). On another GPU, configure with an empty `-DSLUICE_SYCL_TARGET=` (the device code is then built at run time).
 5. The variable `SLUICE_TEST_ALLOW_NO_GPU=1` is for the tests only. It lets the test `gpu_present` pass on a machine without a GPU. Do not set it to run the program.
+
+### GPU tests fail or sluice crashes at exit after a fresh install
+
+Symptoms: `sycl_kernels` or `reference_gpu` fail, `sycl_gpu` stops with `UR_RESULT_ERROR_OUT_OF_RESOURCES`, or the program ends with a segmentation fault (the crash is a null function pointer in `libur_adapter_level_zero_v2.so.0`, in `ur_command_list_manager::queryGraphCaptureActive`, which calls `zeCommandListIsGraphCaptureEnabledExp`; the test `sycl_mem` shows it after the line `A allocator: ok`). This happened on Ubuntu 26.04 with its own Intel GPU runtime and its Level Zero loader 1.28.2.
+
+1. Read the driver version. Run `sycl-ls` and look at the version in brackets on the `level_zero:gpu` line. It must be 1.18.40196 or newer.
+2. Read the loader version. Run `dpkg -l libze1 libze-dev libze-intel-gpu1`. `libze1` must be 1.34 or newer.
+3. If a version is older, install the packages from the PPA: `sudo add-apt-repository ppa:kobuk-team/intel-graphics`, `sudo apt update`, `sudo apt install libze-intel-gpu1 intel-opencl-icd intel-ocloc libze1 libze-dev`.
+4. Build sluice again, so that the device code comes from the new `ocloc` ([Build](setup.md#build)).
 
 ### The first answer is slow
 

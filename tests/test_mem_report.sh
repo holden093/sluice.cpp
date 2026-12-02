@@ -15,6 +15,7 @@ set -u
 model=$(readlink -f "${1:?usage: tests/test_mem_report.sh model.gguf [build dir]}")
 build=$(readlink -f "${2:-build}")
 . "$(dirname "${BASH_SOURCE[0]}")/isolate_config.sh"
+export LC_ALL=C   # awk reads and prints numbers with a point whatever the locale (mawk uses the locale decimal comma: "10.97" reads as 10)
 here=$(cd "$(dirname "$0")" && pwd)
 out=$build/mem_report
 rm -rf "$out"
@@ -45,11 +46,11 @@ verify() { # NAME: the sums agree within the tolerances
         grep -q "^  $k" "$out/$name.err" || { echo "  $name: no '$k' line"; return 1; }
     done
     # no kind has more resident than allocated (to the 2-decimal rounding), and (without drafting, whose head experts and snapshots the "resident" line also holds) the weights and the recurrent state add up to the "resident" line of --stats
-    awk '/^  [a-zA-Z]/ && $0 ~ / GiB \/ +[0-9.]+ GiB/ { t = $(NF - 4); a = $(NF - 1); if ($0 ~ /locked/) { t = $(NF - 5); a = $(NF - 2) } if (t > a + 0.011) { printf "  %s: resident %s GiB is above allocated %s GiB: %s\n", FILENAME, t, a, $0; bad = 1 } }
-         /^  resident weights/ { w = $(NF - 2) } /^  recurrent state/ { r = $(NF - 2) } /^resident / { f = $2 }
+    awk '/^  [a-zA-Z]/ && $0 ~ / GiB \/ +[0-9.]+ GiB/ { t = $(NF - 4) + 0; a = $(NF - 1) + 0; if ($0 ~ /locked/) { t = $(NF - 5) + 0; a = $(NF - 2) + 0 } if (t > a + 0.011) { printf "  %s: resident %s GiB is above allocated %s GiB: %s\n", FILENAME, t, a, $0; bad = 1 } }
+         /^  resident weights/ { w = $(NF - 2) + 0 } /^  recurrent state/ { r = $(NF - 2) + 0 } /^resident / { f = $2 + 0 }
          /^  MTP head/ { mtp = 1 } END { d = w + r - f; if (d < 0) d = -d; if (!mtp && d > 0.015) { printf "  weights %s + state %s differ from the resident line %s\n", w, r, f; bad = 1 } exit bad }' "$out/$name.err" || return 1
     # the GPU imports follow the locked memory (a build without a GPU backend makes none)
-    awk -v lk="$lk" -v n="$name" '/^  GPU imports/ { made = $6; imp = $8; if (made > 0) { d = imp - lk; if (d < 0) d = -d; if (d > 0.03) { printf "  %s: GPU imports %s GiB, VmLck %s GiB: differ by %.3f\n", n, imp, lk, d; exit 1 } } }' "$out/$name.err" || return 1
+    awk -v lk="$lk" -v n="$name" '/^  GPU imports/ { made = $6 + 0; imp = $8 + 0; if (made > 0) { d = imp - lk; if (d < 0) d = -d; if (d > 0.03) { printf "  %s: GPU imports %s GiB, VmLck %s GiB: differ by %.3f\n", n, imp, lk, d; exit 1 } } }' "$out/$name.err" || return 1
     awk -v ls="$ls" -v lk="$lk" -v as="$as" -v rss="$rss" -v n="$name" 'BEGIN {
         tol = 0.03
         d = lk - ls; if (d < 0) d = -d

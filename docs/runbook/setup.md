@@ -37,15 +37,24 @@
    ```
 
    `sycl-ls` must list a `level_zero:gpu` device (on the test machine, the Arc 140V). sluice uses the first Level Zero GPU. The device code is compiled ahead of time for Lunar Lake / Xe2 (`SLUICE_SYCL_TARGET`, [Build](setup.md#build)).
-5. If the GPU is missing, sluice prints `note: no SYCL GPU (...), decoding on the CPU` and runs on the CPU. Add `--cpu` ([First run](setup.md#first-run)) to run on the CPU on purpose.
-6. The slots of the routed experts and the activations are locked memory that Level Zero imports. If the imports fail, make sure that the locked-memory limit is high enough (`ulimit -l`).
-7. Make sure that the disk has room for the model file (18.2 GB for the tested file).
+5. On Ubuntu 26.04, make sure that the Intel GPU runtime and the Level Zero loader are the ones from the PPA. The packages of Ubuntu itself give wrong GPU results or a crash. Install the newer ones:
+
+   ```sh
+   sudo add-apt-repository ppa:kobuk-team/intel-graphics
+   sudo apt update
+   sudo apt install libze-intel-gpu1 intel-opencl-icd intel-ocloc libze1 libze-dev
+   ```
+
+   Then `sycl-ls` must show a driver version of 1.18.40196 or newer for the `level_zero:gpu` device, and `dpkg -l libze1` must show 1.34 or newer. Build sluice again after the change ([Build](setup.md#build)). The package `intel-ocloc` is also needed for the ahead-of-time device code.
+6. If the GPU is missing, sluice prints `note: no SYCL GPU (...), decoding on the CPU` and runs on the CPU. Add `--cpu` ([First run](setup.md#first-run)) to run on the CPU on purpose.
+7. The slots of the routed experts and the activations are locked memory that Level Zero imports. If the imports fail, make sure that the locked-memory limit is high enough (`ulimit -l`).
+8. Make sure that the disk has room for the model file (18.2 GB for the tested file).
 
    ```sh
    df -h models
    ```
 
-8. Make sure that enough RAM is free.
+9. Make sure that enough RAM is free.
 
    ```sh
    free -h

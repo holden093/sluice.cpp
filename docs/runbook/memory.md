@@ -4,7 +4,7 @@ The words that this page uses (expert cache, governor, idle release, preload, KV
 
 ## Choose the memory settings
 
-1. If the machine is shared with a desktop, use `--mem-target-gib 16`. See [The governor](#the-governor).
+1. If the machine is shared with a desktop, use the governor. In `--tui` and `-i` on the GPU, it is on by default, so you give no flag. In a one-shot run (`-p`, `-f`, `--tokens`), give `--mem-target-gib 16`. See [The governor](#the-governor).
 2. If the machine is idle and you want the fastest long prompts in a one-shot run, use `--cache-mib 8192` or a larger value. Prefetch is on for GPU prompt batches of 1,024 tokens or more, with the governor or without it.
 3. Do not give both options. `--mem-target-gib` replaces `--cache-mib`.
 4. If you give neither option in a one-shot run (`-p`, `-f`, `--tokens`) or with `--cpu`, the expert cache is fixed at 8192 MiB (the top-level `cache_mib` of the profile). Prefetch is on, as with any fixed cache. In `--tui` and `-i` on the GPU, the memory governor is on instead.
@@ -44,8 +44,10 @@ In `--tui` and `-i` on the GPU, the governor is on by default. This holds when y
 
 A cgroup limit counts as the memory that the process has. At every tick, the governor does this:
 
-- It reads `memory.max` and `memory.high` of its own cgroup and of every ancestor (cgroup v2, found through `/proc/self/cgroup`). The value `max`, or a missing file, means no limit.
+- It reads `memory.max` and `memory.high` of its own cgroup and of every ancestor (cgroup v2). On the host, it finds the directory through `/proc/self/cgroup` under `/sys/fs/cgroup`. The value `max`, or a missing file, means no limit.
 - It takes the smaller of two values: MemAvailable, and the room that the limits leave (the limit minus `memory.current`).
+
+In a container, the path in `/proc/self/cgroup` can start with `/..`, which means that the own cgroup is outside the cgroup namespace of the container (for example a systemd scope that you start inside distrobox). sluice then looks at `/proc/self/mountinfo` for a cgroup2 mount of the host's tree (a mount whose root is only `/..` components, as distrobox and toolbox make). It finds the namespace root in that tree by its inode, goes up to the own cgroup, and reads the limits of the own cgroup and of its ancestors as on the host. If it finds no such mount, it prints one warning, `the memory limit of this process's cgroup (...) is outside this cgroup namespace and the host's cgroup tree was not found, so it is not used`, and it uses only the limit of the namespace root and the available memory of the system. In that case, set `--mem-target-gib` or `--cache-mib` yourself, a few GiB below the memory that you want the program to use.
 
 The default target is 75% of the smaller of RAM and the smallest `memory.max` or `memory.high`. A default session in a 16 GiB scope targets 12 GiB. Before this rule, a target of 24 GiB let the OOM killer of the scope end the session after 3 minutes, while the system had 6.7 GiB free.
 
@@ -136,7 +138,7 @@ Fixed caches, for comparison:
 | `--cache-mib 4096` | 13 tok/s | 7.7 GiB | |
 | `--cache-mib 8192` | 20 tok/s | 11.5 GiB | |
 | `--cache-mib 12288` | 26 tok/s | 15.4 GiB | 7 GiB of MemAvailable left |
-| `--mem-target-gib 16` | 27 tok/s from the first turn | starts at 13 GiB | 6.4 GiB of MemAvailable left |
+| `--mem-target-gib 16` | 27 tok/s from the first turn | starts at 13 GiB | 6.4 GiB of MemAvailable left (measured in a 20 GiB cgroup, before the 75% cap of the cgroup limit) |
 
 To turn a feature off:
 
@@ -161,7 +163,7 @@ These values come from the full sweep of 2026-11-17 ([history](../history/2026-1
 
 - Do not use 15/20 W or below while you use the computer. Generation falls by 23 to 56%. A compile or a memory-heavy task on the desktop takes 2 to 3 times longer than with 25/30, because the CPU and the GPU share the package budget.
 - Generation draws 28.5 W at the median at 35/37 (maximum 29.6 W). A cap of 25/30 therefore costs generation next to nothing. It acts in prefill.
-- The cache size matters more than the cap: 4096 MiB halves generation. `--mem-target-gib 16` is not a middle ground (prefill -20 to -40%, similar memory).
+- The cache size matters more than the cap: 4096 MiB halves generation. The governor does not cost speed against a fixed cache of the same size: warm prefill was -0.1% (1,314 tokens) and +5.6% (8K) and generation -0.8% to +1.1%, in four alternating pairs at a target of 14 GiB against `--cache-mib 8704` ([results](../results.md)). Before the governor was tuned, it was 30 to 37% slower.
 
 ### Set and check the cap
 

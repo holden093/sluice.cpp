@@ -289,6 +289,12 @@ add_executable(test_preload tests/test_preload.c)
 target_compile_options(test_preload PRIVATE -UNDEBUG)
 target_link_libraries(test_preload PRIVATE sluicecore)
 add_test(NAME preload COMMAND test_preload ${CMAKE_BINARY_DIR}/preload_test)
+# T0: the cgroup limits when the process's cgroup path leaves the cgroup namespace (a container). No model.
+add_executable(test_cgroup_escape tests/test_cgroup_escape.c)
+target_compile_options(test_cgroup_escape PRIVATE -UNDEBUG)
+target_link_libraries(test_cgroup_escape PRIVATE sluicecore)
+add_test(NAME cgroup_escape COMMAND test_cgroup_escape ${CMAKE_BINARY_DIR}/cgroup_escape_test)
+add_test(NAME cgroup_escape_nohost COMMAND test_cgroup_escape ${CMAKE_BINARY_DIR}/cgroup_escape_test_nohost nohost)
 add_test(NAME governor_script COMMAND test_governor_script ${CMAKE_BINARY_DIR}/governor_script_test)
 
 add_executable(test_kernels tests/test_kernels.c)

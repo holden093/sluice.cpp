@@ -1140,6 +1140,25 @@ def tui_end(s, bad, want_exit=0):
     return st
 
 
+def own_cgroup_dir():
+    """The directory of the process's own cgroup (cgroup v2), for memory.max and memory.peak. On the host it is /sys/fs/cgroup + the path of /proc/self/cgroup. In a container the
+    path can start with /.. (the namespace shows less than the real tree); the real tree is then looked for under /run/host/sys/fs/cgroup (distrobox and toolbox mount it; this is
+    test code, sluice itself finds the host tree through /proc/self/mountinfo) by the scope's own directory name, which is unique. None: not found."""
+    rel = [l.strip()[3:] for l in open("/proc/self/cgroup") if l.startswith("0::")][0]
+    d = "/sys/fs/cgroup" + rel
+    if "/.." not in rel and os.path.isfile(d + "/memory.max"): return d
+    base = os.path.basename(rel)
+    for root, dirs, _ in os.walk("/run/host/sys/fs/cgroup"):
+        if base in dirs and os.path.isfile(os.path.join(root, base, "memory.max")): return os.path.join(root, base)
+    return None
+
+
+def skipped_cgroup():
+    """The limit test cannot find the cgroup directory: it says SKIPPED (not PASS) and exits 0 (the reason is in the line)."""
+    print("SKIPPED: the cgroup directory of this process was not found (/proc/self/cgroup: %s); the limit test did not run" % open("/proc/self/cgroup").read().strip())
+    sys.exit(0)
+
+
 def vmlck_mib(pid):
     with open("/proc/%d/status" % pid) as f:
         for line in f:
@@ -2102,8 +2121,8 @@ elif scenario == "default_gov":
 # scope's memory.peak is below memory.max, and the first budgets are below what a 24 GiB target would give.
 elif scenario == "cgroup_gov":
     import re
-    rel = [l.strip()[3:] for l in open("/proc/self/cgroup") if l.startswith("0::")][0]
-    cg = "/sys/fs/cgroup" + rel
+    cg = own_cgroup_dir()
+    if cg is None: skipped_cgroup()
     mx = open(cg + "/memory.max").read().strip()
     if mx == "max": result(False, "not in a capped scope (memory.max is max): run tests/test_governor_cgroup.sh")
     limit_mib = int(mx) >> 20
@@ -2131,8 +2150,8 @@ elif scenario == "cgroup_gov":
 # line, and the session (background growth after 12 s of typing time, then five turns) is not OOM-killed and memory.peak stays under the limit. The log is kept in OUTDIR/cgroup_target.err.
 elif scenario == "cgroup_target":
     import re
-    rel = [l.strip()[3:] for l in open("/proc/self/cgroup") if l.startswith("0::")][0]
-    cg = "/sys/fs/cgroup" + rel
+    cg = own_cgroup_dir()
+    if cg is None: skipped_cgroup()
     mx = open(cg + "/memory.max").read().strip()
     if mx == "max": result(False, "not in a capped scope (memory.max is max): run tests/test_governor_cgroup.sh")
     limit_mib = int(mx) >> 20
