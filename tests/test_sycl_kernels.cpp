@@ -1147,6 +1147,65 @@ static void scout_e510(model *m, const bigbufs &bb) {
     }
 }
 
+
+// ---- E5.11 scout (SYCL_CHECK_E511_SCOUT=1, timing only): what the router step of a decode costs. The step of a_tail (gpu_sycl.cpp): the router matrix-vector (F32 2048 x 256, 2 MiB), the two input
+// quantizations of the post-normed hidden state (Q8_K for the routed experts' type, Q8_0 for the shared expert), the shared-expert gate (F32, one row) and sk_route (softmax, top 8). Each kernel
+// alone, then the group in sequence, on the weights of 40 layers (cold: layer after layer, 80 MiB of router matrices between two uses of one) and warm (one layer again and again), against a
+// dense F32 sk_mv of the same bytes. SYCL_CHECK_TIME is not needed.
+static void scout_e511(model *m, const bigbufs &bb) {
+    const int D = m->n_embd, E = m->n_expert, nl = m->n_layer;
+    uint32_t *ids = (uint32_t *)sy_alloc_shared((size_t)8 * 4 * 8);
+    float *wts = (float *)sy_alloc_shared((size_t)8 * 4 * 8);
+    float *logits = bb.y, *shg = bb.y + 4096;
+    fill_inputs(bb.x, 1, D, 3);
+    const size_t rb = gguf_row_bytes(T_F32, D);
+    const int8_t *q8k = bb.q;
+    (void)q8k;
+    int8_t *q0 = bb.q + 65536;
+    float *d0 = bb.d + 65536;
+    auto router = [&](int k) { const layer *l = &m->layers[k % nl]; sk_mm(T_F32, l->gate_inp.data, rb, bb.x, nullptr, nullptr, logits, D, E, 1); };
+    auto quantk = [&](int) { sk_quant_q8_k(bb.x, bb.q, bb.d, D); };
+    auto quant0 = [&](int) { sk_quant_q8_0(bb.x, q0, d0, D); };
+    auto shexp = [&](int k) { const layer *l = &m->layers[k % nl]; sk_mm(T_F32, l->gate_inp_shexp.data, rb, bb.x, nullptr, nullptr, shg, D, 1, 1); };
+    auto route = [&](int) { sk_route(logits, ids, wts, 1, E); };
+    auto group = [&](int k) { router(k); quantk(k); quant0(k); shexp(k); route(k); };
+    auto per_call = [&](auto &&call, bool cycle, int reps) {
+        for (int i = 0; i < nl; i++) call(cycle ? i : 0);
+        sk_wait();
+        double best = 1e9;
+        for (int r = 0; r < 7; r++) {
+            const double t0 = now_sec();
+            for (int i = 0; i < reps; i++) call(cycle ? i % nl : 0);
+            sk_wait();
+            best = std::min(best, (now_sec() - t0) / reps * 1e6);
+        }
+        return best;
+    };
+    const int reps = nl * 4;
+    const double bytes = (double)D * E * 4;
+    struct { const char *name; double us_c, us_w; } r[] = {
+        {"router mm F32 2048x256 (2.10 MB)", per_call(router, true, reps), per_call(router, false, reps)},
+        {"quant Q8_K (2048 values)", per_call(quantk, true, reps), per_call(quantk, false, reps)},
+        {"quant Q8_0 (2048 values)", per_call(quant0, true, reps), per_call(quant0, false, reps)},
+        {"shared expert gate mm F32 1 row", per_call(shexp, true, reps), per_call(shexp, false, reps)},
+        {"sk_route (softmax, top 8)", per_call(route, true, reps), per_call(route, false, reps)},
+        {"the 5 in sequence (one layer's step)", per_call(group, true, reps), per_call(group, false, reps)},
+    };
+    for (auto &x : r) fprintf(stderr, "SCOUT11 %-40s cold %6.1f us, warm %6.1f us\n", x.name, x.us_c, x.us_w);
+    fprintf(stderr, "SCOUT11 router bytes %.2f MB: cold %.1f GB/s, warm %.1f GB/s\n", bytes / 1e6, bytes / r[0].us_c * 1e-3, bytes / r[0].us_w * 1e-3);
+    // the dense reference: F32 sk_mv on slices of the output matrix (a different 2.10 MB slice each call), the cold read floor at this size
+    {
+        const int rows = 256;
+        const size_t span = (size_t)rows * rb, total = (size_t)m->output.n_out * gguf_row_bytes(T_Q6_K, D);
+        const size_t n_sl = std::min<size_t>(total / span, 4096);
+        auto dense = [&](int k) { sk_mv(T_F32, (const uint8_t *)m->output.data + (size_t)(k % (int)n_sl) * span, rb, bb.x, nullptr, nullptr, logits, D, rows); };
+        const double c = per_call(dense, true, reps);
+        fprintf(stderr, "SCOUT11 dense F32 sk_mv, same bytes, cold: %.1f us (%.1f GB/s)\n", c, bytes / c * 1e-3);
+    }
+    // 40 layers of the group: per token
+    fprintf(stderr, "SCOUT11 per token (40 layers): router mm %.2f ms, the 5 kernels %.2f ms, cold\n", r[0].us_c * 40 / 1000, r[5].us_c * 40 / 1000);
+}
+
 static int check_y5d(model *m, const bigbufs &bb) {
     int ok = 1;
     for (int il : {0, 34, 39})
@@ -2970,6 +3029,12 @@ int main(int argc, char **argv) {
     bb.out_idx = (uint32_t *)sy_alloc_shared(4 << 15);
     bb.table = (const void **)sy_alloc_shared(8 * 1024);
     if (!bb.x || !bb.y || !bb.d || !bb.q || !bb.tiles || !bb.in_idx || !bb.out_idx || !bb.table) die("sycl check: batch buffers: %s", sy_error());
+    if (getenv("SYCL_CHECK_E511_SCOUT")) {
+        scout_e511(m, bb);
+        model_free(m);
+        gguf_close(g);
+        return 0;
+    }
     if (getenv("SYCL_CHECK_E510_SCOUT")) {
         scout_e510(m, bb);
         model_free(m);

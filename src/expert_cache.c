@@ -854,16 +854,11 @@ void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch,
     const expert_layer_spec *sp = &c->specs[layer];
     if (nmiss) {
         double t0 = now_sec();
-        if (in_batch) {
-            q_append(c, visit, miss_slot, miss_expert, nmiss, 1);
-            q_wait(c, -1);
-        } else {
-            // A single-token miss (the decode) reads on the reader threads too, not on the compute pool: up to 3 reads of each missing expert in flight (the pool had one a worker: 4 with -t 4),
-            // on any of the CPUs the readers may use (all online ones, the E-cores included), while the pool, which is cpu0-3 on the GPU path, stays the computation. The readers sleep on a
-            // condition variable when nothing is queued.
-            q_append(c, visit, miss_slot, miss_expert, nmiss, 1);
-            q_wait(c, -1);
-        }
+        // A single-token miss (the decode) reads on the reader threads too, not on the compute pool: up to 3 reads of each missing expert in flight (the pool had one a worker: 4 with -t 4),
+        // on any of the CPUs the readers may use (all online ones, the E-cores included), while the pool, which is cpu0-3 on the GPU path, stays the computation. The readers sleep on a
+        // condition variable when nothing is queued.
+        q_append(c, visit, miss_slot, miss_expert, nmiss, 1); // batch or single token: the same reads on the reader threads
+        q_wait(c, -1);
         c->stats.io_seconds += now_sec() - t0;
         for (int m = 0; m < nmiss; m++) {
             int e = miss_expert[m];
