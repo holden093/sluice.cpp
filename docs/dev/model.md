@@ -39,7 +39,7 @@ What stays qwen35moe-specific outside the descriptor files, and why: the `gpu_im
 
 ## Thread pool
 
-`src/pool.c`: thread pool with dynamic task claiming. Threads are pinned, `cpu0-3` are P-cores.
+`src/pool.c`: thread pool with dynamic task claiming. Worker i is pinned to cpu i, and `cpu0-3` are the P-cores. The default thread count is set in `main.c` after the arguments and the config are read (`GPU_DEFAULT_THREADS` 4 when the GPU backend decodes, so the pool is exactly the P-cores; `CPU_DEFAULT_THREADS` 8 with `--cpu` and in a CPU-only build, decided by `gpu_backend_present()` of src/gpu.h: 1 in the SYCL backend, 0 in the stub); `-t` and the config key `threads` override it (`tests/test_threads_default.sh`). E5.8 and E5.10 measured 4 threads as fast as 8 on the GPU path. The cache-miss reads of a decode are not on this pool: the expert cache's reader threads read them on all online CPUs ([expert cache](expert-cache.md)), so `-t` means the computation threads only.
 
 ## Forward pass and MTP head
 

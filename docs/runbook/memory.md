@@ -11,7 +11,7 @@ The words that this page uses (expert cache, governor, idle release, preload, KV
 5. If the run stops with `expert cache of N MiB is too small`, raise `--cache-mib` ([Troubleshoot](troubleshooting.md#troubleshoot)).
 6. Choose the context with `-c` (default 32768). The KV cache takes about 20 KiB per token of context, so `-c 131072` takes about 2.5 GiB. Speed falls as the context fills.
 7. Leave `-b` at its default of 2048, unless you have measured a better value. A larger batch reads each expert once per batch. At `-c 131072`, `-b 2048` takes 0.88 GiB of GPU working memory, against 0.40 GiB at `-b 512`.
-8. Leave `-t` at 8, the number of cores of the test machine.
+8. Leave `-t` alone. The default is 4 threads when the GPU backend decodes (the 4 P-cores, `cpu0-3`; 8 threads were as fast in the E5.8 and E5.10 runs with a cache of 8192 MiB or the governor, and the E-cores stay free; the cache-miss reads run on separate reader threads that use all 8 cores, so a small cache does not need `-t 8` either) and 8 with `--cpu` or in a CPU-only build (all cores). `-t N` and the config key `threads` change it.
 9. For the package power cap and the cache size for daily use, see [Recommended settings](#recommended-settings-power-cap-and-cache-and-the-power-sweep).
 10. `--draft-p-min F` (default 0, as in llama.cpp) stops a draft below that top probability. Leave it at 0 unless you tune drafting. Keep `--draft-max` off unless you work on code only.
 

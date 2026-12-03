@@ -536,6 +536,8 @@ size_t gpu_sycl_act_bytes(const model *m, int fs) {
 int gpu_sycl_layer0_prefetch_first(const model *m) { return m->gpu && m->gpu->pf0_seq != 0 && m->gpu->wait0_seq != 0 && m->gpu->pf0_seq < m->gpu->wait0_seq; }
 
 static gpu *create_impl(model *m);
+extern "C" int gpu_backend_present(void) { return 1; }
+
 gpu *gpu_create(model *m) {
     try {
         return create_impl(m);

@@ -2,6 +2,7 @@
 #include "gguf.h"
 #include "governor.h"
 #include <time.h>
+#include "gpu.h"
 #include "model.h"
 #include "profile.h"
 #include "prompt_cache.h"
@@ -21,6 +22,8 @@
 
 // Interactive sessions give the expert cache back after this long without input (the first prompt after is cold: the regrow, then SSD reads).
 #define IDLE_RELEASE_DEFAULT_S 300
+#define GPU_DEFAULT_THREADS 4 // E5.10: when the GPU backend decodes the pool is cpu0-3, the 4 P-cores (E5.8: as fast as 8 threads, the E-cores stay free); the pool pins worker i to cpu i
+#define CPU_DEFAULT_THREADS 8 // --cpu: all 8 cores (4 P + 4 E)
 
 // About 66 MiB per checkpoint, so about 15 checkpoints.
 #define PROMPT_CACHE_BUDGET_MIB 1024
@@ -63,7 +66,7 @@ static void usage(void) {
         "  -n N                tokens to generate (default 128)\n"
         "  -c N                context size (default 32768)\n"
         "  -b N                prompt batch size (default 2048)\n"
-        "  -t N                threads (default 8)\n"
+        "  -t N                threads (default 4 on the GPU, the 4 P-cores; 8 with --cpu or without a GPU backend)\n"
         "  --cache-mib N       expert cache in MiB (default: the preset's, else the profile's 8192)\n"
         "  -P, --preset NAME   settings of a preset of the model's profile and the source of each value; the flags below override\n"
         "                      the preset. The presets come from the model's profile; an unknown name lists them (docs/runbook/settings.md)\n"        "  --temp F            temperature, 0 for greedy (default: the model's profile and GGUF)\n"
@@ -117,7 +120,7 @@ static void usage(void) {
 }
 
 static args parse_args(int argc, char **argv) {
-    args a = {.idle_release = -1, .grow_bg = -1, .preload_hot = -1, .mem_target_gib = -1, .tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = 8, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
+    args a = {.idle_release = -1, .grow_bg = -1, .preload_hot = -1, .mem_target_gib = -1, .tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = -1, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
@@ -707,6 +710,7 @@ int main(int argc, char **argv) {
         apply_config(&a, &cv);
         a.cfg = &cv;
     }
+    if (a.n_threads < 0) a.n_threads = a.gpu && gpu_backend_present() ? GPU_DEFAULT_THREADS : CPU_DEFAULT_THREADS; // not given by -t or the config key `threads`: 4 only when the GPU backend decodes (not with --cpu, not in a CPU-only build)
     const int auto_gov = a.mem_target_gib < 0;
     if (auto_gov) a.mem_target_gib = auto_mem_target(&a, &cv);
     settings st;

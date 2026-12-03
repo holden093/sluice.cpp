@@ -110,6 +110,12 @@ typedef void (*ec_repack_fn)(void *ctx, int layer, int part, uint8_t *data, size
 void ec_set_repack(expert_cache *c, ec_repack_fn fn, void *ctx);
 int ec_repacked(const expert_cache *c);
 
+// Test hooks (E5.10): parts read on a reader thread and parts read on any other thread (a decode's misses used to be read on the compute pool), and the number of CPUs that the reader
+// threads, which serve every miss, may run on (all online CPUs, so the E-cores read while the computation pool stays on cpu0-3).
+uint64_t ec_parts_read_by_readers(const expert_cache *c);
+uint64_t ec_parts_read_elsewhere(const expert_cache *c);
+int ec_miss_cpus(const expert_cache *c);
+
 expert_stats ec_stats(const expert_cache *c);
 // Memory of the cache: bytes allocated (the pieces made so far, or the whole region in the plain mode) and the part of them resident in RAM now (mincore).
 void ec_mem_usage(const expert_cache *c, size_t *alloc, size_t *touched);

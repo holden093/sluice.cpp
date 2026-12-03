@@ -11,6 +11,9 @@
 struct model;
 typedef struct gpu gpu;
 
+// 1 when this build has a GPU backend (SYCL), 0 in a CPU-only build (the stub): the default thread count follows the backend that decodes (main.c).
+int gpu_backend_present(void);
+
 // Dies if there is no integrated GPU or a weight type has no GPU kernel.
 gpu *gpu_create(struct model *m);
 void gpu_destroy(gpu *g);

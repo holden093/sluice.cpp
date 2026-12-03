@@ -26,6 +26,8 @@ Decode helpers: IQ3_S signs by a multiply into a byte mask (`decode_x`, magnitud
 
 Test: `SYCL_CHECK_Y5D_ONLY=1` runs only `check_y5d` (bit-identical to mm_expert on real layers 0/34/39 for 1-3 tokens, controls for 8 tokens and 70 members, `SYCL_CHECK_TIME=1` times it); `sycl_gpu` T13 compares the logits of 32 decodes and four 3-token batches with the kernel on and off; mutations `tools/sycl/y5d_mutate.py`; paired speed runs `tools/sycl/y5d_paired.py` (`y5d_summary.py`, `y5d_profile.py`, `y5d_timing.py`).
 
+**E5.10 scout (no change made).** `SYCL_CHECK_E510_SCOUT=1 build/test_sycl_kernels MODEL` times one decode's gate+up and down launches on copies of real slots (warm: one layer again and again; cold: round 37 layers), the same bytes through dense read kernels (`sk_mv` F32 and Q8_0 slices of the output matrix, cold), size curves, layouts, and a `sk_mv` run on the down matrices; `SCOUT_META=1|2` rewrites (and flushes) the launch metadata before each call. Result: dense kernels read 95 to 102 GB/s cold at 4.5 and 7.2 MB a launch, the experts' kernels 68 (gate+up) and 76 GB/s (down), whatever the layout, the launch metadata or the memory type; warm they are at 87 and 96. Persistent work-groups, an L1 prefetch, the IQ3_S grid in local memory, one serial sum a row, and sub-groups of 32 were tried and none helped (details in [results](../results.md)). The kernels are unchanged.
+
 The output is written as one 32-byte vector store per lane (scalar stores made the K = 512 shapes 2.3x slower).
 
 ## Routed experts: mm_expert and gate+up fusion (Y5b)
@@ -40,7 +42,7 @@ Decoding an expert once per batch was built and measured slower; these stay in t
 
 Every decoded value, the sub-block order and so every output bit are the same as with the GGUF layout (`check_y5f`, `sycl_gpu` T16, byte-for-byte generation cells).
 
-The repack runs inside `load_part`: for batch reads and prefetches on the 32 reader threads (off the decoding thread), for single-token misses on the pool inside the decode's wait for its reads (`ec_acquire`'s `pool_run`), so there it is on the decode's critical path; measured cost about 0.03 s of generation I/O per 128 tokens at real 8K (median 0.69 -> 0.72 s), none at 1,314 (review of Y5f round 1).
+The repack runs inside `load_part`: for batch reads and prefetches on the 32 reader threads (off the decoding thread), for single-token misses also on the reader threads (since E5.10 round 3; before, on the compute pool), inside the decode's wait for its reads, so there it is on the decode's critical path; measured cost about 0.03 s of generation I/O per 128 tokens at real 8K (median 0.69 -> 0.72 s), none at 1,314 (review of Y5f round 1).
 
 With `--dump-attn` the CPU would read the slots, so `--dump-attn` (`model_params.dump_attn`) turns the planar layout off at load (note on stderr; `model_gpu_always`).
 

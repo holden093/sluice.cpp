@@ -209,6 +209,11 @@ add_executable(test_expert_cache tests/test_expert_cache.c)
 target_compile_options(test_expert_cache PRIVATE -UNDEBUG)
 target_link_libraries(test_expert_cache PRIVATE sluicecore)
 add_test(NAME expert_cache COMMAND test_expert_cache)
+# E5.10 round 3: the decode's miss reads are the readers' (any online CPU), nothing busy-waits when idle. No model.
+add_executable(test_miss_path tests/test_miss_path.c)
+target_compile_options(test_miss_path PRIVATE -UNDEBUG)
+target_link_libraries(test_miss_path PRIVATE sluicecore)
+add_test(NAME miss_path COMMAND test_miss_path)
 
 add_executable(test_expert_visits tests/test_expert_visits.c)
 target_compile_options(test_expert_visits PRIVATE -UNDEBUG)
@@ -356,6 +361,9 @@ if(SLUICE_TEST_MODEL)
     add_test(NAME governor_model
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_governor_model.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     # E5.1: the memory report by kind adds up to VmLck and VmRSS.
+    # E5.10: the default thread count (4 on the GPU path, 8 with --cpu)
+    add_test(NAME threads_default
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/test_threads_default.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR} ${SLUICE_SYCL})
     # E5.9: the test hooks of the speculative-prefetch study (guess files, no effect on the answer)
     add_test(NAME route_pred
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_route_pred.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
@@ -428,7 +436,7 @@ endif()
 # Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook/tests.md) share
 # one lock, so `ctest -j` never runs two of them at the same time (four together were OOM-killed on the 32 GiB machine). The light
 # tests (names, cmake_config, gpu_present, expert_cache, sampler, governor, kernels, io_probe) still run in parallel.
-foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail mem_report route_pred idle_pty grow_pty governor_model governor_cgroup draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
+foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail mem_report route_pred threads_default idle_pty grow_pty governor_model governor_cgroup draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES RESOURCE_LOCK model)
     endif()

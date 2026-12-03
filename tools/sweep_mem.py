@@ -5,7 +5,7 @@ mode meets the same text.
 Usage:
   sweep_mem.py run SLUICE MODEL OUTDIR MODE DELAY     one session -> OUTDIR/result.json (run it inside the model lock, a capped scope and memwatch: docs/runbook/tests.md)
   sweep_mem.py table RESULT.json...                   the markdown table of finished runs
-MODE: fixed4096 | fixed8192 | fixed12288 (--cache-mib N, no governor) | gov (the interactive default: governor, start small, preload) | gov16 (--mem-target-gib 16) | cpu (--cpu).
+MODE: fixed4096 | fixed8192 | fixed12288 (--cache-mib N, no governor) | gov (the interactive default: governor, start small, preload) | gov16 (--mem-target-gib 16) | gov_t8 (the governor default with -t 8: the thread default of the GPU path is 4, E5.10) | cpu (--cpu).
 DELAY: seconds between the ready line and the first prompt (typing time; 0 = at once).
 
 Turns (the text is docs/history/2026-11-epic/sweep-text.txt, the old single-file runbook, one line per message; -c 16384, -n 128, greedy, --think off, --tools off):
@@ -27,6 +27,7 @@ MODES = {
     "fixed8192": ["--cache-mib", "8192"],
     "fixed12288": ["--cache-mib", "12288"],
     "gov": [],
+    "gov_t8": ["-t", "8"],
     "gov16": ["--mem-target-gib", "16"],
     "cpu": ["--cpu"],
 }

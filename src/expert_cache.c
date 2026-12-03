@@ -51,6 +51,7 @@ struct expert_cache {
     ec_repack_fn repack;     // ec_set_repack: run on each part right after its read
     void *repack_ctx;
     atomic_ullong repacks;   // hook calls
+    atomic_ullong parts_readers, parts_other; // parts read on a reader thread / on any other thread (the caller, the pool): test hooks of E5.10 round 3
     // Reader threads for batch reads and prefetches: plain threads on every CPU, asleep between runs.
     pthread_t readers[EC_READERS];
     int n_readers;
@@ -652,13 +653,6 @@ static void drop_prefetched(expert_cache *c, int upto) {
     c->n_pf = w;
 }
 
-// Single-token reads go through the thread pool.
-struct load_ctx {
-    expert_cache *c;
-    int layer;
-    const int *slots;
-    const int *experts;
-};
 
 // Reads part (0 gate, 1 up, 2 down) of one expert into its slot. Thread-safe: each part has one writer.
 // Test switch: SLUICE_TEST_READ_DELAY_MS=N (read once) makes every expert part read take N ms longer, so a read-ahead is still in flight when a test looks.
@@ -668,7 +662,10 @@ static int read_delay_ms(void) {
     return ms;
 }
 
+static __thread int t_is_reader; // set on the reader threads
+
 static void load_part(expert_cache *c, int layer, int slot_idx, int expert, int part) {
+    atomic_fetch_add(t_is_reader ? &c->parts_readers : &c->parts_other, 1);
     if (read_delay_ms() > 0) usleep((useconds_t)read_delay_ms() * 1000);
     const expert_layer_spec *sp = &c->specs[layer];
     uint64_t off;
@@ -690,14 +687,9 @@ static void load_part(expert_cache *c, int layer, int slot_idx, int expert, int 
     }
 }
 
-static void pool_task(void *arg, int task, int thread) {
-    (void)thread;
-    const struct load_ctx *l = arg;
-    load_part(l->c, l->layer, l->slots[task / 3], l->experts[task / 3], task % 3);
-}
-
 static void *reader_main(void *arg) {
     expert_cache *c = arg;
+    t_is_reader = 1;
     pthread_mutex_lock(&c->rmu);
     for (;;) {
         while (!c->stop && c->q_next >= 3 * c->n_ent) pthread_cond_wait(&c->rwake, &c->rmu);
@@ -861,12 +853,17 @@ void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch,
 
     const expert_layer_spec *sp = &c->specs[layer];
     if (nmiss) {
-        struct load_ctx l = {c, layer, miss_slot, miss_expert};
         double t0 = now_sec();
         if (in_batch) {
             q_append(c, visit, miss_slot, miss_expert, nmiss, 1);
             q_wait(c, -1);
-        } else pool_run(c->pool, pool_task, &l, nmiss * 3);
+        } else {
+            // A single-token miss (the decode) reads on the reader threads too, not on the compute pool: up to 3 reads of each missing expert in flight (the pool had one a worker: 4 with -t 4),
+            // on any of the CPUs the readers may use (all online ones, the E-cores included), while the pool, which is cpu0-3 on the GPU path, stays the computation. The readers sleep on a
+            // condition variable when nothing is queued.
+            q_append(c, visit, miss_slot, miss_expert, nmiss, 1);
+            q_wait(c, -1);
+        }
         c->stats.io_seconds += now_sec() - t0;
         for (int m = 0; m < nmiss; m++) {
             int e = miss_expert[m];
@@ -1270,6 +1267,16 @@ void ec_set_repack(expert_cache *c, ec_repack_fn fn, void *ctx) {
 }
 
 int ec_repacked(const expert_cache *c) { return c->repack != NULL; }
+
+uint64_t ec_parts_read_by_readers(const expert_cache *c) { return atomic_load(&c->parts_readers); }
+uint64_t ec_parts_read_elsewhere(const expert_cache *c) { return atomic_load(&c->parts_other); }
+
+int ec_miss_cpus(const expert_cache *c) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (c->n_readers < 1 || pthread_getaffinity_np(c->readers[0], sizeof set, &set) != 0) return 0;
+    return CPU_COUNT(&set);
+}
 
 static size_t resident_bytes(const void *p, size_t len) {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);

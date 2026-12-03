@@ -4,7 +4,7 @@
 
 ## Layout, slots and readers
 
-`src/expert_cache.c`: O_DIRECT expert cache. One cache has one slot size. Batch reads and prefetches use 32 reader threads per cache (`EC_READERS`, all CPUs); single-token reads use the pool.
+`src/expert_cache.c`: O_DIRECT expert cache. One cache has one slot size. Every read uses the 32 reader threads of a cache (`EC_READERS`, affinity: all online CPUs, the E-cores included; they sleep on a condition variable when nothing is queued). Until E5.10 round 3 the misses of a single-token decode were read on the compute pool, one synchronous `pread` a worker (at most `-t` in flight, 4 on the GPU path, which made the generation 6 to 8% slower than with 8 threads at a cache of 2048 MiB); now `ec_acquire` queues them like a batch's misses (`q_append` with `demand`, then `q_wait`), so up to 3 reads of every missing expert are in flight on any CPU, while the computation stays on the pool. Test hooks: `ec_parts_read_by_readers`, `ec_parts_read_elsewhere`, `ec_miss_cpus` (`tests/test_miss_path.c`).
 
 ## Prefetch and read-ahead
 

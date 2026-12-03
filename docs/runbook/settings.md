@@ -172,7 +172,7 @@ Keys at the top level:
 | `model` | `-m` (`~` is your home directory, only at the top level) | path |
 | `preset` | `-P` | a preset of the model's profile |
 | `temp`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `draft_max`, `cache_mib`, `think` | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--presence-penalty`, `--draft-max`, `--cache-mib`, `--think` | as the flags. `think` is `on` or `off`. `top_k` up to 2147483647, `draft_max` up to 62, `cache_mib` up to 1073741824 |
-| `ctx`, `batch`, `threads` | `-c`, `-b`, `-t` | whole numbers, 1 to 2147483647 |
+| `ctx`, `batch`, `threads` | `-c`, `-b`, `-t` | whole numbers, 1 to 2147483647. Without `threads` and `-t`, the thread count is 4 when the GPU backend decodes (the 4 P-cores) and 8 otherwise (`--cpu`, or a CPU-only build) |
 | `device` | `--gpu`, `--cpu` | `gpu` or `cpu` |
 | `mem_target_gib` | `--mem-target-gib` | a number from 0 (off) to 1048576 |
 | `idle_release` | `--idle-release` | seconds without input before the expert cache is given back in `--tui` and `-i`: a number from 0 (never) to 1048576. Default 300 |

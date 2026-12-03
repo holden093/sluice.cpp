@@ -3,6 +3,8 @@
 #include "gpu.h"
 #include "util.h"
 
+int gpu_backend_present(void) { return 0; }
+
 gpu *gpu_create(struct model *m) {
     (void)m;
     fprintf(stderr, "note: this build has no GPU backend, decoding on the CPU\n");

@@ -8,6 +8,8 @@
 // runs only kernels whose name contains it, SYCL_CHECK_Y3A_ONLY=1 skips the Y1/Y2 cases. Needs a Level Zero GPU and a model
 // (skips with 77 without). Usage: test_sycl_kernels model.gguf
 #include <algorithm>
+#include <functional>
+#include <immintrin.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -916,6 +918,233 @@ static int check_y5d_layer(model *m, const bigbufs &bb, int il, int n_tok, unsig
     }
     ec_release(cache);
     return ok;
+}
+
+
+// ---- E5.10 scout (SYCL_CHECK_E510_SCOUT=1, timing only): why do the decode's routed-expert kernels read below the bus rate? One decode's gate+up (sk_mm_experts2, 8 members of 8
+// experts, planar IQ3_S) and down (sk_mm_experts, IQ4_XS) on copies of real slots, 37 layers (IQ3_S gate/up, IQ4_XS down), each matrix its own allocation (scattered, as the slots are):
+//   warm    the same layer again and again (what the Y5d timing does: the weights stay in the GPU's caches)
+//   cycle   layer after layer, the weights of 37 layers (about 400 MB) between two uses of one: cold caches, as in a generated token
+// and the dense reference at the same bytes and the same shape of chain: sk_mv on slices of the Q6_K output matrix (a different 7 MB slice every call), plus its size curve, and an
+// almost empty sk_mv for the cost of a launch in a chain.
+static void scout_e510(model *m, const bigbufs &bb) {
+    const int D = m->n_embd, F = m->n_ff;
+    std::vector<int> ls;
+    for (int il = 0; il < m->n_layer; il++)
+        if (m->layers[il].type_gate == T_IQ3_S && m->layers[il].type_up == T_IQ3_S && m->layers[il].type_down == T_IQ4_XS) ls.push_back(il);
+    const size_t rb_g = gguf_row_bytes(T_IQ3_S, D), rb_d = gguf_row_bytes(T_IQ4_XS, F), mat_g = rb_g * (size_t)F, mat_d = rb_d * (size_t)D;
+    const int ne = 8, nl = (int)ls.size();
+    std::vector<std::vector<const void *>> tg(nl), tu(nl), td(nl);
+    for (int k = 0; k < nl; k++) {
+        const int il = ls[(size_t)k];
+        expert_cache *cache = m->caches[m->layer_cache[il]];
+        int ids[8];
+        for (int g = 0; g < ne; g++) ids[g] = (7 + g * 29 + il * 11) % 256;
+        std::sort(ids, ids + 8);
+        std::vector<expert_ptrs> ptr((size_t)ne);
+        ec_acquire(cache, m->layer_local[il], ids, ne, 0, ptr.data());
+        for (int g = 0; g < ne; g++) {
+            uint8_t *a = (uint8_t *)sy_alloc_shared(mat_g), *b = (uint8_t *)sy_alloc_shared(mat_g), *c = (uint8_t *)sy_alloc_shared(mat_d);
+            if (!a || !b || !c) die("scout: alloc: %s", sy_error());
+            memcpy(a, ptr[(size_t)g].gate, mat_g);
+            memcpy(b, ptr[(size_t)g].up, mat_g);
+            memcpy(c, ptr[(size_t)g].down, mat_d);
+            sk_iq3s_repack(a, (size_t)F, (uint32_t)D);
+            sk_iq3s_repack(b, (size_t)F, (uint32_t)D);
+            tg[(size_t)k].push_back(a);
+            tu[(size_t)k].push_back(b);
+            td[(size_t)k].push_back(c);
+        }
+        ec_release(cache);
+    }
+    int start[9];
+    for (int g = 0; g <= ne; g++) start[g] = g;
+    for (int mb = 0; mb < ne; mb++) bb.in_idx[mb] = bb.out_idx[mb] = (uint32_t)mb, bb.in_idx[1024 + mb] = (uint32_t)mb;
+    const uint32_t n_tiles = build_tiles(bb.tiles, start, ne, SK_TILE);
+    fill_inputs(bb.x, ne, D, 5);
+    quant_batch(T_IQ3_S, bb, 1, D);
+    // all 8 members read the same quantized input row 0 for gate/up (a decode has one token); down has one input row a member
+    for (int mb = 0; mb < ne; mb++) bb.in_idx[mb] = 0;
+    std::vector<const void *> table(3 * (size_t)ne);
+    float *y0 = bb.y, *y1 = bb.y + (size_t)ne * F, *y2 = bb.y + 2 * (size_t)ne * F;
+    auto set_layer = [&](int k) {
+        for (int g = 0; g < ne; g++) { bb.table[g] = tg[(size_t)k][(size_t)g]; bb.table[ne + g] = tu[(size_t)k][(size_t)g]; bb.table[2 * ne + g] = td[(size_t)k][(size_t)g]; }
+    };
+    // the tables must stay valid while calls are queued: one table per layer
+    std::vector<std::vector<const void *>> tabs((size_t)nl, std::vector<const void *>(3 * (size_t)ne));
+    (void)tabs;
+    const double mb_gu = (double)ne * 2 * mat_g, mb_dn = (double)ne * mat_d;
+    // The calls take their table at launch: build it once for every layer in shared memory.
+    const void **tabs_dev = (const void **)sy_alloc_shared((size_t)nl * 3 * (size_t)ne * sizeof(void *));
+    for (int k = 0; k < nl; k++) {
+        for (int g = 0; g < ne; g++) {
+            tabs_dev[(size_t)k * 3 * ne + g] = tg[(size_t)k][(size_t)g];
+            tabs_dev[(size_t)k * 3 * ne + ne + g] = tu[(size_t)k][(size_t)g];
+            tabs_dev[(size_t)k * 3 * ne + 2 * ne + g] = td[(size_t)k][(size_t)g];
+        }
+    }
+    (void)set_layer;
+    std::function<void(int, int)> meta_fwd = [](int, int) {};
+    auto gu = [&](int k) { meta_fwd(k, 0); const void **t = tabs_dev + (size_t)k * 3 * ne; sk_mm_experts2(T_IQ3_S | SK_PLANAR, T_IQ3_S | SK_PLANAR, t, t + ne, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb_g, rb_g, nullptr, bb.q, bb.d, y0, y1, D, F, F); };
+    // down: quantize an F-wide input row a member (IQ4_XS: Q8_K input)
+    fill_inputs(bb.x, ne, F, 9);
+    quant_batch(T_IQ4_XS, bb, ne, F);
+    int8_t *qd = bb.q;
+    (void)qd;
+    auto dn = [&](int k) { meta_fwd(k, 1); const void **t = tabs_dev + (size_t)k * 3 * ne + 2 * ne; sk_mm_experts(T_IQ4_XS, t, bb.tiles, (int)n_tiles, bb.in_idx + 1024, bb.out_idx, rb_d, nullptr, bb.q, bb.d, y2, F, D, D); };
+    auto per_call = [&](auto &&call, bool cycle, int reps) {
+        for (int i = 0; i < nl; i++) call(cycle ? i : 0);
+        sk_wait();
+        double best = 1e9;
+        for (int r = 0; r < 5; r++) {
+            const double t0 = now_sec();
+            for (int i = 0; i < reps; i++) call(cycle ? i % nl : 0);
+            sk_wait();
+            best = std::min(best, (now_sec() - t0) / reps * 1e6);
+        }
+        return best;
+    };
+    const int reps = nl * 3;
+    // The decode writes the tiles, the pointer table and the row indices on the CPU right before every launch. SCOUT_META=1 does the same here (the same values, written again before each call),
+    // SCOUT_META=2 also flushes those lines from the CPU cache (clflush + sfence): does the GPU's first read of lines that are modified in the CPU cache cost time?
+    static const int meta_mode = getenv("SCOUT_META") ? atoi(getenv("SCOUT_META")) : 0;
+    auto meta = [&](int k, int which) { // which 0: gate+up, 1: down
+        if (!meta_mode) return;
+        const void **t = tabs_dev + (size_t)k * 3 * ne;
+        volatile uint32_t *tl = (volatile uint32_t *)bb.tiles;
+        for (uint32_t i = 0; i < n_tiles * 4; i++) tl[i] = tl[i];
+        for (int mb = 0; mb < ne; mb++) { ((volatile uint32_t *)bb.in_idx)[mb] = which ? (uint32_t)mb : 0u; ((volatile uint32_t *)bb.out_idx)[mb] = (uint32_t)mb; ((volatile uint32_t *)bb.in_idx)[1024 + mb] = (uint32_t)mb; }
+        for (int i = 0; i < 3 * ne; i++) ((volatile const void **)t)[i] = t[i];
+        if (meta_mode == 2) {
+            for (uint32_t i = 0; i < n_tiles * 4; i += 16) _mm_clflush((const void *)(bb.tiles + i));
+            _mm_clflush(bb.in_idx); _mm_clflush(bb.in_idx + 1024); _mm_clflush(bb.out_idx);
+            for (int i = 0; i < 3 * ne; i += 8) _mm_clflush(t + i);
+            _mm_sfence();
+        }
+    };
+    meta_fwd = meta;
+    const double gu_w = per_call(gu, false, reps), gu_c = per_call(gu, true, reps);
+    const double dn_w = per_call(dn, false, reps), dn_c = per_call(dn, true, reps);
+    fprintf(stderr, "SCOUT gate+up (%.2f MB a call, planar IQ3_S): warm %.1f us (%.1f GB/s), cycle over %d layers %.1f us (%.1f GB/s)\n", mb_gu / 1e6, gu_w, mb_gu / gu_w * 1e-3, nl, gu_c, mb_gu / gu_c * 1e-3);
+    fprintf(stderr, "SCOUT down (%.2f MB a call, IQ4_XS): warm %.1f us (%.1f GB/s), cycle %.1f us (%.1f GB/s)\n", mb_dn / 1e6, dn_w, mb_dn / dn_w * 1e-3, dn_c, mb_dn / dn_c * 1e-3);
+    // the same bytes laid out differently: (a) one allocation a layer (the 8 experts' gate, up and down together), (b) one slab for all layers
+    for (int layout = 0; layout < 2; layout++) {
+        const size_t per_layer = (size_t)ne * (2 * mat_g + mat_d);
+        uint8_t *slab = (uint8_t *)sy_alloc_shared(layout ? per_layer * (size_t)nl : per_layer);
+        std::vector<uint8_t *> base((size_t)nl);
+        if (!layout) {
+            std::vector<uint8_t *> own((size_t)nl);
+            for (int k = 0; k < nl; k++) own[(size_t)k] = (uint8_t *)sy_alloc_shared(per_layer);
+            base = own;
+        } else {
+            for (int k = 0; k < nl; k++) base[(size_t)k] = slab + (size_t)k * per_layer;
+        }
+        const void **t2 = (const void **)sy_alloc_shared((size_t)nl * 3 * (size_t)ne * sizeof(void *));
+        for (int k = 0; k < nl; k++) {
+            uint8_t *p = base[(size_t)k];
+            for (int g = 0; g < ne; g++) {
+                memcpy(p, tg[(size_t)k][(size_t)g], mat_g); t2[(size_t)k * 3 * ne + g] = p; p += mat_g;
+                memcpy(p, tu[(size_t)k][(size_t)g], mat_g); t2[(size_t)k * 3 * ne + ne + g] = p; p += mat_g;
+                memcpy(p, td[(size_t)k][(size_t)g], mat_d); t2[(size_t)k * 3 * ne + 2 * ne + g] = p; p += mat_d;
+            }
+        }
+        auto gu2 = [&](int k) { const void **t = t2 + (size_t)k * 3 * ne; sk_mm_experts2(T_IQ3_S | SK_PLANAR, T_IQ3_S | SK_PLANAR, t, t + ne, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb_g, rb_g, nullptr, bb.q, bb.d, y0, y1, D, F, F); };
+        auto dn2 = [&](int k) { const void **t = t2 + (size_t)k * 3 * ne + 2 * ne; sk_mm_experts(T_IQ4_XS, t, bb.tiles, (int)n_tiles, bb.in_idx + 1024, bb.out_idx, rb_d, nullptr, bb.q, bb.d, y2, F, D, D); };
+        fill_inputs(bb.x, ne, F, 9);
+        quant_batch(T_IQ4_XS, bb, ne, F);
+        const double g2 = per_call(gu2, true, reps), d2 = per_call(dn2, true, reps);
+        fprintf(stderr, "SCOUT layout %s, cycle: gate+up %.1f us (%.1f GB/s), down %.1f us (%.1f GB/s)\n", layout ? "one slab for all layers" : "one allocation a layer", g2, mb_gu / g2 * 1e-3, d2, mb_dn / d2 * 1e-3);
+    }
+    // what a lane-strided dense kernel (sk_mv, whose sum order is not the experts') reaches on the same bytes: the 8 down matrices of a layer laid out as one IQ4_XS matrix of 8 x 2048 rows
+    {
+        std::vector<uint8_t *> dn_slab((size_t)nl);
+        for (int k = 0; k < nl; k++) {
+            dn_slab[(size_t)k] = (uint8_t *)sy_alloc_shared((size_t)ne * mat_d);
+            for (int g = 0; g < ne; g++) memcpy(dn_slab[(size_t)k] + (size_t)g * mat_d, td[(size_t)k][(size_t)g], mat_d);
+        }
+        fill_inputs(bb.x, 1, F, 11);
+        quant_batch(T_IQ4_XS, bb, 1, F);
+        auto call = [&](int k) { sk_mv(T_IQ4_XS, dn_slab[(size_t)k], rb_d, nullptr, bb.q, bb.d, bb.y, F, ne * D); };
+        const double us = per_call(call, true, reps);
+        fprintf(stderr, "SCOUT sk_mv IQ4_XS on the 8 down matrices as one matrix (%.2f MB a call): cycle %.1f us (%.1f GB/s)\n", mb_dn / 1e6, us, mb_dn / us * 1e-3);
+    }
+    // the size curve of the expert kernels: 2, 4, 8, 16, 32 members (experts of consecutive layers), cycling the start layer: a fixed cost a launch or a tail would show as a rate that rises with the size
+    for (int members : {2, 4, 8, 16, 32}) {
+        std::vector<const void *> tgu(2 * (size_t)members), tdn((size_t)members);
+        std::vector<std::vector<const void *>> per_start((size_t)nl);
+        const void **dev = (const void **)sy_alloc_shared((size_t)nl * 3 * (size_t)members * sizeof(void *));
+        for (int k = 0; k < nl; k++)
+            for (int g = 0; g < members; g++) {
+                const int kk = (k + g / 8) % nl;
+                dev[(size_t)k * 3 * members + g] = tg[(size_t)kk][(size_t)(g % 8)];
+                dev[(size_t)k * 3 * members + members + g] = tu[(size_t)kk][(size_t)(g % 8)];
+                dev[(size_t)k * 3 * members + 2 * members + g] = td[(size_t)kk][(size_t)(g % 8)];
+            }
+        int st[40];
+        for (int g = 0; g <= members; g++) st[g] = g;
+        uint32_t *tiles2 = bb.tiles;
+        const uint32_t nt2 = build_tiles(tiles2, st, members, SK_TILE);
+        for (int mb = 0; mb < members; mb++) { bb.in_idx[mb] = 0; bb.out_idx[mb] = (uint32_t)mb; bb.in_idx[1024 + mb] = (uint32_t)mb; }
+        float *ya = bb.y, *yb = bb.y + (size_t)members * F, *yc = bb.y + 2 * (size_t)members * F;
+        fill_inputs(bb.x, 1, D, 5);
+        quant_batch(T_IQ3_S, bb, 1, D);
+        auto g3 = [&](int k) { const void **t = dev + (size_t)k * 3 * members; sk_mm_experts2(T_IQ3_S | SK_PLANAR, T_IQ3_S | SK_PLANAR, t, t + members, tiles2, (int)nt2, bb.in_idx, bb.out_idx, rb_g, rb_g, nullptr, bb.q, bb.d, ya, yb, D, F, F); };
+        const double tg3 = per_call(g3, true, reps);
+        fill_inputs(bb.x, members, F, 9);
+        quant_batch(T_IQ4_XS, bb, members, F);
+        auto d3 = [&](int k) { const void **t = dev + (size_t)k * 3 * members + 2 * members; sk_mm_experts(T_IQ4_XS, t, tiles2, (int)nt2, bb.in_idx + 1024, bb.out_idx, rb_d, nullptr, bb.q, bb.d, yc, F, D, D); };
+        const double td3 = per_call(d3, true, reps);
+        const double bg = (double)members * 2 * mat_g, bd = (double)members * mat_d;
+        fprintf(stderr, "SCOUT members %2d: gate+up %.2f MB %.1f us (%.1f GB/s), down %.2f MB %.1f us (%.1f GB/s)\n", members, bg / 1e6, tg3, bg / tg3 * 1e-3, bd / 1e6, td3, bd / td3 * 1e-3);
+    }
+    const int total_rows = m->output.n_out;
+    // the cold-read ceiling at the sizes of one decode launch: sk_mv on slices of the output matrix read as F32 rows (a plain read and a multiply-add) and as Q8_0 rows (the type of the
+    // dense layers of E5.8), a different slice each call; the bytes are the same as the gate+up (7.21 MB) and down (4.46 MB) launches and a large one
+    for (int t = 0; t < 2; t++) {
+        const uint32_t ty = t ? T_Q8_0 : T_F32;
+        const size_t rb = gguf_row_bytes(ty, D);
+        fill_inputs(bb.x, 1, D, 3);
+        quant_batch(ty, bb, 1, D);
+        for (double mbytes : {1.8, 4.46, 7.21, 14.4, 28.8, 115.0}) {
+            const int rows = (int)(mbytes * 1e6 / (double)rb);
+            const size_t span = (size_t)rows * rb;
+            const size_t nslices = std::max<size_t>(1, (size_t)total_rows * gguf_row_bytes(T_Q6_K, D) / span);
+            auto call = [&](int k) { sk_mv(ty, (const uint8_t *)m->output.data + (size_t)(k % (int)std::min<size_t>(nslices, 4096)) * span, rb, ty == T_F32 ? bb.x : nullptr, ty == T_F32 ? nullptr : bb.q, ty == T_F32 ? nullptr : bb.d, bb.y, D, rows); };
+            const double us = per_call(call, true, 60);
+            fprintf(stderr, "SCOUT cold read %s sk_mv %6d rows (%7.2f MB a call, a different slice each call): %.1f us (%.1f GB/s)\n", t ? "Q8_0" : "F32 ", rows, (double)span / 1e6, us, (double)span / us * 1e-3);
+        }
+    }
+    // control: the same dense F32 read kernel on memory from sy_alloc_shared (what the copies above live in), 430 MB cycled, against the model's own matrix above
+    {
+        const size_t span_total = (size_t)430 << 20;
+        uint8_t *mem = (uint8_t *)sy_alloc_shared(span_total);
+        if (!mem) die("scout: alloc: %s", sy_error());
+        memset(mem, 0x3c, span_total);
+        const size_t rb = gguf_row_bytes(T_F32, D);
+        fill_inputs(bb.x, 1, D, 3);
+        for (double mbytes : {4.46, 7.21, 28.8}) {
+            const int rows = (int)(mbytes * 1e6 / (double)rb);
+            const size_t span = (size_t)rows * rb;
+            const int nslices = (int)(span_total / span);
+            auto call = [&](int k) { sk_mv(T_F32, mem + (size_t)(k % nslices) * span, rb, bb.x, nullptr, nullptr, bb.y, D, rows); };
+            const double us = per_call(call, true, 60);
+            fprintf(stderr, "SCOUT control F32 on sy_alloc_shared memory %6d rows (%7.2f MB a call): %.1f us (%.1f GB/s)\n", rows, (double)span / 1e6, us, (double)span / us * 1e-3);
+        }
+    }
+    // dense reference: Q6_K output matrix, n_in = 2048
+    const size_t rb_o = gguf_row_bytes(T_Q6_K, D);
+    fill_inputs(bb.x, 1, D, 3);
+    quant_batch(T_Q6_K, bb, 1, D);
+    for (int rows : {1, 64, 512, 2048, 4300, 8192, 16384, 65536, 131072}) {
+        const double bytes = (double)rows * rb_o;
+        auto call = [&](int k) {
+            const int slices = std::max(1, total_rows / rows);
+            const size_t off = (size_t)(k % slices) * (size_t)rows * rb_o;
+            sk_mv(T_Q6_K, (const uint8_t *)m->output.data + off, rb_o, nullptr, bb.q, bb.d, bb.y, D, rows);
+        };
+        const double t = per_call(call, true, 60);
+        fprintf(stderr, "SCOUT dense Q6_K sk_mv %6d rows (%7.2f MB a call, a different slice each call): %.1f us (%.1f GB/s)\n", rows, bytes / 1e6, t, bytes / t * 1e-3);
+    }
 }
 
 static int check_y5d(model *m, const bigbufs &bb) {
@@ -2741,6 +2970,12 @@ int main(int argc, char **argv) {
     bb.out_idx = (uint32_t *)sy_alloc_shared(4 << 15);
     bb.table = (const void **)sy_alloc_shared(8 * 1024);
     if (!bb.x || !bb.y || !bb.d || !bb.q || !bb.tiles || !bb.in_idx || !bb.out_idx || !bb.table) die("sycl check: batch buffers: %s", sy_error());
+    if (getenv("SYCL_CHECK_E510_SCOUT")) {
+        scout_e510(m, bb);
+        model_free(m);
+        gguf_close(g);
+        return 0;
+    }
     if (getenv("SYCL_CHECK_Y5F_ONLY")) {
         ok &= check_y5f_head(m, b);
         ok &= check_y5f(m, bb);
