@@ -31,11 +31,11 @@ Model `Qwen3.6-35B-A3B-UD-IQ4_XS` on the laptop above, on the GPU, on AC power. 
 |---|---|---|---|
 | Prefill, 1,314-token prompt, warm | 748 tok/s | 189 tok/s | A (sluice), C (llama.cpp) |
 | Prefill, 8,192-token prompt, warm | 789 tok/s | 177 tok/s | A (sluice), C (llama.cpp) |
-| Prefill, 1,314-token prompt, cold file | 288 tok/s | 141 tok/s | C |
+| Prefill, 1,314-token prompt, new process, expert cache preloaded | 308 tok/s | 141 tok/s (cold file) | E (sluice), C (llama.cpp) |
 | Generation after 1,314 tokens | 24.4 tok/s | 7.0 tok/s | A (sluice), C (llama.cpp) |
 | Generation at 8K of context | 23.5 tok/s | not measured | A |
-| Generation at 32K of context | 14.9 tok/s | 7.4 tok/s | D |
-| Generation at 131K of context | 9.7 tok/s | not measured | E |
+| Generation at 32K of context | 17.8 tok/s | 7.4 tok/s | E (sluice), D (llama.cpp) |
+| Generation at 131K of context | 12.9 tok/s | not measured | E |
 | Time until the interface is ready | 0.6 to 1.3 s on the GPU (1.85 s with `--cpu`) | not measured | B |
 | Memory | 7.5 to 16 GiB locked, depends on the cache size | 17 to 20 GiB of process size (CPU and SYCL builds), mostly the mapped file | B (sluice), C (llama.cpp) |
 
@@ -44,8 +44,8 @@ Conditions:
 - A: the tree that became commit 5041050 (run on commit 8f48e55 plus uncommitted changes), 1 December 2026, `--cache-mib 8192`, AC power. The package power limit PL1 was 35 W on the MSR zone and 30 W on the MMIO zone (the lower zone applies). Median of 3 repetitions. The load average was 1.7 at the start of the first run and 7.4 to 15.5 at the start of the other runs.
 - B: interactive sessions in the memory modes of `docs/results.md`, 1 December 2026. These ran on commit 8f48e55 plus uncommitted changes. Two repetitions for each mode (three for one mode, one for `--cpu`). Load average below 2 at the start of each run.
 - C: commit c7bce3c, 23 and 24 November 2026, `--cache-mib 8192`, 3 repetitions, load average 2.2 to 7.7 at the start of the runs (the machine was shared). llama.cpp is commit 669204e, with its experts in host memory and computed on the CPU (`-ngl 99 --n-cpu-moe 99`). The llama.cpp number is the best backend of that row. In the same runs, sluice had 718 tok/s (prefill, 1,314 tokens), 688 tok/s (prefill, 8,192 tokens), 288 tok/s (cold prefill) and 21.5 tok/s (generation after 1,314 tokens). The sluice numbers in the rows with the letter A are newer.
-- D: commit c7bce3c, 23 November 2026, 3 repetitions. sluice filled the 32K context with copies, which is not the same work as a real prefill. llama.cpp prefilled 32K tokens for real. The sluice load average was 2.7 to 4.1.
-- E: about 11 November 2026, 4 repetitions. This was the first GPU path, before the move to SYCL, run with `--mem-target-gib 16` instead of `--cache-mib 8192`. The context was filled with copies. Nobody measured it again with the current code.
+- D: llama.cpp commit 669204e (run with the sluice commit c7bce3c on the same days), 23 November 2026, 3 repetitions. llama.cpp prefilled 32K tokens for real. The load average was 2.7 to 4.1.
+- E: the tree on top of commit e198487 (Ubuntu 26.04 container: oneAPI 2026.2, GPU runtime 26.40, Level Zero loader 1.34; the tree also had the uncommitted governor change of the E5.8 step), 2 December 2026, `tools/bench.py`, `--cache-mib 8192`, AC power, PL1 35 W, 3 repetitions, load average 1.9 to 2.0 at the start of the first run of each row (the later repetitions started at 2.6 to 4.4, because the load average still counted the run before). The 32K and 131K contexts were filled with copies (`--bench-fill-context`), which is not the same work as a real prefill, and only 200 tokens were warmed, so the cache hit rate in generation is 96.6% and 97.0%. With a warmed cache (1,442 tokens) the same contexts gave 19.8 tok/s at 32K and 14.1 tok/s at 131K, one run each. The prefill row starts a new process: the expert cache is filled from the hot list before the prompt (hit rate 99.9%), so this is not a cold SSD read. The model file was not dropped from the page cache (that needs root). That is why the number is higher than the old cold row of condition C (288 tok/s, before the preload existed).
 
 [results](docs/results.md) has the sources of every number, the other llama.cpp backends, and what was not measured.
 

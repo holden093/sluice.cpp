@@ -295,6 +295,8 @@ target_compile_options(test_cgroup_escape PRIVATE -UNDEBUG)
 target_link_libraries(test_cgroup_escape PRIVATE sluicecore)
 add_test(NAME cgroup_escape COMMAND test_cgroup_escape ${CMAKE_BINARY_DIR}/cgroup_escape_test)
 add_test(NAME cgroup_escape_nohost COMMAND test_cgroup_escape ${CMAKE_BINARY_DIR}/cgroup_escape_test_nohost nohost)
+add_test(NAME cgroup_escape_dotname COMMAND test_cgroup_escape ${CMAKE_BINARY_DIR}/cgroup_escape_test_dotname dotname)
+add_test(NAME cgroup_escape_laterdots COMMAND test_cgroup_escape ${CMAKE_BINARY_DIR}/cgroup_escape_test_laterdots laterdots)
 add_test(NAME governor_script COMMAND test_governor_script ${CMAKE_BINARY_DIR}/governor_script_test)
 
 add_executable(test_kernels tests/test_kernels.c)
@@ -368,6 +370,7 @@ if(SLUICE_TEST_MODEL)
         # E5.5 round 2: the governor honours the cgroup limit (a 12 GiB systemd scope, five turns, no OOM kill).
         add_test(NAME governor_cgroup
                  COMMAND ${CMAKE_SOURCE_DIR}/tests/test_governor_cgroup.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
+        set_tests_properties(governor_cgroup PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME sycl_fail
                  COMMAND ${CMAKE_SOURCE_DIR}/tests/test_sycl_fail.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     endif()

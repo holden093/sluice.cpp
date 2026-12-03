@@ -70,7 +70,7 @@ void gov_read_system(gov_reading *r);
 // of the chain (SIZE_MAX: none), what the default target is capped by. gov_read_system takes the smaller of this and MemAvailable. The files are read at every call (a few small reads).
 // Test hook: SLUICE_TEST_CGROUP_ROOT=DIR and SLUICE_TEST_CGROUP_REL=/a/b (read once) look in DIR/a/b, DIR/a and DIR instead of /sys/fs/cgroup and /proc/self/cgroup.
 size_t gov_cgroup_room(void);
-int gov_cgroup_hidden(void); // 1 when the process's cgroup path leaves the cgroup namespace (a container): its limits cannot be read, one warning was printed
+int gov_cgroup_hidden(void); // 1 when the process's cgroup path leaves the cgroup namespace (its first component is "..") and the host's tree was not found: the own cgroup's limits are not used, one warning was printed; 0 when the limits are read (host, or the host tree found)
 size_t gov_cgroup_limit(void);
 // The most an explicit target may be: 75% of gov_cgroup_limit() (the rule of the default target; the 25% is for what the target does not count: the KV cache and activations
 // that are not yet touched when the process is read, the GPU runtime's own memory, kernel memory), SIZE_MAX when no cgroup limit applies.

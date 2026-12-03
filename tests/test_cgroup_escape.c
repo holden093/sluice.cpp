@@ -41,6 +41,8 @@ static void wr(const char *dir, const char *name, const char *text) {
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_cgroup_escape WORKDIR [nohost]\n"); return 1; }
     const int nohost = argc > 2 && !strcmp(argv[2], "nohost");
+    const int laterdots = argc > 2 && !strcmp(argv[2], "laterdots");
+    const int dotname = argc > 2 && !strcmp(argv[2], "dotname");
     char w[4096], d[4300];
     mkdir(argv[1], 0777);
     if (!realpath(argv[1], w)) { perror("realpath"); return 1; } // absolute: the symlink and the mountinfo line must not depend on the working directory
@@ -68,7 +70,36 @@ int main(int argc, char **argv) {
     fclose(f);
     snprintf(root, sizeof root, "%s/unused-root", w);
     mkdir(root, 0777);
+    if (dotname) { // a host cgroup whose name starts with ".." is a host path: read under the root, not hidden
+        char dn[4300];
+        snprintf(dn, sizeof dn, "%s/..foo", root);
+        mkdir(dn, 0777);
+        wr(dn, "memory.current", "1073741824");
+        wr(dn, "memory.max", "2147483648");
+        setenv("SLUICE_TEST_CGROUP_ROOT", root, 1);
+        setenv("SLUICE_TEST_CGROUP_REL", "/..foo", 1);
+        assert(gov_cgroup_hidden() == 0 && gov_cgroup_limit() == 2 * GIB && gov_cgroup_room() == GIB && "a name that starts with .. is a host path");
+        puts("cgroup escape (..foo): a host cgroup named ..foo is read as a host path");
+        puts("test_cgroup_escape: PASS");
+        return 0;
+    }
     setenv("SLUICE_TEST_CGROUP_ROOT", root, 1); // the hook that selects the test mode; the namespace root's own limits are in nsroot
+    if (laterdots) { // a later ".." component is not resolved: /../../x.slice/../s.scope would name hostmount/a/s.scope, which exists here, and must NOT be read from the host tree
+        mk("%s/hostmount/a/s.scope", w);
+        snprintf(d, sizeof d, "%s/hostmount/a/s.scope", w);
+        wr(d, "memory.current", "0");
+        wr(d, "memory.max", "1073741824");
+        wr(root, "memory.current", "4294967296");
+        wr(root, "memory.max", "17179869184");
+        setenv("SLUICE_TEST_CGROUP_REL", "/../../x.slice/../s.scope", 1);
+        setenv("SLUICE_TEST_CGROUP_ROOT", root, 1);
+        setenv("SLUICE_TEST_CGROUP_NSROOT", ns, 1);
+        setenv("SLUICE_TEST_CGROUP_MOUNTINFO", mi, 1);
+        assert(gov_cgroup_hidden() == 1 && gov_cgroup_limit() == 16 * GIB && "a later .. component: hidden, the namespace root's limit, not the 1 GiB of the directory it would name");
+        puts("cgroup escape (later ..): not resolved, hidden");
+        puts("test_cgroup_escape: PASS");
+        return 0;
+    }
     setenv("SLUICE_TEST_CGROUP_REL", "/../../x.slice/s.scope", 1);
     setenv("SLUICE_TEST_CGROUP_NSROOT", ns, 1);
     setenv("SLUICE_TEST_CGROUP_MOUNTINFO", mi, 1);

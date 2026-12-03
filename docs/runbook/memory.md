@@ -35,7 +35,7 @@ The governor keeps the process near a target size. It makes the expert cache sma
 In `--tui` and `-i` on the GPU, the governor is on by default. This holds when you give neither `--mem-target-gib` nor `--cache-mib`, on the command line or in the config file. The `cache_mib` of a preset does not count. Then:
 
 - The target is 24 GiB for the whole process, or 75% of RAM on a smaller machine.
-- The cache starts at 8192 MiB. It grows by 5% every 5 s, after 30 s without pressure, up to what the target and the free memory allow. It shrinks under pressure.
+- The budget of the governor starts at 8192 MiB. With background growth on (the default, [Start small](#start-small)), the cache itself is loaded at the start from the idle floor up to that budget, and the governor grows the budget by 5% every 5 s after 30 s without pressure, up to what the target and the free memory allow. The governor decides only while a forward pass runs (a prompt batch or a generated token), so an idle session does not grow the cache. The loading at the start asks the governor for its budget, which sets its last tick. If the first forward pass comes more than 60 s later, the 30 s wait without pressure starts again. So a wait before the first prompt grows nothing and shortens nothing: growth starts about 30 s into the turns, and again after any pause of more than 60 s. The governor shrinks the budget under pressure.
 - `--mem-target-gib 0` turns the governor off. The cache is then fixed at `--cache-mib`, as before.
 - `--cache-mib N` also keeps the fixed cache.
 - A one-shot run (`-p`, `-f`, `--tokens`) keeps the fixed cache unless you give `--mem-target-gib`.
@@ -127,7 +127,7 @@ These numbers come from `tools/sweep_mem.py` (see [results](../results.md)).
 Interactive runs on the GPU, without flags:
 
 - The prompt is ready in about 0.6 to 1.3 s.
-- The cache starts at 8 GiB. The governor grows it slowly while the system is calm. In a 20 GiB cgroup, it reached 15 GiB of locked memory, and generation grew from 20 to 24 tok/s over eight turns, with at least 7 GiB of MemAvailable left.
+- The budget starts at 8 GiB. The governor grows it slowly while the system is calm. In a 20 GiB cgroup, it reached 15 GiB of locked memory, and generation grew from 20 to 24 tok/s over eight turns, with at least 7 GiB of MemAvailable left.
 - The preload makes the first prompt (1.5K tokens) 2.5 s instead of 4.3 s.
 - sluice gives the cache back after 300 s without input.
 

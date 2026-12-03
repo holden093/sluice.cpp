@@ -169,7 +169,9 @@ static int cg_host_tree(const char *rel, char *own, size_t ownsz, char *mount, s
     int up = 0;
     const char *tail = rel;
     while (!strncmp(tail, "/..", 3) && (tail[3] == '/' || tail[3] == 0)) { up++; tail += 3; }
-    if (!up || strstr(tail, "/..")) return 0;
+    if (!up) return 0;
+    for (const char *c = tail; (c = strstr(c, "/..")); c += 3)
+        if (c[3] == '/' || c[3] == 0) return 0; // a later ".." component: not a path we can resolve
     const char *nsroot = getenv("SLUICE_TEST_CGROUP_NSROOT");
     if (!nsroot || !*nsroot) nsroot = "/sys/fs/cgroup";
     const char *mi = getenv("SLUICE_TEST_CGROUP_MOUNTINFO");
@@ -223,7 +225,7 @@ static void cg_find(void) {
         if (f) fclose(f);
         if (!rel[0]) return; // no cgroup v2: no limit
     }
-    if (strstr(rel, "/..")) {
+    if (!strncmp(rel, "/..", 3) && (rel[3] == '/' || rel[3] == 0)) { // the first component is exactly ".." (a host cgroup named "..foo" is a host path)
         char own[1100], mount[512];
         if (cg_host_tree(rel, own, sizeof own, mount, sizeof mount)) {
             // the own directory first, then each parent, up to the mount of the host's tree

@@ -1154,9 +1154,9 @@ def own_cgroup_dir():
 
 
 def skipped_cgroup():
-    """The limit test cannot find the cgroup directory: it says SKIPPED (not PASS) and exits 0 (the reason is in the line)."""
+    """The limit test cannot find the cgroup directory: it says SKIPPED (not PASS) and exits 77 (ctest shows a skip)."""
     print("SKIPPED: the cgroup directory of this process was not found (/proc/self/cgroup: %s); the limit test did not run" % open("/proc/self/cgroup").read().strip())
-    sys.exit(0)
+    sys.exit(77)
 
 
 def vmlck_mib(pid):

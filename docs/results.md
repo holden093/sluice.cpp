@@ -27,9 +27,9 @@ These numbers come from `tools/regress.py` ([tools](dev/tools.md)). The settings
 
 More conditions:
 
-- Generation at 32K tokens of context: 14.9 tok/s (13.6 to 15.0). The context was filled with `--bench-fill-context 32768` (copies, not a real prefill). Commit c7bce3c, 23 November 2026, 3 repetitions, load 2.7 to 4.1.
-- Generation at 131K tokens of context: 9.7 tok/s (4 repetitions, about 11 November 2026). The context was filled with copies, as for 32K. This is the first GPU path (before the move to SYCL), run with `--mem-target-gib 16` and not with `--cache-mib 8192`. Nobody measured it again with the current code.
-- Cold start, 1,314-token prompt, model file not in the page cache: prefill 288 tok/s (269 to 291) and generation 12.5 tok/s (12.0 to 12.9) for the first 16 tokens. Commit c7bce3c, 3 repetitions.
+- Generation at 32K tokens of context: 17.8 tok/s (17.74 to 17.79). The context was filled with `--bench-fill-context 32768` (copies, not a real prefill), 200 tokens warmed, 60 tokens generated, hit rate 96.6%. The tree on top of commit e198487, 2 December 2026, `--cache-mib 8192`, AC power, PL1 35 W, 3 repetitions, load 1.9 at the start of the first run (2.8 and 3.3 for the others). With a warmed cache (1,442 tokens, 65 tokens generated, hit rate 97.9%): 19.8 tok/s, one run. Before: 14.9 tok/s (13.6 to 15.0), commit c7bce3c, 23 November 2026, load 2.7 to 4.1, a different build of the GPU path.
+- Generation at 131K tokens of context: 12.9 tok/s (12.88 to 12.98). Filled with copies, as for 32K, 200 tokens warmed, hit rate 97.0%, `-c` 131,584 in a 20 GiB scope. Same tree, date and power as the 32K row, load 2.0 at the start of the first run (2.7 and 2.6 for the others). With a warmed cache: 14.1 tok/s, one run. Before: 9.7 tok/s (4 repetitions, about 11 November 2026, the first GPU path, `--mem-target-gib 16`).
+- New process, 1,314-token prompt, expert cache preloaded from the hot list: prefill 308 tok/s (306 to 416; the three repetitions gave 308, 416 and 306. The first started at load 1.9, the others at 4.5 and 4.4. Two of three agree, the 416 is unexplained), 6.2 s to the first token. The page cache of the model file was not dropped (needs root), and the hit rate in the prompt was 99.9%. The tree on top of commit e198487, 2 December 2026, `--cache-mib 8192`. Before the preload, the cold row was 288 tok/s (269 to 291) and generation 12.5 tok/s for the first 16 tokens (commit c7bce3c, 3 repetitions).
 - Time until the interface is ready: 0.6 to 1.3 s in the GPU memory modes, and 1.85 s with `--cpu` (see below).
 
 ## Qwen3.6-35B-A3B: memory modes
@@ -49,7 +49,7 @@ One interactive session of eight turns in each mode, started with the piped test
 What the table shows:
 
 - The cache size sets the speed. Generation is 13 tok/s with 4 GiB of cache, 20 with 8 GiB, and 26 with 12 GiB.
-- The default governor starts the cache at 8192 MiB and grows it slowly while the system is calm. In a 20 GiB cgroup, generation grows from 20 to 24 tok/s over the eight turns.
+- The default governor starts its budget at 8192 MiB and grows it slowly while the system is calm. In a 20 GiB cgroup, generation grows from 20 to 24 tok/s over the eight turns.
 - A prompt sent at the moment the interface is ready takes 4.3 s (354 tok/s). The same prompt after 12 s takes 2.5 s (595 tok/s). The difference is the preload of the hot experts (next section).
 - Greedy answers are identical in all GPU modes. The `--cpu` answers differ, because the CPU and the GPU round floating-point numbers differently.
 - Two cells varied between repetitions: the first prompt at 12288 MiB (676 against 937 tok/s) and the second turn of the default governor (686 against 868 tok/s). A repetition gave 848 and 863 tok/s. Treat them as noise.
@@ -60,9 +60,9 @@ The default target is 24 GiB for the whole process, or 75% of RAM on a smaller m
 
 ## Qwen3.6-35B-A3B: first prompt, preload and idle release
 
-- Preload from the hot list. With the preload, the first prompt of about 1,300 tokens takes 1.9 to 2.4 s. Without it, the first prompt takes 4.3 s. Cache of 8192 MiB, the prompt sent 12 s after the interface is ready, 4 alternating pairs, load 1.75 to 1.97 at the start, AC power, PL1 35 W, 30 November 2026, the tree that became commit 8411a50. The cache is full about 4.7 s after the program starts. Later turns are equal. Generation in turn 1 is 3 to 5% faster with the preload.
+- Preload from the hot list. With the preload, the first prompt of 1,527 tokens takes 1.9 to 2.4 s. Without it, the first prompt takes 4.3 s. Cache of 8192 MiB, the prompt sent 12 s after the interface is ready, 4 alternating pairs, load 1.75 to 1.97 at the start, AC power, PL1 35 W, 30 November 2026, the tree that became commit 8411a50. The cache is full about 4.7 s after the program starts. Later turns are equal. Generation in turn 1 is 3 to 5% faster with the preload.
 - Held-out check by the reviewer (one pair for each text, same set-up, shipped hot list): a 1,036-token licence text took 4.25 s without and 1.68 s with the preload (load 2.6 and 4.9). A 1,494-token piece of Python code took 3.24 s without and 2.41 s with it (load 5.9, noisy).
-- Start small and grow in the background. The interface is ready in 0.75 s at `--cache-mib 8192`. Before this change it took 1.8 s. The cache is full about 1.75 s after the start (without the preload). Load 1.8 to 2.2, 29 and 30 November 2026, commit 60081c3.
+- Start small and grow in the background. The interface is ready in 0.75 s at `--cache-mib 8192`. Before this change it took 1.8 s. The cache is full about 1.75 s after the start (without the preload). Load average 1.8 to 3.42 at the start of the runs (some runs above 2), all runs on 29 November 2026, on the tree before it became commit 60081c3.
 - Idle release. After the idle time (300 s by default), 7,127 MiB of the expert cache goes back to the system at `--cache-mib 8192`. The first key of the next message starts the regrow. The regrow of 7.1 GiB takes 1.2 to 1.3 s. It took 3 to 4 s while the pieces asked for huge pages. The idle release was measured on 29 November 2026 (the `-i` test path, load 1.7 to 3.7), the regrow time on 30 November 2026.
 - Governor against a fixed cache of the same size, warm prefill: -0.1% for the 1,314-token prompt and +5.6% (two slow fixed runs) for the 8K prompt, and generation -0.8% to +1.1%. Four alternating pairs, load 1.8 to 2.0 at the start, a governor target of 14 GiB against `--cache-mib 8704`, 30 November 2026, the tree that became commit 4120585. The generation figures were -0.8% and +1.1%.
 
@@ -79,6 +79,137 @@ The runs were made on the same laptop with the same model file and the same inpu
 | Memory held in RAM (MemAvailable drop) | 12.8 GiB | 3.1 to 16.9 GiB, depends on the backend |
 
 The memory rows do not compare like with like. sluice holds locked memory that nobody else can use. The llama.cpp CPU and SYCL builds map the model file, and the system can take that memory back. The details, the other backends, and what was not measured are in [history](history/2026-11-epic/results.md).
+
+## Qwen3.6-35B-A3B: where the time goes (E5.8)
+
+Measured on 2 December 2026, on the tree on top of commit e198487 (Ubuntu 26.04 container, oneAPI 2026.2, GPU runtime 26.40, Level Zero loader 1.34), AC power, PL1 30 to 35 W (thermald lowers it), load average below 2 at the start of every run (1.82 to 1.99; each speed run waited for that). One model run per scope, raw records in `docs/roadmap/epic-evidence/E5/8/round-1/` (`breakdown/`, `threads/`, `psi/`, `readme/`). Older numbers from the Fedora build are not comparable and are archived there in `pre-t0/`. The run used `-c 131072 -b 2048 --draft-max 0 --ignore-eos` and greedy sampling. The tools are `tools/breakdown.py`, `tools/thread_probe.py` and `tools/psi_sampler.py` ([tools](dev/tools.md)); no program code was changed for this step.
+
+### One generated token
+
+Method: a warm start (1,442 tokens decoded first), then 65 generated tokens. The context was filled with copies (`--bench-fill-context`), so the attention reads a real-size KV cache. The time per kind of step comes from `SLUICE_GPU_PROFILE=1`: a run with 65 generated tokens minus a run with one, divided by 64. The profile runs the steps one at a time, so its total (35.2 ms at 1.3K) is close to the real GPU time (36.6 ms, the `gpu` stage of the plain run). The MiB read per token come from the tensor sizes of the file (`tools/breakdown.py bytes`); the GB/s column is those bytes divided by the time. Fixed cache `--cache-mib 8192`. One run for each cell.
+
+| Part | MiB read per token | 1.3K ms (GB/s) | 8K ms (GB/s) | 32K ms (GB/s) | 131K ms (GB/s) |
+|---|---|---|---|---|---|
+| deltanet matrices | 1035 | 10.95 (99) | 12.11 (90) | 12.06 (90) | 11.67 (93) |
+| output head | 398 | 4.80 (87) | 5.06 (82) | 4.98 (84) | 4.89 (85) |
+| experts gate+up | 283.5 | 4.44 (67) | 5.09 (58) | 4.94 (60) | 4.78 (62) |
+| experts down | 181.4 | 2.97 (64) | 3.31 (57) | 3.42 (56) | 3.14 (61) |
+| attention matrices | 304 | 3.05 (105) | 3.23 (99) | 3.09 (103) | 3.12 (102) |
+| shared expert | 131 | 1.95 (70) | 2.50 (55) | 2.37 (58) | 2.34 (59) |
+| router matrices+quant | 81 | 1.73 (49) | 1.84 (46) | 1.80 (47) | 1.77 (48) |
+| attention scan |  | 1.14 | 2.72 | 7.69 | 27.64 |
+| deltanet update |  | 1.52 | 1.59 | 1.64 | 1.55 |
+| all other kinds (norms, route, combine, rope, elementwise) | | 2.64 | 2.86 | 2.84 | 2.81 |
+| profile total (steps run one at a time) | 2427 | 35.2 (72) | 40.3 (63) | 44.8 (57) | 63.7 (40) |
+| real time per token, plain run | | 41.5 | 44.8 | 50.5 | 70.7 |
+| of which waiting for the SSD (stage `io`) | | 4.6 | 6.6 | 6.9 | 7.9 |
+
+The second table is the same four contexts with an explicit `--mem-target-gib 12` (15 at 131K), run inside a 16 GiB (20 GiB at 131K) scope, next to the fixed cache. With an explicit target the governor starts at its full size, so there was no growth phase. The cache was smaller because the target counts the whole process: the peak RSS was 12.15 GiB, against 13.68 GiB with `--cache-mib 8192`, which leaves a cache of about 6.5 GiB (12.15 minus about 5.7 GiB of other memory) against 8 GiB. This is **not** the default governor of an interactive session (no target given, no scope limit); that was measured separately, see "The real default governor" below:
+
+| Context | Cache | tok/s | ms per token | hit rate | read from SSD (65 tokens) | `io` ms per token | peak RSS GiB |
+|---|---|---|---|---|---|---|---|
+| 1314 | `--cache-mib 8192` | 24.09 | 41.5 | 98.6% | 0.39 GiB in 0.3 s | 4.6 | 13.68 |
+| 1314 | `--mem-target-gib 12` | 21.03 | 47.6 | 96.1% | 1.12 GiB in 0.69 s | 10.66 | 12.15 |
+| 8192 | `--cache-mib 8192` | 22.33 | 44.8 | 98.0% | 0.58 GiB in 0.43 s | 6.62 | 13.68 |
+| 8192 | `--mem-target-gib 12` | 19.4 | 51.5 | 95.4% | 1.32 GiB in 0.83 s | 12.76 | 12.15 |
+| 32768 | `--cache-mib 8192` | 19.82 | 50.5 | 97.9% | 0.6 GiB in 0.45 s | 6.92 | 13.68 |
+| 32768 | `--mem-target-gib 12` | 17.73 | 56.4 | 95.4% | 1.33 GiB in 0.84 s | 12.93 | 12.15 |
+| 131072 | `--cache-mib 8192` | 14.14 | 70.7 | 97.7% | 0.65 GiB in 0.51 s | 7.91 | 13.69 |
+| 131072 | `--mem-target-gib 15` | 15.02 | 66.6 | 99.1% | 0.27 GiB in 0.26 s | 4.06 | 15.12 |
+
+What the numbers say:
+
+- The dense matrices run at the speed of the memory bus. The DeltaNet matrices (1,035 MiB per token, 31% of the token at 1.3K) read at 90 to 99 GB/s and the attention matrices at 99 to 105 GB/s, against a bus of about 100 GB/s. There is no room for a better dense kernel; only fewer bytes would help.
+- The routed experts read at 56 to 67 GB/s (gate+up and down, 465 MiB per token, 21% of the token). The router matrices read at 46 to 49 GB/s (81 MiB, 5%). The shared expert reads at 55 to 70 GB/s. These are the only parts clearly below the bus.
+- The attention scan is the part that grows with the context: 1.1, 2.7, 7.7 and 27.6 ms at 1.3K, 8K, 32K and 131K. At 131K it is 43% of the profile. It is bound by memory too: about 2.5 GB of KV cache is read per token at 131K, which is about 90 GB/s.
+- Waiting for the SSD (`io`) is 4.6 to 7.9 ms of the 41 to 71 ms of a real token with the fixed cache, 11% at 1.3K (0.39 GiB read for 65 tokens, a hit rate of 98.6%).
+- With an explicit target of 12 GiB (16 GiB scope; a cache of about 6.5 GiB, because the target counts the whole process), generation after a short warm-up is 13% slower at 1.3K (21.0 against 24.1 tok/s), 13% at 8K and 11% at 32K, because the cache is smaller (peak RSS 12.15 against 13.68 GiB), the hit rate falls from 98% to 95 or 96%, and `io` doubles to 10.7 to 12.9 ms per token. At 131K the target is 15 GiB and the governor is 6% faster (15.0 against 14.1 tok/s, hit rate 99.1%). The earlier finding that the governor costs nothing (see above) compared caches of the same size (14 GiB against `--cache-mib 8704`). The gap here comes from the smaller cache that the target leaves (about 6.5 GiB against 8 GiB), not from the governor as such; the measurement of the real default is below.
+- The profile total per token is 35 ms of GPU work at 1.3K. The real token is 41.5 ms: the remaining 6 ms are the waits for the SSD (4.6 ms) and the pool and handoffs.
+
+### The real default governor
+
+The default of an interactive session (`-i`, test path, `tools/sweep_mem.py` mode `gov`): no `--mem-target-gib`, no `--cache-mib`, the governor's budget starts at 8192 MiB, the size of the fixed cache (the cache itself is loaded from the idle floor up to that budget at the start), and grows while the system is calm. It ran in a 28 GiB scope, so nothing capped the target (24 GiB), with `tools/memwatch.py` stopping at 3 GiB of MemAvailable (it never fired). The first prompt was sent 90 s after the interface was ready. That wait grew nothing and shortened nothing. The governor decides only at its ticks, which run between the layers of a forward pass. The loading of the cache at the start asks the governor for its budget, which sets its last tick (`src/main.c:662`, `src/governor.c:79`). The first forward pass came more than 60 s later, so `TICK_GAP` restarted the 30 s wait without pressure (`src/governor.c:78`). Growth by 5% every 5 s therefore began about 30 s into the turns, during the forward passes of the eight turns; the cache was not the same size in every turn. Against `--cache-mib 8192` with the same 90 s, 2 alternating pairs, AC power, PL1 35 W, load 1.86 to 1.96 at the start, MemAvailable 26.7 GiB at the start, 3 December 2026, the tree on top of e198487. Eight turns, greedy, the answers have the same ids hash in all four runs (`5b389355`). Raw records in `docs/roadmap/epic-evidence/E5/8/round-2/default/`.
+
+| Mode (repetition 1 / 2) | Turn 2: prefill of a 1,441-token prompt, tok/s | Turn 2: generation at 3.1K of context, tok/s | Turn 3: prefill of a 9,532-token prompt, tok/s | Turn 3: generation at 12.8K of context, tok/s | Peak locked MiB | MemAvailable minimum GiB |
+|---|---|---|---|---|---|---|
+| default governor | 774.7 / 778.9 | 20.8 / 20.7 | 649.3 / 654.2 | 19.9 / 19.8 | 15,320 | 10.1 / 10.2 |
+| `--cache-mib 8192` | 818.8 / 818.8 | 20.5 / 20.5 | 677.5 / 677.0 | 18.7 / 18.7 | 11,470 | 14.0 / 13.7 |
+
+- The size the cache reached: not printed by the program. The peak locked memory was 15,320 MiB against 11,470 MiB with the 8192 MiB cache, so the cache was about 8192 + 3,850 = about 12.0 GiB (inferred from the difference of the two peaks, with the same other memory).
+- Generation: +1% in turn 2, at 3.1K of context (inside the noise rule), and +6% in turn 3, at 12.8K of context (19.85 against 18.7). Prefill: -5% for the 1,441-token prompt and -4% for the 9,532-token prompt (inside the 15% noise rule, but the same sign in both pairs). Turns 4 to 8 (short turns) gave 17.4 to 22.9 tok/s with the governor and 15.0 to 18.5 with the fixed cache; the reason was not investigated.
+- The cost is memory: the governor used 3.9 GiB more and the desktop kept 10 GiB free instead of 14.
+- These interactive speeds (20.8 tok/s after 1.3K) are below the 24 tok/s of the benchmark runs above; the difference was not investigated (the sessions use the chat template and the interface loop).
+
+### One prefill batch
+
+The prompt batch of a warm prompt (the cache is full before the timing, so there are no misses in the prompt). One run each; `SLUICE_GPU_TIMING=1` gives the CPU side.
+
+| Prompt | Cache | tok/s | handoffs s | wait for the GPU s | prefetch waits s (inside the handoffs) | run s | Largest kinds in the GPU profile (both batches) |
+|---|---|---|---|---|---|---|---|
+| long 1314 | fixed | 795.26 | 0.146 | 1.413 | 0.145 | 1.659 | deltanet matrices 25%, experts gate+up 17%, experts down 12%, output head 8% |
+| long 1314 | gov | 693.6 | 0.393 | 1.393 | 0.391 | 1.892 | deltanet matrices 25%, experts gate+up 18%, experts down 12%, output head 8% |
+| real8k 8192 | fixed | 784.12 | 0.027 | 2.768 | 0.025 | 2.906 | experts gate+up 19%, deltanet matrices 17%, attention scan 17%, experts down 14% |
+| real8k 8192 | gov | 788.79 | 0.04 | 2.598 | 0.038 | 2.743 | experts gate+up 19%, deltanet matrices 17%, attention scan 16%, experts down 14% |
+
+- A warm prefill is bound by the GPU: the CPU waits 1.4 s of 1.66 s (1,314 tokens) and 2.8 s of 2.9 s (8K) for it. The CPU enqueue time is 4 to 8 ms. The GPU profile shows the same kinds as in generation, with the routed experts at 29 to 33% (their reads are shared by all tokens of the batch) and the attention scan at 17% for the 8K prompt.
+- With an explicit target of 12 GiB (16 GiB scope, a cache of about 6.5 GiB), the 1,314-token prompt is 13% slower (694 against 795 tok/s): the handoffs are 0.39 s against 0.15 s, all of it waiting for the prefetch. The 8K prompt is the same (789 against 784 tok/s). The prefetch waits are the part that merged reads or a repacked file could shorten: about 0.25 s of 1.9 s.
+
+### Thread placement
+
+The same prompts, `--cache-mib 8192`, `-c 16384`, 65 tokens generated on the GPU and 17 on `--cpu`, one run each, with `taskset` on the cores shown. The pool pins worker i to cpu i, so `-t 4` alone is the same as the P-cores. The energy counter of the package (`energy_uj`) can be read by root only, so there are **no watts** in this table; `tools/thread_probe.py` recorded the limit that applied (PL1 30 W on both zones for the GPU runs, 20 to 30 W in some `--cpu` runs), the GPU clock and the package temperature instead, in `threads/*.json`.
+
+| Path | Cores, threads | Prefill 1.3K tok/s | Generation after 1.3K tok/s | Prefill 8K tok/s | Generation after 8K tok/s |
+|---|---|---|---|---|---|
+| GPU, all 8 (4 P + 4 E) | `-t 8` | 809.24 | 24.48 | 850.0 | 24.16 |
+| GPU, P-cores only (cpu0-3) | `-t 4` | 809.83 | 24.31 | 854.67 | 23.9 |
+| GPU, E-cores only (cpu4-7) | `-t 4` | 793.93 | 22.98 | 795.93 | 22.63 |
+| `--cpu`, all 8 (4 P + 4 E) | `-t 8` | 49.37 | 13.9 | 39.49 | 12.55 |
+| `--cpu`, P-cores only (cpu0-3) | `-t 4` | 39.42 | 13.85 | 36.32 | 12.62 |
+| `--cpu`, E-cores only (cpu4-7) | `-t 4` | 41.05 | 13.93 | 34.35 | 12.8 |
+
+- On the GPU path, four threads on the P-cores are as fast as eight (809.8 against 809.2 tok/s prefill at 1.3K, 24.3 against 24.5 tok/s generation, 855 against 850 at 8K, 23.9 against 24.2), all inside the noise rule. The E-cores alone are 6% slower in generation and 2 to 6% in prefill. The GPU clock was about the same (1.4 to 1.7 GHz average).
+- On the CPU path, eight threads are the fastest in prefill (49.4 tok/s at 1.3K against 39.4 on the P-cores and 41.1 on the E-cores; 39.5 against 36.3 and 34.4 at 8K). Generation is bound by memory and is the same (12.6 to 13.9 tok/s).
+- Proposal: keep `-t 8` for `--cpu`. For the GPU path, `-t 4` (P-cores) gives the same speed with half the threads; whether it saves power is **not known**, because the package power needs root. If the user wants it, run `tools/thread_probe.py` again with a root-readable `energy_uj` (or a power meter) and compare watts per token. The change would be the default thread count of the GPU path in `profiles/qwen35moe.profile` (or in the setting layers), with a test that the pool pins workers to cpu0-3.
+
+### Desktop responsiveness (PSI)
+
+`/proc/pressure` of memory, cpu and io was sampled during a scripted `-i` session (the test path): load, a first prompt of 1.5K tokens, three more turns, the idle release (`--idle-release 4`), and a regrow with a last turn. Same prompts, `--cache-mib 8192`, the current tree against the build before E5.5 (60081c3) and the build before E5.4 (21158e0), alternating, 2 repetitions (the numbers are the mean, the two runs in brackets). The loads at the start were 1.82 to 1.98. The total stall time of "some" (and "full" for io) in each phase, in milliseconds:
+
+| Build | Phase | Seconds | memory some ms | cpu some ms | io some ms | io full ms |
+|---|---|---|---|---|---|---|
+| current (e198487 tree) | load | 0.8 | 0 (0-0) | 6 (7-4) | 0 (1-0) | 0 (1-0) |
+| current (e198487 tree) | first prompt | 8.8 | 0 (0-0) | 106 (116-95) | 3842 (3853-3831) | 3071 (3053-3090) |
+| current (e198487 tree) | turns 2-4 | 28.4 | 0 (0-0) | 309 (323-294) | 8941 (9000-8883) | 6660 (6626-6693) |
+| current (e198487 tree) | idle | 8.6 | 0 (0-0) | 58 (60-57) | 15 (10-20) | 14 (10-18) |
+| current (e198487 tree) | regrow and last turn | 7.1 | 0 (0-0) | 130 (144-117) | 1747 (1732-1762) | 1485 (1460-1510) |
+| before E5.5 (60081c3) | load | 0.8 | 0 (0-0) | 4 (5-3) | 1 (3-0) | 1 (3-0) |
+| before E5.5 (60081c3) | first prompt | 8.8 | 0 (0-0) | 93 (89-97) | 3828 (3842-3814) | 3063 (3059-3066) |
+| before E5.5 (60081c3) | turns 2-4 | 28.3 | 0 (0-0) | 311 (324-298) | 9026 (9222-8830) | 6708 (6798-6618) |
+| before E5.5 (60081c3) | idle | 8.6 | 0 (0-0) | 63 (63-63) | 6 (5-6) | 6 (5-6) |
+| before E5.5 (60081c3) | regrow and last turn | 7.0 | 0 (0-0) | 105 (108-103) | 1759 (1737-1782) | 1506 (1485-1527) |
+| before E5.4 (21158e0) | load | 2.3 | 151 (301-0) | 19 (25-12) | 2 (3-0) | 1 (3-0) |
+| before E5.4 (21158e0) | first prompt | 7.7 | 0 (0-0) | 74 (75-73) | 3837 (3819-3854) | 3129 (3119-3138) |
+| before E5.4 (21158e0) | turns 2-4 | 28.1 | 3 (6-0) | 285 (288-282) | 8832 (8800-8865) | 6799 (6775-6822) |
+| before E5.4 (21158e0) | idle | 8.2 | 0 (0-0) | 25 (26-24) | 2 (4-1) | 2 (4-1) |
+| before E5.4 (21158e0) | regrow and last turn | 6.4 | 0 (0-0) | 104 (104-105) | 1769 (1764-1773) | 1527 (1521-1533) |
+
+- No build causes memory pressure: the stall is 0 ms in every phase (one run of 21158e0 had 301 ms during the load, once). CPU pressure is small (below 0.4 s in a 28 s phase of 3 turns). The I/O pressure is the same in all three builds: about 3.8 s in the 8.8 s of the first prompt and 8.9 s in the 28 s of turns 2 to 4, the expert reads from the SSD. After the idle release there is none.
+- MemAvailable was 22.8 to 23.2 GiB at the start of each session and fell to 11.2 to 11.7 GiB at the lowest (`psi/*.memwatch`), in all three builds. With that much free memory, the costs of memory compaction and of huge pages (they appear when free memory is low or fragmented) cannot show in these runs. They say nothing about the observations of the user at low free memory.
+- This test uses a fixed cache for all builds, so it does not show what the governor of E5.5 changes with a desktop that needs memory. It shows that the new work did not add pressure of its own. The memory pressure of a desktop that competes for memory was not measured.
+
+### Ranked candidates
+
+None of these is implemented. Gains are for the generation at 1.3K unless said, from the tables above.
+
+1. **Attention scan at long context (8-bit KV cache, E6).** At 131K the scan is 27.6 ms of 63.7 ms (profile), reading about 2.5 GB at about 90 GB/s. Halving the bytes saves about 13.8 ms (22% of the profile, 14.14 to about 17.6 tok/s if the scan stays bound by memory). At 32K: 3.8 ms (8%). At 1.3K: 0.6 ms (1.6%). The limit is the bus, and the accuracy of an 8-bit cache.
+2. **Cache size under the governor** (dropped). The slower generation of the explicit 12 GiB target (21.0 against 24.1 tok/s at 1.3K) came from its smaller cache (about 6.5 GiB against 8 GiB), not from a growth phase: the default governor starts at 8192 MiB, the same as the fixed cache, so a first prompt that comes at once pays no early-growth cost. The real default is not slower than `--cache-mib 8192` (see "The real default governor"). No gain remains here.
+3. **Routed-expert kernels up to the bus rate.** Gate+up and down read 465 MiB per token in 7.4 ms (64 GB/s). At 95 GB/s that would be 5.1 ms, a saving of 2.3 ms (5.5% of 41.5 ms; 24.1 to about 25.5 tok/s). The limit: the expert reads are 8 per layer with different addresses (gather), so the 95 GB/s of the dense matrices may not be reachable.
+4. **Merged prefill reads or expert repacking on disk (one read per expert).** The governed prompt of 1,314 tokens waits 0.39 s for the prefetch of a 1.89 s run (21%). The part that is above the fixed cache is 0.25 s (13% of the prefill). Repacking helps the same waits in generation (`io` 4.6 to 10.7 ms per token) only if the cost of a miss falls; the NVMe delivered 0.39 GiB in 0.3 s (1.3 GB/s) for 65 tokens, so the time per miss is mostly latency, not bandwidth. The gain is uncertain; measure the read count and size per miss first.
+5. **Router matrices.** 81 MiB per token in 1.73 ms (49 GB/s). At 95 GB/s: 0.9 ms, a saving of 0.8 ms (2%). A small gain and a small change (these are small matrices with few rows, so the launch may dominate).
+6. **Output head** (4.8 ms, 87 GB/s) and **dense matrices** (90 to 105 GB/s) are at the bus rate: no kernel gain. A smaller head (a cut of the vocabulary to the tokens that can occur) would save bytes, but it changes the output: not proposed.
+7. **A drafting policy by content type** was not measured in this step (all runs used `--draft-max 0`). Every accepted draft token saves one read of the 2,427 MiB per token, but the saving depends on the acceptance of code against prose, which E5.8 did not test.
+8. **Thread count on the GPU path:** no speed gain (see the thread table); a possible power saving is not known without root.
+
 
 ## Speed-regression check
 

@@ -19,5 +19,8 @@ rc1=${PIPESTATUS[0]}
 # E5.7 round 2: an explicit --mem-target-gib as large as the cgroup (16 GiB in a 16 GiB scope): capped to 75% with a warning, not OOM-killed
 systemd-run --user --scope -q --unit="$unit-t" -p MemoryMax=16G -p MemorySwapMax=0 timeout 1500 python3 -I "$here/pty_drive.py" cgroup_target "$build/sluice" "$model" "$out" | tee "$out/cgroup_target.log"
 rc2=${PIPESTATUS[0]}
-[ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ]
-exit $?
+# 77 = a scenario could not find the cgroup directory and said SKIPPED: ctest shows the test as skipped (SKIP_RETURN_CODE), not as passed
+[ "$rc1" -eq 0 ] || [ "$rc1" -eq 77 ] || exit 1
+[ "$rc2" -eq 0 ] || [ "$rc2" -eq 77 ] || exit 1
+[ "$rc1" -eq 77 ] || [ "$rc2" -eq 77 ] && exit 77
+exit 0

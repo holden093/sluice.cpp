@@ -266,7 +266,8 @@ def exp_batch(reps):
 
 def exp_context(reps):
     settings = []
-    for ctx in (1024, 8192, 32768, 65536, 131072):
+    only = [int(x) for x in sys.argv[3:]]  # optional: only these context sizes (E5.8)
+    for ctx in [c for c in (1024, 8192, 32768, 65536, 131072) if not only or c in only]:
         settings.append((f"ctx {ctx}", engine_cmd("code", 60, 8192, ctx + 512, 512,
                          ["--warm-tokens", 200, "--bench-fill-context", ctx], True), None))
     run_matrix("context", settings, reps, ["gen_tps", "gen_hit", "gms:attention", "gms:(attn scan)", "gms:experts", "gms:deltanet", "gms:lm_head", "gms:sampling", "gms:io", "gms:(pool wait)", "rss"])
