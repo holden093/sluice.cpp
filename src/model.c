@@ -2012,6 +2012,52 @@ static void ffn(model *m, layer *l, int il, int si, const float *x, int n, float
 // Decode
 //
 
+// Test hook SLUICE_TEST_ROUTE_PRED=FILE (read once, E5.9; CPU path only, one-token decodes): for every decode and every schedule position si >= 1, the 16 experts that
+// the router of layer si ranks highest when it is applied to the hidden state at the ENTRY of layer si (the output of layer si - 1, before its attention or DeltaNet; the post
+// norm of layer si is applied first). Records: the marker -1 at the start of a decode, then (n_sched - 1) x 16 ids, best first. tools/spec_pred.py compares them with the
+// real picks (SLUICE_TEST_TRACE_EXPERTS) offline. Without the variable the cost is one branch per layer visit.
+static FILE *route_pred_file(void) {
+    static int init;
+    static FILE *f;
+    if (!init) {
+        init = 1;
+        const char *p = getenv("SLUICE_TEST_ROUTE_PRED");
+        if (p && !(f = fopen(p, "wb"))) die_errno("open %s", p);
+    }
+    return f;
+}
+
+// SLUICE_TEST_ROUTE_PRED_POST=FILE (E5.9, same format): the guess for layer si + 1 made inside layer si, from the hidden state at the input of its router (the layer's attention or DeltaNet
+// output plus the residual) with the post norm and router of layer si + 1: the guess is ready at the routing handoff of layer si, before its experts run.
+static FILE *route_pred_post_file(void) {
+    static int init;
+    static FILE *f;
+    if (!init) {
+        init = 1;
+        const char *p = getenv("SLUICE_TEST_ROUTE_PRED_POST");
+        if (p && !(f = fopen(p, "wb"))) die_errno("open %s", p);
+    }
+    return f;
+}
+
+#define ROUTE_PRED_K 16
+static void route_pred_write(model *m, const layer *l, const float *cur, FILE *f) {
+    const int D = m->n_embd, E = m->n_expert;
+    float *x = arena_alloc(m, (size_t)D * 4);
+    float *logits = arena_alloc(m, (size_t)E * 4);
+    rms_norm_mul(D, x, cur, l->post_norm, m->rms_eps);
+    mat_mul(m, &l->gate_inp, x, 1, logits);
+    int top[ROUTE_PRED_K];
+    int found = 0;
+    for (int e = 0; e < E; e++) {
+        if (found == ROUTE_PRED_K && !(logits[e] > logits[top[ROUTE_PRED_K - 1]])) continue;
+        int j = found < ROUTE_PRED_K ? found++ : ROUTE_PRED_K - 1;
+        for (; j > 0 && logits[e] > logits[top[j - 1]]; j--) top[j] = top[j - 1];
+        top[j] = e;
+    }
+    fwrite(top, sizeof(int), ROUTE_PRED_K, f);
+}
+
 static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep);
 
 // A visit of the schedule: one layer of one kind on one batch.
@@ -2043,6 +2089,11 @@ static void layer_tail(const visit *v, const float *attn) {
         rms_norm_mul(D, post + (size_t)t * (size_t)D, s, l->post_norm, m->rms_eps);
     }
 
+    if (n == 1 && v->si >= 0 && v->si + 1 < m->n_sched && route_pred_post_file()) {
+        FILE *rp = route_pred_post_file();
+        if (v->si == 0) { const int mark = -1; fwrite(&mark, sizeof mark, 1, rp); }
+        route_pred_write(m, &m->layers[m->sched[v->si + 1].physical], sa, rp);
+    }
     float *ff = arena_alloc(m, (size_t)nf * (size_t)D * 4);
     ffn(m, v->l, v->il, v->si, post, nf, ff);
 
@@ -2174,6 +2225,11 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
         const arch_step *step = &m->sched[si];
         m->arena_used = mark_base;
         if (m->tick) m->tick(m->tick_ctx);
+        if (n == 1 && si > 0 && route_pred_file()) {
+            FILE *rp = route_pred_file();
+            if (si == 1) { const int mark = -1; fwrite(&mark, sizeof mark, 1, rp); }
+            route_pred_write(m, &m->layers[step->physical], cur, rp);
+        }
         visit v = {.m = m, .l = &m->layers[step->physical], .st = &m->slots[step->slot], .il = step->physical, .si = si, .cur = cur, .next = next, .n = n, .n_keep = n_keep, .pos0 = pos0,
                    .crop = si == m->n_sched - 1 ? n - n_output : 0};
         kind_forward[step->kind](&v);

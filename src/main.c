@@ -809,6 +809,11 @@ int main(int argc, char **argv) {
     sampler_set_min_p(&smp, a.min_p);
     sampler_set_presence(&smp, a.presence);
 
+    FILE *f_experts_warm = NULL; // test hook SLUICE_TEST_TRACE_WARM (E5.9): with --dump-experts, the warm-up decodes are in the dump too (tools/spec_pred.py replays the warm cache)
+    if (a.warm_tokens > 0 && a.dump_experts && getenv("SLUICE_TEST_TRACE_WARM")) {
+        if (!(f_experts_warm = fopen(a.dump_experts, "wb"))) die_errno("open %s", a.dump_experts);
+        model_set_debug(m, NULL, f_experts_warm);
+    }
     if (a.warm_tokens > 0) {
         const int n_warm_prompt = a.warm_tokens < n_ids ? a.warm_tokens : n_ids;
         for (int i = 0; i < n_warm_prompt; i += a.n_ubatch) {
@@ -824,10 +829,10 @@ int main(int argc, char **argv) {
         model_reset(m);
     }
 
-    FILE *f_logits = NULL, *f_layers = NULL, *f_experts = NULL;
+    FILE *f_logits = NULL, *f_layers = NULL, *f_experts = f_experts_warm;
     if (a.dump_logits && !(f_logits = fopen(a.dump_logits, "wb"))) die_errno("open %s", a.dump_logits);
     if (a.dump_layers && !(f_layers = fopen(a.dump_layers, "wb"))) die_errno("open %s", a.dump_layers);
-    if (a.dump_experts && !(f_experts = fopen(a.dump_experts, "wb"))) die_errno("open %s", a.dump_experts);
+    if (a.dump_experts && !f_experts && !(f_experts = fopen(a.dump_experts, "wb"))) die_errno("open %s", a.dump_experts);
     model_set_debug(m, f_layers, f_experts);
     FILE *f_attn = NULL;
     if (a.dump_attn && !(f_attn = fopen(a.dump_attn, "wb"))) die_errno("open %s", a.dump_attn);
