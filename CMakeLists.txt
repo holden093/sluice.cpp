@@ -313,6 +313,22 @@ add_test(NAME kernels COMMAND test_kernels)
 add_executable(io_probe tools/io_probe.c)
 target_link_libraries(io_probe PRIVATE sluicecore)
 
+# Q4.1 round 2: unit test of tools/ref_compare.cpp (the Qwen4 noise gauge and verdict tool) on synthetic dumps; no model.
+add_test(NAME ref_compare COMMAND ${CMAKE_SOURCE_DIR}/tests/test_ref_compare.sh ${CMAKE_BINARY_DIR})
+
+# Q4.1: the Qwen4 reference oracle. Pass -DSLUICE_TEST_MODEL_QWEN4=<Qwen4-35B-A3B-...-00001-of-00002.gguf> (the second part is found beside it) and, when the
+# recorded dumps are not in docs/roadmap/epic-evidence/Q4/oracle, -DSLUICE_TEST_QWEN4_ORACLE=<dir>. The tests build ref_dump_q4/ref_mtp_q4 on demand
+# (tests/verify_reference_qwen4.sh, tools/build_reference.sh with REF_FLAVOR=qwen4) and skip (77) when reference/llama.cpp-qwen4 or the oracle is missing.
+set(SLUICE_TEST_QWEN4_ORACLE "${CMAKE_SOURCE_DIR}/docs/roadmap/epic-evidence/Q4/oracle" CACHE PATH "directory with the recorded Qwen4 reference dumps")
+if(SLUICE_TEST_MODEL_QWEN4)
+    add_test(NAME reference_qwen4
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference_qwen4.sh ${SLUICE_TEST_MODEL_QWEN4} ${CMAKE_BINARY_DIR} ${SLUICE_TEST_QWEN4_ORACLE} short)
+    set_tests_properties(reference_qwen4 PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model)
+    add_test(NAME reference_qwen4_long
+             COMMAND ${CMAKE_SOURCE_DIR}/tests/verify_reference_qwen4.sh ${SLUICE_TEST_MODEL_QWEN4} ${CMAKE_BINARY_DIR} ${SLUICE_TEST_QWEN4_ORACLE} long)
+    set_tests_properties(reference_qwen4_long PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model)
+endif()
+
 # Pass -DSLUICE_TEST_MODEL=path.gguf. The reference and reference_gpu tests build ref_dump/ref_mtp into the build directory on demand
 # (tests/verify_reference.sh runs tools/build_reference.sh); they fail, not skip, with the command to run if reference/llama.cpp is missing.
 if(SLUICE_TEST_MODEL)

@@ -23,6 +23,23 @@
 
    `reference` and `reference_gpu` write to `<build>/verify-cpu` and `<build>/verify-gpu`, so `ctest -j` is safe for them. If `reference/llama.cpp` does not exist, the tests FAIL (they do not skip) and print the command to get it: `cd <repo> && tools/build_reference.sh build`. The command needs `git`, network access to github.com, a C++ compiler and Ninja. With the checkout present, this works in a fresh build directory: `cmake -S . -B x -DSLUICE_TEST_MODEL=<gguf> && cmake --build x && ctest --test-dir x`.
 
+   **The Qwen4 reference (Q4.1).** Qwen4-35B-A3B needs a newer llama.cpp than the pinned one, so it has its own checkout, `reference/llama.cpp-qwen4`, at commit `74e7f44650e264c311e777cd894e24f9847dc050` (the pull request that merged `qwen4exp`). The Qwen3.6 checkout and its tools are not touched. Build it with `REF_FLAVOR=qwen4 tools/build_reference.sh build` (about 2 minutes on 8 cores; no new package; `REF_TOKENIZE=1` also builds `llama-tokenize` in `reference/llama.cpp-qwen4/build/bin`). It writes `build/ref_dump_q4`, `build/ref_mtp_q4` and `build/ref_compare`. The model is `models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`; the second file (the n-gram table) must be beside it.
+
+   The tests `reference_qwen4` (a prompt of 37 tokens: logits, the output of every layer, the routed experts, the hyper-connection and n-gram tensors, the MTP draft logits) and `reference_qwen4_long` (1,314 tokens, about 35 seconds warm, writes 1.8 GB to `<build>/verify-qwen4-long`, removed afterwards) are added when you pass `-DSLUICE_TEST_MODEL_QWEN4=<the first file>`. They run the reference again and compare every dump byte for byte with the recorded oracle in `docs/roadmap/epic-evidence/Q4/oracle` (or `-DSLUICE_TEST_QWEN4_ORACLE=<dir>`). Both hold the model lock (`RESOURCE_LOCK model`, so `ctest -j` runs them one at a time with the other model tests). The oracle is not in git: the two prompts' dumps are 2.24 GB (2.08 GiB), and the noise dumps beside them (`p37u`, `p37t8`, `p1314u`) are 1.9 GB more. A missing oracle or a missing `reference/llama.cpp-qwen4` makes the tests skip (ctest shows "Skipped", exit status 77), not fail. Run each in a capped scope with the model lock like every model test (`systemd-run --user --scope -p MemoryMax=20G ...`), one at a time. A separate test, `ref_compare` (no model), checks the comparison tool on synthetic dumps.
+
+   **Recording the oracle again** (after a change of the pinned llama.cpp or of the dump format; run from the repository root with the model next to its second file, each command in a scope as above; `build/ref_dump_q4` and `build/ref_mtp_q4` come from `REF_FLAVOR=qwen4 tools/build_reference.sh build`). `O` is the oracle directory, `M` the first model file; the prompts are `p37.ids` = `tests/data/tok/verify_prompt.ids` and `p1314.ids` = `build/bench/long.ids` (the same ids are valid for Qwen4: the vocabulary is the same):
+
+   ```
+   REF_DUMP_NAMES=hc_norm,hc_inject,hc_gate,hc_mixed,hc_combine,ple_embd,ple_gate,ple_gated_value,ple_conv_out,result_norm,h_nextn build/ref_dump_q4 $M $O/p37.ids 16 512 $O/p37
+   REF_DUMP_NAMES=ple_embd,ple_gate,ple_conv_out,result_norm,h_nextn build/ref_dump_q4 $M $O/p1314.ids 8 512 $O/p1314
+   build/ref_mtp_q4 $M $O/p37.ids 4 $O/p37.mtp
+   GGML_CPU_TILED_MM=0 build/ref_dump_q4 $M $O/p37.ids 16 512 $O/p37u      # noise: the untiled kernels (also p1314u with 8 and p1314.ids)
+   build/ref_dump_q4 $M $O/p37.ids 16 8 $O/p37t8                           # noise: ubatch 8
+   (cd $O && sha256sum p37.* p37u.* p37t8.* p1314.* p1314u.* > SHA256SUMS)
+   ```
+
+   The layout of the files is in `$O/README.md` and in [testing.md](../dev/testing.md) (Reference tools, and the section on the noise floor and thresholds). Delete the empty `.tensors` files of the noise dumps before the checksums.
+
 5. Build sluice and the tests again.
 
    ```sh
