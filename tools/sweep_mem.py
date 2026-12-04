@@ -5,7 +5,7 @@ mode meets the same text.
 Usage:
   sweep_mem.py run SLUICE MODEL OUTDIR MODE DELAY     one session -> OUTDIR/result.json (run it inside the model lock, a capped scope and memwatch: docs/runbook/tests.md)
   sweep_mem.py table RESULT.json...                   the markdown table of finished runs
-MODE: fixed4096 | fixed8192 | fixed12288 (--cache-mib N, no governor) | gov (the interactive default: governor, start small, preload) | gov16 (--mem-target-gib 16) | gov_t8 (the governor default with -t 8: the thread default of the GPU path is 4, E5.10) | cpu (--cpu).
+MODE: c4096 | c4096_np | c8192 | c8192_np | gov_np (E5.12: a fixed cache, or the governor, with the hot-list preload on or off, _np; SWEEP_ONLY=0 or 2 sends only that message) | fixed4096 | fixed8192 | fixed12288 (--cache-mib N, no governor) | gov (the interactive default: governor, start small, preload) | gov16 (--mem-target-gib 16) | gov_t8 (the governor default with -t 8: the thread default of the GPU path is 4, E5.10) | cpu (--cpu).
 DELAY: seconds between the ready line and the first prompt (typing time; 0 = at once).
 
 Turns (the text is docs/history/2026-11-epic/sweep-text.txt, the old single-file runbook, one line per message; -c 16384, -n 128, greedy, --think off, --tools off):
@@ -28,6 +28,11 @@ MODES = {
     "fixed12288": ["--cache-mib", "12288"],
     "gov": [],
     "gov_t8": ["-t", "8"],
+    "c4096": ["--cache-mib", "4096"],
+    "c4096_np": ["--cache-mib", "4096", "--preload-hot", "off"],
+    "c8192": ["--cache-mib", "8192"],
+    "c8192_np": ["--cache-mib", "8192", "--preload-hot", "off"],
+    "gov_np": ["--preload-hot", "off"],
     "gov16": ["--mem-target-gib", "16"],
     "cpu": ["--cpu"],
 }
@@ -60,7 +65,8 @@ def run(sluice, model, out, mode, delay):
     if os.path.exists(ids):
         os.unlink(ids)
     env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_TEST_IDLE_LOG="1", SLUICE_TEST_DUMP_HISTORY=ids)
-    argv = [sluice, "-m", model, "-i", "-P", "chat", "--temp", "0", "-c", "16384", "-n", "128", "--think", "off", "--tools", "off", "--stats"] + MODES[mode]
+    only = os.environ.get("SWEEP_ONLY")  # E5.12: "0" or "2": only that message (0: about 1,500 tokens, 2: about 9,500 tokens), -n 1: the first prompt after launch
+    argv = [sluice, "-m", model, "-i", "-P", "chat", "--temp", "0", "-c", "16384", "-n", "1" if only else "128", "--think", "off", "--tools", "off", "--stats"] + MODES[mode]
     load0 = float(open("/proc/loadavg").read().split()[0])
     t0 = time.time()
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
@@ -106,7 +112,10 @@ def run(sluice, model, out, mode, delay):
     end = time.time() + delay
     while time.time() < end:
         pump()
-    for i, m in enumerate(messages()):
+    msgs = messages()
+    if only:
+        msgs = [msgs[int(x)] for x in only.split(",")]
+    for i, m in enumerate(msgs):
         mark = len(err)
         p.stdin.write(m.encode() + b"\n")
         p.stdin.flush()
@@ -132,7 +141,7 @@ def run(sluice, model, out, mode, delay):
     open(os.path.join(out, "stderr.txt"), "wb").write(err)
     json.dump(res, open(os.path.join(out, "result.json"), "w"), indent=1)
     print(json.dumps(res))
-    return 0 if p.returncode == 0 and len(turns) == 8 else 1
+    return 0 if p.returncode == 0 and len(turns) == len(msgs) else 1
 
 
 def table(paths):

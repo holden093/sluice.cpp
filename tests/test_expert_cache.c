@@ -104,6 +104,12 @@ static int stable_threads(void) {
 }
 
 
+// E5.12 T35: counts the calls of a part and leaves the bytes alone.
+static void t35_hook(void *ctx, int layer, int part, uint8_t *data, size_t bytes) {
+    (void)layer; (void)data; (void)bytes;
+    atomic_fetch_add(&((_Atomic int *)ctx)[part], 1);
+}
+
 // Y5f T33: the repack hook adds 1 to every byte of the gate and up parts after the sleep, counts its calls a part, leaves the down part alone.
 static void t33_hook(void *ctx, int layer, int part, uint8_t *data, size_t bytes) {
     (void)layer;
@@ -596,6 +602,32 @@ int main(int argc, char **argv) {
     // The kernel drops a joined thread from the count just after the join returns: allow it a moment.
     for (int i = 0; i < 200 && proc_threads() != threads_before; i++) usleep(5000);
     assert(proc_threads() == threads_before && "ec_destroy must stop its reader threads");
+
+    {   // T35 (E5.12): a batch's reads merge the experts with consecutive ids into one read for each part (runs of at most 8, in id order, a gap ends a run); a single token's do not.
+        // These experts are smaller than a page, so neighbours share pages (the copy between slots) and some share all of theirs.
+        _Atomic int hooks[3] = {0, 0, 0};
+        expert_cache *mc = ec_create(p, path2, slot2 * 192 + slot2 / 2, L2, E2, sp2);
+        ec_set_repack(mc, t35_hook, hooks);
+        const int ids[] = {32, 1, 0, 2, 31, 3, 11, 10, 20, 30, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49};
+        expert_ptrs om[20];
+        ec_acquire(mc, 2, ids, 20, 1, om);
+        for (int i = 0; i < 20; i++) check_expert2(&om[i], sp2, 2, ids[i], G2, U2, D2);
+        ec_release(mc);
+        expert_stats ms = ec_stats(mc);
+        // runs: {0..3}, {10,11}, {20}, {30,31,32}, {40..47}, {48,49}: 6 runs, 5 of them with more than one expert, 3 parts each
+        assert(ms.reads == 18 && ms.merged_reads == 15 && "T35: the batch's reads merge by consecutive id");
+        assert(hooks[0] == 20 && hooks[1] == 20 && hooks[2] == 20 && "T35: the hook runs once for each expert and part");
+        const int one[3] = {5, 6, 7};
+        expert_ptrs o1[3];
+        ec_acquire(mc, 3, one, 3, 0, o1);
+        for (int i = 0; i < 3; i++) check_expert2(&o1[i], sp2, 3, one[i], G2, U2, D2);
+        ec_release(mc);
+        ms = ec_stats(mc);
+        assert(ms.reads == 18 + 9 && ms.merged_reads == 15 && "T35: a single token's reads stay one for each part of each expert");
+        assert(ec_check(mc) == 0);
+        ec_destroy(mc);
+        puts("T35 merged reads ok");
+    }
 
     // T17 (the phase-10 plan's S4b T16 a-e): the prefetch does not block. Every consumer of the cache waits for the run it started: acquire (batch and single token),
     // prefetch, set_slots and destroy. Checked on T15's 64-expert file; prefetch_seconds is added only at the wait, so it is 0 right

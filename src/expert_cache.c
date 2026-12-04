@@ -10,6 +10,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #ifdef SLUICE_SYCL
@@ -30,6 +31,7 @@
 
 typedef struct {
     int visit, layer, slot, expert; // visit: the schedule position the read is for (its pending count); layer: whose weights
+    int run; // E5.12: the number of experts, this one and the following entries, that one read for each part covers (they are consecutive ids of this layer); 0: this entry is read by the run before it
 } ec_ent;
 
 typedef struct {
@@ -51,6 +53,8 @@ struct expert_cache {
     ec_repack_fn repack;     // ec_set_repack: run on each part right after its read
     void *repack_ctx;
     atomic_ullong repacks;   // hook calls
+    atomic_ullong reads, merged_reads; // E5.12: file reads issued for expert parts, and the ones of them that cover more than one expert
+    int log_id, log_batch; // SLUICE_TEST_READ_LOG: the number of this cache, and whether the acquire that queued the reads in flight is in a batch
     atomic_ullong parts_readers, parts_other; // parts read on a reader thread / on any other thread (the caller, the pool): test hooks of E5.10 round 3
     // Reader threads for batch reads and prefetches: plain threads on every CPU, asleep between runs.
     pthread_t readers[EC_READERS];
@@ -330,6 +334,7 @@ expert_cache *ec_create_visits(pool *p, const char *path, size_t bytes, int n_la
     c->pr_slot = xmalloc((size_t)max_slots * sizeof(int));
     c->pf_blocking = getenv("SLUICE_PREFETCH_BLOCKING") != NULL; // test/diagnostic switch: ec_prefetch waits for its own reads (the old behaviour)
     c->stats.slots = c->n_slots;
+    { static atomic_int next_log_id; c->log_id = atomic_fetch_add(&next_log_id, 1); }
     c->stats.slot_bytes = slot_bytes;
 
     pthread_mutex_init(&c->rmu, NULL);
@@ -664,6 +669,31 @@ static int read_delay_ms(void) {
 
 static __thread int t_is_reader; // set on the reader threads
 
+// Test switch SLUICE_TEST_READ_LOG=FILE (read once, E5.12): one binary record for every expert part read by a reader thread: cache id, visit, layer, expert, part, the aligned file
+// range (base, span), the start and end time, the number of reads in flight when it started, whether the read was an acquire's own (demand), and whether that acquire was in a batch (batch: 1) or a single token (0: the decode, the preload). tools/read_log.py reads it.
+typedef struct { int32_t cache, visit, layer, expert, part, demand, inflight, batch; uint64_t base, span; double t0, t1; } read_rec;
+static FILE *read_log_file;
+static pthread_mutex_t read_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int read_log_inflight;
+static int read_log_on(void) {
+    static int init;
+    if (!init) {
+        init = 1;
+        const char *p = getenv("SLUICE_TEST_READ_LOG");
+        if (p && !(read_log_file = fopen(p, "wb"))) die_errno("open %s", p);
+    }
+    return read_log_file != NULL;
+}
+
+static void part_range(const expert_cache *c, int layer, int expert, int part, uint64_t *base, uint64_t *span) {
+    const expert_layer_spec *sp = &c->specs[layer];
+    uint64_t off = part == 0 ? sp->gate_off : part == 1 ? sp->up_off : sp->down_off;
+    const uint32_t bytes = part == 0 ? sp->gate_bytes : part == 1 ? sp->up_bytes : sp->down_bytes;
+    off += (uint64_t)expert * bytes;
+    *base = align_down(off);
+    *span = aligned_span(off, bytes);
+}
+
 static void load_part(expert_cache *c, int layer, int slot_idx, int expert, int part) {
     atomic_fetch_add(t_is_reader ? &c->parts_readers : &c->parts_other, 1);
     if (read_delay_ms() > 0) usleep((useconds_t)read_delay_ms() * 1000);
@@ -687,35 +717,164 @@ static void load_part(expert_cache *c, int layer, int slot_idx, int expert, int 
     }
 }
 
+// E5.12: reads part of k experts of one layer, with consecutive ids, in one preadv: the experts' ranges follow each other in the file (their weights are one tensor), so one read
+// from the first start to the last end fills every slot. A 4 KiB page that two neighbours share (the weights of an expert do not start on a page) is read once, into the
+// first slot, and copied to the start of the next. The sizes and alignment are those of the single reads: a slot's bytes are the same either way.
+static void readv_full(int fd, struct iovec *iov, int n, uint64_t off) {
+    while (n) {
+        ssize_t r = preadv(fd, iov, n, (off_t)off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            die_errno("preadv at offset %llu", (unsigned long long)off);
+        }
+        if (r == 0) die("unexpected end of file at offset %llu", (unsigned long long)off);
+        off += (uint64_t)r;
+        size_t left = (size_t)r;
+        while (n && left >= iov->iov_len) {
+            left -= iov->iov_len;
+            iov++;
+            n--;
+        }
+        if (n && left) {
+            iov->iov_base = (char *)iov->iov_base + left;
+            iov->iov_len -= left;
+        }
+    }
+}
+
+#define EC_RUN_MAX_CAP 64 // below IOV_MAX
+static int merge_max(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("SLUICE_TEST_NO_MERGE");
+        const char *x = getenv("SLUICE_TEST_MERGE_MAX");
+        m = e && *e && *e != '0' ? 1 : x ? atoi(x) : 8;
+        if (m < 1) m = 1;
+        if (m > EC_RUN_MAX_CAP) m = EC_RUN_MAX_CAP;
+    }
+    return m;
+}
+
+static void load_run(expert_cache *c, long i0, int k, int part, uint64_t *log_base, uint64_t *log_span) {
+    const ec_ent e0 = c->ent[i0 % c->ent_cap];
+    if (k == 1) {
+        if (log_base) part_range(c, e0.layer, e0.expert, part, log_base, log_span);
+        load_part(c, e0.layer, e0.slot, e0.expert, part);
+        atomic_fetch_add(&c->reads, 1);
+        return;
+    }
+    atomic_fetch_add(t_is_reader ? &c->parts_readers : &c->parts_other, (unsigned long long)k);
+    if (read_delay_ms() > 0) usleep((useconds_t)read_delay_ms() * 1000);
+    const expert_layer_spec *sp = &c->specs[e0.layer];
+    uint32_t bytes;
+    uint64_t part_off;
+    size_t start = 0;
+    switch (part) {
+        case 0: part_off = sp->gate_off; bytes = sp->gate_bytes; break;
+        case 1: part_off = sp->up_off; bytes = sp->up_bytes; start = align_up(sp->gate_bytes) + SECTOR; break;
+        default: part_off = sp->down_off; bytes = sp->down_bytes; start = align_up(sp->gate_bytes) + SECTOR + align_up(sp->up_bytes) + SECTOR; break;
+    }
+    struct iovec iov[EC_RUN_MAX_CAP];
+    uint8_t *dst[EC_RUN_MAX_CAP];
+    uint64_t base[EC_RUN_MAX_CAP], off[EC_RUN_MAX_CAP], span[EC_RUN_MAX_CAP], ov[EC_RUN_MAX_CAP];
+    for (int j = 0; j < k; j++) {
+        const ec_ent e = c->ent[(i0 + j) % c->ent_cap];
+        if (e.expert != e0.expert + j || e.layer != e0.layer) die("expert cache: a merged read of experts that are not consecutive");
+        off[j] = part_off + (uint64_t)e.expert * bytes;
+        base[j] = align_down(off[j]);
+        span[j] = aligned_span(off[j], bytes);
+        dst[j] = slot_ptr(c, e.slot) + start;
+        ov[j] = j ? base[j - 1] + span[j - 1] - base[j] : 0; // the page shared with the expert before (0 or one sector)
+        if (ov[j] > SECTOR || (j && base[j - 1] + span[j - 1] < base[j])) die("expert cache: a merged read of experts that do not touch");
+        iov[j] = (struct iovec){dst[j] + ov[j], (size_t)(span[j] - ov[j])};
+    }
+    if (log_base) {
+        *log_base = base[0];
+        *log_span = base[k - 1] + span[k - 1] - base[0];
+    }
+    readv_full(c->fd, iov, k, base[0]);
+    for (int j = 1; j < k; j++)
+        if (ov[j]) memcpy(dst[j], dst[j - 1] + span[j - 1] - ov[j], (size_t)ov[j]);
+    if (c->repack)
+        for (int j = 0; j < k; j++) {
+            c->repack(c->repack_ctx, e0.layer, part, dst[j] + (off[j] - base[j]), bytes);
+            atomic_fetch_add(&c->repacks, 1);
+        }
+    atomic_fetch_add(&c->reads, 1);
+    atomic_fetch_add(&c->merged_reads, 1);
+}
+
 static void *reader_main(void *arg) {
     expert_cache *c = arg;
     t_is_reader = 1;
     pthread_mutex_lock(&c->rmu);
     for (;;) {
-        while (!c->stop && c->q_next >= 3 * c->n_ent) pthread_cond_wait(&c->rwake, &c->rmu);
-        if (c->stop) break;
-        const long t = c->q_next++;
-        const ec_ent e = c->ent[(t / 3) % c->ent_cap];
+        long t;
+        ec_ent e;
+        for (;;) {
+            while (!c->stop && c->q_next >= 3 * c->n_ent) pthread_cond_wait(&c->rwake, &c->rmu);
+            if (c->stop) goto out;
+            t = c->q_next++;
+            e = c->ent[(t / 3) % c->ent_cap];
+            if (e.run) break; // an entry with run 0 is read by the run before it
+        }
         pthread_mutex_unlock(&c->rmu);
-        load_part(c, e.layer, e.slot, e.expert, (int)(t % 3));
+        if (read_log_on()) {
+            read_rec r = {.cache = c->log_id, .visit = e.visit, .layer = e.layer, .expert = e.expert, .part = (int)(t % 3), .demand = c->q_demand, .inflight = atomic_fetch_add(&read_log_inflight, 1) + 1, .batch = c->log_batch};
+            r.t0 = now_sec();
+            load_run(c, t / 3, e.run, r.part, &r.base, &r.span);
+            r.t1 = now_sec();
+            atomic_fetch_sub(&read_log_inflight, 1);
+            pthread_mutex_lock(&read_log_mu);
+            fwrite(&r, sizeof r, 1, read_log_file);
+            pthread_mutex_unlock(&read_log_mu);
+        } else load_run(c, t / 3, e.run, (int)(t % 3), NULL, NULL);
         pthread_mutex_lock(&c->rmu);
-        c->layer_pend[e.visit]--;
-        if (--c->q_unfinished == 0 && !c->q_demand) c->q_acc += now_sec() - c->q_t0; // the busy period ends with its last read
+        c->layer_pend[e.visit] -= e.run;
+        c->q_unfinished -= e.run;
+        if (c->q_unfinished == 0 && !c->q_demand) c->q_acc += now_sec() - c->q_t0; // the busy period ends with its last read
         if (c->layer_pend[e.visit] == 0 || c->q_unfinished == 0) pthread_cond_broadcast(&c->rdone);
     }
+out:
     pthread_mutex_unlock(&c->rmu);
     return NULL;
 }
 
 // Queues the reads of n experts of one layer and returns at once. demand: the reads are an ec_acquire's own (the queue must be empty).
-static void q_append(expert_cache *c, int visit, const int *slots, const int *experts, int n, int demand) {
+// merge: the experts are read in runs of consecutive ids (E5.12: a batch's reads; a single token's misses keep one read for each part of each expert, to be spread over the readers).
+static void q_append(expert_cache *c, int visit, const int *slots, const int *experts, int n, int demand, int merge) {
     if (n <= 0) return;
+    int ord[n];
+    for (int i = 0; i < n; i++) ord[i] = i;
+    if (merge && merge_max() > 1)
+        for (int i = 1; i < n; i++) { // by expert id: insertion sort (n is at most the number of experts of a layer)
+            const int v = ord[i];
+            int j = i;
+            for (; j > 0 && experts[ord[j - 1]] > experts[v]; j--) ord[j] = ord[j - 1];
+            ord[j] = v;
+        }
     pthread_mutex_lock(&c->rmu);
     if (c->q_unfinished == 0) {
         c->q_demand = demand;
         c->q_t0 = now_sec();
     } else if (demand) die("expert cache: demand reads queued behind prefetch reads");
-    for (int i = 0; i < n; i++) c->ent[(c->n_ent++) % c->ent_cap] = (ec_ent){visit, c->vlayer[visit], slots[i], experts[i]};
+    const int cap = merge ? merge_max() : 1;
+    long head = -1;
+    for (int i = 0; i < n; i++) {
+        const int o = ord[i];
+        ec_ent *en = &c->ent[(c->n_ent++) % c->ent_cap];
+        *en = (ec_ent){visit, c->vlayer[visit], slots[o], experts[o], 1};
+        if (head >= 0 && cap > 1) {
+            ec_ent *h = &c->ent[head % c->ent_cap];
+            if (h->run < cap && experts[o] == h->expert + h->run) { // the next id of the run: its range follows the run's
+                h->run++;
+                en->run = 0;
+                continue;
+            }
+        }
+        head = c->n_ent - 1;
+    }
+
     c->q_unfinished += 3 * n;
     c->layer_pend[visit] += 3 * n;
     pthread_cond_broadcast(&c->rwake);
@@ -857,7 +1016,8 @@ void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch,
         // A single-token miss (the decode) reads on the reader threads too, not on the compute pool: up to 3 reads of each missing expert in flight (the pool had one a worker: 4 with -t 4),
         // on any of the CPUs the readers may use (all online ones, the E-cores included), while the pool, which is cpu0-3 on the GPU path, stays the computation. The readers sleep on a
         // condition variable when nothing is queued.
-        q_append(c, visit, miss_slot, miss_expert, nmiss, 1); // batch or single token: the same reads on the reader threads
+        c->log_batch = in_batch;
+        q_append(c, visit, miss_slot, miss_expert, nmiss, 1, in_batch); // batch or single token: the same reads on the reader threads
         q_wait(c, -1);
         c->stats.io_seconds += now_sec() - t0;
         for (int m = 0; m < nmiss; m++) {
@@ -967,7 +1127,7 @@ static void prefetch_impl(expert_cache *c, int visit, const int *ids, int n, int
     if (!nload) return;
     const expert_layer_spec *sp = &c->specs[layer];
     if (!ahead) c->q_old = 1;
-    q_append(c, visit, load_slot, load_expert, nload, 0);
+    q_append(c, visit, load_slot, load_expert, nload, 0, 1);
     for (int m = 0; m < nload; m++) {
         const int e = load_expert[m];
         c->stats.prefetch_bytes += aligned_span(sp->gate_off + (uint64_t)e * sp->gate_bytes, sp->gate_bytes) +
@@ -1302,6 +1462,8 @@ void ec_mem_usage(const expert_cache *c, size_t *alloc, size_t *touched) {
 expert_stats ec_stats(const expert_cache *c) {
     expert_stats s = c->stats;
     s.repacks = atomic_load(&c->repacks);
+    s.reads = atomic_load(&c->reads);
+    s.merged_reads = atomic_load(&c->merged_reads);
     s.slots_used = c->n_used - c->n_free;
     s.max_slots = c->max_slots;
     return s;

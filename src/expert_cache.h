@@ -35,6 +35,7 @@ typedef struct {
     double prefetch_seconds;                            // that used them, and their cost (the run's duration, added at ec_prefetch_wait)
     double prefetch_wait_seconds;                       // time the decoding thread was blocked in ec_prefetch_wait on an unfinished run
     uint64_t repacks;                                   // calls of the repack hook (one per part read, see ec_set_repack)
+    uint64_t reads, merged_reads;                       // file reads issued for expert parts (E5.12), and those of them that cover more than one expert (a run of consecutive ids in a batch)
     int slots, slots_used, max_slots;
     size_t slot_bytes;
     size_t pool_bytes, used_bytes; // totals, filled by model_expert_stats
