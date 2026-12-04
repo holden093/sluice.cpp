@@ -87,10 +87,10 @@ In `--tui` and `-i`, sluice gives the expert cache back after `--idle-release SE
 
 The first prompt after a release is cold. Measured at `--cache-mib 8192`, four runs (AC power, PL1 35 W, load 2.1 to 3.0 at the start of each run):
 
-- The regrow of the 113 pieces (7.1 GiB) took 3.8 to 4.4 s. A reviewer measured 3.6 s at load 7.8 and 5.4 s at load 1.35. Expect 3.5 to 5.5 s.
+- The regrow of the 113 pieces (7.1 GiB) took 3.8 to 4.4 s in the E5.2 measurement (a reviewer: 3.6 s at load 7.8 and 5.4 s at load 1.35). Since E5.4 the pieces do not ask for huge pages and it takes 1.0 to 1.5 s (126 to 134 pieces with the third pool's, 1.26 to 1.38 s in the E5 fix runs). Expect 1.2 to 1.5 s.
 - If you paste the message and send it at once, the program waits for all of the regrow. Typing hides a part of it.
 - After the regrow, sluice reads the experts from the SSD again. A prompt of 1,500 tokens took 3.1 to 3.8 s (410 to 490 tok/s). The same prompt took about 2.45 to 2.9 s warm (560 to 660 tok/s, same runs, the warm turn after the regrow).
-- The regrow time goes to the import of the pieces into Level Zero. The four allocator threads spend 14 to 15 s in total on it (about 130 ms per piece of 64 MiB, because the driver pins and zero-fills the pages). They spend 1.5 to 2.2 s in `mmap` and `mlock`. The regrow itself reads nothing from the SSD.
+- The regrow time goes to the import of the pieces into Level Zero. In the E5.2 measurement the four allocator threads spent 14 to 15 s in total on it (about 130 ms per piece of 64 MiB, because the driver pins and zero-fills the pages, and the pieces asked for huge pages). Since E5.4 they spend about 5 to 7 s in total (40 to 55 ms per piece), of which 0.25 to 0.4 s in `mmap` and `mlock`. The regrow itself reads nothing from the SSD.
 
 ### Idle release with the governor
 
@@ -104,7 +104,8 @@ The first prompt after a release is cold. Measured at `--cache-mib 8192`, four r
 
 In `--tui` and `-i` on the GPU, sluice loads the expert cache at the idle floor size (`--idle-floor-mib`, default the experts of one layer for each cache, about 1 GiB). The cache then grows in the background to `--cache-mib` (or to the budget of the governor with `--mem-target-gib`). The interface is ready sooner: 0.75 s instead of 1.8 s to the first prompt at `--cache-mib 8192`. It was 6 to 8 s before the pieces stopped asking for huge pages (see below). The cache is full about 1 s later.
 
-- Type as soon as you like. If the growth is not done, the first prompt waits for it. This costs what the old load cost. sluice makes no cache piece while a prompt runs.
+- Type as soon as you like. If the growth is not done, the first prompt waits for it. This costs what the old load cost. sluice makes no cache piece while the first prompt runs: the background growth makes the pieces of every pool, also of the one that cannot start smaller (the pool of the odd-sized layers is a few full layers, its pieces are made by the same growth; before the E5 fix they were made inside the first forward). With the governor, later steps that raise the budget make their new pieces inside the prompts that follow (a few at a time, in parallel).
+- The growth itself is not capped by the free memory of the machine: a session that starts on a machine already short of memory holds the whole start budget until the governor's first ticks (they come only from forwards) or the idle release. Outside a cgroup only the cgroup room caps the growth.
 - The status bar shows `cache growing` meanwhile.
 - `--grow-background off` (or `grow_background = off` in the config) loads the full size at the start. A one-shot run always does this.
 

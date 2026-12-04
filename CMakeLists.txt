@@ -184,6 +184,8 @@ if(SLUICE_SYCL)
 endif()
 
 add_executable(sluice src/main.c)
+# E5 fix: a format string with a stray % (the usage text printed "75143f RAM") is an error, not a warning.
+set_source_files_properties(src/main.c PROPERTIES COMPILE_OPTIONS "-Werror=format")
 target_link_libraries(sluice PRIVATE sluicecore)
 # The binary keeps the oneAPI library directories it was linked with (CMAKE_BUILD_RPATH) as its RPATH once installed.
 set_target_properties(sluice PROPERTIES INSTALL_RPATH "${CMAKE_BUILD_RPATH}")

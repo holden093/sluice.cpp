@@ -200,6 +200,7 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
         }
     }
 #endif
+    (void)boost_total; // used by the SYCL split only
     for (int g = 0; g < n_groups; g++)
         if (!boosted[g]) rest_bytes += group_bytes[g];
 
@@ -719,6 +720,11 @@ static int idle_log(void) {
     if (on < 0) on = getenv("SLUICE_TEST_IDLE_LOG") != NULL;
     return on;
 }
+static int gov_log(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SLUICE_GOV_LOG") != NULL;
+    return on;
+}
 static double regrow_t0;
 static double rel_map0, rel_imp0; // the piece times at the release: a regrow reports what it made since
 static unsigned long long rel_n0;
@@ -764,6 +770,11 @@ void model_regrow_start_to(model *m, size_t max_bytes) {
             if (cap < 1) cap = 1;
         }
         ec_regrow_begin(m->caches[i], cap);
+        if (idle_log()) {
+            const expert_stats es = ec_stats(m->caches[i]);
+            const expert_pieces ep = ec_pieces(m->caches[i]);
+            fprintf(stderr, "idle: cache %d regrows to %d of its %d slots (the budget's cap %d), %d pieces for that limit, %d live now\n", i, es.slots, ep.slots_per_piece ? ep.limit_pieces * ep.slots_per_piece : 0, cap, ep.limit_pieces, ep.live);
+        }
     }
     m->regrowing = 1;
     if (idle_log()) {
@@ -1081,7 +1092,7 @@ int model_preload_step(model *m, int max_experts) {
         return 1;
     }
     m->pre_state = 3;
-    if (idle_log() || getenv("SLUICE_GOV_LOG")) fprintf(stderr, "preload: %.2f GiB of the hot list in %.2f s\n", (double)m->pre_loaded / (1 << 30), now_sec() - m->pre_t0);
+    if (idle_log() || gov_log()) fprintf(stderr, "preload: %.2f GiB of the hot list in %.2f s\n", (double)m->pre_loaded / (1 << 30), now_sec() - m->pre_t0);
     return 0;
 }
 

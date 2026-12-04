@@ -19,6 +19,11 @@ ALLOW = {}
 
 h = subprocess.run([sluice, "--help"], capture_output=True, text=True)
 help_text = h.stdout + h.stderr
+# The usage text is a printf format string: a bare '%' in it is read as a conversion (E5 final review: "75% of RAM" printed as "75143f RAM"). The percent signs of the help must come out as written.
+for want in ("75% of RAM",):
+    if want not in help_text:
+        print("FAIL: --help does not print %r (a '%%' in the usage format string of src/main.c must be written '%%%%'): %r" % (want, [l for l in help_text.splitlines() if "RAM" in l]))
+        sys.exit(1)
 flags = sorted(set(re.findall(r"(?<![A-Za-z0-9-])(--[a-z][a-z0-9-]*)", help_text)))
 if len(flags) < 20:
     print("FAIL: --help printed only %d long options (exit %d): %r" % (len(flags), h.returncode, help_text[:200]))

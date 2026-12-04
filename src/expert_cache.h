@@ -148,7 +148,8 @@ int ec_released(const expert_cache *c);
 int ec_regrow_ready(const expert_cache *c); // a regrow that has begun has all its pieces (ec_regrow_wait would not wait); 1 for a cache that is not released
 // Start small (E5.4): right after ec_create, the cache starts as if released at size small_slots (at least one layer's experts) and remembers the size ec_create gave it:
 // the pieces for the small size are made by ec_preallocate (a fixed cache) or when needed, and ec_regrow_begin / ec_regrow_wait bring it to the full size (or the governor's
-// budget) like after an idle release. Returns 1 when the cache started small (a shared-piece cache that is larger than that), 0 when nothing changed.
+// budget) like after an idle release. Returns 1 when the cache started small (a shared-piece cache that is larger than that) or, when it cannot start smaller (its floor is its size),
+// when it is marked for the regrow with no change of its size, so that its pieces are made by the background growth and not inside a forward; 0 when nothing changed.
 int ec_start_small(expert_cache *c, int small_slots);
 // Test/measurement (SLUICE_TEST_IDLE_LOG): seconds summed over the pieces made since the start, in mmap+mlock and in the import, and the count of pieces timed.
 void ec_piece_times(double *map_s, double *import_s, unsigned long long *pieces);

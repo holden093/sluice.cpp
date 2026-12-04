@@ -617,10 +617,10 @@ int main(int argc, char **argv) {
         // runs: {0..3}, {10,11}, {20}, {30,31,32}, {40..47}, {48,49}: 6 runs, 5 of them with more than one expert, 3 parts each
         assert(ms.reads == 18 && ms.merged_reads == 15 && "T35: the batch's reads merge by consecutive id");
         assert(hooks[0] == 20 && hooks[1] == 20 && hooks[2] == 20 && "T35: the hook runs once for each expert and part");
-        const int one[3] = {5, 6, 7};
+        const int tok3[3] = {5, 6, 7};
         expert_ptrs o1[3];
-        ec_acquire(mc, 3, one, 3, 0, o1);
-        for (int i = 0; i < 3; i++) check_expert2(&o1[i], sp2, 3, one[i], G2, U2, D2);
+        ec_acquire(mc, 3, tok3, 3, 0, o1);
+        for (int i = 0; i < 3; i++) check_expert2(&o1[i], sp2, 3, tok3[i], G2, U2, D2);
         ec_release(mc);
         ms = ec_stats(mc);
         assert(ms.reads == 18 + 9 && ms.merged_reads == 15 && "T35: a single token's reads stay one for each part of each expert");

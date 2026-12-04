@@ -49,6 +49,18 @@ typedef struct {
     uint64_t seed;
 } args;
 
+// Test and log switches, read once (E5 fix: they were read with getenv at every release, regrow and preload end).
+static int gov_log_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SLUICE_GOV_LOG") != NULL;
+    return on;
+}
+static int idle_log_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("SLUICE_TEST_IDLE_LOG") != NULL;
+    return on;
+}
+
 static void usage(void) {
     fprintf(stderr,
         "usage: sluice -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
@@ -84,7 +96,7 @@ static void usage(void) {
         "  --mem-target-gib F  keep the whole process near this size, shrinking the expert\n"
         "                      cache as context grows or the system runs short of memory.\n"
         "                      Replaces --cache-mib. On by default in interactive runs (the\n"
-        "                      GPU, without --cache-mib): up to 24 GiB, 75% of RAM and of the\n"
+        "                      GPU, without --cache-mib): up to 24 GiB, 75%% of RAM and of the\n"
         "                      cgroup memory.max at most. 0 = off\n"
         "  --idle-release S    --tui and -i: after S seconds without input and no turn running, give the\n"
         "                      expert cache back (the GPU imports too); it comes back at the next key.\n"
@@ -405,9 +417,7 @@ static void mem_tick_fn(void *arg) {
     const size_t budget = mem_budget_now(t, now, 0, &r, &rss, &live_bytes);
     t->applied = gov_filter(t->applied, budget, t->min_cache, t->max_cache);
     model_set_cache_budget(t->m, t->applied);
-    static int gov_log = -1;
-    if (gov_log < 0) gov_log = getenv("SLUICE_GOV_LOG") != NULL;
-    if (gov_log) { // one line per tick (at most every 0.25 s), wall-clock stamped, for pressure runs
+    if (gov_log_on()) { // one line per tick (at most every 0.25 s), wall-clock stamped, for pressure runs
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         fprintf(stderr, "gov t=%ld.%03ld process_mib=%zu budget_mib=%zu shrinks=%d returning_mib=%zu avail_mib=%zu psi=%.2f\n", (long)ts.tv_sec,
@@ -510,7 +520,7 @@ static model *open_model(const args *a, const gguf *g, mem_tick *mt) {
         model_cache_limits(m, &min_cache, &max_cache);
         // never below the idle release's floor (--idle-floor-mib): the cache the user asked to keep is not shrunk by the governor either
         gov_init(&mt->g, (size_t)(a->mem_target_gib * (double)(1 << 30)), gov_min_cache(min_cache, a->idle_floor_mib << 20, max_cache), max_cache);
-        if (getenv("SLUICE_GOV_LOG")) fprintf(stderr, "gov target_mib=%zu min_mib=%zu max_mib=%zu\n", (size_t)(a->mem_target_gib * 1024), mt->g.min_cache >> 20, max_cache >> 20);
+        if (gov_log_on()) fprintf(stderr, "gov target_mib=%zu min_mib=%zu max_mib=%zu\n", (size_t)(a->mem_target_gib * 1024), mt->g.min_cache >> 20, max_cache >> 20);
         if (a->gov_start_mib) gov_set_start(&mt->g, a->gov_start_mib << 20, now_sec());
         mt->min_budget = max_cache;
         mt->min_cache = gov_min_cache(min_cache, a->idle_floor_mib << 20, max_cache);
@@ -548,8 +558,8 @@ typedef struct {
 static void idle_release_cb(void *arg) {
     idle_ctx *c = arg;
     const size_t back = model_release_cache(c->m, c->floor_bytes);
-    if (getenv("SLUICE_GOV_LOG") || getenv("SLUICE_TEST_IDLE_LOG")) fprintf(stderr, "idle: released %.0f MiB of the expert cache\n", back == (size_t)-1 ? 0.0 : (double)back / (1 << 20));
-    if (getenv("SLUICE_TEST_IDLE_LOG")) { // E5.1's report of the released state (a /stats typed now would start the regrow: its first key is input)
+    if (gov_log_on() || idle_log_on()) fprintf(stderr, "idle: released %.0f MiB of the expert cache\n", back == (size_t)-1 ? 0.0 : (double)back / (1 << 20));
+    if (idle_log_on()) { // E5.1's report of the released state (a /stats typed now would start the regrow: its first key is input)
         char rep[2048];
         model_mem_report(c->m, NULL, 0, rep, sizeof rep);
         fputs(rep, stderr);
@@ -579,7 +589,7 @@ static void gov_regrow_done(void *arg) {
     idle_ctx *c = arg;
     const double now = now_sec();
     gov_restart_wait(&c->mt->g, now);
-    if (getenv("SLUICE_TEST_IDLE_LOG")) fprintf(stderr, "idle: the governor's no-pressure wait restarted (last pressure %.0f s ago)\n", now - c->mt->g.last_pressure);
+    if (idle_log_on()) fprintf(stderr, "idle: the governor's no-pressure wait restarted (last pressure %.0f s ago)\n", now - c->mt->g.last_pressure);
 }
 
 // Test hook SLUICE_TEST_DIE_AFTER_MS=N (read once): a thread calls die() N ms after the model is loaded, wherever the main thread is (the exit with the cache growing).

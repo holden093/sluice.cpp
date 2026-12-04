@@ -2059,7 +2059,9 @@ elif scenario in ("tui_grow", "repl_grow_gov"):
             budget = int(mc.group(1))
             info["budget"] = budget
             if budget > 3500: bad.append("the governor's budget is %d MiB: 7 GiB taken by another process should leave it well under 3.5 GiB" % budget)
-            if not (budget - 700 <= grown - base <= budget + 300): bad.append("VmLck rose by %d MiB (%d -> %d) for a budget of %d MiB: the growth did not stop at the governor's budget" % (grown - base, base, grown, budget))
+            # Every pool holds at least one layer's experts whatever its share of the budget (memory.md: the governor never goes below them), and since the E5 fix the growth makes the pieces of the third pool
+            # (one layer, 512 MiB, its budget cap here only 46 MiB) too, where they used to be made inside the first forward and were not in this count: the window's top is the budget plus that floor.
+            if not (budget - 700 <= grown - base <= budget + 300 + 512): bad.append("VmLck rose by %d MiB (%d -> %d) for a budget of %d MiB: the growth did not stop at the governor's budget" % (grown - base, base, grown, budget))
         print("VmLck MiB: without the background growth %d, with it %d, governor's budget at the growth %s" % (base, grown, info.get("budget")))
     result(not bad, "; ".join(bad))
 
@@ -2114,6 +2116,32 @@ elif scenario == "default_gov":
     if rc != 0 or not m or int(m.group(1)) <= 8192: bad.append("an explicit --mem-target-gib 14 starts at its most, not at 8192: %r" % (m.group(1) if m else None))
     rc, e = run(["-n", "12"], one_shot=True) # a one-shot run (-p) keeps the fixed cache: no governor
     if rc != 0 or "gov t=" in e: bad.append("a one-shot run has the governor (exit %d)" % rc)
+    result(not bad, "; ".join(bad))
+
+# E5 fix: with the default governor and no preload no cache piece is made inside a forward, whichever pool: the third pool (the odd-sized layers, which cannot start small) and the pools after an
+# idle release that fired before anything was made get their pieces from the background growth (SLUICE_TEST_ASSERT_NO_IMPORT=1 kills the process with "regions were imported inside a forward").
+# a: the first message after the growth has run (14 s), no release; b: the first message 3 s after the start, while the growth is still going (--mem-target-gib 12); c: --idle-release 1, the release
+# fires during the start, the first message comes 8 s in. -i test path, --preload-hot off, no --cache-mib.
+elif scenario == "gov_no_import":
+    import re
+    def run(extra, delay):
+        env = dict(os.environ, SLUICE_TEST_REPL="1", SLUICE_TEST_ASSERT_NO_IMPORT="1")
+        argv = [sluice, "-m", model, "-P", "chat", "--temp", "0", "-c", "4096", "--think", "off", "--tools", "off", "-i", "-n", "8", "--stats", "--preload-hot", "off"] + extra
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        time.sleep(delay)
+        try: p.stdin.write(b"List the numbers from one to three.\n"); p.stdin.close()
+        except BrokenPipeError: pass
+        try: out, err = p.communicate(timeout=600)
+        except subprocess.TimeoutExpired:
+            p.kill(); out, err = p.communicate()
+        return p.returncode, err.decode(errors="replace")
+    bad = []
+    for name, extra, delay in (("a (growth done, no release)", ["--idle-release", "0"], 14), ("b (first message during the growth)", ["--mem-target-gib", "12"], 3), ("c (release during the start)", ["--idle-release", "1"], 8)):
+        rc, e = run(extra, delay)
+        print("case %s: exit %d, %d turn line(s)" % (name, rc, len(re.findall(r"^turn 1:", e, re.M))))
+        if "imported inside a forward" in e: bad.append("case %s: a cache piece was imported inside a forward" % name)
+        elif rc != 0: bad.append("case %s: exit %d: %s" % (name, rc, e.strip().splitlines()[-1][:160] if e.strip() else ""))
+        elif not re.search(r"^turn 1:", e, re.M): bad.append("case %s: no turn completed" % name)
     result(not bad, "; ".join(bad))
 
 # E5.5 round 2: the governor honours the cgroup limit. This scenario runs inside a systemd scope with MemoryMax=12G (tests/test_governor_cgroup.sh starts it so): the default governor (no

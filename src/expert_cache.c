@@ -183,17 +183,20 @@ static int piece_timing(void) {
     if (on < 0) on = getenv("SLUICE_TEST_IDLE_LOG") != NULL;
     return on;
 }
+#ifdef SLUICE_SYCL
 static unsigned long long mono_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
 }
+#endif
 void ec_piece_times(double *map_s, double *import_s, unsigned long long *pieces) {
     *map_s = (double)atomic_load(&g_ns_map) * 1e-9;
     *import_s = (double)atomic_load(&g_ns_import) * 1e-9;
     *pieces = atomic_load(&g_pieces_timed);
 }
 
+#ifdef SLUICE_SYCL // used by piece_alloc below, which has no other body in a CPU-only build
 // Whether a piece asks for transparent huge pages (MADV_HUGEPAGE): no by default. A huge-page fault that cannot find a free 2 MiB block stalls in direct compaction and falls back, which made a regrow of 7.1 GiB take 3.8-4.2 s instead of 1.2-1.3 s (E5.4). SLUICE_TEST_PIECE_HUGE=1 asks again (read once).
 static int piece_huge(void) {
     static int on = -1;
@@ -207,6 +210,7 @@ static int piece_delay_ms(void) {
     if (ms < 0) ms = getenv("SLUICE_TEST_PIECE_DELAY_MS") ? atoi(getenv("SLUICE_TEST_PIECE_DELAY_MS")) : 0;
     return ms;
 }
+#endif
 
 static uint8_t *piece_alloc(size_t bytes) {
 #ifdef SLUICE_SYCL
@@ -1287,7 +1291,13 @@ int ec_regrow_ready(const expert_cache *c) {
 int ec_start_small(expert_cache *c, int small_slots) {
     if (!c->shared || c->rel_slots || c->n_used || c->n_live) return 0;
     if (small_slots < c->n_experts) small_slots = c->n_experts;
-    if (small_slots >= c->n_slots) return 0;
+    if (small_slots >= c->n_slots) {
+        // E5 fix: a pool that cannot start smaller (its floor is its size: the pool of the odd-sized layers is a few full layers) keeps its size, but its pieces are made by the
+        // background growth like those of the other pools, not inside the first forward: it counts as released with no change of the slot limit.
+        c->rel_slots = c->n_slots;
+        c->rel_live = c->budget_pieces < c->n_pieces ? c->budget_pieces : c->n_pieces;
+        return 1;
+    }
     c->rel_slots = c->n_slots;
     c->rel_live = c->budget_pieces < c->n_pieces ? c->budget_pieces : c->n_pieces; // the pieces of the full size, made at the regrow
     ec_set_slots(c, small_slots);
