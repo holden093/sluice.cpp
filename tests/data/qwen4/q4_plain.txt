@@ -1,0 +1,10 @@
+The quick brown fox jumps over the lazy dog. It's 3.14159 o'clock, and we'll see what they've done.
+  Two  spaces, a tab	here, trailing spaces   
+Numbers: 0 1 22 333 4444 55555 1234567890, 2026-12-04T10:20:30Z, $1,299.99 (10%)
+
+A new paragraph after a blank line.
+Windows line ending.
+
+
+  Indented after three newlines.
+UPPER lower MiXeD CamelCaseWord snake_case_word kebab-case-word ALLCAPS123 x86_64 v1.2.3-rc.1

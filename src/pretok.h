@@ -15,6 +15,8 @@ typedef struct {
     const char *name; // the value of tokenizer.ggml.pre
     // Cuts a UTF-8 fragment (no special tokens in it) into words and passes each to emit.
     void (*split)(const char *text, size_t len, pretok_emit_fn emit, void *ud);
+    // llama.cpp's ignore_merges: a word that is itself a vocabulary entry is one token and the merges do not run on it.
+    int ignore_merges;
 } pretok_desc;
 
 const pretok_desc *pretok_find(const char *name);
@@ -30,3 +32,4 @@ uint32_t pretok_cpt_lower(uint32_t cp);
 uint32_t pretok_utf8_next(const char *s, size_t n, size_t *adv); // invalid bytes come back as U+FFFD, one byte at a time
 
 extern const pretok_desc pretok_qwen35;
+extern const pretok_desc pretok_qwen4;

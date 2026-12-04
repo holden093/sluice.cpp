@@ -31,6 +31,19 @@ What stays qwen35moe-specific outside the descriptor files, and why: the `gpu_im
 
 `src/tokenizer.c`: byte-level BPE (vocabulary, merges, special tokens, EOS and the profile's stop names). The pre-tokenizer that cuts text into the words BPE merges inside is chosen at load from the GGUF's `tokenizer.ggml.pre` (`src/pretok.h`, `src/pretok.c`); `src/pretok_qwen35.c` holds the qwen35 rules (the hand-written form of llama.cpp's `unicode_regex_split_custom_qwen35`) and the Unicode helpers they share live in `pretok.c`. An unregistered name stops `tokenizer_create` with `unsupported pre-tokenizer 'X' (tokenizer.ggml.pre; supported: qwen35)`, before the vocabulary is read. **A GGUF without `tokenizer.ggml.pre`** uses the architecture descriptor's `default_pretok` (`qwen35` for qwen35moe); a key that is not a string, or no key and no default, is an error. To add a pre-tokenizer, write `src/pretok_<name>.c` with one `pretok_desc` (`split` calls `emit` for each word of a fragment), declare it in `pretok.h`, add it to `registry` in `pretok.c` and to `SLUICE_SOURCES`; record the ids of the identity texts (`tests/data/tok/`) from a reference tokenizer. `tests/test_pretok.c` checks the selection (`pretok` test, no model) and, from the GGUF's vocabulary alone (no weights), that ten texts (the tests' prompts, `tests/data/tok_extra.txt` with multilingual, emoji, CJK, odd whitespace, invalid UTF-8 and special-token text, `tests/data/tok_rules.txt` with every branch of the splitter, and the bench prompts) give the recorded ids id for id (`tokenize_ids`).
 
+### Qwen4 tokenizer and chat (Q4.3)
+
+- Pre-tokenizer `qwen4` (`src/pretok_qwen4.c`): the qwen35 splitter after a strict UTF-8 clean (every byte that cannot be decoded becomes U+FFFD, the rule of `unicode_cpt_from_utf8` in llama.cpp 74e7f44; the qwen35 pre-tokenizer keeps the byte), and `ignore_merges`: a word that is a vocabulary entry is that token (`pretok_desc.ignore_merges`, used in `bpe_word`). The vocabulary and the merges are the same as Qwen3.6's, so valid text gives the same ids.
+- Control tokens: `tokenizer_add_render` (the profile's `render_tokens`) makes a control token decode to its text. Encoding is not changed.
+- `chat_render_prompt` (`src/chat.c`) builds the first and the later messages from the profile (docs/dev/profiles.md, "Qwen4 keys"). `src/main.c` builds the one-shot `--chat` prompt itself: it does not have the always-present Qwen4 system turn and does not apply `render_tokens`. Both are one call each (`chat_render_prompt`, `tokenizer_add_render_list`) and are not done yet.
+- Differences from the Qwen4 template, on purpose: a user message that contains `<|im_end|>` becomes the control token (the template's encoder never does that; Qwen3.6 behaves the same); the effort level changes at the next conversation (the system turn is not written again); `preserve_thinking` is always on (the thinking stays in the context).
+
+#### Recording the Qwen4 ids
+
+The recorded ids are in `tests/data/qwen4/`. Record them again with `reference/llama.cpp-qwen4` (`REF_FLAVOR=qwen4 tools/build_reference.sh build`): `python3 -I tests/record_tok_qwen4.py models/Qwen4-...-00001-of-00002.gguf` (llama-tokenize with `--no-escape`: its default turns a backslash and `n` in the file into a newline). `vocab_ref.txt` is the output of `tests/ref_tok_vocab.cpp` (it prints the tokens whose own text the reference does not tokenize back to their id, 946 single bytes of multi-byte characters): build it with the g++ line of `tools/build_reference.sh` for `ref_dump` with that file. Run both in a capped scope under the shared lock.
+
+Tests: `tok_q4_unit` (no model), `tokenize_ids_qwen4` (identity, vocabulary self-test, control tokens), `chat_render_unit`, `chat_render_qwen4`, `chat_render_qwen35`, and `tokenize_ids` for Qwen3.6.
+
 ## CPU quantization kernels
 
 `src/quant.c`: quantized dot products and input quantization. Bit layouts and integer math follow ggml.

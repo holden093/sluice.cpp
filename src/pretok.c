@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const pretok_desc *const registry[] = {&pretok_qwen35, NULL};
+static const pretok_desc *const registry[] = {&pretok_qwen35, &pretok_qwen4, NULL};
 
 const pretok_desc *pretok_find(const char *name) {
     for (int i = 0; registry[i]; i++)

@@ -103,6 +103,7 @@ Keys in the plain defaults and in presets:
 
 - `temp`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `draft_max` and `cache_mib` are numbers. `top_k`, `draft_max` and `cache_mib` are whole numbers.
 - `think` is `on` or `off`.
+  With reasoning effort levels, `think = off` is the `chat.effort_off` level. In `-i` and `--tui`, `/effort LEVEL` changes the level (it starts with the next conversation, `/reset`).
 
 Keys only in the top level:
 
@@ -116,6 +117,13 @@ Keys only in the top level:
   - `tool.call_open`, `tool.call_close`, `tool.function_open`, `tool.function_close`, `tool.param_open`, `tool.param_close` and `tool.name_end` set the call syntax that the parser reads.
   - `tool.response_turn`, `tool.response_open` and `tool.response_close` build the user turn that carries the results.
 - `stop_tokens`: vocabulary texts, separated by commas. The eos token of the GGUF file always stops generation too. A name that the vocabulary lacks is a fatal error.
+- `render_tokens`: vocabulary texts, separated by commas, of control tokens whose text the chat must show and parse. Qwen4 made `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>` and `</tool_response>` control tokens, and a control token prints nothing unless it is on this list. The ids do not change. A name that the vocabulary lacks is a fatal error. Chat modes apply it (`-i`, `--tui`).
+- Reasoning effort (a model that has levels, Qwen4):
+  - `chat.effort_line` is the first line of the system turn that the first message always starts with. `{effort}` stands for the level. Without this key there are no levels (Qwen3.6).
+  - `chat.efforts` lists the levels, separated by commas. `chat.effort_off` is the level that means no thinking. It is the same as `think = off`.
+  - `effort` is the level that is used while thinking is on. It must be in `chat.efforts` and must not be the `chat.effort_off` level. A wrong value is an error that names the key.
+  - `chat.system_separate` (`on`): the system prompt of the user is a system turn of its own after that line. With `off` it is joined to it with `tool.system_join`.
+- `tool.response_separate` (`on`): each tool result is a turn of its own: `tool.response_turn + tool.response_open + result + tool.response_close + chat.user_suffix`.
 
 Errors name the file and the line (`qwen35moe.profile:12: temp: 'abc' is not a number`). These cases are errors: an unknown key or section, a line without `=`, a duplicate key or preset, a bad number or a bad `on` or `off`, a bad escape, and a string key inside a preset. A per-model file can only override presets that the architecture profile defines.
 

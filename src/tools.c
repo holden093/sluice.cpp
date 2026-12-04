@@ -158,10 +158,17 @@ char *tools_system_block(const settings *st) {
     return sb_take(&b);
 }
 
+// All the results in one turn (Qwen3.6: a user turn with a <tool_response> block each), or with tool.response_separate = on one turn for each result (Qwen4: the
+// `tool` role): then every result but the last is followed by the turn end (chat.user_suffix) and the next result opens a turn of its own; the caller adds the last one.
 char *tools_response_turn(const settings *st, char *const *results, int n) {
     sb b = {0};
-    sb_str(&b, st->v[PK_TOOL_RESPONSE_TURN].str);
+    const int separate = st->v[PK_TOOL_RESPONSE_SEPARATE].str && !strcmp(st->v[PK_TOOL_RESPONSE_SEPARATE].str, "on");
+    if (!separate) sb_str(&b, st->v[PK_TOOL_RESPONSE_TURN].str);
     for (int i = 0; i < n; i++) {
+        if (separate) {
+            if (i) sb_str(&b, st->v[PK_USER_SUFFIX].str);
+            sb_str(&b, st->v[PK_TOOL_RESPONSE_TURN].str);
+        }
         sb_str(&b, st->v[PK_TOOL_RESPONSE_OPEN].str);
         sb_str(&b, results[i]);
         sb_str(&b, st->v[PK_TOOL_RESPONSE_CLOSE].str);

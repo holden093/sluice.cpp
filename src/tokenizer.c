@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 
-enum { TOK_CONTROL = 3, TOK_USER_DEFINED = 4 };
+enum { TOK_NORMAL = 1, TOK_CONTROL = 3, TOK_USER_DEFINED = 4 };
 
 typedef struct {
     const char *s;
@@ -29,6 +29,8 @@ struct tokenizer {
     table tokens, merges;
     int *specials;
     int n_specials;
+    uint8_t *render; // control tokens that decode to their text (the profile's render_tokens), or NULL
+
     const pretok_desc *pre;
     int eos;
     int stop[TOKENIZER_MAX_STOP], n_stop;
@@ -152,10 +154,35 @@ void tokenizer_free(tokenizer *t) {
     free(t->tokens.slots);
     free(t->merges.slots);
     free(t->specials);
+    free(t->render);
     free(t);
 }
 
+int tokenizer_n_vocab(const tokenizer *t) { return t->n_tokens; }
+int tokenizer_is_control(const tokenizer *t, int token) { return token >= 0 && token < t->n_tokens && t->types[token] == TOK_CONTROL; }
+
+int tokenizer_is_normal(const tokenizer *t, int token) { return token >= 0 && token < t->n_tokens && t->types[token] == TOK_NORMAL; }
+
 int tokenizer_lookup(const tokenizer *t, const char *text) { return table_get(&t->tokens, text, strlen(text)); }
+
+void tokenizer_add_render(tokenizer *t, const char *name) {
+    const int id = tokenizer_lookup(t, name);
+    if (id < 0) die("render token '%s' (from the model profile) is not in the vocabulary", name);
+    if (t->types[id] != TOK_CONTROL) return; // a user-defined token already decodes to its text, a normal one is not a tag
+    if (!t->render) t->render = xcalloc((size_t)t->n_tokens, 1);
+    t->render[id] = 1;
+}
+
+void tokenizer_add_render_list(tokenizer *t, const char *names) {
+    if (!names) return;
+    char *copy = xstrdup(names);
+    for (char *save, *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        while (*tok == ' ') tok++;
+        for (char *e = tok + strlen(tok); e > tok && e[-1] == ' ';) *--e = 0;
+        if (*tok) tokenizer_add_render(t, tok);
+    }
+    free(copy);
+}
 
 void tokenizer_add_stop(tokenizer *t, const char *name) {
     const int id = tokenizer_lookup(t, name);
@@ -196,6 +223,15 @@ static void bpe_word(const tokenizer *t, const char *word, size_t len, int_vec *
         elen += t->byte_to_cp_len[b];
     }
     sym[nsym] = (uint32_t)elen;
+
+    // ignore_merges (qwen4): a word that is a vocabulary entry is that token, whatever the merges would make of it.
+    if (t->pre->ignore_merges) {
+        const int whole = table_get(&t->tokens, enc, elen);
+        if (whole >= 0) {
+            vec_push(out, whole);
+            return;
+        }
+    }
 
     for (;;) {
         int best = -1;
@@ -245,10 +281,11 @@ static void emit_word(void *ud, const char *word, size_t len) {
 
 static void encode_fragment(const tokenizer *t, const char *text, size_t len, int_vec *out) {
     if (len == 0) return;
+    // A pre-tokenizer may make its words longer than the text (qwen4: an invalid byte becomes the three bytes of U+FFFD), so room for three times the bytes.
     word_ctx w = {.t = t, .out = out};
-    w.enc = xmalloc(len * 2 + 8);
-    w.sym = xmalloc((len + 2) * sizeof(uint32_t));
-    w.keybuf = xmalloc(len * 2 + 8);
+    w.enc = xmalloc(len * 6 + 8);
+    w.sym = xmalloc((len * 3 + 2) * sizeof(uint32_t));
+    w.keybuf = xmalloc(len * 6 + 8);
     t->pre->split(text, len, emit_word, &w);
     free(w.enc);
     free(w.sym);
@@ -283,10 +320,12 @@ int *tokenizer_encode(const tokenizer *t, const char *text, size_t len, int *n) 
 }
 
 size_t tokenizer_decode(const tokenizer *t, int token, char *out, size_t cap) {
-    if (token < 0 || token >= t->n_tokens || t->types[token] == TOK_CONTROL) return 0;
+    if (token < 0 || token >= t->n_tokens) return 0;
+    const int rendered = t->types[token] == TOK_USER_DEFINED || (t->render && t->render[token]);
+    if (t->types[token] == TOK_CONTROL && !rendered) return 0;
     const char *s = t->strs[token];
     uint32_t n = t->lens[token];
-    if (t->types[token] == TOK_USER_DEFINED) {
+    if (rendered) {
         size_t c = n < cap ? n : cap;
         memcpy(out, s, c);
         return c;

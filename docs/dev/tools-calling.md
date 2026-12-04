@@ -14,3 +14,7 @@ The model calls four read-only tools in `--tui` (and in the test-only `-i`). The
 ## Not done
 
 Tool calls from the server (H4 parses the same format; its tool_calls deltas are not built), a streaming display of the call as it is written (the raw call text is shown in the reply), `.gitignore` handling in `find_files`/`search`.
+
+## Qwen4 (Q4.3)
+
+The call syntax of Qwen4 is the one of Qwen3.6. Two things differ. First, `<tool_call>` and `</tool_call>` are control tokens, and a control token decodes to nothing, so the parser would never see them. The profile's `render_tokens` list makes `tokenizer_decode` return their text, and the parser works on that text as before (`tests/test_chat_render.c` feeds it the decoded tokens of a reply, with and without the list). Second, each result is a turn of the `tool` role: `tool.response_separate = on` builds `<|im_start|>tool\n` + result + `\n<|im_end|>\n` for every result, in the order of the calls.

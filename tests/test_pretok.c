@@ -40,7 +40,7 @@ static void selection(void) {
     assert(pretok_find("qwen35") == &pretok_qwen35 && !pretok_find("llama-bpe") && !pretok_find(""));
     char list[64];
     pretok_list(list, sizeof list);
-    assert(!strcmp(list, "qwen35"));
+    assert(!strcmp(list, "qwen35, qwen4"));
 
     gguf g = fake("qwen35moe", "qwen35", 0, kv, d0, d1);
     assert(pretok_select(&g, &arch_qwen35moe, err, sizeof err) == &pretok_qwen35);
@@ -48,7 +48,7 @@ static void selection(void) {
     // The key decides: a name that is not registered is refused, naming it and the supported list, whatever the architecture's default is.
     g = fake("qwen35moe", "llama-bpe", 0, kv, d0, d1);
     assert(!pretok_select(&g, &arch_qwen35moe, err, sizeof err));
-    if (!strstr(err, "'llama-bpe'") || !strstr(err, "supported: qwen35")) {
+    if (!strstr(err, "'llama-bpe'") || !strstr(err, "supported: qwen35, qwen4")) {
         fprintf(stderr, "unexpected message: %s\n", err);
         assert(0);
     }
@@ -87,7 +87,7 @@ static void selection(void) {
     out[n] = 0;
     int st;
     assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 1);
-    assert(strstr(out, "unsupported pre-tokenizer 'llama-bpe'") && strstr(out, "supported: qwen35"));
+    assert(strstr(out, "unsupported pre-tokenizer 'llama-bpe'") && strstr(out, "supported: qwen35, qwen4"));
     puts("pretok selection: PASS");
 }
 

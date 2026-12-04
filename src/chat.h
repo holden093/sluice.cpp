@@ -65,6 +65,8 @@ typedef struct {
     double cache_hit;  // expert cache hit rate in percent, -1 when no lookups yet
 } chat_status;
 
+// The text of the first message of a conversation (first = 1) or a later one with the template pieces of the profile around it; NULL with err on a profile that lacks pieces.
+char *chat_render_prompt(const settings *st, const char *system, const char *tools_block, int first, const char *text, char *err, size_t errsz);
 chat *chat_new(repl_cfg *c, const chat_ui *ui);
 void chat_free(chat *ch);
 void chat_run_turn(chat *ch, const char *text);   // one user message through the model; reports through the callbacks

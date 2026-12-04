@@ -459,3 +459,6 @@ foreach(t reference reference_gpu rollback prompt_cache config cli interactive t
         set_tests_properties(${t} PROPERTIES RESOURCE_LOCK model)
     endif()
 endforeach()
+
+# Q4.3: the qwen4 pre-tokenizer source and the tokenizer, profile and chat tests (cmake/q4_3.cmake).
+include(cmake/q4_3.cmake)

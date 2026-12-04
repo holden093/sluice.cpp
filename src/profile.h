@@ -15,6 +15,8 @@ enum {
     // tool calling (src/tools.c, docs/dev/tools-calling.md): strings, never in presets
     PK_TOOL_SUPPORTED, PK_TOOL_SYSTEM_HEAD, PK_TOOL_ITEM_PREFIX, PK_TOOL_SYSTEM_TAIL, PK_TOOL_SYSTEM_JOIN, PK_TOOL_CALL_OPEN, PK_TOOL_CALL_CLOSE, PK_TOOL_FUNCTION_OPEN,
     PK_TOOL_FUNCTION_CLOSE, PK_TOOL_PARAM_OPEN, PK_TOOL_PARAM_CLOSE, PK_TOOL_NAME_END, PK_TOOL_RESPONSE_TURN, PK_TOOL_RESPONSE_OPEN, PK_TOOL_RESPONSE_CLOSE, // strings, never in presets
+    // Qwen4 (Q4.3): tokens to show in the output, the reasoning-effort levels, the system turn that is always there, tool results as separate turns (docs/dev/profiles.md)
+    PK_RENDER_TOKENS, PK_EFFORT_LINE, PK_EFFORTS, PK_EFFORT_OFF, PK_EFFORT, PK_SYSTEM_SEPARATE, PK_TOOL_RESPONSE_SEPARATE,
     PK_N
 };
 
@@ -58,6 +60,12 @@ const char *profile_resolved_preset_name(int i);
 void settings_init(settings *st);
 void settings_free(settings *st);
 void settings_set_num(settings *st, int key, double v, const char *src);
+void settings_set_str(settings *st, int key, const char *v, const char *src);
+// The reasoning-effort level the settings stand for: NULL for a model whose profile has no chat.effort_line (thinking is the on/off switch only), else
+// the level name, which is chat.effort_off when thinking is off and `effort` when it is on.
+const char *settings_effort(const settings *st);
+// Whether `name` is one of the profile's chat.efforts levels (a comma separated list).
+int settings_effort_valid(const settings *st, const char *name);
 // Applies a profile's top-level keys (preset -1) or one of its preset sections. The source reads "FILE [default]" or "FILE [preset NAME]".
 void settings_apply(settings *st, const profile *p, int preset, const char *file);
 // Applies general.sampling.top_k / top_p / min_p / temp when the GGUF has them.

@@ -130,6 +130,7 @@ chat *chat_new(repl_cfg *c, const chat_ui *ui) {
     ch->system = c->system ? xstrdup(c->system) : NULL;
     ch->show_think = 1;
     ch->tp = tools_active(c->st) ? tool_parser_new(c->st) : NULL;
+    tokenizer_add_render_list(c->tk, c->st->v[PK_RENDER_TOKENS].str); // control tokens the profile wants shown (Qwen4's <think> and <tool_call> tags)
     ch->think_end = tokenizer_lookup(c->tk, c->st->v[PK_THINK_CLOSE].str);
     const char *ia = getenv("SLUICE_TEST_INTERRUPT_AFTER");
     ch->test_interrupt_after = ia ? atoi(ia) : 0;
@@ -504,23 +505,77 @@ void chat_run_turn(chat *ch, const char *text) {
     term_idle_busy(0);
 }
 
+// The text of a user message with everything the template puts around it (docs/dev/model.md, "Chat rendering"). `first` is the first message of a conversation: it
+// starts with the system turn. Without chat.effort_line (Qwen3.6) that turn exists only when there is a system prompt or a tools block, and holds them (the tools
+// block, chat.system_join and the prompt in one turn). With it (Qwen4) the turn is always there: the effort line, then the tools block, and the system prompt
+// follows as a turn of its own when chat.system_separate is on (in the same turn after chat.system_join otherwise). The user turn ends with the assistant prefix and
+// the thinking switch (chat.think_on, or chat.think_off when thinking is off, which is also effort `off`). Returns a malloc'd string, or NULL with the reason in err.
+char *chat_render_prompt(const settings *st, const char *system, const char *tools_block, int first, const char *text, char *err, size_t errsz) {
+    const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str;
+    const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str;
+    const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
+    if (!up || !us || !ap || !think || !st->v[PK_ASSISTANT_SUFFIX].str) {
+        snprintf(err, errsz, "the model's profile lacks chat.user_prefix, user_suffix, assistant_prefix, assistant_suffix, think_on or think_off");
+        return NULL;
+    }
+    const char *join = st->v[PK_TOOL_SYSTEM_JOIN].str, *effort_line = st->v[PK_EFFORT_LINE].str;
+    const int has_sys = system && *system;
+    const int separate = st->v[PK_SYSTEM_SEPARATE].str && !strcmp(st->v[PK_SYSTEM_SEPARATE].str, "on");
+    const int with_system = first && (effort_line || has_sys || tools_block);
+    if (with_system && (!sp || !ss)) {
+        snprintf(err, errsz, "a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile");
+        return NULL;
+    }
+    size_t cap = strlen(text) + strlen(up) + strlen(us) + strlen(ap) + strlen(think) + 1;
+    char *line = NULL;
+    if (with_system) {
+        if (effort_line) {
+            const char *level = settings_effort(st), *at = strstr(effort_line, "{effort}");
+            if (!level || !at) {
+                snprintf(err, errsz, "the model's profile has chat.effort_line without a usable effort level");
+                return NULL;
+            }
+            line = xmalloc(strlen(effort_line) + strlen(level) + 1);
+            sprintf(line, "%.*s%s%s", (int)(at - effort_line), effort_line, level, at + strlen("{effort}"));
+        }
+        cap += 2 * (strlen(sp) + strlen(ss)) + (line ? strlen(line) : 0) + (tools_block ? strlen(tools_block) : 0) + (has_sys ? strlen(system) : 0) + (join ? strlen(join) : 0);
+    }
+    char *w = xmalloc(cap);
+    size_t o = 0;
+#define PUT(x) do { const char *p_ = (x); if (p_) o += (size_t)snprintf(w + o, cap - o, "%s", p_); } while (0)
+    if (with_system) {
+        PUT(sp);
+        PUT(line);
+        PUT(tools_block);
+        if (!(effort_line && separate)) {
+            if (tools_block && has_sys) PUT(join);
+            if (has_sys) PUT(system);
+        }
+        PUT(ss);
+        if (effort_line && separate && has_sys) {
+            PUT(sp);
+            PUT(system);
+            PUT(ss);
+        }
+    }
+    PUT(up);
+    PUT(text);
+    PUT(us);
+    PUT(ap);
+    PUT(think);
+#undef PUT
+    free(line);
+    return w;
+}
+
 static void run_turn_impl(chat *ch, const char *text) {
     repl_cfg *c = ch->c;
     settings *st = c->st;
-    const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str;
-    const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str, *as = st->v[PK_ASSISTANT_SUFFIX].str;
-    const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
-    if (!up || !us || !ap || !think || !as) { msg(ch, CHAT_ERR, "error: the model's profile lacks chat.user_prefix, user_suffix, assistant_prefix, assistant_suffix, think_on or think_off\n"); return; }
     char *tools_block = ch->turns == 0 && ch->tp ? tools_system_block(st) : NULL; // the first turn of a conversation tells the model about the tools
-    const char *join = st->v[PK_TOOL_SYSTEM_JOIN].str;
-    const int has_sys = ch->system && *ch->system;
-    const int with_system = ch->turns == 0 && (has_sys || tools_block);
-    if (with_system && (!sp || !ss)) { msg(ch, CHAT_ERR, "error: a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile\n"); free(tools_block); return; }
-    const size_t cap = strlen(text) + strlen(up) + strlen(us) + strlen(ap) + strlen(think) + (with_system ? strlen(sp) + (has_sys ? strlen(ch->system) : 0) + strlen(ss) : 0) +
-                       (tools_block ? strlen(tools_block) + (has_sys && join ? strlen(join) : 0) : 0) + 1;
-    char *w = xmalloc(cap);
-    snprintf(w, cap, "%s%s%s%s%s%s%s%s%s%s", with_system ? sp : "", tools_block ? tools_block : "", tools_block && has_sys && join ? join : "", with_system && has_sys ? ch->system : "", with_system ? ss : "", up, text, us, ap, think);
+    char err[512];
+    char *w = chat_render_prompt(st, ch->system, tools_block, ch->turns == 0, text, err, sizeof err);
     free(tools_block);
+    if (!w) { msg(ch, CHAT_ERR, "error: %s\n", err); return; }
     ch->tool_turn_calls = 0;
     ch->tool_turn_bytes = 0;
     int rc = run_prompt(ch, w);
@@ -655,6 +710,7 @@ int chat_command(chat *ch, const char *line, const char *arg) {
     repl_cfg *c = ch->c;
     if (!strcmp(line, "/help")) {
         ch->ui.message(ch->ui.u, CHAT_OUT, help_text);
+        if (settings_effort(c->st)) ch->ui.message(ch->ui.u, CHAT_OUT, "/effort [LEVEL]        the reasoning effort of the model's profile (off is /think off)\n");
         if (ch->tp) ch->ui.message(ch->ui.u, CHAT_OUT, "/tool NAME [k=v ...]   run a tool yourself, like the model would (list_dir, read_file, find_files, search; nothing goes to the model)\n");
     } else if (!strcmp(line, "/tool") && ch->tp) tool_command(ch, arg);
     else if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) return 1;
@@ -673,6 +729,15 @@ int chat_command(chat *ch, const char *line, const char *arg) {
             ch->show_think = !strcmp(arg, "show");
             msg(ch, CHAT_OUT, "thinking text %s on screen (it stays in the context)\n", ch->show_think ? "shown" : "hidden");
         } else msg(ch, CHAT_OUT, "usage: /think on|off|show|hide\n");
+    } else if (!strcmp(line, "/effort") && settings_effort(c->st)) {
+        const char *off = c->st->v[PK_EFFORT_OFF].str;
+        if (!*arg) msg(ch, CHAT_OUT, "reasoning effort is %s (levels: %s); /effort LEVEL sets it for the next conversation\n", settings_effort(c->st), c->st->v[PK_EFFORTS].str);
+        else if (!settings_effort_valid(c->st, arg)) msg(ch, CHAT_ERR, "unknown effort '%s' (levels: %s)\n", arg, c->st->v[PK_EFFORTS].str);
+        else {
+            if (strcmp(arg, off)) settings_set_str(c->st, PK_EFFORT, arg, "/effort");
+            settings_set_num(c->st, PK_THINK, strcmp(arg, off) != 0, "/effort");
+            msg(ch, CHAT_OUT, "reasoning effort %s: the thinking switch follows at the next turn, the level the model is told starts with the next conversation (/reset)\n", arg);
+        }
     } else if (!strcmp(line, "/preset")) {
         if (!*arg) { msg(ch, CHAT_OUT, "usage: /preset NAME\n"); return 0; }
         settings next;

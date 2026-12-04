@@ -58,6 +58,13 @@ static const key_def keys[PK_N] = {
     [PK_TOOL_RESPONSE_TURN] = {"tool.response_turn", K_STR},
     [PK_TOOL_RESPONSE_OPEN] = {"tool.response_open", K_STR},
     [PK_TOOL_RESPONSE_CLOSE] = {"tool.response_close", K_STR},
+    [PK_RENDER_TOKENS] = {"render_tokens", K_STR},
+    [PK_EFFORT_LINE] = {"chat.effort_line", K_STR},
+    [PK_EFFORTS] = {"chat.efforts", K_STR},
+    [PK_EFFORT_OFF] = {"chat.effort_off", K_STR},
+    [PK_EFFORT] = {"effort", K_STR},
+    [PK_SYSTEM_SEPARATE] = {"chat.system_separate", K_STR, 0, 0, "on|off"},
+    [PK_TOOL_RESPONSE_SEPARATE] = {"tool.response_separate", K_STR, 0, 0, "on|off"},
 };
 
 const char *profile_key_name(int key) { return keys[key].name; }
@@ -265,6 +272,43 @@ static void set_str(settings *st, int key, const char *v, const char *src) {
     s->str = xstrdup(v);
     s->set = 1;
     snprintf(s->src, sizeof s->src, "%s", src);
+}
+
+void settings_set_str(settings *st, int key, const char *v, const char *src) { set_str(st, key, v, src); }
+
+int settings_effort_valid(const settings *st, const char *name) {
+    const char *list = st->v[PK_EFFORTS].str;
+    if (!list || !name || !*name) return 0;
+    const size_t nl = strlen(name);
+    for (const char *c = list; *c;) {
+        while (*c == ' ' || *c == ',') c++;
+        const char *e = c;
+        while (*e && *e != ',') e++;
+        const char *t = e;
+        while (t > c && t[-1] == ' ') t--;
+        if ((size_t)(t - c) == nl && !strncmp(c, name, nl)) return 1;
+        c = e;
+    }
+    return 0;
+}
+
+const char *settings_effort(const settings *st) {
+    if (!st->v[PK_EFFORT_LINE].str) return NULL;
+    if (st->v[PK_THINK].num == 0) return st->v[PK_EFFORT_OFF].str;
+    return st->v[PK_EFFORT].str;
+}
+
+// A profile with chat.effort_line must name its levels: chat.efforts lists them, chat.effort_off is one of them (the level that means no thinking) and `effort`,
+// the level used while thinking is on, is another. Without chat.effort_line these keys are not used and may be absent.
+static int check_effort(const settings *st, char *err, size_t errsz) {
+    if (!st->v[PK_EFFORT_LINE].str) return 0;
+    const setting *l = &st->v[PK_EFFORT_LINE], *ls = &st->v[PK_EFFORTS], *off = &st->v[PK_EFFORT_OFF], *e = &st->v[PK_EFFORT];
+    if (!strstr(l->str, "{effort}")) { snprintf(err, errsz, "chat.effort_line (%s) must contain {effort}", l->src); return -1; }
+    if (!ls->str || !off->str || !e->str) { snprintf(err, errsz, "chat.effort_line is set (%s): chat.efforts, chat.effort_off and effort must be set too", l->src); return -1; }
+    if (!settings_effort_valid(st, off->str)) { snprintf(err, errsz, "chat.effort_off '%s' (%s) is not one of chat.efforts (%s)", off->str, off->src, ls->str); return -1; }
+    if (!strcmp(e->str, off->str)) { snprintf(err, errsz, "effort '%s' (%s) is the level that means no thinking: leave it out and set think = off", e->str, e->src); return -1; }
+    if (!settings_effort_valid(st, e->str)) { snprintf(err, errsz, "effort '%s' (%s) is not one of chat.efforts (%s)", e->str, e->src, ls->str); return -1; }
+    return 0;
 }
 
 void settings_init(settings *st) {
@@ -562,6 +606,7 @@ int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const ch
     if (cfg_preset) apply_preset(st, arch_p, model_p, cfg_preset, arch_path, model_path);
     if (cfg) settings_apply_cfg(st, cfg); // the user's config file: above every plain value and the preset it names, below a chosen preset and the flags
     if (pi >= 0) apply_preset(st, arch_p, model_p, preset, arch_path, model_path);
+    if (check_effort(st, err, errsz)) goto done;
     rc = 0;
 done:
     if (rc) settings_free(st);
@@ -630,4 +675,5 @@ void settings_print(const settings *st, FILE *f) {
         if (keys[i].kind == K_BOOL) fprintf(f, "  %-17s %-8s <- %s\n", keys[i].name, s->num != 0 ? "on" : "off", s->src);
         else fprintf(f, "  %-17s %-8.6g <- %s\n", keys[i].name, s->num, s->src);
     }
+    if (st->v[PK_EFFORT_LINE].str) fprintf(f, "  %-17s %-8s <- %s\n", "effort", settings_effort(st), st->v[st->v[PK_THINK].num == 0 ? PK_EFFORT_OFF : PK_EFFORT].src);
 }
