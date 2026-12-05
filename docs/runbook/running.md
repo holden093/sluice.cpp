@@ -287,7 +287,7 @@ File and paste chips in `--tui`:
 
 - A `/file` chip is numbered like a paste, for example `[file #2 notes.txt · 1.5 KB]`. In `-i`, it stays `[file notes.txt · 1.5 KB]`, and the `/paste N` of `-i` lists pastes only.
 - `/paste N` opens paste or file N in a panel with the title of the chip (`file #2 notes.txt`). A left click on its chip in a sent message of the conversation does the same. (If a line wrap cuts the chip, open it with the command.) Esc closes the panel.
-- Text that comes from outside (file names, file text, paths in messages) is shown safely. Control characters, invalid UTF-8 and C1 characters appear as �, never as terminal commands. A long title is cut to the panel.
+- Text that comes from outside (file names, file text, paths in messages) is shown safely. Control characters, invalid UTF-8 and C1 characters appear as the replacement character (a white question mark in a black diamond, U+FFFD), never as terminal commands. A long title is cut to the panel.
 
 ### Layout
 

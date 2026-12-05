@@ -462,3 +462,4 @@ endforeach()
 
 # Q4.3: the qwen4 pre-tokenizer source and the tokenizer, profile and chat tests (cmake/q4_3.cmake).
 include(cmake/q4_3.cmake)
+include(cmake/tr1.cmake)

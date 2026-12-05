@@ -74,6 +74,8 @@ typedef struct {
     srow *rows;
     size_t nrows, crows;
     int gen, laid_gen, laid_w;
+    unsigned char pend[4]; // the start of a UTF-8 character that the last piece ended in the middle of
+    int npend;
 } seg;
 
 static cell *cl;                 // the logical line being built
@@ -348,7 +350,7 @@ static int in_rows = 1, in_crow, in_ccol = 2;
 static double last_frame;
 static volatile int ctrlc;            // a 0x03 byte was read while a reply streamed
 static int approving;                 // a tool call waits for y / n / a: the box shows approve_text
-static char approve_text[512];
+static char approve_text[1400]; // the call's reason cut at 300 cells, 4 bytes at most per cell, and the fixed words
 static int vis_seg[256];              // the segment of each visible pane row (for a click), -1 when none
 static int vis_head[256];
 static int vis_row[256];              // the row's index in its segment
@@ -359,13 +361,34 @@ static int seg_new(skind kind) {
     return (int)nsegs++;
 }
 
+// Streamed text is checked a piece at a time and a piece can end inside a character: the unfinished start waits in s->pend for the next piece.
+// A bidi control (U+202A-U+202E, U+2066-U+2069, the marks U+200E, U+200F and U+061C) is shown as U+FFFD, so streamed text cannot reorder the screen.
+static int bidi_cp(uint32_t cp) { return (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) || cp == 0x200e || cp == 0x200f || cp == 0x061c; }
 static void seg_text(seg *s, const char *p, size_t n) { // control characters never reach the screen: only the newline and (as a space) the tab are kept
-    for (size_t i = 0; i < n; i++) {
-        const unsigned char c = (unsigned char)p[i];
-        if (c == '\n') b_add(&s->t, "\n", 1);
-        else if (c == '\t') b_add(&s->t, " ", 1);
-        else if (c >= 0x20 && c != 0x7f) b_add(&s->t, &c, 1);
+    unsigned char *in = xmalloc((size_t)s->npend + n + 1);
+    memcpy(in, s->pend, (size_t)s->npend);
+    if (n) memcpy(in + s->npend, p, n);
+    const size_t tot = (size_t)s->npend + n;
+    s->npend = 0;
+    for (size_t i = 0; i < tot;) {
+        const unsigned char c = in[i];
+        if (c == '\n') { b_add(&s->t, "\n", 1); i++; continue; }
+        if (c == '\t') { b_add(&s->t, " ", 1); i++; continue; }
+        if (c < 0x20 || c == 0x7f) { i++; continue; }
+        if (c < 0x80) { b_add(&s->t, &c, 1); i++; continue; }
+        uint32_t cp;
+        const int l = term_u8dec(in + i, tot - i, &cp);
+        if (l == 0) { // incomplete at the end of the piece
+            s->npend = (int)(tot - i);
+            memcpy(s->pend, in + i, (size_t)s->npend);
+            break;
+        }
+        if (l < 0) { b_add(&s->t, &c, 1); i++; continue; } // invalid: kept byte by byte as before
+        if (bidi_cp(cp)) b_add(&s->t, "\xef\xbf\xbd", 3);
+        else b_add(&s->t, in + i, (size_t)l);
+        i += (size_t)l;
     }
+    free(in);
     s->gen++;
     dirty = 1;
 }
@@ -581,14 +604,14 @@ static void draw_frame(void) {
     int warn[6];
     const int n = chat_bar_fields(C, fl, warn);
     b_f(&f, "\033[%d;1H\033[2K\033[7m ", R);
-    size_t width = 0;
-    for (int i = 0; i < n; i++) {
-        const size_t len = strlen(fl[i]), sep = i ? 3 : 0;
-        if (width + sep + len + 2 > (size_t)W) break; // the rightmost fields go first
-        if (i) { b_str(&f, " | "); width += sep; }
+    int used = 0;
+    const int fit = term_bar_fit(fl, n, W, &used); // cells, not bytes
+    size_t width = (size_t)used;
+    for (int i = 0; i < fit; i++) {
+        const size_t len = strlen(fl[i]);
+        if (i) b_str(&f, " | ");
         if (warn[i]) { b_str(&f, "\033[1m"); b_add(&f, fl[i], len); b_str(&f, "\033[22m"); }
         else b_add(&f, fl[i], len);
-        width += len;
     }
     for (size_t w = width + 1; w < (size_t)W; w++) b_str(&f, " ");
     b_str(&f, "\033[0m");
@@ -847,13 +870,20 @@ static void tool_line(const char *text) {
     seg_text(&segs[i], text, strlen(text));
     cur_reply = -1;
 }
+// The tool-call line: the summary is cleaned, then cut at 700 cells on a character boundary. malloc'd.
+static char *tool_call_text(int n, const char *summary) {
+    char *cs = term_clean(summary, strlen(summary), 0, 700);
+    const size_t tn = strlen(cs) + 64;
+    char *t = xmalloc(tn);
+    snprintf(t, tn, "▸ tool %d · %s\n", n, cs);
+    free(cs);
+    return t;
+}
 static void ui_tool_call(void *u, int n, const char *summary) {
     (void)u;
-    char t[800];
-    char *cs = term_clean(summary, strlen(summary), 0, 0);
-    snprintf(t, sizeof t, "▸ tool %d · %s\n", n, cs);
-    free(cs);
+    char *t = tool_call_text(n, summary);
     tool_line(t);
+    free(t);
     draw_frame();
 }
 static void ui_tool_result(void *u, int n, const char *summary, const char *result, int status, int user) {
@@ -876,13 +906,17 @@ static void ui_tool_result(void *u, int n, const char *summary, const char *resu
     }
     draw_frame();
 }
+// The approval line in the input box: the reason is cleaned, then cut at 300 cells on a character boundary.
+static void approval_text(const char *why) {
+    char *cw = term_clean(why, strlen(why), 0, 300);
+    snprintf(approve_text, sizeof approve_text, "  allow this call? %s - y yes, n no, a always for this kind", cw);
+    free(cw);
+}
 static int ui_tool_approve(void *u, const tool_call *c, const char *why, const char *cls) {
     (void)u;
     (void)c;
     (void)cls;
-    char *cw = term_clean(why, strlen(why), 0, 0);
-    snprintf(approve_text, sizeof approve_text, "  allow this call? %.300s - y yes, n no, a always for this kind", cw);
-    free(cw);
+    approval_text(why);
     approving = 1;
     draw_frame();
     int answer = -1;

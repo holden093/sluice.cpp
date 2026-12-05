@@ -49,15 +49,15 @@ static void bar_draw(void) {
     int warn[6];
     const int n = chat_bar_fields(C, f, warn);
     char out[1024];
-    size_t o = 0, width = 0;
+    size_t o = 0;
     o += (size_t)snprintf(out + o, sizeof out - o, "\0337\033[%d;1H\033[7m ", bar_rows);
-    for (int i = 0; i < n; i++) {
-        const size_t len = strlen(f[i]), sep = i ? 3 : 0;
-        if (width + sep + len + 2 > (size_t)bar_cols) break; // the rightmost fields go first
-        if (i) { o += (size_t)snprintf(out + o, sizeof out - o, " | "); width += sep; }
+    int used = 0;
+    const int fit = term_bar_fit(f, n, bar_cols, &used); // cells, not bytes
+    size_t width = (size_t)used;
+    for (int i = 0; i < fit; i++) {
+        if (i) o += (size_t)snprintf(out + o, sizeof out - o, " | ");
         if (warn[i]) o += (size_t)snprintf(out + o, sizeof out - o, "\033[1m%s\033[22m", f[i]);
         else o += (size_t)snprintf(out + o, sizeof out - o, "%s", f[i]);
-        width += len;
     }
     for (size_t w = width + 1; w + 1 < (size_t)bar_cols && o + 32 < sizeof out; w++) out[o++] = ' ';
     o += (size_t)snprintf(out + o, sizeof out - o, "\033[0m\0338");

@@ -461,6 +461,19 @@ int term_text_cells(const char *s) {
     return c;
 }
 
+// The status bar: the rightmost fields go first, and the bar never reaches the last cell, so it never wraps whatever the fields hold.
+int term_bar_fit(char f[][96], int n, int cols, int *used) {
+    int width = 0, k = 0;
+    for (int i = 0; i < n; i++) {
+        const int sep = i ? 3 : 0, cw = term_text_cells(f[i]);
+        if (width + sep + cw + 2 > cols) break;
+        width += sep + cw;
+        k++;
+    }
+    if (used) *used = width;
+    return k;
+}
+
 int term_u8dec(const unsigned char *p, size_t n, uint32_t *cp) { return u8dec(p, n, cp); }
 int term_cpw(uint32_t cp) { return cpw(cp); }
 

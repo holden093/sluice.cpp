@@ -14,6 +14,7 @@ int term_geometry(int *rows, int *cols); // the window size of stdout; 0 when un
 int term_winsize(int *rows, int *cols);  // the window size of stdout as reported (0 0 included); 0 when the ioctl fails
 char *term_clean(const char *s, size_t n, int multiline, int max_cells); // outside text made safe for the terminal (controls, DEL, C1, invalid UTF-8 -> U+FFFD), cut to max_cells (> 0) on a character boundary; malloc'd
 int term_text_cells(const char *s);  // the width in cells of such text
+int term_bar_fit(char f[][96], int n, int cols, int *used); // how many of the first n status-bar fields fit in cols cells (a space before, ' | ' between, a space after; cells, not bytes); *used: their width without the two end spaces
 int term_u8dec(const unsigned char *p, size_t n, uint32_t *cp); // length of the UTF-8 sequence at p (1-4) and its code point, 0 incomplete, -1 invalid
 int term_cpw(uint32_t cp);               // display width of a code point: 0, 1 or 2
 typedef struct { int last_emoji, joined; } term_wstate; // start every logical line as {0, 0}
