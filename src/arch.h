@@ -19,6 +19,7 @@ typedef struct {
     uint32_t n_block;     // blocks in the file, the MTP block included
     uint32_t n_mtp;       // MTP blocks at the end of n_block
     uint32_t attn_every;  // every attn_every-th layer is full attention, the rest are recurrent
+    int gdn_gate_sigmoid; // the gated DeltaNet output norm gates with sigmoid(z) instead of silu(z) (qwen4exp)
     // qwen4exp (src/arch_qwen4exp.c): hyper-connections, the sparse-attention indexer, the n-gram (PLE) embedding. Zero in every other architecture.
     struct {
         int hc, hc_rank;                     // residual streams, bottleneck rank of the mixers
@@ -87,6 +88,8 @@ struct arch_desc {
     int (*check)(const arch_desc *d, const gguf *g, const arch_params *p, char *err, size_t errsz, FILE *report);
     // Optional: the forward pass of this architecture is not built yet: model_load checks the file (check), reports and stops with this message.
     const char *not_ready;
+    // Optional, with not_ready: the name of an environment variable that lets model_load go on anyway (a test switch for a forward that is not finished; the run prints a warning).
+    const char *not_ready_switch;
     // The draft operations, or NULL (no drafting).
     const struct draft_ops *draft;
 };

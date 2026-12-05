@@ -11,6 +11,8 @@
 //   --floor X       (default 1e-6) ... plus this much (the noise is zero for identical dumps)
 //   --cut L         the per-layer limits apply to the layers 0..L only (default: every layer)
 //   --margin M      (default 0.05) routing and top-token shares may fall M below the noise's
+//   --layers-only   judge the layers (per-layer deviation and routing share, layers 0..cut) only: the logits files are not read and the output checks are left out (a test run whose
+//                   later layers are not finished, Q4.4: the n-gram layer is a stub)
 //
 // Report (always): the legacy lines (routing match as exact sets, min layer cosine over rows of n_embd, min logit cosine, top token match, max |logit diff|),
 // the layer table by row, then
@@ -103,6 +105,8 @@ template <class T> static std::map<int, std::vector<const T *>> by_layer(const s
     return m;
 }
 
+static bool layers_only = false;
+
 static metrics measure(const std::string &a, const std::string &b, size_t nv, size_t ne, size_t nr, size_t streams, bool quiet) {
     metrics m;
     const size_t tl = ne * streams;
@@ -143,9 +147,10 @@ static metrics measure(const std::string &a, const std::string &b, size_t nv, si
     }
 
     // logits per position
-    const auto ga = load<float>(a + ".logits"), gb = load<float>(b + ".logits");
+    if (layers_only) m.top = 1;
+    const auto ga = layers_only ? std::vector<float>() : load<float>(a + ".logits"), gb = layers_only ? std::vector<float>() : load<float>(b + ".logits");
     if (ga.size() != gb.size()) { printf("FAIL: logits length %zu differs from %zu\n", ga.size(), gb.size()); exit(1); }
-    const size_t steps = ga.size() / nv;
+    const size_t steps = layers_only ? 0 : ga.size() / nv;
     std::vector<double> kl, dl;
     size_t top_same = 0;
     double logit_cos = 1.0, maxabs = 0;
@@ -173,14 +178,16 @@ static metrics measure(const std::string &a, const std::string &b, size_t nv, si
         }
         kl.push_back(std::max(k, 0.0));
     }
-    std::sort(kl.begin(), kl.end());
-    std::sort(dl.begin(), dl.end());
-    m.positions = steps;
-    m.kl_med = kl[kl.size() / 2];
-    m.kl_max = kl.back();
-    m.dl_med = dl[dl.size() / 2];
-    m.dl_max = dl.back();
-    m.top = (double)top_same / (double)steps;
+    if (!layers_only) {
+        std::sort(kl.begin(), kl.end());
+        std::sort(dl.begin(), dl.end());
+        m.positions = steps;
+        m.kl_med = kl[kl.size() / 2];
+        m.kl_max = kl.back();
+        m.dl_med = dl[dl.size() / 2];
+        m.dl_max = dl.back();
+        m.top = (double)top_same / (double)steps;
+    }
 
     // routing: the groups of a layer are its tokens, in the order of the dump
     const auto ea = load<int32_t>(a + ".experts"), eb = load<int32_t>(b + ".experts");
@@ -239,7 +246,7 @@ static metrics measure(const std::string &a, const std::string &b, size_t nv, si
 }
 
 int main(int argc, char **argv) {
-    if (argc < 6) { fprintf(stderr, "usage: ref_compare A B n_vocab n_embd n_routed [--streams S] [--noise N] [--factor F] [--floor X] [--cut L] [--margin M]\n"); return 2; }
+    if (argc < 6) { fprintf(stderr, "usage: ref_compare A B n_vocab n_embd n_routed [--streams S] [--noise N] [--factor F] [--floor X] [--cut L] [--margin M] [--layers-only]\n"); return 2; }
     const std::string A = argv[1], B = argv[2];
     const size_t nv = (size_t)atol(argv[3]), ne = (size_t)atol(argv[4]), nr = (size_t)atol(argv[5]);
     size_t streams = 1;
@@ -254,6 +261,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--floor")) floor_ = atof(val());
         else if (!strcmp(argv[i], "--cut")) cut = atol(val());
         else if (!strcmp(argv[i], "--margin")) margin = atof(val());
+        else if (!strcmp(argv[i], "--layers-only")) layers_only = true;
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (!streams) streams = 1;
@@ -300,12 +308,14 @@ int main(int argc, char **argv) {
         snprintf(w, sizeof w, "layer %d routing share <= 1 differing", kv.first);
         check(w, kv.second, it->second - margin, kv.second >= it->second - margin);
     }
+    if (!layers_only) {
     check("KL median", t.kl_med, factor * n.kl_med + floor_, t.kl_med <= factor * n.kl_med + floor_);
     check("KL max", t.kl_max, factor * n.kl_max + floor_, t.kl_max <= factor * n.kl_max + floor_);
     check("1-logit cosine median", t.dl_med, factor * n.dl_med + floor_, t.dl_med <= factor * n.dl_med + floor_);
     check("1-logit cosine max", t.dl_max, factor * n.dl_max + floor_, t.dl_max <= factor * n.dl_max + floor_);
     check("top token share (floor)", t.top, n.top - margin, t.top >= n.top - margin);
     check("routing share with <= 1 differing", t.route_le1, n.route_le1 - margin, t.route_le1 >= n.route_le1 - margin);
+    }
     printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

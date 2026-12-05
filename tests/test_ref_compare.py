@@ -255,5 +255,23 @@ case("kl_max", "KL max", (vec, experts, lg_bump({0}, 0.05)), (vec, experts, lg_s
 case("dl_median", "1-logit cosine median", (vec, experts, lg_shift({0, 1}, 0.3)), (vec, experts, lg_shift({2}, 3.0)))
 case("dl_max", "1-logit cosine max", (vec, experts, lg_shift({0}, 0.3)), BASE)
 case("top_token", "top token share", (vec, experts, lg_swap_top({0})), BASE)
+# --layers-only: no .logits file is read and no output check is in the verdict; the layer limits and the per-layer routing share still are. Copies of ref, same and pert
+# without their logits files: the perturbed dump fails on its layer, the identical one passes, and nothing mentions KL or the top token.
+import shutil
+lo_dir = os.path.join(work, "layers_only")
+os.makedirs(lo_dir, exist_ok=True)
+lo = {}
+for nm, src in (("ref", ref), ("same", same), ("pert", pert)):
+    lo[nm] = os.path.join(lo_dir, nm)
+    for ext in (".layers", ".layers.idx", ".experts"):
+        shutil.copy(src + ext, lo[nm] + ext)
+rc, out = run(lo["same"], lo["ref"], "--noise", lo["same"], "--layers-only")
+need(rc == 0 and out.rstrip().endswith("PASS") and "KL" not in out.split("--- verdict")[1] and "top token" not in out.split("--- verdict")[1], "--layers-only: identical dumps pass without logits files, no output check in the verdict", out)
+rc, out = run(lo["pert"], lo["ref"], "--noise", lo["same"], "--layers-only")
+need(rc == 1 and out.rstrip().endswith("FAIL") and re.search(r"layer 1 p1 deviation +1\.0000e\+00 .* FAIL", out) and "KL" not in out.split("--- verdict")[1], "--layers-only: a layer over its limit fails", out)
+rc, out = run(lo["pert"], lo["ref"], "--noise", lo["same"], "--layers-only", "--cut", "0")
+need(rc == 0 and out.rstrip().endswith("PASS") and "layer 1 p1 deviation" not in out and "layer 0 p1 deviation" in out, "--layers-only --cut 0 judges layer 0 only (the perturbation is in layer 1, and the logits are not judged: PASS)", out)
+n_cases += 3
+
 print("ref_compare: %d verdict checks, each failing alone" % n_cases)
 print("ref_compare: PASS")

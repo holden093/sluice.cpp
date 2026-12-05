@@ -134,6 +134,10 @@ const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
 
 // 1 when a GPU kernel set and the layer schedule fit the model; else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
+    if (m->hc) {
+        snprintf(why, cap, "its hyper-connection layers have no GPU kernels yet (Q4.8)");
+        return 0;
+    }
     if (m->embd_type != T_Q8_0 && m->embd_type != T_F32) { // (T_F32 = 0: a model struct that was never loaded, in the kernel-set tests)
         snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not read yet (Q4.8)", m->embd_type);
         return 0;
@@ -263,13 +267,22 @@ static int pool_slots(const model *m, int i, size_t bytes, size_t slot_bytes) {
 
 static void ensure_snapshots(model *m, int n_keep);
 static int attn_group_padded(const model *m);
+// The mixers of a hyper-connection layer: down_inject has the bottleneck rows then one inject row per stream, up maps the bottleneck back to the streams.
+static void q4_check_hc(const model *m, const layer *l, int il) {
+    const int hcd = m->hc * m->n_embd;
+    const matrix *down[2] = {&l->hc_attn_down, &l->hc_ffn_down}, *up[2] = {&l->hc_attn_up, &l->hc_ffn_up};
+    for (int i = 0; i < 2; i++)
+        if (down[i]->n_in != hcd || down[i]->n_out != m->hc_rank + m->hc || up[i]->n_in != m->hc_rank || up[i]->n_out != hcd)
+            die("layer %d: a hyper-connection mixer has shape %d x %d and %d x %d, expected %d x %d and %d x %d", il, down[i]->n_in, down[i]->n_out, up[i]->n_in, up[i]->n_out, hcd, m->hc_rank + m->hc, m->hc_rank, hcd);
+}
+
 model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (p->draft_max > MODEL_MAX_DRAFT) die("draft_max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", p->draft_max, MODEL_MAX_DRAFT);
     // The architecture first: an unknown one is refused before anything is allocated.
     char arch_err[256];
     const arch_desc *arch = p->arch_override ? p->arch_override : arch_from_gguf(g, arch_err, sizeof arch_err);
     if (!arch) die("%s", arch_err);
-    arch_params ap;
+    arch_params ap = {0}; // every field zero for an architecture that does not set it (the qwen4exp ones in q4, gdn_gate_sigmoid)
     arch->read_params(arch, g, &ap);
     // Drafting is optional per architecture: without draft ops, or without the blocks they need, --draft-max > 0 is refused (not clamped to 0). Before the
     // thread pool, the file and any allocation.
@@ -287,7 +300,11 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         char cerr[512];
         if (!arch->check(arch, g, &ap, cerr, sizeof cerr, stderr)) die("%s: %s", path, cerr);
     }
-    if (arch->not_ready) die("%s: %s", path, arch->not_ready);
+    if (arch->not_ready) {
+        // A test switch (read once here) lets the unfinished forward run, for the layer tests; the results are not those of the model, so it says so.
+        if (!arch->not_ready_switch || !getenv(arch->not_ready_switch)) die("%s: %s", path, arch->not_ready);
+        fprintf(stderr, "WARNING: %s is set: running the unfinished %s forward (%s); its output is wrong\n", arch->not_ready_switch, arch->name, arch->not_ready);
+    }
 #ifdef SLUICE_SYCL
     // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are pieces: locked
     // anonymous mappings imported once (map_shared); without one this is the plain map_locked behavior.
@@ -320,6 +337,10 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->rms_eps = ap.rms_eps;
     m->freq_base = ap.freq_base;
     m->n_rot = ap.n_rot;
+    m->hc = ap.q4.hc;
+    m->hc_rank = ap.q4.hc_rank;
+    m->ple_layer = ap.q4.hc ? ap.q4.ple_layer : -1;
+    m->gdn_gate_sigmoid = ap.gdn_gate_sigmoid;
     const uint32_t n_mtp = ap.n_mtp;
     m->n_layer = (int)(ap.n_block - n_mtp);
     if (m->n_used < 1 || m->n_used > m->n_expert) die("%s: experts used per token is %d, the model has %d experts", path, m->n_used, m->n_expert);
@@ -383,12 +404,23 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     expert_layer_spec *specs = xcalloc((size_t)m->n_load, sizeof *specs);
 #define F32(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), l->field = load_f32(m, fd, g, buf))
 #define MAT(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, fd, g, buf, &l->field))
+#define MAT_INTO(var, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, fd, g, buf, &(var)))
 
     for (int il = 0; il < m->n_load; il++) {
         layer *l = &m->layers[il];
         l->recurrent = il != m->head && layer_kind[il] == ARCH_KIND_GDN;
-        F32(attn_norm, ARCH_T_ATTN_NORM);
-        F32(post_norm, ARCH_T_POST_NORM);
+        if (m->hc) {
+            F32(hc_attn_norm, ARCH_T_HC_ATTN_NORM);
+            F32(hc_ffn_norm, ARCH_T_HC_FFN_NORM);
+            MAT(hc_attn_down, ARCH_T_HC_ATTN_DOWN_INJECT);
+            MAT(hc_attn_up, ARCH_T_HC_ATTN_UP);
+            MAT(hc_ffn_down, ARCH_T_HC_FFN_DOWN_INJECT);
+            MAT(hc_ffn_up, ARCH_T_HC_FFN_UP);
+            q4_check_hc(m, l, il);
+        } else {
+            F32(attn_norm, ARCH_T_ATTN_NORM);
+            F32(post_norm, ARCH_T_POST_NORM);
+        }
         MAT(gate_inp, ARCH_T_GATE_INP);
         MAT(gate_shexp, ARCH_T_GATE_SHEXP);
         MAT(up_shexp, ARCH_T_UP_SHEXP);
@@ -396,10 +428,22 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         MAT(gate_inp_shexp, ARCH_T_GATE_INP_SHEXP);
 
         if (l->recurrent) {
-            MAT(wqkv, ARCH_T_SSM_QKV);
-            MAT(wqkv_gate, ARCH_T_SSM_GATE);
-            MAT(ssm_beta, ARCH_T_SSM_BETA);
-            MAT(ssm_alpha, ARCH_T_SSM_ALPHA);
+            if (m->hc) {
+                // The merged projections are views of one tensor: qkv rows then the z gate rows; beta rows then alpha rows.
+                matrix both;
+                MAT_INTO(both, ARCH_T_ATTN_QKV_GATE);
+                const int n_qkv = m->ssm_inner + 2 * m->ssm_groups * m->ssm_state;
+                if (both.n_out != n_qkv + m->ssm_inner) die("layer %d: attn_qkv_gate has %d rows, expected %d + %d", il, both.n_out, n_qkv, m->ssm_inner);
+                model_q4_split_rows(&both, n_qkv, &l->wqkv, &l->wqkv_gate);
+                MAT_INTO(both, ARCH_T_SSM_BETA_ALPHA);
+                if (both.n_out != 2 * m->ssm_vheads) die("layer %d: ssm_beta_alpha has %d rows, expected 2 x %d", il, both.n_out, m->ssm_vheads);
+                model_q4_split_rows(&both, m->ssm_vheads, &l->ssm_beta, &l->ssm_alpha);
+            } else {
+                MAT(wqkv, ARCH_T_SSM_QKV);
+                MAT(wqkv_gate, ARCH_T_SSM_GATE);
+                MAT(ssm_beta, ARCH_T_SSM_BETA);
+                MAT(ssm_alpha, ARCH_T_SSM_ALPHA);
+            }
             MAT(ssm_out, ARCH_T_SSM_OUT);
             F32(ssm_conv1d, ARCH_T_SSM_CONV1D);
             F32(ssm_dt, ARCH_T_SSM_DT);
@@ -456,6 +500,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     }
 #undef F32
 #undef MAT
+#undef MAT_INTO
 
     // The state of every slot, by the kind's descriptor (src/state.c).
     for (int i = 0; i <= m->n_slots; i++) {
@@ -466,7 +511,13 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         m->n_recurrent += ops->recurrent;
     }
 
-    m->output_norm = load_f32(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT_NORM));
+    if (m->hc) {
+        m->out_hc_norm = load_f32(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_NORM));
+        load_matrix(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_DOWN), &m->out_hc_down);
+        load_matrix(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_UP), &m->out_hc_up);
+    } else {
+        m->output_norm = load_f32(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT_NORM));
+    }
     load_matrix(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT), &m->output);
     if (m->draft) m->draft->load(m, fd, g, p->n_ubatch);
 
@@ -1412,6 +1463,22 @@ static void conv_task(void *arg, int task, int thread) {
 
 static float softplus(float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
 
+// The Gated DeltaNet output norm: per head, rms_norm(o) * ssm_norm, times the gate of z (silu(z) in qwen35moe, sigmoid(z) in qwen4exp: arch flag gdn_gate_sigmoid).
+// attn and z are [n][vheads][state]; z is overwritten by its gate.
+static void gdn_gated_norm(model *m, const float *ssm_norm, float *attn, float *z, int n) {
+    const int S = m->ssm_state, V = m->ssm_vheads;
+    if (m->gdn_gate_sigmoid) vec_sigmoid(n * m->ssm_inner, z, z);
+    else vec_silu(n * m->ssm_inner, z, z);
+    for (int t = 0; t < n; t++) {
+        for (int h = 0; h < V; h++) {
+            float *o = attn + ((size_t)t * (size_t)V + (size_t)h) * (size_t)S;
+            const float *zh = z + ((size_t)t * (size_t)V + (size_t)h) * (size_t)S;
+            rms_norm_mul(S, o, o, ssm_norm, m->rms_eps);
+            for (int j = 0; j < S; j++) o[j] *= zh[j];
+        }
+    }
+}
+
 static void attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out) {
     const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads;
     const int channels = m->ssm_inner + 2 * G * S;
@@ -1467,15 +1534,7 @@ static void attn_linear(model *m, layer *l, slot_state *st, const float *x, int 
     m->t.deltanet_update += now_sec() - t_update;
 
     // Gated norm per head, then output projection.
-    vec_silu(n * m->ssm_inner, z, z);
-    for (int t = 0; t < n; t++) {
-        for (int h = 0; h < V; h++) {
-            float *o = attn + ((size_t)t * (size_t)V + (size_t)h) * (size_t)S;
-            const float *zh = z + ((size_t)t * (size_t)V + (size_t)h) * (size_t)S;
-            rms_norm_mul(S, o, o, l->ssm_norm, m->rms_eps);
-            for (int j = 0; j < S; j++) o[j] *= zh[j];
-        }
-    }
+    gdn_gated_norm(m, l->ssm_norm, attn, z, n);
     mat_mul(m, &l->ssm_out, attn, n, out);
 }
 
@@ -2241,6 +2300,14 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
 
     size_t mark_base = m->arena_used;
 
+    if (m->hc) { // qwen4exp: the residual is hc streams; its forward is in model_qwen4.c and ends with the head mixer
+        m->h = model_q4_forward(m, cur, n, n_output, n_keep, pos0);
+        m->n_h = n_output;
+        m->n_past += n;
+        m->n_kv_valid = m->n_past;
+        return;
+    }
+
     // The schedule, one visit per entry; the last visit is the one cropped to the output rows. One call per visit (one per layer and batch) runs the
     // whole layer of the entry's kind.
     for (int si = 0; si < m->n_sched; si++) {
@@ -2426,3 +2493,11 @@ void model_decode(model *m, const int *tokens, int n, float *logits_out) {
     }
     m->draft->decode(m, tokens, n, logits_out);
 }
+
+void *model_arena_alloc(model *m, size_t n) { return arena_alloc(m, n); }
+void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out) { mat_mul(m, w, in, n, out); }
+void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps) { rms_norm_mul(dim, y, x, w, eps); }
+void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out) { attn_linear(m, l, st, x, n, n_keep, out); }
+void model_attn_full(model *m, layer *l, slot_state *st, const float *x, int n, int pos0, float *out) { attn_full(m, l, st, x, n, pos0, out); }
+void model_ffn(model *m, layer *l, int il, int si, const float *x, int n, float *out) { ffn(m, l, il, si, x, n, out); }
+void model_gdn_gated_norm(model *m, const float *ssm_norm, float *attn, float *z, int n) { gdn_gated_norm(m, ssm_norm, attn, z, n); }

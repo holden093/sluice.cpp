@@ -466,3 +466,6 @@ include(cmake/tr1.cmake)
 
 # Q4.2: the qwen4exp descriptor, the new types and the loader tests (cmake/q4_2.cmake).
 include(cmake/q4_2.cmake)
+
+# Q4.4: the qwen4exp CPU forward and its tests (cmake/q4_4.cmake).
+include(cmake/q4_4.cmake)

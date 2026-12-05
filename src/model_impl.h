@@ -81,6 +81,9 @@ void *model_res_alloc(model *m, size_t n);
 typedef struct {
     int recurrent; // the layer's kind is Gated DeltaNet (its visits keep recurrent state); else full attention (KV cells)
     float *attn_norm, *post_norm;
+    // qwen4exp: the hyper-connection mixers of the attention and the FFN block (down_inject: 256 down rows then the 4 inject rows), norms [hc][n_embd]
+    float *hc_attn_norm, *hc_ffn_norm;
+    matrix hc_attn_down, hc_attn_up, hc_ffn_down, hc_ffn_up;
 
     // Linear attention (Gated DeltaNet)
     matrix wqkv, wqkv_gate, ssm_beta, ssm_alpha, ssm_out;
@@ -135,6 +138,10 @@ struct model {
     layer *layers;
     float *output_norm;
     matrix output;
+    // qwen4exp (hc > 0): residual streams, bottleneck rank, the head mixer that stands in for the output norm, the n-gram layer (-1: none)
+    int hc, hc_rank, ple_layer, gdn_gate_sigmoid;
+    float *out_hc_norm;
+    matrix out_hc_down, out_hc_up;
     // One pool per expert size, since a cache has a single slot size.
     expert_cache **caches;
     int n_caches;
@@ -234,3 +241,29 @@ typedef struct draft_ops {
     const float *(*pending)(const model *m);
     void (*decode)(model *m, const int *tokens, int n, float *logits_out); // model_decode with the head kept in step
 } draft_ops;
+
+// The CPU operators the qwen4exp forward (src/model_qwen4.c) shares with the core (model.c).
+void *model_arena_alloc(model *m, size_t n);
+void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out);
+void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps);
+void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out);
+void model_attn_full(model *m, layer *l, slot_state *st, const float *x, int n, int pos0, float *out);
+void model_gdn_gated_norm(model *m, const float *ssm_norm, float *attn, float *z, int n);
+void model_ffn(model *m, layer *l, int il, int si, const float *x, int n, float *out);
+
+// qwen4exp forward (model_qwen4.c). The residual is [n][hc][n_embd] floats, one row of hc streams per token.
+// model_q4_forward runs every layer on the embeddings emb [n][n_embd] and returns the head mixer's output for the last n_output tokens ([n_output][n_embd], in the arena).
+float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_keep, int pos0);
+// A tap sees a named intermediate tensor of a layer (the names of the reference's dumps: hc_norm, hc_inject, hc_gate, hc_mixed, hc_combine, l_last); width floats per token.
+typedef void (*q4_tap_fn)(void *ctx, const char *name, int il, const float *data, int n_tokens, int width);
+// One layer on its own: res ([n][hc][n_embd]) is its input and is replaced by its output; the attention mixer's tensors come first, then the FFN mixer's (the
+// same name twice, as in the reference's dump). crop: leading rows the MoE block does not compute (0 except in the last layer of a batch). The layer's state (conv/DeltaNet or KV cells) must be fresh (pos0 = 0) unless the caller chains layers.
+void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop, q4_tap_fn tap, void *tap_ctx);
+// The residual at the start of a forward: the embedding repeated over the streams.
+void model_q4_embed_rows(model *m, const int *tokens, int n, float *out);
+// The hyper-connection operators, exported for the unit test (tests/test_q4_ops.c): x [n][hc][n_embd] -> mixed [n][n_embd] and, with n_inject = hc, inject [n][hc];
+// n_inject = 0 is the head mixer. The combine adds block [n][n_embd] to every stream of res, weighted by 2 * sigmoid(inject).
+void model_q4_hc_mix(model *m, int il, const float *x, int n, const float *w_norm, const matrix *down, const matrix *up, int n_inject, float *mixed, float *inject, q4_tap_fn tap, void *tap_ctx);
+void model_q4_hc_combine(model *m, float *res, const float *block, const float *inject, int n);
+// Two matrices over the first n_first rows of a merged projection and over the rest (the same memory).
+void model_q4_split_rows(const matrix *both, int n_first, matrix *first, matrix *second);

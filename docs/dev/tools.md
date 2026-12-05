@@ -56,3 +56,5 @@ Three measurement tools. They only read: the `--stats` block and the timing swit
 `sweep_power.sh` is root only through the user (`sudo`, started by the user); during the run it writes only the PL1/PL2 `power_limit_uw` files of the two RAPL zones; the originals (all constraints' power limits, time windows and `enabled`) are saved in a root-owned directory under `/var/lib/sluice-sweep` and the restore, on exit or by `sweep_restore.sh`, writes all of them back (PL4, time windows and enabled included).
 
 Results: a timestamped directory under the script's results root (`--results DIR`, else `SWEEP_RESULTS`, else its default under the unpublished working-notes tree; the run prints it); recommended settings: `docs/runbook/README.md` section 11.
+
+`tools/q4_layers_idx.py PREFIX N_LAYER N_EMBD CALLS` writes the `PREFIX.layers.idx` that `ref_compare` needs next to a `--dump-layers` file of a qwen4exp run (CALLS: the decode calls as `TOKENS[:OUTPUT_ROWS]`, e.g. `512,512,298`); it fails when the file size does not match the calls. Used by `tests/test_q4_forward.sh` ([testing.md](testing.md)).

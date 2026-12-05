@@ -153,7 +153,7 @@ int main(int argc, char **argv) {
     broken("a dropped tensor", (q4opts){.drop_tensor = 1}, NULL, "ffn_gate_inp");
     broken("wrong shape", (q4opts){.wrong_shape = 1}, NULL, "ssm_beta_alpha");
     broken("wrong type", (q4opts){.bad_type = 1}, NULL, "hc_attn_norm");
-    broken("a weight of a type the model does not use", (q4opts){.wrong_weight_type = 1}, NULL, "ffn_gate_shexp");
+    broken("a weight of a type the model does not use", (q4opts){.wrong_weight_type = 1}, NULL, "ffn_gate_shexp.weight has weight type F32 (0)");
     broken("an unknown tensor", (q4opts){.extra_tensor = 1}, NULL, "does not know");
     broken("too few n-gram rows", (q4opts){.wrong_ple_rows = 1}, NULL, "rows");
     broken("the table in part 1", (q4opts){.table_in_part1 = 1}, NULL, "part 1");

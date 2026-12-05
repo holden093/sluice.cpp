@@ -52,6 +52,7 @@ static void read_params(const arch_desc *d, const gguf *g, arch_params *o) {
     o->n_block = U32("block_count");
     o->n_mtp = gguf_find_kv(g, arch_key(d, k, sizeof k, "nextn_predict_layers")) ? U32("nextn_predict_layers") : 0;
     o->attn_every = U32("full_attention_interval");
+    o->gdn_gate_sigmoid = 1; // build_norm_gated: sigmoid(z), not silu(z)
     o->q4.hc = (int)U32("hyper_connection.count");
     o->q4.hc_rank = (int)U32("hyper_connection.low_rank");
     o->q4.idx_heads = (int)U32("attention.indexer.head_count");
@@ -147,6 +148,24 @@ typedef struct {
     int in_mtp;
 } ck;
 
+// The name of a GGML type for a message; the number alone for a type this file does not name.
+static const char *type_name(uint32_t t) {
+    switch (t) {
+        case T_F32: return "F32";
+        case T_F16: return "F16";
+        case T_BF16: return "BF16";
+        case T_Q8_0: return "Q8_0";
+        case T_Q3_K: return "Q3_K";
+        case T_Q4_K: return "Q4_K";
+        case T_Q5_K: return "Q5_K";
+        case T_Q6_K: return "Q6_K";
+        case T_IQ3_S: return "IQ3_S";
+        case T_IQ4_XS: return "IQ4_XS";
+        case T_IQ4_NL: return "IQ4_NL";
+        default: return "an unknown type";
+    }
+}
+
 static int type_ok(uint32_t t, const uint32_t *allowed) {
     for (; *allowed != 0xffffffffu; allowed++)
         if (*allowed == t) return 1;
@@ -175,7 +194,7 @@ static int want(ck *c, const char *name, int nd, int64_t a, int64_t b, int64_t e
             return 0;
         }
     }
-    if (!type_ok(t->type, types) && types[0] != 0xffffffffu) { snprintf(c->err, c->errsz, "tensor %s has weight type %u, which this model does not use there", name, t->type); return 0; }
+    if (!type_ok(t->type, types) && types[0] != 0xffffffffu) { snprintf(c->err, c->errsz, "tensor %s has weight type %s (%u), which this model does not use there", name, type_name(t->type), t->type); return 0; }
     if (t->size == 0) { snprintf(c->err, c->errsz, "tensor %s has a type the loader cannot size (%u)", name, t->type); return 0; }
     c->n_seen++;
     if (c->in_mtp) c->bytes_mtp += t->size;
@@ -297,6 +316,7 @@ const arch_desc arch_qwen4exp = {
     .build_schedule = build_schedule,
     .streamed = streamed,
     .check = check,
-    .not_ready = "qwen4exp forward not implemented yet (Q4.4 and later): the file loads and checks, this version cannot run it",
+    .not_ready = "qwen4exp forward not implemented yet (Q4.5 and later: the n-gram layer is missing): the file loads and checks, this version cannot run it",
+    .not_ready_switch = "SLUICE_TEST_QWEN4_STUB",
     .draft = NULL,
 };
