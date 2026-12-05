@@ -134,6 +134,10 @@ const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
 
 // 1 when a GPU kernel set and the layer schedule fit the model; else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
+    if (m->embd_type != T_Q8_0 && m->embd_type != T_F32) { // (T_F32 = 0: a model struct that was never loaded, in the kernel-set tests)
+        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not read yet (Q4.8)", m->embd_type);
+        return 0;
+    }
     if (!sched_is_identity(m)) {
         snprintf(why, cap, "its layer schedule is not each layer once, in order, which is all the GPU backend runs");
         return 0;
@@ -278,6 +282,12 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             die("--draft-max needs a model with %s, found %u", need, ap.n_mtp);
         }
     }
+    // An architecture whose file can be checked has it checked here, and one whose forward pass is not built yet stops after the check and the memory report (qwen4exp, Q4.2).
+    if (arch->check) {
+        char cerr[512];
+        if (!arch->check(arch, g, &ap, cerr, sizeof cerr, stderr)) die("%s: %s", path, cerr);
+    }
+    if (arch->not_ready) die("%s: %s", path, arch->not_ready);
 #ifdef SLUICE_SYCL
     // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are pieces: locked
     // anonymous mappings imported once (map_shared); without one this is the plain map_locked behavior.
@@ -321,7 +331,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 
     char buf[128];
     const gguf_tensor *embd = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_TOKEN_EMBD));
-    if (embd->type != T_Q8_0) die("%s: expected Q8_0", buf);
+    if (embd->type != T_Q8_0 && embd->type != T_Q5_K) die("%s: expected Q8_0 or Q5_K, found type %u", buf, embd->type);
+    m->embd_type = embd->type;
     m->n_vocab = (int)embd->ne[1];
     m->embd_fd = fd;
     m->embd_off = embd->offset;
@@ -2224,7 +2235,7 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
     for (int t = 0; t < n; t++) {
         m->kv_tokens[pos0 + t] = tokens[t];
         read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
-        q8_0_decode_row(row_buf, cur + (size_t)t * (size_t)D, D);
+        quant_decode_row(m->embd_type, row_buf, cur + (size_t)t * (size_t)D, D);
     }
     m->t.embed += now_sec() - t_stage;
 
@@ -2292,7 +2303,7 @@ static void mtp_forward(model *m, const int *tokens, const float *h_in, int n, f
     float *embd = arena_alloc(m, (size_t)D * 4);
     for (int t = 0; t < n; t++) {
         read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
-        q8_0_decode_row(row_buf, embd, D);
+        quant_decode_row(m->embd_type, row_buf, embd, D);
         float *row = concat + (size_t)t * (size_t)D * 2;
         rms_norm_mul(D, row, embd, m->enorm, m->rms_eps);
         rms_norm_mul(D, row + D, h_in + (size_t)t * (size_t)D, m->hnorm, m->rms_eps);

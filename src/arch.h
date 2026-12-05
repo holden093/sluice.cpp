@@ -4,6 +4,7 @@
 #pragma once
 #include "gguf.h"
 
+#include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -18,6 +19,17 @@ typedef struct {
     uint32_t n_block;     // blocks in the file, the MTP block included
     uint32_t n_mtp;       // MTP blocks at the end of n_block
     uint32_t attn_every;  // every attn_every-th layer is full attention, the rest are recurrent
+    // qwen4exp (src/arch_qwen4exp.c): hyper-connections, the sparse-attention indexer, the n-gram (PLE) embedding. Zero in every other architecture.
+    struct {
+        int hc, hc_rank;                     // residual streams, bottleneck rank of the mixers
+        int idx_heads, idx_dim, idx_top_k;   // indexer query heads, key width, token budget
+        int compress[64];                    // per block: the indexer's block size (0: no indexer)
+        int is_attn[64];                     // per block: 1 for a full-attention block (recurrent_layers false)
+        int ple_layer, ple_ngram, ple_heads, ple_conv, ple_eos, ple_image, ple_row; // n-gram embedding: the layer, n-gram size, heads per n-gram, conv kernel, token ids, row width
+        uint64_t ple_mult[8];                // layer_multipliers, one per n-gram position
+        uint64_t ple_off[16], ple_vocab[16]; // per head: first row and number of rows
+        int ple_n_heads;                     // (ngram - 1) * heads
+    } q4;
 } arch_params;
 
 // The tensors a model is made of. Per-layer ones are named by the layer index passed to the resolver.
@@ -30,6 +42,13 @@ typedef enum {
     ARCH_T_SSM_CONV1D, ARCH_T_SSM_DT, ARCH_T_SSM_A, ARCH_T_SSM_NORM,
     ARCH_T_ATTN_Q, ARCH_T_ATTN_K, ARCH_T_ATTN_V, ARCH_T_ATTN_OUT, ARCH_T_Q_NORM, ARCH_T_K_NORM,
     ARCH_T_MTP_EH_PROJ, ARCH_T_MTP_ENORM, ARCH_T_MTP_HNORM, ARCH_T_MTP_SHARED_HEAD_NORM,
+    // qwen4exp: merged projections, hyper-connection mixers, the indexer, the n-gram layer, the MTP head's mixer
+    ARCH_T_ATTN_QKV_GATE, ARCH_T_SSM_BETA_ALPHA,
+    ARCH_T_HC_ATTN_NORM, ARCH_T_HC_ATTN_DOWN_INJECT, ARCH_T_HC_ATTN_UP, ARCH_T_HC_FFN_NORM, ARCH_T_HC_FFN_DOWN_INJECT, ARCH_T_HC_FFN_UP,
+    ARCH_T_OUT_HC_NORM, ARCH_T_OUT_HC_DOWN, ARCH_T_OUT_HC_UP,
+    ARCH_T_IDX_Q_PROJ, ARCH_T_IDX_K_PROJ, ARCH_T_IDX_Q_NORM, ARCH_T_IDX_K_NORM,
+    ARCH_T_PLE_KEY, ARCH_T_PLE_VALUE, ARCH_T_PLE_CONV1D, ARCH_T_PLE_NORM_KEY, ARCH_T_PLE_NORM_QUERY, ARCH_T_PLE_NORM_CONV, ARCH_T_PLE_TABLE,
+    ARCH_T_MTP_HC_HEAD_NORM, ARCH_T_MTP_HC_HEAD_DOWN, ARCH_T_MTP_HC_HEAD_UP,
     ARCH_T_COUNT
 } arch_tensor;
 
@@ -63,6 +82,11 @@ struct arch_desc {
     int (*build_schedule)(const arch_desc *d, const arch_params *p, int n_layer, arch_step *out, char *err, size_t errsz);
     // True for tensors read from the file on demand (routed experts, embeddings) instead of being kept resident.
     int (*streamed)(const char *tensor_name);
+    // Optional: checks that the file has every tensor of the model, with the shapes and types the architecture expects, and no other (err names the first problem);
+    // writes one line of memory by kind to report when it is not NULL. Returns 1 when the file is complete.
+    int (*check)(const arch_desc *d, const gguf *g, const arch_params *p, char *err, size_t errsz, FILE *report);
+    // Optional: the forward pass of this architecture is not built yet: model_load checks the file (check), reports and stops with this message.
+    const char *not_ready;
     // The draft operations, or NULL (no drafting).
     const struct draft_ops *draft;
 };
@@ -88,3 +112,4 @@ int arch_schedule(const arch_desc *d, const arch_params *p, int n_layer, arch_st
 char *arch_tensor_name(const arch_desc *d, char *buf, size_t cap, int il, arch_tensor t);
 
 extern const arch_desc arch_qwen35moe;
+extern const arch_desc arch_qwen4exp;

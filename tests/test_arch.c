@@ -84,7 +84,7 @@ int main(void) {
     assert(!arch_find("llama") && !arch_find("") && !arch_find("qwen35moe2") && !arch_find("qwen35mo"));
     char list[64];
     arch_list(list, sizeof list);
-    assert(!strcmp(list, "qwen35moe"));
+    assert(!strcmp(list, "qwen35moe, qwen4exp"));
 
     // Key prefix.
     char key[96];

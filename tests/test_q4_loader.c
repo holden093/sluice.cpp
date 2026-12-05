@@ -1,0 +1,209 @@
+// Q4.2: the multi-file GGUF loader, the qwen4exp descriptor and the model_load stop, on synthetic two-part files (tests/synth_qwen4.h). No model.
+// Usage: test_q4_loader WORKDIR
+#include "synth_qwen4.h"
+
+#include "arch.h"
+#include "gguf.h"
+#include "model.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static const char *work;
+static int failures;
+
+#define CHECK(cond, ...) do { if (!(cond)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); failures++; } } while (0)
+
+// Runs fn in a child; returns the exit status and the child's stderr (at most cap bytes) in out.
+static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t cap) {
+    int fds[2];
+    assert(pipe(fds) == 0);
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(fds[1], 2);
+        close(fds[0]);
+        fn(arg);
+        _exit(0);
+    }
+    close(fds[1]);
+    size_t n = 0;
+    ssize_t r;
+    while (n + 1 < cap && (r = read(fds[0], out + n, cap - 1 - n)) > 0) n += (size_t)r;
+    out[n] = 0;
+    close(fds[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+static void open_only(const char *path) { gguf_close(gguf_open(path)); }
+
+static void load_model(const char *path) {
+    gguf *g = gguf_open(path);
+    model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 1};
+    model_load(path, g, &p);
+}
+
+static void load_model_mtp(const char *path) {
+    gguf *g = gguf_open(path);
+    model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 1, .mtp = 1, .draft_max = 2};
+    model_load(path, g, &p);
+}
+
+static char *path_of(const char *base, int n, int count) {
+    static char b[8][512];
+    static int k;
+    char *p = b[k++ % 8];
+    snprintf(p, 512, "%s/%s-%05d-of-%05d.gguf", work, base, n, count);
+    return p;
+}
+
+// descriptor check of a written model: returns 1 and the error text
+static int checked(const char *path, char *err, size_t cap) {
+    gguf *g = gguf_open(path);
+    const arch_desc *d = arch_from_gguf(g, err, cap);
+    assert(d);
+    arch_params p;
+    d->read_params(d, g, &p);
+    const int ok = d->check(d, g, &p, err, cap, NULL);
+    gguf_close(g);
+    return ok;
+}
+
+static int case_n;
+// One broken model: written, opened in a child; expects exit status 1 (or 0) and the text in the message.
+static void broken(const char *what, q4opts o, const char *want_open, const char *want_check) {
+    char base[32], path[512], out[2048], err[512];
+    snprintf(base, sizeof base, "m%d", ++case_n);
+    q4write(work, base, &o, path, NULL);
+    const int rc = in_child(open_only, path, out, sizeof out);
+    if (want_open) {
+        CHECK(rc == 1 && strstr(out, want_open), "%s: opening should die with '%s', got status %d: %s", what, want_open, rc, out);
+        return;
+    }
+    CHECK(rc == 0, "%s: opening failed: %s", what, out);
+    if (rc != 0) return;
+    const int ok = checked(path, err, sizeof err);
+    if (want_check) CHECK(!ok && strstr(err, want_check), "%s: the descriptor check should refuse with '%s', got ok=%d: %s", what, want_check, ok, err);
+    else CHECK(ok, "%s: the descriptor check refused: %s", what, err);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || argc > 3) { fprintf(stderr, "usage: test_q4_loader WORKDIR [qwen4 model part 1]\n"); return 2; }
+    work = argv[1];
+    mkdir(work, 0755);
+
+    // ---- a good model: two parts, offsets across parts
+    char path[512], out[4096], err[512];
+    q4model *m;
+    q4write(work, "good", &(q4opts){0}, path, &m);
+    gguf *g = gguf_open(path);
+    CHECK(g->n_parts == 2, "n_parts %d", g->n_parts);
+    CHECK(g->n_tensors == m->n, "tensors %d, written %d", g->n_tensors, m->n);
+    CHECK(strstr(gguf_part_path(g, 1), "-00002-of-00002.gguf") != NULL, "part path %s", gguf_part_path(g, 1));
+    int fd[2] = {open(gguf_part_path(g, 0), O_RDONLY), open(gguf_part_path(g, 1), O_RDONLY)};
+    assert(fd[0] >= 0 && fd[1] >= 0);
+    int n_checked[2] = {0, 0};
+    for (int i = 0; i < m->n; i++) {
+        const q4t *w = &m->t[i];
+        const gguf_tensor *t = gguf_find_tensor(g, w->name);
+        CHECK(t != NULL, "tensor %s not found", w->name);
+        if (!t) continue;
+        CHECK(t->part == w->part && t->size == w->size, "%s: part %d size %llu, written part %d size %zu", w->name, t->part, (unsigned long long)t->size, w->part, w->size);
+        // read a window of the tensor at its offset in the file of its part and compare with the bytes the writer derived from the name
+        const size_t len = w->size < 200 ? w->size : 200;
+        uint8_t buf[200];
+        const ssize_t got = pread(fd[t->part], buf, len, (off_t)t->offset);
+        int same = got == (ssize_t)len;
+        for (size_t j = 0; same && j < len; j++) same = buf[j] == q4byte(w->name, j);
+        CHECK(same, "%s: bytes at offset %llu of part %d differ from what was written", w->name, (unsigned long long)t->offset, t->part + 1);
+        n_checked[t->part]++;
+    }
+    CHECK(n_checked[1] == 1 && n_checked[0] == m->n - 1, "tensors by part: %d and %d", n_checked[0], n_checked[1]);
+    const gguf_tensor *tab = gguf_find_tensor(g, "per_layer_token_embd.weight");
+    CHECK(tab && tab->part == 1 && tab->type == T_IQ4_NL && tab->ne[0] == Q4S_PLE_ROW && tab->size == (uint64_t)Q4S_PLE_ROWS * 18, "the table is a tensor of part 2 with 18-byte rows");
+    close(fd[0]); close(fd[1]);
+    gguf_close(g);
+
+    // ---- the descriptor accepts it, with a report
+    {
+        g = gguf_open(path);
+        const arch_desc *d = arch_from_gguf(g, err, sizeof err);
+        CHECK(d && !strcmp(d->name, "qwen4exp"), "architecture: %s", d ? d->name : err);
+        arch_params p;
+        d->read_params(d, g, &p);
+        CHECK(p.q4.hc == 4 && p.q4.hc_rank == 256 && p.q4.ple_n_heads == 4 && p.q4.ple_vocab[3] == 1021 && p.q4.ple_off[3] == 3041 && p.q4.ple_mult[2] == 8052911324071ull, "q4 parameters read");
+        CHECK(p.q4.is_attn[3] && p.q4.is_attn[4] && !p.q4.is_attn[0] && p.q4.compress[3] == 4 && p.q4.compress[0] == 0, "layer kinds and compress ratios");
+        arch_step s[ARCH_MAX_STEPS];
+        const int n = arch_schedule(d, &p, (int)(p.n_block - p.n_mtp), s, err, sizeof err);
+        CHECK(n == 4 && s[3].kind == ARCH_KIND_ATTN && s[0].kind == ARCH_KIND_GDN, "schedule: %d entries (%s)", n, err);
+        char rep[1024];
+        FILE *f = fmemopen(rep, sizeof rep, "w");
+        const int ok = d->check(d, g, &p, err, sizeof err, f);
+        fclose(f);
+        CHECK(ok, "the good model is refused: %s", err);
+        CHECK(strstr(rep, "qwen4exp: ") && strstr(rep, "2 file(s)"), "report: %s", rep);
+        gguf_close(g);
+    }
+
+    // ---- broken models
+    broken("a dropped tensor", (q4opts){.drop_tensor = 1}, NULL, "ffn_gate_inp");
+    broken("wrong shape", (q4opts){.wrong_shape = 1}, NULL, "ssm_beta_alpha");
+    broken("wrong type", (q4opts){.bad_type = 1}, NULL, "hc_attn_norm");
+    broken("a weight of a type the model does not use", (q4opts){.wrong_weight_type = 1}, NULL, "ffn_gate_shexp");
+    broken("an unknown tensor", (q4opts){.extra_tensor = 1}, NULL, "does not know");
+    broken("too few n-gram rows", (q4opts){.wrong_ple_rows = 1}, NULL, "rows");
+    broken("the table in part 1", (q4opts){.table_in_part1 = 1}, NULL, "part 1");
+    broken("part 2 missing", (q4opts){.no_part2 = 1}, "part 2 is missing", NULL);
+    broken("a third part missing", (q4opts){.split_count = 3}, "part 3 is missing", NULL);
+    broken("part 2 with a wrong split.count", (q4opts){.split_count2 = 3}, "says it is one of 3 files, the first part says 2", NULL);
+    broken("part 2 with a wrong split.tensors.count", (q4opts){.tensors_count2 = 7}, "disagree on split.tensors.count", NULL);
+    broken("a wrong total of tensors in both parts", (q4opts){.tensors_count_both = 7}, "split.tensors.count says 7", NULL);
+    broken("wrong split.no", (q4opts){.split_no2 = 2}, "has split.no 2, expected 1", NULL);
+
+    // opening part 2 directly is refused with the name of the first part
+    {
+        const int rc = in_child(open_only, path_of("good", 2, 2), out, sizeof out);
+        CHECK(rc == 1 && strstr(out, "open the first part"), "part 2 opened directly: %d %s", rc, out);
+    }
+    // a split model with a name that has no part numbers
+    {
+        char renamed[512];
+        snprintf(renamed, sizeof renamed, "%s/renamed.gguf", work);
+        rename(path_of("good", 1, 2), renamed);
+        const int rc = in_child(open_only, renamed, out, sizeof out);
+        CHECK(rc == 1 && strstr(out, "the other parts cannot be found"), "renamed first part: %d %s", rc, out);
+        rename(renamed, path_of("good", 1, 2));
+    }
+
+    // ---- model_load: the file is checked, the memory is reported, and the run stops with a clear message
+    {
+        const int rc = in_child(load_model, path, out, sizeof out);
+        CHECK(rc == 1 && strstr(out, "qwen4exp: ") && strstr(out, "forward not implemented yet"), "model_load stop: %d %s", rc, out);
+        const char *rep = strstr(out, "qwen4exp: ");
+        const char *stop = strstr(out, "forward not implemented yet");
+        CHECK(rep && stop && rep < stop, "the memory report comes before the stop");
+        const int rc2 = in_child(load_model_mtp, path, out, sizeof out);
+        CHECK(rc2 == 1 && strstr(out, "--draft-max needs draft operations"), "--draft-max is refused for qwen4exp: %d %s", rc2, out);
+    }
+    {
+        q4write(work, "broken_load", &(q4opts){.wrong_shape = 1}, path, NULL);
+        const int rc = in_child(load_model, path, out, sizeof out);
+        CHECK(rc == 1 && strstr(out, "ssm_beta_alpha") && !strstr(out, "not implemented"), "model_load refuses a broken file before the stop: %d %s", rc, out);
+    }
+
+    if (argc == 3) { // the real model: opens both parts, the descriptor accepts every tensor, the load reports its memory and stops
+        const int rc = in_child(load_model, argv[2], out, sizeof out);
+        CHECK(rc == 1 && strstr(out, "qwen4exp: 911 + 1") == NULL && strstr(out, "912 tensors in 2 file(s)") && strstr(out, "forward not implemented yet"), "real model: %d %s", rc, out);
+        const int rc2 = in_child(load_model_mtp, argv[2], out, sizeof out);
+        CHECK(rc2 == 1 && strstr(out, "--draft-max needs draft operations"), "real model with --draft-max: %d %s", rc2, out);
+        printf("real model load output: %s", out);
+        in_child(load_model, argv[2], out, sizeof out);
+        printf("%s", out);
+    }
+    printf(failures ? "q4_loader: %d FAILED\n" : "q4_loader: PASS\n", failures);
+    return failures != 0;
+}

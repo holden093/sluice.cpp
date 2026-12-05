@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "chat.h"
 #include "gguf.h"
 #include "governor.h"
 #include <time.h>
@@ -736,6 +737,7 @@ int main(int argc, char **argv) {
     if (auto_gov && a.mem_target_gib > 0) a.gov_start_mib = a.cache_mib; // the preset's size (8192): the default governor starts there and grows with the free memory
     tools_configure(a.tools_mode == 2 ? TOOLS_ASK : a.tools_mode == 3 || (a.tools_mode == 0 && a.tui) ? TOOLS_AUTO : TOOLS_OFF, a.tools_root, a.tools_max_calls);
     tokenizer *tk = tokenizer_create(g);
+    tokenizer_add_render_list(tk, st.v[PK_RENDER_TOKENS].str); // control tokens the profile wants printed (Qwen4's <think> and <tool_call> tags)
     if (st.v[PK_STOP_TOKENS].str) {
         char *names = xstrdup(st.v[PK_STOP_TOKENS].str);
         for (char *save, *tok = strtok_r(names, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
@@ -762,17 +764,13 @@ int main(int argc, char **argv) {
         char *text;
         if (a.prompt_file) text = read_text(a.prompt_file, &len);
         else { text = xstrdup(a.prompt); len = strlen(text); }
-        if (a.chat) {
-            const char *pre = st.v[PK_USER_PREFIX].str, *suffix = st.v[PK_USER_SUFFIX].str, *asst = st.v[PK_ASSISTANT_PREFIX].str;
-            const char *think = st.v[a.think ? PK_THINK_ON : PK_THINK_OFF].str;
-            if (!pre || !suffix || !asst || !think)
-                die("--chat needs chat.user_prefix, chat.user_suffix, chat.assistant_prefix, chat.think_on and chat.think_off in the model's profile");
-            size_t total = strlen(pre) + len + strlen(suffix) + strlen(asst) + strlen(think);
-            char *w = xmalloc(total + 1);
-            snprintf(w, total + 1, "%s%s%s%s%s", pre, text, suffix, asst, think);
+        if (a.chat) { // the same rendering as a turn of --tui (chat_render_prompt: the system turn with the effort line where the profile has one, the thinking switch)
+            char cerr[256];
+            char *w = chat_render_prompt(&st, NULL, NULL, 1, text, cerr, sizeof cerr);
+            if (!w) die("--chat: %s", cerr);
             free(text);
             text = w;
-            len = total;
+            len = strlen(w);
         }
         ids = tokenizer_encode(tk, text, len, &n_ids);
         free(text);

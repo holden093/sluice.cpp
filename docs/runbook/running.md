@@ -140,6 +140,7 @@ A command is a line that starts with `/`.
 | `/preset NAME` | Sampling and thinking of that preset for the next turns. The effective values and their sources print on stderr, as with `-P`. Flags of the command line still win. Drafting (`--draft-max`) and the expert cache stay as loaded, and sluice says so when the values of the preset differ. An unknown name lists the presets, and the session goes on. |
 | `/think on\|off` | Thinking for the next turns (the assistant prefix of the template). |
 | `/think show\|hide` | Show or hide the thinking text on the screen. |
+| `/effort LEVEL` | The reasoning effort level for the next turns, for a model that has levels (Qwen4); `/effort` alone shows the level and the choices. See [settings.md](settings.md). |
 | `/system TEXT` | Set the system prompt and start a new conversation (no text clears it). |
 | `/paste N` | Print paste N of this conversation in full. |
 | `/file PATH` | Insert a text file into the message that you are typing (editor only). |

@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const arch_desc *const registry[] = {&arch_qwen35moe, NULL};
+static const arch_desc *const registry[] = {&arch_qwen35moe, &arch_qwen4exp, NULL};
 
 const arch_desc *arch_find(const char *name) {
     for (int i = 0; registry[i]; i++)

@@ -4,7 +4,7 @@
 
 // GGML tensor types present in the model files sluice reads.
 enum {
-    T_F32 = 0, T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q6_K = 14,
+    T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_NL = 20,
     T_IQ3_S = 21, T_IQ4_XS = 23, T_BF16 = 30,
 };
 
@@ -13,7 +13,8 @@ typedef struct {
     int n_dims;
     int64_t ne[4];
     uint32_t type;
-    uint64_t offset; // absolute file offset
+    uint64_t offset; // absolute file offset, in the file of its part
+    int part;        // the file of a multi-file GGUF the tensor is in (0: the first, the one that was opened)
     uint64_t size;   // bytes
 } gguf_tensor;
 
@@ -32,12 +33,19 @@ typedef struct {
     int n_kv, n_tensors;
     gguf_kv *kv;
     gguf_tensor *tensors;
+    int n_parts;     // files of the model: 1, or split.count (the -00001-of-0000N naming); the tensors of all of them are in tensors[]
+    char **part_path; // [n_parts] the path of each file
+    uint64_t *part_size; // [n_parts]
 } gguf;
 
 // Bytes of one row of n elements. Aborts on an unsupported type.
 size_t gguf_row_bytes(uint32_t type, int64_t n);
 
+// Opens a model file. A split model (split.count above 1) is opened by its first part, named <base>-00001-of-0000N.gguf: the other parts are found beside it,
+// checked (split.no, split.count, the sum of split.tensors.count) and their tensors added with part set. A missing or wrong part is a die() naming the file.
 gguf *gguf_open(const char *path);
+// The path of part k (0: the opened file).
+const char *gguf_part_path(const gguf *g, int k);
 void gguf_close(gguf *g);
 const gguf_kv *gguf_find_kv(const gguf *g, const char *key);
 const gguf_tensor *gguf_find_tensor(const gguf *g, const char *name);

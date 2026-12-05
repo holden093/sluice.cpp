@@ -51,6 +51,17 @@ typedef struct {
     uint8_t qs[QK_K / 2];
 } __attribute__((packed)) block_q4_k;
 
+typedef struct {
+    uint16_t d, dmin;
+    uint8_t scales[12];
+    uint8_t qh[QK_K / 8];
+    uint8_t qs[QK_K / 2];
+} __attribute__((packed)) block_q5_k;
+
+typedef struct { uint16_t d; uint8_t qs[16]; } __attribute__((packed)) block_iq4_nl;
+
+_Static_assert(sizeof(block_q5_k) == 176, "q5_k");
+_Static_assert(sizeof(block_iq4_nl) == 18, "iq4_nl");
 _Static_assert(sizeof(block_q3_k) == 110, "q3_k");
 _Static_assert(sizeof(block_q4_k) == 144, "q4_k");
 _Static_assert(sizeof(block_q8_k) == 292, "q8_k");
@@ -141,7 +152,7 @@ size_t quant_input_bytes(uint32_t weight_type, int n) {
         case T_F32: return (size_t)n * 4;
         case T_BF16: return (size_t)n * 2;
         case T_Q8_0: return (size_t)(n / 32) * sizeof(block_q8_0);
-        case T_Q3_K: case T_Q4_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: return (size_t)(n / QK_K) * sizeof(block_q8_k);
+        case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: return (size_t)(n / QK_K) * sizeof(block_q8_k);
     }
     die("no input quantization for weight type %u", weight_type);
 }
@@ -151,7 +162,7 @@ void quant_input(uint32_t weight_type, const float *x, void *out, int n) {
         case T_F32: memcpy(out, x, (size_t)n * 4); return;
         case T_BF16: f32_to_bf16(x, out, n); return;
         case T_Q8_0: quant_q8_0(x, out, n); return;
-        case T_Q3_K: case T_Q4_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: quant_q8_k(x, out, n); return;
+        case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: quant_q8_k(x, out, n); return;
     }
     die("no input quantization for weight type %u", weight_type);
 }
@@ -608,12 +619,72 @@ static float dot_q4_k(int n, const void *row, const void *input) {
     return hsum8(acc) + _mm_cvtss_f32(acc_m);
 }
 
+// Q5_K (the Q4_K layout plus a fifth bit a value in qh): the accumulation order of ggml's AVX2 ggml_vec_dot_q5_K_q8_K, the minimum term summed apart.
+static float dot_q5_k(int n, const void *row, const void *input) {
+    const block_q5_k *x = row;
+    const block_q8_k *y = input;
+    const int nb = n / QK_K;
+    const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    const __m128i mzero = _mm_setzero_si128();
+    const __m256i mone = _mm256_set1_epi8(1);
+    __m256 acc = _mm256_setzero_ps();
+    float summs = 0.f;
+    uint32_t utmp[4];
+
+    for (int i = 0; i < nb; i++) {
+        const uint8_t *q5 = x[i].qs;
+        const int8_t *q8 = y[i].qs;
+        const float d = y[i].d * fp16_to_f32(x[i].d);
+        const float dmin = -y[i].d * fp16_to_f32(x[i].dmin);
+        memcpy(utmp, x[i].scales, 12);
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+        const uint32_t uaux = utmp[1] & kmask1;
+        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= kmask1;
+        const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32((int)utmp[3], (int)utmp[2], (int)utmp[1], (int)utmp[0]));
+        const __m256i q8sums = _mm256_loadu_si256((const __m256i *)y[i].bsums);
+        const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
+        const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
+        const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
+        summs += dmin * (float)_mm_extract_epi32(hsum, 0);
+        const __m128i sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
+        const __m256i scales = _mm256_set_m128i(sc128, sc128);
+        const __m256i hbits = _mm256_loadu_si256((const __m256i *)x[i].qh);
+        __m256i hmask = mone;
+        __m256i sumi = _mm256_setzero_si256();
+        int bit = 0;
+        for (int j = 0; j < QK_K / 64; j++) {
+            const __m256i scale_0 = _mm256_shuffle_epi8(scales, scale_shuffle_k4(2 * j + 0));
+            const __m256i scale_1 = _mm256_shuffle_epi8(scales, scale_shuffle_k4(2 * j + 1));
+            const __m256i q5bits = _mm256_loadu_si256((const __m256i *)q5); q5 += 32;
+            const __m256i q5l_0 = _mm256_and_si256(q5bits, m4);
+            const __m256i q5h_0 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4);
+            const __m256i q5_0 = _mm256_add_epi8(q5l_0, q5h_0);
+            hmask = _mm256_slli_epi16(hmask, 1);
+            const __m256i q5l_1 = _mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4);
+            const __m256i q5h_1 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4);
+            const __m256i q5_1 = _mm256_add_epi8(q5l_1, q5h_1);
+            hmask = _mm256_slli_epi16(hmask, 1);
+            const __m256i q8_0 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
+            const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
+            const __m256i p16_0 = _mm256_madd_epi16(scale_0, _mm256_maddubs_epi16(q5_0, q8_0));
+            const __m256i p16_1 = _mm256_madd_epi16(scale_1, _mm256_maddubs_epi16(q5_1, q8_1));
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
+        }
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
+    }
+    return hsum8(acc) + summs;
+}
+
 quant_dot_fn quant_dot_for(uint32_t weight_type) {
     switch (weight_type) {
         case T_F32: return dot_f32;
         case T_BF16: return dot_bf16;
         case T_Q3_K: return dot_q3_k;
         case T_Q4_K: return dot_q4_k;
+        case T_Q5_K: return dot_q5_k;
         case T_Q8_0: return dot_q8_0;
         case T_IQ3_S: return dot_iq3_s;
         case T_IQ4_XS: return dot_iq4_xs;
@@ -651,6 +722,65 @@ void vec_scale(int n, float *y, float a) {
     int i = 0;
     for (; i + 8 <= n; i += 8) _mm256_storeu_ps(y + i, _mm256_mul_ps(va, _mm256_loadu_ps(y + i)));
     for (; i < n; i++) y[i] *= a;
+}
+
+static void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
+    }
+}
+
+// Row of n values of a tensor of any type that has a decoder, as floats: the formulas of ggml's dequantize_row_* (the F16, BF16 and F32 ones are exact).
+void quant_decode_row(uint32_t type, const void *row, float *out, int n) {
+    switch (type) {
+        case T_F32: memcpy(out, row, (size_t)n * 4); return;
+        case T_F16: f16_to_f32(n, out, row); return;
+        case T_BF16: {
+            const uint16_t *x = row;
+            for (int i = 0; i < n; i++) { const uint32_t u = (uint32_t)x[i] << 16; memcpy(out + i, &u, 4); }
+            return;
+        }
+        case T_Q8_0: q8_0_decode_row(row, out, n); return;
+        case T_IQ4_NL: {
+            const block_iq4_nl *x = row;
+            for (int i = 0; i < n / 32; i++) {
+                const float d = fp16_to_f32(x[i].d);
+                for (int j = 0; j < 16; j++) {
+                    out[i * 32 + j] = d * (float)kvalues_iq4nl[x[i].qs[j] & 0xf];
+                    out[i * 32 + j + 16] = d * (float)kvalues_iq4nl[x[i].qs[j] >> 4];
+                }
+            }
+            return;
+        }
+        case T_Q5_K: {
+            const block_q5_k *x = row;
+            for (int i = 0; i < n / QK_K; i++) {
+                const uint8_t *ql = x[i].qs, *qh = x[i].qh;
+                const float d = fp16_to_f32(x[i].d), min = fp16_to_f32(x[i].dmin);
+                int is = 0;
+                uint8_t sc, m, u1 = 1, u2 = 2;
+                float *y = out + i * QK_K;
+                for (int j = 0; j < QK_K; j += 64) {
+                    get_scale_min_k4(is + 0, x[i].scales, &sc, &m);
+                    const float d1 = d * sc, m1 = min * m;
+                    get_scale_min_k4(is + 1, x[i].scales, &sc, &m);
+                    const float d2 = d * sc, m2 = min * m;
+                    for (int l = 0; l < 32; l++) *y++ = d1 * (float)((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
+                    for (int l = 0; l < 32; l++) *y++ = d2 * (float)((ql[l] >> 4) + (qh[l] & u2 ? 16 : 0)) - m2;
+                    ql += 32;
+                    is += 2;
+                    u1 = (uint8_t)(u1 << 2);
+                    u2 = (uint8_t)(u2 << 2);
+                }
+            }
+            return;
+        }
+    }
+    die("no row decoder for weight type %u", type);
 }
 
 void q8_0_decode_row(const void *row, float *out, int n) {

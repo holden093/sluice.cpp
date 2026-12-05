@@ -2,6 +2,7 @@
 #include "util.h"
 
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -10,6 +11,9 @@
 size_t gguf_row_bytes(uint32_t type, int64_t n) {
     switch (type) {
         case T_F32:    return (size_t)n * 4;
+        case T_F16:    return (size_t)n * 2;
+        case T_Q5_K:   return (size_t)(n / 256) * 176;
+        case T_IQ4_NL: return (size_t)(n / 32) * 18;
         case T_BF16:   return (size_t)n * 2;
         case T_Q8_0:   return (size_t)(n / 32) * 34;
         case T_Q3_K:   return (size_t)(n / 256) * 110;
@@ -48,7 +52,7 @@ static size_t scalar_size(uint32_t t) {
 // Strings hold 11 MiB of tokenizer data. Read generously, then trim.
 #define HEADER_WINDOW (64u << 20)
 
-gguf *gguf_open(const char *path) {
+static gguf *open_one(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) die_errno("open %s", path);
     struct stat st;
@@ -123,7 +127,7 @@ gguf *gguf_open(const char *path) {
     for (int i = 0; i < g->n_tensors; i++) {
         gguf_tensor *t = &g->tensors[i];
         if (t->type > 30) die("tensor %s: bad type", t->name);
-        if (t->type == T_F32 || t->type == T_BF16 || t->type == T_Q8_0 || t->type == T_Q3_K ||
+        if (t->type == T_F32 || t->type == T_F16 || t->type == T_Q5_K || t->type == T_IQ4_NL || t->type == T_BF16 || t->type == T_Q8_0 || t->type == T_Q3_K ||
             t->type == T_Q4_K || t->type == T_Q6_K || t->type == T_IQ3_S || t->type == T_IQ4_XS) {
             uint64_t rows = (uint64_t)(t->ne[1] * t->ne[2] * t->ne[3]);
             t->size = rows * gguf_row_bytes(t->type, t->ne[0]);
@@ -133,10 +137,91 @@ gguf *gguf_open(const char *path) {
 
     g->header = buf;
     g->header_size = window;
+    g->n_parts = 1;
+    return g;
+}
+
+static void *grow_(void *p, size_t n) {
+    p = realloc(p, n);
+    if (!p) die("out of memory");
+    return p;
+}
+
+static int kv_int(const gguf *g, const char *key, int dflt) {
+    const gguf_kv *kv = gguf_find_kv(g, key);
+    if (!kv) return dflt;
+    if (kv->type == 2 || kv->type == 3) { uint16_t v; memcpy(&v, kv->data, 2); return v; }
+    if (kv->type == 4 || kv->type == 5) { uint32_t v; memcpy(&v, kv->data, 4); return (int)v; }
+    die("%s has an unexpected type", key);
+}
+
+const char *gguf_part_path(const gguf *g, int k) { return g->part_path[k]; }
+
+// "...-00001-of-00003.gguf" -> the path of part k of n; NULL when the name does not have that form.
+static char *part_name(const char *path, int k, int n) {
+    const size_t len = strlen(path);
+    if (len < 21 || strcmp(path + len - 5, ".gguf")) return NULL;
+    const char *p = path + len - 5 - 15; // "-00001-of-00003"
+    int a, b;
+    if (sscanf(p, "-%5d-of-%5d", &a, &b) != 2 || p[15 - 0] != '.') return NULL;
+    if (k < 0 || n < 1 || n > 99999 || k >= n) return NULL; // five digits each: the name keeps the length of path
+    char *out = xmalloc(len + 1);
+    memcpy(out, path, (size_t)(p - path));
+    memcpy(out + (p - path), "-00000-of-00000.gguf", 21);
+    for (int i = 0, v = k + 1; i < 5; i++, v /= 10) out[(p - path) + 5 - i] = (char)('0' + v % 10);
+    for (int i = 0, v = n; i < 5; i++, v /= 10) out[(p - path) + 14 - i] = (char)('0' + v % 10);
+    return out;
+}
+
+gguf *gguf_open(const char *path) {
+    gguf *g = open_one(path);
+    g->part_path = xcalloc(1, sizeof *g->part_path);
+    g->part_size = xcalloc(1, sizeof *g->part_size);
+    g->part_path[0] = xstrdup(path);
+    g->part_size[0] = g->file_size;
+    const int count = kv_int(g, "split.count", 1);
+    if (count <= 1) return g;
+    const int no = kv_int(g, "split.no", 0);
+    if (no != 0) die("%s is part %d of %d of a split model: open the first part (-00001-of-%05d.gguf)", path, no + 1, count, count);
+    char *probe = part_name(path, 0, count);
+    if (!probe) die("%s belongs to a split model of %d files but its name is not <name>-00001-of-%05d.gguf: the other parts cannot be found", path, count, count);
+    free(probe);
+    g->n_parts = count;
+    g->part_path = grow_(g->part_path, (size_t)count * sizeof *g->part_path);
+    g->part_size = grow_(g->part_size, (size_t)count * sizeof *g->part_size);
+    int total = g->n_tensors;
+    for (int k = 1; k < count; k++) {
+        char *sp = part_name(path, k, count);
+        if (access(sp, R_OK)) die("the model is split in %d files and part %d is missing: cannot open %s", count, k + 1, sp);
+        gguf *s = open_one(sp);
+        if (kv_int(s, "split.count", 1) != count) die("%s says it is one of %d files, the first part says %d", sp, kv_int(s, "split.count", 1), count);
+        if (kv_int(s, "split.no", -1) != k) die("%s has split.no %d, expected %d", sp, kv_int(s, "split.no", -1), k);
+        if (kv_int(s, "split.tensors.count", -1) != kv_int(g, "split.tensors.count", -2)) die("%s and the first part disagree on split.tensors.count", sp);
+        g->tensors = grow_(g->tensors, (size_t)(g->n_tensors + s->n_tensors) * sizeof *g->tensors);
+        for (int i = 0; i < s->n_tensors; i++) {
+            gguf_tensor t = s->tensors[i];
+            t.part = k;
+            if (gguf_find_tensor(g, t.name)) die("tensor %s is in more than one part of the model", t.name);
+            g->tensors[g->n_tensors++] = t;
+        }
+        total += s->n_tensors;
+        g->part_path[k] = sp;
+        g->part_size[k] = s->file_size;
+        for (int i = 0; i < s->n_kv; i++) free((void *)s->kv[i].key);
+        free(s->kv);
+        free(s->tensors); // the names now belong to g
+        free(s->header);
+        free(s);
+    }
+    const int want = kv_int(g, "split.tensors.count", -1);
+    if (want >= 0 && total != want) die("the %d parts hold %d tensors, split.tensors.count says %d", count, total, want);
     return g;
 }
 
 void gguf_close(gguf *g) {
+    for (int i = 0; i < g->n_parts; i++) free(g->part_path[i]);
+    free(g->part_path);
+    free(g->part_size);
     for (int i = 0; i < g->n_kv; i++) free((void *)g->kv[i].key);
     for (int i = 0; i < g->n_tensors; i++) free((void *)g->tensors[i].name);
     free(g->kv);

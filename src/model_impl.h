@@ -130,6 +130,7 @@ struct model {
     int embd_fd;
     uint64_t embd_off;
     size_t embd_row;
+    uint32_t embd_type; // the type of token_embd (Q8_0 or, for qwen4exp, Q5_K): quant_decode_row
 
     layer *layers;
     float *output_norm;
