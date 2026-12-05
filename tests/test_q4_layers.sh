@@ -1,7 +1,8 @@
 #!/bin/bash
 # Q4.4 rule 5 (docs/dev/testing.md, "Qwen4 reference: noise floor and thresholds"): every layer of qwen4exp on its own from the oracle's residual (test_q4_layers:
-# the named tensors against the oracle's, tight), then the layer outputs judged by ref_compare against the noise dumps, layers 0 to 39 (the n-gram layer 1 is not
-# built: the oracle's record stands in for it).
+# the named tensors against the oracle's, tight), then the layer outputs judged by ref_compare against the noise dumps, layers 0 to 39 (all of them, the n-gram layer 1
+# included). The factor is 2.6, the one recorded for this prompt (docs/dev/testing.md, rule 5(b)): a layer fed from the oracle's residual has the routing near-tie of
+# layer 1, token 3 (ranks 8 and 9 of the reference's router: 0.0071288 and 0.0071231), p1 3.3e-4 against 2.6e-4 at factor 2; its tensors are within 1e-5 / 3e-4.
 # Usage: tests/test_q4_layers.sh <model part 1 .gguf> <build dir> <oracle dir>
 # Skips (77) when the model or the oracle is missing. Needs no GPU.
 set -eu
@@ -22,6 +23,6 @@ mkdir -p "$work"
 ${CXX_REF:-g++} -O2 -std=c++17 "$repo/tools/ref_compare.cpp" -o "$work/ref_compare"
 "$build/test_q4_layers" "$model" "$oracle" "$work/eng" > "$work/layers.log"
 tail -1 "$work/layers.log"
-"$work/ref_compare" "$work/eng" "$oracle/p37" 248320 2048 8 --streams 4 --noise "$oracle/p37u" --noise "$oracle/p37t8" --cut 39 --layers-only > "$work/cmp.log" || { tail -30 "$work/cmp.log"; echo "q4_layers: ref_compare FAIL"; exit 1; }
+"$work/ref_compare" "$work/eng" "$oracle/p37" 248320 2048 8 --streams 4 --noise "$oracle/p37u" --noise "$oracle/p37t8" --cut 39 --factor 2.6 --layers-only > "$work/cmp.log" || { tail -30 "$work/cmp.log"; echo "q4_layers: ref_compare FAIL"; exit 1; }
 tail -1 "$work/cmp.log"
 echo "q4_layers: PASS"

@@ -1,5 +1,9 @@
 # Runbook: Run sluice
 
+## Run Qwen4 (qwen4exp)
+
+Qwen4-35B-A3B runs on the CPU only, and only while the context stays at or below 2,051 tokens. Start it with `--cpu` (the GPU path refuses it: "its hyper-connection layers have no GPU kernels yet"), for example `sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --cpu -c 2051 -p "..."`; the second file (`-00002-of-00002.gguf`, the n-gram table) must be next to the first. A turn or a prompt that would make the context longer than 2,051 tokens stops with `qwen4exp: the context would reach N tokens; this version computes the attention densely, which is exact only up to 2051 tokens`: start a new conversation (`/reset`) or use a shorter prompt. The longer contexts need the sparse-attention indexer (not built yet). The n-gram table is read from the SSD, 16 reads of 4 KiB for each token, and is not kept in memory. [docs/models/qwen4.md](../models/qwen4.md) has the status.
+
 ## Use the prompt cache
 
 1. Add `--prompt-cache FILE` to the runs that share a prompt prefix.

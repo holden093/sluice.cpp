@@ -469,3 +469,6 @@ include(cmake/q4_2.cmake)
 
 # Q4.4: the qwen4exp CPU forward and its tests (cmake/q4_4.cmake).
 include(cmake/q4_4.cmake)
+
+# Q4.5: the qwen4exp n-gram layer, its table reader and tests (cmake/q4_5.cmake).
+include(cmake/q4_5.cmake)

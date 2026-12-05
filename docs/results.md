@@ -408,3 +408,15 @@ Checks: the golden outputs of 21 runs are byte-identical to those of E5.10 (the 
 - [First GPU path (its graphics-API backend), phases 9 and 10](history/2026-11-gpu/results.md)
 - [SYCL kernels and the power and cache sweep](history/2026-11-sycl/results.md)
 - [Presets, interactive use, tools, soak runs, llama.cpp comparison, memory work](history/2026-11-epic/results.md)
+
+## Qwen4-35B-A3B on the CPU (Q4.5)
+
+`sluice --cpu`, `--temp 0`, the 8-thread CPU path, UD-IQ4_XS, `--cache-mib 12288` (the experts of 17 GiB do not all fit: generation reads the rest from the SSD). Evidence: `docs/roadmap/epic-evidence/Q4/5/round-1/perf/`.
+
+| Run | Prompt | Generation | n-gram reads |
+|---|---|---|---|
+| 1,314-token prompt, 32 tokens | 1,314 tokens in 31.4 s (41.9 tok/s), 21,024 rows, 10,016 distinct reads, 39.7 MiB | 12.1 tok/s (82 ms/token), expert cache hit rate 95.3% | 13.0 reads and 53 KiB per token, 0.032 s of 2.64 s (1.2%) |
+| 37-token prompt, 64 tokens | 37 tokens in 2.6 s (14.1 tok/s) | 9.2 tok/s (108 ms/token), cold experts: 54% of the time is the expert I/O | 15.6 reads and 63 KiB per token, 0.069 s of 6.93 s (1.0%) |
+
+The table reads are 0.7% of the prompt time and 1.0 to 1.2% of a generated token's, as the scout measured; the row cache hits 19% of the distinct rows of the long prompt's generation, 2% in the short one. The GPU path is not built for this model.
+

@@ -5,6 +5,7 @@
 #include "expert_cache.h"
 #include "gguf.h"
 #include "model.h"
+#include "model_ple.h"
 #include "pool.h"
 #include "quant.h"
 
@@ -84,6 +85,9 @@ typedef struct {
     // qwen4exp: the hyper-connection mixers of the attention and the FFN block (down_inject: 256 down rows then the 4 inject rows), norms [hc][n_embd]
     float *hc_attn_norm, *hc_ffn_norm;
     matrix hc_attn_down, hc_attn_up, hc_ffn_down, hc_ffn_up;
+    // the n-gram layer (only the layer that holds it): the key and value projections, the conv weights as floats [channels][kernel], the three grouped norms [hc][n_embd]
+    matrix ple_key, ple_value;
+    float *ple_conv, *ple_norm_key, *ple_norm_query, *ple_norm_conv;
 
     // Linear attention (Gated DeltaNet)
     matrix wqkv, wqkv_gate, ssm_beta, ssm_alpha, ssm_out;
@@ -142,6 +146,12 @@ struct model {
     int hc, hc_rank, ple_layer, gdn_gate_sigmoid;
     float *out_hc_norm;
     matrix out_hc_down, out_hc_up;
+    // qwen4exp's n-gram layer: the hash, the table reader (part 2), the conv history [hc * n_embd][ple_hist_len] of the tokens before the batch and its rollback points
+    ple_hash_params ple;
+    struct ple_reader *ple_rd;
+    int ple_conv_kernel, ple_hist_len, ple_row; // ple_row: values of one table row (128)
+    float *ple_hist, *ple_snap;
+    int dense_limit; // the longest context whose attention the dense forward computes exactly (the indexer selects nothing below it); 0: no limit
     // One pool per expert size, since a cache has a single slot size.
     expert_cache **caches;
     int n_caches;
@@ -224,6 +234,21 @@ void model_rope_table(const model *m, int pos, float *out);
 // Draft operations of an architecture (arch_desc.draft). The core calls them at the points where drafting touches the model: load, free, reset, the
 // checkpoint (the pending hidden state travels with the recurrent state), rollback, the bench fill, the draft step, the verify hand-over (rewind,
 // catch-up) and the decode that keeps the head in step. qwen35moe's MTP head is draft_mtp_ops (model.c).
+// State an architecture keeps next to the schedule's slots (arch_desc.extra): the core calls these where it saves, loads, resets, snapshots and rolls back the
+// recurrent slots, and the bytes come after the slots' in a checkpoint (before the draft state). qwen4exp's is the n-gram layer's conv history.
+typedef struct extra_ops {
+    const char *name;
+    void (*alloc)(model *m);                  // at load, in the resident region, zeroed
+    size_t (*state_bytes)(const model *m);    // bytes in a checkpoint
+    void (*reset)(model *m);                  // a new sequence
+    void (*save)(const model *m, void *dst);
+    void (*load)(model *m, const void *src);
+    void (*snap_alloc)(model *m, int n_keep); // rollback points for n_keep tokens
+    void (*snap_free)(model *m);
+    void (*restore)(model *m, int n);         // undoes the last n tokens of the batch the snapshots were taken in
+} extra_ops;
+extern const extra_ops q4_extra_ops; // model_qwen4.c
+
 typedef struct draft_ops {
     const char *name;
     int blocks;                                               // blocks at the end of the file the head needs (n_mtp must equal it)
@@ -253,12 +278,12 @@ void model_ffn(model *m, layer *l, int il, int si, const float *x, int n, float 
 
 // qwen4exp forward (model_qwen4.c). The residual is [n][hc][n_embd] floats, one row of hc streams per token.
 // model_q4_forward runs every layer on the embeddings emb [n][n_embd] and returns the head mixer's output for the last n_output tokens ([n_output][n_embd], in the arena).
-float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_keep, int pos0);
+float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_keep, int pos0); // arch_desc.forward of qwen4exp
 // A tap sees a named intermediate tensor of a layer (the names of the reference's dumps: hc_norm, hc_inject, hc_gate, hc_mixed, hc_combine, l_last); width floats per token.
 typedef void (*q4_tap_fn)(void *ctx, const char *name, int il, const float *data, int n_tokens, int width);
 // One layer on its own: res ([n][hc][n_embd]) is its input and is replaced by its output; the attention mixer's tensors come first, then the FFN mixer's (the
-// same name twice, as in the reference's dump). crop: leading rows the MoE block does not compute (0 except in the last layer of a batch). The layer's state (conv/DeltaNet or KV cells) must be fresh (pos0 = 0) unless the caller chains layers.
-void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop, q4_tap_fn tap, void *tap_ctx);
+// same name twice, as in the reference's dump). crop: leading rows the MoE block does not compute (0 except in the last layer of a batch). n_keep: rollback points kept. The layer that holds the n-gram operator runs it first (the tokens of the batch are m->kv_tokens[pos0 ..]). The layer's state (conv/DeltaNet or KV cells) must be fresh (pos0 = 0) unless the caller chains layers.
+void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop, int n_keep, q4_tap_fn tap, void *tap_ctx);
 // The residual at the start of a forward: the embedding repeated over the streams.
 void model_q4_embed_rows(model *m, const int *tokens, int n, float *out);
 // The hyper-connection operators, exported for the unit test (tests/test_q4_ops.c): x [n][hc][n_embd] -> mixed [n][n_embd] and, with n_inject = hc, inject [n][hc];
@@ -267,3 +292,5 @@ void model_q4_hc_mix(model *m, int il, const float *x, int n, const float *w_nor
 void model_q4_hc_combine(model *m, float *res, const float *block, const float *inject, int n);
 // Two matrices over the first n_first rows of a merged projection and over the rest (the same memory).
 void model_q4_split_rows(const matrix *both, int n_first, matrix *first, matrix *second);
+// The n-gram operator alone (tests/test_q4_ple.c): res [n][hc][n_embd] of layer il gets the embedding's contribution; the tokens are m->kv_tokens[pos0 ..].
+void model_q4_ple_op(model *m, int il, float *res, int n, int pos0, int n_keep);

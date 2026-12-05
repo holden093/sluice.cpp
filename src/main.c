@@ -351,11 +351,12 @@ static int *read_token_ids(const char *path, int *n) {
 typedef struct {
     model_timers t;
     expert_stats e;
+    ple_stats ple; // the n-gram table reader (qwen4exp), zero otherwise
     double sampling, wall;
 } snapshot;
 
 static snapshot take_snapshot(const model *m, double sampling) {
-    return (snapshot){model_get_timers(m), model_expert_stats(m), sampling, now_sec()};
+    return (snapshot){model_get_timers(m), model_expert_stats(m), model_ple_stats(m), sampling, now_sec()};
 }
 
 typedef struct {
@@ -496,10 +497,18 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
     print_stage_line("sampling", samp_p, samp_g, t_prompt, t_gen, n_gen);
     print_stage_line("other", t_prompt - sum_p - samp_p, t_gen - sum_g - samp_g, t_prompt, t_gen, n_gen);
     print_stage_line("mtp head", b->mtp - a->mtp, c->mtp - b->mtp, t_prompt, t_gen, n_gen);
+    print_stage_line("(n-gram reads)", b->ple - a->ple, c->ple - b->ple, t_prompt, t_gen, n_gen);
     print_stage_line("(gdn update)", b->deltanet_update - a->deltanet_update, c->deltanet_update - b->deltanet_update, t_prompt, t_gen, n_gen);
     print_stage_line("(attn scan)", b->attention_scan - a->attention_scan, c->attention_scan - b->attention_scan, t_prompt, t_gen, n_gen);
     print_stage_line("(pool wake)", b->pool_wake - a->pool_wake, c->pool_wake - b->pool_wake, t_prompt, t_gen, n_gen);
     print_stage_line("(pool wait)", b->pool_wait - a->pool_wait, c->pool_wait - b->pool_wait, t_prompt, t_gen, n_gen);
+    if (s2->ple.rows) { // qwen4exp: the n-gram table, rows asked, distinct, from the cache, preads and bytes (4 KiB aligned) per phase
+        const ple_stats *p0 = &s0->ple, *p1 = &s1->ple, *p2 = &s2->ple;
+        fprintf(stderr, "n-gram      prompt %llu rows (%llu distinct, %llu cached), %llu reads, %.1f MiB; generation %llu rows (%llu distinct, %llu cached), %llu reads, %.2f MiB, %.1f reads and %.1f KiB per token\n",
+                (unsigned long long)(p1->rows - p0->rows), (unsigned long long)(p1->unique - p0->unique), (unsigned long long)(p1->cache_hits - p0->cache_hits), (unsigned long long)(p1->reads - p0->reads), (double)(p1->bytes - p0->bytes) / (1 << 20),
+                (unsigned long long)(p2->rows - p1->rows), (unsigned long long)(p2->unique - p1->unique), (unsigned long long)(p2->cache_hits - p1->cache_hits), (unsigned long long)(p2->reads - p1->reads), (double)(p2->bytes - p1->bytes) / (1 << 20),
+                n_gen ? (double)(p2->reads - p1->reads) / n_gen : 0, n_gen ? (double)(p2->bytes - p1->bytes) / 1024.0 / n_gen : 0);
+    }
     const double wall_p = b->pool_wall - a->pool_wall, wall_g = c->pool_wall - b->pool_wall;
     const int th = model_n_threads(m);
     fprintf(stderr, "pool        prompt %llu runs, workers busy %.1f%%; generation %llu runs, workers busy %.1f%%\n",

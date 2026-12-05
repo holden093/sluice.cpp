@@ -4,8 +4,7 @@
 //
 // usage: test_q4_layers MODEL_PART1 ORACLE_DIR OUT_PREFIX
 // The prompt is the oracle's p37: the 37 prompt tokens followed by the 16 greedy tokens (the argmax of the first 16 logit vectors), 53 tokens in one batch, so a layer
-// sees the same tokens as the oracle's 17 decode calls together. Layer 1 holds the n-gram (PLE) operator, which is not built yet: its input is not the residual of the
-// layer before, so the layer is skipped and the oracle's own record stands in for it in the dumps. The last layer computes its MoE for the last row only, as the
+// sees the same tokens as the oracle's 17 decode calls together. Layer 1 holds the n-gram (PLE) operator, which runs first in the layer. The last layer computes its MoE for the last row only, as the
 // reference's graph does.
 // Writes OUT_PREFIX.layers (+ .layers.idx) and .experts: the dumps of sluice's layers, in the format ref_compare reads (tests/test_q4_layers.sh judges them with it).
 // The named tensors (hc_norm, hc_gate, hc_mixed, hc_inject, hc_combine of both mixers) are compared on the 37 prompt tokens, as per-token cosines, and the layer
@@ -93,17 +92,17 @@ static void dev_of(double *c, int n, double *med, double *p1) {
 
 // ---- the taps ----------------------------------------------------------------------------------------------------------------------------------------------
 
-typedef struct { char name[16]; float *data; int n, width; } tap_rec;
+typedef struct { char name[24]; float *data; int n, width, il; } tap_rec;
 typedef struct { tap_rec r[16]; int n; } taps;
 
 static void tap_fn(void *ctx, const char *name, int il, const float *data, int n_tokens, int width) {
-    (void)il;
     taps *t = ctx;
     if (t->n >= 16) die("too many taps");
     tap_rec *r = &t->r[t->n++];
     snprintf(r->name, sizeof r->name, "%s", name);
     r->n = n_tokens;
     r->width = width;
+    r->il = il;
     r->data = xmalloc(sizeof(float) * (size_t)n_tokens * (size_t)width);
     memcpy(r->data, data, sizeof(float) * (size_t)n_tokens * (size_t)width);
 }
@@ -138,28 +137,18 @@ int main(int argc, char **argv) {
     orec *lrec = read_idx(oracle, "p37.layers.idx", 0, &n_lrec);
     orec *trec = read_idx(oracle, "p37.tensors.idx", 1, &n_trec);
     if (n_lrec != N_CALLS * NL) die("the oracle has %d layer records, expected %d", n_lrec, N_CALLS * NL);
-    size_t ebytes;
     const float *ldata = slurp(oracle, "p37.layers", NULL);
     const char *tdata = slurp(oracle, "p37.tensors", NULL);
-    const int32_t *edata = slurp(oracle, "p37.experts", &ebytes);
     // The first call's tensor records come before the second ple_embd.
     int first_call_end = n_trec;
     for (int j = 1, ple = 0; j < n_trec; j++) if (!strcmp(trec[j].name, "ple_embd") && ++ple == 1) { first_call_end = j; break; }
-    // Where each layer record's routing is in the oracle's experts file (8 ids per token).
-    size_t exp_off[N_CALLS * NL];
-    {
-        size_t o = 0;
-        for (int r = 0; r < N_CALLS * NL; r++) { exp_off[r] = o; o += (size_t)(lrec[r].ne[2] * 8); }
-        CHECK(o * 4 == ebytes, "the oracle's experts file has %zu bytes, the layer records need %zu", ebytes, o * 4);
-    }
 #define LREC(call, il) (&lrec[(call) * NL + (il)])
 #define LFLOATS(rec) (ldata + (rec)->offset / 4)
 
-    setenv("SLUICE_TEST_QWEN4_STUB", "1", 1); // the forward is not finished (the n-gram layer): model_load runs the model for this test only
     gguf *g = gguf_open(model_path);
     model_params mp = {.n_ctx = 256, .n_ubatch = 64, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8};
     model *m = model_load(model_path, g, &mp);
-    const int ple_layer = m->ple_layer;
+    memcpy(m->kv_tokens, ids, sizeof ids); // the n-gram layer hashes the tokens of the batch
 
     char path[700];
     snprintf(path, sizeof path, "%s.layers", out_prefix);
@@ -175,17 +164,6 @@ int main(int argc, char **argv) {
     printf("layer tensor             median deviation   p1 deviation   (1 - per-token cosine against the oracle)\n");
     for (int il = first_layer; il <= last_layer; il++) {
         const int last = il == NL - 1;
-        if (il == ple_layer) {
-            // The n-gram layer is not built: the oracle's record stands in (its rows of all calls, and its routing), the layer is not tested.
-            for (int c = 0; c < N_CALLS; c++) {
-                const orec *r = LREC(c, il);
-                fwrite(LFLOATS(r), 4, (size_t)(r->ne[0] * r->ne[1] * r->ne[2]), f_layers);
-                fwrite(edata + exp_off[c * NL + il], 4, (size_t)(r->ne[2] * 8), f_exp);
-            }
-            fprintf(f_idx, "l_last-%d %d %d %d 1\n", il, D, HC, N_ALL);
-            printf("%-5d (the n-gram layer: not tested, the oracle's record stands in)\n", il);
-            continue;
-        }
         // The input: the oracle's residual after layer il - 1 (the embedding on the streams for layer 0), the prompt call's rows then one row of each decode call.
         if (il == 0) {
             model_q4_embed_rows(m, ids, N_ALL, res_in);
@@ -203,7 +181,7 @@ int main(int argc, char **argv) {
 
         taps tp = {.n = 0};
         m->arena_used = 0;
-        model_q4_run_layer(m, il, res, N_ALL, 0, last ? N_ALL - 1 : 0, tap_fn, &tp);
+        model_q4_run_layer(m, il, res, N_ALL, 0, last ? N_ALL - 1 : 0, 0, tap_fn, &tp);
         m->arena_used = 0;
 
         // The named tensors against the oracle's first call (37 tokens): the k-th tap of a name is the k-th record of that name and layer.
@@ -211,7 +189,8 @@ int main(int argc, char **argv) {
             const tap_rec *t = &tp.r[k];
             if (!strcmp(t->name, "l_last")) continue; // compared below, from the layer records
             char want[40];
-            snprintf(want, sizeof want, "%s-%d", t->name, il);
+            if (t->il < 0) snprintf(want, sizeof want, "%s", t->name); // ple_embd has no layer number
+            else snprintf(want, sizeof want, "%s-%d", t->name, il);
             int mine = 0, hit = -1, cnt = 0;
             for (int j = 0; j < k; j++) mine += !strcmp(tp.r[j].name, t->name);
             for (int j = 0; j < first_call_end; j++) if (!strcmp(trec[j].name, want) && cnt++ == mine) hit = j;

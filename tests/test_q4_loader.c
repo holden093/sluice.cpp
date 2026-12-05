@@ -5,6 +5,8 @@
 #include "arch.h"
 #include "gguf.h"
 #include "model.h"
+#include "model_impl.h"
+#include "util.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -16,6 +18,12 @@ static int failures;
 
 #define CHECK(cond, ...) do { if (!(cond)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); failures++; } } while (0)
 
+static void open_only(const char *path);
+static void load_model(const char *path);
+static void load_model_mtp(const char *path);
+static void table_rows(const char *path);
+static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"table_rows", table_rows}};
+
 // Runs fn in a child; returns the exit status and the child's stderr (at most cap bytes) in out.
 static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t cap) {
     int fds[2];
@@ -25,6 +33,13 @@ static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t
     if (pid == 0) {
         dup2(fds[1], 2);
         close(fds[0]);
+        // A fresh process image: a case that loads a model starts the GPU runtime in a SYCL build, and a fork of a process that already holds the driver's descriptors
+        // makes the parent's exit abort (the driver's destructor). main() runs the case named by --case.
+        for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
+            if (cases[i].fn == fn) {
+                execl("/proc/self/exe", "test_q4_loader", "--case", cases[i].name, arg, (char *)NULL);
+                _exit(127);
+            }
         fn(arg);
         _exit(0);
     }
@@ -40,6 +55,21 @@ static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t
 }
 
 static void open_only(const char *path) { gguf_close(gguf_open(path)); }
+
+static void table_rows(const char *path) {
+    gguf *tg = gguf_open(path);
+    model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 2};
+    model *tm = model_load(path, tg, &p);
+    const int64_t rows[3] = {0, 17, 4000};
+    uint8_t got[3 * 18];
+    char gerr[128];
+    if (!tm->ple_rd || ple_reader_get(tm->ple_rd, tm->pool, rows, 3, got, gerr, sizeof gerr)) die("the table reader: %s", tm->ple_rd ? gerr : "none");
+    for (int r = 0; r < 3; r++)
+        for (int j = 0; j < 18; j++)
+            if (got[r * 18 + j] != q4byte("per_layer_token_embd.weight", (size_t)rows[r] * 18 + (size_t)j)) die("table row %lld byte %d is not the one of part 2", (long long)rows[r], j);
+    fprintf(stderr, "table rows ok\n");
+    _exit(0);
+}
 
 static void load_model(const char *path) {
     gguf *g = gguf_open(path);
@@ -92,6 +122,11 @@ static void broken(const char *what, q4opts o, const char *want_open, const char
 }
 
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--case")) { // a child of in_child
+        for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
+            if (!strcmp(cases[i].name, argv[2])) { cases[i].fn(argv[3]); _exit(0); }
+        return 127;
+    }
     if (argc < 2 || argc > 3) { fprintf(stderr, "usage: test_q4_loader WORKDIR [qwen4 model part 1]\n"); return 2; }
     work = argv[1];
     mkdir(work, 0755);
@@ -179,25 +214,37 @@ int main(int argc, char **argv) {
         rename(renamed, path_of("good", 1, 2));
     }
 
-    // ---- model_load: the file is checked, the memory is reported, and the run stops with a clear message
+    // ---- model_load: the file is checked, the memory is reported and the model loads (the forward is built: no stop); --draft-max is refused
     {
         const int rc = in_child(load_model, path, out, sizeof out);
-        CHECK(rc == 1 && strstr(out, "qwen4exp: ") && strstr(out, "forward not implemented yet"), "model_load stop: %d %s", rc, out);
-        const char *rep = strstr(out, "qwen4exp: ");
-        const char *stop = strstr(out, "forward not implemented yet");
-        CHECK(rep && stop && rep < stop, "the memory report comes before the stop");
+        CHECK(rc == 0 && strstr(out, "qwen4exp: ") && !strstr(out, "not implemented"), "model_load of the synthetic model: %d %s", rc, out);
         const int rc2 = in_child(load_model_mtp, path, out, sizeof out);
         CHECK(rc2 == 1 && strstr(out, "--draft-max needs draft operations"), "--draft-max is refused for qwen4exp: %d %s", rc2, out);
+    }
+    // The n-gram table reader reads part 2: a row of the loaded model is the row the writer put in the table (the rows of the wrong file would differ). In a child: loading a
+    // model may start the GPU runtime, which does not like the forks of the other cases afterwards.
+    {
+        const int rc = in_child(table_rows, path, out, sizeof out);
+        CHECK(rc == 0 && strstr(out, "table rows ok"), "the n-gram table reader of the synthetic model: %d %s", rc, out);
+    }
+    // A row of the n-gram table that is not whole blocks, or longer than the reader's buffers (8,192 values), is refused at load, before any read.
+    {
+        q4write(work, "big_row", &(q4opts){.ple_row_kv = 8192}, path, NULL);
+        const int rc = in_child(load_model, path, out, sizeof out);
+        CHECK(rc == 1 && strstr(out, "embedding_length_per_layer_input is 8192"), "an oversized n-gram row is refused: %d %s", rc, out);
+        q4write(work, "odd_row", &(q4opts){.ple_row_kv = 100}, path, NULL);
+        const int rc2 = in_child(load_model, path, out, sizeof out);
+        CHECK(rc2 == 1 && strstr(out, "multiple of 32"), "a row that is not whole blocks is refused: %d %s", rc2, out);
     }
     {
         q4write(work, "broken_load", &(q4opts){.wrong_shape = 1}, path, NULL);
         const int rc = in_child(load_model, path, out, sizeof out);
-        CHECK(rc == 1 && strstr(out, "ssm_beta_alpha") && !strstr(out, "not implemented"), "model_load refuses a broken file before the stop: %d %s", rc, out);
+        CHECK(rc == 1 && strstr(out, "ssm_beta_alpha"), "model_load refuses a broken file: %d %s", rc, out);
     }
 
-    if (argc == 3) { // the real model: opens both parts, the descriptor accepts every tensor, the load reports its memory and stops
+    if (argc == 3) { // the real model: opens both parts, the descriptor accepts every tensor, the load reports its memory
         const int rc = in_child(load_model, argv[2], out, sizeof out);
-        CHECK(rc == 1 && strstr(out, "qwen4exp: 911 + 1") == NULL && strstr(out, "912 tensors in 2 file(s)") && strstr(out, "forward not implemented yet"), "real model: %d %s", rc, out);
+        CHECK(rc == 0 && strstr(out, "qwen4exp: 911 + 1") == NULL && strstr(out, "912 tensors in 2 file(s)"), "real model: %d %s", rc, out);
         const int rc2 = in_child(load_model_mtp, argv[2], out, sizeof out);
         CHECK(rc2 == 1 && strstr(out, "--draft-max needs draft operations"), "real model with --draft-max: %d %s", rc2, out);
         printf("real model load output: %s", out);

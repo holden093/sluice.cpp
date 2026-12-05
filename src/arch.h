@@ -68,6 +68,8 @@ typedef struct arch_desc arch_desc;
 // Optional draft operations (MTP drafting): defined in model_impl.h, implemented where the model's forward helpers are (model.c). An architecture
 // without them (draft == NULL) loads and runs without drafting; --draft-max > 0 is refused at load with a message naming the architecture.
 struct draft_ops;
+struct extra_ops;
+struct model;
 extern const struct draft_ops draft_mtp_ops; // qwen35moe's MTP head (model.c)
 struct arch_desc {
     const char *name;       // the value of general.architecture
@@ -92,6 +94,11 @@ struct arch_desc {
     const char *not_ready_switch;
     // The draft operations, or NULL (no drafting).
     const struct draft_ops *draft;
+    // Optional: the forward pass of the layers, in place of the core's schedule loop (qwen4exp: hyper-connection streams): given the embeddings emb [n][n_embd] of the batch at pos0,
+    // runs every layer and returns the [n_output][n_embd] rows that output.weight reads (in the model's arena). NULL: the core's loop.
+    float *(*forward)(struct model *m, const float *emb, int n, int n_output, int n_keep, int pos0);
+    // Optional: state beyond the schedule's slots that checkpoints, resets and rollback must carry (qwen4exp: the n-gram layer's conv history).
+    const struct extra_ops *extra;
 };
 
 // The descriptor of an architecture, or NULL when it is not registered.

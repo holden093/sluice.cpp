@@ -125,7 +125,146 @@ void model_q4_hc_combine(model *m, float *res, const float *block, const float *
     pool_run(m->pool, hc_combine_task, &c, n);
 }
 
-void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop, q4_tap_fn tap, void *tap_ctx) {
+
+// ---- the n-gram (PLE) layer ---------------------------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    model *m;
+    layer *l;
+    const float *key, *value; // [n][hc * D], [n][D]
+    float *res;               // [n][hc][D]
+    float *gate;              // [n][hc]
+    float *gated, *normalized; // [n][hc][D]
+    int n;
+} ple_ctx;
+
+// Per token: the gate of every stream from the key and the layer's residual, the value scaled by it, and its grouped norm.
+static void ple_token_task(void *arg, int t, int thread) {
+    (void)thread;
+    ple_ctx *c = arg;
+    const model *m = c->m;
+    const layer *l = c->l;
+    const int hc = m->hc, D = m->n_embd;
+    float kn[D], qn[D];
+    const float inv_sqrt = 1.0f / sqrtf((float)D);
+    for (int s = 0; s < hc; s++) {
+        const size_t row = (size_t)t * (size_t)hc + (size_t)s;
+        model_rms_norm_mul(D, kn, c->key + row * (size_t)D, l->ple_norm_key + (size_t)s * (size_t)D, m->rms_eps);
+        model_rms_norm_mul(D, qn, c->res + row * (size_t)D, l->ple_norm_query + (size_t)s * (size_t)D, m->rms_eps);
+        double dot = 0;
+        for (int i = 0; i < D; i++) dot += (double)(kn[i] * qn[i]);
+        const float sc = (float)dot * inv_sqrt;
+        const float sgn = sc > 0 ? 1.0f : sc < 0 ? -1.0f : 0.0f;
+        const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
+        float z = sgn * mag;
+        vec_sigmoid(1, &z, &z);
+        c->gate[row] = z;
+        float *g = c->gated + row * (size_t)D;
+        const float *v = c->value + (size_t)t * (size_t)D;
+        for (int i = 0; i < D; i++) g[i] = v[i] * z;
+        model_rms_norm_mul(D, c->normalized + row * (size_t)D, g, l->ple_norm_conv + (size_t)s * (size_t)D, m->rms_eps);
+    }
+}
+
+typedef struct {
+    model *m;
+    const layer *l;
+    const float *x; // [n][channels]
+    float *out;     // [n][channels], the conv before silu
+    int n, channels, n_keep;
+} conv_ple_ctx;
+
+// Depthwise causal conv over the tokens, dilated by the n-gram size: out[t] = sum_k w[k] * x[t - (K - 1 - k) * dilation], the history of the earlier batches in front.
+// The weights are half precision (F16, converted to float at load), the inputs and the sum float: measured against the oracle, the reference's product is float too (rounding the inputs to half precision first deviates by 6e-9 in 1 - cosine, 1e-14 without). Also: the new history (the last hist columns of
+// history + batch) and the rollback points (the history after the first n - k tokens, for k = 1..n_keep).
+static void ple_conv_task(void *arg, int task, int thread) {
+    (void)thread;
+    conv_ple_ctx *c = arg;
+    model *m = c->m;
+    const int K = m->ple_conv_kernel, dil = m->ple.ngram, H = m->ple_hist_len, n = c->n, ch = c->channels;
+    const size_t stride = (size_t)ch * (size_t)H; // floats of one history
+    const int c0 = task * 64, c1 = c0 + 64 < ch ? c0 + 64 : ch;
+    float *pad = xmalloc(((size_t)H + (size_t)n) * sizeof(float));
+    for (int cc = c0; cc < c1; cc++) {
+        float *hist = m->ple_hist + (size_t)cc * (size_t)H;
+        memcpy(pad, hist, (size_t)H * sizeof(float));
+        for (int t = 0; t < n; t++) pad[H + t] = c->x[(size_t)t * (size_t)ch + (size_t)cc]; // the state keeps the normalized values as floats
+        const float *w = c->l->ple_conv + (size_t)cc * (size_t)K;
+        for (int t = 0; t < n; t++) {
+            float sum = 0;
+            for (int k = 0; k < K; k++) sum += w[k] * pad[t + k * dil];
+            c->out[(size_t)t * (size_t)ch + (size_t)cc] = sum;
+        }
+        for (int k = 1; k <= c->n_keep; k++) memcpy(m->ple_snap + (size_t)(k - 1) * stride + (size_t)cc * (size_t)H, pad + (n - k), (size_t)H * sizeof(float));
+        memcpy(hist, pad + n, (size_t)H * sizeof(float));
+    }
+    free(pad);
+}
+
+// build_ple: the layer's input residual gets the n-gram embedding's contribution. See src/model_ple.h for the rows.
+static void q4_ple(model *m, int il, float *res, int n, int pos0, int n_keep, q4_tap_fn tap, void *tap_ctx) {
+    layer *l = &m->layers[il];
+    const int hc = m->hc, D = m->n_embd, nh = m->ple.n_heads, ch = hc * D;
+    const size_t mark = m->arena_used;
+    const double t0 = now_sec();
+    int64_t *rows = model_arena_alloc(m, (size_t)n * (size_t)nh * sizeof(int64_t));
+    for (int t = 0; t < n; t++) {
+        int prev[8];
+        for (int k = 0; k < m->ple.ngram - 1; k++) prev[k] = pos0 + t - 1 - k >= 0 ? m->kv_tokens[pos0 + t - 1 - k] : -1;
+        ple_hash_rows(&m->ple, m->kv_tokens[pos0 + t], prev, rows + (size_t)t * (size_t)nh);
+    }
+    const int row_vals = m->ple_row;
+    const size_t rb = gguf_row_bytes(T_IQ4_NL, row_vals);
+    uint8_t *raw = model_arena_alloc(m, (size_t)n * (size_t)nh * rb);
+    char err[256];
+    if (ple_reader_get(m->ple_rd, m->pool, rows, n * nh, raw, err, sizeof err) < 0) die("the n-gram table: %s", err);
+    m->t.ple += now_sec() - t0;
+    float *emb = model_arena_alloc(m, (size_t)n * (size_t)nh * (size_t)row_vals * 4);
+    for (int i = 0; i < n * nh; i++) quant_decode_row(T_IQ4_NL, raw + (size_t)i * rb, emb + (size_t)i * (size_t)row_vals, row_vals);
+    if (tap) tap(tap_ctx, "ple_embd", -1, emb, n, nh * row_vals);
+
+    float *key = model_arena_alloc(m, (size_t)n * (size_t)ch * 4), *value = model_arena_alloc(m, (size_t)n * (size_t)D * 4);
+    model_mat_mul(m, &l->ple_key, emb, n, key);
+    model_mat_mul(m, &l->ple_value, emb, n, value);
+    float *gate = model_arena_alloc(m, (size_t)n * (size_t)hc * 4), *gated = model_arena_alloc(m, (size_t)n * (size_t)ch * 4), *normalized = model_arena_alloc(m, (size_t)n * (size_t)ch * 4);
+    ple_ctx pc = {m, l, key, value, res, gate, gated, normalized, n};
+    pool_run(m->pool, ple_token_task, &pc, n);
+    if (tap) {
+        tap(tap_ctx, "ple_gate", il, gate, n, hc);
+        tap(tap_ctx, "ple_gated_value", il, gated, n, ch);
+    }
+    float *conv = model_arena_alloc(m, (size_t)n * (size_t)ch * 4);
+    conv_ple_ctx cc = {m, l, normalized, conv, n, ch, n_keep};
+    pool_run(m->pool, ple_conv_task, &cc, (ch + 63) / 64);
+    vec_silu(n * ch, conv, conv);
+    if (tap) tap(tap_ctx, "ple_conv_out", il, conv, n, ch);
+    for (size_t i = 0; i < (size_t)n * (size_t)ch; i++) {
+        const float add = gated[i] + conv[i];
+        res[i] += add;
+    }
+    m->arena_used = mark;
+}
+
+// The conv history of the n-gram layer as the state the core carries (arch_desc.extra): [channels][hist] floats.
+static size_t ple_hist_bytes(const model *m) { return (size_t)m->hc * (size_t)m->n_embd * (size_t)m->ple_hist_len * sizeof(float); }
+static void ple_alloc(model *m) {
+    m->ple_hist = model_res_alloc(m, ple_hist_bytes(m));
+    memset(m->ple_hist, 0, ple_hist_bytes(m));
+    m->resident += ple_hist_bytes(m);
+}
+static void ple_reset(model *m) { memset(m->ple_hist, 0, ple_hist_bytes(m)); }
+static void ple_save(const model *m, void *dst) { memcpy(dst, m->ple_hist, ple_hist_bytes(m)); }
+static void ple_load(model *m, const void *src) { memcpy(m->ple_hist, src, ple_hist_bytes(m)); }
+static void ple_snap_alloc(model *m, int n_keep) { free(m->ple_snap); m->ple_snap = xaligned((size_t)n_keep * ple_hist_bytes(m)); }
+static void ple_snap_free(model *m) { free(m->ple_snap); m->ple_snap = NULL; }
+static void ple_restore(model *m, int n) { memcpy(m->ple_hist, (char *)m->ple_snap + (size_t)(n - 1) * ple_hist_bytes(m), ple_hist_bytes(m)); }
+
+const extra_ops q4_extra_ops = {.name = "qwen4exp n-gram conv history", .alloc = ple_alloc, .state_bytes = ple_hist_bytes, .reset = ple_reset, .save = ple_save, .load = ple_load,
+                                .snap_alloc = ple_snap_alloc, .snap_free = ple_snap_free, .restore = ple_restore};
+
+void model_q4_ple_op(model *m, int il, float *res, int n, int pos0, int n_keep) { q4_ple(m, il, res, n, pos0, n_keep, NULL, NULL); }
+
+void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop, int n_keep, q4_tap_fn tap, void *tap_ctx) {
     const int hc = m->hc, D = m->n_embd;
     int si = -1;
     for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
@@ -138,11 +277,13 @@ void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop,
     float *inject = model_arena_alloc(m, (size_t)n * (size_t)hc * 4);
     float *out = model_arena_alloc(m, (size_t)n * (size_t)D * 4);
 
+    if (il == m->ple_layer) q4_ple(m, il, res, n, pos0, n_keep, tap, tap_ctx); // the n-gram embedding enters the residual before the layer's first mixer
+
     // The attention (or Gated DeltaNet) block.
     model_q4_hc_mix(m, il, res, n, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, mixed, inject, tap, tap_ctx);
     const double t_stage = now_sec();
     if (l->recurrent) {
-        model_attn_linear(m, l, st, mixed, n, 0, out);
+        model_attn_linear(m, l, st, mixed, n, n_keep, out);
         m->t.deltanet += now_sec() - t_stage;
     } else {
         model_attn_full(m, l, st, mixed, n, pos0, out);
@@ -184,21 +325,20 @@ void model_q4_embed_rows(model *m, const int *tokens, int n, float *out) {
 
 float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_keep, int pos0) {
     const int hc = m->hc, D = m->n_embd;
+    if (m->dense_limit && pos0 + n > m->dense_limit)
+        die("qwen4exp: the context would reach %d tokens; this version computes the attention densely, which is exact only up to %d tokens (the sparse-attention indexer is not built yet): use a shorter prompt or a new conversation", pos0 + n, m->dense_limit);
     float *res = model_arena_alloc(m, (size_t)n * (size_t)hc * (size_t)D * 4);
     for (int t = 0; t < n; t++)
         for (int s = 0; s < hc; s++) memcpy(res + ((size_t)t * (size_t)hc + (size_t)s) * (size_t)D, emb + (size_t)t * (size_t)D, (size_t)D * 4);
     float *h = model_arena_alloc(m, (size_t)n_output * (size_t)D * 4);
     const size_t keep = m->arena_used; // res and h stay; each layer's scratch is released after it
-    (void)n_keep; // rollback points of the qwen4exp state come with the runnable model (Q4.5)
 
     for (int si = 0; si < m->n_sched; si++) {
         const int il = m->sched[si].physical;
         m->arena_used = keep;
         if (m->tick) m->tick(m->tick_ctx);
-        // The n-gram layer: a stub that leaves the residual unchanged (Q4.5 adds it).
-        if (il == m->ple_layer) { /* stub */ }
         const int crop = si == m->n_sched - 1 ? n - n_output : 0; // the reference's last layer keeps the output rows only
-        model_q4_run_layer(m, il, res, n, pos0, crop, NULL, NULL);
+        model_q4_run_layer(m, il, res, n, pos0, crop, n_keep, NULL, NULL);
         if (m->dbg_layer) {
             fwrite(res + (size_t)crop * (size_t)hc * (size_t)D, 4, (size_t)(n - crop) * (size_t)hc * (size_t)D, m->dbg_layer);
         }

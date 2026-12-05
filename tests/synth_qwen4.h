@@ -65,6 +65,7 @@ typedef struct {
     int split_count2;       // split.count written in part 2 only (default: the same as part 1)
     int tensors_count2;     // split.tensors.count written in part 2 only (default: the real total)
     int tensors_count_both; // split.tensors.count written in both parts (default: the real total)
+    int ple_row_kv;         // when set: embedding_length_per_layer_input is written as this value instead of the row of the table
     int wrong_weight_type;  // 1: blk.1.ffn_gate_shexp.weight is F32, a type no weight matrix of the model uses
 } q4opts;
 
@@ -137,8 +138,8 @@ SQ void q4layer(q4model *m, int il, const q4opts *o, int is_attn, int has_idx, i
         q4add(m, NM("ssm_out.weight"), 8, 2, inner, Q4S_E, 0, 0);
     }
     if (ple) {
-        q4add(m, NM("ple_key.weight"), 30, 2, Q4S_E, hcd, 0, 0);
-        q4add(m, NM("ple_value.weight"), 30, 2, Q4S_E, Q4S_E, 0, 0);
+        q4add(m, NM("ple_key.weight"), 30, 2, 2 * Q4S_PLE_HEADS * Q4S_PLE_ROW, hcd, 0, 0);
+        q4add(m, NM("ple_value.weight"), 30, 2, 2 * Q4S_PLE_HEADS * Q4S_PLE_ROW, Q4S_E, 0, 0);
         q4add(m, NM("ple_conv1d.weight"), 1, 2, 4, hcd, 0, 0);
         q4add(m, NM("ple_norm_key.weight"), 0, 1, hcd, 0, 0, 0);
         q4add(m, NM("ple_norm_query.weight"), 0, 1, hcd, 0, 0, 0);
@@ -206,7 +207,7 @@ SQ void q4file(q4b *out, const q4model *m, int part, int nparts, int split_no, i
         q4kv_u32(&h, "qwen4exp.ple.heads_per_ngram", Q4S_PLE_HEADS);
         q4kv_u32(&h, "qwen4exp.ple.conv_kernel", 4);
         q4kv_u32(&h, "qwen4exp.ple.eos_token_id", 7);
-        q4kv_u32(&h, "qwen4exp.embedding_length_per_layer_input", Q4S_PLE_ROW);
+        q4kv_u32(&h, "qwen4exp.embedding_length_per_layer_input", o->ple_row_kv ? (uint32_t)o->ple_row_kv : Q4S_PLE_ROW);
         const uint64_t mult[3] = {23703573157769ull, 20109073645365ull, 8052911324071ull};
         q4kv_arr(&h, "qwen4exp.ple.layer_multipliers", 10, mult, 3);
         const uint64_t voc[4] = {1009, 1013, 1019, 1021};

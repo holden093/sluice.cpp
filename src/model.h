@@ -1,6 +1,7 @@
 #pragma once
 #include "expert_cache.h"
 #include "gguf.h"
+#include "model_ple.h"
 #include "pool.h"
 
 struct arch_desc;
@@ -32,6 +33,7 @@ typedef struct {
     double embed, routing, experts, shared, deltanet, deltanet_update, attention, attention_scan, lm_head, mtp;
     double gpu; // waiting for the GPU, which covers all stages except embed and routing
     double io;
+    double ple; // the n-gram table reads (qwen4exp), inside embed/the layers
     double pool_wake, pool_wait, pool_wall, pool_busy;
     uint64_t pool_runs;
 } model_timers;
@@ -110,6 +112,8 @@ void model_reset(model *m);
 void model_bench_fill_context(model *m, int n_cells);
 
 model_timers model_get_timers(const model *m);
+// The n-gram table reader's counters (qwen4exp), zero for a model without one.
+ple_stats model_ple_stats(const model *m);
 
 // Expert cache budget, split across the pools in proportion to their share of the
 // model. Each pool keeps room for one layer. Resident is what is in use now.

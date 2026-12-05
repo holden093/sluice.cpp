@@ -341,6 +341,19 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->hc_rank = ap.q4.hc_rank;
     m->ple_layer = ap.q4.hc ? ap.q4.ple_layer : -1;
     m->gdn_gate_sigmoid = ap.gdn_gate_sigmoid;
+    if (m->hc) {
+        m->ple_conv_kernel = ap.q4.ple_conv;
+        m->ple_row = ap.q4.ple_row;
+        m->ple_hist_len = (ap.q4.ple_conv - 1) * ap.q4.ple_ngram;
+        m->ple = (ple_hash_params){.ngram = ap.q4.ple_ngram, .heads = ap.q4.ple_heads, .n_heads = ap.q4.ple_n_heads, .eos = ap.q4.ple_eos};
+        memcpy(m->ple.mult, ap.q4.ple_mult, sizeof m->ple.mult);
+        memcpy(m->ple.off, ap.q4.ple_off, sizeof m->ple.off);
+        memcpy(m->ple.vocab, ap.q4.ple_vocab, sizeof m->ple.vocab);
+        // The indexer keeps every earlier block of idx_compress tokens until a token has more than top_k / compress of them: below that the dense attention is exact.
+        int compress = 0;
+        for (uint32_t i = 0; i < ap.n_block; i++) if (ap.q4.compress[i] > 0) { compress = ap.q4.compress[i]; break; }
+        m->dense_limit = compress > 0 ? ap.q4.idx_top_k / compress * compress + compress - 1 : 0;
+    }
     const uint32_t n_mtp = ap.n_mtp;
     m->n_layer = (int)(ap.n_block - n_mtp);
     if (m->n_used < 1 || m->n_used > m->n_expert) die("%s: experts used per token is %d, the model has %d experts", path, m->n_used, m->n_expert);
@@ -398,7 +411,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->layers = xcalloc((size_t)m->n_load, sizeof *m->layers);
     {
         const int state_slots = m->n_slots + (m->mtp ? 1 : 0) > m->n_load ? m->n_slots + (m->mtp ? 1 : 0) : m->n_load; // = n_load for one slot per layer
-        m->res_cap = (resident_bound(m->arch, g, (size_t)state_slots * (m->conv_bytes + m->dn_bytes + 512)) + 4095) & ~(size_t)4095;
+        m->res_cap = (resident_bound(m->arch, g, (size_t)state_slots * (m->conv_bytes + m->dn_bytes + 512) + (m->hc ? (size_t)m->hc * (size_t)m->n_embd * (size_t)(m->ple_hist_len + 1) * 4 + 4096 : 0)) + 4095) & ~(size_t)4095;
         m->res = map_shared(m->res_cap);
     }
     expert_layer_spec *specs = xcalloc((size_t)m->n_load, sizeof *specs);
@@ -417,6 +430,25 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             MAT(hc_ffn_down, ARCH_T_HC_FFN_DOWN_INJECT);
             MAT(hc_ffn_up, ARCH_T_HC_FFN_UP);
             q4_check_hc(m, l, il);
+            if (il == m->ple_layer) {
+                F32(ple_norm_key, ARCH_T_PLE_NORM_KEY);
+                F32(ple_norm_query, ARCH_T_PLE_NORM_QUERY);
+                F32(ple_norm_conv, ARCH_T_PLE_NORM_CONV);
+                MAT(ple_key, ARCH_T_PLE_KEY);
+                MAT(ple_value, ARCH_T_PLE_VALUE);
+                arch_tensor_name(m->arch, buf, sizeof buf, il, ARCH_T_PLE_CONV1D);
+                const gguf_tensor *ct = need_tensor(g, buf);
+                const int ch = m->hc * m->n_embd;
+                if (ct->type != T_F16 || ct->ne[0] != m->ple_conv_kernel || ct->ne[1] != ch) die("%s: expected F16 [%d, %d]", buf, m->ple_conv_kernel, ch);
+                uint16_t *half = xmalloc(ct->size);
+                read_full(fd, half, ct->size, ct->offset);
+                l->ple_conv = model_res_alloc(m, (size_t)ch * (size_t)m->ple_conv_kernel * 4);
+                f16_to_f32(ch * m->ple_conv_kernel, l->ple_conv, half);
+                m->resident += (size_t)ch * (size_t)m->ple_conv_kernel * 4;
+                free(half);
+                if (l->ple_key.n_in != m->ple.n_heads * m->ple_row || l->ple_key.n_out != ch || l->ple_value.n_out != m->n_embd)
+                    die("layer %d: the n-gram projections have shapes %d x %d and %d x %d", il, l->ple_key.n_in, l->ple_key.n_out, l->ple_value.n_in, l->ple_value.n_out);
+            }
         } else {
             F32(attn_norm, ARCH_T_ATTN_NORM);
             F32(post_norm, ARCH_T_POST_NORM);
@@ -520,6 +552,14 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     }
     load_matrix(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT), &m->output);
     if (m->draft) m->draft->load(m, fd, g, p->n_ubatch);
+    if (m->arch->extra) m->arch->extra->alloc(m);
+    if (m->hc && m->ple_layer >= 0) { // the n-gram table: its own descriptor on part 2, O_DIRECT reads (src/model_ple.c)
+        const gguf_tensor *tab = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_PLE_TABLE));
+        const size_t row = gguf_row_bytes(tab->type, tab->ne[0]);
+        if (tab->type != T_IQ4_NL || tab->ne[0] != m->ple_row || (uint64_t)tab->ne[1] < m->ple.vocab[m->ple.n_heads - 1] + m->ple.off[m->ple.n_heads - 1])
+            die("%s: the table is not rows of %d IQ4_NL values that cover the heads", buf, m->ple_row);
+        m->ple_rd = ple_reader_open(gguf_part_path(g, tab->part), tab->offset, row, (uint64_t)tab->ne[1], p->n_threads, 16384, 1);
+    }
 
     create_caches(m, path, p->expert_cache_bytes, specs);
 #ifdef SLUICE_SYCL
@@ -578,6 +618,7 @@ void model_free(model *m) {
     free(m->pre_n);
     free(m->pre_pos);
     close(m->embd_fd);
+    ple_reader_close(m->ple_rd);
     munmap(m->arena, m->arena_cap);
     for (int i = 0; i < m->n_threads; i++) free(m->attn_scores[i]);
     free(m->attn_scores);
@@ -720,6 +761,8 @@ void model_mem_report(const model *m, const char *extra_kind, uint64_t extra_byt
 #undef ADD
 }
 
+ple_stats model_ple_stats(const model *m) { return m->ple_rd ? ple_reader_stats(m->ple_rd) : (ple_stats){0}; }
+
 model_timers model_get_timers(const model *m) {
     model_timers t = m->t;
     t.io = model_expert_stats(m).io_seconds;
@@ -735,6 +778,7 @@ model_timers model_get_timers(const model *m) {
 void model_reset(model *m) {
     for (int i = 0; i < m->n_slots; i++)
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->recurrent) state_ops_for(m->slots[i].kind)->reset(m, &m->slots[i]);
+    if (m->arch->extra) m->arch->extra->reset(m);
     m->n_past = 0;
     m->n_kept = 0;
     if (m->draft) m->draft->reset(m);
@@ -1162,6 +1206,7 @@ int model_preload_step(model *m, int max_experts) {
 static void free_snapshots(model *m) {
     for (int i = 0; i < m->n_slots; i++)
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->recurrent) state_ops_for(m->slots[i].kind)->snap_free(m, &m->slots[i]);
+    if (m->arch->extra) m->arch->extra->snap_free(m);
 }
 
 static void ensure_snapshots(model *m, int n_keep) {
@@ -1170,6 +1215,7 @@ static void ensure_snapshots(model *m, int n_keep) {
     free_snapshots(m);
     for (int i = 0; i < m->n_slots; i++)
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->recurrent) state_ops_for(m->slots[i].kind)->snap_alloc(m, &m->slots[i], n_keep);
+    if (m->arch->extra) m->arch->extra->snap_alloc(m, n_keep);
     m->resident += (size_t)(n_keep - old_cap) * (size_t)m->n_recurrent * (m->conv_bytes + m->dn_bytes);
     m->snap_cap = n_keep;
 }
@@ -1178,6 +1224,7 @@ void model_rollback(model *m, int n) {
     if (n <= 0 || n > m->n_kept) die("rollback of %d tokens: %d kept", n, m->n_kept);
     for (int i = 0; i < m->n_slots; i++)
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->recurrent) state_ops_for(m->slots[i].kind)->restore(m, &m->slots[i], n);
+    if (m->arch->extra) m->arch->extra->restore(m, n);
     m->n_past -= n;
     if (m->draft) m->draft->rollback(m);
     m->n_kv_valid = m->n_past;
@@ -1195,7 +1242,7 @@ struct model_state {
 model_state *model_state_new(const model *m) {
     model_state *s = xcalloc(1, sizeof *s);
     s->tokens = xmalloc((size_t)m->n_ctx * sizeof(int));
-    s->bytes = (size_t)m->n_recurrent * (m->conv_bytes + m->dn_bytes) + (m->draft ? m->draft->state_bytes(m) : 0); // the sum of the recurrent kinds' fixed_bytes
+    s->bytes = (size_t)m->n_recurrent * (m->conv_bytes + m->dn_bytes) + (m->arch->extra ? m->arch->extra->state_bytes(m) : 0) + (m->draft ? m->draft->state_bytes(m) : 0); // the sum of the recurrent kinds' fixed_bytes
     s->data = xaligned(s->bytes);
     return s;
 }
@@ -1217,6 +1264,7 @@ void model_state_save(const model *m, model_state *s) {
         ops->save(m, st, p);
         p += ops->fixed_bytes(m);
     }
+    if (m->arch->extra) { m->arch->extra->save(m, p); p += m->arch->extra->state_bytes(m); }
     if (m->draft) m->draft->state_save(m, p);
 }
 
@@ -1284,6 +1332,7 @@ int model_state_load(model *m, const model_state *s) {
         ops->load(m, st, p);
         p += ops->fixed_bytes(m);
     }
+    if (m->arch->extra) { m->arch->extra->load(m, p); p += m->arch->extra->state_bytes(m); }
     if (m->draft) m->draft->state_load(m, p, s->n_past);
     m->n_past = s->n_past;
     m->n_kept = 0;
@@ -2300,8 +2349,8 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
 
     size_t mark_base = m->arena_used;
 
-    if (m->hc) { // qwen4exp: the residual is hc streams; its forward is in model_qwen4.c and ends with the head mixer
-        m->h = model_q4_forward(m, cur, n, n_output, n_keep, pos0);
+    if (m->arch->forward) { // the architecture's own layer loop (qwen4exp: the residual is hc streams, model_qwen4.c; it ends with the head mixer)
+        m->h = m->arch->forward(m, cur, n, n_output, n_keep, pos0);
         m->n_h = n_output;
         m->n_past += n;
         m->n_kv_valid = m->n_past;

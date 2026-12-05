@@ -2,6 +2,7 @@
 // The backbone is qwen35moe's (Gated DeltaNet and attention blocks, a routed and a shared expert); new are the hyper-connection mixers, the indexer of the
 // attention blocks, the n-gram (PLE) layer and a different MTP head (docs/roadmap/epic-evidence/Q4/0/report.md). The forward pass is not built yet: not_ready.
 #include "arch.h"
+#include "model_impl.h"
 #include "util.h"
 
 #include <stdio.h>
@@ -79,6 +80,8 @@ static void read_params(const arch_desc *d, const gguf *g, arch_params *o) {
     o->q4.ple_eos = (int)U32("ple.eos_token_id");
     o->q4.ple_image = gguf_find_kv(g, arch_key(d, k, sizeof k, "ple.image_token_id")) ? (int)U32("ple.image_token_id") : o->q4.ple_eos;
     o->q4.ple_row = (int)U32("embedding_length_per_layer_input");
+    // A table row is whole IQ4_NL blocks of 32 values (18 bytes each); the reader's buffers hold a row and its page alignment, and a row of more than 4,096 values (2,304 bytes) is not a n-gram embedding.
+    if (o->q4.ple_row < 32 || o->q4.ple_row % 32 || o->q4.ple_row > 4096) die("qwen4exp: embedding_length_per_layer_input is %d, it must be a multiple of 32 between 32 and 4096", o->q4.ple_row);
     o->q4.ple_n_heads = (o->q4.ple_ngram - 1) * o->q4.ple_heads;
     if (o->q4.ple_ngram < 2 || o->q4.ple_ngram > 8 || o->q4.ple_n_heads < 1 || o->q4.ple_n_heads > 16) die("qwen4exp: n-gram size %d with %d heads is not supported", o->q4.ple_ngram, o->q4.ple_heads);
     if (read_arr(g, d, "ple.layer_multipliers", o->q4.ple_mult, 8) < o->q4.ple_ngram) die("qwen4exp: ple.layer_multipliers has fewer than %d entries", o->q4.ple_ngram);
@@ -272,8 +275,8 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
             want(&c, NAME(il, ARCH_T_SSM_OUT), 2, p->ssm_inner, E, 0, PROJ, 0, 0);
         }
         if (il == p->q4.ple_layer) {
-            want(&c, NAME(il, ARCH_T_PLE_KEY), 2, E, hcd, 0, HALF, 0, 0);
-            want(&c, NAME(il, ARCH_T_PLE_VALUE), 2, E, E, 0, HALF, 0, 0);
+            want(&c, NAME(il, ARCH_T_PLE_KEY), 2, (int64_t)p->q4.ple_n_heads * p->q4.ple_row, hcd, 0, HALF, 0, 0); // the rows of all heads side by side are its input
+            want(&c, NAME(il, ARCH_T_PLE_VALUE), 2, (int64_t)p->q4.ple_n_heads * p->q4.ple_row, E, 0, HALF, 0, 0);
             want(&c, NAME(il, ARCH_T_PLE_CONV1D), 2, p->q4.ple_conv, hcd, 0, HALF, 0, 0);
             want(&c, NAME(il, ARCH_T_PLE_NORM_KEY), 1, hcd, 0, 0, F32_ONLY, 0, 0);
             want(&c, NAME(il, ARCH_T_PLE_NORM_QUERY), 1, hcd, 0, 0, F32_ONLY, 0, 0);
@@ -316,7 +319,7 @@ const arch_desc arch_qwen4exp = {
     .build_schedule = build_schedule,
     .streamed = streamed,
     .check = check,
-    .not_ready = "qwen4exp forward not implemented yet (Q4.5 and later: the n-gram layer is missing): the file loads and checks, this version cannot run it",
-    .not_ready_switch = "SLUICE_TEST_QWEN4_STUB",
+    .forward = model_q4_forward,
+    .extra = &q4_extra_ops,
     .draft = NULL,
 };
