@@ -475,3 +475,6 @@ include(cmake/q4_5.cmake)
 
 # Q4.6: the qwen4exp indexer and sparse attention, and their tests (cmake/q4_6.cmake).
 include(cmake/q4_6.cmake)
+
+# Q4.7: the qwen4exp MTP head (drafting) and its tests (cmake/q4_7.cmake).
+include(cmake/q4_7.cmake)

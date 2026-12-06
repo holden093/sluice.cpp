@@ -253,6 +253,8 @@ static void test_indexer(void) {
     slot_state cp = make_slot(m);
     const state_ops *ops = state_ops_for(ARCH_KIND_ATTN);
     char *cell = xmalloc(ops->cell_bytes(m));
+    run_prepare(m, &l, &cp, x2, 0, NTOK, &sel); // the destination has pooled keys already (made from other cells it holds): the writes must invalidate them
+    CHECK(cp.idx_pooled == NTOK / C, "the destination slot has its pooled keys before the copy (%d)", cp.idx_pooled);
     for (int c = 0; c < NTOK; c++) { ops->cell_read(m, &fresh, c, cell); ops->cell_write(m, &cp, c, cell); }
     CHECK(cp.idx_pooled == 0, "writing cells invalidates the pooled keys (%d valid)", cp.idx_pooled);
     float *x3 = xmalloc(sizeof(float) * (NTOK + 1) * E);

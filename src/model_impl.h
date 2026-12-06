@@ -196,6 +196,11 @@ struct model {
     void *regrow_ctx;
     int draft_max, dump_attn; // model_params at load: whether a decode can fall back to the CPU (model_gpu_always)
     int mtp, head, n_load;
+    int h_width;           // values of the hidden state the draft head reads and returns for a token: n_embd, or the streams' n_embd * hc (qwen4exp)
+    const float *hid;      // [n_h][h_width], the rows model_row_h returns; NULL: m->h (n_embd wide)
+    // qwen4exp's MTP head: its own head mixer (nextn.hc_head_*)
+    float *mtp_hc_norm;
+    matrix mtp_hc_down, mtp_hc_up;
     const struct draft_ops *draft; // the arch's draft ops when drafting is on (mtp), else NULL
     int mtp_past;
     uint8_t *head_used; // [n_expert]
@@ -270,6 +275,8 @@ typedef struct draft_ops {
     void (*state_load)(model *m, const void *src, int n_past);
     void (*rollback)(model *m);                               // after model_rollback: the head's position follows the main model's
     void (*fill)(model *m, int n_cells);                      // after the bench context fill
+    // One pass of the head over n tokens: h_in [n][h_width] the hidden state before each token, h_out [n][h_width] the head's own, logits of the last row when not NULL.
+    void (*forward)(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits);
     void (*step)(model *m, int tok, const float *h_in, float *logits, float *h_out);
     void (*rewind)(model *m);
     void (*catchup)(model *m, const int *tokens, const float *h_in, int n, const float *h_next);
@@ -279,6 +286,8 @@ typedef struct draft_ops {
 
 // The CPU operators the qwen4exp forward (src/model_qwen4.c) shares with the core (model.c).
 void *model_arena_alloc(model *m, size_t n);
+float *model_load_f32(model *m, int fd, const gguf *g, const char *name);          // resident tensors for the draft head's loader
+void model_load_matrix(model *m, int fd, const gguf *g, const char *name, matrix *out);
 void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out);
 void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps);
 void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out);
@@ -286,6 +295,9 @@ void model_attn_full(model *m, layer *l, slot_state *st, const float *x, int n, 
 void model_attn_scan(model *m, slot_state *st, const float *q, int pos, const int *cells, int n_cells, float *out);
 void model_gdn_gated_norm(model *m, const float *ssm_norm, float *attn, float *z, int n);
 void model_ffn(model *m, layer *l, int il, int si, const float *x, int n, float *out);
+
+void model_q4_mtp_load(model *m, int fd, const gguf *g); // the head's tensors (model_qwen4.c)
+void model_q4_mtp_forward(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits);
 
 // qwen4exp forward (model_qwen4.c). The residual is [n][hc][n_embd] floats, one row of hc streams per token.
 // model_q4_forward runs every layer on the embeddings emb [n][n_embd] and returns the head mixer's output for the last n_output tokens ([n_output][n_embd], in the arena).

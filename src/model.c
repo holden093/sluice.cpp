@@ -338,6 +338,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->freq_base = ap.freq_base;
     m->n_rot = ap.n_rot;
     m->hc = ap.q4.hc;
+    m->h_width = ap.q4.hc > 0 ? ap.n_embd * ap.q4.hc : ap.n_embd;
     m->hc_rank = ap.q4.hc_rank;
     m->ple_layer = ap.q4.hc ? ap.q4.ple_layer : -1;
     m->gdn_gate_sigmoid = ap.gdn_gate_sigmoid;
@@ -498,7 +499,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             MAT(wo, ARCH_T_ATTN_OUT);
             F32(q_norm, ARCH_T_Q_NORM);
             F32(k_norm, ARCH_T_K_NORM);
-            if (m->idx_dim > 0 && il != m->head) {
+            if (m->idx_dim > 0) {
                 MAT(idx_q, ARCH_T_IDX_Q_PROJ);
                 MAT(idx_k, ARCH_T_IDX_K_PROJ);
                 F32(idx_q_norm, ARCH_T_IDX_Q_NORM);
@@ -666,6 +667,7 @@ int model_n_past(const model *m) { return m->n_past; }
 int model_n_threads(const model *m) { return m->n_threads; }
 int model_n_ctx(const model *m) { return m->n_ctx; }
 int model_n_embd(const model *m) { return m->n_embd; }
+int model_h_width(const model *m) { return m->h_width; }
 int model_mtp_experts_used(const model *m) {
     int used = 0;
     for (int e = 0; e < m->n_expert; e++) used += m->head_used[e];
@@ -729,9 +731,9 @@ int model_mem_items(const model *m, mem_item *out) {
     if (m->gpu) gpu_mem(m->gpu, &acta, &actt, &gheap);
     out[n++] = (mem_item){"activations (GPU)", acta, actt, 1};
     out[n++] = (mem_item){"scratch arena (virtual)", m->arena_cap, mem_touched(m->arena, m->arena_cap), 0};
-    const size_t E = (size_t)m->n_expert, D = (size_t)m->n_embd;
+    const size_t E = (size_t)m->n_expert;
     size_t other = (size_t)m->n_threads * (size_t)m->n_ctx * (size_t)attn_group_padded(m) * sizeof(float) + (size_t)m->n_ctx * sizeof(int) + (size_t)m->n_rot * sizeof(float) +
-                   (size_t)m->n_layer * E * sizeof(uint32_t) + E + (m->mtp_pending ? D * sizeof(float) + (size_t)(m->n_ubatch + 1) * D * sizeof(float) : 0) +
+                   (size_t)m->n_layer * E * sizeof(uint32_t) + E + (m->mtp_pending ? (size_t)m->h_width * sizeof(float) + (size_t)(m->n_ubatch + 1) * (size_t)m->h_width * sizeof(float) : 0) +
                    (size_t)m->n_load * sizeof(layer) + (size_t)(m->n_slots + 1) * sizeof(slot_state) + (size_t)ARCH_MAX_STEPS * sizeof(arch_step) + // the layer, slot and schedule arrays
                    (size_t)m->n_layer * (3 * sizeof(int) + sizeof(double)) + (size_t)m->n_sched * 2 * sizeof(int) + gheap;                        // the cache maps, the GPU backend's heap arrays
     out[n++] = (mem_item){"other host buffers", other, other, 0};
@@ -2343,6 +2345,7 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
     // kept batch of 64 or more rows is refused on the GPU (the CPU would read the planar expert slots). Both paths share all state
     // (snapshots included), so they can alternate.
     if (m->gpu && !m->dbg_attn && n_keep > 0 && n >= 64) die("a GPU verify decode keeps rollback points for at most 63 rows, got %d", n);
+    m->hid = NULL;
     if (m->gpu && !m->dbg_attn) {
         if (n_keep > 0) ensure_snapshots(m, n_keep);
         m->gpu_keep = n_keep;
@@ -2351,6 +2354,7 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
         return;
     }
     m->gpu_logits = 0;
+    m->hid = NULL;
     const int D = m->n_embd;
     const int pos0 = m->n_past;
 
@@ -2409,13 +2413,15 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
     m->n_kv_valid = m->n_past;
 }
 
+// The rows of the main model's hidden state for the draft head (h_width wide). The logits read the rows of m->h, which for qwen4exp are narrower (the head mixer's output).
 const float *model_row_h(const model *m, int row) {
     if (row < 0 || row >= m->n_h) die("no output row %d: %d available", row, m->n_h);
-    return m->h + (size_t)row * (size_t)m->n_embd;
+    return (m->hid ? m->hid : m->h) + (size_t)row * (size_t)m->h_width;
 }
 
 void model_row_logits(model *m, int row, float *logits) {
-    const float *h = model_row_h(m, row);
+    if (row < 0 || row >= m->n_h) die("no output row %d: %d available", row, m->n_h);
+    const float *h = m->h + (size_t)row * (size_t)m->n_embd;
     if (row < m->gpu_logits) {
         memcpy(logits, gpu_row_logits(m->gpu, row), (size_t)m->n_vocab * sizeof(float));
         return;
@@ -2481,9 +2487,9 @@ static void mtp_forward(model *m, const int *tokens, const float *h_in, int n, f
 }
 
 static void mtp_step(model *m, int tok, const float *h_in, float *logits, float *h_out) {
-    float *in = xaligned((size_t)m->n_embd * sizeof(float));
-    memcpy(in, h_in, (size_t)m->n_embd * sizeof(float));
-    mtp_forward(m, &tok, in, 1, h_out, logits);
+    float *in = xaligned((size_t)m->h_width * sizeof(float));
+    memcpy(in, h_in, (size_t)m->h_width * sizeof(float));
+    m->draft->forward(m, &tok, in, 1, h_out, logits);
     free(in);
 }
 
@@ -2494,15 +2500,15 @@ static const float *mtp_pending_h(const model *m) { return m->mtp_pending; }
 static void mtp_catchup(model *m, const int *tokens, const float *h_in, int n, const float *h_next) {
     // Accepted rows only reach here, after the caller rolled back the rest.
     m->mtp_past = m->n_past - n;
-    float *h_out = xaligned((size_t)n * (size_t)m->n_embd * sizeof(float));
-    mtp_forward(m, tokens, h_in, n, h_out, NULL);
+    float *h_out = xaligned((size_t)n * (size_t)m->h_width * sizeof(float));
+    m->draft->forward(m, tokens, h_in, n, h_out, NULL);
     free(h_out);
-    memcpy(m->mtp_pending, h_next, (size_t)m->n_embd * sizeof(float));
+    memcpy(m->mtp_pending, h_next, (size_t)m->h_width * sizeof(float));
 }
 
 // The decode that keeps the head in step: the main model's rows, then the head over the accepted tokens with the previous pending hidden state.
 static void mtp_decode(model *m, const int *tokens, int n, float *logits_out) {
-    const size_t D = (size_t)m->n_embd;
+    const size_t D = (size_t)m->h_width;
     model_decode_rows(m, tokens, n, n, 0);
     model_row_logits(m, n - 1, logits_out);
     memcpy(m->mtp_rows, m->mtp_pending, D * sizeof(float));
@@ -2510,6 +2516,10 @@ static void mtp_decode(model *m, const int *tokens, int n, float *logits_out) {
     mtp_catchup(m, tokens, m->mtp_rows, n, m->mtp_rows + (size_t)n * D);
 }
 
+static void mtp_buffers(model *m, int n_ubatch) {
+    m->mtp_pending = xcalloc((size_t)m->h_width, sizeof(float));
+    m->mtp_rows = xaligned((size_t)(n_ubatch + 1) * (size_t)m->h_width * sizeof(float));
+}
 static void mtp_load(model *m, int fd, const gguf *g, int n_ubatch) {
     char buf[128];
     arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_EH_PROJ);
@@ -2520,8 +2530,12 @@ static void mtp_load(model *m, int fd, const gguf *g, int n_ubatch) {
     m->hnorm = load_f32(m, fd, g, buf);
     arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_SHARED_HEAD_NORM);
     m->shared_head_norm = load_f32(m, fd, g, buf);
-    m->mtp_pending = xcalloc((size_t)m->n_embd, sizeof(float));
-    m->mtp_rows = xaligned((size_t)(n_ubatch + 1) * (size_t)m->n_embd * sizeof(float));
+    mtp_buffers(m, n_ubatch);
+}
+// qwen4exp's head: its tensors are loaded by model_qwen4.c, the buffers are the same as the others.
+static void mtp_load_hc(model *m, int fd, const gguf *g, int n_ubatch) {
+    model_q4_mtp_load(m, fd, g);
+    mtp_buffers(m, n_ubatch);
 }
 static void mtp_free(model *m) {
     free(m->mtp_pending);
@@ -2529,12 +2543,12 @@ static void mtp_free(model *m) {
 }
 static void mtp_reset(model *m) {
     m->mtp_past = 0;
-    memset(m->mtp_pending, 0, (size_t)m->n_embd * sizeof(float));
+    memset(m->mtp_pending, 0, (size_t)m->h_width * sizeof(float));
 }
-static size_t mtp_state_bytes(const model *m) { return (size_t)m->n_embd * sizeof(float); }
-static void mtp_state_save(const model *m, void *dst) { memcpy(dst, m->mtp_pending, (size_t)m->n_embd * sizeof(float)); }
+static size_t mtp_state_bytes(const model *m) { return (size_t)m->h_width * sizeof(float); }
+static void mtp_state_save(const model *m, void *dst) { memcpy(dst, m->mtp_pending, (size_t)m->h_width * sizeof(float)); }
 static void mtp_state_load(model *m, const void *src, int n_past) {
-    memcpy(m->mtp_pending, src, (size_t)m->n_embd * sizeof(float));
+    memcpy(m->mtp_pending, src, (size_t)m->h_width * sizeof(float));
     m->mtp_past = n_past;
 }
 static void mtp_rollback(model *m) { m->mtp_past = m->n_past; }
@@ -2543,7 +2557,15 @@ static void mtp_fill(model *m, int n_cells) { m->mtp_past = n_cells; }
 // qwen35moe's MTP head behind the draft operations, unchanged: one attention + MoE block that re-enters with the embedding of the next token and the main
 // model's hidden state.
 const draft_ops draft_mtp_ops = {
-    .name = "mtp", .blocks = 1, .load = mtp_load, .free = mtp_free, .reset = mtp_reset, .state_bytes = mtp_state_bytes, .state_save = mtp_state_save,
+    .name = "mtp", .blocks = 1, .load = mtp_load, .forward = mtp_forward, .free = mtp_free, .reset = mtp_reset, .state_bytes = mtp_state_bytes, .state_save = mtp_state_save,
+    .state_load = mtp_state_load, .rollback = mtp_rollback, .fill = mtp_fill, .step = mtp_step, .rewind = mtp_rewind, .catchup = mtp_catchup,
+    .pending = mtp_pending_h, .decode = mtp_decode,
+};
+
+
+// qwen4exp's MTP head behind the same operations: the hidden state is the 4 streams of the residual (h_width), the head one hyper-connection block (model_qwen4.c).
+const draft_ops draft_mtp_hc_ops = {
+    .name = "mtp-hc", .blocks = 1, .load = mtp_load_hc, .forward = model_q4_mtp_forward, .free = mtp_free, .reset = mtp_reset, .state_bytes = mtp_state_bytes, .state_save = mtp_state_save,
     .state_load = mtp_state_load, .rollback = mtp_rollback, .fill = mtp_fill, .step = mtp_step, .rewind = mtp_rewind, .catchup = mtp_catchup,
     .pending = mtp_pending_h, .decode = mtp_decode,
 };
@@ -2567,6 +2589,8 @@ void model_decode(model *m, const int *tokens, int n, float *logits_out) {
 }
 
 void *model_arena_alloc(model *m, size_t n) { return arena_alloc(m, n); }
+float *model_load_f32(model *m, int fd, const gguf *g, const char *name) { return load_f32(m, fd, g, name); }
+void model_load_matrix(model *m, int fd, const gguf *g, const char *name, matrix *out) { load_matrix(m, fd, g, name, out); }
 void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out) { mat_mul(m, w, in, n, out); }
 void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps) { rms_norm_mul(dim, y, x, w, eps); }
 void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out) { attn_linear(m, l, st, x, n, n_keep, out); }

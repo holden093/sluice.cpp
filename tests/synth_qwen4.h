@@ -78,7 +78,9 @@ SQ uint8_t q4byte(const char *name, size_t j) {
     for (const char *p = name; *p; p++) h = (h ^ (uint8_t)*p) * 1099511628211ull;
     h ^= (uint64_t)j * 0x9e3779b97f4a7c15ull;
     h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ull; h ^= h >> 32;
-    return (uint8_t)h;
+    // 0x20 .. 0x3b: as the bytes of a float or a half precision scale they are finite and small, as quantized values they are small, so a forward pass over the file computes numbers
+    // (the draft-op test); positive only, so they mean nothing else
+    return (uint8_t)(0x20 + h % 28);
 }
 
 SQ void q4add(q4model *m, const char *name, int type, int nd, int a, int b, int c, int part) {

@@ -321,5 +321,5 @@ const arch_desc arch_qwen4exp = {
     .check = check,
     .forward = model_q4_forward,
     .extra = &q4_extra_ops,
-    .draft = NULL,
+    .draft = &draft_mtp_hc_ops,
 };

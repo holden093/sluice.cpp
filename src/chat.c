@@ -201,7 +201,7 @@ static stop_reason generate(chat *ch, int lim, int *n_gen_out) {
     ch->live_t0 = now_sec();
     think_start(ch);
     if (c->draft_max > 0) {
-        const int D = model_n_embd(c->m), n_max = c->draft_max;
+        const int D = model_h_width(c->m), n_max = c->draft_max;
         float *dlogits = xaligned((size_t)nv * 4), *dh = xaligned((size_t)D * 4), *rows = xaligned((size_t)(n_max + 2) * (size_t)D * 4);
         int *batch = xmalloc((size_t)(n_max + 1) * sizeof(int));
         int done = 0, tok = sampler_sample(c->smp, c->logits, nv, c->sbuf);

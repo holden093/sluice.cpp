@@ -887,7 +887,7 @@ int main(int argc, char **argv) {
     char piece[512];
     uint64_t n_drafted = 0, n_accepted = 0, n_rounds = 0;
     if (a.draft_max > 0) {
-        const int D = model_n_embd(m);
+        const int D = model_h_width(m);
         const int n_max = a.draft_max;
         float *dlogits = xaligned((size_t)nv * 4);
         float *dh = xaligned((size_t)D * 4);
@@ -971,7 +971,7 @@ int main(int argc, char **argv) {
     float *mtp_logits = NULL, *mtp_h = NULL;
     if (f_mtp) {
         mtp_logits = xaligned((size_t)nv * 4);
-        mtp_h = xaligned((size_t)model_n_embd(m) * 4);
+        mtp_h = xaligned((size_t)model_h_width(m) * 4);
     }
     for (; a.draft_max == 0 && n_gen < a.n_predict; n_gen++) {
         if (model_n_past(m) >= a.n_ctx) {
@@ -990,12 +990,12 @@ int main(int argc, char **argv) {
         }
         if (f_mtp) {
             // Three draft steps from here, each logits then h, for the reference comparison.
-            memcpy(mtp_h, model_mtp_pending_h(m), (size_t)model_n_embd(m) * 4);
+            memcpy(mtp_h, model_mtp_pending_h(m), (size_t)model_h_width(m) * 4);
             int step_tok = tok;
             for (int step = 0; step < 3; step++) {
                 model_mtp_step(m, step_tok, mtp_h, mtp_logits, mtp_h);
                 fwrite(mtp_logits, 4, (size_t)nv, f_mtp);
-                fwrite(mtp_h, 4, (size_t)model_n_embd(m), f_mtp);
+                fwrite(mtp_h, 4, (size_t)model_h_width(m), f_mtp);
                 step_tok = sampler_sample(&(sampler){.temp = 0}, mtp_logits, nv, sbuf);
             }
             model_mtp_rewind(m);

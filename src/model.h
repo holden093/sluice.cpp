@@ -75,6 +75,8 @@ void model_mtp_catchup(model *m, const int *tokens, const float *h_in, int n, co
 // h of the last decoded position, zero at the start of a sequence.
 const float *model_mtp_pending_h(const model *m);
 int model_n_embd(const model *m);
+// The values of the hidden state of one position that the draft head takes (model_row_h, model_mtp_*): n_embd, or n_embd times the residual streams for qwen4exp.
+int model_h_width(const model *m);
 // Experts of the head that have been used (out of the model's expert count).
 int model_mtp_experts_used(const model *m);
 

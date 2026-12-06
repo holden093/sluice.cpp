@@ -432,3 +432,16 @@ The table reads are 0.7% of the prompt time and 1.0 to 1.2% of a generated token
 
 The generation speed at 8K and 20K is within the noise of 32 tokens (95 to 97% expert cache hits; the 8K run was the slower one): the attention reads at most 2,051 cells, so a token does not get slower with the context, and the indexer adds 2.6 ms. Memory per token: KV 2 KiB and indexer 320 bytes (raw keys 256, pooled 64) for each of the 10 attention layers: 131,072 tokens 2.5 + 0.39 GiB, 1,048,576 tokens 20 + 3.1 GiB. Peak RSS at 20,000 tokens 15.2 GiB.
 
+
+### Qwen4 MTP head on the CPU (Q4.7)
+
+`sluice --cpu --temp 0 --ignore-eos -n 128 --cache-mib 12288 -c 4096`, one run per cell (the no-draft baseline was run twice: 11.4 and 11.6 tok/s on code, 10.2 to 11.6 on prose, so differences under 10% are within the noise); the head holds 0.55 GiB (with its experts, resident) when `--draft-max` > 0. The code prompt is the first 6,000 bytes of `src/model_idx.c`, the prose the first 6,000 bytes of `docs/overview.md`. Evidence `docs/roadmap/epic-evidence/Q4/7/round-1/perf/`.
+
+| `--draft-max` | code tok/s | code acceptance | prose tok/s | prose acceptance |
+|---|---|---|---|---|
+| 0 | 11.6 | | 10.2 (11.6 earlier) | |
+| 1 | 12.0 | 93.8% | 12.2 | 90.9% |
+| 2 | 9.4 | 77.8% | 10.6 | 72.8% |
+| 4 | 7.5 | 44.0% | 7.7 | 42.5% |
+
+Acceptance on the 37-token prompt (64 tokens): 75% at 1, 60% at 2, 30% at 4 (9.5, 8.1 and 6.3 tok/s against 9.2); on 2,300 tokens (48 tokens): 96% at 1, 65% at 2. The output is byte-identical for every setting (`q4_draft`). On the CPU a draft step costs about as much as a trunk token (its own MoE with its experts, 512 MB of weights read per step), so only the first draft pays and only when it is accepted nine times in ten: the gain at 1 is 4 to 20%, inside the noise of the baseline; two or more lose. The Qwen4 profile keeps `draft_max = 0`.

@@ -268,9 +268,10 @@ void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop,
     const int hc = m->hc, D = m->n_embd;
     int si = -1;
     for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
-    if (si < 0) die("qwen4exp has no layer %d", il);
+    const int is_head = m->mtp && il == m->head; // the MTP block: not in the schedule, its own slot and no cache visit
+    if (si < 0 && !is_head) die("qwen4exp has no layer %d", il);
     layer *l = &m->layers[il];
-    slot_state *st = &m->slots[m->sched[si].slot];
+    slot_state *st = is_head ? &m->slots[m->head_slot] : &m->slots[m->sched[si].slot];
     const size_t mark = m->arena_used;
 
     float *mixed = model_arena_alloc(m, (size_t)n * (size_t)D * 4);
@@ -349,5 +350,67 @@ float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_k
     model_q4_hc_mix(m, -1, x, n_output, m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, h, NULL, NULL, NULL);
     m->arena_used = keep;
     m->t.lm_head += now_sec() - t_stage;
+    m->hid = res + (size_t)(n - n_output) * (size_t)hc * (size_t)D; // the draft head reads the residual before the head mixer, flat
     return h;
+}
+
+// ---- the MTP head ---------------------------------------------------------------------------------------------------------------------------------------------
+// One block like a trunk layer (hyper-connection mixers, attention with an indexer and its own KV, MoE with Q5_K experts), entered with the embedding of the token and the
+// main model's residual: per stream, eh_proj(concat(rms(embedding) * enorm, rms(h of the stream) * hnorm[stream])); its own residual is the next step's h; its logits come
+// from its own head mixer (nextn.hc_head_*) and output.weight. The reference is graph_mtp in qwen4exp.cpp.
+
+void model_q4_mtp_load(model *m, int fd, const gguf *g) {
+    char buf[128];
+    const int hc = m->hc, D = m->n_embd;
+#define NAME(t) arch_tensor_name(m->arch, buf, sizeof buf, m->head, (t))
+    model_load_matrix(m, fd, g, NAME(ARCH_T_MTP_EH_PROJ), &m->eh_proj);
+    m->enorm = model_load_f32(m, fd, g, NAME(ARCH_T_MTP_ENORM));
+    m->hnorm = model_load_f32(m, fd, g, NAME(ARCH_T_MTP_HNORM));
+    m->mtp_hc_norm = model_load_f32(m, fd, g, NAME(ARCH_T_MTP_HC_HEAD_NORM));
+    model_load_matrix(m, fd, g, NAME(ARCH_T_MTP_HC_HEAD_DOWN), &m->mtp_hc_down);
+    model_load_matrix(m, fd, g, NAME(ARCH_T_MTP_HC_HEAD_UP), &m->mtp_hc_up);
+#undef NAME
+    if (m->eh_proj.n_in != 2 * D || m->eh_proj.n_out != D || m->mtp_hc_down.n_in != hc * D || m->mtp_hc_down.n_out != m->hc_rank || m->mtp_hc_up.n_in != m->hc_rank || m->mtp_hc_up.n_out != hc * D)
+        die("the MTP head has projections of shapes %d x %d, %d x %d and %d x %d, expected %d x %d, %d x %d and %d x %d", m->eh_proj.n_in, m->eh_proj.n_out, m->mtp_hc_down.n_in, m->mtp_hc_down.n_out, m->mtp_hc_up.n_in,
+            m->mtp_hc_up.n_out, 2 * D, D, hc * D, m->hc_rank, m->hc_rank, hc * D);
+}
+
+void model_q4_mtp_forward(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
+    if (!m->mtp) die("the MTP head is not loaded");
+    if (m->mtp_past + n > m->n_ctx) die("MTP context full: %d + %d > %d", m->mtp_past, n, m->n_ctx);
+    const int hc = m->hc, D = m->n_embd;
+    const model_timers saved = m->t;
+    const double t0 = now_sec();
+    m->arena_used = 0;
+
+    // the input of each stream: the token's normed embedding, then the stream's normed hidden state
+    float *concat = model_arena_alloc(m, (size_t)n * (size_t)hc * (size_t)D * 2 * 4);
+    uint8_t *row_buf = model_arena_alloc(m, m->embd_row);
+    float *embd = model_arena_alloc(m, (size_t)D * 4), *en = model_arena_alloc(m, (size_t)D * 4);
+    for (int t = 0; t < n; t++) {
+        read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
+        quant_decode_row(m->embd_type, row_buf, embd, D);
+        model_rms_norm_mul(D, en, embd, m->enorm, m->rms_eps);
+        for (int s = 0; s < hc; s++) {
+            float *row = concat + ((size_t)t * (size_t)hc + (size_t)s) * (size_t)D * 2;
+            memcpy(row, en, (size_t)D * 4);
+            model_rms_norm_mul(D, row + D, h_in + ((size_t)t * (size_t)hc + (size_t)s) * (size_t)D, m->hnorm + (size_t)s * (size_t)D, m->rms_eps);
+        }
+    }
+    float *res = model_arena_alloc(m, (size_t)n * (size_t)hc * (size_t)D * 4);
+    model_mat_mul(m, &m->eh_proj, concat, n * hc, res);
+
+    model_q4_run_layer(m, m->head, res, n, m->mtp_past, 0, 0, NULL, NULL);
+    memcpy(h_out, res, (size_t)n * (size_t)hc * (size_t)D * 4);
+
+    if (logits) {
+        float *mixed = model_arena_alloc(m, (size_t)D * 4);
+        model_q4_hc_mix(m, -1, res + (size_t)(n - 1) * (size_t)hc * (size_t)D, 1, m->mtp_hc_norm, &m->mtp_hc_down, &m->mtp_hc_up, 0, mixed, NULL, NULL, NULL);
+        model_mat_mul(m, &m->output, mixed, 1, logits);
+    }
+    m->mtp_past += n;
+    m->n_h = 0; // the scratch that held the main model's rows was reused
+    m->hid = NULL;
+    m->t = saved;
+    m->t.mtp += now_sec() - t0;
 }

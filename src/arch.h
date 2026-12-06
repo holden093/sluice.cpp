@@ -70,7 +70,8 @@ typedef struct arch_desc arch_desc;
 struct draft_ops;
 struct extra_ops;
 struct model;
-extern const struct draft_ops draft_mtp_ops; // qwen35moe's MTP head (model.c)
+extern const struct draft_ops draft_mtp_ops;    // qwen35moe's MTP head (model.c)
+extern const struct draft_ops draft_mtp_hc_ops; // qwen4exp's MTP head, a block of hyper-connection streams (model.c, model_qwen4.c)
 struct arch_desc {
     const char *name;       // the value of general.architecture
     const char *key_prefix; // GGUF keys of this architecture start with "<key_prefix>."

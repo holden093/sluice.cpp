@@ -56,7 +56,7 @@ draft_max = 0
 think = on
 cache_mib = 8192
 
-# --- presets: the card's two sets. draft_max stays 0: the descriptor has no draft ops yet.
+# --- presets: the card's two sets. draft_max stays 0: the head works (Q4.7) but on the CPU it gains 4 to 20% at 1 and loses at 2 and more (docs/results.md, Q4.7).
 [preset planner]
 think = on
 temp = 1.0

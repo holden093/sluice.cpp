@@ -219,7 +219,7 @@ int main(int argc, char **argv) {
         const int rc = in_child(load_model, path, out, sizeof out);
         CHECK(rc == 0 && strstr(out, "qwen4exp: ") && !strstr(out, "not implemented"), "model_load of the synthetic model: %d %s", rc, out);
         const int rc2 = in_child(load_model_mtp, path, out, sizeof out);
-        CHECK(rc2 == 1 && strstr(out, "--draft-max needs draft operations"), "--draft-max is refused for qwen4exp: %d %s", rc2, out);
+        CHECK(rc2 == 0 && strstr(out, "qwen4exp: "), "--draft-max is accepted for qwen4exp (its descriptor has the draft operations): %d %s", rc2, out);
     }
     // The n-gram table reader reads part 2: a row of the loaded model is the row the writer put in the table (the rows of the wrong file would differ). In a child: loading a
     // model may start the GPU runtime, which does not like the forks of the other cases afterwards.
@@ -246,7 +246,7 @@ int main(int argc, char **argv) {
         const int rc = in_child(load_model, argv[2], out, sizeof out);
         CHECK(rc == 0 && strstr(out, "qwen4exp: 911 + 1") == NULL && strstr(out, "912 tensors in 2 file(s)"), "real model: %d %s", rc, out);
         const int rc2 = in_child(load_model_mtp, argv[2], out, sizeof out);
-        CHECK(rc2 == 1 && strstr(out, "--draft-max needs draft operations"), "real model with --draft-max: %d %s", rc2, out);
+        CHECK(rc2 == 0 && strstr(out, "912 tensors in 2 file(s)"), "real model with --draft-max loads the MTP head: %d %s", rc2, out);
         printf("real model load output: %s", out);
         in_child(load_model, argv[2], out, sizeof out);
         printf("%s", out);
