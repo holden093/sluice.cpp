@@ -54,6 +54,10 @@ typedef struct {
     float *conv_snap, *dn_snap; // [snap_cap] of the above, index k - 1 undoes k tokens
     uint16_t *kv_k; // [heads_kv][ctx][head_dim]
     uint16_t *kv_v; // [heads_kv][head_dim / MIX_DIMS_PER_TASK][ctx][MIX_DIMS_PER_TASK]
+    // qwen4exp's indexer cache of an attention slot: the raw key of every cell (F16, [ctx][idx_dim]) and the pooled key of every complete block of idx_compress cells
+    // (F16, [ctx / idx_compress][idx_dim]); the first idx_pooled blocks have a valid pooled key (the others are made from the raw keys when a forward needs them)
+    uint16_t *idx_raw, *idx_pool;
+    int idx_pooled;
 } slot_state;
 
 typedef struct {
@@ -75,6 +79,8 @@ typedef struct {
 } state_ops;
 const state_ops *state_ops_for(int kind);
 size_t mem_touched(const void *p, size_t len);
+size_t idx_raw_bytes(const model *m);  // the indexer cache of an attention slot (state.c)
+size_t idx_pool_bytes(const model *m);
 void state_mem(const model *m, size_t *kv_alloc, size_t *kv_touched, size_t *snap_alloc, size_t *snap_touched);
 // A block of the resident region (zeroed, never freed before the model): where recurrent state lives.
 void *model_res_alloc(model *m, size_t n);
@@ -87,6 +93,9 @@ typedef struct {
     matrix hc_attn_down, hc_attn_up, hc_ffn_down, hc_ffn_up;
     // the n-gram layer (only the layer that holds it): the key and value projections, the conv weights as floats [channels][kernel], the three grouped norms [hc][n_embd]
     matrix ple_key, ple_value;
+    // the indexer of an attention layer: the query and key projections (BF16 [n_embd][heads * dim] and [n_embd][dim]) and their norms; idx_k.t is NULL for a layer without one
+    matrix idx_q, idx_k;
+    float *idx_q_norm, *idx_k_norm;
     float *ple_conv, *ple_norm_key, *ple_norm_query, *ple_norm_conv;
 
     // Linear attention (Gated DeltaNet)
@@ -151,7 +160,8 @@ struct model {
     struct ple_reader *ple_rd;
     int ple_conv_kernel, ple_hist_len, ple_row; // ple_row: values of one table row (128)
     float *ple_hist, *ple_snap;
-    int dense_limit; // the longest context whose attention the dense forward computes exactly (the indexer selects nothing below it); 0: no limit
+    // the indexer (idx_dim > 0): heads, key width, block size, blocks selected per token
+    int idx_dim, idx_heads, idx_compress, idx_top_blocks;
     // One pool per expert size, since a cache has a single slot size.
     expert_cache **caches;
     int n_caches;
@@ -273,6 +283,7 @@ void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out
 void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps);
 void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out);
 void model_attn_full(model *m, layer *l, slot_state *st, const float *x, int n, int pos0, float *out);
+void model_attn_scan(model *m, slot_state *st, const float *q, int pos, const int *cells, int n_cells, float *out);
 void model_gdn_gated_norm(model *m, const float *ssm_norm, float *attn, float *z, int n);
 void model_ffn(model *m, layer *l, int il, int si, const float *x, int n, float *out);
 
@@ -294,3 +305,16 @@ void model_q4_hc_combine(model *m, float *res, const float *block, const float *
 void model_q4_split_rows(const matrix *both, int n_first, matrix *first, matrix *second);
 // The n-gram operator alone (tests/test_q4_ple.c): res [n][hc][n_embd] of layer il gets the embedding's contribution; the tokens are m->kv_tokens[pos0 ..].
 void model_q4_ple_op(model *m, int il, float *res, int n, int pos0, int n_keep);
+
+// The indexer of qwen4exp (src/model_idx.c): per token, which cells the attention of an indexed layer reads. A token whose context holds no more blocks than the budget reads
+// them all (count -1: the dense scan); else the top idx_top_blocks blocks by score and the cells of its own incomplete block (cells[t], ascending).
+typedef struct {
+    int *count;   // [n]: -1 dense, else the number of selected cells
+    int **cells;  // [n]
+} idx_sel;
+// Stores the raw indexer keys of the batch (x is the layer's mixed input [n][n_embd]) in the slot, pools the blocks the batch completes, and selects. Rows of sel are in the arena.
+void model_idx_prepare(model *m, const layer *l, slot_state *st, const float *x, int n, int pos0, idx_sel *sel);
+// The number of entries of the reference's score array for a batch that leaves nblocks complete blocks: max(64, round_up(nblocks + 1, 64)).
+int model_idx_pool_pad(int nblocks);
+// Scores of blocks [b0, b1) of one token: q [heads][dim] (normed and rotated), the slot's pooled keys.
+void model_idx_score(const model *m, const slot_state *st, const float *q, int b0, int b1, float *out);

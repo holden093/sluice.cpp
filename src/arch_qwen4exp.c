@@ -80,7 +80,7 @@ static void read_params(const arch_desc *d, const gguf *g, arch_params *o) {
     o->q4.ple_eos = (int)U32("ple.eos_token_id");
     o->q4.ple_image = gguf_find_kv(g, arch_key(d, k, sizeof k, "ple.image_token_id")) ? (int)U32("ple.image_token_id") : o->q4.ple_eos;
     o->q4.ple_row = (int)U32("embedding_length_per_layer_input");
-    // A table row is whole IQ4_NL blocks of 32 values (18 bytes each); the reader's buffers hold a row and its page alignment, and a row of more than 4,096 values (2,304 bytes) is not a n-gram embedding.
+    // A table row is whole IQ4_NL blocks of 32 values (18 bytes each; the table's type is checked at load): at most 4,096 values = 2,304 bytes. The reader itself (model_ple.c) takes rows up to 1 MiB of any type.
     if (o->q4.ple_row < 32 || o->q4.ple_row % 32 || o->q4.ple_row > 4096) die("qwen4exp: embedding_length_per_layer_input is %d, it must be a multiple of 32 between 32 and 4096", o->q4.ple_row);
     o->q4.ple_n_heads = (o->q4.ple_ngram - 1) * o->q4.ple_heads;
     if (o->q4.ple_ngram < 2 || o->q4.ple_ngram > 8 || o->q4.ple_n_heads < 1 || o->q4.ple_n_heads > 16) die("qwen4exp: n-gram size %d with %d heads is not supported", o->q4.ple_ngram, o->q4.ple_heads);

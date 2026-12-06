@@ -1,6 +1,6 @@
 // Forward pass of qwen4exp (GGUF arch qwen4exp), the CPU trunk: hyper-connections around every block, the Gated DeltaNet and attention of qwen35moe, its MoE.
-// The math follows llama.cpp's src/models/qwen4exp.cpp (build_hc_mix, build_hc_combine, the trunk loop). Not yet here: the n-gram (PLE) layer, which is a
-// stub that leaves its layer's residual alone, and the sparse-attention indexer (attention stays dense, which is exact below 2,051 tokens).
+// The math follows llama.cpp's src/models/qwen4exp.cpp (build_hc_mix, build_hc_combine, the trunk loop). The n-gram (PLE) layer is q4_ple below; the sparse-attention
+// indexer, which chooses the cells an attention layer reads once the context is longer than its budget, is src/model_idx.c (called from attn_full in model.c).
 //
 // The residual of a token is hc streams of n_embd floats: [n][hc][n_embd]. A block reads the mean of its streams after a gated mixer (hc_mix) and adds its
 // output back into every stream with a weight of its own (hc_combine). The head mixer takes the place of the output norm.
@@ -325,8 +325,6 @@ void model_q4_embed_rows(model *m, const int *tokens, int n, float *out) {
 
 float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_keep, int pos0) {
     const int hc = m->hc, D = m->n_embd;
-    if (m->dense_limit && pos0 + n > m->dense_limit)
-        die("qwen4exp: the context would reach %d tokens; this version computes the attention densely, which is exact only up to %d tokens (the sparse-attention indexer is not built yet): use a shorter prompt or a new conversation", pos0 + n, m->dense_limit);
     float *res = model_arena_alloc(m, (size_t)n * (size_t)hc * (size_t)D * 4);
     for (int t = 0; t < n; t++)
         for (int s = 0; s < hc; s++) memcpy(res + ((size_t)t * (size_t)hc + (size_t)s) * (size_t)D, emb + (size_t)t * (size_t)D, (size_t)D * 4);

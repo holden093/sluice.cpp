@@ -35,16 +35,34 @@
 #include <string>
 #include <vector>
 
-template <class T> static std::vector<T> load(const std::string &path) {
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f) { perror(path.c_str()); exit(1); }
-    fseek(f, 0, SEEK_END);
-    const long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    std::vector<T> v((size_t)n / sizeof(T));
-    if (v.size() && fread(v.data(), sizeof(T), v.size(), f) != v.size()) { perror("read"); exit(1); }
-    fclose(f);
-    return v;
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// A dump file as a read-only mapping, not a copy: the layer dumps of a long prompt are 10 to 26 GB each, and the page cache can drop what has been read.
+template <class T> struct mapped {
+    const T *p = nullptr;
+    size_t n = 0;
+    const T *data() const { return p; }
+    size_t size() const { return n; }
+    const T &operator[](size_t i) const { return p[i]; }
+};
+
+template <class T> static mapped<T> load(const std::string &path) {
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) { perror(path.c_str()); exit(1); }
+    struct stat st;
+    if (fstat(fd, &st) != 0) { perror(path.c_str()); exit(1); }
+    mapped<T> m;
+    m.n = (size_t)st.st_size / sizeof(T);
+    if (m.n) {
+        void *base = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (base == MAP_FAILED) { perror(path.c_str()); exit(1); }
+        m.p = (const T *)base;
+    }
+    close(fd);
+    return m;
 }
 
 static double cosine(const float *a, const float *b, size_t n, double *rel) {
@@ -94,7 +112,7 @@ struct metrics {
 };
 
 // The tokens of each layer in the order of the dump, so two dumps made with other ubatch sizes line up token by token.
-template <class T> static std::map<int, std::vector<const T *>> by_layer(const std::vector<rec> &recs, const std::vector<T> &data, size_t per_token) {
+template <class T> static std::map<int, std::vector<const T *>> by_layer(const std::vector<rec> &recs, const mapped<T> &data, size_t per_token) {
     std::map<int, std::vector<const T *>> m;
     size_t off = 0;
     for (const auto &r : recs) {
@@ -148,7 +166,7 @@ static metrics measure(const std::string &a, const std::string &b, size_t nv, si
 
     // logits per position
     if (layers_only) m.top = 1;
-    const auto ga = layers_only ? std::vector<float>() : load<float>(a + ".logits"), gb = layers_only ? std::vector<float>() : load<float>(b + ".logits");
+    const auto ga = layers_only ? mapped<float>() : load<float>(a + ".logits"), gb = layers_only ? mapped<float>() : load<float>(b + ".logits");
     if (ga.size() != gb.size()) { printf("FAIL: logits length %zu differs from %zu\n", ga.size(), gb.size()); exit(1); }
     const size_t steps = layers_only ? 0 : ga.size() / nv;
     std::vector<double> kl, dl;

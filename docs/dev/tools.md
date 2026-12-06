@@ -58,3 +58,5 @@ Three measurement tools. They only read: the `--stats` block and the timing swit
 Results: a timestamped directory under the script's results root (`--results DIR`, else `SWEEP_RESULTS`, else its default under the unpublished working-notes tree; the run prints it); recommended settings: `docs/runbook/README.md` section 11.
 
 `tools/q4_layers_idx.py PREFIX N_LAYER N_EMBD CALLS` writes the `PREFIX.layers.idx` that `ref_compare` needs next to a `--dump-layers` file of a qwen4exp run (CALLS: the decode calls as `TOKENS[:OUTPUT_ROWS]`, e.g. `512,512,298`); it fails when the file size does not match the calls. Used by `tests/test_q4_forward.sh` ([testing.md](testing.md)).
+
+`tools/idx_sets.cpp REF_PREFIX 512 4 (REF2_PREFIX | sluice:FILE)...` compares the blocks the qwen4exp indexer picks: the reference's from its `indexer_score` dumps (`std::partial_sort` of each score row), sluice's from `SLUICE_TEST_DUMP_IDX`; it prints the share of identical sets and the mean and minimum overlap per source and layer. Used by `tests/test_q4_forward.sh` mode `8k` ([testing.md](testing.md)).

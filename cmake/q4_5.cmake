@@ -10,6 +10,6 @@ add_test(NAME q4_ple COMMAND test_q4_ple ${CMAKE_BINARY_DIR}/q4_ple_work)
 # The tests that need the real model and the recorded oracle (-DSLUICE_TEST_MODEL_QWEN4 and -DSLUICE_TEST_QWEN4_ORACLE): greedy generation without the test switch; each skips (77) without them.
 if(SLUICE_TEST_MODEL_QWEN4)
     add_test(NAME q4_gen COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_gen.sh ${SLUICE_TEST_MODEL_QWEN4} ${CMAKE_BINARY_DIR} ${SLUICE_TEST_QWEN4_ORACLE})
-    add_test(NAME q4_stop COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_stop.sh ${SLUICE_TEST_MODEL_QWEN4} ${CMAKE_BINARY_DIR} ${SLUICE_TEST_QWEN4_ORACLE})
-    set_tests_properties(q4_gen q4_stop PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model)
+    add_test(NAME q4_long COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_long.sh ${SLUICE_TEST_MODEL_QWEN4} ${CMAKE_BINARY_DIR} ${SLUICE_TEST_QWEN4_ORACLE})
+    set_tests_properties(q4_gen q4_long PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model)
 endif()

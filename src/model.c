@@ -349,10 +349,20 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         memcpy(m->ple.mult, ap.q4.ple_mult, sizeof m->ple.mult);
         memcpy(m->ple.off, ap.q4.ple_off, sizeof m->ple.off);
         memcpy(m->ple.vocab, ap.q4.ple_vocab, sizeof m->ple.vocab);
-        // The indexer keeps every earlier block of idx_compress tokens until a token has more than top_k / compress of them: below that the dense attention is exact.
+        // The indexer: every attention layer of the trunk has one with the same block size (the MTP block's is the same).
         int compress = 0;
-        for (uint32_t i = 0; i < ap.n_block; i++) if (ap.q4.compress[i] > 0) { compress = ap.q4.compress[i]; break; }
-        m->dense_limit = compress > 0 ? ap.q4.idx_top_k / compress * compress + compress - 1 : 0;
+        for (uint32_t i = 0; i < ap.n_block; i++) {
+            if (ap.q4.compress[i] > 0 && compress && ap.q4.compress[i] != compress) die("the indexer block sizes of the layers differ (%d and %d): not supported", compress, ap.q4.compress[i]);
+            if (ap.q4.compress[i] > 0) compress = ap.q4.compress[i];
+        }
+        if (compress > 0) {
+            m->idx_dim = ap.q4.idx_dim;
+            m->idx_heads = ap.q4.idx_heads;
+            m->idx_compress = compress;
+            m->idx_top_blocks = ap.q4.idx_top_k / compress;
+            if (m->idx_dim < 2 || m->idx_dim > 256 || m->idx_heads < 1 || m->idx_heads > 16 || m->idx_top_blocks < 1 || m->idx_dim < m->n_rot)
+                die("the indexer has %d heads of %d values and selects %d blocks: not supported", m->idx_heads, m->idx_dim, m->idx_top_blocks);
+        }
     }
     const uint32_t n_mtp = ap.n_mtp;
     m->n_layer = (int)(ap.n_block - n_mtp);
@@ -488,6 +498,14 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             MAT(wo, ARCH_T_ATTN_OUT);
             F32(q_norm, ARCH_T_Q_NORM);
             F32(k_norm, ARCH_T_K_NORM);
+            if (m->idx_dim > 0 && il != m->head) {
+                MAT(idx_q, ARCH_T_IDX_Q_PROJ);
+                MAT(idx_k, ARCH_T_IDX_K_PROJ);
+                F32(idx_q_norm, ARCH_T_IDX_Q_NORM);
+                F32(idx_k_norm, ARCH_T_IDX_K_NORM);
+                if (l->idx_q.n_in != m->n_embd || l->idx_q.n_out != m->idx_heads * m->idx_dim || l->idx_k.n_in != m->n_embd || l->idx_k.n_out != m->idx_dim)
+                    die("layer %d: the indexer projections have shapes %d x %d and %d x %d", il, l->idx_q.n_in, l->idx_q.n_out, l->idx_k.n_in, l->idx_k.n_out);
+            }
         }
 
         const gguf_tensor *g_e, *u_e, *d_e;
@@ -1635,6 +1653,7 @@ typedef struct {
     double *chunk_sum;     // [n_chunks][gp]
     float *isum;           // [gp]
     float *max;            // [gp]
+    const int *cells;      // the cells to read (qwen4exp's sparse attention), n_kv of them; NULL: the cells 0 .. n_kv - 1
 } scan_ctx;
 
 static void scan_cells(scan_ctx *c, int task) {
@@ -1651,7 +1670,7 @@ static void scan_cells(scan_ctx *c, int task) {
         const float *q = c->q + (size_t)sl * 8 * (size_t)D;
         for (int r = r0; r < r1; r++) {
             float *s = s0 + (size_t)r * 8;
-            dot_f16_f32_x8(D, K + (size_t)r * (size_t)D, q, D, s);
+            dot_f16_f32_x8(D, K + (size_t)(c->cells ? c->cells[r] : r) * (size_t)D, q, D, s);
             for (int j = 0; j < 8; j++) {
                 s[j] *= kq_scale;
                 if (s[j] > mx[j]) mx[j] = s[j];
@@ -1690,7 +1709,7 @@ static void mix_dims(scan_ctx *c, int task) {
         for (int r = 0; r < c->n_kv; r++) {
             float a[8];
             for (int j = 0; j < 8; j++) a[j] = s0[(size_t)r * 8 + (size_t)j] * c->isum[sl * 8 + j];
-            mad_f16_x8(MIX_DIMS_PER_TASK, c->o + (size_t)sl * 8 * (size_t)D + d0, D, V + (size_t)r * MIX_DIMS_PER_TASK, a);
+            mad_f16_x8(MIX_DIMS_PER_TASK, c->o + (size_t)sl * 8 * (size_t)D + d0, D, V + (size_t)(c->cells ? c->cells[r] : r) * MIX_DIMS_PER_TASK, a);
         }
     }
 }
@@ -1722,6 +1741,7 @@ typedef struct {
     int n, pos0;
     const float *q;  // [n][heads][head_dim]
     float *out;      // [n][heads][head_dim]
+    const idx_sel *sel; // the indexer's selection per token, or NULL (every cell)
 } attn_ctx;
 
 // Query heads per KV head rounded up to a multiple of 8: the scores of a scan are n_ctx * this per thread.
@@ -1772,7 +1792,8 @@ static void attn_fill_scan(const attn_ctx *c, int t, int kh, float *s, void *scr
         .o = o,
         .o_out = o_out,
         .s = s,
-        .n_kv = c->pos0 + t + 1,
+        .n_kv = c->sel && c->sel->count[t] >= 0 ? c->sel->count[t] : c->pos0 + t + 1,
+        .cells = c->sel && c->sel->count[t] >= 0 ? c->sel->cells[t] : NULL,
         .chunk_max = chunk_max,
         .chunk_sum = chunk_sum,
         .isum = isum,
@@ -1790,7 +1811,7 @@ static void attn_token_task(void *arg, int task, int thread) {
     attn_ctx *c = arg;
     model *m = c->m;
     const int t = task / m->n_head_kv, kh = task % m->n_head_kv;
-    const int n_kv = c->pos0 + t + 1;
+    const int n_kv = c->sel && c->sel->count[t] >= 0 ? c->sel->count[t] : c->pos0 + t + 1;
     const int n_chunks = (n_kv + SCAN_CELLS_PER_TASK - 1) / SCAN_CELLS_PER_TASK;
     void *scratch = xmalloc(scan_scratch_bytes(m, n_chunks));
     scan_ctx sc;
@@ -1808,7 +1829,7 @@ static void attn_token_task(void *arg, int task, int thread) {
 // Few tokens: split each scan across the threads.
 static void attn_scan_parallel(attn_ctx *c, int t, int kh) {
     model *m = c->m;
-    const int n_kv = c->pos0 + t + 1;
+    const int n_kv = c->sel && c->sel->count[t] >= 0 ? c->sel->count[t] : c->pos0 + t + 1;
     const int n_chunks = (n_kv + SCAN_CELLS_PER_TASK - 1) / SCAN_CELLS_PER_TASK;
     void *scratch = arena_alloc(m, scan_scratch_bytes(m, n_chunks));
     scan_ctx sc;
@@ -1857,7 +1878,9 @@ static void attn_full(model *m, layer *l, slot_state *st, const float *x, int n,
     }
 
     float *a = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
-    attn_ctx c = {m, st, n, pos0, q, a};
+    idx_sel sel;
+    if (l->idx_k.t) model_idx_prepare(m, l, st, x, n, pos0, &sel); // qwen4exp: the indexer picks the cells of the tokens whose context is longer than its budget
+    attn_ctx c = {m, st, n, pos0, q, a, l->idx_k.t ? &sel : NULL};
     const double t_scan = now_sec();
     if (n * HK >= m->n_threads) {
         pool_run(m->pool, attn_token_task, &c, n * HK);
@@ -2550,3 +2573,12 @@ void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n
 void model_attn_full(model *m, layer *l, slot_state *st, const float *x, int n, int pos0, float *out) { attn_full(m, l, st, x, n, pos0, out); }
 void model_ffn(model *m, layer *l, int il, int si, const float *x, int n, float *out) { ffn(m, l, il, si, x, n, out); }
 void model_gdn_gated_norm(model *m, const float *ssm_norm, float *attn, float *z, int n) { gdn_gated_norm(m, ssm_norm, attn, z, n); }
+
+// One token's attention over given cells (or all cells up to pos when cells is NULL), for the unit test of the gathered scan (tests/test_q4_idx.c): q [heads][head_dim].
+void model_attn_scan(model *m, slot_state *st, const float *q, int pos, const int *cells, int n_cells, float *out) {
+    int count = cells ? n_cells : -1;
+    int *cp = (int *)cells;
+    idx_sel sel = {&count, &cp};
+    attn_ctx c = {m, st, 1, pos, q, out, &sel};
+    for (int kh = 0; kh < m->n_head_kv; kh++) attn_scan_parallel(&c, 0, kh);
+}

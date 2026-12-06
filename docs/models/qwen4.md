@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B
 
-Status: in progress. The model runs on the CPU (`--cpu`) for contexts up to 2,051 tokens and matches the llama.cpp reference there (Q4.5). It does not run on the GPU yet, the sparse-attention indexer (longer contexts) and the MTP head are not built.
+Status: in progress. The model runs on the CPU (`--cpu`), with the sparse-attention indexer, and matches the llama.cpp reference on prompts of 37, 1,314, 8,192 and 20,000 tokens (Q4.6). It does not run on the GPU yet and the MTP head is not built.
 
 Architecture name in the GGUF file: `qwen4exp`. The files are `models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (the model and the tokenizer) and `-00002-of-00002.gguf` (the n-gram table).
 
@@ -22,11 +22,11 @@ These are the values of Qwen's model card and of the GGUF file.
 
 ## The model on the CPU
 
-- Loader, types, forward pass and the n-gram layer follow the reference for prompts up to 2,051 tokens: the 37- and 1,314-token prompts match it within its own noise (`docs/dev/testing.md`, "The qwen4exp tests"). A greedy 64-token generation follows the reference's tokens for 37 steps; the reference's own untiled run leaves its tiled run at step 22.
+- Loader, types, forward pass, the n-gram layer and the indexer follow the reference: the 37-, 1,314-, 8,192- and 20,000-token prompts match it within its own noise (`docs/dev/testing.md`, "The qwen4exp tests"), and the blocks the indexer picks overlap the reference's as much as the reference's own noisy runs overlap each other. A greedy 64-token generation follows the reference's tokens for 37 steps; the reference's own untiled run leaves its tiled run at step 22.
 - The n-gram table (10.7 GiB, part 2) is read row by row with `O_DIRECT` (16 reads of 4 KiB per token, about 1% of a token): it is not loaded and not in the page cache.
-- Measured on the CPU (results.md, "Qwen4-35B-A3B on the CPU"): prefill 41.9 tok/s, generation 12.1 tok/s with the experts cached.
+- Measured on the CPU (results.md, "Qwen4-35B-A3B on the CPU"): prefill 33 to 42 tok/s, generation 9 to 12 tok/s with the experts cached, from a context of 1.3K to 20K.
 
 ## Not done
 
-- The GPU forward (Q4.8), the indexer for contexts above 2,051 tokens (Q4.6: a decode that would pass the limit stops with a message), the MTP head (Q4.7).
+- The GPU forward (Q4.8), the MTP head (Q4.7).
 - The one-shot `--chat` prompt of `src/main.c` does not have the Qwen4 system turn yet.

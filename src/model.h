@@ -34,6 +34,7 @@ typedef struct {
     double gpu; // waiting for the GPU, which covers all stages except embed and routing
     double io;
     double ple; // the n-gram table reads (qwen4exp), inside embed/the layers
+    double idx; // the indexer (qwen4exp): keys, pooling, scores, selection, inside attention
     double pool_wake, pool_wait, pool_wall, pool_busy;
     uint64_t pool_runs;
 } model_timers;

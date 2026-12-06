@@ -420,3 +420,15 @@ Checks: the golden outputs of 21 runs are byte-identical to those of E5.10 (the 
 
 The table reads are 0.7% of the prompt time and 1.0 to 1.2% of a generated token's, as the scout measured; the row cache hits 19% of the distinct rows of the long prompt's generation, 2% in the short one. The GPU path is not built for this model.
 
+### Qwen4 with the indexer: context 1.3K, 8K, 20K (Q4.6)
+
+`sluice --cpu --temp 0`, 32 generated tokens, `--cache-mib 12288`; evidence `docs/roadmap/epic-evidence/Q4/6/round-1/perf/`. From 2,051 tokens on, the indexer picks the 512 best blocks of 4 cells (at most 2,051 cells) for each token and attention layer.
+
+| Context (prompt) | Prompt | Generation | attention ms/token | indexer ms/token | KV cache + indexer cache (`-c`) |
+|---|---|---|---|---|---|
+| 1,314 tokens | 35.9 tok/s | 10.4 tok/s | 12.6 | 0.5 | 0.06 GiB (`-c 9000`: 0.20) |
+| 8,192 tokens | 33.0 tok/s (248 s) | 8.6 tok/s | 20.3 | 2.7 | 0.20 GiB (`-c 9000`) |
+| 20,000 tokens | 33.3 tok/s (601 s) | 10.4 tok/s | 19.0 | 2.6 | 0.44 GiB (`-c 20100`) |
+
+The generation speed at 8K and 20K is within the noise of 32 tokens (95 to 97% expert cache hits; the 8K run was the slower one): the attention reads at most 2,051 cells, so a token does not get slower with the context, and the indexer adds 2.6 ms. Memory per token: KV 2 KiB and indexer 320 bytes (raw keys 256, pooled 64) for each of the 10 attention layers: 131,072 tokens 2.5 + 0.39 GiB, 1,048,576 tokens 20 + 3.1 GiB. Peak RSS at 20,000 tokens 15.2 GiB.
+

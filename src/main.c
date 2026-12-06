@@ -497,6 +497,7 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
     print_stage_line("sampling", samp_p, samp_g, t_prompt, t_gen, n_gen);
     print_stage_line("other", t_prompt - sum_p - samp_p, t_gen - sum_g - samp_g, t_prompt, t_gen, n_gen);
     print_stage_line("mtp head", b->mtp - a->mtp, c->mtp - b->mtp, t_prompt, t_gen, n_gen);
+    print_stage_line("(indexer)", b->idx - a->idx, c->idx - b->idx, t_prompt, t_gen, n_gen);
     print_stage_line("(n-gram reads)", b->ple - a->ple, c->ple - b->ple, t_prompt, t_gen, n_gen);
     print_stage_line("(gdn update)", b->deltanet_update - a->deltanet_update, c->deltanet_update - b->deltanet_update, t_prompt, t_gen, n_gen);
     print_stage_line("(attn scan)", b->attention_scan - a->attention_scan, c->attention_scan - b->attention_scan, t_prompt, t_gen, n_gen);

@@ -472,3 +472,6 @@ include(cmake/q4_4.cmake)
 
 # Q4.5: the qwen4exp n-gram layer, its table reader and tests (cmake/q4_5.cmake).
 include(cmake/q4_5.cmake)
+
+# Q4.6: the qwen4exp indexer and sparse attention, and their tests (cmake/q4_6.cmake).
+include(cmake/q4_6.cmake)
