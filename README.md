@@ -76,6 +76,7 @@ The [runbook](docs/runbook/tests.md) covers how to run them. [docs/dev/testing.m
 - [Models](docs/models/README.md): the supported model and the planned ones.
 - [Results](docs/results.md): the numbers that hold today, with their conditions.
 - [Plan](docs/plan.md): the goal and the decisions in force.
+- [Server API](docs/dev/server-api.md): the planned HTTP interface of the server (draft, not built yet).
 - [History](docs/history/): the plans and measurements of finished phases.
 - [AGENTS.md](AGENTS.md): the router and rules for contributors. It points to [docs/dev/](docs/dev/) for the notes on each part of the code.
 

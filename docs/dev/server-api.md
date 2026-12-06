@@ -1,0 +1,283 @@
+# The sluice server API
+
+**Draft until E7.** E7 is the planned work that adds the server. Nothing on this page runs in sluice today. E7 implements this page and can change it. Items marked **proposed** are not decided.
+
+## Purpose and scope
+
+This page is the contract between two programs:
+
+- `sluice-server` keeps one model loaded and answers requests over HTTP. HTTP is the protocol of the web.
+- `sluice-agent` is a coding agent. It sends requests to the server and runs the tools that the model asks for. The server runs no tools.
+
+The binary is still `sluice` today. E7 renames it to `sluice-server`. The project name, the `SLUICE_*` settings and `~/.config/sluice` do not change.
+
+The server listens on `127.0.0.1:8080` by default. You can change the host and the port with `--host` and `--port`. `127.0.0.1` is the loopback address: only programs on the same machine can reach it. Another address must be given explicitly. The server then prints a warning if it has no API key. An API key is a secret that a client sends with each request. The server reads it from a file (`--api-key-file`), never from the command line. The client sends it as `Authorization: Bearer KEY`.
+
+## One model, one conversation
+
+The server holds one model and one conversation slot. A slot is the memory of one conversation. The server runs one generation at a time.
+
+A request that arrives while the server is busy waits in a queue. The queue holds 4 requests by default (`--queue N`). When the queue is full, the server answers with status 429, error type `busy`, and a `Retry-After` header (the number of seconds to wait). With `--queue 0`, every request that arrives while the server is busy gets this answer.
+
+### Prompt reuse
+
+A client sends the whole conversation with every request. The server turns the messages, the tools and the thinking level into one text with the chat template (the model's format for a conversation). It then splits the text into tokens (the word pieces that the model reads).
+
+A request **extends** the previous conversation when its token list starts with the tokens that the server has already computed. The server then computes only the new tokens.
+
+The comparison is on tokens, not on JSON. A change in white space, in a tool definition, in the thinking level or in an earlier message changes the tokens. The model cannot step back to any token. It can only return to a saved point (a checkpoint). So after a change, the server returns to the last checkpoint before the change, or computes the whole prompt again. The answer is the same in all cases. Only the time differs.
+
+To get reuse, send earlier assistant messages back exactly as you received them: `content`, `reasoning_content` and `tool_calls` with the same `id` values.
+
+## POST /v1/chat/completions
+
+This endpoint follows the OpenAI chat API. The server ignores request fields that it does not know.
+
+### Request
+
+| Field | Meaning |
+|---|---|
+| `messages` | Required. A list of messages with the role `system`, `user`, `assistant` or `tool`. A `tool` message holds a tool result and has a `tool_call_id`. |
+| `tools` | The functions that the model can ask for, in the OpenAI form (`type: "function"`, `name`, `description`, `parameters`). |
+| `tool_choice` | `"auto"` (default with tools) or `"none"`. **Proposed:** `"required"` and a named function get status 400, because the server cannot force a call. |
+| `stream` | `true` sends the answer in pieces as it is made. Default `false`. |
+| `stream_options.include_usage` | `true` adds a last chunk with the usage block. |
+| `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | Sampling settings: how the server picks the next token. `temperature: 0` always picks the most likely one. |
+| `seed` | A number that makes random sampling repeatable. |
+| `max_tokens`, `max_completion_tokens` | The largest number of tokens in the answer. The server also has its own limit. |
+| `stop` | A string or a list of strings. Generation stops before the first one that appears. |
+| `reasoning_effort` | The thinking level. See below. |
+| `enable_thinking` | `false` turns thinking off. Also read from `chat_template_kwargs`. |
+| `model` | `sluice:NAME` picks the preset NAME (a named set of settings from the model profile). **Proposed:** any other value uses the default settings. A `preset` field does the same. |
+
+Values in the request override the preset. The preset overrides the server's own settings. A missing value takes the server default. The model profile is the data file that holds the model's chat format and defaults. The Qwen4 profile has `temperature` 1.0, `top_k` 20, `top_p` 0.95, `min_p` 0 and `presence_penalty` 0.
+
+### Thinking
+
+Many models write their reasoning before the answer. This is thinking.
+
+`reasoning_effort` sets how much the model thinks. The levels come from the model profile. For Qwen4 they are `xhigh`, `high`, `low` and `off`, and the profile default is `high`. The value `none` means the same as `off`. An omitted field uses the server default. A model without levels accepts the field and ignores it. A value that is not a level of the profile is also ignored.
+
+The server returns thinking text in `reasoning_content`, apart from `content`. It sends the same text in a field named `reasoning` for other clients. Read `reasoning_content`.
+
+### Tool calls
+
+The model writes a tool call in its own text format. The profile describes that format. The server parses it and returns OpenAI `tool_calls`. Each call has an `id`, `type: "function"`, and `function` with `name` and `arguments`. `arguments` is a string that holds a JSON object.
+
+**Proposed:** the model writes every argument as plain text. The server keeps it as a string when the tool's schema says `string`. Otherwise the server reads it as JSON, and keeps it as a string if that fails. The client must check the arguments before it runs anything.
+
+The client runs the tools. It sends the next request with the assistant message and one `tool` message for each call.
+
+### Streamed answer
+
+With `stream: true`, the server uses Server-Sent Events (SSE): one long HTTP answer made of lines that start with `data: `. Each line holds one chunk of JSON. The last line is `data: [DONE]`.
+
+A chunk carries a `delta`, which is the new part only. The delta can hold `role` (first chunk), `reasoning_content`, `content` or `tool_calls`.
+
+One chunk with thinking (shown over several lines here; on the wire it is one line):
+
+```json
+{"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1796515200, "model": "sluice:planner",
+ "choices": [{"index": 0, "delta": {"reasoning_content": "The user wants", "reasoning": "The user wants"}, "finish_reason": null}]}
+```
+
+One chunk with a tool call:
+
+```json
+{"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1796515200, "model": "sluice:planner",
+ "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+   "function": {"name": "read_file", "arguments": "{\"path\": \"src/main.c\"}"}}]}, "finish_reason": null}]}
+```
+
+`index` numbers the calls of one answer. The first delta of a call has `id`, `type` and `name`. Later deltas of the same call can hold more `arguments` text. Join the pieces in order. The server can also send a whole call in one delta, so a client must accept both.
+
+If an error happens after the stream starts, the server sends one `data:` line with the error object and closes the stream.
+
+### Finish reasons
+
+| `finish_reason` | Meaning |
+|---|---|
+| `stop` | The model ended its turn, or a `stop` string appeared. |
+| `tool_calls` | The answer holds tool calls. Run them and send the results. |
+| `length` | The answer reached `max_tokens` or the context limit. |
+| `cancelled` | **Proposed.** The client used the cancel endpoint. |
+
+An answer without `stream` is one `chat.completion` object with `choices[0].message` and `finish_reason`.
+
+### Usage
+
+The usage block is in the body, or in the last chunk when `include_usage` is `true`:
+
+```json
+{"prompt_tokens": 4120, "completion_tokens": 85, "total_tokens": 4205, "prompt_tokens_details": {"cached_tokens": 4000}}
+```
+
+`cached_tokens` is the part of the prompt that the server reused.
+
+## Cancel
+
+When the client closes the connection, generation stops within one token and the slot becomes free. A queued request leaves the queue the same way. A prompt that is still being computed stops after the batch (group of tokens) in progress.
+
+**Proposed:** `POST /v1/sluice/cancel` with the body `{"id": "chatcmpl-1"}` stops that request and keeps the connection open. The stream ends with `finish_reason: "cancelled"`. The answer is `{"api_version": 1, "cancelled": true}`, or `false` when no running or queued request has that `id`. A client that only closes the connection needs no endpoint.
+
+## GET /health
+
+`/health` needs no API key.
+
+| State of the server | Status | Body |
+|---|---|---|
+| Starting or loading the model | 503 | the error object with type `loading` |
+| Ready | 200 | `{"status": "ok", "state": "ready"}` |
+| Busy | 200 | `{"status": "ok", "state": "busy"}` |
+| Ready, with the expert cache released | 200 | `{"status": "ok", "state": "ready"}` |
+
+The server listens before it loads the model, so that `/health` and the status endpoints answer during the load. They also answer during a generation.
+
+## GET /v1/models
+
+The list holds the model and one entry for each preset.
+
+```json
+{"object": "list", "data": [
+  {"id": "sluice", "object": "model", "owned_by": "sluice",
+   "meta": {"file": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "quantization": "IQ4_XS", "sha256": null, "n_ctx": 32768}},
+  {"id": "sluice:planner", "object": "model", "owned_by": "sluice"}]}
+```
+
+- `file`: the name of the model file (the first file of a split model).
+- `quantization`: the compressed number format of the weights.
+- `sha256`: the checksum of the file, or `null` when the server does not know it. The server does not read the whole file only to compute it.
+- `n_ctx`: the context limit, in tokens. The context is all the text that the model can see at once.
+
+## Other endpoints
+
+- `POST /v1/completions`: completes a plain text prompt, without the chat template. For tools that need it.
+- `GET /metrics`: counters in the Prometheus text format (a common format for monitoring): speeds, queue length, cache hit rate, bytes read from the SSD, memory use and requests by status.
+
+## sluice extensions
+
+These endpoints are under `/v1/sluice/`. Other OpenAI-style servers do not have them. Every answer has `api_version` (now 1). The number rises when a field changes meaning or goes away. A new field does not raise it, so a client must ignore fields that it does not know.
+
+- `GET /v1/sluice/status` returns one JSON object: the state now.
+- `GET /v1/sluice/events` is an SSE stream of the same object. The server sends it once at connect, then when it changes, at most 4 times a second.
+
+### Status fields
+
+The **expert cache** is the memory that holds the most used parts of the model (the experts). The rest stays on the SSD. The server can give this memory back when it is idle, and fill it again later. These are the phases `released` and `growing`.
+
+"Today" means that sluice already has the value, for example in the status bar or in `/stats`. "E7" means that E7 adds it. No field is available over HTTP before E7. A field that has no value is absent.
+
+| Field | Unit | Meaning | When |
+|---|---|---|---|
+| `api_version` | number | Version of this object. | E7 |
+| `state` | text | `starting` (process up, load not begun), `loading`, `ready`, `busy`, or `cache_released` (ready, but the next request first fills the cache again). | E7 |
+| `model.file` | text | Model file name. | Today |
+| `model.quantization` | text | Number format of the weights. | E7 |
+| `context.used` | tokens | Tokens in the conversation slot. | Today |
+| `context.limit` | tokens | Context limit. | Today |
+| `speed.generation_live` | tokens/s | Speed of the answer in progress. Only while one is made. | Today |
+| `speed.generation_last` | tokens/s | Speed of the last answer. | Today |
+| `speed.prompt_last` | tokens/s | Speed of the last prompt. | Today |
+| `expert_cache.size_bytes` | bytes | Memory of the cache now. | Today |
+| `expert_cache.target_bytes` | bytes | The size that the cache aims for. | E7 |
+| `expert_cache.hit_rate` | percent | Share of expert uses found in memory. Absent before the first use. | Today |
+| `expert_cache.phase` | text | `steady`, `growing` or `released`. | Today (growing at start and released); E7 (other growth) |
+| `expert_cache.events` | list | Recent changes: `time` (seconds since 1970), `kind` (`grow` or `release`), `size_bytes` after the change. | E7 |
+| `memory.available_bytes` | bytes | `MemAvailable`: memory that Linux can still give out. | Today |
+| `memory.cgroup_limit_bytes` | bytes | The memory limit of the process group (cgroup). Absent without a limit. | Today inside the program (the memory governor reads it); E7 reports it |
+| `gpu.clock_mhz` | MHz | Clock of the integrated GPU. It has no memory of its own. Absent when not readable. | Today |
+| `gpu.throttled` | true/false | The GPU is slowed down, for example by heat or power. Absent when not readable. | Today |
+| `gpu.throttle_reasons` | text | The reasons that the driver reports. | Today |
+| `thinking.default` | text | The level for a request without `reasoning_effort`. Absent for a model without levels. | Today |
+| `thinking.levels` | list | The levels that the model has. | Today |
+| `drafting.max` | tokens | Drafting is on: a small part of the model guesses up to this many tokens ahead. The whole `drafting` object is absent when drafting is off. | Today |
+| `drafting.drafted`, `drafting.accepted` | tokens | Guesses made and guesses that were right, since the server started. | Today (per session) |
+| `queue.waiting` | requests | Requests in the queue. | E7 |
+
+Example:
+
+```json
+{"api_version": 1, "state": "busy",
+ "model": {"file": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "quantization": "IQ4_XS"},
+ "context": {"used": 4205, "limit": 32768},
+ "speed": {"generation_live": 11.4, "generation_last": 10.9, "prompt_last": 35.1},
+ "expert_cache": {"size_bytes": 8589934592, "target_bytes": 8589934592, "hit_rate": 95.2, "phase": "steady",
+   "events": [{"time": 1796515100, "kind": "grow", "size_bytes": 8589934592}]},
+ "memory": {"available_bytes": 7516192768},
+ "gpu": {"clock_mhz": 1850, "throttled": false, "throttle_reasons": "none"},
+ "thinking": {"default": "high", "levels": ["xhigh", "high", "low", "off"]},
+ "queue": {"waiting": 0}}
+```
+
+The numbers in the examples are made up.
+
+## Errors
+
+Every error has this shape. It is OpenAI's error object with one more field, `hint`.
+
+```json
+{"error": {"type": "context_full", "message": "The conversation is longer than the model can read.",
+           "hint": "Start a new conversation or shorten the history."}}
+```
+
+`message` says what happened. `hint` says what to do. Both are plain English. A client must use `type` in code, not the text, and must ignore other fields.
+
+| Status | `type` | Cause |
+|---|---|---|
+| 400 | `invalid_request` | Bad JSON, a missing field or a value that is not allowed. |
+| 400 | `context_full` | The prompt and `max_tokens` do not fit the context. |
+| 401 | `authentication` | The API key is missing or wrong. |
+| 404 | `not_found` | No such endpoint. |
+| 405 | `method_not_allowed` | The endpoint does not take this HTTP method. |
+| 413 | `too_large` | The request body is larger than the limit. |
+| 429 | `busy` | The queue is full. See `Retry-After`. |
+| 500 | `server_error` | The server failed. Its log has the details. |
+| 503 | `loading` | The model is not loaded yet. |
+
+## Agent start-up
+
+1. `sluice-agent` sends `GET /health`.
+2. If nothing answers, it starts `sluice-server` itself.
+3. It then asks `GET /v1/sluice/status` until `state` is `ready`, `busy` or `cache_released`. While the server starts, a refused connection or status 503 means "wait". The agent stops with a clear message if the server process ends or after a time limit.
+4. If a server answers `/health` but has no `/v1/sluice/status` (status 404), it is not `sluice-server`. The agent uses it with the stand-in below.
+
+## Running against llama-server today
+
+`llama-server` is the HTTP server of the llama.cpp project. The agent can be built against it before E7. The agent needs a **stand-in**: code on the agent side that fills in what `llama-server` does not have. The facts in the middle column come from the README of `llama-server` in the llama.cpp version that sluice uses as its Qwen4 reference.
+
+Start it with `--port 8080` (its own default port is 9931), `--jinja` (on by default; needed for tools), `--reasoning-format deepseek` (puts thinking in `reasoning_content`), `-np 1` (one slot), `-c N` (context size) and `--metrics`. Its default host is `127.0.0.1`.
+
+| Endpoint or field | llama-server | Stand-in |
+|---|---|---|
+| `POST /v1/chat/completions`, with `stream` | Yes. | None. |
+| `tools`, `tool_calls` | Yes, with `--jinja`. It may need a `--chat-template-file`. | Check that the Qwen4 template gives tool calls. |
+| `reasoning_content` | Yes, with `--reasoning-format`. | None. |
+| `reasoning_effort` | Yes. `none` turns thinking off. Other values go to the template. | Send `none`, not `off`. |
+| `enable_thinking` | In `chat_template_kwargs`. | Send it there. |
+| `usage`, `cached_tokens` | Yes. It also sends a `timings` object with speeds. | Take speeds from `timings`. |
+| Prompt reuse | Yes (`cache_prompt`, default on). | None. Results with reuse are not always bit-for-bit the same. |
+| A second request while busy | The README gives no queue limit or 429. | Send one request at a time. |
+| Stop on a closed connection | The README does not say. | Close the connection, and test it. |
+| `/v1/sluice/cancel` | No. | Close the connection. |
+| `GET /health` | 503 while loading, then 200 `{"status": "ok"}`. No `state`. | 503 is `loading`, 200 is `ready`. The agent knows when it is `busy`. |
+| `GET /v1/models` | One entry. `id` is the file path or `--alias`. `meta` has `size`, `n_embd` and other values. No preset entries. | File name from `id` or `GET /props` `model_path`. Quantization from the file name. `sha256` null. |
+| `GET /props` | Model path, slot settings, chat template and its `reasoning_effort_levels`. | Source for `context.limit` (`default_generation_settings.n_ctx`) and `thinking.levels`. |
+| `GET /slots` | On by default: state and values of each slot. | Optional source for `busy`. |
+| `GET /metrics` | Yes, with `--metrics`. | Optional source for speeds. |
+| Presets (`sluice:NAME`) | No. | Send the preset's sampling values in each request. |
+| `GET /v1/sluice/status` and `events` | No. | Build the object with `api_version`, `state`, `model`, `context`, `speed` and `thinking`. Leave out `expert_cache`, `memory`, `gpu`, `drafting` and `queue`. Do not make up values. |
+| Error shape | OpenAI shape with `code`, `message`, `type`. No `hint`. | Map by HTTP status to the types above and add a hint. |
+| API key | `--api-key` or `--api-key-file`. | None. |
+
+`llama-server` and `sluice` can give different answers to the same request. They are different programs, and the model file there may have another quantization. Use `llama-server` to build the agent. Judge the agent's quality on `sluice` with the chosen model file.
+
+## Open questions
+
+| Question | Recommendation |
+|---|---|
+| Must a server on an address other than loopback have an API key? | Yes: refuse to start without one. The current plan only warns. |
+| Does the server need encryption (TLS)? | No. Put a reverse proxy (a server in front) before it for remote use. |
+| More than one conversation at a time? | Not in version 1. Later, saved conversations on disk can make switching fast without a second slot. |
+| Does the chat template drop the thinking of earlier turns? If so, a new user turn cannot reuse all computed tokens. | E7 measures this with the Qwen4 template. The client sends `reasoning_content` back in every case, and the server decides what to render. |
+| Should a bad `reasoning_effort` value be an error? | The current plan ignores it. Keep that, and let clients read `thinking.levels`. |
+| How does the client learn the preset names? | From `GET /v1/models`. |
