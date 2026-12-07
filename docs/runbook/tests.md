@@ -76,10 +76,10 @@
 
    Without the lock, four of these tests together exceed 32 GiB, and the kernel kills the run. These peaks include reclaimable model pages (the page cache of the mapped model file). A full `ctest -j4` uses about 12 to 13.5 GiB, because `sycl_gpu` holds locked memory that the system cannot reclaim. In the measured runs, MemAvailable fell from about 22 GiB to 9.0 to 11.4 GiB. In a run under an 18 GiB cap it fell to 10.5 GiB, and that run passed. Start with at least 14 GiB of available memory.
 
-   If you run sluice tests or mutations from inside another application (an editor, OpenCode), run each one in its own capped scope. An out-of-memory kill then stays inside the scope and does not take the application down. The rule is in [AGENTS.md](../../AGENTS.md#constraints). Run one model test at a time (`ctest -j1` or `-j2`):
+   If you run sluice tests or mutations from inside another application (an editor, OpenCode), run each one in its own capped scope. An out-of-memory kill then stays inside the scope and does not take the application down. The rule is in [AGENTS.md](../../AGENTS.md#constraints). Run one model run at a time under `build/model-run.lock` (`ctest -j1` or `-j2`). The runner takes the lock; never put it around a helper that takes it itself. Qwen4 runs and reference runs use `MemoryMax=20G`, the others 16G, and each model test has `timeout 3600` inside its scope:
 
    ```sh
-   systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 1800 <command>
+   flock build/model-run.lock systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 3600 <command>
    ```
 
 7. To run only the reference comparison by hand, run these commands:
@@ -179,7 +179,7 @@
 7. For a quick check (about 5 minutes) that a change did not slow sluice down, use `tools/regress.py`:
 
    ```sh
-   flock build/model-run.lock systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 1800 python3 -I tools/regress.py
+   flock build/model-run.lock systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 3600 python3 -I tools/regress.py
    ```
 
    The script runs the four sweep metrics (warm prefill of 1,314 tokens and of real 8K, and the generation after each) in at least 3 alternated repetitions. It prints PASS, WARN or FAIL for each metric against `tools/regress_ref.json`. FAIL means a drop beyond the noise band. The band is the larger of two values: 15% for prefill or 6% for generation, and the relative range of the repetitions.
@@ -189,7 +189,7 @@
    - The output names a power limit that differs from the reference. Two cases count: PL1 or PL2 (the lower of the MSR and MMIO zones) differs from the reference by more than 1 W, or it changes between the readings before and after the runs. In both cases, the script prints every verdict that would be a FAIL as `WARN (power limit ...; not a regression verdict)`, and the exit code stays 0. A lower cap, not the code, can have caused the drop. Set the same cap before you compare. Or rewrite the reference with `--write-ref` on a quiet machine, after a change that you accept as the new speed, and record it in [results](../results.md).
    - A verdict marked `loaded` (the run or the reference was taken above load 2) must be repeated on a quiet machine before you trust a FAIL. On a loaded machine, one slow patch can hit three repetitions of one binary in a row ([history](../history/2026-11-epic/results.md)).
    - `tools/regress.py` and `tools/bench.py` watch MemAvailable while a run is live (`tools/memwatch.py`). They kill the run below 3 GiB and log the lowest value. `--no-memwatch` or `BENCH_MEMWATCH=0` turns this off, and `BENCH_MEMWATCH_GIB` sets the limit.
-   - For other model runs, start the watchdog beside a named scope: `python3 -I tools/memwatch.py NAME.scope watch.jsonl --min-gib 3 &` and `systemd-run --user --scope --unit=NAME -p MemoryMax=16G -p MemorySwapMax=0 ...`.
+   - For other model runs, start the watchdog beside a named scope: `python3 -I tools/memwatch.py NAME.scope watch.jsonl --min-gib 3 &` and `systemd-run --user --scope --unit=NAME -p MemoryMax=16G -p MemorySwapMax=0 ...` (20G for Qwen4 and reference runs), under `build/model-run.lock`.
 
    Warning, if you repeat the comparison with llama.cpp: do not run the graphics-API GPU backend of llama.cpp (built with `-DGGML_VULKAN=ON`) without a watchdog. With `-ngl 99 --n-cpu-moe 99 -c 131072`, it holds 16 to 23 GiB of GPU-visible memory outside the RSS of the process and outside the cgroup cap. On this 32 GiB laptop, it left MemAvailable at 0.7 to 2.4 GiB in 11 of 12 runs. The session crashed after those runs on 2026-11-24 (gnome-shell aborted). The cause was not diagnosed, and this is the probable one. Run any llama.cpp GPU backend only under `tools/memwatch.py` (stop below 3 GiB), in a 14G scope, with a lower context or fewer GPU layers. Never run two model runs at once (`flock build/model-run.lock`). The harness of that comparison is not a committed tool.
 8. For a long run that shows speed and temperature over time, use `tools/bench_sustained.py <hours> <log>`. To test the governor under memory pressure, run `tools/memhog.py` beside sluice.
