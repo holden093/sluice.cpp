@@ -3,22 +3,34 @@
 # Rule: two runs of the same model agree token for token until a near-tie of the two best logits flips; the reference's untiled run (noise) diverges from its tiled
 # run at step 22 (oracle p37g64.ids and p37g64u.ids), so sluice must follow the reference for at least those 22 steps (and it is also checked that the first 17 steps
 # have the reference's top token, as the output rule demands: tests/test_q4_forward.sh judges them by logits).
-# Usage: tests/test_q4_gen.sh <model part 1 .gguf> <build dir> <oracle dir>. Skips (77) without the model or the oracle.
+# Usage: tests/test_q4_gen.sh <model part 1 .gguf> <build dir> <oracle dir> [prompt ...]. A prompt is an oracle set (default p37; the GSQ file's test also p1314) with
+# <prompt>.ids, <prompt>g64.ids and <prompt>g64u.ids. prompt:N also requires at least N steps, the noise's value when the oracle was recorded: without it a damaged or
+# wrong <prompt>g64.ids lowers the bar together with itself (both numbers are measured against that file). Skips (77) without the model or the oracle.
 set -eu
 model=$1
 build=$(cd "${2:-build}" && pwd)
 oracle=$3
 here=$(cd "$(dirname "$0")" && pwd)
-if [ ! -f "$model" ] || [ ! -f "$oracle/p37g64.ids" ]; then
-    echo "no Qwen4 model or recorded generation ($oracle/p37g64.ids): skipped"
-    exit 77
-fi
+shift 3
+[ $# -gt 0 ] || set -- p37
+for spec in "$@"; do
+    p=${spec%%:*}
+    if [ ! -f "$model" ] || [ ! -f "$oracle/${p}g64.ids" ]; then
+        echo "no Qwen4 model or recorded generation ($oracle/${p}g64.ids): skipped"
+        exit 77
+    fi
+done
 . "$here/isolate_config.sh"
-work=$build/q4_gen_work
+# a second model's oracle (oracle-gsq) gets its own work directory
+work=$build/q4_gen_work$(basename "$oracle" | sed 's/^oracle//')
 rm -rf "$work"
 mkdir -p "$work"
-"$build/sluice" -m "$model" --cpu --tokens "$oracle/p37.ids" -n 64 --temp 0 --ignore-eos -c 4096 --cache-mib 6144 --dump-logits "$work/eng.logits" > "$work/run.log" 2>&1
-python3 -I - "$work/eng.logits" "$oracle/p37g64.ids" "$oracle/p37g64u.ids" <<'PY'
+for spec in "$@"; do
+p=${spec%%:*}
+floor=0
+case $spec in *:*) floor=${spec#*:} ;; esac
+"$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n 64 --temp 0 --ignore-eos -c 4096 --cache-mib 6144 --dump-logits "$work/$p.logits" > "$work/$p.log" 2>&1
+python3 -I - "$work/$p.logits" "$oracle/${p}g64.ids" "$oracle/${p}g64u.ids" "$p" "$floor" <<'PY'
 import array, sys
 V = 248320
 a = array.array("f")
@@ -31,9 +43,11 @@ unt = [int(x) for x in open(sys.argv[3]).read().split()]
 def first(x, y):
     return next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
 fe, fu = first(eng, ref), first(unt, ref)
-print("q4_gen: %d steps, sluice follows the reference for %d, the reference's untiled run for %d" % (n, fe, fu))
-if n != len(ref) or fe < fu:
-    print("q4_gen: FAIL (sluice must follow the reference for at least %d steps)" % fu)
+print("q4_gen %s: %d steps, sluice follows the reference for %d, the reference's untiled run for %d" % (sys.argv[4], n, fe, fu))
+need = max(fu, int(sys.argv[5]))
+if n != len(ref) or fe < need:
+    print("q4_gen: FAIL (sluice must follow the reference for at least %d steps)" % need)
     sys.exit(1)
 print("q4_gen: PASS")
 PY
+done

@@ -14,3 +14,10 @@ if(SLUICE_TEST_MODEL_GSQ)
     set_tests_properties(reference_qwen4_gsq reference_qwen4_gsq_long q4_gsq_layers q4_gsq_forward_short q4_gsq_forward_long q4_gsq_forward_8k q4_gsq_forward_20k q4_gsq_mtp_long
         PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
 endif()
+
+# Q4.7d: the GSQ file's greedy token choices over 64 tokens, as q4_gen, after the 37- and the 1,314-token prompt. :N is the untiled run's own step
+# at recording time (17 and 3): sluice must follow the reference at least that far.
+if(SLUICE_TEST_MODEL_GSQ)
+    add_test(NAME q4_gsq_gen COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_gen.sh ${gsq} p37:17 p1314:3)
+    set_tests_properties(q4_gsq_gen PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
+endif()

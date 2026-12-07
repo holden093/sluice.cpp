@@ -18,6 +18,15 @@ A first run of the GSQ file on the CPU (`--cache-mib 10240`, 64 tokens, one run 
 - Reasoning effort: four levels, `xhigh`, `high` (default), `low` and `off`. `off` is the same as `think = off`. In `-i` and `--tui`, `/effort LEVEL` sets the level.
 - Tool calls: the parser reads the call syntax of Qwen4. The tool results go back as turns of the `tool` role.
 
+## Quality of the two files
+
+Measured with llama.cpp against its Q8_0 file (conditions and the meaning of each number: [results](../results.md), "Qwen4 files against Q8_0"). PPL ratio is perplexity divided by Q8_0's (1 is the same); KL is the distance of the next-token probabilities from Q8_0's (0 is identical).
+
+| File | prose: PPL ratio / mean KL / same top token | code: PPL ratio / mean KL / same top token |
+|---|---|---|
+| Unsloth UD-IQ4_XS | 1.007 ± 0.006 / 0.070 ± 0.002 / 89.6 ± 0.4% | 0.997 ± 0.005 / 0.035 ± 0.002 / 95.1 ± 0.3% |
+| GSQ-RCO IQ3_S | 1.023 ± 0.008 / 0.118 ± 0.004 / 86.9 ± 0.4% | 1.007 ± 0.008 / 0.062 ± 0.004 / 94.6 ± 0.4% |
+
 ## Sampling
 
 | Mode | temp | top_p | top_k | min_p | presence_penalty |

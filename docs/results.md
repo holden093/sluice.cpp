@@ -445,3 +445,28 @@ The generation speed at 8K and 20K is within the noise of 32 tokens (95 to 97% e
 | 4 | 7.5 | 44.0% | 7.7 | 42.5% |
 
 Acceptance on the 37-token prompt (64 tokens): 75% at 1, 60% at 2, 30% at 4 (9.5, 8.1 and 6.3 tok/s against 9.2); on 2,300 tokens (48 tokens): 96% at 1, 65% at 2. The output is byte-identical for every setting (`q4_draft`). On the CPU a draft step costs about as much as a trunk token (its own MoE with its experts, 512 MB of weights read per step), so only the first draft pays and only when it is accepted nine times in ten: the gain at 1 is 4 to 20%, inside the noise of the baseline; two or more lose. The Qwen4 profile keeps `draft_max = 0`.
+
+### Qwen4 files against Q8_0: perplexity and KL (Q4.7d)
+
+Conditions: llama.cpp 74e7f44650e264c311e777cd894e24f9847dc050 `llama-perplexity`, CPU only, mmap, `-t 8 -c 1024 -b 1024 -ub 1024`; the second half of every 1,024-token chunk is scored. prose: `wiki.test.raw` of wikitext-2-raw-v1 (sha256 `173c87a53759e020`...), 12 chunks, 6,132 positions. code: `src/*.c` and `src/sycl/*.cpp` of commit ae11be6 in sorted path order (sha256 `d099bc7e71d738a6`...), 8 chunks, 4,088 positions. Base: ggml-org's Q8_0.
+
+| Text | File | PPL | PPL ratio to Q8_0 | KL mean (nats) | KL median | KL 99% | KL max | Same top token |
+|---|---|---|---|---|---|---|---|---|
+| prose | Q8_0 (base) | 6.604 ± 0.226 | 1 | 0 | 0 | 0 | 0 | 100% |
+| prose | Unsloth UD-IQ4_XS | 6.650 ± 0.227 | 1.0070 ± 0.0062 | 0.0697 ± 0.0024 | 0.0216 | 0.783 | 4.50 | 89.58 ± 0.39% |
+| prose | GSQ-RCO IQ3_S | 6.758 ± 0.234 | 1.0234 ± 0.0082 | 0.1184 ± 0.0039 | 0.0376 | 1.353 | 6.05 | 86.89 ± 0.43% |
+| code | Q8_0 (base) | 2.117 ± 0.063 | 1 | 0 | 0 | 0 | 0 | 100% |
+| code | Unsloth UD-IQ4_XS | 2.110 ± 0.062 | 0.9965 ± 0.0052 | 0.0350 ± 0.0019 | 0.0013 | 0.540 | 3.83 | 95.11 ± 0.34% |
+| code | GSQ-RCO IQ3_S | 2.132 ± 0.064 | 1.0071 ± 0.0078 | 0.0621 ± 0.0037 | 0.0019 | 1.108 | 5.32 | 94.64 ± 0.35% |
+
+- **PPL** (perplexity): how surprised the model is by the real next token, on average. Lower is better. **PPL ratio**: a file's PPL divided by Q8_0's; 1 is the same.
+- **KL** (Kullback-Leibler divergence, in nats): how far the file's probabilities for the next token are from Q8_0's at one position. 0 is identical. The mean, median, 99th percentile and maximum are over all positions.
+- **Same top token**: the share of positions where the file's most likely token is Q8_0's.
+- **±** is the standard uncertainty that `llama-perplexity` prints: the spread of the positions divided by the square root of their number. It treats positions as independent, which text is not, so the true uncertainty is likely larger. Median, 99% and maximum have none.
+
+GSQ against Unsloth, with two uncertainties of the difference (the two ± added in squares) as the line between "equal within uncertainty" and a difference:
+
+| Text | Mean KL to Q8_0 | PPL ratio | Same top token |
+|---|---|---|---|
+| prose | GSQ worse (0.118 against 0.070) | equal within uncertainty (1.023 against 1.007) | GSQ worse (86.9% against 89.6%) |
+| code | GSQ worse (0.062 against 0.035) | equal within uncertainty (1.007 against 0.997) | equal within uncertainty (94.6% against 95.1%) |
