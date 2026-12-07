@@ -1,0 +1,75 @@
+// The server's transport: one thread, one poll() loop, HTTP/1.1 (parsed by llhttp) on a TCP address and a Unix socket.
+// It knows nothing about the engine. Nothing here blocks on a client.
+//
+// A request is given to the handler once it is complete. The handler answers at once or keeps the srv_conn and answers
+// later (between two srv_poll calls). The next request of the same connection is not parsed until the answer has been sent,
+// so pipelined requests are answered in order. A srv_conn is valid until srv_respond/srv_sse_end returns, or until the
+// callback of srv_on_close has run.
+#ifndef SLUICE_SERVER_H
+#define SLUICE_SERVER_H
+
+#include <stddef.h>
+
+typedef struct srv srv;
+typedef struct srv_conn srv_conn;
+
+typedef struct {
+    const char *name, *value;
+} srv_header;
+
+typedef struct {
+    const char *method;         // "GET", "POST", ...
+    const char *target;         // as sent, query included
+    const srv_header *headers;
+    size_t n_headers;
+    const char *body;           // body_len bytes, followed by a 0 byte
+    size_t body_len;
+} srv_request;
+
+typedef void (*srv_handler)(srv_conn *c, const srv_request *req, void *user);
+
+typedef struct {
+    const char *host;           // numeric address; NULL for no TCP listener
+    int port;                   // 0 lets the kernel choose (srv_tcp_port tells which)
+    const char *unix_path;      // NULL for no Unix socket
+    // Host header values accepted on TCP besides localhost, 127.0.0.1 and [::1]: names without a port (IPv6 in brackets),
+    // the list ended by NULL; NULL for none. Kept by the caller as long as the server lives. See README.md.
+    const char *const *allowed_hosts;
+    size_t max_header_bytes;    // request line and headers, as received
+    size_t max_body_bytes;      // decoded body
+    size_t max_output_bytes;    // unsent answer bytes of one connection
+    int max_connections;
+    int idle_timeout_ms;        // a connection with no request in progress
+    int request_timeout_ms;     // from the first byte of a request to its last
+    int write_timeout_ms;       // unsent bytes and no progress
+    int sse_keepalive_ms;       // a comment line after this much silence in a stream
+    srv_handler handler;
+    void *user;
+} srv_config;
+
+// 127.0.0.1:8080, no Unix socket, no handler, and the default limits.
+void srv_config_defaults(srv_config *cfg);
+// $XDG_RUNTIME_DIR/sluice/server.sock into out. 0, or -1 if the variable is unset or not absolute, or out is too small.
+int srv_default_unix_path(char *out, size_t n);
+
+// Opens the listeners. NULL on failure, with the reason in err.
+srv *srv_create(const srv_config *cfg, char *err, size_t errn);
+void srv_destroy(srv *s);       // closes everything; runs the close callbacks of unanswered requests
+// One round: waits at most max_wait_ms (-1: until something happens) and does what is ready. 0, or -1 on a poll failure.
+int srv_poll(srv *s, int max_wait_ms);
+int srv_tcp_port(const srv *s);
+
+// A whole answer with Content-Length. extra_headers is NULL or complete "Name: value\r\n" lines. 0, or -1 if the
+// connection cannot take it (it is then closed by the next srv_poll).
+int srv_respond(srv_conn *c, int status, const char *content_type, const char *extra_headers, const void *body, size_t len);
+
+// A Server-Sent Events answer. data may hold newlines (one "data:" line each); event is NULL or a name without newlines.
+// -1 means the client is not reading fast enough or is gone: stop producing; the close callback follows.
+int srv_sse_start(srv_conn *c);
+int srv_sse_send(srv_conn *c, const char *event, const char *data);
+int srv_sse_end(srv_conn *c);
+
+// Called once if the connection ends while its request is not yet fully answered (a client that left: cancel the work).
+void srv_on_close(srv_conn *c, void (*cb)(void *user), void *user);
+
+#endif

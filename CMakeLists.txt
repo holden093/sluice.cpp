@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 
+# Only the engine-independent server core and its tests (no oneAPI, no engine sources): cmake/server_core.cmake.
+option(SLUICE_SERVER_CORE_ONLY "Build only the server core (src/server/) and its tests, without the engine" OFF)
+if(SLUICE_SERVER_CORE_ONLY)
+    project(sluice C)
+    include(cmake/server_core.cmake)
+    return()
+endif()
+
 # sluice is a SYCL / Level Zero program: a plain configure builds the SYCL backend (the default GPU path) and needs the
 # oneAPI DPC++ compiler (icpx), the Level Zero loader and UMF. -DSLUICE_SYCL=OFF builds a CPU-only sluice (no oneAPI).
 option(SLUICE_SYCL "Build the SYCL GPU backend (needs the oneAPI icpx, Level Zero and UMF); OFF builds a CPU-only sluice" ON)
