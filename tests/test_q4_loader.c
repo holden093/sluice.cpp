@@ -76,7 +76,9 @@ static void table_rows(const char *path) {
 static void load_model(const char *path) {
     gguf *g = gguf_open(path);
     model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 1};
-    model_load(path, g, &p);
+    model *m = model_load(path, g, &p);
+    char why[300];
+    if (!model_gpu_fit(m, why, sizeof why)) fprintf(stderr, "gpu refusal: %s\n", why);
 }
 
 static void load_model_mtp(const char *path) {
@@ -94,6 +96,8 @@ static void gsq_run(const char *path) {
     for (int small = 0; small < 2; small++) {
         model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 2, .mtp = 1, .draft_max = 2, .expert_cache_bytes = small ? 0 : (size_t)256 << 20};
         model *m = model_load(path, g, &p);
+        char why[300];
+        if (model_gpu_fit(m, why, sizeof why) || !strstr(why, "CPU-only for now") || !strstr(why, "UD-IQ4_XS")) die("the GPU refusal of a GSQ-like file: %s", why);
         if (model_n_pools(m) < 3) die("%d expert cache pools for layers of different expert types", model_n_pools(m));
         const gguf_tensor *ct = gguf_find_tensor(g, "blk.1.ple_conv1d.weight");
         for (int i = 0; i < 16; i++) { // 4 bytes a value in memory, 2 in the file
@@ -248,6 +252,7 @@ int main(int argc, char **argv) {
     {
         const int rc = in_child(load_model, path, out, sizeof out);
         CHECK(rc == 0 && strstr(out, "qwen4exp: ") && !strstr(out, "not implemented"), "model_load of the synthetic model: %d %s", rc, out);
+        CHECK(strstr(out, "gpu refusal: its hyper-connection layers have no GPU kernels yet (Q4.8)"), "the GPU refusal of a qwen4exp file: %s", out);
         const int rc2 = in_child(load_model_mtp, path, out, sizeof out);
         CHECK(rc2 == 0 && strstr(out, "qwen4exp: "), "--draft-max is accepted for qwen4exp (its descriptor has the draft operations): %d %s", rc2, out);
     }

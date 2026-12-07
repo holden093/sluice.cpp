@@ -21,7 +21,7 @@ void sk_quant_q8_0(const float *x, int8_t *q, float *d, int n);
 
 // y[r] = dot(weight row r, input) for n_rows rows of a weight tensor of `type` (gguf type), rows row_bytes apart,
 // n_in values each. T_F32 reads the float input x; T_Q8_0 reads Q8_0 input (q, d), T_IQ3_S, T_IQ4_XS and T_Q6_K
-// read Q8_K input. Uses the default (fastest measured) layout for the type.
+// read Q8_K input, as do T_Q4_K and T_Q5_K (Q4.8). T_BF16 reads the float input x and rounds it to BF16. Uses the default layout for the type.
 void sk_mv(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows);
 // The same with layout v, 0 <= v < sk_mv_variants(type); the name describes rows per sub-group and sub-group size.
 int sk_mv_variants(uint32_t type);

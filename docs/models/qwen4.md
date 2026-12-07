@@ -6,8 +6,8 @@ Architecture name in the GGUF file: `qwen4exp`. Each model is two files: part 1 
 
 ## The two files
 
-- **Unsloth UD-IQ4_XS** (`Qwen4-35B-A3B-UD-IQ4_XS-0000{1,2}-of-00002.gguf`): the file that the reference tests use. CPU only.
-- **GSQ-RCO IQ3_S** (`Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf` from `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`, with the BF16 n-gram table): the file that the GPU is to run from Q4.8 on. Its routed experts are IQ3_S and five smaller types, 12.64 GiB in all (the Unsloth file has 16.77 GiB). It runs on the CPU now and matches the llama.cpp reference on 37, 1,314, 8,192 and 20,000 tokens within the reference's own noise, the MTP head too (`docs/dev/testing.md`). The n-gram table is a separate download of 38 GiB; give it the second-part name with a link: `ln -s Qwen4-35B-A3B-ngram-BF16.gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf`.
+- **Unsloth UD-IQ4_XS** (`Qwen4-35B-A3B-UD-IQ4_XS-0000{1,2}-of-00002.gguf`): the file that the reference tests use, and the GPU target. CPU only until Q4.9.
+- **GSQ-RCO IQ3_S** (`Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf` from `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`, with the BF16 n-gram table): a smaller file, CPU only for now. Its routed experts are IQ3_S and five smaller types, 12.64 GiB in all (the Unsloth file has 16.77 GiB). It runs on the CPU now and matches the llama.cpp reference on 37, 1,314, 8,192 and 20,000 tokens within the reference's own noise, the MTP head too (`docs/dev/testing.md`). The n-gram table is a separate download of 38 GiB; give it the second-part name with a link: `ln -s Qwen4-35B-A3B-ngram-BF16.gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf`.
 
 A first run of the GSQ file on the CPU (`--cache-mib 10240`, 64 tokens, one run each; not a speed claim): prefill 32 to 34 tok/s on 1,314 tokens, generation 8.1 to 8.5 tok/s after them.
 
@@ -17,6 +17,11 @@ A first run of the GSQ file on the CPU (`--cache-mib 10240`, 64 tokens, one run 
 - The profile `profiles/qwen4exp.profile`: the chat text, the stop tokens and the sampling values of Qwen's model card.
 - Reasoning effort: four levels, `xhigh`, `high` (default), `low` and `off`. `off` is the same as `think = off`. In `-i` and `--tui`, `/effort LEVEL` sets the level.
 - Tool calls: the parser reads the call syntax of Qwen4. The tool results go back as turns of the `tool` role.
+
+## GPU status per file
+
+- **Unsloth UD-IQ4_XS**: the file the GPU is to run (user decision, 2026-12-07). Its matrix kernels exist (Q4.8); the forward pass does not yet, so `--gpu` is refused and `--cpu` is needed.
+- **GSQ-RCO IQ3_S**: CPU only for now; the GPU refusal says so.
 
 ## Quality of the two files
 
@@ -44,6 +49,6 @@ These are the values of Qwen's model card and of the GGUF file.
 
 ## Not done
 
-- The GPU forward (Q4.8).
+- The GPU forward (Q4.9). The GPU has the matrix kernels for every weight type of the Unsloth file (Q4.8).
 - The MTP head works on the CPU (`--cpu --draft-max N`, Q4.7): output is identical with and without it, the draft logits match the reference within its own noise. Generation at `--draft-max` 1 is 12.0 tok/s (code) and 12.2 (prose) against 11.6 and 10.2 without, 9.4 and 10.6 at 2, 7.5 and 7.7 at 4: the profile keeps 0. See results.md, "Qwen4 MTP head on the CPU".
 - The one-shot `--chat` prompt of `src/main.c` does not have the Qwen4 system turn yet.

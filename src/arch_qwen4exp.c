@@ -219,6 +219,11 @@ static int want(ck *c, const char *name, int nd, int64_t a, int64_t b, int64_t e
     return 1;
 }
 
+// The GSQ-RCO IQ3_S file (told apart by its BF16 token embedding) has weight types the GPU backend has no kernels for.
+static const char *cpu_only_file(uint32_t embd_type) {
+    return embd_type == T_BF16 ? "the GSQ-RCO IQ3_S file is CPU-only for now; the Qwen4 file for the GPU is Unsloth's UD-IQ4_XS" : NULL;
+}
+
 static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *err, size_t errsz, FILE *report) {
     err[0] = 0;
     ck c = {.g = g, .d = d, .err = err, .errsz = errsz};
@@ -333,4 +338,5 @@ const arch_desc arch_qwen4exp = {
     .forward = model_q4_forward,
     .extra = &q4_extra_ops,
     .draft = &draft_mtp_hc_ops,
+    .cpu_only_file = cpu_only_file,
 };

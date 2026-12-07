@@ -95,6 +95,8 @@ struct arch_desc {
     const char *not_ready_switch;
     // The draft operations, or NULL (no drafting).
     const struct draft_ops *draft;
+    // When set and it returns non-NULL for a file (told by its token embedding type): why the GPU does not run that file.
+    const char *(*cpu_only_file)(uint32_t embd_type);
     // Optional: the forward pass of the layers, in place of the core's schedule loop (qwen4exp: hyper-connection streams): given the embeddings emb [n][n_embd] of the batch at pos0,
     // runs every layer and returns the [n_output][n_embd] rows that output.weight reads (in the model's arena). NULL: the core's loop.
     float *(*forward)(struct model *m, const float *emb, int n, int n_output, int n_keep, int pos0);

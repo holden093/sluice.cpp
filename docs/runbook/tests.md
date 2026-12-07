@@ -42,6 +42,8 @@
 
    **The GSQ file (Q4.7b, Q4.7c).** The test `iq_low` (no model) compares the kernels of the low-bit IQ types with llama.cpp's own dequantization; it is added when `reference/llama.cpp-qwen4` is built. The test `memwatch` (no model) checks that `tools/memwatch.py` ends after SIGTERM. With `-DSLUICE_TEST_MODEL_GSQ=<the first file of the GSQ model>` you also get `iq_low_gsq`, `reference_qwen4_gsq`, `reference_qwen4_gsq_long` (the oracle files are byte-identical when the reference runs again), `q4_gsq_layers`, `q4_gsq_forward_short`, `q4_gsq_forward_long`, `q4_gsq_forward_8k`, `q4_gsq_forward_20k`, `q4_gsq_mtp_long` and `q4_gsq_gen` (64 greedy tokens against the reference's). Their oracle is in `docs/roadmap/epic-evidence/Q4/oracle-gsq` (or `-DSLUICE_TEST_QWEN4_GSQ_ORACLE=<dir>`) and is not in git: it is over 100 GB. Record it with the commands of the Unsloth oracle on the GSQ model; the prompts are the same.
 
+   **The Qwen4 GPU kernels (Q4.8).** The test `sycl_kernels_q4` compares the GPU matrix kernels of the Q4_K, Q5_K and BF16 types with the CPU kernels, on tensors of the Unsloth Qwen4 file and on random blocks. It is added to a SYCL build when you pass `-DSLUICE_TEST_MODEL_QWEN4=<the first file>`, and it skips (exit status 77) without the file or a GPU. It takes about 1 second with the model file in the page cache and 0.3 GiB of resident memory. It holds the model lock.
+
 5. Build sluice and the tests again.
 
    ```sh
@@ -89,7 +91,7 @@
 
    Without `--cpu`, in a SYCL build (the `CMakeCache.txt` of the build directory has `SLUICE_SYCL:BOOL=ON`), the script starts sluice once on the verify prompt. It prints `no SYCL GPU: skipped` and exits 77 only when sluice reports the note "no SYCL GPU". It exits 1 when sluice dies or runs without a report of `(SYCL)`. In a CPU-only build (`SLUICE_SYCL=OFF`), it prints a skip note and exits 77. ctest names the GPU run `reference_gpu`.
 8. Do not tighten the thresholds in `tests/compare_logits.py`. The results cannot be bit-exact. The rule and its reason are in [AGENTS.md](../../AGENTS.md#verification-rules).
-9. After a change to a GPU kernel, `sycl_kernels` and `sycl_gpu` must pass. The rule is in [AGENTS.md](../../AGENTS.md#verification-rules).
+9. After a change to a GPU kernel, `sycl_kernels` and `sycl_gpu` must pass; a change that touches the Q4_K, Q5_K or BF16 kernels must pass `sycl_kernels_q4` too. The rule is in [AGENTS.md](../../AGENTS.md#verification-rules).
 
 ## Facts about the SYCL build and its tests
 

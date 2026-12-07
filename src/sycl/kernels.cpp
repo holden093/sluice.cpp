@@ -85,6 +85,12 @@ inline uint32_t ldw2(const uint8_t *a) {
     return (u & 2) != 0 ? (p[0] >> 16) | (p[1] << 16) : p[0];
 }
 inline int dot4(uint32_t a, uint32_t b) { return sycl::ext::oneapi::dot_acc(static_cast<int32_t>(a), static_cast<int32_t>(b), 0); }
+// The sum of the 32 int8 values packed in w.
+inline int sum32(const uint32_t *w) {
+    int s = 0;
+    for (int k = 0; k < 8; k++) s += dot4(0x01010101u, w[k]);
+    return s;
+}
 
 // kvalues_iq4nl as bytes: -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113.
 inline uint32_t kbyte(uint32_t q) {
@@ -97,7 +103,12 @@ constexpr uint32_t T_IQ3_S_P = SK_PLANAR | T_IQ3_S;
 
 // One sub-block of a weight row: 32 int8 values packed in w, integer scales for the first and second 16 values,
 // and the block's float scale.
-struct Sub { uint32_t w[8]; int lo, hi; float d; };
+struct Sub { uint32_t w[8]; int lo, hi; float d, dm; }; // dm: Q4_K and Q5_K only (the block's minimum times the sub-block's)
+
+// Q4_K and Q5_K weights are d * scale * q - dmin * min (scale and min per 32 values), so a sub-block's term needs the sum of its 32 input values too. Every kernel adds
+// the same expression (kterm), which keeps the bit identities between the kernel families.
+template <uint32_t T> constexpr bool HASMIN = T == T_Q4_K || T == T_Q5_K;
+inline float kterm(float d, float dm, float dx, int v, int xs) { return (d * dx) * static_cast<float>(v) - (dm * dx) * static_cast<float>(xs); }
 
 template <uint32_t T> inline Sub decode(const uint8_t *row, uint32_t sb, const uint32_t *grid) {
     Sub r;
@@ -184,6 +195,22 @@ template <uint32_t T> inline Sub decode(const uint8_t *row, uint32_t sb, const u
         }
         r.lo = r.hi = static_cast<int>((sl & 15u) | (((sh >> (2 * ib)) & 3u) << 4)) - 32;
         r.d = half_f(head & 0xffffu);
+    } else if constexpr (HASMIN<T>) {
+        // 256 values a block: d, dmin, 12 scale bytes, (Q5_K: 32 bytes of fifth bits,) 128 bytes of nibbles. Sub-block sb takes the low or high nibbles of 32 bytes.
+        const uint32_t *B = reinterpret_cast<const uint32_t *>(row) + (sb >> 3) * (T == T_Q4_K ? 36 : 44);
+        const uint32_t j = sb & 7u, k = j & 3u, shift = 4u * (j & 1u);
+        const uint32_t b0 = (B[1] >> (8 * k)) & 255u, b1 = (B[2] >> (8 * k)) & 255u, b2 = (B[3] >> (8 * k)) & 255u;
+        const uint32_t sc = j < 4 ? b0 & 63u : (b2 & 15u) | ((b0 >> 6) << 4);
+        const uint32_t mn = j < 4 ? b1 & 63u : (b2 >> 4) | ((b1 >> 6) << 4);
+        const uint32_t *qs = B + (T == T_Q4_K ? 4 : 12) + (j >> 1) * 8;
+        for (uint32_t i = 0; i < 8; i++) {
+            uint32_t v = (qs[i] >> shift) & 0x0F0F0F0Fu;
+            if constexpr (T == T_Q5_K) v |= ((B[4 + i] >> j) & 0x01010101u) << 4;
+            r.w[i] = v;
+        }
+        r.lo = r.hi = static_cast<int>(sc);
+        r.d = half_f(B[0] & 0xffffu);
+        r.dm = half_f(B[0] >> 16) * static_cast<float>(mn);
     } else { // T_Q6_K
         // 210-byte blocks start on a word or 2 bytes into one. A 32-bit word at any even byte offset is built from the
         // aligned words around it; the 6-bit values of 4 bytes are rebuilt together and the 32 offset removed per byte.
@@ -239,13 +266,16 @@ template <uint32_t T, int R, int SGS, int SPW> void mv_quant(const MvArgs &a) {
             uint32_t xw[8];
             for (int k = 0; k < 8; k++) xw[k] = X[k];
             const float dx = xd[sb * 32 / xblk];
+            int xs = 0;
+            if constexpr (HASMIN<T>) xs = sum32(xw);
             for (int r = 0; r < R; r++) {
                 if (row0 + r >= n_rows) continue;
                 const Sub s = decode<T>(w + static_cast<size_t>(row0 + r) * row_bytes, sb, grid);
                 int lo = 0, hi = 0;
                 for (int k = 0; k < 4; k++) lo += dot4(s.w[k], xw[k]);
                 for (int k = 4; k < 8; k++) hi += dot4(s.w[k], xw[k]);
-                acc[r] += (s.d * dx) * static_cast<float>(lo * s.lo + hi * s.hi);
+                if constexpr (HASMIN<T>) acc[r] += kterm(s.d, s.dm, dx, lo * s.lo + hi * s.hi, xs);
+                else acc[r] += (s.d * dx) * static_cast<float>(lo * s.lo + hi * s.hi);
             }
         }
         for (int r = 0; r < R; r++) {
@@ -255,9 +285,27 @@ template <uint32_t T, int R, int SGS, int SPW> void mv_quant(const MvArgs &a) {
     });
 }
 
+// BF16: the weight is the top half of a float; the input is rounded to BF16 as the CPU's quant_input does (ggml_compute_fp32_to_bf16).
+inline float bf_round(float x) {
+    const uint32_t u = sycl::bit_cast<uint32_t>(x);
+    const uint32_t h = (u & 0x7fffffffu) > 0x7f800000u ? (u >> 16) | 64u : (u + (0x7fffu + ((u >> 16) & 1u))) >> 16;
+    return sycl::bit_cast<float>(h << 16);
+}
+inline sycl::float4 bf_round4(sycl::float4 v) { return sycl::float4(bf_round(v.x()), bf_round(v.y()), bf_round(v.z()), bf_round(v.w())); }
+// Float4 i of a weight row of floats or of BF16 values.
+template <bool BF> inline sycl::float4 wload(const uint8_t *row, size_t i) {
+    if constexpr (BF) {
+        const uint32_t *p = reinterpret_cast<const uint32_t *>(row) + 2 * i;
+        const uint32_t a = p[0], b = p[1];
+        return sycl::float4(sycl::bit_cast<float>(a << 16), sycl::bit_cast<float>(a & 0xffff0000u), sycl::bit_cast<float>(b << 16), sycl::bit_cast<float>(b & 0xffff0000u));
+    } else {
+        return reinterpret_cast<const sycl::float4 *>(row)[i];
+    }
+}
+
 // F32 weights on float input. Layout A: lane i handles 32-value sub-blocks i, i + SGS, ... (8 float4 loads each), as
 // mm.comp does. Layout B: consecutive lanes read consecutive float4s of the row (coalesced).
-template <int R, int SGS, int SPW> void mv_f32_a(const MvArgs &a) {
+template <int R, int SGS, int SPW, bool BF = false> void mv_f32_a(const MvArgs &a) {
     const size_t groups = (static_cast<size_t>(a.n_rows) + R * SPW - 1) / (R * SPW);
     const uint8_t *w = a.w;
     const size_t row_bytes = a.row_bytes;
@@ -273,12 +321,15 @@ template <int R, int SGS, int SPW> void mv_f32_a(const MvArgs &a) {
         for (uint32_t sb = lane; sb < subs; sb += SGS) {
             const sycl::float4 *X = reinterpret_cast<const sycl::float4 *>(x) + static_cast<size_t>(sb) * 8;
             sycl::float4 xv[8];
-            for (int k = 0; k < 8; k++) xv[k] = X[k];
+            for (int k = 0; k < 8; k++) {
+                if constexpr (BF) xv[k] = bf_round4(X[k]);
+                else xv[k] = X[k];
+            }
             for (int r = 0; r < R; r++) {
                 if (row0 + r >= n_rows) continue;
-                const sycl::float4 *W = reinterpret_cast<const sycl::float4 *>(w + static_cast<size_t>(row0 + r) * row_bytes) + static_cast<size_t>(sb) * 8;
+                const uint8_t *W = w + static_cast<size_t>(row0 + r) * row_bytes;
                 float s = 0.0f;
-                for (int k = 0; k < 8; k++) s += sycl::dot(W[k], xv[k]);
+                for (int k = 0; k < 8; k++) s += sycl::dot(wload<BF>(W, static_cast<size_t>(sb) * 8 + k), xv[k]);
                 acc[r] += s;
             }
         }
@@ -380,10 +431,12 @@ template <uint32_t T, int R, int SGS, int SPW, int NI> void mvn_quant(const MvnA
             for (uint32_t sb = lane; sb < subs; sb += SGS) {
                 uint32_t xw[N][8];
                 float dx[N];
+                int xs[N];
                 for (int k = 0; k < N; k++) {
                     const uint32_t *X = reinterpret_cast<const uint32_t *>(xq + static_cast<size_t>(i0 + k) * n_in + static_cast<size_t>(sb) * 32);
                     for (int j = 0; j < 8; j++) xw[k][j] = X[j];
                     dx[k] = xd[static_cast<size_t>(i0 + k) * (n_in / xblk) + sb * 32 / xblk];
+                    if constexpr (HASMIN<T>) xs[k] = sum32(xw[k]);
                 }
                 for (int r = 0; r < R; r++) {
                     if (row0 + r >= n_rows) continue;
@@ -392,7 +445,8 @@ template <uint32_t T, int R, int SGS, int SPW, int NI> void mvn_quant(const MvnA
                         int lo = 0, hi = 0;
                         for (int j = 0; j < 4; j++) lo += dot4(s.w[j], xw[k][j]);
                         for (int j = 4; j < 8; j++) hi += dot4(s.w[j], xw[k][j]);
-                        acc[r][k] += (s.d * dx[k]) * static_cast<float>(lo * s.lo + hi * s.hi);
+                        if constexpr (HASMIN<T>) acc[r][k] += kterm(s.d, s.dm, dx[k], lo * s.lo + hi * s.hi, xs[k]);
+                        else acc[r][k] += (s.d * dx[k]) * static_cast<float>(lo * s.lo + hi * s.hi);
                     }
                 }
             }
@@ -410,7 +464,7 @@ template <uint32_t T, int R, int SGS, int SPW, int NI> void mvn_quant(const MvnA
     });
 }
 
-template <int R, int SGS, int SPW, int NI> void mvn_f32_a(const MvnArgs &a) {
+template <int R, int SGS, int SPW, int NI, bool BF = false> void mvn_f32_a(const MvnArgs &a) {
     const size_t groups = (static_cast<size_t>(a.n_rows) + R * SPW - 1) / (R * SPW);
     const uint8_t *w = a.w;
     const size_t row_bytes = a.row_bytes;
@@ -434,14 +488,17 @@ template <int R, int SGS, int SPW, int NI> void mvn_f32_a(const MvnArgs &a) {
                 sycl::float4 xv[N][8];
                 for (int k = 0; k < N; k++) {
                     const sycl::float4 *X = reinterpret_cast<const sycl::float4 *>(x + static_cast<size_t>(i0 + k) * n_in) + static_cast<size_t>(sb) * 8;
-                    for (int j = 0; j < 8; j++) xv[k][j] = X[j];
+                    for (int j = 0; j < 8; j++) {
+                        if constexpr (BF) xv[k][j] = bf_round4(X[j]);
+                        else xv[k][j] = X[j];
+                    }
                 }
                 for (int r = 0; r < R; r++) {
                     if (row0 + r >= n_rows) continue;
-                    const sycl::float4 *W = reinterpret_cast<const sycl::float4 *>(w + static_cast<size_t>(row0 + r) * row_bytes) + static_cast<size_t>(sb) * 8;
+                    const uint8_t *W = w + static_cast<size_t>(row0 + r) * row_bytes;
                     for (int k = 0; k < N; k++) {
                         float sum = 0.0f;
-                        for (int j = 0; j < 8; j++) sum += sycl::dot(W[j], xv[k][j]);
+                        for (int j = 0; j < 8; j++) sum += sycl::dot(wload<BF>(W, static_cast<size_t>(sb) * 8 + j), xv[k][j]);
                         acc[r][k] += sum;
                     }
                 }
@@ -468,6 +525,9 @@ const Variant v_q8_0[] = {QUANT_VARIANTS(T_Q8_0)};
 const Variant v_iq3_s[] = {QUANT_VARIANTS(T_IQ3_S)};
 const Variant v_iq4_xs[] = {QUANT_VARIANTS(T_IQ4_XS)};
 const Variant v_q6_k[] = {QUANT_VARIANTS(T_Q6_K)};
+const Variant v_q4_k[] = {QUANT_VARIANTS(T_Q4_K)};
+const Variant v_q5_k[] = {QUANT_VARIANTS(T_Q5_K)};
+const Variant v_bf16[] = {{"A r1 sg16", mv_f32_a<1, 16, 4, true>}, {"A r2 sg16", mv_f32_a<2, 16, 4, true>}, {"A r4 sg16", mv_f32_a<4, 16, 4, true>}};
 const Variant v_f32[] = {
     {"A r1 sg16", mv_f32_a<1, 16, 4>}, {"A r2 sg16", mv_f32_a<2, 16, 4>}, {"A r4 sg16", mv_f32_a<4, 16, 4>},
     {"B r1 sg16", mv_f32_b<1, 16, 4>}, {"B r2 sg16", mv_f32_b<2, 16, 4>}, {"B r4 sg16", mv_f32_b<4, 16, 4>},
@@ -475,7 +535,7 @@ const Variant v_f32[] = {
 };
 
 // Default layout per type (index into the table), the fastest measured (results.md, SYCL Y1).
-constexpr int DEF_Q8_0 = 3, DEF_IQ3_S = 3, DEF_IQ4_XS = 2, DEF_Q6_K = 2, DEF_F32 = 1;
+constexpr int DEF_Q8_0 = 3, DEF_IQ3_S = 3, DEF_IQ4_XS = 2, DEF_Q6_K = 2, DEF_F32 = 1, DEF_Q4_K = 2, DEF_Q5_K = 2, DEF_BF16 = 1;
 
 const Variant *table(uint32_t type, int *n, int *def) {
     switch (type) {
@@ -484,6 +544,9 @@ const Variant *table(uint32_t type, int *n, int *def) {
         case T_IQ3_S: *n = sizeof v_iq3_s / sizeof *v_iq3_s; *def = DEF_IQ3_S; return v_iq3_s;
         case T_IQ4_XS: *n = sizeof v_iq4_xs / sizeof *v_iq4_xs; *def = DEF_IQ4_XS; return v_iq4_xs;
         case T_Q6_K: *n = sizeof v_q6_k / sizeof *v_q6_k; *def = DEF_Q6_K; return v_q6_k;
+        case T_Q4_K: *n = sizeof v_q4_k / sizeof *v_q4_k; *def = DEF_Q4_K; return v_q4_k;
+        case T_Q5_K: *n = sizeof v_q5_k / sizeof *v_q5_k; *def = DEF_Q5_K; return v_q5_k;
+        case T_BF16: *n = sizeof v_bf16 / sizeof *v_bf16; *def = DEF_BF16; return v_bf16;
     }
     die("sycl kernels: no matrix kernel for weight type %u", type);
 }
@@ -515,12 +578,14 @@ struct MmArgs {
     uint32_t n_groups;
     const uint8_t *const *table2;     // experts, mm_expert only: a second weight table; the work-groups past the first set write y2 with it
     float *y2;
+    int *xs;                          // Q4_K, Q5_K: the sum of each member's 32 input values per sub-block, indexed as dp
+    float *wmpre;                     // Q4_K, Q5_K decoded weights: the minimum term, indexed as wdpre
 };
 typedef void (*MmFn)(const MmArgs &, uint32_t n_tiles);
 
 // Device scratch for the packed inputs, grown when a call needs more. A wait precedes the free, so no kernel still reads it.
 struct Scratch { void *p = nullptr; size_t bytes = 0; };
-Scratch g_bp, g_dp, g_ap, g_wd, g_lo, g_hi;
+Scratch g_bp, g_dp, g_ap, g_wd, g_lo, g_hi, g_xs, g_wm;
 void *scratch(Scratch &s, size_t bytes) {
     if (bytes > s.bytes) {
         Q().wait();
@@ -565,6 +630,7 @@ void pack_inputs(uint32_t type, const MmArgs &a, uint32_t n_tiles, int nb) {
     const uint32_t *tiles = a.tiles, *in_idx = a.in_idx;
     uint32_t *bp = reinterpret_cast<uint32_t *>(const_cast<uint8_t *>(a.bp));
     float *dp = const_cast<float *>(a.dp);
+    int *xs = a.xs;
     const size_t items = static_cast<size_t>(n_tiles) * 4 * subs * 16;
     Q().parallel_for(sycl::nd_range<1>(items, 64), [=](sycl::nd_item<1> it) {
         const size_t id = it.get_global_id(0);
@@ -590,6 +656,7 @@ void pack_inputs(uint32_t type, const MmArgs &a, uint32_t n_tiles, int nb) {
         if (nb == 2) // the second operand has the first 16 values zeroed
             for (int kg = 0; kg < 8; kg++) out[128 + kg * 16 + c] = kg >= 4 ? w[kg] : 0u;
         dp[blk_sb * 16 + c] = dx;
+        if (xs) xs[blk_sb * 16 + c] = sum32(w);
     });
 }
 
@@ -608,7 +675,8 @@ template <uint32_t T, int TM, int TN, int KB, int WR, int WC, int MAP = 0, int P
     const MmArgs ar = a;
     Q().submit([&](sycl::handler &h) {
         sycl::local_accessor<int8_t, 1> wsb(static_cast<size_t>(WGC) * WSW * 4, h);
-        sycl::local_accessor<float, 1> wsd(static_cast<size_t>(WGC) * SCN, h);
+        constexpr int DS = SCN * (HASMIN<T> ? 2 : 1); // the scales, then (Q4_K, Q5_K) the minimum terms
+        sycl::local_accessor<float, 1> wsd(static_cast<size_t>(WGC) * DS, h);
         sycl::local_accessor<int, 1> wsc(static_cast<size_t>(WGC) * SCN * (Q80 ? 1 : NA), h);
         h.parallel_for(sycl::nd_range<2>({n_wgr, static_cast<size_t>(n_wgc) * WGC * 16}, {1, static_cast<size_t>(WGC) * 16}),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -628,7 +696,7 @@ template <uint32_t T, int TM, int TN, int KB, int WR, int WC, int MAP = 0, int P
 
             auto wsp = wsb.template get_multi_ptr<sycl::access::decorated::no>();
             uint32_t *W32 = reinterpret_cast<uint32_t *>(wsp.get()) + static_cast<size_t>(sgi) * WSW;
-            float *D = wsd.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * SCN;
+            float *D = wsd.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * DS;
             int *C = wsc.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * SCN * (Q80 ? 1 : NA);
 
             jm_cf acc[TM][TN];
@@ -646,9 +714,10 @@ template <uint32_t T, int TM, int TN, int KB, int WR, int WC, int MAP = 0, int P
                     } else {
                         for (int k = 0; k < 8; k++) d.w[k] = 0;
                         d.lo = d.hi = 0;
-                        d.d = 0.0f;
+                        d.d = d.dm = 0.0f;
                     }
                     D[u] = d.d;
+                    if constexpr (HASMIN<T>) D[SCN + u] = d.dm;
                     if constexpr (Q6) {
                         uint32_t *lo = W32 + static_cast<size_t>(s * RR + r) * 8, *hi = lo + static_cast<size_t>(SCN) * 8;
                         for (int k = 0; k < 4; k++) { lo[k] = d.w[k]; lo[4 + k] = 0; hi[k] = 0; hi[4 + k] = d.w[4 + k]; }
@@ -683,11 +752,13 @@ template <uint32_t T, int TM, int TN, int KB, int WR, int WC, int MAP = 0, int P
                     // all the live blocks' B operands and scales are requested before any is used
                     jm_b bj[TN];
                     float dxj[TN];
+                    int xsj[TN];
                     for (int j = 0; j < TN; j++) {
                         if (static_cast<uint32_t>(j) >= nlive) continue;
                         const size_t blk = static_cast<size_t>(g) * 4 + cb0 + j;
                         mxe::joint_matrix_load(sg, bj[j], sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(reinterpret_cast<const int8_t *>(ar.bp) + (blk * subs + sb) * 512), 64);
                         dxj[j] = ar.dp[(blk * subs + sb) * 16 + lane];
+                        if constexpr (HASMIN<T>) xsj[j] = ar.xs[(blk * subs + sb) * 16 + lane];
                     }
                     for (int j = 0; j < TN; j++) {
                         if (static_cast<uint32_t>(j) >= nlive) continue;
@@ -715,7 +786,8 @@ template <uint32_t T, int TM, int TN, int KB, int WR, int WC, int MAP = 0, int P
                                 for (int e = 0; e < 8; e++) {
                                     int v = static_cast<int>(wm[e]);
                                     if constexpr (!Q80) v *= Cs[e];
-                                    wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
+                                    if constexpr (HASMIN<T>) wa[e] = static_cast<float>(wa[e]) + kterm(Ds[e], Ds[SCN + e], dx, v, xsj[j]);
+                                    else wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
                                 }
                             }
                         }
@@ -749,7 +821,8 @@ template <uint32_t T, int NT, bool SINGLE_ONLY = false, int GRF = (NT == 1 ? 0 :
     const MmArgs ar = a;
     Q().submit([&](sycl::handler &h) {
         sycl::local_accessor<int8_t, 1> wsb(static_cast<size_t>(WR) * WSW * 4, h);
-        sycl::local_accessor<float, 1> wsd(static_cast<size_t>(WR) * SCN, h);
+        constexpr int DS = SCN * (HASMIN<T> ? 2 : 1); // the scales, then (Q4_K, Q5_K) the minimum terms
+        sycl::local_accessor<float, 1> wsd(static_cast<size_t>(WR) * DS, h);
         sycl::local_accessor<int, 1> wsc(static_cast<size_t>(WR) * SCN * (Q80 ? 1 : NA), h);
         const sycl::nd_range<2> range({n_wgr * sets, static_cast<size_t>(n_tiles) * WR * 16}, {1, static_cast<size_t>(WR) * 16});
         auto kern = [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -780,7 +853,7 @@ template <uint32_t T, int NT, bool SINGLE_ONLY = false, int GRF = (NT == 1 ? 0 :
 
             auto wsp = wsb.template get_multi_ptr<sycl::access::decorated::no>();
             uint32_t *W32 = reinterpret_cast<uint32_t *>(wsp.get()) + static_cast<size_t>(sgi) * WSW;
-            float *D = wsd.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * SCN;
+            float *D = wsd.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * DS;
             int *C = wsc.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * SCN * (Q80 ? 1 : NA);
 
             jm_cf acc[NT][TN];
@@ -796,9 +869,10 @@ template <uint32_t T, int NT, bool SINGLE_ONLY = false, int GRF = (NT == 1 ? 0 :
                     } else {
                         for (int k = 0; k < 8; k++) d.w[k] = 0;
                         d.lo = d.hi = 0;
-                        d.d = 0.0f;
+                        d.d = d.dm = 0.0f;
                     }
                     D[u] = d.d;
+                    if constexpr (HASMIN<T>) D[SCN + u] = d.dm;
                     if constexpr (Q6) {
                         uint32_t *lo = W32 + static_cast<size_t>(s * RR + r) * 8, *hi = lo + static_cast<size_t>(SCN) * 8;
                         for (int k = 0; k < 4; k++) { lo[k] = d.w[k]; lo[4 + k] = 0; hi[k] = 0; hi[4 + k] = d.w[4 + k]; }
@@ -835,11 +909,13 @@ template <uint32_t T, int NT, bool SINGLE_ONLY = false, int GRF = (NT == 1 ? 0 :
                         const uint32_t nl = sycl::min(static_cast<uint32_t>(TN), (td[u].count + 15) / 16);
                         jm_b bj[TN];
                         float dxj[TN];
+                    int xsj[TN];
                         for (int j = 0; j < TN; j++) {
                             if (static_cast<uint32_t>(j) >= nl) continue;
                             const size_t blk = static_cast<size_t>(g + u) * 4 + j;
                             mxe::joint_matrix_load(sg, bj[j], sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(reinterpret_cast<const int8_t *>(ar.bp) + (blk * subs + sb) * 512), 64);
                             dxj[j] = ar.dp[(blk * subs + sb) * 16 + lane];
+                            if constexpr (HASMIN<T>) xsj[j] = ar.xs[(blk * subs + sb) * 16 + lane];
                         }
                         for (int j = 0; j < TN; j++) {
                             if (static_cast<uint32_t>(j) >= nl) continue;
@@ -866,7 +942,8 @@ template <uint32_t T, int NT, bool SINGLE_ONLY = false, int GRF = (NT == 1 ? 0 :
                                 for (int e = 0; e < 8; e++) {
                                     int v = static_cast<int>(wm[e]);
                                     if constexpr (!Q80) v *= Cs[e];
-                                    wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
+                                    if constexpr (HASMIN<T>) wa[e] = static_cast<float>(wa[e]) + kterm(Ds[e], Ds[SCN + e], dx, v, xsj[j]);
+                                    else wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
                                 }
                             }
                         }
@@ -1182,7 +1259,7 @@ template <uint32_t T, int WR> void mm_expert_down_hybrid(const MmArgs &a, uint32
 
 // F32 weights on float input: a classic register-tiled product, 64 rows by 64 members a work-group of 256 threads (a 4 x 4
 // block each), the k loop in fma order per output, K stepping 16 through local memory.
-void mm_f32(const MmArgs &a, uint32_t n_tiles) {
+template <bool BF> void mm_f32(const MmArgs &a, uint32_t n_tiles) {
     constexpr int BM = 64, BN = 64, KT = 16;
     const uint32_t n_rg = (a.n_rows + BM - 1) / BM;
     const MmArgs ar = a;
@@ -1199,14 +1276,16 @@ void mm_f32(const MmArgs &a, uint32_t n_tiles) {
             const uint32_t lr = t >> 2, kq = t & 3u;
             const bool arow = row0 + lr < n_rows, bcol = lr < td.count;
             const uint32_t m = td.m0 + lr, xrow = ar.in_idx ? ar.in_idx[bcol ? m : 0] : m;
-            const sycl::float4 *wp = reinterpret_cast<const sycl::float4 *>(wbase + static_cast<size_t>(sycl::min(row0 + lr, n_rows - 1)) * ar.row_bytes) + kq;
+            const uint8_t *wp = wbase + static_cast<size_t>(sycl::min(row0 + lr, n_rows - 1)) * ar.row_bytes;
             const sycl::float4 *xp = reinterpret_cast<const sycl::float4 *>(ar.x + static_cast<size_t>(xrow) * n_in) + kq;
             float acc[4][4];
             for (int i = 0; i < 4; i++)
                 for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
             for (uint32_t k0 = 0; k0 < n_in; k0 += KT) {
                 sycl::group_barrier(it.get_group());
-                const sycl::float4 av = arow ? wp[k0 / 4] : sycl::float4(0.0f), bv = bcol ? xp[k0 / 4] : sycl::float4(0.0f);
+                const sycl::float4 av = arow ? wload<BF>(wp, k0 / 4 + kq) : sycl::float4(0.0f);
+                sycl::float4 bv = bcol ? xp[k0 / 4] : sycl::float4(0.0f);
+                if constexpr (BF) bv = bf_round4(bv);
                 for (int k = 0; k < 4; k++) {
                     as[(kq * 4 + k) * BM + lr] = av[k];
                     bs[(kq * 4 + k) * BN + lr] = bv[k];
@@ -1254,12 +1333,13 @@ template <uint32_t T> void decode_weights(const MmArgs &a) {
         } else {
             for (int k = 0; k < 8; k++) d.w[k] = 0;
             d.lo = d.hi = 0;
-            d.d = 0.0f;
+            d.d = d.dm = 0.0f;
         }
         uint32_t *o = reinterpret_cast<uint32_t *>(ar.apre + (static_cast<size_t>(grp) * rows_pad + row) * ar.n_in + static_cast<size_t>(sb) * 32);
         for (int k = 0; k < 8; k++) o[k] = d.w[k];
         const size_t si = ((static_cast<size_t>(grp) * (rows_pad / 8) + row / 8) * subs + sb) * 8 + row % 8;
         ar.wdpre[si] = d.d;
+        if constexpr (HASMIN<T>) ar.wmpre[si] = d.dm;
         if constexpr (T != T_Q8_0) ar.lopre[si] = d.lo;
         if constexpr (T == T_Q6_K) ar.hipre[si] = d.hi;
     });
@@ -1273,6 +1353,8 @@ struct PreCtx {
     const uint8_t *bp;
     const float *dp, *wdpre;
     const int *lopre, *hipre;
+    const float *wmpre;
+    const int *xs;
     size_t sbase;           // first scale record row of the group
     uint32_t row0, n_in, subs, g, cb0, nlive, lane;
 };
@@ -1312,6 +1394,11 @@ __attribute__((always_inline)) inline void pre_step(sycl::sub_group sg, jm_cf (&
                     const int v = static_cast<int>(wm[e]) * Lo[e] + static_cast<int>(wh[e]) * Hi[e];
                     wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dx) * static_cast<float>(v);
                 }
+            } else if constexpr (HASMIN<T>) {
+                const int *Lo = c.lopre + si;
+                const float *Ms = c.wmpre + si;
+                const int xs = c.xs[(blk * c.subs + sb) * 16 + c.lane];
+                for (int e = 0; e < 8; e++) wa[e] = static_cast<float>(wa[e]) + kterm(Ds[e], Ms[e], dx, static_cast<int>(wm[e]) * Lo[e], xs);
             } else {
                 const int *Lo = c.lopre + si;
                 for (int e = 0; e < 8; e++) {
@@ -1351,6 +1438,7 @@ template <uint32_t T, int TM, int TN, int WR, int WC, int UN = 1> void mm_pre(co
             c.Ag = ar.apre + static_cast<size_t>(t.group) * rows_pad * c.n_in;
             c.sbase = static_cast<size_t>(t.group) * (rows_pad / 8);
             c.bp = ar.bp; c.dp = ar.dp; c.wdpre = ar.wdpre; c.lopre = ar.lopre; c.hipre = ar.hipre;
+            c.wmpre = ar.wmpre; c.xs = ar.xs;
             c.g = g; c.cb0 = cb0; c.lane = lane;
 
             jm_cf acc[TM][TN];
@@ -1542,6 +1630,7 @@ template <uint32_t T, int NI, int R> void mv_experts(const MmArgs &a, uint32_t n
                 const bool live = sb < subs;
                 uint32_t xw[NI][8];
                 float dx[NI];
+                int xs[NI];
                 for (int k = 0; k < NI; k++) {
                     if (live && static_cast<uint32_t>(k) < t.count) {
                         const uint32_t *X = reinterpret_cast<const uint32_t *>(xq[k] + static_cast<size_t>(sb) * 32);
@@ -1551,6 +1640,7 @@ template <uint32_t T, int NI, int R> void mv_experts(const MmArgs &a, uint32_t n
                         for (int j = 0; j < 8; j++) xw[k][j] = 0;
                         dx[k] = 0.0f;
                     }
+                    if constexpr (HASMIN<T>) xs[k] = sum32(xw[k]);
                 }
                 for (int r = 0; r < R; r++) {
                     float pr[NI];
@@ -1561,8 +1651,13 @@ template <uint32_t T, int NI, int R> void mv_experts(const MmArgs &a, uint32_t n
                             int lo = 0, hi = 0;
                             for (int j = 0; j < 4; j++) lo += dot4(s.w[j], xw[k][j]);
                             for (int j = 4; j < 8; j++) hi += dot4(s.w[j], xw[k][j]);
-                            pr[k] = s.d * dx[k];
-                            iv[k] = lo * s.lo + hi * s.hi;
+                            if constexpr (HASMIN<T>) { // the whole term: the sum below adds it as it is
+                                pr[k] = kterm(s.d, s.dm, dx[k], lo * s.lo + hi * s.hi, xs[k]);
+                                iv[k] = 1;
+                            } else {
+                                pr[k] = s.d * dx[k];
+                                iv[k] = lo * s.lo + hi * s.hi;
+                            }
                         }
                     } else {
                         for (int k = 0; k < NI; k++) { pr[k] = 0.0f; iv[k] = 0; }
@@ -1585,7 +1680,10 @@ template <uint32_t T, int NI, int R> void mv_experts(const MmArgs &a, uint32_t n
                             const sycl::int4 vv = v4[j4];
                             _Pragma("unroll")
                             for (uint32_t e = 0; e < 4; e++)
-                                if (j4 * 4 + e < nlive) c = c + pp[e] * static_cast<float>(vv[e]);
+                                if (j4 * 4 + e < nlive) {
+                                    if constexpr (HASMIN<T>) c = c + pp[e];
+                                    else c = c + pp[e] * static_cast<float>(vv[e]);
+                                }
                         }
                         acc[k] = c;
                     }
@@ -1620,6 +1718,8 @@ ExpFn mv_experts_pick(uint32_t type, const MmArgs &a, uint32_t n_tiles) {
         case T_IQ3_S: return most == 1 ? mv_experts<T_IQ3_S, 1, MVX_ROWS> : mv_experts<T_IQ3_S, SK_EXP_MV_MEMBERS, MVX_ROWS>;
         case T_IQ4_XS: return most == 1 ? mv_experts<T_IQ4_XS, 1, MVX_ROWS> : mv_experts<T_IQ4_XS, SK_EXP_MV_MEMBERS, MVX_ROWS>;
         case T_Q6_K: return most == 1 ? mv_experts<T_Q6_K, 1, MVX_ROWS> : mv_experts<T_Q6_K, SK_EXP_MV_MEMBERS, MVX_ROWS>;
+        case T_Q4_K: return most == 1 ? mv_experts<T_Q4_K, 1, MVX_ROWS> : mv_experts<T_Q4_K, SK_EXP_MV_MEMBERS, MVX_ROWS>;
+        case T_Q5_K: return most == 1 ? mv_experts<T_Q5_K, 1, MVX_ROWS> : mv_experts<T_Q5_K, SK_EXP_MV_MEMBERS, MVX_ROWS>;
     }
     return nullptr;
 }
@@ -1652,7 +1752,14 @@ const MmVariant mv_iq3_s[] = {MM_QUANT_VARIANTS(T_IQ3_S)};
 const MmVariant mv_iq3_s_p[] = {MM_QUANT_VARIANTS_P(T_IQ3_S_P)};
 const MmVariant mv_iq4_xs[] = {MM_QUANT_VARIANTS(T_IQ4_XS)};
 const MmVariant mv_q6_k[] = {MM_QUANT_VARIANTS(T_Q6_K)};
-const MmVariant mv_f32b[] = {{"64x64 k16 4x4", mm_f32, false, 0}, {"thin 8 rows a sub-group", mm_f32_thin, false, 0}};
+const MmVariant mv_f32b[] = {{"64x64 k16 4x4", mm_f32<false>, false, 0}, {"thin 8 rows a sub-group", mm_f32_thin, false, 0}};
+const MmVariant mv_bf16b[] = {{"64x64 k16 4x4", mm_f32<true>, false, 0}};
+// Q4_K, Q5_K: the configurations up to "expert 1x4 x1" (same indices as the other types; the defaults are among them)
+#define MM_QUANT_VARIANTS_K(T) MMR(T, 1, 4, 8, 1), MMR(T, 2, 2, 4, 2), MMU(T, 2, 2, 4, 2, 4), MMR(T, 2, 4, 4, 1), MMR(T, 4, 2, 4, 1), \
+    MMF(T, 1, 4, 4, 2), MMF(T, 1, 4, 16, 1), MMFP(T, 1, 4, 4, 16, 1), MMFP(T, 1, 4, 2, 16, 1), MMFK(T, 1, 4, 4, 16, 1), MMF(T, 2, 2, 4, 2), MMF(T, 2, 4, 4, 1), \
+    MMFK(T, 1, 4, 4, 8, 1), MMFK(T, 1, 4, 4, 4, 1), MMFK(T, 1, 4, 2, 16, 1), MMFR(T, 1, 4, 4, 16, 1), MMN(T, 1)
+const MmVariant mv_q4_k[] = {MM_QUANT_VARIANTS_K(T_Q4_K)};
+const MmVariant mv_q5_k[] = {MM_QUANT_VARIANTS_K(T_Q5_K)};
 // Defaults (index into the tables above): the "pre" kernel for large batches, the "fused" one for small ones. The table's first
 // five entries are "pre", the last three "fused" for every quantized type.
 constexpr int MM_PRE_DEF = 1, MM_FUSED_DEF = 5, MM_FUSED_EXPERT_DEF = 16, MM_DEF_F32 = 0;
@@ -1665,6 +1772,9 @@ const MmVariant *mm_table(uint32_t type, int *n, int *def) {
         case T_IQ3_S: *n = sizeof mv_iq3_s / sizeof *mv_iq3_s; *def = MM_PRE_DEF; return mv_iq3_s;
         case T_IQ4_XS: *n = sizeof mv_iq4_xs / sizeof *mv_iq4_xs; *def = MM_PRE_DEF; return mv_iq4_xs;
         case T_Q6_K: *n = sizeof mv_q6_k / sizeof *mv_q6_k; *def = MM_PRE_DEF; return mv_q6_k;
+        case T_Q4_K: *n = sizeof mv_q4_k / sizeof *mv_q4_k; *def = MM_PRE_DEF; return mv_q4_k;
+        case T_Q5_K: *n = sizeof mv_q5_k / sizeof *mv_q5_k; *def = MM_PRE_DEF; return mv_q5_k;
+        case T_BF16: *n = 1; *def = 0; return mv_bf16b;
     }
     die("sycl kernels: no batch kernel for weight type %u", type);
 }
@@ -1679,6 +1789,7 @@ const MmVariant *mm_table(uint32_t type, int *n, int *def) {
 constexpr uint32_t SK_PRE_MEMBERS_EXPERTS = 256;
 int mm_pick(uint32_t type, uint32_t members_per_matrix, size_t matrix_bytes, uint32_t n_rows, bool experts) {
     if (type == T_F32) return n_rows <= 8 ? 1 : MM_DEF_F32;
+    if (type == T_BF16) return 0;
     if (experts) return members_per_matrix >= SK_PRE_MEMBERS_EXPERTS ? MM_PRE_DEF : MM_FUSED_EXPERT_DEF;
     uint32_t min_n = 64;
     if (type == T_Q8_0) min_n = matrix_bytes > (4u << 20) ? 384 : 128;
@@ -1697,7 +1808,7 @@ void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
     if (v < 0 || v >= n) die("sycl kernels: batch kernel %d of %d", v, n);
     if (a.n_in % 64 != 0) die("sycl kernels: n_in %u is not a multiple of 64", a.n_in);
     if (n_tiles == 0) return;
-    if (type == T_F32) {
+    if (type == T_F32 || type == T_BF16) {
         if (reinterpret_cast<uintptr_t>(a.x) % 16 != 0 || a.row_bytes % 16 != 0) die("sycl kernels: f32 batch weights or inputs are not 16-byte aligned");
     } else {
         if (a.row_bytes % 4 != 0) die("sycl kernels: rows are not word aligned");
@@ -1707,6 +1818,8 @@ void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
         a.bp = static_cast<const uint8_t *>(scratch(g_bp, static_cast<size_t>(n_tiles) * 4 * subs * 512 * nb));
         a.dp = static_cast<const float *>(scratch(g_dp, static_cast<size_t>(n_tiles) * 4 * subs * 16 * 4));
         a.grid = type == T_IQ3_S ? grid_dev() : nullptr;
+        const bool has_min = type == T_Q4_K || type == T_Q5_K;
+        a.xs = has_min ? static_cast<int *>(scratch(g_xs, static_cast<size_t>(n_tiles) * 4 * subs * 16 * 4)) : nullptr;
         static const bool nopack = getenv("SK_MM_NOPACK") != nullptr; // timing diagnostic: reuse the packed inputs of the last call
         if (!nopack) pack_inputs(type, a, n_tiles, nb);
         if (pre) {
@@ -1722,10 +1835,13 @@ void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
             a.wdpre = static_cast<float *>(scratch(g_wd, ns * 4));
             a.lopre = type == T_Q8_0 ? nullptr : static_cast<int *>(scratch(g_lo, ns * 4));
             a.hipre = type == T_Q6_K ? static_cast<int *>(scratch(g_hi, ns * 4)) : nullptr;
+            a.wmpre = has_min ? static_cast<float *>(scratch(g_wm, ns * 4)) : nullptr;
             switch (type) {
                 case T_Q8_0: decode_weights<T_Q8_0>(a); break;
                 case T_IQ3_S: if (planar) decode_weights<T_IQ3_S_P>(a); else decode_weights<T_IQ3_S>(a); break;
                 case T_IQ4_XS: decode_weights<T_IQ4_XS>(a); break;
+                case T_Q4_K: decode_weights<T_Q4_K>(a); break;
+                case T_Q5_K: decode_weights<T_Q5_K>(a); break;
                 default: decode_weights<T_Q6_K>(a); break;
             }
         }
@@ -1768,7 +1884,7 @@ void sk_experts_allow_mv(int on) { g_experts_mv = on != 0; }
 
 void sk_mm_reset_scratch(void) {
     Q().wait();
-    for (Scratch *sc : {&g_bp, &g_dp, &g_ap, &g_wd, &g_lo, &g_hi}) {
+    for (Scratch *sc : {&g_bp, &g_dp, &g_ap, &g_wd, &g_lo, &g_hi, &g_xs, &g_wm}) {
         if (sc->p) sycl::free(sc->p, Q());
         *sc = Scratch();
     }
@@ -1867,7 +1983,7 @@ void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tile
     for (int i = 0; i < n_tiles; i++) used[tiles[4 * i]] = 1;
     const bool compact = static_cast<uint32_t>(std::count(used.begin(), used.end(), 1)) == groups;
     int v = mm_pick(type, members / groups, row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), true);
-    if (!compact && type != T_F32 && v == MM_PRE_DEF) v = MM_FUSED_EXPERT_DEF;
+    if (!compact && type != T_F32 && type != T_BF16 && v == MM_PRE_DEF) v = MM_FUSED_EXPERT_DEF;
     sk_mm_experts_variant(type_full, v, table, tiles, n_tiles, in_idx, out_idx, row_bytes, x, q, d, y, n_in, n_rows, y_stride);
 }
 
@@ -1937,7 +2053,7 @@ void sk_mv_variant(uint32_t type, int v, const void *w, size_t row_bytes, const 
     const uint8_t *wp = static_cast<const uint8_t *>(w);
     if (n_in % 64 != 0) die("sycl kernels: n_in %d is not a multiple of 64", n_in);
     if (reinterpret_cast<uintptr_t>(wp) % 4 != 0 || row_bytes % 2 != 0) die("sycl kernels: weights are not word aligned");
-    if (type == T_F32 && (reinterpret_cast<uintptr_t>(wp) % 16 != 0 || row_bytes % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0))
+    if ((type == T_F32 || type == T_BF16) && (reinterpret_cast<uintptr_t>(wp) % 16 != 0 || row_bytes % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0))
         die("sycl kernels: f32 weights or input are not 16-byte aligned");
     MvArgs a = {wp, row_bytes, x, q, d, y, n_in, n_rows, type == T_IQ3_S ? grid_dev() : nullptr};
     t[v].fn(a);
@@ -1962,7 +2078,7 @@ static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const fl
     const uint8_t *wp = static_cast<const uint8_t *>(w);
     if (n_in % 64 != 0) die("sycl kernels: n_in %d is not a multiple of 64", n_in);
     if (reinterpret_cast<uintptr_t>(wp) % 4 != 0 || row_bytes % 2 != 0) die("sycl kernels: weights are not word aligned");
-    if (type == T_F32 && (reinterpret_cast<uintptr_t>(wp) % 16 != 0 || row_bytes % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0))
+    if ((type == T_F32 || type == T_BF16) && (reinterpret_cast<uintptr_t>(wp) % 16 != 0 || row_bytes % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0))
         die("sycl kernels: f32 weights or input are not 16-byte aligned");
     MvnArgs a = {wp, row_bytes, x, q, d, y, n_in, n_rows, n, 0, nullptr};
     // The lane mapping of the defaults of table() (Q8_0 and IQ3_S sg32, IQ4_XS and Q6_K sg16, F32 "A" sg16) fixes each row's summation order; the rows a
@@ -1976,6 +2092,9 @@ static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const fl
         case T_IQ4_XS: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_IQ4_XS, 4, 16, 4, 4>(a); break;
         case T_Q6_K: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_Q6_K, MVN_ROWS, 16, 4, 4>(a); break;
         case T_F32: a.slice = mvn_slice(n, (n_rows + 4 * MVN_F32_R - 1) / (4 * MVN_F32_R), MVN_F32_N); mvn_f32_a<MVN_F32_R, 16, 4, MVN_F32_N>(a); break;
+        case T_BF16: a.slice = mvn_slice(n, (n_rows + 4 * MVN_F32_R - 1) / (4 * MVN_F32_R), MVN_F32_N); mvn_f32_a<MVN_F32_R, 16, 4, MVN_F32_N, true>(a); break;
+        case T_Q4_K: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_Q4_K, 4, 16, 4, 4>(a); break;
+        case T_Q5_K: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_Q5_K, 4, 16, 4, 4>(a); break;
         default: die("sycl kernels: no matrix kernel for weight type %u", type);
     }
 }

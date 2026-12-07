@@ -484,3 +484,6 @@ include(cmake/q4_7b.cmake)
 
 # Q4.7c: the GSQ file against its reference oracle (cmake/q4_7c.cmake).
 include(cmake/q4_7c.cmake)
+
+# Q4.8: the GPU matrix kernels of the Qwen4 types (cmake/q4_8.cmake).
+include(cmake/q4_8.cmake)
