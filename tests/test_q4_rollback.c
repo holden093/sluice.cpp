@@ -5,6 +5,9 @@
 //   2. the same batch decoded again gives the same logits, bit for bit;
 //   3. a batch that differs from the first one from its second token on (what a rejected draft is replaced with), decoded after the rollback, gives the logits that the same batch
 //      gives from a state loaded from the checkpoint taken before: no trace of the rejected tokens is left in any state.
+// What this test cannot see: a pooled key of the indexer left stale by a rollback. Pooled keys only rank the blocks the attention reads, and a stale block of 4 cells rarely
+// changes which blocks make the cut, so check 3 passes with such a fault (shown by the Q4.7 mutant). q4_idx guards it: it compares the pooled keys themselves after a rollback
+// with those of a fresh run.
 // usage: test_q4_rollback MODEL_PART1 ORACLE_DIR
 #define _GNU_SOURCE
 #include "../src/model.h"
@@ -95,7 +98,7 @@ int main(int argc, char **argv) {
     decode_logits(m, b, NB, 0, lb2);
     decode_logits(m, c, 8, 0, lc2);
     CHECK(!memcmp(lb, lb2, (size_t)NB * V * 4), "after a rollback the batch of other tokens gives what it gives from the loaded checkpoint, bit for bit");
-    CHECK(!memcmp(lc, lc2, 8 * V * 4), "and the tokens after it too: no stale pooled key, conv history or cell of the rejected tokens is left");
+    CHECK(!memcmp(lc, lc2, 8 * V * 4), "and the tokens after it too: no conv history or cell of the rejected tokens is left");
 
     model_state_free(s0);
     printf(failures ? "q4_rollback: %d of %d checks FAILED\n" : "q4_rollback: %d checks, PASS\n", failures ? failures : checks, checks);

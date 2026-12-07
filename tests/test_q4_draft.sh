@@ -16,9 +16,12 @@ fi
 work=$build/q4_draft_work
 rm -rf "$work"
 mkdir -p "$work"
-head -2300 "$oracle/p8k.ids" > "$work/p2300.ids"
+head -2300 "$oracle/p8k.ids" > "$work/p2300.ids" || { echo "q4_draft: cannot write the 2,300-token prompt to $work"; exit 1; }
 run() { # name ids n draft
-    "$build/sluice" -m "$model" --cpu --tokens "$2" -n "$3" --temp 0 --ignore-eos --draft-max "$4" -b 512 -c 4096 --cache-mib 12288 --stats > "$work/$1.out" 2> "$work/$1.err"
+    "$build/sluice" -m "$model" --cpu --tokens "$2" -n "$3" --temp 0 --ignore-eos --draft-max "$4" -b 512 -c 4096 --cache-mib 12288 --stats > "$work/$1.out" 2> "$work/$1.err" || {
+        echo "q4_draft: sluice failed with status $? (run $1, --draft-max $4): $(tail -n 3 "$work/$1.err")"
+        exit 1
+    }
 }
 for d in 0 1 2 4; do
     run "s$d" "$oracle/p37.ids" 64 $d

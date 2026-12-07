@@ -1,8 +1,15 @@
 # Qwen4-35B-A3B
 
-Status: in progress. The model runs on the CPU (`--cpu`), with the sparse-attention indexer, and matches the llama.cpp reference on prompts of 37, 1,314, 8,192 and 20,000 tokens (Q4.6). It does not run on the GPU yet and the MTP head is not built.
+Status: in progress. The model runs on the CPU (`--cpu`), with the sparse-attention indexer and the MTP head. The Unsloth file matches the llama.cpp reference on prompts of 37, 1,314, 8,192 and 20,000 tokens (Q4.6). It does not run on the GPU yet.
 
-Architecture name in the GGUF file: `qwen4exp`. The files are `models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (the model and the tokenizer) and `-00002-of-00002.gguf` (the n-gram table).
+Architecture name in the GGUF file: `qwen4exp`. Each model is two files: part 1 holds the model and the tokenizer, part 2 the n-gram table. The checksums are in [supported files](supported-files.md).
+
+## The two files
+
+- **Unsloth UD-IQ4_XS** (`Qwen4-35B-A3B-UD-IQ4_XS-0000{1,2}-of-00002.gguf`): the file that the reference tests use. CPU only.
+- **GSQ-RCO IQ3_S** (`Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf` from `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`, with the BF16 n-gram table): the file that the GPU is to run from Q4.8 on. Its routed experts are IQ3_S and five smaller types, 12.64 GiB in all (the Unsloth file has 16.77 GiB). It runs on the CPU now. It is not yet compared with the llama.cpp reference. The n-gram table is a separate download of 38 GiB; give it the second-part name with a link: `ln -s Qwen4-35B-A3B-ngram-BF16.gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf`.
+
+A first run of the GSQ file on the CPU (`--cache-mib 10240`, 64 tokens, one run each; not a speed claim): prefill 32 to 34 tok/s on 1,314 tokens, generation 8.1 to 8.5 tok/s after them.
 
 ## What works
 

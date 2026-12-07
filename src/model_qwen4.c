@@ -214,13 +214,13 @@ static void q4_ple(model *m, int il, float *res, int n, int pos0, int n_keep, q4
         ple_hash_rows(&m->ple, m->kv_tokens[pos0 + t], prev, rows + (size_t)t * (size_t)nh);
     }
     const int row_vals = m->ple_row;
-    const size_t rb = gguf_row_bytes(T_IQ4_NL, row_vals);
+    const size_t rb = gguf_row_bytes(m->ple_type, row_vals);
     uint8_t *raw = model_arena_alloc(m, (size_t)n * (size_t)nh * rb);
     char err[256];
     if (ple_reader_get(m->ple_rd, m->pool, rows, n * nh, raw, err, sizeof err) < 0) die("the n-gram table: %s", err);
     m->t.ple += now_sec() - t0;
     float *emb = model_arena_alloc(m, (size_t)n * (size_t)nh * (size_t)row_vals * 4);
-    for (int i = 0; i < n * nh; i++) quant_decode_row(T_IQ4_NL, raw + (size_t)i * rb, emb + (size_t)i * (size_t)row_vals, row_vals);
+    for (int i = 0; i < n * nh; i++) quant_decode_row(m->ple_type, raw + (size_t)i * rb, emb + (size_t)i * (size_t)row_vals, row_vals);
     if (tap) tap(tap_ctx, "ple_embd", -1, emb, n, nh * row_vals);
 
     float *key = model_arena_alloc(m, (size_t)n * (size_t)ch * 4), *value = model_arena_alloc(m, (size_t)n * (size_t)D * 4);

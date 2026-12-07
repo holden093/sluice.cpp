@@ -202,6 +202,7 @@ static model *make_model(const char *table_path, pool *pl) {
     m->ple_conv_kernel = 4;
     m->ple_hist_len = HLEN;
     m->ple_row = 128;
+    m->ple_type = T_IQ4_NL;
     m->ple = (ple_hash_params){.ngram = NGRAM, .heads = 8, .n_heads = 16, .eos = 7};
     m->ple.mult[0] = 23703573157769ull; m->ple.mult[1] = 20109073645365ull; m->ple.mult[2] = 8052911324071ull;
     for (int h = 0; h < 16; h++) { m->ple.vocab[h] = 49; m->ple.off[h] = (uint64_t)h * 50; } // rows h * 50 .. h * 50 + 48

@@ -3,6 +3,10 @@
 
 extern const uint32_t iq3s_grid[512];
 extern const int8_t kvalues_iq4nl[16];
+// The low-bit IQ types: grid entries are 8 (IQ2, IQ1) or 4 (IQ3_XXS) values as bytes; ksigns_iq2xs maps 7 stored sign bits to 8.
+extern const uint8_t ksigns_iq2xs[128];
+extern const uint64_t iq2xxs_grid[256], iq2xs_grid[512], iq2s_grid[1024], iq1s_grid[2048];
+extern const uint32_t iq3xxs_grid[256];
 
 struct unicode_range { uint32_t start; uint16_t flags; };
 struct unicode_pair { uint32_t from, to; };

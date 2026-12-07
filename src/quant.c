@@ -152,7 +152,7 @@ size_t quant_input_bytes(uint32_t weight_type, int n) {
         case T_F32: return (size_t)n * 4;
         case T_BF16: return (size_t)n * 2;
         case T_Q8_0: return (size_t)(n / 32) * sizeof(block_q8_0);
-        case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: return (size_t)(n / QK_K) * sizeof(block_q8_k);
+        case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: case T_IQ1_M: case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: return (size_t)(n / QK_K) * sizeof(block_q8_k);
     }
     die("no input quantization for weight type %u", weight_type);
 }
@@ -162,7 +162,7 @@ void quant_input(uint32_t weight_type, const float *x, void *out, int n) {
         case T_F32: memcpy(out, x, (size_t)n * 4); return;
         case T_BF16: f32_to_bf16(x, out, n); return;
         case T_Q8_0: quant_q8_0(x, out, n); return;
-        case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: quant_q8_k(x, out, n); return;
+        case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: case T_IQ1_M: case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: quant_q8_k(x, out, n); return;
     }
     die("no input quantization for weight type %u", weight_type);
 }
@@ -463,11 +463,155 @@ static void dot4_iq4_xs(int n, const void *row, const void *const *inputs, float
     for (int j = 0; j < 4; j++) out[j] = hsum8(accum[j]);
 }
 
+//
+// The low-bit IQ types (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS) share one kernel shape. Each 32 weights of a block decode to int8 values (low_values) and two integer
+// scales, one per 16; the dot is the int32 sum of scale * weight * input per block, times a float factor (low_factor), as in ggml's vec_dot kernels. The layouts
+// follow ggml-quants.c; IQ1_M's grid values are -1, 0 or 1 shifted by +-1/8, kept here as 8 g +- 1.
+//
+
+enum { LOW_BYTES_IQ1_M = 56, LOW_BYTES_IQ2_XXS = 66, LOW_BYTES_IQ2_XS = 74, LOW_BYTES_IQ2_S = 82, LOW_BYTES_IQ3_XXS = 98 };
+
+// The value of one unit of (scale * int8 weight) of a block.
+static inline __attribute__((always_inline)) float low_factor(uint32_t type, const uint8_t *blk) {
+    if (type == T_IQ1_M) { // the F16 block scale is spread over the top 4 bits of the first four 16-bit scale words
+        uint16_t sc[4];
+        memcpy(sc, blk + 48, 8);
+        return fp16_to_f32((uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000))) * 0.125f;
+    }
+    uint16_t d;
+    memcpy(&d, blk, 2);
+    return fp16_to_f32(d) * (type == T_IQ3_XXS ? 0.25f : 0.125f);
+}
+
+// 0xff where the bit of the 32 sign bits is set (value j of the 32 takes bit j).
+static inline __m256i low_sign_mask(uint32_t bits) {
+    const __m256i bytes = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bit = _mm256_set1_epi64x((long long)0x8040201008040201ull);
+    return _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int)bits), bytes), bit), bit);
+}
+
+static inline __m256i low_negate(__m256i v, __m256i mask) { return _mm256_sub_epi8(_mm256_xor_si256(v, mask), mask); }
+
+// The 32 weights of group g (0..7) of a block and the scales of its two halves.
+static inline __attribute__((always_inline)) __m256i low_values(uint32_t type, const uint8_t *blk, int g, int *s0, int *s1) {
+    if (type == T_IQ2_XXS) {
+        const uint8_t *p = blk + 2 + 8 * g;
+        uint32_t aux;
+        memcpy(&aux, p + 4, 4);
+        const __m256i v = _mm256_set_epi64x((long long)iq2xxs_grid[p[3]], (long long)iq2xxs_grid[p[2]], (long long)iq2xxs_grid[p[1]], (long long)iq2xxs_grid[p[0]]);
+        const uint32_t signs = (uint32_t)ksigns_iq2xs[aux & 127] | (uint32_t)ksigns_iq2xs[(aux >> 7) & 127] << 8 |
+                               (uint32_t)ksigns_iq2xs[(aux >> 14) & 127] << 16 | (uint32_t)ksigns_iq2xs[(aux >> 21) & 127] << 24;
+        *s0 = *s1 = 2 * (int)(aux >> 28) + 1;
+        return low_negate(v, low_sign_mask(signs));
+    }
+    if (type == T_IQ2_XS) {
+        uint16_t q[4];
+        memcpy(q, blk + 2 + 8 * g, 8);
+        const uint8_t sc = blk[66 + g];
+        const __m256i v = _mm256_set_epi64x((long long)iq2xs_grid[q[3] & 511], (long long)iq2xs_grid[q[2] & 511], (long long)iq2xs_grid[q[1] & 511],
+                                            (long long)iq2xs_grid[q[0] & 511]);
+        const uint32_t signs = (uint32_t)ksigns_iq2xs[q[0] >> 9] | (uint32_t)ksigns_iq2xs[q[1] >> 9] << 8 | (uint32_t)ksigns_iq2xs[q[2] >> 9] << 16 |
+                               (uint32_t)ksigns_iq2xs[q[3] >> 9] << 24;
+        *s0 = 2 * (sc & 0xf) + 1;
+        *s1 = 2 * (sc >> 4) + 1;
+        return low_negate(v, low_sign_mask(signs));
+    }
+    if (type == T_IQ2_S) { // qs[64]: 32 grid bytes, then 32 sign bytes; qh[8]; scales[8]
+        const uint8_t *q = blk + 2 + 4 * g;
+        const uint8_t qh = blk[66 + g], sc = blk[74 + g];
+        const __m256i v = _mm256_set_epi64x((long long)iq2s_grid[q[3] | (qh << 2 & 0x300)], (long long)iq2s_grid[q[2] | (qh << 4 & 0x300)],
+                                            (long long)iq2s_grid[q[1] | (qh << 6 & 0x300)], (long long)iq2s_grid[q[0] | (qh << 8 & 0x300)]);
+        uint32_t signs;
+        memcpy(&signs, q + 32, 4);
+        *s0 = 2 * (sc & 0xf) + 1;
+        *s1 = 2 * (sc >> 4) + 1;
+        return low_negate(v, low_sign_mask(signs));
+    }
+    if (type == T_IQ3_XXS) { // qs[96]: 64 grid bytes, then a 32-bit word of scale and signs per group
+        const uint8_t *q = blk + 2 + 8 * g;
+        uint32_t aux;
+        memcpy(&aux, blk + 66 + 4 * g, 4);
+        const __m256i v = _mm256_setr_epi32((int)iq3xxs_grid[q[0]], (int)iq3xxs_grid[q[1]], (int)iq3xxs_grid[q[2]], (int)iq3xxs_grid[q[3]],
+                                            (int)iq3xxs_grid[q[4]], (int)iq3xxs_grid[q[5]], (int)iq3xxs_grid[q[6]], (int)iq3xxs_grid[q[7]]);
+        const uint32_t signs = (uint32_t)ksigns_iq2xs[aux & 127] | (uint32_t)ksigns_iq2xs[(aux >> 7) & 127] << 8 |
+                               (uint32_t)ksigns_iq2xs[(aux >> 14) & 127] << 16 | (uint32_t)ksigns_iq2xs[(aux >> 21) & 127] << 24;
+        *s0 = *s1 = 2 * (int)(aux >> 28) + 1;
+        return low_negate(v, low_sign_mask(signs));
+    }
+    // IQ1_M: qs[32], qh[16] (the high 3 index bits and the sign of the 1/8 shift, a nibble per 8 values), scales[8]
+    const uint8_t *q = blk + 4 * g;
+    const uint8_t *h = blk + 32 + 2 * g;
+    uint16_t sc;
+    memcpy(&sc, blk + 48 + 2 * (g / 2), 2);
+    const __m256i grid = _mm256_set_epi64x((long long)iq1s_grid[q[3] | ((h[1] << 4) & 0x700)], (long long)iq1s_grid[q[2] | ((h[1] << 8) & 0x700)],
+                                           (long long)iq1s_grid[q[1] | ((h[0] << 4) & 0x700)], (long long)iq1s_grid[q[0] | ((h[0] << 8) & 0x700)]);
+    const __m256i delta = _mm256_set_epi64x(h[1] & 0x80 ? -1 : 0x0101010101010101ll, h[1] & 0x08 ? -1 : 0x0101010101010101ll,
+                                            h[0] & 0x80 ? -1 : 0x0101010101010101ll, h[0] & 0x08 ? -1 : 0x0101010101010101ll);
+    const __m256i g2 = _mm256_add_epi8(grid, grid), g4 = _mm256_add_epi8(g2, g2);
+    *s0 = 2 * ((sc >> (6 * (g % 2))) & 7) + 1;
+    *s1 = 2 * ((sc >> (6 * (g % 2) + 3)) & 7) + 1;
+    return _mm256_add_epi8(_mm256_add_epi8(g4, g4), delta);
+}
+
+static inline __attribute__((always_inline)) void low_dot(uint32_t type, size_t block_bytes, int n, const void *row, const void *const *inputs, int n_in, float *out) {
+    const uint8_t *x = row;
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int i = 0; i < n / QK_K; i++, x += block_bytes) {
+        __m256i sum[4] = {_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256()};
+        for (int g = 0; g < QK_K / 32; g++) {
+            int s0, s1;
+            const __m256i w = low_values(type, x, g, &s0, &s1);
+            const __m256i s = _mm256_setr_epi32(s0, s0, s0, s0, s1, s1, s1, s1);
+            for (int j = 0; j < n_in; j++) {
+                const int8_t *q8 = ((const block_q8_k *)inputs[j])[i].qs + 32 * g;
+                const __m256i p = _mm256_dpbssd_epi32(_mm256_setzero_si256(), w, _mm256_loadu_si256((const __m256i *)q8));
+                sum[j] = _mm256_add_epi32(sum[j], _mm256_mullo_epi32(p, s));
+            }
+        }
+        const float d = low_factor(type, x);
+        for (int j = 0; j < n_in; j++)
+            acc[j] = _mm256_fmadd_ps(_mm256_set1_ps(d * ((const block_q8_k *)inputs[j])[i].d), _mm256_cvtepi32_ps(sum[j]), acc[j]);
+    }
+    for (int j = 0; j < n_in; j++) out[j] = hsum8(acc[j]);
+}
+
+static void low_decode_row(uint32_t type, size_t block_bytes, const void *row, float *out, int n) {
+    const uint8_t *x = row;
+    for (int i = 0; i < n / QK_K; i++, x += block_bytes) {
+        const float d = low_factor(type, x);
+        for (int g = 0; g < QK_K / 32; g++) {
+            int s0, s1;
+            int8_t w[32];
+            _mm256_storeu_si256((__m256i *)w, low_values(type, x, g, &s0, &s1));
+            for (int j = 0; j < 32; j++) *out++ = d * (float)(j < 16 ? s0 : s1) * (float)w[j];
+        }
+    }
+}
+
+#define LOW_TYPE(name, TYPE, BYTES)                                                                                            \
+    static float dot_##name(int n, const void *row, const void *input) {                                                       \
+        float out;                                                                                                             \
+        low_dot(TYPE, BYTES, n, row, &input, 1, &out);                                                                         \
+        return out;                                                                                                            \
+    }                                                                                                                          \
+    static void dot4_##name(int n, const void *row, const void *const *inputs, float *out) { low_dot(TYPE, BYTES, n, row, inputs, 4, out); }
+LOW_TYPE(iq1_m, T_IQ1_M, LOW_BYTES_IQ1_M)
+LOW_TYPE(iq2_xxs, T_IQ2_XXS, LOW_BYTES_IQ2_XXS)
+LOW_TYPE(iq2_xs, T_IQ2_XS, LOW_BYTES_IQ2_XS)
+LOW_TYPE(iq2_s, T_IQ2_S, LOW_BYTES_IQ2_S)
+LOW_TYPE(iq3_xxs, T_IQ3_XXS, LOW_BYTES_IQ3_XXS)
+#undef LOW_TYPE
+
 quant_dot4_fn quant_dot4_for(uint32_t weight_type) {
     switch (weight_type) {
         case T_Q8_0: return dot4_q8_0;
         case T_IQ3_S: return dot4_iq3_s;
         case T_IQ4_XS: return dot4_iq4_xs;
+        case T_IQ1_M: return dot4_iq1_m;
+        case T_IQ2_XXS: return dot4_iq2_xxs;
+        case T_IQ2_XS: return dot4_iq2_xs;
+        case T_IQ2_S: return dot4_iq2_s;
+        case T_IQ3_XXS: return dot4_iq3_xxs;
     }
     return NULL;
 }
@@ -688,6 +832,11 @@ quant_dot_fn quant_dot_for(uint32_t weight_type) {
         case T_Q8_0: return dot_q8_0;
         case T_IQ3_S: return dot_iq3_s;
         case T_IQ4_XS: return dot_iq4_xs;
+        case T_IQ1_M: return dot_iq1_m;
+        case T_IQ2_XXS: return dot_iq2_xxs;
+        case T_IQ2_XS: return dot_iq2_xs;
+        case T_IQ2_S: return dot_iq2_s;
+        case T_IQ3_XXS: return dot_iq3_xxs;
         case T_Q6_K: return dot_q6_k;
     }
     die("no dot product for weight type %u", weight_type);
@@ -745,6 +894,11 @@ void quant_decode_row(uint32_t type, const void *row, float *out, int n) {
             return;
         }
         case T_Q8_0: q8_0_decode_row(row, out, n); return;
+        case T_IQ1_M: low_decode_row(T_IQ1_M, LOW_BYTES_IQ1_M, row, out, n); return;
+        case T_IQ2_XXS: low_decode_row(T_IQ2_XXS, LOW_BYTES_IQ2_XXS, row, out, n); return;
+        case T_IQ2_XS: low_decode_row(T_IQ2_XS, LOW_BYTES_IQ2_XS, row, out, n); return;
+        case T_IQ2_S: low_decode_row(T_IQ2_S, LOW_BYTES_IQ2_S, row, out, n); return;
+        case T_IQ3_XXS: low_decode_row(T_IQ3_XXS, LOW_BYTES_IQ3_XXS, row, out, n); return;
         case T_IQ4_NL: {
             const block_iq4_nl *x = row;
             for (int i = 0; i < n / 32; i++) {

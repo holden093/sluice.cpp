@@ -478,3 +478,6 @@ include(cmake/q4_6.cmake)
 
 # Q4.7: the qwen4exp MTP head (drafting) and its tests (cmake/q4_7.cmake).
 include(cmake/q4_7.cmake)
+
+# Q4.7b: the low-bit IQ types and the GSQ file (cmake/q4_7b.cmake).
+include(cmake/q4_7b.cmake)

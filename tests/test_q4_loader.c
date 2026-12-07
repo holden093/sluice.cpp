@@ -9,6 +9,7 @@
 #include "util.h"
 
 #include <fcntl.h>
+#include <math.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -22,7 +23,8 @@ static void open_only(const char *path);
 static void load_model(const char *path);
 static void load_model_mtp(const char *path);
 static void table_rows(const char *path);
-static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"table_rows", table_rows}};
+static void gsq_run(const char *path);
+static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"table_rows", table_rows}, {"gsq_run", gsq_run}};
 
 // Runs fn in a child; returns the exit status and the child's stderr (at most cap bytes) in out.
 static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t cap) {
@@ -81,6 +83,34 @@ static void load_model_mtp(const char *path) {
     gguf *g = gguf_open(path);
     model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 1, .mtp = 1, .draft_max = 2};
     model_load(path, g, &p);
+}
+
+// The GSQ-like file loads with its draft head, its layers' experts of different types make several cache pools, the BF16 tensors are read as BF16, and a decode gives the same
+// finite logits with a cache that holds everything and with the smallest one (experts evicted and read again from every pool).
+static void gsq_run(const char *path) {
+    gguf *g = gguf_open(path);
+    const int ids[8] = {5, 17, 3, 5, 29, 11, 2, 8};
+    float *keep = NULL;
+    for (int small = 0; small < 2; small++) {
+        model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 2, .mtp = 1, .draft_max = 2, .expert_cache_bytes = small ? 0 : (size_t)256 << 20};
+        model *m = model_load(path, g, &p);
+        if (model_n_pools(m) < 3) die("%d expert cache pools for layers of different expert types", model_n_pools(m));
+        const gguf_tensor *ct = gguf_find_tensor(g, "blk.1.ple_conv1d.weight");
+        for (int i = 0; i < 16; i++) { // 4 bytes a value in memory, 2 in the file
+            const uint32_t u = (uint32_t)(q4byte(ct->name, 2 * (size_t)i) | q4byte(ct->name, 2 * (size_t)i + 1) << 8) << 16;
+            if (memcmp(&m->layers[1].ple_conv[i], &u, 4)) die("ple_conv value %d is not the BF16 value of the file", i);
+        }
+        const int V = model_n_vocab(m);
+        float *l = xmalloc((size_t)V * 4);
+        for (int i = 0; i < 8; i++) model_decode(m, ids + i, 1, l);
+        for (int i = 0; i < V; i++)
+            if (!isfinite(l[i])) die("logit %d is not finite", i);
+        if (!keep) keep = l;
+        else if (memcmp(keep, l, (size_t)V * 4)) die("the logits depend on the size of the expert cache");
+        model_free(m);
+    }
+    fprintf(stderr, "gsq run ok\n");
+    _exit(0);
 }
 
 static char *path_of(const char *base, int n, int count) {
@@ -240,6 +270,16 @@ int main(int argc, char **argv) {
         q4write(work, "broken_load", &(q4opts){.wrong_shape = 1}, path, NULL);
         const int rc = in_child(load_model, path, out, sizeof out);
         CHECK(rc == 1 && strstr(out, "ssm_beta_alpha"), "model_load refuses a broken file: %d %s", rc, out);
+    }
+
+    // ---- the weight types of the GSQ-RCO IQ3_S file
+    broken("an expert type in a dense matrix", (q4opts){.low_dense = 1}, NULL, "ffn_gate_shexp.weight has weight type IQ2_S (22)");
+    {
+        q4write(work, "gsq", &(q4opts){.gsq = 1}, path, NULL);
+        const int ok = checked(path, err, sizeof err);
+        CHECK(ok, "the descriptor refuses the types of the GSQ file: %s", err);
+        const int rc = in_child(gsq_run, path, out, sizeof out);
+        CHECK(rc == 0 && strstr(out, "gsq run ok"), "the GSQ-like model: %d %s", rc, out);
     }
 
     if (argc == 3) { // the real model: opens both parts, the descriptor accepts every tensor, the load reports its memory

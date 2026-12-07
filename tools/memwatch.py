@@ -67,12 +67,13 @@ def main():
         if container:
             subprocess.run(["podman", "kill", container], capture_output=True)
 
+    # The handlers only append to a list: setting a threading.Event here deadlocks when the signal arrives while the main thread holds that event's lock.
+    done = []
+    signal.signal(signal.SIGTERM, lambda *_: done.append(1))
+    signal.signal(signal.SIGINT, lambda *_: done.append(1))
     w = Watch(kill, min_gib)
-    done = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: done.set())
-    signal.signal(signal.SIGINT, lambda *_: done.set())
-    while not done.is_set() and not w.fired:
-        done.wait(0.2)
+    while not done and not w.fired:
+        time.sleep(0.2)
     rec = w.stop()
     rec["unit"] = unit
     with open(log, "a") as f:

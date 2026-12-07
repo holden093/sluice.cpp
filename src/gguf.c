@@ -21,6 +21,11 @@ size_t gguf_row_bytes(uint32_t type, int64_t n) {
         case T_Q6_K:   return (size_t)(n / 256) * 210;
         case T_IQ3_S:  return (size_t)(n / 256) * 110;
         case T_IQ4_XS: return (size_t)(n / 256) * 136;
+        case T_IQ1_M:  return (size_t)(n / 256) * 56;
+        case T_IQ2_XXS: return (size_t)(n / 256) * 66;
+        case T_IQ2_XS: return (size_t)(n / 256) * 74;
+        case T_IQ2_S:  return (size_t)(n / 256) * 82;
+        case T_IQ3_XXS: return (size_t)(n / 256) * 98;
     }
     die("unsupported tensor type %u", type);
 }
@@ -128,7 +133,8 @@ static gguf *open_one(const char *path) {
         gguf_tensor *t = &g->tensors[i];
         if (t->type > 30) die("tensor %s: bad type", t->name);
         if (t->type == T_F32 || t->type == T_F16 || t->type == T_Q5_K || t->type == T_IQ4_NL || t->type == T_BF16 || t->type == T_Q8_0 || t->type == T_Q3_K ||
-            t->type == T_Q4_K || t->type == T_Q6_K || t->type == T_IQ3_S || t->type == T_IQ4_XS) {
+            t->type == T_Q4_K || t->type == T_Q6_K || t->type == T_IQ3_S || t->type == T_IQ4_XS || t->type == T_IQ1_M ||
+            t->type == T_IQ2_XXS || t->type == T_IQ2_XS || t->type == T_IQ2_S || t->type == T_IQ3_XXS) {
             uint64_t rows = (uint64_t)(t->ne[1] * t->ne[2] * t->ne[3]);
             t->size = rows * gguf_row_bytes(t->type, t->ne[0]);
             if (t->offset + t->size > g->file_size) die("tensor %s extends past end of file", t->name);

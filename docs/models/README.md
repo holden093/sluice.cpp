@@ -5,8 +5,10 @@ sluice runs one model family today. A new family needs an architecture descripto
 | Model | Architecture | GGUF file | RAM needed | Status | Page |
 |---|---|---|---|---|---|
 | Qwen3.6-35B-A3B | `qwen35moe` | `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (18.2 GB) | tested on 32 GiB (see the page) | supported | [Qwen3.6-35B-A3B](qwen3.6-35b-a3b.md) |
-| Qwen4-35B-A3B | `qwen4exp` | `Qwen4-35B-A3B-UD-IQ4_XS-0000{1,2}-of-00002.gguf` | not yet measured | in progress (tokenizer, profile and chat only) | [Qwen4-35B-A3B](qwen4.md) |
+| Qwen4-35B-A3B | `qwen4exp` | `Qwen4-35B-A3B-UD-IQ4_XS-0000{1,2}-of-00002.gguf` | not yet measured | in progress (CPU only) | [Qwen4-35B-A3B](qwen4.md) |
 | Qwen3.8 (larger files) | not yet tested | not yet chosen | more than 32 GiB for the files that are known | planned | none |
+
+The files that are tested, with their checksums: [supported files](supported-files.md).
 
 Status words:
 

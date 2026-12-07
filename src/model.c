@@ -376,7 +376,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 
     char buf[128];
     const gguf_tensor *embd = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_TOKEN_EMBD));
-    if (embd->type != T_Q8_0 && embd->type != T_Q5_K) die("%s: expected Q8_0 or Q5_K, found type %u", buf, embd->type);
+    if (embd->type != T_Q8_0 && embd->type != T_Q5_K && embd->type != T_BF16) die("%s: expected Q8_0, Q5_K or BF16, found type %u", buf, embd->type);
     m->embd_type = embd->type;
     m->n_vocab = (int)embd->ne[1];
     m->embd_fd = fd;
@@ -450,11 +450,11 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
                 arch_tensor_name(m->arch, buf, sizeof buf, il, ARCH_T_PLE_CONV1D);
                 const gguf_tensor *ct = need_tensor(g, buf);
                 const int ch = m->hc * m->n_embd;
-                if (ct->type != T_F16 || ct->ne[0] != m->ple_conv_kernel || ct->ne[1] != ch) die("%s: expected F16 [%d, %d]", buf, m->ple_conv_kernel, ch);
+                if ((ct->type != T_F16 && ct->type != T_BF16) || ct->ne[0] != m->ple_conv_kernel || ct->ne[1] != ch) die("%s: expected F16 or BF16 [%d, %d]", buf, m->ple_conv_kernel, ch);
                 uint16_t *half = xmalloc(ct->size);
                 read_full(fd, half, ct->size, ct->offset);
                 l->ple_conv = model_res_alloc(m, (size_t)ch * (size_t)m->ple_conv_kernel * 4);
-                f16_to_f32(ch * m->ple_conv_kernel, l->ple_conv, half);
+                quant_decode_row(ct->type, half, l->ple_conv, ch * m->ple_conv_kernel);
                 m->resident += (size_t)ch * (size_t)m->ple_conv_kernel * 4;
                 free(half);
                 if (l->ple_key.n_in != m->ple.n_heads * m->ple_row || l->ple_key.n_out != ch || l->ple_value.n_out != m->n_embd)
@@ -575,8 +575,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (m->hc && m->ple_layer >= 0) { // the n-gram table: its own descriptor on part 2, O_DIRECT reads (src/model_ple.c)
         const gguf_tensor *tab = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_PLE_TABLE));
         const size_t row = gguf_row_bytes(tab->type, tab->ne[0]);
-        if (tab->type != T_IQ4_NL || tab->ne[0] != m->ple_row || (uint64_t)tab->ne[1] < m->ple.vocab[m->ple.n_heads - 1] + m->ple.off[m->ple.n_heads - 1])
-            die("%s: the table is not rows of %d IQ4_NL values that cover the heads", buf, m->ple_row);
+        if ((tab->type != T_IQ4_NL && tab->type != T_BF16) || tab->ne[0] != m->ple_row || (uint64_t)tab->ne[1] < m->ple.vocab[m->ple.n_heads - 1] + m->ple.off[m->ple.n_heads - 1])
+            die("%s: the table is not rows of %d IQ4_NL or BF16 values that cover the heads", buf, m->ple_row);
+        m->ple_type = tab->type;
         m->ple_rd = ple_reader_open(gguf_part_path(g, tab->part), tab->offset, row, (uint64_t)tab->ne[1], p->n_threads, 16384, 1);
     }
 

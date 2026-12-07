@@ -80,7 +80,7 @@ static void read_params(const arch_desc *d, const gguf *g, arch_params *o) {
     o->q4.ple_eos = (int)U32("ple.eos_token_id");
     o->q4.ple_image = gguf_find_kv(g, arch_key(d, k, sizeof k, "ple.image_token_id")) ? (int)U32("ple.image_token_id") : o->q4.ple_eos;
     o->q4.ple_row = (int)U32("embedding_length_per_layer_input");
-    // A table row is whole IQ4_NL blocks of 32 values (18 bytes each; the table's type is checked at load): at most 4,096 values = 2,304 bytes. The reader itself (model_ple.c) takes rows up to 1 MiB of any type.
+    // A table row is whole blocks of 32 values (IQ4_NL, 18 bytes each, or BF16; the type is checked at load): at most 4,096 values = 8,192 bytes. The reader itself (model_ple.c) takes rows up to 1 MiB of any type.
     if (o->q4.ple_row < 32 || o->q4.ple_row % 32 || o->q4.ple_row > 4096) die("qwen4exp: embedding_length_per_layer_input is %d, it must be a multiple of 32 between 32 and 4096", o->q4.ple_row);
     o->q4.ple_n_heads = (o->q4.ple_ngram - 1) * o->q4.ple_heads;
     if (o->q4.ple_ngram < 2 || o->q4.ple_ngram > 8 || o->q4.ple_n_heads < 1 || o->q4.ple_n_heads > 16) die("qwen4exp: n-gram size %d with %d heads is not supported", o->q4.ple_ngram, o->q4.ple_heads);
@@ -165,6 +165,11 @@ static const char *type_name(uint32_t t) {
         case T_IQ3_S: return "IQ3_S";
         case T_IQ4_XS: return "IQ4_XS";
         case T_IQ4_NL: return "IQ4_NL";
+        case T_IQ1_M: return "IQ1_M";
+        case T_IQ2_XXS: return "IQ2_XXS";
+        case T_IQ2_XS: return "IQ2_XS";
+        case T_IQ2_S: return "IQ2_S";
+        case T_IQ3_XXS: return "IQ3_XXS";
         default: return "an unknown type";
     }
 }
@@ -175,11 +180,12 @@ static int type_ok(uint32_t t, const uint32_t *allowed) {
     return 0;
 }
 
-// The weight types the UD-IQ4_XS file uses, by role (the scout's tensor listing and the real file): a type outside a role's list is refused at load.
-#define PROJ (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, 0xffffffffu}              // attention, shared expert, hyper-connection, SSM, MTP and output-head matrices
-#define EXPS (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, 0xffffffffu} // routed expert matrices
+// The weight types the supported files use, by role (Unsloth's UD-IQ4_XS and ISTA-DASLab's GSQ-RCO IQ3_S): a type outside a role's list is refused at load.
+#define PROJ (const uint32_t[]){T_Q8_0, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_BF16, 0xffffffffu} // attention, shared expert, hyper-connection, SSM, MTP and output-head matrices
+#define EXPS (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_IQ3_S, T_IQ1_M, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ3_XXS, 0xffffffffu} // routed expert matrices
 #define HALF (const uint32_t[]){T_BF16, T_F16, T_Q8_0, 0xffffffffu}               // indexer and per-layer-embedding projections
-#define EMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, 0xffffffffu}              // token embedding and output
+#define EMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, 0xffffffffu}              // output
+#define TOKEMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, 0xffffffffu}   // token embedding
 #define F32_ONLY (const uint32_t[]){T_F32, 0xffffffffu}
 
 // One tensor: present, in the part part, with the shape ne[0..nd) (a dimension of 0 is not checked) and one of the allowed types. Returns 0 and sets err on the first problem.
@@ -219,7 +225,7 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
     const gguf_tensor *emb = gguf_find_tensor(g, "token_embd.weight");
     if (!emb) { snprintf(err, errsz, "the model has no tensor token_embd.weight"); return 0; }
     const int64_t V = emb->ne[1];
-    want(&c, NAME(0, ARCH_T_TOKEN_EMBD), 2, E, V, 0, EMBD, 0, 2);
+    want(&c, NAME(0, ARCH_T_TOKEN_EMBD), 2, E, V, 0, TOKEMBD, 0, 2);
     want(&c, NAME(0, ARCH_T_OUTPUT), 2, E, V, 0, EMBD, 0, 0);
     want(&c, NAME(0, ARCH_T_OUT_HC_NORM), 1, hcd, 0, 0, F32_ONLY, 0, 0);
     want(&c, NAME(0, ARCH_T_OUT_HC_DOWN), 2, hcd, R, 0, PROJ, 0, 0);
@@ -228,7 +234,7 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
     uint64_t rows = 0;
     for (int h = 0; h < p->q4.ple_n_heads; h++)
         if (p->q4.ple_off[h] + p->q4.ple_vocab[h] > rows) rows = p->q4.ple_off[h] + p->q4.ple_vocab[h];
-    want(&c, NAME(0, ARCH_T_PLE_TABLE), 2, p->q4.ple_row, 0, 0, (const uint32_t[]){T_IQ4_NL, T_Q8_0, T_BF16, T_F16, 0xffffffffu}, 1, 3);
+    want(&c, NAME(0, ARCH_T_PLE_TABLE), 2, p->q4.ple_row, 0, 0, (const uint32_t[]){T_IQ4_NL, T_BF16, 0xffffffffu}, 1, 3);
     if (!c.err[0]) {
         const gguf_tensor *tb = gguf_find_tensor(g, NAME(0, ARCH_T_PLE_TABLE));
         if ((uint64_t)tb->ne[1] < rows) snprintf(err, errsz, "the n-gram table has %lld rows, the head ranges need %llu", (long long)tb->ne[1], (unsigned long long)rows);
