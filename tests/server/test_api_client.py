@@ -125,7 +125,7 @@ def chunks_of(payloads, model="sluice"):
               "chunk id and object %r" % c)
         check(c["model"] == model and isinstance(c["created"], int), "chunk model %r" % c)
     body = [c for c in chunks if c["choices"]]
-    check(body[0]["choices"][0]["delta"] == {"role": "assistant"}, "the first delta is the role")
+    check(body[0]["choices"][0]["delta"] == {"role": "assistant", "content": ""}, "the first delta is the role")
     for c in body[:-1]:
         check(c["choices"][0]["finish_reason"] is None and c["choices"][0]["index"] == 0, "no early finish")
     return chunks, [c["choices"][0]["delta"] for c in body], body[-1]["choices"][0]["finish_reason"]
@@ -149,6 +149,9 @@ def test_basic_endpoints(s, make):
     ids = [m["id"] for m in data["data"]]
     check(ids[0] == "sluice" and "sluice:planner" in ids and len(ids) == len(set(ids)), "model ids %r" % ids)
     check(all(m["object"] == "model" and m["owned_by"] == "sluice" for m in data["data"]), "model objects")
+    created = {m.get("created") for m in data["data"]}
+    check(len(created) == 1 and type(next(iter(created))) is int and 0 <= time.time() - next(iter(created)) < 3600,
+          "created: the server's start, in seconds %r" % created)
     meta = data["data"][0]["meta"]
     check(meta["file"] and meta["quantization"] and meta["sha256"] is None and meta["n_ctx"] > 0, "meta %r" % meta)
     status, _, body = get(conn, "/v1/sluice/status")
@@ -239,6 +242,90 @@ def test_answers(s, make):
     check(got == {"messages": 1, "preset": "coder", "reasoning_effort": "low", "enable_thinking": 0, "temperature": 0.5,
                   "top_p": 0.9, "top_k": 3, "min_p": 0.1, "presence_penalty": 1, "seed": 42, "max_tokens": 100,
                   "stop": ["zzz"], "tools": tools}, "the engine got %r" % got)
+
+
+def test_tools(s, make):
+    tools = [{"type": "function", "function": {"name": "list_dir", "parameters": {"type": "object"}}},
+             {"type": "function", "function": {"name": "read_file"}}]
+    user = {"role": "user", "content": "stub:two_tools"}
+    conn = make()
+    post(conn, {"messages": [user], "tools": tools})
+    choice = answer(conn)[2]["choices"][0]
+    message = choice["message"]
+    calls = message["tool_calls"]
+    check(choice["finish_reason"] == "tool_calls" and message["content"] is None and len(calls) == 2, "two calls %r" % choice)
+    check([c["function"]["name"] for c in calls] == ["list_dir", "read_file"] and calls[0]["id"] != calls[1]["id"],
+          "names and ids %r" % calls)
+
+    post(conn, {"messages": [user], "tools": tools, "stream": True})
+    r = conn.getresponse()
+    raw = r.read().decode()
+    chunks = [json.loads(x[6:]) for x in raw.split("\n\n")[:-1] if x != "data: [DONE]"]
+    parts = [c["choices"][0]["delta"]["tool_calls"][0] for c in chunks
+             if c["choices"] and "tool_calls" in c["choices"][0]["delta"]]
+    check(sorted({p["index"] for p in parts}) == [0, 1] and len(parts) == 4, "indices %r" % parts)
+    joined = {}
+    for p in parts:
+        j = joined.setdefault(p["index"], {"arguments": ""})
+        j["arguments"] += p["function"]["arguments"]
+        for key in ("id", "type"):
+            if key in p:
+                check(key not in j, "%s sent twice" % key)
+                j[key] = p[key]
+        if "name" in p["function"]:
+            j["name"] = p["function"]["name"]
+    for i, call in enumerate(calls):
+        check(joined[i] == {"id": call["id"], "type": "function", "name": call["function"]["name"],
+                            "arguments": call["function"]["arguments"]}, "joined call %d: %r" % (i, joined[i]))
+
+    # the history back, as received, with one result for each call
+    history = [user, message] + [{"role": "tool", "tool_call_id": c["id"], "content": "result%d" % i}
+                                 for i, c in enumerate(calls)]
+    post(conn, {"messages": history, "tools": tools})
+    status, _, body = answer(conn)
+    check(status == 200 and body["choices"][0]["message"]["content"] == "The tool said: result0 | result1" and
+          body["choices"][0]["finish_reason"] == "stop", "round trip %r" % body)
+    _, deltas, finish = chunks_of(events_of(conn, {"messages": history, "tools": tools}))
+    check("".join(d.get("content", "") for d in deltas) == "The tool said: result0 | result1" and finish == "stop",
+          "streamed round trip")
+
+    def named(name):
+        return {"type": "function", "function": {"name": name}}
+
+    def called(request):
+        post(conn, request)
+        status, _, body = answer(conn)
+        check(status == 200, "%d for %r" % (status, body))
+        choice = body["choices"][0]
+        names = [c["function"]["name"] for c in choice["message"].get("tool_calls", [])]
+        check(choice["finish_reason"] == ("tool_calls" if names else "stop"), "finish %r" % choice)
+        return names
+
+    plain = {"messages": [{"role": "user", "content": "just talk"}], "tools": tools}
+    wants = {"messages": [{"role": "user", "content": "stub:two_tools"}], "tools": tools}
+    check(called(plain) == [] and called(dict(plain, tool_choice="auto")) == [], "auto: the model decides")
+    check(called(dict(wants, tool_choice="auto")) == ["list_dir", "read_file"], "auto: calls")
+    check(called(dict(wants, tool_choice="none")) == [], "none: no call, though the model would")
+    check(called(dict(plain, tool_choice="required")) == ["list_dir"], "required: the first tool")
+    check(called(dict(plain, tool_choice=named("read_file"))) == ["read_file"], "named")
+    check(called(dict(wants, tool_choice=named("read_file"))) == ["read_file"], "named: only that one")
+    check(called({"messages": history, "tools": tools, "tool_choice": "required"}) == ["list_dir", "read_file"], "required after results: a call again")
+    _, deltas, finish = chunks_of(events_of(conn, dict(plain, tool_choice=named("read_file"))))
+    first = next(d["tool_calls"][0] for d in deltas if "tool_calls" in d)
+    check(finish == "tool_calls" and first["function"]["name"] == "read_file", "named, streamed")
+
+    for extra in ({"tool_choice": named("nothing")}, {"tool_choice": "required", "tools": []},
+                  {"messages": [user, {"role": "tool", "tool_call_id": "nobody", "content": "x"}]}):
+        post(conn, dict({"messages": [user], "tools": tools}, **extra))
+        status, _, body = answer(conn)
+        check(status == 400, "400 for %r" % extra)
+        error_of(body, "invalid_request")
+
+
+def events_of(conn, request):
+    post(conn, dict(request, stream=True))
+    raw = conn.getresponse().read().decode()
+    return [x[6:] for x in raw.split("\n\n") if x.startswith("data: ")]
 
 
 def test_errors(s, make):
@@ -663,7 +750,7 @@ def main():
             return s.unix()
 
         for make in (tcp, unix):
-            for test in (test_basic_endpoints, test_browser_rules, test_answers, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_metrics):
+            for test in (test_basic_endpoints, test_browser_rules, test_answers, test_tools, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_metrics):
                 test(s, make)
                 print("ok   %s %s" % (make.__name__, test.__name__), flush=True)
             test_queue_and_cancel(s, make, "queue-" + make.__name__)

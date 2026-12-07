@@ -33,7 +33,7 @@ struct engine {
     // of the worker, for the turn in progress
     int64_t completion, prompt;
     char tag[101];   // the start of the last user message, for the log
-    char tool[128];  // the name in the tool-call event
+    char tool[2][128];  // the names in the tool-call events
 };
 
 static const char *const presets[] = {"planner", "coder", NULL};
@@ -164,25 +164,53 @@ static char *describe(const engine_request *r) {
     return out;
 }
 
-static void tool_reply(engine *e, const engine_request *r) {
-    snprintf(e->tool, sizeof e->tool, "read_file");
+// n calls (1 or 2) of the first tools, or one of the named function; each in two parts
+static void tool_reply(engine *e, const engine_request *r, int n) {
+    static const char *const ids[] = {"call_1", "call_2"};
+    static const char *const fallback[] = {"read_file", "list_dir"};
+    static const char *const parts[2][2] = {{"{\"path\": ", "\"src/main.c\"}"}, {"{\"path\": ", "\"docs\"}"}};
     yyjson_doc *tools = r->tools_json ? yyjson_read(r->tools_json, strlen(r->tools_json), 0) : NULL;
-    const char *first = yyjson_get_str(
-        yyjson_obj_get(yyjson_obj_get(yyjson_arr_get_first(yyjson_doc_get_root(tools)), "function"), "name"));
-    if (first) snprintf(e->tool, sizeof e->tool, "%s", first);
-    yyjson_doc_free(tools);
-    static const char *const parts[] = {"{\"path\": ", "\"src/main.c\"}"};
-    for (int i = 0; i < 2; i++) {
-        e->completion++;
-        push(e, (engine_event){.type = ENG_TOOL_CALL, .tool_id = i ? NULL : "call_1", .tool_name = i ? NULL : e->tool},
-             parts[i], strlen(parts[i]));
+    for (int k = 0; k < n; k++) {
+        const char *name = yyjson_get_str(yyjson_obj_get(
+            yyjson_obj_get(yyjson_arr_get(yyjson_doc_get_root(tools), (size_t)k), "function"), "name"));
+        if (r->tool_name) name = r->tool_name;
+        snprintf(e->tool[k], sizeof e->tool[k], "%s", name ? name : fallback[k]);
     }
+    yyjson_doc_free(tools);
+    for (int k = 0; k < n; k++)
+        for (int i = 0; i < 2; i++) {
+            e->completion++;
+            push(e, (engine_event){.type = ENG_TOOL_CALL, .tool_index = k, .tool_id = i ? NULL : ids[k],
+                                   .tool_name = i ? NULL : e->tool[k]},
+                 parts[k][i], strlen(parts[k][i]));
+        }
     done(e, r, ENG_FINISH_TOOL_CALLS);
+}
+
+// the results at the end of the history, read back
+static void result_reply(engine *e, const engine_request *r) {
+    size_t first = r->n_messages;
+    while (first && !strcmp(r->messages[first - 1].role, "tool")) first--;
+    if (say(e, r, "The tool said: ")) return;
+    for (size_t i = first; i < r->n_messages; i++)
+        if ((i > first && say(e, r, " | ")) || say(e, r, r->messages[i].content)) return;
+    done(e, r, ENG_FINISH_STOP);
+}
+
+static void reasoning(engine *e) {
+    piece(e, ENG_REASONING, "The user wants ", 15);
+    piece(e, ENG_REASONING, "an answer.", 10);
 }
 
 static void reply(engine *e, const engine_request *r) {
     const char *msg = last_user(r), *w;
-    if (strstr(msg, "stub:error")) {
+    int forced = r->tool_choice == ENG_TOOL_REQUIRED || r->tool_choice == ENG_TOOL_NAMED;
+    int calls = r->tool_choice == ENG_TOOL_NONE ? 0 : strstr(msg, "stub:two_tools") ? 2 : strstr(msg, "stub:tool") ? 1 : 0;
+    if (forced && !calls) calls = 1;
+    if (r->tool_choice == ENG_TOOL_NAMED) calls = 1;
+    if (!forced && !strcmp(r->messages[r->n_messages - 1].role, "tool")) {
+        result_reply(e, r);
+    } else if (strstr(msg, "stub:error")) {
         error(e, 500, "server_error", "The stand-in engine failed as asked.", "Remove stub:error from the message.");
     } else if (strstr(msg, "stub:context_full")) {
         error(e, 400, "context_full", "The conversation is longer than the model can read.",
@@ -190,12 +218,12 @@ static void reply(engine *e, const engine_request *r) {
     } else if (strstr(msg, "stub:late_error")) {
         piece(e, ENG_CONTENT, "partial ", 8);
         error(e, 500, "server_error", "The stand-in engine failed as asked.", "Remove stub:late_error from the message.");
+    } else if (calls) {
+        if (strstr(msg, "stub:reasoning")) reasoning(e);
+        tool_reply(e, r, calls);
     } else if (strstr(msg, "stub:reasoning")) {
-        piece(e, ENG_REASONING, "The user wants ", 15);
-        piece(e, ENG_REASONING, "an answer.", 10);
+        reasoning(e);
         if (!say(e, r, "Here is the answer.")) done(e, r, ENG_FINISH_STOP);
-    } else if (strstr(msg, "stub:tool")) {
-        tool_reply(e, r);
     } else if ((w = strstr(msg, "stub:slow="))) {
         int n = 0, ms = 0;
         if (sscanf(w + 10, "%d,%d", &n, &ms) != 2 || n < 0 || ms < 0) n = ms = 0;

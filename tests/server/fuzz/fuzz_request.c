@@ -25,6 +25,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     const engine_request *e = &r->engine;
     size_t n = text(e->tools_json) + text(e->preset) + text(e->reasoning_effort);
     if (!e->n_messages) abort();
+    // a forced call comes with the tools, a named one with its name
+    if ((e->tool_choice == ENG_TOOL_REQUIRED || e->tool_choice == ENG_TOOL_NAMED) && !e->tools_json) abort();
+    if (e->tool_choice == ENG_TOOL_NONE && e->tools_json) abort();
+    if ((e->tool_choice == ENG_TOOL_NAMED) != (e->tool_name != NULL)) abort();
+    n += text(e->tool_name);
     for (size_t i = 0; i < e->n_messages; i++) {
         const engine_message *m = &e->messages[i];
         n += text(m->role) + text(m->content) + text(m->reasoning) + text(m->tool_call_id);

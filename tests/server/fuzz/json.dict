@@ -16,6 +16,7 @@
 "\"reasoning_content\""
 "\"tools\""
 "\"tool_choice\""
+"\"required\""
 "\"auto\""
 "\"none\""
 "\"stream\""

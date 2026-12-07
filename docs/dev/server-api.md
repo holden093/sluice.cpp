@@ -68,9 +68,9 @@ This endpoint follows the OpenAI chat API. The server ignores request fields tha
 
 | Field | Meaning |
 |---|---|
-| `messages` | Required. A list of at least one message with the role `system`, `user`, `assistant` or `tool`. `content` is a string, or a list of parts of type `text`, which are joined. An assistant message can leave out `content` if it has `tool_calls` or `reasoning_content`. A `tool` message holds a tool result and has a `tool_call_id`. |
-| `tools` | The functions that the model can ask for, in the OpenAI form: `type: "function"` and a `function` object with `name`, `description` and `parameters`. |
-| `tool_choice` | `"auto"` (default with tools) or `"none"`. **Proposed:** `"required"` and a named function get status 400, because the server cannot force a call. |
+| `messages` | Required. A list of at least one message with the role `system`, `user`, `assistant` or `tool`. `content` is a string, or a list of parts of type `text`, which are joined. An assistant message can leave out `content` if it has `tool_calls` or `reasoning_content`. An assistant message that asked for tools has `tool_calls`, each with an `id`, `type: "function"` (may be left out) and `function` with a `name` and an `arguments` string. A `tool` message holds a tool result and has a `tool_call_id`, which must be the `id` of a call in an earlier assistant message. |
+| `tools` | The functions that the model can ask for, in the OpenAI form: `type: "function"` and a `function` object with a `name`, and optionally a `description` (a string) and `parameters` (a JSON Schema object). |
+| `tool_choice` | `"auto"` (default): the model decides. `"none"`: no call, and the model does not see the tools. `"required"`: at least one call; it needs a non-empty `tools`. `{"type": "function", "function": {"name": "NAME"}}`: a call of that function, which must be in `tools`. See Forced calls. |
 | `stream` | `true` sends the answer in pieces as it is made. Default `false`. |
 | `stream_options.include_usage` | `true` adds a last chunk with the usage block. |
 | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | Sampling settings: how the server picks the next token. `temperature: 0` always picks the most likely one. Ranges: `temperature` 0 or more; `top_p` and `min_p` 0 to 1; `top_k` a whole number, 0 or more; `presence_penalty` -2 to 2. |
@@ -95,7 +95,11 @@ The server returns thinking text in `reasoning_content`, apart from `content`. I
 
 The model writes a tool call in its own text format. The profile describes that format. The server parses it and returns OpenAI `tool_calls`. Each call has an `id`, `type: "function"`, and `function` with `name` and `arguments`. `arguments` is a string that holds a JSON object.
 
-**Proposed:** the model writes every argument as plain text. The server keeps it as a string when the tool's schema says `string`. Otherwise the server reads it as JSON, and keeps it as a string if that fails. The client must check the arguments before it runs anything.
+**Proposed** (it belongs to the adapter for the real model, which is not written yet): the model writes every argument as plain text. The server keeps it as a string when the tool's schema says `string`. Otherwise the server reads it as JSON, and keeps it as a string if that fails. The client must check the arguments before it runs anything.
+
+### Forced calls
+
+For `"required"` and a named function, the engine adapter must force the call. It starts the model's answer with the opening text of a tool call in the model's format, taken from the model profile, and for a named function also with its name. The model then writes the rest. This is the duty of the adapter for the real model, planned for E7. Today only the stand-in engine honours the choice.
 
 The client runs the tools. It sends the next request with the assistant message and one `tool` message for each call.
 
@@ -103,7 +107,7 @@ The client runs the tools. It sends the next request with the assistant message 
 
 With `stream: true`, the server uses Server-Sent Events (SSE): one long HTTP answer made of lines that start with `data: `. Each line holds one chunk of JSON. The last line is `data: [DONE]`.
 
-A chunk carries a `delta`, which is the new part only. The delta can hold `role` (first chunk), `reasoning_content`, `content` or `tool_calls`.
+A chunk carries a `delta`, which is the new part only. The first delta is `{"role": "assistant", "content": ""}`. Later deltas hold `reasoning_content`, `content` or `tool_calls`. The last one before the end is empty and has the `finish_reason`.
 
 One chunk with thinking (shown over several lines here; on the wire it is one line):
 
@@ -170,11 +174,13 @@ The list holds the model and one entry for each preset.
 
 ```json
 {"object": "list", "data": [
-  {"id": "sluice", "object": "model", "owned_by": "sluice",
+  {"id": "sluice", "object": "model", "created": 1796515200, "owned_by": "sluice",
    "meta": {"file": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "quantization": "IQ4_XS", "sha256": null, "n_ctx": 32768}},
-  {"id": "sluice:planner", "object": "model", "owned_by": "sluice"}]}
+  {"id": "sluice:planner", "object": "model", "created": 1796515200, "owned_by": "sluice"}]}
 ```
 
+- `created`: when the server started, in seconds since 1970 (not the date of the model file). The same for every entry.
+- `owned_by`: always `sluice`.
 - `file`: the name of the model file (the first file of a split model).
 - `quantization`: the compressed number format of the weights.
 - `sha256`: the checksum of the file, or `null` when the server does not know it. The server does not read the whole file only to compute it.

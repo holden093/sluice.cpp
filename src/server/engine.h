@@ -40,10 +40,24 @@ enum {
     ENG_SET_SEED = 32,
 };
 
+typedef enum {
+    ENG_TOOL_AUTO,      // the model decides
+    ENG_TOOL_NONE,      // no call; tools_json is then NULL
+    ENG_TOOL_REQUIRED,  // at least one call
+    ENG_TOOL_NAMED,     // a call of tool_name
+} engine_tool_choice;
+
 typedef struct {
     const engine_message *messages;
     size_t n_messages;
-    const char *tools_json;        // the request's tools array; NULL without tools or with tool_choice "none"
+    // The request's tools array as JSON (OpenAI's form, schemas included); NULL without tools or with tool_choice "none".
+    // The engine renders it and the history's tool_calls and tool results in the model's own format, from the profile, and
+    // parses the model's calls back, using the schemas to type the arguments.
+    const char *tools_json;
+    // For REQUIRED and NAMED tools_json is set, and the engine must force the call: it starts the model's answer with the
+    // profile's opener of a tool call (and, for NAMED, the function's name) instead of leaving the start to the model.
+    engine_tool_choice tool_choice;
+    const char *tool_name;         // NAMED: a function of tools_json; else NULL
     const char *preset;            // one of engine_presets(), or NULL for the server's own settings
     const char *reasoning_effort;  // as sent ("none" arrives as "off"), or NULL; unknown values are the engine's to ignore
     int enable_thinking;           // -1 not given, 0, 1

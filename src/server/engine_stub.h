@@ -1,7 +1,12 @@
 // The stand-in engine: canned, deterministic replies, for the tests of the server. The last "user" message chooses the
-// reply; it holds one of these words (anything else gets "You said: <message>"):
+// reply; it holds one of these words (anything else gets "You said: <message>"). A history that ends with tool results
+// gets "The tool said: <results>" instead.
 //   stub:reasoning          thinking, then an answer
 //   stub:tool               a call of the first tool in two pieces ("read_file" without tools)
+//   stub:two_tools          calls of the first two tools, each in two pieces
+//                           (with stub:reasoning, either of these thinks first)
+// tool_choice is honoured: "none" makes no call; "required" calls the first tool and a named choice that function,
+// whatever the message says.
 //   stub:error              fails before any piece (500)
 //   stub:context_full       fails before any piece (400)
 //   stub:late_error         one piece, then a failure

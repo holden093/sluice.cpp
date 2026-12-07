@@ -66,6 +66,7 @@ struct api {
     int n_subs;
     long long next_check;
     unsigned long long count;
+    long long started;  // seconds since 1970: "created" of the model entries
     unsigned long long requests[N_ENDPOINTS][N_CODES];
     unsigned long long generated_tokens, prompt_tokens, cached_tokens;
 };
@@ -190,7 +191,10 @@ static void begin_stream(job *j) {
     }
     yyjson_mut_val *delta;
     yyjson_mut_doc *d = chunk(j, &delta, NULL);
-    if (d) yyjson_mut_obj_add_str(d, delta, "role", "assistant");
+    if (d) {
+        yyjson_mut_obj_add_str(d, delta, "role", "assistant");
+        yyjson_mut_obj_add_str(d, delta, "content", "");
+    }
     emit(j, d);
 }
 
@@ -518,6 +522,7 @@ static char *models_json(api *a) {
         snprintf(id, sizeof id, "sluice%s%.80s", i < 0 ? "" : ":", i < 0 ? "" : presets[i]);
         yyjson_mut_obj_add_strcpy(d, m, "id", id);
         yyjson_mut_obj_add_str(d, m, "object", "model");
+        yyjson_mut_obj_add_sint(d, m, "created", a->started);
         yyjson_mut_obj_add_str(d, m, "owned_by", "sluice");
         if (i < 0) {
             yyjson_mut_val *meta = yyjson_mut_obj_add_obj(d, m, "meta");
@@ -760,6 +765,7 @@ api *api_create(engine *e, int queue) {
     if (!a) return NULL;
     a->e = e;
     a->max_queue = queue;
+    a->started = (long long)time(NULL);
     return a;
 }
 

@@ -45,6 +45,7 @@ int engine_start(engine *e, const engine_request *r) {
     }
     for (size_t i = 0; i < r->n_stop; i++) n += strlen(r->stop[i]);
     if (r->tools_json) n += strlen(r->tools_json);
+    if (r->tool_name) n += strlen(r->tool_name);
     if (!n && r->n_messages > 1000000) return -1;
     e->active = 1;
     e->cancel = e->step = 0;

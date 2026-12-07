@@ -37,6 +37,7 @@ static void bad(const char *body, const char *word, int line) {
 }
 #define BAD(body, word) bad(body, word, __LINE__)
 
+#define TWO_TOOLS "'tools':[{'type':'function','function':{'name':'f'}},{'type':'function','function':{'name':'g'}}]"
 #define MSG "'messages':[{'role':'user','content':'hi'}]"
 
 static void test_minimal(void) {
@@ -105,6 +106,51 @@ static void test_choices(void) {
     chat_request_free(r);
 }
 
+// two calls in one message, answered in any order, and a further round
+static void test_tool_history(void) {
+    chat_request *r = parse(
+        "{'messages':[{'role':'user','content':'go'},"
+        "{'role':'assistant','content':'','tool_calls':[{'id':'a','type':'function','function':{'name':'f','arguments':'{}'}},"
+        "{'id':'b','function':{'name':'g','arguments':''}}]},"
+        "{'role':'tool','tool_call_id':'b','content':'2'},{'role':'tool','tool_call_id':'a','content':'1'},"
+        "{'role':'assistant','tool_calls':[{'id':'c','function':{'name':'f','arguments':'x'}}]},"
+        "{'role':'tool','tool_call_id':'c','content':''}],"
+        "'tools':[{'type':'function','function':{'name':'f','description':'d','parameters':{'type':'object'}}}]}");
+    if (!CHECK(r)) {
+        printf("  %s\n", err);
+        return;
+    }
+    const engine_request *e = &r->engine;
+    CHECK(e->n_messages == 6 && e->messages[1].n_tool_calls == 2 && !strcmp(e->messages[1].tool_calls[1].name, "g"));
+    CHECK(!strcmp(e->messages[3].tool_call_id, "a") && !strcmp(e->messages[5].tool_call_id, "c"));
+    chat_request_free(r);
+}
+
+static void test_tool_choice(void) {
+    static const struct {
+        const char *body;
+        engine_tool_choice want;
+        const char *name;
+        int has_tools;
+    } cases[] = {
+        {"{" MSG "}", ENG_TOOL_AUTO, NULL, 0},
+        {"{" MSG "," TWO_TOOLS "}", ENG_TOOL_AUTO, NULL, 1},
+        {"{" MSG ",'tool_choice':'auto'," TWO_TOOLS "}", ENG_TOOL_AUTO, NULL, 1},
+        {"{" MSG ",'tool_choice':'none'," TWO_TOOLS "}", ENG_TOOL_NONE, NULL, 0},
+        {"{" MSG ",'tool_choice':'none'}", ENG_TOOL_NONE, NULL, 0},
+        {"{" MSG ",'tool_choice':'required'," TWO_TOOLS "}", ENG_TOOL_REQUIRED, NULL, 1},
+        {"{" MSG ",'tool_choice':{'type':'function','function':{'name':'g'}}," TWO_TOOLS "}", ENG_TOOL_NAMED, "g", 1},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        chat_request *r = parse(cases[i].body);
+        const engine_request *e = r ? &r->engine : NULL;
+        int ok = e && e->tool_choice == cases[i].want && (e->tools_json != NULL) == cases[i].has_tools &&
+                 (cases[i].name ? e->tool_name && !strcmp(e->tool_name, cases[i].name) : !e->tool_name);
+        if (!check(ok, cases[i].body, __LINE__)) printf("  %s\n", err);
+        chat_request_free(r);
+    }
+}
+
 static void test_refused(void) {
     BAD("", "JSON");
     BAD("{" MSG, "JSON");
@@ -132,8 +178,25 @@ static void test_refused(void) {
     BAD("{" MSG ",'tools':{}}", "tools");
     BAD("{" MSG ",'tools':[{'function':{'name':'f'}}]}", "tools");
     BAD("{" MSG ",'tools':[{'type':'function','function':{}}]}", "tools");
-    BAD("{" MSG ",'tool_choice':'required'}", "tool_choice");
-    BAD("{" MSG ",'tool_choice':{'type':'function','function':{'name':'f'}}}", "tool_choice");
+    // a forced call needs the function it names, or at least one
+    BAD("{" MSG ",'tool_choice':'required'}", "needs tools");
+    BAD("{" MSG ",'tool_choice':'required','tools':[]}", "needs tools");
+    BAD("{" MSG ",'tool_choice':{'type':'function','function':{'name':'f'}}}", "not in tools");
+    BAD("{" MSG ",'tool_choice':{'type':'function','function':{'name':'h'}}," TWO_TOOLS "}", "not in tools");
+    BAD("{" MSG ",'tool_choice':'always'}", "tool_choice must be");
+    BAD("{" MSG ",'tool_choice':5}", "tool_choice must be");
+    BAD("{" MSG ",'tool_choice':{'type':'function'}}", "tool_choice must be");
+    BAD("{" MSG ",'tool_choice':{'type':'function','function':{'name':''}}}", "tool_choice must be");
+    BAD("{" MSG ",'tools':[{'type':'function','function':{'name':''}}]}", "tools[0]");
+    BAD("{" MSG ",'tools':[{'type':'function','function':{'name':'f','description':3}}]}", "description");
+    BAD("{" MSG ",'tools':[{'type':'function','function':{'name':'f','parameters':[]}}]}", "parameters");
+    BAD("{'messages':[{'role':'assistant','tool_calls':[{'id':'a','type':'web','function':{'name':'f','arguments':''}}]}]}", "tool_calls");
+    BAD("{'messages':[{'role':'assistant','tool_calls':[{'id':'','function':{'name':'f','arguments':''}}]}]}", "tool_calls");
+    BAD("{'messages':[{'role':'assistant','tool_calls':[{'id':'a','function':{'name':'','arguments':''}}]}]}", "tool_calls");
+    // a tool result answers a call of an earlier assistant message
+    BAD("{'messages':[{'role':'tool','tool_call_id':'a','content':'x'}]}", "tool_call_id");
+    BAD("{'messages':[{'role':'assistant','tool_calls':[{'id':'a','function':{'name':'f','arguments':''}}]},{'role':'tool','tool_call_id':'b','content':'x'}]}", "tool_call_id");
+    BAD("{'messages':[{'role':'tool','tool_call_id':'a','content':'x'},{'role':'assistant','tool_calls':[{'id':'a','function':{'name':'f','arguments':''}}]}]}", "tool_call_id");
     BAD("{" MSG ",'stream':'yes'}", "stream");
     BAD("{" MSG ",'stream_options':true}", "stream_options");
     BAD("{" MSG ",'stream_options':{'include_usage':1}}", "include_usage");
@@ -166,10 +229,10 @@ static void test_large(void) {
     size_t n = (size_t)snprintf(body, sizeof body, "{\"messages\":[");
     for (int i = 0; i < 20000; i++)
         n += (size_t)snprintf(body + n, sizeof body - n, "%s{\"role\":\"user\",\"content\":\"m%d\"}", i ? "," : "", i);
-    n += (size_t)snprintf(body + n, sizeof body - n, "],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":");
+    n += (size_t)snprintf(body + n, sizeof body - n, "],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"deep\":");
     for (int i = 0; i < 200000; i++) body[n++] = '[';
     for (int i = 0; i < 200000; i++) body[n++] = ']';
-    n += (size_t)snprintf(body + n, sizeof body - n, "}}]}");
+    n += (size_t)snprintf(body + n, sizeof body - n, "}}}]}");
     chat_request *r = chat_request_parse(body, n, NULL, err, sizeof err);
     CHECK(r && r->engine.n_messages == 20000 && !strcmp(r->engine.messages[19999].content, "m19999"));
     chat_request_free(r);
@@ -179,6 +242,8 @@ int main(void) {
     test_minimal();
     test_all_fields();
     test_choices();
+    test_tool_history();
+    test_tool_choice();
     test_refused();
     test_large();
     printf("%d checks, %d failures\n", checks, failures);

@@ -88,15 +88,54 @@ static int tool_calls_of(parsed *p, yyjson_val *v, size_t i, engine_message *m) 
     if (!calls) return -1;
     yyjson_val *call;
     yyjson_arr_foreach(v, idx, max, call) {
-        yyjson_val *f = yyjson_obj_get(call, "function");
+        yyjson_val *f = yyjson_obj_get(call, "function"), *type = member(call, "type");
+        if (type && (!text_of(type) || strcmp(text_of(type), "function")))
+            return bad(p, "messages[%zu].tool_calls[%zu].type must be \"function\".", i, idx);
         calls[idx].id = text_of(yyjson_obj_get(call, "id"));
         calls[idx].name = text_of(yyjson_obj_get(f, "name"));
         calls[idx].arguments = text_of(yyjson_obj_get(f, "arguments"));
-        if (!calls[idx].id || !calls[idx].name || !calls[idx].arguments)
+        if (!calls[idx].id || !*calls[idx].id || !calls[idx].name || !*calls[idx].name || !calls[idx].arguments)
             return bad(p, "messages[%zu].tool_calls[%zu] needs an id and a function with name and arguments strings.", i, idx);
     }
     m->tool_calls = calls;
     m->n_tool_calls = n;
+    return 0;
+}
+
+// the id of a call and the message that made it
+typedef struct {
+    const char *id;
+    size_t at;
+} made;
+
+static int by_id(const void *a, const void *b) {
+    const made *x = a, *y = b;
+    int c = strcmp(x->id, y->id);
+    return c ? c : x->at < y->at ? -1 : x->at > y->at;
+}
+
+// Each tool result must answer a call of an earlier assistant message. Sorted once, so a long history stays quick.
+static int results_have_calls(parsed *p, const engine_message *all, size_t n) {
+    size_t calls = 0, k = 0;
+    for (size_t i = 0; i < n; i++) calls += all[i].n_tool_calls;
+    made *list = grab(p, calls * sizeof *list);
+    if (!list) return -1;
+    for (size_t i = 0; i < n; i++)
+        for (size_t c = 0; c < all[i].n_tool_calls; c++) list[k++] = (made){all[i].tool_calls[c].id, i};
+    qsort(list, calls, sizeof *list, by_id);
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(all[i].role, "tool")) continue;
+        size_t low = 0, high = calls;  // the first entry with this id has its earliest message
+        while (low < high) {
+            size_t mid = low + (high - low) / 2;
+            if (strcmp(list[mid].id, all[i].tool_call_id) < 0)
+                low = mid + 1;
+            else
+                high = mid;
+        }
+        if (low == calls || strcmp(list[low].id, all[i].tool_call_id) || list[low].at > i)
+            return bad(p, "messages[%zu].tool_call_id names no call of an earlier assistant message.", i);
+    }
     return 0;
 }
 
@@ -126,23 +165,53 @@ static int messages_of(parsed *p, yyjson_val *v) {
     }
     p->pub.engine.messages = all;
     p->pub.engine.n_messages = n;
+    return results_have_calls(p, all, n);
+}
+
+// "auto", "none", "required" or one function
+static int choice_of(parsed *p, yyjson_val *choice) {
+    engine_request *e = &p->pub.engine;
+    static const char *const words[] = {"auto", "none", "required"};
+    const char *c = choice ? text_of(choice) : "auto";
+    for (int i = 0; c && i < 3; i++)
+        if (!strcmp(c, words[i])) {
+            e->tool_choice = (engine_tool_choice)i;
+            return 0;
+        }
+    const char *type = text_of(yyjson_obj_get(choice, "type"));
+    const char *name = text_of(yyjson_obj_get(yyjson_obj_get(choice, "function"), "name"));
+    if (!type || strcmp(type, "function") || !name || !*name)
+        return bad(p, "tool_choice must be \"auto\", \"none\", \"required\" or name a function.");
+    e->tool_choice = ENG_TOOL_NAMED;
+    e->tool_name = name;
     return 0;
 }
 
 static int tools_of(parsed *p, yyjson_val *root) {
     yyjson_val *tools = member(root, "tools"), *choice = member(root, "tool_choice");
-    const char *c = choice ? text_of(choice) : "auto";
-    if (!c || (strcmp(c, "auto") && strcmp(c, "none"))) return bad(p, "tool_choice must be \"auto\" or \"none\".");
-    if (!tools) return 0;
-    if (!yyjson_is_arr(tools)) return bad(p, "tools must be a list.");
+    if (choice_of(p, choice)) return -1;
+    engine_request *e = &p->pub.engine;
+    if (tools && !yyjson_is_arr(tools)) return bad(p, "tools must be a list.");
+    int found = 0;
     size_t i, max;
     yyjson_val *t;
     yyjson_arr_foreach(tools, i, max, t) {
         const char *type = text_of(yyjson_obj_get(t, "type"));
-        if (!type || strcmp(type, "function") || !text_of(yyjson_obj_get(yyjson_obj_get(t, "function"), "name")))
+        yyjson_val *fn = yyjson_obj_get(t, "function");
+        const char *name = text_of(yyjson_obj_get(fn, "name"));
+        if (!type || strcmp(type, "function") || !name || !*name)
             return bad(p, "tools[%zu] needs type \"function\" and a function with a name.", i);
+        yyjson_val *x = member(fn, "description");
+        if (x && !yyjson_is_str(x)) return bad(p, "tools[%zu].function.description must be a string.", i);
+        x = member(fn, "parameters");
+        if (x && !yyjson_is_obj(x)) return bad(p, "tools[%zu].function.parameters must be a JSON schema object.", i);
+        found |= e->tool_name && !strcmp(e->tool_name, name);
     }
-    if (!yyjson_arr_size(tools) || !strcmp(c, "none")) return 0;
+    if (e->tool_choice == ENG_TOOL_REQUIRED && !yyjson_arr_size(tools))
+        return bad(p, "tool_choice \"required\" needs tools.");
+    if (e->tool_choice == ENG_TOOL_NAMED && !found)
+        return bad(p, "tool_choice names the function \"%.40s\", which is not in tools.", e->tool_name);
+    if (!yyjson_arr_size(tools) || e->tool_choice == ENG_TOOL_NONE) return 0;
     p->tools_json = yyjson_val_write(tools, 0, NULL);
     if (!p->tools_json) return bad(p, "tools cannot be written back as JSON.");
     p->pub.engine.tools_json = p->tools_json;

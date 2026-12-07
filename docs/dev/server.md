@@ -28,7 +28,8 @@ ctest --test-dir build-server --output-on-failure
 | `server_unit` | The transport: HTTP parsing, limits, timeouts, streams, the Unix socket, the `Host` and `Origin` checks, the API key, the listening address. |
 | `server_client` | The transport, seen by the HTTP client of Python. |
 | `server_request` | Reading and checking the body of a chat request. |
-| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, streams, the queue, cancel, status, metrics, the API key. |
+| `server_fixtures` | The shapes of our answers, streamed or not, against answers [recorded from another server](../../tests/server/fixtures/strata/README.md). |
+| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, tool calls and results, streams, the queue, cancel, status, metrics, the API key. |
 | `server_fuzz_replay_http`, `server_fuzz_replay_request` | The two fuzz targets, run once over their saved inputs (see Fuzzing). |
 | `names`, `doc_links` | The checks of the whole repository for old names and for broken links. |
 
@@ -63,7 +64,7 @@ On 2026-12-07 each target ran for 30 minutes on one core of an Intel i5-13500 an
 
 ## The stand-in engine
 
-`src/server/engine_stub.c` takes the place of the model. Its replies are fixed. The last user message chooses one: for example `stub:reasoning` (thinking, then an answer), `stub:tool` (a tool call) or `stub:forever` (a reply that runs until the client leaves). [engine_stub.h](../../src/server/engine_stub.h) lists all the words. Any other message gets `You said:` and the message.
+`src/server/engine_stub.c` takes the place of the model. Its replies are fixed. The last user message chooses one: for example `stub:reasoning` (thinking, then an answer), `stub:tool` (a tool call), `stub:two_tools` (two) or `stub:forever` (a reply that runs until the client leaves). [engine_stub.h](../../src/server/engine_stub.h) lists all the words. Any other message gets `You said:` and the message. A history that ends with tool results gets `The tool said:` and the results.
 
 The test program `test_api_main` runs the API with this engine. You can start it by hand:
 

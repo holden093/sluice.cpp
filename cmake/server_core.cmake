@@ -49,9 +49,10 @@ add_test(NAME server_unit COMMAND test_server ${CMAKE_BINARY_DIR}/server_unit_wo
 add_test(NAME server_client COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_server_client.py $<TARGET_FILE:test_server_main> ${CMAKE_BINARY_DIR}/server_client_work)
 add_test(NAME server_request COMMAND test_request)
 add_test(NAME server_api COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_api_client.py $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/server_api_work)
+add_test(NAME server_fixtures COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_fixtures.py $<TARGET_FILE:test_api_main> ${CMAKE_SOURCE_DIR}/tests/server/fixtures/strata)
 add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_links.py ${CMAKE_SOURCE_DIR})
-set_tests_properties(server_unit server_client server_request server_api PROPERTIES TIMEOUT 120)
+set_tests_properties(server_unit server_client server_request server_api server_fixtures PROPERTIES TIMEOUT 120)
 
 # Fuzz targets (tests/server/fuzz/). Their replay over the corpus and the reproducers is always a test; the fuzzers
 # themselves need clang and -DSLUICE_SERVER_FUZZ=ON.

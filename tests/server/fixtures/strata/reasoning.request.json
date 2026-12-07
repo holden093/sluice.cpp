@@ -1,0 +1,1 @@
+{"model": "inkling-2-mini-gsq-rco-iq3_s", "temperature": 0, "messages": [{"role": "user", "content": "What is 17 + 25? Think briefly."}], "max_tokens": 300, "stream": true, "reasoning_effort": "low"}
