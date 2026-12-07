@@ -481,3 +481,6 @@ include(cmake/q4_7.cmake)
 
 # Q4.7b: the low-bit IQ types and the GSQ file (cmake/q4_7b.cmake).
 include(cmake/q4_7b.cmake)
+
+# Q4.7c: the GSQ file against its reference oracle (cmake/q4_7c.cmake).
+include(cmake/q4_7c.cmake)

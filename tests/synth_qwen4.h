@@ -75,6 +75,7 @@ typedef struct {
     int wrong_weight_type;  // 1: blk.1.ffn_gate_shexp.weight is F32, a type no weight matrix of the model uses
     int gsq;                // 1: the weight types of the GSQ-RCO IQ3_S file (low-bit IQ experts, Q4_K, IQ4_XS and BF16 matrices, BF16 embedding and n-gram tensors) where the row sizes allow
     int low_dense;          // 1: blk.1.ffn_gate_shexp.weight is IQ2_S, an expert type in a dense matrix
+    int wrong_role;         // 1: blk.1.ssm_beta_alpha is Q4_K; 2: blk.1.ffn_gate_shexp is Q4_K (only the MTP block's is); 3: blk.1.hc_attn_up is BF16; 4: blk.3.attn_k is IQ4_XS; 5: blk.4 (MTP) ffn_gate_shexp is IQ4_XS
 } q4opts;
 
 typedef struct { char name[96]; int ne[4]; int nd; int type; uint64_t off; size_t size; int part; } q4t;
@@ -114,23 +115,23 @@ SQ void q4layer(q4model *m, int il, const q4opts *o, int is_attn, int has_idx, i
     const int hcd = Q4S_HC * Q4S_E;
     q4add(m, NM("hc_attn_norm.weight"), (il == 0 && o->bad_type) ? 8 : 0, 1, hcd, 0, 0, 0);
     q4add(m, NM("hc_ffn_norm.weight"), 0, 1, hcd, 0, 0, 0);
-    q4add(m, NM("hc_attn_down_inject.weight"), 8, 2, hcd, Q4S_R + Q4S_HC, 0, 0);
-    q4add(m, NM("hc_ffn_down_inject.weight"), 8, 2, hcd, Q4S_R + Q4S_HC, 0, 0);
-    q4add(m, NM("hc_attn_up.weight"), 14, 2, Q4S_R, hcd, 0, 0);
-    q4add(m, NM("hc_ffn_up.weight"), 14, 2, Q4S_R, hcd, 0, 0);
+    q4add(m, NM("hc_attn_down_inject.weight"), mtp ? G(8, 12) : 8, 2, hcd, Q4S_R + Q4S_HC, 0, 0);
+    q4add(m, NM("hc_ffn_down_inject.weight"), mtp ? G(8, 12) : 8, 2, hcd, Q4S_R + Q4S_HC, 0, 0);
+    q4add(m, NM("hc_attn_up.weight"), (il == 1 && o->wrong_role == 3) ? 30 : mtp ? G(14, 12) : 14, 2, Q4S_R, hcd, 0, 0);
+    q4add(m, NM("hc_ffn_up.weight"), mtp ? G(14, 12) : 14, 2, Q4S_R, hcd, 0, 0);
     if (!(il == 2 && o->drop_tensor)) q4add(m, NM("ffn_gate_inp.weight"), 0, 2, Q4S_E, Q4S_NE, 0, 0);
     q4add(m, NM("ffn_gate_inp_shexp.weight"), 0, 1, Q4S_E, 0, 0, 0);
     q4add(m, NM("ffn_gate_exps.weight"), G(23, low_gate[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
     q4add(m, NM("ffn_up_exps.weight"), G(23, low_up[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
     q4add(m, NM("ffn_down_exps.weight"), 8, 3, Q4S_FF, Q4S_E, Q4S_NE, 0);
-    q4add(m, NM("ffn_gate_shexp.weight"), (il == 1 && o->wrong_weight_type) ? 0 : (il == 1 && o->low_dense) ? 22 : 8, 2, Q4S_E, Q4S_FF, 0, 0);
-    q4add(m, NM("ffn_up_shexp.weight"), 8, 2, Q4S_E, Q4S_FF, 0, 0);
+    q4add(m, NM("ffn_gate_shexp.weight"), (il == 1 && o->wrong_weight_type) ? 0 : (il == 1 && o->low_dense) ? 22 : (il == 1 && o->wrong_role == 2) ? 12 : (mtp && o->wrong_role == 5) ? 23 : mtp ? G(8, 12) : 8, 2, Q4S_E, Q4S_FF, 0, 0);
+    q4add(m, NM("ffn_up_shexp.weight"), mtp ? G(8, 12) : 8, 2, Q4S_E, Q4S_FF, 0, 0);
     q4add(m, NM("ffn_down_shexp.weight"), 8, 2, Q4S_FF, Q4S_E, 0, 0);
     if (is_attn) {
         const int qd = Q4S_HD * Q4S_HEADS, kd = Q4S_HD * Q4S_HKV;
         q4add(m, NM("attn_q.weight"), G(13, 12), 2, Q4S_E, 2 * qd, 0, 0);
-        q4add(m, NM("attn_k.weight"), G(8, 30), 2, Q4S_E, kd, 0, 0);
-        q4add(m, NM("attn_v.weight"), G(8, 30), 2, Q4S_E, kd, 0, 0);
+        q4add(m, NM("attn_k.weight"), (il == 3 && o->wrong_role == 4) ? 23 : mtp ? G(8, 12) : G(8, 30), 2, Q4S_E, kd, 0, 0);
+        q4add(m, NM("attn_v.weight"), mtp ? G(8, 12) : G(8, 30), 2, Q4S_E, kd, 0, 0);
         q4add(m, NM("attn_output.weight"), 8, 2, qd, Q4S_E, 0, 0);
         q4add(m, NM("attn_q_norm.weight"), 0, 1, Q4S_HD, 0, 0, 0);
         q4add(m, NM("attn_k_norm.weight"), 0, 1, Q4S_HD, 0, 0, 0);
@@ -143,7 +144,7 @@ SQ void q4layer(q4model *m, int il, const q4opts *o, int is_attn, int has_idx, i
     } else {
         const int conv = 2 * Q4S_SGROUPS * Q4S_SSTATE + Q4S_SVHEADS * Q4S_SSTATE, inner = Q4S_SVHEADS * Q4S_SSTATE;
         q4add(m, NM("attn_qkv_gate.weight"), G(13, il == 0 ? 23 : 12), 2, Q4S_E, conv + inner, 0, 0);
-        q4add(m, NM("ssm_beta_alpha.weight"), G(8, 30), 2, Q4S_E, 2 * Q4S_SVHEADS + (il == 1 && o->wrong_shape), 0, 0);
+        q4add(m, NM("ssm_beta_alpha.weight"), (il == 1 && o->wrong_role == 1) ? 12 : G(8, 30), 2, Q4S_E, 2 * Q4S_SVHEADS + (il == 1 && o->wrong_shape), 0, 0);
         q4add(m, NM("ssm_conv1d.weight"), 0, 2, 4, conv, 0, 0);
         q4add(m, NM("ssm_dt.bias"), 0, 1, Q4S_SVHEADS, 0, 0, 0);
         q4add(m, NM("ssm_a"), 0, 1, Q4S_SVHEADS, 0, 0, 0);

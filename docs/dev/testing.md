@@ -88,13 +88,32 @@ The thread count does not matter (1 and 8 threads give identical dumps, round 1)
 - `q4_rollback` (`tests/test_q4_rollback.c`, real model): after 4,000 tokens a batch of 64 is decoded with rollback points and rolled back; the checkpoint plus every KV cell and raw indexer key hash as before, the same batch gives the same logits bit for bit, and a batch that differs from its second token on, followed by 8 tokens, gives the logits it gives from a state loaded from the checkpoint. The pooled keys only rank blocks, so a stale one rarely changes a logit: the pooled-key rollback is guarded by `q4_idx` ("after a rollback to 18 ... pooled keys are those of a fresh run", and, since Q4.7, a copy into a slot that already holds pooled keys must invalidate them: the earlier check started from 0 and could not fail).
 - Mutants (scratch copy, `docs/roadmap/epic-evidence/Q4/7/round-1/mut/`): pooled keys not cut on rollback (killed by `q4_idx`; `q4_rollback`, `q4_draft` and `q4_mtp_short` pass: they cannot see it), n-gram history not restored (`q4_rollback`, `q4_draft`), the head reading the hidden state shifted by one stream (`q4_mtp_short`), a rollback one token short on a rejected draft (`q4_draft`).
 
-**The low-bit IQ types and the GSQ file (Q4.7b, `cmake/q4_7b.cmake`).** `iq_low` (`tests/test_iq_low.c`; added only when `reference/llama.cpp-qwen4/build` has `libggml-base.a`, which is its oracle) and, with `-DSLUICE_TEST_MODEL_GSQ=<part 1>`, `iq_low_gsq` on real blocks of that file. `q4_loader` also writes a synthetic file with the GSQ file's types and decodes it with a large and a minimal expert cache. `memwatch` (no model) checks that `tools/memwatch.py` ends after SIGTERM. No test compares the GSQ file's logits with the reference yet.
+**The low-bit IQ types and the GSQ file (Q4.7b, `cmake/q4_7b.cmake`).** `iq_low` (`tests/test_iq_low.c`; added only when `reference/llama.cpp-qwen4/build` has `libggml-base.a`, which is its oracle) and, with `-DSLUICE_TEST_MODEL_GSQ=<part 1>`, `iq_low_gsq` on real blocks of that file. `q4_loader` also writes a synthetic file with the GSQ file's types and decodes it with a large and a minimal expert cache. `memwatch` (no model) checks that `tools/memwatch.py` ends after SIGTERM. The comparison with the reference is in the next paragraphs (Q4.7c).
+
+**The GSQ file against the reference (Q4.7c, `cmake/q4_7c.cmake`).** Its own oracle (`Q4/oracle-gsq`, 115 GB, the prompts and dump points of the Unsloth oracle) and the same scripts and limits (cut 15, factor 2, 2.6 on 37 tokens, floor 1e-6, margin 0.05): `reference_qwen4_gsq`, `reference_qwen4_gsq_long` (byte identity of the oracle), `q4_gsq_layers`, `q4_gsq_forward_{short,long,8k,20k}`, `q4_gsq_mtp_long`. Its noise floor, measured as for the Unsloth file:
+
+| Noise dump | routing exact / at most 1 differing | KL median / max | 1 - logit cosine median / max | top token | layer p1 first below 0.95 |
+|---|---|---|---|---|---|
+| p37u | 0.695 / 0.958 | 1.0e-3 / 0.13 | 5.2e-3 / 2.7e-2 | 17 of 17 | never |
+| p37t8 | 0.709 / 0.962 | 1.5e-3 / 0.12 | 5.6e-3 / 1.9e-2 | 17 of 17 | L26 |
+| p1314g3u | 0.436 / 0.704 | 6.3e-2 / 7.6e-2 | 2.6e-2 / 6.0e-2 | 3 of 4 | L16 |
+| p1314g3t128 | 0.443 / 0.707 | 4.2e-2 / 5.8e-2 | 1.9e-2 / 3.4e-2 | 3 of 4 | L16 |
+| p8ku | 0.670 / 0.949 | 2.6e-3 / 2.0e-2 | 2.9e-3 / 7.8e-3 | 9 of 9 | L21 |
+| p8kt128 | 0.672 / 0.951 | 8.2e-3 / 3.7e-2 | 3.9e-3 / 8.3e-3 | 9 of 9 | L21 |
+| p20ku | 0.631 / 0.924 | 1.6e-2 / 9.0e-2 | 6.5e-3 / 1.4e-2 | 4 of 5 | L17 |
+| p20kt128 | 0.636 / 0.925 | 1.7e-2 / 0.12 | 6.9e-3 / 9.6e-3 | 5 of 5 | L18 |
+
+sluice against it (SYCL build with `--cpu`): top token 17 of 17, 4 of 4, 9 of 9 and 4 of 5; KL median / max 8.6e-4 / 3.3e-2, 5.2e-2 / 6.8e-2, 5.9e-4 / 1.2e-2 and 2.9e-2 / 0.12; routing at most one differing 0.962, 0.703, 0.950, 0.922.
+
+**Comparing on the same inputs.** A greedy run that flips one near tie computes every later position from other tokens, so its numbers compare nothing. Two rules follow, without any limit change. (1) `tests/test_q4_forward.sh` gives sluice the oracle's greedy tokens (`SLUICE_TEST_FORCE_TOKENS`, for every Qwen4 file), so a flip counts as one top token. The case that showed it: on 20,000 tokens of the GSQ file the first generated token's logits of tokens 314 and 318 differ by +0.54 in the reference, +0.44 in its untiled run, +0.04 in its ubatch-128 run and -0.07 in sluice; free-running, sluice then differed at every later position. (2) On the 1,314-token prompt both noise runs of the GSQ file flip the 4th token (the reference's own margin there is 0.64), and their KL "noise" was 11 nats at the median: the comparison of that file uses a set of 3 generated tokens (`p1314g3`, forward and MTP; picked by the scripts when the oracle has it).
+
+**A bug the GSQ file showed (rule 5(a)).** `q4_gsq_layers` and `q4_gsq_forward_short` first failed at layer 1: fed from the oracle's residual, the n-gram tensors up to `ple_gated_value` were exact (1e-14) but `ple_conv_out` deviated at 4.6e-7 (the Unsloth file: 8e-15) and `hc_mixed` of layer 1 at a median of 2.6e-5. The GSQ file stores the conv weights in BF16, and ggml's product with BF16 weights rounds its inputs to BF16 (F16 weights: float inputs). sluice now does the same; `ple_conv_out` is at 7e-13. **Where the BF16 paths are checked:** `token_embd` at layer 0's `hc_norm` (the first tensor fed by the embedding), the n-gram rows at `ple_embd`, the conv weights at `ple_conv_out`, all in `q4_gsq_layers`.
 
 ## The ctest list
 
 The list, copied from [Run the tests](../runbook/tests.md#run-the-tests) step 6; the
 operator steps, the fast no-model run and the peak-RSS numbers stay there.
-The counts assume `-DSLUICE_TEST_MODEL` is set (section 8 step 3): without
+Not in the text that follows: `iq_low`, `iq_low_gsq`, `memwatch` and the GSQ file's tests (see "The low-bit IQ types and the GSQ file" above). The counts assume `-DSLUICE_TEST_MODEL` is set (section 8 step 3): without
 it a build registers only the no-model tests plus, in a SYCL build,
 `cmake_config`, `gpu_present` and `sycl_mem`. The copied text carries fact
 fixes checked against the CMakeLists.txt registration lines.

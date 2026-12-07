@@ -455,6 +455,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
                 read_full(fd, half, ct->size, ct->offset);
                 l->ple_conv = model_res_alloc(m, (size_t)ch * (size_t)m->ple_conv_kernel * 4);
                 quant_decode_row(ct->type, half, l->ple_conv, ch * m->ple_conv_kernel);
+                m->ple_conv_type = ct->type;
                 m->resident += (size_t)ch * (size_t)m->ple_conv_kernel * 4;
                 free(half);
                 if (l->ple_key.n_in != m->ple.n_heads * m->ple_row || l->ple_key.n_out != ch || l->ple_value.n_out != m->n_embd)

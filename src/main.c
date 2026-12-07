@@ -973,6 +973,11 @@ int main(int argc, char **argv) {
         mtp_logits = xaligned((size_t)nv * 4);
         mtp_h = xaligned((size_t)model_h_width(m) * 4);
     }
+    // Test switch: SLUICE_TEST_FORCE_TOKENS=FILE (one id a line) continues with those tokens instead of the sampled ones, so that the logits of every position are
+    // computed from the same inputs as a recorded run's (no drafting; the reference comparison of tests/test_q4_forward.sh).
+    const char *force_path = getenv("SLUICE_TEST_FORCE_TOKENS");
+    FILE *force = NULL;
+    if (force_path && !(force = fopen(force_path, "r"))) die_errno("open %s", force_path);
     for (; a.draft_max == 0 && n_gen < a.n_predict; n_gen++) {
         if (model_n_past(m) >= a.n_ctx) {
             fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", a.n_ctx);
@@ -981,6 +986,7 @@ int main(int argc, char **argv) {
         const double ts = now_sec();
         int tok = sampler_sample(&smp, logits, nv, sbuf);
         t_sampling += now_sec() - ts;
+        if (force && (fscanf(force, "%d", &tok) != 1 || tok < 0 || tok >= nv)) die("%s: no token id for generated token %d", force_path, n_gen);
         if (!a.ignore_eos && tokenizer_is_eog(tk, tok)) break;
         sampler_accept(&smp, tok);
         if (!a.fill_context) {

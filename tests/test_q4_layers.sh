@@ -16,7 +16,9 @@ if [ ! -f "$model" ] || [ ! -f "$oracle/SHA256SUMS" ]; then
     exit 77
 fi
 . "$here/isolate_config.sh"
-work=$build/q4_layers_work
+# A second model's oracle (oracle-gsq) gets its own work directory.
+tag=$(basename "$oracle" | sed 's/^oracle//')
+work=$build/q4_layers_work$tag
 rm -rf "$work"
 mkdir -p "$work"
 # Always built from the current source into the work directory (as tests/test_ref_compare.sh does): a binary left in the build directory by an older source must never judge a run.

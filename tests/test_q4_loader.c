@@ -274,6 +274,12 @@ int main(int argc, char **argv) {
 
     // ---- the weight types of the GSQ-RCO IQ3_S file
     broken("an expert type in a dense matrix", (q4opts){.low_dense = 1}, NULL, "ffn_gate_shexp.weight has weight type IQ2_S (22)");
+    // a type that a supported file uses in some dense role only is refused in the others
+    broken("Q4_K beta-alpha", (q4opts){.wrong_role = 1}, NULL, "ssm_beta_alpha.weight has weight type Q4_K (12)");
+    broken("Q4_K shared expert in the trunk", (q4opts){.wrong_role = 2}, NULL, "blk.1.ffn_gate_shexp.weight has weight type Q4_K (12)");
+    broken("BF16 hyper-connection matrix", (q4opts){.wrong_role = 3}, NULL, "blk.1.hc_attn_up.weight has weight type BF16 (30)");
+    broken("IQ4_XS attention keys", (q4opts){.wrong_role = 4}, NULL, "blk.3.attn_k.weight has weight type IQ4_XS (23)");
+    broken("IQ4_XS shared expert in the MTP block", (q4opts){.wrong_role = 5}, NULL, "blk.4.ffn_gate_shexp.weight has weight type IQ4_XS (23)");
     {
         q4write(work, "gsq", &(q4opts){.gsq = 1}, path, NULL);
         const int ok = checked(path, err, sizeof err);

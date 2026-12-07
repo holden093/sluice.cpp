@@ -148,6 +148,7 @@ struct model {
     size_t embd_row;
     uint32_t embd_type; // the type of token_embd (Q8_0 or, for qwen4exp, Q5_K or BF16): quant_decode_row
     uint32_t ple_type;  // the type of the n-gram table's rows (IQ4_NL or BF16)
+    uint32_t ple_conv_type; // the type of the n-gram conv weights (F16 or BF16): with BF16 the conv's inputs are rounded to BF16
 
     layer *layers;
     float *output_norm;

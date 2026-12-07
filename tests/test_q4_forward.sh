@@ -27,16 +27,33 @@ case $which in
     20k) p=p20k; ngen=4; ub=512; factor=2; noise=("$oracle/p20ku" "$oracle/p20kt128") ;;
     *) echo "short, long, 8k or 20k"; exit 2 ;;
 esac
+# An oracle whose noise runs leave the reference's greedy tokens early has a shorter comparison set (p1314g3: the GSQ file's long prompt with 3 tokens, before the near tie
+# that both noise kernels flip); otherwise their "noise" would compare other inputs and bound nothing.
+if [ "$which" = long ] && [ -f "$oracle/p1314g3.logits" ]; then
+    p=p1314g3; ngen=3; noise=("$oracle/p1314g3u" "$oracle/p1314g3t128")
+fi
 nprompt=$(wc -w < "$oracle/$p.ids")
 calls=$(python3 -I -c "
 n, ub, g = $nprompt, $ub, $ngen
 print(','.join([str(min(ub, n - i)) for i in range(0, n, ub)] + ['1'] * g))")
 nctx=$((nprompt + ngen + 64))
-work=$build/q4_forward_$which
+# A second model's oracle (oracle-gsq) gets its own work directory.
+tag=$(basename "$oracle" | sed 's/^oracle//')
+work=$build/q4_forward_$which$tag
 rm -rf "$work"
 mkdir -p "$work"
-dumpenv=()
-if [ "$sets" = 1 ]; then dumpenv=(SLUICE_TEST_DUMP_IDX="$work/eng.sel"); fi
+# sluice continues with the reference's own greedy tokens (the argmax of each of its logit vectors), so every position is computed from the same inputs as the reference's:
+# one near tie that flips then counts as one top token, and does not turn all later positions into other computations.
+python3 -I - "$oracle/$p.logits" "$ngen" "$work/tokens.ids" <<'PY'
+import array, sys
+with open(sys.argv[1], "rb") as f, open(sys.argv[3], "w") as out:
+    for i in range(int(sys.argv[2])):
+        a = array.array("f")
+        a.frombytes(f.read(248320 * 4))
+        out.write("%d\n" % max(range(len(a)), key=a.__getitem__))
+PY
+dumpenv=(SLUICE_TEST_FORCE_TOKENS="$work/tokens.ids")
+if [ "$sets" = 1 ]; then dumpenv+=(SLUICE_TEST_DUMP_IDX="$work/eng.sel"); fi
 # Always built from the current source into the work directory (as tests/test_ref_compare.sh does): a binary left in the build directory by an older source must never judge a run.
 ${CXX_REF:-g++} -O2 -std=c++17 "$repo/tools/ref_compare.cpp" -o "$work/ref_compare"
 env "${dumpenv[@]}" "$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n "$ngen" --temp 0 --ignore-eos -b "$ub" -c "$nctx" --cache-mib 12288 \

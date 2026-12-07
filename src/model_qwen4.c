@@ -175,7 +175,8 @@ typedef struct {
 } conv_ple_ctx;
 
 // Depthwise causal conv over the tokens, dilated by the n-gram size: out[t] = sum_k w[k] * x[t - (K - 1 - k) * dilation], the history of the earlier batches in front.
-// The weights are half precision (F16, converted to float at load), the inputs and the sum float: measured against the oracle, the reference's product is float too (rounding the inputs to half precision first deviates by 6e-9 in 1 - cosine, 1e-14 without). Also: the new history (the last hist columns of
+// The weights are half precision, converted to float at load. As in ggml's matrix product, the inputs follow the weights' type: float for F16 weights (rounding them to half precision
+// first deviates from the oracle by 6e-9 in 1 - cosine, 1e-14 without), rounded to BF16 for BF16 weights (without it the GSQ file's oracle is off by 5e-7); the history stays float. Also: the new history (the last hist columns of
 // history + batch) and the rollback points (the history after the first n - k tokens, for k = 1..n_keep).
 static void ple_conv_task(void *arg, int task, int thread) {
     (void)thread;
@@ -185,20 +186,31 @@ static void ple_conv_task(void *arg, int task, int thread) {
     const size_t stride = (size_t)ch * (size_t)H; // floats of one history
     const int c0 = task * 64, c1 = c0 + 64 < ch ? c0 + 64 : ch;
     float *pad = xmalloc(((size_t)H + (size_t)n) * sizeof(float));
+    const int bf16 = m->ple_conv_type == T_BF16;
+    float *rounded = bf16 ? xmalloc(((size_t)H + (size_t)n) * sizeof(float)) : NULL;
+    uint16_t *half = bf16 ? xmalloc(((size_t)H + (size_t)n) * sizeof(uint16_t)) : NULL;
     for (int cc = c0; cc < c1; cc++) {
         float *hist = m->ple_hist + (size_t)cc * (size_t)H;
         memcpy(pad, hist, (size_t)H * sizeof(float));
         for (int t = 0; t < n; t++) pad[H + t] = c->x[(size_t)t * (size_t)ch + (size_t)cc]; // the state keeps the normalized values as floats
         const float *w = c->l->ple_conv + (size_t)cc * (size_t)K;
+        const float *x = pad;
+        if (bf16) {
+            quant_input(T_BF16, pad, half, H + n);
+            quant_decode_row(T_BF16, half, rounded, H + n);
+            x = rounded;
+        }
         for (int t = 0; t < n; t++) {
             float sum = 0;
-            for (int k = 0; k < K; k++) sum += w[k] * pad[t + k * dil];
+            for (int k = 0; k < K; k++) sum += w[k] * x[t + k * dil];
             c->out[(size_t)t * (size_t)ch + (size_t)cc] = sum;
         }
         for (int k = 1; k <= c->n_keep; k++) memcpy(m->ple_snap + (size_t)(k - 1) * stride + (size_t)cc * (size_t)H, pad + (n - k), (size_t)H * sizeof(float));
         memcpy(hist, pad + n, (size_t)H * sizeof(float));
     }
     free(pad);
+    free(rounded);
+    free(half);
 }
 
 // build_ple: the layer's input residual gets the n-gram embedding's contribution. See src/model_ple.h for the rows.

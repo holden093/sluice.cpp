@@ -13,10 +13,15 @@ if [ ! -f "$model" ] || [ ! -f "$oracle/$p.mtp" ] || [ ! -f "$oracle/${p}u.mtp" 
     exit 77
 fi
 . "$here/isolate_config.sh"
-work=$build/q4_mtp_$which
+# As in test_q4_forward.sh: a shorter set when the noise run leaves the reference's greedy tokens (3 tokens instead of 4).
+n=4
+if [ "$which" = long ] && [ -f "$oracle/p1314g3.mtp" ]; then p=p1314g3; n=3; fi
+# A second model's oracle (oracle-gsq) gets its own work directory.
+tag=$(basename "$oracle" | sed 's/^oracle//')
+work=$build/q4_mtp_$which$tag
 rm -rf "$work"
 mkdir -p "$work"
-"$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n 4 --temp 0 --ignore-eos -c 4096 --cache-mib 12288 --dump-mtp "$work/eng.mtp" > "$work/run.log" 2>&1
+"$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n "$n" --temp 0 --ignore-eos -c 4096 --cache-mib 12288 --dump-mtp "$work/eng.mtp" > "$work/run.log" 2>&1
 python3 -I "$here/compare_mtp_q4.py" "$work/eng.mtp" "$oracle/$p.mtp" "$oracle/${p}u.mtp" | tee "$work/cmp.log"
 tail -1 "$work/cmp.log" | grep -q PASS || { echo "q4_mtp ($which): FAIL"; exit 1; }
 echo "q4_mtp ($which): PASS"
