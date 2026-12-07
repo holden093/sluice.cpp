@@ -42,6 +42,9 @@ foreach(t test_server test_server_main test_request test_api_main)
     target_link_libraries(${t} PRIVATE sluice_server_core)
 endforeach()
 
+# test_server watches bind() and keeps every address on loopback (tests/server/test_server.c)
+target_link_options(test_server PRIVATE -Wl,--wrap=bind)
+
 add_test(NAME server_unit COMMAND test_server ${CMAKE_BINARY_DIR}/server_unit_work)
 add_test(NAME server_client COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_server_client.py $<TARGET_FILE:test_server_main> ${CMAKE_BINARY_DIR}/server_client_work)
 add_test(NAME server_request COMMAND test_request)

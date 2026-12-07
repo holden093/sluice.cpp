@@ -90,6 +90,7 @@ struct srv {
     srv_conn **fd_conn;
     long long accept_paused_until;
     int watch_fd;
+    int open_bind;  // TCP is not on loopback
 };
 
 static long long now_ms(void) {
@@ -162,6 +163,11 @@ static int out_add(srv_conn *c, const void *p, size_t n) {
 
 static const char *reason(int status) { return llhttp_status_name((llhttp_status_t)status); }
 
+static void report(const srv_conn *c, int status) {
+    if (c->s->cfg.observe)
+        c->s->cfg.observe(c->s->cfg.user, c->headers_done ? c->text.p + c->target_at : "", status);
+}
+
 static void answer_done(srv_conn *c) {
     c->close_cb = NULL;
     c->streaming = 0;
@@ -185,6 +191,7 @@ int srv_respond(srv_conn *c, int status, const char *content_type, const char *e
         return -1;
     if (out_add(c, extra_headers, extra) || out_add(c, "\r\n", 2)) return -1;
     if (!c->head && out_add(c, body, len)) return -1;
+    report(c, status);
     answer_done(c);
     return 0;
 }
@@ -201,6 +208,7 @@ int srv_sse_start(srv_conn *c) {
     c->state = WAITING;
     c->streaming = 1;
     c->last_event = now_ms();
+    report(c, 200);
     flush(c);
     return c->state == DEAD ? -1 : 0;
 }
@@ -392,6 +400,30 @@ static int origin_allowed(const srv *s, const char *value) {
     return name_listed(s, value, name);
 }
 
+// The time taken depends on the length that was sent, not on how much of the key was right.
+static int same_key(const char *key, const char *given, size_t n) {
+    size_t len = strlen(key);
+    unsigned diff = n != len;
+    for (size_t i = 0; i < n; i++) diff |= (unsigned char)(given[i] ^ key[i % len]);
+    return !diff;
+}
+
+// "Authorization: Bearer KEY"
+static int key_sent(const srv_conn *c) {
+    int n;
+    const char *v = header(c, "Authorization", &n);
+    if (n != 1 || strncasecmp(v, "Bearer ", 7)) return 0;
+    v += 7 + strspn(v + 7, " ");
+    size_t len = strlen(v);
+    while (len && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+    return same_key(c->s->cfg.api_key, v, len);
+}
+
+// GET and HEAD /health need no key, so that a start-up probe works without one
+static int open_to_all(const llhttp_t *p, const char *target) {
+    return (p->method == HTTP_GET || p->method == HTTP_HEAD) && strcspn(target, "?") == 7 && !strncmp(target, "/health", 7);
+}
+
 static int on_headers_complete(llhttp_t *p) {
     srv_conn *c = p->data;
     c->headers_done = 1;
@@ -416,6 +448,9 @@ static int on_headers_complete(llhttp_t *p) {
     if (c->tcp && origin && (n > 1 || !origin_allowed(c->s, origin)))
         return fail(c, 403, "invalid_request", "This server does not take requests from that web page.",
                     "Use a page on localhost, or add its name to the server's allowed_hosts setting.");
+    if (c->tcp && c->s->cfg.api_key && !open_to_all(p, target) && !key_sent(c))
+        return fail(c, 401, "authentication", "The API key is missing or wrong.",
+                    "Send the header Authorization: Bearer followed by the key.");
     const char *te = header(c, "Transfer-Encoding", &n);
     if (te && (n > 1 || !c->http11 || !is_word(te, "chunked")))
         return fail(c, 400, "invalid_request", "This Transfer-Encoding is not supported.", "Send chunked or Content-Length.");
@@ -750,6 +785,12 @@ __attribute__((format(printf, 3, 4))) static int say(char *err, size_t n, const 
     return -1;
 }
 
+static int is_loopback(const struct sockaddr *a) {
+    if (a->sa_family == AF_INET) return ntohl(((const struct sockaddr_in *)(const void *)a)->sin_addr.s_addr) >> 24 == 127;
+    const struct in6_addr *six = &((const struct sockaddr_in6 *)(const void *)a)->sin6_addr;
+    return IN6_IS_ADDR_LOOPBACK(six) || (IN6_IS_ADDR_V4MAPPED(six) && six->s6_addr[12] == 127);
+}
+
 static int listen_tcp(srv *s, char *err, size_t errn) {
     const char *host = s->cfg.host;
     char port[16];
@@ -758,6 +799,14 @@ static int listen_tcp(srv *s, char *err, size_t errn) {
     if (s->cfg.port < 0 || s->cfg.port > 65535) return say(err, errn, "port %d is not between 0 and 65535", s->cfg.port);
     int e = getaddrinfo(host, port, &hints, &ai);
     if (e) return say(err, errn, "'%s' is not a numeric IP address: %s", host, gai_strerror(e));
+    s->open_bind = !is_loopback(ai->ai_addr);
+    if (s->open_bind && !s->cfg.api_key && !s->cfg.allow_open_bind) {
+        freeaddrinfo(ai);
+        return say(err, errn,
+                   "refusing to listen on %s without an API key: other machines on the network could use the server. Set an "
+                   "API key, or set allow_open_bind to start without one",
+                   host);
+    }
     int fd = socket(ai->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1;
     struct sockaddr_storage got;
     socklen_t got_len = sizeof got;
@@ -850,6 +899,10 @@ srv *srv_create(const srv_config *cfg, char *err, size_t errn) {
         say(err, errn, "the server configuration is incomplete: a handler, a listener, limits and timeouts are needed");
         return NULL;
     }
+    if (cfg->api_key && !*cfg->api_key) {
+        say(err, errn, "the api_key is empty: give a key, or none at all");
+        return NULL;
+    }
     srv *s = calloc(1, sizeof *s);
     if (!s) {
         say(err, errn, "out of memory");
@@ -864,6 +917,12 @@ srv *srv_create(const srv_config *cfg, char *err, size_t errn) {
     if (!s->conns || !s->fds || !s->fd_conn) {
         say(err, errn, "out of memory");
     } else if ((!cfg->host || listen_tcp(s, err, errn) == 0) && (!cfg->unix_path || listen_unix(s, err, errn) == 0)) {
+        if (s->open_bind)
+            fprintf(cfg->log ? cfg->log : stderr,
+                    "warning: listening on %s port %d: other machines on the network can reach this server, and the "
+                    "traffic is not encrypted. %s\n",
+                    cfg->host, s->port,
+                    cfg->api_key ? "They need the API key." : "Anyone who reaches it can use it. Set an API key.");
         return s;
     }
     srv_destroy(s);

@@ -3,6 +3,7 @@
 // the engine's last event for it.
 #include "api.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,16 @@ typedef struct sub {
     struct sub *next;
 } sub;
 
+// the endpoints, in the order of the routes; "other" is every other target
+static const char *const endpoints[] = {"/v1/chat/completions", "/health",          "/v1/models", "/v1/sluice/status",
+                                        "/v1/sluice/events",    "/metrics",         "other"};
+#define N_ENDPOINTS 7
+// the statuses that the server sends; 0 is any other
+static const int codes[] = {200, 400, 401, 403, 404, 405, 408, 413, 415, 421, 429, 431, 500, 503, 0};
+#define N_CODES 15
+
+static int endpoint_of(const char *target);
+
 struct api {
     engine *e;
     int max_queue, n_queue;
@@ -55,6 +66,8 @@ struct api {
     int n_subs;
     long long next_check;
     unsigned long long count;
+    unsigned long long requests[N_ENDPOINTS][N_CODES];
+    unsigned long long generated_tokens, prompt_tokens, cached_tokens;
 };
 
 static long long now_ms(void) {
@@ -601,20 +614,69 @@ static void publish(api *a) {
     free(status);
 }
 
+// ---- metrics (the Prometheus text format)
+
+__attribute__((format(printf, 2, 3))) static int line(text *t, const char *fmt, ...) {
+    char s[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s, sizeof s, fmt, ap);
+    va_end(ap);
+    return text_add(t, s);
+}
+
+static int family(text *t, const char *name, const char *type, const char *help) {
+    return line(t, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, type);
+}
+
+static void metrics(api *a, srv_conn *c) {
+    engine_status st;
+    engine_get_status(a->e, &st);
+    int events = 0;
+    for (const sub *s = a->subs; s; s = s->next) events += s->conn != NULL;
+    text t = {0};
+    int bad = family(&t, "sluice_requests_total", "counter", "Requests answered, by endpoint and HTTP status.");
+    for (int e = 0; e < N_ENDPOINTS; e++)
+        for (int i = 0; i < N_CODES; i++) {
+            char code[16] = "other";
+            if (codes[i]) snprintf(code, sizeof code, "%d", codes[i]);
+            if (a->requests[e][i])
+                bad |= line(&t, "sluice_requests_total{endpoint=\"%s\",code=\"%s\"} %llu\n", endpoints[e], code,
+                            a->requests[e][i]);
+        }
+    bad |= family(&t, "sluice_queue_length", "gauge", "Requests waiting behind the running one.");
+    bad |= line(&t, "sluice_queue_length %d\n", a->n_queue);
+    bad |= family(&t, "sluice_active_streams", "gauge", "Open event streams: chat answers and status streams.");
+    bad |= line(&t, "sluice_active_streams{kind=\"chat\"} %d\n", a->running && a->running->conn && a->running->streaming);
+    bad |= line(&t, "sluice_active_streams{kind=\"events\"} %d\n", events);
+    const struct {
+        const char *name, *help;
+        unsigned long long value;
+    } tokens[] = {
+        {"sluice_generated_tokens_total", "Tokens generated, counted when a request ends.", a->generated_tokens},
+        {"sluice_prompt_tokens_total", "Prompt tokens, counted when a request ends.", a->prompt_tokens},
+        {"sluice_cached_tokens_total", "Prompt tokens that were reused.", a->cached_tokens},
+    };
+    for (int i = 0; i < 3; i++)
+        bad |= family(&t, tokens[i].name, "counter", tokens[i].help) | line(&t, "%s %llu\n", tokens[i].name, tokens[i].value);
+    bad |= family(&t, "sluice_engine_state", "gauge", "1 for the state of the server, 0 for the others.");
+    static const char *const states[] = {"starting", "loading", "ready", "busy", "cache_released"};
+    for (int i = 0; i < 5; i++)
+        bad |= line(&t, "sluice_engine_state{state=\"%s\"} %d\n", states[i], !strcmp(states[i], state_name(a, st.state)));
+    if (bad)
+        srv_respond_error(c, 500, "server_error", "The server is out of memory.", "Try again later.");
+    else
+        srv_respond(c, 200, "text/plain; version=0.0.4; charset=utf-8", NULL, t.p, t.len);
+    free(t.p);
+}
+
 // ---- routing and the loop
 
 void api_handle(srv_conn *c, const srv_request *r, void *user) {
     api *a = user;
-    size_t n = strcspn(r->target, "?");
-    static const struct {
-        const char *path, *allow;
-    } routes[] = {
-        {"/v1/chat/completions", "POST"}, {"/health", "GET, HEAD"},     {"/v1/models", "GET, HEAD"},
-        {"/v1/sluice/status", "GET, HEAD"}, {"/v1/sluice/events", "GET"},
-    };
-    int route = -1;
-    for (int i = 0; i < 5; i++)
-        if (strlen(routes[i].path) == n && !strncmp(routes[i].path, r->target, n)) route = i;
+    static const char *const allow_of[] = {"POST", "GET, HEAD", "GET, HEAD", "GET, HEAD", "GET", "GET, HEAD"};
+    int route = endpoint_of(r->target);
+    if (route == N_ENDPOINTS - 1) route = -1;
     if (route < 0) {
         srv_respond_error(c, 404, "not_found", "No such endpoint.", "See docs/dev/server-api.md for the endpoints.");
         return;
@@ -626,7 +688,7 @@ void api_handle(srv_conn *c, const srv_request *r, void *user) {
         char allow[32];
         char *body = srv_error_json("method_not_allowed", "This endpoint does not take this HTTP method.",
                                     "Use the method in the Allow header.", &len);
-        snprintf(allow, sizeof allow, "Allow: %s\r\n", routes[route].allow);
+        snprintf(allow, sizeof allow, "Allow: %s\r\n", allow_of[route]);
         srv_respond(c, 405, "application/json", allow, body, body ? len : 0);
         free(body);
         return;
@@ -636,8 +698,23 @@ void api_handle(srv_conn *c, const srv_request *r, void *user) {
     case 1: health(a, c); break;
     case 2: respond_json(c, models_json(a)); break;
     case 3: respond_json(c, status_json(a)); break;
-    default: subscribe(a, c); break;
+    case 4: subscribe(a, c); break;
+    default: metrics(a, c); break;
     }
+}
+
+static int endpoint_of(const char *target) {
+    size_t n = strcspn(target, "?");
+    for (int i = 0; i < N_ENDPOINTS - 1; i++)
+        if (strlen(endpoints[i]) == n && !strncmp(endpoints[i], target, n)) return i;
+    return N_ENDPOINTS - 1;
+}
+
+void api_observe(void *user, const char *target, int status) {
+    api *a = user;
+    int code = 0;
+    while (code < N_CODES - 1 && codes[code] != status) code++;
+    a->requests[endpoint_of(target)][code]++;
 }
 
 void api_pump(api *a) {
@@ -648,6 +725,11 @@ void api_pump(api *a) {
         if (ev.type != ENG_DONE && ev.type != ENG_ERROR) {
             if (j->conn) add_piece(j, &ev);
             continue;
+        }
+        if (ev.type == ENG_DONE) {
+            a->generated_tokens += (unsigned long long)ev.completion_tokens;
+            a->prompt_tokens += (unsigned long long)ev.prompt_tokens;
+            a->cached_tokens += (unsigned long long)ev.cached_tokens;
         }
         if (j->conn) {
             if (ev.type == ENG_ERROR)

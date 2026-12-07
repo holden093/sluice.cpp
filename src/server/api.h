@@ -1,7 +1,7 @@
 // The endpoints of docs/dev/server-api.md over the transport (server.h) and an engine (engine.h): one running request, a
 // bounded queue, and the status stream.
 //
-// Use: api_create; srv_create with handler = api_handle and user = the api; srv_watch(server, engine_fd(engine)); then loop
+// Use: api_create; srv_create with handler = api_handle, observe = api_observe and user = the api; srv_watch(server, engine_fd(engine)); then loop
 // srv_poll(server, api_wait_ms(api)) and api_pump(api). To end: srv_destroy, engine_destroy, api_destroy, in this order
 // (the engine reads the running request until it is destroyed).
 #ifndef SLUICE_SERVER_API_H
@@ -18,6 +18,8 @@ typedef struct api api;
 // queue: how many requests may wait behind the running one (0 to API_MAX_QUEUE). NULL if it is out of range or no memory.
 api *api_create(engine *e, int queue);
 void api_handle(srv_conn *c, const srv_request *r, void *user);
+// For srv_config.observe: counts the answers for GET /metrics.
+void api_observe(void *user, const char *target, int status);
 // Passes on what the engine has produced, starts the next request, sends status changes.
 void api_pump(api *a);
 // How long srv_poll may wait before api_pump has timed work to do; -1 for no limit.

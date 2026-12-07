@@ -25,15 +25,15 @@ ctest --test-dir build-server --output-on-failure
 
 | Test | What it checks |
 |---|---|
-| `server_unit` | The transport: HTTP parsing, limits, timeouts, streams, the Unix socket, the `Host` and `Origin` checks. |
+| `server_unit` | The transport: HTTP parsing, limits, timeouts, streams, the Unix socket, the `Host` and `Origin` checks, the API key, the listening address. |
 | `server_client` | The transport, seen by the HTTP client of Python. |
 | `server_request` | Reading and checking the body of a chat request. |
-| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, streams, the queue, cancel, status. |
+| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, streams, the queue, cancel, status, metrics, the API key. |
 | `names`, `doc_links` | The checks of the whole repository for old names and for broken links. |
 
 To find a test that fails only sometimes, run each one many times: `ctest --test-dir build-server -R server_ --repeat until-fail:20`.
 
-The tests listen on free ports of `127.0.0.1`. Their Unix sockets are inside the build directory.
+The tests listen on free ports of `127.0.0.1`. One case of `server_api` starts on `0.0.0.0` with an API key and stops at once. No test listens beyond loopback without a key: `server_unit` replaces such an address with loopback inside the call to `bind()`, and `server_api` uses `192.0.2.1`, an address that no machine has. Their Unix sockets are inside the build directory.
 
 ## The stand-in engine
 
@@ -46,7 +46,7 @@ build-server/test_api_main --port 8080
 curl -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"hello"}]}' http://localhost:8080/v1/chat/completions
 ```
 
-It takes `--port`, `--unix PATH`, `--queue N` and `--load-ms N` (answer "loading" for N milliseconds).
+It takes `--port`, `--unix PATH`, `--queue N`, `--load-ms N` (answer "loading" for N milliseconds), `--host ADDR`, `--api-key-file FILE` (the key is the first line of the file) and `--allow-open-bind 1`.
 
 ## Who can use the server on TCP
 
@@ -61,3 +61,15 @@ Web pages in your browser can reach addresses on your own machine. The server th
 The server never sends CORS headers. A page from another origin therefore cannot read an answer, and the browser does not send its JSON request.
 
 `allowed_hosts` is a field of `srv_config` in [server.h](../../src/server/server.h). It is empty by default. It extends the names for the `Host` and the `Origin` check, for a server that listens on another address. Give names without a port, and put an IPv6 address in brackets. There is no command-line option or config key for it yet.
+
+## API key and listening address
+
+These are fields of `srv_config` too.
+
+| Field | Meaning |
+|---|---|
+| `api_key` | When set, TCP requests need `Authorization: Bearer KEY`, except `GET` and `HEAD /health`. Not on the Unix socket. |
+| `allow_open_bind` | Allows an address that is not loopback without an API key. Off by default. |
+| `log` | Gets the warning that is printed for an address that is not loopback. Standard error by default. |
+
+On such an address, clients also send a `Host` name that must be in `allowed_hosts`.

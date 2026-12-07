@@ -2,7 +2,7 @@
 
 **Draft until E7.** E7 is the planned work that adds the server. There is no server program yet, and the model cannot be used over HTTP today. E7 implements this page and can change it. Items marked **proposed** are not decided.
 
-One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints and the queue. It does not have `/v1/completions`, `/metrics`, `/v1/sluice/cancel`, the API key, or the options of a server program.
+One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue and the API key. It does not have `/v1/completions`, `/v1/sluice/cancel`, or the options of a server program.
 
 ## Purpose and scope
 
@@ -13,7 +13,17 @@ This page is the contract between two programs:
 
 E7 adds `sluice-server` as a separate program. `sluice` stays as it is. The project name, the `SLUICE_*` settings and `~/.config/sluice` do not change.
 
-The server listens on `127.0.0.1:8080` by default. You can change the host and the port with `--host` and `--port`. `127.0.0.1` is the loopback address: only programs on the same machine can reach it. Another address must be given explicitly. The server then prints a warning if it has no API key. An API key is a secret that a client sends with each request. The server reads it from a file (`--api-key-file`), never from the command line. The client sends it as `Authorization: Bearer KEY`.
+The server listens on `127.0.0.1:8080` by default. You can change the host and the port with `--host` and `--port`. `127.0.0.1` is the loopback address: only programs on the same machine can reach it. Another address must be given explicitly.
+
+### API key
+
+An API key is a secret that a client sends with each request, as `Authorization: Bearer KEY`. There is none by default. The server will read it from a file (`--api-key-file`), never from the command line.
+
+With a key set, every request on TCP needs it, except `GET /health` and `HEAD /health`. A request without it, or with a wrong one, gets status 401. Every 401 answer has the header `WWW-Authenticate: Bearer`. The Unix socket does not ask for the key: file permissions already decide who can use it.
+
+### Listening on another address
+
+An address that is not loopback lets other machines reach the server. The server prints one warning at start. It refuses to start on such an address without an API key, unless the setting `allow_open_bind` is on. The traffic is not encrypted.
 
 ### Unix socket
 
@@ -173,7 +183,25 @@ The list holds the model and one entry for each preset.
 ## Other endpoints
 
 - `POST /v1/completions`: completes a plain text prompt, without the chat template. For tools that need it.
-- `GET /metrics`: counters in the Prometheus text format (a common format for monitoring): speeds, queue length, cache hit rate, bytes read from the SSD, memory use and requests by status.
+- `GET /metrics`: counters in the Prometheus text format (a common format for monitoring). See below.
+
+## GET /metrics
+
+The same rules as for the other endpoints apply: the browser rules and the API key. The answer is `text/plain; version=0.0.4`.
+
+| Name | Type | Meaning |
+|---|---|---|
+| `sluice_requests_total{endpoint,code}` | counter | Requests answered. `endpoint` is one of the paths on this page, or `other`. `code` is the HTTP status. A request refused before its path was read counts as `other`. A request whose client left before the answer is not counted. A stream counts when it starts. |
+| `sluice_queue_length` | gauge | Requests waiting. |
+| `sluice_active_streams{kind}` | gauge | Open streams: `chat` (a streamed answer) and `events` (status streams). |
+| `sluice_generated_tokens_total` | counter | Tokens generated. |
+| `sluice_prompt_tokens_total` | counter | Prompt tokens. |
+| `sluice_cached_tokens_total` | counter | Prompt tokens that were reused. |
+| `sluice_engine_state{state}` | gauge | 1 for the present state (`starting`, `loading`, `ready`, `busy`, `cache_released`), 0 for the others. |
+
+The token counters grow when a request ends. A request that ends with an error adds nothing.
+
+The values come from the engine. Today that is the stand-in engine. The adapter for the real engine will supply them, and can add speeds, the cache hit rate, bytes read from the SSD and memory use.
 
 ## sluice extensions
 
@@ -247,7 +275,7 @@ Every error has this shape. It is OpenAI's error object with one more field, `hi
 |---|---|---|
 | 400 | `invalid_request` | Bad JSON, a missing field or a value that is not allowed. |
 | 400 | `context_full` | The prompt and `max_tokens` do not fit the context. |
-| 401 | `authentication` | The API key is missing or wrong. |
+| 401 | `authentication` | On TCP, the API key is missing or wrong. |
 | 403 | `invalid_request` | On TCP, the `Origin` header names a web page that the server does not take requests from. |
 | 404 | `not_found` | No such endpoint. |
 | 405 | `method_not_allowed` | The endpoint does not take this HTTP method. The `Allow` header lists the methods. |
@@ -301,7 +329,6 @@ Start it with `--port 8080` (its own default port is 9931), `--jinja` (on by def
 
 | Question | Recommendation |
 |---|---|
-| Must a server on an address other than loopback have an API key? | Yes: refuse to start without one. The current plan only warns. |
 | Does the server need encryption (TLS)? | No. Put a reverse proxy (a server in front) before it for remote use. |
 | More than one conversation at a time? | Not in version 1. Later, saved conversations on disk can make switching fast without a second slot. |
 | Does the chat template drop the thinking of earlier turns? If so, a new user turn cannot reuse all computed tokens. | E7 measures this with the Qwen4 template. The client sends `reasoning_content` back in every case, and the server decides what to render. |

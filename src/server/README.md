@@ -7,7 +7,7 @@ The part of the planned `sluice-server` that does not need the model. The HTTP c
 | `server.h`, `server.c` | Transport: one `poll()` loop, HTTP/1.1 on a TCP address and a Unix socket, limits, SSE. |
 | `json.h`, `json.c` | The error object. |
 | `request.h`, `request.c` | Reads and checks the body of a chat request. |
-| `api.h`, `api.c` | The endpoints, one running request, the queue, the status stream. |
+| `api.h`, `api.c` | The endpoints, one running request, the queue, the status stream, the metrics. |
 | `engine.h` | What the server needs from an engine. |
 | `engine_stub.h`, `engine_stub.c` | A stand-in engine with fixed replies, for tests. `engine_stub.h` lists the words that choose a reply. |
 
@@ -38,6 +38,12 @@ On TCP, the server accepts these values: `localhost`, `127.0.0.1` and `[::1]`. E
 The setting `allowed_hosts` in `srv_config` adds names to the list. It is empty by default. Use it when you listen on another address: give the name or address that clients use, without a port. Put an IPv6 address in brackets.
 
 On the Unix socket, the server does not check the value. File permissions control who can connect.
+
+## API key and listening address
+
+`srv_config.api_key`: when set, every TCP request except `GET` and `HEAD /health` needs `Authorization: Bearer KEY` (status 401 otherwise). The comparison takes the same time however much of the key is right. The server never writes the key to its log or its answers. The Unix socket does not ask for it.
+
+An address that is not loopback prints one warning to `srv_config.log`. Without a key the server refuses to start there, unless `srv_config.allow_open_bind` is set.
 
 ## Requests from web pages
 

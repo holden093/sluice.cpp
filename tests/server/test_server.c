@@ -37,6 +37,35 @@ static long long now_ms(void) {
     return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+// ---- bind() is wrapped (-Wl,--wrap=bind): this test never listens beyond loopback
+
+int __real_bind(int fd, const struct sockaddr *a, socklen_t n);
+int __wrap_bind(int fd, const struct sockaddr *a, socklen_t n);
+
+static int open_binds;  // calls that asked for an address other than loopback
+
+// Such an address is counted and replaced by loopback, so the code after bind() still runs.
+int __wrap_bind(int fd, const struct sockaddr *a, socklen_t n) {
+    if (a->sa_family == AF_INET) {
+        struct sockaddr_in v4;
+        memcpy(&v4, a, sizeof v4);
+        if (ntohl(v4.sin_addr.s_addr) >> 24 != 127) {
+            open_binds++;
+            v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            return __real_bind(fd, (const struct sockaddr *)&v4, sizeof v4);
+        }
+    } else if (a->sa_family == AF_INET6) {
+        struct sockaddr_in6 v6;
+        memcpy(&v6, a, sizeof v6);
+        if (!IN6_IS_ADDR_LOOPBACK(&v6.sin6_addr)) {
+            open_binds++;
+            v6.sin6_addr = in6addr_loopback;
+            return __real_bind(fd, (const struct sockaddr *)&v6, sizeof v6);
+        }
+    }
+    return __real_bind(fd, a, n);
+}
+
 // ---- the server under test
 
 static int n_requests, n_closed;
@@ -379,6 +408,129 @@ static void test_watch_and_target(void) {
     CHECK(cl_wait(&c, s, "OPTIONS * []", 1));
     cl_close(&c);
     srv_destroy(s);
+}
+
+static char seen[2048];
+
+static void observe(void *user, const char *target, int status) {
+    (void)user;
+    size_t n = strlen(seen);
+    snprintf(seen + n, sizeof seen - n, "%d %.40s;", status, target);
+}
+
+// One request on fd, the whole answer into out.
+static void exchange(srv *s, int fd, const char *req, char *out, size_t n) {
+    client c = {.fd = fd};
+    cl_puts(&c, s, req);
+    cl_wait(&c, s, NULL, 0);
+    snprintf(out, n, "%.*s", (int)n - 1, c.in);
+    cl_close(&c);
+}
+
+static int tcp_status(srv *s, const char *head, const char *auth, char *out, size_t n) {
+    char req[600];
+    snprintf(req, sizeof req, "%s HTTP/1.1\r\nHost: x\r\n%sConnection: close\r\n\r\n", head, auth);
+    client c;
+    cl_open_tcp(&c, s);
+    exchange(s, c.fd, req, out, n);
+    int status = 0;
+    if (sscanf(out, "HTTP/1.1 %d ", &status) != 1) status = 0;
+    return status;
+}
+
+static void test_api_key(void) {
+    srv_config cfg = test_config();
+    cfg.api_key = "s3cret-key";
+    cfg.unix_path = "run/sluice/server.sock";
+    cfg.observe = observe;
+    mkdir("run", 0700);
+    srv *s = start(&cfg);
+    if (!CHECK(s)) return;
+    seen[0] = 0;
+    char out[4096];
+    static const struct {
+        const char *head, *auth;
+        int want;
+    } cases[] = {
+        {"GET /a", "Authorization: Bearer s3cret-key\r\n", 200},
+        {"GET /a", "authorization:   bEARER  s3cret-key  \r\n", 200},
+        {"GET /health", "", 200}, {"HEAD /health", "", 200}, {"GET /health?x=1", "", 200},
+        {"GET /health", "Authorization: Bearer wrong\r\n", 200},
+        {"GET /a", "", 401}, {"POST /health", "", 401}, {"GET /health/x", "", 401}, {"GET /healthz", "", 401},
+        {"OPTIONS /a", "", 401},
+        {"GET /a", "Authorization: Bearer wrong-key!\r\n", 401},
+        {"GET /a", "Authorization: Bearer s3cret-ke\r\n", 401},
+        {"GET /a", "Authorization: Bearer s3cret-keyx\r\n", 401},
+        {"GET /a", "Authorization: Bearer S3CRET-KEY\r\n", 401},
+        {"GET /a", "Authorization: Bearer\r\n", 401},
+        {"GET /a", "Authorization: Bearers3cret-key\r\n", 401},
+        {"GET /a", "Authorization: Basic s3cret-key\r\n", 401},
+        {"GET /a", "Authorization: s3cret-key\r\n", 401},
+        {"GET /a", "Authorization: Bearer s3cret-key\r\nAuthorization: Bearer s3cret-key\r\n", 401},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        int got = tcp_status(s, cases[i].head, cases[i].auth, out, sizeof out);
+        if (!check(got == cases[i].want, cases[i].auth, __LINE__)) printf("  %s: got %d\n", cases[i].head, got);
+        if (cases[i].want == 401)
+            CHECK(strstr(out, "WWW-Authenticate: Bearer\r\n") && strstr(out, "\"type\":\"authentication\"") &&
+                  strstr(out, "\"hint\":") && !strstr(out, "s3cret"));
+    }
+    // refused at the headers: no "100 Continue", no body wanted
+    client c;
+    cl_open_tcp(&c, s);
+    exchange(s, c.fd, "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n", out, sizeof out);
+    CHECK(!strncmp(out, "HTTP/1.1 401 ", 13));
+    exchange(s, connect_unix(cfg.unix_path), "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", out, sizeof out);
+    CHECK(!strncmp(out, "HTTP/1.1 200 ", 13));
+    // every answer is reported, with the target once it has been read
+    seen[0] = 0;
+    tcp_status(s, "GET /a?q", "", out, sizeof out);
+    tcp_status(s, "GET /b", "Authorization: Bearer s3cret-key\r\n", out, sizeof out);
+    exchange(s, connect_unix(cfg.unix_path), "nonsense\r\n\r\n", out, sizeof out);
+    exchange(s, connect_unix(cfg.unix_path), "GET /stream HTTP/1.0\r\n\r\n\r\n", out, 1);
+    if (!CHECK(!strncmp(seen, "401 /a?q;200 /b;400 ;200 /stream;", 33))) printf("  seen '%s'\n", seen);
+    srv_destroy(s);
+
+    cfg.api_key = "";
+    char err[256] = "";
+    CHECK(srv_create(&cfg, err, sizeof err) == NULL && strstr(err, "api_key"));
+}
+
+static void test_bind(void) {
+    static const struct {
+        const char *host, *key;
+        int open, starts, warns;
+    } cases[] = {
+        {"127.0.0.1", NULL, 0, 1, 0}, {"127.0.0.2", NULL, 0, 1, 0}, {"::1", NULL, 0, 1, 0},
+        {"0.0.0.0", NULL, 0, 0, 0}, {"::", NULL, 0, 0, 0},
+        {"0.0.0.0", NULL, 1, 1, 1}, {"0.0.0.0", "k3y-value", 0, 1, 1}, {"127.0.0.1", "k3y-value", 1, 1, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        srv_config cfg = test_config();
+        cfg.host = cases[i].host;
+        cfg.api_key = cases[i].key;
+        cfg.allow_open_bind = cases[i].open;
+        cfg.log = tmpfile();
+        char err[512] = "", said[1024] = "";
+        open_binds = 0;
+        srv *s = srv_create(&cfg, err, sizeof err);
+        // a refusal comes before bind(): no socket ever listens
+        int wanted = strncmp(cases[i].host, "127.", 4) && strcmp(cases[i].host, "::1") && cases[i].starts;
+        if (!check(open_binds == wanted, "bind() calls beyond loopback", __LINE__))
+            printf("  case %zu (%s): %d\n", i, cases[i].host, open_binds);
+        rewind(cfg.log);
+        size_t n = fread(said, 1, sizeof said - 1, cfg.log);
+        said[n] = 0;
+        fclose(cfg.log);
+        int ok = (s != NULL) == cases[i].starts && (n > 0) == cases[i].warns;
+        if (s == NULL) ok = ok && strstr(err, "allow_open_bind") && strstr(err, "API key");
+        if (cases[i].warns)
+            ok = ok && count(said, "\n") == 1 && strstr(said, "warning:") && strstr(said, cases[i].host) &&
+                 strstr(said, "network") && strstr(said, "not encrypted") && !strstr(said, "k3y") &&
+                 (cases[i].key != NULL) != (strstr(said, "Set an API key") != NULL);
+        if (!check(ok, cases[i].host, __LINE__)) printf("  case %zu: err '%s', log '%s'\n", i, err, said);
+        srv_destroy(s);
+    }
 }
 
 static void test_malformed(void) {
@@ -853,6 +1005,7 @@ int main(int argc, char **argv) {
         {"max_connections", test_max_connections}, {"unix_socket", test_unix_socket},
         {"config_and_json", test_config_and_json}, {"mutated_input", test_mutated_input}, {"host", test_host},
         {"watch_and_target", test_watch_and_target},
+        {"api_key", test_api_key}, {"bind", test_bind},
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = failures;

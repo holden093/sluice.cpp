@@ -9,6 +9,7 @@
 #define SLUICE_SERVER_H
 
 #include <stddef.h>
+#include <stdio.h>
 
 typedef struct srv srv;
 typedef struct srv_conn srv_conn;
@@ -43,8 +44,15 @@ typedef struct {
     int request_timeout_ms;     // from the first byte of a request to its last
     int write_timeout_ms;       // unsent bytes and no progress
     int sse_keepalive_ms;       // a comment line after this much silence in a stream
+    // The key that TCP requests must send as "Authorization: Bearer KEY" (all but GET and HEAD /health); NULL for none.
+    // Kept by the caller as long as the server lives. The Unix socket does not ask for it.
+    const char *api_key;
+    int allow_open_bind;        // permits a TCP address other than loopback without an api_key
+    FILE *log;                  // gets the start-up warning; NULL for stderr
+    // NULL, or told of every answer: its status and the request target, "" if the request was not read that far.
+    void (*observe)(void *user, const char *target, int status);
     srv_handler handler;
-    void *user;
+    void *user;                 // for handler and observe
 } srv_config;
 
 // 127.0.0.1:8080, no Unix socket, no handler, and the default limits.

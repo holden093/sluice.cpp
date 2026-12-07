@@ -167,7 +167,7 @@ def test_basic_endpoints(s, make):
         check(status == 405 and headers["Allow"] == allow, "405 for %s %s: %d" % (method, path, status))
         if method != "HEAD":
             error_of(json.loads(body), "method_not_allowed")
-    for path in ["/", "/v1/completions", "/metrics", "/v1/sluice/cancel", "/health/x"]:
+    for path in ["/", "/v1/completions", "/metrics/x", "/v1/sluice/cancel", "/health/x"]:
         status, _, body = get(conn, path)
         check(status == 404, "404 for %s" % path)
         error_of(json.loads(body), "not_found")
@@ -190,6 +190,11 @@ def test_answers(s, make):
     chunks, _, _ = chunks_of(events(conn, "hello there", stream_options={"include_usage": True}))
     check(chunks[-1]["choices"] == [] and all("usage" not in c for c in chunks[:-1]), "usage in the last chunk")
     usage_ok(chunks[-1]["usage"])
+    check(chunks[-2]["choices"][0]["finish_reason"] == "stop", "the usage chunk comes after the finish")
+    check(chunks[-1]["usage"]["completion_tokens"] > 0 and "cached_tokens" in chunks[-1]["usage"]["prompt_tokens_details"],
+          "usage fields")
+    chunks, _, _ = chunks_of(events(conn, "hello there", stream_options={"include_usage": False}))
+    check(all("usage" not in c and c["choices"] for c in chunks), "no usage chunk when false")
 
     ask(conn, "stub:reasoning", model="sluice:planner")
     status, _, body = answer(conn)
@@ -324,6 +329,153 @@ def test_browser_rules(s, make):
         check(send(dict(preflight, Origin="http://localhost:1"), "", method="OPTIONS")[0] == 405, "local preflight")
         time.sleep(0.05)
         check(not [x for x in s.log if "refused-" + tag in x], "a refused request reached the engine")
+
+
+SAMPLE = re.compile(r'^([a-z_]+)(?:\{([^}]*)\})? (\d+)$')
+
+
+def metrics(conn, headers={}):
+    """GET /metrics, parsed: {(name, labels): value}, with the format checked."""
+    conn.request("GET", "/metrics", headers=headers)
+    r = conn.getresponse()
+    body = r.read().decode()
+    check(r.status == 200 and r.getheader("Content-Type").startswith("text/plain; version=0.0.4"), "metrics %d" % r.status)
+    check(body.endswith("\n"), "a final newline")
+    types, out = {}, {}
+    for line in body[:-1].split("\n"):
+        if line.startswith("# TYPE "):
+            _, _, name, kind = line.split(" ")
+            check(name not in types and kind in ("counter", "gauge"), "TYPE %r" % line)
+            check(kind != "counter" or name.endswith("_total"), "counter name %r" % name)
+            types[name] = kind
+        elif not line.startswith("# HELP "):
+            m = SAMPLE.match(line)
+            check(m and m.group(1) in types, "sample without a TYPE: %r" % line)
+            labels = tuple(sorted(re.findall(r'([a-z_]+)="([^"]*)"', m.group(2) or "")))
+            check((m.group(1), labels) not in out, "twice: %r" % line)
+            out[m.group(1), labels] = int(m.group(3))
+    return out
+
+
+def test_metrics(s, make):
+    def value(m, name, **labels):
+        return m.get((name, tuple(sorted(labels.items()))), 0)
+
+    def requests(m, endpoint, code):
+        return value(m, "sluice_requests_total", endpoint=endpoint, code=str(code))
+
+    before = metrics(make())
+    conn = make()
+    ask(conn, "count these words")
+    usage = answer(conn)[2]["usage"]
+    ask(conn, "hello", stream=True)
+    conn.getresponse().read()
+    get(make(), "/nowhere/%d" % 7)
+    post(conn, "{")
+    check(answer(conn)[0] == 400, "400")
+    after = metrics(make())
+    delta = lambda f, *a, **k: f(after, *a, **k) - f(before, *a, **k)
+    chat = "/v1/chat/completions"
+    check(delta(requests, chat, 200) == 2 and delta(requests, chat, 400) == 1, "chat counts")
+    check(delta(requests, "other", 404) == 1 and delta(requests, "/metrics", 200) == 1, "other counts")
+    check(delta(value, "sluice_generated_tokens_total") > usage["completion_tokens"], "generated tokens")
+    check(delta(value, "sluice_prompt_tokens_total") > usage["prompt_tokens"], "prompt tokens")
+    check(delta(value, "sluice_cached_tokens_total") == 0, "one message, nothing cached")
+    post(conn, {"messages": [{"role": "user", "content": "a long enough first message"},
+                             {"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}]})
+    cached = answer(conn)[2]["usage"]["prompt_tokens_details"]["cached_tokens"]
+    last = metrics(make())
+    check(cached > 0 and value(last, "sluice_cached_tokens_total") - value(after, "sluice_cached_tokens_total") == cached,
+          "cached tokens")
+    check(value(last, "sluice_queue_length") == 0 and value(last, "sluice_active_streams", kind="chat") == 0, "idle")
+    states = {k[1][0][1]: v for k, v in last.items() if k[0] == "sluice_engine_state"}
+    check(states == {"starting": 0, "loading": 0, "ready": 1, "busy": 0, "cache_released": 0}, "state %r" % states)
+
+    running, waiting_one, watcher = make(), make(), make()
+    ask(running, "stub:forever metrics-" + make.__name__, stream=True)
+    r = running.getresponse()
+    check(r.read1(100), "streaming")
+    ask(waiting_one, "queued")
+    until(lambda: waiting(s) == 1, "queued")
+    watcher.request("GET", "/v1/sluice/events")
+    check(watcher.getresponse().status == 200, "events")
+    m = metrics(make())
+    check(value(m, "sluice_queue_length") == 1, "queue length")
+    check(value(m, "sluice_active_streams", kind="chat") == 1 and value(m, "sluice_active_streams", kind="events") == 1,
+          "active streams %r" % m)
+    check(value(m, "sluice_engine_state", state="busy") == 1, "busy")
+    watcher.sock.shutdown(socket.SHUT_RDWR)
+    watcher.close()
+    r.close()
+    running.close()
+    check(answer(waiting_one)[0] == 200, "the queued one")
+    until(lambda: value(metrics(make()), "sluice_active_streams", kind="events") == 0, "events stream not gone")
+
+
+KEY = "k-9f2c1a7e5b-secret"
+
+
+def test_key_and_bind(binary):
+    with open("key", "w") as f:
+        f.write(KEY + "\n")
+    s = Server(binary, "--unix", SOCK, "--api-key-file", "key")
+    try:
+        replies = []
+
+        def call(conn, method, path, headers={}, body=None):
+            conn.request(method, path, body=body, headers=headers)
+            r = conn.getresponse()
+            data = r.read()
+            replies.append(data + str(r.getheaders()).encode())
+            return r.status, data
+
+        good = {"Authorization": "Bearer " + KEY}
+        chat = json.dumps({"messages": [{"role": "user", "content": "keyed"}]})
+        json_type = {"Content-Type": "application/json"}
+        check(call(s.tcp(), "GET", "/health")[0] == 200, "/health needs no key")
+        for method, path, body in [("GET", "/v1/models", None), ("GET", "/v1/sluice/status", None), ("GET", "/metrics", None),
+                                   ("GET", "/v1/sluice/events", None), ("POST", "/v1/chat/completions", chat),
+                                   ("GET", "/nowhere", None)]:
+            for auth in ({}, {"Authorization": "Bearer " + KEY[:-1] + "x"}):
+                status, data = call(s.tcp(), method, path, dict(json_type, **auth), body)
+                check(status == 401, "%s %s without the key: %d" % (method, path, status))
+                error_of(json.loads(data), "authentication")
+        check(call(s.tcp(), "GET", "/v1/models", good)[0] == 200, "the key opens")
+        check(call(s.tcp(), "POST", "/v1/chat/completions", dict(json_type, **good), chat)[0] == 200, "chat with the key")
+        check(call(s.unix(), "POST", "/v1/chat/completions", json_type, chat)[0] == 200, "the socket needs no key")
+        m = metrics(s.tcp(), good)
+        check(m["sluice_requests_total", (("code", "401"), ("endpoint", "/v1/models"))] == 2, "401 counted %r" % m)
+        replies.append(str(m).encode())
+        s.stop()
+        check(not any(KEY[:-1].encode() in x for x in replies), "the key came back in an answer")
+        check(not any(KEY[:-1] in line for line in s.log), "the key is in the log: %r" % s.log)
+        check(not any("warning" in line for line in s.log), "a warning on loopback")
+    finally:
+        if s.p.poll() is None:
+            s.p.kill()
+
+    # No test may listen beyond loopback without a key, not even with a broken server. 192.0.2.1 is reserved for
+    # documentation (RFC 5737) and belongs to no machine: binding it fails, so nothing listens whatever the server does.
+    def run(*args):
+        p = subprocess.run([binary, "--port", "0", "--host", "192.0.2.1", *args], capture_output=True, text=True, timeout=10)
+        check(p.returncode == 1, "started on 192.0.2.1: %r" % p.stdout)
+        return p.stderr
+
+    said = run()
+    check("allow_open_bind" in said and "API key" in said and "cannot listen" not in said, "refusal: %r" % said)
+    said = run("--allow-open-bind", "1")  # past the refusal, to the bind that fails
+    check("cannot listen" in said and "allow_open_bind" not in said, "override: %r" % said)
+
+    # The real start on every address, with a key, stopped as soon as the warning is there.
+    s = Server(binary, "--host", "0.0.0.0", "--api-key-file", "key")
+    try:
+        line = s.wait_log("warning:")
+        s.stop()
+        check(sum("warning:" in x for x in s.log) == 1, "one warning")
+        check("0.0.0.0" in line and "Set an API key" not in line and KEY not in line, "warning %r" % line)
+    finally:
+        if s.p.poll() is None:
+            s.p.kill()
 
 
 def waiting(s):
@@ -511,7 +663,7 @@ def main():
             return s.unix()
 
         for make in (tcp, unix):
-            for test in (test_basic_endpoints, test_browser_rules, test_answers, test_errors, test_refused_start, test_cancel_within_a_piece, test_events):
+            for test in (test_basic_endpoints, test_browser_rules, test_answers, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_metrics):
                 test(s, make)
                 print("ok   %s %s" % (make.__name__, test.__name__), flush=True)
             test_queue_and_cancel(s, make, "queue-" + make.__name__)
@@ -554,6 +706,9 @@ def main():
     finally:
         if s.p.poll() is None:
             s.p.kill()
+
+    test_key_and_bind(binary)
+    print("ok   api key and bind")
 
 
 if __name__ == "__main__":

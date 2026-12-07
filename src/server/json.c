@@ -25,7 +25,9 @@ int srv_respond_error(srv_conn *c, int status, const char *type, const char *mes
                                    "\"hint\":\"See the server's log.\"}}";
     size_t len;
     char *body = srv_error_json(type, message, hint, &len);
-    int rc = srv_respond(c, status, "application/json", status == 429 ? "Retry-After: 1\r\n" : NULL,
+    int rc = srv_respond(c, status, "application/json", status == 429   ? "Retry-After: 1\r\n"
+                         : status == 401 ? "WWW-Authenticate: Bearer\r\n"
+                                         : NULL,
                          body ? body : fallback, body ? len : sizeof fallback - 1);
     free(body);
     return rc;

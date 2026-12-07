@@ -1,5 +1,5 @@
 // The API with the stand-in engine, for tests/server/test_api_client.py. The engine's log goes to stderr.
-// Options: --port N --unix PATH --queue N --load-ms N
+// Options: --port N --unix PATH --queue N --load-ms N --host ADDR --api-key-file FILE --allow-open-bind 1
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +12,17 @@ static volatile sig_atomic_t stop;
 
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
+// The first line of the file. The key is never printed.
+static const char *read_key(const char *path) {
+    static char key[512];
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    if (!fgets(key, sizeof key, f)) key[0] = 0;
+    fclose(f);
+    key[strcspn(key, "\r\n")] = 0;
+    return key;
+}
+
 int main(int argc, char **argv) {
     srv_config cfg;
     srv_config_defaults(&cfg);
@@ -23,6 +34,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(k, "--unix")) cfg.unix_path = v;
         else if (!strcmp(k, "--queue")) queue = atoi(v);
         else if (!strcmp(k, "--load-ms")) opt.load_ms = atoi(v);
+        else if (!strcmp(k, "--host")) cfg.host = v;
+        else if (!strcmp(k, "--allow-open-bind")) cfg.allow_open_bind = atoi(v);
+        else if (!strcmp(k, "--api-key-file")) {
+            if (!(cfg.api_key = read_key(v))) {
+                fprintf(stderr, "error: cannot read the key file %s\n", v);
+                return 1;
+            }
+        }
         else {
             fprintf(stderr, "unknown option %s\n", k);
             return 2;
@@ -35,6 +54,7 @@ int main(int argc, char **argv) {
     api *a = e ? api_create(e, queue) : NULL;
     cfg.handler = api_handle;
     cfg.user = a;
+    cfg.observe = api_observe;
     char err[512] = "cannot create the engine";
     srv *s = a ? srv_create(&cfg, err, sizeof err) : NULL;
     int rc = 1;
