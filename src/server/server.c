@@ -89,6 +89,7 @@ struct srv {
     struct pollfd *fds;
     srv_conn **fd_conn;
     long long accept_paused_until;
+    int watch_fd;
 };
 
 static long long now_ms(void) {
@@ -349,6 +350,16 @@ static int is_word(const char *value, const char *word) {
     return !strncasecmp(value, word, n) && value[n + strspn(value + n, " \t")] == 0;
 }
 
+// the local names and the caller's allowed_hosts
+static int name_listed(const srv *s, const char *value, size_t name) {
+    static const char *const local[] = {"localhost", "127.0.0.1", "[::1]", NULL};
+    const char *const *lists[] = {local, s->cfg.allowed_hosts};
+    for (int i = 0; i < 2; i++)
+        for (const char *const *h = lists[i]; h && *h; h++)
+            if (strlen(*h) == name && !strncasecmp(value, *h, name)) return 1;
+    return 0;
+}
+
 // A web page can make its own name resolve to 127.0.0.1 (DNS rebinding), but the browser then still sends that name.
 // value is "name" or "name:port"; a port, when given, must be the listening one.
 static int host_allowed(const srv *s, const char *value) {
@@ -361,12 +372,24 @@ static int host_allowed(const srv *s, const char *value) {
         size_t n = (size_t)snprintf(port, sizeof port, ":%d", s->port);
         if (len - name != n || memcmp(value + name, port, n)) return 0;
     }
-    static const char *const local[] = {"localhost", "127.0.0.1", "[::1]", NULL};
-    const char *const *lists[] = {local, s->cfg.allowed_hosts};
-    for (int i = 0; i < 2; i++)
-        for (const char *const *h = lists[i]; h && *h; h++)
-            if (strlen(*h) == name && !strncasecmp(value, *h, name)) return 1;
-    return 0;
+    return name_listed(s, value, name);
+}
+
+// A browser names the page that makes a request: "http://name" or "http://name:port", any port.
+static int origin_allowed(const srv *s, const char *value) {
+    if (strncasecmp(value, "http://", 7)) return 0;
+    value += 7;
+    size_t len = strlen(value);
+    while (len && (value[len - 1] == ' ' || value[len - 1] == '\t')) len--;
+    const char *end = memchr(value, value[0] == '[' ? ']' : ':', len);
+    size_t name = !end ? len : (size_t)(end - value) + (value[0] == '[');
+    if (name < len) {
+        size_t digits = len - name - 1;
+        if (value[name] != ':' || !digits || digits > 5 || strspn(value + name + 1, "0123456789") < digits ||
+            strtol(value + name + 1, NULL, 10) > 65535)
+            return 0;
+    }
+    return name_listed(s, value, name);
 }
 
 static int on_headers_complete(llhttp_t *p) {
@@ -378,6 +401,10 @@ static int on_headers_complete(llhttp_t *p) {
         return fail(c, 400, "invalid_request", "This HTTP version is not supported.", "Use HTTP/1.1.");
     if (p->method == HTTP_CONNECT)
         return fail(c, 400, "invalid_request", "CONNECT is not supported.", "This server is not a proxy.");
+    // The absolute form ("GET http://name/path") carries a second host name; only proxies are sent it.
+    const char *target = c->text.p + c->target_at;
+    if (target[0] != '/' && !(p->method == HTTP_OPTIONS && !strcmp(target, "*")))
+        return fail(c, 400, "invalid_request", "The request target must be a path.", "This server is not a proxy.");
     int n;
     const char *host = header(c, "Host", &n);
     if (n > 1 || (c->http11 && n == 0))
@@ -385,6 +412,10 @@ static int on_headers_complete(llhttp_t *p) {
     if (c->tcp && (!host || !host_allowed(c->s, host)))
         return fail(c, 421, "invalid_request", "This server does not answer for the name in the Host header.",
                     "Use localhost, 127.0.0.1 or [::1], or add the name to the server's allowed_hosts setting.");
+    const char *origin = header(c, "Origin", &n);
+    if (c->tcp && origin && (n > 1 || !origin_allowed(c->s, origin)))
+        return fail(c, 403, "invalid_request", "This server does not take requests from that web page.",
+                    "Use a page on localhost, or add its name to the server's allowed_hosts setting.");
     const char *te = header(c, "Transfer-Encoding", &n);
     if (te && (n > 1 || !c->http11 || !is_word(te, "chunked")))
         return fail(c, 400, "invalid_request", "This Transfer-Encoding is not supported.", "Send chunked or Content-Length.");
@@ -644,6 +675,7 @@ int srv_poll(srv *s, int max_wait_ms) {
     } else {
         wake = s->accept_paused_until;
     }
+    if (s->watch_fd >= 0) s->fd_conn[n] = NULL, s->fds[n++] = (struct pollfd){.fd = s->watch_fd, .events = POLLIN};
     for (int i = 0; i < s->n_slots; i++) {
         srv_conn *c = s->conns[i];
         if (!c) continue;
@@ -671,7 +703,7 @@ int srv_poll(srv *s, int max_wait_ms) {
         if (!got) continue;
         srv_conn *c = s->fd_conn[i];
         if (!c) {
-            accept_one(s, s->fds[i].fd);
+            if (s->fds[i].fd != s->watch_fd) accept_one(s, s->fds[i].fd);
             continue;
         }
         if (got & (POLLERR | POLLNVAL)) c->state = DEAD;
@@ -824,11 +856,11 @@ srv *srv_create(const srv_config *cfg, char *err, size_t errn) {
         return NULL;
     }
     s->cfg = *cfg;
-    s->tcp_fd = s->unix_fd = s->lock_fd = -1;
+    s->tcp_fd = s->unix_fd = s->lock_fd = s->watch_fd = -1;
     s->n_slots = cfg->max_connections + EXTRA_REJECTS;
     s->conns = calloc((size_t)s->n_slots, sizeof *s->conns);
-    s->fds = calloc((size_t)s->n_slots + 2, sizeof *s->fds);
-    s->fd_conn = calloc((size_t)s->n_slots + 2, sizeof *s->fd_conn);
+    s->fds = calloc((size_t)s->n_slots + 3, sizeof *s->fds);
+    s->fd_conn = calloc((size_t)s->n_slots + 3, sizeof *s->fd_conn);
     if (!s->conns || !s->fds || !s->fd_conn) {
         say(err, errn, "out of memory");
     } else if ((!cfg->host || listen_tcp(s, err, errn) == 0) && (!cfg->unix_path || listen_unix(s, err, errn) == 0)) {
@@ -857,3 +889,7 @@ void srv_destroy(srv *s) {
 }
 
 int srv_tcp_port(const srv *s) { return s->port; }
+
+int srv_is_tcp(const srv_conn *c) { return c->tcp; }
+
+void srv_watch(srv *s, int fd) { s->watch_fd = fd; }

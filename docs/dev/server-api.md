@@ -1,6 +1,8 @@
 # The sluice server API
 
-**Draft until E7.** E7 is the planned work that adds the server. Nothing on this page runs in sluice today. E7 implements this page and can change it. Items marked **proposed** are not decided.
+**Draft until E7.** E7 is the planned work that adds the server. There is no server program yet, and the model cannot be used over HTTP today. E7 implements this page and can change it. Items marked **proposed** are not decided.
+
+One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints and the queue. It does not have `/v1/completions`, `/metrics`, `/v1/sluice/cancel`, the API key, or the options of a server program.
 
 ## Purpose and scope
 
@@ -9,9 +11,28 @@ This page is the contract between two programs:
 - `sluice-server` keeps one model loaded and answers requests over HTTP. HTTP is the protocol of the web.
 - `sluice-agent` is a coding agent. It sends requests to the server and runs the tools that the model asks for. The server runs no tools.
 
-The binary is still `sluice` today. E7 renames it to `sluice-server`. The project name, the `SLUICE_*` settings and `~/.config/sluice` do not change.
+E7 adds `sluice-server` as a separate program. `sluice` stays as it is. The project name, the `SLUICE_*` settings and `~/.config/sluice` do not change.
 
 The server listens on `127.0.0.1:8080` by default. You can change the host and the port with `--host` and `--port`. `127.0.0.1` is the loopback address: only programs on the same machine can reach it. Another address must be given explicitly. The server then prints a warning if it has no API key. An API key is a secret that a client sends with each request. The server reads it from a file (`--api-key-file`), never from the command line. The client sends it as `Authorization: Bearer KEY`.
+
+### Unix socket
+
+The server also listens on a Unix socket: a file that programs on the same machine connect to. Its path is `$XDG_RUNTIME_DIR/sluice/server.sock`. Only your user can use it (directory mode 0700, socket mode 0600). It speaks the same HTTP.
+
+### Host names and request targets
+
+On TCP, the `Host` header must name `localhost`, `127.0.0.1` or `[::1]`, with the listening port or no port, or a name in the setting `allowed_hosts`. This stops web pages from reaching the server through your browser. Another name gets status 421. The Unix socket does not check the name.
+
+The request target must be a path, such as `/health`. A full URL (`GET http://localhost/health`) gets status 400.
+
+### Requests from web pages
+
+A web page can send some requests to a server on your machine without asking first. Two rules on TCP stop this:
+
+- A `POST` must have the header `Content-Type: application/json`. A `charset` can follow. Another value, or none, gets status 415. With this header, a browser first asks the server for permission (a CORS preflight). The server never gives it: it sends no `Access-Control-Allow` headers.
+- If a request has an `Origin` header, it must be `http://localhost`, `http://127.0.0.1` or `http://[::1]`, with any port or none, or an `http` origin of a name in `allowed_hosts`. Anything else gets status 403. Programs that are not browsers send no `Origin`.
+
+The Unix socket has neither rule.
 
 ## One model, one conversation
 
@@ -31,24 +52,24 @@ To get reuse, send earlier assistant messages back exactly as you received them:
 
 ## POST /v1/chat/completions
 
-This endpoint follows the OpenAI chat API. The server ignores request fields that it does not know.
+This endpoint follows the OpenAI chat API. The server ignores request fields that it does not know. An optional field with the value `null` is the same as no field. A value of the wrong type or outside its range gets status 400.
 
 ### Request
 
 | Field | Meaning |
 |---|---|
-| `messages` | Required. A list of messages with the role `system`, `user`, `assistant` or `tool`. A `tool` message holds a tool result and has a `tool_call_id`. |
-| `tools` | The functions that the model can ask for, in the OpenAI form (`type: "function"`, `name`, `description`, `parameters`). |
+| `messages` | Required. A list of at least one message with the role `system`, `user`, `assistant` or `tool`. `content` is a string, or a list of parts of type `text`, which are joined. An assistant message can leave out `content` if it has `tool_calls` or `reasoning_content`. A `tool` message holds a tool result and has a `tool_call_id`. |
+| `tools` | The functions that the model can ask for, in the OpenAI form: `type: "function"` and a `function` object with `name`, `description` and `parameters`. |
 | `tool_choice` | `"auto"` (default with tools) or `"none"`. **Proposed:** `"required"` and a named function get status 400, because the server cannot force a call. |
 | `stream` | `true` sends the answer in pieces as it is made. Default `false`. |
 | `stream_options.include_usage` | `true` adds a last chunk with the usage block. |
-| `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | Sampling settings: how the server picks the next token. `temperature: 0` always picks the most likely one. |
+| `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | Sampling settings: how the server picks the next token. `temperature: 0` always picks the most likely one. Ranges: `temperature` 0 or more; `top_p` and `min_p` 0 to 1; `top_k` a whole number, 0 or more; `presence_penalty` -2 to 2. |
 | `seed` | A number that makes random sampling repeatable. |
-| `max_tokens`, `max_completion_tokens` | The largest number of tokens in the answer. The server also has its own limit. |
+| `max_tokens`, `max_completion_tokens` | The largest number of tokens in the answer, 1 or more. With both, `max_completion_tokens` counts. The server also has its own limit. |
 | `stop` | A string or a list of strings. Generation stops before the first one that appears. |
 | `reasoning_effort` | The thinking level. See below. |
 | `enable_thinking` | `false` turns thinking off. Also read from `chat_template_kwargs`. |
-| `model` | `sluice:NAME` picks the preset NAME (a named set of settings from the model profile). **Proposed:** any other value uses the default settings. A `preset` field does the same. |
+| `model` | `sluice:NAME` picks the preset NAME (a named set of settings from the model profile). **Proposed:** any other value uses the default settings. A `preset` field does the same and counts before `model`. A preset name that does not exist gets status 400. |
 
 Values in the request override the preset. The preset overrides the server's own settings. A missing value takes the server default. The model profile is the data file that holds the model's chat format and defaults. The Qwen4 profile has `temperature` 1.0, `top_k` 20, `top_p` 0.95, `min_p` 0 and `presence_penalty` 0.
 
@@ -91,7 +112,7 @@ One chunk with a tool call:
 
 `index` numbers the calls of one answer. The first delta of a call has `id`, `type` and `name`. Later deltas of the same call can hold more `arguments` text. Join the pieces in order. The server can also send a whole call in one delta, so a client must accept both.
 
-If an error happens after the stream starts, the server sends one `data:` line with the error object and closes the stream.
+The stream starts when the first part of the answer exists. An error before that is a normal error answer with its status. If an error happens after the stream starts, the server sends one `data:` line with the error object and ends the stream, without `data: [DONE]`. The server also sends comment lines (they start with `:`) when a stream is silent. A client must skip them.
 
 ### Finish reasons
 
@@ -116,7 +137,7 @@ The usage block is in the body, or in the last chunk when `include_usage` is `tr
 
 ## Cancel
 
-When the client closes the connection, generation stops within one token and the slot becomes free. A queued request leaves the queue the same way. A prompt that is still being computed stops after the batch (group of tokens) in progress.
+When the client closes the connection, or only its sending side, generation stops within one token and the slot becomes free. A queued request leaves the queue the same way. A prompt that is still being computed stops after the batch (group of tokens) in progress.
 
 **Proposed:** `POST /v1/sluice/cancel` with the body `{"id": "chatcmpl-1"}` stops that request and keeps the connection open. The stream ends with `finish_reason: "cancelled"`. The answer is `{"api_version": 1, "cancelled": true}`, or `false` when no running or queued request has that `id`. A client that only closes the connection needs no endpoint.
 
@@ -159,7 +180,7 @@ The list holds the model and one entry for each preset.
 These endpoints are under `/v1/sluice/`. Other OpenAI-style servers do not have them. Every answer has `api_version` (now 1). The number rises when a field changes meaning or goes away. A new field does not raise it, so a client must ignore fields that it does not know.
 
 - `GET /v1/sluice/status` returns one JSON object: the state now.
-- `GET /v1/sluice/events` is an SSE stream of the same object. The server sends it once at connect, then when it changes, at most 4 times a second.
+- `GET /v1/sluice/events` is an SSE stream of the same object. The server sends it once at connect, then when it changes, at most 4 times a second. At most 8 such streams can be open. The next one gets status 429.
 
 ### Status fields
 
@@ -227,10 +248,15 @@ Every error has this shape. It is OpenAI's error object with one more field, `hi
 | 400 | `invalid_request` | Bad JSON, a missing field or a value that is not allowed. |
 | 400 | `context_full` | The prompt and `max_tokens` do not fit the context. |
 | 401 | `authentication` | The API key is missing or wrong. |
+| 403 | `invalid_request` | On TCP, the `Origin` header names a web page that the server does not take requests from. |
 | 404 | `not_found` | No such endpoint. |
-| 405 | `method_not_allowed` | The endpoint does not take this HTTP method. |
-| 413 | `too_large` | The request body is larger than the limit. |
-| 429 | `busy` | The queue is full. See `Retry-After`. |
+| 405 | `method_not_allowed` | The endpoint does not take this HTTP method. The `Allow` header lists the methods. |
+| 408 | `invalid_request` | The request took too long to arrive (limit: 30 s). |
+| 413 | `too_large` | The request body is larger than the limit (8 MiB). |
+| 415 | `invalid_request` | On TCP, a `POST` without `Content-Type: application/json`. |
+| 421 | `invalid_request` | On TCP, the `Host` header names a host that the server does not answer for. |
+| 429 | `busy` | The queue is full, there are too many connections (limit: 32), or there are too many status streams. See `Retry-After`. |
+| 431 | `too_large` | The request line and headers are larger than the limit (16 KiB, or more than 64 headers). |
 | 500 | `server_error` | The server failed. Its log has the details. |
 | 503 | `loading` | The model is not loaded yet. |
 

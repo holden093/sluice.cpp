@@ -3,8 +3,8 @@
 //
 // A request is given to the handler once it is complete. The handler answers at once or keeps the srv_conn and answers
 // later (between two srv_poll calls). The next request of the same connection is not parsed until the answer has been sent,
-// so pipelined requests are answered in order. A srv_conn is valid until srv_respond/srv_sse_end returns, or until the
-// callback of srv_on_close has run.
+// so pipelined requests are answered in order. A srv_conn may be used until the callback of srv_on_close has run, or, once
+// it is answered, until the next srv_poll. The request target is a path ("*" for OPTIONS); the absolute form is refused.
 #ifndef SLUICE_SERVER_H
 #define SLUICE_SERVER_H
 
@@ -58,6 +58,10 @@ void srv_destroy(srv *s);       // closes everything; runs the close callbacks o
 // One round: waits at most max_wait_ms (-1: until something happens) and does what is ready. 0, or -1 on a poll failure.
 int srv_poll(srv *s, int max_wait_ms);
 int srv_tcp_port(const srv *s);
+// 1 if the connection came over TCP, 0 for the Unix socket.
+int srv_is_tcp(const srv_conn *c);
+// srv_poll also returns when fd becomes readable; the caller reads it. One fd; -1 for none.
+void srv_watch(srv *s, int fd);
 
 // A whole answer with Content-Length. extra_headers is NULL or complete "Name: value\r\n" lines. 0, or -1 if the
 // connection cannot take it (it is then closed by the next srv_poll).

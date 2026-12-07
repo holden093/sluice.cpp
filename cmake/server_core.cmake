@@ -23,23 +23,29 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
 endif()
 
 set(_warn -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
-add_library(sluice_server_core STATIC src/server/server.c src/server/json.c)
+find_package(Threads REQUIRED)
+add_library(sluice_server_core STATIC src/server/server.c src/server/json.c src/server/request.c src/server/api.c
+    src/server/engine_stub.c)
 target_include_directories(sluice_server_core PUBLIC src/server)
 target_compile_options(sluice_server_core PRIVATE ${_warn})
-target_link_libraries(sluice_server_core PUBLIC sluice_vendor)
+target_link_libraries(sluice_server_core PUBLIC sluice_vendor Threads::Threads)
 
 enable_testing()
 
 # assert() and the checks stay active in tests, whatever the build type.
 add_executable(test_server tests/server/test_server.c)
 add_executable(test_server_main tests/server/test_server_main.c)
-foreach(t test_server test_server_main)
+add_executable(test_request tests/server/test_request.c)
+add_executable(test_api_main tests/server/test_api_main.c)
+foreach(t test_server test_server_main test_request test_api_main)
     target_compile_options(${t} PRIVATE -UNDEBUG ${_warn})
     target_link_libraries(${t} PRIVATE sluice_server_core)
 endforeach()
 
 add_test(NAME server_unit COMMAND test_server ${CMAKE_BINARY_DIR}/server_unit_work)
 add_test(NAME server_client COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_server_client.py $<TARGET_FILE:test_server_main> ${CMAKE_BINARY_DIR}/server_client_work)
+add_test(NAME server_request COMMAND test_request)
+add_test(NAME server_api COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_api_client.py $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/server_api_work)
 add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_links.py ${CMAKE_SOURCE_DIR})
-set_tests_properties(server_unit server_client PROPERTIES TIMEOUT 120)
+set_tests_properties(server_unit server_client server_request server_api PROPERTIES TIMEOUT 120)

@@ -1,8 +1,33 @@
 # The server core
 
-The transport of the planned `sluice-server`: one `poll()` loop, HTTP/1.1 on a TCP address and a Unix socket. It does not use the engine. The interface is in `server.h`. The HTTP contract is [docs/dev/server-api.md](../../docs/dev/server-api.md).
+The part of the planned `sluice-server` that does not need the model. The HTTP contract is [docs/dev/server-api.md](../../docs/dev/server-api.md).
+
+| Files | What they do |
+|---|---|
+| `server.h`, `server.c` | Transport: one `poll()` loop, HTTP/1.1 on a TCP address and a Unix socket, limits, SSE. |
+| `json.h`, `json.c` | The error object. |
+| `request.h`, `request.c` | Reads and checks the body of a chat request. |
+| `api.h`, `api.c` | The endpoints, one running request, the queue, the status stream. |
+| `engine.h` | What the server needs from an engine. |
+| `engine_stub.h`, `engine_stub.c` | A stand-in engine with fixed replies, for tests. `engine_stub.h` lists the words that choose a reply. |
+
+How to build and test: [docs/dev/server.md](../../docs/dev/server.md).
+
+There is no server program yet. The tests run `tests/server/test_api_main.c`, which joins the API and the stand-in engine.
 
 Build and test it alone: `cmake -S . -B build-server -DSLUICE_SERVER_CORE_ONLY=ON`, then `cmake --build build-server` and `ctest --test-dir build-server`.
+
+## Threads
+
+One thread runs the `poll()` loop and all of `api.c`. An engine computes on its own thread and hands over events. A file descriptor tells the loop that events wait (`srv_watch`). The loop never waits for the engine.
+
+## The queue
+
+One request runs. Up to 4 requests wait, in the order they arrived; `api_create` takes another number from 0 to 64. The next one gets status 429. A waiting client that closes its connection leaves the queue. When the running client closes, the server asks the engine to stop at the next piece, and the next request starts after the engine's last event.
+
+## Request targets
+
+The target must be a path. `OPTIONS *` also passes the transport. A full URL is refused with status 400, on TCP and on the Unix socket: it carries a second host name, and only proxies are sent it. (HTTP/1.1 asks servers to accept this form. This server does not.)
 
 ## Which Host names are accepted
 
@@ -13,3 +38,7 @@ On TCP, the server accepts these values: `localhost`, `127.0.0.1` and `[::1]`. E
 The setting `allowed_hosts` in `srv_config` adds names to the list. It is empty by default. Use it when you listen on another address: give the name or address that clients use, without a port. Put an IPv6 address in brackets.
 
 On the Unix socket, the server does not check the value. File permissions control who can connect.
+
+## Requests from web pages
+
+On TCP, an `Origin` header must be an `http` origin of a local name or of a name in `allowed_hosts` (status 403 otherwise), and a chat `POST` must declare `Content-Type: application/json` (status 415 otherwise). The server sends no CORS headers. The Unix socket has neither rule.

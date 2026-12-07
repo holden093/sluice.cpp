@@ -1,0 +1,699 @@
+// One running request (the slot) and a first-in, first-out queue behind it. Invariant: with a free slot, the queue is
+// empty. A job whose client leaves is removed from the queue, or cancelled if it runs; a running job keeps the slot until
+// the engine's last event for it.
+#include "api.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+#include "json.h"
+#include "request.h"
+#include "yyjson.h"
+
+#define EVENT_MS 250  // between two status events of one subscriber
+#define MAX_PUMP 64   // engine events passed on before the sockets are looked at again
+
+typedef struct {
+    char *p;
+    size_t len, cap;
+} text;
+
+typedef struct {
+    char *id, *name;
+    text arguments;
+} call;
+
+typedef struct job {
+    api *a;
+    srv_conn *conn;  // NULL once the client is gone
+    chat_request *req;
+    char id[32], model[96];
+    long long created;
+    int streaming;  // the stream has begun
+    text content, reasoning;  // the whole answer, without a stream
+    call *calls;
+    int n_calls;
+    struct job *next;
+} job;
+
+typedef struct sub {
+    api *a;
+    srv_conn *conn;  // NULL: to be removed
+    char *last;      // the status sent last
+    long long sent_at;
+    struct sub *next;
+} sub;
+
+struct api {
+    engine *e;
+    int max_queue, n_queue;
+    job *running, *head, *tail;
+    sub *subs;
+    int n_subs;
+    long long next_check;
+    unsigned long long count;
+};
+
+static long long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static int text_add(text *t, const char *s) {
+    size_t n = strlen(s);
+    if (t->len + n + 1 > t->cap) {
+        size_t cap = t->cap ? t->cap : 256;
+        while (cap < t->len + n + 1) cap *= 2;
+        char *p = realloc(t->p, cap);
+        if (!p) return -1;
+        t->p = p;
+        t->cap = cap;
+    }
+    memcpy(t->p + t->len, s, n + 1);
+    t->len += n;
+    return 0;
+}
+
+static void job_free(job *j) {
+    if (!j) return;
+    for (int i = 0; i < j->n_calls; i++) {
+        free(j->calls[i].id);
+        free(j->calls[i].name);
+        free(j->calls[i].arguments.p);
+    }
+    free(j->calls);
+    free(j->content.p);
+    free(j->reasoning.p);
+    chat_request_free(j->req);
+    free(j);
+}
+
+// ---- JSON of answers
+
+// writes and frees the document; NULL if it cannot (no memory, text that is not UTF-8)
+static char *write_doc(yyjson_mut_doc *d) {
+    char *out = d ? yyjson_mut_write(d, 0, NULL) : NULL;
+    yyjson_mut_doc_free(d);
+    return out;
+}
+
+static yyjson_mut_doc *new_doc(yyjson_mut_val **root) {
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    *root = d ? yyjson_mut_obj(d) : NULL;
+    if (d) yyjson_mut_doc_set_root(d, *root);
+    return d;
+}
+
+static void add_text(yyjson_mut_doc *d, yyjson_mut_val *o, const char *key, const char *s) {
+    if (s) yyjson_mut_obj_add_str(d, o, key, s);
+}
+
+static void add_count(yyjson_mut_doc *d, yyjson_mut_val *o, const char *key, int64_t v) {
+    if (v >= 0) yyjson_mut_obj_add_sint(d, o, key, v);
+}
+
+static void add_real(yyjson_mut_doc *d, yyjson_mut_val *o, const char *key, double v) {
+    if (v >= 0) yyjson_mut_obj_add_real(d, o, key, v);
+}
+
+static const char *finish_name(engine_finish f) {
+    return f == ENG_FINISH_TOOL_CALLS ? "tool_calls"
+           : f == ENG_FINISH_LENGTH   ? "length"
+           : f == ENG_FINISH_CANCELLED ? "cancelled"
+                                          : "stop";
+}
+
+static void add_usage(yyjson_mut_doc *d, yyjson_mut_val *root, const engine_event *ev) {
+    yyjson_mut_val *u = yyjson_mut_obj_add_obj(d, root, "usage");
+    yyjson_mut_obj_add_sint(d, u, "prompt_tokens", ev->prompt_tokens);
+    yyjson_mut_obj_add_sint(d, u, "completion_tokens", ev->completion_tokens);
+    yyjson_mut_obj_add_sint(d, u, "total_tokens", ev->prompt_tokens + ev->completion_tokens);
+    yyjson_mut_val *details = yyjson_mut_obj_add_obj(d, u, "prompt_tokens_details");
+    yyjson_mut_obj_add_sint(d, details, "cached_tokens", ev->cached_tokens);
+}
+
+static yyjson_mut_doc *envelope(const job *j, const char *object, yyjson_mut_val **root) {
+    yyjson_mut_doc *d = new_doc(root);
+    if (!d) return NULL;
+    yyjson_mut_obj_add_str(d, *root, "id", j->id);
+    yyjson_mut_obj_add_str(d, *root, "object", object);
+    yyjson_mut_obj_add_sint(d, *root, "created", j->created);
+    yyjson_mut_obj_add_str(d, *root, "model", j->model);
+    return d;
+}
+
+// a chunk with one choice; *delta is to be filled
+static yyjson_mut_doc *chunk(const job *j, yyjson_mut_val **delta, const char *finish) {
+    yyjson_mut_val *root;
+    yyjson_mut_doc *d = envelope(j, "chat.completion.chunk", &root);
+    if (!d) return NULL;
+    yyjson_mut_val *choice = yyjson_mut_arr_add_obj(d, yyjson_mut_obj_add_arr(d, root, "choices"));
+    yyjson_mut_obj_add_int(d, choice, "index", 0);
+    *delta = yyjson_mut_obj_add_obj(d, choice, "delta");
+    if (finish)
+        yyjson_mut_obj_add_str(d, choice, "finish_reason", finish);
+    else
+        yyjson_mut_obj_add_null(d, choice, "finish_reason");
+    return d;
+}
+
+// Sends one data line and frees the document. A client that cannot take it is cancelled.
+static void emit(job *j, yyjson_mut_doc *d) {
+    char *s = write_doc(d);
+    if (j->conn && (!s || srv_sse_send(j->conn, NULL, s))) engine_cancel(j->a->e);
+    free(s);
+}
+
+static void begin_stream(job *j) {
+    if (j->streaming) return;
+    j->streaming = 1;
+    if (srv_sse_start(j->conn)) {
+        engine_cancel(j->a->e);
+        return;
+    }
+    yyjson_mut_val *delta;
+    yyjson_mut_doc *d = chunk(j, &delta, NULL);
+    if (d) yyjson_mut_obj_add_str(d, delta, "role", "assistant");
+    emit(j, d);
+}
+
+// A part of the answer, for a client that is still there.
+static void add_piece(job *j, const engine_event *ev) {
+    int bad = 0;
+    call *c = NULL;
+    if (ev->type == ENG_TOOL_CALL) {
+        if (ev->tool_index == j->n_calls && ev->tool_id && ev->tool_name) {
+            call *grown = realloc(j->calls, (size_t)(j->n_calls + 1) * sizeof *grown);
+            if (grown) {
+                j->calls = grown;
+                grown[j->n_calls] = (call){.id = strdup(ev->tool_id), .name = strdup(ev->tool_name)};
+                j->n_calls++;
+            }
+        }
+        if (ev->tool_index < 0 || ev->tool_index >= j->n_calls) return;  // an engine error: a part of a call never begun
+        c = &j->calls[ev->tool_index];
+        bad = !c->id || !c->name;
+    }
+    if (!j->req->stream) {
+        text *t = c ? &c->arguments : ev->type == ENG_REASONING ? &j->reasoning : &j->content;
+        if (bad || text_add(t, ev->text)) engine_cancel(j->a->e);  // the answer would have a hole
+        return;
+    }
+    begin_stream(j);
+    yyjson_mut_val *delta;
+    yyjson_mut_doc *d = chunk(j, &delta, NULL);
+    if (!d) {
+        engine_cancel(j->a->e);
+        return;
+    }
+    if (c) {
+        yyjson_mut_val *t = yyjson_mut_arr_add_obj(d, yyjson_mut_obj_add_arr(d, delta, "tool_calls"));
+        yyjson_mut_obj_add_int(d, t, "index", ev->tool_index);
+        if (ev->tool_id) {
+            yyjson_mut_obj_add_str(d, t, "id", ev->tool_id);
+            yyjson_mut_obj_add_str(d, t, "type", "function");
+        }
+        yyjson_mut_val *f = yyjson_mut_obj_add_obj(d, t, "function");
+        add_text(d, f, "name", ev->tool_name);
+        yyjson_mut_obj_add_str(d, f, "arguments", ev->text);
+    } else if (ev->type == ENG_REASONING) {
+        yyjson_mut_obj_add_str(d, delta, "reasoning_content", ev->text);
+        yyjson_mut_obj_add_str(d, delta, "reasoning", ev->text);
+    } else {
+        yyjson_mut_obj_add_str(d, delta, "content", ev->text);
+    }
+    emit(j, d);
+}
+
+static void respond_json(srv_conn *c, char *s) {
+    if (s)
+        srv_respond(c, 200, "application/json", NULL, s, strlen(s));
+    else
+        srv_respond_error(c, 500, "server_error", "The server could not write its answer.", "See the server's log.");
+    free(s);
+}
+
+static void finish_stream(job *j, const engine_event *ev) {
+    begin_stream(j);
+    yyjson_mut_val *delta, *root;
+    emit(j, chunk(j, &delta, finish_name(ev->finish)));
+    if (j->req->include_usage) {
+        yyjson_mut_doc *d = envelope(j, "chat.completion.chunk", &root);
+        if (d) {
+            yyjson_mut_obj_add_arr(d, root, "choices");
+            add_usage(d, root, ev);
+        }
+        emit(j, d);
+    }
+    srv_sse_send(j->conn, NULL, "[DONE]");  // a failure means the client is gone, and its close callback follows
+    srv_sse_end(j->conn);
+}
+
+static void finish_body(job *j, const engine_event *ev) {
+    yyjson_mut_val *root;
+    yyjson_mut_doc *d = envelope(j, "chat.completion", &root);
+    if (d) {
+        yyjson_mut_val *choice = yyjson_mut_arr_add_obj(d, yyjson_mut_obj_add_arr(d, root, "choices"));
+        yyjson_mut_obj_add_int(d, choice, "index", 0);
+        yyjson_mut_val *m = yyjson_mut_obj_add_obj(d, choice, "message");
+        yyjson_mut_obj_add_str(d, m, "role", "assistant");
+        if (j->content.len || !j->n_calls)
+            yyjson_mut_obj_add_str(d, m, "content", j->content.len ? j->content.p : "");
+        else
+            yyjson_mut_obj_add_null(d, m, "content");
+        if (j->reasoning.len) {
+            yyjson_mut_obj_add_str(d, m, "reasoning_content", j->reasoning.p);
+            yyjson_mut_obj_add_str(d, m, "reasoning", j->reasoning.p);
+        }
+        if (j->n_calls) {
+            yyjson_mut_val *list = yyjson_mut_obj_add_arr(d, m, "tool_calls");
+            for (int i = 0; i < j->n_calls; i++) {
+                yyjson_mut_val *t = yyjson_mut_arr_add_obj(d, list);
+                add_text(d, t, "id", j->calls[i].id);
+                yyjson_mut_obj_add_str(d, t, "type", "function");
+                yyjson_mut_val *f = yyjson_mut_obj_add_obj(d, t, "function");
+                add_text(d, f, "name", j->calls[i].name);
+                yyjson_mut_obj_add_str(d, f, "arguments", j->calls[i].arguments.len ? j->calls[i].arguments.p : "");
+            }
+        }
+        yyjson_mut_obj_add_str(d, choice, "finish_reason", finish_name(ev->finish));
+        add_usage(d, root, ev);
+    }
+    respond_json(j->conn, write_doc(d));
+}
+
+static void finish_error(job *j, const engine_event *ev) {
+    const char *type = ev->error_type ? ev->error_type : "server_error";
+    const char *message = ev->error_message ? ev->error_message : "The server failed.";
+    if (!j->streaming) {
+        srv_respond_error(j->conn, ev->error_status ? ev->error_status : 500, type, message, ev->error_hint);
+        return;
+    }
+    size_t len;
+    char *s = srv_error_json(type, message, ev->error_hint, &len);
+    if (s) srv_sse_send(j->conn, NULL, s);
+    free(s);
+    srv_sse_end(j->conn);
+}
+
+// ---- the slot and the queue
+
+static void job_closed(void *user) {
+    job *j = user;
+    api *a = j->a;
+    j->conn = NULL;
+    if (a->running == j) {
+        engine_cancel(a->e);
+        return;
+    }
+    job *prev = NULL;
+    for (job *q = a->head; q; prev = q, q = q->next)
+        if (q == j) {
+            if (prev)
+                prev->next = j->next;
+            else
+                a->head = j->next;
+            if (a->tail == j) a->tail = prev;
+            a->n_queue--;
+            job_free(j);
+            return;
+        }
+}
+
+// 0 if the engine took the job; else it has been answered and freed.
+static int run(api *a, job *j) {
+    if (engine_start(a->e, &j->req->engine)) {
+        srv_respond_error(j->conn, 500, "server_error", "The engine did not take the request.", "See the server's log.");
+        srv_on_close(j->conn, NULL, NULL);  // a failed answer leaves it set; it must not find the freed job
+        job_free(j);
+        return -1;
+    }
+    a->running = j;
+    return 0;
+}
+
+static void start_next(api *a) {
+    while (!a->running && a->head) {
+        job *j = a->head;
+        a->head = j->next;
+        if (!a->head) a->tail = NULL;
+        a->n_queue--;
+        run(a, j);
+    }
+}
+
+// "application/json", alone or with a charset
+static int is_json_type(const char *v) {
+    if (strncasecmp(v, "application/json", 16)) return 0;
+    v += 16;
+    v += strspn(v, " \t");
+    if (!*v) return 1;
+    if (*v != ';') return 0;
+    v += 1 + strspn(v + 1, " \t");
+    if (strncasecmp(v, "charset=", 8)) return 0;
+    v += 8;
+    v += strcspn(v, "; ,\t");
+    return !v[strspn(v, " \t")];
+}
+
+// A web page can send a text or form POST to another origin without asking. For application/json the browser first asks
+// (a CORS preflight), and this server never allows it.
+static int json_declared(const srv_request *r) {
+    int n = 0, ok = 0;
+    for (size_t i = 0; i < r->n_headers; i++)
+        if (!strcasecmp(r->headers[i].name, "Content-Type")) n++, ok = is_json_type(r->headers[i].value);
+    return n == 1 && ok;
+}
+
+static void chat(api *a, srv_conn *c, const srv_request *r) {
+    if (srv_is_tcp(c) && !json_declared(r)) {
+        srv_respond_error(c, 415, "invalid_request", "The request body must be declared as JSON.",
+                          "Send the header Content-Type: application/json.");
+        return;
+    }
+    engine_status st;
+    engine_get_status(a->e, &st);
+    if (st.state == ENG_STARTING || st.state == ENG_LOADING) {
+        srv_respond_error(c, 503, "loading", "The model is not loaded yet.", "Wait and try again.");
+        return;
+    }
+    char err[256];
+    chat_request *req = chat_request_parse(r->body, r->body_len, engine_presets(a->e), err, sizeof err);
+    if (!req) {
+        srv_respond_error(c, 400, "invalid_request", err, "Correct the request.");
+        return;
+    }
+    if (a->running && a->n_queue >= a->max_queue) {
+        chat_request_free(req);
+        srv_respond_error(c, 429, "busy", "The server is busy and its queue is full.", "Try again after a moment.");
+        return;
+    }
+    job *j = calloc(1, sizeof *j);
+    if (!j) {
+        chat_request_free(req);
+        srv_respond_error(c, 500, "server_error", "The server is out of memory.", "Try again later.");
+        return;
+    }
+    j->a = a;
+    j->conn = c;
+    j->req = req;
+    j->created = (long long)time(NULL);
+    snprintf(j->id, sizeof j->id, "chatcmpl-%llu", ++a->count);
+    snprintf(j->model, sizeof j->model, "sluice%s%.80s", req->engine.preset ? ":" : "",
+             req->engine.preset ? req->engine.preset : "");
+    if (a->running) {
+        if (a->tail)
+            a->tail->next = j;
+        else
+            a->head = j;
+        a->tail = j;
+        a->n_queue++;
+        srv_on_close(c, job_closed, j);
+    } else if (!run(a, j)) {
+        srv_on_close(c, job_closed, j);
+    }
+}
+
+// ---- status and models
+
+static const char *state_name(const api *a, engine_state s) {
+    if (s == ENG_STARTING) return "starting";
+    if (s == ENG_LOADING) return "loading";
+    if (a->running) return "busy";
+    return s == ENG_CACHE_RELEASED ? "cache_released" : "ready";
+}
+
+static char *status_json(api *a) {
+    engine_status s;
+    engine_get_status(a->e, &s);
+    yyjson_mut_val *root, *o;
+    yyjson_mut_doc *d = new_doc(&root);
+    if (!d) return NULL;
+    yyjson_mut_obj_add_int(d, root, "api_version", 1);
+    yyjson_mut_obj_add_str(d, root, "state", state_name(a, s.state));
+
+    o = yyjson_mut_obj_add_obj(d, root, "model");
+    add_text(d, o, "file", s.model_file);
+    add_text(d, o, "quantization", s.quantization);
+    o = yyjson_mut_obj_add_obj(d, root, "context");
+    add_count(d, o, "used", s.context_used);
+    add_count(d, o, "limit", s.context_limit);
+    o = yyjson_mut_obj_add_obj(d, root, "speed");
+    add_real(d, o, "generation_live", s.generation_live);
+    add_real(d, o, "generation_last", s.generation_last);
+    add_real(d, o, "prompt_last", s.prompt_last);
+
+    o = yyjson_mut_obj_add_obj(d, root, "expert_cache");
+    add_count(d, o, "size_bytes", s.cache_size_bytes);
+    add_count(d, o, "target_bytes", s.cache_target_bytes);
+    add_real(d, o, "hit_rate", s.cache_hit_rate);
+    add_text(d, o, "phase", s.cache_phase);
+    if (s.n_cache_events) {
+        yyjson_mut_val *list = yyjson_mut_obj_add_arr(d, o, "events");
+        for (size_t i = 0; i < s.n_cache_events; i++) {
+            yyjson_mut_val *ev = yyjson_mut_arr_add_obj(d, list);
+            yyjson_mut_obj_add_sint(d, ev, "time", s.cache_events[i].time);
+            add_text(d, ev, "kind", s.cache_events[i].kind);
+            yyjson_mut_obj_add_sint(d, ev, "size_bytes", s.cache_events[i].size_bytes);
+        }
+    }
+    o = yyjson_mut_obj_add_obj(d, root, "memory");
+    add_count(d, o, "available_bytes", s.memory_available_bytes);
+    add_count(d, o, "cgroup_limit_bytes", s.memory_cgroup_limit_bytes);
+    o = yyjson_mut_obj_add_obj(d, root, "gpu");
+    add_count(d, o, "clock_mhz", s.gpu_clock_mhz);
+    if (s.gpu_throttled >= 0) yyjson_mut_obj_add_bool(d, o, "throttled", s.gpu_throttled != 0);
+    add_text(d, o, "throttle_reasons", s.gpu_throttle_reasons);
+    if (s.n_thinking_levels) {
+        o = yyjson_mut_obj_add_obj(d, root, "thinking");
+        add_text(d, o, "default", s.thinking_default);
+        yyjson_mut_val *list = yyjson_mut_obj_add_arr(d, o, "levels");
+        for (size_t i = 0; i < s.n_thinking_levels; i++) yyjson_mut_arr_add_str(d, list, s.thinking_levels[i]);
+    }
+    if (s.draft_max > 0) {
+        o = yyjson_mut_obj_add_obj(d, root, "drafting");
+        yyjson_mut_obj_add_sint(d, o, "max", s.draft_max);
+        add_count(d, o, "drafted", s.drafted);
+        add_count(d, o, "accepted", s.accepted);
+    }
+    o = yyjson_mut_obj_add_obj(d, root, "queue");
+    yyjson_mut_obj_add_int(d, o, "waiting", a->n_queue);
+
+    // a part without any value is left out
+    static const char *const parts[] = {"model", "context", "speed", "expert_cache", "memory", "gpu"};
+    for (size_t i = 0; i < sizeof parts / sizeof *parts; i++)
+        if (!yyjson_mut_obj_size(yyjson_mut_obj_get(root, parts[i]))) yyjson_mut_obj_remove_key(root, parts[i]);
+    return write_doc(d);
+}
+
+static char *models_json(api *a) {
+    engine_status s;
+    engine_get_status(a->e, &s);
+    yyjson_mut_val *root;
+    yyjson_mut_doc *d = new_doc(&root);
+    if (!d) return NULL;
+    yyjson_mut_obj_add_str(d, root, "object", "list");
+    yyjson_mut_val *list = yyjson_mut_obj_add_arr(d, root, "data");
+    const char *const *presets = engine_presets(a->e);
+    for (int i = -1; i < 0 || (presets && presets[i]); i++) {
+        yyjson_mut_val *m = yyjson_mut_arr_add_obj(d, list);
+        char id[96];
+        snprintf(id, sizeof id, "sluice%s%.80s", i < 0 ? "" : ":", i < 0 ? "" : presets[i]);
+        yyjson_mut_obj_add_strcpy(d, m, "id", id);
+        yyjson_mut_obj_add_str(d, m, "object", "model");
+        yyjson_mut_obj_add_str(d, m, "owned_by", "sluice");
+        if (i < 0) {
+            yyjson_mut_val *meta = yyjson_mut_obj_add_obj(d, m, "meta");
+            add_text(d, meta, "file", s.model_file);
+            add_text(d, meta, "quantization", s.quantization);
+            if (s.sha256)
+                yyjson_mut_obj_add_str(d, meta, "sha256", s.sha256);
+            else
+                yyjson_mut_obj_add_null(d, meta, "sha256");
+            add_count(d, meta, "n_ctx", s.context_limit);
+        }
+    }
+    return write_doc(d);
+}
+
+static void health(api *a, srv_conn *c) {
+    engine_status s;
+    engine_get_status(a->e, &s);
+    if (s.state == ENG_STARTING || s.state == ENG_LOADING) {
+        srv_respond_error(c, 503, "loading", "The model is not loaded yet.", "Wait and try again.");
+        return;
+    }
+    const char *body = a->running ? "{\"status\":\"ok\",\"state\":\"busy\"}" : "{\"status\":\"ok\",\"state\":\"ready\"}";
+    srv_respond(c, 200, "application/json", NULL, body, strlen(body));
+}
+
+// ---- the status stream
+
+static void sub_closed(void *user) {
+    ((sub *)user)->conn = NULL;  // removed by api_pump
+}
+
+static void sub_send(sub *s, const char *status, long long now) {
+    char *copy = strdup(status);
+    if (!copy) return;
+    free(s->last);
+    s->last = copy;
+    s->sent_at = now;
+    srv_sse_send(s->conn, NULL, status);  // a failure ends in sub_closed
+}
+
+static void sweep_subs(api *a) {
+    for (sub **p = &a->subs; *p;) {
+        sub *s = *p;
+        if (s->conn) {
+            p = &s->next;
+            continue;
+        }
+        *p = s->next;
+        free(s->last);
+        free(s);
+        a->n_subs--;
+    }
+}
+
+static void subscribe(api *a, srv_conn *c) {
+    sweep_subs(a);
+    if (a->n_subs >= API_MAX_SUBSCRIBERS) {
+        srv_respond_error(c, 429, "busy", "The server has too many status streams.", "Close one, or poll /v1/sluice/status.");
+        return;
+    }
+    sub *s = calloc(1, sizeof *s);
+    char *status = s ? status_json(a) : NULL;
+    if (!status) {
+        free(s);
+        srv_respond_error(c, 500, "server_error", "The server is out of memory.", "Try again later.");
+        return;
+    }
+    s->a = a;
+    s->conn = c;
+    srv_on_close(c, sub_closed, s);
+    s->next = a->subs;
+    a->subs = s;
+    a->n_subs++;
+    if (!srv_sse_start(c)) sub_send(s, status, now_ms());
+    free(status);
+}
+
+static void publish(api *a) {
+    sweep_subs(a);
+    if (!a->subs) return;
+    long long now = now_ms();
+    if (now < a->next_check) return;
+    char *status = status_json(a);
+    long long next = now + EVENT_MS;
+    for (sub *s = a->subs; status && s; s = s->next) {
+        if (!strcmp(status, s->last ? s->last : "")) continue;
+        if (now - s->sent_at >= EVENT_MS)
+            sub_send(s, status, now);
+        else if (s->sent_at + EVENT_MS < next)
+            next = s->sent_at + EVENT_MS;  // a change is waiting for its turn
+    }
+    a->next_check = next;
+    free(status);
+}
+
+// ---- routing and the loop
+
+void api_handle(srv_conn *c, const srv_request *r, void *user) {
+    api *a = user;
+    size_t n = strcspn(r->target, "?");
+    static const struct {
+        const char *path, *allow;
+    } routes[] = {
+        {"/v1/chat/completions", "POST"}, {"/health", "GET, HEAD"},     {"/v1/models", "GET, HEAD"},
+        {"/v1/sluice/status", "GET, HEAD"}, {"/v1/sluice/events", "GET"},
+    };
+    int route = -1;
+    for (int i = 0; i < 5; i++)
+        if (strlen(routes[i].path) == n && !strncmp(routes[i].path, r->target, n)) route = i;
+    if (route < 0) {
+        srv_respond_error(c, 404, "not_found", "No such endpoint.", "See docs/dev/server-api.md for the endpoints.");
+        return;
+    }
+    int ok = route == 0 ? !strcmp(r->method, "POST")
+             : !strcmp(r->method, "GET") || (route != 4 && !strcmp(r->method, "HEAD"));
+    if (!ok) {
+        size_t len;
+        char allow[32];
+        char *body = srv_error_json("method_not_allowed", "This endpoint does not take this HTTP method.",
+                                    "Use the method in the Allow header.", &len);
+        snprintf(allow, sizeof allow, "Allow: %s\r\n", routes[route].allow);
+        srv_respond(c, 405, "application/json", allow, body, body ? len : 0);
+        free(body);
+        return;
+    }
+    switch (route) {
+    case 0: chat(a, c, r); break;
+    case 1: health(a, c); break;
+    case 2: respond_json(c, models_json(a)); break;
+    case 3: respond_json(c, status_json(a)); break;
+    default: subscribe(a, c); break;
+    }
+}
+
+void api_pump(api *a) {
+    engine_event ev;
+    for (int i = 0; i < MAX_PUMP && engine_next(a->e, &ev); i++) {
+        job *j = a->running;
+        if (!j) continue;
+        if (ev.type != ENG_DONE && ev.type != ENG_ERROR) {
+            if (j->conn) add_piece(j, &ev);
+            continue;
+        }
+        if (j->conn) {
+            if (ev.type == ENG_ERROR)
+                finish_error(j, &ev);
+            else if (j->req->stream)
+                finish_stream(j, &ev);
+            else
+                finish_body(j, &ev);
+            // a failed answer leaves the callback set; it must not find the freed job
+            srv_on_close(j->conn, NULL, NULL);
+        }
+        a->running = NULL;
+        job_free(j);
+        start_next(a);
+    }
+    publish(a);
+}
+
+int api_wait_ms(const api *a) {
+    if (!a->subs) return -1;
+    long long left = a->next_check - now_ms();
+    return left < 1 ? 1 : left > EVENT_MS ? EVENT_MS : (int)left;
+}
+
+api *api_create(engine *e, int queue) {
+    if (queue < 0 || queue > API_MAX_QUEUE) return NULL;
+    api *a = calloc(1, sizeof *a);
+    if (!a) return NULL;
+    a->e = e;
+    a->max_queue = queue;
+    return a;
+}
+
+void api_destroy(api *a) {
+    if (!a) return;
+    job_free(a->running);
+    while (a->head) {
+        job *next = a->head->next;
+        job_free(a->head);
+        a->head = next;
+    }
+    while (a->subs) {
+        sub *next = a->subs->next;
+        free(a->subs->last);
+        free(a->subs);
+        a->subs = next;
+    }
+    free(a);
+}

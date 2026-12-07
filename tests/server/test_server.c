@@ -311,6 +311,30 @@ static void test_host(void) {
     EXPECT_HOST(s, "box.lan:9", 421);
     EXPECT_HOST(s, "box.lan.evil.example", 421);
     EXPECT_HOST(s, "evil.example", 421);
+
+    // an Origin header (a browser's) must name a local page or an allowed host, over http, on any port
+    static const struct {
+        const char *origin;
+        int want;
+    } origins[] = {
+        {"http://localhost", 200}, {"http://LocalHost:3000", 200}, {"HTTP://127.0.0.1:9", 200}, {"http://[::1]:65535", 200},
+        {"http://box.lan:5", 200}, {"http://[fd00::2]", 200},
+        {"http://evil.example", 403}, {"http://localhost.evil.example", 403}, {"http://localhost@evil.example", 403},
+        {"https://localhost", 403}, {"null", 403}, {"", 403}, {"localhost", 403}, {"http://", 403},
+        {"http://localhost:", 403}, {"http://localhost:65536", 403}, {"http://localhost:80x", 403},
+        {"http://localhost/", 403}, {"http://localhost http://evil.example", 403}, {"http://[::1]x", 403},
+    };
+    for (size_t i = 0; i < sizeof origins / sizeof *origins; i++) {
+        client o;
+        cl_open_tcp(&o, s);
+        char h[200];
+        snprintf(h, sizeof h, "Host: localhost\r\nOrigin: %s\r\n", origins[i].origin);
+        int got = status_of(s, o.fd, "HTTP/1.1", h);
+        if (!check(got == origins[i].want, origins[i].origin, __LINE__)) printf("  got %d\n", got);
+    }
+    client twice;
+    cl_open_tcp(&twice, s);
+    CHECK(status_of(s, twice.fd, "HTTP/1.1", "Host: localhost\r\nOrigin: http://localhost\r\nOrigin: http://localhost\r\n") == 403);
     srv_destroy(s);
 
     cfg.allowed_hosts = NULL;  // the Unix socket takes any Host
@@ -320,7 +344,40 @@ static void test_host(void) {
     if (!CHECK(s)) return;
     CHECK(status_of(s, connect_unix(cfg.unix_path), "HTTP/1.1", "Host: evil.example\r\n") == 200);
     CHECK(status_of(s, connect_unix(cfg.unix_path), "HTTP/1.0", "") == 200);
+    CHECK(status_of(s, connect_unix(cfg.unix_path), "HTTP/1.1", "Host: x\r\nOrigin: http://evil.example\r\n") == 200);
     EXPECT_HOST(s, "evil.example", 421);  // TCP of the same server still checks
+    srv_destroy(s);
+}
+
+// An fd given to srv_watch ends the wait; a target that is not a path is refused (this server is not a proxy).
+static void test_watch_and_target(void) {
+    srv_config cfg = test_config();
+    srv *s = start(&cfg);
+    if (!CHECK(s)) return;
+    int p[2];
+    CHECK(pipe(p) == 0);
+    srv_watch(s, p[0]);
+    long long t = now_ms();
+    srv_poll(s, 50);
+    CHECK(now_ms() - t >= 40);
+    CHECK(write(p[1], "x", 1) == 1);
+    t = now_ms();
+    CHECK(srv_poll(s, 2000) == 0 && now_ms() - t < 1000);
+    srv_watch(s, -1);
+    t = now_ms();
+    srv_poll(s, 50);
+    CHECK(now_ms() - t >= 40);
+    close(p[0]);
+    close(p[1]);
+    EXPECT_ERROR(s, "GET http://evil.example/a HTTP/1.1\r\nHost: x\r\n\r\n", 400, "invalid_request");
+    EXPECT_ERROR(s, "GET http://x/a HTTP/1.1\r\nHost: x\r\n\r\n", 400, "invalid_request");
+    EXPECT_ERROR(s, "GET * HTTP/1.1\r\nHost: x\r\n\r\n", 400, "invalid_request");
+    CHECK(n_requests == 0);
+    client c;
+    cl_open_tcp(&c, s);
+    cl_puts(&c, s, "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(cl_wait(&c, s, "OPTIONS * []", 1));
+    cl_close(&c);
     srv_destroy(s);
 }
 
@@ -795,6 +852,7 @@ int main(int argc, char **argv) {
         {"disconnect_and_slow_reader", test_disconnect_and_slow_reader}, {"sse", test_sse},
         {"max_connections", test_max_connections}, {"unix_socket", test_unix_socket},
         {"config_and_json", test_config_and_json}, {"mutated_input", test_mutated_input}, {"host", test_host},
+        {"watch_and_target", test_watch_and_target},
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = failures;
