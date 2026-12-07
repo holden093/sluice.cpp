@@ -1,0 +1,38 @@
+// Fuzzes the reader of the chat request body (request.c and yyjson): the input is the body.
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "request.h"
+
+static size_t text(const char *s) { return s ? strlen(s) : 0; }
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    static const char *const presets[] = {"coder", "planner", NULL};
+    // a copy of exactly this size, so that a read past the end is seen
+    char *body = malloc(size ? size : 1);
+    if (!body) abort();
+    if (size) memcpy(body, data, size);
+    char err[256] = "";
+    chat_request *r = chat_request_parse(body, size, presets, err, sizeof err);
+    free(body);  // the result must not point into the input
+    if (!r) {
+        if (!err[0]) abort();  // a refusal says why
+        return 0;
+    }
+    const engine_request *e = &r->engine;
+    size_t n = text(e->tools_json) + text(e->preset) + text(e->reasoning_effort);
+    if (!e->n_messages) abort();
+    for (size_t i = 0; i < e->n_messages; i++) {
+        const engine_message *m = &e->messages[i];
+        n += text(m->role) + text(m->content) + text(m->reasoning) + text(m->tool_call_id);
+        for (size_t k = 0; k < m->n_tool_calls; k++)
+            n += text(m->tool_calls[k].id) + text(m->tool_calls[k].name) + text(m->tool_calls[k].arguments);
+    }
+    for (size_t i = 0; i < e->n_stop; i++) n += text(e->stop[i]);
+    if (!n) abort();  // every message has a role
+    chat_request_free(r);
+    return 0;
+}

@@ -52,3 +52,42 @@ add_test(NAME server_api COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/tes
 add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_links.py ${CMAKE_SOURCE_DIR})
 set_tests_properties(server_unit server_client server_request server_api PROPERTIES TIMEOUT 120)
+
+# Fuzz targets (tests/server/fuzz/). Their replay over the corpus and the reproducers is always a test; the fuzzers
+# themselves need clang and -DSLUICE_SERVER_FUZZ=ON.
+option(SLUICE_SERVER_FUZZ "Build the libFuzzer targets of the server core (needs clang)" OFF)
+set(_fuzz tests/server/fuzz)
+set(_sources_http ${_fuzz}/fuzz_http.c src/server/api.c src/server/json.c src/server/request.c)
+set(_sources_request ${_fuzz}/fuzz_request.c src/server/request.c)
+foreach(t http request)
+    add_executable(replay_${t} ${_sources_${t}} ${_fuzz}/replay.c)
+    set(_targets replay_${t})
+    if(SLUICE_SERVER_FUZZ)
+        if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+            message(FATAL_ERROR "SLUICE_SERVER_FUZZ needs clang (libFuzzer): configure with -DCMAKE_C_COMPILER=clang")
+        endif()
+        # the vendored parsers are compiled in, so that the fuzzer sees their coverage
+        add_executable(fuzz_${t} ${_sources_${t}} third_party/yyjson/yyjson.c ${_ll}/src/llhttp.c ${_ll}/src/api.c
+            ${_ll}/src/http.c)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+            target_sources(fuzz_${t} PRIVATE ${_ll}/src/llhttp_sse42.c)
+            target_compile_definitions(fuzz_${t} PRIVATE LLHTTP_SSE42_DISPATCH)
+        endif()
+        target_include_directories(fuzz_${t} PRIVATE third_party/yyjson ${_ll}/include)
+        target_compile_options(fuzz_${t} PRIVATE -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -g)
+        target_link_options(fuzz_${t} PRIVATE -fsanitize=fuzzer,address,undefined)
+        list(APPEND _targets fuzz_${t})
+    endif()
+    target_link_libraries(replay_${t} PRIVATE sluice_vendor)
+    foreach(x ${_targets})
+        # abort() is how a harness reports; fortified calls would bypass the wrapped functions
+        target_compile_options(${x} PRIVATE -UNDEBUG -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
+        target_include_directories(${x} PRIVATE src/server)
+        if(t STREQUAL "http")
+            target_link_options(${x} PRIVATE -Wl,--wrap=poll,--wrap=accept4,--wrap=recv,--wrap=send)
+        endif()
+    endforeach()
+    add_test(NAME server_fuzz_replay_${t} COMMAND replay_${t} ${CMAKE_SOURCE_DIR}/${_fuzz}/corpus/${t}
+        ${CMAKE_SOURCE_DIR}/${_fuzz}/regress/${t})
+    set_tests_properties(server_fuzz_replay_${t} PROPERTIES TIMEOUT 120)
+endforeach()

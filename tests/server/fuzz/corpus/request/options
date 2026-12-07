@@ -1,0 +1,1 @@
+{"messages":[{"role":"user","content":"x"}],"temperature":0.5,"top_p":0.9,"top_k":20,"min_p":0.1,"presence_penalty":-1.5,"seed":-7,"max_tokens":5,"max_completion_tokens":9,"stop":["END","x"],"reasoning_effort":"none","enable_thinking":false,"chat_template_kwargs":{"enable_thinking":true},"model":"sluice:coder","preset":"planner","unknown":{"a":[1,null,true]}}

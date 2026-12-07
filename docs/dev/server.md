@@ -29,11 +29,37 @@ ctest --test-dir build-server --output-on-failure
 | `server_client` | The transport, seen by the HTTP client of Python. |
 | `server_request` | Reading and checking the body of a chat request. |
 | `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, streams, the queue, cancel, status, metrics, the API key. |
+| `server_fuzz_replay_http`, `server_fuzz_replay_request` | The two fuzz targets, run once over their saved inputs (see Fuzzing). |
 | `names`, `doc_links` | The checks of the whole repository for old names and for broken links. |
 
 To find a test that fails only sometimes, run each one many times: `ctest --test-dir build-server -R server_ --repeat until-fail:20`.
 
 The tests listen on free ports of `127.0.0.1`. One case of `server_api` starts on `0.0.0.0` with an API key and stops at once. No test listens beyond loopback without a key: `server_unit` replaces such an address with loopback inside the call to `bind()`, and `server_api` uses `192.0.2.1`, an address that no machine has. Their Unix sockets are inside the build directory.
+
+## Fuzzing
+
+A fuzzer feeds a program with many generated inputs and watches for crashes. The server core has two targets in `tests/server/fuzz/`:
+
+| Target | What gets the input |
+|---|---|
+| `fuzz_http` | The whole HTTP path: the real `poll()` loop and the endpoints, with a small engine inside the harness. No sockets: `poll`, `accept4`, `recv` and `send` are replaced when the program is linked. One input can hold several reads on up to three connections. The comment in `fuzz_http.c` gives the format. |
+| `fuzz_request` | The reader of the chat request body. |
+
+The fuzzers need clang with libFuzzer (on Ubuntu: the packages `clang`, `libclang-rt-dev` and `llvm`). They are built with the address and undefined-behaviour checkers:
+
+```sh
+CC=clang cmake -S . -B build-fuzz -DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_SERVER_FUZZ=ON
+cmake --build build-fuzz -j4 --target fuzz_http fuzz_request
+mkdir -p build-fuzz/found/http build-fuzz/found/request
+build-fuzz/fuzz_http -max_total_time=1800 -timeout=1 -rss_limit_mb=2048 -max_len=20000 -dict=tests/server/fuzz/http.dict -artifact_prefix=build-fuzz/found/ build-fuzz/found/http tests/server/fuzz/corpus/http
+build-fuzz/fuzz_request -max_total_time=1800 -timeout=1 -rss_limit_mb=2048 -max_len=65536 -dict=tests/server/fuzz/json.dict -artifact_prefix=build-fuzz/found/ build-fuzz/found/request tests/server/fuzz/corpus/request
+```
+
+The fuzzer writes new inputs to the first directory and only reads the seed corpus. `-timeout=1` reports an input that takes more than a second.
+
+When a fuzzer finds a failure, it writes the input to a file. Make it small with `fuzz_http -minimize_crash=1 -runs=100000 FILE`, put it in `tests/server/fuzz/regress/http/` (or `request/`), and fix the bug. The replay tests run every file there, in every build, with no clang needed. To run them with the checkers, use a `-DSLUICE_SANITIZE=address,undefined` build.
+
+On 2026-12-07 each target ran for 30 minutes on one core of an Intel i5-13500 and found nothing: 16 million inputs for `fuzz_http`, 106 million for `fuzz_request`.
 
 ## The stand-in engine
 
@@ -73,3 +99,7 @@ These are fields of `srv_config` too.
 | `log` | Gets the warning that is printed for an address that is not loopback. Standard error by default. |
 
 On such an address, clients also send a `Host` name that must be in `allowed_hosts`.
+
+## Open points
+
+- A server program will read the API key from a file. It must trim or refuse spaces around the key: the server ignores spaces around the key that a client sends, so a stored key with a space at either end never matches.
