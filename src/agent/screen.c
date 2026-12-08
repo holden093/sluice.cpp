@@ -497,10 +497,186 @@ static void card_rows(entry *e, int width) {
     }
 }
 
+static int visible_cells(const char *s) {
+    term_wstate ws = {0};
+    int w = 0;
+    const size_t n = strlen(s);
+    for (size_t i = 0; i < n;) {
+        if (s[i] == '\x1b') {
+            while (i < n && s[i] != 'm') i++;
+            i++;
+            continue;
+        }
+        uint32_t cp;
+        int len = term_u8dec((const unsigned char *)s + i, n - i, &cp);
+        if (len <= 0) len = 1, cp = '?';
+        w += term_cell_width(cp, &ws);
+        i += (size_t)len;
+    }
+    return w;
+}
+
+// The rows of content between two bars: "│ content │".
+static void framed(rows *out, const rows *content, int width) {
+    const int amber = BOLD | ROLE(R_WARN), inner = width - 4;
+    for (size_t i = 0; i < content->n; i++) {
+        str s = {0};
+        put_style(&s, amber);
+        add_s(&s, G(G_CODE_BAR));
+        put_style(&s, ROLE(R_TEXT));
+        add_s(&s, " ");
+        add_s(&s, content->p[i]);
+        put_style(&s, ROLE(R_TEXT));
+        for (int w = visible_cells(content->p[i]); w < inner; w++) add_s(&s, " ");
+        add_s(&s, " ");
+        put_style(&s, amber);
+        add_s(&s, G(G_CODE_BAR));
+        put_style(&s, ROLE(R_TEXT));
+        push(out, &s);
+    }
+}
+
+static void frame_edge(rows *out, int top, int width) {
+    // the code frame's corners, closed on the right
+    const char *left = current.ascii ? "+" : top ? "┌" : "└", *right = current.ascii ? "+" : top ? "┐" : "┘";
+    str s = {0};
+    put_style(&s, BOLD | ROLE(R_WARN));
+    add_s(&s, left);
+    for (int i = 2; i < width; i++) add_s(&s, G(G_RULE));
+    add_s(&s, right);
+    put_style(&s, ROLE(R_TEXT));
+    push(out, &s);
+}
+
+// one paragraph of outside text, whatever line ends it holds
+static void paragraph(rows *out, const char *label, const char *text, int width) {
+    cells l = {0};
+    add_cells(&l, label, strlen(label), BOLD);
+    char *flat = strdup(text);
+    for (char *p = flat; p && *p; p++)
+        if (*p == '\n' || *p == '\r') *p = ' ';
+    char *safe = flat ? safe_line(flat, strlen(flat)) : NULL;
+    if (safe) add_cells(&l, safe, strlen(safe), 0);
+    wrap(out, &l, width, "", "  ", 0);
+    free(safe);
+    free(flat);
+    free(l.c);
+}
+
+// The lines of a diff, coloured, wrapped (nothing is cut off at the edge). The file names at the top are left out.
+// Stops after limit rows; returns the lines that did not fit.
+static long diff_rows(rows *out, const char *text, size_t len, int width, size_t limit) {
+    const char *at = text, *end = text + len, *p;
+    size_t n;
+    long left = 0;
+    int in_head = 1;
+    while (next_line(&at, end, &p, &n)) {
+        if (in_head && n >= 3 && (!strncmp(p, "---", 3) || !strncmp(p, "+++", 3))) continue;
+        in_head = 0;
+        if (limit && out->n >= limit) {
+            left++;
+            continue;
+        }
+        const int style = *p == '+' ? ROLE(R_OK) : *p == '-' ? ROLE(R_ERR) : *p == ' ' ? 0 : ROLE(R_SECOND);
+        char *safe = safe_line(p, n);
+        cells l = {0};
+        if (safe) add_cells(&l, safe, strlen(safe), style);
+        wrap(out, &l, width, "", " ", style);
+        free(l.c);
+        free(safe);
+    }
+    return left;
+}
+
+static void ask_rows(entry *e, int width, int height) {
+    const int inner = width - 4;
+    rows r = {0};
+    const char *head = e->ask == ASK_UNDO  ? "Undo a change"
+                       : e->ask == ASK_READ ? "Read a hidden file or folder"
+                       : e->creates         ? "Create a file"
+                                            : "Edit a file";
+    cells l = {0};
+    char part[128];
+    snprintf(part, sizeof part, "%s%s", current.colour ? "" : "[ACTION REQUIRED] ", head);
+    add_cells(&l, part, strlen(part), current.colour ? BOLD | ROLE(R_WARN) : BOLD | REVERSE);
+    wrap(&r, &l, inner, "", "", 0);
+    free(l.c);
+    snprintf(part, sizeof part, "%s%s", e->creates ? " (new file)" : "", e->hidden && e->ask != ASK_READ ? " (hidden file)" : "");
+    const size_t size = strlen(e->title ? e->title : "") + strlen(part) + 1;
+    char *target = malloc(size);
+    if (target) snprintf(target, size, "%s%s", e->title ? e->title : "", part);
+    paragraph(&r, "File: ", target ? target : "", inner);
+    free(target);
+    if (e->ask == ASK_EDIT) {  // the model's words may not push the file off the screen
+        const char *why = e->note && *e->note ? e->note : "no reason given";
+        size_t n = strlen(why);
+        if (n > CARD_WHY) {
+            n = CARD_WHY;
+            while (n && ((unsigned char)why[n] & 0xc0) == 0x80) n--;
+        }
+        char shown[CARD_WHY + 8];
+        snprintf(shown, sizeof shown, "%.*s%s", (int)n, why, why[n] ? "..." : "");
+        paragraph(&r, "Why: ", shown, inner);
+    }
+    if (e->ask == ASK_UNDO && e->note) paragraph(&r, "Change: ", e->note, inner);
+    const int folder = e->ask == ASK_READ && e->note && *e->note;
+    if (folder) {
+        char *name = malloc(strlen(e->note) + 2);
+        if (name) sprintf(name, "%s/", e->note);
+        paragraph(&r, "Folder: ", name ? name : e->note, inner);
+        free(name);
+    }
+    if (e->ask == ASK_EDIT) {
+        if (!current.colour) {
+            char gone[40], come[40];
+            tone_tag(TONE_REMOVED, e->removed, gone, sizeof gone);
+            tone_tag(TONE_ADDED, e->added, come, sizeof come);
+            snprintf(part, sizeof part, "%s %s", gone, come);
+            layout_plain(&r, part, strlen(part), inner, "", "", "");
+        }
+        // as much of the change as leaves the file and the keys on the screen
+        // the frame, the notice of a cut and the keys (one row, or four stacked) take the rest
+        const int rest = (int)r.n + 3 + (inner >= 67 ? 1 : 4);
+        const int room = height - rest > 2 ? height - rest : 2;
+        rows d = {0};
+        const long left = diff_rows(&d, e->text ? e->text : "", e->len, inner, (size_t)room);
+        for (size_t i = 0; i < d.n && i < (size_t)room; i++) {  // a long line may wrap past the room
+            str s = {0};
+            add_s(&s, d.p[i]);
+            push(&r, &s);
+        }
+        const int cut = d.n > (size_t)room;
+        rows_free(&d);
+        if (left || cut) {
+            if (cut)
+                snprintf(part, sizeof part, "%s more of the change is not shown: press d", G(G_DOTS));
+            else
+                snprintf(part, sizeof part, "%s %ld more lines of the change are not shown: press d", G(G_DOTS), left);
+            layout_plain(&r, part, strlen(part), inner, "", "", "warn");
+        }
+    }
+    static const char *const edit_keys[] = {"[A] approve and write", "[R] reject", "[N] reject with a note", "[d] diff"};
+    static const char *const read_keys[] = {"[A] approve once", "[R] reject", "[N] reject with a note",
+                                            "[F] allow this hidden folder for this session"};
+    static const char *const undo_keys[] = {"[A] approve and undo", "[R] reject"};
+    const char *const *keys = e->ask == ASK_EDIT ? edit_keys : e->ask == ASK_READ ? read_keys : undo_keys;
+    const size_t n = e->ask == ASK_EDIT ? 4 : e->ask == ASK_READ ? (folder ? 4 : 3) : 2;
+    int need = 0;
+    for (size_t i = 0; i < n; i++) need += (int)strlen(keys[i]) + (i ? 2 : 0);
+    // beside each other if they fit and the window is not narrow
+    const int window = width + (width + 2 < NARROW_BELOW ? 2 : 4);
+    layout_buttons(&r, keys, n, need <= inner ? window : 0);
+    frame_edge(&e->made, 1, width);
+    framed(&e->made, &r, width);
+    frame_edge(&e->made, 0, width);
+    rows_free(&r);
+}
+
 // the rows of one entry, made again only when something that shows has changed
-static const rows *entry_rows(entry *e, int width) {
+static const rows *entry_rows(entry *e, int width, int height) {
     if (e->made.n && e->made_width == width && e->made_len == e->len && e->made_open == e->open &&
-        e->made_tokens == e->tokens && e->made_look == look_key() && e->made_tone == (int)e->tone)
+        e->made_tokens == e->tokens && e->made_look == look_key() && e->made_tone == (int)e->tone &&
+        (e->kind != ENTRY_ASK || e->made_height == height))
         return &e->made;
     rows_free(&e->made);
     const char *text = e->text ? e->text : "";
@@ -512,6 +688,8 @@ static const rows *entry_rows(entry *e, int width) {
         layout_markdown(&e->made, text, e->len, width);
     } else if (e->kind == ENTRY_TOOL) {
         card_rows(e, width);
+    } else if (e->kind == ENTRY_ASK) {
+        ask_rows(e, width, height);
     } else if (e->kind == ENTRY_NOTE) {
         const int role = tone_role(e->tone);
         *first = 0;
@@ -540,6 +718,7 @@ static const rows *entry_rows(entry *e, int width) {
     e->made_tokens = e->tokens;
     e->made_look = look_key();
     e->made_tone = (int)e->tone;
+    e->made_height = height;
     return &e->made;
 }
 
@@ -550,7 +729,7 @@ static int gap_before(const view *v, size_t i) {  // a thought belongs to what f
 
 static long total_rows(view *v, int width) {
     long total = 0;
-    for (size_t i = 0; i < v->n; i++) total += gap_before(v, i) + (long)entry_rows(&v->e[i], width)->n;
+    for (size_t i = 0; i < v->n; i++) total += gap_before(v, i) + (long)entry_rows(&v->e[i], width, v->pane_height)->n;
     return total;
 }
 
@@ -788,6 +967,30 @@ static void input_rows(const view *v, int width, rows *out, long *cursor_row, in
     } while (at < len);
 }
 
+// a diff or a list over the whole screen: a title, the lines from modal_top, the hint
+static void modal_frame(view *v, str *f, int width, int height, int margin) {
+    const int inner = width - 2 * margin, pane = height - 3;
+    rows r = {0};
+    diff_rows(&r, v->modal_text, strlen(v->modal_text), inner, 0);
+    const long max = (long)r.n > pane ? (long)r.n - pane : 0;
+    if (v->modal_top > max) v->modal_top = max;
+    if (v->modal_top < 0) v->modal_top = 0;
+    v->pane_height = pane;
+    at_row(f, 1, R_TEXT, margin);
+    put_cut(f, v->modal_title ? v->modal_title : "", inner, BOLD, 1);
+    at_row(f, 2, R_TEXT, margin);
+    put_style(f, ROLE(R_BORDER));
+    for (int i = 0; i < inner; i++) add_s(f, G(G_RULE));
+    for (int row = 0; row < pane; row++) {
+        at_row(f, 3 + row, R_TEXT, margin);
+        if (v->modal_top + row < (long)r.n) add_s(f, r.p[v->modal_top + row]);
+    }
+    rows_free(&r);
+    at_row(f, height, R_TEXT, margin);
+    put_hint(f, "q back\nUp/Down\nPgUp/PgDn scroll", inner);
+    v->shown_n = 0;
+}
+
 char *view_frame(view *v, int width, int height, size_t *len) {
     str f = {0};
     layout_look(&v->look);
@@ -802,6 +1005,12 @@ char *view_frame(view *v, int width, int height, size_t *len) {
         return f.failed ? (free(f.p), NULL) : f.p;
     }
     const int margin = width < NARROW_BELOW ? 1 : 2, inner = width - 2 * margin;
+    if (v->modal_text) {
+        modal_frame(v, &f, width, height, margin);
+        add_s(&f, "\x1b[?2026l");
+        *len = f.len;
+        return f.failed ? (free(f.p), NULL) : f.p;
+    }
     const int top_rows = header(v, &f, width, margin);
     v->header_rows = top_rows;
 
@@ -824,7 +1033,7 @@ char *view_frame(view *v, int width, int height, size_t *len) {
     int row = 0;
     for (size_t i = 0; i < v->n && row < pane; i++) {
         const int gap = gap_before(v, i);
-        const rows *r = entry_rows(&v->e[i], inner);
+        const rows *r = entry_rows(&v->e[i], inner, pane);
         for (long k = 0; k < gap + (long)r->n && row < pane; k++) {
             if (first + k < v->top) continue;
             at_row(&f, top_rows + 1 + row, R_TEXT, margin);
@@ -873,4 +1082,35 @@ entry *view_add_card(view *v, const char *title, const char *note, int failed, l
     e->last_line = last;
     e->ms = ms;
     return e;
+}
+
+entry *view_add_ask(view *v, ask_kind kind, const char *path, const char *why, const char *diff, int creates, int hidden,
+                    long added, long removed) {
+    entry *e = view_add(v, ENTRY_ASK, diff, strlen(diff));
+    if (!e) return NULL;
+    e->ask = kind;
+    e->title = strdup(path);
+    e->note = strdup(why);
+    e->creates = creates;
+    e->hidden = hidden;
+    e->added = added;
+    e->removed = removed;
+    return e;
+}
+
+void view_settle(entry *e, const char *title, const char *note, int failed, long first, long last, long ms,
+                 const char *details) {
+    free(e->title);
+    free(e->note);
+    e->kind = ENTRY_TOOL;
+    e->title = strdup(title);
+    e->note = note && *note ? strdup(note) : NULL;
+    e->failed = failed;
+    e->first_line = first;
+    e->last_line = last;
+    e->ms = ms;
+    e->open = 0;
+    e->len = 0;
+    entry_append(e, details, strlen(details));
+    rows_free(&e->made);
 }

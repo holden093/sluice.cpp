@@ -28,6 +28,9 @@ typedef enum { PATH_FINE, PATH_HIDDEN, PATH_OUTSIDE, PATH_SECRET } path_read;  /
 // is no such tool.
 char *agent_read_tool_json(const char *name);
 
+// A part of the path is ".git", in any case.
+int agent_in_git(const char *rel);
+
 // A word of a command line, taken as a file name ("~" stands for HOME): what reading it would mean by the read tools'
 // rules. A word that names nothing is fine.
 path_read agent_read_check(const char *word);

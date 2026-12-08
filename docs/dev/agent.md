@@ -1,6 +1,6 @@
 # sluice-agent
 
-`sluice-agent` is a coding agent in the making. It is a separate program that talks to a running sluice server (the [server API](server-api.md)); it holds no model. Today the program can chat: on a full screen, or with one prompt from the command line. It keeps the conversation in memory only. The libraries that will change files and run commands exist (see Changing files and Running commands), but nothing calls them yet: the model gets no tools.
+`sluice-agent` is a coding agent in the making. It is a separate program that talks to a running sluice server (the [server API](server-api.md)); it holds no model. On its full screen the model can read and search the project and change files, each change after your approval (see Tools and Approval); with one prompt from the command line it only answers. The program keeps the conversation in memory only. It does not run commands yet: the library for that exists (see Running commands), but nothing calls it.
 
 A server program for the real model does not exist yet. Until it does, the agent runs against the [server core](server.md) with its stand-in engine, or against another OpenAI-style server.
 
@@ -14,7 +14,7 @@ ctest --test-dir build-agent
 
 Running commands, and the test of it, need [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) and a kernel that lets a user make namespaces.
 
-`-DSLUICE_AGENT=ON` is off by default; without it the build is as before. It also works with the full build (without `SLUICE_SERVER_CORE_ONLY`), where only the unit test of the agent is registered: the client test needs the stand-in server. The build lines are in `cmake/agent.cmake`.
+`-DSLUICE_AGENT=ON` is off by default; without it the build is as before. It also works with the full build (without `SLUICE_SERVER_CORE_ONLY`); the agent's tests are registered there too, and the stand-in server that some of them need is built from the server core's sources. The build lines are in `cmake/agent.cmake`.
 
 ## Run
 
@@ -33,6 +33,7 @@ Without `--once` the program shows the chat screen; standard input and output mu
 | `--theme NAME` | The chat screen's colours: `dark`, `light` or `auto`. Default: the environment variable `SLUICE_AGENT_THEME`, else `dark`. |
 | `--ascii` | The chat screen uses ASCII characters only. |
 | `--tool-rounds N` | The most rounds of tool calls in one turn of the chat screen, 1 to 1000. Default: the environment variable `SLUICE_AGENT_TOOL_ROUNDS`, else 20. |
+| `--approval-delay MS` | How long a new approval card ignores the keys, 0 to 10000 milliseconds. Default: the environment variable `SLUICE_AGENT_APPROVAL_DELAY`, else 600. |
 | `--url URL` | `unix:/path` or `http://HOST[:PORT]` (port 8080 if not given; a final `/v1` is allowed). Default: the socket `$XDG_RUNTIME_DIR/sluice/server.sock`. `https` is not supported. |
 | `--allow-remote` | Permit a remote address (see below). |
 | `--api-key-file FILE` | The server's API key: the first line of FILE, at most 511 bytes. Sent over TCP only. There is no option that takes the key itself, so that it does not show in the process list. |
@@ -77,6 +78,8 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 | Ctrl+T, Alt+t | The same without Esc. Esc and t typed with no pause between them are Alt+t. |
 | Ctrl+C | Stop the reply (the request is closed); with no reply coming, empty the box. |
 | Ctrl+D | With an empty box and no reply coming: leave. Otherwise: delete the character under the cursor (nothing in an empty box during a reply). The hint says `Ctrl+D quit` only when it does. |
+| `/undo` | Take back the last change, after a confirmation (see Approval). |
+| `/changes`, Ctrl+G | The files changed in this session, over the whole screen; q or Esc closes. |
 | `/quit` | Leave (typed and sent with Enter; during a reply, stop it first with Ctrl+C). |
 | Mouse | The wheel scrolls; a click on a thought line or a tool card shows or hides it. With the mouse taken, most terminals select text with Shift held. |
 
@@ -129,17 +132,17 @@ Truecolour is used when `COLORTERM` is `truecolor` or `24bit`, else the 256 colo
 
 ### Without colour
 
-With `NO_COLOR` set (to anything) no colour code is sent: only bold and reverse video. What colour would say is then said in words in front of the text: `[OK]`, `[WARN]`, `[ERR]`, `[ACTION REQUIRED]`, `[ELEVATED]`, `[SYSTEM ACCESS]`, `[+ N]` and `[- N]` for N added or removed lines. The approval and diff tags have no user yet. The same holds for `TERM=dumb`, but the chat screen does not start on such a terminal at all (`--once` has no colours).
+With `NO_COLOR` set (to anything) no colour code is sent: only bold and reverse video. What colour would say is then said in words in front of the text: `[OK]`, `[WARN]`, `[ERR]`, `[ACTION REQUIRED]`, `[ELEVATED]`, `[SYSTEM ACCESS]`, `[+ N]` and `[- N]` for N added or removed lines. `[ELEVATED]` and `[SYSTEM ACCESS]` have no user yet. The same holds for `TERM=dumb`, but the chat screen does not start on such a terminal at all (`--once` has no colours).
 
 ### ASCII
 
-With `--ascii`, or when the locale (`LC_ALL`, `LC_CTYPE`, `LANG`, the first that is set) is not UTF-8, the screen holds ASCII only: `>` and `v` for the thought markers, `-` and `|` and `+-` for rules and code frames, `...` for a cut, and `[ok]`, `[x]`, `*`, `~`, `!`, `->` for the symbols of later cards. Every other non-ASCII character, also in replies and file names, shows as `?`.
+With `--ascii`, or when the locale (`LC_ALL`, `LC_CTYPE`, `LANG`, the first that is set) is not UTF-8, the screen holds ASCII only: `>` and `v` for the thought markers, `-` and `|` and `+-` for rules and code frames, `...` for a cut, `[ok]` and `[x]` on tool cards, and `*`, `~`, `!`, `->` for symbols that nothing shows yet. Every other non-ASCII character, also in replies and file names, shows as `?`.
 
 ### Narrow windows
 
-The screen has a margin of 2 cells on each side. Under 68 columns the margin is 1 cell and the header is one line: `sluice-agent`, the badge, the rules of `AGENTS.md`, the folder's name, then the server's items, left out from the right when they do not fit. The buttons of an approval card (not built yet) stand one per row.
+The screen has a margin of 2 cells on each side. Under 68 columns the margin is 1 cell and the header is one line: `sluice-agent`, the badge, the rules of `AGENTS.md`, the folder's name, then the server's items, left out from the right when they do not fit. The buttons of an approval card stand one per row (also in a wider window when they do not fit beside each other).
 
-Not there yet: approval cards, editing and running commands; saved history and sessions.
+Not there yet: running commands; saved history and sessions.
 
 ## Tools
 
@@ -149,10 +152,20 @@ In the chat screen the model is offered four tools with every request. It asks f
 |---|---|
 | `read_file` | Sluice's own read tool (`src/tools.c`), with its declaration and limits: numbered lines, 200 by default and 400 at most, a result of at most 32 KiB. |
 | `search` | Sluice's own search: a text or an extended regular expression, at most 100 matches. |
-| `edit_file` | Declared. Answered "not available yet"; nothing is changed. |
+| `edit_file` | `path`, `old_string`, `new_string` and `why` (the model's reason). Replaces a text that occurs exactly once, or creates a file with `old_string` empty, by the rules of Changing files. Nothing is written before your yes. |
 | `run_command` | Declared. Answered "not available yet"; nothing is run. |
 
-**What may be read** is what the read tools allow without asking: files inside the project folder, links resolved. Secret files (`*.pem`, `*.key`, `id_*`, `.env`, `.ssh/` and so on) and hidden ones (a part of the path begins with `.`) need the user's approval in sluice's rules; the agent cannot ask for it yet, so they are not read. A search leaves them out. There is no approval for a read of the rest.
+**What may be read.** Every decision about a file that the model names is made on its **real path**: where the name leads once links, `.` and `..` are followed. The name itself does not count. A file is **hidden** when a part of its real path, inside the project, begins with `.`.
+
+| The real path is | Reading it |
+|---|---|
+| outside the project (also a path that, as written, climbs out of it) | refused |
+| secret (`*.pem`, `*.key`, `id_*`, `.env`, `.ssh/` and so on) | refused, always: there is no approval for it |
+| under `.git` | refused, always |
+| hidden | after your yes (see Approval), or without asking while its folder is allowed for the session |
+| anything else | without asking |
+
+So a link without a dot that leads into a hidden folder asks, or uses an active grant; `.conf/../x`, which leads to the ordinary file `x`, needs nothing; and a link to a secret file is refused. A search of a folder follows no links, goes into no name below it that begins with `.`, and leaves secret files out.
 
 **A call that cannot be run** gets a result that begins with `error:` and says why: an unknown tool, arguments that are not a JSON object of texts and numbers, a refused path, a failed read.
 
@@ -161,8 +174,32 @@ In the chat screen the model is offered four tools with every request. It asks f
 **Limits and stopping.**
 
 - One turn has at most 20 rounds of tool calls (`--tool-rounds`, `SLUICE_AGENT_TOOL_ROUNDS`). The calls of a further round are not run, they are answered with an error that names the limit, and a note says so.
-- A reply cut at the token limit, or broken off, runs none of its calls. A reply with more than 64 calls, or over 1 MiB of arguments in one, runs none.
+- A reply cut at the token limit, or broken off, runs none of its calls.
+- A reply with more than 64 calls, or over 1 MiB of arguments in one, runs none. You see a note, and the model gets an error for each call that says why (of calls beyond the 64th only their names, in those errors). The oversized arguments are not sent back.
 - Each call runs in a child process. Ctrl+C kills it, the calls not yet run are answered "cancelled by the user", and nothing more is sent. A call that takes over 60 seconds is ended.
+
+## Approval
+
+An edit, a read of a hidden file and `/undo` wait for your answer on a card in the conversation, in an amber frame (without colour: `[ACTION REQUIRED]` and a reverse-video heading). It names the file by its real path (for a read, when the name asked for is another one, both), says `(new file)` or `(hidden file)`, and for an edit shows the model's reason (its first 300 bytes; `no reason given` if none) and the change, removed and added lines coloured (without colour also `[- N] [+ N]`). A change too long for the screen is cut, and the card says so.
+
+| Key | Does |
+|---|---|
+| A | Approve this once: this one file, or this one search of a hidden folder. |
+| F | Only on a read inside a hidden folder, which the card names: allow that folder for the rest of the session. Reads and searches under it then run without asking. The folder is the one named, with its subfolders, by the exact name (another case, or the same name elsewhere, is another folder). A file is in the folder when its real path is (see Tools): a link from elsewhere into it runs without asking, and a link out of it is judged by where it leads. Secret files and `.git` stay closed, and edits still ask. A note says so, and `/changes` lists it. |
+| R | Reject. The model is told that nothing was done. |
+| N | Reject with a reason for the model: type one line, Enter sends it, Esc goes back to the card. |
+| d | The whole change over the whole screen; Up, Down, PgUp, PgDn scroll, q or Esc goes back. No answer can be given from there. |
+| Ctrl+C | Stop the turn. Nothing is done and nothing more is sent. |
+
+**Against approving by accident:**
+
+- Keys typed before the card appeared are thrown away when it opens (those not yet handled; text that had already reached the input box stays there).
+- For the first 600 ms (`--approval-delay`) every key but Ctrl+C and scrolling is ignored; the hint line says so. `--approval-delay 0` turns this wait off, not the rule above.
+- Only the letters answer. Enter, a paste and the mouse do not.
+
+After a yes the file is written and the card becomes one line, `✓ Wrote <file> (+a / -b lines · /undo to revert)`; opened, it shows the change. If the file changed on disk while the card was up, nothing is written and the card and the model get the reason. After a no: `✗ Rejected <file>`, with your reason.
+
+**`/undo`** takes back the last change of this session that is not yet taken back, after a card with A and R. It is refused, with the reason, if the file has changed since. The model is told: before your next message goes out, the conversation gets one message in your name per undo, beginning `[sluice-agent]`, that says which file is back to its earlier content (or removed). **`/changes`** (or Ctrl+G) lists this session's changes: created or edited, the file, the line counts, the time, and `(undone)`; and the hidden folders allowed in this session. The change log and the snapshots are those of Changing files.
 
 ## Local and remote addresses
 
@@ -185,7 +222,7 @@ No file is read unless `--settings` names one.
 
 ## Changing files
 
-The edit core (`src/agent/edit.h`) has no screen code. The next steps put an approval screen and the model's tool calls in front of it; the command line has no way to use it today.
+The edit core (`src/agent/edit.h`) has no screen code. The chat screen uses it for the `edit_file` tool, `/undo` and `/changes` (see Tools and Approval); `--once` does not.
 
 An edit is **proposed** first: nothing is written, and the result is a unified line diff (three lines of context) for the user to judge. Then it is **applied**.
 
@@ -201,7 +238,7 @@ The diff is always one hunk: unchanged lines between the first and the last chan
 
 ### Where it may write
 
-The project folder, and the rules for secret and hidden files, are those of sluice's read tools ([tool calling](tools-calling.md)), by the same functions.
+The project folder, and the rules for secret and hidden files, are those of sluice's read tools ([tool calling](tools-calling.md)), by the same functions. As for reading (see Tools), they apply to the real path; for a file that does not exist yet, to the real path of its directory and the new name.
 
 | Path | Writing |
 |---|---|
@@ -210,7 +247,7 @@ The project folder, and the rules for secret and hidden files, are those of slui
 | Anything under `.git` | refused (a hook there would run commands) |
 | A symbolic link that leads nowhere | refused |
 | sluice-agent's own state directory | refused |
-| A hidden file (a part begins with `.`) | only with the user's yes |
+| A hidden file | only with the user's yes |
 | A symbolic link to a file inside the project | the target is changed; the link stays |
 
 ### How it is written
@@ -272,7 +309,7 @@ A pattern is a list of words. `*` alone stands for exactly one word; a command m
 
 The program that uses the library is to read the list **once** when it starts: the model can edit `AGENTS.md`, and a new entry must not take effect unseen. "Read-only" is the user's promise about the commands listed: an allowed command can write in the project like any other.
 
-Every word of an allowed command is also read as a file name (also after `=` and after a short option), by the rules of the read tools: a secret file gives the class secret, a file outside the project or a hidden one gives ask. A word that merely looks like a secret name (`grep credentials notes`) is refused too.
+Every word of an allowed command is also read as a file name (also after `=` and after a short option), by the rules of the read tools. Here, unlike for the model's file tools, the name as written counts too: it and the real path are both judged, and the stricter answer holds. A secret file gives the class secret, a file outside the project or a hidden one gives ask. A word that merely looks like a secret name (`grep credentials notes`) is refused too.
 
 ### The sandbox
 
@@ -335,20 +372,20 @@ Not tested here: the sockets of Podman, containerd, libvirt, LXD and Incus (none
 | File | Content |
 |---|---|
 | `src/agent/main.c` | The options, `--once` and the exit status. |
-| `src/agent/ui.c` | The chat screen's event loop: keys, the reply, the header's questions. |
+| `src/agent/ui.c` | The chat screen's event loop: keys, the reply and its tool calls, approval, undo, the header's questions. |
 | `src/agent/screen.c` | Layout and Markdown; one frame of the screen from its data. |
 | `src/agent/client.c` | One streamed request: connect, HTTP (read by llhttp), the pieces of the reply, errors, cancel. |
 | `src/agent/sse.c` | The event stream, in pieces of any size. |
 | `src/agent/endpoint.c` | URLs and the address rule. |
 | `src/agent/request.c` | The settings file and the request body (JSON by yyjson). |
-| `src/agent/toolrun.c` | The tools' declarations; one call from its arguments to its result and card. |
+| `src/agent/toolrun.c` | The tools' declarations; one call from its arguments to its result and card, asking where a yes is needed. |
 | `src/agent/edit.c` | Propose, apply, undo, the change log. |
 | `src/agent/diff.c` | The unified diff. |
 | `src/agent/paths.c` | Where the agent may write, what a command may read, the secrets to cover. It includes `src/tools.c` to use its path functions. |
 | `src/agent/command.c` | Words and quoting, the classes, the allowlist. |
 | `src/agent/run.c` | The sandbox, the limits, the environment. |
 
-Tests: `agent_screen` (layout, Markdown, cleaning, frames and scrolling, the palettes, the tags without colour, ASCII, the widths, the button rule and the detection of theme, colours and locale), `agent_ui` (the chat screen under a pseudo-terminal against the stand-in server: replies, folding, `/theme`, `NO_COLOR`, ASCII by flag and locale, an unreadable `AGENTS.md`, a model name with bad bytes, stop, keys, scrolling, resize also while a reply stalls, hostile text from a server of the test, and the terminal restored after leaving or a signal), `agent_mux_tmux` and `agent_mux_screen` (the table under Inside tmux and GNU screen; each is skipped, with the reason, where its program is not installed), `agent_tools` (the tool loop against a scripted server of the test that records the requests, and against the stand-in: the cards, what is sent back, refused and outside paths, malformed calls, the round limit, Ctrl+C during a call, cut replies, long and hostile results), `agent_nopython` (the tests that need python3 are skipped, with the reason, where there is none), `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
+Tests: `agent_screen` (layout, Markdown, cleaning, frames and scrolling, the palettes, the tags without colour, ASCII, the widths, the button rule and the detection of theme, colours and locale), `agent_ui` (the chat screen under a pseudo-terminal against the stand-in server: replies, folding, `/theme`, `NO_COLOR`, ASCII by flag and locale, an unreadable `AGENTS.md`, a model name with bad bytes, stop, keys, scrolling, resize also while a reply stalls, hostile text from a server of the test, and the terminal restored after leaving or a signal), `agent_mux_tmux` and `agent_mux_screen` (the table under Inside tmux and GNU screen; each is skipped, with the reason, where its program is not installed), `agent_tools` (the tool loop against a scripted server of the test that records the requests, and against the stand-in: the cards, what is sent back, refused and outside paths, malformed calls, the round limit, Ctrl+C during a call, cut replies, long and hostile results), `agent_gate` (approval cards for edits, hidden reads and undo: nothing before the yes, the wait, keys typed before the card, rejecting and the reason, the viewer, a file changed meanwhile, new and hidden files, the folder allowed for the session, `.git`, `/changes`, the note about an undo, the limits of one reply), `agent_grant` (one table of paths against a grant of a hidden folder: which run, which ask again, which are refused), `agent_nopython` (the tests that need python3 are skipped, with the reason, where there is none), `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
 
 ### What `agent_edit` covers
 

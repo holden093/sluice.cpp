@@ -1,11 +1,13 @@
 #include "toolrun.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -18,9 +20,10 @@
 
 static const char declared_only[] =
     "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace a text that occurs exactly once "
-    "in a file of the project, or create a new file with old_text empty.\",\"parameters\":{\"type\":\"object\","
-    "\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},"
-    "\"required\":[\"path\",\"old_text\",\"new_text\"]}}},"
+    "in a file of the project, or create a new file with old_string empty. The user sees the change and must approve it.\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},"
+    "\"new_string\":{\"type\":\"string\"},\"why\":{\"type\":\"string\",\"description\":\"The reason for the change, in plain "
+    "English, for the user.\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run a command in the project folder.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}";
 
@@ -121,6 +124,8 @@ static void title_of(const tool_call *c, char *out, size_t n) {
         snprintf(out, n, "Read%s%.250s", path ? " " : "", path ? path : "");
     else if (!strcmp(c->name, "search"))
         snprintf(out, n, "Search \"%.150s\"%s%.80s", text ? text : "", path ? " in " : "", path ? path : "");
+    else if (!strcmp(c->name, "edit_file"))
+        snprintf(out, n, "Edit%s%.250s", path ? " " : "", path ? path : "");
     else
         snprintf(out, n, "%.60s%s%.200s", c->name, path || command ? " " : "", path ? path : command ? command : "");
 }
@@ -146,7 +151,7 @@ static long long now_ms(void) {
 }
 
 // tools_execute in a child process, so that it can be ended. The result (malloc'd), or NULL with *why.
-static char *in_child(const tool_call *c, int (*stop)(void *), void *user, const char **why) {
+static char *in_child(const tool_call *c, int allow, const tool_env *env, const char **why) {
     int fd[2];
     if (pipe(fd)) {
         *why = "cannot start the tool";
@@ -158,7 +163,7 @@ static char *in_child(const tool_call *c, int (*stop)(void *), void *user, const
         static const int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL};
         for (size_t i = 0; i < sizeof signals / sizeof *signals; i++) signal(signals[i], SIG_DFL);
         close(fd[0]);
-        char *result = tools_execute(c, 0, NULL);  // 0: nothing hidden or secret is open
+        char *result = tools_execute(c, allow, NULL);  // only what the user has said yes to is open
         for (size_t at = 0, n = strlen(result); at < n;) {
             const ssize_t w = write(fd[1], result + at, n - at);
             if (w < 0 && errno != EINTR) _exit(1);
@@ -172,7 +177,7 @@ static char *in_child(const tool_call *c, int (*stop)(void *), void *user, const
     const long long end = now_ms() + TOOL_SECONDS * 1000;
     *why = out ? NULL : "cannot start the tool";
     while (!*why) {
-        if (stop(user))
+        if (env->stop(env->user))
             *why = "cancelled by the user";
         else if (now_ms() > end)
             *why = "the tool took too long and was ended";
@@ -227,44 +232,185 @@ static void describe(const tool_call *c, const char *result, tool_outcome *out) 
     snprintf(out->note, sizeof out->note, "%ld%s match%s", matches, more ? "+" : "", matches == 1 && !more ? "" : "es");
 }
 
-void tool_run(const char *name, const char *arguments, int (*stop)(void *), void *user, tool_outcome *out) {
+void tool_outcome_free(tool_outcome *out) {
+    free(out->result);
+    free(out->details);
+    out->result = out->details = NULL;
+}
+
+// the user's no: the model gets the reason, the card shows it
+static void rejected(tool_outcome *out, const char *what, const char *reason) {
+    char why[900];
+    snprintf(why, sizeof why, "the user rejected %s%s%s", what, *reason ? ". The user says: " : "", reason);
+    fail(out, why);
+    snprintf(out->note, sizeof out->note, "%s", reason);
+}
+
+static void run_edit(const tool_call *c, const tool_env *env, tool_outcome *out) {
+    const char *path = tool_arg(c, "path"), *old_string = tool_arg(c, "old_string"), *new_string = tool_arg(c, "new_string");
+    const char *why = tool_arg(c, "why");
+    char err[700];
+    edit_proposal p;
+    if (!path || !old_string || !new_string) {
+        fail(out, "edit_file needs path, old_string and new_string");
+        return;
+    }
+    if (!env->edits) {
+        fail(out, "files cannot be changed in this run");
+        return;
+    }
+    if (edit_propose(env->edits, path, old_string, new_string, &p, err, sizeof err)) {
+        fail(out, err);
+        return;
+    }
+    const tool_question q = {.kind = QUESTION_EDIT, .path = p.path, .why = why ? why : "", .diff = p.diff, .folder = "",
+                             .creates = p.creates, .hidden = p.hidden, .added = p.added, .removed = p.removed};
+    char reason[500] = "";
+    const tool_answer a = env->ask(env->user, &q, reason, sizeof reason);
+    if (a == ANSWER_NO) {
+        rejected(out, "the change; nothing was written", reason);
+        snprintf(out->title, sizeof out->title, "Rejected %.250s", p.path);
+    } else if (a == ANSWER_CANCELLED) {
+        fail(out, "cancelled by the user; nothing was written");
+    } else if (edit_apply(env->edits, &p, 1, err, sizeof err)) {
+        fail(out, err);
+    } else {
+        const size_t n = strlen(p.path) + strlen(err) + 80;
+        if ((out->result = malloc(n)))
+            snprintf(out->result, n, "Wrote %s (+%zu -%zu lines).%s%s", p.path, p.added, p.removed, *err ? " " : "", err);
+        snprintf(out->title, sizeof out->title, "Wrote %.250s", p.path);
+        snprintf(out->note, sizeof out->note, "%s", err);  // a warning
+        out->wrote = 1;
+        out->added = p.added;
+        out->removed = p.removed;
+        out->details = strdup(p.diff);
+    }
+    edit_proposal_free(&p);
+}
+
+// where a path of the model leads, relative to the project; 0, or -1 if it leads nowhere inside it
+static int resolved(const char *path, char *rel, size_t n) {
+    char full[2 * PATH_MAX];
+    snprintf(full, sizeof full, "%s%s%s", *path == '/' ? "" : agent_project(), *path == '/' ? "" : "/", path);
+    char *real = realpath(full, NULL);
+    const size_t root = strlen(agent_project());
+    const int ok = real && !strncmp(real, agent_project(), root) && real[root] == '/' &&
+                   snprintf(rel, n, "%s", real + root + 1) < (int)n;
+    free(real);
+    return ok ? 0 : -1;
+}
+
+static int granted(const tool_grants *g, const char *rel) {
+    for (size_t i = 0; i < g->n; i++) {
+        const size_t n = strlen(g->g[i].folder);
+        if (!strncmp(rel, g->g[i].folder, n) && (!rel[n] || rel[n] == '/')) return 1;
+    }
+    return 0;
+}
+
+// the hidden folder of a target: itself if it is one, else the one it is in; "" if that folder is not hidden
+static void hidden_folder(const char *rel, char *out, size_t n) {
+    char full[2 * PATH_MAX];
+    struct stat st;
+    snprintf(full, sizeof full, "%s/%s", agent_project(), rel);
+    snprintf(out, n, "%s", rel);
+    if (stat(full, &st) || !S_ISDIR(st.st_mode)) {
+        char *slash = strrchr(out, '/');
+        *(slash ? slash : out) = 0;
+    }
+    if (*out != '.' && !strstr(out, "/.")) *out = 0;
+}
+
+// the path as asked, and where it leads if that is somewhere else
+static void shown_target(const char *path, char *out, size_t n) {
+    snprintf(out, n, "%s", path);
+    char full[2 * PATH_MAX];
+    snprintf(full, sizeof full, "%s%s%s", *path == '/' ? "" : agent_project(), *path == '/' ? "" : "/", path);
+    char *real = realpath(full, NULL);
+    const size_t root = strlen(agent_project());
+    if (real && !strncmp(real, agent_project(), root) && real[root] == '/') {
+        const char *rel = real + root + 1, *asked = !strncmp(path, "./", 2) ? path + 2 : path;
+        if (strcmp(rel, asked) && strcmp(full, real)) snprintf(out, n, "%s, which leads to %s", path, rel);
+    }
+    free(real);
+}
+
+static void run_read(const tool_call *c, const tool_env *env, tool_outcome *out) {
+    char why[600], cls[64], reason[500] = "";
+    int need = 0, allow = 0;
+    const tool_verdict v = tools_check(c, why, sizeof why, cls, sizeof cls, &need);
+    if (v == TV_REFUSE) {
+        fail(out, why);
+        return;
+    }
+    if (v == TV_ASK) {
+        if (need != TA_HIDDEN) {  // a secret: there is no yes for it
+            const size_t n = strlen(why);
+            snprintf(why + n, sizeof why - n, ": secret files are never read");
+            fail(out, why);
+            return;
+        }
+        const char *path = tool_arg(c, "path");
+        char target[2 * PATH_MAX + 32], rel[PATH_MAX], folder[PATH_MAX] = "";
+        if (resolved(path ? path : ".", rel, sizeof rel)) {
+            fail(out, "no such file in the project");
+            return;
+        }
+        if (agent_in_git(rel)) {
+            fail(out, "files under .git are never read");
+            return;
+        }
+        if (!granted(env->grants, rel)) {
+            if (env->grants->n < MAX_GRANTS) hidden_folder(rel, folder, sizeof folder);
+            shown_target(path ? path : ".", target, sizeof target);
+            const tool_question q = {.kind = QUESTION_READ, .path = target, .why = "", .diff = "", .folder = folder,
+                                     .hidden = 1};
+            const tool_answer a = env->ask(env->user, &q, reason, sizeof reason);
+            if (a == ANSWER_NO) {
+                rejected(out, "reading this hidden file; it was not read", reason);
+                return;
+            }
+            if (a == ANSWER_CANCELLED) {
+                fail(out, "cancelled by the user");
+                return;
+            }
+            if (a == ANSWER_FOLDER && *folder && (env->grants->g[env->grants->n].folder = strdup(folder)))
+                env->grants->g[env->grants->n++].when = time(NULL);
+        }
+        allow = TA_HIDDEN;
+    }
+    const long long start = now_ms();
+    const char *stopped = NULL;
+    char *result = in_child(c, allow, env, &stopped);
+    if (!result) {
+        fail(out, stopped);
+    } else if (!strncmp(result, "error: ", 7)) {
+        fail(out, result + 7);
+    } else {
+        out->ms = (long)(now_ms() - start);
+        out->result = as_text(result, strlen(result));
+        describe(c, result, out);
+    }
+    free(result);
+}
+
+void tool_run(const char *name, const char *arguments, const tool_env *env, tool_outcome *out) {
     begin(out);
     tool_call c;
     const char *bad = to_call(name, arguments, &c);
     if (c.name) title_of(&c, out->title, sizeof out->title);
-    char why[600], cls[64];
-    int need = 0;
-    if (!strcmp(name, "edit_file") || !strcmp(name, "run_command")) {
-        snprintf(why, sizeof why, "%s is not available yet in this version of sluice-agent; nothing was done", name);
-        fail(out, why);
-    } else if (strcmp(name, "read_file") && strcmp(name, "search")) {
+    char why[300];
+    if (!strcmp(name, "run_command")) {
+        fail(out, "run_command is not available yet in this version of sluice-agent; nothing was done");
+    } else if (strcmp(name, "read_file") && strcmp(name, "search") && strcmp(name, "edit_file")) {
         snprintf(why, sizeof why, "unknown tool '%.60s'. The tools are read_file, search, edit_file and run_command", name);
         fail(out, why);
     } else if (bad) {
         fail(out, bad);
+    } else if (!strcmp(name, "edit_file")) {
+        run_edit(&c, env, out);
     } else {
-        const tool_verdict v = tools_check(&c, why, sizeof why, cls, sizeof cls, &need);
-        if (v == TV_REFUSE) {
-            fail(out, why);
-        } else if (v == TV_ASK) {  // there is no way to ask yet: it stays closed
-            const size_t n = strlen(why);
-            snprintf(why + n, sizeof why - n, ": not read. It needs the user's approval, which cannot be asked for yet");
-            fail(out, why);
-        } else {
-            const long long start = now_ms();
-            const char *stopped = NULL;
-            char *result = in_child(&c, stop, user, &stopped);
-            if (!result) {
-                fail(out, stopped);
-            } else if (!strncmp(result, "error: ", 7)) {
-                fail(out, result + 7);
-            } else {
-                out->ms = (long)(now_ms() - start);
-                out->result = as_text(result, strlen(result));
-                describe(&c, result, out);
-            }
-            free(result);
-        }
+        run_read(&c, env, out);
     }
     call_free(&c);
 }

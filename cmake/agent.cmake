@@ -48,6 +48,12 @@ target_compile_options(test_edit PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
 target_link_libraries(test_edit PRIVATE sluice_agent_core)
 add_test(NAME agent_edit COMMAND test_edit ${CMAKE_BINARY_DIR}/agent_edit_work)
 set_tests_properties(agent_edit PROPERTIES TIMEOUT 120)
+# what a grant of a hidden folder covers
+add_executable(test_grant tests/agent/test_grant.c)
+target_compile_options(test_grant PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
+target_link_libraries(test_grant PRIVATE sluice_agent_core)
+add_test(NAME agent_grant COMMAND test_grant ${CMAKE_BINARY_DIR}/agent_grant_work)
+set_tests_properties(agent_grant PROPERTIES TIMEOUT 120)
 add_executable(test_screen tests/agent/test_screen.c)
 target_compile_options(test_screen PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
 target_link_libraries(test_screen PRIVATE sluice_agent_core)
@@ -108,6 +114,10 @@ if(SLUICE_AGENT_PYTHON)
     add_test(NAME agent_tools COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_tools.py
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_tools_work)
     set_tests_properties(agent_tools PROPERTIES TIMEOUT 120)
+    # the approval cards, the viewer, undo and the list of changes
+    add_test(NAME agent_gate COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_gate.py
+        $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_gate_work)
+    set_tests_properties(agent_gate PROPERTIES TIMEOUT 240)
     # the chat screen inside tmux and inside GNU screen; each is skipped where its program is not installed
     foreach(_mux tmux screen)
         add_test(NAME agent_mux_${_mux} COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_mux.py $<TARGET_FILE:sluice-agent>
@@ -115,7 +125,7 @@ if(SLUICE_AGENT_PYTHON)
         set_tests_properties(agent_mux_${_mux} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endforeach()
 else()
-    foreach(_t agent_client agent_ui agent_tools agent_mux_tmux agent_mux_screen)
+    foreach(_t agent_client agent_ui agent_tools agent_gate agent_mux_tmux agent_mux_screen)
         add_test(NAME ${_t} COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: python3 was not found when cmake ran")
         set_tests_properties(${_t} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
     endforeach()

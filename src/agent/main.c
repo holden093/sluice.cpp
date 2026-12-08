@@ -31,6 +31,7 @@ static const char usage[] =
     "  --theme NAME          dark, light or auto (default: SLUICE_AGENT_THEME, else dark)\n"
     "  --ascii               ASCII characters only on the screen (automatic without a UTF-8 locale)\n"
     "  --tool-rounds N       the most rounds of tool calls in one turn (default: SLUICE_AGENT_TOOL_ROUNDS, else 20)\n"
+    "  --approval-delay MS   how long a new approval card ignores the keys (default: SLUICE_AGENT_APPROVAL_DELAY, else 600)\n"
     "  --url URL             http://HOST[:PORT] or unix:/path; default $XDG_RUNTIME_DIR/sluice/server.sock\n"
     "  --allow-remote        permit an address outside this machine and the local network (not encrypted)\n"
     "  --api-key-file FILE   the server's API key, from the first line of FILE (TCP only)\n"
@@ -135,7 +136,7 @@ static int on_stop(void *user) {
     return interrupted || o->write_failed || o->over;
 }
 
-// the calls the model asked for; nothing runs them yet
+// the calls the model asked for: --once offers no tools and runs none
 static void put_calls(output *o) {
     for (int i = 0; i < MAX_CALLS; i++) {
         const call *c = &o->calls[i];
@@ -186,7 +187,9 @@ static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
 
 int main(int argc, char **argv) {
     const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL;
-    long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT;
+    long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT, delay = APPROVAL_DELAY_MS;
+    const char *delay_text = getenv("SLUICE_AGENT_APPROVAL_DELAY");
+    if (delay_text && !*delay_text) delay_text = NULL;
     const char *rounds_env = getenv("SLUICE_AGENT_TOOL_ROUNDS");
     int allow_remote = 0, mouse = 1, ascii = 0;
     const char *theme = getenv("SLUICE_AGENT_THEME");
@@ -217,6 +220,7 @@ int main(int argc, char **argv) {
                             : !strcmp(k, "--settings")     ? &settings_file
                             : !strcmp(k, "--project")      ? &project
                             : !strcmp(k, "--theme")        ? &theme
+                            : !strcmp(k, "--approval-delay") ? &delay_text
                                                            : NULL;
         long *count = !strcmp(k, "--max-tokens")    ? &max_tokens
                       : !strcmp(k, "--timeout")     ? &timeout
@@ -231,6 +235,12 @@ int main(int argc, char **argv) {
     }
     if (rounds_env && *rounds_env && number(rounds_env, TOOL_ROUNDS_MAX, &tool_rounds))
         return wrong("not a usable number in SLUICE_AGENT_TOOL_ROUNDS: ", rounds_env);
+    if (delay_text) {  // 0 is allowed, unlike the other numbers
+        if (!strcmp(delay_text, "0"))
+            delay = 0;
+        else if (number(delay_text, APPROVAL_DELAY_MAX, &delay))
+            return wrong("the approval delay is 0 to 10000 milliseconds, not ", delay_text);
+    }
     if (!theme_known(theme)) return wrong("the theme must be dark, light or auto, not ", theme);
     if (!prompt) {
         const char *term = getenv("TERM");
@@ -268,7 +278,8 @@ int main(int argc, char **argv) {
                                .rules_error = rules ? NULL : strncmp(err, "AGENTS.md: ", 11) ? err : err + 11,
                                .theme = theme,
                                .ascii = ascii,
-                               .tool_rounds = (int)tool_rounds};
+                               .tool_rounds = (int)tool_rounds,
+                               .approval_delay_ms = (int)delay};
         allowlist_free(rules);
         const int rc = ui_run(&cfg);
         settings_free(&st);

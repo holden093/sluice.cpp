@@ -10,12 +10,12 @@
 
 int agent_project_set(const char *root, char *err, size_t errn) {
     struct stat st;
-    tools_configure(TOOLS_AUTO, root, 0);
-    if (!*tools_root() || stat(tools_root(), &st) || !S_ISDIR(st.st_mode)) {
-        snprintf(err, errn, "the project folder %s is not a directory", root);
-        return -1;
-    }
-    return 0;
+    char *copy = xstrdup(root);  // the caller may pass agent_project(), which setting it frees
+    tools_configure(TOOLS_AUTO, copy, 0);
+    const int bad = !*tools_root() || stat(tools_root(), &st) || !S_ISDIR(st.st_mode);
+    if (bad) snprintf(err, errn, "the project folder %s is not a directory", copy);
+    free(copy);
+    return bad ? -1 : 0;
 }
 
 const char *agent_project(void) { return tools_root(); }
@@ -31,7 +31,7 @@ static int refused(char *err, size_t errn, const char *arg, const char *why) {
     return -1;
 }
 
-static int has_git_part(const char *rel) {
+int agent_in_git(const char *rel) {
     for (const char *p = rel; p; p = strchr(p, '/') ? strchr(p, '/') + 1 : NULL)
         if (!strncasecmp(p, ".git", 4) && (!p[4] || p[4] == '/')) return 1;
     return 0;
@@ -68,7 +68,7 @@ int agent_path_open(const char *arg, agent_path *out, char *err, size_t errn) {
 
     const int need = need_of_rel(out->rel);
     if (need & TA_SECRET) return refused(err, errn, arg, "it is a secret file by the project's rules and is never written");
-    if (has_git_part(out->rel)) return refused(err, errn, arg, "files under .git are never written");
+    if (agent_in_git(out->rel)) return refused(err, errn, arg, "files under .git are never written");
     out->hidden = (need & TA_HIDDEN) != 0;
 
     char *cut = strrchr(out->rel, '/');

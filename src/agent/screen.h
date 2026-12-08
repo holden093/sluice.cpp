@@ -56,9 +56,13 @@ void layout_markdown(rows *out, const char *text, size_t len, int width);
 // Text as it is, wrapped; first begins the first row, next every later one.
 void layout_plain(rows *out, const char *text, size_t len, int width, const char *first, const char *next, const char *style);
 
-typedef enum { ENTRY_USER, ENTRY_REPLY, ENTRY_THOUGHT, ENTRY_NOTE, ENTRY_TOOL } entry_kind;
+typedef enum { ENTRY_USER, ENTRY_REPLY, ENTRY_THOUGHT, ENTRY_NOTE, ENTRY_TOOL, ENTRY_ASK } entry_kind;
+
+// what an approval card asks for
+typedef enum { ASK_EDIT, ASK_READ, ASK_UNDO } ask_kind;
 
 #define CARD_LINES 40  // of a result shown in an open card
+#define CARD_WHY 300   // bytes of the model's reason shown on an approval card
 
 typedef struct {
     entry_kind kind;
@@ -70,12 +74,16 @@ typedef struct {
     char *title, *note;
     long first_line, last_line, ms;  // 0, 0, -1: not said
     int failed;
+    // ENTRY_ASK: title is the target, note the reason, text the diff
+    ask_kind ask;
+    int creates, hidden;
+    long added, removed;
     tone tone;   // ENTRY_NOTE
     // the rows made last time, and what they were made from
     rows made;
     int made_width, made_open, made_tokens;
     size_t made_len;
-    int made_look, made_tone;
+    int made_look, made_tone, made_height;
 } entry;
 
 typedef struct {
@@ -97,6 +105,9 @@ typedef struct {
     const char *input;  // "" or UTF-8 with newlines
     size_t cursor;      // a byte offset into input
     const char *hint;  // items, one per line; those that do not fit are left out from the right
+    // shown over everything while set: a diff or a list, from modal_top on
+    const char *modal_title, *modal_text;
+    long modal_top;
     // of the last frame
     int pane_height, header_rows;
     long *shown;  // for each row of the pane, the entry whose first row it is, or -1
@@ -110,6 +121,11 @@ void entry_append(entry *e, const char *text, size_t len);
 // The card of a tool call. first and last: the lines read (0: none); ms: negative if not said.
 entry *view_add_card(view *v, const char *title, const char *note, int failed, long first, long last, long ms,
                      const char *result, size_t len);
+// An approval card; it takes the keys the caller gives it. view_settle makes it the card of what was done.
+entry *view_add_ask(view *v, ask_kind kind, const char *path, const char *why, const char *diff, int creates, int hidden,
+                    long added, long removed);
+void view_settle(entry *e, const char *title, const char *note, int failed, long first, long last, long ms,
+                 const char *details);
 // The whole screen as one string to be written at once. NULL without memory.
 char *view_frame(view *v, int width, int height, size_t *len);
 // Rows up (negative) or down; reaching the end follows it again.

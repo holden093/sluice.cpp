@@ -1,11 +1,14 @@
 // One thread: the keys are read between the pieces of a reply (the client asks at least every 100 ms whether to stop).
 #include "ui.h"
 
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "client.h"
 #include "paths.h"
@@ -21,6 +24,7 @@
 #define WHEEL 3
 #define MAX_CALLS 64              // in one reply
 #define MAX_ARGUMENTS (1u << 20)  // of one call, in bytes
+#define MAX_NOTE 500              // of a reason typed for the model, in bytes
 
 typedef struct {
     const ui_config *cfg;
@@ -28,6 +32,7 @@ typedef struct {
     char *input;
     size_t len, cap, cursor;
     char **history;
+    long asked;  // the entry of the card that asked for the call at hand, or -1
     size_t n_history;
     long recall;  // the history entry in the box, or -1
     chat_message *talk;
@@ -40,8 +45,26 @@ typedef struct {
         char *id, *name, *arguments;
         size_t len;
     } calls[MAX_CALLS];  // the tools the arriving reply asks for, by their index
-    const char *over;    // why that reply is dropped
+    int asked_for;       // the calls it asks for beyond MAX_CALLS
+    char extra[300];     // and their names
+    int big;             // the number (from 1) of a call with too many arguments, or 0
+    int over;            // no call of that reply runs
+    edit_session *edits;
+    tool_grants grants;
+    char *undone;  // what the model is to be told before the next message, one note for each undo, by newlines
+    // an approval card that waits
+    struct {
+        int open, noting, answered;
+        ask_kind kind;
+        tool_answer answer;
+        long long shown_at;
+        long card;     // its entry, or -1
+        char *draft;   // what was in the input box before the reason was typed
+    } gate;
+    char *modal;  // the text of the viewer, or NULL
+    char modal_title[400];
     long long drawn_at, escape_at;
+    char note_text[MAX_NOTE + 8];  // the reason typed for a no
 } ui;
 
 static long long now_ms(void) {
@@ -62,7 +85,11 @@ static void draw(ui *u) {
     u->v.input = u->input ? u->input : "";
     u->v.cursor = u->cursor;
     // what the keys do now, the most needed first; "Ctrl+D quit" only where Ctrl+D does quit
-    u->v.hint = u->streaming  ? "Ctrl+C stop\nPgUp/PgDn scroll"
+    u->v.hint = u->gate.noting  ? "Enter send the note\nEsc back"
+                : u->gate.open && now_ms() - u->gate.shown_at < u->cfg->approval_delay_ms
+                    ? "Keys are ignored for a moment\nCtrl+C stop"
+                : u->gate.open ? "Waiting for your answer\nCtrl+C stop\nPgUp/PgDn scroll"
+                : u->streaming  ? "Ctrl+C stop\nPgUp/PgDn scroll"
                 : u->browsing ? "t thinking\nany other key types\nPgUp/PgDn scroll"
                 : u->len      ? "Enter send\nAlt+Enter new line\nPgUp/PgDn scroll"
                               : "Ctrl+D quit\nEnter send\nAlt+Enter new line\nEsc t thinking\nPgUp/PgDn scroll";
@@ -216,9 +243,173 @@ static void stop_reply(ui *u) {
 
 static void send_message(ui *u);
 static void turn(ui *u);
+static void undo(ui *u);
+static void send_notes(ui *u);
+
+// ---- the viewer
+
+static void close_modal(ui *u) {
+    free(u->modal);
+    u->modal = NULL;
+    u->v.modal_text = u->v.modal_title = NULL;
+    u->dirty = 1;
+}
+
+static void open_modal(ui *u, const char *title, char *text) {  // text is taken over
+    if (!text) return;
+    close_modal(u);
+    snprintf(u->modal_title, sizeof u->modal_title, "%s", title);
+    u->modal = text;
+    u->v.modal_text = text;
+    u->v.modal_title = u->modal_title;
+    u->v.modal_top = 0;
+}
+
+// the keys that move what is shown; 0 if k is none of them
+static int scroll_key(ui *u, term_key_kind k, const term_key *tk) {
+    const int page = u->v.pane_height > 2 ? u->v.pane_height - 1 : 1;
+    long by = 0;
+    if (k == TK_PGUP) by = -page;
+    else if (k == TK_PGDN) by = page;
+    else if (k == TK_HOME || k == TK_CTRL_HOME) by = -1000000000L;
+    else if (k == TK_END || k == TK_CTRL_END) by = 1000000000L;
+    else if (k == TK_UP) by = -1;
+    else if (k == TK_DOWN) by = 1;
+    else if (k == TK_MOUSE && (tk->mb == 64 || tk->mb == 65)) by = tk->mb == 64 ? -WHEEL : WHEEL;
+    else return 0;
+    if (u->modal)
+        u->v.modal_top += by;
+    else
+        view_scroll(&u->v, by);
+    return 1;
+}
+
+// what /changes and Ctrl+G show
+static void show_changes(ui *u) {
+    const size_t n = u->edits ? edit_n_changes(u->edits) : 0, size = 80 + (n + u->grants.n) * (PATH_MAX + 120);
+    char *text = malloc(size);
+    if (!text) return;
+    size_t at = 0;
+    if (!n) at = (size_t)snprintf(text, size, "No file has been changed in this session.\n");
+    for (size_t i = 0; i < n && at < size; i++) {
+        const edit_change *c = edit_change_at(u->edits, i);
+        char when[16] = "";
+        struct tm tm;
+        if (localtime_r(&c->when, &tm)) strftime(when, sizeof when, "%H:%M:%S", &tm);
+        // a leading space keeps a name from being read as a diff line
+        at += (size_t)snprintf(text + at, size - at, " %-8s %s  +%zu -%zu  %s%s\n",
+                               !strcmp(c->action, "create") ? "created" : "edited", c->path, c->added, c->removed, when,
+                               c->undone ? "  (undone)" : "");
+    }
+    for (size_t i = 0; i < u->grants.n && at < size; i++) {
+        char when[16] = "";
+        struct tm tm;
+        if (localtime_r(&u->grants.g[i].when, &tm)) strftime(when, sizeof when, "%H:%M:%S", &tm);
+        at += (size_t)snprintf(text + at, size - at, " %-8s %s/  hidden folder, read without asking  %s\n", "allowed",
+                               u->grants.g[i].folder, when);
+    }
+    open_modal(u, "Files changed in this session", text);
+}
+
+// ---- the keys of an approval card
+
+static void answer(ui *u, tool_answer a) {
+    u->gate.answer = a;
+    u->gate.answered = 1;
+    close_modal(u);
+}
+
+static void end_note(ui *u) {
+    u->gate.noting = 0;
+    set_input(u, u->gate.draft ? u->gate.draft : "");
+    free(u->gate.draft);
+    u->gate.draft = NULL;
+}
+
+// the reason for a no: one line in the input box
+static void note_key(ui *u, term_key_kind k, const term_key *tk) {
+    switch (k) {
+    case TK_CHAR:
+        if (u->len < MAX_NOTE) insert_char(u, tk->cp);
+        break;
+    case TK_BACKSPACE: erase(u, before(u, u->cursor), u->cursor); break;
+    case TK_DELETE: erase(u, u->cursor, after(u, u->cursor)); break;
+    case TK_KILL: erase(u, 0, u->len); break;
+    case TK_LEFT: u->cursor = before(u, u->cursor); break;
+    case TK_RIGHT: u->cursor = after(u, u->cursor); break;
+    case TK_HOME: u->cursor = 0; break;
+    case TK_END: u->cursor = u->len; break;
+    case TK_ENTER:
+        if (u->pasting) {  // a line end inside a paste
+            insert(u, " ", 1);
+            break;
+        }
+        snprintf(u->note_text, sizeof u->note_text, "%s", u->input ? u->input : "");
+        end_note(u);
+        answer(u, ANSWER_NO);
+        break;
+    case TK_NEWLINE:
+        if (u->pasting) insert(u, " ", 1);
+        break;
+    case TK_PASTE_BEGIN: u->pasting = 1; break;
+    case TK_PASTE_END: u->pasting = 0; break;
+    default: break;
+    }
+}
+
+static void gate_key(ui *u, term_key_kind k, const term_key *tk) {
+    if (k == TK_CTRL_C) {  // always: it only stops
+        if (u->gate.noting) end_note(u);
+        u->stop = 1;
+        answer(u, ANSWER_CANCELLED);
+        return;
+    }
+    if (u->gate.noting) {
+        note_key(u, k, tk);
+        return;
+    }
+    if (scroll_key(u, k, tk)) return;
+    // pasted text is never an answer
+    if (k == TK_PASTE_BEGIN) u->pasting = 1;
+    if (k == TK_PASTE_END) u->pasting = 0;
+    if (u->pasting || k != TK_CHAR) return;
+    if (now_ms() - u->gate.shown_at < u->cfg->approval_delay_ms) return;
+    const uint32_t c = tk->cp | 0x20;  // either case
+    if (u->modal) {
+        if (c == 'q') close_modal(u);
+        return;
+    }
+    if (c == 'a') {
+        answer(u, ANSWER_YES);
+    } else if (c == 'r') {
+        answer(u, ANSWER_NO);
+    } else if (c == 'f' && u->gate.kind == ASK_READ && u->gate.card >= 0 && u->v.e[u->gate.card].note &&
+               *u->v.e[u->gate.card].note) {
+        answer(u, ANSWER_FOLDER);
+    } else if (c == 'n' && u->gate.kind != ASK_UNDO) {
+        u->gate.draft = strdup(u->input ? u->input : "");
+        set_input(u, "");
+        u->gate.noting = 1;
+    } else if (c == 'd' && u->gate.kind == ASK_EDIT && u->gate.card >= 0) {
+        const entry *e = &u->v.e[u->gate.card];
+        char title[400];
+        snprintf(title, sizeof title, "%s", e->title ? e->title : "");
+        open_modal(u, title, strdup(e->text ? e->text : ""));
+    }
+}
 
 static void key(ui *u, term_key_kind k, const term_key *tk) {
     u->dirty = 1;
+    if (u->gate.open) {
+        if (!u->gate.answered) gate_key(u, k, tk);
+        return;
+    }
+    if (u->modal) {
+        if (k == TK_CHAR && (tk->cp | 0x20) == 'q') close_modal(u);
+        else if (k == TK_CTRL_C) close_modal(u), stop_reply(u);
+        else scroll_key(u, k, tk);
+        return;
+    }
     if (u->pasting) {  // everything between the paste marks is text
         if (k == TK_PASTE_END)
             u->pasting = 0;
@@ -310,6 +501,11 @@ static int read_keys(ui *u, int wait_ms) {
             u->escape_at = 0;
             continue;
         }
+        if (head[0] == 0x07 && !u->pasting) {  // Ctrl+G, which the decoder does not know: the changes
+            term_discard(1);
+            if (!u->gate.open) show_changes(u), u->dirty = 1;
+            continue;
+        }
         term_key tk;
         const term_key_kind k = term_key_decode(&tk);
         if (k == TK_MORE_ESC || k == TK_MORE_UTF8) {
@@ -319,7 +515,16 @@ static int read_keys(ui *u, int wait_ms) {
             size_t n;
             const unsigned char *q = term_queue(&n);
             if (n == 1 && q[0] == 0x1b) {  // the Escape key
-                u->browsing = !u->browsing;
+                if (u->gate.open) {
+                    if (u->gate.noting)
+                        end_note(u);
+                    else
+                        close_modal(u);
+                } else if (u->modal) {
+                    close_modal(u);
+                } else {
+                    u->browsing = !u->browsing;
+                }
                 u->dirty = 1;
             }
             term_discard(term_partial_len());
@@ -368,23 +573,30 @@ static void on_content(void *user, const char *text, size_t len) {
 
 static void on_tool_call(void *user, int index, const char *id, const char *name, const char *arguments) {
     ui *u = user;
-    if (index < 0 || index >= MAX_CALLS) {
-        u->over = "The reply asks for more than 64 tool calls: none is run.";
+    if (index < 0) return;
+    if (index >= MAX_CALLS) {
+        u->over = 1;
+        if (name) {
+            u->asked_for++;
+            const size_t at = strlen(u->extra);
+            snprintf(u->extra + at, sizeof u->extra - at, "%s%.60s", at ? ", " : "", name);
+        }
         return;
     }
     if (id && !u->calls[index].id) u->calls[index].id = strdup(id);
     if (name && !u->calls[index].name) u->calls[index].name = strdup(name);
     const size_t n = arguments ? strlen(arguments) : 0;
     if (!n) return;
-    if (u->calls[index].len + n > MAX_ARGUMENTS) {
-        u->over = "A tool call of the reply has over 1 MiB of arguments: none is run.";
+    if (u->big == index + 1 || u->calls[index].len + n > MAX_ARGUMENTS) {
+        if (!u->big) u->big = index + 1;
+        u->over = 1;
+        free(u->calls[index].arguments);  // not kept, and not sent back
+        u->calls[index].arguments = NULL;
+        u->calls[index].len = 0;
         return;
     }
     char *grown = realloc(u->calls[index].arguments, u->calls[index].len + n + 1);
-    if (!grown) {
-        u->over = "Memory is short: no tool call of the reply is run.";
-        return;
-    }
+    if (!grown) return;  // the arguments are then no JSON, and the call says so
     memcpy(grown + u->calls[index].len, arguments, n + 1);
     u->calls[index].arguments = grown;
     u->calls[index].len += n;
@@ -397,7 +609,19 @@ static void drop_calls(ui *u) {
         free(u->calls[i].arguments);
     }
     memset(u->calls, 0, sizeof u->calls);
-    u->over = NULL;
+    u->over = u->big = u->asked_for = 0;
+    *u->extra = 0;
+}
+
+// why no call of a reply over a limit runs
+static void over_text(const ui *u, char *out, size_t size) {
+    if (u->big)
+        snprintf(out, size, "not run: call %d (%.60s) had over 1 MiB of arguments, so no call of this reply was run", u->big,
+                 u->calls[u->big - 1].name ? u->calls[u->big - 1].name : "unnamed");
+    else
+        snprintf(out, size,
+                 "not run: the reply asked for more than 64 tool calls (%d), so none was run. Beyond the 64th, and not listed "
+                 "in the conversation: %s", MAX_CALLS + u->asked_for, u->extra);
 }
 
 // ---- what the header shows
@@ -489,9 +713,123 @@ static chat_message *keep_reply(ui *u) {
 
 // ---- the tools of a reply
 
+// Shows a card and waits for the answer. Nothing typed before the card appeared can answer it.
+static tool_answer wait_answer(ui *u, long card, ask_kind kind) {
+    const char *pause = getenv("SLUICE_TEST_AGENT_PAUSE_BEFORE_CARD_MS");  // for the test of just that
+    if (pause) usleep((useconds_t)atoi(pause) * 1000);
+    close_modal(u);
+    u->gate.open = 1;
+    u->gate.kind = kind;
+    u->gate.card = card;
+    u->gate.answered = u->gate.noting = 0;
+    u->gate.answer = ANSWER_CANCELLED;
+    u->browsing = u->pasting = 0;
+    u->escape_at = 0;
+    *u->note_text = 0;
+    u->v.follow = 1;
+    u->gate.shown_at = now_ms();
+    draw(u);
+    tcflush(STDIN_FILENO, TCIFLUSH);  // the keys not yet read,
+    term_discard((size_t)-1);         // and those read but not yet taken
+    u->gate.shown_at = now_ms();
+    int hushed = u->cfg->approval_delay_ms > 0;
+    while (!u->gate.answered && !u->quit && !u->stop) {
+        if (read_keys(u, u->escape_at ? ESC_MS : 50)) u->quit = u->stop = 1;
+        if (term_int) {
+            term_int = 0;
+            u->stop = 1;
+        }
+        if (term_winch) {
+            term_winch = 0;
+            u->dirty = 1;
+        }
+        if (hushed && now_ms() - u->gate.shown_at >= u->cfg->approval_delay_ms) hushed = 0, u->dirty = 1;
+        if (u->dirty) draw(u);
+    }
+    if (u->gate.noting) end_note(u);
+    close_modal(u);
+    u->gate.open = 0;
+    u->pasting = 0;
+    u->dirty = 1;
+    return u->gate.answered ? u->gate.answer : ANSWER_CANCELLED;
+}
+
+static tool_answer ask_user(void *user, const tool_question *q, char *reason, size_t n) {
+    ui *u = user;
+    const ask_kind kind = q->kind == QUESTION_EDIT ? ASK_EDIT : ASK_READ;
+    if (!view_add_ask(&u->v, kind, q->path, kind == ASK_READ ? q->folder : q->why, q->diff, q->creates, q->hidden,
+                      (long)q->added, (long)q->removed))
+        return ANSWER_CANCELLED;  // what cannot be shown is not approved
+    u->asked = (long)u->v.n - 1;
+    const tool_answer a = wait_answer(u, u->asked, kind);
+    snprintf(reason, n, "%s", u->note_text);
+    return a;
+}
+
+// the card of what was done: the approval card, if there was one, becomes it
 static void add_card(ui *u, const tool_outcome *o) {
-    view_add_card(&u->v, o->title, o->failed || o->note[0] ? o->note : NULL, o->failed, o->first, o->last, o->ms,
-                  o->result ? o->result : "", o->result ? strlen(o->result) : 0);
+    char title[460];
+    if (o->wrote)
+        snprintf(title, sizeof title, "%.300s (+%zu / -%zu lines %s /undo to revert)", o->title, o->added, o->removed,
+                 glyph(G_DOT, u->v.look.ascii));
+    else
+        snprintf(title, sizeof title, "%s", o->title);
+    const char *shown = o->details ? o->details : o->result ? o->result : "";
+    if (u->asked >= 0)
+        view_settle(&u->v.e[u->asked], title, o->note, o->failed, o->first, o->last, o->ms, shown);
+    else
+        view_add_card(&u->v, title, o->note, o->failed, o->first, o->last, o->ms, shown, strlen(shown));
+    u->asked = -1;
+    u->dirty = 1;
+}
+
+// ---- undo
+
+// The model has seen its edit succeed: before the next message it learns that the edit is gone.
+static void tell_of_undo(ui *u, const char *path, int removed) {
+    const size_t had = u->undone ? strlen(u->undone) : 0, size = had + strlen(path) + 200;
+    char *all = realloc(u->undone, size);
+    if (!all) return;
+    u->undone = all;
+    snprintf(all + had, size - had, "[sluice-agent] The user undid a change: %s %s.\n", path,
+             removed ? "was removed again (your edit had created it)" : "is back to its earlier content, without your edit");
+}
+
+// each note as a user message of its own
+static void send_notes(ui *u) {
+    for (const char *p = u->undone; p && *p;) {
+        const size_t n = strcspn(p, "\n");
+        keep(u, "user", p, n);
+        p += n + (p[n] == '\n');
+    }
+    free(u->undone);
+    u->undone = NULL;
+}
+
+static void undo(ui *u) {
+    const edit_change *c = NULL;
+    for (size_t i = u->edits ? edit_n_changes(u->edits) : 0; i-- > 0 && !c;)
+        if (!edit_change_at(u->edits, i)->undone) c = edit_change_at(u->edits, i);
+    if (!c) {
+        note(u, TONE_WARN, "nothing to undo in this session");
+        return;
+    }
+    char what[200], when[16] = "", path[PATH_MAX], err[700], title[PATH_MAX + 16];
+    struct tm tm;
+    if (localtime_r(&c->when, &tm)) strftime(when, sizeof when, "%H:%M:%S", &tm);
+    snprintf(what, sizeof what, "%s at %s (+%zu -%zu lines)%s", !strcmp(c->action, "create") ? "created" : "edited", when,
+             c->added, c->removed, !strcmp(c->action, "create") ? "; undoing removes the file" : "");
+    snprintf(title, sizeof title, "%s", c->path);
+    if (!view_add_ask(&u->v, ASK_UNDO, title, what, "", 0, 0, 0, 0)) return;
+    const long card = (long)u->v.n - 1;
+    u->stop = 0;
+    const tool_answer a = wait_answer(u, card, ASK_UNDO);
+    u->stop = 0;
+    const int rc = a == ANSWER_YES ? edit_undo(u->edits, path, sizeof path, err, sizeof err) : 0;
+    if (a == ANSWER_YES && !rc) tell_of_undo(u, title, strstr(what, "removes the file") != NULL);
+    char line[PATH_MAX + 32];
+    snprintf(line, sizeof line, "%s %s", a != ANSWER_YES ? "Not undone:" : rc ? "Undo" : "Reverted", title);
+    view_settle(&u->v.e[card], line, a == ANSWER_YES && *err ? err : NULL, a != ANSWER_YES || rc, 0, 0, -1, "");
     u->dirty = 1;
 }
 
@@ -518,17 +856,26 @@ static int run_calls(ui *u, const char *refuse) {
     for (int k = 0; k < n; k++) {
         const chat_call *call = &calls[k];  // m moves when messages are added, its calls do not
         tool_outcome o;
+        u->asked = -1;
+        const size_t grants = u->grants.n;
         if (refuse)
             tool_skip(call->name, call->arguments, refuse, &o);
         else if (pump(u))
             tool_skip(call->name, call->arguments, "cancelled by the user", &o);
         else {
             draw(u);
-            tool_run(call->name, call->arguments, pump, u, &o);
+            const tool_env env = {.stop = pump, .ask = ask_user, .edits = u->edits, .grants = &u->grants, .user = u};
+            tool_run(call->name, call->arguments, &env, &o);
         }
         add_card(u, &o);
+        if (u->grants.n > grants) {
+            char line[PATH_MAX + 120];
+            snprintf(line, sizeof line, "The hidden folder %s/ is read without asking until you quit (secret files stay closed).",
+                     u->grants.g[u->grants.n - 1].folder);
+            note(u, TONE_WARN, line);
+        }
         chat_message *r = o.result ? keep(u, "tool", o.result, strlen(o.result)) : NULL;
-        free(o.result);
+        tool_outcome_free(&o);
         if (!r || !(r->tool_call_id = strdup(call->id))) goto short_of_memory;
     }
     return 0;
@@ -550,12 +897,19 @@ static void send_message(ui *u) {
                 u->v.look = look_detect(name, u->cfg->ascii);
             else
                 note(u, TONE_WARN, "/theme takes dark, light or auto");
+        } else if (!strcmp(u->input, "/changes")) {
+            show_changes(u);
+        } else if (!strcmp(u->input, "/undo")) {
+            set_input(u, "");
+            undo(u);
+            return;
         } else {
-            note(u, TONE_WARN, "unknown command (/quit leaves, /theme changes the colours)");
+            note(u, TONE_WARN, "unknown command (/quit, /undo, /changes, /theme)");
         }
         set_input(u, "");
         return;
     }
+    send_notes(u);
     if (!keep(u, "user", u->input, u->len)) return;
     remember(u, u->input);
     view_add(&u->v, ENTRY_USER, u->input, u->len);
@@ -588,12 +942,18 @@ static void turn(ui *u) {
         int asks = 0;
         for (int i = 0; i < MAX_CALLS; i++) asks |= u->calls[i].name || u->calls[i].arguments || u->calls[i].id;
         // calls are run only from a reply that came to its own end
-        if (res.status == AG_OK && asks && !u->over && (!strcmp(res.finish, "tool_calls") || !strcmp(res.finish, "stop"))) {
-            char limit[120] = "";
-            if (rounds >= u->cfg->tool_rounds)
+        if (res.status == AG_OK && asks && (!strcmp(res.finish, "tool_calls") || !strcmp(res.finish, "stop"))) {
+            char limit[600] = "";
+            if (u->over) {
+                over_text(u, limit, sizeof limit);
+                note(u, TONE_ERR, u->big ? "A tool call of the reply has over 1 MiB of arguments: none is run."
+                                         : "The reply asks for more than 64 tool calls: none is run.");
+            }
+            const int last = rounds >= u->cfg->tool_rounds;
+            if (last)
                 snprintf(limit, sizeof limit, "not run: the limit of %d tool rounds for one turn is reached", u->cfg->tool_rounds);
             if (run_calls(u, *limit ? limit : NULL)) break;
-            if (*limit) {
+            if (last) {
                 char line[200];
                 snprintf(line, sizeof line, "Stopped at the limit of %d tool rounds for one turn. Send a message to go on.",
                          u->cfg->tool_rounds);
@@ -612,8 +972,6 @@ static void turn(ui *u) {
             note(u, TONE_WARN, "(stopped)");
         else if (res.status != AG_OK)
             note(u, TONE_ERR, res.error);
-        else if (u->over)
-            note(u, TONE_ERR, u->over);
         else if (!strcmp(res.finish, "length"))
             note(u, TONE_WARN, "(cut at the token limit)");
         break;
@@ -631,9 +989,8 @@ static void enter_screen(void) {
 }
 
 int ui_run(const ui_config *cfg) {
-    ui u = {.cfg = cfg, .recall = -1, .thought = -1, .reply = -1};
+    ui u = {.cfg = cfg, .recall = -1, .thought = -1, .reply = -1, .asked = -1};
     view_init(&u.v);
-    u.v.project = agent_project();
     u.v.rules = cfg->rules;
     u.v.remote = cfg->ep->remote;
     u.v.rules_error = cfg->rules_error;
@@ -645,6 +1002,10 @@ int ui_run(const ui_config *cfg) {
     }
 
     if (!(u.tools = agent_tools_json())) note(&u, TONE_ERR, "Memory is short: no tools are offered.");
+
+    char why[700] = "";
+    if (!(u.edits = edit_session_open(agent_project(), why, sizeof why))) note(&u, TONE_ERR, why);
+    u.v.project = agent_project();  // only now: opening the session sets the project again, and frees the old name
 
     term_init();
     const int slot = term_restore_register();
@@ -677,6 +1038,10 @@ int ui_run(const ui_config *cfg) {
 
     while (u.n_talk) forget_last(&u);
     free(u.tools);
+    free(u.undone);
+    for (size_t i = 0; i < u.grants.n; i++) free(u.grants.g[i].folder);
+    if (u.edits) edit_session_close(u.edits);
+    close_modal(&u);
     free(u.talk);
     for (size_t i = 0; i < u.n_history; i++) free(u.history[i]);
     free(u.history);

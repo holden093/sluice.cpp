@@ -5,6 +5,9 @@
 #include "endpoint.h"
 #include "profile.h"
 
+#define APPROVAL_DELAY_MS 600
+#define APPROVAL_DELAY_MAX 10000
+
 typedef struct {
     const endpoint *ep;
     const char *api_key;  // or NULL
@@ -18,6 +21,7 @@ typedef struct {
     const char *theme;        // "dark", "light" or "auto"
     int ascii;                // ASCII characters only, whatever the locale says
     int tool_rounds;          // the most rounds of tool calls in one turn
+    int approval_delay_ms;    // how long a new approval card ignores the keys
 } ui_config;
 
 // Runs until the user leaves. 0, or -1 if there is no memory.

@@ -127,16 +127,15 @@ def read(path, **more):
 Scripted.SCRIPT = {
     "read": [read("notes.txt", start_line=2, max_lines="2")],
     "search": [("search", {"text": "needle"})],
-    "refused": [read("server.pem"), read(".env"), read(".hidden"), ("search", {"text": "needle", "path": ".env"})],
+    "refused": [read("server.pem"), read(".env"), read("server.pem", start_line=1), ("search", {"text": "needle", "path": ".env"})],
     "outside": [read("../outside.txt"), read(WORK + "/outside.txt"), read("link.txt"),
                 ("search", {"text": "outside", "path": ".."})],
     "malformed": [("read_file", "{oops"), ("read_file", "[1]"), ("read_file", {"path": ["a"]}),
                   ("read_file", {"path": "notes.txt\x00.pem"}), ("format_disk", {}), ("read_file", {}),
-                  ("edit_file", {"path": "notes.txt", "old_text": "alpha", "new_text": "x"}),
                   ("run_command", {"command": "touch made-by-the-model"}), ("e\x1b[2Jvil", {})],
     "loop": [read("src/main.c")],
     # the second is answered without a child process: only the check between the calls can cancel it
-    "two": [read("notes.txt"), ("edit_file", {"path": "notes.txt", "old_text": "alpha", "new_text": "x"})],
+    "two": [read("notes.txt"), ("format_disk", {})],
     "long": [read("long.txt", max_lines=100)],
     "evil": [read("evil.txt")],
     "late": [read("late.bin", start_line=2999, max_lines=3)],
@@ -241,10 +240,10 @@ def main():
 
         # ---- malformed calls, unknown tools, and the tools that are not there yet
         s = start(rows=40)
-        sc = say(s, "malformed", "done after 9 results")
+        sc = say(s, "malformed", "done after 8 results")
         results = server.results()
         want = ["JSON", "JSON object", "text or a number", "text or a number", "unknown tool 'format_disk'", "needs a path",
-                "not available yet", "not available yet", "unknown tool"]
+                "not available yet", "unknown tool"]
         check(len(results) == len(want) and all(r.startswith("error: ") and w in r for r, w in zip(results, want)),
               "malformed: %r" % results)
         check(not os.path.exists(project + "/made-by-the-model"), "a command ran")
@@ -366,4 +365,5 @@ def main():
     print("ok")
 
 
-main()
+if __name__ == "__main__":
+    main()

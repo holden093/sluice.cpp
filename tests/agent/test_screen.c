@@ -467,6 +467,94 @@ static void test_cards(void) {
     view_free(&v);
 }
 
+static void test_ask(void) {
+    view v;
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    static const char diff[] = "--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";
+    view_add_ask(&v, ASK_EDIT, "n.txt", "Because\nit is \x1b[2J so", diff, 0, 1, 1, 1);
+    v.look = (look){24, 0, 0};
+    char *f = frame_of(&v, 80, 30, "ask-colour");
+    CHECK(says(f, "Edit a file") && says(f, "File: n.txt (hidden file)") && says(f, "Why: Because it is \xef\xbf\xbd[2J so"));
+    CHECK(says(f, "-old") && says(f, "+new") && says(f, " keep") && !says(f, "+++ b/") && !has(f, "\x1b[2J so"));
+    CHECK(says(f, "[A] approve and write  [R] reject  [N] reject with a note  [d] diff"));
+    CHECK(has(f, "38;2;224;169;109") && has(f, "38;2;224;122;122") && has(f, "38;2;127;176;136") && says(f, "\xe2\x94\x8c") &&
+          says(f, "\xe2\x94\x98"));
+    free(f);
+    v.look = (look){0, 0, 0};
+    f = frame_of(&v, 80, 30, "ask-no-colour");
+    CHECK(has(f, "\x1b[0;1;7m[ACTION REQUIRED] Edit a file") && says(f, "[- 1] [+ 1]"));
+    free(f);
+    v.look = (look){24, 0, 1};
+    f = frame_of(&v, 50, 30, "ask-narrow-ascii");
+    int high = 0;
+    for (const char *p = f; p && *p; p++) high |= (unsigned char)*p >= 128;
+    CHECK(f && !high && says(f, "[R] reject") && !says(f, "[R] reject  [N]"));
+    free(f);
+    view_free(&v);
+
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    v.look = (look){24, 0, 0};
+    view_add_ask(&v, ASK_EDIT, "new.txt", "", "@@ -0,0 +1,1 @@\n+x\n", 1, 0, 1, 0);
+    f = frame_of(&v, 80, 30, NULL);
+    CHECK(says(f, "Create a file") && says(f, "File: new.txt (new file)") && says(f, "Why: no reason given"));
+    free(f);
+    view_free(&v);
+
+    // a long change is cut on the card, which still shows the file and the keys
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    v.look = (look){24, 0, 0};
+    char big[4000] = "@@ -1,100 +1,100 @@\n";
+    for (int i = 1; i <= 100; i++) snprintf(big + strlen(big), sizeof big - strlen(big), "+row %d.\n", i);
+    view_add_ask(&v, ASK_EDIT, "big.txt", "w", big, 0, 0, 100, 0);
+    f = frame_of(&v, 80, 24, NULL);
+    CHECK(says(f, "File: big.txt") && says(f, "+row 1.") && !says(f, "+row 30.") &&
+          says(f, "more lines of the change are not shown: press d") && says(f, "[R] reject"));
+    free(f);
+
+    // the viewer shows all of it
+    v.modal_title = "big.txt";
+    v.modal_text = big;
+    f = frame_of(&v, 80, 24, NULL);
+    CHECK(says(f, "big.txt") && says(f, "+row 1.") && !says(f, "[R] reject"));
+    free(f);
+    v.modal_top = 1000000;
+    f = frame_of(&v, 80, 24, NULL);
+    CHECK(says(f, "+row 100.") && v.modal_top < 100);
+    free(f);
+    v.modal_text = NULL;
+
+    // settled, it is a card like the others
+    view_settle(&v.e[0], "Wrote big.txt", NULL, 0, 0, 0, -1, big);
+    f = frame_of(&v, 80, 24, NULL);
+    CHECK(says(f, "\xe2\x9c\x93 Wrote big.txt") && !says(f, "[R] reject") && !says(f, "row 1."));
+    free(f);
+    view_free(&v);
+}
+
+static void test_ask_flood(void) {
+    view v;
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    v.look = (look){24, 0, 0};
+    static char why[20000], diff[40000];
+    memset(why, 'w', sizeof why - 1);
+    strcpy(diff, "@@ -1,1 +1,1 @@\n+");
+    memset(diff + strlen(diff), 'x', 30000);
+    view_add_ask(&v, ASK_EDIT, "the-target.txt", why, diff, 0, 0, 1, 0);
+    char *f = frame_of(&v, 80, 24, NULL);
+    CHECK(says(f, "Edit a file") && says(f, "File: the-target.txt") && says(f, "more of the change is not shown: press d") &&
+          says(f, "[R] reject"));
+    free(f);
+    view_free(&v);
+}
+
 static void test_widths(void) {
     view v;
     fill(&v);
@@ -573,6 +661,8 @@ int main(int argc, char **argv) {
     test_themes();
     test_widths();
     test_cards();
+    test_ask();
+    test_ask_flood();
     test_detect();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
