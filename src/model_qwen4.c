@@ -176,7 +176,7 @@ typedef struct {
 
 // Depthwise causal conv over the tokens, dilated by the n-gram size: out[t] = sum_k w[k] * x[t - (K - 1 - k) * dilation], the history of the earlier batches in front.
 // The weights are half precision, converted to float at load. As in ggml's matrix product, the inputs follow the weights' type: float for F16 weights (rounding them to half precision
-// first deviates from the oracle by 6e-9 in 1 - cosine, 1e-14 without), rounded to BF16 for BF16 weights (without it the GSQ file's oracle is off by 5e-7); the history stays float. Also: the new history (the last hist columns of
+// first deviates from the oracle by 6e-9 in 1 - cosine, 1e-14 without), rounded to BF16 for BF16 weights (without it a file with BF16 weights was off its reference by 5e-7); the history stays float. Also: the new history (the last hist columns of
 // history + batch) and the rollback points (the history after the first n - k tokens, for k = 1..n_keep).
 static void ple_conv_task(void *arg, int task, int thread) {
     (void)thread;

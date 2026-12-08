@@ -16,7 +16,7 @@ if [ ! -f "$model" ] || [ ! -f "$oracle/SHA256SUMS" ]; then
     exit 77
 fi
 . "$here/isolate_config.sh"
-# A second model's oracle (oracle-gsq) gets its own work directory.
+# An oracle directory named oracle<suffix> gets its own work directory.
 tag=$(basename "$oracle" | sed 's/^oracle//')
 work=$build/q4_layers_work$tag
 rm -rf "$work"

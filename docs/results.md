@@ -471,6 +471,8 @@ GSQ against Unsloth, with two uncertainties of the difference (the two ± added 
 | prose | GSQ worse (0.118 against 0.070) | equal within uncertainty (1.023 against 1.007) | GSQ worse (86.9% against 89.6%) |
 | code | GSQ worse (0.062 against 0.035) | equal within uncertainty (1.007 against 0.997) | equal within uncertainty (94.6% against 95.1%) |
 
+On 2026-12-07 the GSQ file was dropped from the supported files; this comparison stays as the record of why.
+
 ### Qwen4 n-gram table: IQ4_NL against BF16 (Q4.8c)
 
 The same llama.cpp method, texts, flags and Q8_0 base as the section above (the base files came out byte-identical). The model is Unsloth's UD-IQ4_XS part 1; only the table differs. llama.cpp read Unsloth's BF16 table from a copy whose three split-file header keys were changed so that it counts as part 2; the data was Unsloth's.

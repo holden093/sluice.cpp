@@ -26,7 +26,7 @@ if [ ! -x "$build/ref_dump_q4" ] || [ ! -x "$build/ref_mtp_q4" ]; then
     (cd "$repo" && flock "$build/.ref.lock" bash -c '[ -x "$1/ref_dump_q4" ] && [ -x "$1/ref_mtp_q4" ] || REF_FLAVOR=qwen4 tools/build_reference.sh "$1"' _ "$(cd "$build" && pwd)") > "$build/build_reference_q4.log" 2>&1 || {
         echo "FAIL: REF_FLAVOR=qwen4 tools/build_reference.sh $build failed, see $build/build_reference_q4.log:"; tail -5 "$build/build_reference_q4.log"; exit 1; }
 fi
-# A second model's oracle (oracle-gsq) gets its own work directory.
+# An oracle directory named oracle<suffix> gets its own work directory.
 tag=$(basename "$oracle" | sed 's/^oracle//')
 out=$build/verify-qwen4-$which$tag
 rm -rf "$out"

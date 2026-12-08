@@ -1,13 +1,13 @@
 // Q4.7b: the CPU kernels of the low-bit IQ types (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS) against llama.cpp's reference dequantization (ggml-quants.c, linked from
 // reference/llama.cpp-qwen4/build): sluice's quant_decode_row must give the same floats bit for bit, and its dot products must equal a float dot of the dequantized weights with the
-// dequantized Q8_K input within rounding; the four-input dot equals the single one exactly. Random blocks always; with a GGUF argument also the blocks of its tensors of each type.
+// dequantized Q8_K input within rounding; the four-input dot equals the single one exactly. Random blocks always; with a GGUF argument also real blocks of its tensors of each type
+// (the registered file is Inkling-2-Mini-GSQ-RCO-Q2_K_XL, which has all five). The test reads that header itself: gguf.c refuses a file with a type sluice does not know (Inkling's Q2_0).
 // usage: test_iq_low [model.gguf]
 #define _GNU_SOURCE
 #include "gguf.h"
 #include "quant.h"
 #include "util.h"
 
-#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -73,6 +73,73 @@ static void check_row(const kind *k, const uint8_t *row, const char *what) {
     blocks_checked += NB;
 }
 
+// A GGUF header, read only as far as the tensor list.
+static void get(FILE *f, void *p, size_t n) { if (fread(p, 1, n, f) != n) die("short GGUF header"); }
+static uint32_t get32(FILE *f) { uint32_t v; get(f, &v, 4); return v; }
+static uint64_t get64(FILE *f) { uint64_t v; get(f, &v, 8); return v; }
+static void get_string(FILE *f, char *out, size_t size) {
+    const uint64_t n = get64(f);
+    const size_t keep = n < size - 1 ? (size_t)n : size - 1;
+    get(f, out, keep);
+    out[keep] = 0;
+    if (fseek(f, (long)(n - keep), SEEK_CUR)) die_errno("seek");
+}
+static void skip_value(FILE *f, uint32_t t) {
+    static const int size[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+    char s[8];
+    if (t == 8) get_string(f, s, sizeof s);
+    else if (t == 9) {
+        const uint32_t el = get32(f);
+        for (uint64_t i = 0, n = get64(f); i < n; i++) skip_value(f, el);
+    } else if (t < 13 && size[t]) { if (fseek(f, size[t], SEEK_CUR)) die_errno("seek"); }
+    else die("GGUF value type %u", t);
+}
+
+static void check_file(const char *path, uint8_t *row) {
+    FILE *f = fopen(path, "rb");
+    if (!f) die_errno("open the model");
+    if (get32(f) != 0x46554747u) die("%s is not a GGUF file", path);
+    get32(f);
+    const uint64_t nt = get64(f), nkv = get64(f);
+    uint64_t alignment = 32;
+    char name[96];
+    for (uint64_t i = 0; i < nkv; i++) {
+        get_string(f, name, sizeof name);
+        const uint32_t t = get32(f);
+        if (!strcmp(name, "general.alignment") && t == 4) alignment = get32(f);
+        else skip_value(f, t);
+    }
+    typedef struct { char name[96]; uint32_t type; uint64_t values, offset; } info;
+    info *ts = xcalloc(nt, sizeof *ts);
+    for (uint64_t i = 0; i < nt; i++) {
+        get_string(f, ts[i].name, sizeof ts[i].name);
+        ts[i].values = 1;
+        for (uint32_t d = 0, nd = get32(f); d < nd; d++) ts[i].values *= get64(f);
+        ts[i].type = get32(f);
+        ts[i].offset = get64(f);
+    }
+    const uint64_t base = ((uint64_t)ftell(f) + alignment - 1) / alignment * alignment;
+    for (size_t t = 0; t < sizeof KINDS / sizeof *KINDS; t++) {
+        const kind *k = &KINDS[t];
+        long rows = 0;
+        int tensors = 0;
+        for (uint64_t i = 0; i < nt && !failures; i++) {
+            if (ts[i].type != k->type) continue;
+            tensors++;
+            const uint64_t nblk = ts[i].values / 256;
+            for (int s = 0; s < 64; s++, rows++) { // 64 stretches of 8 blocks spread over the tensor
+                const uint64_t at = (nblk - NB) / 63 * (uint64_t)s;
+                read_full(fileno(f), row, NB * k->block_bytes, base + ts[i].offset + at * k->block_bytes);
+                check_row(k, row, ts[i].name);
+            }
+        }
+        printf("%s: %d tensors of the model, %ld rows of %d real blocks, %d failures\n", k->name, tensors, rows, NB, failures);
+        if (!tensors) { printf("FAIL %s: the model has no tensor of this type\n", k->name); failures++; }
+    }
+    free(ts);
+    fclose(f);
+}
+
 int main(int argc, char **argv) {
     uint8_t *row = xaligned(NB * 110);
     for (size_t t = 0; t < sizeof KINDS / sizeof *KINDS; t++) {
@@ -102,34 +169,7 @@ int main(int argc, char **argv) {
         printf("%s: %ld random blocks checked so far, %d failures\n", k->name, blocks_checked, failures);
     }
 
-    if (argc > 1 && !failures) {
-        gguf *g = gguf_open(argv[1]);
-        for (size_t t = 0; t < sizeof KINDS / sizeof *KINDS; t++) {
-            const kind *k = &KINDS[t];
-            long rows = 0;
-            int tensors = 0;
-            static const char *roles[] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
-            for (int il = 0; il < 41; il++)
-                for (int r = 0; r < 3; r++) {
-                    char name[64];
-                    snprintf(name, sizeof name, "blk.%d.%s.weight", il, roles[r]);
-                    const gguf_tensor *ts = gguf_find_tensor(g, name);
-                    if (!ts || ts->type != k->type) continue;
-                    const int fd = open(gguf_part_path(g, ts->part), O_RDONLY);
-                    if (fd < 0) die_errno("open the model");
-                    tensors++;
-                    for (int s = 0; s < 64; s++, rows++) { // 64 stretches of 8 blocks spread over the tensor
-                        const uint64_t nblk = ts->size / k->block_bytes;
-                        const uint64_t at = (nblk - NB) / 63 * (uint64_t)s;
-                        read_full(fd, row, NB * k->block_bytes, ts->offset + at * k->block_bytes);
-                        check_row(k, row, name);
-                    }
-                    close(fd);
-                }
-            printf("%s: %d tensors of the model, %ld rows of %d real blocks, %d failures\n", k->name, tensors, rows, NB, failures);
-            if (!tensors) { printf("FAIL %s: the model has no tensor of this type\n", k->name); failures++; }
-        }
-    }
+    if (argc > 1 && !failures) check_file(argv[1], row);
     printf(failures ? "iq_low: %d FAILED\n" : "iq_low: PASS\n", failures);
     return failures ? 1 : 0;
 }

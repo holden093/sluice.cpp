@@ -16,7 +16,7 @@ fi
 # As in test_q4_forward.sh: a shorter set when the noise run leaves the reference's greedy tokens (3 tokens instead of 4).
 n=4
 if [ "$which" = long ] && [ -f "$oracle/p1314g3.mtp" ]; then p=p1314g3; n=3; fi
-# A second model's oracle (oracle-gsq) gets its own work directory.
+# An oracle directory named oracle<suffix> gets its own work directory.
 tag=$(basename "$oracle" | sed 's/^oracle//')
 work=$build/q4_mtp_$which$tag
 rm -rf "$work"

@@ -23,9 +23,9 @@ static void open_only(const char *path);
 static void load_model(const char *path);
 static void load_model_mtp(const char *path);
 static void table_rows(const char *path);
-static void gsq_run(const char *path);
+static void mixed_run(const char *path);
 static void table_load(const char *spec);
-static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"table_rows", table_rows}, {"gsq_run", gsq_run}, {"table_load", table_load}};
+static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"table_rows", table_rows}, {"mixed_run", mixed_run}, {"table_load", table_load}};
 
 // Runs fn in a child; returns the exit status and the child's stderr (at most cap bytes) in out.
 static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t cap) {
@@ -88,9 +88,9 @@ static void load_model_mtp(const char *path) {
     model_load(path, g, &p);
 }
 
-// The GSQ-like file loads with its draft head, its layers' experts of different types make several cache pools, the BF16 tensors are read as BF16, and a decode gives the same
+// A file with mixed types loads with its draft head, its layers' experts of different types make several cache pools, the BF16 tensors are read as BF16, and a decode gives the same
 // finite logits with a cache that holds everything and with the smallest one (experts evicted and read again from every pool).
-static void gsq_run(const char *path) {
+static void mixed_run(const char *path) {
     gguf *g = gguf_open(path);
     const int ids[8] = {5, 17, 3, 5, 29, 11, 2, 8};
     float *keep = NULL;
@@ -98,7 +98,7 @@ static void gsq_run(const char *path) {
         model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 2, .mtp = 1, .draft_max = 2, .expert_cache_bytes = small ? 0 : (size_t)256 << 20};
         model *m = model_load(path, g, &p);
         char why[300];
-        if (model_gpu_fit(m, why, sizeof why) || !strstr(why, "CPU-only for now") || !strstr(why, "UD-IQ4_XS")) die("the GPU refusal of a GSQ-like file: %s", why);
+        if (model_gpu_fit(m, why, sizeof why) || !strstr(why, "hyper-connection")) die("the GPU refusal: %s", why);
         if (model_n_pools(m) < 3) die("%d expert cache pools for layers of different expert types", model_n_pools(m));
         const gguf_tensor *ct = gguf_find_tensor(g, "blk.1.ple_conv1d.weight");
         for (int i = 0; i < 16; i++) { // 4 bytes a value in memory, 2 in the file
@@ -114,7 +114,7 @@ static void gsq_run(const char *path) {
         else if (memcmp(keep, l, (size_t)V * 4)) die("the logits depend on the size of the expert cache");
         model_free(m);
     }
-    fprintf(stderr, "gsq run ok\n");
+    fprintf(stderr, "mixed run ok\n");
     _exit(0);
 }
 
@@ -300,8 +300,13 @@ int main(int argc, char **argv) {
         CHECK(rc == 1 && strstr(out, "ssm_beta_alpha"), "model_load refuses a broken file: %d %s", rc, out);
     }
 
-    // ---- the weight types of the GSQ-RCO IQ3_S file
+    // ---- weight types that no supported file uses are refused, with the list of supported files named
     broken("an expert type in a dense matrix", (q4opts){.low_dense = 1}, NULL, "ffn_gate_shexp.weight has weight type IQ2_S (22)");
+    broken("low-bit experts", (q4opts){.old_types = 1}, NULL, "blk.0.ffn_gate_exps.weight has weight type IQ2_S (22)");
+    broken("IQ3_S experts", (q4opts){.old_types = 2}, NULL, "blk.0.ffn_gate_exps.weight has weight type IQ3_S (21)");
+    broken("a Q4_K attention query", (q4opts){.old_types = 3}, NULL, "blk.3.attn_q.weight has weight type Q4_K (12)");
+    broken("a Q4_K shared expert in the MTP block", (q4opts){.old_types = 4}, NULL, "blk.4.ffn_gate_shexp.weight has weight type Q4_K (12)");
+    broken("low-bit experts name the supported files", (q4opts){.old_types = 1}, NULL, "docs/models/supported-files.md");
     // a type that a supported file uses in some dense role only is refused in the others
     broken("Q4_K beta-alpha", (q4opts){.wrong_role = 1}, NULL, "ssm_beta_alpha.weight has weight type Q4_K (12)");
     broken("Q4_K shared expert in the trunk", (q4opts){.wrong_role = 2}, NULL, "blk.1.ffn_gate_shexp.weight has weight type Q4_K (12)");
@@ -309,11 +314,11 @@ int main(int argc, char **argv) {
     broken("IQ4_XS attention keys", (q4opts){.wrong_role = 4}, NULL, "blk.3.attn_k.weight has weight type IQ4_XS (23)");
     broken("IQ4_XS shared expert in the MTP block", (q4opts){.wrong_role = 5}, NULL, "blk.4.ffn_gate_shexp.weight has weight type IQ4_XS (23)");
     {
-        q4write(work, "gsq", &(q4opts){.gsq = 1}, path, NULL);
+        q4write(work, "mixed", &(q4opts){.mixed = 1}, path, NULL);
         const int ok = checked(path, err, sizeof err);
-        CHECK(ok, "the descriptor refuses the types of the GSQ file: %s", err);
-        const int rc = in_child(gsq_run, path, out, sizeof out);
-        CHECK(rc == 0 && strstr(out, "gsq run ok"), "the GSQ-like model: %d %s", rc, out);
+        CHECK(ok, "the descriptor refuses the mixed types: %s", err);
+        const int rc = in_child(mixed_run, path, out, sizeof out);
+        CHECK(rc == 0 && strstr(out, "mixed run ok"), "the mixed model: %d %s", rc, out);
     }
 
     // ---- the n-gram table from a file of its own (--ngram-table)
@@ -352,6 +357,33 @@ int main(int argc, char **argv) {
             rc = in_child(table_load, spec, out, sizeof out);
             CHECK(rc == 1 && strstr(out, bad[i].msg) && strstr(out, table) && strstr(out, path), "%s is refused naming both files: %d %s", bad[i].what, rc, out);
         }
+    }
+
+    // ---- is a named table one of the supported ones? Size and two 1 MiB samples (at 1 MiB and at the end).
+    {
+        const size_t size = (size_t)3 << 20;
+        uint8_t *b = xmalloc(size);
+        for (size_t i = 0; i < size; i++) b[i] = q4byte("fingerprint", i);
+        char f[512];
+        snprintf(f, sizeof f, "%s/fp.bin", work);
+        uint64_t h[2];
+        for (int k = 0; k < 2; k++) { // FNV-1a 64 of the sample, computed here on its own
+            h[k] = 0xcbf29ce484222325ull;
+            const size_t at = k ? size - (1 << 20) : (size_t)1 << 20;
+            for (size_t i = 0; i < (size_t)1 << 20; i++) h[k] = (h[k] ^ b[at + i]) * 0x100000001b3ull;
+        }
+        const arch_table list[2] = {{.size = 5, .head = 1, .tail = 2}, {.size = size, .head = h[0], .tail = h[1]}};
+        const size_t flip[4] = {0 /* none */, (1 << 20) + 7, size - 1, 100 /* before the first sample */};
+        const int want_known[4] = {1, 0, 0, 1};
+        for (int v = 0; v < 4; v++) {
+            if (v) b[flip[v]] ^= 1;
+            FILE *o = fopen(f, "wb");
+            if (!o || fwrite(b, 1, size, o) != size || fclose(o)) die("write %s", f);
+            CHECK(ple_table_known(f, list, 2) == want_known[v], "fingerprint case %d", v);
+            if (v) b[flip[v]] ^= 1;
+        }
+        CHECK(!ple_table_known(f, list, 1), "a file of another size is not known");
+        free(b);
     }
 
     if (argc == 3) { // the real model: opens both parts, the descriptor accepts every tensor, the load reports its memory

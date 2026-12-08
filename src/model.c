@@ -134,11 +134,6 @@ const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
 
 // 1 when a GPU kernel set and the layer schedule fit the model; else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
-    const char *cpu_only = m->arch && m->arch->cpu_only_file ? m->arch->cpu_only_file(m->embd_type) : NULL;
-    if (cpu_only) { // a file of the architecture that the GPU is not planned to run
-        snprintf(why, cap, "%s", cpu_only);
-        return 0;
-    }
     if (m->hc) {
         snprintf(why, cap, "its hyper-connection layers have no GPU kernels yet (Q4.8)");
         return 0;

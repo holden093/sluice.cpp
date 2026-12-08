@@ -27,17 +27,12 @@ case $which in
     20k) p=p20k; ngen=4; ub=512; factor=2; noise=("$oracle/p20ku" "$oracle/p20kt128") ;;
     *) echo "short, long, 8k or 20k"; exit 2 ;;
 esac
-# An oracle whose noise runs leave the reference's greedy tokens early has a shorter comparison set (p1314g3: the GSQ file's long prompt with 3 tokens, before the near tie
-# that both noise kernels flip); otherwise their "noise" would compare other inputs and bound nothing.
-if [ "$which" = long ] && [ -f "$oracle/p1314g3.logits" ]; then
-    p=p1314g3; ngen=3; noise=("$oracle/p1314g3u" "$oracle/p1314g3t128")
-fi
 nprompt=$(wc -w < "$oracle/$p.ids")
 calls=$(python3 -I -c "
 n, ub, g = $nprompt, $ub, $ngen
 print(','.join([str(min(ub, n - i)) for i in range(0, n, ub)] + ['1'] * g))")
 nctx=$((nprompt + ngen + 64))
-# A second model's oracle (oracle-gsq) gets its own work directory.
+# An oracle directory named oracle<suffix> gets its own work directory.
 tag=$(basename "$oracle" | sed 's/^oracle//')
 work=$build/q4_forward_$which$tag
 rm -rf "$work"

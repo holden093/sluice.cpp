@@ -479,11 +479,8 @@ include(cmake/q4_6.cmake)
 # Q4.7: the qwen4exp MTP head (drafting) and its tests (cmake/q4_7.cmake).
 include(cmake/q4_7.cmake)
 
-# Q4.7b: the low-bit IQ types and the GSQ file (cmake/q4_7b.cmake).
+# Q4.7b: the low-bit IQ types (cmake/q4_7b.cmake).
 include(cmake/q4_7b.cmake)
-
-# Q4.7c: the GSQ file against its reference oracle (cmake/q4_7c.cmake).
-include(cmake/q4_7c.cmake)
 
 # Q4.8: the GPU matrix kernels of the Qwen4 types (cmake/q4_8.cmake).
 include(cmake/q4_8.cmake)

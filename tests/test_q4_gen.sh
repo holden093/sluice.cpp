@@ -3,7 +3,7 @@
 # Rule: two runs of the same model agree token for token until a near-tie of the two best logits flips; the reference's untiled run (noise) diverges from its tiled
 # run at step 22 (oracle p37g64.ids and p37g64u.ids), so sluice must follow the reference for at least those 22 steps (and it is also checked that the first 17 steps
 # have the reference's top token, as the output rule demands: tests/test_q4_forward.sh judges them by logits).
-# Usage: tests/test_q4_gen.sh <model part 1 .gguf> <build dir> <oracle dir> [prompt ...]. A prompt is an oracle set (default p37; the GSQ file's test also p1314) with
+# Usage: tests/test_q4_gen.sh <model part 1 .gguf> <build dir> <oracle dir> [prompt ...]. A prompt is an oracle set (default p37) with
 # <prompt>.ids, <prompt>g64.ids and <prompt>g64u.ids. prompt:N also requires at least N steps, the noise's value when the oracle was recorded: without it a damaged or
 # wrong <prompt>g64.ids lowers the bar together with itself (both numbers are measured against that file). Skips (77) without the model or the oracle.
 set -eu
@@ -21,7 +21,7 @@ for spec in "$@"; do
     fi
 done
 . "$here/isolate_config.sh"
-# a second model's oracle (oracle-gsq) gets its own work directory
+# an oracle directory named oracle<suffix> gets its own work directory
 work=$build/q4_gen_work$(basename "$oracle" | sed 's/^oracle//')
 rm -rf "$work"
 mkdir -p "$work"

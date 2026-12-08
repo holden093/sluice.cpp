@@ -737,9 +737,10 @@ int main(int argc, char **argv) {
         apply_config(&a, &cv);
         a.cfg = &cv;
     }
+    const arch_desc *arch = NULL;
     if (a.ngram_table) {
         char why[256];
-        const arch_desc *arch = arch_from_gguf(first, why, sizeof why);
+        arch = arch_from_gguf(first, why, sizeof why);
         if (arch && !arch->ngram_table) { // a config line meant for another model must not stop this one
             if (a.mgiven & (1u << CK_NGRAM_TABLE)) die("--ngram-table: the model %s has no n-gram table", a.model);
             fprintf(stderr, "sluice: ngram_table %s ignored: the model has no n-gram table\n", a.ngram_table);
@@ -748,7 +749,11 @@ int main(int argc, char **argv) {
     }
     gguf_close(first);
     gguf *g = gguf_open_with(a.model, a.ngram_table);
-    if (g->table) fprintf(stderr, "sluice: n-gram table %s\n", g->table);
+    if (g->table) {
+        fprintf(stderr, "sluice: n-gram table %s\n", g->table);
+        if (arch && arch->n_tables && !ple_table_known(g->table, arch->tables, arch->n_tables))
+            fprintf(stderr, "sluice: warning: the n-gram table %s is none of the supported tables (docs/models/supported-files.md): if it belongs to another model, the output is wrong\n", g->table);
+    }
     if (a.n_threads < 0) a.n_threads = a.gpu && gpu_backend_present() ? GPU_DEFAULT_THREADS : CPU_DEFAULT_THREADS; // not given by -t or the config key `threads`: 4 only when the GPU backend decodes (not with --cpu, not in a CPU-only build)
     const int auto_gov = a.mem_target_gib < 0;
     if (auto_gov) a.mem_target_gib = auto_mem_target(&a, &cv);

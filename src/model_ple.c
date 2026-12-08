@@ -1,6 +1,8 @@
 // The n-gram hash and the row reader of the qwen4exp table (src/model_ple.h). The hash follows the reference's llm_graph_input_qwen4exp_ple::set_input.
 #define _GNU_SOURCE
 #include "model_ple.h"
+#include "arch.h"
+#include <sys/stat.h>
 #include "util.h"
 
 #include <errno.h>
@@ -188,4 +190,27 @@ int ple_reader_get(ple_reader *r, pool *p, const int64_t *rows, int n, uint8_t *
     free(pr); free(urow); free(first); free(ub); free(miss); free(miss_u);
     r->st.seconds += now_sec() - t0;
     return rc;
+}
+
+// FNV-1a 64 of the MiB at byte `at`.
+static uint64_t sample_hash(int fd, uint8_t *buf, uint64_t at) {
+    read_full(fd, buf, 1 << 20, at);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < (size_t)1 << 20; i++) h = (h ^ buf[i]) * 0x100000001b3ull;
+    return h;
+}
+
+int ple_table_known(const char *path, const arch_table *list, int n) {
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) die_errno("open %s", path);
+    struct stat st;
+    if (fstat(fd, &st)) die_errno("stat %s", path);
+    const uint64_t size = (uint64_t)st.st_size;
+    uint8_t *buf = xmalloc(1 << 20);
+    int known = 0;
+    for (int i = 0; i < n && !known; i++) // the samples are read only for a file of a listed size
+        known = list[i].size == size && size >= 2 << 20 && sample_hash(fd, buf, 1 << 20) == list[i].head && sample_hash(fd, buf, size - (1 << 20)) == list[i].tail;
+    free(buf);
+    close(fd);
+    return known;
 }

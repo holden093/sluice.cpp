@@ -25,6 +25,7 @@ ngram_table = /full/path/models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf
 
 - sluice prints `sluice: n-gram table FILE` at the start when a separate table is used.
 - A file that does not match the model is refused: `the n-gram table FILE does not match the model MODEL: ...`. sluice checks the tensor name, the number type, the row width and the row count, and any other model setting that the table file carries. The published table files carry no hash settings, so a table of the right shape from another model family cannot be told apart.
+- A named file that passes those checks but is none of the [supported tables](../models/supported-files.md#how-sluice-recognises-a-table) still runs, and sluice prints `sluice: warning: the n-gram table FILE is none of the supported tables`.
 - A `--prompt-cache` file made with one table is refused with another (`made for another model file`).
 
 ## Use the prompt cache

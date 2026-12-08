@@ -2,7 +2,8 @@
 # Q4.8c: --ngram-table and the config key ngram_table name the n-gram table file of a qwen4exp model. 37-token prompt, 4 greedy tokens on the CPU:
 #   the model's own part-2 file named explicitly gives the default's logits; another table gives others (and finite ones); the config key does what the flag does,
 #   the flag wins over it and --no-config ignores it; a file that does not match is refused naming both files; a prompt cache made with one table is not reused with another;
-#   a model without an n-gram table refuses the flag and ignores the config key with a note.
+#   a model without an n-gram table refuses the flag and ignores the config key with a note; a named table that is none of the supported ones (a reflink copy of the other table with
+#   one byte changed; not checked where the file system cannot reflink) runs with a warning, the two supported ones run without it. The other table must be a supported one.
 # Usage: tests/test_ngram_table.sh <Qwen4 part 1> <build dir> <oracle dir> <other table> [Qwen3.6 model]. Skips (77) without the files.
 set -eu
 model=$1
@@ -38,6 +39,16 @@ python3 -I -c "
 import array, math, sys
 a = array.array('f'); a.frombytes(open(sys.argv[1], 'rb').read())
 sys.exit(0 if len(a) == 5 * 248320 and all(map(math.isfinite, a)) else 1)" "$work/other.logits" || fail "non-finite logits with the other table"
+
+grep -q "warning: the n-gram table" "$work/own.err" "$work/other.err" && fail "a supported table is warned about"
+if cp --reflink=always "$table" "$work/changed.gguf" 2> "$work/cp.err"; then
+    printf 'X' | dd of="$work/changed.gguf" bs=1 seek=1048581 conv=notrunc status=none
+    run changed --ngram-table "$work/changed.gguf"
+    grep -qF "warning: the n-gram table $work/changed.gguf is none of the supported tables" "$work/changed.err" || fail "no warning for a table that is none of the supported ones"
+    rm "$work/changed.gguf"
+else
+    echo "ngram_table: no reflink here, the warning for an unknown table is not checked"
+fi
 
 printf 'ngram_table = %s\n' "$table" > "$work/xdg/sluice/config"
 export XDG_CONFIG_HOME=$work/xdg

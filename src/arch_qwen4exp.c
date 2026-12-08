@@ -180,14 +180,10 @@ static int type_ok(uint32_t t, const uint32_t *allowed) {
     return 0;
 }
 
-// The weight types the supported files use, by role (Unsloth's UD-IQ4_XS and ISTA-DASLab's GSQ-RCO IQ3_S): a type outside a role's list is refused at load.
-// Q8_0, Q5_K and Q6_K in every dense role; the GSQ file adds Q4_K, IQ4_XS or BF16 in the roles below only.
-#define PROJ (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, 0xffffffffu}              // shared expert, hyper-connection, MTP projections (the trunk's)
-#define PROJ_MTP (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_Q4_K, 0xffffffffu}  // the same in the MTP block, which the GSQ file stores in Q4_K
-#define MIX (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_Q4_K, T_IQ4_XS, 0xffffffffu} // attention query and output, the DeltaNet's merged input and output
+// The weight types the supported files use, by role (docs/models/supported-files.md): a type outside a role's list is refused at load.
+#define PROJ (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, 0xffffffffu}              // attention query and output, DeltaNet, shared expert, hyper-connection and MTP matrices
 #define KEYS (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_BF16, 0xffffffffu}      // attention keys and values, beta-alpha, the output mixer
-#define SHARED (c.in_mtp ? PROJ_MTP : PROJ)
-#define EXPS (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_IQ3_S, T_IQ1_M, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ3_XXS, 0xffffffffu} // routed expert matrices
+#define EXPS (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, 0xffffffffu} // routed expert matrices
 #define HALF (const uint32_t[]){T_BF16, T_F16, T_Q8_0, 0xffffffffu}               // indexer and per-layer-embedding projections
 #define EMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, 0xffffffffu}              // output
 #define TOKEMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, 0xffffffffu}   // token embedding
@@ -208,7 +204,7 @@ static int want(ck *c, const char *name, int nd, int64_t a, int64_t b, int64_t e
             return 0;
         }
     }
-    if (!type_ok(t->type, types) && types[0] != 0xffffffffu) { snprintf(c->err, c->errsz, "tensor %s has weight type %s (%u), which this model does not use there", name, type_name(t->type), t->type); return 0; }
+    if (!type_ok(t->type, types) && types[0] != 0xffffffffu) { snprintf(c->err, c->errsz, "tensor %s has weight type %s (%u), which this model does not use there: the file is not supported (the supported files are listed in docs/models/supported-files.md)", name, type_name(t->type), t->type); return 0; }
     if (t->size == 0) { snprintf(c->err, c->errsz, "tensor %s has a type the loader cannot size (%u)", name, t->type); return 0; }
     c->n_seen++;
     if (c->in_mtp) c->bytes_mtp += t->size;
@@ -217,11 +213,6 @@ static int want(ck *c, const char *name, int nd, int64_t a, int64_t b, int64_t e
     else if (kind == 3) c->bytes_table += t->size;
     else c->bytes_resident += t->size;
     return 1;
-}
-
-// The GSQ-RCO IQ3_S file (told apart by its BF16 token embedding) has weight types the GPU backend has no kernels for.
-static const char *cpu_only_file(uint32_t embd_type) {
-    return embd_type == T_BF16 ? "the GSQ-RCO IQ3_S file is CPU-only for now; the Qwen4 file for the GPU is Unsloth's UD-IQ4_XS" : NULL;
 }
 
 static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *err, size_t errsz, FILE *report) {
@@ -270,24 +261,24 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
         const int attn = p->q4.is_attn[il];
         want(&c, NAME(il, ARCH_T_HC_ATTN_NORM), 1, hcd, 0, 0, F32_ONLY, 0, 0);
         want(&c, NAME(il, ARCH_T_HC_FFN_NORM), 1, hcd, 0, 0, F32_ONLY, 0, 0);
-        want(&c, NAME(il, ARCH_T_HC_ATTN_DOWN_INJECT), 2, hcd, R + hc, 0, SHARED, 0, 0);
-        want(&c, NAME(il, ARCH_T_HC_FFN_DOWN_INJECT), 2, hcd, R + hc, 0, SHARED, 0, 0);
-        want(&c, NAME(il, ARCH_T_HC_ATTN_UP), 2, R, hcd, 0, SHARED, 0, 0);
-        want(&c, NAME(il, ARCH_T_HC_FFN_UP), 2, R, hcd, 0, SHARED, 0, 0);
+        want(&c, NAME(il, ARCH_T_HC_ATTN_DOWN_INJECT), 2, hcd, R + hc, 0, PROJ, 0, 0);
+        want(&c, NAME(il, ARCH_T_HC_FFN_DOWN_INJECT), 2, hcd, R + hc, 0, PROJ, 0, 0);
+        want(&c, NAME(il, ARCH_T_HC_ATTN_UP), 2, R, hcd, 0, PROJ, 0, 0);
+        want(&c, NAME(il, ARCH_T_HC_FFN_UP), 2, R, hcd, 0, PROJ, 0, 0);
         want(&c, NAME(il, ARCH_T_GATE_INP), 2, E, ne, 0, F32_ONLY, 0, 0);
         want(&c, NAME(il, ARCH_T_GATE_INP_SHEXP), 1, E, 0, 0, F32_ONLY, 0, 0);
         want(&c, NAME(il, ARCH_T_GATE_EXPS), 3, E, ff, ne, EXPS, 0, 1);
         want(&c, NAME(il, ARCH_T_UP_EXPS), 3, E, ff, ne, EXPS, 0, 1);
         want(&c, NAME(il, ARCH_T_DOWN_EXPS), 3, ff, E, ne, EXPS, 0, 1);
-        want(&c, NAME(il, ARCH_T_GATE_SHEXP), 2, E, ff, 0, SHARED, 0, 0);
-        want(&c, NAME(il, ARCH_T_UP_SHEXP), 2, E, ff, 0, SHARED, 0, 0);
-        want(&c, NAME(il, ARCH_T_DOWN_SHEXP), 2, ff, E, 0, SHARED, 0, 0);
+        want(&c, NAME(il, ARCH_T_GATE_SHEXP), 2, E, ff, 0, PROJ, 0, 0);
+        want(&c, NAME(il, ARCH_T_UP_SHEXP), 2, E, ff, 0, PROJ, 0, 0);
+        want(&c, NAME(il, ARCH_T_DOWN_SHEXP), 2, ff, E, 0, PROJ, 0, 0);
         if (attn) {
             const int qd = p->head_dim * p->n_head, kd = p->head_dim * p->n_head_kv;
-            want(&c, NAME(il, ARCH_T_ATTN_Q), 2, E, 2 * qd, 0, MIX, 0, 0); // the query and its output gate, interleaved per head
-            want(&c, NAME(il, ARCH_T_ATTN_K), 2, E, kd, 0, c.in_mtp ? PROJ_MTP : KEYS, 0, 0);
-            want(&c, NAME(il, ARCH_T_ATTN_V), 2, E, kd, 0, c.in_mtp ? PROJ_MTP : KEYS, 0, 0);
-            want(&c, NAME(il, ARCH_T_ATTN_OUT), 2, qd, E, 0, MIX, 0, 0);
+            want(&c, NAME(il, ARCH_T_ATTN_Q), 2, E, 2 * qd, 0, PROJ, 0, 0); // the query and its output gate, interleaved per head
+            want(&c, NAME(il, ARCH_T_ATTN_K), 2, E, kd, 0, c.in_mtp ? PROJ : KEYS, 0, 0);
+            want(&c, NAME(il, ARCH_T_ATTN_V), 2, E, kd, 0, c.in_mtp ? PROJ : KEYS, 0, 0);
+            want(&c, NAME(il, ARCH_T_ATTN_OUT), 2, qd, E, 0, PROJ, 0, 0);
             want(&c, NAME(il, ARCH_T_Q_NORM), 1, p->head_dim, 0, 0, F32_ONLY, 0, 0);
             want(&c, NAME(il, ARCH_T_K_NORM), 1, p->head_dim, 0, 0, F32_ONLY, 0, 0);
             if (p->q4.compress[il] > 0) {
@@ -298,13 +289,13 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
             }
         } else {
             const int conv = 2 * p->ssm_groups * p->ssm_state + p->ssm_vheads * p->ssm_state;
-            want(&c, NAME(il, ARCH_T_ATTN_QKV_GATE), 2, E, conv + p->ssm_inner, 0, MIX, 0, 0);
+            want(&c, NAME(il, ARCH_T_ATTN_QKV_GATE), 2, E, conv + p->ssm_inner, 0, PROJ, 0, 0);
             want(&c, NAME(il, ARCH_T_SSM_BETA_ALPHA), 2, E, 2 * p->ssm_vheads, 0, KEYS, 0, 0);
             want(&c, NAME(il, ARCH_T_SSM_CONV1D), 2, p->ssm_kernel, conv, 0, F32_ONLY, 0, 0);
             want(&c, NAME(il, ARCH_T_SSM_DT), 1, p->ssm_vheads, 0, 0, F32_ONLY, 0, 0);
             want(&c, NAME(il, ARCH_T_SSM_A), 1, p->ssm_vheads, 0, 0, F32_ONLY, 0, 0);
             want(&c, NAME(il, ARCH_T_SSM_NORM), 1, p->ssm_state, 0, 0, F32_ONLY, 0, 0);
-            want(&c, NAME(il, ARCH_T_SSM_OUT), 2, p->ssm_inner, E, 0, MIX, 0, 0);
+            want(&c, NAME(il, ARCH_T_SSM_OUT), 2, p->ssm_inner, E, 0, PROJ, 0, 0);
         }
         if (il == p->q4.ple_layer) {
             want(&c, NAME(il, ARCH_T_PLE_KEY), 2, (int64_t)p->q4.ple_n_heads * p->q4.ple_row, hcd, 0, HALF, 0, 0); // the rows of all heads side by side are its input
@@ -315,12 +306,12 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
             want(&c, NAME(il, ARCH_T_PLE_NORM_CONV), 1, hcd, 0, 0, F32_ONLY, 0, 0);
         }
         if (c.in_mtp) {
-            want(&c, NAME(il, ARCH_T_MTP_EH_PROJ), 2, 2 * E, E, 0, PROJ_MTP, 0, 0);
+            want(&c, NAME(il, ARCH_T_MTP_EH_PROJ), 2, 2 * E, E, 0, PROJ, 0, 0);
             want(&c, NAME(il, ARCH_T_MTP_ENORM), 1, E, 0, 0, F32_ONLY, 0, 0);
             want(&c, NAME(il, ARCH_T_MTP_HNORM), 1, hcd, 0, 0, F32_ONLY, 0, 0);
             want(&c, NAME(il, ARCH_T_MTP_HC_HEAD_NORM), 1, hcd, 0, 0, F32_ONLY, 0, 0);
-            want(&c, NAME(il, ARCH_T_MTP_HC_HEAD_DOWN), 2, hcd, R, 0, PROJ_MTP, 0, 0);
-            want(&c, NAME(il, ARCH_T_MTP_HC_HEAD_UP), 2, R, hcd, 0, PROJ_MTP, 0, 0);
+            want(&c, NAME(il, ARCH_T_MTP_HC_HEAD_DOWN), 2, hcd, R, 0, PROJ, 0, 0);
+            want(&c, NAME(il, ARCH_T_MTP_HC_HEAD_UP), 2, R, hcd, 0, PROJ, 0, 0);
         }
     }
     if (c.err[0]) return 0;
@@ -341,6 +332,12 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
     return 1;
 }
 
+// Unsloth's BF16 table and the IQ4_NL table (part 2 of Unsloth's split model): the values of docs/models/supported-files.md.
+static const arch_table TABLES[] = {
+    {.size = 40960917696ull, .head = 0x71829e5f9456e77eull, .tail = 0xe71dcf9d4d948f3cull},
+    {.size = 11520258240ull, .head = 0x7e1395cda3988b7eull, .tail = 0xd9ed734fd5ef695dull},
+};
+
 const arch_desc arch_qwen4exp = {
     .name = "qwen4exp",
     .key_prefix = "qwen4exp",
@@ -354,6 +351,7 @@ const arch_desc arch_qwen4exp = {
     .forward = model_q4_forward,
     .extra = &q4_extra_ops,
     .draft = &draft_mtp_hc_ops,
-    .cpu_only_file = cpu_only_file,
     .ngram_table = 1,
+    .tables = TABLES,
+    .n_tables = (int)(sizeof TABLES / sizeof *TABLES),
 };
