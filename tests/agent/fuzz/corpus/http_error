@@ -1,0 +1,6 @@
+HTTP/1.1 500 INTERNAL_SERVER_ERROR
+Content-Length: 127
+Connection: close
+Content-Type: application/json
+
+{"error":{"type":"server_error","message":"The stand-in engine failed as asked.","hint":"Remove stub:error from the message."}}

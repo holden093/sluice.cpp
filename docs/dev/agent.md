@@ -1,6 +1,6 @@
 # sluice-agent
 
-`sluice-agent` is a coding agent in the making. It is a separate program that talks to a running sluice server (the [server API](server-api.md)); it holds no model. Today the program can do one thing: send one prompt and print the streamed reply. It has no screen and no memory of earlier prompts yet. The library that will change files exists (see Changing files), but nothing calls it yet.
+`sluice-agent` is a coding agent in the making. It is a separate program that talks to a running sluice server (the [server API](server-api.md)); it holds no model. Today the program can do one thing: send one prompt and print the streamed reply. It has no screen and no memory of earlier prompts yet. The libraries that will change files and run commands exist (see Changing files and Running commands), but nothing calls them yet.
 
 A server program for the real model does not exist yet. Until it does, the agent runs against the [server core](server.md) with its stand-in engine, or against another OpenAI-style server.
 
@@ -11,6 +11,8 @@ cmake -S . -B build-agent -DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_AGENT=ON
 cmake --build build-agent -j4
 ctest --test-dir build-agent
 ```
+
+Running commands, and the test of it, need [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) and a kernel that lets a user make namespaces.
 
 `-DSLUICE_AGENT=ON` is off by default; without it the build is as before. It also works with the full build (without `SLUICE_SERVER_CORE_ONLY`), where only the unit test of the agent is registered: the client test needs the stand-in server. The build lines are in `cmake/agent.cmake`.
 
@@ -103,6 +105,111 @@ Before a write, the old and the new content are kept in a directory of this sess
 
 Undo takes back the last change that is not yet taken back: it restores the old content, or removes a file that the change created. It refuses if the file is no longer what sluice-agent wrote. Undo works within one run of the program; the directories stay on disk and are not cleaned up yet.
 
+## Running commands
+
+The command core (`src/agent/command.h`, `src/agent/run.h`) has no screen code. It first **classifies** a command line, then **runs** it, always inside a sandbox.
+
+### Classes
+
+| Class | What | Runs |
+|---|---|---|
+| allowed | Plain words (quoting with `'`, `"` and `\` only) that match the allowlist, and name no file that the rules below object to. | Without a question, without a shell. |
+| ask | Everything else: not on the list; any shell syntax (`\| ; & $ \` > < ( ) { } * ? [ #`, a newline, `~`, an unfinished quote, `NAME=value` before the command); a file outside the project or a hidden file. | Only after the user's yes, as `/bin/sh -c`. |
+| elevated | `sudo`, `sudoedit`, `doas`, `pkexec`, `su`, `run0` or `nsenter` where a command stands, also after `env`, `nice`, `timeout`, `nohup`, `xargs`, `setsid`, `stdbuf`, `find -exec`, `sh -c`, `ssh`, `script -c` and similar; also in a here-string or here-document given to one of these, and spelt with quotes, backslashes or `$'...'`. | Never. The user is told to run it in their own terminal. |
+| secret | A command that is on the list but names a secret file. | Never. |
+
+After a word that runs other commands, **any** later word `sudo`, `su`, ... counts, so `timeout 5 grep su file` is refused although it is harmless. The detection reads words and quoting; it cannot see through variables, command output, globs or brace expansion (`x=su; $x`, `$(echo su)do`, `/usr/bin/sud?`, `{sudo,id}`), a pipe or a file that feeds a shell (`echo ... | sh`, `sh script`), or what a program on another machine does with its input. It also refuses a here-document that only writes such a line into a file. Those are shell commands, which need a yes, and the sandbox gives no way to gain rights.
+
+### The allowlist
+
+The project's `AGENTS.md`, section `## Read-Only Allowlist`: list items that hold one pattern in backquotes.
+
+```markdown
+## Read-Only Allowlist
+
+- `git status`
+- `cat *`
+- `systemctl status *`
+- `journalctl -u * -n 50`
+```
+
+Commands get neither of the two service buses unless the pattern says so, with a mark after its backquotes (see Ways out):
+
+```markdown
+- `systemctl --user status *` [user-bus]
+- `systemctl status *` [system-bus]
+- `journalctl -u * -n *`
+```
+
+| Mark | The commands it matches reach |
+|---|---|
+| `[system-bus]` | the system's bus: what `systemctl status` and `loginctl` need. (`journalctl` reads the journal's files and needs no mark.) |
+| `[user-bus]` | the user's service manager and session bus: what `systemctl --user` needs. |
+
+Both marks may stand on one line, and a command gets the marks of every pattern that matches it. Through a bus a command can ask for changes, not only look: mark only commands that look at things. `systemctl --user *` with the mark would allow starting anything.
+
+A pattern is a list of words. `*` alone stands for exactly one word; a command matches when the number of words is the same and every other word is equal. The first word cannot be `*`. Items with shell syntax or a command that asks for other rights are not taken (`allowlist_ignored` lists them). Text in code fences is not read.
+
+The program that uses the library is to read the list **once** when it starts: the model can edit `AGENTS.md`, and a new entry must not take effect unseen. "Read-only" is the user's promise about the commands listed: an allowed command can write in the project like any other.
+
+Every word of an allowed command is also read as a file name (also after `=` and after a short option), by the rules of the read tools: a secret file gives the class secret, a file outside the project or a hidden one gives ask. A word that merely looks like a secret name (`grep credentials notes`) is refused too.
+
+### The sandbox
+
+`bwrap` with:
+
+| Part | Effect |
+|---|---|
+| `--ro-bind / /` | The whole file system, read-only. |
+| `--bind PROJECT PROJECT` | The project folder, writable. |
+| `--tmpfs /tmp`, `--dev /dev`, `--proc /proc` | Its own `/tmp`, devices and process list. |
+| `--unshare-pid --unshare-ipc` | The command sees its own processes only (`ps` shows no others), so it cannot signal or read the others, and all of them die with it. |
+| `--die-with-parent --new-session --cap-drop ALL` | Dies with the agent; no control of the terminal; no capabilities. |
+| `--tmpfs` over the user's runtime directory | `/run/user/UID` (and `XDG_RUNTIME_DIR`) is empty: no user service manager, session bus, rootless containers or key agents. |
+| `/dev/null` over, or an empty folder on, daemon sockets | `/run/docker.sock`, `/run/podman`, `/run/containerd`, `/run/libvirt` and the LXD and Incus sockets cannot be used. |
+| An empty folder on `/run/dbus`; `/dev/null` over the sockets of `/run/systemd` and `/run/systemd/netif` | No system bus, and none of the sockets by which logind and the service manager take requests directly. |
+
+The kernel's "no new privileges" flag is set, so a set-user-ID program gains nothing. The network is **shared**, because checks of services need it.
+
+For an **allowed** command, the secret files and directories in the project and at the top of `HOME` are covered (empty), so that a search such as `grep -r x .` does not read them. A project with more than 200,000 entries or 500 secrets cannot be covered: the command then does not run without a yes. A command that the user approved can read whatever the user can read.
+
+The environment holds `PATH` (without relative entries and entries inside the project), `HOME`, `LANG` and `TERM`, and the shell's `PWD`. **Everything else is dropped**, among it API keys and tokens, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` and proxy settings. A command that gets the user's bus also gets `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`.
+
+The program is started with `posix_spawn`; no other open file of the agent goes along.
+
+### Limits
+
+120 seconds by default; then every process of the command is killed. The output (standard and error, together) is passed on as it arrives, up to 64 KiB by default, then one line says `[output truncated after N bytes]`; the command goes on and the rest is thrown away. The result has the exit status, or the signal; a command that itself exits with 128+N looks like one ended by signal N. There is no limit on memory, processor time or the number of processes.
+
+### Ways out, closed by default
+
+A sandbox that shows the file system and shares the network does not by itself stop a command from **asking another program** to run something for it. Through the user's service manager (`systemd-run --user`), the session bus, or a container daemon, a command would run outside the sandbox with all the user's rights, or with root's. So these are closed for every command, also one that the user approved. That includes the **system's** services: through the system bus, polkit lets a user who is logged in at the machine reboot or suspend it, change network settings or mount media without a password.
+
+| Opened by | System bus | User's services |
+|---|---|---|
+| A `[system-bus]` pattern of the allowlist | yes | no |
+| A `[user-bus]` pattern | no | yes |
+| An approval with **system access** (`run_options.system_access`, together with `approved`) | yes | yes |
+
+Nothing opens the container daemons or systemd's other sockets. The result of a run says which buses were in the sandbox (`system_bus`, `user_bus`) and whether the user granted system access (`system_access`).
+
+For the system bus a command gets that one socket; it keeps its own process namespace. For the user's services it gets two sockets of the runtime directory, nothing else of it: the session bus (`bus`) and the service manager's own (`systemd/private`), which `systemctl --user` needs. **A command with the user's services also shares the machine's process list**, because `systemctl --user` cannot work without seeing the manager's process. Such a command can see and signal the user's other processes and read their environment; it could do all that through the services anyway. At the time limit the agent kills the command and every process descended from it; a process that has cut itself off from its parents survives, and so does a background process of a command that ends by itself.
+
+A stricter way, not taken: give such a command only the session bus and keep its own process namespace. `busctl --user` works so, and `systemctl --user` only when it is written `systemctl --user -M NAME@.host ...` (tried on the test machine). It would trade the usual way of writing the command for keeping the other processes out of sight.
+
+### What is still reachable, and why
+
+- **Name lookups, user records and the journal**: the sockets in `/run/systemd/resolve`, `userdb` and `journal` stay, so that host names resolve and `logger` works.
+- **The network**, because checks of services need it. That includes services on this machine that listen on TCP, and sockets of the abstract kind, which no file hides (an X11 display has one).
+- **Other sockets in the file system** that are not in the list above, for example of a database or of snapd.
+- What the user can read. An allowed command that reads its own configuration or follows a link can reach files outside the project; only the secrets named above are covered.
+
+### What is tested
+
+`agent_command`: the classes (a table of over 100 command lines, among them wrapped `sudo` and tricky quoting), the allowlist's syntax, the file rules; in the sandbox: no writing outside the project, a private `/tmp`, no new privileges and no capabilities, set-user-ID files of root not owned by root inside, other processes invisible, the environment, `PATH`, covered secrets, no inherited files, truncation, the time limit and cancel killing the whole process tree, and the command dying when the agent dies. For the ways out: the runtime directory empty, `systemd-run --user`, `busctl --user` and `gdbus` failing even when the command names the sockets, the Docker socket (the only daemon socket on the test machine) unusable; the system bus closed (logind's queries, `busctl --system`, `systemctl`, reading a property of the service manager fail, also with the address named) and systemd's control sockets unusable; the `[system-bus]` and `[user-bus]` marks and system access giving their sockets and no more, and the time limit ending the processes of such a command. The checks of a bus are skipped, with a line that says so, where it does not exist. Towards the system's services the tests only read; they never ask for a unit, a reboot or a suspend, not even as a trial run. The checks of the **user's** services do start short services there, on purpose: they touch a file in the test's own folder.
+
+Not tested here: the sockets of Podman, containerd, libvirt, LXD and Incus (none on the test machine); that only the system bus's socket is put back and not its folder (the folder holds nothing else there); polkit's behaviour for a user at the machine (the test machine is used over the network); abstract sockets; a real attempt to gain root with a set-user-ID program (the test checks the flag and the file's owner inside the namespace); `--new-session`, `--unshare-ipc` and `--cap-drop` as such; the limits of the secret walk; the covering of secrets at the top of HOME (the tests check only those in the project); a kernel that forbids namespaces. The environment is cleared twice (the one given to `bwrap`, and `--clearenv`): the tests notice only if both are gone.
+
 ## Sources
 
 | File | Content |
@@ -114,9 +221,11 @@ Undo takes back the last change that is not yet taken back: it restores the old 
 | `src/agent/request.c` | The settings file and the request body (JSON by yyjson). |
 | `src/agent/edit.c` | Propose, apply, undo, the change log. |
 | `src/agent/diff.c` | The unified diff. |
-| `src/agent/paths.c` | Where the agent may write. It includes `src/tools.c` to use its path functions. |
+| `src/agent/paths.c` | Where the agent may write, what a command may read, the secrets to cover. It includes `src/tools.c` to use its path functions. |
+| `src/agent/command.c` | Words and quoting, the classes, the allowlist. |
+| `src/agent/run.c` | The sandbox, the limits, the environment. |
 
-Tests: `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see below for what it covers and what not) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
+Tests: `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
 
 ### What `agent_edit` covers
 
@@ -138,6 +247,14 @@ These parts are checked by reading the code only (or rest on what the kernel pro
 | Refusing a file of another user; keeping a file's group | They need a second user or group. | Code review. |
 | A failure after the temporary file was made (a full disk), a snapshot or log that cannot be written, and the size limit of the result or of a new file | The tests do not provoke them. | Code review. |
 | Hard links and extended attributes | They are limits that the text above states, not rules. | Follows from replacing the file by a rename. |
+
+The client's reading of a server's answer (HTTP, the event stream, the JSON of its pieces) has a fuzz target, `tests/agent/fuzz/fuzz_client.c`, with answers recorded from the stand-in server as seeds:
+
+```bash
+CC=clang cmake -S . -B build-fuzz -DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_AGENT=ON -DSLUICE_SERVER_FUZZ=ON
+cmake --build build-fuzz --target fuzz_agent_client
+./build-fuzz/fuzz_agent_client -max_total_time=600 work/ tests/agent/fuzz/corpus
+```
 
 ## What the agent reuses from the engine
 

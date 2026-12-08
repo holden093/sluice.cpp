@@ -22,4 +22,13 @@ const char *agent_project(void);
 // then nothing is open. The caller closes dirfd.
 int agent_path_open(const char *arg, agent_path *out, char *err, size_t errn);
 
+typedef enum { PATH_FINE, PATH_HIDDEN, PATH_OUTSIDE, PATH_SECRET } path_read;  // from harmless to worst
+
+// A word of a command line, taken as a file name ("~" stands for HOME): what reading it would mean by the read tools'
+// rules. A word that names nothing is fine.
+path_read agent_read_check(const char *word);
+// Every secret file or directory (absolute path, links resolved) in the project and at the top of HOME. -1 if the project
+// holds too many entries or secrets to list them all.
+int agent_secrets_each(void (*fn)(void *user, const char *path, int is_dir), void *user);
+
 #endif

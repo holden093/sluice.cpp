@@ -5,6 +5,9 @@
 
 #include "paths.h"
 
+#define MAX_SECRET_WALK 200000  // entries of a project looked at
+#define MAX_SECRETS 500
+
 int agent_project_set(const char *root, char *err, size_t errn) {
     struct stat st;
     tools_configure(TOOLS_AUTO, root, 0);
@@ -75,4 +78,90 @@ int agent_path_open(const char *arg, agent_path *out, char *err, size_t errn) {
         return refused(err, errn, arg, "it is a link that leads nowhere, or it has just appeared");
     }
     return 0;
+}
+
+// the part of the lists that applies to an absolute path
+static path_read judged(const char *path) {
+    const char *root = tools_root();
+    const int inside = under(path, root);
+    const size_t n = strlen(root);
+    const char *rel = !inside ? path + 1 : path[n] ? path + n + (n > 1) : "";
+    const int need = need_of_rel(rel);
+    if (need & TA_SECRET) return PATH_SECRET;
+    if (!inside) return PATH_OUTSIDE;
+    return need & TA_HIDDEN ? PATH_HIDDEN : PATH_FINE;
+}
+
+path_read agent_read_check(const char *word) {
+    const char *home = getenv("HOME");
+    char cand[PATH_MAX * 2], lex[PATH_MAX * 2];
+    if (!*word) return PATH_FINE;
+    int n;
+    if (word[0] == '~' && (word[1] == '/' || !word[1]) && home)
+        n = snprintf(cand, sizeof cand, "%s%s", home, word + 1);
+    else if (word[0] == '/')
+        n = snprintf(cand, sizeof cand, "%s", word);
+    else
+        n = snprintf(cand, sizeof cand, "%s/%s", tools_root(), word);
+    if (n >= PATH_MAX || !lexical(cand, lex, sizeof lex)) return PATH_OUTSIDE;
+    path_read worst = judged(lex);
+    char *real = realpath(cand, NULL);  // where links lead
+    if (real) {
+        const path_read r = judged(real);
+        if (r > worst) worst = r;
+        free(real);
+    }
+    return worst;
+}
+
+typedef struct {
+    void (*fn)(void *, const char *, int);
+    void *user;
+    long seen, found;
+} secret_walk;
+
+static void secret_found(secret_walk *w, const char *path, const struct stat *st) {
+    if (S_ISLNK(st->st_mode)) {  // cover what the link leads to
+        char *real = realpath(path, NULL);
+        struct stat to;
+        if (real && !stat(real, &to)) w->fn(w->user, real, S_ISDIR(to.st_mode)), w->found++;
+        free(real);
+    } else {
+        w->fn(w->user, path, S_ISDIR(st->st_mode));
+        w->found++;
+    }
+}
+
+static int cover_dir(secret_walk *w, const char *dir, const char *rel, int deeper) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;  // what cannot be listed here cannot be read by the command either
+    struct dirent *e;
+    int rc = 0;
+    while (!rc && (e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char path[PATH_MAX], sub[PATH_MAX];
+        struct stat st;
+        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path ||
+            snprintf(sub, sizeof sub, "%s%s%s", rel, *rel ? "/" : "", e->d_name) >= (int)sizeof sub || ++w->seen > MAX_SECRET_WALK)
+            rc = -1;
+        else if (lstat(path, &st))
+            continue;
+        else if (need_of_rel(sub) & TA_SECRET)
+            secret_found(w, path, &st);
+        else if (deeper && S_ISDIR(st.st_mode))
+            rc = cover_dir(w, path, sub, 1);
+        if (w->found > MAX_SECRETS) rc = -1;
+    }
+    closedir(d);
+    return rc;
+}
+
+int agent_secrets_each(void (*fn)(void *user, const char *path, int is_dir), void *user) {
+    secret_walk w = {.fn = fn, .user = user};
+    const char *home = getenv("HOME");
+    if (home && home[0] == '/') {
+        secret_walk top = w;
+        if (cover_dir(&top, home, "", 0)) return -1;
+    }
+    return cover_dir(&w, tools_root(), "", 1);
 }
