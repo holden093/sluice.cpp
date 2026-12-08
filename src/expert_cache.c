@@ -49,6 +49,7 @@ static void live_add(expert_cache *c);
 static void live_remove(expert_cache *c);
 
 struct expert_cache {
+    int more_fd[EC_MAX_FILES]; // ec_add_file: the descriptors of files 1 and up, 0 when not added
     pool *pool;
     ec_repack_fn repack;     // ec_set_repack: run on each part right after its read
     void *repack_ctx;
@@ -396,6 +397,8 @@ void ec_destroy(expert_cache *c) {
     pthread_cond_destroy(&c->rwake);
     pthread_cond_destroy(&c->rdone);
     close(c->fd);
+    for (int i = 1; i < EC_MAX_FILES; i++)
+        if (c->more_fd[i]) close(c->more_fd[i]);
     if (c->shared) {
         for (int i = 0; i < c->n_pieces; i++) if (c->piece[i]) piece_free(c->piece[i], c->piece_bytes); // the GPU is idle at teardown
         free(c->piece);
@@ -698,6 +701,36 @@ static void part_range(const expert_cache *c, int layer, int expert, int part, u
     *span = aligned_span(off, bytes);
 }
 
+void ec_add_file(expert_cache *c, int file, const char *path) {
+    if (file < 1 || file >= EC_MAX_FILES) die("expert cache: %s is file %d of the model, at most %d files are read", path, file + 1, EC_MAX_FILES);
+    if (c->more_fd[file]) return;
+    c->more_fd[file] = open(path, O_RDONLY | O_DIRECT);
+    if (c->more_fd[file] < 0) die_errno("open %s with O_DIRECT", path);
+}
+
+// The descriptor an encoded offset names, and the offset in that file.
+static int file_of(const expert_cache *c, uint64_t at, uint64_t *off) {
+    const int file = (int)(at >> EC_FILE_SHIFT);
+    *off = at & (((uint64_t)1 << EC_FILE_SHIFT) - 1);
+    if (!file) return c->fd;
+    if (file >= EC_MAX_FILES || !c->more_fd[file]) die("expert cache: no file %d was added", file);
+    return c->more_fd[file];
+}
+
+// Reads n bytes at off; the file may end before them once `need` bytes are there (the page-aligned span of an expert at the end of a part of a split model).
+static void read_span(int fd, uint8_t *dst, size_t n, size_t need, uint64_t off) {
+    size_t got = 0;
+    while (got < need) {
+        const ssize_t r = pread(fd, dst + got, n - got, (off_t)(off + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            die_errno("pread at offset %llu", (unsigned long long)(off + got));
+        }
+        if (r == 0) die("unexpected end of file at offset %llu", (unsigned long long)(off + got));
+        got += (size_t)r;
+    }
+}
+
 static void load_part(expert_cache *c, int layer, int slot_idx, int expert, int part) {
     atomic_fetch_add(t_is_reader ? &c->parts_readers : &c->parts_other, 1);
     if (read_delay_ms() > 0) usleep((useconds_t)read_delay_ms() * 1000);
@@ -714,7 +747,9 @@ static void load_part(expert_cache *c, int layer, int slot_idx, int expert, int 
     uint64_t base = align_down(off);
     uint64_t span = aligned_span(off, bytes);
     uint8_t *dst = slot_ptr(c, slot_idx) + start;
-    read_full(c->fd, dst, (size_t)span, base);
+    uint64_t at;
+    const int fd = file_of(c, base, &at);
+    read_span(fd, dst, (size_t)span, (size_t)(off - base) + bytes, at);
     if (c->repack) {
         c->repack(c->repack_ctx, layer, part, dst + (off - base), bytes);
         atomic_fetch_add(&c->repacks, 1);
@@ -724,8 +759,9 @@ static void load_part(expert_cache *c, int layer, int slot_idx, int expert, int 
 // E5.12: reads part of k experts of one layer, with consecutive ids, in one preadv: the experts' ranges follow each other in the file (their weights are one tensor), so one read
 // from the first start to the last end fills every slot. A 4 KiB page that two neighbours share (the weights of an expert do not start on a page) is read once, into the
 // first slot, and copied to the start of the next. The sizes and alignment are those of the single reads: a slot's bytes are the same either way.
-static void readv_full(int fd, struct iovec *iov, int n, uint64_t off) {
-    while (n) {
+static void readv_full(int fd, struct iovec *iov, int n, uint64_t off, uint64_t need) { // as read_span: need bytes from off must be there
+    const uint64_t end = off + need;
+    while (n && off < end) {
         ssize_t r = preadv(fd, iov, n, (off_t)off);
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -796,7 +832,9 @@ static void load_run(expert_cache *c, long i0, int k, int part, uint64_t *log_ba
         *log_base = base[0];
         *log_span = base[k - 1] + span[k - 1] - base[0];
     }
-    readv_full(c->fd, iov, k, base[0]);
+    uint64_t at;
+    const int fd = file_of(c, base[0], &at);
+    readv_full(fd, iov, k, at, off[k - 1] + bytes - base[0]);
     for (int j = 1; j < k; j++)
         if (ov[j]) memcpy(dst[j], dst[j - 1] + span[j - 1] - ov[j], (size_t)ov[j]);
     if (c->repack)

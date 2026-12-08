@@ -42,6 +42,13 @@ typedef struct {
 } expert_stats;
 
 // One visit per layer, in layer order (the plain schedule).
+// The experts of a split model lie in several files: the high byte of an offset of expert_layer_spec names the file (0: the path the cache was created with; others: ec_add_file,
+// before the first read). Offsets in the read log keep that byte.
+#define EC_FILE_SHIFT 56
+#define EC_MAX_FILES 16
+static inline uint64_t ec_file_offset(int file, uint64_t off) { return off | (uint64_t)file << EC_FILE_SHIFT; }
+void ec_add_file(expert_cache *c, int file, const char *path);
+
 expert_cache *ec_create(pool *p, const char *path, size_t bytes, int n_layers, int n_experts, const expert_layer_spec *specs);
 // The cache's visits in schedule order: visit_layer[v] is the cache-local layer (0..n_layers-1, an index into specs) the v-th visit of this cache uses; a layer may
 // appear more than once (a revisit) and every layer must appear. Requests name a visit: it gives the order (what an acquire waits for, drops and releases,

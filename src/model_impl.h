@@ -143,7 +143,8 @@ struct model {
     float *h;        // [n_h][n_embd], valid until the next decode
     int n_h;
 
-    int embd_fd;
+    int embd_fd;             // the descriptor of the part that holds the token embedding (one of part_fd)
+    int *part_fd, n_part_fd; // one plain descriptor per file of the model: a resident tensor is read from its own part
     uint64_t embd_off;
     size_t embd_row;
     uint32_t embd_type; // the type of token_embd (Q8_0 or, for qwen4exp, Q5_K or BF16): quant_decode_row
@@ -269,7 +270,7 @@ extern const extra_ops q4_extra_ops; // model_qwen4.c
 typedef struct draft_ops {
     const char *name;
     int blocks;                                               // blocks at the end of the file the head needs (n_mtp must equal it)
-    void (*load)(model *m, int fd, const gguf *g, int n_ubatch);
+    void (*load)(model *m, const gguf *g, int n_ubatch);
     void (*free)(model *m);
     void (*reset)(model *m);                                  // new sequence: position 0, pending hidden state cleared
     size_t (*state_bytes)(const model *m);                    // bytes the draft state adds to a checkpoint (after the recurrent slots)
@@ -288,8 +289,8 @@ typedef struct draft_ops {
 
 // The CPU operators the qwen4exp forward (src/model_qwen4.c) shares with the core (model.c).
 void *model_arena_alloc(model *m, size_t n);
-float *model_load_f32(model *m, int fd, const gguf *g, const char *name);          // resident tensors for the draft head's loader
-void model_load_matrix(model *m, int fd, const gguf *g, const char *name, matrix *out);
+float *model_load_f32(model *m, const gguf *g, const char *name);          // resident tensors for the draft head's loader
+void model_load_matrix(model *m, const gguf *g, const char *name, matrix *out);
 void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out);
 void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps);
 void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out);
@@ -298,7 +299,7 @@ void model_attn_scan(model *m, slot_state *st, const float *q, int pos, const in
 void model_gdn_gated_norm(model *m, const float *ssm_norm, float *attn, float *z, int n);
 void model_ffn(model *m, layer *l, int il, int si, const float *x, int n, float *out);
 
-void model_q4_mtp_load(model *m, int fd, const gguf *g); // the head's tensors (model_qwen4.c)
+void model_q4_mtp_load(model *m, const gguf *g); // the head's tensors (model_qwen4.c)
 void model_q4_mtp_forward(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits);
 
 // qwen4exp forward (model_qwen4.c). The residual is [n][hc][n_embd] floats, one row of hc streams per token.

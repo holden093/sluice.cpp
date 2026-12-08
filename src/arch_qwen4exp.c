@@ -181,20 +181,21 @@ static int type_ok(uint32_t t, const uint32_t *allowed) {
 }
 
 // The weight types the supported files use, by role (docs/models/supported-files.md): a type outside a role's list is refused at load.
-#define PROJ (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, 0xffffffffu}              // attention query and output, DeltaNet, shared expert, hyper-connection and MTP matrices
-#define KEYS (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_BF16, 0xffffffffu}      // attention keys and values, beta-alpha, the output mixer
-#define EXPS (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, 0xffffffffu} // routed expert matrices
+#define PROJ (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_BF16, 0xffffffffu}      // dense matrices: attention, DeltaNet, shared expert, hyper-connection, MTP and output mixer
+#define EXPS (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, 0xffffffffu}         // routed expert matrices of the trunk
+#define EXPS_MTP (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_BF16, 0xffffffffu} // and of the MTP block
 #define HALF (const uint32_t[]){T_BF16, T_F16, T_Q8_0, 0xffffffffu}               // indexer and per-layer-embedding projections
 #define EMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, 0xffffffffu}              // output
 #define TOKEMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, 0xffffffffu}   // token embedding
 #define F32_ONLY (const uint32_t[]){T_F32, 0xffffffffu}
 
-// One tensor: present, in the part part, with the shape ne[0..nd) (a dimension of 0 is not checked) and one of the allowed types. Returns 0 and sets err on the first problem.
+// One tensor: present, in part `part` when that is not 0, with the shape ne[0..nd) (a dimension of 0 is not checked) and one of the allowed types. Returns 0 and sets err on the first problem.
 static int want(ck *c, const char *name, int nd, int64_t a, int64_t b, int64_t e, const uint32_t *types, int part, int kind) {
     if (c->err[0]) return 0;
     const gguf_tensor *t = gguf_find_tensor(c->g, name);
     if (!t) { snprintf(c->err, c->errsz, "the model has no tensor %s", name); return 0; }
-    if (t->part != part) { snprintf(c->err, c->errsz, "tensor %s is in part %d of the model, expected part %d", name, t->part + 1, part + 1); return 0; }
+    // part 0 asks for nothing (ggml-org's Q8_0 spreads its tensors over parts 2 and 3); the n-gram table must be in part 2
+    if (part && t->part != part) { snprintf(c->err, c->errsz, "tensor %s is in part %d of the model, expected part %d", name, t->part + 1, part + 1); return 0; }
     const int64_t ne[3] = {a, b, e};
     for (int i = 0; i < 4; i++) {
         const int64_t w = i < nd ? ne[i] : 1;
@@ -229,8 +230,8 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
     want(&c, NAME(0, ARCH_T_TOKEN_EMBD), 2, E, V, 0, TOKEMBD, 0, 2);
     want(&c, NAME(0, ARCH_T_OUTPUT), 2, E, V, 0, EMBD, 0, 0);
     want(&c, NAME(0, ARCH_T_OUT_HC_NORM), 1, hcd, 0, 0, F32_ONLY, 0, 0);
-    want(&c, NAME(0, ARCH_T_OUT_HC_DOWN), 2, hcd, R, 0, KEYS, 0, 0);
-    want(&c, NAME(0, ARCH_T_OUT_HC_UP), 2, R, hcd, 0, KEYS, 0, 0);
+    want(&c, NAME(0, ARCH_T_OUT_HC_DOWN), 2, hcd, R, 0, PROJ, 0, 0);
+    want(&c, NAME(0, ARCH_T_OUT_HC_UP), 2, R, hcd, 0, PROJ, 0, 0);
     // the n-gram table lives in the second file: rows of ple_row values, enough rows for every head's range
     uint64_t rows = 0;
     for (int h = 0; h < p->q4.ple_n_heads; h++)
@@ -267,17 +268,17 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
         want(&c, NAME(il, ARCH_T_HC_FFN_UP), 2, R, hcd, 0, PROJ, 0, 0);
         want(&c, NAME(il, ARCH_T_GATE_INP), 2, E, ne, 0, F32_ONLY, 0, 0);
         want(&c, NAME(il, ARCH_T_GATE_INP_SHEXP), 1, E, 0, 0, F32_ONLY, 0, 0);
-        want(&c, NAME(il, ARCH_T_GATE_EXPS), 3, E, ff, ne, EXPS, 0, 1);
-        want(&c, NAME(il, ARCH_T_UP_EXPS), 3, E, ff, ne, EXPS, 0, 1);
-        want(&c, NAME(il, ARCH_T_DOWN_EXPS), 3, ff, E, ne, EXPS, 0, 1);
+        want(&c, NAME(il, ARCH_T_GATE_EXPS), 3, E, ff, ne, c.in_mtp ? EXPS_MTP : EXPS, 0, 1);
+        want(&c, NAME(il, ARCH_T_UP_EXPS), 3, E, ff, ne, c.in_mtp ? EXPS_MTP : EXPS, 0, 1);
+        want(&c, NAME(il, ARCH_T_DOWN_EXPS), 3, ff, E, ne, c.in_mtp ? EXPS_MTP : EXPS, 0, 1);
         want(&c, NAME(il, ARCH_T_GATE_SHEXP), 2, E, ff, 0, PROJ, 0, 0);
         want(&c, NAME(il, ARCH_T_UP_SHEXP), 2, E, ff, 0, PROJ, 0, 0);
         want(&c, NAME(il, ARCH_T_DOWN_SHEXP), 2, ff, E, 0, PROJ, 0, 0);
         if (attn) {
             const int qd = p->head_dim * p->n_head, kd = p->head_dim * p->n_head_kv;
             want(&c, NAME(il, ARCH_T_ATTN_Q), 2, E, 2 * qd, 0, PROJ, 0, 0); // the query and its output gate, interleaved per head
-            want(&c, NAME(il, ARCH_T_ATTN_K), 2, E, kd, 0, c.in_mtp ? PROJ : KEYS, 0, 0);
-            want(&c, NAME(il, ARCH_T_ATTN_V), 2, E, kd, 0, c.in_mtp ? PROJ : KEYS, 0, 0);
+            want(&c, NAME(il, ARCH_T_ATTN_K), 2, E, kd, 0, PROJ, 0, 0);
+            want(&c, NAME(il, ARCH_T_ATTN_V), 2, E, kd, 0, PROJ, 0, 0);
             want(&c, NAME(il, ARCH_T_ATTN_OUT), 2, qd, E, 0, PROJ, 0, 0);
             want(&c, NAME(il, ARCH_T_Q_NORM), 1, p->head_dim, 0, 0, F32_ONLY, 0, 0);
             want(&c, NAME(il, ARCH_T_K_NORM), 1, p->head_dim, 0, 0, F32_ONLY, 0, 0);
@@ -290,7 +291,7 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
         } else {
             const int conv = 2 * p->ssm_groups * p->ssm_state + p->ssm_vheads * p->ssm_state;
             want(&c, NAME(il, ARCH_T_ATTN_QKV_GATE), 2, E, conv + p->ssm_inner, 0, PROJ, 0, 0);
-            want(&c, NAME(il, ARCH_T_SSM_BETA_ALPHA), 2, E, 2 * p->ssm_vheads, 0, KEYS, 0, 0);
+            want(&c, NAME(il, ARCH_T_SSM_BETA_ALPHA), 2, E, 2 * p->ssm_vheads, 0, PROJ, 0, 0);
             want(&c, NAME(il, ARCH_T_SSM_CONV1D), 2, p->ssm_kernel, conv, 0, F32_ONLY, 0, 0);
             want(&c, NAME(il, ARCH_T_SSM_DT), 1, p->ssm_vheads, 0, 0, F32_ONLY, 0, 0);
             want(&c, NAME(il, ARCH_T_SSM_A), 1, p->ssm_vheads, 0, 0, F32_ONLY, 0, 0);

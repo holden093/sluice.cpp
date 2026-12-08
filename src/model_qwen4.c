@@ -371,16 +371,16 @@ float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_k
 // main model's residual: per stream, eh_proj(concat(rms(embedding) * enorm, rms(h of the stream) * hnorm[stream])); its own residual is the next step's h; its logits come
 // from its own head mixer (nextn.hc_head_*) and output.weight. The reference is graph_mtp in qwen4exp.cpp.
 
-void model_q4_mtp_load(model *m, int fd, const gguf *g) {
+void model_q4_mtp_load(model *m, const gguf *g) {
     char buf[128];
     const int hc = m->hc, D = m->n_embd;
 #define NAME(t) arch_tensor_name(m->arch, buf, sizeof buf, m->head, (t))
-    model_load_matrix(m, fd, g, NAME(ARCH_T_MTP_EH_PROJ), &m->eh_proj);
-    m->enorm = model_load_f32(m, fd, g, NAME(ARCH_T_MTP_ENORM));
-    m->hnorm = model_load_f32(m, fd, g, NAME(ARCH_T_MTP_HNORM));
-    m->mtp_hc_norm = model_load_f32(m, fd, g, NAME(ARCH_T_MTP_HC_HEAD_NORM));
-    model_load_matrix(m, fd, g, NAME(ARCH_T_MTP_HC_HEAD_DOWN), &m->mtp_hc_down);
-    model_load_matrix(m, fd, g, NAME(ARCH_T_MTP_HC_HEAD_UP), &m->mtp_hc_up);
+    model_load_matrix(m, g, NAME(ARCH_T_MTP_EH_PROJ), &m->eh_proj);
+    m->enorm = model_load_f32(m, g, NAME(ARCH_T_MTP_ENORM));
+    m->hnorm = model_load_f32(m, g, NAME(ARCH_T_MTP_HNORM));
+    m->mtp_hc_norm = model_load_f32(m, g, NAME(ARCH_T_MTP_HC_HEAD_NORM));
+    model_load_matrix(m, g, NAME(ARCH_T_MTP_HC_HEAD_DOWN), &m->mtp_hc_down);
+    model_load_matrix(m, g, NAME(ARCH_T_MTP_HC_HEAD_UP), &m->mtp_hc_up);
 #undef NAME
     if (m->eh_proj.n_in != 2 * D || m->eh_proj.n_out != D || m->mtp_hc_down.n_in != hc * D || m->mtp_hc_down.n_out != m->hc_rank || m->mtp_hc_up.n_in != m->hc_rank || m->mtp_hc_up.n_out != hc * D)
         die("the MTP head has projections of shapes %d x %d, %d x %d and %d x %d, expected %d x %d, %d x %d and %d x %d", m->eh_proj.n_in, m->eh_proj.n_out, m->mtp_hc_down.n_in, m->mtp_hc_down.n_out, m->mtp_hc_up.n_in,

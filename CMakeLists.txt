@@ -487,3 +487,6 @@ include(cmake/q4_8.cmake)
 
 # Q4.8c: a separate n-gram table file (cmake/q4_8c.cmake).
 include(cmake/q4_8c.cmake)
+
+# Q4.8d: the two Q8_0 files of Qwen4 (cmake/q4_8d.cmake).
+include(cmake/q4_8d.cmake)

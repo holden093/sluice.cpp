@@ -44,6 +44,8 @@
 
    **A separate n-gram table (Q4.8c).** The test `ngram_table` runs sluice on the CPU with Unsloth's Qwen4 model and a second table file. It is added when you pass `-DSLUICE_TEST_MODEL_QWEN4=<the first file>` and `-DSLUICE_TEST_NGRAM_TABLE=<the second table>`, and skips without the files. With `-DSLUICE_TEST_MODEL` set it also checks a model that has no table.
 
+   **The Qwen4 Q8_0 files (Q4.8d).** `-DSLUICE_TEST_MODEL_QWEN4_Q8=<first file of ggml-org's Q8_0>` adds `q4_q8`; `-DSLUICE_TEST_MODEL_QWEN4_XL=<first file of Unsloth's UD-Q8_K_XL>` with `-DSLUICE_TEST_NGRAM_TABLE=<Unsloth's BF16 table>` adds `q4_q8_xl`. Both run on the CPU and skip without the files.
+
    **The Qwen4 GPU kernels (Q4.8).** The test `sycl_kernels_q4` compares the GPU matrix kernels of the Q4_K, Q5_K and BF16 types with the CPU kernels, on tensors of the Unsloth Qwen4 file and on random blocks. It is added to a SYCL build when you pass `-DSLUICE_TEST_MODEL_QWEN4=<the first file>`, and it skips (exit status 77) without the file or a GPU. It takes about 1 second with the model file in the page cache and 0.3 GiB of resident memory. It holds the model lock.
 
 5. Build sluice and the tests again.

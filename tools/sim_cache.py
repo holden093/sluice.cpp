@@ -9,7 +9,10 @@ so the trace can be cut back into the requests the engine made. Each trace start
 new process with an empty cache, like the engine. Pass one trace to check against a
 real run.
 
-Slot sizes and pool shares match create_caches in src/model.c for the model below.
+Slot sizes and pool shares match create_caches in src/model.c for the model of MODEL (default: the
+Qwen3.6 file); for a split model give every part that holds experts, comma-separated. CACHE_MIB
+(default 2048,4096,8192) lists the cache sizes. "Read per generated token" is the expert bytes of the
+generation misses, without the page rounding of the reads and without any prefetch.
 """
 import array
 import collections
@@ -130,16 +133,17 @@ def pools(budget, spec):
         share = max(share, one_layer)
         slots = min(share // slot, len(layers) * N_EXPERT)
         for il in layers:
-            out[il] = (gi, slots)
+            out[il] = (gi, slots, ebytes)
     return out
 
 
 def simulate(requests_by_run, policy_cls, layer_pool):
-    stats = {"gh": 0, "gm": 0, "ph": 0, "pm": 0}
+    stats = {"gh": 0, "gm": 0, "ph": 0, "pm": 0, "gen_bytes": 0, "gen_visits": 0}
     for reqs in requests_by_run:
         caches = {}
         for il, ids, in_batch, is_gen in reqs:
-            gi, slots = layer_pool[il]
+            gi, slots, ebytes = layer_pool[il]
+            stats["gen_visits"] += is_gen
             c = caches.setdefault(gi, (policy_cls(slots), set()))
             pol, present = c
             pinned = {(il, e) for e in ids}
@@ -152,6 +156,7 @@ def simulate(requests_by_run, policy_cls, layer_pool):
                     stats["gh" if is_gen else "ph"] += 1
                 else:
                     stats["gm" if is_gen else "pm"] += 1
+                    stats["gen_bytes"] += ebytes if is_gen else 0
                     misses.append(k)
             for k in misses:
                 if len(present) >= slots:
@@ -198,12 +203,14 @@ def read_spec(path):
 
 
 # Bytes per 256 elements, as in gguf_row_bytes.
-BLOCK_BYTES = {14: 210, 21: 110, 23: 136}
+BLOCK_BYTES = {8: 272, 12: 144, 13: 176, 14: 210, 21: 110, 23: 136, 30: 512}
 
 
 def spec_from_gguf(path):
     """Groups layers by expert bytes, the way create_caches does."""
-    tensors = read_spec(path)
+    tensors = {}
+    for part in path.split(","):
+        tensors.update(read_spec(part))
     groups = {}
     for il in range(N_LAYER):
         ebytes = 0
@@ -225,15 +232,16 @@ def main():
         path, n_prompt, ubatch = a.split(":")
         runs.append(load_requests(path, int(n_prompt), int(ubatch)))
     spec = spec_from_gguf(model)
-    print("| Cache MiB | Policy | Generation hit rate | Prompt hit rate |")
-    print("|---|---|---|---|")
-    for mib in (2048, 4096, 8192):
+    print("| Cache MiB | Policy | Generation hit rate | Prompt hit rate | Read per generated token (MiB) |")
+    print("|---|---|---|---|---|")
+    for mib in (int(x) for x in os.environ.get("CACHE_MIB", "2048,4096,8192").split(",")):
         layer_pool = pools(mib << 20, spec)
         for name, cls in (("LRU", Lru), ("LFU", Lfu), ("Hybrid", Hybrid)):
             st = simulate(runs, cls, layer_pool)
             g = st["gh"] + st["gm"]
             p = st["ph"] + st["pm"]
-            print(f"| {mib} | {name} | {100 * st['gh'] / max(g, 1):.1f}% | {100 * st['ph'] / max(p, 1):.1f}% |", flush=True)
+            tokens = st["gen_visits"] / N_LAYER
+            print(f"| {mib} | {name} | {100 * st['gh'] / max(g, 1):.1f}% | {100 * st['ph'] / max(p, 1):.1f}% | {st['gen_bytes'] / max(tokens, 1) / (1 << 20):.1f} |", flush=True)
 
 
 if __name__ == "__main__":

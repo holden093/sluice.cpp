@@ -485,3 +485,43 @@ The same llama.cpp method, texts, flags and Q8_0 base as the section above (the 
 | code | Unsloth's BF16 table | 0.9965 ± 0.0053 | 0.0380 ± 0.0021 | 0.0013 | 0.562 | 2.32 | 94.91 ± 0.34% |
 
 On both texts the two tables are equal within uncertainty in mean KL, PPL ratio and same top token. Median, 99% and maximum have no uncertainty.
+
+### Qwen4 Q8_0 files on the CPU, and a GPU prediction (Q4.8d)
+
+Conditions, 8 December 2026: `sluice --cpu`, greedy 64 tokens, `-b 512 --cache-mib 8192`, AC power, one run each. The machine was not idle (load average 7 to 17 at the start of the runs, other programs running): these are not speed claims.
+
+| File | Prompt | Prefill tok/s | Generation tok/s | Hit rate, prompt / generation | Read from the SSD |
+|---|---|---|---|---|---|
+| ggml-org Q8_0 | 1,314 | 29.1 | 6.1 | 17.6% / 80.1% | 63 GiB |
+| ggml-org Q8_0 | 8,192 | 30.1 | 6.2 | 26.8% / 84.7% | 261 GiB |
+| UD-Q8_K_XL, BF16 table | 1,314 | 20.9 | 5.8 | 17.7% / 79.8% | 63 GiB |
+| UD-Q8_K_XL, BF16 table | 8,192 | 23.3 | 6.3 | 27.0% / 84.8% | 260 GiB |
+| UD-IQ4_XS | 1,314 | 32.5 | 10.2 | 38.8% / 90.9% | 22 GiB |
+| UD-IQ4_XS | 8,192 | 34.5 | 9.2 | 53.8% / 92.0% | 83 GiB |
+
+**Expert cache, predicted** (`tools/sim_cache.py` on the routing traces of these runs, LRU; at 8,192 MiB it gives the measured hit rates to within 0.1 points). Generation hit rate and expert MiB read per generated token, for the 8,192-token prompt:
+
+| Cache MiB | ggml-org Q8_0 | UD-Q8_K_XL | UD-IQ4_XS |
+|---|---|---|---|
+| 4,096 | 71.7%, 289 | 71.7%, 289 | 84.5%, 80 |
+| 6,144 | 79.9%, 205 | 80.0%, 204 | 88.6%, 59 |
+| 8,192 | 84.6%, 157 | 84.7%, 156 | 91.9%, 42 |
+| 10,240 | 86.9%, 134 | 87.1%, 132 | 94.9%, 27 |
+| 12,288 | 88.8%, 115 | 89.0%, 113 | 97.8%, 12 |
+
+**GPU generation speed, rough estimate** (not measured: there is no Qwen4 GPU forward yet; Q4.11 measures it). Assumptions: a token reads every resident weight outside the MTP block once plus 8 of 256 experts a layer (3.5, 3.3 and 2.0 GiB for the three files) at 60 GB/s; its cache misses at 8,192 MiB come from the SSD at the rate of these CPU runs' generation (2.5, 3.1 and 2.1 GB/s); no other cost. The low end adds the two times, the high end takes the larger (full overlap).
+
+| File | Estimate, tok/s |
+|---|---|
+| ggml-org Q8_0 | 8 to 15 |
+| UD-Q8_K_XL | 9 to 17 |
+| UD-IQ4_XS | 18 to 28 |
+
+**Quality of UD-Q8_K_XL** with Unsloth's BF16 table against ggml-org's Q8_0, the method, texts, flags and base files of "Qwen4 files against Q8_0" (llama.cpp read a copy of the table with its split-file keys changed). **The base is itself an 8-bit file**: UD-Q8_K_XL's mean KL of 0.028 and 0.017 is the distance between two 8-bit files, not the distance from the full-precision model, which was not measured. The useful reading is the comparison with UD-IQ4_XS against the same base.
+
+| Text | File | PPL ratio to Q8_0 | KL mean | KL median | KL 99% | KL max | Same top token |
+|---|---|---|---|---|---|---|---|
+| prose | UD-Q8_K_XL | 1.0001 ± 0.0039 | 0.0284 ± 0.0014 | 0.0074 | 0.370 | 4.35 | 93.66 ± 0.31% |
+| prose | UD-IQ4_XS | 1.0068 ± 0.0060 | 0.0706 ± 0.0025 | 0.0218 | 0.872 | 5.47 | 89.61 ± 0.39% |
+| code | UD-Q8_K_XL | 1.0004 ± 0.0038 | 0.0170 ± 0.0014 | 0.0005 | 0.232 | 3.94 | 97.11 ± 0.26% |
+| code | UD-IQ4_XS | 0.9965 ± 0.0053 | 0.0380 ± 0.0021 | 0.0013 | 0.562 | 2.32 | 94.91 ± 0.34% |

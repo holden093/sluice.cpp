@@ -49,9 +49,9 @@ void *model_res_alloc(model *m, size_t n) {
     return m->res + a;
 }
 
-static void *load_bytes(model *m, int fd, const gguf_tensor *t) {
+static void *load_bytes(model *m, const gguf_tensor *t) {
     void *p = model_res_alloc(m, t->size);
-    read_full(fd, p, t->size, t->offset);
+    read_full(m->part_fd[t->part], p, t->size, t->offset);
     m->resident += t->size;
     return p;
 }
@@ -68,13 +68,13 @@ static size_t resident_bound(const arch_desc *arch, const gguf *g, size_t state_
     return total;
 }
 
-static float *load_f32(model *m, int fd, const gguf *g, const char *name) {
+static float *load_f32(model *m, const gguf *g, const char *name) {
     const gguf_tensor *t = need_tensor(g, name);
     if (t->type != T_F32) die("tensor %s: expected F32, found type %u", name, t->type);
-    return load_bytes(m, fd, t);
+    return load_bytes(m, t);
 }
 
-static void load_matrix(model *m, int fd, const gguf *g, const char *name, matrix *out) {
+static void load_matrix(model *m, const gguf *g, const char *name, matrix *out) {
     const gguf_tensor *t = need_tensor(g, name);
     out->t = t;
     out->n_in = (int)t->ne[0];
@@ -82,7 +82,7 @@ static void load_matrix(model *m, int fd, const gguf *g, const char *name, matri
     out->row_bytes = gguf_row_bytes(t->type, t->ne[0]);
     out->dot = quant_dot_for(t->type);
     out->dot4 = quant_dot4_for(t->type);
-    out->data = load_bytes(m, fd, t);
+    out->data = load_bytes(m, t);
 }
 
 // Each layer once, in order: the only schedule the GPU runs (until the cache sees visits, E4c.7).
@@ -135,11 +135,11 @@ const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
 // 1 when a GPU kernel set and the layer schedule fit the model; else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
     if (m->hc) {
-        snprintf(why, cap, "its hyper-connection layers have no GPU kernels yet (Q4.8)");
+        snprintf(why, cap, "its hyper-connection layers have no GPU kernels yet (Q4.9)");
         return 0;
     }
     if (m->embd_type != T_Q8_0 && m->embd_type != T_F32) { // (T_F32 = 0: a model struct that was never loaded, in the kernel-set tests)
-        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not read yet (Q4.8)", m->embd_type);
+        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not read yet (Q4.9)", m->embd_type);
         return 0;
     }
     if (!sched_is_identity(m)) {
@@ -156,7 +156,7 @@ int model_gpu_always(const model *m) { return !m->dump_attn; }
 
 // Groups layers by expert size and splits the budget by each group's share of the
 // model. A pool that would be too small for one whole layer gets that much anyway.
-static void create_caches(model *m, const char *path, size_t budget, const expert_layer_spec *specs) {
+static void create_caches(model *m, const gguf *g_file, const char *path, size_t budget, const expert_layer_spec *specs) {
     m->caches = xcalloc((size_t)m->n_layer, sizeof *m->caches);
     m->layer_cache = xcalloc((size_t)m->n_layer, sizeof(int));
     m->layer_local = xcalloc((size_t)m->n_layer, sizeof(int));
@@ -245,6 +245,11 @@ static void create_caches(model *m, const char *path, size_t budget, const exper
             vis[nv++] = m->layer_local[il];
         }
         m->caches[g] = ec_create_visits(m->pool, path, share, n_sub, m->n_expert, sub, nv, vis);
+        for (int i = 0; i < n_sub; i++) { // experts in other files of a split model
+            const uint64_t off[3] = {sub[i].gate_off, sub[i].up_off, sub[i].down_off};
+            for (int j = 0; j < 3; j++)
+                if (off[j] >> EC_FILE_SHIFT) ec_add_file(m->caches[g], (int)(off[j] >> EC_FILE_SHIFT), gguf_part_path(g_file, (int)(off[j] >> EC_FILE_SHIFT)));
+        }
         free(vis);
     }
     m->n_caches = n_groups;
@@ -371,15 +376,19 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (m->n_rot < 2 || m->n_rot % 2 != 0 || m->n_rot > m->head_dim) die("%s: the rotary dimension count is %d, it must be even and at most the head size %d", path, m->n_rot, m->head_dim);
     if (m->n_head < 1 || m->n_head_kv < 1 || m->n_head % m->n_head_kv != 0) die("%s: %d query heads are not a multiple of %d KV heads", path, m->n_head, m->n_head_kv);
 
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) die_errno("open %s", path);
+    m->n_part_fd = g->n_parts;
+    m->part_fd = xcalloc((size_t)g->n_parts, sizeof *m->part_fd);
+    for (int k = 0; k < g->n_parts; k++) {
+        m->part_fd[k] = open(gguf_part_path(g, k), O_RDONLY);
+        if (m->part_fd[k] < 0) die_errno("open %s", gguf_part_path(g, k));
+    }
 
     char buf[128];
     const gguf_tensor *embd = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_TOKEN_EMBD));
     if (embd->type != T_Q8_0 && embd->type != T_Q5_K && embd->type != T_BF16) die("%s: expected Q8_0, Q5_K or BF16, found type %u", buf, embd->type);
     m->embd_type = embd->type;
     m->n_vocab = (int)embd->ne[1];
-    m->embd_fd = fd;
+    m->embd_fd = m->part_fd[embd->part];
     m->embd_off = embd->offset;
     m->embd_row = gguf_row_bytes(embd->type, embd->ne[0]);
 
@@ -426,9 +435,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         m->res = map_shared(m->res_cap);
     }
     expert_layer_spec *specs = xcalloc((size_t)m->n_load, sizeof *specs);
-#define F32(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), l->field = load_f32(m, fd, g, buf))
-#define MAT(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, fd, g, buf, &l->field))
-#define MAT_INTO(var, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, fd, g, buf, &(var)))
+#define F32(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), l->field = load_f32(m, g, buf))
+#define MAT(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, g, buf, &l->field))
+#define MAT_INTO(var, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, g, buf, &(var)))
 
     for (int il = 0; il < m->n_load; il++) {
         layer *l = &m->layers[il];
@@ -452,7 +461,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
                 const int ch = m->hc * m->n_embd;
                 if ((ct->type != T_F16 && ct->type != T_BF16) || ct->ne[0] != m->ple_conv_kernel || ct->ne[1] != ch) die("%s: expected F16 or BF16 [%d, %d]", buf, m->ple_conv_kernel, ch);
                 uint16_t *half = xmalloc(ct->size);
-                read_full(fd, half, ct->size, ct->offset);
+                read_full(m->part_fd[ct->part], half, ct->size, ct->offset);
                 l->ple_conv = model_res_alloc(m, (size_t)ch * (size_t)m->ple_conv_kernel * 4);
                 quant_decode_row(ct->type, half, l->ple_conv, ch * m->ple_conv_kernel);
                 m->ple_conv_type = ct->type;
@@ -530,9 +539,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         l->dot4_up = quant_dot4_for(u_e->type);
         l->dot4_down = quant_dot4_for(d_e->type);
         specs[il] = (expert_layer_spec){
-            .gate_off = g_e->offset, .gate_bytes = (uint32_t)(g_e->size / (uint64_t)m->n_expert),
-            .up_off = u_e->offset, .up_bytes = (uint32_t)(u_e->size / (uint64_t)m->n_expert),
-            .down_off = d_e->offset, .down_bytes = (uint32_t)(d_e->size / (uint64_t)m->n_expert),
+            .gate_off = ec_file_offset(g_e->part, g_e->offset), .gate_bytes = (uint32_t)(g_e->size / (uint64_t)m->n_expert),
+            .up_off = ec_file_offset(u_e->part, u_e->offset), .up_bytes = (uint32_t)(u_e->size / (uint64_t)m->n_expert),
+            .down_off = ec_file_offset(d_e->part, d_e->offset), .down_bytes = (uint32_t)(d_e->size / (uint64_t)m->n_expert),
         };
         if (il == m->head) {
             l->expert_bytes_gate = specs[il].gate_bytes;
@@ -544,9 +553,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             l->mem_bytes[0] = g_e->size;
             l->mem_bytes[1] = u_e->size;
             l->mem_bytes[2] = d_e->size;
-            read_full(fd, l->mem_gate, g_e->size, g_e->offset);
-            read_full(fd, l->mem_up, u_e->size, u_e->offset);
-            read_full(fd, l->mem_down, d_e->size, d_e->offset);
+            read_full(m->part_fd[g_e->part], l->mem_gate, g_e->size, g_e->offset);
+            read_full(m->part_fd[u_e->part], l->mem_up, u_e->size, u_e->offset);
+            read_full(m->part_fd[d_e->part], l->mem_down, d_e->size, d_e->offset);
             m->resident += g_e->size + u_e->size + d_e->size;
         }
     }
@@ -564,14 +573,14 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     }
 
     if (m->hc) {
-        m->out_hc_norm = load_f32(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_NORM));
-        load_matrix(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_DOWN), &m->out_hc_down);
-        load_matrix(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_UP), &m->out_hc_up);
+        m->out_hc_norm = load_f32(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_NORM));
+        load_matrix(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_DOWN), &m->out_hc_down);
+        load_matrix(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_UP), &m->out_hc_up);
     } else {
-        m->output_norm = load_f32(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT_NORM));
+        m->output_norm = load_f32(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT_NORM));
     }
-    load_matrix(m, fd, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT), &m->output);
-    if (m->draft) m->draft->load(m, fd, g, p->n_ubatch);
+    load_matrix(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT), &m->output);
+    if (m->draft) m->draft->load(m, g, p->n_ubatch);
     if (m->arch->extra) m->arch->extra->alloc(m);
     if (m->hc && m->ple_layer >= 0) { // the n-gram table: its own descriptor on part 2, O_DIRECT reads (src/model_ple.c)
         const gguf_tensor *tab = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_PLE_TABLE));
@@ -582,7 +591,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         m->ple_rd = ple_reader_open(gguf_part_path(g, tab->part), tab->offset, row, (uint64_t)tab->ne[1], p->n_threads, 16384, 1);
     }
 
-    create_caches(m, path, p->expert_cache_bytes, specs);
+    create_caches(m, g, path, p->expert_cache_bytes, specs);
 #ifdef SLUICE_SYCL
     // Start small (E5.4): the cache is released from the start, its regrow is begun by the caller; a fixed cache then makes only the pieces of the small size now.
     if (p->start_cache_bytes && sy_available()) {
@@ -638,7 +647,8 @@ void model_free(model *m) {
     free(m->pre_ids);
     free(m->pre_n);
     free(m->pre_pos);
-    close(m->embd_fd);
+    for (int k = 0; k < m->n_part_fd; k++) close(m->part_fd[k]);
+    free(m->part_fd);
     ple_reader_close(m->ple_rd);
     munmap(m->arena, m->arena_cap);
     for (int i = 0; i < m->n_threads; i++) free(m->attn_scores[i]);
@@ -2522,21 +2532,21 @@ static void mtp_buffers(model *m, int n_ubatch) {
     m->mtp_pending = xcalloc((size_t)m->h_width, sizeof(float));
     m->mtp_rows = xaligned((size_t)(n_ubatch + 1) * (size_t)m->h_width * sizeof(float));
 }
-static void mtp_load(model *m, int fd, const gguf *g, int n_ubatch) {
+static void mtp_load(model *m, const gguf *g, int n_ubatch) {
     char buf[128];
     arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_EH_PROJ);
-    load_matrix(m, fd, g, buf, &m->eh_proj);
+    load_matrix(m, g, buf, &m->eh_proj);
     arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_ENORM);
-    m->enorm = load_f32(m, fd, g, buf);
+    m->enorm = load_f32(m, g, buf);
     arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_HNORM);
-    m->hnorm = load_f32(m, fd, g, buf);
+    m->hnorm = load_f32(m, g, buf);
     arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_SHARED_HEAD_NORM);
-    m->shared_head_norm = load_f32(m, fd, g, buf);
+    m->shared_head_norm = load_f32(m, g, buf);
     mtp_buffers(m, n_ubatch);
 }
 // qwen4exp's head: its tensors are loaded by model_qwen4.c, the buffers are the same as the others.
-static void mtp_load_hc(model *m, int fd, const gguf *g, int n_ubatch) {
-    model_q4_mtp_load(m, fd, g);
+static void mtp_load_hc(model *m, const gguf *g, int n_ubatch) {
+    model_q4_mtp_load(m, g);
     mtp_buffers(m, n_ubatch);
 }
 static void mtp_free(model *m) {
@@ -2591,8 +2601,8 @@ void model_decode(model *m, const int *tokens, int n, float *logits_out) {
 }
 
 void *model_arena_alloc(model *m, size_t n) { return arena_alloc(m, n); }
-float *model_load_f32(model *m, int fd, const gguf *g, const char *name) { return load_f32(m, fd, g, name); }
-void model_load_matrix(model *m, int fd, const gguf *g, const char *name, matrix *out) { load_matrix(m, fd, g, name, out); }
+float *model_load_f32(model *m, const gguf *g, const char *name) { return load_f32(m, g, name); }
+void model_load_matrix(model *m, const gguf *g, const char *name, matrix *out) { load_matrix(m, g, name, out); }
 void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out) { mat_mul(m, w, in, n, out); }
 void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps) { rms_norm_mul(dim, y, x, w, eps); }
 void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out) { attn_linear(m, l, st, x, n, n_keep, out); }

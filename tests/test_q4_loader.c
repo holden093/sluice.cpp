@@ -3,6 +3,8 @@
 #include "synth_qwen4.h"
 
 #include "arch.h"
+#include "expert_cache.h"
+#include "pool.h"
 #include "gguf.h"
 #include "model.h"
 #include "model_impl.h"
@@ -24,8 +26,10 @@ static void load_model(const char *path);
 static void load_model_mtp(const char *path);
 static void table_rows(const char *path);
 static void mixed_run(const char *path);
+static void dump_run(const char *path);
+static void eof_experts(const char *dir);
 static void table_load(const char *spec);
-static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"table_rows", table_rows}, {"mixed_run", mixed_run}, {"table_load", table_load}};
+static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"table_rows", table_rows}, {"mixed_run", mixed_run}, {"dump_run", dump_run}, {"eof_experts", eof_experts}, {"table_load", table_load}};
 
 // Runs fn in a child; returns the exit status and the child's stderr (at most cap bytes) in out.
 static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t cap) {
@@ -115,6 +119,57 @@ static void mixed_run(const char *path) {
         model_free(m);
     }
     fprintf(stderr, "mixed run ok\n");
+    _exit(0);
+}
+
+// Decodes 8 tokens with a minimal expert cache (every expert is read from its file again) and writes the last logits to <model>.logits.
+static void dump_run(const char *path) {
+    gguf *g = gguf_open(path);
+    model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 2, .mtp = 1, .draft_max = 2};
+    model *m = model_load(path, g, &p);
+    const int ids[8] = {5, 17, 3, 5, 29, 11, 2, 8}, V = model_n_vocab(m);
+    float *l = xmalloc((size_t)V * 4);
+    for (int i = 0; i < 8; i++) model_decode(m, ids + i, 1, l);
+    for (int i = 0; i < V; i++)
+        if (!isfinite(l[i])) die("logit %d is not finite", i);
+    char out[600];
+    snprintf(out, sizeof out, "%s.logits", path);
+    FILE *f = fopen(out, "wb");
+    if (!f || fwrite(l, 4, (size_t)V, f) != (size_t)V || fclose(f)) die("write %s", out);
+    fprintf(stderr, "dump ok\n");
+    _exit(0);
+}
+
+// A part of a split model may end with an expert tensor, not on a page: the page-aligned read of its last expert then meets the end of the file. Two files, the down experts in the
+// second one; the last expert alone, then the last two together in a batch (a merged read).
+static void eof_experts(const char *dir) {
+    enum { NE = 4, EB = 6016 };
+    char first[600], second[600];
+    snprintf(first, sizeof first, "%s/eof-first.bin", dir);
+    snprintf(second, sizeof second, "%s/eof-second.bin", dir);
+    static uint8_t bytes[2 * NE * EB];
+    for (size_t i = 0; i < sizeof bytes; i++) bytes[i] = q4byte("eof", i);
+    FILE *f = fopen(first, "wb");
+    if (!f || fwrite(bytes, 1, sizeof bytes, f) != sizeof bytes || fclose(f)) die("write %s", first);
+    f = fopen(second, "wb");
+    if (!f || fwrite(bytes, 1, NE * EB, f) != NE * EB || fclose(f)) die("write %s", second);
+    pool *p = pool_create(2);
+    const expert_layer_spec spec = {.gate_off = 0, .gate_bytes = EB, .up_off = NE * EB, .up_bytes = EB, .down_off = ec_file_offset(1, 0), .down_bytes = EB};
+    for (int batch = 0; batch < 2; batch++) {
+        expert_cache *c = ec_create(p, first, (size_t)1 << 20, 1, NE, &spec);
+        ec_add_file(c, 1, second);
+        const int ids[2] = {NE - 2, NE - 1}, n = batch ? 2 : 1;
+        expert_ptrs out[2];
+        ec_acquire(c, 0, ids + 2 - n, n, batch, out);
+        for (int i = 0; i < n; i++) {
+            const int e = ids[2 - n + i];
+            if (memcmp(out[i].gate, bytes + e * EB, EB) || memcmp(out[i].up, bytes + (NE + e) * EB, EB) || memcmp(out[i].down, bytes + e * EB, EB)) die("expert %d has other bytes", e);
+        }
+        ec_release(c);
+        ec_destroy(c);
+    }
+    pool_destroy(p);
+    fprintf(stderr, "eof ok\n");
     _exit(0);
 }
 
@@ -275,7 +330,7 @@ int main(int argc, char **argv) {
     {
         const int rc = in_child(load_model, path, out, sizeof out);
         CHECK(rc == 0 && strstr(out, "qwen4exp: ") && !strstr(out, "not implemented"), "model_load of the synthetic model: %d %s", rc, out);
-        CHECK(strstr(out, "gpu refusal: its hyper-connection layers have no GPU kernels yet (Q4.8)"), "the GPU refusal of a qwen4exp file: %s", out);
+        CHECK(strstr(out, "gpu refusal: its hyper-connection layers have no GPU kernels yet (Q4.9)"), "the GPU refusal of a qwen4exp file: %s", out);
         const int rc2 = in_child(load_model_mtp, path, out, sizeof out);
         CHECK(rc2 == 0 && strstr(out, "qwen4exp: "), "--draft-max is accepted for qwen4exp (its descriptor has the draft operations): %d %s", rc2, out);
     }
@@ -307,10 +362,10 @@ int main(int argc, char **argv) {
     broken("a Q4_K attention query", (q4opts){.old_types = 3}, NULL, "blk.3.attn_q.weight has weight type Q4_K (12)");
     broken("a Q4_K shared expert in the MTP block", (q4opts){.old_types = 4}, NULL, "blk.4.ffn_gate_shexp.weight has weight type Q4_K (12)");
     broken("low-bit experts name the supported files", (q4opts){.old_types = 1}, NULL, "docs/models/supported-files.md");
-    // a type that a supported file uses in some dense role only is refused in the others
+    // a type that the supported files use elsewhere is refused where none of them has it
     broken("Q4_K beta-alpha", (q4opts){.wrong_role = 1}, NULL, "ssm_beta_alpha.weight has weight type Q4_K (12)");
     broken("Q4_K shared expert in the trunk", (q4opts){.wrong_role = 2}, NULL, "blk.1.ffn_gate_shexp.weight has weight type Q4_K (12)");
-    broken("BF16 hyper-connection matrix", (q4opts){.wrong_role = 3}, NULL, "blk.1.hc_attn_up.weight has weight type BF16 (30)");
+    broken("BF16 experts in a trunk layer", (q4opts){.bf16_expert = 1}, NULL, "blk.1.ffn_gate_exps.weight has weight type BF16 (30)");
     broken("IQ4_XS attention keys", (q4opts){.wrong_role = 4}, NULL, "blk.3.attn_k.weight has weight type IQ4_XS (23)");
     broken("IQ4_XS shared expert in the MTP block", (q4opts){.wrong_role = 5}, NULL, "blk.4.ffn_gate_shexp.weight has weight type IQ4_XS (23)");
     {
@@ -357,6 +412,33 @@ int main(int argc, char **argv) {
             rc = in_child(table_load, spec, out, sizeof out);
             CHECK(rc == 1 && strstr(out, bad[i].msg) && strstr(out, table) && strstr(out, path), "%s is refused naming both files: %d %s", bad[i].what, rc, out);
         }
+    }
+
+    // ---- the layouts and types of the two Q8_0 files: ggml-org's three-part split gives the logits of the two-part one; Unsloth's UD-Q8_K_XL types load and decode
+    {
+        char two[512], three[512], xl[512];
+        q4write(work, "two", &(q4opts){0}, two, NULL);
+        q4write(work, "three", &(q4opts){.spread = 1}, three, NULL);
+        q4write(work, "xl", &(q4opts){.bf16 = 1}, xl, NULL);
+        const char *files[3] = {two, three, xl};
+        for (int i = 0; i < 3; i++) {
+            const int rc = in_child(dump_run, files[i], out, sizeof out);
+            CHECK(rc == 0 && strstr(out, "dump ok"), "decode of %s: %d %s", files[i], rc, out);
+        }
+        float a[Q4S_V], b[Q4S_V];
+        char la[600], lb[600];
+        snprintf(la, sizeof la, "%s.logits", two);
+        snprintf(lb, sizeof lb, "%s.logits", three);
+        FILE *fa = fopen(la, "rb"), *fb = fopen(lb, "rb");
+        const int read_ok = fa && fb && fread(a, 4, Q4S_V, fa) == Q4S_V && fread(b, 4, Q4S_V, fb) == Q4S_V;
+        CHECK(read_ok && !memcmp(a, b, sizeof a), "the three-part layout gives other logits than the two-part one");
+        if (fa) fclose(fa);
+        if (fb) fclose(fb);
+    }
+
+    {
+        const int rc = in_child(eof_experts, work, out, sizeof out);
+        CHECK(rc == 0 && strstr(out, "eof ok"), "experts at the end of a file: %d %s", rc, out);
     }
 
     // ---- is a named table one of the supported ones? Size and two 1 MiB samples (at 1 MiB and at the end).

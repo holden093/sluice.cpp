@@ -7,12 +7,18 @@ Each file is pinned by its SHA-256 checksum. Compare it with the output of `sha2
 | Qwen3.6-35B-A3B, Unsloth UD-IQ4_XS | `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` | 18,209,036,576 | `df27a780435b7b45c2597536112ea3cb091f8544c3d0c3318d9f4258b31f7adf` | GPU and CPU |
 | Qwen4-35B-A3B, Unsloth UD-IQ4_XS, part 1 | `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` | 20,516,282,464 | `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c` | CPU (GPU from Q4.9) |
 | Qwen4-35B-A3B, Unsloth UD-IQ4_XS, part 2 | `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf` | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` | CPU (GPU from Q4.9) |
+| Qwen4-35B-A3B, Unsloth UD-Q8_K_XL, part 1 (use with the BF16 table below) | `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` | 40,530,169,952 | `30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8` | CPU only |
+| Qwen4-35B-A3B, ggml-org Q8_0, part 1 | `Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf` | 10,948,032 | `b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97` | CPU only |
+| Qwen4-35B-A3B, ggml-org Q8_0, part 2 | `Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf` | 42,619,392,576 | `3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7` | CPU only |
+| Qwen4-35B-A3B, ggml-org Q8_0, part 3 | `Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf` | 6,373,625,248 | `1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d` | CPU only |
 | Qwen4-35B-A3B, Unsloth BF16 n-gram table (engram), for the Unsloth model with `--ngram-table` | `Qwen4-35B-A3B-engram-BF16-unsloth.gguf` | 40,960,917,696 | `a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f` | CPU (GPU from Q4.9) |
 
 ## Which table goes with which model
 
 Each model is used with its own publisher's table.
 
+- Unsloth UD-Q8_K_XL: Unsloth's BF16 table, with `--ngram-table` (its own second part is not on the list).
+- ggml-org Q8_0: its own IQ4_NL table, which lies in part 2 together with weights; `--ngram-table` cannot replace it.
 - Unsloth UD-IQ4_XS: Unsloth's BF16 table (38 GiB) with `--ngram-table` or the config key `ngram_table` is recommended (decision of 2026-12-08). Without the setting, sluice reads the model's part 2, the IQ4_NL table (10.7 GiB). The measured quality of the two is equal within uncertainty: mean KL against Q8_0 0.071 ± 0.003 against 0.070 ± 0.002 on prose and 0.038 ± 0.002 against 0.035 ± 0.002 on code (BF16 against IQ4_NL).
 
 The file name of Unsloth's engram download is `engram/Qwen4-35B-A3B-engram-BF16.gguf_file`.
