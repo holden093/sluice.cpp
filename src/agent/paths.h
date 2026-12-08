@@ -24,6 +24,10 @@ int agent_path_open(const char *arg, agent_path *out, char *err, size_t errn);
 
 typedef enum { PATH_FINE, PATH_HIDDEN, PATH_OUTSIDE, PATH_SECRET } path_read;  // from harmless to worst
 
+// The declaration of one of the read tools for a request, in the OpenAI form, as tools.c writes it. malloc'd; NULL if there
+// is no such tool.
+char *agent_read_tool_json(const char *name);
+
 // A word of a command line, taken as a file name ("~" stands for HOME): what reading it would mean by the read tools'
 // rules. A word that names nothing is fine.
 path_read agent_read_check(const char *word);

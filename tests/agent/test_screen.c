@@ -422,6 +422,51 @@ static void test_themes(void) {
     view_free(&v);
 }
 
+static void test_cards(void) {
+    view v;
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    static const char result[] = "2: bravo\n3: charlie\n";
+    view_add_card(&v, "Read notes.txt", NULL, 0, 2, 3, 8, result, sizeof result - 1);
+    view_add_card(&v, "Search \"x\"", "2 matches", 0, 0, 0, -1, "a:1: x\n", 7);
+    view_add_card(&v, "Read \x1b[2Jkey", "refused: secret", 1, 0, 0, -1, "error: no", 9);
+    v.look = (look){24, 0, 0};
+    char *f = frame_of(&v, 80, 24, "cards-colour");
+    CHECK(says(f, "\xe2\x96\xb8 \xe2\x9c\x93 Read notes.txt (lines 2\xe2\x80\x93" "3) \xc2\xb7 8 ms"));
+    CHECK(says(f, "\xe2\x96\xb8 \xe2\x9c\x93 Search \"x\" \xc2\xb7 2 matches"));
+    CHECK(says(f, "\xe2\x9c\x97 Read \xef\xbf\xbd[2Jkey \xc2\xb7 refused: secret") && !has(f, "\x1b[2Jkey"));
+    CHECK(!says(f, "bravo") && has(f, "38;2;127;176;136") && has(f, "38;2;224;122;122"));
+    free(f);
+    v.e[0].open = 1;
+    f = frame_of(&v, 80, 24, NULL);
+    CHECK(says(f, "\xe2\x96\xbe \xe2\x9c\x93 Read") && says(f, "  2: bravo") && says(f, "  3: charlie"));
+    free(f);
+    v.look = (look){24, 0, 1};
+    f = frame_of(&v, 80, 24, "cards-ascii");
+    CHECK(says(f, "v [ok] Read notes.txt (lines 2-3) - 8 ms") && says(f, "> [x] Read ?[2Jkey - refused: secret"));
+    free(f);
+    v.look = (look){0, 0, 0};
+    f = frame_of(&v, 80, 24, "cards-no-colour");
+    CHECK(says(f, "[OK] Read notes.txt") && says(f, "[ERR] Read") && !says(f, "\xe2\x9c\x93"));
+    free(f);
+    view_free(&v);
+
+    // a long result is cut with a note
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    char big[4000] = "";
+    for (int i = 1; i <= 100; i++) snprintf(big + strlen(big), sizeof big - strlen(big), "row %d.\n", i);
+    entry *e = view_add_card(&v, "Read big", NULL, 0, 1, 100, 1, big, strlen(big));
+    CHECK(e != NULL);
+    if (e) e->open = 1;
+    f = frame_of(&v, 80, 60, NULL);
+    CHECK(says(f, "row 40.") && !says(f, "row 41.") && says(f, "60 more lines are not shown here (the model got them)"));
+    free(f);
+    view_free(&v);
+}
+
 static void test_widths(void) {
     view v;
     fill(&v);
@@ -527,6 +572,7 @@ int main(int argc, char **argv) {
     test_frame();
     test_themes();
     test_widths();
+    test_cards();
     test_detect();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

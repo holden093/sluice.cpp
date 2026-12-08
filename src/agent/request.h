@@ -14,10 +14,20 @@ int agent_settings_load(const char *path, settings *st, char *err, size_t errn);
 char *agent_request_json(const settings *st, const char *model, const char *prompt, long max_tokens);
 
 typedef struct {
-    const char *role, *content;  // "user" or "assistant"
+    char *id, *name, *arguments;  // as the model gave them; arguments is a string that should hold a JSON object
+} chat_call;
+
+typedef struct {
+    const char *role;  // "user", "assistant" or "tool"
+    char *content;
+    char *reasoning;      // assistant: its thinking, or NULL
+    chat_call *calls;     // assistant: the tools it asked for
+    size_t n_calls;
+    char *tool_call_id;  // tool: the call this answers
 } chat_message;
 
-// The same with a whole conversation.
-char *agent_chat_json(const settings *st, const char *model, const chat_message *messages, size_t n, long max_tokens);
+// The same with a whole conversation. tools: the JSON array of the tools to offer, or NULL.
+char *agent_chat_json(const settings *st, const char *model, const chat_message *messages, size_t n, const char *tools,
+                      long max_tokens);
 
 #endif

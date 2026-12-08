@@ -31,7 +31,8 @@ int agent_settings_load(const char *path, settings *st, char *err, size_t errn) 
     return 0;
 }
 
-char *agent_chat_json(const settings *st, const char *model, const chat_message *messages, size_t n, long max_tokens) {
+char *agent_chat_json(const settings *st, const char *model, const chat_message *messages, size_t n, const char *tools,
+                      long max_tokens) {
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     if (!d) return NULL;
     yyjson_mut_val *root = yyjson_mut_obj(d);
@@ -41,8 +42,23 @@ char *agent_chat_json(const settings *st, const char *model, const chat_message 
     for (size_t i = 0; i < n; i++) {
         yyjson_mut_val *m = yyjson_mut_arr_add_obj(d, list);
         yyjson_mut_obj_add_str(d, m, "role", messages[i].role);
-        yyjson_mut_obj_add_str(d, m, "content", messages[i].content);
+        const chat_message *msg = &messages[i];
+        yyjson_mut_obj_add_str(d, m, "content", msg->content);
+        if (msg->reasoning) yyjson_mut_obj_add_str(d, m, "reasoning_content", msg->reasoning);
+        if (msg->tool_call_id) yyjson_mut_obj_add_str(d, m, "tool_call_id", msg->tool_call_id);
+        if (!msg->n_calls) continue;
+        yyjson_mut_val *calls = yyjson_mut_obj_add_arr(d, m, "tool_calls");
+        for (size_t k = 0; k < msg->n_calls; k++) {
+            yyjson_mut_val *call = yyjson_mut_arr_add_obj(d, calls);
+            yyjson_mut_obj_add_str(d, call, "id", msg->calls[k].id);
+            yyjson_mut_obj_add_str(d, call, "type", "function");
+            yyjson_mut_val *f = yyjson_mut_obj_add_obj(d, call, "function");
+            yyjson_mut_obj_add_str(d, f, "name", msg->calls[k].name);
+            yyjson_mut_obj_add_str(d, f, "arguments", msg->calls[k].arguments);
+        }
     }
+    yyjson_doc *offered = tools ? yyjson_read(tools, strlen(tools), 0) : NULL;
+    if (offered) yyjson_mut_obj_add_val(d, root, "tools", yyjson_val_mut_copy(d, yyjson_doc_get_root(offered)));
     yyjson_mut_obj_add_bool(d, root, "stream", 1);
     yyjson_mut_obj_add_bool(d, yyjson_mut_obj_add_obj(d, root, "stream_options"), "include_usage", 1);
     if (max_tokens > 0) yyjson_mut_obj_add_sint(d, root, "max_tokens", max_tokens);
@@ -66,10 +82,11 @@ char *agent_chat_json(const settings *st, const char *model, const chat_message 
 
     char *out = yyjson_mut_write(d, 0, NULL);  // fails on text that is not UTF-8
     yyjson_mut_doc_free(d);
+    yyjson_doc_free(offered);
     return out;
 }
 
 char *agent_request_json(const settings *st, const char *model, const char *prompt, long max_tokens) {
-    const chat_message m = {"user", prompt};
-    return agent_chat_json(st, model, &m, 1, max_tokens);
+    const chat_message m = {.role = "user", .content = (char *)prompt};  // only read
+    return agent_chat_json(st, model, &m, 1, NULL, max_tokens);
 }

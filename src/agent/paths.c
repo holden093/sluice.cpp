@@ -20,6 +20,12 @@ int agent_project_set(const char *root, char *err, size_t errn) {
 
 const char *agent_project(void) { return tools_root(); }
 
+char *agent_read_tool_json(const char *name) {
+    for (int i = 0; i < N_DEFS; i++)
+        if (!strcmp(defs[i].name, name)) return tool_json(i);
+    return NULL;
+}
+
 static int refused(char *err, size_t errn, const char *arg, const char *why) {
     snprintf(err, errn, "%.300s: %s", arg, why);
     return -1;

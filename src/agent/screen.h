@@ -56,14 +56,20 @@ void layout_markdown(rows *out, const char *text, size_t len, int width);
 // Text as it is, wrapped; first begins the first row, next every later one.
 void layout_plain(rows *out, const char *text, size_t len, int width, const char *first, const char *next, const char *style);
 
-typedef enum { ENTRY_USER, ENTRY_REPLY, ENTRY_THOUGHT, ENTRY_NOTE } entry_kind;
+typedef enum { ENTRY_USER, ENTRY_REPLY, ENTRY_THOUGHT, ENTRY_NOTE, ENTRY_TOOL } entry_kind;
+
+#define CARD_LINES 40  // of a result shown in an open card
 
 typedef struct {
     entry_kind kind;
     char *text;
     size_t len, cap;
     int tokens;  // ENTRY_THOUGHT: pieces received
-    int open;    // ENTRY_THOUGHT: unfolded
+    int open;    // ENTRY_THOUGHT, ENTRY_TOOL: unfolded
+    // ENTRY_TOOL (text holds the result): what was done, why it failed or what it found
+    char *title, *note;
+    long first_line, last_line, ms;  // 0, 0, -1: not said
+    int failed;
     tone tone;   // ENTRY_NOTE
     // the rows made last time, and what they were made from
     rows made;
@@ -101,6 +107,9 @@ void view_init(view *v);
 void view_free(view *v);
 entry *view_add(view *v, entry_kind kind, const char *text, size_t len);  // NULL without memory
 void entry_append(entry *e, const char *text, size_t len);
+// The card of a tool call. first and last: the lines read (0: none); ms: negative if not said.
+entry *view_add_card(view *v, const char *title, const char *note, int failed, long first, long last, long ms,
+                     const char *result, size_t len);
 // The whole screen as one string to be written at once. NULL without memory.
 char *view_frame(view *v, int width, int height, size_t *len);
 // Rows up (negative) or down; reaching the end follows it again.

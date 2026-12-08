@@ -1,0 +1,25 @@
+# The tests that need python3 are skipped, with the reason, where cmake found none.
+# cmake -DSOURCE=<repository> -DWORK=<folder> -P test_nopython.cmake
+file(REMOVE_RECURSE ${WORK})
+execute_process(COMMAND ${CMAKE_COMMAND} -S ${SOURCE} -B ${WORK} -DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_AGENT=ON
+    -DSLUICE_AGENT_PYTHON=OFF RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+if(rc)
+    message(FATAL_ERROR "configure failed:\n${out}")
+endif()
+execute_process(COMMAND ${CMAKE_CTEST_COMMAND} --test-dir ${WORK} -V -R "^agent_(client|ui|tools|mux_tmux|mux_screen)$"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+message("${out}")
+if(rc)
+    message(FATAL_ERROR "ctest failed")
+endif()
+foreach(t agent_client agent_ui agent_tools agent_mux_tmux agent_mux_screen)
+    if(NOT out MATCHES "${t} [.]+[*]+Skipped")
+        message(FATAL_ERROR "${t} is not reported as skipped")
+    endif()
+endforeach()
+string(REGEX MATCHALL "SKIPPED: python3 was not found" reasons "${out}")
+list(LENGTH reasons n)
+if(n LESS 5)
+    message(FATAL_ERROR "the reason is said ${n} times, not 5")
+endif()
+file(REMOVE_RECURSE ${WORK})

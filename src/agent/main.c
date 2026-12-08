@@ -11,6 +11,7 @@
 #include "command.h"
 #include "paths.h"
 #include "screen.h"
+#include "toolrun.h"
 #include "request.h"
 #include "term.h"
 #include "ui.h"
@@ -29,6 +30,7 @@ static const char usage[] =
     "  --no-mouse            do not take the mouse (the terminal then selects text as usual)\n"
     "  --theme NAME          dark, light or auto (default: SLUICE_AGENT_THEME, else dark)\n"
     "  --ascii               ASCII characters only on the screen (automatic without a UTF-8 locale)\n"
+    "  --tool-rounds N       the most rounds of tool calls in one turn (default: SLUICE_AGENT_TOOL_ROUNDS, else 20)\n"
     "  --url URL             http://HOST[:PORT] or unix:/path; default $XDG_RUNTIME_DIR/sluice/server.sock\n"
     "  --allow-remote        permit an address outside this machine and the local network (not encrypted)\n"
     "  --api-key-file FILE   the server's API key, from the first line of FILE (TCP only)\n"
@@ -184,7 +186,8 @@ static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
 
 int main(int argc, char **argv) {
     const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL;
-    long max_tokens = 0, timeout = 600;
+    long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT;
+    const char *rounds_env = getenv("SLUICE_AGENT_TOOL_ROUNDS");
     int allow_remote = 0, mouse = 1, ascii = 0;
     const char *theme = getenv("SLUICE_AGENT_THEME");
     if (!theme || !*theme) theme = "dark";
@@ -215,13 +218,19 @@ int main(int argc, char **argv) {
                             : !strcmp(k, "--project")      ? &project
                             : !strcmp(k, "--theme")        ? &theme
                                                            : NULL;
-        long *count = !strcmp(k, "--max-tokens") ? &max_tokens : !strcmp(k, "--timeout") ? &timeout : NULL;
+        long *count = !strcmp(k, "--max-tokens")    ? &max_tokens
+                      : !strcmp(k, "--timeout")     ? &timeout
+                      : !strcmp(k, "--tool-rounds") ? &tool_rounds
+                                                    : NULL;
         if (!text && !count) return wrong("unknown option ", k);
         if (++i == argc) return wrong("a value is missing after ", k);
         if (text) *text = argv[i];
-        if (count && number(argv[i], count == &timeout ? 86400 : 1000000000, count))
+        if (count && number(argv[i], count == &timeout ? 86400 : count == &tool_rounds ? TOOL_ROUNDS_MAX : 1000000000, count))
             return wrong("not a usable number for ", k);
+        if (count == &tool_rounds) rounds_env = NULL;  // the option wins
     }
+    if (rounds_env && *rounds_env && number(rounds_env, TOOL_ROUNDS_MAX, &tool_rounds))
+        return wrong("not a usable number in SLUICE_AGENT_TOOL_ROUNDS: ", rounds_env);
     if (!theme_known(theme)) return wrong("the theme must be dark, light or auto, not ", theme);
     if (!prompt) {
         const char *term = getenv("TERM");
@@ -258,7 +267,8 @@ int main(int argc, char **argv) {
                                .rules = rules && there ? (int)allowlist_size(rules) : -1,
                                .rules_error = rules ? NULL : strncmp(err, "AGENTS.md: ", 11) ? err : err + 11,
                                .theme = theme,
-                               .ascii = ascii};
+                               .ascii = ascii,
+                               .tool_rounds = (int)tool_rounds};
         allowlist_free(rules);
         const int rc = ui_run(&cfg);
         settings_free(&st);

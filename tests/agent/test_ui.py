@@ -416,7 +416,10 @@ def main():
 
         # the conversation goes with the next message
         s.send("stub:request\r")
+        s.sees("run_command")  # the end of the echoed request, which holds the tools too
+        s.resize(60, COLS)  # its start is far up
         s.until(lambda sc: '"messages":' in sc.text().replace("\n", ""), "request")
+        s.resize(ROWS, COLS)
         s.send("\x1b[F")
 
         # Ctrl+C stops a streaming reply, and the server stops
@@ -476,8 +479,8 @@ def main():
 
         # wide characters arrive whole
         s.send("\x1b[200~x\x1b[201~")
-        s.send("\x15stub:request 日本語\r")
-        s.sees("日本語")
+        s.send("\x15wide 日本語\r")
+        s.sees("You said: wide 日本語")
 
         # errors are shown in the conversation, and the program goes on
         s.send("stub:error\r")
@@ -590,4 +593,5 @@ def main():
     print("ok")
 
 
-main()
+if __name__ == "__main__":
+    main()

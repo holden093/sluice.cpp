@@ -17,6 +17,7 @@ typedef struct {
     const char *rules_error;  // why AGENTS.md cannot be read, or NULL
     const char *theme;        // "dark", "light" or "auto"
     int ascii;                // ASCII characters only, whatever the locale says
+    int tool_rounds;          // the most rounds of tool calls in one turn
 } ui_config;
 
 // Runs until the user leaves. 0, or -1 if there is no memory.

@@ -12,12 +12,15 @@
 #include "request.h"
 #include "screen.h"
 #include "term.h"
+#include "toolrun.h"
 #include "yyjson.h"
 
 #define FRAME_MS 30       // between two frames of a streaming reply
 #define ESC_MS 80         // a lone Escape is one that nothing follows
 #define STATUS_TIMEOUT 2  // of the questions for the header
 #define WHEEL 3
+#define MAX_CALLS 64              // in one reply
+#define MAX_ARGUMENTS (1u << 20)  // of one call, in bytes
 
 typedef struct {
     const ui_config *cfg;
@@ -32,6 +35,12 @@ typedef struct {
     char model[200], thinking[32];
     int streaming, stop, quit, browsing, pasting, dirty;
     long thought, reply;  // entries of the reply that is arriving, or -1
+    char *tools;          // the declarations sent with every request
+    struct {
+        char *id, *name, *arguments;
+        size_t len;
+    } calls[MAX_CALLS];  // the tools the arriving reply asks for, by their index
+    const char *over;    // why that reply is dropped
     long long drawn_at, escape_at;
 } ui;
 
@@ -178,11 +187,25 @@ static void remember(ui *u, const char *text) {
     if ((h[u->n_history] = strdup(text))) u->n_history++;
 }
 
+static int folds(const entry *e) { return e->kind == ENTRY_THOUGHT || e->kind == ENTRY_TOOL; }
+
+// all thoughts and cards: open if one is closed, else closed
 static void toggle_thinking(ui *u) {
     int closed = 0;
-    for (size_t i = 0; i < u->v.n; i++) closed |= u->v.e[i].kind == ENTRY_THOUGHT && !u->v.e[i].open;
+    for (size_t i = 0; i < u->v.n; i++) closed |= folds(&u->v.e[i]) && !u->v.e[i].open;
     for (size_t i = 0; i < u->v.n; i++)
-        if (u->v.e[i].kind == ENTRY_THOUGHT) u->v.e[i].open = closed;
+        if (folds(&u->v.e[i])) u->v.e[i].open = closed;
+}
+
+// the lowest card whose line is on the screen
+static void toggle_card(ui *u) {
+    for (int row = u->v.shown_n - 1; row >= 0; row--) {
+        const long i = u->v.shown[row];
+        if (i >= 0 && u->v.e[i].kind == ENTRY_TOOL) {
+            u->v.e[i].open = !u->v.e[i].open;
+            return;
+        }
+    }
 }
 
 // ---- keys
@@ -192,6 +215,7 @@ static void stop_reply(ui *u) {
 }
 
 static void send_message(ui *u);
+static void turn(ui *u);
 
 static void key(ui *u, term_key_kind k, const term_key *tk) {
     u->dirty = 1;
@@ -216,7 +240,12 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
     case TK_CHAR: insert_char(u, tk->cp); break;
     case TK_PASTE_BEGIN: u->pasting = 1; break;
     case TK_NEWLINE: insert(u, "\n", 1); break;
-    case TK_ENTER: send_message(u); break;
+    case TK_ENTER:
+        if (u->len)
+            send_message(u);
+        else
+            toggle_card(u);
+        break;
     case TK_BACKSPACE: erase(u, before(u, u->cursor), u->cursor); break;
     case TK_DELETE: erase(u, u->cursor, after(u, u->cursor)); break;
     case TK_KILL: erase(u, 0, u->len); break;
@@ -260,7 +289,7 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
             view_scroll(&u->v, WHEEL);
         else if (!tk->mb && !tk->mrel) {
             const long i = view_entry_at(&u->v, tk->my);
-            if (i >= 0 && u->v.e[i].kind == ENTRY_THOUGHT) u->v.e[i].open = !u->v.e[i].open;
+            if (i >= 0 && folds(&u->v.e[i])) u->v.e[i].open = !u->v.e[i].open;
         }
         break;
     default: break;
@@ -338,11 +367,37 @@ static void on_content(void *user, const char *text, size_t len) {
 }
 
 static void on_tool_call(void *user, int index, const char *id, const char *name, const char *arguments) {
-    (void)index, (void)id, (void)arguments;
-    if (!name) return;
-    char line[200];
-    snprintf(line, sizeof line, "The model asked for the tool %.80s. Nothing runs tools yet.", name);
-    note(user, TONE_WARN, line);
+    ui *u = user;
+    if (index < 0 || index >= MAX_CALLS) {
+        u->over = "The reply asks for more than 64 tool calls: none is run.";
+        return;
+    }
+    if (id && !u->calls[index].id) u->calls[index].id = strdup(id);
+    if (name && !u->calls[index].name) u->calls[index].name = strdup(name);
+    const size_t n = arguments ? strlen(arguments) : 0;
+    if (!n) return;
+    if (u->calls[index].len + n > MAX_ARGUMENTS) {
+        u->over = "A tool call of the reply has over 1 MiB of arguments: none is run.";
+        return;
+    }
+    char *grown = realloc(u->calls[index].arguments, u->calls[index].len + n + 1);
+    if (!grown) {
+        u->over = "Memory is short: no tool call of the reply is run.";
+        return;
+    }
+    memcpy(grown + u->calls[index].len, arguments, n + 1);
+    u->calls[index].arguments = grown;
+    u->calls[index].len += n;
+}
+
+static void drop_calls(ui *u) {
+    for (int i = 0; i < MAX_CALLS; i++) {
+        free(u->calls[i].id);
+        free(u->calls[i].name);
+        free(u->calls[i].arguments);
+    }
+    memset(u->calls, 0, sizeof u->calls);
+    u->over = NULL;
 }
 
 // ---- what the header shows
@@ -394,22 +449,93 @@ static void greet(ui *u) {
 
 // ---- a turn
 
-static int keep(ui *u, const char *role, const char *content, size_t len) {
+// ---- the conversation
+
+static void message_free(chat_message *m) {
+    for (size_t k = 0; k < m->n_calls; k++) free(m->calls[k].id), free(m->calls[k].name), free(m->calls[k].arguments);
+    free(m->calls);
+    free(m->content);
+    free(m->reasoning);
+    free(m->tool_call_id);
+}
+
+static void forget_last(ui *u) {
+    if (u->n_talk) message_free(&u->talk[--u->n_talk]);
+}
+
+// a new message with a copy of the content; NULL without memory
+static chat_message *keep(ui *u, const char *role, const char *content, size_t len) {
     if (u->n_talk == u->cap_talk) {
         size_t cap = u->cap_talk ? 2 * u->cap_talk : 16;
         chat_message *t = realloc(u->talk, cap * sizeof *t);
-        if (!t) return -1;
+        if (!t) return NULL;
         u->talk = t;
         u->cap_talk = cap;
     }
     char *copy = strndup(content, len);
-    if (!copy) return -1;
-    u->talk[u->n_talk++] = (chat_message){role, copy};
-    return 0;
+    if (!copy) return NULL;
+    u->talk[u->n_talk] = (chat_message){.role = role, .content = copy};
+    return &u->talk[u->n_talk++];
 }
 
-static void forget_last(ui *u) {
-    if (u->n_talk) free((char *)u->talk[--u->n_talk].content);
+// the reply that has arrived, with its thinking
+static chat_message *keep_reply(ui *u) {
+    const entry *r = u->reply >= 0 ? &u->v.e[u->reply] : NULL;
+    chat_message *m = keep(u, "assistant", r && r->text ? r->text : "", r ? r->len : 0);
+    const entry *t = u->thought >= 0 ? &u->v.e[u->thought] : NULL;
+    if (m && t && t->len) m->reasoning = strndup(t->text, t->len);
+    return m;
+}
+
+// ---- the tools of a reply
+
+static void add_card(ui *u, const tool_outcome *o) {
+    view_add_card(&u->v, o->title, o->failed || o->note[0] ? o->note : NULL, o->failed, o->first, o->last, o->ms,
+                  o->result ? o->result : "", o->result ? strlen(o->result) : 0);
+    u->dirty = 1;
+}
+
+// Keeps the reply with its calls, runs them and keeps one result for each. refuse: why none is run, or NULL.
+// 0, or -1 if that could not be kept whole (then nothing of the round stays).
+static int run_calls(ui *u, const char *refuse) {
+    const size_t start = u->n_talk;
+    int n = 0;
+    for (int i = 0; i < MAX_CALLS; i++) n += u->calls[i].name || u->calls[i].arguments || u->calls[i].id;
+    chat_message *m = keep_reply(u);
+    chat_call *calls = m ? calloc((size_t)n, sizeof *calls) : NULL;
+    if (!calls) goto short_of_memory;
+    m->calls = calls;
+    for (int i = 0, k = 0; i < MAX_CALLS; i++) {
+        if (!u->calls[i].name && !u->calls[i].arguments && !u->calls[i].id) continue;
+        char id[48];
+        snprintf(id, sizeof id, "call_%zu_%d", start, i);
+        calls[k].id = strdup(u->calls[i].id && *u->calls[i].id ? u->calls[i].id : id);
+        calls[k].name = strdup(u->calls[i].name && *u->calls[i].name ? u->calls[i].name : "unnamed");
+        calls[k].arguments = strdup(u->calls[i].arguments ? u->calls[i].arguments : "");
+        m->n_calls = (size_t)++k;
+        if (!calls[k - 1].id || !calls[k - 1].name || !calls[k - 1].arguments) goto short_of_memory;
+    }
+    for (int k = 0; k < n; k++) {
+        const chat_call *call = &calls[k];  // m moves when messages are added, its calls do not
+        tool_outcome o;
+        if (refuse)
+            tool_skip(call->name, call->arguments, refuse, &o);
+        else if (pump(u))
+            tool_skip(call->name, call->arguments, "cancelled by the user", &o);
+        else {
+            draw(u);
+            tool_run(call->name, call->arguments, pump, u, &o);
+        }
+        add_card(u, &o);
+        chat_message *r = o.result ? keep(u, "tool", o.result, strlen(o.result)) : NULL;
+        free(o.result);
+        if (!r || !(r->tool_call_id = strdup(call->id))) goto short_of_memory;
+    }
+    return 0;
+short_of_memory:
+    while (u->n_talk > start) forget_last(u);
+    note(u, TONE_ERR, "Memory is short: the tool calls could not be kept.");
+    return -1;
 }
 
 static void send_message(ui *u) {
@@ -430,39 +556,71 @@ static void send_message(ui *u) {
         set_input(u, "");
         return;
     }
-    if (keep(u, "user", u->input, u->len)) return;
+    if (!keep(u, "user", u->input, u->len)) return;
     remember(u, u->input);
     view_add(&u->v, ENTRY_USER, u->input, u->len);
     set_input(u, "");
     u->recall = -1;
     u->v.follow = 1;  // sending shows the end of the conversation
+    turn(u);
+}
 
-    char *body = agent_chat_json(u->cfg->st, u->cfg->model, u->talk, u->n_talk, u->cfg->max_tokens);
-    if (!body) {
-        note(u, TONE_ERR, "The message is not valid text, or memory is short.");
-        forget_last(u);
-        return;
-    }
+// The replies and tool calls that answer the last message.
+static void turn(ui *u) {
     u->streaming = 1;
     u->stop = 0;
-    u->thought = u->reply = -1;
-    draw(u);
-    const agent_handlers h = {.user = u, .reasoning = on_reasoning, .content = on_content, .tool_call = on_tool_call, .stop = pump};
-    agent_result res;
-    agent_chat(u->cfg->ep, u->cfg->api_key, body, strlen(body), u->cfg->timeout_s, &h, &res);
-    free(body);
+    for (int rounds = 0;; rounds++) {
+        char *body = agent_chat_json(u->cfg->st, u->cfg->model, u->talk, u->n_talk, u->tools, u->cfg->max_tokens);
+        if (!body) {
+            note(u, TONE_ERR, "The message is not valid text, or memory is short.");
+            if (!rounds) forget_last(u);
+            break;
+        }
+        u->thought = u->reply = -1;
+        drop_calls(u);
+        draw(u);
+        const agent_handlers h = {.user = u, .reasoning = on_reasoning, .content = on_content, .tool_call = on_tool_call,
+                                  .stop = pump};
+        agent_result res;
+        agent_chat(u->cfg->ep, u->cfg->api_key, body, strlen(body), u->cfg->timeout_s, &h, &res);
+        free(body);
+
+        int asks = 0;
+        for (int i = 0; i < MAX_CALLS; i++) asks |= u->calls[i].name || u->calls[i].arguments || u->calls[i].id;
+        // calls are run only from a reply that came to its own end
+        if (res.status == AG_OK && asks && !u->over && (!strcmp(res.finish, "tool_calls") || !strcmp(res.finish, "stop"))) {
+            char limit[120] = "";
+            if (rounds >= u->cfg->tool_rounds)
+                snprintf(limit, sizeof limit, "not run: the limit of %d tool rounds for one turn is reached", u->cfg->tool_rounds);
+            if (run_calls(u, *limit ? limit : NULL)) break;
+            if (*limit) {
+                char line[200];
+                snprintf(line, sizeof line, "Stopped at the limit of %d tool rounds for one turn. Send a message to go on.",
+                         u->cfg->tool_rounds);
+                note(u, TONE_WARN, line);
+                break;
+            }
+            if (!u->stop) continue;
+            note(u, TONE_WARN, "(stopped)");
+            break;
+        }
+
+        // what the model said is part of the conversation; a turn without an answer is not
+        const int answered = u->reply >= 0 && u->v.e[u->reply].len && keep_reply(u);
+        if (!answered && !rounds) forget_last(u);
+        if (res.status == AG_CANCELLED)
+            note(u, TONE_WARN, "(stopped)");
+        else if (res.status != AG_OK)
+            note(u, TONE_ERR, res.error);
+        else if (u->over)
+            note(u, TONE_ERR, u->over);
+        else if (!strcmp(res.finish, "length"))
+            note(u, TONE_WARN, "(cut at the token limit)");
+        break;
+    }
+    drop_calls(u);
     u->streaming = 0;
     u->stop = 0;
-
-    // what the model said is part of the conversation; a turn without an answer is not
-    const entry *r = u->reply >= 0 ? &u->v.e[u->reply] : NULL;
-    if (!r || !r->len || keep(u, "assistant", r->text, r->len)) forget_last(u);
-    if (res.status == AG_CANCELLED)
-        note(u, TONE_WARN, "(stopped)");
-    else if (res.status != AG_OK)
-        note(u, TONE_ERR, res.error);
-    else if (!strcmp(res.finish, "length"))
-        note(u, TONE_WARN, "(cut at the token limit)");
     if (!u->quit) refresh(u);
 }
 
@@ -485,6 +643,8 @@ int ui_run(const ui_config *cfg) {
         snprintf(why, sizeof why, "AGENTS.md: %s. Its allowlist is not used.", cfg->rules_error);
         note(&u, TONE_ERR, why);
     }
+
+    if (!(u.tools = agent_tools_json())) note(&u, TONE_ERR, "Memory is short: no tools are offered.");
 
     term_init();
     const int slot = term_restore_register();
@@ -516,6 +676,7 @@ int ui_run(const ui_config *cfg) {
     term_restore();
 
     while (u.n_talk) forget_last(&u);
+    free(u.tools);
     free(u.talk);
     for (size_t i = 0; i < u.n_history; i++) free(u.history[i]);
     free(u.history);

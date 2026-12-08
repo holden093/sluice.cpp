@@ -32,6 +32,7 @@ Without `--once` the program shows the chat screen; standard input and output mu
 | `--no-mouse` | The chat screen does not take the mouse. |
 | `--theme NAME` | The chat screen's colours: `dark`, `light` or `auto`. Default: the environment variable `SLUICE_AGENT_THEME`, else `dark`. |
 | `--ascii` | The chat screen uses ASCII characters only. |
+| `--tool-rounds N` | The most rounds of tool calls in one turn of the chat screen, 1 to 1000. Default: the environment variable `SLUICE_AGENT_TOOL_ROUNDS`, else 20. |
 | `--url URL` | `unix:/path` or `http://HOST[:PORT]` (port 8080 if not given; a final `/v1` is allowed). Default: the socket `$XDG_RUNTIME_DIR/sluice/server.sock`. `https` is not supported. |
 | `--allow-remote` | Permit a remote address (see below). |
 | `--api-key-file FILE` | The server's API key: the first line of FILE, at most 511 bytes. Sent over TCP only. There is no option that takes the key itself, so that it does not show in the process list. |
@@ -40,7 +41,7 @@ Without `--once` the program shows the chat screen; standard input and output mu
 | `--max-tokens N` | The longest reply. |
 | `--timeout SECONDS` | Give up after this long without a byte from the server. Default 600. A request that waits in the server's queue is silent until its turn. |
 
-With `--once` the reply goes to standard output as it arrives. The model's thinking is folded into one line, `[thinking, folded: N characters]`. A tool call is shown as `[tool call: NAME ARGUMENTS]` at the end; nothing runs it yet. A reply with more than 64 tool calls, or with more than 1 MiB of arguments in one call, is dropped with a message (exit status 1). Messages of the program go to standard error. Ctrl-C closes the connection, and the server stops the reply.
+With `--once` the reply goes to standard output as it arrives. The model's thinking is folded into one line, `[thinking, folded: N characters]`. No tools are offered with `--once`; a tool call that arrives all the same is shown as `[tool call: NAME ARGUMENTS]` at the end and is not run. A reply with more than 64 tool calls, or with more than 1 MiB of arguments in one call, is dropped with a message (exit status 1). Messages of the program go to standard error. Ctrl-C closes the connection, and the server stops the reply.
 
 | Exit status | Meaning |
 |---|---|
@@ -67,17 +68,17 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 
 | Key | Does |
 |---|---|
-| Enter | Send. While a reply is coming, the text stays in the box. |
+| Enter | Send. While a reply is coming, the text stays in the box. With an empty box: open or close the lowest tool card on the screen. |
 | Alt+Enter (or Ctrl+J) | A new line. A paste keeps its lines and sends nothing by itself. |
 | Up, Down | In an empty box: earlier messages of this run. Else: between the lines of the input. |
 | PgUp, PgDn | Scroll. |
 | Home, End | In an empty box: the start, or the end of the conversation. Else: the start or end of the line. Ctrl+Home and Ctrl+End always scroll. |
-| Esc, then t | Show or hide all thinking; t works again and again, also between scrolling keys. Any other key or a click goes back to typing, so that a message may begin with `t`. |
+| Esc, then t | Show or hide all thinking and all tool cards; t works again and again, also between scrolling keys. Any other key or a click goes back to typing, so that a message may begin with `t`. |
 | Ctrl+T, Alt+t | The same without Esc. Esc and t typed with no pause between them are Alt+t. |
 | Ctrl+C | Stop the reply (the request is closed); with no reply coming, empty the box. |
 | Ctrl+D | With an empty box and no reply coming: leave. Otherwise: delete the character under the cursor (nothing in an empty box during a reply). The hint says `Ctrl+D quit` only when it does. |
 | `/quit` | Leave (typed and sent with Enter; during a reply, stop it first with Ctrl+C). |
-| Mouse | The wheel scrolls; a click on a thought line shows or hides it. With the mouse taken, most terminals select text with Shift held. |
+| Mouse | The wheel scrolls; a click on a thought line or a tool card shows or hides it. With the mouse taken, most terminals select text with Shift held. |
 
 The end of the conversation is followed while you are there. Scrolled up, the view stays put as text arrives, and the rule above the input says how many rows are below.
 
@@ -138,7 +139,30 @@ With `--ascii`, or when the locale (`LC_ALL`, `LC_CTYPE`, `LANG`, the first that
 
 The screen has a margin of 2 cells on each side. Under 68 columns the margin is 1 cell and the header is one line: `sluice-agent`, the badge, the rules of `AGENTS.md`, the folder's name, then the server's items, left out from the right when they do not fit. The buttons of an approval card (not built yet) stand one per row.
 
-Not there yet: cards for tools and approvals; saved history and sessions.
+Not there yet: approval cards, editing and running commands; saved history and sessions.
+
+## Tools
+
+In the chat screen the model is offered four tools with every request. It asks for them in its reply; the agent runs the calls, sends each result back as a `tool` message, and asks again, until a reply asks for none. The reply with its calls (and its thinking) goes back as it came.
+
+| Tool | Does |
+|---|---|
+| `read_file` | Sluice's own read tool (`src/tools.c`), with its declaration and limits: numbered lines, 200 by default and 400 at most, a result of at most 32 KiB. |
+| `search` | Sluice's own search: a text or an extended regular expression, at most 100 matches. |
+| `edit_file` | Declared. Answered "not available yet"; nothing is changed. |
+| `run_command` | Declared. Answered "not available yet"; nothing is run. |
+
+**What may be read** is what the read tools allow without asking: files inside the project folder, links resolved. Secret files (`*.pem`, `*.key`, `id_*`, `.env`, `.ssh/` and so on) and hidden ones (a part of the path begins with `.`) need the user's approval in sluice's rules; the agent cannot ask for it yet, so they are not read. A search leaves them out. There is no approval for a read of the rest.
+
+**A call that cannot be run** gets a result that begins with `error:` and says why: an unknown tool, arguments that are not a JSON object of texts and numbers, a refused path, a failed read.
+
+**Cards.** Each call is a line in the conversation: `▸ ✓ Read src/main.c (lines 1–40) · 8 ms`, `▸ ✓ Search "text" · 3 matches`, or `▸ ✗ Read ../x · ../x is outside the tools root`. Opened, it shows the first 40 lines of the result and says how many more there are; the model gets them all. Without colour the mark is `[OK]` or `[ERR]`; in ASCII it is `[ok]` or `[x]`.
+
+**Limits and stopping.**
+
+- One turn has at most 20 rounds of tool calls (`--tool-rounds`, `SLUICE_AGENT_TOOL_ROUNDS`). The calls of a further round are not run, they are answered with an error that names the limit, and a note says so.
+- A reply cut at the token limit, or broken off, runs none of its calls. A reply with more than 64 calls, or over 1 MiB of arguments in one, runs none.
+- Each call runs in a child process. Ctrl+C kills it, the calls not yet run are answered "cancelled by the user", and nothing more is sent. A call that takes over 60 seconds is ended.
 
 ## Local and remote addresses
 
@@ -317,13 +341,14 @@ Not tested here: the sockets of Podman, containerd, libvirt, LXD and Incus (none
 | `src/agent/sse.c` | The event stream, in pieces of any size. |
 | `src/agent/endpoint.c` | URLs and the address rule. |
 | `src/agent/request.c` | The settings file and the request body (JSON by yyjson). |
+| `src/agent/toolrun.c` | The tools' declarations; one call from its arguments to its result and card. |
 | `src/agent/edit.c` | Propose, apply, undo, the change log. |
 | `src/agent/diff.c` | The unified diff. |
 | `src/agent/paths.c` | Where the agent may write, what a command may read, the secrets to cover. It includes `src/tools.c` to use its path functions. |
 | `src/agent/command.c` | Words and quoting, the classes, the allowlist. |
 | `src/agent/run.c` | The sandbox, the limits, the environment. |
 
-Tests: `agent_screen` (layout, Markdown, cleaning, frames and scrolling, the palettes, the tags without colour, ASCII, the widths, the button rule and the detection of theme, colours and locale), `agent_ui` (the chat screen under a pseudo-terminal against the stand-in server: replies, folding, `/theme`, `NO_COLOR`, ASCII by flag and locale, an unreadable `AGENTS.md`, a model name with bad bytes, stop, keys, scrolling, resize also while a reply stalls, hostile text from a server of the test, and the terminal restored after leaving or a signal), `agent_mux_tmux` and `agent_mux_screen` (the table under Inside tmux and GNU screen; each is skipped, with the reason, where its program is not installed), `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
+Tests: `agent_screen` (layout, Markdown, cleaning, frames and scrolling, the palettes, the tags without colour, ASCII, the widths, the button rule and the detection of theme, colours and locale), `agent_ui` (the chat screen under a pseudo-terminal against the stand-in server: replies, folding, `/theme`, `NO_COLOR`, ASCII by flag and locale, an unreadable `AGENTS.md`, a model name with bad bytes, stop, keys, scrolling, resize also while a reply stalls, hostile text from a server of the test, and the terminal restored after leaving or a signal), `agent_mux_tmux` and `agent_mux_screen` (the table under Inside tmux and GNU screen; each is skipped, with the reason, where its program is not installed), `agent_tools` (the tool loop against a scripted server of the test that records the requests, and against the stand-in: the cards, what is sent back, refused and outside paths, malformed calls, the round limit, Ctrl+C during a call, cut replies, long and hostile results), `agent_nopython` (the tests that need python3 are skipped, with the reason, where there is none), `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
 
 ### What `agent_edit` covers
 
@@ -361,12 +386,13 @@ The files are compiled as they are, into a library of the agent's own. None was 
 | Source | Used for | Needs |
 |---|---|---|
 | `src/term.c` | Outside text made safe (`term_clean`), raw mode, keys, the restore registry (`term_restore_*`), the window size, cell widths. Its line editor is not used: it has no way to put a text in the box, which the history needs. | `util.c` |
-| `src/tools.c` | Now: the path rules, for writing (`resolve`, `need_of_rel`, `open_beneath`, which are private: the file is compiled inside `src/agent/paths.c`). Next: the read tools (`tools_check`, `tools_execute`, `tools_describe`). A call is given as a `tool_call` (at most 8 arguments, all text), so the server's JSON arguments are to be converted. | `util.c`, `profile.h` |
+| `src/tools.c` | The read tools (`tools_check`, `tools_execute`) and their declarations (`tool_json`), and the path rules for writing (`resolve`, `need_of_rel`, `open_beneath`). The private ones are reached because the file is compiled inside `src/agent/paths.c`. A call is a `tool_call` (at most 8 arguments, all text), so the JSON arguments are converted. | `util.c`, `profile.h` |
 | `src/profile.c` | The settings file (`profile_parse`, `settings_apply`). | `util.c`, `gguf.c` (it refers to GGUF keys), headers of `model.h` |
 | `src/util.c` | `die` and the allocation helpers. | `-msse4.2` (its checksum) |
 | `src/tui.c` | Nothing: the agent has its own screen. | |
 
 Changes that these files need, to be made where the engine is developed:
 
-- `tools.c`: make the path functions public in `tools.h` (resolve a path, the approval it needs, open below the root), so that `paths.c` no longer includes the `.c` file.
+- `tools.c`: make the path functions and the declaration of a tool public in `tools.h`, so that `paths.c` no longer includes the `.c` file.
+- `CMakeLists.txt`: `SLUICE_AGENT` ON by default in the normal build (decided), since the agent's tests need its own targets.
 - `profile.c`: a key for the agent's system prompt (and later its other prompts).

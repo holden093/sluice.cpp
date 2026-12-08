@@ -413,6 +413,8 @@ void view_init(view *v) {
 void view_free(view *v) {
     for (size_t i = 0; i < v->n; i++) {
         free(v->e[i].text);
+        free(v->e[i].title);
+        free(v->e[i].note);
         rows_free(&v->e[i].made);
     }
     free(v->e);
@@ -448,6 +450,53 @@ entry *view_add(view *v, entry_kind kind, const char *text, size_t len) {
     return e;
 }
 
+// The line of a card, and its result when open (at most CARD_LINES of it).
+static void card_rows(entry *e, int width) {
+    const int role = e->failed ? R_ERR : R_OK;
+    const char *mark = !current.colour ? (e->failed ? "[ERR]" : "[OK]") : G(e->failed ? G_FAIL : G_OK);
+    cells l = {0};
+    char part[64];
+    add_cells(&l, G(e->open ? G_OPEN : G_CLOSED), strlen(G(e->open ? G_OPEN : G_CLOSED)), ROLE(R_SECOND));
+    add_cells(&l, " ", 1, 0);
+    add_cells(&l, mark, strlen(mark), current.colour ? ROLE(role) : BOLD);
+    add_cells(&l, " ", 1, 0);
+    char *title = safe_line(e->title ? e->title : "", e->title ? strlen(e->title) : 0);
+    if (title) add_cells(&l, title, strlen(title), 0);
+    free(title);
+    if (e->first_line) {
+        snprintf(part, sizeof part, " (lines %ld%s%ld)", e->first_line, current.ascii ? "-" : "\u2013", e->last_line);
+        add_cells(&l, part, strlen(part), ROLE(R_SECOND));
+    }
+    if (e->note) {
+        snprintf(part, sizeof part, " %s ", G(G_DOT));
+        add_cells(&l, part, strlen(part), ROLE(R_SECOND));
+        char *note = safe_line(e->note, strlen(e->note));
+        if (note) add_cells(&l, note, strlen(note), ROLE(R_SECOND));
+        free(note);
+    }
+    if (e->ms >= 0 && e->first_line) {
+        snprintf(part, sizeof part, " %s %ld ms", G(G_DOT), e->ms);
+        add_cells(&l, part, strlen(part), ROLE(R_SECOND));
+    }
+    wrap(&e->made, &l, width, "", "  ", 0);
+    free(l.c);
+    if (!e->open || !e->len) return;
+    size_t shown = 0;
+    long lines = 0, more = 0;
+    while (shown < e->len && lines < CARD_LINES) {
+        const char *nl = memchr(e->text + shown, '\n', e->len - shown);
+        shown = nl ? (size_t)(nl - e->text) + 1 : e->len;
+        lines++;
+    }
+    for (size_t i = shown; i < e->len; i++) more += e->text[i] == '\n' || i + 1 == e->len;
+    layout_plain(&e->made, e->text, shown, width, "  ", "  ", "dim");
+    if (more) {
+        char cut[96];
+        snprintf(cut, sizeof cut, "%s %ld more lines are not shown here (the model got them)", G(G_DOTS), more);
+        layout_plain(&e->made, cut, strlen(cut), width, "  ", "  ", "warn");
+    }
+}
+
 // the rows of one entry, made again only when something that shows has changed
 static const rows *entry_rows(entry *e, int width) {
     if (e->made.n && e->made_width == width && e->made_len == e->len && e->made_open == e->open &&
@@ -461,6 +510,8 @@ static const rows *entry_rows(entry *e, int width) {
         layout_plain(&e->made, text, e->len, width, first, "  ", "bold");
     } else if (e->kind == ENTRY_REPLY) {
         layout_markdown(&e->made, text, e->len, width);
+    } else if (e->kind == ENTRY_TOOL) {
+        card_rows(e, width);
     } else if (e->kind == ENTRY_NOTE) {
         const int role = tone_role(e->tone);
         *first = 0;
@@ -493,7 +544,9 @@ static const rows *entry_rows(entry *e, int width) {
 }
 
 // a blank row between entries, but not between a reply and its thinking
-static int gap_before(const view *v, size_t i) { return i && v->e[i - 1].kind != ENTRY_THOUGHT; }
+static int gap_before(const view *v, size_t i) {  // a thought belongs to what follows it; cards stand together
+    return i && v->e[i - 1].kind != ENTRY_THOUGHT && !(v->e[i - 1].kind == ENTRY_TOOL && v->e[i].kind == ENTRY_TOOL);
+}
 
 static long total_rows(view *v, int width) {
     long total = 0;
@@ -807,4 +860,17 @@ char *view_frame(view *v, int width, int height, size_t *len) {
     add_s(&f, end);
     *len = f.len;
     return f.failed ? (free(f.p), NULL) : f.p;
+}
+
+entry *view_add_card(view *v, const char *title, const char *note, int failed, long first, long last, long ms,
+                     const char *result, size_t len) {
+    entry *e = view_add(v, ENTRY_TOOL, result, len);
+    if (!e) return NULL;
+    e->title = strdup(title);
+    e->note = note && *note ? strdup(note) : NULL;
+    e->failed = failed;
+    e->first_line = first;
+    e->last_line = last;
+    e->ms = ms;
+    return e;
 }
