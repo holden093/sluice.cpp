@@ -16,15 +16,17 @@ else()
 endif()
 
 # The engine's own sources that the agent uses as they are: the terminal, the read tools with their path rules, and the
-# profile parser (with the GGUF reader that it refers to).
-add_library(sluice_agent_reused STATIC src/util.c src/term.c src/tools.c src/profile.c src/gguf.c)
+# profile parser (with the GGUF reader that it refers to). src/tools.c is compiled inside src/agent/paths.c, which needs
+# its private path functions.
+add_library(sluice_agent_reused STATIC src/util.c src/term.c src/agent/paths.c src/profile.c src/gguf.c)
 target_include_directories(sluice_agent_reused PUBLIC src)
 target_compile_definitions(sluice_agent_reused PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     set_source_files_properties(src/util.c PROPERTIES COMPILE_OPTIONS "-msse4.2")  # util.c's crc32c
 endif()
 
-add_library(sluice_agent_core STATIC src/agent/sse.c src/agent/endpoint.c src/agent/client.c src/agent/request.c)
+add_library(sluice_agent_core STATIC src/agent/sse.c src/agent/endpoint.c src/agent/client.c src/agent/request.c
+    src/agent/diff.c src/agent/edit.c)
 target_include_directories(sluice_agent_core PUBLIC src/agent)
 target_compile_options(sluice_agent_core PRIVATE -Wall -Wextra -Wshadow)
 target_link_libraries(sluice_agent_core PUBLIC sluice_agent_reused ${_agent_vendor})
@@ -39,6 +41,11 @@ target_compile_options(test_agent PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
 target_link_libraries(test_agent PRIVATE sluice_agent_core)
 add_test(NAME agent_unit COMMAND test_agent ${CMAKE_SOURCE_DIR}/src/agent/models ${CMAKE_BINARY_DIR}/agent_unit.profile)
 set_tests_properties(agent_unit PROPERTIES TIMEOUT 120)
+add_executable(test_edit tests/agent/test_edit.c)
+target_compile_options(test_edit PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
+target_link_libraries(test_edit PRIVATE sluice_agent_core)
+add_test(NAME agent_edit COMMAND test_edit ${CMAKE_BINARY_DIR}/agent_edit_work)
+set_tests_properties(agent_edit PROPERTIES TIMEOUT 120)
 # against the server core's stand-in server, which only a server-core build has
 if(TARGET test_api_main)
     add_test(NAME agent_client COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/agent/test_agent_client.py

@@ -12,6 +12,7 @@
 static addr_class classify4(uint32_t a) {  // host byte order
     if (a >> 24 == 127) return ADDR_LOOPBACK;
     if (a >> 24 == 10 || a >> 20 == 0xac1 || a >> 16 == 0xc0a8 || a >> 16 == 0xa9fe) return ADDR_LAN;
+    if (a >> 22 == 0x6440 >> 6) return ADDR_LAN;  // 100.64.0.0/10: carrier-grade NAT, used by Tailscale
     return ADDR_REMOTE;
 }
 

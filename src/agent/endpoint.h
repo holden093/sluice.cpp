@@ -22,8 +22,8 @@ typedef struct {
     int n_addr;
 } endpoint;
 
-// Loopback: 127.0.0.0/8, ::1. LAN: the private and link-local ranges (10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7,
-// fe80::/10). Everything else is remote. An IPv4 address mapped into IPv6 is judged as IPv4.
+// Loopback: 127.0.0.0/8, ::1. LAN: the private and link-local ranges (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10,
+// fc00::/7, fe80::/10). Everything else is remote. An IPv4 address mapped into IPv6 is judged as IPv4.
 addr_class addr_classify(const struct sockaddr *a);
 // url: NULL for $XDG_RUNTIME_DIR/sluice/server.sock, "unix:/path", or "http://HOST[:PORT][/v1]" (port 8080 if not given).
 // A host name is looked up here. 0, or -1 with the reason in err.

@@ -13,7 +13,8 @@
 enum { EXIT_DONE = 0, EXIT_SERVER = 1, EXIT_USAGE = 2, EXIT_CONNECTION = 3, EXIT_CUT = 4, EXIT_INTERRUPTED = 130 };
 
 #define MAX_CALLS 64
-#define MAX_ARGUMENT_BYTES (1 << 20)
+#define MAX_ARGUMENT_BYTES (1 << 20)  // of one call
+#define MAX_KEY_BYTES 511
 
 static const char usage[] =
     "usage: sluice-agent --once PROMPT [options]\n"
@@ -45,6 +46,7 @@ typedef struct {
     int write_failed;
     int at_line_start;
     size_t thought;   // characters of thinking not yet reported
+    const char *over;  // the reply is beyond a limit: it is dropped, and said so
     call calls[MAX_CALLS];
 } output;
 
@@ -93,19 +95,33 @@ static void on_content(void *user, const char *text, size_t len) {
 static void on_tool_call(void *user, int index, const char *id, const char *name, const char *arguments) {
     (void)id;
     output *o = user;
-    if (index < 0 || index >= MAX_CALLS) return;
+    if (o->over) return;
+    if (index < 0 || index >= MAX_CALLS) {
+        o->over = "the reply has more than 64 tool calls (or a call without a usable number)";
+        return;
+    }
     call *c = &o->calls[index];
-    if (name && !c->name) c->name = strdup(name);
+    if (name && !c->name && !(c->name = strdup(name))) o->over = "out of memory for a tool call";
     size_t n = strlen(arguments);
-    if (!n || n > MAX_ARGUMENT_BYTES - c->len) return;
+    if (!n) return;
+    if (n > MAX_ARGUMENT_BYTES - c->len) {
+        o->over = "a tool call's arguments are longer than 1 MiB";
+        return;
+    }
     char *grown = realloc(c->arguments, c->len + n);
-    if (!grown) return;
+    if (!grown) {
+        o->over = "out of memory for a tool call's arguments";
+        return;
+    }
     c->arguments = grown;
     memcpy(c->arguments + c->len, arguments, n);
     c->len += n;
 }
 
-static int on_stop(void *user) { return interrupted || ((output *)user)->write_failed; }
+static int on_stop(void *user) {
+    const output *o = user;
+    return interrupted || o->write_failed || o->over;
+}
 
 // the calls the model asked for; nothing runs them yet
 static void put_calls(output *o) {
@@ -142,14 +158,15 @@ static int number(const char *s, long max, long *out) {
     return 0;
 }
 
-// the first line; the key is never printed
-static int read_key(const char *path, char *key, size_t n) {
+// The first line; the key is never printed. 0, -1 if there is none that can be used, -2 if it is too long.
+static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
     FILE *f = fopen(path, "r");
     if (!f) return -1;
-    int ok = fgets(key, (int)n, f) != NULL;
+    int ok = fgets(key, MAX_KEY_BYTES + 3, f) != NULL;
     fclose(f);
     if (!ok) return -1;
     key[strcspn(key, "\r\n")] = 0;
+    if (strlen(key) > MAX_KEY_BYTES) return -2;
     for (const char *p = key; *p; p++)
         if ((unsigned char)*p <= ' ' || *p == 0x7f) return -1;
     return *key ? 0 : -1;
@@ -188,12 +205,14 @@ int main(int argc, char **argv) {
     }
 
     endpoint ep;
-    char err[600], key[512];
+    char err[600], key[MAX_KEY_BYTES + 3];
     if (endpoint_parse(&ep, url, err, sizeof err)) return wrong(err, "");
     if (ep.remote && !allow_remote)
         return wrong("this is a remote address (not this machine or the local network). The prompt would leave your "
                      "network unencrypted; add --allow-remote if you want that: ", url);
-    if (key_file && read_key(key_file, key, sizeof key)) return wrong("cannot read an API key from ", key_file);
+    int bad_key = key_file ? read_key(key_file, key) : 0;
+    if (bad_key)
+        return wrong(bad_key == -2 ? "the API key is longer than 511 bytes, in " : "cannot read an API key from ", key_file);
     settings st = {0};
     if (settings_file && agent_settings_load(settings_file, &st, err, sizeof err)) return wrong(err, "");
     char *body = agent_request_json(&st, model, prompt, max_tokens);
@@ -214,7 +233,7 @@ int main(int argc, char **argv) {
     free(body);
 
     fold(&out);
-    if (res.status == AG_OK) put_calls(&out);
+    if (res.status == AG_OK && !out.over) put_calls(&out);
     put_line_start(&out);
     for (int i = 0; i < MAX_CALLS; i++) {
         free(out.calls[i].name);
@@ -223,6 +242,10 @@ int main(int argc, char **argv) {
 
     if (out.write_failed) {
         complain("cannot write to the output");
+        return EXIT_SERVER;
+    }
+    if (out.over) {
+        complain(out.over);
         return EXIT_SERVER;
     }
     if (res.status == AG_CANCELLED) {

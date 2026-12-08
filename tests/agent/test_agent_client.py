@@ -186,6 +186,35 @@ def against_fake():
     expect(agent("x", "--url", f.url), 0, "a\u001b[31mb\u009b2J\tc\n")
 
 
+def limits(s, tcp, work):
+    """Nothing is cut short without a word."""
+    one = lambda i, args: {"index": i, "id": "c%d" % i, "function": {"name": "list_dir", "arguments": args}}
+    f = Fake(sse(delta(tool_calls=[one(i, "{}") for i in range(64)]), delta("tool_calls"), "[DONE]"), piece=4096)
+    got = agent("x", "--url", f.url)
+    expect(got, 0)
+    check(got[1].count("[tool call: ") == 64, "64 calls: %d" % got[1].count("[tool call: "))
+    f = Fake(sse(delta(content="text"), delta(tool_calls=[one(i, "{}") for i in range(65)]), delta("tool_calls"), "[DONE]"),
+             piece=4096)
+    expect(agent("x", "--url", f.url), 1, "text\n", ["more than 64 tool calls"])
+    big = "a" * (1 << 20)
+    f = Fake(sse(delta(tool_calls=[one(0, big)]), delta("tool_calls"), "[DONE]"), piece=65536)
+    got = agent("x", "--url", f.url)
+    expect(got, 0)
+    check(len(got[1]) > 1 << 20, "1 MiB of arguments")
+    f = Fake(sse(delta(tool_calls=[one(0, big)]), delta(tool_calls=[{"index": 0, "function": {"arguments": "b"}}]),
+                 delta("tool_calls"), "[DONE]"), piece=65536)
+    expect(agent("x", "--url", f.url), 1, "", ["arguments", "1 MiB"])
+    long_key = work + "/long-key"
+    for length, code in ((511, 1), (512, 2), (4000, 2)):
+        with open(long_key, "w") as out:
+            out.write("k" * length + "\n")
+        got = agent("x", "--url", tcp, "--api-key-file", long_key)
+        expect(got, code, "", ["API key"] + (["511"] if code == 2 else ["HTTP 401"]))
+    with open(long_key, "w") as out:
+        out.write("sk-test-123")  # no newline at the end
+    expect(agent("x", "--url", tcp, "--api-key-file", long_key), 0, "You said: x\n")
+
+
 def main():
     global AGENT, SERVER, MODELS
     AGENT, SERVER, work, MODELS = (os.path.abspath(a) for a in sys.argv[1:5])
@@ -229,6 +258,7 @@ def main():
         p = subprocess.run('"%s" --once "stub:slow=50,2" | head -c 3' % AGENT, shell=True, capture_output=True, timeout=20)
         check(p.stdout == b"t0 " and b"write" in p.stderr, "broken pipe %r" % p)
         against_fake()
+        limits(s, tcp, work)
     finally:
         s.stop()
     print("ok")
