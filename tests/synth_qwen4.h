@@ -286,3 +286,27 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
     free(f1.buf); free(f2.buf);
     if (model_out) *model_out = m; else { free(m->data[0].buf); free(m->data[1].buf); free(m); }
 }
+
+// A stand-alone n-gram table file (as Unsloth's engram file: one tensor, split.no 0, split.count 1). Its bytes differ from the model's own table (another name seeds them).
+typedef struct { int type, width, rows; const char *name, *arch; int ple_ngram; } q4table;
+SQ void q4write_table(const char *path, q4table t) {
+    q4b kv = {0}, h = {0}, data = {0}, out = {0};
+    q4_kvn = 0;
+    if (t.arch) q4kv_str(&kv, "general.architecture", t.arch);
+    if (t.ple_ngram) q4kv_u32(&kv, "qwen4exp.ple.ngram_size", (uint32_t)t.ple_ngram);
+    q4kv_u16(&kv, "split.no", 0);
+    q4kv_u16(&kv, "split.count", 1);
+    q4kv_u32(&kv, "split.tensors.count", 100);
+    uint32_t magic = 0x46554747u;
+    q4put(&h, &magic, 4); q4u32(&h, 3); q4u64(&h, 1); q4u64(&h, (uint64_t)q4_kvn);
+    q4put(&h, kv.buf, kv.n);
+    q4str(&h, t.name ? t.name : "per_layer_token_embd.weight");
+    q4u32(&h, 2); q4u64(&h, (uint64_t)t.width); q4u64(&h, (uint64_t)t.rows); q4u32(&h, (uint32_t)t.type); q4u64(&h, 0);
+    while (h.n % 32) { char z = 0; q4put(&h, &z, 1); }
+    const size_t bytes = q4row(t.type, t.width) * (size_t)t.rows;
+    for (size_t j = 0; j < bytes; j++) { char x = (char)q4byte("a-separate-table", j); q4put(&data, &x, 1); }
+    q4put(&out, h.buf, h.n);
+    q4put(&out, data.buf, data.n);
+    FILE *f = fopen(path, "wb"); assert(f); fwrite(out.buf, 1, out.n, f); fclose(f);
+    free(kv.buf); free(h.buf); free(data.buf); free(out.buf);
+}

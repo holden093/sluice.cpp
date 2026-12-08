@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "arch.h"
 #include "chat.h"
 #include "gguf.h"
 #include "governor.h"
@@ -33,6 +34,7 @@
 typedef struct {
     const char *preset, *system;
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
+    const char *ngram_table; // --ngram-table or the config key: the n-gram table from a file of its own
     int tools_mode, tools_max_calls; const char *tools_root; int interactive, i_given, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib; // --mem-target-gib: -1 not given (the governor is on by default in --tui and -i: auto_mem_target), 0 off
@@ -111,6 +113,8 @@ static void usage(void) {
         "  --grow-background on|off\n"
         "                      --tui (GPU): start with a small expert cache (the idle floor) and\n"
         "                      grow it to its size in the background (default on)\n"
+        "  --ngram-table FILE  models with an n-gram table: read the table from FILE instead of the model's\n"
+        "                      own part file (config key ngram_table)\n"
         "  --prompt-cache FILE reuse the common prefix with the previous run, saved in FILE\n"
         "  --expert-counts FILE\n"
         "                      remember expert use between runs (default FILE.counts\n"
@@ -205,6 +209,7 @@ static args parse_args(int argc, char **argv) {
             a.idle_floor_mib = (size_t)mib;
             a.mgiven |= 1u << CK_IDLE_FLOOR_MIB;
         }
+        else if (!strcmp(s, "--ngram-table")) { a.ngram_table = VAL(); a.mgiven |= 1u << CK_NGRAM_TABLE; }
         else if (!strcmp(s, "--prompt-cache")) a.prompt_cache_path = VAL();
         else if (!strcmp(s, "--expert-counts")) a.counts_path = VAL();
         else if (!strcmp(s, "--preload-mib")) a.preload_mib = (size_t)atoll(VAL());
@@ -277,6 +282,7 @@ static void apply_config(args *a, const cfgvals *cv) {
     if (FREE(CK_GROW_BACKGROUND)) a->grow_bg = cv->v[CK_GROW_BACKGROUND].num != 0;
     if (FREE(CK_PRELOAD_HOT)) a->preload_hot = cv->v[CK_PRELOAD_HOT].num != 0;
     if (FREE(CK_TUI_MOUSE)) a->tui_mouse = cv->v[CK_TUI_MOUSE].num != 0;
+    if (FREE(CK_NGRAM_TABLE)) a->ngram_table = cv->v[CK_NGRAM_TABLE].str;
     if (a->interactive) { // these keys mean something only in -i and --tui; a one-shot run ignores them (its flags are an error there)
         const int tk = a->tui ? CK_TOOLS : CK_TOOLS_I;
         if (cv->v[tk].set && !(a->mgiven & (1u << CK_TOOLS))) a->tools_mode = !strcmp(cv->v[tk].str, "off") ? 1 : !strcmp(cv->v[tk].str, "ask") ? 2 : 3;
@@ -722,15 +728,27 @@ int main(int argc, char **argv) {
     if (a.tui && tui_refuse()) return 1; // before the model file is opened
 
     double t0 = now_sec();
-    gguf *g = gguf_open(a.model);
+    gguf *first = gguf_open_first(a.model); // the metadata says which model this is, before its other files are chosen
     if (cfg_file) { // the [model NAME] sections apply once the GGUF says which model this is
         char names[3][512];
-        const int n_names = profile_model_names(g, names);
+        const int n_names = profile_model_names(first, names);
         cfgvals_free(&cv);
         config_effective(cfg_file, (const char(*)[512])names, n_names, &cv);
         apply_config(&a, &cv);
         a.cfg = &cv;
     }
+    if (a.ngram_table) {
+        char why[256];
+        const arch_desc *arch = arch_from_gguf(first, why, sizeof why);
+        if (arch && !arch->ngram_table) { // a config line meant for another model must not stop this one
+            if (a.mgiven & (1u << CK_NGRAM_TABLE)) die("--ngram-table: the model %s has no n-gram table", a.model);
+            fprintf(stderr, "sluice: ngram_table %s ignored: the model has no n-gram table\n", a.ngram_table);
+            a.ngram_table = NULL;
+        }
+    }
+    gguf_close(first);
+    gguf *g = gguf_open_with(a.model, a.ngram_table);
+    if (g->table) fprintf(stderr, "sluice: n-gram table %s\n", g->table);
     if (a.n_threads < 0) a.n_threads = a.gpu && gpu_backend_present() ? GPU_DEFAULT_THREADS : CPU_DEFAULT_THREADS; // not given by -t or the config key `threads`: 4 only when the GPU backend decodes (not with --cpu, not in a CPU-only build)
     const int auto_gov = a.mem_target_gib < 0;
     if (auto_gov) a.mem_target_gib = auto_mem_target(&a, &cv);

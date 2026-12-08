@@ -2,7 +2,30 @@
 
 ## Run Qwen4 (qwen4exp)
 
-Qwen4-35B-A3B runs on the CPU only. Start it with `--cpu` (the GPU path refuses it: "its hyper-connection layers have no GPU kernels yet"), for example `sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --cpu -c 20000 -p "..."`; the second file (`-00002-of-00002.gguf`, the n-gram table) must be next to the first. The context can be as long as `-c` allows: from 2,051 tokens on the sparse-attention indexer chooses the cells each attention layer reads (generation is no slower per token from 8K to 20K than at 2K: 2,051 cells at most, plus the indexer's 2.6 ms). The prompt takes about 33 tokens a second on the CPU, so 20,000 tokens take 10 minutes. The n-gram table is read from the SSD, 16 reads of 4 KiB for each token, and is not kept in memory. [docs/models/qwen4.md](../models/qwen4.md) has the status.
+Qwen4-35B-A3B runs on the CPU only. Start it with `--cpu` (the GPU path refuses it: "its hyper-connection layers have no GPU kernels yet"), for example `sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --cpu -c 20000 -p "..."`; the second file (`-00002-of-00002.gguf`, the n-gram table) must be next to the first, unless you name another table file ([the n-gram table](#the-n-gram-table)). The context can be as long as `-c` allows: from 2,051 tokens on the sparse-attention indexer chooses the cells each attention layer reads (generation is no slower per token from 8K to 20K than at 2K: 2,051 cells at most, plus the indexer's 2.6 ms). The prompt takes about 33 tokens a second on the CPU, so 20,000 tokens take 10 minutes. The n-gram table is read from the SSD, 16 reads of 4 KiB for each token, and is not kept in memory. [docs/models/qwen4.md](../models/qwen4.md) has the status.
+
+### The n-gram table
+
+Qwen4 reads an n-gram table from the SSD, a few rows for each token. By default it is the model's second file (`-00002-of-00002.gguf`). `--ngram-table FILE` reads another table file instead. The second file is then not needed.
+
+Each model goes with its publisher's table ([supported files](../models/supported-files.md)). For the Unsloth model, Unsloth's BF16 table is recommended (38 GiB; its measured quality equals that of the 10.7 GiB part 2 within uncertainty):
+
+```sh
+sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --cpu --ngram-table models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf -p "..."
+```
+
+To keep that choice, put it in your own [config file](settings.md#the-config-file-settings-once), in the section of that model, with the full path:
+
+```
+[model NAME]
+ngram_table = /full/path/models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf
+```
+
+`NAME` is a name of the model as [per-model sections](settings.md#per-model-sections) describes it. A key at the top level also works: models without an n-gram table print a note and ignore it.
+
+- sluice prints `sluice: n-gram table FILE` at the start when a separate table is used.
+- A file that does not match the model is refused: `the n-gram table FILE does not match the model MODEL: ...`. sluice checks the tensor name, the number type, the row width and the row count, and any other model setting that the table file carries. The published table files carry no hash settings, so a table of the right shape from another model family cannot be told apart.
+- A `--prompt-cache` file made with one table is refused with another (`made for another model file`).
 
 ## Use the prompt cache
 

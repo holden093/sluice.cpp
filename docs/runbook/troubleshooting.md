@@ -76,6 +76,8 @@ Symptoms: `sycl_kernels` or `reference_gpu` fail, `sycl_gpu` stops with `UR_RESU
 | `error: --preload-mib needs --expert-counts or --prompt-cache` | `--preload-mib` has no counts file. | Add one of them. |
 | `error: --bench-fill-context makes results meaningless, so it cannot be used with --dump-*` | Incompatible options. | Drop one. |
 | `error: --draft-max N is above the limit of 62: ...` | Verify batches are at most 63 rows (the current token plus up to 62 drafts). Drafting more is not supported. | Use `--draft-max` 62 or less (1 is the useful value on code). |
+| `error: ... the n-gram table FILE does not match the model MODEL: ...` | The file named by `--ngram-table` or `ngram_table` is not a table for this model. | Name the table of the model's publisher ([the n-gram table](running.md#the-n-gram-table)), or drop the setting. |
+| `error: --ngram-table: the model X has no n-gram table` | The model reads no n-gram table. | Drop the flag. |
 | `error: --draft-max needs a model with one MTP block, found N` | The model has no single MTP block. | Use the tested model, or drop `--draft-max`. |
 | `error: --draft-max needs draft operations, which architecture X does not have (use --draft-max 0)` | The model's architecture has no draft operations (no drafting). | Drop `--draft-max`. The model decodes without drafting. |
 | `warning: mlock2 failed (<reason>), memory can be swapped` | The locked-memory limit is too low. | Raise the limit with `ulimit -l`, or accept swapping. |

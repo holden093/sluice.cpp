@@ -244,6 +244,22 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
     uint64_t rows = 0;
     for (int h = 0; h < p->q4.ple_n_heads; h++)
         if (p->q4.ple_off[h] + p->q4.ple_vocab[h] > rows) rows = p->q4.ple_off[h] + p->q4.ple_vocab[h];
+    if (g->table && !c.err[0]) { // a separate table file (--ngram-table): its own message, naming both files
+        const char *name = NAME(0, ARCH_T_PLE_TABLE);
+        const gguf_tensor *tb = gguf_find_tensor(g, name);
+        const char *model_path = gguf_part_path(g, 0);
+        const uint64_t padded = (rows + 511) / 512 * 512; // the published tables pad the rows the hash can reach to a multiple of 512
+        if (!tb || strcmp(gguf_part_path(g, tb->part), g->table))
+            snprintf(err, errsz, "the n-gram table %s does not match the model %s: it has no tensor %s", g->table, model_path, name);
+        else if (tb->type != T_IQ4_NL && tb->type != T_BF16)
+            snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows are type %s, not IQ4_NL or BF16", g->table, model_path, type_name(tb->type));
+        else if (tb->ne[0] != p->q4.ple_row)
+            snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows have %lld values, the model's %d", g->table, model_path, (long long)tb->ne[0], p->q4.ple_row);
+        else if ((uint64_t)tb->ne[1] < rows || (uint64_t)tb->ne[1] > padded)
+            snprintf(err, errsz, "the n-gram table %s does not match the model %s: it has %lld rows, the model's hash needs %llu to %llu", g->table, model_path, (long long)tb->ne[1], (unsigned long long)rows,
+                     (unsigned long long)padded);
+        if (err[0]) return 0;
+    }
     want(&c, NAME(0, ARCH_T_PLE_TABLE), 2, p->q4.ple_row, 0, 0, (const uint32_t[]){T_IQ4_NL, T_BF16, 0xffffffffu}, 1, 3);
     if (!c.err[0]) {
         const gguf_tensor *tb = gguf_find_tensor(g, NAME(0, ARCH_T_PLE_TABLE));
@@ -320,8 +336,8 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
         return 0;
     }
     if (report)
-        fprintf(report, "qwen4exp: %d tensors in %d file(s); resident %.2f GiB (of which the MTP block %.2f GiB with its experts), routed experts %.2f GiB (streamed), token_embd %.2f GiB (rows read), n-gram table %.2f GiB (rows read, part 2)\n",
-                c.n_seen, g->n_parts, (double)c.bytes_resident / (1 << 30), (double)c.bytes_mtp / (1 << 30), (double)c.bytes_experts / (1 << 30), (double)c.bytes_embd / (1 << 30), (double)c.bytes_table / (1 << 30));
+        fprintf(report, "qwen4exp: %d tensors in %d file(s); resident %.2f GiB (of which the MTP block %.2f GiB with its experts), routed experts %.2f GiB (streamed), token_embd %.2f GiB (rows read), n-gram table %.2f GiB (rows read, %s)\n",
+                c.n_seen, g->n_parts, (double)c.bytes_resident / (1 << 30), (double)c.bytes_mtp / (1 << 30), (double)c.bytes_experts / (1 << 30), (double)c.bytes_embd / (1 << 30), (double)c.bytes_table / (1 << 30), g->table ? "from the separate table file" : "part 2");
     return 1;
 }
 
@@ -339,4 +355,5 @@ const arch_desc arch_qwen4exp = {
     .extra = &q4_extra_ops,
     .draft = &draft_mtp_hc_ops,
     .cpu_only_file = cpu_only_file,
+    .ngram_table = 1,
 };

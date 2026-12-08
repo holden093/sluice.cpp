@@ -179,55 +179,121 @@ static char *part_name(const char *path, int k, int n) {
     return out;
 }
 
-gguf *gguf_open(const char *path) {
+// Bytes of a metadata value as it is in the file.
+static size_t kv_bytes(const gguf_kv *kv) {
+    if (kv->type == 8) {
+        uint64_t n;
+        memcpy(&n, kv->data, 8);
+        return 8 + (size_t)n;
+    }
+    if (kv->type != 9) return scalar_size(kv->type);
+    if (kv->el_type != 8) return scalar_size(kv->el_type) * (size_t)kv->n;
+    const uint8_t *p = kv->data;
+    for (uint64_t i = 0; i < kv->n; i++) {
+        uint64_t n;
+        memcpy(&n, p, 8);
+        p += 8 + n;
+    }
+    return (size_t)(p - kv->data);
+}
+
+// Frees a gguf whose tensor names may have moved to another one.
+static void free_one(gguf *g, int free_names) {
+    for (int i = 0; i < g->n_kv; i++) free((void *)g->kv[i].key);
+    if (free_names)
+        for (int i = 0; i < g->n_tensors; i++) free((void *)g->tensors[i].name);
+    free(g->kv);
+    free(g->tensors);
+    free(g->header);
+    free(g);
+}
+
+static int same_tensors(const gguf *a, const gguf *b) {
+    if (a->n_tensors != b->n_tensors) return 0;
+    for (int i = 0; i < a->n_tensors; i++)
+        if (!gguf_find_tensor(b, a->tensors[i].name)) return 0;
+    return 1;
+}
+
+gguf *gguf_open_first(const char *path) {
     gguf *g = open_one(path);
     g->part_path = xcalloc(1, sizeof *g->part_path);
     g->part_size = xcalloc(1, sizeof *g->part_size);
     g->part_path[0] = xstrdup(path);
     g->part_size[0] = g->file_size;
+    return g;
+}
+
+gguf *gguf_open_with(const char *path, const char *table) {
+    gguf *g = gguf_open_first(path);
     const int count = kv_int(g, "split.count", 1);
-    if (count <= 1) return g;
+    if (count <= 1) {
+        if (table) die("the n-gram table %s does not match the model %s: the model is one file and has no part that a table file could stand in for", table, path);
+        return g;
+    }
     const int no = kv_int(g, "split.no", 0);
     if (no != 0) die("%s is part %d of %d of a split model: open the first part (-00001-of-%05d.gguf)", path, no + 1, count, count);
     char *probe = part_name(path, 0, count);
     if (!probe) die("%s belongs to a split model of %d files but its name is not <name>-00001-of-%05d.gguf: the other parts cannot be found", path, count, count);
     free(probe);
+    gguf *tab = table ? open_one(table) : NULL;
+    for (int i = 0; tab && i < tab->n_kv; i++) {
+        const gguf_kv *a = &tab->kv[i], *b = gguf_find_kv(g, a->key);
+        if (strncmp(a->key, "split.", 6) && b && (a->type != b->type || kv_bytes(a) != kv_bytes(b) || memcmp(a->data, b->data, kv_bytes(a))))
+            die("the n-gram table %s does not match the model %s: they disagree on %s", table, path, a->key);
+    }
+    int used = 0;
     g->n_parts = count;
     g->part_path = grow_(g->part_path, (size_t)count * sizeof *g->part_path);
     g->part_size = grow_(g->part_size, (size_t)count * sizeof *g->part_size);
     int total = g->n_tensors;
     for (int k = 1; k < count; k++) {
         char *sp = part_name(path, k, count);
-        if (access(sp, R_OK)) die("the model is split in %d files and part %d is missing: cannot open %s", count, k + 1, sp);
-        gguf *s = open_one(sp);
-        if (kv_int(s, "split.count", 1) != count) die("%s says it is one of %d files, the first part says %d", sp, kv_int(s, "split.count", 1), count);
-        if (kv_int(s, "split.no", -1) != k) die("%s has split.no %d, expected %d", sp, kv_int(s, "split.no", -1), k);
-        if (kv_int(s, "split.tensors.count", -1) != kv_int(g, "split.tensors.count", -2)) die("%s and the first part disagree on split.tensors.count", sp);
+        const int readable = !access(sp, R_OK);
+        gguf *s = readable ? open_one(sp) : NULL;
+        // the table file stands in for the part with the same tensors, or for a part that is not there
+        const int replaced = tab && !used && (!s || same_tensors(s, tab));
+        if (!s && !replaced) die("the model is split in %d files and part %d is missing: cannot open %s", count, k + 1, sp);
+        if (replaced) {
+            if (s) free_one(s, 1);
+            s = tab;
+            used = 1;
+            g->table = xstrdup(table);
+            g->table_hash = gguf_identity(tab);
+            free(sp);
+            sp = xstrdup(table);
+        } else {
+            if (kv_int(s, "split.count", 1) != count) die("%s says it is one of %d files, the first part says %d", sp, kv_int(s, "split.count", 1), count);
+            if (kv_int(s, "split.no", -1) != k) die("%s has split.no %d, expected %d", sp, kv_int(s, "split.no", -1), k);
+            if (kv_int(s, "split.tensors.count", -1) != kv_int(g, "split.tensors.count", -2)) die("%s and the first part disagree on split.tensors.count", sp);
+        }
         g->tensors = grow_(g->tensors, (size_t)(g->n_tensors + s->n_tensors) * sizeof *g->tensors);
         for (int i = 0; i < s->n_tensors; i++) {
             gguf_tensor t = s->tensors[i];
             t.part = k;
-            if (gguf_find_tensor(g, t.name)) die("tensor %s is in more than one part of the model", t.name);
+            if (gguf_find_tensor(g, t.name)) die("tensor %s is in more than one part of the model%s%s", t.name, g->table ? ", counting the table file " : "", g->table ? g->table : "");
             g->tensors[g->n_tensors++] = t;
         }
         total += s->n_tensors;
         g->part_path[k] = sp;
         g->part_size[k] = s->file_size;
-        for (int i = 0; i < s->n_kv; i++) free((void *)s->kv[i].key);
-        free(s->kv);
-        free(s->tensors); // the names now belong to g
-        free(s->header);
-        free(s);
+        free_one(s, 0); // the names now belong to g
     }
+    if (tab && !used)
+        die("the n-gram table %s does not match the model %s: it holds %s, which no part file of the model holds alone", table, path, tab->n_tensors ? tab->tensors[0].name : "no tensor");
     const int want = kv_int(g, "split.tensors.count", -1);
-    if (want >= 0 && total != want) die("the %d parts hold %d tensors, split.tensors.count says %d", count, total, want);
+    if (want >= 0 && total != want)
+        die("the %d parts hold %d tensors, split.tensors.count says %d%s%s", count, total, want, g->table ? "; with the table file " : "", g->table ? g->table : "");
     return g;
 }
+
+gguf *gguf_open(const char *path) { return gguf_open_with(path, NULL); }
 
 void gguf_close(gguf *g) {
     for (int i = 0; i < g->n_parts; i++) free(g->part_path[i]);
     free(g->part_path);
     free(g->part_size);
+    free(g->table);
     for (int i = 0; i < g->n_kv; i++) free((void *)g->kv[i].key);
     for (int i = 0; i < g->n_tensors; i++) free((void *)g->tensors[i].name);
     free(g->kv);
@@ -288,5 +354,6 @@ void gguf_string_array(const gguf_kv *kv, const uint8_t **out) {
 uint64_t gguf_identity(const gguf *g) {
     uint64_t h = 0xcbf29ce484222325ull ^ g->file_size;
     for (size_t i = 0; i < g->header_size; i++) h = (h ^ g->header[i]) * 0x100000001b3ull;
+    if (g->table) h = (h ^ g->table_hash) * 0x100000001b3ull; // another table gives other states: a prompt cache made without it must not be reused
     return h;
 }

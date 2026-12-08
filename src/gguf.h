@@ -37,6 +37,8 @@ typedef struct {
     int n_parts;     // files of the model: 1, or split.count (the -00001-of-0000N naming); the tensors of all of them are in tensors[]
     char **part_path; // [n_parts] the path of each file
     uint64_t *part_size; // [n_parts]
+    char *table;          // a file given to gguf_open_with that stands in for one part, or NULL
+    uint64_t table_hash;  // of that file's header and size
 } gguf;
 
 // Bytes of one row of n elements. Aborts on an unsupported type.
@@ -45,6 +47,11 @@ size_t gguf_row_bytes(uint32_t type, int64_t n);
 // Opens a model file. A split model (split.count above 1) is opened by its first part, named <base>-00001-of-0000N.gguf: the other parts are found beside it,
 // checked (split.no, split.count, the sum of split.tensors.count) and their tensors added with part set. A missing or wrong part is a die() naming the file.
 gguf *gguf_open(const char *path);
+// The same, with `table` standing in for the part file that holds the same tensors (a separate n-gram table): that part may then be missing. The table file's own
+// split keys are ignored; any other key it has must equal the model's. A table that stands in for no part, or contradicts the model, is a die() naming both files.
+gguf *gguf_open_with(const char *path, const char *table);
+// The opened file alone, without the other parts of a split model: for its metadata.
+gguf *gguf_open_first(const char *path);
 // The path of part k (0: the opened file).
 const char *gguf_part_path(const gguf *g, int k);
 void gguf_close(gguf *g);

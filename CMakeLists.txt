@@ -487,3 +487,6 @@ include(cmake/q4_7c.cmake)
 
 # Q4.8: the GPU matrix kernels of the Qwen4 types (cmake/q4_8.cmake).
 include(cmake/q4_8.cmake)
+
+# Q4.8c: a separate n-gram table file (cmake/q4_8c.cmake).
+include(cmake/q4_8c.cmake)

@@ -24,7 +24,8 @@ static void load_model(const char *path);
 static void load_model_mtp(const char *path);
 static void table_rows(const char *path);
 static void gsq_run(const char *path);
-static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"table_rows", table_rows}, {"gsq_run", gsq_run}};
+static void table_load(const char *spec);
+static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"table_rows", table_rows}, {"gsq_run", gsq_run}, {"table_load", table_load}};
 
 // Runs fn in a child; returns the exit status and the child's stderr (at most cap bytes) in out.
 static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t cap) {
@@ -114,6 +115,28 @@ static void gsq_run(const char *path) {
         model_free(m);
     }
     fprintf(stderr, "gsq run ok\n");
+    _exit(0);
+}
+
+// spec "model|table": opens the model with that n-gram table, loads it and checks that a row the reader returns is the table file's row.
+static void table_load(const char *spec) {
+    char model_path[512];
+    snprintf(model_path, sizeof model_path, "%s", spec);
+    char *table = strchr(model_path, '|');
+    *table++ = 0;
+    gguf *g = gguf_open_with(model_path, table);
+    model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 2};
+    model *m = model_load(model_path, g, &p);
+    const gguf_tensor *t = gguf_find_tensor(g, "per_layer_token_embd.weight");
+    const size_t rb = gguf_row_bytes(t->type, t->ne[0]);
+    const int64_t rows[2] = {17, 4000};
+    uint8_t *got = xmalloc(2 * rb);
+    char err[128];
+    if (!m->ple_rd || ple_reader_get(m->ple_rd, m->pool, rows, 2, got, err, sizeof err)) die("the table reader");
+    for (int r = 0; r < 2; r++)
+        for (size_t j = 0; j < rb; j++)
+            if (got[(size_t)r * rb + j] != q4byte("a-separate-table", (size_t)rows[r] * rb + j)) die("row %lld is not the separate table's", (long long)rows[r]);
+    fprintf(stderr, "separate table ok: type %u, identity %llu\n", t->type, (unsigned long long)gguf_identity(g));
     _exit(0);
 }
 
@@ -291,6 +314,44 @@ int main(int argc, char **argv) {
         CHECK(ok, "the descriptor refuses the types of the GSQ file: %s", err);
         const int rc = in_child(gsq_run, path, out, sizeof out);
         CHECK(rc == 0 && strstr(out, "gsq run ok"), "the GSQ-like model: %d %s", rc, out);
+    }
+
+    // ---- the n-gram table from a file of its own (--ngram-table)
+    {
+        q4write(work, "tab", &(q4opts){0}, path, NULL);
+        char table[512], spec[1100];
+        const q4table good = {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS};
+        snprintf(table, sizeof table, "%s/table-good.gguf", work);
+        q4write_table(table, good);
+        snprintf(spec, sizeof spec, "%s|%s", path, table);
+        int rc = in_child(table_load, spec, out, sizeof out);
+        CHECK(rc == 0 && strstr(out, "separate table ok: type 30"), "a BF16 table in place of part 2: %d %s", rc, out);
+        gguf *plain = gguf_open(path);
+        char want_not[64];
+        snprintf(want_not, sizeof want_not, "identity %llu\n", (unsigned long long)gguf_identity(plain));
+        CHECK(!strstr(out, want_not), "the model's identity (prompt cache, expert counts) does not change with another table");
+        gguf_close(plain);
+        unlink(path_of("tab", 2, 2));
+        rc = in_child(table_load, spec, out, sizeof out);
+        CHECK(rc == 0 && strstr(out, "separate table ok"), "without the part-2 file: %d %s", rc, out);
+
+        q4write(work, "tab", &(q4opts){0}, path, NULL);
+        const struct { const char *what; q4table t; const char *msg; } bad[] = {
+            {"a narrower table", {.type = 30, .width = 64, .rows = Q4S_PLE_ROWS}, "64 values"},
+            {"fewer rows", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS - 100}, "rows"},
+            {"more rows", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS + 100}, "rows"},
+            {"a type the table cannot have", {.type = 8, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS}, "type Q8_0"},
+            {"another tensor", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .name = "token_embd.weight"}, "token_embd.weight"},
+            {"another architecture", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .arch = "qwen35moe"}, "general.architecture"},
+            {"other hash parameters", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .ple_ngram = 4}, "qwen4exp.ple.ngram_size"},
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            snprintf(table, sizeof table, "%s/table-bad%zu.gguf", work, i);
+            q4write_table(table, bad[i].t);
+            snprintf(spec, sizeof spec, "%s|%s", path, table);
+            rc = in_child(table_load, spec, out, sizeof out);
+            CHECK(rc == 1 && strstr(out, bad[i].msg) && strstr(out, table) && strstr(out, path), "%s is refused naming both files: %d %s", bad[i].what, rc, out);
+        }
     }
 
     if (argc == 3) { // the real model: opens both parts, the descriptor accepts every tensor, the load reports its memory

@@ -185,6 +185,7 @@ Keys at the top level:
 | `mem_target_gib` | `--mem-target-gib` | a number from 0 (off) to 1048576 |
 | `idle_release` | `--idle-release` | seconds without input before the expert cache is given back in `--tui` and `-i`: a number from 0 (never) to 1048576. Default 300 |
 | `idle_floor_mib` | `--idle-floor-mib` | MiB that the cache keeps while released. 0 (default): the smallest possible size |
+| `ngram_table` | `--ngram-table` | Qwen4 only: the full path of the n-gram table file to read instead of the model's second part (`~` is not expanded). Best in a `[model NAME]` section ([the n-gram table](running.md#the-n-gram-table)) |
 | `preload_hot` | `--preload-hot on\|off` | `--tui` and `-i` on the GPU: fill the cache from the hot list while the prompt waits (default on when `profiles/<arch>.hotlist` exists) |
 | `grow_background` | `--grow-background on\|off` | `--tui` and `-i` on the GPU: start with a small cache (the idle floor) and grow it in the background (default on) |
 | `tools` | `--tools` with `--tui` | `off`, `ask` or `auto` |
@@ -220,7 +221,7 @@ The names of these keys are the flag names with `_` for `-` and without the dash
 
 From the lowest to the highest: built-in < architecture profile < GGUF `general.sampling.*` < per-model profile < the preset that the config names with `preset` < config file (top level, then the matching `[model NAME]` section) < preset chosen with `-P` or `/preset` < flags.
 
-- The machine keys (`ctx`, `batch`, `threads`, `device`, `mem_target_gib`, the tool keys, the mouse key, `status`, `model`) have no profile layer. A flag beats the config.
+- The machine keys (`ctx`, `batch`, `threads`, `device`, `mem_target_gib`, `ngram_table`, the tool keys, the mouse key, `status`, `model`) have no profile layer. A flag beats the config.
 - `-P` (or `/preset`) becomes the preset that the output shows, and it sits above the config. It decides every key that it sets. For the keys that neither it nor the own values of the config set, the preset that the config names still applies. Flags win over all.
 - `--preset` (it also prints at start when the config names a preset) and `/settings` print a config value as `<- config FILE:LINE`.
 - `/preset NAME` in `-i` and `--tui` resolves all of this again, so the config keeps its values for the keys that the new preset does not set.

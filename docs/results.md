@@ -470,3 +470,16 @@ GSQ against Unsloth, with two uncertainties of the difference (the two ± added 
 |---|---|---|---|
 | prose | GSQ worse (0.118 against 0.070) | equal within uncertainty (1.023 against 1.007) | GSQ worse (86.9% against 89.6%) |
 | code | GSQ worse (0.062 against 0.035) | equal within uncertainty (1.007 against 0.997) | equal within uncertainty (94.6% against 95.1%) |
+
+### Qwen4 n-gram table: IQ4_NL against BF16 (Q4.8c)
+
+The same llama.cpp method, texts, flags and Q8_0 base as the section above (the base files came out byte-identical). The model is Unsloth's UD-IQ4_XS part 1; only the table differs. llama.cpp read Unsloth's BF16 table from a copy whose three split-file header keys were changed so that it counts as part 2; the data was Unsloth's.
+
+| Text | Unsloth UD-IQ4_XS with | PPL ratio to Q8_0 | KL mean | KL median | KL 99% | KL max | Same top token |
+|---|---|---|---|---|---|---|---|
+| prose | its IQ4_NL table (Q4.7d) | 1.0070 ± 0.0062 | 0.0697 ± 0.0024 | 0.0216 | 0.783 | 4.50 | 89.58 ± 0.39% |
+| prose | Unsloth's BF16 table | 1.0068 ± 0.0060 | 0.0706 ± 0.0025 | 0.0218 | 0.872 | 5.47 | 89.61 ± 0.39% |
+| code | its IQ4_NL table (Q4.7d) | 0.9965 ± 0.0052 | 0.0350 ± 0.0019 | 0.0013 | 0.540 | 3.83 | 95.11 ± 0.34% |
+| code | Unsloth's BF16 table | 0.9965 ± 0.0053 | 0.0380 ± 0.0021 | 0.0013 | 0.562 | 2.32 | 94.91 ± 0.34% |
+
+On both texts the two tables are equal within uncertainty in mean KL, PPL ratio and same top token. Median, 99% and maximum have no uncertainty.
