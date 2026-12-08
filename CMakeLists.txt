@@ -1,10 +1,14 @@
 cmake_minimum_required(VERSION 3.20)
 
 # Only the engine-independent server core and its tests (no oneAPI, no engine sources): cmake/server_core.cmake.
+option(SLUICE_AGENT "Also build sluice-agent, the coding agent that talks to sluice-server (cmake/agent.cmake)" OFF)
 option(SLUICE_SERVER_CORE_ONLY "Build only the server core (src/server/) and its tests, without the engine" OFF)
 if(SLUICE_SERVER_CORE_ONLY)
     project(sluice C)
     include(cmake/server_core.cmake)
+    if(SLUICE_AGENT)
+        include(cmake/agent.cmake)
+    endif()
     return()
 endif()
 
@@ -492,3 +496,7 @@ include(cmake/q4_7b.cmake)
 
 # Q4.7c: the GSQ file against its reference oracle (cmake/q4_7c.cmake).
 include(cmake/q4_7c.cmake)
+
+if(SLUICE_AGENT)
+    include(cmake/agent.cmake)
+endif()

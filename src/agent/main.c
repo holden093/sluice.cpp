@@ -1,0 +1,241 @@
+// sluice-agent, so far: one prompt, one streamed reply (--once). docs/dev/agent.md.
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "client.h"
+#include "request.h"
+#include "term.h"
+
+enum { EXIT_DONE = 0, EXIT_SERVER = 1, EXIT_USAGE = 2, EXIT_CONNECTION = 3, EXIT_CUT = 4, EXIT_INTERRUPTED = 130 };
+
+#define MAX_CALLS 64
+#define MAX_ARGUMENT_BYTES (1 << 20)
+
+static const char usage[] =
+    "usage: sluice-agent --once PROMPT [options]\n"
+    "Sends PROMPT to a sluice server (or another OpenAI-style server) and writes the reply to standard output.\n"
+    "  --url URL             http://HOST[:PORT] or unix:/path; default $XDG_RUNTIME_DIR/sluice/server.sock\n"
+    "  --allow-remote        permit an address outside this machine and the local network (not encrypted)\n"
+    "  --api-key-file FILE   the server's API key, from the first line of FILE (TCP only)\n"
+    "  --model NAME          the model to ask for (default sluice)\n"
+    "  --settings FILE       per-model settings (the format of sluice's profiles)\n"
+    "  --max-tokens N        the longest reply\n"
+    "  --timeout SECONDS     give up after this long without a byte from the server (default 600)\n"
+    "Exit status: 0 done; 1 the server reported an error, or the output failed; 2 wrong use; 3 no server, or the reply\n"
+    "was lost; 4 the reply was cut short; 130 cancelled with Ctrl-C.\n";
+
+static volatile sig_atomic_t interrupted;
+
+static void on_signal(int sig) {
+    (void)sig;
+    interrupted = 1;
+}
+
+typedef struct {
+    char *name, *arguments;
+    size_t len;
+} call;
+
+typedef struct {
+    int tty;          // standard output is a terminal: the server's text is made safe for it
+    int write_failed;
+    int at_line_start;
+    size_t thought;   // characters of thinking not yet reported
+    call calls[MAX_CALLS];
+} output;
+
+static void put(output *o, const char *s, size_t n) {
+    if (!n || o->write_failed) return;
+    if (fwrite(s, 1, n, stdout) != n || fflush(stdout)) o->write_failed = 1;
+    o->at_line_start = s[n - 1] == '\n';
+}
+
+// text from the server
+static void put_text(output *o, const char *s, size_t n, int multiline) {
+    if (!o->tty) {
+        put(o, s, n);
+        return;
+    }
+    char *safe = term_clean(s, n, multiline, 0);
+    put(o, safe, strlen(safe));
+    free(safe);
+}
+
+static void put_line_start(output *o) {
+    if (!o->at_line_start) put(o, "\n", 1);
+}
+
+// the thinking is folded into one line
+static void fold(output *o) {
+    if (!o->thought) return;
+    char line[64];
+    int n = snprintf(line, sizeof line, "[thinking, folded: %zu characters]\n", o->thought);
+    o->thought = 0;
+    put_line_start(o);
+    put(o, line, (size_t)n);
+}
+
+static void on_reasoning(void *user, const char *text, size_t len) {
+    output *o = user;
+    for (size_t i = 0; i < len; i++) o->thought += ((unsigned char)text[i] & 0xc0) != 0x80;
+}
+
+static void on_content(void *user, const char *text, size_t len) {
+    output *o = user;
+    fold(o);
+    put_text(o, text, len, 1);
+}
+
+static void on_tool_call(void *user, int index, const char *id, const char *name, const char *arguments) {
+    (void)id;
+    output *o = user;
+    if (index < 0 || index >= MAX_CALLS) return;
+    call *c = &o->calls[index];
+    if (name && !c->name) c->name = strdup(name);
+    size_t n = strlen(arguments);
+    if (!n || n > MAX_ARGUMENT_BYTES - c->len) return;
+    char *grown = realloc(c->arguments, c->len + n);
+    if (!grown) return;
+    c->arguments = grown;
+    memcpy(c->arguments + c->len, arguments, n);
+    c->len += n;
+}
+
+static int on_stop(void *user) { return interrupted || ((output *)user)->write_failed; }
+
+// the calls the model asked for; nothing runs them yet
+static void put_calls(output *o) {
+    for (int i = 0; i < MAX_CALLS; i++) {
+        const call *c = &o->calls[i];
+        if (!c->name) continue;
+        put_line_start(o);
+        put(o, "[tool call: ", 12);
+        put_text(o, c->name, strlen(c->name), 0);
+        put(o, " ", 1);
+        put_text(o, c->arguments ? c->arguments : "", c->len, 0);
+        put(o, "]\n", 2);
+    }
+}
+
+// a message that holds the server's words
+static void complain(const char *message) {
+    char *safe = term_clean(message, strlen(message), 0, 0);
+    fprintf(stderr, "sluice-agent: %s\n", safe);
+    free(safe);
+}
+
+static int wrong(const char *message, const char *what) {
+    fprintf(stderr, "sluice-agent: %s%s\n(sluice-agent --help lists the options)\n", message, what);
+    return EXIT_USAGE;
+}
+
+static int number(const char *s, long max, long *out) {
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno || end == s || *end || v < 1 || v > max) return -1;
+    *out = v;
+    return 0;
+}
+
+// the first line; the key is never printed
+static int read_key(const char *path, char *key, size_t n) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int ok = fgets(key, (int)n, f) != NULL;
+    fclose(f);
+    if (!ok) return -1;
+    key[strcspn(key, "\r\n")] = 0;
+    for (const char *p = key; *p; p++)
+        if ((unsigned char)*p <= ' ' || *p == 0x7f) return -1;
+    return *key ? 0 : -1;
+}
+
+int main(int argc, char **argv) {
+    const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL;
+    long max_tokens = 0, timeout = 600;
+    int allow_remote = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *k = argv[i];
+        if (!strcmp(k, "--help") || !strcmp(k, "-h")) {
+            fputs(usage, stdout);
+            return EXIT_DONE;
+        }
+        if (!strcmp(k, "--allow-remote")) {
+            allow_remote = 1;
+            continue;
+        }
+        const char **text = !strcmp(k, "--once")           ? &prompt
+                            : !strcmp(k, "--url")          ? &url
+                            : !strcmp(k, "--api-key-file") ? &key_file
+                            : !strcmp(k, "--model")        ? &model
+                            : !strcmp(k, "--settings")     ? &settings_file
+                                                           : NULL;
+        long *count = !strcmp(k, "--max-tokens") ? &max_tokens : !strcmp(k, "--timeout") ? &timeout : NULL;
+        if (!text && !count) return wrong("unknown option ", k);
+        if (++i == argc) return wrong("a value is missing after ", k);
+        if (text) *text = argv[i];
+        if (count && number(argv[i], count == &timeout ? 86400 : 1000000000, count))
+            return wrong("not a usable number for ", k);
+    }
+    if (!prompt) {
+        fputs(usage, stderr);
+        return EXIT_USAGE;
+    }
+
+    endpoint ep;
+    char err[600], key[512];
+    if (endpoint_parse(&ep, url, err, sizeof err)) return wrong(err, "");
+    if (ep.remote && !allow_remote)
+        return wrong("this is a remote address (not this machine or the local network). The prompt would leave your "
+                     "network unencrypted; add --allow-remote if you want that: ", url);
+    if (key_file && read_key(key_file, key, sizeof key)) return wrong("cannot read an API key from ", key_file);
+    settings st = {0};
+    if (settings_file && agent_settings_load(settings_file, &st, err, sizeof err)) return wrong(err, "");
+    char *body = agent_request_json(&st, model, prompt, max_tokens);
+    settings_free(&st);
+    if (!body) return wrong("the prompt or the model name is not valid UTF-8", "");
+    if (ep.remote) fprintf(stderr, "[REMOTE %s:%d] The connection is not encrypted.\n", ep.host, ep.port);
+
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa = {.sa_handler = on_signal};
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    output out = {.tty = isatty(STDOUT_FILENO), .at_line_start = 1};
+    const agent_handlers h = {.user = &out, .reasoning = on_reasoning, .content = on_content, .tool_call = on_tool_call,
+                              .stop = on_stop};
+    agent_result res;
+    agent_chat(&ep, key_file ? key : NULL, body, strlen(body), (int)timeout, &h, &res);
+    free(body);
+
+    fold(&out);
+    if (res.status == AG_OK) put_calls(&out);
+    put_line_start(&out);
+    for (int i = 0; i < MAX_CALLS; i++) {
+        free(out.calls[i].name);
+        free(out.calls[i].arguments);
+    }
+
+    if (out.write_failed) {
+        complain("cannot write to the output");
+        return EXIT_SERVER;
+    }
+    if (res.status == AG_CANCELLED) {
+        complain("cancelled");
+        return EXIT_INTERRUPTED;
+    }
+    if (res.status != AG_OK) {
+        complain(res.error);
+        return res.status == AG_SERVER ? EXIT_SERVER : EXIT_CONNECTION;
+    }
+    if (!strcmp(res.finish, "length") || !strcmp(res.finish, "cancelled")) {
+        complain(*res.finish == 'l' ? "the reply was cut at the token limit" : "the server cancelled the reply");
+        return EXIT_CUT;
+    }
+    return EXIT_DONE;
+}
