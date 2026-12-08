@@ -31,6 +31,8 @@ ctest --test-dir build-server --output-on-failure
 | `server_fixtures` | The shapes of our answers, streamed or not, against answers [recorded from another server](../../tests/server/fixtures/strata/README.md). |
 | `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, tool calls and results, streams, the queue, cancel, status, metrics, the API key. |
 | `server_fuzz_replay_http`, `server_fuzz_replay_request` | The two fuzz targets, run once over their saved inputs (see Fuzzing). |
+| `server_soak_rules` | The leak rule of the soak script, on made-up numbers. |
+| `server_soak` | The soak script for 2 minutes against the stand-in engine (not in a sanitizer build). |
 | `names`, `doc_links` | The checks of the whole repository for old names and for broken links. |
 
 To find a test that fails only sometimes, run each one many times: `ctest --test-dir build-server -R server_ --repeat until-fail:20`.
@@ -61,6 +63,20 @@ The fuzzer writes new inputs to the first directory and only reads the seed corp
 When a fuzzer finds a failure, it writes the input to a file. Make it small with `fuzz_http -minimize_crash=1 -runs=100000 FILE`, put it in `tests/server/fuzz/regress/http/` (or `request/`), and fix the bug. The replay tests run every file there, in every build, with no clang needed. To run them with the checkers, use a `-DSLUICE_SANITIZE=address,undefined` build.
 
 On 2026-12-07 each target ran for 30 minutes on one core of an Intel i5-13500 and found nothing: 16 million inputs for `fuzz_http`, 106 million for `fuzz_request`.
+
+## Load and soak test
+
+`tools/server_soak.py` drives a running server with a seeded random mix of requests: chat with and without streaming, thinking, tool calls and their results, the other endpoints, one status stream, clients that leave in the middle of an answer, bursts that overflow the queue, and bad or too large requests. It needs only Python 3. The `server_soak` test runs it for 2 minutes. For a longer run against the stand-in:
+
+```sh
+python3 -I tools/server_soak.py --spawn build-server/test_api_main --stub --duration 3600 --out soak.json
+```
+
+Against a server that is already running, give `--port` or `--unix` (or both), `--pid` for the memory checks, and `--api-key-file` if the server has a key. Leave out `--stub` for a real engine: then the script sends ordinary requests and does not expect fixed answers. Set `--queue` to the server's queue length.
+
+It prints one line each minute and a summary at the end; `--out` also writes the counts by status, the response times by kind and the memory samples as JSON.
+
+The run fails on an unexpected status, a broken stream, a server that stops, or a leak. The leak rule is that of `tools/soak.py`: at regular checkpoints the clients pause until the server is idle. The first checkpoint is warm-up and the second is the baseline. Each later one must not use more than 16 MiB above the baseline (`--rss-bound-mib`), and must not have more open descriptors or threads.
 
 ## The stand-in engine
 

@@ -151,6 +151,14 @@ static void test_tool_choice(void) {
     }
 }
 
+// names that only look alike are not duplicates
+static void test_similar_names(void) {
+    chat_request *r = parse("{" MSG ",'tools':[{'type':'function','function':{'name':'f'}},{'type':'function','function':{'name':'F'}},"
+                            "{'type':'function','function':{'name':'f_'}}]}");
+    CHECK(r && r->engine.tools_json);
+    chat_request_free(r);
+}
+
 static void test_refused(void) {
     BAD("", "JSON");
     BAD("{" MSG, "JSON");
@@ -183,6 +191,10 @@ static void test_refused(void) {
     BAD("{" MSG ",'tool_choice':'required','tools':[]}", "needs tools");
     BAD("{" MSG ",'tool_choice':{'type':'function','function':{'name':'f'}}}", "not in tools");
     BAD("{" MSG ",'tool_choice':{'type':'function','function':{'name':'h'}}," TWO_TOOLS "}", "not in tools");
+    BAD("{" MSG ",'tools':[{'type':'function','function':{'name':'f'}},{'type':'function','function':{'name':'f'}}]}", "twice");
+    BAD("{" MSG ",'tools':[{'type':'function','function':{'name':'g'}},{'type':'function','function':{'name':'f'}},"
+        "{'type':'function','function':{'name':'g','parameters':{}}}]}", "twice");
+    BAD("{" MSG ",'tool_choice':'none','tools':[{'type':'function','function':{'name':'f'}},{'type':'function','function':{'name':'f'}}]}", "twice");
     BAD("{" MSG ",'tool_choice':'always'}", "tool_choice must be");
     BAD("{" MSG ",'tool_choice':5}", "tool_choice must be");
     BAD("{" MSG ",'tool_choice':{'type':'function'}}", "tool_choice must be");
@@ -244,6 +256,7 @@ int main(void) {
     test_choices();
     test_tool_history();
     test_tool_choice();
+    test_similar_names();
     test_refused();
     test_large();
     printf("%d checks, %d failures\n", checks, failures);

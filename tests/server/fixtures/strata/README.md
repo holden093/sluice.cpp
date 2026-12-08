@@ -19,4 +19,4 @@ These files show how another OpenAI-style server frames its answers. They are no
 | `model` is the model's name. | `sluice` or `sluice:PRESET`. | The contract. |
 | A model entry in `/v1/models` has sizes such as `context_length` beside `created`. | `created` (the server's start); the sizes are in `meta`. | The contract. |
 
-With `include_usage`, OpenAI's documentation says that the earlier chunks also carry `"usage": null`. Neither Strata nor sluice does that.
+With `include_usage`, OpenAI's documentation says that the earlier chunks also carry `"usage": null`. sluice does that; Strata leaves the field out.

@@ -191,7 +191,8 @@ def test_answers(s, make):
     check("".join(d.get("content", "") for d in deltas) == "You said: hello there" and finish == "stop", "streamed text")
     check(len(deltas) > 3 and all("usage" not in c for c in chunks), "several pieces, no usage unasked")
     chunks, _, _ = chunks_of(events(conn, "hello there", stream_options={"include_usage": True}))
-    check(chunks[-1]["choices"] == [] and all("usage" not in c for c in chunks[:-1]), "usage in the last chunk")
+    check(chunks[-1]["choices"] == [] and all("usage" in c and c["usage"] is None for c in chunks[:-1]),
+          "usage null, then the usage in the last chunk %r" % chunks[0])
     usage_ok(chunks[-1]["usage"])
     check(chunks[-2]["choices"][0]["finish_reason"] == "stop", "the usage chunk comes after the finish")
     check(chunks[-1]["usage"]["completion_tokens"] > 0 and "cached_tokens" in chunks[-1]["usage"]["prompt_tokens_details"],
@@ -313,8 +314,11 @@ def test_tools(s, make):
     _, deltas, finish = chunks_of(events_of(conn, dict(plain, tool_choice=named("read_file"))))
     first = next(d["tool_calls"][0] for d in deltas if "tool_calls" in d)
     check(finish == "tool_calls" and first["function"]["name"] == "read_file", "named, streamed")
+    chunks = [json.loads(x) for x in events_of(conn, dict(wants, stream_options={"include_usage": True}))[:-1]]
+    check(all(c["usage"] is None for c in chunks[:-1]) and chunks[-1]["usage"]["completion_tokens"] > 0 and
+          len(chunks) > 5, "usage null on tool deltas too")
 
-    for extra in ({"tool_choice": named("nothing")}, {"tool_choice": "required", "tools": []},
+    for extra in ({"tools": tools + tools[:1]}, {"tool_choice": named("nothing")}, {"tool_choice": "required", "tools": []},
                   {"messages": [user, {"role": "tool", "tool_call_id": "nobody", "content": "x"}]}):
         post(conn, dict({"messages": [user], "tools": tools}, **extra))
         status, _, body = answer(conn)

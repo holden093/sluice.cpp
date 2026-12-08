@@ -172,6 +172,7 @@ static yyjson_mut_doc *chunk(const job *j, yyjson_mut_val **delta, const char *f
         yyjson_mut_obj_add_str(d, choice, "finish_reason", finish);
     else
         yyjson_mut_obj_add_null(d, choice, "finish_reason");
+    if (j->req->include_usage) yyjson_mut_obj_add_null(d, root, "usage");  // as OpenAI: the usage comes in a chunk of its own
     return d;
 }
 

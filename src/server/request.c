@@ -187,6 +187,21 @@ static int choice_of(parsed *p, yyjson_val *choice) {
     return 0;
 }
 
+static int by_text(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+
+// Two functions with one name would leave a call ambiguous. Sorted, so that a long list stays quick.
+static int names_differ(parsed *p, yyjson_val *tools) {
+    size_t n = yyjson_arr_size(tools), i, max;
+    const char **names = grab(p, n * sizeof *names);
+    if (!names) return -1;
+    yyjson_val *t;
+    yyjson_arr_foreach(tools, i, max, t) names[i] = yyjson_get_str(yyjson_obj_get(yyjson_obj_get(t, "function"), "name"));
+    qsort(names, n, sizeof *names, by_text);
+    for (i = 1; i < n; i++)
+        if (!strcmp(names[i - 1], names[i])) return bad(p, "tools gives the function \"%.40s\" twice.", names[i]);
+    return 0;
+}
+
 static int tools_of(parsed *p, yyjson_val *root) {
     yyjson_val *tools = member(root, "tools"), *choice = member(root, "tool_choice");
     if (choice_of(p, choice)) return -1;
@@ -207,6 +222,7 @@ static int tools_of(parsed *p, yyjson_val *root) {
         if (x && !yyjson_is_obj(x)) return bad(p, "tools[%zu].function.parameters must be a JSON schema object.", i);
         found |= e->tool_name && !strcmp(e->tool_name, name);
     }
+    if (tools && names_differ(p, tools)) return -1;
     if (e->tool_choice == ENG_TOOL_REQUIRED && !yyjson_arr_size(tools))
         return bad(p, "tool_choice \"required\" needs tools.");
     if (e->tool_choice == ENG_TOOL_NAMED && !found)

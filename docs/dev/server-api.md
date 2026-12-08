@@ -69,10 +69,10 @@ This endpoint follows the OpenAI chat API. The server ignores request fields tha
 | Field | Meaning |
 |---|---|
 | `messages` | Required. A list of at least one message with the role `system`, `user`, `assistant` or `tool`. `content` is a string, or a list of parts of type `text`, which are joined. An assistant message can leave out `content` if it has `tool_calls` or `reasoning_content`. An assistant message that asked for tools has `tool_calls`, each with an `id`, `type: "function"` (may be left out) and `function` with a `name` and an `arguments` string. A `tool` message holds a tool result and has a `tool_call_id`, which must be the `id` of a call in an earlier assistant message. |
-| `tools` | The functions that the model can ask for, in the OpenAI form: `type: "function"` and a `function` object with a `name`, and optionally a `description` (a string) and `parameters` (a JSON Schema object). |
+| `tools` | The functions that the model can ask for, in the OpenAI form: `type: "function"` and a `function` object with a `name`, and optionally a `description` (a string) and `parameters` (a JSON Schema object). Each name can appear once. |
 | `tool_choice` | `"auto"` (default): the model decides. `"none"`: no call, and the model does not see the tools. `"required"`: at least one call; it needs a non-empty `tools`. `{"type": "function", "function": {"name": "NAME"}}`: a call of that function, which must be in `tools`. See Forced calls. |
 | `stream` | `true` sends the answer in pieces as it is made. Default `false`. |
-| `stream_options.include_usage` | `true` adds a last chunk with the usage block. |
+| `stream_options.include_usage` | `true` adds a last chunk with the usage block and an empty `choices`. Every earlier chunk then has `"usage": null`. Without it, no chunk has `usage`. |
 | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | Sampling settings: how the server picks the next token. `temperature: 0` always picks the most likely one. Ranges: `temperature` 0 or more; `top_p` and `min_p` 0 to 1; `top_k` a whole number, 0 or more; `presence_penalty` -2 to 2. |
 | `seed` | A number that makes random sampling repeatable. |
 | `max_tokens`, `max_completion_tokens` | The largest number of tokens in the answer, 1 or more. With both, `max_completion_tokens` counts. The server also has its own limit. |

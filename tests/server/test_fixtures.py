@@ -56,7 +56,7 @@ def strip(chunk, theirs):
     chunk = json.loads(json.dumps(chunk))
     if theirs:
         chunk.pop("timings", None)  # Strata's own extension
-        if chunk.get("usage"):
+        if chunk.get("usage") is not None:
             chunk["usage"].pop("completion_tokens_details", None)  # counted by Strata, not by our engine interface
     for choice in chunk["choices"]:
         for part in ("delta", "message"):
@@ -86,6 +86,9 @@ def collapse(kinds):
 def compare_stream(name, theirs, ours, asked_usage):
     theirs = [strip(c, True) for c in theirs]
     ours = [strip(c, False) for c in ours]
+    if asked_usage:  # OpenAI: every chunk but the last has "usage": null. Strata leaves the field out.
+        for c in ours[:-1]:
+            check(c.pop("usage", 0) is None, "%s: no usage null in %r" % (name, c))
     if not asked_usage:  # Strata then puts the usage on the last chunk, unasked; OpenAI and we do not
         theirs[-1].pop("usage", None)
     a, b = collapse([kind(c) for c in theirs]), collapse([kind(c) for c in ours])

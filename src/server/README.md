@@ -17,6 +17,8 @@ How to build and test: [docs/dev/server.md](../../docs/dev/server.md).
 
 The server checks the tools, `tool_choice`, the tool calls in the history and the tool results, and passes them to the engine as they are. For `required` or a named function the engine must force the call. The engine puts them into the model's own format and parses the model's calls. The server runs no tools.
 
+`tools/server_soak.py` puts a running server under mixed load and watches its memory: see [docs/dev/server.md](../../docs/dev/server.md).
+
 There is no server program yet. The tests run `tests/server/test_api_main.c`, which joins the API and the stand-in engine.
 
 Build and test it alone: `cmake -S . -B build-server -DSLUICE_SERVER_CORE_ONLY=ON`, then `cmake --build build-server` and `ctest --test-dir build-server`.

@@ -50,6 +50,13 @@ add_test(NAME server_client COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/
 add_test(NAME server_request COMMAND test_request)
 add_test(NAME server_api COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_api_client.py $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/server_api_work)
 add_test(NAME server_fixtures COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_fixtures.py $<TARGET_FILE:test_api_main> ${CMAKE_SOURCE_DIR}/tests/server/fixtures/strata)
+add_test(NAME server_soak_rules COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_soak_rules.py ${CMAKE_SOURCE_DIR})
+# 2 minutes of mixed load with the leak rule; not in a sanitizer build, whose memory use says nothing
+if(NOT SLUICE_SANITIZE)
+    add_test(NAME server_soak COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/server_soak.py --spawn $<TARGET_FILE:test_api_main>
+        --stub --duration 120 --work ${CMAKE_BINARY_DIR}/server_soak_work --out ${CMAKE_BINARY_DIR}/server_soak.json)
+    set_tests_properties(server_soak PROPERTIES TIMEOUT 300)
+endif()
 add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_links.py ${CMAKE_SOURCE_DIR})
 set_tests_properties(server_unit server_client server_request server_api server_fixtures PROPERTIES TIMEOUT 120)
