@@ -287,22 +287,37 @@ static int stop_of(parsed *p, yyjson_val *root) {
     return 0;
 }
 
+static const char *known_preset(const char *const *presets, const char *name) {
+    for (const char *const *k = presets; k && *k; k++)
+        if (!strcmp(*k, name)) return *k;
+    return NULL;
+}
+
+static int no_preset(parsed *p, const char *const *presets, const char *name) {
+    char list[160] = "";
+    size_t at = 0;
+    for (const char *const *k = presets; k && *k && at < sizeof list; k++)
+        at += (size_t)snprintf(list + at, sizeof list - at, "%s%s", at ? ", " : "", *k);
+    return bad(p, "There is no preset \"%.40s\". The presets are: %s.", name, *list ? list : "none");
+}
+
+// Any model name is served by the loaded model. "sluice:NAME" asks for the preset NAME, which must exist: a mistyped one
+// would otherwise run with other settings, unnoticed.
+static int preset_of_model(parsed *p, const char *const *presets, const char *model) {
+    if (!model || strncmp(model, "sluice:", 7)) return 0;
+    p->pub.engine.preset = known_preset(presets, model + 7);
+    return p->pub.engine.preset ? 0 : no_preset(p, presets, model + 7);
+}
+
 static int preset_of(parsed *p, yyjson_val *root, const char *const *presets) {
     yyjson_val *model = member(root, "model"), *field = member(root, "preset");
-    const char *name = NULL;
-    if (model) {
-        const char *m = text_of(model);
-        if (!m) return bad(p, "model must be a string.");
-        if (!strncmp(m, "sluice:", 7)) name = m + 7;
-    }
-    if (field && !(name = text_of(field))) return bad(p, "preset must be a string.");
-    if (!name) return 0;
-    for (const char *const *k = presets; k && *k; k++)
-        if (!strcmp(*k, name)) {
-            p->pub.engine.preset = *k;
-            return 0;
-        }
-    return bad(p, "There is no preset \"%.40s\". GET /v1/models lists them.", name);
+    if (model && !text_of(model)) return bad(p, "model must be a string.");
+    if (preset_of_model(p, presets, text_of(model))) return -1;
+    if (!field) return 0;
+    const char *name = text_of(field);
+    if (!name) return bad(p, "preset must be a string.");
+    p->pub.engine.preset = known_preset(presets, name);
+    return p->pub.engine.preset ? 0 : no_preset(p, presets, name);
 }
 
 static int options_of(parsed *p, yyjson_val *root, const char *const *presets) {
@@ -712,12 +727,12 @@ static int name_ignored(parsed *p, yyjson_val *root) {
     return 0;
 }
 
-static int message_options_of(parsed *p, yyjson_val *root) {
+static int message_options_of(parsed *p, yyjson_val *root, int counting) {
     engine_request *e = &p->pub.engine;
     p->pub.model = text_of(yyjson_obj_get(root, "model"));
     if (!p->pub.model || !*p->pub.model || strlen(p->pub.model) > 256)
         return bad(p, "model: a string of 1 to 256 bytes is required.");
-    if (!member(root, "max_tokens")) return bad(p, "max_tokens: field required.");
+    if (!counting && !member(root, "max_tokens")) return bad(p, "max_tokens: field required.");
     if (integer_of(p, root, "max_tokens", 1, &e->max_tokens, NULL) || flag_of(p, root, "stream", &p->pub.stream) ||
         stop_sequences_of(p, root))
         return -1;
@@ -735,7 +750,8 @@ static int message_options_of(parsed *p, yyjson_val *root) {
     return message_thinking_of(p, root) || message_choice_of(p, root) ? -1 : 0;
 }
 
-chat_request *messages_request_parse(const char *body, size_t len, char *err, size_t errn) {
+chat_request *messages_request_parse(const char *body, size_t len, const char *const *presets, int counting, char *err,
+                                     size_t errn) {
     parsed *p = calloc(1, sizeof *p);
     if (!p) {
         snprintf(err, errn, "The server is out of memory.");
@@ -753,7 +769,8 @@ chat_request *messages_request_parse(const char *body, size_t len, char *err, si
         bad(p, "The body is not valid JSON (%s at byte %zu).", why.msg, why.pos);
     else if (!yyjson_is_obj(root))
         bad(p, "The body must be a JSON object.");
-    else if (!name_ignored(p, root) && !message_options_of(p, root) && !conversation_of(p, root))
+    else if (!name_ignored(p, root) && !message_options_of(p, root, counting) && !conversation_of(p, root) &&
+             !preset_of_model(p, presets, p->pub.model))
         return &p->pub;
     chat_request_free(&p->pub);
     return NULL;

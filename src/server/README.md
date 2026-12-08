@@ -9,7 +9,7 @@ The part of the planned `sluice-server` that does not need the model. The HTTP c
 | `request.h`, `request.c` | Reads and checks the body of a request, in the OpenAI or the Anthropic form, into one engine request. |
 | `messages.h`, `messages.c` | Writes the answers of `POST /v1/messages` (Anthropic's shapes): thinking, text and tool_use blocks. |
 | `api.h`, `api.c` | The endpoints, one running request, the queue, the status stream, the metrics. |
-| `engine.h` | What the server needs from an engine. |
+| `engine.h` | What the server needs from an engine: run a turn, cancel, count the tokens of a prompt (answered by an event, like a turn), report the state. |
 | `engine_stub.h`, `engine_stub.c` | A stand-in engine with fixed replies, for tests. `engine_stub.h` lists the words that choose a reply. |
 
 How to build and test: [docs/dev/server.md](../../docs/dev/server.md).
@@ -30,7 +30,7 @@ One thread runs the `poll()` loop and all of `api.c`. An engine computes on its 
 
 ## The queue
 
-One request runs. Up to 4 requests wait, in the order they arrived; `api_create` takes another number from 0 to 64. The next one gets status 429. A waiting client that closes its connection leaves the queue. When the running client closes, the server asks the engine to stop at the next piece, and the next request starts after the engine's last event.
+One request runs. Up to 4 requests wait, in the order they arrived; `api_create` takes another number from 0 to 64. The next one gets status 429. A waiting client that closes its connection leaves the queue. Token counts are not in this queue: the engine answers them beside the running request, at most 8 at a time. When the running client closes, the server asks the engine to stop at the next piece, and the next request starts after the engine's last event.
 
 ## Request targets
 

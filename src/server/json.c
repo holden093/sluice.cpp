@@ -50,7 +50,7 @@ int srv_respond_error_with(srv_conn *c, int status, const char *type, const char
                                    "\"hint\":\"See the server's log.\"}}";
     size_t len;
     char *body;
-    if (srv_is_messages(c)) {
+    if (srv_is_anthropic(c)) {
         if (status == 503) status = 529;
         char text[600];
         snprintf(text, sizeof text, "%s%s%s", message, hint ? " " : "", hint ? hint : "");

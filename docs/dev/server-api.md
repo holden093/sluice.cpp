@@ -2,7 +2,7 @@
 
 **Draft until E7.** E7 is the planned work that adds the server. There is no server program yet, and the model cannot be used over HTTP today. E7 implements this page and can change it. Items marked **proposed** are not decided.
 
-One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue, the API key, and `POST /v1/messages` of the [Anthropic API](#anthropic-api). It does not have `/v1/completions`, `/v1/sluice/cancel`, or the options of a server program.
+One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue, the API key, and the [Anthropic API](#anthropic-api): `POST /v1/messages`, token counting and the model list. It does not have `/v1/completions`, `/v1/sluice/cancel`, or the options of a server program.
 
 ## Purpose and scope
 
@@ -79,9 +79,15 @@ This endpoint follows the OpenAI chat API. The server ignores request fields tha
 | `stop` | A string or a list of strings. Generation stops before the first one that appears. |
 | `reasoning_effort` | The thinking level. See below. |
 | `enable_thinking` | `false` turns thinking off. Also read from `chat_template_kwargs`. |
-| `model` | `sluice:NAME` picks the preset NAME (a named set of settings from the model profile). **Proposed:** any other value uses the default settings. A `preset` field does the same and counts before `model`. A preset name that does not exist gets status 400. |
+| `model` | Any name is accepted. `sluice:NAME` picks the preset NAME (a named set of settings from the model profile). A `preset` field does the same and counts before `model`. A preset that does not exist, named in either way, gets status 400. See Model names. |
 
 Values in the request override the preset. The preset overrides the server's own settings. A missing value takes the server default. The model profile is the data file that holds the model's chat format and defaults. The Qwen4 profile has `temperature` 1.0, `top_k` 20, `top_p` 0.95, `min_p` 0 and `presence_penalty` 0.
+
+### Model names
+
+There is one model, so a `model` name such as `gpt-4o` or `claude-...` is served by it, with the default settings, on both APIs. A name that begins with `sluice:` is different: it asks for a preset. `sluice:NAME` picks the preset NAME. If there is no such preset, the request gets status 400, and the message lists the presets (`invalid_request`, or `invalid_request_error` on the Anthropic API, also for token counting). Otherwise a mistyped name would run with other settings, and nobody would notice. An unknown `preset` field gets the same answer.
+
+The answers of `/v1/chat/completions` name what was used, as `GET /v1/models` lists it: `sluice` or `sluice:NAME`. The answers of `/v1/messages` repeat the name that the request sent, as Anthropic's API does. There is no setting for further names (aliases) yet.
 
 ### Thinking
 
@@ -157,7 +163,7 @@ When the client closes the connection, or only its sending side, generation stop
 
 ## Anthropic API
 
-`POST /v1/messages` follows the [Messages API](https://platform.claude.com/docs/en/api/messages/create) of Anthropic, so that a program made for it can use sluice: for Claude Code, set `ANTHROPIC_BASE_URL` to the server's address. This part is not finished: token counting and the choice of settings by model name are not there yet. Claude Code has not been tried against it.
+`POST /v1/messages` follows the [Messages API](https://platform.claude.com/docs/en/api/messages/create) of Anthropic, so that a program made for it can use sluice: for Claude Code, set `ANTHROPIC_BASE_URL` to the server's address. Claude Code and Anthropic's SDKs have not been tried against it.
 
 The server translates the request and uses the same engine, slot, queue, cancel and limits as for `/v1/chat/completions`.
 
@@ -174,9 +180,9 @@ The shapes below follow Anthropic's pages on [streaming](https://platform.claude
 
 | Field | Meaning |
 |---|---|
-| `model` | Required, 1 to 256 bytes. The answer repeats it. It does not choose settings yet. |
-| `max_tokens` | Required, 1 or more. (Anthropic also allows 0, which sluice does not.) A value larger than what the context still holds is cut to that: the answer then ends with `max_tokens`, and `usage` shows what was really used. A prompt that does not fit at all gets status 400. |
-| `messages` | Required. Roles `user`, `assistant` or `system`. `content` is a string or a list of blocks, see below. A last message from the assistant is the beginning of the answer (prefill). Two messages of one role in a row are passed on as two. |
+| `model` | Required, 1 to 256 bytes. The answer repeats it. Any name is served, except `sluice:NAME` of a preset that does not exist (see Model names). |
+| `max_tokens` | Required (not for token counting), 1 or more. (Anthropic also allows 0, which sluice does not.) A value larger than what the context still holds is cut to that: the answer then ends with `max_tokens`, and `usage` shows what was really used. A prompt that does not fit at all gets status 400. |
+| `messages` | Required. Roles `user`, `assistant` or `system`. `content` is a string or a list of blocks, see below. A last message from the assistant is the beginning of the answer (assistant prefix). Two messages of one role in a row are passed on as two. |
 | `system` | A string or a list of `text` blocks. Several blocks are joined with a blank line. |
 | `stream` | `true` for a stream. |
 | `stop_sequences` | A list of non-empty strings. |
@@ -202,9 +208,11 @@ sluice is more lenient than Anthropic's server, so that Claude Code and the SDKs
 
 The engine gets the results of a user message first, one turn each, then the text of that message. Anthropic asks clients to put results first and directly after the calls; sluice does not check this.
 
-### Prefill
+### Assistant prefix (Anthropic calls it prefill)
 
-When the last message is from the assistant, the model continues it. The answer holds only the new part. There is no thinking before a prefilled answer. A last assistant message with `tool_use` blocks gets status 400.
+When the last message is from the assistant, the model continues it. The answer holds only the new part. There is no thinking before an answer that was begun this way. A last assistant message with `tool_use` blocks gets status 400.
+
+(Elsewhere in sluice's documents, "prefill" means reading the prompt. That is not meant here.)
 
 ### Thinking
 
@@ -241,13 +249,35 @@ The events are those of Anthropic, each with an `event:` line and a `data:` line
 
 A failure after the stream began is an `error` event, and the stream ends without `message_stop`.
 
+### POST /v1/messages/count_tokens
+
+The body is that of `/v1/messages`; `max_tokens` is not needed. The answer is the size of the prompt that this request would make, with its system text, history, tools and thinking setting:
+
+```json
+{"input_tokens": 2095}
+```
+
+It follows [Anthropic's page](https://platform.claude.com/docs/en/api/messages/count_tokens). The engine renders and splits the text, and generates nothing. So counting takes no slot and no place in the queue: it is answered while another request is generating, also when the queue is full. The engine does this work on its own side, so it does not hold up the server: other connections are served and a running stream goes on. At most 8 requests can wait to be counted; the next one gets status 429. A request whose client has left still counts as one of them until the engine is done with it. While the model loads, the answer is status 529. The key, the browser rules and the leniency above apply.
+
+### GET /v1/models
+
+With an `anthropic-version` header, the list has Anthropic's shape ([its page](https://platform.claude.com/docs/en/api/models/list)):
+
+```json
+{"data": [{"type": "model", "id": "sluice", "display_name": "sluice: Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+   "created_at": "2026-12-04T09:00:00Z", "max_input_tokens": 32768}],
+ "first_id": "sluice", "last_id": "sluice", "has_more": false}
+```
+
+The ids are those of the OpenAI list. `created_at` is when the server started. `max_input_tokens` is the context limit. All entries come in one page: `limit`, `before_id` and `after_id` are not used. Errors for such a request have Anthropic's shape. `GET /v1/models/ID` does not exist.
+
 ### Errors
 
 ```json
 {"type": "error", "error": {"type": "not_found_error", "message": "..."}, "request_id": "req_6934a1000000000002"}
 ```
 
-Every error for a path under `/v1/messages` has this shape, also those that other endpoints would send in the sluice shape.
+Every error for a path under `/v1/messages`, and for `GET /v1/models` with `anthropic-version`, has this shape, also those that other endpoints would send in the sluice shape.
 
 | Status | `type` |
 |---|---|
@@ -275,7 +305,7 @@ The server listens before it loads the model, so that `/health` and the status e
 
 ## GET /v1/models
 
-The list holds the model and one entry for each preset.
+The list holds the model and one entry for each preset. A request with an `anthropic-version` header gets Anthropic's shape instead (see Anthropic API).
 
 ```json
 {"object": "list", "data": [
@@ -373,7 +403,7 @@ The numbers in the examples are made up.
 
 ## Errors
 
-This section is for all paths but `/v1/messages`, which has its own shape (see Anthropic API). Every error has this shape. It is OpenAI's error object with one more field, `hint`.
+This section is for the other requests: those of the Anthropic API have their own shape (see there). Every error has this shape. It is OpenAI's error object with one more field, `hint`.
 
 ```json
 {"error": {"type": "context_full", "message": "The conversation is longer than the model can read.",
@@ -394,7 +424,7 @@ This section is for all paths but `/v1/messages`, which has its own shape (see A
 | 413 | `too_large` | The request body is larger than the limit (8 MiB). |
 | 415 | `invalid_request` | On TCP, a `POST` without `Content-Type: application/json`. |
 | 421 | `invalid_request` | On TCP, the `Host` header names a host that the server does not answer for. |
-| 429 | `busy` | The queue is full, there are too many connections (limit: 32), or there are too many status streams. See `Retry-After`. |
+| 429 | `busy` | The queue is full, there are too many connections (limit: 32), too many status streams, or too many requests waiting to be counted. See `Retry-After`. |
 | 431 | `too_large` | The request line and headers are larger than the limit (16 KiB, or more than 64 headers). |
 | 500 | `server_error` | The server failed. Its log has the details. |
 | 503 | `loading` | The model is not loaded yet. |

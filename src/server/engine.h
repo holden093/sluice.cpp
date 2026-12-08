@@ -8,6 +8,9 @@
 // A turn: engine_start, then events, ended by exactly one ENG_DONE or ENG_ERROR (also after engine_cancel). Only
 // then can the next turn start. The request given to engine_start stays valid and unchanged until that last event.
 //
+// A count: engine_count, then exactly one ENG_COUNT. It is not part of a turn and does not take the turn's place: any
+// number of turns may start and end while it waits, and its event may come between any two events of a turn.
+//
 // All strings are UTF-8, and every text piece ends on a character boundary.
 #ifndef SLUICE_SERVER_ENG_H
 #define SLUICE_SERVER_ENG_H
@@ -80,12 +83,13 @@ typedef enum {
     ENG_REASONING,  // text: a piece of thinking
     ENG_CONTENT,    // text: a piece of the answer
     ENG_TOOL_CALL,  // a parsed call, or a further piece of one; the engine parses the model's format. The pieces of
-                    // one call follow each other: no other event comes between them.
+                    // one call follow each other: no other event of the turn comes between them.
     ENG_DONE,       // finish and usage
     ENG_ERROR,      // error_*
     // The size of the prompt (prompt_tokens, cached_tokens), once, before the first piece. Optional: without it a client
     // that wants the numbers at the start of a stream gets zeros there.
     ENG_PROMPT,
+    ENG_COUNT,      // the answer to engine_count: count_id, and prompt_tokens (-1: it could not be counted)
 } engine_event_type;
 
 typedef enum { ENG_FINISH_STOP, ENG_FINISH_TOOL_CALLS, ENG_FINISH_LENGTH, ENG_FINISH_CANCELLED } engine_finish;
@@ -97,6 +101,7 @@ typedef struct {
     const char *tool_id, *tool_name;  // set on the first event of a call, NULL on later ones
     engine_finish finish;
     int64_t prompt_tokens, completion_tokens, cached_tokens;
+    uint64_t count_id;                // ENG_COUNT: the id given to engine_count
     const char *stop_sequence;        // ENG_DONE: the string of engine_request.stop that ended the answer, or NULL
     int error_status;                 // the HTTP status, if no part of the answer has been sent yet
     const char *error_type, *error_message, *error_hint;  // as in docs/dev/server-api.md
@@ -134,6 +139,13 @@ typedef struct {
 
 // 0, or -1 if a turn is running or the engine cannot take the request (the server then answers 500).
 int engine_start(engine *e, const engine_request *r);
+// Asks for the number of tokens of the prompt that this request would make; an ENG_COUNT with this id answers. 0, or -1 if
+// it cannot be taken (no event then follows). The request stays valid and unchanged until that event or engine_destroy.
+// The engine renders and tokenizes on its own side (a thread of its own, or its worker between two steps of a generation),
+// never on the caller's thread, and generates nothing. A count must not wait for a running turn to end, and must not
+// change what that turn does; with a thread of its own it may only read what is fixed at load (template, tokenizer,
+// profile). It is called once the model is loaded.
+int engine_count(engine *e, const engine_request *r, uint64_t id);
 // Asks the running turn to stop at the next piece; it still ends with an event. No effect without a turn.
 void engine_cancel(engine *e);
 int engine_fd(const engine *e);

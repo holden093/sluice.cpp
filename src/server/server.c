@@ -170,20 +170,24 @@ static const char *reason(int status) {
 
 const char *srv_request_id(const srv_conn *c) { return c->request_id; }
 
-int srv_is_messages(const srv_conn *c) {
+static const char *header(const srv_conn *c, const char *name, int *count);
+
+int srv_is_anthropic(const srv_conn *c) {
     if (!c->url_done) return 0;
     const char *t = c->text.p + c->target_at;
-    return !strncmp(t, "/v1/messages", 12) && (!t[12] || t[12] == '/' || t[12] == '?');
+    if (!strncmp(t, "/v1/messages", 12) && (!t[12] || t[12] == '/' || t[12] == '?')) return 1;
+    return c->headers_done && !strncmp(t, "/v1/models", 10) && (!t[10] || t[10] == '?') &&
+           header(c, "anthropic-version", NULL);
 }
 
 static void new_request_id(srv_conn *c) {
     snprintf(c->request_id, sizeof c->request_id, "req_%llx%08llx", (unsigned long long)time(NULL), ++c->s->requests);
 }
 
-// "request-id: ...\r\n" for the Messages API, else nothing
+// "request-id: ...\r\n" for Anthropic's API, else nothing
 static const char *id_header(const srv_conn *c, char *out, size_t n) {
     out[0] = 0;
-    if (srv_is_messages(c)) snprintf(out, n, "request-id: %s\r\n", c->request_id);
+    if (srv_is_anthropic(c)) snprintf(out, n, "request-id: %s\r\n", c->request_id);
     return out;
 }
 

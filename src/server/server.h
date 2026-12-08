@@ -69,8 +69,9 @@ int srv_poll(srv *s, int max_wait_ms);
 int srv_tcp_port(const srv *s);
 // The id of the request being answered, "req_..." and unique while the server runs.
 const char *srv_request_id(const srv_conn *c);
-// 1 if the request target belongs to the Messages API (/v1/messages and below). Answers to it get a "request-id" header.
-int srv_is_messages(const srv_conn *c);
+// 1 for a request of Anthropic's API: /v1/messages and below, or /v1/models with an anthropic-version header. Answers to
+// it get a "request-id" header, and errors Anthropic's shape.
+int srv_is_anthropic(const srv_conn *c);
 // 1 if the connection came over TCP, 0 for the Unix socket.
 int srv_is_tcp(const srv_conn *c);
 // srv_poll also returns when fd becomes readable; the caller reads it. One fd; -1 for none.

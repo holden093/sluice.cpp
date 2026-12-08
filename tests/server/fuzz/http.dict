@@ -62,3 +62,5 @@
 "anthropic-version: 2026-10-21\x0d\x0a"
 "anthropic-beta: x\x0d\x0a"
 "x-api-key: sk-1\x0d\x0a"
+"/v1/messages/count_tokens"
+"?beta=true"

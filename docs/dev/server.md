@@ -29,7 +29,8 @@ ctest --test-dir build-server --output-on-failure
 | `server_client` | The transport, seen by the HTTP client of Python. |
 | `server_request` | Reading and checking the body of a request, OpenAI and Anthropic. |
 | `server_fixtures` | The shapes of our answers, streamed or not, against answers [recorded from another server](../../tests/server/fixtures/strata/README.md). |
-| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, tool calls and results, the Anthropic Messages API with tools, thinking and prefill (against examples from its documentation), streams, the queue, cancel, status, metrics, the API key. |
+| `server_engine` | The engine interface's rules for token counts, on the stand-in: a count is answered while a turn runs, and one not yet taken does not hold up the next turn. |
+| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, tool calls and results, the Anthropic Messages API with tools, thinking, assistant prefix, token counting and its model list (against examples from its documentation), streams, the queue, cancel, status, metrics, the API key. |
 | `server_fuzz_replay_http`, `server_fuzz_replay_request` | The two fuzz targets, run once over their saved inputs (see Fuzzing). |
 | `server_soak_rules` | The leak rule of the soak script, on made-up numbers. |
 | `server_soak` | The soak script for 2 minutes against the stand-in engine (not in a sanitizer build). |

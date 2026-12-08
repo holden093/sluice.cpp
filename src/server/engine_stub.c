@@ -12,6 +12,12 @@
 
 #include "yyjson.h"
 
+typedef struct count {
+    struct count *next;
+    const engine_request *r;
+    uint64_t id;
+} count;
+
 typedef struct node {
     struct node *next;
     engine_event ev;
@@ -20,7 +26,9 @@ typedef struct node {
 
 struct engine {
     engine_stub_options opt;
-    pthread_t worker;
+    pthread_t worker, counter;
+    count *counts, *last_count;  // waiting for the counter thread
+    int end_waiting;             // a turn's last event has not been taken
     pthread_mutex_t lock;
     pthread_cond_t wake;
     int fd;
@@ -74,6 +82,7 @@ static void push(engine *e, engine_event ev, const char *text, size_t n) {
     e->tail = x;
     if (ev.type == ENG_DONE || ev.type == ENG_ERROR) {
         e->active = 0;
+        e->end_waiting = 1;
         if (e->opt.log) {
             if (e->cancel)
                 fprintf(e->opt.log, "cancel %s after %lld\n", e->tag, (long long)e->completion);
@@ -265,6 +274,46 @@ static void reply(engine *e, const engine_request *r) {
     }
 }
 
+// the stand-in's token count: made up, but the same for the same request
+static int64_t prompt_size(const engine_request *r) {
+    size_t bytes = 0;
+    for (size_t i = 0; i < r->n_messages; i++) {
+        const engine_message *m = &r->messages[i];
+        bytes += (m->content ? strlen(m->content) : 0) + (m->reasoning ? strlen(m->reasoning) : 0);
+        for (size_t k = 0; k < m->n_tool_calls; k++) bytes += strlen(m->tool_calls[k].arguments);
+    }
+    size_t extra = (r->tools_json ? strlen(r->tools_json) / 4 : 0) + (r->prefill ? strlen(r->prefill) / 4 : 0);
+    return (int64_t)(bytes / 4 + 4 * r->n_messages + extra + (r->enable_thinking == 1 ? 3 : 0));
+}
+
+// counts in the order they were asked for, on a thread of its own
+static void *count_work(void *arg) {
+    engine *e = arg;
+    pthread_mutex_lock(&e->lock);
+    for (;;) {
+        while (!e->counts && !e->quit) pthread_cond_wait(&e->wake, &e->lock);
+        if (e->quit) break;
+        count *c = e->counts;
+        e->counts = c->next;
+        pthread_mutex_unlock(&e->lock);
+
+        const char *msg = last_user(c->r), *w = strstr(msg, "stub:slow_count=");
+        long long end = now_ms() + (w ? atoi(w + 16) : 0);
+        struct timespec t = {.tv_sec = (time_t)(end / 1000), .tv_nsec = (long)(end % 1000) * 1000000};
+        pthread_mutex_lock(&e->lock);
+        while (!e->quit && now_ms() < end) pthread_cond_timedwait(&e->wake, &e->lock, &t);
+        int quit = e->quit;
+        pthread_mutex_unlock(&e->lock);
+        if (!quit)
+            push(e, (engine_event){.type = ENG_COUNT, .count_id = c->id,
+                                   .prompt_tokens = strstr(msg, "stub:fail_count") ? -1 : prompt_size(c->r)}, "", 0);
+        free(c);
+        pthread_mutex_lock(&e->lock);
+    }
+    pthread_mutex_unlock(&e->lock);
+    return NULL;
+}
+
 static void *work(void *arg) {
     engine *e = arg;
     pthread_mutex_lock(&e->lock);
@@ -275,10 +324,7 @@ static void *work(void *arg) {
         e->turn = NULL;
         pthread_mutex_unlock(&e->lock);
 
-        size_t bytes = 0;
-        for (size_t i = 0; i < r->n_messages; i++)
-            bytes += r->messages[i].content ? strlen(r->messages[i].content) : 0;
-        e->prompt = (int64_t)(bytes / 4 + 4 * r->n_messages);
+        e->prompt = prompt_size(r);
         e->completion = 0;
         e->matched = NULL;
         snprintf(e->tag, sizeof e->tag, "%s", last_user(r));
@@ -319,14 +365,15 @@ engine *engine_stub_create(const engine_stub_options *opt) {
         free(e);
         return NULL;
     }
+    if (pthread_create(&e->counter, NULL, count_work, e)) abort();  // a test engine
     return e;
 }
 
 int engine_start(engine *e, const engine_request *r) {
     if (strstr(last_user(r), "stub:refuse_start")) return -1;
     pthread_mutex_lock(&e->lock);
-    // the last turn's end must have been taken
-    int busy = e->active || e->head;
+    // the last turn's end must have been taken; counts may still wait
+    int busy = e->active || e->end_waiting;
     if (!busy) {
         e->turn = r;
         e->active = 1;
@@ -335,6 +382,22 @@ int engine_start(engine *e, const engine_request *r) {
     }
     pthread_mutex_unlock(&e->lock);
     return busy ? -1 : 0;
+}
+
+int engine_count(engine *e, const engine_request *r, uint64_t id) {
+    count *c = calloc(1, sizeof *c);
+    if (!c) return -1;
+    c->r = r;
+    c->id = id;
+    pthread_mutex_lock(&e->lock);
+    if (e->counts)
+        e->last_count->next = c;
+    else
+        e->counts = c;
+    e->last_count = c;
+    pthread_cond_broadcast(&e->wake);
+    pthread_mutex_unlock(&e->lock);
+    return 0;
 }
 
 void engine_cancel(engine *e) {
@@ -361,6 +424,11 @@ int engine_next(engine *e, engine_event *ev) {
     }
     pthread_mutex_unlock(&e->lock);
     if (!x) return 0;
+    if (x->ev.type == ENG_DONE || x->ev.type == ENG_ERROR) {
+        pthread_mutex_lock(&e->lock);
+        e->end_waiting = 0;
+        pthread_mutex_unlock(&e->lock);
+    }
     e->given = x;
     *ev = x->ev;
     return 1;
@@ -410,6 +478,12 @@ void engine_destroy(engine *e) {
     pthread_cond_broadcast(&e->wake);
     pthread_mutex_unlock(&e->lock);
     pthread_join(e->worker, NULL);
+    pthread_join(e->counter, NULL);
+    while (e->counts) {
+        count *next = e->counts->next;
+        free(e->counts);
+        e->counts = next;
+    }
     while (e->head) {
         node *next = e->head->next;
         free(e->head);

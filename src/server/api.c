@@ -49,6 +49,14 @@ typedef struct job {
     struct job *next;
 } job;
 
+// a count_tokens request that the engine has not answered yet
+typedef struct pending_count {
+    srv_conn *conn;  // NULL once the client is gone
+    chat_request *req;
+    uint64_t id;
+    struct pending_count *next;
+} pending_count;
+
 typedef struct sub {
     api *a;
     srv_conn *conn;  // NULL: to be removed
@@ -59,8 +67,9 @@ typedef struct sub {
 
 // the endpoints, in the order of the routes; "other" is every other target
 static const char *const endpoints[] = {"/v1/chat/completions", "/health",          "/v1/models", "/v1/sluice/status",
-                                        "/v1/sluice/events",    "/metrics",         "/v1/messages", "other"};
-#define N_ENDPOINTS 8
+                                        "/v1/sluice/events",    "/metrics",         "/v1/messages",
+                                        "/v1/messages/count_tokens", "other"};
+#define N_ENDPOINTS 9
 // the statuses that the server sends; 0 is any other
 static const int codes[] = {200, 400, 401, 403, 404, 405, 408, 413, 415, 421, 429, 431, 500, 503, 529, 0};
 #define N_CODES 16
@@ -73,6 +82,8 @@ struct api {
     job *running, *head, *tail;
     sub *subs;
     int n_subs;
+    pending_count *counts;
+    int n_counts;
     long long next_check;
     unsigned long long count;
     long long started;  // seconds since 1970: "created" of the model entries
@@ -414,8 +425,9 @@ static int json_declared(const srv_request *r) {
 }
 
 // Writes one line for each different value that clients send. The values come from a client: only printable ASCII is
-// written, cut short, and their number is bounded. line and end are formats with one %s and one %d.
-static void note(api *a, noted *seen, const char *value, const char *line, const char *end) {
+// written, cut short, and their number is bounded. line is a format of the value and the endpoint where it was seen
+// first (two %s), end one of the limit (%d).
+static void note(api *a, noted *seen, const char *value, const char *line, const char *path, const char *end) {
     if (!a->log || seen->n > MAX_NOTED) return;
     char clean[NOTED_BYTES];
     size_t n = 0;
@@ -426,7 +438,7 @@ static void note(api *a, noted *seen, const char *value, const char *line, const
         if (!strcmp(seen->value[k], clean)) return;
     if (seen->n < MAX_NOTED) {
         memcpy(seen->value[seen->n], clean, n + 1);
-        fprintf(a->log, line, clean);
+        fprintf(a->log, line, clean, path);
     } else {
         fprintf(a->log, end, MAX_NOTED);
     }
@@ -440,39 +452,112 @@ static const char *header_of(const srv_request *r, const char *name) {
     return NULL;
 }
 
-// POST /v1/chat/completions and POST /v1/messages: the same slot, queue and engine
-static void chat(api *a, srv_conn *c, const srv_request *r) {
+// what a request with a body must pass before it is read
+static int admit(api *a, srv_conn *c, const srv_request *r) {
     if (srv_is_tcp(c) && !json_declared(r)) {
         srv_respond_error(c, 415, "invalid_request", "The request body must be declared as JSON.",
                           "Send the header Content-Type: application/json.");
-        return;
+        return -1;
     }
     engine_status st;
     engine_get_status(a->e, &st);
     if (st.state == ENG_STARTING || st.state == ENG_LOADING) {
         srv_respond_error(c, 503, "loading", "The model is not loaded yet.", "Wait and try again.");
+        return -1;
+    }
+    return 0;
+}
+
+// A body of /v1/messages or /v1/messages/count_tokens; NULL if it has been refused. What was ignored or left out is logged.
+static chat_request *read_messages(api *a, srv_conn *c, const srv_request *r, int counting) {
+    char err[256];
+    chat_request *req =
+        messages_request_parse(r->body, r->body_len, engine_presets(a->e), counting, err, sizeof err);
+    if (!req) {
+        srv_respond_error(c, 400, "invalid_request", err, NULL);
+        return NULL;
+    }
+    const char *path = counting ? "/v1/messages/count_tokens" : "/v1/messages";
+    for (size_t i = 0; i < req->n_ignored; i++)
+        note(a, &a->ignored, req->ignored[i], "ignored request field \"%s\" on %s (logged once)\n", path,
+             "ignored request fields: %d names logged, no further names are logged\n");
+    for (size_t i = 0; i < req->n_dropped; i++)
+        note(a, &a->dropped, req->dropped[i], "dropped a tool of type \"%s\" on %s (logged once)\n", path,
+             "dropped tools: %d types logged, no further types are logged\n");
+    if (req->fallback)
+        note(a, &a->fallbacks, req->fallback,
+             "tool_choice \"%s\" needs a dropped tool on %s: auto is used (logged once)\n", path,
+             "tool_choice fallbacks: %d values logged, no further values are logged\n");
+    const char *version = header_of(r, "anthropic-version");
+    if (version)
+        note(a, &a->versions, version, "anthropic-version \"%s\" seen on %s (logged once)\n", path,
+             "anthropic-version: %d values logged, no further values are logged\n");
+    return req;
+}
+
+static void count_closed(void *user) {
+    ((pending_count *)user)->conn = NULL;  // freed when the engine answers
+}
+
+// Counting takes no slot and no place in the queue: it generates nothing, and the engine does it on its own side
+// (engine_count, engine.h).
+static void count_tokens(api *a, srv_conn *c, const srv_request *r) {
+    if (admit(a, c, r)) return;
+    chat_request *req = read_messages(a, c, r, 1);
+    if (!req) return;
+    if (a->n_counts >= API_MAX_COUNTS) {
+        chat_request_free(req);
+        srv_respond_error(c, 429, "busy", "Too many requests wait to be counted.", "Try again after a moment.");
         return;
     }
-    char err[256];
+    pending_count *k = calloc(1, sizeof *k);
+    if (k) {
+        k->conn = c;
+        k->req = req;
+        k->id = ++a->count;
+    }
+    if (!k || engine_count(a->e, &req->engine, k->id)) {
+        free(k);
+        chat_request_free(req);
+        srv_respond_error(c, 500, "server_error", "The tokens could not be counted.", "See the server's log.");
+        return;
+    }
+    k->next = a->counts;
+    a->counts = k;
+    a->n_counts++;
+    srv_on_close(c, count_closed, k);
+}
+
+static void counted(api *a, const engine_event *ev) {
+    for (pending_count **p = &a->counts; *p; p = &(*p)->next) {
+        pending_count *k = *p;
+        if (k->id != ev->count_id) continue;
+        *p = k->next;
+        a->n_counts--;
+        if (k->conn) {
+            if (ev->prompt_tokens < 0) {
+                srv_respond_error(k->conn, 500, "server_error", "The tokens could not be counted.", "See the server's log.");
+            } else {
+                char body[64];
+                int len = snprintf(body, sizeof body, "{\"input_tokens\":%lld}", (long long)ev->prompt_tokens);
+                srv_respond(k->conn, 200, "application/json", NULL, body, (size_t)len);
+            }
+            srv_on_close(k->conn, NULL, NULL);  // as in api_pump: it must not find the freed record
+        }
+        chat_request_free(k->req);
+        free(k);
+        return;
+    }
+}
+
+// POST /v1/chat/completions and POST /v1/messages: the same slot, queue and engine
+static void chat(api *a, srv_conn *c, const srv_request *r) {
+    if (admit(a, c, r)) return;
     chat_request *req;
-    if (srv_is_messages(c)) {
-        req = messages_request_parse(r->body, r->body_len, err, sizeof err);
-        if (!req) srv_respond_error(c, 400, "invalid_request", err, NULL);
-        for (size_t i = 0; req && i < req->n_ignored; i++)
-            note(a, &a->ignored, req->ignored[i], "ignored request field \"%s\" on /v1/messages (logged once)\n",
-                 "ignored request fields: %d names logged, no further names are logged\n");
-        for (size_t i = 0; req && i < req->n_dropped; i++)
-            note(a, &a->dropped, req->dropped[i], "dropped a tool of type \"%s\" on /v1/messages (logged once)\n",
-                 "dropped tools: %d types logged, no further types are logged\n");
-        if (req && req->fallback)
-            note(a, &a->fallbacks, req->fallback,
-                 "tool_choice \"%s\" needs a dropped tool on /v1/messages: auto is used (logged once)\n",
-                 "tool_choice fallbacks: %d values logged, no further values are logged\n");
-        const char *version = header_of(r, "anthropic-version");
-        if (version)
-            note(a, &a->versions, version, "anthropic-version \"%s\" seen on /v1/messages (logged once)\n",
-                 "anthropic-version: %d values logged, no further values are logged\n");
+    if (srv_is_anthropic(c)) {
+        req = read_messages(a, c, r, 0);
     } else {
+        char err[256];
         req = chat_request_parse(r->body, r->body_len, engine_presets(a->e), err, sizeof err);
         if (!req) srv_respond_error(c, 400, "invalid_request", err, "Correct the request.");
     }
@@ -611,6 +696,40 @@ static char *models_json(api *a) {
             add_count(d, meta, "n_ctx", s.context_limit);
         }
     }
+    return write_doc(d);
+}
+
+static char *anthropic_models_json(api *a) {
+    engine_status s;
+    engine_get_status(a->e, &s);
+    yyjson_mut_val *root;
+    yyjson_mut_doc *d = new_doc(&root);
+    if (!d) return NULL;
+    char created[32] = "1970-01-01T00:00:00Z";
+    time_t when = (time_t)a->started;
+    struct tm tm;
+    if (gmtime_r(&when, &tm)) strftime(created, sizeof created, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    yyjson_mut_val *list = yyjson_mut_obj_add_arr(d, root, "data");
+    const char *const *presets = engine_presets(a->e);
+    char id[96], name[200], last[96] = "sluice";
+    for (int i = -1; i < 0 || (presets && presets[i]); i++) {
+        snprintf(id, sizeof id, "sluice%s%.80s", i < 0 ? "" : ":", i < 0 ? "" : presets[i]);
+        if (i < 0)
+            snprintf(name, sizeof name, "sluice%s%.150s", s.model_file ? ": " : "", s.model_file ? s.model_file : "");
+        else
+            snprintf(name, sizeof name, "sluice, preset %.80s", presets[i]);
+        yyjson_mut_val *m = yyjson_mut_arr_add_obj(d, list);
+        yyjson_mut_obj_add_str(d, m, "type", "model");
+        yyjson_mut_obj_add_strcpy(d, m, "id", id);
+        yyjson_mut_obj_add_strcpy(d, m, "display_name", name);
+        yyjson_mut_obj_add_strcpy(d, m, "created_at", created);
+        add_count(d, m, "max_input_tokens", s.context_limit);
+        memcpy(last, id, sizeof last);
+    }
+    // one page holds them all: limit, before_id and after_id are not used
+    yyjson_mut_obj_add_str(d, root, "first_id", "sluice");
+    yyjson_mut_obj_add_strcpy(d, root, "last_id", last);
+    yyjson_mut_obj_add_bool(d, root, "has_more", 0);
     return write_doc(d);
 }
 
@@ -755,14 +874,14 @@ static void metrics(api *a, srv_conn *c) {
 
 void api_handle(srv_conn *c, const srv_request *r, void *user) {
     api *a = user;
-    static const char *const allow_of[] = {"POST", "GET, HEAD", "GET, HEAD", "GET, HEAD", "GET", "GET, HEAD", "POST"};
+    static const char *const allow_of[] = {"POST", "GET, HEAD", "GET, HEAD", "GET, HEAD", "GET", "GET, HEAD", "POST", "POST"};
     int route = endpoint_of(r->target);
     if (route == N_ENDPOINTS - 1) route = -1;
     if (route < 0) {
         srv_respond_error(c, 404, "not_found", "No such endpoint.", "See docs/dev/server-api.md for the endpoints.");
         return;
     }
-    int ok = route == 0 || route == 6 ? !strcmp(r->method, "POST")
+    int ok = route == 0 || route >= 6 ? !strcmp(r->method, "POST")
              : !strcmp(r->method, "GET") || (route != 4 && !strcmp(r->method, "HEAD"));
     if (!ok) {
         char allow[32];
@@ -774,11 +893,12 @@ void api_handle(srv_conn *c, const srv_request *r, void *user) {
     switch (route) {
     case 0: chat(a, c, r); break;
     case 1: health(a, c); break;
-    case 2: respond_json(c, models_json(a)); break;
+    case 2: respond_json(c, srv_is_anthropic(c) ? anthropic_models_json(a) : models_json(a)); break;
     case 3: respond_json(c, status_json(a)); break;
     case 4: subscribe(a, c); break;
     case 5: metrics(a, c); break;
-    default: chat(a, c, r); break;
+    case 6: chat(a, c, r); break;
+    default: count_tokens(a, c, r); break;
     }
 }
 
@@ -799,6 +919,10 @@ void api_observe(void *user, const char *target, int status) {
 void api_pump(api *a) {
     engine_event ev;
     for (int i = 0; i < MAX_PUMP && engine_next(a->e, &ev); i++) {
+        if (ev.type == ENG_COUNT) {
+            counted(a, &ev);
+            continue;
+        }
         job *j = a->running;
         if (!j) continue;
         if (ev.type == ENG_PROMPT) {
@@ -861,6 +985,12 @@ void api_destroy(api *a) {
         job *next = a->head->next;
         job_free(a->head);
         a->head = next;
+    }
+    while (a->counts) {
+        pending_count *next = a->counts->next;
+        chat_request_free(a->counts->req);
+        free(a->counts);
+        a->counts = next;
     }
     while (a->subs) {
         sub *next = a->subs->next;

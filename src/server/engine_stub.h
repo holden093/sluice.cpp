@@ -16,7 +16,10 @@
 //   stub:say_tool           some text, then a call
 //   stub:bad_tool           a call whose arguments are not JSON
 //   stub:refuse_start       engine_start fails (the client gets 500)
-// One piece counts as one completion token. max_tokens ends the reply with "length". A stop string is only found inside
+// Counts are answered one after another on a thread of their own, whatever a turn is doing:
+//   stub:slow_count=MS      the count takes MS milliseconds
+//   stub:fail_count         the count fails
+// The token count of a prompt is made up from its size. One piece counts as one completion token. max_tokens ends the reply with "length". A stop string is only found inside
 // one piece.
 #ifndef SLUICE_SERVER_ENG_STUB_H
 #define SLUICE_SERVER_ENG_STUB_H

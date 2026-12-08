@@ -544,8 +544,17 @@ def test_key_and_bind(binary):
             if status == 401:
                 anthropic_error(json.loads(data), "authentication_error")
         check(call(s.unix(), "POST", "/v1/messages", versioned, message)[0] == 200, "messages over the socket")
+        for path, method, body in [("/v1/messages/count_tokens", "POST", message), ("/v1/models", "GET", None)]:
+            check(call(s.tcp(), method, path, dict(versioned, **{"x-api-key": KEY}), body)[0] == 200, path + " with the key")
+            status, data = call(s.tcp(), method, path, versioned, body)
+            check(status == 401, path + " without the key: %d" % status)
+            anthropic_error(json.loads(data), "authentication_error")
+            check(call(s.unix(), method, path, versioned, body)[0] == 200, path + " over the socket")
+        status, data = call(s.tcp(), "POST", "/v1/messages/count_tokens",
+                            dict(versioned, Origin="http://evil.example", **{"x-api-key": KEY}), message)
+        check(status == 403, "browser rule on count_tokens %d" % status)
         m = metrics(s.tcp(), good)
-        check(m["sluice_requests_total", (("code", "401"), ("endpoint", "/v1/models"))] == 2, "401 counted %r" % m)
+        check(m["sluice_requests_total", (("code", "401"), ("endpoint", "/v1/models"))] == 3, "401 counted %r" % m)
         replies.append(str(m).encode())
         s.stop()
         check(not any(KEY[:-1].encode() in x for x in replies), "the key came back in an answer")
@@ -708,7 +717,7 @@ def test_message_errors(s, make):
     check("model" in got["error"]["message"], "missing model %r" % got)
     refused(400, "invalid_request_error", body=json.dumps({"model": "m", "max_tokens": "5", "messages": []}))
     refused(405, "invalid_request_error", method="GET")
-    refused(404, "not_found_error", path="/v1/messages/count_tokens")
+    refused(404, "not_found_error", path="/v1/messages/batches")
     refused(413, "request_too_large", body="x" * (8 << 20 | 1))
     if tcp:
         refused(415, "invalid_request_error", headers=dict(VERSION, **{"Content-Type": "text/plain"}))
@@ -994,6 +1003,175 @@ def test_context_clamp(binary):
             s.p.kill()
 
 
+def test_count_tokens(s, make):
+    conn = make()
+
+    def count(headers=VERSION, path="/v1/messages/count_tokens", **body):
+        body.setdefault("model", "claude-x")
+        body.setdefault("messages", [{"role": "user", "content": "hello there!"}])
+        conn.request("POST", path, json.dumps(body), headers)
+        status, got_headers, got = answer(conn)
+        check(status == 200 and set(got) == {"input_tokens"} and got["input_tokens"] > 0 and
+              got_headers["request-id"].startswith("req_"), "count %d %r" % (status, got))
+        return got["input_tokens"]
+
+    plain = count()
+    check(plain == 7 and count() == 7, "the stand-in's count: %d" % plain)
+    check(count(path="/v1/messages/count_tokens?beta=true", unknown_field=1, temperature=1) == 7, "leniency")
+    check(count(system="abcd") == 12, "system")
+    with_tools = count(tools=MESSAGE_TOOLS)
+    check(with_tools > plain and count(tools=MESSAGE_TOOLS) == with_tools and
+          count(tools=MESSAGE_TOOLS, tool_choice={"type": "none"}) == plain, "tools %d" % with_tools)
+    check(count(thinking={"type": "enabled", "budget_tokens": 2000}) > plain and count(thinking={"type": "disabled"}) == plain,
+          "thinking")
+    history = [{"role": "user", "content": "q"}, {"role": "assistant", "content": [{"type": "tool_use", "id": "t",
+               "name": "list_dir", "input": {"path": "a long enough path"}}]},
+               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]}]
+    check(count(messages=history) > count(messages=history[:1]), "history")
+    # what is counted is what an answer then reports
+    for extra in ({}, {"tools": MESSAGE_TOOLS}, {"system": "abcd"}):
+        n = count(**extra)
+        message_post(conn, "hello there!", **extra)
+        u = answer(conn)[2]["usage"]
+        check(u["input_tokens"] + u["cache_read_input_tokens"] == n, "count %d, usage %r" % (n, u))
+    conn.request("POST", "/v1/messages/count_tokens", "{}", VERSION)
+    status, _, got = answer(conn)
+    check(status == 400, "count of nothing %d" % status)
+    anthropic_error(got, "invalid_request_error")
+    conn.request("GET", "/v1/messages/count_tokens")
+    status, headers, got = answer(conn)
+    check(status == 405 and headers["Allow"] == "POST", "method %d" % status)
+
+    # it does not wait for the slot or the queue
+    running = make()
+    message_post(running, "stub:forever count-" + make.__name__, stream=True)
+    r = running.getresponse()
+    check(r.read1(100), "streaming")
+    queued = []
+    for i in range(4):
+        c = make()
+        message_post(c, "queued")
+        queued.append(c)
+        until(lambda: waiting(s) == i + 1, "queued")
+    start = time.monotonic()
+    check(count() == 7 and time.monotonic() - start < 1, "counting waited")
+    check(waiting(s) == 4, "counting took a place")
+    r.close()
+    running.close()
+    for c in queued:
+        check(answer(c)[0] == 200, "queued")
+
+
+def count_post(conn, text, headers=VERSION, **extra):
+    body = {"model": "claude-test-1", "messages": [{"role": "user", "content": text}], **extra}
+    conn.request("POST", "/v1/messages/count_tokens", json.dumps(body), headers)
+
+
+def test_slow_count(s, make):
+    tag = make.__name__
+    slow = make()
+    start = time.monotonic()
+    count_post(slow, "stub:slow_count=1500 " + tag)
+    time.sleep(0.2)
+    # the other connections go on: a status request, and a whole generation while the count is still running
+    check(get(make(), "/health")[0] == 200 and time.monotonic() - start < 1, "health waited for the count")
+    c = make()
+    message_post(c, "stub:two_tools " + tag, tools=MESSAGE_TOOLS, stream=True)
+    r = c.getresponse()
+    check("message_stop" in r.read().decode() and time.monotonic() - start < 1.2, "a turn waited for the count")
+    status, _, got = answer(slow)
+    check(status == 200 and got["input_tokens"] > 0 and time.monotonic() - start >= 1.4, "slow count %d %r" % (status, got))
+
+    # a client that leaves while it is counted
+    gone = make()
+    count_post(gone, "stub:slow_count=200 gone-" + tag)
+    time.sleep(0.05)
+    gone.close()
+    c = make()
+    count_post(c, "after")
+    check(answer(c)[0] == 200, "count after a client left")
+
+    count_post(c, "stub:fail_count")
+    status, _, got = answer(c)
+    check(status == 500, "failed count %d" % status)
+    anthropic_error(got, "api_error")
+
+    # only so many wait to be counted
+    many = [make() for _ in range(8)]
+    count_post(many[0], "stub:slow_count=1000")  # the stand-in counts in order: the others wait behind this one
+    time.sleep(0.1)
+    for m in many[1:]:
+        count_post(m, "behind")
+    time.sleep(0.2)
+    extra = make()
+    count_post(extra, "one too many")
+    status, headers, got = answer(extra)
+    check(status == 429 and "Retry-After" in headers, "ninth count %d %r" % (status, got))
+    anthropic_error(got, "rate_limit_error")
+    for m in many:
+        check(answer(m)[0] == 200, "waiting count")
+
+
+def test_count_log(s, make):
+    tag = make.__name__
+    conn = make()
+    count_post(conn, "x", headers=dict(VERSION, **{"anthropic-version": "version_count_" + tag}),
+               tools=[{"type": "search_count_" + tag, "name": "w"}], tool_choice={"type": "tool", "name": "w"},
+               **{"field_count_" + tag: 1})
+    check(answer(conn)[0] == 200, "count")
+    for word in ("version_count_" + tag, "search_count_" + tag, "field_count_" + tag):
+        line = s.wait_log(word)
+        check("on /v1/messages/count_tokens " in line, "the endpoint in %r" % line)
+    message_post(conn, "x", **{"field_message_" + tag: 1})
+    answer(conn)
+    line = s.wait_log("field_message_" + tag)
+    check("on /v1/messages " in line, "the endpoint in %r" % line)
+
+
+def test_model_names(s, make):
+    conn = make()
+    for name, shown in [("gpt-4o", "sluice"), ("claude-opus-5-5", "sluice"), ("sluice:planner", "sluice:planner")]:
+        ask(conn, "x", model=name)
+        status, _, body = answer(conn)
+        check(status == 200 and body["model"] == shown, "OpenAI %s: %d %r" % (name, status, body.get("model")))
+        message_post(conn, "stub:request", model=name)
+        status, _, body = answer(conn)
+        check(status == 200 and body["model"] == name, "Anthropic echoes %s: %r" % (name, body.get("model")))
+        got = json.loads(body["content"][0]["text"])
+        check(got.get("preset") == ("planner" if name == "sluice:planner" else None), "preset of %s: %r" % (name, got))
+
+    # a preset that is asked for by name must exist
+    ask(conn, "x", model="sluice:nope")
+    status, _, body = answer(conn)
+    check(status == 400, "OpenAI unknown preset %d %r" % (status, body))
+    error_of(body, "invalid_request")
+    check("planner, coder" in body["error"]["message"], "the presets are listed: %r" % body)
+    for path in ("/v1/messages", "/v1/messages/count_tokens"):
+        conn.request("POST", path, json.dumps({"model": "sluice:nope", "max_tokens": 9,
+                                               "messages": [{"role": "user", "content": "x"}]}), VERSION)
+        status, _, body = answer(conn)
+        check(status == 400, "%s unknown preset %d %r" % (path, status, body))
+        anthropic_error(body, "invalid_request_error")
+        check("planner, coder" in body["error"]["message"], "the presets are listed: %r" % body)
+
+    openai = json.loads(get(make(), "/v1/models")[2])
+    check(openai["object"] == "list" and "owned_by" in openai["data"][0], "OpenAI shape without the header")
+    conn.request("GET", "/v1/models?limit=1000", headers={"anthropic-version": "2023-06-01"})
+    status, headers, body = answer(conn)
+    check(status == 200 and headers["request-id"].startswith("req_"), "models %d" % status)
+    check(set(body) == {"data", "first_id", "last_id", "has_more"} and body["has_more"] is False, "list %r" % list(body))
+    ids = [m["id"] for m in body["data"]]
+    check(ids == [m["id"] for m in openai["data"]] and body["first_id"] == ids[0] and body["last_id"] == ids[-1], "ids %r" % ids)
+    for m in body["data"]:
+        check(m["type"] == "model" and m["display_name"] and m["max_input_tokens"] == openai["data"][0]["meta"]["n_ctx"],
+              "model %r" % m)
+        check(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", m["created_at"]), "created_at %r" % m["created_at"])
+    conn.request("POST", "/v1/models", "{}", {"anthropic-version": "2023-06-01"})
+    status, _, body = answer(conn)
+    check(status == 405, "405")
+    anthropic_error(body, "invalid_request_error")
+
+
 def test_message_cancel_and_queue(s, make):
     running = make()
     tag = "msg-" + make.__name__
@@ -1207,6 +1385,7 @@ def main():
             for test in (test_basic_endpoints, test_browser_rules, test_answers, test_tools, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_metrics,
                          test_messages, test_message_errors, test_message_leniency, test_message_tools, test_message_dropped_tools,
                          test_message_thinking, test_message_prefill, test_version_log,
+                         test_count_tokens, test_model_names, test_slow_count, test_count_log,
                          test_message_cancel_and_queue):
                 test(s, make)
                 print("ok   %s %s" % (make.__name__, test.__name__), flush=True)
@@ -1236,6 +1415,10 @@ def main():
         status, _, got = answer(c)
         check(status == 503, "loading chat")
         error_of(got, "loading")
+        c = s.tcp()
+        c.request("POST", "/v1/messages/count_tokens", json.dumps({"model": "m", "messages": [{"role": "user", "content": "x"}]}), VERSION)
+        status, _, got = answer(c)
+        check(status == 529, "counting while loading %d" % status)
         c = s.tcp()
         message_post(c, "too early")
         status, _, got = answer(c)

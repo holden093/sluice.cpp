@@ -3,7 +3,7 @@
 //
 // Use: api_create; srv_create with handler = api_handle, observe = api_observe and user = the api; srv_watch(server, engine_fd(engine)); then loop
 // srv_poll(server, api_wait_ms(api)) and api_pump(api). To end: srv_destroy, engine_destroy, api_destroy, in this order
-// (the engine reads the running request until it is destroyed).
+// (the engine reads the running and the counted requests until it is destroyed).
 #ifndef SLUICE_SERVER_API_H
 #define SLUICE_SERVER_API_H
 
@@ -16,6 +16,7 @@ typedef struct api api;
 
 #define API_MAX_QUEUE 64
 #define API_MAX_SUBSCRIBERS 8  // of /v1/sluice/events
+#define API_MAX_COUNTS 8       // count_tokens requests that the engine has not answered yet
 
 // queue: how many requests may wait behind the running one (0 to API_MAX_QUEUE). NULL if it is out of range or no memory.
 api *api_create(engine *e, int queue);

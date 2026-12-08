@@ -17,7 +17,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size) memcpy(body, data, size);
     char err[256] = "";
     // both front ends read the same bytes
-    chat_request *m = messages_request_parse(body, size, err, sizeof err);
+    chat_request *m = messages_request_parse(body, size, presets, (int)(size % 2), err, sizeof err);
     if (m && (!m->model || (!m->engine.n_messages))) abort();
     if (m && (m->engine.tool_choice == ENG_TOOL_REQUIRED || m->engine.tool_choice == ENG_TOOL_NAMED) && !m->engine.tools_json)
         abort();

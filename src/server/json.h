@@ -11,7 +11,7 @@
 char *srv_error_json(const char *type, const char *message, const char *hint, size_t *len);
 // Anthropic's error object, {"type":"error","error":{"type","message"},"request_id"}; the type follows from the status.
 char *srv_anthropic_error_json(int status, const char *message, const char *request_id, size_t *len);
-// srv_respond with an error; status 429 also gets Retry-After, 401 WWW-Authenticate. A request to the Messages API gets
+// srv_respond with an error; status 429 also gets Retry-After, 401 WWW-Authenticate. A request of Anthropic's API gets
 // Anthropic's object (the hint joins the message, and 503 becomes 529), any other the object above.
 int srv_respond_error(srv_conn *c, int status, const char *type, const char *message, const char *hint);
 // The same with further complete "Name: value\r\n" header lines.

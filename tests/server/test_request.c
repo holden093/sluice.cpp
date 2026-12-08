@@ -161,12 +161,14 @@ static void test_similar_names(void) {
 
 // ---- the Messages API
 
+static int counting;  // the body is one of count_tokens
+
 static chat_request *msg(const char *body) {
     static char text[4096];
     size_t n = strlen(body);
     for (size_t i = 0; i <= n; i++) text[i] = body[i] == '\'' ? '"' : body[i];
     err[0] = 0;
-    return messages_request_parse(text, n, err, sizeof err);
+    return messages_request_parse(text, n, presets, counting, err, sizeof err);
 }
 
 #define M "'model':'claude-x','max_tokens':7,'messages':[{'role':'user','content':'hi'}]"
@@ -417,6 +419,63 @@ static void test_dropped_tools(void) {
     chat_request_free(r);
 }
 
+// any model name is served by the loaded model, but "sluice:NAME" asks for a preset, which must exist
+static void test_model_names(void) {
+    static const struct {
+        const char *model, *preset;
+    } cases[] = {{"gpt-4o", NULL}, {"claude-opus-5-5", NULL}, {"sluice", NULL}, {"sluice:coder", "coder"},
+                 {"sluicex", NULL}, {"coder", NULL}};
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        for (int anthropic = 0; anthropic < 2; anthropic++) {
+            char body[300];
+            snprintf(body, sizeof body, "{'model':'%s','max_tokens':3,'messages':[{'role':'user','content':'x'}]}", cases[i].model);
+            chat_request *r = anthropic ? msg(body) : parse(body);
+            if (!check(r && (cases[i].preset ? r->engine.preset && !strcmp(r->engine.preset, cases[i].preset) : !r->engine.preset),
+                       cases[i].model, __LINE__))
+                printf("  anthropic %d: %s\n", anthropic, err);
+            chat_request_free(r);
+        }
+    }
+}
+
+static void test_unknown_selector(void) {
+    static const char *const bodies[] = {
+        "{'model':'sluice:nope','max_tokens':3,'messages':[{'role':'user','content':'x'}]}",
+        "{'model':'sluice:','max_tokens':3,'messages':[{'role':'user','content':'x'}]}",
+        "{'model':'sluice:code','max_tokens':3,'messages':[{'role':'user','content':'x'}]}",
+        "{'model':'sluice:nope','preset':'coder','max_tokens':3,'messages':[{'role':'user','content':'x'}]}",
+    };
+    for (size_t i = 0; i < sizeof bodies / sizeof *bodies; i++) {
+        for (int anthropic = 0; anthropic < 2; anthropic++) {
+            if (anthropic && i == 3) continue;  // the Messages API has no preset field
+            chat_request *r = anthropic ? msg(bodies[i]) : parse(bodies[i]);
+            if (!check(!r && strstr(err, "preset") && strstr(err, "coder, planner"), bodies[i], __LINE__))
+                printf("  anthropic %d: %s\n", anthropic, r ? "accepted" : err);
+            chat_request_free(r);
+        }
+    }
+    chat_request *r = parse("{" MSG ",'preset':'nope'}");
+    CHECK(!r && strstr(err, "coder, planner"));
+}
+
+static void test_counting(void) {
+    counting = 1;
+    chat_request *r = msg("{'model':'m','messages':[{'role':'user','content':'hi'}]}");
+    CHECK(r && r->engine.n_messages == 1 && !r->engine.max_tokens);
+    chat_request_free(r);
+    r = msg("{'model':'m','messages':[{'role':'user','content':'hi'}],'system':'s','thinking':{'type':'adaptive'},"
+            "'tools':[{'name':'f','input_schema':{}}],'new_field':1,'max_tokens':5}");
+    CHECK(r && r->engine.n_messages == 2 && r->engine.tools_json && r->engine.enable_thinking == 1 && r->n_ignored == 1);
+    chat_request_free(r);
+    r = msg("{'model':'m'}");
+    CHECK(!r && strstr(err, "messages"));
+    r = msg("{'messages':[{'role':'user','content':'hi'}]}");
+    CHECK(!r && strstr(err, "model"));
+    r = msg("{'model':'m','messages':[{'role':'user','content':'hi'}],'max_tokens':'x'}");
+    CHECK(!r && strstr(err, "max_tokens"));
+    counting = 0;
+}
+
 static void test_refused(void) {
     BAD("", "JSON");
     BAD("{" MSG, "JSON");
@@ -488,7 +547,6 @@ static void test_refused(void) {
     BAD("{" MSG ",'enable_thinking':'no'}", "enable_thinking");
     BAD("{" MSG ",'chat_template_kwargs':[]}", "chat_template_kwargs");
     BAD("{" MSG ",'model':3}", "model");
-    BAD("{" MSG ",'model':'sluice:nope'}", "preset");
     BAD("{" MSG ",'preset':'nope'}", "preset");
     BAD("{'messages':[{'role':'user','content':'\xff'}]}", "JSON");  // not UTF-8
 }
@@ -518,6 +576,9 @@ int main(void) {
     test_messages();
     test_message_tools();
     test_dropped_tools();
+    test_model_names();
+    test_unknown_selector();
+    test_counting();
     test_refused();
     test_large();
     printf("%d checks, %d failures\n", checks, failures);

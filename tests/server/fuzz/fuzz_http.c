@@ -31,6 +31,9 @@ static int next_fd, accepting;
 
 struct engine {
     int options, active, cancel, step, budget, prompted;
+    const engine_request *counted[API_MAX_COUNTS];
+    uint64_t count_id[API_MAX_COUNTS];
+    int counts;
 };
 
 static struct engine fake;
@@ -54,7 +57,34 @@ int engine_start(engine *e, const engine_request *r) {
 
 void engine_cancel(engine *e) { e->cancel = e->active; }
 
+int engine_count(engine *e, const engine_request *r, uint64_t id) {
+    if (e->counts == API_MAX_COUNTS) abort();  // the server bounds them
+    if (e->options & OPT_NO_QUEUE && r->n_messages > 2) return -1;
+    e->counted[e->counts] = r;
+    e->count_id[e->counts++] = id;
+    return 0;
+}
+
+// the request is read now, so that one freed too early is seen
+static void count_event(engine *e, engine_event *ev) {
+    const engine_request *r = e->counted[0];
+    size_t n = r->n_messages;
+    for (size_t i = 0; i < r->n_messages; i++) n += r->messages[i].content ? strlen(r->messages[i].content) : 0;
+    if (r->tools_json) n += strlen(r->tools_json);
+    if (r->prefill) n += strlen(r->prefill);
+    *ev = (engine_event){.type = ENG_COUNT, .text = "", .count_id = e->count_id[0],
+                         .prompt_tokens = (e->options & OPT_ERROR) ? -1 : (int64_t)n};
+    e->counts--;
+    memmove(e->counted, e->counted + 1, (size_t)e->counts * sizeof *e->counted);
+    memmove(e->count_id, e->count_id + 1, (size_t)e->counts * sizeof *e->count_id);
+}
+
 int engine_next(engine *e, engine_event *ev) {
+    if (e->counts && e->budget > 0) {
+        e->budget--;
+        count_event(e, ev);
+        return 1;
+    }
     if (!e->active || (!e->cancel && e->budget <= 0)) return 0;
     if (!e->prompted && !e->cancel) {
         e->prompted = 1;
