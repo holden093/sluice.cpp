@@ -13,4 +13,11 @@ int agent_settings_load(const char *path, settings *st, char *err, size_t errn);
 // effort are sent when st has them. max_tokens 0: not sent. malloc'd; NULL if the prompt is not UTF-8 or memory is short.
 char *agent_request_json(const settings *st, const char *model, const char *prompt, long max_tokens);
 
+typedef struct {
+    const char *role, *content;  // "user" or "assistant"
+} chat_message;
+
+// The same with a whole conversation.
+char *agent_chat_json(const settings *st, const char *model, const chat_message *messages, size_t n, long max_tokens);
+
 #endif

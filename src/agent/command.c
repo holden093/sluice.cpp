@@ -256,12 +256,29 @@ static int holds_elevated(const char *a, int depth) {
     return depth < MAX_NESTING && elevated(a, depth + 1);
 }
 
+// programs that give other rights only when used so: the words from the program's name on
+static int by_its_words(char *const *w, size_t n) {
+    const char *name = base_name(w[0]);
+    if (!strcmp(name, "machinectl")) {
+        for (size_t i = 1; i < n; i++)
+            if (!strcmp(w[i], "shell")) return 1;
+    } else if (!strcmp(name, "systemd-run")) {  // without --user it asks the system's manager
+        for (size_t i = 1; i < n; i++)
+            if (!strcmp(w[i], "--user")) return 0;
+        return 1;
+    } else if (!strcmp(name, "unshare")) {  // becoming "root" in a namespace
+        for (size_t i = 1; i < n; i++)
+            if (!strcmp(w[i], "--map-root-user") || (w[i][0] == '-' && w[i][1] != '-' && strchr(w[i], 'r'))) return 1;
+    }
+    return 0;
+}
+
 // the words of one command
 static int segment_elevated(char *const *w, size_t n, int depth) {
     const size_t i = command_word(w, n);
     if (i == n) return 0;
     const char *name = base_name(w[i]);
-    if (one_of(name, elevating)) return 1;
+    if (one_of(name, elevating) || by_its_words(w + i, n - i)) return 1;
     size_t from = i + 1;
     if (!strcmp(name, "find")) {
         while (from < n && strncmp(w[from], "-exec", 5) && strncmp(w[from], "-ok", 3)) from++;
@@ -272,7 +289,7 @@ static int segment_elevated(char *const *w, size_t n, int depth) {
     // line of its own (sh -c, env -S, ssh, script --command=) is read in turn, also behind "=" or a short option.
     for (size_t k = from; k < n; k++) {
         const char *a = w[k], *eq = strchr(a, '=');
-        if (one_of(base_name(a), elevating)) return 1;
+        if (one_of(base_name(a), elevating) || by_its_words(w + k, n - k)) return 1;
         if (strpbrk(a, " \t\n;|&$`(") && holds_elevated(a, depth)) return 1;
         if (eq && holds_elevated(eq + 1, depth)) return 1;
         if (a[0] == '-' && a[1] != '-')

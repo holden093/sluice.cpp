@@ -251,7 +251,7 @@ def main():
             expect(agent("x", *bad), 2, "")
         expect(agent("\udcff"), 2, "", ["UTF-8"])
         p = subprocess.run([AGENT], capture_output=True, timeout=10)
-        check(p.returncode == 2 and b"--once" in p.stderr, "no arguments %r" % p)
+        check(p.returncode == 2 and b"--once" in p.stderr, "no arguments, no terminal %r" % p)
         p = subprocess.run([AGENT, "--help"], capture_output=True, timeout=10)
         check(p.returncode == 0 and b"--allow-remote" in p.stdout, "help %r" % p)
         # a reader that goes away

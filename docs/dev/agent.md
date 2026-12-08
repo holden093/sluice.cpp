@@ -1,6 +1,6 @@
 # sluice-agent
 
-`sluice-agent` is a coding agent in the making. It is a separate program that talks to a running sluice server (the [server API](server-api.md)); it holds no model. Today the program can do one thing: send one prompt and print the streamed reply. It has no screen and no memory of earlier prompts yet. The libraries that will change files and run commands exist (see Changing files and Running commands), but nothing calls them yet.
+`sluice-agent` is a coding agent in the making. It is a separate program that talks to a running sluice server (the [server API](server-api.md)); it holds no model. Today the program can chat: on a full screen, or with one prompt from the command line. It keeps the conversation in memory only. The libraries that will change files and run commands exist (see Changing files and Running commands), but nothing calls them yet: the model gets no tools.
 
 A server program for the real model does not exist yet. Until it does, the agent runs against the [server core](server.md) with its stand-in engine, or against another OpenAI-style server.
 
@@ -19,12 +19,17 @@ Running commands, and the test of it, need [bubblewrap](https://github.com/conta
 ## Run
 
 ```bash
-sluice-agent --once "Say hello."
+sluice-agent                         # the chat screen, in the project folder
+sluice-agent --once "Say hello."     # one prompt, the reply on standard output
 ```
+
+Without `--once` the program shows the chat screen; standard input and output must be terminals, and `TERM` set and not `dumb`.
 
 | Option | Meaning |
 |---|---|
-| `--once PROMPT` | Send one prompt, print the reply, end. Required for now. |
+| `--once PROMPT` | Send one prompt, print the reply, end. |
+| `--project DIR` | The project folder of the chat screen. Default: the current folder. |
+| `--no-mouse` | The chat screen does not take the mouse. |
 | `--url URL` | `unix:/path` or `http://HOST[:PORT]` (port 8080 if not given; a final `/v1` is allowed). Default: the socket `$XDG_RUNTIME_DIR/sluice/server.sock`. `https` is not supported. |
 | `--allow-remote` | Permit a remote address (see below). |
 | `--api-key-file FILE` | The server's API key: the first line of FILE, at most 511 bytes. Sent over TCP only. There is no option that takes the key itself, so that it does not show in the process list. |
@@ -33,7 +38,7 @@ sluice-agent --once "Say hello."
 | `--max-tokens N` | The longest reply. |
 | `--timeout SECONDS` | Give up after this long without a byte from the server. Default 600. A request that waits in the server's queue is silent until its turn. |
 
-The reply goes to standard output as it arrives. The model's thinking is folded into one line, `[thinking, folded: N characters]`. A tool call is shown as `[tool call: NAME ARGUMENTS]` at the end; nothing runs it yet. A reply with more than 64 tool calls, or with more than 1 MiB of arguments in one call, is dropped with a message (exit status 1). Messages of the program go to standard error. Ctrl-C closes the connection, and the server stops the reply.
+With `--once` the reply goes to standard output as it arrives. The model's thinking is folded into one line, `[thinking, folded: N characters]`. A tool call is shown as `[tool call: NAME ARGUMENTS]` at the end; nothing runs it yet. A reply with more than 64 tool calls, or with more than 1 MiB of arguments in one call, is dropped with a message (exit status 1). Messages of the program go to standard error. Ctrl-C closes the connection, and the server stops the reply.
 
 | Exit status | Meaning |
 |---|---|
@@ -43,6 +48,42 @@ The reply goes to standard output as it arrives. The model's thinking is folded 
 | 3 | No server, a lost or silent connection, or an answer that is not a reply. |
 | 4 | The reply was cut short (the token limit). |
 | 130 | Cancelled with Ctrl-C. |
+
+## The chat screen
+
+From top to bottom:
+
+| Part | Content |
+|---|---|
+| Header, line 1 | `sluice-agent · <project folder>`, how many allowlist patterns `AGENTS.md` has (`AGENTS.md (N rules)`, or `no AGENTS.md`), and `[LOCAL]` or `[REMOTE]` for the server's address. |
+| Header, line 2 | `Gideon` (a placeholder name), the model the server lists first (`/v1/models`), the thinking level (from the settings file, else the server's default), the context used and its limit, and the speed of the last reply. What the server does not offer (`/v1/sluice/status`) is left out. These are asked at the start and after each reply. |
+| Conversation | Your messages (`›`), the replies, and notes of the program. The model's thinking is one line, `▸ Thought · N tokens`, until unfolded; the number counts the pieces received. |
+| Input | Grows with the text, to half the window at most. |
+| Hint | The keys that matter now, the most needed first. What does not fit the width is left out from the right, so the way out shows at any width. |
+
+In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code blocks are shown. A line of code that is too wide is cut (`›`), not wrapped. Everything that comes from outside (replies, errors, the model's name, the folder's name, pasted text) is shown with control characters, invalid bytes and direction marks replaced by `�`, so that it cannot move the cursor, change colours or reorder what you read.
+
+| Key | Does |
+|---|---|
+| Enter | Send. While a reply is coming, the text stays in the box. |
+| Alt+Enter (or Ctrl+J) | A new line. A paste keeps its lines and sends nothing by itself. |
+| Up, Down | In an empty box: earlier messages of this run. Else: between the lines of the input. |
+| PgUp, PgDn | Scroll. |
+| Home, End | In an empty box: the start, or the end of the conversation. Else: the start or end of the line. Ctrl+Home and Ctrl+End always scroll. |
+| Esc, then t | Show or hide all thinking; t works again and again, also between scrolling keys. Any other key or a click goes back to typing, so that a message may begin with `t`. |
+| Ctrl+T | The same without Esc. |
+| Ctrl+C | Stop the reply (the request is closed); with no reply coming, empty the box. |
+| Ctrl+D | With an empty box and no reply coming: leave. Otherwise: delete the character under the cursor (nothing in an empty box during a reply). The hint says `Ctrl+D quit` only when it does. |
+| `/quit` | Leave (typed and sent with Enter; during a reply, stop it first with Ctrl+C). |
+| Mouse | The wheel scrolls; a click on a thought line shows or hides it. With the mouse taken, most terminals select text with Shift held. |
+
+The end of the conversation is followed while you are there. Scrolled up, the view stays put as text arrives, and the rule above the input says how many rows are below.
+
+The screen uses the terminal's alternate screen and raw mode, through `term.c`, which restores them however the program ends, also on a crash or `SIGTERM`. A window smaller than 20 by 8 shows only a line that says so.
+
+For the tests only: with `SLUICE_TEST_AGENT_KILL_ON_ENTER` set, the program sends itself `SIGTERM` the moment it has taken the alternate screen.
+
+Not there yet: colour themes, `NO_COLOR`, an ASCII-only mode and rules for small windows; cards for tools and approvals; saved history and sessions.
 
 ## Local and remote addresses
 
@@ -115,7 +156,7 @@ The command core (`src/agent/command.h`, `src/agent/run.h`) has no screen code. 
 |---|---|---|
 | allowed | Plain words (quoting with `'`, `"` and `\` only) that match the allowlist, and name no file that the rules below object to. | Without a question, without a shell. |
 | ask | Everything else: not on the list; any shell syntax (`\| ; & $ \` > < ( ) { } * ? [ #`, a newline, `~`, an unfinished quote, `NAME=value` before the command); a file outside the project or a hidden file. | Only after the user's yes, as `/bin/sh -c`. |
-| elevated | `sudo`, `sudoedit`, `doas`, `pkexec`, `su`, `run0` or `nsenter` where a command stands, also after `env`, `nice`, `timeout`, `nohup`, `xargs`, `setsid`, `stdbuf`, `find -exec`, `sh -c`, `ssh`, `script -c` and similar; also in a here-string or here-document given to one of these, and spelt with quotes, backslashes or `$'...'`. | Never. The user is told to run it in their own terminal. |
+| elevated | `sudo`, `sudoedit`, `doas`, `pkexec`, `su`, `run0` or `nsenter`, and `machinectl shell`, `systemd-run` without `--user` or `unshare -r`, where a command stands, also after `env`, `nice`, `timeout`, `nohup`, `xargs`, `setsid`, `stdbuf`, `find -exec`, `sh -c`, `ssh`, `script -c` and similar; also in a here-string or here-document given to one of these, and spelt with quotes, backslashes or `$'...'`. | Never. The user is told to run it in their own terminal. |
 | secret | A command that is on the list but names a secret file. | Never. |
 
 After a word that runs other commands, **any** later word `sudo`, `su`, ... counts, so `timeout 5 grep su file` is refused although it is harmless. The detection reads words and quoting; it cannot see through variables, command output, globs or brace expansion (`x=su; $x`, `$(echo su)do`, `/usr/bin/sud?`, `{sudo,id}`), a pipe or a file that feeds a shell (`echo ... | sh`, `sh script`), or what a program on another machine does with its input. It also refuses a here-document that only writes such a line into a file. Those are shell commands, which need a yes, and the sandbox gives no way to gain rights.
@@ -214,7 +255,9 @@ Not tested here: the sockets of Podman, containerd, libvirt, LXD and Incus (none
 
 | File | Content |
 |---|---|
-| `src/agent/main.c` | The options, the output and the exit status. |
+| `src/agent/main.c` | The options, `--once` and the exit status. |
+| `src/agent/ui.c` | The chat screen's event loop: keys, the reply, the header's questions. |
+| `src/agent/screen.c` | Layout and Markdown; one frame of the screen from its data. |
 | `src/agent/client.c` | One streamed request: connect, HTTP (read by llhttp), the pieces of the reply, errors, cancel. |
 | `src/agent/sse.c` | The event stream, in pieces of any size. |
 | `src/agent/endpoint.c` | URLs and the address rule. |
@@ -225,7 +268,7 @@ Not tested here: the sockets of Podman, containerd, libvirt, LXD and Incus (none
 | `src/agent/command.c` | Words and quoting, the classes, the allowlist. |
 | `src/agent/run.c` | The sandbox, the limits, the environment. |
 
-Tests: `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
+Tests: `agent_screen` (layout, Markdown, cleaning, frames and scrolling), `agent_ui` (the chat screen under a pseudo-terminal against the stand-in server: replies, folding, stop, keys, scrolling, resize also while a reply stalls, hostile text from a server of the test, and the terminal restored after leaving or a signal), `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
 
 ### What `agent_edit` covers
 
@@ -262,14 +305,13 @@ The files are compiled as they are, into a library of the agent's own. None was 
 
 | Source | Used for | Needs |
 |---|---|---|
-| `src/term.c` | Now: `term_clean` (outside text made safe). Next: raw mode, keys, the restore registry (`term_restore_*`), the line editor (`term_read_message`, `term_set_ui`), cell widths (`term_u8dec`, `term_cpw`, `term_cell_width`, `term_text_cells`). | `util.c` |
+| `src/term.c` | Outside text made safe (`term_clean`), raw mode, keys, the restore registry (`term_restore_*`), the window size, cell widths. Its line editor is not used: it has no way to put a text in the box, which the history needs. | `util.c` |
 | `src/tools.c` | Now: the path rules, for writing (`resolve`, `need_of_rel`, `open_beneath`, which are private: the file is compiled inside `src/agent/paths.c`). Next: the read tools (`tools_check`, `tools_execute`, `tools_describe`). A call is given as a `tool_call` (at most 8 arguments, all text), so the server's JSON arguments are to be converted. | `util.c`, `profile.h` |
 | `src/profile.c` | The settings file (`profile_parse`, `settings_apply`). | `util.c`, `gguf.c` (it refers to GGUF keys), headers of `model.h` |
 | `src/util.c` | `die` and the allocation helpers. | `-msse4.2` (its checksum) |
-| `src/tui.c` | Nothing. Its layout code is private to the file and the file needs the chat engine. | see below |
+| `src/tui.c` | Nothing: the agent has its own screen. | |
 
 Changes that these files need, to be made where the engine is developed:
 
-- `tui.c`: move the layout of segments (cells, wrapping, the light Markdown rendering, folded thinking, `seg_text`'s cleaning) into a file of its own, with the width as a parameter and nothing from `chat.h` or the model.
 - `tools.c`: make the path functions public in `tools.h` (resolve a path, the approval it needs, open below the root), so that `paths.c` no longer includes the `.c` file.
 - `profile.c`: a key for the agent's system prompt (and later its other prompts).

@@ -1,4 +1,4 @@
-// sluice-agent, so far: one prompt, one streamed reply (--once). docs/dev/agent.md.
+// sluice-agent: the chat screen (ui.c), or with --once one prompt and one streamed reply. docs/dev/agent.md.
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -7,8 +7,11 @@
 #include <unistd.h>
 
 #include "client.h"
+#include "command.h"
+#include "paths.h"
 #include "request.h"
 #include "term.h"
+#include "ui.h"
 
 enum { EXIT_DONE = 0, EXIT_SERVER = 1, EXIT_USAGE = 2, EXIT_CONNECTION = 3, EXIT_CUT = 4, EXIT_INTERRUPTED = 130 };
 
@@ -17,8 +20,11 @@ enum { EXIT_DONE = 0, EXIT_SERVER = 1, EXIT_USAGE = 2, EXIT_CONNECTION = 3, EXIT
 #define MAX_KEY_BYTES 511
 
 static const char usage[] =
-    "usage: sluice-agent --once PROMPT [options]\n"
-    "Sends PROMPT to a sluice server (or another OpenAI-style server) and writes the reply to standard output.\n"
+    "usage: sluice-agent [options]               chat on the full screen (needs a terminal)\n"
+    "       sluice-agent --once PROMPT [options]  send PROMPT and write the reply to standard output\n"
+    "Talks to a sluice server (or another OpenAI-style server).\n"
+    "  --project DIR         the project folder (default: the current one)\n"
+    "  --no-mouse            do not take the mouse (the terminal then selects text as usual)\n"
     "  --url URL             http://HOST[:PORT] or unix:/path; default $XDG_RUNTIME_DIR/sluice/server.sock\n"
     "  --allow-remote        permit an address outside this machine and the local network (not encrypted)\n"
     "  --api-key-file FILE   the server's API key, from the first line of FILE (TCP only)\n"
@@ -175,7 +181,8 @@ static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
 int main(int argc, char **argv) {
     const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL;
     long max_tokens = 0, timeout = 600;
-    int allow_remote = 0;
+    int allow_remote = 0, mouse = 1;
+    const char *project = ".";
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i];
         if (!strcmp(k, "--help") || !strcmp(k, "-h")) {
@@ -186,11 +193,16 @@ int main(int argc, char **argv) {
             allow_remote = 1;
             continue;
         }
+        if (!strcmp(k, "--no-mouse")) {
+            mouse = 0;
+            continue;
+        }
         const char **text = !strcmp(k, "--once")           ? &prompt
                             : !strcmp(k, "--url")          ? &url
                             : !strcmp(k, "--api-key-file") ? &key_file
                             : !strcmp(k, "--model")        ? &model
                             : !strcmp(k, "--settings")     ? &settings_file
+                            : !strcmp(k, "--project")      ? &project
                                                            : NULL;
         long *count = !strcmp(k, "--max-tokens") ? &max_tokens : !strcmp(k, "--timeout") ? &timeout : NULL;
         if (!text && !count) return wrong("unknown option ", k);
@@ -200,8 +212,13 @@ int main(int argc, char **argv) {
             return wrong("not a usable number for ", k);
     }
     if (!prompt) {
-        fputs(usage, stderr);
-        return EXIT_USAGE;
+        const char *term = getenv("TERM");
+        if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+            fputs(usage, stderr);
+            return EXIT_USAGE;
+        }
+        if (!term || !*term || !strcmp(term, "dumb"))
+            return wrong("this terminal cannot show the chat screen (TERM is not set or is dumb): use --once", "");
     }
 
     endpoint ep;
@@ -215,12 +232,25 @@ int main(int argc, char **argv) {
         return wrong(bad_key == -2 ? "the API key is longer than 511 bytes, in " : "cannot read an API key from ", key_file);
     settings st = {0};
     if (settings_file && agent_settings_load(settings_file, &st, err, sizeof err)) return wrong(err, "");
+    signal(SIGPIPE, SIG_IGN);
+    if (!prompt) {
+        if (agent_project_set(project, err, sizeof err)) return wrong(err, "");
+        char path[4200];
+        snprintf(path, sizeof path, "%s/AGENTS.md", agent_project());
+        allowlist *rules = allowlist_load(err, sizeof err);
+        const ui_config cfg = {.ep = &ep, .api_key = key_file ? key : NULL, .model = model, .st = &st, .max_tokens = max_tokens,
+                               .timeout_s = (int)timeout, .mouse = mouse,
+                               .rules = rules && !access(path, F_OK) ? (int)allowlist_size(rules) : -1};
+        allowlist_free(rules);
+        const int rc = ui_run(&cfg);
+        settings_free(&st);
+        return rc ? EXIT_SERVER : EXIT_DONE;
+    }
     char *body = agent_request_json(&st, model, prompt, max_tokens);
     settings_free(&st);
     if (!body) return wrong("the prompt or the model name is not valid UTF-8", "");
     if (ep.remote) fprintf(stderr, "[REMOTE %s:%d] The connection is not encrypted.\n", ep.host, ep.port);
 
-    signal(SIGPIPE, SIG_IGN);
     struct sigaction sa = {.sa_handler = on_signal};
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);

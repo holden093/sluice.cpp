@@ -38,4 +38,8 @@ typedef struct {
 void agent_chat(const endpoint *ep, const char *api_key, const char *body, size_t len, int timeout_s,
                 const agent_handlers *h, agent_result *res);
 
+// GET path. Returns the HTTP status with the body (malloc'd, at most 1 MiB), or -1 with the reason in why.
+int agent_get(const endpoint *ep, const char *api_key, const char *path, int timeout_s, char **body, size_t *len, char *why,
+              size_t n);
+
 #endif

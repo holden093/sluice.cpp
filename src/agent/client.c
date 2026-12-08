@@ -17,6 +17,7 @@
 #include "yyjson.h"
 
 #define MAX_ERROR_BODY 65536
+#define MAX_PAGE_BODY (1 << 20)
 #define CONNECT_S 10
 
 typedef struct {
@@ -32,6 +33,7 @@ typedef struct {
     char *body;  // of an error answer
     size_t body_len;
     int ended;   // nothing more to read
+    int page;    // a plain answer: the body is kept, whatever the status
 } reply;
 
 static long long now_ms(void) {
@@ -164,14 +166,15 @@ static int on_headers(llhttp_t *p) {
 static int on_body(llhttp_t *p, const char *at, size_t n) {
     reply *r = p->data;
     if (r->ended) return 0;
-    if (r->res->http_status == 200 && r->is_stream) {
+    if (!r->page && r->res->http_status == 200 && r->is_stream) {
         if (sse_feed(&r->events, at, n, on_event, r) == -1) {
             failed(r->res, AG_CONNECTION, "The server sent a piece of the reply that is too large.");
             r->ended = 1;
         }
         return 0;
     }
-    if (n > MAX_ERROR_BODY - r->body_len) n = MAX_ERROR_BODY - r->body_len;
+    const size_t most = r->page ? MAX_PAGE_BODY : MAX_ERROR_BODY;
+    if (n > most - r->body_len) n = most - r->body_len;
     char *grown = n ? realloc(r->body, r->body_len + n) : NULL;
     if (grown) {
         r->body = grown;
@@ -304,11 +307,68 @@ static void receive(reply *r, int fd, int timeout_s) {
             return;
         }
     }
+    if (r->page) return;
     // a handler may have stopped it between two pieces of one read
     if (!r->ended && r->h->stop && r->h->stop(r->h->user))
         r->res->status = AG_CANCELLED;
     else
         conclude(r);
+}
+
+// the Host and Authorization lines of a request; 0, or -1 if the key is too long
+static int who(const endpoint *ep, const char *api_key, char host[300], char auth[600]) {
+    snprintf(host, 300, "localhost");
+    *auth = 0;
+    if (ep->is_unix) return 0;
+    const char *open = strchr(ep->host, ':') ? "[" : "", *shut = *open ? "]" : "";
+    snprintf(host, 300, "%s%s%s:%d", open, ep->host, shut, ep->port);
+    return api_key && snprintf(auth, 600, "Authorization: Bearer %s\r\n", api_key) >= 600 ? -1 : 0;
+}
+
+static void reader(reply *r, llhttp_settings_t *cb) {
+    llhttp_settings_init(cb);
+    cb->on_header_field = on_field;
+    cb->on_header_value = on_value;
+    cb->on_headers_complete = on_headers;
+    cb->on_body = on_body;
+    cb->on_message_complete = on_complete;
+    llhttp_init(&r->http, HTTP_RESPONSE, cb);
+    r->http.data = r;
+}
+
+int agent_get(const endpoint *ep, const char *api_key, const char *path, int timeout_s, char **body, size_t *len, char *why,
+              size_t n) {
+    *body = NULL;
+    *len = 0;
+    char host[300], auth[600], head[1400];
+    if (who(ep, api_key, host, auth)) {
+        snprintf(why, n, "The API key is too long.");
+        return -1;
+    }
+    const agent_handlers h = {0};
+    int head_len = snprintf(head, sizeof head, "GET %.200s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n", path, host, auth);
+    int fd = open_connection(ep, &h, timeout_s);
+    if (fd < 0) {
+        snprintf(why, n, "Cannot connect to %s: %s. Is sluice-server running there?", ep->is_unix ? ep->path : host,
+                 strerror(errno));
+        return -1;
+    }
+    agent_result res = {0};
+    reply r = {.h = &h, .res = &res, .page = 1};
+    sse_init(&r.events);
+    llhttp_settings_t cb;
+    reader(&r, &cb);
+    if (send_all(&h, fd, head, (size_t)head_len, timeout_s)) receive(&r, fd, timeout_s);
+    close(fd);
+    sse_free(&r.events);
+    if (!res.http_status || !r.ended) {
+        snprintf(why, n, "The server at %s did not answer.", ep->is_unix ? ep->path : host);
+        free(r.body);
+        return -1;
+    }
+    *body = r.body;
+    *len = r.body_len;
+    return res.http_status;
 }
 
 void agent_chat(const endpoint *ep, const char *api_key, const char *body, size_t len, int timeout_s,
@@ -317,14 +377,10 @@ void agent_chat(const endpoint *ep, const char *api_key, const char *body, size_
     res->prompt_tokens = res->completion_tokens = -1;
     res->status = AG_CONNECTION;
 
-    char host[300] = "localhost", auth[600] = "", head[1200];
-    if (!ep->is_unix) {
-        const char *open = strchr(ep->host, ':') ? "[" : "", *shut = *open ? "]" : "";
-        snprintf(host, sizeof host, "%s%s%s:%d", open, ep->host, shut, ep->port);
-        if (api_key && snprintf(auth, sizeof auth, "Authorization: Bearer %s\r\n", api_key) >= (int)sizeof auth) {
-            failed(res, AG_CONNECTION, "The API key is too long.");
-            return;
-        }
+    char host[300], auth[600], head[1200];
+    if (who(ep, api_key, host, auth)) {
+        failed(res, AG_CONNECTION, "The API key is too long.");
+        return;
     }
     int head_len = snprintf(head, sizeof head,
                             "POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
@@ -350,14 +406,7 @@ void agent_chat(const endpoint *ep, const char *api_key, const char *body, size_
     reply r = {.h = h, .res = res};
     sse_init(&r.events);
     llhttp_settings_t cb;
-    llhttp_settings_init(&cb);
-    cb.on_header_field = on_field;
-    cb.on_header_value = on_value;
-    cb.on_headers_complete = on_headers;
-    cb.on_body = on_body;
-    cb.on_message_complete = on_complete;
-    llhttp_init(&r.http, HTTP_RESPONSE, &cb);
-    r.http.data = &r;
+    reader(&r, &cb);
     receive(&r, fd, timeout_s);
     close(fd);
     sse_free(&r.events);

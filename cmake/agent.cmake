@@ -27,12 +27,13 @@ endif()
 
 add_library(sluice_agent_core STATIC src/agent/sse.c src/agent/endpoint.c src/agent/client.c src/agent/request.c
     src/agent/diff.c src/agent/edit.c
-    src/agent/command.c src/agent/run.c)
+    src/agent/command.c src/agent/run.c
+    src/agent/screen.c)
 target_include_directories(sluice_agent_core PUBLIC src/agent)
 target_compile_options(sluice_agent_core PRIVATE -Wall -Wextra -Wshadow)
 target_link_libraries(sluice_agent_core PUBLIC sluice_agent_reused ${_agent_vendor})
 
-add_executable(sluice-agent src/agent/main.c)
+add_executable(sluice-agent src/agent/main.c src/agent/ui.c)
 target_compile_options(sluice-agent PRIVATE -Wall -Wextra -Wshadow)
 target_link_libraries(sluice-agent PRIVATE sluice_agent_core)
 
@@ -47,6 +48,12 @@ target_compile_options(test_edit PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
 target_link_libraries(test_edit PRIVATE sluice_agent_core)
 add_test(NAME agent_edit COMMAND test_edit ${CMAKE_BINARY_DIR}/agent_edit_work)
 set_tests_properties(agent_edit PROPERTIES TIMEOUT 120)
+add_executable(test_screen tests/agent/test_screen.c)
+target_compile_options(test_screen PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
+target_link_libraries(test_screen PRIVATE sluice_agent_core)
+add_test(NAME agent_screen COMMAND test_screen)
+set_tests_properties(agent_screen PROPERTIES TIMEOUT 120)
+
 # needs bubblewrap, like the commands themselves
 add_executable(test_command tests/agent/test_command.c)
 target_compile_options(test_command PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
@@ -83,4 +90,8 @@ if(TARGET test_api_main)
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_client_work
         ${CMAKE_SOURCE_DIR}/src/agent/models)
     set_tests_properties(agent_client PROPERTIES TIMEOUT 120)
+    # the chat screen under a pseudo-terminal
+    add_test(NAME agent_ui COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/agent/test_ui.py $<TARGET_FILE:sluice-agent>
+        $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_ui_work)
+    set_tests_properties(agent_ui PROPERTIES TIMEOUT 120)
 endif()
