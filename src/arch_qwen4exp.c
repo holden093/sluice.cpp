@@ -185,7 +185,7 @@ static int type_ok(uint32_t t, const uint32_t *allowed) {
 #define EXPS (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, 0xffffffffu}         // routed expert matrices of the trunk
 #define EXPS_MTP (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_BF16, 0xffffffffu} // and of the MTP block
 #define HALF (const uint32_t[]){T_BF16, T_F16, T_Q8_0, 0xffffffffu}               // indexer and per-layer-embedding projections
-#define EMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, 0xffffffffu}              // output
+#define EMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, 0xffffffffu}      // output
 #define TOKEMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, 0xffffffffu}   // token embedding
 #define F32_ONLY (const uint32_t[]){T_F32, 0xffffffffu}
 
@@ -252,7 +252,7 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
                      (unsigned long long)padded);
         if (err[0]) return 0;
     }
-    want(&c, NAME(0, ARCH_T_PLE_TABLE), 2, p->q4.ple_row, 0, 0, (const uint32_t[]){T_IQ4_NL, T_BF16, 0xffffffffu}, 1, 3);
+    want(&c, NAME(0, ARCH_T_PLE_TABLE), 2, p->q4.ple_row, 0, 0, (const uint32_t[]){T_IQ4_NL, T_BF16, 0xffffffffu}, g->n_parts > 1 ? 1 : 0, 3); // a one-file model has it inside
     if (!c.err[0]) {
         const gguf_tensor *tb = gguf_find_tensor(g, NAME(0, ARCH_T_PLE_TABLE));
         if ((uint64_t)tb->ne[1] < rows) snprintf(err, errsz, "the n-gram table has %lld rows, the head ranges need %llu", (long long)tb->ne[1], (unsigned long long)rows);
@@ -329,7 +329,7 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
     }
     if (report)
         fprintf(report, "qwen4exp: %d tensors in %d file(s); resident %.2f GiB (of which the MTP block %.2f GiB with its experts), routed experts %.2f GiB (streamed), token_embd %.2f GiB (rows read), n-gram table %.2f GiB (rows read, %s)\n",
-                c.n_seen, g->n_parts, (double)c.bytes_resident / (1 << 30), (double)c.bytes_mtp / (1 << 30), (double)c.bytes_experts / (1 << 30), (double)c.bytes_embd / (1 << 30), (double)c.bytes_table / (1 << 30), g->table ? "from the separate table file" : "part 2");
+                c.n_seen, g->n_parts, (double)c.bytes_resident / (1 << 30), (double)c.bytes_mtp / (1 << 30), (double)c.bytes_experts / (1 << 30), (double)c.bytes_embd / (1 << 30), (double)c.bytes_table / (1 << 30), g->table ? "from the separate table file" : g->n_parts > 1 ? "part 2" : "in the model file");
     return 1;
 }
 

@@ -27,6 +27,12 @@ case $which in
     20k) p=p20k; ngen=4; ub=512; factor=2; noise=("$oracle/p20ku" "$oracle/p20kt128") ;;
     *) echo "short, long, 8k or 20k"; exit 2 ;;
 esac
+# An oracle with an "r" sample (llama.cpp built without llamafile, fed the oracle's tokens) counts it too: for a file of BF16 weights the untiled and small-ubatch runs are
+# bit-identical to the oracle, because BF16 products go through llamafile's kernels either way, and only another kernel set measures the file's noise.
+for s in r n; do # n: llama.cpp without its repacked CPU kernels
+    if [ -f "$oracle/${p}$s.logits" ]; then noise+=("$oracle/${p}$s"); fi
+done
+[ $# -lt 5 ] || factor=$5 # a factor measured for one file's run, given by its registration (docs/dev/testing.md, rule 5)
 nprompt=$(wc -w < "$oracle/$p.ids")
 calls=$(python3 -I -c "
 n, ub, g = $nprompt, $ub, $ngen

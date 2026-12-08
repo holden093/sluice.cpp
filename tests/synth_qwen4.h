@@ -77,6 +77,9 @@ typedef struct {
     int old_types;          // a type only the dropped GSQ file used: 1: blk.0 gate experts IQ2_S; 2: IQ3_S; 3: blk.3.attn_q Q4_K; 4: blk.4 (MTP) ffn_gate_shexp Q4_K
     int spread;             // 1: three files as ggml-org's Q8_0 splits it: part 1 without tensors, the tensors (and the experts of one layer) over parts 2 and 3, the table in part 2
     int bf16;               // 1: the types of Unsloth's UD-Q8_K_XL: BF16 dense matrices (trunk and MTP), Q8_0 experts, BF16 experts in the MTP block, Q8_0 embedding and output
+    int single;             // 1: one file, the n-gram table inside it (antirez's layout)
+    int antirez;            // 1: antirez's types: Q4_K experts everywhere, every other matrix BF16 (embedding, output and table too)
+    int nl_output;          // 1: output.weight is IQ4_NL
     int bf16_expert;        // 1: blk.1.ffn_gate_exps (a trunk layer) is BF16
     int low_dense;          // 1: blk.1.ffn_gate_shexp.weight is IQ2_S, an expert type in a dense matrix
     int wrong_role;         // 1: blk.1.ssm_beta_alpha is Q4_K; 2: blk.1.ffn_gate_shexp is Q4_K (only the MTP block's is); 3: blk.1.hc_attn_up is BF16; 4: blk.3.attn_k is IQ4_XS; 5: blk.4 (MTP) ffn_gate_shexp is IQ4_XS
@@ -96,9 +99,11 @@ SQ uint8_t q4byte(const char *name, size_t j) {
     return (uint8_t)(0x20 + h % 28);
 }
 
-static int q4_bf16, q4_spread; // the layout of the file being written
+static int q4_bf16, q4_spread, q4_single, q4_antirez; // the layout of the file being written
 SQ void q4add(q4model *m, const char *name, int type, int nd, int a, int b, int c, int part) {
     if (q4_bf16 && nd == 2 && type != 0 && strstr(name, "_exps") == NULL && strcmp(name, "output.weight") && strcmp(name, "per_layer_token_embd.weight")) type = strcmp(name, "token_embd.weight") ? 30 : 8;
+    if (q4_antirez && nd >= 2 && type != 0) type = strstr(name, "_down_exps") ? type : strstr(name, "_exps") ? 12 : 30; // (the synthetic down rows are shorter than a Q4_K block)
+    if (q4_single) part = 0;
     if (q4_spread) part = !strcmp(name, "per_layer_token_embd.weight") ? 1 : 1 + (m->n & 1);
     q4t *t = &m->t[m->n++];
     assert(m->n <= 256);
@@ -269,8 +274,10 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
     assert(m);
     q4_bf16 = o->bf16;
     q4_spread = o->spread;
+    q4_single = o->single;
+    q4_antirez = o->antirez;
     q4add(m, "token_embd.weight", o->mixed ? 30 : 13, 2, Q4S_E, Q4S_V, 0, 0);
-    q4add(m, "output.weight", 14, 2, Q4S_E, Q4S_V, 0, 0);
+    q4add(m, "output.weight", o->nl_output ? 20 : 14, 2, Q4S_E, Q4S_V, 0, 0);
     q4add(m, "output_hc_norm.weight", 0, 1, Q4S_HC * Q4S_E, 0, 0, 0);
     q4add(m, "output_hc_down.weight", o->mixed ? 30 : 8, 2, Q4S_HC * Q4S_E, Q4S_R, 0, 0);
     q4add(m, "output_hc_up.weight", o->mixed ? 30 : 8, 2, Q4S_R, Q4S_HC * Q4S_E, 0, 0);
@@ -280,7 +287,7 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
     q4add(m, "per_layer_token_embd.weight", o->mixed ? 30 : 20, 2, Q4S_PLE_ROW, rows, 0, o->table_in_part1 ? 0 : 1);
     int total = m->n;
     char p1[512], p2[512];
-    const int count = o->split_count ? o->split_count : o->spread ? 3 : 2;
+    const int count = o->split_count ? o->split_count : o->spread ? 3 : o->single ? 1 : 2;
     snprintf(p1, sizeof p1, "%s/%s-00001-of-%05d.gguf", dir, base, count);
     snprintf(p2, sizeof p2, "%s/%s-00002-of-%05d.gguf", dir, base, count);
     if (out_path) snprintf(out_path, 512, "%s", p1);
@@ -288,7 +295,7 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
     const int tcount = o->tensors_count_both ? o->tensors_count_both : total;
     q4file(&f1, m, 0, count, 0, tcount, 1, o);
     FILE *f = fopen(p1, "wb"); assert(f); fwrite(f1.buf, 1, f1.n, f); fclose(f);
-    if (!o->no_part2) {
+    if (!o->no_part2 && !o->single) {
         q4file(&f2, m, 1, o->split_count2 ? o->split_count2 : count, o->split_no2 ? o->split_no2 : 1, o->tensors_count2 ? o->tensors_count2 : tcount, 0, o);
         f = fopen(p2, "wb"); assert(f); fwrite(f2.buf, 1, f2.n, f); fclose(f);
     }
@@ -300,7 +307,7 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
         f = fopen(p3, "wb"); assert(f); fwrite(f3.buf, 1, f3.n, f); fclose(f);
         free(f3.buf);
     }
-    q4_bf16 = q4_spread = 0;
+    q4_bf16 = q4_spread = q4_single = q4_antirez = 0;
     free(f1.buf); free(f2.buf);
     if (model_out) *model_out = m; else { free(m->data[0].buf); free(m->data[1].buf); free(m->data[2].buf); free(m); }
 }

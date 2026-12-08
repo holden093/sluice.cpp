@@ -47,7 +47,8 @@ size_t gguf_row_bytes(uint32_t type, int64_t n);
 // Opens a model file. A split model (split.count above 1) is opened by its first part, named <base>-00001-of-0000N.gguf: the other parts are found beside it,
 // checked (split.no, split.count, the sum of split.tensors.count) and their tensors added with part set. A missing or wrong part is a die() naming the file.
 gguf *gguf_open(const char *path);
-// The same, with `table` standing in for the part file that holds the same tensors (a separate n-gram table): that part may then be missing. The table file's own
+// The same, with `table` standing in for the part file that holds the same tensors (a separate n-gram table): that part may then be missing. In a one-file model
+// that has the tensor inside, the tensor is read from the table file instead. The table file's own
 // split keys are ignored; any other key it has must equal the model's. A table that stands in for no part, or contradicts the model, is a die() naming both files.
 gguf *gguf_open_with(const char *path, const char *table);
 // The opened file alone, without the other parts of a split model: for its metadata.

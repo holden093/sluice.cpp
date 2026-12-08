@@ -30,6 +30,8 @@
 #define N_CALLS (1 + N_GEN)
 #define LIMIT_MEDIAN 1e-5
 #define LIMIT_P1 3e-4
+// A file whose unmutated named tensors agree far better than that has a stricter median limit of its own (Q4_TENSOR_MEDIAN, set by its registration): it can only tighten.
+static double tensor_median = LIMIT_MEDIAN;
 
 static int checks, failures;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); failures++; } } while (0)
@@ -111,6 +113,11 @@ int main(int argc, char **argv) {
     if (argc != 4 && argc != 5) { fprintf(stderr, "usage: test_q4_layers MODEL ORACLE_DIR OUT_PREFIX [FIRST:LAST]\n"); return 2; }
     int first_layer = 0, last_layer = NL - 1;
     if (argc == 5 && sscanf(argv[4], "%d:%d", &first_layer, &last_layer) != 2) die("the layer range is FIRST:LAST");
+    const char *tight = getenv("Q4_TENSOR_MEDIAN");
+    if (tight) {
+        tensor_median = atof(tight);
+        if (!(tensor_median > 0 && tensor_median <= LIMIT_MEDIAN)) die("Q4_TENSOR_MEDIAN %s: it may only tighten the limit of %.0e", tight, LIMIT_MEDIAN);
+    }
     const char *model_path = argv[1], *oracle = argv[2], *out_prefix = argv[3];
 
     // The tokens: the prompt, then the oracle's greedy continuation.
@@ -206,7 +213,7 @@ int main(int argc, char **argv) {
             for (int j = 0; j < ref_tokens; j++) c[j] = cosine(t->data + (size_t)j * (size_t)t->width, ref + (size_t)j * (size_t)t->width, t->width);
             dev_of(c, ref_tokens, &med, &p1);
             printf("%-5d %-20s %.3e          %.3e\n", il, want, med, p1);
-            CHECK(med <= LIMIT_MEDIAN && p1 <= LIMIT_P1, "layer %d %s deviates: median %.3e (limit %.0e), p1 %.3e (limit %.0e)", il, want, med, LIMIT_MEDIAN, p1, LIMIT_P1);
+            CHECK(med <= tensor_median && p1 <= LIMIT_P1, "layer %d %s deviates: median %.3e (limit %.0e), p1 %.3e (limit %.0e)", il, want, med, tensor_median, p1, LIMIT_P1);
         }
 
         // The layer's output against the oracle's records of all calls (the last layer: the last token only).

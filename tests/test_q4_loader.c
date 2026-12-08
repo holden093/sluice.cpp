@@ -441,6 +441,26 @@ int main(int argc, char **argv) {
         CHECK(rc == 0 && strstr(out, "eof ok"), "experts at the end of a file: %d %s", rc, out);
     }
 
+    // ---- antirez's layout and types: one file with the n-gram table inside; --ngram-table still takes its place
+    {
+        char one[512], table[512], spec[1100];
+        q4write(work, "antirez", &(q4opts){.single = 1, .antirez = 1}, one, NULL);
+        int rc = in_child(dump_run, one, out, sizeof out);
+        CHECK(rc == 0 && strstr(out, "dump ok") && strstr(out, "in the model file"), "a one-file model with BF16 everywhere: %d %s", rc, out);
+        snprintf(table, sizeof table, "%s/table-single.gguf", work);
+        q4write_table(table, (q4table){.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS});
+        snprintf(spec, sizeof spec, "%s|%s", one, table);
+        rc = in_child(table_load, spec, out, sizeof out);
+        CHECK(rc == 0 && strstr(out, "separate table ok: type 30"), "a table file in place of the one inside the model: %d %s", rc, out);
+        q4write_table(table, (q4table){.type = 30, .width = 64, .rows = Q4S_PLE_ROWS});
+        rc = in_child(table_load, spec, out, sizeof out);
+        CHECK(rc == 1 && strstr(out, "64 values") && strstr(out, table) && strstr(out, one), "a narrower one is refused naming both files: %d %s", rc, out);
+        q4write_table(table, (q4table){.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .name = "per_layer_other.weight"});
+        rc = in_child(table_load, spec, out, sizeof out);
+        CHECK(rc == 1 && strstr(out, "per_layer_other.weight") && strstr(out, table), "a file with another tensor is refused: %d %s", rc, out);
+    }
+    broken("IQ4_NL output", (q4opts){.nl_output = 1}, NULL, "output.weight has weight type IQ4_NL (20)");
+
     // ---- is a named table one of the supported ones? Size and two 1 MiB samples (at 1 MiB and at the end).
     {
         const size_t size = (size_t)3 << 20;

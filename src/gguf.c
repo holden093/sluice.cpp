@@ -215,6 +215,15 @@ static int same_tensors(const gguf *a, const gguf *b) {
     return 1;
 }
 
+// Any key the table file has besides the split ones must equal the model's.
+static void check_table_keys(const gguf *g, const gguf *tab, const char *path, const char *table) {
+    for (int i = 0; i < tab->n_kv; i++) {
+        const gguf_kv *a = &tab->kv[i], *b = gguf_find_kv(g, a->key);
+        if (strncmp(a->key, "split.", 6) && b && (a->type != b->type || kv_bytes(a) != kv_bytes(b) || memcmp(a->data, b->data, kv_bytes(a))))
+            die("the n-gram table %s does not match the model %s: they disagree on %s", table, path, a->key);
+    }
+}
+
 gguf *gguf_open_first(const char *path) {
     gguf *g = open_one(path);
     g->part_path = xcalloc(1, sizeof *g->part_path);
@@ -228,7 +237,29 @@ gguf *gguf_open_with(const char *path, const char *table) {
     gguf *g = gguf_open_first(path);
     const int count = kv_int(g, "split.count", 1);
     if (count <= 1) {
-        if (table) die("the n-gram table %s does not match the model %s: the model is one file and has no part that a table file could stand in for", table, path);
+        if (!table) return g;
+        // A one-file model: the tensors of the table file take the place of the model's tensors of the same name, as the second part of a split one.
+        gguf *tab = open_one(table);
+        check_table_keys(g, tab, path, table);
+        g->n_parts = 2;
+        g->part_path = grow_(g->part_path, 2 * sizeof *g->part_path);
+        g->part_size = grow_(g->part_size, 2 * sizeof *g->part_size);
+        g->part_path[1] = xstrdup(table);
+        g->part_size[1] = tab->file_size;
+        g->table = xstrdup(table);
+        g->table_hash = gguf_identity(tab);
+        for (int i = 0; i < tab->n_tensors; i++) {
+            gguf_tensor *own = NULL;
+            for (int j = 0; j < g->n_tensors && !own; j++)
+                if (!strcmp(g->tensors[j].name, tab->tensors[i].name)) own = &g->tensors[j];
+            if (!own) die("the n-gram table %s does not match the model %s: it holds %s, which the model does not have", table, path, tab->tensors[i].name);
+            const char *name = own->name;
+            *own = tab->tensors[i];
+            free((void *)own->name);
+            own->name = name;
+            own->part = 1;
+        }
+        free_one(tab, 0);
         return g;
     }
     const int no = kv_int(g, "split.no", 0);
@@ -237,11 +268,7 @@ gguf *gguf_open_with(const char *path, const char *table) {
     if (!probe) die("%s belongs to a split model of %d files but its name is not <name>-00001-of-%05d.gguf: the other parts cannot be found", path, count, count);
     free(probe);
     gguf *tab = table ? open_one(table) : NULL;
-    for (int i = 0; tab && i < tab->n_kv; i++) {
-        const gguf_kv *a = &tab->kv[i], *b = gguf_find_kv(g, a->key);
-        if (strncmp(a->key, "split.", 6) && b && (a->type != b->type || kv_bytes(a) != kv_bytes(b) || memcmp(a->data, b->data, kv_bytes(a))))
-            die("the n-gram table %s does not match the model %s: they disagree on %s", table, path, a->key);
-    }
+    if (tab) check_table_keys(g, tab, path, table);
     int used = 0;
     g->n_parts = count;
     g->part_path = grow_(g->part_path, (size_t)count * sizeof *g->part_path);

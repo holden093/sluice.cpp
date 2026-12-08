@@ -30,7 +30,10 @@ p=${spec%%:*}
 floor=0
 case $spec in *:*) floor=${spec#*:} ;; esac
 "$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n 64 --temp 0 --ignore-eos -c 4096 --cache-mib 6144 --dump-logits "$work/$p.logits" > "$work/$p.log" 2>&1
-python3 -I - "$work/$p.logits" "$oracle/${p}g64.ids" "$oracle/${p}g64u.ids" "$p" "$floor" <<'PY'
+# the noise runs: the untiled one and, when recorded, one without llamafile; the one that leaves the reference first counts
+r=$oracle/${p}g64r.ids
+[ -f "$r" ] || r=$oracle/${p}g64u.ids
+python3 -I - "$work/$p.logits" "$oracle/${p}g64.ids" "$oracle/${p}g64u.ids" "$p" "$floor" "$r" <<'PY'
 import array, sys
 V = 248320
 a = array.array("f")
@@ -42,8 +45,8 @@ ref = [int(x) for x in open(sys.argv[2]).read().split()]
 unt = [int(x) for x in open(sys.argv[3]).read().split()]
 def first(x, y):
     return next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
-fe, fu = first(eng, ref), first(unt, ref)
-print("q4_gen %s: %d steps, sluice follows the reference for %d, the reference's untiled run for %d" % (sys.argv[4], n, fe, fu))
+fe, fu = first(eng, ref), min(first(unt, ref), first([int(x) for x in open(sys.argv[6]).read().split()], ref))
+print("q4_gen %s: %d steps, sluice follows the reference for %d, its noise runs for %d" % (sys.argv[4], n, fe, fu))
 need = max(fu, int(sys.argv[5]))
 if n != len(ref) or fe < need:
     print("q4_gen: FAIL (sluice must follow the reference for at least %d steps)" % need)

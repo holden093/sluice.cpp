@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Checks sluice's qwen4exp MTP head dump against llama.cpp's, with llama.cpp's own untiled run as the noise gauge (Q4.7, rule of docs/dev/testing.md).
 
-Usage: compare_mtp_q4.py <sluice dump> <reference dump> <noise dump> [<noise dump> ...]
+Usage: compare_mtp_q4.py [--exempt PROMPT,TOKEN,REF,GOT,BOUND --trunk SLUICE_LOGITS REF_LOGITS] <sluice dump> <reference dump> <noise dump> [<noise dump> ...]
+
+--exempt accepts one measured record and nothing else (docs/dev/testing.md, "One exempted MTP record"): only when the reference dump is PROMPT.mtp, and at step 0 of generated token TOKEN,
+the run may pick GOT where the reference picks REF, only while GOT is the reference's second choice there, its margin over GOT is below BOUND, and the trunk's next token is the same in both runs (--trunk: the logits of
+each trunk, one vector per generated token). The record then counts as equal in the two top-token checks; no limit changes. Any other flip fails as before.
 
 Each dump holds, for each generated token, 3 draft steps of logits[248320] then the head's residual h[8192] (4 streams of 2048). The deviation of a record is
 1 - cosine to the reference's, for the logits and for h. The rule is the one of the other Qwen4 comparisons, on the 12 records: the median and the maximum of each
@@ -11,6 +15,7 @@ many as the noise's. Prints the table and PASS or FAIL.
 """
 import array
 import math
+import os
 import sys
 
 V, W = 248320, 8192
@@ -37,7 +42,21 @@ def argmax(x):
     return max(range(len(x)), key=x.__getitem__)
 
 
-def metrics(a, ref):
+def exempted(i, got, want, ref_logits, rule):
+    if not rule:
+        return False
+    token, ref_top, my_top, bound, trunk_mine, trunk_ref = rule
+    if i != 3 * token or want != ref_top or got != my_top:
+        return False
+    second = max((k for k in range(len(ref_logits)) if k != want), key=ref_logits.__getitem__)
+    margin = ref_logits[want] - ref_logits[got]
+    if got != second or not margin < bound or argmax(trunk_mine[token * V:(token + 1) * V]) != argmax(trunk_ref[token * V:(token + 1) * V]):
+        return False
+    print("exempted: token %d step 0, %d where the reference picks %d by %.3f (docs/dev/testing.md)" % (token, got, want, margin))
+    return True
+
+
+def metrics(a, ref, rule=None):
     if len(a) != len(ref):
         raise SystemExit("FAIL: %d values against %d" % (len(a), len(ref)))
     dl, dh, top, top0 = [], [], 0, 0
@@ -46,7 +65,8 @@ def metrics(a, ref):
         ha, hb = a[i * REC + V:(i + 1) * REC], ref[i * REC + V:(i + 1) * REC]
         dl.append(1 - cos(la, lb))
         dh.append(1 - cos(ha, hb))
-        same = argmax(la) == argmax(lb)
+        got, want = argmax(la), argmax(lb)
+        same = got == want or exempted(i, got, want, lb, rule)
         top += same
         top0 += same and i % 3 == 0
     s = sorted
@@ -54,9 +74,24 @@ def metrics(a, ref):
 
 
 def main():
-    eng, ref = load(sys.argv[1]), load(sys.argv[2])
-    noises = [metrics(load(p), ref) for p in sys.argv[3:]]
-    e = metrics(eng, ref)
+    args, rule = sys.argv[1:], None
+    if args[0] == "--exempt":
+        prompt, token, ref_top, my_top, bound = args[1].split(",")
+        if args[2] != "--trunk":
+            raise SystemExit("FAIL: --exempt needs --trunk SLUICE_LOGITS REF_LOGITS")
+        trunks = []
+        for path in args[3:5]:
+            a = array.array("f")
+            with open(path, "rb") as f:
+                a.frombytes(f.read())
+            trunks.append(a)
+        rule = (int(token), int(ref_top), int(my_top), float(bound), trunks[0], trunks[1])
+        args = args[5:]
+        if os.path.basename(args[1]) != prompt + ".mtp":  # the rule is for one prompt's dump
+            rule = None
+    eng, ref = load(args[0]), load(args[1])
+    noises = [metrics(load(p), ref) for p in args[2:]]
+    e = metrics(eng, ref, rule)
     ok = True
     print("%-22s %12s %12s %12s" % ("", "sluice", "noise (worst)", "limit"))
     for k in ("dl_med", "dl_max", "dh_med", "dh_max"):

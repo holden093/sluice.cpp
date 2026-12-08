@@ -490,3 +490,6 @@ include(cmake/q4_8c.cmake)
 
 # Q4.8d: the two Q8_0 files of Qwen4 (cmake/q4_8d.cmake).
 include(cmake/q4_8d.cmake)
+
+# Q4.8e: antirez's file against its reference oracle (cmake/q4_8e.cmake).
+include(cmake/q4_8e.cmake)

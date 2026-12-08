@@ -525,3 +525,18 @@ Conditions, 8 December 2026: `sluice --cpu`, greedy 64 tokens, `-b 512 --cache-m
 | prose | UD-IQ4_XS | 1.0068 ± 0.0060 | 0.0706 ± 0.0025 | 0.0218 | 0.872 | 5.47 | 89.61 ± 0.39% |
 | code | UD-Q8_K_XL | 1.0004 ± 0.0038 | 0.0170 ± 0.0014 | 0.0005 | 0.232 | 3.94 | 97.11 ± 0.26% |
 | code | UD-IQ4_XS | 0.9965 ± 0.0053 | 0.0380 ± 0.0021 | 0.0013 | 0.562 | 2.32 | 94.91 ± 0.34% |
+
+### antirez's Qwen4 file on the CPU (Q4.8e)
+
+`sluice --cpu`, 1,314-token prompt, greedy 64 tokens, `-b 512 --cache-mib 8192`, 8 December 2026, AC power, load average 3 to 11, one run (not a speed claim): prefill 24.6 tok/s, generation 7.8 tok/s, expert hit rate 36.9% (prompt) and 90.1% (generation).
+
+**Quality** against ggml-org's Q8_0, the method, texts, flags and base files of "Qwen4 files against Q8_0". **The base is itself an 8-bit file**, and antirez's file keeps everything but the routed experts in BF16: the distance to the base is not a distance from the full-precision model, and it counts what the base's 8 bits lose as well.
+
+| Text | File | PPL ratio to Q8_0 | KL mean | KL median | KL 99% | KL max | Same top token |
+|---|---|---|---|---|---|---|---|
+| prose | antirez Q4_K-Routed-BF16 | 1.0164 ± 0.0059 | 0.0619 ± 0.0027 | 0.0173 | 0.782 | 7.22 | 90.40 ± 0.38% |
+| prose | UD-IQ4_XS | 1.0068 ± 0.0060 | 0.0706 ± 0.0025 | 0.0218 | 0.872 | 5.47 | 89.61 ± 0.39% |
+| prose | UD-Q8_K_XL | 1.0001 ± 0.0039 | 0.0284 ± 0.0014 | 0.0074 | 0.370 | 4.35 | 93.66 ± 0.31% |
+| code | antirez Q4_K-Routed-BF16 | 1.0075 ± 0.0053 | 0.0292 ± 0.0017 | 0.0010 | 0.438 | 2.25 | 95.67 ± 0.32% |
+| code | UD-IQ4_XS | 0.9965 ± 0.0053 | 0.0380 ± 0.0021 | 0.0013 | 0.562 | 2.32 | 94.91 ± 0.34% |
+| code | UD-Q8_K_XL | 1.0004 ± 0.0038 | 0.0170 ± 0.0014 | 0.0005 | 0.232 | 3.94 | 97.11 ± 0.26% |

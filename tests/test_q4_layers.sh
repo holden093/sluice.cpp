@@ -9,6 +9,7 @@ set -eu
 model=$1
 build=$(cd "${2:-build}" && pwd)
 oracle=$3
+[ -z "${4:-}" ] || export Q4_TENSOR_MEDIAN=$4 # a stricter median limit for the named tensors of one file (test_q4_layers.c)
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 if [ ! -f "$model" ] || [ ! -f "$oracle/SHA256SUMS" ]; then
@@ -25,6 +26,8 @@ mkdir -p "$work"
 ${CXX_REF:-g++} -O2 -std=c++17 "$repo/tools/ref_compare.cpp" -o "$work/ref_compare"
 "$build/test_q4_layers" "$model" "$oracle" "$work/eng" > "$work/layers.log"
 tail -1 "$work/layers.log"
-"$work/ref_compare" "$work/eng" "$oracle/p37" 248320 2048 8 --streams 4 --noise "$oracle/p37u" --noise "$oracle/p37t8" --cut 39 --factor 2.6 --layers-only > "$work/cmp.log" || { tail -30 "$work/cmp.log"; echo "q4_layers: ref_compare FAIL"; exit 1; }
+noise=(--noise "$oracle/p37u" --noise "$oracle/p37t8")
+[ -f "$oracle/p37r.logits" ] && noise+=(--noise "$oracle/p37r") # as test_q4_forward.sh
+"$work/ref_compare" "$work/eng" "$oracle/p37" 248320 2048 8 --streams 4 "${noise[@]}" --cut 39 --factor 2.6 --layers-only > "$work/cmp.log" || { tail -30 "$work/cmp.log"; echo "q4_layers: ref_compare FAIL"; exit 1; }
 tail -1 "$work/cmp.log"
 echo "q4_layers: PASS"

@@ -135,11 +135,19 @@ int main(int argc, char **argv) {
     if (dump) fwrite(llama_get_logits_ith(ctx, -1), 4, (size_t)nv, f_logits);
     const auto t1 = std::chrono::steady_clock::now();
 
-    // Greedy continuation, so both engines walk the same tokens when they agree.
+    // Greedy continuation, so both engines walk the same tokens when they agree. REF_FORCE_TOKENS=FILE feeds the ids of FILE instead (as SLUICE_TEST_FORCE_TOKENS does in sluice):
+    // a noise run that would flip a near tie then still computes every later position from the oracle's inputs.
+    std::vector<llama_token> forced;
+    if (const char *path = getenv("REF_FORCE_TOKENS")) {
+        std::ifstream f(path);
+        for (long v; f >> v;) forced.push_back((llama_token)v);
+        if ((int)forced.size() < n_gen) { fprintf(stderr, "%s has %zu ids, %d are needed\n", path, forced.size(), n_gen); return 1; }
+    }
     for (int g = 0; g < n_gen; g++) {
         const float *l = llama_get_logits_ith(ctx, -1);
         llama_token best = 0;
         for (int i = 1; i < nv; i++) if (l[i] > l[best]) best = i;
+        if (!forced.empty()) best = forced[(size_t)g];
         llama_batch b = llama_batch_get_one(&best, 1);
         if (llama_decode(ctx, b)) { fprintf(stderr, "decode failed\n"); return 1; }
         if (dump) fwrite(llama_get_logits_ith(ctx, -1), 4, (size_t)nv, f_logits);

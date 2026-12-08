@@ -46,6 +46,8 @@
 
    **The Qwen4 Q8_0 files (Q4.8d).** `-DSLUICE_TEST_MODEL_QWEN4_Q8=<first file of ggml-org's Q8_0>` adds `q4_q8`; `-DSLUICE_TEST_MODEL_QWEN4_XL=<first file of Unsloth's UD-Q8_K_XL>` with `-DSLUICE_TEST_NGRAM_TABLE=<Unsloth's BF16 table>` adds `q4_q8_xl`. Both run on the CPU and skip without the files.
 
+   **antirez's Qwen4 file (Q4.8e).** `-DSLUICE_TEST_MODEL_ANTIREZ=<the file>` adds `reference_qwen4_antirez`, `reference_qwen4_antirez_long` and `q4_antirez_*`; the oracle is `docs/roadmap/epic-evidence/Q4/oracle-antirez` (or `-DSLUICE_TEST_ANTIREZ_ORACLE=<dir>`), 164.8 GB, not in git; without it they skip. To record it, run the commands of the Unsloth oracle below on this file, then the two noise samples: build `reference/llama.cpp-qwen4` twice more, with `-DGGML_LLAMAFILE=OFF` (`r`) and with `-DGGML_CPU_REPACK=OFF` (`n`), link `tools/ref_dump.cpp` and `tools/ref_mtp.cpp` against each, and run them with `REF_FORCE_TOKENS=<the oracle's greedy ids>` into `<prompt>r.*` (all prompts, `p37.mtp`, `p1314.mtp`) and `<prompt>n.*` (`p8k` and the two `.mtp`); `p37g64r.ids` is the argmax of a free 64-token `r` run. The test `mtp_exempt` (no model) checks the one exemption of `q4_antirez_mtp_long`.
+
    **The Qwen4 GPU kernels (Q4.8).** The test `sycl_kernels_q4` compares the GPU matrix kernels of the Q4_K, Q5_K and BF16 types with the CPU kernels, on tensors of the Unsloth Qwen4 file and on random blocks. It is added to a SYCL build when you pass `-DSLUICE_TEST_MODEL_QWEN4=<the first file>`, and it skips (exit status 77) without the file or a GPU. It takes about 1 second with the model file in the page cache and 0.3 GiB of resident memory. It holds the model lock.
 
 5. Build sluice and the tests again.

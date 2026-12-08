@@ -8,6 +8,8 @@ Qwen4-35B-A3B runs on the CPU only. Start it with `--cpu` (the GPU path refuses 
 
 Qwen4 reads an n-gram table from the SSD, a few rows for each token. By default it is the model's second file (`-00002-of-00002.gguf`). `--ngram-table FILE` reads another table file instead. The second file is then not needed.
 
+antirez's one-file model has its table inside and needs nothing else; `--ngram-table` still replaces it.
+
 Each model goes with its publisher's table ([supported files](../models/supported-files.md)). For the Unsloth model, Unsloth's BF16 table is recommended (38 GiB; its measured quality equals that of the 10.7 GiB part 2 within uncertainty):
 
 ```sh

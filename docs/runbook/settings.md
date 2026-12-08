@@ -215,7 +215,8 @@ The names of these keys are the flag names with `_` for `-` and without the dash
 - The names are those of the per-model profile ([Presets and model profiles](settings.md#presets-and-model-profiles)): `basename-finetune` (from `general.basename` and `general.finetune`), `general.basename`, and `general.size_label`. sluice does not hash the file.
 - A model can match several sections (`Qwen3.6-35B-A3B` and `35B-A3B`). The more specific name, in the order above, has the last word.
 - The keys of a section override the top level (any key but `model`).
-- A section for another model is not an error.
+- A section for another model is not an error, so a section whose name the file does not have is skipped without a word.
+- **The Qwen4 files have different names.** antirez's `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` takes `[model Qwen4]` and `[model 35B-A3B]` (`Qwen4` has the last word). Unsloth's UD-IQ4_XS and UD-Q8_K_XL and ggml-org's Q8_0 take only `[model 256x23B]`: their files have no `general.basename`. A `[model Qwen4]` section does nothing for them. To see which section was used, run with `--stats` and read the `settings` line.
 
 ### Precedence
 

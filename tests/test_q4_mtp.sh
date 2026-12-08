@@ -6,6 +6,7 @@ model=$1
 build=$(cd "${2:-build}" && pwd)
 oracle=$3
 which=${4:-short}
+exempt=${5:-} # PROMPT,TOKEN,REF,GOT,BOUND: one exempted record of one file's run (compare_mtp_q4.py --exempt, docs/dev/testing.md)
 here=$(cd "$(dirname "$0")" && pwd)
 case $which in short) p=p37 ;; long) p=p1314 ;; *) echo "short or long"; exit 2 ;; esac
 if [ ! -f "$model" ] || [ ! -f "$oracle/$p.mtp" ] || [ ! -f "$oracle/${p}u.mtp" ]; then
@@ -15,13 +16,18 @@ fi
 . "$here/isolate_config.sh"
 # As in test_q4_forward.sh: a shorter set when the noise run leaves the reference's greedy tokens (3 tokens instead of 4).
 n=4
-if [ "$which" = long ] && [ -f "$oracle/p1314g3.mtp" ]; then p=p1314g3; n=3; fi
 # An oracle directory named oracle<suffix> gets its own work directory.
 tag=$(basename "$oracle" | sed 's/^oracle//')
 work=$build/q4_mtp_$which$tag
 rm -rf "$work"
 mkdir -p "$work"
-"$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n "$n" --temp 0 --ignore-eos -c 4096 --cache-mib 12288 --dump-mtp "$work/eng.mtp" > "$work/run.log" 2>&1
-python3 -I "$here/compare_mtp_q4.py" "$work/eng.mtp" "$oracle/$p.mtp" "$oracle/${p}u.mtp" | tee "$work/cmp.log"
+"$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n "$n" --temp 0 --ignore-eos -c 4096 --cache-mib 12288 --dump-mtp "$work/eng.mtp" --dump-logits "$work/eng.logits" > "$work/run.log" 2>&1
+noise=("$oracle/${p}u.mtp")
+for s in r n; do # llama.cpp without llamafile (r) and without its repacked kernels (n), as test_q4_forward.sh
+    [ -f "$oracle/${p}$s.mtp" ] && noise+=("$oracle/${p}$s.mtp")
+done
+rule=()
+[ -z "$exempt" ] || rule=(--exempt "$exempt" --trunk "$work/eng.logits" "$oracle/$p.logits")
+python3 -I "$here/compare_mtp_q4.py" "${rule[@]}" "$work/eng.mtp" "$oracle/$p.mtp" "${noise[@]}" | tee "$work/cmp.log"
 tail -1 "$work/cmp.log" | grep -q PASS || { echo "q4_mtp ($which): FAIL"; exit 1; }
 echo "q4_mtp ($which): PASS"
