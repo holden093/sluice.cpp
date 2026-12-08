@@ -229,11 +229,14 @@ static int one_of(const char *w, const char *const *list) {
     return 0;
 }
 
-static const char *const elevating[] = {"sudo", "sudoedit", "doas", "pkexec", "su", "run0", "nsenter", NULL};
+// Programs that are refused whatever their words: they give other rights, or start things outside the sandbox
+// (systemd-run), or make namespaces in which one is "root" (unshare).
+static const char *const elevating[] = {"sudo", "sudoedit", "doas", "pkexec", "su", "run0", "nsenter", "systemd-run",
+                                        "unshare", NULL};
 // programs and words of the shell that run what follows them
 static const char *const wrappers[] = {"env",    "nice",    "timeout", "nohup",   "xargs", "setsid", "stdbuf",  "ionice",
                                        "chrt",   "time",    "watch",   "flock",   "strace", "ltrace", "exec",   "command",
-                                       "eval",   "busybox", "toybox",  "unshare", "sh",    "bash",   "dash",    "zsh",
+                                       "eval",   "busybox", "toybox",  "sh",    "bash",   "dash",    "zsh",
                                        "ksh",    "fish",    "parallel", "ssh",  "script", NULL};
 static const char *const keywords[] = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", NULL};
 
@@ -256,20 +259,13 @@ static int holds_elevated(const char *a, int depth) {
     return depth < MAX_NESTING && elevated(a, depth + 1);
 }
 
-// programs that give other rights only when used so: the words from the program's name on
+// machinectl is refused unless it only looks: any other verb can open a shell, start or change a machine
 static int by_its_words(char *const *w, size_t n) {
-    const char *name = base_name(w[0]);
-    if (!strcmp(name, "machinectl")) {
-        for (size_t i = 1; i < n; i++)
-            if (!strcmp(w[i], "shell")) return 1;
-    } else if (!strcmp(name, "systemd-run")) {  // without --user it asks the system's manager
-        for (size_t i = 1; i < n; i++)
-            if (!strcmp(w[i], "--user")) return 0;
-        return 1;
-    } else if (!strcmp(name, "unshare")) {  // becoming "root" in a namespace
-        for (size_t i = 1; i < n; i++)
-            if (!strcmp(w[i], "--map-root-user") || (w[i][0] == '-' && w[i][1] != '-' && strchr(w[i], 'r'))) return 1;
-    }
+    static const char *const looks[] = {"list",           "status",     "show", "list-images", "image-status",
+                                        "show-image",     "list-transfers", NULL};
+    if (strcmp(base_name(w[0]), "machinectl")) return 0;
+    for (size_t i = 1; i < n; i++)
+        if (w[i][0] != '-') return !one_of(w[i], looks);  // the verb; a value of an option counts as one, to be safe
     return 0;
 }
 
@@ -516,8 +512,8 @@ static void decide(command *c, const allowlist *allow, scan *s) {
     if (elevated(c->line, 0)) {
         c->cls = CMD_ELEVATED;
         snprintf(c->why, sizeof c->why,
-                 "This command asks for other rights (sudo, su and the like). sluice-agent never runs such a command: if you "
-                 "want it, run it yourself in your own terminal.");
+                 "This command asks for other rights (sudo, su and the like) or would run something outside the sandbox. "
+                 "sluice-agent never runs such a command: if you want it, run it yourself in your own terminal.");
         return;
     }
     const char *shell = s->unfinished                    ? "a quote or backslash is not finished"

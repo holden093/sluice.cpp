@@ -14,6 +14,9 @@ typedef struct {
     int timeout_s;
     int rules;  // of AGENTS.md; -1 if there is none
     int mouse;
+    const char *rules_error;  // why AGENTS.md cannot be read, or NULL
+    const char *theme;        // "dark", "light" or "auto"
+    int ascii;                // ASCII characters only, whatever the locale says
 } ui_config;
 
 // Runs until the user leaves. 0, or -1 if there is no memory.

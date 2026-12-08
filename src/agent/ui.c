@@ -41,8 +41,9 @@ static long long now_ms(void) {
     return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-static void note(ui *u, const char *text) {
-    view_add(&u->v, ENTRY_NOTE, text, strlen(text));
+static void note(ui *u, tone t, const char *text) {
+    entry *e = view_add(&u->v, ENTRY_NOTE, text, strlen(text));
+    if (e) e->tone = t;
     u->dirty = 1;
 }
 
@@ -272,6 +273,14 @@ static int read_keys(ui *u, int wait_ms) {
     if (got < 0) return -1;
     if (got && term_wait(0) < 0) return -1;
     while (term_pending() && !u->quit) {
+        size_t queued;
+        const unsigned char *head = term_queue(&queued);
+        if (queued >= 2 && head[0] == 0x1b && head[1] == 't') {  // Alt+t: as Ctrl+T (nothing in a paste)
+            term_discard(2);
+            key(u, TK_CTRL_T, &(term_key){0});
+            u->escape_at = 0;
+            continue;
+        }
         term_key tk;
         const term_key_kind k = term_key_decode(&tk);
         if (k == TK_MORE_ESC || k == TK_MORE_UTF8) {
@@ -333,7 +342,7 @@ static void on_tool_call(void *user, int index, const char *id, const char *name
     if (!name) return;
     char line[200];
     snprintf(line, sizeof line, "The model asked for the tool %.80s. Nothing runs tools yet.", name);
-    note(user, line);
+    note(user, TONE_WARN, line);
 }
 
 // ---- what the header shows
@@ -378,7 +387,7 @@ static void greet(ui *u) {
     }
     yyjson_doc_free(d);
     if (*why)
-        note(u, why);
+        note(u, TONE_ERR, why);
     else
         refresh(u);
 }
@@ -407,10 +416,17 @@ static void send_message(ui *u) {
     if (u->streaming) return;  // the text stays in the box until the reply is over
     if (!u->len || strspn(u->input, " \t\n") == u->len) return;
     if (u->input[0] == '/' && !strchr(u->input, '\n')) {
-        if (!strcmp(u->input, "/quit"))
+        if (!strcmp(u->input, "/quit")) {
             u->quit = 1;
-        else
-            note(u, "unknown command (/quit leaves)");
+        } else if (!strncmp(u->input, "/theme", 6) && (!u->input[6] || u->input[6] == ' ')) {
+            const char *name = u->input + 6 + strspn(u->input + 6, " ");
+            if (theme_known(name))
+                u->v.look = look_detect(name, u->cfg->ascii);
+            else
+                note(u, TONE_WARN, "/theme takes dark, light or auto");
+        } else {
+            note(u, TONE_WARN, "unknown command (/quit leaves, /theme changes the colours)");
+        }
         set_input(u, "");
         return;
     }
@@ -423,7 +439,7 @@ static void send_message(ui *u) {
 
     char *body = agent_chat_json(u->cfg->st, u->cfg->model, u->talk, u->n_talk, u->cfg->max_tokens);
     if (!body) {
-        note(u, "The message is not valid text, or memory is short.");
+        note(u, TONE_ERR, "The message is not valid text, or memory is short.");
         forget_last(u);
         return;
     }
@@ -442,11 +458,11 @@ static void send_message(ui *u) {
     const entry *r = u->reply >= 0 ? &u->v.e[u->reply] : NULL;
     if (!r || !r->len || keep(u, "assistant", r->text, r->len)) forget_last(u);
     if (res.status == AG_CANCELLED)
-        note(u, "(stopped)");
+        note(u, TONE_WARN, "(stopped)");
     else if (res.status != AG_OK)
-        note(u, res.error);
+        note(u, TONE_ERR, res.error);
     else if (!strcmp(res.finish, "length"))
-        note(u, "(cut at the token limit)");
+        note(u, TONE_WARN, "(cut at the token limit)");
     if (!u->quit) refresh(u);
 }
 
@@ -462,6 +478,13 @@ int ui_run(const ui_config *cfg) {
     u.v.project = agent_project();
     u.v.rules = cfg->rules;
     u.v.remote = cfg->ep->remote;
+    u.v.rules_error = cfg->rules_error;
+    u.v.look = look_detect(cfg->theme, cfg->ascii);
+    if (cfg->rules_error) {
+        char why[600];
+        snprintf(why, sizeof why, "AGENTS.md: %s. Its allowlist is not used.", cfg->rules_error);
+        note(&u, TONE_ERR, why);
+    }
 
     term_init();
     const int slot = term_restore_register();

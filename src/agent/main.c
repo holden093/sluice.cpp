@@ -4,11 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "client.h"
 #include "command.h"
 #include "paths.h"
+#include "screen.h"
 #include "request.h"
 #include "term.h"
 #include "ui.h"
@@ -25,6 +27,8 @@ static const char usage[] =
     "Talks to a sluice server (or another OpenAI-style server).\n"
     "  --project DIR         the project folder (default: the current one)\n"
     "  --no-mouse            do not take the mouse (the terminal then selects text as usual)\n"
+    "  --theme NAME          dark, light or auto (default: SLUICE_AGENT_THEME, else dark)\n"
+    "  --ascii               ASCII characters only on the screen (automatic without a UTF-8 locale)\n"
     "  --url URL             http://HOST[:PORT] or unix:/path; default $XDG_RUNTIME_DIR/sluice/server.sock\n"
     "  --allow-remote        permit an address outside this machine and the local network (not encrypted)\n"
     "  --api-key-file FILE   the server's API key, from the first line of FILE (TCP only)\n"
@@ -181,7 +185,9 @@ static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
 int main(int argc, char **argv) {
     const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL;
     long max_tokens = 0, timeout = 600;
-    int allow_remote = 0, mouse = 1;
+    int allow_remote = 0, mouse = 1, ascii = 0;
+    const char *theme = getenv("SLUICE_AGENT_THEME");
+    if (!theme || !*theme) theme = "dark";
     const char *project = ".";
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i];
@@ -191,6 +197,10 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(k, "--allow-remote")) {
             allow_remote = 1;
+            continue;
+        }
+        if (!strcmp(k, "--ascii")) {
+            ascii = 1;
             continue;
         }
         if (!strcmp(k, "--no-mouse")) {
@@ -203,6 +213,7 @@ int main(int argc, char **argv) {
                             : !strcmp(k, "--model")        ? &model
                             : !strcmp(k, "--settings")     ? &settings_file
                             : !strcmp(k, "--project")      ? &project
+                            : !strcmp(k, "--theme")        ? &theme
                                                            : NULL;
         long *count = !strcmp(k, "--max-tokens") ? &max_tokens : !strcmp(k, "--timeout") ? &timeout : NULL;
         if (!text && !count) return wrong("unknown option ", k);
@@ -211,6 +222,7 @@ int main(int argc, char **argv) {
         if (count && number(argv[i], count == &timeout ? 86400 : 1000000000, count))
             return wrong("not a usable number for ", k);
     }
+    if (!theme_known(theme)) return wrong("the theme must be dark, light or auto, not ", theme);
     if (!prompt) {
         const char *term = getenv("TERM");
         if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
@@ -237,10 +249,16 @@ int main(int argc, char **argv) {
         if (agent_project_set(project, err, sizeof err)) return wrong(err, "");
         char path[4200];
         snprintf(path, sizeof path, "%s/AGENTS.md", agent_project());
+        struct stat sb;
+        const int there = !lstat(path, &sb);
+        *err = 0;
         allowlist *rules = allowlist_load(err, sizeof err);
         const ui_config cfg = {.ep = &ep, .api_key = key_file ? key : NULL, .model = model, .st = &st, .max_tokens = max_tokens,
                                .timeout_s = (int)timeout, .mouse = mouse,
-                               .rules = rules && !access(path, F_OK) ? (int)allowlist_size(rules) : -1};
+                               .rules = rules && there ? (int)allowlist_size(rules) : -1,
+                               .rules_error = rules ? NULL : strncmp(err, "AGENTS.md: ", 11) ? err : err + 11,
+                               .theme = theme,
+                               .ascii = ascii};
         allowlist_free(rules);
         const int rc = ui_run(&cfg);
         settings_free(&st);

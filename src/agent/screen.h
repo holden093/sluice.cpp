@@ -5,6 +5,45 @@
 
 #include <stddef.h>
 
+// How the screen is drawn.
+typedef struct {
+    int colour;  // 0 none (bold and reverse only), 256, or 24 (truecolour)
+    int light;   // the "Warm Paper" palette instead of "Slate & Sage"
+    int ascii;   // ASCII characters only
+} look;
+
+int theme_known(const char *name);  // "dark", "light" or "auto"
+// From the theme's name, the --ascii flag and the environment (NO_COLOR, TERM, COLORTERM, COLORFGBG, the locale).
+look look_detect(const char *theme, int ascii);
+// The look used by the layout functions; view_frame sets the view's own.
+void layout_look(const look *l);
+
+// What colour says. Without colour the same is said by a tag in words.
+typedef enum {
+    TONE_PLAIN,
+    TONE_OK,
+    TONE_WARN,
+    TONE_ERR,
+    TONE_ACTION,    // an approval is waiting
+    TONE_ELEVATED,  // other rights are asked for
+    TONE_SYSTEM,    // system access
+    TONE_ADDED,     // lines a change adds
+    TONE_REMOVED,
+    TONE_COUNT
+} tone;
+
+// the tag of a tone, "" for TONE_PLAIN; n: the number of lines of TONE_ADDED and TONE_REMOVED
+void tone_tag(tone t, long n, char *out, size_t size);
+
+typedef enum {
+    G_PROMPT, G_CLOSED, G_OPEN, G_RULE, G_BULLET, G_CODE_TOP, G_CODE_END, G_CODE_BAR, G_CUT, G_DOTS, G_DOT,
+    G_OK, G_FAIL, G_BUSY, G_HALF, G_WARN, G_ARROW, G_COUNT
+} glyph_id;
+
+const char *glyph(glyph_id g, int ascii);
+
+#define NARROW_BELOW 68  // columns: under this the header is one line, the margins 1 cell, and buttons stand one per row
+
 // Rows of a given width, each a string with its own colour sequences.
 typedef struct {
     char **p;
@@ -25,16 +64,20 @@ typedef struct {
     size_t len, cap;
     int tokens;  // ENTRY_THOUGHT: pieces received
     int open;    // ENTRY_THOUGHT: unfolded
+    tone tone;   // ENTRY_NOTE
     // the rows made last time, and what they were made from
     rows made;
     int made_width, made_open, made_tokens;
     size_t made_len;
+    int made_look, made_tone;
 } entry;
 
 typedef struct {
     // the header; NULL or negative: left out
     const char *project;
     int rules;  // of AGENTS.md; -1 if there is no such file
+    const char *rules_error;  // or why the file cannot be read
+    look look;
     int remote;
     const char *model, *thinking;
     long long context_used, context_limit;
@@ -49,7 +92,7 @@ typedef struct {
     size_t cursor;      // a byte offset into input
     const char *hint;  // items, one per line; those that do not fit are left out from the right
     // of the last frame
-    int pane_height;
+    int pane_height, header_rows;
     long *shown;  // for each row of the pane, the entry whose first row it is, or -1
     int shown_n;
 } view;
@@ -64,5 +107,8 @@ char *view_frame(view *v, int width, int height, size_t *len);
 void view_scroll(view *v, long by);
 // The entry that begins on this row of the screen (counted from 1) in the last frame, or -1.
 long view_entry_at(const view *v, int screen_row);
+
+// The buttons of an approval card (A2): beside each other, or one per row in a narrow window.
+void layout_buttons(rows *out, const char *const *labels, size_t n, int window_width);
 
 #endif

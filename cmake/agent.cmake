@@ -84,14 +84,35 @@ if(SLUICE_SERVER_FUZZ)
     target_link_options(fuzz_agent_client PRIVATE -fsanitize=fuzzer,address,undefined)
 endif()
 
-# against the server core's stand-in server, which only a server-core build has
-if(TARGET test_api_main)
-    add_test(NAME agent_client COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/agent/test_agent_client.py
+# The tests against the server core's stand-in server. A server-core build has it; any other build makes its own copy from
+# the same sources, so these tests are registered in every build that has the agent.
+if(NOT TARGET test_api_main)
+    find_package(Threads REQUIRED)
+    add_executable(test_api_main tests/server/test_api_main.c src/server/server.c src/server/json.c src/server/request.c
+        src/server/api.c src/server/messages.c src/server/engine_stub.c)
+    target_include_directories(test_api_main PRIVATE src/server)
+    target_compile_options(test_api_main PRIVATE -UNDEBUG)
+    target_link_libraries(test_api_main PRIVATE ${_agent_vendor} Threads::Threads)
+endif()
+find_program(SLUICE_AGENT_PYTHON python3)
+if(SLUICE_AGENT_PYTHON)
+    add_test(NAME agent_client COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_agent_client.py
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_client_work
         ${CMAKE_SOURCE_DIR}/src/agent/models)
     set_tests_properties(agent_client PROPERTIES TIMEOUT 120)
     # the chat screen under a pseudo-terminal
-    add_test(NAME agent_ui COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/agent/test_ui.py $<TARGET_FILE:sluice-agent>
+    add_test(NAME agent_ui COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_ui.py $<TARGET_FILE:sluice-agent>
         $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_ui_work)
     set_tests_properties(agent_ui PROPERTIES TIMEOUT 120)
+    # the chat screen inside tmux and inside GNU screen; each is skipped where its program is not installed
+    foreach(_mux tmux screen)
+        add_test(NAME agent_mux_${_mux} COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_mux.py $<TARGET_FILE:sluice-agent>
+            $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_mux_${_mux}_work ${_mux})
+        set_tests_properties(agent_mux_${_mux} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endforeach()
+else()
+    foreach(_t agent_client agent_ui agent_mux_tmux agent_mux_screen)
+        add_test(NAME ${_t} COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: python3 was not found when cmake ran")
+        set_tests_properties(${_t} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
+    endforeach()
 endif()

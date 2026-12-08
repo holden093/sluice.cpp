@@ -249,10 +249,30 @@ static void test_classify(void) {
         {"unshare -Urm bash", CMD_ELEVATED},
         {"unshare --map-root-user id", CMD_ELEVATED},
         {"env unshare -r id", CMD_ELEVATED},
+        {"systemd-run id --user", CMD_ELEVATED},
+        {"systemd-run --user --pipe bash", CMD_ELEVATED},
+        {"timeout 5 /usr/bin/systemd-run --user true", CMD_ELEVATED},
+        {"unshare --map-user=0 id", CMD_ELEVATED},
+        {"unshare --user --map-auto bash", CMD_ELEVATED},
+        {"unshare --setuid 0 id", CMD_ELEVATED},
+        {"unshare -U id", CMD_ELEVATED},
+        {"unshare", CMD_ELEVATED},
+        {"machinectl login .host", CMD_ELEVATED},
+        {"machinectl start box", CMD_ELEVATED},
+        {"machinectl bind box /home", CMD_ELEVATED},
+        {"machinectl copy-to box a b", CMD_ELEVATED},
+        {"machinectl -M box enable x", CMD_ELEVATED},
+        {"machinectl --uid root shell", CMD_ELEVATED},
+        {"machinectl status shell; machinectl poweroff x", CMD_ELEVATED},
+        {"sh -c 'machinectl login'", CMD_ELEVATED},
+        {"machinectl", CMD_ASK},
+        {"machinectl status box", CMD_ASK},
+        {"machinectl --no-pager list-images", CMD_ASK},
+        {"machinectl show box", CMD_ASK},
         {"machinectl list", CMD_ASK},
-        {"systemd-run --user id", CMD_ASK},
-        {"env systemd-run --user --wait -q true", CMD_ASK},
-        {"unshare -m ls", CMD_ASK},
+        {"systemd-run --user id", CMD_ELEVATED},
+        {"env systemd-run --user --wait -q true", CMD_ELEVATED},
+        {"unshare -m ls", CMD_ELEVATED},
         {"man systemd-run", CMD_ASK},
         // names that only look alike
         {"echo 'sudo ls'", CMD_ASK},
@@ -323,6 +343,19 @@ static int run_with(const char *line, run_options opt) {
     command_free(&c);
     return rc;
 }
+// a command taken past the classes, to try the sandbox itself against it
+static int unclassified(const char *line, run_options opt) {
+    command c = {.cls = CMD_ASK, .line = strdup(line)};
+    out_len = 0;
+    out[0] = 0;
+    memset(&res, 0, sizeof res);
+    opt.output = collect;
+    opt.approved = 1;
+    int rc = command_run(&c, &opt, &res, err, sizeof err);
+    command_free(&c);
+    return rc;
+}
+
 static int approved(const char *line) { return run_with(line, (run_options){.approved = 1}); }
 static int allowed(const char *line) { return run_with(line, (run_options){0}); }
 
@@ -561,7 +594,7 @@ static void test_closed(void) {
     }
     // closed by default: every way to the user's services fails, also when the command sets the variables itself
     snprintf(line, sizeof line, "XDG_RUNTIME_DIR=%s systemd-run --user --wait -q touch '%s'", run, marker);
-    CHECK(!approved(line) && res.exit_code && access(marker, F_OK));
+    CHECK(!unclassified(line, (run_options){0}) && res.exit_code && access(marker, F_OK));
     snprintf(line, sizeof line, "DBUS_SESSION_BUS_ADDRESS=unix:path=%s busctl --user list --no-pager", bus);
     CHECK(!approved(line) && res.exit_code);
     snprintf(line, sizeof line,
@@ -579,8 +612,9 @@ static void test_closed(void) {
     CHECK(!allowed("busctl --user list") && !res.exit_code && strstr(out, "org.freedesktop"));
     // an approved command with system access reaches the user's services, and it is recorded
     snprintf(line, sizeof line, "systemd-run --user --wait -q touch '%s'", marker);
-    CHECK(!approved(line) && res.exit_code && access(marker, F_OK));
-    CHECK(!run_with(line, (run_options){.approved = 1, .system_access = 1}) && !res.exit_code && !access(marker, F_OK) &&
+    CHECK(approved(line) == -1 && strstr(err, "outside the sandbox") && access(marker, F_OK));
+    CHECK(!unclassified(line, (run_options){0}) && res.exit_code && access(marker, F_OK));
+    CHECK(!unclassified(line, (run_options){.system_access = 1}) && !res.exit_code && !access(marker, F_OK) &&
           res.system_access && res.user_bus);
     unlink(marker);
     // the rest of the runtime directory stays hidden

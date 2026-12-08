@@ -30,6 +30,8 @@ Without `--once` the program shows the chat screen; standard input and output mu
 | `--once PROMPT` | Send one prompt, print the reply, end. |
 | `--project DIR` | The project folder of the chat screen. Default: the current folder. |
 | `--no-mouse` | The chat screen does not take the mouse. |
+| `--theme NAME` | The chat screen's colours: `dark`, `light` or `auto`. Default: the environment variable `SLUICE_AGENT_THEME`, else `dark`. |
+| `--ascii` | The chat screen uses ASCII characters only. |
 | `--url URL` | `unix:/path` or `http://HOST[:PORT]` (port 8080 if not given; a final `/v1` is allowed). Default: the socket `$XDG_RUNTIME_DIR/sluice/server.sock`. `https` is not supported. |
 | `--allow-remote` | Permit a remote address (see below). |
 | `--api-key-file FILE` | The server's API key: the first line of FILE, at most 511 bytes. Sent over TCP only. There is no option that takes the key itself, so that it does not show in the process list. |
@@ -51,11 +53,11 @@ With `--once` the reply goes to standard output as it arrives. The model's think
 
 ## The chat screen
 
-From top to bottom:
+From top to bottom (in a window of 68 columns or more; see Narrow windows):
 
 | Part | Content |
 |---|---|
-| Header, line 1 | `sluice-agent · <project folder>`, how many allowlist patterns `AGENTS.md` has (`AGENTS.md (N rules)`, or `no AGENTS.md`), and `[LOCAL]` or `[REMOTE]` for the server's address. |
+| Header, line 1 | `sluice-agent · <project folder>`, how many allowlist patterns `AGENTS.md` has (`AGENTS.md (N rules)`, `no AGENTS.md`, or `AGENTS.md unreadable: <reason>`, which a note in the conversation repeats), and `[LOCAL]` or `[REMOTE]` for the server's address. |
 | Header, line 2 | `Gideon` (a placeholder name), the model the server lists first (`/v1/models`), the thinking level (from the settings file, else the server's default), the context used and its limit, and the speed of the last reply. What the server does not offer (`/v1/sluice/status`) is left out. These are asked at the start and after each reply. |
 | Conversation | Your messages (`›`), the replies, and notes of the program. The model's thinking is one line, `▸ Thought · N tokens`, until unfolded; the number counts the pieces received. |
 | Input | Grows with the text, to half the window at most. |
@@ -71,7 +73,7 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 | PgUp, PgDn | Scroll. |
 | Home, End | In an empty box: the start, or the end of the conversation. Else: the start or end of the line. Ctrl+Home and Ctrl+End always scroll. |
 | Esc, then t | Show or hide all thinking; t works again and again, also between scrolling keys. Any other key or a click goes back to typing, so that a message may begin with `t`. |
-| Ctrl+T | The same without Esc. |
+| Ctrl+T, Alt+t | The same without Esc. Esc and t typed with no pause between them are Alt+t. |
 | Ctrl+C | Stop the reply (the request is closed); with no reply coming, empty the box. |
 | Ctrl+D | With an empty box and no reply coming: leave. Otherwise: delete the character under the cursor (nothing in an empty box during a reply). The hint says `Ctrl+D quit` only when it does. |
 | `/quit` | Leave (typed and sent with Enter; during a reply, stop it first with Ctrl+C). |
@@ -79,11 +81,64 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 
 The end of the conversation is followed while you are there. Scrolled up, the view stays put as text arrives, and the rule above the input says how many rows are below.
 
-The screen uses the terminal's alternate screen and raw mode, through `term.c`, which restores them however the program ends, also on a crash or `SIGTERM`. A window smaller than 20 by 8 shows only a line that says so.
+The screen uses the terminal's alternate screen and raw mode, through `term.c`, which restores them however the program ends, also on a crash or `SIGTERM`. A window smaller than 20 by 8 shows only a line that says so. The command `/theme dark|light|auto` changes the colours.
 
 For the tests only: with `SLUICE_TEST_AGENT_KILL_ON_ENTER` set, the program sends itself `SIGTERM` the moment it has taken the alternate screen.
 
-Not there yet: colour themes, `NO_COLOR`, an ASCII-only mode and rules for small windows; cards for tools and approvals; saved history and sessions.
+### Inside tmux and GNU screen
+
+Tested, with tmux 3.6 and GNU screen 4.09 in sessions driven by `send-keys` and `stuff`:
+
+| | tmux | screen |
+|---|---|---|
+| Started with | `TERM=tmux-256color` in the pane | `altscreen on`, `defutf8 on`, `term screen-256color` |
+| Checked | A reply; Ctrl+T, Esc (pause) t, Alt+t; Alt+Enter; resize; the pane and the terminal modes restored on leaving. | A reply; Ctrl+T, Esc (pause) t, Alt+t; resize with a client attached; the window and the terminal modes restored on leaving without a resize. |
+| Colours | 256 colours without `COLORTERM`, truecolour codes with `COLORTERM=truecolor` (what tmux keeps in its pane). | The same, seen in what the program wrote to screen (not in what screen shows). |
+
+Screen needs `altscreen on` to bring the window back after the program; without it the chat stays there. After the window of screen 4.09 had been resized while the program ran, the lines from before the program did not come back even with it.
+
+Recommendations, **not tested**:
+
+| Setting | Why |
+|---|---|
+| tmux `set -sg escape-time 20` | Old versions wait 500 ms after Esc. |
+| tmux `set -g mouse on` | So that the wheel and clicks reach the program. |
+| tmux `set -g default-terminal tmux-256color` | The 256 colours in the pane. |
+| tmux `set -as terminal-features ",xterm*:RGB"` | Truecolour passed on to a terminal that has it. |
+| screen `defbce on` | Empty parts of the screen in the background colour. |
+| screen: unset `COLORTERM` inside it | Screen 4 is said not to show truecolour, and the outer terminal's `COLORTERM` may reach its shells. |
+
+**Not tested at all:** running over SSH; the mouse inside tmux and screen; truecolour passed through tmux to the terminal; and how the colours look to the eye, also the contrast of the 256-colour ones.
+
+### Colours
+
+| Name | Dark "Slate & Sage" | 256 | Light "Warm Paper" | 256 |
+|---|---|---|---|---|
+| canvas | `#141619` | 233 | `#F7F6F2` | 255 |
+| card (code, input box) | `#1C1F24` | 234 | `#EEECE6` | 254 |
+| border | `#2D323B` | 236 | `#D5D1C8` | 252 |
+| text | `#E6E9EF` | 255 | `#1E2229` | 235 |
+| secondary, thinking | `#8E96A4` | 246 | `#5C6470` | 241 |
+| accent | `#7AA2F7` | 111 | `#2B5B9E` | 25 |
+| success, added lines | `#7FB088` on `#1B2A22` | 108 on 235 | `#2E6F40` on `#E3F0E6` | 29 on 254 |
+| warning, approval | `#E0A96D` on `#2B2319` | 179 on 235 | `#9A5B13` on `#F7ECD9` | 94 on 230 |
+| error, removed lines | `#E07A7A` on `#2C1C1E` | 174 on 235 | `#B33A3A` on `#F6E2E2` | 131 on 224 |
+
+Truecolour is used when `COLORTERM` is `truecolor` or `24bit`, else the 256 colours. The 256 numbers are the nearest entries, except the light card (254, since the nearest is the canvas) and the light success colour (29, since the nearest is grey). In 256 colours the dark backgrounds of success, warning and error are the same grey; the text colour tells them apart. `auto` takes the light palette when the last number of `COLORFGBG` is 7 or 9 to 15, else the dark one.
+
+### Without colour
+
+With `NO_COLOR` set (to anything) no colour code is sent: only bold and reverse video. What colour would say is then said in words in front of the text: `[OK]`, `[WARN]`, `[ERR]`, `[ACTION REQUIRED]`, `[ELEVATED]`, `[SYSTEM ACCESS]`, `[+ N]` and `[- N]` for N added or removed lines. The approval and diff tags have no user yet. The same holds for `TERM=dumb`, but the chat screen does not start on such a terminal at all (`--once` has no colours).
+
+### ASCII
+
+With `--ascii`, or when the locale (`LC_ALL`, `LC_CTYPE`, `LANG`, the first that is set) is not UTF-8, the screen holds ASCII only: `>` and `v` for the thought markers, `-` and `|` and `+-` for rules and code frames, `...` for a cut, and `[ok]`, `[x]`, `*`, `~`, `!`, `->` for the symbols of later cards. Every other non-ASCII character, also in replies and file names, shows as `?`.
+
+### Narrow windows
+
+The screen has a margin of 2 cells on each side. Under 68 columns the margin is 1 cell and the header is one line: `sluice-agent`, the badge, the rules of `AGENTS.md`, the folder's name, then the server's items, left out from the right when they do not fit. The buttons of an approval card (not built yet) stand one per row.
+
+Not there yet: cards for tools and approvals; saved history and sessions.
 
 ## Local and remote addresses
 
@@ -156,7 +211,7 @@ The command core (`src/agent/command.h`, `src/agent/run.h`) has no screen code. 
 |---|---|---|
 | allowed | Plain words (quoting with `'`, `"` and `\` only) that match the allowlist, and name no file that the rules below object to. | Without a question, without a shell. |
 | ask | Everything else: not on the list; any shell syntax (`\| ; & $ \` > < ( ) { } * ? [ #`, a newline, `~`, an unfinished quote, `NAME=value` before the command); a file outside the project or a hidden file. | Only after the user's yes, as `/bin/sh -c`. |
-| elevated | `sudo`, `sudoedit`, `doas`, `pkexec`, `su`, `run0` or `nsenter`, and `machinectl shell`, `systemd-run` without `--user` or `unshare -r`, where a command stands, also after `env`, `nice`, `timeout`, `nohup`, `xargs`, `setsid`, `stdbuf`, `find -exec`, `sh -c`, `ssh`, `script -c` and similar; also in a here-string or here-document given to one of these, and spelt with quotes, backslashes or `$'...'`. | Never. The user is told to run it in their own terminal. |
+| elevated | `sudo`, `sudoedit`, `doas`, `pkexec`, `su`, `run0`, `nsenter`, `systemd-run` or `unshare` in any form, and `machinectl` with any verb but `list`, `status`, `show`, `list-images`, `image-status`, `show-image`, `list-transfers`, where a command stands, also after `env`, `nice`, `timeout`, `nohup`, `xargs`, `setsid`, `stdbuf`, `find -exec`, `sh -c`, `ssh`, `script -c` and similar; also in a here-string or here-document given to one of these, and spelt with quotes, backslashes or `$'...'`. | Never. The user is told to run it in their own terminal. |
 | secret | A command that is on the list but names a secret file. | Never. |
 
 After a word that runs other commands, **any** later word `sudo`, `su`, ... counts, so `timeout 5 grep su file` is refused although it is harmless. The detection reads words and quoting; it cannot see through variables, command output, globs or brace expansion (`x=su; $x`, `$(echo su)do`, `/usr/bin/sud?`, `{sudo,id}`), a pipe or a file that feeds a shell (`echo ... | sh`, `sh script`), or what a program on another machine does with its input. It also refuses a here-document that only writes such a line into a file. Those are shell commands, which need a yes, and the sandbox gives no way to gain rights.
@@ -268,7 +323,7 @@ Not tested here: the sockets of Podman, containerd, libvirt, LXD and Incus (none
 | `src/agent/command.c` | Words and quoting, the classes, the allowlist. |
 | `src/agent/run.c` | The sandbox, the limits, the environment. |
 
-Tests: `agent_screen` (layout, Markdown, cleaning, frames and scrolling), `agent_ui` (the chat screen under a pseudo-terminal against the stand-in server: replies, folding, stop, keys, scrolling, resize also while a reply stalls, hostile text from a server of the test, and the terminal restored after leaving or a signal), `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
+Tests: `agent_screen` (layout, Markdown, cleaning, frames and scrolling, the palettes, the tags without colour, ASCII, the widths, the button rule and the detection of theme, colours and locale), `agent_ui` (the chat screen under a pseudo-terminal against the stand-in server: replies, folding, `/theme`, `NO_COLOR`, ASCII by flag and locale, an unreadable `AGENTS.md`, a model name with bad bytes, stop, keys, scrolling, resize also while a reply stalls, hostile text from a server of the test, and the terminal restored after leaving or a signal), `agent_mux_tmux` and `agent_mux_screen` (the table under Inside tmux and GNU screen; each is skipped, with the reason, where its program is not installed), `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
 
 ### What `agent_edit` covers
 

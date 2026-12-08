@@ -68,7 +68,8 @@ class Screen:
             self.g = [[" "] * self.cols for _ in range(self.rows)]
 
     def lines(self):
-        return ["".join(r).rstrip() for r in self.g]
+        margin = 1 if self.cols < 68 else 2  # the program's outer margin
+        return ["".join(r[margin:]).rstrip() for r in self.g]
 
     def text(self):
         return "\n".join(self.lines())
@@ -80,8 +81,12 @@ class Session:
         self.size(rows, cols)
         self.before = termios.tcgetattr(self.slave)
         self.out = b""
+        base = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "COLORTERM", "COLORFGBG", "LC_ALL",
+                                                                 "LC_CTYPE", "SLUICE_AGENT_THEME")}
+        base.update(TERM="xterm", LANG="C.UTF-8")
+        base.update(env or {})
         self.p = subprocess.Popen([AGENT, *args], stdin=self.slave, stdout=self.slave, stderr=self.slave,
-                                  env=dict(os.environ, TERM="xterm", **(env or {})), start_new_session=True,
+                                  env=base, start_new_session=True,
                                   preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
 
     def size(self, rows, cols):
@@ -186,6 +191,7 @@ class Hostile:
         self.sock.listen()
         self.port = self.sock.getsockname()[1]
         self.turn = 0
+        self.models = json.dumps({"data": [{"id": "model " + self.EVIL}]}).encode()
         threading.Thread(target=self.run, daemon=True).start()
 
     def run(self):
@@ -198,7 +204,7 @@ class Hostile:
             while b"\r\n\r\n" not in head:
                 head += c.recv(65536)
             if head.startswith(b"GET /v1/models"):
-                self.page(c, json.dumps({"data": [{"id": "model " + self.EVIL}]}).encode())
+                self.page(c, self.models)
             elif head.startswith(b"GET "):
                 self.page(c, json.dumps({"context": {"used": 1, "limit": 2}, "thinking": {"default": "lvl\x1b[31m"}}).encode())
             else:
@@ -240,6 +246,100 @@ def hostile(project, sessions):
     check(s.out.count(b"\x1b[2J") == 1, "a clear-screen of the server's")
     for bad in (b"\x1b]", b"\x07", b"\xc2\x9b", b"\xe2\x80\xae", b"\xe2\x81\xa6", b"\x00", b"\x7f", b"owned\x07", b"\x1b[31m"):
         check(bad not in s.out, "reached the terminal: %r" % bad)
+    server.sock.close()
+
+
+def themes(start, project, sessions):
+    codes = {"dark": b"48;2;20;22;25", "light": b"48;2;247;246;242"}
+    s = start(env={"COLORTERM": "truecolor"})
+    s.sees("Gideon")
+    check(codes["dark"] in s.out and codes["light"] not in s.out, "dark by default")
+    for name, other in (("light", "dark"), ("dark", "light")):
+        before = len(s.out)
+        s.send("/theme %s\r" % name)
+        s.until(lambda sc: codes[name] in s.out[before:], "/theme %s" % name)
+        s.pump(0.2)
+        check(codes[other] not in s.out[s.out.rfind(b"\x1b[?2026h"):], "the old palette stays")
+    s.send("/theme pink\r")
+    s.sees("dark, light or auto")
+    s.send("\x04")
+    s.finish(0)
+    # the setting, auto with COLORFGBG, 256 colours, and the flag before the setting
+    for args, env, want in (((), {"SLUICE_AGENT_THEME": "light", "COLORTERM": "24bit"}, codes["light"]),
+                            (("--theme", "auto"), {"COLORFGBG": "0;15"}, b"48;5;255"),
+                            (("--theme", "auto"), {"COLORFGBG": "15;0"}, b"48;5;233"),
+                            (("--theme", "dark"), {"SLUICE_AGENT_THEME": "light"}, b"48;5;233")):
+        s = start(*args, env=env)
+        s.sees("Gideon")
+        check(want in s.out, "%r %r: no %r" % (args, env, want))
+        s.send("\x04")
+        s.finish(0)
+    p = subprocess.run([AGENT, "--theme", "pink", "--once", "x"], capture_output=True, timeout=10)
+    check(p.returncode == 2 and b"dark, light or auto" in p.stderr, "bad theme: %r" % p)
+
+    # no colour: no colour code at all, notes tagged
+    s = start(env={"NO_COLOR": "1", "COLORTERM": "truecolor"})
+    s.sees("Gideon")
+    s.send("stub:error\r")
+    s.sees("[ERR] ")
+    for code in (b"38;2;", b"48;2;", b"38;5;", b"48;5;", b"\x1b[0;3", b"\x1b[0;2m"):
+        check(code not in s.out, "colour despite NO_COLOR: %r" % code)
+    capture("7-no-colour", s.screen())
+    s.send("\x04")
+    s.finish(0)
+    # ASCII by flag and by locale
+    for args, env in ((("--ascii",), {}), ((), {"LANG": "C"})):
+        s = start(*args, env=env)
+        s.sees("Gideon")
+        s.send("stub:reasoning\r")
+        s.sees("> Thought - 2 tokens")
+        s.send("\x14")
+        s.sees("v Thought")
+        s.send("hello\r")
+        s.sees("You said: hello")
+        capture("8-ascii", s.screen())
+        s.send("\x04")
+        s.finish(0)
+        check(all(b < 128 for b in s.out), "not ASCII: %r" % [s.out[i - 20:i + 10] for i, b in enumerate(s.out) if b >= 128][:3])
+
+
+def unreadable_rules(server, sessions):
+    for kind, reason in (("denied", "Permission denied"), ("folder", "it is not a file")):
+        project = WORK + "/rules-" + kind
+        os.makedirs(project, exist_ok=True)
+        path = project + "/AGENTS.md"
+        if kind == "folder":
+            os.makedirs(path, exist_ok=True)
+        else:
+            if os.path.exists(path):
+                os.chmod(path, 0o600)
+            with open(path, "w") as f:
+                f.write("## Read-Only Allowlist\n- `ls`\n")
+            os.chmod(path, 0)
+        s = Session("--url", "http://127.0.0.1:%d" % server.port, "--project", project, cols=120)
+        sessions.append(s)
+        sc = s.sees("Gideon")
+        check("AGENTS.md unreadable: " + reason in sc.lines()[0] and "AGENTS.md: " + reason in sc.text()
+              and "no AGENTS.md" not in sc.text(), sc.text())
+        s.send("\x04")
+        s.finish(0)
+
+
+def bad_model_id(project, sessions):
+    """A model list with bytes that are no UTF-8: the model is left out, and no byte of it reaches the terminal."""
+    server = Hostile()
+    server.models = b'{"data":[{"id":"m\xff\xfe\x1b]0;owned\x07\x9b"}]}'
+    s = Session("--url", "http://127.0.0.1:%d" % server.port, "--project", project, cols=100)
+    sessions.append(s)
+    sc = s.sees("Gideon")
+    s.sees("ctx 1/2")
+    server.turn = 1
+    s.send("again\r")
+    s.sees("cannot read")
+    s.send("\x04")
+    s.finish(0)
+    s.out.decode("utf-8")
+    check(b"owned" not in s.out and b"\x1b]" not in s.out and b"\x07" not in s.out, "bytes of the model id")
     server.sock.close()
 
 
@@ -289,6 +389,21 @@ def main():
         s.sees("The user wants an answer.")
         s.send("\x14")
         s.until(lambda sc: "The user wants" not in sc.text(), "Ctrl+T folds")
+        # Alt+t, which is also what Esc and t with no pause between them send, does what Ctrl+T does
+        s.send("\x1bt")
+        s.sees("The user wants an answer.")
+        s.send("\x1bt")
+        s.until(lambda sc: "The user wants" not in sc.text(), "Alt+t folds")
+        s.send("\x1b")  # the two bytes in two reads, closer together than the wait after Esc
+        time.sleep(0.01)
+        s.send("t")
+        s.sees("The user wants an answer.")
+        s.send("\x1bt")
+        s.until(lambda sc: "The user wants" not in sc.text(), "Alt+t folds again")
+        s.send("\x1b[200~pasted\x1bttext\x1b[201~")  # in a paste it is no key
+        sc = s.sees("pasted")
+        check("The user wants" not in sc.text(), "a paste toggled the thinking: %s" % sc.text())
+        s.send("\x15")
         row = [i for i, line in enumerate(s.screen().lines()) if "▸ Thought" in line][0] + 1
         s.send("\x1b[<0;3;%dM\x1b[<0;3;%dm" % (row, row))
         s.sees("The user wants an answer.")
@@ -353,8 +468,8 @@ def main():
         # a new size: everything is laid out again
         before = len(s.out)
         s.resize(14, 40)
-        sc = s.until(lambda sc: "Gideon" in sc.lines()[1] and sc.lines()[-1] and len(s.out) > before, "resize")
-        check(len(sc.lines()) == 14 and all(len(line) <= 40 for line in sc.lines()) and "[LOCAL]" in sc.lines()[0], sc.text())
+        sc = s.until(lambda sc: "[LOCAL]" in sc.lines()[0] and sc.lines()[-1] and len(s.out) > before, "resize")
+        check(len(sc.lines()) == 14 and all(len(line) <= 39 for line in sc.lines()) and "Gideon" not in sc.lines()[1], sc.text())
         capture("4-small", sc)
         s.resize(ROWS, COLS)
         s.sees("t39")
@@ -430,6 +545,9 @@ def main():
         s.restored()
 
         hostile(project, sessions)
+        bad_model_id(project, sessions)
+        unreadable_rules(server, sessions)
+        themes(start, project, sessions)
 
         # killed: the terminal is still restored
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGSEGV):

@@ -80,7 +80,8 @@ static void test_markdown(void) {
     MD("ééé", 3, "ééé");
     MD("\ttab", 20, "    tab");
     MD("crlf\r\nline", 20, "crlf", "line");
-    CHECK(styled("a **b** c", "\x1b[0;1mb") && styled("a *i* c", "\x1b[0;3mi") && styled("a `k` c", "\x1b[0;7mk"));
+    CHECK(styled("a **b** c", "\x1b[0;1mb") && styled("a `k` c", "\x1b[0;7mk"));  // without colour: bold and reverse only
+    CHECK(!styled("a *i* c", ";3m"));
     CHECK(styled("# H", "\x1b[0;1mH"));
 }
 
@@ -116,6 +117,8 @@ static char screen[H + 1][600];
 static int cur_row, cur_col;
 
 // what a terminal would show: only the cursor moves and line clearing that the frame uses
+static const char *capture_dir;
+
 static void draw(view *v) {
     size_t len;
     char *f = view_frame(v, W, H, &len);
@@ -162,7 +165,7 @@ static void test_frame(void) {
     CHECK(strstr(screen[1], "sluice-agent · ") && strstr(screen[1], "the/project") && strstr(screen[1], "AGENTS.md (3 rules)") &&
           strstr(screen[1], "[LOCAL]"));
     CHECK(strstr(screen[2], "Gideon") && strstr(screen[2], "sluice") && strstr(screen[2], "high") && strstr(screen[2], "1234/32768"));
-    CHECK(on_screen("the hint") == H && strstr(screen[H - 1], "›") && strstr(screen[H - 2], "─") && cur_row == H - 1 && cur_col == 3);
+    CHECK(on_screen("the hint") == H && strstr(screen[H - 1], "›") && strstr(screen[H - 2], "─") && cur_row == H - 1 && cur_col == 5);
     v.rules = -1;
     v.remote = 1;
     v.model = NULL;
@@ -212,14 +215,14 @@ static void test_frame(void) {
     v.input = "one\ntwo\nthree";
     v.cursor = strlen(v.input);
     draw(&v);
-    CHECK(on_screen("› one") == H - 3 && on_screen("  three") == H - 1 && cur_row == H - 1 && cur_col == 8);
+    CHECK(on_screen("› one") == H - 3 && on_screen("  three") == H - 1 && cur_row == H - 1 && cur_col == 10);
     v.input = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12";
     v.cursor = strlen(v.input);
     draw(&v);
     CHECK(on_screen("  12") == H - 1 && !on_screen("› 1") && strstr(screen[H - 1 - H / 2], "─") && cur_row == H - 1);
     v.cursor = 0;
     draw(&v);
-    CHECK(on_screen("› 1") == H - H / 2 && cur_row == H - H / 2 && cur_col == 3);
+    CHECK(on_screen("› 1") == H - H / 2 && cur_row == H - H / 2 && cur_col == 5);
     v.input = "\x1b[31mred";
     v.cursor = 0;
     v.project = "/tmp/\x1b]0;x\x07";
@@ -235,14 +238,14 @@ static void test_frame(void) {
     static const struct {
         int width;
         const char *want;
-    } widths[] = {{80, "Ctrl+D quit · Enter send · Alt+Enter new line · Esc t thinking"},
-                  {82, "Ctrl+D quit · Enter send · Alt+Enter new line · Esc t thinking · PgUp/PgDn scroll"},
-                  {24, "Ctrl+D quit · Enter send"},
+    } widths[] = {{80, "Ctrl+D quit · Enter send · Alt+Enter new line · Esc t thinking"},  // 76 cells inside the margins
+                  {86, "Ctrl+D quit · Enter send · Alt+Enter new line · Esc t thinking · PgUp/PgDn scroll"},
+                  {26, "Ctrl+D quit · Enter send"},
                   {20, "Ctrl+D quit"}};
     for (size_t i = 0; i < sizeof widths / sizeof *widths; i++) {
         size_t n;
         char *frame = view_frame(&v, widths[i].width, 8, &n);
-        const char *last = frame ? strstr(frame, "\x1b[8;1H") : NULL;
+        const char *last = frame ? strstr(frame, widths[i].width < 68 ? "\x1b[8;2H" : "\x1b[8;3H") : NULL;
         char row[600] = "";
         size_t k = 0;
         for (const char *p = last ? last + 6 : ""; *p && k < sizeof row - 1;) {
@@ -268,11 +271,263 @@ static void test_frame(void) {
     view_free(&v);
 }
 
-int main(void) {
+static int has(const char *frame, const char *code) { return frame && strstr(frame, code) != NULL; }
+
+// a screen that uses every tone and part
+static void fill(view *v) {
+    view_init(v);
+    v->project = "/home/someone/project";
+    v->rules = 3;
+    v->model = "sluice";
+    v->thinking = "high";
+    v->context_used = 1234;
+    v->context_limit = 32768;
+    v->speed = 11.4;
+    v->hint = "Ctrl+D quit\nEnter send";
+    view_add(v, ENTRY_USER, "a question with \xc3\xa9", 18);
+    entry *t = view_add(v, ENTRY_THOUGHT, "pondering", 9);
+    t->tokens = 1;
+    static const char reply[] = "# Title\n- a `code` item\n```c\nint x;\n```";
+    view_add(v, ENTRY_REPLY, reply, sizeof reply - 1);
+    for (int i = TONE_PLAIN; i < TONE_COUNT; i++) {
+        char line[32];
+        int n = snprintf(line, sizeof line, "tone %d", i);
+        entry *e = view_add(v, ENTRY_NOTE, line, (size_t)n);
+        e->tone = (tone)i;
+    }
+}
+
+static char *frame_of(view *v, int width, int height, const char *name) {
+    size_t len;
+    char *f = view_frame(v, width, height, &len);
+    if (f && capture_dir && name) {
+        char path[600];
+        snprintf(path, sizeof path, "%s/%s.ans", capture_dir, name);
+        FILE *out = fopen(path, "w");
+        if (out) {
+            fwrite(f, 1, len, out);
+            fclose(out);
+        }
+    }
+    return f;
+}
+
+// a frame without its escape sequences
+static int says(const char *frame, const char *text) {
+    char *bare = frame ? malloc(strlen(frame) + 1) : NULL, *w = bare;
+    for (const char *p = frame; bare && *p; p++) {
+        if (*p == '\x1b') {
+            for (p += 2; *p && !(*p >= '@' && *p <= '~'); p++) {}
+            if (!*p) break;
+        } else {
+            *w++ = *p;
+        }
+    }
+    int found = 0;
+    if (bare) *w = 0, found = strstr(bare, text) != NULL;
+    free(bare);
+    return found;
+}
+
+static void test_themes(void) {
+    view v;
+    fill(&v);
+    static const struct {
+        const char *name;
+        look l;
+        const char *canvas, *text, *accent, *second, *ok, *warn, *err, *card;
+    } themes[] = {
+        {"dark-truecolour", {24, 0, 0}, "48;2;20;22;25", "38;2;230;233;239", "38;2;122;162;247", "38;2;142;150;164",
+         "38;2;127;176;136;48;2;27;42;34", "38;2;224;169;109;48;2;43;35;25", "38;2;224;122;122;48;2;44;28;30", "48;2;28;31;36"},
+        {"light-truecolour", {24, 1, 0}, "48;2;247;246;242", "38;2;30;34;41", "38;2;43;91;158", "38;2;92;100;112",
+         "38;2;46;111;64;48;2;227;240;230", "38;2;154;91;19;48;2;247;236;217", "38;2;179;58;58;48;2;246;226;226",
+         "48;2;238;236;230"},
+        {"dark-256", {256, 0, 0}, "48;5;233", "38;5;255", "38;5;111", "38;5;246", "38;5;108;48;5;235", "38;5;179;48;5;235",
+         "38;5;174;48;5;235", "48;5;234"},
+        {"light-256", {256, 1, 0}, "48;5;255", "38;5;235", "38;5;25", "38;5;241", "38;5;29;48;5;254", "38;5;94;48;5;230",
+         "38;5;131;48;5;224", "48;5;254"},
+    };
+    for (size_t i = 0; i < sizeof themes / sizeof *themes; i++) {
+        v.look = themes[i].l;
+        char *f = frame_of(&v, 80, 40, themes[i].name);
+        check(has(f, themes[i].canvas) && has(f, themes[i].text) && has(f, themes[i].accent) && has(f, themes[i].second) &&
+                  has(f, themes[i].ok) && has(f, themes[i].warn) && has(f, themes[i].err) && has(f, themes[i].card),
+              themes[i].name, __LINE__);
+        // colour says it: no tags in words
+        check(!has(f, "[ERR]") && !has(f, "[ACTION REQUIRED]"), "tags in colour", __LINE__);
+        if (themes[i].l.colour == 256) check(!has(f, "38;2;") && !has(f, "48;2;"), "truecolour in 256", __LINE__);
+        free(f);
+    }
+
+    // without colour: no colour code at all, only bold and reverse, and every tone in words
+    v.look = (look){0, 0, 0};
+    char *f = frame_of(&v, 80, 40, "no-colour");
+    int colour = 0, other = 0;
+    for (const char *p = f; p && (p = strstr(p, "\x1b[")); p++) {
+        const char *e = p + 2;
+        while (*e && !(*e >= '@' && *e <= '~')) e++;
+        if (*e != 'm') continue;
+        for (const char *q = p + 2; q < e;) {
+            const long n = strtol(q, (char **)&q, 10);
+            colour |= n >= 30;
+            other |= n != 0 && n != 1 && n != 7;
+            if (*q == ';') q++;
+        }
+    }
+    CHECK(f && !colour && !other);
+    static const char *const tags[] = {"[OK] tone 1", "[WARN] tone 2", "[ERR] tone 3", "[ACTION REQUIRED] tone 4",
+                                       "[ELEVATED] tone 5", "[SYSTEM ACCESS] tone 6"};
+    for (size_t i = 0; i < sizeof tags / sizeof *tags; i++) check(says(f, tags[i]), tags[i], __LINE__);
+    CHECK(says(f, "[+ 1] tone 7") && says(f, "[- 1] tone 8"));
+    free(f);
+    // a remote server's badge stands out in reverse video, in the wide and in the one-line header
+    v.remote = 1;
+    for (int w = 80; w >= 40; w -= 40) {
+        f = frame_of(&v, w, 24, NULL);
+        check(has(f, "\x1b[0;1;7m[REMOTE]"), "remote badge without colour", __LINE__);
+        free(f);
+    }
+    v.remote = 0;
+    // every tone that has a colour has a tag
+    for (int t = TONE_PLAIN + 1; t < TONE_COUNT; t++) {
+        char tag[40] = "";
+        tone_tag((tone)t, 3, tag, sizeof tag);
+        check(tag[0] == '[' && tag[strlen(tag) - 1] == ']', "tag", __LINE__);
+    }
+    char tag[40];
+    tone_tag(TONE_ADDED, 12, tag, sizeof tag);
+    CHECK(!strcmp(tag, "[+ 12]"));
+    tone_tag(TONE_REMOVED, 3, tag, sizeof tag);
+    CHECK(!strcmp(tag, "[- 3]"));
+
+    // ASCII only, whatever the content holds
+    for (int g = 0; g < G_COUNT; g++) {
+        const char *a = glyph((glyph_id)g, 1);
+        check(*a && *glyph((glyph_id)g, 0), "glyph", __LINE__);
+        for (const char *p = a; *p; p++) check((unsigned char)*p < 128, "ascii glyph", __LINE__);
+    }
+    CHECK(!strcmp(glyph(G_CLOSED, 1), ">") && !strcmp(glyph(G_OPEN, 1), "v") && !strcmp(glyph(G_OK, 1), "[ok]") &&
+          !strcmp(glyph(G_FAIL, 1), "[x]") && !strcmp(glyph(G_ARROW, 1), "->") && !strcmp(glyph(G_CODE_TOP, 1), "+-"));
+    v.look = (look){24, 0, 1};
+    v.input = "typed \xe6\x97\xa5";
+    v.project = "/home/\xc3\xa9/a/very/long/path/that/needs/cutting/because/it/does/not/fit/at/all/here";
+    v.e[1].open = 1;
+    for (int w = 120; w >= 40; w -= 40) {
+        f = frame_of(&v, w, 30, w == 80 ? "ascii" : NULL);
+        int high = 0;
+        for (const char *p = f; p && *p; p++) high |= (unsigned char)*p >= 128;
+        check(f && !high && says(f, "?"), "ascii frame", __LINE__);
+        free(f);
+    }
+    view_free(&v);
+}
+
+static void test_widths(void) {
+    view v;
+    fill(&v);
+    v.input = "";
+    static const struct {
+        int width, header_rows, margin;
+    } cases[] = {{120, 2, 2}, {80, 2, 2}, {68, 2, 2}, {67, 1, 1}, {40, 1, 1}, {20, 1, 1}};
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        char name[32], at[32];
+        snprintf(name, sizeof name, "width-%d", cases[i].width);
+        char *f = frame_of(&v, cases[i].width, 24, name);
+        snprintf(at, sizeof at, "\x1b[1;%dH", cases[i].margin + 1);
+        check(has(f, at), "margin", __LINE__);
+        // line 2 is the header's second line only in a wide window
+        const char *second = f ? strstr(f, "\x1b[2;1H") : NULL, *third = f ? strstr(f, "\x1b[3;1H") : NULL;
+        const char *gideon = second ? strstr(second, "Gideon") : NULL;
+        check(cases[i].header_rows == 2 ? gideon && third && gideon < third : !gideon || (third && gideon > third), name, __LINE__);
+        free(f);
+    }
+    // the one line of a narrow header: what matters most stays longest
+    char *f = frame_of(&v, 67, 24, NULL);
+    CHECK(has(f, "sluice-agent") && has(f, "[LOCAL]") && has(f, "AGENTS.md (3 rules)"));
+    free(f);
+    f = frame_of(&v, 24, 24, NULL);
+    CHECK(has(f, "sluice-agent") && has(f, "[LOCAL]") && !has(f, "AGENTS.md") && !has(f, "tok/s"));
+    free(f);
+    f = frame_of(&v, 19, 24, "minimum");
+    CHECK(has(f, "too small"));
+    free(f);
+
+    // an AGENTS.md that cannot be read is said so
+    v.rules = -1;
+    v.rules_error = "Permission denied";
+    f = frame_of(&v, 120, 24, NULL);
+    CHECK(has(f, "AGENTS.md unreadable: Permission denied") && !has(f, "no AGENTS.md"));
+    free(f);
+    v.look = (look){0, 0, 0};
+    f = frame_of(&v, 120, 24, NULL);
+    CHECK(says(f, "[ERR] AGENTS.md unreadable"));
+    free(f);
+    view_free(&v);
+
+    // approval buttons: beside each other, or stacked
+    static const char *const labels[] = {"[y] yes", "[n] no", "[a] always"};
+    rows r = {0};
+    layout_buttons(&r, labels, 3, 68);
+    CHECK(r.n == 1 && strstr(plain(r.p[0]), "[y] yes") && strstr(plain(r.p[0]), "[a] always"));
+    rows_free(&r);
+    layout_buttons(&r, labels, 3, 67);
+    CHECK(r.n == 3 && !strcmp(plain(r.p[0]), "[y] yes") && !strcmp(plain(r.p[2]), "[a] always"));
+    rows_free(&r);
+}
+
+static void test_detect(void) {
+    static const char *const names[] = {"NO_COLOR", "TERM", "COLORTERM", "COLORFGBG", "LC_ALL", "LC_CTYPE", "LANG"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) unsetenv(names[i]);
+    setenv("TERM", "xterm", 1);
+    setenv("LANG", "en_US.UTF-8", 1);
+    look l = look_detect("auto", 0);
+    CHECK(l.colour == 256 && !l.light && !l.ascii);
+    setenv("COLORTERM", "truecolor", 1);
+    CHECK(look_detect("auto", 0).colour == 24);
+    setenv("COLORTERM", "24bit", 1);
+    CHECK(look_detect("dark", 0).colour == 24 && !look_detect("dark", 0).light);
+    setenv("COLORTERM", "yes", 1);
+    CHECK(look_detect("dark", 0).colour == 256);
+    static const struct {
+        const char *value;
+        int light;
+    } fgbg[] = {{"15;0", 0}, {"0;15", 1}, {"0;default;15", 1}, {"12;8", 0}, {"0;7", 1}, {"15;default", 0}, {"junk", 0}, {"", 0}};
+    for (size_t i = 0; i < sizeof fgbg / sizeof *fgbg; i++) {
+        setenv("COLORFGBG", fgbg[i].value, 1);
+        check(look_detect("auto", 0).light == fgbg[i].light, fgbg[i].value, __LINE__);
+        check(!look_detect("dark", 0).light && look_detect("light", 0).light, "a chosen theme", __LINE__);
+    }
+    setenv("NO_COLOR", "", 1);
+    CHECK(look_detect("light", 0).colour == 0);
+    setenv("NO_COLOR", "0", 1);
+    CHECK(look_detect("dark", 0).colour == 0);
+    unsetenv("NO_COLOR");
+    setenv("TERM", "dumb", 1);
+    CHECK(look_detect("dark", 0).colour == 0);
+    setenv("TERM", "xterm", 1);
+    CHECK(look_detect("dark", 1).ascii);
+    setenv("LANG", "C", 1);
+    CHECK(look_detect("dark", 0).ascii);
+    setenv("LC_CTYPE", "C.utf8", 1);
+    CHECK(!look_detect("dark", 0).ascii);
+    setenv("LC_ALL", "POSIX", 1);
+    CHECK(look_detect("dark", 0).ascii);
+    unsetenv("LC_ALL");
+    unsetenv("LC_CTYPE");
+    unsetenv("LANG");
+    CHECK(look_detect("dark", 0).ascii);
+    CHECK(theme_known("dark") && theme_known("light") && theme_known("auto") && !theme_known("solarized") && !theme_known(""));
+}
+
+int main(int argc, char **argv) {
+    capture_dir = argc > 1 ? argv[1] : NULL;
     test_markdown();
     test_cleaning();
     test_plain();
     test_frame();
+    test_themes();
+    test_widths();
+    test_detect();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
