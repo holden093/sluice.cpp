@@ -25,7 +25,7 @@ endif()
 set(_warn -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 find_package(Threads REQUIRED)
 add_library(sluice_server_core STATIC src/server/server.c src/server/json.c src/server/request.c src/server/api.c
-    src/server/engine_stub.c)
+    src/server/messages.c src/server/engine_stub.c)
 target_include_directories(sluice_server_core PUBLIC src/server)
 target_compile_options(sluice_server_core PRIVATE ${_warn})
 target_link_libraries(sluice_server_core PUBLIC sluice_vendor Threads::Threads)
@@ -65,7 +65,7 @@ set_tests_properties(server_unit server_client server_request server_api server_
 # themselves need clang and -DSLUICE_SERVER_FUZZ=ON.
 option(SLUICE_SERVER_FUZZ "Build the libFuzzer targets of the server core (needs clang)" OFF)
 set(_fuzz tests/server/fuzz)
-set(_sources_http ${_fuzz}/fuzz_http.c src/server/api.c src/server/json.c src/server/request.c)
+set(_sources_http ${_fuzz}/fuzz_http.c src/server/api.c src/server/json.c src/server/request.c src/server/messages.c)
 set(_sources_request ${_fuzz}/fuzz_request.c src/server/request.c)
 foreach(t http request)
     add_executable(replay_${t} ${_sources_${t}} ${_fuzz}/replay.c)

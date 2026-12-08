@@ -16,6 +16,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (!body) abort();
     if (size) memcpy(body, data, size);
     char err[256] = "";
+    // both front ends read the same bytes
+    chat_request *m = messages_request_parse(body, size, err, sizeof err);
+    if (m && (!m->model || !m->engine.n_messages || m->engine.tools_json)) abort();
+    if (!m && !err[0]) abort();
+    for (size_t i = 0; m && i < m->engine.n_messages; i++)
+        if (!text(m->engine.messages[i].role) || !m->engine.messages[i].content) abort();
+    for (size_t i = 0; m && i < m->n_ignored; i++)
+        if (!m->ignored[i]) abort();
+        else (void)text(m->ignored[i]);
+    chat_request_free(m);
+    err[0] = 0;
     chat_request *r = chat_request_parse(body, size, presets, err, sizeof err);
     free(body);  // the result must not point into the input
     if (!r) {

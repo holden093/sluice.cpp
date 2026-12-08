@@ -2,7 +2,7 @@
 
 **Draft until E7.** E7 is the planned work that adds the server. There is no server program yet, and the model cannot be used over HTTP today. E7 implements this page and can change it. Items marked **proposed** are not decided.
 
-One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue and the API key. It does not have `/v1/completions`, `/v1/sluice/cancel`, or the options of a server program.
+One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue, the API key, and `POST /v1/messages` of the [Anthropic API](#anthropic-api) for text. It does not have `/v1/completions`, `/v1/sluice/cancel`, or the options of a server program.
 
 ## Purpose and scope
 
@@ -17,7 +17,7 @@ The server listens on `127.0.0.1:8080` by default. You can change the host and t
 
 ### API key
 
-An API key is a secret that a client sends with each request, as `Authorization: Bearer KEY`. There is none by default. The server will read it from a file (`--api-key-file`), never from the command line.
+An API key is a secret that a client sends with each request, as `Authorization: Bearer KEY` or as `x-api-key: KEY`. There is none by default. The server will read it from a file (`--api-key-file`), never from the command line.
 
 With a key set, every request on TCP needs it, except `GET /health` and `HEAD /health`. A request without it, or with a wrong one, gets status 401. Every 401 answer has the header `WWW-Authenticate: Bearer`. The Unix socket does not ask for the key: file permissions already decide who can use it.
 
@@ -155,6 +155,80 @@ When the client closes the connection, or only its sending side, generation stop
 
 **Proposed:** `POST /v1/sluice/cancel` with the body `{"id": "chatcmpl-1"}` stops that request and keeps the connection open. The stream ends with `finish_reason: "cancelled"`. The answer is `{"api_version": 1, "cancelled": true}`, or `false` when no running or queued request has that `id`. A client that only closes the connection needs no endpoint.
 
+## Anthropic API
+
+`POST /v1/messages` follows the [Messages API](https://platform.claude.com/docs/en/api/messages/create) of Anthropic, so that a program made for it can use sluice: for Claude Code, set `ANTHROPIC_BASE_URL` to the server's address. This part is not finished: it handles text. Tools and thinking blocks, token counting and the choice of settings by model name are not there yet, so Claude Code cannot work with it today.
+
+The server translates the request and uses the same engine, slot, queue, cancel and limits as for `/v1/chat/completions`.
+
+The shapes below follow Anthropic's pages on [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming), [errors](https://platform.claude.com/docs/en/api/errors), [versions](https://platform.claude.com/docs/en/api/versioning) and the [move to version 2026-10-21](https://platform.claude.com/docs/en/api/migration-2026-10-21), as read on 2026-12-08.
+
+### Headers
+
+- `anthropic-version` is accepted. No value changes what the server does, and a request without it is served.
+- The API key: `x-api-key` or `Authorization: Bearer`. One right key is enough. The Unix socket needs none.
+- `anthropic-beta` is accepted and not read.
+- The browser rules (`Content-Type: application/json`, `Origin`) and the `Host` rule apply.
+
+### Request
+
+| Field | Meaning |
+|---|---|
+| `model` | Required, 1 to 256 bytes. The answer repeats it. It does not choose settings yet. |
+| `max_tokens` | Required, 1 or more. (Anthropic also allows 0, which sluice does not.) |
+| `messages` | Required. Roles `user`, `assistant` or `system`. `content` is a string or a list of `text` blocks, which are joined. Other block types get status 400. The last message must not be from the assistant: sluice cannot continue a partial answer. Two messages of one role in a row are passed on as two. |
+| `system` | A string or a list of `text` blocks. |
+| `stream` | `true` for a stream. |
+| `stop_sequences` | A list of non-empty strings. |
+| `temperature`, `top_p`, `top_k` | `temperature` and `top_p` 0 to 1, `top_k` 0 or more. They go to the engine with every `anthropic-version`, also 2026-10-21, which removed them from Anthropic's API. |
+| `thinking` | `{"type": "disabled"}` turns thinking off. Other types are accepted and change nothing. |
+| `tools`, `tool_choice` | Tools are not supported yet: a non-empty `tools`, or a `tool_choice` other than `auto` or `none`, gets status 400. |
+| `output_config` | Accepted. No part of it is honoured yet: neither `effort` nor `format`, so a requested output format is not applied. |
+| `metadata`, `cache_control`, `container`, `diagnostics`, `inference_geo`, `service_tier`, `speed` | Accepted and not used. |
+
+### What is ignored and what is refused
+
+sluice is more lenient than Anthropic's server, so that Claude Code and the SDKs keep working when they send something new. It ignores unknown request fields (with or without `anthropic-beta`), unknown headers and versions, and the unused fields in the table. Each unknown field name is written to the server's log once while the server runs: only printable characters, at most 63, and at most 64 names. It refuses a request that is not valid JSON, a known field of the wrong type or out of range, and a missing required field. It also refuses what it cannot do and must not silently leave out, because the answer would then be wrong: tools (for now), content blocks other than text, an answer that continues the assistant's last message, and `max_tokens` 0.
+
+### Answer
+
+```json
+{"id": "msg_6934a1000000000001", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+ "content": [{"type": "text", "text": "Hello!"}], "stop_reason": "end_turn", "stop_sequence": null,
+ "usage": {"input_tokens": 12, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 6}}
+```
+
+- `content` is empty when the model wrote no text.
+- `stop_reason` is `end_turn`, `max_tokens` or `stop_sequence`. For `stop_sequence`, the field `stop_sequence` holds the string that matched.
+- `cache_read_input_tokens` is the part of the prompt that was reused. `input_tokens` is the rest, so the two add up to the whole prompt. `cache_creation_input_tokens` is always 0.
+- The model's thinking is not in the answer yet.
+- Every answer has a `request-id` header.
+
+### Streamed answer
+
+The events are those of Anthropic, each with an `event:` line and a `data:` line: `message_start`, `content_block_start`, `ping`, `content_block_delta` (`text_delta`), `content_block_stop`, `message_delta`, `message_stop`. There is no `data: [DONE]`. An answer without text has no content block and no `ping`. `message_start` has the input numbers of `usage`; `message_delta` has all of them, with the final `output_tokens`. The server also sends comment lines when a stream is silent.
+
+A failure after the stream began is an `error` event, and the stream ends without `message_stop`.
+
+### Errors
+
+```json
+{"type": "error", "error": {"type": "not_found_error", "message": "..."}, "request_id": "req_6934a1000000000002"}
+```
+
+Every error for a path under `/v1/messages` has this shape, also those that other endpoints would send in the sluice shape.
+
+| Status | `type` |
+|---|---|
+| 400, 405, 408, 415, 421, 431 | `invalid_request_error` |
+| 401 | `authentication_error` |
+| 403 | `permission_error` |
+| 404 | `not_found_error` |
+| 413 | `request_too_large` |
+| 429 (with `Retry-After`) | `rate_limit_error` |
+| 500 | `api_error` |
+| 529 (the model is not loaded yet) | `overloaded_error` |
+
 ## GET /health
 
 `/health` needs no API key.
@@ -268,7 +342,7 @@ The numbers in the examples are made up.
 
 ## Errors
 
-Every error has this shape. It is OpenAI's error object with one more field, `hint`.
+This section is for all paths but `/v1/messages`, which has its own shape (see Anthropic API). Every error has this shape. It is OpenAI's error object with one more field, `hint`.
 
 ```json
 {"error": {"type": "context_full", "message": "The conversation is longer than the model can read.",

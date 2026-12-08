@@ -44,7 +44,8 @@ typedef struct {
     int request_timeout_ms;     // from the first byte of a request to its last
     int write_timeout_ms;       // unsent bytes and no progress
     int sse_keepalive_ms;       // a comment line after this much silence in a stream
-    // The key that TCP requests must send as "Authorization: Bearer KEY" (all but GET and HEAD /health); NULL for none.
+    // The key that TCP requests must send as "Authorization: Bearer KEY" or "x-api-key: KEY" (all but GET and HEAD
+    // /health); NULL for none.
     // Kept by the caller as long as the server lives. The Unix socket does not ask for it.
     const char *api_key;
     int allow_open_bind;        // permits a TCP address other than loopback without an api_key
@@ -66,6 +67,10 @@ void srv_destroy(srv *s);       // closes everything; runs the close callbacks o
 // One round: waits at most max_wait_ms (-1: until something happens) and does what is ready. 0, or -1 on a poll failure.
 int srv_poll(srv *s, int max_wait_ms);
 int srv_tcp_port(const srv *s);
+// The id of the request being answered, "req_..." and unique while the server runs.
+const char *srv_request_id(const srv_conn *c);
+// 1 if the request target belongs to the Messages API (/v1/messages and below). Answers to it get a "request-id" header.
+int srv_is_messages(const srv_conn *c);
 // 1 if the connection came over TCP, 0 for the Unix socket.
 int srv_is_tcp(const srv_conn *c);
 // srv_poll also returns when fd becomes readable; the caller reads it. One fd; -1 for none.

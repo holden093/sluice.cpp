@@ -27,9 +27,9 @@ ctest --test-dir build-server --output-on-failure
 |---|---|
 | `server_unit` | The transport: HTTP parsing, limits, timeouts, streams, the Unix socket, the `Host` and `Origin` checks, the API key, the listening address. |
 | `server_client` | The transport, seen by the HTTP client of Python. |
-| `server_request` | Reading and checking the body of a chat request. |
+| `server_request` | Reading and checking the body of a request, OpenAI and Anthropic. |
 | `server_fixtures` | The shapes of our answers, streamed or not, against answers [recorded from another server](../../tests/server/fixtures/strata/README.md). |
-| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, tool calls and results, streams, the queue, cancel, status, metrics, the API key. |
+| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, tool calls and results, the Anthropic Messages API (against examples from its documentation), streams, the queue, cancel, status, metrics, the API key. |
 | `server_fuzz_replay_http`, `server_fuzz_replay_request` | The two fuzz targets, run once over their saved inputs (see Fuzzing). |
 | `server_soak_rules` | The leak rule of the soak script, on made-up numbers. |
 | `server_soak` | The soak script for 2 minutes against the stand-in engine (not in a sanitizer build). |
@@ -46,7 +46,7 @@ A fuzzer feeds a program with many generated inputs and watches for crashes. The
 | Target | What gets the input |
 |---|---|
 | `fuzz_http` | The whole HTTP path: the real `poll()` loop and the endpoints, with a small engine inside the harness. No sockets: `poll`, `accept4`, `recv` and `send` are replaced when the program is linked. One input can hold several reads on up to three connections. The comment in `fuzz_http.c` gives the format. |
-| `fuzz_request` | The reader of the chat request body. |
+| `fuzz_request` | The two readers of a request body, OpenAI and Anthropic. |
 
 The fuzzers need clang with libFuzzer (on Ubuntu: the packages `clang`, `libclang-rt-dev` and `llvm`). They are built with the address and undefined-behaviour checkers:
 
@@ -87,6 +87,12 @@ The test program `test_api_main` runs the API with this engine. You can start it
 ```sh
 build-server/test_api_main --port 8080
 curl -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"hello"}]}' http://localhost:8080/v1/chat/completions
+```
+
+The Anthropic form:
+
+```sh
+curl -H 'Content-Type: application/json' -H 'anthropic-version: 2023-06-01' -d '{"model":"any","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}' http://localhost:8080/v1/messages
 ```
 
 It takes `--port`, `--unix PATH`, `--queue N`, `--load-ms N` (answer "loading" for N milliseconds), `--host ADDR`, `--api-key-file FILE` (the key is the first line of the file) and `--allow-open-bind 1`.

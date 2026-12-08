@@ -6,7 +6,8 @@ The part of the planned `sluice-server` that does not need the model. The HTTP c
 |---|---|
 | `server.h`, `server.c` | Transport: one `poll()` loop, HTTP/1.1 on a TCP address and a Unix socket, limits, SSE. |
 | `json.h`, `json.c` | The error object. |
-| `request.h`, `request.c` | Reads and checks the body of a chat request. |
+| `request.h`, `request.c` | Reads and checks the body of a request, in the OpenAI or the Anthropic form, into one engine request. |
+| `messages.h`, `messages.c` | Writes the answers of `POST /v1/messages` (Anthropic's shapes). |
 | `api.h`, `api.c` | The endpoints, one running request, the queue, the status stream, the metrics. |
 | `engine.h` | What the server needs from an engine. |
 | `engine_stub.h`, `engine_stub.c` | A stand-in engine with fixed replies, for tests. `engine_stub.h` lists the words that choose a reply. |

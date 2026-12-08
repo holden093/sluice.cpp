@@ -159,6 +159,92 @@ static void test_similar_names(void) {
     chat_request_free(r);
 }
 
+// ---- the Messages API
+
+static chat_request *msg(const char *body) {
+    static char text[4096];
+    size_t n = strlen(body);
+    for (size_t i = 0; i <= n; i++) text[i] = body[i] == '\'' ? '"' : body[i];
+    err[0] = 0;
+    return messages_request_parse(text, n, err, sizeof err);
+}
+
+#define M "'model':'claude-x','max_tokens':7,'messages':[{'role':'user','content':'hi'}]"
+
+static void test_messages(void) {
+    chat_request *r = msg("{" M "}");
+    if (CHECK(r)) {
+        const engine_request *e = &r->engine;
+        CHECK(r->anthropic && !r->stream && !strcmp(r->model, "claude-x") && e->max_tokens == 7 && e->n_messages == 1);
+        CHECK(e->tool_choice == ENG_TOOL_NONE && !e->tools_json && !e->preset && !e->set && e->enable_thinking == -1);
+    }
+    chat_request_free(r);
+    r = msg("{'model':'m','max_tokens':1,'system':[{'type':'text','text':'a ','cache_control':{'type':'ephemeral'}},"
+            "{'type':'text','text':'b'}],'messages':[{'role':'user','content':[{'type':'text','text':'one'}]},"
+            "{'role':'assistant','content':'two'},{'role':'system','content':'mid'},{'role':'user','content':'three'}],"
+            "'stream':true,'temperature':0.5,'top_p':0.9,'top_k':4,'stop_sequences':['END','x'],"
+            "'metadata':{'user_id':'u'},'service_tier':'auto','output_config':{'effort':'low'},"
+            "'thinking':{'type':'adaptive'},'tools':[],'tool_choice':{'type':'auto'}}");
+    if (CHECK(r)) {
+        const engine_request *e = &r->engine;
+        CHECK(r->stream && e->n_messages == 5 && !strcmp(e->messages[0].role, "system") &&
+              !strcmp(e->messages[0].content, "a b") && !strcmp(e->messages[1].content, "one") &&
+              !strcmp(e->messages[3].role, "system") && !strcmp(e->messages[4].content, "three"));
+        CHECK(e->set == (ENG_SET_TEMPERATURE | ENG_SET_TOP_P | ENG_SET_TOP_K) && e->top_k == 4 && e->n_stop == 2);
+    } else
+        printf("  %s\n", err);
+    chat_request_free(r);
+    r = msg("{" M ",'system':'sys','thinking':{'type':'disabled'},'stop_sequences':[]}");
+    CHECK(r && r->engine.n_messages == 2 && r->engine.enable_thinking == 0 && !r->engine.n_stop);
+    chat_request_free(r);
+    // unknown fields are left unread and named; documented ones that are only unused are not named
+    r = msg("{" M ",'context_management':{'a':[1]},'nonsense':1,'max_completion_tokens':'x','service_tier':'auto'}");
+    if (CHECK(r))
+        CHECK(r->n_ignored == 3 && !strcmp(r->ignored[0], "context_management") && !strcmp(r->ignored[1], "nonsense") &&
+              !strcmp(r->ignored[2], "max_completion_tokens") && r->engine.max_tokens == 7);
+    chat_request_free(r);
+    r = msg("{" M "}");
+    CHECK(r && !r->n_ignored);
+    chat_request_free(r);
+
+    static const struct {
+        const char *body, *word;
+    } bad[] = {
+        {"{", "JSON"}, {"[]", "object"},
+        {"{'max_tokens':1,'messages':[{'role':'user','content':'x'}]}", "model"},
+        {"{'model':'','max_tokens':1,'messages':[{'role':'user','content':'x'}]}", "model"},
+        {"{'model':'m','messages':[{'role':'user','content':'x'}]}", "max_tokens"},
+        {"{'model':'m','max_tokens':0,'messages':[{'role':'user','content':'x'}]}", "max_tokens"},
+        {"{'model':'m','max_tokens':'1','messages':[{'role':'user','content':'x'}]}", "max_tokens"},
+        {"{'model':'m','max_tokens':1}", "messages"},
+        {"{'model':'m','max_tokens':1,'messages':[]}", "messages"},
+        {"{'model':'m','max_tokens':1,'messages':[{'role':'tool','content':'x'}]}", "role"},
+        {"{'model':'m','max_tokens':1,'messages':[{'role':'user'}]}", "content"},
+        {"{'model':'m','max_tokens':1,'messages':[{'role':'user','content':[{'type':'image'}]}]}", "not supported"},
+        {"{'model':'m','max_tokens':1,'messages':[{'role':'user','content':[{'type':'text'}]}]}", "content"},
+        {"{'model':'m','max_tokens':1,'messages':[{'role':'user','content':'a'},{'role':'assistant','content':'b'}]}",
+         "prefill"},
+        {"{" M ",'system':5}", "system"},
+        {"{" M ",'system':[{'type':'image'}]}", "system"},
+        {"{" M ",'stream':'yes'}", "stream"},
+        {"{" M ",'temperature':1.5}", "temperature"},
+        {"{" M ",'top_p':2}", "top_p"},
+        {"{" M ",'top_k':-1}", "top_k"},
+        {"{" M ",'stop_sequences':'END'}", "stop_sequences"},
+        {"{" M ",'stop_sequences':['']}", "stop_sequences"},
+        {"{" M ",'metadata':3}", "metadata"},
+        {"{" M ",'tools':[{'name':'f','input_schema':{}}]}", "tools"},
+        {"{" M ",'tool_choice':{'type':'any'}}", "tool_choice"},
+        {"{" M ",'thinking':'on'}", "thinking"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        r = msg(bad[i].body);
+        if (!check(!r && strstr(err, bad[i].word), bad[i].body, __LINE__))
+            printf("  message '%s', expected '%s'\n", err, bad[i].word);
+        chat_request_free(r);
+    }
+}
+
 static void test_refused(void) {
     BAD("", "JSON");
     BAD("{" MSG, "JSON");
@@ -257,6 +343,7 @@ int main(void) {
     test_tool_history();
     test_tool_choice();
     test_similar_names();
+    test_messages();
     test_refused();
     test_large();
     printf("%d checks, %d failures\n", checks, failures);

@@ -76,6 +76,9 @@ typedef enum {
     ENG_TOOL_CALL,  // a parsed call, or a further piece of one; the engine parses the model's format
     ENG_DONE,       // finish and usage
     ENG_ERROR,      // error_*
+    // The size of the prompt (prompt_tokens, cached_tokens), once, before the first piece. Optional: without it a client
+    // that wants the numbers at the start of a stream gets zeros there.
+    ENG_PROMPT,
 } engine_event_type;
 
 typedef enum { ENG_FINISH_STOP, ENG_FINISH_TOOL_CALLS, ENG_FINISH_LENGTH, ENG_FINISH_CANCELLED } engine_finish;
@@ -87,6 +90,7 @@ typedef struct {
     const char *tool_id, *tool_name;  // set on the first event of a call, NULL on later ones
     engine_finish finish;
     int64_t prompt_tokens, completion_tokens, cached_tokens;
+    const char *stop_sequence;        // ENG_DONE: the string of engine_request.stop that ended the answer, or NULL
     int error_status;                 // the HTTP status, if no part of the answer has been sent yet
     const char *error_type, *error_message, *error_hint;  // as in docs/dev/server-api.md
 } engine_event;

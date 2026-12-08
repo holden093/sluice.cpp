@@ -30,7 +30,7 @@ static int next_fd, accepting;
 // ---- the engine: reasoning, content, a tool call in two parts, done; one event each time it is given budget
 
 struct engine {
-    int options, active, cancel, step, budget;
+    int options, active, cancel, step, budget, prompted;
 };
 
 static struct engine fake;
@@ -48,7 +48,7 @@ int engine_start(engine *e, const engine_request *r) {
     if (r->tool_name) n += strlen(r->tool_name);
     if (!n && r->n_messages > 1000000) return -1;
     e->active = 1;
-    e->cancel = e->step = 0;
+    e->cancel = e->step = e->prompted = 0;
     return 0;
 }
 
@@ -56,6 +56,11 @@ void engine_cancel(engine *e) { e->cancel = e->active; }
 
 int engine_next(engine *e, engine_event *ev) {
     if (!e->active || (!e->cancel && e->budget <= 0)) return 0;
+    if (!e->prompted && !e->cancel) {
+        e->prompted = 1;
+        *ev = (engine_event){.type = ENG_PROMPT, .text = "", .prompt_tokens = 7, .cached_tokens = 3};
+        return 1;
+    }
     e->budget--;
     *ev = (engine_event){.type = ENG_DONE, .text = "", .prompt_tokens = 7, .completion_tokens = e->step, .cached_tokens = 3};
     int step = e->step++;
@@ -195,6 +200,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     fake = (struct engine){.options = options};
     api *a = api_create(&fake, (options & OPT_NO_QUEUE) ? 0 : 1);
     if (!a) abort();
+    static FILE *nowhere;  // the log of ignored fields is exercised, not shown
+    if (!nowhere) nowhere = fopen("/dev/null", "w");
+    api_set_log(a, nowhere);
 
     static const char *const hosts[] = {"box.lan", "[fd00::2]", NULL};
     srv sv = {.tcp_fd = 100, .unix_fd = 101, .lock_fd = -1, .watch_fd = -1, .port = 8080};

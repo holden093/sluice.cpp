@@ -534,6 +534,16 @@ def test_key_and_bind(binary):
         check(call(s.tcp(), "GET", "/v1/models", good)[0] == 200, "the key opens")
         check(call(s.tcp(), "POST", "/v1/chat/completions", dict(json_type, **good), chat)[0] == 200, "chat with the key")
         check(call(s.unix(), "POST", "/v1/chat/completions", json_type, chat)[0] == 200, "the socket needs no key")
+        message = json.dumps({"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": "keyed"}]})
+        versioned = dict(json_type, **{"anthropic-version": "2023-06-01"})
+        for auth, want in [({"x-api-key": KEY}, 200), ({"Authorization": "Bearer " + KEY}, 200),
+                           ({"x-api-key": "wrong", "Authorization": "Bearer " + KEY}, 200), ({}, 401),
+                           ({"x-api-key": KEY[:-1]}, 401), ({"x-api-key": "Bearer " + KEY}, 401)]:
+            status, data = call(s.tcp(), "POST", "/v1/messages", dict(versioned, **auth), message)
+            check(status == want, "%r on /v1/messages: %d" % (sorted(auth), status))
+            if status == 401:
+                anthropic_error(json.loads(data), "authentication_error")
+        check(call(s.unix(), "POST", "/v1/messages", versioned, message)[0] == 200, "messages over the socket")
         m = metrics(s.tcp(), good)
         check(m["sluice_requests_total", (("code", "401"), ("endpoint", "/v1/models"))] == 2, "401 counted %r" % m)
         replies.append(str(m).encode())
@@ -567,6 +577,219 @@ def test_key_and_bind(binary):
     finally:
         if s.p.poll() is None:
             s.p.kill()
+
+
+VERSION = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+EXAMPLES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "anthropic")
+
+
+def shape(v):
+    if isinstance(v, dict):
+        return {k: shape(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [shape(x) for x in v]
+    return type(v).__name__
+
+
+def message_post(conn, text, headers=VERSION, **extra):
+    body = {"model": "claude-test-1", "max_tokens": 100, "messages": [{"role": "user", "content": text}], **extra}
+    conn.request("POST", "/v1/messages", json.dumps(body), headers)
+
+
+def message_events(raw):
+    """[(event name, data)] with the framing checked; comment lines are skipped."""
+    check(raw.endswith("\n\n"), "stream cut off")
+    out = []
+    for block in raw[:-2].split("\n\n"):
+        if block.startswith(":"):
+            continue
+        lines = block.split("\n")
+        check(len(lines) == 2 and lines[0].startswith("event: ") and lines[1].startswith("data: "), "event %r" % block)
+        data = json.loads(lines[1][6:])
+        check(data["type"] == lines[0][7:], "the event name is the type: %r" % block)
+        out.append((lines[0][7:], data))
+    return out
+
+
+def anthropic_error(body, kind):
+    with open(os.path.join(EXAMPLES, "error.json")) as f:
+        check(shape(json.load(f)) == shape(body), "error shape %r" % body)
+    check(body["type"] == "error" and body["error"]["type"] == kind and body["error"]["message"] and
+          body["request_id"].startswith("req_"), "expected %s: %r" % (kind, body))
+
+
+def test_messages(s, make):
+    conn = make()
+    message_post(conn, "hello there")
+    status, headers, body = answer(conn)
+    check(status == 200 and headers["request-id"].startswith("req_"), "message %d %r" % (status, headers))
+    with open(os.path.join(EXAMPLES, "message.json")) as f:
+        example = json.load(f)
+    plain = json.loads(json.dumps(body))
+    check(plain["usage"].pop("cache_read_input_tokens") == 0 and plain["usage"].pop("cache_creation_input_tokens") == 0,
+          "cache fields %r" % body)
+    check(shape(plain) == shape(example), "message shape %r" % body)
+    check(body["id"].startswith("msg_") and body["model"] == "claude-test-1" and body["stop_reason"] == "end_turn" and
+          body["content"] == [{"type": "text", "text": "You said: hello there"}], "message %r" % body)
+    usage = body["usage"]
+    message_post(conn, "hello there")
+    check(answer(conn)[2]["id"] != body["id"], "unique ids")
+
+    message_post(conn, "hello there", stream=True)
+    r = conn.getresponse()
+    check(r.status == 200 and r.getheader("Content-Type") == "text/event-stream" and r.getheader("request-id"), "stream")
+    events = message_events(r.read().decode())
+    with open(os.path.join(EXAMPLES, "stream.sse")) as f:
+        reference = message_events(f.read())
+    collapse = lambda ev: [n for i, (n, _) in enumerate(ev) if not i or ev[i - 1][0] != n]
+    check(collapse(events) == collapse(reference), "event order %r" % collapse(events))
+    for name, data in events:
+        want = json.loads(json.dumps(next(d for n, d in reference if n == name)))
+        got = json.loads(json.dumps(data))
+        for u in (got.get("usage"), got.get("message", {}).get("usage")):
+            if u is not None:  # fields the reference documents beside the basic example
+                for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+                    u.pop(key, None)
+                if name == "message_delta":
+                    u.pop("input_tokens", None)
+        check(shape(got) == shape(want), "%s shape %r" % (name, data))
+    start = events[0][1]["message"]
+    check(start["content"] == [] and start["stop_reason"] is None and start["usage"]["input_tokens"] == usage["input_tokens"]
+          and start["model"] == "claude-test-1", "message_start %r" % start)
+    text = "".join(d["delta"]["text"] for n, d in events if n == "content_block_delta")
+    check(text == "You said: hello there", "streamed text %r" % text)
+    delta = events[-2][1]
+    check(delta["delta"] == {"stop_reason": "end_turn", "stop_sequence": None} and
+          delta["usage"]["output_tokens"] == usage["output_tokens"], "message_delta %r" % delta)
+
+    for stream in (False, True):
+        message_post(conn, "stub:slow=9,1", max_tokens=3, stream=stream)
+        r = conn.getresponse()
+        raw = r.read().decode()
+        got = message_events(raw)[-2][1]["delta"] if stream else json.loads(raw)
+        check(got["stop_reason"] == "max_tokens" and got["stop_sequence"] is None, "max_tokens %r" % got)
+        message_post(conn, "one STOP two", stop_sequences=["nothing", "STOP"], stream=stream)
+        raw = conn.getresponse().read().decode()
+        got = message_events(raw)[-2][1]["delta"] if stream else json.loads(raw)
+        check(got["stop_reason"] == "stop_sequence" and got["stop_sequence"] == "STOP", "stop sequence %r" % got)
+    # cached tokens are not counted twice
+    message_post(conn, "x", system="a long enough system prompt to be reused here")
+    u = answer(conn)[2]["usage"]
+    check(u["cache_read_input_tokens"] > 0 and u["input_tokens"] > 0, "cache read %r" % u)
+    # the stand-in thinks first: the thinking is not in the answer (thinking blocks come later)
+    message_post(conn, "stub:reasoning", stream=True)
+    events = message_events(conn.getresponse().read().decode())
+    check("".join(d["delta"]["text"] for n, d in events if n == "content_block_delta") == "Here is the answer.", "thinking")
+    message_post(conn, "stub:slow=0,0")
+    body = answer(conn)[2]
+    check(body["content"] == [] and body["stop_reason"] == "end_turn", "empty answer %r" % body)
+
+
+def test_message_errors(s, make):
+    tcp = not isinstance(make(), UnixConnection)
+    conn = make()
+
+    def refused(status_want, kind, method="POST", path="/v1/messages", body=None, headers=VERSION):
+        c = make()
+        data = body if body is not None else json.dumps({"model": "m", "max_tokens": 5,
+                                                          "messages": [{"role": "user", "content": "x"}]})
+        try:
+            c.request(method, path, data if method == "POST" else None, headers)
+        except BrokenPipeError:
+            pass
+        status, headers_got, got = answer(c)
+        check(status == status_want, "%s %s: %d %r, expected %d" % (method, path, status, got, status_want))
+        anthropic_error(got, kind)
+        check(headers_got["request-id"] == got["request_id"], "request-id %r" % headers_got)
+        return got
+
+    refused(400, "invalid_request_error", body="{")
+    got = refused(400, "invalid_request_error", body=json.dumps({"max_tokens": 5, "messages": []}))
+    check("model" in got["error"]["message"], "missing model %r" % got)
+    refused(400, "invalid_request_error", body=json.dumps({"model": "m", "max_tokens": "5", "messages": []}))
+    refused(405, "invalid_request_error", method="GET")
+    refused(404, "not_found_error", path="/v1/messages/count_tokens")
+    refused(413, "request_too_large", body="x" * (8 << 20 | 1))
+    if tcp:
+        refused(415, "invalid_request_error", headers=dict(VERSION, **{"Content-Type": "text/plain"}))
+        refused(403, "permission_error", headers=dict(VERSION, Origin="http://evil.example"))
+    for stream in (False, True):
+        for text, status_want, kind in [("stub:error", 500, "api_error"), ("stub:context_full", 400, "invalid_request_error")]:
+            message_post(conn, text, stream=stream)
+            status, _, got = answer(conn)
+            check(status == status_want, "%s: %d" % (text, status))
+            anthropic_error(got, kind)
+    message_post(conn, "stub:late_error", stream=True)
+    events = message_events(conn.getresponse().read().decode())
+    check([n for n, _ in events][-1] == "error" and events[-1][1]["error"]["type"] == "api_error" and
+          "message_stop" not in [n for n, _ in events], "mid-stream error %r" % events)
+
+
+def test_message_leniency(s, make):
+    """Real clients send fields and versions that sluice does not know: they are served."""
+    name = "zz_new_" + make.__name__
+    conn = make()
+    for headers in (VERSION, dict(VERSION, **{"anthropic-beta": "x-2030"})):
+        message_post(conn, "hi", headers=headers, **{name: {"a": 1}, "output_config": {"effort": "max", "format": {}}})
+        status, _, body = answer(conn)
+        check(status == 200 and body["content"][0]["text"] == "You said: hi", "unknown field %d %r" % (status, body))
+    s.wait_log(name)
+    # the sampling fields reach the engine, also for the version that removed them, and without any version
+    for headers in (dict(VERSION, **{"anthropic-version": "2026-10-21"}), {"Content-Type": "application/json"}):
+        message_post(conn, "stub:request", headers=headers, temperature=0.5, top_p=0.25, top_k=7)
+        status, _, body = answer(conn)
+        check(status == 200, "sampling %d %r" % (status, body))
+        got = json.loads(body["content"][0]["text"])
+        check((got["temperature"], got["top_p"], got["top_k"]) == (0.5, 0.25, 7), "sampling applied %r" % got)
+    time.sleep(0.1)
+    lines = [x for x in s.log if name in x]
+    check(len(lines) == 1 and "ignored" in lines[0], "logged once: %r" % lines)
+
+
+def test_ignored_field_log(binary):
+    """Names from a client cannot forge log lines or fill the log."""
+    s = Server(binary)
+    try:
+        conn = s.tcp()
+        message_post(conn, "x", **{"a\nwarning: forged\x1b[2J\u009b": 1, "b" * 500: 1})
+        check(answer(conn)[0] == 200, "odd names")
+        for i in range(100):
+            message_post(conn, "x", **{"field%d" % i: 1, "field0": 1})
+            check(answer(conn)[0] == 200, "many names")
+        s.stop()
+        lines = [x for x in s.log if "ignored" in x]
+        check(any("a?warning: forged?[2J??" in x for x in lines), "sanitised %r" % lines[:2])
+        check(not any(x.startswith("warning:") for x in s.log), "a forged line")
+        check(len(lines) == 65 and "no further names" in lines[-1], "at most 64 names: %d %r" % (len(lines), lines[-1:]))
+        check(max(map(len, lines)) < 200, "long names are cut")
+    finally:
+        if s.p.poll() is None:
+            s.p.kill()
+
+
+def test_message_cancel_and_queue(s, make):
+    running = make()
+    tag = "msg-" + make.__name__
+    message_post(running, "stub:forever " + tag, stream=True)
+    r = running.getresponse()
+    check(r.read1(100), "streaming")
+    queued = []
+    for i in range(4):
+        c = make()
+        message_post(c, "m%d %s" % (i, tag))
+        queued.append(c)
+        until(lambda: waiting(s) == i + 1, "queued")
+    extra = make()
+    message_post(extra, "one too many")
+    status, headers, got = answer(extra)
+    check(status == 429 and int(headers["Retry-After"]) >= 1, "full queue %d" % status)
+    anthropic_error(got, "rate_limit_error")
+    r.close()
+    running.close()
+    s.wait_log("cancel stub:forever " + tag)
+    for i, c in enumerate(queued):
+        status, _, body = answer(c)
+        check(status == 200 and body["content"][0]["text"] == "You said: m%d %s" % (i, tag), "queued %d" % i)
 
 
 def waiting(s):
@@ -754,7 +977,9 @@ def main():
             return s.unix()
 
         for make in (tcp, unix):
-            for test in (test_basic_endpoints, test_browser_rules, test_answers, test_tools, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_metrics):
+            for test in (test_basic_endpoints, test_browser_rules, test_answers, test_tools, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_metrics,
+                         test_messages, test_message_errors, test_message_leniency,
+                         test_message_cancel_and_queue):
                 test(s, make)
                 print("ok   %s %s" % (make.__name__, test.__name__), flush=True)
             test_queue_and_cancel(s, make, "queue-" + make.__name__)
@@ -783,6 +1008,11 @@ def main():
         status, _, got = answer(c)
         check(status == 503, "loading chat")
         error_of(got, "loading")
+        c = s.tcp()
+        message_post(c, "too early")
+        status, _, got = answer(c)
+        check(status == 529, "loading messages %d" % status)
+        anthropic_error(got, "overloaded_error")
         check(json.loads(get(s.tcp(), "/v1/sluice/status")[2])["state"] == "loading", "loading status")
         until(lambda: get(s.tcp(), "/health")[0] == 200, "never ready")
         a, b = s.tcp(), s.tcp()
@@ -798,6 +1028,8 @@ def main():
         if s.p.poll() is None:
             s.p.kill()
 
+    test_ignored_field_log(binary)
+    print("ok   ignored field log")
     test_key_and_bind(binary)
     print("ok   api key and bind")
 

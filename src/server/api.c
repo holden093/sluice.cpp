@@ -11,11 +11,14 @@
 #include <time.h>
 
 #include "json.h"
+#include "messages.h"
 #include "request.h"
 #include "yyjson.h"
 
 #define EVENT_MS 250  // between two status events of one subscriber
 #define MAX_PUMP 64   // engine events passed on before the sockets are looked at again
+#define MAX_NOTED 64  // ignored field names that are logged
+#define NOTED_BYTES 64
 
 typedef struct {
     char *p;
@@ -37,6 +40,7 @@ typedef struct job {
     text content, reasoning;  // the whole answer, without a stream
     call *calls;
     int n_calls;
+    msg_answer msg;  // the answer of a Messages API request
     struct job *next;
 } job;
 
@@ -50,11 +54,11 @@ typedef struct sub {
 
 // the endpoints, in the order of the routes; "other" is every other target
 static const char *const endpoints[] = {"/v1/chat/completions", "/health",          "/v1/models", "/v1/sluice/status",
-                                        "/v1/sluice/events",    "/metrics",         "other"};
-#define N_ENDPOINTS 7
+                                        "/v1/sluice/events",    "/metrics",         "/v1/messages", "other"};
+#define N_ENDPOINTS 8
 // the statuses that the server sends; 0 is any other
-static const int codes[] = {200, 400, 401, 403, 404, 405, 408, 413, 415, 421, 429, 431, 500, 503, 0};
-#define N_CODES 15
+static const int codes[] = {200, 400, 401, 403, 404, 405, 408, 413, 415, 421, 429, 431, 500, 503, 529, 0};
+#define N_CODES 16
 
 static int endpoint_of(const char *target);
 
@@ -67,6 +71,9 @@ struct api {
     long long next_check;
     unsigned long long count;
     long long started;  // seconds since 1970: "created" of the model entries
+    FILE *log;
+    char noted[MAX_NOTED][NOTED_BYTES];
+    int n_noted;  // MAX_NOTED + 1 once the end of logging has been said
     unsigned long long requests[N_ENDPOINTS][N_CODES];
     unsigned long long generated_tokens, prompt_tokens, cached_tokens;
 };
@@ -102,6 +109,7 @@ static void job_free(job *j) {
     free(j->calls);
     free(j->content.p);
     free(j->reasoning.p);
+    msg_free(&j->msg);
     chat_request_free(j->req);
     free(j);
 }
@@ -190,6 +198,10 @@ static void begin_stream(job *j) {
         engine_cancel(j->a->e);
         return;
     }
+    if (j->req->anthropic) {
+        if (msg_start(&j->msg, j->conn)) engine_cancel(j->a->e);
+        return;
+    }
     yyjson_mut_val *delta;
     yyjson_mut_doc *d = chunk(j, &delta, NULL);
     if (d) {
@@ -201,6 +213,12 @@ static void begin_stream(job *j) {
 
 // A part of the answer, for a client that is still there.
 static void add_piece(job *j, const engine_event *ev) {
+    if (j->req->anthropic) {
+        // thinking blocks are not written yet: the thinking only starts the stream; no tools are given, so no calls
+        if (j->req->stream) begin_stream(j);
+        if (ev->type == ENG_CONTENT && msg_text(&j->msg, j->conn, ev->text)) engine_cancel(j->a->e);
+        return;
+    }
     int bad = 0;
     call *c = NULL;
     if (ev->type == ENG_TOOL_CALL) {
@@ -307,6 +325,10 @@ static void finish_body(job *j, const engine_event *ev) {
 static void finish_error(job *j, const engine_event *ev) {
     const char *type = ev->error_type ? ev->error_type : "server_error";
     const char *message = ev->error_message ? ev->error_message : "The server failed.";
+    if (j->streaming && j->req->anthropic) {
+        msg_fail_stream(j->conn, ev->error_status ? ev->error_status : 500, message);
+        return;
+    }
     if (!j->streaming) {
         srv_respond_error(j->conn, ev->error_status ? ev->error_status : 500, type, message, ev->error_hint);
         return;
@@ -387,6 +409,30 @@ static int json_declared(const srv_request *r) {
     return n == 1 && ok;
 }
 
+// Logs each ignored field name once. The names come from a client: only printable ASCII is written, cut short, and
+// the number of names is bounded.
+static void note_ignored(api *a, const chat_request *req) {
+    for (size_t i = 0; i < req->n_ignored && a->log && a->n_noted <= MAX_NOTED; i++) {
+        char name[NOTED_BYTES];
+        size_t n = 0;
+        for (const unsigned char *s = (const unsigned char *)req->ignored[i]; *s && n < sizeof name - 1; s++)
+            name[n++] = *s >= 0x20 && *s < 0x7f ? (char)*s : '?';
+        name[n] = 0;
+        int seen = 0;
+        for (int k = 0; k < a->n_noted && k < MAX_NOTED; k++) seen |= !strcmp(a->noted[k], name);
+        if (seen) continue;
+        if (a->n_noted < MAX_NOTED) {
+            memcpy(a->noted[a->n_noted], name, n + 1);
+            fprintf(a->log, "ignored request field \"%s\" on /v1/messages (logged once)\n", name);
+        } else {
+            fprintf(a->log, "ignored request fields: %d names logged, no further names are logged\n", MAX_NOTED);
+        }
+        a->n_noted++;
+        fflush(a->log);
+    }
+}
+
+// POST /v1/chat/completions and POST /v1/messages: the same slot, queue and engine
 static void chat(api *a, srv_conn *c, const srv_request *r) {
     if (srv_is_tcp(c) && !json_declared(r)) {
         srv_respond_error(c, 415, "invalid_request", "The request body must be declared as JSON.",
@@ -400,11 +446,16 @@ static void chat(api *a, srv_conn *c, const srv_request *r) {
         return;
     }
     char err[256];
-    chat_request *req = chat_request_parse(r->body, r->body_len, engine_presets(a->e), err, sizeof err);
-    if (!req) {
-        srv_respond_error(c, 400, "invalid_request", err, "Correct the request.");
-        return;
+    chat_request *req;
+    if (srv_is_messages(c)) {
+        req = messages_request_parse(r->body, r->body_len, err, sizeof err);
+        if (!req) srv_respond_error(c, 400, "invalid_request", err, NULL);
+        else note_ignored(a, req);
+    } else {
+        req = chat_request_parse(r->body, r->body_len, engine_presets(a->e), err, sizeof err);
+        if (!req) srv_respond_error(c, 400, "invalid_request", err, "Correct the request.");
     }
+    if (!req) return;
     if (a->running && a->n_queue >= a->max_queue) {
         chat_request_free(req);
         srv_respond_error(c, 429, "busy", "The server is busy and its queue is full.", "Try again after a moment.");
@@ -421,6 +472,9 @@ static void chat(api *a, srv_conn *c, const srv_request *r) {
     j->req = req;
     j->created = (long long)time(NULL);
     snprintf(j->id, sizeof j->id, "chatcmpl-%llu", ++a->count);
+    j->msg.stream = req->stream;
+    j->msg.model = req->model;
+    snprintf(j->msg.id, sizeof j->msg.id, "msg_%llx%08llx", (unsigned long long)a->started, a->count);
     snprintf(j->model, sizeof j->model, "sluice%s%.80s", req->engine.preset ? ":" : "",
              req->engine.preset ? req->engine.preset : "");
     if (a->running) {
@@ -680,23 +734,20 @@ static void metrics(api *a, srv_conn *c) {
 
 void api_handle(srv_conn *c, const srv_request *r, void *user) {
     api *a = user;
-    static const char *const allow_of[] = {"POST", "GET, HEAD", "GET, HEAD", "GET, HEAD", "GET", "GET, HEAD"};
+    static const char *const allow_of[] = {"POST", "GET, HEAD", "GET, HEAD", "GET, HEAD", "GET", "GET, HEAD", "POST"};
     int route = endpoint_of(r->target);
     if (route == N_ENDPOINTS - 1) route = -1;
     if (route < 0) {
         srv_respond_error(c, 404, "not_found", "No such endpoint.", "See docs/dev/server-api.md for the endpoints.");
         return;
     }
-    int ok = route == 0 ? !strcmp(r->method, "POST")
+    int ok = route == 0 || route == 6 ? !strcmp(r->method, "POST")
              : !strcmp(r->method, "GET") || (route != 4 && !strcmp(r->method, "HEAD"));
     if (!ok) {
-        size_t len;
         char allow[32];
-        char *body = srv_error_json("method_not_allowed", "This endpoint does not take this HTTP method.",
-                                    "Use the method in the Allow header.", &len);
         snprintf(allow, sizeof allow, "Allow: %s\r\n", allow_of[route]);
-        srv_respond(c, 405, "application/json", allow, body, body ? len : 0);
-        free(body);
+        srv_respond_error_with(c, 405, "method_not_allowed", "This endpoint does not take this HTTP method.",
+                               "Use the method in the Allow header.", allow);
         return;
     }
     switch (route) {
@@ -705,7 +756,8 @@ void api_handle(srv_conn *c, const srv_request *r, void *user) {
     case 2: respond_json(c, models_json(a)); break;
     case 3: respond_json(c, status_json(a)); break;
     case 4: subscribe(a, c); break;
-    default: metrics(a, c); break;
+    case 5: metrics(a, c); break;
+    default: chat(a, c, r); break;
     }
 }
 
@@ -728,6 +780,11 @@ void api_pump(api *a) {
     for (int i = 0; i < MAX_PUMP && engine_next(a->e, &ev); i++) {
         job *j = a->running;
         if (!j) continue;
+        if (ev.type == ENG_PROMPT) {
+            j->msg.prompt_tokens = ev.prompt_tokens;
+            j->msg.cached_tokens = ev.cached_tokens;
+            continue;
+        }
         if (ev.type != ENG_DONE && ev.type != ENG_ERROR) {
             if (j->conn) add_piece(j, &ev);
             continue;
@@ -740,7 +797,10 @@ void api_pump(api *a) {
         if (j->conn) {
             if (ev.type == ENG_ERROR)
                 finish_error(j, &ev);
-            else if (j->req->stream)
+            else if (j->req->anthropic) {
+                if (j->req->stream) begin_stream(j);
+                msg_done(&j->msg, j->conn, &ev);  // a failure means the client is gone
+            } else if (j->req->stream)
                 finish_stream(j, &ev);
             else
                 finish_body(j, &ev);
@@ -767,8 +827,11 @@ api *api_create(engine *e, int queue) {
     a->e = e;
     a->max_queue = queue;
     a->started = (long long)time(NULL);
+    a->log = stderr;
     return a;
 }
+
+void api_set_log(api *a, FILE *log) { a->log = log; }
 
 void api_destroy(api *a) {
     if (!a) return;

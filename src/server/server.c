@@ -57,7 +57,8 @@ struct srv_conn {
     llhttp_t parser;
     char in[IN_CAP];   // received, not yet parsed
     size_t in_off, in_len;
-    int started, headers_done, complete;
+    int started, headers_done, complete, url_done;
+    char request_id[32];
     size_t header_bytes, body_wire_bytes;
     int fail_status;   // why the request was refused by us
     const char *fail_type, *fail_message, *fail_hint;
@@ -90,6 +91,7 @@ struct srv {
     srv_conn **fd_conn;
     long long accept_paused_until;
     int watch_fd;
+    unsigned long long requests;
     int open_bind;  // TCP is not on loopback
 };
 
@@ -161,7 +163,29 @@ static int out_add(srv_conn *c, const void *p, size_t n) {
     return 0;
 }
 
-static const char *reason(int status) { return llhttp_status_name((llhttp_status_t)status); }
+// llhttp's names; 529 is Anthropic's "overloaded", which llhttp does not know
+static const char *reason(int status) {
+    return status == 529 ? "Overloaded" : llhttp_status_name((llhttp_status_t)status);
+}
+
+const char *srv_request_id(const srv_conn *c) { return c->request_id; }
+
+int srv_is_messages(const srv_conn *c) {
+    if (!c->url_done) return 0;
+    const char *t = c->text.p + c->target_at;
+    return !strncmp(t, "/v1/messages", 12) && (!t[12] || t[12] == '/' || t[12] == '?');
+}
+
+static void new_request_id(srv_conn *c) {
+    snprintf(c->request_id, sizeof c->request_id, "req_%llx%08llx", (unsigned long long)time(NULL), ++c->s->requests);
+}
+
+// "request-id: ...\r\n" for the Messages API, else nothing
+static const char *id_header(const srv_conn *c, char *out, size_t n) {
+    out[0] = 0;
+    if (srv_is_messages(c)) snprintf(out, n, "request-id: %s\r\n", c->request_id);
+    return out;
+}
 
 static void report(const srv_conn *c, int status) {
     if (c->s->cfg.observe)
@@ -178,9 +202,10 @@ static void answer_done(srv_conn *c) {
 
 int srv_respond(srv_conn *c, int status, const char *content_type, const char *extra_headers, const void *body, size_t len) {
     if (c->state == DEAD || c->state == LINGER || c->state == FLUSHING || c->streaming) return -1;
-    char head[256];
-    int n = snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\nContent-Length: %zu\r\n%s", status, reason(status), len,
-                     c->close_after ? "Connection: close\r\n" : (c->http11 ? "" : "Connection: keep-alive\r\n"));
+    char head[256], id[56];
+    int n = snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\nContent-Length: %zu\r\n%s%s", status, reason(status), len,
+                     c->close_after ? "Connection: close\r\n" : (c->http11 ? "" : "Connection: keep-alive\r\n"),
+                     id_header(c, id, sizeof id));
     size_t extra = extra_headers ? strlen(extra_headers) : 0;
     size_t type = content_type ? strlen(content_type) + 16 : 0;
     // the limit bounds what piles up; one answer of any size may be queued on an empty buffer
@@ -200,10 +225,11 @@ int srv_sse_start(srv_conn *c) {
     if ((c->state != WAITING && c->state != READING) || c->streaming) return -1;
     c->chunked = c->http11;
     if (!c->chunked) c->close_after = 1;
-    char head[256];
+    char head[256], id[56];
     int n = snprintf(head, sizeof head,
-                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n%s%s\r\n",
-                     c->chunked ? "Transfer-Encoding: chunked\r\n" : "", c->close_after ? "Connection: close\r\n" : "");
+                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n%s%s%s\r\n",
+                     c->chunked ? "Transfer-Encoding: chunked\r\n" : "", c->close_after ? "Connection: close\r\n" : "",
+                     id_header(c, id, sizeof id));
     if (out_reserve(c, (size_t)n) || out_add(c, head, (size_t)n)) return -1;
     c->state = WAITING;
     c->streaming = 1;
@@ -307,8 +333,9 @@ static int on_message_begin(llhttp_t *p) {
     c->name_at[0] = 0;  // 0 is the method's place, so it means "not yet set" for a header name
     c->header_bytes = 1;  // the byte that began the message
     c->body_wire_bytes = 0;
-    c->headers_done = c->complete = 0;
+    c->headers_done = c->complete = c->url_done = 0;
     c->method_at = c->target_at = 0;
+    new_request_id(c);
     return 0;
 }
 
@@ -316,6 +343,12 @@ static int on_method_complete(llhttp_t *p) {
     srv_conn *c = p->data;
     if (end_text(p)) return -1;
     c->target_at = c->text.len;
+    return 0;
+}
+
+static int on_url_complete(llhttp_t *p) {
+    if (end_text(p)) return -1;
+    ((srv_conn *)p->data)->url_done = 1;
     return 0;
 }
 
@@ -408,15 +441,23 @@ static int same_key(const char *key, const char *given, size_t n) {
     return !diff;
 }
 
-// "Authorization: Bearer KEY"
+// "Authorization: Bearer KEY" or "x-api-key: KEY"; one of them being right is enough
 static int key_sent(const srv_conn *c) {
-    int n;
-    const char *v = header(c, "Authorization", &n);
-    if (n != 1 || strncasecmp(v, "Bearer ", 7)) return 0;
-    v += 7 + strspn(v + 7, " ");
-    size_t len = strlen(v);
-    while (len && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
-    return same_key(c->s->cfg.api_key, v, len);
+    int n, ok = 0;
+    const char *v = header(c, "x-api-key", &n);
+    if (n == 1) {
+        size_t len = strlen(v);
+        while (len && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+        ok = same_key(c->s->cfg.api_key, v, len);
+    }
+    v = header(c, "Authorization", &n);
+    if (n == 1 && !strncasecmp(v, "Bearer ", 7)) {
+        v += 7 + strspn(v + 7, " ");
+        size_t len = strlen(v);
+        while (len && (v[len - 1] == ' ' || v[len - 1] == '\t')) len--;
+        ok |= same_key(c->s->cfg.api_key, v, len);
+    }
+    return ok;
 }
 
 // GET and HEAD /health need no key, so that a start-up probe works without one
@@ -450,7 +491,7 @@ static int on_headers_complete(llhttp_t *p) {
                     "Use a page on localhost, or add its name to the server's allowed_hosts setting.");
     if (c->tcp && c->s->cfg.api_key && !open_to_all(p, target) && !key_sent(c))
         return fail(c, 401, "authentication", "The API key is missing or wrong.",
-                    "Send the header Authorization: Bearer followed by the key.");
+                    "Send the key as Authorization: Bearer KEY or as x-api-key: KEY.");
     const char *te = header(c, "Transfer-Encoding", &n);
     if (te && (n > 1 || !c->http11 || !is_word(te, "chunked")))
         return fail(c, 400, "invalid_request", "This Transfer-Encoding is not supported.", "Send chunked or Content-Length.");
@@ -482,7 +523,7 @@ static const llhttp_settings_t settings = {
     .on_method = add_text,
     .on_method_complete = on_method_complete,
     .on_url = add_text,
-    .on_url_complete = end_text,
+    .on_url_complete = on_url_complete,
     .on_header_field = on_header_field,
     .on_header_field_complete = on_header_field_complete,
     .on_header_value = add_text,
@@ -494,7 +535,7 @@ static const llhttp_settings_t settings = {
 
 static void next_request(srv_conn *c) {
     llhttp_reset(&c->parser);
-    c->started = c->headers_done = c->complete = 0;
+    c->started = c->headers_done = c->complete = c->url_done = 0;
     c->head = c->http11 = 0;
     c->state = READING;
     c->since = now_ms();
@@ -650,6 +691,7 @@ static void accept_one(srv *s, int listen_fd) {
     c->state = READING;
     c->since = c->progress = now_ms();
     llhttp_init(&c->parser, HTTP_REQUEST, &settings);
+    new_request_id(c);
     c->parser.data = c;
     s->conns[free_slot] = c;
     if (used >= s->cfg.max_connections) {

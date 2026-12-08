@@ -7,6 +7,8 @@
 #ifndef SLUICE_SERVER_API_H
 #define SLUICE_SERVER_API_H
 
+#include <stdio.h>
+
 #include "engine.h"
 #include "server.h"
 
@@ -18,6 +20,8 @@ typedef struct api api;
 // queue: how many requests may wait behind the running one (0 to API_MAX_QUEUE). NULL if it is out of range or no memory.
 api *api_create(engine *e, int queue);
 void api_handle(srv_conn *c, const srv_request *r, void *user);
+// Where notices go (an ignored request field, once for each name); stderr by default, NULL for none.
+void api_set_log(api *a, FILE *log);
 // For srv_config.observe: counts the answers for GET /metrics.
 void api_observe(void *user, const char *target, int status);
 // Passes on what the engine has produced, starts the next request, sends status changes.

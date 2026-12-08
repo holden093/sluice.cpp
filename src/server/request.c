@@ -360,6 +360,158 @@ chat_request *chat_request_parse(const char *body, size_t len, const char *const
     return NULL;
 }
 
+// ---- the Messages API
+
+// content or system: a string, or blocks of type "text", which are joined
+static int blocks_text(parsed *p, yyjson_val *v, const char *where, const char **out) {
+    if (yyjson_is_str(v)) {
+        *out = text_of(v);
+        return *out ? 0 : bad(p, "%s holds the character U+0000.", where);
+    }
+    if (!yyjson_is_arr(v)) return bad(p, "%s must be a string or a list of content blocks.", where);
+    size_t total = 0, i, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(v, i, max, item) {
+        const char *type = text_of(yyjson_obj_get(item, "type"));
+        if (!type) return bad(p, "%s: every content block needs a type.", where);
+        if (strcmp(type, "text")) return bad(p, "%s: blocks of type \"%.30s\" are not supported.", where, type);
+        if (!text_of(yyjson_obj_get(item, "text"))) return bad(p, "%s: a text block needs a text string.", where);
+        total += yyjson_get_len(yyjson_obj_get(item, "text"));
+    }
+    char *all = grab(p, total + 1);
+    if (!all) return -1;
+    size_t at = 0;
+    yyjson_arr_foreach(v, i, max, item) {
+        yyjson_val *t = yyjson_obj_get(item, "text");
+        memcpy(all + at, yyjson_get_str(t), yyjson_get_len(t));
+        at += yyjson_get_len(t);
+    }
+    *out = all;
+    return 0;
+}
+
+static int conversation_of(parsed *p, yyjson_val *root) {
+    yyjson_val *v = yyjson_obj_get(root, "messages"), *system = member(root, "system"), *msg;
+    size_t n = yyjson_arr_size(v), i, max, at = system != NULL;
+    if (!yyjson_is_arr(v) || !n) return bad(p, "messages: a list with at least one message is required.");
+    engine_message *all = grab(p, (n + at) * sizeof *all);
+    if (!all) return -1;
+    if (system) {
+        all[0].role = "system";
+        if (blocks_text(p, system, "system", &all[0].content)) return -1;
+    }
+    yyjson_arr_foreach(v, i, max, msg) {
+        engine_message *m = &all[at + i];
+        char where[48];
+        snprintf(where, sizeof where, "messages.%zu.content", i);
+        m->role = text_of(yyjson_obj_get(msg, "role"));
+        if (!m->role || (strcmp(m->role, "user") && strcmp(m->role, "assistant") && strcmp(m->role, "system")))
+            return bad(p, "messages.%zu.role must be \"user\", \"assistant\" or \"system\".", i);
+        if (blocks_text(p, yyjson_obj_get(msg, "content"), where, &m->content)) return -1;
+    }
+    if (!strcmp(all[at + n - 1].role, "assistant"))
+        return bad(p, "This model does not support assistant message prefill. The conversation must end with a user message.");
+    p->pub.engine.messages = all;
+    p->pub.engine.n_messages = n + at;
+    return 0;
+}
+
+static int stop_sequences_of(parsed *p, yyjson_val *root) {
+    yyjson_val *v = member(root, "stop_sequences");
+    if (!v) return 0;
+    if (!yyjson_is_arr(v)) return bad(p, "stop_sequences must be a list of strings.");
+    size_t n = yyjson_arr_size(v);
+    const char **list = grab(p, n * sizeof *list);
+    if (!list) return -1;
+    for (size_t i = 0; i < n; i++) {
+        list[i] = text_of(yyjson_arr_get(v, i));
+        if (!list[i] || !*list[i]) return bad(p, "stop_sequences must be a list of non-empty strings.");
+    }
+    p->pub.engine.stop = list;
+    p->pub.engine.n_stop = n;
+    return 0;
+}
+
+// Every other field than those of Anthropic's request reference is left unread, and named so that it can be logged.
+// Clients send new fields before servers know them.
+static int name_ignored(parsed *p, yyjson_val *root) {
+    static const char *const known[] = {
+        "model", "max_tokens", "messages", "system", "stream", "temperature", "top_p", "top_k", "stop_sequences",
+        "metadata", "thinking", "tools", "tool_choice", "cache_control", "container", "diagnostics", "inference_geo",
+        "output_config", "service_tier", "speed", NULL};
+    const char **names = grab(p, yyjson_obj_size(root) * sizeof *names);
+    if (!names) return -1;
+    size_t i, max, n = 0;
+    yyjson_val *key, *value;
+    yyjson_obj_foreach(root, i, max, key, value) {
+        const char *const *k = known;
+        while (*k && !yyjson_equals_str(key, *k)) k++;
+        if (!*k) names[n++] = yyjson_get_str(key);
+    }
+    p->pub.ignored = names;
+    p->pub.n_ignored = n;
+    return 0;
+}
+
+static int message_options_of(parsed *p, yyjson_val *root) {
+    engine_request *e = &p->pub.engine;
+    p->pub.model = text_of(yyjson_obj_get(root, "model"));
+    if (!p->pub.model || !*p->pub.model || strlen(p->pub.model) > 256)
+        return bad(p, "model: a string of 1 to 256 bytes is required.");
+    if (!member(root, "max_tokens")) return bad(p, "max_tokens: field required.");
+    if (integer_of(p, root, "max_tokens", 1, &e->max_tokens, NULL) || flag_of(p, root, "stream", &p->pub.stream) ||
+        stop_sequences_of(p, root))
+        return -1;
+
+    // passed to the engine whatever the API version says (2026-10-21 removed them from Anthropic's API)
+    if (number_of(p, root, "temperature", 0, 1, ENG_SET_TEMPERATURE, &e->temperature) ||
+        number_of(p, root, "top_p", 0, 1, ENG_SET_TOP_P, &e->top_p))
+        return -1;
+    int given;
+    if (integer_of(p, root, "top_k", 0, &e->top_k, &given)) return -1;
+    if (given) e->set |= ENG_SET_TOP_K;
+
+    yyjson_val *v = member(root, "metadata");
+    if (v && !yyjson_is_obj(v)) return bad(p, "metadata must be an object.");
+    v = member(root, "thinking");
+    if (v) {
+        const char *type = text_of(yyjson_obj_get(v, "type"));
+        if (!type) return bad(p, "thinking must be an object with a type.");
+        if (!strcmp(type, "disabled")) e->enable_thinking = 0;
+    }
+    v = member(root, "tools");
+    if (v && (!yyjson_is_arr(v) || yyjson_arr_size(v))) return bad(p, "tools: tool use is not supported yet.");
+    v = member(root, "tool_choice");
+    const char *choice = v ? text_of(yyjson_obj_get(v, "type")) : "auto";
+    if (!choice || (strcmp(choice, "auto") && strcmp(choice, "none")))
+        return bad(p, "tool_choice: tool use is not supported yet.");
+    return 0;
+}
+
+chat_request *messages_request_parse(const char *body, size_t len, char *err, size_t errn) {
+    parsed *p = calloc(1, sizeof *p);
+    if (!p) {
+        snprintf(err, errn, "The server is out of memory.");
+        return NULL;
+    }
+    p->err = err;
+    p->errn = errn;
+    p->pub.anthropic = 1;
+    p->pub.engine.enable_thinking = -1;
+    p->pub.engine.tool_choice = ENG_TOOL_NONE;
+    yyjson_read_err why;
+    p->doc = yyjson_read_opts((char *)body, len, 0, NULL, &why);
+    yyjson_val *root = yyjson_doc_get_root(p->doc);
+    if (!p->doc)
+        bad(p, "The body is not valid JSON (%s at byte %zu).", why.msg, why.pos);
+    else if (!yyjson_is_obj(root))
+        bad(p, "The body must be a JSON object.");
+    else if (!name_ignored(p, root) && !message_options_of(p, root) && !conversation_of(p, root))
+        return &p->pub;
+    chat_request_free(&p->pub);
+    return NULL;
+}
+
 void chat_request_free(chat_request *r) {
     if (!r) return;
     parsed *p = (parsed *)r;

@@ -32,6 +32,7 @@ struct engine {
     long long context_used;
     // of the worker, for the turn in progress
     int64_t completion, prompt;
+    const char *matched;  // the stop string that ended the reply
     char tag[101];   // the start of the last user message, for the log
     char tool[2][128];  // the names in the tool-call events
 };
@@ -94,7 +95,7 @@ static void piece(engine *e, engine_event_type type, const char *text, size_t n)
 
 static void done(engine *e, const engine_request *r, engine_finish finish) {
     push(e, (engine_event){.type = ENG_DONE, .finish = finish, .prompt_tokens = e->prompt,
-                           .completion_tokens = e->completion,
+                           .completion_tokens = e->completion, .stop_sequence = e->matched,
                            .cached_tokens = r->n_messages > 1 ? e->prompt / 2 : 0}, "", 0);
 }
 
@@ -125,7 +126,7 @@ static int say(engine *e, const engine_request *r, const char *text) {
         const char *cut = NULL;
         for (size_t i = 0; i < r->n_stop; i++) {
             const char *at = strstr(text, r->stop[i]);
-            if (at && at < text + n && (!cut || at < cut)) cut = at;
+            if (at && at < text + n && (!cut || at < cut)) cut = at, e->matched = r->stop[i];
         }
         if (cut) {
             if (cut > text) piece(e, ENG_CONTENT, text, (size_t)(cut - text));
@@ -266,11 +267,14 @@ static void *work(void *arg) {
             bytes += r->messages[i].content ? strlen(r->messages[i].content) : 0;
         e->prompt = (int64_t)(bytes / 4 + 4 * r->n_messages);
         e->completion = 0;
+        e->matched = NULL;
         snprintf(e->tag, sizeof e->tag, "%s", last_user(r));
         if (e->opt.log) fprintf(e->opt.log, "start %s\n", e->tag);
         pthread_mutex_lock(&e->lock);
         e->context_used = e->prompt;
         pthread_mutex_unlock(&e->lock);
+        push(e, (engine_event){.type = ENG_PROMPT, .prompt_tokens = e->prompt,
+                               .cached_tokens = r->n_messages > 1 ? e->prompt / 2 : 0}, "", 0);
         reply(e, r);  // r is not used after the turn's last event, which lets the server free it
         pthread_mutex_lock(&e->lock);
     }
