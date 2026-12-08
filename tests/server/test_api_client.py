@@ -767,6 +767,233 @@ def test_ignored_field_log(binary):
             s.p.kill()
 
 
+MESSAGE_TOOLS = [{"name": "list_dir", "description": "d", "input_schema": {"type": "object"}},
+                 {"name": "read_file", "input_schema": {"type": "object"}}]
+
+
+def example(name):
+    with open(os.path.join(EXAMPLES, name)) as f:
+        return message_events(f.read())
+
+
+def outline(events):
+    """The events with their block or delta type, neighbours of one kind folded; ping left out."""
+    out = []
+    for name, d in events:
+        kind = d.get("content_block", d.get("delta", {})).get("type")
+        item = "%s:%s" % (name, kind) if kind else name
+        if name != "ping" and (not out or out[-1] != item):
+            out.append(item)
+    return out
+
+
+def blocks_of(events):
+    """The content of a streamed message, as the documentation says to put it together."""
+    blocks = []
+    for name, d in events:
+        if name == "content_block_start":
+            check(d["index"] == len(blocks), "block index %r" % d)
+            blocks.append(dict(d["content_block"], _open=True, _json=""))
+        elif name == "content_block_delta":
+            b, delta = blocks[d["index"]], d["delta"]
+            check(b["_open"] and d["index"] == len(blocks) - 1, "a delta for a closed block")
+            if delta["type"] == "text_delta":
+                b["text"] += delta["text"]
+            elif delta["type"] == "thinking_delta":
+                check(not b["signature"], "thinking after the signature")
+                b["thinking"] += delta["thinking"]
+            elif delta["type"] == "signature_delta":
+                b["signature"] += delta["signature"]
+            else:
+                check(delta["type"] == "input_json_delta" and b["type"] == "tool_use", "delta %r" % delta)
+                b["_json"] += delta["partial_json"]
+        elif name == "content_block_stop":
+            check(blocks[d["index"]]["_open"], "stopped twice")
+            blocks[d["index"]]["_open"] = False
+    for b in blocks:
+        check(not b.pop("_open"), "a block left open")
+        raw = b.pop("_json")
+        if b["type"] == "tool_use":
+            check(b["input"] == {}, "input starts empty")
+            b["input"] = json.loads(raw)
+    return blocks
+
+
+def test_message_tools(s, make):
+    conn = make()
+
+    def ask_message(text, **extra):
+        message_post(conn, text, **extra)
+        status, _, body = answer(conn)
+        check(status == 200, "%d %r" % (status, body))
+        return body
+
+    def stream_message(text=None, **extra):
+        message_post(conn, text, stream=True, **extra)
+        r = conn.getresponse()
+        check(r.status == 200, "stream %d" % r.status)
+        return message_events(r.read().decode())
+
+    body = ask_message("stub:say_tool", tools=MESSAGE_TOOLS)
+    check(body["stop_reason"] == "tool_use" and [b["type"] for b in body["content"]] == ["text", "tool_use"], "%r" % body)
+    call = body["content"][1]
+    check(set(call) == {"type", "id", "name", "input"} and call["id"].startswith("toolu_") and call["name"] == "list_dir" and
+          call["input"] == {"path": "src/main.c"}, "tool_use %r" % call)
+    events = stream_message("stub:say_tool", tools=MESSAGE_TOOLS)
+    check(outline(events) == outline(example("tool_stream.sse")), "tool stream %r" % outline(events))
+    content = blocks_of(events)
+    check(content[1]["id"].startswith("toolu_") and content[1]["id"] != call["id"], "a new id for a new answer")
+    content[1]["id"] = call["id"]
+    check(content == body["content"], "streamed blocks %r" % content)
+    check(events[-2][1]["delta"]["stop_reason"] == "tool_use", "stop reason")
+    for name, d in events:
+        if name.startswith("content_block"):
+            kind = d.get("content_block", d.get("delta", {})).get("type")
+            want = next(w for n, w in example("tool_stream.sse") if n == name and
+                        w.get("content_block", w.get("delta", {})).get("type") == kind)
+            check(shape(d) == shape(want), "%s shape %r" % (name, d))
+
+    two = ask_message("stub:two_tools", tools=MESSAGE_TOOLS)
+    check([b["name"] for b in two["content"]] == ["list_dir", "read_file"] and two["content"][0]["id"] != two["content"][1]["id"],
+          "two calls %r" % two)
+    one = ask_message("stub:two_tools", tools=MESSAGE_TOOLS, tool_choice={"type": "auto", "disable_parallel_tool_use": True})
+    check([b["type"] for b in one["content"]] == ["tool_use"], "one call %r" % one)
+    check(ask_message("hi", tools=MESSAGE_TOOLS, tool_choice={"type": "any"})["content"][0]["name"] == "list_dir", "any")
+    named = ask_message("hi", tools=MESSAGE_TOOLS, tool_choice={"type": "tool", "name": "read_file"})
+    check(named["content"][0]["name"] == "read_file", "tool %r" % named)
+    none = ask_message("stub:tool", tools=MESSAGE_TOOLS, tool_choice={"type": "none"})
+    check([b["type"] for b in none["content"]] == ["text"] and none["stop_reason"] == "end_turn", "none %r" % none)
+
+    # the round trip: the answer back as it came, with the results
+    messages = [{"role": "user", "content": "stub:two_tools"}, {"role": "assistant", "content": two["content"]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": b["id"], "content": "r%d" % i}
+                                             for i, b in enumerate(two["content"])]}]
+    back = ask_message(None, messages=messages, tools=MESSAGE_TOOLS)
+    check(back["content"] == [{"type": "text", "text": "The tool said: r0 | r1"}] and back["stop_reason"] == "end_turn",
+          "round trip %r" % back)
+
+    bad = ask_message
+    message_post(conn, "stub:bad_tool", tools=MESSAGE_TOOLS)
+    status, _, got = answer(conn)
+    check(status == 500, "a call whose input is no object: %d %r" % (status, got))
+    anthropic_error(got, "api_error")
+
+
+def test_message_dropped_tools(s, make):
+    conn = make()
+    tag = make.__name__
+    server = [{"type": "web_search_%s" % tag, "name": "web_search"}, {"type": "computer_%s" % tag, "name": "computer"}]
+    for _ in range(2):
+        message_post(conn, "stub:tool", tools=server + MESSAGE_TOOLS)
+        status, _, body = answer(conn)
+        check(status == 200 and body["content"][0]["name"] == "list_dir", "the other tools serve: %d %r" % (status, body))
+        for choice in ({"type": "tool", "name": "web_search"}, {"type": "any"}):
+            message_post(conn, "hi", tools=server, tool_choice=choice)
+            status, _, body = answer(conn)
+            check(status == 200 and [b["type"] for b in body["content"]] == ["text"], "fallback %d %r" % (status, body))
+    s.wait_log("computer_" + tag)
+    time.sleep(0.1)
+    for word in ("web_search_" + tag, "computer_" + tag):
+        lines = [x for x in s.log if word in x]
+        check(len(lines) == 1 and "dropped" in lines[0], "logged once: %r" % lines)
+    for word in ('"web_search"', '"any"'):
+        lines = [x for x in s.log if word in x and "tool_choice" in x]
+        check(len(lines) == 1 and "auto" in lines[0], "fallback logged once: %r" % lines)
+
+
+def test_message_thinking(s, make):
+    conn = make()
+    thinking = {"type": "enabled", "budget_tokens": 1024}
+    message_post(conn, "stub:reasoning", thinking=thinking)
+    body = answer(conn)[2]
+    check([b["type"] for b in body["content"]] == ["thinking", "text"], "blocks %r" % body)
+    block = body["content"][0]
+    check(set(block) == {"type", "thinking", "signature"} and block["thinking"] == "The user wants an answer." and
+          block["signature"].startswith("sluice"), "thinking %r" % block)
+    message_post(conn, "stub:reasoning", thinking={"type": "adaptive"}, stream=True)
+    events = message_events(conn.getresponse().read().decode())
+    check(outline(events) == outline(example("thinking_stream.sse")), "thinking stream %r" % outline(events))
+    streamed = blocks_of(events)
+    check(streamed[0]["thinking"] == block["thinking"] and streamed[0]["signature"].startswith("sluice") and
+          streamed[1]["text"] == body["content"][1]["text"], "streamed %r" % streamed)
+    for thinking_off in ({"type": "disabled"}, None):
+        for stream in (False, True):
+            extra = {"thinking": thinking_off} if thinking_off else {}
+            message_post(conn, "stub:reasoning", stream=stream, **extra)
+            raw = conn.getresponse().read().decode()
+            content = blocks_of(message_events(raw)) if stream else json.loads(raw)["content"]
+            check([b["type"] for b in content] == ["text"], "thinking off %r %r" % (thinking_off, content))
+    # without the field the model does not think: nothing hidden eats max_tokens
+    for extra in ({}, {"thinking": {"type": "disabled"}}):
+        message_post(conn, "stub:reasoning", max_tokens=4, **extra)
+        plain = answer(conn)[2]
+        check(plain["content"] == [{"type": "text", "text": "Here is the answer."}] and plain["stop_reason"] == "end_turn"
+              and plain["usage"]["output_tokens"] == 4, "no hidden thinking %r %r" % (extra, plain))
+    message_post(conn, "stub:reasoning", max_tokens=4, thinking=thinking)
+    check(answer(conn)[2]["stop_reason"] == "max_tokens", "asked for, the thinking counts")
+    ask(conn, "stub:reasoning")  # the OpenAI path keeps the server's default
+    check(answer(conn)[2]["choices"][0]["message"].get("reasoning_content"), "OpenAI default thinking")
+    message_post(conn, "stub:request", thinking={"type": "enabled", "budget_tokens": 20000})
+    got = json.loads(answer(conn)[2]["content"][-1]["text"])
+    check(got["reasoning_effort"] == "xhigh" and got["enable_thinking"] == 1, "mapping %r" % got)
+    # the thinking comes back in the history and is accepted
+    message_post(conn, None, thinking=thinking,
+                 messages=[{"role": "user", "content": "q"}, {"role": "assistant", "content": body["content"]},
+                           {"role": "user", "content": "again"}])
+    check(answer(conn)[0] == 200, "thinking in the history")
+
+
+def test_message_prefill(s, make):
+    conn = make()
+    for stream in (False, True):
+        message_post(conn, None, stream=stream, thinking={"type": "adaptive"},
+                     messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Well, "}])
+        raw = conn.getresponse().read().decode()
+        content = blocks_of(message_events(raw)) if stream else json.loads(raw)["content"]
+        check(content == [{"type": "text", "text": "and so on."}], "only the continuation %r" % content)
+    message_post(conn, None, messages=[{"role": "user", "content": "stub:request"}, {"role": "assistant", "content": "{"}])
+    got = json.loads(answer(conn)[2]["content"][0]["text"])
+    check(got["prefill"] == "{" and got["messages"] == 1, "the engine got %r" % got)
+
+
+def test_version_log(s, make):
+    conn = make()
+    value = "2031-01-0%d" % (1 + isinstance(conn, UnixConnection))
+    for _ in range(2):
+        message_post(conn, "x", headers=dict(VERSION, **{"anthropic-version": value}))
+        check(answer(conn)[0] == 200, "version")
+    s.wait_log(value)
+    time.sleep(0.1)
+    lines = [x for x in s.log if value in x]
+    check(len(lines) == 1 and "anthropic-version" in lines[0], "logged once: %r" % lines)
+
+
+def test_context_clamp(binary):
+    """max_tokens beyond the context is cut to what fits; the usage says what happened."""
+    s = Server(binary, "--context", "60")
+    try:
+        conn = s.tcp()
+        for stream in (False, True):
+            message_post(conn, "stub:forever", max_tokens=100000, stream=stream)
+            raw = conn.getresponse().read().decode()
+            if stream:
+                d = message_events(raw)[-2][1]
+                reason, usage = d["delta"]["stop_reason"], d["usage"]
+            else:
+                body = json.loads(raw)
+                reason, usage = body["stop_reason"], body["usage"]
+            used = usage["input_tokens"] + usage["cache_read_input_tokens"] + usage["output_tokens"]
+            check(reason == "max_tokens" and used == 60 and 0 < usage["output_tokens"] < 60, "clamp %s %r" % (reason, usage))
+        message_post(conn, "x" * 400)
+        status, _, got = answer(conn)
+        check(status == 400, "a prompt that does not fit: %d" % status)
+        anthropic_error(got, "invalid_request_error")
+        s.stop()
+    finally:
+        if s.p.poll() is None:
+            s.p.kill()
+
+
 def test_message_cancel_and_queue(s, make):
     running = make()
     tag = "msg-" + make.__name__
@@ -978,7 +1205,8 @@ def main():
 
         for make in (tcp, unix):
             for test in (test_basic_endpoints, test_browser_rules, test_answers, test_tools, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_metrics,
-                         test_messages, test_message_errors, test_message_leniency,
+                         test_messages, test_message_errors, test_message_leniency, test_message_tools, test_message_dropped_tools,
+                         test_message_thinking, test_message_prefill, test_version_log,
                          test_message_cancel_and_queue):
                 test(s, make)
                 print("ok   %s %s" % (make.__name__, test.__name__), flush=True)
@@ -1028,6 +1256,8 @@ def main():
         if s.p.poll() is None:
             s.p.kill()
 
+    test_context_clamp(binary)
+    print("ok   context clamp")
     test_ignored_field_log(binary)
     print("ok   ignored field log")
     test_key_and_bind(binary)

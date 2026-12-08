@@ -2,7 +2,7 @@
 
 **Draft until E7.** E7 is the planned work that adds the server. There is no server program yet, and the model cannot be used over HTTP today. E7 implements this page and can change it. Items marked **proposed** are not decided.
 
-One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue, the API key, and `POST /v1/messages` of the [Anthropic API](#anthropic-api) for text. It does not have `/v1/completions`, `/v1/sluice/cancel`, or the options of a server program.
+One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue, the API key, and `POST /v1/messages` of the [Anthropic API](#anthropic-api). It does not have `/v1/completions`, `/v1/sluice/cancel`, or the options of a server program.
 
 ## Purpose and scope
 
@@ -157,15 +157,15 @@ When the client closes the connection, or only its sending side, generation stop
 
 ## Anthropic API
 
-`POST /v1/messages` follows the [Messages API](https://platform.claude.com/docs/en/api/messages/create) of Anthropic, so that a program made for it can use sluice: for Claude Code, set `ANTHROPIC_BASE_URL` to the server's address. This part is not finished: it handles text. Tools and thinking blocks, token counting and the choice of settings by model name are not there yet, so Claude Code cannot work with it today.
+`POST /v1/messages` follows the [Messages API](https://platform.claude.com/docs/en/api/messages/create) of Anthropic, so that a program made for it can use sluice: for Claude Code, set `ANTHROPIC_BASE_URL` to the server's address. This part is not finished: token counting and the choice of settings by model name are not there yet. Claude Code has not been tried against it.
 
 The server translates the request and uses the same engine, slot, queue, cancel and limits as for `/v1/chat/completions`.
 
-The shapes below follow Anthropic's pages on [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming), [errors](https://platform.claude.com/docs/en/api/errors), [versions](https://platform.claude.com/docs/en/api/versioning) and the [move to version 2026-10-21](https://platform.claude.com/docs/en/api/migration-2026-10-21), as read on 2026-12-08.
+The shapes below follow Anthropic's pages on [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming), [errors](https://platform.claude.com/docs/en/api/errors), [versions](https://platform.claude.com/docs/en/api/versioning) and the [move to version 2026-10-21](https://platform.claude.com/docs/en/api/migration-2026-10-21), on [tool results](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) and [extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking), as read on 2026-12-08.
 
 ### Headers
 
-- `anthropic-version` is accepted. No value changes what the server does, and a request without it is served.
+- `anthropic-version` is accepted. No value changes what the server does, and a request without it is served. Each different value is written once to the server's log (not to the status endpoint).
 - The API key: `x-api-key` or `Authorization: Bearer`. One right key is enough. The Unix socket needs none.
 - `anthropic-beta` is accepted and not read.
 - The browser rules (`Content-Type: application/json`, `Origin`) and the `Host` rule apply.
@@ -175,20 +175,51 @@ The shapes below follow Anthropic's pages on [streaming](https://platform.claude
 | Field | Meaning |
 |---|---|
 | `model` | Required, 1 to 256 bytes. The answer repeats it. It does not choose settings yet. |
-| `max_tokens` | Required, 1 or more. (Anthropic also allows 0, which sluice does not.) |
-| `messages` | Required. Roles `user`, `assistant` or `system`. `content` is a string or a list of `text` blocks, which are joined. Other block types get status 400. The last message must not be from the assistant: sluice cannot continue a partial answer. Two messages of one role in a row are passed on as two. |
-| `system` | A string or a list of `text` blocks. |
+| `max_tokens` | Required, 1 or more. (Anthropic also allows 0, which sluice does not.) A value larger than what the context still holds is cut to that: the answer then ends with `max_tokens`, and `usage` shows what was really used. A prompt that does not fit at all gets status 400. |
+| `messages` | Required. Roles `user`, `assistant` or `system`. `content` is a string or a list of blocks, see below. A last message from the assistant is the beginning of the answer (prefill). Two messages of one role in a row are passed on as two. |
+| `system` | A string or a list of `text` blocks. Several blocks are joined with a blank line. |
 | `stream` | `true` for a stream. |
 | `stop_sequences` | A list of non-empty strings. |
 | `temperature`, `top_p`, `top_k` | `temperature` and `top_p` 0 to 1, `top_k` 0 or more. They go to the engine with every `anthropic-version`, also 2026-10-21, which removed them from Anthropic's API. |
-| `thinking` | `{"type": "disabled"}` turns thinking off. Other types are accepted and change nothing. |
-| `tools`, `tool_choice` | Tools are not supported yet: a non-empty `tools`, or a `tool_choice` other than `auto` or `none`, gets status 400. |
+| `thinking` | See Thinking below. |
+| `tools` | Each has a `name`, an `input_schema` (a JSON Schema object) and optionally a `description`. Each name can appear once. An entry with a `type` other than `custom` is one of Anthropic's own tools (such as `web_search_...`, `code_execution_...`, `bash_...`, `text_editor_...` or `computer_...`): sluice leaves it out, writes its type once to the log, and serves the request with the other tools. |
+| `tool_choice` | `{"type": "auto"}` (default), `"any"` (at least one call, needs tools), `"tool"` with a `name` (that tool), or `"none"` (no call, and the model does not see the tools). `disable_parallel_tool_use: true` asks for at most one call. A `tool` choice that names a left-out tool, or `any` when every tool was left out, is treated as `auto`, and this is logged once. |
 | `output_config` | Accepted. No part of it is honoured yet: neither `effort` nor `format`, so a requested output format is not applied. |
 | `metadata`, `cache_control`, `container`, `diagnostics`, `inference_geo`, `service_tier`, `speed` | Accepted and not used. |
 
 ### What is ignored and what is refused
 
-sluice is more lenient than Anthropic's server, so that Claude Code and the SDKs keep working when they send something new. It ignores unknown request fields (with or without `anthropic-beta`), unknown headers and versions, and the unused fields in the table. Each unknown field name is written to the server's log once while the server runs: only printable characters, at most 63, and at most 64 names. It refuses a request that is not valid JSON, a known field of the wrong type or out of range, and a missing required field. It also refuses what it cannot do and must not silently leave out, because the answer would then be wrong: tools (for now), content blocks other than text, an answer that continues the assistant's last message, and `max_tokens` 0.
+sluice is more lenient than Anthropic's server, so that Claude Code and the SDKs keep working when they send something new. It ignores unknown request fields (with or without `anthropic-beta`), unknown headers and versions, and the unused fields in the table. Each unknown field name is written to the server's log once while the server runs: only printable characters, at most 63, and at most 64 names. It refuses a request that is not valid JSON, a known field of the wrong type or out of range, and a missing required field. It also refuses what it cannot do and must not silently leave out, because the answer would then be wrong: content such as images and documents (the message names the block type), and `max_tokens` 0.
+
+### Content blocks in the history
+
+| Role | Block | Meaning |
+|---|---|---|
+| any | `text` | Several text blocks of one message are joined with a blank line. |
+| `assistant` | `tool_use` | An earlier call: `id`, `name`, `input` (an object). |
+| `assistant` | `thinking` | Earlier thinking. Its `signature` is not read or checked. `redacted_thinking` is accepted and dropped. |
+| `user` | `tool_result` | The result of a call: `tool_use_id` (the `id` of an earlier `tool_use`), `content` (a string, `text` blocks, or nothing) and `is_error`. |
+
+The engine gets the results of a user message first, one turn each, then the text of that message. Anthropic asks clients to put results first and directly after the calls; sluice does not check this.
+
+### Prefill
+
+When the last message is from the assistant, the model continues it. The answer holds only the new part. There is no thinking before a prefilled answer. A last assistant message with `tool_use` blocks gets status 400.
+
+### Thinking
+
+| `thinking` | The model | In the answer |
+|---|---|---|
+| not given | does not think, whatever the server's default is | no `thinking` blocks |
+| `{"type": "enabled", "budget_tokens": N}` | thinks at level `low` (N under 4096), `high` (under 16384) or `xhigh` | `thinking` blocks |
+| `{"type": "adaptive"}` | thinks at the server's default level | `thinking` blocks |
+| `{"type": "disabled"}`, `"between_tools"` or another type | does not think | no `thinking` blocks |
+
+This is Anthropic's meaning of the field. On `/v1/chat/completions` a request that says nothing gets the server's default, as described above.
+
+`budget_tokens` only picks the level: it is not a limit on the number of tokens, and any value of 1 or more is accepted. `display` is not used: the thinking is sent as it is.
+
+The `signature` of a thinking block is a mark made by sluice, such as `sluice-unsigned-...`. It is not Anthropic's signature, and it proves nothing. Do not send a history with these blocks to Anthropic.
 
 ### Answer
 
@@ -198,15 +229,15 @@ sluice is more lenient than Anthropic's server, so that Claude Code and the SDKs
  "usage": {"input_tokens": 12, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 6}}
 ```
 
-- `content` is empty when the model wrote no text.
-- `stop_reason` is `end_turn`, `max_tokens` or `stop_sequence`. For `stop_sequence`, the field `stop_sequence` holds the string that matched.
+- `content` is a list of `thinking`, `text` and `tool_use` blocks, in the order the model wrote them. It is empty when the model wrote nothing that is shown.
+- A `tool_use` block has `id` (`toolu_...`), `name` and `input` (an object). If the model wrote an input that is no JSON object, an answer without a stream gets status 500; a streamed one passes the text on as it is. A call cut off by `max_tokens` has the input `{}`.
+- `stop_reason` is `end_turn`, `max_tokens`, `tool_use` or `stop_sequence`. For `stop_sequence`, the field `stop_sequence` holds the string that matched.
 - `cache_read_input_tokens` is the part of the prompt that was reused. `input_tokens` is the rest, so the two add up to the whole prompt. `cache_creation_input_tokens` is always 0.
-- The model's thinking is not in the answer yet.
 - Every answer has a `request-id` header.
 
 ### Streamed answer
 
-The events are those of Anthropic, each with an `event:` line and a `data:` line: `message_start`, `content_block_start`, `ping`, `content_block_delta` (`text_delta`), `content_block_stop`, `message_delta`, `message_stop`. There is no `data: [DONE]`. An answer without text has no content block and no `ping`. `message_start` has the input numbers of `usage`; `message_delta` has all of them, with the final `output_tokens`. The server also sends comment lines when a stream is silent.
+The events are those of Anthropic, each with an `event:` line and a `data:` line: `message_start`; for each block `content_block_start`, its `content_block_delta` events and `content_block_stop`; then `message_delta` and `message_stop`. One `ping` follows the first `content_block_start`. The deltas are `text_delta`, `thinking_delta` and then one `signature_delta`, or `input_json_delta` (pieces of the input; the first is empty). There is no `data: [DONE]`. An answer without content has no block and no `ping`. `message_start` has the input numbers of `usage`; `message_delta` has all of them, with the final `output_tokens`. The server also sends comment lines when a stream is silent.
 
 A failure after the stream began is an `error` event, and the stream ends without `message_stop`.
 

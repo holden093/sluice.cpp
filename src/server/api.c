@@ -17,8 +17,13 @@
 
 #define EVENT_MS 250  // between two status events of one subscriber
 #define MAX_PUMP 64   // engine events passed on before the sockets are looked at again
-#define MAX_NOTED 64  // ignored field names that are logged
+#define MAX_NOTED 64  // different values of one kind that are logged
 #define NOTED_BYTES 64
+
+typedef struct {
+    char value[MAX_NOTED][NOTED_BYTES];
+    int n;  // MAX_NOTED + 1 once the end of logging has been said
+} noted;
 
 typedef struct {
     char *p;
@@ -72,8 +77,7 @@ struct api {
     unsigned long long count;
     long long started;  // seconds since 1970: "created" of the model entries
     FILE *log;
-    char noted[MAX_NOTED][NOTED_BYTES];
-    int n_noted;  // MAX_NOTED + 1 once the end of logging has been said
+    noted ignored, versions, dropped, fallbacks;
     unsigned long long requests[N_ENDPOINTS][N_CODES];
     unsigned long long generated_tokens, prompt_tokens, cached_tokens;
 };
@@ -214,9 +218,9 @@ static void begin_stream(job *j) {
 // A part of the answer, for a client that is still there.
 static void add_piece(job *j, const engine_event *ev) {
     if (j->req->anthropic) {
-        // thinking blocks are not written yet: the thinking only starts the stream; no tools are given, so no calls
+        // thinking that was not asked for only starts the stream
         if (j->req->stream) begin_stream(j);
-        if (ev->type == ENG_CONTENT && msg_text(&j->msg, j->conn, ev->text)) engine_cancel(j->a->e);
+        if ((ev->type != ENG_REASONING || j->req->show_thinking) && msg_piece(&j->msg, j->conn, ev)) engine_cancel(j->a->e);
         return;
     }
     int bad = 0;
@@ -409,27 +413,31 @@ static int json_declared(const srv_request *r) {
     return n == 1 && ok;
 }
 
-// Logs each ignored field name once. The names come from a client: only printable ASCII is written, cut short, and
-// the number of names is bounded.
-static void note_ignored(api *a, const chat_request *req) {
-    for (size_t i = 0; i < req->n_ignored && a->log && a->n_noted <= MAX_NOTED; i++) {
-        char name[NOTED_BYTES];
-        size_t n = 0;
-        for (const unsigned char *s = (const unsigned char *)req->ignored[i]; *s && n < sizeof name - 1; s++)
-            name[n++] = *s >= 0x20 && *s < 0x7f ? (char)*s : '?';
-        name[n] = 0;
-        int seen = 0;
-        for (int k = 0; k < a->n_noted && k < MAX_NOTED; k++) seen |= !strcmp(a->noted[k], name);
-        if (seen) continue;
-        if (a->n_noted < MAX_NOTED) {
-            memcpy(a->noted[a->n_noted], name, n + 1);
-            fprintf(a->log, "ignored request field \"%s\" on /v1/messages (logged once)\n", name);
-        } else {
-            fprintf(a->log, "ignored request fields: %d names logged, no further names are logged\n", MAX_NOTED);
-        }
-        a->n_noted++;
-        fflush(a->log);
+// Writes one line for each different value that clients send. The values come from a client: only printable ASCII is
+// written, cut short, and their number is bounded. line and end are formats with one %s and one %d.
+static void note(api *a, noted *seen, const char *value, const char *line, const char *end) {
+    if (!a->log || seen->n > MAX_NOTED) return;
+    char clean[NOTED_BYTES];
+    size_t n = 0;
+    for (const unsigned char *s = (const unsigned char *)value; *s && n < sizeof clean - 1; s++)
+        clean[n++] = *s >= 0x20 && *s < 0x7f ? (char)*s : '?';
+    clean[n] = 0;
+    for (int k = 0; k < seen->n && k < MAX_NOTED; k++)
+        if (!strcmp(seen->value[k], clean)) return;
+    if (seen->n < MAX_NOTED) {
+        memcpy(seen->value[seen->n], clean, n + 1);
+        fprintf(a->log, line, clean);
+    } else {
+        fprintf(a->log, end, MAX_NOTED);
     }
+    seen->n++;
+    fflush(a->log);
+}
+
+static const char *header_of(const srv_request *r, const char *name) {
+    for (size_t i = 0; i < r->n_headers; i++)
+        if (!strcasecmp(r->headers[i].name, name)) return r->headers[i].value;
+    return NULL;
 }
 
 // POST /v1/chat/completions and POST /v1/messages: the same slot, queue and engine
@@ -450,7 +458,20 @@ static void chat(api *a, srv_conn *c, const srv_request *r) {
     if (srv_is_messages(c)) {
         req = messages_request_parse(r->body, r->body_len, err, sizeof err);
         if (!req) srv_respond_error(c, 400, "invalid_request", err, NULL);
-        else note_ignored(a, req);
+        for (size_t i = 0; req && i < req->n_ignored; i++)
+            note(a, &a->ignored, req->ignored[i], "ignored request field \"%s\" on /v1/messages (logged once)\n",
+                 "ignored request fields: %d names logged, no further names are logged\n");
+        for (size_t i = 0; req && i < req->n_dropped; i++)
+            note(a, &a->dropped, req->dropped[i], "dropped a tool of type \"%s\" on /v1/messages (logged once)\n",
+                 "dropped tools: %d types logged, no further types are logged\n");
+        if (req && req->fallback)
+            note(a, &a->fallbacks, req->fallback,
+                 "tool_choice \"%s\" needs a dropped tool on /v1/messages: auto is used (logged once)\n",
+                 "tool_choice fallbacks: %d values logged, no further values are logged\n");
+        const char *version = header_of(r, "anthropic-version");
+        if (version)
+            note(a, &a->versions, version, "anthropic-version \"%s\" seen on /v1/messages (logged once)\n",
+                 "anthropic-version: %d values logged, no further values are logged\n");
     } else {
         req = chat_request_parse(r->body, r->body_len, engine_presets(a->e), err, sizeof err);
         if (!req) srv_respond_error(c, 400, "invalid_request", err, "Correct the request.");

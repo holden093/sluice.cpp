@@ -176,7 +176,7 @@ static void test_messages(void) {
     if (CHECK(r)) {
         const engine_request *e = &r->engine;
         CHECK(r->anthropic && !r->stream && !strcmp(r->model, "claude-x") && e->max_tokens == 7 && e->n_messages == 1);
-        CHECK(e->tool_choice == ENG_TOOL_NONE && !e->tools_json && !e->preset && !e->set && e->enable_thinking == -1);
+        CHECK(e->tool_choice == ENG_TOOL_NONE && !e->tools_json && !e->preset && !e->set && e->enable_thinking == 0);
     }
     chat_request_free(r);
     r = msg("{'model':'m','max_tokens':1,'system':[{'type':'text','text':'a ','cache_control':{'type':'ephemeral'}},"
@@ -188,7 +188,7 @@ static void test_messages(void) {
     if (CHECK(r)) {
         const engine_request *e = &r->engine;
         CHECK(r->stream && e->n_messages == 5 && !strcmp(e->messages[0].role, "system") &&
-              !strcmp(e->messages[0].content, "a b") && !strcmp(e->messages[1].content, "one") &&
+              !strcmp(e->messages[0].content, "a \n\nb") && !strcmp(e->messages[1].content, "one") &&
               !strcmp(e->messages[3].role, "system") && !strcmp(e->messages[4].content, "three"));
         CHECK(e->set == (ENG_SET_TEMPERATURE | ENG_SET_TOP_P | ENG_SET_TOP_K) && e->top_k == 4 && e->n_stop == 2);
     } else
@@ -222,8 +222,6 @@ static void test_messages(void) {
         {"{'model':'m','max_tokens':1,'messages':[{'role':'user'}]}", "content"},
         {"{'model':'m','max_tokens':1,'messages':[{'role':'user','content':[{'type':'image'}]}]}", "not supported"},
         {"{'model':'m','max_tokens':1,'messages':[{'role':'user','content':[{'type':'text'}]}]}", "content"},
-        {"{'model':'m','max_tokens':1,'messages':[{'role':'user','content':'a'},{'role':'assistant','content':'b'}]}",
-         "prefill"},
         {"{" M ",'system':5}", "system"},
         {"{" M ",'system':[{'type':'image'}]}", "system"},
         {"{" M ",'stream':'yes'}", "stream"},
@@ -233,8 +231,6 @@ static void test_messages(void) {
         {"{" M ",'stop_sequences':'END'}", "stop_sequences"},
         {"{" M ",'stop_sequences':['']}", "stop_sequences"},
         {"{" M ",'metadata':3}", "metadata"},
-        {"{" M ",'tools':[{'name':'f','input_schema':{}}]}", "tools"},
-        {"{" M ",'tool_choice':{'type':'any'}}", "tool_choice"},
         {"{" M ",'thinking':'on'}", "thinking"},
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
@@ -243,6 +239,182 @@ static void test_messages(void) {
             printf("  message '%s', expected '%s'\n", err, bad[i].word);
         chat_request_free(r);
     }
+}
+
+#define U "{'role':'user','content':'go'}"
+#define HEAD "{'model':'m','max_tokens':2000,'messages':[" U
+#define TOOLS "'tools':[{'name':'f','description':'d','input_schema':{'type':'object'}},{'name':'g','input_schema':{}}]"
+
+static void test_message_tools(void) {
+    chat_request *r = msg("{'model':'m','max_tokens':5,'messages':[" U "]," TOOLS "}");
+    if (CHECK(r)) {
+        CHECK(r->engine.tool_choice == ENG_TOOL_AUTO && !r->engine.one_tool_call && r->engine.tools_json);
+        // the same form that the OpenAI path hands over
+        CHECK(r->engine.tools_json &&
+              !strcmp(r->engine.tools_json,
+                      "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}},"
+                      "{\"type\":\"function\",\"function\":{\"name\":\"g\",\"parameters\":{}}}]"));
+    } else
+        printf("  %s\n", err);
+    chat_request_free(r);
+    static const struct {
+        const char *choice;
+        engine_tool_choice want;
+        const char *name;
+        int one, tools;
+    } choices[] = {
+        {"{'type':'auto'}", ENG_TOOL_AUTO, NULL, 0, 1},
+        {"{'type':'auto','disable_parallel_tool_use':true}", ENG_TOOL_AUTO, NULL, 1, 1},
+        {"{'type':'any'}", ENG_TOOL_REQUIRED, NULL, 0, 1},
+        {"{'type':'tool','name':'g','disable_parallel_tool_use':true}", ENG_TOOL_NAMED, "g", 1, 1},
+        {"{'type':'none'}", ENG_TOOL_NONE, NULL, 0, 0},
+    };
+    for (size_t i = 0; i < sizeof choices / sizeof *choices; i++) {
+        char body[600];
+        snprintf(body, sizeof body, "{'model':'m','max_tokens':5,'messages':[" U "]," TOOLS ",'tool_choice':%s}", choices[i].choice);
+        r = msg(body);
+        const engine_request *e = r ? &r->engine : NULL;
+        if (!check(e && e->tool_choice == choices[i].want && e->one_tool_call == choices[i].one &&
+                       (e->tools_json != NULL) == choices[i].tools &&
+                       (choices[i].name ? e->tool_name && !strcmp(e->tool_name, choices[i].name) : !e->tool_name),
+                   choices[i].choice, __LINE__))
+            printf("  %s\n", err);
+        chat_request_free(r);
+    }
+
+    // a history: thinking, text, two calls; results (one failed), then text
+    r = msg(HEAD ",{'role':'assistant','content':[{'type':'thinking','thinking':'hm','signature':'x'},"
+            "{'type':'redacted_thinking','data':'zz'},{'type':'text','text':'a'},{'type':'text','text':'b'},"
+            "{'type':'tool_use','id':'t1','name':'f','input':{'p':1}},{'type':'tool_use','id':'t2','name':'g','input':{}}]},"
+            "{'role':'user','content':[{'type':'tool_result','tool_use_id':'t1','content':'one'},"
+            "{'type':'tool_result','tool_use_id':'t2','is_error':true,'content':[{'type':'text','text':'no'},{'type':'text','text':'way'}]},"
+            "{'type':'text','text':'and then'}]}]}");
+    if (CHECK(r)) {
+        const engine_message *m = r->engine.messages;
+        CHECK(r->engine.n_messages == 5);
+        CHECK(!strcmp(m[1].role, "assistant") && !strcmp(m[1].content, "a\n\nb") && !strcmp(m[1].reasoning, "hm") &&
+              m[1].n_tool_calls == 2 && !strcmp(m[1].tool_calls[0].id, "t1") && !strcmp(m[1].tool_calls[0].name, "f") &&
+              !strcmp(m[1].tool_calls[0].arguments, "{\"p\":1}"));
+        CHECK(!strcmp(m[2].role, "tool") && !strcmp(m[2].tool_call_id, "t1") && !strcmp(m[2].content, "one") && !m[2].is_error);
+        CHECK(!strcmp(m[3].role, "tool") && !strcmp(m[3].content, "no\n\nway") && m[3].is_error);
+        CHECK(!strcmp(m[4].role, "user") && !strcmp(m[4].content, "and then"));
+    } else
+        printf("  %s\n", err);
+    chat_request_free(r);
+    // only results, one without content
+    r = msg(HEAD ",{'role':'assistant','content':[{'type':'tool_use','id':'t1','name':'f','input':{}}]},"
+            "{'role':'user','content':[{'type':'tool_result','tool_use_id':'t1'}]}]}");
+    CHECK(r && r->engine.n_messages == 3 && !r->engine.messages[1].content && !strcmp(r->engine.messages[2].content, ""));
+    chat_request_free(r);
+
+    // prefill: a last assistant message is the start of the reply, not a turn
+    r = msg(HEAD ",{'role':'assistant','content':'The answer is ('}],'thinking':{'type':'enabled','budget_tokens':1024}}");
+    CHECK(r && r->engine.n_messages == 1 && r->engine.prefill && !strcmp(r->engine.prefill, "The answer is (") &&
+          r->engine.enable_thinking == 0 && !r->show_thinking);
+    chat_request_free(r);
+
+    static const struct {
+        const char *thinking, *effort;
+        int enabled, show;
+    } levels[] = {
+        {"{'type':'disabled'}", NULL, 0, 0}, {"{'type':'between_tools'}", NULL, 0, 0},
+        {"{'type':'adaptive'}", NULL, 1, 1},
+        {"{'type':'enabled','budget_tokens':1024}", "low", 1, 1}, {"{'type':'enabled','budget_tokens':4095}", "low", 1, 1},
+        {"{'type':'enabled','budget_tokens':4096}", "high", 1, 1}, {"{'type':'enabled','budget_tokens':16383}", "high", 1, 1},
+        {"{'type':'enabled','budget_tokens':16384}", "xhigh", 1, 1},
+    };
+    for (size_t i = 0; i < sizeof levels / sizeof *levels; i++) {
+        char body[300];
+        snprintf(body, sizeof body, "{'model':'m','max_tokens':5,'messages':[" U "],'thinking':%s}", levels[i].thinking);
+        r = msg(body);
+        const engine_request *e = r ? &r->engine : NULL;
+        if (!check(e && e->enable_thinking == levels[i].enabled && r->show_thinking == levels[i].show &&
+                       (levels[i].effort ? e->reasoning_effort && !strcmp(e->reasoning_effort, levels[i].effort)
+                                         : !e->reasoning_effort),
+                   levels[i].thinking, __LINE__))
+            printf("  %s\n", err);
+        chat_request_free(r);
+    }
+
+    static const struct {
+        const char *body, *word;
+    } bad[] = {
+        {"{" M ",'tools':{}}", "tools"},
+        {"{" M ",'tools':[{'input_schema':{}}]}", "tools.0"},
+        {"{" M ",'tools':[{'name':'','input_schema':{}}]}", "tools.0"},
+        {"{" M ",'tools':[{'name':'f'}]}", "input_schema"},
+        {"{" M ",'tools':[{'name':'f','input_schema':{},'description':1}]}", "description"},
+        {"{" M ",'tools':[{'type':5,'name':'f','input_schema':{}}]}", "type"},
+        {"{" M ",'tools':[{'name':'f','input_schema':{}},{'name':'f','input_schema':{}}]}", "twice"},
+        {"{" M ",'tool_choice':{'type':'any'}}", "needs tools"},
+        {"{" M "," TOOLS ",'tool_choice':{'type':'tool','name':'h'}}", "not in tools"},
+        {"{" M "," TOOLS ",'tool_choice':{'type':'tool'}}", "tool_choice"},
+        {"{" M "," TOOLS ",'tool_choice':{'type':'always'}}", "tool_choice"},
+        {"{" M "," TOOLS ",'tool_choice':{'type':'auto','disable_parallel_tool_use':1}}", "disable_parallel_tool_use"},
+        {"{" M ",'thinking':{'type':'enabled'}}", "budget_tokens"},
+        {"{" M ",'thinking':{'type':'enabled','budget_tokens':'many'}}", "budget_tokens"},
+        {HEAD ",{'role':'user','content':[{'type':'image','source':{}}]}]}", "\"image\""},
+        {HEAD ",{'role':'user','content':[{'type':'document','source':{}}]}]}", "\"document\""},
+        {HEAD ",{'role':'user','content':[{'type':'tool_use','id':'t','name':'f','input':{}}]}]}", "\"tool_use\""},
+        {HEAD ",{'role':'assistant','content':[{'type':'tool_result','tool_use_id':'t'}]}," U "]}", "\"tool_result\""},
+        {HEAD ",{'role':'assistant','content':[{'type':'tool_use','id':'t','name':'f'}]}," U "]}", "tool_use"},
+        {HEAD ",{'role':'assistant','content':[{'type':'tool_use','name':'f','input':{}}]}," U "]}", "tool_use"},
+        {HEAD ",{'role':'user','content':[{'type':'tool_result','content':'x'}]}]}", "tool_use_id"},
+        {HEAD ",{'role':'user','content':[{'type':'tool_result','tool_use_id':'nobody'}]}]}", "tool_use_id"},
+        {HEAD ",{'role':'assistant','content':[{'type':'tool_use','id':'t','name':'f','input':{}}]},"
+              "{'role':'user','content':[{'type':'tool_result','tool_use_id':'t','content':[{'type':'image'}]}]}]}", "\"image\""},
+        {HEAD ",{'role':'assistant','content':[{'type':'tool_use','id':'t','name':'f','input':{}}]}]}", "prefill"},
+        {"{'model':'m','max_tokens':5,'messages':[{'role':'assistant','content':'x'}]}", "messages"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        r = msg(bad[i].body);
+        if (!check(!r && strstr(err, bad[i].word), bad[i].body, __LINE__))
+            printf("  message '%s', expected '%s'\n", err, bad[i].word);
+        chat_request_free(r);
+    }
+}
+
+// Anthropic's own tools cannot run here: they are left out, and a choice that needed one falls back to auto
+static void test_dropped_tools(void) {
+#define SEARCH "{'type':'web_search_20250305','name':'web_search'}"
+#define BASH "{'type':'bash_20250124','name':'bash'}"
+    chat_request *r = msg("{" M ",'tools':[" SEARCH ",{'type':'custom','name':'f','input_schema':{}}," BASH ",{'type':'x'}]}");
+    if (CHECK(r)) {
+        CHECK(r->n_dropped == 3 && !strcmp(r->dropped[0], "web_search_20250305") && !strcmp(r->dropped[1], "bash_20250124") &&
+              !strcmp(r->dropped[2], "x"));
+        CHECK(r->engine.tool_choice == ENG_TOOL_AUTO && !r->fallback && r->engine.tools_json &&
+              !strstr(r->engine.tools_json, "web_search") && strstr(r->engine.tools_json, "\"f\""));
+    } else
+        printf("  %s\n", err);
+    chat_request_free(r);
+    static const struct {
+        const char *body;
+        engine_tool_choice want;
+        const char *fallback;
+    } cases[] = {
+        {"{" M ",'tools':[" SEARCH "]}", ENG_TOOL_NONE, NULL},
+        {"{" M ",'tools':[" SEARCH ",{'name':'f','input_schema':{}}],'tool_choice':{'type':'tool','name':'web_search'}}", ENG_TOOL_AUTO, "web_search"},
+        {"{" M ",'tools':[" SEARCH "],'tool_choice':{'type':'tool','name':'web_search'}}", ENG_TOOL_NONE, "web_search"},
+        {"{" M ",'tools':[" SEARCH "],'tool_choice':{'type':'any'}}", ENG_TOOL_NONE, "any"},
+        {"{" M ",'tools':[" SEARCH ",{'name':'f','input_schema':{}}],'tool_choice':{'type':'any'}}", ENG_TOOL_REQUIRED, NULL},
+        // a custom tool of the same name still serves the choice
+        {"{" M ",'tools':[" BASH ",{'name':'bash','input_schema':{}}],'tool_choice':{'type':'tool','name':'bash'}}", ENG_TOOL_NAMED, NULL},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        r = msg(cases[i].body);
+        if (!check(r && r->engine.tool_choice == cases[i].want &&
+                       (cases[i].fallback ? r->fallback && !strcmp(r->fallback, cases[i].fallback) : !r->fallback),
+                   cases[i].body, __LINE__))
+            printf("  %s\n", err);
+        chat_request_free(r);
+    }
+    // thinking is off unless asked for, as Anthropic's API has it
+    r = msg("{" M ",'thinking':null}");
+    CHECK(r && r->engine.enable_thinking == 0 && !r->show_thinking && !r->engine.reasoning_effort);
+    chat_request_free(r);
+    r = msg("{" M ",'thinking':{'type':'something_new'}}");
+    CHECK(r && r->engine.enable_thinking == 0 && !r->show_thinking);
+    chat_request_free(r);
 }
 
 static void test_refused(void) {
@@ -344,6 +516,8 @@ int main(void) {
     test_tool_choice();
     test_similar_names();
     test_messages();
+    test_message_tools();
+    test_dropped_tools();
     test_refused();
     test_large();
     printf("%d checks, %d failures\n", checks, failures);

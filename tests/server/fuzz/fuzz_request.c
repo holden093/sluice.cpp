@@ -18,10 +18,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     char err[256] = "";
     // both front ends read the same bytes
     chat_request *m = messages_request_parse(body, size, err, sizeof err);
-    if (m && (!m->model || !m->engine.n_messages || m->engine.tools_json)) abort();
+    if (m && (!m->model || (!m->engine.n_messages))) abort();
+    if (m && (m->engine.tool_choice == ENG_TOOL_REQUIRED || m->engine.tool_choice == ENG_TOOL_NAMED) && !m->engine.tools_json)
+        abort();
+    if (m) (void)(text(m->engine.tools_json) + text(m->engine.prefill) + text(m->engine.tool_name));
     if (!m && !err[0]) abort();
     for (size_t i = 0; m && i < m->engine.n_messages; i++)
-        if (!text(m->engine.messages[i].role) || !m->engine.messages[i].content) abort();
+    {
+        const engine_message *x = &m->engine.messages[i];
+        if (!text(x->role) || (!x->content && !x->n_tool_calls && !x->reasoning)) abort();
+        (void)(text(x->content) + text(x->reasoning) + text(x->tool_call_id));
+        for (size_t k = 0; k < x->n_tool_calls; k++) (void)(text(x->tool_calls[k].id) + text(x->tool_calls[k].name) + text(x->tool_calls[k].arguments));
+    }
     for (size_t i = 0; m && i < m->n_ignored; i++)
         if (!m->ignored[i]) abort();
         else (void)text(m->ignored[i]);

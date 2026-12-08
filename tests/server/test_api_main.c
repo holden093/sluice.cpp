@@ -1,5 +1,5 @@
 // The API with the stand-in engine, for tests/server/test_api_client.py. The engine's log goes to stderr.
-// Options: --port N --unix PATH --queue N --load-ms N --host ADDR --api-key-file FILE --allow-open-bind 1
+// Options: --port N --unix PATH --queue N --load-ms N --host ADDR --api-key-file FILE --allow-open-bind 1 --context N
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +34,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(k, "--unix")) cfg.unix_path = v;
         else if (!strcmp(k, "--queue")) queue = atoi(v);
         else if (!strcmp(k, "--load-ms")) opt.load_ms = atoi(v);
+        else if (!strcmp(k, "--context")) opt.context = atoi(v);
         else if (!strcmp(k, "--host")) cfg.host = v;
         else if (!strcmp(k, "--allow-open-bind")) cfg.allow_open_bind = atoi(v);
         else if (!strcmp(k, "--api-key-file")) {

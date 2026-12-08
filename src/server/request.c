@@ -115,7 +115,7 @@ static int by_id(const void *a, const void *b) {
 }
 
 // Each tool result must answer a call of an earlier assistant message. Sorted once, so a long history stays quick.
-static int results_have_calls(parsed *p, const engine_message *all, size_t n) {
+static int results_have_calls(parsed *p, const engine_message *all, size_t n, const char *field) {
     size_t calls = 0, k = 0;
     for (size_t i = 0; i < n; i++) calls += all[i].n_tool_calls;
     made *list = grab(p, calls * sizeof *list);
@@ -134,7 +134,7 @@ static int results_have_calls(parsed *p, const engine_message *all, size_t n) {
                 high = mid;
         }
         if (low == calls || strcmp(list[low].id, all[i].tool_call_id) || list[low].at > i)
-            return bad(p, "messages[%zu].tool_call_id names no call of an earlier assistant message.", i);
+            return bad(p, "messages[%zu].%s names no call of an earlier assistant message.", i, field);
     }
     return 0;
 }
@@ -165,7 +165,7 @@ static int messages_of(parsed *p, yyjson_val *v) {
     }
     p->pub.engine.messages = all;
     p->pub.engine.n_messages = n;
-    return results_have_calls(p, all, n);
+    return results_have_calls(p, all, n, "tool_call_id");
 }
 
 // "auto", "none", "required" or one function
@@ -190,16 +190,20 @@ static int choice_of(parsed *p, yyjson_val *choice) {
 static int by_text(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
 
 // Two functions with one name would leave a call ambiguous. Sorted, so that a long list stays quick.
+static int names_unique(parsed *p, const char **names, size_t n) {
+    qsort(names, n, sizeof *names, by_text);
+    for (size_t i = 1; i < n; i++)
+        if (!strcmp(names[i - 1], names[i])) return bad(p, "tools gives the function \"%.40s\" twice.", names[i]);
+    return 0;
+}
+
 static int names_differ(parsed *p, yyjson_val *tools) {
     size_t n = yyjson_arr_size(tools), i, max;
     const char **names = grab(p, n * sizeof *names);
     if (!names) return -1;
     yyjson_val *t;
     yyjson_arr_foreach(tools, i, max, t) names[i] = yyjson_get_str(yyjson_obj_get(yyjson_obj_get(t, "function"), "name"));
-    qsort(names, n, sizeof *names, by_text);
-    for (i = 1; i < n; i++)
-        if (!strcmp(names[i - 1], names[i])) return bad(p, "tools gives the function \"%.40s\" twice.", names[i]);
-    return 0;
+    return names_unique(p, names, n);
 }
 
 static int tools_of(parsed *p, yyjson_val *root) {
@@ -362,57 +366,312 @@ chat_request *chat_request_parse(const char *body, size_t len, const char *const
 
 // ---- the Messages API
 
-// content or system: a string, or blocks of type "text", which are joined
-static int blocks_text(parsed *p, yyjson_val *v, const char *where, const char **out) {
+// All blocks of one type, their field joined with a blank line; NULL if there is none. The blocks have been checked.
+static const char *joined(parsed *p, yyjson_val *blocks, const char *type, const char *key, int *failed) {
+    size_t total = 0, n = 0, i, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(blocks, i, max, item)
+        if (yyjson_equals_str(yyjson_obj_get(item, "type"), type)) total += yyjson_get_len(yyjson_obj_get(item, key)) + 2, n++;
+    if (!n) return NULL;
+    char *all = grab(p, total + 1);
+    if (!all) {
+        *failed = 1;
+        return NULL;
+    }
+    size_t at = 0, done = 0;
+    yyjson_arr_foreach(blocks, i, max, item) {
+        if (!yyjson_equals_str(yyjson_obj_get(item, "type"), type)) continue;
+        if (done++) memcpy(all + at, "\n\n", 2), at += 2;
+        yyjson_val *t = yyjson_obj_get(item, key);
+        memcpy(all + at, yyjson_get_str(t), yyjson_get_len(t));
+        at += yyjson_get_len(t);
+    }
+    all[at] = 0;
+    return all;
+}
+
+// Checks that every block is of a type that may appear here and is whole. allowed: names, ended by NULL.
+static int blocks_ok(parsed *p, yyjson_val *blocks, const char *where, const char *const *allowed) {
+    size_t i, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(blocks, i, max, item) {
+        const char *type = text_of(yyjson_obj_get(item, "type"));
+        if (!type) return bad(p, "%s: every content block needs a type.", where);
+        const char *const *a = allowed;
+        while (*a && strcmp(*a, type)) a++;
+        if (!*a) return bad(p, "%s: blocks of type \"%.30s\" are not supported here.", where, type);
+        if (!strcmp(type, "text") && !text_of(yyjson_obj_get(item, "text")))
+            return bad(p, "%s: a text block needs a text string.", where);
+        if (!strcmp(type, "thinking") && !text_of(yyjson_obj_get(item, "thinking")))
+            return bad(p, "%s: a thinking block needs a thinking string.", where);
+    }
+    return 0;
+}
+
+// content or system: a string, or blocks of type "text"
+static int plain_text(parsed *p, yyjson_val *v, const char *where, const char **out) {
+    static const char *const only_text[] = {"text", NULL};
     if (yyjson_is_str(v)) {
         *out = text_of(v);
         return *out ? 0 : bad(p, "%s holds the character U+0000.", where);
     }
     if (!yyjson_is_arr(v)) return bad(p, "%s must be a string or a list of content blocks.", where);
-    size_t total = 0, i, max;
+    if (blocks_ok(p, v, where, only_text)) return -1;
+    int failed = 0;
+    const char *all = joined(p, v, "text", "text", &failed);
+    *out = all ? all : "";
+    return failed ? -1 : 0;
+}
+
+static int calls_of(parsed *p, yyjson_val *blocks, const char *where, engine_message *m) {
+    size_t i, max, n = 0;
     yyjson_val *item;
-    yyjson_arr_foreach(v, i, max, item) {
-        const char *type = text_of(yyjson_obj_get(item, "type"));
-        if (!type) return bad(p, "%s: every content block needs a type.", where);
-        if (strcmp(type, "text")) return bad(p, "%s: blocks of type \"%.30s\" are not supported.", where, type);
-        if (!text_of(yyjson_obj_get(item, "text"))) return bad(p, "%s: a text block needs a text string.", where);
-        total += yyjson_get_len(yyjson_obj_get(item, "text"));
+    yyjson_arr_foreach(blocks, i, max, item) n += yyjson_equals_str(yyjson_obj_get(item, "type"), "tool_use");
+    if (!n) return 0;
+    engine_tool_call *calls = grab(p, n * sizeof *calls);
+    if (!calls) return -1;
+    size_t k = 0;
+    yyjson_arr_foreach(blocks, i, max, item) {
+        if (!yyjson_equals_str(yyjson_obj_get(item, "type"), "tool_use")) continue;
+        yyjson_val *input = yyjson_obj_get(item, "input");
+        calls[k].id = text_of(yyjson_obj_get(item, "id"));
+        calls[k].name = text_of(yyjson_obj_get(item, "name"));
+        if (!calls[k].id || !*calls[k].id || !calls[k].name || !*calls[k].name || !yyjson_is_obj(input))
+            return bad(p, "%s: a tool_use block needs an id, a name and an input object.", where);
+        size_t len;
+        char *args = yyjson_val_write(input, 0, &len);
+        char *kept = args ? grab(p, len + 1) : NULL;
+        if (kept) memcpy(kept, args, len + 1);
+        free(args);
+        if (!kept) return bad(p, "%s: the tool input cannot be written back as JSON.", where);
+        calls[k++].arguments = kept;
     }
-    char *all = grab(p, total + 1);
-    if (!all) return -1;
-    size_t at = 0;
-    yyjson_arr_foreach(v, i, max, item) {
-        yyjson_val *t = yyjson_obj_get(item, "text");
-        memcpy(all + at, yyjson_get_str(t), yyjson_get_len(t));
-        at += yyjson_get_len(t);
+    m->tool_calls = calls;
+    m->n_tool_calls = n;
+    return 0;
+}
+
+// the tool_result blocks of a user message, each an engine message of its own
+static int results_of(parsed *p, yyjson_val *blocks, const char *where, engine_message *out, size_t *n) {
+    size_t i, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(blocks, i, max, item) {
+        if (!yyjson_equals_str(yyjson_obj_get(item, "type"), "tool_result")) continue;
+        engine_message *m = &out[(*n)++];
+        m->role = "tool";
+        m->tool_call_id = text_of(yyjson_obj_get(item, "tool_use_id"));
+        if (!m->tool_call_id) return bad(p, "%s: a tool_result block needs a tool_use_id string.", where);
+        if (flag_of(p, item, "is_error", &m->is_error)) return -1;
+        m->content = "";
+        yyjson_val *content = member(item, "content");
+        if (content && plain_text(p, content, where, &m->content)) return -1;
     }
-    *out = all;
+    return 0;
+}
+
+// Messages become the engine's turns: the results of a user message first, each as a "tool" turn, then its text.
+static int one_message(parsed *p, yyjson_val *msg, size_t i, engine_message *all, size_t *n) {
+    static const char *const of_user[] = {"text", "tool_result", NULL};
+    static const char *const of_assistant[] = {"text", "tool_use", "thinking", "redacted_thinking", NULL};
+    static const char *const of_system[] = {"text", NULL};
+    char where[48];
+    snprintf(where, sizeof where, "messages.%zu.content", i);
+    const char *role = text_of(yyjson_obj_get(msg, "role"));
+    if (!role || (strcmp(role, "user") && strcmp(role, "assistant") && strcmp(role, "system")))
+        return bad(p, "messages.%zu.role must be \"user\", \"assistant\" or \"system\".", i);
+    yyjson_val *content = yyjson_obj_get(msg, "content");
+    if (!yyjson_is_arr(content)) {
+        all[*n].role = role;
+        if (plain_text(p, content, where, &all[*n].content)) return -1;
+        (*n)++;
+        return 0;
+    }
+    int assistant = !strcmp(role, "assistant"), user = !strcmp(role, "user");
+    if (blocks_ok(p, content, where, assistant ? of_assistant : user ? of_user : of_system)) return -1;
+    size_t before = *n;
+    if (user && results_of(p, content, where, all, n)) return -1;
+    int failed = 0;
+    const char *text = joined(p, content, "text", "text", &failed);
+    if (failed) return -1;
+    if (!text && *n != before) return 0;
+    engine_message *m = &all[*n];
+    m->role = role;
+    m->content = text;
+    if (assistant) {
+        if (calls_of(p, content, where, m)) return -1;
+        m->reasoning = joined(p, content, "thinking", "thinking", &failed);
+        if (failed) return -1;
+    }
+    if (!m->content && !m->n_tool_calls && !m->reasoning) m->content = "";
+    (*n)++;
     return 0;
 }
 
 static int conversation_of(parsed *p, yyjson_val *root) {
-    yyjson_val *v = yyjson_obj_get(root, "messages"), *system = member(root, "system"), *msg;
-    size_t n = yyjson_arr_size(v), i, max, at = system != NULL;
-    if (!yyjson_is_arr(v) || !n) return bad(p, "messages: a list with at least one message is required.");
-    engine_message *all = grab(p, (n + at) * sizeof *all);
+    yyjson_val *v = yyjson_obj_get(root, "messages"), *system = member(root, "system"), *msg, *item;
+    size_t count = yyjson_arr_size(v), i, max, k, kmax, n = 0;
+    if (!yyjson_is_arr(v) || !count) return bad(p, "messages: a list with at least one message is required.");
+    size_t room = count + 1;
+    yyjson_arr_foreach(v, i, max, msg) {
+        yyjson_val *content = yyjson_obj_get(msg, "content");
+        yyjson_arr_foreach(content, k, kmax, item) room += yyjson_equals_str(yyjson_obj_get(item, "type"), "tool_result");
+    }
+    engine_message *all = grab(p, room * sizeof *all);
     if (!all) return -1;
     if (system) {
         all[0].role = "system";
-        if (blocks_text(p, system, "system", &all[0].content)) return -1;
+        if (plain_text(p, system, "system", &all[0].content)) return -1;
+        n = 1;
     }
-    yyjson_arr_foreach(v, i, max, msg) {
-        engine_message *m = &all[at + i];
-        char where[48];
-        snprintf(where, sizeof where, "messages.%zu.content", i);
-        m->role = text_of(yyjson_obj_get(msg, "role"));
-        if (!m->role || (strcmp(m->role, "user") && strcmp(m->role, "assistant") && strcmp(m->role, "system")))
-            return bad(p, "messages.%zu.role must be \"user\", \"assistant\" or \"system\".", i);
-        if (blocks_text(p, yyjson_obj_get(msg, "content"), where, &m->content)) return -1;
+    yyjson_arr_foreach(v, i, max, msg)
+        if (one_message(p, msg, i, all, &n)) return -1;
+    if (results_have_calls(p, all, n, "tool_use_id")) return -1;
+
+    // a last assistant message is the beginning of the reply
+    engine_message *last = &all[n - 1];
+    if (!strcmp(last->role, "assistant")) {
+        if (last->n_tool_calls)
+            return bad(p, "This model does not support assistant message prefill with tool_use blocks: answer them first.");
+        if (last->content && *last->content) {
+            p->pub.engine.prefill = last->content;
+            // the reply has begun with the given text, so nothing can be thought before it
+            p->pub.engine.enable_thinking = 0;
+            p->pub.engine.reasoning_effort = NULL;
+            p->pub.show_thinking = 0;
+        }
+        if (!--n) return bad(p, "messages: a user message is required before the assistant's.");
     }
-    if (!strcmp(all[at + n - 1].role, "assistant"))
-        return bad(p, "This model does not support assistant message prefill. The conversation must end with a user message.");
     p->pub.engine.messages = all;
-    p->pub.engine.n_messages = n + at;
+    p->pub.engine.n_messages = n;
+    return 0;
+}
+
+// Anthropic's {name, description, input_schema} into the form the engine gets from the OpenAI front end. An entry with a
+// type of its own (web_search_..., bash_..., computer_...) is a tool of Anthropic's, which sluice cannot offer: it is left
+// out, and its type is kept for the log.
+static int message_tools_of(parsed *p, yyjson_val *tools) {
+    size_t n = yyjson_arr_size(tools), i, max, kept = 0, dropped = 0;
+    const char **names = grab(p, n * sizeof *names), **types = grab(p, n * sizeof *types);
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    if (!names || !types || !d) {
+        yyjson_mut_doc_free(d);
+        return bad(p, "The server is out of memory.");
+    }
+    yyjson_mut_val *list = yyjson_mut_arr(d);
+    yyjson_mut_doc_set_root(d, list);
+    int rc = 0;
+    yyjson_val *t;
+    yyjson_arr_foreach(tools, i, max, t) {
+        yyjson_val *type = member(t, "type"), *desc = member(t, "description"), *schema = yyjson_obj_get(t, "input_schema");
+        const char *name = text_of(yyjson_obj_get(t, "name"));
+        if (type && !yyjson_equals_str(type, "custom")) {
+            if (!text_of(type)) {
+                rc = bad(p, "tools.%zu: type must be a string.", i);
+                break;
+            }
+            types[dropped++] = text_of(type);
+            continue;
+        }
+        names[kept] = name;
+        if (!name || !*name)
+            rc = bad(p, "tools.%zu: a tool needs a name.", i);
+        else if (!yyjson_is_obj(schema))
+            rc = bad(p, "tools.%zu: input_schema must be a JSON schema object.", i);
+        else if (desc && !yyjson_is_str(desc))
+            rc = bad(p, "tools.%zu: description must be a string.", i);
+        if (rc) break;
+        yyjson_mut_val *tool = yyjson_mut_arr_add_obj(d, list);
+        yyjson_mut_obj_add_str(d, tool, "type", "function");
+        yyjson_mut_val *fn = yyjson_mut_obj_add_obj(d, tool, "function");
+        yyjson_mut_obj_add_str(d, fn, "name", names[kept++]);
+        if (desc) yyjson_mut_obj_add_str(d, fn, "description", yyjson_get_str(desc));
+        // written and kept as raw JSON: no recursion, however deep the schema
+        size_t len;
+        char *text = yyjson_val_write(schema, 0, &len);
+        if (!text || !yyjson_mut_obj_add_val(d, fn, "parameters", yyjson_mut_rawncpy(d, text, len)))
+            rc = bad(p, "tools.%zu: input_schema cannot be written back as JSON.", i);
+        free(text);
+        if (rc) break;
+    }
+    p->pub.dropped = types;
+    p->pub.n_dropped = dropped;
+    if (!rc && kept) {
+        p->tools_json = yyjson_mut_write(d, 0, NULL);
+        if (!p->tools_json) rc = bad(p, "tools cannot be written back as JSON.");
+    }
+    yyjson_mut_doc_free(d);
+    return rc ? -1 : names_unique(p, names, kept);
+}
+
+static int message_choice_of(parsed *p, yyjson_val *root) {
+    engine_request *e = &p->pub.engine;
+    yyjson_val *tools = member(root, "tools"), *choice = member(root, "tool_choice");
+    if (tools && !yyjson_is_arr(tools)) return bad(p, "tools must be a list.");
+    if (tools && message_tools_of(p, tools)) return -1;
+    const char *type = choice ? text_of(yyjson_obj_get(choice, "type")) : "auto";
+    const char *name = text_of(yyjson_obj_get(choice, "name"));
+    int one = 0;
+    if (choice && flag_of(p, choice, "disable_parallel_tool_use", &one)) return -1;
+    if (!type || (strcmp(type, "auto") && strcmp(type, "any") && strcmp(type, "tool") && strcmp(type, "none")) ||
+        (!strcmp(type, "tool") && (!name || !*name)))
+        return bad(p, "tool_choice must be of type \"auto\", \"any\", \"none\", or \"tool\" with a name.");
+    // which entry the choice could mean: a custom tool, one that was left out, or nothing
+    size_t i, max;
+    yyjson_val *t;
+    int found = 0, left_out = 0;
+    yyjson_arr_foreach(tools, i, max, t) {
+        if (!name || !yyjson_equals_str(yyjson_obj_get(t, "name"), name)) continue;
+        yyjson_val *kind = member(t, "type");
+        if (!kind || yyjson_equals_str(kind, "custom"))
+            found = 1;
+        else
+            left_out = 1;
+    }
+    if (!strcmp(type, "any") && !p->tools_json) {
+        if (!p->pub.n_dropped) return bad(p, "tool_choice \"any\" needs tools.");
+        p->pub.fallback = "any";
+        type = "auto";
+    } else if (!strcmp(type, "tool") && !found) {
+        if (!left_out) return bad(p, "tool_choice names the tool \"%.40s\", which is not in tools.", name);
+        p->pub.fallback = name;
+        type = "auto";
+    }
+    if (!strcmp(type, "tool")) {
+        e->tool_choice = ENG_TOOL_NAMED;
+        e->tool_name = name;
+    } else if (!strcmp(type, "any")) {
+        e->tool_choice = ENG_TOOL_REQUIRED;
+    } else if (!strcmp(type, "auto") && p->tools_json) {
+        e->tool_choice = ENG_TOOL_AUTO;
+    } else {
+        e->tool_choice = ENG_TOOL_NONE;  // no tools, or none wanted: the engine is not shown any
+    }
+    if (e->tool_choice != ENG_TOOL_NONE) {
+        e->tools_json = p->tools_json;
+        e->one_tool_call = one;
+    }
+    return 0;
+}
+
+// As Anthropic's API has it, the model thinks only when asked to. The budget picks the level; adaptive leaves the level
+// to the server's default.
+static int message_thinking_of(parsed *p, yyjson_val *root) {
+    engine_request *e = &p->pub.engine;
+    yyjson_val *v = member(root, "thinking");
+    if (!v) return 0;
+    const char *type = text_of(yyjson_obj_get(v, "type"));
+    if (!type) return bad(p, "thinking must be an object with a type.");
+    if (!strcmp(type, "enabled")) {
+        int64_t budget = 0;
+        int given;
+        if (integer_of(p, v, "budget_tokens", 1, &budget, &given)) return -1;
+        if (!given) return bad(p, "thinking.budget_tokens: field required.");
+        e->reasoning_effort = budget < 4096 ? "low" : budget < 16384 ? "high" : "xhigh";
+    } else if (strcmp(type, "adaptive")) {
+        return 0;  // disabled, between_tools or a newer type: off
+    }
+    e->enable_thinking = 1;
+    p->pub.show_thinking = 1;
     return 0;
 }
 
@@ -473,19 +732,7 @@ static int message_options_of(parsed *p, yyjson_val *root) {
 
     yyjson_val *v = member(root, "metadata");
     if (v && !yyjson_is_obj(v)) return bad(p, "metadata must be an object.");
-    v = member(root, "thinking");
-    if (v) {
-        const char *type = text_of(yyjson_obj_get(v, "type"));
-        if (!type) return bad(p, "thinking must be an object with a type.");
-        if (!strcmp(type, "disabled")) e->enable_thinking = 0;
-    }
-    v = member(root, "tools");
-    if (v && (!yyjson_is_arr(v) || yyjson_arr_size(v))) return bad(p, "tools: tool use is not supported yet.");
-    v = member(root, "tool_choice");
-    const char *choice = v ? text_of(yyjson_obj_get(v, "type")) : "auto";
-    if (!choice || (strcmp(choice, "auto") && strcmp(choice, "none")))
-        return bad(p, "tool_choice: tool use is not supported yet.");
-    return 0;
+    return message_thinking_of(p, root) || message_choice_of(p, root) ? -1 : 0;
 }
 
 chat_request *messages_request_parse(const char *body, size_t len, char *err, size_t errn) {
@@ -497,7 +744,7 @@ chat_request *messages_request_parse(const char *body, size_t len, char *err, si
     p->err = err;
     p->errn = errn;
     p->pub.anthropic = 1;
-    p->pub.engine.enable_thinking = -1;
+    p->pub.engine.enable_thinking = 0;
     p->pub.engine.tool_choice = ENG_TOOL_NONE;
     yyjson_read_err why;
     p->doc = yyjson_read_opts((char *)body, len, 0, NULL, &why);

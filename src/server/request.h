@@ -12,6 +12,10 @@ typedef struct {
     const char *model;      // Messages API: as sent, to be echoed
     const char *const *ignored;  // Messages API: the names of the unknown fields that were left unread
     size_t n_ignored;
+    int show_thinking;  // Messages API: the answer carries the thinking as blocks
+    const char *const *dropped;  // Messages API: the types of the tools that were left out (not custom tools)
+    size_t n_dropped;
+    const char *fallback;        // Messages API: the tool_choice that could not be kept ("any" or a name), or NULL
     int stream, include_usage;
 } chat_request;
 

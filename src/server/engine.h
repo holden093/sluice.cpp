@@ -26,6 +26,7 @@ typedef struct {
     const char *content;       // NULL if the message has none
     const char *reasoning;     // an earlier assistant turn's thinking, or NULL
     const char *tool_call_id;  // "tool" messages, else NULL
+    int is_error;              // "tool" messages: the call failed, and content says how
     const engine_tool_call *tool_calls;
     size_t n_tool_calls;
 } engine_message;
@@ -58,14 +59,19 @@ typedef struct {
     // profile's opener of a tool call (and, for NAMED, the function's name) instead of leaving the start to the model.
     engine_tool_choice tool_choice;
     const char *tool_name;         // NAMED: a function of tools_json; else NULL
+    int one_tool_call;             // at most one call in this answer
+    // The text that the answer begins with, or NULL: the engine continues it. Only the continuation is sent back.
+    const char *prefill;
     const char *preset;            // one of engine_presets(), or NULL for the server's own settings
     const char *reasoning_effort;  // as sent ("none" arrives as "off"), or NULL; unknown values are the engine's to ignore
-    int enable_thinking;           // -1 not given, 0, 1
+    int enable_thinking;           // -1 not given, 0: no ENG_REASONING events and no thinking at all, 1
     unsigned set;                  // ENG_SET_*
     double temperature, top_p, min_p, presence_penalty;
     int64_t top_k;
     int64_t seed;
-    int64_t max_tokens;            // 0 not given; the engine also applies its own limit
+    // 0 not given. The engine also applies its own limit, and cuts a larger value to what the context still holds; the
+    // answer then ends with ENG_FINISH_LENGTH. A prompt that does not fit at all is the error "context_full".
+    int64_t max_tokens;
     const char *const *stop;       // the engine stops before the first of these that appears
     size_t n_stop;
 } engine_request;
@@ -73,7 +79,8 @@ typedef struct {
 typedef enum {
     ENG_REASONING,  // text: a piece of thinking
     ENG_CONTENT,    // text: a piece of the answer
-    ENG_TOOL_CALL,  // a parsed call, or a further piece of one; the engine parses the model's format
+    ENG_TOOL_CALL,  // a parsed call, or a further piece of one; the engine parses the model's format. The pieces of
+                    // one call follow each other: no other event comes between them.
     ENG_DONE,       // finish and usage
     ENG_ERROR,      // error_*
     // The size of the prompt (prompt_tokens, cached_tokens), once, before the first piece. Optional: without it a client

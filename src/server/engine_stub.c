@@ -33,6 +33,7 @@ struct engine {
     // of the worker, for the turn in progress
     int64_t completion, prompt;
     const char *matched;  // the stop string that ended the reply
+    int64_t room;         // completion tokens that max_tokens and the context allow
     char tag[101];   // the start of the last user message, for the log
     char tool[2][128];  // the names in the tool-call events
 };
@@ -117,7 +118,7 @@ static int say(engine *e, const engine_request *r, const char *text) {
             done(e, r, ENG_FINISH_CANCELLED);
             return 1;
         }
-        if (r->max_tokens && e->completion >= r->max_tokens) {
+        if (e->completion >= e->room) {
             done(e, r, ENG_FINISH_LENGTH);
             return 1;
         }
@@ -154,6 +155,8 @@ static char *describe(const engine_request *r) {
     if (r->set & ENG_SET_MIN_P) yyjson_mut_obj_add_real(d, o, "min_p", r->min_p);
     if (r->set & ENG_SET_PRESENCE_PENALTY) yyjson_mut_obj_add_real(d, o, "presence_penalty", r->presence_penalty);
     if (r->set & ENG_SET_SEED) yyjson_mut_obj_add_sint(d, o, "seed", r->seed);
+    if (r->prefill) yyjson_mut_obj_add_str(d, o, "prefill", r->prefill);
+    if (r->one_tool_call) yyjson_mut_obj_add_bool(d, o, "one_tool_call", 1);
     yyjson_mut_obj_add_sint(d, o, "max_tokens", r->max_tokens);
     yyjson_mut_val *stop = yyjson_mut_obj_add_arr(d, o, "stop");
     for (size_t i = 0; i < r->n_stop; i++) yyjson_mut_arr_add_str(d, stop, r->stop[i]);
@@ -198,7 +201,9 @@ static void result_reply(engine *e, const engine_request *r) {
     done(e, r, ENG_FINISH_STOP);
 }
 
-static void reasoning(engine *e) {
+// no thinking when it is turned off
+static void reasoning(engine *e, const engine_request *r) {
+    if (!r->enable_thinking || (r->reasoning_effort && !strcmp(r->reasoning_effort, "off"))) return;
     piece(e, ENG_REASONING, "The user wants ", 15);
     piece(e, ENG_REASONING, "an answer.", 10);
 }
@@ -206,9 +211,10 @@ static void reasoning(engine *e) {
 static void reply(engine *e, const engine_request *r) {
     const char *msg = last_user(r), *w;
     int forced = r->tool_choice == ENG_TOOL_REQUIRED || r->tool_choice == ENG_TOOL_NAMED;
-    int calls = r->tool_choice == ENG_TOOL_NONE ? 0 : strstr(msg, "stub:two_tools") ? 2 : strstr(msg, "stub:tool") ? 1 : 0;
+    int say_first = strstr(msg, "stub:say_tool") != NULL;
+    int calls = r->tool_choice == ENG_TOOL_NONE ? 0 : strstr(msg, "stub:two_tools") ? 2 : strstr(msg, "stub:tool") || say_first ? 1 : 0;
     if (forced && !calls) calls = 1;
-    if (r->tool_choice == ENG_TOOL_NAMED) calls = 1;
+    if (r->tool_choice == ENG_TOOL_NAMED || (r->one_tool_call && calls > 1)) calls = 1;
     if (!forced && !strcmp(r->messages[r->n_messages - 1].role, "tool")) {
         result_reply(e, r);
     } else if (strstr(msg, "stub:error")) {
@@ -219,11 +225,18 @@ static void reply(engine *e, const engine_request *r) {
     } else if (strstr(msg, "stub:late_error")) {
         piece(e, ENG_CONTENT, "partial ", 8);
         error(e, 500, "server_error", "The stand-in engine failed as asked.", "Remove stub:late_error from the message.");
+    } else if (strstr(msg, "stub:bad_tool")) {
+        e->completion++;
+        push(e, (engine_event){.type = ENG_TOOL_CALL, .tool_id = "call_1", .tool_name = "list_dir"}, "{oops", 5);
+        done(e, r, ENG_FINISH_TOOL_CALLS);
+    } else if (r->prefill && !strstr(msg, "stub:")) {
+        if (!say(e, r, "and so on.")) done(e, r, ENG_FINISH_STOP);
     } else if (calls) {
-        if (strstr(msg, "stub:reasoning")) reasoning(e);
+        if (strstr(msg, "stub:reasoning")) reasoning(e, r);
+        if (say_first && say(e, r, "Let me look.")) return;
         tool_reply(e, r, calls);
     } else if (strstr(msg, "stub:reasoning")) {
-        reasoning(e);
+        reasoning(e, r);
         if (!say(e, r, "Here is the answer.")) done(e, r, ENG_FINISH_STOP);
     } else if ((w = strstr(msg, "stub:slow="))) {
         int n = 0, ms = 0;
@@ -275,7 +288,14 @@ static void *work(void *arg) {
         pthread_mutex_unlock(&e->lock);
         push(e, (engine_event){.type = ENG_PROMPT, .prompt_tokens = e->prompt,
                                .cached_tokens = r->n_messages > 1 ? e->prompt / 2 : 0}, "", 0);
-        reply(e, r);  // r is not used after the turn's last event, which lets the server free it
+        int64_t context = e->opt.context ? e->opt.context : 32768;
+        e->room = context - e->prompt;
+        if (r->max_tokens && r->max_tokens < e->room) e->room = r->max_tokens;
+        if (e->room <= 0)
+            error(e, 400, "context_full", "The conversation is longer than the model can read.",
+                  "Start a new conversation or shorten the history.");
+        else
+            reply(e, r);  // r is not used after the turn's last event, which lets the server free it
         pthread_mutex_lock(&e->lock);
     }
     pthread_mutex_unlock(&e->lock);
@@ -357,7 +377,7 @@ void engine_get_status(engine *e, engine_status *s) {
         .model_file = "stand-in-model.gguf",
         .quantization = "IQ4_XS",
         .context_used = used,
-        .context_limit = 32768,
+        .context_limit = e->opt.context ? e->opt.context : 32768,
         .generation_live = active ? 11.4 : -1,
         .generation_last = 10.9,
         .prompt_last = 35.1,

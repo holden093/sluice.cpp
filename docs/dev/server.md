@@ -29,7 +29,7 @@ ctest --test-dir build-server --output-on-failure
 | `server_client` | The transport, seen by the HTTP client of Python. |
 | `server_request` | Reading and checking the body of a request, OpenAI and Anthropic. |
 | `server_fixtures` | The shapes of our answers, streamed or not, against answers [recorded from another server](../../tests/server/fixtures/strata/README.md). |
-| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, tool calls and results, the Anthropic Messages API (against examples from its documentation), streams, the queue, cancel, status, metrics, the API key. |
+| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, tool calls and results, the Anthropic Messages API with tools, thinking and prefill (against examples from its documentation), streams, the queue, cancel, status, metrics, the API key. |
 | `server_fuzz_replay_http`, `server_fuzz_replay_request` | The two fuzz targets, run once over their saved inputs (see Fuzzing). |
 | `server_soak_rules` | The leak rule of the soak script, on made-up numbers. |
 | `server_soak` | The soak script for 2 minutes against the stand-in engine (not in a sanitizer build). |
@@ -80,7 +80,7 @@ The run fails on an unexpected status, a broken stream, a server that stops, or 
 
 ## The stand-in engine
 
-`src/server/engine_stub.c` takes the place of the model. Its replies are fixed. The last user message chooses one: for example `stub:reasoning` (thinking, then an answer), `stub:tool` (a tool call), `stub:two_tools` (two) or `stub:forever` (a reply that runs until the client leaves). [engine_stub.h](../../src/server/engine_stub.h) lists all the words. Any other message gets `You said:` and the message. A history that ends with tool results gets `The tool said:` and the results.
+`src/server/engine_stub.c` takes the place of the model. Its replies are fixed. The last user message chooses one: for example `stub:reasoning` (thinking, unless the request turns it off, then an answer), `stub:tool` (a tool call), `stub:two_tools` (two) or `stub:forever` (a reply that runs until the client leaves). [engine_stub.h](../../src/server/engine_stub.h) lists all the words. Any other message gets `You said:` and the message. A history that ends with tool results gets `The tool said:` and the results.
 
 The test program `test_api_main` runs the API with this engine. You can start it by hand:
 
@@ -95,7 +95,7 @@ The Anthropic form:
 curl -H 'Content-Type: application/json' -H 'anthropic-version: 2023-06-01' -d '{"model":"any","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}' http://localhost:8080/v1/messages
 ```
 
-It takes `--port`, `--unix PATH`, `--queue N`, `--load-ms N` (answer "loading" for N milliseconds), `--host ADDR`, `--api-key-file FILE` (the key is the first line of the file) and `--allow-open-bind 1`.
+It takes `--port`, `--unix PATH`, `--queue N`, `--load-ms N` (answer "loading" for N milliseconds), `--context N` (the context limit), `--host ADDR`, `--api-key-file FILE` (the key is the first line of the file) and `--allow-open-bind 1`.
 
 ## Who can use the server on TCP
 

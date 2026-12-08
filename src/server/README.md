@@ -7,7 +7,7 @@ The part of the planned `sluice-server` that does not need the model. The HTTP c
 | `server.h`, `server.c` | Transport: one `poll()` loop, HTTP/1.1 on a TCP address and a Unix socket, limits, SSE. |
 | `json.h`, `json.c` | The error object. |
 | `request.h`, `request.c` | Reads and checks the body of a request, in the OpenAI or the Anthropic form, into one engine request. |
-| `messages.h`, `messages.c` | Writes the answers of `POST /v1/messages` (Anthropic's shapes). |
+| `messages.h`, `messages.c` | Writes the answers of `POST /v1/messages` (Anthropic's shapes): thinking, text and tool_use blocks. |
 | `api.h`, `api.c` | The endpoints, one running request, the queue, the status stream, the metrics. |
 | `engine.h` | What the server needs from an engine. |
 | `engine_stub.h`, `engine_stub.c` | A stand-in engine with fixed replies, for tests. `engine_stub.h` lists the words that choose a reply. |
@@ -16,7 +16,7 @@ How to build and test: [docs/dev/server.md](../../docs/dev/server.md).
 
 ## Tool calls
 
-The server checks the tools, `tool_choice`, the tool calls in the history and the tool results, and passes them to the engine as they are. For `required` or a named function the engine must force the call. The engine puts them into the model's own format and parses the model's calls. The server runs no tools.
+For both APIs, the server checks the tools, `tool_choice`, the tool calls in the history and the tool results, and passes them to the engine as they are. For `required` or a named function the engine must force the call. The engine puts them into the model's own format and parses the model's calls. The server runs no tools.
 
 `tools/server_soak.py` puts a running server under mixed load and watches its memory: see [docs/dev/server.md](../../docs/dev/server.md).
 
