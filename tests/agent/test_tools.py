@@ -107,6 +107,9 @@ def make_project():
              "server.pem": SECRET_TEXT + " needle\n",
              ".env": SECRET_TEXT + "\n",
              ".hidden": "hidden needle\n",
+             ".bash_history": SECRET_TEXT + "\n", ".zsh_history": SECRET_TEXT + "\n", "fish_history": SECRET_TEXT + "\n",
+             ".python_history": SECRET_TEXT + "\n", ".lesshst": SECRET_TEXT + "\n", ".mysql_history": SECRET_TEXT + "\n",
+             ".psql_history": SECRET_TEXT + "\n",
              "long.txt": "".join("line %d of many\n" % i for i in range(1, 101)),
              "evil.txt": "E\x1b[2JV\x1b]0;owned\x07I‮L\n"}
     for name, text in files.items():
@@ -128,6 +131,8 @@ Scripted.SCRIPT = {
     "read": [read("notes.txt", start_line=2, max_lines="2")],
     "search": [("search", {"text": "needle"})],
     "refused": [read("server.pem"), read(".env"), read("server.pem", start_line=1), ("search", {"text": "needle", "path": ".env"})],
+    "history": [read(h) for h in (".bash_history", ".zsh_history", "fish_history", ".python_history", ".lesshst",
+                                  ".mysql_history", ".psql_history")] + [("search", {"text": "secret-content", "path": "fish_history"})],
     "outside": [read("../outside.txt"), read(WORK + "/outside.txt"), read("link.txt"),
                 ("search", {"text": "outside", "path": ".."})],
     "malformed": [("read_file", "{oops"), ("read_file", "[1]"), ("read_file", {"path": ["a"]}),
@@ -173,7 +178,7 @@ def main():
               "the tools sent: %r" % tools)
         check(re.search("▸ ✓ Read notes.txt \\(lines 2–3\\) · \\d+ ms", sc.text()), sc.text())
         check("bravo" not in sc.text() and "Looking." in sc.text(), "a card starts folded: " + sc.text())
-        assistant = server.requests[1]["messages"][1]
+        assistant = server.requests[1]["messages"][2]  # after the system prompt
         check(assistant["role"] == "assistant" and assistant["content"] == "Looking."
               and assistant["reasoning_content"] == "I will look."
               and json.loads(assistant["tool_calls"][0]["function"]["arguments"])["path"] == "notes.txt"
@@ -222,7 +227,8 @@ def main():
         leave(s)
 
         # ---- secret and hidden files, and what is outside the project
-        for word, count, shown in (("refused", 4, "✗ Read server.pem"), ("outside", 4, "✗ Read ../outside.txt")):
+        for word, count, shown in (("refused", 4, "✗ Read server.pem"), ("history", 8, "✗ Read .bash_history"),
+                                   ("outside", 4, "✗ Read ../outside.txt")):
             s = start()
             sc = say(s, word, "done after %d results" % count)
             check(shown in sc.text() and "✓" not in sc.text(), sc.text())
@@ -231,7 +237,9 @@ def main():
             everything = json.dumps(server.requests[-1])
             check(SECRET_TEXT not in everything and OUTSIDE_TEXT not in everything and "hidden needle" not in everything,
                   "%s: content got out" % word)
-            check(("secret" in results[0]) if word == "refused" else ("outside" in results[0]), results[0])
+            check(("secret" in results[0]) if word in ("refused", "history") else ("outside" in results[0]), results[0])
+            if word == "history":
+                check(all("secret" in r for r in results), "every history file is secret: %r" % results)
             s.send("\x14")
             sc = s.sees("error: ")
             check(SECRET_TEXT.encode() not in s.out and OUTSIDE_TEXT.encode() not in s.out, "content on the screen")

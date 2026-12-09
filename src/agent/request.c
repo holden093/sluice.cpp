@@ -31,14 +31,19 @@ int agent_settings_load(const char *path, settings *st, char *err, size_t errn) 
     return 0;
 }
 
-char *agent_chat_json(const settings *st, const char *model, const chat_message *messages, size_t n, const char *tools,
-                      long max_tokens) {
+char *agent_chat_json(const settings *st, const char *model, const char *system, const chat_message *messages, size_t n,
+                      const char *tools, long max_tokens) {
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     if (!d) return NULL;
     yyjson_mut_val *root = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, root);
     yyjson_mut_obj_add_str(d, root, "model", model);
     yyjson_mut_val *list = yyjson_mut_obj_add_arr(d, root, "messages");
+    if (system) {  // the OpenAI form: the first message
+        yyjson_mut_val *first = yyjson_mut_arr_add_obj(d, list);
+        yyjson_mut_obj_add_str(d, first, "role", "system");
+        yyjson_mut_obj_add_str(d, first, "content", system);
+    }
     for (size_t i = 0; i < n; i++) {
         yyjson_mut_val *m = yyjson_mut_arr_add_obj(d, list);
         yyjson_mut_obj_add_str(d, m, "role", messages[i].role);
@@ -88,5 +93,5 @@ char *agent_chat_json(const settings *st, const char *model, const chat_message 
 
 char *agent_request_json(const settings *st, const char *model, const char *prompt, long max_tokens) {
     const chat_message m = {.role = "user", .content = (char *)prompt};  // only read
-    return agent_chat_json(st, model, &m, 1, NULL, max_tokens);
+    return agent_chat_json(st, model, NULL, &m, 1, NULL, max_tokens);
 }

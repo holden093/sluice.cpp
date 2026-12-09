@@ -1,6 +1,22 @@
 // The rules for paths are private to src/tools.c, which is not changed here: it is compiled as part of this file, so that
 // resolve(), need_of_rel() and open_beneath() are the very functions the read tools use. This file takes the place of
 // tools.c in the agent's build.
+#include <fnmatch.h>
+#include <strings.h>
+
+// What was typed at a shell, a prompt or a pager is as secret as a key. src/tools.c lists its secret names itself and is not
+// changed here: it matches them with fnmatch(... FNM_CASEFOLD), and no other call there uses that flag, so these names are added
+// by wrapping that call. (Merge item: they join `secret_names` in tools.c and this wrapper goes.)
+static int agent_fnmatch(const char *pattern, const char *name, int flags) {
+    static const char *const history[] = {".bash_history", ".zsh_history", "fish_history",    ".python_history",
+                                          ".lesshst",      ".mysql_history", ".psql_history"};
+    if (flags & FNM_CASEFOLD)
+        for (size_t i = 0; i < sizeof history / sizeof *history; i++)
+            if (!strcasecmp(history[i], name)) return 0;
+    return fnmatch(pattern, name, flags);
+}
+#define fnmatch agent_fnmatch
+
 #include "../tools.c"
 
 #include "paths.h"

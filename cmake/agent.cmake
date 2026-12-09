@@ -25,9 +25,20 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     set_source_files_properties(src/util.c PROPERTIES COMPILE_OPTIONS "-msse4.2")  # util.c's crc32c
 endif()
 
+# The prompt that ships is the file src/agent/models/default.prompt. A copy is built in, for a run that finds no file anywhere: it
+# is made from the file, so there is one text.
+set(_prompt_file ${CMAKE_SOURCE_DIR}/src/agent/models/default.prompt)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_prompt_file})
+file(READ ${_prompt_file} _prompt_hex HEX)
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _prompt_bytes "${_prompt_hex}")
+file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/agent_default_prompt.c
+    CONTENT "const unsigned char agent_default_prompt_file[] = {${_prompt_bytes}0};\nconst unsigned long agent_default_prompt_size = sizeof agent_default_prompt_file - 1;\n")
+set_source_files_properties(src/agent/prompt.c PROPERTIES COMPILE_DEFINITIONS
+    SLUICE_AGENT_MODELS_DIR="${CMAKE_SOURCE_DIR}/src/agent/models")
+
 add_library(sluice_agent_core STATIC src/agent/sse.c src/agent/endpoint.c src/agent/client.c src/agent/request.c
     src/agent/diff.c src/agent/edit.c
-    src/agent/command.c src/agent/run.c
+    src/agent/command.c src/agent/run.c src/agent/prompt.c ${CMAKE_CURRENT_BINARY_DIR}/agent_default_prompt.c
     src/agent/screen.c src/agent/toolrun.c)
 target_include_directories(sluice_agent_core PUBLIC src/agent)
 target_compile_options(sluice_agent_core PRIVATE -Wall -Wextra -Wshadow)
@@ -114,6 +125,10 @@ if(SLUICE_AGENT_PYTHON)
     add_test(NAME agent_tools COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_tools.py
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_tools_work)
     set_tests_properties(agent_tools PROPERTIES TIMEOUT 120)
+    # the system prompt: its file, the lookup, the note, the refusals
+    add_test(NAME agent_prompt COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_prompt.py $<TARGET_FILE:sluice-agent>
+        $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_prompt_work ${CMAKE_SOURCE_DIR}/src/agent/models)
+    set_tests_properties(agent_prompt PROPERTIES TIMEOUT 240)
     # the approval cards, the viewer, undo and the list of changes
     add_test(NAME agent_gate COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_gate.py
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_gate_work)
@@ -129,13 +144,35 @@ if(SLUICE_AGENT_PYTHON)
         set_tests_properties(agent_mux_${_mux} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endforeach()
 else()
-    foreach(_t agent_client agent_ui agent_tools agent_gate agent_cmd agent_mux_tmux agent_mux_screen)
+    foreach(_t agent_client agent_ui agent_tools agent_gate agent_prompt agent_cmd agent_mux_tmux agent_mux_screen)
         add_test(NAME ${_t} COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: python3 was not found when cmake ran")
         set_tests_properties(${_t} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
     endforeach()
 endif()
 
+# The isolation of every test of the agent, in this one place: the user's own config folder and home folder never reach a test.
+# The config folder is empty; the home folder is a throwaway one with a malformed decoy where a stray lookup would find it
+# (its first line is text before [system]), so that a test that reads the home folder's config fails instead of passing by chance.
+set(_agent_home ${CMAKE_BINARY_DIR}/agent-test-home)
+set(_agent_xdg ${CMAKE_BINARY_DIR}/agent-test-xdg)
+file(REMOVE_RECURSE ${_agent_home} ${_agent_xdg})
+file(MAKE_DIRECTORY ${_agent_xdg} ${_agent_home}/.config/sluice/agent)
+foreach(_f default scripted)
+    file(WRITE ${_agent_home}/.config/sluice/agent/${_f}.prompt "DECOY: no prompt\n[system]\nThe user's own folder was read by a test.\n")
+endforeach()
+
 # the skip of those tests where there is no python3, seen in a configuration of its own
 add_test(NAME agent_nopython COMMAND ${CMAKE_COMMAND} -DSOURCE=${CMAKE_SOURCE_DIR} -DWORK=${CMAKE_BINARY_DIR}/agent_nopython_work
     -P ${CMAKE_SOURCE_DIR}/tests/agent/test_nopython.cmake)
 set_tests_properties(agent_nopython PROPERTIES TIMEOUT 120)
+
+# the check that every agent test is isolated
+add_test(NAME agent_isolation COMMAND ${CMAKE_COMMAND} -DBUILD=${CMAKE_BINARY_DIR} -DCTEST=${CMAKE_CTEST_COMMAND}
+    -DHOME=${_agent_home} -DXDG=${_agent_xdg} -P ${CMAKE_SOURCE_DIR}/tests/agent/test_isolation.cmake)
+set_tests_properties(agent_isolation PROPERTIES TIMEOUT 60)
+
+# Every test of the agent gets the isolated folders. A new test is added to this list; test_isolation.cmake fails if one is missing.
+foreach(_t agent_unit agent_edit agent_grant agent_screen agent_command agent_fuzz_replay_client agent_client agent_ui
+        agent_tools agent_gate agent_prompt agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_isolation)
+    set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT HOME=${_agent_home} XDG_CONFIG_HOME=${_agent_xdg})
+endforeach()

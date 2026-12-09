@@ -870,9 +870,30 @@ static void test_home_hidden(void) {
     snprintf(q, sizeof q, "%s", home);
     static const char *const never[] = {"~", "~/", "~/.config", "~/.cache", "~/.local", "~/.local/share", "~/innocent",
                                         "~/.env-folder/.env.d", "~/keys/deploy.pem", "~/nothing-here", "/etc", "relative",
-                                        "~/toolchain/../.ssh", ""};
+                                        "~/toolchain/../.ssh", "",
+                                        "~/.bash_history", "~/.zsh_history"};
     for (size_t i = 0; i < sizeof never / sizeof *never; i++)
         check(run_home_read(never[i], err_, sizeof err_) == -1, never[i], __LINE__);
+    // the files that hold what was typed: never listed, also when the file is the whole of what is asked
+    static const char *const history[] = {".bash_history", ".zsh_history", ".local/share/fish/fish_history", ".python_history",
+                                          ".lesshst", ".mysql_history", ".psql_history"};
+    for (size_t i = 0; i < sizeof history / sizeof *history; i++) {
+        char listed[220];
+        home_put(history[i], "HISTMARK\n");
+        snprintf(listed, sizeof listed, "~/%s", history[i]);
+        *err_ = 0;
+        check(run_home_read(listed, err_, sizeof err_) == -1 && strstr(err_, "secret"), listed, __LINE__);
+        CHECK(agent_secret_name(history[i]) && agent_secret_name(strrchr(history[i], '/') ? strrchr(history[i], '/') + 1 : history[i]));
+        snprintf(listed, sizeof listed, "~/%s", history[i]);
+        CHECK(agent_read_check(listed) == PATH_SECRET);
+    }
+    CHECK(agent_secret_name(".BASH_History") && agent_secret_name("dir/.Zsh_History") && agent_secret_name("Fish_History"));
+    CHECK(!agent_secret_name("notes.txt") && !agent_secret_name("history.md") && !agent_secret_name("src/fish/main.c"));
+    // the folder that holds a history file may be listed; the file in it is covered
+    CHECK(!run_home_read("~/.local/share/fish", err_, sizeof err_));
+    snprintf(q, sizeof q, "cat '%s/.local/share/fish/fish_history' 2>/dev/null; echo end", home);
+    check(!approved(q) && !strcmp(out, "end\n"), out, __LINE__);
+    run_home_forget();
     // the account's own home folder, and a folder that holds the home folder of this run
     const struct passwd *account = getpwuid(geteuid());
     CHECK(account && run_home_read(account->pw_dir, err_, sizeof err_) == -1);

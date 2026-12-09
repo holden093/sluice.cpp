@@ -10,6 +10,7 @@
 #include "client.h"
 #include "command.h"
 #include "paths.h"
+#include "prompt.h"
 #include "run.h"
 #include "screen.h"
 #include "toolrun.h"
@@ -40,6 +41,7 @@ static const char usage[] =
     "  --api-key-file FILE   the server's API key, from the first line of FILE (TCP only)\n"
     "  --model NAME          the model to ask for (default sluice)\n"
     "  --settings FILE       per-model settings (the format of sluice's profiles)\n"
+    "  --prompt FILE         the system prompt (default: MODEL.prompt, else default.prompt, else the built-in one)\n"
     "  --max-tokens N        the longest reply\n"
     "  --timeout SECONDS     give up after this long without a byte from the server (default 600)\n"
     "Exit status: 0 done; 1 the server reported an error, or the output failed; 2 wrong use; 3 no server, or the reply\n"
@@ -190,7 +192,7 @@ static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
 
 int main(int argc, char **argv) {
     run_helper(argc, argv);  // inside a command's sandbox, where the program is started once more
-    const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL;
+    const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL, *prompt_file = NULL;
     long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT, delay = APPROVAL_DELAY_MS;
     const char *delay_text = getenv("SLUICE_AGENT_APPROVAL_DELAY");
     long seconds = RUN_TIMEOUT_S;
@@ -230,6 +232,7 @@ int main(int argc, char **argv) {
                             : !strcmp(k, "--api-key-file") ? &key_file
                             : !strcmp(k, "--model")        ? &model
                             : !strcmp(k, "--settings")     ? &settings_file
+                            : !strcmp(k, "--prompt")       ? &prompt_file
                             : !strcmp(k, "--project")      ? &project
                             : !strcmp(k, "--theme")        ? &theme
                             : !strcmp(k, "--approval-delay") ? &delay_text
@@ -292,6 +295,12 @@ int main(int argc, char **argv) {
         return wrong(bad_key == -2 ? "the API key is longer than 511 bytes, in " : "cannot read an API key from ", key_file);
     settings st = {0};
     if (settings_file && agent_settings_load(settings_file, &st, err, sizeof err)) return wrong(err, "");
+    // the chat screen always sends a prompt; --once only one that is named (it offers no tools to talk about)
+    char *system = NULL, prompt_note[400] = "";
+    if ((!prompt || prompt_file) && agent_prompt_load(model, prompt_file, &system, prompt_note, sizeof prompt_note, err, sizeof err)) {
+        settings_free(&st);
+        return wrong(err, "");
+    }
     signal(SIGPIPE, SIG_IGN);
     if (!prompt) {
         if (agent_project_set(project, err, sizeof err)) return wrong(err, "");
@@ -310,14 +319,19 @@ int main(int argc, char **argv) {
                                .tool_rounds = (int)tool_rounds,
                                .approval_delay_ms = (int)delay,
                                .allow = rules,
-                               .command_seconds = (int)seconds};
+                               .command_seconds = (int)seconds,
+                               .system = system,
+                               .prompt_note = *prompt_note ? prompt_note : NULL};
         const int rc = ui_run(&cfg);
         allowlist_free(rules);
         settings_free(&st);
+        free(system);
         return rc ? EXIT_SERVER : EXIT_DONE;
     }
-    char *body = agent_request_json(&st, model, prompt, max_tokens);
+    const chat_message ask = {.role = "user", .content = (char *)prompt};  // only read
+    char *body = agent_chat_json(&st, model, system, &ask, 1, NULL, max_tokens);
     settings_free(&st);
+    free(system);
     if (!body) return wrong("the prompt or the model name is not valid UTF-8", "");
     if (ep.remote) fprintf(stderr, "[REMOTE %s:%d] The connection is not encrypted.\n", ep.host, ep.port);
 

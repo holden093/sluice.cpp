@@ -1125,7 +1125,7 @@ static void turn(ui *u) {
     u->streaming = 1;
     u->stop = 0;
     for (int rounds = 0;; rounds++) {
-        char *body = agent_chat_json(u->cfg->st, u->cfg->model, u->talk, u->n_talk, u->tools, u->cfg->max_tokens);
+        char *body = agent_chat_json(u->cfg->st, u->cfg->model, u->cfg->system, u->talk, u->n_talk, u->tools, u->cfg->max_tokens);
         if (!body) {
             note(u, TONE_ERR, "The message is not valid text, or memory is short.");
             if (!rounds) forget_last(u);
@@ -1201,6 +1201,8 @@ int ui_run(const ui_config *cfg) {
         snprintf(why, sizeof why, "AGENTS.md: %s. Its allowlist is not used.", cfg->rules_error);
         note(&u, TONE_ERR, why);
     }
+
+    if (cfg->prompt_note) note(&u, TONE_WARN, cfg->prompt_note);
 
     if (!(u.tools = agent_tools_json())) note(&u, TONE_ERR, "Memory is short: no tools are offered.");
 

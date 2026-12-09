@@ -1,0 +1,19 @@
+// The system prompt: a file per model (docs/dev/agent.md, "The system prompt"), and the one that ships.
+#ifndef SLUICE_AGENT_PROMPT_H
+#define SLUICE_AGENT_PROMPT_H
+
+#include <stddef.h>
+
+// The text of a prompt file: blank lines and # comments, then one [system] section whose lines are the prompt (leading and
+// trailing blank lines dropped). 0 with the prompt malloc'd in *out, or -1 with the reason in err (it starts with name).
+int agent_prompt_parse(const char *text, size_t n, const char *name, char **out, char *err, size_t errn);
+
+// The prompt to send. file: the one the user named, or NULL. Otherwise MODEL.prompt, then default.prompt, in the folders
+// listed in the document; if neither is anywhere, the built-in copy of default.prompt, and note says so in one line (else
+// note is empty). 0 with the prompt malloc'd in *out, or -1 with the reason in err.
+int agent_prompt_load(const char *model, const char *file, char **out, char *note, size_t notn, char *err, size_t errn);
+
+// default.prompt as it was when the program was built (the text between its [system] line and the end).
+const char *agent_prompt_builtin(void);
+
+#endif

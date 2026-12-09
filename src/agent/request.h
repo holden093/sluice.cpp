@@ -27,7 +27,8 @@ typedef struct {
 } chat_message;
 
 // The same with a whole conversation. tools: the JSON array of the tools to offer, or NULL.
-char *agent_chat_json(const settings *st, const char *model, const chat_message *messages, size_t n, const char *tools,
-                      long max_tokens);
+// system: the system prompt, sent as the first message of the request, or NULL for none.
+char *agent_chat_json(const settings *st, const char *model, const char *system, const chat_message *messages, size_t n,
+                      const char *tools, long max_tokens);
 
 #endif

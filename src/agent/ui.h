@@ -25,6 +25,8 @@ typedef struct {
     int approval_delay_ms;    // how long a new approval card ignores the keys
     const allowlist *allow;   // the commands that run without asking, or NULL
     int command_seconds;      // the time limit of a command
+    const char *system;       // the system prompt, sent first in every request, or NULL
+    const char *prompt_note;  // one line to show at the start about where the prompt came from, or NULL
 } ui_config;
 
 // Runs until the user leaves. 0, or -1 if there is no memory.
