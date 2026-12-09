@@ -10,6 +10,7 @@
 #include "client.h"
 #include "command.h"
 #include "paths.h"
+#include "run.h"
 #include "screen.h"
 #include "toolrun.h"
 #include "request.h"
@@ -32,6 +33,8 @@ static const char usage[] =
     "  --ascii               ASCII characters only on the screen (automatic without a UTF-8 locale)\n"
     "  --tool-rounds N       the most rounds of tool calls in one turn (default: SLUICE_AGENT_TOOL_ROUNDS, else 20)\n"
     "  --approval-delay MS   how long a new approval card ignores the keys (default: SLUICE_AGENT_APPROVAL_DELAY, else 600)\n"
+    "  --command-timeout S   the time limit of a command (default: SLUICE_AGENT_COMMAND_TIMEOUT, else 120)\n"
+    "  --home-read PATH      let commands read this part of your home folder (repeatable; also SLUICE_AGENT_HOME_READ=A:B)\n"
     "  --url URL             http://HOST[:PORT] or unix:/path; default $XDG_RUNTIME_DIR/sluice/server.sock\n"
     "  --allow-remote        permit an address outside this machine and the local network (not encrypted)\n"
     "  --api-key-file FILE   the server's API key, from the first line of FILE (TCP only)\n"
@@ -186,9 +189,12 @@ static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
 }
 
 int main(int argc, char **argv) {
+    run_helper(argc, argv);  // inside a command's sandbox, where the program is started once more
     const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL;
     long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT, delay = APPROVAL_DELAY_MS;
     const char *delay_text = getenv("SLUICE_AGENT_APPROVAL_DELAY");
+    long seconds = RUN_TIMEOUT_S;
+    const char *seconds_env = getenv("SLUICE_AGENT_COMMAND_TIMEOUT");
     if (delay_text && !*delay_text) delay_text = NULL;
     const char *rounds_env = getenv("SLUICE_AGENT_TOOL_ROUNDS");
     int allow_remote = 0, mouse = 1, ascii = 0;
@@ -203,6 +209,12 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(k, "--allow-remote")) {
             allow_remote = 1;
+            continue;
+        }
+        if (!strcmp(k, "--home-read")) {  // may be given more than once
+            if (++i == argc) return wrong("a value is missing after ", k);
+            char why[600];
+            if (run_home_read(argv[i], why, sizeof why)) return wrong(why, "");
             continue;
         }
         if (!strcmp(k, "--ascii")) {
@@ -225,14 +237,20 @@ int main(int argc, char **argv) {
         long *count = !strcmp(k, "--max-tokens")    ? &max_tokens
                       : !strcmp(k, "--timeout")     ? &timeout
                       : !strcmp(k, "--tool-rounds") ? &tool_rounds
+                      : !strcmp(k, "--command-timeout") ? &seconds
                                                     : NULL;
         if (!text && !count) return wrong("unknown option ", k);
         if (++i == argc) return wrong("a value is missing after ", k);
         if (text) *text = argv[i];
-        if (count && number(argv[i], count == &timeout ? 86400 : count == &tool_rounds ? TOOL_ROUNDS_MAX : 1000000000, count))
+        if (count && number(argv[i], count == &timeout ? 86400 : count == &tool_rounds ? TOOL_ROUNDS_MAX
+                                                       : count == &seconds   ? COMMAND_SECONDS_MAX
+                                                                             : 1000000000, count))
             return wrong("not a usable number for ", k);
         if (count == &tool_rounds) rounds_env = NULL;  // the option wins
+        if (count == &seconds) seconds_env = NULL;
     }
+    if (seconds_env && *seconds_env && number(seconds_env, COMMAND_SECONDS_MAX, &seconds))
+        return wrong("not a usable number in SLUICE_AGENT_COMMAND_TIMEOUT: ", seconds_env);
     if (rounds_env && *rounds_env && number(rounds_env, TOOL_ROUNDS_MAX, &tool_rounds))
         return wrong("not a usable number in SLUICE_AGENT_TOOL_ROUNDS: ", rounds_env);
     if (delay_text) {  // 0 is allowed, unlike the other numbers
@@ -240,6 +258,17 @@ int main(int argc, char **argv) {
             delay = 0;
         else if (number(delay_text, APPROVAL_DELAY_MAX, &delay))
             return wrong("the approval delay is 0 to 10000 milliseconds, not ", delay_text);
+    }
+    const char *home_env = getenv("SLUICE_AGENT_HOME_READ");
+    for (const char *p = home_env ? home_env : ""; *p;) {
+        const size_t len = strcspn(p, ":");
+        char one[4096], why[600];
+        if (len && len < sizeof one) {
+            memcpy(one, p, len);
+            one[len] = 0;
+            if (run_home_read(one, why, sizeof why)) return wrong(why, " (from SLUICE_AGENT_HOME_READ)");
+        }
+        p += len + (p[len] == ':');
     }
     if (!theme_known(theme)) return wrong("the theme must be dark, light or auto, not ", theme);
     if (!prompt) {
@@ -279,9 +308,11 @@ int main(int argc, char **argv) {
                                .theme = theme,
                                .ascii = ascii,
                                .tool_rounds = (int)tool_rounds,
-                               .approval_delay_ms = (int)delay};
-        allowlist_free(rules);
+                               .approval_delay_ms = (int)delay,
+                               .allow = rules,
+                               .command_seconds = (int)seconds};
         const int rc = ui_run(&cfg);
+        allowlist_free(rules);
         settings_free(&st);
         return rc ? EXIT_SERVER : EXIT_DONE;
     }

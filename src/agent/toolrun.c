@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 #include "paths.h"
+#include "run.h"
+#include "term.h"
 #include "tools.h"
 #include "yyjson.h"
 
@@ -24,8 +26,14 @@ static const char declared_only[] =
     "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},"
     "\"new_string\":{\"type\":\"string\"},\"why\":{\"type\":\"string\",\"description\":\"The reason for the change, in plain "
     "English, for the user.\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}},"
-    "{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run a command in the project folder.\","
-    "\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}";
+    "{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"description\":\"Run a command in the project folder, in a "
+    "sandbox: only the project is writable. Give command (a command line) or argv (its words). Commands outside the user's "
+    "list need the user's approval; sudo and the like are never run.\",\"parameters\":{\"type\":\"object\",\"properties\":"
+    "{\"command\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"why\":{\"type\":"
+    "\"string\",\"description\":\"The reason, in plain English, for the user.\"},\"user_bus\":{\"type\":\"boolean\","
+    "\"description\":\"The command must talk to the user's services (systemctl --user, the session bus). The user is asked "
+    "separately.\"},\"system_bus\":{\"type\":\"boolean\",\"description\":\"The command must talk to the system bus "
+    "(system services). The user is asked separately.\"}}}}}";
 
 char *agent_tools_json(void) {
     char *read_file = agent_read_tool_json("read_file"), *search = agent_read_tool_json("search"), *out = NULL;
@@ -119,7 +127,7 @@ static void call_free(tool_call *c) {
 }
 
 static void title_of(const tool_call *c, char *out, size_t n) {
-    const char *path = tool_arg(c, "path"), *text = tool_arg(c, "text"), *command = tool_arg(c, "command");
+    const char *path = tool_arg(c, "path"), *text = tool_arg(c, "text"), *typed = tool_arg(c, "command");
     if (!strcmp(c->name, "read_file"))
         snprintf(out, n, "Read%s%.250s", path ? " " : "", path ? path : "");
     else if (!strcmp(c->name, "search"))
@@ -127,7 +135,7 @@ static void title_of(const tool_call *c, char *out, size_t n) {
     else if (!strcmp(c->name, "edit_file"))
         snprintf(out, n, "Edit%s%.250s", path ? " " : "", path ? path : "");
     else
-        snprintf(out, n, "%.60s%s%.200s", c->name, path || command ? " " : "", path ? path : command ? command : "");
+        snprintf(out, n, "%.60s%s%.200s", c->name, path || typed ? " " : "", path ? path : typed ? typed : "");
 }
 
 static void begin(tool_outcome *out) {
@@ -235,7 +243,8 @@ static void describe(const tool_call *c, const char *result, tool_outcome *out) 
 void tool_outcome_free(tool_outcome *out) {
     free(out->result);
     free(out->details);
-    out->result = out->details = NULL;
+    free(out->command);
+    out->result = out->details = out->command = NULL;
 }
 
 // the user's no: the model gets the reason, the card shows it
@@ -394,15 +403,239 @@ static void run_read(const tool_call *c, const tool_env *env, tool_outcome *out)
     free(result);
 }
 
+// ---- commands
+
+// every character can be seen as what it is: no controls but line ends and tabs, no marks that reorder or hide
+static int can_be_shown(const char *line) {
+    char *clean = term_clean(line, strlen(line), 1, 0);
+    int ok = clean && !strcmp(clean, line);
+    free(clean);
+    for (const unsigned char *p = (const unsigned char *)line; ok && *p; p++) {
+        if (p[0] == 0xc2 && p[1] == 0xad) ok = 0;                                   // soft hyphen
+        if (p[0] == 0xe2 && p[1] == 0x80 && p[2] >= 0x8b && p[2] <= 0x8d) ok = 0;   // zero width space, joiners
+        if (p[0] == 0xe2 && p[1] == 0x81 && p[2] >= 0xa0 && p[2] <= 0xa4) ok = 0;   // word joiner, invisible operators
+        if (p[0] == 0xef && p[1] == 0xbb && p[2] == 0xbf) ok = 0;                   // zero width no-break space
+        if (p[0] == 0xf3 && p[1] == 0xa0) ok = 0;                                   // tag characters
+    }
+    return ok;
+}
+
+// The words of argv as one line that reads back as the same words.
+static char *quoted(yyjson_val *argv) {
+    size_t size = 1, i, max;
+    yyjson_val *w;
+    yyjson_arr_foreach(argv, i, max, w) {
+        if (!yyjson_is_str(w) || strlen(yyjson_get_str(w)) != yyjson_get_len(w)) return NULL;
+        size += 4 * yyjson_get_len(w) + 3;
+    }
+    char *out = malloc(size), *p = out;
+    if (!out) return NULL;
+    yyjson_arr_foreach(argv, i, max, w) {
+        const char *s = yyjson_get_str(w);
+        const int plain = *s && strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:@%+,=-") == strlen(s) &&
+                          (i || !strchr(s, '='));
+        if (i) *p++ = ' ';
+        if (plain) {
+            p = stpcpy(p, s);
+            continue;
+        }
+        *p++ = '\'';
+        for (; *s; s++) {
+            if (*s == '\'')
+                p = stpcpy(p, "'\\''");
+            else
+                *p++ = *s;
+        }
+        *p++ = '\'';
+    }
+    *p = 0;
+    return out;
+}
+
+// Which buses the words of a line speak of: a program that talks to them, and --user, --session or --system in the same
+// command of the line. A look at words only; what gets at a bus some other way fails in the sandbox.
+static void services_named(const char *line, int *user, int *system_bus) {
+    static const struct {
+        const char *name;
+        int user_by_default;
+    } programs[] = {{"systemctl", 0}, {"busctl", 0},    {"loginctl", 0},    {"hostnamectl", 0}, {"timedatectl", 0},
+                    {"localectl", 0}, {"gdbus", 0},     {"dbus-send", 1},   {"nmcli", 0},       {"notify-send", 1}};
+    static const char breaks[] = " \t<>`$\"'={}", ends[] = ";|&()\n";
+    for (const char *p = line; *p;) {
+        const size_t part = strcspn(p, ends);
+        int found = -1, said_user = 0, said_system = 0;
+        for (const char *w = p; w < p + part;) {
+            w += strspn(w, breaks);
+            size_t n = strcspn(w, breaks);
+            if (w + n > p + part) n = w < p + part ? (size_t)(p + part - w) : 0;
+            if (!n) break;
+            const char *name = w;
+            for (const char *q = w; q < w + n; q++)
+                if (*q == '/') name = q + 1;
+            const size_t len = (size_t)(w + n - name);
+            for (size_t i = 0; i < sizeof programs / sizeof *programs; i++)
+                if (strlen(programs[i].name) == len && !strncmp(name, programs[i].name, len)) found = (int)i;
+            said_user |= (n == 6 && !strncmp(w, "--user", 6)) || (n == 9 && !strncmp(w, "--session", 9));
+            said_system |= n == 8 && !strncmp(w, "--system", 8);
+            w += n;
+        }
+        if (found >= 0) {
+            const int to_user = said_user || (!said_system && programs[found].user_by_default);
+            *user |= to_user;
+            *system_bus |= said_system || !to_user;
+        }
+        p += part + (p[part] != 0);
+    }
+}
+
+typedef struct {
+    const tool_env *env;
+    char *p;
+    size_t n, cap;
+} gathered;
+
+static void gather(void *user, const char *data, size_t len) {
+    gathered *g = user;
+    if (g->n + len + 1 > g->cap) {
+        const size_t cap = 2 * (g->n + len) + 1024;
+        char *p = realloc(g->p, cap);
+        if (!p) return;
+        g->p = p;
+        g->cap = cap;
+    }
+    memcpy(g->p + g->n, data, len);
+    g->n += len;
+    g->p[g->n] = 0;
+}
+
+static int gather_stop(void *user) {
+    const gathered *g = user;
+    return g->env->stop(g->env->user);
+}
+
+static void execute(const command *cmd, int user_bus, int system_bus, const tool_env *env, tool_outcome *out) {
+    gathered g = {.env = env};
+    run_options opt = {.approved = cmd->cls == CMD_ASK || user_bus || system_bus, .grant_user_bus = user_bus,
+                       .grant_system_bus = system_bus, .timeout_s = env->command_seconds,
+                       .output = gather, .stop = gather_stop, .user = &g};
+    run_result res;
+    char err[600];
+    env->running(env->user, cmd->line);
+    const long long start = now_ms();
+    if (command_run(cmd, &opt, &res, err, sizeof err)) {
+        fail(out, err);
+    } else {
+        out->ran = 1;
+        out->ms = (long)(now_ms() - start);
+        out->exit_code = res.exit_code;
+        out->signal = res.signal;
+        out->timed_out = res.timed_out;
+        out->cancelled = res.cancelled;
+        out->granted_user_bus = res.granted_user_bus;
+        out->granted_system_bus = res.granted_system_bus;
+        out->bytes = res.bytes;
+        out->failed = res.exit_code != 0;
+        out->details = as_text(g.p ? g.p : "", g.n);
+        char head[160];
+        if (res.cancelled)
+            snprintf(head, sizeof head, "error: cancelled by the user; the command was killed");
+        else if (res.timed_out)
+            snprintf(head, sizeof head, "error: the command was ended after %d s, its time limit", env->command_seconds);
+        else if (res.signal && res.exit_code < 0)
+            snprintf(head, sizeof head, "ended by signal %d", res.signal);
+        else
+            snprintf(head, sizeof head, "exit code %d", res.exit_code);
+        const size_t size = strlen(head) + (out->details ? strlen(out->details) : 0) + 2;
+        if ((out->result = malloc(size))) snprintf(out->result, size, "%s\n%s", head, out->details ? out->details : "");
+    }
+    free(g.p);
+}
+
+static void run_command_call(const char *arguments, const tool_env *env, tool_outcome *out) {
+    snprintf(out->title, sizeof out->title, "run_command");
+    yyjson_doc *d = yyjson_read(arguments, strlen(arguments), 0);
+    yyjson_val *root = yyjson_doc_get_root(d);
+    yyjson_val *line = yyjson_obj_get(root, "command"), *argv = yyjson_obj_get(root, "argv");
+    yyjson_val *why = yyjson_obj_get(root, "why");
+    int want_user = yyjson_get_bool(yyjson_obj_get(root, "user_bus")),
+        want_system = yyjson_get_bool(yyjson_obj_get(root, "system_bus"));
+    char *text = NULL;
+    const char *bad = NULL;
+    if (*arguments && !yyjson_is_obj(root))
+        bad = "the arguments are not a JSON object";
+    else if (line && argv)
+        bad = "run_command takes a command or argv, not both";
+    else if (yyjson_is_str(line) && strlen(yyjson_get_str(line)) == yyjson_get_len(line) && *yyjson_get_str(line))
+        text = strdup(yyjson_get_str(line));
+    else if (yyjson_is_arr(argv) && yyjson_arr_size(argv))
+        text = quoted(argv);
+    if (!bad && !text) bad = "run_command needs a command (text) or argv (a list of words), without zero bytes";
+    if (yyjson_is_str(why)) snprintf(out->why, sizeof out->why, "%s", yyjson_get_str(why));
+    yyjson_doc_free(d);
+    command cmd = {0};
+    if (!bad && strlen(text) > COMMAND_MAX) bad = "the command is too long to be shown for approval; it was not run";
+    if (!bad && !can_be_shown(text)) bad = "the command holds characters that cannot be shown as they are; it was not run";
+    if (!bad && command_classify(text, env->allow, &cmd)) bad = "memory is short";
+    if (bad) {
+        fail(out, bad);
+        free(text);
+        return;
+    }
+    out->command = text;
+    snprintf(out->title, sizeof out->title, "Ran %.250s", text);
+    if (cmd.cls == CMD_ELEVATED || cmd.cls == CMD_SECRET) {
+        out->elevated = cmd.cls == CMD_ELEVATED;
+        char said[600];
+        snprintf(said, sizeof said, "not run: %s", cmd.why);
+        fail(out, said);
+        snprintf(out->title, sizeof out->title, "Not run: %.250s", text);
+        command_free(&cmd);
+        return;
+    }
+    // what the words speak of, and what the model asks for; a marked pattern has its own channel already
+    services_named(text, &want_user, &want_system);
+    if (cmd.cls == CMD_ALLOWED && cmd.user_bus) want_user = 0;
+    if (cmd.cls == CMD_ALLOWED && cmd.system_bus) want_system = 0;
+    tool_question q = {.path = agent_project(), .why = out->why, .diff = text, .folder = ""};
+    char reason[500] = "";
+    tool_answer a = ANSWER_YES;
+    int give_user = 0, give_system = 0;
+    if (cmd.cls == CMD_ASK) {
+        q.kind = QUESTION_COMMAND;
+        a = env->ask(env->user, &q, reason, sizeof reason);
+        out->approved = a == ANSWER_YES;
+    }
+    if (a == ANSWER_YES && (want_user || want_system)) {  // a step of its own: the yes above does not give it
+        q.kind = QUESTION_SYSTEM;
+        q.user_bus = want_user;
+        q.system_bus = want_system;
+        a = env->ask(env->user, &q, reason, sizeof reason);
+        if (a == ANSWER_YES) give_user = want_user, give_system = want_system;  // exactly what was named
+        if (a == ANSWER_WITHOUT) a = ANSWER_YES;
+    }
+    if (a == ANSWER_YES) {
+        execute(&cmd, give_user, give_system, env, out);
+    } else {
+        snprintf(out->title, sizeof out->title, "Not run: %.250s", text);
+        if (a == ANSWER_NO)
+            rejected(out, "the command; it was not run", reason);
+        else
+            fail(out, "cancelled by the user; the command was not run");
+    }
+    command_free(&cmd);
+}
+
 void tool_run(const char *name, const char *arguments, const tool_env *env, tool_outcome *out) {
     begin(out);
+    if (!strcmp(name, "run_command")) {
+        run_command_call(arguments, env, out);
+        return;
+    }
     tool_call c;
     const char *bad = to_call(name, arguments, &c);
     if (c.name) title_of(&c, out->title, sizeof out->title);
     char why[300];
-    if (!strcmp(name, "run_command")) {
-        fail(out, "run_command is not available yet in this version of sluice-agent; nothing was done");
-    } else if (strcmp(name, "read_file") && strcmp(name, "search") && strcmp(name, "edit_file")) {
+    if (strcmp(name, "read_file") && strcmp(name, "search") && strcmp(name, "edit_file")) {
         snprintf(why, sizeof why, "unknown tool '%.60s'. The tools are read_file, search, edit_file and run_command", name);
         fail(out, why);
     } else if (bad) {

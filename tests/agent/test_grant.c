@@ -60,7 +60,7 @@ typedef struct {
     const char *tool;  // "read_file" or "search" (for "inside" or what else the files hold)
     const char *path;  // a leading '@' stands for the project folder
     expect want;
-    const char *gives;  // RUN: the result holds this
+    const char *gives;  // the result holds this (RUN), or says this (REFUSE, if given)
 } row;
 
 static void call(const char *tool, const char *root, const char *path, tool_grants *grants, tool_outcome *o) {
@@ -83,7 +83,7 @@ static void table(const char *name, const char *root, tool_grants *grants, const
         const expect got = asked ? ASK : o.failed ? REFUSE : RUN;
         const char *result = o.result ? o.result : "";
         const int ok = got == r->want && grants->n == before && !strstr(result, SECRET) &&
-                       (r->want != RUN || strstr(result, r->gives));
+                       (!r->gives || strstr(result, r->gives));
         checks++;
         if (!ok) failures++;
         printf("%s %-12s %-9s %-26s want %-6s got %-6s %.60s\n", ok ? "ok  " : "FAIL", name, r->tool, r->path, words[r->want],
@@ -189,7 +189,7 @@ int main(int argc, char **argv) {
         {"read_file", ".conf/to-other", ASK, NULL},
         {"read_file", ".conf/to-plain", RUN, "inside plain"},
         {"read_file", ".conf/to-outside", REFUSE, NULL},
-        {"read_file", ".conf/to-secret", REFUSE, NULL},
+        {"read_file", ".conf/to-secret", REFUSE, "secret files are never read"},
         {"read_file", "into", RUN, "inside a"},  // from elsewhere into the folder: it is a file of the folder
         {"read_file", ".other/into", RUN, "inside a"},
         {"search", "into-folder", RUN, "inside a"},
@@ -197,9 +197,9 @@ int main(int argc, char **argv) {
         {"read_file", ".conf/.git/x", REFUSE, NULL},
         {"search", ".conf/.git", REFUSE, NULL},
         {"read_file", ".conf/sub/.GIT/x", REFUSE, NULL},
-        {"read_file", ".conf/key.pem", REFUSE, NULL},
-        {"read_file", ".conf/.env", REFUSE, NULL},
-        {"search", ".conf/key.pem", REFUSE, NULL},
+        {"read_file", ".conf/key.pem", REFUSE, "secret files are never read"},
+        {"read_file", ".conf/.env", REFUSE, "secret files are never read"},
+        {"search", ".conf/key.pem", REFUSE, "secret files are never read"},
     };
     tool_grants grants = {0};
     grant(root, ".conf/a.txt", ".conf", &grants);

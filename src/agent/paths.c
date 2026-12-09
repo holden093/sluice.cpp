@@ -164,10 +164,12 @@ static int cover_dir(secret_walk *w, const char *dir, const char *rel, int deepe
 
 int agent_secrets_each(void (*fn)(void *user, const char *path, int is_dir), void *user) {
     secret_walk w = {.fn = fn, .user = user};
-    const char *home = getenv("HOME");
-    if (home && home[0] == '/') {
-        secret_walk top = w;
-        if (cover_dir(&top, home, "", 0)) return -1;
-    }
     return cover_dir(&w, tools_root(), "", 1);
 }
+
+int agent_secrets_under(const char *dir, const char *rel, void (*fn)(void *user, const char *path, int is_dir), void *user) {
+    secret_walk w = {.fn = fn, .user = user};
+    return cover_dir(&w, dir, rel, 1);
+}
+
+int agent_secret_name(const char *rel) { return (need_of_rel(rel) & TA_SECRET) != 0; }

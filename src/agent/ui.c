@@ -13,6 +13,7 @@
 #include "client.h"
 #include "paths.h"
 #include "request.h"
+#include "run.h"
 #include "screen.h"
 #include "term.h"
 #include "toolrun.h"
@@ -62,6 +63,14 @@ typedef struct {
         char *draft;   // what was in the input box before the reason was typed
     } gate;
     char *modal;  // the text of the viewer, or NULL
+    int searching;  // the viewer takes the text to search for
+    char find[120];
+    struct {
+        time_t when;
+        char how[96];  // how it ended, and whether it was allowed or approved
+        char *line;
+    } *ran;  // the commands of this session
+    size_t n_ran;
     char modal_title[400];
     long long drawn_at, escape_at;
     char note_text[MAX_NOTE + 8];  // the reason typed for a no
@@ -85,7 +94,15 @@ static void draw(ui *u) {
     u->v.input = u->input ? u->input : "";
     u->v.cursor = u->cursor;
     // what the keys do now, the most needed first; "Ctrl+D quit" only where Ctrl+D does quit
-    u->v.hint = u->gate.noting  ? "Enter send the note\nEsc back"
+    char viewer[200];
+    snprintf(viewer, sizeof viewer, "%s%.120s%s", u->searching ? "search: " : u->v.modal_missed ? "not found: " : "",
+             u->searching || u->v.modal_missed ? u->find : "",
+             u->searching ? "\nEnter find\nEsc cancel" : u->v.modal_missed ? "\nq back\n/ search" : "q back\n/ search\nn next\nPgUp/PgDn scroll");
+    const int unread = u->gate.open && u->v.watch >= 0 && !u->v.seen;
+    u->v.hint = u->modal && u->v.modal_plain ? viewer
+                : unread && now_ms() - u->gate.shown_at >= u->cfg->approval_delay_ms
+                    ? "Scroll up to read all of it\nCtrl+C stop\nPgUp/PgDn"
+                : u->gate.noting  ? "Enter send the note\nEsc back"
                 : u->gate.open && now_ms() - u->gate.shown_at < u->cfg->approval_delay_ms
                     ? "Keys are ignored for a moment\nCtrl+C stop"
                 : u->gate.open ? "Waiting for your answer\nCtrl+C stop\nPgUp/PgDn scroll"
@@ -94,11 +111,13 @@ static void draw(ui *u) {
                 : u->len      ? "Enter send\nAlt+Enter new line\nPgUp/PgDn scroll"
                               : "Ctrl+D quit\nEnter send\nAlt+Enter new line\nEsc t thinking\nPgUp/PgDn scroll";
     size_t len;
+    const int seen = u->v.seen, missed = u->v.modal_missed;
     char *frame = view_frame(&u->v, width, height, &len);
     if (frame) term_wr(frame, len);
     free(frame);
-    u->dirty = 0;
+    u->dirty = seen != u->v.seen || missed != u->v.modal_missed;  // the hint then says something else
     u->drawn_at = now_ms();
+    u->v.hint = NULL;  // it may point into this frame's buffer
 }
 
 // ---- the input box
@@ -251,7 +270,11 @@ static void send_notes(ui *u);
 static void close_modal(ui *u) {
     free(u->modal);
     u->modal = NULL;
-    u->v.modal_text = u->v.modal_title = NULL;
+    u->v.modal_text = u->v.modal_title = u->v.modal_find = NULL;
+    u->v.modal_plain = u->v.modal_missed = u->v.modal_seek = 0;
+    u->v.modal_hit = -1;
+    u->searching = 0;
+    *u->find = 0;
     u->dirty = 1;
 }
 
@@ -286,7 +309,7 @@ static int scroll_key(ui *u, term_key_kind k, const term_key *tk) {
 
 // what /changes and Ctrl+G show
 static void show_changes(ui *u) {
-    const size_t n = u->edits ? edit_n_changes(u->edits) : 0, size = 80 + (n + u->grants.n) * (PATH_MAX + 120);
+    const size_t n = u->edits ? edit_n_changes(u->edits) : 0, size = 120 + (n + u->grants.n) * (PATH_MAX + 120) + u->n_ran * 400;
     char *text = malloc(size);
     if (!text) return;
     size_t at = 0;
@@ -308,7 +331,64 @@ static void show_changes(ui *u) {
         at += (size_t)snprintf(text + at, size - at, " %-8s %s/  hidden folder, read without asking  %s\n", "allowed",
                                u->grants.g[i].folder, when);
     }
-    open_modal(u, "Files changed in this session", text);
+    for (size_t i = 0; i < u->n_ran && at < size; i++) {
+        char when[16] = "";
+        struct tm tm;
+        if (localtime_r(&u->ran[i].when, &tm)) strftime(when, sizeof when, "%H:%M:%S", &tm);
+        at += (size_t)snprintf(text + at, size - at, " %s  %s  %.*s\n", when, u->ran[i].how,
+                               (int)(strcspn(u->ran[i].line, "\n") < 240 ? strcspn(u->ran[i].line, "\n") : 240), u->ran[i].line);
+    }
+    open_modal(u, "Changes and commands of this session", text);
+    u->v.modal_plain = 1;
+}
+
+// the output of the lowest command card on the screen, else of the last one
+static void show_output(ui *u) {
+    long at = -1;
+    for (int row = u->v.shown_n - 1; row >= 0 && at < 0; row--) {
+        const long i = u->v.shown[row];
+        if (i >= 0 && u->v.e[i].kind == ENTRY_TOOL && u->v.e[i].output) at = i;
+    }
+    for (long i = (long)u->v.n - 1; i >= 0 && at < 0; i--)
+        if (u->v.e[i].kind == ENTRY_TOOL && u->v.e[i].output) at = i;
+    if (at < 0) {
+        note(u, TONE_WARN, "no command has been run in this session");
+        return;
+    }
+    const entry *e = &u->v.e[at];
+    open_modal(u, e->title ? e->title : "", strdup(e->text ? e->text : ""));
+    u->v.modal_plain = 1;
+}
+
+// the keys of the viewer that are not scrolling: q closes; in plain text / searches and n goes on
+static void viewer_key(ui *u, term_key_kind k, const term_key *tk) {
+    if (u->searching) {
+        const size_t n = strlen(u->find);
+        if (k == TK_CHAR && tk->cp >= 0x20 && tk->cp < 0x7f && n + 1 < sizeof u->find) {
+            u->find[n] = (char)tk->cp;
+            u->find[n + 1] = 0;
+        } else if (k == TK_BACKSPACE && n) {
+            u->find[n - 1] = 0;
+        } else if (k == TK_ENTER) {
+            u->searching = 0;
+            u->v.modal_find = u->find;
+            u->v.modal_seek = *u->find ? 1 : 0;
+        }
+        return;
+    }
+    if (k == TK_CHAR && (tk->cp | 0x20) == 'q') {
+        close_modal(u);
+    } else if (k == TK_CHAR && tk->cp == '/' && u->v.modal_plain) {
+        u->searching = 1;
+        *u->find = 0;
+        u->v.modal_find = NULL;
+        u->v.modal_missed = 0;
+        u->v.modal_hit = -1;
+    } else if (k == TK_CHAR && tk->cp == 'n' && u->v.modal_find) {
+        u->v.modal_seek = 2;
+    } else {
+        scroll_key(u, k, tk);
+    }
 }
 
 // ---- the keys of an approval card
@@ -379,8 +459,12 @@ static void gate_key(ui *u, term_key_kind k, const term_key *tk) {
         if (c == 'q') close_modal(u);
         return;
     }
+    // what cannot be seen as a whole is not approved
+    if ((c == 'a' || c == 'w') && u->v.watch >= 0 && !u->v.seen) return;
     if (c == 'a') {
         answer(u, ANSWER_YES);
+    } else if (c == 'w' && u->gate.kind == ASK_SYSTEM) {
+        answer(u, ANSWER_WITHOUT);
     } else if (c == 'r') {
         answer(u, ANSWER_NO);
     } else if (c == 'f' && u->gate.kind == ASK_READ && u->gate.card >= 0 && u->v.e[u->gate.card].note &&
@@ -405,9 +489,8 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
         return;
     }
     if (u->modal) {
-        if (k == TK_CHAR && (tk->cp | 0x20) == 'q') close_modal(u);
-        else if (k == TK_CTRL_C) close_modal(u), stop_reply(u);
-        else scroll_key(u, k, tk);
+        if (k == TK_CTRL_C) close_modal(u), stop_reply(u);
+        else viewer_key(u, k, tk);
         return;
     }
     if (u->pasting) {  // everything between the paste marks is text
@@ -501,6 +584,11 @@ static int read_keys(ui *u, int wait_ms) {
             u->escape_at = 0;
             continue;
         }
+        if (head[0] == 0x0f && !u->pasting) {  // Ctrl+O: the output of a command
+            term_discard(1);
+            if (!u->gate.open) show_output(u), u->dirty = 1;
+            continue;
+        }
         if (head[0] == 0x07 && !u->pasting) {  // Ctrl+G, which the decoder does not know: the changes
             term_discard(1);
             if (!u->gate.open) show_changes(u), u->dirty = 1;
@@ -520,6 +608,8 @@ static int read_keys(ui *u, int wait_ms) {
                         end_note(u);
                     else
                         close_modal(u);
+                } else if (u->searching) {
+                    u->searching = 0;
                 } else if (u->modal) {
                     close_modal(u);
                 } else {
@@ -727,6 +817,8 @@ static tool_answer wait_answer(ui *u, long card, ask_kind kind) {
     u->escape_at = 0;
     *u->note_text = 0;
     u->v.follow = 1;
+    u->v.watch = kind == ASK_COMMAND || kind == ASK_SYSTEM ? card : -1;
+    u->v.seen = 0;
     u->gate.shown_at = now_ms();
     draw(u);
     tcflush(STDIN_FILENO, TCIFLUSH);  // the keys not yet read,
@@ -749,6 +841,7 @@ static tool_answer wait_answer(ui *u, long card, ask_kind kind) {
     if (u->gate.noting) end_note(u);
     close_modal(u);
     u->gate.open = 0;
+    u->v.watch = -1;
     u->pasting = 0;
     u->dirty = 1;
     return u->gate.answered ? u->gate.answer : ANSWER_CANCELLED;
@@ -756,18 +849,123 @@ static tool_answer wait_answer(ui *u, long card, ask_kind kind) {
 
 static tool_answer ask_user(void *user, const tool_question *q, char *reason, size_t n) {
     ui *u = user;
-    const ask_kind kind = q->kind == QUESTION_EDIT ? ASK_EDIT : ASK_READ;
-    if (!view_add_ask(&u->v, kind, q->path, kind == ASK_READ ? q->folder : q->why, q->diff, q->creates, q->hidden,
-                      (long)q->added, (long)q->removed))
-        return ANSWER_CANCELLED;  // what cannot be shown is not approved
-    u->asked = (long)u->v.n - 1;
+    const ask_kind kind = q->kind == QUESTION_EDIT      ? ASK_EDIT
+                          : q->kind == QUESTION_READ    ? ASK_READ
+                          : q->kind == QUESTION_COMMAND ? ASK_COMMAND
+                                                        : ASK_SYSTEM;
+    const char *second = kind == ASK_READ ? q->folder : q->why;
+    // the second question about a call takes the place of the first card
+    if (u->asked >= 0) {
+        view_settle(&u->v.e[u->asked], "", NULL, 0, 0, 0, -1, "");
+        entry *e = &u->v.e[u->asked];
+        e->kind = ENTRY_ASK;
+        e->ask = kind;
+        free(e->title);
+        free(e->note);
+        e->title = strdup(q->path);
+        e->note = strdup(second);
+        entry_append(e, q->diff, strlen(q->diff));
+    } else {
+        if (!view_add_ask(&u->v, kind, q->path, second, q->diff, q->creates, q->hidden, (long)q->added, (long)q->removed))
+            return ANSWER_CANCELLED;  // what cannot be shown is not approved
+        u->asked = (long)u->v.n - 1;
+    }
+    u->v.e[u->asked].channels = (q->user_bus ? CHANNEL_USER : 0) | (q->system_bus ? CHANNEL_SYSTEM : 0);
     const tool_answer a = wait_answer(u, u->asked, kind);
     snprintf(reason, n, "%s", u->note_text);
     return a;
 }
 
+// the first line of a command, cut for a card
+static void short_of(const char *line, char *out, size_t n) {
+    size_t len = strcspn(line, "\n");
+    const int cut = len > 160 || line[len];
+    if (len > 160) {
+        len = 160;
+        while (len && ((unsigned char)line[len] & 0xc0) == 0x80) len--;
+    }
+    snprintf(out, n, "%.*s%s", (int)len, line, cut ? "..." : "");
+}
+
+static void command_runs(void *user, const char *line) {
+    ui *u = user;
+    char name[200], title[240];
+    short_of(line, name, sizeof name);
+    snprintf(title, sizeof title, "Running %s", name);
+    if (u->asked >= 0)
+        view_settle(&u->v.e[u->asked], title, NULL, 2, 0, 0, -1, "");
+    else if (view_add_card(&u->v, title, NULL, 2, 0, 0, -1, "", 0))
+        u->asked = (long)u->v.n - 1;
+    u->v.follow = 1;
+    draw(u);
+}
+
+static void remember_command(ui *u, const tool_outcome *o) {
+    void *grown = realloc(u->ran, (u->n_ran + 1) * sizeof *u->ran);
+    if (!grown) return;
+    u->ran = grown;
+    char end[40];
+    if (o->cancelled)
+        snprintf(end, sizeof end, "stopped");
+    else if (o->timed_out)
+        snprintf(end, sizeof end, "timed out");
+    else if (o->exit_code < 0)
+        snprintf(end, sizeof end, "signal %d", o->signal);
+    else
+        snprintf(end, sizeof end, "exit %d", o->exit_code);
+    u->ran[u->n_ran].when = time(NULL);
+    const char *opened = o->granted_user_bus && o->granted_system_bus ? ", user and system bus"
+                         : o->granted_user_bus                          ? ", user bus"
+                         : o->granted_system_bus                        ? ", system bus"
+                                                                        : "";
+    snprintf(u->ran[u->n_ran].how, sizeof u->ran[u->n_ran].how, "%s  %s%s", end, o->approved ? "approved" : "allowlisted", opened);
+    if ((u->ran[u->n_ran].line = strdup(o->command))) u->n_ran++;
+}
+
+// the card of a command: how it ended, how long it took, how much it wrote
+static void command_card(ui *u, const tool_outcome *o) {
+    char name[200], title[460], end[80];
+    short_of(o->command, name, sizeof name);
+    const char *dot = glyph(G_DOT, u->v.look.ascii);
+    if (o->ran) {
+        if (o->cancelled)
+            snprintf(end, sizeof end, "stopped");
+        else if (o->timed_out)
+            snprintf(end, sizeof end, "time limit of %d s", u->cfg->command_seconds);
+        else if (o->exit_code < 0)
+            snprintf(end, sizeof end, "signal %d", o->signal);
+        else
+            snprintf(end, sizeof end, "exit %d", o->exit_code);
+        snprintf(title, sizeof title, "Ran %s %s %s %s %.2f s %s %zu bytes", name, dot, end, dot, (double)o->ms / 1000, dot,
+                 o->bytes);
+        remember_command(u, o);
+    } else {
+        snprintf(title, sizeof title, "Not run: %s", name);
+    }
+    const char *shown = o->ran ? (o->details && *o->details ? o->details : "(no output)\n") : o->result ? o->result : "";
+    const int failed = o->failed != 0;
+    if (u->asked >= 0)
+        view_settle(&u->v.e[u->asked], title, o->ran ? NULL : o->note, failed, 0, 0, -1, shown);
+    else
+        view_add_card(&u->v, title, o->ran ? NULL : o->note, failed, 0, 0, -1, shown, strlen(shown));
+    const long at = u->asked >= 0 ? u->asked : (long)u->v.n - 1;
+    if (at >= 0) u->v.e[at].output = o->ran;
+    u->asked = -1;
+    u->dirty = 1;
+}
+
 // the card of what was done: the approval card, if there was one, becomes it
 static void add_card(ui *u, const tool_outcome *o) {
+    if (o->elevated) {  // not a result to fold away: the command stays there to be copied
+        view_add_ask(&u->v, ASK_ELEVATED, agent_project(), o->why, o->command, 0, 0, 0, 0);
+        u->asked = -1;
+        u->dirty = 1;
+        return;
+    }
+    if (o->command) {
+        command_card(u, o);
+        return;
+    }
     char title[460];
     if (o->wrote)
         snprintf(title, sizeof title, "%.300s (+%zu / -%zu lines %s /undo to revert)", o->title, o->added, o->removed,
@@ -864,7 +1062,8 @@ static int run_calls(ui *u, const char *refuse) {
             tool_skip(call->name, call->arguments, "cancelled by the user", &o);
         else {
             draw(u);
-            const tool_env env = {.stop = pump, .ask = ask_user, .edits = u->edits, .grants = &u->grants, .user = u};
+            const tool_env env = {.stop = pump, .ask = ask_user, .edits = u->edits, .grants = &u->grants, .user = u,
+                                  .allow = u->cfg->allow, .command_seconds = u->cfg->command_seconds, .running = command_runs};
             tool_run(call->name, call->arguments, &env, &o);
         }
         add_card(u, &o);
@@ -897,6 +1096,8 @@ static void send_message(ui *u) {
                 u->v.look = look_detect(name, u->cfg->ascii);
             else
                 note(u, TONE_WARN, "/theme takes dark, light or auto");
+        } else if (!strcmp(u->input, "/output")) {
+            show_output(u);
         } else if (!strcmp(u->input, "/changes")) {
             show_changes(u);
         } else if (!strcmp(u->input, "/undo")) {
@@ -904,7 +1105,7 @@ static void send_message(ui *u) {
             undo(u);
             return;
         } else {
-            note(u, TONE_WARN, "unknown command (/quit, /undo, /changes, /theme)");
+            note(u, TONE_WARN, "unknown command (/quit, /undo, /changes, /output, /theme)");
         }
         set_input(u, "");
         return;
@@ -1007,6 +1208,14 @@ int ui_run(const ui_config *cfg) {
     if (!(u.edits = edit_session_open(agent_project(), why, sizeof why))) note(&u, TONE_ERR, why);
     u.v.project = agent_project();  // only now: opening the session sets the project again, and frees the old name
 
+    if ((u.v.net_off = run_network_off())) note(&u, TONE_WARN, "Commands run with " NET_OFF ".");
+    u.v.home_read = run_home_listed();
+    if (*u.v.home_read) {  // also for the commands that get no card
+        char line[2200];
+        snprintf(line, sizeof line, "Commands can read in your home: %s", u.v.home_read);
+        note(&u, TONE_WARN, line);
+    }
+
     term_init();
     const int slot = term_restore_register();
     // leave the alternate screen however the program ends: mouse reports off, cursor shown
@@ -1039,6 +1248,8 @@ int ui_run(const ui_config *cfg) {
     while (u.n_talk) forget_last(&u);
     free(u.tools);
     free(u.undone);
+    for (size_t i = 0; i < u.n_ran; i++) free(u.ran[i].line);
+    free(u.ran);
     for (size_t i = 0; i < u.grants.n; i++) free(u.grants.g[i].folder);
     if (u.edits) edit_session_close(u.edits);
     close_modal(&u);

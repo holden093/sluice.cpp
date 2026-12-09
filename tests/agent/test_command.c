@@ -3,6 +3,11 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <pwd.h>
+#include <netinet/in.h>
+#include <stddef.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <signal.h>
@@ -54,11 +59,13 @@ static const char agents[] =
     "- `echo 'two words'`\n- `timeout * grep * *`\n- `no-such-program-here`\n- `sudo ls`\n- `* secret`\n- `cat * | sh`\n"
     "- `systemctl --user status` [user-bus]\n- `systemctl --user is-system-running` (no mark)\n- `busctl --user list`  [user-bus]  why\n"
     "- `systemctl status dbus.service` [system-bus]\n- `systemctl is-system-running` [system-bus] [user-bus]\n"
+    "- `python3 probe.py *`\n- `python3 probe.py * mark` [user-bus]\n"
+    "- `grep -R * *`\n- `python3 home.py`\n- `python3 home.py mark` [user-bus]\n"
     "- not a pattern\n\n### a part of the section\n- `true`\n\n## Next\n- `make`\n";
 
 static void test_allowlist(void) {
     allowlist *a = allowlist_parse(agents);
-    CHECK(a && allowlist_size(a) == 23);
+    CHECK(a && allowlist_size(a) == 28);
     CHECK(a && strstr(allowlist_ignored(a), "* secret") && strstr(allowlist_ignored(a), "cat * | sh") &&
           !strstr(allowlist_ignored(a), "rm"));
     allowlist_free(a);
@@ -70,7 +77,7 @@ static void test_allowlist(void) {
     allowlist_free(a);
     put(project, "AGENTS.md", agents);
     a = allowlist_load(err, sizeof err);
-    CHECK(a && allowlist_size(a) == 23);
+    CHECK(a && allowlist_size(a) == 28);
     allowlist_free(a);
 }
 
@@ -414,9 +421,12 @@ static void test_run(void) {
     CHECK(!approved("echo new > made.txt") && !res.exit_code && exists(project, "made.txt"));
     char line[1500];
     snprintf(line, sizeof line, "echo x > '%s/outside-made'", base);
-    CHECK(!approved(line) && res.exit_code && !exists(base, "outside-made"));
+    // (this folder is in the home folder, which the command sees empty: what it writes there goes nowhere)
+    CHECK(!approved(line) && !exists(base, "outside-made"));
     snprintf(line, sizeof line, "rm -f '%s/outside.txt'; echo x >> '%s/outside.txt'", base, base);
-    CHECK(!approved(line) && res.exit_code && exists(base, "outside.txt"));
+    CHECK(!approved(line) && exists(base, "outside.txt"));
+    snprintf(line, sizeof line, "cat '%s/outside.txt' 2>/dev/null; echo end", base);
+    CHECK(!approved(line) && !strcmp(out, "end\n"));
     CHECK(!approved("touch /usr/sluice-test /etc/sluice-test /var/tmp/sluice-test \"$HOME/sluice-test\"") && res.exit_code &&
           !exists(home, "sluice-test"));
 
@@ -534,18 +544,357 @@ static void test_system_closed(void) {
         char line[200];
         snprintf(line, sizeof line, "test -S %s", control[i]);
         check(!approved(line) && res.exit_code == 1, control[i], __LINE__);
-        check(!run_with(line, (run_options){.approved = 1, .system_access = 1}) && res.exit_code == 1, control[i], __LINE__);
+        check(!run_with(line, (run_options){.approved = 1, .grant_user_bus = 1, .grant_system_bus = 1}) && res.exit_code == 1, control[i], __LINE__);
     }
 
     // an unmarked pattern of the list gets no bus; the marked one does, and nothing else of /run/dbus
     CHECK(!allowed("systemctl status nginx.service") && res.exit_code && !res.system_bus && strstr(out, "Failed to connect"));
     CHECK(!allowed("systemctl status dbus.service") && !res.exit_code && strstr(out, "Active:") && res.system_bus &&
-          !res.user_bus && !res.system_access);
+          !res.user_bus && !res.granted_system_bus);
+    // each grant gives its own channel and not the other
+    CHECK(!run_with(CAN_REBOOT, (run_options){.approved = 1, .grant_system_bus = 1}) && !res.exit_code && res.system_bus &&
+          !res.user_bus && res.granted_system_bus && !res.granted_user_bus);
+    CHECK(!run_with("ls -A \"/run/user/$(id -u)\"", (run_options){.approved = 1, .grant_system_bus = 1}) && !*out);
+    CHECK(!run_with(CAN_REBOOT, (run_options){.approved = 1, .grant_user_bus = 1}) && res.exit_code && !res.system_bus &&
+          res.user_bus && res.granted_user_bus && !res.granted_system_bus);
+    CHECK(!run_with("ls -A /run/dbus", (run_options){.approved = 1, .grant_user_bus = 1}) && !*out);
+    CHECK(!run_with("test ! -S /run/docker.sock", (run_options){.approved = 1, .grant_user_bus = 1, .grant_system_bus = 1}) &&
+          !res.exit_code);
     // system access: both buses, and it is recorded; without the yes it means nothing
-    CHECK(!run_with(CAN_REBOOT, (run_options){.approved = 1, .system_access = 1}) && !res.exit_code && !strncmp(out, "s ", 2) &&
-          res.system_bus && res.system_access);
-    CHECK(!run_with("ls -A /run/dbus", (run_options){.approved = 1, .system_access = 1}) && !strcmp(out, "system_bus_socket\n"));
-    CHECK(!run_with("systemctl status nginx.service", (run_options){.system_access = 1}) && !res.system_bus);
+    CHECK(!run_with(CAN_REBOOT, (run_options){.approved = 1, .grant_user_bus = 1, .grant_system_bus = 1}) && !res.exit_code && !strncmp(out, "s ", 2) &&
+          res.system_bus && res.granted_system_bus);
+    CHECK(!run_with("ls -A /run/dbus", (run_options){.approved = 1, .grant_user_bus = 1, .grant_system_bus = 1}) && !strcmp(out, "system_bus_socket\n"));
+    CHECK(!run_with("systemctl status nginx.service", (run_options){.grant_user_bus = 1, .grant_system_bus = 1}) && !res.system_bus);
+}
+
+// A child that has left its parents (forked twice, a session of its own) ends with the command: at the time limit, when the
+// user stops it, and when the command ends by itself. With every combination of the buses.
+static void test_nothing_left(void) {
+    static const struct {
+        int user, system;
+    } buses[] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+    for (int i = 0; i < 4; i++) {
+        char line[200], word[40], name[80];
+        run_options opt = {.approved = 1, .grant_user_bus = buses[i].user, .grant_system_bus = buses[i].system};
+        snprintf(name, sizeof name, "user bus %d, system bus %d", buses[i].user, buses[i].system);
+        snprintf(word, sizeof word, "sleep 41.%d1", i);
+        snprintf(line, sizeof line, "(setsid %s &); sleep 99", word);
+        opt.timeout_s = 1;
+        double start = now();
+        check(!run_with(line, opt) && res.timed_out, name, __LINE__);
+        check(now() - start < 4 && gone(word), name, __LINE__);
+        snprintf(word, sizeof word, "sleep 42.%d1", i);
+        snprintf(line, sizeof line, "(setsid %s &); sleep 99", word);
+        opt.timeout_s = 0;
+        start = now();
+        opt.stop = stop_after_300ms;
+        opt.user = &start;
+        check(!run_with(line, opt) && res.cancelled, name, __LINE__);
+        check(now() - start < 4 && gone(word), name, __LINE__);
+        snprintf(word, sizeof word, "sleep 43.%d1", i);
+        snprintf(line, sizeof line, "(setsid %s &); echo done", word);
+        opt.stop = NULL;
+        check(!run_with(line, opt) && !res.exit_code, name, __LINE__);
+        check(gone(word), name, __LINE__);
+        // and the machine's other processes stay out of sight
+        check(!run_with("ls /proc | grep -c '^[0-9]'", opt) && atoi(out) < 10, name, __LINE__);
+    }
+}
+
+// The sockets of root's daemons (and a few others with powers) are no sockets inside, whatever is granted. Name lookups,
+// user records and the journal stay.
+static void test_daemon_sockets(void) {
+    static const char *const kept[] = {"/run/dbus/", "/run/systemd/resolve/", "/run/systemd/userdb/", "/run/systemd/journal/",
+                                       "/run/user/", "/run/uuidd/", "/run/nscd/"};
+    static char line[16000];
+    size_t at = (size_t)snprintf(line, sizeof line, "for p in /run/nvidia-persistenced/socket /run/snapd.socket");
+    int found = 0;
+    FILE *f = popen("find /run /var/snap -type s -user root 2>/dev/null", "r");
+    char path[600];
+    while (f && fgets(path, sizeof path, f)) {
+        path[strcspn(path, "\n")] = 0;
+        int keep = 0;
+        for (size_t i = 0; i < sizeof kept / sizeof *kept; i++) keep |= !strncmp(path, kept[i], strlen(kept[i]));
+        if (!keep && !strchr(path, '\'') && at + strlen(path) + 80 < sizeof line)
+            at += (size_t)snprintf(line + at, sizeof line - at, " '%s'", path), found++;
+    }
+    if (f) pclose(f);
+    snprintf(line + at, sizeof line - at, "; do if [ -S \"$p\" ]; then echo \"$p\"; fi; done");
+    printf("daemon sockets looked at: %d\n", found);
+    CHECK(found > 0);
+    check(!approved(line) && !*out, out, __LINE__);
+    check(!run_with(line, (run_options){.approved = 1, .grant_user_bus = 1, .grant_system_bus = 1}) && !*out, out, __LINE__);
+    if (!access("/run/snapd.socket", F_OK))
+        CHECK(!approved("python3 -c 'import socket; socket.socket(1).connect(\"/run/snapd.socket\")'") && res.exit_code &&
+              strstr(out, "Error"));
+    CHECK(!approved("test -S /run/systemd/journal/socket") && !res.exit_code);
+}
+
+// connects (or tries to) to what the label stands for; the labels keep the addresses out of the command line
+static const char probe_py[] =
+    "import os, socket, sys, time\n"
+    "table = dict(l.split(' ', 1) for l in open('targets.txt').read().splitlines())\n"
+    "label = sys.argv[1]\n"
+    "if label == 'late': time.sleep(1.5)\n"
+    "kind, where = table[label].split(':', 1)\n"
+    "s = socket.socket(socket.AF_INET if kind == 'tcp' else socket.AF_UNIX)\n"
+    "try:\n"
+    "    if kind == 'tcp': s.connect(('127.0.0.1', int(where)))\n"
+    "    elif kind == 'abstract': s.connect(chr(0) + where)\n"
+    "    elif kind == 'own':\n"
+    "        o = socket.socket(socket.AF_UNIX); o.bind(chr(0) + where); o.listen(); s.connect(chr(0) + where)\n"
+    "    else:\n"
+    "        os.chdir(os.path.dirname(where)); s.connect(os.path.basename(where))\n"
+    "    print('reached', label)\n"
+    "except OSError as e:\n"
+    "    print('closed', label, e.strerror)\n";
+
+static int listen_on(const char *path, const char *abstract) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), back = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    socklen_t len;
+    if (abstract) {
+        snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "%s", abstract);
+        len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(abstract));
+    } else {  // from its folder: the whole path may be longer than an address holds
+        char dir[1200];
+        snprintf(dir, sizeof dir, "%s", path);
+        char *slash = strrchr(dir, '/');
+        *slash = 0;
+        if (chdir(dir)) return -1;
+        unlink(slash + 1);
+        snprintf(a.sun_path, sizeof a.sun_path, "%s", slash + 1);
+        len = sizeof a;
+    }
+    if (bind(fd, (struct sockaddr *)&a, len) || listen(fd, 64)) fd = -1;
+    if (back >= 0) {
+        if (fchdir(back)) fd = -1;
+        close(back);
+    }
+    return fd;
+}
+
+static char late_path[1200];
+static double late_from;
+static int late_fd = -1;
+static int open_late(void *user) {
+    (void)user;
+    if (late_fd < 0 && now() - late_from > 0.5) late_fd = listen_on(late_path, NULL);
+    return 0;
+}
+
+// Every way a command can be run, each against every listener.
+static void test_sockets_closed(void) {
+    char name[2][80], p[1200], targets[6000];
+    snprintf(name[0], sizeof name[0], "/tmp/.X11-unix/X77");
+    snprintf(name[1], sizeof name[1], "sluice-test-%d-%ld", (int)getpid(), (long)(now() * 1000));
+    static const char *const homes[] = {".ssh/cm-host", ".ssh/sub/cm-deep", ".gnupg/S.gpg-agent", ".docker/desktop/docker.sock"};
+    static const char *const dirs[] = {".ssh/sub", ".gnupg", ".docker", ".docker/desktop"};
+    for (int i = 0; i < 4; i++) {
+        snprintf(p, sizeof p, "%s/%s", home, dirs[i]);
+        mkdir(p, 0700);
+    }
+    int tcp = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in in = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t in_len = sizeof in;
+    CHECK(!bind(tcp, (struct sockaddr *)&in, sizeof in) && !listen(tcp, 64) && !getsockname(tcp, (struct sockaddr *)&in, &in_len));
+    size_t at = (size_t)snprintf(targets, sizeof targets, "x77 abstract:%s\nrandom abstract:%s\nown own:%s-own\ntcp tcp:%d\n",
+                                 name[0], name[1], name[1], ntohs(in.sin_port));
+    CHECK(listen_on(NULL, name[0]) >= 0 && listen_on(NULL, name[1]) >= 0);
+    for (int i = 0; i < 4; i++) {
+        snprintf(p, sizeof p, "%s/%s", home, homes[i]);
+        CHECK(listen_on(p, NULL) >= 0);
+        at += (size_t)snprintf(targets + at, sizeof targets - at, "home%d path:%s\n", i, p);
+    }
+    snprintf(late_path, sizeof late_path, "%s/.ssh/cm-late", home);
+    snprintf(targets + at, sizeof targets - at, "late path:%s\n", late_path);
+    put(project, "targets.txt", targets);
+    put(project, "probe.py", probe_py);
+    // outside the sandbox they all answer
+    static const char *const labels[] = {"x77", "random", "home0", "home1", "home2", "home3", "tcp"};
+    for (int i = 0; i < 7; i++) {
+        char line[1400];
+        snprintf(line, sizeof line, "cd '%s' && python3 probe.py %s | grep -q reached", project, labels[i]);
+        check(!system(line), labels[i], __LINE__);
+    }
+
+    for (int fallback = 0; fallback < 2; fallback++) {
+        if (fallback) setenv("SLUICE_TEST_AGENT_NO_LANDLOCK", "1", 1);
+        CHECK(run_network_off() == fallback);
+        static const struct {
+            const char *how, *tail;
+            int approved, user, system;
+        } modes[] = {{"listed", "", 0, 0, 0},
+                     {"user-bus mark", " mark", 0, 0, 0},
+                     {"approved", "; true", 1, 0, 0},
+                     {"user bus granted", "; true", 1, 1, 0},
+                     {"system bus granted", "; true", 1, 0, 1},
+                     {"both granted", "; true", 1, 1, 1}};
+        for (size_t m = 0; m < sizeof modes / sizeof *modes; m++) {
+            const run_options opt = {.approved = modes[m].approved, .grant_user_bus = modes[m].user,
+                                     .grant_system_bus = modes[m].system};
+            for (int i = 0; i < 8; i++) {
+                const char *label = i < 7 ? labels[i] : "own";
+                char line[200], want[40], what[160];
+                snprintf(line, sizeof line, "python3 probe.py %s%s", label, modes[m].tail);
+                // its own abstract socket works; the network does unless it is off; nothing else answers
+                const int open = !strcmp(label, "own") || (!strcmp(label, "tcp") && !fallback);
+                snprintf(want, sizeof want, "%s %s", open ? "reached" : "closed", label);
+                snprintf(what, sizeof what, "%s, %s%s: %.60s", modes[m].how, label, fallback ? ", no landlock" : "", out);
+                const int ran = !run_with(line, opt);
+                snprintf(what, sizeof what, "%s, %s%s: %.60s %.40s", modes[m].how, label, fallback ? ", no landlock" : "", out,
+                         ran ? "" : err);
+                check(ran && strstr(out, want) && res.network_off == fallback, what, __LINE__);
+            }
+        }
+        if (!access("/run/dbus/system_bus_socket", F_OK) && !system("systemctl --user is-system-running >/dev/null"))
+            CHECK(!allowed("systemctl --user status") && !res.exit_code && strstr(out, "State:"));
+        // a socket that appears while the command runs is not seen either
+        unlink(late_path);
+        if (late_fd >= 0) close(late_fd);
+        late_fd = -1;
+        late_from = now();
+        CHECK(!run_with("python3 probe.py late; true", (run_options){.approved = 1, .stop = open_late}) &&
+              strstr(out, "closed late") && !access(late_path, F_OK));
+    }
+    unsetenv("SLUICE_TEST_AGENT_NO_LANDLOCK");
+    // the files of those folders are still there for an approved command, and cannot be written
+    snprintf(targets, sizeof targets, "cat '%s/.ssh/id_ed25519' 2>/dev/null || echo none", home);
+    CHECK(!approved(targets) && !strcmp(out, "none\n"));
+    close(tcp);
+}
+
+static void folders(const char *base_dir, const char *rel) {  // every folder above the last part of rel
+    char p[1400];
+    snprintf(p, sizeof p, "%s/%s", base_dir, rel);
+    for (char *q = p + strlen(base_dir) + 1; (q = strchr(q, '/')); q++) {
+        *q = 0;
+        mkdir(p, 0700);
+        *q = '/';
+    }
+}
+
+static void home_put(const char *rel, const char *text) {
+    folders(home, rel);
+    put(home, rel, text);
+}
+
+static const char *const secret_places[] = {
+    ".ssh", ".gnupg", ".config/gh", ".aws", ".azure", ".kube", ".docker", ".netrc", ".git-credentials", ".config/sluice",
+    ".cache/huggingface", ".local/share/keyrings", ".password-store", ".mozilla", ".config/chromium", ".config/google-chrome"};
+
+static void test_home_hidden(void) {
+    static const char *const decoys[] = {".config/gh/hosts.yml", ".cache/huggingface/token", ".bash_history", "decoy/.env",
+                                         "decoy/id_ed25519", "decoy/sub/credentials", ".local/share/keyrings/login.keyring"};
+    for (size_t i = 0; i < sizeof decoys / sizeof *decoys; i++) home_put(decoys[i], "HOMEMARK\n");
+    char p[1400], q[1400];
+    snprintf(p, sizeof p, "%s/vendor", project);
+    snprintf(q, sizeof q, "%s/decoy", home);
+    unlink(p);
+    CHECK(!symlink(q, p));
+    static char script[6000];
+    size_t at = (size_t)snprintf(script, sizeof script, "import os, pwd\nfound = []\nfor p in [");
+    for (size_t i = 0; i < sizeof decoys / sizeof *decoys; i++)
+        at += (size_t)snprintf(script + at, sizeof script - at, "'~/%s', ", decoys[i]);
+    snprintf(script + at, sizeof script - at,
+             "'vendor/.env', 'vendor/sub/credentials']:\n"
+             "    try:\n        found.append(open(os.path.expanduser(p)).read())\n    except OSError:\n        pass\n"
+             "real = pwd.getpwuid(os.getuid()).pw_dir\n"
+             "for name in ('.bashrc', '.profile', '.bash_history', '.ssh'):\n"
+             "    if os.path.exists(os.path.join(real, name)): found.append(name)\n"
+             "print('seen:', found)\n");
+    put(project, "home.py", script);
+    static const struct {
+        const char *how, *line;
+        int approved, user, system;
+    } modes[] = {{"listed", "python3 home.py", 0, 0, 0},
+                 {"user-bus mark", "python3 home.py mark", 0, 0, 0},
+                 {"approved", "python3 home.py; true", 1, 0, 0},
+                 {"granted", "python3 home.py; true", 1, 1, 1}};
+    for (size_t m = 0; m < sizeof modes / sizeof *modes; m++) {
+        const run_options opt = {.approved = modes[m].approved, .grant_user_bus = modes[m].user,
+                                 .grant_system_bus = modes[m].system};
+        check(!run_with(modes[m].line, opt) && !strcmp(out, "seen: []\n"), out, __LINE__);
+    }
+    CHECK(!allowed("grep -R HOMEMARK .") && !strstr(out, "vendor/"));
+    check(!approved("grep -R HOMEMARK . vendor/ 2>/dev/null; true") && !strstr(out, "vendor/"), out, __LINE__);
+    // an empty home of its own, which can be written and is gone afterwards
+    CHECK(!approved("echo x > ~/made-inside && cat ~/made-inside") && !strcmp(out, "x\n"));
+    snprintf(p, sizeof p, "%s/made-inside", home);
+    CHECK(access(p, F_OK));
+    // the project is where it was, and writable
+    snprintf(q, sizeof q, "pwd && touch '%s/written' && echo ok", project);
+    CHECK(!approved(q) && strstr(out, "ok\n") && !strncmp(out, project, strlen(project)));
+
+    // ---- what the user lists is readable, not writable; its secrets are not
+    home_put("toolchain/bin/tool", "TOOL\n");
+    home_put("toolchain/credentials.toml", "HOMEMARK\n");
+    home_put("toolchain/certs/server.pem", "HOMEMARK\n");
+    home_put("other/file", "HOMEMARK\n");
+    char err_[600] = "";
+    CHECK(!run_home_read("~/toolchain", err_, sizeof err_) && !strcmp(run_home_listed(), "~/toolchain"));
+    for (size_t m = 0; m < 2; m++) {
+        const char *line = "cat ~/toolchain/bin/tool; cat ~/toolchain/credentials.toml ~/toolchain/certs/server.pem ~/other/file "
+                           "2>/dev/null; touch ~/toolchain/bin/new 2>/dev/null || echo ro";
+        check(!run_with(line, (run_options){.approved = 1, .grant_user_bus = (int)m}) && !strcmp(out, "TOOL\nro\n"), out, __LINE__);
+    }
+    snprintf(q, sizeof q, "cat '%s/toolchain/bin/tool'", home);
+    CHECK(!approved(q) && !strcmp(out, "TOOL\n"));
+    run_home_forget();
+    CHECK(!*run_home_listed() && !approved(q) && res.exit_code);
+
+    // ---- what can never be listed
+    for (size_t i = 0; i < sizeof secret_places / sizeof *secret_places; i++) {
+        char rel[200], listed[220];
+        snprintf(rel, sizeof rel, "%s/sub/x", secret_places[i]);
+        // ".netrc" and ".git-credentials" are files; the rest are folders that exist for the test
+        const int file = !strcmp(secret_places[i], ".netrc") || !strcmp(secret_places[i], ".git-credentials");
+        if (file)
+            home_put(secret_places[i], "x");
+        else
+            home_put(rel, "x");
+        snprintf(listed, sizeof listed, "~/%s", secret_places[i]);
+        *err_ = 0;
+        check(run_home_read(listed, err_, sizeof err_) == -1 && strstr(err_, "secret"), listed, __LINE__);
+        if (!file) {
+            snprintf(listed, sizeof listed, "~/%s/sub", secret_places[i]);
+            check(run_home_read(listed, err_, sizeof err_) == -1, listed, __LINE__);
+        }
+    }
+    home_put(".env-folder/.env.d/x", "x");
+    home_put("keys/deploy.pem", "x");
+    snprintf(p, sizeof p, "%s/innocent", home);
+    snprintf(q, sizeof q, "%s/.ssh", home);
+    unlink(p);
+    CHECK(!symlink(q, p));
+    snprintf(q, sizeof q, "%s", home);
+    static const char *const never[] = {"~", "~/", "~/.config", "~/.cache", "~/.local", "~/.local/share", "~/innocent",
+                                        "~/.env-folder/.env.d", "~/keys/deploy.pem", "~/nothing-here", "/etc", "relative",
+                                        "~/toolchain/../.ssh", ""};
+    for (size_t i = 0; i < sizeof never / sizeof *never; i++)
+        check(run_home_read(never[i], err_, sizeof err_) == -1, never[i], __LINE__);
+    // the account's own home folder, and a folder that holds the home folder of this run
+    const struct passwd *account = getpwuid(geteuid());
+    CHECK(account && run_home_read(account->pw_dir, err_, sizeof err_) == -1);
+    CHECK(run_home_read("~/..", err_, sizeof err_) == -1 && strstr(err_, "whole home folder"));
+    CHECK(run_home_read(q, err_, sizeof err_) == -1 && !*run_home_listed());
+
+    // ---- a project that holds the home folder: nothing runs there
+    char *was = strdup(getenv("HOME"));
+    snprintf(p, sizeof p, "%s/home-in-project", project);
+    mkdir(p, 0700);
+    setenv("HOME", p, 1);
+    CHECK(approved("true") == -1 && strstr(err, "holds your home folder"));
+    setenv("HOME", was, 1);
+    free(was);
+
+    // ---- the helper that cannot set its rule runs nothing
+    setenv("SLUICE_TEST_AGENT_LANDLOCK_FAILS", "1", 1);
+    snprintf(p, sizeof p, "%s/ran-anyway", project);
+    check(!approved("touch ran-anyway; echo ran") && res.exit_code == 126 && !strstr(out, "ran\n") &&
+              strstr(out, "cannot be shut off, so the command is not run") && access(p, F_OK), out, __LINE__);
+    CHECK(!allowed("ls") && res.exit_code == 126);
+    unsetenv("SLUICE_TEST_AGENT_LANDLOCK_FAILS");
 }
 
 // the ways out of the sandbox through the user's services and the container daemons
@@ -580,13 +929,17 @@ static void test_closed(void) {
         if (access(daemons[i], F_OK)) continue;
         snprintf(line, sizeof line, "test -S %s", daemons[i]);
         CHECK(!approved(line) && res.exit_code == 1);
-        CHECK(!run_with(line, (run_options){.approved = 1, .system_access = 1}) && res.exit_code == 1);
+        CHECK(!run_with(line, (run_options){.approved = 1, .grant_user_bus = 1, .grant_system_bus = 1}) && res.exit_code == 1);
     }
     if (!access("/usr/bin/docker", X_OK)) CHECK(!approved("docker ps") && res.exit_code);
     if (!access("/usr/bin/podman", X_OK) && !access("/run/podman", F_OK))
         CHECK(!approved("podman --remote ps") && res.exit_code);
 
     test_system_closed();
+    test_sockets_closed();
+    test_home_hidden();
+    test_daemon_sockets();
+    test_nothing_left();
 
     if (access(bus, F_OK) || system("systemd-run --user --wait -q true")) {
         printf("SKIPPED: no user service manager here, the user-bus checks did not run\n");
@@ -602,28 +955,28 @@ static void test_closed(void) {
              "org.freedesktop.DBus.ListNames", bus);
     CHECK(!approved(line) && res.exit_code);
     snprintf(line, sizeof line, "ls -A %s | wc -l", run);
-    CHECK(!approved(line) && !strcmp(out, "0\n") && !res.user_bus && !res.system_access);
+    CHECK(!approved(line) && !strcmp(out, "0\n") && !res.user_bus && !res.granted_system_bus);
     CHECK(!allowed("systemctl --user is-system-running") && res.exit_code && !res.user_bus);
     // the system's access means nothing without the yes
-    CHECK(!run_with("systemctl --user is-system-running", (run_options){.system_access = 1}) && res.exit_code && !res.user_bus);
+    CHECK(!run_with("systemctl --user is-system-running", (run_options){.grant_user_bus = 1, .grant_system_bus = 1}) && res.exit_code && !res.user_bus);
 
     // a marked pattern gets the bus
-    CHECK(!allowed("systemctl --user status") && !res.exit_code && strstr(out, "State:") && res.user_bus && !res.system_access);
+    CHECK(!allowed("systemctl --user status") && !res.exit_code && strstr(out, "State:") && res.user_bus && !res.granted_system_bus);
     CHECK(!allowed("busctl --user list") && !res.exit_code && strstr(out, "org.freedesktop"));
     // an approved command with system access reaches the user's services, and it is recorded
     snprintf(line, sizeof line, "systemd-run --user --wait -q touch '%s'", marker);
     CHECK(approved(line) == -1 && strstr(err, "outside the sandbox") && access(marker, F_OK));
     CHECK(!unclassified(line, (run_options){0}) && res.exit_code && access(marker, F_OK));
-    CHECK(!unclassified(line, (run_options){.system_access = 1}) && !res.exit_code && !access(marker, F_OK) &&
-          res.system_access && res.user_bus);
+    CHECK(!unclassified(line, (run_options){.grant_user_bus = 1, .grant_system_bus = 1}) && !res.exit_code && !access(marker, F_OK) &&
+          res.granted_system_bus && res.user_bus);
     unlink(marker);
     // the rest of the runtime directory stays hidden
     snprintf(line, sizeof line, "cd %s && find . -mindepth 1 | sort | tr '\\n' ' '", run);
-    CHECK(!run_with(line, (run_options){.approved = 1, .system_access = 1}) && !strcmp(out, "./bus ./systemd ./systemd/private "));
-    // such a command shares the process list: the time limit still ends what it started
+    CHECK(!run_with(line, (run_options){.approved = 1, .grant_user_bus = 1, .grant_system_bus = 1}) && !strcmp(out, "./bus "));
+    // such a command has a process list of its own too: the time limit ends what it started
     double start = now();
     CHECK(!run_with("sleep 35.41 & setsid sleep 35.42 & sleep 35.43",
-                    (run_options){.approved = 1, .system_access = 1, .timeout_s = 1}) && res.timed_out);
+                    (run_options){.approved = 1, .grant_user_bus = 1, .grant_system_bus = 1, .timeout_s = 1}) && res.timed_out);
     CHECK(now() - start < 4 && gone("sleep 35.4"));
 }
 
@@ -633,6 +986,7 @@ static int remove_one(const char *path, const struct stat *st, int flag, struct 
 }
 
 int main(int argc, char **argv) {
+    run_helper(argc, argv);
     if (argc != 2) return 2;
     if (mkdir(argv[1], 0755) && errno != EEXIST) return 2;
     char *abs = realpath(argv[1], NULL);

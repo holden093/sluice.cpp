@@ -555,6 +555,135 @@ static void test_ask_flood(void) {
     view_free(&v);
 }
 
+static void test_commands(void) {
+    view v;
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    v.look = (look){24, 0, 0};
+    view_add_ask(&v, ASK_COMMAND, "/home/me/project", "To see.", "ls -la |\nwc -l", 0, 0, 0, 0);
+    char *f = frame_of(&v, 100, 30, "command-colour");
+    CHECK(says(f, "Run a command") && says(f, "ls -la |") && says(f, "wc -l") && says(f, "Why: To see.") &&
+          says(f, "Folder: /home/me/project") && says(f, "Sandbox: ") && says(f, "[A] approve and run  [R] reject"));
+    CHECK(has(f, "38;2;224;169;109"));
+    free(f);
+    view_free(&v);
+
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    v.look = (look){24, 0, 0};
+    entry *access_card = view_add_ask(&v, ASK_SYSTEM, "/p", "", "systemctl status x", 0, 0, 0, 0);
+    CHECK(access_card != NULL);
+    if (access_card) access_card->channels = CHANNEL_SYSTEM;
+    f = frame_of(&v, 100, 30, "system-colour");
+    CHECK(says(f, "asks for the system bus") && says(f, "reboot or suspend") && !says(f, "session bus"));
+    CHECK(says(f, "processes started through the bus run outside the sandbox"));
+    free(f);
+    if (access_card) access_card->channels = CHANNEL_USER, rows_free(&access_card->made);
+    f = frame_of(&v, 100, 30, "system-user");
+    CHECK(says(f, "asks for the user's services") && says(f, "session bus") && !says(f, "system bus"));
+    free(f);
+    if (access_card) access_card->channels = CHANNEL_USER | CHANNEL_SYSTEM, rows_free(&access_card->made);
+    f = frame_of(&v, 100, 30, "system-both");
+    CHECK(says(f, "asks for the user's services and the system bus") && says(f, "session bus"));
+    free(f);
+    if (access_card) access_card->channels = CHANNEL_SYSTEM, rows_free(&access_card->made);
+    f = frame_of(&v, 100, 30, NULL);
+    CHECK(says(f, "[SYSTEM ACCESS]") && says(f, "system bus") && says(f, "[A] grant access and run") &&
+          says(f, "[W] run without it") && says(f, "[R] do not run") && has(f, "38;2;224;122;122") &&
+          !has(f, "38;2;224;169;109"));
+    free(f);
+    v.look = (look){0, 0, 0};
+    f = frame_of(&v, 100, 30, "system-no-colour");
+    CHECK(has(f, "\x1b[0;1;7m[SYSTEM ACCESS]"));
+    free(f);
+    view_free(&v);
+
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    v.look = (look){24, 0, 0};
+    view_add_ask(&v, ASK_ELEVATED, "/p", "root is needed", "sudo id", 0, 0, 0, 0);
+    f = frame_of(&v, 100, 30, "elevated-colour");
+    CHECK(says(f, "[ELEVATED] Not run") && says(f, "sudo id") && says(f, "Why: root is needed") && !says(f, "[A]") &&
+          !says(f, "[R]") && has(f, "38;2;224;122;122"));
+    free(f);
+    view_free(&v);
+
+    // the watched card: seen once its first row has been on the screen
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    static char big[8000];
+    for (int i = 0; i < 200; i++) snprintf(big + strlen(big), sizeof big - strlen(big), "part%d \n", i);
+    view_add_ask(&v, ASK_COMMAND, "/p", "", big, 0, 0, 0, 0);
+    v.watch = 0;
+    f = frame_of(&v, 80, 24, NULL);
+    CHECK(!v.seen && says(f, "[R] reject") && !says(f, "Run a command"));
+    free(f);
+    view_scroll(&v, -10000);
+    f = frame_of(&v, 80, 24, NULL);
+    CHECK(v.seen);
+    free(f);
+
+    // a search in plain text goes to the line, and on, and round
+    static const char text[] = "one\ntwo needle\nthree\nfour\nfive\nsix NEEDLE\nseven\neight\nnine\nten\neleven\ntwelve\n";
+    v.modal_title = "t";
+    v.modal_text = text;
+    v.modal_plain = 1;
+    v.modal_find = "needle";
+    v.modal_seek = 1;
+    v.modal_top = 0;
+    f = frame_of(&v, 80, 8, NULL);
+    CHECK(v.modal_top == 1 && !v.modal_missed && !v.modal_seek);
+    free(f);
+    v.modal_seek = 2;
+    f = frame_of(&v, 80, 8, NULL);
+    CHECK(v.modal_top == 5);
+    free(f);
+    v.modal_seek = 2;
+    f = frame_of(&v, 80, 8, NULL);
+    CHECK(v.modal_top == 1);
+    free(f);
+    v.modal_find = "zebra";
+    v.modal_seek = 1;
+    f = frame_of(&v, 80, 8, NULL);
+    CHECK(v.modal_top == 1 && v.modal_missed);
+    free(f);
+    v.modal_text = NULL;
+    view_free(&v);
+}
+
+static void test_network_off(void) {
+    view v;
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    v.look = (look){24, 0, 0};
+    view_add_ask(&v, ASK_COMMAND, "/p", "", "true", 0, 0, 0, 0);
+    char *f = frame_of(&v, 100, 30, NULL);
+    CHECK(says(f, "the network is on") && !says(f, "network off") && says(f, "your home folder is hidden"));
+    free(f);
+    view_free(&v);
+    view_init(&v);
+    v.input = "";
+    v.hint = "h";
+    v.look = (look){24, 0, 0};
+    v.net_off = 1;
+    v.home_read = "~/.cargo, ~/.rustup";
+    view_add_ask(&v, ASK_COMMAND, "/p", "", "true", 0, 0, 0, 0);
+    entry *e = view_add_ask(&v, ASK_SYSTEM, "/p", "", "true", 0, 0, 0, 0);
+    if (e) e->channels = CHANNEL_USER;
+    f = frame_of(&v, 100, 60, "network-off");
+    const char *first = f ? strstr(f, "network off: kernel lacks Landlock") : NULL;
+    CHECK(first && strstr(first + 10, "network off: kernel lacks Landlock") && !says(f, "the network is on"));
+    const char *shown = f ? strstr(f, "~/.cargo, ~/.rustup") : NULL;
+    CHECK(shown && strstr(shown + 5, "~/.cargo, ~/.rustup"));
+    free(f);
+    view_free(&v);
+}
+
 static void test_widths(void) {
     view v;
     fill(&v);
@@ -663,6 +792,8 @@ int main(int argc, char **argv) {
     test_cards();
     test_ask();
     test_ask_flood();
+    test_commands();
+    test_network_off();
     test_detect();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

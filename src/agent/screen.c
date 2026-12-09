@@ -43,6 +43,8 @@ static const struct {
 };
 
 static look current;  // of the layout at hand
+static int net_off;   // commands run without a network
+static const char *home_read;  // what of the home folder they can read
 
 void layout_look(const look *l) { current = *l; }
 
@@ -408,6 +410,7 @@ void view_init(view *v) {
     v->follow = 1;
     v->input = "";
     v->hint = "";
+    v->watch = v->modal_hit = -1;
 }
 
 void view_free(view *v) {
@@ -452,8 +455,8 @@ entry *view_add(view *v, entry_kind kind, const char *text, size_t len) {
 
 // The line of a card, and its result when open (at most CARD_LINES of it).
 static void card_rows(entry *e, int width) {
-    const int role = e->failed ? R_ERR : R_OK;
-    const char *mark = !current.colour ? (e->failed ? "[ERR]" : "[OK]") : G(e->failed ? G_FAIL : G_OK);
+    const int role = e->failed == 2 ? R_ACCENT : e->failed ? R_ERR : R_OK;
+    const char *mark = e->failed == 2 ? G(G_BUSY) : !current.colour ? (e->failed ? "[ERR]" : "[OK]") : G(e->failed ? G_FAIL : G_OK);
     cells l = {0};
     char part[64];
     add_cells(&l, G(e->open ? G_OPEN : G_CLOSED), strlen(G(e->open ? G_OPEN : G_CLOSED)), ROLE(R_SECOND));
@@ -516,9 +519,9 @@ static int visible_cells(const char *s) {
     return w;
 }
 
-// The rows of content between two bars: "│ content │".
-static void framed(rows *out, const rows *content, int width) {
-    const int amber = BOLD | ROLE(R_WARN), inner = width - 4;
+// The rows of content between two bars: "│ content │". role: the frame's colour.
+static void framed(rows *out, const rows *content, int width, int role) {
+    const int amber = BOLD | ROLE(role), inner = width - 4;
     for (size_t i = 0; i < content->n; i++) {
         str s = {0};
         put_style(&s, amber);
@@ -536,11 +539,11 @@ static void framed(rows *out, const rows *content, int width) {
     }
 }
 
-static void frame_edge(rows *out, int top, int width) {
+static void frame_edge(rows *out, int top, int width, int role) {
     // the code frame's corners, closed on the right
     const char *left = current.ascii ? "+" : top ? "┌" : "└", *right = current.ascii ? "+" : top ? "┐" : "┘";
     str s = {0};
-    put_style(&s, BOLD | ROLE(R_WARN));
+    put_style(&s, BOLD | ROLE(role));
     add_s(&s, left);
     for (int i = 2; i < width; i++) add_s(&s, G(G_RULE));
     add_s(&s, right);
@@ -588,7 +591,101 @@ static long diff_rows(rows *out, const char *text, size_t len, int width, size_t
     return left;
 }
 
+// the lines of a command, in full: nothing is cut
+static void command_lines(rows *out, const char *text, size_t len, int width, const char *indent) {
+    const char *at = text, *end = text + len, *p;
+    size_t n;
+    while (next_line(&at, end, &p, &n)) {
+        char *safe = safe_line(p, n);
+        cells l = {0};
+        if (safe) add_cells(&l, safe, strlen(safe), BOLD);
+        wrap(out, &l, width, indent, indent, 0);
+        free(l.c);
+        free(safe);
+    }
+}
+
+static void reason_of(rows *out, const char *why, int width) {  // the model's words may not push the rest off the screen
+    if (!why || !*why) why = "no reason given";
+    size_t n = strlen(why);
+    if (n > CARD_WHY) {
+        n = CARD_WHY;
+        while (n && ((unsigned char)why[n] & 0xc0) == 0x80) n--;
+    }
+    char shown[CARD_WHY + 8];
+    snprintf(shown, sizeof shown, "%.*s%s", (int)n, why, why[n] ? "..." : "");
+    paragraph(out, "Why: ", shown, width);
+}
+
+static void buttons(rows *out, const char *const *keys, size_t n, int inner) {
+    int need = 0;
+    for (size_t i = 0; i < n; i++) need += (int)strlen(keys[i]) + (i ? 2 : 0);
+    // beside each other if they fit and the window is not narrow
+    const int window = inner + 4 + (inner + 6 < NARROW_BELOW ? 2 : 4);
+    layout_buttons(out, keys, n, need <= inner ? window : 0);
+}
+
+static void heading(rows *out, const char *text, int role, int width) {
+    cells l = {0};
+    add_cells(&l, text, strlen(text), current.colour ? BOLD | ROLE(role) : BOLD | REVERSE);
+    wrap(out, &l, width, "", "", 0);
+    free(l.c);
+}
+
+// a command that waits for a yes, or for the access, or that is never run
+static void command_rows(entry *e, int width) {
+    const char *command = e->text ? e->text : "", *folder = e->title ? e->title : "";
+    rows r = {0};
+    if (e->ask == ASK_ELEVATED) {  // no frame and no indent: the command is there to be copied
+        heading(&e->made, "[ELEVATED] Not run: it asks for other rights", R_ERR, width);
+        reason_of(&e->made, e->note, width);
+        layout_plain(&e->made, "If you want it, run it yourself in your own terminal:", 53, width, "", "", "err");
+        command_lines(&e->made, command, e->len, width, "");
+        return;
+    }
+    const int system = e->ask == ASK_SYSTEM, role = system ? R_ERR : R_WARN, inner = width - 4;
+    const int both = (CHANNEL_USER | CHANNEL_SYSTEM), asked = e->channels;
+    heading(&r, !system ? (current.colour ? "Run a command" : "[ACTION REQUIRED] Run a command")
+                : asked == both        ? "[SYSTEM ACCESS] This command asks for the user's services and the system bus"
+                : asked & CHANNEL_USER ? "[SYSTEM ACCESS] This command asks for the user's services"
+                                       : "[SYSTEM ACCESS] This command asks for the system bus", role, inner);
+    command_lines(&r, command, e->len, inner, "  ");
+    reason_of(&r, e->note, inner);
+    if (system) {
+        if (asked & CHANNEL_USER)
+            paragraph(&r, "Opens: ", "the user's service manager and session bus. Through them a command can run anything as "
+                                     "you, outside the sandbox.", inner);
+        if (asked & CHANNEL_SYSTEM)
+            paragraph(&r, "Opens: ", "the system bus. Through it a command can ask the system to change things, and for a user "
+                                     "at this machine even to reboot or suspend it, without a password.", inner);
+        paragraph(&r, "Note: ", "processes started through the bus run outside the sandbox; Ctrl+C and the time limit do not "
+                               "end them.", inner);
+        if (net_off) paragraph(&r, "Sandbox: ", NET_OFF ".", inner);
+        if (home_read) paragraph(&r, "Readable in your home: ", home_read, inner);
+        static const char *const keys[] = {"[A] grant access and run", "[W] run without it", "[R] do not run",
+                                           "[N] reject with a note"};
+        buttons(&r, keys, 4, inner);
+    } else {
+        paragraph(&r, "Folder: ", folder, inner);
+        paragraph(&r, "Sandbox: ", net_off ? NET_OFF "; only the project folder is writable; your home folder is hidden; the "
+                                             "service buses and daemons are closed."
+                                           : "only the project folder is writable; your home folder is hidden; the network is on; "
+                                             "the service buses and daemons are closed.", inner);
+        if (home_read) paragraph(&r, "Readable in your home: ", home_read, inner);
+        static const char *const keys[] = {"[A] approve and run", "[R] reject", "[N] reject with a note"};
+        buttons(&r, keys, 3, inner);
+    }
+    frame_edge(&e->made, 1, width, role);
+    framed(&e->made, &r, width, role);
+    frame_edge(&e->made, 0, width, role);
+    rows_free(&r);
+}
+
 static void ask_rows(entry *e, int width, int height) {
+    if (e->ask == ASK_COMMAND || e->ask == ASK_SYSTEM || e->ask == ASK_ELEVATED) {
+        command_rows(e, width);
+        return;
+    }
     const int inner = width - 4;
     rows r = {0};
     const char *head = e->ask == ASK_UNDO  ? "Undo a change"
@@ -666,9 +763,9 @@ static void ask_rows(entry *e, int width, int height) {
     // beside each other if they fit and the window is not narrow
     const int window = width + (width + 2 < NARROW_BELOW ? 2 : 4);
     layout_buttons(&r, keys, n, need <= inner ? window : 0);
-    frame_edge(&e->made, 1, width);
-    framed(&e->made, &r, width);
-    frame_edge(&e->made, 0, width);
+    frame_edge(&e->made, 1, width, R_WARN);
+    framed(&e->made, &r, width, R_WARN);
+    frame_edge(&e->made, 0, width, R_WARN);
     rows_free(&r);
 }
 
@@ -967,11 +1064,65 @@ static void input_rows(const view *v, int width, rows *out, long *cursor_row, in
     } while (at < len);
 }
 
-// a diff or a list over the whole screen: a title, the lines from modal_top, the hint
+static int holds(const char *line, size_t n, const char *find) {
+    const size_t m = strlen(find);
+    for (size_t i = 0; m && i + m <= n; i++)
+        if (!strncasecmp(line + i, find, m)) return 1;
+    return 0;
+}
+
+// Plain text as rows; a search moves modal_top to the line of the next match, and that line is shown reversed.
+static void plain_rows(view *v, rows *r, int width) {
+    const char *text = v->modal_text, *at = text, *end = text + strlen(text), *p;
+    size_t n, lines = 0, cap = 0;
+    size_t *start = NULL;  // the first row of each line
+    long first = -1, next = -1, from = v->modal_hit;
+    while (next_line(&at, end, &p, &n)) {
+        if (lines == cap) {
+            cap = cap ? 2 * cap : 256;
+            size_t *grown = realloc(start, cap * sizeof *grown);
+            if (!grown) break;
+            start = grown;
+        }
+        start[lines] = r->n;
+        const int match = v->modal_find && holds(p, n, v->modal_find);
+        if (match && v->modal_seek) {
+            const int after = v->modal_seek == 2 ? (long)lines > from : (long)r->n >= v->modal_top;
+            if (first < 0) first = (long)lines;
+            if (after && next < 0) next = (long)lines;
+        }
+        char *safe = safe_line(p, n);
+        cells l = {0};
+        if (safe) add_cells(&l, safe, strlen(safe), match && (long)lines == from && !v->modal_seek ? REVERSE : 0);
+        wrap(r, &l, width, "", "", 0);
+        free(l.c);
+        free(safe);
+        lines++;
+    }
+    if (v->modal_seek) {
+        const long hit = next >= 0 ? next : first;  // round to the first
+        v->modal_missed = hit < 0;
+        v->modal_seek = 0;
+        if (hit >= 0) {
+            v->modal_hit = hit;
+            v->modal_top = (long)start[hit];
+            rows_free(r);
+            free(start);
+            plain_rows(v, r, width);  // again, with the line marked
+            return;
+        }
+    }
+    free(start);
+}
+
+// a diff or a text over the whole screen: a title, the lines from modal_top, the hint
 static void modal_frame(view *v, str *f, int width, int height, int margin) {
     const int inner = width - 2 * margin, pane = height - 3;
     rows r = {0};
-    diff_rows(&r, v->modal_text, strlen(v->modal_text), inner, 0);
+    if (v->modal_plain)
+        plain_rows(v, &r, inner);
+    else
+        diff_rows(&r, v->modal_text, strlen(v->modal_text), inner, 0);
     const long max = (long)r.n > pane ? (long)r.n - pane : 0;
     if (v->modal_top > max) v->modal_top = max;
     if (v->modal_top < 0) v->modal_top = 0;
@@ -987,13 +1138,15 @@ static void modal_frame(view *v, str *f, int width, int height, int margin) {
     }
     rows_free(&r);
     at_row(f, height, R_TEXT, margin);
-    put_hint(f, "q back\nUp/Down\nPgUp/PgDn scroll", inner);
+    put_hint(f, v->modal_plain && v->hint ? v->hint : "q back\nUp/Down\nPgUp/PgDn scroll", inner);
     v->shown_n = 0;
 }
 
 char *view_frame(view *v, int width, int height, size_t *len) {
     str f = {0};
     layout_look(&v->look);
+    net_off = v->net_off;
+    home_read = v->home_read && *v->home_read ? v->home_read : NULL;
     add_s(&f, "\x1b[?2026h\x1b[?25l");
     if (width < MIN_WIDTH || height < MIN_HEIGHT) {
         put_style(&f, ROLE(R_TEXT));
@@ -1039,6 +1192,7 @@ char *view_frame(view *v, int width, int height, size_t *len) {
             at_row(&f, top_rows + 1 + row, R_TEXT, margin);
             if (k >= gap) add_s(&f, r->p[k - gap]);
             if (row < v->shown_n) v->shown[row] = k >= gap ? (long)i : -1;
+            if ((long)i == v->watch && k == gap) v->seen = 1;
             row++;
         }
         first += gap + (long)r->n;

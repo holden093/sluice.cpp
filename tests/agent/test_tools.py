@@ -132,7 +132,7 @@ Scripted.SCRIPT = {
                 ("search", {"text": "outside", "path": ".."})],
     "malformed": [("read_file", "{oops"), ("read_file", "[1]"), ("read_file", {"path": ["a"]}),
                   ("read_file", {"path": "notes.txt\x00.pem"}), ("format_disk", {}), ("read_file", {}),
-                  ("run_command", {"command": "touch made-by-the-model"}), ("e\x1b[2Jvil", {})],
+                  ("run_command", {}), ("e\x1b[2Jvil", {})],
     "loop": [read("src/main.c")],
     # the second is answered without a child process: only the check between the calls can cancel it
     "two": [read("notes.txt"), ("format_disk", {})],
@@ -243,7 +243,7 @@ def main():
         sc = say(s, "malformed", "done after 8 results")
         results = server.results()
         want = ["JSON", "JSON object", "text or a number", "text or a number", "unknown tool 'format_disk'", "needs a path",
-                "not available yet", "unknown tool"]
+                "needs a command", "unknown tool"]
         check(len(results) == len(want) and all(r.startswith("error: ") and w in r for r, w in zip(results, want)),
               "malformed: %r" % results)
         check(not os.path.exists(project + "/made-by-the-model"), "a command ran")

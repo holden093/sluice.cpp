@@ -34,8 +34,11 @@ int agent_in_git(const char *rel);
 // A word of a command line, taken as a file name ("~" stands for HOME): what reading it would mean by the read tools'
 // rules. A word that names nothing is fine.
 path_read agent_read_check(const char *word);
-// Every secret file or directory (absolute path, links resolved) in the project and at the top of HOME. -1 if the project
-// holds too many entries or secrets to list them all.
+// Every secret file or directory (absolute path, links resolved) in the project. -1 if it holds too many entries or secrets
+// to list them all.
 int agent_secrets_each(void (*fn)(void *user, const char *path, int is_dir), void *user);
+// The same for another folder; rel is its name for the rules. And whether a name by itself is secret by the rules.
+int agent_secrets_under(const char *dir, const char *rel, void (*fn)(void *user, const char *path, int is_dir), void *user);
+int agent_secret_name(const char *rel);
 
 #endif

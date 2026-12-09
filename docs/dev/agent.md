@@ -1,6 +1,6 @@
 # sluice-agent
 
-`sluice-agent` is a coding agent in the making. It is a separate program that talks to a running sluice server (the [server API](server-api.md)); it holds no model. On its full screen the model can read and search the project and change files, each change after your approval (see Tools and Approval); with one prompt from the command line it only answers. The program keeps the conversation in memory only. It does not run commands yet: the library for that exists (see Running commands), but nothing calls it.
+`sluice-agent` is a coding agent in the making. It is a separate program that talks to a running sluice server (the [server API](server-api.md)); it holds no model. On its full screen the model can read and search the project, change files and run commands in a sandbox; every change, and every command that is not on your list, waits for your approval (see Tools and Approval). With one prompt from the command line it only answers. The program keeps the conversation in memory only.
 
 A server program for the real model does not exist yet. Until it does, the agent runs against the [server core](server.md) with its stand-in engine, or against another OpenAI-style server.
 
@@ -12,7 +12,7 @@ cmake --build build-agent -j4
 ctest --test-dir build-agent
 ```
 
-Running commands, and the test of it, need [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) and a kernel that lets a user make namespaces.
+Running commands, and the test of it, need [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) and a kernel that lets a user make namespaces. For commands to have a network, the kernel needs Landlock with ABI 6 or newer (Linux 6.12, with `landlock` among its security modules); without it they run with the network off.
 
 `-DSLUICE_AGENT=ON` is off by default; without it the build is as before. It also works with the full build (without `SLUICE_SERVER_CORE_ONLY`); the agent's tests are registered there too, and the stand-in server that some of them need is built from the server core's sources. The build lines are in `cmake/agent.cmake`.
 
@@ -33,6 +33,8 @@ Without `--once` the program shows the chat screen; standard input and output mu
 | `--theme NAME` | The chat screen's colours: `dark`, `light` or `auto`. Default: the environment variable `SLUICE_AGENT_THEME`, else `dark`. |
 | `--ascii` | The chat screen uses ASCII characters only. |
 | `--tool-rounds N` | The most rounds of tool calls in one turn of the chat screen, 1 to 1000. Default: the environment variable `SLUICE_AGENT_TOOL_ROUNDS`, else 20. |
+| `--home-read PATH` | Let commands read this folder or file of your home folder (see What a command can see). May be given more than once; the environment variable `SLUICE_AGENT_HOME_READ` holds more, separated by `:`. |
+| `--command-timeout SECONDS` | The time limit of a command, 1 to 3600. Default: the environment variable `SLUICE_AGENT_COMMAND_TIMEOUT`, else 120. |
 | `--approval-delay MS` | How long a new approval card ignores the keys, 0 to 10000 milliseconds. Default: the environment variable `SLUICE_AGENT_APPROVAL_DELAY`, else 600. |
 | `--url URL` | `unix:/path` or `http://HOST[:PORT]` (port 8080 if not given; a final `/v1` is allowed). Default: the socket `$XDG_RUNTIME_DIR/sluice/server.sock`. `https` is not supported. |
 | `--allow-remote` | Permit a remote address (see below). |
@@ -79,7 +81,8 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 | Ctrl+C | Stop the reply (the request is closed); with no reply coming, empty the box. |
 | Ctrl+D | With an empty box and no reply coming: leave. Otherwise: delete the character under the cursor (nothing in an empty box during a reply). The hint says `Ctrl+D quit` only when it does. |
 | `/undo` | Take back the last change, after a confirmation (see Approval). |
-| `/changes`, Ctrl+G | The files changed in this session, over the whole screen; q or Esc closes. |
+| `/output`, Ctrl+O | The output of a command over the whole screen: the lowest command card on the screen, else the last. `/` searches (ASCII text, either case; Enter, then n for the next, round to the first), q or Esc closes. |
+| `/changes`, Ctrl+G | The files changed and the commands run in this session, over the whole screen; `/` searches, q or Esc closes. |
 | `/quit` | Leave (typed and sent with Enter; during a reply, stop it first with Ctrl+C). |
 | Mouse | The wheel scrolls; a click on a thought line or a tool card shows or hides it. With the mouse taken, most terminals select text with Shift held. |
 
@@ -132,7 +135,7 @@ Truecolour is used when `COLORTERM` is `truecolor` or `24bit`, else the 256 colo
 
 ### Without colour
 
-With `NO_COLOR` set (to anything) no colour code is sent: only bold and reverse video. What colour would say is then said in words in front of the text: `[OK]`, `[WARN]`, `[ERR]`, `[ACTION REQUIRED]`, `[ELEVATED]`, `[SYSTEM ACCESS]`, `[+ N]` and `[- N]` for N added or removed lines. `[ELEVATED]` and `[SYSTEM ACCESS]` have no user yet. The same holds for `TERM=dumb`, but the chat screen does not start on such a terminal at all (`--once` has no colours).
+With `NO_COLOR` set (to anything) no colour code is sent: only bold and reverse video. What colour would say is then said in words in front of the text: `[OK]`, `[WARN]`, `[ERR]`, `[ACTION REQUIRED]`, `[ELEVATED]`, `[SYSTEM ACCESS]`, `[+ N]` and `[- N]` for N added or removed lines. The same holds for `TERM=dumb`, but the chat screen does not start on such a terminal at all (`--once` has no colours).
 
 ### ASCII
 
@@ -142,7 +145,7 @@ With `--ascii`, or when the locale (`LC_ALL`, `LC_CTYPE`, `LANG`, the first that
 
 The screen has a margin of 2 cells on each side. Under 68 columns the margin is 1 cell and the header is one line: `sluice-agent`, the badge, the rules of `AGENTS.md`, the folder's name, then the server's items, left out from the right when they do not fit. The buttons of an approval card stand one per row (also in a wider window when they do not fit beside each other).
 
-Not there yet: running commands; saved history and sessions.
+Not there yet: saved history and sessions.
 
 ## Tools
 
@@ -153,7 +156,7 @@ In the chat screen the model is offered four tools with every request. It asks f
 | `read_file` | Sluice's own read tool (`src/tools.c`), with its declaration and limits: numbered lines, 200 by default and 400 at most, a result of at most 32 KiB. |
 | `search` | Sluice's own search: a text or an extended regular expression, at most 100 matches. |
 | `edit_file` | `path`, `old_string`, `new_string` and `why` (the model's reason). Replaces a text that occurs exactly once, or creates a file with `old_string` empty, by the rules of Changing files. Nothing is written before your yes. |
-| `run_command` | Declared. Answered "not available yet"; nothing is run. |
+| `run_command` | `command` (a command line) or `argv` (its words), `why`, `user_bus` and `system_bus`. Runs in the project folder inside a sandbox (see Running commands). |
 
 **What may be read.** Every decision about a file that the model names is made on its **real path**: where the name leads once links, `.` and `..` are followed. The name itself does not count. A file is **hidden** when a part of its real path, inside the project, begins with `.`.
 
@@ -176,11 +179,11 @@ So a link without a dot that leads into a hidden folder asks, or uses an active 
 - One turn has at most 20 rounds of tool calls (`--tool-rounds`, `SLUICE_AGENT_TOOL_ROUNDS`). The calls of a further round are not run, they are answered with an error that names the limit, and a note says so.
 - A reply cut at the token limit, or broken off, runs none of its calls.
 - A reply with more than 64 calls, or over 1 MiB of arguments in one, runs none. You see a note, and the model gets an error for each call that says why (of calls beyond the 64th only their names, in those errors). The oversized arguments are not sent back.
-- Each call runs in a child process. Ctrl+C kills it, the calls not yet run are answered "cancelled by the user", and nothing more is sent. A call that takes over 60 seconds is ended.
+- Each read and search runs in a child process. Ctrl+C kills it, the calls not yet run are answered "cancelled by the user", and nothing more is sent. A read or search that takes over 60 seconds is ended. A command has its own limit (see Commands under Approval).
 
 ## Approval
 
-An edit, a read of a hidden file and `/undo` wait for your answer on a card in the conversation, in an amber frame (without colour: `[ACTION REQUIRED]` and a reverse-video heading). It names the file by its real path (for a read, when the name asked for is another one, both), says `(new file)` or `(hidden file)`, and for an edit shows the model's reason (its first 300 bytes; `no reason given` if none) and the change, removed and added lines coloured (without colour also `[- N] [+ N]`). A change too long for the screen is cut, and the card says so.
+An edit, a read of a hidden file, a command that is not on your list and `/undo` wait for your answer on a card in the conversation, in an amber frame (without colour: `[ACTION REQUIRED]` and a reverse-video heading). It names the file by its real path (for a read, when the name asked for is another one, both), says `(new file)` or `(hidden file)`, and for an edit shows the model's reason (its first 300 bytes; `no reason given` if none) and the change, removed and added lines coloured (without colour also `[- N] [+ N]`). A change too long for the screen is cut, and the card says so.
 
 | Key | Does |
 |---|---|
@@ -200,6 +203,26 @@ An edit, a read of a hidden file and `/undo` wait for your answer on a card in t
 After a yes the file is written and the card becomes one line, `✓ Wrote <file> (+a / -b lines · /undo to revert)`; opened, it shows the change. If the file changed on disk while the card was up, nothing is written and the card and the model get the reason. After a no: `✗ Rejected <file>`, with your reason.
 
 **`/undo`** takes back the last change of this session that is not yet taken back, after a card with A and R. It is refused, with the reason, if the file has changed since. The model is told: before your next message goes out, the conversation gets one message in your name per undo, beginning `[sluice-agent]`, that says which file is back to its earlier content (or removed). **`/changes`** (or Ctrl+G) lists this session's changes: created or edited, the file, the line counts, the time, and `(undone)`; and the hidden folders allowed in this session. The change log and the snapshots are those of Changing files.
+
+### Commands
+
+| The command is | What happens |
+|---|---|
+| plain words that match your allowlist | It runs at once. |
+| anything else (not listed, or with shell syntax) | A card **Run a command**: the command in full, the reason, the folder and the sandbox. A runs it, R rejects, N rejects with a reason. |
+| in need of a service bus | After that card (or at once for a listed command), a second one in red, **`[SYSTEM ACCESS]`**, that names the channels asked for: the user's services (service manager and session bus), the system bus, or both. A runs it with **exactly those**, W runs it without, R does not run it. A yes on the first card never gives them. |
+| asking for other rights (`sudo` and the like, see Classes) | Never run. A red **`[ELEVATED]`** card, without frame or keys, shows it with the reason, to copy into your own terminal; the model is told that it did not run. |
+| listed, but naming a secret file | Never run. |
+
+**Which channels a command needs** is the model's flags (`user_bus`, `system_bus`) and what its words say: `systemctl`, `busctl`, `loginctl`, `hostnamectl`, `timedatectl`, `localectl`, `gdbus` and `nmcli` mean the system bus, or the user's services when the same command of the line says `--user` or `--session`; `dbus-send` and `notify-send` mean the user's services unless it says `--system`. A path to one of them counts too. `journalctl` is not on the list: it reads the journal's files and needs no bus. That is a look at words, nothing more: what gets at a bus some other way finds it closed and fails in the sandbox. A pattern marked `[user-bus]` or `[system-bus]` has its own channel without a card, and only that one; if more is needed, the card names the rest. The sockets of Docker and other daemons are never opened.
+
+The second card ignores keys for the same moment as every card, and throws away what was typed before it, so one press cannot answer both. **A card taller than the screen** cannot be approved (A or W) before its first line has been on the screen; the hint says so. What cannot be shown as it is, is not run: a command with control characters other than line ends and tabs, direction marks or invisible characters, or one over 16 KiB.
+
+Rows of a long command are wrapped to the window. Copying a wrapped line from an `[ELEVATED]` card may copy the break too.
+
+While a command runs, its card says `Running`; the output is not shown until it ends. **Ctrl+C** kills it, and nothing more is sent. After **120 seconds** (`--command-timeout`) it is killed the same way. Both end every process inside the sandbox, also one that has detached itself, with a bus or without. What a command **started through a bus** (a unit it asked a service manager to run) is outside the sandbox: neither ends it, and the `[SYSTEM ACCESS]` card says so. Then the card is one line, `✓ Ran <command> · exit 0 · 0.12 s · 45 bytes`; opened, it shows the output, and `/output` pages through it. The output is cut after 64 KiB with a line that says so; the model gets what you see, headed by the exit status or why it was ended.
+
+What a command changes is not covered by `/undo`.
 
 ## Local and remote addresses
 
@@ -264,7 +287,7 @@ Undo takes back the last change that is not yet taken back: it restores the old 
 
 ## Running commands
 
-The command core (`src/agent/command.h`, `src/agent/run.h`) has no screen code. It first **classifies** a command line, then **runs** it, always inside a sandbox.
+The command core (`src/agent/command.h`, `src/agent/run.h`) has no screen code; the chat screen uses it for `run_command` (see Commands under Approval). It first **classifies** a command line, then **runs** it, always inside a sandbox.
 
 ### Classes
 
@@ -307,7 +330,7 @@ Both marks may stand on one line, and a command gets the marks of every pattern 
 
 A pattern is a list of words. `*` alone stands for exactly one word; a command matches when the number of words is the same and every other word is equal. The first word cannot be `*`. Items with shell syntax or a command that asks for other rights are not taken (`allowlist_ignored` lists them). Text in code fences is not read.
 
-The program that uses the library is to read the list **once** when it starts: the model can edit `AGENTS.md`, and a new entry must not take effect unseen. "Read-only" is the user's promise about the commands listed: an allowed command can write in the project like any other.
+The agent reads the list **once** when it starts: the model can edit `AGENTS.md`, and a new entry must not take effect unseen. "Read-only" is the user's promise about the commands listed: an allowed command can write in the project like any other.
 
 Every word of an allowed command is also read as a file name (also after `=` and after a short option), by the rules of the read tools. Here, unlike for the model's file tools, the name as written counts too: it and the real path are both judged, and the stricter answer holds. A secret file gives the class secret, a file outside the project or a hidden one gives ask. A word that merely looks like a secret name (`grep credentials notes`) is refused too.
 
@@ -317,20 +340,38 @@ Every word of an allowed command is also read as a file name (also after `=` and
 
 | Part | Effect |
 |---|---|
-| `--ro-bind / /` | The whole file system, read-only. |
+| `--ro-bind / /` | The system, read-only. |
+| `--tmpfs` on your home folder | An empty home of the sandbox's own (see What a command can see). |
 | `--bind PROJECT PROJECT` | The project folder, writable. |
 | `--tmpfs /tmp`, `--dev /dev`, `--proc /proc` | Its own `/tmp`, devices and process list. |
 | `--unshare-pid --unshare-ipc` | The command sees its own processes only (`ps` shows no others), so it cannot signal or read the others, and all of them die with it. |
 | `--die-with-parent --new-session --cap-drop ALL` | Dies with the agent; no control of the terminal; no capabilities. |
 | `--tmpfs` over the user's runtime directory | `/run/user/UID` (and `XDG_RUNTIME_DIR`) is empty: no user service manager, session bus, rootless containers or key agents. |
-| `/dev/null` over, or an empty folder on, daemon sockets | `/run/docker.sock`, `/run/podman`, `/run/containerd`, `/run/libvirt` and the LXD and Incus sockets cannot be used. |
+| `/dev/null` over, or an empty folder on, daemon sockets | `/run/docker.sock`, `/run/podman`, `/run/containerd`, `/run/libvirt` and the LXD and Incus sockets cannot be used, nor any socket of root's under `/run` or `/var/snap` (snapd, lxd-installer, multipathd, polkit's agent helper, a local SSH server and others), nor `nvidia-persistenced`'s. |
 | An empty folder on `/run/dbus`; `/dev/null` over the sockets of `/run/systemd` and `/run/systemd/netif` | No system bus, and none of the sockets by which logind and the service manager take requests directly. |
 
 The kernel's "no new privileges" flag is set, so a set-user-ID program gains nothing. The network is **shared**, because checks of services need it.
 
-For an **allowed** command, the secret files and directories in the project and at the top of `HOME` are covered (empty), so that a search such as `grep -r x .` does not read them. A project with more than 200,000 entries or 500 secrets cannot be covered: the command then does not run without a yes. A command that the user approved can read whatever the user can read.
+**Abstract unix sockets** have no file that a mount could hide, and with a shared network all of them would be in reach: an X display listens on one, and whoever reaches it can type into your windows. So every command, listed, approved or granted, runs under Landlock's scope for them: it can use abstract sockets made inside its own sandbox and none from outside. Where the kernel cannot do that (no Landlock ABI 6), every command runs **without a network** instead, and the screen says `network off: kernel lacks Landlock abstract-socket scope` at the start and on each command card. Sockets with a path, such as the user's bus when granted, are not affected.
 
-The environment holds `PATH` (without relative entries and entries inside the project), `HOME`, `LANG` and `TERM`, and the shell's `PWD`. **Everything else is dropped**, among it API keys and tokens, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` and proxy settings. A command that gets the user's bus also gets `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`.
+### What a command can see
+
+The same for every command, listed, approved or granted:
+
+| Where | What the command finds |
+|---|---|
+| The project folder | Everything, at its real path, writable. |
+| Your home folder, outside the project | **Nothing.** `HOME` is an empty folder of the sandbox's own; what a command writes there is gone when it ends. So no token, key, history or agent socket of yours is there, and a link from the project into your home leads to nothing. |
+| What you listed with `--home-read` | Readable, not writable. |
+| The rest of the system | Readable as on your machine, not writable (programs, libraries, `/etc`). `/tmp` is empty and private. |
+
+A tool that needs something from your home (a toolchain in `~/.cargo` and `~/.rustup`, programs in `~/.local/bin`) does not find it until you list it. The list is empty by default, is your own setting (a project cannot add to it), and is named on every command card and at the start. **Refused**, with a message: anything outside your home or the whole of it; what is, lies in, or holds one of `~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, `~/.config/sluice`, `~/.cache/huggingface`, `~/.local/share/keyrings`, `~/.password-store`, `~/.mozilla`, `~/.config/chromium`, `~/.config/google-chrome` (so not `~/.config`, `~/.cache` or `~/.local` either); and a name that is secret by the read tools' rules. Links are followed before this is judged. Inside a listed folder, files that are secret by those rules (and `credentials.toml` at its top) are covered; a secret kept under another name there can be read, so list narrow folders.
+
+If the project folder is your home folder, or holds it, no command is run.
+
+Besides that, for a **listed** command the secret files and directories in the project are covered (empty), so that a search such as `grep -r x .` does not read them. A project with more than 200,000 entries or 500 secrets cannot be covered: the command then does not run without a yes. A command that you approved can read the project's secret files.
+
+The environment holds `PATH` (without relative entries and entries inside the project), `HOME`, `LANG` and `TERM`, and the shell's `PWD`. **Everything else is dropped**, among it API keys and tokens, `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` and proxy settings. A command that gets the user's bus also gets `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`. Entries of `PATH` in your home lead nowhere unless listed.
 
 The program is started with `posix_spawn`; no other open file of the agent goes along.
 
@@ -346,26 +387,25 @@ A sandbox that shows the file system and shares the network does not by itself s
 |---|---|---|
 | A `[system-bus]` pattern of the allowlist | yes | no |
 | A `[user-bus]` pattern | no | yes |
-| An approval with **system access** (`run_options.system_access`, together with `approved`) | yes | yes |
+| An approval of the system bus (`run_options.grant_system_bus`, together with `approved`) | yes | no |
+| An approval of the user's services (`run_options.grant_user_bus`, together with `approved`) | no | yes |
 
-Nothing opens the container daemons or systemd's other sockets. The result of a run says which buses were in the sandbox (`system_bus`, `user_bus`) and whether the user granted system access (`system_access`).
+Nothing opens the container daemons or systemd's other sockets. The result of a run says which buses were in the sandbox (`system_bus`, `user_bus`) and which of them the user granted (`granted_system_bus`, `granted_user_bus`).
 
-For the system bus a command gets that one socket; it keeps its own process namespace. For the user's services it gets two sockets of the runtime directory, nothing else of it: the session bus (`bus`) and the service manager's own (`systemd/private`), which `systemctl --user` needs. **A command with the user's services also shares the machine's process list**, because `systemctl --user` cannot work without seeing the manager's process. Such a command can see and signal the user's other processes and read their environment; it could do all that through the services anyway. At the time limit the agent kills the command and every process descended from it; a process that has cut itself off from its parents survives, and so does a background process of a command that ends by itself.
-
-A stricter way, not taken: give such a command only the session bus and keep its own process namespace. `busctl --user` works so, and `systemctl --user` only when it is written `systemctl --user -M NAME@.host ...` (tried on the test machine). It would trade the usual way of writing the command for keeping the other processes out of sight.
+For the system bus a command gets that one socket. For the user's services it gets the session bus socket (`bus`) and nothing else of the runtime directory; `SYSTEMCTL_FORCE_BUS=1` makes `systemctl --user` use it instead of the service manager's own socket. Every command, with a bus or without, has **its own process namespace**: it sees no other process, and all of its processes die when it ends or is ended. What a service manager runs because a command asked it through a bus is not one of them: it runs outside the sandbox and is not ended with the command.
 
 ### What is still reachable, and why
 
-- **Name lookups, user records and the journal**: the sockets in `/run/systemd/resolve`, `userdb` and `journal` stay, so that host names resolve and `logger` works.
-- **The network**, because checks of services need it. That includes services on this machine that listen on TCP, and sockets of the abstract kind, which no file hides (an X11 display has one).
-- **Other sockets in the file system** that are not in the list above, for example of a database or of snapd.
-- What the user can read. An allowed command that reads its own configuration or follows a link can reach files outside the project; only the secrets named above are covered.
+- **Name lookups, user records and the journal**: the sockets in `/run/systemd/resolve`, `userdb` and `journal` (and of `uuidd` and `nscd`) stay, so that host names resolve and `logger` works.
+- **The network**, because checks of services need it (see above for when it is off). That includes services on this machine that listen on TCP.
+- **Other sockets in the file system** that are not root's and not in your home folder, for example of a database that runs as its own user. Sockets under `/run` and `/var/snap` that belong to root are covered, except those named in the first point.
+- **Files outside your home folder** that you can read: other places where you keep data (another disk, `/srv`), and what your settings point to outside your home (such as `XDG_CONFIG_HOME` set elsewhere).
 
 ### What is tested
 
-`agent_command`: the classes (a table of over 100 command lines, among them wrapped `sudo` and tricky quoting), the allowlist's syntax, the file rules; in the sandbox: no writing outside the project, a private `/tmp`, no new privileges and no capabilities, set-user-ID files of root not owned by root inside, other processes invisible, the environment, `PATH`, covered secrets, no inherited files, truncation, the time limit and cancel killing the whole process tree, and the command dying when the agent dies. For the ways out: the runtime directory empty, `systemd-run --user`, `busctl --user` and `gdbus` failing even when the command names the sockets, the Docker socket (the only daemon socket on the test machine) unusable; the system bus closed (logind's queries, `busctl --system`, `systemctl`, reading a property of the service manager fail, also with the address named) and systemd's control sockets unusable; the `[system-bus]` and `[user-bus]` marks and system access giving their sockets and no more, and the time limit ending the processes of such a command. The checks of a bus are skipped, with a line that says so, where it does not exist. Towards the system's services the tests only read; they never ask for a unit, a reboot or a suspend, not even as a trial run. The checks of the **user's** services do start short services there, on purpose: they touch a file in the test's own folder.
+`agent_command`: the classes (a table of over 100 command lines, among them wrapped `sudo` and tricky quoting), the allowlist's syntax, the file rules; in the sandbox: no writing outside the project, a private `/tmp`, no new privileges and no capabilities, set-user-ID files of root not owned by root inside, other processes invisible, the environment, `PATH`, covered secrets, no inherited files, truncation, the time limit and cancel killing the whole process tree, and the command dying when the agent dies. For the ways out: the runtime directory empty, `systemd-run --user`, `busctl --user` and `gdbus` failing even when the command names the sockets, the Docker socket (the only daemon socket on the test machine) unusable; the system bus closed (logind's queries, `busctl --system`, `systemctl`, reading a property of the service manager fail, also with the address named) and systemd's control sockets unusable; the `[system-bus]` and `[user-bus]` marks and each of the two grants giving its sockets and no more, nothing left of a double-forked child after the time limit, a stop or the command's own end, with each combination of the buses; the sockets of root's daemons covered (those on the test machine); abstract sockets and the sockets of the home folder out of reach in every way of running a command, also one that appears while it runs, with Landlock and with the network off in its place; nothing run when the rule cannot be set; the home folder hidden, also behind a link of the project; what can and cannot be listed for reading. The checks of a bus are skipped, with a line that says so, where it does not exist. Towards the system's services the tests only read; they never ask for a unit, a reboot or a suspend, not even as a trial run. The checks of the **user's** services do start short services there, on purpose: they touch a file in the test's own folder.
 
-Not tested here: the sockets of Podman, containerd, libvirt, LXD and Incus (none on the test machine); that only the system bus's socket is put back and not its folder (the folder holds nothing else there); polkit's behaviour for a user at the machine (the test machine is used over the network); abstract sockets; a real attempt to gain root with a set-user-ID program (the test checks the flag and the file's owner inside the namespace); `--new-session`, `--unshare-ipc` and `--cap-drop` as such; the limits of the secret walk; the covering of secrets at the top of HOME (the tests check only those in the project); a kernel that forbids namespaces. The environment is cleared twice (the one given to `bwrap`, and `--clearenv`): the tests notice only if both are gone.
+Not tested here: the sockets of Podman, containerd, libvirt, LXD and Incus (none on the test machine); that only the system bus's socket is put back and not its folder (the folder holds nothing else there); polkit's behaviour for a user at the machine (the test machine is used over the network); a real abstract socket of an X server or D-Bus (a listener of the test stands for one); a kernel without Landlock ABI 6 (a test switch stands for it); a real attempt to gain root with a set-user-ID program (the test checks the flag and the file's owner inside the namespace); `--new-session`, `--unshare-ipc` and `--cap-drop` as such; the limits of the secret walk; a kernel that forbids namespaces. The environment is cleared twice (the one given to `bwrap`, and `--clearenv`): the tests notice only if both are gone.
 
 ## Sources
 
@@ -378,14 +418,14 @@ Not tested here: the sockets of Podman, containerd, libvirt, LXD and Incus (none
 | `src/agent/sse.c` | The event stream, in pieces of any size. |
 | `src/agent/endpoint.c` | URLs and the address rule. |
 | `src/agent/request.c` | The settings file and the request body (JSON by yyjson). |
-| `src/agent/toolrun.c` | The tools' declarations; one call from its arguments to its result and card, asking where a yes is needed. |
+| `src/agent/toolrun.c` | The tools' declarations; one call from its arguments to its result and card, asking where a yes is needed; which commands need the services, and which cannot be shown. |
 | `src/agent/edit.c` | Propose, apply, undo, the change log. |
 | `src/agent/diff.c` | The unified diff. |
 | `src/agent/paths.c` | Where the agent may write, what a command may read, the secrets to cover. It includes `src/tools.c` to use its path functions. |
 | `src/agent/command.c` | Words and quoting, the classes, the allowlist. |
 | `src/agent/run.c` | The sandbox, the limits, the environment. |
 
-Tests: `agent_screen` (layout, Markdown, cleaning, frames and scrolling, the palettes, the tags without colour, ASCII, the widths, the button rule and the detection of theme, colours and locale), `agent_ui` (the chat screen under a pseudo-terminal against the stand-in server: replies, folding, `/theme`, `NO_COLOR`, ASCII by flag and locale, an unreadable `AGENTS.md`, a model name with bad bytes, stop, keys, scrolling, resize also while a reply stalls, hostile text from a server of the test, and the terminal restored after leaving or a signal), `agent_mux_tmux` and `agent_mux_screen` (the table under Inside tmux and GNU screen; each is skipped, with the reason, where its program is not installed), `agent_tools` (the tool loop against a scripted server of the test that records the requests, and against the stand-in: the cards, what is sent back, refused and outside paths, malformed calls, the round limit, Ctrl+C during a call, cut replies, long and hostile results), `agent_gate` (approval cards for edits, hidden reads and undo: nothing before the yes, the wait, keys typed before the card, rejecting and the reason, the viewer, a file changed meanwhile, new and hidden files, the folder allowed for the session, `.git`, `/changes`, the note about an undo, the limits of one reply), `agent_grant` (one table of paths against a grant of a hidden folder: which run, which ask again, which are refused), `agent_nopython` (the tests that need python3 are skipped, with the reason, where there is none), `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
+Tests: `agent_screen` (layout, Markdown, cleaning, frames and scrolling, the palettes, the tags without colour, ASCII, the widths, the button rule and the detection of theme, colours and locale), `agent_ui` (the chat screen under a pseudo-terminal against the stand-in server: replies, folding, `/theme`, `NO_COLOR`, ASCII by flag and locale, an unreadable `AGENTS.md`, a model name with bad bytes, stop, keys, scrolling, resize also while a reply stalls, hostile text from a server of the test, and the terminal restored after leaving or a signal), `agent_mux_tmux` and `agent_mux_screen` (the table under Inside tmux and GNU screen; each is skipped, with the reason, where its program is not installed), `agent_tools` (the tool loop against a scripted server of the test that records the requests, and against the stand-in: the cards, what is sent back, refused and outside paths, malformed calls, the round limit, Ctrl+C during a call, cut replies, long and hostile results), `agent_gate` (approval cards for edits, hidden reads and undo: nothing before the yes, the wait, keys typed before the card, rejecting and the reason, the viewer, a file changed meanwhile, new and hidden files, the folder allowed for the session, `.git`, `/changes`, the note about an undo, the limits of one reply), `agent_cmd` (listed commands without a card, the command card and its guard, a card taller than the screen, elevated forms, what cannot be shown, the output, the pager and its search, the time limit, Ctrl+C, the buses with and without the marks, the second card and the channel it names and gives, `/changes`; the checks of the buses are skipped, with a line that says so, where there are none), `agent_grant` (one table of paths against a grant of a hidden folder: which run, which ask again, which are refused), `agent_nopython` (the tests that need python3 are skipped, with the reason, where there is none), `agent_unit` (the event stream cut at every place, the address rule, URLs, settings), `agent_edit` (the rules of Changing files, see there for what it covers and what not), `agent_command` (see Running commands), `agent_fuzz_replay_client` (the seeds of the fuzzer) and `agent_client` (the program against the stand-in server over the socket and TCP, and against a small server of the test for what the stand-in does not send).
 
 ### What `agent_edit` covers
 

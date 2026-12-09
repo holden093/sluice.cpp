@@ -2,6 +2,7 @@
 #ifndef SLUICE_AGENT_UI_H
 #define SLUICE_AGENT_UI_H
 
+#include "command.h"
 #include "endpoint.h"
 #include "profile.h"
 
@@ -22,6 +23,8 @@ typedef struct {
     int ascii;                // ASCII characters only, whatever the locale says
     int tool_rounds;          // the most rounds of tool calls in one turn
     int approval_delay_ms;    // how long a new approval card ignores the keys
+    const allowlist *allow;   // the commands that run without asking, or NULL
+    int command_seconds;      // the time limit of a command
 } ui_config;
 
 // Runs until the user leaves. 0, or -1 if there is no memory.

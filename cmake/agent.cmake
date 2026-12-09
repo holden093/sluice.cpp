@@ -118,6 +118,10 @@ if(SLUICE_AGENT_PYTHON)
     add_test(NAME agent_gate COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_gate.py
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_gate_work)
     set_tests_properties(agent_gate PROPERTIES TIMEOUT 240)
+    # commands: the cards, system access, elevated commands, the pager
+    add_test(NAME agent_cmd COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_cmd.py
+        $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_cmd_work)
+    set_tests_properties(agent_cmd PROPERTIES TIMEOUT 240)
     # the chat screen inside tmux and inside GNU screen; each is skipped where its program is not installed
     foreach(_mux tmux screen)
         add_test(NAME agent_mux_${_mux} COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_mux.py $<TARGET_FILE:sluice-agent>
@@ -125,7 +129,7 @@ if(SLUICE_AGENT_PYTHON)
         set_tests_properties(agent_mux_${_mux} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endforeach()
 else()
-    foreach(_t agent_client agent_ui agent_tools agent_gate agent_mux_tmux agent_mux_screen)
+    foreach(_t agent_client agent_ui agent_tools agent_gate agent_cmd agent_mux_tmux agent_mux_screen)
         add_test(NAME ${_t} COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: python3 was not found when cmake ran")
         set_tests_properties(${_t} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
     endforeach()

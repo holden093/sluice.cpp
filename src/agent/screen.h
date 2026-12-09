@@ -59,9 +59,13 @@ void layout_plain(rows *out, const char *text, size_t len, int width, const char
 typedef enum { ENTRY_USER, ENTRY_REPLY, ENTRY_THOUGHT, ENTRY_NOTE, ENTRY_TOOL, ENTRY_ASK } entry_kind;
 
 // what an approval card asks for
-typedef enum { ASK_EDIT, ASK_READ, ASK_UNDO } ask_kind;
+// ASK_ELEVATED asks nothing: it shows a command that is never run.
+typedef enum { ASK_EDIT, ASK_READ, ASK_UNDO, ASK_COMMAND, ASK_SYSTEM, ASK_ELEVATED } ask_kind;
 
 #define CARD_LINES 40  // of a result shown in an open card
+#define CHANNEL_USER 1    // the user's service manager and session bus
+#define CHANNEL_SYSTEM 2  // the system bus
+#define NET_OFF "network off: kernel lacks Landlock abstract-socket scope"
 #define CARD_WHY 300   // bytes of the model's reason shown on an approval card
 
 typedef struct {
@@ -74,9 +78,11 @@ typedef struct {
     char *title, *note;
     long first_line, last_line, ms;  // 0, 0, -1: not said
     int failed;
+    int output;  // ENTRY_TOOL: the card of a command, whose result the pager shows
     // ENTRY_ASK: title is the target, note the reason, text the diff
     ask_kind ask;
     int creates, hidden;
+    int channels;  // ASK_SYSTEM: CHANNEL_*, the buses asked for
     long added, removed;
     tone tone;   // ENTRY_NOTE
     // the rows made last time, and what they were made from
@@ -108,6 +114,16 @@ typedef struct {
     // shown over everything while set: a diff or a list, from modal_top on
     const char *modal_title, *modal_text;
     long modal_top;
+    int modal_plain;         // the text is not a diff
+    const char *modal_find;  // the text searched for (plain only), or NULL
+    int modal_seek;          // go to the next match: 1 from the top line on, 2 after it
+    int modal_missed;        // the last search found nothing
+    long modal_hit;          // the line of the last match, or -1
+    // the card whose first row is waited for (an entry, or -1), and whether it has been on the screen
+    int net_off;  // commands run without a network, and the cards say why
+    const char *home_read;  // what of the home folder commands can read, or NULL
+    long watch;
+    int seen;
     // of the last frame
     int pane_height, header_rows;
     long *shown;  // for each row of the pane, the entry whose first row it is, or -1
