@@ -28,6 +28,22 @@ Test hooks of the speculative-prefetch study (E5.9; read once, CPU path, no effe
 
 Test switches of the merged reads (E5.12, read once): `SLUICE_TEST_NO_MERGE=1` turns the merging of a batch's reads off (the A/B runs), `SLUICE_TEST_MERGE_MAX=N` sets the longest run (default 8, at most 64), `SLUICE_TEST_READ_LOG=FILE` writes the read log ([tools.md](tools.md), read_log.py). Case T35 of `expert_cache` checks the merge on a file whose experts are smaller than a page (unsorted ids with gaps, bytes of every expert, one hook call for each expert and part, a single token's reads unmerged); the mutations that it catches are a run across a gap, a wrong slot, no copy of the shared page, no hook call in a run, and merging in a single token.
 
+**Dumps are removed after a pass (TD).** A test that writes large files into the build tree starts with `fresh_dir BUILD WORK` (`tests/clean_dumps.sh`): it empties the test's own work directory and makes a failing exit print `dumps kept in <absolute path>`. Once everything has passed it calls `clean_dumps BUILD WORK`, which removes every file over 1 MiB below that directory except `*.log` and follows no link. A failing test never reaches the call, so its files stay. `SLUICE_TEST_KEEP_DUMPS=1` keeps them after a pass too, and the test names the directory. Every removal refuses an empty path, `/` and any directory that does not resolve to one strictly inside the build directory. The build directory itself is refused too: `fresh_dir` would otherwise `rm -rf` the whole build tree. `q4_loader` (C; the build directory is compiled in, and it removes only its own GGUF parts and `fp.bin`) and `mtp_exempt` (Python, arguments `BUILD_DIR WORK_DIR`; a failing row keeps its dumps) follow the same rules, and both refuse a work directory outside the build directory. The logs keep the per-layer tables and metric lines. `clean_dumps` (no model) tests the helper. The three guards (shell, `mtp_exempt`, `q4_loader`) are tested with one shared table of paths, `tests/guard_rows.txt` (what each must allow and refuse: the build directory itself, sibling directories that share the build directory's prefix, links, `..`, `/`, empty); a new guard case goes there. Without this the long prompts left about 75 GB in each build tree.
+
+| Test | Work directory in the build directory |
+|---|---|
+| `q4_forward_*` | `q4_forward_<prompt><tag>` (`<prompt>`: `short`, `long`, `8k`, `20k`) |
+| `q4_mtp_*` | `q4_mtp_<prompt><tag>` |
+| `reference_qwen4*` | `verify-qwen4-<prompt><tag>` |
+| `q4_layers`, `q4_gen` | `q4_layers_work<tag>`, `q4_gen_work<tag>` |
+| `q4_q8`, `q4_q8_xl` | `q4_q8_<kind>` (the first argument of the test script) |
+| `q4_pcache`, `ngram_table` | `q4_pcache_work`, `ngram_table_work` |
+| `reference`, `reference_gpu` | `verify-cpu`, `verify-gpu` |
+| `q4_loader`, `mtp_exempt` | `q4_loader_work`, `mtp_exempt_work/<row number>` |
+| `clean_dumps` | `clean_dumps_work` |
+
+`<tag>` is the name of the oracle directory without its leading `oracle`: empty for `oracle`, `-antirez` for `oracle-antirez`.
+
 ## Reference tools
 
 `tools/ref_dump.cpp` and `tools/ref_mtp.cpp`: run llama.cpp and dump results in the same format as `sluice --dump-*` and `--dump-mtp`. Q4.1 (Qwen4): `tools/build_reference.sh` has two pinned flavors (`REF_FLAVOR=qwen36`, the default, reference/llama.cpp at 669204e, tools `ref_dump`, `ref_mtp`; `REF_FLAVOR=qwen4`, reference/llama.cpp-qwen4 at 74e7f44, tools `ref_dump_q4`, `ref_mtp_q4`; both also build `ref_compare`). `ref_dump` writes the layer output of qwen35moe (`l_out-N`, `[2048, tokens]`) and of qwen4exp (`l_last-N`, the 4-stream residual `[2048, 4, tokens]`: per token, per stream, 2048 floats), a `.layers.idx` (one line `name ne0 ne1 ne2 ne3` a record) and, with `REF_DUMP_NAMES=a,b` (callback names without the layer number: `hc_norm`, `hc_inject`, `hc_gate`, `hc_mixed`, `hc_combine`, `ple_embd`, `ple_gate`, `ple_gated_value`, `ple_conv_out`, `result_norm`, `h_nextn`), `.tensors` and `.tensors.idx`; `REF_THREADS=N` sets the threads (the results of this reference do not depend on them: 1 and 8 threads gave identical dumps). The names match exactly, not their `(view)` and `(reshaped)` aliases. `ref_compare A B n_vocab n_embd n_routed` is the fast form of `tests/compare_logits.py` with a table per layer (rows, minimum, 1st percentile and median row cosine, median and largest relative difference). The oracle files, their layout and the commands that wrote them are in `docs/roadmap/epic-evidence/Q4/oracle/README.md` (not in git); the tests `reference_qwen4` and `reference_qwen4_long` (`tests/verify_reference_qwen4.sh`, `-DSLUICE_TEST_MODEL_QWEN4`) check a fresh dump against it byte for byte. The noise floor of this reference and the rules for judging a run against it are in [Qwen4 reference: noise floor and thresholds](#qwen4-reference-noise-floor-and-thresholds).
@@ -124,9 +140,9 @@ antirez's file is the one with a BF16 token embedding.
 
 ## The ctest list
 
-The list, copied from [Run the tests](../runbook/tests.md#run-the-tests) step 6; the
+The list, copied from [Run the tests](../runbook/tests.md#run-the-tests) step 7; the
 operator steps, the fast no-model run and the peak-RSS numbers stay there.
-Not in the text that follows: `iq_low`, `iq_low_inkling`, `memwatch` (see "The low-bit IQ types" above). The counts assume `-DSLUICE_TEST_MODEL` is set (section 8 step 3): without
+Not in the text that follows: `iq_low`, `iq_low_inkling`, `memwatch` (see "The low-bit IQ types" above). The counts assume `-DSLUICE_TEST_MODEL` is set (section 8 step 4): without
 it a build registers only the no-model tests plus, in a SYCL build,
 `cmake_config`, `gpu_present` and `sycl_mem`. The copied text carries fact
 fixes checked against the CMakeLists.txt registration lines.

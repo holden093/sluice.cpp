@@ -14,8 +14,8 @@ if [ ! -f "$model" ] || [ ! -f "$oracle/p8k.ids" ]; then
 fi
 . "$here/isolate_config.sh"
 work=$build/q4_pcache_work
-rm -rf "$work"
-mkdir -p "$work"
+. "$here/clean_dumps.sh"
+fresh_dir "$build" "$work"
 head -2560 "$oracle/p8k.ids" > "$work/p1.ids"
 head -2660 "$oracle/p8k.ids" > "$work/p2.ids"
 run() { # ids dump [extra flags]
@@ -29,4 +29,5 @@ run "$work/p2.ids" "$work/l2c.logits" --prompt-cache "$work/pc.bin" --stats > "$
 run "$work/p2.ids" "$work/l2.logits" > "$work/run3.log" 2>&1
 grep -E "prompt cache|reused|resum" "$work/run2.log" | head -3 || true
 cmp "$work/l2c.logits" "$work/l2.logits" || { echo "q4_pcache: the logits after a resumed prompt differ from those of a run without the cache"; exit 1; }
+clean_dumps "$build" "$work"
 echo "q4_pcache: PASS (a prompt of 2,660 tokens resumed from the cache of its first 2,560 gives the logits of the uncached run, bit for bit)"

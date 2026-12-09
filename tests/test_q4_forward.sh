@@ -41,8 +41,8 @@ nctx=$((nprompt + ngen + 64))
 # An oracle directory named oracle<suffix> gets its own work directory.
 tag=$(basename "$oracle" | sed 's/^oracle//')
 work=$build/q4_forward_$which$tag
-rm -rf "$work"
-mkdir -p "$work"
+. "$here/clean_dumps.sh"
+fresh_dir "$build" "$work"
 # sluice continues with the reference's own greedy tokens (the argmax of each of its logit vectors), so every position is computed from the same inputs as the reference's:
 # one near tie that flips then counts as one top token, and does not turn all later positions into other computations.
 python3 -I - "$oracle/$p.logits" "$ngen" "$work/tokens.ids" <<'PY'
@@ -88,4 +88,5 @@ PY
     tail -1 "$work/sets.log" > /dev/null
     grep "block sets" "$work/sets.log" || true
 fi
+clean_dumps "$build" "$work"
 echo "q4_forward ($which): PASS"

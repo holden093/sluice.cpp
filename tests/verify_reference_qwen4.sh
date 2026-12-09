@@ -29,8 +29,8 @@ fi
 # An oracle directory named oracle<suffix> gets its own work directory.
 tag=$(basename "$oracle" | sed 's/^oracle//')
 out=$build/verify-qwen4-$which$tag
-rm -rf "$out"
-mkdir -p "$out"
+. "$here/clean_dumps.sh"
+fresh_dir "$build" "$out"
 
 case "$which" in
     short) prompt=p37; ngen=16; names=hc_norm,hc_inject,hc_gate,hc_mixed,hc_combine,ple_embd,ple_gate,ple_gated_value,ple_conv_out,result_norm,h_nextn
@@ -54,5 +54,5 @@ if [ "$which" = short ]; then
     cmp "$out/$prompt.mtp" "$oracle/$prompt.mtp"
     echo "$prompt.mtp: identical to the oracle"
 fi
-rm -rf "$out"
+clean_dumps "$build" "$out"
 echo PASS

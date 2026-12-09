@@ -18,5 +18,5 @@ if(SLUICE_TEST_MODEL_ANTIREZ)
 endif()
 
 # the guard of that exemption, on synthetic dumps (no model)
-add_test(NAME mtp_exempt COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_mtp_exempt.py ${CMAKE_BINARY_DIR}/mtp_exempt_work)
+add_test(NAME mtp_exempt COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_mtp_exempt.py ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/mtp_exempt_work)
 set_tests_properties(mtp_exempt PROPERTIES TIMEOUT 600)

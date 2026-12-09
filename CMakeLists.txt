@@ -493,3 +493,6 @@ include(cmake/q4_8d.cmake)
 
 # Q4.8e: antirez's file against its reference oracle (cmake/q4_8e.cmake).
 include(cmake/q4_8e.cmake)
+
+# TD: test dump hygiene (cmake/td.cmake).
+include(cmake/td.cmake)

@@ -20,8 +20,8 @@ fi
 # An oracle directory named oracle<suffix> gets its own work directory.
 tag=$(basename "$oracle" | sed 's/^oracle//')
 work=$build/q4_layers_work$tag
-rm -rf "$work"
-mkdir -p "$work"
+. "$here/clean_dumps.sh"
+fresh_dir "$build" "$work"
 # Always built from the current source into the work directory (as tests/test_ref_compare.sh does): a binary left in the build directory by an older source must never judge a run.
 ${CXX_REF:-g++} -O2 -std=c++17 "$repo/tools/ref_compare.cpp" -o "$work/ref_compare"
 "$build/test_q4_layers" "$model" "$oracle" "$work/eng" > "$work/layers.log"
@@ -30,4 +30,5 @@ noise=(--noise "$oracle/p37u" --noise "$oracle/p37t8")
 [ -f "$oracle/p37r.logits" ] && noise+=(--noise "$oracle/p37r") # as test_q4_forward.sh
 "$work/ref_compare" "$work/eng" "$oracle/p37" 248320 2048 8 --streams 4 "${noise[@]}" --cut 39 --factor 2.6 --layers-only > "$work/cmp.log" || { tail -30 "$work/cmp.log"; echo "q4_layers: ref_compare FAIL"; exit 1; }
 tail -1 "$work/cmp.log"
+clean_dumps "$build" "$work"
 echo "q4_layers: PASS"

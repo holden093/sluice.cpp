@@ -23,8 +23,8 @@ done
 . "$here/isolate_config.sh"
 # an oracle directory named oracle<suffix> gets its own work directory
 work=$build/q4_gen_work$(basename "$oracle" | sed 's/^oracle//')
-rm -rf "$work"
-mkdir -p "$work"
+. "$here/clean_dumps.sh"
+fresh_dir "$build" "$work"
 for spec in "$@"; do
 p=${spec%%:*}
 floor=0
@@ -54,3 +54,4 @@ if n != len(ref) or fe < need:
 print("q4_gen: PASS")
 PY
 done
+clean_dumps "$build" "$work"

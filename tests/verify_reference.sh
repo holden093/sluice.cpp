@@ -49,7 +49,8 @@ if [ ! -x "$build/ref_dump" ] || [ ! -x "$build/ref_mtp" ]; then
 fi
 # One output directory per variant, so reference (--cpu) and reference_gpu can run side by side under ctest -j.
 if [[ " $VERIFY_SLUICE_ARGS " == *" --cpu "* ]]; then out=$build/verify-cpu; else out=$build/verify-gpu; fi
-mkdir -p "$out"
+. "$here/clean_dumps.sh"
+fresh_dir "$build" "$out"
 
 "$build/sluice" -m "$model" -f "$here/data/tok_corpus.txt" --dump-tokens "$out/corpus.ids"
 cmp "$out/corpus.ids" "$here/data/tok_corpus.ids"
@@ -68,3 +69,4 @@ python3 -I "$here/compare_logits.py" "$out/eng" "$out/ref" "$out/noise"
 GGML_CPU_TILED_MM=0 "$build/ref_mtp" "$model" "$out/p.ids" 4 "$out/noise.mtp" 2>/dev/null
 "$build/sluice" -m "$model" --tokens "$out/p.ids" -n 4 --temp 0 --ignore-eos -c 4096 --cache-mib 6144 --dump-mtp "$out/eng.mtp" >/dev/null
 python3 -I "$here/compare_mtp.py" "$out/eng.mtp" "$out/ref.mtp" "$out/noise.mtp"
+clean_dumps "$build" "$out"

@@ -9,13 +9,43 @@
    ```
 
 2. To run every test that needs no model, run `ctest --test-dir build`. It also runs `names` (no old names are left in the tracked files). In a SYCL build, it also runs `cmake_config`. That test makes sure that a plain configure selects SYCL and that a missing oneAPI stops cmake with the `-DSLUICE_SYCL=OFF` message. It configures the repository three times under `build/check_cmake` and builds nothing.
-3. To enable the model tests, configure with the model path.
+3. A test that writes large files (model outputs, per-layer dumps, prompt caches) cleans up after itself:
+
+   - When it passes, it deletes the files over 1 MiB in its own work directory. The logs and the small files stay.
+   - When it fails, it deletes nothing at the end, so you can look at the files. The test's output has the line `dumps kept in <path>` (run `ctest` with `--output-on-failure` to see it).
+   - The next run of the same test replaces them. Copy what you want to keep before you run it again.
+   - A test deletes only inside a directory that is strictly inside the build directory. It never deletes the build directory itself, `/`, an empty path or anything outside the build directory, also not through a link or `..`.
+
+   To keep the files of a passing run too, set `SLUICE_TEST_KEEP_DUMPS=1`:
+
+   ```sh
+   SLUICE_TEST_KEEP_DUMPS=1 ctest --test-dir build -R '^q4_forward_short$' --output-on-failure
+   ```
+
+   The work directories are:
+
+   | Test | Work directory in the build directory |
+   |---|---|
+   | `q4_forward_*` | `q4_forward_<prompt><tag>` (`<prompt>`: `short`, `long`, `8k`, `20k`) |
+   | `q4_mtp_*` | `q4_mtp_<prompt><tag>` |
+   | `reference_qwen4*` | `verify-qwen4-<prompt><tag>` |
+   | `q4_layers`, `q4_gen` | `q4_layers_work<tag>`, `q4_gen_work<tag>` |
+   | `q4_q8`, `q4_q8_xl` | `q4_q8_<kind>` (the first argument of the test script) |
+   | `q4_pcache`, `ngram_table` | `q4_pcache_work`, `ngram_table_work` |
+   | `reference`, `reference_gpu` | `verify-cpu`, `verify-gpu` |
+   | `q4_loader`, `mtp_exempt` | `q4_loader_work`, `mtp_exempt_work/<row number>` |
+   | `clean_dumps` | `clean_dumps_work` |
+
+   `<tag>` is the name of the oracle directory without its leading `oracle`: empty for `oracle`, `-antirez` for `oracle-antirez`.
+
+   While they run, the long tests still need the space: about 25 GB for the 20,000-token prompt and 10 GB for the 8,192-token one.
+4. To enable the model tests, configure with the model path.
 
    ```sh
    cmake -S . -B build -DSLUICE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
    ```
 
-4. The tests `reference` and `reference_gpu` need the reference. The reference is llama.cpp at a pinned commit, under `reference/`. You do not have to build it by hand. When `ref_dump` or `ref_mtp` is missing from the build directory, `tests/verify_reference.sh` runs `tools/build_reference.sh <build dir>`. That script:
+5. The tests `reference` and `reference_gpu` need the reference. The reference is llama.cpp at a pinned commit, under `reference/`. You do not have to build it by hand. When `ref_dump` or `ref_mtp` is missing from the build directory, `tests/verify_reference.sh` runs `tools/build_reference.sh <build dir>`. That script:
 
    - builds llama.cpp in `reference/llama.cpp/build`, then the two helper programs into the build directory.
    - uses a lock, so parallel ctest runs do not build twice.
@@ -50,7 +80,7 @@
 
    **The Qwen4 GPU kernels (Q4.8).** The test `sycl_kernels_q4` compares the GPU matrix kernels of the Q4_K, Q5_K and BF16 types with the CPU kernels, on tensors of the Unsloth Qwen4 file and on random blocks. It is added to a SYCL build when you pass `-DSLUICE_TEST_MODEL_QWEN4=<the first file>`, and it skips (exit status 77) without the file or a GPU. It takes about 1 second with the model file in the page cache and 0.3 GiB of resident memory. It holds the model lock.
 
-5. Build sluice and the tests again.
+6. Build sluice and the tests again.
 
    ```sh
    cmake --build build
@@ -58,7 +88,7 @@
 
    The SYCL build is the default ([Build](setup.md#build)). The next subsection lists the facts about the SYCL build and its tests.
 
-6. Run the full set. It reads the model many times and takes a long time: about 15 minutes for the SYCL build on the test machine (`sycl_gpu` and `sycl_kernels` take most of it). Run it when the machine is on AC power and idle.
+7. Run the full set. It reads the model many times and takes a long time: about 15 minutes for the SYCL build on the test machine (`sycl_gpu` and `sycl_kernels` take most of it). Run it when the machine is on AC power and idle.
 
    ```sh
    ctest --test-dir build --output-on-failure
@@ -88,7 +118,7 @@
    flock build/model-run.lock systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 3600 <command>
    ```
 
-7. To run only the reference comparison by hand, run these commands:
+8. To run only the reference comparison by hand, run these commands:
 
    ```sh
    tests/verify_reference.sh models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf build
@@ -96,8 +126,8 @@
    ```
 
    Without `--cpu`, in a SYCL build (the `CMakeCache.txt` of the build directory has `SLUICE_SYCL:BOOL=ON`), the script starts sluice once on the verify prompt. It prints `no SYCL GPU: skipped` and exits 77 only when sluice reports the note "no SYCL GPU". It exits 1 when sluice dies or runs without a report of `(SYCL)`. In a CPU-only build (`SLUICE_SYCL=OFF`), it prints a skip note and exits 77. ctest names the GPU run `reference_gpu`.
-8. Do not tighten the thresholds in `tests/compare_logits.py`. The results cannot be bit-exact. The rule and its reason are in [AGENTS.md](../../AGENTS.md#verification-rules).
-9. After a change to a GPU kernel, `sycl_kernels` and `sycl_gpu` must pass; a change that touches the Q4_K, Q5_K or BF16 kernels must pass `sycl_kernels_q4` too. The rule is in [AGENTS.md](../../AGENTS.md#verification-rules).
+9. Do not tighten the thresholds in `tests/compare_logits.py`. The results cannot be bit-exact. The rule and its reason are in [AGENTS.md](../../AGENTS.md#verification-rules).
+10. After a change to a GPU kernel, `sycl_kernels` and `sycl_gpu` must pass; a change that touches the Q4_K, Q5_K or BF16 kernels must pass `sycl_kernels_q4` too. The rule is in [AGENTS.md](../../AGENTS.md#verification-rules).
 
 ## Facts about the SYCL build and its tests
 

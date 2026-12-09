@@ -3,6 +3,7 @@ target_sources(sluicecore PRIVATE ${CMAKE_SOURCE_DIR}/src/arch_qwen4exp.c)
 
 add_executable(test_q4_loader tests/test_q4_loader.c)
 target_compile_options(test_q4_loader PRIVATE -UNDEBUG)
+target_compile_definitions(test_q4_loader PRIVATE SLUICE_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}" SLUICE_TEST_GUARD_ROWS="${CMAKE_SOURCE_DIR}/tests/guard_rows.txt")
 target_link_libraries(test_q4_loader PRIVATE sluicecore)
 add_test(NAME q4_loader COMMAND test_q4_loader ${CMAKE_BINARY_DIR}/q4_loader_work)
 

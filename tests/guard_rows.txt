@@ -1,0 +1,23 @@
+# The rows of the three removal guards (tests/clean_dumps.sh, tests/test_mtp_exempt.py, tests/test_q4_loader.c), read by each one's test.
+# verdict|what|build directory|work directory      A leading @ is the test's throwaway parent. An empty field is an empty argument.
+# Rows with an empty path or "/" are given to the guard's decision only, never to a removal.
+allow|a subdirectory|@/build|@/build/w
+allow|a deeper subdirectory|@/build|@/build/w/deep
+allow|a trailing slash|@/build|@/build/w/
+allow|a double slash|@/build|@/build//w
+allow|a trailing slash on the build directory|@/build/|@/build/w
+allow|a double slash in the build directory|@//build|@/build/w
+refuse|the build directory itself|@/build|@/build
+refuse|the build directory itself with a trailing slash|@/build|@/build/
+refuse|a sibling named <build>-other|@/build|@/build-other
+refuse|a subdirectory of <build>-other|@/build|@/build-other/w
+refuse|a sibling named <build>other|@/build|@/buildother
+refuse|a subdirectory of <build>other|@/build|@/buildother/w
+refuse|a directory outside|@/build|@/outside/w
+refuse|a link in the build directory that points outside|@/build|@/build/link
+refuse|a path below such a link|@/build|@/build/link/w
+refuse|a path that climbs out with ..|@/build|@/build/a/../../x
+refuse|"/"|@/build|/
+refuse|"/" as the build directory|/|@/build/w
+refuse|an empty work directory|@/build|
+refuse|an empty build directory||@/build/w

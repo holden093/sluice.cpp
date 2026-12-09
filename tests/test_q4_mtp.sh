@@ -19,8 +19,8 @@ n=4
 # An oracle directory named oracle<suffix> gets its own work directory.
 tag=$(basename "$oracle" | sed 's/^oracle//')
 work=$build/q4_mtp_$which$tag
-rm -rf "$work"
-mkdir -p "$work"
+. "$here/clean_dumps.sh"
+fresh_dir "$build" "$work"
 "$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n "$n" --temp 0 --ignore-eos -c 4096 --cache-mib 12288 --dump-mtp "$work/eng.mtp" --dump-logits "$work/eng.logits" > "$work/run.log" 2>&1
 noise=("$oracle/${p}u.mtp")
 for s in r n; do # llama.cpp without llamafile (r) and without its repacked kernels (n), as test_q4_forward.sh
@@ -30,4 +30,5 @@ rule=()
 [ -z "$exempt" ] || rule=(--exempt "$exempt" --trunk "$work/eng.logits" "$oracle/$p.logits")
 python3 -I "$here/compare_mtp_q4.py" "${rule[@]}" "$work/eng.mtp" "$oracle/$p.mtp" "${noise[@]}" | tee "$work/cmp.log"
 tail -1 "$work/cmp.log" | grep -q PASS || { echo "q4_mtp ($which): FAIL"; exit 1; }
+clean_dumps "$build" "$work"
 echo "q4_mtp ($which): PASS"

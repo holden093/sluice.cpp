@@ -1,5 +1,8 @@
 // Q4.2: the multi-file GGUF loader, the qwen4exp descriptor and the model_load stop, on synthetic two-part files (tests/synth_qwen4.h). No model.
 // Usage: test_q4_loader WORKDIR
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // nftw
+#endif
 #include "synth_qwen4.h"
 
 #include "arch.h"
@@ -10,8 +13,14 @@
 #include "model_impl.h"
 #include "util.h"
 
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
+#include <limits.h>
 #include <math.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -233,6 +242,157 @@ static void broken(const char *what, q4opts o, const char *want_open, const char
     else CHECK(ok, "%s: the descriptor check refused: %s", what, err);
 }
 
+// After a PASS the synthetic models and the fingerprint sample over 1 MiB go (as tests/clean_dumps.sh does for the shell tests); a failing run keeps them and says where,
+// and so does SLUICE_TEST_KEEP_DUMPS=1. Nothing is removed outside a directory that resolves to one strictly inside the build directory (SLUICE_TEST_BUILD_DIR, from CMake).
+static bool inside_build(const char *build, const char *dir) {
+    char b[PATH_MAX], d[PATH_MAX];
+    if (!*build || !*dir || !realpath(build, b) || !realpath(dir, d) || !strcmp(b, "/")) return false;
+    const size_t n = strlen(b);
+    return !strncmp(d, b, n) && d[n] == '/' && d[n + 1];
+}
+
+static bool own_file(const char *name) { // the large files this test writes: GGUF parts and the fingerprint sample
+    unsigned part, count;
+    int end = 0;
+    const char *tail = strlen(name) > 20 ? name + strlen(name) - 20 : "";
+    return !strcmp(name, "fp.bin") || (sscanf(tail, "-%5u-of-%5u.gguf%n", &part, &count, &end) == 2 && end == 20);
+}
+
+static int remove_large(const char *build, const char *dir) {
+    if (!inside_build(build, dir)) {
+        printf("q4_loader: \"%s\" is not inside the build directory \"%s\": nothing removed\n", dir, build);
+        return -1;
+    }
+    DIR *d = opendir(dir);
+    if (!d) die_errno("open %s", dir);
+    for (const struct dirent *e; (e = readdir(d));) {
+        char path[1024];
+        struct stat st;
+        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        if (own_file(e->d_name) && !lstat(path, &st) && S_ISREG(st.st_mode) && st.st_size > 1 << 20 && unlink(path)) die_errno("remove %s", path);
+    }
+    closedir(d);
+    return 0;
+}
+
+// The line a failing run ends with, printed however it stops: a failed check, die() or a failed assert. Children of in_child are not the run.
+static char kept[PATH_MAX + 32];
+static pid_t main_pid;
+static bool passed;
+
+static void say_kept(void) {
+    if (!passed && getpid() == main_pid && write(STDOUT_FILENO, kept, strlen(kept)) < 0) _exit(1);
+}
+
+static void say_kept_signal(int sig) {
+    (void)sig;
+    say_kept(); // SA_RESETHAND: the signal then ends the process as before
+}
+
+static void keep_note(const char *dir) {
+    char full[PATH_MAX];
+    if (!realpath(dir, full)) die_errno("resolve %s", dir);
+    snprintf(kept, sizeof kept, "dumps kept in %s\n", full);
+    main_pid = getpid();
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    atexit(say_kept);
+    const struct sigaction sa = {.sa_handler = say_kept_signal, .sa_flags = SA_RESETHAND};
+    if (sigaction(SIGABRT, &sa, NULL) || sigaction(SIGSEGV, &sa, NULL) || sigaction(SIGBUS, &sa, NULL)) die_errno("sigaction");
+}
+
+// The rows shared with the other two guards (tests/guard_rows.txt), on a throwaway tree inside the work directory.
+static const char *guard_files[] = {"build/w", "build/w/deep", "build", "build-other", "build-other/w", "buildother", "buildother/w", "outside/w", "x"};
+#define GUARD_FILES (int)(sizeof guard_files / sizeof *guard_files)
+#define GUARD_NAME "m-00001-of-00002.gguf" // a name the test counts as its own
+
+static void guard_tree(const char *top) {
+    const char *dirs[] = {"", "/build", "/build/a", "/build/w", "/build/w/deep", "/build-other", "/build-other/w", "/buildother", "/buildother/w", "/outside", "/outside/w", "/x"};
+    char p[1200], to[1200];
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        snprintf(p, sizeof p, "%s%s", top, dirs[i]);
+        if (mkdir(p, 0755) && errno != EEXIST) die_errno("mkdir %s", p);
+    }
+    for (int i = 0; i < GUARD_FILES; i++) {
+        snprintf(p, sizeof p, "%s/%s/" GUARD_NAME, top, guard_files[i]);
+        const int fd = open(p, O_WRONLY | O_CREAT, 0644);
+        if (fd < 0 || ftruncate(fd, 2 << 20) || close(fd)) die_errno("write %s", p);
+    }
+    snprintf(p, sizeof p, "%s/build/link", top);
+    snprintf(to, sizeof to, "%s/outside", top);
+    if (symlink(to, p) && errno != EEXIST) die_errno("link %s", p);
+}
+
+static bool guard_there(const char *top, const char *target) { // all must exist, except what lies below target (NULL: all)
+    char p[1200], below[PATH_MAX] = "";
+    if (target && !realpath(target, below)) die_errno("resolve %s", target);
+    const size_t n = strlen(below);
+    for (int i = 0; i < GUARD_FILES; i++) {
+        snprintf(p, sizeof p, "%s/%s/" GUARD_NAME, top, guard_files[i]);
+        if (!(n && !strncmp(p, below, n) && p[n] == '/') && access(p, F_OK)) return false;
+    }
+    return true;
+}
+
+static int guard_remove(const char *path, const struct stat *st, int type, struct FTW *ftw) { // nftw with FTW_PHYS: a link is removed, not followed
+    (void)st, (void)type, (void)ftw;
+    return remove(path);
+}
+
+static void check_remove_large(void) {
+    char top[1024], full[PATH_MAX], line[512];
+    if (!realpath(work, full)) die_errno("resolve %s", work);
+    if (strlen(full) > 900) die("work directory path too long: %s", full);
+    snprintf(top, sizeof top, "%.900s/rows", full);
+    FILE *f = fopen(SLUICE_TEST_GUARD_ROWS, "r");
+    if (!f) die_errno("open %s", SLUICE_TEST_GUARD_ROWS);
+    int rows = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (*line == '#') continue;
+        line[strcspn(line, "\n")] = 0;
+        char *field[4], *at = line, build[1600], dir[1600];
+        for (int i = 0; i < 4; i++)
+            if (!(field[i] = strsep(&at, "|"))) die("bad row in %s", SLUICE_TEST_GUARD_ROWS);
+        const bool allow = !strcmp(field[0], "allow");
+        snprintf(build, sizeof build, "%s%s", *field[2] == '@' ? top : "", field[2] + (*field[2] == '@'));
+        snprintf(dir, sizeof dir, "%s%s", *field[3] == '@' ? top : "", field[3] + (*field[3] == '@'));
+        guard_tree(top);
+        rows++;
+        if (!*build || !*dir || !strcmp(build, "/") || !strcmp(dir, "/")) { // never reaches a removal
+            CHECK(!inside_build(build, dir), "guard accepts %s", field[1]);
+        } else {
+            const int rc = remove_large(build, dir);
+            CHECK((rc == 0) == allow, "row \"%s %s\": cleanup returns %d", field[0], field[1], rc);
+            if (allow) {
+                char gone[1700];
+                snprintf(gone, sizeof gone, "%s/" GUARD_NAME, dir);
+                CHECK(access(gone, F_OK) && guard_there(top, dir), "row \"%s\": the wrong files are left", field[1]);
+            } else
+                CHECK(guard_there(top, NULL), "row \"%s\": a refused cleanup removed a file", field[1]);
+        }
+    }
+    fclose(f);
+    CHECK(rows >= 20, "%d shared rows read", rows);
+
+    // inside an accepted directory only the test's own large files go
+    char own[1200], foreign[1200], small[1200], build[1100], inner[1100];
+    guard_tree(top);
+    snprintf(build, sizeof build, "%s/build", top);
+    snprintf(inner, sizeof inner, "%s/build/a", top);
+    snprintf(own, sizeof own, "%s/fp.bin", inner);
+    snprintf(foreign, sizeof foreign, "%s/somebody-else.bin", inner);
+    snprintf(small, sizeof small, "%s/s-00001-of-00001.gguf", inner);
+    const char *files[] = {own, foreign, small};
+    for (int i = 0; i < 3; i++) {
+        const int fd = open(files[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0 || ftruncate(fd, i == 2 ? 100 : 2 << 20) || close(fd)) die_errno("write %s", files[i]);
+    }
+    CHECK(remove_large(build, inner) == 0, "cleanup refuses a directory inside the build directory");
+    CHECK(access(own, F_OK), "the test's own large file stays");
+    CHECK(!access(foreign, F_OK), "a large file the test does not write is gone");
+    CHECK(!access(small, F_OK), "a small file is gone");
+    if (nftw(top, guard_remove, 16, FTW_DEPTH | FTW_PHYS)) die_errno("remove %s", top);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--case")) { // a child of in_child
         for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
@@ -241,7 +401,13 @@ int main(int argc, char **argv) {
     }
     if (argc < 2 || argc > 3) { fprintf(stderr, "usage: test_q4_loader WORKDIR [qwen4 model part 1]\n"); return 2; }
     work = argv[1];
-    mkdir(work, 0755);
+    const bool made = !mkdir(work, 0755);
+    if (!inside_build(SLUICE_TEST_BUILD_DIR, work)) {
+        fprintf(stderr, "test_q4_loader: WORKDIR \"%s\" is not inside the build directory %s: nothing done\n", work, SLUICE_TEST_BUILD_DIR);
+        if (made) rmdir(work);
+        return 2;
+    }
+    keep_note(work);
 
     // ---- a good model: two parts, offsets across parts
     char path[512], out[4096], err[512];
@@ -497,6 +663,11 @@ int main(int argc, char **argv) {
         in_child(load_model, argv[2], out, sizeof out);
         printf("%s", out);
     }
+    check_remove_large();
+    const char *keep = getenv("SLUICE_TEST_KEEP_DUMPS");
+    if (!failures && keep && !strcmp(keep, "1")) printf("%.*s (SLUICE_TEST_KEEP_DUMPS=1)\n", (int)strlen(kept) - 1, kept);
+    else if (!failures && remove_large(SLUICE_TEST_BUILD_DIR, work)) failures++;
+    passed = !failures;
     printf(failures ? "q4_loader: %d FAILED\n" : "q4_loader: PASS\n", failures);
     return failures != 0;
 }

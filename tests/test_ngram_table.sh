@@ -19,7 +19,8 @@ if [ ! -f "$model" ] || [ ! -f "$part2" ] || [ ! -f "$table" ] || [ ! -f "$oracl
 fi
 . "$here/isolate_config.sh"
 work=$build/ngram_table_work
-rm -rf "$work"
+. "$here/clean_dumps.sh"
+fresh_dir "$build" "$work"
 mkdir -p "$work/xdg/sluice"
 fail() { echo "ngram_table: $*"; exit 1; }
 run() { # name sluice-args...
@@ -78,4 +79,5 @@ if "$build/sluice" -m "$model" --cpu --tokens "$oracle/p37.ids" -n 4 --temp 0 -c
     fail "a prompt cache made with another table was accepted"
 fi
 grep -q "refused: made for another model file" "$work/pc2.err" || fail "wrong refusal of the prompt cache: $(tail -n 2 "$work/pc2.err")"
+clean_dumps "$build" "$work"
 echo "ngram_table: PASS"

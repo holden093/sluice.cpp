@@ -18,8 +18,8 @@ if [ ! -f "$model" ] || [ ! -f "$oracle/p37.ids" ] || { [ "$kind" = xl ] && [ ! 
 fi
 . "$here/isolate_config.sh"
 work=$build/q4_q8_$kind
-rm -rf "$work"
-mkdir -p "$work"
+. "$here/clean_dumps.sh"
+fresh_dir "$build" "$work"
 fail() { echo "q4_q8 $kind: $*"; exit 1; }
 args=(-m "$model" --cpu --tokens "$oracle/p37.ids" -n 16 --temp 0 --ignore-eos -c 4096 --cache-mib 6144)
 [ "$kind" = xl ] && args+=(--ngram-table "$table")
@@ -49,4 +49,5 @@ if [ "$kind" = xl ]; then
 else
     if "$build/sluice" "${args[@]}" --draft-max 1 > "$work/draft.out" 2> "$work/draft.err"; then fail "--draft-max was accepted for a file without an MTP head"; fi
 fi
+clean_dumps "$build" "$work"
 echo "q4_q8 $kind: PASS"
