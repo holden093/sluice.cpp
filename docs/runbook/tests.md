@@ -80,6 +80,8 @@
 
    **The Qwen4 hyper-connection kernels (Q4.9a).** The tests `sycl_kernels_hc` (with `-DSLUICE_TEST_MODEL_QWEN4`) and `sycl_kernels_hc_antirez` (with `-DSLUICE_TEST_MODEL_ANTIREZ`) compare the GPU kernels of Qwen4's mixers with the CPU, on tensors of the file. They need a SYCL build and a GPU.
 
+   **The GPU backend's weight types (Q4.9b).** The tests `sycl_dense_q4`, `sycl_dense_antirez` and `sycl_dense_q35` (with `-DSLUICE_TEST_MODEL_QWEN4`, `-DSLUICE_TEST_MODEL_ANTIREZ` and `-DSLUICE_TEST_MODEL`) run the GPU backend's own matrix path and its embedding decode against the CPU on real weights. They need a SYCL build and a GPU.
+
    **The Qwen4 GPU kernels (Q4.8).** The test `sycl_kernels_q4` compares the GPU matrix kernels of the Q4_K, Q5_K and BF16 types with the CPU kernels, on tensors of the Unsloth Qwen4 file and on random blocks. It is added to a SYCL build when you pass `-DSLUICE_TEST_MODEL_QWEN4=<the first file>`, and it skips (exit status 77) without the file or a GPU. It takes about 1 second with the model file in the page cache and 0.3 GiB of resident memory. It holds the model lock.
 
 6. Build sluice and the tests again.

@@ -138,8 +138,9 @@ int model_gpu_fit(const model *m, char *why, size_t cap) {
         snprintf(why, cap, "its hyper-connection layers have no GPU kernels yet (Q4.9)");
         return 0;
     }
-    if (m->embd_type != T_Q8_0 && m->embd_type != T_F32) { // (T_F32 = 0: a model struct that was never loaded, in the kernel-set tests)
-        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not read yet (Q4.9)", m->embd_type);
+    // The embedding rows are decoded by quant_decode_row on the CPU (gpu_sycl_embed): the types of the supported files and the plain ones. (T_F32 = 0: a model struct that was never loaded, in the kernel-set tests)
+    if (m->embd_type != T_Q8_0 && m->embd_type != T_F32 && m->embd_type != T_Q5_K && m->embd_type != T_BF16 && m->embd_type != T_F16) {
+        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not decode (it takes Q8_0, Q5_K, BF16, F16 and F32)", m->embd_type);
         return 0;
     }
     if (!sched_is_identity(m)) {

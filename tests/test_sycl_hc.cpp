@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <map>
+#include <set>
 #include <string>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -39,6 +40,7 @@ static std::string g_file_key;                      // the file's name without i
 static std::map<std::string, double> g_floors;      // "mixer|n" -> the recorded floor of this file (tests/hc_floors.txt)
 static std::string g_floors_path;                   // the table that was read
 static bool g_floors_readable;
+static std::set<std::string> g_floors_duplicate;   // keys of this file that the table holds twice
 static void result(const std::string &what, const char *sub, double rel, long bad, double limit = 1e-5) {
     const bool ok = rel <= limit && bad == 0;
     if (!ok) failures++;
@@ -347,6 +349,9 @@ static void check_mixer(model *cpu, const bufs &b, const std::string &what, cons
         } else if (at == g_floors.end()) {
             snprintf(sub, sizeof sub, "cap: no entry \"%s|%s|%d\" in %s", g_file_key.c_str(), what.c_str(), n, g_floors_path.c_str());
             result(what, sub, 1, 0);
+        } else if (g_floors_duplicate.count(key)) {
+            snprintf(sub, sizeof sub, "cap: duplicate entry \"%s|%s|%d\" in %s", g_file_key.c_str(), what.c_str(), n, g_floors_path.c_str());
+            result(what, sub, 1, 0);
         } else if (!(at->second > 0)) {
             snprintf(sub, sizeof sub, "cap: the entry \"%s|%s|%d\" in %s is %.3e, not positive", g_file_key.c_str(), what.c_str(), n, g_floors_path.c_str(), at->second);
             result(what, sub, 1, 0);
@@ -399,7 +404,11 @@ int main(int argc, char **argv) {
             line[strcspn(line, "\n")] = 0;
             std::vector<std::string> f; // file, mixer, n, floor, CPU-only lower bound
             for (char *at = line, *tok; (tok = strsep(&at, "|"));) f.push_back(tok);
-            if (f.size() == 5 && f[0] == g_file_key) g_floors[f[1] + "|" + f[2]] = atof(f[3].c_str());
+            if (f.size() == 5 && f[0] == g_file_key) {
+                const std::string k = f[1] + "|" + f[2];
+                if (g_floors.count(k)) g_floors_duplicate.insert(k);
+                g_floors[k] = atof(f[3].c_str());
+            }
         }
         fclose(f);
     }

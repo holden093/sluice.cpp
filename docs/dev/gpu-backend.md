@@ -39,6 +39,16 @@ Per layer: part A up to the routing is enqueued and the CPU waits with `sk_wait`
 
 The prefetch calls in that flow are [expert-cache.md](expert-cache.md).
 
+## Weight types and input formats (Q4.9b)
+
+Each matrix reads its input in the format of its weight type, the pairing of `quant_input` in src/quant.c (`in_format` in gpu_sycl.cpp): Q8_0 weights read Q8_0 input (34-byte blocks of 32 values, here `q` and `d` arrays), the K-quants (Q4_K, Q5_K, Q6_K) and the IQ types (IQ3_S, IQ4_XS) read Q8_K (256-value blocks), BF16 and F32 weights read the float input (the BF16 kernels round it as the CPU does). Q8_0, Q8_K and the float rows of one input are `struct In`; `mm` picks the form its weight type reads and dies if the site did not make it. A site makes the forms its matrices need (`fmt_mask`): the layer's norm output (`a_head`: the fused norm and Q8_0 quantization when some matrix reads Q8_0, the plain norm otherwise, and a Q8_K pass into `qk0` when some matrix reads Q8_K), the post norm (the shared expert's gate and up), the DeltaNet's gated norm (rows of 128 values are not whole Q8_K blocks: the norm first, then the quantization of all rows), the attention's gate (`sk_ew_quant` takes the weight type, or `sk_ew` for a float consumer), the shared expert's hidden, and the output head. A model whose matrices are all Q8_0 (qwen35moe) takes exactly the earlier kernels in the earlier order: the golden outputs and `sycl_gpu` are unchanged.
+
+`check_type` (at `gpu_create`) accepts the types the SYCL matrix kernels read: Q8_0, IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K, F32 and BF16 (`gpu_sycl_type_ok`); every dense matrix of every layer, not only the experts, the router, the shared expert gate and the output, is checked now, with its input length (a multiple of 64 values for Q8_0, F32 and BF16, of 256 for the others). The routed experts of a layer must still be one type for gate and up, neither Q8_0 nor BF16 (`gpu_create` dies otherwise), and the router weights F32.
+
+The embedding rows are decoded on the CPU into the residual (shared memory), by `quant_decode_row`, the function the CPU path uses (`gpu_sycl_embed`): the rows are the CPU's to the bit for Q8_0, Q5_K, BF16, F16 and F32, which `model_gpu_fit` accepts (any other type is refused with the type named). A device decode would gain nothing: a token's 2,048 values are far less work than the read of its row. qwen4exp is still refused on the GPU, with its hyper-connection message first (`model_gpu_fit`); the forward pass for it is Q4.9c to Q4.9f.
+
+Tests: `sycl_dense_q4`, `sycl_dense_antirez` and `sycl_dense_q35` (`tests/test_sycl_dense.cpp`, [testing.md](testing.md)) run the backend's own dense path (`gpu_sycl_dense`) and embedding decode against the CPU on real weights; `kernel_sets` has the accepted types and the refusals.
+
 ## Memory: map_shared and imports
 
 `sycl_mem.cpp` finds the Level Zero GPU and provides `map_shared` memory (util.c: `map_locked` imported once into Level Zero with `ze_external_memmap_sysmem_ext_desc_t`, never released while the model lives: resident weights, KV, MTP expert tensors) and the cache pieces.

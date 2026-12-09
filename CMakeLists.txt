@@ -499,3 +499,6 @@ include(cmake/td.cmake)
 
 # Q4.9a: the hyper-connection kernels (cmake/q4_9a.cmake).
 include(cmake/q4_9a.cmake)
+
+# Q4.9b: the GPU backend accepts Qwen4's weight types (cmake/q4_9b.cmake).
+include(cmake/q4_9b.cmake)

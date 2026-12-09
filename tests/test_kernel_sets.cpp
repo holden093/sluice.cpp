@@ -97,6 +97,22 @@ static void dispatch(void) {
     model bad = fake(3, 256, 16, 2, 256);
     bad.n_layer = 3; bad.sched = plain; bad.n_sched = 3;
     assert(!model_gpu_fit(&bad, why, sizeof why) && strstr(why, "routes 3 experts"));
+    // Q4.9b: the embedding types the backend decodes (quant_decode_row on the CPU), and the weight types its kernels read; qwen4exp stays refused, with its message first
+    q.n_sched = 3;
+    for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_Q8_0, (uint32_t)T_Q5_K, (uint32_t)T_BF16, (uint32_t)T_F16}) {
+        q.embd_type = t;
+        assert(model_gpu_fit(&q, why, sizeof why));
+    }
+    for (uint32_t t : {(uint32_t)T_Q4_K, (uint32_t)T_Q6_K, (uint32_t)T_IQ4_XS, (uint32_t)T_IQ4_NL}) {
+        q.embd_type = t;
+        assert(!model_gpu_fit(&q, why, sizeof why) && strstr(why, "token embedding has weight type") && strstr(why, "does not decode"));
+    }
+    q.embd_type = T_Q5_K;
+    q.hc = 4;
+    assert(!model_gpu_fit(&q, why, sizeof why) && !strcmp(why, "its hyper-connection layers have no GPU kernels yet (Q4.9)"));
+    q.hc = 0;
+    for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_Q8_0, (uint32_t)T_IQ3_S, (uint32_t)T_IQ4_XS, (uint32_t)T_Q6_K, (uint32_t)T_Q4_K, (uint32_t)T_Q5_K, (uint32_t)T_BF16}) assert(gpu_sycl_type_ok(t));
+    for (uint32_t t : {(uint32_t)T_F16, (uint32_t)T_IQ4_NL, (uint32_t)T_IQ1_M, 99u}) assert(!gpu_sycl_type_ok(t));
     puts("gpu dispatch: qwen35moe's sizes pick the top-8 kernels; models outside them (counts, hidden size, expert width, DeltaNet sizes, minimum experts) are refused with the dimension; the schedule must be each layer once, in order");
 }
 

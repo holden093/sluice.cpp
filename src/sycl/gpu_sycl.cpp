@@ -20,6 +20,7 @@
 extern "C" {
 #include "gpu.h"
 #include "model_impl.h"
+#include "quant.h"
 #include "util.h"
 }
 #include "sycl/gpu_sycl_test.h"
@@ -37,8 +38,8 @@ struct Acts {
     float *logits_r, *weights, *gate, *up, *hid, *down, *sh_gate, *sh_up, *sh_hid, *sh_down, *sh_g;
     float *rope, *hout, *logits;
     uint32_t *ids;
-    int8_t *qx, *qx0, *qbig, *qhid, *qshid, *qh;
-    float *qxd, *qx0d, *qbigd, *qhidd, *qshidd, *qhd;
+    int8_t *qx, *qx0, *qbig, *qhid, *qshid, *qh, *qk0;
+    float *qxd, *qx0d, *qbigd, *qhidd, *qshidd, *qhd, *qk0d; // qk0: the Q8_K form of a layer's norm output (and of the post norm), for the matrices that read Q8_K
     const void **tab_gate, **tab_up, **tab_down;
     uint32_t *tiles, *mem_tok, *mem_row;
 };
@@ -97,17 +98,49 @@ void prof(gpu *g, const char *name) {
     g->plast = now_sec();
 }
 
-// Input quantization for a weight type: Q8_0, or Q8_K for the K and IQ types.
-void quant(uint32_t wtype, const float *x, int rows, int dim, int8_t *q, float *d) {
-    if (wtype == T_Q8_0) sk_quant_q8_0(x, q, d, rows * dim);
-    else sk_quant_q8_k(x, q, d, rows * dim);
+// The input format of a weight type (Q4.9b): the pairing of quant_input in src/quant.c. Q8_0 weights read Q8_0 input, the K-quants and IQ types read Q8_K (256-value blocks),
+// BF16 and F32 weights read the float input (the BF16 kernels round it as the CPU does).
+int in_format(uint32_t wtype) { return wtype == T_F32 || wtype == T_BF16 ? GPU_IN_FLOAT : wtype == T_Q8_0 ? GPU_IN_Q8_0 : GPU_IN_Q8_K; }
+unsigned fmt_bit(int fmt) { return 1u << fmt; }
+
+// The formats the matrices of one input need (bit per GPU_IN_*); matrices a layer kind does not have (no tensor) count for nothing.
+unsigned fmt_mask(std::initializer_list<const matrix *> ms) {
+    unsigned mask = 0;
+    for (const matrix *w : ms)
+        if (w->t) mask |= fmt_bit(in_format(w->t->type));
+    return mask;
 }
 
-// out[t][row] = matrix row . input row t. F32 weights read the float input x, the others the quantized input (q, d).
-void mm(const matrix *w, const float *x, const int8_t *q, const float *d, float *y, int n) {
-    const uint32_t type = w->t->type;
-    sk_mm(type, w->data, gguf_row_bytes(type, w->n_in), type == T_F32 ? x : nullptr, type == T_F32 ? nullptr : q, type == T_F32 ? nullptr : d, y, w->n_in, w->n_out, n);
+// Quantizes `rows` rows of dim floats in the format (Q8_0 or Q8_K) into q and d.
+void quant_fmt(int fmt, const float *x, int rows, int dim, int8_t *q, float *d) {
+    if (fmt == GPU_IN_Q8_0) sk_quant_q8_0(x, q, d, rows * dim);
+    else if (fmt == GPU_IN_Q8_K) sk_quant_q8_k(x, q, d, rows * dim);
+    else die("gpu: the float format is not quantized");
 }
+
+// Input quantization for a weight type: Q8_0, or Q8_K for the K and IQ types.
+void quant(uint32_t wtype, const float *x, int rows, int dim, int8_t *q, float *d) { quant_fmt(in_format(wtype), x, rows, dim, q, d); }
+
+// What one input holds: the float rows and, for each quantized format, its quantized form (null where it was not made).
+struct In {
+    const float *x;
+    const int8_t *q8;
+    const float *d8;
+    const int8_t *qk;
+    const float *dk;
+};
+In in_one(int fmt, const float *x, const int8_t *q, const float *d) { return {x, fmt == GPU_IN_Q8_0 ? q : nullptr, fmt == GPU_IN_Q8_0 ? d : nullptr, fmt == GPU_IN_Q8_K ? q : nullptr, fmt == GPU_IN_Q8_K ? d : nullptr}; }
+
+// out[t][row] = weight row . input row t, the input in the weight type's format.
+void mm_raw(uint32_t type, const void *w, size_t row_bytes, const In &in, float *y, int n_in, int n_rows, int n) {
+    const int fmt = in_format(type);
+    const float *x = fmt == GPU_IN_FLOAT ? in.x : nullptr;
+    const int8_t *q = fmt == GPU_IN_Q8_0 ? in.q8 : fmt == GPU_IN_Q8_K ? in.qk : nullptr;
+    const float *d = fmt == GPU_IN_Q8_0 ? in.d8 : fmt == GPU_IN_Q8_K ? in.dk : nullptr;
+    if (fmt == GPU_IN_FLOAT ? x == nullptr : q == nullptr) die("gpu: a matrix of weight type %u has no input in format %d", type, fmt);
+    sk_mm(type, w, row_bytes, x, q, d, y, n_in, n_rows, n);
+}
+void mm(const matrix *w, const In &in, float *y, int n) { mm_raw(w->t->type, w->data, gguf_row_bytes(w->t->type, w->n_in), in, y, w->n_in, w->n_out, n); }
 
 sk_rms rms_rows(const float *x, float *y, const float *w, int n, float eps, int rows) {
     sk_rms p = {};
@@ -120,15 +153,22 @@ sk_rms rms_rows(const float *x, float *y, const float *w, int n, float eps, int 
 void record_shared(gpu *g, int il, int n);
 
 // Every kind starts with the attention norm and its quantization.
-void a_head(gpu *g, int il, int n) {
+// mask: the formats the layer's matrices read the norm in (fmt_mask). Q8_0 is the fused norm and quantization; Q8_K a second pass over the norm's output; the float is the output itself.
+void a_head(gpu *g, int il, int n, unsigned mask) {
     sk_layer = il;
     model *m = g->m;
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
     sk_rms p = rms_rows(a->cur, a->norm, l->attn_norm, m->n_embd, m->rms_eps, n);
-    sk_rmsnorm_quant(T_Q8_0, &p, a->qx0, a->qx0d);
+    if (mask & fmt_bit(GPU_IN_Q8_0)) sk_rmsnorm_quant(T_Q8_0, &p, a->qx0, a->qx0d);
+    else sk_rmsnorm(&p);
+    if (mask & fmt_bit(GPU_IN_Q8_K)) sk_quant_q8_k(a->norm, a->qk0, a->qk0d, n * m->n_embd);
     prof(g, "attn_norm+quant");
 }
+
+// The layer's norm output in every form a_head made.
+In norm_in(const Acts *a) { return {a->norm, a->qx0, a->qx0d, a->qk0, a->qk0d}; }
+In post_in(const Acts *a) { return {a->post, a->qx0, a->qx0d, a->qk0, a->qk0d}; }
 
 // Every kind ends with the residual and post norm, the router, and (in drain mode) the shared expert.
 void a_tail(gpu *g, int il, int n) {
@@ -143,10 +183,13 @@ void a_tail(gpu *g, int il, int n) {
         sk_rmsnorm(&p);
     }
     prof(g, "post norm");
-    mm(&l->gate_inp, a->post, nullptr, nullptr, a->logits_r, n);
+    const In post = post_in(a);
+    mm(&l->gate_inp, post, a->logits_r, n);
     quant(l->type_up, a->post, n, D, a->qx, a->qxd);
-    quant(T_Q8_0, a->post, n, D, a->qx0, a->qx0d);
-    mm(&l->gate_inp_shexp, a->post, nullptr, nullptr, a->sh_g, n);
+    const unsigned shexp = fmt_mask({&l->gate_shexp, &l->up_shexp});
+    if (shexp & fmt_bit(GPU_IN_Q8_0)) quant_fmt(GPU_IN_Q8_0, a->post, n, D, a->qx0, a->qx0d);
+    if (shexp & fmt_bit(GPU_IN_Q8_K)) quant_fmt(GPU_IN_Q8_K, a->post, n, D, a->qk0, a->qk0d);
+    mm(&l->gate_inp_shexp, post, a->sh_g, n);
     prof(g, "router matrices+quant");
     sk_route(a->logits_r, a->ids, a->weights, n, m->n_expert);
     prof(g, "route");
@@ -160,13 +203,14 @@ void record_a_gdn(gpu *g, int il, int slot, int n, int pos0) {
     const layer *l = &m->layers[il];
     const slot_state *st = &m->slots[slot]; // the visit's conv and DeltaNet state
     Acts *a = &g->a;
-    a_head(g, il, n);
+    a_head(g, il, n, fmt_mask({&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}));
     {
         const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
-        mm(&l->wqkv, nullptr, a->qx0, a->qx0d, a->big1, n);
-        mm(&l->wqkv_gate, nullptr, a->qx0, a->qx0d, a->big2, n);
-        mm(&l->ssm_alpha, a->norm, nullptr, nullptr, a->alpha, n);
-        mm(&l->ssm_beta, a->norm, nullptr, nullptr, a->beta, n);
+        const In in = norm_in(a);
+        mm(&l->wqkv, in, a->big1, n);
+        mm(&l->wqkv_gate, in, a->big2, n);
+        mm(&l->ssm_alpha, in, a->alpha, n);
+        mm(&l->ssm_beta, in, a->beta, n);
         prof(g, "deltanet matrices");
         // beta = sigmoid(beta), gamma, z = silu(z) (the gated norm below then multiplies by z as it is)
         sk_ew_ssm(a->beta, a->alpha, a->gamma, l->ssm_dt, l->ssm_a, a->big2, (size_t)n * V, V, (size_t)n * m->ssm_inner);
@@ -182,12 +226,18 @@ void record_a_gdn(gpu *g, int il, int slot, int n, int pos0) {
         else sk_gdn(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
         prof(g, "deltanet update");
         {
+            const int fo = in_format(l->ssm_out.t->type);
             sk_rms p = rms_rows(a->big3, a->big3, l->ssm_norm, S, m->rms_eps, n * V);
             p.mul = a->big2;
-            sk_rmsnorm_quant(T_Q8_0, &p, a->qbig, a->qbigd);
+            if (fo == GPU_IN_Q8_0) {
+                sk_rmsnorm_quant(T_Q8_0, &p, a->qbig, a->qbigd);
+            } else { // rows of 128 values are not whole Q8_K blocks: the norm first, then the quantization of all rows
+                sk_rmsnorm(&p);
+                if (fo == GPU_IN_Q8_K) sk_quant_q8_k(a->big3, a->qbig, a->qbigd, n * V * S);
+            }
         }
         prof(g, "deltanet gated norm+quant");
-        mm(&l->ssm_out, nullptr, a->qbig, a->qbigd, a->attn, n);
+        mm(&l->ssm_out, in_one(in_format(l->ssm_out.t->type), a->big3, a->qbig, a->qbigd), a->attn, n);
         prof(g, "deltanet matrices");
     }
     a_tail(g, il, n);
@@ -199,12 +249,13 @@ void record_a_attn(gpu *g, int il, int slot, int n, int pos0) {
     const layer *l = &m->layers[il];
     const slot_state *st = &m->slots[slot]; // the visit's KV cells
     Acts *a = &g->a;
-    a_head(g, il, n);
+    a_head(g, il, n, fmt_mask({&l->wq, &l->wk, &l->wv}));
     {
         const int H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
-        mm(&l->wq, nullptr, a->qx0, a->qx0d, a->big1, n);
-        mm(&l->wk, nullptr, a->qx0, a->qx0d, a->k, n);
-        mm(&l->wv, nullptr, a->qx0, a->qx0d, a->v, n);
+        const In in = norm_in(a);
+        mm(&l->wq, in, a->big1, n);
+        mm(&l->wk, in, a->k, n);
+        mm(&l->wv, in, a->v, n);
         prof(g, "attention matrices");
         {
             sk_rms p = {};
@@ -222,9 +273,11 @@ void record_a_attn(gpu *g, int il, int slot, int n, int pos0) {
         ap.n = n; ap.pos0 = pos0; ap.heads = H; ap.kv_heads = HK; ap.dim = HD; ap.n_ctx = m->n_ctx;
         sk_attn(&ap);
         prof(g, "attention scan");
-        sk_ew_quant(0, T_Q8_0, a->big3, a->big1, a->qbig, a->qbigd, (size_t)n * H * HD, HD);
+        const int fo = in_format(l->wo.t->type);
+        if (fo == GPU_IN_FLOAT) sk_ew(0, a->big3, a->big3, a->big1, nullptr, (size_t)n * H * HD, HD); // in place
+        else sk_ew_quant(0, l->wo.t->type, a->big3, a->big1, a->qbig, a->qbigd, (size_t)n * H * HD, HD);
         prof(g, "attention gate+quant");
-        mm(&l->wo, nullptr, a->qbig, a->qbigd, a->attn, n);
+        mm(&l->wo, in_one(fo, a->big3, a->qbig, a->qbigd), a->attn, n);
         prof(g, "attention matrices");
     }
     a_tail(g, il, n);
@@ -235,11 +288,13 @@ void record_shared(gpu *g, int il, int n) {
     model *m = g->m;
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
-    mm(&l->gate_shexp, nullptr, a->qx0, a->qx0d, a->sh_gate, n);
-    mm(&l->up_shexp, nullptr, a->qx0, a->qx0d, a->sh_up, n);
-    const int FS = l->up_shexp.n_out;
-    sk_ew_quant(1, T_Q8_0, a->sh_gate, a->sh_up, a->qshid, a->qshidd, (size_t)n * FS, 1);
-    mm(&l->down_shexp, nullptr, a->qshid, a->qshidd, a->sh_down, n);
+    const In post = post_in(a);
+    mm(&l->gate_shexp, post, a->sh_gate, n);
+    mm(&l->up_shexp, post, a->sh_up, n);
+    const int FS = l->up_shexp.n_out, fd = in_format(l->down_shexp.t->type);
+    if (fd == GPU_IN_FLOAT) sk_ew(1, a->sh_gate, a->sh_hid, a->sh_up, nullptr, (size_t)n * FS, 1);
+    else sk_ew_quant(1, l->down_shexp.t->type, a->sh_gate, a->sh_up, a->qshid, a->qshidd, (size_t)n * FS, 1);
+    mm(&l->down_shexp, in_one(fd, a->sh_hid, a->qshid, a->qshidd), a->sh_down, n);
     prof(g, "shared expert");
 }
 
@@ -278,8 +333,9 @@ void record_head(gpu *g, int n, int n_output) {
     sk_rms p = rms_rows(a->cur + (size_t)(n - n_output) * (size_t)D, a->hout, m->output_norm, D, m->rms_eps, n_output);
     sk_rmsnorm(&p);
     if (n_output <= GPU_LOGIT_ROWS) {
-        quant(m->output.t->type, a->hout, n_output, D, a->qh, a->qhd);
-        mm(&m->output, a->hout, a->qh, a->qhd, a->logits, n_output);
+        const int fmt = in_format(m->output.t->type);
+        if (fmt != GPU_IN_FLOAT) quant_fmt(fmt, a->hout, n_output, D, a->qh, a->qhd);
+        mm(&m->output, in_one(fmt, a->hout, a->qh, a->qhd), a->logits, n_output);
     }
     prof(g, "output head");
 }
@@ -316,14 +372,27 @@ size_t act_layout(const model *m, int FS, size_t off[64]) {
     TAKE(N * D, 1); TAKE(N * D / 32, 4); TAKE(N * D, 1); TAKE(N * D / 32, 4);                                  // qx qxd qx0 qx0d
     TAKE(N * big, 1); TAKE(N * big / 32, 4); TAKE(N * R * F, 1); TAKE(N * R * F / 32, 4);       // qbig qbigd qhid qhidd
     TAKE(N * FS, 1); TAKE(N * FS / 32, 4); TAKE(GPU_LOGIT_ROWS * D, 1); TAKE(GPU_LOGIT_ROWS * D / 32, 4);      // qshid qshidd qh qhd
+    TAKE(N * D, 1); TAKE(N * D / 32, 4);                                                                         // qk0 qk0d
     TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *));                                 // tab_gate tab_up tab_down
     TAKE(N * R + E, 16); TAKE(N * R, 4); TAKE(N * R, 4);                                   // tiles mem_tok mem_row
 #undef TAKE
     return (at + 4095) & ~(size_t)4095;
 }
 
+// The weight types the SYCL matrix kernels read (sk_mm and sk_mm_experts: Q8_0, IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K, F32 and BF16).
+bool type_ok(uint32_t type) {
+    return type == T_F32 || type == T_Q8_0 || type == T_IQ3_S || type == T_IQ4_XS || type == T_Q6_K || type == T_Q4_K || type == T_Q5_K || type == T_BF16;
+}
 void check_type(uint32_t type, const char *what) {
-    if (type != T_F32 && type != T_Q8_0 && type != T_IQ3_S && type != T_IQ4_XS && type != T_Q6_K) die("--gpu: no GPU kernel for the weight type of %s (%u)", what, type);
+    if (!type_ok(type)) die("--gpu: no GPU kernel for the weight type of %s (%u)", what, type);
+}
+
+// A dense matrix of a layer (nothing for a tensor the layer kind does not have): its type, and the input length its format needs (64 values for Q8_0, F32 and BF16, a block of 256 for the others).
+void check_matrix(const matrix *w, const char *what) {
+    if (!w->t) return;
+    check_type(w->t->type, what);
+    const int need = in_format(w->t->type) == GPU_IN_Q8_K ? 256 : 64;
+    if (w->n_in % need) die("--gpu: %s has %d inputs, which its weight type needs in multiples of %d", what, w->n_in, need);
 }
 
 // The CPU's part of a layer: find the routed experts of rows from crop on, pin and load them, and write their pointers,
@@ -533,6 +602,37 @@ size_t gpu_sycl_act_bytes(const model *m, int fs) {
     return act_layout(m, fs, off);
 }
 
+int gpu_sycl_type_ok(uint32_t weight_type) { return type_ok(weight_type); }
+int gpu_sycl_input_format(uint32_t weight_type) { return in_format(weight_type); }
+
+int gpu_sycl_dense(uint32_t type, const void *w, size_t row_bytes, int n_in, int n_out, const float *x, int n, float *y, int8_t *q_copy, float *d_copy) {
+    const int fmt = in_format(type);
+    int8_t *q = nullptr;
+    float *d = nullptr;
+    if (fmt != GPU_IN_FLOAT) {
+        q = (int8_t *)sy_alloc_shared((size_t)n * (size_t)n_in);
+        d = (float *)sy_alloc_shared((size_t)n * (size_t)n_in / 32 * sizeof(float));
+        quant_fmt(fmt, x, n, n_in, q, d);
+        sk_wait();
+        if (q_copy) memcpy(q_copy, q, (size_t)n * (size_t)n_in);
+        if (d_copy) memcpy(d_copy, d, (size_t)n * (size_t)n_in / (fmt == GPU_IN_Q8_0 ? 32 : 256) * sizeof(float));
+    }
+    mm_raw(type, w, row_bytes, in_one(fmt, x, q, d), y, n_in, n_out, n);
+    sk_wait();
+    if (q) sy_free(q);
+    if (d) sy_free(d);
+    return fmt;
+}
+
+void gpu_sycl_embed(uint32_t type, int fd, uint64_t offset, size_t row_bytes, const int *tokens, int n, int dim, float *out) {
+    uint8_t *row = (uint8_t *)xaligned(row_bytes);
+    for (int t = 0; t < n; t++) {
+        read_full(fd, row, row_bytes, offset + (uint64_t)tokens[t] * row_bytes);
+        quant_decode_row(type, row, out + (size_t)t * (size_t)dim, dim);
+    }
+    free(row);
+}
+
 int gpu_sycl_layer0_prefetch_first(const model *m) { return m->gpu && m->gpu->pf0_seq != 0 && m->gpu->wait0_seq != 0 && m->gpu->pf0_seq < m->gpu->wait0_seq; }
 
 static gpu *create_impl(model *m);
@@ -566,6 +666,9 @@ static gpu *create_impl(model *m) {
         check_type(l->type_down, "expert down");
         check_type(l->gate_inp.t->type, "router");
         check_type(l->gate_inp_shexp.t->type, "shared expert gate");
+        check_matrix(&l->wqkv, "attn_qkv"); check_matrix(&l->wqkv_gate, "attn_gate"); check_matrix(&l->ssm_alpha, "ssm_alpha"); check_matrix(&l->ssm_beta, "ssm_beta");
+        check_matrix(&l->ssm_out, "ssm_out"); check_matrix(&l->wq, "attn_q"); check_matrix(&l->wk, "attn_k"); check_matrix(&l->wv, "attn_v"); check_matrix(&l->wo, "attn_output");
+        check_matrix(&l->gate_shexp, "shared expert gate projection"); check_matrix(&l->up_shexp, "shared expert up"); check_matrix(&l->down_shexp, "shared expert down");
         if (l->up_shexp.n_out > FS) FS = l->up_shexp.n_out;
         if (l->type_gate == T_Q8_0 || l->type_up == T_Q8_0 || l->type_down == T_Q8_0 || l->type_gate != l->type_up) die("--gpu: unexpected expert types in layer %d", il);
         if (l->gate_inp.t->type != T_F32 || l->gate_inp_shexp.t->type != T_F32) die("--gpu: layer %d router weights are not F32", il);
@@ -609,7 +712,7 @@ static gpu *create_impl(model *m) {
         if (!gpu_impl_for(m, why, sizeof why)) die("the GPU backend cannot run this model: %s (use --cpu)", why);
     }
     g->sc = gpu_sycl_scratch_new(m);
-    check_type(m->output.t->type, "output");
+    check_matrix(&m->output, "output");
 
     Acts o = {};
     size_t off[64];
@@ -627,7 +730,7 @@ static gpu *create_impl(model *m) {
     P(rope, float); P(hout, float); P(logits, float);
     P(qx, int8_t); P(qxd, float); P(qx0, int8_t); P(qx0d, float);
     P(qbig, int8_t); P(qbigd, float); P(qhid, int8_t); P(qhidd, float);
-    P(qshid, int8_t); P(qshidd, float); P(qh, int8_t); P(qhd, float);
+    P(qshid, int8_t); P(qshidd, float); P(qh, int8_t); P(qhd, float); P(qk0, int8_t); P(qk0d, float);
     P(tab_gate, const void *); P(tab_up, const void *); P(tab_down, const void *);
     P(tiles, uint32_t); P(mem_tok, uint32_t); P(mem_row, uint32_t);
 #undef P
@@ -696,14 +799,13 @@ static void decode_rows_impl(model *m, const int *tokens, int n, int n_output) {
     m->gpu_logits = 0;
     if (m->gpu_keep > 0 && n >= SK_MM_MIN_N) die("gpu: a decode with rollback points of %d tokens (batch invariance needs fewer than %d)", n, SK_MM_MIN_N);
 
-    uint8_t *row_buf = (uint8_t *)xaligned(m->embd_row);
+    // The embedding rows are decoded on the CPU into the residual (shared memory): the function the CPU path uses, so the rows are the CPU's to the bit for every type
+    // (Q8_0, Q5_K, BF16, F16, F32); 2,048 values a token are far less work than the read of the row, and a device decode would gain nothing.
     for (int t = 0; t < n; t++) {
         m->kv_tokens[pos0 + t] = tokens[t];
-        read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
-        q8_0_decode_row(row_buf, a->cur + (size_t)t * (size_t)D, D);
         model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
     }
-    free(row_buf);
+    gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
     const double t_embed = now_sec();
     m->t.embed += t_embed - t0;
 

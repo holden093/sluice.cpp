@@ -657,6 +657,7 @@ int main(int argc, char **argv) {
     if (argc == 3) { // the real model: opens both parts, the descriptor accepts every tensor, the load reports its memory
         const int rc = in_child(load_model, argv[2], out, sizeof out);
         CHECK(rc == 0 && strstr(out, "qwen4exp: 911 + 1") == NULL && strstr(out, "912 tensors in 2 file(s)"), "real model: %d %s", rc, out);
+        CHECK(strstr(out, "gpu refusal: its hyper-connection layers have no GPU kernels yet (Q4.9)"), "the GPU refusal of the real qwen4exp file: %s", out);
         const int rc2 = in_child(load_model_mtp, argv[2], out, sizeof out);
         CHECK(rc2 == 0 && strstr(out, "912 tensors in 2 file(s)"), "real model with --draft-max loads the MTP head: %d %s", rc2, out);
         printf("real model load output: %s", out);
