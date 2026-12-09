@@ -502,3 +502,6 @@ include(cmake/q4_9a.cmake)
 
 # Q4.9b: the GPU backend accepts Qwen4's weight types (cmake/q4_9b.cmake).
 include(cmake/q4_9b.cmake)
+
+# Q4.9c: one qwen4exp layer on the GPU behind a test hook (cmake/q4_9c.cmake).
+include(cmake/q4_9c.cmake)

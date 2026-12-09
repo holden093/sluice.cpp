@@ -119,6 +119,8 @@ typedef struct {
     quant_dot4_fn dot4_gate, dot4_up, dot4_down;
 } layer;
 
+// A tap sees a named intermediate tensor of a layer (names: docs/dev/testing.md, the q4_layers taps; qwen4exp), width floats per token.
+typedef void (*q4_tap_fn)(void *ctx, const char *name, int il, const float *data, int n_tokens, int width);
 struct model {
     const arch_desc *arch; // chosen at load from general.architecture; used at load time only
     arch_step *sched;      // the layer schedule, built and checked at load by the descriptor
@@ -156,6 +158,9 @@ struct model {
     matrix output;
     // qwen4exp (hc > 0): residual streams, bottleneck rank, the head mixer that stands in for the output norm, the n-gram layer (-1: none)
     int hc, hc_rank, ple_layer, gdn_gate_sigmoid;
+    int q4_inner_taps; // a test sets it: model_q4_run_layer then also gives its tap the tensors inside the blocks (hc_down, blk_out, dn_*, at_*, ffn_*); the layer tests that count taps leave it 0
+    q4_tap_fn q4_tap;  // those taps while a layer runs (NULL otherwise)
+    void *q4_tap_ctx;
     float *out_hc_norm;
     matrix out_hc_down, out_hc_up;
     // qwen4exp's n-gram layer: the hash, the table reader (part 2), the conv history [hc * n_embd][ple_hist_len] of the tokens before the batch and its rollback points
@@ -306,7 +311,6 @@ void model_q4_mtp_forward(model *m, const int *tokens, const float *h_in, int n,
 // model_q4_forward runs every layer on the embeddings emb [n][n_embd] and returns the head mixer's output for the last n_output tokens ([n_output][n_embd], in the arena).
 float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_keep, int pos0); // arch_desc.forward of qwen4exp
 // A tap sees a named intermediate tensor of a layer (the names of the reference's dumps: hc_norm, hc_inject, hc_gate, hc_mixed, hc_combine, l_last); width floats per token.
-typedef void (*q4_tap_fn)(void *ctx, const char *name, int il, const float *data, int n_tokens, int width);
 // One layer on its own: res ([n][hc][n_embd]) is its input and is replaced by its output; the attention mixer's tensors come first, then the FFN mixer's (the
 // same name twice, as in the reference's dump). crop: leading rows the MoE block does not compute (0 except in the last layer of a batch). n_keep: rollback points kept. The layer that holds the n-gram operator runs it first (the tokens of the batch are m->kv_tokens[pos0 ..]). The layer's state (conv/DeltaNet or KV cells) must be fresh (pos0 = 0) unless the caller chains layers.
 void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop, int n_keep, q4_tap_fn tap, void *tap_ctx);

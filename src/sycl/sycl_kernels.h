@@ -142,6 +142,8 @@ void sk_ew_variant(int v, int op, const float *x, float *y, const float *b, cons
 // ops 2, 3 and 4 of one DeltaNet layer in one launch: beta = sigmoid(beta) (n_vh values), gamma = softplus(alpha + dt[i % V]) * a[i % V],
 // z = silu(z) (n_z values).
 void sk_ew_ssm(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z);
+// The same with the gate of z chosen: z_sigmoid 0 silu (qwen35moe), nonzero sigmoid (qwen4exp's gated DeltaNet norm).
+void sk_ew_ssm_gate(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z, int z_sigmoid);
 // ew op 0 or 1 followed by quantization of the result as sk_quant_*(wtype): only q and d are written (n % block == 0).
 void sk_ew_quant(int op, uint32_t wtype, const float *x, const float *b, int8_t *q, float *d, size_t n, int dd);
 
@@ -181,6 +183,7 @@ const char *sk_route_variant_name(int v);
 void sk_route_variant(int v, const float *logits, uint32_t *ids, float *weights, int n, int n_expert);
 
 // End of a layer: out[t][i] = sum over s < 8 of weights[t][s] * down[t * 8 + s][i] (fused, in slot order) + sigmoid(shared_gate[t]) * shared_down[t][i], plus sa[t][i].
+// sa (the attention's residual sum of qwen35moe) may be NULL: qwen4exp's combine adds the block to its streams elsewhere (sk_hc_combine), so the output is the experts and the shared expert only.
 void sk_combine(const float *down, const float *weights, const float *shared_down, const float *shared_gate, const float *sa, float *out, int n_tok, int D);
 int sk_combine_variants(void);
 const char *sk_combine_variant_name(int v);

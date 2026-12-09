@@ -518,7 +518,7 @@ template <int OP, int QK> void ew_quant_launch(const float *x, const float *b, i
 }
 
 // ops 2, 3 and 4 of one DeltaNet layer in one launch.
-void ew_ssm_launch(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, uint32_t V, size_t n_z) {
+void ew_ssm_launch(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, uint32_t V, size_t n_z, bool z_sigmoid) {
     const size_t total = 2 * n_vh + n_z, groups = (total + 255) / 256;
     Q().parallel_for(sycl::nd_range<1>(groups * 256, 256), [=](sycl::nd_item<1> it) {
         const size_t t = it.get_global_linear_id();
@@ -528,7 +528,7 @@ void ew_ssm_launch(float *beta, const float *alpha, float *gamma, const float *d
             gamma[i] = softplus_dev(alpha[i] + dt[i % V]) * a[i % V];
         } else if (t < total) {
             const size_t i = t - 2 * n_vh;
-            z[i] = silu_poly(z[i]);
+            z[i] = z_sigmoid ? sigmoid_acc(z[i]) : silu_poly(z[i]);
         }
     });
 }
@@ -1023,7 +1023,7 @@ template <int VEC> void combine_launch(const float *down, const float *weights, 
             float o = 0.0f;
             for (uint32_t s = 0; s < 8; s++) o = sycl::fma(weights[t * 8 + s], down[(static_cast<size_t>(t) * 8 + s) * D + i], o);
             o = sycl::fma(sig, sdown[static_cast<size_t>(t) * D + i], o);
-            out[static_cast<size_t>(t) * D + i] = o + sa[static_cast<size_t>(t) * D + i];
+            out[static_cast<size_t>(t) * D + i] = sa ? o + sa[static_cast<size_t>(t) * D + i] : o;
         } else {
             sycl::float4 o(0.0f);
             for (uint32_t s = 0; s < 8; s++) {
@@ -1033,8 +1033,8 @@ template <int VEC> void combine_launch(const float *down, const float *weights, 
             }
             const sycl::float4 sv = *reinterpret_cast<const sycl::float4 *>(sdown + static_cast<size_t>(t) * D + i);
             o = sycl::float4(sycl::fma(sig, sv.x(), o.x()), sycl::fma(sig, sv.y(), o.y()), sycl::fma(sig, sv.z(), o.z()), sycl::fma(sig, sv.w(), o.w()));
-            const sycl::float4 av = *reinterpret_cast<const sycl::float4 *>(sa + static_cast<size_t>(t) * D + i);
-            *reinterpret_cast<sycl::float4 *>(out + static_cast<size_t>(t) * D + i) = o + av;
+            if (sa) o = o + *reinterpret_cast<const sycl::float4 *>(sa + static_cast<size_t>(t) * D + i);
+            *reinterpret_cast<sycl::float4 *>(out + static_cast<size_t>(t) * D + i) = o;
         }
     });
 }
@@ -1159,10 +1159,13 @@ void sk_ew_variant(int v, int op, const float *x, float *y, const float *b, cons
 void sk_ew(int op, const float *x, float *y, const float *b, const float *c, size_t n, int d) {
     sk_enter("sk_ew"); sk_ew_variant(1, op, x, y, b, c, n, d); }
 
-void sk_ew_ssm(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z) {
+void sk_ew_ssm_gate(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z, int z_sigmoid) {
     sk_enter("sk_ew_ssm");
     if (n_vh + n_z == 0) return;
-    ew_ssm_launch(beta, alpha, gamma, dt, a, z, n_vh, static_cast<uint32_t>(V), n_z);
+    ew_ssm_launch(beta, alpha, gamma, dt, a, z, n_vh, static_cast<uint32_t>(V), n_z, z_sigmoid != 0);
+}
+void sk_ew_ssm(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z) {
+    sk_ew_ssm_gate(beta, alpha, gamma, dt, a, z, n_vh, V, n_z, 0);
 }
 
 void sk_ew_quant(int op, uint32_t wtype, const float *x, const float *b, int8_t *q, float *d, size_t n, int dd) {

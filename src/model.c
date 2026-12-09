@@ -134,7 +134,8 @@ const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
 
 // 1 when a GPU kernel set and the layer schedule fit the model; else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
-    if (m->hc) {
+    // SLUICE_TEST_Q4_GPU=1 (tests only): the model loads for the layer tests of Q4.9c; a decode still refuses it (gpu_decode_rows).
+    if (m->hc && !getenv("SLUICE_TEST_Q4_GPU")) {
         snprintf(why, cap, "its hyper-connection layers have no GPU kernels yet (Q4.9)");
         return 0;
     }
@@ -1545,12 +1546,16 @@ static void conv_task(void *arg, int task, int thread) {
 
 static float softplus(float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
 
+// The internal taps of qwen4exp's blocks (model_q4_run_layer sets m->q4_tap; one branch otherwise).
+#define Q4TAP(name, data, rows, width) do { if (m->q4_tap) m->q4_tap(m->q4_tap_ctx, name, -1, data, rows, width); } while (0)
+
 // The Gated DeltaNet output norm: per head, rms_norm(o) * ssm_norm, times the gate of z (silu(z) in qwen35moe, sigmoid(z) in qwen4exp: arch flag gdn_gate_sigmoid).
 // attn and z are [n][vheads][state]; z is overwritten by its gate.
 static void gdn_gated_norm(model *m, const float *ssm_norm, float *attn, float *z, int n) {
     const int S = m->ssm_state, V = m->ssm_vheads;
     if (m->gdn_gate_sigmoid) vec_sigmoid(n * m->ssm_inner, z, z);
     else vec_silu(n * m->ssm_inner, z, z);
+    Q4TAP("dn_zgate", z, n, m->ssm_inner);
     for (int t = 0; t < n; t++) {
         for (int h = 0; h < V; h++) {
             float *o = attn + ((size_t)t * (size_t)V + (size_t)h) * (size_t)S;
@@ -1568,18 +1573,21 @@ static void attn_linear(model *m, layer *l, slot_state *st, const float *x, int 
 
     float *qkv = arena_alloc(m, (size_t)n * (size_t)channels * 4);
     mat_mul(m, &l->wqkv, x, n, qkv);
+    Q4TAP("dn_qkv", qkv, n, channels);
     float *z = arena_alloc(m, (size_t)n * (size_t)m->ssm_inner * 4);
     mat_mul(m, &l->wqkv_gate, x, n, z);
 
     float *beta = arena_alloc(m, (size_t)n * (size_t)V * 4);
     mat_mul(m, &l->ssm_beta, x, n, beta);
     vec_sigmoid(n * V, beta, beta);
+    Q4TAP("dn_beta", beta, n, V);
 
     float *gamma = arena_alloc(m, (size_t)n * (size_t)V * 4);
     mat_mul(m, &l->ssm_alpha, x, n, gamma);
     for (int t = 0; t < n; t++)
         for (int h = 0; h < V; h++)
             gamma[t * V + h] = softplus(gamma[t * V + h] + l->ssm_dt[h]) * l->ssm_a[h];
+    Q4TAP("dn_gamma", gamma, n, V);
 
     // Conv over [saved state, this batch], then store the last K-1 values per channel.
     const int cols = K - 1 + n;
@@ -1608,15 +1616,18 @@ static void attn_linear(model *m, layer *l, slot_state *st, const float *x, int 
             vec_scale(S, hd, l2_scale);
         }
     }
+    Q4TAP("dn_conv", conv, n, channels);
 
     float *attn = arena_alloc(m, (size_t)n * (size_t)m->ssm_inner * 4);
     gdn_ctx g = {m, l, st, n, n_keep, conv, gamma, beta, attn};
     const double t_update = now_sec();
     pool_run(m->pool, gdn_task, &g, V);
     m->t.deltanet_update += now_sec() - t_update;
+    Q4TAP("dn_out", attn, n, m->ssm_inner);
 
     // Gated norm per head, then output projection.
     gdn_gated_norm(m, l->ssm_norm, attn, z, n);
+    Q4TAP("dn_normed", attn, n, m->ssm_inner);
     mat_mul(m, &l->ssm_out, attn, n, out);
 }
 
@@ -1862,10 +1873,13 @@ static void attn_full(model *m, layer *l, slot_state *st, const float *x, int n,
 
     float *qfull = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 2 * 4);
     mat_mul(m, &l->wq, x, n, qfull);
+    Q4TAP("at_qfull", qfull, n, H * D * 2);
     float *k = arena_alloc(m, (size_t)n * (size_t)HK * (size_t)D * 4);
     mat_mul(m, &l->wk, x, n, k);
     float *v = arena_alloc(m, (size_t)n * (size_t)HK * (size_t)D * 4);
     mat_mul(m, &l->wv, x, n, v);
+    Q4TAP("at_kraw", k, n, HK * D);
+    Q4TAP("at_v", v, n, HK * D);
 
     float *q = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
     float *gate = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
@@ -1892,6 +1906,7 @@ static void attn_full(model *m, layer *l, slot_state *st, const float *x, int n,
         }
     }
 
+    Q4TAP("at_q", q, n, H * D);
     float *a = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
     idx_sel sel;
     if (l->idx_k.t) model_idx_prepare(m, l, st, x, n, pos0, &sel); // qwen4exp: the indexer picks the cells of the tokens whose context is longer than its budget
@@ -1912,8 +1927,10 @@ static void attn_full(model *m, layer *l, slot_state *st, const float *x, int n,
         fwrite(a, 4, (size_t)n * (size_t)H * (size_t)D, m->dbg_attn);
     }
 
+    Q4TAP("at_scan", a, n, H * D);
     vec_sigmoid(n * H * D, gate, gate);
     for (int i = 0; i < n * H * D; i++) a[i] *= gate[i];
+    Q4TAP("at_gated", a, n, H * D);
     mat_mul(m, &l->wo, a, n, out);
 }
 
@@ -2053,6 +2070,7 @@ static void ffn(model *m, layer *l, int il, int si, const float *x, int n, float
 
     float *logits = arena_alloc(m, (size_t)n * (size_t)E * 4);
     mat_mul(m, &l->gate_inp, x, n, logits);
+    Q4TAP("ffn_logits", logits, n, E);
 
     int *ids = arena_alloc(m, (size_t)n * m->n_used * sizeof(int));
     float *weights = arena_alloc(m, (size_t)n * m->n_used * 4);
@@ -2073,6 +2091,8 @@ static void ffn(model *m, layer *l, int il, int si, const float *x, int n, float
         if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;
         for (int i = 0; i < m->n_used; i++) weights[t * m->n_used + i] = probs[top[i]] / sum;
     }
+    Q4TAP("ffn_ids", (const float *)ids, n, m->n_used); // int32 ids read through the float tap
+    Q4TAP("ffn_weights", weights, n, m->n_used);
     const int is_head = il == m->head;
     if (m->dbg_experts && !is_head) fwrite(ids, sizeof(int), (size_t)n * m->n_used, m->dbg_experts);
 
@@ -2143,8 +2163,10 @@ static void ffn(model *m, layer *l, int il, int si, const float *x, int n, float
     c.n_tasks_per_group = (F + ROWS_PER_TASK - 1) / ROWS_PER_TASK;
     pool_run(m->pool, moe_up_gate_task, &c, n_groups * c.n_tasks_per_group);
     pool_run(m->pool, moe_hidden_task, &c, total);
+    Q4TAP("ffn_hidden", c.gate, n, m->n_used * F);
     c.n_tasks_per_group = (D + ROWS_PER_TASK - 1) / ROWS_PER_TASK;
     pool_run(m->pool, moe_down_task, &c, n_groups * c.n_tasks_per_group);
+    Q4TAP("ffn_down", c.down, n, m->n_used * D);
 
     if (!is_head) ec_release(cache);
 
@@ -2166,9 +2188,12 @@ static void ffn(model *m, layer *l, int il, int si, const float *x, int n, float
     mat_mul(m, &l->gate_shexp, x, n, sh_gate);
     vec_silu(n * l->gate_shexp.n_out, sh_gate, sh_gate);
     for (int i = 0; i < n * l->gate_shexp.n_out; i++) sh_gate[i] *= sh_up[i];
+    Q4TAP("ffn_shhid", sh_gate, n, l->gate_shexp.n_out);
     mat_mul(m, &l->down_shexp, sh_gate, n, sh_down);
+    Q4TAP("ffn_shdown", sh_down, n, D);
     float *sh_g = arena_alloc(m, (size_t)n * 4);
     mat_mul(m, &l->gate_inp_shexp, x, n, sh_g);
+    Q4TAP("ffn_shg", sh_g, n, 1);
     for (int t = 0; t < n; t++) {
         const float g = 1.0f / (1.0f + expf(-sh_g[t]));
         vec_mad(D, out + (size_t)t * (size_t)D, sh_down + (size_t)t * (size_t)D, g);

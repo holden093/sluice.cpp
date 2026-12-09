@@ -42,6 +42,9 @@ struct Acts {
     float *qxd, *qx0d, *qbigd, *qhidd, *qshidd, *qhd, *qk0d; // qk0: the Q8_K form of a layer's norm output (and of the post norm), for the matrices that read Q8_K
     const void **tab_gate, **tab_up, **tab_down;
     uint32_t *tiles, *mem_tok, *mem_row;
+    // qwen4exp (hc > 0): the residual streams and the hyper-connection mixer's tensors
+    float *res, *xn, *rows, *lo, *gate4, *mixed, *inject, *blk, *xqd, *lqd;
+    int8_t *xq, *lq;
 };
 
 }
@@ -118,6 +121,10 @@ void quant_fmt(int fmt, const float *x, int rows, int dim, int8_t *q, float *d) 
     else die("gpu: the float format is not quantized");
 }
 
+// The Q8_K form of a float input of n_embd values a row, into qk0 / qk0d: the one site that makes it for the norm output (a_head), the post norm (a_tail's shared expert) and qwen4exp's
+// block inputs (the mixed streams).
+void quant_k(gpu *g, const float *x, int n) { sk_quant_q8_k(x, g->a.qk0, g->a.qk0d, n * g->m->n_embd); }
+
 // Input quantization for a weight type: Q8_0, or Q8_K for the K and IQ types.
 void quant(uint32_t wtype, const float *x, int rows, int dim, int8_t *q, float *d) { quant_fmt(in_format(wtype), x, rows, dim, q, d); }
 
@@ -162,7 +169,7 @@ void a_head(gpu *g, int il, int n, unsigned mask) {
     sk_rms p = rms_rows(a->cur, a->norm, l->attn_norm, m->n_embd, m->rms_eps, n);
     if (mask & fmt_bit(GPU_IN_Q8_0)) sk_rmsnorm_quant(T_Q8_0, &p, a->qx0, a->qx0d);
     else sk_rmsnorm(&p);
-    if (mask & fmt_bit(GPU_IN_Q8_K)) sk_quant_q8_k(a->norm, a->qk0, a->qk0d, n * m->n_embd);
+    if (mask & fmt_bit(GPU_IN_Q8_K)) quant_k(g, a->norm, n);
     prof(g, "attn_norm+quant");
 }
 
@@ -188,7 +195,7 @@ void a_tail(gpu *g, int il, int n) {
     quant(l->type_up, a->post, n, D, a->qx, a->qxd);
     const unsigned shexp = fmt_mask({&l->gate_shexp, &l->up_shexp});
     if (shexp & fmt_bit(GPU_IN_Q8_0)) quant_fmt(GPU_IN_Q8_0, a->post, n, D, a->qx0, a->qx0d);
-    if (shexp & fmt_bit(GPU_IN_Q8_K)) quant_fmt(GPU_IN_Q8_K, a->post, n, D, a->qk0, a->qk0d);
+    if (shexp & fmt_bit(GPU_IN_Q8_K)) quant_k(g, a->post, n);
     mm(&l->gate_inp_shexp, post, a->sh_g, n);
     prof(g, "router matrices+quant");
     sk_route(a->logits_r, a->ids, a->weights, n, m->n_expert);
@@ -307,6 +314,16 @@ void repack_hook(void *ctx, int layer, int part, uint8_t *data, size_t bytes) {
     sk_iq3s_repack(data, bytes / row, r->n_in);
 }
 
+// The routed experts' gate and up of layer il for n_tiles tiles into gate and up: the one call of record_b (qwen35moe's decode) and q4_moe (qwen4exp's layer), so that both pass the
+// planar flag of a layer whose slots the cache's hook repacked (SK_PLANAR; IQ3_S layers) and no path can read repacked slots as the GGUF layout.
+void experts_gate_up(gpu *g, int il, int n_tiles) {
+    const model *m = g->m;
+    const layer *l = &m->layers[il];
+    Acts *a = &g->a;
+    const uint32_t pl = g->planar[il] ? SK_PLANAR : 0;
+    sk_mm_experts2(l->type_gate | pl, l->type_up | pl, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, l->row_up, nullptr, a->qx, a->qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
+}
+
 // Routed experts, then the layer's output into cur.
 void record_b(gpu *g, int il, int n, int n_tiles) {
     sk_layer = il;
@@ -314,8 +331,7 @@ void record_b(gpu *g, int il, int n, int n_tiles) {
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
     const int D = m->n_embd, F = m->n_ff;
-    const uint32_t pl = g->planar[il] ? SK_PLANAR : 0;
-    sk_mm_experts2(l->type_gate | pl, l->type_up | pl, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, l->row_up, nullptr, a->qx, a->qxd, a->gate, a->up, D, F, F);
+    experts_gate_up(g, il, n_tiles);
     prof(g, "experts gate+up");
     sk_ew_quant(1, l->type_down, a->gate, a->up, a->qhid, a->qhidd, (size_t)n * m->n_used * F, 1);
     prof(g, "experts silu+quant");
@@ -373,6 +389,12 @@ size_t act_layout(const model *m, int FS, size_t off[64]) {
     TAKE(N * big, 1); TAKE(N * big / 32, 4); TAKE(N * R * F, 1); TAKE(N * R * F / 32, 4);       // qbig qbigd qhid qhidd
     TAKE(N * FS, 1); TAKE(N * FS / 32, 4); TAKE(GPU_LOGIT_ROWS * D, 1); TAKE(GPU_LOGIT_ROWS * D / 32, 4);      // qshid qshidd qh qhd
     TAKE(N * D, 1); TAKE(N * D / 32, 4);                                                                         // qk0 qk0d
+    if (m->hc) { // qwen4exp: the residual and the hyper-connection mixer
+        const int hc = m->hc, RK = m->hc_rank;
+        TAKE(N * hc * D, 4); TAKE(N * hc * D, 4); TAKE(N * (RK + hc), 4); TAKE(N * RK, 4); TAKE(N * hc * D, 4);            // res xn rows lo gate4
+        TAKE(N * D, 4); TAKE(N * hc, 4); TAKE(N * D, 4);                                                                   // mixed inject blk
+        TAKE(N * hc * D, 1); TAKE(N * hc * D / 32, 4); TAKE(N * RK, 1); TAKE(N * RK / 32, 4);                              // xq xqd lq lqd
+    }
     TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *));                                 // tab_gate tab_up tab_down
     TAKE(N * R + E, 16); TAKE(N * R, 4); TAKE(N * R, 4);                                   // tiles mem_tok mem_row
 #undef TAKE
@@ -382,6 +404,14 @@ size_t act_layout(const model *m, int FS, size_t off[64]) {
 // The weight types the SYCL matrix kernels read (sk_mm and sk_mm_experts: Q8_0, IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K, F32 and BF16).
 bool type_ok(uint32_t type) {
     return type == T_F32 || type == T_Q8_0 || type == T_IQ3_S || type == T_IQ4_XS || type == T_Q6_K || type == T_Q4_K || type == T_Q5_K || type == T_BF16;
+}
+// The routed experts run on kernels whose input is Q8_K (the gate and up share one quantization, the down reads the quantized hidden): IQ3_S, IQ4_XS, Q4_K, Q5_K and Q6_K.
+// Q8_0 experts (the Q8_0 Qwen4 files) are CPU-only; BF16, F32 and F16 experts take a float input the expert path does not make. Gate and up must be one type.
+const char *expert_refusal(uint32_t gate, uint32_t up, uint32_t down) {
+    auto ok = [](uint32_t t) { return t == T_IQ3_S || t == T_IQ4_XS || t == T_Q4_K || t == T_Q5_K || t == T_Q6_K; };
+    if (!ok(gate) || !ok(up) || !ok(down)) return "the GPU runs routed experts of the types IQ3_S, IQ4_XS, Q4_K, Q5_K and Q6_K only (not Q8_0, BF16, F32 or F16)";
+    if (gate != up) return "the GPU needs the gate and up of a routed expert in one type";
+    return nullptr;
 }
 void check_type(uint32_t type, const char *what) {
     if (!type_ok(type)) die("--gpu: no GPU kernel for the weight type of %s (%u)", what, type);
@@ -471,6 +501,197 @@ const gpu_kind gpu_kinds[ARCH_KIND_COUNT] = {
     {record_a_gdn, handoff, record_shared, record_b},   // ARCH_KIND_GDN
     {record_a_attn, handoff, record_shared, record_b},  // ARCH_KIND_ATTN
 };
+
+// ---- qwen4exp (Q4.9c): one layer through the backend's own code ------------------------------------------------------------------------------------------------------------
+// hc_mix -> DeltaNet or attention -> hc_combine -> hc_mix -> MoE -> hc_combine (model_q4_run_layer). Reached only through gpu_sycl_q4_layer (a test hook): the decode refuses qwen4exp.
+// The hyper-connection kernels are those of Q4.9a, the matrices go through mm with the input format of their weight type, the quantization sites are the ones qwen35moe uses (quant_k,
+// quant_fmt). The stages are unfused (a float tensor exists after each, so a test can look at it and give the next stage the CPU's); the fused kernels are a later step's.
+
+struct Q4Run {
+    gpu *g;
+    int il, n;
+    gpu_q4_tap_fn tap;
+    void *ctx;
+};
+
+// Offers a finished tensor to the tap (the host waits for the device only then).
+void q4_tap(const Q4Run &r, const char *name, float *data, int n, int width) {
+    if (!r.tap) return;
+    sk_wait();
+    r.tap(r.ctx, name, r.il, data, n, width);
+}
+
+// The forms of the block input x [n][n_embd] that the matrices read: Q8_0 into qx0, Q8_K into qk0, the float rows as they are.
+In block_in(gpu *g, const float *x, int n, unsigned mask) {
+    Acts *a = &g->a;
+    if (mask & fmt_bit(GPU_IN_Q8_0)) sk_quant_q8_0(x, a->qx0, a->qx0d, n * g->m->n_embd);
+    if (mask & fmt_bit(GPU_IN_Q8_K)) quant_k(g, x, n);
+    return {x, a->qx0, a->qx0d, a->qk0, a->qk0d};
+}
+
+// The hyper-connection mixer: x [n][hc][D] -> mixed [n][D] and, with n_inject = hc, inject [n][hc] (model_q4_hc_mix).
+void q4_hc_mix(const Q4Run &r, const float *norm_w, const matrix *down, const matrix *up, int n_inject, const float *x, float *mixed, float *inject) {
+    gpu *g = r.g;
+    const model *m = g->m;
+    Acts *a = &g->a;
+    const int n = r.n, hc = m->hc, D = m->n_embd, R = m->hc_rank;
+    if (down->n_out != R + n_inject) die("gpu: the hyper-connection mixer of layer %d has %d rows, expected %d", r.il, down->n_out, R + n_inject);
+    sk_hc_norm(x, a->xn, norm_w, n, hc, D, m->rms_eps);
+    q4_tap(r, "hc_norm", a->xn, n, hc * D);
+    const int fd = in_format(down->t->type);
+    if (fd != GPU_IN_FLOAT) quant_fmt(fd, a->xn, n, hc * D, a->xq, a->xqd);
+    mm(down, in_one(fd, a->xn, a->xq, a->xqd), a->rows, n);
+    q4_tap(r, "hc_down", a->rows, n, R + n_inject);
+    sk_hc_split(a->rows, a->lo, n_inject ? inject : nullptr, n, R, n_inject, hc);
+    if (n_inject) q4_tap(r, "hc_inject", inject, n, n_inject);
+    const int fu = in_format(up->t->type);
+    if (fu != GPU_IN_FLOAT) quant_fmt(fu, a->lo, n, R, a->lq, a->lqd);
+    mm(up, in_one(fu, a->lo, a->lq, a->lqd), a->gate4, n);
+    q4_tap(r, "hc_gate", a->gate4, n, hc * D);
+    sk_hc_gate_mix(a->xn, a->gate4, mixed, n, hc, D);
+    q4_tap(r, "hc_mixed", mixed, n, D);
+}
+
+// The Gated DeltaNet block (attn_linear): x [n][D] -> out [n][D].
+void q4_deltanet(const Q4Run &r, const layer *l, const slot_state *st, const float *x, float *out) {
+    gpu *g = r.g;
+    model *m = g->m;
+    Acts *a = &g->a;
+    const int n = r.n, S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
+    if (m->ssm_kernel > 8) die("gpu: conv kernel of %d", m->ssm_kernel);
+    if (m->gpu_keep > 0) die("gpu: the qwen4exp layer keeps no rollback points yet");
+    const In in = block_in(g, x, n, fmt_mask({&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}));
+    mm(&l->wqkv, in, a->big1, n);
+    q4_tap(r, "dn_qkv", a->big1, n, ch);
+    mm(&l->wqkv_gate, in, a->big2, n);
+    mm(&l->ssm_alpha, in, a->alpha, n);
+    mm(&l->ssm_beta, in, a->beta, n);
+    // beta = sigmoid(beta), gamma, and z gated: sigmoid for qwen4exp (m->gdn_gate_sigmoid), silu for qwen35moe
+    sk_ew_ssm_gate(a->beta, a->alpha, a->gamma, l->ssm_dt, l->ssm_a, a->big2, (size_t)n * V, V, (size_t)n * m->ssm_inner, m->gdn_gate_sigmoid);
+    q4_tap(r, "dn_beta", a->beta, n, V);
+    q4_tap(r, "dn_gamma", a->gamma, n, V);
+    q4_tap(r, "dn_zgate", a->big2, n, m->ssm_inner);
+    sk_conv(a->big1, st->conv_state, l->ssm_conv1d, a->big4, n, ch, m->ssm_kernel, 2 * G, S, m->rms_eps / (float)S, 1.0f / sqrtf((float)S));
+    q4_tap(r, "dn_conv", a->big4, n, ch);
+    if (S != 128) die("gpu: DeltaNet state of %d", S);
+    sk_gdn(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
+    q4_tap(r, "dn_out", a->big3, n, m->ssm_inner);
+    sk_rms p = rms_rows(a->big3, a->big3, l->ssm_norm, S, m->rms_eps, n * V);
+    p.mul = a->big2;
+    sk_rmsnorm(&p);
+    q4_tap(r, "dn_normed", a->big3, n, m->ssm_inner);
+    const int fo = in_format(l->ssm_out.t->type);
+    if (fo != GPU_IN_FLOAT) quant_fmt(fo, a->big3, n, m->ssm_inner, a->qbig, a->qbigd);
+    mm(&l->ssm_out, in_one(fo, a->big3, a->qbig, a->qbigd), out, n);
+}
+
+// The full-attention block (attn_full), dense (the indexer's sparse selection is a later step: batches here stay within the indexer's budget): x [n][D] -> out [n][D].
+void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0, const float *x, float *out) {
+    gpu *g = r.g;
+    model *m = g->m;
+    Acts *a = &g->a;
+    const int n = r.n, H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
+    if (l->idx_k.t && (pos0 + n) / m->idx_compress > m->idx_top_blocks) die("gpu: the indexer's sparse attention is not built yet (%d tokens)", pos0 + n);
+    const In in = block_in(g, x, n, fmt_mask({&l->wq, &l->wk, &l->wv}));
+    mm(&l->wq, in, a->big1, n);
+    q4_tap(r, "at_qfull", a->big1, n, H * HD * 2);
+    mm(&l->wk, in, a->k, n);
+    mm(&l->wv, in, a->v, n);
+    q4_tap(r, "at_kraw", a->k, n, HK * HD);
+    q4_tap(r, "at_v", a->v, n, HK * HD);
+    {
+        sk_rms p = {};
+        p.x = a->big1; p.y = a->big2; p.w = l->q_norm; p.n = HD; p.inner = H; p.x_outer = H * 2 * HD; p.x_inner = 2 * HD;
+        p.y_outer = H * HD; p.y_inner = HD; p.rows = n * H; p.eps = m->rms_eps;
+        sk_rmsnorm(&p);
+        sk_rms pk = rms_rows(a->k, a->k, l->k_norm, HD, m->rms_eps, n * HK);
+        sk_rmsnorm(&pk);
+    }
+    sk_rope(a->big2, a->k, a->v, a->rope, st->kv_k, st->kv_v, n, H, HK, HD, m->n_rot, m->n_ctx, pos0);
+    q4_tap(r, "at_q", a->big2, n, H * HD);
+    q4_tap(r, "at_kv", nullptr, n, 0);
+    sk_attn_args ap = {};
+    ap.q = a->big2; ap.kv_k = st->kv_k; ap.kv_v = st->kv_v; ap.out = a->big3;
+    ap.n = n; ap.pos0 = pos0; ap.heads = H; ap.kv_heads = HK; ap.dim = HD; ap.n_ctx = m->n_ctx;
+    sk_attn(&ap);
+    q4_tap(r, "at_scan", a->big3, n, H * HD);
+    sk_ew(0, a->big3, a->big3, a->big1, nullptr, (size_t)n * H * HD, HD); // the gate, in place
+    q4_tap(r, "at_gated", a->big3, n, H * HD);
+    const int fo = in_format(l->wo.t->type);
+    if (fo != GPU_IN_FLOAT) quant_fmt(fo, a->big3, n, H * HD, a->qbig, a->qbigd);
+    mm(&l->wo, in_one(fo, a->big3, a->qbig, a->qbigd), out, n);
+}
+
+// The MoE block with its shared expert (ffn, without the qwen35moe residual term): x [n][D] -> out [n][D]. si: the schedule position of the visit.
+void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
+    gpu *g = r.g;
+    model *m = g->m;
+    Acts *a = &g->a;
+    const layer *l = &m->layers[r.il];
+    const int n = r.n, D = m->n_embd, F = m->n_ff, E = m->n_expert, R = m->n_used;
+    const In in = block_in(g, x, n, fmt_mask({&l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp}));
+    mm(&l->gate_inp, in, a->logits_r, n);
+    q4_tap(r, "ffn_logits", a->logits_r, n, E);
+    mm(&l->gate_inp_shexp, in, a->sh_g, n);
+    q4_tap(r, "ffn_shg", a->sh_g, n, 1);
+    quant(l->type_up, x, n, D, a->qx, a->qxd); // the experts' input: Q8_K, shared by gate and up
+    sk_route(a->logits_r, a->ids, a->weights, n, E);
+    sk_wait(); // the CPU reads the routed ids
+    q4_tap(r, "ffn_ids", reinterpret_cast<float *>(a->ids), n, R);
+    q4_tap(r, "ffn_weights", a->weights, n, R);
+    const int n_tiles = handoff(g, r.il, si, n, 0);
+    experts_gate_up(g, r.il, n_tiles);
+    sk_ew(1, a->gate, a->hid, a->up, nullptr, (size_t)n * R * F, 1); // silu(gate) * up
+    q4_tap(r, "ffn_hidden", a->hid, n, R * F);
+    quant(l->type_down, a->hid, n * R, F, a->qhid, a->qhidd);
+    sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, F, D, D);
+    q4_tap(r, "ffn_down", a->down, n, R * D);
+    // the shared expert
+    mm(&l->gate_shexp, in, a->sh_gate, n);
+    mm(&l->up_shexp, in, a->sh_up, n);
+    const int FS = l->up_shexp.n_out, fd = in_format(l->down_shexp.t->type);
+    sk_ew(1, a->sh_gate, a->sh_hid, a->sh_up, nullptr, (size_t)n * FS, 1);
+    q4_tap(r, "ffn_shhid", a->sh_hid, n, FS);
+    if (fd != GPU_IN_FLOAT) quant_fmt(fd, a->sh_hid, n, FS, a->qshid, a->qshidd);
+    mm(&l->down_shexp, in_one(fd, a->sh_hid, a->qshid, a->qshidd), a->sh_down, n);
+    q4_tap(r, "ffn_shdown", a->sh_down, n, D);
+    sk_combine(a->down, a->weights, a->sh_down, a->sh_g, nullptr, out, n, D);
+    sk_wait();
+    ec_release(m->caches[m->visit_cache[si]]);
+}
+
+void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res_out, gpu_q4_tap_fn tap, void *ctx) {
+    gpu *g = m->gpu;
+    if (!g) die("gpu: no GPU backend for the qwen4exp layer");
+    if (!m->hc) die("gpu: gpu_sycl_q4_layer is for qwen4exp");
+    if (n < 1 || n > m->n_ubatch) die("gpu: a qwen4exp layer batch of %d tokens (the ubatch is %d)", n, m->n_ubatch);
+    int si = -1;
+    for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
+    if (si < 0) die("gpu: qwen4exp has no layer %d", il);
+    Acts *a = &g->a;
+    const layer *l = &m->layers[il];
+    const slot_state *st = &m->slots[m->sched[si].slot];
+    const int hc = m->hc, D = m->n_embd;
+    Q4Run r = {g, il, n, tap, ctx};
+    g->plast = now_sec();
+    memcpy(a->res, res_in, (size_t)n * (size_t)hc * (size_t)D * sizeof(float));
+    for (int t = 0; t < n; t++) model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
+    // the attention (or DeltaNet) block
+    q4_hc_mix(r, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, a->res, a->mixed, a->inject);
+    if (l->recurrent) q4_deltanet(r, l, st, a->mixed, a->blk);
+    else q4_attention(r, l, st, pos0, a->mixed, a->blk);
+    q4_tap(r, "blk_out", a->blk, n, D);
+    sk_hc_combine(a->res, a->blk, a->inject, n, hc, D);
+    q4_tap(r, "hc_combine", a->res, n, hc * D);
+    // the MoE block
+    q4_hc_mix(r, l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, hc, a->res, a->mixed, a->inject);
+    q4_moe(r, si, a->mixed, a->blk);
+    q4_tap(r, "blk_out", a->blk, n, D);
+    sk_hc_combine(a->res, a->blk, a->inject, n, hc, D);
+    q4_tap(r, "l_last", a->res, n, hc * D);
+    sk_wait();
+    memcpy(res_out, a->res, (size_t)n * (size_t)hc * (size_t)D * sizeof(float));
+}
 
 // Batches under this many tokens do not prefetch: measured (docs/history/2026-11-gpu/results.md, Phase 10 Step 2).
 #define PREFETCH_MIN_TOKENS 1024
@@ -602,7 +823,15 @@ size_t gpu_sycl_act_bytes(const model *m, int fs) {
     return act_layout(m, fs, off);
 }
 
+void gpu_sycl_q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res_out, gpu_q4_tap_fn tap, void *ctx) {
+    try {
+        q4_layer(m, il, res_in, n, pos0, res_out, tap, ctx);
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
+}
 int gpu_sycl_type_ok(uint32_t weight_type) { return type_ok(weight_type); }
+const char *gpu_sycl_expert_refusal(uint32_t g, uint32_t u, uint32_t d) { return expert_refusal(g, u, d); }
 int gpu_sycl_input_format(uint32_t weight_type) { return in_format(weight_type); }
 
 int gpu_sycl_dense(uint32_t type, const void *w, size_t row_bytes, int n_in, int n_out, const float *x, int n, float *y, int8_t *q_copy, float *d_copy) {
@@ -670,7 +899,7 @@ static gpu *create_impl(model *m) {
         check_matrix(&l->ssm_out, "ssm_out"); check_matrix(&l->wq, "attn_q"); check_matrix(&l->wk, "attn_k"); check_matrix(&l->wv, "attn_v"); check_matrix(&l->wo, "attn_output");
         check_matrix(&l->gate_shexp, "shared expert gate projection"); check_matrix(&l->up_shexp, "shared expert up"); check_matrix(&l->down_shexp, "shared expert down");
         if (l->up_shexp.n_out > FS) FS = l->up_shexp.n_out;
-        if (l->type_gate == T_Q8_0 || l->type_up == T_Q8_0 || l->type_down == T_Q8_0 || l->type_gate != l->type_up) die("--gpu: unexpected expert types in layer %d", il);
+        if (const char *why = expert_refusal(l->type_gate, l->type_up, l->type_down)) die("--gpu: layer %d: %s (gate %u, up %u, down %u; use --cpu)", il, why, l->type_gate, l->type_up, l->type_down);
         if (l->gate_inp.t->type != T_F32 || l->gate_inp_shexp.t->type != T_F32) die("--gpu: layer %d router weights are not F32", il);
     }
     // Planar IQ3_S gate/up slots (Y5f): repacked once after each NVMe read by the cache's hook, read by the planar kernels. Not when the CPU may decode with the same slots.
@@ -731,6 +960,10 @@ static gpu *create_impl(model *m) {
     P(qx, int8_t); P(qxd, float); P(qx0, int8_t); P(qx0d, float);
     P(qbig, int8_t); P(qbigd, float); P(qhid, int8_t); P(qhidd, float);
     P(qshid, int8_t); P(qshidd, float); P(qh, int8_t); P(qhd, float); P(qk0, int8_t); P(qk0d, float);
+    if (m->hc) {
+        P(res, float); P(xn, float); P(rows, float); P(lo, float); P(gate4, float); P(mixed, float); P(inject, float); P(blk, float);
+        P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float);
+    }
     P(tab_gate, const void *); P(tab_up, const void *); P(tab_down, const void *);
     P(tiles, uint32_t); P(mem_tok, uint32_t); P(mem_row, uint32_t);
 #undef P
@@ -780,6 +1013,7 @@ const float *gpu_row_logits(const gpu *g, int row) { return g->a.logits + (size_
 static void decode_rows_impl(model *m, const int *tokens, int n, int n_output);
 // A sycl::exception from any submit or wait of the decode ends the run with one error naming the kernel and the memory state (sycl_guard.h).
 void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
+    if (m->hc) die("the GPU forward pass of qwen4exp is not built yet (Q4.9d to Q4.9f); a layer runs only through gpu_sycl_q4_layer");
     try {
         decode_rows_impl(m, tokens, n, n_output);
     } catch (const sycl::exception &e) {

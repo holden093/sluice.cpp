@@ -74,6 +74,7 @@ void model_q4_hc_mix(model *m, int il, const float *x, int n, const float *w_nor
     if (down->n_out != n_rows) die("hyper-connection mixer of layer %d has %d rows, expected %d", il, down->n_out, n_rows);
     float *lo_inject = model_arena_alloc(m, (size_t)n * (size_t)n_rows * 4);
     model_mat_mul(m, down, xn, n, lo_inject);
+    if (tap && m->q4_inner_taps) tap(tap_ctx, "hc_down", il, lo_inject, n, n_rows);
     const float inv = 1.0f / (float)hc;
     float *lo = model_arena_alloc(m, (size_t)n * (size_t)R * 4);
     for (int t = 0; t < n; t++) {
@@ -292,6 +293,9 @@ void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop,
 
     if (il == m->ple_layer) q4_ple(m, il, res, n, pos0, n_keep, tap, tap_ctx); // the n-gram embedding enters the residual before the layer's first mixer
 
+    m->q4_tap = m->q4_inner_taps ? tap : NULL; // the taps inside the blocks (dn_*, at_*, ffn_*)
+    m->q4_tap_ctx = tap_ctx;
+
     // The attention (or Gated DeltaNet) block.
     model_q4_hc_mix(m, il, res, n, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, mixed, inject, tap, tap_ctx);
     const double t_stage = now_sec();
@@ -302,6 +306,7 @@ void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop,
         model_attn_full(m, l, st, mixed, n, pos0, out);
         m->t.attention += now_sec() - t_stage;
     }
+    if (tap && m->q4_inner_taps) tap(tap_ctx, "blk_out", il, out, n, D);
     model_q4_hc_combine(m, res, out, inject, n);
     if (tap) tap(tap_ctx, "hc_combine", il, res, n, hc * D);
 
@@ -310,8 +315,11 @@ void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop,
     const int nf = n - crop;
     model_q4_hc_mix(m, il, res_f, nf, l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, hc, mixed, inject, tap, tap_ctx);
     model_ffn(m, l, il, si, mixed, nf, out);
+    if (tap && m->q4_inner_taps) tap(tap_ctx, "blk_out", il, out, nf, D);
     model_q4_hc_combine(m, res_f, out, inject, nf);
     if (tap) tap(tap_ctx, "l_last", il, res_f, nf, hc * D);
+    m->q4_tap = NULL;
+    m->q4_tap_ctx = NULL;
     m->arena_used = mark;
 }
 

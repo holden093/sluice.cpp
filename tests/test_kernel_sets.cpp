@@ -113,6 +113,20 @@ static void dispatch(void) {
     q.hc = 0;
     for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_Q8_0, (uint32_t)T_IQ3_S, (uint32_t)T_IQ4_XS, (uint32_t)T_Q6_K, (uint32_t)T_Q4_K, (uint32_t)T_Q5_K, (uint32_t)T_BF16}) assert(gpu_sycl_type_ok(t));
     for (uint32_t t : {(uint32_t)T_F16, (uint32_t)T_IQ4_NL, (uint32_t)T_IQ1_M, 99u}) assert(!gpu_sycl_type_ok(t));
+    // Q4.9c: the routed experts take the types whose input is Q8_K (IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K), gate and up of one type; anything else is refused with a message, in any position
+    {
+        const uint32_t ok[] = {T_IQ3_S, T_IQ4_XS, T_Q4_K, T_Q5_K, T_Q6_K}, no[] = {T_BF16, T_F32, T_F16, T_Q8_0, T_IQ4_NL, 99};
+        for (uint32_t g : ok)
+            for (uint32_t d : ok) assert(!gpu_sycl_expert_refusal(g, g, d));
+        for (uint32_t b : no) {
+            for (uint32_t g : ok) {
+                assert(gpu_sycl_expert_refusal(b, b, g) && gpu_sycl_expert_refusal(g, b, g) && gpu_sycl_expert_refusal(b, g, g) && gpu_sycl_expert_refusal(g, g, b));
+                const char *why = gpu_sycl_expert_refusal(g, g, b);
+                assert(strstr(why, "routed expert") && strstr(why, "IQ4_XS"));
+            }
+        }
+        assert(gpu_sycl_expert_refusal(T_Q4_K, T_Q5_K, T_Q4_K) && strstr(gpu_sycl_expert_refusal(T_Q4_K, T_Q5_K, T_Q4_K), "gate and up"));
+    }
     puts("gpu dispatch: qwen35moe's sizes pick the top-8 kernels; models outside them (counts, hidden size, expert width, DeltaNet sizes, minimum experts) are refused with the dimension; the schedule must be each layer once, in order");
 }
 

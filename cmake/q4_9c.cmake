@@ -1,0 +1,17 @@
+# Q4.9c build entries: one qwen4exp layer on the GPU (the backend's own layer code behind a test hook) against the CPU's model_q4_run_layer, tensor by tensor, on real files.
+# SYCL build only; -DSLUICE_TEST_MODEL_QWEN4 (Unsloth) adds sycl_q4layer_q4, -DSLUICE_TEST_MODEL_ANTIREZ adds sycl_q4layer_antirez (each skips without a GPU). The oracle's prompt ids are the input.
+if(SLUICE_SYCL AND (SLUICE_TEST_MODEL_QWEN4 OR SLUICE_TEST_MODEL_ANTIREZ))
+    add_executable(test_sycl_q4layer tests/test_sycl_q4layer.cpp)
+    target_compile_options(test_sycl_q4layer PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+    target_link_libraries(test_sycl_q4layer PRIVATE sluicecore)
+    target_compile_definitions(test_sycl_q4layer PRIVATE Q4L_FLOORS="${CMAKE_SOURCE_DIR}/tests/q4_layer_floors.txt")
+    set(Q4_ORACLE ${CMAKE_SOURCE_DIR}/docs/roadmap/epic-evidence/Q4/oracle)
+    if(SLUICE_TEST_MODEL_QWEN4)
+        add_test(NAME sycl_q4layer_q4 COMMAND test_sycl_q4layer ${SLUICE_TEST_MODEL_QWEN4} ${Q4_ORACLE})
+        set_tests_properties(sycl_q4layer_q4 PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
+    endif()
+    if(SLUICE_TEST_MODEL_ANTIREZ)
+        add_test(NAME sycl_q4layer_antirez COMMAND test_sycl_q4layer ${SLUICE_TEST_MODEL_ANTIREZ} ${Q4_ORACLE})
+        set_tests_properties(sycl_q4layer_antirez PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
+    endif()
+endif()
