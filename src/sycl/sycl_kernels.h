@@ -144,6 +144,9 @@ void sk_ew_variant(int v, int op, const float *x, float *y, const float *b, cons
 void sk_ew_ssm(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z);
 // The same with the gate of z chosen: z_sigmoid 0 silu (qwen35moe), nonzero sigmoid (qwen4exp's gated DeltaNet norm).
 void sk_ew_ssm_gate(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z, int z_sigmoid);
+// Tests only (SLUICE_TEST_Q4_DELAY_ITERS): a kernel of one work-item that spins for `iters` iterations reading *word, so that the kernels enqueued after it start late. It writes *word only when the
+// spin's wrapped sum equals 12345678, which practically never happens.
+void sk_test_spin(int *word, int iters);
 // ew op 0 or 1 followed by quantization of the result as sk_quant_*(wtype): only q and d are written (n % block == 0).
 void sk_ew_quant(int op, uint32_t wtype, const float *x, const float *b, int8_t *q, float *d, size_t n, int dd);
 

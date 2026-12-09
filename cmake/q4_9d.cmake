@@ -1,0 +1,16 @@
+# Q4.9d build entries: the whole qwen4exp forward on the GPU (test hook) against the CPU's, on real files; SYCL build only. -DSLUICE_TEST_MODEL_QWEN4 adds sycl_q4fwd_q4,
+# -DSLUICE_TEST_MODEL_ANTIREZ adds sycl_q4fwd_antirez (each skips without a GPU). Only the prompt ids are read from the oracle directory.
+if(SLUICE_SYCL AND (SLUICE_TEST_MODEL_QWEN4 OR SLUICE_TEST_MODEL_ANTIREZ))
+    add_executable(test_sycl_q4fwd tests/test_sycl_q4fwd.cpp)
+    target_compile_options(test_sycl_q4fwd PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+    target_link_libraries(test_sycl_q4fwd PRIVATE sluicecore)
+    set(Q4_ORACLE ${CMAKE_SOURCE_DIR}/docs/roadmap/epic-evidence/Q4/oracle)
+    if(SLUICE_TEST_MODEL_QWEN4)
+        add_test(NAME sycl_q4fwd_q4 COMMAND test_sycl_q4fwd ${SLUICE_TEST_MODEL_QWEN4} ${Q4_ORACLE})
+        set_tests_properties(sycl_q4fwd_q4 PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3400)
+    endif()
+    if(SLUICE_TEST_MODEL_ANTIREZ)
+        add_test(NAME sycl_q4fwd_antirez COMMAND test_sycl_q4fwd ${SLUICE_TEST_MODEL_ANTIREZ} ${Q4_ORACLE})
+        set_tests_properties(sycl_q4fwd_antirez PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3400)
+    endif()
+endif()

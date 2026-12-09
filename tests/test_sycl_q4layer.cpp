@@ -11,7 +11,8 @@
 //     stage can flip a rounding in the next (docs/dev/sycl-kernels.md, "The composite mixer rule"): the tensors hc_gate, hc_mixed, blk_out, hc_combine and l_last are held to 1.5 x the
 //     deviation recorded for the file, layer and batch in tests/q4_layer_floors.txt (plus 1e-6; SLUICE_Q4L_RECORD=path writes the table), and only if the layer's forced run passed; every
 //     tensor stays under an absolute ceiling of 5e-2. Routing: the experts the GPU picks are the CPU's, except where the CPU's own router scores of the two experts differ by less than
-//     1e-4 of the largest score (a near tie); the differences and the ties are counted and listed.
+//     1e-4 of the largest score (a near tie); the differences and the ties are counted and listed. The same experts in another order are order-only swaps, counted apart (harmless: each weight
+//     stays paired with its expert) and listed with the CPU's scores.
 // Usage: test_sycl_q4layer MODEL ORACLE_DIR [LAYERS, e.g. 0,1,3,38,39]. Needs a Level Zero GPU and the files (skips with 77 without).
 #include <algorithm>
 #include <cmath>
@@ -100,7 +101,7 @@ struct Run {
     bool gate_ok = true; // the forced run of this layer and batch passed (free runs only)
     std::map<std::string, int> seen;
     std::map<std::string, double> dev; // free run: the deviation of each tensor
-    long ids_diff = 0, ids_ties = 0, ids_bad = 0;
+    long ids_diff = 0, ids_ties = 0, ids_order = 0, ids_bad = 0; // ids_order: the same experts in another order (harmless: each weight stays paired with its expert); ids_ties: another expert, explained by the scores
     std::vector<uint16_t> cpu_kv_k, cpu_kv_v;
     std::set<int> other_routing; // tokens whose experts differ from the CPU's
     std::vector<float> gpu_logits; // the router scores this run computed (the tap before the ids)
@@ -171,8 +172,8 @@ static void compare_ids(Run &r, const uint32_t *gpu, const Rec &cpu, const Rec *
         std::set_difference(sb.begin(), sb.end(), sa.begin(), sa.end(), std::back_inserter(only_gpu));
         const int E = logits->width;
         const float *lg = &logits->data[(size_t)t * E];
-        if (only_cpu.empty()) { // the same experts in another order: the sum of the 8 contributions is added in another order (float rounding, kernel noise), and the CPU's scores of the positions that changed are printed
-            r.ids_ties++;
+        if (only_cpu.empty()) { // the same experts in another order: counted apart from the score near ties. Harmless because ids and weights are one pair per slot (member row t * 8 + s), so each weight stays with its expert; only the order in which the 8 contributions are added changes (float rounding, inside the checked tensors). The CPU's scores of the places that changed are printed as evidence.
+            r.ids_order++;
             double gap = 0;
             for (int i = 0; i < R; i++)
                 if (a[(size_t)i] != b[(size_t)i]) gap = std::max(gap, (double)std::fabs(lg[a[(size_t)i]] - lg[b[(size_t)i]]));
@@ -415,7 +416,7 @@ int main(int argc, char **argv) {
                 result(run.what, "state after the run: the convolution's last columns, bits differing", 0, bits_differing(cpu_conv.data(), st->conv_state, cpu_conv.size()));
                 result(run.what, "state after the run: the DeltaNet matrices", rel_diff(cpu_dn.data(), st->dn_state, cpu_dn.size()), 0);
             }
-            fprintf(stderr, "  routing %s forced: %ld token(s) with other experts (%ld near ties, %ld not)\n", run.what.c_str(), run.ids_diff, run.ids_ties, run.ids_bad);
+            fprintf(stderr, "  routing %s forced: %ld token(s) with other experts or order (%ld order-only swaps, %ld score near ties, %ld not)\n", run.what.c_str(), run.ids_diff, run.ids_order, run.ids_ties, run.ids_bad);
             if (run.ids_bad) result(run.what, "forced routing differs from the CPU's beyond near ties", 1, run.ids_bad);
             result(run.what, "forced routing: tokens with other experts, at most 10% of the batch", (double)run.ids_diff / n, 0, 0.1);
             const bool gate_ok = failures == forced_failures0;
@@ -430,7 +431,7 @@ int main(int argc, char **argv) {
             g_run = &free_run;
             gpu_sycl_q4_layer(m, il, in.data(), n, 0, gout.data(), gpu_tap, nullptr);
             judge_free(free_run);
-            fprintf(stderr, "  routing %s: %ld token(s) with other experts (%ld near ties, %ld not)\n", free_run.what.c_str(), free_run.ids_diff, free_run.ids_ties, free_run.ids_bad);
+            fprintf(stderr, "  routing %s: %ld token(s) with other experts or order (%ld order-only swaps, %ld score near ties, %ld not)\n", free_run.what.c_str(), free_run.ids_diff, free_run.ids_order, free_run.ids_ties, free_run.ids_bad);
             if (free_run.ids_bad) result(free_run.what, "routing differs from the CPU's beyond near ties", 1, free_run.ids_bad);
             result(free_run.what, "routing: tokens with other experts, at most 10% of the batch", (double)free_run.ids_diff / n, 0, 0.1);
             for (const char *t : {"hc_mixed", "blk_out", "hc_combine"}) fprintf(stderr, "  %s %s: %.2e\n", free_run.what.c_str(), t, free_run.dev.count(t) ? free_run.dev[t] : -1.0);

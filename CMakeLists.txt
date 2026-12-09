@@ -505,3 +505,6 @@ include(cmake/q4_9b.cmake)
 
 # Q4.9c: one qwen4exp layer on the GPU behind a test hook (cmake/q4_9c.cmake).
 include(cmake/q4_9c.cmake)
+
+# Q4.9d: the whole qwen4exp forward on the GPU behind the test hook (cmake/q4_9d.cmake).
+include(cmake/q4_9d.cmake)

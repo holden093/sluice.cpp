@@ -80,6 +80,8 @@
 
    **The Qwen4 hyper-connection kernels (Q4.9a).** The tests `sycl_kernels_hc` (with `-DSLUICE_TEST_MODEL_QWEN4`) and `sycl_kernels_hc_antirez` (with `-DSLUICE_TEST_MODEL_ANTIREZ`) compare the GPU kernels of Qwen4's mixers with the CPU, on tensors of the file. They need a SYCL build and a GPU.
 
+   **The whole Qwen4 forward on the GPU (Q4.9d).** The tests `sycl_q4fwd_q4` and `sycl_q4fwd_antirez` (with `-DSLUICE_TEST_MODEL_QWEN4` and `-DSLUICE_TEST_MODEL_ANTIREZ`) run the whole model on the GPU and on the CPU on a 37-token prompt, 16 greedy steps and a 120-token batch and compare layer by layer and at the output. They need a SYCL build and a GPU, use up to 20 GB and take about 1.5 minutes each (measured: 84.8 s and 90.5 s, `docs/roadmap/epic-evidence/Q4/9d/round-2/ct_b-sycl_q4fwd_q4.log` and `ct_b-sycl_q4fwd_antirez.log`; the CPU runs the clean chain and three noisy chains of the model first).
+
    **One Qwen4 layer on the GPU (Q4.9c).** The tests `sycl_q4layer_q4` and `sycl_q4layer_antirez` (with `-DSLUICE_TEST_MODEL_QWEN4` and `-DSLUICE_TEST_MODEL_ANTIREZ`) run layers of the model on the GPU and on the CPU and compare them tensor by tensor. They need a SYCL build and a GPU, the CPU runs the 40 layers on 120 tokens first (a few minutes) and they use up to 20 GB.
 
    **The GPU backend's weight types (Q4.9b).** The tests `sycl_dense_q4`, `sycl_dense_antirez` and `sycl_dense_q35` (with `-DSLUICE_TEST_MODEL_QWEN4`, `-DSLUICE_TEST_MODEL_ANTIREZ` and `-DSLUICE_TEST_MODEL`) run the GPU backend's own matrix path and its embedding decode against the CPU on real weights. They need a SYCL build and a GPU.

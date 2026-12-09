@@ -11,6 +11,7 @@
 // output) and the next layer's part A. SLUICE_SYCL_HANDOFF=drain enqueues the shared expert with part A instead (the wait then covers it).
 #include <sycl/sycl.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +65,8 @@ struct gpu {
     RepackCtx *repack; // [cache]
     uint8_t *act;
     size_t act_bytes;
+    gpu_q4_stats q4s; // qwen4exp's forward: counters for the tests
+    int q4_delay_iters; // SLUICE_TEST_Q4_DELAY_ITERS (tests only)
     Acts a;
     uint32_t *heat; // [layer * n_expert + expert]: tokens routed to the expert in the batches of this session (saturating)
     uint64_t *key;  // [layer * n_expert + expert]: THE ordering key, (m->expert_counts << 32) | heat: the persistent counts first (a loaded --expert-counts / --prompt-cache file counts, as in Y4), the session's token counts to break ties. The read-ahead candidates are ordered by it (descending, then id) and the cache's quota takes the lowest key of an over-quota layer first (ec_set_key)
@@ -512,11 +515,23 @@ struct Q4Run {
     int il, n;
     gpu_q4_tap_fn tap;
     void *ctx;
+    const char *names; // the tap names offered (comma-separated), NULL: all
 };
 
 // Offers a finished tensor to the tap (the host waits for the device only then).
+bool q4_wanted(const char *names, const char *name) {
+    if (!names) return true;
+    const size_t len = strlen(name);
+    for (const char *p = names; *p;) {
+        const char *end = strchr(p, ',');
+        const size_t k = end ? (size_t)(end - p) : strlen(p);
+        if (k == len && !strncmp(p, name, len)) return true;
+        p += k + (end ? 1 : 0);
+    }
+    return false;
+}
 void q4_tap(const Q4Run &r, const char *name, float *data, int n, int width) {
-    if (!r.tap) return;
+    if (!r.tap || !q4_wanted(r.names, name)) return;
     sk_wait();
     r.tap(r.ctx, name, r.il, data, n, width);
 }
@@ -585,13 +600,18 @@ void q4_deltanet(const Q4Run &r, const layer *l, const slot_state *st, const flo
     mm(&l->ssm_out, in_one(fo, a->big3, a->qbig, a->qbigd), out, n);
 }
 
+int q4_over_budget(const model *m, int pos0, int n, char *why, size_t cap);
+
 // The full-attention block (attn_full), dense (the indexer's sparse selection is a later step: batches here stay within the indexer's budget): x [n][D] -> out [n][D].
 void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0, const float *x, float *out) {
     gpu *g = r.g;
     model *m = g->m;
     Acts *a = &g->a;
     const int n = r.n, H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
-    if (l->idx_k.t && (pos0 + n) / m->idx_compress > m->idx_top_blocks) die("gpu: the indexer's sparse attention is not built yet (%d tokens)", pos0 + n);
+    { // a batch past the indexer's budget is refused before it is run (q4_over_budget, in gpu_sycl_q4_forward); a layer test calls this directly
+        char why[200];
+        if (l->idx_k.t && q4_over_budget(m, pos0, n, why, sizeof why)) die("gpu: %s", why);
+    }
     const In in = block_in(g, x, n, fmt_mask({&l->wq, &l->wk, &l->wv}));
     mm(&l->wq, in, a->big1, n);
     q4_tap(r, "at_qfull", a->big1, n, H * HD * 2);
@@ -660,6 +680,65 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     ec_release(m->caches[m->visit_cache[si]]);
 }
 
+// The refusal of a batch the dense attention cannot answer: a token whose context holds more than idx_top_blocks blocks of idx_compress cells reads the indexer's selection, not all cells
+// (model_idx_prepare: the sparse selection is Q4.10). 0 when the batch is within the budget, else 1 and the reason.
+int q4_over_budget(const model *m, int pos0, int n, char *why, size_t cap) {
+    const int limit = m->idx_compress * m->idx_top_blocks + m->idx_compress - 1; // the longest context whose every token reads all its cells
+    if (m->idx_dim > 0 && pos0 + n > limit) {
+        snprintf(why, cap, "a context of %d tokens is more than the %d the GPU attends densely: the indexer's sparse selection on the GPU comes with Q4.10 (use --cpu)", pos0 + n, limit);
+        return 1;
+    }
+    return 0;
+}
+
+// One layer in place on a->res [n][hc][D] (the layer's input on entry, its output on exit; rows from crop on only for the FFN block of the last layer of a forward): the layer functions
+// above in the order of model_q4_run_layer. The indexer's keys are made on the CPU between the attention's mixer and its kernels (a layer without an indexer skips that).
+void q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_fn tap, const char *names, void *ctx) {
+    model *m = g->m;
+    Acts *a = &g->a;
+    const layer *l = &m->layers[il];
+    const slot_state *st = &m->slots[m->sched[si].slot];
+    const int hc = m->hc, D = m->n_embd;
+    const Q4Run r = {g, il, n, tap, ctx, names};
+    if (g->q4_delay_iters > 0) { // tests only: the layer's kernels start late, so a CPU read that skipped its wait sees stale data
+        sk_test_spin(reinterpret_cast<int *>(g->a.sh_g), g->q4_delay_iters); // a device-readable word of the activations
+    }
+    q4_hc_mix(r, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, a->res, a->mixed, a->inject);
+    if (l->recurrent) {
+        q4_deltanet(r, l, st, a->mixed, a->blk);
+    } else {
+        if (l->idx_k.t) {
+            // The indexer's keys stay on the CPU (model_idx_prepare reads the mixer's output and writes the layer's key cache). WAIT for the GPU first: the mixer's output is a device
+            // result, and the CPU reads it right away. (Without the wait the CPU reads what the kernels have not written yet.)
+            sk_wait();
+            g->q4s.idx_waits++;
+            idx_sel sel;
+            const size_t mark = m->arena_used;
+            model_idx_prepare(m, l, const_cast<slot_state *>(st), a->mixed, n, pos0, &sel);
+            for (int t = 0; t < n; t++)
+                if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse attention on the GPU comes with Q4.10", pos0 + t, il);
+            m->arena_used = mark;
+            g->q4s.idx_batches++;
+        }
+        q4_attention(r, l, st, pos0, a->mixed, a->blk);
+    }
+    q4_tap(r, "blk_out", a->blk, n, D);
+    sk_hc_combine(a->res, a->blk, a->inject, n, hc, D);
+    q4_tap(r, "hc_combine", a->res, n, hc * D);
+    // The FFN block on the rows that produce an output, as the CPU's last layer does (the attention above needed every row).
+    float *res_f = a->res + (size_t)crop * (size_t)hc * (size_t)D;
+    Q4Run rf = r;
+    rf.n = n - crop;
+    q4_hc_mix(rf, l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, hc, res_f, a->mixed, a->inject);
+    g->q4s.last_moe_rows = rf.n;
+    q4_moe(rf, si, a->mixed, a->blk);
+    q4_tap(rf, "blk_out", a->blk, rf.n, D);
+    // tests only: the layer's LAST kernel starts late (the waits inside the layer have absorbed the spin at its start), so a CPU read of the residual that skipped its wait sees the layer's input
+    if (g->q4_delay_iters > 0) sk_test_spin(reinterpret_cast<int *>(g->a.sh_g), g->q4_delay_iters);
+    sk_hc_combine(res_f, a->blk, a->inject, rf.n, hc, D);
+    q4_tap(rf, "l_last", res_f, rf.n, hc * D);
+}
+
 void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res_out, gpu_q4_tap_fn tap, void *ctx) {
     gpu *g = m->gpu;
     if (!g) die("gpu: no GPU backend for the qwen4exp layer");
@@ -669,28 +748,70 @@ void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res
     for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
     if (si < 0) die("gpu: qwen4exp has no layer %d", il);
     Acts *a = &g->a;
-    const layer *l = &m->layers[il];
-    const slot_state *st = &m->slots[m->sched[si].slot];
-    const int hc = m->hc, D = m->n_embd;
-    Q4Run r = {g, il, n, tap, ctx};
+    const size_t row = (size_t)m->hc * (size_t)m->n_embd;
     g->plast = now_sec();
-    memcpy(a->res, res_in, (size_t)n * (size_t)hc * (size_t)D * sizeof(float));
+    memcpy(a->res, res_in, (size_t)n * row * sizeof(float));
     for (int t = 0; t < n; t++) model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
-    // the attention (or DeltaNet) block
-    q4_hc_mix(r, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, a->res, a->mixed, a->inject);
-    if (l->recurrent) q4_deltanet(r, l, st, a->mixed, a->blk);
-    else q4_attention(r, l, st, pos0, a->mixed, a->blk);
-    q4_tap(r, "blk_out", a->blk, n, D);
-    sk_hc_combine(a->res, a->blk, a->inject, n, hc, D);
-    q4_tap(r, "hc_combine", a->res, n, hc * D);
-    // the MoE block
-    q4_hc_mix(r, l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, hc, a->res, a->mixed, a->inject);
-    q4_moe(r, si, a->mixed, a->blk);
-    q4_tap(r, "blk_out", a->blk, n, D);
-    sk_hc_combine(a->res, a->blk, a->inject, n, hc, D);
-    q4_tap(r, "l_last", a->res, n, hc * D);
+    q4_layer_run(g, il, si, n, pos0, 0, tap, nullptr, ctx);
     sk_wait();
-    memcpy(res_out, a->res, (size_t)n * (size_t)hc * (size_t)D * sizeof(float));
+    memcpy(res_out, a->res, (size_t)n * row * sizeof(float));
+}
+
+// The whole forward (model_q4_forward on the GPU): see gpu_sycl_test.h.
+int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *names, void *ctx, char *why, size_t cap) {
+    gpu *g = m->gpu;
+    if (!g) die("gpu: no GPU backend for the qwen4exp forward");
+    if (!m->hc) die("gpu: gpu_sycl_q4_forward is for qwen4exp");
+    if (q4_over_budget(m, pos0, n, why, cap)) return -1; // before anything is touched
+    if (n < 1 || n > m->n_ubatch || n_output < 1 || n_output > n || pos0 + n > m->n_ctx) die("gpu: a qwen4exp batch of %d tokens (%d outputs) at %d (ubatch %d, context %d)", n, n_output, pos0, m->n_ubatch, m->n_ctx);
+    Acts *a = &g->a;
+    const int hc = m->hc, D = m->n_embd, V = m->n_vocab;
+    const size_t row = (size_t)hc * (size_t)D;
+    g->plast = now_sec();
+    g->q4s = {};
+    g->q4_delay_iters = getenv("SLUICE_TEST_Q4_DELAY_ITERS") ? atoi(getenv("SLUICE_TEST_Q4_DELAY_ITERS")) : 0;
+    sk_wait(); // nothing of an earlier batch is pending; the CPU writes the residual next
+    for (int t = 0; t < n; t++) {
+        m->kv_tokens[pos0 + t] = tokens[t];
+        model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
+    }
+    // the embedding rows (CPU decode, as the decode loop does), repeated on the streams
+    gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
+    for (int t = 0; t < n; t++)
+        for (int s = 0; s < hc; s++) memcpy(a->res + (size_t)t * row + (size_t)s * (size_t)D, a->cur + (size_t)t * (size_t)D, (size_t)D * sizeof(float));
+    for (int si = 0; si < m->n_sched; si++) {
+        const int il = m->sched[si].physical;
+        const bool last = si == m->n_sched - 1;
+        if (il == m->ple_layer) {
+            // The n-gram layer stays on the CPU (model_q4_ple_op: the table's rows, the key and value matrices and the conv history are CPU work; its input is the residual in shared memory).
+            // WAIT for the GPU: the residual the previous layer wrote must be complete before the CPU reads it, and the CPU's additions must be complete before the next kernel is enqueued
+            // (they are: the CPU returns before the enqueue, host stores to the shared region are visible to a kernel enqueued afterwards).
+            sk_wait();
+            g->q4s.ple_waits++;
+            model_q4_ple_op(m, il, a->res, n, pos0, 0);
+            if (tap && q4_wanted(names, "ple_out")) tap(ctx, "ple_out", il, a->res, n, hc * D);
+        }
+        q4_layer_run(g, il, si, n, pos0, last ? n - n_output : 0, tap, names, ctx);
+        if (m->tick) m->tick(m->tick_ctx);
+    }
+    // The head mixer is the output norm, on the output rows; then the output matrix, 8 rows at a time (the logits buffer's size).
+    const Q4Run rh = {g, -1, n_output, tap, ctx, names};
+    q4_hc_mix(rh, m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, a->res + (size_t)(n - n_output) * row, a->hout, nullptr);
+    q4_tap(rh, "head_h", a->hout, n_output, D);
+    if (logits) {
+        const int fmt = in_format(m->output.t->type);
+        for (int c0 = 0; c0 < n_output; c0 += GPU_LOGIT_ROWS) {
+            const int k = std::min(GPU_LOGIT_ROWS, n_output - c0);
+            if (fmt != GPU_IN_FLOAT) quant_fmt(fmt, a->hout + (size_t)c0 * (size_t)D, k, D, a->qh, a->qhd);
+            mm(&m->output, in_one(fmt, a->hout + (size_t)c0 * (size_t)D, a->qh, a->qhd), a->logits, k);
+            sk_wait();
+            memcpy(logits + (size_t)c0 * (size_t)V, a->logits, (size_t)k * (size_t)V * sizeof(float));
+        }
+    }
+    sk_wait();
+    m->n_past = pos0 + n;
+    m->n_kv_valid = m->n_past;
+    return 0;
 }
 
 // Batches under this many tokens do not prefetch: measured (docs/history/2026-11-gpu/results.md, Phase 10 Step 2).
@@ -830,6 +951,14 @@ void gpu_sycl_q4_layer(model *m, int il, const float *res_in, int n, int pos0, f
         sk_fail(e.what(), "");
     }
 }
+int gpu_sycl_q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *names, void *ctx, char *why, size_t cap) {
+    try {
+        return q4_forward(m, tokens, n, n_output, pos0, logits, tap, names, ctx, why, cap);
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
+}
+gpu_q4_stats gpu_sycl_q4_stats(const model *m) { return m->gpu ? m->gpu->q4s : gpu_q4_stats{}; }
 int gpu_sycl_type_ok(uint32_t weight_type) { return type_ok(weight_type); }
 const char *gpu_sycl_expert_refusal(uint32_t g, uint32_t u, uint32_t d) { return expert_refusal(g, u, d); }
 int gpu_sycl_input_format(uint32_t weight_type) { return in_format(weight_type); }

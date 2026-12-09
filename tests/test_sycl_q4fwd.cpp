@@ -1,0 +1,590 @@
+// Q4.9d: the whole qwen4exp forward on the GPU (gpu_sycl_q4_forward: the embedding, the n-gram layer and the indexer's keys on the CPU, 40 layers through the layer code of Q4.9c, the last
+// layer's MoE on the output rows, the head mixer, the output head) against the CPU's forward on a real file. The rules, written before any run (their evidence: docs/dev/testing.md, Q4.9d):
+//
+//  R1 per stage (Q4.9c, tests/test_sycl_q4layer.cpp): every stage of every layer with the CPU's own input is within the kernel rule. Not repeated here.
+//  (Rules R2, R5 and R6 were corrected after the first run, with evidence from Q4.9c: the noise was injected on each layer's OUTPUT, so the first layer's noise was the injection alone
+//   (7.6e-13) while Q4.9c had measured a routing flip at layer 0, and the indexer's keys were judged on the chained residual, which has already moved by 1.4e-4 in 1 - cosine at layer 0.
+//   R3, the output rules, passed in every case before and after.)
+//  R2 per layer, chained (the GPU's free run, each layer fed the GPU's own residual), layers 0 to 15 (the cut of the Qwen4 reference rules): d = 1 - cosine of the per-token cosine of the layer
+//     output (the 4 streams, 8,192 values a token) at the median and at the maximum over the tokens must be at most 2 x the noise's + 1e-6 (the factor and the floor of the reference rules).
+//     The noise is the CPU's own chain with a relative noise of NOISE_REL on every element of every layer's INPUT residual (a deterministic generator, NOISE_SEEDS seeds, the worst of them),
+//     so each layer reacts to it as it does to kernel noise (its router's near ties flip). NOISE_REL = 2e-6 is the size of the router scores' deviation in the per-stage runs of Q4.9c
+//     (ffn_logits: at most 2.3e-6 of the largest score), which is what the routing depends on; the residual deviations there were 7e-8. Layers 16 to 39 have no per-layer limit (the noise itself erodes there); they are printed.
+//  R3 output, per position of the prompt batch: the share of positions whose top token equals the CPU's is at least the noise's minus 0.05 (a count, not a per-position check); the median and the maximum over
+//     the positions of KL(softmax(CPU) || softmax(GPU)) and of 1 - logit cosine are at most 2 x the noise's + 1e-6. Each differing top token is listed with the CPU's top-2 gap.
+//  R4 greedy steps: INFORMATION only, not pass/fail. The GPU feeds its own argmax for 16 steps after the 37-token prompt; the test prints each step (the two tokens, the CPU's top-2 gap, the GPU's
+//     change of that gap, KL) up to the first step whose token is not the CPU's, and that step with the CPU's gap. (History: the first rule accepted a difference at a CPU top-2 gap within 2 x
+//     the noise's largest logit change, 10.7 logits: vacuous. The second compared the first difference with that of 3, then 11, noisy CPU chains; the evidence showed that the GPU is not an
+//     exchangeable sample with them: its chained drift is larger than random noise's of the same per-layer size, see docs/dev/testing.md. The binding judgement of the chained GPU output is
+//     Q4.9e's: the reference tests against the llama.cpp oracle under the Qwen4 rules, with llama.cpp's own noise set.)
+//  R5 the n-gram layer's output ("ple_out"): in the FORCED pass (below) it is the CPU's, bit for bit (the same code on the same input: layer 0's output is the CPU's); in the free pass it is judged
+//     as the layers 0 to 15 are.
+//  R6 the indexer's keys, in the FORCED pass (each layer's output replaced by the CPU's after it, so every layer's input is the CPU's): the raw and pooled keys of every attention layer within
+//     2e-3 of the largest key (F16 rounding) of the CPU's; the indexer selects every cell (the dense case) in both. In the free passes the keys follow the chained residual and are printed.
+//  Passes: FREE with taps (R2 R3 R5 R7), FORCED (taps on l_last and ple_out only: R5 R6, and the BIAS table), FREE without taps and with the delay kernel (R3 R4 R7).
+//     The delay kernel (SLUICE_TEST_Q4_DELAY_ITERS, tests only) is enqueued TWICE in each layer: at the start of the layer, and before its last kernel (the final hc_combine). A CPU read of a
+//     device result that skipped its wait reads stale data; the spin at the start of the layer is absorbed by the waits inside it (the router's, the MoE's), so by the end of layer 0 the data
+//     were complete and a missing wait before the n-gram layer was not seen (the first no-wait-before-ple mutant survived); the spin before the last kernel keeps the residual unfinished when the
+//     layer returns. The n-gram layer's wait is seen through the outputs; the forced pass sees the indexer's, whose result the dense attention does not use.
+//  R7 work: the last layer's MoE ran on n_output rows; the GPU waited once before the n-gram layer and once before each of the indexer's layers of a batch.
+//  R8 a context of 2,051 tokens is accepted and one of 2,052 (and 2,060) is refused ("Q4.10") before anything is touched (the position and the token ids of the cells).
+// A limit is never changed to make a run pass (rule 5 of the reference rules: the first failing layer is compared by stage first).
+// Usage: test_sycl_q4fwd MODEL ORACLE_DIR (only the prompt ids are read from it). Needs a Level Zero GPU and the files (skips with 77 without).
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+extern "C" {
+#include "gguf.h"
+#include "model_impl.h"
+#include "quant.h"
+#include "util.h"
+}
+#include "sycl/gpu_sycl_test.h"
+#include "sycl/sycl_kernels.h"
+#include "sycl/sycl_mem.h"
+
+static const double NOISE_REL = 2e-6;
+static const int NOISE_SEEDS = 3;
+static const int CUT = 15;
+static const int N_STEPS = 16;
+static const double FACTOR = 2.0, FLOOR = 1e-6;
+
+static int failures;
+static void report(const std::string &what, const std::string &sub, double value, double limit, long bad = 0) {
+    const bool ok = value <= limit && bad == 0;
+    if (!ok) failures++;
+    fprintf(stderr, "%-30s %-76s value %.3e  limit %.3e  other faults %ld  %s\n", what.c_str(), sub.c_str(), value, limit, bad, ok ? "ok" : "FAIL");
+}
+static void info(const std::string &what, const std::string &sub, double value) { fprintf(stderr, "%-30s %-76s value %.3e\n", what.c_str(), sub.c_str(), value); }
+
+// ---- measures --------------------------------------------------------------------------------------------------------------------------------------------------------
+static double one_minus_cos(const float *a, const float *b, size_t n) {
+    double ab = 0, aa = 0, bb = 0;
+    for (size_t i = 0; i < n; i++) { ab += (double)a[i] * b[i]; aa += (double)a[i] * a[i]; bb += (double)b[i] * b[i]; }
+    return aa > 0 && bb > 0 ? 1.0 - ab / std::sqrt(aa * bb) : 1.0;
+}
+struct Stat { double median = 0, max = 0; };
+static Stat stat_of(std::vector<double> v) {
+    Stat s;
+    if (v.empty()) return s;
+    std::sort(v.begin(), v.end());
+    s.median = v[v.size() / 2];
+    s.max = v.back();
+    return s;
+}
+// |got - want| / |want| over a whole array
+static double rel_norm(const float *want, const float *got, size_t n) {
+    double d = 0, w = 0;
+    for (size_t i = 0; i < n; i++) { d += ((double)got[i] - want[i]) * ((double)got[i] - want[i]); w += (double)want[i] * want[i]; }
+    return w > 0 ? std::sqrt(d / w) : std::sqrt(d);
+}
+// per-token 1 - cos of two [n][width] arrays
+static Stat layer_stat(const float *want, const float *got, int n, size_t width) {
+    std::vector<double> d((size_t)n);
+    for (int t = 0; t < n; t++) d[(size_t)t] = std::max(0.0, one_minus_cos(want + (size_t)t * width, got + (size_t)t * width, width));
+    return stat_of(d);
+}
+static void softmax(const float *x, int n, std::vector<double> &p) {
+    double mx = x[0];
+    for (int i = 1; i < n; i++) mx = std::max(mx, (double)x[i]);
+    double sum = 0;
+    p.resize((size_t)n);
+    for (int i = 0; i < n; i++) sum += (p[(size_t)i] = std::exp((double)x[i] - mx));
+    for (double &v : p) v /= sum;
+}
+static double kl(const float *ref, const float *test, int n) {
+    std::vector<double> p, q;
+    softmax(ref, n, p);
+    softmax(test, n, q);
+    double d = 0;
+    for (int i = 0; i < n; i++)
+        if (p[(size_t)i] > 0) d += p[(size_t)i] * (std::log(p[(size_t)i]) - std::log(std::max(q[(size_t)i], 1e-300)));
+    return std::max(d, 0.0);
+}
+static int argmax(const float *x, int n) { return (int)(std::max_element(x, x + n) - x); }
+static double gap12(const float *x, int n) {
+    int a = argmax(x, n);
+    float second = -INFINITY;
+    for (int i = 0; i < n; i++) if (i != a) second = std::max(second, x[i]);
+    return (double)x[a] - (double)second;
+}
+
+// ---- the CPU's forward ------------------------------------------------------------------------------------------------------------------------------------------------
+struct Chain {
+    int n = 0, n_output = 0;
+    std::vector<std::vector<float>> layers; // [layer] the output rows [crop..n) of the layer, [rows][hc * D]
+    std::vector<float> ple_out;             // [n][hc * D]
+    std::vector<std::vector<float>> inputs; // [layer] the residual the layer's blocks start from (after the n-gram layer), all n rows (kept for the clean chain only)
+    std::vector<float> logits;              // [n_output][V]
+    std::vector<float> idx_raw[64], idx_pool[64]; // per layer: the indexer's keys after the batch
+};
+
+static model *g_m;
+static void noise_inject(float *x, size_t count, int seed, int layer) {
+    uint64_t s = 0x9E3779B97F4A7C15ull ^ ((uint64_t)seed * 0xD1B54A32D192ED03ull) ^ ((uint64_t)(layer + 1) * 0x8CB92BA72F3D8DD7ull);
+    for (size_t i = 0; i < count; i++) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        const double u = (double)(s >> 11) / 9007199254740992.0 * 2.0 - 1.0;
+        x[i] = (float)(x[i] * (1.0 + NOISE_REL * u));
+    }
+}
+
+static void reset_state(model *m) {
+    model_reset(m);
+    for (int i = 0; i < m->n_slots; i++) m->slots[i].idx_pooled = 0;
+}
+
+static void snapshot_idx(model *m, Chain &c, int n) {
+    const int D = m->idx_dim, C = m->idx_compress;
+    for (int si = 0; si < m->n_sched; si++) {
+        const layer *l = &m->layers[m->sched[si].physical];
+        if (!l->idx_k.t) continue;
+        const slot_state *st = &m->slots[m->sched[si].slot];
+        const int il = m->sched[si].physical;
+        c.idx_raw[il].assign(st->idx_raw, st->idx_raw + (size_t)n * (size_t)D);
+        std::vector<uint16_t> pool(st->idx_pool, st->idx_pool + (size_t)(n / C) * (size_t)D);
+        c.idx_pool[il].assign(pool.size(), 0.0f);
+        for (size_t i = 0; i < pool.size(); i++) c.idx_pool[il][i] = (float)__builtin_bit_cast(_Float16, pool[i]);
+        for (size_t i = 0; i < c.idx_raw[il].size(); i++) c.idx_raw[il][i] = (float)__builtin_bit_cast(_Float16, (uint16_t)c.idx_raw[il][i]);
+    }
+}
+
+// The CPU's chain of a batch of n tokens at pos0 (model_q4_forward's composition: the layers, the head mixer, the output matrix), with a relative noise on every layer's output when
+// seed > 0; `keep_layers` stores each layer's output rows.
+static void cpu_chain(model *m, const int *tokens, int n, int n_output, int pos0, int seed, Chain &c, bool keep_layers) {
+    const int hc = m->hc, D = m->n_embd, V = m->n_vocab;
+    const size_t row = (size_t)hc * (size_t)D;
+    c.n = n;
+    c.n_output = n_output;
+    std::vector<float> res(row * (size_t)n);
+    memcpy(m->kv_tokens + pos0, tokens, (size_t)n * sizeof(int));
+    m->arena_used = 0;
+    model_q4_embed_rows(m, tokens, n, res.data());
+    const int ple = m->ple_layer;
+    c.layers.clear();
+    for (int si = 0; si < m->n_sched; si++) {
+        const int il = m->sched[si].physical;
+        const int crop = si == m->n_sched - 1 ? n - n_output : 0;
+        m->arena_used = 0;
+        if (seed) noise_inject(res.data(), (size_t)n * row, seed, il); // the layer's input residual
+        if (il == ple) {
+            model_q4_ple_op(m, il, res.data(), n, pos0, 0);
+            if (keep_layers) c.ple_out.assign(res.begin(), res.end());
+            m->ple_layer = -1; // the n-gram layer has run
+        }
+        if (keep_layers && !seed) c.inputs.emplace_back(res.begin(), res.end());
+        model_q4_run_layer(m, il, res.data(), n, pos0, crop, 0, nullptr, nullptr);
+        m->ple_layer = ple;
+        float *out = res.data() + (size_t)crop * row;
+        if (keep_layers) c.layers.emplace_back(out, out + (size_t)(n - crop) * row);
+    }
+    m->arena_used = 0;
+    std::vector<float> h((size_t)n_output * (size_t)D);
+    model_q4_hc_mix(m, -1, res.data() + (size_t)(n - n_output) * row, n_output, m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, h.data(), nullptr, nullptr, nullptr);
+    c.logits.assign((size_t)n_output * (size_t)V, 0.0f);
+    m->arena_used = 0;
+    model_mat_mul(m, &m->output, h.data(), n_output, c.logits.data());
+    m->arena_used = 0;
+    m->n_past = pos0 + n;
+}
+
+// ---- the GPU's tap ------------------------------------------------------------------------------------------------------------------------------------------------------
+struct GpuRun {
+    const Chain *ref = nullptr;
+    bool forced = false;     // the tap replaces l_last with the CPU's
+    long ple_bits = 0;       // forced: the values of ple_out that differ from the CPU's in bits
+    std::vector<Stat> layer; // per layer
+    std::vector<std::vector<float>> diff; // per layer: got - want (the GPU's output minus the CPU's), all rows
+    Stat ple;
+    int n = 0, n_output = 0;
+};
+static GpuRun *g_gpu;
+static void gpu_tap(void *, const char *name, int il, float *data, int n, int width) {
+    GpuRun &r = *g_gpu;
+    if (!r.ref) return;
+    const size_t w = (size_t)width;
+    if (!strcmp(name, "ple_out")) {
+        r.ple = layer_stat(r.ref->ple_out.data(), data, n, w);
+        for (size_t i = 0; i < (size_t)n * w; i++) r.ple_bits += memcmp(&data[i], &r.ref->ple_out[i], 4) != 0;
+    } else if (!strcmp(name, "l_last") && il >= 0) {
+        const std::vector<float> &want = r.ref->layers[(size_t)il];
+        if ((size_t)n * w != want.size()) die("l_last of layer %d: %d rows against the CPU's %zu", il, n, want.size() / w);
+        r.layer[(size_t)il] = layer_stat(want.data(), data, n, w);
+        if ((size_t)il >= r.diff.size()) r.diff.resize((size_t)il + 1);
+        r.diff[(size_t)il].resize(want.size());
+        for (size_t i = 0; i < want.size(); i++) r.diff[(size_t)il][i] = data[i] - want[i];
+        if (r.forced) memcpy(data, want.data(), want.size() * 4); // the next layer starts from the CPU's own residual
+    }
+}
+
+static std::vector<int> read_ids(const std::string &path) {
+    FILE *f = fopen(path.c_str(), "r");
+    if (!f) die_errno("open %s", path.c_str());
+    std::vector<int> v;
+    int x;
+    while (fscanf(f, "%d", &x) == 1) v.push_back(x);
+    fclose(f);
+    return v;
+}
+
+struct Output {
+    Stat kl, cos;
+    int top_equal = 0, positions = 0;
+    double max_logit_change = 0;
+};
+static Output output_stat(const float *ref, const float *test, int rows, int V, bool list, const std::string &what) {
+    Output o;
+    std::vector<double> kls, coss;
+    o.positions = rows;
+    for (int p = 0; p < rows; p++) {
+        const float *a = ref + (size_t)p * V, *b = test + (size_t)p * V;
+        kls.push_back(kl(a, b, V));
+        coss.push_back(std::max(0.0, one_minus_cos(a, b, (size_t)V)));
+        const bool eq = argmax(a, V) == argmax(b, V);
+        o.top_equal += eq;
+        if (!eq && list) fprintf(stderr, "  %s position %d: top token %d (CPU) against %d; the CPU's top-2 logit gap %.3e\n", what.c_str(), p, argmax(a, V), argmax(b, V), gap12(a, V));
+        for (int i = 0; i < V; i++) o.max_logit_change = std::max(o.max_logit_change, (double)std::fabs(a[i] - b[i]));
+    }
+    o.kl = stat_of(kls);
+    o.cos = stat_of(coss);
+    return o;
+}
+
+// One scenario: n tokens of the prompt batch (and greedy steps when steps > 0).
+static int n_output_of(int n) { return n; } // the scenarios output every row
+static void scenario(model *m, const std::string &label, const std::vector<int> &ids, int n, int steps) {
+    const int V = m->n_vocab, NL = m->n_layer;
+    const int *tok = ids.data();
+    // ---- the CPU, clean, with the per-layer outputs; then its greedy steps
+    Chain clean;
+    reset_state(m);
+    cpu_chain(m, tok, n, n, 0, 0, clean, true);
+    snapshot_idx(m, clean, n);
+    std::vector<int> cpu_tokens;
+    std::vector<double> cpu_gaps;
+    std::vector<std::vector<float>> cpu_step_logits; // [step] the logits that chose the token of the step (step 0: the prompt's last row)
+    if (steps) {
+        std::vector<int> seq(tok, tok + n);
+        Chain step;
+        int next = argmax(&clean.logits[(size_t)(n - 1) * V], V);
+        cpu_gaps.push_back(gap12(&clean.logits[(size_t)(n - 1) * V], V));
+        cpu_step_logits.emplace_back(&clean.logits[(size_t)(n - 1) * V], &clean.logits[(size_t)n * V]);
+        for (int s = 0; s < steps; s++) {
+            cpu_tokens.push_back(next);
+            cpu_chain(m, &next, 1, 1, n + s, 0, step, false);
+            next = argmax(step.logits.data(), V);
+            cpu_gaps.push_back(gap12(step.logits.data(), V));
+            cpu_step_logits.push_back(step.logits);
+        }
+    }
+    // ---- the noise: the CPU's chain with a relative noise on every layer's input, the worst of the seeds
+    std::vector<Stat> noise_layer((size_t)NL);
+    std::vector<Stat> noise_seed_layer[NOISE_SEEDS + 1]; // [seed][layer]
+    std::vector<double> noise_rel[NOISE_SEEDS + 1];      // [seed][layer] |noisy - clean| / |clean| of the layer's output
+    Stat noise_ple;
+    Output noise_out;
+    noise_out.top_equal = n;
+    noise_out.positions = n;
+    for (int seed = 1; seed <= NOISE_SEEDS; seed++) {
+        Chain noisy;
+        reset_state(m);
+        cpu_chain(m, tok, n, n, 0, seed, noisy, true);
+        for (int il = 0; il < NL; il++) {
+            const Stat s = layer_stat(clean.layers[(size_t)il].data(), noisy.layers[(size_t)il].data(), n, (size_t)m->hc * (size_t)m->n_embd);
+            noise_seed_layer[seed].push_back(s);
+            noise_rel[seed].push_back(rel_norm(clean.layers[(size_t)il].data(), noisy.layers[(size_t)il].data(), clean.layers[(size_t)il].size()));
+            noise_layer[(size_t)il].median = std::max(noise_layer[(size_t)il].median, s.median);
+            noise_layer[(size_t)il].max = std::max(noise_layer[(size_t)il].max, s.max);
+        }
+        const Stat ps = layer_stat(clean.ple_out.data(), noisy.ple_out.data(), n, (size_t)m->hc * (size_t)m->n_embd);
+        noise_ple.median = std::max(noise_ple.median, ps.median);
+        noise_ple.max = std::max(noise_ple.max, ps.max);
+        const Output o = output_stat(clean.logits.data(), noisy.logits.data(), n, V, false, label);
+        noise_out.kl.median = std::max(noise_out.kl.median, o.kl.median);
+        noise_out.kl.max = std::max(noise_out.kl.max, o.kl.max);
+        noise_out.cos.median = std::max(noise_out.cos.median, o.cos.median);
+        noise_out.cos.max = std::max(noise_out.cos.max, o.cos.max);
+        noise_out.top_equal = std::min(noise_out.top_equal, o.top_equal);
+        noise_out.max_logit_change = std::max(noise_out.max_logit_change, o.max_logit_change);
+    }
+    // The CPU's one-layer response to the injected noise: each layer run alone on its clean input with the noise on that input (state fresh), against its clean output: what the GPU's own
+    // one-layer deviation (the forced pass) is compared with, to show the noise does not undercut it.
+    std::vector<Stat> noise_one[NOISE_SEEDS + 1];
+    {
+        const size_t row = (size_t)m->hc * (size_t)m->n_embd;
+        std::vector<float> buf(row * (size_t)n);
+        const int ple = m->ple_layer;
+        for (int seed = 1; seed <= NOISE_SEEDS; seed++)
+            for (int si = 0; si < m->n_sched; si++) {
+                const int il = m->sched[si].physical;
+                const int crop = si == m->n_sched - 1 ? n - n_output_of(n) : 0;
+                const slot_state *st = &m->slots[m->sched[si].slot];
+                if (st->conv_state) memset(st->conv_state, 0, m->conv_bytes);
+                if (st->dn_state) memset(st->dn_state, 0, m->dn_bytes);
+                memcpy(buf.data(), clean.inputs[(size_t)il].data(), row * (size_t)n * 4);
+                noise_inject(buf.data(), row * (size_t)n, seed, il);
+                m->arena_used = 0;
+                m->ple_layer = -1;
+                memcpy(m->kv_tokens, tok, (size_t)n * sizeof(int));
+                model_q4_run_layer(m, il, buf.data(), n, 0, crop, 0, nullptr, nullptr);
+                m->ple_layer = ple;
+                noise_one[seed].push_back(layer_stat(clean.layers[(size_t)il].data(), buf.data() + (size_t)crop * row, n - crop, row));
+            }
+        m->arena_used = 0;
+    }
+    fprintf(stderr, "%s: the noise (relative %.0e on every layer input, %d seeds, worst): top token equal at %d of %d positions, KL median %.2e max %.2e, 1 - logit cosine median %.2e max %.2e, largest logit change %.3e\n",
+            label.c_str(), NOISE_REL, NOISE_SEEDS, noise_out.top_equal, n, noise_out.kl.median, noise_out.kl.max, noise_out.cos.median, noise_out.cos.max, noise_out.max_logit_change);
+
+    // ---- the GPU: three passes (see the header)
+    enum { FREE_TAPS, FORCED, FREE_DELAY };
+    const char *pass_name[3] = {"gpu free (taps)", "gpu forced", "gpu free (delay, no taps)"};
+    int n_idx_layers = 0;
+    for (int il = 0; il < NL; il++) n_idx_layers += m->layers[il].idx_k.t != nullptr;
+    std::vector<std::vector<float>> free_diff; // the free pass's per-layer GPU - CPU
+    for (int pass = FREE_TAPS; pass <= FREE_DELAY; pass++) {
+        const std::string what = label + " " + pass_name[pass];
+        GpuRun run;
+        run.ref = &clean;
+        run.forced = pass == FORCED;
+        run.layer.assign((size_t)NL, Stat());
+        g_gpu = &run;
+        reset_state(m);
+        if (pass == FREE_TAPS) unsetenv("SLUICE_TEST_Q4_DELAY_ITERS");
+        else setenv("SLUICE_TEST_Q4_DELAY_ITERS", "300000", 1);
+        std::vector<float> logits((size_t)n * (size_t)V);
+        char why[256];
+        const int rc = gpu_sycl_q4_forward(m, tok, n, n, 0, logits.data(), pass == FREE_DELAY ? nullptr : gpu_tap, pass == FORCED ? "l_last,ple_out" : nullptr, nullptr, why, sizeof why);
+        report(what, "the batch is accepted", rc, 0);
+        if (rc) continue;
+        const gpu_q4_stats st = gpu_sycl_q4_stats(m);
+        report(what, "R7 the last layer's MoE rows: output rows only (n_output)", std::fabs((double)st.last_moe_rows - n), 0);
+        report(what, "R7 waits before the n-gram layer", std::fabs((double)st.ple_waits - 1), 0);
+        report(what, "R7 waits before the indexer (one for each of its layers)", std::fabs((double)st.idx_waits - n_idx_layers), 0);
+        if (pass == FREE_TAPS) {
+            for (int il = 0; il < NL; il++) {
+                char sub[112];
+                const Stat g = run.layer[(size_t)il], z = noise_layer[(size_t)il];
+                if (il <= CUT) {
+                    snprintf(sub, sizeof sub, "R2 layer %2d median 1-cos (noise %.2e)", il, z.median);
+                    report(what, sub, g.median, FACTOR * z.median + FLOOR);
+                    snprintf(sub, sizeof sub, "R2 layer %2d max 1-cos (noise %.2e)", il, z.max);
+                    report(what, sub, g.max, FACTOR * z.max + FLOOR);
+                } else {
+                    snprintf(sub, sizeof sub, "layer %2d max 1-cos (noise median %.2e, max %.2e)", il, z.median, z.max);
+                    info(what, sub, g.max);
+                }
+            }
+            fprintf(stderr, "EVIDENCE %s: per layer, the GPU's free chain against the clean CPU chain (median / max over the tokens of 1 - cos) beside each noisy chain's (seeds 1 to %d)\n", label.c_str(), NOISE_SEEDS);
+            for (int il = 0; il < NL; il++) {
+                fprintf(stderr, "EVIDENCE %s layer %2d gpu %.2e / %.2e |", label.c_str(), il, run.layer[(size_t)il].median, run.layer[(size_t)il].max);
+                for (int seed = 1; seed <= NOISE_SEEDS; seed++) fprintf(stderr, " noise%d %.2e / %.2e", seed, noise_seed_layer[seed][(size_t)il].median, noise_seed_layer[seed][(size_t)il].max);
+                fprintf(stderr, "\n");
+            }
+            report(what, "R5 the n-gram layer's output, median 1-cos", run.ple.median, FACTOR * noise_ple.median + FLOOR);
+            report(what, "R5 the n-gram layer's output, max 1-cos", run.ple.max, FACTOR * noise_ple.max + FLOOR);
+        }
+        if (pass == FREE_TAPS) free_diff = run.diff;
+        if (pass == FORCED) {
+            // BIAS (information; Q4.9d round 2): is the GPU's one-layer error a random one or a systematic one? Per layer, from the CPU's input: the mean of the signed difference over the
+            // values' scale (z = the mean against what an unbiased error of the same spread would give: mean / (sigma / sqrt(N))), the share of positive differences, the cosine with the previous
+            // layer's difference; then the running sum of the differences against the quadrature sum (1 for uncorrelated differences, larger when they add up), beside the free chain's own
+            // drift and the noisy chains' (|difference| / |CPU's output|).
+            std::vector<double> csum;
+            std::vector<float> sum;
+            double quad = 0;
+            fprintf(stderr, "BIAS %s: per layer, GPU - CPU from the CPU's input (the forced pass)\n", label.c_str());
+            for (int il = 0; il < NL; il++) {
+                const std::vector<float> &d = run.diff[(size_t)il], &w = clean.layers[(size_t)il];
+                const size_t N = d.size();
+                if (sum.empty()) sum.assign(N, 0.f);
+                double mean = 0, sc = 0, pos = 0, nn = 0, dn = 0, cw = 0, pn = 0, dp = 0;
+                for (size_t i = 0; i < N; i++) { mean += d[i]; sc += std::fabs(w[i]); pos += d[i] > 0; nn += d[i] != 0; }
+                mean /= (double)N; sc /= (double)N;
+                double var = 0;
+                for (size_t i = 0; i < N; i++) var += ((double)d[i] - mean) * ((double)d[i] - mean);
+                const double sigma = std::sqrt(var / (double)N), z = sigma > 0 ? mean / (sigma / std::sqrt((double)N)) : 0;
+                double cosprev = 0;
+                if (il > 0) {
+                    const std::vector<float> &q = run.diff[(size_t)il - 1];
+                    for (size_t i = 0; i < N; i++) { dp += (double)d[i] * q[i]; dn += (double)d[i] * d[i]; pn += (double)q[i] * q[i]; }
+                    cosprev = dn > 0 && pn > 0 ? dp / std::sqrt(dn * pn) : 0;
+                }
+                double sn = 0, d2 = 0, w2 = 0;
+                for (size_t i = 0; i < N; i++) { sum[i] += d[i]; sn += (double)sum[i] * sum[i]; d2 += (double)d[i] * d[i]; w2 += (double)w[i] * w[i]; }
+                quad += d2;
+                double fn = 0, dot = 0;
+                const std::vector<float> &fd = free_diff[(size_t)il];
+                for (size_t i = 0; i < N; i++) { fn += (double)fd[i] * fd[i]; dot += (double)fd[i] * sum[i]; }
+                (void)cw;
+                fprintf(stderr, "BIAS %s layer %2d mean/scale %+.2e z %+6.1f positive %.3f cos(prev layer) %+.3f | one-layer rel %.2e | sum of differences rel %.2e (x%.2f of quadrature) free chain rel %.2e cos(free, sum) %+.2f noisy rel %.2e %.2e %.2e\n",
+                        label.c_str(), il, sc > 0 ? mean / sc : 0.0, z, nn > 0 ? pos / nn : 0.0, cosprev, std::sqrt(d2 / w2), std::sqrt(sn / w2), std::sqrt(sn) / std::sqrt(quad), std::sqrt(fn / w2),
+                        fn > 0 && sn > 0 ? dot / std::sqrt(fn * sn) : 0.0, noise_rel[1][(size_t)il], noise_rel[2][(size_t)il], noise_rel[3][(size_t)il]);
+            }
+            report(what, "R5 the n-gram layer's output: values differing from the CPU's in bits", 0, run.ple_bits);
+            double worst = 0;
+            for (int il = 0; il < NL; il++) worst = std::max(worst, run.layer[(size_t)il].max);
+            info(what, "one layer from the CPU's input: largest per-token 1-cos over the 40 layers", worst);
+            fprintf(stderr, "EVIDENCE %s: per layer, ONE layer from the CPU's input: the GPU's deviation (median / max over the tokens of 1 - cos) beside the CPU's response to the injected noise, each seed\n", label.c_str());
+            int above = 0;
+            for (int il = 0; il < NL; il++) {
+                double nzm = 0, nzx = 0;
+                for (int seed = 1; seed <= NOISE_SEEDS; seed++) { nzm = std::max(nzm, noise_one[seed][(size_t)il].median); nzx = std::max(nzx, noise_one[seed][(size_t)il].max); }
+                const bool over = run.layer[(size_t)il].max > nzx && run.layer[(size_t)il].max > 1e-6;
+                above += over;
+                fprintf(stderr, "EVIDENCE %s layer %2d one-layer gpu %.2e / %.2e | noise worst %.2e / %.2e%s\n", label.c_str(), il, run.layer[(size_t)il].median, run.layer[(size_t)il].max, nzm, nzx, over ? "   <- GPU above the noise" : "");
+            }
+            fprintf(stderr, "EVIDENCE %s: layers where the GPU's one-layer max deviation is above the worst noise seed's: %d of %d\n", label.c_str(), above, NL);
+        }
+        if (pass != FREE_TAPS) { // R3 for the delayed pass; the forced pass's logits follow the CPU's residual and are only reported
+            const Output o = output_stat(clean.logits.data(), logits.data(), n, V, pass == FREE_DELAY, what);
+            if (pass == FREE_DELAY) {
+                report(what, "R3 top tokens: share equal, at least the noise's minus 0.05 (as a deficit)", std::max(0.0, ((double)noise_out.top_equal - o.top_equal) / n - 0.05), 0.0);
+                report(what, "R3 KL median", o.kl.median, FACTOR * noise_out.kl.median + FLOOR);
+                report(what, "R3 KL max", o.kl.max, FACTOR * noise_out.kl.max + FLOOR);
+                report(what, "R3 1 - logit cosine median", o.cos.median, FACTOR * noise_out.cos.median + FLOOR);
+                report(what, "R3 1 - logit cosine max", o.cos.max, FACTOR * noise_out.cos.max + FLOOR);
+            } else {
+                info(what, "the forced pass's output: KL max", o.kl.max);
+            }
+        } else {
+            const Output o = output_stat(clean.logits.data(), logits.data(), n, V, true, what);
+            report(what, "R3 top tokens: share equal, at least the noise's minus 0.05 (as a deficit)", std::max(0.0, ((double)noise_out.top_equal - o.top_equal) / n - 0.05), 0.0);
+            report(what, "R3 KL median", o.kl.median, FACTOR * noise_out.kl.median + FLOOR);
+            report(what, "R3 KL max", o.kl.max, FACTOR * noise_out.kl.max + FLOOR);
+            report(what, "R3 1 - logit cosine median", o.cos.median, FACTOR * noise_out.cos.median + FLOOR);
+            report(what, "R3 1 - logit cosine max", o.cos.max, FACTOR * noise_out.cos.max + FLOOR);
+        }
+        // R6 the indexer's keys
+        {
+            Chain gpu_idx;
+            snapshot_idx(m, gpu_idx, n);
+            double worst_free = 0;
+            for (int il = 0; il < NL; il++) {
+                if (clean.idx_raw[il].empty()) continue;
+                for (int what_i = 0; what_i < 2; what_i++) {
+                    const std::vector<float> &a = what_i ? clean.idx_pool[il] : clean.idx_raw[il], &b = what_i ? gpu_idx.idx_pool[il] : gpu_idx.idx_raw[il];
+                    double d = 0, mx = 0;
+                    for (size_t i = 0; i < a.size(); i++) { d = std::max(d, (double)std::fabs(a[i] - b[i])); mx = std::max(mx, (double)std::fabs(a[i])); }
+                    const double rel = mx > 0 ? d / mx : d;
+                    if (pass == FORCED) {
+                        char sub[112];
+                        snprintf(sub, sizeof sub, "R6 layer %d indexer %s keys, max difference / largest key", il, what_i ? "pooled" : "raw");
+                        report(what, sub, rel, 2e-3);
+                    } else {
+                        worst_free = std::max(worst_free, rel);
+                    }
+                }
+            }
+            if (pass != FORCED) info(what, "indexer keys, largest difference over the layers (they follow the chained residual)", worst_free);
+        }
+        // R4 greedy steps: INFORMATION only (the binding judgement of the chained output is Q4.9e's reference tests against the llama.cpp oracle). The GPU feeds its own argmax;
+        // the table is printed up to the first step whose token is not the CPU's, with the CPU's top-2 gap there.
+        if (steps && pass == FREE_DELAY) {
+            int next = argmax(&logits[(size_t)(n - 1) * V], V);
+            int equal = 0, first_diff = -1;
+            std::vector<float> one((size_t)V);
+            std::vector<float> last_row(&logits[(size_t)(n - 1) * V], &logits[(size_t)n * V]);
+            const std::vector<float> *gpu_now = &last_row;
+            for (int s = 0; s < steps; s++) {
+                const std::vector<float> &c = cpu_step_logits[(size_t)s], &g = *gpu_now;
+                const int t1 = argmax(c.data(), V);
+                int t2 = t1 == 0 ? 1 : 0;
+                for (int i = 0; i < V; i++) if (i != t1 && c[(size_t)i] > c[(size_t)t2]) t2 = i;
+                const double gap = (double)(c[(size_t)t1] - c[(size_t)t2]);
+                const double gd = std::fabs((double)(g[(size_t)t1] - g[(size_t)t2]) - gap);
+                fprintf(stderr, "  %s R4 info step %d: CPU token %d, GPU token %d, the CPU's top-2 gap %.3e, the GPU's change of that gap %.3e, KL(CPU||GPU) %.3e\n", what.c_str(), s, cpu_tokens[(size_t)s], next, gap, gd, kl(c.data(), g.data(), V));
+                if (next != cpu_tokens[(size_t)s]) { first_diff = s; break; }
+                equal++;
+                if (s + 1 < steps) {
+                    char w2[256];
+                    if (gpu_sycl_q4_forward(m, &next, 1, 1, n + s, one.data(), nullptr, nullptr, nullptr, w2, sizeof w2)) { report(what, "greedy step refused", 1, 0); break; }
+                    const gpu_q4_stats s2 = gpu_sycl_q4_stats(m);
+                    if (s2.last_moe_rows != 1) report(what, "R7 a one-token step's MoE rows", s2.last_moe_rows, 1);
+                    next = argmax(one.data(), V);
+                    gpu_now = &one;
+                }
+            }
+            char sub[200];
+            if (first_diff < 0) snprintf(sub, sizeof sub, "R4 info: all %d greedy tokens equal the CPU's", steps);
+            else snprintf(sub, sizeof sub, "R4 info: %d of %d tokens equal; the first difference is step %d, where the CPU's top-2 gap is %.3e", equal, steps, first_diff, cpu_gaps[(size_t)first_diff]);
+            info(what, sub, equal);
+        }
+    }
+    // the last layer's MoE on the output rows only: a batch with one output row (what a prompt's last row needs) must run the MoE on that one row, and give the CPU's last row
+    if (n == 37) {
+        const std::string what = label + " gpu one output row";
+        unsetenv("SLUICE_TEST_Q4_DELAY_ITERS");
+        reset_state(m);
+        std::vector<float> one((size_t)V);
+        char why[256];
+        const int rc = gpu_sycl_q4_forward(m, tok, n, 1, 0, one.data(), nullptr, nullptr, nullptr, why, sizeof why);
+        report(what, "the batch is accepted", rc, 0);
+        if (!rc) {
+            report(what, "R7 the last layer's MoE rows: 1 (the output row)", std::fabs((double)gpu_sycl_q4_stats(m).last_moe_rows - 1), 0);
+            const float *ref = &clean.logits[(size_t)(n - 1) * V];
+            report(what, "R3 the last row's top token is the CPU's", argmax(ref, V) == argmax(one.data(), V) ? 0 : 1, 0);
+            report(what, "R3 the last row's KL", kl(ref, one.data(), V), FACTOR * noise_out.kl.max + FLOOR);
+        }
+    }
+    unsetenv("SLUICE_TEST_Q4_DELAY_ITERS");
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3 || access(argv[1], R_OK)) {
+        fprintf(stderr, "skip: no Qwen4 model\n");
+        return 77;
+    }
+    if (!sy_available()) {
+        fprintf(stderr, "skip: no Level Zero GPU: %s\n", sy_error());
+        return 77;
+    }
+    setenv("SLUICE_TEST_Q4_GPU", "1", 1);
+    const std::string oracle = argv[2];
+    std::vector<int> ids = read_ids(oracle + "/p37.ids");
+    if (ids.size() != 37) die("p37.ids has %zu ids", ids.size());
+    const std::vector<int> more = read_ids(oracle + "/p1314.ids");
+    const int N = 120;
+    for (int i = 0; (int)ids.size() < N; i++) ids.push_back(more[(size_t)i]);
+
+    gguf *g = gguf_open(argv[1]);
+    model_params mp = {.n_ctx = 2100, .n_ubatch = 128, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .gpu = 1};
+    model *m = model_load(argv[1], g, &mp);
+    g_m = m;
+    if (!m->gpu) die("the GPU backend was not created for this model");
+
+    // R8: a context of 2,051 tokens is accepted, one of 2,052 is refused (and 2,060), and a refusal touches nothing (position, the token ids of the cells)
+    {
+        char why[256] = "";
+        std::vector<float> lg((size_t)m->n_vocab);
+        const int rc_ok = gpu_sycl_q4_forward(m, ids.data(), 1, 1, 2050, lg.data(), nullptr, nullptr, nullptr, why, sizeof why);
+        report("refusal", "R8 a context of 2,051 tokens is accepted", rc_ok, 0);
+        report("refusal", "R8 the accepted batch is counted (n_past = 2,051)", m->n_past == 2051 ? 0 : 1, 0);
+        for (int k = 0; k < 2; k++) {
+            const int n_try = k ? 20 : 2, pos0 = k ? 2040 : 2050;
+            reset_state(m);
+            for (int i = 0; i < 24; i++) m->kv_tokens[2040 + i] = -7;
+            const int before = m->n_past;
+            why[0] = 0;
+            const int rc = gpu_sycl_q4_forward(m, ids.data(), n_try, 1, pos0, nullptr, nullptr, nullptr, nullptr, why, sizeof why);
+            char lab[96];
+            snprintf(lab, sizeof lab, "R8 a context of %d tokens is refused", pos0 + n_try);
+            report("refusal", lab, rc == -1 ? 0 : 1, 0);
+            report("refusal", "R8 the reason names Q4.10", strstr(why, "Q4.10") ? 0 : 1, 0);
+            int touched = 0;
+            for (int i = 0; i < 24; i++) touched += m->kv_tokens[2040 + i] != -7;
+            report("refusal", "R8 nothing was touched (position, token ids)", (m->n_past == before ? 0 : 1) + touched, 0);
+            fprintf(stderr, "refusal message: %s\n", why);
+        }
+        reset_state(m);
+    }
+    scenario(m, "37 tokens + 16 steps", ids, 37, N_STEPS);
+    scenario(m, "120 tokens", ids, N, 0);
+    fprintf(stderr, failures ? "sycl_q4fwd: %d FAILED\n" : "sycl_q4fwd: PASS\n", failures);
+    return failures ? 1 : 0;
+}

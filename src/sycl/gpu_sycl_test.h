@@ -29,6 +29,20 @@ void gpu_sycl_scratch_free(gpu_scratch *s);
 // ffn_ids (the uint32 ids [n][n_used], read through the float pointer), ffn_weights, ffn_hidden, ffn_down, ffn_shhid, ffn_shdown.
 typedef void (*gpu_q4_tap_fn)(void *ctx, const char *name, int il, float *data, int n, int width);
 void gpu_sycl_q4_layer(struct model *m, int il, const float *res_in, int n, int pos0, float *res_out, gpu_q4_tap_fn tap, void *ctx);
+// Q4.9d: the whole qwen4exp forward on the GPU for a batch of n tokens at position pos0 (the same test hook: SLUICE_TEST_Q4_GPU=1; the decode still refuses qwen4exp until Q4.9e): the
+// embedding on the four streams, the n-gram layer on the CPU, 40 layers through the layer code of gpu_sycl_q4_layer (the indexer's keys on the CPU), the last layer's MoE on the output rows
+// only, the head mixer and the output head. logits receives [n_output][n_vocab] floats (the last n_output rows; NULL: none). tap (may be NULL) is offered, besides the stage tensors of
+// gpu_sycl_q4_layer, "ple_out" (the residual after the n-gram layer, [n][hc*D]) and "head_h" (the head mixer's output [n_output][D]); the layer taps use the layer number and "l_last" has the
+// rows of the output only for the last layer. Returns 0, or -1 when the batch is refused (a context of more than 2,051 tokens needs the indexer's sparse selection: "until Q4.10"), with
+// the reason in why. The model's position (n_past) advances by n.
+// tap_names (may be NULL = every tensor): a comma-separated list of the tap names to offer, e.g. "l_last,ple_out"; a tensor not listed is not offered and the host does not wait for it, so the
+// waits that are left are the forward's own. SLUICE_TEST_Q4_DELAY_ITERS=N (tests only) enqueues a kernel that spins for N iterations twice in every layer: at its start, and before its last kernel (the final
+// hc_combine). A missing wait before the CPU reads a device result then reads a stale one every time. The first spin alone is not enough: the waits inside the layer (the router's, the MoE's) absorb it,
+// and the residual is complete when the layer returns, so a missing wait before the n-gram layer is invisible; the second spin leaves the residual unfinished.
+int gpu_sycl_q4_forward(struct model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *tap_names, void *ctx, char *why, size_t cap);
+// What the last forward did, for the tests that count work: the rows the last layer's MoE computed, and the batches that waited for the GPU before the n-gram layer and before the indexer.
+typedef struct { int last_moe_rows, ple_waits, idx_waits, idx_batches; } gpu_q4_stats;
+gpu_q4_stats gpu_sycl_q4_stats(const struct model *m);
 // 1 when the SYCL matrix kernels read this weight type (check_type): Q8_0, IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K, F32, BF16.
 int gpu_sycl_type_ok(uint32_t weight_type);
 // Q4.9c: why the routed experts of these weight types (gate, up, down) cannot run on the GPU, or NULL when they can (the text gpu_create dies with).

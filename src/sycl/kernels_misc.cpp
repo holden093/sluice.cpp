@@ -1159,6 +1159,15 @@ void sk_ew_variant(int v, int op, const float *x, float *y, const float *b, cons
 void sk_ew(int op, const float *x, float *y, const float *b, const float *c, size_t n, int d) {
     sk_enter("sk_ew"); sk_ew_variant(1, op, x, y, b, c, n, d); }
 
+void sk_test_spin(int *word, int iters) {
+    sk_enter("sk_test_spin");
+    Q().single_task([=]() {
+        volatile int *w = word;
+        unsigned x = 0; // unsigned: the sum wraps, which is defined
+        for (int i = 0; i < iters; i++) x += (unsigned)*w + (unsigned)i;
+        if (x == 12345678u) *word = (int)x;
+    });
+}
 void sk_ew_ssm_gate(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z, int z_sigmoid) {
     sk_enter("sk_ew_ssm");
     if (n_vh + n_z == 0) return;
