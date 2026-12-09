@@ -1,6 +1,6 @@
 // Architecture qwen4exp (Qwen4-35B-A3B): its GGUF keys and tensor names, and the check that a file holds every tensor of the model with the expected shape.
 // The backbone is qwen35moe's (Gated DeltaNet and attention blocks, a routed and a shared expert); new are the hyper-connection mixers, the indexer of the
-// attention blocks, the n-gram (PLE) layer and a different MTP head (docs/roadmap/epic-evidence/Q4/0/report.md). The forward pass is not built yet: not_ready.
+// attention blocks, the n-gram (PLE) layer and a different MTP head (docs/roadmap/epic-evidence/Q4/0/report.md). The CPU forward is src/model_qwen4.c; the GPU forward is not built yet (Q4.9).
 #include "arch.h"
 #include "model_impl.h"
 #include "util.h"

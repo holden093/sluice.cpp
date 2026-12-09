@@ -92,6 +92,17 @@ void sk_wait(void);
 void sk_fp_selftest(const float *a, const float *b, float *div, float *sq, float *rcp127, float *d127, int n);
 
 
+// ---- Q4.9a: the hyper-connections of qwen4exp (kernels_misc.cpp), the non-matrix parts of model_q4_hc_mix and model_q4_hc_combine (src/model_qwen4.c); the two matrix
+// products between them are sk_mm. A token's residual is hc streams of D floats, [n][hc][D]. Checked by tests/test_sycl_hc.cpp.
+// y = rms_norm(x) * w per stream: the weight is w + s * D for stream s ([hc][D]). One sk_rmsnorm launch a stream.
+void sk_hc_norm(const float *x, float *y, const float *w, int n, int hc, int D, float eps);
+// rows [n][R + n_inject] (the down product) -> lo[n][R] = silu(rows / hc) and inject[n][n_inject] = rows[R ..] / hc (inject may be NULL when n_inject is 0). Bit-exact with the CPU.
+void sk_hc_split(const float *rows, float *lo, float *inject, int n, int R, int n_inject, int hc);
+// mixed[n][D] = mean over the streams of xn * sigmoid(gate), both [n][hc][D].
+void sk_hc_gate_mix(const float *xn, const float *gate, float *mixed, int n, int hc, int D);
+// res[n][hc][D] += block[n][D] * 2 * sigmoid(inject[n][hc]), in place.
+void sk_hc_combine(float *res, const float *block, const float *inject, int n, int hc, int D);
+
 // ---- Y3a: the remaining non-attention kernels (kernels_misc.cpp). Each follows the earlier GPU shader of the same name and its CPU
 // twin in src/model.c; tests/test_sycl_kernels.cpp checks each against the CPU on real-shaped inputs (norm, conv and DeltaNet
 // parameters from the model). *_variant(v, ...) runs layout v, 0 <= v < *_variants(); the plain call uses the fastest measured.

@@ -102,6 +102,9 @@ template <class F> static double time_us(F enqueue, int reps) {
 
 static const char *type_name(uint32_t t) {
     switch (t) {
+        case T_BF16: return "bf16";
+        case T_Q5_K: return "q5_k";
+        case T_Q4_K: return "q4_k";
         case T_F32: return "f32";
         case T_Q8_0: return "q8_0";
         case T_IQ3_S: return "iq3_s";
@@ -280,18 +283,21 @@ static int check_dense(const bigbufs &b, const char *what, uint32_t type, const 
     uint8_t *cq = (uint8_t *)aligned_alloc(64, ((qb * (size_t)n) + 63) & ~(size_t)63);
     int ok = 1;
     long bad_q = 0;
-    if (type != T_F32) {
+    const bool float_in = type == T_F32 || type == T_BF16;
+    if (!float_in) {
         for (size_t i = 0; i < (size_t)n * n_in; i++) b.q[i] = 99;
         for (size_t i = 0; i < (size_t)n * n_in / 32; i++) b.d[i] = NAN;
         quant_batch(type, b, n, n_in);
         sk_wait();
         bad_q = check_quant_n(type, b.x, n, n_in, b.q, b.d, cq);
+    } else if (type == T_BF16) {
+        for (int t = 0; t < n; t++) quant_input(type, b.x + (size_t)t * n_in, cq + (size_t)t * qb, n_in);
     }
     {
         char nm[160];
         snprintf(nm, sizeof nm, "%s quantization (%s)", type_name(type), what);
         check_diff z = {0, 0};
-        if (type != T_F32) ok &= report(nm, n, z, bad_q);
+        if (!float_in) ok &= report(nm, n, z, bad_q);
     }
     quant_dot_fn dot = quant_dot_for(type);
     std::vector<double> ref((size_t)n * n_rows, 0.0);
@@ -920,6 +926,58 @@ static int check_y5d_layer(model *m, const bigbufs &bb, int il, int n_tok, unsig
     return ok;
 }
 
+
+// ---- Q4.9a: rows of any length the GGUF types give. Q6_K (210 bytes a block of 256) and IQ3_S (110) rows are only 2-byte aligned when they hold an odd number of blocks, as
+// the 256-input up matrix of qwen4exp's hyper-connections does. Random blocks (any bytes are valid once the scales are small and finite), dense at 64+ inputs through sk_mm
+// and every batch configuration, and the routed-expert kernels, which read such rows too. SYCL_CHECK_ROWLEN_ONLY=1 runs only these.
+static uint8_t *random_weights(uint32_t type, int n_in, int rows, unsigned seed) {
+    const size_t bytes = gguf_row_bytes(type, n_in) * (size_t)rows;
+    uint8_t *w = (uint8_t *)sy_alloc_shared(bytes);
+    if (!w) die("sycl check: weights: %s", sy_error());
+    for (size_t i = 0; i < bytes; i++) w[i] = (uint8_t)rand_r(&seed);
+    auto small = [&] { return (uint16_t)(0x2000 + rand_r(&seed) % 0x0800); }; // a positive half below 0.02
+    if (type == T_F32) {
+        for (size_t i = 0; i < bytes / 4; i++) ((float *)w)[i] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * 0.1f;
+    } else if (type == T_BF16) {
+        for (size_t i = 0; i < bytes / 2; i++) ((uint16_t *)w)[i] = (uint16_t)((rand_r(&seed) & 1 ? 0x8000 : 0) | (0x3c00 + rand_r(&seed) % 0x0300));
+    } else {
+        const size_t blk = type == T_Q8_0 ? 34 : type == T_Q6_K ? 210 : type == T_IQ3_S ? 110 : type == T_IQ4_XS ? 136 : type == T_Q4_K ? 144 : 176;
+        for (size_t at = 0; at + blk <= bytes; at += blk) {
+            const uint16_t d = small(), dmin = small();
+            memcpy(w + at + (type == T_Q6_K ? 208 : 0), &d, 2);
+            if (type == T_Q4_K || type == T_Q5_K) memcpy(w + at + 2, &dmin, 2);
+        }
+    }
+    return w;
+}
+
+static int check_row_lengths(const bigbufs &bb) {
+    int ok = 1;
+    const uint32_t types[] = {T_Q6_K, T_IQ3_S, T_Q8_0, T_IQ4_XS, T_Q4_K, T_Q5_K, T_BF16, T_F32};
+    // hc_up's shape (256 inputs, 8192 rows) and a row count that fills no row group; 768 inputs is another odd number of 256-blocks
+    const struct { int n_in, rows, n; } shapes[] = {{256, 8192, 64}, {256, 8192, 97}, {256, 8192, 512}, {256, 261, 64}, {256, 261, 97}, {768, 133, 97}, {256, 261, 13}};
+    for (const auto &sh : shapes)
+        for (uint32_t type : types) {
+            if (sh.rows == 8192 && sh.n != 97 && type != T_Q6_K && type != T_Q8_0 && type != T_BF16) continue; // the other sizes: the types of the mixers
+            uint8_t *w = random_weights(type, sh.n_in, sh.rows, (unsigned)(type * 17 + sh.n_in + sh.rows));
+            char what[96];
+            snprintf(what, sizeof what, "rowlen %s %d x %d (rows of %zu bytes)", type_name(type), sh.n_in, sh.rows, gguf_row_bytes(type, sh.n_in));
+            ok &= check_dense(bb, what, type, w, sh.n_in, sh.rows, sh.n);
+            sy_free(w);
+        }
+    for (uint32_t type : {(uint32_t)T_Q6_K, (uint32_t)T_IQ3_S}) { // routed experts: the batch kernels and the few-member kernel
+        const void *w[4];
+        for (int e = 0; e < 4; e++) w[e] = random_weights(type, 256, 261, (unsigned)(type * 29 + e));
+        const int cnt[4] = {1, 40, 7, 70}, few[4] = {1, 3, 2, 1};
+        char what[96];
+        snprintf(what, sizeof what, "rowlen %s experts 256 x 261", type_name(type));
+        ok &= check_experts(bb, what, type, 256, 261, 4, w, cnt, 97);
+        snprintf(what, sizeof what, "rowlen %s experts 256 x 261, few members", type_name(type));
+        ok &= check_experts(bb, what, type, 256, 261, 4, w, few, 11);
+        for (int e = 0; e < 4; e++) sy_free((void *)w[e]);
+    }
+    return ok;
+}
 
 // ---- E5.10 scout (SYCL_CHECK_E510_SCOUT=1, timing only): why do the decode's routed-expert kernels read below the bus rate? One decode's gate+up (sk_mm_experts2, 8 members of 8
 // experts, planar IQ3_S) and down (sk_mm_experts, IQ4_XS) on copies of real slots, 37 layers (IQ3_S gate/up, IQ4_XS down), each matrix its own allocation (scattered, as the slots are):
@@ -3044,6 +3102,13 @@ int main(int argc, char **argv) {
     if (getenv("SYCL_CHECK_Y5F_ONLY")) {
         ok &= check_y5f_head(m, b);
         ok &= check_y5f(m, bb);
+        model_free(m);
+        gguf_close(g);
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+    if (!getenv("SYCL_LAYER_ONLY")) ok &= check_row_lengths(bb);
+    if (getenv("SYCL_CHECK_ROWLEN_ONLY")) {
         model_free(m);
         gguf_close(g);
         printf("%s\n", ok ? "PASS" : "FAIL");

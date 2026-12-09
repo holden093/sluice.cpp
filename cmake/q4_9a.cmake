@@ -1,0 +1,16 @@
+# Q4.9a build entries: the SYCL hyper-connection kernels of qwen4exp against the CPU's model_q4_hc_mix / model_q4_hc_combine, on the mixer tensors of real files.
+# SYCL build only; -DSLUICE_TEST_MODEL_QWEN4 (Unsloth) adds sycl_kernels_hc, -DSLUICE_TEST_MODEL_ANTIREZ adds sycl_kernels_hc_antirez (each skips without a GPU).
+if(SLUICE_SYCL AND (SLUICE_TEST_MODEL_QWEN4 OR SLUICE_TEST_MODEL_ANTIREZ))
+    add_executable(test_sycl_hc tests/test_sycl_hc.cpp)
+    target_compile_options(test_sycl_hc PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+    target_link_libraries(test_sycl_hc PRIVATE sluicecore)
+    target_compile_definitions(test_sycl_hc PRIVATE HC_FLOORS="${CMAKE_SOURCE_DIR}/tests/hc_floors.txt")
+    if(SLUICE_TEST_MODEL_QWEN4)
+        add_test(NAME sycl_kernels_hc COMMAND test_sycl_hc ${SLUICE_TEST_MODEL_QWEN4})
+        set_tests_properties(sycl_kernels_hc PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 1800)
+    endif()
+    if(SLUICE_TEST_MODEL_ANTIREZ)
+        add_test(NAME sycl_kernels_hc_antirez COMMAND test_sycl_hc ${SLUICE_TEST_MODEL_ANTIREZ})
+        set_tests_properties(sycl_kernels_hc_antirez PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 1800)
+    endif()
+endif()

@@ -78,7 +78,7 @@ const uint32_t *grid_dev() {
 
 inline float half_f(uint32_t h) { return static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(h))); }
 inline uint32_t ld16(const uint16_t *p) { return *p; }
-// The 32-bit word at an even byte offset a (the row is word aligned).
+// The 32-bit word at an even byte offset a, built from the aligned words around it (the weights start on a word).
 inline uint32_t ldw2(const uint8_t *a) {
     const uintptr_t u = reinterpret_cast<uintptr_t>(a);
     const uint32_t *p = reinterpret_cast<const uint32_t *>(u & ~static_cast<uintptr_t>(3));
@@ -1796,6 +1796,11 @@ int mm_pick(uint32_t type, uint32_t members_per_matrix, size_t matrix_bytes, uin
     return members_per_matrix >= min_n ? MM_PRE_DEF : MM_FUSED_DEF;
 }
 
+// What a row of the batch and routed-expert kernels must be a multiple of. Q6_K (210 bytes a block of 256) and IQ3_S (110) rows are only 2-byte aligned when they hold an
+// odd number of blocks; their decoders use 16-bit loads and ldw2, which read at any even address. Every other quantized decoder loads 32-bit words from the row's start
+// (planar IQ3_S too); their rows are word aligned for any n_in the kernels take.
+inline size_t row_align(uint32_t type_in) { return type_in == T_Q6_K || type_in == T_IQ3_S ? 2 : 4; }
+
 void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
     if (a.tiles) g_experts_last = SK_EXP_MM;
     const bool planar = (type_in & SK_PLANAR) != 0;
@@ -1811,7 +1816,7 @@ void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
     if (type == T_F32 || type == T_BF16) {
         if (reinterpret_cast<uintptr_t>(a.x) % 16 != 0 || a.row_bytes % 16 != 0) die("sycl kernels: f32 batch weights or inputs are not 16-byte aligned");
     } else {
-        if (a.row_bytes % 4 != 0) die("sycl kernels: rows are not word aligned");
+        if (a.row_bytes % row_align(type_in) != 0) die("sycl kernels: rows of %zu bytes are not %zu-byte aligned", a.row_bytes, row_align(type_in));
         const uint32_t subs = a.n_in / 32;
         const bool pre = t[v].pre;
         const int nb = pre && type == T_Q6_K ? 2 : 1;
@@ -1950,7 +1955,7 @@ void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const
 static bool experts_mv(uint32_t type, MmArgs a, uint32_t n_tiles) {
     const ExpFn f = mv_experts_pick(type, a, n_tiles);
     if (!f) return false;
-    if (a.row_bytes % 4 != 0) die("sycl kernels: rows are not word aligned");
+    if (a.row_bytes % row_align(type) != 0) die("sycl kernels: rows of %zu bytes are not %zu-byte aligned", a.row_bytes, row_align(type));
     a.grid = (type & ~SK_PLANAR) == T_IQ3_S ? grid_dev() : nullptr;
     g_experts_last = SK_EXP_MV;
     g_experts_planar = (type & SK_PLANAR) != 0;

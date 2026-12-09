@@ -496,3 +496,6 @@ include(cmake/q4_8e.cmake)
 
 # TD: test dump hygiene (cmake/td.cmake).
 include(cmake/td.cmake)
+
+# Q4.9a: the hyper-connection kernels (cmake/q4_9a.cmake).
+include(cmake/q4_9a.cmake)

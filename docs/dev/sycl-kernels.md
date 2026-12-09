@@ -47,6 +47,54 @@ The file's types the GPU path lacked: Q4_K (the routed down experts), Q5_K (the 
 
 Checks: `sycl_kernels_q4` (`tests/test_sycl_qk.cpp`), see [testing.md](testing.md).
 
+## Row lengths of the batch and routed-expert kernels (Q4.9a)
+
+`sk_mm`, `sk_mm_experts` and their variants take any row length of the GGUF types whose `n_in` is a multiple of 64. Q6_K (210 bytes a block of 256 values) and IQ3_S (110) rows are only 2-byte aligned when they hold an odd number of blocks, as the 256-input up matrix of Qwen4's hyper-connections does (80 tensors of Unsloth UD-IQ4_XS); their decoders use 16-bit loads and `ldw2`, which read at any even address. The other quantized decoders load 32-bit words from the row's start, and their rows are word aligned for any such `n_in`. The weights themselves must start on a word. Until Q4.9a every quantized type was refused unless its rows were word aligned. `check_row_lengths` of `sycl_kernels` covers it (`SYCL_CHECK_ROWLEN_ONLY=1` runs only these): all types at 256 x 8,192 and other shapes, 13 to 512 inputs, and Q6_K and IQ3_S routed experts.
+
+## The composite mixer rule (Q4.9a, qwen4exp's hyper-connections)
+
+`sycl_kernels_hc` (`tests/test_sycl_hc.cpp`) judges the hyper-connection mixer (norm, down matrix, 1/hc and SiLU, up matrix, gated mean; [sycl-misc.md](sycl-misc.md#hyper-connections-q49a-qwen4exp)):
+
+1. Each new kernel and each of the two matrix products, on the CPU's own input, at 1 to 512 tokens: the kernel rule (1e-5 relative to the largest value; bit equality where the CPU result is exact), and the quantized input of both products equal to the CPU's.
+2. The whole mixer on the device, when the chain holds an activation rounding (BF16 in antirez's file, Q8_0 or Q8_K in Unsloth's): `2 x floor + 1e-6`, at every size. What feeds the floor: **the down/inject product that this run's `sk_mm` computed in the chain** (the GPU's), everything after it on the CPU: the floor is the deviation of the CPU's own mixer from itself when its down product is replaced by that one (1/hc and SiLU, the CPU's up product, the gated mean).
+3. The gate: that product feeds the floor only if it passed the kernel rule against the CPU's down product in the same run (1e-5 relative to its largest value). If it did not, the whole-mixer check FAILS (`whole mixer not judged`), it is never skipped, and no floor is computed from it.
+4. The cap: the run's floor must not exceed 1.5 x the floor recorded for the file, mixer and size (`tests/hc_floors.txt`, the table below; `SLUICE_HC_RECORD=path` writes new ones) plus 1e-7, else the run fails. The cap is never skipped: a table that cannot be read, a model file or a size without an entry, and an entry that is not positive (a floor of 0 is recorded as 1e-9) each FAIL, with the file and the key named. A new model file needs its floors recorded before its test can pass.
+5. A chain without such a rounding (an F32 up matrix; none of the Qwen4 files has one): 1e-5.
+
+Why the floor is fed by the GPU's down product: the up product's input is rounded, and a down product summed in another order (measured within 2.4e-6 of the CPU's, relative to its largest value) can flip some of those roundings at any batch size, `sk_mv`'s sizes below `SK_MM_MIN_N` included. The CPU's own up product then moves far more than 1e-5, and which values flip depends on the exact summation order. A floor from the CPU alone could not reproduce the GPU's flips: with the CPU's quantized dot over 256-value chunks added in 16 fixed orders, and again with 64, three antirez cases stayed over their limit (layer 0 at 256 tokens: deviation 9.05e-5 against a 2.0e-5 maximum over the orders; the head mixer at 256 and 512 tokens: 4.49e-4 against 3.4e-5 and 5.77e-4 against 2.3e-4). So the CPU-only value is printed beside the floor as a lower bound (`CPU-only lower bound` in the log, the second number of the table) and shows how much of the floor is the GPU's order; it is not the limit.
+
+What a wrong `sk_mm` can do: its error enters the floor only below the gate (at most 1e-5 of the product's largest value), and the cap keeps the floor within 1.5 x the recorded floor + 1e-7. The limit is `2 x floor + 1e-6`, so it is at most `3 x the recorded floor + 1.2e-6` (`2 x (1.5 x recorded + 1e-7) + 1e-6`), against `2 x the recorded floor + 1e-6` when the floor equals the recorded one: relative to the recorded floor, the limit can be up to 1.5 x wider (plus 2e-7). Tested with mutants of the down product (4 rows of every token multiplied by 1 + e): e = 1e-3 fails the gate and the whole-mixer check in all 21 cases on both files; e = 3e-5 fails them in 14 of 21 on antirez (the rest stay below the gate); e = 8e-6 passes the gate everywhere and is caught by the cap in 2 of 21 (the floor grows to 1.34e-4 against a recorded 2.01e-5 at 97 tokens of layer 39, and to 4.4e-6 against a recorded 1e-9 at 1 token of the head mixer); in the other 19 the error does not move the mixer by more than the floor allows.
+
+Why the floors are recorded as they are: shown on antirez's layer-39 mixer at 63 tokens (9 December 2026), where the whole mixer deviates 1.65e-5 while every kernel and both products on identical inputs are within 1.8e-7: the down product is within 1.83e-7 of the CPU's, and 3 of the 16,128 bottleneck values then round to another BF16 value, each across a rounding boundary:
+
+| Token, value | CPU's float (bits) | `sk_mm` path (bits) | Boundary |
+|---|---|---|---|
+| 17, 65 | `be2f8000` -> BF16 `be30` | `be2f7ffd` -> `be2f` | `be2f8000` |
+| 42, 225 | `bde68009` -> `bde7` | `bde67ff9` -> `bde6` | `bde68000` |
+| 52, 215 | `bceb7fd5` -> `bceb` | `bceb802e` -> `bcec` | `bceb8000` |
+
+The CPU's own mixer with only those 3 values exchanged moves 1.66e-5; the `sk_mm` path with them restored is within 5.7e-8.
+
+Recorded floors (9 December 2026, the real code on this machine; the second number is the CPU-only lower bound; a floor of 0 is recorded as 1e-9):
+
+Unsloth UD-IQ4_XS (`Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`), floor / CPU-only lower bound:
+
+| Mixer | 1 tokens | 13 tokens | 63 tokens | 64 tokens | 97 tokens | 256 tokens | 512 tokens |
+|---|---|---|---|---|---|---|---|
+| layer 0 attention mixer | 1.422e-07 / 2.488e-07 | 1.465e-07 / 3.418e-07 | 7.548e-08 / 2.516e-07 | 6.774e-08 / 1.054e-07 | 4.641e-04 / 4.641e-04 | 2.134e-07 / 1.200e-04 | 1.720e-07 / 1.678e-07 |
+| layer 39 FFN mixer | 1.823e-07 / 2.449e-07 | 1.021e-07 / 2.000e-07 | 5.983e-07 / 6.527e-07 | 4.149e-07 / 4.149e-07 | 5.972e-07 / 5.972e-07 | 3.091e-07 / 7.317e-07 | 3.709e-04 / 4.242e-04 |
+| head mixer | 1.000e-09 / 0.000e+00 | 1.000e-09 / 0.000e+00 | 1.000e-09 / 0.000e+00 | 1.000e-09 / 0.000e+00 | 1.000e-09 / 0.000e+00 | 1.115e-04 / 1.115e-04 | 1.314e-03 / 1.314e-03 |
+
+antirez (`Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf`), floor / CPU-only lower bound:
+
+| Mixer | 1 tokens | 13 tokens | 63 tokens | 64 tokens | 97 tokens | 256 tokens | 512 tokens |
+|---|---|---|---|---|---|---|---|
+| layer 0 attention mixer | 1.000e-09 / 0.000e+00 | 9.766e-08 / 1.059e-06 | 1.891e-08 / 1.891e-08 | 2.943e-06 / 1.836e-06 | 5.714e-05 / 5.714e-05 | 9.052e-05 / 1.988e-05 | 3.436e-05 / 2.401e-05 |
+| layer 39 FFN mixer | 1.000e-09 / 0.000e+00 | 1.000e-09 / 3.026e-08 | 1.654e-05 / 3.456e-05 | 1.261e-04 / 1.261e-04 | 2.011e-05 / 2.011e-05 | 1.269e-04 / 9.028e-05 | 4.832e-05 / 4.802e-05 |
+| head mixer | 1.000e-09 / 0.000e+00 | 3.003e-08 / 1.323e-05 | 9.003e-07 / 6.345e-06 | 3.533e-05 / 1.905e-05 | 6.806e-05 / 6.806e-05 | 4.495e-04 / 3.427e-05 | 5.766e-04 / 2.329e-04 |
+
+The kernels' own mutants (norm weight of the wrong stream, no 1/hc in the split or the mean, sigmoid instead of 2 sigmoid in the combine) deviate 0.3 to 3 and fail clearly.
+
 ## Planar IQ3_S gate/up slots (Y5f)
 
 **Planar IQ3_S routed gate/up slots (Y5f):** the SYCL backend (`gpu_sycl.cpp`, `SLUICE_SYCL_PLANAR`, default 1, 0 = the GGUF layout) installs a repack hook on every cache with IQ3_S gate/up layers (`D % 512 == 0`), which rewrites each gate and up part after its NVMe read with `sk_iq3s_repack` (same bytes, same slot size, nothing shrinks): per 512 values (two 110-byte blocks, 220 bytes) the streams qs (128 B), qh (16), signs (64), scales (8), d (4), so the kernels' loads are all aligned 32-bit ones (`T_IQ3_S_P = SK_PLANAR | T_IQ3_S`; `decode`/`decode_x` read it; the type argument of `sk_mm_experts`, `sk_mm_experts2` and `sk_mm_experts_variant` carries `SK_PLANAR`, `sk_experts_planar_last` says the last call read planar rows; a table `mv_iq3_s_p` holds the configurations up to "expert hybrid"; dense IQ3_S and the CPU keep the GGUF layout).

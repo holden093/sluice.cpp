@@ -1040,6 +1040,50 @@ template <int VEC> void combine_launch(const float *down, const float *weights, 
 }
 const char *const combine_names[2] = {"1 value a thread (combine.comp)", "4 values a thread"};
 
+// ==== hyper-connections (qwen4exp; src/model_qwen4.c) ==========================================================================
+// One thread a value, in work-groups of 256.
+template <typename F> void hc_launch(size_t total, F f) {
+    if (total == 0) return;
+    Q().parallel_for(sycl::nd_range<1>((total + 255) / 256 * 256, 256), [=](sycl::nd_item<1> it) {
+        const size_t g = it.get_global_linear_id();
+        if (g < total) f(g);
+    });
+}
+
+void hc_split_launch(const float *rows, float *lo, float *inject, size_t n, uint32_t R, uint32_t n_inject, float inv) {
+    const uint32_t width = R + n_inject;
+    hc_launch(n * width, [=](size_t g) {
+        const size_t t = g / width;
+        const uint32_t k = static_cast<uint32_t>(g % width);
+        const float v = rows[g] * inv;
+        if (k < R) lo[t * R + k] = silu_poly(v);
+        else inject[t * n_inject + (k - R)] = v;
+    });
+}
+
+// The products are summed stream by stream, then scaled, as hc_mix_task does.
+void hc_gate_mix_launch(const float *xn, const float *gate, float *mixed, size_t n, uint32_t hc, uint32_t D) {
+    const float inv = 1.0f / static_cast<float>(hc);
+    hc_launch(n * D, [=](size_t g) {
+        const size_t t = g / D, i = g % D, at = t * hc * D + i;
+        float acc = xn[at] * sigmoid_acc(gate[at]);
+        for (uint32_t s = 1; s < hc; s++) {
+            const float p = xn[at + static_cast<size_t>(s) * D] * sigmoid_acc(gate[at + static_cast<size_t>(s) * D]);
+            acc += p;
+        }
+        mixed[g] = acc * inv;
+    });
+}
+
+void hc_combine_launch(float *res, const float *block, const float *inject, size_t n, uint32_t hc, uint32_t D) {
+    hc_launch(n * hc * D, [=](size_t g) {
+        const size_t stream = g / D, i = g % D, t = stream / hc;
+        const float w = 2.0f * sigmoid_acc(inject[stream]);
+        const float p = block[t * D + i] * w;
+        res[g] += p;
+    });
+}
+
 } // namespace
 
 // =============================================================================================================================
@@ -1267,6 +1311,36 @@ void sk_combine_variant(int v, const float *down, const float *weights, const fl
 void sk_combine(const float *down, const float *weights, const float *shared_down, const float *shared_gate, const float *sa, float *out, int n_tok, int D) {
     sk_enter("sk_combine");
     sk_combine_variant(1, down, weights, shared_down, shared_gate, sa, out, n_tok, D);
+}
+
+void sk_hc_norm(const float *x, float *y, const float *w, int n, int hc, int D, float eps) {
+    for (int s = 0; s < hc; s++) { // the norm reduces over one stream and the weight is the stream's own
+        sk_rms p = {};
+        p.x = x + static_cast<size_t>(s) * D;
+        p.y = y + static_cast<size_t>(s) * D;
+        p.w = w + static_cast<size_t>(s) * D;
+        p.n = D;
+        p.x_outer = p.y_outer = hc * D;
+        p.rows = n;
+        p.eps = eps;
+        sk_rmsnorm(&p);
+    }
+}
+
+void sk_hc_split(const float *rows, float *lo, float *inject, int n, int R, int n_inject, int hc) {
+    sk_enter("sk_hc_split");
+    if (n_inject && !inject) die("sycl kernels: sk_hc_split with %d inject rows needs inject", n_inject);
+    hc_split_launch(rows, lo, inject, static_cast<size_t>(n), static_cast<uint32_t>(R), static_cast<uint32_t>(n_inject), 1.0f / static_cast<float>(hc));
+}
+
+void sk_hc_gate_mix(const float *xn, const float *gate, float *mixed, int n, int hc, int D) {
+    sk_enter("sk_hc_gate_mix");
+    hc_gate_mix_launch(xn, gate, mixed, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D));
+}
+
+void sk_hc_combine(float *res, const float *block, const float *inject, int n, int hc, int D) {
+    sk_enter("sk_hc_combine");
+    hc_combine_launch(res, block, inject, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D));
 }
 
 void sk_exp_ports(int port, const float *x, float *y, size_t n) {
