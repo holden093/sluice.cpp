@@ -25,4 +25,13 @@ int agent_prompt_parse_sections(const char *text, size_t n, const char *name, ch
 const char *agent_prompt_compact(void);
 const char *agent_prompt_builtin_compact(void);
 
+// The text of a file with its sections [system], [persona] and [compact] (each at most once, any order). A section that is not in
+// the file is NULL; [system] may be missing when another section is there (the shipped safety rules are then used). 0, or -1.
+int agent_prompt_parse_all(const char *text, size_t n, const char *name, char **system, char **persona, char **compact, char *err, size_t errn);
+// The persona of the file the prompt came from, else that of the built-in default.prompt.
+const char *agent_prompt_persona(void);
+const char *agent_prompt_builtin_persona(void);
+// The system prompt to send: the safety rules, and after them (a blank line between) the persona if `persona` is not 0. malloc'd.
+char *agent_prompt_with_persona(const char *system, int persona);
+
 #endif

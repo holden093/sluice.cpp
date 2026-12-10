@@ -95,7 +95,7 @@ def main():
     state = WORK + "/state"
 
     def start(*args, env=None, model="scripted", prompt_dir=folder):
-        e = {"XDG_STATE_HOME": state, "HOME": WORK + "/home"}
+        e = {"XDG_STATE_HOME": state, "HOME": WORK + "/home", "SLUICE_AGENT_PERSONA": "none"}
         if prompt_dir:
             e["SLUICE_AGENT_PROMPT_DIR"] = prompt_dir
         e.update(env or {})
@@ -133,7 +133,7 @@ def main():
     try:
         # ---- a conversation of five turns, with an approved edit and calls in it
         s = start()
-        s.sees("Gideon")
+        s.sees("Agent")
         s.send("edit\r")
         s.sees("Edit a file")
         s.send("a")
@@ -217,7 +217,7 @@ def main():
 
         # ---- nothing to compact when the turns are few
         s = start(env={"XDG_STATE_HOME": WORK + "/state-few"})
-        s.sees("Gideon")
+        s.sees("Agent")
         turn(s, "one")
         turn(s, "two-turns")
         before = len(server.requests)
@@ -228,7 +228,7 @@ def main():
         # --compact-keep: the number of turns kept as they are
         leave(s)
         s = start("--compact-keep", "1", env={"XDG_STATE_HOME": WORK + "/state-keep"})
-        s.sees("Gideon")
+        s.sees("Agent")
         for w in ("a1", "a2", "a3"):
             turn(s, W(w))
         s.send("/compact\r")
@@ -240,7 +240,7 @@ def main():
 
         # ---- a summary that fails leaves the conversation as it was, and says why
         s = start(env={"XDG_STATE_HOME": WORK + "/state-fail"})
-        s.sees("Gideon")
+        s.sees("Agent")
         for w in ("f1", "f2", "f3"):
             turn(s, W(w))
         for m, why in (("empty", "empty"), ("big", "16384"), ("length", "token limit"), ("error", "")):
@@ -263,7 +263,7 @@ def main():
 
         # ---- the offer: a note at the share of the context, nothing compacted by itself
         s = start("--compact-keep", "1", "--context-tokens", "6000", "--compact-at", "50", env={"XDG_STATE_HOME": WORK + "/state-offer"})
-        s.sees("Gideon")
+        s.sees("Agent")
         offer_from = len(server.requests)
         turn(s, "small")
         turn(s, "small too")
@@ -281,14 +281,14 @@ def main():
         check(not [r for r in server.requests[offer_from:] if r["messages"][-1]["content"] == INSTRUCTION], "a summary was asked for by itself")
         leave(s)
         s = start("--compact-keep", "1", "--context-tokens", "8000", env={"XDG_STATE_HOME": WORK + "/state-default-at"})
-        s.sees("Gideon")
+        s.sees("Agent")
         turn(s, long_text)
         check("makes it shorter" not in s.screen().text(), "the default share is not reached by one long message: " + s.screen().text())
         turn(s, long_text)
         check(s.screen().text().count("makes it shorter") == 1, "the default share (75%) is reached by two: " + s.screen().text())
         leave(s)
         s = start("--compact-keep", "1", "--context-tokens", "6000", "--compact-at", "0", env={"XDG_STATE_HOME": WORK + "/state-never"})
-        s.sees("Gideon")
+        s.sees("Agent")
         turn(s, long_text)
         turn(s, long_text)
         check("makes it shorter" not in s.screen().text(), "--compact-at 0 never offers")
@@ -296,7 +296,7 @@ def main():
 
         # ---- a summary that is shorter than the conversation, but not shorter than the part that it replaces, is refused
         s = start("--compact-keep", "1", env={"XDG_STATE_HOME": WORK + "/state-edge"})
-        s.sees("Gideon")
+        s.sees("Agent")
         turn(s, "x")
         turn(s, "k" * 3000)
         mode["v"] = "ok"
@@ -319,7 +319,7 @@ def main():
         for name, fields, offer, said in rows:
             server.model_fields = fields
             s = start("--compact-keep", "1", "--compact-at", "50", env={"XDG_STATE_HOME": WORK + "/state-list-" + name.replace(" ", "")})
-            s.sees("Gideon")
+            s.sees("Agent")
             s.pump(0.5)
             at_start = s.screen().text()  # the note about the list is at the top, before the long message scrolls it away
             turn(s, "small")
@@ -330,7 +330,7 @@ def main():
             leave(s)
         server.model_fields = {"context_length": 9000000000000000000}
         s = start("--compact-keep", "1", "--compact-at", "50", "--context-tokens", "6000", env={"XDG_STATE_HOME": WORK + "/state-list-over"})
-        s.sees("Gideon")
+        s.sees("Agent")
         s.pump(0.5)
         at_start = s.screen().text()
         turn(s, "small")
@@ -342,7 +342,7 @@ def main():
         for fields, flag, offer in (({"context_length": 6000}, "16000000", False), ({"context_length": 16000000}, "6000", True)):
             server.model_fields = fields
             s = start("--compact-keep", "1", "--compact-at", "50", "--context-tokens", flag, env={"XDG_STATE_HOME": WORK + "/state-wins-" + flag})
-            s.sees("Gideon")
+            s.sees("Agent")
             turn(s, "small")
             turn(s, long_text)
             check(("makes it shorter" in s.screen().text()) == offer, "--context-tokens %s over a list %r: %s" % (flag, fields, s.screen().text()[-400:]))
@@ -359,7 +359,7 @@ def main():
         for model, dir_, want in (("compact-decoy", None, shipped_compact()), ("nocompact", folder, shipped_compact()),
                                   ("scripted", folder, INSTRUCTION)):
             s = start("--compact-keep", "1", model=model, prompt_dir=dir_, env={"XDG_STATE_HOME": WORK + "/state-" + model})
-            s.sees("Gideon")
+            s.sees("Agent")
             for w in ("i1", "i2"):
                 turn(s, w)
             before = len(server.requests)

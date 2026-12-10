@@ -739,6 +739,44 @@ static void test_telemetry(void) {
     view_free(&v);
 }
 
+static void test_name_and_drawer_room(void) {
+    view v;
+    fill(&v);
+    v.input = "";
+    char *f = frame_of(&v, 120, 24, NULL);
+    CHECK(says(f, "Gideon"));
+    free(f);
+    v.name = "Agent";
+    f = frame_of(&v, 120, 24, NULL);
+    CHECK(says(f, "Agent") && !says(f, "Gideon"));
+    free(f);
+    v.project = "p";
+    v.rules = -1;
+    f = frame_of(&v, 67, 24, NULL);  // the narrow header too
+    CHECK(says(f, "Agent") && !says(f, "Gideon"));
+    free(f);
+    v.name = "Gideon";
+
+    // a tall input box takes the rows from the drawer, and never the other way round: nothing is drawn over
+    v.drawer = "Status\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10";
+    char tall[400] = "";
+    for (int i = 0; i < 15; i++) strcat(tall, "line\n");
+    v.input = tall;
+    v.cursor = strlen(tall);
+    f = frame_of(&v, 120, 20, "tall");
+    CHECK(v.pane_height >= 2 && says(f, "Status") && says(f, "L2") && !says(f, "L5"));  // 20 rows: header 2, input 10, rule, hint
+    free(f);
+    f = frame_of(&v, 120, 8, NULL);  // the smallest window: the drawer gives way entirely, and the pane is not pushed below nothing
+    CHECK(v.pane_height >= 0 && !says(f, "L1"));
+    free(f);
+    v.input = "";
+    v.cursor = 0;
+    f = frame_of(&v, 120, 20, NULL);  // an empty box: as before, (height - 6) / 2 rows
+    CHECK(says(f, "L6") && !says(f, "L7"));
+    free(f);
+    view_free(&v);
+}
+
 static void test_widths(void) {
     view v;
     fill(&v);
@@ -843,6 +881,7 @@ int main(int argc, char **argv) {
     test_plain();
     test_frame();
     test_themes();
+    test_name_and_drawer_room();
     test_telemetry();
     test_widths();
     test_cards();

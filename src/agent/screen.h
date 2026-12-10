@@ -99,6 +99,7 @@ typedef struct {
     const char *rules_error;  // or why the file cannot be read
     look look;
     int remote;
+    const char *name;  // what the header calls the agent ("Gideon")
     const char *model, *thinking;
     long long context_used, context_limit;
     double speed;  // tokens/s of the last answer

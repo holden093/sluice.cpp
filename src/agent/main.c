@@ -45,6 +45,7 @@ static const char usage[] =
     "  --compact-keep N      turns that /compact keeps as they are (default: SLUICE_AGENT_COMPACT_KEEP, else 2)\n"
     "  --compact-at PERCENT  offer /compact at this share of the context, 0 never (default: SLUICE_AGENT_COMPACT_AT, else 75)\n"
     "  --context-tokens N    the context in tokens, 256 to 16000000, if the server does not say (default: SLUICE_AGENT_CONTEXT_TOKENS)\n"
+    "  --persona NAME        gideon (default: SLUICE_AGENT_PERSONA, else gideon) or none: a plain assistant, the safety rules stay\n"
     "  --resume [ID]         go on with the latest session of this project, or with the session ID (see /sessions)\n"
     "  --settings FILE       per-model settings (the format of sluice's profiles)\n"
     "  --prompt FILE         the system prompt (default: MODEL.prompt, else default.prompt, else the built-in one)\n"
@@ -198,7 +199,7 @@ static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
 
 int main(int argc, char **argv) {
     run_helper(argc, argv);  // inside a command's sandbox, where the program is started once more
-    const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL, *prompt_file = NULL, *resume = NULL;
+    const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL, *prompt_file = NULL, *resume = NULL, *persona_name = getenv("SLUICE_AGENT_PERSONA");
     long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT, delay = APPROVAL_DELAY_MS;
     long compact_keep = 2, compact_at = 75, context_tokens = 0;
     const char *delay_text = getenv("SLUICE_AGENT_APPROVAL_DELAY");
@@ -261,6 +262,7 @@ int main(int argc, char **argv) {
                             : !strcmp(k, "--model")        ? &model
                             : !strcmp(k, "--settings")     ? &settings_file
                             : !strcmp(k, "--prompt")       ? &prompt_file
+                            : !strcmp(k, "--persona")      ? &persona_name
                             : !strcmp(k, "--project")      ? &project
                             : !strcmp(k, "--theme")        ? &theme
                             : !strcmp(k, "--approval-delay") ? &delay_text
@@ -308,6 +310,12 @@ int main(int argc, char **argv) {
     if (at_env && !strcmp(at_env, "0")) compact_at = 0;
     if (context_env && *context_env && (number(context_env, COMPACT_CONTEXT_MAX, &context_tokens) || !compact_context_ok(context_tokens)))
         return wrong("not a usable number in SLUICE_AGENT_CONTEXT_TOKENS: ", context_env);
+    int persona = 1;
+    if (persona_name && !strcmp(persona_name, "none")) {
+        persona = 0;
+    } else if (persona_name && strcmp(persona_name, "gideon")) {
+        return wrong(persona_name == getenv("SLUICE_AGENT_PERSONA") ? "SLUICE_AGENT_PERSONA is gideon or none, not " : "--persona is gideon or none, not ", persona_name);
+    }
     if (resume && prompt) return wrong("--resume goes with the chat screen, not with --once", "");
     if (!theme_known(theme)) return wrong("the theme must be dark, light or auto, not ", theme);
     if (!prompt) {
@@ -336,6 +344,14 @@ int main(int argc, char **argv) {
     if ((!prompt || prompt_file) && agent_prompt_load(model, prompt_file, &system, prompt_note, sizeof prompt_note, err, sizeof err)) {
         settings_free(&st);
         return wrong(err, "");
+    }
+    if (system) {  // the safety rules, and after them the persona
+        char *whole = agent_prompt_with_persona(system, persona);
+        free(system);
+        if (!(system = whole)) {
+            settings_free(&st);
+            return wrong("memory is short", "");
+        }
     }
     signal(SIGPIPE, SIG_IGN);
     if (!prompt) {
@@ -380,6 +396,7 @@ int main(int argc, char **argv) {
                                .allow = rules,
                                .command_seconds = (int)seconds,
                                .system = system,
+                               .persona = persona,
                                .compact_keep = (int)compact_keep,
                                .compact_at = (int)compact_at,
                                .context_tokens = context_tokens,

@@ -170,11 +170,17 @@ static void test_request(const char *models, const char *scratch) {
     free(body);
     settings_free(&st);
 
-    // the Qwen4 skeleton sets nothing yet
+    // the Qwen4 file says what the engine's own profile for Qwen4 says (profiles/qwen4exp.profile, from the model card), and no more
     snprintf(path, sizeof path, "%s/qwen4.profile", models);
     CHECK(!agent_settings_load(path, &st, err, sizeof err));
     body = agent_request_json(&st, "sluice", "x", 0);
-    CHECK(body && !strstr(body, "temperature") && !strstr(body, "thinking") && !strstr(body, "max_tokens"));
+    yyjson_doc *q4 = body ? yyjson_read(body, strlen(body), 0) : NULL;
+    if (CHECK(q4)) {
+        CHECK(yyjson_get_num(field(q4, "temperature")) == 1.0 && yyjson_get_num(field(q4, "top_p")) == 0.95 && yyjson_get_int(field(q4, "top_k")) == 20);
+        CHECK(yyjson_get_bool(field(q4, "enable_thinking")) && yyjson_equals_str(field(q4, "reasoning_effort"), "high"));
+        CHECK(!field(q4, "min_p") && !field(q4, "presence_penalty") && !field(q4, "max_tokens"));  // not set there: the server's own
+    }
+    yyjson_doc_free(q4);
     free(body);
     settings_free(&st);
 
@@ -225,6 +231,7 @@ static void test_prompt(const char *models, const char *scratch) {
     free(out);
     bad_prompt("", "no [system] section", __LINE__);
     bad_prompt("# only a comment\n", "no [system] section", __LINE__);
+    bad_prompt("[persona]\nP\n", "no [system] section", __LINE__);  // the old call wants the safety rules
     bad_prompt("[system]\n\n\n", "empty", __LINE__);
     bad_prompt("[system]\nA\n[system]\nB\n", "line 3", __LINE__);
     bad_prompt("[system]\nA\n[other]\nB\n", "[other]", __LINE__);
@@ -749,10 +756,37 @@ static void test_compact(const char *models, const char *scratch) {
     CHECK(agent_prompt_parse_sections(twice, strlen(twice), "p", &sys, &comp, err, sizeof err) == -1 && strstr(err, "line 5") && strstr(err, "[compact]"));
     const char *empty = "[system]\nS\n[compact]\n\n";
     CHECK(agent_prompt_parse_sections(empty, strlen(empty), "p", &sys, &comp, err, sizeof err) == -1 && strstr(err, "[compact] section is empty"));
-    const char *lonely = "[compact]\nC\n";
-    CHECK(agent_prompt_parse_sections(lonely, strlen(lonely), "p", &sys, &comp, err, sizeof err) == -1 && strstr(err, "no [system] section"));
+    const char *lonely = "[compact]\nC\n";  // a model's file may hold only what it changes: the safety rules are then the shipped ones
+    CHECK(!agent_prompt_parse_sections(lonely, strlen(lonely), "p", &sys, &comp, err, sizeof err) && !sys && comp && !strcmp(comp, "C"));
+    free(comp);
     const char *other = "[system]\nS\n[tools]\nT\n";
-    CHECK(agent_prompt_parse_sections(other, strlen(other), "p", &sys, &comp, err, sizeof err) == -1 && strstr(err, "[system] and [compact]"));
+    CHECK(agent_prompt_parse_sections(other, strlen(other), "p", &sys, &comp, err, sizeof err) == -1 && strstr(err, "[system], [persona] and [compact]"));
+
+    // the persona: a section of the file, in any order, once, not empty; the file may hold it alone
+    char *per = NULL;
+    const char *three = "[compact]\nC\n[persona]\nP1\nP2\n[system]\nS\n";
+    CHECK(!agent_prompt_parse_all(three, strlen(three), "p", &sys, &per, &comp, err, sizeof err) && !strcmp(sys, "S") && !strcmp(per, "P1\nP2") && !strcmp(comp, "C"));
+    free(sys), free(per), free(comp);
+    const char *only = "# a model that only has its own manner\n[persona]\nOnly.\n";
+    CHECK(!agent_prompt_parse_all(only, strlen(only), "p", &sys, &per, &comp, err, sizeof err) && !sys && !comp && !strcmp(per, "Only."));
+    free(per);
+    const char *twice2 = "[persona]\nA\n[persona]\nB\n";
+    CHECK(agent_prompt_parse_all(twice2, strlen(twice2), "p", &sys, &per, &comp, err, sizeof err) == -1 && strstr(err, "line 3") && strstr(err, "[persona]"));
+    const char *empty2 = "[system]\nS\n[persona]\n\n";
+    CHECK(agent_prompt_parse_all(empty2, strlen(empty2), "p", &sys, &per, &comp, err, sizeof err) == -1 && strstr(err, "[persona] section is empty"));
+    CHECK(agent_prompt_parse_all("", 0, "p", &sys, &per, &comp, err, sizeof err) == -1 && strstr(err, "no [system] section"));
+    // the shipped persona: Captain, and nothing that belongs to anybody else
+    const char *bp = agent_prompt_builtin_persona();
+    CHECK(strstr(bp, "Gideon") && strstr(bp, "Captain") && strstr(bp, "dry wit") && strlen(bp) > 200 && strlen(bp) < 3000);
+    static const char *const others[] = {"Legends", "Tomorrow", "Waverider", "Rip Hunter", "Pemberton", "DC ", "Arrow", "Flash", "Warner", "Star Trek", "Enterprise"};
+    for (size_t i = 0; i < sizeof others / sizeof *others; i++) CHECK(!strstr(bp, others[i]));
+    CHECK(!strstr(bp, "I am Gideon") || strstr(bp, "You are Gideon"));
+    // the persona is put after the safety rules, with one blank line between, or left out
+    char *with = agent_prompt_with_persona("SAFETY", 1);
+    char *without = agent_prompt_with_persona("SAFETY", 0);
+    CHECK(with && !strncmp(with, "SAFETY\n\n", 8) && !strcmp(with + 8, bp) && without && !strcmp(without, "SAFETY"));
+    free(with);
+    free(without);
 
     // the shipped text, the built-in copy of its [compact] section, and the lookup
     char path[1300], dir[1100], note[300];
@@ -764,6 +798,13 @@ static void test_compact(const char *models, const char *scratch) {
     text[k] = 0;
     if (CHECK(k) && CHECK(!agent_prompt_parse_sections(text, k, "default.prompt", &sys, &comp, err, sizeof err) && comp)) {
         CHECK(!strcmp(agent_prompt_builtin_compact(), comp));
+        char *shipped_system = NULL, *shipped_persona = NULL, *shipped_compact = NULL;
+        CHECK(!agent_prompt_parse_all(text, k, "default.prompt", &shipped_system, &shipped_persona, &shipped_compact, err, sizeof err) &&
+              shipped_persona && !strcmp(shipped_persona, agent_prompt_builtin_persona()) && !strcmp(shipped_system, agent_prompt_builtin()));
+        // the safety rules come first in the file, and nothing of the persona is among them
+        CHECK(strstr(text, "[system]") < strstr(text, "[persona]") && strstr(text, "[persona]") < strstr(text, "[compact]"));
+        CHECK(!strstr(shipped_system, "Captain") && !strstr(shipped_system, "Gideon"));
+        free(shipped_system), free(shipped_persona), free(shipped_compact);
         CHECK(strstr(comp, "summary") && strstr(comp, "file") && strlen(comp) < 3000 && !strstr(comp, "Gideon"));
         free(sys);
         free(comp);
@@ -785,6 +826,18 @@ static void test_compact(const char *models, const char *scratch) {
     CHECK(!agent_prompt_load("m6", NULL, &out, note, sizeof note, err, sizeof err) && !strcmp(agent_prompt_compact(), agent_prompt_builtin_compact()));
     free(out);
     CHECK(!agent_prompt_load("m7", NULL, &out, note, sizeof note, err, sizeof err) && !strcmp(agent_prompt_compact(), agent_prompt_builtin_compact()));
+    free(out);
+    // a model's file that has only a persona: the safety rules and the instruction of /compact are the shipped ones, the persona its own
+    snprintf(path, sizeof path, "%s/m8.prompt", dir);
+    f = fopen(path, "w");
+    CHECK(f && fputs("[persona]\nMY MANNER.\n", f) >= 0 && !fclose(f));
+    CHECK(!agent_prompt_load("m8", NULL, &out, note, sizeof note, err, sizeof err) && !strcmp(out, agent_prompt_builtin()) &&
+          !strcmp(agent_prompt_persona(), "MY MANNER.") && !strcmp(agent_prompt_compact(), agent_prompt_builtin_compact()) && !*note);
+    free(out);
+    // a file with its own safety text and no persona: the shipped persona (a plain assistant is asked for with --persona none)
+    CHECK(!agent_prompt_load("m6", NULL, &out, note, sizeof note, err, sizeof err) && !strcmp(agent_prompt_persona(), agent_prompt_builtin_persona()));
+    free(out);
+    CHECK(!agent_prompt_load("m5", NULL, &out, note, sizeof note, err, sizeof err) && !strcmp(agent_prompt_persona(), agent_prompt_builtin_persona()));
     free(out);
     unsetenv("SLUICE_AGENT_PROMPT_DIR");
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);

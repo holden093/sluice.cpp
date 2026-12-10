@@ -19,7 +19,7 @@ Scripted.SCRIPT = {"read": [read("notes.txt", start_line=2, max_lines="2")], "tw
 def shipped(path):
     """The prompt of a file, the way the format says: the text below [system], without the blank lines around it."""
     text = open(path).read()
-    return text.split("\n[system]\n", 1)[1].split("\n[compact]\n")[0].strip("\n")
+    return text.split("\n[system]\n", 1)[1].split("\n[persona]\n")[0].split("\n[compact]\n")[0].strip("\n")
 
 
 def systems(server, first=0):
@@ -43,7 +43,7 @@ def main():
 
     def start(*args, env=None, model=None):
         s = Session("--url", "http://127.0.0.1:%d" % server.port, "--project", project, "--model", model or "scripted", *args,
-                    rows=30, cols=100, env=env)
+                    rows=30, cols=100, env=dict({"SLUICE_AGENT_PERSONA": "none"}, **(env or {})))  # what is sent is the safety text alone
         sessions.append(s)
         return s
 
@@ -55,7 +55,7 @@ def main():
                 break
         s.pump(0.2)
         check(s.p.poll() == 2, "exit status %r: %r" % (s.p.poll(), s.out[-300:]))
-        check(b"Gideon" not in s.out and b"[?1049h" not in s.out, "the screen was shown")
+        check(b"Agent" not in s.out and b"[?1049h" not in s.out, "the screen was shown")
         return s.out.decode("utf-8", "replace")
 
     def put(name, text):
@@ -68,7 +68,7 @@ def main():
         default = shipped(MODELS + "/default.prompt")
         # ---- the shipped prompt: first in every request of a turn that has three, once, and the same each time
         s = start(env={"SLUICE_AGENT_PROMPT_DIR": MODELS})
-        s.sees("Gideon")
+        s.sees("Agent")
         s.send("read\r")
         s.sees("done after 1 results")
         s.send("hello\r")
@@ -84,7 +84,7 @@ def main():
         # ---- the folder is looked in without the variable: the source tree's file, no note
         first = len(server.requests)
         s = start()
-        s.sees("Gideon")
+        s.sees("Agent")
         s.send("hello\r")
         s.sees("plain answer")
         check(systems(server, first) == [default] and "built-in" not in s.screen().text(), "the default lookup")
@@ -96,7 +96,7 @@ def main():
         put("default.prompt", "[system]\nThe folder's default.\n")
         first = len(server.requests)
         s = start(env={"SLUICE_AGENT_PROMPT_DIR": folder})
-        s.sees("Gideon")
+        s.sees("Agent")
         s.send("two\r")
         s.sees("done after 2 results")
         check(systems(server, first) == ["You are the test prompt.\nSecond line."] * 2, "the model's file")
@@ -104,7 +104,7 @@ def main():
         s.finish(0)
         first = len(server.requests)
         s = start(env={"SLUICE_AGENT_PROMPT_DIR": folder}, model="another")
-        s.sees("Gideon")
+        s.sees("Agent")
         s.send("hello\r")
         s.sees("plain answer")
         check(systems(server, first) == ["The folder's default."], "the folder's default")
@@ -119,7 +119,7 @@ def main():
                 f.write("[system]\nFrom the user's folder.\n")
             first = len(server.requests)
             s = start(env=env)
-            s.sees("Gideon")
+            s.sees("Agent")
             s.send("hello\r")
             s.sees("plain answer")
             check(systems(server, first) == ["From the user's folder."], "the user's folder: %r" % (env,))
@@ -130,7 +130,7 @@ def main():
         named = put("named.prompt", "[system]\nNamed one.\n")
         first = len(server.requests)
         s = start("--prompt", named, env={"SLUICE_AGENT_PROMPT_DIR": folder})
-        s.sees("Gideon")
+        s.sees("Agent")
         s.send("hello\r")
         s.sees("plain answer")
         check(systems(server, first) == ["Named one."], "--prompt")
@@ -173,7 +173,7 @@ def main():
         check(p.returncode == 2 and b"ctl.prompt" in p.stderr and b"control character" in p.stderr, repr(p))
         check(len(server.requests) == before, "the server was asked for a refused prompt")
         p = subprocess.run([AGENT, "--once", "x", "--url", "http://127.0.0.1:%d" % server.port, "--model", "scripted",
-                            "--prompt", named], capture_output=True, timeout=30)
+                            "--prompt", named], capture_output=True, timeout=30, env=dict(os.environ, SLUICE_AGENT_PERSONA="none"))
         check(p.returncode == 0 and server.requests[-1]["messages"][0] == {"role": "system", "content": "Named one."}
               and [m["role"] for m in server.requests[-1]["messages"]] == ["system", "user"], repr(p))
         p = subprocess.run([AGENT, "--once", "x", "--url", "http://127.0.0.1:%d" % server.port, "--model", "scripted"],

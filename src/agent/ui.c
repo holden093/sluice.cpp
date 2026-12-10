@@ -1945,6 +1945,7 @@ int ui_run(const ui_config *cfg) {
     ui u = {.cfg = cfg, .recall = -1, .thought = -1, .reply = -1, .asked = -1};
     view_init(&u.v);
     u.v.rules = cfg->rules;
+    u.v.name = cfg->persona ? "Gideon" : "Agent";
     u.v.remote = cfg->ep->remote;
     u.v.rules_error = cfg->rules_error;
     u.v.look = look_detect(cfg->theme, cfg->ascii);

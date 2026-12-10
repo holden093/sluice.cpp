@@ -4,8 +4,10 @@ import copy
 import json
 import os
 import re
+import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 
@@ -32,6 +34,14 @@ class Server:
         self.status = copy.deepcopy(FULL)  # None: 404
         self.mode = "ok"  # of the status: ok, 500, hang, close
         self.status_times = []
+        self.status_auth = []  # the Authorization header of each status request, or None
+        self.key = None        # when set, a status request without "Bearer KEY" gets 401
+        self.dir = tempfile.mkdtemp(prefix="sa-")  # a short folder: the path of a Unix socket is at most 107 bytes
+        self.unix_path = self.dir + "/s.sock"
+        self.usock = socket.socket(socket.AF_UNIX)
+        self.usock.bind(self.unix_path)
+        self.usock.listen(32)
+        threading.Thread(target=self.run_unix, daemon=True).start()
         self.chat_times = []
         self.chunks, self.delay = 1, 0.0
         self.held = []
@@ -41,6 +51,14 @@ class Server:
         while True:
             try:
                 c, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def run_unix(self):
+        while True:
+            try:
+                c, _ = self.usock.accept()
             except OSError:
                 return
             threading.Thread(target=self.serve, args=(c,), daemon=True).start()
@@ -59,6 +77,12 @@ class Server:
                 self.reply(c, 200, {"data": [{"id": "scripted"}]})
             elif line.startswith(b"GET /v1/sluice/status"):
                 self.status_times.append(time.time())
+                auth = re.search(rb"(?im)^authorization: (.*?)\r?$", head)
+                got = auth.group(1).decode() if auth else None
+                self.status_auth.append(got)
+                if self.key is not None and got != "Bearer " + self.key:
+                    self.reply(c, 401, {"error": {"message": "wrong key"}})
+                    return
                 if self.mode == "hang":
                     self.held.append(c)
                     return
@@ -106,10 +130,10 @@ def main():
     server = Server()
     live = []
 
-    def start(*args, env=None, rows=40, cols=120, port=None):
+    def start(*args, env=None, rows=40, cols=120, port=None, url=None):
         e = {"HOME": WORK + "/home"}
         e.update(env or {})
-        s = Session("--url", "http://127.0.0.1:%d" % (port or server.port), "--project", project, "--model", "scripted", *args,
+        s = Session("--url", url or "http://127.0.0.1:%d" % (port or server.port), "--project", project, "--model", "scripted", *args,
                     rows=rows, cols=cols, env=e)
         live.append(s)
         return s
@@ -361,6 +385,51 @@ def main():
             check("�" not in joined and not re.search(r"cache 9$|ctx 4$", joined), "%d: cut cleanly: %s" % (cols, joined))
             leave(s)
 
+        # ---- over a Unix socket, and with an API key: the request is the same, the key goes over TCP only
+        unix = "unix:" + server.unix_path
+        fresh()
+        mark = len(server.status_auth)
+        s = start(url=unix)
+        s.sees("Gideon")
+        s.until(lambda sc: "cache 95%" in sc.lines()[1], "the status over a Unix socket", 8)
+        say(s, "hello")
+        s.until(lambda sc: "ready" in sc.lines()[1] and "unavailable" not in sc.text(), "a reply over the socket", 4)
+        check(len(server.status_auth) > mark and all(a is None for a in server.status_auth[mark:]), "no key asked for or sent: %r" % server.status_auth[mark:])
+        leave(s)
+        keyfile = WORK + "/key"
+        with open(keyfile, "w") as f:
+            f.write("sekrit\n")
+        mark = len(server.status_auth)
+        s = start("--api-key-file", keyfile, url=unix)
+        s.sees("Gideon")
+        s.until(lambda sc: "cache 95%" in sc.lines()[1], "the status over a Unix socket with a key file", 8)
+        check(all(a is None for a in server.status_auth[mark:]), "the key is not sent over a Unix socket: %r" % server.status_auth[mark:])
+        leave(s)
+        server.key = "sekrit"
+        mark = len(server.status_auth)
+        s = start("--api-key-file", keyfile)
+        s.sees("Gideon")
+        s.until(lambda sc: "cache 95%" in sc.lines()[1], "the status over TCP with the key", 8)
+        check(len(server.status_auth) > mark and set(server.status_auth[mark:]) == {"Bearer sekrit"}, "the key goes with every request: %r" % server.status_auth[mark:])
+        check("unavailable" not in s.screen().text(), "no complaint with the right key")
+        leave(s)
+        with open(keyfile, "w") as f:
+            f.write("wrong\n")
+        mark = len(server.status_auth)
+        s = start("--api-key-file", keyfile)
+        s.sees("Gideon")
+        s.until(lambda sc: "status unavailable" in sc.lines()[1], "a wrong key is 'status unavailable'", 8)
+        check(set(server.status_auth[mark:]) == {"Bearer wrong"}, "the wrong key was sent: %r" % server.status_auth[mark:])
+        say(s, "still chatting")  # the chat goes on (the test server does not ask for a key for it)
+        check(s.p.poll() is None, "the program keeps running")
+        leave(s)
+        server.key = None
+        s = start()  # no key file at all against a server that wants none
+        s.sees("Gideon")
+        s.until(lambda sc: "cache 95%" in sc.lines()[1], "no key, no complaint", 8)
+        check(server.status_auth[-1] is None, "no Authorization header without a key")
+        leave(s)
+
         # ---- no colour and ASCII
         fresh()
         server.mode = "500"
@@ -387,6 +456,8 @@ def main():
         for s in live:
             s.close()
         server.sock.close()
+        server.usock.close()
+        shutil.rmtree(server.dir, ignore_errors=True)
     print("ok")
 
 

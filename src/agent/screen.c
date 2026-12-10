@@ -408,6 +408,7 @@ void view_init(view *v) {
     v->context_used = v->context_limit = -1;
     v->speed = -1;
     v->speed_live = v->cache_hit = -1;
+    v->name = "Gideon";
     v->follow = 1;
     v->input = "";
     v->hint = "";
@@ -935,7 +936,7 @@ static void rules_text(const view *v, char *out, size_t n) {
 static size_t server_items(const view *v, item *items) {
     size_t n = 0;
 #define ITEM(...) snprintf(items[n].text, sizeof items[n].text, __VA_ARGS__), items[n++].style = ROLE(R_SECOND)
-    ITEM("Gideon");
+    ITEM("%.40s", v->name ? v->name : "Agent");
     if (v->model) ITEM("%.120s", v->model);
     if (v->status_unavailable) {  // in words; where there is no colour, with the tag that colour would have been
         snprintf(items[n].text, sizeof items[n].text, "%sstatus unavailable", current.colour ? "" : "[WARN] ");
@@ -955,9 +956,8 @@ static size_t server_items(const view *v, item *items) {
 
 // the header; returns its rows
 // The lines of the drawer under the header, as many as the window can spare. Returns how many.
-static int drawer_lines(const view *v, str *f, int first_row, int width, int margin, int height) {
+static int drawer_lines(const view *v, str *f, int first_row, int width, int margin, int room) {
     if (!v->drawer) return 0;
-    int room = (height - 6) / 2;
     if (room > 14) room = 14;
     int n = 0;
     for (const char *p = v->drawer; *p && n < room;) {
@@ -972,7 +972,7 @@ static int drawer_lines(const view *v, str *f, int first_row, int width, int mar
     return n;
 }
 
-static int header(const view *v, str *f, int width, int margin, int height) {
+static int header(const view *v, str *f, int width, int margin, int room) {
     const int inner = width - 2 * margin;
     const int badge_style = v->remote ? (current.colour ? BOLD | ROLE(R_WARN) : BOLD | REVERSE) : ROLE(R_OK);
     const char *badge = v->remote ? "[REMOTE]" : "[LOCAL]";
@@ -994,7 +994,7 @@ static int header(const view *v, str *f, int width, int margin, int height) {
         n += server_items(v, items + n);
         at_row(f, 1, R_TEXT, margin);
         put_items(f, items, n, inner);
-        return 1 + drawer_lines(v, f, 2, width, margin, height);
+        return 1 + drawer_lines(v, f, 2, width, margin, room);
     }
     char name[48];
     snprintf(name, sizeof name, "sluice-agent %s ", G(G_DOT));
@@ -1021,7 +1021,7 @@ static int header(const view *v, str *f, int width, int margin, int height) {
     item items[10];
     at_row(f, 2, R_TEXT, margin);
     put_items(f, items, server_items(v, items), inner);
-    return 2 + drawer_lines(v, f, 3, width, margin, height);
+    return 2 + drawer_lines(v, f, 3, width, margin, room);
 }
 
 void layout_buttons(rows *out, const char *const *labels, size_t n, int window_width) {
@@ -1192,14 +1192,19 @@ char *view_frame(view *v, int width, int height, size_t *len) {
         *len = f.len;
         return f.failed ? (free(f.p), NULL) : f.p;
     }
-    const int top_rows = header(v, &f, width, margin, height);
-    v->header_rows = top_rows;
-
     rows box = {0};
     long cursor_row;
     int cursor_col;
     input_rows(v, inner, &box, &cursor_row, &cursor_col);
     const long box_height = (long)box.n > height / 2 ? height / 2 : (long)box.n;
+    // The drawer takes what the header, the rule, the input box, the hint and two rows of the conversation leave, and at most half of
+    // the rest; a tall input box shrinks it, never the other way round.
+    const int base_rows = width < NARROW_BELOW ? 1 : 2;
+    int room = height - base_rows - 1 - (int)box_height - 1 - 2;
+    if (room > (height - 6) / 2) room = (height - 6) / 2;
+    if (room < 0) room = 0;
+    const int top_rows = header(v, &f, width, margin, room);
+    v->header_rows = top_rows;
     long box_top = 0;
     if (cursor_row >= box_height) box_top = cursor_row - box_height + 1;
 
