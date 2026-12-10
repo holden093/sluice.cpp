@@ -534,8 +534,10 @@ const Variant v_f32[] = {
     {"B r1 sg32", mv_f32_b<1, 32, 2>}, {"B r2 sg32", mv_f32_b<2, 32, 2>},
 };
 
-// Default layout per type (index into the table), the fastest measured (results.md, SYCL Y1).
-constexpr int DEF_Q8_0 = 3, DEF_IQ3_S = 3, DEF_IQ4_XS = 2, DEF_Q6_K = 2, DEF_F32 = 1, DEF_Q4_K = 2, DEF_Q5_K = 2, DEF_BF16 = 1;
+// Default layout per type (index into the table), the fastest measured (results.md, SYCL Y1). BF16 (Q4.10b): A r1 sg16, one row a sub-group: it reads the weights of Qwen4's matrices at 84 to 100
+// GB/s where A r2 sg16 (the earlier default) read 66 to 89 (docs/roadmap/epic-evidence/Q4/10b-a/numbers.md). The layouts give the same result in every bit (a row's summation order is fixed by
+// the lane mapping over the sub-blocks and the sub-group's reduction, not by how many rows a sub-group takes), so no result changes and the multi-input path keeps every input equal to sk_mv.
+constexpr int DEF_Q8_0 = 3, DEF_IQ3_S = 3, DEF_IQ4_XS = 2, DEF_Q6_K = 2, DEF_F32 = 1, DEF_Q4_K = 2, DEF_Q5_K = 2, DEF_BF16 = 0;
 
 const Variant *table(uint32_t type, int *n, int *def) {
     switch (type) {
@@ -2075,6 +2077,9 @@ void sk_mv(uint32_t type, const void *w, size_t row_bytes, const float *x, const
 #ifndef MVN_F32_N
 #define MVN_F32_N 2
 #endif
+#ifndef MVN_BF16_R
+#define MVN_BF16_R 1 // rows a sub-group takes in the BF16 multi-input kernel (the result does not depend on it: the summation order is fixed by the lane mapping)
+#endif
 #ifndef MVN_ROWS
 #define MVN_ROWS 4
 #endif
@@ -2097,7 +2102,7 @@ static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const fl
         case T_IQ4_XS: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_IQ4_XS, 4, 16, 4, 4>(a); break;
         case T_Q6_K: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_Q6_K, MVN_ROWS, 16, 4, 4>(a); break;
         case T_F32: a.slice = mvn_slice(n, (n_rows + 4 * MVN_F32_R - 1) / (4 * MVN_F32_R), MVN_F32_N); mvn_f32_a<MVN_F32_R, 16, 4, MVN_F32_N>(a); break;
-        case T_BF16: a.slice = mvn_slice(n, (n_rows + 4 * MVN_F32_R - 1) / (4 * MVN_F32_R), MVN_F32_N); mvn_f32_a<MVN_F32_R, 16, 4, MVN_F32_N, true>(a); break;
+        case T_BF16: a.slice = mvn_slice(n, (n_rows + 4 * MVN_BF16_R - 1) / (4 * MVN_BF16_R), MVN_F32_N); mvn_f32_a<MVN_BF16_R, 16, 4, MVN_F32_N, true>(a); break;
         case T_Q4_K: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_Q4_K, 4, 16, 4, 4>(a); break;
         case T_Q5_K: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_Q5_K, 4, 16, 4, 4>(a); break;
         default: die("sycl kernels: no matrix kernel for weight type %u", type);

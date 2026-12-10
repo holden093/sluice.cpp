@@ -558,3 +558,16 @@ Conditions: AC power, PL1 35 W (read after the runs), governor `powersave`, EPP 
 | antirez, CPU, cache 12288 MiB | 26.75 | 8.37 | 78.4% / 58.5% / 97.6% |
 
 The 6144 MiB GPU runs used the cache size of the model tests, not a limit of the GPU path; the equal comparison with the CPU is the 12288 MiB rows. At that size the GPU prefill is 5.1 times the CPU's for the Unsloth file (198.97 against 39.14 tok/s) and 3.5 to 4.6 times for antirez's (94.15 and 122.77 against 26.75); generation is 1.18 times the CPU's for the Unsloth file (17.78 against 15.06 tok/s), and for antirez's file it is 0.69 and 1.22 times (5.81 and 10.18 against 8.37). The two runs of antirez's file under the same conditions differ by 30% in prefill and 75% in generation (the cause was not investigated: this measurement is not repeatable to better than that), so no ratio for that file is a result. The hit rates are the cache's (the same prompt, the same sizes): the generation rate of 97% shows the cache holds the generation's experts at 12288 MiB, 86% at 6144 MiB.
+
+### Qwen4 BF16 matvec layout (Q4.10b-b)
+
+First change of the speed work after the first measurement (Q4.10b-a): the BF16 single-token matvec runs `A r1 sg16` instead of `A r2 sg16` (docs/dev/sycl-kernels.md); the results do not change in any bit (the per-layer deviations and output metrics of the four `q4_gpu_*` reference runs are identical to Q4.9e's, line for line). Measured on antirez's file with the Q4.9e speed run (1,314-token prompt, 64 greedy tokens, 12288 MiB cache), three repeats of the old and the new binary interleaved (before, after / after, before / before, after), nothing else on the machine, governor powersave, AC with PL1 35 W; evidence and the source line of every figure: `docs/roadmap/epic-evidence/Q4/10b-b/numbers.md`. Preliminary and still unoptimised.
+
+| | before | after |
+|---|---|---|
+| generation, tok/s, three repeats | 10.22, 10.65, 10.63 (median 10.63) | 9.82, 12.10, 12.04 (median 12.04) |
+| step profile, one token, ms (mean of 3): cold cache (what `sluice` runs) | 94.25 | 82.51 |
+| the same, warm cache | 84.43 | 74.20 |
+| BF16 matvec stages of the profile, ms | 68.36 | 57.59 |
+
+The first pair of repeats ran slow on both sides (the first run of the chain: prompt 78.4 and 121.1 tok/s), which is why the generation means are 10.50 and 11.32 (+7.8%) and the medians 10.63 and 12.04 (+13.3%); the other two pairs gave +13.6% and +13.3% (after against before of the same repeat). The estimate of Q4.10b-a was 11.57 ms saved of 92.7: measured 11.74 ms of the cold token and 10.78 ms of the BF16 matvec stages. Unsloth's file: generation 17.70 to 17.85 tok/s (+0.8%, three repeats each; it has few BF16 matrices). The multi-input path takes one row a sub-group too (`MVN_BF16_R` = 1): the two-input product on wqkv takes 371 us against 467 us.

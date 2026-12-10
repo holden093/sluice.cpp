@@ -979,6 +979,76 @@ static int check_row_lengths(const bigbufs &bb) {
     return ok;
 }
 
+// ---- Q4.10b-b: the BF16 single-token matvec on the shapes the engine calls (q4_deltanet, q4_attention, q4_moe, q4_hc_mix: wqkv 8192 x 2048, wqkv_gate 4096 x 2048, the 32-row alpha and beta,
+// wk and wv 512 rows, wo and ssm_out 2048 x 4096, the shared expert, the mixers' 260 x 8192 and 8192 x 256). Random BF16 weights (the shapes, not the model, are the point).
+//   1. the default layout is the fast one, A r1 sg16 (Q4.10b-a measured 84 to 100 GB/s for it against 66 to 89 for the former default A r2): the name is pinned;
+//   2. sk_mv equals the CPU within 1e-5 (check_dense) on every shape;
+//   3. the three layouts r1, r2 and r4 give the same result in every bit: the lane mapping over the sub-blocks and the sub-group's reduction fix the summation order of a row, the rows a
+//      sub-group takes do not (so the default can change without a changed result);
+//   4. batch invariance: sk_mm with 2 to 63 inputs gives every input, in every bit, what sk_mv gives it.
+// BF16 weights with a wide exponent range (2^-10 to 2^3, any mantissa): the products and the partial sums of a row then span many binades, so a float sum rounds and depends on the order
+// of its additions. The narrow weights of random_weights (2^-7 to 2^-2) leave nearly every sum exact, which no change of summation order would show (two lane-rotation mutants passed on them).
+static uint8_t *wide_bf16_weights(int n_in, int rows, unsigned seed) {
+    const size_t n = (size_t)n_in * rows;
+    uint16_t *w = (uint16_t *)sy_alloc_shared(n * 2);
+    if (!w) die("sycl check: weights: %s", sy_error());
+    for (size_t i = 0; i < n; i++) w[i] = (uint16_t)((rand_r(&seed) & 1 ? 0x8000 : 0) | ((117 + rand_r(&seed) % 14) << 7) | (rand_r(&seed) & 0x7f));
+    return (uint8_t *)w;
+}
+static int check_bf16_shapes(const bigbufs &bb) {
+    int ok = 1;
+    const char *name = sk_mv_variant_name(T_BF16, sk_mv_default(T_BF16));
+    const int named = !strcmp(name, "A r1 sg16");
+    fprintf(stderr, "%-44s default BF16 matvec layout [%s]  %s\n", "bf16 default layout", name, named ? "ok" : "FAIL");
+    ok &= named;
+    // the other types keep their defaults (Q4.10b-b changed BF16 only): the layouts are pinned by name, so a default moved by mistake fails here
+    const struct { uint32_t type; const char *name; } pins[] = {{T_F32, "A r2 sg16"}, {T_Q8_0, "r1 sg32"}, {T_IQ3_S, "r1 sg32"}, {T_IQ4_XS, "r4 sg16"}, {T_Q6_K, "r4 sg16"}, {T_Q4_K, "r4 sg16"}, {T_Q5_K, "r4 sg16"}};
+    for (const auto &pin : pins) {
+        const char *got = sk_mv_variant_name(pin.type, sk_mv_default(pin.type));
+        const int same = !strcmp(got, pin.name);
+        fprintf(stderr, "%-44s default %s matvec layout [%s]  %s\n", "other types keep their defaults", type_name(pin.type), got, same ? "ok" : "FAIL");
+        ok &= same;
+    }
+    const struct { const char *what; int n_in, rows; } shapes[] = {
+        {"wqkv", 2048, 8192}, {"wqkv_gate", 2048, 4096}, {"alpha/beta", 2048, 32}, {"wk/wv", 2048, 512}, {"ssm_out/wo", 4096, 2048}, {"shared down", 512, 2048},
+        {"hc down", 8192, 260}, {"head hc down", 8192, 256}, {"hc up", 256, 8192}, {"odd rows", 2048, 37}};
+    const int ns[7] = {2, 3, 8, 17, 32, 48, 63};
+    float *y2 = bb.y + (size_t)MAX_N * MAX_ROWS;
+    for (const auto &sh : shapes) {
+        uint8_t *w = wide_bf16_weights(sh.n_in, sh.rows, (unsigned)(sh.n_in * 7 + sh.rows));
+        const size_t row_bytes = gguf_row_bytes(T_BF16, sh.n_in);
+        char what[96];
+        snprintf(what, sizeof what, "bf16 %s %d x %d", sh.what, sh.rows, sh.n_in);
+        ok &= check_dense(bb, what, T_BF16, w, sh.n_in, sh.rows, 1);
+        // 3. the layouts agree in every bit
+        fill_inputs(bb.x, 1, sh.n_in, (unsigned)(sh.n_in * 13 + sh.rows));
+        for (int v = 0; v < sk_mv_variants(T_BF16); v++) {
+            for (int r = 0; r < sh.rows; r++) bb.y[r] = y2[r] = NAN;
+            sk_mv_variant(T_BF16, 0, w, row_bytes, bb.x, nullptr, nullptr, bb.y, sh.n_in, sh.rows);
+            sk_mv_variant(T_BF16, v, w, row_bytes, bb.x, nullptr, nullptr, y2, sh.n_in, sh.rows);
+            sk_wait();
+            long bad = 0;
+            for (int r = 0; r < sh.rows; r++) bad += memcmp(&bb.y[r], &y2[r], 4) != 0;
+            fprintf(stderr, "%-44s layout [%s] against [%s]: values differing in any bit %ld  %s\n", what, sk_mv_variant_name(T_BF16, v), sk_mv_variant_name(T_BF16, 0), bad, bad ? "FAIL" : "ok");
+            ok &= bad == 0;
+        }
+        // 4. 2 to 63 inputs against sk_mv, every input
+        for (int n : ns) {
+            fill_inputs(bb.x, n, sh.n_in, (unsigned)(sh.n_in * 29 + sh.rows + n));
+            for (size_t i = 0; i < (size_t)n * sh.rows; i++) bb.y[i] = y2[i] = NAN;
+            sk_mm(T_BF16, w, row_bytes, bb.x, nullptr, nullptr, bb.y, sh.n_in, sh.rows, n);
+            for (int t = 0; t < n; t++) sk_mv(T_BF16, w, row_bytes, bb.x + (size_t)t * sh.n_in, nullptr, nullptr, y2 + (size_t)t * sh.rows, sh.n_in, sh.rows);
+            sk_wait();
+            long bad = 0;
+            for (size_t i = 0; i < (size_t)n * sh.rows; i++) bad += memcmp(&bb.y[i], &y2[i], 4) != 0;
+            fprintf(stderr, "%-44s n=%d  rows differing from sk_mv in any bit %ld  %s\n", what, n, bad, bad ? "FAIL" : "ok");
+            ok &= bad == 0;
+        }
+        sy_free(w);
+    }
+    return ok;
+}
+
 // ---- E5.10 scout (SYCL_CHECK_E510_SCOUT=1, timing only): why do the decode's routed-expert kernels read below the bus rate? One decode's gate+up (sk_mm_experts2, 8 members of 8
 // experts, planar IQ3_S) and down (sk_mm_experts, IQ4_XS) on copies of real slots, 37 layers (IQ3_S gate/up, IQ4_XS down), each matrix its own allocation (scattered, as the slots are):
 //   warm    the same layer again and again (what the Y5d timing does: the weights stay in the GPU's caches)
@@ -3108,6 +3178,7 @@ int main(int argc, char **argv) {
         return ok ? 0 : 1;
     }
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_row_lengths(bb);
+    if (!getenv("SYCL_LAYER_ONLY")) ok &= check_bf16_shapes(bb);
     if (getenv("SYCL_CHECK_ROWLEN_ONLY")) {
         model_free(m);
         gguf_close(g);
