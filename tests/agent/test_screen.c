@@ -684,6 +684,61 @@ static void test_network_off(void) {
     view_free(&v);
 }
 
+static void test_telemetry(void) {
+    view v;
+    fill(&v);
+    const look colour = v.look;
+    v.input = "";
+    v.state = "busy";
+    v.context_used = 4205;
+    v.context_limit = 32768;
+    v.speed = 10.9;
+    v.speed_live = 12.5;
+    v.cache_hit = 95.2;
+    char *f = frame_of(&v, 120, 24, "telemetry");
+    CHECK(says(f, "busy") && says(f, "ctx 4205/32768") && says(f, "12.5 tok/s") && says(f, "cache 95%") && !says(f, "10.9 tok/s") &&
+          !says(f, "status unavailable"));
+    free(f);
+    v.speed_live = -1;
+    f = frame_of(&v, 120, 24, NULL);
+    CHECK(says(f, "10.9 tok/s") && !says(f, "12.5"));
+    free(f);
+    // what is absent is not shown, and never as zero
+    v.state = NULL;
+    v.cache_hit = -1;
+    v.speed = -1;
+    v.context_used = v.context_limit = -1;
+    f = frame_of(&v, 120, 24, NULL);
+    CHECK(!says(f, "busy") && !says(f, "cache") && !says(f, "tok/s") && !says(f, "ctx") && !says(f, " 0%") && says(f, "Gideon"));
+    free(f);
+    // the status that cannot be had: in words, with a tag where there is no colour
+    v.status_unavailable = 1;
+    v.look = (look){256, 0, 0};
+    f = frame_of(&v, 120, 24, NULL);
+    CHECK(says(f, "status unavailable") && !says(f, "[WARN]"));
+    free(f);
+    v.look = (look){0, 0, 0};
+    f = frame_of(&v, 120, 24, NULL);
+    CHECK(says(f, "[WARN] status unavailable"));
+    free(f);
+    v.look = colour;
+    // the drawer: lines under the header, which shrink the conversation
+    v.status_unavailable = 0;
+    v.drawer = "Status (Ctrl+K or Esc closes)\nstate    busy\ncontext  4205 of 32768 tokens";
+    f = frame_of(&v, 120, 24, "drawer");
+    CHECK(says(f, "Status (Ctrl+K or Esc closes)") && says(f, "state    busy") && says(f, "context  4205 of 32768 tokens") && v.header_rows == 5);
+    free(f);
+    f = frame_of(&v, 50, 24, NULL);  // the narrow header is one line
+    CHECK(v.header_rows == 4);
+    free(f);
+    // a drawer is cut to what a small window can spare
+    v.drawer = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20";
+    f = frame_of(&v, 120, 20, NULL);
+    CHECK(v.header_rows <= 2 + 7 && says(f, "Gideon"));
+    free(f);
+    view_free(&v);
+}
+
 static void test_widths(void) {
     view v;
     fill(&v);
@@ -788,6 +843,7 @@ int main(int argc, char **argv) {
     test_plain();
     test_frame();
     test_themes();
+    test_telemetry();
     test_widths();
     test_cards();
     test_ask();

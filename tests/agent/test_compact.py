@@ -312,6 +312,7 @@ def main():
         long_text = "word " * 2400
         rows = [("absent", {}, False, False), ("zero", {"context_length": 0}, False, True), ("negative", {"context_length": -5}, False, True),
                 ("huge", {"context_length": 9000000000000000000}, False, True), ("max int", {"max_model_len": 9223372036854775807}, False, True),
+                ("above int64", {"context_length": 18446744073709551615}, False, True),
                 ("small", {"context_length": 255}, False, True), ("not a number", {"context_length": "big"}, False, False),
                 ("a float", {"context_length": 6000.5}, False, False), ("normal", {"context_length": 6000}, True, False),
                 ("other name", {"max_model_len": 6000}, True, False), ("in meta", {"meta": {"n_ctx": 6000}}, True, False)]
@@ -337,6 +338,15 @@ def main():
         sc = s.screen().text()
         check("makes it shorter" in sc and "cannot be used" not in at_start, "--context-tokens wins over a list that cannot be used: " + sc[-600:])
         leave(s)
+        # --context-tokens wins over a list that can be used, whichever way they differ
+        for fields, flag, offer in (({"context_length": 6000}, "16000000", False), ({"context_length": 16000000}, "6000", True)):
+            server.model_fields = fields
+            s = start("--compact-keep", "1", "--compact-at", "50", "--context-tokens", flag, env={"XDG_STATE_HOME": WORK + "/state-wins-" + flag})
+            s.sees("Gideon")
+            turn(s, "small")
+            turn(s, long_text)
+            check(("makes it shorter" in s.screen().text()) == offer, "--context-tokens %s over a list %r: %s" % (flag, fields, s.screen().text()[-400:]))
+            leave(s)
         server.model_fields = {}
         for bad in ("0", "255", "16000001", "-1", "x"):
             p = subprocess.run([AGENT, "--once", "x", "--url", "http://127.0.0.1:9", "--context-tokens", bad], capture_output=True, timeout=10)

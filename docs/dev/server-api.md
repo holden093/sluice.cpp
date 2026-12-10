@@ -401,6 +401,8 @@ Example:
 
 The numbers in the examples are made up.
 
+**What sluice-agent reads.** It asks `GET /v1/sluice/status` (as HTTP/1.0, so that the answer is not chunked), at most twice a second and normally every 1 to 30 seconds (see [the agent](agent.md), The status), and does not use `/v1/sluice/events`. It reads `state`, `model`, `context`, `speed`, `expert_cache`, `memory`, `gpu`, `thinking`, `drafting` and `queue` as the table gives them, takes a part that is absent as not there, and takes an answer with none of these parts, or status 404, as "this server has no status". Any other failure it calls "status unavailable" in its header. A server that does not know a field is not worse off: it leaves it out, and nothing is made up.
+
 ## Errors
 
 This section is for the other requests: those of the Anthropic API have their own shape (see there). Every error has this shape. It is OpenAI's error object with one more field, `hint`.

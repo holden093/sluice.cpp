@@ -407,6 +407,7 @@ void view_init(view *v) {
     v->rules = -1;
     v->context_used = v->context_limit = -1;
     v->speed = -1;
+    v->speed_live = v->cache_hit = -1;
     v->follow = 1;
     v->input = "";
     v->hint = "";
@@ -936,15 +937,42 @@ static size_t server_items(const view *v, item *items) {
 #define ITEM(...) snprintf(items[n].text, sizeof items[n].text, __VA_ARGS__), items[n++].style = ROLE(R_SECOND)
     ITEM("Gideon");
     if (v->model) ITEM("%.120s", v->model);
+    if (v->status_unavailable) {  // in words; where there is no colour, with the tag that colour would have been
+        snprintf(items[n].text, sizeof items[n].text, "%sstatus unavailable", current.colour ? "" : "[WARN] ");
+        items[n++].style = ROLE(R_WARN);
+    }
+    if (v->state) ITEM("%.24s", v->state);
     if (v->thinking) ITEM("thinking %.24s", v->thinking);
     if (v->context_used >= 0 && v->context_limit > 0) ITEM("ctx %lld/%lld", v->context_used, v->context_limit);
-    if (v->speed >= 0) ITEM("%.1f tok/s", v->speed);
+    if (v->speed_live >= 0)
+        ITEM("%.1f tok/s", v->speed_live);  // the answer that is coming, else the last one
+    else if (v->speed >= 0)
+        ITEM("%.1f tok/s", v->speed);
+    if (v->cache_hit >= 0) ITEM("cache %.0f%%", v->cache_hit);
 #undef ITEM
     return n;
 }
 
 // the header; returns its rows
-static int header(const view *v, str *f, int width, int margin) {
+// The lines of the drawer under the header, as many as the window can spare. Returns how many.
+static int drawer_lines(const view *v, str *f, int first_row, int width, int margin, int height) {
+    if (!v->drawer) return 0;
+    int room = (height - 6) / 2;
+    if (room > 14) room = 14;
+    int n = 0;
+    for (const char *p = v->drawer; *p && n < room;) {
+        const size_t len = strcspn(p, "\n");
+        char line[600];
+        snprintf(line, sizeof line, "%.*s", (int)(len < sizeof line - 1 ? len : sizeof line - 1), p);
+        at_row(f, first_row + n, R_TEXT, margin);
+        put_cut(f, line, width - 2 * margin, n ? ROLE(R_SECOND) : BOLD, 0);
+        n++;
+        p += len + (p[len] == '\n');
+    }
+    return n;
+}
+
+static int header(const view *v, str *f, int width, int margin, int height) {
     const int inner = width - 2 * margin;
     const int badge_style = v->remote ? (current.colour ? BOLD | ROLE(R_WARN) : BOLD | REVERSE) : ROLE(R_OK);
     const char *badge = v->remote ? "[REMOTE]" : "[LOCAL]";
@@ -952,7 +980,7 @@ static int header(const view *v, str *f, int width, int margin) {
     char rules[300];
     rules_text(v, rules, sizeof rules);
     if (width < NARROW_BELOW) {  // one line, what matters most first
-        item items[10];
+        item items[16];
         size_t n = 0;
         snprintf(items[n].text, sizeof items[n].text, "sluice-agent");
         items[n++].style = BOLD;
@@ -966,7 +994,7 @@ static int header(const view *v, str *f, int width, int margin) {
         n += server_items(v, items + n);
         at_row(f, 1, R_TEXT, margin);
         put_items(f, items, n, inner);
-        return 1;
+        return 1 + drawer_lines(v, f, 2, width, margin, height);
     }
     char name[48];
     snprintf(name, sizeof name, "sluice-agent %s ", G(G_DOT));
@@ -990,10 +1018,10 @@ static int header(const view *v, str *f, int width, int margin) {
     add_s(f, "  ");
     put_style(f, badge_style);
     add_s(f, badge);
-    item items[6];
+    item items[10];
     at_row(f, 2, R_TEXT, margin);
     put_items(f, items, server_items(v, items), inner);
-    return 2;
+    return 2 + drawer_lines(v, f, 3, width, margin, height);
 }
 
 void layout_buttons(rows *out, const char *const *labels, size_t n, int window_width) {
@@ -1164,7 +1192,7 @@ char *view_frame(view *v, int width, int height, size_t *len) {
         *len = f.len;
         return f.failed ? (free(f.p), NULL) : f.p;
     }
-    const int top_rows = header(v, &f, width, margin);
+    const int top_rows = header(v, &f, width, margin, height);
     v->header_rows = top_rows;
 
     rows box = {0};

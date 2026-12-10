@@ -18,6 +18,7 @@
 #include "run.h"
 #include "screen.h"
 #include "session.h"
+#include "status.h"
 #include "term.h"
 #include "toolrun.h"
 #include "yyjson.h"
@@ -56,6 +57,13 @@ typedef struct {
     long context;                  // the context of the model in tokens as its server lists it, or 0
     int offered;                   // /compact was offered and the conversation has not been made shorter since
     textbuf sum;                   // the summary that is arriving
+    status_poll *poll;             // the server's status, asked for without waiting
+    long long last_active_ms;      // of the last key or reply
+    double speeds[STATUS_HISTORY]; // the speeds of the last answers as the server said them, oldest first
+    size_t n_speeds;
+    char state_text[48], thinking_default[40];
+    int drawer;                    // the status drawer is open
+    long long quiet_ms;            // without a key or a reply for this long, the status is asked for less often
     int save_said;                 // the file cannot be written, and the user was told
     struct {
         char *path;
@@ -201,6 +209,100 @@ static void log_command(ui *u, time_t when, const char *how, const char *line) {
     ev_end(u, &e);
 }
 
+static void human_bytes(long long bytes, char *out, size_t n) {
+    static const char *const unit[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    double v = (double)bytes;
+    int i = 0;
+    while (v >= 1024 && i < 4) v /= 1024, i++;
+    if (i == 0)
+        snprintf(out, n, "%lld B", bytes);
+    else
+        snprintf(out, n, "%.1f %s", v, unit[i]);
+}
+
+static char *clean_text(const char *s) { return term_clean(s, strlen(s), 0, 0); }
+
+// The lines of the status drawer: what the server said, in words, and what it did not say left out.
+static char *drawer_text(const ui *u) {
+    const status_data *d = u->poll ? status_poll_data(u->poll) : NULL;
+    const size_t cap = 4096;
+    char *t = malloc(cap);
+    if (!t) return NULL;
+    size_t at = 0;
+#define ADD(...) at += at < cap ? (size_t)snprintf(t + at, cap - at, __VA_ARGS__) : 0
+    ADD("Status (Ctrl+K or Esc closes)\n");
+    if (!d || (!d->answered && !d->unavailable)) {
+        ADD("Waiting for the first answer of the server.\n");
+    } else if (d->unavailable) {
+        ADD("The server did not answer the last request for its status. It is asked again.\n");
+    } else if (!d->extension) {
+        ADD("This server does not offer the sluice status (/v1/sluice/status): the header shows only what its model list says.\n");
+        if (u->model[0]) {
+            char *m = clean_text(u->model);
+            ADD("model     %.120s\n", m ? m : "");
+            free(m);
+        }
+    } else {
+        char *state = clean_text(d->state), *file = clean_text(d->model_file), *quant = clean_text(d->quantization);
+        char *phase = clean_text(d->cache_phase), *reasons = clean_text(d->throttle_reasons);
+        char a[32], b[32];
+        if (*d->state) {
+            ADD("state     %.40s", state ? state : "");
+            if (d->queue_waiting >= 0) ADD(", queue %lld waiting", d->queue_waiting);
+            ADD("\n");
+        }
+        if (*d->model_file) ADD("model     %.120s%s%.40s%s\n", file ? file : "", *d->quantization ? " (" : "", quant ? quant : "", *d->quantization ? ")" : "");
+        if (d->ctx_used >= 0 && d->ctx_limit > 0)
+            ADD("context   %lld of %lld tokens (%lld%%)\n", d->ctx_used, d->ctx_limit, d->ctx_used * 100 / d->ctx_limit);
+        if (d->speed_live >= 0 || d->speed_last >= 0 || d->speed_prompt >= 0) {
+            ADD("speed    ");
+            const char *sep = " ";
+            if (d->speed_live >= 0) ADD("%snow %.1f", sep, d->speed_live), sep = ", ";
+            if (d->speed_last >= 0) ADD("%slast %.1f", sep, d->speed_last), sep = ", ";
+            if (d->speed_prompt >= 0) ADD("%sprompt %.1f", sep, d->speed_prompt);
+            ADD(" tok/s\n");
+        }
+        if (u->n_speeds) {
+            ADD("answers  ");
+            for (size_t i = 0; i < u->n_speeds; i++) ADD("%s%.1f", i ? ", " : " ", u->speeds[i]);
+            ADD(" tok/s, the oldest first\n");
+        }
+        if (d->cache_size >= 0 || d->hit_rate >= 0 || *d->cache_phase) {
+            ADD("cache    ");
+            const char *sep = " ";
+            if (d->cache_size >= 0) {
+                human_bytes(d->cache_size, a, sizeof a);
+                ADD("%s%s", sep, a);
+                if (d->cache_target >= 0) human_bytes(d->cache_target, b, sizeof b), ADD(" of %s", b);
+                sep = ", ";
+            }
+            if (d->hit_rate >= 0) ADD("%shit %.1f%%", sep, d->hit_rate), sep = ", ";
+            if (*d->cache_phase) ADD("%s%.30s", sep, phase ? phase : "");
+            ADD("\n");
+        }
+        if (d->mem_available >= 0 || d->mem_limit >= 0) {
+            ADD("memory   ");
+            if (d->mem_available >= 0) human_bytes(d->mem_available, a, sizeof a), ADD(" %s available", a);
+            if (d->mem_limit >= 0) human_bytes(d->mem_limit, b, sizeof b), ADD("%slimit %s", d->mem_available >= 0 ? ", " : " ", b);
+            ADD("\n");
+        }
+        if (d->gpu_clock >= 0 || d->gpu_throttled >= 0) {
+            ADD("gpu      ");
+            if (d->gpu_clock >= 0) ADD(" %lld MHz", d->gpu_clock);
+            if (d->gpu_throttled >= 0)
+                ADD("%sthrottled %s%s%.40s%s", d->gpu_clock >= 0 ? ", " : " ", d->gpu_throttled ? "yes" : "no",
+                    d->gpu_throttled && *d->throttle_reasons ? " (" : "", d->gpu_throttled && reasons ? reasons : "",
+                    d->gpu_throttled && *d->throttle_reasons ? ")" : "");
+            ADD("\n");
+        }
+        if (d->draft_max > 0 && d->drafted >= 0 && d->accepted >= 0)
+            ADD("drafting %lld of %lld guesses right (up to %lld ahead)\n", d->accepted, d->drafted, d->draft_max);
+        free(state), free(file), free(quant), free(phase), free(reasons);
+    }
+#undef ADD
+    return t;
+}
+
 static void draw(ui *u) {
     int height = 24, width = 80;
     term_geometry(&height, &width);
@@ -223,13 +325,17 @@ static void draw(ui *u) {
                 : u->gate.open && now_ms() - u->gate.shown_at < u->cfg->approval_delay_ms
                     ? "Keys are ignored for a moment\nCtrl+C stop"
                 : u->gate.open ? "Waiting for your answer\nCtrl+C stop\nPgUp/PgDn scroll"
-                : u->streaming  ? "Ctrl+C stop\nPgUp/PgDn scroll"
+                : u->streaming  ? "Ctrl+C stop\nPgUp/PgDn scroll\nCtrl+K status"
                 : u->browsing ? "t thinking\nany other key types\nPgUp/PgDn scroll"
-                : u->len      ? "Enter send\nAlt+Enter new line\nPgUp/PgDn scroll"
-                              : "Ctrl+D quit\nEnter send\nAlt+Enter new line\nEsc t thinking\nPgUp/PgDn scroll";
+                : u->len      ? "Enter send\nAlt+Enter new line\nPgUp/PgDn scroll\nCtrl+K status"
+                              : "Ctrl+D quit\nEnter send\nAlt+Enter new line\nEsc t thinking\nPgUp/PgDn scroll\nCtrl+K status";
     size_t len;
     const int seen = u->v.seen, missed = u->v.modal_missed;
+    char *drawer = u->drawer ? drawer_text(u) : NULL;
+    u->v.drawer = drawer;
     char *frame = view_frame(&u->v, width, height, &len);
+    u->v.drawer = NULL;
+    free(drawer);
     if (frame) term_wr(frame, len);
     free(frame);
     u->dirty = seen != u->v.seen || missed != u->v.modal_missed;  // the hint then says something else
@@ -457,6 +563,8 @@ static void undo(ui *u);
 static void send_notes(ui *u);
 static void compact_now(ui *u);
 static void maybe_offer(ui *u);
+static void status_tick(ui *u);
+static char *drawer_text(const ui *u);
 
 // ---- the viewer
 
@@ -716,6 +824,7 @@ static void gate_key(ui *u, term_key_kind k, const term_key *tk) {
 
 static void key(ui *u, term_key_kind k, const term_key *tk) {
     u->dirty = 1;
+    u->last_active_ms = now_ms();
     if (u->gate.open) {
         if (!u->gate.answered) gate_key(u, k, tk);
         return;
@@ -826,6 +935,13 @@ static int read_keys(ui *u, int wait_ms) {
             if (!u->gate.open) show_output(u), u->dirty = 1;
             continue;
         }
+        if (head[0] == 0x0b && !u->pasting) {  // Ctrl+K, which the decoder does not know: the status drawer (not Ctrl+S or Ctrl+Q: flow control)
+            term_discard(1);
+            if (!u->gate.open && !u->modal) u->drawer = !u->drawer;
+            u->last_active_ms = now_ms();
+            u->dirty = 1;
+            continue;
+        }
         if (head[0] == 0x07 && !u->pasting) {  // Ctrl+G, which the decoder does not know: the changes
             term_discard(1);
             if (!u->gate.open) show_changes(u), u->dirty = 1;
@@ -847,6 +963,8 @@ static int read_keys(ui *u, int wait_ms) {
                         close_modal(u);
                 } else if (u->hs.on) {
                     search_end(u, 0);
+                } else if (u->drawer) {
+                    u->drawer = 0;
                 } else if (u->searching) {
                     u->searching = 0;
                 } else if (u->modal) {
@@ -877,6 +995,7 @@ static int pump(void *user) {
         term_winch = 0;
         u->dirty = 1;
     }
+    status_tick(u);
     if (u->dirty && now_ms() - u->drawn_at >= FRAME_MS) draw(u);
     return u->stop;
 }
@@ -966,23 +1085,58 @@ static yyjson_doc *ask(ui *u, const char *path, char *why, size_t n) {
     return d;
 }
 
-static void refresh(ui *u) {
-    char why[700] = "";
-    yyjson_doc *d = ask(u, "/v1/sluice/status", why, sizeof why);
-    yyjson_val *root = yyjson_doc_get_root(d), *context = yyjson_obj_get(root, "context"), *speed = yyjson_obj_get(root, "speed");
-    yyjson_val *used = yyjson_obj_get(context, "used"), *limit = yyjson_obj_get(context, "limit");
-    yyjson_val *last = yyjson_obj_get(speed, "generation_last");
-    u->v.context_used = yyjson_is_int(used) ? yyjson_get_sint(used) : -1;
-    u->v.context_limit = yyjson_is_int(limit) ? yyjson_get_sint(limit) : -1;
-    u->v.speed = yyjson_is_num(last) ? yyjson_get_num(last) : -1;
+// What the poller has, in the view: the header's items, the level of thinking, the list of speeds.
+static void apply_status(ui *u) {
+    if (!u->poll) return;
+    const status_data *d = status_poll_data(u->poll);
+    u->v.status_unavailable = d->unavailable;
+    char *state = *d->state ? clean_text(d->state) : NULL;
+    snprintf(u->state_text, sizeof u->state_text, "%s", state ? state : "");
+    free(state);
+    u->v.state = *u->state_text ? u->state_text : NULL;
+    u->v.context_used = d->ctx_used;
+    u->v.context_limit = d->ctx_limit;
+    u->v.speed = d->speed_last;
+    u->v.speed_live = d->speed_live;
+    u->v.cache_hit = d->hit_rate;
     const settings *st = u->cfg->st;
+    char *given = *d->thinking_default ? clean_text(d->thinking_default) : NULL;
+    snprintf(u->thinking_default, sizeof u->thinking_default, "%s", given ? given : "");
+    free(given);
     const char *level = st->v[PK_THINK].set && st->v[PK_THINK].num == 0 ? "off"
                         : st->v[PK_EFFORT].str ? st->v[PK_EFFORT].str
-                                               : yyjson_get_str(yyjson_obj_get(yyjson_obj_get(root, "thinking"), "default"));
-    snprintf(u->thinking, sizeof u->thinking, "%s", level ? level : "");
+                                               : *u->thinking_default ? u->thinking_default : NULL;
+    snprintf(u->thinking, sizeof u->thinking, "%.31s", level ? level : "");
     u->v.thinking = *u->thinking ? u->thinking : NULL;
-    yyjson_doc_free(d);
+    // the speed of each answer, once
+    if (d->speed_last >= 0) {
+        const double last = u->n_speeds ? u->speeds[u->n_speeds - 1] : -1;
+        if (!u->n_speeds || (last > d->speed_last ? last - d->speed_last : d->speed_last - last) > 1e-9) {
+            if (u->n_speeds == STATUS_HISTORY) {
+                memmove(u->speeds, u->speeds + 1, (STATUS_HISTORY - 1) * sizeof *u->speeds);
+                u->n_speeds--;
+            }
+            u->speeds[u->n_speeds++] = d->speed_last;
+        }
+    }
     u->dirty = 1;
+}
+
+// At the turn of the loop, and between the pieces of a reply: the request in flight moves on, and a new one is made when its time
+// has come. A reply that is coming is asked about every second, the rest of the time every 5 seconds, after a minute without a key
+// or a reply every 30. Never waits.
+static void status_tick(ui *u) {
+    if (!u->poll) return;
+    const long long now = now_ms();
+    const int gap = u->streaming ? STATUS_LIVE_MS : now - u->last_active_ms > u->quiet_ms ? STATUS_QUIET_MS : STATUS_IDLE_MS;
+    if (status_poll_step(u->poll, now, gap)) apply_status(u);
+}
+
+// after a reply, the status is asked for as soon as the minimum gap allows
+static void refresh(ui *u) {
+    if (u->poll) status_poll_now(u->poll);
+    u->last_active_ms = now_ms();
+    u->dirty = 1;  // the end of a turn changes the hint
 }
 
 static void greet(ui *u) {
@@ -1817,6 +1971,11 @@ int ui_run(const ui_config *cfg) {
     }
 
     u.sess = cfg->session;
+    u.poll = status_poll_new(cfg->ep, cfg->api_key);
+    u.last_active_ms = now_ms();
+    u.quiet_ms = 60000;
+    if (getenv("SLUICE_TEST_AGENT_QUIET_MS") && atol(getenv("SLUICE_TEST_AGENT_QUIET_MS")) > 0) u.quiet_ms = atol(getenv("SLUICE_TEST_AGENT_QUIET_MS"));  // for the tests
+    apply_status(&u);
     history_open(&u.hist, agent_project());
     if (cfg->session_error) {
         char line[700];
@@ -1841,7 +2000,8 @@ int ui_run(const ui_config *cfg) {
     greet(&u);
     while (!u.quit) {
         if (u.dirty) draw(&u);
-        if (read_keys(&u, u.escape_at ? ESC_MS : 1000)) break;
+        if (read_keys(&u, u.escape_at ? ESC_MS : status_poll_busy(u.poll) ? 100 : 1000)) break;
+        status_tick(&u);
         if (term_int) {
             term_int = 0;
             erase(&u, 0, u.len);
@@ -1861,6 +2021,7 @@ int ui_run(const ui_config *cfg) {
     free(u.old);
     free(u.hs.draft);
     free(u.sum.text);
+    status_poll_free(u.poll);
     history_free(&u.hist);
     free(u.tools);
     free(u.undone);

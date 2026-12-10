@@ -101,7 +101,12 @@ typedef struct {
     int remote;
     const char *model, *thinking;
     long long context_used, context_limit;
-    double speed;  // tokens/s
+    double speed;  // tokens/s of the last answer
+    const char *state;       // the server's state, or NULL
+    double speed_live;       // tokens/s of the answer that is coming, or negative
+    double cache_hit;        // percent of the experts found in memory, or negative
+    int status_unavailable;  // the status could not be had: the header says so
+    const char *drawer;      // the lines of the drawer under the header, or NULL when it is closed
     // the conversation
     entry *e;
     size_t n, cap;
