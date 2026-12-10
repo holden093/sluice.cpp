@@ -97,6 +97,6 @@ The MTP draft head (`model_mtp_step`, `model_mtp_catchup`) still runs on the CPU
 
 ## Timing and debug switches
 
-`SLUICE_GPU_TIMING=1` / `SLUICE_GPU_PROFILE=1` print the CPU-side split / a per-step profile, `SLUICE_SYCL_NO_PREFETCH=1` turns the prefetch off.
+`SLUICE_GPU_TIMING=1` / `SLUICE_GPU_PROFILE=1` print the CPU-side split / a per-step profile of qwen35moe's decode (they print nothing for qwen4exp: `q4_decode` has no profile calls; measured in Q4.10b-a, `docs/roadmap/epic-evidence/Q4/10b-a/numbers.md`), `SLUICE_SYCL_NO_PREFETCH=1` turns the prefetch off. For qwen4exp the step profile is the measurement tool `q4_profile` ([tools.md](tools.md#bf16_benchcpp-and-q4_profilecpp-q410b-a)).
 
 The guards for this backend's behaviour (`sycl_gpu` T15, the draft-loop edge cases in `tests/test_cli.sh`) are listed in [testing.md](testing.md).

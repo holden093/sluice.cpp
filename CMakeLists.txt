@@ -433,6 +433,13 @@ if(SLUICE_SYCL)
     add_test(NAME kernel_sets COMMAND test_kernel_sets)
     add_test(NAME gpu_present COMMAND ${CMAKE_SOURCE_DIR}/tests/check_gpu.sh $<TARGET_FILE:test_sycl_mem>)
     set_tests_properties(gpu_present PROPERTIES SKIP_RETURN_CODE 77)
+    # Q4.10b-a: a measurement tool, not a test: the BF16 / F32 / Q8_0 matrix kernels timed on the shapes of Qwen4 (tools/sycl/bf16_bench.cpp, docs/roadmap/epic-evidence/Q4/10b-a/).
+    add_executable(bf16_bench tools/sycl/bf16_bench.cpp)
+    target_compile_options(bf16_bench PRIVATE -fsycl ${SYCL_AOT})
+    target_link_libraries(bf16_bench PRIVATE sluicecore)
+    add_executable(q4_profile tools/sycl/q4_profile.cpp)
+    target_compile_options(q4_profile PRIVATE -fsycl ${SYCL_AOT})
+    target_link_libraries(q4_profile PRIVATE sluicecore)
     # Y1: SYCL kernels against the CPU on real weights. -fp-model=precise keeps the host reference division exact.
     if(SLUICE_TEST_MODEL)
         add_executable(test_sycl_kernels tests/test_sycl_kernels.cpp)
