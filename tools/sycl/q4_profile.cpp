@@ -20,8 +20,15 @@
 // Q4.10p: the same passes profile the PROMPT too. The tapped pass prints PPROF lines for the 1,314-token prompt (stage times summed over its batches, calls, share; the stage that ends at a tap is
 //  charged as above), and every pass prints the prompt's expert-cache counters (hits, misses, bytes read, reads and merged reads, I/O seconds, prefetch wait seconds) and the engine's counters of
 //  GPU waits (before the n-gram layer and before the indexer; of the LAST batch only: the engine resets them for each batch). A larger prompt batch is the 5th argument; 0 generated tokens skips the decode part (the PROF decode lines then print nothing).
+// Q4.10q: GPU busy and clock. A sampler thread reads the GPU's actual frequency (act_freq, 0 while the GPU is idle) every 10 ms from sysfs (no root) and the cumulative RC6 idle residency before and
+//  after each prompt: PBUSY prints, per pass, the wall time, the RC6 residency gained (a lower bound of idle: gaps shorter than the RC6 entry time do not count), the mean of the non-zero active
+//  clock and the share of samples at 0. In the tapped pass PCLK gives the clock per stage (the samples inside the intervals between taps), so the CPU phases (n-gram layer, indexer keys, router hand-off)
+//  can be set against the GPU phases. DIMS prints the model's shapes for the roofline.
 // Usage: q4_profile MODEL ORACLE_DIR [cache MiB (12288)] [generated tokens (64)] [prompt batch (512)]. Prints PROF and PPROF lines. Needs a Level Zero GPU.
 #include <algorithm>
+#include <atomic>
+#include <fcntl.h>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -55,7 +62,37 @@ std::vector<int> read_ids(const std::string &path) {
     return v;
 }
 
+struct Samp { double t; int act, cur; };
+std::vector<Samp> g_samp;
+std::atomic<bool> g_samp_run{false};
+int rd_int(int fd) {
+    char b[32];
+    const ssize_t n = pread(fd, b, sizeof b - 1, 0);
+    if (n <= 0) return -1;
+    b[n] = 0;
+    return atoi(b);
+}
+const char *GT = "/sys/class/drm/card1/device/tile0/gt0/";
+std::string gtp(const char *rel) { return std::string(GT) + rel; }
+double rc6_ms() {
+    int fd = open(gtp("gtidle/idle_residency_ms").c_str(), O_RDONLY);
+    if (fd < 0) return -1;
+    const double v = rd_int(fd);
+    close(fd);
+    return v;
+}
+void sampler_thread() {
+    const int fa = open(gtp("freq0/act_freq").c_str(), O_RDONLY), fc = open(gtp("freq0/cur_freq").c_str(), O_RDONLY);
+    while (g_samp_run.load()) {
+        g_samp.push_back({now_s(), fa >= 0 ? rd_int(fa) : -1, fc >= 0 ? rd_int(fc) : -1});
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (fa >= 0) close(fa);
+    if (fc >= 0) close(fc);
+}
+
 struct Prof {
+    std::vector<std::tuple<double, double, std::string>> iv; // (start, end, stage) of the tapped prompt
     model *m = nullptr;
     double last = 0;
     int hc_mixed_in_layer = 0, blk_out_in_layer = 0, cur_layer = -1;
@@ -72,6 +109,7 @@ void tap(void *, const char *name, int il, float *, int, int) {
     Prof &p = *g_prof;
     const double t = now_s();
     const double dt = t - p.last;
+    const double t_prev = p.last;
     p.last = t;
     if (il != p.cur_layer) {
         p.cur_layer = il;
@@ -106,6 +144,7 @@ void tap(void *, const char *name, int il, float *, int, int) {
     else cat = std::string("other tap ") + name;
     (void)kind;
     p.add(cat, dt);
+    p.iv.push_back({t_prev, t, cat});
 }
 
 int argmax(const float *x, int n) { return (int)(std::max_element(x, x + n) - x); }
@@ -141,6 +180,17 @@ int main(int argc, char **argv) {
     prof.m = m;
     g_prof = &prof;
     const char *names = "hc_mixed,dn_qkv,dn_zgate,dn_conv,dn_out,dn_normed,at_qfull,at_v,at_q,at_scan,at_gated,blk_out,hc_combine,ffn_ids,ffn_hidden,ffn_down,ffn_shdown,l_last,ple_out,head_h";
+    {
+        const layer *l0 = &m->layers[0];
+        int la = -1;
+        for (int i = 0; i < m->n_layer; i++) if (!m->layers[i].recurrent) { la = i; break; }
+        printf("DIMS n_embd=%d n_layer=%d hc=%d hc_rank=%d n_expert=%d n_used=%d n_ff=%d n_head=%d n_head_kv=%d head_dim=%d ssm_state=%d ssm_groups=%d ssm_vheads=%d ssm_inner=%d recurrent_layers=%d\n", m->n_embd, m->n_layer, m->hc, m->hc_rank,
+               m->n_expert, m->n_used, m->n_ff, m->n_head, m->n_head_kv, m->head_dim, m->ssm_state, m->ssm_groups, m->ssm_vheads, m->ssm_inner, m->n_recurrent);
+        printf("DIMS deltanet(layer0) wqkv=%dx%d wqkv_gate=%dx%d ssm_beta=%dx%d ssm_alpha=%dx%d ssm_out=%dx%d | attention(layer%d) ", l0->wqkv.n_out, l0->wqkv.n_in, l0->wqkv_gate.n_out, l0->wqkv_gate.n_in, l0->ssm_beta.n_out, l0->ssm_beta.n_in,
+               l0->ssm_alpha.n_out, l0->ssm_alpha.n_in, l0->ssm_out.n_out, l0->ssm_out.n_in, la);
+        if (la >= 0) printf("hc_attn_down=%dx%d hc_attn_up=%dx%d\n", m->layers[la].hc_attn_down.n_out, m->layers[la].hc_attn_down.n_in, m->layers[la].hc_attn_up.n_out, m->layers[la].hc_attn_up.n_in);
+        else printf("none\n");
+    }
     printf("PROF model=%s cache_MiB=%zu prompt=%d gen=%d prompt_batch=%d\n", argv[1], cache_mib, n_prompt, ngen, ub);
     const char *pass_name[3] = {"untapped-cold", "tapped-warm", "untapped-warm"};
     for (int pass = 0; pass < 3; pass++) { // 0: untapped (cold cache), 1: tapped, 2: untapped (warm)
@@ -149,7 +199,12 @@ int main(int argc, char **argv) {
         for (int i = 0; i < m->n_slots; i++) m->slots[i].idx_pooled = 0;
         const expert_stats e0 = model_expert_stats(m);
         // the prompt in batches of 512 (the engine's default), one output row for the last batch
+        g_samp.clear();
+        g_samp_run = true;
+        std::thread samp(sampler_thread);
+        const double rc0 = rc6_ms();
         const double tp0 = now_s();
+        if (pass == 1) prof.iv.clear();
         int pos = 0, next = 0;
         for (int i = 0; i < n_prompt; i += ub) {
             const int n = std::min(ub, n_prompt - i);
@@ -160,9 +215,39 @@ int main(int argc, char **argv) {
         }
         next = argmax(logits.data(), V);
         const double tp1 = now_s();
+        const double rc1 = rc6_ms();
+        g_samp_run = false;
+        samp.join();
         const expert_stats e1 = model_expert_stats(m);
         printf("PROF pass=%s prompt_s=%.3f prompt_tok_s=%.1f io_s=%.3f hits=%llu misses=%llu\n", pass_name[pass], tp1 - tp0, n_prompt / (tp1 - tp0), e1.io_seconds - e0.io_seconds,
                (unsigned long long)(e1.hits - e0.hits), (unsigned long long)(e1.misses - e0.misses));
+        {
+            long n_in = 0, n_zero = 0;
+            double sum = 0, curs = 0;
+            for (const Samp &x : g_samp)
+                if (x.t >= tp0 && x.t <= tp1) {
+                    n_in++;
+                    if (x.act <= 0) n_zero++;
+                    else sum += x.act;
+                    curs += x.cur;
+                }
+            printf("PBUSY pass=%s wall_ms=%.1f rc6_ms=%.0f rc6_share=%.1f%% samples=%ld act_zero_share=%.1f%% act_mean_nonzero_MHz=%.0f cur_mean_MHz=%.0f\n", pass_name[pass], 1e3 * (tp1 - tp0), rc1 - rc0, 100 * (rc1 - rc0) / (1e3 * (tp1 - tp0)), n_in,
+                   n_in ? 100.0 * n_zero / n_in : 0.0, n_in > n_zero ? sum / (n_in - n_zero) : 0.0, n_in ? curs / n_in : 0.0);
+            if (pass == 1) {
+                std::map<std::string, std::pair<double, long>> by;
+                std::map<std::string, long> zero;
+                for (const Samp &x : g_samp)
+                    for (auto &v : prof.iv)
+                        if (x.t >= std::get<0>(v) && x.t < std::get<1>(v)) {
+                            auto &e = by[std::get<2>(v)];
+                            if (x.act > 0) e.first += x.act;
+                            e.second++;
+                            if (x.act <= 0) zero[std::get<2>(v)]++;
+                            break;
+                        }
+                for (auto &kv : by) printf("PCLK samples=%ld act_zero=%ld act_mean_nonzero_MHz=%.0f  %s\n", kv.second.second, zero[kv.first], kv.second.second > zero[kv.first] ? kv.second.first / (kv.second.second - zero[kv.first]) : 0.0, kv.first.c_str());
+            }
+        }
         {
             const gpu_q4_stats qs = gpu_sycl_q4_stats(m);
             printf("PPROF pass=%s prompt_cache bytes_read=%llu reads=%llu merged_reads=%llu io_s=%.3f prefetch_s=%.3f prefetch_wait_s=%.3f prefetched=%llu prefetch_used=%llu evictions=%llu idx_waits=%d ple_waits=%d idx_batches=%d\n",
