@@ -1313,7 +1313,7 @@ template <bool BF> void mm_f32(const MmArgs &a, uint32_t n_tiles) {
 
 
 // ---- BF16 batch kernel on the matrix engines (Q4.10b-d). Xe2 accepts joint_matrix A/B bfloat16 with a float accumulator at 8 rows x 16 columns x K 16
-// (jm_probe, docs/roadmap/epic-evidence/Q4/10b-d/probe.log; 16 or 32 rows are refused by the compiler for intel_gpu_lnl_m). C[row][member] = sum over k of W[row][k] * X[member][k]:
+// (jm_probe, docs/roadmap/epic-evidence/Q4/10b-d/probe.log; 32 rows are refused by the compiler for intel_gpu_lnl_m, 16 were not built: only 8 rows are proven). C[row][member] = sum over k of W[row][k] * X[member][k]:
 // A is 8 rows of the weights read straight from memory (a BF16 weight is the top half of a float), B is the 16 members x 16 values of the inputs, packed by
 // pack_bf16 (rounded to BF16 as the CPU's quant_input rounds them, pairs of consecutive values interleaved: [k / 2][member][2]). The products are exact in FP32; the sum
 // is the matrix unit's order of additions, not the CPU's, so the limit against the CPU is the usual 1e-5. A sub-group computes TM x 8 rows of a whole tile of 64 members
