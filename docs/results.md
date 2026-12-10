@@ -418,7 +418,7 @@ Checks: the golden outputs of 21 runs are byte-identical to those of E5.10 (the 
 | 1,314-token prompt, 32 tokens | 1,314 tokens in 31.4 s (41.9 tok/s), 21,024 rows, 10,016 distinct reads, 39.7 MiB | 12.1 tok/s (82 ms/token), expert cache hit rate 95.3% | 13.0 reads and 53 KiB per token, 0.032 s of 2.64 s (1.2%) |
 | 37-token prompt, 64 tokens | 37 tokens in 2.6 s (14.1 tok/s) | 9.2 tok/s (108 ms/token), cold experts: 54% of the time is the expert I/O | 15.6 reads and 63 KiB per token, 0.069 s of 6.93 s (1.0%) |
 
-The table reads are 0.7% of the prompt time and 1.0 to 1.2% of a generated token's, as the scout measured; the row cache hits 19% of the distinct rows of the long prompt's generation, 2% in the short one. The GPU path is not built for this model.
+The table reads are 0.7% of the prompt time and 1.0 to 1.2% of a generated token's, as the scout measured; the row cache hits 19% of the distinct rows of the long prompt's generation, 2% in the short one. The GPU measurement of the same run is in "Qwen4-35B-A3B on the GPU: first measurement (Q4.9e)" below.
 
 ### Qwen4 with the indexer: context 1.3K, 8K, 20K (Q4.6)
 
@@ -540,3 +540,21 @@ Conditions, 8 December 2026: `sluice --cpu`, greedy 64 tokens, `-b 512 --cache-m
 | code | antirez Q4_K-Routed-BF16 | 1.0075 ± 0.0053 | 0.0292 ± 0.0017 | 0.0010 | 0.438 | 2.25 | 95.67 ± 0.32% |
 | code | UD-IQ4_XS | 0.9965 ± 0.0053 | 0.0380 ± 0.0021 | 0.0013 | 0.562 | 2.32 | 94.91 ± 0.34% |
 | code | UD-Q8_K_XL | 1.0004 ± 0.0038 | 0.0170 ± 0.0014 | 0.0005 | 0.232 | 3.94 | 97.11 ± 0.26% |
+
+### Qwen4-35B-A3B on the GPU: first measurement (Q4.9e)
+
+**First measurement, before Q4.10 and Q4.10b: preliminary, unoptimised kernels, no claim.** The n-gram layer and the indexer's keys run on the CPU and the GPU waits for them in every layer; the expert reads are not prefetched in batches under 1,024 tokens (the prompt batches are 512); the dense attention reads every cell. One run per row unless the row says otherwise. Run: `sluice -m FILE --tokens oracle/p1314.ids -n 64 --temp 0 --ignore-eos -b 512 -c 1500 --stats` (the 1,314-token prompt and 64 greedy tokens), under the model lock in a 20 GB scope, `--cache-mib` as stated. Evidence and the source line of every figure: `docs/roadmap/epic-evidence/Q4/9e/numbers.md` (logs `speed-*.log`, conditions `speed-*.cond`).
+
+Conditions: AC power, PL1 35 W (read after the runs), governor `powersave`, EPP `balance_performance`; the 1-minute load average at the start of a run was 5.3 to 10.4 (it still held the tests and runs just before); the page cache held 2.2 to 9.4 GiB before a run (`buff/cache`), over files of 32 GiB and more, so the experts are cold; one run after the other, no warm-up.
+
+| Run | Prompt (tok/s) | Generation (tok/s) | Expert cache hit rate: overall / prompt / generation |
+|---|---|---|---|
+| Unsloth, GPU, cache 6144 MiB | 124.80 | 11.80 | 57.6% / 27.4% / 86.3% |
+| Unsloth, GPU, cache 12288 MiB | 198.97 | 17.78 | 78.8% / 59.0% / 97.6% |
+| Unsloth, CPU, cache 12288 MiB | 39.14 | 15.06 | 78.9% / 59.1% / 97.7% |
+| antirez, GPU, cache 6144 MiB | 98.38 | 8.75 | 56.6% / 26.1% / 85.8% |
+| antirez, GPU, cache 12288 MiB, run 1 | 94.15 | 5.81 | 78.3% / 58.4% / 97.4% |
+| antirez, GPU, cache 12288 MiB, run 2 (same conditions) | 122.77 | 10.18 | 78.3% / 58.4% / 97.4% |
+| antirez, CPU, cache 12288 MiB | 26.75 | 8.37 | 78.4% / 58.5% / 97.6% |
+
+The 6144 MiB GPU runs used the cache size of the model tests, not a limit of the GPU path; the equal comparison with the CPU is the 12288 MiB rows. At that size the GPU prefill is 5.1 times the CPU's for the Unsloth file (198.97 against 39.14 tok/s) and 3.5 to 4.6 times for antirez's (94.15 and 122.77 against 26.75); generation is 1.18 times the CPU's for the Unsloth file (17.78 against 15.06 tok/s), and for antirez's file it is 0.69 and 1.22 times (5.81 and 10.18 against 8.37). The two runs of antirez's file under the same conditions differ by 30% in prefill and 75% in generation (the cause was not investigated: this measurement is not repeatable to better than that), so no ratio for that file is a result. The hit rates are the cache's (the same prompt, the same sizes): the generation rate of 97% shows the cache holds the generation's experts at 12288 MiB, 86% at 6144 MiB.

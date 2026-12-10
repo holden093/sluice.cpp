@@ -111,7 +111,7 @@ static void mixed_run(const char *path) {
         model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 2, .mtp = 1, .draft_max = 2, .expert_cache_bytes = small ? 0 : (size_t)256 << 20};
         model *m = model_load(path, g, &p);
         char why[300];
-        if (model_gpu_fit(m, why, sizeof why) || !strstr(why, "hyper-connection")) die("the GPU refusal: %s", why);
+        if (!model_gpu_fit(m, why, sizeof why) && strstr(why, "hyper-connection")) die("the GPU refuses a qwen4exp file for its hyper-connection layers (Q4.9e lifted that): %s", why);
         if (model_n_pools(m) < 3) die("%d expert cache pools for layers of different expert types", model_n_pools(m));
         const gguf_tensor *ct = gguf_find_tensor(g, "blk.1.ple_conv1d.weight");
         for (int i = 0; i < 16; i++) { // 4 bytes a value in memory, 2 in the file
@@ -496,7 +496,7 @@ int main(int argc, char **argv) {
     {
         const int rc = in_child(load_model, path, out, sizeof out);
         CHECK(rc == 0 && strstr(out, "qwen4exp: ") && !strstr(out, "not implemented"), "model_load of the synthetic model: %d %s", rc, out);
-        CHECK(strstr(out, "gpu refusal: its hyper-connection layers have no GPU kernels yet (Q4.9)"), "the GPU refusal of a qwen4exp file: %s", out);
+        CHECK(!strstr(out, "hyper-connection"), "the GPU does not refuse a qwen4exp file for its hyper-connection layers (Q4.9e): %s", out);
         const int rc2 = in_child(load_model_mtp, path, out, sizeof out);
         CHECK(rc2 == 0 && strstr(out, "qwen4exp: "), "--draft-max is accepted for qwen4exp (its descriptor has the draft operations): %d %s", rc2, out);
     }
@@ -657,7 +657,7 @@ int main(int argc, char **argv) {
     if (argc == 3) { // the real model: opens both parts, the descriptor accepts every tensor, the load reports its memory
         const int rc = in_child(load_model, argv[2], out, sizeof out);
         CHECK(rc == 0 && strstr(out, "qwen4exp: 911 + 1") == NULL && strstr(out, "912 tensors in 2 file(s)"), "real model: %d %s", rc, out);
-        CHECK(strstr(out, "gpu refusal: its hyper-connection layers have no GPU kernels yet (Q4.9)"), "the GPU refusal of the real qwen4exp file: %s", out);
+        CHECK(!strstr(out, "gpu refusal"), "the real qwen4exp file fits the GPU backend (Q4.9e): %s", out);
         const int rc2 = in_child(load_model_mtp, argv[2], out, sizeof out);
         CHECK(rc2 == 0 && strstr(out, "912 tensors in 2 file(s)"), "real model with --draft-max loads the MTP head: %d %s", rc2, out);
         printf("real model load output: %s", out);

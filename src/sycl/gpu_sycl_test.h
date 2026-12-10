@@ -20,8 +20,8 @@ gpu_scratch_sizes gpu_sycl_scratch_sizes(const struct model *m);
 typedef struct { gpu_scratch_sizes sz; int *count, *group_of, *uniq, *start, *fill, *cand; void *ptrs; } gpu_scratch;
 gpu_scratch gpu_sycl_scratch_new(const struct model *m);
 void gpu_sycl_scratch_free(gpu_scratch *s);
-// Q4.9c: one qwen4exp layer on the GPU, through the backend's own layer code, for tests/test_sycl_q4layer.cpp (the GPU still refuses qwen4exp in a decode: the forward pass is Q4.9d to
-// Q4.9f; a model loads for it only with SLUICE_TEST_Q4_GPU=1). res_in [n][hc][n_embd] is the layer's input residual, res_out its output (l_last); the layer's state (KV cells or
+// Q4.9c: one qwen4exp layer on the GPU, through the backend's own layer code, for tests/test_sycl_q4layer.cpp (since Q4.9e the normal decode runs qwen4exp too; this hook stays for the
+// tests' taps). res_in [n][hc][n_embd] is the layer's input residual, res_out its output (l_last); the layer's state (KV cells or
 // conv and DeltaNet state) is m->slots[...] as the CPU path uses it, pos0 the first position of the batch. Every tensor the CPU path taps is offered to `tap` after its stage has
 // finished (the host waits only when a tap is given): name, layer, the data (device-visible host memory), tokens, width. A tap may OVERWRITE the data: the next stage then starts from
 // the written values, which is how a test gives each stage the CPU's own input. Names: hc_norm, hc_down, hc_inject, hc_gate, hc_mixed (twice, attention then FFN mixer), blk_out, hc_combine,
@@ -29,7 +29,7 @@ void gpu_sycl_scratch_free(gpu_scratch *s);
 // ffn_ids (the uint32 ids [n][n_used], read through the float pointer), ffn_weights, ffn_hidden, ffn_down, ffn_shhid, ffn_shdown.
 typedef void (*gpu_q4_tap_fn)(void *ctx, const char *name, int il, float *data, int n, int width);
 void gpu_sycl_q4_layer(struct model *m, int il, const float *res_in, int n, int pos0, float *res_out, gpu_q4_tap_fn tap, void *ctx);
-// Q4.9d: the whole qwen4exp forward on the GPU for a batch of n tokens at position pos0 (the same test hook: SLUICE_TEST_Q4_GPU=1; the decode still refuses qwen4exp until Q4.9e): the
+// Q4.9d: the whole qwen4exp forward on the GPU for a batch of n tokens at position pos0 (the test hook, with taps; since Q4.9e the normal decode runs the same code, q4_run): the
 // embedding on the four streams, the n-gram layer on the CPU, 40 layers through the layer code of gpu_sycl_q4_layer (the indexer's keys on the CPU), the last layer's MoE on the output rows
 // only, the head mixer and the output head. logits receives [n_output][n_vocab] floats (the last n_output rows; NULL: none). tap (may be NULL) is offered, besides the stage tensors of
 // gpu_sycl_q4_layer, "ple_out" (the residual after the n-gram layer, [n][hc*D]) and "head_h" (the head mixer's output [n_output][D]); the layer taps use the layer number and "l_last" has the

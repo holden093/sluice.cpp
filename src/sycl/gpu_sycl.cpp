@@ -682,14 +682,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
 
 // The refusal of a batch the dense attention cannot answer: a token whose context holds more than idx_top_blocks blocks of idx_compress cells reads the indexer's selection, not all cells
 // (model_idx_prepare: the sparse selection is Q4.10). 0 when the batch is within the budget, else 1 and the reason.
-int q4_over_budget(const model *m, int pos0, int n, char *why, size_t cap) {
-    const int limit = m->idx_compress * m->idx_top_blocks + m->idx_compress - 1; // the longest context whose every token reads all its cells
-    if (m->idx_dim > 0 && pos0 + n > limit) {
-        snprintf(why, cap, "a context of %d tokens is more than the %d the GPU attends densely: the indexer's sparse selection on the GPU comes with Q4.10 (use --cpu)", pos0 + n, limit);
-        return 1;
-    }
-    return 0;
-}
+int q4_over_budget(const model *m, int pos0, int n, char *why, size_t cap) { return model_gpu_over_budget(m, pos0, n, why, cap); }
 
 // One layer in place on a->res [n][hc][D] (the layer's input on entry, its output on exit; rows from crop on only for the FFN block of the last layer of a forward): the layer functions
 // above in the order of model_q4_run_layer. The indexer's keys are made on the CPU between the attention's mixer and its kernels (a layer without an indexer skips that).
@@ -758,14 +751,11 @@ void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res
 }
 
 // The whole forward (model_q4_forward on the GPU): see gpu_sycl_test.h.
-int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *names, void *ctx, char *why, size_t cap) {
+// The qwen4exp forward of a batch up to the head mixer: a->hout [n_output][D] (enqueued; the caller waits). Shared by the test hook (gpu_sycl_q4_forward) and the normal decode (q4_decode).
+void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_tap_fn tap, const char *names, void *ctx) {
     gpu *g = m->gpu;
-    if (!g) die("gpu: no GPU backend for the qwen4exp forward");
-    if (!m->hc) die("gpu: gpu_sycl_q4_forward is for qwen4exp");
-    if (q4_over_budget(m, pos0, n, why, cap)) return -1; // before anything is touched
-    if (n < 1 || n > m->n_ubatch || n_output < 1 || n_output > n || pos0 + n > m->n_ctx) die("gpu: a qwen4exp batch of %d tokens (%d outputs) at %d (ubatch %d, context %d)", n, n_output, pos0, m->n_ubatch, m->n_ctx);
     Acts *a = &g->a;
-    const int hc = m->hc, D = m->n_embd, V = m->n_vocab;
+    const int hc = m->hc, D = m->n_embd;
     const size_t row = (size_t)hc * (size_t)D;
     g->plast = now_sec();
     g->q4s = {};
@@ -792,12 +782,29 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
             if (tap && q4_wanted(names, "ple_out")) tap(ctx, "ple_out", il, a->res, n, hc * D);
         }
         q4_layer_run(g, il, si, n, pos0, last ? n - n_output : 0, tap, names, ctx);
+        if (m->dbg_layer) { // --dump-layers: the layer's output rows, as the CPU forward writes them (the GPU is waited for first)
+            sk_wait();
+            const int crop = last ? n - n_output : 0;
+            fwrite(a->res + (size_t)crop * row, 4, (size_t)(n - crop) * row, m->dbg_layer);
+        }
         if (m->tick) m->tick(m->tick_ctx);
     }
-    // The head mixer is the output norm, on the output rows; then the output matrix, 8 rows at a time (the logits buffer's size).
+    // The head mixer is the output norm, on the output rows.
     const Q4Run rh = {g, -1, n_output, tap, ctx, names};
     q4_hc_mix(rh, m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, a->res + (size_t)(n - n_output) * row, a->hout, nullptr);
     q4_tap(rh, "head_h", a->hout, n_output, D);
+}
+
+int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *names, void *ctx, char *why, size_t cap) {
+    gpu *g = m->gpu;
+    if (!g) die("gpu: no GPU backend for the qwen4exp forward");
+    if (!m->hc) die("gpu: gpu_sycl_q4_forward is for qwen4exp");
+    if (q4_over_budget(m, pos0, n, why, cap)) return -1; // before anything is touched
+    if (n < 1 || n > m->n_ubatch || n_output < 1 || n_output > n || pos0 + n > m->n_ctx) die("gpu: a qwen4exp batch of %d tokens (%d outputs) at %d (ubatch %d, context %d)", n, n_output, pos0, m->n_ubatch, m->n_ctx);
+    const int V = m->n_vocab, D = m->n_embd;
+    Acts *a = &g->a;
+    q4_run(m, tokens, n, n_output, pos0, tap, names, ctx);
+    // the output matrix, 8 rows at a time (the logits buffer's size)
     if (logits) {
         const int fmt = in_format(m->output.t->type);
         for (int c0 = 0; c0 < n_output; c0 += GPU_LOGIT_ROWS) {
@@ -813,6 +820,36 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
     m->n_kv_valid = m->n_past;
     return 0;
 }
+
+// The normal decode of qwen4exp (gpu_decode_rows): the batch through q4_run, the output matrix on the GPU for up to GPU_LOGIT_ROWS rows (read by model_row_logits from the logits buffer), the CPU's
+// output matrix on m->h for more. A context beyond the dense attention's reach (Q4.10) ends the run with its message.
+void q4_decode(model *m, const int *tokens, int n, int n_output) {
+    gpu *g = m->gpu;
+    Acts *a = &g->a;
+    const int D = m->n_embd, pos0 = m->n_past;
+    char why[300];
+    if (q4_over_budget(m, pos0, n, why, sizeof why)) die("%s", why);
+    if (m->gpu_keep > 0) die("gpu: a decode with rollback points is not available for qwen4exp (--draft-max waits for Q4.9f)");
+    if (n < 1 || n > m->n_ubatch || n_output < 1 || n_output > n || pos0 + n > m->n_ctx) die("gpu: a qwen4exp batch of %d tokens (%d outputs) at %d (ubatch %d, context %d)", n, n_output, pos0, m->n_ubatch, m->n_ctx);
+    const double t0 = now_sec();
+    m->n_kept = 0;
+    m->n_h = 0;
+    m->gpu_logits = 0;
+    q4_run(m, tokens, n, n_output, pos0, nullptr, nullptr, nullptr);
+    if (n_output <= GPU_LOGIT_ROWS) {
+        const int fmt = in_format(m->output.t->type);
+        if (fmt != GPU_IN_FLOAT) quant_fmt(fmt, a->hout, n_output, D, a->qh, a->qhd);
+        mm(&m->output, in_one(fmt, a->hout, a->qh, a->qhd), a->logits, n_output);
+        m->gpu_logits = n_output;
+    }
+    sk_wait();
+    m->h = a->hout;
+    m->n_h = n_output;
+    m->n_past = pos0 + n;
+    m->n_kv_valid = m->n_past;
+    m->t.gpu += now_sec() - t0;
+}
+
 
 // Batches under this many tokens do not prefetch: measured (docs/history/2026-11-gpu/results.md, Phase 10 Step 2).
 #define PREFETCH_MIN_TOKENS 1024
@@ -1142,9 +1179,9 @@ const float *gpu_row_logits(const gpu *g, int row) { return g->a.logits + (size_
 static void decode_rows_impl(model *m, const int *tokens, int n, int n_output);
 // A sycl::exception from any submit or wait of the decode ends the run with one error naming the kernel and the memory state (sycl_guard.h).
 void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
-    if (m->hc) die("the GPU forward pass of qwen4exp is not built yet (Q4.9d to Q4.9f); a layer runs only through gpu_sycl_q4_layer");
     try {
-        decode_rows_impl(m, tokens, n, n_output);
+        if (m->hc) q4_decode(m, tokens, n, n_output);
+        else decode_rows_impl(m, tokens, n, n_output);
     } catch (const sycl::exception &e) {
         sk_fail(e.what(), "");
     }

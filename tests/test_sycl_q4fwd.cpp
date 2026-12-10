@@ -544,7 +544,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "skip: no Level Zero GPU: %s\n", sy_error());
         return 77;
     }
-    setenv("SLUICE_TEST_Q4_GPU", "1", 1);
     const std::string oracle = argv[2];
     std::vector<int> ids = read_ids(oracle + "/p37.ids");
     if (ids.size() != 37) die("p37.ids has %zu ids", ids.size());

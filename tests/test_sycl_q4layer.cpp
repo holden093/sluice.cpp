@@ -313,7 +313,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "skip: no Level Zero GPU: %s\n", sy_error());
         return 77;
     }
-    setenv("SLUICE_TEST_Q4_GPU", "1", 1);
     std::vector<int> layers = {0, 1, 3, 38, 39};
     if (argc > 3) {
         layers.clear();

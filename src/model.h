@@ -60,6 +60,8 @@ void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_k
 // Row 0 is the first of the n_output rows. h is the state after output_norm, [n_embd].
 const float *model_row_h(const model *m, int row);
 void model_row_logits(model *m, int row, float *logits);
+// 1 and the reason when the model runs on the GPU and a prompt of n_tokens is longer than the GPU answers (qwen4exp: 2,051 tokens until Q4.10); 0 otherwise.
+int model_gpu_prompt_refusal(const model *m, int n_tokens, char *why, size_t cap);
 
 // MTP draft head. model_decode runs it on every token, so its KV and pending h stay
 // in step. For model_decode_rows the caller does this with model_mtp_catchup.

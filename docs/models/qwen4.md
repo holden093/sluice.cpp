@@ -6,10 +6,10 @@ Architecture name in the GGUF file: `qwen4exp`. Unsloth's files are two parts: p
 
 ## The supported files
 
-- **Unsloth UD-IQ4_XS** (`Qwen4-35B-A3B-UD-IQ4_XS-0000{1,2}-of-00002.gguf`): the file that the reference tests use, and the GPU target. CPU only until Q4.9.
+- **Unsloth UD-IQ4_XS** (`Qwen4-35B-A3B-UD-IQ4_XS-0000{1,2}-of-00002.gguf`): the file that the reference tests use. It runs on the GPU (the default) and on the CPU (`--cpu`) since Q4.9e; on the GPU, `--draft-max` is refused until Q4.9f and a context over 2,051 tokens until Q4.10.
 - **Unsloth UD-Q8_K_XL** (part 1, 40.5 GB, with Unsloth's BF16 table): an 8-bit option; CPU only. Dense matrices are BF16, experts Q8_0, the MTP block's experts BF16.
 - **ggml-org Q8_0** (three parts, 49 GB): an option, CPU only; it is the base of the quality comparisons. It has no MTP head, so `--draft-max` is refused.
-- **antirez Q4_K-Routed-BF16** (one file, 65 GB): Q4_K routed experts, every other tensor BF16, the BF16 table inside; CPU only. It has reference tests with its own oracle.
+- **antirez Q4_K-Routed-BF16** (one file, 65 GB): Q4_K routed experts, every other tensor BF16, the BF16 table inside. It runs on the GPU (the default) and on the CPU (`--cpu`) since Q4.9e, with the same limits as the Unsloth file on the GPU. It has reference tests with its own oracle, on both.
 
 In the config file the files answer to different `[model NAME]` names: antirez's to `Qwen4` and `35B-A3B`, the Unsloth and ggml-org files to `256x23B` only ([per-model sections](../runbook/settings.md#per-model-sections)).
 
@@ -59,6 +59,6 @@ These are the values of Qwen's model card and of the GGUF file.
 
 ## Not done
 
-- The GPU forward (Q4.9). The GPU has the matrix kernels for every weight type of the Unsloth file (Q4.8).
+- The GPU forward is built (Q4.9e) and judged against the same reference oracles as the CPU (tests `q4_gpu_*`, docs/dev/testing.md). What is left on the GPU: the MTP head (`--draft-max` is refused on the GPU until Q4.9f), contexts over 2,051 tokens (the indexer's sparse selection on the GPU, Q4.10), the n-gram layer and the indexer's keys on the CPU (the GPU waits for them), and speed (the first measurement, results.md, "Qwen4-35B-A3B on the GPU: first measurement (Q4.9e)"; kernels not yet optimised). The Q8_0 files stay CPU only: the GPU refuses their routed experts.
 - The MTP head works on the CPU (`--cpu --draft-max N`, Q4.7): output is identical with and without it, the draft logits match the reference within its own noise. Generation at `--draft-max` 1 is 12.0 tok/s (code) and 12.2 (prose) against 11.6 and 10.2 without, 9.4 and 10.6 at 2, 7.5 and 7.7 at 4: the profile keeps 0. See results.md, "Qwen4 MTP head on the CPU".
 - The one-shot `--chat` prompt of `src/main.c` does not have the Qwen4 system turn yet.

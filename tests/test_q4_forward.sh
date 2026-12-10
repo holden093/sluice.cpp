@@ -6,7 +6,9 @@
 #   long:  the 1,314-token prompt, 8 greedy tokens, ubatch 512, noise p1314u and p1314t128 (the reference's tiled ubatch-128 dump), factor 2
 #   8k, 20k (Q4.6, the indexer selects blocks above 2,051 tokens): the 8,192-token prompt (build/igpu/real8k.ids) with 8 greedy tokens and a 20,000-token prompt of the repository's documents with 4;
 #          noise: the untiled and the ubatch-128 runs of each, factor 2; for 8k also the picked blocks per layer and position against the reference's (tools/idx_sets.cpp)
-# sluice runs greedy (--temp 0 --ignore-eos) on the CPU; the dumps line up with the oracle's when it picks the same tokens (the top-token share says so). Skips (77) without the model or the oracle.
+# Q4_GPU=1 (Q4.9e, the q4_gpu_* registrations): the same run, the same oracle, limits and noise sets on the GPU (no --cpu); the work directory gets a _gpu suffix. A prompt over 2,051 tokens (8k, 20k) stays
+#          refused on the GPU until Q4.10.
+# sluice runs greedy (--temp 0 --ignore-eos) on the CPU (the GPU with Q4_GPU=1); the dumps line up with the oracle's when it picks the same tokens (the top-token share says so). Skips (77) without the model or the oracle.
 set -eu
 model=$1
 build=$(cd "${2:-build}" && pwd)
@@ -40,6 +42,9 @@ print(','.join([str(min(ub, n - i)) for i in range(0, n, ub)] + ['1'] * g))")
 nctx=$((nprompt + ngen + 64))
 # An oracle directory named oracle<suffix> gets its own work directory.
 tag=$(basename "$oracle" | sed 's/^oracle//')
+engine=(--cpu)
+cache=12288
+if [ -n "${Q4_GPU:-}" ]; then engine=(--stats); cache=6144; tag=${tag}_gpu; fi # the GPU run: the expert cache of the model tests (6 GiB) under the 20 GB scope
 work=$build/q4_forward_$which$tag
 . "$here/clean_dumps.sh"
 fresh_dir "$build" "$work"
@@ -57,8 +62,10 @@ dumpenv=(SLUICE_TEST_FORCE_TOKENS="$work/tokens.ids")
 if [ "$sets" = 1 ]; then dumpenv+=(SLUICE_TEST_DUMP_IDX="$work/eng.sel"); fi
 # Always built from the current source into the work directory (as tests/test_ref_compare.sh does): a binary left in the build directory by an older source must never judge a run.
 ${CXX_REF:-g++} -O2 -std=c++17 "$repo/tools/ref_compare.cpp" -o "$work/ref_compare"
-env "${dumpenv[@]}" "$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n "$ngen" --temp 0 --ignore-eos -b "$ub" -c "$nctx" --cache-mib 12288 \
+env "${dumpenv[@]}" "$build/sluice" -m "$model" "${engine[@]}" --tokens "$oracle/$p.ids" -n "$ngen" --temp 0 --ignore-eos -b "$ub" -c "$nctx" --cache-mib "$cache" \
     --dump-logits "$work/eng.logits" --dump-layers "$work/eng.layers" --dump-experts "$work/eng.experts" > "$work/run.log" 2>&1
+# the run must have been the GPU's: tests/check_gpu_forward.py reads the --stats table of the run (a model loaded for the GPU that decoded on the CPU would pass the limits)
+if [ -n "${Q4_GPU:-}" ]; then python3 -I "$here/check_gpu_forward.py" "$work/run.log" || { tail -3 "$work/run.log"; echo "q4_forward ($which): FAIL (not the GPU forward)"; exit 1; }; fi
 python3 -I "$repo/tools/q4_layers_idx.py" "$work/eng" 40 2048 "$calls"
 args=()
 for n in "${noise[@]}"; do args+=(--noise "$n"); done

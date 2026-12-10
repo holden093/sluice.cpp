@@ -508,3 +508,6 @@ include(cmake/q4_9c.cmake)
 
 # Q4.9d: the whole qwen4exp forward on the GPU behind the test hook (cmake/q4_9d.cmake).
 include(cmake/q4_9d.cmake)
+
+# Q4.9e: the GPU variants of the Qwen4 reference tests (cmake/q4_9e.cmake).
+include(cmake/q4_9e.cmake)

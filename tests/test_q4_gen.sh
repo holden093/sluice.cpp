@@ -3,6 +3,7 @@
 # Rule: two runs of the same model agree token for token until a near-tie of the two best logits flips; the reference's untiled run (noise) diverges from its tiled
 # run at step 22 (oracle p37g64.ids and p37g64u.ids), so sluice must follow the reference for at least those 22 steps (and it is also checked that the first 17 steps
 # have the reference's top token, as the output rule demands: tests/test_q4_forward.sh judges them by logits).
+# Q4_GPU=1 (Q4.9e, the q4_gpu_gen registrations): the same run on the GPU (no --cpu), with its own work directory.
 # Usage: tests/test_q4_gen.sh <model part 1 .gguf> <build dir> <oracle dir> [prompt ...]. A prompt is an oracle set (default p37) with
 # <prompt>.ids, <prompt>g64.ids and <prompt>g64u.ids. prompt:N also requires at least N steps, the noise's value when the oracle was recorded: without it a damaged or
 # wrong <prompt>g64.ids lowers the bar together with itself (both numbers are measured against that file). Skips (77) without the model or the oracle.
@@ -22,14 +23,18 @@ for spec in "$@"; do
 done
 . "$here/isolate_config.sh"
 # an oracle directory named oracle<suffix> gets its own work directory
-work=$build/q4_gen_work$(basename "$oracle" | sed 's/^oracle//')
+engine=(--cpu)
+suffix=
+if [ -n "${Q4_GPU:-}" ]; then engine=(--stats); suffix=_gpu; fi # --stats: the table that check_gpu_forward.py reads
+work=$build/q4_gen_work$(basename "$oracle" | sed 's/^oracle//')$suffix
 . "$here/clean_dumps.sh"
 fresh_dir "$build" "$work"
 for spec in "$@"; do
 p=${spec%%:*}
 floor=0
 case $spec in *:*) floor=${spec#*:} ;; esac
-"$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n 64 --temp 0 --ignore-eos -c 4096 --cache-mib 6144 --dump-logits "$work/$p.logits" > "$work/$p.log" 2>&1
+"$build/sluice" -m "$model" "${engine[@]}" --tokens "$oracle/$p.ids" -n 64 --temp 0 --ignore-eos -c 4096 --cache-mib 6144 --dump-logits "$work/$p.logits" > "$work/$p.log" 2>&1
+if [ -n "${Q4_GPU:-}" ]; then python3 -I "$here/check_gpu_forward.py" "$work/$p.log" || { tail -3 "$work/$p.log"; echo "q4_gen: FAIL (not the GPU forward)"; exit 1; }; fi
 # the noise runs: the untiled one and, when recorded, one without llamafile; the one that leaves the reference first counts
 r=$oracle/${p}g64r.ids
 [ -f "$r" ] || r=$oracle/${p}g64u.ids

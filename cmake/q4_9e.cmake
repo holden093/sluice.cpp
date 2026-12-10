@@ -1,0 +1,23 @@
+# Q4.9e build entries: the GPU variants of the Qwen4 reference tests (SYCL build only): the same scripts, oracles, limits and noise sets as the CPU tests, run without --cpu (Q4_GPU=1).
+# -DSLUICE_TEST_MODEL_QWEN4 adds q4_gpu_forward_short, q4_gpu_forward_long and q4_gpu_gen; -DSLUICE_TEST_MODEL_ANTIREZ the q4_gpu_antirez_* ones. Each skips (77) without the file or the oracle.
+# The 8K and 20K prompts stay refused on the GPU until Q4.10 (a test below checks the refusal).
+if(SLUICE_SYCL)
+    if(SLUICE_TEST_MODEL_QWEN4)
+        set(uq ${SLUICE_TEST_MODEL_QWEN4} ${CMAKE_BINARY_DIR} ${SLUICE_TEST_QWEN4_ORACLE})
+        add_test(NAME q4_gpu_forward_short COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_forward.sh ${uq} short)
+        add_test(NAME q4_gpu_forward_long COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_forward.sh ${uq} long)
+        add_test(NAME q4_gpu_gen COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_gen.sh ${uq} p37:22) # 22: as q4_gen
+        add_test(NAME q4_gpu_refusals COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_gpu_refusals.sh ${uq})
+        set_tests_properties(q4_gpu_refusals PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
+        set_tests_properties(q4_gpu_forward_short q4_gpu_forward_long q4_gpu_gen PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000 ENVIRONMENT "Q4_GPU=1")
+    endif()
+    if(SLUICE_TEST_MODEL_ANTIREZ)
+        set(az ${SLUICE_TEST_MODEL_ANTIREZ} ${CMAKE_BINARY_DIR} ${SLUICE_TEST_ANTIREZ_ORACLE})
+        add_test(NAME q4_gpu_antirez_forward_short COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_forward.sh ${az} short)
+        add_test(NAME q4_gpu_antirez_forward_long COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_forward.sh ${az} long)
+        add_test(NAME q4_gpu_antirez_gen COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_gen.sh ${az} p37:5) # 5: as q4_antirez_gen
+        add_test(NAME q4_gpu_antirez_refusals COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_gpu_refusals.sh ${az})
+        set_tests_properties(q4_gpu_antirez_refusals PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
+        set_tests_properties(q4_gpu_antirez_forward_short q4_gpu_antirez_forward_long q4_gpu_antirez_gen PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000 ENVIRONMENT "Q4_GPU=1")
+    endif()
+endif()

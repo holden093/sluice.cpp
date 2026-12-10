@@ -890,6 +890,10 @@ int main(int argc, char **argv) {
         if (err) die("prompt cache %s refused: %s. Delete it to start over", a.prompt_cache_path, err);
     }
 
+    {
+        char why[300];
+        if (model_gpu_prompt_refusal(m, n_ids, why, sizeof why)) die("%s", why);
+    }
     const snapshot s0 = take_snapshot(m, 0);
     int n_reused = 0;
     if (pc) {

@@ -108,8 +108,8 @@ static void dispatch(void) {
         assert(!model_gpu_fit(&q, why, sizeof why) && strstr(why, "token embedding has weight type") && strstr(why, "does not decode"));
     }
     q.embd_type = T_Q5_K;
-    q.hc = 4;
-    assert(!model_gpu_fit(&q, why, sizeof why) && !strcmp(why, "its hyper-connection layers have no GPU kernels yet (Q4.9)"));
+    q.hc = 4; // Q4.9e: qwen4exp runs on the GPU
+    assert(model_gpu_fit(&q, why, sizeof why));
     q.hc = 0;
     for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_Q8_0, (uint32_t)T_IQ3_S, (uint32_t)T_IQ4_XS, (uint32_t)T_Q6_K, (uint32_t)T_Q4_K, (uint32_t)T_Q5_K, (uint32_t)T_BF16}) assert(gpu_sycl_type_ok(t));
     for (uint32_t t : {(uint32_t)T_F16, (uint32_t)T_IQ4_NL, (uint32_t)T_IQ1_M, 99u}) assert(!gpu_sycl_type_ok(t));

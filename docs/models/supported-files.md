@@ -5,14 +5,14 @@ Each file is pinned by its SHA-256 checksum. Compare it with the output of `sha2
 | Model | File | Bytes | SHA-256 | Runs on |
 |---|---|---|---|---|
 | Qwen3.6-35B-A3B, Unsloth UD-IQ4_XS | `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` | 18,209,036,576 | `df27a780435b7b45c2597536112ea3cb091f8544c3d0c3318d9f4258b31f7adf` | GPU and CPU |
-| Qwen4-35B-A3B, Unsloth UD-IQ4_XS, part 1 | `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` | 20,516,282,464 | `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c` | CPU (GPU from Q4.9) |
-| Qwen4-35B-A3B, Unsloth UD-IQ4_XS, part 2 | `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf` | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` | CPU (GPU from Q4.9) |
+| Qwen4-35B-A3B, Unsloth UD-IQ4_XS, part 1 | `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` | 20,516,282,464 | `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c` | CPU and GPU (Q4.9e) |
+| Qwen4-35B-A3B, Unsloth UD-IQ4_XS, part 2 | `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf` | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` | CPU and GPU (Q4.9e) |
 | Qwen4-35B-A3B, Unsloth UD-Q8_K_XL, part 1 (use with the BF16 table below) | `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` | 40,530,169,952 | `30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8` | CPU only |
 | Qwen4-35B-A3B, ggml-org Q8_0, part 1 | `Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf` | 10,948,032 | `b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97` | CPU only |
 | Qwen4-35B-A3B, ggml-org Q8_0, part 2 | `Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf` | 42,619,392,576 | `3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7` | CPU only |
 | Qwen4-35B-A3B, ggml-org Q8_0, part 3 | `Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf` | 6,373,625,248 | `1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d` | CPU only |
-| Qwen4-35B-A3B, antirez Q4_K-Routed-BF16 (`antirez/qwen4-35b-a3b-gguf`; one file, the BF16 n-gram table inside) | `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` | 65,350,746,112 | `53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3` | CPU only |
-| Qwen4-35B-A3B, Unsloth BF16 n-gram table (engram), for the Unsloth model with `--ngram-table` | `Qwen4-35B-A3B-engram-BF16-unsloth.gguf` | 40,960,917,696 | `a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f` | CPU (GPU from Q4.9) |
+| Qwen4-35B-A3B, antirez Q4_K-Routed-BF16 (`antirez/qwen4-35b-a3b-gguf`; one file, the BF16 n-gram table inside) | `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` | 65,350,746,112 | `53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3` | CPU and GPU (Q4.9e) |
+| Qwen4-35B-A3B, Unsloth BF16 n-gram table (engram), for the Unsloth model with `--ngram-table` | `Qwen4-35B-A3B-engram-BF16-unsloth.gguf` | 40,960,917,696 | `a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f` | CPU; on the GPU not tested with this table |
 
 ## Which table goes with which model
 
