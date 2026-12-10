@@ -16,4 +16,7 @@ int agent_prompt_load(const char *model, const char *file, char **out, char *not
 // default.prompt as it was when the program was built (the text between its [system] line and the end).
 const char *agent_prompt_builtin(void);
 
+// The file the last agent_prompt_load took the prompt from, or "built-in".
+const char *agent_prompt_source(void);
+
 #endif

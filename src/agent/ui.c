@@ -11,10 +11,12 @@
 #include <unistd.h>
 
 #include "client.h"
+#include "history.h"
 #include "paths.h"
 #include "request.h"
 #include "run.h"
 #include "screen.h"
+#include "session.h"
 #include "term.h"
 #include "toolrun.h"
 #include "yyjson.h"
@@ -32,10 +34,28 @@ typedef struct {
     view v;
     char *input;
     size_t len, cap, cursor;
-    char **history;
+    input_history hist;
+    int hist_said;  // the file of the input history cannot be written, and the user was told
     long asked;  // the entry of the card that asked for the call at hand, or -1
-    size_t n_history;
     long recall;  // the history entry in the box, or -1
+    struct {      // Ctrl+R
+        int on;
+        char query[160];
+        size_t len;
+        long match;   // the entry in the box, or -1
+        char *draft;  // what was in the box before
+    } hs;
+    session *sess;                 // the file of this conversation, or NULL
+    size_t n_saved, seen_changes;  // messages of the conversation, and changes of the edit log, that are in the file
+    int save_said;                 // the file cannot be written, and the user was told
+    struct {
+        char *path;
+        char action[12];
+        size_t added, removed;
+        time_t when;
+        int undone;
+    } *old;  // the changes that earlier sessions made, as /changes shows them
+    size_t n_old;
     chat_message *talk;
     size_t n_talk, cap_talk;
     char model[200], thinking[32];
@@ -88,6 +108,90 @@ static void note(ui *u, tone t, const char *text) {
     u->dirty = 1;
 }
 
+// ---- the session file
+
+static void session_lost(ui *u) {
+    if (u->save_said) return;
+    u->save_said = 1;
+    note(u, TONE_ERR, "The session file cannot be written any more: this conversation is no longer saved.");
+}
+
+static void log_event(ui *u, const char *json) {
+    if (u->sess && session_log(u->sess, json)) session_lost(u);
+}
+
+// the messages of the conversation that are not yet in the file, in order
+static void save_pending(ui *u) {
+    for (; u->n_saved < u->n_talk; u->n_saved++)
+        if (u->sess && session_log_message(u->sess, &u->talk[u->n_saved])) session_lost(u);
+}
+
+typedef struct {
+    yyjson_mut_doc *d;
+    yyjson_mut_val *o;
+} event;
+
+static event ev_begin(const char *t) {
+    event e = {.d = yyjson_mut_doc_new(NULL)};
+    if (!e.d) return e;
+    e.o = yyjson_mut_obj(e.d);
+    yyjson_mut_doc_set_root(e.d, e.o);
+    yyjson_mut_obj_add_str(e.d, e.o, "t", t);
+    return e;
+}
+
+// at most `most` bytes of a text, cut at a character
+static void ev_str(event *e, const char *key, const char *text, size_t most) {
+    size_t n = strlen(text);
+    if (n > most) {
+        n = most;
+        while (n && ((unsigned char)text[n] & 0xc0) == 0x80) n--;
+    }
+    if (e->d) yyjson_mut_obj_add_strncpy(e->d, e->o, key, text, n);
+}
+
+static void ev_end(ui *u, event *e) {
+    char *line = e->d ? yyjson_mut_write(e->d, 0, NULL) : NULL;  // not written when the text is not UTF-8
+    if (line) log_event(u, line);
+    free(line);
+    yyjson_mut_doc_free(e->d);
+}
+
+static void log_approval(ui *u, ask_kind kind, const char *target, tool_answer a) {
+    static const char *const kinds[] = {"edit", "read", "undo", "command", "system", "elevated"};
+    static const char *const answers[] = {"yes", "no", "cancelled", "folder", "without"};
+    event e = ev_begin("approval");
+    ev_str(&e, "kind", kinds[kind], 20);
+    ev_str(&e, "target", target ? target : "", 2000);
+    ev_str(&e, "answer", answers[a], 20);
+    if (e.d) yyjson_mut_obj_add_sint(e.d, e.o, "time", (long long)time(NULL));
+    ev_end(u, &e);
+}
+
+static void log_new_changes(ui *u) {
+    const size_t n = u->edits ? edit_n_changes(u->edits) : 0;
+    for (; u->seen_changes < n; u->seen_changes++) {
+        const edit_change *c = edit_change_at(u->edits, u->seen_changes);
+        event e = ev_begin("change");
+        ev_str(&e, "path", c->path, 4000);
+        ev_str(&e, "action", c->action, 20);
+        if (e.d) {
+            yyjson_mut_obj_add_sint(e.d, e.o, "added", (long long)c->added);
+            yyjson_mut_obj_add_sint(e.d, e.o, "removed", (long long)c->removed);
+            yyjson_mut_obj_add_sint(e.d, e.o, "time", (long long)c->when);
+        }
+        ev_end(u, &e);
+    }
+}
+
+static void log_command(ui *u, time_t when, const char *how, const char *line) {
+    event e = ev_begin("ran");
+    ev_str(&e, "how", how, 200);
+    ev_str(&e, "line", line, 4000);
+    if (e.d) yyjson_mut_obj_add_sint(e.d, e.o, "time", (long long)when);
+    ev_end(u, &e);
+}
+
 static void draw(ui *u) {
     int height = 24, width = 80;
     term_geometry(&height, &width);
@@ -99,7 +203,11 @@ static void draw(ui *u) {
              u->searching || u->v.modal_missed ? u->find : "",
              u->searching ? "\nEnter find\nEsc cancel" : u->v.modal_missed ? "\nq back\n/ search" : "q back\n/ search\nn next\nPgUp/PgDn scroll");
     const int unread = u->gate.open && u->v.watch >= 0 && !u->v.seen;
-    u->v.hint = u->modal && u->v.modal_plain ? viewer
+    char search[260];
+    snprintf(search, sizeof search, "history search: %.160s%s\nEnter take it\nCtrl+R older\nEsc cancel", u->hs.query,
+             u->hs.len && u->hs.match < 0 ? "  (no match)" : "");
+    u->v.hint = u->hs.on ? search
+                : u->modal && u->v.modal_plain ? viewer
                 : unread && now_ms() - u->gate.shown_at >= u->cfg->approval_delay_ms
                     ? "Scroll up to read all of it\nCtrl+C stop\nPgUp/PgDn"
                 : u->gate.noting  ? "Enter send the note\nEsc back"
@@ -204,10 +312,10 @@ static size_t line_end(const ui *u, size_t at) {
 // Up and Down: through the history while the box is empty or shows a part of it, else between the lines of the input.
 static void up_down(ui *u, int up) {
     if (!u->len || u->recall >= 0) {
-        long next = u->recall < 0 ? (up ? (long)u->n_history - 1 : -1) : u->recall + (up ? -1 : 1);
+        long next = u->recall < 0 ? (up ? (long)u->hist.n - 1 : -1) : u->recall + (up ? -1 : 1);
         if (up && next < 0) return;
-        if (next >= (long)u->n_history) next = -1;
-        set_input(u, next < 0 ? "" : u->history[next]);
+        if (next >= (long)u->hist.n) next = -1;
+        set_input(u, next < 0 ? "" : u->hist.v[next]);
         u->recall = next;
         return;
     }
@@ -227,10 +335,84 @@ static void up_down(ui *u, int up) {
 }
 
 static void remember(ui *u, const char *text) {
-    char **h = realloc(u->history, (u->n_history + 1) * sizeof *h);
-    if (!h) return;
-    u->history = h;
-    if ((h[u->n_history] = strdup(text))) u->n_history++;
+    if (history_add(&u->hist, text) && !u->hist_said) {
+        u->hist_said = 1;
+        note(u, TONE_WARN, "The input history cannot be saved in the state folder; it lasts until you quit.");
+    }
+}
+
+// ---- Ctrl+R: a search through the earlier inputs, the newest first
+
+static void search_show(ui *u) {
+    set_input(u, u->hs.match >= 0 ? u->hist.v[u->hs.match] : u->hs.draft ? u->hs.draft : "");
+}
+
+static long search_find(const ui *u, long from) {
+    if (!u->hs.len) return -1;
+    for (long i = from; i >= 0; i--)
+        if (strstr(u->hist.v[i], u->hs.query)) return i;
+    return -1;
+}
+
+static void search_start(ui *u) {
+    u->hs.on = 1;
+    u->hs.len = 0;
+    *u->hs.query = 0;
+    u->hs.match = -1;
+    free(u->hs.draft);
+    u->hs.draft = strdup(u->input ? u->input : "");
+}
+
+// take: leave what was found in the box; else the box gets back what it had
+static void search_end(ui *u, int take) {
+    if (!take) set_input(u, u->hs.draft ? u->hs.draft : "");
+    free(u->hs.draft);
+    u->hs.draft = NULL;
+    u->hs.on = 0;
+    u->recall = -1;
+    u->dirty = 1;
+}
+
+static void key(ui *u, term_key_kind k, const term_key *tk);
+
+static void search_key(ui *u, term_key_kind k, const term_key *tk) {
+    switch (k) {
+    case TK_CHAR: {
+        char b[8];
+        const uint32_t cp = tk->cp;
+        size_t n = cp < 0x80 ? (b[0] = (char)cp, 1)
+                   : cp < 0x800 ? (b[0] = (char)(0xc0 | cp >> 6), b[1] = (char)(0x80 | (cp & 0x3f)), 2)
+                   : cp < 0x10000 ? (b[0] = (char)(0xe0 | cp >> 12), b[1] = (char)(0x80 | ((cp >> 6) & 0x3f)), b[2] = (char)(0x80 | (cp & 0x3f)), 3)
+                                  : (b[0] = (char)(0xf0 | cp >> 18), b[1] = (char)(0x80 | ((cp >> 12) & 0x3f)), b[2] = (char)(0x80 | ((cp >> 6) & 0x3f)), b[3] = (char)(0x80 | (cp & 0x3f)), 4);
+        if (u->hs.len + n < sizeof u->hs.query) {
+            memcpy(u->hs.query + u->hs.len, b, n);
+            u->hs.query[u->hs.len += n] = 0;
+        }
+        u->hs.match = search_find(u, (long)u->hist.n - 1);
+        search_show(u);
+        break;
+    }
+    case TK_BACKSPACE:
+        while (u->hs.len && ((unsigned char)u->hs.query[u->hs.len - 1] & 0xc0) == 0x80) u->hs.len--;
+        if (u->hs.len) u->hs.len--;
+        u->hs.query[u->hs.len] = 0;
+        u->hs.match = search_find(u, (long)u->hist.n - 1);
+        search_show(u);
+        break;
+    case TK_CTRL_R: {  // the next older one
+        const long older = u->hs.match >= 0 ? search_find(u, u->hs.match - 1) : -1;
+        if (older >= 0) u->hs.match = older;
+        search_show(u);
+        break;
+    }
+    case TK_ENTER: search_end(u, 1); break;
+    case TK_CTRL_C: search_end(u, 0); break;
+    default:  // any other key takes what was found and does its own work
+        search_end(u, 1);
+        key(u, k, tk);
+        break;
+    }
+    u->dirty = 1;
 }
 
 static int folds(const entry *e) { return e->kind == ENTRY_THOUGHT || e->kind == ENTRY_TOOL; }
@@ -309,11 +491,20 @@ static int scroll_key(ui *u, term_key_kind k, const term_key *tk) {
 
 // what /changes and Ctrl+G show
 static void show_changes(ui *u) {
-    const size_t n = u->edits ? edit_n_changes(u->edits) : 0, size = 120 + (n + u->grants.n) * (PATH_MAX + 120) + u->n_ran * 400;
+    const size_t n = u->edits ? edit_n_changes(u->edits) : 0,
+                 size = 120 + (n + u->n_old + u->grants.n) * (PATH_MAX + 120) + u->n_ran * 400;
     char *text = malloc(size);
     if (!text) return;
     size_t at = 0;
-    if (!n) at = (size_t)snprintf(text, size, "No file has been changed in this session.\n");
+    if (!n && !u->n_old) at = (size_t)snprintf(text, size, "No file has been changed in this session.\n");
+    for (size_t i = 0; i < u->n_old && at < size; i++) {  // of the sessions before the one that was resumed: no undo for them
+        char when[16] = "";
+        struct tm tm;
+        if (localtime_r(&u->old[i].when, &tm)) strftime(when, sizeof when, "%H:%M:%S", &tm);
+        at += (size_t)snprintf(text + at, size - at, " %-8s %s  +%zu -%zu  %s  (earlier session%s)\n",
+                               !strcmp(u->old[i].action, "create") ? "created" : "edited", u->old[i].path, u->old[i].added,
+                               u->old[i].removed, when, u->old[i].undone ? ", undone" : "");
+    }
     for (size_t i = 0; i < n && at < size; i++) {
         const edit_change *c = edit_change_at(u->edits, i);
         char when[16] = "";
@@ -339,6 +530,36 @@ static void show_changes(ui *u) {
                                (int)(strcspn(u->ran[i].line, "\n") < 240 ? strcspn(u->ran[i].line, "\n") : 240), u->ran[i].line);
     }
     open_modal(u, "Changes and commands of this session", text);
+    u->v.modal_plain = 1;
+}
+
+// what /sessions shows: the sessions of this project, the newest last
+static void show_sessions(ui *u) {
+    session_info *v = NULL;
+    size_t n = 0;
+    if (session_list(agent_project(), &v, &n)) {
+        note(u, TONE_ERR, "The folder of the sessions cannot be read.");
+        return;
+    }
+    const size_t size = 200 + n * 400;
+    char *text = malloc(size);
+    if (!text) {
+        session_list_free(v, n);
+        return;
+    }
+    size_t at = 0;
+    if (!n) at = (size_t)snprintf(text, size, "No session of this project has been saved yet.\n");
+    for (size_t i = 0; i < n && at < size; i++) {
+        char when[32] = "";
+        struct tm tm;
+        if (localtime_r(&v[i].when, &tm)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tm);
+        const int here = u->sess && !strcmp(v[i].id, session_id(u->sess));
+        at += (size_t)snprintf(text + at, size - at, " %s %s  %s  %d turn%s  %s\n", here ? "*" : " ", v[i].id, when, v[i].turns,
+                               v[i].turns == 1 ? "" : "s", v[i].first ? v[i].first : "(no prompt)");
+    }
+    at += (size_t)snprintf(text + at, size - at, "\nsluice-agent --resume ID goes on with one of them (* is this one).\n");
+    session_list_free(v, n);
+    open_modal(u, "Sessions of this project", text);
     u->v.modal_plain = 1;
 }
 
@@ -503,6 +724,10 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
         u->pasting = u->pasting ? (k == TK_ENTER ? 2 : 1) : 0;  // 2: after a CR, whose LF is the same line end
         return;
     }
+    if (u->hs.on) {
+        search_key(u, k, tk);
+        return;
+    }
     if (u->browsing && k == TK_CHAR && tk->cp == 't') {
         toggle_thinking(u);
         return;
@@ -544,6 +769,7 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
     case TK_PGUP: view_scroll(&u->v, -page); break;
     case TK_PGDN: view_scroll(&u->v, page); break;
     case TK_CTRL_T: toggle_thinking(u); break;
+    case TK_CTRL_R: search_start(u); break;
     case TK_CTRL_C:
         if (u->streaming)
             stop_reply(u);
@@ -608,6 +834,8 @@ static int read_keys(ui *u, int wait_ms) {
                         end_note(u);
                     else
                         close_modal(u);
+                } else if (u->hs.on) {
+                    search_end(u, 0);
                 } else if (u->searching) {
                     u->searching = 0;
                 } else if (u->modal) {
@@ -774,7 +1002,12 @@ static void message_free(chat_message *m) {
 }
 
 static void forget_last(ui *u) {
-    if (u->n_talk) message_free(&u->talk[--u->n_talk]);
+    if (!u->n_talk) return;
+    message_free(&u->talk[--u->n_talk]);
+    if (u->n_saved > u->n_talk) {  // it was in the file: the file says it is gone
+        u->n_saved = u->n_talk;
+        log_event(u, "{\"t\":\"pop\"}");
+    }
 }
 
 // a new message with a copy of the content; NULL without memory
@@ -872,6 +1105,7 @@ static tool_answer ask_user(void *user, const tool_question *q, char *reason, si
     }
     u->v.e[u->asked].channels = (q->user_bus ? CHANNEL_USER : 0) | (q->system_bus ? CHANNEL_SYSTEM : 0);
     const tool_answer a = wait_answer(u, u->asked, kind);
+    log_approval(u, kind, q->path, a);
     snprintf(reason, n, "%s", u->note_text);
     return a;
 }
@@ -919,7 +1153,10 @@ static void remember_command(ui *u, const tool_outcome *o) {
                          : o->granted_system_bus                        ? ", system bus"
                                                                         : "";
     snprintf(u->ran[u->n_ran].how, sizeof u->ran[u->n_ran].how, "%s  %s%s", end, o->approved ? "approved" : "allowlisted", opened);
-    if ((u->ran[u->n_ran].line = strdup(o->command))) u->n_ran++;
+    if ((u->ran[u->n_ran].line = strdup(o->command))) {
+        u->n_ran++;
+        log_command(u, u->ran[u->n_ran - 1].when, u->ran[u->n_ran - 1].how, u->ran[u->n_ran - 1].line);
+    }
 }
 
 // the card of a command: how it ended, how long it took, how much it wrote
@@ -1024,7 +1261,12 @@ static void undo(ui *u) {
     const tool_answer a = wait_answer(u, card, ASK_UNDO);
     u->stop = 0;
     const int rc = a == ANSWER_YES ? edit_undo(u->edits, path, sizeof path, err, sizeof err) : 0;
-    if (a == ANSWER_YES && !rc) tell_of_undo(u, title, strstr(what, "removes the file") != NULL);
+    if (a == ANSWER_YES && !rc) {
+        tell_of_undo(u, title, strstr(what, "removes the file") != NULL);
+        event e = ev_begin("undone");
+        ev_str(&e, "path", title, 4000);
+        ev_end(u, &e);
+    }
     char line[PATH_MAX + 32];
     snprintf(line, sizeof line, "%s %s", a != ANSWER_YES ? "Not undone:" : rc ? "Undo" : "Reverted", title);
     view_settle(&u->v.e[card], line, a == ANSWER_YES && *err ? err : NULL, a != ANSWER_YES || rc, 0, 0, -1, "");
@@ -1051,6 +1293,7 @@ static int run_calls(ui *u, const char *refuse) {
         m->n_calls = (size_t)++k;
         if (!calls[k - 1].id || !calls[k - 1].name || !calls[k - 1].arguments) goto short_of_memory;
     }
+    save_pending(u);  // the reply with its calls is in the file before the first of them runs
     for (int k = 0; k < n; k++) {
         const chat_call *call = &calls[k];  // m moves when messages are added, its calls do not
         tool_outcome o;
@@ -1067,6 +1310,7 @@ static int run_calls(ui *u, const char *refuse) {
             tool_run(call->name, call->arguments, &env, &o);
         }
         add_card(u, &o);
+        log_new_changes(u);
         if (u->grants.n > grants) {
             char line[PATH_MAX + 120];
             snprintf(line, sizeof line, "The hidden folder %s/ is read without asking until you quit (secret files stay closed).",
@@ -1076,6 +1320,7 @@ static int run_calls(ui *u, const char *refuse) {
         chat_message *r = o.result ? keep(u, "tool", o.result, strlen(o.result)) : NULL;
         tool_outcome_free(&o);
         if (!r || !(r->tool_call_id = strdup(call->id))) goto short_of_memory;
+        save_pending(u);
     }
     return 0;
 short_of_memory:
@@ -1100,18 +1345,21 @@ static void send_message(ui *u) {
             show_output(u);
         } else if (!strcmp(u->input, "/changes")) {
             show_changes(u);
+        } else if (!strcmp(u->input, "/sessions")) {
+            show_sessions(u);
         } else if (!strcmp(u->input, "/undo")) {
             set_input(u, "");
             undo(u);
             return;
         } else {
-            note(u, TONE_WARN, "unknown command (/quit, /undo, /changes, /output, /theme)");
+            note(u, TONE_WARN, "unknown command (/quit, /undo, /changes, /sessions, /output, /theme)");
         }
         set_input(u, "");
         return;
     }
     send_notes(u);
     if (!keep(u, "user", u->input, u->len)) return;
+    save_pending(u);  // the notes about undone changes, and the message
     remember(u, u->input);
     view_add(&u->v, ENTRY_USER, u->input, u->len);
     set_input(u, "");
@@ -1168,6 +1416,7 @@ static void turn(ui *u) {
 
         // what the model said is part of the conversation; a turn without an answer is not
         const int answered = u->reply >= 0 && u->v.e[u->reply].len && keep_reply(u);
+        if (answered) save_pending(u);
         if (!answered && !rounds) forget_last(u);
         if (res.status == AG_CANCELLED)
             note(u, TONE_WARN, "(stopped)");
@@ -1181,6 +1430,148 @@ static void turn(ui *u) {
     u->streaming = 0;
     u->stop = 0;
     if (!u->quit) refresh(u);
+}
+
+// ---- a session taken up again
+
+typedef struct {
+    ui *u;
+    struct {
+        char id[64];
+        long entry;
+    } open[MAX_CALLS];  // the cards of calls that have no result yet
+    size_t n_open;
+} restoring;
+
+static void restore_event(void *user, yyjson_val *e) {
+    restoring *r = user;
+    ui *u = r->u;
+    const char *t = yyjson_get_str(yyjson_obj_get(e, "t"));
+    if (!strcmp(t, "msg")) {
+        const char *role = yyjson_get_str(yyjson_obj_get(e, "role")), *content = yyjson_get_str(yyjson_obj_get(e, "content"));
+        const char *lit = !role ? NULL : !strcmp(role, "user") ? "user" : !strcmp(role, "assistant") ? "assistant" : !strcmp(role, "tool") ? "tool" : NULL;
+        if (!lit) return;
+        if (!content) content = "";
+        chat_message *m = keep(u, lit, content, strlen(content));
+        if (!m) return;
+        const char *reasoning = yyjson_get_str(yyjson_obj_get(e, "reasoning")), *call_id = yyjson_get_str(yyjson_obj_get(e, "tool_call_id"));
+        if (reasoning) m->reasoning = strdup(reasoning);
+        if (call_id) m->tool_call_id = strdup(call_id);
+        yyjson_val *calls = yyjson_obj_get(e, "tool_calls");
+        const size_t n = yyjson_arr_size(calls);
+        if (n && (m->calls = calloc(n, sizeof *m->calls))) {
+            for (size_t i = 0; i < n; i++) {
+                yyjson_val *c = yyjson_arr_get(calls, i);
+                const char *id = yyjson_get_str(yyjson_obj_get(c, "id")), *name = yyjson_get_str(yyjson_obj_get(c, "name")),
+                           *arguments = yyjson_get_str(yyjson_obj_get(c, "arguments"));
+                m->calls[i].id = strdup(id ? id : "");
+                m->calls[i].name = strdup(name ? name : "");
+                m->calls[i].arguments = strdup(arguments ? arguments : "");
+                m->n_calls = i + 1;
+            }
+        }
+        // the screen
+        if (!strcmp(lit, "user")) {
+            if (strncmp(content, "[sluice-agent]", 14)) view_add(&u->v, ENTRY_USER, content, strlen(content));
+        } else if (!strcmp(lit, "assistant")) {
+            entry *th = reasoning && *reasoning ? view_add(&u->v, ENTRY_THOUGHT, reasoning, strlen(reasoning)) : NULL;
+            if (th) th->tokens = (int)(strlen(reasoning) / 4) + 1;
+            if (*content) view_add(&u->v, ENTRY_REPLY, content, strlen(content));
+            for (size_t i = 0; i < m->n_calls && r->n_open < MAX_CALLS; i++) {
+                char args[160], title[260];
+                short_of(m->calls[i].arguments, args, sizeof args);
+                snprintf(title, sizeof title, "%.60s %s", m->calls[i].name, args);
+                if (view_add_card(&u->v, title, NULL, 0, 0, 0, -1, "", 0)) {
+                    snprintf(r->open[r->n_open].id, sizeof r->open[0].id, "%s", m->calls[i].id);
+                    r->open[r->n_open++].entry = (long)u->v.n - 1;
+                }
+            }
+        } else if (call_id) {
+            for (size_t i = 0; i < r->n_open; i++) {
+                if (strcmp(r->open[i].id, call_id)) continue;
+                entry *card = &u->v.e[r->open[i].entry];
+                char *title = strdup(card->title ? card->title : "");
+                if (title) view_settle(card, title, NULL, !strncmp(content, "error: ", 7), 0, 0, -1, content);
+                free(title);
+                r->open[i] = r->open[--r->n_open];
+                break;
+            }
+        }
+    } else if (!strcmp(t, "pop")) {
+        if (u->n_talk) message_free(&u->talk[--u->n_talk]);
+    } else if (!strcmp(t, "ran")) {
+        void *grown = realloc(u->ran, (u->n_ran + 1) * sizeof *u->ran);
+        const char *how = yyjson_get_str(yyjson_obj_get(e, "how")), *line = yyjson_get_str(yyjson_obj_get(e, "line"));
+        if (!grown) return;
+        u->ran = grown;
+        u->ran[u->n_ran].when = (time_t)yyjson_get_sint(yyjson_obj_get(e, "time"));
+        snprintf(u->ran[u->n_ran].how, sizeof u->ran[u->n_ran].how, "%s", how ? how : "");
+        if ((u->ran[u->n_ran].line = strdup(line ? line : ""))) u->n_ran++;
+    } else if (!strcmp(t, "change")) {
+        void *grown = realloc(u->old, (u->n_old + 1) * sizeof *u->old);
+        const char *path = yyjson_get_str(yyjson_obj_get(e, "path")), *action = yyjson_get_str(yyjson_obj_get(e, "action"));
+        if (!grown || !path) return;
+        u->old = grown;
+        memset(&u->old[u->n_old], 0, sizeof *u->old);
+        snprintf(u->old[u->n_old].action, sizeof u->old[0].action, "%s", action ? action : "edit");
+        u->old[u->n_old].added = (size_t)yyjson_get_sint(yyjson_obj_get(e, "added"));
+        u->old[u->n_old].removed = (size_t)yyjson_get_sint(yyjson_obj_get(e, "removed"));
+        u->old[u->n_old].when = (time_t)yyjson_get_sint(yyjson_obj_get(e, "time"));
+        if ((u->old[u->n_old].path = strdup(path))) u->n_old++;
+    } else if (!strcmp(t, "undone")) {
+        const char *path = yyjson_get_str(yyjson_obj_get(e, "path"));
+        for (size_t i = u->n_old; path && i-- > 0;)
+            if (!u->old[i].undone && !strcmp(u->old[i].path, path)) {
+                u->old[i].undone = 1;
+                break;
+            }
+    }
+}
+
+// A reply that asked for calls, and a crash before their results: each call without one gets an answer that says so, so that the
+// conversation is whole again.
+static void close_calls(ui *u) {
+    size_t at = u->n_talk;
+    while (at-- > 0) {
+        if (!strcmp(u->talk[at].role, "tool")) continue;
+        if (strcmp(u->talk[at].role, "assistant") || !u->talk[at].n_calls) return;  // the calls (if any) were answered
+        break;
+    }
+    if (at >= u->n_talk) return;
+    const size_t asked = u->talk[at].n_calls;
+    for (size_t i = 0; i < asked; i++) {
+        const char *id = u->talk[at].calls[i].id;
+        int answered = 0;
+        for (size_t j = at + 1; j < u->n_talk; j++) answered |= u->talk[j].tool_call_id && !strcmp(u->talk[j].tool_call_id, id);
+        if (answered) continue;
+        static const char says[] = "error: the session was interrupted before this call finished: it was not run, or its result was lost";
+        chat_message *m = keep(u, "tool", says, sizeof says - 1);
+        if (m) m->tool_call_id = strdup(id);
+    }
+}
+
+static void restore(ui *u, const char *id) {
+    restoring r = {.u = u};
+    char err[400] = "";
+    const int n = session_replay(id, agent_project(), restore_event, &r, err, sizeof err);
+    if (n < 0) {
+        note(u, TONE_ERR, err);
+        return;
+    }
+    if (session_replay_skipped()) {
+        char said[300];
+        snprintf(said, sizeof said, "Session file %.60s.jsonl: %d line%s could not be read (a crash can cut the last one); skipped.", id,
+                 session_replay_skipped(), session_replay_skipped() == 1 ? "" : "s");
+        note(u, TONE_WARN, said);
+    }
+    u->n_saved = u->n_talk;  // all of that is in the file
+    close_calls(u);
+    char line[400];
+    snprintf(line, sizeof line, "Resumed session %s: %zu messages. Earlier changes can't be undone with /undo.", id, u->n_talk);
+    note(u, TONE_WARN, line);
+    if (u->n_talk && !strcmp(u->talk[u->n_talk - 1].role, "user"))
+        note(u, TONE_WARN, "The last message had no answer: it is still part of the conversation.");
+    u->v.follow = 1;
 }
 
 // Takes the alternate screen. The way back must be armed before: a signal may come at any moment from here on.
@@ -1218,6 +1609,16 @@ int ui_run(const ui_config *cfg) {
         note(&u, TONE_WARN, line);
     }
 
+    u.sess = cfg->session;
+    history_open(&u.hist, agent_project());
+    if (cfg->session_error) {
+        char line[700];
+        snprintf(line, sizeof line, "Session not saved: %s", cfg->session_error);
+        note(&u, TONE_WARN, line);
+    }
+    if (cfg->resume_id) restore(&u, cfg->resume_id);
+    save_pending(&u);  // what the restore added (the answers to calls that had none)
+
     term_init();
     const int slot = term_restore_register();
     // leave the alternate screen however the program ends: mouse reports off, cursor shown
@@ -1247,7 +1648,12 @@ int ui_run(const ui_config *cfg) {
     }
     term_restore();
 
-    while (u.n_talk) forget_last(&u);
+    while (u.n_talk) message_free(&u.talk[--u.n_talk]);  // the file keeps all of it
+    session_close(u.sess);
+    for (size_t i = 0; i < u.n_old; i++) free(u.old[i].path);
+    free(u.old);
+    free(u.hs.draft);
+    history_free(&u.hist);
     free(u.tools);
     free(u.undone);
     for (size_t i = 0; i < u.n_ran; i++) free(u.ran[i].line);
@@ -1256,8 +1662,6 @@ int ui_run(const ui_config *cfg) {
     if (u.edits) edit_session_close(u.edits);
     close_modal(&u);
     free(u.talk);
-    for (size_t i = 0; i < u.n_history; i++) free(u.history[i]);
-    free(u.history);
     free(u.input);
     view_free(&u.v);
     return 0;

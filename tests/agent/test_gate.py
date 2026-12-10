@@ -259,12 +259,15 @@ def main():
         s.sees("No file has been changed")
         s.send("q")
         s.until(lambda sc: "No file has been changed" not in sc.text(), "q closes the list")
-        ask(s, "new")
-        s.send("a")
-        s.sees("done after 1 results")
-        ask(s, "edit")
-        s.send("a")
-        s.sees("done after 1 results")
+        for word in ("new", "edit"):
+            before = len(server.requests)
+            ask(s, word)
+            s.send("a")
+            # The text "done after 1 results" of the turn before is still on the screen, so it says nothing: the turn is over when
+            # the server has had its two requests and the box is free again. A message sent earlier would be taken while the turn
+            # is ending, and the box keeps what it holds.
+            s.until(lambda sc: len(server.requests) >= before + 2 and "Ctrl+C stop" not in sc.text()
+                    and "Waiting for your answer" not in sc.text() and "done after 1 results" in sc.text(), "the turn is over")
         s.send("/changes\r")
         sc = s.sees("q back")
         check(re.search(r"created +fresh.txt +\+2 -0 +\d\d:\d\d:\d\d", sc.text())

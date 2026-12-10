@@ -6,11 +6,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dirent.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include "endpoint.h"
+#include "history.h"
 #include "prompt.h"
+#include "session.h"
 #include "request.h"
 #include "sse.h"
 #include "yyjson.h"
@@ -354,6 +358,311 @@ static void test_prompt(const char *models, const char *scratch) {
     CHECK(!body);  // text that is not UTF-8 is never sent
 }
 
+static void rm_rf(const char *path) {
+    char cmd[1500];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", path);
+    CHECK(system(cmd) == 0);
+}
+
+static int mode_of(const char *path) {
+    struct stat st;
+    return stat(path, &st) ? -1 : (int)(st.st_mode & 0777);
+}
+
+static char order[400], seen_text[2000];
+
+static void session_event_to_text(void *user, yyjson_val *e) {
+    (void)user;
+    strcat(order, yyjson_get_str(yyjson_obj_get(e, "t")));
+    strcat(order, ",");
+    if (yyjson_equals_str(yyjson_obj_get(e, "t"), "msg") && yyjson_equals_str(yyjson_obj_get(e, "role"), "assistant")) {
+        yyjson_val *call = yyjson_arr_get(yyjson_obj_get(e, "tool_calls"), 0);
+        snprintf(seen_text, sizeof seen_text, "%s|%s|%s|%s|%s", yyjson_get_str(yyjson_obj_get(e, "content")),
+                 yyjson_get_str(yyjson_obj_get(e, "reasoning")), yyjson_get_str(yyjson_obj_get(call, "id")),
+                 yyjson_get_str(yyjson_obj_get(call, "name")), yyjson_get_str(yyjson_obj_get(call, "arguments")));
+    }
+}
+
+static void test_session(const char *scratch) {
+    char state[1100], proj[1100], err[400], dir[1300], path[1500];
+    snprintf(state, sizeof state, "%s.state", scratch);
+    snprintf(proj, sizeof proj, "%s.proj", scratch);
+    rm_rf(state);
+    rm_rf(proj);
+    CHECK(!mkdir(state, 0755) && !mkdir(proj, 0755));
+    setenv("XDG_STATE_HOME", state, 1);
+
+    session *s = session_new(proj, "m1", "/x/default.prompt", err, sizeof err);
+    if (!CHECK(s)) {
+        printf("  %s\n", err);
+        return;
+    }
+    char id[SESSION_ID_MAX];
+    snprintf(id, sizeof id, "%s", session_id(s));
+    snprintf(dir, sizeof dir, "%s/sluice/agent/sessions", state);
+    snprintf(path, sizeof path, "%s/%s.jsonl", dir, id);
+    CHECK(mode_of(dir) == 0700 && mode_of(path) == 0600);
+    char parent[1300];
+    snprintf(parent, sizeof parent, "%s/sluice/agent", state);
+    CHECK(mode_of(parent) == 0700);
+    chat_message user = {.role = "user", .content = "first prompt\nsecond line"};
+    chat_call call = {.id = "c1", .name = "read_file", .arguments = "{\"path\":\"a\"}"};
+    chat_message assistant = {.role = "assistant", .content = "ok", .reasoning = "think", .calls = &call, .n_calls = 1};
+    chat_message tool = {.role = "tool", .content = "result", .tool_call_id = "c1"};
+    CHECK(!session_log_message(s, &user) && !session_log_message(s, &assistant) && !session_log_message(s, &tool));
+    CHECK(!session_log(s, "{\"t\":\"pop\"}"));
+    session_close(s);
+
+    *order = 0;
+    CHECK(session_replay(id, proj, session_event_to_text, NULL, err, sizeof err) == 5 && !strcmp(order, "start,msg,msg,msg,pop,"));
+    CHECK(!strcmp(seen_text, "ok|think|c1|read_file|{\"path\":\"a\"}"));
+    session_info *v = NULL;
+    size_t n = 0;
+    CHECK(!session_list(proj, &v, &n) && n == 1 && !strcmp(v[0].id, id) && !strcmp(v[0].first, "first prompt") && v[0].turns == 1 &&
+          !strcmp(v[0].model, "m1") && v[0].when > 1000000000);
+    session_list_free(v, n);
+    char latest[SESSION_ID_MAX];
+    CHECK(!session_latest(proj, latest, sizeof latest, err, sizeof err) && !strcmp(latest, id));
+
+    // another project's session is not this project's
+    CHECK(session_replay(id, "/elsewhere", session_event_to_text, NULL, err, sizeof err) == -1 && strstr(err, "another project"));
+    CHECK(!session_reopen(id, "/elsewhere", err, sizeof err) && strstr(err, "another project"));
+    CHECK(!session_list("/elsewhere", &v, &n) && n == 0);
+    session_list_free(v, n);
+    CHECK(session_latest("/elsewhere", latest, sizeof latest, err, sizeof err) == -1 && strstr(err, "no session"));
+    // names that are no session
+    CHECK(session_replay("nope", proj, session_event_to_text, NULL, err, sizeof err) == -1 && strstr(err, "nope"));
+    CHECK(session_replay("../x", proj, session_event_to_text, NULL, err, sizeof err) == -1);
+    CHECK(!session_reopen("a/b", proj, err, sizeof err));
+
+    // a crash cuts the last line: it is skipped, and what is added later is not glued to it
+    FILE *f = fopen(path, "a");
+    CHECK(f && fputs("{\"t\":\"msg\",\"role\":\"us", f) >= 0 && !fclose(f));
+    *order = 0;
+    CHECK(session_replay(id, proj, session_event_to_text, NULL, err, sizeof err) == 5 && session_replay_skipped() == 1);
+    // a file and folders that were made loose are made private again when the session is taken up
+    CHECK(!chmod(path, 0644) && !chmod(dir, 0755) && !chmod(parent, 0755));
+    s = session_reopen(id, proj, err, sizeof err);
+    if (CHECK(s)) {
+        CHECK(!strcmp(session_id(s), id) && !session_log(s, "{\"t\":\"pop\"}"));
+        session_close(s);
+        CHECK(mode_of(path) == 0600 && mode_of(dir) == 0700);
+    }
+    CHECK(mode_of(parent) == 0700);  // the folder above the sessions is ours too
+    *order = 0;
+    CHECK(session_replay(id, proj, session_event_to_text, NULL, err, sizeof err) == 6 && !strcmp(order, "start,msg,msg,msg,pop,pop,"));
+
+    // a second project has its own list
+    char proj2[1200];
+    snprintf(proj2, sizeof proj2, "%s2", proj);
+    CHECK(!mkdir(proj2, 0755));
+    s = session_new(proj2, "m2", "built-in", err, sizeof err);
+    CHECK(s);
+    session_close(s);
+    CHECK(!session_list(proj, &v, &n) && n == 1);
+    session_list_free(v, n);
+
+    // an id is a name, not a path: it cannot reach a file outside the folder of the sessions
+    snprintf(path, sizeof path, "%s/a", dir);
+    CHECK(!mkdir(path, 0755));
+    snprintf(path, sizeof path, "%s/../outside.jsonl", dir);
+    f = fopen(path, "w");
+    CHECK(f && fprintf(f, "{\"t\":\"start\",\"v\":1,\"time\":1,\"project\":\"%s\"}\n", proj) > 0 && !fclose(f));
+    CHECK(session_replay("a/../../outside", proj, session_event_to_text, NULL, err, sizeof err) == -1);
+    CHECK(!session_reopen("a/../../outside", proj, err, sizeof err));
+
+    // the notes of the program are no prompts; the list is the oldest first; the latest is the newest
+    char proj3[1300];
+    snprintf(proj3, sizeof proj3, "%s3", proj);
+    CHECK(!mkdir(proj3, 0755));
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/%s-000000-0001.jsonl", dir, i ? "20200101" : "20190101");
+        f = fopen(path, "w");
+        CHECK(f && fprintf(f, "{\"t\":\"start\",\"v\":1,\"time\":1,\"project\":\"%s\"}\n{\"t\":\"msg\",\"role\":\"user\",\"content\":\"old\"}\n", proj3) > 0 && !fclose(f));
+    }
+    s = session_new(proj3, "m3", "built-in", err, sizeof err);
+    if (CHECK(s)) {
+        chat_message note = {.role = "user", .content = "[sluice-agent] The user undid a change: x."};
+        chat_message real = {.role = "user", .content = "real prompt"};
+        CHECK(!session_log_message(s, &note) && !session_log_message(s, &real) && !session_log_message(s, &note));
+        snprintf(latest, sizeof latest, "%s", session_id(s));
+        session_close(s);
+        CHECK(!session_list(proj3, &v, &n) && n == 3 && !strcmp(v[0].id, "20190101-000000-0001") && !strcmp(v[1].id, "20200101-000000-0001") &&
+              !strcmp(v[2].id, latest) && v[2].turns == 1 && !strcmp(v[2].first, "real prompt"));
+        session_list_free(v, n);
+        char got[SESSION_ID_MAX];
+        CHECK(!session_latest(proj3, got, sizeof got, err, sizeof err) && !strcmp(got, latest));
+    }
+    rm_rf(proj3);
+
+    // the state folder is not inside the project
+    char inside[1300];
+    snprintf(inside, sizeof inside, "%s/state", proj);
+    CHECK(!mkdir(inside, 0755));
+    setenv("XDG_STATE_HOME", inside, 1);
+    s = session_new(proj, "m1", "built-in", err, sizeof err);
+    CHECK(!s && strstr(err, "inside the project"));
+    snprintf(path, sizeof path, "%s/sluice", inside);
+    CHECK(access(path, F_OK) != 0);
+    // a link does not hide the project: the state folder is judged by where it leads
+    char real_in[1300], link[1300];
+    snprintf(real_in, sizeof real_in, "%s/real", proj);
+    snprintf(link, sizeof link, "%s.link", scratch);
+    unlink(link);
+    CHECK(!mkdir(real_in, 0755) && !symlink(real_in, link));
+    setenv("XDG_STATE_HOME", link, 1);
+    s = session_new(proj, "m1", "built-in", err, sizeof err);
+    CHECK(!s && strstr(err, "inside the project"));
+    snprintf(path, sizeof path, "%s/sluice", real_in);
+    CHECK(access(path, F_OK) != 0);
+    unlink(link);
+    // ... also when only the folder of the sessions, or of the history, is a link into the project
+    char state4[1300], agent4[1400];
+    snprintf(state4, sizeof state4, "%s.state4", scratch);
+    rm_rf(state4);
+    snprintf(agent4, sizeof agent4, "%s/sluice", state4);
+    CHECK(!mkdir(state4, 0755) && !mkdir(agent4, 0700));
+    strcat(agent4, "/agent");
+    CHECK(!mkdir(agent4, 0700));
+    snprintf(path, sizeof path, "%s/sessions", agent4);
+    CHECK(!symlink(real_in, path));
+    snprintf(path, sizeof path, "%s/history", agent4);
+    CHECK(!symlink(real_in, path));
+    setenv("XDG_STATE_HOME", state4, 1);
+    s = session_new(proj, "m1", "built-in", err, sizeof err);
+    CHECK(!s && strstr(err, "inside the project"));
+    input_history ih;
+    history_open(&ih, proj);
+    CHECK(*ih.path && history_add(&ih, "a secret typed") == -1);
+    history_free(&ih);
+    DIR *held = opendir(real_in);
+    int entries = 0;
+    for (struct dirent *de; held && (de = readdir(held));) entries += strcmp(de->d_name, ".") && strcmp(de->d_name, "..");
+    if (held) closedir(held);
+    CHECK(held && entries == 0);  // nothing was written in the project
+    rm_rf(state4);
+    // the project inside the state folder is refused too: sessions beside it would be as near as inside it
+    char state5[1300], pin[1500], pin2[1500];
+    snprintf(state5, sizeof state5, "%s.state5", scratch);
+    rm_rf(state5);
+    snprintf(pin, sizeof pin, "%s/sluice", state5);
+    CHECK(!mkdir(state5, 0755) && !mkdir(pin, 0700));
+    strcat(pin, "/agent");
+    CHECK(!mkdir(pin, 0700));
+    snprintf(pin2, sizeof pin2, "%s/history", pin);
+    CHECK(!mkdir(pin2, 0700));
+    strcat(pin2, "/proj");
+    CHECK(!mkdir(pin2, 0755));
+    strcat(pin, "/sessions");
+    CHECK(!mkdir(pin, 0700));
+    strcat(pin, "/proj");
+    CHECK(!mkdir(pin, 0755));
+    setenv("XDG_STATE_HOME", state5, 1);
+    s = session_new(pin, "m1", "built-in", err, sizeof err);
+    CHECK(!s && strstr(err, "project is inside the state folder"));
+    history_open(&ih, pin2);
+    CHECK(*ih.path && history_add(&ih, "typed") == -1);
+    history_free(&ih);
+    rm_rf(state5);
+    // the state folder falls back to HOME
+    unsetenv("XDG_STATE_HOME");
+    char home[1300], was[1300];
+    snprintf(home, sizeof home, "%s.home", scratch);
+    rm_rf(home);
+    CHECK(!mkdir(home, 0755));
+    snprintf(was, sizeof was, "%s", getenv("HOME") ? getenv("HOME") : "");
+    setenv("HOME", home, 1);
+    char got[1300];
+    CHECK(!agent_state_dir(got, sizeof got, err, sizeof err));
+    snprintf(path, sizeof path, "%s/.local/state/sluice/agent", home);
+    CHECK(!strcmp(got, path));
+    setenv("HOME", was, 1);
+    setenv("XDG_STATE_HOME", state, 1);
+    rm_rf(home);
+    rm_rf(proj);
+    rm_rf(proj2);
+}
+
+static void test_history(const char *scratch) {
+    char state[1100], dir[4300];
+    snprintf(state, sizeof state, "%s.hstate", scratch);
+    rm_rf(state);
+    CHECK(!mkdir(state, 0755));
+    setenv("XDG_STATE_HOME", state, 1);
+    char pp[1200], qq[1200];
+    snprintf(pp, sizeof pp, "%s.hp", scratch);
+    snprintf(qq, sizeof qq, "%s.hq", scratch);
+    rm_rf(pp);
+    rm_rf(qq);
+    CHECK(!mkdir(pp, 0755) && !mkdir(qq, 0755));
+    input_history h;
+    history_open(&h, pp);
+    CHECK(h.n == 0);
+    if (!CHECK(*h.path)) return;  // no place for the file: nothing more to look at
+    CHECK(!history_add(&h, "one") && !history_add(&h, "two\nlines \"quoted\"\t\xc3\xa9") && !history_add(&h, "three") && h.n == 3);
+    CHECK(mode_of(h.path) == 0600);
+    snprintf(dir, sizeof dir, "%s", h.path);
+    *strrchr(dir, '/') = 0;
+    CHECK(mode_of(dir) == 0700);
+    CHECK(!history_add(&h, "one") && h.n == 3 && !strcmp(h.v[2], "one") && !strcmp(h.v[0], "two\nlines \"quoted\"\t\xc3\xa9"));
+    CHECK(!history_add(&h, "") && !history_add(&h, " \n\t") && h.n == 3);
+    history_free(&h);
+    history_open(&h, pp);
+    CHECK(h.n == 3 && !strcmp(h.v[0], "two\nlines \"quoted\"\t\xc3\xa9") && !strcmp(h.v[1], "three") && !strcmp(h.v[2], "one"));
+    // the file is made 0600 whatever it was
+    CHECK(!chmod(h.path, 0644) && !history_add(&h, "four") && mode_of(h.path) == 0600);
+    // at most 500: the oldest go
+    for (int i = 0; i < 600; i++) {
+        char t[20];
+        snprintf(t, sizeof t, "n%d", i);
+        CHECK(!history_add(&h, t) || i < 0);
+    }
+    CHECK(h.n == HISTORY_MAX && !strcmp(h.v[HISTORY_MAX - 1], "n599") && !strcmp(h.v[0], "n100"));
+    history_free(&h);
+    history_open(&h, pp);
+    CHECK(h.n == HISTORY_MAX && !strcmp(h.v[0], "n100"));
+    // lines that are no input are skipped
+    FILE *f = fopen(h.path, "a");
+    CHECK(f && fputs("not json\n42\n{\"a\":1}\n\"cut", f) >= 0 && !fclose(f));
+    history_free(&h);
+    history_open(&h, pp);
+    CHECK(h.n == HISTORY_MAX);
+    CHECK(!history_add(&h, "after the damage"));
+    history_free(&h);
+    history_open(&h, pp);
+    CHECK(h.n == HISTORY_MAX && !strcmp(h.v[HISTORY_MAX - 1], "after the damage"));
+    // an input that is too long is walked, not kept
+    char *big = malloc(HISTORY_ENTRY_MAX + 2);
+    if (CHECK(big)) {
+        memset(big, 'x', HISTORY_ENTRY_MAX + 1);
+        big[HISTORY_ENTRY_MAX + 1] = 0;
+        CHECK(!history_add(&h, big) && !strcmp(h.v[h.n - 1], big));
+        history_free(&h);
+        history_open(&h, pp);
+        CHECK(!strcmp(h.v[h.n - 1], "after the damage"));
+    }
+    free(big);
+    history_free(&h);
+    // another project has its own
+    history_open(&h, qq);
+    CHECK(h.n == 0);
+    // a long input that is added to a list that is not full is walked, and not kept either
+    char *big2 = malloc(HISTORY_ENTRY_MAX + 2);
+    if (CHECK(big2)) {
+        memset(big2, 'y', HISTORY_ENTRY_MAX + 1);
+        big2[HISTORY_ENTRY_MAX + 1] = 0;
+        CHECK(!history_add(&h, "small") && !history_add(&h, big2) && h.n == 2);
+        history_free(&h);
+        history_open(&h, qq);
+        CHECK(h.n == 1 && !strcmp(h.v[0], "small"));
+    }
+    free(big2);
+    history_free(&h);
+    rm_rf(state);
+    rm_rf(pp);
+    rm_rf(qq);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     test_sse();
@@ -361,6 +670,8 @@ int main(int argc, char **argv) {
     test_urls();
     test_request(argv[1], argv[2]);
     test_prompt(argv[1], argv[2]);
+    test_session(argv[2]);
+    test_history(argv[2]);
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

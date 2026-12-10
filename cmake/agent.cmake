@@ -39,6 +39,7 @@ set_source_files_properties(src/agent/prompt.c PROPERTIES COMPILE_DEFINITIONS
 add_library(sluice_agent_core STATIC src/agent/sse.c src/agent/endpoint.c src/agent/client.c src/agent/request.c
     src/agent/diff.c src/agent/edit.c
     src/agent/command.c src/agent/run.c src/agent/prompt.c ${CMAKE_CURRENT_BINARY_DIR}/agent_default_prompt.c
+    src/agent/session.c src/agent/history.c
     src/agent/screen.c src/agent/toolrun.c)
 target_include_directories(sluice_agent_core PUBLIC src/agent)
 target_compile_options(sluice_agent_core PRIVATE -Wall -Wextra -Wshadow)
@@ -125,6 +126,10 @@ if(SLUICE_AGENT_PYTHON)
     add_test(NAME agent_tools COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_tools.py
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_tools_work)
     set_tests_properties(agent_tools PROPERTIES TIMEOUT 120)
+    # sessions and the input history
+    add_test(NAME agent_session COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_session.py $<TARGET_FILE:sluice-agent>
+        $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_session_work)
+    set_tests_properties(agent_session PROPERTIES TIMEOUT 300)
     # the system prompt: its file, the lookup, the note, the refusals
     add_test(NAME agent_prompt COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_prompt.py $<TARGET_FILE:sluice-agent>
         $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_prompt_work ${CMAKE_SOURCE_DIR}/src/agent/models)
@@ -144,7 +149,7 @@ if(SLUICE_AGENT_PYTHON)
         set_tests_properties(agent_mux_${_mux} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endforeach()
 else()
-    foreach(_t agent_client agent_ui agent_tools agent_gate agent_prompt agent_cmd agent_mux_tmux agent_mux_screen)
+    foreach(_t agent_client agent_ui agent_tools agent_gate agent_prompt agent_session agent_cmd agent_mux_tmux agent_mux_screen)
         add_test(NAME ${_t} COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: python3 was not found when cmake ran")
         set_tests_properties(${_t} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
     endforeach()
@@ -155,8 +160,11 @@ endif()
 # (its first line is text before [system]), so that a test that reads the home folder's config fails instead of passing by chance.
 set(_agent_home ${CMAKE_BINARY_DIR}/agent-test-home)
 set(_agent_xdg ${CMAKE_BINARY_DIR}/agent-test-xdg)
-file(REMOVE_RECURSE ${_agent_home} ${_agent_xdg})
-file(MAKE_DIRECTORY ${_agent_xdg} ${_agent_home}/.config/sluice/agent)
+set(_agent_state ${CMAKE_BINARY_DIR}/agent-test-state)  # holds two decoy files that no test may touch or add to
+file(REMOVE_RECURSE ${_agent_home} ${_agent_xdg} ${_agent_state})
+file(MAKE_DIRECTORY ${_agent_xdg} ${_agent_home}/.config/sluice/agent ${_agent_state}/sluice/agent/sessions ${_agent_state}/sluice/agent/history)
+file(WRITE ${_agent_state}/sluice/agent/sessions/DECOY.jsonl "DECOY: the user's own sessions\n")
+file(WRITE ${_agent_state}/sluice/agent/history/DECOY.jsonl "DECOY: the user's own input history\n")
 foreach(_f default scripted)
     file(WRITE ${_agent_home}/.config/sluice/agent/${_f}.prompt "DECOY: no prompt\n[system]\nThe user's own folder was read by a test.\n")
 endforeach()
@@ -168,11 +176,16 @@ set_tests_properties(agent_nopython PROPERTIES TIMEOUT 120)
 
 # the check that every agent test is isolated
 add_test(NAME agent_isolation COMMAND ${CMAKE_COMMAND} -DBUILD=${CMAKE_BINARY_DIR} -DCTEST=${CMAKE_CTEST_COMMAND}
-    -DHOME=${_agent_home} -DXDG=${_agent_xdg} -P ${CMAKE_SOURCE_DIR}/tests/agent/test_isolation.cmake)
+    -DHOME=${_agent_home} -DXDG=${_agent_xdg} -DSTATE=${_agent_state} -P ${CMAKE_SOURCE_DIR}/tests/agent/test_isolation.cmake)
 set_tests_properties(agent_isolation PROPERTIES TIMEOUT 60)
 
 # Every test of the agent gets the isolated folders. A new test is added to this list; test_isolation.cmake fails if one is missing.
 foreach(_t agent_unit agent_edit agent_grant agent_screen agent_command agent_fuzz_replay_client agent_client agent_ui
-        agent_tools agent_gate agent_prompt agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_isolation)
-    set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT HOME=${_agent_home} XDG_CONFIG_HOME=${_agent_xdg})
+        agent_tools agent_gate agent_prompt agent_session agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_isolation)
+    set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT HOME=${_agent_home} XDG_CONFIG_HOME=${_agent_xdg} XDG_STATE_HOME=${_agent_state})
+    if(NOT _t STREQUAL agent_isolation)
+        list(APPEND _agent_others ${_t})
+    endif()
 endforeach()
+# the check of the isolation runs last: it also sees that nothing was written to the decoy state folder
+set_tests_properties(agent_isolation PROPERTIES DEPENDS "${_agent_others}")

@@ -83,7 +83,9 @@ class Session:
         self.out = b""
         base = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "COLORTERM", "COLORFGBG", "LC_ALL",
                                                                  "LC_CTYPE", "SLUICE_AGENT_THEME")}
-        base.update(TERM="xterm", LANG="C.UTF-8")
+        Session.count = getattr(Session, "count", 0) + 1
+        base.update(TERM="xterm", LANG="C.UTF-8", XDG_STATE_HOME="%s/session-state-%d" % (WORK, Session.count))  # one for each session
+
         base.update(env or {})
         self.p = subprocess.Popen([AGENT, *args], stdin=self.slave, stdout=self.slave, stderr=self.slave,
                                   env=base, start_new_session=True,

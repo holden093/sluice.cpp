@@ -197,11 +197,16 @@ static int model_file_name(const char *model) {
     return 1;
 }
 
+static char source[4400] = "built-in";
+
+const char *agent_prompt_source(void) { return source; }
+
 int agent_prompt_load(const char *model, const char *file, char **out, char *note, size_t notn, char *err, size_t errn) {
     if (notn) *note = 0;
     *out = NULL;
     if (file) {
         const int rc = read_one(file, out, err, errn);
+        if (rc == 1) snprintf(source, sizeof source, "%s", file);
         if (rc == 0) snprintf(err, errn, "cannot read the prompt file %.300s: %s", file, strerror(ENOENT));
         return rc == 1 ? 0 : -1;
     }
@@ -212,6 +217,7 @@ int agent_prompt_load(const char *model, const char *file, char **out, char *not
             char path[4400];
             snprintf(path, sizeof path, "%.4000s/%.220s.prompt", dirs[i], pass ? "default" : model);
             const int rc = read_one(path, out, err, errn);
+            if (rc == 1) snprintf(source, sizeof source, "%s", path);
             if (rc) return rc == 1 ? 0 : -1;
         }
     *out = strdup(agent_prompt_builtin());

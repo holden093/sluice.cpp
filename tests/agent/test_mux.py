@@ -1,7 +1,9 @@
 """The chat screen inside tmux or GNU screen, in detached sessions, against the stand-in server.
 Usage: test_mux.py AGENT SERVER WORK tmux|screen [CAPTURES]. Exit 77 (skipped) if that program is not there."""
 import fcntl
+import atexit
 import os
+import tempfile
 import pty
 import re
 import select
@@ -15,6 +17,9 @@ import threading
 import time
 
 AGENT, SERVER, WORK = (os.path.abspath(a) for a in sys.argv[1:4])
+# Unix sockets of tmux and screen go in a short folder of their own: their path is at most 107 bytes, and WORK is often longer
+SOCKDIR = tempfile.mkdtemp(prefix="sa-", dir=os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+atexit.register(shutil.rmtree, SOCKDIR, True)
 WHICH = sys.argv[4]
 CAPTURES = sys.argv[5] if len(sys.argv) > 5 else None
 DARK_256, DARK_TRUE = b"48;5;233", b"48;2;20;22;25"
@@ -83,7 +88,7 @@ exec sleep 60
 
 def command(name, port, colorterm=None):
     env = ["env", "-u", "NO_COLOR", "-u", "COLORTERM", "-u", "COLORFGBG", "-u", "LC_ALL", "-u", "LC_CTYPE",
-           "-u", "SLUICE_AGENT_THEME", "LANG=C.UTF-8"]
+           "-u", "SLUICE_AGENT_THEME", "LANG=C.UTF-8", "XDG_STATE_HOME=" + WORK + "/state"]
     if colorterm:
         env.append("COLORTERM=" + colorterm)
     return ["sh", WORK + "/run.sh", WORK + "/" + name, *env, AGENT, "--url", "http://127.0.0.1:%d" % port,
@@ -99,7 +104,7 @@ def modes_back(name):
 
 class Tmux:
     def __init__(self):
-        self.sock = WORK + "/tm"
+        self.sock = SOCKDIR + "/tm"
         with open(WORK + "/tmux.conf", "w") as f:
             f.write("set -g default-terminal tmux-256color\n")
 
@@ -203,11 +208,11 @@ def tmux(port):
 
 class Screen:
     def __init__(self):
-        os.makedirs(WORK + "/scr", mode=0o700, exist_ok=True)
-        os.chmod(WORK + "/scr", 0o700)
+        os.makedirs(SOCKDIR + "/scr", mode=0o700, exist_ok=True)
+        os.chmod(SOCKDIR + "/scr", 0o700)
         with open(WORK + "/screenrc", "w") as f:
             f.write("term screen-256color\naltscreen on\ndefutf8 on\nlogfile %s/screen.log\nlogfile flush 0\n" % WORK)
-        self.env = dict(os.environ, SCREENDIR=WORK + "/scr", LANG="C.UTF-8")
+        self.env = dict(os.environ, SCREENDIR=SOCKDIR + "/scr", LANG="C.UTF-8")
 
     def run(self, *args):
         p = subprocess.run(["screen", "-S", "agent", *args], capture_output=True, timeout=20, env=self.env, cwd=WORK)

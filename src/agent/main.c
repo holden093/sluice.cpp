@@ -12,6 +12,7 @@
 #include "paths.h"
 #include "prompt.h"
 #include "run.h"
+#include "session.h"
 #include "screen.h"
 #include "toolrun.h"
 #include "request.h"
@@ -40,6 +41,7 @@ static const char usage[] =
     "  --allow-remote        permit an address outside this machine and the local network (not encrypted)\n"
     "  --api-key-file FILE   the server's API key, from the first line of FILE (TCP only)\n"
     "  --model NAME          the model to ask for (default sluice)\n"
+    "  --resume [ID]         go on with the latest session of this project, or with the session ID (see /sessions)\n"
     "  --settings FILE       per-model settings (the format of sluice's profiles)\n"
     "  --prompt FILE         the system prompt (default: MODEL.prompt, else default.prompt, else the built-in one)\n"
     "  --max-tokens N        the longest reply\n"
@@ -192,7 +194,7 @@ static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
 
 int main(int argc, char **argv) {
     run_helper(argc, argv);  // inside a command's sandbox, where the program is started once more
-    const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL, *prompt_file = NULL;
+    const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL, *prompt_file = NULL, *resume = NULL;
     long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT, delay = APPROVAL_DELAY_MS;
     const char *delay_text = getenv("SLUICE_AGENT_APPROVAL_DELAY");
     long seconds = RUN_TIMEOUT_S;
@@ -217,6 +219,10 @@ int main(int argc, char **argv) {
             if (++i == argc) return wrong("a value is missing after ", k);
             char why[600];
             if (run_home_read(argv[i], why, sizeof why)) return wrong(why, "");
+            continue;
+        }
+        if (!strcmp(k, "--resume")) {  // with an id if one follows
+            resume = i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : "";
             continue;
         }
         if (!strcmp(k, "--ascii")) {
@@ -273,6 +279,7 @@ int main(int argc, char **argv) {
         }
         p += len + (p[len] == ':');
     }
+    if (resume && prompt) return wrong("--resume goes with the chat screen, not with --once", "");
     if (!theme_known(theme)) return wrong("the theme must be dark, light or auto, not ", theme);
     if (!prompt) {
         const char *term = getenv("TERM");
@@ -303,11 +310,34 @@ int main(int argc, char **argv) {
     }
     signal(SIGPIPE, SIG_IGN);
     if (!prompt) {
-        if (agent_project_set(project, err, sizeof err)) return wrong(err, "");
+        if (agent_project_set(project, err, sizeof err)) {
+            free(system);
+            settings_free(&st);
+            return wrong(err, "");
+        }
         char path[4200];
         snprintf(path, sizeof path, "%s/AGENTS.md", agent_project());
         struct stat sb;
         const int there = !lstat(path, &sb);
+        // the conversation is saved as it goes; --resume takes an earlier one up again
+        session *sess = NULL;
+        char resume_id[SESSION_ID_MAX] = "", session_error[600] = "";
+        if (resume) {
+            if (*resume) {
+                snprintf(resume_id, sizeof resume_id, "%s", resume);
+            } else if (session_latest(agent_project(), resume_id, sizeof resume_id, err, sizeof err)) {
+                free(system);
+                settings_free(&st);
+                return wrong(err, "");
+            }
+            if (!(sess = session_reopen(resume_id, agent_project(), err, sizeof err))) {
+                free(system);
+                settings_free(&st);
+                return wrong(err, "");
+            }
+        } else if (!(sess = session_new(agent_project(), model, agent_prompt_source(), session_error, sizeof session_error))) {
+            if (!*session_error) snprintf(session_error, sizeof session_error, "no reason given");
+        }
         *err = 0;
         allowlist *rules = allowlist_load(err, sizeof err);
         const ui_config cfg = {.ep = &ep, .api_key = key_file ? key : NULL, .model = model, .st = &st, .max_tokens = max_tokens,
@@ -321,6 +351,9 @@ int main(int argc, char **argv) {
                                .allow = rules,
                                .command_seconds = (int)seconds,
                                .system = system,
+                               .session = sess,
+                               .session_error = *session_error ? session_error : NULL,
+                               .resume_id = *resume_id ? resume_id : NULL,
                                .prompt_note = *prompt_note ? prompt_note : NULL};
         const int rc = ui_run(&cfg);
         allowlist_free(rules);

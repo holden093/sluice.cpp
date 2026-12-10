@@ -26,6 +26,9 @@ typedef struct {
     const allowlist *allow;   // the commands that run without asking, or NULL
     int command_seconds;      // the time limit of a command
     const char *system;       // the system prompt, sent first in every request, or NULL
+    struct session *session;  // where the conversation is saved (taken over), or NULL
+    const char *session_error;  // why there is none
+    const char *resume_id;    // the session to restore the conversation from (the one in session), or NULL
     const char *prompt_note;  // one line to show at the start about where the prompt came from, or NULL
 } ui_config;
 

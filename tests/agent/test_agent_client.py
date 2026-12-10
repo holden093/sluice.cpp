@@ -2,6 +2,9 @@
 a small server of this file for what the stand-in does not send. Usage: test_agent_client.py AGENT SERVER WORK MODELS"""
 import json
 import os
+import tempfile
+import shutil
+import atexit
 import pty
 import select
 import signal
@@ -219,7 +222,9 @@ def main():
     global AGENT, SERVER, MODELS
     AGENT, SERVER, work, MODELS = (os.path.abspath(a) for a in sys.argv[1:5])
     os.makedirs(work, exist_ok=True)
-    runtime = work + "/run"
+    # the socket's path is at most 107 bytes: a short folder of its own, not the work folder (often a long build path)
+    runtime = tempfile.mkdtemp(prefix="sa-", dir=os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    atexit.register(shutil.rmtree, runtime, True)
     os.makedirs(runtime + "/sluice", mode=0o700, exist_ok=True)
     sock = runtime + "/sluice/server.sock"
     key = work + "/key"
