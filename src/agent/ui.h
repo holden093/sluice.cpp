@@ -26,6 +26,10 @@ typedef struct {
     const allowlist *allow;   // the commands that run without asking, or NULL
     int command_seconds;      // the time limit of a command
     const char *system;       // the system prompt, sent first in every request, or NULL
+    int compact_keep;         // turns kept as they are by /compact
+    int compact_at;           // the share of the context (percent) at which /compact is offered; 0: never
+    long context_tokens;      // the context in tokens as set by the user, or 0: the server's model list says
+    const char *compact_instruction;  // the text sent with the conversation to have it summarised
     struct session *session;  // where the conversation is saved (taken over), or NULL
     const char *session_error;  // why there is none
     const char *resume_id;    // the session to restore the conversation from (the one in session), or NULL

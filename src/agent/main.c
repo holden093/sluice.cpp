@@ -11,6 +11,7 @@
 #include "command.h"
 #include "paths.h"
 #include "prompt.h"
+#include "compact.h"
 #include "run.h"
 #include "session.h"
 #include "screen.h"
@@ -41,6 +42,9 @@ static const char usage[] =
     "  --allow-remote        permit an address outside this machine and the local network (not encrypted)\n"
     "  --api-key-file FILE   the server's API key, from the first line of FILE (TCP only)\n"
     "  --model NAME          the model to ask for (default sluice)\n"
+    "  --compact-keep N      turns that /compact keeps as they are (default: SLUICE_AGENT_COMPACT_KEEP, else 2)\n"
+    "  --compact-at PERCENT  offer /compact at this share of the context, 0 never (default: SLUICE_AGENT_COMPACT_AT, else 75)\n"
+    "  --context-tokens N    the context in tokens, 256 to 16000000, if the server does not say (default: SLUICE_AGENT_CONTEXT_TOKENS)\n"
     "  --resume [ID]         go on with the latest session of this project, or with the session ID (see /sessions)\n"
     "  --settings FILE       per-model settings (the format of sluice's profiles)\n"
     "  --prompt FILE         the system prompt (default: MODEL.prompt, else default.prompt, else the built-in one)\n"
@@ -196,11 +200,13 @@ int main(int argc, char **argv) {
     run_helper(argc, argv);  // inside a command's sandbox, where the program is started once more
     const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL, *prompt_file = NULL, *resume = NULL;
     long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT, delay = APPROVAL_DELAY_MS;
+    long compact_keep = 2, compact_at = 75, context_tokens = 0;
     const char *delay_text = getenv("SLUICE_AGENT_APPROVAL_DELAY");
     long seconds = RUN_TIMEOUT_S;
     const char *seconds_env = getenv("SLUICE_AGENT_COMMAND_TIMEOUT");
     if (delay_text && !*delay_text) delay_text = NULL;
-    const char *rounds_env = getenv("SLUICE_AGENT_TOOL_ROUNDS");
+    const char *rounds_env = getenv("SLUICE_AGENT_TOOL_ROUNDS"), *keep_env = getenv("SLUICE_AGENT_COMPACT_KEEP"),
+               *at_env = getenv("SLUICE_AGENT_COMPACT_AT"), *context_env = getenv("SLUICE_AGENT_CONTEXT_TOKENS");
     int allow_remote = 0, mouse = 1, ascii = 0;
     const char *theme = getenv("SLUICE_AGENT_THEME");
     if (!theme || !*theme) theme = "dark";
@@ -223,6 +229,22 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(k, "--resume")) {  // with an id if one follows
             resume = i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : "";
+            continue;
+        }
+        if (!strcmp(k, "--compact-keep") || !strcmp(k, "--compact-at") || !strcmp(k, "--context-tokens")) {
+            const int keep = !strcmp(k, "--compact-keep"), at = !strcmp(k, "--compact-at");
+            if (++i == argc) return wrong("a value is missing after ", k);
+            if (at && !strcmp(argv[i], "0")) {  // 0 is allowed here: never offer
+                compact_at = 0;
+                at_env = NULL;
+                continue;
+            }
+            if (number(argv[i], keep ? COMPACT_KEEP_MAX : at ? 99 : COMPACT_CONTEXT_MAX, keep ? &compact_keep : at ? &compact_at : &context_tokens) ||
+                (!keep && !at && !compact_context_ok(context_tokens)))
+                return wrong("not a usable number for ", k);
+            if (keep) keep_env = NULL;
+            else if (at) at_env = NULL;
+            else context_env = NULL;
             continue;
         }
         if (!strcmp(k, "--ascii")) {
@@ -279,6 +301,13 @@ int main(int argc, char **argv) {
         }
         p += len + (p[len] == ':');
     }
+    if (keep_env && *keep_env && number(keep_env, COMPACT_KEEP_MAX, &compact_keep))
+        return wrong("not a usable number in SLUICE_AGENT_COMPACT_KEEP: ", keep_env);
+    if (at_env && *at_env && strcmp(at_env, "0") && number(at_env, 99, &compact_at))
+        return wrong("not a usable number in SLUICE_AGENT_COMPACT_AT: ", at_env);
+    if (at_env && !strcmp(at_env, "0")) compact_at = 0;
+    if (context_env && *context_env && (number(context_env, COMPACT_CONTEXT_MAX, &context_tokens) || !compact_context_ok(context_tokens)))
+        return wrong("not a usable number in SLUICE_AGENT_CONTEXT_TOKENS: ", context_env);
     if (resume && prompt) return wrong("--resume goes with the chat screen, not with --once", "");
     if (!theme_known(theme)) return wrong("the theme must be dark, light or auto, not ", theme);
     if (!prompt) {
@@ -351,6 +380,10 @@ int main(int argc, char **argv) {
                                .allow = rules,
                                .command_seconds = (int)seconds,
                                .system = system,
+                               .compact_keep = (int)compact_keep,
+                               .compact_at = (int)compact_at,
+                               .context_tokens = context_tokens,
+                               .compact_instruction = agent_prompt_compact(),
                                .session = sess,
                                .session_error = *session_error ? session_error : NULL,
                                .resume_id = *resume_id ? resume_id : NULL,

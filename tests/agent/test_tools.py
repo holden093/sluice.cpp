@@ -29,6 +29,7 @@ class Scripted:
         self.sock.listen()
         self.port = self.sock.getsockname()[1]
         self.requests = []
+        self.model_fields = {}  # more of what the model list says about the first model (the context, say)
         threading.Thread(target=self.run, daemon=True).start()
 
     def run(self):
@@ -42,7 +43,7 @@ class Scripted:
                 data += c.recv(65536)
             head, body = data.split(b"\r\n\r\n", 1)
             if head.startswith(b"GET "):
-                page = {"data": [{"id": "scripted"}]} if head.startswith(b"GET /v1/models") else {}
+                page = {"data": [dict({"id": "scripted"}, **self.model_fields)]} if head.startswith(b"GET /v1/models") else {}
                 page = json.dumps(page).encode()
                 c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s"
                           % (len(page), page))

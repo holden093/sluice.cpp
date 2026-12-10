@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "client.h"
+#include "compact.h"
 #include "history.h"
 #include "paths.h"
 #include "request.h"
@@ -30,6 +31,11 @@
 #define MAX_NOTE 500              // of a reason typed for the model, in bytes
 
 typedef struct {
+    char *text;
+    size_t len, cap;
+} textbuf;
+
+typedef struct {
     const ui_config *cfg;
     view v;
     char *input;
@@ -47,6 +53,9 @@ typedef struct {
     } hs;
     session *sess;                 // the file of this conversation, or NULL
     size_t n_saved, seen_changes;  // messages of the conversation, and changes of the edit log, that are in the file
+    long context;                  // the context of the model in tokens as its server lists it, or 0
+    int offered;                   // /compact was offered and the conversation has not been made shorter since
+    textbuf sum;                   // the summary that is arriving
     int save_said;                 // the file cannot be written, and the user was told
     struct {
         char *path;
@@ -446,6 +455,8 @@ static void send_message(ui *u);
 static void turn(ui *u);
 static void undo(ui *u);
 static void send_notes(ui *u);
+static void compact_now(ui *u);
+static void maybe_offer(ui *u);
 
 // ---- the viewer
 
@@ -982,6 +993,33 @@ static void greet(ui *u) {
         snprintf(u->model, sizeof u->model, "%s", id);
         u->v.model = u->model;
     }
+    // the context, for the offer of /compact, under the names that servers use: the first that is a whole number. It is believed
+    // in a sane range; else it is ignored, with a note (unless --context-tokens is set, which wins anyway).
+    yyjson_val *first = yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(d), "data"), 0);
+    yyjson_val *given = NULL;
+    static const char *const sizes[] = {"context_length", "max_model_len", "max_context_length"};
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes && !given; i++) {
+        yyjson_val *v = yyjson_obj_get(first, sizes[i]);
+        if (yyjson_is_int(v)) given = v;
+    }
+    if (!given) {
+        yyjson_val *v = yyjson_obj_get(yyjson_obj_get(first, "meta"), "n_ctx");
+        if (yyjson_is_int(v)) given = v;
+    }
+    if (given) {
+        const long long tokens = yyjson_get_sint(given);
+        if (compact_context_ok(tokens)) {
+            u->context = (long)tokens;
+        } else if (!u->cfg->context_tokens) {
+            char line[300];
+            if (yyjson_is_uint(given) && tokens < 0)
+                snprintf(line, sizeof line, "The context in the model list cannot be used (%d to %d tokens): ignored.", COMPACT_CONTEXT_MIN, COMPACT_CONTEXT_MAX);
+            else
+                snprintf(line, sizeof line, "The context of %lld tokens in the model list cannot be used (%d to %d): ignored.", tokens, COMPACT_CONTEXT_MIN,
+                         COMPACT_CONTEXT_MAX);
+            note(u, TONE_WARN, line);
+        }
+    }
     yyjson_doc_free(d);
     if (*why)
         note(u, TONE_ERR, why);
@@ -1347,12 +1385,16 @@ static void send_message(ui *u) {
             show_changes(u);
         } else if (!strcmp(u->input, "/sessions")) {
             show_sessions(u);
+        } else if (!strcmp(u->input, "/compact")) {
+            set_input(u, "");
+            compact_now(u);
+            return;
         } else if (!strcmp(u->input, "/undo")) {
             set_input(u, "");
             undo(u);
             return;
         } else {
-            note(u, TONE_WARN, "unknown command (/quit, /undo, /changes, /sessions, /output, /theme)");
+            note(u, TONE_WARN, "unknown command (/quit, /undo, /changes, /sessions, /compact, /output, /theme)");
         }
         set_input(u, "");
         return;
@@ -1429,7 +1471,166 @@ static void turn(ui *u) {
     drop_calls(u);
     u->streaming = 0;
     u->stop = 0;
-    if (!u->quit) refresh(u);
+    if (!u->quit) {
+        refresh(u);
+        maybe_offer(u);
+    }
+}
+
+// ---- /compact
+
+static void sum_text(void *user, const char *text, size_t len) {
+    textbuf *b = &((ui *)user)->sum;
+    if (b->len + len + 1 > b->cap) {
+        const size_t cap = 2 * (b->len + len) + 256;
+        char *grown = realloc(b->text, cap);
+        if (!grown) return;
+        b->text = grown;
+        b->cap = cap;
+    }
+    memcpy(b->text + b->len, text, len);
+    b->text[b->len += len] = 0;
+}
+
+static void sum_thinking(void *user, const char *text, size_t len) { (void)user, (void)text, (void)len; }
+
+static void sum_call(void *user, int index, const char *id, const char *name, const char *arguments) {
+    (void)user, (void)index, (void)id, (void)name, (void)arguments;  // no tools are offered: a call that comes is not run
+}
+
+// The conversation becomes the summary, as a message of its own, and the messages from `cut` on. 0, or -1 without memory.
+static int apply_compact(ui *u, const char *summary, size_t cut) {
+    const size_t kept = u->n_talk - cut, size = strlen(COMPACT_HEAD) + strlen(summary) + 1;
+    chat_message *fresh = malloc((kept + 1) * sizeof *fresh);
+    char *text = malloc(size);
+    if (!fresh || !text) {
+        free(fresh);
+        free(text);
+        return -1;
+    }
+    snprintf(text, size, "%s%s", COMPACT_HEAD, summary);
+    fresh[0] = (chat_message){.role = "user", .content = text};
+    memcpy(fresh + 1, u->talk + cut, kept * sizeof *fresh);
+    for (size_t i = 0; i < cut; i++) message_free(&u->talk[i]);
+    free(u->talk);
+    u->talk = fresh;
+    u->n_talk = u->cap_talk = kept + 1;
+    u->n_saved = u->n_talk;  // the file has all of it: the event of the compaction stands for the summary
+    u->offered = 0;
+    return 0;
+}
+
+// the one-line record in the feed, which unfolds to the summary
+static void compact_card(ui *u, size_t turns, size_t before, size_t after, const char *summary) {
+    char b[24], a[24], title[200];
+    compact_format_tokens(before, b, sizeof b);
+    compact_format_tokens(after, a, sizeof a);
+    snprintf(title, sizeof title, "Compacted %zu turn%s into a summary (%s -> %s tokens)", turns, turns == 1 ? "" : "s", b, a);
+    view_add_card(&u->v, title, NULL, 0, 0, 0, -1, summary, strlen(summary));
+    u->v.follow = 1;
+    u->dirty = 1;
+}
+
+static void compact_failed(ui *u, const char *why) {
+    char line[700];
+    snprintf(line, sizeof line, "/compact failed: %.500s. The conversation is unchanged.", why);
+    note(u, TONE_ERR, line);
+}
+
+static void compact_now(ui *u) {
+    if (u->streaming) return;
+    const int keep = u->cfg->compact_keep;
+    const size_t cut = compact_cut(u->talk, u->n_talk, keep);
+    if (!cut) {
+        char line[200];
+        snprintf(line, sizeof line, "Nothing to compact: the conversation has no more than %d turn%s, and they stay as they are.", keep, keep == 1 ? "" : "s");
+        note(u, TONE_WARN, line);
+        return;
+    }
+    // one request: the older part of the conversation, and the instruction of the prompt file as the last message
+    chat_message *older = calloc(cut + 1, sizeof *older);
+    if (!older) {
+        compact_failed(u, "memory is short");
+        return;
+    }
+    memcpy(older, u->talk, cut * sizeof *older);  // only read
+    older[cut] = (chat_message){.role = "user", .content = (char *)u->cfg->compact_instruction};
+    char *body = agent_chat_json(u->cfg->st, u->cfg->model, u->cfg->system, older, cut + 1, NULL, u->cfg->max_tokens);
+    free(older);
+    if (!body) {
+        compact_failed(u, "the conversation is not valid text, or memory is short");
+        return;
+    }
+    free(u->sum.text);
+    u->sum = (textbuf){0};
+    u->streaming = 1;
+    u->stop = 0;
+    draw(u);
+    const agent_handlers h = {.user = u, .reasoning = sum_thinking, .content = sum_text, .tool_call = sum_call, .stop = pump};
+    agent_result res;
+    agent_chat(u->cfg->ep, u->cfg->api_key, body, strlen(body), u->cfg->timeout_s, &h, &res);
+    free(body);
+    u->streaming = 0;
+    const int stopped = res.status == AG_CANCELLED || u->stop;
+    u->stop = 0;
+
+    const char *summary = u->sum.text ? u->sum.text : "";
+    char why[500] = "";
+    const size_t before = compact_estimate(u->talk, u->n_talk);
+    size_t after = 0;
+    if (stopped)
+        snprintf(why, sizeof why, "stopped");
+    else if (res.status != AG_OK)
+        snprintf(why, sizeof why, "%.400s", res.error);
+    else if (!strcmp(res.finish, "length"))
+        snprintf(why, sizeof why, "the summary was cut at the token limit");
+    else if (compact_summary_ok(summary, why, sizeof why))
+        ;
+    else if (!compact_shrinks(u->talk, u->n_talk, cut, summary))
+        snprintf(why, sizeof why, "the summary would not make the conversation shorter");
+    else
+        after = compact_estimate_after(u->talk, u->n_talk, cut, summary);
+    if (*why) {
+        compact_failed(u, why);
+        free(u->sum.text);
+        u->sum = (textbuf){0};
+        return;
+    }
+    const size_t turns = compact_turns(u->talk, cut), kept = u->n_talk - cut;
+    save_pending(u);
+    event e = ev_begin("compact");
+    ev_str(&e, "summary", summary, COMPACT_SUMMARY_MAX);
+    if (e.d) {
+        yyjson_mut_obj_add_sint(e.d, e.o, "kept", (long long)kept);
+        yyjson_mut_obj_add_sint(e.d, e.o, "turns", (long long)turns);
+        yyjson_mut_obj_add_sint(e.d, e.o, "before", (long long)before);
+        yyjson_mut_obj_add_sint(e.d, e.o, "after", (long long)after);
+    }
+    ev_end(u, &e);
+    if (apply_compact(u, summary, cut)) {
+        compact_failed(u, "memory is short");
+    } else {
+        compact_card(u, turns, before, after, summary);
+    }
+    free(u->sum.text);
+    u->sum = (textbuf){0};
+}
+
+// The size of the conversation is a guess (four bytes to a token). Past the share of the context that is set, the user is told
+// once; nothing is compacted without the user's command.
+static void maybe_offer(ui *u) {
+    const long limit = u->cfg->context_tokens ? u->cfg->context_tokens : u->context;
+    if (u->offered || !u->cfg->compact_at || limit <= 0 || !compact_cut(u->talk, u->n_talk, u->cfg->compact_keep)) return;
+    const size_t used = compact_estimate(u->talk, u->n_talk) + (u->cfg->system ? strlen(u->cfg->system) / 4 : 0) +
+                        (u->tools ? strlen(u->tools) / 4 : 0);
+    if (!compact_over_share(used, limit, u->cfg->compact_at)) return;
+    char a[24], b[24], line[300];
+    compact_format_tokens(used, a, sizeof a);
+    compact_format_tokens((size_t)limit, b, sizeof b);
+    snprintf(line, sizeof line, "About %s of %s tokens (%zu%%): /compact makes it shorter; nothing is compacted without you.", a, b,
+             used * 100 / (size_t)limit);
+    note(u, TONE_WARN, line);
+    u->offered = 1;
 }
 
 // ---- a session taken up again
@@ -1497,6 +1698,12 @@ static void restore_event(void *user, yyjson_val *e) {
                 break;
             }
         }
+    } else if (!strcmp(t, "compact")) {  // the conversation up to here was made shorter
+        const char *summary = yyjson_get_str(yyjson_obj_get(e, "summary"));
+        const long long kept = yyjson_get_sint(yyjson_obj_get(e, "kept"));
+        if (summary && kept >= 0 && (size_t)kept <= u->n_talk && !apply_compact(u, summary, u->n_talk - (size_t)kept))
+            compact_card(u, (size_t)yyjson_get_sint(yyjson_obj_get(e, "turns")), (size_t)yyjson_get_sint(yyjson_obj_get(e, "before")),
+                         (size_t)yyjson_get_sint(yyjson_obj_get(e, "after")), summary);
     } else if (!strcmp(t, "pop")) {
         if (u->n_talk) message_free(&u->talk[--u->n_talk]);
     } else if (!strcmp(t, "ran")) {
@@ -1653,6 +1860,7 @@ int ui_run(const ui_config *cfg) {
     for (size_t i = 0; i < u.n_old; i++) free(u.old[i].path);
     free(u.old);
     free(u.hs.draft);
+    free(u.sum.text);
     history_free(&u.hist);
     free(u.tools);
     free(u.undone);

@@ -19,4 +19,10 @@ const char *agent_prompt_builtin(void);
 // The file the last agent_prompt_load took the prompt from, or "built-in".
 const char *agent_prompt_source(void);
 
+// The text of a file: its [system] section, and its [compact] section if it has one (NULL). Both malloc'd. 0, or -1 with the reason.
+int agent_prompt_parse_sections(const char *text, size_t n, const char *name, char **system, char **compact, char *err, size_t errn);
+// The instruction of /compact: the [compact] section of the file the prompt came from, else that of the built-in default.prompt.
+const char *agent_prompt_compact(void);
+const char *agent_prompt_builtin_compact(void);
+
 #endif

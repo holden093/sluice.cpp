@@ -50,11 +50,15 @@ static int bad(char *err, size_t errn, const char *name, int line, const char *w
     return -1;
 }
 
-int agent_prompt_parse(const char *text, size_t n, const char *name, char **out, char *err, size_t errn) {
-    char *body = malloc(n + 2);
-    if (!body) return bad(err, errn, name, 0, "memory is short", "");
-    size_t used = 0;
-    int in_system = 0, seen = 0, line_no = 0;
+int agent_prompt_parse_sections(const char *text, size_t n, const char *name, char **system, char **compact, char *err, size_t errn) {
+    static const char *const names[2] = {"system", "compact"};
+    char *body[2] = {malloc(n + 2), malloc(n + 2)};
+    size_t used[2] = {0, 0};
+    int seen[2] = {0, 0}, cur = -1, line_no = 0, rc = -1;
+    if (!body[0] || !body[1]) {
+        bad(err, errn, name, 0, "memory is short", "");
+        goto done;
+    }
     for (size_t at = 0; at < n;) {
         const char *line = text + at;
         const char *nl = memchr(line, '\n', n - at);
@@ -65,80 +69,121 @@ int agent_prompt_parse(const char *text, size_t n, const char *name, char **out,
             unsigned cp = 0;
             const int w = utf8_char((const unsigned char *)line + i, len - i, &cp);
             if (!w) {
-                free(body);
-                return bad(err, errn, name, line_no, "it is not valid UTF-8", "");
+                bad(err, errn, name, line_no, "it is not valid UTF-8", "");
+                goto done;
             }
             if (is_hidden_character(cp)) {
-                free(body);
-                return bad(err, errn, name, line_no, "it has a control character, or one that is not shown", "");
+                bad(err, errn, name, line_no, "it has a control character, or one that is not shown", "");
+                goto done;
             }
             i += (size_t)w;
         }
         size_t end = len;
         while (end && (line[end - 1] == ' ' || line[end - 1] == '\t')) end--;
         if (end >= 2 && line[0] == '[' && line[end - 1] == ']') {  // a section
-            char section[64];
+            char section[64], what[120];
             snprintf(section, sizeof section, "%.*s", (int)(end - 2 > 40 ? 40 : end - 2), line + 1);
-            if (strcmp(section, "system")) {
-                char what[100];
-                snprintf(what, sizeof what, "[%.40s]; only [system] is known", section);
-                free(body);
-                return bad(err, errn, name, line_no, "unknown section ", what);
+            int k = 0;
+            while (k < 2 && strcmp(section, names[k])) k++;
+            if (k == 2) {
+                snprintf(what, sizeof what, "[%.40s]; only [system] and [compact] are known", section);
+                bad(err, errn, name, line_no, "unknown section ", what);
+                goto done;
             }
-            if (seen) {
-                free(body);
-                return bad(err, errn, name, line_no, "a second [system] section", "");
+            if (seen[k]) {
+                snprintf(what, sizeof what, "a second [%s] section", names[k]);
+                bad(err, errn, name, line_no, what, "");
+                goto done;
             }
-            seen = in_system = 1;
+            seen[k] = 1;
+            cur = k;
             continue;
         }
-        if (in_system) {
-            memcpy(body + used, line, len);
-            used += len;
-            body[used++] = '\n';
+        if (cur >= 0) {
+            memcpy(body[cur] + used[cur], line, len);
+            used[cur] += len;
+            body[cur][used[cur]++] = '\n';
         } else if (!blank(line, len) && line[0] != '#') {
-            free(body);
-            return bad(err, errn, name, line_no, "text before the [system] section (only blank lines and # comments may come first)", "");
+            bad(err, errn, name, line_no, "text before the first section (only blank lines and # comments may come first)", "");
+            goto done;
         }
     }
-    if (!seen) {
-        free(body);
-        return bad(err, errn, name, 0, "it has no [system] section", "");
+    if (!seen[0]) {
+        bad(err, errn, name, 0, "it has no [system] section", "");
+        goto done;
     }
-    // without the blank lines around it
-    size_t start = 0;
-    while (start < used) {
-        const char *nl = memchr(body + start, '\n', used - start);
-        if (!nl || !blank(body + start, (size_t)(nl - body) - start)) break;
-        start = (size_t)(nl - body) + 1;
+    size_t start[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        if (!seen[k]) continue;
+        // without the blank lines around it
+        while (start[k] < used[k]) {
+            const char *line_end = memchr(body[k] + start[k], '\n', used[k] - start[k]);
+            if (!line_end || !blank(body[k] + start[k], (size_t)(line_end - body[k]) - start[k])) break;
+            start[k] = (size_t)(line_end - body[k]) + 1;
+        }
+        while (used[k] > start[k] && (body[k][used[k] - 1] == '\n' || body[k][used[k] - 1] == ' ' || body[k][used[k] - 1] == '\t')) used[k]--;
+        char what[100];
+        if (used[k] == start[k]) {
+            snprintf(what, sizeof what, "the [%s] section is empty", names[k]);
+            bad(err, errn, name, 0, what, "");
+            goto done;
+        }
+        if (used[k] - start[k] > MAX_PROMPT_BYTES) {
+            snprintf(what, sizeof what, "the [%s] section is longer than 16384 bytes", names[k]);
+            bad(err, errn, name, 0, what, "");
+            goto done;
+        }
+        memmove(body[k], body[k] + start[k], used[k] - start[k]);
+        body[k][used[k] - start[k]] = 0;
     }
-    while (used > start && (body[used - 1] == '\n' || body[used - 1] == ' ' || body[used - 1] == '\t')) used--;
-    if (used == start) {
-        free(body);
-        return bad(err, errn, name, 0, "the [system] section is empty", "");
-    }
-    if (used - start > MAX_PROMPT_BYTES) {
-        free(body);
-        return bad(err, errn, name, 0, "the prompt is longer than 16384 bytes", "");
-    }
-    memmove(body, body + start, used - start);
-    body[used - start] = 0;
-    *out = body;
-    return 0;
+    *system = body[0];
+    body[0] = NULL;
+    *compact = seen[1] ? body[1] : NULL;
+    if (seen[1]) body[1] = NULL;
+    rc = 0;
+done:
+    free(body[0]);
+    free(body[1]);
+    return rc;
+}
+
+int agent_prompt_parse(const char *text, size_t n, const char *name, char **out, char *err, size_t errn) {
+    char *compact = NULL;
+    const int rc = agent_prompt_parse_sections(text, n, name, out, &compact, err, errn);
+    free(compact);
+    return rc;
+}
+
+static char *builtin_system, *builtin_compact_text;
+static int builtin_done;
+
+static void builtin_parse(void) {
+    char err[300];
+    if (builtin_done) return;
+    builtin_done = 1;
+    if (agent_prompt_parse_sections((const char *)agent_default_prompt_file, agent_default_prompt_size, "default.prompt", &builtin_system,
+                                    &builtin_compact_text, err, sizeof err))
+        builtin_system = builtin_compact_text = NULL;
 }
 
 const char *agent_prompt_builtin(void) {
-    static char *text;
-    char err[300];
-    if (!text && agent_prompt_parse((const char *)agent_default_prompt_file, agent_default_prompt_size, "default.prompt", &text, err, sizeof err))
-        text = NULL;
-    return text ? text : "";
+    builtin_parse();
+    return builtin_system ? builtin_system : "";
 }
+
+const char *agent_prompt_builtin_compact(void) {
+    builtin_parse();
+    return builtin_compact_text ? builtin_compact_text : "";
+}
+
+static char *compact_current;  // the [compact] section of the file the prompt came from, or NULL
+
+const char *agent_prompt_compact(void) { return compact_current ? compact_current : agent_prompt_builtin_compact(); }
 
 // ---- the lookup
 
 // The file at path: 1 and the prompt in *out; 0 if there is no such file (nor folder); -1 with err.
-static int read_one(const char *path, char **out, char *err, size_t errn) {
+static int read_one(const char *path, char **out, char **compact, char *err, size_t errn) {
     FILE *f = fopen(path, "rb");
     if (!f) {
         if (errno == ENOENT || errno == ENOTDIR) return 0;
@@ -155,7 +200,7 @@ static int read_one(const char *path, char **out, char *err, size_t errn) {
     else if (n > MAX_FILE_BYTES)
         snprintf(err, errn, "%.300s: the file is longer than %d bytes", path, MAX_FILE_BYTES);
     else
-        rc = agent_prompt_parse(text, n, path, out, err, errn) ? -1 : 1;
+        rc = agent_prompt_parse_sections(text, n, path, out, compact, err, errn) ? -1 : 1;
     free(text);
     return rc;
 }
@@ -205,8 +250,13 @@ int agent_prompt_load(const char *model, const char *file, char **out, char *not
     if (notn) *note = 0;
     *out = NULL;
     if (file) {
-        const int rc = read_one(file, out, err, errn);
-        if (rc == 1) snprintf(source, sizeof source, "%s", file);
+        char *compact = NULL;
+        const int rc = read_one(file, out, &compact, err, errn);
+        if (rc == 1) {
+            snprintf(source, sizeof source, "%s", file);
+            free(compact_current);
+            compact_current = compact;
+        }
         if (rc == 0) snprintf(err, errn, "cannot read the prompt file %.300s: %s", file, strerror(ENOENT));
         return rc == 1 ? 0 : -1;
     }
@@ -216,12 +266,20 @@ int agent_prompt_load(const char *model, const char *file, char **out, char *not
         for (size_t i = 0; i < n; i++) {
             char path[4400];
             snprintf(path, sizeof path, "%.4000s/%.220s.prompt", dirs[i], pass ? "default" : model);
-            const int rc = read_one(path, out, err, errn);
-            if (rc == 1) snprintf(source, sizeof source, "%s", path);
+            char *compact = NULL;
+            const int rc = read_one(path, out, &compact, err, errn);
+            if (rc == 1) {
+                snprintf(source, sizeof source, "%s", path);
+                free(compact_current);
+                compact_current = compact;
+            }
             if (rc) return rc == 1 ? 0 : -1;
         }
+    free(compact_current);
+    compact_current = NULL;  // the built-in text has its own
     *out = strdup(agent_prompt_builtin());
     if (!*out) return snprintf(err, errn, "memory is short"), -1;
     if (notn) snprintf(note, notn, "no prompt file for %.100s: using the built-in default prompt", *model ? model : "this model");
     return 0;
 }
+

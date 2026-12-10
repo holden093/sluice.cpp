@@ -19,7 +19,7 @@ Scripted.SCRIPT = {"read": [read("notes.txt", start_line=2, max_lines="2")], "tw
 def shipped(path):
     """The prompt of a file, the way the format says: the text below [system], without the blank lines around it."""
     text = open(path).read()
-    return text.split("\n[system]\n", 1)[1].strip("\n")
+    return text.split("\n[system]\n", 1)[1].split("\n[compact]\n")[0].strip("\n")
 
 
 def systems(server, first=0):

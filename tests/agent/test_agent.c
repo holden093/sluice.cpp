@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "compact.h"
 #include "endpoint.h"
 #include "history.h"
 #include "prompt.h"
@@ -663,6 +664,172 @@ static void test_history(const char *scratch) {
     rm_rf(qq);
 }
 
+static chat_message cm(const char *role, const char *content) { return (chat_message){.role = role, .content = (char *)content}; }
+
+static void test_compact(const char *models, const char *scratch) {
+    // a conversation: four turns, a note of the program inside the third, calls with their results
+    chat_call c12[2] = {{.id = "c1", .name = "read_file", .arguments = "{}"}, {.id = "c2", .name = "search", .arguments = "{}"}};
+    chat_call c3 = {.id = "c3", .name = "run_command", .arguments = "{}"};
+    chat_message conv[14] = {cm("user", "u1"), cm("assistant", ""), cm("tool", "r1"), cm("tool", "r2"), cm("assistant", "done"),
+                             cm("user", "u2"), cm("assistant", "x"), cm("user", "[sluice-agent] The user undid a change: a."),
+                             cm("user", "u3"), cm("assistant", ""), cm("tool", "r3"), cm("assistant", "ok"), cm("user", "u4"),
+                             cm("assistant", "end")};
+    conv[1].calls = c12;
+    conv[1].n_calls = 2;
+    conv[2].tool_call_id = "c1";
+    conv[3].tool_call_id = "c2";
+    conv[9].calls = &c3;
+    conv[9].n_calls = 1;
+    conv[10].tool_call_id = "c3";
+    CHECK(compact_turns(conv, 14) == 4);
+    CHECK(compact_cut(conv, 14, 1) == 12 && compact_cut(conv, 14, 2) == 8 && compact_cut(conv, 14, 3) == 5);
+    CHECK(compact_cut(conv, 14, 4) == 0 && compact_cut(conv, 14, 5) == 0 && compact_cut(conv, 14, 50) == 0);
+    for (int keep = 1; keep < 4; keep++) {  // a cut is at the start of a turn: never between a call and its results, never at a note
+        const size_t cut = compact_cut(conv, 14, keep);
+        CHECK(cut && !strcmp(conv[cut].role, "user") && strncmp(conv[cut].content, "[sluice-agent]", 14));
+    }
+    // a conversation that begins in the middle of a turn (taken up again after an error): the front part is one turn of its own
+    chat_message odd[5] = {cm("tool", "r"), cm("assistant", "a"), cm("user", "u"), cm("assistant", "b"), cm("user", "v")};
+    CHECK(compact_turns(odd, 5) == 2 && compact_cut(odd, 5, 1) == 4 && compact_cut(odd, 5, 2) == 0);
+    CHECK(compact_turns(NULL, 0) == 0 && compact_cut(NULL, 0, 2) == 0);
+
+    char *big = malloc(4001);
+    if (CHECK(big)) {
+        memset(big, 'a', 4000);
+        big[4000] = 0;
+        chat_message one = cm("user", big);
+        CHECK(compact_estimate(&one, 1) == (4000 + 16 + 3) / 4);
+        chat_call call = {.id = "i", .name = "nm", .arguments = "12345678"};
+        chat_message two = cm("assistant", "abcd");
+        two.reasoning = "xy";
+        two.calls = &call;
+        two.n_calls = 1;
+        CHECK(compact_estimate(&two, 1) == (4 + 2 + 2 + 8 + 16 + 3) / 4);
+    }
+    free(big);
+    char t[32];
+    compact_format_tokens(850, t, sizeof t);
+    CHECK(!strcmp(t, "850"));
+    compact_format_tokens(1800, t, sizeof t);
+    CHECK(!strcmp(t, "1.8K"));
+    compact_format_tokens(12300, t, sizeof t);
+    CHECK(!strcmp(t, "12.3K"));
+    compact_format_tokens(250000, t, sizeof t);
+    CHECK(!strcmp(t, "250K"));
+
+    char err[300];
+    CHECK(!compact_summary_ok("Fine.\n", err, sizeof err));
+    CHECK(compact_summary_ok("", err, sizeof err) == -1 && strstr(err, "empty"));
+    CHECK(compact_summary_ok(" \n\t ", err, sizeof err) == -1 && strstr(err, "empty"));
+    CHECK(compact_summary_ok("a \xff b", err, sizeof err) == -1 && strstr(err, "UTF-8"));
+    char *huge = malloc(COMPACT_SUMMARY_MAX + 2);
+    if (CHECK(huge)) {
+        memset(huge, 'a', COMPACT_SUMMARY_MAX + 1);
+        huge[COMPACT_SUMMARY_MAX + 1] = 0;
+        CHECK(compact_summary_ok(huge, err, sizeof err) == -1 && strstr(err, "16384"));
+        huge[COMPACT_SUMMARY_MAX] = 0;
+        CHECK(!compact_summary_ok(huge, err, sizeof err));
+    }
+    free(huge);
+
+    // the file of a model: a [compact] section beside [system], in any order, each once and not empty
+    char *sys = NULL, *comp = NULL;
+    const char *both = "# c\n[system]\nS1\n[compact]\nC1\nC2\n";
+    CHECK(!agent_prompt_parse_sections(both, strlen(both), "p", &sys, &comp, err, sizeof err) && !strcmp(sys, "S1") && !strcmp(comp, "C1\nC2"));
+    free(sys);
+    free(comp);
+    const char *reverse = "[compact]\nC\n\n[system]\nS\n";
+    CHECK(!agent_prompt_parse_sections(reverse, strlen(reverse), "p", &sys, &comp, err, sizeof err) && !strcmp(sys, "S") && !strcmp(comp, "C"));
+    free(sys);
+    free(comp);
+    const char *plain = "[system]\nS\n";
+    CHECK(!agent_prompt_parse_sections(plain, strlen(plain), "p", &sys, &comp, err, sizeof err) && !strcmp(sys, "S") && !comp);
+    free(sys);
+    const char *twice = "[system]\nS\n[compact]\nC\n[compact]\nD\n";
+    CHECK(agent_prompt_parse_sections(twice, strlen(twice), "p", &sys, &comp, err, sizeof err) == -1 && strstr(err, "line 5") && strstr(err, "[compact]"));
+    const char *empty = "[system]\nS\n[compact]\n\n";
+    CHECK(agent_prompt_parse_sections(empty, strlen(empty), "p", &sys, &comp, err, sizeof err) == -1 && strstr(err, "[compact] section is empty"));
+    const char *lonely = "[compact]\nC\n";
+    CHECK(agent_prompt_parse_sections(lonely, strlen(lonely), "p", &sys, &comp, err, sizeof err) == -1 && strstr(err, "no [system] section"));
+    const char *other = "[system]\nS\n[tools]\nT\n";
+    CHECK(agent_prompt_parse_sections(other, strlen(other), "p", &sys, &comp, err, sizeof err) == -1 && strstr(err, "[system] and [compact]"));
+
+    // the shipped text, the built-in copy of its [compact] section, and the lookup
+    char path[1300], dir[1100], note[300];
+    snprintf(path, sizeof path, "%s/default.prompt", models);
+    FILE *f = fopen(path, "rb");
+    char text[20000];
+    size_t k = f ? fread(text, 1, sizeof text - 1, f) : 0;
+    if (f) fclose(f);
+    text[k] = 0;
+    if (CHECK(k) && CHECK(!agent_prompt_parse_sections(text, k, "default.prompt", &sys, &comp, err, sizeof err) && comp)) {
+        CHECK(!strcmp(agent_prompt_builtin_compact(), comp));
+        CHECK(strstr(comp, "summary") && strstr(comp, "file") && strlen(comp) < 3000 && !strstr(comp, "Gideon"));
+        free(sys);
+        free(comp);
+    }
+    snprintf(dir, sizeof dir, "%s.compact", scratch);
+    char cmd[1200];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    CHECK(system(cmd) == 0 && !mkdir(dir, 0755));
+    setenv("SLUICE_AGENT_PROMPT_DIR", dir, 1);
+    snprintf(path, sizeof path, "%s/m5.prompt", dir);
+    f = fopen(path, "w");
+    CHECK(f && fputs("[system]\nSys.\n[compact]\nMY COMPACT.\n", f) >= 0 && !fclose(f));
+    snprintf(path, sizeof path, "%s/m6.prompt", dir);
+    f = fopen(path, "w");
+    CHECK(f && fputs("[system]\nSys only.\n", f) >= 0 && !fclose(f));
+    char *out = NULL;
+    CHECK(!agent_prompt_load("m5", NULL, &out, note, sizeof note, err, sizeof err) && !strcmp(out, "Sys.") && !strcmp(agent_prompt_compact(), "MY COMPACT."));
+    free(out);
+    CHECK(!agent_prompt_load("m6", NULL, &out, note, sizeof note, err, sizeof err) && !strcmp(agent_prompt_compact(), agent_prompt_builtin_compact()));
+    free(out);
+    CHECK(!agent_prompt_load("m7", NULL, &out, note, sizeof note, err, sizeof err) && !strcmp(agent_prompt_compact(), agent_prompt_builtin_compact()));
+    free(out);
+    unsetenv("SLUICE_AGENT_PROMPT_DIR");
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    CHECK(system(cmd) == 0);
+}
+
+static void test_compact_size(void) {
+    // the contexts that are believed
+    CHECK(!compact_context_ok(0) && !compact_context_ok(-1) && !compact_context_ok(255) && compact_context_ok(256) &&
+          compact_context_ok(6000) && compact_context_ok(16000000) && !compact_context_ok(16000001));
+    CHECK(!compact_context_ok(9000000000000000000LL) && !compact_context_ok(-9000000000000000000LL) && !compact_context_ok(0x7fffffffffffffffLL));
+    // the share, without an overflow
+    CHECK(compact_over_share(75, 100, 75) && !compact_over_share(74, 100, 75) && compact_over_share(99, 100, 99) && !compact_over_share(98, 100, 99));
+    CHECK(!compact_over_share(1000, 9000000000000000000LL, 99) && !compact_over_share(1000, 9000000000000000000LL, 50));
+    CHECK(compact_over_share((size_t)-1 / 2, 1000, 75) && !compact_over_share(0, 1000, 75) && !compact_over_share(5, 0, 75));
+
+    // the size after: the summary with its head, and the messages that stay; "shorter" is strictly shorter
+    char *old = malloc(801);
+    if (!CHECK(old)) return;
+    memset(old, 'o', 800);
+    old[800] = 0;
+    chat_message conv[4] = {cm("user", old), cm("assistant", "ok"), cm("user", "kept"), cm("assistant", "done")};
+    const size_t kept_bytes = 16 + 4 + 16 + 4, cut = 2;
+    const size_t before = compact_estimate(conv, 4);
+    CHECK(before == (16 + 800 + 16 + 2 + kept_bytes + 3) / 4);
+    char summary[3000];
+    size_t first_not_shorter = (size_t)-1;
+    for (size_t len = 0; len < 2000; len++) {
+        memset(summary, 'a', len);
+        summary[len] = 0;
+        const size_t after = compact_estimate_after(conv, 4, cut, summary);
+        CHECK(after == (kept_bytes + 16 + strlen(COMPACT_HEAD) + len + 3) / 4);
+        if (first_not_shorter == (size_t)-1 && !compact_shrinks(conv, 4, cut, summary)) first_not_shorter = len;
+        CHECK(compact_shrinks(conv, 4, cut, summary) == (after < before));
+    }
+    CHECK(first_not_shorter > 0 && first_not_shorter != (size_t)-1);
+    // at the edge: one byte more is the same size as the conversation had (refused), one token less is accepted
+    memset(summary, 'a', first_not_shorter);
+    summary[first_not_shorter] = 0;
+    CHECK(compact_estimate_after(conv, 4, cut, summary) == before && !compact_shrinks(conv, 4, cut, summary));
+    summary[first_not_shorter - 4] = 0;
+    CHECK(compact_estimate_after(conv, 4, cut, summary) == before - 1 && compact_shrinks(conv, 4, cut, summary));
+    free(old);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     test_sse();
@@ -672,6 +839,8 @@ int main(int argc, char **argv) {
     test_prompt(argv[1], argv[2]);
     test_session(argv[2]);
     test_history(argv[2]);
+    test_compact(argv[1], argv[2]);
+    test_compact_size();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
