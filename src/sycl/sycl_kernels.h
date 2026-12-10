@@ -102,6 +102,12 @@ void sk_hc_split(const float *rows, float *lo, float *inject, int n, int R, int 
 void sk_hc_gate_mix(const float *xn, const float *gate, float *mixed, int n, int hc, int D);
 // res[n][hc][D] += block[n][D] * 2 * sigmoid(inject[n][hc]), in place.
 void sk_hc_combine(float *res, const float *block, const float *inject, int n, int hc, int D);
+// Q4.10n: the n-gram layer's GPU part (the CPU twin is q4_ple in src/model_qwen4.c). sk_ple_gate: per row (token, stream) of the key [n][hc][D]: kn = rmsnorm(key) * wk[s], qn = rmsnorm(res) * wq[s],
+// sc = dot(kn, qn) / sqrt(D), z = sigmoid(sign(sc) * sqrt(max(|sc|, 1e-6))), gated = value[t] * z, out = rmsnorm(gated) * wc[s] (out may be key); z [n][hc] is written too. Weights [hc][D]; D a multiple of
+// 256 up to 2048. sk_ple_conv: the dilated depthwise causal convolution (K taps, dilation dil, history hist [hc * D][H] with H = (K - 1) * dil, advanced in place, w [hc * D][K]) over the normalized
+// rows `norm` [n][hc * D], then res += value[t] * z[t][s] + silu(conv); bf16 != 0: the conv inputs are rounded to BF16 first (BF16 weights).
+void sk_ple_gate(const float *key, const float *res, const float *value, const float *wk, const float *wq, const float *wc, float *z, float *out, int n, int hc, int D, float eps);
+void sk_ple_conv(float *res, const float *norm, const float *value, const float *z, float *hist, const float *w, int n, int hc, int D, int K, int dil, int H, int bf16);
 
 // ---- Y3a: the remaining non-attention kernels (kernels_misc.cpp). Each follows the earlier GPU shader of the same name and its CPU
 // twin in src/model.c; tests/test_sycl_kernels.cpp checks each against the CPU on real-shaped inputs (norm, conv and DeltaNet

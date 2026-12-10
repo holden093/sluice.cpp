@@ -166,6 +166,8 @@ struct model {
     // qwen4exp's n-gram layer: the hash, the table reader (part 2), the conv history [hc * n_embd][ple_hist_len] of the tokens before the batch and its rollback points
     ple_hash_params ple;
     struct ple_reader *ple_rd;
+    struct ple_probe *ple_probe; // test only (Q4.10n): when set, the CPU's n-gram layer copies its intermediate tensors there
+    struct ple_pre *ple_pre; // the E-core worker that fetches the rows of a batch ahead (Q4.10n), created at the first job
     int ple_conv_kernel, ple_hist_len, ple_row; // ple_row: values of one table row (128)
     float *ple_hist, *ple_snap;
     // the indexer (idx_dim > 0): heads, key width, block size, blocks selected per token
@@ -325,6 +327,15 @@ void model_q4_hc_combine(model *m, float *res, const float *block, const float *
 void model_q4_split_rows(const matrix *both, int n_first, matrix *first, matrix *second);
 // The n-gram operator alone (tests/test_q4_ple.c): res [n][hc][n_embd] of layer il gets the embedding's contribution; the tokens are m->kv_tokens[pos0 ..].
 void model_q4_ple_op(model *m, int il, float *res, int n, int pos0, int n_keep);
+// Test hook (tests/test_sycl_ple.cpp): the CPU's n-gram layer copies key [n][hc*D], value [n][D], gate [n][hc] (z) and normalized [n][hc*D] (the conv's input) into the buffers of m->ple_probe.
+typedef struct ple_probe { float *key, *value, *gate, *normalized; } ple_probe;
+// The token-only part of the n-gram layer (Q4.10n): the table rows of the n tokens m->kv_tokens[pos0 ..] decoded to floats, emb [n][ple.n_heads][ple_row]; p is the pool the reads use;
+// *seconds (may be NULL) gets the time of the hash and the reads.
+void model_q4_ple_rows(model *m, struct pool *p, int n, int pos0, float *emb, double *seconds);
+// The same on the E-core worker, asynchronously: _start returns at once, _wait returns when the rows are in emb (and the seconds the hash and reads took), _free stops the worker.
+void model_q4_ple_pre_start(model *m, int n, int pos0, float *emb);
+double model_q4_ple_pre_wait(model *m);
+void model_q4_ple_pre_free(model *m);
 
 // The indexer of qwen4exp (src/model_idx.c): per token, which cells the attention of an indexed layer reads. A token whose context holds no more blocks than the budget reads
 // them all (count -1: the dense scan); else the top idx_top_blocks blocks by score and the cells of its own incomplete block (cells[t], ascending).

@@ -119,7 +119,7 @@ void tap(void *, const char *name, int il, float *, int, int) {
     const bool rec = il >= 0 && il < p.m->n_layer ? p.m->layers[il].recurrent : false;
     const char *kind = rec ? "deltanet" : "attention";
     std::string cat;
-    if (!strcmp(name, "ple_out")) cat = "n-gram layer (CPU, GPU idle)";
+    if (!strcmp(name, "ple_out")) cat = getenv("SLUICE_PLE_CPU") ? "n-gram layer (CPU, GPU idle)" : "n-gram layer (GPU kernels; rows fetched on the E-cores)";
     else if (!strcmp(name, "hc_mixed")) cat = ++p.hc_mixed_in_layer == 1 ? "hc mixer, attention side (norm, 2 matvecs, split, gate-mix)" : "hc mixer, FFN side (norm, 2 matvecs, split, gate-mix)";
     else if (!strcmp(name, "dn_qkv")) cat = "deltanet: wqkv matvec (8192 rows)";
     else if (!strcmp(name, "dn_zgate")) cat = "deltanet: wqkv_gate (4096 rows), alpha and beta (32 rows) matvecs, gate kernel";

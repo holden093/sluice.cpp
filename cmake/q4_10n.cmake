@@ -1,0 +1,16 @@
+# Q4.10n build entries: the n-gram (PLE) layer on the GPU against the CPU's model_q4_ple_op on real files (tests/test_sycl_ple.cpp).
+# SYCL build only; -DSLUICE_TEST_MODEL_QWEN4 (Unsloth) adds sycl_ple_q4, -DSLUICE_TEST_MODEL_ANTIREZ adds sycl_ple_antirez (each skips without a GPU).
+if(SLUICE_SYCL AND (SLUICE_TEST_MODEL_QWEN4 OR SLUICE_TEST_MODEL_ANTIREZ))
+    add_executable(test_sycl_ple tests/test_sycl_ple.cpp)
+    target_compile_options(test_sycl_ple PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+    target_link_libraries(test_sycl_ple PRIVATE sluicecore)
+    set(Q4_ORACLE ${CMAKE_SOURCE_DIR}/docs/roadmap/epic-evidence/Q4/oracle)
+    if(SLUICE_TEST_MODEL_QWEN4)
+        add_test(NAME sycl_ple_q4 COMMAND test_sycl_ple ${SLUICE_TEST_MODEL_QWEN4} ${Q4_ORACLE})
+        set_tests_properties(sycl_ple_q4 PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
+    endif()
+    if(SLUICE_TEST_MODEL_ANTIREZ)
+        add_test(NAME sycl_ple_antirez COMMAND test_sycl_ple ${SLUICE_TEST_MODEL_ANTIREZ} ${Q4_ORACLE})
+        set_tests_properties(sycl_ple_antirez PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
+    endif()
+endif()

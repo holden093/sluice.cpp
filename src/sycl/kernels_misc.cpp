@@ -1084,6 +1084,92 @@ void hc_combine_launch(float *res, const float *block, const float *inject, size
     });
 }
 
+// ---- the n-gram (PLE) layer's GPU part (Q4.10n; model_qwen4.c q4_ple is the CPU twin) -----------------------------------------------------------------------------
+// One work-group of 256 threads a row (token t, stream s) of the key: kn = rmsnorm(key row) * wk[s], qn = rmsnorm(res row) * wq[s], sc = dot(kn, qn) / sqrt(D), z = sigmoid(sign(sc) * sqrt(max(|sc|, 1e-6))),
+// gated = value[t] * z, and out = rmsnorm(gated) * wc[s]. The key row is read before out is written, so out may be the key's own memory. The CPU sums the squares and the dot in double; the sums here are
+// float, reduced over the work-group (the kernel rule is 1e-5). The row may be at most 8 * 256 values.
+inline float bf16_round_dev(float x) {
+    const uint32_t u = sycl::bit_cast<uint32_t>(x);
+    const uint32_t h = (u & 0x7fffffffu) > 0x7f800000u ? (u >> 16) | 64u : (u + (0x7fffu + ((u >> 16) & 1u))) >> 16;
+    return sycl::bit_cast<float>(h << 16);
+}
+
+void ple_gate_launch(const float *key, const float *res, const float *value, const float *wk, const float *wq, const float *wc, float *z_out, float *out, size_t n, uint32_t hc, uint32_t D, float eps) {
+    constexpr int WG = 256, PER = 8;
+    Q().parallel_for(sycl::nd_range<1>(n * hc * WG, WG), [=](sycl::nd_item<1> it) {
+        const size_t row = it.get_group(0), t = row / hc, s = row % hc;
+        const uint32_t lid = static_cast<uint32_t>(it.get_local_id(0));
+        const float *kr = key + row * D, *rr = res + row * D, *vr = value + t * D;
+        const float *wks = wk + static_cast<size_t>(s) * D, *wqs = wq + static_cast<size_t>(s) * D, *wcs = wc + static_cast<size_t>(s) * D;
+        float kv[PER], qv[PER];
+        float sk = 0, sq = 0;
+        for (int e = 0; e < PER; e++) {
+            const uint32_t i = lid + e * WG;
+            kv[e] = i < D ? kr[i] : 0.0f;
+            qv[e] = i < D ? rr[i] : 0.0f;
+            sk += kv[e] * kv[e];
+            sq += qv[e] * qv[e];
+        }
+        sk = sycl::reduce_over_group(it.get_group(), sk, sycl::plus<float>());
+        sq = sycl::reduce_over_group(it.get_group(), sq, sycl::plus<float>());
+        const float scale_k = 1.0f / sycl::sqrt(sk / static_cast<float>(D) + eps), scale_q = 1.0f / sycl::sqrt(sq / static_cast<float>(D) + eps);
+        float dot = 0;
+        for (int e = 0; e < PER; e++) {
+            const uint32_t i = lid + e * WG;
+            if (i < D) dot += (kv[e] * scale_k * wks[i]) * (qv[e] * scale_q * wqs[i]);
+        }
+        dot = sycl::reduce_over_group(it.get_group(), dot, sycl::plus<float>());
+        const float sc = dot * (1.0f / sycl::sqrt(static_cast<float>(D)));
+        const float sgn = sc > 0 ? 1.0f : sc < 0 ? -1.0f : 0.0f;
+        const float mag = sycl::sqrt(sycl::fmax(sycl::fabs(sc), 1e-6f));
+        const float z = sigmoid_acc(sgn * mag);
+        float g[PER];
+        float sg = 0;
+        for (int e = 0; e < PER; e++) {
+            const uint32_t i = lid + e * WG;
+            g[e] = i < D ? vr[i] * z : 0.0f;
+            sg += g[e] * g[e];
+        }
+        sg = sycl::reduce_over_group(it.get_group(), sg, sycl::plus<float>());
+        const float scale_g = 1.0f / sycl::sqrt(sg / static_cast<float>(D) + eps);
+        float *orow = out + row * D;
+        for (int e = 0; e < PER; e++) {
+            const uint32_t i = lid + e * WG;
+            if (i < D) orow[i] = g[e] * scale_g * wcs[i];
+        }
+        if (lid == 0) z_out[row] = z;
+    });
+}
+
+// One thread a channel c = s * D + i (adjacent threads, adjacent channels): the depthwise causal convolution over the tokens, dilated by dil, with the history of the earlier batches (hist [ch][H]) in front,
+// out[t] = sum over k of w[k] * x[t + k * dil], x(j) = hist[j] for j < H else norm[j - H] (rounded to BF16 first when the weights are BF16: the CPU rounds the whole padded row);
+// then res[t][c] += value[t][i] * z[t][s] + silu(out[t]). The history is then advanced to the last H values of the padded row, in place (the source index n + j is always ahead of j).
+void ple_conv_launch(float *res, const float *norm, const float *value, const float *z, float *hist, const float *w, size_t n, uint32_t hc, uint32_t D, uint32_t K, uint32_t dil, uint32_t H, bool bf16) {
+    const size_t ch = static_cast<size_t>(hc) * D;
+    Q().parallel_for(sycl::nd_range<1>((ch + 63) / 64 * 64, 64), [=](sycl::nd_item<1> it) {
+        const size_t c = it.get_global_linear_id();
+        if (c >= ch) return;
+        const uint32_t s = static_cast<uint32_t>(c / D), i = static_cast<uint32_t>(c % D);
+        float *h = hist + c * H;
+        const float *wc = w + c * K;
+        auto at = [&](size_t j) {
+            const float v = j < H ? h[j] : norm[(j - H) * ch + c];
+            return bf16 ? bf16_round_dev(v) : v;
+        };
+        for (size_t t = 0; t < n; t++) {
+            float sum = 0;
+            for (uint32_t k = 0; k < K; k++) sum += wc[k] * at(t + static_cast<size_t>(k) * dil);
+            const float gated = value[t * D + i] * z[t * hc + s];
+            const float add = gated + silu_poly(sum);
+            res[t * ch + c] += add;
+        }
+        for (uint32_t j = 0; j < H; j++) {
+            const size_t src = n + j;
+            h[j] = src < H ? h[src] : norm[(src - H) * ch + c];
+        }
+    });
+}
+
 } // namespace
 
 // =============================================================================================================================
@@ -1353,6 +1439,20 @@ void sk_hc_gate_mix(const float *xn, const float *gate, float *mixed, int n, int
 void sk_hc_combine(float *res, const float *block, const float *inject, int n, int hc, int D) {
     sk_enter("sk_hc_combine");
     hc_combine_launch(res, block, inject, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D));
+}
+
+void sk_ple_gate(const float *key, const float *res, const float *value, const float *wk, const float *wq, const float *wc, float *z, float *out, int n, int hc, int D, float eps) {
+    sk_enter("sk_ple_gate");
+    if (D % 256 != 0 || D > 2048 || D < 256) die("sycl kernels: the n-gram gate kernel takes rows of 256 to 2048 values in steps of 256 (%d)", D);
+    if (n <= 0) return;
+    ple_gate_launch(key, res, value, wk, wq, wc, z, out, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D), eps);
+}
+
+void sk_ple_conv(float *res, const float *norm, const float *value, const float *z, float *hist, const float *w, int n, int hc, int D, int K, int dil, int H, int bf16) {
+    sk_enter("sk_ple_conv");
+    if (K < 1 || dil < 1 || H != (K - 1) * dil) die("sycl kernels: the n-gram conv has %d taps, dilation %d and a history of %d (expected %d)", K, dil, H, (K - 1) * dil);
+    if (n <= 0) return;
+    ple_conv_launch(res, norm, value, z, hist, w, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D), static_cast<uint32_t>(K), static_cast<uint32_t>(dil), static_cast<uint32_t>(H), bf16 != 0);
 }
 
 void sk_exp_ports(int port, const float *x, float *y, size_t n) {

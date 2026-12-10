@@ -30,7 +30,7 @@ void gpu_sycl_scratch_free(gpu_scratch *s);
 typedef void (*gpu_q4_tap_fn)(void *ctx, const char *name, int il, float *data, int n, int width);
 void gpu_sycl_q4_layer(struct model *m, int il, const float *res_in, int n, int pos0, float *res_out, gpu_q4_tap_fn tap, void *ctx);
 // Q4.9d: the whole qwen4exp forward on the GPU for a batch of n tokens at position pos0 (the test hook, with taps; since Q4.9e the normal decode runs the same code, q4_run): the
-// embedding on the four streams, the n-gram layer on the CPU, 40 layers through the layer code of gpu_sycl_q4_layer (the indexer's keys on the CPU), the last layer's MoE on the output rows
+// embedding on the four streams, the n-gram layer (since Q4.10n the rows are fetched on the E-cores and the rest runs as GPU kernels; on the CPU only with SLUICE_PLE_CPU=1), 40 layers through the layer code of gpu_sycl_q4_layer (the indexer's keys on the CPU), the last layer's MoE on the output rows
 // only, the head mixer and the output head. logits receives [n_output][n_vocab] floats (the last n_output rows; NULL: none). tap (may be NULL) is offered, besides the stage tensors of
 // gpu_sycl_q4_layer, "ple_out" (the residual after the n-gram layer, [n][hc*D]) and "head_h" (the head mixer's output [n_output][D]); the layer taps use the layer number and "l_last" has the
 // rows of the output only for the last layer. Returns 0, or -1 when the batch is refused (a context of more than 2,051 tokens needs the indexer's sparse selection: "until Q4.10"), with
@@ -39,6 +39,10 @@ void gpu_sycl_q4_layer(struct model *m, int il, const float *res_in, int n, int 
 // waits that are left are the forward's own. SLUICE_TEST_Q4_DELAY_ITERS=N (tests only) enqueues a kernel that spins for N iterations twice in every layer: at its start, and before its last kernel (the final
 // hc_combine). A missing wait before the CPU reads a device result then reads a stale one every time. The first spin alone is not enough: the waits inside the layer (the router's, the MoE's) absorb it,
 // and the residual is complete when the layer returns, so a missing wait before the n-gram layer is invisible; the second spin leaves the residual unfinished.
+// Q4.10n: the n-gram layer alone on the GPU (the test hook of the code the forward runs at the n-gram layer): res [n][hc][n_embd] (host memory) is the residual entering layer il (the model's ple_layer),
+// updated in place; the batch's tokens are m->kv_tokens[pos0 .. pos0 + n); the conv history (m->ple_hist) is read and advanced as model_q4_ple_op does (without rollback points). The rows are fetched by the
+// E-core worker as in the forward. Returns after the GPU has finished.
+void gpu_sycl_q4_ple(struct model *m, int il, float *res, int n, int pos0);
 int gpu_sycl_q4_forward(struct model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *tap_names, void *ctx, char *why, size_t cap);
 // What the last forward did, for the tests that count work: the rows the last layer's MoE computed, and the batches that waited for the GPU before the n-gram layer and before the indexer.
 typedef struct { int last_moe_rows, ple_waits, idx_waits, idx_batches; } gpu_q4_stats;

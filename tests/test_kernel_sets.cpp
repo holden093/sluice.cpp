@@ -97,7 +97,7 @@ static void dispatch(void) {
     model bad = fake(3, 256, 16, 2, 256);
     bad.n_layer = 3; bad.sched = plain; bad.n_sched = 3;
     assert(!model_gpu_fit(&bad, why, sizeof why) && strstr(why, "routes 3 experts"));
-    // Q4.9b: the embedding types the backend decodes (quant_decode_row on the CPU), and the weight types its kernels read; qwen4exp stays refused, with its message first
+    // Q4.9b: the embedding types the backend decodes (quant_decode_row on the CPU), and the weight types its kernels read; qwen4exp (hc > 0) is accepted since Q4.9e
     q.n_sched = 3;
     for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_Q8_0, (uint32_t)T_Q5_K, (uint32_t)T_BF16, (uint32_t)T_F16}) {
         q.embd_type = t;

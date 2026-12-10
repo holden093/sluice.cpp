@@ -1,11 +1,11 @@
 # sluice.cpp
 
-sluice is a C inference program for one model: Qwen3.6-35B-A3B (GGUF architecture `qwen35moe`). It is built for one machine, an Intel Core Ultra 7 258V laptop with 32 GiB of RAM and a PCIe 4 NVMe drive. It runs the forward pass on the integrated GPU through SYCL and Level Zero. It streams the routed experts (8 of 256 per layer for each token) from the NVMe drive into a RAM cache of a size that you choose. `--cpu` runs everything on the CPU.
+sluice is a C inference program for one model family: Qwen3.6-35B-A3B (GGUF architecture `qwen35moe`) is the supported model, and Qwen4-35B-A3B (`qwen4exp`) is in progress (see the [model pages](docs/models/README.md)). It is built for one machine, an Intel Core Ultra 7 258V laptop with 32 GiB of RAM and a PCIe 4 NVMe drive. It runs the forward pass on the integrated GPU through SYCL and Level Zero. It streams the routed experts (8 of 256 per layer for each token) from the NVMe drive into a RAM cache of a size that you choose. `--cpu` runs everything on the CPU.
 
 What it is not:
 
 - It is a command-line tool. There is no server.
-- It runs one model architecture (`qwen35moe`). It refuses other models.
+- It runs two model architectures: `qwen35moe` (supported) and `qwen4exp` (in progress, [model pages](docs/models/README.md)). It refuses other models.
 - Nobody has tested it on other hardware than the laptop above (with the Arc 140V GPU). Other hardware can work.
 - llama.cpp is the test reference (a pinned checkout under `reference/`) and the source of the tables in `src/tables.c`. sluice never links it.
 

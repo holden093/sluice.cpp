@@ -22,6 +22,7 @@ typedef struct {
 } worker;
 
 struct pool {
+    int first_cpu; // the CPU of worker 0 (pool_create_on)
     int n_threads;
     worker *workers;
     pool_fn fn;
@@ -62,7 +63,7 @@ static void pin_cpu(int cpu) {
 static void *worker_main(void *arg) {
     worker *w = arg;
     pool *p = w->p;
-    pin_cpu(w->index);
+    pin_cpu(p->first_cpu + w->index);
 
     unsigned seen = 0;
     for (;;) {
@@ -79,11 +80,15 @@ static void *worker_main(void *arg) {
     }
 }
 
-pool *pool_create(int n_threads) {
+pool *pool_create(int n_threads) { return pool_create_on(n_threads, 0); }
+
+// Worker i runs on CPU first_cpu + i; the calling thread (worker 0) is pinned to first_cpu.
+pool *pool_create_on(int n_threads, int first_cpu) {
     pool *p = xcalloc(1, sizeof *p);
     p->n_threads = n_threads;
+    p->first_cpu = first_cpu;
     p->workers = xcalloc((size_t)n_threads, sizeof *p->workers);
-    pin_cpu(0);
+    pin_cpu(first_cpu);
     for (int i = 1; i < n_threads; i++) {
         p->workers[i].p = p;
         p->workers[i].index = i;

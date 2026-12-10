@@ -10,7 +10,10 @@
 #include "util.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct {
     const float *x;      // [n][hc][D]
@@ -214,13 +217,12 @@ static void ple_conv_task(void *arg, int task, int thread) {
     free(half);
 }
 
-// build_ple: the layer's input residual gets the n-gram embedding's contribution. See src/model_ple.h for the rows.
-static void q4_ple(model *m, int il, float *res, int n, int pos0, int n_keep, q4_tap_fn tap, void *tap_ctx) {
-    layer *l = &m->layers[il];
-    const int hc = m->hc, D = m->n_embd, nh = m->ple.n_heads, ch = hc * D;
-    const size_t mark = m->arena_used;
+// The token-only part of the n-gram layer (Q4.10n): the table's rows of the batch (the hash of each token and its predecessors in m->kv_tokens, the reads) decoded to floats,
+// emb [n][n_heads][ple_row]. It reads nothing of the residual, so the GPU backend runs it on the E-cores while layer 0 runs. p is the pool of the reads; *seconds gets the hash and read time.
+void model_q4_ple_rows(model *m, pool *p, int n, int pos0, float *emb, double *seconds) {
+    const int nh = m->ple.n_heads;
     const double t0 = now_sec();
-    int64_t *rows = model_arena_alloc(m, (size_t)n * (size_t)nh * sizeof(int64_t));
+    int64_t *rows = xmalloc((size_t)n * (size_t)nh * sizeof(int64_t));
     for (int t = 0; t < n; t++) {
         int prev[8];
         for (int k = 0; k < m->ple.ngram - 1; k++) prev[k] = pos0 + t - 1 - k >= 0 ? m->kv_tokens[pos0 + t - 1 - k] : -1;
@@ -228,12 +230,111 @@ static void q4_ple(model *m, int il, float *res, int n, int pos0, int n_keep, q4
     }
     const int row_vals = m->ple_row;
     const size_t rb = gguf_row_bytes(m->ple_type, row_vals);
-    uint8_t *raw = model_arena_alloc(m, (size_t)n * (size_t)nh * rb);
+    uint8_t *raw = xmalloc((size_t)n * (size_t)nh * rb);
     char err[256];
-    if (ple_reader_get(m->ple_rd, m->pool, rows, n * nh, raw, err, sizeof err) < 0) die("the n-gram table: %s", err);
-    m->t.ple += now_sec() - t0;
-    float *emb = model_arena_alloc(m, (size_t)n * (size_t)nh * (size_t)row_vals * 4);
+    if (ple_reader_get(m->ple_rd, p, rows, n * nh, raw, err, sizeof err) < 0) die("the n-gram table: %s", err);
+    if (seconds) *seconds = now_sec() - t0;
     for (int i = 0; i < n * nh; i++) quant_decode_row(m->ple_type, raw + (size_t)i * rb, emb + (size_t)i * (size_t)row_vals, row_vals);
+    free(raw);
+    free(rows);
+}
+
+// The E-core worker (Q4.10n): one thread pinned to the first E-core with a pool of E-cores for the reads, started lazily; a job is a batch's rows. The CPUs are the upper half of the online
+// ones (cpu4-7 of the Core Ultra 7 258V: the P-cores keep cpu0-3). SLUICE_TEST_PLE_PRE_DELAY_MS (tests only): the worker waits this long before the job, so a reader that does not wait for it sees stale rows.
+typedef struct ple_pre {
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int state; // 0 idle, 1 job pending, 2 job running, 3 done, 4 quit
+    model *m;
+    int n, pos0;
+    float *emb;
+    int first_cpu, n_cpus;
+    double seconds;
+    char started;
+} ple_pre;
+
+static void *ple_pre_main(void *arg) {
+    ple_pre *w = arg;
+    pool *p = pool_create_on(w->n_cpus, w->first_cpu); // this thread is worker 0 of the pool, pinned to first_cpu
+    for (;;) {
+        pthread_mutex_lock(&w->mu);
+        while (w->state != 1 && w->state != 4) pthread_cond_wait(&w->cv, &w->mu);
+        if (w->state == 4) { pthread_mutex_unlock(&w->mu); break; }
+        w->state = 2;
+        pthread_mutex_unlock(&w->mu);
+        const char *delay = getenv("SLUICE_TEST_PLE_PRE_DELAY_MS");
+        if (delay) usleep((useconds_t)atoi(delay) * 1000);
+        model_q4_ple_rows(w->m, p, w->n, w->pos0, w->emb, &w->seconds);
+        pthread_mutex_lock(&w->mu);
+        w->state = 3;
+        pthread_cond_broadcast(&w->cv);
+        pthread_mutex_unlock(&w->mu);
+    }
+    pool_destroy(p);
+    return NULL;
+}
+
+void model_q4_ple_pre_start(model *m, int n, int pos0, float *emb) {
+    if (!m->ple_pre) {
+        ple_pre *w = xcalloc(1, sizeof *w);
+        pthread_mutex_init(&w->mu, NULL);
+        pthread_cond_init(&w->cv, NULL);
+        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        w->first_cpu = ncpu >= 2 ? (int)(ncpu / 2) : 0;
+        w->n_cpus = ncpu >= 2 ? (int)(ncpu - ncpu / 2) : 1;
+        if (w->n_cpus > pool_threads(m->pool)) w->n_cpus = pool_threads(m->pool); // the reader has a buffer a thread of the main pool
+        if (pthread_create(&w->thread, NULL, ple_pre_main, w)) die_errno("pthread_create n-gram prefetch");
+        w->started = 1;
+        m->ple_pre = w;
+    }
+    ple_pre *w = m->ple_pre;
+    pthread_mutex_lock(&w->mu);
+    if (w->state == 1 || w->state == 2) die("n-gram prefetch: a job is still running");
+    w->m = m;
+    w->n = n;
+    w->pos0 = pos0;
+    w->emb = emb;
+    w->state = 1;
+    pthread_cond_broadcast(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+}
+
+// Blocks until the job started last is done (a no-op when none is pending); returns the seconds of the hash and the reads.
+double model_q4_ple_pre_wait(model *m) {
+    ple_pre *w = m->ple_pre;
+    if (!w) return 0;
+    pthread_mutex_lock(&w->mu);
+    while (w->state == 1 || w->state == 2) pthread_cond_wait(&w->cv, &w->mu);
+    if (w->state == 3) w->state = 0;
+    const double s = w->seconds;
+    pthread_mutex_unlock(&w->mu);
+    return s;
+}
+
+void model_q4_ple_pre_free(model *m) {
+    ple_pre *w = m->ple_pre;
+    if (!w) return;
+    model_q4_ple_pre_wait(m);
+    pthread_mutex_lock(&w->mu);
+    w->state = 4;
+    pthread_cond_broadcast(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+    pthread_join(w->thread, NULL);
+    free(w);
+    m->ple_pre = NULL;
+}
+
+// build_ple: the layer's input residual gets the n-gram embedding's contribution. See src/model_ple.h for the rows.
+static void q4_ple(model *m, int il, float *res, int n, int pos0, int n_keep, q4_tap_fn tap, void *tap_ctx) {
+    layer *l = &m->layers[il];
+    const int hc = m->hc, D = m->n_embd, nh = m->ple.n_heads, ch = hc * D;
+    const size_t mark = m->arena_used;
+    const int row_vals = m->ple_row;
+    float *emb = model_arena_alloc(m, (size_t)n * (size_t)nh * (size_t)row_vals * 4);
+    double secs = 0;
+    model_q4_ple_rows(m, m->pool, n, pos0, emb, &secs);
+    m->t.ple += secs;
     if (tap) tap(tap_ctx, "ple_embd", -1, emb, n, nh * row_vals);
 
     float *key = model_arena_alloc(m, (size_t)n * (size_t)ch * 4), *value = model_arena_alloc(m, (size_t)n * (size_t)D * 4);
@@ -242,6 +343,12 @@ static void q4_ple(model *m, int il, float *res, int n, int pos0, int n_keep, q4
     float *gate = model_arena_alloc(m, (size_t)n * (size_t)hc * 4), *gated = model_arena_alloc(m, (size_t)n * (size_t)ch * 4), *normalized = model_arena_alloc(m, (size_t)n * (size_t)ch * 4);
     ple_ctx pc = {m, l, key, value, res, gate, gated, normalized, n};
     pool_run(m->pool, ple_token_task, &pc, n);
+    if (m->ple_probe) {
+        memcpy(m->ple_probe->key, key, (size_t)n * (size_t)ch * 4);
+        memcpy(m->ple_probe->value, value, (size_t)n * (size_t)D * 4);
+        memcpy(m->ple_probe->gate, gate, (size_t)n * (size_t)hc * 4);
+        memcpy(m->ple_probe->normalized, normalized, (size_t)n * (size_t)ch * 4);
+    }
     if (tap) {
         tap(tap_ctx, "ple_gate", il, gate, n, hc);
         tap(tap_ctx, "ple_gated_value", il, gated, n, ch);

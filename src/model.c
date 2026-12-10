@@ -661,6 +661,7 @@ void model_free(model *m) {
     free(m->pre_pos);
     for (int k = 0; k < m->n_part_fd; k++) close(m->part_fd[k]);
     free(m->part_fd);
+    model_q4_ple_pre_free(m);
     ple_reader_close(m->ple_rd);
     munmap(m->arena, m->arena_cap);
     for (int i = 0; i < m->n_threads; i++) free(m->attn_scores[i]);

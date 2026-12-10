@@ -10,7 +10,7 @@ All share the in-order queue `sk_queue()` of kernels.cpp.
 
 ## Hyper-connections (Q4.9a, qwen4exp)
 
-The parts of `model_q4_hc_mix` and `model_q4_hc_combine` (`src/model_qwen4.c`) that are not matrix products; the two products between them are `sk_mm`. No forward pass uses them yet (the GPU still refuses Qwen4).
+The parts of `model_q4_hc_mix` and `model_q4_hc_combine` (`src/model_qwen4.c`) that are not matrix products; the two products between them are `sk_mm`. The GPU forward uses them since Q4.9e (`q4_hc_mix`, `q4_run` in gpu_sycl.cpp).
 
 - `sk_hc_norm`: the RMS norm of each stream with the stream's own weight, one `sk_rmsnorm` launch a stream.
 - `sk_hc_split`: the down product's rows to the bottleneck (`silu(row / hc)`) and the inject logits (`row / hc`); bit-exact with the CPU.
@@ -18,6 +18,15 @@ The parts of `model_q4_hc_mix` and `model_q4_hc_combine` (`src/model_qwen4.c`) t
 - `sk_hc_combine`: `res[s] += block * 2 * sigmoid(inject[s])`.
 
 The last two are one thread a value (`exp_acc` for the sigmoid). Their test and the rule for the whole mixer: [sycl-kernels.md](sycl-kernels.md#the-composite-mixer-rule-q49a-qwen4exps-hyper-connections).
+
+## The n-gram layer's GPU part (Q4.10n, qwen4exp)
+
+The residual part of `q4_ple` (`src/model_qwen4.c`; the split with its file:line is in [gpu-backend.md](gpu-backend.md)), after the key and value products (`sk_mm` on the BF16 `ple_key` and `ple_value`) of the rows the E-core worker fetched:
+
+- `sk_ple_gate(key, res, value, wk, wq, wc, z, out, n, hc, D, eps)`: one work-group of 256 threads a row (token, stream), 8 values a thread (D a multiple of 256 up to 2,048): the grouped RMS norms of the key row (weight `ple_norm_key[s]`) and of the residual row (`ple_norm_query[s]`), their dot product over `sqrt(D)`, `z = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))` (`sigmoid_acc`), the gated value `value[t] * z` and its norm (`ple_norm_conv[s]`), written to `out` (which may be the key's own memory: the key row is read first) and `z` to `z[t][s]`. The sums (sum of squares, dot) are float over the work-group; the CPU sums in double: the kernel rule 1e-5 holds (measured 4e-7 to 9e-7).
+- `sk_ple_conv(res, norm, value, z, hist, w, n, hc, D, K, dil, H, bf16)`: one thread a channel `c = s * D + i` (adjacent threads, adjacent channels, so the reads of the `[n][hc * D]` rows coalesce), over the tokens in order: the dilated depthwise causal convolution `sum_k w[c][k] * x(t + k * dil)` with `x(j)` the history `hist[c][j]` for `j < H` else the normalised row (`H = (K - 1) * dil`; the kernel refuses another history length), the inputs rounded to BF16 first when the weights are BF16 (the CPU rounds the whole padded row), then `res[t][c] += value[t][i] * z[t][s] + silu(conv)` (`silu_poly`, the CPU's `vec_silu`); the history is then advanced in place to the last H values of the padded row (the source index is always ahead of the destination). Bit-exact with the CPU on the CPU's own normalised rows (measured 0 at 512 tokens with BF16 weights).
+
+Tests: `tests/test_sycl_ple.cpp` (`sycl_ple_q4`, `sycl_ple_antirez`; [testing.md](testing.md)).
 
 ## Harness and mutations (check_y3a)
 

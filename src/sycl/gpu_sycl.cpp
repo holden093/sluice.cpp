@@ -46,6 +46,7 @@ struct Acts {
     // qwen4exp (hc > 0): the residual streams and the hyper-connection mixer's tensors
     float *res, *xn, *rows, *lo, *gate4, *mixed, *inject, *blk, *xqd, *lqd;
     int8_t *xq, *lq;
+    float *pemb; // qwen4exp's n-gram rows of a batch, decoded by the E-core worker: [n][ple.n_heads][ple_row] (Q4.10n)
 };
 
 }
@@ -397,6 +398,7 @@ size_t act_layout(const model *m, int FS, size_t off[64]) {
         TAKE(N * hc * D, 4); TAKE(N * hc * D, 4); TAKE(N * (RK + hc), 4); TAKE(N * RK, 4); TAKE(N * hc * D, 4);            // res xn rows lo gate4
         TAKE(N * D, 4); TAKE(N * hc, 4); TAKE(N * D, 4);                                                                   // mixed inject blk
         TAKE(N * hc * D, 1); TAKE(N * hc * D / 32, 4); TAKE(N * RK, 1); TAKE(N * RK / 32, 4);                              // xq xqd lq lqd
+        TAKE((size_t)N * (m->ple_layer >= 0 ? (size_t)m->ple.n_heads * (size_t)m->ple_row : 1), 4);                         // pemb (the n-gram rows)
     }
     TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *));                                 // tab_gate tab_up tab_down
     TAKE(N * R + E, 16); TAKE(N * R, 4); TAKE(N * R, 4);                                   // tiles mem_tok mem_row
@@ -506,7 +508,7 @@ const gpu_kind gpu_kinds[ARCH_KIND_COUNT] = {
 };
 
 // ---- qwen4exp (Q4.9c): one layer through the backend's own code ------------------------------------------------------------------------------------------------------------
-// hc_mix -> DeltaNet or attention -> hc_combine -> hc_mix -> MoE -> hc_combine (model_q4_run_layer). Reached only through gpu_sycl_q4_layer (a test hook): the decode refuses qwen4exp.
+// hc_mix -> DeltaNet or attention -> hc_combine -> hc_mix -> MoE -> hc_combine (model_q4_run_layer). Reached through gpu_sycl_q4_layer (a test hook) and, since Q4.9e, through q4_run, which the normal decode uses.
 // The hyper-connection kernels are those of Q4.9a, the matrices go through mm with the input format of their weight type, the quantization sites are the ones qwen35moe uses (quant_k,
 // quant_fmt). The stages are unfused (a float tensor exists after each, so a test can look at it and give the next stage the CPU's); the fused kernels are a later step's.
 
@@ -750,6 +752,29 @@ void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res
     memcpy(res_out, a->res, (size_t)n * row * sizeof(float));
 }
 
+// The n-gram layer (Q4.10n). The rows of the batch were fetched and decoded on the E-cores (model_q4_ple_pre_start, started when the forward began); here the CPU thread waits for them (the GPU keeps
+// running what is enqueued) and enqueues the layer's GPU part: the key and value products of the rows (the layer's BF16 matrices), the gate and the normalizations (sk_ple_gate), and the dilated
+// convolution with its history, the silu and the addition into the residual (sk_ple_conv). Nothing waits for the device. The key lives in a->gate4 (the normalized rows replace it), the value in a->mixed
+// and the gates in a->inject: the buffers of the layer's first mixer, which comes after. SLUICE_PLE_CPU=1 keeps the CPU's path (a comparison switch).
+bool q4_ple_on_gpu(const model *m) { return m->ple_layer >= 0 && !getenv("SLUICE_PLE_CPU"); }
+
+void q4_ple_gpu(gpu *g, int il, int n) {
+    model *m = g->m;
+    Acts *a = &g->a;
+    layer *l = &m->layers[il];
+    const int hc = m->hc, D = m->n_embd, ein = m->ple.n_heads * m->ple_row;
+    m->t.ple += model_q4_ple_pre_wait(m); // the worker's hash and read seconds: overlapped work (the --stats "(n-gram reads)" line), not time on the critical path
+    const int fk = in_format(l->ple_key.t->type), fv = in_format(l->ple_value.t->type);
+    if (fk != fv) die("gpu: the n-gram key and value matrices take different input formats");
+    if (l->ple_key.n_in != ein || l->ple_value.n_in != ein || l->ple_key.n_out != hc * D || l->ple_value.n_out != D) die("gpu: the n-gram matrices have shapes %dx%d and %dx%d", l->ple_key.n_out, l->ple_key.n_in, l->ple_value.n_out, l->ple_value.n_in);
+    if (fk != GPU_IN_FLOAT) quant_fmt(fk, a->pemb, n, ein, a->xq, a->xqd);
+    const In in = in_one(fk, a->pemb, a->xq, a->xqd);
+    mm(&l->ple_key, in, a->gate4, n);
+    mm(&l->ple_value, in, a->mixed, n);
+    sk_ple_gate(a->gate4, a->res, a->mixed, l->ple_norm_key, l->ple_norm_query, l->ple_norm_conv, a->inject, a->gate4, n, hc, D, m->rms_eps);
+    sk_ple_conv(a->res, a->gate4, a->mixed, a->inject, m->ple_hist, l->ple_conv, n, hc, D, m->ple_conv_kernel, m->ple.ngram, m->ple_hist_len, m->ple_conv_type == T_BF16);
+}
+
 // The whole forward (model_q4_forward on the GPU): see gpu_sycl_test.h.
 // The qwen4exp forward of a batch up to the head mixer: a->hout [n_output][D] (enqueued; the caller waits). Shared by the test hook (gpu_sycl_q4_forward) and the normal decode (q4_decode).
 void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_tap_fn tap, const char *names, void *ctx) {
@@ -765,6 +790,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
         m->kv_tokens[pos0 + t] = tokens[t];
         model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
     }
+    if (q4_ple_on_gpu(m)) model_q4_ple_pre_start(m, n, pos0, a->pemb); // the n-gram rows on the E-cores while the embedding and layer 0 run
     // the embedding rows (CPU decode, as the decode loop does), repeated on the streams
     gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
     for (int t = 0; t < n; t++)
@@ -773,13 +799,21 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
         const int il = m->sched[si].physical;
         const bool last = si == m->n_sched - 1;
         if (il == m->ple_layer) {
-            // The n-gram layer stays on the CPU (model_q4_ple_op: the table's rows, the key and value matrices and the conv history are CPU work; its input is the residual in shared memory).
-            // WAIT for the GPU: the residual the previous layer wrote must be complete before the CPU reads it, and the CPU's additions must be complete before the next kernel is enqueued
-            // (they are: the CPU returns before the enqueue, host stores to the shared region are visible to a kernel enqueued afterwards).
-            sk_wait();
-            g->q4s.ple_waits++;
-            model_q4_ple_op(m, il, a->res, n, pos0, 0);
-            if (tap && q4_wanted(names, "ple_out")) tap(ctx, "ple_out", il, a->res, n, hc * D);
+            if (q4_ple_on_gpu(m)) {
+                q4_ple_gpu(g, il, n);
+                if (tap && q4_wanted(names, "ple_out")) {
+                    sk_wait();
+                    tap(ctx, "ple_out", il, a->res, n, hc * D);
+                }
+            } else {
+                // The n-gram layer on the CPU (SLUICE_PLE_CPU=1: model_q4_ple_op, its input is the residual in shared memory).
+                // WAIT for the GPU: the residual the previous layer wrote must be complete before the CPU reads it, and the CPU's additions must be complete before the next kernel is enqueued
+                // (they are: the CPU returns before the enqueue, host stores to the shared region are visible to a kernel enqueued afterwards).
+                sk_wait();
+                g->q4s.ple_waits++;
+                model_q4_ple_op(m, il, a->res, n, pos0, 0);
+                if (tap && q4_wanted(names, "ple_out")) tap(ctx, "ple_out", il, a->res, n, hc * D);
+            }
         }
         q4_layer_run(g, il, si, n, pos0, last ? n - n_output : 0, tap, names, ctx);
         if (m->dbg_layer) { // --dump-layers: the layer's output rows, as the CPU forward writes them (the GPU is waited for first)
@@ -981,6 +1015,23 @@ size_t gpu_sycl_act_bytes(const model *m, int fs) {
     return act_layout(m, fs, off);
 }
 
+void gpu_sycl_q4_ple(model *m, int il, float *res, int n, int pos0) {
+    try {
+        gpu *g = m->gpu;
+        if (!m->hc || m->ple_layer != il) die("gpu: gpu_sycl_q4_ple is for the n-gram layer of qwen4exp");
+        if (n < 1 || n > m->n_ubatch) die("gpu: an n-gram batch of %d tokens (the ubatch is %d)", n, m->n_ubatch);
+        Acts *a = &g->a;
+        sk_wait();
+        memcpy(a->res, res, (size_t)n * (size_t)m->hc * (size_t)m->n_embd * sizeof(float));
+        model_q4_ple_pre_start(m, n, pos0, a->pemb);
+        q4_ple_gpu(g, il, n);
+        sk_wait();
+        memcpy(res, a->res, (size_t)n * (size_t)m->hc * (size_t)m->n_embd * sizeof(float));
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
+}
+
 void gpu_sycl_q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res_out, gpu_q4_tap_fn tap, void *ctx) {
     try {
         q4_layer(m, il, res_in, n, pos0, res_out, tap, ctx);
@@ -1128,7 +1179,7 @@ static gpu *create_impl(model *m) {
     P(qshid, int8_t); P(qshidd, float); P(qh, int8_t); P(qhd, float); P(qk0, int8_t); P(qk0d, float);
     if (m->hc) {
         P(res, float); P(xn, float); P(rows, float); P(lo, float); P(gate4, float); P(mixed, float); P(inject, float); P(blk, float);
-        P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float);
+        P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(pemb, float);
     }
     P(tab_gate, const void *); P(tab_up, const void *); P(tab_down, const void *);
     P(tiles, uint32_t); P(mem_tok, uint32_t); P(mem_row, uint32_t);

@@ -11,22 +11,25 @@
 //     so each layer reacts to it as it does to kernel noise (its router's near ties flip). NOISE_REL = 2e-6 is the size of the router scores' deviation in the per-stage runs of Q4.9c
 //     (ffn_logits: at most 2.3e-6 of the largest score), which is what the routing depends on; the residual deviations there were 7e-8. Layers 16 to 39 have no per-layer limit (the noise itself erodes there); they are printed.
 //  R3 output, per position of the prompt batch: the share of positions whose top token equals the CPU's is at least the noise's minus 0.05 (a count, not a per-position check); the median and the maximum over
-//     the positions of KL(softmax(CPU) || softmax(GPU)) and of 1 - logit cosine are at most 2 x the noise's + 1e-6. Each differing top token is listed with the CPU's top-2 gap.
+//     the positions of KL(softmax(CPU) || softmax(GPU)) and of 1 - logit cosine are at most 2 x the noise's + 1e-6; for R3 the noise is the worst of NOISE_SEEDS_R3 = 10 seeds (3 until Q4.10n: the max over the positions is a heavy-tailed
+//     statistic, see docs/dev/testing.md, "Q4.10n: R3 over 10 noise seeds"; R2 and the rest keep 3). Each differing top token is listed with the CPU's top-2 gap; the position of the KL max is printed with its top-2 gap (EVIDENCE lines).
 //  R4 greedy steps: INFORMATION only, not pass/fail. The GPU feeds its own argmax for 16 steps after the 37-token prompt; the test prints each step (the two tokens, the CPU's top-2 gap, the GPU's
 //     change of that gap, KL) up to the first step whose token is not the CPU's, and that step with the CPU's gap. (History: the first rule accepted a difference at a CPU top-2 gap within 2 x
 //     the noise's largest logit change, 10.7 logits: vacuous. The second compared the first difference with that of 3, then 11, noisy CPU chains; the evidence showed that the GPU is not an
 //     exchangeable sample with them: its chained drift is larger than random noise's of the same per-layer size, see docs/dev/testing.md. The binding judgement of the chained GPU output is
 //     Q4.9e's: the reference tests against the llama.cpp oracle under the Qwen4 rules, with llama.cpp's own noise set.)
-//  R5 the n-gram layer's output ("ple_out"): in the FORCED pass (below) it is the CPU's, bit for bit (the same code on the same input: layer 0's output is the CPU's); in the free pass it is judged
-//     as the layers 0 to 15 are.
+//  R5 the n-gram layer's output ("ple_out"): in the FORCED pass (below) the input is the CPU's (layer 0's output is the CPU's). Side A is the GPU forward's n-gram layer, side B the CPU forward's model_q4_ple_op. With
+//     SLUICE_PLE_CPU=1 side A is that same CPU code, so the values must be equal bit for bit; on the default path (Q4.10n: E-core rows + GPU kernels, floats summed in another order, the XMX
+//     BF16 key and value products) they differ in the last bits and the rule is max difference / max value at most 2 x the value recorded for the file and size + 1e-6 (tests/q4_fwd_r5_floors.txt; a missing, duplicate or zero entry fails; no tap data fails),
+//     the bit count being printed. In the free pass it is judged as the layers 0 to 15 are.
 //  R6 the indexer's keys, in the FORCED pass (each layer's output replaced by the CPU's after it, so every layer's input is the CPU's): the raw and pooled keys of every attention layer within
 //     2e-3 of the largest key (F16 rounding) of the CPU's; the indexer selects every cell (the dense case) in both. In the free passes the keys follow the chained residual and are printed.
 //  Passes: FREE with taps (R2 R3 R5 R7), FORCED (taps on l_last and ple_out only: R5 R6, and the BIAS table), FREE without taps and with the delay kernel (R3 R4 R7).
 //     The delay kernel (SLUICE_TEST_Q4_DELAY_ITERS, tests only) is enqueued TWICE in each layer: at the start of the layer, and before its last kernel (the final hc_combine). A CPU read of a
 //     device result that skipped its wait reads stale data; the spin at the start of the layer is absorbed by the waits inside it (the router's, the MoE's), so by the end of layer 0 the data
 //     were complete and a missing wait before the n-gram layer was not seen (the first no-wait-before-ple mutant survived); the spin before the last kernel keeps the residual unfinished when the
-//     layer returns. The n-gram layer's wait is seen through the outputs; the forced pass sees the indexer's, whose result the dense attention does not use.
-//  R7 work: the last layer's MoE ran on n_output rows; the GPU waited once before the n-gram layer and once before each of the indexer's layers of a batch.
+//     layer returns. Since Q4.10n the n-gram layer waits for nothing on the device (its rows come from the E-core worker: the sync mutant is in tests/test_sycl_ple.cpp); with SLUICE_PLE_CPU=1 its wait is seen through the outputs. The forced pass sees the indexer's, whose result the dense attention does not use.
+//  R7 work: the last layer's MoE ran on n_output rows; the GPU waited once before each of the indexer's layers of a batch, and not before the n-gram layer (once with SLUICE_PLE_CPU=1).
 //  R8 a context of 2,051 tokens is accepted and one of 2,052 (and 2,060) is refused ("Q4.10") before anything is touched (the position and the token ids of the cells).
 // A limit is never changed to make a run pass (rule 5 of the reference rules: the first failing layer is compared by stage first).
 // Usage: test_sycl_q4fwd MODEL ORACLE_DIR (only the prompt ids are read from it). Needs a Level Zero GPU and the files (skips with 77 without).
@@ -37,6 +40,8 @@
 #include <cstring>
 #include <string>
 #include <unistd.h>
+#include <map>
+#include <set>
 #include <vector>
 
 extern "C" {
@@ -50,7 +55,8 @@ extern "C" {
 #include "sycl/sycl_mem.h"
 
 static const double NOISE_REL = 2e-6;
-static const int NOISE_SEEDS = 3;
+static const int NOISE_SEEDS = 3;     // the seeds of the per-layer limits (R2, R5, the one-layer evidence)
+static const int NOISE_SEEDS_R3 = 10; // the seeds of the output limits (R3): seeds 1 to 3 are the same chains as above; Q4.10n, rule 5: the KL max of a free run is a heavy-tailed statistic of one position
 static const int CUT = 15;
 static const int N_STEPS = 16;
 static const double FACTOR = 2.0, FLOOR = 1e-6;
@@ -199,7 +205,10 @@ struct GpuRun {
     const Chain *ref = nullptr;
     bool forced = false;     // the tap replaces l_last with the CPU's
     long ple_bits = 0;       // forced: the values of ple_out that differ from the CPU's in bits
+    double ple_rel = 0;      // forced: max difference / max value of ple_out against the CPU's
     std::vector<Stat> layer; // per layer
+    std::vector<char> layer_seen; // per layer: the tap delivered l_last (no data must not pass a limit)
+    bool ple_seen = false;        // the tap delivered ple_out
     std::vector<std::vector<float>> diff; // per layer: got - want (the GPU's output minus the CPU's), all rows
     Stat ple;
     int n = 0, n_output = 0;
@@ -209,18 +218,75 @@ static void gpu_tap(void *, const char *name, int il, float *data, int n, int wi
     GpuRun &r = *g_gpu;
     if (!r.ref) return;
     const size_t w = (size_t)width;
+    if (!r.forced && getenv("SLUICE_Q4F_TRACE") && !strcmp(name, "ffn_logits")) { // evidence (Q4.10n): the GPU's router scores of the traced token, best first, with the gaps near the 8th place
+        const int tp = atoi(getenv("SLUICE_Q4F_TRACE"));
+        if (tp < n && il >= 0 && il < 8) {
+            std::vector<std::pair<float, int>> sc;
+            for (int e = 0; e < width; e++) sc.push_back({data[(size_t)tp * w + (size_t)e], e});
+            std::sort(sc.begin(), sc.end(), [](const std::pair<float, int> &x, const std::pair<float, int> &y) { return x.first > y.first; });
+            fprintf(stderr, "TRACE n=%d layer %2d router of token %d (the GPU's scores; experts of ranks 6 to 11, score / gap to the next):", n, il, tp);
+            for (int k = 5; k < 11; k++) fprintf(stderr, " #%d e%d %.4f / %.2e;", k + 1, sc[(size_t)k].second, sc[(size_t)k].first, sc[(size_t)k].first - sc[(size_t)k + 1].first);
+            fprintf(stderr, " largest %.4f\n", sc[0].first);
+        }
+    }
     if (!strcmp(name, "ple_out")) {
+        r.ple_seen = true;
         r.ple = layer_stat(r.ref->ple_out.data(), data, n, w);
         for (size_t i = 0; i < (size_t)n * w; i++) r.ple_bits += memcmp(&data[i], &r.ref->ple_out[i], 4) != 0;
+        {
+            double d = 0, mx = 0;
+            for (size_t i = 0; i < (size_t)n * w; i++) { d = std::max(d, (double)std::fabs(data[i] - r.ref->ple_out[i])); mx = std::max(mx, (double)std::fabs(r.ref->ple_out[i])); }
+            r.ple_rel = mx > 0 ? d / mx : d;
+        }
     } else if (!strcmp(name, "l_last") && il >= 0) {
         const std::vector<float> &want = r.ref->layers[(size_t)il];
         if ((size_t)n * w != want.size()) die("l_last of layer %d: %d rows against the CPU's %zu", il, n, want.size() / w);
         r.layer[(size_t)il] = layer_stat(want.data(), data, n, w);
+        r.layer_seen[(size_t)il] = 1;
+        if (!r.forced && getenv("SLUICE_Q4F_TRACE")) { // evidence (Q4.10n): the token with the largest 1 - cos at this layer, and the token given in SLUICE_Q4F_TRACE
+            const int tp = atoi(getenv("SLUICE_Q4F_TRACE"));
+            int qmax = 0;
+            double vmax = -1, vt = -1;
+            for (int t = 0; t < n; t++) {
+                const double d = std::max(0.0, one_minus_cos(want.data() + (size_t)t * w, data + (size_t)t * w, w));
+                if (d > vmax) { vmax = d; qmax = t; }
+                if (t == tp) vt = d;
+            }
+            fprintf(stderr, "TRACE n=%d layer %2d: token %d 1-cos %.3e; the largest over the tokens %.3e at token %d\n", n, il, tp, vt, vmax, qmax);
+        }
         if ((size_t)il >= r.diff.size()) r.diff.resize((size_t)il + 1);
         r.diff[(size_t)il].resize(want.size());
         for (size_t i = 0; i < want.size(); i++) r.diff[(size_t)il][i] = data[i] - want[i];
         if (r.forced) memcpy(data, want.data(), want.size() * 4); // the next layer starts from the CPU's own residual
     }
+}
+
+// The recorded R5 values (Q4.10n): file|nTOKENS|max difference / max value of the n-gram layer's output from the CPU's input (SLUICE_Q4F_RECORD=path appends them). The limit on the default path is
+// 2 x the recorded value + 1e-6; a missing, duplicate, zero or unreadable entry FAILS (the rules of tests/hc_floors.txt).
+#ifndef Q4F_R5_FLOORS
+#define Q4F_R5_FLOORS "tests/q4_fwd_r5_floors.txt"
+#endif
+static std::map<std::string, double> g_r5;
+static std::set<std::string> g_r5_dup;
+static bool g_r5_readable;
+static std::string g_file;
+static void load_r5_floors() {
+    const char *path = getenv("SLUICE_Q4F_R5_FLOORS") ? getenv("SLUICE_Q4F_R5_FLOORS") : Q4F_R5_FLOORS;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    g_r5_readable = true;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        if (*line == '#') continue;
+        line[strcspn(line, "\n")] = 0;
+        char *last = strrchr(line, '|');
+        if (!last) continue;
+        *last = 0;
+        const std::string key = line;
+        if (g_r5.count(key)) g_r5_dup.insert(key);
+        g_r5[key] = atof(last + 1);
+    }
+    fclose(f);
 }
 
 static std::vector<int> read_ids(const std::string &path) {
@@ -250,6 +316,17 @@ static Output output_stat(const float *ref, const float *test, int rows, int V, 
         o.top_equal += eq;
         if (!eq && list) fprintf(stderr, "  %s position %d: top token %d (CPU) against %d; the CPU's top-2 logit gap %.3e\n", what.c_str(), p, argmax(a, V), argmax(b, V), gap12(a, V));
         for (int i = 0; i < V; i++) o.max_logit_change = std::max(o.max_logit_change, (double)std::fabs(a[i] - b[i]));
+    }
+    if (list && rows > 1) { // evidence for the R3 KL max (Q4.10n): where it is, whether the CPU's top two logits are a near tie there, and the other positions
+        std::vector<int> idx((size_t)rows);
+        for (int p = 0; p < rows; p++) idx[(size_t)p] = p;
+        std::sort(idx.begin(), idx.end(), [&](int x, int y) { return kls[(size_t)x] > kls[(size_t)y]; });
+        std::vector<double> sorted = kls;
+        std::sort(sorted.begin(), sorted.end());
+        const int p0 = idx[0], p1 = idx[1];
+        const float *a0 = ref + (size_t)p0 * V, *b0 = test + (size_t)p0 * V;
+        fprintf(stderr, "  EVIDENCE %s KL by position: max %.3e at position %d (CPU top token %d, GPU top token %d, the CPU's top-2 logit gap %.3e, the GPU's %.3e), second largest %.3e at position %d (CPU top-2 gap %.3e), median %.3e, 90th percentile %.3e\n",
+                what.c_str(), kls[(size_t)p0], p0, argmax(a0, V), argmax(b0, V), gap12(a0, V), gap12(b0, V), kls[(size_t)p1], p1, gap12(ref + (size_t)p1 * V, V), sorted[(size_t)rows / 2], sorted[(size_t)rows * 9 / 10]);
     }
     o.kl = stat_of(kls);
     o.cos = stat_of(coss);
@@ -291,20 +368,22 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
     Output noise_out;
     noise_out.top_equal = n;
     noise_out.positions = n;
-    for (int seed = 1; seed <= NOISE_SEEDS; seed++) {
+    for (int seed = 1; seed <= NOISE_SEEDS_R3; seed++) {
         Chain noisy;
         reset_state(m);
         cpu_chain(m, tok, n, n, 0, seed, noisy, true);
-        for (int il = 0; il < NL; il++) {
+        if (seed <= NOISE_SEEDS) for (int il = 0; il < NL; il++) {
             const Stat s = layer_stat(clean.layers[(size_t)il].data(), noisy.layers[(size_t)il].data(), n, (size_t)m->hc * (size_t)m->n_embd);
             noise_seed_layer[seed].push_back(s);
             noise_rel[seed].push_back(rel_norm(clean.layers[(size_t)il].data(), noisy.layers[(size_t)il].data(), clean.layers[(size_t)il].size()));
             noise_layer[(size_t)il].median = std::max(noise_layer[(size_t)il].median, s.median);
             noise_layer[(size_t)il].max = std::max(noise_layer[(size_t)il].max, s.max);
         }
-        const Stat ps = layer_stat(clean.ple_out.data(), noisy.ple_out.data(), n, (size_t)m->hc * (size_t)m->n_embd);
-        noise_ple.median = std::max(noise_ple.median, ps.median);
-        noise_ple.max = std::max(noise_ple.max, ps.max);
+        if (seed <= NOISE_SEEDS) {
+            const Stat ps = layer_stat(clean.ple_out.data(), noisy.ple_out.data(), n, (size_t)m->hc * (size_t)m->n_embd);
+            noise_ple.median = std::max(noise_ple.median, ps.median);
+            noise_ple.max = std::max(noise_ple.max, ps.max);
+        }
         const Output o = output_stat(clean.logits.data(), noisy.logits.data(), n, V, false, label);
         noise_out.kl.median = std::max(noise_out.kl.median, o.kl.median);
         noise_out.kl.max = std::max(noise_out.kl.max, o.kl.max);
@@ -339,7 +418,7 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
         m->arena_used = 0;
     }
     fprintf(stderr, "%s: the noise (relative %.0e on every layer input, %d seeds, worst): top token equal at %d of %d positions, KL median %.2e max %.2e, 1 - logit cosine median %.2e max %.2e, largest logit change %.3e\n",
-            label.c_str(), NOISE_REL, NOISE_SEEDS, noise_out.top_equal, n, noise_out.kl.median, noise_out.kl.max, noise_out.cos.median, noise_out.cos.max, noise_out.max_logit_change);
+            label.c_str(), NOISE_REL, NOISE_SEEDS_R3, noise_out.top_equal, n, noise_out.kl.median, noise_out.kl.max, noise_out.cos.median, noise_out.cos.max, noise_out.max_logit_change);
 
     // ---- the GPU: three passes (see the header)
     enum { FREE_TAPS, FORCED, FREE_DELAY };
@@ -353,6 +432,8 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
         run.ref = &clean;
         run.forced = pass == FORCED;
         run.layer.assign((size_t)NL, Stat());
+        run.layer_seen.assign((size_t)NL, 0);
+        run.ple_seen = false;
         g_gpu = &run;
         reset_state(m);
         if (pass == FREE_TAPS) unsetenv("SLUICE_TEST_Q4_DELAY_ITERS");
@@ -360,12 +441,18 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
         std::vector<float> logits((size_t)n * (size_t)V);
         char why[256];
         const int rc = gpu_sycl_q4_forward(m, tok, n, n, 0, logits.data(), pass == FREE_DELAY ? nullptr : gpu_tap, pass == FORCED ? "l_last,ple_out" : nullptr, nullptr, why, sizeof why);
-        report(what, "the batch is accepted", rc, 0);
+        report(what, "the batch is accepted", rc != 0 ? 1 : 0, 0);
         if (rc) continue;
         const gpu_q4_stats st = gpu_sycl_q4_stats(m);
         report(what, "R7 the last layer's MoE rows: output rows only (n_output)", std::fabs((double)st.last_moe_rows - n), 0);
-        report(what, "R7 waits before the n-gram layer", std::fabs((double)st.ple_waits - 1), 0);
+        report(what, "R7 waits before the n-gram layer (none since Q4.10n: it runs on the GPU; 1 with SLUICE_PLE_CPU)", std::fabs((double)st.ple_waits - (getenv("SLUICE_PLE_CPU") ? 1 : 0)), 0);
         report(what, "R7 waits before the indexer (one for each of its layers)", std::fabs((double)st.idx_waits - n_idx_layers), 0);
+        if (pass != FREE_DELAY) { // taps were given: every tensor judged below must have been delivered (no data must not pass)
+            report(what, "R5 the GPU offered ple_out", run.ple_seen ? 0 : 1, 0);
+            long missing = 0;
+            for (int il = 0; il < NL; il++) missing += !run.layer_seen[(size_t)il];
+            report(what, "R2 the GPU offered l_last of every layer (layers missing)", (double)missing, 0);
+        }
         if (pass == FREE_TAPS) {
             for (int il = 0; il < NL; il++) {
                 char sub[112];
@@ -426,7 +513,24 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
                         label.c_str(), il, sc > 0 ? mean / sc : 0.0, z, nn > 0 ? pos / nn : 0.0, cosprev, std::sqrt(d2 / w2), std::sqrt(sn / w2), std::sqrt(sn) / std::sqrt(quad), std::sqrt(fn / w2),
                         fn > 0 && sn > 0 ? dot / std::sqrt(fn * sn) : 0.0, noise_rel[1][(size_t)il], noise_rel[2][(size_t)il], noise_rel[3][(size_t)il]);
             }
-            report(what, "R5 the n-gram layer's output: values differing from the CPU's in bits", 0, run.ple_bits);
+            if (getenv("SLUICE_PLE_CPU")) // the old path runs the CPU's own n-gram code on the CPU's input: bit for bit
+                report(what, "R5 the n-gram layer's output (SLUICE_PLE_CPU=1): values differing from the CPU's in bits", (double)run.ple_bits, 0);
+            else { // the GPU kernels sum in another order: a limit tied to the recorded value of the real code (2 x it + 1e-6), as Q4.9a's floors
+                const std::string key = g_file + "|n" + std::to_string(n);
+                if (const char *rec = getenv("SLUICE_Q4F_RECORD")) {
+                    FILE *f = fopen(rec, "a");
+                    if (!f) die_errno("open %s", rec);
+                    fprintf(f, "%s|%.3e\n", key.c_str(), std::max(run.ple_rel, 1e-9));
+                    fclose(f);
+                }
+                const std::string sub = "R5 the n-gram layer's output on the CPU's input: max difference / max value (limit 2 x the recorded + 1e-6)";
+                if (!g_r5_readable) report(what, "R5 cap: cannot read the table of recorded values", 1, 0);
+                else if (g_r5_dup.count(key)) report(what, "R5 cap: duplicate entry \"" + key + "\"", 1, 0);
+                else if (!g_r5.count(key)) report(what, "R5 cap: no entry \"" + key + "\"", 1, 0);
+                else if (!(g_r5[key] > 0)) report(what, "R5 cap: the entry \"" + key + "\" is not positive", 1, 0);
+                else report(what, sub, run.ple_rel, 2 * g_r5[key] + 1e-6);
+                info(what, "R5 values differing from the CPU's in bits (information on this path)", (double)run.ple_bits);
+            }
             double worst = 0;
             for (int il = 0; il < NL; il++) worst = std::max(worst, run.layer[(size_t)il].max);
             info(what, "one layer from the CPU's input: largest per-token 1-cos over the 40 layers", worst);
@@ -469,6 +573,7 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
                 if (clean.idx_raw[il].empty()) continue;
                 for (int what_i = 0; what_i < 2; what_i++) {
                     const std::vector<float> &a = what_i ? clean.idx_pool[il] : clean.idx_raw[il], &b = what_i ? gpu_idx.idx_pool[il] : gpu_idx.idx_raw[il];
+                    if (a.size() != b.size()) { report(what, "R6 the indexer keys of layer " + std::to_string(il) + " have the CPU's size", 1, 0); continue; }
                     double d = 0, mx = 0;
                     for (size_t i = 0; i < a.size(); i++) { d = std::max(d, (double)std::fabs(a[i] - b[i])); mx = std::max(mx, (double)std::fabs(a[i])); }
                     const double rel = mx > 0 ? d / mx : d;
@@ -505,7 +610,7 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
                     char w2[256];
                     if (gpu_sycl_q4_forward(m, &next, 1, 1, n + s, one.data(), nullptr, nullptr, nullptr, w2, sizeof w2)) { report(what, "greedy step refused", 1, 0); break; }
                     const gpu_q4_stats s2 = gpu_sycl_q4_stats(m);
-                    if (s2.last_moe_rows != 1) report(what, "R7 a one-token step's MoE rows", s2.last_moe_rows, 1);
+                    if (s2.last_moe_rows != 1) report(what, "R7 a one-token step's MoE rows", std::fabs((double)s2.last_moe_rows - 1), 0);
                     next = argmax(one.data(), V);
                     gpu_now = &one;
                 }
@@ -524,7 +629,7 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
         std::vector<float> one((size_t)V);
         char why[256];
         const int rc = gpu_sycl_q4_forward(m, tok, n, 1, 0, one.data(), nullptr, nullptr, nullptr, why, sizeof why);
-        report(what, "the batch is accepted", rc, 0);
+        report(what, "the batch is accepted", rc != 0 ? 1 : 0, 0);
         if (!rc) {
             report(what, "R7 the last layer's MoE rows: 1 (the output row)", std::fabs((double)gpu_sycl_q4_stats(m).last_moe_rows - 1), 0);
             const float *ref = &clean.logits[(size_t)(n - 1) * V];
@@ -551,6 +656,9 @@ int main(int argc, char **argv) {
     const int N = 120;
     for (int i = 0; (int)ids.size() < N; i++) ids.push_back(more[(size_t)i]);
 
+    g_file = argv[1];
+    g_file = g_file.substr(g_file.find_last_of('/') + 1);
+    load_r5_floors();
     gguf *g = gguf_open(argv[1]);
     model_params mp = {.n_ctx = 2100, .n_ubatch = 128, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .gpu = 1};
     model *m = model_load(argv[1], g, &mp);
@@ -562,7 +670,7 @@ int main(int argc, char **argv) {
         char why[256] = "";
         std::vector<float> lg((size_t)m->n_vocab);
         const int rc_ok = gpu_sycl_q4_forward(m, ids.data(), 1, 1, 2050, lg.data(), nullptr, nullptr, nullptr, why, sizeof why);
-        report("refusal", "R8 a context of 2,051 tokens is accepted", rc_ok, 0);
+        report("refusal", "R8 a context of 2,051 tokens is accepted", rc_ok != 0 ? 1 : 0, 0);
         report("refusal", "R8 the accepted batch is counted (n_past = 2,051)", m->n_past == 2051 ? 0 : 1, 0);
         for (int k = 0; k < 2; k++) {
             const int n_try = k ? 20 : 2, pos0 = k ? 2040 : 2050;
