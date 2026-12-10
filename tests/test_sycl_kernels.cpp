@@ -981,7 +981,7 @@ static int check_row_lengths(const bigbufs &bb) {
 
 // ---- Q4.10b-b: the BF16 single-token matvec on the shapes the engine calls (q4_deltanet, q4_attention, q4_moe, q4_hc_mix: wqkv 8192 x 2048, wqkv_gate 4096 x 2048, the 32-row alpha and beta,
 // wk and wv 512 rows, wo and ssm_out 2048 x 4096, the shared expert, the mixers' 260 x 8192 and 8192 x 256). Random BF16 weights (the shapes, not the model, are the point).
-//   1. the default layout is the fast one, A r1 sg16 (Q4.10b-a measured 84 to 100 GB/s for it against 66 to 89 for the former default A r2): the name is pinned;
+//   1. the default layout is the fast one, A r1 sg16 (Q4.10b-a measured 82 to 100 GB/s for it against 66 to 89 for the former default A r2): the name is pinned;
 //   2. sk_mv equals the CPU within 1e-5 (check_dense) on every shape;
 //   3. the three layouts r1, r2 and r4 give the same result in every bit: the lane mapping over the sub-blocks and the sub-group's reduction fix the summation order of a row, the rows a
 //      sub-group takes do not (so the default can change without a changed result);
@@ -1043,6 +1043,36 @@ static int check_bf16_shapes(const bigbufs &bb) {
             for (size_t i = 0; i < (size_t)n * sh.rows; i++) bad += memcmp(&bb.y[i], &y2[i], 4) != 0;
             fprintf(stderr, "%-44s n=%d  rows differing from sk_mv in any bit %ld  %s\n", what, n, bad, bad ? "FAIL" : "ok");
             ok &= bad == 0;
+        }
+        sy_free(w);
+    }
+    return ok;
+}
+
+// ---- Q4.10b-d: the BF16 batch kernel on the matrix engines (sk_mm with 64 or more inputs). Every batch configuration (check_dense runs all sk_mm_variants and the sk_mm default) against the CPU
+// within 1e-5 on the engine's BF16 shapes at 64, 128 and 512 inputs, and on shapes that are not tile multiples: 37 and 261 rows (the 8-row tiles overlap), 97 and 127 inputs (the 16-input
+// blocks are padded), K = 192 and 320 (n_in is a multiple of 64 but not of the kernel's larger steps). The inputs are rounded to BF16 as the CPU rounds them (`quant_input`) by the pack pass,
+// the products are exact in FP32 and the sums differ from the CPU's only by their order. The batch-invariance rule below 64 inputs is another path and is not touched (check_bf16_shapes).
+static int check_bf16_batch(const bigbufs &bb) {
+    int ok = 1;
+    // the batch default runs on the matrix engines; the SIMT kernel stays as variant 0 for comparison
+    {
+        const char *def = sk_mm_variant_name(T_BF16, sk_mm_default(T_BF16)), *old = sk_mm_variant_name(T_BF16, 0);
+        const int xmx = !strncmp(def, "xmx", 3) && strncmp(old, "xmx", 3) != 0 && sk_mm_variants(T_BF16) > 1;
+        fprintf(stderr, "%-44s batch default [%s], variant 0 [%s], %d configurations  %s\n", "bf16 batch default", def, old, sk_mm_variants(T_BF16), xmx ? "ok" : "FAIL");
+        ok &= xmx;
+    }
+    const struct { const char *what; int n_in, rows; } shapes[] = {
+        {"wqkv", 2048, 8192}, {"wqkv_gate", 2048, 4096}, {"ssm_out/wo", 4096, 2048}, {"shared down", 512, 2048}, {"hc down", 8192, 260}, {"hc up", 256, 8192},
+        {"37 rows", 2048, 37}, {"261 rows", 2048, 261}, {"K 192", 192, 520}, {"K 320", 320, 100}};
+    for (const auto &sh : shapes) {
+        uint8_t *w = wide_bf16_weights(sh.n_in, sh.rows, (unsigned)(sh.n_in * 11 + sh.rows));
+        for (int n : {64, 97, 127, 128, 512}) {
+            if ((size_t)n * sh.rows > (size_t)MAX_N * MAX_ROWS || (size_t)n * sh.n_in > (size_t)MAX_N * 4096) continue;
+            if (n == 97 || n == 127) { if (sh.rows > 520) continue; } // the odd input counts on the small shapes only
+            char what[96];
+            snprintf(what, sizeof what, "bf16 batch %s %d x %d", sh.what, sh.rows, sh.n_in);
+            ok &= check_dense(bb, what, T_BF16, w, sh.n_in, sh.rows, n);
         }
         sy_free(w);
     }
@@ -3179,6 +3209,7 @@ int main(int argc, char **argv) {
     }
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_row_lengths(bb);
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_bf16_shapes(bb);
+    if (!getenv("SYCL_LAYER_ONLY")) ok &= check_bf16_batch(bb);
     if (getenv("SYCL_CHECK_ROWLEN_ONLY")) {
         model_free(m);
         gguf_close(g);

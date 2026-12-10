@@ -571,3 +571,14 @@ First change of the speed work after the first measurement (Q4.10b-a): the BF16 
 | BF16 matvec stages of the profile, ms | 68.36 | 57.59 |
 
 The first pair of repeats ran slow on both sides (the first run of the chain: prompt 78.4 and 121.1 tok/s), which is why the generation means are 10.50 and 11.32 (+7.8%) and the medians 10.63 and 12.04 (+13.3%); the other two pairs gave +13.6% and +13.3% (after against before of the same repeat). The estimate of Q4.10b-a was 11.57 ms saved of 92.7: measured 11.74 ms of the cold token and 10.78 ms of the BF16 matvec stages. Unsloth's file: generation 17.70 to 17.85 tok/s (+0.8%, three repeats each; it has few BF16 matrices). The multi-input path takes one row a sub-group too (`MVN_BF16_R` = 1): the two-input product on wqkv takes 371 us against 467 us.
+
+### Qwen4 BF16 batch kernel on the matrix engines (Q4.10b-d)
+
+For 64 or more inputs the BF16 matrices of antirez's file run on the matrix engines (`xmx bf16 8x16x16`, docs/dev/sycl-kernels.md) instead of the SIMT kernel. Same speed run (1,314-token prompt, 64 greedy tokens, 12288 MiB cache), the binaries of Q4.10b-b ("before") and of this step ("after") interleaved three times, nothing else on the machine; every figure and its log line: `docs/roadmap/epic-evidence/Q4/10b-d/numbers.md`. Preliminary and still unoptimised.
+
+| antirez's file | before | after |
+|---|---|---|
+| prompt, s (tok/s), three repeats | 13.87, 10.02, 10.67 (94.7, 131.2, 123.2) | 7.69, 7.65, 7.46 (170.9, 171.9, 176.2) |
+| generation, tok/s, three repeats | 12.03, 12.19, 12.19 | 12.22, 11.76, 12.22 |
+
+The prompt takes 7.65 s at the median against 10.67 s (the first before run was slow, 13.87 s; without it 10.0 to 10.7 s): about 2.4 s less, not the 4.0 s of the estimate of Q4.10b-a. What remains of the 7.6 s is not the BF16 products any more (the per-shape kernel times at 512 inputs fell 4 to 7 times: wqkv 9.8 ms -> 1.6 ms, wqkv_gate 4.9 -> 0.74, ssm_out 4.8 -> 0.83) but the other stages and the 4 s of expert reads of the prompt (hit rate 58%). Generation is unchanged (the batch kernel is not on its path). Unsloth's file: the same prompt 7.52 s -> 6.64 s at the median and generation 17.92 -> 18.00 tok/s; its BF16 matrices are not run on the GPU, so this is the machine's drift between the runs (a before run at 7.5 s and the after runs at 6.6 s, three repeats each: noise, not the step). The XMX kernel sums in another order: the free-run deviations of antirez's 120-token layer tests moved and their caps were re-recorded (docs/dev/testing.md).

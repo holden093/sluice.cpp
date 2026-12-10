@@ -534,7 +534,7 @@ const Variant v_f32[] = {
     {"B r1 sg32", mv_f32_b<1, 32, 2>}, {"B r2 sg32", mv_f32_b<2, 32, 2>},
 };
 
-// Default layout per type (index into the table), the fastest measured (results.md, SYCL Y1). BF16 (Q4.10b): A r1 sg16, one row a sub-group: it reads the weights of Qwen4's matrices at 84 to 100
+// Default layout per type (index into the table), the fastest measured (results.md, SYCL Y1). BF16 (Q4.10b): A r1 sg16, one row a sub-group: it reads the weights of Qwen4's matrices at 82 to 100
 // GB/s where A r2 sg16 (the earlier default) read 66 to 89 (docs/roadmap/epic-evidence/Q4/10b-a/numbers.md). The layouts give the same result in every bit (a row's summation order is fixed by
 // the lane mapping over the sub-blocks and the sub-group's reduction, not by how many rows a sub-group takes), so no result changes and the multi-input path keeps every input equal to sk_mv.
 constexpr int DEF_Q8_0 = 3, DEF_IQ3_S = 3, DEF_IQ4_XS = 2, DEF_Q6_K = 2, DEF_F32 = 1, DEF_Q4_K = 2, DEF_Q5_K = 2, DEF_BF16 = 0;
@@ -569,6 +569,7 @@ struct MmArgs {
     const int8_t *q;                  // quantized inputs and their scales
     const float *d;
     const uint8_t *bp;                // inputs packed for the matrix unit (pack_inputs)
+    uint8_t *bp32;                    // the same buffer, written by pack_bf16
     const float *dp;                  // scales of the packed inputs
     float *y;
     size_t row_bytes;
@@ -1311,6 +1312,78 @@ template <bool BF> void mm_f32(const MmArgs &a, uint32_t n_tiles) {
 }
 
 
+// ---- BF16 batch kernel on the matrix engines (Q4.10b-d). Xe2 accepts joint_matrix A/B bfloat16 with a float accumulator at 8 rows x 16 columns x K 16
+// (jm_probe, docs/roadmap/epic-evidence/Q4/10b-d/probe.log; 16 or 32 rows are refused by the compiler for intel_gpu_lnl_m). C[row][member] = sum over k of W[row][k] * X[member][k]:
+// A is 8 rows of the weights read straight from memory (a BF16 weight is the top half of a float), B is the 16 members x 16 values of the inputs, packed by
+// pack_bf16 (rounded to BF16 as the CPU's quant_input rounds them, pairs of consecutive values interleaved: [k / 2][member][2]). The products are exact in FP32; the sum
+// is the matrix unit's order of additions, not the CPU's, so the limit against the CPU is the usual 1e-5. A sub-group computes TM x 8 rows of a whole tile of 64 members
+// (TM x 4 accumulators); the last row block is shifted back to end at the last row (the rows it shares are computed twice, to the same bits).
+using jm_bfa = mxe::joint_matrix<sycl::sub_group, sycl::ext::oneapi::bfloat16, mxe::use::a, 8, 16, mxe::layout::row_major>;
+using jm_bfb = mxe::joint_matrix<sycl::sub_group, sycl::ext::oneapi::bfloat16, mxe::use::b, 16, 16, mxe::layout::ext_intel_packed>;
+
+void pack_bf16(const MmArgs &a, uint32_t n_tiles) {
+    const MmArgs ar = a;
+    const uint32_t kp = a.n_in / 2;
+    const size_t items = static_cast<size_t>(n_tiles) * 4 * kp * 16;
+    Q().parallel_for(sycl::nd_range<1>((items + 63) / 64 * 64, 64), [=](sycl::nd_item<1> it) {
+        const size_t id = it.get_global_id(0);
+        if (id >= items) return;
+        const uint32_t mem = id % 16, k2 = (id / 16) % kp;
+        const size_t blk = id / (16 * static_cast<size_t>(kp));
+        const TileDesc td = tile_of(ar.tiles, ar.n, static_cast<uint32_t>(blk >> 2));
+        const uint32_t col = static_cast<uint32_t>(blk & 3u) * 16 + mem;
+        uint32_t v = 0;
+        if (col < td.count) {
+            const uint32_t m = td.m0 + col, xrow = ar.in_idx ? ar.in_idx[m] : m;
+            const sycl::float2 f = *reinterpret_cast<const sycl::float2 *>(ar.x + static_cast<size_t>(xrow) * ar.n_in + 2 * k2);
+            v = (sycl::bit_cast<uint32_t>(bf_round(f.x())) >> 16) | (sycl::bit_cast<uint32_t>(bf_round(f.y())) & 0xffff0000u);
+        }
+        reinterpret_cast<uint32_t *>(ar.bp32)[id] = v;
+    });
+}
+
+template <int TM> void mm_bf16_xmx(const MmArgs &a, uint32_t n_tiles) {
+    const uint32_t n_rg = (a.n_rows + 8 * TM - 1) / (8 * TM);
+    const MmArgs ar = a;
+    Q().submit([&](sycl::handler &h) {
+        h.parallel_for(sycl::nd_range<2>({n_rg, static_cast<size_t>(n_tiles) * 16}, {1, 16}), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+            sycl::sub_group sg = it.get_sub_group();
+            const uint32_t lane = static_cast<uint32_t>(sg.get_local_id()[0]);
+            const uint32_t g = static_cast<uint32_t>(it.get_group(1));
+            const TileDesc td = tile_of(ar.tiles, ar.n, g);
+            const uint32_t n_rows = ar.n_rows, n_in = ar.n_in;
+            const size_t ws = ar.row_bytes / 2; // weight row stride in BF16 elements
+            const sycl::ext::oneapi::bfloat16 *wb = reinterpret_cast<const sycl::ext::oneapi::bfloat16 *>(ar.table ? ar.table[td.group] : ar.w);
+            const sycl::ext::oneapi::bfloat16 *bb = reinterpret_cast<const sycl::ext::oneapi::bfloat16 *>(ar.bp) + static_cast<size_t>(g) * 4 * (n_in / 2) * 32;
+            uint32_t r[TM];
+            for (int i = 0; i < TM; i++) r[i] = sycl::min(static_cast<uint32_t>(it.get_group(0)) * 8 * TM + i * 8, n_rows - 8);
+            jm_cf acc[TM][4];
+            for (int i = 0; i < TM; i++)
+                for (int j = 0; j < 4; j++) mxe::joint_matrix_fill(sg, acc[i][j], 0.0f);
+            for (uint32_t k0 = 0; k0 < n_in; k0 += 16) {
+                jm_bfb b[4];
+                for (int j = 0; j < 4; j++)
+                    mxe::joint_matrix_load(sg, b[j], sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(bb + (static_cast<size_t>(j) * (n_in / 2) + k0 / 2) * 32), 32);
+                for (int i = 0; i < TM; i++) {
+                    jm_bfa am;
+                    mxe::joint_matrix_load(sg, am, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(wb + static_cast<size_t>(r[i]) * ws + k0), ws);
+                    for (int j = 0; j < 4; j++) mxe::joint_matrix_mad(sg, acc[i][j], am, b[j], acc[i][j]);
+                }
+            }
+            for (int j = 0; j < 4; j++) {
+                const uint32_t col = static_cast<uint32_t>(j) * 16 + lane;
+                if (col >= td.count) continue;
+                const uint32_t m = td.m0 + col, orow = ar.out_idx ? ar.out_idx[m] : m;
+                for (int i = 0; i < TM; i++) {
+                    auto wa = sycl::ext::oneapi::detail::get_wi_data(sg, acc[i][j]);
+                    store8(ar.y + static_cast<size_t>(orow) * ar.y_stride + r[i], wa, r[i], n_rows);
+                }
+            }
+        });
+    });
+}
+
+
 // Rows of the decoded weights and their scale records are padded to a multiple of 32, the tallest row group (RR = 8 * TM) of
 // any mm_pre configuration, so the last row group reads inside the decoded region.
 constexpr uint32_t PRE_ROWS = 32;
@@ -1755,7 +1828,10 @@ const MmVariant mv_iq3_s_p[] = {MM_QUANT_VARIANTS_P(T_IQ3_S_P)};
 const MmVariant mv_iq4_xs[] = {MM_QUANT_VARIANTS(T_IQ4_XS)};
 const MmVariant mv_q6_k[] = {MM_QUANT_VARIANTS(T_Q6_K)};
 const MmVariant mv_f32b[] = {{"64x64 k16 4x4", mm_f32<false>, false, 0}, {"thin 8 rows a sub-group", mm_f32_thin, false, 0}};
-const MmVariant mv_bf16b[] = {{"64x64 k16 4x4", mm_f32<true>, false, 0}};
+constexpr int MM_DEF_BF16 = 2; // the matrix-engine kernel with 2 row blocks: the table's default and what mm_pick returns (the test pins its name)
+// variant 0 is the SIMT kernel; the others (index >= 1) run on the matrix engines behind pack_bf16 (mm_run), 8 rows x 16 members x 16 values a step, TM row blocks a sub-group
+const MmVariant mv_bf16b[] = {{"64x64 k16 4x4", mm_f32<true>, false, 0}, {"xmx bf16 8x16x16, 1 row block x 4 tiles", mm_bf16_xmx<1>, false, 0},
+                              {"xmx bf16 8x16x16, 2 row blocks x 4 tiles", mm_bf16_xmx<2>, false, 0}, {"xmx bf16 8x16x16, 4 row blocks x 4 tiles", mm_bf16_xmx<4>, false, 0}};
 // Q4_K, Q5_K: the configurations up to "expert 1x4 x1" (same indices as the other types; the defaults are among them)
 #define MM_QUANT_VARIANTS_K(T) MMR(T, 1, 4, 8, 1), MMR(T, 2, 2, 4, 2), MMU(T, 2, 2, 4, 2, 4), MMR(T, 2, 4, 4, 1), MMR(T, 4, 2, 4, 1), \
     MMF(T, 1, 4, 4, 2), MMF(T, 1, 4, 16, 1), MMFP(T, 1, 4, 4, 16, 1), MMFP(T, 1, 4, 2, 16, 1), MMFK(T, 1, 4, 4, 16, 1), MMF(T, 2, 2, 4, 2), MMF(T, 2, 4, 4, 1), \
@@ -1776,7 +1852,7 @@ const MmVariant *mm_table(uint32_t type, int *n, int *def) {
         case T_Q6_K: *n = sizeof mv_q6_k / sizeof *mv_q6_k; *def = MM_PRE_DEF; return mv_q6_k;
         case T_Q4_K: *n = sizeof mv_q4_k / sizeof *mv_q4_k; *def = MM_PRE_DEF; return mv_q4_k;
         case T_Q5_K: *n = sizeof mv_q5_k / sizeof *mv_q5_k; *def = MM_PRE_DEF; return mv_q5_k;
-        case T_BF16: *n = 1; *def = 0; return mv_bf16b;
+        case T_BF16: *n = sizeof mv_bf16b / sizeof *mv_bf16b; *def = MM_DEF_BF16; return mv_bf16b;
     }
     die("sycl kernels: no batch kernel for weight type %u", type);
 }
@@ -1791,7 +1867,7 @@ const MmVariant *mm_table(uint32_t type, int *n, int *def) {
 constexpr uint32_t SK_PRE_MEMBERS_EXPERTS = 256;
 int mm_pick(uint32_t type, uint32_t members_per_matrix, size_t matrix_bytes, uint32_t n_rows, bool experts) {
     if (type == T_F32) return n_rows <= 8 ? 1 : MM_DEF_F32;
-    if (type == T_BF16) return 0;
+    if (type == T_BF16) return n_rows >= 8 ? MM_DEF_BF16 : 0; // the matrix-engine kernel needs 8 rows; the SIMT kernel (variant 0) takes the rest
     if (experts) return members_per_matrix >= SK_PRE_MEMBERS_EXPERTS ? MM_PRE_DEF : MM_FUSED_EXPERT_DEF;
     uint32_t min_n = 64;
     if (type == T_Q8_0) min_n = matrix_bytes > (4u << 20) ? 384 : 128;
@@ -1817,6 +1893,12 @@ void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
     if (n_tiles == 0) return;
     if (type == T_F32 || type == T_BF16) {
         if (reinterpret_cast<uintptr_t>(a.x) % 16 != 0 || a.row_bytes % 16 != 0) die("sycl kernels: f32 batch weights or inputs are not 16-byte aligned");
+        if (type == T_BF16 && v != 0) {
+            if (a.n_rows < 8) die("sycl kernels: the BF16 matrix-engine kernel needs 8 rows (%u)", a.n_rows);
+            a.bp = static_cast<const uint8_t *>(scratch(g_bp, static_cast<size_t>(n_tiles) * 4 * a.n_in * 32));
+            a.bp32 = const_cast<uint8_t *>(a.bp);
+            pack_bf16(a, n_tiles);
+        }
     } else {
         if (a.row_bytes % row_align(type_in) != 0) die("sycl kernels: rows of %zu bytes are not %zu-byte aligned", a.row_bytes, row_align(type_in));
         const uint32_t subs = a.n_in / 32;

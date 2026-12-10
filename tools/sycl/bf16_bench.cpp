@@ -189,6 +189,16 @@ void run_type(const Shape &s, uint32_t type, int n_rows, int reps) {
         const Timing t = measure([&](int i) { sk_mm(type, w.copy(i), w.row_bytes, in.x, in.q, in.d, in.y, s.n_in, n_rows, n); }, n >= 64 ? std::max(20, reps / 5) : reps);
         print(s, w, nm, n, t);
     }
+    // Q4.10b-d: every batch configuration of the type (BF16: the SIMT kernel is variant 0, the matrix-engine kernels follow), for the per-shape before / after
+    if (type == T_BF16)
+        for (int v = 0; v < sk_mm_variants(type); v++)
+            for (int n : {64, 512}) {
+                if (n > nmax) continue;
+                char nm[96];
+                snprintf(nm, sizeof nm, "sk_mm_variant [%s]%s", sk_mm_variant_name(type, v), v == sk_mm_default(type) ? "*" : "");
+                const Timing t = measure([&](int i) { sk_mm_variant(type, v, w.copy(i), w.row_bytes, in.x, in.q, in.d, in.y, s.n_in, n_rows, n); }, std::max(20, reps / 5));
+                print(s, w, nm, n, t);
+            }
     free_inputs(in);
     sy_free(w.base);
 }

@@ -105,6 +105,7 @@ struct Run {
     std::vector<uint16_t> cpu_kv_k, cpu_kv_v;
     std::set<int> other_routing; // tokens whose experts differ from the CPU's
     std::vector<float> gpu_logits; // the router scores this run computed (the tap before the ids)
+    std::map<std::string, std::vector<float>> kept; // free run: the GPU's own first-mixer tensors (hc_down, hc_gate, hc_mixed, hc_inject, blk_out, hc_combine), for the input-sensitivity check
 };
 static Run *g_run;
 
@@ -252,6 +253,7 @@ static void gpu_tap(void *, const char *cname, int, float *data, int n, int widt
             d = rel_diff(rec->data.data(), data, count);
         }
         r.dev[label] = d;
+        if (occ == 0 && (name == "hc_down" || name == "hc_gate" || name == "hc_mixed" || name == "hc_inject" || name == "blk_out" || name == "hc_combine")) r.kept[name].assign(data, data + count);
         if (!(d <= 5e-2)) result(r.what, label + ": above the absolute ceiling", d, 0, 5e-2);
     }
 }
@@ -302,6 +304,62 @@ static void zero_state(model *m, int il) {
     const slot_state *st = &m->slots[m->sched[il].slot];
     if (st->conv_state) memset(st->conv_state, 0, m->conv_bytes);
     if (st->dn_state) memset(st->dn_state, 0, m->dn_bytes);
+}
+
+// Input sensitivity (Q4.10b-d). The free run's chains move when one stage's summation order changes (a last-bit difference flips a rounding of the next stage), so the deviation of a free run against the
+// CPU is not a kernel error by itself. The check: the CPU's own code for each stage of the first mixer and block (layer is a DeltaNet layer), fed the tensor the GPU's free run produced before it,
+// must give the GPU's free-run tensor to the stage rule (1e-5): then the deviation is the input's, not the stage's. Reported with the deviation of the GPU's and of the CPU-on-GPU-input tensors against the CPU's own run.
+static void sensitivity(model *m, int il, int n, const float *in, Run &fr) {
+    const int hc = m->hc, D = m->n_embd, R = m->hc_rank;
+    layer *l = &m->layers[il];
+    const slot_state *st = &m->slots[m->sched[il].slot];
+    (void)st;
+    for (const char *k : {"hc_down", "hc_gate", "hc_mixed", "hc_inject", "blk_out", "hc_combine"})
+        if (!fr.kept.count(k)) { result(fr.what, std::string("sensitivity: the free run did not keep ") + k, 1, 0); return; }
+    const Rec *r_gate = find_rec("hc_gate", 0), *r_mixed = find_rec("hc_mixed", 0), *r_blk = find_rec("blk_out", 0), *r_comb = find_rec("hc_combine", 0), *r_norm = find_rec("hc_norm", 0);
+    if (!r_gate || !r_mixed || !r_blk || !r_comb || !r_norm) return;
+    const size_t span = (size_t)hc * (size_t)D;
+    const int n_rows = R + hc;
+    // the gate: silu(down / hc) -> the up matrix, on the GPU's hc_down
+    std::vector<float> lo((size_t)n * R), gate(span * (size_t)n), down = fr.kept["hc_down"];
+    const float inv = 1.0f / (float)hc;
+    for (int t = 0; t < n; t++) {
+        for (int k = 0; k < R; k++) lo[(size_t)t * R + k] = down[(size_t)t * n_rows + k] * inv;
+        vec_silu(R, &lo[(size_t)t * R], &lo[(size_t)t * R]);
+    }
+    model_mat_mul(m, &l->hc_attn_up, lo.data(), n, gate.data());
+    result(fr.what, "sensitivity hc_gate: the CPU's stage on the GPU's hc_down against the GPU's free hc_gate", rel_diff(gate.data(), fr.kept["hc_gate"].data(), gate.size()), 0);
+    fprintf(stderr, "  %s sensitivity hc_gate: GPU against the CPU's run %.4e, the CPU's stage on the GPU's input against the CPU's run %.4e\n", fr.what.c_str(), rel_diff(r_gate->data.data(), fr.kept["hc_gate"].data(), gate.size()), rel_diff(r_gate->data.data(), gate.data(), gate.size()));
+    // the mixed tensor: mean over the streams of xn * sigmoid(gate), on the GPU's gate
+    std::vector<float> mixed((size_t)n * D), sg(span);
+    const float *gg = fr.kept["hc_gate"].data();
+    for (int t = 0; t < n; t++) {
+        vec_sigmoid((int)span, sg.data(), gg + (size_t)t * span);
+        const float *xn = r_norm->data.data() + (size_t)t * span;
+        for (int i = 0; i < D; i++) {
+            float acc = xn[i] * sg[i];
+            for (int q = 1; q < hc; q++) acc += xn[(size_t)q * D + i] * sg[(size_t)q * D + i];
+            mixed[(size_t)t * D + i] = acc * (1.0f / (float)hc);
+        }
+    }
+    result(fr.what, "sensitivity hc_mixed: the CPU's stage on the GPU's hc_gate against the GPU's free hc_mixed", rel_diff(mixed.data(), fr.kept["hc_mixed"].data(), mixed.size()), 0);
+    fprintf(stderr, "  %s sensitivity hc_mixed: GPU against the CPU's run %.4e, the CPU's stage on the GPU's input against the CPU's run %.4e\n", fr.what.c_str(), rel_diff(r_mixed->data.data(), fr.kept["hc_mixed"].data(), mixed.size()), rel_diff(r_mixed->data.data(), mixed.data(), mixed.size()));
+    if (l->recurrent) { // the DeltaNet block on the GPU's hc_mixed, from a fresh state
+        std::vector<float> blk((size_t)n * D);
+        zero_state(m, il);
+        m->arena_used = 0;
+        model_attn_linear(m, l, &m->slots[m->sched[il].slot], fr.kept["hc_mixed"].data(), n, 0, blk.data());
+        zero_state(m, il);
+        // reported, not judged: the block is a chain of stages with quantized inputs, so the same input through two summation orders can flip roundings inside it (a stage rule of 1e-5 applies to
+        // each stage on identical inputs, which the forced run judges, not to the chain). The deviation against the CPU's run is what the check compares.
+        fprintf(stderr, "  %s sensitivity blk_out: the CPU's block on the GPU's hc_mixed against the GPU's free blk_out %.4e\n", fr.what.c_str(), rel_diff(blk.data(), fr.kept["blk_out"].data(), blk.size()));
+        fprintf(stderr, "  %s sensitivity blk_out: GPU against the CPU's run %.2e, the CPU's block on the GPU's input against the CPU's run %.2e\n", fr.what.c_str(), rel_diff(r_blk->data.data(), fr.kept["blk_out"].data(), blk.size()), rel_diff(r_blk->data.data(), blk.data(), blk.size()));
+    }
+    // the combine: the layer's input, the GPU's block output and inject
+    std::vector<float> res(in, in + span * (size_t)n);
+    model_q4_hc_combine(m, res.data(), fr.kept["blk_out"].data(), fr.kept["hc_inject"].data(), n);
+    result(fr.what, "sensitivity hc_combine: the CPU's stage on the GPU's blk_out and inject against the GPU's free hc_combine", rel_diff(res.data(), fr.kept["hc_combine"].data(), res.size()), 0);
+    fprintf(stderr, "  %s sensitivity hc_combine: GPU against the CPU's run %.4e, the CPU's stage on the GPU's input against the CPU's run %.4e\n", fr.what.c_str(), rel_diff(r_comb->data.data(), fr.kept["hc_combine"].data(), res.size()), rel_diff(r_comb->data.data(), res.data(), res.size()));
 }
 
 int main(int argc, char **argv) {
@@ -430,6 +488,7 @@ int main(int argc, char **argv) {
             g_run = &free_run;
             gpu_sycl_q4_layer(m, il, in.data(), n, 0, gout.data(), gpu_tap, nullptr);
             judge_free(free_run);
+            if (m->layers[il].recurrent) sensitivity(m, il, n, in.data(), free_run);
             fprintf(stderr, "  routing %s: %ld token(s) with other experts or order (%ld order-only swaps, %ld score near ties, %ld not)\n", free_run.what.c_str(), free_run.ids_diff, free_run.ids_order, free_run.ids_ties, free_run.ids_bad);
             if (free_run.ids_bad) result(free_run.what, "routing differs from the CPU's beyond near ties", 1, free_run.ids_bad);
             result(free_run.what, "routing: tokens with other experts, at most 10% of the batch", (double)free_run.ids_diff / n, 0, 0.1);
