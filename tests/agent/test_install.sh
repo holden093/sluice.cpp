@@ -1,11 +1,11 @@
 #!/bin/sh
-# cmake --install puts sluice-agent in bin/ and the files of src/agent/models/ in share/sluice/agent/, byte for byte.
+# cmake --install --component agent puts sluice-agent in bin/ and the files of src/agent/models/ in share/sluice/agent/, byte for byte.
 # usage: test_install.sh BUILD_DIR MODELS_DIR WORK_DIR
 set -eu
 build=$1 models=$2 work=$3
 . "$(dirname "$0")/../isolate_config.sh"
 rm -rf "$work"
-cmake --install "$build" --prefix "$work" > "$work.log" 2>&1 || { cat "$work.log"; echo "FAIL: cmake --install failed"; exit 1; }
+cmake --install "$build" --component agent --prefix "$work" > "$work.log" 2>&1 || { cat "$work.log"; echo "FAIL: cmake --install failed"; exit 1; }
 [ -x "$work/bin/sluice-agent" ] || { echo "FAIL: bin/sluice-agent is not installed"; exit 1; }
 n=0
 for f in "$models"/*.prompt "$models"/*.profile; do

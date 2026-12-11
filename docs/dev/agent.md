@@ -573,7 +573,7 @@ The files are compiled as they are, into a library of the agent's own. None was 
 | `src/util.c` | `die` and the allocation helpers. | `-msse4.2` (its checksum) |
 | `src/tui.c` | Nothing: the agent has its own screen. | |
 
-Changes that these files needed, made in the merge (M1): `tools.c` has its path functions and the declaration of a tool public in `tools.h` (`paths.c` no longer includes the `.c` file); `SLUICE_AGENT` is ON by default; the history file names (`.bash_history`, `.zsh_history`, `fish_history`, `.python_history`, `.lesshst`, `.mysql_history`, `.psql_history`) are in `secret_names` of `tools.c` (so the read tools of `sluice` ask about them too), and the wrapper `agent_fnmatch` is gone; `cmake --install` puts `sluice-agent` in `bin/` and the files of `src/agent/models/` in `share/sluice/agent/` (the test `agent_install`).
+Changes that these files needed, made in the merge (M1): `tools.c` has its path functions and the declaration of a tool public in `tools.h` (`paths.c` no longer includes the `.c` file); `SLUICE_AGENT` is ON by default; the history file names (`.bash_history`, `.zsh_history`, `fish_history`, `.python_history`, `.lesshst`, `.mysql_history`, `.psql_history`) are in `secret_names` of `tools.c` (so the read tools of `sluice` ask about them too), and the wrapper `agent_fnmatch` is gone; `cmake --install` (or `cmake --install BUILD --component agent` for these alone) puts `sluice-agent` in `bin/` and the files of `src/agent/models/` in `share/sluice/agent/` (the test `agent_install`).
 
 Still to be made where the engine is developed:
 

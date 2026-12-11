@@ -19,6 +19,7 @@ endif()
 # profile parser (with the GGUF reader that it refers to).
 add_library(sluice_agent_reused STATIC src/util.c src/term.c src/tools.c src/agent/paths.c src/profile.c src/gguf.c)
 target_include_directories(sluice_agent_reused PUBLIC src)
+target_link_libraries(sluice_agent_reused PUBLIC m)  # profile.c uses floor()
 target_compile_definitions(sluice_agent_reused PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     set_source_files_properties(src/util.c PROPERTIES COMPILE_OPTIONS "-msse4.2")  # util.c's crc32c
@@ -173,8 +174,9 @@ endif()
 
 # cmake --install: the program, and the prompt and settings files of the models where the lookup of the prompt looks for them
 # (<prefix>/share/sluice/agent/, next to the installed program; docs/dev/agent.md, The system prompt).
-install(TARGETS sluice-agent RUNTIME DESTINATION bin)
-install(DIRECTORY src/agent/models/ DESTINATION share/sluice/agent FILES_MATCHING PATTERN "*.prompt" PATTERN "*.profile")
+# (component `agent`: `cmake --install BUILD --component agent` installs these alone, which a machine that cannot build the engine can test)
+install(TARGETS sluice-agent RUNTIME DESTINATION bin COMPONENT agent)
+install(DIRECTORY src/agent/models/ DESTINATION share/sluice/agent COMPONENT agent FILES_MATCHING PATTERN "*.prompt" PATTERN "*.profile")
 add_test(NAME agent_install COMMAND sh ${CMAKE_SOURCE_DIR}/tests/agent/test_install.sh ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR}/src/agent/models
     ${CMAKE_BINARY_DIR}/agent_install_work)
 set_tests_properties(agent_install PROPERTIES TIMEOUT 120)
