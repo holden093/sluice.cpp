@@ -29,6 +29,7 @@
    | `q4_forward_*` | `q4_forward_<prompt><tag>` (`<prompt>`: `short`, `long`, `8k`, `20k`) |
    | `q4_mtp_*` | `q4_mtp_<prompt><tag>` |
    | `reference_qwen4*` | `verify-qwen4-<prompt><tag>` |
+   | `q4_tiny` | `q4_tiny` |
    | `q4_layers`, `q4_gen` | `q4_layers_work<tag>`, `q4_gen_work<tag>` |
    | `q4_q8`, `q4_q8_xl` | `q4_q8_<kind>` (the first argument of the test script) |
    | `q4_pcache`, `ngram_table` | `q4_pcache_work`, `ngram_table_work` |
@@ -79,6 +80,8 @@
    **The Qwen4 Q8_0 files (Q4.8d).** `-DSLUICE_TEST_MODEL_QWEN4_Q8=<first file of ggml-org's Q8_0>` adds `q4_q8`; `-DSLUICE_TEST_MODEL_QWEN4_XL=<first file of Unsloth's UD-Q8_K_XL>` with `-DSLUICE_TEST_NGRAM_TABLE=<Unsloth's BF16 table>` adds `q4_q8_xl`. Both run on the CPU and skip without the files.
 
    **antirez's Qwen4 file (Q4.8e).** `-DSLUICE_TEST_MODEL_ANTIREZ=<the file>` adds `reference_qwen4_antirez`, `reference_qwen4_antirez_long` and `q4_antirez_*`; the oracle is `docs/roadmap/epic-evidence/Q4/oracle-antirez` (or `-DSLUICE_TEST_ANTIREZ_ORACLE=<dir>`), 164.8 GB, not in git; without it they skip. To record it, run the commands of the Unsloth oracle below on this file, then the two noise samples: build `reference/llama.cpp-qwen4` twice more, with `-DGGML_LLAMAFILE=OFF` (`r`) and with `-DGGML_CPU_REPACK=OFF` (`n`), link `tools/ref_dump.cpp` and `tools/ref_mtp.cpp` against each, and run them with `REF_FORCE_TOKENS=<the oracle's greedy ids>` into `<prompt>r.*` (all prompts, `p37.mtp`, `p1314.mtp`) and `<prompt>n.*` (`p8k` and the two `.mtp`); `p37g64r.ids` is the argmax of a free 64-token `r` run. The test `mtp_exempt` (no model) checks the one exemption of `q4_antirez_mtp_long`.
+
+   **The tiny Qwen4 (Q4T).** `-DSLUICE_TEST_TINY_QWEN4=<dir>` adds `q4_tiny`: sluice on the CPU on a miniature of the real architecture (8 layers, hidden size 512, 16 experts, sparse selection from the 36th token, the n-gram layer and the MTP head) against an independent PyTorch oracle (Qwen's own transformers code in float32) and llama.cpp, on four token sequences (24 to 700 tokens) and two files (routed experts Q4_K and Q8_0), then the refusal of the low-bit file. It needs no model file and runs in seconds (26 to 58 s under Intel SDE on a machine without AVX-VNNI-INT8: `SLUICE_TEST_EMULATOR='sde64 -lnl --' ctest ...`); the set (`<dir>`, about 2.1 GB, outside git) is made by `tools/tiny/make_tiny.sh` ([Qwen4 tiny](../dev/testing.md#qwen4-tiny-q4t)); the test skips (77) without it and fails if a file of the set does not match its `SHA256SUMS`. Needs `g++` (it builds `tools/ref_compare.cpp` into its work directory) and Python 3.
 
    **The Qwen4 hyper-connection kernels (Q4.9a).** The tests `sycl_kernels_hc` (with `-DSLUICE_TEST_MODEL_QWEN4`) and `sycl_kernels_hc_antirez` (with `-DSLUICE_TEST_MODEL_ANTIREZ`) compare the GPU kernels of Qwen4's mixers with the CPU, on tensors of the file. They need a SYCL build and a GPU.
 

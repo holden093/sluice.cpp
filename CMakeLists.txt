@@ -526,3 +526,6 @@ include(cmake/q4_9d.cmake)
 
 # Q4.9e: the GPU variants of the Qwen4 reference tests (cmake/q4_9e.cmake).
 include(cmake/q4_9e.cmake)
+
+# Q4T: the tiny Qwen4 with an independent PyTorch oracle (cmake/q4_tiny.cmake, tools/tiny/).
+include(cmake/q4_tiny.cmake)
