@@ -20,11 +20,18 @@ Run `ctest` in the build directory. With `-DSLUICE_TEST_MODEL=<gguf>`, it also r
 
 Do not expect bit-exact results or tighten the thresholds in `tests/compare_logits.py` without new evidence. Float noise near 1e-7 flips 8-bit quantization rounding, and that grows through the layers. llama.cpp disagrees with itself by the same amount between its tiled and non-tiled kernels. The test measures that noise floor on every run.
 
-Any kernel rewrite must pass the reference test, and a GPU kernel change must also pass `sycl_kernels` and `sycl_gpu` (they compare every SYCL kernel, the quantization of the inputs and the whole forward pass with the CPU's on real weights). Quantized inputs must equal the CPU's exactly: device division and sqrt are not correctly rounded by default, so the SYCL build uses `-foffload-fp32-prec-div/-sqrt` and `-fp-model=precise`.
+Any kernel rewrite must pass the reference test (at the full gate, see the tiers below, and whenever the step changes a limit), and a GPU kernel change must also pass `sycl_kernels` and `sycl_gpu` (they compare every SYCL kernel, the quantization of the inputs and the whole forward pass with the CPU's on real weights) and, for Qwen4, the quick GPU checks of tier 1. Quantized inputs must equal the CPU's exactly: device division and sqrt are not correctly rounded by default, so the SYCL build uses `-foffload-fp32-prec-div/-sqrt` and `-fp-model=precise`.
 
 For Qwen4, follow [Qwen4 reference](docs/dev/testing.md#qwen4-reference-noise-floor-and-thresholds): compare layer by layer up to layer 15, give the whole noise set, and obey rule 5. Before any limit change, compare the tensors of the first failing layer and write the evidence down.
 
-A reviewer reruns the full CPU-only `ctest` only when the step changes shared C code outside `src/sycl/`, CMake or the toolchain. The executor's full run is then required too. Otherwise the reviewer runs the step's own tests, the tests that touch the changed code, the reference tests, the golden prompts and their own mutants, and checks the executor's raw full-suite logs. Both full runs are made at the end of each epic.
+**Verification tiers** (user decision 2026-12-11; the exact ctest names of each tier are in [docs/dev/testing.md](docs/dev/testing.md#verification-tiers)):
+
+1. **Every step and every review round (executor and reviewer):** the tiny model (`q4_tiny`: the oracle and the llama.cpp layer check), the step's own tests and mutants, the model-free CPU `ctest` (on the laptop natively, on carl under SDE), and for a GPU step the quick real-model GPU checks (the forward-pass and R-checks and the layer checks, which take minutes).
+2. **No full-size CPU model runs per step:** no per-step golden prompts, no CPU reference tests, no full CPU-only `ctest` with model tests. A change of shared C code is checked on the tiny model on the CPU plus the model-free suites.
+3. **One full gate** just before the user's test (after the long-prompt step, before M3), and one at the end of each epic: the reference tests against llama.cpp on the real files (GPU and CPU, short and long), the golden prompts, the 8K and 20K long prompts, the full CPU-only `ctest` with models and the full SYCL `ctest`. Every step stays a separate commit, so a failure of the gate is bisected to its step.
+4. **Speed steps keep their real-model timing runs** (with the timing rules of docs/dev/testing.md).
+
+The reference test rules, rule 5 and the thresholds above are unchanged by the tiers: they apply wherever a reference test is run.
 
 ## Constraints
 
