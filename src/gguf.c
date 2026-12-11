@@ -280,7 +280,11 @@ gguf *gguf_open_with(const char *path, const char *table) {
         gguf *s = readable ? open_one(sp) : NULL;
         // the table file stands in for the part with the same tensors, or for a part that is not there
         const int replaced = tab && !used && (!s || same_tensors(s, tab));
-        if (!s && !replaced) die("the model is split in %d files and part %d is missing: cannot open %s", count, k + 1, sp);
+        if (!s && !replaced) {
+            if (tab) die("the model is split in %d files and part %d is missing: cannot open %s (the n-gram table file %s takes the place of one part only)", count, k + 1, sp, table);
+            die("the model is split in %d files and part %d is missing: cannot open %s. If that part is the n-gram table, give the file of a table with --ngram-table FILE (or the config key ngram_table): a table of "
+                "another distribution of the same model does as well (docs/runbook/running.md, The n-gram table)", count, k + 1, sp);
+        }
         if (replaced) {
             if (s) free_one(s, 1);
             s = tab;
@@ -309,6 +313,9 @@ gguf *gguf_open_with(const char *path, const char *table) {
     if (tab && !used)
         die("the n-gram table %s does not match the model %s: it holds %s, which no part file of the model holds alone", table, path, tab->n_tensors ? tab->tensors[0].name : "no tensor");
     const int want = kv_int(g, "split.tensors.count", -1);
+    if (want >= 0 && total < want && g->table)
+        die("the model is split in %d files; its parts that are there and the n-gram table file %s hold %d tensors, split.tensors.count says %d: a part other than the n-gram table is missing, or %s is not the table of this model",
+            count, g->table, total, want, g->table);
     if (want >= 0 && total != want)
         die("the %d parts hold %d tensors, split.tensors.count says %d%s%s", count, total, want, g->table ? "; with the table file " : "", g->table ? g->table : "");
     return g;

@@ -312,16 +312,26 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
     if (model_out) *model_out = m; else { free(m->data[0].buf); free(m->data[1].buf); free(m->data[2].buf); free(m); }
 }
 
+// The values of an exact Q8_0 table (q4table.exact_q8): the scale of block b of row r is k/64 with k from 1 to 13 (exact in fp16), the quants are in -127 to 127.
+SQ int q4_q8_k(int64_t r, int b) { return (int)((r * 7 + b) % 13) + 1; }
+SQ int q4_q8_q(int64_t r, int b, int j) { return (int)((r * 131 + b * 17 + j * 29) % 255) - 127; }
+SQ uint16_t q4_half_of_k64(int k) { // fp16 bits of k/64, k in 1..13: the float's exponent and the top 10 bits of its mantissa (exact for these values)
+    const float v = (float)k / 64.0f;
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    return (uint16_t)((((u >> 23) & 255) - 127 + 15) << 10 | ((u >> 13) & 0x3ff));
+}
+
 // A stand-alone n-gram table file (as Unsloth's engram file: one tensor, split.no 0, split.count 1). Its bytes differ from the model's own table (another name seeds them).
-typedef struct { int type, width, rows; const char *name, *arch; int ple_ngram; } q4table;
+typedef struct { int type, width, rows; const char *name, *arch; int ple_ngram; int part2_header; int exact_q8; } q4table; // exact_q8: Q8_0 rows from q4_q8_d and q4_q8_q (not random bytes), for a test of the decoding // part2_header: 1 = split.no 1 of 2 (DASLab's and Unsloth's IQ4_XS part 2), else 0 of 1 (Unsloth's engram file)
 SQ void q4write_table(const char *path, q4table t) {
     q4b kv = {0}, h = {0}, data = {0}, out = {0};
     q4_kvn = 0;
     if (t.arch) q4kv_str(&kv, "general.architecture", t.arch);
     if (t.ple_ngram) q4kv_u32(&kv, "qwen4exp.ple.ngram_size", (uint32_t)t.ple_ngram);
-    q4kv_u16(&kv, "split.no", 0);
-    q4kv_u16(&kv, "split.count", 1);
-    q4kv_u32(&kv, "split.tensors.count", 100);
+    q4kv_u16(&kv, "split.no", t.part2_header ? 1 : 0);
+    q4kv_u16(&kv, "split.count", t.part2_header ? 2 : 1);
+    q4kv_u32(&kv, "split.tensors.count", t.part2_header ? 912 : 100);
     uint32_t magic = 0x46554747u;
     q4put(&h, &magic, 4); q4u32(&h, 3); q4u64(&h, 1); q4u64(&h, (uint64_t)q4_kvn);
     q4put(&h, kv.buf, kv.n);
@@ -330,6 +340,15 @@ SQ void q4write_table(const char *path, q4table t) {
     while (h.n % 32) { char z = 0; q4put(&h, &z, 1); }
     const size_t bytes = q4row(t.type, t.width) * (size_t)t.rows;
     for (size_t j = 0; j < bytes; j++) { char x = (char)q4byte("a-separate-table", j); q4put(&data, &x, 1); }
+    if (t.exact_q8 && t.type == 8) { // block b of row r: the scale as fp16, then 32 quants
+        data.n = 0;
+        for (int64_t r = 0; r < t.rows; r++)
+            for (int b = 0; b < t.width / 32; b++) {
+                const uint16_t d = q4_half_of_k64(q4_q8_k(r, b));
+                q4put(&data, &d, 2);
+                for (int j = 0; j < 32; j++) { int8_t q = (int8_t)q4_q8_q(r, b, j); q4put(&data, &q, 1); }
+            }
+    }
     q4put(&out, h.buf, h.n);
     q4put(&out, data.buf, data.n);
     FILE *f = fopen(path, "wb"); assert(f); fwrite(out.buf, 1, out.n, f); fclose(f);

@@ -597,8 +597,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (m->hc && m->ple_layer >= 0) { // the n-gram table: its own descriptor on part 2, O_DIRECT reads (src/model_ple.c)
         const gguf_tensor *tab = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_PLE_TABLE));
         const size_t row = gguf_row_bytes(tab->type, tab->ne[0]);
-        if ((tab->type != T_IQ4_NL && tab->type != T_BF16) || tab->ne[0] != m->ple_row || (uint64_t)tab->ne[1] < m->ple.vocab[m->ple.n_heads - 1] + m->ple.off[m->ple.n_heads - 1])
-            die("%s: the table is not rows of %d IQ4_NL or BF16 values that cover the heads", buf, m->ple_row);
+        if ((tab->type != T_IQ4_NL && tab->type != T_Q8_0 && tab->type != T_BF16) || tab->ne[0] != m->ple_row || (uint64_t)tab->ne[1] < m->ple.vocab[m->ple.n_heads - 1] + m->ple.off[m->ple.n_heads - 1])
+            die("%s: the table is not rows of %d IQ4_NL, Q8_0 or BF16 values that cover the heads", buf, m->ple_row);
         m->ple_type = tab->type;
         m->ple_rd = ple_reader_open(gguf_part_path(g, tab->part), tab->offset, row, (uint64_t)tab->ne[1], p->n_threads, 16384, 1);
     }

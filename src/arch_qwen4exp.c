@@ -80,7 +80,7 @@ static void read_params(const arch_desc *d, const gguf *g, arch_params *o) {
     o->q4.ple_eos = (int)U32("ple.eos_token_id");
     o->q4.ple_image = gguf_find_kv(g, arch_key(d, k, sizeof k, "ple.image_token_id")) ? (int)U32("ple.image_token_id") : o->q4.ple_eos;
     o->q4.ple_row = (int)U32("embedding_length_per_layer_input");
-    // A table row is whole blocks of 32 values (IQ4_NL, 18 bytes each, or BF16; the type is checked at load): at most 4,096 values = 8,192 bytes. The reader itself (model_ple.c) takes rows up to 1 MiB of any type.
+    // A table row is whole blocks of 32 values (IQ4_NL, 18 bytes each, Q8_0, 34 bytes each, or BF16; the type is checked at load): at most 4,096 values = 8,192 bytes. The reader itself (model_ple.c) takes rows up to 1 MiB of any type.
     if (o->q4.ple_row < 32 || o->q4.ple_row % 32 || o->q4.ple_row > 4096) die("qwen4exp: embedding_length_per_layer_input is %d, it must be a multiple of 32 between 32 and 4096", o->q4.ple_row);
     o->q4.ple_n_heads = (o->q4.ple_ngram - 1) * o->q4.ple_heads;
     if (o->q4.ple_ngram < 2 || o->q4.ple_ngram > 8 || o->q4.ple_n_heads < 1 || o->q4.ple_n_heads > 16) die("qwen4exp: n-gram size %d with %d heads is not supported", o->q4.ple_ngram, o->q4.ple_heads);
@@ -243,8 +243,8 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
         const uint64_t padded = (rows + 511) / 512 * 512; // the published tables pad the rows the hash can reach to a multiple of 512
         if (!tb || strcmp(gguf_part_path(g, tb->part), g->table))
             snprintf(err, errsz, "the n-gram table %s does not match the model %s: it has no tensor %s", g->table, model_path, name);
-        else if (tb->type != T_IQ4_NL && tb->type != T_BF16)
-            snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows are type %s, not IQ4_NL or BF16", g->table, model_path, type_name(tb->type));
+        else if (tb->type != T_IQ4_NL && tb->type != T_BF16 && tb->type != T_Q8_0)
+            snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows are type %s, not IQ4_NL, Q8_0 or BF16", g->table, model_path, type_name(tb->type));
         else if (tb->ne[0] != p->q4.ple_row)
             snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows have %lld values, the model's %d", g->table, model_path, (long long)tb->ne[0], p->q4.ple_row);
         else if ((uint64_t)tb->ne[1] < rows || (uint64_t)tb->ne[1] > padded)
@@ -252,7 +252,7 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
                      (unsigned long long)padded);
         if (err[0]) return 0;
     }
-    want(&c, NAME(0, ARCH_T_PLE_TABLE), 2, p->q4.ple_row, 0, 0, (const uint32_t[]){T_IQ4_NL, T_BF16, 0xffffffffu}, g->n_parts > 1 ? 1 : 0, 3); // a one-file model has it inside
+    want(&c, NAME(0, ARCH_T_PLE_TABLE), 2, p->q4.ple_row, 0, 0, (const uint32_t[]){T_IQ4_NL, T_Q8_0, T_BF16, 0xffffffffu}, g->n_parts > 1 ? 1 : 0, 3); // a one-file model has it inside
     if (!c.err[0]) {
         const gguf_tensor *tb = gguf_find_tensor(g, NAME(0, ARCH_T_PLE_TABLE));
         if ((uint64_t)tb->ne[1] < rows) snprintf(err, errsz, "the n-gram table has %lld rows, the head ranges need %llu", (long long)tb->ne[1], (unsigned long long)rows);
@@ -333,10 +333,11 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
     return 1;
 }
 
-// Unsloth's BF16 table and the IQ4_NL table (part 2 of Unsloth's split model): the values of docs/models/supported-files.md.
+// Unsloth's BF16 table (DASLab's BF16 table has the same bytes after its header) and the IQ4_NL table (part 2 of Unsloth's split model), and DASLab's Q8_0 table: the values of docs/models/supported-files.md.
 static const arch_table TABLES[] = {
     {.size = 40960917696ull, .head = 0x71829e5f9456e77eull, .tail = 0xe71dcf9d4d948f3cull},
     {.size = 11520258240ull, .head = 0x7e1395cda3988b7eull, .tail = 0xd9ed734fd5ef695dull},
+    {.size = 21760487616ull, .head = 0x295444f6d6cb78a5ull, .tail = 0x4e3cccd921943e97ull},
 };
 
 const arch_desc arch_qwen4exp = {

@@ -60,8 +60,8 @@ ple_reader *ple_reader_open(const char *path, uint64_t tensor_off, size_t row_by
     r->row_bytes = row_bytes;
     r->n_rows = n_rows;
     r->n_threads = n_threads < 1 ? 1 : n_threads;
-    // The reader takes a row of any size from 1 byte to 1 MiB (the buffers are sized from the row, in whole pages). The loader (arch_qwen4exp.c) hands it IQ4_NL or BF16 tables, whose
-    // rows are whole blocks of 32 values, at most 4,096 values (2,304 bytes of IQ4_NL, 8,192 of BF16); any other type would be read the same way, a row at a time.
+    // The reader takes a row of any size from 1 byte to 1 MiB (the buffers are sized from the row, in whole pages). The loader (arch_qwen4exp.c) hands it IQ4_NL, Q8_0 or BF16 tables, whose
+    // rows are whole blocks of 32 values, at most 4,096 values (2,304 bytes of IQ4_NL, 4,352 of Q8_0 in 34-byte blocks, 8,192 of BF16); any other type would be read the same way, a row at a time.
     if (row_bytes < 1 || row_bytes > ((size_t)1 << 20)) die("%s: an n-gram table row of %zu bytes is outside the 1 to 1,048,576 the reader takes", path, row_bytes);
     r->buf_bytes = (row_bytes + ALIGN - 1 + ALIGN - 1) & ~(size_t)(ALIGN - 1);
     r->bufs = aligned_alloc(ALIGN, (size_t)(r->n_threads + 1) * r->buf_bytes);

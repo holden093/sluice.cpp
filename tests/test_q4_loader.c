@@ -38,7 +38,11 @@ static void mixed_run(const char *path);
 static void dump_run(const char *path);
 static void eof_experts(const char *dir);
 static void table_load(const char *spec);
-static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"table_rows", table_rows}, {"mixed_run", mixed_run}, {"dump_run", dump_run}, {"eof_experts", eof_experts}, {"table_load", table_load}};
+static int opens_with(const char *model, const char *table, char *err, size_t errn);
+static void open_spec(const char *spec);
+static void check_spec(const char *spec);
+static void q8_decode(const char *spec);
+static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"open_spec", open_spec}, {"check_spec", check_spec}, {"q8_decode", q8_decode}, {"table_rows", table_rows}, {"mixed_run", mixed_run}, {"dump_run", dump_run}, {"eof_experts", eof_experts}, {"table_load", table_load}};
 
 // Runs fn in a child; returns the exit status and the child's stderr (at most cap bytes) in out.
 static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t cap) {
@@ -182,6 +186,62 @@ static void eof_experts(const char *dir) {
     _exit(0);
 }
 
+// spec "model|table", the table written with exact_q8: loads the model, reads rows 17, 4000 and the last through the reader, decodes them the way the n-gram layer does
+// (quant_decode_row with the table's type and the model's row width) and compares each value with the dequantisation computed here from the values that the writer put in
+// (d = k/64, value = q * d)
+static void q8_decode(const char *spec) {
+    char model_path[512];
+    snprintf(model_path, sizeof model_path, "%s", spec);
+    char *table = strchr(model_path, '|');
+    *table++ = 0;
+    gguf *g = gguf_open_with(model_path, table);
+    model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 2};
+    model *m = model_load(model_path, g, &p);
+    if (m->ple_type != T_Q8_0) die("the table's type is %u, not Q8_0", m->ple_type);
+    const size_t rb = gguf_row_bytes(m->ple_type, m->ple_row);
+    const int64_t rows[3] = {17, 4000, Q4S_PLE_ROWS - 1};
+    uint8_t *got = xmalloc(3 * rb);
+    char err[128];
+    if (!m->ple_rd || ple_reader_get(m->ple_rd, m->pool, rows, 3, got, err, sizeof err)) die("the table reader");
+    float out[Q4S_PLE_ROW];
+    for (int r = 0; r < 3; r++) {
+        quant_decode_row(m->ple_type, got + (size_t)r * rb, out, m->ple_row);
+        for (int j = 0; j < m->ple_row; j++) {
+            const float want = (float)q4_q8_q(rows[r], j / 32, j % 32) * ((float)q4_q8_k(rows[r], j / 32) / 64.0f);
+            if (memcmp(&want, &out[j], 4)) die("row %lld value %d decodes to %.9g, the dequantisation is %.9g", (long long)rows[r], j, (double)out[j], (double)want);
+        }
+    }
+    fprintf(stderr, "q8 decode ok: %d values in each of 3 rows\n", m->ple_row);
+}
+
+// spec "model" or "model|table": gguf_open_with, then the descriptor's check of the file (headers only: nothing is read); prints "check ok" or its message and exits 1
+static void check_spec(const char *spec) {
+    char model_path[512], err[600];
+    snprintf(model_path, sizeof model_path, "%s", spec);
+    char *table = strchr(model_path, '|');
+    if (table) *table++ = 0;
+    gguf *g = gguf_open_with(model_path, table);
+    const arch_desc *d = arch_from_gguf(g, err, sizeof err);
+    if (!d) die("%s", err);
+    arch_params p;
+    d->read_params(d, g, &p);
+    if (!d->check(d, g, &p, err, sizeof err, NULL)) {
+        fprintf(stderr, "check: %s\n", err);
+        exit(1);
+    }
+    fprintf(stderr, "check ok, table %s\n", g->table ? g->table : "in part 2 or in the model");
+}
+
+// spec "model" or "model|table": gguf_open_with (what main() calls); prints the number of parts when it opens
+static void open_spec(const char *spec) {
+    char model_path[512];
+    snprintf(model_path, sizeof model_path, "%s", spec);
+    char *table = strchr(model_path, '|');
+    if (table) *table++ = 0;
+    gguf *g = gguf_open_with(model_path, table);
+    fprintf(stderr, "opened, %d parts\n", g->n_parts);
+}
+
 // spec "model|table": opens the model with that n-gram table, loads it and checks that a row the reader returns is the table file's row.
 static void table_load(const char *spec) {
     char model_path[512];
@@ -204,6 +264,14 @@ static void table_load(const char *spec) {
     _exit(0);
 }
 
+// 0 when gguf_open_with opens the model (with the table, when one is given), 1 when it refuses; err gets what it said
+static int opens_with(const char *model_path, const char *table, char *err, size_t errn) {
+    char spec[1100];
+    snprintf(spec, sizeof spec, "%s%s%s", model_path, table ? "|" : "", table ? table : "");
+    const int rc = in_child(open_spec, spec, err, errn);
+    return rc == 0 ? 0 : 1;
+}
+
 static char *path_of(const char *base, int n, int count) {
     static char b[8][512];
     static int k;
@@ -222,6 +290,62 @@ static int checked(const char *path, char *err, size_t cap) {
     const int ok = d->check(d, g, &p, err, cap, NULL);
     gguf_close(g);
     return ok;
+}
+
+// PLE1: the headers of the real files (the first bytes of each: tests/ple_headers.md says where they come from) as sparse files of their real sizes: the loader reads the header and
+// never the weights, so the whole open and the descriptor's check run on what the published files say. The files of HEADER_DIR carry the names below.
+static void sparse(const char *header, const char *dst, off_t size) {
+    FILE *in = fopen(header, "rb"), *o = fopen(dst, "wb");
+    if (!in || !o) die("cannot make %s from %s", dst, header);
+    char buf[1 << 16];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, o);
+    fclose(in);
+    if (fflush(o) || ftruncate(fileno(o), size)) die("cannot size %s", dst);
+    fclose(o);
+}
+
+static void real_headers(const char *dir, const char *workdir, char *out, size_t cap) {
+    static const struct { const char *hdr, *name; off_t size; } files[] = {
+        {"gsq-iq3xxs-part1.hdr", "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15537914144ll},
+        {"unsloth-q8kxl-part1.hdr", "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40530169952ll},
+        {"unsloth-iq4xs-part1.hdr", "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20516282464ll},
+        {"unsloth-iq4xs-part2.hdr", "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", 11520258240ll},
+        {"unsloth-engram-bf16.hdr", "table-unsloth-engram-bf16.gguf_file", 40960917696ll},
+        {"daslab-ngram-bf16.hdr", "table-daslab-ngram-bf16.gguf", 40960917696ll},
+        {"daslab-ngram-q8_0.hdr", "table-daslab-ngram-q8_0.gguf", 21760487616ll},
+    };
+    char h[600], d[600];
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        snprintf(h, sizeof h, "%s/%s", dir, files[i].hdr);
+        snprintf(d, sizeof d, "%s/%s", workdir, files[i].name);
+        sparse(h, d, files[i].size);
+    }
+    const char *gsq = files[0].name, *xl = files[1].name, *iq4 = files[2].name;
+    const char *tb_un = files[4].name, *tb_bf = files[5].name, *tb_q8 = files[6].name;
+    const struct { const char *what, *model, *table; int rc; const char *msg; } cases_[] = {
+        // the GSQ-RCO file: with any of the three tables the n-gram table is accepted and the check goes on to the types of the weights (Q4.12k-b); without one it says how to give it
+        {"GSQ IQ3_XXS with Unsloth's BF16 engram file", gsq, tb_un, 1, "blk.0.ffn_gate_exps.weight has weight type IQ2_XXS (16)"},
+        {"GSQ IQ3_XXS with DASLab's BF16 table (a part 2 header)", gsq, tb_bf, 1, "blk.0.ffn_gate_exps.weight has weight type IQ2_XXS (16)"},
+        {"GSQ IQ3_XXS with DASLab's Q8_0 table (a part 2 header)", gsq, tb_q8, 1, "blk.0.ffn_gate_exps.weight has weight type IQ2_XXS (16)"},
+        {"GSQ IQ3_XXS without a table", gsq, NULL, 1, "--ngram-table"},
+        // the files that are supported today, unchanged
+        {"Unsloth UD-Q8_K_XL with Unsloth's BF16 table", xl, tb_un, 0, "check ok"},
+        {"Unsloth UD-Q8_K_XL with DASLab's Q8_0 table (another distribution)", xl, tb_q8, 0, "check ok"},
+        {"Unsloth UD-Q8_K_XL with DASLab's BF16 table", xl, tb_bf, 0, "check ok"},
+        {"Unsloth UD-IQ4_XS with its own part 2 (the IQ4_NL table)", iq4, NULL, 0, "check ok"},
+        {"Unsloth UD-IQ4_XS with DASLab's Q8_0 table in place of part 2", iq4, tb_q8, 0, "check ok"},
+        {"Unsloth UD-IQ4_XS with Unsloth's BF16 table", iq4, tb_un, 0, "check ok"},
+        // a table is judged by what it holds: Unsloth's Q8_K_XL file is not a table
+        {"a model file given as the table", gsq, xl, 1, "does not match the model"},
+    };
+    for (size_t i = 0; i < sizeof cases_ / sizeof *cases_; i++) {
+        char spec[1300];
+        snprintf(spec, sizeof spec, "%s/%s%s%s%s", workdir, cases_[i].model, cases_[i].table ? "|" : "", cases_[i].table ? workdir : "", cases_[i].table ? "/" : "");
+        if (cases_[i].table) { size_t n = strlen(spec); snprintf(spec + n, sizeof spec - n, "%s", cases_[i].table); }
+        const int rc = in_child(check_spec, spec, out, cap);
+        CHECK(rc == cases_[i].rc && strstr(out, cases_[i].msg), "%s: exit %d, said: %s", cases_[i].what, rc, out);
+    }
 }
 
 static int case_n;
@@ -399,7 +523,7 @@ int main(int argc, char **argv) {
             if (!strcmp(cases[i].name, argv[2])) { cases[i].fn(argv[3]); _exit(0); }
         return 127;
     }
-    if (argc < 2 || argc > 3) { fprintf(stderr, "usage: test_q4_loader WORKDIR [qwen4 model part 1]\n"); return 2; }
+    if (argc < 2 || argc > 4) { fprintf(stderr, "usage: test_q4_loader WORKDIR [qwen4 model part 1 | - HEADER_DIR]\n"); return 2; }
     work = argv[1];
     const bool made = !mkdir(work, 0755);
     if (!inside_build(SLUICE_TEST_BUILD_DIR, work)) {
@@ -561,12 +685,29 @@ int main(int argc, char **argv) {
         rc = in_child(table_load, spec, out, sizeof out);
         CHECK(rc == 0 && strstr(out, "separate table ok"), "without the part-2 file: %d %s", rc, out);
 
+        // PLE1: the table types BF16, Q8_0 (DASLab's second table) and IQ4_NL, in the two headers that the published tables have (0 of 1: Unsloth's engram file; 1 of 2: a part 2),
+        // are taken by what the file holds, not by its name or its split numbers
+        {
+            const int types[3] = {30, 8, 20};
+            for (int ty = 0; ty < 3; ty++)
+                for (int st = 0; st < 2; st++) {
+                    q4write(work, "tab", &(q4opts){0}, path, NULL);
+                    snprintf(table, sizeof table, "%s/some-other-name-%d-%d.gguf_file", work, ty, st);
+                    q4write_table(table, (q4table){.type = types[ty], .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .part2_header = st});
+                    snprintf(spec, sizeof spec, "%s|%s", path, table);
+                    char want[64];
+                    snprintf(want, sizeof want, "separate table ok: type %d", types[ty]);
+                    rc = in_child(table_load, spec, out, sizeof out);
+                    CHECK(rc == 0 && strstr(out, want), "a type %d table with the header %d: %d %s", types[ty], st, rc, out);
+                }
+        }
         q4write(work, "tab", &(q4opts){0}, path, NULL);
         const struct { const char *what; q4table t; const char *msg; } bad[] = {
             {"a narrower table", {.type = 30, .width = 64, .rows = Q4S_PLE_ROWS}, "64 values"},
             {"fewer rows", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS - 100}, "rows"},
             {"more rows", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS + 100}, "rows"},
-            {"a type the table cannot have", {.type = 8, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS}, "type Q8_0"},
+            {"a type the table cannot have", {.type = 1, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS}, "type F16"},
+            {"a quantised type that is not a table type", {.type = 12, .width = 256, .rows = Q4S_PLE_ROWS}, "type Q4_K"},
             {"another tensor", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .name = "token_embd.weight"}, "token_embd.weight"},
             {"another architecture", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .arch = "qwen35moe"}, "general.architecture"},
             {"other hash parameters", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .ple_ngram = 4}, "qwen4exp.ple.ngram_size"},
@@ -578,6 +719,51 @@ int main(int argc, char **argv) {
             rc = in_child(table_load, spec, out, sizeof out);
             CHECK(rc == 1 && strstr(out, bad[i].msg) && strstr(out, table) && strstr(out, path), "%s is refused naming both files: %d %s", bad[i].what, rc, out);
         }
+    }
+
+    // ---- PLE1: Q8_0 rows are decoded as the format says (d = fp16 of the block, then q * d), checked against a dequantisation made here; and four real rows
+    {
+        char table[512], spec[1100];
+        q4write(work, "q8d", &(q4opts){0}, path, NULL);
+        snprintf(table, sizeof table, "%s/table-q8-exact.gguf", work);
+        q4write_table(table, (q4table){.type = 8, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .exact_q8 = 1});
+        snprintf(spec, sizeof spec, "%s|%s", path, table);
+        const int rc = in_child(q8_decode, spec, out, sizeof out);
+        CHECK(rc == 0 && strstr(out, "q8 decode ok"), "Q8_0 table rows decode to the dequantisation: %d %s", rc, out);
+        // rows 0, 1, 12345 and 160003583 of DASLab's Q8_0 table (read by offset from the published file) and their dequantisation made with python's struct (tests/ple_headers.md)
+        FILE *fr = fopen(SLUICE_TEST_PLE_Q8_ROWS ".raw", "rb"), *fe = fopen(SLUICE_TEST_PLE_Q8_ROWS ".f32", "rb");
+        uint8_t raw[4 * 136];
+        float want[4 * 128], got[128];
+        const int read_ok = fr && fe && fread(raw, 1, sizeof raw, fr) == sizeof raw && fread(want, 4, 4 * 128, fe) == 4 * 128;
+        CHECK(read_ok, "the rows of the real Q8_0 table are in tests/data");
+        for (int r = 0; read_ok && r < 4; r++) {
+            quant_decode_row(T_Q8_0, raw + r * 136, got, 128);
+            CHECK(!memcmp(got, want + r * 128, sizeof got), "real Q8_0 row %d decodes to the python dequantisation", r);
+        }
+        if (fr) fclose(fr);
+        if (fe) fclose(fe);
+    }
+
+    // ---- PLE1: what the loader says when a part is missing, with and without a table file
+    {
+        char sp[512], table[512];
+        q4write(work, "gone", &(q4opts){0}, sp, NULL);
+        unlink(path_of("gone", 2, 2));
+        char err2[400];
+        CHECK(opens_with(sp, NULL, err2, sizeof err2) == 1 && strstr(err2, "part 2 is missing") && strstr(err2, "--ngram-table"), "a missing part 2 names the option that can replace it: %s", err2);
+        // a model of three parts (ggml-org's layout: weights in parts 2 and 3, the table among them): its part 2 is missing and a table is given: the table is not what is missing
+        char three[512];
+        q4write(work, "three_gone", &(q4opts){.spread = 1}, three, NULL);
+        unlink(path_of("three_gone", 2, 3));
+        snprintf(table, sizeof table, "%s/table-for-three.gguf", work);
+        q4write_table(table, (q4table){.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .part2_header = 1});
+        CHECK(opens_with(three, table, err2, sizeof err2) == 1 && strstr(err2, "a part other than the n-gram table is missing"), "a missing weights part with a table given: %s", err2);
+        // two parts missing, a table given: the table takes the place of the first only; the second is named
+        char four[512];
+        q4write(work, "three_gone2", &(q4opts){.spread = 1}, four, NULL);
+        unlink(path_of("three_gone2", 2, 3));
+        unlink(path_of("three_gone2", 3, 3));
+        CHECK(opens_with(four, table, err2, sizeof err2) == 1 && strstr(err2, "part 3 is missing") && strstr(err2, "takes the place of one part only"), "two missing parts with a table given: %s", err2);
     }
 
     // ---- the layouts and types of the two Q8_0 files: ggml-org's three-part split gives the logits of the two-part one; Unsloth's UD-Q8_K_XL types load and decode
@@ -627,6 +813,22 @@ int main(int argc, char **argv) {
     }
     broken("IQ4_NL output", (q4opts){.nl_output = 1}, NULL, "output.weight has weight type IQ4_NL (20)");
 
+    // ---- the supported tables of the descriptor: the published sizes and sample hashes (docs/models/supported-files.md)
+    {
+        const struct { const char *what; uint64_t size, head, tail; } want[] = {
+            {"Unsloth BF16 (and DASLab's BF16: the same bytes)", 40960917696ull, 0x71829e5f9456e77eull, 0xe71dcf9d4d948f3cull},
+            {"Unsloth IQ4_NL", 11520258240ull, 0x7e1395cda3988b7eull, 0xd9ed734fd5ef695dull},
+            {"DASLab Q8_0", 21760487616ull, 0x295444f6d6cb78a5ull, 0x4e3cccd921943e97ull},
+        };
+        for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
+            int found = 0;
+            for (int k = 0; k < arch_qwen4exp.n_tables; k++)
+                found |= arch_qwen4exp.tables[k].size == want[i].size && arch_qwen4exp.tables[k].head == want[i].head && arch_qwen4exp.tables[k].tail == want[i].tail;
+            CHECK(found, "the table list of qwen4exp has %s", want[i].what);
+        }
+        CHECK(arch_qwen4exp.n_tables == 3, "the table list of qwen4exp has %d entries", arch_qwen4exp.n_tables);
+    }
+
     // ---- is a named table one of the supported ones? Size and two 1 MiB samples (at 1 MiB and at the end).
     {
         const size_t size = (size_t)3 << 20;
@@ -654,6 +856,7 @@ int main(int argc, char **argv) {
         free(b);
     }
 
+    if (argc == 4) real_headers(argv[3], work, out, sizeof out);
     if (argc == 3) { // the real model: opens both parts, the descriptor accepts every tensor, the load reports its memory
         const int rc = in_child(load_model, argv[2], out, sizeof out);
         CHECK(rc == 0 && strstr(out, "qwen4exp: 911 + 1") == NULL && strstr(out, "912 tensors in 2 file(s)"), "real model: %d %s", rc, out);

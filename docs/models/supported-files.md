@@ -1,6 +1,6 @@
 # Supported model files
 
-Each file is pinned by its SHA-256 checksum. Compare it with the output of `sha256sum FILE`. A different value means a different file: the program can still load it, but the tests and the numbers do not cover it.
+Each file is pinned by its SHA-256 checksum (for DASLab's tables, the one that the Hub lists for the file). Compare it with the output of `sha256sum FILE`. A different value means a different file: the program can still load it, but the tests and the numbers do not cover it.
 
 | Model | File | Bytes | SHA-256 | Runs on |
 |---|---|---|---|---|
@@ -13,6 +13,8 @@ Each file is pinned by its SHA-256 checksum. Compare it with the output of `sha2
 | Qwen4-35B-A3B, ggml-org Q8_0, part 3 | `Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf` | 6,373,625,248 | `1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d` | CPU only |
 | Qwen4-35B-A3B, antirez Q4_K-Routed-BF16 (`antirez/qwen4-35b-a3b-gguf`; one file, the BF16 n-gram table inside) | `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` | 65,350,746,112 | `53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3` | CPU and GPU (Q4.9e) |
 | Qwen4-35B-A3B, Unsloth BF16 n-gram table (engram), for the Unsloth model with `--ngram-table` | `Qwen4-35B-A3B-engram-BF16-unsloth.gguf` | 40,960,917,696 | `a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f` | CPU; on the GPU not tested with this table |
+| Qwen4-35B-A3B, DASLab Q8_0 n-gram table (`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` of `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`), for `--ngram-table` | `Qwen4-35B-A3B-ngram-Q8_0.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` (the Hub's listing) | CPU: the loader and the decoding of its rows are tested (PLE1); no model has run with it yet; on the GPU not tested (the rows are decoded on the CPU either way) |
+| Qwen4-35B-A3B, DASLab BF16 n-gram table (`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`), for `--ngram-table` | `Qwen4-35B-A3B-ngram-BF16.gguf` | 40,960,917,696 | `7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49` (the Hub's listing) | the same bytes as Unsloth's BF16 table after a 173-byte header; no model has run with this file |
 
 ## Which table goes with which model
 
@@ -33,6 +35,9 @@ When `--ngram-table` or `ngram_table` names a file, sluice compares its size and
 |---|---|---|---|
 | Unsloth BF16 (engram) | 40,960,917,696 | `71829e5f9456e77e` | `e71dcf9d4d948f3c` |
 | Unsloth IQ4_NL (part 2 of UD-IQ4_XS) | 11,520,258,240 | `7e1395cda3988b7e` | `d9ed734fd5ef695d` |
+| DASLab Q8_0 (`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`) | 21,760,487,616 | `295444f6d6cb78a5` | `4e3cccd921943e97` |
+
+DASLab's BF16 table (`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`) is 40,960,917,696 bytes too and its two samples hash like Unsloth's BF16 table (only its 173-byte header differs: it says part 2 of 2, Unsloth's file says 1 of 1), so it is recognised as the BF16 table; its Q8_0 table has the row above. The two DASLab tables are the tables of the GSQ-RCO files of the same model (`--ngram-table` takes either, with any file of the model; the loader judges a table by its tensor name, shape and row type, never by the file name or its split numbers).
 
 This is a check against a mixed-up file, not a checksum: only `sha256sum` pins a file. Only a file named by `--ngram-table` or `ngram_table` is compared: a table that is a part, or the inside, of the model itself is not.
 
