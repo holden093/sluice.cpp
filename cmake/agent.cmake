@@ -171,6 +171,14 @@ else()
     endforeach()
 endif()
 
+# cmake --install: the program, and the prompt and settings files of the models where the lookup of the prompt looks for them
+# (<prefix>/share/sluice/agent/, next to the installed program; docs/dev/agent.md, The system prompt).
+install(TARGETS sluice-agent RUNTIME DESTINATION bin)
+install(DIRECTORY src/agent/models/ DESTINATION share/sluice/agent FILES_MATCHING PATTERN "*.prompt" PATTERN "*.profile")
+add_test(NAME agent_install COMMAND sh ${CMAKE_SOURCE_DIR}/tests/agent/test_install.sh ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR}/src/agent/models
+    ${CMAKE_BINARY_DIR}/agent_install_work)
+set_tests_properties(agent_install PROPERTIES TIMEOUT 120)
+
 # The isolation of every test of the agent, in this one place: the user's own config folder and home folder never reach a test.
 # The config folder is empty; the home folder is a throwaway one with a malformed decoy where a stray lookup would find it
 # (its first line is text before [system]), so that a test that reads the home folder's config fails instead of passing by chance.
@@ -199,7 +207,7 @@ set_tests_properties(agent_isolation PROPERTIES TIMEOUT 60)
 
 # Every test of the agent gets the isolated folders. A new test is added to this list; test_isolation.cmake fails if one is missing.
 foreach(_t agent_unit agent_edit agent_grant agent_screen agent_command agent_fuzz_replay_client agent_client agent_ui
-        agent_tools agent_gate agent_prompt agent_session agent_compact agent_status agent_persona agent_tasks_selftest agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_isolation)
+        agent_tools agent_gate agent_prompt agent_session agent_compact agent_status agent_persona agent_tasks_selftest agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_install agent_isolation)
     set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT HOME=${_agent_home} XDG_CONFIG_HOME=${_agent_xdg} XDG_STATE_HOME=${_agent_state})
     if(NOT _t STREQUAL agent_isolation)
         list(APPEND _agent_others ${_t})

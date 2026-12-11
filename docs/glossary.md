@@ -2,6 +2,10 @@
 
 Short definitions of the words that this documentation uses. The order is alphabetical.
 
+## Assistant prefix
+
+The text that the prompt ends with so that the model's answer starts right: the template's assistant turn opening and, for thinking, the thinking-on or thinking-off opening (`<think>\n`, or an empty think block). In the server API a last message from the assistant is also an assistant prefix: the model continues it (Anthropic calls it prefill; [server-api.md](dev/server-api.md#assistant-prefix-anthropic-calls-it-prefill)).
+
 ## Context
 
 The text that the model can see now: your prompts, its answers, and the system text. `-c` sets its largest size in tokens. A longer context uses more memory and makes generation slower.

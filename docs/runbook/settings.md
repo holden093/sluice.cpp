@@ -261,3 +261,20 @@ Your file therefore never changes a measurement, a sweep table or the verdict of
 | `SLUICE_PREFETCH_BLOCKING=1` | Every prefetch waits for its own reads, as before the reads went to a queue in the background. | You compare against the old behavior. The tests use it. |
 
 Set a switch in front of the command, for example `SLUICE_GPU_TIMING=1 build/sluice ...`. The code reads the two timing switches as numbers. Any non-zero value turns them on.
+
+## sluice-agent environment variables
+
+`sluice-agent` (docs/dev/agent.md) reads these; each has the option of the same name in lower case (`--theme`, `--tool-rounds`, ...), and the option wins. They are not keys of the config file.
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `SLUICE_AGENT_THEME` | `dark` | The colours of the chat screen: `dark`, `light` or `auto` (`--theme`). |
+| `SLUICE_AGENT_TOOL_ROUNDS` | 20 | The most rounds of tool calls in one turn, 1 to 1000 (`--tool-rounds`). |
+| `SLUICE_AGENT_COMPACT_KEEP` | 2 | The turns that `/compact` keeps as they are, 1 to 50 (`--compact-keep`). |
+| `SLUICE_AGENT_COMPACT_AT` | 75 | The share of the context (percent) at which `/compact` is offered; 0 never offers (`--compact-at`). |
+| `SLUICE_AGENT_CONTEXT_TOKENS` | what the server's model list says | The model's context in tokens, 256 to 16000000 (`--context-tokens`). |
+| `SLUICE_AGENT_COMMAND_TIMEOUT` | 120 | The time limit of a command in seconds, 1 to 3600 (`--command-timeout`). |
+| `SLUICE_AGENT_APPROVAL_DELAY` | 600 | How long a new approval card ignores the keys, in milliseconds, 0 to 10000 (`--approval-delay`). |
+| `SLUICE_AGENT_HOME_READ` | none | Folders or files of your home that commands may read, separated by `:` (`--home-read`, which can be given more than once). |
+| `SLUICE_AGENT_PERSONA` | `gideon` | `gideon`, or `none` for a plain assistant (`--persona`). |
+| `SLUICE_AGENT_PROMPT_DIR` | none | The only folder in which the prompt files are looked for; without it: your config folder, the installed `share/sluice/agent/`, then the source tree (docs/dev/agent.md, The system prompt). |

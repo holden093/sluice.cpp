@@ -8,6 +8,16 @@ sluice builds two ways: the default SYCL build (`SLUICE_SYCL=ON`) and a CPU-only
 
 That build leaves the executable in the build directory. Run it as `build/sluice` (the RPATH finds the oneAPI libraries).
 
+## The server core, the agent and the fuzz tests
+
+Three parts of the tree need neither oneAPI nor the AVX-VNNI-INT8 CPU:
+
+- `-DSLUICE_SERVER_CORE_ONLY=ON` builds only `src/server/` (the HTTP server core with its stand-in engine) and its tests, the fuzz replays of the engine parsers (`cmake/fuzz_parsers.cmake`) and, with `-DSLUICE_AGENT=ON`, the agent and its tests (`cmake/agent.cmake`, `cmake/fuzz_agent.cmake`). No engine source is compiled, so any x86-64 machine with a C compiler and Python 3 can build and test it: `cmake -S . -B build-core -DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_AGENT=ON && cmake --build build-core -j4 && ctest --test-dir build-core`. `-DSLUICE_SANITIZE=address,undefined` makes a checking build (core-only builds only).
+- `-DSLUICE_AGENT` (ON by default; OFF leaves the agent out) builds `sluice-agent`, its tests and the fuzz replays of its input handling next to the full program. The agent runs commands in a sandbox of `bubblewrap` (`bwrap`), so the tests that run commands (`agent_command`, `agent_cmd`) need it installed.
+- The fuzz replay tests of the engine parsers, `bpe_merge_diff`, `bpe_merge_speed` and `gguf_refusals` are in every build (`cmake/fuzz_parsers.cmake`; `-DSLUICE_SERVER_FUZZ=ON` with clang also builds the libFuzzer executables; [fuzzing.md](fuzzing.md)).
+
+The server core's own tests are registered by `-DSLUICE_SERVER_CORE_ONLY=ON` builds only; run that build beside the full one.
+
 ## Flags that change results
 
 **The SYCL link needs `-foffload-fp32-prec-div -foffload-fp32-prec-sqrt`, with AOT and with JIT** (CMakeLists.txt; without them device division and sqrt are up to 2 ulp off the CPU's and quantization scales change; measured in Y6 round 2 on fresh builds, AOT and JIT: flags at compile and link pass, at the link only pass, at the compile only FAIL, at neither FAIL; dropping them from the link of an existing build and rebuilding fails too; the fp self-test at the start of `sycl_kernels` catches it, the full test exits 1).

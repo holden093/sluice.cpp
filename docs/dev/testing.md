@@ -188,6 +188,15 @@ Measured on both files (9 December 2026): R1 to R3, R5 to R8 within their limits
 
 **Comparing on the same inputs.** A greedy run that flips one near tie computes every later position from other tokens, so its numbers compare nothing. `tests/test_q4_forward.sh` therefore gives sluice the oracle's greedy tokens (`SLUICE_TEST_FORCE_TOKENS`), so a flip counts as one top token, without any limit change.
 
+## Server, agent and fuzz tests (no model)
+
+These run in a `-DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_AGENT=ON` build (any x86-64 machine, [build.md](build.md)); the agent and fuzz ones are also in the full build.
+
+- Server core ([server.md](server.md)): `server_unit`, `server_client`, `server_request`, `server_engine`, `server_reuse_engine`, `server_prefix`, `server_reuse`, `server_api`, `server_fixtures`, `server_soak_rules`, `server_soak`, and the fuzz replays `server_fuzz_replay_http`, `server_fuzz_replay_request` (what each checks: server.md).
+- Agent ([agent.md](agent.md)): `agent_unit`, `agent_edit`, `agent_grant`, `agent_screen`, `agent_command`, `agent_client`, `agent_ui`, `agent_tools`, `agent_gate`, `agent_prompt`, `agent_session`, `agent_compact`, `agent_status`, `agent_persona`, `agent_tasks_selftest`, `agent_cmd`, `agent_mux_tmux`, `agent_mux_screen`, `agent_nopython`, `agent_install` (`cmake --install` puts the program and the model files where the prompt lookup looks) and `agent_isolation` (the user's config and home never reach a test).
+- Fuzz replays ([fuzzing.md](fuzzing.md)): `fuzz_replay_gguf`, `fuzz_replay_profile`, `fuzz_replay_tokenizer`, `fuzz_replay_empty` (a replay that finds no input fails), `agent_fuzz_replay_client`, `fuzz_replay_sse`, `fuzz_replay_status`, `fuzz_replay_command`, `fuzz_replay_toolcall`, `fuzz_replay_files`, `fuzz_replay_empty_agent`. Each runs the corpus and `tests/fuzz/regress/<target>/` once and, with `SLUICE_FUZZ_REACH_CHECK=1` (set by ctest), fails if a stage of the harness is reached by less than its share of the inputs; `SLUICE_FUZZ_REACH_REPORT=1` prints the counts and `tests/fuzz/set_shares.py` sets the shares again after the corpus changed.
+- Guards of the fixes of F1: `bpe_merge_diff` (the BPE merge against the scan that it replaced, on synthetic vocabularies, and on a real one with `SLUICE_FUZZ_VOCAB=FILE`), `bpe_merge_speed` (64 KiB of letters under 3 s), `gguf_refusals` (the message of the refusal of each regress input of the GGUF reader; a regress file without a line in its table fails).
+
 ## The ctest list
 
 The list, copied from [Run the tests](../runbook/tests.md#run-the-tests) step 7; the

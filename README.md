@@ -4,7 +4,7 @@ sluice is a C inference program for one model family: Qwen3.6-35B-A3B (GGUF arch
 
 What it is not:
 
-- It is a command-line tool. There is no server.
+- It is a command-line tool. The tree also holds `sluice-server` (the HTTP server core, tested against a stand-in engine, not yet connected to the real one) and `sluice-agent` (a coding agent that talks to a server); see the documentation below.
 - It runs two model architectures: `qwen35moe` (supported) and `qwen4exp` (in progress, [model pages](docs/models/README.md)). It refuses other models.
 - Nobody has tested it on other hardware than the laptop above (with the Arc 140V GPU). Other hardware can work.
 - llama.cpp is the test reference (a pinned checkout under `reference/`) and the source of the tables in `src/tables.c`. sluice never links it.
@@ -76,7 +76,8 @@ The [runbook](docs/runbook/tests.md) covers how to run them. [docs/dev/testing.m
 - [Models](docs/models/README.md): the supported model and the planned ones.
 - [Results](docs/results.md): the numbers that hold today, with their conditions.
 - [Plan](docs/plan.md): the goal and the decisions in force.
-- [Server API](docs/dev/server-api.md): the planned HTTP interface of the server (draft, not built yet).
+- [Server API](docs/dev/server-api.md): the HTTP interface of the server core (the real engine joins it in a later step).
+- [Server core](docs/dev/server.md), [agent](docs/dev/agent.md) and [fuzzing](docs/dev/fuzzing.md): the notes on `sluice-server`, `sluice-agent` and the fuzz targets and tests.
 - [History](docs/history/): the plans and measurements of finished phases.
 - [AGENTS.md](AGENTS.md): the router and rules for contributors. It points to [docs/dev/](docs/dev/) for the notes on each part of the code.
 

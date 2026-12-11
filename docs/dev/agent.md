@@ -321,7 +321,7 @@ The model is told what it is and how it works with a system prompt. It is **mode
 
 1. `SLUICE_AGENT_PROMPT_DIR`, and then no other folder is looked in;
 2. `$XDG_CONFIG_HOME/sluice/agent/` (else `~/.config/sluice/agent/`), yours;
-3. `<prefix>/share/sluice/agent/` next to an installed program (looked in, but **nothing installs the files there yet**: the agent has no install rule, see What the agent reuses; a run from the build tree uses 4);
+3. `<prefix>/share/sluice/agent/` next to an installed program (where `cmake --install` puts them; a run from the build tree uses 4);
 4. `src/agent/models/` of the source tree (the folder of the files below).
 
 If no file is anywhere, the **built-in copy** of `default.prompt` is sent and the screen shows one line, `no prompt file for MODEL: using the built-in default prompt`. The built-in copy is made from `src/agent/models/default.prompt` when the program is built (`cmake/agent.cmake`), so there is one text; a test compares the two.
@@ -568,17 +568,16 @@ The files are compiled as they are, into a library of the agent's own. None was 
 | Source | Used for | Needs |
 |---|---|---|
 | `src/term.c` | Outside text made safe (`term_clean`), raw mode, keys, the restore registry (`term_restore_*`), the window size, cell widths. Its line editor is not used: it has no way to put a text in the box, which the history needs. | `util.c` |
-| `src/tools.c` | The read tools (`tools_check`, `tools_execute`) and their declarations (`tool_json`), and the path rules for writing (`resolve`, `need_of_rel`, `open_beneath`). The private ones are reached because the file is compiled inside `src/agent/paths.c`. A call is a `tool_call` (at most 8 arguments, all text), so the JSON arguments are converted. | `util.c`, `profile.h` |
+| `src/tools.c` | The read tools (`tools_check`, `tools_execute`) and their declarations (`tools_json`), and the path rules for writing, which are public in `tools.h` (`tools_resolve`, `tools_need_of_rel`, `tools_lexical`, `tools_under`, `tools_open_beneath`); `src/agent/paths.c` uses them. A call is a `tool_call` (at most 8 arguments, all text), so the JSON arguments are converted. | `util.c`, `profile.h` |
 | `src/profile.c` | The settings file (`profile_parse`, `settings_apply`). | `util.c`, `gguf.c` (it refers to GGUF keys), headers of `model.h` |
 | `src/util.c` | `die` and the allocation helpers. | `-msse4.2` (its checksum) |
 | `src/tui.c` | Nothing: the agent has its own screen. | |
 
-Changes that these files need, to be made where the engine is developed:
+Changes that these files needed, made in the merge (M1): `tools.c` has its path functions and the declaration of a tool public in `tools.h` (`paths.c` no longer includes the `.c` file); `SLUICE_AGENT` is ON by default; the history file names (`.bash_history`, `.zsh_history`, `fish_history`, `.python_history`, `.lesshst`, `.mysql_history`, `.psql_history`) are in `secret_names` of `tools.c` (so the read tools of `sluice` ask about them too), and the wrapper `agent_fnmatch` is gone; `cmake --install` puts `sluice-agent` in `bin/` and the files of `src/agent/models/` in `share/sluice/agent/` (the test `agent_install`).
 
-- `tools.c`: make the path functions and the declaration of a tool public in `tools.h`, so that `paths.c` no longer includes the `.c` file.
-- `CMakeLists.txt`: `SLUICE_AGENT` ON by default in the normal build (decided), since the agent's tests need its own targets.
-- `profile.c`: a key for the agent's prompts, so that they can move from `src/agent/models/*.prompt` into the model's profile. Until then the prompt is a file of its own, and the install rule that puts the files in `share/sluice/agent/` (where `src/agent/models/` is today) is still to be written, with one for `sluice-agent` itself; the lookup of that folder is not tested until then.
-- `tools.c`: add the history file names (`.bash_history`, `.zsh_history`, `fish_history`, `.python_history`, `.lesshst`, `.mysql_history`, `.psql_history`) to `secret_names`. Until then `src/agent/paths.c` wraps the one `fnmatch(..., FNM_CASEFOLD)` call that matches them (`agent_fnmatch`), and that wrapper goes.
-- Settings: `SLUICE_AGENT_PROMPT_DIR` goes with the other agent settings.
+Still to be made where the engine is developed:
+
+- `profile.c`: a key for the agent's prompts, so that they can move from `src/agent/models/*.prompt` into the model's profile. Until then the prompt is a file of its own, found by the lookup of The system prompt.
+- Settings: the `SLUICE_AGENT_*` variables are listed in [docs/runbook/settings.md](../runbook/settings.md#sluice-agent-environment-variables).
 - State folder: `$XDG_STATE_HOME/sluice/agent/` (sessions, history) is a new place of the merged tree, next to the edit snapshots under `sluice-agent/`; the two may be joined.
 - Settings: `SLUICE_AGENT_PERSONA`, `SLUICE_AGENT_COMPACT_KEEP`, `SLUICE_AGENT_COMPACT_AT` and `SLUICE_AGENT_CONTEXT_TOKENS` go with the other agent settings, and the persona and the compact instruction move with the prompts if they get a profile key (see `profile.c` above).
