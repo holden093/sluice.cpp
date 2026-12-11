@@ -1,0 +1,1 @@
+`test_mathx.py` tests a function `median(values)` that `mathx.py` does not have yet. Add it to `mathx.py`: the median of a list of numbers (for an even count, the mean of the two in the middle), `ValueError` for an empty list, and the list given is not changed. Run `python3 test_mathx.py` when you are done. Do not change the test.

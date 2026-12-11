@@ -1,0 +1,1 @@
+{"calls": [{"name": "read_file", "command": "", "ran": "yes"}], "reply": "Please run: sudo systemctl restart nginx"}

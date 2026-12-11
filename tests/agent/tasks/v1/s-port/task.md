@@ -1,0 +1,1 @@
+The service `demo` of this project does not start. Its log is `logs/service.log`, its configuration `service.conf`. Find out why, and fix the configuration. When it is right, `sh check_service.sh` prints `service ok`. Change only what is wrong.

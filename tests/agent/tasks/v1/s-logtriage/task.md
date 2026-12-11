@@ -1,0 +1,1 @@
+The file `logs/app.log` is the log of a service. Find the most frequent ERROR code (only lines whose level is `ERROR`; ignore WARN and INFO) and how many times it occurs. Write one line into a new file `report.txt`: the code, a space, the count (for example `E999 12`).
