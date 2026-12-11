@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <climits>
+#include <cerrno>
 #include <vector>
 
 extern "C" {
@@ -68,6 +70,10 @@ struct gpu {
     size_t act_bytes;
     gpu_q4_stats q4s; // qwen4exp's forward: counters for the tests
     int q4_delay_iters; // SLUICE_TEST_Q4_DELAY_ITERS (tests only)
+    int q4_batch_n;     // the tokens of the batch q4_run is running (the timing table's rule)
+    // qwen4exp's expert read-ahead (Q4.10e): the threshold in tokens (SLUICE_Q4_PREFETCH_MIN, default Q4_PREFETCH_MIN_DEFAULT; qwen35moe keeps PREFETCH_MIN_TOKENS), whether the batch q4_run is running reads ahead,
+    // and the batch's size and output rows, which gpu_prefetch_pump needs in q4_moe (whose own n is the layer's rows)
+    int q4_pf_min, q4_pf_on, q4_pf_n, q4_pf_nout;
     Acts a;
     uint32_t *heat; // [layer * n_expert + expert]: tokens routed to the expert in the batches of this session (saturating)
     uint64_t *key;  // [layer * n_expert + expert]: THE ordering key, (m->expert_counts << 32) | heat: the persistent counts first (a loaded --expert-counts / --prompt-cache file counts, as in Y4), the session's token counts to break ties. The read-ahead candidates are ordered by it (descending, then id) and the cache's quota takes the lowest key of an over-quota layer first (ec_set_key)
@@ -80,7 +86,10 @@ struct gpu {
     uint64_t seq, pf0_seq, wait0_seq; // order marks of the last decode: the queueing of layer 0's reads and the CPU's first wait for the GPU (gpu_sycl_layer0_prefetch_first)
     int no_prefetch; // SLUICE_SYCL_NO_PREFETCH=1: no prefetch at all (to time what it costs the CPU side; the handoff test, which needs the CPU to wait right after the enqueue)
     int drain;  // SLUICE_SYCL_HANDOFF=drain: the CPU waits for all enqueued work at each handoff
-    int timing; // SLUICE_GPU_TIMING=1: a CPU-side time split after every batch of 1024 rows or more; 2: also a per-layer table
+    int timing; // SLUICE_GPU_TIMING=1: a CPU-side time split after every batch of 1024 rows or more (qwen4exp: 256 rows or more, Q4.10e); 2: also a per-layer table
+    // qwen4exp's per-layer handoff table (Q4.10e, SLUICE_GPU_TIMING, batches of Q4_TIMING_MIN rows or more): per layer the handoff time in s (the acquire's wait for reads included), the cache's misses and hits
+    // and the prefetch wait inside the handoff (s), and the time of the read-ahead call after the layer's kernels were enqueued (s).
+    double q4_lay[128][5];
     // SLUICE_GPU_PROFILE=1: every step waits for the GPU (sk_wait) and its wall time is added to its kind; totals per kind at exit.
     // The steps run one at a time, so the totals are a little above the unprofiled GPU time. Handoffs are not counted.
     int profile;
@@ -661,6 +670,12 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
 }
 
 // The MoE block with its shared expert (ffn, without the qwen35moe residual term): x [n][D] -> out [n][D]. si: the schedule position of the visit.
+// Batches of at least this many tokens print qwen4exp's per-layer handoff table and summary line under SLUICE_GPU_TIMING (256: the -b 512 chunks of a 1,314-token prompt are 512, 512 and 290).
+#define Q4_TIMING_MIN 256
+
+void cache_policy(model *m);
+void gpu_prefetch_pump(model *m, int si, int n, int n_output);
+
 void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     gpu *g = r.g;
     model *m = g->m;
@@ -677,7 +692,21 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     sk_wait(); // the CPU reads the routed ids
     q4_tap(r, "ffn_ids", reinterpret_cast<float *>(a->ids), n, R);
     q4_tap(r, "ffn_weights", a->weights, n, R);
+    const bool timed = g->timing && g->q4_batch_n >= Q4_TIMING_MIN && r.il < 128;
+    expert_stats e0 = {};
+    double th0 = 0;
+    if (timed) { e0 = model_expert_stats(m); th0 = now_sec(); }
     const int n_tiles = handoff(g, r.il, si, n, 0);
+    if (timed) {
+        const double th1 = now_sec();
+        const expert_stats e1 = model_expert_stats(m);
+        double *t = g->q4_lay[r.il];
+        t[0] = th1 - th0;
+        t[1] = (double)(e1.misses - e0.misses);
+        t[2] = (double)(e1.hits - e0.hits);
+        t[3] = e1.prefetch_wait_seconds - e0.prefetch_wait_seconds;
+        t[4] = 0;
+    }
     experts_gate_up(g, r.il, n_tiles);
     sk_ew(1, a->gate, a->hid, a->up, nullptr, (size_t)n * R * F, 1); // silu(gate) * up
     q4_tap(r, "ffn_hidden", a->hid, n, R * F);
@@ -694,6 +723,13 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     mm(&l->down_shexp, in_one(fd, a->sh_hid, a->qshid, a->qshidd), a->sh_down, n);
     q4_tap(r, "ffn_shdown", a->sh_down, n, D);
     sk_combine(a->down, a->weights, a->sh_down, a->sh_g, nullptr, out, n, D);
+    // The GPU has this layer's experts, the shared expert and the combine now, and the layer is still pinned: queue the reads of the layers ahead (the qwen35moe loop's order). The handoff of a later layer
+    // waits for them in its acquire. (Q4.10e: only batches of g->q4_pf_min tokens or more; the gpu struct carries the batch's n and output rows, since `n` here is the layer's rows.)
+    if (g->q4_pf_on) {
+        const double tp = now_sec();
+        gpu_prefetch_pump(m, si, g->q4_pf_n, g->q4_pf_nout);
+        if (timed) g->q4_lay[r.il][4] = now_sec() - tp;
+    }
     sk_wait();
     ec_release(m->caches[m->visit_cache[si]]);
 }
@@ -779,6 +815,8 @@ void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res
     Acts *a = &g->a;
     const size_t row = (size_t)m->hc * (size_t)m->n_embd;
     g->plast = now_sec();
+    g->q4_pf_on = 0; // the single-layer test hook acquires one layer out of order: no read-ahead
+    g->q4_batch_n = n;
     memcpy(a->res, res_in, (size_t)n * row * sizeof(float));
     for (int t = 0; t < n; t++) model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
     q4_layer_run(g, il, si, n, pos0, 0, tap, nullptr, ctx); // no next layer: the layer's output is read back
@@ -809,6 +847,45 @@ void q4_ple_gpu(gpu *g, int il, int n) {
     sk_ple_conv(a->res, a->gate4, a->mixed, a->inject, m->ple_hist, l->ple_conv, n, hc, D, m->ple_conv_kernel, m->ple.ngram, m->ple_hist_len, m->ple_conv_type == T_BF16);
 }
 
+// SLUICE_GPU_TIMING for qwen4exp (batches of Q4_TIMING_MIN tokens or more): one summary line, and with SLUICE_GPU_TIMING=2 the per-layer table of the handoffs. The handoff time includes the
+// acquire's wait for queued reads; the cache's misses and hits and the prefetch wait are the deltas around the handoff of the layer's MoE block (the CPU's view: the batch is still running on the GPU).
+void q4_print_timing(gpu *g, int n, int n_output) {
+    const int L = g->m->n_sched < 128 ? g->m->n_sched : 128;
+    double h = 0, pw = 0, pc = 0, mis = 0, hit = 0;
+    for (int il = 0; il < L; il++) { h += g->q4_lay[il][0]; mis += g->q4_lay[il][1]; hit += g->q4_lay[il][2]; pw += g->q4_lay[il][3]; pc += g->q4_lay[il][4]; }
+    fprintf(stderr, "gpu timing q4 n=%d outputs=%d: handoffs %.3f s (the acquire's waits for reads included), prefetch waits %.3f s (inside the handoffs), prefetch calls %.3f s, misses %.0f, hits %.0f\n", n, n_output, h, pw, pc, mis, hit);
+    if (g->timing >= 2) {
+        fprintf(stderr, "gpu layers q4 n=%d (ms): layer handoff(incl. prefetch wait) prefetch-wait prefetch-call misses hits\n", n);
+        for (int il = 0; il < L; il++)
+            fprintf(stderr, "  %2d %8.2f %8.2f %8.2f %6.0f %6.0f\n", il, 1e3 * g->q4_lay[il][0], 1e3 * g->q4_lay[il][3], 1e3 * g->q4_lay[il][4], g->q4_lay[il][1], g->q4_lay[il][2]);
+    }
+    memset(g->q4_lay, 0, sizeof g->q4_lay);
+}
+
+// The expert read-ahead of one qwen4exp batch (Q4.10e): the setup of the qwen35moe decode loop (gpu_sycl_decode, "The per-layer quota is for batches that read ahead"), copied and not shared so that the qwen35moe
+// loop stays as it was. A batch reads ahead when the switch is not set (SLUICE_SYCL_NO_PREFETCH=1: nothing below runs, the path is the one before Q4.10e) and it has g->q4_pf_min tokens or more: the
+// cache policy (depth, quota) of its caches is chosen, the per-layer quota is switched on for it and off for every other batch (a decode after the prompt goes back to the plain rules), the ordering key is
+// rebuilt and installed, and the reads of the first layers are queued; q4_moe queues the later ones after each layer's kernels.
+void q4_prefetch_setup(gpu *g, int n, int n_output) {
+    model *m = g->m;
+    g->q4_pf_on = 0;
+    if (g->no_prefetch) return;
+    const bool reads_ahead = n >= g->q4_pf_min;
+    cache_policy(m);
+    for (int ic = 0; ic < m->n_caches; ic++) ec_set_quota(m->caches[ic], reads_ahead && g->cache_quota[ic]);
+    if (!reads_ahead) return;
+    const int L = m->n_layer, NS = m->n_sched;
+    for (size_t i = 0; i < (size_t)L * (size_t)m->n_expert; i++) g->key[i] = sk_order_key(m->expert_counts[i], g->heat[i]);
+    for (int il = 0; il < L; il++) ec_set_key(m->caches[m->layer_cache[il]], m->layer_local[il], &g->key[(size_t)il * (size_t)m->n_expert]);
+    for (int ic = 0; ic < m->n_caches; ic++) ec_expect_next(m->caches[ic], 0); // the pass starts at local layer 0 of every cache
+    memset(g->issued, 0, (size_t)NS);
+    g->pf0_seq = g->wait0_seq = 0;
+    g->q4_pf_on = 1;
+    g->q4_pf_n = n;
+    g->q4_pf_nout = n_output;
+    gpu_prefetch_pump(m, -1, n, n_output);
+}
+
 // The whole forward (model_q4_forward on the GPU): see gpu_sycl_test.h.
 // The qwen4exp forward of a batch up to the head mixer: a->hout [n_output][D] (enqueued; the caller waits). Shared by the test hook (gpu_sycl_q4_forward) and the normal decode (q4_decode).
 void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_tap_fn tap, const char *names, void *ctx) {
@@ -819,11 +896,13 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     g->plast = now_sec();
     g->q4s = {};
     g->q4_delay_iters = getenv("SLUICE_TEST_Q4_DELAY_ITERS") ? atoi(getenv("SLUICE_TEST_Q4_DELAY_ITERS")) : 0;
+    g->q4_batch_n = n;
     sk_wait(); // nothing of an earlier batch is pending; the CPU writes the residual next
     for (int t = 0; t < n; t++) {
         m->kv_tokens[pos0 + t] = tokens[t];
         model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
     }
+    q4_prefetch_setup(g, n, n_output);
     if (q4_ple_on_gpu(m)) model_q4_ple_pre_start(m, n, pos0, a->pemb); // the n-gram rows on the E-cores while the embedding and layer 0 run
     // the embedding rows (CPU decode, as the decode loop does), repeated on the streams
     gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
@@ -865,6 +944,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     const Q4Run rh = {g, -1, n_output, tap, ctx, names, !getenv("SLUICE_HC_UNFUSED")};
     q4_hc_mix(rh, m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, a->res + (size_t)(n - n_output) * row, a->hout, nullptr);
     q4_tap(rh, "head_h", a->hout, n_output, D);
+    if (g->timing && n >= Q4_TIMING_MIN) q4_print_timing(g, n, n_output);
 }
 
 int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *names, void *ctx, char *why, size_t cap) {
@@ -923,8 +1003,11 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
 }
 
 
-// Batches under this many tokens do not prefetch: measured (docs/history/2026-11-gpu/results.md, Phase 10 Step 2).
+// qwen35moe: batches under this many tokens do not prefetch: measured (docs/history/2026-11-gpu/results.md, Phase 10 Step 2). qwen4exp has its own threshold, g->q4_pf_min (below).
 #define PREFETCH_MIN_TOKENS 1024
+
+// qwen4exp's default threshold (Q4.10e; SLUICE_Q4_PREFETCH_MIN overrides it). Batches under it read only the experts the router picks (the acquire's misses); decode batches (one token) are always under it.
+#define Q4_PREFETCH_MIN_DEFAULT PREFETCH_MIN_TOKENS
 
 // Upper bound of the layers read ahead of the one being handed off (measured, docs/history/2026-11-sycl/results.md 'SYCL Y5a'); SLUICE_PREFETCH_AHEAD overrides it.
 #define PREFETCH_AHEAD 3
@@ -932,13 +1015,14 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
 // Read-ahead policy of one cache, from its size (slots / experts per layer = how many layers' worth it holds): see cache_policy.
 void gpu_prefetch_layer(model *m, int sj, int tokens);
 
-// Queues the reads of layer j's experts and returns (the reads run while the GPU computes; the handoff of layer j waits for them): candidates
+// Queues the reads of layer j's experts and returns (the reads run while the GPU computes; the handoff of layer j waits for them), for a batch of `tokens` rows of at least the path's threshold
+// (PREFETCH_MIN_TOKENS, or g->q4_pf_min for qwen4exp); both paths use it (Q4.10e): candidates
 // are all of the layer's experts, highest key first (the persistent expert counts, then this session's token counts: g->key), ties by id. A cache with depth 0 uses ec_prefetch, the Y4 pattern (one layer ahead, the
 // previous run's unused slots dropped), the others ec_prefetch_ahead.
 void gpu_prefetch_layer(model *m, int sj, int tokens) { // sj: a position of the schedule; the keys are those of its physical layer
     const int j = m->sched[sj].physical;
     if (m->gpu->no_prefetch) return; // SLUICE_SYCL_NO_PREFETCH=1
-    if (tokens < PREFETCH_MIN_TOKENS) return;
+    if (tokens < (m->hc ? m->gpu->q4_pf_min : PREFETCH_MIN_TOKENS)) return; // qwen4exp: its own threshold (Q4.10e)
     const int E = m->n_expert;
     int *cand = m->gpu->sc.cand;
     const uint64_t *cnt = &m->gpu->key[(size_t)j * (size_t)E];
@@ -1226,6 +1310,16 @@ static gpu *create_impl(model *m) {
     const char *hm = getenv("SLUICE_SYCL_HANDOFF");
     g->drain = hm && !strcmp(hm, "drain");
     g->no_prefetch = getenv("SLUICE_SYCL_NO_PREFETCH") != NULL;
+    g->q4_pf_min = Q4_PREFETCH_MIN_DEFAULT;
+    if (m->hc && getenv("SLUICE_Q4_PREFETCH_MIN")) {
+        // refused, not clamped: a threshold under 2 would make every decode batch (one token) read ahead and switch the quota on
+        const char *v = getenv("SLUICE_Q4_PREFETCH_MIN");
+        char *end = NULL;
+        errno = 0;
+        const long x = strtol(v, &end, 10);
+        if (!*v || *end || errno == ERANGE || x < 2 || x > INT_MAX) die("SLUICE_Q4_PREFETCH_MIN='%s': the smallest batch that reads experts ahead must be a whole number of tokens from 2 to %d", v, INT_MAX);
+        g->q4_pf_min = (int)x;
+    }
     g->ahead = getenv("SLUICE_PREFETCH_AHEAD") ? atoi(getenv("SLUICE_PREFETCH_AHEAD")) : PREFETCH_AHEAD;
     if (g->ahead < 0) g->ahead = 0;
     g->issued = (char *)xcalloc((size_t)m->n_sched, 1);
