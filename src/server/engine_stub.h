@@ -19,8 +19,19 @@
 // Counts are answered one after another on a thread of their own, whatever a turn is doing:
 //   stub:slow_count=MS      the count takes MS milliseconds
 //   stub:fail_count         the count fails
-// The token count of a prompt is made up from its size. One piece counts as one completion token. max_tokens ends the reply with "length". A stop string is only found inside
-// one piece.
+// The prompt is tokenized by the stand-in itself (see engine_stub.c: render): one token per byte of a simple text rendering, with
+// marker tokens for roles, ends of messages, thinking and tool calls. One piece counts as one completion token. max_tokens ends the
+// reply with "length". A stop string is only found inside one piece.
+//   stub:slow_prompt=MS     the prompt is processed in batches of 16 tokens, MS milliseconds each; a cancel acts between batches
+//   stub:fail_prompt        the turn ends with ENG_ERROR after the first batch of the prompt
+//   stub:forget_point       a RESTORE finds its point gone: the turn starts over (cached 0)
+//   stub:lose_state         the turn ends with an unknown state (n_slot_tokens -1)
+//   stub:render_differs     in an assistant message: that message renders without its thinking, and with a marker token
+// (the template that drops earlier thinking, simulated)
+// The stand-in thinks unless the request turns it off (enable_thinking 0, or reasoning_effort "off"); not given means on. Its tokens
+// carry that effective setting, and the reasoning effort when thinking is on, so another setting gives other tokens.
+// The state key is "stub;adapters=<set>" and, when the options or engine_stub_set_key_extra give one, ";<key_extra>". A resume under a
+// key other than the one of the turn that made the slot starts over.
 #ifndef SLUICE_SERVER_ENG_STUB_H
 #define SLUICE_SERVER_ENG_STUB_H
 
@@ -31,8 +42,16 @@
 typedef struct {
     int load_ms;  // reports "loading" for this long after creation
     int context;  // the context limit in tokens; 0 for 32768
-    FILE *log;    // NULL, or gets "start <message>", "cancel <message> after N" and "end <message>" lines
+    FILE *log;    // NULL, or gets "start <message>", "cancel <message> after N" and "end <message>" lines, and "fallback ..." lines
+    const char *trim;     // "none", "any" or "points" (engine_trim_kind); NULL for "any"
+    int max_points;       // with "points": the restore points kept, the oldest dropped; 0 for 8
+    const char *key_extra;  // NULL, or put into state_key (what a real engine's file identity or KV format would be); set by the C tests only
 } engine_stub_options;
+
+// For the tests: the tokens that the prompts of all turns have really processed (the ones that were not kept).
+int64_t engine_stub_processed(engine *e);
+// For the tests: changes what key_extra says from now on, as a reloaded profile, template or model would change the state key.
+void engine_stub_set_key_extra(engine *e, const char *extra);
 
 engine *engine_stub_create(const engine_stub_options *opt);
 

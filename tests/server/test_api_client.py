@@ -476,6 +476,7 @@ def test_metrics(s, make):
                              {"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}]})
     cached = answer(conn)[2]["usage"]["prompt_tokens_details"]["cached_tokens"]
     last = metrics(make())
+    # TRANSITIONAL (PR-b removes it): this relies on the stand-in's made-up cached_tokens = prompt/2 for a request of more than one message
     check(cached > 0 and value(last, "sluice_cached_tokens_total") - value(after, "sluice_cached_tokens_total") == cached,
           "cached tokens")
     check(value(last, "sluice_queue_length") == 0 and value(last, "sluice_active_streams", kind="chat") == 0, "idle")
@@ -681,7 +682,7 @@ def test_messages(s, make):
         raw = conn.getresponse().read().decode()
         got = message_events(raw)[-2][1]["delta"] if stream else json.loads(raw)
         check(got["stop_reason"] == "stop_sequence" and got["stop_sequence"] == "STOP", "stop sequence %r" % got)
-    # cached tokens are not counted twice
+    # cached tokens are not counted twice. TRANSITIONAL (PR-b removes it): this relies on the stand-in's made-up cached_tokens = prompt/2
     message_post(conn, "x", system="a long enough system prompt to be reused here")
     u = answer(conn)[2]["usage"]
     check(u["cache_read_input_tokens"] > 0 and u["input_tokens"] > 0, "cache read %r" % u)
@@ -1016,9 +1017,9 @@ def test_count_tokens(s, make):
         return got["input_tokens"]
 
     plain = count()
-    check(plain == 7 and count() == 7, "the stand-in's count: %d" % plain)
-    check(count(path="/v1/messages/count_tokens?beta=true", unknown_field=1, temperature=1) == 7, "leniency")
-    check(count(system="abcd") == 12, "system")
+    check(plain == 16 and count() == 16, "the stand-in's count: %d" % plain)  # its own tokens: BOS, user, 12 bytes, end, the answer's role
+    check(count(path="/v1/messages/count_tokens?beta=true", unknown_field=1, temperature=1) == 16, "leniency")
+    check(count(system="abcd") == 22, "system")  # a system message: its role, 4 bytes, its end
     with_tools = count(tools=MESSAGE_TOOLS)
     check(with_tools > plain and count(tools=MESSAGE_TOOLS) == with_tools and
           count(tools=MESSAGE_TOOLS, tool_choice={"type": "none"}) == plain, "tools %d" % with_tools)
@@ -1054,7 +1055,7 @@ def test_count_tokens(s, make):
         queued.append(c)
         until(lambda: waiting(s) == i + 1, "queued")
     start = time.monotonic()
-    check(count() == 7 and time.monotonic() - start < 1, "counting waited")
+    check(count() == 16 and time.monotonic() - start < 1, "counting waited")
     check(waiting(s) == 4, "counting took a place")
     r.close()
     running.close()

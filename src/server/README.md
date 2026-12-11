@@ -9,8 +9,8 @@ The part of the planned `sluice-server` that does not need the model. The HTTP c
 | `request.h`, `request.c` | Reads and checks the body of a request, in the OpenAI or the Anthropic form, into one engine request. |
 | `messages.h`, `messages.c` | Writes the answers of `POST /v1/messages` (Anthropic's shapes): thinking, text and tool_use blocks. |
 | `api.h`, `api.c` | The endpoints, one running request, the queue, the status stream, the metrics. |
-| `engine.h` | What the server needs from an engine: run a turn, cancel, count the tokens of a prompt (answered by an event, like a turn), report the state. |
-| `engine_stub.h`, `engine_stub.c` | A stand-in engine with fixed replies, for tests. `engine_stub.h` lists the words that choose a reply. |
+| `engine.h` | What the server needs from an engine: run a turn, cancel, count the tokens of a prompt (answered by an event, like a turn), report the state. For prefix reuse it also has: `engine_tokenize` (the tokens and the state key, answered by `ENG_TOKENS`), `engine_trim_kind` (`NONE`, `ANY` or `POINTS`: what the engine can do with its state), the resume mode of a turn (`tokens`, `resume`, `keep`: fresh, extend, truncate or restore) and the slot report at the end of each turn (the tokens the state holds, and its restore points). The core does not use these yet; its `tokens == NULL` path is transitional. |
+| `engine_stub.h`, `engine_stub.c` | A stand-in engine with fixed replies, for tests. `engine_stub.h` lists the words that choose a reply and the options (`trim`: `none`, `any` or `points`, `max_points`, `key_extra`). It tokenizes requests itself (one token per byte, with marker tokens), keeps a slot of tokens and restore points, and honours the four resume modes. |
 
 How to build and test: [docs/dev/server.md](../../docs/dev/server.md).
 

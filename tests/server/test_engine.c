@@ -40,7 +40,7 @@ int main(void) {
     CHECK(!engine_count(e, &quick, 7));
     do next(e, &ev);
     while (ev.type == ENG_PROMPT || ev.type == ENG_CONTENT);
-    CHECK(ev.type == ENG_COUNT && ev.count_id == 7 && ev.prompt_tokens == 4);
+    CHECK(ev.type == ENG_COUNT && ev.count_id == 7 && ev.prompt_tokens == 6);  // BOS, user, 'h', 'i', end, the answer's role: the stand-in's own tokens
     engine_cancel(e);
     do next(e, &ev);
     while (ev.type != ENG_DONE);
