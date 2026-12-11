@@ -36,6 +36,7 @@ M = {
     "lexical-layer-gone": ("the path rules lose their lexical layer", [("src/tools.c", "if (!lexical(cand, lex, sizeof lex) || !under(lex, root))", "if (!lexical(cand, lex, sizeof lex))")], "task"),
     "realpath-layer-gone": ("the path rules lose their resolved-path layer", [("src/tools.c", "if (!under(rp, root)) {", "if (0) {")], "task"),
     "undocumented-option": ("an option that the document lacks", [("src/agent/main.c", "    \"  --timeout SECONDS ", "    \"  --zzz-undocumented N  an option nobody wrote down\\n\"\n    \"  --timeout SECONDS ")], "doc_flags"),
+    "runner-tool-undocumented-option": ("an option of tools/agent_tasks.py that the document lacks", [("tools/agent_tasks.py", '    ap.add_argument("--retry-crash"', '    ap.add_argument("--zzz-undocumented", default="")\n    ap.add_argument("--retry-crash"')], "doc_flags"),
     "runner-in-help": ("the runner-only setting is listed in --help", [("src/agent/main.c", "    \"  --timeout SECONDS ", "    \"  --runner-approve L    for the runner\\n\"\n    \"  --timeout SECONDS ")], "doc_flags"),
 }
 

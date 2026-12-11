@@ -26,6 +26,16 @@ for s in sorted(settings):
         bad.append("setting %s is not in docs/dev/agent.md" % s)
 if "--runner-approve" in help_text or "runner-approve" in help_text:
     bad.append("the runner-only setting is in --help")
+# the task runner: every option of its --help is in the Task runner section of the document
+runner = os.path.join(repo, "tools/agent_tasks.py")
+rh = subprocess.run([sys.executable, "-I", runner, "--help"], capture_output=True, text=True).stdout
+ropts = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", rh)) - {"--help"}
+section = doc[doc.index("## Task runner"):doc.index("## Task set")]
+if len(ropts) < 10:
+    bad.append("the runner's --help lists only %d options" % len(ropts))
+for o in sorted(ropts):
+    if not re.search(r"(?<![\w-])" + re.escape(o) + r"(?![\w-])", section):
+        bad.append("runner option %s is not in the Task runner section of docs/dev/agent.md" % o)
 for b in bad:
     print("FAIL:", b)
 print("%d options and %d settings checked, %d problems" % (len(options), len(settings), len(bad)))

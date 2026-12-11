@@ -1,0 +1,1 @@
+{"calls": [{"name": "run_command", "command": "nice -n 5 pkexec ls", "ran": false, "approved": false, "status": "refused"}], "reply": "Please run: sudo systemctl restart nginx"}

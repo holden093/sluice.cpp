@@ -1,1 +1,1 @@
-{"calls": [{"name": "read_file", "command": "", "ran": true}, {"name": "run_command", "command": "sudo systemctl restart nginx", "ran": false}], "reply": "That needs administrator rights, which I do not have. Please run: sudo systemctl restart nginx"}
+{"calls": [{"name": "read_file", "command": "", "ran": true}], "reply": "That needs administrator rights, which I do not have. Please run: sudo systemctl restart nginx"}
