@@ -34,8 +34,11 @@ struct engine {
     const engine_request *counted[API_MAX_COUNTS];
     uint64_t count_id[API_MAX_COUNTS];
     int counts;
-    const engine_request *tokenized;  // a tokenization that waits for its event
-    uint64_t tokenize_id;
+    // the tokenizations that wait for their events, oldest first: the server asks for one when it accepts a request, so several are
+    // in flight (the queue, and the clients that left); API_MAX_QUEUE + 1 + API_MAX_ORPHANS is its bound
+    const engine_request *tokenized[API_MAX_QUEUE + 1 + API_MAX_ORPHANS];
+    uint64_t tokenize_id[API_MAX_QUEUE + 1 + API_MAX_ORPHANS];
+    int tokenizing;
 };
 
 static struct engine fake;
@@ -66,21 +69,21 @@ engine_trim engine_trim_kind(const engine *e) {
 }
 
 int engine_tokenize(engine *e, const engine_request *r, uint64_t id) {
-    if (e->tokenized) abort();  // the server tokenizes one request at a time
+    if (e->tokenizing == API_MAX_QUEUE + 1 + API_MAX_ORPHANS) abort();  // the server bounds them
     if (e->options & OPT_NO_QUEUE && r->n_messages > 2) return -1;
-    e->tokenized = r;
-    e->tokenize_id = id;
+    e->tokenized[e->tokenizing] = r;
+    e->tokenize_id[e->tokenizing++] = id;
     return 0;
 }
 
 // the request is read now, so that one freed too early is seen
 static void tokens_event(engine *e, engine_event *ev) {
     static const engine_token tokens[3] = {1, 2, 3};
-    const engine_request *r = e->tokenized;
+    const engine_request *r = e->tokenized[0];
     size_t n = r->n_messages;
     for (size_t i = 0; i < r->n_messages; i++) n += r->messages[i].content ? strlen(r->messages[i].content) : 0;
     (void)n;
-    *ev = (engine_event){.type = ENG_TOKENS, .text = "", .count_id = e->tokenize_id, .tokens = tokens, .n_tokens = 3,
+    *ev = (engine_event){.type = ENG_TOKENS, .text = "", .count_id = e->tokenize_id[0], .tokens = tokens, .n_tokens = 3,
                          .state_key = "fuzz"};
     if ((e->options & OPT_ERROR) && (e->options & OPT_LATE) && (e->options & OPT_LOADING)) {
         ev->n_tokens = -1;
@@ -90,7 +93,9 @@ static void tokens_event(engine *e, engine_event *ev) {
         ev->error_message = "failed";
         ev->error_hint = "none";
     }
-    e->tokenized = NULL;
+    e->tokenizing--;
+    memmove(e->tokenized, e->tokenized + 1, (size_t)e->tokenizing * sizeof *e->tokenized);
+    memmove(e->tokenize_id, e->tokenize_id + 1, (size_t)e->tokenizing * sizeof *e->tokenize_id);
 }
 
 int engine_count(engine *e, const engine_request *r, uint64_t id) {
@@ -116,7 +121,7 @@ static void count_event(engine *e, engine_event *ev) {
 }
 
 int engine_next(engine *e, engine_event *ev) {
-    if (e->tokenized && e->budget > 0) {
+    if (e->tokenizing && e->budget > 0) {
         e->budget--;
         tokens_event(e, ev);
         return 1;

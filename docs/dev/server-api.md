@@ -48,7 +48,18 @@ The Unix socket has neither rule.
 
 The server holds one model and one conversation slot. A slot is the memory of one conversation. The server runs one generation at a time.
 
-A request that arrives while the server is busy waits in a queue. The queue holds 4 requests by default (`--queue N`). When the queue is full, the server answers with status 429, error type `busy`, and a `Retry-After` header (the number of seconds to wait). With `--queue 0`, every request that arrives while the server is busy gets this answer.
+A request that arrives while the server is busy waits in a queue. The queue holds 4 requests by default (`--queue N`). When the queue is full, the server answers with status 429, error type `busy`, and a `Retry-After` header (the number of seconds to wait). With `--queue 0`, every request that arrives while the server is busy gets this answer. A request is tokenized as soon as it is accepted, beside the running turn, and its turn starts when the slot is free and its tokens are here: a request that is slow to tokenize (a very long prompt) does not hold up a short one behind it, which may therefore run before it. The queue counts the requests that are still tokenized. The tokenizations of clients that have left stay bounded: the server answers 429 when more than the queue, the running request and 8 are in flight. Requests of one connection are always answered in order, whatever their sizes (the server reads the next one when the answer has been sent): only requests of different connections can overtake each other.
+
+### Limits of a prompt
+
+The prompt is also limited, per request, so that one huge request cannot use the memory of the machine or the time of the tokenizer (about 50 bytes of memory for every byte of prompt text while it is tokenized: 200 MB for the default 4 MiB, 400 MB for the body limit of 8 MiB).
+
+| Limit | Default | Checked | Refused with |
+|---|---|---|---|
+| The text of the prompt (messages, thinking, tool calls, tools, prefill), `max_prompt_bytes` | 4 MiB | when the request has been read, before anything is tokenized, also for `count_tokens` | 413 `too_large` (Anthropic API: `request_too_large`) |
+| The tokens of the prompt, `max_prompt_tokens` | off: the context limit of the model | after the tokenization, also for `count_tokens` | with a limit given: 413 `too_large`; without: 400 `context_full` (the same error as a prompt that does not fit), before the engine starts a turn |
+
+The defaults are made so that a normal agent session is never refused: a context of 262,144 tokens holds about 1 MiB of text, and the byte limit is four times that and half the body limit (8 MiB); the token limit that applies without a setting is the context itself, which the model cannot read beyond anyway. The sluice-server program (E7) takes the two limits as options and as the config keys `max_prompt_bytes` and `max_prompt_tokens` (0 for the default); the test program of the core takes `--max-prompt-bytes` and `--max-prompt-tokens`. The refusal leaves the slot, the queue and the running turn as they were. The `message` says the size and the limit.
 
 ### Prompt reuse
 
@@ -435,10 +446,10 @@ This section is for the other requests: those of the Anthropic API have their ow
 | 404 | `not_found` | No such endpoint. |
 | 405 | `method_not_allowed` | The endpoint does not take this HTTP method. The `Allow` header lists the methods. |
 | 408 | `invalid_request` | The request took too long to arrive (limit: 30 s). |
-| 413 | `too_large` | The request body is larger than the limit (8 MiB). |
+| 413 | `too_large` | The request body is larger than the limit (8 MiB), or the prompt is larger than `max_prompt_bytes` (before it is tokenized) or `max_prompt_tokens` (see Limits of a prompt). |
 | 415 | `invalid_request` | On TCP, a `POST` without `Content-Type: application/json`. |
 | 421 | `invalid_request` | On TCP, the `Host` header names a host that the server does not answer for. |
-| 429 | `busy` | The queue is full, there are too many connections (limit: 32), too many status streams, or too many requests waiting to be counted. See `Retry-After`. |
+| 429 | `busy` | The queue is full (the requests that are still tokenized count), too many tokenizations of clients that left are in flight, there are too many connections (limit: 32), too many status streams, or too many requests waiting to be counted. See `Retry-After`. |
 | 431 | `too_large` | The request line and headers are larger than the limit (16 KiB, or more than 64 headers). |
 | 500 | `server_error` | The server failed. Its log has the details. |
 | 503 | `loading` | The model is not loaded yet. |

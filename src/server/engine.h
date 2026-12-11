@@ -8,6 +8,20 @@
 // A turn: engine_start, then events, ended by exactly one ENG_DONE or ENG_ERROR (also after engine_cancel). Only
 // then can the next turn start. The request given to engine_start stays valid and unchanged until that last event.
 //
+// TOKENIZATION IS NOT THE WORKER'S WORK (SV1). A tokenization (engine_tokenize) and a count (engine_count) run on threads of the engine's
+// own, a pool of at least two for tokenizations, never on the caller's thread and never on the worker that computes a turn, and they
+// do not wait for a turn: one may run, start and end while a turn runs. The server asks for a tokenization as soon as it accepts a chat
+// request, also while another turn runs or another request is tokenized, so up to max_queue + 1 + API_MAX_ORPHANS (api.h; 73 at most,
+// 13 with the default queue of 4) tokenizations are in flight, the oldest first answered first but a slow one may not hold up a fast
+// one: the engine must not serialize them behind one thread. A request that the server has dropped (its client left) still gets its
+// event; the request stays valid until then. THREAD-SAFETY OF THE TOKENIZER: the vocabulary, merges and the pre-tokenizer are read-only
+// after load, and the tokenizer keeps no state between calls (no scratch buffer shared by calls: each call has its own); the real
+// tokenizer (src/tokenizer.c, pretok_*.c) must be checked for this before M2 hands it to a pool, and if it is not, the pool is one
+// thread, which is still off the worker. MEMORY: tokenizing needs about 50 bytes per byte of prompt text (400 MB for 8 MiB, F1-fix-a),
+// so one tokenization in flight is bounded by the byte cap of the server (api_set_limits, 4 MiB by default: about 200 MB); the engine
+// bounds its pool by its own memory budget (a pool of two at the default cap is about 400 MB) and may delay a tokenization, never
+// refuse it for a prompt under the cap.
+//
 // A count: engine_count, then exactly one ENG_COUNT. It is not part of a turn and does not take the turn's place: any
 // number of turns may start and end while it waits, and its event may come between any two events of a turn. A tokenization
 // (engine_tokenize, ENG_TOKENS) is the same, and gives the tokens too.
@@ -223,15 +237,15 @@ typedef struct {
 int engine_start(engine *e, const engine_request *r);
 // Asks for the number of tokens of the prompt that this request would make; an ENG_COUNT with this id answers. 0, or -1 if
 // it cannot be taken (no event then follows). The request stays valid and unchanged until that event or engine_destroy.
-// The engine renders and tokenizes on its own side (a thread of its own, or its worker between two steps of a generation),
-// never on the caller's thread, and generates nothing. A count must not wait for a running turn to end, and must not
-// change what that turn does; with a thread of its own it may only read what is fixed at load (template, tokenizer,
-// profile). It is called once the model is loaded.
+// The engine renders and tokenizes on a thread of its own (see "Tokenization is not the worker's work" above), never on the
+// caller's thread and never on the worker that computes a turn, and generates nothing. A count must not wait for a running turn to
+// end, and must not change what that turn does; it may only read what is fixed at load (template, tokenizer, profile). It is
+// called once the model is loaded.
 int engine_count(engine *e, const engine_request *r, uint64_t id);
 // Tokens and the state key. Asks for the tokens of the prompt that this request would make, and the key of the state they
 // produce; an ENG_TOKENS with this id answers. 0, or -1 if the request cannot be taken (no event then follows). The threading
-// rules are those of engine_count: on the engine's side and never on the caller's thread, without waiting for a running turn
-// and without changing it, reading only what is fixed at load; the request stays valid and unchanged until the event or
+// rules are those of engine_count and of the section above: on an engine thread of its own (a pool) and never on the caller's
+// thread or the worker, without waiting for a running turn and without changing it, reading only what is fixed at load; the request stays valid and unchanged until the event or
 // engine_destroy; it generates nothing. engine_count must give exactly n_tokens of engine_tokenize for the same request. The server
 // core waits for the tokens before it starts a turn, so a count that is still running (a long prompt) must not hold up a
 // tokenization: the engine answers tokenizations on a path of their own, or at least before the counts that came later.

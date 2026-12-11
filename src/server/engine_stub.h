@@ -23,7 +23,8 @@
 // marker tokens for roles, ends of messages, thinking and tool calls. One piece counts as one completion token. max_tokens ends the
 // reply with "length". A stop string is only found inside one piece.
 //   stub:slow_prompt=MS     the prompt is processed in batches of 16 tokens, MS milliseconds each; a cancel acts between batches
-//   stub:slow_tokenize=MS   the tokenization takes MS milliseconds (a count that is slow does not delay tokenizations: they have a thread of their own)
+//   stub:slow_tokenize=MS   the tokenization takes MS milliseconds (a count that is slow does not delay tokenizations: they have threads of their own, a pool
+//                           of 4, so a slow tokenization does not delay another one either; the test hook of the SV1 tests, like --key-file)
 //   stub:fail_prompt        the turn ends with ENG_ERROR after the first batch of the prompt
 //   stub:forget_point       a RESTORE finds its point gone: the turn starts over (cached 0)
 //   stub:lose_state         the turn ends with an unknown state (n_slot_tokens -1)
@@ -31,6 +32,8 @@
 // (the template that drops earlier thinking, simulated)
 // The stand-in thinks unless the request turns it off (enable_thinking 0, or reasoning_effort "off"); not given means on. Its tokens
 // carry that effective setting, and the reasoning effort when thinking is on, so another setting gives other tokens.
+// With a log, a tokenization and a count write "tokenize MSG" / "count MSG" (MSG: the start of the last user message) when they begin, so a test can
+// tell a request that was refused before tokenizing from one that was refused after it.
 // The state key is "stub;adapters=<set>" and, when the options or engine_stub_set_key_extra give one, ";<key_extra>". A resume under a
 // key other than the one of the turn that made the slot starts over.
 #ifndef SLUICE_SERVER_ENG_STUB_H
