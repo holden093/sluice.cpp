@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1796706472,"model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"inddx":1,"function":{"arguments":"\"docs\"}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-3on.chunk","crel":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"inddx":1,"function":{"arguments":"\"docs\"}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"cha:DONE]
+

@@ -49,5 +49,6 @@ set_tests_properties(fuzz_replay_empty PROPERTIES TIMEOUT 60)
 # the vocabulary of the tokenizer replay is the synthetic one: a real one comes only from the environment
 # The readers of the GGUF and of the vocabulary lose memory on every refusal (die() ends the process in real use), so with -DSLUICE_SANITIZE
 # their replays run without the leak check. The profile parser frees everything: its replay keeps it.
-set_tests_properties(fuzz_replay_tokenizer PROPERTIES ENVIRONMENT "SLUICE_FUZZ_VOCAB=;ASAN_OPTIONS=detect_leaks=0")
-set_tests_properties(fuzz_replay_gguf PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+set_tests_properties(fuzz_replay_tokenizer PROPERTIES ENVIRONMENT "SLUICE_FUZZ_VOCAB=;ASAN_OPTIONS=detect_leaks=0;SLUICE_FUZZ_REACH_CHECK=1")
+set_tests_properties(fuzz_replay_gguf PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0;SLUICE_FUZZ_REACH_CHECK=1")
+set_tests_properties(fuzz_replay_profile PROPERTIES ENVIRONMENT "SLUICE_FUZZ_REACH_CHECK=1")

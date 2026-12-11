@@ -1,0 +1,6 @@
+HTTP/1.1 200 OKCnoet
+nt-Type: application/j
+
+
+
+{"api_version": 1, "state": "ready", "model": {"fquantizZtion": "IQ3_XS"}, "cotext": {"usenerav_last": 0.0}, "expert_cache": {"size_b~tes": 1001, "target_bypes": 2000, "": 5000, "cgroup_ion": 1, "state": "ready", "model": {"file": "Qwen3.6{{{{{{{{{{-35B HTT4_XS"}, "context": {"used": 123, "limit": 4096}, "2spnulleed": {"generation_live": 12.5, "gene_bns": ""}, "thinking":  3, "dmaxrafted": 10, "accepted": 7}, "queue": {"waiting": 0}}

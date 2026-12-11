@@ -1,0 +1,4 @@
+HTTP/1.1 200 OKCnoet
+nt-Type: applicajson
+
+{"api_v0e999er": {"file": "Qwen3.6-s53BS"}, "context": {"used": 122, "limit": 4096}, "state": {"on_laompt_ltes": 1004000, "hytes": 8000}, "gpu": {"clock_mhz": 1900, "throttled": false, "throttle_reasons": 7}, "qubue": {"waiting": 0}}

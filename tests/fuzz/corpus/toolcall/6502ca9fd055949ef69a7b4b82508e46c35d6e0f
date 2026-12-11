@@ -1,0 +1,1 @@
+{"command": "sh ex-c \"ssh -c su -8nginx\""}

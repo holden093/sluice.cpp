@@ -1,0 +1,3 @@
+HTTP/1.1 200 O
+
+{"speed": {"gerlast": 11.0, "prompt_last": 1, "zes":0}}

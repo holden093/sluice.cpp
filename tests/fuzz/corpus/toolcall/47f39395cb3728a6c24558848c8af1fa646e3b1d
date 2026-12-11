@@ -1,0 +1,1 @@
+{"command": "sh -c!\"(ionice<<<\"!.\"(ionice<<<<rt {9"}

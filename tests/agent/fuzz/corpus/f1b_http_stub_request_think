@@ -1,0 +1,24 @@
+QHTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Transfer-Encoding: chunked
+Connection: close
+
+ba
+data: {"id":"chatcmpl-39","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+2e8
+data: {"id":"chatcmpl-39","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"{\"messages\":1,\"reasoning_effort\":\"high\",\"enable_thinking\":-1,\"max_tokens\":0,\"stop\":[],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},{\"type\":\"function\",\"function\":{\"name\":\"search\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},{\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]}"},"finish_reason":null}]}
+
+
+9d
+data: {"id":"chatcmpl-39","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+
+e
+data: [DONE]
+
+
+0
+

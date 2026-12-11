@@ -184,7 +184,7 @@ static void scan_line(scan *s, const char *p) {
         } else if (strchr("\n;|&()", c)) {
             separate(s, T_SEPARATOR);
         } else if (c == '<' || c == '>') {
-            if (s->in_word && strspn(s->word, "0123456789") >= s->len) s->len = 0, s->in_word = 0;  // 2>
+            if (s->in_word && (!s->word || strspn(s->word, "0123456789") >= s->len)) s->len = 0, s->in_word = 0;  // 2>; a word that was only "" has no text yet (F1-b)
             if (c == '<' && p[1] == '<' && p[2] == '<') {
                 separate(s, T_HERESTRING);
                 p += 2;

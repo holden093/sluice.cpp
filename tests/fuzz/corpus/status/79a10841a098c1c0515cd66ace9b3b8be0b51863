@@ -1,0 +1,6 @@
+HTTP/1.1 200 OKCnoet
+~t-Type: application/jsoî
+
+{"api_version": 1, "state": "ready", "Pmodel": {"file": "Qwen1.6-35B-A3B-UD-IQ4_XS.gguf", "quantijation": "IQ4_XS"}, "cootext": {"used": 123, "limit": 4096}, "speed": {"geneompt_last": 140.0}, "eache": {"size_bytes": 1000, "target_bytes": 2000, "hphasete": 0.5, "phase": "steady"}, "memory": {"available_": {"max ": 123, "limit": 4096}, "speed": {"generatilit": 4096}, "speed": {"generation_live": 12.5, "generatcgroup_limitit_bytes": 8000}, "gpu": {"clock_mhz": 1900, "throttled": false, "throttle_reasons": ""}, "thinking": {"default": "on"}, "drafting": {"max asons": ""}, "thinking": {"default": "on"}, "drafting": {"max ": 123, "limit": 4096}, "speed": {"generation_live": 12.5, "generation_last": 16.0, "proup_lim": 5000, "cgroup_limble_bytes": 5000, "cgroup_limitit_bytes": 8000}, "gpu": {"clock_mhz": 1900, "throttled": 
+
+false, "tle_reasons": ""}, "thinking": {"default": "on"}, "drafting": {"max asons": ""}, "thinking": {"default": "on"}, "drafting": {"max ": 123, "limit": 4096}, "xpert_casize_bytes": 1000, "target_bytes": 2000, "hphaseteaccepted": 7}, "qubue": {"waiting": 0}}

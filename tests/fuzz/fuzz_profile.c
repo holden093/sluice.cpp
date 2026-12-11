@@ -30,6 +30,7 @@ static void use_profile(profile *p) {
         char src[600];
         snprintf(src, sizeof src, "fuzz [%s]", name);
         settings_apply(&st, p, i, src);
+        fz_reach("preset-applied");
         (void)settings_effort(&st);
         (void)settings_effort_valid(&st, name);
     }
@@ -60,6 +61,7 @@ static void use_config(profile *c) {
         settings st;
         settings_init(&st);
         settings_apply_cfg(&st, &cv);
+        if (cv.v[CK_MODEL].set || cv.v[CK_TEMP].set || cv.v[CK_PRESET].set) fz_reach("config-applied");
         FILE *f = devnull();
         settings_print(&st, f);
         fclose(f);
@@ -69,6 +71,14 @@ static void use_config(profile *c) {
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    fz_input();
+    static int armed;
+    if (!armed++) {
+        fz_expect("profile-parsed", 1438);
+        fz_expect("config-parsed", 1031);
+        fz_expect("preset-applied", 2630);
+        fz_expect("config-applied", 1409);
+    }
     if (size < 1) return 0;
     const int config = data[0] & 1;
     char *text = fz_copy(data + 1, size - 1);
@@ -78,6 +88,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (!p) {
         if (!err[0]) fz_fail("a parse was refused without a message");
     } else {
+        fz_reach(config ? "config-parsed" : "profile-parsed");
         if (config) use_config(p);
         else use_profile(p);
         profile_free(p);

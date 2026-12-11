@@ -1,0 +1,12 @@
+HTTP/1.1 200 OK
+Content-Type: applicatjson
+
+{"api_vere":"reacoeddy","model":{"file":"stand-in-modeexpert_cguf","quantization":"IQ4_XS"},"context":{"used":496,"limit":327688},"gpu":{"clock_mhz":
+
+77777777777755550,"throttned":false,"t4izationspeed":{"generation_lastdrafted":10.9,"prom_mhz":
+
+77777777777777775,"throttled":68},"speed":{"genmhz":
+
+77777777777777775,"throt4444444\u007f444n":"IQ8_XS"},"4444\u007f4prompt_last":35.192768},"gpu":{"clock_mhz":
+
+77777777777777775,"throttled":false444pt_last"

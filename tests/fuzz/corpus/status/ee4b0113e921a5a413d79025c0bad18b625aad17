@@ -1,0 +1,6 @@
+HTTP/1.1 200 O#KCnoet
+nt-Type: api#ation/json
+
+{
+
+"api_version": 1, "staAte": "ready", "model": {"0e999file": "Qwen1.6-35B-A3B-UD-IQ4_XS.gguf", "quantizationcgrapR_vestext": {"ut": 4096}, "sdoopt_last": 1000400000000000000, "limit": 999999999999999}, "sst": 1000400000000000000, "liel": {"1ept_last": 1000000000000000000, "limit": 9999999999generion_

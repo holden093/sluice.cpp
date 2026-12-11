@@ -241,6 +241,12 @@ static void round_trip(const loaded *l, const char *text, size_t size) {
     int *ids = tokenizer_encode(l->t, text, size, &n);
     const int nv = tokenizer_n_vocab(l->t);
     if (n < 0) fz_fail("encode returned a negative count");
+    fz_reach("encoded");
+    for (int i = 0; i < n; i++)
+        if (tokenizer_is_control(l->t, ids[i])) {
+            fz_reach("special-token-encoded");
+            break;
+        }
     for (int i = 0; i < n; i++)
         if (ids[i] < 0 || ids[i] >= nv) fz_fail("encode returned an id out of range");
     if (fz_utf8_valid((const uint8_t *)text, size)) {
@@ -255,6 +261,7 @@ static void round_trip(const loaded *l, const char *text, size_t size) {
             w += k;
         }
         if (w != size || (size && memcmp(joined, text, size))) fz_fail("decoding the ids did not give the text back (valid UTF-8)");
+        fz_reach("round-trip-compared");
         free(piece);
         free(joined);
     }
@@ -301,13 +308,21 @@ static void split_cover(const pretok_desc *d, const char *text, size_t size) {
         put(&want, text, size);
     }
     if (c.empty) fz_fail("a pre-tokenizer gave an empty word");
+    fz_reach("split-compared");
     if (c.out.n != want.n || (want.n && memcmp(c.out.p, want.p, want.n))) fz_fail("the words of a pre-tokenizer do not cover the text in order");
     free(c.out.p);
     free(want.p);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-    if (!ready) init();
+    fz_input();
+    if (!ready) {
+        init();
+        fz_expect("encoded", 10000);
+        fz_expect("round-trip-compared", 3729);
+        fz_expect("split-compared", 10000);
+        fz_expect("special-token-encoded", 3739);
+    }
     char *text = fz_exact(data, size);
     for (int i = 0; i < n_vocabs; i++) round_trip(&vocabs[i], text, size);
     split_cover(pretok_find("qwen35"), text, size);

@@ -1,0 +1,32 @@
+QHTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Transfer-Encoding: chunked
+Connection: close
+
+b9
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+aa
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"content":"You "},"finish_reason":null}]}
+
+
+ac
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"content":"said: "},"finish_reason":null}]}
+
+
+ac
+data: {"id":"chak","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"content":"there"},                    }]}
+
+
+9c
+data: {"id":"chat":"chat.completion.chunk","created":1796993}]}
+
+
+e
+data: [DONE]
+
+
+0
+

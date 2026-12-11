@@ -1,0 +1,6 @@
+(data: {"id":"chatcmpl-1ion.chunk","model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"Name":"read_f","arguments":"{\"path\": "}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-05","object":"cce","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/main.c\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-sh_reasl_calls"}]}
+

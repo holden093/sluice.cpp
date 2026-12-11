@@ -24,3 +24,20 @@ int fz_utf8_valid(const uint8_t *s, size_t n);
 
 // A harness check failed: says what and aborts.
 _Noreturn void fz_fail(const char *what);
+
+// ---- the reach check (docs/dev/fuzzing.md): a replay that only runs the first lines of a harness would pass for nothing ----
+// A harness counts every input it is given (fz_input), says at its first input what share of the inputs must have reached each
+// stage (fz_expect, in parts per ten thousand of the inputs, and at least one input), and counts each time an input gets there (fz_reach; a stage is counted once
+// per input at most, in the harness's own way of counting). When the environment variable SLUICE_FUZZ_REACH_CHECK is set (the ctest
+// replay tests set it), the program checks the counts when it ends and exits with 3 if one is short: a harness that stops early on
+// most inputs and goes deep on a few fails. SLUICE_FUZZ_REACH_REPORT=1 prints each stage's count and share (how the shares were
+// chosen: half of what the committed corpus measures). A libFuzzer run sets neither.
+void fz_input(void);
+void fz_expect(const char *stage, unsigned long per_10000);
+void fz_reach(const char *stage);
+
+// A directory of this process for the files that a harness makes (a project, a state folder): $SLUICE_FUZZ_WORK, else ./fuzz-work,
+// as an absolute path, made on the first call.
+const char *fz_work_dir(void);
+// Removes a file or folder tree (not links out of it); for the work directory between inputs.
+void fz_remove_tree(const char *path);

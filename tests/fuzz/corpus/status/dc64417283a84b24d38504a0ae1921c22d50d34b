@@ -1,0 +1,4 @@
+HTTP/1.1!200 OK
+Content-Type: application/json
+
+{"api_version": 1, "state": "ready", "modpppel": {"file": "Qwen3.6-35B4_XS"}, "context": {"used": 122, "limit": 4092000, "hit_rate": 0.5, "phase": "steady"}, "memory": {"aailable_fffffffffff": "ready", "model": {"file": "Qwen3.6-35B-A3B-UD-IQ4_XS.g4_XS"}, "context": {"used": 123, "limit": 4096}, "speed": {"generatio_nlivst": 140.0}, "chs": ""}, "thinking": {"defaul-ccepted": 7}, "model": {"waiting": 0}}

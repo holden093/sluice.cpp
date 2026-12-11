@@ -35,6 +35,7 @@ static void do_keys(void *a) {
     job *j = a;
     const gguf *g = j->g;
     uint64_t sink = 0;
+    if (g->n_kv) fz_reach("keys-walked");
     for (int i = 0; i < g->n_kv; i++) {
         const gguf_kv *kv = gguf_find_kv(g, g->kv[i].key);
         if (!kv) fz_fail("a key of the file is not found");
@@ -69,6 +70,7 @@ static void do_keys(void *a) {
 static void do_tensors(void *a) {
     job *j = a;
     const gguf *g = j->g;
+    if (g->n_tensors) fz_reach("tensors-looked-up");
     for (int i = 0; i < g->n_tensors; i++) {
         const gguf_tensor *t = gguf_find_tensor(g, g->tensors[i].name);
         if (!t || strcmp(t->name, g->tensors[i].name)) fz_fail("a tensor of the file is not found");
@@ -107,14 +109,24 @@ static void do_tokenizer(void *a) {
     (void)tokenizer_lookup(t, "<|im_end|>");
     free(ids);
     tokenizer_free(t);
+    fz_reach("tokenizer-built");
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    fz_input();
     char path[64];
+    static int armed;
+    if (!armed++) {  // the stages that the corpus must reach (SLUICE_FUZZ_REACH_CHECK, support.h)
+        fz_expect("gguf-opened", 3657);
+        fz_expect("keys-walked", 3445);
+        fz_expect("tensors-looked-up", 1024);
+        fz_expect("tokenizer-built", 1572);
+    }
     const int fd = fz_memfd(data, size, path, sizeof path);
     if (fd < 0) fz_fail("cannot make a memory file");
     job j = {.path = path, .size = size};
     if (!fz_call(do_open, &j) && j.g) {
+        fz_reach("gguf-opened");
         fz_call(do_keys, &j);
         fz_call(do_tensors, &j);
         fz_call(do_names, &j);

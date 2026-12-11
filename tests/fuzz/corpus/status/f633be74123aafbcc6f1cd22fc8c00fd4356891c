@@ -1,0 +1,5 @@
+HTTP/1.1 200 Oplication/j
+
+
+
+{"api_n": 1, "state": "ready", "model": {"fquantizZtion": "IQ3_XS"}, "context": {"used": 123, "limiast": 11.0, "prompt_last": 140.0}, "expert_cache": {"size_b~tes": 1001, "ta]rget_bytes": 20, "": 5000, "cgroup_ion": 1, "state": "ready", "model": {"file": "Qwen3.6-35"}, "thinking":  3, "dmaxrafted": 10, "ad": 7}, "queue": {"waiting": 0}}

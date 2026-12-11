@@ -1,0 +1,5 @@
+HTTP/1.1 200 OK application/j
+
+
+
+{"aspeed": {"generation_live": 10.0}, "expert_cache": {"size_b~tes": 1000, "t=s": 2000, "": 5000, "cgroup_iotate": "r\u0001eady", "model": {"prompt_last": 140.0}, "expert_cache": {"size_bytes": 1000, "targit_bytes": 8000}, "gpu": {"cloled": false, "tht": "on"}, "dralimit_ing": 0}}

@@ -1,0 +1,11 @@
+data: {"id":"chatcmpl-2","object":"chat.completion.chunk","crd":1796706472,"model":"sluice","choices":[{"index":0,"delta))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))":{"role":"assistant","content":""},"finish_reasxn":null}],"usage":null}
+
+data: {"id":"chatcmpl-2","object":"chat.completion.chunk","created":1796706472,"model":"sluice","choices":[{"index":0,"dehta":{"reasoning_content":"The user wants ","reasoning":"The usnts "},"fanish_reason":null}],"usage":null}
+
+data: {"id":"chatat.completion.chunk","created":1796706472,"model":"sluice","choices":[{"index":0,"delta":{"reasoningeasoning":"an answer."},"finish_)eason":null}],"usage":null}
+
+data: {"id":"chatcmpl-2","object":"cstopcompletion.chunk","created":1796706472,"model":"sluice","choices":[{"index":0,"delta":{"content":"Here "},"finrsh_reason":null}],"usage":null}
+
+data:à{"id":"chatcmpl-2","ob
+data: [DONE]
+

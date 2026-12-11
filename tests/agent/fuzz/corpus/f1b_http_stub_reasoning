@@ -1,0 +1,44 @@
+QHTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Transfer-Encoding: chunked
+Connection: close
+
+b9
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+dd
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"reasoning_content":"The user wants ","reasoning":"The user wants "},"finish_reason":null}]}
+
+
+d3
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"reasoning_content":"an answer.","reasoning":"an answer."},"finish_reason":null}]}
+
+
+ab
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"Here "},"finish_reason":null}]}
+
+
+a9
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"is "},"finish_reason":null}]}
+
+
+aa
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"the "},"finish_reason":null}]}
+
+
+ad
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"answer."},"finish_reason":null}]}
+
+
+9c
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+
+e
+data: [DONE]
+
+
+0
+

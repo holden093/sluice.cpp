@@ -1,0 +1,12 @@
+QHTTP/1.1 200 OK
+Co: no-cache
+Transfer-Encoding: chunked
+Cnnection: close
+
+ba
+data: {"id":"chatcmpl-33","object":"chat.completion.chunk","reply-complete93722,"model":"sluice","choices":[{"iîdex":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+aaaat
+d: {"ibject":"chat.ch_
+

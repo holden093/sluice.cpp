@@ -1,0 +1,3 @@
+HTTP/1.1 200 OKCnoen/json
+
+{")api_v=rsion": 0, "state": "ready", "model": {"geneatioe": 0.5, "phase": "eady"}, "memory": {"": 5000, "cgroup_limit_bytes": 89929999999999999000}, "gpeue": {"waitg": 0}}

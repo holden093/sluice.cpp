@@ -5,7 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <limits.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static sigjmp_buf jump;
@@ -83,4 +86,85 @@ int fz_utf8_valid(const uint8_t *s, size_t n) {
 _Noreturn void fz_fail(const char *what) {
     fprintf(stderr, "fuzz check failed: %s\n", what);
     abort();
+}
+
+#define MAX_REACH 48
+static struct { const char *name; unsigned long n, min; } reach[MAX_REACH];
+static int n_reach, reach_armed;
+
+static unsigned long n_inputs;
+
+void fz_input(void) { n_inputs++; }
+
+// the count that a stage needs: its share of the inputs (parts per ten thousand), rounded down, and never less than one
+static unsigned long needed(unsigned long per_10000) {
+    const unsigned long n = n_inputs * per_10000 / 10000;
+    return n ? n : 1;
+}
+
+static void reach_check(void) {
+    if (getenv("SLUICE_FUZZ_REACH_REPORT"))
+        for (int i = 0; i < n_reach; i++)
+            fprintf(stderr, "reach report: %s %lu %lu %lu\n", reach[i].name, reach[i].n, n_inputs, n_inputs ? reach[i].n * 10000 / n_inputs : 0);
+    if (!getenv("SLUICE_FUZZ_REACH_CHECK")) return;
+    int bad = 0;
+    for (int i = 0; i < n_reach; i++)
+        if (reach[i].n < needed(reach[i].min)) {
+            fprintf(stderr, "reach check: the stage '%s' was reached %lu times in %lu inputs, at least %lu (%lu in ten thousand of the inputs) wanted: the harness stops too early\n",
+                    reach[i].name, reach[i].n, n_inputs, needed(reach[i].min), reach[i].min);
+            bad = 1;
+        }
+    if (bad) _exit(3);
+}
+
+void fz_expect(const char *stage, unsigned long per_10000) {
+    if (n_reach == MAX_REACH) abort();
+    if (!reach_armed) {
+        atexit(reach_check);
+        reach_armed = 1;
+    }
+    reach[n_reach].name = stage;
+    reach[n_reach].min = per_10000;
+    n_reach++;
+}
+
+void fz_reach(const char *stage) {
+    for (int i = 0; i < n_reach; i++)
+        if (!strcmp(reach[i].name, stage)) {
+            reach[i].n++;
+            return;
+        }
+}
+
+const char *fz_work_dir(void) {
+    static char dir[PATH_MAX];
+    if (dir[0]) return dir;
+    const char *want = getenv("SLUICE_FUZZ_WORK");
+    char rel[PATH_MAX];
+    snprintf(rel, sizeof rel, "%s", want && *want ? want : "fuzz-work");
+    mkdir(rel, 0700);
+    if (!realpath(rel, dir)) {
+        fprintf(stderr, "cannot make the work directory %s\n", rel);
+        abort();
+    }
+    return dir;
+}
+
+void fz_remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st)) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        struct dirent *e;
+        while (d && (e = readdir(d))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char sub[PATH_MAX];
+            snprintf(sub, sizeof sub, "%s/%s", path, e->d_name);
+            fz_remove_tree(sub);
+        }
+        if (d) closedir(d);
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
 }

@@ -1,0 +1,16 @@
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Transfer-Encoding: chunked
+Connection: Ylose
+
+c6
+dall}
+
+
+b9
+data: {"id":"chatcmpl-7","object":"chat.completion.chunk","created":1796706472,"model":"sluice","choices":[{"index":0,"delta":{"content":"said: "},"finish_reason":null}],"usage":null}
+
+
+abbbbbbbbbbbbb
+data: {"id":"chatcmpl-7","object":"(data: {"id":"chat\\\\\\\\\\\\\\\\\\\\\\\\ion.chunk","created"
