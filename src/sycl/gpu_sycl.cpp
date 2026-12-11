@@ -510,7 +510,9 @@ const gpu_kind gpu_kinds[ARCH_KIND_COUNT] = {
 // ---- qwen4exp (Q4.9c): one layer through the backend's own code ------------------------------------------------------------------------------------------------------------
 // hc_mix -> DeltaNet or attention -> hc_combine -> hc_mix -> MoE -> hc_combine (model_q4_run_layer). Reached through gpu_sycl_q4_layer (a test hook) and, since Q4.9e, through q4_run, which the normal decode uses.
 // The hyper-connection kernels are those of Q4.9a, the matrices go through mm with the input format of their weight type, the quantization sites are the ones qwen35moe uses (quant_k,
-// quant_fmt). The stages are unfused (a float tensor exists after each, so a test can look at it and give the next stage the CPU's); the fused kernels are a later step's.
+// quant_fmt). The stages are unfused where a tap is offered (a float tensor exists after each, so a test can look at it and give the next stage the CPU's). Without a tap on the boundary (Q4.10h-a)
+// the norm of all streams is ONE launch and makes the Q8_0 / Q8_K form of its output too, and the combine of a block into the residual is fused with the norm of the next mixer (sk_hc_combine_norm);
+// SLUICE_HC_UNFUSED=1 keeps the unfused chain (one norm launch a stream, a separate quantization, a separate combine).
 
 struct Q4Run {
     gpu *g;
@@ -518,6 +520,7 @@ struct Q4Run {
     gpu_q4_tap_fn tap;
     void *ctx;
     const char *names; // the tap names offered (comma-separated), NULL: all
+    bool fuse;         // Q4.10h-a: the fused hyper-connection kernels may run (not with SLUICE_HC_UNFUSED=1); each fusion point also needs its own taps off (q4_tapped)
 };
 
 // Offers a finished tensor to the tap (the host waits for the device only then).
@@ -532,6 +535,8 @@ bool q4_wanted(const char *names, const char *name) {
     }
     return false;
 }
+// True when a tap is offered for this name: a boundary with a tap on either side runs unfused (a tap may overwrite the tensor, so the next stage must start after it).
+bool q4_tapped(const Q4Run &r, const char *name) { return r.tap && q4_wanted(r.names, name); }
 void q4_tap(const Q4Run &r, const char *name, float *data, int n, int width) {
     if (!r.tap || !q4_wanted(r.names, name)) return;
     sk_wait();
@@ -547,16 +552,27 @@ In block_in(gpu *g, const float *x, int n, unsigned mask) {
 }
 
 // The hyper-connection mixer: x [n][hc][D] -> mixed [n][D] and, with n_inject = hc, inject [n][hc] (model_q4_hc_mix).
-void q4_hc_mix(const Q4Run &r, const float *norm_w, const matrix *down, const matrix *up, int n_inject, const float *x, float *mixed, float *inject) {
+// normed: the norm of x (and its quantization for the down matrix) is already in a->xn / a->xq: the fused combine and norm made it (q4_combine_norm).
+void q4_hc_mix(const Q4Run &r, const float *norm_w, const matrix *down, const matrix *up, int n_inject, const float *x, float *mixed, float *inject, bool normed = false) {
     gpu *g = r.g;
     const model *m = g->m;
     Acts *a = &g->a;
     const int n = r.n, hc = m->hc, D = m->n_embd, R = m->hc_rank;
     if (down->n_out != R + n_inject) die("gpu: the hyper-connection mixer of layer %d has %d rows, expected %d", r.il, down->n_out, R + n_inject);
-    sk_hc_norm(x, a->xn, norm_w, n, hc, D, m->rms_eps);
-    q4_tap(r, "hc_norm", a->xn, n, hc * D);
     const int fd = in_format(down->t->type);
-    if (fd != GPU_IN_FLOAT) quant_fmt(fd, a->xn, n, hc * D, a->xq, a->xqd);
+    if (normed) {
+        // a->xn and the quantized form are in place
+    } else if (!r.fuse) {
+        sk_hc_norm(x, a->xn, norm_w, n, hc, D, m->rms_eps);
+        q4_tap(r, "hc_norm", a->xn, n, hc * D);
+        if (fd != GPU_IN_FLOAT) quant_fmt(fd, a->xn, n, hc * D, a->xq, a->xqd);
+    } else if (fd != GPU_IN_FLOAT && !q4_tapped(r, "hc_norm")) {
+        sk_hc_norm_quant(down->t->type, x, a->xn, norm_w, n, hc, D, m->rms_eps, a->xq, a->xqd);
+    } else {
+        sk_hc_norm_one(x, a->xn, norm_w, n, hc, D, m->rms_eps);
+        q4_tap(r, "hc_norm", a->xn, n, hc * D);
+        if (fd != GPU_IN_FLOAT) quant_fmt(fd, a->xn, n, hc * D, a->xq, a->xqd);
+    }
     mm(down, in_one(fd, a->xn, a->xq, a->xqd), a->rows, n);
     q4_tap(r, "hc_down", a->rows, n, R + n_inject);
     sk_hc_split(a->rows, a->lo, n_inject ? inject : nullptr, n, R, n_inject, hc);
@@ -688,17 +704,20 @@ int q4_over_budget(const model *m, int pos0, int n, char *why, size_t cap) { ret
 
 // One layer in place on a->res [n][hc][D] (the layer's input on entry, its output on exit; rows from crop on only for the FFN block of the last layer of a forward): the layer functions
 // above in the order of model_q4_run_layer. The indexer's keys are made on the CPU between the attention's mixer and its kernels (a layer without an indexer skips that).
-void q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_fn tap, const char *names, void *ctx) {
+// normed_in: the layer's attention mixer finds its norm made (a->xn, a->xq: the previous layer's last kernel was the fused combine and norm). next: the layer that follows when nothing reads or
+// changes the residual between the two (q4_run decides: not before the n-gram layer, not with --dump-layers, not before the head mixer): the layer's last combine is then fused with that
+// layer's attention norm, unless a tap is offered at l_last or hc_norm. Returns true when it was (the next layer is called with normed_in).
+bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_fn tap, const char *names, void *ctx, bool normed_in = false, const layer *next = nullptr) {
     model *m = g->m;
     Acts *a = &g->a;
     const layer *l = &m->layers[il];
     const slot_state *st = &m->slots[m->sched[si].slot];
     const int hc = m->hc, D = m->n_embd;
-    const Q4Run r = {g, il, n, tap, ctx, names};
+    const Q4Run r = {g, il, n, tap, ctx, names, !getenv("SLUICE_HC_UNFUSED")};
     if (g->q4_delay_iters > 0) { // tests only: the layer's kernels start late, so a CPU read that skipped its wait sees stale data
         sk_test_spin(reinterpret_cast<int *>(g->a.sh_g), g->q4_delay_iters); // a device-readable word of the activations
     }
-    q4_hc_mix(r, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, a->res, a->mixed, a->inject);
+    q4_hc_mix(r, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, a->res, a->mixed, a->inject, normed_in);
     if (l->recurrent) {
         q4_deltanet(r, l, st, a->mixed, a->blk);
     } else {
@@ -718,20 +737,35 @@ void q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
         q4_attention(r, l, st, pos0, a->mixed, a->blk);
     }
     q4_tap(r, "blk_out", a->blk, n, D);
-    sk_hc_combine(a->res, a->blk, a->inject, n, hc, D);
-    q4_tap(r, "hc_combine", a->res, n, hc * D);
     // The FFN block on the rows that produce an output, as the CPU's last layer does (the attention above needed every row).
     float *res_f = a->res + (size_t)crop * (size_t)hc * (size_t)D;
     Q4Run rf = r;
     rf.n = n - crop;
-    q4_hc_mix(rf, l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, hc, res_f, a->mixed, a->inject);
+    const int ffd = in_format(l->hc_ffn_down.t->type);
+    bool ffn_normed = false;
+    if (r.fuse && !q4_tapped(r, "hc_combine") && !q4_tapped(r, "hc_norm")) {
+        // the attention's combine and the FFN mixer's norm (and its quantization) in one kernel; the rows before the crop are combined only
+        sk_hc_combine_norm(ffd != GPU_IN_FLOAT ? l->hc_ffn_down.t->type : 0, a->res, a->blk, a->inject, a->xn, l->hc_ffn_norm, n, crop, hc, D, m->rms_eps, a->xq, a->xqd);
+        ffn_normed = true;
+    } else {
+        sk_hc_combine(a->res, a->blk, a->inject, n, hc, D);
+        q4_tap(r, "hc_combine", a->res, n, hc * D);
+    }
+    q4_hc_mix(rf, l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, hc, res_f, a->mixed, a->inject, ffn_normed);
     g->q4s.last_moe_rows = rf.n;
     q4_moe(rf, si, a->mixed, a->blk);
     q4_tap(rf, "blk_out", a->blk, rf.n, D);
     // tests only: the layer's LAST kernel starts late (the waits inside the layer have absorbed the spin at its start), so a CPU read of the residual that skipped its wait sees the layer's input
     if (g->q4_delay_iters > 0) sk_test_spin(reinterpret_cast<int *>(g->a.sh_g), g->q4_delay_iters);
+    if (next && r.fuse && !q4_tapped(r, "l_last") && !q4_tapped(r, "hc_norm")) {
+        // across the layers: the combine and the next layer's attention norm (crop is 0 here: the layer is not the last)
+        const int fnd = in_format(next->hc_attn_down.t->type);
+        sk_hc_combine_norm(fnd != GPU_IN_FLOAT ? next->hc_attn_down.t->type : 0, res_f, a->blk, a->inject, a->xn, next->hc_attn_norm, rf.n, 0, hc, D, m->rms_eps, a->xq, a->xqd);
+        return true;
+    }
     sk_hc_combine(res_f, a->blk, a->inject, rf.n, hc, D);
     q4_tap(rf, "l_last", res_f, rf.n, hc * D);
+    return false;
 }
 
 void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res_out, gpu_q4_tap_fn tap, void *ctx) {
@@ -747,7 +781,7 @@ void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res
     g->plast = now_sec();
     memcpy(a->res, res_in, (size_t)n * row * sizeof(float));
     for (int t = 0; t < n; t++) model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
-    q4_layer_run(g, il, si, n, pos0, 0, tap, nullptr, ctx);
+    q4_layer_run(g, il, si, n, pos0, 0, tap, nullptr, ctx); // no next layer: the layer's output is read back
     sk_wait();
     memcpy(res_out, a->res, (size_t)n * row * sizeof(float));
 }
@@ -795,6 +829,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
     for (int t = 0; t < n; t++)
         for (int s = 0; s < hc; s++) memcpy(a->res + (size_t)t * row + (size_t)s * (size_t)D, a->cur + (size_t)t * (size_t)D, (size_t)D * sizeof(float));
+    bool normed = false; // the next layer's attention norm was made by this layer's last kernel
     for (int si = 0; si < m->n_sched; si++) {
         const int il = m->sched[si].physical;
         const bool last = si == m->n_sched - 1;
@@ -815,7 +850,10 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
                 if (tap && q4_wanted(names, "ple_out")) tap(ctx, "ple_out", il, a->res, n, hc * D);
             }
         }
-        q4_layer_run(g, il, si, n, pos0, last ? n - n_output : 0, tap, names, ctx);
+        // the next layer's norm joins this layer's last combine only where nothing reads or changes the residual in between: not before the n-gram layer (it adds into the residual first), not with
+        // --dump-layers (the host reads the residual), not before the head mixer (it reads the output rows only)
+        const bool join = !last && m->sched[si + 1].physical != m->ple_layer && !m->dbg_layer;
+        normed = q4_layer_run(g, il, si, n, pos0, last ? n - n_output : 0, tap, names, ctx, normed, join ? &m->layers[m->sched[si + 1].physical] : nullptr);
         if (m->dbg_layer) { // --dump-layers: the layer's output rows, as the CPU forward writes them (the GPU is waited for first)
             sk_wait();
             const int crop = last ? n - n_output : 0;
@@ -824,7 +862,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
         if (m->tick) m->tick(m->tick_ctx);
     }
     // The head mixer is the output norm, on the output rows.
-    const Q4Run rh = {g, -1, n_output, tap, ctx, names};
+    const Q4Run rh = {g, -1, n_output, tap, ctx, names, !getenv("SLUICE_HC_UNFUSED")};
     q4_hc_mix(rh, m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, a->res + (size_t)(n - n_output) * row, a->hout, nullptr);
     q4_tap(rh, "head_h", a->hout, n_output, D);
 }

@@ -12,12 +12,15 @@ All share the in-order queue `sk_queue()` of kernels.cpp.
 
 The parts of `model_q4_hc_mix` and `model_q4_hc_combine` (`src/model_qwen4.c`) that are not matrix products; the two products between them are `sk_mm`. The GPU forward uses them since Q4.9e (`q4_hc_mix`, `q4_run` in gpu_sycl.cpp).
 
-- `sk_hc_norm`: the RMS norm of each stream with the stream's own weight, one `sk_rmsnorm` launch a stream.
+- `sk_hc_norm`: the RMS norm of each stream with the stream's own weight, one `sk_rmsnorm` launch a stream (4 launches). Since Q4.10h-a it is the unfused chain: `SLUICE_HC_UNFUSED=1` and a tap on the norm's boundary run it; it is also the comparison of the tests.
+- `sk_hc_norm_one` (Q4.10h-a): the same norm in ONE launch for all `hc` streams of all tokens. It is `rms_wg<128, 4, true, 0, 0, 1>`, the kernel `sk_rmsnorm` picks for rows of 2,048 values (a work-group of 128 threads a row, 4 values a thread, compensated float sums), with the stream's weight row `w + (row % hc) * D` (the template argument `HC` = 1): the same reduction, so its result is **bit-equal** to `sk_hc_norm`'s and to the CPU's (`sycl_kernels_hc` checks both, at 1, 13, 63, 64, 97, 256 and 512 tokens).
+- `sk_hc_norm_quant` (Q4.10h-a): the same norm with the quantization of its rows fused, as `sk_rmsnorm_quant` makes it (`rms_wg<256, 1, true, 32 | 256, 0, 1>`: a work-group of 256 threads a row; Q8_0 for `T_Q8_0`, Q8_K for any other quantized weight type); `y` is written too. The rows of all streams of a token are one input row of the down matrix (`hc * D` values), and their blocks are laid out as `sk_quant_q8_0` / `sk_quant_q8_k` lay them out for that row, so the quantized input equals the CPU's value for value and scale for scale. The float norm of this kernel is bit-equal to the CPU's too (compensated sums: the other work-group shape gives the same float).
+- `sk_hc_combine_norm` (Q4.10h-a): the combine fused in front of the norm of the rows that follow it (`HC` = 2): each row loads `res`, adds `block * (2 * sigmoid(inject))` exactly as `sk_hc_combine` does (the product is rounded, then added), writes the sum back to `res`, and norms it (and quantizes it, `wtype` not 0). The norm covers the rows from `crop` on only: the rows before it are combined by `sk_hc_combine` in a launch of their own (the last layer's FFN block needs the attention block's output of every row, the FFN norm only the output rows). The residual equals `sk_hc_combine`'s (the same float operations); the norm output is the CPU's norm OF THE RESIDUAL THIS KERNEL WROTE, bit for bit.
 - `sk_hc_split`: the down product's rows to the bottleneck (`silu(row / hc)`) and the inject logits (`row / hc`); bit-exact with the CPU.
 - `sk_hc_gate_mix`: mean over the streams of `xn * sigmoid(gate)`, summed stream by stream as the CPU does.
 - `sk_hc_combine`: `res[s] += block * 2 * sigmoid(inject[s])`.
 
-The last two are one thread a value (`exp_acc` for the sigmoid). Their test and the rule for the whole mixer: [sycl-kernels.md](sycl-kernels.md#the-composite-mixer-rule-q49a-qwen4exps-hyper-connections).
+`sk_hc_gate_mix` and `sk_hc_combine` are one thread a value (`exp_acc` for the sigmoid). The fusion has no kernel of its own for the split: `sk_hc_split` stays a launch between the two matrix products (it is small: 260 rows a token; its fusion with the up product's input is Q4.10h-b's business). Their test and the rule for the whole mixer: [sycl-kernels.md](sycl-kernels.md#the-composite-mixer-rule-q49a-qwen4exps-hyper-connections).
 
 ## The n-gram layer's GPU part (Q4.10n, qwen4exp)
 

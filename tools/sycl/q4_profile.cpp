@@ -8,8 +8,11 @@
 //  B tapped (run between A and C): the same, with a few taps offered (the host waits for the GPU at each tap, so the stage before it is complete): the time between two taps is charged to the stage that ends
 //  at the tap. The taps are the price: every tap is a wait for the GPU (the sum of the stages is the tapped token time, compared with pass C's, the untapped warm one, in the report). The categories:
 //  The stages follow the engine's own calls (src/sycl/gpu_sycl.cpp; the line numbers are those of the Q4.10b-a tree):
-//     hc mixer (q4_hc_mix, 554-566): sk_hc_norm, the down matvec (260 rows), sk_hc_split, the up matvec (8192 rows), sk_hc_gate_mix; the tap hc_mixed ends it. The head's mixer (256 rows) counts with
-//        the attention-side mixer: 81 mixers a token.
+//     hc mixer (q4_hc_mix): the norm (and the quantization of its output for quantized weights), the down matvec (260 rows), sk_hc_split, the up matvec (8192 rows), sk_hc_gate_mix; the tap hc_mixed ends it.
+//        The head's mixer (256 rows) counts with the attention-side mixer: 81 mixers a token.
+//     Q4.10h-a: the hyper-connection kernels are fused where no tap sits on the boundary (docs/dev/gpu-backend.md): a combine joins the norm of the mixer that follows it. This tool then offers
+//        hc_mixed but NOT hc_combine and l_last (SLUICE_HC_UNFUSED=1: both, the unfused chain's stage boundaries), and the combine's time lands in the stage of the mixer after it ("hc combine after
+//        the previous block + ..."). The last layer's final combine (unfused, before the head mixer) lands in the head's stage.
 //     DeltaNet (q4_deltanet, 579-600): wqkv (8192 rows) -> dn_qkv; wqkv_gate (4096 rows), ssm_alpha and ssm_beta (32 rows each) and sk_ew_ssm_gate -> dn_zgate; sk_conv -> dn_conv; sk_gdn (the
 //        state update) -> dn_out; the ssm_norm rmsnorm -> dn_normed; the ssm_out matvec (2048 rows) -> blk_out.
 //     attention (q4_attention, 616-642): the indexer's keys on the CPU and block_in and wq (8192 rows) -> at_qfull; wk and wv (512 rows each) -> at_v; the q/k rmsnorms and rope -> at_q; the attention
@@ -120,7 +123,11 @@ void tap(void *, const char *name, int il, float *, int, int) {
     const char *kind = rec ? "deltanet" : "attention";
     std::string cat;
     if (!strcmp(name, "ple_out")) cat = getenv("SLUICE_PLE_CPU") ? "n-gram layer (CPU, GPU idle)" : "n-gram layer (GPU kernels; rows fetched on the E-cores)";
-    else if (!strcmp(name, "hc_mixed")) cat = ++p.hc_mixed_in_layer == 1 ? "hc mixer, attention side (norm, 2 matvecs, split, gate-mix)" : "hc mixer, FFN side (norm, 2 matvecs, split, gate-mix)";
+    else if (!strcmp(name, "hc_mixed")) {
+        const bool first = ++p.hc_mixed_in_layer == 1;
+        if (getenv("SLUICE_HC_UNFUSED")) cat = first ? "hc mixer, attention side (norm, 2 matvecs, split, gate-mix)" : "hc mixer, FFN side (norm, 2 matvecs, split, gate-mix)";
+        else cat = first ? "hc mixer, attention side, with the previous layer's combine (norm, 2 matvecs, split, gate-mix)" : "hc mixer, FFN side, with the attention block's combine (norm, 2 matvecs, split, gate-mix)";
+    }
     else if (!strcmp(name, "dn_qkv")) cat = "deltanet: wqkv matvec (8192 rows)";
     else if (!strcmp(name, "dn_zgate")) cat = "deltanet: wqkv_gate (4096 rows), alpha and beta (32 rows) matvecs, gate kernel";
     else if (!strcmp(name, "dn_conv")) cat = "deltanet: sk_conv kernel";
@@ -179,7 +186,8 @@ int main(int argc, char **argv) {
     Prof prof;
     prof.m = m;
     g_prof = &prof;
-    const char *names = "hc_mixed,dn_qkv,dn_zgate,dn_conv,dn_out,dn_normed,at_qfull,at_v,at_q,at_scan,at_gated,blk_out,hc_combine,ffn_ids,ffn_hidden,ffn_down,ffn_shdown,l_last,ple_out,head_h";
+    const char *names = getenv("SLUICE_HC_UNFUSED") ? "hc_mixed,dn_qkv,dn_zgate,dn_conv,dn_out,dn_normed,at_qfull,at_v,at_q,at_scan,at_gated,blk_out,hc_combine,ffn_ids,ffn_hidden,ffn_down,ffn_shdown,l_last,ple_out,head_h"
+                                                      : "hc_mixed,dn_qkv,dn_zgate,dn_conv,dn_out,dn_normed,at_qfull,at_v,at_q,at_scan,at_gated,blk_out,ffn_ids,ffn_hidden,ffn_down,ffn_shdown,ple_out,head_h"; // fused: no tap on a combine
     {
         const layer *l0 = &m->layers[0];
         int la = -1;

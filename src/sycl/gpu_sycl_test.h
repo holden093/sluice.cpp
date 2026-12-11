@@ -35,9 +35,14 @@ void gpu_sycl_q4_layer(struct model *m, int il, const float *res_in, int n, int 
 // gpu_sycl_q4_layer, "ple_out" (the residual after the n-gram layer, [n][hc*D]) and "head_h" (the head mixer's output [n_output][D]); the layer taps use the layer number and "l_last" has the
 // rows of the output only for the last layer. Returns 0, or -1 when the batch is refused (a context of more than 2,051 tokens needs the indexer's sparse selection: "until Q4.10"), with
 // the reason in why. The model's position (n_past) advances by n.
+// Q4.10h-a, the fused hyper-connection kernels and the taps: where no tap sits on a boundary the backend fuses the norm of all streams (and its quantization) and, between the attention block and the FFN mixer
+// and between the FFN block and the next layer's mixer, the combine with the norm that follows it (sk_hc_combine_norm). A fused kernel still writes every tensor the unfused chain tapped, but it cannot stop between
+// the combine and the norm, and a tap may OVERWRITE a tensor (the forced tests do): so a boundary with a tap offered on either side runs the unfused chain. hc_combine and hc_norm select it within a layer,
+// l_last and hc_norm across layers, hc_norm for the norm's own quantization. tap_names that leave them out (and tap == NULL) run the fused chain; a tap on every name (NULL) runs the unfused one, as does
+// SLUICE_HC_UNFUSED=1 (the comparison switch). The fused chain is exercised by the forward's own code in the passes that offer only l_last and ple_out (the forced pass fuses within each layer) or nothing.
 // tap_names (may be NULL = every tensor): a comma-separated list of the tap names to offer, e.g. "l_last,ple_out"; a tensor not listed is not offered and the host does not wait for it, so the
 // waits that are left are the forward's own. SLUICE_TEST_Q4_DELAY_ITERS=N (tests only) enqueues a kernel that spins for N iterations twice in every layer: at its start, and before its last kernel (the final
-// hc_combine). A missing wait before the CPU reads a device result then reads a stale one every time. The first spin alone is not enough: the waits inside the layer (the router's, the MoE's) absorb it,
+// hc_combine, or its fusion with the next layer's norm since Q4.10h-a). A missing wait before the CPU reads a device result then reads a stale one every time. The first spin alone is not enough: the waits inside the layer (the router's, the MoE's) absorb it,
 // and the residual is complete when the layer returns, so a missing wait before the n-gram layer is invisible; the second spin leaves the residual unfinished.
 // Q4.10n: the n-gram layer alone on the GPU (the test hook of the code the forward runs at the n-gram layer): res [n][hc][n_embd] (host memory) is the residual entering layer il (the model's ple_layer),
 // updated in place; the batch's tokens are m->kv_tokens[pos0 .. pos0 + n); the conv history (m->ple_hist) is read and advanced as model_q4_ple_op does (without rollback points). The rows are fetched by the
