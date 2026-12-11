@@ -82,16 +82,17 @@ set_tests_properties(agent_command PROPERTIES TIMEOUT 120)
 # The fuzz target of the client's reading (tests/agent/fuzz/). Its replay over the corpus is always a test; the fuzzer needs
 # clang and -DSLUICE_SERVER_FUZZ=ON.
 set(_afuzz tests/agent/fuzz)
-add_executable(replay_agent_client ${_afuzz}/fuzz_client.c src/agent/sse.c tests/server/fuzz/replay.c)
+add_executable(replay_agent_client ${_afuzz}/fuzz_client.c src/agent/sse.c tests/server/fuzz/replay.c tests/fuzz/support.c)
 target_include_directories(replay_agent_client PRIVATE src/agent)
 target_compile_options(replay_agent_client PRIVATE -UNDEBUG)
+target_link_options(replay_agent_client PRIVATE -Wl,--wrap=exit)  # tests/fuzz/support.c (F1)
 target_link_libraries(replay_agent_client PRIVATE ${_agent_vendor})
 add_test(NAME agent_fuzz_replay_client COMMAND replay_agent_client ${CMAKE_SOURCE_DIR}/${_afuzz}/corpus)
-set_tests_properties(agent_fuzz_replay_client PROPERTIES TIMEOUT 120)
+set_tests_properties(agent_fuzz_replay_client PROPERTIES TIMEOUT 120 ENVIRONMENT "SLUICE_FUZZ_REACH_CHECK=1")
 if(SLUICE_SERVER_FUZZ)
     set(_all ${CMAKE_SOURCE_DIR}/third_party/llhttp)
     # the vendored parsers are compiled in, so that the fuzzer sees their coverage
-    add_executable(fuzz_agent_client ${_afuzz}/fuzz_client.c src/agent/sse.c third_party/yyjson/yyjson.c ${_all}/src/llhttp.c
+    add_executable(fuzz_agent_client ${_afuzz}/fuzz_client.c src/agent/sse.c tests/fuzz/support.c third_party/yyjson/yyjson.c ${_all}/src/llhttp.c
         ${_all}/src/api.c ${_all}/src/http.c)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
         target_sources(fuzz_agent_client PRIVATE ${_all}/src/llhttp_sse42.c)
@@ -99,7 +100,7 @@ if(SLUICE_SERVER_FUZZ)
     endif()
     target_include_directories(fuzz_agent_client PRIVATE src/agent third_party/yyjson ${_all}/include)
     target_compile_options(fuzz_agent_client PRIVATE -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -g)
-    target_link_options(fuzz_agent_client PRIVATE -fsanitize=fuzzer,address,undefined)
+    target_link_options(fuzz_agent_client PRIVATE -fsanitize=fuzzer,address,undefined -Wl,--wrap=exit)
 endif()
 
 # The tests against the server core's stand-in server. A server-core build has it; any other build makes its own copy from

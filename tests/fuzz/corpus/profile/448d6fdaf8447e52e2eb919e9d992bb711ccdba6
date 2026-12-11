@@ -1,0 +1,9 @@
+.chat.effort_line=i6
+think=off
+[preset %%]
+think=off
+[preset %]
+think = off
+[preset %%%]
+think=off
+[preset cht]

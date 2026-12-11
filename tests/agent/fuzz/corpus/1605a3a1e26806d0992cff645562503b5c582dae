@@ -1,0 +1,5 @@
+(data: {"id":"chatcmplluice","choices":[{"delta":{"tool_calls":[{"ixdex":0,"id":"call_1","type":"function","function":{"Name":"read_file","arguments":"{\"path\": "}}]},"finita":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-11","obeated":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"inde":"chhintatcmpl-1","type":"function","function":{"Name":"read_file","arguments":"{\"path\": "}}]},"finiarguments":null}]}
+
+data: {"id":ces":[

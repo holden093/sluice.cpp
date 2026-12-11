@@ -1,0 +1,14 @@
+# a comment
+temp = 1.0   
+top_k=20
+
+chat.user_prefix = <|im_start|>user\n
+chat.think_off = <think>\n\n</think>\n\n
+chat.think_close = </end-think>
+stop_tokens = <|im_end|>, <|endoftext|>
+think = on
+[preset a]
+temp = 0.6  # trailing text is part of the value only for string keys
+[preset b]
+think = off
+presence_penalty = 1.5

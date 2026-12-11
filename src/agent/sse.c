@@ -31,7 +31,7 @@ static int add(sse_buf *b, const char *p, size_t n) {
 // one whole line, without its end
 static int line(sse *s, sse_event_fn fn, void *user) {
     const char *l = s->line.len ? s->line.p : "";
-    if (!*l) {
+    if (!s->line.len) {  // blank: no byte at all (a line of one zero byte is not blank; F1-b)
         int rc = s->has_data ? fn(user, s->name, s->data.len ? s->data.p : "", s->data.len) : 0;
         s->has_data = 0;
         s->data.len = 0;

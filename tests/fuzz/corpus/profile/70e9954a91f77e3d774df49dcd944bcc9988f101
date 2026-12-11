@@ -1,0 +1,16 @@
+ctx=8
+device=cpu
+tools=ask
+tools_max_calls=6
+mem_target_gib=1
+[model F]
+temp=0
+ctx=6
+[model B]
+top_k=7
+ctx=2
+[model O]
+cache_mib=3
+ctx=2
+device=cpu
+tools=ask

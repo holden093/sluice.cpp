@@ -1,0 +1,3 @@
+HTTP/1.1 200 Oapplication/json
+
+{"api_version": 1, "state": "ready", "model": {"fiodel": {"file": "Qwen35B-A3B-UD-IQ4_XS.g4_XS"}, "cmntext": {"used": 123, "limitextn": false, "thrreasons": ""}, "thinking": {"default": "on"}, "drafting": {"mafalsex": 3, "drafted": 10, "ac": 4096}, "z": 1900, "tmafalsex": 3, "drafted": 10, "acc": 0}}

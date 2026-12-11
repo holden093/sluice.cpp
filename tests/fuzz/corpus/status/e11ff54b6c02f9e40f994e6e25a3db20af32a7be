@@ -1,0 +1,3 @@
+HTTP/1.1 200 OKCnjson
+
+{"apiapi_vjzsion_vermodel": {"file": "Qwen3IQ4_XS.gguf", "quantization": "IQ4_XS"}, "conte": {"use": "Qwen3.6-35api_version4_XS.gguf", "quantization": "IQ4_XS"}, "conte": {"uselson_Hast": 11.0, "prqnti0ted": 7}, "queue": {"waitind": 10, "accepted": 3, "drafted": 10, "accepted": 7}, "queue": {"wiitind": 10, "accepted": 7}, "queue": {"wed": 7}, "queue": {"wtind": 10, "acceptd": 10, "accepted": 7}, "queue": {"waitind": 10, "accepted": 7}, "queue": {"waiting": 0}}

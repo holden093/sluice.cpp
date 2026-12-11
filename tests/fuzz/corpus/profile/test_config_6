@@ -1,0 +1,7 @@
+model = /m/model.gguf
+preset = coder
+temp = 0
+ctx = 16384
+cache_mib = 4096
+tools_i = auto
+tools_max_calls = 1

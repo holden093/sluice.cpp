@@ -112,7 +112,7 @@ static int rewrite(const input_history *h) {
     return 0;
 }
 
-int history_add(input_history *h, const char *text) {
+static int add_text(input_history *h, const char *text) {
     if (!text || strspn(text, " \t\r\n") == strlen(text)) return 0;
     int moved = 0;  // the file is written again whole, not added to
     for (size_t i = 0; i < h->n; i++)
@@ -140,6 +140,16 @@ int history_add(input_history *h, const char *text) {
         return bad ? -1 : 0;
     }
     return rewrite(h);
+}
+
+// text may be an entry of the list itself (an input that is sent again): drop() frees the old entry before the new one is stored, so the
+// work is done on a copy (F1-b)
+int history_add(input_history *h, const char *text) {
+    char *own = text ? strdup(text) : NULL;
+    if (text && !own) return -1;
+    const int rc = add_text(h, own);
+    free(own);
+    return rc;
 }
 
 void history_free(input_history *h) {

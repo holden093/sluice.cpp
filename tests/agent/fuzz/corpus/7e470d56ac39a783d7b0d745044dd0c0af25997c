@@ -1,0 +1,9 @@
+(data}]}
+
+data: {"id":"chatcmpl-13","obMect":"chat.completion.chunk","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ca_1","type":"function","function":{"name":"read_file","argument's":"{\"path\": "}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-13","obct":"chat.completion.chunk","crMated":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"ar[guments":"\"src/main.c\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chattionk","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","tyJe":"function","function":{"name":"search","arugmentxs":"\": "}}]},"finish_reason":null}]}
+
+data: {"i arguicati":1n

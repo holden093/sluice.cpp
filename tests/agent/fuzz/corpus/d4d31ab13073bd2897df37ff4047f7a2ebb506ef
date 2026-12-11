@@ -1,0 +1,6 @@
+_rn":null}],"u———sage":null}
+
+data: {"id":"chatcmpl-ompletion.chunk","created":1796706472,"model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"inde.":0,"id":"call_1","type":"fuion","function":{"name":"read_file","arguments":"{\"path\": "}}]},"finish_reason":null}],"usage":null}
+
+d{"at.cta: [DONE]
+

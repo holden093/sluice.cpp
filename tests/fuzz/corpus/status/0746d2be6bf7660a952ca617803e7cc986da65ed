@@ -1,0 +1,4 @@
+HTTP/1.1 200 OK
+Conte-t-Type: applicatio/json
+
+{"api_ver,9eed": "ready", "t": {"used": 123, "limit": 4096}, "speed": {"generatiofffff": "ready", "model": {"file": "Qwen3.6-35B-A3B-UD-IQ9_XS.g4_XS"}, "context": {"used": 123, "limiT": 4096}, "model": {"gst": 140.0}, "expert_cachs": ""}, "thinking": {"defauing": 0}}

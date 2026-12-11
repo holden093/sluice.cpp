@@ -1,0 +1,16 @@
+<|im_start|>system
+You are a helpful assistant. Don't panic: it's fine, we'll re-try I'M sure.<|im_end|>
+<|im_start|>user
+Hello, world! 123 + 4567 = ?   spaced    out	tabs
+newlines
+
+
+Caffè, naïve, résumé — 東京タワー 你好 Привет مرحبا 🎉🎉 é Ω≈ç√
+def foo(x: int) -> str:
+    return f"{x!r:>10}"  # comment
+<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+done<|endoftext|> trailing   

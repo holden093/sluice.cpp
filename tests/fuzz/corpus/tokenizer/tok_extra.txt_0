@@ -1,0 +1,33 @@
+Multilingual: Привет, мир! Ελληνικά κείμενο. مرحبا بالعالم. नमस्ते दुनिया। שלום עולם.
+CJK: 你好，世界！今天天气很好。日本語のテキストです。カタカナとひらがな。한국어 텍스트입니다.
+Emoji: 😀 👍🏽 👨‍👩‍👧‍👦 🇮🇹🇯🇵 ❤️ ✌ 🏳️‍🌈 end
+Combining: é ä ñ ก็ ที่ ​ zero-width‍joiner
+Contractions: don't I'M WE'RE they'VE you'LL he's she'd it’s ’tis 'twas rock'n'roll
+Digits: 0 1 12 123 1234567890 3.14159 1e-9 ١٢٣ ４５６ x2 abc123def
+Whitespace:	tab		tabs  two   three    four
+ 
+
+
+
+CRLF line
+next
+
+ trailing   
+NBSP here, ideographic　space, em space, line sep
+def f(x):
+	return  x  +  1   # odd   spacing
+
+
+    if (x){ y=[1,2,3]; z={'a':1}; }
+;;; ... --- === !!! ??? $$$ %%% ^^^ &&& ***
+Special: <|im_start|>user
+hello<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+ok<|endoftext|><|im_start|>
+Odd bytes: �� invalid � truncated � end
+   leading spaces and trailing newline
+

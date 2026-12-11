@@ -1,0 +1,10 @@
+QHTTP/1.1 200 OK
+Content-Type: text/event-stream
+C: close
+
+b9
+:1796993723,
+d!d
+data: {"id":"chatcmplsluice","choices":[{"indzx":0,"delta":{"reasoning_cojtent":"Tser wants ","reasoning":"The usts "},"finiqh_reason":null}]}
+
+in

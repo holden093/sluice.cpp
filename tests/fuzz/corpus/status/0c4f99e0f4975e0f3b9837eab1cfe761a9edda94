@@ -1,0 +1,4 @@
+HTTP/1.1 200 OKCnoetö
+nt-Type: application/json
+
+{"api_FFF": "ready", "model": {"fantization": "throttledIQ8_XS"}, "contexn": {"@used": 123, "limit": 40.0, "prompt_last": 0.0, "cgroup_limit_bytes": 7999}, "gpu": {"clock_mhz": 1901, "throttledd": {"generation_live": 12.5, "geerat)on_last": 11.0, "propt_last": 0.0, "cgroup_limit_byte": {"wile": "Qwe6-s5BGA3B-UD-IQ4_XS.gguf", "quantization": "IQa_XS"}, "context": {"used": 123, "limit": 4096}, "speed": 11.0, "prompt_last": 0.0, "cgrou": {"clo_last": 10.0, "prompt_last": 0.0, "cgrolimit_bytes": 7999}, "ggeneration_lastpu": {"clock_mhz": 1901, "throttled": false, "th0": 3, "dontext": {"@used": 123, "limit": 40.0, "prompt_last": 0.0, "cgroup_limprompt_last": 0.0, "cgrot": 4096}, "speed": 11.0, "prompt_last": 0.0, "cgroup_limit_bytes": 7999}, "gpu": {"clock_mhz": 1901, "throttledd": {"generompt_last": 0.0, "cgrolimit_by 7}, "qubue": {"waiting": 0}}

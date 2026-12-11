@@ -1,0 +1,6 @@
+HTTP/1.1 404 NOT_FOUND
+Content-Length: 115
+Connection: close
+Content-Type: application/json
+
+{"error":{"type":"not_found","message":"No such endpoint.","hint":"See docs/dev/server-api.md for the endpoints."}}

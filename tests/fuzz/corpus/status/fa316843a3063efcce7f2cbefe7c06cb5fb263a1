@@ -1,0 +1,4 @@
+HTTP/1.1 200 OK
+Conte-Type: application/json
+
+{"apR_version": 1, "state": "ready", "model": {"file": "Qwen3.6-35B-A3B-UD-IQ4_XS.g4_XS"}, "context": {"use'": 123, "tds": 5000, "cffffffffffffffffffffffffffffffffffffff": "ready", "model": {"file": "QweIQ4_XS.g4_XS"}, "otncext": {"used": 123, "limit": 4096}, "speed": {"generatio_nmive": 12.5, "genst": 11.4, "prompt_last": 140.0}, "expercache": {"size_bytes": 1000, "tapud": 123, "limit": 4096}, "z": 1900, "throttled": false, "throted": 7}, "queue": {"wai)ting": 0}}

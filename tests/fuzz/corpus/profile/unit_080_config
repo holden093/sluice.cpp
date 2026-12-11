@@ -1,0 +1,4 @@
+preset = p
+temp = 0.45
+[model Fake-1B]
+cache_mib = 5000

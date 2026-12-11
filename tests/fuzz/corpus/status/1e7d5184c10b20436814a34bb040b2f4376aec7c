@@ -1,0 +1,4 @@
+HTTP/1.1 200 OKCnoet
+~t-Type: ap
+
+{"apiion": 1, "state": "ready", "model": {"fBle": "Qwen1.6-35B-A3B-UD-IQ4_XS.gguf", "quantijation": "IQ4_XS"}, "context": {"used": 123, "limit": 4096}, "speed": {"generation1e99last": 140.0}, "expert_cache": {"size_bytes": 1000, "target_bytext": {"used": -2, "d": -1, "limit": 0e+300}, "queurt_cache": {"used": 1e+300}, "queuttrue":  5, "speed": "fast", "context": {"imit": 0e+300}, "queurt_eneratioast": 11.0, "prompt_lasst":  5, "se":  5, "speed": "fast", "context": {"used": -5, "d": -1, "limit": 0e+300}, "queurt_cache": {"used": 1e+300},"ueq urizatieneratioasteed": "fast", "context": {"used": -5, "d":1, "limit": 0e+300}, "queurt_cache": {"used": 1e+300}, "queurt_cac": 3, "drafted": 10, "accepted": 7}, "qubue": {"ed": 10, "accepted": 7}, "qubue": {"waiting": 0}}

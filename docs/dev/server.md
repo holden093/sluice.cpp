@@ -52,6 +52,8 @@ A fuzzer feeds a program with many generated inputs and watches for crashes. The
 | `fuzz_http` | The whole HTTP path: the real `poll()` loop and the endpoints, with a small engine inside the harness. No sockets: `poll`, `accept4`, `recv` and `send` are replaced when the program is linked. One input can hold several reads on up to three connections. The comment in `fuzz_http.c` gives the format. |
 | `fuzz_request` | The two readers of a request body, OpenAI and Anthropic. |
 
+The other fuzz targets of the repository (the agent client's and the three of the engine parsers: the GGUF reader, the profile parser and the tokenizer) are described in [docs/dev/fuzzing.md](fuzzing.md).
+
 The fuzzers need clang with libFuzzer (on Ubuntu: the packages `clang`, `libclang-rt-dev` and `llvm`). They are built with the address and undefined-behaviour checkers:
 
 ```sh

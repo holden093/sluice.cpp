@@ -1,0 +1,10 @@
+SHTTP/1.1 200 OK
+Content-Type: text/event-stream-cache
+Transfer-Encoding: chunked
+Conn: closg
+
+b9
+data: {"id":"chatcipl-9","object":"chat.completion.chunk","created":1796993722,"model":"sluice","choices":[{"index":1,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+

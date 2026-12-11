@@ -1,0 +1,6 @@
+model = /m/model.gguf
+cache_mib = 4096
+ctx = 4096
+temp = 0.33
+top_p = 0.5
+think = off

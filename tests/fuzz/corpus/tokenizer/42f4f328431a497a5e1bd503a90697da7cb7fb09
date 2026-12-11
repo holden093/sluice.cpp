@@ -1,0 +1,126 @@
+<tool_call>
+<function=read>
+<parax'sy
+x's.
+9'sz
+'sdata
+'s
+foo 'sbar
+(a's)
+x's<|endoftext|>
+x'ty
+x't.
+9'tz
+'tdata
+'t
+foo 'tbar
+(a't)
+x't<|endoftext|>
+x'my
+x'm.
+9'mz
+'mdata
+'m
+foo 'mbar
+(a'm)
+x'm<|endoftext|>
+x'dy
+x'd.
+9'dz
+'ddata
+'d
+foo 'dbar
+(a'd)
+x'd<|endoftext|>
+x'rey
+x're.
+9'rez
+'redata
+'re
+foo 'rebar
+(a're)
+x're<|endoftext|>
+x'vey
+x've.
+9'vez
+'vedata
+'ve
+foo 'vebar
+(a've)
+x've<|endoftext|>
+x'lly
+x'll.
+9'llz
+'lldata
+'ll
+foo 'llbar
+(a'll)
+x'll<|endoftext|>
+x'Sy
+x'S.
+9'Sz
+'Sdata
+'S
+foo 'Sbar
+(a'S)
+x'S<|endoftext|>
+x'Ty
+x'T.
+9'Tz
+'Tdata
+'T
+foo 'Tbar
+(a'T)
+x'T<|endoftext|>
+x'My
+x'M.
+9'Mz
+'Mdata
+'M
+foo 'Mbar
+(a'M)
+x'M<|endoftext|meall><tool_response>
+o
+
+k
+</tool_respons>
+x'Dy
+x'D.
+9'Dz
+'Ddata
+'D
+foo 'Dbar
+(a'D)
+x'D<|endoftext|>
+x'REy
+x'RE.
+9'REz
+'REdata
+'RE
+foo 'REbar
+(a'RE)
+x'RE<|endoftext|>
+x'VEy
+x'VE.
+9'VEz
+'VEdata
+'VE
+foo 'VEbar
+(a'Ġ :x'VE<|endoftext|>
+x'LLy
+x'LL.
+9'LLz
+'LLdata
+'LL
+foo 'LLbar
+(a'LL)
+x'LL<|endoftext|>
+x'Rey
+x'Re.
+9'Rez
+'e>Redata
+'Re
+foo 'Rebar
+(a'Re)
+x'Re<|endoftext|>
+x'
