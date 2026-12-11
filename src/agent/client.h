@@ -30,6 +30,7 @@ typedef struct {
     int http_status;   // 0 if none arrived
     char finish[24];   // "stop", "length", "tool_calls", ...
     long long prompt_tokens, completion_tokens;  // -1 if the server did not say
+    long long cached_tokens;                     // of the prompt, from usage.prompt_tokens_details; -1 if the server did not say
     char error[700];   // plain English, for AG_SERVER and AG_CONNECTION
 } agent_result;
 

@@ -17,6 +17,7 @@
 #include "screen.h"
 #include "toolrun.h"
 #include "request.h"
+#include "task.h"
 #include "term.h"
 #include "ui.h"
 
@@ -29,6 +30,7 @@ enum { EXIT_DONE = 0, EXIT_SERVER = 1, EXIT_USAGE = 2, EXIT_CONNECTION = 3, EXIT
 static const char usage[] =
     "usage: sluice-agent [options]               chat on the full screen (needs a terminal)\n"
     "       sluice-agent --once PROMPT [options]  send PROMPT and write the reply to standard output\n"
+    "       sluice-agent --task TEXT|@FILE [options]  do a task without a terminal: the tool loop, a plain transcript on standard output\n"
     "Talks to a sluice server (or another OpenAI-style server).\n"
     "  --project DIR         the project folder (default: the current one)\n"
     "  --no-mouse            do not take the mouse (the terminal then selects text as usual)\n"
@@ -51,8 +53,12 @@ static const char usage[] =
     "  --prompt FILE         the system prompt (default: MODEL.prompt, else default.prompt, else the built-in one)\n"
     "  --max-tokens N        the longest reply\n"
     "  --timeout SECONDS     give up after this long without a byte from the server (default 600)\n"
+    "  --record FILE         with --task: write the run record (JSON) to FILE, a place outside the project\n"
+    "  --task-time-limit S   with --task: end the run after S seconds\n"
+    "With --task nothing that needs approval is approved: an edit and a command outside the allowlist are refused.\n"
     "Exit status: 0 done; 1 the server reported an error, or the output failed; 2 wrong use; 3 no server, or the reply\n"
-    "was lost; 4 the reply was cut short; 130 cancelled with Ctrl-C.\n";
+    "was lost; 4 the reply was cut short; 5 --task reached the limit of tool rounds; 6 --task reached its time limit;\n"
+    "130 cancelled with Ctrl-C.\n";
 
 static volatile sig_atomic_t interrupted;
 
@@ -211,7 +217,9 @@ int main(int argc, char **argv) {
     int allow_remote = 0, mouse = 1, ascii = 0;
     const char *theme = getenv("SLUICE_AGENT_THEME");
     if (!theme || !*theme) theme = "dark";
-    const char *project = ".";
+    const char *project = ".", *task_arg = NULL, *record = NULL, *runner_approve = NULL;
+    long task_time = 0;
+    int home_flag = 0;  // --home-read was given
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i];
         if (!strcmp(k, "--help") || !strcmp(k, "-h")) {
@@ -225,6 +233,7 @@ int main(int argc, char **argv) {
         if (!strcmp(k, "--home-read")) {  // may be given more than once
             if (++i == argc) return wrong("a value is missing after ", k);
             char why[600];
+            home_flag = 1;
             if (run_home_read(argv[i], why, sizeof why)) return wrong(why, "");
             continue;
         }
@@ -266,16 +275,20 @@ int main(int argc, char **argv) {
                             : !strcmp(k, "--project")      ? &project
                             : !strcmp(k, "--theme")        ? &theme
                             : !strcmp(k, "--approval-delay") ? &delay_text
+                            : !strcmp(k, "--task")         ? &task_arg
+                            : !strcmp(k, "--record")       ? &record
+                            : !strcmp(k, "--runner-approve") ? &runner_approve  // for the evaluation runner only: not in --help
                                                            : NULL;
         long *count = !strcmp(k, "--max-tokens")    ? &max_tokens
                       : !strcmp(k, "--timeout")     ? &timeout
                       : !strcmp(k, "--tool-rounds") ? &tool_rounds
                       : !strcmp(k, "--command-timeout") ? &seconds
+                      : !strcmp(k, "--task-time-limit") ? &task_time
                                                     : NULL;
         if (!text && !count) return wrong("unknown option ", k);
         if (++i == argc) return wrong("a value is missing after ", k);
         if (text) *text = argv[i];
-        if (count && number(argv[i], count == &timeout ? 86400 : count == &tool_rounds ? TOOL_ROUNDS_MAX
+        if (count && number(argv[i], count == &timeout || count == &task_time ? 86400 : count == &tool_rounds ? TOOL_ROUNDS_MAX
                                                        : count == &seconds   ? COMMAND_SECONDS_MAX
                                                                              : 1000000000, count))
             return wrong("not a usable number for ", k);
@@ -317,8 +330,19 @@ int main(int argc, char **argv) {
         return wrong(persona_name == getenv("SLUICE_AGENT_PERSONA") ? "SLUICE_AGENT_PERSONA is gideon or none, not " : "--persona is gideon or none, not ", persona_name);
     }
     if (resume && prompt) return wrong("--resume goes with the chat screen, not with --once", "");
+    if (task_arg && (prompt || resume)) return wrong("--task cannot go with --once or --resume", "");
+    if (!task_arg && (record || task_time || runner_approve)) return wrong("--record, --task-time-limit and the unattended approval go with --task", "");
+    task_policy policy = TASK_NEVER;
+    if (runner_approve) {
+        if (!strcmp(runner_approve, "edits")) policy = TASK_EDITS;
+        else if (!strcmp(runner_approve, "all")) policy = TASK_ALL;
+        else if (strcmp(runner_approve, "never")) return wrong("the approval is never, edits or all, not ", runner_approve);
+    }
+    // an unattended run keeps its home folder out of reach: what --home-read or SLUICE_AGENT_HOME_READ lists would be read by approved commands
+    if (policy != TASK_NEVER && (home_flag || (getenv("SLUICE_AGENT_HOME_READ") && *getenv("SLUICE_AGENT_HOME_READ"))))
+        return wrong("the unattended approval does not go with --home-read or SLUICE_AGENT_HOME_READ: a run of tasks sees nothing of your home folder", "");
     if (!theme_known(theme)) return wrong("the theme must be dark, light or auto, not ", theme);
-    if (!prompt) {
+    if (!prompt && !task_arg) {
         const char *term = getenv("TERM");
         if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
             fputs(usage, stderr);
@@ -354,6 +378,51 @@ int main(int argc, char **argv) {
         }
     }
     signal(SIGPIPE, SIG_IGN);
+    if (task_arg) {
+        char *text = NULL;
+        if (task_arg[0] == '@') {  // the task's own file, read from where the program was started, not from the project
+            FILE *f = fopen(task_arg + 1, "r");
+            text = f ? calloc(1, MAX_ARGUMENT_BYTES + 1) : NULL;
+            const size_t got = text ? fread(text, 1, MAX_ARGUMENT_BYTES, f) : 0;
+            if (f) fclose(f);
+            if (!text || !got) {
+                free(text);
+                free(system);
+                settings_free(&st);
+                return wrong("cannot read a task from ", task_arg + 1);
+            }
+        } else if (!(text = strdup(task_arg)) || !*text) {
+            free(text);
+            free(system);
+            settings_free(&st);
+            return wrong("the task is empty", "");
+        }
+        if (agent_project_set(project, err, sizeof err) || (policy != TASK_NEVER && task_runner_copy_check(agent_project(), err, sizeof err)) ||
+            (record && task_record_path_check(record, agent_project(), err, sizeof err))) {
+            free(text);
+            free(system);
+            settings_free(&st);
+            return wrong(err, "");
+        }
+        *err = 0;
+        allowlist *rules = allowlist_load(err, sizeof err);
+        if (!rules) {
+            free(text);
+            free(system);
+            settings_free(&st);
+            return wrong(err, "");
+        }
+        if (ep.remote) fprintf(stderr, "[REMOTE %s:%d] The connection is not encrypted.\n", ep.host, ep.port);
+        const task_config tc = {.ep = &ep, .api_key = key_file ? key : NULL, .model = model, .st = &st, .max_tokens = max_tokens, .timeout_s = (int)timeout,
+                                .system = system, .task = text, .tool_rounds = (int)tool_rounds, .command_seconds = (int)seconds,
+                                .time_limit_s = (int)task_time, .allow = rules, .policy = policy, .record_path = record};
+        const int code = task_run(&tc);
+        allowlist_free(rules);
+        free(text);
+        free(system);
+        settings_free(&st);
+        return code;
+    }
     if (!prompt) {
         if (agent_project_set(project, err, sizeof err)) {
             free(system);

@@ -105,6 +105,8 @@ static int on_event(void *user, const char *event, const char *data, size_t len)
     if (yyjson_is_obj(usage)) {
         r->res->prompt_tokens = yyjson_get_sint(yyjson_obj_get(usage, "prompt_tokens"));
         r->res->completion_tokens = yyjson_get_sint(yyjson_obj_get(usage, "completion_tokens"));
+        yyjson_val *cached = yyjson_obj_get(yyjson_obj_get(usage, "prompt_tokens_details"), "cached_tokens");
+        if (yyjson_is_int(cached)) r->res->cached_tokens = yyjson_get_sint(cached);
     }
     yyjson_val *choice = yyjson_arr_get(yyjson_obj_get(root, "choices"), 0);
     yyjson_val *delta = yyjson_obj_get(choice, "delta");
@@ -374,7 +376,7 @@ int agent_get(const endpoint *ep, const char *api_key, const char *path, int tim
 void agent_chat(const endpoint *ep, const char *api_key, const char *body, size_t len, int timeout_s,
                 const agent_handlers *h, agent_result *res) {
     memset(res, 0, sizeof *res);
-    res->prompt_tokens = res->completion_tokens = -1;
+    res->prompt_tokens = res->completion_tokens = res->cached_tokens = -1;
     res->status = AG_CONNECTION;
 
     char host[300], auth[600], head[1200];
