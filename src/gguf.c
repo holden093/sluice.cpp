@@ -74,9 +74,14 @@ static gguf *open_one(const char *path) {
     uint32_t version = rd_u32(&c);
     if (version != 3) die("unsupported GGUF version %u", version);
 
+    // The counts decide the size of two allocations, so they are checked against what the header can hold before: a key-value pair takes at
+    // least 12 bytes (a name length of 8, a type of 4) and a tensor entry at least 24 (a name length, n_dims, the type and the offset).
+    const uint64_t n_tensors = rd_u64(&c), n_kv = rd_u64(&c);
+    if (n_kv > (uint64_t)(c.end - c.p) / 12) die("%s: %llu metadata keys cannot fit in the header of the file", path, (unsigned long long)n_kv);
+    if (n_tensors > (uint64_t)(c.end - c.p) / 24) die("%s: %llu tensors cannot fit in the header of the file", path, (unsigned long long)n_tensors);
     gguf *g = xcalloc(1, sizeof *g);
-    g->n_tensors = (int)rd_u64(&c);
-    g->n_kv = (int)rd_u64(&c);
+    g->n_tensors = (int)n_tensors;
+    g->n_kv = (int)n_kv;
     g->kv = xcalloc((size_t)g->n_kv, sizeof *g->kv);
     g->tensors = xcalloc((size_t)g->n_tensors, sizeof *g->tensors);
     g->file_size = (uint64_t)st.st_size;
@@ -102,9 +107,9 @@ static gguf *open_one(const char *path) {
                     c.p += n;
                 }
             } else {
-                size_t bytes = scalar_size(kv->el_type) * kv->n;
-                need(&c, bytes);
-                c.p += bytes;
+                const size_t es = scalar_size(kv->el_type);
+                if (kv->n > (uint64_t)(c.end - c.p) / es) die("%s: the array %s holds %llu values, more than the header can hold", path, kv->key, (unsigned long long)kv->n);
+                c.p += es * kv->n;
             }
         } else {
             kv->data = c.p;
@@ -112,21 +117,34 @@ static gguf *open_one(const char *path) {
             need(&c, bytes);
             c.p += bytes;
         }
-        if (strcmp(kv->key, "general.alignment") == 0) memcpy(&alignment, kv->data, 4), alignment &= 0xffffffffu;
+        if (strcmp(kv->key, "general.alignment") == 0) {
+            uint32_t a;
+            if (kv->type != 4) die("%s: general.alignment is not a 32-bit unsigned number", path);
+            memcpy(&a, kv->data, 4);
+            if (!a || (a & (a - 1))) die("%s: general.alignment is %u, not a power of two", path, a);
+            alignment = a;
+        }
     }
 
     for (int i = 0; i < g->n_tensors; i++) {
         gguf_tensor *t = &g->tensors[i];
         t->name = rd_str(&c);
-        t->n_dims = (int)rd_u32(&c);
+        const uint32_t n_dims = rd_u32(&c);
+        if (n_dims < 1 || n_dims > 4) die("%s: tensor %s has %u dimensions (1 to 4 are supported)", path, t->name, n_dims);
+        t->n_dims = (int)n_dims;
         for (int d = 0; d < 4; d++) t->ne[d] = 1;
-        for (int d = 0; d < t->n_dims; d++) t->ne[d] = (int64_t)rd_u64(&c);
+        for (int d = 0; d < t->n_dims; d++) {
+            const uint64_t ne = rd_u64(&c);
+            if (ne < 1 || ne > (1ull << 40)) die("%s: tensor %s has a dimension of %llu (1 to 2^40 are supported)", path, t->name, (unsigned long long)ne);
+            t->ne[d] = (int64_t)ne;
+        }
         t->type = rd_u32(&c);
         t->offset = rd_u64(&c);
     }
 
     uint64_t base = ((uint64_t)(c.p - buf) + alignment - 1) / alignment * alignment;
-    for (int i = 0; i < g->n_tensors; i++) g->tensors[i].offset += base;
+    for (int i = 0; i < g->n_tensors; i++)
+        if (__builtin_add_overflow(g->tensors[i].offset, base, &g->tensors[i].offset)) die("tensor %s extends past end of file", g->tensors[i].name);
 
     // Sizes come from the type so a lying offset cannot read past a tensor.
     for (int i = 0; i < g->n_tensors; i++) {
@@ -135,9 +153,11 @@ static gguf *open_one(const char *path) {
         if (t->type == T_F32 || t->type == T_F16 || t->type == T_Q5_K || t->type == T_IQ4_NL || t->type == T_BF16 || t->type == T_Q8_0 || t->type == T_Q3_K ||
             t->type == T_Q4_K || t->type == T_Q6_K || t->type == T_IQ3_S || t->type == T_IQ4_XS || t->type == T_IQ1_M ||
             t->type == T_IQ2_XXS || t->type == T_IQ2_XS || t->type == T_IQ2_S || t->type == T_IQ3_XXS) {
-            uint64_t rows = (uint64_t)(t->ne[1] * t->ne[2] * t->ne[3]);
-            t->size = rows * gguf_row_bytes(t->type, t->ne[0]);
-            if (t->offset + t->size > g->file_size) die("tensor %s extends past end of file", t->name);
+            uint64_t rows = (uint64_t)t->ne[1], size;
+            if (__builtin_mul_overflow(rows, (uint64_t)t->ne[2], &rows) || __builtin_mul_overflow(rows, (uint64_t)t->ne[3], &rows) ||
+                __builtin_mul_overflow(rows, gguf_row_bytes(t->type, t->ne[0]), &size) || __builtin_add_overflow(t->offset, size, &size) || size > g->file_size)
+                die("tensor %s extends past end of file", t->name);
+            t->size = size - t->offset;
         }
     }
 
