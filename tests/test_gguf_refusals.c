@@ -6,12 +6,13 @@
 // tokenizer_create, keeps what they print before they stop, and compares it with the refusal that the table below expects
 // (a substring of the message), or with "accepted" (nothing is printed and the tokenizer is built).
 //
-//   test_gguf_refusals DIR     DIR holds the inputs, named as in the table
+//   test_gguf_refusals DIR     DIR holds the inputs, named as in the table; a file of DIR that the table does not name is a failure
 //   test_gguf_refusals --list DIR     prints what each input gives (to write the table)
 #include "arch.h"
 #include "gguf.h"
 #include "tokenizer.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -145,6 +146,22 @@ int main(int argc, char **argv) {
         }
         free(text);
     }
+    // a regress file that the table does not name would be skipped: that is a failure too
+    DIR *d = opendir(dir);
+    if (!d) {
+        printf("FAIL cannot open %s\n", dir);
+        return 1;
+    }
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, "README.md")) continue;
+        int named = 0;
+        for (size_t i = 0; i < sizeof table / sizeof *table; i++) named |= !strcmp(table[i].file, e->d_name);
+        if (!named) {
+            printf("FAIL %s is in %s but has no line in the table of tests/test_gguf_refusals.c: add one (what does the file give?)\n", e->d_name, dir);
+            bad = 1;
+        }
+    }
+    closedir(d);
     if (!list && !bad) printf("gguf refusals: %zu inputs, each gives the message that the table expects\n", sizeof table / sizeof *table);
     return bad;
 }

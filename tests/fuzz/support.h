@@ -27,8 +27,10 @@ _Noreturn void fz_fail(const char *what);
 
 // ---- the reach check (docs/dev/fuzzing.md): a replay that only runs the first lines of a harness would pass for nothing ----
 // A harness counts every input it is given (fz_input), says at its first input what share of the inputs must have reached each
-// stage (fz_expect, in parts per ten thousand of the inputs, and at least one input), and counts each time an input gets there (fz_reach; a stage is counted once
-// per input at most, in the harness's own way of counting). When the environment variable SLUICE_FUZZ_REACH_CHECK is set (the ctest
+// stage (fz_expect, in parts per ten thousand of the inputs, and at least one input), and counts each time it gets there (fz_reach). Most stages are counted once per input at most; some are
+// counted once per command line or per vocabulary (fuzz_command's command-ask, fuzz_tokenizer's encoded), so their count can be larger than the
+// number of inputs: the share that such a stage asks for is capped at one per input, and a harness that stops early on half of the inputs still
+// meets it for those stages (the other stages of the same harness catch it). When the environment variable SLUICE_FUZZ_REACH_CHECK is set (the ctest
 // replay tests set it), the program checks the counts when it ends and exits with 3 if one is short: a harness that stops early on
 // most inputs and goes deep on a few fails. SLUICE_FUZZ_REACH_REPORT=1 prints each stage's count and share (how the shares were
 // chosen: half of what the committed corpus measures). A libFuzzer run sets neither.

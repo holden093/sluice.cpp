@@ -181,9 +181,13 @@ def structured_edits():
         ("bin", "binary", "x"), ("latin1", "au", "AU"), ("readonly", "read only", "r"), ("empty_file", "", "new text"), ("empty_file_old", "a", "b"),
         ("new_file", "", "content\n"), ("dir", "a", "b"), ("pipe", "a", "b"), ("link_in", "alpha", "a"), ("link_out", "a", "b"), ("env", "SECRET", "S"),
         ("hidden", "hidden", "H"), ("big", "a", "b"), ("deep", "deep", "D"), ("agents", "Project", "P"), ("main", "return 0", "return 1"),
+        ("crlf2_a", "one\ntwo", "1\n2"), ("crlf2_b", "two\nthree", "x"), ("crlf2_c", "one\n", "uno\n"), ("crlf2_d", "three\n", ""), ("crlf2_e", "one\ntwo\nthree\n", "a\nb\nc\n"),
+        ("crlf2_f", "\ntwo", "\n2"), ("crlf2_g", "o\nt", "o t"), ("crlf2_h", "e\nt", "e\n\nt"), ("crlf2_i", "wo\nthr", "WO\nTHR"), ("crlf2_j", "two\n", "two\nTWO\n"),
+        ("crlf2_k", "one\ntwo\n", "\n"), ("crlf2_l", "ee\n", "ee\n\n\n"), ("crlf2_m", "one\r\ntwo\n", "x"), ("crlf2_n", "\r\ntwo\n", "x"), ("crlf2_o", "two\r\nthree\n", "2\r\n3\n"),
+        ("crlf2_p", "ne\ntw", "NE\nTW"), ("crlf2_q", "three\n", "three\n3\n"), ("crlf2_r", "e\n", "E\n"),
         ("bad_old", "\ufffd", "x"), ("noread", "no one", "x"), ("surrogate", "surrogate", "s"), ("own", "{", "x"), ("own_empty", "", "x"),
     ]
-    idx = {"a": 0, "crlf": 2, "mixed": 3, "nonl": 8, "bin": 4, "latin1": 5, "readonly": 6, "empty": 7, "new": 9, "dir": 10, "pipe": 11, "link": 12, "env": 14,
+    idx = {"a": 0, "crlf": 2, "crlf2": 2, "mixed": 3, "nonl": 8, "bin": 4, "latin1": 5, "readonly": 6, "empty": 7, "new": 9, "dir": 10, "pipe": 11, "link": 12, "env": 14,
            "hidden": 15, "big": 16, "deep": 17, "agents": 18, "main": 1, "noread": 19, "surrogate": 20, "own": 21}
     for name, old, new in cases:
         prefix = name.split("_")[0]

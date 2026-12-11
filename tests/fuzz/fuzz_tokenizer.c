@@ -319,9 +319,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (!ready) {
         init();
         fz_expect("encoded", 10000);
-        fz_expect("round-trip-compared", 3729);
+        fz_expect("round-trip-compared", 3755);
         fz_expect("split-compared", 10000);
-        fz_expect("special-token-encoded", 3739);
+        fz_expect("special-token-encoded", 3724);
     }
     char *text = fz_exact(data, size);
     for (int i = 0; i < n_vocabs; i++) round_trip(&vocabs[i], text, size);
