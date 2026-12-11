@@ -132,7 +132,7 @@ if(SLUICE_SYCL)
 endif()
 
 set(SLUICE_SOURCES
-    src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
+    src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
     src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
 set(SLUICE_LIBS m pthread)
 
@@ -488,6 +488,9 @@ include(cmake/q4_7.cmake)
 
 # Q4.7b: the low-bit IQ types (cmake/q4_7b.cmake).
 include(cmake/q4_7b.cmake)
+
+# Q4.12k-a: block decoders of the expert types and the IQ1_S scalar dequantizer (cmake/q4_12k.cmake).
+include(cmake/q4_12k.cmake)
 
 # Q4.8: the GPU matrix kernels of the Qwen4 types (cmake/q4_8.cmake).
 include(cmake/q4_8.cmake)

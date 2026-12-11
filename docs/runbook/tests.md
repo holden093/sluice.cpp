@@ -72,6 +72,8 @@
 
    **The low-bit IQ types (Q4.7b).** The test `iq_low` (no model) compares the kernels of the low-bit IQ types with llama.cpp's own dequantization; it is added when `reference/llama.cpp-qwen4` is built. With `-DSLUICE_TEST_MODEL_INKLING=<Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf>` you also get `iq_low_inkling`, the same on real blocks of that file. The test `memwatch` (no model) checks that `tools/memwatch.py` ends after SIGTERM.
 
+   **Block decoders (Q4.12k-a).** The test `qdecode` (no model, no GPU) decodes a committed set of 326 blocks of the 8 expert types, among them cover blocks that use every row of every grid table (`tests/data/qdecode_blocks.bin`) with `src/sycl/qdecode.h` and compares them with llama.cpp's dequantization hashes; `qdecode_random` (added when `reference/llama.cpp-qwen4` is built) compares 3,000 random blocks of each type with ggml itself.
+
    **A separate n-gram table (Q4.8c).** The test `ngram_table` runs sluice on the CPU with Unsloth's Qwen4 model and a second table file. It is added when you pass `-DSLUICE_TEST_MODEL_QWEN4=<the first file>` and `-DSLUICE_TEST_NGRAM_TABLE=<the second table>`, and skips without the files. With `-DSLUICE_TEST_MODEL` set it also checks a model that has no table.
 
    **The Qwen4 Q8_0 files (Q4.8d).** `-DSLUICE_TEST_MODEL_QWEN4_Q8=<first file of ggml-org's Q8_0>` adds `q4_q8`; `-DSLUICE_TEST_MODEL_QWEN4_XL=<first file of Unsloth's UD-Q8_K_XL>` with `-DSLUICE_TEST_NGRAM_TABLE=<Unsloth's BF16 table>` adds `q4_q8_xl`. Both run on the CPU and skip without the files.
