@@ -16,9 +16,8 @@ else()
 endif()
 
 # The engine's own sources that the agent uses as they are: the terminal, the read tools with their path rules, and the
-# profile parser (with the GGUF reader that it refers to). src/tools.c is compiled inside src/agent/paths.c, which needs
-# its private path functions.
-add_library(sluice_agent_reused STATIC src/util.c src/term.c src/agent/paths.c src/profile.c src/gguf.c)
+# profile parser (with the GGUF reader that it refers to).
+add_library(sluice_agent_reused STATIC src/util.c src/term.c src/tools.c src/agent/paths.c src/profile.c src/gguf.c)
 target_include_directories(sluice_agent_reused PUBLIC src)
 target_compile_definitions(sluice_agent_reused PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")

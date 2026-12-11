@@ -56,5 +56,14 @@ tool_verdict tools_check(const tool_call *c, char *why, size_t why_n, char *cls,
 // that changed between the check and the open). Files are opened from a descriptor of the root with O_NOFOLLOW on every component, so a symlink swapped in meanwhile is not followed.
 // Returns the result text, malloc'd; errors are results ("error: ..."). *cut: the result was cut.
 char *tools_execute(const tool_call *c, int allow, int *cut);
+// ---- the path rules and the tool list, for sluice-agent (src/agent/paths.c): the very functions that the read tools use
+typedef struct { char *abs; const char *rel; int need; } tools_rpath; // abs: malloc'd; rel points into it; need: TA_* bits
+// 0: resolved inside the root; -1: no such file (err says why); -2: outside the root.
+int tools_resolve(const char *arg, tools_rpath *r, char *err, size_t en);
+int tools_need_of_rel(const char *rel);                     // the TA_* bits of a path relative to the root
+int tools_lexical(const char *cand, char *out, size_t n);   // the lexical form of a path; 0 when it goes above the filesystem root
+int tools_under(const char *path, const char *root);        // path is the root or inside it
+int tools_open_beneath(const char *rel, int flags);         // opens rel from a descriptor of the root, O_NOFOLLOW on every component; -1 on failure
+char *tools_json(const char *name);                         // the JSON definition of one tool (malloc'd), NULL for an unknown name
 // A one-line summary for the UI: "read_file path=src/term.c start_line=10".
 void tools_describe(const tool_call *c, char *out, size_t n);

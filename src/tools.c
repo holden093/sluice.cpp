@@ -356,7 +356,9 @@ void tool_parser_finish(tool_parser *p) {
 
 // Names that are asked about even inside the root (shell-style patterns on a path component, upper and lower case alike). One list.
 static const char *const secret_names[] = {".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "id_*", ".netrc", "_netrc", ".npmrc", ".pypirc",
-                                           "*.p12", "*.pfx", "*.kdbx", "*.keystore", "*.jks", "credentials", "credentials.json", "secrets.*", ".htpasswd", ".git-credentials", ".envrc"};
+                                           "*.p12", "*.pfx", "*.kdbx", "*.keystore", "*.jks", "credentials", "credentials.json", "secrets.*", ".htpasswd", ".git-credentials", ".envrc",
+                                           // what was typed at a shell, a prompt or a pager is as secret as a key
+                                           ".bash_history", ".zsh_history", "fish_history", ".python_history", ".lesshst", ".mysql_history", ".psql_history"};
 static const char *const secret_dirs[] = {".ssh", ".gnupg", ".aws", ".kube", ".docker"};
 
 // Directories that find_files and search do not walk into (build output and dependencies are noise and can be huge); list_dir and read_file still open them when asked.
@@ -389,7 +391,7 @@ static int is_hidden_rel(const char *rel) { // any part starts with '.'
 // What approval a path needs: TA_HIDDEN, TA_SECRET (a secret path is always hidden or named like a secret: approving it as secret is the one approval it needs).
 static int need_of_rel(const char *rel) { return (is_hidden_rel(rel) ? TA_HIDDEN : 0) | (is_secret_rel(rel) ? TA_SECRET : 0); }
 
-typedef struct { char *abs; const char *rel; int need; } rpath;
+typedef tools_rpath rpath;
 
 static int under(const char *path, const char *root) { // path is the root or inside it (a sibling that starts with the root's name is not)
     const size_t rl = strlen(root);
@@ -867,4 +869,16 @@ char *tools_execute(const tool_call *c, int allow, int *cut) {
         *cut = 1;
     }
     return res;
+}
+
+// ---- the path rules and the tool list as public functions (tools.h), for sluice-agent
+int tools_resolve(const char *arg, tools_rpath *r, char *err, size_t en) { return resolve(arg, r, err, en); }
+int tools_need_of_rel(const char *rel) { return need_of_rel(rel); }
+int tools_lexical(const char *cand, char *out, size_t n) { return lexical(cand, out, n); }
+int tools_under(const char *path, const char *root) { return under(path, root); }
+int tools_open_beneath(const char *rel, int flags) { return open_beneath(rel, flags); }
+char *tools_json(const char *name) {
+    for (int i = 0; i < N_DEFS; i++)
+        if (!strcmp(defs[i].name, name)) return tool_json(i);
+    return NULL;
 }
