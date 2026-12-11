@@ -73,8 +73,9 @@ struct engine {
     engine_stub_options opt;
     engine_trim trim;
     int max_points;
-    pthread_t worker, counter;
+    pthread_t worker, counter, tokenizer;
     count *counts, *last_count;  // waiting for the counter thread
+    count *toks, *last_tok;      // waiting for the tokenizer thread: a slow count must not hold up the next turn's tokens
     int end_waiting;             // a turn's last event has not been taken
     pthread_mutex_t lock;
     pthread_cond_t wake;
@@ -467,22 +468,33 @@ static void state_key(engine *e, const engine_request *r, char *key, size_t n) {
     pthread_mutex_lock(&e->lock);
     snprintf(extra, sizeof extra, "%s", e->key_extra);
     pthread_mutex_unlock(&e->lock);
+    if (e->opt.key_file) {  // the file wins: what a reloaded model, profile or template would be
+        FILE *f = fopen(e->opt.key_file, "r");
+        char line[sizeof extra] = "";
+        if (f) {
+            if (fgets(line, sizeof line, f)) {
+                line[strcspn(line, "\r\n")] = 0;
+                snprintf(extra, sizeof extra, "%s", line);
+            }
+            fclose(f);
+        }
+    }
     snprintf(key, n, "stub;adapters=%s%s%s", r->adapters ? r->adapters : "", *extra ? ";" : "", extra);
 }
 
-// counts and tokenizations in the order they were asked for, on a thread of their own
-static void *count_work(void *arg) {
-    engine *e = arg;
+// counts, and (on a thread of their own) tokenizations, each in the order they were asked for
+static void *queue_work(engine *e, int tokens) {
+    count **q = tokens ? &e->toks : &e->counts;
     pthread_mutex_lock(&e->lock);
     for (;;) {
-        while (!e->counts && !e->quit) pthread_cond_wait(&e->wake, &e->lock);
+        while (!*q && !e->quit) pthread_cond_wait(&e->wake, &e->lock);
         if (e->quit) break;
-        count *c = e->counts;
-        e->counts = c->next;
+        count *c = *q;
+        *q = c->next;
         pthread_mutex_unlock(&e->lock);
 
-        const char *msg = last_user(c->r), *w = strstr(msg, "stub:slow_count=");
-        long long end = now_ms() + (w ? atoi(w + 16) : 0);
+        const char *msg = last_user(c->r), *w = tokens ? strstr(msg, "stub:slow_tokenize=") : strstr(msg, "stub:slow_count=");
+        long long end = now_ms() + (w ? atoi(w + (tokens ? 19 : 16)) : 0);
         struct timespec t = {.tv_sec = (time_t)(end / 1000), .tv_nsec = (long)(end % 1000) * 1000000};
         pthread_mutex_lock(&e->lock);
         while (!e->quit && now_ms() < end) pthread_cond_timedwait(&e->wake, &e->lock, &t);
@@ -515,6 +527,10 @@ static void *count_work(void *arg) {
     pthread_mutex_unlock(&e->lock);
     return NULL;
 }
+
+static void *count_work(void *arg) { return queue_work(arg, 0); }
+
+static void *tokenize_work(void *arg) { return queue_work(arg, 1); }
 
 // ---------------------------------------------------------------------------------------------- the slot
 static int prefix_matches(const engine *e, const engine_token *tok, size_t keep) {
@@ -614,22 +630,15 @@ static void *work(void *arg) {
         pthread_mutex_unlock(&e->lock);
 
         const char *msg = last_user(r);
-        tvec own = {0};
         const engine_token *tok = r->tokens;
         size_t n = r->n_tokens;
-        if (!tok) {  // transitional: the engine tokenizes the request itself and starts over
-            render(r, &own);
-            tok = own.p;
-            n = own.n;
-        }
         size_t keep = resolve(e, r, msg);
         e->prompt = (int64_t)n;
         e->completion = 0;
         e->matched = NULL;
         e->in_think = 0;
         e->open_call = -1;
-        // transitional: the made-up number of before; otherwise what the engine really keeps
-        e->cached = r->tokens ? (int64_t)keep : r->n_messages > 1 ? e->prompt / 2 : 0;
+        e->cached = (int64_t)keep;  // what the engine really keeps
         snprintf(e->tag, sizeof e->tag, "%s", msg);
         if (e->opt.log) fprintf(e->opt.log, "start %s\n", e->tag);
         pthread_mutex_lock(&e->lock);
@@ -661,7 +670,6 @@ static void *work(void *arg) {
             else
                 reply(e, r);  // r is not used after the turn's last event, which lets the server free it
         }
-        free(own.p);
         pthread_mutex_lock(&e->lock);
     }
     pthread_mutex_unlock(&e->lock);
@@ -689,15 +697,14 @@ engine *engine_stub_create(const engine_stub_options *opt) {
         return NULL;
     }
     if (pthread_create(&e->counter, NULL, count_work, e)) abort();  // a test engine
+    if (pthread_create(&e->tokenizer, NULL, tokenize_work, e)) abort();
     return e;
 }
 
 int engine_start(engine *e, const engine_request *r) {
     if (strstr(last_user(r), "stub:refuse_start")) return -1;
-    // the resume fields: with tokens at least one is processed, FRESH keeps nothing; without tokens there is no resume
-    if (r->tokens ? (!r->n_tokens || r->keep >= r->n_tokens || (r->resume == ENG_RESUME_FRESH && r->keep)) :
-                    (r->resume != ENG_RESUME_FRESH || r->keep))
-        return -1;
+    // the resume fields: a turn has its tokens, at least one is processed, and FRESH keeps nothing
+    if (!r->tokens || !r->n_tokens || r->keep >= r->n_tokens || (r->resume == ENG_RESUME_FRESH && r->keep)) return -1;
     pthread_mutex_lock(&e->lock);
     // the last turn's end must have been taken; counts may still wait
     int busy = e->active || e->end_waiting;
@@ -718,11 +725,12 @@ static int ask(engine *e, const engine_request *r, uint64_t id, int tokens) {
     c->id = id;
     c->tokens = tokens;
     pthread_mutex_lock(&e->lock);
-    if (e->counts)
-        e->last_count->next = c;
+    count **head = tokens ? &e->toks : &e->counts, **last = tokens ? &e->last_tok : &e->last_count;
+    if (*head)
+        (*last)->next = c;
     else
-        e->counts = c;
-    e->last_count = c;
+        *head = c;
+    *last = c;
     pthread_cond_broadcast(&e->wake);
     pthread_mutex_unlock(&e->lock);
     return 0;
@@ -826,6 +834,12 @@ void engine_destroy(engine *e) {
     pthread_mutex_unlock(&e->lock);
     pthread_join(e->worker, NULL);
     pthread_join(e->counter, NULL);
+    pthread_join(e->tokenizer, NULL);
+    while (e->toks) {
+        count *next = e->toks->next;
+        free(e->toks);
+        e->toks = next;
+    }
     while (e->counts) {
         count *next = e->counts->next;
         free(e->counts);

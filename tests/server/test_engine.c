@@ -3,6 +3,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "engine_stub.h"
@@ -25,6 +26,21 @@ static void next(engine *e, engine_event *ev) {
         } \
     } while (0)
 
+// a turn needs its tokens: the engine tokenizes the request, and r then carries them (FRESH, keep nothing)
+static int prepare(engine *e, engine_request *r, engine_token *buf, size_t cap, uint64_t id) {
+    engine_event ev;
+    if (engine_tokenize(e, r, id)) return 1;
+    do next(e, &ev);
+    while (ev.type != ENG_TOKENS || ev.count_id != id);
+    if (ev.n_tokens <= 0 || (size_t)ev.n_tokens > cap) return 1;
+    memcpy(buf, ev.tokens, (size_t)ev.n_tokens * sizeof *buf);
+    r->tokens = buf;
+    r->n_tokens = (size_t)ev.n_tokens;
+    r->resume = ENG_RESUME_FRESH;
+    r->keep = 0;
+    return 0;
+}
+
 int main(void) {
     engine_stub_options opt = {0};
     engine *e = engine_stub_create(&opt);
@@ -34,6 +50,8 @@ int main(void) {
     engine_request turn = {.messages = &forever, .n_messages = 1}, quick = {.messages = &hi, .n_messages = 1};
     engine_request late = {.messages = &slow, .n_messages = 1};
     engine_event ev;
+    engine_token turn_tokens[128], quick_tokens[128];
+    CHECK(!prepare(e, &turn, turn_tokens, 128, 1) && !prepare(e, &quick, quick_tokens, 128, 2));
 
     // answered while the turn runs
     CHECK(!engine_start(e, &turn));

@@ -34,12 +34,15 @@ struct engine {
     const engine_request *counted[API_MAX_COUNTS];
     uint64_t count_id[API_MAX_COUNTS];
     int counts;
+    const engine_request *tokenized;  // a tokenization that waits for its event
+    uint64_t tokenize_id;
 };
 
 static struct engine fake;
 
 int engine_start(engine *e, const engine_request *r) {
     if (e->active) abort();  // the server must wait for the last event
+    if (!r->tokens || !r->n_tokens || r->keep >= r->n_tokens) abort();  // a turn has its tokens, and one is processed
     // read everything the request points at
     size_t n = 0;
     for (size_t i = 0; i < r->n_messages; i++) {
@@ -56,6 +59,39 @@ int engine_start(engine *e, const engine_request *r) {
 }
 
 void engine_cancel(engine *e) { e->cancel = e->active; }
+
+engine_trim engine_trim_kind(const engine *e) {
+    (void)e;
+    return ENG_TRIM_ANY;
+}
+
+int engine_tokenize(engine *e, const engine_request *r, uint64_t id) {
+    if (e->tokenized) abort();  // the server tokenizes one request at a time
+    if (e->options & OPT_NO_QUEUE && r->n_messages > 2) return -1;
+    e->tokenized = r;
+    e->tokenize_id = id;
+    return 0;
+}
+
+// the request is read now, so that one freed too early is seen
+static void tokens_event(engine *e, engine_event *ev) {
+    static const engine_token tokens[3] = {1, 2, 3};
+    const engine_request *r = e->tokenized;
+    size_t n = r->n_messages;
+    for (size_t i = 0; i < r->n_messages; i++) n += r->messages[i].content ? strlen(r->messages[i].content) : 0;
+    (void)n;
+    *ev = (engine_event){.type = ENG_TOKENS, .text = "", .count_id = e->tokenize_id, .tokens = tokens, .n_tokens = 3,
+                         .state_key = "fuzz"};
+    if ((e->options & OPT_ERROR) && (e->options & OPT_LATE) && (e->options & OPT_LOADING)) {
+        ev->n_tokens = -1;
+        ev->tokens = NULL;
+        ev->error_status = 500;
+        ev->error_type = "server_error";
+        ev->error_message = "failed";
+        ev->error_hint = "none";
+    }
+    e->tokenized = NULL;
+}
 
 int engine_count(engine *e, const engine_request *r, uint64_t id) {
     if (e->counts == API_MAX_COUNTS) abort();  // the server bounds them
@@ -80,6 +116,11 @@ static void count_event(engine *e, engine_event *ev) {
 }
 
 int engine_next(engine *e, engine_event *ev) {
+    if (e->tokenized && e->budget > 0) {
+        e->budget--;
+        tokens_event(e, ev);
+        return 1;
+    }
     if (e->counts && e->budget > 0) {
         e->budget--;
         count_event(e, ev);
@@ -92,7 +133,8 @@ int engine_next(engine *e, engine_event *ev) {
         return 1;
     }
     e->budget--;
-    *ev = (engine_event){.type = ENG_DONE, .text = "", .prompt_tokens = 7, .completion_tokens = e->step, .cached_tokens = 3};
+    *ev = (engine_event){.type = ENG_DONE, .text = "", .prompt_tokens = 7, .completion_tokens = e->step, .cached_tokens = 3,
+                         .n_slot_tokens = -1};
     int step = e->step++;
     if (e->cancel) {
         ev->finish = ENG_FINISH_CANCELLED;

@@ -12,7 +12,7 @@
 // number of turns may start and end while it waits, and its event may come between any two events of a turn. A tokenization
 // (engine_tokenize, ENG_TOKENS) is the same, and gives the tokens too.
 //
-// Prefix reuse (the server core's use of it comes in a later step; the rules are fixed here, and the real engine implements
+// Prefix reuse (the server core, prefix.c and api.c, uses it; the rules are fixed here, and the real engine implements
 // exactly these): the engine keeps one SLOT, the tokens that its model state (KV and recurrent state) holds. A turn may keep
 // the first `keep` tokens of the slot and process only the rest of the prompt (engine_request.resume). The server asks the
 // engine to tokenize a request (engine_tokenize), compares the tokens with the slot that the engine reported at the end of
@@ -107,9 +107,9 @@ typedef struct {
     int64_t max_tokens;
     const char *const *stop;       // the engine stops before the first of these that appears
     size_t n_stop;
-    // --- The resume mode of a turn. All zero (tokens NULL) is the TRANSITIONAL form, which only the first step of prefix reuse
-    // has: the engine renders and tokenizes the request itself and starts over. It is removed when the server core uses the
-    // fields below (the next step); the real engine need not implement it.
+    // --- The resume mode of a turn. Every turn has its tokens: the server tokenizes the request first (engine_tokenize), chooses
+    // the mode by comparing the tokens with the slot that the engine reported, and gives both back to engine_start. engine_start
+    // returns -1 for a request without tokens.
     //
     // `tokens`, `n_tokens` are the prompt as ENG_TOKENS gave it, handed back unchanged. `keep` and `resume` say what of the
     // slot is kept. Always keep < n_tokens, so that at least one token is processed and the next token has logits; otherwise
@@ -218,8 +218,8 @@ typedef struct {
     int64_t draft_max, drafted, accepted;  // draft_max <= 0: no drafting
 } engine_status;
 
-// 0, or -1 if a turn is running, the engine cannot take the request, or the resume fields break their rules (keep >= n_tokens,
-// FRESH with keep > 0; the server then answers 500).
+// 0, or -1 if a turn is running, the engine cannot take the request, or the resume fields break their rules (no tokens,
+// keep >= n_tokens, FRESH with keep > 0; the server then answers 500).
 int engine_start(engine *e, const engine_request *r);
 // Asks for the number of tokens of the prompt that this request would make; an ENG_COUNT with this id answers. 0, or -1 if
 // it cannot be taken (no event then follows). The request stays valid and unchanged until that event or engine_destroy.
@@ -232,7 +232,9 @@ int engine_count(engine *e, const engine_request *r, uint64_t id);
 // produce; an ENG_TOKENS with this id answers. 0, or -1 if the request cannot be taken (no event then follows). The threading
 // rules are those of engine_count: on the engine's side and never on the caller's thread, without waiting for a running turn
 // and without changing it, reading only what is fixed at load; the request stays valid and unchanged until the event or
-// engine_destroy; it generates nothing. engine_count must give exactly n_tokens of engine_tokenize for the same request.
+// engine_destroy; it generates nothing. engine_count must give exactly n_tokens of engine_tokenize for the same request. The server
+// core waits for the tokens before it starts a turn, so a count that is still running (a long prompt) must not hold up a
+// tokenization: the engine answers tokenizations on a path of their own, or at least before the counts that came later.
 int engine_tokenize(engine *e, const engine_request *r, uint64_t id);
 // What the engine can do with its state: fixed after load.
 engine_trim engine_trim_kind(const engine *e);

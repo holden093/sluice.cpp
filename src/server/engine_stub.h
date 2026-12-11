@@ -23,6 +23,7 @@
 // marker tokens for roles, ends of messages, thinking and tool calls. One piece counts as one completion token. max_tokens ends the
 // reply with "length". A stop string is only found inside one piece.
 //   stub:slow_prompt=MS     the prompt is processed in batches of 16 tokens, MS milliseconds each; a cancel acts between batches
+//   stub:slow_tokenize=MS   the tokenization takes MS milliseconds (a count that is slow does not delay tokenizations: they have a thread of their own)
 //   stub:fail_prompt        the turn ends with ENG_ERROR after the first batch of the prompt
 //   stub:forget_point       a RESTORE finds its point gone: the turn starts over (cached 0)
 //   stub:lose_state         the turn ends with an unknown state (n_slot_tokens -1)
@@ -46,6 +47,7 @@ typedef struct {
     const char *trim;     // "none", "any" or "points" (engine_trim_kind); NULL for "any"
     int max_points;       // with "points": the restore points kept, the oldest dropped; 0 for 8
     const char *key_extra;  // NULL, or put into state_key (what a real engine's file identity or KV format would be); set by the C tests only
+    const char *key_file;   // NULL, or a file whose first line is put into state_key, read each time: a reloaded model or profile, for the endpoint tests
 } engine_stub_options;
 
 // For the tests: the tokens that the prompts of all turns have really processed (the ones that were not kept).

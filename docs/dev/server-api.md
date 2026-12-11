@@ -52,13 +52,25 @@ A request that arrives while the server is busy waits in a queue. The queue hold
 
 ### Prompt reuse
 
-A client sends the whole conversation with every request. The server turns the messages, the tools and the thinking level into one text with the chat template (the model's format for a conversation). It then splits the text into tokens (the word pieces that the model reads).
+A client sends the whole conversation with every request. The engine turns the messages, the tools and the thinking level into tokens (the word pieces that the model reads) with the chat template (the model's format for a conversation). The server keeps the **slot**: the tokens that the model's state holds after the last request, that is its prompt and the tokens of its answer. A new request is compared with it **on tokens**, not on JSON, and only the tokens that the slot does not hold are computed. The answer is the same whether the prompt is reused or not. Only the time differs.
 
-A request **extends** the previous conversation when its token list starts with the tokens that the server has already computed. The server then computes only the new tokens.
+**What a hit needs.** The same *state*: the same model, template, number format of the cache and adapter set (the engine puts these into a state key), and the same thinking setting (`enable_thinking` and `reasoning_effort`). A request with another state is a miss: nothing is reused, and the whole prompt is computed. Then the request's tokens must start with the slot's tokens, as far as they are to be reused: a change in an earlier message, in a tool definition or in the white space changes the tokens from there on, and the reuse stops there. **What does not matter:** the sampling settings (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `seed`), `max_tokens`, `stop` and `stream`.
 
-The comparison is on tokens, not on JSON. A change in white space, in a tool definition, in the thinking level or in an earlier message changes the tokens. The model cannot step back to any token. It can only return to a saved point (a checkpoint). So after a change, the server returns to the last checkpoint before the change, or computes the whole prompt again. The answer is the same in all cases. Only the time differs.
+**What a client sees depends on what the engine can do with its state.** It always reuses what is shared, up to the last token (one token is always computed, so that there are logits for the next one):
 
-To get reuse, send earlier assistant messages back exactly as you received them: `content`, `reasoning_content` and `tool_calls` with the same `id` values.
+| The engine can | A request that extends the slot | A request that differs from the slot at some token |
+|---|---|---|
+| only extend its state (`none`) | all of the slot is reused | the whole prompt is computed |
+| cut its state back to any length (`any`) | all of the slot is reused | the state is cut back to the last token that the two share, and the rest is computed |
+| go back only to saved points (`points`) | all of the slot is reused | the state goes back to the last saved point at or before the last shared token, and the rest is computed. With none, the whole prompt is computed |
+
+A prompt that is **identical** to the one before is a request that differs at its last token: with `any`, all but the last token is reused, with `points` the last point (the start of the answer), with `none` nothing. The real Qwen engines are expected to be `points`, with a point at the start of each message: the recurrent state of a DeltaNet layer cannot be cut back to a token, only restored from a snapshot. A request that continues a conversation (the same messages, then new ones) is therefore reused whole by every engine, and one that changes an earlier message is reused up to the message before it. Where a request is cut in the middle of a message, a `points` engine goes back to the start of that message.
+
+To get reuse, send earlier assistant messages back exactly as you received them: `content`, `reasoning_content` and `tool_calls` with the same `id` values. The engine renders the previous answer from the messages, and if its template renders it differently from the tokens that it generated (for example a template that drops the thinking of earlier turns), the prompts differ at that message and the reuse stops there. This is an open question for the Qwen templates; the stand-in's word `stub:render_differs` tests it.
+
+**One slot.** Every request replaces what the slot holds, also one that was cancelled or that failed: the slot holds what the engine really computed, so a retry of a request that was cancelled in the middle of its prompt reuses the part that was done. Two clients that send different conversations in turn therefore find each other's slot: only what the conversations share is reused (the start of the template, a shared system prompt), never the rest. Use one slot for one conversation, or start several servers.
+
+**Usage.** `prompt_tokens` is the whole prompt. `cached_tokens` is the number that the engine says it reused (`prompt_tokens_details.cached_tokens`; in the Messages API `cache_read_input_tokens`, with `input_tokens` the rest). The server takes it from the engine, never from its own plan: an engine that cannot do what the server asked starts over and reports 0. `GET /v1/messages/count_tokens` gives `prompt_tokens` for a request, and `input_tokens + cache_read_input_tokens` of the answer is the same number. `context.used` of the status is the length of the slot while the server is idle.
 
 ## POST /v1/chat/completions
 
@@ -153,7 +165,7 @@ The usage block is in the body, or in the last chunk when `include_usage` is `tr
 {"prompt_tokens": 4120, "completion_tokens": 85, "total_tokens": 4205, "prompt_tokens_details": {"cached_tokens": 4000}}
 ```
 
-`cached_tokens` is the part of the prompt that the server reused.
+`cached_tokens` is the part of the prompt that the engine reused (see Prompt reuse).
 
 ## Cancel
 
@@ -363,7 +375,7 @@ The **expert cache** is the memory that holds the most used parts of the model (
 | `state` | text | `starting` (process up, load not begun), `loading`, `ready`, `busy`, or `cache_released` (ready, but the next request first fills the cache again). | E7 |
 | `model.file` | text | Model file name. | Today |
 | `model.quantization` | text | Number format of the weights. | E7 |
-| `context.used` | tokens | Tokens in the conversation slot. | Today |
+| `context.used` | tokens | Tokens in the conversation slot: the last prompt and its answer (see Prompt reuse). While a request runs, the engine's own count. | Today |
 | `context.limit` | tokens | Context limit. | Today |
 | `speed.generation_live` | tokens/s | Speed of the answer in progress. Only while one is made. | Today |
 | `speed.generation_last` | tokens/s | Speed of the last answer. | Today |

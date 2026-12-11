@@ -224,6 +224,9 @@ static int test_tokenize_and_count(void) {
     engine_message forever = user("stub:forever"), hi = user("hi there");
     engine_request turn = rq(&forever, 1), quick = rq(&hi, 1);
     // answered while a turn runs
+    tokres tt;
+    CHECK(!tokenize(e, &turn, 10, &tt));
+    turn = resumed(turn, &tt, ENG_RESUME_FRESH, 0);
     CHECK(!engine_start(e, &turn));
     tokres t;
     CHECK(!tokenize(e, &quick, 11, &t) && t.ok && t.t.n > 0 && t.n_event == t.t.n);
@@ -623,8 +626,9 @@ static int test_start_rules(void) {
     // FRESH with keep > 0
     engine_request fk = resumed(r, &t, ENG_RESUME_FRESH, 2);
     CHECK(engine_start(e, &fk) == -1);
-    // no tokens, a resume mode or a keep
+    // no tokens (alone, or with a resume mode or a keep)
     engine_request nt = r;
+    CHECK(engine_start(e, &nt) == -1);
     nt.resume = ENG_RESUME_EXTEND;
     CHECK(engine_start(e, &nt) == -1);
     nt.resume = ENG_RESUME_FRESH;
@@ -795,24 +799,23 @@ static int test_unknown_state_and_context(void) {
     return 0;
 }
 
-// TRANSITIONAL (PR-b removes the tokens == NULL path, and with it the made-up cached_tokens = prompt/2 that this test checks)
-static int test_transitional(void) {
+// The transitional path is gone: a turn without tokens is refused, whatever its other fields say.
+static int test_tokens_required(void) {
     engine *e = make(NULL, 0, 0);
     CHECK(e);
     engine_message m = user("hello");
     engine_request r = rq(&m, 1);
+    CHECK(engine_start(e, &r) == -1);
+    r.resume = ENG_RESUME_EXTEND;
+    r.keep = 3;
+    CHECK(engine_start(e, &r) == -1);
+    // and it is not busy after the refusals: a turn with tokens runs
     tokres t;
     turnres a;
     CHECK(!tokenize(e, &r, 1, &t));
-    run_turn(e, &r, &a, 0);  // no tokens: the engine tokenizes itself and starts over
-    CHECK(!a.start_rc && a.last == ENG_DONE && a.prompt_done == t.t.n && a.cached_done == 0);
-    CHECK(lcp(a.slot.p, a.n_slot, t.t.p, t.t.n) == t.t.n && a.n_slot > t.t.n);
-    // more than one message: the made-up number of before
-    engine_message hist[3] = {m, answer_of(&a), user("more")};
-    engine_request r2 = rq(hist, 3);
-    turnres b;
-    run_turn(e, &r2, &b, 0);
-    CHECK(!b.start_rc && b.cached_done == b.prompt_done / 2 && b.cached_prompt == b.cached_done);
+    engine_request go = resumed(rq(&m, 1), &t, ENG_RESUME_FRESH, 0);
+    run_turn(e, &go, &a, 0);
+    CHECK(!a.start_rc && a.last == ENG_DONE && a.cached_done == 0 && lcp(a.slot.p, a.n_slot, t.t.p, t.t.n) == t.t.n);
     engine_destroy(e);
     return 0;
 }
@@ -1043,7 +1046,7 @@ int main(void) {
     RUN(test_cancel_in_prompt_extend);
     RUN(test_fail_prompt_and_state);
     RUN(test_unknown_state_and_context);
-    RUN(test_transitional);
+    RUN(test_tokens_required);
     RUN(test_key_mismatch);
     RUN(test_key_parts);
     RUN(test_key_after_failure);

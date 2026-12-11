@@ -455,10 +455,14 @@ def test_metrics(s, make):
     def requests(m, endpoint, code):
         return value(m, "sluice_requests_total", endpoint=endpoint, code=str(code))
 
-    before = metrics(make())
     conn = make()
+    ask(conn, "count these words")  # the slot holds this prompt and its answer from here
+    answer(conn)
+    before = metrics(make())
     ask(conn, "count these words")
     usage = answer(conn)[2]["usage"]
+    # the same prompt again: all but its last token is reused (the stand-in can cut its state to any length)
+    check(usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"] - 1, "identical prompt %r" % usage)
     ask(conn, "hello", stream=True)
     conn.getresponse().read()
     get(make(), "/nowhere/%d" % 7)
@@ -471,14 +475,22 @@ def test_metrics(s, make):
     check(delta(requests, "other", 404) == 1 and delta(requests, "/metrics", 200) == 1, "other counts")
     check(delta(value, "sluice_generated_tokens_total") > usage["completion_tokens"], "generated tokens")
     check(delta(value, "sluice_prompt_tokens_total") > usage["prompt_tokens"], "prompt tokens")
-    check(delta(value, "sluice_cached_tokens_total") == 0, "one message, nothing cached")
+    # what the metric counts: the first request's cached tokens, and for "hello" (streamed, no usage shown) what it shares with the slot
+    # of "count these words": the template's first three tokens (the begin, the thinking and the user role: the OpenAI default thinks)
+    check(delta(value, "sluice_cached_tokens_total") == usage["prompt_tokens_details"]["cached_tokens"] + 3, "cached tokens of the first two")
+    # the engine reports what it reused: the whole slot of the first answer (its prompt and its answer, one token per byte
+    # and an end token in the stand-in) when the second request extends it, and the metric counts that number
+    ask(conn, "a long enough first message")
+    first = answer(conn)[2]
+    reply = first["choices"][0]["message"]["content"]
+    mid = metrics(make())
     post(conn, {"messages": [{"role": "user", "content": "a long enough first message"},
-                             {"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}]})
+                             {"role": "assistant", "content": reply}, {"role": "user", "content": "more"}]})
     cached = answer(conn)[2]["usage"]["prompt_tokens_details"]["cached_tokens"]
     last = metrics(make())
-    # TRANSITIONAL (PR-b removes it): this relies on the stand-in's made-up cached_tokens = prompt/2 for a request of more than one message
-    check(cached > 0 and value(last, "sluice_cached_tokens_total") - value(after, "sluice_cached_tokens_total") == cached,
-          "cached tokens")
+    check(cached == first["usage"]["prompt_tokens"] + len(reply) + 1 and
+          value(last, "sluice_cached_tokens_total") - value(mid, "sluice_cached_tokens_total") == cached,
+          "cached tokens %d" % cached)
     check(value(last, "sluice_queue_length") == 0 and value(last, "sluice_active_streams", kind="chat") == 0, "idle")
     states = {k[1][0][1]: v for k, v in last.items() if k[0] == "sluice_engine_state"}
     check(states == {"starting": 0, "loading": 0, "ready": 1, "busy": 0, "cache_released": 0}, "state %r" % states)
@@ -664,7 +676,9 @@ def test_messages(s, make):
                     u.pop("input_tokens", None)
         check(shape(got) == shape(want), "%s shape %r" % (name, data))
     start = events[0][1]["message"]
-    check(start["content"] == [] and start["stop_reason"] is None and start["usage"]["input_tokens"] == usage["input_tokens"]
+    # the same prompt as the first answer's, now reused in part (the slot holds it): input_tokens is the rest, and the two add up to the prompt
+    check(start["content"] == [] and start["stop_reason"] is None and
+          start["usage"]["input_tokens"] + start["usage"]["cache_read_input_tokens"] == usage["input_tokens"] + usage["cache_read_input_tokens"]
           and start["model"] == "claude-test-1", "message_start %r" % start)
     text = "".join(d["delta"]["text"] for n, d in events if n == "content_block_delta")
     check(text == "You said: hello there", "streamed text %r" % text)
@@ -682,10 +696,15 @@ def test_messages(s, make):
         raw = conn.getresponse().read().decode()
         got = message_events(raw)[-2][1]["delta"] if stream else json.loads(raw)
         check(got["stop_reason"] == "stop_sequence" and got["stop_sequence"] == "STOP", "stop sequence %r" % got)
-    # cached tokens are not counted twice. TRANSITIONAL (PR-b removes it): this relies on the stand-in's made-up cached_tokens = prompt/2
+    # cached tokens are not counted twice: input_tokens is the rest of the prompt. The second request extends the first one's slot
     message_post(conn, "x", system="a long enough system prompt to be reused here")
+    first = answer(conn)[2]
+    reply = first["content"][0]["text"]
+    message_post(conn, None, system="a long enough system prompt to be reused here",
+                 messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": reply}, {"role": "user", "content": "y"}])
     u = answer(conn)[2]["usage"]
-    check(u["cache_read_input_tokens"] > 0 and u["input_tokens"] > 0, "cache read %r" % u)
+    slot = first["usage"]["input_tokens"] + first["usage"]["cache_read_input_tokens"] + len(reply) + 1
+    check(u["cache_read_input_tokens"] == slot and u["input_tokens"] > 0, "cache read %r, wanted %d" % (u, slot))
     # the stand-in thinks first: the thinking is not in the answer (thinking blocks come later)
     message_post(conn, "stub:reasoning", stream=True)
     events = message_events(conn.getresponse().read().decode())
