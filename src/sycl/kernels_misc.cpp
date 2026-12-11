@@ -145,11 +145,16 @@ struct RmsArgs {
     uint32_t n, inner, x_outer, x_inner, y_outer, y_inner, rows;
     float eps, post;
     int mul_silu;
+    // Q4.10h-a (rms_wg with HC != 0 only): hc streams a token; row r = token * hc + stream uses the weight w + (r % hc) * n. HC 2 also adds the layer's block to the row first:
+    // x += cb[r / hc][i] * (2 * sigmoid(ci[r])), written back to x (the residual, in place), then the norm of that sum (sk_hc_combine_norm).
+    const float *cb, *ci;
+    float *x_w; // x as writable memory (HC 2: the sum is written back to it)
+    uint32_t hc;
 };
 
 // One work-group of WG threads per row. VW values per access (1 or 4). Values of up to KMAX groups per thread stay in registers between the two passes.
 // QK 32 / 256 fuses the quantization of the row into the kernel (the row goes through local memory).
-template <int WG, int VW, bool COMP, int QK, int KM = 0> void rms_wg(const RmsArgs &a) {
+template <int WG, int VW, bool COMP, int QK, int KM = 0, int HC = 0> void rms_wg(const RmsArgs &a) {
     if constexpr (QK == 32 && WG == 16) rmsq_last = SK_RMSQ_WG16;
     else if constexpr (QK == 32 && WG == 256) rmsq_last = SK_RMSQ_WG256;
     else if constexpr (QK == 256 && WG == 256) rmsq_last = SK_RMSQ_WG256_K;
@@ -163,6 +168,7 @@ template <int WG, int VW, bool COMP, int QK, int KM = 0> void rms_wg(const RmsAr
             sycl::sub_group sg = it.get_sub_group();
             const uint32_t t = it.get_local_linear_id(), r = it.get_group(0);
             const size_t xo = row_off(r, c.inner, c.x_outer, c.x_inner), yo = row_off(r, c.inner, c.y_outer, c.y_inner);
+            const size_t wofs = HC ? static_cast<size_t>(r % c.hc) * c.n : 0; // the stream's own weight row
             const uint32_t ng = c.n / VW; // groups of VW values (the host only picks VW 4 when n % 4 == 0)
             const bool regs = ng <= static_cast<uint32_t>(KMAX) * WG;
             float v[KMAX][VW];
@@ -170,7 +176,13 @@ template <int WG, int VW, bool COMP, int QK, int KM = 0> void rms_wg(const RmsAr
             auto load = [&](uint32_t g, float (&o)[VW]) {
                 if constexpr (VW == 4) {
                     sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(c.x + xo + g * 4);
-                    if (c.add) {
+                    if constexpr (HC == 2) { // the combine of hc_combine_launch (p = block * w; x += p), then the norm reads the sum
+                        const float wgt = 2.0f * sigmoid_acc(c.ci[r]);
+                        const float *bp = c.cb + static_cast<size_t>(r / c.hc) * c.n + g * 4;
+                        const float p0 = bp[0] * wgt, p1 = bp[1] * wgt, p2 = bp[2] * wgt, p3 = bp[3] * wgt;
+                        xv = sycl::float4(xv.x() + p0, xv.y() + p1, xv.z() + p2, xv.w() + p3);
+                        *reinterpret_cast<sycl::float4 *>(c.x_w + xo + g * 4) = xv;
+                    } else if (c.add) {
                         const sycl::float4 av = *reinterpret_cast<const sycl::float4 *>(c.add + xo + g * 4);
                         xv = xv + av;
                         *reinterpret_cast<sycl::float4 *>(c.sum + xo + g * 4) = xv;
@@ -178,7 +190,12 @@ template <int WG, int VW, bool COMP, int QK, int KM = 0> void rms_wg(const RmsAr
                     o[0] = xv.x(); o[1] = xv.y(); o[2] = xv.z(); o[3] = xv.w();
                 } else {
                     float xv = c.x[xo + g];
-                    if (c.add) {
+                    if constexpr (HC == 2) {
+                        const float wgt = 2.0f * sigmoid_acc(c.ci[r]);
+                        const float p = c.cb[static_cast<size_t>(r / c.hc) * c.n + g] * wgt;
+                        xv = xv + p;
+                        c.x_w[xo + g] = xv;
+                    } else if (c.add) {
                         xv = xv + c.add[xo + g];
                         c.sum[xo + g] = xv;
                     }
@@ -217,7 +234,7 @@ template <int WG, int VW, bool COMP, int QK, int KM = 0> void rms_wg(const RmsAr
                 float o[VW];
                 for (int e = 0; e < VW; e++) {
                     float f = in[e] * scale;
-                    if (c.w) f *= c.w[g * VW + e];
+                    if (c.w) f *= c.w[wofs + g * VW + e];
                     if (c.post != 1.0f) f *= c.post;
                     if (c.mul) f *= c.mul_silu ? silu_poly(c.mul[yo + g * VW + e]) : c.mul[yo + g * VW + e];
                     o[e] = f;
@@ -1423,6 +1440,67 @@ void sk_hc_norm(const float *x, float *y, const float *w, int n, int hc, int D, 
         p.eps = eps;
         sk_rmsnorm(&p);
     }
+}
+
+// Q4.10h-a: the same norm in ONE launch for all hc streams (row r = token * hc + stream, its weight w + stream * D), and with the quantization of the rows fused (the
+// Q8_0 or Q8_K form of the matrix that reads them: wtype T_Q8_0 or another quantized type), and the combine in front of it.
+static RmsArgs hc_rms_args(const float *x, float *y, const float *w, int n, int hc, int D, float eps) {
+    RmsArgs a = {};
+    a.x = x;
+    a.y = y;
+    a.w = w;
+    a.n = static_cast<uint32_t>(D);
+    a.inner = 1;
+    a.x_outer = a.y_outer = static_cast<uint32_t>(D);
+    a.rows = static_cast<uint32_t>(n) * static_cast<uint32_t>(hc);
+    a.eps = eps;
+    a.post = 1.0f;
+    a.hc = static_cast<uint32_t>(hc);
+    return a;
+}
+
+void sk_hc_norm_one(const float *x, float *y, const float *w, int n, int hc, int D, float eps) {
+    sk_enter("sk_hc_norm_one");
+    if (n <= 0) return;
+    const RmsArgs a = hc_rms_args(x, y, w, n, hc, D, eps);
+    if (rms_can_vec(a) && D % 4 == 0) rms_wg<128, 4, true, 0, 0, 1>(a);
+    else rms_wg<256, 1, true, 0, 0, 1>(a);
+}
+
+static void hc_quant_check(uint32_t wtype, int D) {
+    const int qk = wtype == T_Q8_0 ? 32 : 256;
+    if (D % qk != 0 || D > 2048) die("sycl kernels: the hc norm with quantization takes rows of up to 2048 values in blocks of %d (%d)", qk, D);
+}
+
+void sk_hc_norm_quant(uint32_t wtype, const float *x, float *y, const float *w, int n, int hc, int D, float eps, int8_t *q, float *d) {
+    sk_enter("sk_hc_norm_quant");
+    hc_quant_check(wtype, D);
+    if (n <= 0) return;
+    RmsArgs a = hc_rms_args(x, y, w, n, hc, D, eps);
+    a.q = q;
+    a.dq = d;
+    if (wtype == T_Q8_0) rms_wg<256, 1, true, 32, 0, 1>(a);
+    else rms_wg<256, 1, true, 256, 0, 1>(a);
+}
+
+void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const float *inject, float *y, const float *w, int n, int crop, int hc, int D, float eps, int8_t *q, float *d) {
+    sk_enter("sk_hc_combine_norm");
+    if (crop < 0 || crop > n) die("sycl kernels: the combine and norm with %d rows and a crop of %d", n, crop);
+    if (wtype) hc_quant_check(wtype, D);
+    if (crop > 0) hc_combine_launch(res, block, inject, static_cast<size_t>(crop), static_cast<uint32_t>(hc), static_cast<uint32_t>(D)); // rows before the crop: combined only
+    const int m = n - crop;
+    if (m <= 0) return;
+    float *r = res + static_cast<size_t>(crop) * hc * D;
+    RmsArgs a = hc_rms_args(r, y, w, m, hc, D, eps);
+    a.x_w = r;
+    a.cb = block + static_cast<size_t>(crop) * D;
+    a.ci = inject + static_cast<size_t>(crop) * hc;
+    a.q = q;
+    a.dq = d;
+    if (wtype == T_Q8_0) rms_wg<256, 1, true, 32, 0, 2>(a);
+    else if (wtype) rms_wg<256, 1, true, 256, 0, 2>(a);
+    else if (rms_can_vec(a) && aligned16(a.cb) && D % 4 == 0) rms_wg<128, 4, true, 0, 0, 2>(a);
+    else rms_wg<256, 1, true, 0, 0, 2>(a);
 }
 
 void sk_hc_split(const float *rows, float *lo, float *inject, int n, int R, int n_inject, int hc) {

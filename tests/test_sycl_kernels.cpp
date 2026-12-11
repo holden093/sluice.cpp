@@ -242,8 +242,10 @@ struct bigbufs {
     const void **table;
 };
 
-// As the removed gpu.c: all inputs while n <= 128, else the first and last 16.
-static bool compared(int t, int n) { return n <= 128 || t < 16 || t >= n - 16; }
+// As the removed gpu.c: all inputs while n <= 128, else the first and last 16 (a batch of more than 128 inputs costs the CPU reference one dot product a row and input). g_compare_all: every input
+// (the cases that call check_dense with it set: check_bf16_batch's "all tokens" ones; Q4.10h-a, so that a wrong token in the middle of a batch cannot pass).
+static bool g_compare_all;
+static bool compared(int t, int n) { return g_compare_all || n <= 128 || t < 16 || t >= n - 16; }
 
 static long check_quant_n(uint32_t type, const float *x, int n, int n_in, const int8_t *q, const float *d, uint8_t *cq) {
     long bad = 0;
@@ -1076,6 +1078,17 @@ static int check_bf16_batch(const bigbufs &bb) {
         }
         sy_free(w);
     }
+    // every token compared (no sampling of the first and last 16): batches of more than 128 inputs on a small and a large shape; a wrong result of one token in the middle fails here
+    g_compare_all = true;
+    {
+        uint8_t *w = wide_bf16_weights(2048, 37, 2048 * 11 + 37);
+        for (int n : {256, 512}) ok &= check_dense(bb, "bf16 batch ALL TOKENS 37 x 2048", T_BF16, w, 2048, 37, n);
+        sy_free(w);
+        w = wide_bf16_weights(256, 8192, 256 * 11 + 8192);
+        ok &= check_dense(bb, "bf16 batch ALL TOKENS 8192 x 256", T_BF16, w, 256, 8192, 512);
+        sy_free(w);
+    }
+    g_compare_all = false;
     return ok;
 }
 
@@ -3210,6 +3223,12 @@ int main(int argc, char **argv) {
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_row_lengths(bb);
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_bf16_shapes(bb);
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_bf16_batch(bb);
+    if (getenv("SYCL_CHECK_BF16_ONLY")) { // the BF16 matrix cases alone (the mutants of the all-tokens comparison run this)
+        model_free(m);
+        gguf_close(g);
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     if (getenv("SYCL_CHECK_ROWLEN_ONLY")) {
         model_free(m);
         gguf_close(g);

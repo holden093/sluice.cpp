@@ -94,8 +94,15 @@ void sk_fp_selftest(const float *a, const float *b, float *div, float *sq, float
 
 // ---- Q4.9a: the hyper-connections of qwen4exp (kernels_misc.cpp), the non-matrix parts of model_q4_hc_mix and model_q4_hc_combine (src/model_qwen4.c); the two matrix
 // products between them are sk_mm. A token's residual is hc streams of D floats, [n][hc][D]. Checked by tests/test_sycl_hc.cpp.
-// y = rms_norm(x) * w per stream: the weight is w + s * D for stream s ([hc][D]). One sk_rmsnorm launch a stream.
+// y = rms_norm(x) * w per stream: the weight is w + s * D for stream s ([hc][D]). One sk_rmsnorm launch a stream (the unfused chain; sk_hc_norm_one below is the one-launch kernel).
 void sk_hc_norm(const float *x, float *y, const float *w, int n, int hc, int D, float eps);
+// Q4.10h-a: the same norm in one launch for all hc streams (sk_hc_norm_one); with the quantization of the rows fused, as sk_rmsnorm_quant makes it (sk_hc_norm_quant: wtype T_Q8_0 or another quantized
+// type, q and d laid out as sk_quant_q8_0 / sk_quant_q8_k make them for rows of hc * D values); and the combine fused in front of the norm of the rows that follow (sk_hc_combine_norm): res[n][hc][D] += block
+// * 2 * sigmoid(inject) in place for all n rows (as sk_hc_combine), then y[n - crop][hc][D] = norm of the rows from `crop` on (the rows before it are combined only), y quantized into q and d when
+// wtype is not 0. The norm is bit-equal to sk_hc_norm's. In place on res; inject [n][hc], block [n][D].
+void sk_hc_norm_one(const float *x, float *y, const float *w, int n, int hc, int D, float eps);
+void sk_hc_norm_quant(uint32_t wtype, const float *x, float *y, const float *w, int n, int hc, int D, float eps, int8_t *q, float *d);
+void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const float *inject, float *y, const float *w, int n, int crop, int hc, int D, float eps, int8_t *q, float *d);
 // rows [n][R + n_inject] (the down product) -> lo[n][R] = silu(rows / hc) and inject[n][n_inject] = rows[R ..] / hc (inject may be NULL when n_inject is 0). Bit-exact with the CPU.
 void sk_hc_split(const float *rows, float *lo, float *inject, int n, int R, int n_inject, int hc);
 // mixed[n][D] = mean over the streams of xn * sigmoid(gate), both [n][hc][D].

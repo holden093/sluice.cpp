@@ -25,12 +25,15 @@
 //  R6 the indexer's keys, in the FORCED pass (each layer's output replaced by the CPU's after it, so every layer's input is the CPU's): the raw and pooled keys of every attention layer within
 //     2e-3 of the largest key (F16 rounding) of the CPU's; the indexer selects every cell (the dense case) in both. In the free passes the keys follow the chained residual and are printed.
 //  Passes: FREE with taps (R2 R3 R5 R7), FORCED (taps on l_last and ple_out only: R5 R6, and the BIAS table), FREE without taps and with the delay kernel (R3 R4 R7).
-//     The delay kernel (SLUICE_TEST_Q4_DELAY_ITERS, tests only) is enqueued TWICE in each layer: at the start of the layer, and before its last kernel (the final hc_combine). A CPU read of a
+//     The delay kernel (SLUICE_TEST_Q4_DELAY_ITERS, tests only) is enqueued TWICE in each layer: at the start of the layer, and before its last kernel (the final hc_combine, or its fusion with the next layer's norm since Q4.10h-a). A CPU read of a
 //     device result that skipped its wait reads stale data; the spin at the start of the layer is absorbed by the waits inside it (the router's, the MoE's), so by the end of layer 0 the data
 //     were complete and a missing wait before the n-gram layer was not seen (the first no-wait-before-ple mutant survived); the spin before the last kernel keeps the residual unfinished when the
 //     layer returns. Since Q4.10n the n-gram layer waits for nothing on the device (its rows come from the E-core worker: the sync mutant is in tests/test_sycl_ple.cpp); with SLUICE_PLE_CPU=1 its wait is seen through the outputs. The forced pass sees the indexer's, whose result the dense attention does not use.
 //  R7 work: the last layer's MoE ran on n_output rows; the GPU waited once before each of the indexer's layers of a batch, and not before the n-gram layer (once with SLUICE_PLE_CPU=1).
 //  R8 a context of 2,051 tokens is accepted and one of 2,052 (and 2,060) is refused ("Q4.10") before anything is touched (the position and the token ids of the cells).
+//  Q4.10h-a: which hyper-connection kernels each pass runs depends on its taps (docs/dev/gpu-backend.md): the free pass with taps offers every name and runs the unfused chain, the forced pass (l_last and ple_out)
+//     fuses the combine of the attention block with the FFN mixer's norm, the delay pass (no taps) the whole fused chain. SLUICE_HC_UNFUSED=1 runs all three unfused (the comparison of the step's A/B). A pass whose
+//     taps did not all arrive, or arrived with the wrong size, FAILS and ends there (a missing l_last used to exit 139).
 // A limit is never changed to make a run pass (rule 5 of the reference rules: the first failing layer is compared by stage first).
 // Usage: test_sycl_q4fwd MODEL ORACLE_DIR (only the prompt ids are read from it). Needs a Level Zero GPU and the files (skips with 77 without).
 #include <algorithm>
@@ -209,6 +212,7 @@ struct GpuRun {
     std::vector<Stat> layer; // per layer
     std::vector<char> layer_seen; // per layer: the tap delivered l_last (no data must not pass a limit)
     bool ple_seen = false;        // the tap delivered ple_out
+    int size_bad = 0;             // taps offered with another size than the CPU's tensor (a tap of n - 1 rows): judged as a FAIL, never as a subset
     std::vector<std::vector<float>> diff; // per layer: got - want (the GPU's output minus the CPU's), all rows
     Stat ple;
     int n = 0, n_output = 0;
@@ -230,6 +234,7 @@ static void gpu_tap(void *, const char *name, int il, float *data, int n, int wi
         }
     }
     if (!strcmp(name, "ple_out")) {
+        if ((size_t)n * w != r.ref->ple_out.size()) { r.size_bad++; return; } // the size check l_last has (Q4.10h-a: ple_out compared over the tap's own n x width was a silent subset)
         r.ple_seen = true;
         r.ple = layer_stat(r.ref->ple_out.data(), data, n, w);
         for (size_t i = 0; i < (size_t)n * w; i++) r.ple_bits += memcmp(&data[i], &r.ref->ple_out[i], 4) != 0;
@@ -240,7 +245,7 @@ static void gpu_tap(void *, const char *name, int il, float *data, int n, int wi
         }
     } else if (!strcmp(name, "l_last") && il >= 0) {
         const std::vector<float> &want = r.ref->layers[(size_t)il];
-        if ((size_t)n * w != want.size()) die("l_last of layer %d: %d rows against the CPU's %zu", il, n, want.size() / w);
+        if ((size_t)n * w != want.size()) { r.size_bad++; return; }
         r.layer[(size_t)il] = layer_stat(want.data(), data, n, w);
         r.layer_seen[(size_t)il] = 1;
         if (!r.forced && getenv("SLUICE_Q4F_TRACE")) { // evidence (Q4.10n): the token with the largest 1 - cos at this layer, and the token given in SLUICE_Q4F_TRACE
@@ -452,6 +457,8 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
             long missing = 0;
             for (int il = 0; il < NL; il++) missing += !run.layer_seen[(size_t)il];
             report(what, "R2 the GPU offered l_last of every layer (layers missing)", (double)missing, 0);
+            report(what, "R2 R5 the taps have the CPU's tensor sizes (taps of another size)", (double)run.size_bad, 0);
+            if (!run.ple_seen || missing || run.size_bad) continue; // nothing below can judge a tensor that never arrived whole (it would index what is not there)
         }
         if (pass == FREE_TAPS) {
             for (int il = 0; il < NL; il++) {
@@ -486,7 +493,9 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
             std::vector<float> sum;
             double quad = 0;
             fprintf(stderr, "BIAS %s: per layer, GPU - CPU from the CPU's input (the forced pass)\n", label.c_str());
-            for (int il = 0; il < NL; il++) {
+            const bool bias_ok = free_diff.size() == (size_t)NL; // the free pass's differences (a pass that failed to deliver its taps leaves none)
+            if (!bias_ok) report(what, "BIAS the free pass's differences exist", 1, 0);
+            for (int il = 0; il < NL && bias_ok; il++) {
                 const std::vector<float> &d = run.diff[(size_t)il], &w = clean.layers[(size_t)il];
                 const size_t N = d.size();
                 if (sum.empty()) sum.assign(N, 0.f);

@@ -14,7 +14,7 @@ The experts of a split model may lie in different files, also within one layer (
 
 ## Prefetch and read-ahead
 
-During a GPU prompt batch of at least 1024 tokens (`PREFETCH_MIN_TOKENS`, gpu_sycl.cpp), and only without `--mem-target-gib`, it reads experts ahead while the GPU runs the current layer, without blocking the decoding thread: `ec_prefetch` / `ec_prefetch_ahead` pick the slots and update the tables on the decoding thread, queue the reads (a queue in the cache struct, claimed task by task by the 32 readers) and return; `ec_acquire` waits for the reads of its own layer and the earlier ones (`ec_prefetch_wait` waits for all; `ec_prefetch`, `ec_set_slots`, `ec_flush_frees` and `ec_destroy` call it first), so no table is touched while a reader writes a slot.
+During a GPU prompt batch of at least 1024 tokens (`PREFETCH_MIN_TOKENS` for qwen35moe, `Q4_PREFETCH_MIN_DEFAULT` = 1024 and `SLUICE_Q4_PREFETCH_MIN` for qwen4exp since Q4.10e, both in gpu_sycl.cpp; with or without `--mem-target-gib`: the governor's cache reads ahead as a fixed one does since E5.5), it reads experts ahead while the GPU runs the current layer, without blocking the decoding thread: `ec_prefetch` / `ec_prefetch_ahead` pick the slots and update the tables on the decoding thread, queue the reads (a queue in the cache struct, claimed task by task by the 32 readers) and return; `ec_acquire` waits for the reads of its own layer and the earlier ones (`ec_prefetch_wait` waits for all; `ec_prefetch`, `ec_set_slots`, `ec_flush_frees` and `ec_destroy` call it first), so no table is touched while a reader writes a slot.
 
 Stats `prefetch_seconds` (busy time of the queue, added at a wait) and `prefetch_wait_seconds` (time the decoding thread was blocked).
 
