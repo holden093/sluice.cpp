@@ -80,7 +80,10 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
 
 # Built for this machine only: AVX-VNNI-INT8 and F16C are required.
-add_compile_options(-march=native -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
+# The CPU target of every source. "native" (the default) is the machine that builds. On a machine that lacks AVX-VNNI-INT8 (the CPU kernels need it),
+# build for the target that the tests will run on, for instance -DSLUICE_MARCH=lunarlake, and run the tests under an emulator (docs/dev/build.md).
+set(SLUICE_MARCH "native" CACHE STRING "the value of -march= for every source (native: the machine that builds; lunarlake: for a machine without AVX-VNNI-INT8 that runs the tests under Intel SDE)")
+add_compile_options(-march=${SLUICE_MARCH} -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 
 # Leak and memory-error checks (docs/dev/testing.md): -DSLUICE_SANITIZE=address (or undefined, address,undefined) with
