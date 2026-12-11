@@ -1,6 +1,8 @@
 # The sluice server API
 
-**Draft until E7.** E7 is the planned work that adds the server. Nothing on this page runs in sluice today. E7 implements this page and can change it. Items marked **proposed** are not decided.
+**Draft until E7.** E7 is the planned work that adds the server. There is no server program yet, and the model cannot be used over HTTP today. E7 implements this page and can change it. Items marked **proposed** are not decided.
+
+One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue, the API key, and the [Anthropic API](#anthropic-api): `POST /v1/messages`, token counting and the model list. It does not have `/v1/completions`, `/v1/sluice/cancel`, or the options of a server program.
 
 ## Purpose and scope
 
@@ -9,9 +11,38 @@ This page is the contract between two programs:
 - `sluice-server` keeps one model loaded and answers requests over HTTP. HTTP is the protocol of the web.
 - `sluice-agent` is a coding agent. It sends requests to the server and runs the tools that the model asks for. The server runs no tools.
 
-The binary is still `sluice` today. E7 renames it to `sluice-server`. The project name, the `SLUICE_*` settings and `~/.config/sluice` do not change.
+E7 adds `sluice-server` as a separate program. `sluice` stays as it is. The project name, the `SLUICE_*` settings and `~/.config/sluice` do not change.
 
-The server listens on `127.0.0.1:8080` by default. You can change the host and the port with `--host` and `--port`. `127.0.0.1` is the loopback address: only programs on the same machine can reach it. Another address must be given explicitly. The server then prints a warning if it has no API key. An API key is a secret that a client sends with each request. The server reads it from a file (`--api-key-file`), never from the command line. The client sends it as `Authorization: Bearer KEY`.
+The server listens on `127.0.0.1:8080` by default. You can change the host and the port with `--host` and `--port`. `127.0.0.1` is the loopback address: only programs on the same machine can reach it. Another address must be given explicitly.
+
+### API key
+
+An API key is a secret that a client sends with each request, as `Authorization: Bearer KEY` or as `x-api-key: KEY`. There is none by default. The server will read it from a file (`--api-key-file`), never from the command line.
+
+With a key set, every request on TCP needs it, except `GET /health` and `HEAD /health`. A request without it, or with a wrong one, gets status 401. Every 401 answer has the header `WWW-Authenticate: Bearer`. The Unix socket does not ask for the key: file permissions already decide who can use it.
+
+### Listening on another address
+
+An address that is not loopback lets other machines reach the server. The server prints one warning at start. It refuses to start on such an address without an API key, unless the setting `allow_open_bind` is on. The traffic is not encrypted.
+
+### Unix socket
+
+The server also listens on a Unix socket: a file that programs on the same machine connect to. Its path is `$XDG_RUNTIME_DIR/sluice/server.sock`. Only your user can use it (directory mode 0700, socket mode 0600). It speaks the same HTTP.
+
+### Host names and request targets
+
+On TCP, the `Host` header must name `localhost`, `127.0.0.1` or `[::1]`, with the listening port or no port, or a name in the setting `allowed_hosts`. This stops web pages from reaching the server through your browser. Another name gets status 421. The Unix socket does not check the name.
+
+The request target must be a path, such as `/health`. A full URL (`GET http://localhost/health`) gets status 400.
+
+### Requests from web pages
+
+A web page can send some requests to a server on your machine without asking first. Two rules on TCP stop this:
+
+- A `POST` must have the header `Content-Type: application/json`. A `charset` can follow. Another value, or none, gets status 415. With this header, a browser first asks the server for permission (a CORS preflight). The server never gives it: it sends no `Access-Control-Allow` headers.
+- If a request has an `Origin` header, it must be `http://localhost`, `http://127.0.0.1` or `http://[::1]`, with any port or none, or an `http` origin of a name in `allowed_hosts`. Anything else gets status 403. Programs that are not browsers send no `Origin`.
+
+The Unix socket has neither rule.
 
 ## One model, one conversation
 
@@ -21,36 +52,54 @@ A request that arrives while the server is busy waits in a queue. The queue hold
 
 ### Prompt reuse
 
-A client sends the whole conversation with every request. The server turns the messages, the tools and the thinking level into one text with the chat template (the model's format for a conversation). It then splits the text into tokens (the word pieces that the model reads).
+A client sends the whole conversation with every request. The engine turns the messages, the tools and the thinking level into tokens (the word pieces that the model reads) with the chat template (the model's format for a conversation). The server keeps the **slot**: the tokens that the model's state holds after the last request, that is its prompt and the tokens of its answer. A new request is compared with it **on tokens**, not on JSON, and only the tokens that the slot does not hold are computed. The answer is the same whether the prompt is reused or not. Only the time differs.
 
-A request **extends** the previous conversation when its token list starts with the tokens that the server has already computed. The server then computes only the new tokens.
+**What a hit needs.** The same *state*: the same model, template, number format of the cache and adapter set (the engine puts these into a state key), and the same thinking setting (`enable_thinking` and `reasoning_effort`). A request with another state is a miss: nothing is reused, and the whole prompt is computed. Then the request's tokens must start with the slot's tokens, as far as they are to be reused: a change in an earlier message, in a tool definition or in the white space changes the tokens from there on, and the reuse stops there. **What does not matter:** the sampling settings (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `seed`), `max_tokens`, `stop` and `stream`.
 
-The comparison is on tokens, not on JSON. A change in white space, in a tool definition, in the thinking level or in an earlier message changes the tokens. The model cannot step back to any token. It can only return to a saved point (a checkpoint). So after a change, the server returns to the last checkpoint before the change, or computes the whole prompt again. The answer is the same in all cases. Only the time differs.
+**What a client sees depends on what the engine can do with its state.** It always reuses what is shared, up to the last token (one token is always computed, so that there are logits for the next one):
 
-To get reuse, send earlier assistant messages back exactly as you received them: `content`, `reasoning_content` and `tool_calls` with the same `id` values.
+| The engine can | A request that extends the slot | A request that differs from the slot at some token |
+|---|---|---|
+| only extend its state (`none`) | all of the slot is reused | the whole prompt is computed |
+| cut its state back to any length (`any`) | all of the slot is reused | the state is cut back to the last token that the two share, and the rest is computed |
+| go back only to saved points (`points`) | all of the slot is reused | the state goes back to the last saved point at or before the last shared token, and the rest is computed. With none, the whole prompt is computed |
+
+A prompt that is **identical** to the one before is a request that differs at its last token: with `any`, all but the last token is reused, with `points` the last point (the start of the answer), with `none` nothing. The real Qwen engines are expected to be `points`, with a point at the start of each message: the recurrent state of a DeltaNet layer cannot be cut back to a token, only restored from a snapshot. A request that continues a conversation (the same messages, then new ones) is therefore reused whole by every engine, and one that changes an earlier message is reused up to the message before it. Where a request is cut in the middle of a message, a `points` engine goes back to the start of that message.
+
+To get reuse, send earlier assistant messages back exactly as you received them: `content`, `reasoning_content` and `tool_calls` with the same `id` values. The engine renders the previous answer from the messages, and if its template renders it differently from the tokens that it generated (for example a template that drops the thinking of earlier turns), the prompts differ at that message and the reuse stops there. This is an open question for the Qwen templates; the stand-in's word `stub:render_differs` tests it.
+
+**One slot.** Every request replaces what the slot holds, also one that was cancelled or that failed: the slot holds what the engine really computed, so a retry of a request that was cancelled in the middle of its prompt reuses the part that was done. Two clients that send different conversations in turn therefore find each other's slot: only what the conversations share is reused (the start of the template, a shared system prompt), never the rest. Use one slot for one conversation, or start several servers.
+
+**Usage.** `prompt_tokens` is the whole prompt. `cached_tokens` is the number that the engine says it reused (`prompt_tokens_details.cached_tokens`; in the Messages API `cache_read_input_tokens`, with `input_tokens` the rest). The server takes it from the engine, never from its own plan: an engine that cannot do what the server asked starts over and reports 0. `GET /v1/messages/count_tokens` gives `prompt_tokens` for a request, and `input_tokens + cache_read_input_tokens` of the answer is the same number. `context.used` of the status is the length of the slot while the server is idle.
 
 ## POST /v1/chat/completions
 
-This endpoint follows the OpenAI chat API. The server ignores request fields that it does not know.
+This endpoint follows the OpenAI chat API. The server ignores request fields that it does not know. An optional field with the value `null` is the same as no field. A value of the wrong type or outside its range gets status 400.
 
 ### Request
 
 | Field | Meaning |
 |---|---|
-| `messages` | Required. A list of messages with the role `system`, `user`, `assistant` or `tool`. A `tool` message holds a tool result and has a `tool_call_id`. |
-| `tools` | The functions that the model can ask for, in the OpenAI form (`type: "function"`, `name`, `description`, `parameters`). |
-| `tool_choice` | `"auto"` (default with tools) or `"none"`. **Proposed:** `"required"` and a named function get status 400, because the server cannot force a call. |
+| `messages` | Required. A list of at least one message with the role `system`, `user`, `assistant` or `tool`. `content` is a string, or a list of parts of type `text`, which are joined. An assistant message can leave out `content` if it has `tool_calls` or `reasoning_content`. An assistant message that asked for tools has `tool_calls`, each with an `id`, `type: "function"` (may be left out) and `function` with a `name` and an `arguments` string. A `tool` message holds a tool result and has a `tool_call_id`, which must be the `id` of a call in an earlier assistant message. |
+| `tools` | The functions that the model can ask for, in the OpenAI form: `type: "function"` and a `function` object with a `name`, and optionally a `description` (a string) and `parameters` (a JSON Schema object). Each name can appear once. |
+| `tool_choice` | `"auto"` (default): the model decides. `"none"`: no call, and the model does not see the tools. `"required"`: at least one call; it needs a non-empty `tools`. `{"type": "function", "function": {"name": "NAME"}}`: a call of that function, which must be in `tools`. See Forced calls. |
 | `stream` | `true` sends the answer in pieces as it is made. Default `false`. |
-| `stream_options.include_usage` | `true` adds a last chunk with the usage block. |
-| `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | Sampling settings: how the server picks the next token. `temperature: 0` always picks the most likely one. |
+| `stream_options.include_usage` | `true` adds a last chunk with the usage block and an empty `choices`. Every earlier chunk then has `"usage": null`. Without it, no chunk has `usage`. |
+| `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | Sampling settings: how the server picks the next token. `temperature: 0` always picks the most likely one. Ranges: `temperature` 0 or more; `top_p` and `min_p` 0 to 1; `top_k` a whole number, 0 or more; `presence_penalty` -2 to 2. |
 | `seed` | A number that makes random sampling repeatable. |
-| `max_tokens`, `max_completion_tokens` | The largest number of tokens in the answer. The server also has its own limit. |
+| `max_tokens`, `max_completion_tokens` | The largest number of tokens in the answer, 1 or more. With both, `max_completion_tokens` counts. The server also has its own limit. |
 | `stop` | A string or a list of strings. Generation stops before the first one that appears. |
 | `reasoning_effort` | The thinking level. See below. |
 | `enable_thinking` | `false` turns thinking off. Also read from `chat_template_kwargs`. |
-| `model` | `sluice:NAME` picks the preset NAME (a named set of settings from the model profile). **Proposed:** any other value uses the default settings. A `preset` field does the same. |
+| `model` | Any name is accepted. `sluice:NAME` picks the preset NAME (a named set of settings from the model profile). A `preset` field does the same and counts before `model`. A preset that does not exist, named in either way, gets status 400. See Model names. |
 
 Values in the request override the preset. The preset overrides the server's own settings. A missing value takes the server default. The model profile is the data file that holds the model's chat format and defaults. The Qwen4 profile has `temperature` 1.0, `top_k` 20, `top_p` 0.95, `min_p` 0 and `presence_penalty` 0.
+
+### Model names
+
+There is one model, so a `model` name such as `gpt-4o` or `claude-...` is served by it, with the default settings, on both APIs. A name that begins with `sluice:` is different: it asks for a preset. `sluice:NAME` picks the preset NAME. If there is no such preset, the request gets status 400, and the message lists the presets (`invalid_request`, or `invalid_request_error` on the Anthropic API, also for token counting). Otherwise a mistyped name would run with other settings, and nobody would notice. An unknown `preset` field gets the same answer.
+
+The answers of `/v1/chat/completions` name what was used, as `GET /v1/models` lists it: `sluice` or `sluice:NAME`. The answers of `/v1/messages` repeat the name that the request sent, as Anthropic's API does. There is no setting for further names (aliases) yet.
 
 ### Thinking
 
@@ -64,7 +113,11 @@ The server returns thinking text in `reasoning_content`, apart from `content`. I
 
 The model writes a tool call in its own text format. The profile describes that format. The server parses it and returns OpenAI `tool_calls`. Each call has an `id`, `type: "function"`, and `function` with `name` and `arguments`. `arguments` is a string that holds a JSON object.
 
-**Proposed:** the model writes every argument as plain text. The server keeps it as a string when the tool's schema says `string`. Otherwise the server reads it as JSON, and keeps it as a string if that fails. The client must check the arguments before it runs anything.
+**Proposed** (it belongs to the adapter for the real model, which is not written yet): the model writes every argument as plain text. The server keeps it as a string when the tool's schema says `string`. Otherwise the server reads it as JSON, and keeps it as a string if that fails. The client must check the arguments before it runs anything.
+
+### Forced calls
+
+For `"required"` and a named function, the engine adapter must force the call. It starts the model's answer with the opening text of a tool call in the model's format, taken from the model profile, and for a named function also with its name. The model then writes the rest. This is the duty of the adapter for the real model, planned for E7. Today only the stand-in engine honours the choice.
 
 The client runs the tools. It sends the next request with the assistant message and one `tool` message for each call.
 
@@ -72,7 +125,7 @@ The client runs the tools. It sends the next request with the assistant message 
 
 With `stream: true`, the server uses Server-Sent Events (SSE): one long HTTP answer made of lines that start with `data: `. Each line holds one chunk of JSON. The last line is `data: [DONE]`.
 
-A chunk carries a `delta`, which is the new part only. The delta can hold `role` (first chunk), `reasoning_content`, `content` or `tool_calls`.
+A chunk carries a `delta`, which is the new part only. The first delta is `{"role": "assistant", "content": ""}`. Later deltas hold `reasoning_content`, `content` or `tool_calls`. The last one before the end is empty and has the `finish_reason`.
 
 One chunk with thinking (shown over several lines here; on the wire it is one line):
 
@@ -91,7 +144,7 @@ One chunk with a tool call:
 
 `index` numbers the calls of one answer. The first delta of a call has `id`, `type` and `name`. Later deltas of the same call can hold more `arguments` text. Join the pieces in order. The server can also send a whole call in one delta, so a client must accept both.
 
-If an error happens after the stream starts, the server sends one `data:` line with the error object and closes the stream.
+The stream starts when the first part of the answer exists. An error before that is a normal error answer with its status. If an error happens after the stream starts, the server sends one `data:` line with the error object and ends the stream, without `data: [DONE]`. The server also sends comment lines (they start with `:`) when a stream is silent. A client must skip them.
 
 ### Finish reasons
 
@@ -112,13 +165,142 @@ The usage block is in the body, or in the last chunk when `include_usage` is `tr
 {"prompt_tokens": 4120, "completion_tokens": 85, "total_tokens": 4205, "prompt_tokens_details": {"cached_tokens": 4000}}
 ```
 
-`cached_tokens` is the part of the prompt that the server reused.
+`cached_tokens` is the part of the prompt that the engine reused (see Prompt reuse).
 
 ## Cancel
 
-When the client closes the connection, generation stops within one token and the slot becomes free. A queued request leaves the queue the same way. A prompt that is still being computed stops after the batch (group of tokens) in progress.
+When the client closes the connection, or only its sending side, generation stops within one token and the slot becomes free. A queued request leaves the queue the same way. A prompt that is still being computed stops after the batch (group of tokens) in progress.
 
 **Proposed:** `POST /v1/sluice/cancel` with the body `{"id": "chatcmpl-1"}` stops that request and keeps the connection open. The stream ends with `finish_reason: "cancelled"`. The answer is `{"api_version": 1, "cancelled": true}`, or `false` when no running or queued request has that `id`. A client that only closes the connection needs no endpoint.
+
+## Anthropic API
+
+`POST /v1/messages` follows the [Messages API](https://platform.claude.com/docs/en/api/messages/create) of Anthropic, so that a program made for it can use sluice: for Claude Code, set `ANTHROPIC_BASE_URL` to the server's address. Claude Code and Anthropic's SDKs have not been tried against it.
+
+The server translates the request and uses the same engine, slot, queue, cancel and limits as for `/v1/chat/completions`.
+
+The shapes below follow Anthropic's pages on [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming), [errors](https://platform.claude.com/docs/en/api/errors), [versions](https://platform.claude.com/docs/en/api/versioning) and the [move to version 2026-10-21](https://platform.claude.com/docs/en/api/migration-2026-10-21), on [tool results](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) and [extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking), as read on 2026-12-08.
+
+### Headers
+
+- `anthropic-version` is accepted. No value changes what the server does, and a request without it is served. Each different value is written once to the server's log (not to the status endpoint).
+- The API key: `x-api-key` or `Authorization: Bearer`. One right key is enough. The Unix socket needs none.
+- `anthropic-beta` is accepted and not read.
+- The browser rules (`Content-Type: application/json`, `Origin`) and the `Host` rule apply.
+
+### Request
+
+| Field | Meaning |
+|---|---|
+| `model` | Required, 1 to 256 bytes. The answer repeats it. Any name is served, except `sluice:NAME` of a preset that does not exist (see Model names). |
+| `max_tokens` | Required (not for token counting), 1 or more. (Anthropic also allows 0, which sluice does not.) A value larger than what the context still holds is cut to that: the answer then ends with `max_tokens`, and `usage` shows what was really used. A prompt that does not fit at all gets status 400. |
+| `messages` | Required. Roles `user`, `assistant` or `system`. `content` is a string or a list of blocks, see below. A last message from the assistant is the beginning of the answer (assistant prefix). Two messages of one role in a row are passed on as two. |
+| `system` | A string or a list of `text` blocks. Several blocks are joined with a blank line. |
+| `stream` | `true` for a stream. |
+| `stop_sequences` | A list of non-empty strings. |
+| `temperature`, `top_p`, `top_k` | `temperature` and `top_p` 0 to 1, `top_k` 0 or more. They go to the engine with every `anthropic-version`, also 2026-10-21, which removed them from Anthropic's API. |
+| `thinking` | See Thinking below. |
+| `tools` | Each has a `name`, an `input_schema` (a JSON Schema object) and optionally a `description`. Each name can appear once. An entry with a `type` other than `custom` is one of Anthropic's own tools (such as `web_search_...`, `code_execution_...`, `bash_...`, `text_editor_...` or `computer_...`): sluice leaves it out, writes its type once to the log, and serves the request with the other tools. |
+| `tool_choice` | `{"type": "auto"}` (default), `"any"` (at least one call, needs tools), `"tool"` with a `name` (that tool), or `"none"` (no call, and the model does not see the tools). `disable_parallel_tool_use: true` asks for at most one call. A `tool` choice that names a left-out tool, or `any` when every tool was left out, is treated as `auto`, and this is logged once. |
+| `output_config` | Accepted. No part of it is honoured yet: neither `effort` nor `format`, so a requested output format is not applied. |
+| `metadata`, `cache_control`, `container`, `diagnostics`, `inference_geo`, `service_tier`, `speed` | Accepted and not used. |
+
+### What is ignored and what is refused
+
+sluice is more lenient than Anthropic's server, so that Claude Code and the SDKs keep working when they send something new. It ignores unknown request fields (with or without `anthropic-beta`), unknown headers and versions, and the unused fields in the table. Each unknown field name is written to the server's log once while the server runs: only printable characters, at most 63, and at most 64 names. It refuses a request that is not valid JSON, a known field of the wrong type or out of range, and a missing required field. It also refuses what it cannot do and must not silently leave out, because the answer would then be wrong: content such as images and documents (the message names the block type), and `max_tokens` 0.
+
+### Content blocks in the history
+
+| Role | Block | Meaning |
+|---|---|---|
+| any | `text` | Several text blocks of one message are joined with a blank line. |
+| `assistant` | `tool_use` | An earlier call: `id`, `name`, `input` (an object). |
+| `assistant` | `thinking` | Earlier thinking. Its `signature` is not read or checked. `redacted_thinking` is accepted and dropped. |
+| `user` | `tool_result` | The result of a call: `tool_use_id` (the `id` of an earlier `tool_use`), `content` (a string, `text` blocks, or nothing) and `is_error`. |
+
+The engine gets the results of a user message first, one turn each, then the text of that message. Anthropic asks clients to put results first and directly after the calls; sluice does not check this.
+
+### Assistant prefix (Anthropic calls it prefill)
+
+When the last message is from the assistant, the model continues it. The answer holds only the new part. There is no thinking before an answer that was begun this way. A last assistant message with `tool_use` blocks gets status 400.
+
+(Elsewhere in sluice's documents, "prefill" means reading the prompt. That is not meant here.)
+
+### Thinking
+
+| `thinking` | The model | In the answer |
+|---|---|---|
+| not given | does not think, whatever the server's default is | no `thinking` blocks |
+| `{"type": "enabled", "budget_tokens": N}` | thinks at level `low` (N under 4096), `high` (under 16384) or `xhigh` | `thinking` blocks |
+| `{"type": "adaptive"}` | thinks at the server's default level | `thinking` blocks |
+| `{"type": "disabled"}`, `"between_tools"` or another type | does not think | no `thinking` blocks |
+
+This is Anthropic's meaning of the field. On `/v1/chat/completions` a request that says nothing gets the server's default, as described above.
+
+`budget_tokens` only picks the level: it is not a limit on the number of tokens, and any value of 1 or more is accepted. `display` is not used: the thinking is sent as it is.
+
+The `signature` of a thinking block is a mark made by sluice, such as `sluice-unsigned-...`. It is not Anthropic's signature, and it proves nothing. Do not send a history with these blocks to Anthropic.
+
+### Answer
+
+```json
+{"id": "msg_6934a1000000000001", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+ "content": [{"type": "text", "text": "Hello!"}], "stop_reason": "end_turn", "stop_sequence": null,
+ "usage": {"input_tokens": 12, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 6}}
+```
+
+- `content` is a list of `thinking`, `text` and `tool_use` blocks, in the order the model wrote them. It is empty when the model wrote nothing that is shown.
+- A `tool_use` block has `id` (`toolu_...`), `name` and `input` (an object). If the model wrote an input that is no JSON object, an answer without a stream gets status 500; a streamed one passes the text on as it is. A call cut off by `max_tokens` has the input `{}`.
+- `stop_reason` is `end_turn`, `max_tokens`, `tool_use` or `stop_sequence`. For `stop_sequence`, the field `stop_sequence` holds the string that matched.
+- `cache_read_input_tokens` is the part of the prompt that was reused. `input_tokens` is the rest, so the two add up to the whole prompt. `cache_creation_input_tokens` is always 0.
+- Every answer has a `request-id` header.
+
+### Streamed answer
+
+The events are those of Anthropic, each with an `event:` line and a `data:` line: `message_start`; for each block `content_block_start`, its `content_block_delta` events and `content_block_stop`; then `message_delta` and `message_stop`. One `ping` follows the first `content_block_start`. The deltas are `text_delta`, `thinking_delta` and then one `signature_delta`, or `input_json_delta` (pieces of the input; the first is empty). There is no `data: [DONE]`. An answer without content has no block and no `ping`. `message_start` has the input numbers of `usage`; `message_delta` has all of them, with the final `output_tokens`. The server also sends comment lines when a stream is silent.
+
+A failure after the stream began is an `error` event, and the stream ends without `message_stop`.
+
+### POST /v1/messages/count_tokens
+
+The body is that of `/v1/messages`; `max_tokens` is not needed. The answer is the size of the prompt that this request would make, with its system text, history, tools and thinking setting:
+
+```json
+{"input_tokens": 2095}
+```
+
+It follows [Anthropic's page](https://platform.claude.com/docs/en/api/messages/count_tokens). The engine renders and splits the text, and generates nothing. So counting takes no slot and no place in the queue: it is answered while another request is generating, also when the queue is full. The engine does this work on its own side, so it does not hold up the server: other connections are served and a running stream goes on. At most 8 requests can wait to be counted; the next one gets status 429. A request whose client has left still counts as one of them until the engine is done with it. While the model loads, the answer is status 529. The key, the browser rules and the leniency above apply.
+
+### GET /v1/models
+
+With an `anthropic-version` header, the list has Anthropic's shape ([its page](https://platform.claude.com/docs/en/api/models/list)):
+
+```json
+{"data": [{"type": "model", "id": "sluice", "display_name": "sluice: Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+   "created_at": "2026-12-04T09:00:00Z", "max_input_tokens": 32768}],
+ "first_id": "sluice", "last_id": "sluice", "has_more": false}
+```
+
+The ids are those of the OpenAI list. `created_at` is when the server started. `max_input_tokens` is the context limit. All entries come in one page: `limit`, `before_id` and `after_id` are not used. Errors for such a request have Anthropic's shape. `GET /v1/models/ID` does not exist.
+
+### Errors
+
+```json
+{"type": "error", "error": {"type": "not_found_error", "message": "..."}, "request_id": "req_6934a1000000000002"}
+```
+
+Every error for a path under `/v1/messages`, and for `GET /v1/models` with `anthropic-version`, has this shape, also those that other endpoints would send in the sluice shape.
+
+| Status | `type` |
+|---|---|
+| 400, 405, 408, 415, 421, 431 | `invalid_request_error` |
+| 401 | `authentication_error` |
+| 403 | `permission_error` |
+| 404 | `not_found_error` |
+| 413 | `request_too_large` |
+| 429 (with `Retry-After`) | `rate_limit_error` |
+| 500 | `api_error` |
+| 529 (the model is not loaded yet) | `overloaded_error` |
 
 ## GET /health
 
@@ -135,15 +317,17 @@ The server listens before it loads the model, so that `/health` and the status e
 
 ## GET /v1/models
 
-The list holds the model and one entry for each preset.
+The list holds the model and one entry for each preset. A request with an `anthropic-version` header gets Anthropic's shape instead (see Anthropic API).
 
 ```json
 {"object": "list", "data": [
-  {"id": "sluice", "object": "model", "owned_by": "sluice",
+  {"id": "sluice", "object": "model", "created": 1796515200, "owned_by": "sluice",
    "meta": {"file": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "quantization": "IQ4_XS", "sha256": null, "n_ctx": 32768}},
-  {"id": "sluice:planner", "object": "model", "owned_by": "sluice"}]}
+  {"id": "sluice:planner", "object": "model", "created": 1796515200, "owned_by": "sluice"}]}
 ```
 
+- `created`: when the server started, in seconds since 1970 (not the date of the model file). The same for every entry.
+- `owned_by`: always `sluice`.
 - `file`: the name of the model file (the first file of a split model).
 - `quantization`: the compressed number format of the weights.
 - `sha256`: the checksum of the file, or `null` when the server does not know it. The server does not read the whole file only to compute it.
@@ -152,14 +336,32 @@ The list holds the model and one entry for each preset.
 ## Other endpoints
 
 - `POST /v1/completions`: completes a plain text prompt, without the chat template. For tools that need it.
-- `GET /metrics`: counters in the Prometheus text format (a common format for monitoring): speeds, queue length, cache hit rate, bytes read from the SSD, memory use and requests by status.
+- `GET /metrics`: counters in the Prometheus text format (a common format for monitoring). See below.
+
+## GET /metrics
+
+The same rules as for the other endpoints apply: the browser rules and the API key. The answer is `text/plain; version=0.0.4`.
+
+| Name | Type | Meaning |
+|---|---|---|
+| `sluice_requests_total{endpoint,code}` | counter | Requests answered. `endpoint` is one of the paths on this page, or `other`. `code` is the HTTP status. A request refused before its path was read counts as `other`. A request whose client left before the answer is not counted. A stream counts when it starts. |
+| `sluice_queue_length` | gauge | Requests waiting. |
+| `sluice_active_streams{kind}` | gauge | Open streams: `chat` (a streamed answer) and `events` (status streams). |
+| `sluice_generated_tokens_total` | counter | Tokens generated. |
+| `sluice_prompt_tokens_total` | counter | Prompt tokens. |
+| `sluice_cached_tokens_total` | counter | Prompt tokens that were reused. |
+| `sluice_engine_state{state}` | gauge | 1 for the present state (`starting`, `loading`, `ready`, `busy`, `cache_released`), 0 for the others. |
+
+The token counters grow when a request ends. A request that ends with an error adds nothing.
+
+The values come from the engine. Today that is the stand-in engine. The adapter for the real engine will supply them, and can add speeds, the cache hit rate, bytes read from the SSD and memory use.
 
 ## sluice extensions
 
 These endpoints are under `/v1/sluice/`. Other OpenAI-style servers do not have them. Every answer has `api_version` (now 1). The number rises when a field changes meaning or goes away. A new field does not raise it, so a client must ignore fields that it does not know.
 
 - `GET /v1/sluice/status` returns one JSON object: the state now.
-- `GET /v1/sluice/events` is an SSE stream of the same object. The server sends it once at connect, then when it changes, at most 4 times a second.
+- `GET /v1/sluice/events` is an SSE stream of the same object. The server sends it once at connect, then when it changes, at most 4 times a second. At most 8 such streams can be open. The next one gets status 429.
 
 ### Status fields
 
@@ -173,7 +375,7 @@ The **expert cache** is the memory that holds the most used parts of the model (
 | `state` | text | `starting` (process up, load not begun), `loading`, `ready`, `busy`, or `cache_released` (ready, but the next request first fills the cache again). | E7 |
 | `model.file` | text | Model file name. | Today |
 | `model.quantization` | text | Number format of the weights. | E7 |
-| `context.used` | tokens | Tokens in the conversation slot. | Today |
+| `context.used` | tokens | Tokens in the conversation slot: the last prompt and its answer (see Prompt reuse). While a request runs, the engine's own count. | Today |
 | `context.limit` | tokens | Context limit. | Today |
 | `speed.generation_live` | tokens/s | Speed of the answer in progress. Only while one is made. | Today |
 | `speed.generation_last` | tokens/s | Speed of the last answer. | Today |
@@ -211,9 +413,11 @@ Example:
 
 The numbers in the examples are made up.
 
+**What sluice-agent reads.** It asks `GET /v1/sluice/status` (as HTTP/1.0, so that the answer is not chunked), at most twice a second and normally every 1 to 30 seconds (see [the agent](agent.md), The status), and does not use `/v1/sluice/events`. It reads `state`, `model`, `context`, `speed`, `expert_cache`, `memory`, `gpu`, `thinking`, `drafting` and `queue` as the table gives them, takes a part that is absent as not there, and takes an answer with none of these parts, or status 404, as "this server has no status". Any other failure it calls "status unavailable" in its header. A server that does not know a field is not worse off: it leaves it out, and nothing is made up.
+
 ## Errors
 
-Every error has this shape. It is OpenAI's error object with one more field, `hint`.
+This section is for the other requests: those of the Anthropic API have their own shape (see there). Every error has this shape. It is OpenAI's error object with one more field, `hint`.
 
 ```json
 {"error": {"type": "context_full", "message": "The conversation is longer than the model can read.",
@@ -226,11 +430,16 @@ Every error has this shape. It is OpenAI's error object with one more field, `hi
 |---|---|---|
 | 400 | `invalid_request` | Bad JSON, a missing field or a value that is not allowed. |
 | 400 | `context_full` | The prompt and `max_tokens` do not fit the context. |
-| 401 | `authentication` | The API key is missing or wrong. |
+| 401 | `authentication` | On TCP, the API key is missing or wrong. |
+| 403 | `invalid_request` | On TCP, the `Origin` header names a web page that the server does not take requests from. |
 | 404 | `not_found` | No such endpoint. |
-| 405 | `method_not_allowed` | The endpoint does not take this HTTP method. |
-| 413 | `too_large` | The request body is larger than the limit. |
-| 429 | `busy` | The queue is full. See `Retry-After`. |
+| 405 | `method_not_allowed` | The endpoint does not take this HTTP method. The `Allow` header lists the methods. |
+| 408 | `invalid_request` | The request took too long to arrive (limit: 30 s). |
+| 413 | `too_large` | The request body is larger than the limit (8 MiB). |
+| 415 | `invalid_request` | On TCP, a `POST` without `Content-Type: application/json`. |
+| 421 | `invalid_request` | On TCP, the `Host` header names a host that the server does not answer for. |
+| 429 | `busy` | The queue is full, there are too many connections (limit: 32), too many status streams, or too many requests waiting to be counted. See `Retry-After`. |
+| 431 | `too_large` | The request line and headers are larger than the limit (16 KiB, or more than 64 headers). |
 | 500 | `server_error` | The server failed. Its log has the details. |
 | 503 | `loading` | The model is not loaded yet. |
 
@@ -275,7 +484,6 @@ Start it with `--port 8080` (its own default port is 9931), `--jinja` (on by def
 
 | Question | Recommendation |
 |---|---|
-| Must a server on an address other than loopback have an API key? | Yes: refuse to start without one. The current plan only warns. |
 | Does the server need encryption (TLS)? | No. Put a reverse proxy (a server in front) before it for remote use. |
 | More than one conversation at a time? | Not in version 1. Later, saved conversations on disk can make switching fast without a second slot. |
 | Does the chat template drop the thinking of earlier turns? If so, a new user turn cannot reuse all computed tokens. | E7 measures this with the Qwen4 template. The client sends `reasoning_content` back in every case, and the server decides what to render. |

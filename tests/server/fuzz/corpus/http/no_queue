@@ -1,0 +1,11 @@
+ POST /v1/chat/completions HTTP/1.1
+Host: localhost
+Content-Type: application/json
+Content-Length: 45
+
+{"messages":[{"role":"user","content":"hi"}]}ÿPOST /v1/chat/completions HTTP/1.1
+Host: localhost
+Content-Type: application/json
+Content-Length: 45
+
+{"messages":[{"role":"user","content":"hi"}]}ÿÿÿÿÿÿ

@@ -1,5 +1,17 @@
 cmake_minimum_required(VERSION 3.20)
 
+# Only the engine-independent server core and its tests (no oneAPI, no engine sources): cmake/server_core.cmake.
+option(SLUICE_AGENT "Also build sluice-agent, the coding agent that talks to sluice-server (cmake/agent.cmake)" OFF)
+option(SLUICE_SERVER_CORE_ONLY "Build only the server core (src/server/) and its tests, without the engine" OFF)
+if(SLUICE_SERVER_CORE_ONLY)
+    project(sluice C)
+    include(cmake/server_core.cmake)
+    if(SLUICE_AGENT)
+        include(cmake/agent.cmake)
+    endif()
+    return()
+endif()
+
 # sluice is a SYCL / Level Zero program: a plain configure builds the SYCL backend (the default GPU path) and needs the
 # oneAPI DPC++ compiler (icpx), the Level Zero loader and UMF. -DSLUICE_SYCL=OFF builds a CPU-only sluice (no oneAPI).
 option(SLUICE_SYCL "Build the SYCL GPU backend (needs the oneAPI icpx, Level Zero and UMF); OFF builds a CPU-only sluice" ON)
@@ -520,3 +532,7 @@ include(cmake/q4_9d.cmake)
 
 # Q4.9e: the GPU variants of the Qwen4 reference tests (cmake/q4_9e.cmake).
 include(cmake/q4_9e.cmake)
+
+if(SLUICE_AGENT)
+    include(cmake/agent.cmake)
+endif()

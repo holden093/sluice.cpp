@@ -1,0 +1,1 @@
+{"model":"sluice:coder","system":"s","messages":[{"role":"user","content":"count me"}],"tools":[{"name":"f","input_schema":{}}],"thinking":{"type":"adaptive"}}

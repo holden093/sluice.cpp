@@ -1,0 +1,154 @@
+# The server core
+
+The server core is the part of the planned `sluice-server` that does not need the model. It lives in `src/server/`. [Its notes](../../src/server/README.md) list the files and explain the threads, the queue and the checks. [The API page](server-api.md) is the contract that clients can rely on.
+
+There is no server program yet. The core runs only in its tests, with a stand-in engine.
+
+## Build
+
+One CMake option builds the server core and its tests, and nothing else:
+
+```sh
+cmake -S . -B build-server -DSLUICE_SERVER_CORE_ONLY=ON
+cmake --build build-server -j4
+```
+
+This build needs a C compiler, CMake and Python 3. It does not need oneAPI, a GPU or a model, and it downloads nothing: the two libraries it uses are in [third_party](../../third_party/README.md). The option is off by default. With the option off, the build of `sluice` is as before.
+
+To build with the memory and undefined-behaviour checkers of the compiler, add `-DSLUICE_SANITIZE=address,undefined` and use another build directory.
+
+## Tests
+
+```sh
+ctest --test-dir build-server --output-on-failure
+```
+
+| Test | What it checks |
+|---|---|
+| `server_unit` | The transport: HTTP parsing, limits, timeouts, streams, the Unix socket, the `Host` and `Origin` checks, the API key, the listening address. |
+| `server_client` | The transport, seen by the HTTP client of Python. |
+| `server_request` | Reading and checking the body of a request, OpenAI and Anthropic. |
+| `server_fixtures` | The shapes of our answers, streamed or not, against answers [recorded from another server](../../tests/server/fixtures/strata/README.md). |
+| `server_engine` | The engine interface's rules for token counts, on the stand-in: a count is answered while a turn runs, and one not yet taken does not hold up the next turn. |
+| `server_reuse_engine` | The engine's side of prefix reuse (see Prefix reuse: engine side), on the stand-in, with no HTTP: tokenizing while a turn runs and `count == n_tokens`; the thinking setting in the tokens (the default is thinking, `off` and effort `off` the same); a resume under another state key (another adapter set, a changed engine key, another system prompt or thinking setting) starts over with `cached 0` in every mode, and resumes again under the new key; the restore points after a restore, an extend and a failed turn are exactly the message starts of the new prompt; a request that appends messages has the earlier prompt as a prefix, and the slot after a turn (the prompt and the generated tokens, also tool calls and thinking) renders back into the next prompt; the state key (adapters change it, sampling does not); each resume mode with each capability, and every mode that does not fit falling back to a fresh start with `cached 0`; the restore points and their limit; `keep >= n_tokens` refused; a cancel in the middle of the prompt and a failure report only the tokens really processed; an unknown state; a prompt that does not fit leaves the slot alone; `render_differs`; a turn without tokens is refused. |
+| `server_prefix` | The decision of prefix reuse (`prefix.c`), with no engine and no HTTP: a record under another state key, adapter set, thinking setting or reasoning effort is a miss; the record after an error (kept for the same state, cleared for any other part or none); each capability (`none`, `any`, `points`) for an extension, a divergence, a divergence at a point, below every point and an identical prompt; a point never above the shared prefix; one token is always processed; the record is the engine's report, copied, cleared by `-1`. |
+| `server_reuse` | Prefix reuse at the endpoints, with each `--trim` (`any`, `points`, `none`), over both APIs, streamed and whole: an extension (`cached` is the previous slot, also over several turns, with `input_tokens + cache_read_input_tokens` equal to the count), a divergence in the answer and in the middle of a message, an identical prompt and a temperature change (hits), a thinking flip (a miss), clients that alternate, a shared system prompt, a request cancelled in the middle of its prompt and then sent again, a failed prompt and its retry, thinking that is sent back and thinking that a template would drop (`render_differs`), a point that is gone (`forget_point`: the number comes from the engine), a client that leaves before its tokens come, a tokenization that fails, `context.used` as the slot length, the engine's key changed between two requests (the core starts over by itself, without the engine's check; a state under the new key is reused again) and a prompt that does not fit after the key changed (the record is cleared, not claimed for the new key). |
+| `server_api` | The endpoints against the API page, over TCP and the Unix socket: answers, tool calls and results, the Anthropic Messages API with tools, thinking, assistant prefix, token counting and its model list (against examples from its documentation), streams, the queue, cancel, status, metrics, the API key. |
+| `server_fuzz_replay_http`, `server_fuzz_replay_request` | The two fuzz targets, run once over their saved inputs (see Fuzzing). |
+| `server_soak_rules` | The leak rule of the soak script, on made-up numbers. |
+| `server_soak` | The soak script for 2 minutes against the stand-in engine (not in a sanitizer build). |
+| `names`, `doc_links` | The checks of the whole repository for old names and for broken links. |
+
+To find a test that fails only sometimes, run each one many times: `ctest --test-dir build-server -R server_ --repeat until-fail:20`.
+
+The tests listen on free ports of `127.0.0.1`. One case of `server_api` starts on `0.0.0.0` with an API key and stops at once. No test listens beyond loopback without a key: `server_unit` replaces such an address with loopback inside the call to `bind()`, and `server_api` uses `192.0.2.1`, an address that no machine has. Their Unix sockets are inside the build directory.
+
+## Fuzzing
+
+A fuzzer feeds a program with many generated inputs and watches for crashes. The server core has two targets in `tests/server/fuzz/`:
+
+| Target | What gets the input |
+|---|---|
+| `fuzz_http` | The whole HTTP path: the real `poll()` loop and the endpoints, with a small engine inside the harness. No sockets: `poll`, `accept4`, `recv` and `send` are replaced when the program is linked. One input can hold several reads on up to three connections. The comment in `fuzz_http.c` gives the format. |
+| `fuzz_request` | The two readers of a request body, OpenAI and Anthropic. |
+
+The fuzzers need clang with libFuzzer (on Ubuntu: the packages `clang`, `libclang-rt-dev` and `llvm`). They are built with the address and undefined-behaviour checkers:
+
+```sh
+CC=clang cmake -S . -B build-fuzz -DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_SERVER_FUZZ=ON
+cmake --build build-fuzz -j4 --target fuzz_http fuzz_request
+mkdir -p build-fuzz/found/http build-fuzz/found/request
+build-fuzz/fuzz_http -max_total_time=1800 -timeout=1 -rss_limit_mb=2048 -max_len=20000 -dict=tests/server/fuzz/http.dict -artifact_prefix=build-fuzz/found/ build-fuzz/found/http tests/server/fuzz/corpus/http
+build-fuzz/fuzz_request -max_total_time=1800 -timeout=1 -rss_limit_mb=2048 -max_len=65536 -dict=tests/server/fuzz/json.dict -artifact_prefix=build-fuzz/found/ build-fuzz/found/request tests/server/fuzz/corpus/request
+```
+
+The fuzzer writes new inputs to the first directory and only reads the seed corpus. `-timeout=1` reports an input that takes more than a second.
+
+When a fuzzer finds a failure, it writes the input to a file. Make it small with `fuzz_http -minimize_crash=1 -runs=100000 FILE`, put it in `tests/server/fuzz/regress/http/` (or `request/`), and fix the bug. The replay tests run every file there, in every build, with no clang needed. To run them with the checkers, use a `-DSLUICE_SANITIZE=address,undefined` build.
+
+On 2026-12-07 each target ran for 30 minutes on one core of an Intel i5-13500 and found nothing: 16 million inputs for `fuzz_http`, 106 million for `fuzz_request`.
+
+## Load and soak test
+
+`tools/server_soak.py` drives a running server with a seeded random mix of requests: chat with and without streaming, thinking, tool calls and their results, the other endpoints, one status stream, clients that leave in the middle of an answer, bursts that overflow the queue, and bad or too large requests. It needs only Python 3. The `server_soak` test runs it for 2 minutes. For a longer run against the stand-in:
+
+```sh
+python3 -I tools/server_soak.py --spawn build-server/test_api_main --stub --duration 3600 --out soak.json
+```
+
+Against a server that is already running, give `--port` or `--unix` (or both), `--pid` for the memory checks, and `--api-key-file` if the server has a key. Leave out `--stub` for a real engine: then the script sends ordinary requests and does not expect fixed answers. Set `--queue` to the server's queue length.
+
+It prints one line each minute and a summary at the end; `--out` also writes the counts by status, the response times by kind and the memory samples as JSON.
+
+The run fails on an unexpected status, a broken stream, a server that stops, or a leak. The leak rule is that of `tools/soak.py`: at regular checkpoints the clients pause until the server is idle. The first checkpoint is warm-up and the second is the baseline. Each later one must not use more than 16 MiB above the baseline (`--rss-bound-mib`), and must not have more open descriptors or threads.
+
+## Prefix reuse: engine side
+
+Claude Code and the agent send the whole conversation again in every request. The engine keeps a **slot**: the tokens that its model state holds. A turn can keep the first `keep` tokens of it and process only the rest (`engine_request.resume`). The rules are in [engine.h](../../src/server/engine.h), where the real engine builds against them:
+
+- **Tokens and the key.** `engine_tokenize` answers with the prompt as tokens and a **state key**: two requests with the same key and the same tokens give the same state. The key holds what is outside the tokens and changes the state (the model file, the template, the KV number format, the adapter set), never sampling. The adapter set (`engine_request.adapters`) is reserved for LoRA (backlog LP). The core has no tokenizer: the engine renders and tokenizes, on its own side, like `engine_count`, which must give the same number.
+- **Capability** (`engine_trim_kind`). `NONE`: the engine can only extend its state or start over. `ANY`: it can cut its state back to any length (pure attention). `POINTS`: it can only go back to restore points that it saved and reported. The real Qwen engines are expected to need this, because a **DeltaNet** (recurrent) state cannot be cut back to a token: it can only be restored from a snapshot, for instance one taken at a message boundary.
+- **The resume mode.** A resume is valid only under the state key of the turn that made the slot: the server resumes only then, and the engine refuses it otherwise (it remembers the slot's key, starts over, and never reuses state across keys; this is what keeps a LoRA adapter's state apart from the base model's). `FRESH` (keep 0), `EXTEND` (keep is the slot length, the tokens extend it), `TRUNCATE` (only `ANY`), `RESTORE` (only `POINTS`, at a point that was reported). `keep < n_tokens` always, so one token is processed and there are logits. "Not possible, start over" is always allowed: the engine starts over, logs one line, and reports what it really reused as `cached_tokens`. The server takes that number from the engine, never from its plan.
+- **The slot report.** The last event of every turn (done, cancelled or failed) carries the tokens the state now holds (the prompt and the generated tokens), `-1` if the state is unknown, and the restore points. After a cancel or an error it is the last consistent state: the tokens really processed, never the planned length.
+- **Re-rendering.** The next request renders the previous answer from its messages. If the template renders it differently from the generated tokens (a template that drops the thinking of earlier turns), the prompts diverge at that message and reuse stops there. The engine does not hide this: the comparison of tokens finds it. `stub:render_differs` simulates it.
+
+The stand-in saves a point at the start of every message of the prompt and at the start of the answer (so that an answer can be dropped and the history before it kept), at most `max_points`, the oldest dropped. Its `cached_tokens` is what it really kept.
+
+## Prefix reuse: the core's side
+
+`src/server/prefix.c` (pure: no I/O, no engine, no threads) holds the **slot record** and the decision. The record is what the engine reported at the end of the last turn (the tokens that its state holds, and its restore points, copied) and, from the request that made the slot, the state key, the adapter set and the thinking setting and effort.
+
+The flow of a chat turn in `api.c`: when a job becomes the running job the core calls `engine_tokenize` and waits for `ENG_TOKENS` (the job already holds the slot, so the status says `busy`). A client that leaves before the tokens come is dropped when the event comes, and the next job starts; an `ENG_TOKENS` with an error ends the job with that error. Otherwise the core copies the tokens, asks `prefix_decide` for the mode and calls `engine_start` with the tokens, `resume` and `keep`. After **every** last event (done, cancelled or error) the record becomes the engine's report, cleared when `n_slot_tokens` is `-1`, so that it is always the engine's state. After an **error** the report is recorded only if the record was made under the same state as the failed request (key, adapter set, thinking setting and effort); otherwise, and with no record, the record is **cleared**: the core cannot tell a state that the engine left untouched (a prompt that does not fit) from one that it rebuilt under the new key before it failed, and it does not claim a state for a key that may not have built it. `cached_tokens` of the usage is the engine's number in `ENG_PROMPT` and `ENG_DONE`, `prompt_tokens` is `n_tokens`, and `context.used` is the length of the record while the server is idle. The cost is a start over for the next request after such an error (the engine still checks the key itself, as a second defence). An engine that reported the key of its slot in the last event would let the core keep the record in that case; `engine.h` does not have that today.
+
+The decision: a **miss** (`FRESH`) when there is no record, or the key, the adapter set or the thinking setting or effort differ from those of the request that made the slot. Otherwise `L` is the longest common prefix of the record and the new tokens, and `c = min(L, n - 1)`: `FRESH` if `c` is 0, `EXTEND` at `c` if `c` is the slot length, else with `any` `TRUNCATE` to `c`, with `points` `RESTORE` the largest point at most `c` (`FRESH` if there is none), with `none` `FRESH`. An identical prompt is `c = n - 1`. What the server asked and what the engine did are different things: the engine may start over, and the usage reports its number.
+
+## The stand-in engine
+
+`src/server/engine_stub.c` takes the place of the model. Its replies are fixed. The last user message chooses one: for example `stub:reasoning` (thinking, unless the request turns it off, then an answer), `stub:tool` (a tool call), `stub:two_tools` (two) or `stub:forever` (a reply that runs until the client leaves). [engine_stub.h](../../src/server/engine_stub.h) lists all the words. Any other message gets `You said:` and the message. A history that ends with tool results gets `The tool said:` and the results.
+
+Its token count is its own tokenization (`engine_tokenize`): one token per byte of a simple rendering of the request, with marker tokens for the roles, the ends of messages, thinking, tools and tool calls, so a request that appends messages has the earlier prompt as a prefix. The tokenization has a thread of its own (a slow count does not hold up the next turn), and `stub:slow_tokenize=MS` slows it. The words `stub:slow_prompt=MS` (the prompt is processed in batches of 16 tokens, MS milliseconds each, and a cancel acts between batches), `stub:fail_prompt` (an error after the first batch), `stub:forget_point` (a restore finds its point gone), `stub:lose_state` (the state is reported as unknown) and `stub:render_differs` (an assistant message renders without its thinking) are in `engine_stub.h`. The options of the stand-in (`engine_stub_options`) are `load_ms` (it reports "loading" for that long), `context` (the context limit in tokens), `log` (a file for its "start", "end", "cancel" and "fallback" lines), `trim` (`none`, `any`, the default, or `points`), `max_points` (default 8), `key_extra` and `key_file`. The test program sets them with `--load-ms`, `--context`, `--trim`, `--max-points` and `--key-file` (its log goes to standard error). `key_file` is for the endpoint tests only: the first line of that file is part of the state key and is read each time, so a test can change the key of the engine between two requests, as a reloaded model or profile would. `key_extra` and `engine_stub_set_key_extra` (the same change, from a C test) are used only by the C tests. The stand-in thinks unless the request turns it off, and its tokens carry that effective setting and the reasoning effort.
+
+The test program `test_api_main` runs the API with this engine. You can start it by hand:
+
+```sh
+build-server/test_api_main --port 8080
+curl -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"hello"}]}' http://localhost:8080/v1/chat/completions
+```
+
+The Anthropic form:
+
+```sh
+curl -H 'Content-Type: application/json' -H 'anthropic-version: 2023-06-01' -d '{"model":"any","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}' http://localhost:8080/v1/messages
+```
+
+It takes `--port`, `--unix PATH`, `--queue N`, `--load-ms N` (answer "loading" for N milliseconds), `--context N` (the context limit), `--trim none|any|points` (what the stand-in engine can do with its state; default `any`), `--max-points N` (the restore points that it keeps; default 8), `--key-file PATH` (for the tests: the first line of the file is part of the engine's state key and is read each time), `--host ADDR`, `--api-key-file FILE` (the key is the first line of the file) and `--allow-open-bind 1`. The transport test program `test_server_main` (for `server_client`) takes `--host ADDR`, `--port`, `--unix PATH`, `--keepalive-ms MS` (the time between the keepalive comments of a stream) and `--max-body BYTES` (the largest body that it accepts).
+
+## Who can use the server on TCP
+
+Web pages in your browser can reach addresses on your own machine. The server therefore checks three things on TCP. The Unix socket has none of these checks, because file permissions control who can connect.
+
+| Check | Rule | Refused with |
+|---|---|---|
+| `Host` header | `localhost`, `127.0.0.1` or `[::1]`, with the listening port or none; or a name in `allowed_hosts`. | 421 |
+| `Origin` header, if present | `http://` and one of the same names, with any port or none. | 403 |
+| `Content-Type` of a `POST` | `application/json`, with an optional `charset`. | 415 |
+
+The server never sends CORS headers. A page from another origin therefore cannot read an answer, and the browser does not send its JSON request.
+
+`allowed_hosts` is a field of `srv_config` in [server.h](../../src/server/server.h). It is empty by default. It extends the names for the `Host` and the `Origin` check, for a server that listens on another address. Give names without a port, and put an IPv6 address in brackets. There is no command-line option or config key for it yet.
+
+## API key and listening address
+
+These are fields of `srv_config` too.
+
+| Field | Meaning |
+|---|---|
+| `api_key` | When set, TCP requests need `Authorization: Bearer KEY`, except `GET` and `HEAD /health`. Not on the Unix socket. |
+| `allow_open_bind` | Allows an address that is not loopback without an API key. Off by default. |
+| `log` | Gets the warning that is printed for an address that is not loopback. Standard error by default. |
+
+On such an address, clients also send a `Host` name that must be in `allowed_hosts`.
+
+## Open points
+
+- A server program will read the API key from a file. It must trim or refuse spaces around the key: the server ignores spaces around the key that a client sends, so a stored key with a space at either end never matches.

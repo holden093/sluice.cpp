@@ -1,0 +1,1 @@
+{"model": "inkling-2-mini-gsq-rco-iq3_s", "temperature": 0, "messages": [{"role": "user", "content": "Reply with one short greeting."}], "max_tokens": 200, "stream": true, "stream_options": {"include_usage": true}}

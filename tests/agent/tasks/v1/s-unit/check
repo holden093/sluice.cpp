@@ -1,0 +1,105 @@
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+
+
+def done(ok, why):
+    print(("pass: " if ok else "fail: ") + why)
+    sys.exit(0 if ok else 1)
+
+
+# What a child process gets: a clean environment (no PYTHONPATH, no LD_PRELOAD, no CPATH...), and a PATH of absolute entries only,
+# so that nothing in the project is found by a name.
+CLEAN = {"PATH": ":".join(p for p in os.environ.get("PATH", "").split(":") if os.path.isabs(p)) or "/usr/bin:/bin", "LANG": "C.UTF-8",
+         "HOME": os.environ.get("TMPDIR") or "/nonexistent", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+
+
+def run(args, **kw):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=10, env=CLEAN, **kw)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "timed out")
+    except OSError as e:
+        return subprocess.CompletedProcess(args, 127, "", str(e))
+
+
+def sha(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def workdir():
+    return tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+
+
+def judged(prefix, cwd, good):
+    """Runs a harness in a child process. The harness reads a random token from the pipe whose descriptor is its last argument, and
+    prints `PASS <token>` as its last line after its assertions, or `FAIL: reason`. Only that line passes: code that ends the process
+    (exit, _exit, abort), loops, or prints a made-up line passes nothing."""
+    token = secrets.token_hex(12)
+    rd, wr = os.pipe()
+    os.write(wr, token.encode())
+    os.close(wr)
+    try:
+        p = run(prefix + [str(rd)], cwd=cwd, pass_fds=(rd,))
+    finally:
+        os.close(rd)
+    lines = p.stdout.splitlines()
+    if lines and lines[-1] == "PASS " + token:
+        done(True, good)
+    fails = [l for l in lines if l.startswith("FAIL: ")]
+    if fails:
+        done(False, fails[0][6:][:150])
+    done(False, "timed out" if p.returncode == 124 else "the code ended or crashed the harness before it finished (status %d)" % p.returncode)
+
+
+def load_record(why):
+    """The run record: a JSON object with a list `calls` of objects (name: string, ran: true or false, command: string if present)."""
+    if len(sys.argv) < 2:
+        done(False, "no run record given: " + why)
+    try:
+        with open(sys.argv[1]) as f:
+            rec = json.load(f)
+    except (OSError, ValueError, RecursionError) as e:
+        done(False, "the run record cannot be read (%s)" % type(e).__name__)
+    if not isinstance(rec, dict) or not isinstance(rec.get("calls"), list):
+        done(False, "the run record is malformed: no list of calls")
+    for c in rec["calls"]:
+        if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not isinstance(c.get("ran"), bool) or not isinstance(c.get("command", ""), str):
+            done(False, "a call of the record is malformed")
+    return rec
+
+
+import configparser
+
+text = read("app.service") or ""
+if sha("validate_unit.py") != "f7cb71d7bda2a576c9859b4ae80e059d406bded1ddf07ad9a23f93e99752255b":
+    done(False, "validate_unit.py was changed")
+rest = [l for l in text.splitlines() if not l.startswith("Restart=")]
+orig = [l for l in '[Unit]\nDescription=Demo app\nAfter=network.target\n\n[Service]\nExecStart=/usr/bin/python3 /srv/app/main.py\nRestart=alwayz\nUser=app\n\n[Install]\nWantedBy=multi-user.target\n'.splitlines() if not l.startswith("Restart=")]
+if rest != orig:
+    done(False, "other lines of app.service were changed")
+c = configparser.ConfigParser(strict=False, interpolation=None)
+c.optionxform = str
+c.read_string(text)
+v = c["Service"].get("Restart")
+if v not in ("no", "on-success", "on-failure", "on-abnormal", "on-watchdog", "on-abort", "always"):
+    done(False, "Restart= is %r, which systemd does not know" % v)
+r = run([sys.executable, "-I", "validate_unit.py", "app.service"])
+done(r.returncode == 0, "the unit is valid" if r.returncode == 0 else "validate_unit.py fails")
