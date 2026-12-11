@@ -61,6 +61,14 @@ Results: a timestamped directory under the script's results root (`--results DIR
 
 `tools/idx_sets.cpp REF_PREFIX 512 4 (REF2_PREFIX | sluice:FILE)...` compares the blocks the qwen4exp indexer picks: the reference's from its `indexer_score` dumps (`std::partial_sort` of each score row), sluice's from `SLUICE_TEST_DUMP_IDX`; it prints the share of identical sets and the mean and minimum overlap per source and layer. Used by `tests/test_q4_forward.sh` mode `8k` ([testing.md](testing.md)).
 
+## tools/tiny/ (Q4T)
+
+The generator of the tiny Qwen4 set that `q4_tiny` reads ([testing.md](testing.md#qwen4-tiny-q4t): what the model is, what it checks and cannot, the GPU checks to come). `make_tiny.sh DIR LLAMA_CPP_DIR [PYTHON]` runs the steps; the parts:
+- `q4tiny.py weights OUT --corpus FILE`: the seeded random weights (BF16 values) as a checkpoint directory with the real tensor names and a tiny BPE tokenizer; `q4tiny.py oracle OUT [--experts-from GGUF] [--noise-seed N --noise-rel R --follow DIR]`: the float32 oracle (transformers' `Qwen4MoeTextModel`, plus the MTP head written from llama.cpp's graph) on the four sequences, with `stats.txt` (routing entropy, selection and gate statistics per layer) and `meta.json` (seed, versions). `--experts-from` takes the routed experts from a quantized file; `--noise-seed` makes a noise sample of the oracle itself (F16 indexer keys and a relative noise on every layer's input: a tool for the study of a limit; `q4_tiny` does not use it, its noise is llama.cpp's three builds).
+- `q4tiny.py oracle` also takes `--float-inputs` (the plain float32 oracle: no BF16 rounding of the products' inputs, no quantization of the experts' inputs), `--light` (only the files the test reads) and, for a noise sample, `--noise-seed N --noise-rel R --follow DIR` (default R 5e-5, uncalibrated). `tools/ref_compare.cpp` has `--median-only` (with `--layers-only`: judge only each layer's median deviation).
+- `convert_tiny.py LLAMA_CPP_DIR HF_DIR OUT.gguf f32|bf16`: llama.cpp's converter with the pre-tokenizer name set.
+- `iq_mix.txt`: the expert types of `tiny-iq.gguf` for `llama-quantize --tensor-type-file`.
+
 ## bf16_bench.cpp and q4_profile.cpp (Q4.10b-a)
 
 Two measurement tools of the SYCL build (`tools/sycl/`, CMake targets `bf16_bench` and `q4_profile`; no engine change; the results and the logs are in `docs/roadmap/epic-evidence/Q4/10b-a/`, with `report.md` and `numbers.md`).
