@@ -6,6 +6,7 @@ option(SLUICE_SERVER_CORE_ONLY "Build only the server core (src/server/) and its
 if(SLUICE_SERVER_CORE_ONLY)
     project(sluice C)
     include(cmake/server_core.cmake)
+    include(cmake/fuzz_parsers.cmake)
     if(SLUICE_AGENT)
         include(cmake/agent.cmake)
     endif()

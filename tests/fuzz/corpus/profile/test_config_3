@@ -1,0 +1,5 @@
+model = /m/model.gguf
+preset = bare
+temp = 0.33
+cache_mib = 4096
+ctx = 4096

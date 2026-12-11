@@ -1,0 +1,6 @@
+
+device = gpu
+tools =ask
+tools_max_calls = 7
+[model r]
+tools =ask

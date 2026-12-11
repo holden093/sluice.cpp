@@ -1,0 +1,6 @@
+# plain: applies when no preset is chosen (and to keys no chosen preset sets)
+top_k = 40
+# changes the coder preset for this model only
+[preset coder]
+temp = 0.5
+top_k = 40

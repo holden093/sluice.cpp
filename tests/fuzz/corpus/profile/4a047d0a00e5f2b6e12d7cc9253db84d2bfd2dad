@@ -1,0 +1,11 @@
+[model F]
+temp=0
+ctx=4
+[model 2]
+temp=0
+top_k=7
+ctx=4
+[model -]
+temp=0
+top_k=7
+ctx=8

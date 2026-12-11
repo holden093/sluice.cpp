@@ -1,0 +1,10 @@
+# ~/.config/sluice/config
+model = ~/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+preset = coder
+cache_mib = 6144
+ctx = 32768
+tools = ask
+tui_mouse = off
+
+[model Qwen3.6-35B-A3B]
+temp = 0.5

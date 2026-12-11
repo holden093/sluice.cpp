@@ -1,0 +1,7 @@
+model = /m/model.gguf
+cache_mib = 4096
+ctx = 2048
+batch = 512
+threads = 3
+device = cpu
+mem_target_gib = 12

@@ -1,0 +1,8 @@
+valid Ã© then lone continuation € then lead Ã at end of word
+ff fe: ÿş and more
+overlong: À€ Á¿ à€€ ğ€€€
+truncated: â‚ ğŸ˜ ğŸ x
+too big: ô€€ øˆ€€€ ü„€€€€
+surrogate: í € í¿¿
+mixed: aÿbşcÃ(dâ‚(e
+end:Ã

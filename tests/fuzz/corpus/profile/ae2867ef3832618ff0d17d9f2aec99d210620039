@@ -1,0 +1,3 @@
+[model B]
+device=cpu
+tools=ask

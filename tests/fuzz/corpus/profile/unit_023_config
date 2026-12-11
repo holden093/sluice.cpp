@@ -1,0 +1,4 @@
+top_k = 30
+draft_max = 2
+[preset p]
+top_p = 0.85

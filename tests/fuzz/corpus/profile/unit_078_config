@@ -1,0 +1,4 @@
+temp = 0.45
+top_k = 9
+draft_max = 5
+top_p = 0.5

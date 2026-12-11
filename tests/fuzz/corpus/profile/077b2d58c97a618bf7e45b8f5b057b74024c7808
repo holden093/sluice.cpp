@@ -1,0 +1,9 @@
+ctx=8
+device =cpu
+tools =off
+[model F]
+device=cpu
+tools= ask
+[model 2]
+device =cpu
+tools=s
