@@ -2,7 +2,7 @@
 
 Status: in progress. The model runs on the CPU (`--cpu`), with the sparse-attention indexer and the MTP head. The Unsloth file matches the llama.cpp reference on prompts of 37, 1,314, 8,192 and 20,000 tokens (Q4.6). It also runs on the GPU (the default, since Q4.9e; the MTP head and contexts over 2,051 tokens are refused there until later steps, see below).
 
-Architecture name in the GGUF file: `qwen4exp`. Unsloth's files are two parts: part 1 holds the model and the tokenizer, part 2 the n-gram table (a separate table file can stand in for it, `--ngram-table`). ggml-org's Q8_0 is three parts: part 1 the tokenizer, parts 2 and 3 the weights, with the table in part 2. antirez's file is one file with the table inside. The checksums are in [supported files](supported-files.md).
+Architecture name in the GGUF file: `qwen4exp`. Unsloth's files are two parts: part 1 holds the model and the tokenizer, part 2 the n-gram table (a separate table file can stand in for it, `--ngram-table`; DASLab's GSQ-RCO files have no part 2 at all and need one). ggml-org's Q8_0 is three parts: part 1 the tokenizer, parts 2 and 3 the weights, with the table in part 2. antirez's file is one file with the table inside. The checksums are in [supported files](supported-files.md).
 
 ## The supported files
 
@@ -53,7 +53,7 @@ These are the values of Qwen's model card and of the GGUF file.
 ## The model on the CPU
 
 - Loader, types, forward pass, the n-gram layer and the indexer follow the reference: the 37-, 1,314-, 8,192- and 20,000-token prompts match it within its own noise (`docs/dev/testing.md`, "The qwen4exp tests"), and the blocks the indexer picks overlap the reference's as much as the reference's own noisy runs overlap each other. A greedy 64-token generation follows the reference's tokens for 37 steps; the reference's own untiled run leaves its tiled run at step 22.
-- `--ngram-table FILE` (config `ngram_table`) reads another table; Unsloth's BF16 table is recommended for the Unsloth file ([supported files](supported-files.md), [runbook](../runbook/running.md#the-n-gram-table)).
+- `--ngram-table FILE` (config `ngram_table`) reads another table: BF16, Q8_0 (DASLab's `ngram/` Q8_0 table, 20.3 GiB) or IQ4_NL rows, from any publisher of this model, judged by the tensor's name, shape and type; Unsloth's BF16 table is recommended for the Unsloth file ([supported files](supported-files.md), [runbook](../runbook/running.md#the-n-gram-table)).
 - The n-gram table is read row by row with `O_DIRECT` (16 reads of 4 KiB per token, about 1% of a token): it is not loaded and not in the page cache. Unsloth's IQ4_NL table is 10.7 GiB, part 2 of its split files; Unsloth's BF16 table is 38 GiB, a separate file chosen with `--ngram-table` or the config key `ngram_table`.
 - Measured on the CPU (results.md, "Qwen4-35B-A3B on the CPU"): prefill 33 to 36 tok/s (best measured 37.6 tok/s at 1,314 tokens, warm cache, `-b 512`), generation 9 to 12 tok/s with the experts cached, from a context of 1.3K to 20K.
 
