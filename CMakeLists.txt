@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 # Only the engine-independent server core and its tests (no oneAPI, no engine sources): cmake/server_core.cmake.
-option(SLUICE_AGENT "Also build sluice-agent, the coding agent that talks to sluice-server (cmake/agent.cmake)" OFF)
+option(SLUICE_AGENT "Also build sluice-agent, the coding agent that talks to sluice-server (cmake/agent.cmake), and its tests and fuzz replays" ON)
 option(SLUICE_SERVER_CORE_ONLY "Build only the server core (src/server/) and its tests, without the engine" OFF)
 if(SLUICE_SERVER_CORE_ONLY)
     project(sluice C)
@@ -537,4 +537,9 @@ include(cmake/q4_9e.cmake)
 
 if(SLUICE_AGENT)
     include(cmake/agent.cmake)
+    include(cmake/fuzz_agent.cmake)
 endif()
+
+# The fuzz targets of the engine parsers (the GGUF reader, the profile parser, the tokenizer): their replays are tests, and the tests of the
+# BPE merge and of the refusals of a bad GGUF are in the same file (cmake/fuzz_parsers.cmake; docs/dev/fuzzing.md).
+include(cmake/fuzz_parsers.cmake)

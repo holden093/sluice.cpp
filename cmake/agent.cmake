@@ -107,7 +107,7 @@ endif()
 if(NOT TARGET test_api_main)
     find_package(Threads REQUIRED)
     add_executable(test_api_main tests/server/test_api_main.c src/server/server.c src/server/json.c src/server/request.c
-        src/server/api.c src/server/messages.c src/server/engine_stub.c)
+        src/server/api.c src/server/messages.c src/server/prefix.c src/server/engine_stub.c)
     target_include_directories(test_api_main PRIVATE src/server)
     target_compile_options(test_api_main PRIVATE -UNDEBUG)
     target_link_libraries(test_api_main PRIVATE ${_agent_vendor} Threads::Threads)
