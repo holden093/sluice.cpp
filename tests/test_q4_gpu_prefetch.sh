@@ -54,7 +54,7 @@ N=$(nexp on); U=$(nused on)
 [ -n "$U" ] && [ "$U" -gt $((MIN_LAYERS * 128)) ] || fail a "used=$U, expected more than $((MIN_LAYERS * 128)) read-ahead experts used (a pump that reads the wrong layers reads experts that no layer uses)"
 python3 -I "$here/check_gpu_forward.py" "$work/on.log" || fail a "not the GPU forward"
 # the layers read ahead are the ones the prompt then acquires: the prompt's hit rate (cold cache, the read-ahead's reads count as hits) is 99.9% when they are, and 29.0% when the pump reads
-# the layers in reverse order (measured: Q4.10e round 2, numbers.md); used / N is 0.80 against 0.44. The floors, 90% and 0.70, sit between the two with a margin of 9.9 and 19 points to the correct build.
+# the layers in reverse order (measured: Q4.10e round 2, numbers.md); used / N is 0.80 against 0.44. The floors, 90% and 0.70, sit between the two with a margin to the correct build of 9.9 points of hit rate and 0.10 of used/N.
 HIT=$(awk '/^prompt +hit rate/{gsub("[%,]","",$4); print $4}' "$work/on.log")
 [ -n "$HIT" ] && awk -v h="$HIT" 'BEGIN{exit !(h >= 90.0)}' || fail a "prompt hit rate ${HIT:-none}%, expected at least 90% (the read-ahead reads layers the prompt does not acquire next)"
 [ $((U * 10)) -ge $((N * 7)) ] || fail a "used/N = $U/$N, expected at least 0.70 (the read-ahead reads layers the prompt does not use)"

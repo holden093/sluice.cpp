@@ -15,7 +15,7 @@
 //        the previous block + ..."). The last layer's final combine (unfused, before the head mixer) lands in the head's stage.
 //     DeltaNet (q4_deltanet, 579-600): wqkv (8192 rows) -> dn_qkv; wqkv_gate (4096 rows), ssm_alpha and ssm_beta (32 rows each) and sk_ew_ssm_gate -> dn_zgate; sk_conv -> dn_conv; sk_gdn (the
 //        state update) -> dn_out; the ssm_norm rmsnorm -> dn_normed; the ssm_out matvec (2048 rows) -> blk_out.
-//     attention (q4_attention, 616-642): the indexer's keys on the CPU and block_in and wq (8192 rows) -> at_qfull; wk and wv (512 rows each) -> at_v; the q/k rmsnorms and rope -> at_q; the attention
+//     attention (q4_attention, 616-642): the indexer's keys (GPU kernels since Q4.10i; the CPU's with SLUICE_IDX_CPU=1) and block_in and wq (8192 rows) -> at_qfull; wk and wv (512 rows each) -> at_v; the q/k rmsnorms and rope -> at_q; the attention
 //        kernel -> at_scan; the gate -> at_gated; the wo matvec (2048 rows) -> blk_out.
 //     FFN (q4_moe, 653-677): gate_inp and gate_inp_shexp matvecs, the quantization and the route kernel and its wait -> ffn_ids; the experts' hand-off (I/O waits), gate/up kernels and silu ->
 //        ffn_hidden; the experts' down -> ffn_down; the shared expert's gate, up and down matvecs and silu -> ffn_shdown; sk_combine -> blk_out; the hc combine -> l_last.
@@ -25,7 +25,7 @@
 //  GPU waits (before the n-gram layer and before the indexer; of the LAST batch only: the engine resets them for each batch). A larger prompt batch is the 5th argument; 0 generated tokens skips the decode part (the PROF decode lines then print nothing).
 // Q4.10q: GPU busy and clock. A sampler thread reads the GPU's actual frequency (act_freq, 0 while the GPU is idle) every 10 ms from sysfs (no root) and the cumulative RC6 idle residency before and
 //  after each prompt: PBUSY prints, per pass, the wall time, the RC6 residency gained (a lower bound of idle: gaps shorter than the RC6 entry time do not count), the mean of the non-zero active
-//  clock and the share of samples at 0. In the tapped pass PCLK gives the clock per stage (the samples inside the intervals between taps), so the CPU phases (n-gram layer, indexer keys, router hand-off)
+//  clock and the share of samples at 0. In the tapped pass PCLK gives the clock per stage (the samples inside the intervals between taps), so the CPU phases (n-gram layer, the indexer's keys with SLUICE_IDX_CPU=1, router hand-off)
 //  can be set against the GPU phases. DIMS prints the model's shapes for the roofline.
 // Usage: q4_profile MODEL ORACLE_DIR [cache MiB (12288)] [generated tokens (64)] [prompt batch (512)]. Prints PROF and PPROF lines. Needs a Level Zero GPU.
 #include <algorithm>
@@ -133,7 +133,7 @@ void tap(void *, const char *name, int il, float *, int, int) {
     else if (!strcmp(name, "dn_conv")) cat = "deltanet: sk_conv kernel";
     else if (!strcmp(name, "dn_out")) cat = "deltanet: sk_gdn state update";
     else if (!strcmp(name, "dn_normed")) cat = "deltanet: ssm_norm rmsnorm kernel";
-    else if (!strcmp(name, "at_qfull")) cat = "attention: indexer keys on the CPU + wq matvec (8192 rows)";
+    else if (!strcmp(name, "at_qfull")) cat = getenv("SLUICE_IDX_CPU") ? "attention: indexer keys on the CPU + wq matvec (8192 rows)" : "attention: indexer keys (GPU kernels) + wq matvec (8192 rows)";
     else if (!strcmp(name, "at_v")) cat = "attention: wk and wv matvecs (512 rows each)";
     else if (!strcmp(name, "at_q")) cat = "attention: q/k rmsnorms and rope";
     else if (!strcmp(name, "at_scan")) cat = "attention: attention kernel";

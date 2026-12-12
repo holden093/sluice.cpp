@@ -1,4 +1,4 @@
-// Q4.9d: the whole qwen4exp forward on the GPU (gpu_sycl_q4_forward: the embedding, the n-gram layer and the indexer's keys on the CPU, 40 layers through the layer code of Q4.9c, the last
+// Q4.9d: the whole qwen4exp forward on the GPU (gpu_sycl_q4_forward: the embedding, the n-gram layer, the indexer's keys (GPU kernels since Q4.10i: R9, R6b), 40 layers through the layer code of Q4.9c, the last
 // layer's MoE on the output rows, the head mixer, the output head) against the CPU's forward on a real file. The rules, written before any run (their evidence: docs/dev/testing.md, Q4.9d):
 //
 //  R1 per stage (Q4.9c, tests/test_sycl_q4layer.cpp): every stage of every layer with the CPU's own input is within the kernel rule. Not repeated here.
@@ -29,7 +29,11 @@
 //     device result that skipped its wait reads stale data; the spin at the start of the layer is absorbed by the waits inside it (the router's, the MoE's), so by the end of layer 0 the data
 //     were complete and a missing wait before the n-gram layer was not seen (the first no-wait-before-ple mutant survived); the spin before the last kernel keeps the residual unfinished when the
 //     layer returns. Since Q4.10n the n-gram layer waits for nothing on the device (its rows come from the E-core worker: the sync mutant is in tests/test_sycl_ple.cpp); with SLUICE_PLE_CPU=1 its wait is seen through the outputs. The forced pass sees the indexer's, whose result the dense attention does not use.
-//  R7 work: the last layer's MoE ran on n_output rows; the GPU waited once before each of the indexer's layers of a batch, and not before the n-gram layer (once with SLUICE_PLE_CPU=1).
+//  R7 work: the last layer's MoE ran on n_output rows; the GPU waited before no indexer layer (Q4.10i: their keys are GPU kernels; once for each with SLUICE_IDX_CPU=1) and not before the n-gram layer (once with
+//     SLUICE_PLE_CPU=1); idx_batches is the number of indexer layers on both paths.
+//  R6b (Q4.10i) the no-tap forward of the 120-token case with the GPU key path and with SLUICE_IDX_CPU=1: the keys of every indexer layer and the logits bit-equal, and the counters show two different paths.
+//  R9 (Q4.10i, run first, on a model of its own with a 1,314-row batch) the GPU's key code (gpu_sycl_q4_idx_keys) against model_idx_prepare: every raw and pooled key bit-equal, in chained batches of odd sizes,
+//     one batch of 1,314, a rollback case, on rows of unit scale, of wide exponent range and a real mixer output, for the first and the last indexer layer. SLUICE_Q4F_R9_ONLY=1 stops after R9.
 //  R8 a context of 2,051 tokens is accepted and one of 2,052 (and 2,060) is refused ("Q4.10") before anything is touched (the position and the token ids of the cells).
 //  Q4.10h-a: which hyper-connection kernels each pass runs depends on its taps (docs/dev/gpu-backend.md): the free pass with taps offers every name and runs the unfused chain, the forced pass (l_last and ple_out)
 //     fuses the combine of the attention block with the FFN mixer's norm, the delay pass (no taps) the whole fused chain. SLUICE_HC_UNFUSED=1 runs all three unfused (the comparison of the step's A/B). A pass whose
@@ -451,7 +455,8 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
         const gpu_q4_stats st = gpu_sycl_q4_stats(m);
         report(what, "R7 the last layer's MoE rows: output rows only (n_output)", std::fabs((double)st.last_moe_rows - n), 0);
         report(what, "R7 waits before the n-gram layer (none since Q4.10n: it runs on the GPU; 1 with SLUICE_PLE_CPU)", std::fabs((double)st.ple_waits - (getenv("SLUICE_PLE_CPU") ? 1 : 0)), 0);
-        report(what, "R7 waits before the indexer (one for each of its layers)", std::fabs((double)st.idx_waits - n_idx_layers), 0);
+        report(what, "R7 waits before the indexer: none on the GPU path, one for each indexer layer with SLUICE_IDX_CPU=1", std::fabs((double)st.idx_waits - (getenv("SLUICE_IDX_CPU") ? n_idx_layers : 0)), 0);
+        report(what, "R7 key batches: one for each indexer layer, on both paths", std::fabs((double)st.idx_batches - n_idx_layers), 0);
         if (pass != FREE_DELAY) { // taps were given: every tensor judged below must have been delivered (no data must not pass)
             report(what, "R5 the GPU offered ple_out", run.ple_seen ? 0 : 1, 0);
             long missing = 0;
@@ -646,7 +651,175 @@ static void scenario(model *m, const std::string &label, const std::vector<int> 
             report(what, "R3 the last row's KL", kl(ref, one.data(), V), FACTOR * noise_out.kl.max + FLOOR);
         }
     }
+    // R6b (Q4.10i): the forward's own keys. The no-tap forward, twice on the same input: with the GPU key path (the default) and with SLUICE_IDX_CPU=1 (set before the call and read at each call: the
+    // switch is not cached at load). Both runs have the same GPU mixer output, so the raw and pooled keys of every indexer layer must be bit-equal, and so must the logits. The check fails when the
+    // counters show that the two runs took the same path (the GPU path has no waits before the indexer; the CPU path has one for each indexer layer).
+    if (n == 120) {
+        const std::string what = label + " gpu keys: GPU path against SLUICE_IDX_CPU=1";
+        std::vector<float> lg[2];
+        std::vector<uint16_t> keys[2];
+        gpu_q4_stats stt[2] = {};
+        bool ran[2] = {false, false};
+        setenv("SLUICE_TEST_Q4_DELAY_ITERS", "300000", 1);
+        for (int path = 0; path < 2; path++) {
+            if (path) setenv("SLUICE_IDX_CPU", "1", 1);
+            else unsetenv("SLUICE_IDX_CPU");
+            reset_state(m);
+            lg[path].resize((size_t)n * (size_t)V);
+            char why[256];
+            const int rc = gpu_sycl_q4_forward(m, tok, n, n, 0, lg[path].data(), nullptr, nullptr, nullptr, why, sizeof why);
+            report(what, std::string("the batch is accepted (path ") + (path ? "SLUICE_IDX_CPU=1" : "default") + ")", rc != 0 ? 1 : 0, 0);
+            if (rc) continue;
+            ran[path] = true;
+            stt[path] = gpu_sycl_q4_stats(m);
+            for (int si = 0; si < m->n_sched; si++) {
+                if (!m->layers[m->sched[si].physical].idx_k.t) continue;
+                const slot_state *sl = &m->slots[m->sched[si].slot];
+                keys[path].insert(keys[path].end(), sl->idx_raw, sl->idx_raw + (size_t)n * (size_t)m->idx_dim);
+                keys[path].insert(keys[path].end(), sl->idx_pool, sl->idx_pool + (size_t)(n / m->idx_compress) * (size_t)m->idx_dim);
+            }
+        }
+        unsetenv("SLUICE_IDX_CPU");
+        if (ran[0] && ran[1]) {
+            report(what, "R6b the two runs took different paths (waits before the indexer: GPU path 0, CPU path one for each indexer layer)",
+                   (stt[0].idx_waits == 0 && stt[1].idx_waits == n_idx_layers) ? 0 : 1, 0);
+            long diff = keys[0].size() != keys[1].size();
+            for (size_t i = 0; i < keys[0].size() && i < keys[1].size(); i++) diff += keys[0][i] != keys[1][i];
+            report(what, "R6b raw and pooled keys of every indexer layer: differing elements", (double)diff, 0);
+            report(what, "R6b logits: bytes differing", (double)(memcmp(lg[0].data(), lg[1].data(), lg[0].size() * sizeof(float)) != 0), 0);
+        }
+    }
     unsetenv("SLUICE_TEST_Q4_DELAY_ITERS");
+}
+
+
+// ---- R9 (Q4.10i): the indexer's keys on the GPU against model_idx_prepare, bit for bit -----------------------------------------------------------------------------------------------------
+// The hook gpu_sycl_q4_idx_keys(m, il, x, n, pos0) runs the forward's own key code for layer il on the rows x (copied into the mixer's buffer), then waits; model_idx_prepare is the CPU's. Both sides start
+// from the same state of the slot (every key cell poisoned, nothing pooled) and see the same rows; the uint16 bytes of every raw key written and of every pooled key of blocks < idx_pooled must be equal
+// (the limit is 0 differing elements), and so must idx_pooled. A case is a list of steps: a batch of n rows at the next position, or a rollback (idx_pooled lowered as state.c does, the pooled keys from
+// there on poisoned, as stale ones are).
+struct R9Step { int n; int rollback_to; }; // n > 0: a batch; n == 0: lower idx_pooled to rollback_to blocks and poison the pooled keys from there on
+static void r9_poison(model *m, slot_state *st, int cells) {
+    const int D = m->idx_dim, C = m->idx_compress;
+    memset(st->idx_raw, 0xA5, (size_t)cells * (size_t)D * 2);
+    memset(st->idx_pool, 0xA5, (size_t)(cells / C + 1) * (size_t)D * 2);
+    st->idx_pooled = 0;
+}
+static void r9_rows(std::vector<float> &x, int rows, int dim, int kind, unsigned seed) {
+    x.resize((size_t)rows * (size_t)dim);
+    uint64_t s = 0x9E3779B97F4A7C15ull ^ ((uint64_t)seed * 0xD1B54A32D192ED03ull);
+    for (size_t i = 0; i < x.size(); i++) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        const double u = (double)(s >> 11) / 9007199254740992.0 * 2.0 - 1.0; // [-1, 1)
+        if (kind == 0) x[i] = (float)u;
+        else { // a wide exponent range, 2^-10 to 2^3 (as check_bf16_shapes): a wrong order of the sums shows
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            const int e = (int)((s >> 33) % 14) - 10;
+            x[i] = (float)std::ldexp(u, e);
+        }
+    }
+}
+// Runs one case on layer il with the rows x (as many as the steps use); returns the number of differing elements (raw + pooled + idx_pooled).
+static long r9_case(model *m, int il, const std::vector<R9Step> &steps, const std::vector<float> &x, const std::string &label, double *gpu_ms_last) {
+    const int D = m->idx_dim, C = m->idx_compress, E = m->n_embd;
+    int si = -1;
+    for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
+    slot_state *st = &m->slots[m->sched[si].slot];
+    const layer *l = &m->layers[il];
+    int total = 0;
+    for (const R9Step &s : steps) total += s.n;
+    std::vector<uint16_t> raw[2], pool[2];
+    int pooled[2] = {0, 0};
+    for (int side = 0; side < 2; side++) { // 0: the GPU's key code, 1: model_idx_prepare
+        r9_poison(m, st, total + C);
+        int pos0 = 0, off = 0;
+        for (const R9Step &s : steps) {
+            if (s.n == 0) {
+                st->idx_pooled = s.rollback_to;
+                memset(st->idx_pool + (size_t)s.rollback_to * (size_t)D, 0xBE, (size_t)(total / C + 1 - s.rollback_to) * (size_t)D * 2);
+                continue;
+            }
+            if (side == 0) {
+                const double t0 = now_sec();
+                gpu_sycl_q4_idx_keys(m, il, x.data() + (size_t)off * (size_t)E, s.n, pos0);
+                if (gpu_ms_last) *gpu_ms_last = (now_sec() - t0) * 1e3;
+            } else {
+                idx_sel sel;
+                const size_t mark = m->arena_used;
+                model_idx_prepare(m, l, st, x.data() + (size_t)off * (size_t)E, s.n, pos0, &sel);
+                m->arena_used = mark;
+            }
+            pos0 += s.n;
+            off += s.n;
+        }
+        raw[side].assign(st->idx_raw, st->idx_raw + (size_t)total * (size_t)D);
+        pooled[side] = st->idx_pooled;
+        pool[side].assign(st->idx_pool, st->idx_pool + (size_t)pooled[side] * (size_t)D);
+    }
+    long bad = pooled[0] != pooled[1];
+    long raw_bad = 0, pool_bad = 0;
+    if (raw[0].size() == raw[1].size()) for (size_t i = 0; i < raw[0].size(); i++) raw_bad += raw[0][i] != raw[1][i];
+    if (pool[0].size() == pool[1].size()) for (size_t i = 0; i < pool[0].size(); i++) pool_bad += pool[0][i] != pool[1][i];
+    else bad++;
+    char sub[200];
+    snprintf(sub, sizeof sub, "R9 layer %d %s: %d rows, %d blocks: raw keys differing %ld, pooled keys differing %ld, idx_pooled %d against %d", il, label.c_str(), total, pooled[1], raw_bad, pool_bad, pooled[0], pooled[1]);
+    report("indexer keys", sub, (double)(raw_bad + pool_bad + bad), 0);
+    return raw_bad + pool_bad + bad;
+}
+struct R9Tap { std::map<int, std::vector<float>> mixed; std::map<int, int> seen; };
+static R9Tap *g_r9tap;
+static void r9_tap(void *, const char *name, int il, float *data, int n, int width) {
+    if (strcmp(name, "hc_mixed") || g_r9tap->seen[il]++) return; // the first hc_mixed of a layer is the attention block's
+    g_r9tap->mixed[il].assign(data, data + (size_t)n * (size_t)width);
+}
+static void run_r9(const char *path, const std::vector<int> &ids) {
+    gguf *g = gguf_open(path);
+    model_params mp = {.n_ctx = 2100, .n_ubatch = 1314, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .gpu = 1};
+    model *m = model_load(path, g, &mp);
+    if (!m->gpu) die("the GPU backend was not created for this model");
+    std::vector<int> il_idx;
+    for (int si = 0; si < m->n_sched; si++) if (m->layers[m->sched[si].physical].idx_k.t) il_idx.push_back(m->sched[si].physical);
+    if (il_idx.empty()) die("no indexer layer");
+    const int E = m->n_embd;
+    const std::vector<int> layers = {il_idx.front(), il_idx.back()};
+    const std::vector<R9Step> chain = {{37, 0}, {1, 0}, {2, 0}, {3, 0}, {64, 0}, {300, 0}, {512, 0}, {1, 0}, {63, 0}};
+    const std::vector<R9Step> rollback = {{300, 0}, {0, 20}, {40, 0}, {0, 3}, {1, 0}, {2, 0}};
+    long total_bad = 0;
+    std::vector<float> x;
+    for (int il : layers)
+        for (int kind = 0; kind < 2; kind++) {
+            const char *kn = kind ? "wide exponents" : "unit scale";
+            r9_rows(x, 1400, E, kind, 7 + (unsigned)il);
+            total_bad += r9_case(m, il, chain, x, std::string("chained batches, ") + kn, nullptr);
+            total_bad += r9_case(m, il, {{1314, 0}}, x, std::string("one batch of 1,314, ") + kn, nullptr);
+            total_bad += r9_case(m, il, rollback, x, std::string("rollback, ") + kn, nullptr);
+        }
+    // one real input: the attention mixer's output of every indexer layer, tapped in a GPU forward of 120 tokens
+    {
+        R9Tap tap;
+        g_r9tap = &tap;
+        std::vector<float> logits((size_t)m->n_vocab * 120);
+        char why[256];
+        reset_state(m);
+        if (gpu_sycl_q4_forward(m, ids.data(), 120, 120, 0, logits.data(), r9_tap, "hc_mixed", nullptr, why, sizeof why)) die("R9: the forward was refused: %s", why);
+        for (int il : layers) {
+            if (tap.mixed[il].size() != (size_t)120 * (size_t)E) { report("indexer keys", "R9 the tap delivered the real input of layer " + std::to_string(il), 1, 0); continue; }
+            total_bad += r9_case(m, il, {{37, 0}, {83, 0}}, tap.mixed[il], "real input (hc_mixed of a forward)", nullptr);
+        }
+    }
+    // the kernel's time (information): the hook at n = 1, 512 and 1,314 rows, the key code only (it includes the copy of the rows and the wait)
+    for (int n : {1, 512, 1314}) {
+        double ms = 0;
+        r9_rows(x, 1400, E, 0, 3);
+        const int il = layers.back();
+        for (int rep = 0; rep < 3; rep++) { r9_case(m, il, {{n, 0}}, x, "timing", &ms); }
+        char sub[96];
+        snprintf(sub, sizeof sub, "R9 the key code of layer %d at n = %d, last run, ms (hook: copy, kernels, wait)", il, n);
+        info("indexer keys", sub, ms);
+    }
+    fprintf(stderr, "indexer keys: R9 differing elements in all cases: %ld\n", total_bad);
+    model_free(m);
+    gguf_close(g);
 }
 
 int main(int argc, char **argv) {
@@ -668,6 +841,11 @@ int main(int argc, char **argv) {
     g_file = argv[1];
     g_file = g_file.substr(g_file.find_last_of('/') + 1);
     load_r5_floors();
+    run_r9(argv[1], ids);
+    if (getenv("SLUICE_Q4F_R9_ONLY")) { // the mutant runs of R9 (docs/roadmap/epic-evidence/Q4/10i/mutants.sh): the key checks alone
+        fprintf(stderr, failures ? "sycl_q4fwd (R9 only): %d FAILED\n" : "sycl_q4fwd (R9 only): PASS\n", failures);
+        return failures ? 1 : 0;
+    }
     gguf *g = gguf_open(argv[1]);
     model_params mp = {.n_ctx = 2100, .n_ubatch = 128, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .gpu = 1};
     model *m = model_load(argv[1], g, &mp);

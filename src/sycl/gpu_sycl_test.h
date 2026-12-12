@@ -30,7 +30,7 @@ void gpu_sycl_scratch_free(gpu_scratch *s);
 typedef void (*gpu_q4_tap_fn)(void *ctx, const char *name, int il, float *data, int n, int width);
 void gpu_sycl_q4_layer(struct model *m, int il, const float *res_in, int n, int pos0, float *res_out, gpu_q4_tap_fn tap, void *ctx);
 // Q4.9d: the whole qwen4exp forward on the GPU for a batch of n tokens at position pos0 (the test hook, with taps; since Q4.9e the normal decode runs the same code, q4_run): the
-// embedding on the four streams, the n-gram layer (since Q4.10n the rows are fetched on the E-cores and the rest runs as GPU kernels; on the CPU only with SLUICE_PLE_CPU=1), 40 layers through the layer code of gpu_sycl_q4_layer (the indexer's keys on the CPU), the last layer's MoE on the output rows
+// embedding on the four streams, the n-gram layer (since Q4.10n the rows are fetched on the E-cores and the rest runs as GPU kernels; on the CPU only with SLUICE_PLE_CPU=1), 40 layers through the layer code of gpu_sycl_q4_layer (the indexer's keys as GPU kernels since Q4.10i, on the CPU with SLUICE_IDX_CPU=1), the last layer's MoE on the output rows
 // only, the head mixer and the output head. logits receives [n_output][n_vocab] floats (the last n_output rows; NULL: none). tap (may be NULL) is offered, besides the stage tensors of
 // gpu_sycl_q4_layer, "ple_out" (the residual after the n-gram layer, [n][hc*D]) and "head_h" (the head mixer's output [n_output][D]); the layer taps use the layer number and "l_last" has the
 // rows of the output only for the last layer. Returns 0, or -1 when the batch is refused (a context of more than 2,051 tokens needs the indexer's sparse selection: "until Q4.10"), with
@@ -48,8 +48,12 @@ void gpu_sycl_q4_layer(struct model *m, int il, const float *res_in, int n, int 
 // updated in place; the batch's tokens are m->kv_tokens[pos0 .. pos0 + n); the conv history (m->ple_hist) is read and advanced as model_q4_ple_op does (without rollback points). The rows are fetched by the
 // E-core worker as in the forward. Returns after the GPU has finished.
 void gpu_sycl_q4_ple(struct model *m, int il, float *res, int n, int pos0);
+// Q4.10i: the indexer's keys of layer il for n rows x [n][n_embd] (the attention mixer's output; host memory) at position pos0: exactly the code the forward runs at an indexer layer between the mixer and the
+// attention (the GPU kernels when the layer's idx_k is BF16 and SLUICE_IDX_CPU is unset, else model_idx_prepare after a wait), on the slot's key cache (idx_raw, idx_pool, idx_pooled). Returns after the GPU has finished.
+void gpu_sycl_q4_idx_keys(struct model *m, int il, const float *x, int n, int pos0);
 int gpu_sycl_q4_forward(struct model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *tap_names, void *ctx, char *why, size_t cap);
-// What the last forward did, for the tests that count work: the rows the last layer's MoE computed, and the batches that waited for the GPU before the n-gram layer and before the indexer.
+// What the last forward did, for the tests that count work: the rows the last layer's MoE computed, the batches that waited for the GPU before the n-gram layer (SLUICE_PLE_CPU=1) and before the indexer (only
+// SLUICE_IDX_CPU=1 or a layer whose idx_k is not BF16: since Q4.10i the keys are GPU kernels), and idx_batches: the indexer layers' key batches, counted on both paths.
 typedef struct { int last_moe_rows, ple_waits, idx_waits, idx_batches; } gpu_q4_stats;
 gpu_q4_stats gpu_sycl_q4_stats(const struct model *m);
 // 1 when the SYCL matrix kernels read this weight type (check_type): Q8_0, IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K, F32, BF16.

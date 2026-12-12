@@ -49,6 +49,7 @@ struct Acts {
     float *res, *xn, *rows, *lo, *gate4, *mixed, *inject, *blk, *xqd, *lqd;
     int8_t *xq, *lq;
     float *pemb; // qwen4exp's n-gram rows of a batch, decoded by the E-core worker: [n][ple.n_heads][ple_row] (Q4.10n)
+    float *idxrope; // the rope table rows of the pooled blocks a batch makes, [block - idx_b0][n_rot] (Q4.10i); written by the host at the start of a batch, read by the pooling kernels
 };
 
 }
@@ -74,6 +75,8 @@ struct gpu {
     // qwen4exp's expert read-ahead (Q4.10e): the threshold in tokens (SLUICE_Q4_PREFETCH_MIN, default Q4_PREFETCH_MIN_DEFAULT; qwen35moe keeps PREFETCH_MIN_TOKENS), whether the batch q4_run is running reads ahead,
     // and the batch's size and output rows, which gpu_prefetch_pump needs in q4_moe (whose own n is the layer's rows)
     int q4_pf_min, q4_pf_on, q4_pf_n, q4_pf_nout;
+    int idx_b0, idx_b1; // the blocks whose rope rows a->idxrope holds in this batch (Q4.10i)
+    double q4_idx0;     // m->t.idx at the start of the batch: the CPU time of model_idx_prepare in the batch is the difference (the timing line)
     Acts a;
     uint32_t *heat; // [layer * n_expert + expert]: tokens routed to the expert in the batches of this session (saturating)
     uint64_t *key;  // [layer * n_expert + expert]: THE ordering key, (m->expert_counts << 32) | heat: the persistent counts first (a loaded --expert-counts / --prompt-cache file counts, as in Y4), the session's token counts to break ties. The read-ahead candidates are ordered by it (descending, then id) and the cache's quota takes the lowest key of an over-quota layer first (ec_set_key)
@@ -408,6 +411,7 @@ size_t act_layout(const model *m, int FS, size_t off[64]) {
         TAKE(N * D, 4); TAKE(N * hc, 4); TAKE(N * D, 4);                                                                   // mixed inject blk
         TAKE(N * hc * D, 1); TAKE(N * hc * D / 32, 4); TAKE(N * RK, 1); TAKE(N * RK / 32, 4);                              // xq xqd lq lqd
         TAKE((size_t)N * (m->ple_layer >= 0 ? (size_t)m->ple.n_heads * (size_t)m->ple_row : 1), 4);                         // pemb (the n-gram rows)
+        TAKE((size_t)(m->idx_compress > 0 ? m->n_ctx / m->idx_compress + 2 : 1) * (size_t)m->n_rot, 4);                       // idxrope (the pooled blocks' rope rows)
     }
     TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *));                                 // tab_gate tab_up tab_down
     TAKE(N * R + E, 16); TAKE(N * R, 4); TAKE(N * R, 4);                                   // tiles mem_tok mem_row
@@ -735,11 +739,83 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
 }
 
 // The refusal of a batch the dense attention cannot answer: a token whose context holds more than idx_top_blocks blocks of idx_compress cells reads the indexer's selection, not all cells
-// (model_idx_prepare: the sparse selection is Q4.10). 0 when the batch is within the budget, else 1 and the reason.
+// (the sparse selection after the indexer's keys, which model_idx_prepare computes on the CPU and the GPU does not: Q4.10). 0 when the batch is within the budget, else 1 and the reason. The refusal comes
+// before the key code of Q4.10i, so no batch with a sparse token reaches it.
 int q4_over_budget(const model *m, int pos0, int n, char *why, size_t cap) { return model_gpu_over_budget(m, pos0, n, why, cap); }
 
+// The indexer's keys of one attention layer for the rows x [n][n_embd] at position pos0 (Q4.10i; the CPU twin is model_idx_prepare, whose first two parts this does, bit for bit: docs/dev/sycl-misc.md).
+// The GPU path is for a BF16 idx_k (both supported files) when SLUICE_IDX_CPU is not set (read at each call); any other layer runs model_idx_prepare as before, after a wait for the mixer's output
+// (a sparse selection is refused before the batch: q4_over_budget). The GPU path enqueues the raw keys (F16 into idx_raw at pos0) and the pooled keys of the blocks from min(idx_pooled, pos0 / C) to
+// (pos0 + n) / C, and sets idx_pooled from the positions; it does not wait. The pooled keys read the rope rows of a->idxrope (q4_idx_rope_rows). Counts idx_batches on both paths.
+bool q4_idx_on_gpu(const model *m, const layer *l) {
+    return l->idx_k.t && l->idx_k.t->type == T_BF16 && l->idx_k.n_in % 32 == 0 && m->idx_dim <= 256 && m->idx_dim == l->idx_k.n_out && !getenv("SLUICE_IDX_CPU");
+}
+
+// The rope table rows of the blocks b0 .. b1 - 1 (position b * C) for the pooling kernels of this batch. The host writes them with no kernel running: q4_run calls this right after its wait, and
+// the single-layer hooks wait first.
+void q4_idx_rope_rows(gpu *g, int b0, int b1) {
+    model *m = g->m;
+    const int C = m->idx_compress;
+    if (b1 > m->n_ctx / C + 2 || b1 - b0 < 0) die("gpu: %d pooled blocks do not fit the rope rows", b1 - b0);
+    for (int b = b0; b < b1; b++) model_rope_table(m, b * C, g->a.idxrope + (size_t)(b - b0) * (size_t)m->n_rot);
+    g->idx_b0 = b0;
+    g->idx_b1 = b1;
+}
+
+// The first block a batch at pos0 with n rows pools in this layer's slot, and the end of the blocks it covers.
+void q4_idx_range(const model *m, const slot_state *st, int n, int pos0, int *first_new, int *nb_total) {
+    const int C = m->idx_compress;
+    *first_new = st->idx_pooled < pos0 / C ? st->idx_pooled : pos0 / C;
+    *nb_total = (pos0 + n) / C;
+}
+
+void q4_idx_keys(gpu *g, int il, const slot_state *st_const, const float *x, int n, int pos0) {
+    model *m = g->m;
+    const layer *l = &m->layers[il];
+    slot_state *st = const_cast<slot_state *>(st_const);
+    if (q4_idx_on_gpu(m, l)) {
+        const int D = m->idx_dim, C = m->idx_compress;
+        int first_new, nb_total;
+        q4_idx_range(m, st, n, pos0, &first_new, &nb_total);
+        sk_idx_keys(x, reinterpret_cast<const uint16_t *>(l->idx_k.data), st->idx_raw + (size_t)pos0 * (size_t)D, n, l->idx_k.n_in, D);
+        if (nb_total > first_new) {
+            if (first_new < g->idx_b0 || nb_total > g->idx_b1) die("gpu: the rope rows of blocks %d..%d are not ready (they hold %d..%d)", first_new, nb_total, g->idx_b0, g->idx_b1);
+            sk_idx_pool(st->idx_raw, st->idx_pool, l->idx_k_norm, g->a.idxrope + (size_t)(first_new - g->idx_b0) * (size_t)m->n_rot, first_new, nb_total - first_new, D, C, m->n_rot, m->rms_eps);
+        }
+        st->idx_pooled = nb_total;
+    } else {
+        // The indexer's keys on the CPU (model_idx_prepare reads the mixer's output and writes the layer's key cache). WAIT for the GPU first: the mixer's output is a device
+        // result, and the CPU reads it right away. (Without the wait the CPU reads what the kernels have not written yet.)
+        sk_wait();
+        g->q4s.idx_waits++;
+        idx_sel sel;
+        const size_t mark = m->arena_used;
+        model_idx_prepare(m, l, st, x, n, pos0, &sel);
+        for (int t = 0; t < n; t++)
+            if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse attention on the GPU comes with Q4.10", pos0 + t, il);
+        m->arena_used = mark;
+    }
+    g->q4s.idx_batches++;
+}
+
+// The rope rows a batch at pos0 with n rows needs, for every indexer layer's slot: from the lowest first block any of them pools to the end.
+void q4_idx_rope_prepare(gpu *g, int n, int pos0) {
+    model *m = g->m;
+    if (m->idx_compress <= 0) return;
+    const int b1 = (pos0 + n) / m->idx_compress;
+    int b0 = b1;
+    for (int si = 0; si < m->n_sched; si++) {
+        const layer *l = &m->layers[m->sched[si].physical];
+        if (!q4_idx_on_gpu(m, l)) continue;
+        int fn, nt;
+        q4_idx_range(m, &m->slots[m->sched[si].slot], n, pos0, &fn, &nt);
+        if (fn < b0) b0 = fn;
+    }
+    q4_idx_rope_rows(g, b0, b1);
+}
+
 // One layer in place on a->res [n][hc][D] (the layer's input on entry, its output on exit; rows from crop on only for the FFN block of the last layer of a forward): the layer functions
-// above in the order of model_q4_run_layer. The indexer's keys are made on the CPU between the attention's mixer and its kernels (a layer without an indexer skips that).
+// above in the order of model_q4_run_layer. The indexer's keys are made between the attention's mixer and its kernels: by GPU kernels with no wait (Q4.10i), or on the CPU after a wait for the mixer's output with SLUICE_IDX_CPU=1 or a layer whose idx_k is not BF16 (a layer without an indexer skips that).
 // normed_in: the layer's attention mixer finds its norm made (a->xn, a->xq: the previous layer's last kernel was the fused combine and norm). next: the layer that follows when nothing reads or
 // changes the residual between the two (q4_run decides: not before the n-gram layer, not with --dump-layers, not before the head mixer): the layer's last combine is then fused with that
 // layer's attention norm, unless a tap is offered at l_last or hc_norm. Returns true when it was (the next layer is called with normed_in).
@@ -757,19 +833,7 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
     if (l->recurrent) {
         q4_deltanet(r, l, st, a->mixed, a->blk);
     } else {
-        if (l->idx_k.t) {
-            // The indexer's keys stay on the CPU (model_idx_prepare reads the mixer's output and writes the layer's key cache). WAIT for the GPU first: the mixer's output is a device
-            // result, and the CPU reads it right away. (Without the wait the CPU reads what the kernels have not written yet.)
-            sk_wait();
-            g->q4s.idx_waits++;
-            idx_sel sel;
-            const size_t mark = m->arena_used;
-            model_idx_prepare(m, l, const_cast<slot_state *>(st), a->mixed, n, pos0, &sel);
-            for (int t = 0; t < n; t++)
-                if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse attention on the GPU comes with Q4.10", pos0 + t, il);
-            m->arena_used = mark;
-            g->q4s.idx_batches++;
-        }
+        if (l->idx_k.t) q4_idx_keys(g, il, st, a->mixed, n, pos0); // the GPU kernels (no wait), or model_idx_prepare after a wait
         q4_attention(r, l, st, pos0, a->mixed, a->blk);
     }
     q4_tap(r, "blk_out", a->blk, n, D);
@@ -816,6 +880,8 @@ void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res
     const size_t row = (size_t)m->hc * (size_t)m->n_embd;
     g->plast = now_sec();
     g->q4_pf_on = 0; // the single-layer test hook acquires one layer out of order: no read-ahead
+    sk_wait();
+    q4_idx_rope_prepare(g, n, pos0);
     g->q4_batch_n = n;
     memcpy(a->res, res_in, (size_t)n * row * sizeof(float));
     for (int t = 0; t < n; t++) model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
@@ -853,7 +919,7 @@ void q4_print_timing(gpu *g, int n, int n_output) {
     const int L = g->m->n_sched < 128 ? g->m->n_sched : 128;
     double h = 0, pw = 0, pc = 0, mis = 0, hit = 0;
     for (int il = 0; il < L; il++) { h += g->q4_lay[il][0]; mis += g->q4_lay[il][1]; hit += g->q4_lay[il][2]; pw += g->q4_lay[il][3]; pc += g->q4_lay[il][4]; }
-    fprintf(stderr, "gpu timing q4 n=%d outputs=%d: handoffs %.3f s (the acquire's waits for reads included), prefetch waits %.3f s (inside the handoffs), prefetch calls %.3f s, misses %.0f, hits %.0f\n", n, n_output, h, pw, pc, mis, hit);
+    fprintf(stderr, "gpu timing q4 n=%d outputs=%d: handoffs %.3f s (the acquire's waits for reads included), prefetch waits %.3f s (inside the handoffs), prefetch calls %.3f s, misses %.0f, hits %.0f, CPU indexer keys (model_idx_prepare, m->t.idx) %.3f s\n", n, n_output, h, pw, pc, mis, hit, g->m->t.idx - g->q4_idx0);
     if (g->timing >= 2) {
         fprintf(stderr, "gpu layers q4 n=%d (ms): layer handoff(incl. prefetch wait) prefetch-wait prefetch-call misses hits\n", n);
         for (int il = 0; il < L; il++)
@@ -897,7 +963,9 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     g->q4s = {};
     g->q4_delay_iters = getenv("SLUICE_TEST_Q4_DELAY_ITERS") ? atoi(getenv("SLUICE_TEST_Q4_DELAY_ITERS")) : 0;
     g->q4_batch_n = n;
+    g->q4_idx0 = m->t.idx;
     sk_wait(); // nothing of an earlier batch is pending; the CPU writes the residual next
+    q4_idx_rope_prepare(g, n, pos0); // the indexer's pooling kernels read these rope rows; no kernel runs now, so the host may write them
     for (int t = 0; t < n; t++) {
         m->kv_tokens[pos0 + t] = tokens[t];
         model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
@@ -1137,6 +1205,20 @@ size_t gpu_sycl_act_bytes(const model *m, int fs) {
     return act_layout(m, fs, off);
 }
 
+void gpu_sycl_q4_idx_keys(model *m, int il, const float *x, int n, int pos0) {
+    gpu *g = m->gpu;
+    if (!g || !m->hc) die("gpu: gpu_sycl_q4_idx_keys is for qwen4exp");
+    if (n < 1 || n > m->n_ubatch || pos0 < 0 || pos0 + n > m->n_ctx) die("gpu: a key batch of %d rows at %d (ubatch %d, context %d)", n, pos0, m->n_ubatch, m->n_ctx);
+    int si = -1;
+    for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
+    if (si < 0 || !m->layers[il].idx_k.t) die("gpu: layer %d has no indexer", il);
+    sk_wait();
+    q4_idx_rope_prepare(g, n, pos0);
+    memcpy(g->a.mixed, x, (size_t)n * (size_t)m->n_embd * sizeof(float));
+    q4_idx_keys(g, il, &m->slots[m->sched[si].slot], g->a.mixed, n, pos0);
+    sk_wait();
+}
+
 void gpu_sycl_q4_ple(model *m, int il, float *res, int n, int pos0) {
     try {
         gpu *g = m->gpu;
@@ -1301,7 +1383,7 @@ static gpu *create_impl(model *m) {
     P(qshid, int8_t); P(qshidd, float); P(qh, int8_t); P(qhd, float); P(qk0, int8_t); P(qk0d, float);
     if (m->hc) {
         P(res, float); P(xn, float); P(rows, float); P(lo, float); P(gate4, float); P(mixed, float); P(inject, float); P(blk, float);
-        P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(pemb, float);
+        P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(pemb, float); P(idxrope, float);
     }
     P(tab_gate, const void *); P(tab_up, const void *); P(tab_down, const void *);
     P(tiles, uint32_t); P(mem_tok, uint32_t); P(mem_row, uint32_t);

@@ -114,6 +114,12 @@ void sk_hc_combine(float *res, const float *block, const float *inject, int n, i
 // 256 up to 2048. sk_ple_conv: the dilated depthwise causal convolution (K taps, dilation dil, history hist [hc * D][H] with H = (K - 1) * dil, advanced in place, w [hc * D][K]) over the normalized
 // rows `norm` [n][hc * D], then res += value[t] * z[t][s] + silu(conv); bf16 != 0: the conv inputs are rounded to BF16 first (BF16 weights).
 void sk_ple_gate(const float *key, const float *res, const float *value, const float *wk, const float *wq, const float *wc, float *z, float *out, int n, int hc, int D, float eps);
+// Q4.10i: the indexer's keys of qwen4exp (the CPU twin is model_idx_prepare, src/model_idx.c), bit-equal to it (docs/dev/sycl-misc.md). sk_idx_keys: out[t][o] = F16(dot_bf16(w[o], bf16(x[t]))) for n rows x of n_in floats
+// (a multiple of 32) against D BF16 weight rows, summed in the CPU's order (32 lane accumulators, (c1 + c3) + (c2 + c4), hsum8). sk_idx_pool: the pooled keys of blocks b0 .. b0 + nb - 1 from the raw F16 keys
+// raw [cell][D] (C cells a block): the mean of the block's cells, the rms norm with wn (double sum as the CPU), the rotation of the first n_rot values with rope[b - b0][n_rot] (the model_rope_table row of
+// position b * C), stored as F16 into pool [block][D]. D at most 256.
+void sk_idx_keys(const float *x, const uint16_t *w, uint16_t *out, int n, int n_in, int D);
+void sk_idx_pool(const uint16_t *raw, uint16_t *pool, const float *wn, const float *rope, int b0, int nb, int D, int C, int n_rot, float eps);
 void sk_ple_conv(float *res, const float *norm, const float *value, const float *z, float *hist, const float *w, int n, int hc, int D, int K, int dil, int H, int bf16);
 
 // ---- Y3a: the remaining non-attention kernels (kernels_misc.cpp). Each follows the earlier GPU shader of the same name and its CPU

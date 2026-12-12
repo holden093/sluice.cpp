@@ -1187,6 +1187,86 @@ void ple_conv_launch(float *res, const float *norm, const float *value, const fl
     });
 }
 
+
+// ---- the indexer's keys of qwen4exp (Q4.10i; model_idx_prepare in src/model_idx.c is the CPU twin; the arithmetic is the CPU's, bit for bit) ----------------------------------------------------
+// idx_keys_launch: the raw keys. One work-group of 32 work-items for each (token, key value): the CPU's dot_bf16 (src/quant.c) on the input rounded to BF16 (f32_to_bf16, ggml's rounding with its NaN rule):
+// lane L of 32 adds w[32b + L] * x[32b + L] for b = 0, 1, .. in order (the product of two BF16 values is exact in float, so this is the CPU's multiply and add whether it was fused or not); then
+// (c1 + c3) + (c2 + c4) over the four groups of 8 lanes, then hsum8: r[k] = v[k + 4] + v[k] for k < 4, (r0 + r2) + (r1 + r3). The result is stored as F16 with round to nearest even.
+void idx_keys_launch(const float *x, const uint16_t *w, uint16_t *out, size_t n, uint32_t n_in, uint32_t D) {
+    Q().submit([&](sycl::handler &h) {
+        sycl::local_accessor<float, 1> part(sycl::range<1>(32), h);
+        h.parallel_for(sycl::nd_range<1>(n * D * 32, 32), [=](sycl::nd_item<1> it) {
+            const size_t g = it.get_group(0), t = g / D, o = g % D;
+            const uint32_t L = static_cast<uint32_t>(it.get_local_id(0));
+            const float *xr = x + t * n_in;
+            const uint16_t *wr = w + o * n_in;
+            float acc = 0.0f;
+            for (uint32_t b = 0; b < n_in / 32; b++) {
+                const uint32_t i = b * 32 + L;
+                const float wv = sycl::bit_cast<float>(static_cast<uint32_t>(wr[i]) << 16);
+                const float xv = bf16_round_dev(xr[i]);
+                const float p = wv * xv;
+                acc = p + acc;
+            }
+            part[L] = acc;
+            it.barrier(sycl::access::fence_space::local_space);
+            if (L == 0) {
+                float v[8], r[4];
+                for (int k = 0; k < 8; k++) v[k] = (part[k] + part[16 + k]) + (part[8 + k] + part[24 + k]);
+                for (int k = 0; k < 4; k++) r[k] = v[k + 4] + v[k];
+                const float s = (r[0] + r[2]) + (r[1] + r[3]);
+                out[g] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(s));
+            }
+        });
+    });
+}
+
+// idx_pool_launch: the pooled keys of nb blocks b0 .. b0 + nb - 1 (pool_block of model_idx.c). One work-group of D work-items a block: the four raw keys (F16) summed in order j = 0..3 in float and
+// scaled by 1 / C; the norm: the CPU sums the float squares in DOUBLE, in order, then scale = 1.0f / sqrtf((float)(sum / D) + eps): one work-item does that sum (double adds in the same order),
+// so the bits are the CPU's; y = x * scale * w (two roundings); the rope with the table row of the block's first position (rope[b - b0][n_rot], from model_rope_table on the host) as gcc fused it in rope_at
+// (the disassembly of model_idx.c.o, docs/roadmap/epic-evidence/Q4/10i/numbers.md): lo = fma(x0, c, -(x1 * s)), hi = fma(x0, s, x1 * c); the result as F16 (round to nearest even).
+void idx_pool_launch(const uint16_t *raw, uint16_t *pool, const float *wn, const float *rope, uint32_t b0, uint32_t nb, uint32_t D, uint32_t C, uint32_t n_rot, float eps) {
+    constexpr uint32_t MAXD = 256;
+    Q().submit([&](sycl::handler &h) {
+        sycl::local_accessor<float, 1> xs(sycl::range<1>(MAXD), h), ys(sycl::range<1>(MAXD), h), sc(sycl::range<1>(1), h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nb) * D, D), [=](sycl::nd_item<1> it) {
+            const uint32_t blk = static_cast<uint32_t>(it.get_group(0)), b = b0 + blk, i = static_cast<uint32_t>(it.get_local_id(0));
+            const uint16_t *rb = raw + static_cast<size_t>(b) * C * D;
+            float acc = static_cast<float>(sycl::bit_cast<sycl::half>(rb[i]));
+            for (uint32_t j = 1; j < C; j++) acc = acc + static_cast<float>(sycl::bit_cast<sycl::half>(rb[static_cast<size_t>(j) * D + i]));
+            const float inv = 1.0f / static_cast<float>(C);
+            acc = acc * inv;
+            xs[i] = acc;
+            it.barrier(sycl::access::fence_space::local_space);
+            if (i == 0) {
+                double sum = 0;
+                for (uint32_t k = 0; k < D; k++) {
+                    const float sq = xs[k] * xs[k];
+                    sum += static_cast<double>(sq);
+                }
+                sc[0] = 1.0f / sycl::sqrt(static_cast<float>(sum / static_cast<double>(D)) + eps);
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            const float q = xs[i] * sc[0];
+            ys[i] = q * wn[i];
+            it.barrier(sycl::access::fence_space::local_space);
+            const uint32_t half = n_rot / 2;
+            uint16_t *po = pool + static_cast<size_t>(b) * D;
+            if (i < half) {
+                const float *tb = rope + static_cast<size_t>(blk) * n_rot;
+                const float c = tb[2 * i], s = tb[2 * i + 1];
+                const float x0 = ys[i], x1 = ys[i + half];
+                const float p1 = x1 * s, p2 = x1 * c;
+                const float lo = sycl::fma(x0, c, -p1), hi = sycl::fma(x0, s, p2);
+                po[i] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(lo));
+                po[i + half] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(hi));
+            } else if (i >= n_rot) {
+                po[i] = sycl::bit_cast<uint16_t>(static_cast<sycl::half>(ys[i]));
+            }
+        });
+    });
+}
+
 } // namespace
 
 // =============================================================================================================================
@@ -1531,6 +1611,20 @@ void sk_ple_conv(float *res, const float *norm, const float *value, const float 
     if (K < 1 || dil < 1 || H != (K - 1) * dil) die("sycl kernels: the n-gram conv has %d taps, dilation %d and a history of %d (expected %d)", K, dil, H, (K - 1) * dil);
     if (n <= 0) return;
     ple_conv_launch(res, norm, value, z, hist, w, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D), static_cast<uint32_t>(K), static_cast<uint32_t>(dil), static_cast<uint32_t>(H), bf16 != 0);
+}
+
+void sk_idx_keys(const float *x, const uint16_t *w, uint16_t *out, int n, int n_in, int D) {
+    sk_enter("sk_idx_keys");
+    if (n_in % 32 != 0 || n_in <= 0 || D <= 0) die("sycl kernels: the indexer keys take rows of a multiple of 32 values (%d) and %d outputs", n_in, D);
+    if (n <= 0) return;
+    idx_keys_launch(x, w, out, static_cast<size_t>(n), static_cast<uint32_t>(n_in), static_cast<uint32_t>(D));
+}
+
+void sk_idx_pool(const uint16_t *raw, uint16_t *pool, const float *wn, const float *rope, int b0, int nb, int D, int C, int n_rot, float eps) {
+    sk_enter("sk_idx_pool");
+    if (D <= 0 || D > 256 || C < 1 || n_rot < 0 || n_rot > D || n_rot % 2) die("sycl kernels: the indexer pool takes rows of up to 256 values (%d), %d cells a block and a rotation of %d", D, C, n_rot);
+    if (nb <= 0) return;
+    idx_pool_launch(raw, pool, wn, rope, static_cast<uint32_t>(b0), static_cast<uint32_t>(nb), static_cast<uint32_t>(D), static_cast<uint32_t>(C), static_cast<uint32_t>(n_rot), eps);
 }
 
 void sk_exp_ports(int port, const float *x, float *y, size_t n) {
