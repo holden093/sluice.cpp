@@ -1161,7 +1161,10 @@ void ple_gate_launch(const float *key, const float *res, const float *value, con
 // One thread a channel c = s * D + i (adjacent threads, adjacent channels): the depthwise causal convolution over the tokens, dilated by dil, with the history of the earlier batches (hist [ch][H]) in front,
 // out[t] = sum over k of w[k] * x[t + k * dil], x(j) = hist[j] for j < H else norm[j - H] (rounded to BF16 first when the weights are BF16: the CPU rounds the whole padded row);
 // then res[t][c] += value[t][i] * z[t][s] + silu(out[t]). The history is then advanced to the last H values of the padded row, in place (the source index n + j is always ahead of j).
-void ple_conv_launch(float *res, const float *norm, const float *value, const float *z, float *hist, const float *w, size_t n, uint32_t hc, uint32_t D, uint32_t K, uint32_t dil, uint32_t H, bool bf16) {
+// Q4.9f: with n_keep > 0 the rollback points are stored first (snap [n_keep][ch][H], the layout of m->ple_snap in src/model_qwen4.c): snap[k - 1] is the history after undoing k tokens, the H values at
+// padded positions n - k .. n - k + H - 1 of [hist | norm] (the raw normalized values, not BF16-rounded: the CPU's pad row), read before the history is advanced. n_keep <= n.
+void ple_conv_launch(float *res, const float *norm, const float *value, const float *z, float *hist, const float *w, size_t n, uint32_t hc, uint32_t D, uint32_t K, uint32_t dil, uint32_t H, bool bf16,
+                     float *snap, uint32_t n_keep) {
     const size_t ch = static_cast<size_t>(hc) * D;
     Q().parallel_for(sycl::nd_range<1>((ch + 63) / 64 * 64, 64), [=](sycl::nd_item<1> it) {
         const size_t c = it.get_global_linear_id();
@@ -1179,6 +1182,13 @@ void ple_conv_launch(float *res, const float *norm, const float *value, const fl
             const float gated = value[t * D + i] * z[t * hc + s];
             const float add = gated + silu_poly(sum);
             res[t * ch + c] += add;
+        }
+        for (uint32_t k = 1; k <= n_keep; k++) {
+            float *dst = snap + (static_cast<size_t>(k - 1) * ch + c) * H;
+            for (uint32_t j = 0; j < H; j++) {
+                const size_t src = n - k + j;
+                dst[j] = src < H ? h[src] : norm[(src - H) * ch + c];
+            }
         }
         for (uint32_t j = 0; j < H; j++) {
             const size_t src = n + j;
@@ -1528,9 +1538,15 @@ void sk_ple_gate(const float *key, const float *res, const float *value, const f
 
 void sk_ple_conv(float *res, const float *norm, const float *value, const float *z, float *hist, const float *w, int n, int hc, int D, int K, int dil, int H, int bf16) {
     sk_enter("sk_ple_conv");
+    sk_ple_conv_snap(res, norm, value, z, hist, w, n, hc, D, K, dil, H, bf16, nullptr, 0);
+}
+
+void sk_ple_conv_snap(float *res, const float *norm, const float *value, const float *z, float *hist, const float *w, int n, int hc, int D, int K, int dil, int H, int bf16, float *snap, int n_keep) {
+    sk_enter("sk_ple_conv_snap");
+    if (n_keep < 0 || n_keep > n || (n_keep > 0 && !snap)) die("sycl kernels: the n-gram conv keeps %d rollback points of a batch of %d", n_keep, n);
     if (K < 1 || dil < 1 || H != (K - 1) * dil) die("sycl kernels: the n-gram conv has %d taps, dilation %d and a history of %d (expected %d)", K, dil, H, (K - 1) * dil);
     if (n <= 0) return;
-    ple_conv_launch(res, norm, value, z, hist, w, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D), static_cast<uint32_t>(K), static_cast<uint32_t>(dil), static_cast<uint32_t>(H), bf16 != 0);
+    ple_conv_launch(res, norm, value, z, hist, w, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D), static_cast<uint32_t>(K), static_cast<uint32_t>(dil), static_cast<uint32_t>(H), bf16 != 0, snap, static_cast<uint32_t>(n_keep));
 }
 
 void sk_exp_ports(int port, const float *x, float *y, size_t n) {

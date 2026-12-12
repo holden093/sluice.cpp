@@ -32,6 +32,12 @@ size_t idx_pool_bytes(const model *m) { return ((size_t)m->n_ctx / (size_t)m->id
 // The memory the slots hold, by what it is: the KV cells of the attention slots (allocated, resident) and the rollback snapshots of the recurrent ones.
 void state_mem(const model *m, size_t *kv_alloc, size_t *kv_touched, size_t *snap_alloc, size_t *snap_touched) {
     *kv_alloc = *kv_touched = *snap_alloc = *snap_touched = 0;
+    if (m->ple_snap) { // qwen4exp's n-gram history rollback points (src/model_qwen4.c): shared (page-rounded) with a GPU rollback backend, else heap
+        const size_t b0 = (size_t)m->snap_cap * (size_t)m->hc * (size_t)m->n_embd * (size_t)m->ple_hist_len * sizeof(float);
+        const size_t b = m->gpu_rollback ? (b0 + 4095) & ~(size_t)4095 : b0;
+        *snap_alloc += b;
+        *snap_touched += mem_touched(m->ple_snap, b);
+    }
     for (int i = 0; i <= m->n_slots; i++) {
         const slot_state *s = &m->slots[i];
         if (s->kv_k) {

@@ -601,7 +601,14 @@ void q4_deltanet(const Q4Run &r, const layer *l, const slot_state *st, const flo
     Acts *a = &g->a;
     const int n = r.n, S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
     if (m->ssm_kernel > 8) die("gpu: conv kernel of %d", m->ssm_kernel);
-    if (m->gpu_keep > 0) die("gpu: the qwen4exp layer keeps no rollback points yet");
+    // Q4.9f: rollback points of a verify batch (m->gpu_keep rows), the kernels of the qwen35moe layer (sk_conv_snap, sk_gdn_snap) on the same layouts: the conv state is [channels][K - 1] and the
+    // DeltaNet state [heads][128][128] in both architectures (checked here, not assumed: the snapshots are sized from these dimensions)
+    const int keep = m->gpu_keep;
+    if (keep > 0) {
+        if (m->conv_bytes != (size_t)(m->ssm_kernel - 1) * (size_t)ch * sizeof(float) || m->dn_bytes != (size_t)V * (size_t)S * (size_t)S * sizeof(float))
+            die("gpu: the rollback points of the qwen4exp layer: conv state %zu and DeltaNet state %zu bytes for %d channels and %d heads of %d", m->conv_bytes, m->dn_bytes, ch, V, S);
+        if (keep > n || !st->conv_snap || !st->dn_snap) die("gpu: %d rollback points of a batch of %d tokens, snapshots %s", keep, n, st->conv_snap && st->dn_snap ? "allocated" : "not allocated");
+    }
     const In in = block_in(g, x, n, fmt_mask({&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}));
     mm(&l->wqkv, in, a->big1, n);
     q4_tap(r, "dn_qkv", a->big1, n, ch);
@@ -613,10 +620,12 @@ void q4_deltanet(const Q4Run &r, const layer *l, const slot_state *st, const flo
     q4_tap(r, "dn_beta", a->beta, n, V);
     q4_tap(r, "dn_gamma", a->gamma, n, V);
     q4_tap(r, "dn_zgate", a->big2, n, m->ssm_inner);
+    if (keep > 0) sk_conv_snap(a->big1, st->conv_state, st->conv_snap, n, ch, m->ssm_kernel, keep); // before sk_conv advances the state
     sk_conv(a->big1, st->conv_state, l->ssm_conv1d, a->big4, n, ch, m->ssm_kernel, 2 * G, S, m->rms_eps / (float)S, 1.0f / sqrtf((float)S));
     q4_tap(r, "dn_conv", a->big4, n, ch);
     if (S != 128) die("gpu: DeltaNet state of %d", S);
-    sk_gdn(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
+    if (keep > 0) sk_gdn_snap(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch, st->dn_snap, keep);
+    else sk_gdn(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
     q4_tap(r, "dn_out", a->big3, n, m->ssm_inner);
     sk_rms p = rms_rows(a->big3, a->big3, l->ssm_norm, S, m->rms_eps, n * V);
     p.mul = a->big2;
@@ -808,6 +817,7 @@ void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res
     gpu *g = m->gpu;
     if (!g) die("gpu: no GPU backend for the qwen4exp layer");
     if (!m->hc) die("gpu: gpu_sycl_q4_layer is for qwen4exp");
+    m->gpu_keep = 0; // the test hooks keep no rollback points (gpu_keep is the last decode's)
     if (n < 1 || n > m->n_ubatch) die("gpu: a qwen4exp layer batch of %d tokens (the ubatch is %d)", n, m->n_ubatch);
     int si = -1;
     for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
@@ -844,7 +854,10 @@ void q4_ple_gpu(gpu *g, int il, int n) {
     mm(&l->ple_key, in, a->gate4, n);
     mm(&l->ple_value, in, a->mixed, n);
     sk_ple_gate(a->gate4, a->res, a->mixed, l->ple_norm_key, l->ple_norm_query, l->ple_norm_conv, a->inject, a->gate4, n, hc, D, m->rms_eps);
-    sk_ple_conv(a->res, a->gate4, a->mixed, a->inject, m->ple_hist, l->ple_conv, n, hc, D, m->ple_conv_kernel, m->ple.ngram, m->ple_hist_len, m->ple_conv_type == T_BF16);
+    // Q4.9f: the history before the batch advances, as it was after each of the last m->gpu_keep tokens' predecessors (m->ple_snap, the CPU's layout; restored by ple_restore on a rollback)
+    const int keep = m->gpu_keep;
+    if (keep > n || (keep > 0 && !m->ple_snap)) die("gpu: %d rollback points of the n-gram history for a batch of %d tokens, snapshots %s", keep, n, m->ple_snap ? "allocated" : "not allocated");
+    sk_ple_conv_snap(a->res, a->gate4, a->mixed, a->inject, m->ple_hist, l->ple_conv, n, hc, D, m->ple_conv_kernel, m->ple.ngram, m->ple_hist_len, m->ple_conv_type == T_BF16, m->ple_snap, keep);
 }
 
 // SLUICE_GPU_TIMING for qwen4exp (batches of Q4_TIMING_MIN tokens or more): one summary line, and with SLUICE_GPU_TIMING=2 the per-layer table of the handoffs. The handoff time includes the
@@ -925,7 +938,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
                 // (they are: the CPU returns before the enqueue, host stores to the shared region are visible to a kernel enqueued afterwards).
                 sk_wait();
                 g->q4s.ple_waits++;
-                model_q4_ple_op(m, il, a->res, n, pos0, 0);
+                model_q4_ple_op(m, il, a->res, n, pos0, m->gpu_keep);
                 if (tap && q4_wanted(names, "ple_out")) tap(ctx, "ple_out", il, a->res, n, hc * D);
             }
         }
@@ -951,6 +964,7 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
     gpu *g = m->gpu;
     if (!g) die("gpu: no GPU backend for the qwen4exp forward");
     if (!m->hc) die("gpu: gpu_sycl_q4_forward is for qwen4exp");
+    m->gpu_keep = 0; // the test hooks keep no rollback points (gpu_keep is the last decode's)
     if (q4_over_budget(m, pos0, n, why, cap)) return -1; // before anything is touched
     if (n < 1 || n > m->n_ubatch || n_output < 1 || n_output > n || pos0 + n > m->n_ctx) die("gpu: a qwen4exp batch of %d tokens (%d outputs) at %d (ubatch %d, context %d)", n, n_output, pos0, m->n_ubatch, m->n_ctx);
     const int V = m->n_vocab, D = m->n_embd;
@@ -981,7 +995,9 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
     const int D = m->n_embd, pos0 = m->n_past;
     char why[300];
     if (q4_over_budget(m, pos0, n, why, sizeof why)) die("%s", why);
-    if (m->gpu_keep > 0) die("gpu: a decode with rollback points is not available for qwen4exp (--draft-max waits for Q4.9f)");
+    // Q4.9f: the verify decode (rollback points) has its snapshot kernels checked on carl's OpenCL CPU device only, this wiring not yet run (docs/dev/gpu-backend.md); the GPU's own checks come later, so it stays refused unless a test asks (SLUICE_TEST_Q4_GPU_DRAFT=1)
+    if (m->gpu_keep > 0 && !getenv("SLUICE_TEST_Q4_GPU_DRAFT")) die("gpu: a decode with rollback points is not available for qwen4exp (--draft-max waits for Q4.9f)");
+    if (m->gpu_keep > 0 && n >= SK_MM_MIN_N) die("gpu: a decode with rollback points of %d tokens (batch invariance needs fewer than %d)", n, SK_MM_MIN_N);
     if (n < 1 || n > m->n_ubatch || n_output < 1 || n_output > n || pos0 + n > m->n_ctx) die("gpu: a qwen4exp batch of %d tokens (%d outputs) at %d (ubatch %d, context %d)", n, n_output, pos0, m->n_ubatch, m->n_ctx);
     const double t0 = now_sec();
     m->n_kept = 0;
@@ -997,6 +1013,8 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
     sk_wait();
     m->h = a->hout;
     m->n_h = n_output;
+    // the draft head reads the streams before the head mixer (model_row_h: m->hid, h_width = hc * D wide): the residual of the output rows, which the GPU left in a->res (valid until the next decode)
+    m->hid = a->res + (size_t)(n - n_output) * (size_t)m->hc * (size_t)D;
     m->n_past = pos0 + n;
     m->n_kv_valid = m->n_past;
     m->t.gpu += now_sec() - t0;
@@ -1141,6 +1159,7 @@ void gpu_sycl_q4_ple(model *m, int il, float *res, int n, int pos0) {
     try {
         gpu *g = m->gpu;
         if (!m->hc || m->ple_layer != il) die("gpu: gpu_sycl_q4_ple is for the n-gram layer of qwen4exp");
+        m->gpu_keep = 0; // the test hooks keep no rollback points (gpu_keep is the last decode's)
         if (n < 1 || n > m->n_ubatch) die("gpu: an n-gram batch of %d tokens (the ubatch is %d)", n, m->n_ubatch);
         Acts *a = &g->a;
         sk_wait();

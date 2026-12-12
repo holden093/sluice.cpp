@@ -413,8 +413,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (p->gpu) {
         char why[256];
         if (!model_gpu_fit(m, why, sizeof why)) die("the GPU backend cannot run this model: %s (use --cpu)", why);
-        // qwen4exp's MTP head runs on the CPU only until Q4.9f: drafting with the GPU forward is refused (the CPU path drafts).
-        if (m->hc && p->draft_max > 0) die("--draft-max %d is not available for qwen4exp on the GPU yet: its MTP head has no GPU kernels until Q4.9f (use --cpu, or --draft-max 0)", p->draft_max);
+        // qwen4exp's MTP head runs on the CPU only until Q4.9f: drafting with the GPU forward is refused (the CPU path drafts). Q4.9f-a built the verify decode's rollback on the GPU (its snapshot kernels checked on carl's OpenCL CPU device only, the wiring not yet run on the GPU);
+        // SLUICE_TEST_Q4_GPU_DRAFT=1 (a test) lifts the refusal here and in q4_decode until the GPU's own checks pass.
+        if (m->hc && p->draft_max > 0 && !getenv("SLUICE_TEST_Q4_GPU_DRAFT")) die("--draft-max %d is not available for qwen4exp on the GPU yet: its MTP head has no GPU kernels until Q4.9f (use --cpu, or --draft-max 0)", p->draft_max);
         // The shared expert width is a weight shape: read from the tensor, before any weight is loaded or imported.
         const gpu_impl *impl = gpu_impl_for(m, why, sizeof why);
         for (int il = 0; il < m->n_layer; il++) {

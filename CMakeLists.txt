@@ -526,3 +526,6 @@ include(cmake/q4_9e.cmake)
 
 # Q4T: the tiny Qwen4 with an independent PyTorch oracle (cmake/q4_tiny.cmake, tools/tiny/).
 include(cmake/q4_tiny.cmake)
+
+# Q4.9f-a: the GPU rollback-point kernels of qwen4exp against the CPU path, functionally, on the device the test chooses (cmake/q4_9fa.cmake).
+include(cmake/q4_9fa.cmake)
