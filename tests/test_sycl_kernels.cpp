@@ -6,7 +6,8 @@
 // and sqrt equal the CPU's bit for bit). SYCL_CHECK_TIME=1 times every kernel layout (n = 512 and 2048 and the expert
 // tiles for the batch kernels); SYCL_CHECK_NMAX=n skips sizes above n. Y3a (rmsnorm, ew, conv, gdn, rope, route, combine): SYCL_CHECK_CASE=text
 // runs only kernels whose name contains it, SYCL_CHECK_Y3A_ONLY=1 skips the Y1/Y2 cases. Needs a Level Zero GPU and a model
-// (skips with 77 without). Usage: test_sycl_kernels model.gguf
+// (skips with 77 without). Q4.10k-a: the oneMKL BF16 cases (T1 path and accuracy, T2 the SLUICE_NO_ONEMKL switch, T3 the rounding, T4 determinism); SYCL_CHECK_ONEMKL_ONLY=1 runs them alone,
+// SLUICE_TEST_EXPECT_ONEMKL=1 makes a build without oneMKL fail. Usage: test_sycl_kernels model.gguf
 #include <algorithm>
 #include <functional>
 #include <immintrin.h>
@@ -1089,6 +1090,142 @@ static int check_bf16_batch(const bigbufs &bb) {
         sy_free(w);
     }
     g_compare_all = false;
+    return ok;
+}
+
+// ---- Q4.10k-a: oneMKL's BF16 GEMM behind sk_mm (SYCL_CHECK_BF16_ONLY=1 runs this with the other BF16 cases).
+// The path that sk_mm must take for a BF16 product of n inputs and `rows` rows: sk_mv below SK_MM_MIN_N, the SIMT kernel under 8 rows, else oneMKL when the build has it (and the switch is off), else the
+// in-house matrix-engine kernel. SLUICE_TEST_EXPECT_ONEMKL=1 (set by CMake's test properties when oneMKL is in the build) makes a build without oneMKL a failure.
+static int expected_bf16_path(int n, int rows, bool switch_on) {
+    if (n < SK_MM_MIN_N) return SK_MMPATH_MV;
+    if (rows < 8) return SK_MMPATH_SIMT;
+    return (sk_have_onemkl() || getenv("SLUICE_TEST_EXPECT_ONEMKL")) && !switch_on ? SK_MMPATH_ONEMKL : SK_MMPATH_XMX;
+}
+static const char *path_name(int p) {
+    return p == SK_MMPATH_MV ? "sk_mv" : p == SK_MMPATH_SIMT ? "simt" : p == SK_MMPATH_XMX ? "xmx" : p == SK_MMPATH_ONEMKL ? "onemkl" : "none";
+}
+// One case: weights w (rows x n_in, BF16), n inputs of unit scale, Y pre-filled with NaN. T1: the default (or, with the switch, the in-house) path against the CPU within 1e-5 and the path counter.
+// With the switch set, T2: the same Y bit for bit as sk_mm_variant with the batch default.
+static int onemkl_case(const char *what, const uint8_t *w, int n_in, int rows, int n, bool switch_on, bool all_tokens) {
+    const size_t row_bytes = gguf_row_bytes(T_BF16, n_in);
+    float *x = (float *)sy_alloc_shared((size_t)n * n_in * 4), *y = (float *)sy_alloc_shared((size_t)n * rows * 4), *y2 = (float *)sy_alloc_shared((size_t)n * rows * 4);
+    if (!x || !y || !y2) die("sycl check: onemkl case %s: %s", what, sy_error());
+    fill_inputs(x, n, n_in, (unsigned)(n_in * 31 + rows + n));
+    const size_t qb = quant_input_bytes(T_BF16, n_in);
+    uint8_t *cq = (uint8_t *)aligned_alloc(64, ((qb * (size_t)n) + 63) & ~(size_t)63);
+    for (int t = 0; t < n; t++) quant_input(T_BF16, x + (size_t)t * n_in, cq + (size_t)t * qb, n_in);
+    quant_dot_fn dot = quant_dot_for(T_BF16);
+    g_compare_all = all_tokens;
+    std::vector<double> ref((size_t)n * rows, 0.0);
+    for (int t = 0; t < n; t++)
+        if (compared(t, n))
+            for (int r = 0; r < rows; r++) ref[(size_t)t * rows + r] = dot(n_in, w + (size_t)r * row_bytes, cq + (size_t)t * qb);
+    for (size_t i = 0; i < (size_t)n * rows; i++) y[i] = NAN;
+    if (switch_on) setenv("SLUICE_NO_ONEMKL", "1", 1);
+    else unsetenv("SLUICE_NO_ONEMKL");
+    sk_mm(T_BF16, w, row_bytes, x, nullptr, nullptr, y, n_in, rows, n);
+    sk_wait();
+    unsetenv("SLUICE_NO_ONEMKL");
+    const int path = sk_mm_bf16_last(), want = expected_bf16_path(n, rows, switch_on);
+    check_diff d = {0, 0};
+    compare_rows(ref.data(), y, n, rows, &d);
+    char nm[220];
+    snprintf(nm, sizeof nm, "%s%s [%s]", what, switch_on ? " NO_ONEMKL" : "", path_name(path));
+    int ok = report(nm, n, d, 0);
+    if (path != want) {
+        fprintf(stderr, "%-44s n=%d  path %s, expected %s  FAIL\n", nm, n, path_name(path), path_name(want));
+        ok = 0;
+    }
+    if (switch_on && n >= SK_MM_MIN_N) { // T2: bit-identical to the in-house kernel that sk_mm picked before this step
+        for (size_t i = 0; i < (size_t)n * rows; i++) y2[i] = NAN;
+        sk_mm_variant(T_BF16, rows >= 8 ? sk_mm_default(T_BF16) : 0, w, row_bytes, x, nullptr, nullptr, y2, n_in, rows, n);
+        sk_wait();
+        const long bad = memcmp(y, y2, (size_t)n * rows * 4) != 0 ? 1 : 0;
+        fprintf(stderr, "%-44s n=%d  bits differing from sk_mm_variant (batch default): %s  %s\n", nm, n, bad ? "yes" : "none", bad ? "FAIL" : "ok");
+        ok &= bad == 0;
+    }
+    g_compare_all = false;
+    free(cq);
+    sy_free(x);
+    sy_free(y);
+    sy_free(y2);
+    return ok;
+}
+
+static int check_bf16_onemkl(const bigbufs &) {
+    int ok = 1;
+    const bool expect = getenv("SLUICE_TEST_EXPECT_ONEMKL") != nullptr;
+    fprintf(stderr, "%-44s sk_have_onemkl() = %d%s  %s\n", "onemkl build", sk_have_onemkl(), expect ? " (the build must have it)" : "", expect && !sk_have_onemkl() ? "FAIL" : "ok");
+    if (expect && !sk_have_onemkl()) ok = 0;
+    const struct { const char *what; int n_in, rows; } shapes[] = {
+        {"wqkv", 2048, 8192}, {"wqkv_gate", 2048, 4096}, {"ssm_out/wo", 4096, 2048}, {"alpha/beta", 2048, 32}, {"wk/wv", 2048, 512}, {"hc down", 8192, 260}, {"hc up", 256, 8192},
+        {"shared down", 512, 2048}, {"37 rows", 2048, 37}, {"261 rows", 2048, 261}, {"K 192", 192, 520}, {"K 320", 320, 100}, {"4 rows", 2048, 4}};
+    for (const auto &sh : shapes) {
+        uint8_t *w = wide_bf16_weights(sh.n_in, sh.rows, (unsigned)(sh.n_in * 13 + sh.rows));
+        char what[96];
+        snprintf(what, sizeof what, "onemkl %s %d x %d", sh.what, sh.rows, sh.n_in);
+        for (int n : {SK_MM_MIN_N - 1, 64, 100, 512, 1313, 1314, 2048}) { // 64 and 100 are literal: they pin the documented threshold (SK_ONEMKL_MIN_N = 64), which a case written with the macro would follow
+            if (sh.rows == 4 && n > 512) continue; // the SIMT kernel: slow, and not an engine shape
+            ok &= onemkl_case(what, w, sh.n_in, sh.rows, n, false, false);
+            ok &= onemkl_case(what, w, sh.n_in, sh.rows, n, true, false); // T2 below: the same cases with the switch set (env read per call)
+        }
+        sy_free(w);
+    }
+    // T3: the rounding of the oneMKL path equals the CPU's f32_to_bf16 bit for bit: ties to even in both directions, values that round up into the next binade, the largest finite value, denormals,
+    // infinities, the NaNs (ggml's rule), and 65,536 random bit patterns
+    if (sk_have_onemkl()) {
+        std::vector<uint32_t> bits = {0x3f808000u, 0x3f818000u, 0x3f808001u, 0x3f817fffu, 0xbf808000u, 0xbf818000u, 0x3fff8000u, 0x3fffffffu, 0x7f7f8000u, 0x7f7fffffu, 0xff7fffffu, 0x00000001u, 0x00008000u, 0x00018000u,
+                                      0x007fffffu, 0x80008000u, 0x00000000u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7f800001u, 0xffffffffu, 0xff800001u, 0x7fbfffffu};
+        unsigned seed = 99;
+        while (bits.size() < 65536) bits.push_back((uint32_t)rand_r(&seed) ^ ((uint32_t)rand_r(&seed) << 16));
+        const size_t cnt = bits.size();
+        float *x = (float *)sy_alloc_shared(cnt * 4);
+        uint16_t *out = (uint16_t *)sy_alloc_shared(cnt * 2);
+        memcpy(x, bits.data(), cnt * 4);
+        for (size_t i = 0; i < cnt; i++) out[i] = 0x5a5a;
+        sk_onemkl_round(x, out, cnt);
+        sk_wait();
+        std::vector<uint16_t> cpu(cnt);
+        quant_input(T_BF16, x, cpu.data(), (int)cnt);
+        long bad = 0;
+        for (size_t i = 0; i < cnt; i++) {
+            if (out[i] != cpu[i]) {
+                if (bad < 4) fprintf(stderr, "  T3: %08x -> device %04x, cpu %04x\n", bits[i], out[i], cpu[i]);
+                bad++;
+            }
+        }
+        fprintf(stderr, "%-44s %zu values (edge cases and random bits), device rounding differing from the CPU's: %ld  %s\n", "onemkl T3 rounding", cnt, bad, bad ? "FAIL" : "ok");
+        ok &= bad == 0;
+        sy_free(x);
+        sy_free(out);
+    }
+    // T4: two identical oneMKL calls give identical bits
+    {
+        uint8_t *w = wide_bf16_weights(2048, 8192, 2048 * 17 + 8192);
+        const int n = 1314;
+        float *x = (float *)sy_alloc_shared((size_t)n * 2048 * 4), *ya = (float *)sy_alloc_shared((size_t)n * 8192 * 4), *yb = (float *)sy_alloc_shared((size_t)n * 8192 * 4);
+        fill_inputs(x, n, 2048, 4242);
+        for (size_t i = 0; i < (size_t)n * 8192; i++) ya[i] = yb[i] = NAN;
+        sk_mm(T_BF16, w, gguf_row_bytes(T_BF16, 2048), x, nullptr, nullptr, ya, 2048, 8192, n);
+        sk_mm(T_BF16, w, gguf_row_bytes(T_BF16, 2048), x, nullptr, nullptr, yb, 2048, 8192, n);
+        sk_wait();
+        const bool same = memcmp(ya, yb, (size_t)n * 8192 * 4) == 0;
+        fprintf(stderr, "%-44s 8192 x 2048 at %d: two identical calls (path %s) give the same bits: %s  %s\n", "onemkl T4 determinism", n, path_name(sk_mm_bf16_last()), same ? "yes" : "no", same ? "ok" : "FAIL");
+        ok &= same;
+        sy_free(x);
+        sy_free(ya);
+        sy_free(yb);
+        sy_free(w);
+    }
+    // every token compared: a dropped tail or a wrong ldc fails here
+    {
+        uint8_t *w = wide_bf16_weights(8192, 260, 8192 * 13 + 260);
+        ok &= onemkl_case("onemkl ALL TOKENS 260 x 8192", w, 8192, 260, 1313, false, true);
+        sy_free(w);
+        w = wide_bf16_weights(2048, 37, 2048 * 13 + 37);
+        ok &= onemkl_case("onemkl ALL TOKENS 37 x 2048", w, 2048, 37, 2048, false, true);
+        sy_free(w);
+    }
     return ok;
 }
 
@@ -3220,9 +3357,17 @@ int main(int argc, char **argv) {
         printf("%s\n", ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }
+    if (getenv("SYCL_CHECK_ONEMKL_ONLY")) { // Q4.10k-a: the oneMKL cases alone (T1 to T4)
+        ok &= check_bf16_onemkl(bb);
+        model_free(m);
+        gguf_close(g);
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_row_lengths(bb);
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_bf16_shapes(bb);
     if (!getenv("SYCL_LAYER_ONLY")) ok &= check_bf16_batch(bb);
+    if (!getenv("SYCL_LAYER_ONLY")) ok &= check_bf16_onemkl(bb);
     if (getenv("SYCL_CHECK_BF16_ONLY")) { // the BF16 matrix cases alone (the mutants of the all-tokens comparison run this)
         model_free(m);
         gguf_close(g);

@@ -81,6 +81,17 @@ void sk_experts_allow_mv(int on);
 static inline uint64_t sk_order_key(uint32_t persistent_count, uint32_t session_heat) { return ((uint64_t)persistent_count << 32) | session_heat; }
 // Frees the batch kernels' device scratch (tests: the next call then allocates exactly what it needs).
 void sk_mm_reset_scratch(void);
+// Q4.10k-a: which path the last BF16 sk_mm took (tests; like sk_experts_last). SK_MMPATH_MV: sk_mv (one input) or the few-input kernel (2 .. SK_MM_MIN_N - 1); SIMT: the batch kernel without the matrix
+// engine (fewer than 8 rows); XMX: the in-house matrix-engine kernel; ONEMKL: oneMKL's BF16 GEMM. SK_MMPATH_NONE until the first BF16 call.
+enum { SK_MMPATH_NONE = 0, SK_MMPATH_MV = 1, SK_MMPATH_SIMT = 2, SK_MMPATH_XMX = 3, SK_MMPATH_ONEMKL = 4 };
+int sk_mm_bf16_last(void);
+// 1 when this build has oneMKL (CMake found it and -DSLUICE_ONEMKL was not OFF), else 0.
+int sk_have_onemkl(void);
+// From this many inputs a BF16 sk_mm with at least 8 rows takes oneMKL (when the build has it and SLUICE_NO_ONEMKL is not "1"): the batch-kernel boundary SK_MM_MIN_N, because oneMKL was faster than the
+// in-house kernel for every engine shape at every n from 64 up (docs/roadmap/epic-evidence/Q4/10k/a/numbers.md, "Part 1" and the sweep).
+#define SK_ONEMKL_MIN_N 64
+// Test only (T3): the rounding kernel of the oneMKL path on its own, out[i] = BF16 bits of x[i] (round to nearest even, ggml's NaN rule). Dies in a build without oneMKL.
+void sk_onemkl_round(const float *x, uint16_t *out, size_t count);
 // Batches below this many inputs (the earlier GPU backend's tile threshold): sk_mm gives every input the result sk_mv gives it, bit for bit (one input: sk_mv; 2 or more: a
 // multi-input kernel with sk_mv's default layout and summation order), so a token's result does not depend on the chunking (results.md SYCL Y4).
 #define SK_MM_MIN_N 64

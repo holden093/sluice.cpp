@@ -3,10 +3,22 @@
 # (no model needed) the way a user runs sluice, with LD_LIBRARY_PATH unset, and fails if it finds no Level Zero GPU
 # (exit 77), which is what a binary that cannot load libumf/libhwloc from its RPATH reports.
 # On a machine without the GPU set SLUICE_TEST_ALLOW_NO_GPU=1: the check then reports the skip and exits 77.
-# Usage: tests/check_gpu.sh path/to/test_sycl_mem
+# Q4.10k-a (T7): with the path of `sluice` and `mkl` or `nomkl` as the 2nd and 3rd arguments it also runs ldd on sluice with LD_LIBRARY_PATH unset: no library may be "not found", an oneMKL build must
+# resolve libmkl_sycl_blas and the other mkl libraries through its RPATH, and a build without oneMKL must list none (docs/dev/build.md).
+# Usage: tests/check_gpu.sh path/to/test_sycl_mem [path/to/sluice mkl|nomkl]
 bin=$1
 out=$(env -u LD_LIBRARY_PATH "$bin" 2>&1); rc=$?
 echo "$out" | tail -5
+ldd_fail=0
+if [ -n "$2" ]; then
+    l=$(env -u LD_LIBRARY_PATH ldd "$2" 2>&1)
+    nm=$(echo "$l" | grep -c 'libmkl_')
+    if echo "$l" | grep -q 'not found'; then echo "FAIL: ldd $2 without LD_LIBRARY_PATH has a library that is not found:"; echo "$l" | grep 'not found'; ldd_fail=1; fi
+    if [ "$3" = mkl ] && ! echo "$l" | grep -q 'libmkl_sycl_blas.*=> /'; then echo "FAIL: the oneMKL build of $2 does not resolve libmkl_sycl_blas without LD_LIBRARY_PATH"; ldd_fail=1; fi
+    if [ "$3" = nomkl ] && [ "$nm" -ne 0 ]; then echo "FAIL: the build without oneMKL links $nm mkl libraries"; ldd_fail=1; fi
+    [ $ldd_fail -eq 0 ] && echo "ok: ldd $(basename "$2") without LD_LIBRARY_PATH: every library found, $nm mkl libraries ($3)"
+fi
+if [ $ldd_fail -ne 0 ]; then exit 1; fi
 if [ $rc -eq 0 ]; then echo "ok: a Level Zero GPU was found and sycl_mem passed"; exit 0; fi
 if [ $rc -eq 77 ]; then
     if [ "${SLUICE_TEST_ALLOW_NO_GPU:-0}" = 1 ]; then echo "no GPU, accepted (SLUICE_TEST_ALLOW_NO_GPU=1): skipped"; exit 77; fi

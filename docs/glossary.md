@@ -38,6 +38,10 @@ After some time without input (300 s by default), sluice gives the expert cache 
 
 The memory in which the model keeps the keys and values of the earlier tokens, so it does not compute them again. It grows with the context. In sluice it always stays in RAM.
 
+## oneMKL
+
+Intel's math library. A build of sluice can use its matrix product for the large BF16 matrices (optional; see [Build](dev/build.md#onemkl-optional)). It is Intel's software under the Intel Simplified Software License, not MIT ([licence](dev/build.md#onemkl-licence)).
+
 ## Piece
 
 A block of memory (large, with a fixed size) that holds several slots of the expert cache. The program makes and releases the cache piece by piece.

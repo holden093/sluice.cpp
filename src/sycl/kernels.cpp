@@ -1656,6 +1656,7 @@ template <uint32_t T> inline Sub decode_x(const uint8_t *row, uint32_t sb, const
 // IQ4_XS: equal scales, which is mm_expert's sum * scale).
 int g_experts_planar = 0; // the last expert call read planar IQ3_S rows (sk_experts_planar_last)
 int g_experts_last = SK_EXP_NONE; // the kernel family of the last expert call (sk_experts_last)
+int g_bf16_last = SK_MMPATH_NONE; // the path of the last BF16 sk_mm (sk_mm_bf16_last)
 int g_experts_mv = getenv("SK_EXP_NOMV") == nullptr; // SK_EXP_NOMV=1 or sk_experts_allow_mv(0): always the joint_matrix kernels (diagnostic, tests)
 constexpr int MVX_SGW = 4; // sub-groups a work-group
 #ifndef MVX_ROWS
@@ -1971,8 +1972,18 @@ void sk_iq3s_repack(uint8_t *data, size_t rows, uint32_t n_in) { iq3s_permute(da
 void sk_iq3s_unpack(uint8_t *data, size_t rows, uint32_t n_in) { iq3s_permute(data, rows, n_in, false); }
 void sk_experts_allow_mv(int on) { g_experts_mv = on != 0; }
 
+#ifdef SLUICE_HAVE_ONEMKL
+// kernels_onemkl.cpp (Q4.10k-a)
+void onemkl_gemm_bf16(sycl::queue &q, const void *w, size_t row_bytes, const float *x, float *y, int n_in, int n_rows, int n);
+void onemkl_reset_scratch(sycl::queue &q);
+void onemkl_round_bf16(sycl::queue &q, const float *x, uint16_t *out, size_t count);
+#endif
+
 void sk_mm_reset_scratch(void) {
     Q().wait();
+#ifdef SLUICE_HAVE_ONEMKL
+    onemkl_reset_scratch(Q());
+#endif
     for (Scratch *sc : {&g_bp, &g_dp, &g_ap, &g_wd, &g_lo, &g_hi, &g_xs, &g_wm}) {
         if (sc->p) sycl::free(sc->p, Q());
         *sc = Scratch();
@@ -2022,17 +2033,45 @@ void sk_mm_experts_variant(uint32_t type, int v, const void *const *table, const
 
 static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n);
 
+int sk_mm_bf16_last(void) { return g_bf16_last; }
+
+// Q4.10k-a: oneMKL's BF16 GEMM for the large BF16 batch products (kernels_onemkl.cpp, compiled only when CMake found oneMKL: SLUICE_HAVE_ONEMKL). Without it these are the whole of it.
+#ifdef SLUICE_HAVE_ONEMKL
+int sk_have_onemkl(void) { return 1; }
+void sk_onemkl_round(const float *x, uint16_t *out, size_t count) { onemkl_round_bf16(Q(), x, out, count); }
+// SLUICE_NO_ONEMKL=1 forces the in-house kernel for every call (read per call: a getenv is nothing next to a GEMM; the tests set and clear it between calls).
+static bool onemkl_switched_off() {
+    const char *e = getenv("SLUICE_NO_ONEMKL");
+    return e && e[0] == '1' && e[1] == 0;
+}
+#else
+int sk_have_onemkl(void) { return 0; }
+void sk_onemkl_round(const float *, uint16_t *, size_t) { die("sycl kernels: sk_onemkl_round in a build without oneMKL"); }
+#endif
+
 void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n) {
     sk_enter("sk_mm");
     if (n == 1) {
+        if (type == T_BF16) g_bf16_last = SK_MMPATH_MV;
         sk_mv(type, w, row_bytes, x, q, d, y, n_in, n_rows);
         return;
     }
     if (n < SK_MM_MIN_N) {
+        if (type == T_BF16) g_bf16_last = SK_MMPATH_MV;
         sk_mv_small(type, w, row_bytes, x, q, d, y, n_in, n_rows, n);
         return;
     }
-    sk_mm_variant(type, mm_pick(type, static_cast<uint32_t>(n), row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), false), w, row_bytes, x, q, d, y, n_in, n_rows, n);
+    const int v = mm_pick(type, static_cast<uint32_t>(n), row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), false);
+#ifdef SLUICE_HAVE_ONEMKL
+    // From SK_ONEMKL_MIN_N (= SK_MM_MIN_N, so every batch kernel call) with the rows of the matrix-engine kernel (mm_pick gives the SIMT kernel under 8 rows): oneMKL (kernels_onemkl.cpp).
+    if (type == T_BF16 && n >= SK_ONEMKL_MIN_N && v != 0 && !onemkl_switched_off()) {
+        g_bf16_last = SK_MMPATH_ONEMKL;
+        onemkl_gemm_bf16(Q(), w, row_bytes, x, y, n_in, n_rows, n);
+        return;
+    }
+#endif
+    if (type == T_BF16) g_bf16_last = v == 0 ? SK_MMPATH_SIMT : SK_MMPATH_XMX;
+    sk_mm_variant(type, v, w, row_bytes, x, q, d, y, n_in, n_rows, n);
 }
 
 // Launches the few-member kernel when the arguments allow it (tiles of at most SK_EXP_MV_MEMBERS members): returns true.

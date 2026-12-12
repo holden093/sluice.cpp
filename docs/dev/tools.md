@@ -2,6 +2,10 @@
 
 Measurement tools: bench.py, regress.py, memwatch.py, sim_cache.py, memhog.py, bench_sustained.py and the power-sweep scripts. The numbers they produced are in [../results.md](../results.md); how to run benchmarks is [Benchmark](../runbook/tests.md#benchmark); tests and mutations are [testing.md](testing.md).
 
+## `onemkl_bf16_bench`
+
+`tools/sycl/onemkl_bf16_bench.cpp` (built only with oneMKL, as `onemkl_bf16_bench`) times sluice's in-house BF16 batch kernel against oneMKL's GEMM, with the rounding pass counted, on the shapes of the dense BF16 products of antirez's Qwen4 file, for 512, 1,314 and 2,048 inputs (`--n` also takes 64 to 384), with random wide-exponent weights rotated through at least 512 MiB. One `RES` line a case: back-to-back and latency time, TFLOPS, GPU clock, first-call time, error against a double reference, difference between the two, and whether two oneMKL calls give the same bits. Needs a Level Zero GPU; reads no model.
+
 ## bench.py
 
 `tools/bench.py`: benchmark experiments under the plan's measurement rules. Raw output goes to `build/bench/`.

@@ -16,6 +16,25 @@ The same flags at the compile of `kernels*.cpp` change no result and are kept fo
 
 The `sycl_kernels` self-test named here is part of the kernel check harness, described in [sycl-kernels.md](sycl-kernels.md).
 
+## oneMKL (optional)
+
+A SYCL build uses oneMKL's BF16 matrix product for the large BF16 batch products when CMake finds oneMKL ([kernels](sycl-kernels.md#q4_k-q5_k-and-bf16-q48-the-unsloth-qwen4-file) says which calls). It is never required: without it, or with `-DSLUICE_ONEMKL=OFF`, sluice builds with its own kernel only. oneMKL is Intel's, under Intel's licence, not under sluice's MIT licence ([oneMKL licence](#onemkl-licence)).
+
+- **Option:** `SLUICE_ONEMKL` (default ON). CMake prints `sluice oneMKL: BF16 GEMM on (<dir>)`, `sluice oneMKL: not found, ... (searched ...)` or `sluice oneMKL: off (-DSLUICE_ONEMKL=OFF)`.
+- **Discovery:** `-DSLUICE_MKL_ROOT=<dir>` if given; else `$MKLROOT`, then `<oneAPI root>/mkl/latest`, then the newest `<oneAPI root>/mkl/<version>`. A root needs `include/oneapi/mkl/blas.hpp` and `lib/` with `libmkl_sycl_blas`, `libmkl_intel_ilp64`, `libmkl_sequential` and `libmkl_core` (`libmkl_sycl_blas` alone does not link: it needs the three host libraries).
+- **Linking:** `find_library` takes the file names with the version number first (`libmkl_sycl_blas.so.6`, the others `.so.3`), so no unversioned link is needed; the libraries are linked by full path and their directory is added to the RPATH. The `gpu_present` test checks with `ldd` and no `LD_LIBRARY_PATH` that every library resolves (and that a build without oneMKL lists no mkl library).
+
+### oneMKL licence
+
+sluice is MIT. oneMKL is not: it is Intel's software under the **Intel Simplified Software License (Version October 2022)**. The full text is in `<oneMKL root>/share/doc/mkl/licensing/license.txt`. The host also carries the oneAPI agreement (Intel End User License Agreement for Developer Tools, Version August 2024); which of the two governs the libraries of a shipped build is not settled.
+
+- oneMKL is an optional component. A local build uses it by default when it is installed.
+- Clause 3.1(xi) of the oneAPI agreement: "You may NOT: [...] (xi) use the Materials directly or indirectly for SaaS services or service bureau purposes (i.e., a service that allows use of or access to the Materials by a third party as part of that service, such as the salesforce.com service business model)."
+- Build a sluice that is meant to serve third parties with `-DSLUICE_ONEMKL=OFF`.
+- `SLUICE_NO_ONEMKL=1` is **not** the way to avoid oneMKL. It only switches the code path off at run time: the libraries stay linked and are still loaded (`ldd` of such a build lists `libmkl_sycl_blas`, `libmkl_intel_ilp64`, `libmkl_sequential` and `libmkl_core`).
+- Any future package or image of sluice ships without oneMKL until the licence is clarified.
+- Anyone who ships the libraries has to meet the licence's redistribution conditions. Its words: use and redistribution "without modification"; "Redistributions must reproduce the above copyright notice and these terms of use in the Software and in the documentation and/or other materials provided with the distribution."; "No reverse engineering, decompilation, or disassembly of the Software is permitted, nor any modification or alteration of the Software or its operation at any time, including during execution."
+
 ## AOT target and JIT fallback
 
 Device code is compiled ahead of time for Lunar Lake (`SLUICE_SYCL_TARGET`, default `intel_gpu_lnl_m`, empty = JIT; the first run of a JIT binary compiles every kernel, 16 s instead of 6 s for a cold 1,314-token prompt); the offload flags are needed at the link in both modes (see above).
