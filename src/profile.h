@@ -37,7 +37,7 @@ typedef struct profile profile;
 enum {
     CK_TEMP = PK_TEMP, CK_TOP_K, CK_TOP_P, CK_MIN_P, CK_PRESENCE, CK_DRAFT_MAX, CK_CACHE_MIB, CK_THINK,
     CK_MODEL = PK_N_NUM, CK_PRESET, CK_CTX, CK_BATCH, CK_THREADS, CK_DEVICE, CK_MEM_TARGET_GIB, CK_TOOLS, CK_TOOLS_I, CK_TOOLS_MAX_CALLS, CK_TUI_MOUSE, CK_STATUS, CK_IDLE_RELEASE, CK_IDLE_FLOOR_MIB, CK_GROW_BACKGROUND, CK_PRELOAD_HOT,
-    CK_NGRAM_TABLE,
+    CK_NGRAM_TABLE, CK_DRAFT_COST,
     CK_N
 };
 // The values in force for one model: the top level, then the matching [model NAME] sections. src reads "config FILE:LINE"; strings are text (device, tools, preset, model with ~ expanded).

@@ -44,6 +44,7 @@ typedef struct chat {
     long sess_prompt, sess_gen;
     double sess_prefill_s, sess_gen_s, last_prefill_tps, last_gen_tps;
     uint64_t drafted, accepted;
+    struct draft_ctl *dctl; // the depth of the draft loop (draft_ctl.h), made with the first drafting reply
     int live; // a reply is being generated
     double live_t0;
     int live_n;

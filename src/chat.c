@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 // The turn logic of the interactive modes (-i, later the full-screen interface), with no terminal output: see chat.h.
 #include "chat.h"
+#include "draft_ctl.h"
 #include "gpu.h"
 #include "term.h"
 #include "util.h"
@@ -147,6 +148,7 @@ void chat_free(chat *ch) {
     free(ch->system);
     free(ch->hint_preset);
     if (ch->saved) model_state_free(ch->saved);
+    draft_ctl_free(ch->dctl);
     free(ch);
 }
 
@@ -204,6 +206,8 @@ static stop_reason generate(chat *ch, int lim, int *n_gen_out) {
         const int D = model_h_width(c->m), n_max = c->draft_max;
         float *dlogits = xaligned((size_t)nv * 4), *dh = xaligned((size_t)D * 4), *rows = xaligned((size_t)(n_max + 2) * (size_t)D * 4);
         int *batch = xmalloc((size_t)(n_max + 1) * sizeof(int));
+        if (!ch->dctl) ch->dctl = draft_ctl_new(n_max, c->draft_cost); // kept over the replies: the verify times and the acceptance carry on
+        draft_ctl *dc = ch->dctl;
         int done = 0, tok = sampler_sample(c->smp, c->logits, nv, c->sbuf);
         while (!done) {
             if (n_gen >= c->n_predict) { why = STOP_LENGTH; break; }
@@ -218,23 +222,32 @@ static stop_reason generate(chat *ch, int lim, int *n_gen_out) {
                 why = STOP_LENGTH;
                 break;
             }
+            const int cap = draft_ctl_begin(dc);
             int room = lim - model_n_past(c->m) - 1, want = c->n_predict - n_gen - 1;
-            int limit = n_max < room ? n_max : room;
+            int limit = cap < room ? cap : room;
             if (want < limit) limit = want;
             if (limit < 0 || chat_int(ch)) limit = 0; // Ctrl-C during this token: no drafts, the reply ends here
             int n_draft = 0;
             batch[0] = tok;
             memcpy(dh, model_mtp_pending_h(c->m), (size_t)D * 4);
             while (n_draft < limit) {
+                const double th = now_sec();
                 model_mtp_step(c->m, batch[n_draft], dh, dlogits, dh);
+                draft_ctl_head_time(dc, now_sec() - th);
                 float top_p_value;
                 const int d = sampler_draft(dlogits, nv, &top_p_value);
                 if (top_p_value < c->draft_p_min) break;
+                const int sr = draft_ctl_step(dc, n_draft + 1, top_p_value);
+                if (sr == DRAFT_DROP) break;
                 batch[++n_draft] = d;
+                if (sr == DRAFT_KEEP_STOP) break;
             }
             model_mtp_rewind(c->m);
             ch->drafted += (uint64_t)n_draft;
+            const double tv = now_sec();
             model_decode_rows(c->m, batch, n_draft + 1, n_draft + 1, n_draft);
+            const double t_verify = now_sec() - tv;
+            const uint64_t acc_before = ch->accepted;
             memcpy(rows, model_mtp_pending_h(c->m), (size_t)D * 4);
             int r = 0, next = 0;
             for (;; r++) {
@@ -255,7 +268,10 @@ static stop_reason generate(chat *ch, int lim, int *n_gen_out) {
                 }
             }
             if (r < n_draft) model_rollback(c->m, n_draft - r);
+            const double tc = now_sec();
             model_mtp_catchup(c->m, batch, rows, r + 1, rows + (size_t)(r + 1) * (size_t)D);
+            draft_ctl_head_time(dc, (now_sec() - tc) / (double)(r + 1));
+            draft_ctl_end(dc, n_draft, (int)(ch->accepted - acc_before), t_verify);
             tok = next;
         }
         free(dlogits);
@@ -637,6 +653,7 @@ static void stats_view(chat *ch) {
         ADD("drafting      up to %d per step, %llu drafted, %llu accepted (%.1f%%)\n", c->draft_max, (unsigned long long)ch->drafted, (unsigned long long)ch->accepted,
             ch->drafted ? 100.0 * (double)ch->accepted / (double)ch->drafted : 0.0);
     else ADD("drafting      off\n");
+    if (c->draft_max > 0 && ch->dctl) { char dt[1500]; draft_ctl_format(ch->dctl, dt, sizeof dt); ADD("%s", dt); }
     if (model_cache_starting(c->m)) ADD("expert cache  started small and is growing to its size (the first message waits for it)\n");
     else if (model_cache_given_back(c->m)) ADD("expert cache  released: %.0f MiB given back while idle, regrown at the next message (this command does not start it)\n", (double)model_cache_released_bytes(c->m) / (1 << 20));
     else ADD("expert cache  %.2f GiB of %.2f GiB used, hit rate %.1f%%, %.2f GiB read from NVMe\n", (double)es.used_bytes / (1 << 30), (double)es.pool_bytes / (1 << 30),

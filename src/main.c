@@ -5,6 +5,7 @@
 #include "governor.h"
 #include <time.h>
 #include "gpu.h"
+#include "draft_ctl.h"
 #include "model.h"
 #include "profile.h"
 #include "prompt_cache.h"
@@ -35,7 +36,7 @@ typedef struct {
     const char *preset, *system;
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
     const char *ngram_table; // --ngram-table or the config key: the n-gram table from a file of its own
-    int tools_mode, tools_max_calls; const char *tools_root; int interactive, i_given, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
+    int draft_cost, tools_mode, tools_max_calls; const char *tools_root; int interactive, i_given, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib; // --mem-target-gib: -1 not given (the governor is on by default in --tui and -i: auto_mem_target), 0 off
     double idle_release;  // --idle-release SECONDS: -1 not given (the default: IDLE_RELEASE_DEFAULT_S in --tui and -i, off in a one-shot run), 0 off
@@ -95,6 +96,9 @@ static void usage(void) {
         "  --stats             print memory and per-stage timing to stderr\n"
         "  --draft-max N       draft up to N tokens per step with the MTP head (default: the profile, 0 = off; at most 62)\n"
         "  --draft-p-min F     stop a draft below this top probability (default 0, as in llama.cpp)\n"
+        "  --draft-cost on|off the depth of each drafting step comes from a cost model (measured verify\n"
+        "                      times and the head's probabilities; --draft-max is its upper bound);\n"
+        "                      default off: always draft --draft-max tokens (config key draft_cost)\n"
         "  --dump-mtp FILE     for each generated token, write 3 draft steps of logits and h (raw F32)\n"
         "  --mem-target-gib F  keep the whole process near this size, shrinking the expert\n"
         "                      cache as context grows or the system runs short of memory.\n"
@@ -185,6 +189,11 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--stats")) a.stats = 1;
         else if (!strcmp(s, "--draft-max")) { a.draft_max = atoi(VAL()); a.given |= 1u << PK_DRAFT_MAX; }
         else if (!strcmp(s, "--draft-p-min")) a.draft_p_min = (float)atof(VAL());
+        else if (!strcmp(s, "--draft-cost")) {
+            const char *v = VAL();
+            if (!strcmp(v, "on")) a.draft_cost = 1; else if (!strcmp(v, "off")) a.draft_cost = 0; else die("--draft-cost takes on or off, not '%s'", v);
+            a.mgiven |= 1u << CK_DRAFT_COST;
+        }
         else if (!strcmp(s, "--dump-mtp")) a.dump_mtp = VAL();
         else if (!strcmp(s, "--mem-target-gib")) { a.mem_target_gib = atof(VAL()); a.mgiven |= 1u << CK_MEM_TARGET_GIB; }
         else if (!strcmp(s, "--idle-release")) {
@@ -283,6 +292,7 @@ static void apply_config(args *a, const cfgvals *cv) {
     if (FREE(CK_PRELOAD_HOT)) a->preload_hot = cv->v[CK_PRELOAD_HOT].num != 0;
     if (FREE(CK_TUI_MOUSE)) a->tui_mouse = cv->v[CK_TUI_MOUSE].num != 0;
     if (FREE(CK_NGRAM_TABLE)) a->ngram_table = cv->v[CK_NGRAM_TABLE].str;
+    if (FREE(CK_DRAFT_COST)) a->draft_cost = cv->v[CK_DRAFT_COST].num != 0;
     if (a->interactive) { // these keys mean something only in -i and --tui; a one-shot run ignores them (its flags are an error there)
         const int tk = a->tui ? CK_TOOLS : CK_TOOLS_I;
         if (cv->v[tk].set && !(a->mgiven & (1u << CK_TOOLS))) a->tools_mode = !strcmp(cv->v[tk].str, "off") ? 1 : !strcmp(cv->v[tk].str, "ask") ? 2 : 3;
@@ -692,7 +702,7 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
     if (model_cache_released(m) && !getenv("SLUICE_TEST_GROW_HOLD")) model_regrow_start(m);
     preset_ctx pc = {a, g};
     repl_cfg c = {.m = m, .tk = tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = st, .preset = shown_preset(a), .system = a->system, .n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch,
-                  .n_predict = a->n_predict, .draft_max = a->draft_max, .cache_mib = a->cache_mib, .draft_p_min = a->draft_p_min, .ignore_eos = a->ignore_eos, .stats = a->stats,
+                  .n_predict = a->n_predict, .draft_max = a->draft_max, .cache_mib = a->cache_mib, .draft_p_min = a->draft_p_min, .draft_cost = a->draft_cost, .ignore_eos = a->ignore_eos, .stats = a->stats,
                   .status = !a->status_off, .set_preset = change_preset, .set_preset_ctx = &pc};
     if (a->tui) tui_run(&c, a->tui_mouse);
     else repl_run(&c);
@@ -913,6 +923,7 @@ int main(int argc, char **argv) {
     int n_gen = 0;
     char piece[512];
     uint64_t n_drafted = 0, n_accepted = 0, n_rounds = 0;
+    char *draft_stats_text = NULL;
     if (a.draft_max > 0) {
         const int D = model_h_width(m);
         const int n_max = a.draft_max;
@@ -920,6 +931,21 @@ int main(int argc, char **argv) {
         float *dh = xaligned((size_t)D * 4);
         float *rows = xaligned((size_t)(n_max + 2) * (size_t)D * 4);
         int *batch = xmalloc((size_t)(n_max + 1) * sizeof(int));
+        draft_ctl *dc = draft_ctl_new(n_max, a.draft_cost);
+        // Test switches (tests/test_q4_draft_tiny.sh): SLUICE_TEST_DRAFT_ORACLE=FILE (the greedy tokens of a run without drafting, one id a line) replaces a draft by the token that run
+        // has there with the probability SLUICE_TEST_DRAFT_RATE (default 0.7, a fixed generator), so that drafts are accepted in part and the rollback of partly accepted batches is
+        // exercised on a model whose head is random; SLUICE_TEST_DUMP_GEN=FILE writes the id of every emitted token. The verify rules below are not touched by either.
+        int *oracle = NULL, n_oracle = 0;
+        double oracle_rate = getenv("SLUICE_TEST_DRAFT_RATE") ? atof(getenv("SLUICE_TEST_DRAFT_RATE")) : 0.7;
+        uint64_t oracle_rng = 88172645463325252ull;
+        if (getenv("SLUICE_TEST_DRAFT_ORACLE")) {
+            FILE *fo = fopen(getenv("SLUICE_TEST_DRAFT_ORACLE"), "r");
+            if (!fo) die_errno("open %s", getenv("SLUICE_TEST_DRAFT_ORACLE"));
+            oracle = xmalloc((size_t)(a.n_predict + 1) * sizeof(int));
+            while (n_oracle < a.n_predict && fscanf(fo, "%d", &oracle[n_oracle]) == 1) n_oracle++;
+            fclose(fo);
+        }
+        FILE *dump_gen = getenv("SLUICE_TEST_DUMP_GEN") ? fopen(getenv("SLUICE_TEST_DUMP_GEN"), "w") : NULL;
         int done = 0;
         double ts = now_sec();
         int tok = sampler_sample(&smp, logits, nv, sbuf);
@@ -938,30 +964,45 @@ int main(int argc, char **argv) {
                 fflush(stdout);
             }
             n_gen++;
+            if (dump_gen) fprintf(dump_gen, "%d\n", tok);
             sampler_accept(&smp, tok); // the presence penalty sees what was emitted, never a rejected draft
             if (n_gen >= a.n_predict) break;
 
-            // Draft from the head, starting at the token that is about to be decoded.
+            // Draft from the head, starting at the token that is about to be decoded. The cost model says how deep (draft_ctl.h); --draft-max bounds it.
+            const int cap = draft_ctl_begin(dc);
             int room = a.n_ctx - model_n_past(m) - 1, want = a.n_predict - n_gen - 1;
-            int limit = n_max < room ? n_max : room;
+            int limit = cap < room ? cap : room;
             if (want < limit) limit = want;
             if (limit < 0) limit = 0;
             int n_draft = 0;
             batch[0] = tok;
             memcpy(dh, model_mtp_pending_h(m), (size_t)D * 4);
             while (n_draft < limit) {
+                const double th = now_sec();
                 model_mtp_step(m, batch[n_draft], dh, dlogits, dh);
+                draft_ctl_head_time(dc, now_sec() - th);
                 float top_p_value;
-                const int d = sampler_draft(dlogits, nv, &top_p_value);
+                int d = sampler_draft(dlogits, nv, &top_p_value);
                 if (top_p_value < a.draft_p_min) break;
+                if (oracle) {
+                    const int at = n_gen - 1 + n_draft + 1; // the index of the token this draft stands for in the run without drafting
+                    oracle_rng ^= oracle_rng << 13; oracle_rng ^= oracle_rng >> 7; oracle_rng ^= oracle_rng << 17;
+                    if (at < n_oracle && (double)(oracle_rng >> 11) / 9007199254740992.0 < oracle_rate) { d = oracle[at]; top_p_value = (float)oracle_rate; }
+                }
+                const int sr = draft_ctl_step(dc, n_draft + 1, top_p_value);
+                if (sr == DRAFT_DROP) break;
                 batch[++n_draft] = d;
+                if (sr == DRAFT_KEEP_STOP) break;
             }
             model_mtp_rewind(m);
             n_drafted += (uint64_t)n_draft;
             n_rounds++;
 
             // Verify. Rows are sampled in order, stopping at the first difference.
+            const double tv = now_sec();
             model_decode_rows(m, batch, n_draft + 1, n_draft + 1, n_draft);
+            const double t_verify = now_sec() - tv;
+            const uint64_t acc_before = n_accepted;
             memcpy(rows, model_mtp_pending_h(m), (size_t)D * 4);
             int r = 0, next = 0;
             for (;; r++) {
@@ -980,14 +1021,21 @@ int main(int argc, char **argv) {
                     fwrite(piece, 1, w, stdout);
                     fflush(stdout);
                 }
-                if (!done) { n_gen++; sampler_accept(&smp, next); }
+                if (!done) { n_gen++; if (dump_gen) fprintf(dump_gen, "%d\n", next); sampler_accept(&smp, next); }
                 if (done) break;
             }
             if (r < n_draft) model_rollback(m, n_draft - r);
+            const double tc = now_sec();
             model_mtp_catchup(m, batch, rows, r + 1, rows + (size_t)(r + 1) * (size_t)D);
+            draft_ctl_head_time(dc, (now_sec() - tc) / (double)(r + 1));
+            draft_ctl_end(dc, n_draft, (int)(n_accepted - acc_before), t_verify);
             if (pc) pc_after_token(pc);
             tok = next;
         }
+        if (a.stats) { char buf[2048]; draft_ctl_format(dc, buf, sizeof buf); draft_stats_text = xstrdup(buf); }
+        draft_ctl_free(dc);
+        if (dump_gen) fclose(dump_gen);
+        free(oracle);
         free(dlogits);
         free(dh);
         free(rows);
@@ -1005,6 +1053,7 @@ int main(int argc, char **argv) {
     const char *force_path = getenv("SLUICE_TEST_FORCE_TOKENS");
     FILE *force = NULL;
     if (force_path && !(force = fopen(force_path, "r"))) die_errno("open %s", force_path);
+    FILE *dump_gen_plain = a.draft_max == 0 && getenv("SLUICE_TEST_DUMP_GEN") ? fopen(getenv("SLUICE_TEST_DUMP_GEN"), "w") : NULL; // test only: the id of every emitted token
     for (; a.draft_max == 0 && n_gen < a.n_predict; n_gen++) {
         if (model_n_past(m) >= a.n_ctx) {
             fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", a.n_ctx);
@@ -1016,6 +1065,7 @@ int main(int argc, char **argv) {
         if (force && (fscanf(force, "%d", &tok) != 1 || tok < 0 || tok >= nv)) die("%s: no token id for generated token %d", force_path, n_gen);
         if (!a.ignore_eos && tokenizer_is_eog(tk, tok)) break;
         sampler_accept(&smp, tok);
+        if (dump_gen_plain) fprintf(dump_gen_plain, "%d\n", tok);
         if (!a.fill_context) {
             size_t w = tokenizer_decode(tk, tok, piece, sizeof piece);
             fwrite(piece, 1, w, stdout);
@@ -1038,6 +1088,7 @@ int main(int argc, char **argv) {
         if (f_logits) fwrite(logits, 4, (size_t)nv, f_logits);
     }
     const snapshot s2 = take_snapshot(m, t_sampling);
+    if (dump_gen_plain) fclose(dump_gen_plain);
     if (f_mtp) fclose(f_mtp);
     free(mtp_logits);
     free(mtp_h);
@@ -1047,6 +1098,7 @@ int main(int argc, char **argv) {
         if (a.draft_max > 0)
             fprintf(stderr, "draft       %llu drafted, %llu accepted, %llu rounds (%.1f%% acceptance), %d head experts used\n", (unsigned long long)n_drafted,
                     (unsigned long long)n_accepted, (unsigned long long)n_rounds, n_drafted ? 100.0 * (double)n_accepted / (double)n_drafted : 0.0, model_mtp_experts_used(m));
+        if (draft_stats_text) fputs(draft_stats_text, stderr);
         fprintf(stderr, "settings    context %d, batch %d, threads %d, %s\n", a.n_ctx, a.n_ubatch, a.n_threads, a.gpu ? "gpu" : "cpu");
         print_stats(m, t0, t_load, &s0, &s1, &s2, n_ids, n_gen);
         {
