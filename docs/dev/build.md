@@ -24,6 +24,10 @@ The `sycl_kernels` self-test named here is part of the kernel check harness, des
 
 Device code is compiled ahead of time for Lunar Lake (`SLUICE_SYCL_TARGET`, default `intel_gpu_lnl_m`, empty = JIT; the first run of a JIT binary compiles every kernel, 16 s instead of 6 s for a cold 1,314-token prompt); the offload flags are needed at the link in both modes (see above).
 
+## Functional checks on an OpenCL CPU device (carl, Q4.10k-d-draft)
+
+A machine without a Level Zero GPU can still run the kernels that need no matrix engine: `cpuh/build.sh OUT TEST.cpp` builds the kernel sources (`kernels*.cpp`, `sycl_guard.cpp`, `util.c`, `tables.c`) JIT with one module a kernel and a `sy_queue()` on the OpenCL CPU device (`cpuh/shim.cpp`); run with `ONEAPI_DEVICE_SELECTOR=opencl:cpu` after `source /opt/intel/oneapi/setvars.sh`. `joint_matrix` kernels cannot run there ("no matrix hardware"). It is a test harness, not a sluice build.
+
 ## Ubuntu container with oneAPI 2026.2 (checked 2 December 2026)
 
 - Run `source /opt/intel/oneapi/setvars.sh` in the shell before `cmake` and `cmake --build`. The compiler is `icpx` 2026.2.1 and the runtime is `libsycl.so.9`. A binary that an older oneAPI built links `libsycl.so.8` and does not start, so build again.

@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <vector>
 #include <sycl/ext/oneapi/dot_product.hpp>
+#include "sycl_pack.h" // Q4.10k-d hook K0: the packed-input API (kernels_pack.cpp)
 
 extern "C" {
 #include "gguf.h"
@@ -583,6 +584,8 @@ struct MmArgs {
     float *y2;
     int *xs;                          // Q4_K, Q5_K: the sum of each member's 32 input values per sub-block, indexed as dp
     float *wmpre;                     // Q4_K, Q5_K decoded weights: the minimum term, indexed as wdpre
+    const uint8_t *w2;                // Q4.10k-d hook K1: mm_bf16_xmx<TM, true> only: a second dense matrix (n_rows2 rows) that shares the packed input; its output is y2 (row stride n_rows2)
+    uint32_t n_rows2;
 };
 typedef void (*MmFn)(const MmArgs &, uint32_t n_tiles);
 
@@ -1342,8 +1345,9 @@ void pack_bf16(const MmArgs &a, uint32_t n_tiles) {
     });
 }
 
-template <int TM> void mm_bf16_xmx(const MmArgs &a, uint32_t n_tiles) {
-    const uint32_t n_rg = (a.n_rows + 8 * TM - 1) / (8 * TM);
+template <int TM, bool P = false> void mm_bf16_xmx(const MmArgs &a, uint32_t n_tiles) { // Q4.10k-d hook K2: P = two matrices in one launch (w, w2); P = false is the kernel as it was
+    const uint32_t n_rg1 = (a.n_rows + 8 * TM - 1) / (8 * TM);
+    const uint32_t n_rg = P ? n_rg1 + (a.n_rows2 + 8 * TM - 1) / (8 * TM) : n_rg1;
     const MmArgs ar = a;
     Q().submit([&](sycl::handler &h) {
         h.parallel_for(sycl::nd_range<2>({n_rg, static_cast<size_t>(n_tiles) * 16}, {1, 16}), [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -1351,12 +1355,14 @@ template <int TM> void mm_bf16_xmx(const MmArgs &a, uint32_t n_tiles) {
             const uint32_t lane = static_cast<uint32_t>(sg.get_local_id()[0]);
             const uint32_t g = static_cast<uint32_t>(it.get_group(1));
             const TileDesc td = tile_of(ar.tiles, ar.n, g);
-            const uint32_t n_rows = ar.n_rows, n_in = ar.n_in;
+            const bool sec = P && static_cast<uint32_t>(it.get_group(0)) >= n_rg1; // the work-groups past the first matrix's row groups take the second
+            const uint32_t rg = static_cast<uint32_t>(it.get_group(0)) - (sec ? n_rg1 : 0);
+            const uint32_t n_rows = sec ? ar.n_rows2 : ar.n_rows, n_in = ar.n_in;
             const size_t ws = ar.row_bytes / 2; // weight row stride in BF16 elements
-            const sycl::ext::oneapi::bfloat16 *wb = reinterpret_cast<const sycl::ext::oneapi::bfloat16 *>(ar.table ? ar.table[td.group] : ar.w);
+            const sycl::ext::oneapi::bfloat16 *wb = reinterpret_cast<const sycl::ext::oneapi::bfloat16 *>(sec ? ar.w2 : ar.table ? ar.table[td.group] : ar.w);
             const sycl::ext::oneapi::bfloat16 *bb = reinterpret_cast<const sycl::ext::oneapi::bfloat16 *>(ar.bp) + static_cast<size_t>(g) * 4 * (n_in / 2) * 32;
             uint32_t r[TM];
-            for (int i = 0; i < TM; i++) r[i] = sycl::min(static_cast<uint32_t>(it.get_group(0)) * 8 * TM + i * 8, n_rows - 8);
+            for (int i = 0; i < TM; i++) r[i] = sycl::min(rg * 8 * TM + i * 8, n_rows - 8);
             jm_cf acc[TM][4];
             for (int i = 0; i < TM; i++)
                 for (int j = 0; j < 4; j++) mxe::joint_matrix_fill(sg, acc[i][j], 0.0f);
@@ -1376,7 +1382,7 @@ template <int TM> void mm_bf16_xmx(const MmArgs &a, uint32_t n_tiles) {
                 const uint32_t m = td.m0 + col, orow = ar.out_idx ? ar.out_idx[m] : m;
                 for (int i = 0; i < TM; i++) {
                     auto wa = sycl::ext::oneapi::detail::get_wi_data(sg, acc[i][j]);
-                    store8(ar.y + static_cast<size_t>(orow) * ar.y_stride + r[i], wa, r[i], n_rows);
+                    store8((sec ? ar.y2 : ar.y) + static_cast<size_t>(orow) * (sec ? ar.n_rows2 : ar.y_stride) + r[i], wa, r[i], n_rows);
                 }
             }
         });
@@ -1879,6 +1885,20 @@ int mm_pick(uint32_t type, uint32_t members_per_matrix, size_t matrix_bytes, uin
 // (planar IQ3_S too); their rows are word aligned for any n_in the kernels take.
 inline size_t row_align(uint32_t type_in) { return type_in == T_Q6_K || type_in == T_IQ3_S ? 2 : 4; }
 
+// Q4.10k-d hook K3: sk_mm_experts_pk makes the next mm_run take the packed inputs sk_ew_quant_pack wrote (g_pkstage) instead of packing q again; the stage must be exactly what this call reads.
+bool g_pk_active = false;
+bool pk_take(uint32_t type, MmArgs &a, uint32_t n_tiles, int nb) {
+    if (!g_pk_active) return false;
+    g_pk_active = false;
+    SkPkStage &s = g_pkstage;
+    if (!s.valid || nb != 1 || s.type != type || s.n_in != a.n_in || s.n_tiles != n_tiles || s.tiles != a.tiles || s.in_idx != a.in_idx)
+        die("sycl kernels: sk_mm_experts_pk does not match the inputs sk_ew_quant_pack packed (type %u/%u, n_in %u/%u, tiles %u/%u)", type, s.type, a.n_in, s.n_in, n_tiles, s.n_tiles);
+    a.bp = reinterpret_cast<const uint8_t *>(s.bp);
+    a.dp = s.dp;
+    a.xs = (type == T_Q4_K || type == T_Q5_K) ? s.xs : nullptr;
+    return true;
+}
+
 void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
     if (a.tiles) g_experts_last = SK_EXP_MM;
     const bool planar = (type_in & SK_PLANAR) != 0;
@@ -1895,22 +1915,25 @@ void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
         if (reinterpret_cast<uintptr_t>(a.x) % 16 != 0 || a.row_bytes % 16 != 0) die("sycl kernels: f32 batch weights or inputs are not 16-byte aligned");
         if (type == T_BF16 && v != 0) {
             if (a.n_rows < 8) die("sycl kernels: the BF16 matrix-engine kernel needs 8 rows (%u)", a.n_rows);
-            a.bp = static_cast<const uint8_t *>(scratch(g_bp, static_cast<size_t>(n_tiles) * 4 * a.n_in * 32));
-            a.bp32 = const_cast<uint8_t *>(a.bp);
-            pack_bf16(a, n_tiles);
+            if (!a.bp) { // Q4.10k-d hook K3: a caller that packed the input once (sk_bf16_pack_stage) sets bp
+                a.bp = static_cast<const uint8_t *>(scratch(g_bp, static_cast<size_t>(n_tiles) * 4 * a.n_in * 32));
+                a.bp32 = const_cast<uint8_t *>(a.bp);
+                pack_bf16(a, n_tiles);
+            }
         }
     } else {
         if (a.row_bytes % row_align(type_in) != 0) die("sycl kernels: rows of %zu bytes are not %zu-byte aligned", a.row_bytes, row_align(type_in));
         const uint32_t subs = a.n_in / 32;
         const bool pre = t[v].pre;
         const int nb = pre && type == T_Q6_K ? 2 : 1;
-        a.bp = static_cast<const uint8_t *>(scratch(g_bp, static_cast<size_t>(n_tiles) * 4 * subs * 512 * nb));
-        a.dp = static_cast<const float *>(scratch(g_dp, static_cast<size_t>(n_tiles) * 4 * subs * 16 * 4));
+        const bool prepacked = pk_take(type, a, n_tiles, nb); // Q4.10k-d hook K3: the fused silu+quant+pack made the packed inputs (sk_mm_experts_pk)
+        if (!prepacked) a.bp = static_cast<const uint8_t *>(scratch(g_bp, static_cast<size_t>(n_tiles) * 4 * subs * 512 * nb));
+        if (!prepacked) a.dp = static_cast<const float *>(scratch(g_dp, static_cast<size_t>(n_tiles) * 4 * subs * 16 * 4));
         a.grid = type == T_IQ3_S ? grid_dev() : nullptr;
         const bool has_min = type == T_Q4_K || type == T_Q5_K;
-        a.xs = has_min ? static_cast<int *>(scratch(g_xs, static_cast<size_t>(n_tiles) * 4 * subs * 16 * 4)) : nullptr;
+        if (!prepacked) a.xs = has_min ? static_cast<int *>(scratch(g_xs, static_cast<size_t>(n_tiles) * 4 * subs * 16 * 4)) : nullptr;
         static const bool nopack = getenv("SK_MM_NOPACK") != nullptr; // timing diagnostic: reuse the packed inputs of the last call
-        if (!nopack) pack_inputs(type, a, n_tiles, nb);
+        if (!nopack && !prepacked) pack_inputs(type, a, n_tiles, nb);
         if (pre) {
             uint32_t groups = 1;
             if (a.tiles)
@@ -2047,6 +2070,23 @@ static bool experts_mv(uint32_t type, MmArgs a, uint32_t n_tiles) {
     return true;
 }
 
+// Q4.10k-d hook K4 (moved out of sk_mm_experts unchanged so that sk_ew_quant_pack makes the same choice): the configuration of the matrix-engine expert product.
+// The table must hold the groups the tiles use (group g = table[g]); groups = highest group + 1. "pre" decodes every group
+// 0..groups - 1, so it is only picked when each of them has a tile (the handoff's table is compact: present experts only).
+static int experts_pick(uint32_t type, const uint32_t *tiles, int n_tiles, size_t row_bytes, int n_rows) {
+    uint32_t members = 0, groups = 1;
+    for (int i = 0; i < n_tiles; i++) {
+        members += tiles[4 * i + 2];
+        groups = std::max(groups, tiles[4 * i] + 1);
+    }
+    std::vector<char> used(groups, 0);
+    for (int i = 0; i < n_tiles; i++) used[tiles[4 * i]] = 1;
+    const bool compact = static_cast<uint32_t>(std::count(used.begin(), used.end(), 1)) == groups;
+    int v = mm_pick(type, members / groups, row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), true);
+    if (!compact && type != T_F32 && type != T_BF16 && v == MM_PRE_DEF) v = MM_FUSED_EXPERT_DEF;
+    return v;
+}
+
 void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
                    size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride) {
     sk_enter("sk_mm_experts");
@@ -2061,19 +2101,7 @@ void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tile
         a.n_in = n_in; a.n_rows = n_rows; a.y_stride = y_stride;
         if (experts_mv(type_full, a, static_cast<uint32_t>(n_tiles))) return;
     }
-    // The table must hold the groups the tiles use (group g = table[g]); groups = highest group + 1. "pre" decodes every group
-    // 0..groups - 1, so it is only picked when each of them has a tile (the handoff's table is compact: present experts only).
-    uint32_t members = 0, groups = 1;
-    for (int i = 0; i < n_tiles; i++) {
-        members += tiles[4 * i + 2];
-        groups = std::max(groups, tiles[4 * i] + 1);
-    }
-    std::vector<char> used(groups, 0);
-    for (int i = 0; i < n_tiles; i++) used[tiles[4 * i]] = 1;
-    const bool compact = static_cast<uint32_t>(std::count(used.begin(), used.end(), 1)) == groups;
-    int v = mm_pick(type, members / groups, row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), true);
-    if (!compact && type != T_F32 && type != T_BF16 && v == MM_PRE_DEF) v = MM_FUSED_EXPERT_DEF;
-    sk_mm_experts_variant(type_full, v, table, tiles, n_tiles, in_idx, out_idx, row_bytes, x, q, d, y, n_in, n_rows, y_stride);
+    sk_mm_experts_variant(type_full, experts_pick(type, tiles, n_tiles, row_bytes, n_rows), table, tiles, n_tiles, in_idx, out_idx, row_bytes, x, q, d, y, n_in, n_rows, y_stride);
 }
 
 void sk_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *table_a, const void *const *table_b, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx,
@@ -2277,3 +2305,89 @@ void sk_fp_selftest(const float *a, const float *b, float *div, float *sq, float
 } // extern "C"
 
 sycl::queue &sk_queue() { return Q(); }
+
+// ---- Q4.10k-d hooks K5: the packed-input API of sycl_pack.h that needs this file's private kernels ------------------------------------------------------------------------
+extern "C" {
+
+int sk_bf16_pk_ok(int n_in, int n_rows, int n) { return n >= SK_MM_MIN_N && n_rows >= 8 && n_in % 64 == 0; }
+
+static void bf16_pk_check(const sk_bfpack *pk, int n_in, int n, int rows) {
+    if (pk->gen != sk_pack_stage_gen()) die("sycl kernels: a packed BF16 input of stage %u is used in stage %u (its lifetime ended at the next sk_bf16_pack_stage)", pk->gen, sk_pack_stage_gen());
+    if (pk->n_in != n_in || pk->n != n || !sk_bf16_pk_ok(n_in, rows, n)) die("sycl kernels: packed BF16 input of %d x %d used for %d x %d, %d rows", pk->n, pk->n_in, n, n_in, rows);
+}
+
+void sk_mm_bf16_pk(const sk_bfpack *pk, const void *w, size_t row_bytes, float *y, int n_in, int n_rows, int n) {
+    sk_enter("sk_mm_bf16_pk");
+    bf16_pk_check(pk, n_in, n, n_rows);
+    MmArgs a = {};
+    a.w = static_cast<const uint8_t *>(w);
+    a.y = y;
+    a.row_bytes = row_bytes;
+    a.n_in = n_in; a.n_rows = n_rows; a.n = n; a.y_stride = n_rows;
+    a.bp = pk->bp;
+    mm_run(T_BF16, MM_DEF_BF16, a, (static_cast<uint32_t>(n) + SK_TILE - 1) / SK_TILE);
+}
+
+void sk_mm_bf16_pk2(const sk_bfpack *pk, const void *w0, float *y0, int rows0, const void *w1, float *y1, int rows1, size_t row_bytes, int n_in, int n) {
+    sk_enter("sk_mm_bf16_pk2");
+    bf16_pk_check(pk, n_in, n, rows0);
+    bf16_pk_check(pk, n_in, n, rows1);
+    if (reinterpret_cast<uintptr_t>(w0) % 16 != 0 || reinterpret_cast<uintptr_t>(w1) % 16 != 0 || row_bytes % 16 != 0) die("sycl kernels: BF16 pair weights are not 16-byte aligned");
+    MmArgs a = {};
+    a.w = static_cast<const uint8_t *>(w0);
+    a.w2 = static_cast<const uint8_t *>(w1);
+    a.y = y0; a.y2 = y1;
+    a.row_bytes = row_bytes;
+    a.n_in = n_in; a.n_rows = rows0; a.n_rows2 = rows1; a.n = n; a.y_stride = rows0;
+    a.bp = pk->bp;
+    g_experts_last = SK_EXP_NONE;
+    mm_bf16_xmx<2, true>(a, (static_cast<uint32_t>(n) + SK_TILE - 1) / SK_TILE); // MM_DEF_BF16 = 2 row blocks
+}
+
+int sk_ew_quant_pack(uint32_t type_full, const float *gate, const float *up, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, int8_t *q, float *d, int n_in, size_t row_bytes, int n_rows,
+                     size_t rows) {
+    sk_enter("sk_ew_quant_pack");
+    g_pkstage.valid = false;
+    const uint32_t type = type_full & ~SK_PLANAR;
+    bool pack = tiles && in_idx && n_tiles > 0 && n_in % 256 == 0 && type != T_F32 && type != T_BF16;
+    if (pack) {
+        MmArgs a = {};
+        a.tiles = tiles; a.in_idx = in_idx; a.n_in = n_in;
+        if (mv_experts_pick(type_full, a, static_cast<uint32_t>(n_tiles))) pack = false; // the few-member kernels read q and d directly
+    }
+    int nbt = 0, def = 0;
+    const MmVariant *t = pack ? mm_table(type_full, &nbt, &def) : nullptr;
+    if (pack) {
+        const int v = experts_pick(type, tiles, n_tiles, row_bytes, n_rows);
+        if (t[v].pre && type == T_Q6_K) pack = false; // two operands a block (nb 2): the unfused chain
+    }
+    if (!pack) {
+        sk_ew_quant(1, type, gate, up, q, d, rows * static_cast<size_t>(n_in), 1);
+        return 0;
+    }
+    const size_t subs = static_cast<size_t>(n_in) / 32, nt = static_cast<size_t>(n_tiles);
+    const bool has_min = type == T_Q4_K || type == T_Q5_K;
+    sk_pk_reserve(g_pkstage, nt * 4 * subs * 512, nt * 4 * subs * 16 * 4, has_min ? nt * 4 * subs * 16 * 4 : 0);
+    sk_ew_quant_pack_launch(type, gate, up, q, d, static_cast<uint32_t>(n_in), tiles, static_cast<uint32_t>(n_tiles), in_idx, g_pkstage.bp, g_pkstage.dp, has_min ? g_pkstage.xs : nullptr);
+    SkPkStage &s = g_pkstage;
+    s.valid = true; s.type = type; s.n_in = static_cast<uint32_t>(n_in); s.n_tiles = static_cast<uint32_t>(n_tiles); s.tiles = tiles; s.in_idx = in_idx;
+    return 1;
+}
+
+void sk_mm_experts_pk(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx, size_t row_bytes, const int8_t *q, const float *d,
+                      float *y, int n_in, int n_rows, int y_stride) {
+    sk_enter("sk_mm_experts_pk");
+    if (!g_pkstage.valid) die("sycl kernels: sk_mm_experts_pk without a sk_ew_quant_pack that made the packed form");
+    g_pk_active = true;
+    sk_mm_experts(type, table, tiles, n_tiles, in_idx, out_idx, row_bytes, nullptr, q, d, y, n_in, n_rows, y_stride);
+    g_pk_active = false;
+    g_pkstage.valid = false;
+}
+
+const void *sk_test_pack_scratch(int which, size_t *bytes) {
+    const Scratch &s = which == 0 ? g_bp : which == 1 ? g_dp : g_xs;
+    if (bytes) *bytes = s.bytes;
+    return s.p;
+}
+
+} // extern "C"

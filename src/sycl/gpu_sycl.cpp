@@ -28,6 +28,7 @@ extern "C" {
 }
 #include "sycl/gpu_sycl_test.h"
 #include "sycl/sycl_kernels.h"
+#include "sycl/sycl_pack.h" // Q4.10k-d hook G0
 #include "sycl/sycl_guard.h"
 #include "sycl/sycl_mem.h"
 
@@ -148,6 +149,9 @@ struct In {
     const float *d8;
     const int8_t *qk;
     const float *dk;
+    // Q4.10k-d hook G1 (SLUICE_PACK_ONCE=1): the float rows packed ONCE for the matrix engine (BF16 products); valid until the next block input is packed (sycl_pack.h)
+    bool has_pk = false;
+    sk_bfpack pk = {};
 };
 In in_one(int fmt, const float *x, const int8_t *q, const float *d) { return {x, fmt == GPU_IN_Q8_0 ? q : nullptr, fmt == GPU_IN_Q8_0 ? d : nullptr, fmt == GPU_IN_Q8_K ? q : nullptr, fmt == GPU_IN_Q8_K ? d : nullptr}; }
 
@@ -158,9 +162,40 @@ void mm_raw(uint32_t type, const void *w, size_t row_bytes, const In &in, float 
     const int8_t *q = fmt == GPU_IN_Q8_0 ? in.q8 : fmt == GPU_IN_Q8_K ? in.qk : nullptr;
     const float *d = fmt == GPU_IN_Q8_0 ? in.d8 : fmt == GPU_IN_Q8_K ? in.dk : nullptr;
     if (fmt == GPU_IN_FLOAT ? x == nullptr : q == nullptr) die("gpu: a matrix of weight type %u has no input in format %d", type, fmt);
+    if (type == T_BF16 && in.has_pk && in.pk.n_in == n_in && in.pk.n == n && sk_bf16_pk_ok(n_in, n_rows, n)) { // Q4.10k-d hook G1
+        sk_mm_bf16_pk(&in.pk, w, row_bytes, y, n_in, n_rows, n);
+        return;
+    }
     sk_mm(type, w, row_bytes, x, q, d, y, n_in, n_rows, n);
 }
 void mm(const matrix *w, const In &in, float *y, int n) { mm_raw(w->t->type, w->data, gguf_row_bytes(w->t->type, w->n_in), in, y, w->n_in, w->n_out, n); }
+
+// Q4.10k-d hook G1: SLUICE_PACK_ONCE=1 packs each BF16 block input once and runs the fused / batched kernels of sycl_pack.h (off by default: the laptop enables it after timing).
+bool pack_once() {
+    static const bool on = getenv("SLUICE_PACK_ONCE") != nullptr && strcmp(getenv("SLUICE_PACK_ONCE"), "0") != 0;
+    return on;
+}
+// Packs the float input of a block for the BF16 matrices among ms that the matrix engine serves (at least one, n >= SK_MM_MIN_N); the previous stage's pack ends here.
+void pack_in(In &in, int n, std::initializer_list<const matrix *> ms) {
+    if (!pack_once()) return;
+    int k = 0, n_in = 0;
+    for (const matrix *w : ms)
+        if (w->t && w->t->type == T_BF16 && sk_bf16_pk_ok(w->n_in, w->n_out, n) && (k == 0 || w->n_in == n_in)) { n_in = w->n_in; k++; }
+    if (k == 0) return;
+    in.pk = sk_bf16_pack_stage(in.x, n_in, n);
+    in.has_pk = true;
+}
+// Two matrices that read the same input, in one launch when both can use the packed input (DeltaNet's alpha and beta), else one product each.
+void mm_pair(const matrix *w0, float *y0, const matrix *w1, float *y1, const In &in, int n) {
+    const size_t rb = gguf_row_bytes(w0->t->type, w0->n_in);
+    if (in.has_pk && w0->t->type == T_BF16 && w1->t->type == T_BF16 && w0->n_in == w1->n_in && in.pk.n_in == w0->n_in && in.pk.n == n && sk_bf16_pk_ok(w0->n_in, w0->n_out, n) &&
+        sk_bf16_pk_ok(w1->n_in, w1->n_out, n) && rb == gguf_row_bytes(w1->t->type, w1->n_in)) {
+        sk_mm_bf16_pk2(&in.pk, w0->data, y0, w0->n_out, w1->data, y1, w1->n_out, rb, w0->n_in, n);
+        return;
+    }
+    mm(w0, in, y0, n);
+    mm(w1, in, y1, n);
+}
 
 sk_rms rms_rows(const float *x, float *y, const float *w, int n, float eps, int rows) {
     sk_rms p = {};
@@ -602,12 +637,12 @@ void q4_deltanet(const Q4Run &r, const layer *l, const slot_state *st, const flo
     const int n = r.n, S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
     if (m->ssm_kernel > 8) die("gpu: conv kernel of %d", m->ssm_kernel);
     if (m->gpu_keep > 0) die("gpu: the qwen4exp layer keeps no rollback points yet");
-    const In in = block_in(g, x, n, fmt_mask({&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}));
+    In in = block_in(g, x, n, fmt_mask({&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}));
+    pack_in(in, n, {&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}); // Q4.10k-d hook G2
     mm(&l->wqkv, in, a->big1, n);
     q4_tap(r, "dn_qkv", a->big1, n, ch);
     mm(&l->wqkv_gate, in, a->big2, n);
-    mm(&l->ssm_alpha, in, a->alpha, n);
-    mm(&l->ssm_beta, in, a->beta, n);
+    mm_pair(&l->ssm_alpha, a->alpha, &l->ssm_beta, a->beta, in, n);
     // beta = sigmoid(beta), gamma, and z gated: sigmoid for qwen4exp (m->gdn_gate_sigmoid), silu for qwen35moe
     sk_ew_ssm_gate(a->beta, a->alpha, a->gamma, l->ssm_dt, l->ssm_a, a->big2, (size_t)n * V, V, (size_t)n * m->ssm_inner, m->gdn_gate_sigmoid);
     q4_tap(r, "dn_beta", a->beta, n, V);
@@ -639,7 +674,8 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
         char why[200];
         if (l->idx_k.t && q4_over_budget(m, pos0, n, why, sizeof why)) die("gpu: %s", why);
     }
-    const In in = block_in(g, x, n, fmt_mask({&l->wq, &l->wk, &l->wv}));
+    In in = block_in(g, x, n, fmt_mask({&l->wq, &l->wk, &l->wv}));
+    pack_in(in, n, {&l->wq, &l->wk, &l->wv}); // Q4.10k-d hook G2
     mm(&l->wq, in, a->big1, n);
     q4_tap(r, "at_qfull", a->big1, n, H * HD * 2);
     mm(&l->wk, in, a->k, n);
@@ -682,7 +718,8 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     Acts *a = &g->a;
     const layer *l = &m->layers[r.il];
     const int n = r.n, D = m->n_embd, F = m->n_ff, E = m->n_expert, R = m->n_used;
-    const In in = block_in(g, x, n, fmt_mask({&l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp}));
+    In in = block_in(g, x, n, fmt_mask({&l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp}));
+    pack_in(in, n, {&l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp}); // Q4.10k-d hook G2
     mm(&l->gate_inp, in, a->logits_r, n);
     q4_tap(r, "ffn_logits", a->logits_r, n, E);
     mm(&l->gate_inp_shexp, in, a->sh_g, n);
@@ -708,10 +745,16 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
         t[4] = 0;
     }
     experts_gate_up(g, r.il, n_tiles);
-    sk_ew(1, a->gate, a->hid, a->up, nullptr, (size_t)n * R * F, 1); // silu(gate) * up
-    q4_tap(r, "ffn_hidden", a->hid, n, R * F);
-    quant(l->type_down, a->hid, n * R, F, a->qhid, a->qhidd);
-    sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, F, D, D);
+    if (pack_once() && !q4_tapped(r, "ffn_hidden") && in_format(l->type_down) != GPU_IN_FLOAT) { // Q4.10k-d hook G3: silu * up, its quantization and the matrix unit's packed form in one launch
+        const int packed = sk_ew_quant_pack(l->type_down, a->gate, a->up, a->tiles, n_tiles, a->mem_row, a->qhid, a->qhidd, F, l->row_down, D, (size_t)n * R);
+        if (packed) sk_mm_experts_pk(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, a->qhid, a->qhidd, a->down, F, D, D);
+        else sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, F, D, D);
+    } else {
+        sk_ew(1, a->gate, a->hid, a->up, nullptr, (size_t)n * R * F, 1); // silu(gate) * up
+        q4_tap(r, "ffn_hidden", a->hid, n, R * F);
+        quant(l->type_down, a->hid, n * R, F, a->qhid, a->qhidd);
+        sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, F, D, D);
+    }
     q4_tap(r, "ffn_down", a->down, n, R * D);
     // the shared expert
     mm(&l->gate_shexp, in, a->sh_gate, n);

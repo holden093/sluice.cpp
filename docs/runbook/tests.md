@@ -140,7 +140,7 @@
 
    Without `--cpu`, in a SYCL build (the `CMakeCache.txt` of the build directory has `SLUICE_SYCL:BOOL=ON`), the script starts sluice once on the verify prompt. It prints `no SYCL GPU: skipped` and exits 77 only when sluice reports the note "no SYCL GPU". It exits 1 when sluice dies or runs without a report of `(SYCL)`. In a CPU-only build (`SLUICE_SYCL=OFF`), it prints a skip note and exits 77. ctest names the GPU run `reference_gpu`.
 9. Do not tighten the thresholds in `tests/compare_logits.py`. The results cannot be bit-exact. The rule and its reason are in [AGENTS.md](../../AGENTS.md#verification-rules).
-10. After a change to a GPU kernel, `sycl_kernels` and `sycl_gpu` must pass; a change that touches the Q4_K, Q5_K or BF16 kernels must pass `sycl_kernels_q4` too. The rule is in [AGENTS.md](../../AGENTS.md#verification-rules).
+10. After a change to a GPU kernel, `sycl_kernels` and `sycl_gpu` must pass; a change that touches the Q4_K, Q5_K or BF16 kernels must pass `sycl_kernels_q4` too; a change to the packed inputs (`SLUICE_PACK_ONCE`) must pass `sycl_pack` (on the GPU also with `SYCL_PACK_PRODUCTS=1`) and `sycl_pack_stale` (a packed input used after the next stage's pack must end the run with the lifetime message); both skip, with the reason printed, when there is no GPU. The rule is in [AGENTS.md](../../AGENTS.md#verification-rules).
 
 ## Facts about the SYCL build and its tests
 

@@ -11,6 +11,7 @@
 #include "sycl_kernels.h"
 #include "sycl_dev.hpp"
 #include "sycl_mem.h"
+#include "sycl_pack.h" // Q4.10k-d hook M0
 
 #include <algorithm>
 #include <cmath>
@@ -1546,3 +1547,80 @@ void sk_exp_ports(int port, const float *x, float *y, size_t n) {
 }
 
 } // extern "C"
+
+// ---- Q4.10k-d hook M1: the fused silu * up -> quantize -> pack of the routed experts' down input (sycl_pack.h, sk_ew_quant_pack) ---------------------------------------------------------
+// One sub-group a (tile slot, column): the 16 sub-groups of a work-group are the 16 columns of one block of a tile, so the packed words of adjacent columns are adjacent in memory (pack_inputs'
+// order). Each block of the column's row is computed as ew_quant_launch computes it (ew_one<1>, then quant32 / quant256: the same code, so q and d are equal), into local memory; q and dq go
+// out as sk_ew_quant writes them, and the packed form as pack_inputs makes it (bp [blk][sub-block][8 words][16 members], dp, and for Q4_K / Q5_K xs). Columns past the tile's count in a live block
+// are zeros, as in pack_inputs; blocks with no member are not written (the kernels never read them).
+template <int QK, bool MIN>
+static void ew_quant_pack_run(const float *x, const float *b, int8_t *q, float *dq, uint32_t n_in, const uint32_t *tiles, uint32_t n_tiles, const uint32_t *in_idx, uint32_t *bp, float *dp, int *xs) {
+    const uint32_t subs = n_in / 32, nblk = n_in / QK;
+    Q().submit([&](sycl::handler &h) {
+        sycl::local_accessor<int8_t, 1> lq(16 * 256, h);
+        sycl::local_accessor<float, 1> ld(16, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_tiles) * 4 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            sycl::sub_group sg = it.get_sub_group();
+            const uint32_t lane = sg.get_local_linear_id(), c = sg.get_group_linear_id();
+            const uint32_t blk = static_cast<uint32_t>(it.get_group(0)), g = blk >> 2;
+            const uint32_t m0 = tiles[4 * g + 1], count = tiles[4 * g + 2];
+            if ((blk & 3u) * 16 >= count) return;
+            const uint32_t col = (blk & 3u) * 16 + c;
+            const size_t pb = static_cast<size_t>(blk) * subs; // the first sub-block of this block in bp / dp / xs
+            if (col >= count) {
+                for (uint32_t u = lane; u < subs * 8; u += 16) bp[(pb + u / 8) * 128 + (u % 8) * 16 + c] = 0;
+                for (uint32_t s = lane; s < subs; s += 16) {
+                    dp[(pb + s) * 16 + c] = 0.0f;
+                    if constexpr (MIN) xs[(pb + s) * 16 + c] = 0;
+                }
+                return;
+            }
+            const size_t row = in_idx[m0 + col];
+            int8_t *qs = lq.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(c) * 256;
+            float *ds = ld.template get_multi_ptr<sycl::access::decorated::no>().get() + c;
+            for (uint32_t j = 0; j < nblk; j++) {
+                const size_t base = row * n_in + static_cast<size_t>(j) * QK;
+                if constexpr (QK == 32) {
+                    quant32(sg, lane, ew_one<1>(x, b, nullptr, base + lane, 1), ew_one<1>(x, b, nullptr, base + lane + 16, 1), qs, ds);
+                } else {
+                    float v[16];
+                    for (int i = 0; i < 16; i++) v[i] = ew_one<1>(x, b, nullptr, base + lane + 16 * i, 1);
+                    quant256(sg, lane, v, qs, ds);
+                }
+                sycl::group_barrier(sg);
+                // q and dq as sk_ew_quant writes them
+                for (uint32_t w = lane; w < QK / 4; w += 16) {
+                    const uint32_t word = static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * w])) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * w + 1])) << 8) |
+                                          (static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * w + 2])) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * w + 3])) << 24);
+                    *reinterpret_cast<uint32_t *>(q + base + 4 * w) = word;
+                }
+                if (lane == 0) dq[row * nblk + j] = *ds;
+                // the packed form: sub-block sb = j * (QK / 32) + s, word kg of its 32 bytes at [(pb + sb) * 128 + kg * 16 + c]
+                constexpr uint32_t SPB = QK / 32;
+                for (uint32_t u = lane; u < SPB * 8; u += 16) {
+                    const uint32_t s = u / 8, kg = u % 8;
+                    const uint32_t word = static_cast<uint32_t>(static_cast<uint8_t>(qs[s * 32 + 4 * kg])) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[s * 32 + 4 * kg + 1])) << 8) |
+                                          (static_cast<uint32_t>(static_cast<uint8_t>(qs[s * 32 + 4 * kg + 2])) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[s * 32 + 4 * kg + 3])) << 24);
+                    bp[(pb + j * SPB + s) * 128 + kg * 16 + c] = word;
+                }
+                if (lane < SPB) {
+                    dp[(pb + j * SPB + lane) * 16 + c] = *ds;
+                    if constexpr (MIN) {
+                        int sum = 0;
+                        for (int k = 0; k < 32; k++) sum += qs[lane * 32 + k];
+                        xs[(pb + j * SPB + lane) * 16 + c] = sum;
+                    }
+                }
+                sycl::group_barrier(sg); // qs and ds are rewritten by the next block
+            }
+        });
+    });
+}
+
+void sk_ew_quant_pack_launch(uint32_t wtype, const float *x, const float *b, int8_t *q, float *dq, uint32_t n_in, const uint32_t *tiles, uint32_t n_tiles, const uint32_t *in_idx, uint32_t *bp,
+                             float *dp, int *xs) {
+    if (n_in % 256 != 0 || n_tiles == 0) die("sycl kernels: ew_quant_pack of %u values, %u tiles", n_in, n_tiles);
+    if (wtype == T_Q8_0) ew_quant_pack_run<32, false>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
+    else if (wtype == T_Q4_K || wtype == T_Q5_K) ew_quant_pack_run<256, true>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
+    else ew_quant_pack_run<256, false>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
+}

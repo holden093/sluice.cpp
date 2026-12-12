@@ -140,7 +140,7 @@ set(SLUICE_SOURCES
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
-    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_pack.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     # libumf and libhwloc (which libumf needs) are linked in, kept although no symbol of them is used: the SYCL loader dlopens its
     # Level Zero adapter, whose own RUNPATH does not reach the umf directory, and libumf's RUNPATH does not reach libhwloc, so
     # they are found only because the program has already loaded them through its RPATH. Without this, device discovery fails
@@ -181,6 +181,7 @@ if(SLUICE_SYCL)
     set_source_files_properties(src/sycl/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_pack.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     # --disable-new-dtags makes the RPATH (the oneAPI lib directories, CMAKE_BUILD_RPATH) a DT_RPATH, which also covers the
     # libraries the program's own libraries need (libsycl's dependencies; a DT_RUNPATH would not).
     target_link_options(sluicecore PUBLIC -fsycl ${SYCL_AOT} -no-intel-lib=libimf -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -Wl,--disable-new-dtags)
@@ -443,6 +444,15 @@ if(SLUICE_SYCL)
     add_executable(q4_profile tools/sycl/q4_profile.cpp)
     target_compile_options(q4_profile PRIVATE -fsycl ${SYCL_AOT})
     target_link_libraries(q4_profile PRIVATE sluicecore)
+    # Q4.10k-d-draft: the packed inputs (sycl_pack.h) against the unfused chain they replace, bit for bit; needs a SYCL device, no model (carl: cpuh/build.sh on the OpenCL CPU device).
+    add_executable(test_sycl_pack tests/test_sycl_pack.cpp)
+    target_compile_options(test_sycl_pack PRIVATE -UNDEBUG -fsycl ${SYCL_AOT})
+    target_link_libraries(test_sycl_pack PRIVATE sluicecore)
+    add_test(NAME sycl_pack COMMAND test_sycl_pack)
+    set_tests_properties(sycl_pack PROPERTIES RESOURCE_LOCK model SKIP_RETURN_CODE 77)
+    # a packed input used after the next stage's pack is an error: the run must end with the lifetime message (removing the generation check in bf16_pk_check fails this test)
+    add_test(NAME sycl_pack_stale COMMAND test_sycl_pack stale)
+    set_tests_properties(sycl_pack_stale PROPERTIES PASS_REGULAR_EXPRESSION "is used in stage" SKIP_REGULAR_EXPRESSION "no Level Zero GPU .*: skipped" RESOURCE_LOCK model)
     # Y1: SYCL kernels against the CPU on real weights. -fp-model=precise keeps the host reference division exact.
     if(SLUICE_TEST_MODEL)
         add_executable(test_sycl_kernels tests/test_sycl_kernels.cpp)

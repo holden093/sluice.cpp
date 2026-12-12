@@ -84,6 +84,10 @@ The last layer's FFN block runs on the output rows only (`crop`): the attention 
 
 Tests: `sycl_q4fwd_q4` and `sycl_q4fwd_antirez` (`tests/test_sycl_q4fwd.cpp`: the hook against the CPU's forward) and, for the normal decode, `q4_gpu_*` (the reference oracle, `tests/test_q4_forward.sh` with `Q4_GPU=1`, `tests/test_q4_gen.sh`, `tests/test_q4_gpu_refusals.sh`; [testing.md](testing.md)).
 
+## Packed block inputs and fused expert input (Q4.10k-d-draft, `SLUICE_PACK_ONCE=1`)
+
+With the switch (off by default) a Qwen4 prompt batch of 64 tokens or more packs each block's BF16 input once (`pack_in` after `block_in`: DeltaNet, attention and the MoE block), runs alpha and beta as one launch (`mm_pair`), and `q4_moe` makes the down matrix's quantized and packed input in one launch (`sk_ew_quant_pack`) unless the `ffn_hidden` tap is on. Stage lifetimes and what was checked: [sycl-kernels](sycl-kernels.md#packed-inputs-q410k-d-draft).
+
 ## Memory: map_shared and imports
 
 `sycl_mem.cpp` finds the Level Zero GPU and provides `map_shared` memory (util.c: `map_locked` imported once into Level Zero with `ze_external_memmap_sysmem_ext_desc_t`, never released while the model lives: resident weights, KV, MTP expert tensors) and the cache pieces.
