@@ -33,6 +33,10 @@ The model and the settings are resolved as for `sluice`: the profile, the config
 | `--restore-points-mib N` | MiB for the restore points (default 512, 0: none; [memory](memory.md#restore-points-of-the-server)). It wins over the config key `restore_points_mib`. |
 | `--host ADDR`, `--port N` | Where to listen on TCP (default `127.0.0.1` and 8080; port 0 lets the system choose). |
 | `--unix PATH` | A Unix socket. Given without `--host` and `--port`, there is no TCP listener. The directory must be yours with mode 0700. |
+| `--mem-target-gib N` | Keep the process near N GiB with the governor (0: a fixed cache) ([memory](memory.md#memory-in-the-server)). |
+| `--idle-release SECONDS` | Give the expert cache back after this long without a request (default 300, 0: never). |
+| `--idle-floor-mib N` | What the cache keeps while it is given back, and the least the governor leaves (default: the smallest it can be). |
+| `--grow-background on\|off`, `--preload-hot on\|off` | GPU: start with a small cache and grow it in the background; fill it from the hot list while no request waits (both default on). |
 | `--api-key-file FILE` | The first line of the file is the key that TCP requests must send. |
 | `--allow-open-bind` | Listen on an address beyond this machine without a key. Do not do this. |
 | `--queue N` | Requests that may wait behind the running one (0 to 64, default 4). |
@@ -42,7 +46,7 @@ The server does not take the sampling flags of `sluice` (`--temp` and so on): a 
 
 ## What is different from sluice
 
-- There is no memory governor and no idle release in the server: the expert cache has a fixed size (`cache_mib` less the restore points). The governor comes to the server with step M2p-d.
+- The memory is handled as by `sluice --tui`: the governor, the idle release, the background growth and the preload ([memory](memory.md#memory-in-the-server)). The server can also take restore points back.
 - The server holds one conversation. A request that continues it reuses what was computed; another conversation starts over.
 
 ## Errors

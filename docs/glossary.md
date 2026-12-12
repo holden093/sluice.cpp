@@ -40,11 +40,11 @@ The file format of the model. The file holds the weights, the tokenizer and some
 
 ## Governor
 
-The part of sluice that sets the size of the expert cache while the program runs. It keeps the total memory near a target. It makes the cache smaller when the computer runs short of memory, and it makes the cache larger again, slowly, when the memory is free. See [memory](runbook/memory.md).
+The part of sluice that sets the size of the expert cache while the program runs. It keeps the total memory near a target (in `sluice-server` it can also take restore points back). It makes the cache smaller when the computer runs short of memory, and it makes the cache larger again, slowly, when the memory is free. See [memory](runbook/memory.md).
 
 ## Idle release
 
-After some time without input (300 s by default), sluice gives the expert cache back to the system. It restores the cache when you type the next message. See [memory](runbook/memory.md).
+After some time without input (300 s by default), sluice gives the expert cache back to the system. It restores the cache when you type the next message; `sluice-server` does the same between requests. See [memory](runbook/memory.md).
 
 ## KV cache
 

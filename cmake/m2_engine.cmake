@@ -82,3 +82,7 @@ set_tests_properties(m2_server_bin PROPERTIES TIMEOUT 3600)
 if(SLUICE_TEST_TINY_QWEN4)
     set_tests_properties(m2_server_bin PROPERTIES ENVIRONMENT "SLUICE_TEST_TINY_QWEN4_GGUF=${SLUICE_TEST_TINY_QWEN4}/gguf/tiny-q4k.gguf")
 endif()
+
+# M2p-d: the parameters that the command line gives model_load, field by field (main.c open_model)
+add_test(NAME m2_cli_params COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_cli_params.py $<TARGET_FILE:sluice> $<TARGET_FILE:make_synth> ${CMAKE_BINARY_DIR}/m2_cli_params_work)
+set_tests_properties(m2_cli_params PROPERTIES TIMEOUT 3000)

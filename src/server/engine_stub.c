@@ -810,6 +810,7 @@ void engine_get_status(engine *e, engine_status *s) {
         .generation_last = 10.9,
         .prompt_last = 35.1,
         .restore_points = -1, .restore_points_bytes = -1, .restore_points_budget_bytes = -1, .restore_point_bytes = -1,
+        .governor_target_bytes = -1, .governor_min_bytes = -1, .governor_shrinks = -1, .governor_grows = -1, .restore_points_dropped = -1,
         .cache_size_bytes = 8589934592LL,
         .cache_target_bytes = 8589934592LL,
         .cache_hit_rate = 95.2,

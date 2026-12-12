@@ -40,7 +40,8 @@ void engine_real_info_get(engine *e, engine_real_info *i);
 // The heap that one restore point takes: model_state's recurrent, conv, n-gram history and draft state (model_state_data) plus its copy of the tokens (n_ctx ints); the KV cells are not
 // copied. The formula is in docs/dev/server.md ("The real engine"). The same for every point of a model, so the byte budget holds floor(budget / this) points.
 size_t engine_real_point_bytes(engine *e);
-// The memory report of the model (model_mem_report: the CLI's --stats table) with the restore points as its extra line and the budget under it.
+// The memory report of the model (model_mem_report: the CLI's --stats table) with the restore points as its extra line, the budget under it and the governor's state and last action.
+// It waits for a running turn to end. It reads only: it does not restart the idle clock or bring a released cache back.
 void engine_real_mem_report(engine *e, char *buf, size_t cap);
 
 #endif

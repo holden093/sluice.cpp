@@ -32,6 +32,13 @@ static const char usage_text[] =
     "      --draft-max N           speculative decoding with the model's draft head (0: off)\n"
     "      --restore-points-mib N  MiB for the restore points of the conversation (default 512; 0: none)\n"
     "\n"
+    "memory, as sluice --tui (docs/runbook/server.md):\n"
+    "      --mem-target-gib N      keep the process near N GiB: the expert cache follows the memory (0: a fixed cache)\n"
+    "      --idle-release SECONDS  give the expert cache back after this long without a request (default 300; 0: never)\n"
+    "      --idle-floor-mib N      what the cache keeps while it is given back (default: the smallest it can be)\n"
+    "      --grow-background on|off  start with a small cache and grow it in the background (GPU; default on)\n"
+    "      --preload-hot on|off    fill the cache from the model's hot list while no request waits (GPU)\n"
+    "\n"
     "where to listen (default 127.0.0.1 port 8080):\n"
     "      --host ADDR             numeric address\n"
     "      --port N                port; 0 lets the system choose\n"
@@ -57,6 +64,19 @@ static long long number(const char *flag, const char *v, long long lo, long long
     return n;
 }
 
+// a number from 0 to 1048576, as the command line takes it
+static double fraction(const char *flag, const char *v) {
+    char *end;
+    const double x = strtod(v, &end);
+    if (end == v || *end || !(x >= 0) || x > 1048576) die("%s takes a number from 0 to 1048576, not '%s'", flag, v);
+    return x;
+}
+
+static int on_off(const char *flag, const char *v) {
+    if (strcmp(v, "on") && strcmp(v, "off")) die("%s takes on or off, not '%s'", flag, v);
+    return v[1] == 'n';
+}
+
 // The first line of the file. The key is never printed.
 static const char *read_key(const char *path) {
     static char key[4096];
@@ -74,6 +94,7 @@ int main(int argc, char **argv) {
     srv_config_defaults(&cfg);
     engine_real_options opt = {.log = stderr};
     opt.open.device_from_config = 1;
+    opt.open.interactive = 1;
     int queue = 4, tcp_given = 0;
     long long max_prompt_bytes = 0, max_prompt_tokens = 0;
     for (int i = 1; i < argc; i++) {
@@ -95,6 +116,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(k, "--cache-mib")) { opt.open.flag[PK_CACHE_MIB] = (double)number(k, v, 0, 1 << 30); opt.open.given |= 1u << PK_CACHE_MIB; }
         else if (!strcmp(k, "--draft-max")) { opt.open.flag[PK_DRAFT_MAX] = (double)number(k, v, 0, INT_MAX); opt.open.given |= 1u << PK_DRAFT_MAX; }
         else if (!strcmp(k, "--restore-points-mib")) { const long long n = number(k, v, 0, 1 << 30); opt.open.restore_points_mib = n ? (int)n : -1; }
+        else if (!strcmp(k, "--mem-target-gib")) { opt.open.mem_target_gib = fraction(k, v); opt.open.gov_given |= 1u << CK_MEM_TARGET_GIB; }
+        else if (!strcmp(k, "--idle-release")) { opt.open.idle_release = fraction(k, v); opt.open.gov_given |= 1u << CK_IDLE_RELEASE; }
+        else if (!strcmp(k, "--idle-floor-mib")) { opt.open.idle_floor_mib = (int)number(k, v, 0, 1 << 30); opt.open.gov_given |= 1u << CK_IDLE_FLOOR_MIB; }
+        else if (!strcmp(k, "--grow-background")) { opt.open.grow_bg = on_off(k, v); opt.open.gov_given |= 1u << CK_GROW_BACKGROUND; }
+        else if (!strcmp(k, "--preload-hot")) { opt.open.preload_hot = on_off(k, v); opt.open.gov_given |= 1u << CK_PRELOAD_HOT; }
         else if (!strcmp(k, "--host")) { cfg.host = v; tcp_given = 1; }
         else if (!strcmp(k, "--port")) { cfg.port = (int)number(k, v, 0, 65535); tcp_given = 1; }
         else if (!strcmp(k, "--unix")) cfg.unix_path = v;

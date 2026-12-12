@@ -9,6 +9,7 @@
 
 #define GPU_DEFAULT_THREADS 4 // E5.10: when the GPU backend decodes the pool is cpu0-3, the 4 P-cores (E5.8: as fast as 8 threads, the E-cores stay free); the pool pins worker i to cpu i
 #define CPU_DEFAULT_THREADS 8 // --cpu: all 8 cores (4 P + 4 E)
+#define IDLE_RELEASE_DEFAULT_S 300 // seconds without input (the server: without a request) before the expert cache is given back; the first turn after is cold: the regrow, then SSD reads
 #define RESTORE_POINTS_MIB_DEFAULT 512 // the bytes budget of the restore points of a serving engine (docs/runbook/memory.md, "Restore points")
 
 // The machine keys of the config file that a flag can also give: -c, -b, -t, --cpu/--gpu, --ngram-table. mgiven has the CK_ bit of every one that a flag gave (those win).
@@ -40,6 +41,13 @@ typedef struct {
     int gpu;                  // decode on the GPU where the build has one (the command line's default); 0 is --cpu
     int device_from_config;   // no --cpu/--gpu was given: the config key `device` decides, else the GPU (gpu is then ignored)
     int restore_points_mib;   // the budget of the restore points in MiB; 0: not given (the config key restore_points_mib, else RESTORE_POINTS_MIB_DEFAULT); -1: given as 0 (no points)
+    // The memory governor, idle release, start small and preload of a serving engine, the flags and config keys of the same names as the command line's. gov_given has the CK_ bit of
+    // every one that a flag gave; the others come from the config file, else the default.
+    unsigned gov_given;
+    double mem_target_gib; // --mem-target-gib: 0 off
+    double idle_release;   // --idle-release seconds: 0 never
+    int idle_floor_mib, grow_bg, preload_hot;
+    int interactive;       // a program that waits for requests (the server): the governor's default target applies, and the idle release, start small and preload
 } engine_open_opts;
 
 typedef struct {
@@ -52,11 +60,17 @@ typedef struct {
     char *model_copy;
     int n_ctx, n_ubatch, n_threads, gpu, draft_max;
     int restore_points_mib;   // as resolved: the flag, else the config key, else the default; 0 means no restore points
-    // The expert cache and the restore points share the configured cache size (there is no memory governor here): the cache is loaded with cache_mib - restore_points_mib.
+    // Without the memory governor the expert cache and the restore points share the configured cache size: the cache is loaded with cache_mib - restore_points_mib. With it the cache's
+    // most is the target and the governor counts the points in the process memory.
     size_t cache_request_bytes;      // what the model was asked for: the configured size minus restore_points_mib (0 when that is not positive)
     size_t cache_bytes;              // what the pools hold: at least one layer's experts each, so it can be above the request
     size_t restore_points_bytes;     // the budget of the points: restore_points_mib, or what cache_bytes leaves of the configured size when that is less
     const char *preset;       // the preset in force, or NULL
+    // as resolved (all 0 for a program that is not interactive, except an explicit target): the governor's target in GiB (0: the cache is fixed), where its budget starts (0: the most),
+    // the idle release's seconds (0: never) and floor, and the preload's setting (-1: on when the model has a hot list)
+    double mem_target_gib, idle_release;
+    size_t gov_start_bytes, idle_floor_bytes;
+    int preload_hot;
 } engine_open_result;
 
 // 0, or -1 with the reason in err (a config or profile error, an unknown preset, a draft limit). A file that cannot be read is fatal, as on the command line.

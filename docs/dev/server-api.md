@@ -83,7 +83,7 @@ To get reuse, send earlier assistant messages back exactly as you received them:
 
 **Usage.** `prompt_tokens` is the whole prompt. `cached_tokens` is the number that the engine says it reused (`prompt_tokens_details.cached_tokens`; in the Messages API `cache_read_input_tokens`, with `input_tokens` the rest). The server takes it from the engine, never from its own plan: an engine that cannot do what the server asked starts over and reports 0. `GET /v1/messages/count_tokens` gives `prompt_tokens` for a request, and `input_tokens + cache_read_input_tokens` of the answer is the same number. `context.used` of the status is the length of the slot while the server is idle.
 
-**The real engine's choices** (engine.h has the exact text). Its state key holds the model file's identity (with the n-gram table), a hash of the resolved template pieces, the KV number format, the device and the adapter set: a flip of the thinking setting, the effort, the system prompt, the tools or the prefill is in the tokens, a flip of a sampling number is in neither. Its restore points are one at every turn end of the prompt and at its end (the start of the answer), within a byte budget (the config key `restore_points_mib`, default 512 MiB, 8 points of the real Qwen4 at the default context of 32768 and 7 at 1,048,576, computed, not measured; a model's point has one size, so the budget holds a whole number of points): when the budget is full it keeps the first point (the end of the system prompt and the tools, so that a new session of the same client reuses it) and drops the oldest of the others. The points come out of the expert cache's configured size (there is no memory governor in the serving engine; step M2p-d adds it). A budget that does not hold one point means no points: every turn then runs from the start, with `cached_tokens` 0. The stand-in drops the oldest of all and counts points, not bytes; the contract allows both, because a point that is gone only makes a resume start over.
+**The real engine's choices** (engine.h has the exact text). Its state key holds the model file's identity (with the n-gram table), a hash of the resolved template pieces, the KV number format, the device and the adapter set: a flip of the thinking setting, the effort, the system prompt, the tools or the prefill is in the tokens, a flip of a sampling number is in neither. Its restore points are one at every turn end of the prompt and at its end (the start of the answer), within a byte budget (the config key `restore_points_mib`, default 512 MiB, 8 points of the real Qwen4 at the default context of 32768 and 7 at 1,048,576, computed, not measured; a model's point has one size, so the budget holds a whole number of points): when the budget is full it keeps the first point (the end of the system prompt and the tools, so that a new session of the same client reuses it) and drops the oldest of the others. Without the memory governor the points come out of the expert cache's configured size; with it they are part of the process memory that it keeps at its target, and under pressure it takes points back once the cache is at its smallest (the oldest after the first go first). A budget that does not hold one point means no points: every turn then runs from the start, with `cached_tokens` 0. The stand-in drops the oldest of all and counts points, not bytes; the contract allows both, because a point that is gone only makes a resume start over.
 
 ## POST /v1/chat/completions
 
@@ -371,7 +371,7 @@ The same rules as for the other endpoints apply: the browser rules and the API k
 
 The token counters grow when a request ends. A request that ends with an error adds nothing.
 
-The values come from the engine. The real engine gives the model file, the context, the thinking levels, the drafting limit and the restore points; it does not yet give speeds, the expert cache, memory or GPU values, or the counts of guesses.
+The values come from the engine. The real engine gives the model file, the context, the expert cache, the governor and the restore points, the thinking levels and drafting; it does not yet give speeds or GPU values.
 
 ## sluice extensions
 
@@ -384,7 +384,7 @@ These endpoints are under `/v1/sluice/`. Other OpenAI-style servers do not have 
 
 The **expert cache** is the memory that holds the most used parts of the model (the experts). The rest stays on the SSD. The server can give this memory back when it is idle, and fill it again later. These are the phases `released` and `growing`.
 
-"Today" means that sluice already has the value, for example in the status bar or in `/stats`, or that the server gives it. "E7" means that E7 adds it. A field that has no value is absent. `sluice-server` sends today: `api_version`, `state`, `model.file`, `context`, `restore_points`, `thinking`, `drafting` and `queue.waiting`; it does not yet send `model.quantization`, `speed`, `expert_cache`, `memory` or `gpu`, and its `drafting.drafted` and `drafting.accepted` are not counted yet (they read 0).
+"Today" means that sluice already has the value, for example in the status bar or in `/stats`, or that the server gives it. "E7" means that E7 adds it. A field that has no value is absent. `sluice-server` sends today: `api_version`, `state`, `model.file`, `context`, `expert_cache` (size, target, hit rate, phase, events), `restore_points`, `governor` and `memory.available_bytes` (with the governor), `thinking`, `drafting` and `queue.waiting`; it does not yet send `model.quantization`, `speed`, `memory.cgroup_limit_bytes` or `gpu`.
 
 | Field | Unit | Meaning | When |
 |---|---|---|---|
@@ -398,10 +398,12 @@ The **expert cache** is the memory that holds the most used parts of the model (
 | `speed.generation_last` | tokens/s | Speed of the last answer. | Today |
 | `speed.prompt_last` | tokens/s | Speed of the last prompt. | Today |
 | `expert_cache.size_bytes` | bytes | Memory of the cache now. | Today |
-| `expert_cache.target_bytes` | bytes | The size that the cache aims for. | E7 |
+| `expert_cache.target_bytes` | bytes | The size that the cache aims for: the governor's budget, else the fixed size. | Today (server) |
 | `expert_cache.hit_rate` | percent | Share of expert uses found in memory. Absent before the first use. | Today |
-| `expert_cache.phase` | text | `steady`, `growing` or `released`. | Today (growing at start and released); E7 (other growth) |
-| `expert_cache.events` | list | Recent changes: `time` (seconds since 1970), `kind` (`grow` or `release`), `size_bytes` after the change. | E7 |
+| `expert_cache.phase` | text | `steady`, `growing` or `released`. | Today |
+| `expert_cache.events` | list | Recent changes: `time` (seconds since 1970), `kind` (`grow`, `shrink`, `release` or `drop-points`), `size_bytes` after the change (for `drop-points`, what the restore points still hold). | Today (server) |
+| `governor.target_bytes`, `governor.min_cache_bytes` | bytes | The memory governor's target for the process and the smallest expert cache it goes to. The whole `governor` object is absent without a governor. | Today (server) |
+| `governor.shrinks`, `governor.grows`, `governor.restore_points_dropped` | numbers | Steps down under pressure, steps up, and restore points taken back, since the server started. | Today (server) |
 | `restore_points.count`, `restore_points.bytes` | points, bytes | The restore points of the slot and the heap they hold now. Absent for the stand-in. | Today (real engine) |
 | `restore_points.budget_bytes`, `restore_points.point_bytes` | bytes | The budget in force (`restore_points_mib`, or less when the cache is already at its smallest) and the size of one point. | Today (real engine) |
 | `memory.available_bytes` | bytes | `MemAvailable`: memory that Linux can still give out. | Today |
@@ -412,7 +414,7 @@ The **expert cache** is the memory that holds the most used parts of the model (
 | `thinking.default` | text | The level for a request without `reasoning_effort`. Absent for a model without levels. | Today |
 | `thinking.levels` | list | The levels that the model has. | Today |
 | `drafting.max` | tokens | Drafting is on: a small part of the model guesses up to this many tokens ahead. The whole `drafting` object is absent when drafting is off. | Today |
-| `drafting.drafted`, `drafting.accepted` | tokens | Guesses made and guesses that were right, since the server started. | Today (per session) |
+| `drafting.drafted`, `drafting.accepted` | tokens | Guesses made and guesses that were right, since the server started. | Today |
 | `queue.waiting` | requests | Requests in the queue. | Today (server) |
 
 Example:

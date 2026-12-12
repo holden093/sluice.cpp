@@ -93,7 +93,7 @@ Its internal types are in `src/model_impl.h`, shared only with `src/sycl/gpu_syc
 
 ## Memory governor
 
-`src/governor.c`: memory governor logic, driven by readings so tests can script it. `src/main.c` feeds it between layers. With `--mem-target-gib`, a governor shrinks the cache under memory pressure and grows it back slowly.
+`src/governor.c`: memory governor logic, driven by readings so tests can script it. `src/mem_gov.c` is its driver (the readings, the tick between layers, the regrow cap, the default target, the preload's setup); `main.c` and the server's engine run it ([server.md](server.md#the-real-engine)). With `--mem-target-gib`, a governor shrinks the cache under memory pressure and grows it back slowly.
 
 ## Prompt cache
 

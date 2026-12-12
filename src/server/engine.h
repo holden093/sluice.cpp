@@ -224,7 +224,7 @@ typedef enum { ENG_STARTING, ENG_LOADING, ENG_READY, ENG_CACHE_RELEASED } engine
 
 typedef struct {
     int64_t time;  // seconds since 1970
-    const char *kind;  // "grow" or "release"
+    const char *kind;  // "grow", "shrink", "release" or "drop-points" (size_bytes: then what the restore points still hold)
     int64_t size_bytes;
 } engine_cache_event;
 
@@ -250,6 +250,9 @@ typedef struct {
     int64_t draft_max, drafted, accepted;  // draft_max <= 0: no drafting
     // The restore points of the slot: how many it holds, the bytes they hold now, the byte budget (config key restore_points_mib) and the bytes of one. Negative: no value.
     int64_t restore_points, restore_points_bytes, restore_points_budget_bytes, restore_point_bytes;
+    // The memory governor, when one runs (else all -1): the process's target, the smallest cache it goes to, the shrink and grow steps it has made, and the restore points it has taken
+    // back. cache_target_bytes is the budget it gives the expert cache; cache_events keeps the last actions (kind "shrink", "grow", "release" or "drop-points").
+    int64_t governor_target_bytes, governor_min_bytes, governor_shrinks, governor_grows, restore_points_dropped;
 } engine_status;
 
 // 0, or -1 if a turn is running, the engine cannot take the request, or the resume fields break their rules (no tokens,

@@ -10,6 +10,7 @@
 
 #include "chat.h"
 #include "gpu.h"
+#include "mem_gov.h"
 #include "model.h"
 #include "profile.h"
 #include "sampler.h"
@@ -22,6 +23,7 @@
 #include <stdarg.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -87,6 +89,25 @@ struct engine {
     pthread_mutex_t wmu;
     pthread_cond_t wcv;
     int has_turn, running, quit;
+    // --- idle release, regrow, preload and the governor (all on the worker; wmu guards the first three)
+    double last_activity;    // the last request or turn (CLOCK_MONOTONIC seconds)
+    int idle_done;           // the cache has been given back since then
+    int regrow_wanted;       // a request has arrived: a cache that was given back starts to come back
+    int preload_on;          // worker only: the hot list is being loaded between turns
+    int has_gov;
+    mem_gov gov;             // worker only (engine_real_create starts it before the worker does)
+    pthread_mutex_t model_mu; // held while the worker runs a turn or touches the model while idle; engine_real_mem_report takes it
+    pthread_mutex_t smu;     // the published status
+    struct {
+        int64_t cache_size, cache_target, mem_available, shrinks, grows, dropped;
+        double hit_rate;
+        const char *phase;
+        engine_cache_event ev[8];
+        size_t n_ev;
+    } pub;
+    engine_cache_event ev_out[8]; // the loop thread's copy (engine_get_status)
+    int64_t n_dropped;       // worker only: restore points taken back by the governor
+    atomic_llong drafted, accepted;
     engine_request treq;
     atomic_int cancel;
     atomic_int ctx_used;
@@ -112,6 +133,7 @@ struct engine {
 };
 
 static void logf_(const engine *e, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void activity(engine *e);
 static void logf_(const engine *e, const char *fmt, ...) {
     if (!e->opt.log) return;
     va_list ap;
@@ -410,16 +432,31 @@ static int submit(engine *e, const engine_request *r, uint64_t id, int count) {
 }
 
 int engine_count(engine *e, const engine_request *r, uint64_t id) { return submit(e, r, id, 1); }
-int engine_tokenize(engine *e, const engine_request *r, uint64_t id) { return submit(e, r, id, 0); }
+int engine_tokenize(engine *e, const engine_request *r, uint64_t id) {
+    activity(e); // a chat request is here: a cache that was given back starts to come back while the request is tokenized and queued
+    return submit(e, r, id, 0);
+}
 engine_trim engine_trim_kind(const engine *e) { (void)e; return ENG_TRIM_POINTS; } // the CPU's model_state_save/load restore every per-sequence state of both architectures (docs/dev/model.md)
 
 size_t engine_real_point_bytes(engine *e) { return e->point_bytes; }
 
 void engine_real_mem_report(engine *e, char *buf, size_t cap) {
+    pthread_mutex_lock(&e->model_mu);
     const size_t used = (size_t)atomic_load(&e->pts_count) * e->point_bytes;
     model_mem_report(e->o.m, "restore points", used, buf, cap);
     const size_t o = strlen(buf);
     snprintf(buf + o, cap - o, "restore points %zu of at most %d (%.1f MiB of a budget of %.1f MiB, %zu bytes each)\n", (size_t)atomic_load(&e->pts_count), e->max_points, (double)used / (1 << 20), (double)e->budget_bytes / (1 << 20), e->point_bytes);
+    const size_t o2 = strlen(buf);
+    pthread_mutex_lock(&e->smu);
+    const char *last = e->pub.n_ev ? e->pub.ev[e->pub.n_ev - 1].kind : "none";
+    if (e->has_gov)
+        snprintf(buf + o2, cap - o2, "governor on: target %.1f MiB, expert cache %.1f MiB of a budget of %.1f MiB (at least %.1f), %lld shrinks, %lld grows, %lld restore points dropped, last action: %s\n",
+                 (double)e->gov.g.target / (1 << 20), (double)e->pub.cache_size / (1 << 20), (double)e->pub.cache_target / (1 << 20), (double)e->gov.min_cache / (1 << 20), (long long)e->pub.shrinks, (long long)e->pub.grows,
+                 (long long)e->pub.dropped, last);
+    else
+        snprintf(buf + o2, cap - o2, "governor off: expert cache %.1f MiB of a fixed %.1f MiB, last action: %s\n", (double)e->pub.cache_size / (1 << 20), (double)e->pub.cache_target / (1 << 20), last);
+    pthread_mutex_unlock(&e->smu);
+    pthread_mutex_unlock(&e->model_mu);
 }
 
 void engine_real_info_get(engine *e, engine_real_info *i) {
@@ -511,7 +548,10 @@ static void turn_over(engine *e) {
     pthread_mutex_unlock(&e->wmu);
 }
 
+static void publish(engine *e, const char *kind);
 static void last_event(engine *e, engine_event_type type, engine_finish finish, int64_t prompt, int64_t cached, int64_t completion, const char *stop_seq) {
+    if (e->has_gov) mem_gov_tick_now(&e->gov); // what the turn saved is counted, and the report has the points that are left
+    publish(e, NULL); // before the event: whoever reads the status after the answer sees this turn's
     qev *q = mk(type);
     q->ev.finish = finish;
     q->ev.prompt_tokens = prompt;
@@ -847,6 +887,8 @@ static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, in
             (*n_gen)++;
             if (g->done) { ended = closed = 1; fin = ENG_FINISH_STOP; break; }
         }
+        atomic_fetch_add(&e->drafted, n_draft);
+        atomic_fetch_add(&e->accepted, rr < n_draft ? rr : n_draft);
         if (rr < n_draft) model_rollback(m, n_draft - rr);
         model_mtp_catchup(m, e->dbatch, e->rows, rr + 1, e->rows + (size_t)(rr + 1) * (size_t)D);
         for (int i = 0; i <= rr; i++) slot_add(e, e->dbatch[i]);
@@ -1020,21 +1062,173 @@ static void run_turn(engine *e, const engine_request *r) {
     last_event(e, ENG_DONE, fin, (int64_t)n, (int64_t)cached, n_gen, g.stop_hit);
 }
 
+// ---- the memory: status, the governor's hooks, idle time
+
+static double mono_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+static void event_add(engine *e, const char *kind, int64_t size) { // smu is held
+    if (e->pub.n_ev == sizeof e->pub.ev / sizeof *e->pub.ev) {
+        memmove(e->pub.ev, e->pub.ev + 1, (e->pub.n_ev - 1) * sizeof *e->pub.ev);
+        e->pub.n_ev--;
+    }
+    e->pub.ev[e->pub.n_ev++] = (engine_cache_event){.time = (int64_t)time(NULL), .kind = kind, .size_bytes = size};
+}
+
+// What the status shows of the model, read on the worker (the model's counters are its own). kind: an action to record, or NULL.
+static void publish(engine *e, const char *kind) {
+    model *m = e->o.m;
+    const expert_stats s = model_expert_stats(m);
+    const char *phase = model_cache_given_back(m) ? "released" : model_cache_released(m) ? "growing" : "steady";
+    const int64_t size = (int64_t)model_cache_resident(m), target = e->has_gov ? (int64_t)e->gov.applied : (int64_t)s.pool_bytes;
+    pthread_mutex_lock(&e->smu);
+    if (e->pub.phase && strcmp(e->pub.phase, "steady") && !strcmp(phase, "steady")) event_add(e, "grow", size); // a cache that was given back (or started small) is back
+    if (kind) event_add(e, kind, !strcmp(kind, "drop-points") ? (int64_t)((size_t)e->n_pts * e->point_bytes) : !strcmp(kind, "release") ? size : target);
+    e->pub.phase = phase;
+    e->pub.cache_size = size;
+    e->pub.cache_target = target;
+    e->pub.hit_rate = s.hits + s.misses ? 100.0 * (double)s.hits / (double)(s.hits + s.misses) : -1;
+    e->pub.mem_available = e->has_gov && e->gov.reading.mem_available != SIZE_MAX ? (int64_t)e->gov.reading.mem_available : -1;
+    e->pub.shrinks = e->has_gov ? e->gov.g.shrinks : -1;
+    e->pub.grows = e->has_gov ? e->gov.g.grows : -1;
+    e->pub.dropped = e->has_gov ? e->n_dropped : -1;
+    pthread_mutex_unlock(&e->smu);
+}
+
+static size_t held_bytes(void *ctx) {
+    const engine *e = ctx;
+    return (size_t)e->n_pts * e->point_bytes;
+}
+
+// The governor takes restore points back: the oldest after the first go first, the first last, until `need` bytes are free or none is left. A turn that asks for a dropped point starts over.
+static void free_held(void *ctx, size_t need) {
+    engine *e = ctx;
+    size_t freed = 0;
+    int n = 0;
+    while (freed < need && e->n_pts) {
+        const int at = e->n_pts > 1 ? 1 : 0;
+        model_state_free(e->pts[at].st);
+        memmove(&e->pts[at], &e->pts[at + 1], (size_t)(e->n_pts - at - 1) * sizeof e->pts[0]);
+        e->n_pts--;
+        freed += e->point_bytes;
+        n++;
+    }
+    if (!n) return;
+    atomic_store(&e->pts_count, e->n_pts);
+    e->n_dropped += n;
+    malloc_trim(0); // what the points held goes back to the system, so the next reading sees it
+    logf_(e, "memory governor: dropped %d restore point%s (%.1f MiB), %d left", n, n == 1 ? "" : "s", (double)freed / (1 << 20), e->n_pts);
+    publish(e, "drop-points");
+}
+
+static void after_tick(void *ctx, size_t before) {
+    engine *e = ctx;
+    publish(e, before && e->gov.applied < before ? "shrink" : before && e->gov.applied > before ? "grow" : NULL);
+}
+
+static size_t regrow_cap(void *ctx) { return mem_gov_regrow_cap(&((engine *)ctx)->gov); }
+static void regrow_done(void *ctx) { mem_gov_regrow_done(&((engine *)ctx)->gov); }
+
+// The worker waits for a turn. Meanwhile, as --tui does while it waits for a key: a cache that was given back comes back when a request arrives, the hot list is loaded a chunk at a time,
+// and after idle_release seconds without a request the expert cache is given back. 0: stop the worker.
+static int wait_for_turn(engine *e) {
+    model *m = e->o.m;
+    pthread_mutex_lock(&e->wmu);
+    while (!e->has_turn && !e->quit) {
+        if (e->regrow_wanted) {
+            e->regrow_wanted = 0;
+            pthread_mutex_unlock(&e->wmu);
+            pthread_mutex_lock(&e->model_mu);
+            if (model_cache_given_back(m)) {
+                model_regrow_start(m); // the allocator threads make the pieces; the turn's first decode waits for the rest
+                publish(e, NULL);
+            }
+            pthread_mutex_unlock(&e->model_mu);
+            pthread_mutex_lock(&e->wmu);
+            continue;
+        }
+        if (e->preload_on) {
+            pthread_mutex_unlock(&e->wmu);
+            pthread_mutex_lock(&e->model_mu);
+            const int step = model_preload_step(m, 24);
+            if (!step) publish(e, NULL);
+            pthread_mutex_unlock(&e->model_mu);
+            pthread_mutex_lock(&e->wmu);
+            if (!step) e->preload_on = 0;
+            if (step != 2) continue; // 2: the cache is still growing: wait a little
+        }
+        double wait = e->preload_on ? 0.05 : 0;
+        if (e->o.idle_release > 0 && !e->idle_done) {
+            const double left = e->last_activity + e->o.idle_release - mono_sec();
+            if (left <= 0) {
+                e->idle_done = 1;
+                pthread_mutex_unlock(&e->wmu);
+                pthread_mutex_lock(&e->model_mu);
+                const size_t back = model_release_cache(m, e->o.idle_floor_bytes);
+                if (back != (size_t)-1) {
+                    if (mem_gov_log() || mem_gov_idle_log()) fprintf(stderr, "idle: released %.0f MiB of the expert cache\n", (double)back / (1 << 20));
+                    publish(e, "release");
+                }
+                pthread_mutex_unlock(&e->model_mu);
+                pthread_mutex_lock(&e->wmu);
+                continue;
+            }
+            if (!wait || left < wait) wait = left;
+        }
+        if (wait > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const double at = (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec + wait;
+            ts.tv_sec = (time_t)at;
+            ts.tv_nsec = (long)((at - (double)ts.tv_sec) * 1e9);
+            pthread_cond_timedwait(&e->wcv, &e->wmu, &ts);
+        } else pthread_cond_wait(&e->wcv, &e->wmu);
+    }
+    const int go = !e->quit;
+    pthread_mutex_unlock(&e->wmu);
+    return go;
+}
+
+// a request arrives (the loop thread): the idle clock starts again, and a cache that was given back starts to come back
+static void activity(engine *e) {
+    pthread_mutex_lock(&e->wmu);
+    e->last_activity = mono_sec();
+    e->idle_done = 0;
+    e->regrow_wanted = 1;
+    pthread_cond_signal(&e->wcv);
+    pthread_mutex_unlock(&e->wmu);
+}
+
 static void *worker_main(void *arg) {
     engine *e = arg;
-    for (;;) {
+    model *m = e->o.m;
+    // a cache that started small grows to its size in the background (SLUICE_TEST_GROW_HOLD: the tests leave it small until the first request)
+    if (model_cache_released(m) && !getenv("SLUICE_TEST_GROW_HOLD")) model_regrow_start(m);
+    publish(e, NULL);
+    while (wait_for_turn(e)) {
         pthread_mutex_lock(&e->wmu);
-        while (!e->has_turn && !e->quit) pthread_cond_wait(&e->wcv, &e->wmu);
-        if (e->quit) { pthread_mutex_unlock(&e->wmu); return NULL; }
         engine_request r = e->treq;
         e->has_turn = 0;
         pthread_mutex_unlock(&e->wmu);
+        pthread_mutex_lock(&e->model_mu);
         run_turn(e, &r); // clears `running` before its last event (turn_over)
+        publish(e, NULL); // a turn that ended in an error
+        pthread_mutex_unlock(&e->model_mu);
+        pthread_mutex_lock(&e->wmu);
+        e->last_activity = mono_sec();
+        e->idle_done = 0;
+        pthread_mutex_unlock(&e->wmu);
     }
+    if (model_cache_released(m) && !model_cache_given_back(m)) model_regrow_wait(m); // the allocator threads end before the model is freed
+    return NULL;
 }
 
 int engine_start(engine *e, const engine_request *r) {
     if (!r || !r->tokens || !r->n_tokens || r->keep >= r->n_tokens || (r->resume == ENG_RESUME_FRESH && r->keep > 0)) return -1;
+    activity(e);
     pthread_mutex_lock(&e->wmu);
     if (e->running) { pthread_mutex_unlock(&e->wmu); return -1; }
     e->running = 1;
@@ -1057,15 +1251,30 @@ void engine_get_status(engine *e, engine_status *s) {
     s->context_used = atomic_load(&e->ctx_used);
     s->context_limit = e->o.n_ctx;
     s->generation_live = s->generation_last = s->prompt_last = -1;
-    s->cache_size_bytes = s->cache_target_bytes = -1;
-    s->cache_hit_rate = -1;
-    s->memory_available_bytes = s->memory_cgroup_limit_bytes = -1;
+    s->memory_cgroup_limit_bytes = -1;
+    pthread_mutex_lock(&e->smu);
+    s->cache_size_bytes = e->pub.cache_size;
+    s->cache_target_bytes = e->pub.cache_target;
+    s->cache_hit_rate = e->pub.hit_rate;
+    s->cache_phase = e->pub.phase;
+    memcpy(e->ev_out, e->pub.ev, sizeof e->ev_out);
+    s->cache_events = e->ev_out;
+    s->n_cache_events = e->pub.n_ev;
+    s->memory_available_bytes = e->pub.mem_available;
+    s->governor_shrinks = e->pub.shrinks;
+    s->governor_grows = e->pub.grows;
+    s->restore_points_dropped = e->pub.dropped;
+    pthread_mutex_unlock(&e->smu);
+    s->governor_target_bytes = e->has_gov ? (int64_t)e->gov.g.target : -1; // fixed at the start
+    s->governor_min_bytes = e->has_gov ? (int64_t)e->gov.min_cache : -1;
     s->gpu_clock_mhz = -1;
     s->gpu_throttled = -1;
     s->thinking_default = e->preset_st[0].v[PK_THINK].num != 0 ? "on" : "off";
     s->thinking_levels = (const char *const *)e->levels;
     s->n_thinking_levels = (size_t)e->n_levels;
     s->draft_max = e->o.draft_max;
+    s->drafted = atomic_load(&e->drafted);
+    s->accepted = atomic_load(&e->accepted);
     s->restore_points = atomic_load(&e->pts_count);
     s->restore_points_bytes = (int64_t)atomic_load(&e->pts_count) * (int64_t)e->point_bytes;
     s->restore_points_budget_bytes = (int64_t)e->budget_bytes;
@@ -1160,7 +1369,26 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     pthread_mutex_init(&e->jmu, NULL);
     pthread_cond_init(&e->jcv, NULL);
     pthread_mutex_init(&e->wmu, NULL);
-    pthread_cond_init(&e->wcv, NULL);
+    {
+        pthread_condattr_t ca;
+        pthread_condattr_init(&ca);
+        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+        pthread_cond_init(&e->wcv, &ca);
+        pthread_condattr_destroy(&ca);
+    }
+    pthread_mutex_init(&e->model_mu, NULL);
+    pthread_mutex_init(&e->smu, NULL);
+    e->pub.cache_size = e->pub.cache_target = e->pub.mem_available = e->pub.shrinks = e->pub.grows = e->pub.dropped = -1;
+    e->pub.hit_rate = -1;
+    e->last_activity = mono_sec();
+    if (e->o.mem_target_gib > 0) { // as the command line starts it (src/mem_gov.c), with the restore points as what the process holds that it may take back
+        e->has_gov = 1;
+        e->gov = (mem_gov){.held_bytes = held_bytes, .free_held = free_held, .after_tick = after_tick, .ctx = e};
+        model_set_regrow_hooks(e->o.m, regrow_cap, regrow_done, e);
+        mem_gov_start(&e->gov, e->o.m, e->o.mem_target_gib, e->o.idle_floor_bytes, e->o.gov_start_bytes);
+        logf_(e, "memory governor on: target %.1f GiB", e->o.mem_target_gib);
+    }
+    e->preload_on = opt->open.interactive && mem_preload_start(e->o.m, e->o.gpu, e->o.preload_hot);
     if (pipe2(e->pipefd, O_NONBLOCK | O_CLOEXEC)) die_errno("pipe");
     e->creator = pthread_self();
     e->n_pool = opt->tokenize_threads >= 2 ? opt->tokenize_threads : 2;
@@ -1196,6 +1424,8 @@ void engine_destroy(engine *e) {
     free(e->preset_st);
     points_clear(e);
     free(e->pts);
+    pthread_mutex_destroy(&e->model_mu);
+    pthread_mutex_destroy(&e->smu);
     free(e->script);
     for (int i = 0; i < e->n_bsuf; i++) free(e->bsuf[i]);
     free(e->dlogits);

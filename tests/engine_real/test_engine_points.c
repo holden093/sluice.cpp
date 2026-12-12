@@ -452,6 +452,9 @@ static const char *cfg_file; // a config file for the next engine (the config ke
 static int flag_mib;         // restore_points_mib as a flag for the next engine (the precedence test): -1 for 0
 static int cache_flag = 256;  // cache_mib of the next engine: the points come out of it
 static FILE *log_file;        // the log of the next engine (the clamp test reads it back), else none
+static double gov_gib;        // --mem-target-gib of the next engine: 0, no governor
+static const char *outside_file; // the governor's test hook SLUICE_TEST_GOV_OUTSIDE_FILE (set before the first engine that runs one)
+static double idle_s;          // --idle-release of the next engine, which is then a program that waits for requests; 0: none
 
 static engine *make(const char *path, int draft, size_t budget_bytes, int delay_ms, char *err, size_t errsz);
 
@@ -514,6 +517,126 @@ static int c_clamp(W *w) {
         free(g.slot); free(f.slot); free(p2); free(tl);
     }
     fprintf(stderr, "clamp: cache_mib %d, budget %zu bytes, %zu points\n", cache_flag, clamped, t.n_pts);
+    free(t.slot); free(p);
+    return 0;
+}
+
+// the memory governor takes restore points back when the target cannot hold the smallest cache and all of them: the oldest after the first go first, the first last
+static void outside_set(size_t bytes) {
+    FILE *f = fopen(outside_file, "w");
+    fprintf(f, "%zu\n", bytes);
+    fclose(f);
+}
+
+static int c_governor(W *w) { // w was made with gov_gib = 1
+    int n;
+    int *p = prompt_of(w, 4, &n);
+    tr t, g, f;
+    outside_set(0);
+    run(w, p, (size_t)n, ENG_RESUME_FRESH, 0, NULL, 3, 0, &t);
+    size_t B[64], nb = boundaries(w, p, (size_t)n, B);
+    CHECK(!t.rc && t.last == ENG_DONE && nb == 5 && t.n_pts == nb + 1, "a calm governor keeps every point: %zu points, %zu turn ends", t.n_pts, nb);
+    engine_status st;
+    engine_get_status(w->e, &st);
+    const size_t target = (size_t)1 << 30, pb = engine_real_point_bytes(w->e), min = (size_t)st.governor_min_bytes;
+    CHECK(st.governor_target_bytes == (int64_t)target && st.governor_min_bytes > 0 && st.restore_points_dropped == 0 && st.cache_target_bytes > (int64_t)min && st.restore_points_budget_bytes == (int64_t)(512 << 20),
+          "status: target %lld, min %lld, cache budget %lld, dropped %lld, points budget %lld", (long long)st.governor_target_bytes, (long long)st.governor_min_bytes, (long long)st.cache_target_bytes, (long long)st.restore_points_dropped, (long long)st.restore_points_budget_bytes);
+    // every point the slot ever had: the turn ends and the ends of the prompts
+    size_t all[64], n_all = 0;
+    for (size_t i = 0; i < t.n_pts; i++) all[n_all++] = t.pts[i];
+    size_t cur_n = t.n_slot, dropped = 0;
+    engine_token *cur = malloc(cur_n * sizeof *cur);
+    memcpy(cur, t.slot, cur_n * sizeof *cur);
+    const int keep_k[4] = {3, 2, 1, 0}; // room for so many points beside the smallest cache
+    for (int step = 0; step < 4; step++) {
+        const size_t k = (size_t)keep_k[step];
+        outside_set(target - min - k * pb);
+        int nt;
+        int *tl = tail_user(w, step, &nt);
+        size_t n2;
+        int *p2 = concat(cur, cur_n, tl, (size_t)nt, &n2);
+        tr u;
+        run(w, p2, n2, ENG_RESUME_EXTEND, cur_n, NULL, 3, 0, &u);
+        CHECK(!u.rc && u.cached_prompt == (int64_t)cur_n, "step %d: the slot was not extended (cached %lld of %zu)", step, (long long)u.cached_prompt, cur_n);
+        size_t B2[128], nb2 = boundaries(w, p2, n2, B2);
+        for (size_t i = 0; i < nb2; i++) if (B2[i] > cur_n) all[n_all++] = B2[i];
+        all[n_all++] = n2;
+        // expected: the first of all, then the newest k-1
+        size_t exp[8], n_exp = 0;
+        if (k) exp[n_exp++] = all[0];
+        for (size_t i = n_all - (k ? k - 1 : 0); i < n_all; i++) exp[n_exp++] = all[i];
+        CHECK(u.n_pts == n_exp && !memcmp(u.pts, exp, n_exp * sizeof *exp), "room for %zu points: %zu are left [%zu %zu %zu], expected %zu [%zu %zu %zu]", k, u.n_pts, u.n_pts > 0 ? u.pts[0] : 0, u.n_pts > 1 ? u.pts[1] : 0,
+              u.n_pts > 2 ? u.pts[2] : 0, n_exp, n_exp > 0 ? exp[0] : 0, n_exp > 1 ? exp[1] : 0, n_exp > 2 ? exp[2] : 0);
+        // the survivors are what the next step drops from
+        n_all = 0;
+        for (size_t i = 0; i < u.n_pts; i++) all[n_all++] = u.pts[i];
+        engine_get_status(w->e, &st);
+        CHECK(st.restore_points_dropped > (int64_t)dropped && st.restore_points == (int64_t)u.n_pts, "step %d: status says %lld dropped, %lld points", step, (long long)st.restore_points_dropped, (long long)st.restore_points);
+        dropped = (size_t)st.restore_points_dropped;
+        CHECK(st.cache_target_bytes == (int64_t)min && st.n_cache_events > 0, "step %d: the cache budget is %lld, not its smallest %zu", step, (long long)st.cache_target_bytes, min);
+        free(cur);
+        cur_n = u.n_slot;
+        cur = malloc(cur_n * sizeof *cur);
+        memcpy(cur, u.slot, cur_n * sizeof *cur);
+        free(u.slot); free(p2); free(tl);
+    }
+    int saw = 0, saw_shrink = 0;
+    for (size_t i = 0; i < st.n_cache_events; i++) { saw |= !strcmp(st.cache_events[i].kind, "drop-points"); saw_shrink |= !strcmp(st.cache_events[i].kind, "shrink"); }
+    CHECK(saw, "no drop-points event among the %zu of the status", st.n_cache_events);
+    (void)saw_shrink;
+    char rep[4096];
+    engine_real_mem_report(w->e, rep, sizeof rep);
+    CHECK(strstr(rep, "governor on") && strstr(rep, "restore points dropped") && strstr(rep, "last action"), "the memory report: %s", rep);
+    // a dropped point: the turn starts over and says so; the answer is the fresh one
+    int nt;
+    int *tl = tail_user(w, 9, &nt);
+    size_t n2;
+    int *p2 = concat((const engine_token *)p, B[1], tl, (size_t)nt, &n2);
+    outside_set(0);
+    run(w, p2, n2, ENG_RESUME_RESTORE, B[1], NULL, 5, 0, &g);
+    CHECK(!g.rc && g.cached_prompt == 0, "a RESTORE at a dropped point reused %lld tokens", (long long)g.cached_prompt);
+    run(w, p2, n2, ENG_RESUME_FRESH, 0, NULL, 5, 0, &f);
+    CHECK(same_gen(&g, &f), "after the drop the fallback generated other tokens");
+    // calm again: the cache grows back and points are kept again
+    engine_get_status(w->e, &st);
+    int grew = 0;
+    for (size_t i = 0; i < st.n_cache_events; i++) grew |= !strcmp(st.cache_events[i].kind, "grow");
+    CHECK(st.cache_target_bytes > (int64_t)min && grew && f.n_pts > 0, "calm again: budget %lld (smallest %zu), %zu points", (long long)st.cache_target_bytes, min, f.n_pts);
+    free(t.slot); free(g.slot); free(f.slot); free(p); free(p2); free(tl); free(cur);
+    return 0;
+}
+
+// the idle release and what starts the regrow: a tokenization (a chat request has arrived) does, a memory report does not
+static const char *phase_of(W *w) {
+    engine_status st;
+    engine_get_status(w->e, &st);
+    return st.cache_phase ? st.cache_phase : "";
+}
+
+static int c_idle(W *w) { // w was made with idle_s = 1.5
+    int n;
+    int *p = prompt_of(w, 1, &n);
+    tr t;
+    run(w, p, (size_t)n, ENG_RESUME_FRESH, 0, NULL, 2, 0, &t);
+    CHECK(!t.rc && !strcmp(phase_of(w), "steady"), "after a turn the cache is \"%s\"", phase_of(w));
+    usleep(3000 * 1000);
+    CHECK(!strcmp(phase_of(w), "released"), "3 s after the turn, with an idle time of 1.5 s, the cache is \"%s\"", phase_of(w));
+    char rep[4096];
+    engine_real_mem_report(w->e, rep, sizeof rep);
+    usleep(500 * 1000);
+    CHECK(!strcmp(phase_of(w), "released"), "a memory report brought the cache back (\"%s\")", phase_of(w));
+    engine_message m = {.role = "user", .content = "hello"};
+    engine_request r = {.messages = &m, .n_messages = 1, .enable_thinking = 0, .tool_choice = ENG_TOOL_AUTO};
+    CHECK(!engine_tokenize(w->e, &r, 41), "tokenize refused");
+    engine_event ev;
+    do next_ev(w->e, &ev);
+    while (ev.type != ENG_TOKENS);
+    int woke = 0;
+    for (int i = 0; i < 100 && !woke; i++) {
+        woke = strcmp(phase_of(w), "released") != 0;
+        if (!woke) usleep(10 * 1000);
+    }
+    CHECK(woke, "1 s after a tokenization the cache is still given back");
     free(t.slot); free(p);
     return 0;
 }
@@ -639,6 +762,8 @@ static int c_formula(W *w) {
 static engine *make(const char *path, int draft, size_t budget_bytes, int delay_ms, char *err, size_t errsz) {
     engine_real_options o = {.log = log_file, .tokenize_threads = 2, .test_restore_points_bytes = budget_bytes, .test_delay_ms = delay_ms, .test_ascii_only = 0};
     o.open = (engine_open_opts){.model = path, .no_config = cfg_file == NULL, .config_path = cfg_file, .restore_points_mib = flag_mib, .n_ctx = 2048, .n_ubatch = 16, .n_threads = 2, .given = 1u << PK_CACHE_MIB | (draft ? 1u << PK_DRAFT_MAX : 0), .flag = {[PK_CACHE_MIB] = (double)cache_flag, [PK_DRAFT_MAX] = draft}};
+    if (idle_s > 0) { o.open.interactive = 1; o.open.idle_release = idle_s; o.open.gov_given |= 1u << CK_IDLE_RELEASE; }
+    if (gov_gib > 0) { o.open.mem_target_gib = gov_gib; o.open.gov_given |= 1u << CK_MEM_TARGET_GIB; }
     return engine_real_create(&o, err, errsz);
 }
 
@@ -693,6 +818,22 @@ static void run_model(const char *path, const char *name, int draft, int tiny) {
     W wc = {.name = name, .tiny = tiny, .path = path};
     RUN(c_config, &wc);
     RUN(c_cache_size, &wc);
+    {
+        idle_s = 1.5;
+        W wi = {.name = name, .tiny = tiny, .path = path};
+        if (open_w(&wi, path, 0, 0, 0)) return;
+        RUN(c_idle, &wi);
+        close_w(&wi);
+        idle_s = 0;
+    }
+    {
+        gov_gib = 1;
+        W wg = {.name = name, .tiny = tiny, .path = path};
+        if (open_w(&wg, path, 0, 0, 0)) return;
+        RUN(c_governor, &wg);
+        close_w(&wg);
+        gov_gib = 0;
+    }
     for (int cache = 1; cache >= 0; cache--) { // below the smallest cache plus the points: some room for points (synthetic models), and none
         cache_flag = cache;
         flag_mib = 3;
@@ -717,6 +858,16 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_engine_points WORKDIR\n"); return 2; }
     const char *work = argv[1];
     mkdir(work, 0777);
+    // the governor's readings: calm scripted system memory (whatever carl has free), and the process memory outside the cache and the restore points from a file that the cases write
+    static char outside[600], script[600];
+    snprintf(outside, sizeof outside, "%s/gov-outside", work);
+    snprintf(script, sizeof script, "%s/gov-script", work);
+    FILE *sf = fopen(script, "w");
+    fputs("0 32768 0\n", sf);
+    fclose(sf);
+    setenv("SLUICE_TEST_GOV_SCRIPT", script, 1);
+    setenv("SLUICE_TEST_GOV_OUTSIDE_FILE", outside, 1);
+    outside_file = outside;
     char q4[600], q35[600], q35m[600];
     q4write(work, "pts_q4", &(q4opts){.vocab_text = 1}, q4, NULL);
     snprintf(q35, sizeof q35, "%s/pts_q35.gguf", work);

@@ -811,6 +811,14 @@ static char *status_json(api *a) {
     add_count(d, o, "bytes", s.restore_points_bytes);
     add_count(d, o, "budget_bytes", s.restore_points_budget_bytes);
     add_count(d, o, "point_bytes", s.restore_point_bytes);
+    if (s.governor_target_bytes >= 0) { // only when a governor runs
+        o = yyjson_mut_obj_add_obj(d, root, "governor");
+        add_count(d, o, "target_bytes", s.governor_target_bytes);
+        add_count(d, o, "min_cache_bytes", s.governor_min_bytes);
+        add_count(d, o, "shrinks", s.governor_shrinks);
+        add_count(d, o, "grows", s.governor_grows);
+        add_count(d, o, "restore_points_dropped", s.restore_points_dropped);
+    }
     o = yyjson_mut_obj_add_obj(d, root, "memory");
     add_count(d, o, "available_bytes", s.memory_available_bytes);
     add_count(d, o, "cgroup_limit_bytes", s.memory_cgroup_limit_bytes);

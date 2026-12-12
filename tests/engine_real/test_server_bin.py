@@ -2,11 +2,11 @@
 """M2p-c: the sluice-server binary on the real CPU engine, over HTTP, against the command line.
 Usage: test_server_bin.py SERVER SLUICE MAKE_SYNTH CHAT_TURNS WORKDIR [CASE ...]
 Models: the synthetic qwen4exp and qwen35moe (MAKE_SYNTH) and, with SLUICE_TEST_TINY_QWEN4_GGUF, the tiny Qwen4. SLUICE_TEST_LAUNCHER prefixes every program ("sde64 -lnl --" on a machine
-without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage options (all by default)."""
+without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage options governor idle (all by default)."""
 import http.client, json, os, shlex, signal, socket, subprocess, sys, time
 
 server_bin, cli_bin, make_synth, chat_turns, work = sys.argv[1:6]
-cases = sys.argv[6:] or ["parity", "turns", "tools", "draft", "text", "cancel", "usage", "options"]
+cases = sys.argv[6:] or ["parity", "turns", "tools", "draft", "text", "cancel", "usage", "options", "governor", "idle"]
 os.makedirs(work, exist_ok=True)
 launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 made = subprocess.run(launcher + [make_synth, work], capture_output=True, text=True, check=True).stdout.split()
@@ -441,6 +441,98 @@ def case_draft():
         s.script("abcENDxyz")
         r = ask(s, "openai", user, True, max_tokens=100, stop=["END"])
         check(r["content"] == "abc" and r["finish"] == "stop", "%s drafting, stop string: %r %r" % (name, r["content"], r["finish"]))
+        d = s.status()["drafting"]
+        check(d["drafted"] > 0 and 0 < d["accepted"] <= d["drafted"], "%s: the status counts the draft head's guesses: %r" % (name, d))
+        s.stop()
+
+
+# ---- the memory governor: its settings and status, pressure, and the idle release
+def events(st):
+    return [e["kind"] for e in st["expert_cache"].get("events", [])]
+
+
+def case_governor():
+    model = MODELS["qwen4exp"]
+    cfg = os.path.join(work, "gov.cfg")
+    with open(cfg, "w") as f:
+        f.write("mem_target_gib = 1\n")
+    base = ["--config", cfg, "--cpu", "-t", "2", "-c", "2048"]
+
+    def state(args, base_=None):
+        s = Server(model, args, base=base_)
+        st = s.status()
+        s.stop()
+        return st
+
+    check("governor" not in state([]), "the CPU build runs a governor by default, sluice does not")
+    st = state([], base)
+    check(st.get("governor", {}).get("target_bytes") == 1 << 30, "mem_target_gib from the config: %r" % st.get("governor"))
+    check("governor" not in state(["--mem-target-gib", "0"], base), "--mem-target-gib 0 over the config did not turn the governor off")
+    st = state(["--mem-target-gib", "2"], base)
+    check(st.get("governor", {}).get("target_bytes") == 2 << 30, "the flag over the config: %r" % st.get("governor"))
+    st = state(["--cache-mib", "64", "--restore-points-mib", "3"])
+    check("governor" not in st and st["restore_points"]["budget_bytes"] == 3 << 20, "--cache-mib keeps the fixed cache: %r %r" % (st.get("governor"), st["restore_points"]))
+    # pressure: MemAvailable under the governor's 1.5 GiB from the start: the cache shrinks to its smallest, then points are taken back
+    script = os.path.join(work, "pressure.txt")
+    with open(script, "w") as f:
+        f.write("0 1024 0\n")
+    for name, m in list(MODELS.items()) + ([("tiny", TINY)] if TINY else []):
+        calm = Server(m, ctx=2048)
+        want = ask(calm, "openai", [{"role": "user", "content": "hello there"}], False)
+        calm.stop()
+        s = Server(m, ["--mem-target-gib", "1"], ctx=2048, env={"SLUICE_TEST_GOV_SCRIPT": script})
+        hist = [{"role": "user", "content": "hello there"}]
+        s.script("ok")
+        ask(s, "openai", hist, False)
+        first = s.status()
+        hist += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "go on"}]
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            r = ask(s, "openai", hist, False)
+            st = s.status()
+            if st["governor"]["restore_points_dropped"] > 0:
+                break
+            time.sleep(2.2)  # the governor steps at most every 2 s
+        g = st["governor"]
+        check(r["status"] == 200 and g["shrinks"] >= 2 and st["expert_cache"]["target_bytes"] == g["min_cache_bytes"] < first["expert_cache"]["target_bytes"],
+              "%s under pressure: %r, cache %r (at the start %r)" % (name, g, st["expert_cache"]["target_bytes"], first["expert_cache"]["target_bytes"]))
+        check(g["restore_points_dropped"] > 0 and "shrink" in events(st) and "drop-points" in events(st), "%s under pressure: %r, events %r" % (name, g, events(st)))
+        check("memory governor: dropped" in s.text(), "%s: no log line about a dropped point" % name)
+        s.script(None)
+        r = ask(s, "openai", [{"role": "user", "content": "hello there"}], False)
+        check(r["content"] == want["content"], "%s under pressure the answer is %r, calm %r" % (name, r["content"], want["content"]))
+        s.stop()
+
+
+def case_idle():
+    for name, model in MODELS.items():
+        for gov in ([], ["--mem-target-gib", "1"]):
+            s = Server(model, ["--idle-release", "1"] + gov, ctx=2048)
+            user = [{"role": "user", "content": "what is this?"}]
+            want = ask(s, "openai", user, False)
+            warm = s.status()
+            time.sleep(4)
+            cold = s.status()
+            tag = "%s idle%s" % (name, " with the governor" if gov else "")
+            check(cold["expert_cache"]["phase"] == "released" and "release" in events(cold) and cold["expert_cache"]["size_bytes"] < warm["expert_cache"]["size_bytes"],
+                  "%s: after 4 s without a request: %r (warm %r)" % (tag, cold["expert_cache"], warm["expert_cache"]["size_bytes"]))
+            r = ask(s, "openai", user, False)  # a request that finds the cache given back waits for it, and answers as before
+            back = s.status()
+            check(r["status"] == 200 and r["content"] == want["content"], "%s: after the release the answer is %r, before %r" % (tag, r["content"], want["content"]))
+            check(back["expert_cache"]["phase"] == "steady" and events(back)[-1] == "grow", "%s: the cache did not come back: %r" % (tag, back["expert_cache"]))
+            time.sleep(4)
+            check(s.status()["expert_cache"]["phase"] == "released", "%s: the second idle time did not release" % tag)
+            s.stop()
+    model = MODELS["qwen4exp"]
+    cfg = os.path.join(work, "idle.cfg")
+    with open(cfg, "w") as f:
+        f.write("idle_release = 1\n")
+    for args, released in ((["--config", cfg], True), (["--config", cfg, "--idle-release", "0"], False), (["--no-config"], False)):
+        s = Server(model, args, base=["--cpu", "-t", "2", "-c", "1024"])
+        ask(s, "openai", [{"role": "user", "content": "x"}], False, max_tokens=2)
+        time.sleep(3)
+        phase = s.status()["expert_cache"]["phase"]
+        check((phase == "released") == released, "idle_release from %r: the phase after 3 s is %r" % (args, phase))
         s.stop()
 
 
