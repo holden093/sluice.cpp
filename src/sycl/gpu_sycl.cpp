@@ -27,6 +27,7 @@ extern "C" {
 #include "util.h"
 }
 #include "sycl/gpu_sycl_test.h"
+#include "sycl/kernels_moe_gen.h"
 #include "sycl/sycl_kernels.h"
 #include "sycl/sycl_guard.h"
 #include "sycl/sycl_mem.h"
@@ -85,6 +86,7 @@ struct gpu {
     double classic_below; // SLUICE_SYCL_CLASSIC_BELOW (tuning): caches with fewer layers' worth of slots than this use ec_prefetch
     uint64_t seq, pf0_seq, wait0_seq; // order marks of the last decode: the queueing of layer 0's reads and the CPU's first wait for the GPU (gpu_sycl_layer0_prefetch_first)
     int no_prefetch; // SLUICE_SYCL_NO_PREFETCH=1: no prefetch at all (to time what it costs the CPU side; the handoff test, which needs the CPU to wait right after the enqueue)
+    int generic_experts; // SLUICE_GENERIC_EXPERTS=1 (Q4.10k-b-draft, default off): the format-generic routed-expert prompt kernel for the types it takes
     int drain;  // SLUICE_SYCL_HANDOFF=drain: the CPU waits for all enqueued work at each handoff
     int timing; // SLUICE_GPU_TIMING=1: a CPU-side time split after every batch of 1024 rows or more (qwen4exp: 256 rows or more, Q4.10e); 2: also a per-layer table
     // qwen4exp's per-layer handoff table (Q4.10e, SLUICE_GPU_TIMING, batches of Q4_TIMING_MIN rows or more): per layer the handoff time in s (the acquire's wait for reads included), the cache's misses and hits
@@ -334,7 +336,23 @@ void experts_gate_up(gpu *g, int il, int n_tiles) {
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
     const uint32_t pl = g->planar[il] ? SK_PLANAR : 0;
+    if (g->generic_experts && !pl && l->type_gate == l->type_up && sk_mm_experts_gen_supported(l->type_gate)) { // Q4.10k-b-draft: two launches (gate, up), the inputs packed twice
+        sk_mm_experts_gen(l->type_gate, a->tab_gate, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, a->qx, a->qxd, a->gate, m->n_embd, m->n_ff, m->n_ff);
+        sk_mm_experts_gen(l->type_up, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_up, a->qx, a->qxd, a->up, m->n_embd, m->n_ff, m->n_ff);
+        return;
+    }
     sk_mm_experts2(l->type_gate | pl, l->type_up | pl, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, l->row_up, nullptr, a->qx, a->qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
+}
+
+// The routed experts' down matrix: the one call of record_b and q4_moe (the generic kernel when SLUICE_GENERIC_EXPERTS=1 and it takes the type, else sk_mm_experts).
+void experts_down(gpu *g, const layer *l, int n_tiles) {
+    const model *m = g->m;
+    Acts *a = &g->a;
+    if (g->generic_experts && !(l->type_down & SK_PLANAR) && sk_mm_experts_gen_supported(l->type_down)) {
+        sk_mm_experts_gen(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, a->qhid, a->qhidd, a->down, m->n_ff, m->n_embd, m->n_embd);
+        return;
+    }
+    sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, m->n_ff, m->n_embd, m->n_embd);
 }
 
 // Routed experts, then the layer's output into cur.
@@ -348,7 +366,7 @@ void record_b(gpu *g, int il, int n, int n_tiles) {
     prof(g, "experts gate+up");
     sk_ew_quant(1, l->type_down, a->gate, a->up, a->qhid, a->qhidd, (size_t)n * m->n_used * F, 1);
     prof(g, "experts silu+quant");
-    sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, F, D, D);
+    experts_down(g, l, n_tiles);
     prof(g, "experts down");
     sk_combine(a->down, a->weights, a->sh_down, a->sh_g, a->sa, a->cur, n, D);
     prof(g, "combine");
@@ -711,7 +729,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     sk_ew(1, a->gate, a->hid, a->up, nullptr, (size_t)n * R * F, 1); // silu(gate) * up
     q4_tap(r, "ffn_hidden", a->hid, n, R * F);
     quant(l->type_down, a->hid, n * R, F, a->qhid, a->qhidd);
-    sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, F, D, D);
+    experts_down(g, l, n_tiles);
     q4_tap(r, "ffn_down", a->down, n, R * D);
     // the shared expert
     mm(&l->gate_shexp, in, a->sh_gate, n);
@@ -1310,6 +1328,7 @@ static gpu *create_impl(model *m) {
     const char *hm = getenv("SLUICE_SYCL_HANDOFF");
     g->drain = hm && !strcmp(hm, "drain");
     g->no_prefetch = getenv("SLUICE_SYCL_NO_PREFETCH") != NULL;
+    g->generic_experts = getenv("SLUICE_GENERIC_EXPERTS") && atoi(getenv("SLUICE_GENERIC_EXPERTS")) != 0; // Q4.10k-b-draft: default off
     g->q4_pf_min = Q4_PREFETCH_MIN_DEFAULT;
     if (m->hc && getenv("SLUICE_Q4_PREFETCH_MIN")) {
         // refused, not clamped: a threshold under 2 would make every decode batch (one token) read ahead and switch the quota on

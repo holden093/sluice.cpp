@@ -1,0 +1,100 @@
+// Q4.10k-b-draft: instantiations and the C entry point of kernels_moe_gen.hpp on sluice's kernel queue (sk_queue(), in order). Compiled ahead of time for intel_gpu_lnl_m with the flags
+// of kernels.cpp (-fsycl -fsycl-targets=intel_gpu_lnl_m -fp-model=precise -foffload-fp32-prec-div -foffload-fp32-prec-sqrt).
+#include <cstdint>
+#include <cstdlib>
+
+#include "kernels_moe_gen.h"
+#include "kernels_moe_gen.hpp"
+#include "sycl_dev.hpp"
+#include "sycl_kernels.h"
+
+extern "C" {
+#include "sycl_guard.h"
+#include "tables.h"
+#include "util.h"
+}
+
+namespace {
+
+// device copies of the grid tables of the IQ types (made on first use; the Q4_K path never touches them)
+struct DevTables {
+    qd_tables t{};
+    bool ready = false;
+};
+DevTables g_tab;
+
+template <class T> const T *to_dev(const T *host, size_t n) {
+    T *p = sycl::malloc_device<T>(n, sk_queue());
+    if (!p) die("sycl kernels: grid table of %zu entries failed", n);
+    sk_queue().memcpy(p, host, n * sizeof(T)).wait();
+    return p;
+}
+
+const qd_tables &tables() {
+    if (!g_tab.ready) {
+        g_tab.t = {to_dev(ksigns_iq2xs, 128), to_dev(iq2xxs_grid, 256), to_dev(iq2xs_grid, 512), to_dev(iq2s_grid, 1024), to_dev(iq1s_grid, 2048), to_dev(iq3xxs_grid, 256), to_dev(iq3s_grid, 512)};
+        g_tab.ready = true;
+    }
+    return g_tab.t;
+}
+
+struct Scratch { void *p = nullptr; size_t bytes = 0; };
+Scratch g_bp, g_dp, g_xs;
+void *scratch(Scratch &s, size_t bytes) {
+    if (bytes > s.bytes) {
+        sk_wait();
+        if (s.p) sycl::free(s.p, sk_queue());
+        s.bytes = bytes;
+        s.p = sycl::malloc_device(bytes, sk_queue());
+        if (!s.p) die("sycl kernels: scratch of %zu bytes failed", bytes);
+    }
+    return s.p;
+}
+
+template <int T> void run(const kb::Args &a, uint32_t n_tiles, int nt) {
+    if constexpr (T == QD_Q4_K) {
+        if (nt == 1) { kb::experts<T, 1, kb::XMX>(sk_queue(), a, n_tiles); return; }
+        if (nt == 4) { kb::experts<T, 4, kb::XMX>(sk_queue(), a, n_tiles); return; }
+    }
+    kb::experts<T, 2, kb::XMX>(sk_queue(), a, n_tiles);
+}
+
+// the instantiation of every type is here so that the AOT compile checks them all
+void run_type(uint32_t type, const kb::Args &a, uint32_t n_tiles, int nt) {
+    switch (type) {
+        case QD_Q4_K: run<QD_Q4_K>(a, n_tiles, nt); break;
+        case QD_IQ3_S: run<QD_IQ3_S>(a, n_tiles, nt); break;
+        case QD_IQ3_XXS: run<QD_IQ3_XXS>(a, n_tiles, nt); break;
+        case QD_IQ2_XXS: run<QD_IQ2_XXS>(a, n_tiles, nt); break;
+        case QD_IQ2_XS: run<QD_IQ2_XS>(a, n_tiles, nt); break;
+        case QD_IQ2_S: run<QD_IQ2_S>(a, n_tiles, nt); break;
+        case QD_IQ1_S: run<QD_IQ1_S>(a, n_tiles, nt); break;
+        case QD_IQ1_M: run<QD_IQ1_M>(a, n_tiles, nt); break;
+        default: die("sycl kernels: the generic expert kernel has no type %u", type);
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+int sk_mm_experts_gen_supported(uint32_t type) { return type == QD_Q4_K; }
+
+void sk_mm_experts_gen(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx, size_t row_bytes, const int8_t *q,
+                       const float *d, float *y, int n_in, int n_rows, int y_stride) {
+    sk_enter("sk_mm_experts_gen");
+    if (n_in % 256 != 0) die("sycl kernels: generic experts need n_in %% 256 == 0 (%d)", n_in);
+    if (n_tiles <= 0) return;
+    if (row_bytes % 4 != 0) die("sycl kernels: rows of %zu bytes are not word aligned", row_bytes);
+    static const int nt = [] { const char *e = getenv("SLUICE_GENERIC_EXPERTS_NT"); return e ? atoi(e) : 2; }();
+    const uint32_t subs = static_cast<uint32_t>(n_in) / 32, nbk = static_cast<uint32_t>(n_tiles) * 4 * subs;
+    uint8_t *bp = static_cast<uint8_t *>(scratch(g_bp, static_cast<size_t>(nbk) * 512));
+    float *dp = static_cast<float *>(scratch(g_dp, static_cast<size_t>(nbk) * 16 * 4));
+    int *xs = static_cast<int *>(scratch(g_xs, static_cast<size_t>(nbk) * 16 * 4));
+    kb::pack_inputs(sk_queue(), tiles, static_cast<uint32_t>(n_tiles), in_idx, q, d, static_cast<uint32_t>(n_in), bp, dp, xs);
+    kb::Args a = {reinterpret_cast<const uint8_t *const *>(table), tiles, bp, dp, xs, y, out_idx, row_bytes, static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_rows),
+                  static_cast<uint32_t>(y_stride), type == QD_Q4_K ? qd_tables{} : tables()};
+    run_type(type, a, static_cast<uint32_t>(n_tiles), nt);
+}
+
+}

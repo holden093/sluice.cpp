@@ -66,6 +66,8 @@ The tap rule (gpu_sycl_test.h): a fused kernel writes every tensor the unfused c
 
 The routed experts' gate and up of both paths are one function (`experts_gate_up`, which passes the planar IQ3_S flag of a layer whose slots the cache's hook repacked: no path reads repacked slots as the GGUF layout; `sycl_gpu` fails when it drops the flag). The layer functions are production code (`q4_hc_mix`, `q4_deltanet`, `q4_attention`, `q4_moe`), not a test-only copy; the guarantee of these tests holds for the decode because Q4.9d/Q4.9e build it on them (`q4_run`).
 
+**The format-generic routed-expert kernel (Q4.10k-b-draft, off).** `experts_gate_up` and the down matrix (`experts_down`, called by `record_b` and `q4_moe`) call `sk_mm_experts_gen` instead of `sk_mm_experts`/`sk_mm_experts2` when `SLUICE_GENERIC_EXPERTS=1` (read when the backend starts; default off), the layer's gate, up and down types are one the kernel takes (`sk_mm_experts_gen_supported`: Q4_K today) and the layer's slots are not planar. Gate and up are then two launches, each packing the inputs; `SLUICE_GENERIC_EXPERTS_NT` picks the tiles a sub-group takes. The switch also affects the qwen35moe `record_b` path for its Q4_K layers. The kernel and its checks: [sycl-kernels.md](sycl-kernels.md).
+
 The hook offers every tensor the CPU path taps (`model_q4_run_layer` with `m->q4_inner_taps`: the names are in gpu_sycl_test.h) to a callback after its stage, and the callback may overwrite it: `sycl_q4layer_q4` and `sycl_q4layer_antirez` (`tests/test_sycl_q4layer.cpp`, [testing.md](testing.md)) use that to give every stage the CPU's own input.
 
 ## The whole qwen4exp forward on the GPU (Q4.9d, Q4.9e)
