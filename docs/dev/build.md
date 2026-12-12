@@ -22,7 +22,7 @@ The `sycl_kernels` self-test named here is part of the kernel check harness, des
 
 ## AOT target and JIT fallback
 
-Device code is compiled ahead of time for Lunar Lake (`SLUICE_SYCL_TARGET`, default `intel_gpu_lnl_m`, empty = JIT; the first run of a JIT binary compiles every kernel, 16 s instead of 6 s for a cold 1,314-token prompt); the offload flags are needed at the link in both modes (see above).
+Device code is compiled ahead of time for Lunar Lake (`SLUICE_SYCL_TARGET`, default `intel_gpu_lnl_m`, empty = JIT; the first run of a JIT binary compiles every kernel, 16 s instead of 6 s for a cold 1,314-token prompt); the offload flags are needed at the link in both modes (see above). A JIT build is also the one that runs on a machine without the Level Zero GPU, for the functional checks of LP-B12 (`cmake/lp_b12.cmake`: `test_sycl_lp` and `sluice_lp` link `tests/lp_cpu_dev.cpp` in place of `src/sycl/sycl_mem.cpp`, so the kernels run on the OpenCL CPU device and the model code sees no GPU; carl: `SYCL_CACHE_PERSISTENT=1 SYCL_CACHE_DIR=<dir>` makes the JIT compile of a kernel once: about 8 minutes under Intel SDE the first time, a minute a run after). The AOT image has no code the OpenCL CPU device can run; those tests then exit 77.
 
 ## Ubuntu container with oneAPI 2026.2 (checked 2 December 2026)
 

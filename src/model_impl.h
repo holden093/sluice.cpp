@@ -345,6 +345,19 @@ typedef struct {
 } idx_sel;
 // Stores the raw indexer keys of the batch (x is the layer's mixed input [n][n_embd]) in the slot, pools the blocks the batch completes, and selects. Rows of sel are in the arena.
 void model_idx_prepare(model *m, const layer *l, slot_state *st, const float *x, int n, int pos0, idx_sel *sel);
+// The first half of model_idx_prepare, without any selection: the raw keys of the batch (F16, into st->idx_raw) and the pooled keys of the blocks complete after it (st->idx_pool). The GPU's
+// sparse path (LP-B12, SLUICE_GPU_SPARSE=1) calls this, then selects and attends on the device (src/sycl/lp_sparse.cpp). Returns the number of complete blocks after the batch.
+int model_idx_keys(model *m, const layer *l, slot_state *st, const float *x, int n, int pos0);
+// model_idx_prepare for the CPU forward: also tells the test hook the attention's queries.
+void model_idx_prepare_q(model *m, const layer *l, slot_state *st, const float *x, const float *attn_q, int n, int pos0, idx_sel *sel);
+// Test hooks of the CPU forward (LP-B12, tests/lp_hybrid.cpp; both NULL in every other run). selected is called by model_idx_prepare_q after the CPU's selection and before the dump of the picks:
+// x is the attention's input [n][n_embd], q the attention's queries [n][heads][head_dim] (rotated), and the hook may read or REPLACE the cells of the sparse tokens (sel->count[t] >= 0; the arrays are
+// big enough for any selection). attended is called by attn_full after the scan with the CPU's output a [n][heads][head_dim], which it may read or replace.
+typedef struct {
+    void (*selected)(model *m, const layer *l, slot_state *st, const float *x, const float *q, int n, int pos0, idx_sel *sel);
+    void (*attended)(model *m, const layer *l, slot_state *st, int n, int pos0, const idx_sel *sel, float *a);
+} model_test_hooks_t;
+extern model_test_hooks_t model_test_hooks;
 // The number of entries of the reference's score array for a batch that leaves nblocks complete blocks: max(64, round_up(nblocks + 1, 64)).
 int model_idx_pool_pad(int nblocks);
 // Scores of blocks [b0, b1) of one token: q [heads][dim] (normed and rotated), the slot's pooled keys.

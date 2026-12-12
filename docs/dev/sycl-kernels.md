@@ -115,6 +115,10 @@ With `--dump-attn` the CPU would read the slots, so `--dump-attn` (`model_params
 
 The hook that rewrites each part after its NVMe read is the repack hook, described in [expert-cache.md](expert-cache.md).
 
+## The long-prompt kernels (LP-B0, B12)
+
+`kernels_lp.hpp` (the kernels as functions of a `sycl::queue`), `kernels_lp.cpp`/`.h` (the C entry points `sk_lp_*` on `sk_queue()`), `lp_sparse.cpp`/`.h` (the host sequence of one layer, [gpu-backend.md](gpu-backend.md)): `lp_idx_rope` (the NEOX rotation of the indexer's query heads by the token's table), `lp_idx_score` (a sub-group a (token, block): `sum over heads of max(q . pooled, 0) / sqrt(128)`, the dot product summed 8 values a lane then across the lanes, so a score differs from the CPU's `vec_dot` in the last bits), `lp_idx_topk` (a work-group a token: MSD radix select on the order-preserving integer key of the float, 4 passes of 8 bits, ties at the boundary broken by block id, the picks ascending; the same set as the CPU's `model_topk` except at exact ties, where the CPU's order is an accident of libstdc++'s heap), `lp_idx_cells`, `lp_attn_list` (the list attention, head dim 256, `heads = 8 * kv_heads`, K `[kh][n_ctx][256]` and V `[kh][8][n_ctx][32]` as `sk_attn` reads them). Compiled with the flags of `kernels_misc.cpp` (`-fp-model=precise`, precise division and sqrt; `exp_acc` is the bit-identical copy). **Spills (`tools/sycl/igc_summary.sh` on an AOT link with `IGC_ShaderDumpEnable=1`, `intel_gpu_lnl_m`): every kernel 128 GRF, spill 0, no dpas, and no per-thread memory buffer in the zebin's `.ze_info`** (instructions: `idx_rope` 378, `idx_cells` 320, `idx_score` 259, `idx_topk` 3,268, `attn_list` 637). The checks are `tests/test_sycl_lp.cpp` (`lp_sparse`) and `tools/lp_kernels_test.cpp`, on the OpenCL CPU device ([testing.md](testing.md#the-sparse-path-on-the-opencl-cpu-device-lp-b12)).
+
 ## Device math rules
 
 Device math: `exp_poly` is a bit-exact port of `v_exp` (silu, softmax), `exp_acc` a port within 1 ulp of expf (sigmoid, softplus, DeltaNet decay); never `sycl::native::exp`, and `1.0f / sycl::sqrt(x)`, not rsqrt.

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Q4T: sluice on the tiny Qwen4 (docs/dev/testing.md, "Qwen4 tiny") against the PyTorch oracle (transformers' Qwen4MoeTextModel, float32) and llama.cpp's own run of the same
 # file, on the CPU: four token sequences (24 tokens, 44 just past the sparse limit of 35 tokens, 280 and 700), two quantized files (routed experts Q4_K and Q8_0).
-# Usage: tests/test_q4_tiny.sh <tiny dir> <build dir> [q4k|q8|all]
+# Usage: tests/test_q4_tiny.sh <tiny dir> <build dir> [q4k|q8|all] [cases]   (cases: a subset of "s24 p44 x8 x20", default all four)
+#   Q4T_ENGINE=<binary> runs that binary instead of <build dir>/sluice (LP-B12: sluice_lp with SLUICE_TEST_LP_HYBRID=full, the sparse path of the GPU forward in the loop on the OpenCL CPU device)
 #   <tiny dir> is the output of tools/tiny/make_tiny.sh (-DSLUICE_TEST_TINY_QWEN4=<dir>); the test skips (77) without it.
 # Judged with tools/ref_compare.cpp by the rule of docs/dev/testing.md ("Qwen4 reference: noise floor and thresholds"): every layer (--cut 7: the tiny model has 8), the output
 # (KL, logit cosine, top token) and the routing, each at most 2 x llama.cpp's own deviation from the oracle plus 1e-6 (factor, floor and margin are the rule's; none is changed).
@@ -11,6 +12,7 @@ set -eu
 tiny=${1:-}
 build=$(cd "${2:-build}" && pwd)
 which=${3:-all}
+cases=${4:-"s24 p44 x8 x20"}
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-q4k.gguf" ]; then
@@ -40,12 +42,12 @@ assert pos and min(pos) == want, "meta says %d, the oracle first picks at %s" % 
 assert not open(t + "/oracle-q4k/s24.sel", "rb").read(), "the 24-token sequence must have no sparse token"
 PY
 ${CXX_REF:-g++} -O2 -std=c++17 "$repo/tools/ref_compare.cpp" -o "$work/ref_compare"
-engine=("$build/sluice")
+engine=("${Q4T_ENGINE:-$build/sluice}")
 # on a machine without AVX-VNNI-INT8 (a SLUICE_MARCH=lunarlake build, docs/dev/build.md): SLUICE_TEST_EMULATOR='sde64 -lnl --' runs the binary under Intel SDE
-if [ -n "${SLUICE_TEST_EMULATOR:-}" ]; then read -r -a emu <<< "$SLUICE_TEST_EMULATOR"; engine=("${emu[@]}" "$build/sluice"); fi
+if [ -n "${SLUICE_TEST_EMULATOR:-}" ]; then read -r -a emu <<< "$SLUICE_TEST_EMULATOR"; engine=("${emu[@]}" "${Q4T_ENGINE:-$build/sluice}"); fi
 fail=0
 for v in $variants; do
-    for c in s24 p44 x8 x20; do
+    for c in $cases; do
         ora=$tiny/oracle-$v
         ref=$tiny/ref-$v
         ngen=$(wc -w < "$ora/$c.gen.ids")

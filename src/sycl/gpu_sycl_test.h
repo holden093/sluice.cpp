@@ -20,6 +20,9 @@ gpu_scratch_sizes gpu_sycl_scratch_sizes(const struct model *m);
 typedef struct { gpu_scratch_sizes sz; int *count, *group_of, *uniq, *start, *fill, *cand; void *ptrs; } gpu_scratch;
 gpu_scratch gpu_sycl_scratch_new(const struct model *m);
 void gpu_sycl_scratch_free(gpu_scratch *s);
+// LP-B12: why the sparse path (SLUICE_GPU_SPARSE=1) cannot take this model, or NULL when it can (the text gpu_create dies with): the indexer's query heads (idx_heads * idx_dim values a token) are written
+// into the activation buffer big4, which is max(2 * n_head * head_dim, the DeltaNet's channels) wide.
+const char *gpu_sycl_lp_refusal(const struct model *m);
 // Q4.9c: one qwen4exp layer on the GPU, through the backend's own layer code, for tests/test_sycl_q4layer.cpp (since Q4.9e the normal decode runs qwen4exp too; this hook stays for the
 // tests' taps). res_in [n][hc][n_embd] is the layer's input residual, res_out its output (l_last); the layer's state (KV cells or
 // conv and DeltaNet state) is m->slots[...] as the CPU path uses it, pos0 the first position of the batch. Every tensor the CPU path taps is offered to `tap` after its stage has

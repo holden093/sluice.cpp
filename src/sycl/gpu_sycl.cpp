@@ -21,6 +21,8 @@
 #include <vector>
 
 extern "C" {
+#include "lp_sparse.h"
+#include "kernels_lp.h"
 #include "gpu.h"
 #include "model_impl.h"
 #include "quant.h"
@@ -68,6 +70,10 @@ struct gpu {
     RepackCtx *repack; // [cache]
     uint8_t *act;
     size_t act_bytes;
+    // LP-B12 (SLUICE_GPU_SPARSE=1): the indexer's selection and the attention over the picked cells on the device (src/sycl/lp_sparse.cpp); off by default
+    int lp_on;
+    lp_scratch *lp;
+    FILE *lp_dump_idx, *lp_dump_scores; // SLUICE_TEST_DUMP_IDX / SLUICE_TEST_DUMP_IDX_SCORES: the device's picks and scores (the formats of the CPU's dumps)
     gpu_q4_stats q4s; // qwen4exp's forward: counters for the tests
     int q4_delay_iters; // SLUICE_TEST_Q4_DELAY_ITERS (tests only)
     int q4_batch_n;     // the tokens of the batch q4_run is running (the timing table's rule)
@@ -384,12 +390,18 @@ gpu_scratch_sizes gpu_scratch_lengths(const model *m) {
     return {E, E, E, E + 1, E, E, E};
 }
 
+// Floats a token of each of big1 .. big4: the wider of the attention's query and gate (2 * heads * head_dim) and the DeltaNet's channels.
+int act_big_width(const model *m) {
+    const int ch = m->ssm_inner + 2 * m->ssm_groups * m->ssm_state, at = m->n_head * 2 * m->head_dim;
+    return at > ch ? at : ch;
+}
+
 size_t act_layout(const model *m, int FS, size_t off[64]) {
     size_t at = 0;
     int k = 0;
-    const int N = m->n_ubatch, D = m->n_embd, F = m->n_ff, E = m->n_expert, R = m->n_used, H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
-    const int ch = m->ssm_inner + 2 * m->ssm_groups * m->ssm_state, V = m->ssm_vheads;
-    const int big = H * 2 * HD > ch ? H * 2 * HD : ch;
+    const int N = m->n_ubatch, D = m->n_embd, F = m->n_ff, E = m->n_expert, R = m->n_used, HK = m->n_head_kv, HD = m->head_dim;
+    const int V = m->ssm_vheads;
+    const int big = act_big_width(m);
 #define TAKE(count, size) (off[k++] = act_take(&at, (size_t)(count) * (size)))
     TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4);                           // cur sa norm attn post
     TAKE(N * big, 4); TAKE(N * big, 4); TAKE(N * big, 4); TAKE(N * big, 4);                                    // big1..4
@@ -637,10 +649,14 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     const int n = r.n, H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
     { // a batch past the indexer's budget is refused before it is run (q4_over_budget, in gpu_sycl_q4_forward); a layer test calls this directly
         char why[200];
-        if (l->idx_k.t && q4_over_budget(m, pos0, n, why, sizeof why)) die("gpu: %s", why);
+        if (l->idx_k.t && !g->lp_on && q4_over_budget(m, pos0, n, why, sizeof why)) die("gpu: %s", why);
     }
-    const In in = block_in(g, x, n, fmt_mask({&l->wq, &l->wk, &l->wv}));
+    // LP-B12: with SLUICE_GPU_SPARSE=1 a batch with a token whose context holds more than idx_top_blocks blocks takes the sparse path (the selection and the list attention of lp_sparse.cpp); a batch
+    // of dense tokens only keeps the dense kernel
+    const bool sparse = g->lp_on && l->idx_k.t && (pos0 + n) / m->idx_compress > m->idx_top_blocks;
+    const In in = block_in(g, x, n, fmt_mask({&l->wq, &l->wk, &l->wv, sparse ? &l->idx_q : &l->wq}));
     mm(&l->wq, in, a->big1, n);
+    if (sparse) mm(&l->idx_q, in, a->big4, n); // the indexer's query heads [n][idx_heads][idx_dim] (big4 is free in an attention layer)
     q4_tap(r, "at_qfull", a->big1, n, H * HD * 2);
     mm(&l->wk, in, a->k, n);
     mm(&l->wv, in, a->v, n);
@@ -657,10 +673,19 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     sk_rope(a->big2, a->k, a->v, a->rope, st->kv_k, st->kv_v, n, H, HK, HD, m->n_rot, m->n_ctx, pos0);
     q4_tap(r, "at_q", a->big2, n, H * HD);
     q4_tap(r, "at_kv", nullptr, n, 0);
-    sk_attn_args ap = {};
-    ap.q = a->big2; ap.kv_k = st->kv_k; ap.kv_v = st->kv_v; ap.out = a->big3;
-    ap.n = n; ap.pos0 = pos0; ap.heads = H; ap.kv_heads = HK; ap.dim = HD; ap.n_ctx = m->n_ctx;
-    sk_attn(&ap);
+    if (sparse) {
+        lp_args la = {};
+        la.iq = a->big4; la.q_norm = l->idx_q_norm; la.rope = a->rope; la.pool = st->idx_pool; la.q = a->big2; la.out = a->big3; la.kv_k = st->kv_k; la.kv_v = st->kv_v;
+        la.n = n; la.pos0 = pos0; la.layer = r.il; la.idx_heads = m->idx_heads; la.idx_dim = m->idx_dim; la.compress = m->idx_compress; la.top_blocks = m->idx_top_blocks;
+        la.n_rot = m->n_rot; la.heads = H; la.kv_heads = HK; la.head_dim = HD; la.n_ctx = m->n_ctx; la.eps = m->rms_eps;
+        la.dump_idx = g->lp_dump_idx; la.dump_scores = g->lp_dump_scores;
+        lp_sparse_attn(g->lp, &la);
+    } else {
+        sk_attn_args ap = {};
+        ap.q = a->big2; ap.kv_k = st->kv_k; ap.kv_v = st->kv_v; ap.out = a->big3;
+        ap.n = n; ap.pos0 = pos0; ap.heads = H; ap.kv_heads = HK; ap.dim = HD; ap.n_ctx = m->n_ctx;
+        sk_attn(&ap);
+    }
     q4_tap(r, "at_scan", a->big3, n, H * HD);
     sk_ew(0, a->big3, a->big3, a->big1, nullptr, (size_t)n * H * HD, HD); // the gate, in place
     q4_tap(r, "at_gated", a->big3, n, H * HD);
@@ -762,12 +787,16 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
             // result, and the CPU reads it right away. (Without the wait the CPU reads what the kernels have not written yet.)
             sk_wait();
             g->q4s.idx_waits++;
-            idx_sel sel;
-            const size_t mark = m->arena_used;
-            model_idx_prepare(m, l, const_cast<slot_state *>(st), a->mixed, n, pos0, &sel);
-            for (int t = 0; t < n; t++)
-                if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse attention on the GPU comes with Q4.10", pos0 + t, il);
-            m->arena_used = mark;
+            if (g->lp_on) {
+                model_idx_keys(m, l, const_cast<slot_state *>(st), a->mixed, n, pos0); // the keys only: the selection is made on the device in q4_attention
+            } else {
+                idx_sel sel;
+                const size_t mark = m->arena_used;
+                model_idx_prepare(m, l, const_cast<slot_state *>(st), a->mixed, n, pos0, &sel);
+                for (int t = 0; t < n; t++)
+                    if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse attention on the GPU comes with Q4.10", pos0 + t, il);
+                m->arena_used = mark;
+            }
             g->q4s.idx_batches++;
         }
         q4_attention(r, l, st, pos0, a->mixed, a->blk);
@@ -1137,6 +1166,14 @@ size_t gpu_sycl_act_bytes(const model *m, int fs) {
     return act_layout(m, fs, off);
 }
 
+const char *gpu_sycl_lp_refusal(const model *m) {
+    const long need = (long)m->idx_heads * (long)m->idx_dim, have = act_big_width(m);
+    if (need <= have) return NULL;
+    static char why[160];
+    snprintf(why, sizeof why, "the sparse path writes %ld indexer query values a token into an activation buffer of %ld (SLUICE_GPU_SPARSE=1)", need, have);
+    return why;
+}
+
 void gpu_sycl_q4_ple(model *m, int il, float *res, int n, int pos0) {
     try {
         gpu *g = m->gpu;
@@ -1327,6 +1364,22 @@ static gpu *create_impl(model *m) {
     g->classic_below = getenv("SLUICE_SYCL_CLASSIC_BELOW") ? atof(getenv("SLUICE_SYCL_CLASSIC_BELOW")) : 0;
     g->timing = getenv("SLUICE_GPU_TIMING") ? atoi(getenv("SLUICE_GPU_TIMING")) : 0;
     g->profile = getenv("SLUICE_GPU_PROFILE") && atoi(getenv("SLUICE_GPU_PROFILE"));
+    {
+        const char *e = getenv("SLUICE_GPU_SPARSE");
+        g->lp_on = m->idx_dim > 0 && e && atoi(e) != 0;
+        if (g->lp_on) {
+            if (const char *why = gpu_sycl_lp_refusal(m)) die("--gpu: %s", why);
+            for (int il = 0; il < m->n_layer; il++) check_matrix(&m->layers[il].idx_q, "indexer query projection");
+            const char *mb = getenv("SLUICE_LP_SCORE_MB"), *ck = getenv("SLUICE_LP_CHUNK");
+            const size_t budget = (size_t)(mb ? atoi(mb) : 32) << 20;
+            const int cap = ck ? atoi(ck) : 1024;
+            if (budget < 4096 || cap < 1) die("SLUICE_LP_SCORE_MB / SLUICE_LP_CHUNK must be positive");
+            g->lp = lp_scratch_new(m->idx_top_blocks, m->idx_compress, m->n_ctx / m->idx_compress + 1, budget, cap, map_shared, unmap_shared);
+            if (getenv("SLUICE_TEST_DUMP_IDX")) g->lp_dump_idx = fopen(getenv("SLUICE_TEST_DUMP_IDX"), "wb");
+            if (getenv("SLUICE_TEST_DUMP_IDX_SCORES")) g->lp_dump_scores = fopen(getenv("SLUICE_TEST_DUMP_IDX_SCORES"), "wb");
+            fprintf(stderr, "gpu         sparse attention on the device (SLUICE_GPU_SPARSE=1): selection scratch %.1f MiB, %d tokens a chunk at most\n", (double)lp_scratch_bytes(g->lp) / (1 << 20), cap);
+        }
+    }
     fprintf(stderr, "gpu         %s (SYCL), %.2f GiB activations, handoff: %s\n", sy_device_name(), (double)g->act_bytes / (1 << 30), g->drain ? "shared expert before the wait" : "shared expert after the handoff");
     return g;
 }
@@ -1342,6 +1395,9 @@ void gpu_destroy(gpu *g) {
     }
     sk_mm_reset_scratch();
     sk_attn_reset_scratch();
+    lp_scratch_free(g->lp);
+    if (g->lp_dump_idx) fclose(g->lp_dump_idx);
+    if (g->lp_dump_scores) fclose(g->lp_dump_scores);
     unmap_shared(g->act, g->act_bytes);
     for (int ic = 0; ic < g->m->n_caches; ic++)
         if (g->repack[ic].planar) {

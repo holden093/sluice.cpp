@@ -150,6 +150,10 @@ int model_gpu_fit(const model *m, char *why, size_t cap) {
 // tokens (2,051), which is what the indexer's own answer is up to there; a longer context needs its sparse selection on the GPU (Q4.10). 0 when the batch is within it (or the model has no indexer).
 int model_gpu_over_budget(const model *m, int pos0, int n, char *why, size_t cap) {
     if (m->idx_dim <= 0) return 0;
+    { // LP-B12: the sparse selection on the GPU is behind a switch until the laptop's B3; with SLUICE_GPU_SPARSE=1 no context is refused here
+        const char *e = getenv("SLUICE_GPU_SPARSE");
+        if (e && atoi(e) != 0) return 0;
+    }
     const int limit = m->idx_compress * m->idx_top_blocks + m->idx_compress - 1;
     if (pos0 + n <= limit) return 0;
     snprintf(why, cap, "a context of %d tokens is more than the %d the GPU attends densely: the indexer's sparse selection on the GPU comes with Q4.10 (use --cpu)", pos0 + n, limit);
@@ -1920,7 +1924,7 @@ static void attn_full(model *m, layer *l, slot_state *st, const float *x, int n,
     Q4TAP("at_q", q, n, H * D);
     float *a = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
     idx_sel sel;
-    if (l->idx_k.t) model_idx_prepare(m, l, st, x, n, pos0, &sel); // qwen4exp: the indexer picks the cells of the tokens whose context is longer than its budget
+    if (l->idx_k.t) model_idx_prepare_q(m, l, st, x, q, n, pos0, &sel); // qwen4exp: the indexer picks the cells of the tokens whose context is longer than its budget
     attn_ctx c = {m, st, n, pos0, q, a, l->idx_k.t ? &sel : NULL};
     const double t_scan = now_sec();
     if (n * HK >= m->n_threads) {
@@ -1930,6 +1934,7 @@ static void attn_full(model *m, layer *l, slot_state *st, const float *x, int n,
             for (int kh = 0; kh < HK; kh++) attn_scan_parallel(&c, t, kh);
     }
     m->t.attention_scan += now_sec() - t_scan;
+    if (model_test_hooks.attended && l->idx_k.t) model_test_hooks.attended(m, l, st, n, pos0, &sel, a);
     if (m->dbg_attn && pos0 >= m->dbg_attn_from) {
         // One record: layer, n, pos0, queries [n][H][D], scan results [n][H][D].
         const int hdr[3] = {(int)(l - m->layers), n, pos0};
