@@ -271,7 +271,7 @@ static double auto_mem_target(const args *a, const cfgvals *cv) {
 
 static void apply_config(args *a, const cfgvals *cv) {
 #define FREE(k) (cv->v[k].set && !(a->mgiven & (1u << (k))))
-    engine_machine mc = {a->n_ctx, a->n_ubatch, a->n_threads, a->gpu, a->ngram_table, a->mgiven}; // -c, -b, -t, --cpu/--gpu and --ngram-table: shared with the engine entry
+    engine_machine mc = {a->n_ctx, a->n_ubatch, a->n_threads, a->gpu, a->ngram_table, a->mgiven, 0}; // -c, -b, -t, --cpu/--gpu and --ngram-table: shared with the engine entry
     engine_apply_machine_keys(&mc, cv);
     a->n_ctx = mc.n_ctx;
     a->n_ubatch = mc.n_ubatch;

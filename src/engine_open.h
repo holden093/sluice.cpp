@@ -9,12 +9,14 @@
 
 #define GPU_DEFAULT_THREADS 4 // E5.10: when the GPU backend decodes the pool is cpu0-3, the 4 P-cores (E5.8: as fast as 8 threads, the E-cores stay free); the pool pins worker i to cpu i
 #define CPU_DEFAULT_THREADS 8 // --cpu: all 8 cores (4 P + 4 E)
+#define RESTORE_POINTS_MIB_DEFAULT 512 // the bytes budget of the restore points of a serving engine (docs/runbook/memory.md, "Restore points")
 
 // The machine keys of the config file that a flag can also give: -c, -b, -t, --cpu/--gpu, --ngram-table. mgiven has the CK_ bit of every one that a flag gave (those win).
 typedef struct {
     int n_ctx, n_ubatch, n_threads, gpu;
     const char *ngram_table;
     unsigned mgiven;
+    int restore_points_mib; // the bytes budget of the engine's restore points (config key restore_points_mib, default RESTORE_POINTS_MIB_DEFAULT); only the serving engine uses it
 } engine_machine;
 void engine_apply_machine_keys(engine_machine *m, const cfgvals *cv);
 
@@ -36,6 +38,7 @@ typedef struct {
     double flag[PK_N_NUM];
     int n_ctx, n_ubatch, n_threads; // 0: the command line's defaults (32768, 2048, CPU_DEFAULT_THREADS or GPU_DEFAULT_THREADS)
     int gpu;                  // decode on the GPU where the build has one (the command line's default); 0 is --cpu
+    int restore_points_mib;   // the budget of the restore points in MiB; 0: not given (the config key restore_points_mib, else RESTORE_POINTS_MIB_DEFAULT); -1: given as 0 (no points)
 } engine_open_opts;
 
 typedef struct {
@@ -47,6 +50,11 @@ typedef struct {
     cfgvals cv;
     char *model_copy;
     int n_ctx, n_ubatch, n_threads, gpu, draft_max;
+    int restore_points_mib;   // as resolved: the flag, else the config key, else the default; 0 means no restore points
+    // The expert cache and the restore points share the configured cache size (there is no memory governor here): the cache is loaded with cache_mib - restore_points_mib.
+    size_t cache_request_bytes;      // what the model was asked for: the configured size minus restore_points_mib (0 when that is not positive)
+    size_t cache_bytes;              // what the pools hold: at least one layer's experts each, so it can be above the request
+    size_t restore_points_bytes;     // the budget of the points: restore_points_mib, or what cache_bytes leaves of the configured size when that is less
     const char *preset;       // the preset in force, or NULL
 } engine_open_result;
 

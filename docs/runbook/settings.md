@@ -185,6 +185,7 @@ Keys at the top level:
 | `mem_target_gib` | `--mem-target-gib` | a number from 0 (off) to 1048576 |
 | `idle_release` | `--idle-release` | seconds without input before the expert cache is given back in `--tui` and `-i`: a number from 0 (never) to 1048576. Default 300 |
 | `idle_floor_mib` | `--idle-floor-mib` | MiB that the cache keeps while released. 0 (default): the smallest possible size |
+| `restore_points_mib` | (the server's flag comes with `sluice-server`) | The server's restore points: the MiB they may hold together (default 512, about 8 points of Qwen4 at the default context). 0: no points, every turn runs from the start. The server loads the expert cache with `cache_mib` minus this value, so the points do not come on top of the cache ([memory](memory.md#restore-points-of-the-server)). The server has no memory governor; step M2p-d adds it |
 | `ngram_table` | `--ngram-table` | Qwen4 only: the full path of the n-gram table file to read instead of the model's second part (`~` is not expanded). Best in a `[model NAME]` section ([the n-gram table](running.md#the-n-gram-table)) |
 | `preload_hot` | `--preload-hot on\|off` | `--tui` and `-i` on the GPU: fill the cache from the hot list while the prompt waits (default on when `profiles/<arch>.hotlist` exists) |
 | `grow_background` | `--grow-background on\|off` | `--tui` and `-i` on the GPU: start with a small cache (the idle floor) and grow it in the background (default on) |

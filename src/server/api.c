@@ -806,6 +806,11 @@ static char *status_json(api *a) {
             yyjson_mut_obj_add_sint(d, ev, "size_bytes", s.cache_events[i].size_bytes);
         }
     }
+    o = yyjson_mut_obj_add_obj(d, root, "restore_points");
+    add_count(d, o, "count", s.restore_points);
+    add_count(d, o, "bytes", s.restore_points_bytes);
+    add_count(d, o, "budget_bytes", s.restore_points_budget_bytes);
+    add_count(d, o, "point_bytes", s.restore_point_bytes);
     o = yyjson_mut_obj_add_obj(d, root, "memory");
     add_count(d, o, "available_bytes", s.memory_available_bytes);
     add_count(d, o, "cgroup_limit_bytes", s.memory_cgroup_limit_bytes);

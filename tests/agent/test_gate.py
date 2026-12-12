@@ -87,6 +87,18 @@ def main():
         s.send("\x15\x04")
         s.finish(0)
 
+    def idle(sc):
+        return "Ctrl+C stop" not in sc.text() and "Waiting for your answer" not in sc.text()
+
+    def answer(s, key):
+        """Answers the card and waits until the turn is over: the server has had the request with the result and the box is
+        free. A "done after" line of an earlier turn stays on the screen, so the text alone says nothing, and a message typed
+        while the reply streams stays in the box."""
+        before = len(server.requests)
+        s.send(key)
+        return s.until(lambda sc: len(server.requests) > before and idle(sc) and "done after 1 results" in sc.text(),
+                       "the turn is over after %r" % key)
+
     def last_result():
         return server.results()[-1]
 
@@ -111,8 +123,7 @@ def main():
         s.send("\r\x1b[200~a\x1b[201~xyz")  # Enter, a paste and other keys are no yes
         s.pump(0.5)
         check(content("notes.txt") == NOTES, "approved by Enter or a paste")
-        s.send("a")
-        sc = s.sees("done after 1 results")
+        sc = answer(s, "a")
         check(content("notes.txt") == NOTES.replace("charlie", "CHARLIE"), content("notes.txt"))
         check("\u25b8 \u2713 Wrote notes.txt (+1 / -1 lines \u00b7 /undo to revert)" in sc.text()
               and "[R] reject" not in sc.text(), sc.text())
@@ -125,8 +136,7 @@ def main():
         # ---- reject, and reject with a note
         s = start()
         ask(s, "edit")
-        s.send("R")
-        sc = s.sees("done after 1 results")
+        sc = answer(s, "R")
         check(content("notes.txt") == NOTES and "\u2717 Rejected notes.txt" in sc.text(), sc.text())
         check(last_result().startswith("error: the user rejected") and "nothing was written" in last_result(), last_result())
         ask(s, "edit")
@@ -140,8 +150,7 @@ def main():
         s.send("use a \x1b[200~constant\ninstead\x1b[201~")
         s.sees("use a constant instead")
         capture("23-note", s.screen())
-        s.send("\r")
-        sc = s.sees("done after 1 results")
+        sc = answer(s, "\r")  # the note is the answer to the card
         check("\u2717 Rejected notes.txt \u00b7 use a constant instead" in sc.text() and content("notes.txt") == NOTES,
               sc.text())
         check("The user says: use a constant instead" in last_result(), last_result())
@@ -171,8 +180,7 @@ def main():
         s.sees("[R] reject")
         s.pump(0.7)
         check(content("notes.txt") == NOTES and "[R] reject" in s.screen().text(), "a key typed before the card approved it")
-        s.send("a")
-        s.sees("done after 1 results")
+        answer(s, "a")
         check(content("notes.txt") != NOTES, "not written")
         leave(s)
 
@@ -185,8 +193,7 @@ def main():
         s.pump(0.5)
         check(content("notes.txt") == NOTES, "the longer wait")
         s.pump(1.6)
-        s.send("a")
-        s.sees("done after 1 results")
+        answer(s, "a")
         leave(s)
         for bad in ("-1", "x", "10001"):
             p = subprocess.run([AGENT, "--approval-delay", bad, "--once", "x"], capture_output=True, timeout=10)
@@ -213,8 +220,7 @@ def main():
         s.send("\x1b[A")
         s.send("q")
         s.until(lambda sc: "[R] reject" in sc.text() and "q back" not in sc.text(), "q goes back")
-        s.send("r")
-        s.sees("done after 1 results")
+        answer(s, "r")
         leave(s)
 
         # ---- the file changes while the card is up
@@ -222,8 +228,7 @@ def main():
         ask(s, "edit")
         with open(project + "/notes.txt", "a") as f:
             f.write("someone else\n")
-        s.send("a")
-        sc = s.sees("done after 1 results")
+        sc = answer(s, "a")
         check(content("notes.txt") == NOTES + "someone else\n" and "\u2717 Edit notes.txt" in sc.text()
               and "changed since it was read" in sc.text().replace("\n  ", " "), sc.text())
         check("changed since it was read" in last_result(), last_result())
@@ -234,13 +239,11 @@ def main():
         s = start()
         sc = ask(s, "new")
         check("Create a file" in sc.text() and "File: fresh.txt (new file)" in sc.text(), sc.text())
-        s.send("a")
-        s.sees("done after 1 results")
+        answer(s, "a")
         check(content("fresh.txt") == "hello\nworld\n", "new file")
         sc = ask(s, "hidden")
         check("File: .hidden (hidden file)" in sc.text(), sc.text())
-        s.send("a")
-        s.sees("done after 1 results")
+        answer(s, "a")
         check(content(".hidden") == "changed\n", "hidden file")
         before = len(server.requests)
         s.send("secret\r")
@@ -323,22 +326,18 @@ def main():
         check("Read a hidden file" in sc.text() and "File: .hidden" in sc.text() and "[A] approve" in sc.text()
               and "[d]" not in sc.text() and len(server.requests) - before == 1, sc.text())
         capture("29-hidden-read", sc)
-        s.send("a")
-        sc = s.sees("done after 1 results")
+        sc = answer(s, "a")
         check("hidden needle" in last_result() and "\u2713 Read .hidden (lines 1\u20131)" in sc.text(), sc.text())
         ask(s, "peek")
-        s.send("r")
-        s.sees("done after 1 results")
+        answer(s, "r")
         check("rejected" in last_result() and "hidden needle" not in last_result(), last_result())
         os.symlink(".hidden", project + "/plain.txt")
         sc = ask(s, "peeklink")
         check("File: plain.txt, which leads to .hidden" in sc.text(), "a link to a hidden file:\n" + sc.text())
-        s.send("r")
-        s.sees("done after 1 results")
+        answer(s, "r")
         os.remove(project + "/plain.txt")
         ask(s, "peekdir")
-        s.send("a")
-        s.sees("done after 1 results")
+        answer(s, "a")
         check("hidden needle" in last_result(), last_result())
         s.send("peeksecret\r")
         s.sees("done after 2 results")
@@ -361,7 +360,7 @@ def main():
             s.send(word + "\r")
             s.until(lambda sc: len(server.requests) == before + 2 or "[R] reject" in sc.text(), word)
             check("[R] reject" not in s.screen().text(), "%s asked:\n%s" % (word, s.screen().text()))
-            s.pump(0.2)
+            s.until(idle, "%s: the reply is over" % word)
             return server.results()[-count:]
 
         s = start(rows=40)
@@ -369,26 +368,22 @@ def main():
         check("Folder: .conf/" in sc.text() and "[F] allow this hidden folder for this session" in sc.text()
               and "[A] approve once" in sc.text(), sc.text())
         capture("32-hidden-folder-card", sc)
-        s.send("a")
-        s.sees("done after 1 results")
+        answer(s, "a")
         check("inside a" in last_result(), last_result())
         for word in ("conf_a", "conf_b", "conf_search"):  # the yes was for that once
             ask(s, word)
-            s.send("a" if word == "conf_search" else "r")
-            s.sees("done after 1 results")
+            answer(s, "a" if word == "conf_search" else "r")
         check("a.txt:1: inside a" in last_result() and SECRET_TEXT not in last_result() and "ref:" not in last_result(),
               last_result())
         ask(s, "conf_b")  # and the search's yes did not open the folder either
-        s.send("r")
-        s.sees("done after 1 results")
+        answer(s, "r")
         # .git is never read, with or without a yes
         out = runs(s, "conf_closed", 4)
         check(all(r.startswith("error: ") for r in out) and "secret" in out[0] and all(".git" in r for r in out[1:]),
               repr(out))
         # F
         ask(s, "conf_a")
-        s.send("F")
-        s.sees("done after 1 results")
+        answer(s, "F")
         check("inside a" in last_result(), last_result())
         s.sees("until you quit")
         for word, want in (("conf_b", "inside b"), ("conf_deep", "inside c"), ("conf_a", "inside a"),
@@ -401,12 +396,11 @@ def main():
         for word in ("conf_away", "conf_edit", "peek"):  # leading elsewhere, writing, and other hidden files still ask
             sc = ask(s, word)
             check(("[F]" not in sc.text()) == (word != "conf_away"), "%s:\n%s" % (word, sc.text()))
-            s.send("f" if word == "peek" else "r")
             if word == "peek":  # no folder to allow: F is no answer
+                s.send("f")
                 s.pump(0.4)
                 check("[R] reject" in s.screen().text(), "F answered a card without it")
-                s.send("r")
-            s.sees("done after 1 results")
+            answer(s, "r")
         s.send("\x07")
         sc = s.sees("q back")
         check(re.search(r"allowed +\.conf/ .*\d\d:\d\d:\d\d", sc.text()), "the grant in /changes:\n" + sc.text())
@@ -421,28 +415,23 @@ def main():
                 f.write(text)
         s = start(rows=40)  # a new session has no grant
         ask(s, "conf_b")
-        s.send("r")
-        s.sees("done after 1 results")
+        answer(s, "r")
         # a grant of .conf does not reach .conf2, whose name only begins the same
         ask(s, "conf_a")
-        s.send("f")
-        s.sees("done after 1 results")
+        answer(s, "f")
         sc = ask(s, "conf_twin")
         check("Folder: .conf2/" in sc.text(), sc.text())
-        s.send("r")
-        s.sees("done after 1 results")
+        answer(s, "r")
         leave(s)
         # a grant is of the file's own folder: not of its parent, not of a sibling
         s = start(rows=40)
         sc = ask(s, "conf_deep")
         check("Folder: .conf/sub/" in sc.text(), sc.text())
-        s.send("f")
-        s.sees("done after 1 results")
+        answer(s, "f")
         check("inside c" in runs(s, "conf_deep")[0], "the granted folder")
         for word in ("conf_a", "conf_search", "conf_deep_twin"):
             ask(s, word)
-            s.send("r")
-            s.sees("done after 1 results")
+            answer(s, "r")
             check("rejected" in last_result(), "%s after a grant of .conf/sub: %r" % (word, last_result()))
         out = runs(s, "conf_deep_closed", 3)
         check("secret files are never read" in out[0] and all(".git are never read" in r for r in out[1:])
@@ -460,11 +449,9 @@ def main():
 
         s = start(rows=60)
         ask(s, "edit")
-        s.send("a")
-        s.sees("done after 1 results")
+        answer(s, "a")
         ask(s, "new")
-        s.send("a")
-        s.sees("done after 1 results")
+        answer(s, "a")
 
         def undo(key):
             s.send("/undo\r")
@@ -525,8 +512,7 @@ def main():
         check("[ACTION REQUIRED] Edit a file" in sc.text() and "[- 1] [+ 1]" in sc.text() and b"38;" not in s.out
               and re.search(rb"\x1b\[0;1;7m *\[ACTION REQUIRED\]|\x1b\[0;1;7m\[ACTION REQUIRED\]", s.out), sc.text())
         capture("30-no-colour-card", sc)
-        s.send("r")
-        s.sees("done after 1 results")
+        answer(s, "r")
         leave(s)
         s = start("--ascii", cols=50, rows=40)
         sc = ask(s, "edit")
@@ -534,8 +520,7 @@ def main():
         check("[A] approve and write" in lines and "[R] reject" in lines and "[d] diff" in lines,
               "stacked buttons:\n" + sc.text())
         capture("31-narrow-ascii-card", sc)
-        s.send("r")
-        s.sees("done after 1 results")
+        answer(s, "r")
         leave(s)
         check(all(b < 128 for b in s.out), "not ASCII")
         s = start()
@@ -544,8 +529,7 @@ def main():
               and "\u202e".encode() not in s.out, sc.text())
         frame = [line for line in sc.lines() if "why" in line]
         check(frame and all(line.startswith("\u2502") for line in frame), "the reason stays in the frame: %r" % frame)
-        s.send("r")
-        s.sees("done after 1 results")
+        answer(s, "r")
         leave(s)
     finally:
         for s in sessions:

@@ -64,6 +64,12 @@ In the order of importance:
 
 `--stats` shows the effect: `governor N calls (X ms in all), M ticks read the system (Y ms in all), K resizes of the cache` and `pools 0: A of B slots 1: 512 of 512 slots (all) ...`.
 
+## Restore points of the server
+
+The server keeps the state of the conversation at the end of each message ("restore points"), so that a client that goes back in the conversation does not make the model read the history again. One point of Qwen4 holds about 63 MiB at the default context of 32768 (about 67 MiB at 1,048,576; computed from the model's dimensions, not yet measured; the formula is in [the server's page](../dev/server.md#the-real-engine)). The key `restore_points_mib` (default 512) limits the bytes of all points: with the default the server keeps about 8.
+
+The points are paid for by the expert cache. The server has no memory governor yet (step M2p-d adds it), so it does this when it starts: it loads the cache with `cache_mib - restore_points_mib` (with the default profile 8192 - 512 = 7680 MiB). The points never sit on top of the cache, and the server does not react to memory pressure. When `cache_mib` is too small for the smallest cache plus the points, the cache stays at its smallest size, the points get what is left (possibly nothing) and the log says so. A budget of 0, or one that is smaller than one point, gives no points and every turn starts from the start. The status shows `restore_points` (count, bytes, budget, bytes of one point).
+
 ## Idle release
 
 In `--tui` and `-i`, sluice gives the expert cache back after `--idle-release SECONDS` without input, while no turn runs.

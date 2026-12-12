@@ -40,9 +40,15 @@
 //  - Tokenizing and counting run on a pool of at least two threads of the engine, never on the caller's thread and never on the worker that runs a turn; they read only what is fixed at
 //    load and neither wait for a turn nor change it.
 //  - Capability: ENG_TRIM_POINTS for both architectures on the CPU (model_state_save/load restore the whole per-sequence state of qwen35moe and qwen4exp).
-//  - Restore points (M2p-b): one at every message boundary of the processed prompt and at the start of the answer, at most `max_points` (default 8). When there are more, the real engine
-//    keeps the FIRST point (the end of the system prompt and the tools, which a new session of the same client reuses) and drops the oldest of the others. The stand-in drops the oldest
-//    point (simpler); both obey this contract, because a point that is gone is only a fallback to starting over. M2p-a: the real engine reports no points yet and every resume mode starts over.
+//  - Restore points: one at every turn end of a processed prompt (after each token sequence of the profile's user, assistant and system suffix) and at the end of the prompt, the start
+//    of the answer, within a BYTE budget (config key restore_points_mib, default 512 MiB: as many points as fit; it comes out of the expert cache's configured size; docs/runbook/memory.md). One point is the same size for a model
+//    (engine_real_point_bytes; the formula is in docs/dev/server.md), so the budget is a count for it. When the budget is full, the real engine keeps the FIRST point (the end of the system prompt and the tools, which a
+//    new session of the same client reuses) and drops the oldest of the others. A budget that does not hold one point means no points at all: every turn then runs from the start. The stand-in drops the oldest point (simpler); both obey this contract, because a point that is gone
+//    only makes a resume start over. A point is the recurrent, conv and draft state (model_state_save); the KV cells below it stay in the model.
+//  - Modes: FRESH starts over. EXTEND is honoured when the request's key equals the slot's, keep is the slot length, the tokens start with the slot's and the model is at keep; RESTORE when
+//    a point lies at keep, the key and the tokens agree and model_state_load succeeds (the points above it are dropped); TRUNCATE is refused (POINTS). Anything else starts over, with one
+//    log line and cached_tokens 0. The slot report after a cancel or an error is the last consistent state: a cancel in the prompt reports the batches that were processed (the points
+//    saved so far are below that), a prompt that does not fit ends with ENG_ERROR and leaves the slot as it was.
 //
 // All strings are UTF-8, and every text piece ends on a character boundary.
 #ifndef SLUICE_SERVER_ENG_H
@@ -241,6 +247,8 @@ typedef struct {
     const char *const *thinking_levels;
     size_t n_thinking_levels;
     int64_t draft_max, drafted, accepted;  // draft_max <= 0: no drafting
+    // The restore points of the slot: how many it holds, the bytes they hold now, the byte budget (config key restore_points_mib) and the bytes of one. Negative: no value.
+    int64_t restore_points, restore_points_bytes, restore_points_budget_bytes, restore_point_bytes;
 } engine_status;
 
 // 0, or -1 if a turn is running, the engine cannot take the request, or the resume fields break their rules (no tokens,

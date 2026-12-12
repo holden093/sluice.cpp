@@ -41,6 +41,8 @@ struct qev {
     size_t *points;
 };
 
+typedef struct { size_t pos; model_state *st; } rpoint;
+
 typedef struct job job;
 struct job {
     const engine_request *r;
@@ -84,9 +86,22 @@ struct engine {
     engine_request treq;
     atomic_int cancel;
     atomic_int ctx_used;
-    // the slot (worker only)
+    atomic_llong prompt_processed;
+    atomic_ullong draft_hash;
+    // the slot (worker only): its tokens, the state key of the request that made it, the restore points (ascending, at most max_points)
     engine_token *slot;
     size_t n_slot, cap_slot;
+    char slot_key[640];
+    rpoint *pts;
+    int n_pts, max_points;  // max_points: the budget in whole points
+    int points_peak;        // the most point states that have been alive at once
+    size_t point_bytes, budget_bytes;
+    atomic_int pts_count;   // for the status: read from the loop thread
+    engine_token *bsuf[3];  // the token sequences that end a turn of the template (the profile's user, assistant and system suffix)
+    int nbsuf[3], n_bsuf;
+    int hw;                 // model_h_width, for drafting
+    float *dlogits, *dh, *rows;
+    int *dbatch;
     float *logits, *masked;
     sampler_scored *sbuf;
     unsigned char *allowed;
@@ -260,6 +275,12 @@ static int build_call(rbuild *b, const engine_tool_call *tc, chat_call *out, cha
     return 0;
 }
 
+// The state key (engine.h): what is outside the tokens and changes the state. A turn recomputes it to check a resume against the slot's.
+static void state_key(const engine *e, const engine_request *r, char *key, size_t keysz) {
+    snprintf(key, keysz, "sluice-real;model=%016llx;profile=%016llx;kv=cell%zu;dev=%s;adapters=%s", (unsigned long long)e->model_id, (unsigned long long)e->profile_id,
+             model_kv_cell_bytes(e->o.m), e->cpu_only ? "cpu" : "gpu", r->adapters ? r->adapters : "");
+}
+
 // the tokens of the request and its state key. 0, or -1 with err.
 static int render_request(const engine *e, const engine_request *r, engine_token **toks, int64_t *n_toks, char *key, size_t keysz, char *err, size_t errsz) {
     settings st;
@@ -314,8 +335,7 @@ static int render_request(const engine *e, const engine_request *r, engine_token
     free(text);
     *toks = (engine_token *)ids; // int and int32_t are the same type here
     *n_toks = n;
-    snprintf(key, keysz, "sluice-real;model=%016llx;profile=%016llx;kv=cell%zu;dev=%s;adapters=%s", (unsigned long long)e->model_id, (unsigned long long)e->profile_id,
-             model_kv_cell_bytes(e->o.m), e->cpu_only ? "cpu" : "gpu", r->adapters ? r->adapters : "");
+    state_key(e, r, key, keysz);
     return 0;
 }
 
@@ -387,10 +407,22 @@ int engine_count(engine *e, const engine_request *r, uint64_t id) { return submi
 int engine_tokenize(engine *e, const engine_request *r, uint64_t id) { return submit(e, r, id, 0); }
 engine_trim engine_trim_kind(const engine *e) { (void)e; return ENG_TRIM_POINTS; } // the CPU's model_state_save/load restore every per-sequence state of both architectures (docs/dev/model.md)
 
+size_t engine_real_point_bytes(engine *e) { return e->point_bytes; }
+
+void engine_real_mem_report(engine *e, char *buf, size_t cap) {
+    const size_t used = (size_t)atomic_load(&e->pts_count) * e->point_bytes;
+    model_mem_report(e->o.m, "restore points", used, buf, cap);
+    const size_t o = strlen(buf);
+    snprintf(buf + o, cap - o, "restore points %zu of at most %d (%.1f MiB of a budget of %.1f MiB, %zu bytes each)\n", (size_t)atomic_load(&e->pts_count), e->max_points, (double)used / (1 << 20), (double)e->budget_bytes / (1 << 20), e->point_bytes);
+}
+
 void engine_real_info_get(engine *e, engine_real_info *i) {
     pthread_mutex_lock(&e->qmu);
     *i = e->info;
     pthread_mutex_unlock(&e->qmu);
+    i->prompt_processed = atomic_load(&e->prompt_processed);
+    i->draft_hash = atomic_load(&e->draft_hash);
+    i->points_peak = e->points_peak; // read between turns (test only)
 }
 
 // ---- a turn (the worker)
@@ -409,6 +441,62 @@ static void slot_add(engine *e, engine_token t) {
     e->slot[e->n_slot++] = t;
 }
 
+// ---- the restore points (worker only). A point is the recurrent, conv and draft state after `pos` tokens of the slot (model_state_save); the KV cells are not copied: the point stays
+// valid while the cells below `pos` hold its tokens, which model_state_load checks. At most max_points: the FIRST point (the end of the system turn, which a new session of the same
+// client reuses) stays and the oldest of the others goes. Points lie at every turn end of a processed prompt and at its end, the start of the answer.
+
+static void points_clear(engine *e) {
+    for (int i = 0; i < e->n_pts; i++) model_state_free(e->pts[i].st);
+    e->n_pts = 0;
+    atomic_store(&e->pts_count, 0);
+}
+
+static void points_drop_above(engine *e, size_t pos) {
+    while (e->n_pts && e->pts[e->n_pts - 1].pos > pos) model_state_free(e->pts[--e->n_pts].st);
+    atomic_store(&e->pts_count, e->n_pts);
+}
+
+static void point_add(engine *e, size_t pos) {
+    if (e->max_points < 1) return; // a budget that holds no point: no points
+    for (int i = 0; i < e->n_pts; i++) if (e->pts[i].pos == pos) return;
+    if (e->n_pts >= e->max_points) { // full: the oldest of the points after the first goes BEFORE the new one is allocated, so the budget is never exceeded
+        if (e->n_pts < 2) return;    // room for one point only, and the first stays
+        model_state_free(e->pts[1].st);
+        memmove(&e->pts[1], &e->pts[2], (size_t)(e->n_pts - 2) * sizeof e->pts[0]);
+        e->n_pts--;
+    }
+    rpoint p = {.pos = pos, .st = model_state_new(e->o.m)};
+    if (e->n_pts + 1 > e->points_peak) e->points_peak = e->n_pts + 1; // the states alive at this moment
+    model_state_save(e->o.m, p.st);
+    e->pts[e->n_pts++] = p; // positions only grow within a slot: the points above a restored one are dropped before processing goes on
+    atomic_store(&e->pts_count, e->n_pts);
+}
+
+// where the turns of the template end in the tokens: after each token sequence of the profile's user, assistant and system suffix. Ascending, without repeats. Returns the count.
+static size_t find_boundaries(const engine *e, const engine_token *t, size_t n, size_t *out) {
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++)
+        for (int s = 0; s < e->n_bsuf; s++) {
+            const size_t L = (size_t)e->nbsuf[s];
+            if (L && i + L <= n && !memcmp(t + i, e->bsuf[s], L * sizeof *t)) {
+                const size_t b = i + L;
+                if (!k || out[k - 1] < b) out[k++] = b;
+                else if (out[k - 1] > b) { size_t j = k; while (j && out[j - 1] > b) j--; if (!j || out[j - 1] != b) { memmove(&out[j + 1], &out[j], (k - j) * sizeof *out); out[j] = b; k++; } }
+            }
+        }
+    return k;
+}
+
+static void report(engine *e, qev *q) {
+    q->ev.n_slot_tokens = (int64_t)e->n_slot;
+    if (e->n_slot) { q->slot = xmalloc(e->n_slot * sizeof *q->slot); memcpy(q->slot, e->slot, e->n_slot * sizeof *q->slot); }
+    if (e->n_pts) {
+        q->points = xmalloc((size_t)e->n_pts * sizeof *q->points);
+        for (int i = 0; i < e->n_pts; i++) q->points[i] = e->pts[i].pos;
+    }
+    q->ev.n_points = (size_t)e->n_pts;
+}
+
 // The turn is over once its last event is pushed: a caller that takes that event and starts the next turn at once (the server core does) must not be refused, so `running` is
 // cleared first, under the lock that engine_start takes. The worker does nothing with the model after the last event.
 static void turn_over(engine *e) {
@@ -417,31 +505,26 @@ static void turn_over(engine *e) {
     pthread_mutex_unlock(&e->wmu);
 }
 
-static void last_event(engine *e, engine_event_type type, engine_finish finish, int64_t prompt, int64_t cached, int64_t completion, const char *stop_seq, int state_known) {
-    turn_over(e);
+static void last_event(engine *e, engine_event_type type, engine_finish finish, int64_t prompt, int64_t cached, int64_t completion, const char *stop_seq) {
     qev *q = mk(type);
     q->ev.finish = finish;
     q->ev.prompt_tokens = prompt;
     q->ev.cached_tokens = cached;
     q->ev.completion_tokens = completion;
     if (stop_seq) { q->text = xstrdup(stop_seq); q->ev.stop_sequence = q->text; }
-    if (state_known) {
-        q->ev.n_slot_tokens = (int64_t)e->n_slot;
-        if (e->n_slot) { q->slot = xmalloc(e->n_slot * sizeof *q->slot); memcpy(q->slot, e->slot, e->n_slot * sizeof *q->slot); }
-    } else q->ev.n_slot_tokens = -1;
-    q->ev.n_slot_tokens = state_known ? (int64_t)e->n_slot : -1;
+    report(e, q);
+    turn_over(e);
     push(e, q);
 }
 
 static void error_event(engine *e, int status, const char *type, const char *msg, int64_t prompt) {
-    turn_over(e);
     qev *q = mk(ENG_ERROR);
     q->ev.error_status = status;
     q->ev.error_type = type;
     q->err_msg = xstrdup(msg);
     q->ev.prompt_tokens = prompt;
-    q->ev.n_slot_tokens = (int64_t)e->n_slot;
-    if (e->n_slot) { q->slot = xmalloc(e->n_slot * sizeof *q->slot); memcpy(q->slot, e->slot, e->n_slot * sizeof *q->slot); }
+    report(e, q); // an error leaves the slot as it was: the last consistent state
+    turn_over(e);
     push(e, q);
 }
 
@@ -465,50 +548,221 @@ static size_t utf8_complete(const char *s, size_t n) {
     return (size_t)back + 1 >= need ? n : i - 1;
 }
 
+// ---- the answer
+
+typedef struct {
+    engine *e;
+    const engine_request *r;
+    int in_think;
+    char carry[16];
+    size_t ncarry;
+    char *acc;
+    size_t acc_n, acc_cap;
+    const char *stop_hit;
+} gen;
+
+// Sends the text of one generated token as reasoning or content. Returns 1 when a stop string ends the answer here: the token must then not stay in the state.
+static int gen_piece(gen *g, int tok) {
+    engine *e = g->e;
+    if (g->in_think && tok == e->think_close) { g->in_think = 0; return 0; } // the tag closes the thinking: it is in neither part
+    char piece[512];
+    const size_t w = tokenizer_decode(e->o.tk, tok, piece, sizeof piece);
+    if (!w) return 0;
+    char buf[560];
+    memcpy(buf, g->carry, g->ncarry);
+    memcpy(buf + g->ncarry, piece, w);
+    const size_t tot = g->ncarry + w, ok = utf8_complete(buf, tot);
+    g->ncarry = tot - ok;
+    memcpy(g->carry, buf + ok, g->ncarry);
+    if (!ok) return 0;
+    if (g->in_think) { piece_event(e, ENG_REASONING, buf, ok); return 0; }
+    if (g->acc_n + ok + 1 > g->acc_cap) { g->acc_cap = (g->acc_n + ok + 1) * 2; g->acc = realloc(g->acc, g->acc_cap); if (!g->acc) die("out of memory"); }
+    memcpy(g->acc + g->acc_n, buf, ok);
+    g->acc_n += ok;
+    g->acc[g->acc_n] = 0;
+    size_t cut = g->acc_n;
+    for (size_t s = 0; s < g->r->n_stop; s++) {
+        const char *f = strstr(g->acc, g->r->stop[s]);
+        if (f && (size_t)(f - g->acc) < cut) { cut = (size_t)(f - g->acc); g->stop_hit = g->r->stop[s]; }
+    }
+    if (g->stop_hit) { // the answer ends before the stop string: what of this piece lies before it is still sent
+        const size_t before = g->acc_n - ok;
+        if (cut > before) piece_event(e, ENG_CONTENT, g->acc + before, cut - before);
+        return 1;
+    }
+    piece_event(e, ENG_CONTENT, buf, ok);
+    return 0;
+}
+
+// the token of the logits: the test option keeps random weights to printable ASCII (and, while thinking, the tag that closes it)
+static int sample_tok(engine *e, sampler *smp, const float *logits, int in_think) {
+    const int nv = model_n_vocab(e->o.m);
+    if (!e->opt.test_ascii_only) return sampler_sample(smp, logits, nv, e->sbuf);
+    for (int i = 0; i < nv; i++) e->masked[i] = e->allowed[i] || (in_think && i == e->think_close) ? logits[i] : -1e30f;
+    return sampler_sample(smp, e->masked, nv, e->sbuf);
+}
+
+static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, int n_suf, int64_t *n_gen) {
+    model *m = e->o.m;
+    const int n_ctx = e->o.n_ctx, nv = model_n_vocab(m);
+    engine_finish fin = ENG_FINISH_LENGTH;
+    if (e->o.draft_max <= 0) {
+        for (;;) {
+            if (atomic_load(&e->cancel)) { fin = ENG_FINISH_CANCELLED; break; }
+            if (*n_gen >= limit) { fin = ENG_FINISH_LENGTH; break; }
+            if (model_n_past(m) + n_suf >= n_ctx) { fin = ENG_FINISH_LENGTH; break; }
+            const int tok = sample_tok(e, smp, e->logits, g->in_think);
+            if (tokenizer_is_eog(e->o.tk, tok)) { fin = ENG_FINISH_STOP; break; }
+            sampler_accept(smp, tok);
+            if (gen_piece(g, tok)) { fin = ENG_FINISH_STOP; break; }
+            (*n_gen)++;
+            slot_add(e, tok);
+            model_decode(m, &tok, 1, e->logits);
+            atomic_store(&e->ctx_used, model_n_past(m));
+            sleep_ms(e->opt.test_delay_ms);
+        }
+        return fin;
+    }
+    // drafting (chat.c's loop): the head proposes up to draft_max tokens, one verify batch decodes them, the first token that the sampler does not agree with ends the batch and the rest is
+    // rolled back; the head catches up on what was accepted. The state after every round is the tokens that were kept.
+    const int D = e->hw, nmax = e->o.draft_max;
+    int tok = sample_tok(e, smp, e->logits, g->in_think);
+    for (;;) {
+        if (atomic_load(&e->cancel)) { fin = ENG_FINISH_CANCELLED; break; }
+        if (*n_gen >= limit) { fin = ENG_FINISH_LENGTH; break; }
+        if (model_n_past(m) + n_suf >= n_ctx) { fin = ENG_FINISH_LENGTH; break; }
+        if (tokenizer_is_eog(e->o.tk, tok)) { fin = ENG_FINISH_STOP; break; }
+        sampler_accept(smp, tok);
+        if (gen_piece(g, tok)) { fin = ENG_FINISH_STOP; break; }
+        (*n_gen)++;
+        if (*n_gen >= limit) { // the emitted token still goes into the state
+            slot_add(e, tok);
+            model_decode(m, &tok, 1, e->logits);
+            atomic_store(&e->ctx_used, model_n_past(m));
+            fin = ENG_FINISH_LENGTH;
+            break;
+        }
+        int room = n_ctx - n_suf - model_n_past(m) - 1, want = (int)(limit - *n_gen - 1), lim = nmax < room ? nmax : room;
+        if (want < lim) lim = want;
+        if (lim < 0) lim = 0;
+        int n_draft = 0;
+        e->dbatch[0] = tok;
+        memcpy(e->dh, model_mtp_pending_h(m), (size_t)D * 4);
+        while (n_draft < lim) {
+            model_mtp_step(m, e->dbatch[n_draft], e->dh, e->dlogits, e->dh);
+            float pv;
+            e->dbatch[++n_draft] = sampler_draft(e->dlogits, nv, &pv);
+            atomic_store(&e->draft_hash, (atomic_load(&e->draft_hash) ^ (unsigned long long)(e->dbatch[n_draft] + 1)) * 0x100000001b3ull);
+        }
+        model_mtp_rewind(m);
+        model_decode_rows(m, e->dbatch, n_draft + 1, n_draft + 1, n_draft);
+        memcpy(e->rows, model_mtp_pending_h(m), (size_t)D * 4);
+        int rr = 0, next = 0, ended = 0;
+        for (;; rr++) {
+            model_row_logits(m, rr, e->logits);
+            memcpy(e->rows + (size_t)(rr + 1) * (size_t)D, model_row_h(m, rr), (size_t)D * 4);
+            next = sample_tok(e, smp, e->logits, g->in_think);
+            if (rr == n_draft || next != e->dbatch[rr + 1]) break;
+            if (tokenizer_is_eog(e->o.tk, next)) { ended = 1; fin = ENG_FINISH_STOP; break; }
+            sampler_accept(smp, next);
+            if (gen_piece(g, next)) { ended = 1; fin = ENG_FINISH_STOP; break; }
+            (*n_gen)++;
+        }
+        if (rr < n_draft) model_rollback(m, n_draft - rr);
+        model_mtp_catchup(m, e->dbatch, e->rows, rr + 1, e->rows + (size_t)(rr + 1) * (size_t)D);
+        for (int i = 0; i <= rr; i++) slot_add(e, e->dbatch[i]);
+        atomic_store(&e->ctx_used, model_n_past(m));
+        sleep_ms(e->opt.test_delay_ms);
+        if (ended) break;
+        tok = next;
+    }
+    return fin;
+}
+
 static void run_turn(engine *e, const engine_request *r) {
     model *m = e->o.m;
     tokenizer *tk = e->o.tk;
-    char err[300];
+    char err[300], why[300];
     settings st;
     if (request_settings(e, r, &st, err, sizeof err)) { error_event(e, 400, "invalid_request_error", err, 0); return; }
     const int n_ctx = e->o.n_ctx, n_ubatch = e->o.n_ubatch;
-    const int64_t n_prompt = (int64_t)r->n_tokens;
-    char why[300];
+    const size_t n = r->n_tokens;
     int *suf = NULL, n_suf = 0;
     const char *as = st.v[PK_ASSISTANT_SUFFIX].str;
     if (as) suf = tokenizer_encode(tk, as, strlen(as), &n_suf);
-    // the slot starts over: this build resumes nothing (M2p-b adds the four modes); every mode is "start over", which engine.h always allows
-    if (r->resume != ENG_RESUME_FRESH) logf_(e, "start over: a %s resume is not honoured by this build (cached 0)", r->resume == ENG_RESUME_EXTEND ? "EXTEND" : r->resume == ENG_RESUME_RESTORE ? "RESTORE" : "TRUNCATE");
-    model_reset(m);
-    slot_set(e, NULL, 0);
-    atomic_store(&e->ctx_used, 0);
-    if (n_prompt + n_suf + MIN_REPLY > n_ctx) {
+    // what cannot be processed is refused before the slot is touched: an error leaves it as it was
+    if ((int64_t)n + n_suf + MIN_REPLY > n_ctx) {
         char msg[200];
-        snprintf(msg, sizeof msg, "this prompt has %lld tokens and the context holds %d: it does not fit with room for a reply", (long long)n_prompt, n_ctx);
+        snprintf(msg, sizeof msg, "this prompt has %zu tokens and the context holds %d: it does not fit with room for a reply", n, n_ctx);
         free(suf);
-        error_event(e, 400, "context_full", msg, n_prompt);
+        error_event(e, 400, "context_full", msg, (int64_t)n);
         return;
     }
-    if (model_gpu_prompt_refusal(m, (int)n_prompt, why, sizeof why)) { free(suf); error_event(e, 400, "context_full", why, n_prompt); return; }
-    qev *pq = mk(ENG_PROMPT);
-    pq->ev.prompt_tokens = n_prompt;
-    pq->ev.cached_tokens = 0;
-    push(e, pq);
-    // the prompt, in batches; a cancel acts between batches and the report is what the state really holds
-    int64_t done = 0;
-    int cancelled = 0;
-    while (done < n_prompt) {
-        if (atomic_load(&e->cancel)) { cancelled = 1; break; }
-        const int k = (int)(n_prompt - done < n_ubatch ? n_prompt - done : n_ubatch);
-        model_decode(m, (const int *)r->tokens + done, k, e->logits);
-        for (int i = 0; i < k; i++) slot_add(e, r->tokens[done + i]);
-        done += k;
-        atomic_store(&e->ctx_used, model_n_past(m));
-        sleep_ms(e->opt.test_delay_ms);
+    if (model_gpu_prompt_refusal(m, (int)n, why, sizeof why)) { free(suf); error_event(e, 400, "context_full", why, (int64_t)n); return; }
+    // the mode: reuse what the slot allows and the request asks, else start over (engine.h always allows that), with one log line and the true cached_tokens
+    char key[640];
+    state_key(e, r, key, sizeof key);
+    size_t cached = 0;
+    const char *refused = NULL;
+    if (r->resume == ENG_RESUME_EXTEND) {
+        if (strcmp(key, e->slot_key)) refused = "the state key differs from the slot's";
+        else if (r->keep != e->n_slot) refused = "keep is not the length of the slot";
+        else if (memcmp(r->tokens, e->slot, r->keep * sizeof *e->slot)) refused = "the tokens do not start with the slot's";
+        else if ((size_t)model_n_past(m) != r->keep) refused = "the model's position is not the slot's length";
+        else cached = r->keep;
+    } else if (r->resume == ENG_RESUME_RESTORE) {
+        int at = -1;
+        for (int i = 0; i < e->n_pts; i++) if (e->pts[i].pos == r->keep) at = i;
+        if (at < 0) refused = "no restore point at keep";
+        else if (strcmp(key, e->slot_key)) refused = "the state key differs from the slot's";
+        else if (r->keep > e->n_slot || memcmp(r->tokens, e->slot, r->keep * sizeof *e->slot)) refused = "the tokens do not start with the slot's";
+        else if (!model_state_load(m, e->pts[at].st)) refused = "the snapshot cannot be loaded";
+        else if ((size_t)model_n_past(m) != r->keep) { refused = "the snapshot is not at keep"; model_reset(m); }
+        else {
+            points_drop_above(e, r->keep); // the point itself stays
+            e->n_slot = r->keep;
+            cached = r->keep;
+        }
+    } else if (r->resume == ENG_RESUME_TRUNCATE) refused = "TRUNCATE is only for engines that cut their state at any length; this one restores points";
+    if (refused) logf_(e, "start over: %s (cached 0)", refused);
+    if (!cached) {
+        model_reset(m);
+        points_clear(e);
+        slot_set(e, NULL, 0);
     }
+    snprintf(e->slot_key, sizeof e->slot_key, "%s", key);
+    atomic_store(&e->ctx_used, model_n_past(m));
+    qev *pq = mk(ENG_PROMPT);
+    pq->ev.prompt_tokens = (int64_t)n;
+    pq->ev.cached_tokens = (int64_t)cached;
+    push(e, pq);
+    // the prompt in batches, cut at the turn ends: a point is saved at each, and at the end (the start of the answer); a cancel acts between batches, and the slot is what was processed
+    size_t *bs = xmalloc((n + 1) * sizeof *bs);
+    const size_t nb = find_boundaries(e, (const engine_token *)r->tokens, n, bs);
+    size_t done = cached, bi = 0;
+    while (bi < nb && bs[bi] <= done) bi++;
+    int cancelled = 0;
+    while (done < n && !cancelled) {
+        const size_t seg_end = bi < nb && bs[bi] < n ? bs[bi] : n;
+        while (done < seg_end) {
+            if (atomic_load(&e->cancel)) { cancelled = 1; break; }
+            const size_t k = seg_end - done < (size_t)n_ubatch ? seg_end - done : (size_t)n_ubatch;
+            model_decode(m, (const int *)r->tokens + done, (int)k, e->logits);
+            for (size_t i = 0; i < k; i++) slot_add(e, r->tokens[done + i]);
+            done += k;
+            atomic_fetch_add(&e->prompt_processed, (long long)k);
+            atomic_store(&e->ctx_used, model_n_past(m));
+            sleep_ms(e->opt.test_delay_ms);
+        }
+        if (cancelled) break;
+        point_add(e, seg_end);
+        if (bi < nb && bs[bi] == seg_end) bi++;
+    }
+    free(bs);
     if (cancelled) {
         free(suf);
-        last_event(e, ENG_DONE, ENG_FINISH_CANCELLED, n_prompt, 0, 0, NULL, 1);
+        logf_(e, "cancelled in the prompt after %zu of %zu tokens", done, n);
+        last_event(e, ENG_DONE, ENG_FINISH_CANCELLED, (int64_t)n, (int64_t)cached, 0, NULL);
         return;
     }
     // sampling: the settings of the preset, then what the request gave
@@ -524,66 +778,12 @@ static void run_turn(engine *e, const engine_request *r) {
     sampler_init(&smp, (float)temp, (int)top_k, (float)top_p, (uint64_t)seed);
     sampler_set_min_p(&smp, (float)min_p);
     sampler_set_presence(&smp, (float)pres);
-    const int nv = model_n_vocab(m);
-    int64_t limit = r->max_tokens > 0 ? r->max_tokens : INT64_MAX;
-    int in_think = st.v[PK_THINK].num != 0 && e->think_close >= 0;
-    engine_finish fin = ENG_FINISH_LENGTH;
+    gen g = {.e = e, .r = r, .in_think = st.v[PK_THINK].num != 0 && e->think_close >= 0};
+    const int64_t limit = r->max_tokens > 0 ? r->max_tokens : INT64_MAX;
     int64_t n_gen = 0;
-    char carry[16], *acc = NULL; // acc: the answer so far, for the stop strings
-    size_t ncarry = 0, acc_n = 0, acc_cap = 0;
-    const char *stop_hit = NULL;
-    for (;; ) {
-        if (atomic_load(&e->cancel)) { fin = ENG_FINISH_CANCELLED; break; }
-        if (n_gen >= limit) { fin = ENG_FINISH_LENGTH; break; }
-        if (model_n_past(m) + n_suf >= n_ctx) { fin = ENG_FINISH_LENGTH; break; }
-        const float *lg = e->logits;
-        if (e->opt.test_ascii_only) {
-            for (int i = 0; i < nv; i++) e->masked[i] = e->allowed[i] || (in_think && i == e->think_close) ? e->logits[i] : -1e30f; // the tag that closes the thinking is allowed while thinking
-            lg = e->masked;
-        }
-        const int tok = sampler_sample(&smp, lg, nv, e->sbuf);
-        if (tokenizer_is_eog(tk, tok)) { fin = ENG_FINISH_STOP; break; }
-        sampler_accept(&smp, tok);
-        char piece[512];
-        size_t w = tokenizer_decode(tk, tok, piece, sizeof piece);
-        if (in_think && tok == e->think_close) in_think = 0; // the tag closes the thinking: it is in neither part
-        else if (w) {
-            char buf[560];
-            memcpy(buf, carry, ncarry);
-            memcpy(buf + ncarry, piece, w);
-            size_t tot = ncarry + w;
-            const size_t ok = utf8_complete(buf, tot);
-            ncarry = tot - ok;
-            memcpy(carry, buf + ok, ncarry);
-            if (ok) {
-                if (in_think) piece_event(e, ENG_REASONING, buf, ok);
-                else {
-                    if (acc_n + ok + 1 > acc_cap) { acc_cap = (acc_n + ok + 1) * 2; acc = realloc(acc, acc_cap); if (!acc) die("out of memory"); }
-                    memcpy(acc + acc_n, buf, ok);
-                    acc_n += ok;
-                    acc[acc_n] = 0;
-                    size_t cut = acc_n;
-                    for (size_t s = 0; s < r->n_stop; s++) {
-                        const char *f = strstr(acc, r->stop[s]);
-                        if (f && (size_t)(f - acc) < cut) { cut = (size_t)(f - acc); stop_hit = r->stop[s]; }
-                    }
-                    if (stop_hit) { // the answer ends before the stop string: what of this piece lies before it is still sent
-                        const size_t before = acc_n - ok;
-                        if (cut > before) piece_event(e, ENG_CONTENT, acc + before, cut - before);
-                        fin = ENG_FINISH_STOP;
-                        break;
-                    }
-                    piece_event(e, ENG_CONTENT, buf, ok);
-                }
-            }
-        }
-        n_gen++;
-        slot_add(e, tok);
-        model_decode(m, &tok, 1, e->logits);
-        atomic_store(&e->ctx_used, model_n_past(m));
-        sleep_ms(e->opt.test_delay_ms);
-    }
-    free(acc);
+    atomic_store(&e->draft_hash, 0xcbf29ce484222325ull);
+    const engine_finish fin = generate(e, &g, &smp, limit, n_suf, &n_gen);
+    free(g.acc);
     sampler_free(&smp);
     // the end of the assistant's turn, as the template wants it (chat.c does the same): the next prompt re-renders the answer with it
     if (suf && model_n_past(m) + n_suf <= n_ctx) {
@@ -595,8 +795,8 @@ static void run_turn(engine *e, const engine_request *r) {
         atomic_store(&e->ctx_used, model_n_past(m));
     }
     free(suf);
-    if (stop_hit) logf_(e, "stopped at the stop string");
-    last_event(e, ENG_DONE, fin, n_prompt, 0, n_gen, stop_hit, 1);
+    if (g.stop_hit) logf_(e, "stopped at the stop string");
+    last_event(e, ENG_DONE, fin, (int64_t)n, (int64_t)cached, n_gen, g.stop_hit);
 }
 
 static void *worker_main(void *arg) {
@@ -645,6 +845,10 @@ void engine_get_status(engine *e, engine_status *s) {
     s->thinking_levels = (const char *const *)e->levels;
     s->n_thinking_levels = (size_t)e->n_levels;
     s->draft_max = e->o.draft_max;
+    s->restore_points = atomic_load(&e->pts_count);
+    s->restore_points_bytes = (int64_t)atomic_load(&e->pts_count) * (int64_t)e->point_bytes;
+    s->restore_points_budget_bytes = (int64_t)e->budget_bytes;
+    s->restore_point_bytes = (int64_t)e->point_bytes;
 }
 
 const char *const *engine_presets(const engine *e) { return (const char *const *)e->preset_names; }
@@ -698,6 +902,37 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
             e->allowed[t] = tokenizer_is_eog(e->o.tk, t) || (w == 1 && p[0] >= 0x20 && p[0] <= 0x7e && !strchr("thenirao g", p[0] == ' ' ? 'x' : p[0]) && tokenizer_is_normal(e->o.tk, t));
         }
     }
+    { // the budget in bytes, as whole points: model_state's own sizes (the formula of docs/dev/server.md)
+        model_state *ps = model_state_new(e->o.m);
+        size_t data = 0;
+        model_state_data(ps, &data);
+        model_state_free(ps);
+        e->point_bytes = data + (size_t)e->o.n_ctx * sizeof(int) + 3 * sizeof(void *) + sizeof(size_t);
+        e->budget_bytes = opt->test_restore_points_bytes ? opt->test_restore_points_bytes : e->o.restore_points_bytes;
+        const size_t cap = e->budget_bytes / e->point_bytes;
+        e->max_points = cap > 65536 ? 65536 : (int)cap;
+        if (!opt->test_restore_points_bytes && e->o.restore_points_bytes < (size_t)e->o.restore_points_mib << 20)
+            logf_(e, "restore points: %.1f MiB instead of %d MiB: the expert cache cannot be made smaller than %.1f MiB (raise cache_mib)\n", (double)e->o.restore_points_bytes / (1 << 20), e->o.restore_points_mib, (double)e->o.cache_bytes / (1 << 20));
+    }
+    e->pts = xcalloc((size_t)e->max_points + 1, sizeof *e->pts);
+    const char *sufs[3] = {e->o.st.v[PK_USER_SUFFIX].str, e->o.st.v[PK_ASSISTANT_SUFFIX].str, e->o.st.v[PK_SYSTEM_SUFFIX].str};
+    for (int i = 0; i < 3; i++) { // the turn ends of the template, as token sequences (equal ones once)
+        if (!sufs[i] || !*sufs[i]) continue;
+        int nn = 0;
+        int *ids = tokenizer_encode(e->o.tk, sufs[i], strlen(sufs[i]), &nn);
+        int dup = 0;
+        for (int k = 0; k < e->n_bsuf; k++) dup |= e->nbsuf[k] == nn && !memcmp(e->bsuf[k], ids, (size_t)nn * sizeof *ids);
+        if (dup || !nn) { free(ids); continue; }
+        e->bsuf[e->n_bsuf] = (engine_token *)ids;
+        e->nbsuf[e->n_bsuf++] = nn;
+    }
+    e->hw = model_h_width(e->o.m);
+    if (e->o.draft_max > 0) {
+        e->dlogits = xaligned((size_t)nv * 4);
+        e->dh = xaligned((size_t)e->hw * 4);
+        e->rows = xaligned((size_t)(e->o.draft_max + 2) * (size_t)e->hw * 4);
+        e->dbatch = xmalloc((size_t)(e->o.draft_max + 1) * sizeof *e->dbatch);
+    }
     pthread_mutex_init(&e->qmu, NULL);
     pthread_mutex_init(&e->jmu, NULL);
     pthread_cond_init(&e->jcv, NULL);
@@ -736,6 +971,13 @@ void engine_destroy(engine *e) {
     free(e->levels);
     free(e->preset_names);
     free(e->preset_st);
+    points_clear(e);
+    free(e->pts);
+    for (int i = 0; i < e->n_bsuf; i++) free(e->bsuf[i]);
+    free(e->dlogits);
+    free(e->dh);
+    free(e->rows);
+    free(e->dbatch);
     free(e->slot);
     free(e->logits);
     free(e->masked);

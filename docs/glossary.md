@@ -70,6 +70,10 @@ A text file with the settings of one model architecture: chat template, stop tok
 
 A way to store the weights of the model with fewer bits. The file `IQ4_XS` uses about 4 bits for most weights. The file becomes small, and the answers change a little.
 
+## Restore point
+
+A copy of the recurrent, conv and draft state of the model after some tokens of the slot, taken at a turn end of the prompt and at its end. The resume mode `RESTORE` goes back to one: a DeltaNet state cannot be cut to any length, it can only be restored from a copy ([the real engine](dev/server.md#the-real-engine)).
+
 ## Routed expert and shared expert
 
 A routed expert is one of the experts that the model picks for each token. A shared expert is an expert that the model uses for every token. The shared experts are always in RAM.

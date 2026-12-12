@@ -16,8 +16,10 @@ test runs the same compiler command with its own flags, -D and -I paths, as a pr
 followed, ".." folded), to the folder it lies in, and applies rules 1, 2, 5 and 6, and the agent's ban on server headers, to that list: so an include behind a macro, a comment, a symbolic link,
 another header, or a #if that the build's flags turn on, is seen. A translation unit that cannot be preprocessed fails the test. Rules 3 (the list AGENT_ENGINE: direct includes) and 4 (cycles)
 need the text of the includes and use it.
+The test fails when the build lists no translation unit of src/ or bridge/, and for every .c/.cpp file under src/ or bridge/ that compile_commands.json does not list (a target with
+EXPORT_COMPILE_COMMANDS off, a file no target compiles), except src/sycl/*.cpp (may_be_uncompiled: the SYCL files of a CPU-only build, which the SYCL configuration's run covers) and, in a -DSLUICE_SERVER_CORE_ONLY=ON build (its CMakeCache says so), everything but src/server and src/agent.
 What this covers: every header the compiler opens for the translation units that the build under test compiles, with the flags it compiles them with. What it does not: code that the build
-does not compile (a source file that no target lists, as the SYCL files in a CPU-only build; code behind a -D or a #if that this build does not set, so run it on the other configurations
+does not compile (the SYCL files in a CPU-only build, which the list above lets pass; code behind a -D or a #if that this build does not set, so run it on the other configurations
 too), and a header that no compiled translation unit includes. For those the TEXT PRE-CHECK is the only look, and it is only an extra: it reads the #include lines of every file under src/
 and bridge/ and resolves them to real paths against the file's folder and the include directories named in CMakeLists.txt and cmake/*.cmake (it does not understand an include built by a
 macro, and cannot be the authority).
@@ -29,6 +31,10 @@ import glob, os, re, sys
 AGENT_ENGINE = {"profile.h", "term.h", "tools.h", "util.h"}
 # quoted includes that no file of the repository provides: headers that the build generates into the build directory
 UNRESOLVED = set()
+# source files of src/ and bridge/ that a build may legitimately not compile: the SYCL files of a CPU-only build (src/sycl/*.cpp). Any other source file that the build does not list fails.
+def may_be_uncompiled(rel, core_only=False):
+    if core_only: return not rel.startswith((os.path.join("src", "server") + os.sep, os.path.join("src", "agent") + os.sep))  # -DSLUICE_SERVER_CORE_ONLY=ON builds the server core and the agent only
+    return rel.startswith(os.path.join("src", "sycl") + os.sep) and rel.endswith(".cpp")
 
 INC = re.compile(r'^\s*#\s*include\s+([<"])([^>"]+)[>"]', re.M)
 
@@ -161,6 +167,7 @@ def compiler_check(src, build):
     cc = os.path.join(build, "compile_commands.json")
     if not os.path.isfile(cc): return (["%s does not exist: the layering test reads the build's compile commands (configure with CMAKE_EXPORT_COMPILE_COMMANDS, which CMakeLists.txt sets)" % cc], 0, 0)
     entries = json.load(open(cc))
+    def rel_(p): return os.path.relpath(os.path.realpath(p), root)
     def layer(r):
         parts = r.split(os.sep)
         if parts[0] == "bridge": return "bridge"
@@ -197,6 +204,16 @@ def compiler_check(src, build):
             hs.add(os.path.relpath(os.path.realpath(os.path.join(e["directory"], t)), root))
         return r, hs, err
     bad, n_headers = [], 0
+    if not units: bad.append("the build lists no translation unit of src/ or bridge/ in %s: nothing was checked" % cc)
+    have = {r for _, r in units}
+    cache = os.path.join(build, "CMakeCache.txt")
+    core_only = os.path.isfile(cache) and re.search(r'^SLUICE_SERVER_CORE_ONLY:BOOL=(ON|TRUE|1)\s*$', open(cache, errors="replace").read(), re.M) is not None
+    for base in (os.path.join(root, "src"), os.path.join(root, "bridge")):
+        for dp, dn, fn in os.walk(base):
+            for f in fn:
+                r = rel_(os.path.join(dp, f))
+                if f.endswith((".c", ".cpp")) and r not in have and not may_be_uncompiled(r, core_only):
+                    bad.append("%s is a source file of src/ or bridge/ that compile_commands.json does not list (the build does not compile it, or its target has EXPORT_COMPILE_COMMANDS off): the compiler never looked at it" % r)
     with ThreadPoolExecutor(max_workers=4) as ex:
         results = list(ex.map(deps, units))
     for r, hs, err in sorted(results, key=lambda x: x[0]):

@@ -379,6 +379,7 @@ static const key_def config_keys[CK_N] = {
     CKEY(CK_GROW_BACKGROUND, "grow_background", K_BOOL),
     CKEY(CK_PRELOAD_HOT, "preload_hot", K_BOOL),
     CKEY(CK_NGRAM_TABLE, "ngram_table", K_STR),
+    CKEY(CK_RESTORE_POINTS_MIB, "restore_points_mib", K_WHOLE, 0, 0, NULL, CK_MIB_MAX),
 };
 #undef CKEY
 
