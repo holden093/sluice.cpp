@@ -6,6 +6,8 @@ What the tests guard, the test hooks and switches in the code, the reference too
 
 Multi-input kernels (`dot4_*`, `*_x8`) must match the single-input ones exactly: `tests/test_kernels.c` checks this.
 
+`SLUICE_TEST_DUMP_IDX_SCORES=FILE` (`src/model_idx.c`, read once at the first selection like `SLUICE_TEST_DUMP_IDX`, off when unset: the program only writes, the selection is unchanged) dumps the visible block scores of every sparse token of the CPU's qwen4exp indexer: per record int32 layer, int32 position, int32 number of visible blocks `nv`, then `nv` little-endian float32 scores (the values the top-k sees, in `vec_dot` order). **The records are unordered**: each is written under a mutex by whichever thread selects that token, so their order varies from run to run (and with the thread count); a reader keys them by (layer, position) (`tools/sel_compare.py`, `tools/topk_candidates.cpp`, `tools/lp_kernels_test.cpp` do), and two dumps of the same run are equal only after sorting. The picks (`SLUICE_TEST_DUMP_IDX`) are written in the same run and do not depend on the order. Used by the long-prompt preparation ([tools.md](tools.md), LP-B0); no ctest test sets it yet.
+
 `gpu_sycl_layer0_prefetch_first` (gpu_sycl_test.h) tells a test that layer 0's reads were queued before the CPU's first wait: they are queued after layer 0's part A is enqueued (record_a, gpu_sycl.cpp:578, then the pump :593; the pump `gpu_prefetch_pump` is defined at :384), not before it; moving the pump was not done (160 MB of reads against a 17-22 ms part A, the pump costs ~2.5 ms of GPU start), and T12 passes at HEAD and guards only against the pump moving after the first wait.
 
 sycl_gpu T11 pins the exact slots of the three caches at 600-16384 MiB.

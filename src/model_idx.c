@@ -16,6 +16,7 @@
 #include "util.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,12 +79,23 @@ typedef struct {
     int pos0, n, nb_total, n_pool, c, top;
     int *count, **cells;
     int max_cells;
+    int layer;
+    FILE *scores_dump;  // SLUICE_TEST_DUMP_IDX_SCORES, or NULL
 } sel_ctx;
+
+static pthread_mutex_t scores_dump_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // The selection of one token, from its scores: the blocks below nv are visible.
 static void select_token(const sel_ctx *c, int t, const float *score_vis, float *scores, int *tmp) {
     const int nv = (c->pos0 + t + 1) / c->c;
     const int n_pool = c->n_pool;
+    if (c->scores_dump) {  // LP-B0 test hook: int32 layer, position, number of visible blocks, then their scores (float32, vec_dot order), one record per sparse token
+        const int head[3] = {c->layer, c->pos0 + t, nv};
+        pthread_mutex_lock(&scores_dump_lock);
+        fwrite(head, sizeof(int), 3, c->scores_dump);
+        fwrite(score_vis, sizeof(float), (size_t)nv, c->scores_dump);
+        pthread_mutex_unlock(&scores_dump_lock);
+    }
     memcpy(scores, score_vis, (size_t)nv * sizeof(float));
     for (int b = nv; b < n_pool; b++) scores[b] = -INFINITY;
     const int k = n_pool < c->top ? n_pool : c->top;
@@ -177,7 +189,10 @@ void model_idx_prepare(model *m, const layer *l, slot_state *st, const float *x,
         // 4. scores and selection of every sparse token
         const int n_pool = model_idx_pool_pad(nb_total);
         const int max_cells = m->idx_top_blocks * C + C - 1;
-        sel_ctx c = {m, st, q, pos0, n, nb_total, n_pool, C, m->idx_top_blocks, sel->count, sel->cells, max_cells};
+        // Test hook SLUICE_TEST_DUMP_IDX_SCORES=FILE (read once): the visible scores of every sparse token (see select_token), for the selection comparison of LP-B0.
+        static FILE *sdump = (FILE *)1;
+        if (sdump == (FILE *)1) sdump = getenv("SLUICE_TEST_DUMP_IDX_SCORES") ? fopen(getenv("SLUICE_TEST_DUMP_IDX_SCORES"), "wb") : NULL;
+        sel_ctx c = {m, st, q, pos0, n, nb_total, n_pool, C, m->idx_top_blocks, sel->count, sel->cells, max_cells, (int)(l - m->layers), sdump};
         for (int t = 0; t < n; t++)
             if ((pos0 + t + 1) / C > m->idx_top_blocks) sel->cells[t] = model_arena_alloc(m, (size_t)max_cells * sizeof(int));
         if (n >= m->n_threads) {
