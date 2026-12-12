@@ -15,6 +15,7 @@
 #include "term.h"
 #include "tui.h"
 #include "util.h"
+#include "engine_open.h"
 
 #include <limits.h>
 #include <pthread.h>
@@ -24,8 +25,6 @@
 
 // Interactive sessions give the expert cache back after this long without input (the first prompt after is cold: the regrow, then SSD reads).
 #define IDLE_RELEASE_DEFAULT_S 300
-#define GPU_DEFAULT_THREADS 4 // E5.10: when the GPU backend decodes the pool is cpu0-3, the 4 P-cores (E5.8: as fast as 8 threads, the E-cores stay free); the pool pins worker i to cpu i
-#define CPU_DEFAULT_THREADS 8 // --cpu: all 8 cores (4 P + 4 E)
 
 // About 66 MiB per checkpoint, so about 15 checkpoints.
 #define PROMPT_CACHE_BUDGET_MIB 1024
@@ -272,17 +271,19 @@ static double auto_mem_target(const args *a, const cfgvals *cv) {
 
 static void apply_config(args *a, const cfgvals *cv) {
 #define FREE(k) (cv->v[k].set && !(a->mgiven & (1u << (k))))
-    if (FREE(CK_CTX)) a->n_ctx = (int)cv->v[CK_CTX].num;
-    if (FREE(CK_BATCH)) a->n_ubatch = (int)cv->v[CK_BATCH].num;
-    if (FREE(CK_THREADS)) a->n_threads = (int)cv->v[CK_THREADS].num;
-    if (FREE(CK_DEVICE)) a->gpu = !strcmp(cv->v[CK_DEVICE].str, "gpu");
+    engine_machine mc = {a->n_ctx, a->n_ubatch, a->n_threads, a->gpu, a->ngram_table, a->mgiven}; // -c, -b, -t, --cpu/--gpu and --ngram-table: shared with the engine entry
+    engine_apply_machine_keys(&mc, cv);
+    a->n_ctx = mc.n_ctx;
+    a->n_ubatch = mc.n_ubatch;
+    a->n_threads = mc.n_threads;
+    a->gpu = mc.gpu;
+    a->ngram_table = mc.ngram_table;
     if (FREE(CK_MEM_TARGET_GIB)) a->mem_target_gib = cv->v[CK_MEM_TARGET_GIB].num;
     if (FREE(CK_IDLE_RELEASE)) a->idle_release = cv->v[CK_IDLE_RELEASE].num;
     if (FREE(CK_IDLE_FLOOR_MIB)) a->idle_floor_mib = (size_t)cv->v[CK_IDLE_FLOOR_MIB].num;
     if (FREE(CK_GROW_BACKGROUND)) a->grow_bg = cv->v[CK_GROW_BACKGROUND].num != 0;
     if (FREE(CK_PRELOAD_HOT)) a->preload_hot = cv->v[CK_PRELOAD_HOT].num != 0;
     if (FREE(CK_TUI_MOUSE)) a->tui_mouse = cv->v[CK_TUI_MOUSE].num != 0;
-    if (FREE(CK_NGRAM_TABLE)) a->ngram_table = cv->v[CK_NGRAM_TABLE].str;
     if (a->interactive) { // these keys mean something only in -i and --tui; a one-shot run ignores them (its flags are an error there)
         const int tk = a->tui ? CK_TOOLS : CK_TOOLS_I;
         if (cv->v[tk].set && !(a->mgiven & (1u << CK_TOOLS))) a->tools_mode = !strcmp(cv->v[tk].str, "off") ? 1 : !strcmp(cv->v[tk].str, "ask") ? 2 : 3;
@@ -299,15 +300,9 @@ static const char *shown_preset(const args *a) { return a->preset ? a->preset : 
 static void resolve_settings(args *a, const gguf *g, settings *st) {
     char err[2048];
     if (profile_resolve_default(g, a->preset, a->cfg, st, err, sizeof err)) die("%s", err);
-    static const struct { int key; const char *flag; } flags[] = {{PK_TEMP, "--temp"}, {PK_TOP_K, "--top-k"}, {PK_TOP_P, "--top-p"}, {PK_MIN_P, "--min-p"},
-        {PK_PRESENCE, "--presence-penalty"}, {PK_DRAFT_MAX, "--draft-max"}, {PK_CACHE_MIB, "--cache-mib"}, {PK_THINK, "--think"}};
     const double flag_value[PK_N_NUM] = {[PK_TEMP] = a->temp, [PK_TOP_K] = a->top_k, [PK_TOP_P] = a->top_p, [PK_MIN_P] = a->min_p, [PK_PRESENCE] = a->presence,
                                          [PK_DRAFT_MAX] = a->draft_max, [PK_CACHE_MIB] = (double)a->cache_mib, [PK_THINK] = a->think};
-    for (size_t i = 0; i < sizeof flags / sizeof *flags; i++) {
-        char src[64];
-        snprintf(src, sizeof src, "flag %s", flags[i].flag);
-        if (a->given & (1u << flags[i].key)) settings_set_num(st, flags[i].key, flag_value[flags[i].key], src);
-    }
+    settings_apply_flags(st, a->given, flag_value);
     a->temp = (float)st->v[PK_TEMP].num;
     a->top_k = (int)st->v[PK_TOP_K].num;
     a->top_p = (float)st->v[PK_TOP_P].num;
@@ -737,23 +732,7 @@ int main(int argc, char **argv) {
         apply_config(&a, &cv);
         a.cfg = &cv;
     }
-    const arch_desc *arch = NULL;
-    if (a.ngram_table) {
-        char why[256];
-        arch = arch_from_gguf(first, why, sizeof why);
-        if (arch && !arch->ngram_table) { // a config line meant for another model must not stop this one
-            if (a.mgiven & (1u << CK_NGRAM_TABLE)) die("--ngram-table: the model %s has no n-gram table", a.model);
-            fprintf(stderr, "sluice: ngram_table %s ignored: the model has no n-gram table\n", a.ngram_table);
-            a.ngram_table = NULL;
-        }
-    }
-    gguf_close(first);
-    gguf *g = gguf_open_with(a.model, a.ngram_table);
-    if (g->table) {
-        fprintf(stderr, "sluice: n-gram table %s\n", g->table);
-        if (arch && arch->n_tables && !ple_table_known(g->table, arch->tables, arch->n_tables))
-            fprintf(stderr, "sluice: warning: the n-gram table %s is none of the supported tables (docs/models/supported-files.md): if it belongs to another model, the output is wrong\n", g->table);
-    }
+    gguf *g = engine_open_gguf(first, a.model, &a.ngram_table, (a.mgiven & (1u << CK_NGRAM_TABLE)) != 0); // closes `first`; the n-gram table and its checks (src/engine_open.c)
     if (a.n_threads < 0) a.n_threads = a.gpu && gpu_backend_present() ? GPU_DEFAULT_THREADS : CPU_DEFAULT_THREADS; // not given by -t or the config key `threads`: 4 only when the GPU backend decodes (not with --cpu, not in a CPU-only build)
     const int auto_gov = a.mem_target_gib < 0;
     if (auto_gov) a.mem_target_gib = auto_mem_target(&a, &cv);
@@ -769,17 +748,7 @@ int main(int argc, char **argv) {
     }
     if (auto_gov && a.mem_target_gib > 0) a.gov_start_mib = a.cache_mib; // the preset's size (8192): the default governor starts there and grows with the free memory
     tools_configure(a.tools_mode == 2 ? TOOLS_ASK : a.tools_mode == 3 || (a.tools_mode == 0 && a.tui) ? TOOLS_AUTO : TOOLS_OFF, a.tools_root, a.tools_max_calls);
-    tokenizer *tk = tokenizer_create(g);
-    tokenizer_add_render_list(tk, st.v[PK_RENDER_TOKENS].str); // control tokens the profile wants printed (Qwen4's <think> and <tool_call> tags)
-    if (st.v[PK_STOP_TOKENS].str) {
-        char *names = xstrdup(st.v[PK_STOP_TOKENS].str);
-        for (char *save, *tok = strtok_r(names, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
-            while (*tok == ' ') tok++;
-            for (char *e = tok + strlen(tok); e > tok && e[-1] == ' ';) *--e = 0;
-            if (*tok) tokenizer_add_stop(tk, tok);
-        }
-        free(names);
-    }
+    tokenizer *tk = engine_tokenizer_new(g, &st); // the profile's render tokens and stop tokens (src/engine_open.c)
 
     if (a.interactive) {
         const int rc = run_interactive(&a, g, tk, &st);

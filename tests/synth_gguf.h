@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "synth_vocab.h"
+
 #define SYN static __attribute__((unused))
 
 // ---- a GGUF writer -------------------------------------------------------------------------------------------------------------------------
@@ -106,6 +108,7 @@ typedef struct {
     int zero_out;         // attention output and shared expert zeroed
     int salt;
     int vocab, D, F, Fs;
+    int vocab_text;       // M2p-a: the file carries a byte-level GPT-2 vocabulary (tests/synth_vocab.h, SV_VOCAB tokens: vocab is set to that); 0 (the default): no tokenizer keys
     int has_kinds;        // kinds[il] (arch_kind) says what layer il is; else every second layer is full attention (the qwen35moe rule with interval 2)
     int kinds[16];
     int n_rot;            // rope.dimension_count (0: 16)
@@ -134,6 +137,7 @@ SYN float *ones(int n, int salt, const char *name) {
 }
 
 SYN void write_model(const char *path, cfg *c) {
+    if (c->vocab_text) c->vocab = SV_VOCAB;
     const int D = c->D, F = c->F, Fs = c->Fs, E = c->n_expert, H = c->H, HK = c->HK, Dh = c->Dh;
     tensors ts = {0};
     char nm[96], snm[96];
@@ -238,7 +242,7 @@ SYN void write_model(const char *path, cfg *c) {
     put_u32(&h, 0x46554747u);
     put_u32(&h, 3);
     put_u64(&h, (uint64_t)ts.n);
-    put_u64(&h, (c->n_used < 0 ? 17 : 18) + (c->mtp ? 1 : 0));
+    put_u64(&h, (c->n_used < 0 ? 17 : 18) + (c->mtp ? 1 : 0) + (c->vocab_text ? 1 + SV_N_KVS : 0));
     put_str(&h, "general.architecture"); put_u32(&h, 8); put_str(&h, "qwen35moe");
     kv_u32(&h, "qwen35moe.embedding_length", (uint32_t)D);
     kv_u32(&h, "qwen35moe.expert_count", (uint32_t)E);
@@ -258,6 +262,13 @@ SYN void write_model(const char *path, cfg *c) {
     kv_u32(&h, "qwen35moe.block_count", (uint32_t)(c->n_layer + c->mtp));
     if (c->mtp) kv_u32(&h, "qwen35moe.nextn_predict_layers", 1);
     kv_u32(&h, "qwen35moe.full_attention_interval", (uint32_t)(c->interval ? c->interval : 2));
+    if (c->vocab_text) {
+        put_str(&h, "tokenizer.ggml.model"); put_u32(&h, 8); put_str(&h, "gpt2");
+        svb v = {0};
+        synth_vocab_kvs(&v, 0);
+        put(&h, v.p, v.n);
+        free(v.p);
+    }
     for (int i = 0; i < ts.n; i++) {
         const tinfo *t = &ts.t[i];
         put_str(&h, t->name);

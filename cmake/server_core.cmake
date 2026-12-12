@@ -67,7 +67,7 @@ endif()
 add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_links.py ${CMAKE_SOURCE_DIR})
 # the layers of src/: the engine knows no server or agent, the server no agent, the agent only the engine headers it declares (tests/check_layering.py)
-add_test(NAME layering COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_layering.py ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME layering COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_layering.py ${CMAKE_SOURCE_DIR}/src ${CMAKE_BINARY_DIR})
 set_tests_properties(server_unit server_client server_request server_engine server_reuse_engine server_prefix server_api server_fixtures PROPERTIES TIMEOUT 120)
 set_tests_properties(server_reuse PROPERTIES TIMEOUT 600)
 

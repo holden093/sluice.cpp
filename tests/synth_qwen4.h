@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "synth_vocab.h"
+
 #define SQ static __attribute__((unused))
 
 // sizes: hidden 256 (K-quants need 256), 4 residual streams, mixer rank 256, 8 experts (2 used) of width 32, 4 layers + 1 MTP block, vocabulary 40
@@ -83,6 +85,7 @@ typedef struct {
     int bf16_expert;        // 1: blk.1.ffn_gate_exps (a trunk layer) is BF16
     int low_dense;          // 1: blk.1.ffn_gate_shexp.weight is IQ2_S, an expert type in a dense matrix
     int wrong_role;         // 1: blk.1.ssm_beta_alpha is Q4_K; 2: blk.1.ffn_gate_shexp is Q4_K (only the MTP block's is); 3: blk.1.hc_attn_up is BF16; 4: blk.3.attn_k is IQ4_XS; 5: blk.4 (MTP) ffn_gate_shexp is IQ4_XS
+    int vocab_text; // M2p-a: a byte-level GPT-2 vocabulary of SV_VOCAB tokens (tests/synth_vocab.h) in the file, and the embedding and output tensors that long; 0 (the default): the 40 rows of Q4S_V and no vocabulary text
 } q4opts;
 
 typedef struct { char name[96]; int ne[4]; int nd; int type; uint64_t off; size_t size; int part; } q4t;
@@ -242,6 +245,13 @@ SQ void q4file(q4b *out, const q4model *m, int part, int nparts, int split_no, i
         q4kv_arr(&h, "qwen4exp.ple.head_offsets", 10, off, 4);
         q4kv_arr(&h, "qwen4exp.ple.head_vocab_sizes", 10, voc, 4);
         q4kv_str(&h, "tokenizer.ggml.model", "gpt2");
+        if (o->vocab_text) { // the vocabulary: five more pairs, written as the other pairs are
+            svb v = {0};
+            synth_vocab_kvs(&v, 1);
+            q4put(&h, v.p, v.n);
+            free(v.p);
+            q4_kvn += SV_N_KVS;
+        }
     }
     // split keys: the first three written for the second part too (kv count 3)
     q4kv_u16(&h, "split.no", (uint16_t)split_no);
@@ -276,8 +286,8 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
     q4_spread = o->spread;
     q4_single = o->single;
     q4_antirez = o->antirez;
-    q4add(m, "token_embd.weight", o->mixed ? 30 : 13, 2, Q4S_E, Q4S_V, 0, 0);
-    q4add(m, "output.weight", o->nl_output ? 20 : 14, 2, Q4S_E, Q4S_V, 0, 0);
+    q4add(m, "token_embd.weight", o->mixed ? 30 : 13, 2, Q4S_E, o->vocab_text ? SV_VOCAB : Q4S_V, 0, 0);
+    q4add(m, "output.weight", o->nl_output ? 20 : 14, 2, Q4S_E, o->vocab_text ? SV_VOCAB : Q4S_V, 0, 0);
     q4add(m, "output_hc_norm.weight", 0, 1, Q4S_HC * Q4S_E, 0, 0, 0);
     q4add(m, "output_hc_down.weight", o->mixed ? 30 : 8, 2, Q4S_HC * Q4S_E, Q4S_R, 0, 0);
     q4add(m, "output_hc_up.weight", o->mixed ? 30 : 8, 2, Q4S_R, Q4S_HC * Q4S_E, 0, 0);

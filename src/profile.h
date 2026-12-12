@@ -80,6 +80,10 @@ int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const ch
 // The same with the built-in search order: $SLUICE_PROFILE_DIR if set (only that), else <binary dir>/../share/sluice/profiles when it exists (the cmake --install layout), then the source tree's profiles/.
 int profile_resolve_default(const gguf *g, const char *preset, const cfgvals *cfg, settings *st, char *err, size_t errsz);
 
+// The command-line layer of the numeric settings, the last word of the layers above: for every PK_ number (PK_TEMP to PK_THINK) whose bit is set in
+// `given`, values[key] replaces the value in force, with the source "flag <FLAG>". main.c (the flags) and the engine entry (src/engine_open.c) share it.
+void settings_apply_flags(settings *st, unsigned given, const double *values);
+
 // Applies the numeric settings the config file names (sources "config FILE:LINE").
 void settings_apply_cfg(settings *st, const cfgvals *cfg);
 // The names a model is known by, most specific first: basename-finetune, basename, size_label (those the GGUF has). Used for the per-model profile and [model NAME] sections.

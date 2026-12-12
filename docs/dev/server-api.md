@@ -72,6 +72,8 @@ To get reuse, send earlier assistant messages back exactly as you received them:
 
 **Usage.** `prompt_tokens` is the whole prompt. `cached_tokens` is the number that the engine says it reused (`prompt_tokens_details.cached_tokens`; in the Messages API `cache_read_input_tokens`, with `input_tokens` the rest). The server takes it from the engine, never from its own plan: an engine that cannot do what the server asked starts over and reports 0. `GET /v1/messages/count_tokens` gives `prompt_tokens` for a request, and `input_tokens + cache_read_input_tokens` of the answer is the same number. `context.used` of the status is the length of the slot while the server is idle.
 
+**The real engine's choices** (engine.h has the exact text). Its state key holds the model file's identity (with the n-gram table), a hash of the resolved template pieces, the KV number format, the device and the adapter set: a flip of the thinking setting, the effort, the system prompt, the tools or the prefill is in the tokens, a flip of a sampling number is in neither. Its restore points (M2p-b) are one at every message boundary and at the start of the answer, at most eight: when there are more it keeps the first point (the end of the system prompt and the tools, so that a new session of the same client reuses it) and drops the oldest of the others. The stand-in drops the oldest; the contract allows both, because a point that is gone only makes a resume start over.
+
 ## POST /v1/chat/completions
 
 This endpoint follows the OpenAI chat API. The server ignores request fields that it does not know. An optional field with the value `null` is the same as no field. A value of the wrong type or outside its range gets status 400.

@@ -22,6 +22,10 @@ The server core's own tests are registered by `-DSLUICE_SERVER_CORE_ONLY=ON` bui
 
 Every source is compiled with `-march=${SLUICE_MARCH}`; the default is `native`, so the build and the results on the laptop are what they were. The CPU kernels need AVX-VNNI-INT8, F16C and FMA. A machine that does not have them (a Raptor Lake, for example) can still compile everything with `-DSLUICE_MARCH=lunarlake` (the name that gcc accepts for the laptop's CPU; check `gcc -march=lunarlake -dM -E - </dev/null | grep AVXVNNIINT8`), but the program then faults on its first VNNI-INT8 instruction unless it runs under an emulator such as Intel SDE (`sde64 -lnl -- ./test`). A build for another target is for tests only: the numbers of speed measurements are not the laptop's.
 
+## The real engine (`bridge/`, `cmake/m2_engine.cmake`)
+
+The full tree (not the `-DSLUICE_SERVER_CORE_ONLY=ON` build) also builds `sluice_engine_real` (`bridge/engine_real.c`: `engine.h` on the model, docs/dev/server.md "The real engine") and its tests `m2_*`; `src/engine_open.c`, which both `main.c` and the adapter use, is part of `sluicecore`. The CPU-only configuration under Intel SDE builds and runs them: `cmake -S . -B build-cpu -DSLUICE_SYCL=OFF -DSLUICE_MARCH=lunarlake "-DCMAKE_CROSSCOMPILING_EMULATOR=<sde64>;-lnl;--"`, then `SLUICE_TEST_LAUNCHER="<sde64> -lnl --" ctest --test-dir build-cpu` (the C test programs run under the emulator through CMake, the shell tests through the variable; docs/dev/testing.md).
+
 ## Flags that change results
 
 **The SYCL link needs `-foffload-fp32-prec-div -foffload-fp32-prec-sqrt`, with AOT and with JIT** (CMakeLists.txt; without them device division and sqrt are up to 2 ulp off the CPU's and quantization scales change; measured in Y6 round 2 on fresh builds, AOT and JIT: flags at compile and link pass, at the link only pass, at the compile only FAIL, at neither FAIL; dropping them from the link of an existing build and rebuilding fails too; the fp self-test at the start of `sycl_kernels` catches it, the full test exits 1).

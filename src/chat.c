@@ -469,6 +469,11 @@ static int run_prompt(chat *ch, char *w) {
     free(suf);
     ch->turns++;
     ch->sess_turns++;
+    ch->usage.prompt_tokens += n_done;
+    ch->usage.completion_tokens += n_gen;
+    ch->usage.prefill_s += t1 - t0;
+    ch->usage.gen_s += t2 - t1;
+    ch->usage.passes++;
     ch->sess_prompt += n_done;
     ch->sess_gen += n_gen;
     ch->sess_prefill_s += t1 - t0;
@@ -505,6 +510,8 @@ void chat_run_turn(chat *ch, const char *text) {
     term_idle_busy(0);
 }
 
+static char *system_turn(const settings *st, const char *system, const char *tools_block, char *err, size_t errsz);
+
 // The text of a user message with everything the template puts around it (docs/dev/model.md, "Chat rendering"). `first` is the first message of a conversation: it
 // starts with the system turn. Without chat.effort_line (Qwen3.6) that turn exists only when there is a system prompt or a tools block, and holds them (the tools
 // block, chat.system_join and the prompt in one turn). With it (Qwen4) the turn is always there: the effort line, then the tools block, and the system prompt
@@ -512,65 +519,24 @@ void chat_run_turn(chat *ch, const char *text) {
 // the thinking switch (chat.think_on, or chat.think_off when thinking is off, which is also effort `off`). Returns a malloc'd string, or NULL with the reason in err.
 char *chat_render_prompt(const settings *st, const char *system, const char *tools_block, int first, const char *text, char *err, size_t errsz) {
     const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str;
-    const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str;
     const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
     if (!up || !us || !ap || !think || !st->v[PK_ASSISTANT_SUFFIX].str) {
         snprintf(err, errsz, "the model's profile lacks chat.user_prefix, user_suffix, assistant_prefix, assistant_suffix, think_on or think_off");
         return NULL;
     }
-    const char *join = st->v[PK_TOOL_SYSTEM_JOIN].str, *effort_line = st->v[PK_EFFORT_LINE].str;
-    const int has_sys = system && *system;
-    const int separate = st->v[PK_SYSTEM_SEPARATE].str && !strcmp(st->v[PK_SYSTEM_SEPARATE].str, "on");
-    const int with_system = first && (effort_line || has_sys || tools_block);
-    if (with_system && (!sp || !ss)) {
-        snprintf(err, errsz, "a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile");
-        return NULL;
-    }
-    size_t cap = strlen(text) + strlen(up) + strlen(us) + strlen(ap) + strlen(think) + 1;
-    char *line = NULL;
-    if (with_system) {
-        if (effort_line) {
-            const char *level = settings_effort(st), *at = strstr(effort_line, "{effort}");
-            if (!level || !at) {
-                snprintf(err, errsz, "the model's profile has chat.effort_line without a usable effort level");
-                return NULL;
-            }
-            line = xmalloc(strlen(effort_line) + strlen(level) + 1);
-            sprintf(line, "%.*s%s%s", (int)(at - effort_line), effort_line, level, at + strlen("{effort}"));
-        }
-        cap += 2 * (strlen(sp) + strlen(ss)) + (line ? strlen(line) : 0) + (tools_block ? strlen(tools_block) : 0) + (has_sys ? strlen(system) : 0) + (join ? strlen(join) : 0);
-    }
+    char *head = first ? system_turn(st, system, tools_block, err, errsz) : xstrdup("");
+    if (!head) return NULL;
+    const size_t cap = strlen(head) + strlen(text) + strlen(up) + strlen(us) + strlen(ap) + strlen(think) + 1;
     char *w = xmalloc(cap);
-    size_t o = 0;
-#define PUT(x) do { const char *p_ = (x); if (p_) o += (size_t)snprintf(w + o, cap - o, "%s", p_); } while (0)
-    if (with_system) {
-        PUT(sp);
-        PUT(line);
-        PUT(tools_block);
-        if (!(effort_line && separate)) {
-            if (tools_block && has_sys) PUT(join);
-            if (has_sys) PUT(system);
-        }
-        PUT(ss);
-        if (effort_line && separate && has_sys) {
-            PUT(sp);
-            PUT(system);
-            PUT(ss);
-        }
-    }
-    PUT(up);
-    PUT(text);
-    PUT(us);
-    PUT(ap);
-    PUT(think);
-#undef PUT
-    free(line);
+    snprintf(w, cap, "%s%s%s%s%s%s", head, up, text, us, ap, think);
+    free(head);
     return w;
 }
 
 static void run_turn_impl(chat *ch, const char *text) {
     repl_cfg *c = ch->c;
     settings *st = c->st;
+    ch->usage = (chat_usage){0}; // a turn that is refused before it begins (a profile without its pieces) leaves nothing of the one before
     char *tools_block = ch->turns == 0 && ch->tp ? tools_system_block(st) : NULL; // the first turn of a conversation tells the model about the tools
     char err[512];
     char *w = chat_render_prompt(st, ch->system, tools_block, ch->turns == 0, text, err, sizeof err);
@@ -578,6 +544,8 @@ static void run_turn_impl(chat *ch, const char *text) {
     if (!w) { msg(ch, CHAT_ERR, "error: %s\n", err); return; }
     ch->tool_turn_calls = 0;
     ch->tool_turn_bytes = 0;
+    ch->usage.cached_tokens = model_n_past(c->m); // the tokens the model state already holds
+    ch->usage.prompt_tokens = ch->usage.cached_tokens;
     int rc = run_prompt(ch, w);
     int limit_passes = 0;
     while (rc == 0 && ch->tp && ch->last_why != STOP_INT && tool_parser_count(ch->tp) > 0) {
@@ -757,3 +725,193 @@ int chat_command(chat *ch, const char *line, const char *arg) {
     } else msg(ch, CHAT_ERR, "unknown command '%s' (try /help)\n", line);
     return 0;
 }
+
+// ---- the message-list entry (M2p-a): a whole conversation rendered as the CLI's turns would have rendered it, for the server's engine
+
+typedef struct { char *p; size_t n, cap; } rbuf;
+static void rb_add(rbuf *b, const char *s) {
+    if (!s) return;
+    const size_t l = strlen(s);
+    if (b->n + l + 1 > b->cap) { b->cap = (b->n + l + 1) * 2; b->p = realloc(b->p, b->cap); if (!b->p) die("out of memory"); }
+    memcpy(b->p + b->n, s, l + 1);
+    b->n += l;
+}
+static char *rb_take(rbuf *b) { if (!b->p) rb_add(b, ""); return b->p; }
+
+// The system turn of the first message of a conversation, "" when there is none (chat_render_prompt's rule, see there). NULL with err when a piece is missing.
+static char *system_turn(const settings *st, const char *system, const char *tools_block, char *err, size_t errsz) {
+    const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str;
+    const char *join = st->v[PK_TOOL_SYSTEM_JOIN].str, *effort_line = st->v[PK_EFFORT_LINE].str;
+    const int has_sys = system && *system;
+    const int separate = st->v[PK_SYSTEM_SEPARATE].str && !strcmp(st->v[PK_SYSTEM_SEPARATE].str, "on");
+    if (!(effort_line || has_sys || tools_block)) return xstrdup("");
+    if (!sp || !ss) {
+        snprintf(err, errsz, "a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile");
+        return NULL;
+    }
+    char *line = NULL;
+    if (effort_line) {
+        const char *level = settings_effort(st), *at = strstr(effort_line, "{effort}");
+        if (!level || !at) {
+            snprintf(err, errsz, "the model's profile has chat.effort_line without a usable effort level");
+            return NULL;
+        }
+        line = xmalloc(strlen(effort_line) + strlen(level) + 1);
+        sprintf(line, "%.*s%s%s", (int)(at - effort_line), effort_line, level, at + strlen("{effort}"));
+    }
+    rbuf b = {0};
+    rb_add(&b, sp);
+    rb_add(&b, line);
+    rb_add(&b, tools_block);
+    if (!(effort_line && separate)) {
+        if (tools_block && has_sys) rb_add(&b, join);
+        if (has_sys) rb_add(&b, system);
+    }
+    rb_add(&b, ss);
+    if (effort_line && separate && has_sys) {
+        rb_add(&b, sp);
+        rb_add(&b, system);
+        rb_add(&b, ss);
+    }
+    free(line);
+    return rb_take(&b);
+}
+
+static int tool_pieces_ok(const settings *st) {
+    static const int keys[] = {PK_TOOL_SYSTEM_HEAD, PK_TOOL_ITEM_PREFIX, PK_TOOL_SYSTEM_TAIL, PK_TOOL_CALL_OPEN, PK_TOOL_CALL_CLOSE, PK_TOOL_FUNCTION_OPEN, PK_TOOL_FUNCTION_CLOSE,
+                               PK_TOOL_PARAM_OPEN, PK_TOOL_PARAM_CLOSE, PK_TOOL_NAME_END, PK_TOOL_RESPONSE_TURN, PK_TOOL_RESPONSE_OPEN, PK_TOOL_RESPONSE_CLOSE};
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) if (!st->v[keys[i]].str) return 0;
+    return 1;
+}
+
+// One call as the model writes it (the example in tool.system_tail): <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>
+static void render_call(rbuf *b, const settings *st, const chat_call *c) {
+    rb_add(b, st->v[PK_TOOL_CALL_OPEN].str);
+    rb_add(b, "\n");
+    rb_add(b, st->v[PK_TOOL_FUNCTION_OPEN].str);
+    rb_add(b, c->name);
+    rb_add(b, st->v[PK_TOOL_NAME_END].str);
+    rb_add(b, "\n");
+    for (size_t i = 0; i < c->n; i++) {
+        rb_add(b, st->v[PK_TOOL_PARAM_OPEN].str);
+        rb_add(b, c->k[i]);
+        rb_add(b, st->v[PK_TOOL_NAME_END].str);
+        rb_add(b, "\n");
+        rb_add(b, c->v[i]);
+        rb_add(b, "\n");
+        rb_add(b, st->v[PK_TOOL_PARAM_CLOSE].str);
+        rb_add(b, "\n");
+    }
+    rb_add(b, st->v[PK_TOOL_FUNCTION_CLOSE].str);
+    rb_add(b, "\n");
+    rb_add(b, st->v[PK_TOOL_CALL_CLOSE].str);
+}
+
+char *chat_render_messages(const settings *st, const chat_conversation *c, char *err, size_t errsz) {
+    const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str, *as = st->v[PK_ASSISTANT_SUFFIX].str;
+    const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str, *join = st->v[PK_TOOL_SYSTEM_JOIN].str, *close = st->v[PK_THINK_CLOSE].str;
+    const char *think_on = st->v[PK_THINK_ON].str, *think_off = st->v[PK_THINK_OFF].str;
+    const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
+    if (!up || !us || !ap || !as || !think_on || !think_off) {
+        snprintf(err, errsz, "the model's profile lacks chat.user_prefix, user_suffix, assistant_prefix, assistant_suffix, think_on or think_off");
+        return NULL;
+    }
+    if ((c->n_tools || c->force_call) && !tool_pieces_ok(st)) {
+        snprintf(err, errsz, "the model's profile has no tool calling (the tool.* keys): tools cannot be rendered");
+        return NULL;
+    }
+    size_t i = 0;
+    rbuf sys = {0};
+    int n_sys = 0;
+    for (; i < c->n && !strcmp(c->msgs[i].role, "system"); i++) { // the leading system messages are one system prompt
+        if (n_sys++ && join) rb_add(&sys, join);
+        rb_add(&sys, c->msgs[i].content);
+    }
+    rbuf tb = {0};
+    if (c->n_tools) {
+        rb_add(&tb, st->v[PK_TOOL_SYSTEM_HEAD].str);
+        for (size_t k = 0; k < c->n_tools; k++) {
+            rb_add(&tb, st->v[PK_TOOL_ITEM_PREFIX].str);
+            rb_add(&tb, c->tools[k]);
+        }
+        rb_add(&tb, st->v[PK_TOOL_SYSTEM_TAIL].str);
+    }
+    char *head = system_turn(st, sys.p, tb.p, err, errsz);
+    free(sys.p);
+    free(tb.p);
+    if (!head) return NULL;
+    rbuf o = {0};
+    rb_add(&o, head);
+    free(head);
+    for (; i < c->n; i++) {
+        const chat_message *m = &c->msgs[i];
+        if (!strcmp(m->role, "user")) {
+            rb_add(&o, up);
+            rb_add(&o, m->content);
+            rb_add(&o, us);
+        } else if (!strcmp(m->role, "assistant")) {
+            rb_add(&o, ap);
+            if (m->reasoning && close) {
+                rb_add(&o, think_on);
+                rb_add(&o, m->reasoning);
+                rb_add(&o, close);
+            } else rb_add(&o, think_off);
+            rb_add(&o, m->content);
+            if (m->n_calls && !tool_pieces_ok(st)) {
+                snprintf(err, errsz, "the model's profile has no tool calling (the tool.* keys): the assistant's tool calls cannot be rendered");
+                free(o.p);
+                return NULL;
+            }
+            for (size_t k = 0; k < m->n_calls; k++) {
+                rb_add(&o, k ? "\n" : m->content && *m->content ? "\n\n" : "");
+                render_call(&o, st, &m->calls[k]);
+            }
+            rb_add(&o, as);
+        } else if (!strcmp(m->role, "tool")) {
+            size_t j = i;
+            while (j < c->n && !strcmp(c->msgs[j].role, "tool")) j++;
+            if (!tool_pieces_ok(st)) {
+                snprintf(err, errsz, "the model's profile has no tool calling (the tool.* keys): tool results cannot be rendered");
+                free(o.p);
+                return NULL;
+            }
+            char **res = xmalloc((j - i) * sizeof *res);
+            for (size_t k = i; k < j; k++) res[k - i] = (char *)(c->msgs[k].content ? c->msgs[k].content : "");
+            char *turn = tools_response_turn(st, res, (int)(j - i));
+            rb_add(&o, turn);
+            rb_add(&o, us);
+            free(turn);
+            free(res);
+            i = j - 1;
+        } else if (!strcmp(m->role, "system")) { // a system message after the conversation began
+            if (!sp || !ss) {
+                snprintf(err, errsz, "a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile");
+                free(o.p);
+                return NULL;
+            }
+            rb_add(&o, sp);
+            rb_add(&o, m->content);
+            rb_add(&o, ss);
+        } else {
+            snprintf(err, errsz, "unknown message role '%s'", m->role);
+            free(o.p);
+            return NULL;
+        }
+    }
+    rb_add(&o, ap);
+    rb_add(&o, think);
+    if (c->force_call) { // the call is forced: the answer starts with the profile's opener of a call (and the function's name)
+        rb_add(&o, st->v[PK_TOOL_CALL_OPEN].str);
+        rb_add(&o, "\n");
+        rb_add(&o, st->v[PK_TOOL_FUNCTION_OPEN].str);
+        if (c->force_name) {
+            rb_add(&o, c->force_name);
+            rb_add(&o, st->v[PK_TOOL_NAME_END].str);
+            rb_add(&o, "\n");
+        }
+    }
+    rb_add(&o, c->prefill);
+    return rb_take(&o);
+}
+
+chat_usage chat_last_usage(const chat *ch) { return ch->usage; }

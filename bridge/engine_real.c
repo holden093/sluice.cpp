@@ -1,0 +1,746 @@
+// The real engine behind engine.h: see engine_real.h and docs/dev/server.md ("The real engine").
+//
+// Threads. The caller (the server's loop thread) calls the functions of engine.h and reads events through engine_fd/engine_next. Two kinds of thread work for it:
+//   - the WORKER runs one turn at a time (the model is not shared: one slot) and nothing else;
+//   - the POOL (at least two threads) renders and tokenizes (engine_tokenize, engine_count). A tokenization reads only what is fixed at load: the profile's settings, the tokenizer, the
+//     identity of the model. It never takes a lock that the worker holds and never touches the model, so it neither waits for a turn nor changes one.
+// Events go through one queue (a mutex) and a pipe (one byte per event) that engine_fd() reads.
+#define _GNU_SOURCE
+#include "engine_real.h"
+
+#include "chat.h"
+#include "gpu.h"
+#include "model.h"
+#include "profile.h"
+#include "sampler.h"
+#include "tokenizer.h"
+#include "tools.h"
+#include "util.h"
+#include "yyjson.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_POOL 16
+#define MIN_REPLY 16 // a prompt is refused when it plus this many tokens do not fit the context (chat.c's rule)
+
+typedef struct qev qev;
+struct qev {
+    engine_event ev;
+    qev *next;
+    char *text, *key, *err_msg;
+    engine_token *tokens, *slot;
+    size_t *points;
+};
+
+typedef struct job job;
+struct job {
+    const engine_request *r;
+    uint64_t id;
+    int count; // 1: engine_count, 0: engine_tokenize
+    pthread_t caller;
+    job *next;
+};
+
+struct engine {
+    engine_open_result o;
+    engine_real_options opt;
+    uint64_t model_id, profile_id;
+    int cpu_only;
+    int think_close, n_eog;
+    // the settings of every preset (and the base), resolved at load: a request picks one without resolving anything
+    int n_presets;
+    char **preset_names;       // NULL-ended copy for engine_presets
+    settings *preset_st;       // [n_presets]
+    char **levels;             // thinking levels
+    int n_levels;
+    // events
+    pthread_mutex_t qmu;
+    qev *qhead, *qtail, *cur;
+    int pipefd[2];
+    // the pool
+    pthread_t pool[MAX_POOL];
+    int n_pool;
+    pthread_mutex_t jmu;
+    pthread_cond_t jcv;
+    job *jhead, *jtail;
+    int stopping;
+    pthread_t pool_seen[MAX_POOL];
+    int n_pool_seen;
+    engine_real_info info;
+    // the worker
+    pthread_t worker, creator;
+    pthread_mutex_t wmu;
+    pthread_cond_t wcv;
+    int has_turn, running, quit;
+    engine_request treq;
+    atomic_int cancel;
+    atomic_int ctx_used;
+    // the slot (worker only)
+    engine_token *slot;
+    size_t n_slot, cap_slot;
+    float *logits, *masked;
+    sampler_scored *sbuf;
+    unsigned char *allowed;
+};
+
+static void logf_(const engine *e, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void logf_(const engine *e, const char *fmt, ...) {
+    if (!e->opt.log) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(e->opt.log, fmt, ap);
+    va_end(ap);
+    fputc('\n', e->opt.log);
+    fflush(e->opt.log);
+}
+
+// ---- events
+
+static void push(engine *e, qev *n) {
+    pthread_mutex_lock(&e->qmu);
+    if (e->qtail) e->qtail->next = n; else e->qhead = n;
+    e->qtail = n;
+    pthread_mutex_unlock(&e->qmu);
+    const char b = 1;
+    if (write(e->pipefd[1], &b, 1) < 0) logf_(e, "event pipe: %s", strerror(errno));
+}
+
+static void qev_free(qev *n) {
+    if (!n) return;
+    free(n->text);
+    free(n->key);
+    free(n->err_msg);
+    free(n->tokens);
+    free(n->slot);
+    free(n->points);
+    free(n);
+}
+
+static qev *mk(engine_event_type type) {
+    qev *n = xcalloc(1, sizeof *n);
+    n->ev.type = type;
+    return n;
+}
+
+int engine_fd(const engine *e) { return e->pipefd[0]; }
+
+int engine_next(engine *e, engine_event *ev) {
+    qev_free(e->cur);
+    e->cur = NULL;
+    pthread_mutex_lock(&e->qmu);
+    qev *n = e->qhead;
+    if (n) {
+        e->qhead = n->next;
+        if (!e->qhead) e->qtail = NULL;
+    }
+    pthread_mutex_unlock(&e->qmu);
+    if (!n) return 0;
+    char b;
+    if (read(e->pipefd[0], &b, 1) < 0) {}
+    e->cur = n;
+    *ev = n->ev;
+    ev->text = n->text;
+    ev->state_key = n->key;
+    ev->error_message = n->err_msg;
+    ev->tokens = n->tokens;
+    ev->slot_tokens = n->slot;
+    ev->points = n->points;
+    return 1;
+}
+
+// ---- the settings of a request
+
+static uint64_t fnv(uint64_t h, const char *s) {
+    if (!s) return h * 0x100000001b3ull + 7;
+    for (; *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001b3ull;
+    return (h ^ 0xff) * 0x100000001b3ull;
+}
+
+// the profile's pieces that rendering uses: everything but the sampling numbers (a flip of those never changes the state) and the thinking switch (it is in the tokens)
+static uint64_t profile_identity(const settings *st) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int k = PK_N_NUM; k < PK_N; k++) h = fnv(h, st->v[k].str);
+    return h;
+}
+
+// The settings that this request is rendered with: the preset's, the thinking switch and the effort. The strings stay the engine's.
+static int request_settings(const engine *e, const engine_request *r, settings *out, char *err, size_t errsz) {
+    const settings *base = &e->preset_st[0];
+    if (r->preset && *r->preset) {
+        int found = 0;
+        for (int i = 1; i < e->n_presets; i++)
+            if (!strcmp(e->preset_names[i - 1], r->preset)) { base = &e->preset_st[i]; found = 1; }
+        if (!found) { snprintf(err, errsz, "unknown preset '%s'", r->preset); return -1; }
+    }
+    *out = *base;
+    if (r->enable_thinking >= 0) out->v[PK_THINK].num = r->enable_thinking ? 1 : 0;
+    if (r->reasoning_effort && *r->reasoning_effort) {
+        const char *eff = r->reasoning_effort;
+        if (!strcmp(eff, "off")) out->v[PK_THINK].num = 0;
+        else if (out->v[PK_EFFORT_LINE].str && settings_effort_valid(out, eff) && (!out->v[PK_EFFORT_OFF].str || strcmp(eff, out->v[PK_EFFORT_OFF].str))) {
+            out->v[PK_EFFORT].str = (char *)eff; // valid for this call: the request lives until its event
+            if (r->enable_thinking < 0) out->v[PK_THINK].num = 1;
+        } // an unknown level is the engine's to ignore
+    }
+    return 0;
+}
+
+// ---- rendering a request into tokens (runs on the pool)
+
+typedef struct {
+    chat_message *msgs;
+    chat_call **calls;       // per message
+    char ***ks, ***vs;       // per message, per call: the argument names and values
+    size_t *nk;              // per call counter is inside chat_call
+    char **tools;
+    size_t n_tools;
+    char **owned;
+    size_t n_owned, cap_owned;
+} rbuild;
+
+static char *own(rbuild *b, char *s) {
+    if (b->n_owned == b->cap_owned) {
+        b->cap_owned = b->cap_owned ? b->cap_owned * 2 : 32;
+        b->owned = realloc(b->owned, b->cap_owned * sizeof *b->owned);
+        if (!b->owned) die("out of memory");
+    }
+    b->owned[b->n_owned++] = s;
+    return s;
+}
+
+static void rbuild_free(rbuild *b, size_t n_msgs) {
+    for (size_t i = 0; i < n_msgs; i++) free((void *)b->msgs[i].calls);
+    free(b->msgs);
+    for (size_t i = 0; i < b->n_owned; i++) free(b->owned[i]);
+    free(b->owned);
+    free(b->tools);
+}
+
+// one tool call's arguments (a JSON object as text) as the strings the template writes
+static int build_call(rbuild *b, const engine_tool_call *tc, chat_call *out, char *err, size_t errsz) {
+    out->name = tc->name;
+    out->n = 0;
+    out->k = out->v = NULL;
+    if (!tc->arguments || !*tc->arguments) return 0;
+    yyjson_doc *doc = yyjson_read(tc->arguments, strlen(tc->arguments), 0);
+    if (!doc || !yyjson_is_obj(yyjson_doc_get_root(doc))) {
+        yyjson_doc_free(doc);
+        snprintf(err, errsz, "the arguments of the tool call '%s' are not a JSON object", tc->name ? tc->name : "");
+        return -1;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    const size_t n = yyjson_obj_size(root);
+    const char **k = xcalloc(n ? n : 1, sizeof *k), **v = xcalloc(n ? n : 1, sizeof *v);
+    own(b, (char *)k);
+    own(b, (char *)v);
+    size_t idx, max, j = 0;
+    yyjson_val *key, *val;
+    yyjson_obj_foreach(root, idx, max, key, val) {
+        k[j] = own(b, xstrdup(yyjson_get_str(key)));
+        if (yyjson_is_str(val)) v[j] = own(b, xstrdup(yyjson_get_str(val)));
+        else {
+            char *t = yyjson_val_write(val, 0, NULL); // numbers, booleans, objects and arrays as JSON text
+            v[j] = own(b, t ? t : xstrdup(""));
+        }
+        j++;
+    }
+    out->n = n;
+    out->k = k;
+    out->v = v;
+    yyjson_doc_free(doc);
+    return 0;
+}
+
+// the tokens of the request and its state key. 0, or -1 with err.
+static int render_request(const engine *e, const engine_request *r, engine_token **toks, int64_t *n_toks, char *key, size_t keysz, char *err, size_t errsz) {
+    settings st;
+    if (request_settings(e, r, &st, err, errsz)) return -1;
+    rbuild b = {0};
+    chat_conversation cv = {.n = r->n_messages, .prefill = r->prefill};
+    b.msgs = xcalloc(r->n_messages ? r->n_messages : 1, sizeof *b.msgs);
+    int rc = 0;
+    for (size_t i = 0; i < r->n_messages && !rc; i++) {
+        const engine_message *m = &r->messages[i];
+        b.msgs[i] = (chat_message){.role = m->role, .content = m->content ? m->content : "", .reasoning = m->reasoning};
+        if (m->n_tool_calls) {
+            chat_call *calls = xcalloc(m->n_tool_calls, sizeof *calls);
+            b.msgs[i].calls = calls;
+            b.msgs[i].n_calls = m->n_tool_calls;
+            for (size_t k = 0; k < m->n_tool_calls && !rc; k++) rc = build_call(&b, &m->tool_calls[k], &calls[k], err, errsz);
+        }
+    }
+    if (!rc && r->tools_json && *r->tools_json) {
+        yyjson_doc *doc = yyjson_read(r->tools_json, strlen(r->tools_json), 0);
+        yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+        if (!root || !yyjson_is_arr(root)) {
+            snprintf(err, errsz, "tools is not a JSON array");
+            rc = -1;
+        } else {
+            b.tools = xcalloc(yyjson_arr_size(root) ? yyjson_arr_size(root) : 1, sizeof *b.tools);
+            size_t idx, max;
+            yyjson_val *it;
+            yyjson_arr_foreach(root, idx, max, it) {
+                char *t = yyjson_val_write(it, 0, NULL);
+                b.tools[b.n_tools++] = own(&b, t ? t : xstrdup("{}"));
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    if (!rc && r->tools_json && (r->tool_choice == ENG_TOOL_REQUIRED || r->tool_choice == ENG_TOOL_NAMED)) {
+        cv.force_call = 1;
+        cv.force_name = r->tool_choice == ENG_TOOL_NAMED ? r->tool_name : NULL;
+    }
+    char *text = NULL;
+    if (!rc) {
+        cv.msgs = b.msgs;
+        cv.tools = (const char *const *)b.tools;
+        cv.n_tools = b.n_tools;
+        text = chat_render_messages(&st, &cv, err, errsz);
+        if (!text) rc = -1;
+    }
+    rbuild_free(&b, r->n_messages);
+    if (rc) return -1;
+    int n = 0;
+    int *ids = tokenizer_encode(e->o.tk, text, strlen(text), &n);
+    free(text);
+    *toks = (engine_token *)ids; // int and int32_t are the same type here
+    *n_toks = n;
+    snprintf(key, keysz, "sluice-real;model=%016llx;profile=%016llx;kv=cell%zu;dev=%s;adapters=%s", (unsigned long long)e->model_id, (unsigned long long)e->profile_id,
+             model_kv_cell_bytes(e->o.m), e->cpu_only ? "cpu" : "gpu", r->adapters ? r->adapters : "");
+    return 0;
+}
+
+static void answer_job(engine *e, const job *j, int worker_thread) {
+    engine_token *toks = NULL;
+    int64_t n = 0;
+    char key[600], err[300];
+    const int rc = render_request(e, j->r, &toks, &n, key, sizeof key, err, sizeof err);
+    qev *q = mk(j->count ? ENG_COUNT : ENG_TOKENS);
+    q->ev.count_id = j->id;
+    if (rc) {
+        q->ev.n_tokens = -1;
+        q->ev.prompt_tokens = -1;
+        q->ev.error_status = 400;
+        q->ev.error_type = "invalid_request_error";
+        q->err_msg = xstrdup(err);
+    } else if (j->count) {
+        q->ev.prompt_tokens = n;
+        free(toks);
+    } else {
+        q->ev.n_tokens = n;
+        q->tokens = toks;
+        q->key = xstrdup(key);
+    }
+    const pthread_t me = pthread_self();
+    pthread_mutex_lock(&e->qmu);
+    e->info.jobs++;
+    if (worker_thread || pthread_equal(me, e->worker)) e->info.on_worker++;
+    if (pthread_equal(me, j->caller)) e->info.on_caller++;
+    int seen = 0;
+    for (int i = 0; i < e->n_pool_seen; i++) seen |= pthread_equal(e->pool_seen[i], me) != 0;
+    if (!seen && e->n_pool_seen < MAX_POOL) e->pool_seen[e->n_pool_seen++] = me;
+    e->info.pool_threads_seen = e->n_pool_seen;
+    pthread_mutex_unlock(&e->qmu);
+    push(e, q);
+}
+
+static void *pool_main(void *arg) {
+    engine *e = arg;
+    for (;;) {
+        pthread_mutex_lock(&e->jmu);
+        while (!e->jhead && !e->stopping) pthread_cond_wait(&e->jcv, &e->jmu);
+        job *j = e->jhead;
+        if (!j) { pthread_mutex_unlock(&e->jmu); return NULL; }
+        e->jhead = j->next;
+        if (!e->jhead) e->jtail = NULL;
+        pthread_mutex_unlock(&e->jmu);
+        answer_job(e, j, 0);
+        free(j);
+    }
+}
+
+static int submit(engine *e, const engine_request *r, uint64_t id, int count) {
+    if (!r || !r->messages || !r->n_messages) return -1;
+    job *j = xcalloc(1, sizeof *j);
+    j->r = r;
+    j->id = id;
+    j->count = count;
+    j->caller = pthread_self();
+    pthread_mutex_lock(&e->jmu);
+    if (e->jtail) e->jtail->next = j; else e->jhead = j;
+    e->jtail = j;
+    pthread_cond_signal(&e->jcv);
+    pthread_mutex_unlock(&e->jmu);
+    return 0;
+}
+
+int engine_count(engine *e, const engine_request *r, uint64_t id) { return submit(e, r, id, 1); }
+int engine_tokenize(engine *e, const engine_request *r, uint64_t id) { return submit(e, r, id, 0); }
+engine_trim engine_trim_kind(const engine *e) { (void)e; return ENG_TRIM_POINTS; } // the CPU's model_state_save/load restore every per-sequence state of both architectures (docs/dev/model.md)
+
+void engine_real_info_get(engine *e, engine_real_info *i) {
+    pthread_mutex_lock(&e->qmu);
+    *i = e->info;
+    pthread_mutex_unlock(&e->qmu);
+}
+
+// ---- a turn (the worker)
+
+static void sleep_ms(int ms) {
+    if (ms > 0) usleep((useconds_t)ms * 1000);
+}
+
+static void slot_set(engine *e, const engine_token *t, size_t n) {
+    if (n > e->cap_slot) { e->cap_slot = n * 2; e->slot = realloc(e->slot, e->cap_slot * sizeof *e->slot); if (!e->slot) die("out of memory"); }
+    if (n) memcpy(e->slot, t, n * sizeof *t);
+    e->n_slot = n;
+}
+static void slot_add(engine *e, engine_token t) {
+    if (e->n_slot == e->cap_slot) { e->cap_slot = e->cap_slot ? e->cap_slot * 2 : 256; e->slot = realloc(e->slot, e->cap_slot * sizeof *e->slot); if (!e->slot) die("out of memory"); }
+    e->slot[e->n_slot++] = t;
+}
+
+// The turn is over once its last event is pushed: a caller that takes that event and starts the next turn at once (the server core does) must not be refused, so `running` is
+// cleared first, under the lock that engine_start takes. The worker does nothing with the model after the last event.
+static void turn_over(engine *e) {
+    pthread_mutex_lock(&e->wmu);
+    e->running = 0;
+    pthread_mutex_unlock(&e->wmu);
+}
+
+static void last_event(engine *e, engine_event_type type, engine_finish finish, int64_t prompt, int64_t cached, int64_t completion, const char *stop_seq, int state_known) {
+    turn_over(e);
+    qev *q = mk(type);
+    q->ev.finish = finish;
+    q->ev.prompt_tokens = prompt;
+    q->ev.cached_tokens = cached;
+    q->ev.completion_tokens = completion;
+    if (stop_seq) { q->text = xstrdup(stop_seq); q->ev.stop_sequence = q->text; }
+    if (state_known) {
+        q->ev.n_slot_tokens = (int64_t)e->n_slot;
+        if (e->n_slot) { q->slot = xmalloc(e->n_slot * sizeof *q->slot); memcpy(q->slot, e->slot, e->n_slot * sizeof *q->slot); }
+    } else q->ev.n_slot_tokens = -1;
+    q->ev.n_slot_tokens = state_known ? (int64_t)e->n_slot : -1;
+    push(e, q);
+}
+
+static void error_event(engine *e, int status, const char *type, const char *msg, int64_t prompt) {
+    turn_over(e);
+    qev *q = mk(ENG_ERROR);
+    q->ev.error_status = status;
+    q->ev.error_type = type;
+    q->err_msg = xstrdup(msg);
+    q->ev.prompt_tokens = prompt;
+    q->ev.n_slot_tokens = (int64_t)e->n_slot;
+    if (e->n_slot) { q->slot = xmalloc(e->n_slot * sizeof *q->slot); memcpy(q->slot, e->slot, e->n_slot * sizeof *q->slot); }
+    push(e, q);
+}
+
+static void piece_event(engine *e, engine_event_type type, const char *s, size_t n) {
+    if (!n) return;
+    qev *q = mk(type);
+    q->text = xmalloc(n + 1);
+    memcpy(q->text, s, n);
+    q->text[n] = 0;
+    push(e, q);
+}
+
+// the length of the complete UTF-8 characters at the start of s (n bytes): the rest is the start of a character that the next token finishes
+static size_t utf8_complete(const char *s, size_t n) {
+    size_t i = n;
+    int back = 0;
+    while (i > 0 && back < 4 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) { i--; back++; }
+    if (i == 0) return n;
+    const unsigned char c = (unsigned char)s[i - 1];
+    const size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    return (size_t)back + 1 >= need ? n : i - 1;
+}
+
+static void run_turn(engine *e, const engine_request *r) {
+    model *m = e->o.m;
+    tokenizer *tk = e->o.tk;
+    char err[300];
+    settings st;
+    if (request_settings(e, r, &st, err, sizeof err)) { error_event(e, 400, "invalid_request_error", err, 0); return; }
+    const int n_ctx = e->o.n_ctx, n_ubatch = e->o.n_ubatch;
+    const int64_t n_prompt = (int64_t)r->n_tokens;
+    char why[300];
+    int *suf = NULL, n_suf = 0;
+    const char *as = st.v[PK_ASSISTANT_SUFFIX].str;
+    if (as) suf = tokenizer_encode(tk, as, strlen(as), &n_suf);
+    // the slot starts over: this build resumes nothing (M2p-b adds the four modes); every mode is "start over", which engine.h always allows
+    if (r->resume != ENG_RESUME_FRESH) logf_(e, "start over: a %s resume is not honoured by this build (cached 0)", r->resume == ENG_RESUME_EXTEND ? "EXTEND" : r->resume == ENG_RESUME_RESTORE ? "RESTORE" : "TRUNCATE");
+    model_reset(m);
+    slot_set(e, NULL, 0);
+    atomic_store(&e->ctx_used, 0);
+    if (n_prompt + n_suf + MIN_REPLY > n_ctx) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "this prompt has %lld tokens and the context holds %d: it does not fit with room for a reply", (long long)n_prompt, n_ctx);
+        free(suf);
+        error_event(e, 400, "context_full", msg, n_prompt);
+        return;
+    }
+    if (model_gpu_prompt_refusal(m, (int)n_prompt, why, sizeof why)) { free(suf); error_event(e, 400, "context_full", why, n_prompt); return; }
+    qev *pq = mk(ENG_PROMPT);
+    pq->ev.prompt_tokens = n_prompt;
+    pq->ev.cached_tokens = 0;
+    push(e, pq);
+    // the prompt, in batches; a cancel acts between batches and the report is what the state really holds
+    int64_t done = 0;
+    int cancelled = 0;
+    while (done < n_prompt) {
+        if (atomic_load(&e->cancel)) { cancelled = 1; break; }
+        const int k = (int)(n_prompt - done < n_ubatch ? n_prompt - done : n_ubatch);
+        model_decode(m, (const int *)r->tokens + done, k, e->logits);
+        for (int i = 0; i < k; i++) slot_add(e, r->tokens[done + i]);
+        done += k;
+        atomic_store(&e->ctx_used, model_n_past(m));
+        sleep_ms(e->opt.test_delay_ms);
+    }
+    if (cancelled) {
+        free(suf);
+        last_event(e, ENG_DONE, ENG_FINISH_CANCELLED, n_prompt, 0, 0, NULL, 1);
+        return;
+    }
+    // sampling: the settings of the preset, then what the request gave
+    double temp = st.v[PK_TEMP].num, top_p = st.v[PK_TOP_P].num, min_p = st.v[PK_MIN_P].num, pres = st.v[PK_PRESENCE].num;
+    int64_t top_k = (int64_t)st.v[PK_TOP_K].num, seed = 1;
+    if (r->set & ENG_SET_TEMPERATURE) temp = r->temperature;
+    if (r->set & ENG_SET_TOP_P) top_p = r->top_p;
+    if (r->set & ENG_SET_TOP_K) top_k = r->top_k;
+    if (r->set & ENG_SET_MIN_P) min_p = r->min_p;
+    if (r->set & ENG_SET_PRESENCE_PENALTY) pres = r->presence_penalty;
+    if (r->set & ENG_SET_SEED) seed = r->seed;
+    sampler smp;
+    sampler_init(&smp, (float)temp, (int)top_k, (float)top_p, (uint64_t)seed);
+    sampler_set_min_p(&smp, (float)min_p);
+    sampler_set_presence(&smp, (float)pres);
+    const int nv = model_n_vocab(m);
+    int64_t limit = r->max_tokens > 0 ? r->max_tokens : INT64_MAX;
+    int in_think = st.v[PK_THINK].num != 0 && e->think_close >= 0;
+    engine_finish fin = ENG_FINISH_LENGTH;
+    int64_t n_gen = 0;
+    char carry[16], *acc = NULL; // acc: the answer so far, for the stop strings
+    size_t ncarry = 0, acc_n = 0, acc_cap = 0;
+    const char *stop_hit = NULL;
+    for (;; ) {
+        if (atomic_load(&e->cancel)) { fin = ENG_FINISH_CANCELLED; break; }
+        if (n_gen >= limit) { fin = ENG_FINISH_LENGTH; break; }
+        if (model_n_past(m) + n_suf >= n_ctx) { fin = ENG_FINISH_LENGTH; break; }
+        const float *lg = e->logits;
+        if (e->opt.test_ascii_only) {
+            for (int i = 0; i < nv; i++) e->masked[i] = e->allowed[i] || (in_think && i == e->think_close) ? e->logits[i] : -1e30f; // the tag that closes the thinking is allowed while thinking
+            lg = e->masked;
+        }
+        const int tok = sampler_sample(&smp, lg, nv, e->sbuf);
+        if (tokenizer_is_eog(tk, tok)) { fin = ENG_FINISH_STOP; break; }
+        sampler_accept(&smp, tok);
+        char piece[512];
+        size_t w = tokenizer_decode(tk, tok, piece, sizeof piece);
+        if (in_think && tok == e->think_close) in_think = 0; // the tag closes the thinking: it is in neither part
+        else if (w) {
+            char buf[560];
+            memcpy(buf, carry, ncarry);
+            memcpy(buf + ncarry, piece, w);
+            size_t tot = ncarry + w;
+            const size_t ok = utf8_complete(buf, tot);
+            ncarry = tot - ok;
+            memcpy(carry, buf + ok, ncarry);
+            if (ok) {
+                if (in_think) piece_event(e, ENG_REASONING, buf, ok);
+                else {
+                    if (acc_n + ok + 1 > acc_cap) { acc_cap = (acc_n + ok + 1) * 2; acc = realloc(acc, acc_cap); if (!acc) die("out of memory"); }
+                    memcpy(acc + acc_n, buf, ok);
+                    acc_n += ok;
+                    acc[acc_n] = 0;
+                    size_t cut = acc_n;
+                    for (size_t s = 0; s < r->n_stop; s++) {
+                        const char *f = strstr(acc, r->stop[s]);
+                        if (f && (size_t)(f - acc) < cut) { cut = (size_t)(f - acc); stop_hit = r->stop[s]; }
+                    }
+                    if (stop_hit) { // the answer ends before the stop string: what of this piece lies before it is still sent
+                        const size_t before = acc_n - ok;
+                        if (cut > before) piece_event(e, ENG_CONTENT, acc + before, cut - before);
+                        fin = ENG_FINISH_STOP;
+                        break;
+                    }
+                    piece_event(e, ENG_CONTENT, buf, ok);
+                }
+            }
+        }
+        n_gen++;
+        slot_add(e, tok);
+        model_decode(m, &tok, 1, e->logits);
+        atomic_store(&e->ctx_used, model_n_past(m));
+        sleep_ms(e->opt.test_delay_ms);
+    }
+    free(acc);
+    sampler_free(&smp);
+    // the end of the assistant's turn, as the template wants it (chat.c does the same): the next prompt re-renders the answer with it
+    if (suf && model_n_past(m) + n_suf <= n_ctx) {
+        for (int i = 0; i < n_suf; i += n_ubatch) {
+            const int k = n_suf - i < n_ubatch ? n_suf - i : n_ubatch;
+            model_decode(m, suf + i, k, e->logits);
+            for (int j = 0; j < k; j++) slot_add(e, suf[i + j]);
+        }
+        atomic_store(&e->ctx_used, model_n_past(m));
+    }
+    free(suf);
+    if (stop_hit) logf_(e, "stopped at the stop string");
+    last_event(e, ENG_DONE, fin, n_prompt, 0, n_gen, stop_hit, 1);
+}
+
+static void *worker_main(void *arg) {
+    engine *e = arg;
+    for (;;) {
+        pthread_mutex_lock(&e->wmu);
+        while (!e->has_turn && !e->quit) pthread_cond_wait(&e->wcv, &e->wmu);
+        if (e->quit) { pthread_mutex_unlock(&e->wmu); return NULL; }
+        engine_request r = e->treq;
+        e->has_turn = 0;
+        pthread_mutex_unlock(&e->wmu);
+        run_turn(e, &r); // clears `running` before its last event (turn_over)
+    }
+}
+
+int engine_start(engine *e, const engine_request *r) {
+    if (!r || !r->tokens || !r->n_tokens || r->keep >= r->n_tokens || (r->resume == ENG_RESUME_FRESH && r->keep > 0)) return -1;
+    pthread_mutex_lock(&e->wmu);
+    if (e->running) { pthread_mutex_unlock(&e->wmu); return -1; }
+    e->running = 1;
+    e->has_turn = 1;
+    e->treq = *r;
+    atomic_store(&e->cancel, 0);
+    pthread_cond_signal(&e->wcv);
+    pthread_mutex_unlock(&e->wmu);
+    return 0;
+}
+
+void engine_cancel(engine *e) { atomic_store(&e->cancel, 1); }
+
+// ---- the rest of the interface
+
+void engine_get_status(engine *e, engine_status *s) {
+    memset(s, 0, sizeof *s);
+    s->state = ENG_READY;
+    s->model_file = e->o.g ? gguf_part_path(e->o.g, 0) : NULL;
+    s->context_used = atomic_load(&e->ctx_used);
+    s->context_limit = e->o.n_ctx;
+    s->generation_live = s->generation_last = s->prompt_last = -1;
+    s->cache_size_bytes = s->cache_target_bytes = -1;
+    s->cache_hit_rate = -1;
+    s->memory_available_bytes = s->memory_cgroup_limit_bytes = -1;
+    s->gpu_clock_mhz = -1;
+    s->gpu_throttled = -1;
+    s->thinking_default = e->preset_st[0].v[PK_THINK].num != 0 ? "on" : "off";
+    s->thinking_levels = (const char *const *)e->levels;
+    s->n_thinking_levels = (size_t)e->n_levels;
+    s->draft_max = e->o.draft_max;
+}
+
+const char *const *engine_presets(const engine *e) { return (const char *const *)e->preset_names; }
+
+static void *strdup_n(const char *s, size_t n) { char *r = xmalloc(n + 1); memcpy(r, s, n); r[n] = 0; return r; }
+
+engine *engine_real_create(const engine_real_options *opt, char *err, size_t errsz) {
+    engine *e = xcalloc(1, sizeof *e);
+    e->opt = *opt;
+    if (engine_open(&opt->open, &e->o, err, errsz)) { free(e); return NULL; }
+    e->cpu_only = !(e->o.gpu && gpu_backend_present());
+    e->model_id = gguf_identity(e->o.g);
+    // presets: the base, then each of the profile's, resolved once with the same flags
+    const settings *base = &e->o.st;
+    e->profile_id = profile_identity(base);
+    e->n_presets = 1 + profile_resolved_n_presets();
+    e->preset_names = xcalloc((size_t)e->n_presets, sizeof *e->preset_names);
+    e->preset_st = xcalloc((size_t)e->n_presets, sizeof *e->preset_st);
+    e->preset_st[0] = e->o.st; // shallow: the strings belong to e->o.st
+    for (int i = 0; i < e->n_presets - 1; i++) e->preset_names[i] = xstrdup(profile_resolved_preset_name(i));
+    for (int i = 1; i < e->n_presets; i++) {
+        settings s;
+        if (profile_resolve_default(e->o.g, e->preset_names[i - 1], e->o.cfg_file ? &e->o.cv : NULL, &s, err, errsz)) { engine_open_close(&e->o); free(e); return NULL; }
+        settings_apply_flags(&s, opt->open.given, opt->open.flag);
+        e->preset_st[i] = s;
+    }
+    e->think_close = e->o.st.v[PK_THINK_CLOSE].str ? tokenizer_lookup(e->o.tk, e->o.st.v[PK_THINK_CLOSE].str) : -1;
+    const char *ef = e->o.st.v[PK_EFFORTS].str;
+    if (ef) {
+        const char *c = ef;
+        e->levels = xcalloc(16, sizeof *e->levels);
+        while (*c && e->n_levels < 15) {
+            while (*c == ' ' || *c == ',') c++;
+            const char *end = c;
+            while (*end && *end != ',') end++;
+            const char *t = end;
+            while (t > c && t[-1] == ' ') t--;
+            if (t > c) e->levels[e->n_levels++] = strdup_n(c, (size_t)(t - c));
+            c = end;
+        }
+    }
+    const int nv = model_n_vocab(e->o.m);
+    e->logits = xaligned((size_t)nv * 4);
+    e->masked = xaligned((size_t)nv * 4);
+    e->sbuf = xmalloc((size_t)nv * sizeof *e->sbuf);
+    e->allowed = xcalloc((size_t)nv, 1);
+    if (opt->test_ascii_only) { // printable ASCII and the space, but not the letters that the vocabulary merges (t h e i n r a o g) and not the newline: no sequence of these tokens is another token's spelling
+        for (int t = 0; t < nv; t++) {
+            char p[16];
+            const size_t w = tokenizer_decode(e->o.tk, t, p, sizeof p);
+            e->allowed[t] = tokenizer_is_eog(e->o.tk, t) || (w == 1 && p[0] >= 0x20 && p[0] <= 0x7e && !strchr("thenirao g", p[0] == ' ' ? 'x' : p[0]) && tokenizer_is_normal(e->o.tk, t));
+        }
+    }
+    pthread_mutex_init(&e->qmu, NULL);
+    pthread_mutex_init(&e->jmu, NULL);
+    pthread_cond_init(&e->jcv, NULL);
+    pthread_mutex_init(&e->wmu, NULL);
+    pthread_cond_init(&e->wcv, NULL);
+    if (pipe2(e->pipefd, O_NONBLOCK | O_CLOEXEC)) die_errno("pipe");
+    e->creator = pthread_self();
+    e->n_pool = opt->tokenize_threads >= 2 ? opt->tokenize_threads : 2;
+    if (e->n_pool > MAX_POOL) e->n_pool = MAX_POOL;
+    for (int i = 0; i < e->n_pool; i++) pthread_create(&e->pool[i], NULL, pool_main, e);
+    pthread_create(&e->worker, NULL, worker_main, e);
+    return e;
+}
+
+void engine_destroy(engine *e) {
+    if (!e) return;
+    atomic_store(&e->cancel, 1);
+    pthread_mutex_lock(&e->wmu);
+    e->quit = 1;
+    pthread_cond_signal(&e->wcv);
+    pthread_mutex_unlock(&e->wmu);
+    pthread_join(e->worker, NULL);
+    pthread_mutex_lock(&e->jmu);
+    e->stopping = 1;
+    pthread_cond_broadcast(&e->jcv);
+    pthread_mutex_unlock(&e->jmu);
+    for (int i = 0; i < e->n_pool; i++) pthread_join(e->pool[i], NULL);
+    for (job *j = e->jhead; j;) { job *n = j->next; free(j); j = n; }
+    qev_free(e->cur);
+    for (qev *q = e->qhead; q;) { qev *n = q->next; qev_free(q); q = n; }
+    close(e->pipefd[0]);
+    close(e->pipefd[1]);
+    for (int i = 1; i < e->n_presets; i++) settings_free(&e->preset_st[i]);
+    for (int i = 0; i < e->n_presets - 1; i++) free(e->preset_names[i]);
+    for (int i = 0; i < e->n_levels; i++) free(e->levels[i]);
+    free(e->levels);
+    free(e->preset_names);
+    free(e->preset_st);
+    free(e->slot);
+    free(e->logits);
+    free(e->masked);
+    free(e->sbuf);
+    free(e->allowed);
+    engine_open_close(&e->o);
+    free(e);
+}

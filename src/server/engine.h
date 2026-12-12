@@ -19,6 +19,17 @@
 // the last turn, and chooses the mode; the engine tells what it really reused. Sections: "Tokens and the state key",
 // "Capability", "The resume mode of a turn", "The slot report", "Re-rendering".
 //
+// The real engine (bridge/engine_real.c, docs/dev/server.md "The real engine") implements exactly these rules. Where it chooses within them:
+//  - State key: "sluice-real;model=<gguf_identity: the model file, with the n-gram table>;profile=<a hash of the resolved template pieces that rendering uses (chat.*, tool.*,
+//    effort, render and stop tokens), never the sampling numbers or the thinking switch>;kv=cell<bytes of one KV cell>;dev=cpu|gpu;adapters=<the request's adapter set, "" for none>".
+//    The thinking setting, the reasoning effort, the system prompt, the tools and the prefill are in the tokens, not in the key. Sampling settings never are.
+//  - Tokenizing and counting run on a pool of at least two threads of the engine, never on the caller's thread and never on the worker that runs a turn; they read only what is fixed at
+//    load and neither wait for a turn nor change it.
+//  - Capability: ENG_TRIM_POINTS for both architectures on the CPU (model_state_save/load restore the whole per-sequence state of qwen35moe and qwen4exp).
+//  - Restore points (M2p-b): one at every message boundary of the processed prompt and at the start of the answer, at most `max_points` (default 8). When there are more, the real engine
+//    keeps the FIRST point (the end of the system prompt and the tools, which a new session of the same client reuses) and drops the oldest of the others. The stand-in drops the oldest
+//    point (simpler); both obey this contract, because a point that is gone is only a fallback to starting over. M2p-a: the real engine reports no points yet and every resume mode starts over.
+//
 // All strings are UTF-8, and every text piece ends on a character boundary.
 #ifndef SLUICE_SERVER_ENG_H
 #define SLUICE_SERVER_ENG_H

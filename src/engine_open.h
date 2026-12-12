@@ -1,0 +1,55 @@
+#pragma once
+// Opens a model for serving with the same layers as the command line (docs/dev/model.md, "The engine entry"): the config file, the n-gram table, the model's profile and a
+// preset, then the flags; the tokenizer with the profile's render and stop tokens; the model. main.c and the engine adapter (bridge/engine_real.c) share these functions, so the
+// two cannot resolve a setting differently.
+#include "gguf.h"
+#include "model.h"
+#include "profile.h"
+#include "tokenizer.h"
+
+#define GPU_DEFAULT_THREADS 4 // E5.10: when the GPU backend decodes the pool is cpu0-3, the 4 P-cores (E5.8: as fast as 8 threads, the E-cores stay free); the pool pins worker i to cpu i
+#define CPU_DEFAULT_THREADS 8 // --cpu: all 8 cores (4 P + 4 E)
+
+// The machine keys of the config file that a flag can also give: -c, -b, -t, --cpu/--gpu, --ngram-table. mgiven has the CK_ bit of every one that a flag gave (those win).
+typedef struct {
+    int n_ctx, n_ubatch, n_threads, gpu;
+    const char *ngram_table;
+    unsigned mgiven;
+} engine_machine;
+void engine_apply_machine_keys(engine_machine *m, const cfgvals *cv);
+
+// The model's GGUF with its n-gram table: `first` (gguf_open_first of `path`) says which model this is; it is closed here. *ngram_table is the table file of a flag or of the config
+// (NULL for none); table_given is nonzero when a FLAG gave it (a model without an n-gram table is then an error, else the line is ignored with a note and *ngram_table is cleared).
+// Prints "sluice: n-gram table FILE" and the warning for a table that is not a supported one. Dies on a file that cannot be opened (as the command line does).
+gguf *engine_open_gguf(gguf *first, const char *path, const char **ngram_table, int table_given);
+
+// The tokenizer of g with the control tokens that the profile wants shown (render_tokens) and its stop tokens.
+tokenizer *engine_tokenizer_new(const gguf *g, const settings *st);
+
+typedef struct {
+    const char *model;        // the model file; NULL: the config file's `model`
+    const char *config_path;  // NULL: the default config file (docs/runbook/settings.md)
+    int no_config;            // the tests: the user's config never reaches them
+    const char *ngram_table;  // --ngram-table
+    const char *preset;       // -P
+    unsigned given;           // bits of PK_TEMP .. PK_THINK: the flags given, with their values in flag[]
+    double flag[PK_N_NUM];
+    int n_ctx, n_ubatch, n_threads; // 0: the command line's defaults (32768, 2048, CPU_DEFAULT_THREADS or GPU_DEFAULT_THREADS)
+    int gpu;                  // decode on the GPU where the build has one (the command line's default); 0 is --cpu
+} engine_open_opts;
+
+typedef struct {
+    gguf *g;
+    settings st;
+    tokenizer *tk;
+    model *m;
+    profile *cfg_file;
+    cfgvals cv;
+    char *model_copy;
+    int n_ctx, n_ubatch, n_threads, gpu, draft_max;
+    const char *preset;       // the preset in force, or NULL
+} engine_open_result;
+
+// 0, or -1 with the reason in err (a config or profile error, an unknown preset, a draft limit). A file that cannot be read is fatal, as on the command line.
+int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, size_t errsz);
+void engine_open_close(engine_open_result *r);

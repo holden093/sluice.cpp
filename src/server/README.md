@@ -15,6 +15,8 @@ The part of the planned `sluice-server` that does not need the model. The HTTP c
 
 How to build and test: [docs/dev/server.md](../../docs/dev/server.md).
 
+The real engine is not in this folder: `bridge/engine_real.c` implements `engine.h` on the model (the layering test keeps the server and the engine apart, so the file that knows both lives in `bridge/`; [docs/dev/server.md](../../docs/dev/server.md#the-real-engine)).
+
 ## Tool calls
 
 For both APIs, the server checks the tools, `tool_choice`, the tool calls in the history and the tool results, and passes them to the engine as they are. For `required` or a named function the engine must force the call. The engine puts them into the model's own format and parses the model's calls. The server runs no tools.

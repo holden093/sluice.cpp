@@ -678,3 +678,13 @@ void settings_print(const settings *st, FILE *f) {
     }
     if (st->v[PK_EFFORT_LINE].str) fprintf(f, "  %-17s %-8s <- %s\n", "effort", settings_effort(st), st->v[st->v[PK_THINK].num == 0 ? PK_EFFORT_OFF : PK_EFFORT].src);
 }
+
+void settings_apply_flags(settings *st, unsigned given, const double *values) {
+    static const struct { int key; const char *flag; } flags[] = {{PK_TEMP, "--temp"}, {PK_TOP_K, "--top-k"}, {PK_TOP_P, "--top-p"}, {PK_MIN_P, "--min-p"},
+        {PK_PRESENCE, "--presence-penalty"}, {PK_DRAFT_MAX, "--draft-max"}, {PK_CACHE_MIB, "--cache-mib"}, {PK_THINK, "--think"}};
+    for (size_t i = 0; i < sizeof flags / sizeof *flags; i++) {
+        char src[64];
+        snprintf(src, sizeof src, "flag %s", flags[i].flag);
+        if (given & (1u << flags[i].key)) settings_set_num(st, flags[i].key, values[flags[i].key], src);
+    }
+}

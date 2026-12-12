@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # tests/check_layering.py preprocesses every translation unit of src/ and bridge/ with the build's own flags (compile_commands.json)
 
 # Only the engine-independent server core and its tests (no oneAPI, no engine sources): cmake/server_core.cmake.
 option(SLUICE_AGENT "Also build sluice-agent, the coding agent that talks to sluice-server (cmake/agent.cmake), and its tests and fuzz replays" ON)
@@ -216,7 +217,7 @@ add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOU
 # D1: every relative link and #anchor of the tracked Markdown files resolves; every long option of --help and every config key is in the runbook. No model.
 add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_links.py ${CMAKE_SOURCE_DIR})
 # the layers of src/: the engine knows no server or agent, the server no agent, the agent only the engine headers it declares (tests/check_layering.py)
-add_test(NAME layering COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_layering.py ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME layering COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_layering.py ${CMAKE_SOURCE_DIR}/src ${CMAKE_BINARY_DIR})
 add_test(NAME doc_flags COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py $<TARGET_FILE:sluice> ${CMAKE_SOURCE_DIR})
 if(SLUICE_SYCL)
     add_test(NAME cmake_config COMMAND ${CMAKE_SOURCE_DIR}/tests/check_cmake.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/check_cmake)
@@ -548,3 +549,6 @@ endif()
 # The fuzz targets of the engine parsers (the GGUF reader, the profile parser, the tokenizer): their replays are tests, and the tests of the
 # BPE merge and of the refusals of a bad GGUF are in the same file (cmake/fuzz_parsers.cmake; docs/dev/fuzzing.md).
 include(cmake/fuzz_parsers.cmake)
+
+# M2p: the real engine behind src/server/engine.h (cmake/m2_engine.cmake).
+include(cmake/m2_engine.cmake)
