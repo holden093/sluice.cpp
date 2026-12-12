@@ -213,6 +213,7 @@ struct model {
     matrix mtp_hc_down, mtp_hc_up;
     const struct draft_ops *draft; // the arch's draft ops when drafting is on (mtp), else NULL
     int mtp_past;
+    unsigned mtp_epoch; // bumped when the head's sequence starts over (draft reset, checkpoint load, cache fill): the GPU head's reduced-vocabulary counts are cleared by it (src/sycl/mtp_vocab.h)
     uint8_t *head_used; // [n_expert]
     matrix eh_proj;
     float *enorm, *hnorm, *shared_head_norm;

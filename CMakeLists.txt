@@ -529,3 +529,6 @@ include(cmake/q4_tiny.cmake)
 
 # Q4.9f-a: the GPU rollback-point kernels of qwen4exp against the CPU path, functionally, on the device the test chooses (cmake/q4_9fa.cmake).
 include(cmake/q4_9fa.cmake)
+
+# Q4.9f-c-draft: the MTP head on the GPU backend, functionally, on the OpenCL CPU device (cmake/q4_9fc.cmake).
+include(cmake/q4_9fc.cmake)

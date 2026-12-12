@@ -5,6 +5,7 @@
 // The residual of a token is hc streams of n_embd floats: [n][hc][n_embd]. A block reads the mean of its streams after a gated mixer (hc_mix) and adds its
 // output back into every stream with a weight of its own (hc_combine). The head mixer takes the place of the output norm.
 #define _GNU_SOURCE
+#include "gpu.h"
 #include "model_impl.h"
 #include "quant.h"
 #include "util.h"
@@ -518,6 +519,7 @@ void model_q4_mtp_load(model *m, const gguf *g) {
 void model_q4_mtp_forward(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
     if (!m->mtp) die("the MTP head is not loaded");
     if (m->mtp_past + n > m->n_ctx) die("MTP context full: %d + %d > %d", m->mtp_past, n, m->n_ctx);
+    if (m->gpu && gpu_q4_mtp(m, tokens, h_in, n, h_out, logits)) return; // Q4.9f-c-draft: the head on the GPU (SLUICE_Q4_MTP_GPU=1); 0: this pass runs here
     const int hc = m->hc, D = m->n_embd;
     const model_timers saved = m->t;
     const double t0 = now_sec();

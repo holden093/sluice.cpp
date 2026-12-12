@@ -2593,6 +2593,7 @@ static void mtp_free(model *m) {
 }
 static void mtp_reset(model *m) {
     m->mtp_past = 0;
+    m->mtp_epoch++;
     memset(m->mtp_pending, 0, (size_t)m->h_width * sizeof(float));
 }
 static size_t mtp_state_bytes(const model *m) { return (size_t)m->h_width * sizeof(float); }
@@ -2600,9 +2601,13 @@ static void mtp_state_save(const model *m, void *dst) { memcpy(dst, m->mtp_pendi
 static void mtp_state_load(model *m, const void *src, int n_past) {
     memcpy(m->mtp_pending, src, (size_t)m->h_width * sizeof(float));
     m->mtp_past = n_past;
+    m->mtp_epoch++;
 }
 static void mtp_rollback(model *m) { m->mtp_past = m->n_past; }
-static void mtp_fill(model *m, int n_cells) { m->mtp_past = n_cells; }
+static void mtp_fill(model *m, int n_cells) {
+    m->mtp_past = n_cells;
+    m->mtp_epoch++;
+}
 
 // qwen35moe's MTP head behind the draft operations, unchanged: one attention + MoE block that re-enters with the embedding of the next token and the main
 // model's hidden state.

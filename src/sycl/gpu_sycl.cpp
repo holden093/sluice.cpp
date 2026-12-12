@@ -29,6 +29,7 @@ extern "C" {
 #include "sycl/gpu_sycl_test.h"
 #include "sycl/sycl_kernels.h"
 #include "sycl/sycl_guard.h"
+#include "sycl/mtp_vocab.h" // Q4.9f-c-draft hook C6
 #include "sycl/sycl_mem.h"
 
 extern "C" int model_gpu_always(const model *m); // src/model.c: no decode falls back to the CPU
@@ -49,6 +50,9 @@ struct Acts {
     float *res, *xn, *rows, *lo, *gate4, *mixed, *inject, *blk, *xqd, *lqd;
     int8_t *xq, *lq;
     float *pemb; // qwen4exp's n-gram rows of a batch, decoded by the E-core worker: [n][ple.n_heads][ple_row] (Q4.10n)
+    // Q4.9f-c-draft hook C1 (m->mtp only): the head's input rows [n][hc][2 * D] and their quantized form, the head mixer's output row and the head's logits (apart from the trunk's, which the draft loop still reads)
+    float *mtp_cat, *mtp_qd, *mtp_hout, *mtp_logits;
+    int8_t *mtp_q;
 };
 
 }
@@ -82,6 +86,7 @@ struct gpu {
     int cache_quota[8]; // per cache: the per-layer quota is on
     char *issued;       // [schedule position]: the read of the visit has been queued in this decode
     int quota_env;      // SLUICE_SYCL_QUOTA: -1 rule, 0 off, 1 on (tuning)
+    void *mtp_vocab;    // Q4.9f-c-draft hook C6: this model's reduced draft vocabulary (MtpVocabGpu, gpu_q4_mtp.inc), NULL until used
     double classic_below; // SLUICE_SYCL_CLASSIC_BELOW (tuning): caches with fewer layers' worth of slots than this use ec_prefetch
     uint64_t seq, pf0_seq, wait0_seq; // order marks of the last decode: the queueing of layer 0's reads and the CPU's first wait for the GPU (gpu_sycl_layer0_prefetch_first)
     int no_prefetch; // SLUICE_SYCL_NO_PREFETCH=1: no prefetch at all (to time what it costs the CPU side; the handoff test, which needs the CPU to wait right after the enqueue)
@@ -384,7 +389,7 @@ gpu_scratch_sizes gpu_scratch_lengths(const model *m) {
     return {E, E, E, E + 1, E, E, E};
 }
 
-size_t act_layout(const model *m, int FS, size_t off[64]) {
+size_t act_layout(const model *m, int FS, size_t off[80]) { // Q4.9f-c-draft hook C1: 80 offsets (the head's buffers made 65)
     size_t at = 0;
     int k = 0;
     const int N = m->n_ubatch, D = m->n_embd, F = m->n_ff, E = m->n_expert, R = m->n_used, H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
@@ -408,6 +413,9 @@ size_t act_layout(const model *m, int FS, size_t off[64]) {
         TAKE(N * D, 4); TAKE(N * hc, 4); TAKE(N * D, 4);                                                                   // mixed inject blk
         TAKE(N * hc * D, 1); TAKE(N * hc * D / 32, 4); TAKE(N * RK, 1); TAKE(N * RK / 32, 4);                              // xq xqd lq lqd
         TAKE((size_t)N * (m->ple_layer >= 0 ? (size_t)m->ple.n_heads * (size_t)m->ple_row : 1), 4);                         // pemb (the n-gram rows)
+        if (m->mtp) { // Q4.9f-c-draft hook C1
+            TAKE((size_t)N * hc * 2 * D, 4); TAKE((size_t)N * hc * 2 * D, 1); TAKE((size_t)N * hc * 2 * D / 32, 4); TAKE(D, 4); TAKE(m->n_vocab, 4); // mtp_cat mtp_q mtp_qd mtp_hout mtp_logits
+        }
     }
     TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *));                                 // tab_gate tab_up tab_down
     TAKE(N * R + E, 16); TAKE(N * R, 4); TAKE(N * R, 4);                                   // tiles mem_tok mem_row
@@ -475,7 +483,8 @@ int handoff(gpu *g, int il, int si, int n, int crop) { // il: the physical layer
             a->mem_tok[i] = (uint32_t)t;
             a->mem_row[i] = (uint32_t)(t * R + s);
         }
-    for (int i = 0; i < n_groups; i++) {
+    const bool resident = si < 0 && m->mtp && il == m->head; // Q4.9f-c-draft hook C3: the MTP head's experts are resident (map_shared): table entries from the resident arrays, no cache visit, no heat
+    for (int i = 0; i < n_groups && !resident; i++) {
         uint32_t *ht = &m->gpu->heat[(size_t)il * (size_t)E + (size_t)uniq[i]];
         *ht = (uint32_t)count[uniq[i]] > UINT32_MAX - *ht ? UINT32_MAX : *ht + (uint32_t)count[uniq[i]];
         uint32_t *ce = &m->expert_counts[(size_t)il * (size_t)E + (size_t)uniq[i]];
@@ -483,11 +492,20 @@ int handoff(gpu *g, int il, int si, int n, int crop) { // il: the physical layer
         m->gpu->key[(size_t)il * (size_t)E + (size_t)uniq[i]] = sk_order_key(*ce, *ht);
     }
     expert_ptrs *ptrs = (expert_ptrs *)g->sc.ptrs;
-    ec_acquire(m->caches[m->visit_cache[si]], m->visit_local[si], uniq, n_groups, n - crop >= SCAN_MIN_TOKENS, ptrs);
-    for (int i = 0; i < n_groups; i++) {
-        a->tab_gate[i] = ptrs[i].gate;
-        a->tab_up[i] = ptrs[i].up;
-        a->tab_down[i] = ptrs[i].down;
+    if (resident) {
+        const layer *hl = &m->layers[il];
+        for (int i = 0; i < n_groups; i++) {
+            a->tab_gate[i] = hl->mem_gate + (size_t)uniq[i] * hl->expert_bytes_gate;
+            a->tab_up[i] = hl->mem_up + (size_t)uniq[i] * hl->expert_bytes_up;
+            a->tab_down[i] = hl->mem_down + (size_t)uniq[i] * hl->expert_bytes_down;
+        }
+    } else {
+        ec_acquire(m->caches[m->visit_cache[si]], m->visit_local[si], uniq, n_groups, n - crop >= SCAN_MIN_TOKENS, ptrs);
+        for (int i = 0; i < n_groups; i++) {
+            a->tab_gate[i] = ptrs[i].gate;
+            a->tab_up[i] = ptrs[i].up;
+            a->tab_down[i] = ptrs[i].down;
+        }
     }
     // tiles of up to SK_TILE members of one expert: tiles[k] = (expert group, first member, members, 0)
     int n_tiles = 0;
@@ -701,7 +719,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     sk_wait(); // the CPU reads the routed ids
     q4_tap(r, "ffn_ids", reinterpret_cast<float *>(a->ids), n, R);
     q4_tap(r, "ffn_weights", a->weights, n, R);
-    const bool timed = g->timing && g->q4_batch_n >= Q4_TIMING_MIN && r.il < 128;
+    const bool timed = g->timing && g->q4_batch_n >= Q4_TIMING_MIN && r.il < 128 && si >= 0;
     expert_stats e0 = {};
     double th0 = 0;
     if (timed) { e0 = model_expert_stats(m); th0 = now_sec(); }
@@ -740,7 +758,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
         if (timed) g->q4_lay[r.il][4] = now_sec() - tp;
     }
     sk_wait();
-    ec_release(m->caches[m->visit_cache[si]]);
+    if (si >= 0) ec_release(m->caches[m->visit_cache[si]]); // Q4.9f-c-draft hook C3: the head's experts are resident, nothing was acquired
 }
 
 // The refusal of a batch the dense attention cannot answer: a token whose context holds more than idx_top_blocks blocks of idx_compress cells reads the indexer's selection, not all cells
@@ -756,7 +774,8 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
     model *m = g->m;
     Acts *a = &g->a;
     const layer *l = &m->layers[il];
-    const slot_state *st = &m->slots[m->sched[si].slot];
+    const slot_state *st = si >= 0 ? &m->slots[m->sched[si].slot] : &m->slots[m->head_slot]; // Q4.9f-c-draft hook C2: si < 0 is the MTP head (its own KV slot, no schedule position)
+    if (si < 0 && !(m->mtp && il == m->head)) die("gpu: layer %d is not in the schedule and is not the MTP head", il);
     const int hc = m->hc, D = m->n_embd;
     const Q4Run r = {g, il, n, tap, ctx, names, !getenv("SLUICE_HC_UNFUSED")};
     if (g->q4_delay_iters > 0) { // tests only: the layer's kernels start late, so a CPU read that skipped its wait sees stale data
@@ -1021,6 +1040,8 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
 }
 
 
+#include "gpu_q4_mtp.inc" // Q4.9f-c-draft hook C4: the MTP head on the GPU (q4_mtp_gpu)
+
 // qwen35moe: batches under this many tokens do not prefetch: measured (docs/history/2026-11-gpu/results.md, Phase 10 Step 2). qwen4exp has its own threshold, g->q4_pf_min (below).
 #define PREFETCH_MIN_TOKENS 1024
 
@@ -1151,7 +1172,7 @@ void gpu_sycl_scratch_free(gpu_scratch *s) {
 }
 
 size_t gpu_sycl_act_bytes(const model *m, int fs) {
-    size_t off[64];
+    size_t off[80];
     return act_layout(m, fs, off);
 }
 
@@ -1302,7 +1323,7 @@ static gpu *create_impl(model *m) {
     check_matrix(&m->output, "output");
 
     Acts o = {};
-    size_t off[64];
+    size_t off[80];
     int k = 0;
     g->act_bytes = act_layout(m, FS, off);
     g->act = (uint8_t *)map_shared(g->act_bytes);
@@ -1321,6 +1342,7 @@ static gpu *create_impl(model *m) {
     if (m->hc) {
         P(res, float); P(xn, float); P(rows, float); P(lo, float); P(gate4, float); P(mixed, float); P(inject, float); P(blk, float);
         P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(pemb, float);
+        if (m->mtp) { P(mtp_cat, float); P(mtp_q, int8_t); P(mtp_qd, float); P(mtp_hout, float); P(mtp_logits, float); } // Q4.9f-c-draft hook C1
     }
     P(tab_gate, const void *); P(tab_up, const void *); P(tab_down, const void *);
     P(tiles, uint32_t); P(mem_tok, uint32_t); P(mem_row, uint32_t);
@@ -1359,6 +1381,7 @@ void gpu_destroy(gpu *g) {
         fprintf(stderr, "gpu profile (steps run one at a time, handoffs not counted), total %.3f s:\n", total);
         for (int i = 0; i < g->np; i++) fprintf(stderr, "  %-26s %9.3f s %5.1f%%  %6llu runs\n", g->pname[i], g->ptime[i], 100 * g->ptime[i] / total, (unsigned long long)g->pruns[i]);
     }
+    mtp_vocab_release(g); // Q4.9f-c-draft hook C6
     sk_mm_reset_scratch();
     sk_attn_reset_scratch();
     unmap_shared(g->act, g->act_bytes);
@@ -1379,6 +1402,28 @@ void gpu_destroy(gpu *g) {
 const float *gpu_row_logits(const gpu *g, int row) { return g->a.logits + (size_t)row * (size_t)g->m->n_vocab; }
 
 static void decode_rows_impl(model *m, const int *tokens, int n, int n_output);
+// Q4.9f-c-draft hook C5: the MTP head's GPU pass (gpu.h); 0 when the CPU head must run
+int gpu_q4_mtp(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
+    try {
+        return q4_mtp_gpu(m, tokens, h_in, n, h_out, logits);
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
+    return 0;
+}
+void gpu_sycl_q4_mtp_tap(gpu_q4_tap_fn fn, void *ctx) { // tests only
+    g_mtp_tap = fn;
+    g_mtp_tap_ctx = ctx;
+}
+// the reduced vocabulary's token ids (ascending), up to cap of them: the count, 0 when none is in use (tests)
+int gpu_sycl_q4_mtp_subset(const model *m, int *ids, int cap) {
+    if (!m->gpu || !m->gpu->mtp_vocab || mtp_vocab_k(m) <= 0) return 0;
+    const MtpVocab &v = mv_of(m->gpu).v;
+    if (!v.built) return 0;
+    const int k = (int)v.ids.size() < cap ? (int)v.ids.size() : cap;
+    for (int i = 0; i < k; i++) ids[i] = v.ids[(size_t)i];
+    return k;
+}
 // A sycl::exception from any submit or wait of the decode ends the run with one error naming the kernel and the memory state (sycl_guard.h).
 void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     try {

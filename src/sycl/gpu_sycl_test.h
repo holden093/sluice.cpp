@@ -48,6 +48,9 @@ void gpu_sycl_q4_layer(struct model *m, int il, const float *res_in, int n, int 
 // updated in place; the batch's tokens are m->kv_tokens[pos0 .. pos0 + n); the conv history (m->ple_hist) is read and advanced as model_q4_ple_op does (without rollback points). The rows are fetched by the
 // E-core worker as in the forward. Returns after the GPU has finished.
 void gpu_sycl_q4_ple(struct model *m, int il, float *res, int n, int pos0);
+void gpu_sycl_q4_mtp_tap(gpu_q4_tap_fn fn, void *ctx); // the head's stages (tests): mtp_eh, mtp_layer, mtp_head_h, mtp_logits, see gpu_q4_mtp.inc
+// Q4.9f-c-draft: the token ids (ascending) of this model's MTP head's reduced vocabulary (SLUICE_Q4_MTP_VOCAB), at most cap of them; 0 when it is off or not built yet.
+int gpu_sycl_q4_mtp_subset(const struct model *m, int *ids, int cap);
 int gpu_sycl_q4_forward(struct model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *tap_names, void *ctx, char *why, size_t cap);
 // What the last forward did, for the tests that count work: the rows the last layer's MoE computed, and the batches that waited for the GPU before the n-gram layer and before the indexer.
 typedef struct { int last_moe_rows, ple_waits, idx_waits, idx_batches; } gpu_q4_stats;
