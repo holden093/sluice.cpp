@@ -93,6 +93,10 @@ struct gpu {
     // qwen4exp's per-layer handoff table (Q4.10e, SLUICE_GPU_TIMING, batches of Q4_TIMING_MIN rows or more): per layer the handoff time in s (the acquire's wait for reads included), the cache's misses and hits
     // and the prefetch wait inside the handoff (s), and the time of the read-ahead call after the layer's kernels were enqueued (s).
     double q4_lay[128][5];
+    // Q4.10s, SLUICE_SLOW_DIAG=1: where does a qwen4exp batch's time go, host or GPU? Per layer the host time (s since the batch started) at which the layer's kernels were all enqueued, and with
+    // =2 the time at which the GPU had finished them (a sk_wait after every layer: it changes the overlap, so =2 is for finding the slow layers, =1 for the host/GPU split). Off: nothing runs.
+    int slow_diag;
+    double diag_t0, diag_enq[128], diag_done[128], diag_enq_end;
     // SLUICE_GPU_PROFILE=1: every step waits for the GPU (sk_wait) and its wall time is added to its kind; totals per kind at exit.
     // The steps run one at a time, so the totals are a little above the unprofiled GPU time. Handoffs are not counted.
     int profile;
@@ -965,6 +969,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     g->q4_batch_n = n;
     g->q4_idx0 = m->t.idx;
     sk_wait(); // nothing of an earlier batch is pending; the CPU writes the residual next
+    if (g->slow_diag && n >= Q4_TIMING_MIN) { g->diag_t0 = now_sec(); memset(g->diag_enq, 0, sizeof g->diag_enq); memset(g->diag_done, 0, sizeof g->diag_done); g->diag_enq_end = 0; }
     q4_idx_rope_prepare(g, n, pos0); // the indexer's pooling kernels read these rope rows; no kernel runs now, so the host may write them
     for (int t = 0; t < n; t++) {
         m->kv_tokens[pos0 + t] = tokens[t];
@@ -1006,13 +1011,36 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
             const int crop = last ? n - n_output : 0;
             fwrite(a->res + (size_t)crop * row, 4, (size_t)(n - crop) * row, m->dbg_layer);
         }
+        if (g->slow_diag && n >= Q4_TIMING_MIN && si < 128) {
+            g->diag_enq[si] = now_sec() - g->diag_t0;
+            if (g->slow_diag >= 2) { sk_wait(); g->diag_done[si] = now_sec() - g->diag_t0; }
+        }
         if (m->tick) m->tick(m->tick_ctx);
     }
     // The head mixer is the output norm, on the output rows.
     const Q4Run rh = {g, -1, n_output, tap, ctx, names, !getenv("SLUICE_HC_UNFUSED")};
     q4_hc_mix(rh, m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, a->res + (size_t)(n - n_output) * row, a->hout, nullptr);
     q4_tap(rh, "head_h", a->hout, n_output, D);
+    if (g->slow_diag && n >= Q4_TIMING_MIN) g->diag_enq_end = now_sec() - g->diag_t0;
     if (g->timing && n >= Q4_TIMING_MIN) q4_print_timing(g, n, n_output);
+}
+
+// SLUICE_SLOW_DIAG (Q4.10s): called after the batch's final wait. One line: the host time at which everything was enqueued, the time at which the GPU was done, the host's wait for it; with =2 the
+// per-layer times (ms since the batch started: enqueue end, GPU done).
+void q4_diag_end(gpu *g, int n) {
+    if (!g->slow_diag || n < Q4_TIMING_MIN) return;
+    const double done = now_sec() - g->diag_t0;
+    struct timespec wall;
+    clock_gettime(CLOCK_REALTIME, &wall); // the wall clock at the end of the batch, to line the batch up with the external sampler's samples (docs/roadmap/epic-evidence/Q4/10s/sampler.py)
+    fprintf(stderr, "slowdiag n=%d: all enqueued at %.1f ms, GPU done at %.1f ms (the host waited %.1f ms for the GPU after enqueueing), mode %d, end at epoch %.3f\n", n, 1e3 * g->diag_enq_end, 1e3 * done, 1e3 * (done - g->diag_enq_end), g->slow_diag, (double)wall.tv_sec + 1e-9 * (double)wall.tv_nsec);
+    if (g->slow_diag >= 2) {
+        const int L = g->m->n_sched < 128 ? g->m->n_sched : 128;
+        double prev = 0;
+        for (int si = 0; si < L; si++) {
+            fprintf(stderr, "  slowdiag layer %2d enqueued %8.1f done %8.1f layer ms %7.1f\n", si, 1e3 * g->diag_enq[si], 1e3 * g->diag_done[si], 1e3 * (g->diag_done[si] - prev));
+            prev = g->diag_done[si];
+        }
+    }
 }
 
 int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *names, void *ctx, char *why, size_t cap) {
@@ -1036,6 +1064,7 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
         }
     }
     sk_wait();
+    q4_diag_end(g, n);
     m->n_past = pos0 + n;
     m->n_kv_valid = m->n_past;
     return 0;
@@ -1063,6 +1092,7 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
         m->gpu_logits = n_output;
     }
     sk_wait();
+    q4_diag_end(g, n);
     m->h = a->hout;
     m->n_h = n_output;
     m->n_past = pos0 + n;
@@ -1408,6 +1438,7 @@ static gpu *create_impl(model *m) {
     g->quota_env = getenv("SLUICE_SYCL_QUOTA") ? atoi(getenv("SLUICE_SYCL_QUOTA")) : -1;
     g->classic_below = getenv("SLUICE_SYCL_CLASSIC_BELOW") ? atof(getenv("SLUICE_SYCL_CLASSIC_BELOW")) : 0;
     g->timing = getenv("SLUICE_GPU_TIMING") ? atoi(getenv("SLUICE_GPU_TIMING")) : 0;
+    g->slow_diag = getenv("SLUICE_SLOW_DIAG") ? atoi(getenv("SLUICE_SLOW_DIAG")) : 0;
     g->profile = getenv("SLUICE_GPU_PROFILE") && atoi(getenv("SLUICE_GPU_PROFILE"));
     fprintf(stderr, "gpu         %s (SYCL), %.2f GiB activations, handoff: %s\n", sy_device_name(), (double)g->act_bytes / (1 << 30), g->drain ? "shared expert before the wait" : "shared expert after the handoff");
     return g;
