@@ -2,6 +2,7 @@
 // Options: --port N --unix PATH --queue N --load-ms N --host ADDR --api-key-file FILE --allow-open-bind 1 --context N
 //          --trim none|any|points (what the stand-in engine can do with its state; default any) --max-points N
 //          --key-file PATH (the first line of the file is part of the stand-in's state key, read each time)
+//          --max-prompt-bytes N --max-prompt-tokens N (the prompt cap of api_set_limits; 0 for the defaults)
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@ int main(int argc, char **argv) {
     srv_config_defaults(&cfg);
     engine_stub_options opt = {.log = stderr};
     int queue = 4;
+    long long max_prompt_bytes = 0, max_prompt_tokens = 0;
     for (int i = 1; i + 1 < argc; i += 2) {
         const char *k = argv[i], *v = argv[i + 1];
         if (!strcmp(k, "--port")) cfg.port = atoi(v);
@@ -40,6 +42,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(k, "--trim")) opt.trim = v;
         else if (!strcmp(k, "--max-points")) opt.max_points = atoi(v);
         else if (!strcmp(k, "--key-file")) opt.key_file = v;
+        else if (!strcmp(k, "--max-prompt-bytes")) max_prompt_bytes = atoll(v);
+        else if (!strcmp(k, "--max-prompt-tokens")) max_prompt_tokens = atoll(v);
         else if (!strcmp(k, "--host")) cfg.host = v;
         else if (!strcmp(k, "--allow-open-bind")) cfg.allow_open_bind = atoi(v);
         else if (!strcmp(k, "--api-key-file")) {
@@ -58,6 +62,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_signal);
     engine *e = engine_stub_create(&opt);
     api *a = e ? api_create(e, queue) : NULL;
+    if (a) api_set_limits(a, max_prompt_bytes, max_prompt_tokens);
     cfg.handler = api_handle;
     cfg.user = a;
     cfg.observe = api_observe;

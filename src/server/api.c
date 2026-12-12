@@ -47,9 +47,11 @@ typedef struct job {
     call *calls;
     int n_calls;
     msg_answer msg;  // the answer of a Messages API request
-    // prefix reuse: the job runs in two steps, the tokenization (ENG_TOKENS) and then the turn
+    // prefix reuse: a job has two steps, the tokenization (ENG_TOKENS) and then the turn. The tokenization starts when the job is
+    // accepted and runs beside the running turn, so that a big request does not hold the slot while it is tokenized; the next turn
+    // is the first job of the queue whose tokens are there.
     uint64_t tok_id;       // the tokenization that it waits for
-    int tokenizing;
+    int tok;               // 0 none yet, 1 asked and not answered, 2 the tokens are here
     engine_token *tokens;  // the prompt as the engine tokenized it
     size_t n_tokens;
     char *key;             // its state key
@@ -87,6 +89,8 @@ struct api {
     engine *e;
     int max_queue, n_queue;
     job *running, *head, *tail;
+    job *orphans;     // jobs whose client left while the engine still tokenizes them: the request stays valid until the event
+    int n_tokenizing; // jobs with tok == 1 in the queue, and the orphans: the tokenizations in flight
     sub *subs;
     int n_subs;
     pending_count *counts;
@@ -98,6 +102,7 @@ struct api {
     noted ignored, versions, dropped, fallbacks;
     unsigned long long requests[N_ENDPOINTS][N_CODES];
     unsigned long long generated_tokens, prompt_tokens, cached_tokens;
+    long long max_prompt_bytes, max_prompt_tokens;
     prefix_slot slot;  // what the engine reported at the end of the last turn, and the request that made it
 };
 
@@ -367,6 +372,17 @@ static void finish_error(job *j, const engine_event *ev) {
 
 // ---- the slot and the queue
 
+// takes j (after prev) out of the queue
+static void unlink_job(api *a, job *prev, job *j) {
+    if (prev)
+        prev->next = j->next;
+    else
+        a->head = j->next;
+    if (a->tail == j) a->tail = prev;
+    j->next = NULL;
+    a->n_queue--;
+}
+
 static void job_closed(void *user) {
     job *j = user;
     api *a = j->a;
@@ -378,41 +394,18 @@ static void job_closed(void *user) {
     job *prev = NULL;
     for (job *q = a->head; q; prev = q, q = q->next)
         if (q == j) {
-            if (prev)
-                prev->next = j->next;
-            else
-                a->head = j->next;
-            if (a->tail == j) a->tail = prev;
-            a->n_queue--;
-            job_free(j);
+            unlink_job(a, prev, j);
+            if (j->tok == 1) {  // the engine still tokenizes it: the request must stay valid until the event
+                j->next = a->orphans;
+                a->orphans = j;
+            } else {
+                job_free(j);
+            }
             return;
         }
 }
 
-// 0 if the engine took the job; else it has been answered and freed. The job holds the slot from here: first the engine
-// tokenizes the request (ENG_TOKENS, tokens_ready), then the turn starts.
-static int run(api *a, job *j) {
-    j->tok_id = ++a->count;
-    if (engine_tokenize(a->e, &j->req->engine, j->tok_id)) {
-        srv_respond_error(j->conn, 500, "server_error", "The engine did not take the request.", "See the server's log.");
-        srv_on_close(j->conn, NULL, NULL);  // a failed answer leaves it set; it must not find the freed job
-        job_free(j);
-        return -1;
-    }
-    j->tokenizing = 1;
-    a->running = j;
-    return 0;
-}
-
-static void start_next(api *a) {
-    while (!a->running && a->head) {
-        job *j = a->head;
-        a->head = j->next;
-        if (!a->head) a->tail = NULL;
-        a->n_queue--;
-        run(a, j);
-    }
-}
+static void start_next(api *a);
 
 static void end_job(api *a, job *j) {
     a->running = NULL;
@@ -427,31 +420,29 @@ static prefix_query query_of(const job *j) {
                           .effort = r->reasoning_effort, .tokens = j->tokens, .n = j->n_tokens};
 }
 
-// The tokens of the running job's request have come: choose how much of the slot to keep, and start the turn.
-static void tokens_ready(api *a, const engine_event *ev) {
-    job *j = a->running;
-    if (!j || !j->tokenizing || j->tok_id != ev->count_id) return;
-    j->tokenizing = 0;
-    if (!j->conn) {  // the client left before the tokens came: no turn
-        end_job(a, j);
-        return;
+// The caps on the tokens of a prompt (docs/dev/server-api.md, "Limits of a prompt"): the configured one (413), else the context limit
+// of the engine (400, context_full). 0 if n fits; else the status, with the error in type, message and hint.
+static int token_cap(api *a, int64_t n, const char **type, char *message, size_t message_n, const char **hint) {
+    if (a->max_prompt_tokens > 0 && n > a->max_prompt_tokens) {
+        *type = "too_large";
+        snprintf(message, message_n, "The prompt has %lld tokens; the limit is %lld.", (long long)n, a->max_prompt_tokens);
+        *hint = "Shorten the conversation.";
+        return 413;
     }
-    if (ev->n_tokens < 0) {
-        finish_error(j, ev);
-        srv_on_close(j->conn, NULL, NULL);
-        end_job(a, j);
-        return;
+    engine_status st;
+    engine_get_status(a->e, &st);
+    if (a->max_prompt_tokens <= 0 && st.context_limit > 0 && n > st.context_limit) {
+        *type = "context_full";
+        snprintf(message, message_n, "The conversation is longer than the model can read.");
+        *hint = "Start a new conversation or shorten the history.";
+        return 400;
     }
-    j->tokens = ev->n_tokens ? malloc((size_t)ev->n_tokens * sizeof *j->tokens) : NULL;
-    j->key = strdup(ev->state_key ? ev->state_key : "");
-    if (!j->tokens || !j->key) {
-        srv_respond_error(j->conn, 500, "server_error", "The server is out of memory.", "Try again later.");
-        srv_on_close(j->conn, NULL, NULL);
-        end_job(a, j);
-        return;
-    }
-    memcpy(j->tokens, ev->tokens, (size_t)ev->n_tokens * sizeof *j->tokens);
-    j->n_tokens = (size_t)ev->n_tokens;
+    return 0;
+}
+
+// The engine took the job's tokens and nothing is running: choose how much of the slot to keep, and start the turn. 0 if the
+// engine took the turn; else the job has been answered and freed.
+static int launch(api *a, job *j) {
     prefix_query q = query_of(j);
     prefix_plan plan = prefix_decide(&a->slot, &q, engine_trim_kind(a->e));
     engine_request *r = &j->req->engine;
@@ -459,11 +450,70 @@ static void tokens_ready(api *a, const engine_event *ev) {
     r->n_tokens = j->n_tokens;
     r->resume = plan.mode;
     r->keep = plan.keep;
+    a->running = j;
     if (engine_start(a->e, r)) {
+        a->running = NULL;
         srv_respond_error(j->conn, 500, "server_error", "The engine did not take the request.", "See the server's log.");
         srv_on_close(j->conn, NULL, NULL);
-        end_job(a, j);
+        job_free(j);
+        return -1;
     }
+    return 0;
+}
+
+// The next turn is the first job of the queue whose tokens are here: a big request that is still tokenized does not hold up the
+// ones behind it.
+static void start_next(api *a) {
+    while (!a->running) {
+        job *prev = NULL, *j = a->head;
+        while (j && j->tok != 2) prev = j, j = j->next;
+        if (!j) return;
+        unlink_job(a, prev, j);
+        launch(a, j);
+    }
+}
+
+// An ENG_TOKENS: it is the answer for a job of the queue (its tokens are kept until its turn), or for an orphan.
+static void tokens_ready(api *a, const engine_event *ev) {
+    for (job **p = &a->orphans; *p; p = &(*p)->next)
+        if ((*p)->tok_id == ev->count_id) {
+            job *o = *p;
+            *p = o->next;
+            a->n_tokenizing--;
+            job_free(o);
+            return;
+        }
+    job *prev = NULL, *j = a->head;
+    while (j && !(j->tok == 1 && j->tok_id == ev->count_id)) prev = j, j = j->next;
+    if (!j) return;
+    a->n_tokenizing--;
+    const char *type = NULL, *hint = NULL;
+    char message[160];
+    int status = 0;
+    if (ev->n_tokens >= 0) status = token_cap(a, ev->n_tokens, &type, message, sizeof message, &hint);
+    if (ev->n_tokens < 0 || status) {
+        unlink_job(a, prev, j);
+        if (status)
+            srv_respond_error(j->conn, status, type, message, hint);
+        else
+            finish_error(j, ev);
+        srv_on_close(j->conn, NULL, NULL);
+        job_free(j);
+        return;
+    }
+    j->tokens = ev->n_tokens ? malloc((size_t)ev->n_tokens * sizeof *j->tokens) : NULL;
+    j->key = strdup(ev->state_key ? ev->state_key : "");
+    if (!j->tokens || !j->key) {
+        unlink_job(a, prev, j);
+        srv_respond_error(j->conn, 500, "server_error", "The server is out of memory.", "Try again later.");
+        srv_on_close(j->conn, NULL, NULL);
+        job_free(j);
+        return;
+    }
+    memcpy(j->tokens, ev->tokens, (size_t)ev->n_tokens * sizeof *j->tokens);
+    j->n_tokens = (size_t)ev->n_tokens;
+    j->tok = 2;
+    start_next(a);
 }
 
 // "application/json", alone or with a charset
@@ -560,6 +610,8 @@ static chat_request *read_messages(api *a, srv_conn *c, const srv_request *r, in
     return req;
 }
 
+static int check_bytes(api *a, srv_conn *c, const engine_request *r);
+
 static void count_closed(void *user) {
     ((pending_count *)user)->conn = NULL;  // freed when the engine answers
 }
@@ -570,6 +622,10 @@ static void count_tokens(api *a, srv_conn *c, const srv_request *r) {
     if (admit(a, c, r)) return;
     chat_request *req = read_messages(a, c, r, 1);
     if (!req) return;
+    if (check_bytes(a, c, &req->engine)) {
+        chat_request_free(req);
+        return;
+    }
     if (a->n_counts >= API_MAX_COUNTS) {
         chat_request_free(req);
         srv_respond_error(c, 429, "busy", "Too many requests wait to be counted.", "Try again after a moment.");
@@ -600,7 +656,12 @@ static void counted(api *a, const engine_event *ev) {
         *p = k->next;
         a->n_counts--;
         if (k->conn) {
-            if (ev->prompt_tokens < 0) {
+            const char *type = NULL, *hint = NULL;
+            char message[160];
+            int status = ev->prompt_tokens < 0 ? 0 : token_cap(a, ev->prompt_tokens, &type, message, sizeof message, &hint);
+            if (status) {
+                srv_respond_error(k->conn, status, type, message, hint);
+            } else if (ev->prompt_tokens < 0) {
                 srv_respond_error(k->conn, 500, "server_error", "The tokens could not be counted.", "See the server's log.");
             } else {
                 char body[64];
@@ -615,6 +676,35 @@ static void counted(api *a, const engine_event *ev) {
     }
 }
 
+// The bytes of text of a prompt: what the engine would tokenize (messages, thinking, tool calls and results, the tools, the prefill).
+static size_t prompt_bytes(const engine_request *r) {
+    size_t n = 0;
+#define ADD(s) n += (s) ? strlen(s) : 0
+    for (size_t i = 0; i < r->n_messages; i++) {
+        const engine_message *m = &r->messages[i];
+        ADD(m->content);
+        ADD(m->reasoning);
+        for (size_t k = 0; k < m->n_tool_calls; k++) {
+            ADD(m->tool_calls[k].name);
+            ADD(m->tool_calls[k].arguments);
+        }
+    }
+    ADD(r->tools_json);
+    ADD(r->prefill);
+#undef ADD
+    return n;
+}
+
+// 0, or -1 if the prompt is over the byte cap and the request has been answered (413), before anything is tokenized
+static int check_bytes(api *a, srv_conn *c, const engine_request *r) {
+    size_t n = prompt_bytes(r);
+    if (n <= (size_t)a->max_prompt_bytes) return 0;
+    char message[160];
+    snprintf(message, sizeof message, "The prompt is %zu bytes; the limit is %lld bytes.", n, a->max_prompt_bytes);
+    srv_respond_error(c, 413, "too_large", message, "Shorten the conversation.");
+    return -1;
+}
+
 // POST /v1/chat/completions and POST /v1/messages: the same slot, queue and engine
 static void chat(api *a, srv_conn *c, const srv_request *r) {
     if (admit(a, c, r)) return;
@@ -627,7 +717,13 @@ static void chat(api *a, srv_conn *c, const srv_request *r) {
         if (!req) srv_respond_error(c, 400, "invalid_request", err, "Correct the request.");
     }
     if (!req) return;
-    if (a->running && a->n_queue >= a->max_queue) {
+    if (check_bytes(a, c, &req->engine)) {
+        chat_request_free(req);
+        return;
+    }
+    // the running turn and the waiting requests (also those that are still tokenized) fill the queue; the tokenizations of clients
+    // that left are bounded too: the engine's memory for them is the bound of docs/dev/server-api.md
+    if (a->n_queue + (a->running ? 1 : 0) > a->max_queue || a->n_tokenizing >= a->max_queue + 1 + API_MAX_ORPHANS) {
         chat_request_free(req);
         srv_respond_error(c, 429, "busy", "The server is busy and its queue is full.", "Try again after a moment.");
         return;
@@ -648,17 +744,22 @@ static void chat(api *a, srv_conn *c, const srv_request *r) {
     snprintf(j->msg.id, sizeof j->msg.id, "msg_%llx%08llx", (unsigned long long)a->started, a->count);
     snprintf(j->model, sizeof j->model, "sluice%s%.80s", req->engine.preset ? ":" : "",
              req->engine.preset ? req->engine.preset : "");
-    if (a->running) {
-        if (a->tail)
-            a->tail->next = j;
-        else
-            a->head = j;
-        a->tail = j;
-        a->n_queue++;
-        srv_on_close(c, job_closed, j);
-    } else if (!run(a, j)) {
-        srv_on_close(c, job_closed, j);
+    // every request is tokenized at once, beside the running turn; its turn starts when the slot is free and its tokens are here
+    j->tok_id = ++a->count;
+    if (engine_tokenize(a->e, &req->engine, j->tok_id)) {
+        srv_respond_error(c, 500, "server_error", "The engine did not take the request.", "See the server's log.");
+        job_free(j);
+        return;
     }
+    j->tok = 1;
+    a->n_tokenizing++;
+    if (a->tail)
+        a->tail->next = j;
+    else
+        a->head = j;
+    a->tail = j;
+    a->n_queue++;
+    srv_on_close(c, job_closed, j);
 }
 
 // ---- status and models
@@ -666,7 +767,7 @@ static void chat(api *a, srv_conn *c, const srv_request *r) {
 static const char *state_name(const api *a, engine_state s) {
     if (s == ENG_STARTING) return "starting";
     if (s == ENG_LOADING) return "loading";
-    if (a->running) return "busy";
+    if (a->running || a->n_queue) return "busy";
     return s == ENG_CACHE_RELEASED ? "cache_released" : "ready";
 }
 
@@ -806,7 +907,7 @@ static void health(api *a, srv_conn *c) {
         srv_respond_error(c, 503, "loading", "The model is not loaded yet.", "Wait and try again.");
         return;
     }
-    const char *body = a->running ? "{\"status\":\"ok\",\"state\":\"busy\"}" : "{\"status\":\"ok\",\"state\":\"ready\"}";
+    const char *body = a->running || a->n_queue ? "{\"status\":\"ok\",\"state\":\"busy\"}" : "{\"status\":\"ok\",\"state\":\"ready\"}";
     srv_respond(c, 200, "application/json", NULL, body, strlen(body));
 }
 
@@ -1045,6 +1146,7 @@ api *api_create(engine *e, int queue) {
     if (!a) return NULL;
     a->e = e;
     a->max_queue = queue;
+    a->max_prompt_bytes = API_DEFAULT_PROMPT_BYTES;
     a->started = (long long)time(NULL);
     a->log = stderr;
     return a;
@@ -1052,10 +1154,20 @@ api *api_create(engine *e, int queue) {
 
 void api_set_log(api *a, FILE *log) { a->log = log; }
 
+void api_set_limits(api *a, long long max_prompt_bytes, long long max_prompt_tokens) {
+    a->max_prompt_bytes = max_prompt_bytes > 0 ? max_prompt_bytes : API_DEFAULT_PROMPT_BYTES;
+    a->max_prompt_tokens = max_prompt_tokens > 0 ? max_prompt_tokens : 0;
+}
+
 void api_destroy(api *a) {
     if (!a) return;
     prefix_clear(&a->slot);
     job_free(a->running);
+    while (a->orphans) {
+        job *next = a->orphans->next;
+        job_free(a->orphans);
+        a->orphans = next;
+    }
     while (a->head) {
         job *next = a->head->next;
         job_free(a->head);

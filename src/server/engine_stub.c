@@ -60,6 +60,8 @@ typedef struct count {
     int tokens;  // an ENG_TOKENS is wanted, not an ENG_COUNT
 } count;
 
+#define STUB_TOKENIZERS 4  // a pool: the tokenizations run beside each other and beside a turn (engine.h)
+
 typedef struct node {
     struct node *next;
     engine_event ev;
@@ -73,9 +75,9 @@ struct engine {
     engine_stub_options opt;
     engine_trim trim;
     int max_points;
-    pthread_t worker, counter, tokenizer;
+    pthread_t worker, counter, tokenizer[STUB_TOKENIZERS];
     count *counts, *last_count;  // waiting for the counter thread
-    count *toks, *last_tok;      // waiting for the tokenizer thread: a slow count must not hold up the next turn's tokens
+    count *toks, *last_tok;      // waiting for the tokenizer threads: neither a turn nor a count nor a slow tokenization holds up another tokenization
     int end_waiting;             // a turn's last event has not been taken
     pthread_mutex_t lock;
     pthread_cond_t wake;
@@ -482,7 +484,7 @@ static void state_key(engine *e, const engine_request *r, char *key, size_t n) {
     snprintf(key, n, "stub;adapters=%s%s%s", r->adapters ? r->adapters : "", *extra ? ";" : "", extra);
 }
 
-// counts, and (on a thread of their own) tokenizations, each in the order they were asked for
+// counts (one thread, in the order they were asked for) and tokenizations (a pool of STUB_TOKENIZERS threads: a slow one does not hold up another)
 static void *queue_work(engine *e, int tokens) {
     count **q = tokens ? &e->toks : &e->counts;
     pthread_mutex_lock(&e->lock);
@@ -494,6 +496,8 @@ static void *queue_work(engine *e, int tokens) {
         pthread_mutex_unlock(&e->lock);
 
         const char *msg = last_user(c->r), *w = tokens ? strstr(msg, "stub:slow_tokenize=") : strstr(msg, "stub:slow_count=");
+        // a line when the work begins: a test sees whether a request that the server should have refused reached the tokenizer
+        if (e->opt.log) fprintf(e->opt.log, "%s %.100s\n", tokens ? "tokenize" : "count", msg);
         long long end = now_ms() + (w ? atoi(w + (tokens ? 19 : 16)) : 0);
         struct timespec t = {.tv_sec = (time_t)(end / 1000), .tv_nsec = (long)(end % 1000) * 1000000};
         pthread_mutex_lock(&e->lock);
@@ -697,7 +701,8 @@ engine *engine_stub_create(const engine_stub_options *opt) {
         return NULL;
     }
     if (pthread_create(&e->counter, NULL, count_work, e)) abort();  // a test engine
-    if (pthread_create(&e->tokenizer, NULL, tokenize_work, e)) abort();
+    for (int i = 0; i < STUB_TOKENIZERS; i++)
+        if (pthread_create(&e->tokenizer[i], NULL, tokenize_work, e)) abort();
     return e;
 }
 
@@ -834,7 +839,7 @@ void engine_destroy(engine *e) {
     pthread_mutex_unlock(&e->lock);
     pthread_join(e->worker, NULL);
     pthread_join(e->counter, NULL);
-    pthread_join(e->tokenizer, NULL);
+    for (int i = 0; i < STUB_TOKENIZERS; i++) pthread_join(e->tokenizer[i], NULL);
     while (e->toks) {
         count *next = e->toks->next;
         free(e->toks);
