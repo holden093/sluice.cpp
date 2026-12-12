@@ -471,7 +471,7 @@ GSQ against Unsloth, with two uncertainties of the difference (the two ± added 
 | prose | GSQ worse (0.118 against 0.070) | equal within uncertainty (1.023 against 1.007) | GSQ worse (86.9% against 89.6%) |
 | code | GSQ worse (0.062 against 0.035) | equal within uncertainty (1.007 against 0.997) | equal within uncertainty (94.6% against 95.1%) |
 
-On 2026-12-07 the GSQ file was dropped from the supported files; this comparison stays as the record of why.
+On 2026-12-07 the GSQ file of this comparison was dropped from the supported files; this comparison stays as the record of why. DASLab's GSQ-RCO IQ3_XXS and IQ3_S files (Hub revision 5ad37d06) are supported files again since 2026-12-11 (CPU path, Q4.12k-b1; the GPU after Q4.12k-b2): [supported files](models/supported-files.md).
 
 ### Qwen4 n-gram table: IQ4_NL against BF16 (Q4.8c)
 

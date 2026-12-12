@@ -45,6 +45,7 @@ static void q8_decode(const char *spec);
 static const struct { const char *name; void (*fn)(const char *); } cases[] = {{"open_only", open_only}, {"load_model", load_model}, {"load_model_mtp", load_model_mtp}, {"open_spec", open_spec}, {"check_spec", check_spec}, {"q8_decode", q8_decode}, {"table_rows", table_rows}, {"mixed_run", mixed_run}, {"dump_run", dump_run}, {"eof_experts", eof_experts}, {"table_load", table_load}};
 
 // Runs fn in a child; returns the exit status and the child's stderr (at most cap bytes) in out.
+static const char *self_path; // argv[0], for the child of in_child under an emulator
 static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t cap) {
     int fds[2];
     assert(pipe(fds) == 0);
@@ -57,6 +58,22 @@ static int in_child(void (*fn)(const char *), const char *arg, char *out, size_t
         // makes the parent's exit abort (the driver's destructor). main() runs the case named by --case.
         for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
             if (cases[i].fn == fn) {
+                // SLUICE_TEST_EMULATOR (docs/dev/build.md: sde64 -lnl --) puts the emulator in front of the child, for a machine without AVX-VNNI-INT8: under it /proc/self/exe is the emulator's own file
+                const char *emu = getenv("SLUICE_TEST_EMULATOR");
+                if (emu && *emu) {
+                    char line[400], *words[20], *save = NULL, self[PATH_MAX];
+                    snprintf(line, sizeof line, "%s", emu);
+                    int n = 0;
+                    for (char *w = strtok_r(line, " ", &save); w && n < 12; w = strtok_r(NULL, " ", &save)) words[n++] = w;
+                    if (!realpath(self_path, self)) _exit(127);
+                    words[n++] = self;
+                    words[n++] = (char *)"--case";
+                    words[n++] = (char *)cases[i].name;
+                    words[n++] = (char *)arg;
+                    words[n] = NULL;
+                    execvp(words[0], words);
+                    _exit(127);
+                }
                 execl("/proc/self/exe", "test_q4_loader", "--case", cases[i].name, arg, (char *)NULL);
                 _exit(127);
             }
@@ -308,6 +325,7 @@ static void sparse(const char *header, const char *dst, off_t size) {
 static void real_headers(const char *dir, const char *workdir, char *out, size_t cap) {
     static const struct { const char *hdr, *name; off_t size; } files[] = {
         {"gsq-iq3xxs-part1.hdr", "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15537914144ll},
+        {"gsq-iq3s-part1.hdr", "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16613949728ll},
         {"unsloth-q8kxl-part1.hdr", "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40530169952ll},
         {"unsloth-iq4xs-part1.hdr", "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20516282464ll},
         {"unsloth-iq4xs-part2.hdr", "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", 11520258240ll},
@@ -321,13 +339,15 @@ static void real_headers(const char *dir, const char *workdir, char *out, size_t
         snprintf(d, sizeof d, "%s/%s", workdir, files[i].name);
         sparse(h, d, files[i].size);
     }
-    const char *gsq = files[0].name, *xl = files[1].name, *iq4 = files[2].name;
-    const char *tb_un = files[4].name, *tb_bf = files[5].name, *tb_q8 = files[6].name;
+    const char *gsq = files[0].name, *gsq3s = files[1].name, *xl = files[2].name, *iq4 = files[3].name;
+    const char *tb_un = files[5].name, *tb_bf = files[6].name, *tb_q8 = files[7].name;
     const struct { const char *what, *model, *table; int rc; const char *msg; } cases_[] = {
         // the GSQ-RCO file: with any of the three tables the n-gram table is accepted and the check goes on to the types of the weights (Q4.12k-b); without one it says how to give it
-        {"GSQ IQ3_XXS with Unsloth's BF16 engram file", gsq, tb_un, 1, "blk.0.ffn_gate_exps.weight has weight type IQ2_XXS (16)"},
-        {"GSQ IQ3_XXS with DASLab's BF16 table (a part 2 header)", gsq, tb_bf, 1, "blk.0.ffn_gate_exps.weight has weight type IQ2_XXS (16)"},
-        {"GSQ IQ3_XXS with DASLab's Q8_0 table (a part 2 header)", gsq, tb_q8, 1, "blk.0.ffn_gate_exps.weight has weight type IQ2_XXS (16)"},
+        {"GSQ IQ3_XXS with Unsloth's BF16 engram file", gsq, tb_un, 0, "check ok"},
+        {"GSQ IQ3_XXS with DASLab's BF16 table (a part 2 header)", gsq, tb_bf, 0, "check ok"},
+        {"GSQ IQ3_XXS with DASLab's Q8_0 table (a part 2 header)", gsq, tb_q8, 0, "check ok"},
+        {"GSQ IQ3_S with DASLab's Q8_0 table (a part 2 header)", gsq3s, tb_q8, 0, "check ok"},
+        {"GSQ IQ3_S with DASLab's BF16 table (a part 2 header)", gsq3s, tb_bf, 0, "check ok"},
         {"GSQ IQ3_XXS without a table", gsq, NULL, 1, "--ngram-table"},
         // the files that are supported today, unchanged
         {"Unsloth UD-Q8_K_XL with Unsloth's BF16 table", xl, tb_un, 0, "check ok"},
@@ -518,6 +538,7 @@ static void check_remove_large(void) {
 }
 
 int main(int argc, char **argv) {
+    self_path = argv[0];
     if (argc == 4 && !strcmp(argv[1], "--case")) { // a child of in_child
         for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
             if (!strcmp(cases[i].name, argv[2])) { cases[i].fn(argv[3]); _exit(0); }
@@ -647,17 +668,25 @@ int main(int argc, char **argv) {
 
     // ---- weight types that no supported file uses are refused, with the list of supported files named
     broken("an expert type in a dense matrix", (q4opts){.low_dense = 1}, NULL, "ffn_gate_shexp.weight has weight type IQ2_S (22)");
-    broken("low-bit experts", (q4opts){.old_types = 1}, NULL, "blk.0.ffn_gate_exps.weight has weight type IQ2_S (22)");
-    broken("IQ3_S experts", (q4opts){.old_types = 2}, NULL, "blk.0.ffn_gate_exps.weight has weight type IQ3_S (21)");
-    broken("a Q4_K attention query", (q4opts){.old_types = 3}, NULL, "blk.3.attn_q.weight has weight type Q4_K (12)");
-    broken("a Q4_K shared expert in the MTP block", (q4opts){.old_types = 4}, NULL, "blk.4.ffn_gate_shexp.weight has weight type Q4_K (12)");
-    broken("low-bit experts name the supported files", (q4opts){.old_types = 1}, NULL, "docs/models/supported-files.md");
+    broken("Q3_K experts", (q4opts){.old_types = 1}, NULL, "blk.0.ffn_gate_exps.weight has weight type Q3_K (11)");
+    broken("IQ4_NL experts", (q4opts){.old_types = 2}, NULL, "blk.0.ffn_gate_exps.weight has weight type IQ4_NL (20)");
+    broken("an IQ2_S attention query", (q4opts){.old_types = 3}, NULL, "blk.3.attn_q.weight has weight type IQ2_S (22)");
+    broken("an IQ2_S shared expert in the MTP block", (q4opts){.old_types = 4}, NULL, "blk.4.ffn_gate_shexp.weight has weight type IQ2_S (22)");
+    broken("a refused type names the supported files", (q4opts){.old_types = 1}, NULL, "docs/models/supported-files.md");
     // a type that the supported files use elsewhere is refused where none of them has it
     broken("Q4_K beta-alpha", (q4opts){.wrong_role = 1}, NULL, "ssm_beta_alpha.weight has weight type Q4_K (12)");
-    broken("Q4_K shared expert in the trunk", (q4opts){.wrong_role = 2}, NULL, "blk.1.ffn_gate_shexp.weight has weight type Q4_K (12)");
+    broken("IQ4_NL shared expert in the trunk", (q4opts){.wrong_role = 2}, NULL, "blk.1.ffn_gate_shexp.weight has weight type IQ4_NL (20)");
     broken("BF16 experts in a trunk layer", (q4opts){.bf16_expert = 1}, NULL, "blk.1.ffn_gate_exps.weight has weight type BF16 (30)");
-    broken("IQ4_XS attention keys", (q4opts){.wrong_role = 4}, NULL, "blk.3.attn_k.weight has weight type IQ4_XS (23)");
-    broken("IQ4_XS shared expert in the MTP block", (q4opts){.wrong_role = 5}, NULL, "blk.4.ffn_gate_shexp.weight has weight type IQ4_XS (23)");
+    broken("IQ4_NL attention keys", (q4opts){.wrong_role = 4}, NULL, "blk.3.attn_k.weight has weight type IQ4_NL (20)");
+    broken("IQ4_NL shared expert in the MTP block", (q4opts){.wrong_role = 5}, NULL, "blk.4.ffn_gate_shexp.weight has weight type IQ4_NL (20)");
+    // Q4.12k-b1: the types of the GSQ-RCO files are accepted: IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_S, IQ1_M and Q4_K experts; IQ4_XS and Q4_K dense matrices (not beta-alpha, above); a decode runs
+    {
+        q4write(work, "daslab", &(q4opts){.mixed = 1, .daslab = 1}, path, NULL);
+        const int ok = checked(path, err, sizeof err);
+        CHECK(ok, "the descriptor refuses the GSQ-RCO types: %s", err);
+        const int rc = in_child(mixed_run, path, out, sizeof out);
+        CHECK(rc == 0 && strstr(out, "mixed run ok"), "the GSQ-RCO types model: %d %s", rc, out);
+    }
     {
         q4write(work, "mixed", &(q4opts){.mixed = 1}, path, NULL);
         const int ok = checked(path, err, sizeof err);

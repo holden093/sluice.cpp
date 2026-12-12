@@ -17,6 +17,8 @@
 #include "quant_iq1s.h"
 #include "sycl/qdecode.h"
 #include "qdecode_exact.h"
+#include "lowiq_batch_model.h"
+#include "lowiq_shapes.h"
 
 static const qd_tables TB = {ksigns_iq2xs, iq2xxs_grid, iq2xs_grid, iq2s_grid, iq1s_grid, iq3xxs_grid, iq3s_grid};
 static int failures;
@@ -111,7 +113,7 @@ int main(int argc, char **argv) {
     FILE *f = fopen(argv[1], "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", argv[1]); return 2; }
     check_f16();
-    int records[32] = {0}, n = 0, split_diff = 0, exact_skipped = 0;
+    int records[32] = {0}, n = 0, split_diff = 0, exact_skipped = 0, batch_skipped = 0, batch_n = 0, batch_split = 0;
     uint8_t tb;
     while (fread(&tb, 1, 1, f) == 1) {
         const int type = tb, bs = qd_block_bytes(type);
@@ -149,6 +151,12 @@ int main(int argc, char **argv) {
             const int ex = qx_check_sub(type, &o, a + 32 * s, y + 32 * s);
             CHECK(ex != 1, "record %d (%d) sub %d: the dpas model (%s) differs from the exact dot of the decoded weights", n, type, s, qd_split16(type) ? "two dpas" : "one dpas");
             exact_skipped += ex == 2;
+            // the batch kernels' accumulation per sub-block (src/sycl/two_scale.h, the function the kernels call), against the same exact dot (Q4.12k-b1 round 3)
+            const int bm = lowiq_batch_sub(type, &o, a + 32 * s, y + 32 * s);
+            CHECK(bm != 1, "record %d (%d) sub %d: the batch kernels' accumulation (%s) differs from the exact dot of the decoded weights", n, type, s, two_scale_type((uint32_t)type) ? "two steps" : "one step");
+            batch_skipped += bm == 2;
+            batch_n += bm != 3;
+            batch_split += bm != 3 && two_scale_type((uint32_t)type) && o.isc[0] != o.isc[1];
             split_diff += qd_split16(type) && o.isc[0] != o.isc[1];
         }
         const uint64_t h = fnv(y, 256);
@@ -166,8 +174,14 @@ int main(int argc, char **argv) {
     check_rows(n);
     CHECK(split_diff >= 100, "only %d sub-blocks of the per-16 types have different scales in their halves", split_diff);
     CHECK(exact_skipped == 0, "%d sub-blocks were not representable in the exact model", exact_skipped);
+    CHECK(batch_skipped == 0, "%d sub-blocks were not representable in the batch kernels' model", batch_skipped);
+    CHECK(batch_split >= 100, "only %d sub-blocks with different half scales went through the batch kernels' two-step model", batch_split);
+    // the shapes of the GPU check of the low-bit IQ kernels obey their rule (tests/lowiq_shapes.h)
+    static const int LOWIQ_TYPES[5] = {QD_IQ3_XXS, QD_IQ2_XXS, QD_IQ2_XS, QD_IQ2_S, QD_IQ1_M};
+    for (int t = 0; t < 5; t++)
+        for (int k = 0; k < 3; k++) CHECK(lowiq_row_ok(LOWIQ_TYPES[t], LOWIQ_SHAPES[k].n_in), "check_lowiq shape %d x %d: a row of type %d is not a multiple of 4 bytes (or n_in not a multiple of 64)", LOWIQ_SHAPES[k].n_in, LOWIQ_SHAPES[k].rows, LOWIQ_TYPES[t]);
     static const int ALL[8] = {QD_Q4_K, QD_IQ3_S, QD_IQ3_XXS, QD_IQ2_S, QD_IQ2_XS, QD_IQ2_XXS, QD_IQ1_M, QD_IQ1_S};
     for (int i = 0; i < 8; i++) CHECK(records[ALL[i]] >= 10, "type %d has %d records", ALL[i], records[ALL[i]]);
-    printf("%d records, %d sub-blocks with different half scales, %d failures\n", n, split_diff, failures);
+    printf("%d records, %d sub-blocks with different half scales (%d of %d through the batch kernels' model), %d failures\n", n, split_diff, batch_split, batch_n, failures);
     return failures ? 1 : 0;
 }

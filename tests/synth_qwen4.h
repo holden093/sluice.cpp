@@ -42,6 +42,7 @@ SQ size_t q4row(int type, int64_t n) {
         case 0: return (size_t)n * 4;
         case 1: return (size_t)n * 2;
         case 8: return (size_t)(n / 32) * 34;
+        case 11: return (size_t)(n / 256) * 110;
         case 12: return (size_t)(n / 256) * 144;
         case 13: return (size_t)(n / 256) * 176;
         case 14: return (size_t)(n / 256) * 210;
@@ -74,7 +75,8 @@ typedef struct {
     int ple_row_kv;         // when set: embedding_length_per_layer_input is written as this value instead of the row of the table
     int wrong_weight_type;  // 1: blk.1.ffn_gate_shexp.weight is F32, a type no weight matrix of the model uses
     int mixed;              // 1: a different expert type pair in every layer (so the layers' slot sizes differ) and BF16 where the loader takes it (embedding, n-gram tensors, keys, values)
-    int old_types;          // a type only the dropped GSQ file used: 1: blk.0 gate experts IQ2_S; 2: IQ3_S; 3: blk.3.attn_q Q4_K; 4: blk.4 (MTP) ffn_gate_shexp Q4_K
+    int old_types;          // a type that no supported file has in that role: 1: blk.0 gate experts Q3_K; 2: IQ4_NL; 3: blk.3.attn_q IQ2_S; 4: blk.4 (MTP) ffn_gate_shexp IQ2_S
+    int daslab;             // 1 (with mixed): the types of the GSQ-RCO files (Q4.12k-b1): IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_S, IQ1_M and Q4_K experts, IQ4_XS and Q4_K dense matrices
     int spread;             // 1: three files as ggml-org's Q8_0 splits it: part 1 without tensors, the tensors (and the experts of one layer) over parts 2 and 3, the table in part 2
     int bf16;               // 1: the types of Unsloth's UD-Q8_K_XL: BF16 dense matrices (trunk and MTP), Q8_0 experts, BF16 experts in the MTP block, Q8_0 embedding and output
     int single;             // 1: one file, the n-gram table inside it (antirez's layout)
@@ -82,7 +84,7 @@ typedef struct {
     int nl_output;          // 1: output.weight is IQ4_NL
     int bf16_expert;        // 1: blk.1.ffn_gate_exps (a trunk layer) is BF16
     int low_dense;          // 1: blk.1.ffn_gate_shexp.weight is IQ2_S, an expert type in a dense matrix
-    int wrong_role;         // 1: blk.1.ssm_beta_alpha is Q4_K; 2: blk.1.ffn_gate_shexp is Q4_K (only the MTP block's is); 3: blk.1.hc_attn_up is BF16; 4: blk.3.attn_k is IQ4_XS; 5: blk.4 (MTP) ffn_gate_shexp is IQ4_XS
+    int wrong_role;         // 1: blk.1.ssm_beta_alpha is Q4_K; 2: blk.1.ffn_gate_shexp is IQ4_NL; 3: blk.1.hc_attn_up is BF16; 4: blk.3.attn_k is IQ4_NL; 5: blk.4 (MTP) ffn_gate_shexp is IQ4_NL
 } q4opts;
 
 typedef struct { char name[96]; int ne[4]; int nd; int type; uint64_t off; size_t size; int part; } q4t;
@@ -122,6 +124,7 @@ SQ void q4layer(q4model *m, int il, const q4opts *o, int is_attn, int has_idx, i
     char n[96];
     // gate and up experts of the mixed file: a different pair in every layer
     static const int mix_gate[Q4S_BLOCKS] = {12, 13, 14, 8, 12}, mix_up[Q4S_BLOCKS] = {23, 8, 12, 8, 12};
+    static const int das_gate[Q4S_BLOCKS] = {21, 18, 16, 22, 12}; // gate and up of the experts, per layer; the last is the MTP block (the down matrices stay Q8_0: their rows are 32 values here)
 #define G(plain, mixed_type) (o->mixed ? (mixed_type) : (plain))
 #define NM(fmt) (snprintf(n, sizeof n, "blk.%d." fmt, il), n)
     const int hcd = Q4S_HC * Q4S_E;
@@ -133,16 +136,16 @@ SQ void q4layer(q4model *m, int il, const q4opts *o, int is_attn, int has_idx, i
     q4add(m, NM("hc_ffn_up.weight"), 14, 2, Q4S_R, hcd, 0, 0);
     if (!(il == 2 && o->drop_tensor)) q4add(m, NM("ffn_gate_inp.weight"), 0, 2, Q4S_E, Q4S_NE, 0, 0);
     q4add(m, NM("ffn_gate_inp_shexp.weight"), 0, 1, Q4S_E, 0, 0, 0);
-    q4add(m, NM("ffn_gate_exps.weight"), (il == 0 && o->old_types == 1) ? 22 : (il == 0 && o->old_types == 2) ? 21 : (il == 1 && o->bf16_expert) ? 30 : o->bf16 ? (mtp ? 30 : 8) : G(23, mix_gate[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
-    q4add(m, NM("ffn_up_exps.weight"), o->bf16 ? (mtp ? 30 : 8) : G(23, mix_up[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
+    q4add(m, NM("ffn_gate_exps.weight"), (il == 0 && o->old_types == 1) ? 11 : (il == 0 && o->old_types == 2) ? 20 : (il == 1 && o->bf16_expert) ? 30 : o->bf16 ? (mtp ? 30 : 8) : o->daslab ? das_gate[il] : G(23, mix_gate[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
+    q4add(m, NM("ffn_up_exps.weight"), o->bf16 ? (mtp ? 30 : 8) : o->daslab ? das_gate[il] : G(23, mix_up[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
     q4add(m, NM("ffn_down_exps.weight"), (o->bf16 && mtp) ? 30 : 8, 3, Q4S_FF, Q4S_E, Q4S_NE, 0);
-    q4add(m, NM("ffn_gate_shexp.weight"), (il == 1 && o->wrong_weight_type) ? 0 : (il == 1 && o->low_dense) ? 22 : (mtp && o->old_types == 4) ? 12 : (il == 1 && o->wrong_role == 2) ? 12 : (mtp && o->wrong_role == 5) ? 23 : 8, 2, Q4S_E, Q4S_FF, 0, 0);
+    q4add(m, NM("ffn_gate_shexp.weight"), (il == 1 && o->wrong_weight_type) ? 0 : (il == 1 && o->low_dense) ? 22 : (mtp && o->old_types == 4) ? 22 : (il == 1 && o->wrong_role == 2) ? 20 : (mtp && o->wrong_role == 5) ? 20 : o->daslab ? 12 : 8, 2, Q4S_E, Q4S_FF, 0, 0);
     q4add(m, NM("ffn_up_shexp.weight"), 8, 2, Q4S_E, Q4S_FF, 0, 0);
     q4add(m, NM("ffn_down_shexp.weight"), 8, 2, Q4S_FF, Q4S_E, 0, 0);
     if (is_attn) {
         const int qd = Q4S_HD * Q4S_HEADS, kd = Q4S_HD * Q4S_HKV;
-        q4add(m, NM("attn_q.weight"), (il == 3 && o->old_types == 3) ? 12 : 13, 2, Q4S_E, 2 * qd, 0, 0);
-        q4add(m, NM("attn_k.weight"), (il == 3 && o->wrong_role == 4) ? 23 : mtp ? 8 : G(8, 30), 2, Q4S_E, kd, 0, 0);
+        q4add(m, NM("attn_q.weight"), (il == 3 && o->old_types == 3) ? 22 : o->daslab ? 23 : 13, 2, Q4S_E, 2 * qd, 0, 0);
+        q4add(m, NM("attn_k.weight"), (il == 3 && o->wrong_role == 4) ? 20 : o->daslab ? 12 : mtp ? 8 : G(8, 30), 2, Q4S_E, kd, 0, 0);
         q4add(m, NM("attn_v.weight"), mtp ? 8 : G(8, 30), 2, Q4S_E, kd, 0, 0);
         q4add(m, NM("attn_output.weight"), 8, 2, qd, Q4S_E, 0, 0);
         q4add(m, NM("attn_q_norm.weight"), 0, 1, Q4S_HD, 0, 0, 0);

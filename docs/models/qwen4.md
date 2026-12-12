@@ -15,7 +15,7 @@ In the config file the files answer to different `[model NAME]` names: antirez's
 
 The two Q8_0 files are larger than the 32 GiB of memory: sluice streams their routed experts from the SSD, as for the other files. On the CPU they generate about 6 tok/s against 9 to 10 for UD-IQ4_XS (results, "Qwen4 Q8_0 files on the CPU").
 
-The GSQ-RCO IQ3_S file is no longer supported (2026-12-07): the loader refuses it ([supported files](supported-files.md#no-longer-supported)).
+- **DASLab GSQ-RCO IQ3_XXS and IQ3_S** (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`, 15.5 and 16.6 GB, revision 5ad37d06): the routed experts are a mix of IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS and IQ1_M by layer, the dense matrices Q8_0, Q4_K, IQ4_XS and BF16, the MTP block Q4_K. **CPU supported (Q4.12k-b1; its runs on carl used DASLab's Q8_0 n-gram table because the BF16 one did not fit the disk; the laptop's b2 uses the BF16 table, the supported default, and records its own floors), GPU after Q4.12k-b2**: the GPU still refuses them (the check is `expert_refusal` in `src/sycl/gpu_sycl.cpp`) until the kernels for the low-bit types, written and compiled but not run on a GPU in b1, have been checked. They have no part 2: use a DASLab table with `--ngram-table` ([supported files](supported-files.md)). Checked on the CPU against llama.cpp on 19 prompt tokens and 6 generated ones: the same top token at all 7 positions on both files, IQ3_S passing every limit of the Qwen4 rule, IQ3_XXS passing the output limits and missing two per-layer limits of the first 16 layers by a small factor (reported as pending the floors that b2 records with the BF16 table; the rule 5(a) evidence says no operator is wrong) (docs/dev/testing.md, "Low-bit IQ experts").
 
 ## What works
 

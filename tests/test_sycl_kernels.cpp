@@ -28,6 +28,7 @@ extern "C" {
 }
 #include "sycl/sycl_kernels.h"
 #include "sycl/sycl_mem.h"
+#include "lowiq_shapes.h" // Q4.12k-b1 round 3: the check_lowiq shapes and their rule
 
 struct check_diff { double max_abs, max_ref; };
 
@@ -110,6 +111,11 @@ static const char *type_name(uint32_t t) {
         case T_IQ3_S: return "iq3_s";
         case T_IQ4_XS: return "iq4_xs";
         case T_Q6_K: return "q6_k";
+        case T_IQ3_XXS: return "iq3_xxs"; // Q4.12k-b1: the low-bit IQ types (hook of the test)
+        case T_IQ2_XXS: return "iq2_xxs";
+        case T_IQ2_XS: return "iq2_xs";
+        case T_IQ2_S: return "iq2_s";
+        case T_IQ1_M: return "iq1_m";
     }
     return "?";
 }
@@ -943,9 +949,13 @@ static uint8_t *random_weights(uint32_t type, int n_in, int rows, unsigned seed)
     } else if (type == T_BF16) {
         for (size_t i = 0; i < bytes / 2; i++) ((uint16_t *)w)[i] = (uint16_t)((rand_r(&seed) & 1 ? 0x8000 : 0) | (0x3c00 + rand_r(&seed) % 0x0300));
     } else {
-        const size_t blk = type == T_Q8_0 ? 34 : type == T_Q6_K ? 210 : type == T_IQ3_S ? 110 : type == T_IQ4_XS ? 136 : type == T_Q4_K ? 144 : 176;
+        const size_t blk = type == T_Q8_0 ? 34 : type == T_Q6_K ? 210 : type == T_IQ3_S ? 110 : type == T_IQ4_XS ? 136 : type == T_Q4_K ? 144 : type == T_IQ3_XXS ? 98 : type == T_IQ2_XXS ? 66 : type == T_IQ2_XS ? 74 : type == T_IQ2_S ? 82 : type == T_IQ1_M ? 56 : 176;
         for (size_t at = 0; at + blk <= bytes; at += blk) {
             const uint16_t d = small(), dmin = small();
+            if (type == T_IQ1_M) { // the half d is spread over the top nibbles of the four 16-bit scale words at byte 48 (qdecode.h)
+                for (int k = 0; k < 4; k++) w[at + 48 + 2 * k + 1] = (uint8_t)((w[at + 48 + 2 * k + 1] & 0x0f) | (((d >> (4 * k)) & 15u) << 4));
+                continue;
+            }
             memcpy(w + at + (type == T_Q6_K ? 208 : 0), &d, 2);
             if (type == T_Q4_K || type == T_Q5_K) memcpy(w + at + 2, &dmin, 2);
         }
@@ -978,6 +988,32 @@ static int check_row_lengths(const bigbufs &bb) {
         ok &= check_experts(bb, what, type, 256, 261, 4, w, few, 11);
         for (int e = 0; e < 4; e++) sy_free((void *)w[e]);
     }
+    return ok;
+}
+
+// ---- Q4.12k-b1: the routed-expert kernels of the low-bit IQ types (IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M) against the CPU's dots, on random blocks: sk_mm_experts and every batch configuration of
+// the type (check_experts), and the few-member kernel (members 1 to 3 a tile). UNVERIFIED ON THE GPU until Q4.12k-b2 (it was written and compiled on a machine without one). SYCL_LOWIQ=1 runs
+// it first and alone (SYCL_LOWIQ_ONLY=1); the real blocks of both DASLab files are the next step of the test plan (docs/dev/sycl-kernels.md, "Low-bit IQ experts").
+static int check_lowiq(const bigbufs &bb) {
+    int ok = 1;
+    const uint32_t types[] = {T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M};
+    const lowiq_shape *shapes = LOWIQ_SHAPES; // tests/lowiq_shapes.h: n_in a multiple of 512 (a row a multiple of 4 bytes for every type), checked on the host by test_qdecode
+    for (uint32_t type : types)
+        for (int k = 0; k < 3; k++)
+            if (!lowiq_row_ok((int)type, shapes[k].n_in)) die("check_lowiq: shape %d x %d is not legal for type %u", shapes[k].n_in, shapes[k].rows, type);
+    for (uint32_t type : types)
+        for (int k = 0; k < 3; k++) {
+            const lowiq_shape &sh = shapes[k];
+            const void *w[4];
+            for (int e = 0; e < 4; e++) w[e] = random_weights(type, sh.n_in, sh.rows, (unsigned)(type * 31 + sh.n_in + e));
+            const int cnt[4] = {1, 40, 7, 70}, few[4] = {1, 3, 2, 1};
+            char what[96];
+            snprintf(what, sizeof what, "lowiq %s experts %d x %d", type_name(type), sh.n_in, sh.rows);
+            ok &= check_experts(bb, what, type, sh.n_in, sh.rows, 4, w, cnt, 97);
+            snprintf(what, sizeof what, "lowiq %s experts %d x %d, few members", type_name(type), sh.n_in, sh.rows);
+            ok &= check_experts(bb, what, type, sh.n_in, sh.rows, 4, w, few, 11);
+            for (int e = 0; e < 4; e++) sy_free((void *)w[e]);
+        }
     return ok;
 }
 
@@ -3217,6 +3253,11 @@ int main(int argc, char **argv) {
         ok &= check_y5f(m, bb);
         model_free(m);
         gguf_close(g);
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+    if (getenv("SYCL_LOWIQ")) ok &= check_lowiq(bb); // Q4.12k-b1: not run until b2
+    if (getenv("SYCL_LOWIQ_ONLY")) {
         printf("%s\n", ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }
