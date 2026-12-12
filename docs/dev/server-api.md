@@ -1,8 +1,8 @@
 # The sluice server API
 
-**Draft until E7.** E7 is the planned work that adds the server. There is no server program yet, and the model cannot be used over HTTP today. E7 implements this page and can change it. Items marked **proposed** are not decided.
+**Draft until E7.** E7 is the planned work that adds the server. A first `sluice-server` exists ([how to run it](../runbook/server.md)); it has been run only with small test models on the CPU. E7 implements the rest of this page and can change it. Items marked **proposed** are not decided.
 
-One part exists: the [server core](../../src/server/README.md), which runs with a stand-in engine that gives fixed replies. It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue, the API key, and the [Anthropic API](#anthropic-api): `POST /v1/messages`, token counting and the model list. It does not have `/v1/completions`, `/v1/sluice/cancel`, or the options of a server program.
+What exists: the [server core](../../src/server/README.md) and the program that joins it to [the real engine](server.md#the-real-engine). It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue, the API key, and the [Anthropic API](#anthropic-api): `POST /v1/messages`, token counting and the model list. It does not have `/v1/completions` or `/v1/sluice/cancel`.
 
 ## Purpose and scope
 
@@ -11,7 +11,7 @@ This page is the contract between two programs:
 - `sluice-server` keeps one model loaded and answers requests over HTTP. HTTP is the protocol of the web.
 - `sluice-agent` is a coding agent. It sends requests to the server and runs the tools that the model asks for. The server runs no tools.
 
-E7 adds `sluice-server` as a separate program. `sluice` stays as it is. The project name, the `SLUICE_*` settings and `~/.config/sluice` do not change.
+`sluice-server` is a separate program. `sluice` stays as it is. The project name, the `SLUICE_*` settings and `~/.config/sluice` do not change.
 
 The server listens on `127.0.0.1:8080` by default. You can change the host and the port with `--host` and `--port`. `127.0.0.1` is the loopback address: only programs on the same machine can reach it. Another address must be given explicitly.
 
@@ -126,11 +126,11 @@ The server returns thinking text in `reasoning_content`, apart from `content`. I
 
 The model writes a tool call in its own text format. The profile describes that format. The server parses it and returns OpenAI `tool_calls`. Each call has an `id`, `type: "function"`, and `function` with `name` and `arguments`. `arguments` is a string that holds a JSON object.
 
-**Proposed** (it belongs to the adapter for the real model, which is not written yet): the model writes every argument as plain text. The server keeps it as a string when the tool's schema says `string`. Otherwise the server reads it as JSON, and keeps it as a string if that fails. The client must check the arguments before it runs anything.
+The model writes every argument as plain text. The real engine keeps it as a string when the tool's schema says `string`, or gives no `type`. For another `type` it takes the JSON that the text spells, if that is a value of the type, and else keeps the text as a string. The client must check the arguments before it runs anything.
 
 ### Forced calls
 
-For `"required"` and a named function, the engine adapter must force the call. It starts the model's answer with the opening text of a tool call in the model's format, taken from the model profile, and for a named function also with its name. The model then writes the rest. This is the duty of the adapter for the real model, planned for E7. Today only the stand-in engine honours the choice.
+For `"required"` and a named function, the engine adapter must force the call. It starts the model's answer with the opening text of a tool call in the model's format, taken from the model profile, and for a named function also with its name. The model then writes the rest. The adapter for the real model does this ([the real engine](server.md#the-real-engine)), and so does the stand-in engine. A forced call is never part of the thinking: the real engine closes the thinking block before the opening text, so such an answer has no thinking even when thinking is on.
 
 The client runs the tools. It sends the next request with the assistant message and one `tool` message for each call.
 
@@ -158,6 +158,10 @@ One chunk with a tool call:
 `index` numbers the calls of one answer. The first delta of a call has `id`, `type` and `name`. Later deltas of the same call can hold more `arguments` text. Join the pieces in order. The server can also send a whole call in one delta, so a client must accept both.
 
 The stream starts when the first part of the answer exists. An error before that is a normal error answer with its status. If an error happens after the stream starts, the server sends one `data:` line with the error object and ends the stream, without `data: [DONE]`. The server also sends comment lines (they start with `:`) when a stream is silent. A client must skip them.
+
+### The text of an answer
+
+An answer is always valid UTF-8 (the real engine): a sequence of the model's bytes that is not UTF-8, and a NUL byte, arrive as U+FFFD. With `stop`, text that may be the start of a stop string is held back until the text after it decides, so no part of a stop string is ever sent.
 
 ### Finish reasons
 
@@ -367,7 +371,7 @@ The same rules as for the other endpoints apply: the browser rules and the API k
 
 The token counters grow when a request ends. A request that ends with an error adds nothing.
 
-The values come from the engine. Today that is the stand-in engine. The adapter for the real engine will supply them, and can add speeds, the cache hit rate, bytes read from the SSD and memory use.
+The values come from the engine. The real engine gives the model file, the context, the thinking levels, the drafting limit and the restore points; it does not yet give speeds, the expert cache, memory or GPU values, or the counts of guesses.
 
 ## sluice extensions
 
@@ -380,12 +384,12 @@ These endpoints are under `/v1/sluice/`. Other OpenAI-style servers do not have 
 
 The **expert cache** is the memory that holds the most used parts of the model (the experts). The rest stays on the SSD. The server can give this memory back when it is idle, and fill it again later. These are the phases `released` and `growing`.
 
-"Today" means that sluice already has the value, for example in the status bar or in `/stats`. "E7" means that E7 adds it. No field is available over HTTP before E7. A field that has no value is absent.
+"Today" means that sluice already has the value, for example in the status bar or in `/stats`, or that the server gives it. "E7" means that E7 adds it. A field that has no value is absent. `sluice-server` sends today: `api_version`, `state`, `model.file`, `context`, `restore_points`, `thinking`, `drafting` and `queue.waiting`; it does not yet send `model.quantization`, `speed`, `expert_cache`, `memory` or `gpu`, and its `drafting.drafted` and `drafting.accepted` are not counted yet (they read 0).
 
 | Field | Unit | Meaning | When |
 |---|---|---|---|
-| `api_version` | number | Version of this object. | E7 |
-| `state` | text | `starting` (process up, load not begun), `loading`, `ready`, `busy`, or `cache_released` (ready, but the next request first fills the cache again). | E7 |
+| `api_version` | number | Version of this object. | Today (server) |
+| `state` | text | `starting` (process up, load not begun), `loading`, `ready`, `busy`, or `cache_released` (ready, but the next request first fills the cache again). | Today (server) |
 | `model.file` | text | Model file name. | Today |
 | `model.quantization` | text | Number format of the weights. | E7 |
 | `context.used` | tokens | Tokens in the conversation slot: the last prompt and its answer (see Prompt reuse). While a request runs, the engine's own count. | Today |
@@ -409,7 +413,7 @@ The **expert cache** is the memory that holds the most used parts of the model (
 | `thinking.levels` | list | The levels that the model has. | Today |
 | `drafting.max` | tokens | Drafting is on: a small part of the model guesses up to this many tokens ahead. The whole `drafting` object is absent when drafting is off. | Today |
 | `drafting.drafted`, `drafting.accepted` | tokens | Guesses made and guesses that were right, since the server started. | Today (per session) |
-| `queue.waiting` | requests | Requests in the queue. | E7 |
+| `queue.waiting` | requests | Requests in the queue. | Today (server) |
 
 Example:
 

@@ -17,6 +17,9 @@ typedef struct {
     // --- test only (docs/dev/testing.md): they make a model with random weights usable and a turn slow enough to act on
     int test_delay_ms;       // every prompt batch and every generated token waits this long
     int test_ascii_only;     // generation samples only tokens that decode to printable ASCII or a newline (and the stop tokens): random weights then write valid UTF-8
+    const char *test_reply_file; // the answer of every turn is the tokens of this file's text (read at the start of the turn), then the end token; NULL: the model's own. With drafting,
+                                 // the head's proposals are then the script's own tokens, except every third one
+    int test_refuse_reuse;   // every EXTEND and RESTORE starts over (reuse off), cached_tokens 0
 } engine_real_options;
 
 // 0 and *out, or NULL with the reason in err. The model is loaded here (a file that cannot be read is fatal, as on the command line). One slot, one turn at a time, on one worker thread;

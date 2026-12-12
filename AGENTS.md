@@ -16,7 +16,7 @@ Keep steps short: one reviewable change each. Split a step before it grows.
 
 Run `ctest` in the build directory. With `-DSLUICE_TEST_MODEL=<gguf>`, it also runs `tests/verify_reference.sh`.
 
-`doc_links` and `doc_flags` (no model) check that every link and anchor of the tracked Markdown files resolves and that `docs/runbook/` names every `--help` option (and `docs/runbook/settings.md` every config key): a new flag needs its runbook line.
+`doc_links` and `doc_flags` (no model) check that every link and anchor of the tracked Markdown files resolves and that `docs/runbook/` names every `--help` option of `sluice` and `sluice-server` (and `docs/runbook/settings.md` every config key): a new flag needs its runbook line.
 
 Do not expect bit-exact results or tighten the thresholds in `tests/compare_logits.py` without new evidence. Float noise near 1e-7 flips 8-bit quantization rounding, and that grows through the layers. llama.cpp disagrees with itself by the same amount between its tiled and non-tiled kernels. The test measures that noise floor on every run.
 
@@ -62,7 +62,7 @@ Everything an agent must follow without following a link is above; each area's n
 | Tool calling | [docs/dev/tools-calling.md](docs/dev/tools-calling.md) | tools.c: the profile-driven call parser, the four read-only tools and their scope rules, the turn loop in chat.c, approval in the UIs. |
 | Server API | [docs/dev/server-api.md](docs/dev/server-api.md) | draft until E7: the HTTP contract of `sluice-server` and `sluice-agent`, the status extensions, errors, and what to fake on `llama-server` today. |
 | Real engine | [docs/dev/server.md](docs/dev/server.md#the-real-engine) | `bridge/engine_real.c`: `engine.h` on the model (the file that knows both the server and the engine, outside `src/` for the layering rules), `src/engine_open.c` (the entry shared with main.c), the message-list render in chat.c, its tests (`m2_*`). |
-| Server core | [docs/dev/server.md](docs/dev/server.md) | src/server/: the engine-independent HTTP server (OpenAI and Anthropic endpoints, tool calls, prefix reuse), its stand-in engine, its tests, the soak script and its fuzz targets; the real engine joins behind `src/server/engine.h` in M2. |
+| Server core | [docs/dev/server.md](docs/dev/server.md) | src/server/: the engine-independent HTTP server (OpenAI and Anthropic endpoints, tool calls, prefix reuse), its stand-in engine, its tests, the soak script and its fuzz targets; the real engine (`bridge/engine_real.c`) joins behind `src/server/engine.h` in the program `sluice-server` (`bridge/server_main.c`). |
 | Agent | [docs/dev/agent.md](docs/dev/agent.md) | src/agent/: `sluice-agent`, the coding agent that talks to `sluice-server`: client, screen, tools and approvals, sessions, prompts, the task set, and what it reuses from the engine (`tools.c`, `term.c`, `profile.c`). |
 | Fuzzing | [docs/dev/fuzzing.md](docs/dev/fuzzing.md) | the fuzz targets (the engine parsers, the server, the agent's input handling), the replay tests with their reach check, corpora and `set_shares.py`, the findings and the tests that guard their fixes (`bpe_merge_diff`, `gguf_refusals`). |
 | Testing | [docs/dev/testing.md](docs/dev/testing.md) | tests: what the kernel and model tests guard, test hooks and switches, reference tools, mutation tooling, capped scopes. |

@@ -80,9 +80,9 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
         return -1;
     }
     gguf *first = gguf_open_first(path);
-    engine_machine mc = {.n_ctx = o->n_ctx ? o->n_ctx : 32768, .n_ubatch = o->n_ubatch ? o->n_ubatch : 2048, .n_threads = o->n_threads ? o->n_threads : -1, .gpu = o->gpu,
+    engine_machine mc = {.n_ctx = o->n_ctx ? o->n_ctx : 32768, .n_ubatch = o->n_ubatch ? o->n_ubatch : 2048, .n_threads = o->n_threads ? o->n_threads : -1, .gpu = o->device_from_config ? 1 : o->gpu,
                          .ngram_table = o->ngram_table, .restore_points_mib = o->restore_points_mib > 0 ? o->restore_points_mib : o->restore_points_mib < 0 ? 0 : RESTORE_POINTS_MIB_DEFAULT};
-    mc.mgiven = (o->restore_points_mib ? 1u << CK_RESTORE_POINTS_MIB : 0) | (o->n_ctx ? 1u << CK_CTX : 0) | (o->n_ubatch ? 1u << CK_BATCH : 0) | (o->n_threads ? 1u << CK_THREADS : 0) | 1u << CK_DEVICE | (o->ngram_table ? 1u << CK_NGRAM_TABLE : 0);
+    mc.mgiven = (o->restore_points_mib ? 1u << CK_RESTORE_POINTS_MIB : 0) | (o->n_ctx ? 1u << CK_CTX : 0) | (o->n_ubatch ? 1u << CK_BATCH : 0) | (o->n_threads ? 1u << CK_THREADS : 0) | (o->device_from_config ? 0 : 1u << CK_DEVICE) | (o->ngram_table ? 1u << CK_NGRAM_TABLE : 0);
     if (cfg_file) { // the [model NAME] sections apply once the GGUF says which model this is
         char names[3][512];
         const int n_names = profile_model_names(first, names);

@@ -12,6 +12,13 @@ target_include_directories(sluice_engine_real PUBLIC bridge src/server PRIVATE s
 target_compile_options(sluice_engine_real PRIVATE -Wall -Wextra -Wshadow)
 target_link_libraries(sluice_engine_real PUBLIC sluicecore sluice_bridge_vendor Threads::Threads)
 
+# the server program: the API of src/server/ with the real engine (docs/runbook/server.md)
+add_executable(sluice-server bridge/server_main.c src/server/server.c src/server/json.c src/server/request.c src/server/api.c src/server/messages.c src/server/prefix.c)
+target_include_directories(sluice-server PRIVATE src src/server bridge)
+target_compile_options(sluice-server PRIVATE -Wall -Wextra -Wshadow)
+target_link_libraries(sluice-server PRIVATE sluice_engine_real)
+add_test(NAME doc_flags_server COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py $<TARGET_FILE:sluice-server> ${CMAKE_SOURCE_DIR})
+
 # the contract tests against the real engine and the stand-in (one switch), and the concurrency test
 # the contract tests: one source, two engines (the real one, and the stand-in as the control); the symbols of engine.h are in both, so two programs
 add_library(sluice_engine_stub STATIC src/server/engine_stub.c)
@@ -63,4 +70,15 @@ add_test(NAME m2_points COMMAND test_engine_points ${CMAKE_BINARY_DIR}/m2_points
 set_tests_properties(m2_points PROPERTIES TIMEOUT 3600)
 if(SLUICE_TEST_TINY_QWEN4)
     set_tests_properties(m2_points PROPERTIES ENVIRONMENT "SLUICE_TEST_TINY_QWEN4_GGUF=${SLUICE_TEST_TINY_QWEN4}/gguf/tiny-q4k.gguf")
+endif()
+
+# M2p-c: the sluice-server binary over HTTP against the command line (tests/engine_real/test_server_bin.py), with chat.c's own turns as the multi-turn reference
+add_executable(chat_turns tests/engine_real/chat_turns.c)
+target_compile_options(chat_turns PRIVATE -Wall -Wextra)
+target_include_directories(chat_turns PRIVATE src)
+target_link_libraries(chat_turns PRIVATE sluicecore)
+add_test(NAME m2_server_bin COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/engine_real/test_server_bin.py $<TARGET_FILE:sluice-server> $<TARGET_FILE:sluice> $<TARGET_FILE:make_synth> $<TARGET_FILE:chat_turns> ${CMAKE_BINARY_DIR}/m2_server_bin_work)
+set_tests_properties(m2_server_bin PROPERTIES TIMEOUT 3600)
+if(SLUICE_TEST_TINY_QWEN4)
+    set_tests_properties(m2_server_bin PROPERTIES ENVIRONMENT "SLUICE_TEST_TINY_QWEN4_GGUF=${SLUICE_TEST_TINY_QWEN4}/gguf/tiny-q4k.gguf")
 endif()

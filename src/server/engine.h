@@ -1,5 +1,5 @@
-// What the server needs from an engine. engine_stub.c implements it with canned replies; the adapter for the real engine
-// will implement it on chat.c.
+// What the server needs from an engine. engine_stub.c implements it with canned replies (for tests); bridge/engine_real.c implements
+// it on the model (rendering with chat.c), and sluice-server (bridge/server_main.c) runs the server with it.
 //
 // Threads: the engine computes on its own worker thread. Every function here is called by the server's one loop thread,
 // and none of them waits for the worker. The worker hands over its output as events: engine_fd() is readable while events
@@ -16,8 +16,7 @@
 // one: the engine must not serialize them behind one thread. A request that the server has dropped (its client left) still gets its
 // event; the request stays valid until then. THREAD-SAFETY OF THE TOKENIZER: the vocabulary, merges and the pre-tokenizer are read-only
 // after load, and the tokenizer keeps no state between calls (no scratch buffer shared by calls: each call has its own); the real
-// tokenizer (src/tokenizer.c, pretok_*.c) must be checked for this before M2 hands it to a pool, and if it is not, the pool is one
-// thread, which is still off the worker. MEMORY: tokenizing needs about 50 bytes per byte of prompt text (400 MB for 8 MiB, F1-fix-a),
+// tokenizer (src/tokenizer.c, pretok_*.c) was checked for this, and the real engine runs it on a pool of at least two threads. MEMORY: tokenizing needs about 50 bytes per byte of prompt text (400 MB for 8 MiB, F1-fix-a),
 // so one tokenization in flight is bounded by the byte cap of the server (api_set_limits, 4 MiB by default: about 200 MB); the engine
 // bounds its pool by its own memory budget (a pool of two at the default cap is about 400 MB) and may delay a tokenization, never
 // refuse it for a prompt under the cap.
@@ -39,6 +38,8 @@
 //    The thinking setting, the reasoning effort, the system prompt, the tools and the prefill are in the tokens, not in the key. Sampling settings never are.
 //  - Tokenizing and counting run on a pool of at least two threads of the engine, never on the caller's thread and never on the worker that runs a turn; they read only what is fixed at
 //    load and neither wait for a turn nor change it.
+//  - The answer: its bytes are cleaned to UTF-8 (U+FFFD); what may begin a stop string is held back; the calls of the profile's format are parsed (ENG_TOOL_CALL, one event per call, typed by the
+//    request's schemas) and their text never goes out as content; a forced call is rendered after the closed thinking.
 //  - Capability: ENG_TRIM_POINTS for both architectures on the CPU (model_state_save/load restore the whole per-sequence state of qwen35moe and qwen4exp).
 //  - Restore points: one at every turn end of a processed prompt (after each token sequence of the profile's user, assistant and system suffix) and at the end of the prompt, the start
 //    of the answer, within a BYTE budget (config key restore_points_mib, default 512 MiB: as many points as fit; it comes out of the expert cache's configured size; docs/runbook/memory.md). One point is the same size for a model

@@ -38,6 +38,7 @@ typedef struct {
     double flag[PK_N_NUM];
     int n_ctx, n_ubatch, n_threads; // 0: the command line's defaults (32768, 2048, CPU_DEFAULT_THREADS or GPU_DEFAULT_THREADS)
     int gpu;                  // decode on the GPU where the build has one (the command line's default); 0 is --cpu
+    int device_from_config;   // no --cpu/--gpu was given: the config key `device` decides, else the GPU (gpu is then ignored)
     int restore_points_mib;   // the budget of the restore points in MiB; 0: not given (the config key restore_points_mib, else RESTORE_POINTS_MIB_DEFAULT); -1: given as 0 (no points)
 } engine_open_opts;
 

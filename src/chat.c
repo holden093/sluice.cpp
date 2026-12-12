@@ -899,7 +899,7 @@ char *chat_render_messages(const settings *st, const chat_conversation *c, char 
         }
     }
     rb_add(&o, ap);
-    rb_add(&o, think);
+    rb_add(&o, c->force_call ? think_off : think); // a forced call is the answer itself, never part of the thinking
     if (c->force_call) { // the call is forced: the answer starts with the profile's opener of a call (and the function's name)
         rb_add(&o, st->v[PK_TOOL_CALL_OPEN].str);
         rb_add(&o, "\n");

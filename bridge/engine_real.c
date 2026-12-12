@@ -37,6 +37,7 @@ struct qev {
     engine_event ev;
     qev *next;
     char *text, *key, *err_msg;
+    char *tool_id, *tool_name;
     engine_token *tokens, *slot;
     size_t *points;
 };
@@ -58,6 +59,9 @@ struct engine {
     uint64_t model_id, profile_id;
     int cpu_only;
     int think_close, n_eog;
+    int eog_tok;               // a stop token (the end of a scripted reply)
+    uint64_t n_turns;          // worker only: it numbers the tool call ids
+    int *script; int n_script; // worker only: the test reply of the turn
     // the settings of every preset (and the base), resolved at load: a request picks one without resolving anything
     int n_presets;
     char **preset_names;       // NULL-ended copy for engine_presets
@@ -134,6 +138,8 @@ static void qev_free(qev *n) {
     free(n->text);
     free(n->key);
     free(n->err_msg);
+    free(n->tool_id);
+    free(n->tool_name);
     free(n->tokens);
     free(n->slot);
     free(n->points);
@@ -537,65 +543,234 @@ static void piece_event(engine *e, engine_event_type type, const char *s, size_t
     push(e, q);
 }
 
-// the length of the complete UTF-8 characters at the start of s (n bytes): the rest is the start of a character that the next token finishes
-static size_t utf8_complete(const char *s, size_t n) {
-    size_t i = n;
-    int back = 0;
-    while (i > 0 && back < 4 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) { i--; back++; }
-    if (i == 0) return n;
-    const unsigned char c = (unsigned char)s[i - 1];
-    const size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-    return (size_t)back + 1 >= need ? n : i - 1;
-}
-
 // ---- the answer
+//
+// The bytes of the tokens are cleaned to UTF-8 (an invalid sequence becomes U+FFFD, a NUL too), then split: the thinking, up to the profile's thinking close, and the content. The content
+// passes the stop strings (what may begin one is held back) and, with tools, the profile's call parser: the text of a call never goes out as content, the call goes out when it closes.
 
 typedef struct {
     engine *e;
     const engine_request *r;
     int in_think;
-    char carry[16];
+    unsigned char carry[4]; // the start of a character that the next token finishes
     size_t ncarry;
-    char *acc;
-    size_t acc_n, acc_cap;
+    char *all;              // lead (the forced opener and the prefill, which the client does not get back) and then the content
+    size_t n, cap, lead, fed, sent; // fed: what the parser has; sent: what has gone out (or is a call's)
+    tool_parser *tp;        // NULL: no tools
+    yyjson_doc *tools;      // the request's tools, for the types of the arguments
+    int ci, n_calls;        // the next call of the parser to look at; the calls sent
+    int done;               // one_tool_call: the first call closed, the answer ends here
     const char *stop_hit;
 } gen;
 
-// Sends the text of one generated token as reasoning or content. Returns 1 when a stop string ends the answer here: the token must then not stay in the state.
-static int gen_piece(gen *g, int tok) {
-    engine *e = g->e;
-    if (g->in_think && tok == e->think_close) { g->in_think = 0; return 0; } // the tag closes the thinking: it is in neither part
-    char piece[512];
-    const size_t w = tokenizer_decode(e->o.tk, tok, piece, sizeof piece);
-    if (!w) return 0;
-    char buf[560];
-    memcpy(buf, g->carry, g->ncarry);
-    memcpy(buf + g->ncarry, piece, w);
-    const size_t tot = g->ncarry + w, ok = utf8_complete(buf, tot);
-    g->ncarry = tot - ok;
-    memcpy(g->carry, buf + ok, g->ncarry);
-    if (!ok) return 0;
-    if (g->in_think) { piece_event(e, ENG_REASONING, buf, ok); return 0; }
-    if (g->acc_n + ok + 1 > g->acc_cap) { g->acc_cap = (g->acc_n + ok + 1) * 2; g->acc = realloc(g->acc, g->acc_cap); if (!g->acc) die("out of memory"); }
-    memcpy(g->acc + g->acc_n, buf, ok);
-    g->acc_n += ok;
-    g->acc[g->acc_n] = 0;
-    size_t cut = g->acc_n;
-    for (size_t s = 0; s < g->r->n_stop; s++) {
-        const char *f = strstr(g->acc, g->r->stop[s]);
-        if (f && (size_t)(f - g->acc) < cut) { cut = (size_t)(f - g->acc); g->stop_hit = g->r->stop[s]; }
+static void gen_bytes(gen *g, const char *s, size_t n) {
+    if (g->n + n + 1 > g->cap) {
+        g->cap = (g->n + n + 1) * 2;
+        g->all = realloc(g->all, g->cap);
+        if (!g->all) die("out of memory");
     }
-    if (g->stop_hit) { // the answer ends before the stop string: what of this piece lies before it is still sent
-        const size_t before = g->acc_n - ok;
-        if (cut > before) piece_event(e, ENG_CONTENT, g->acc + before, cut - before);
-        return 1;
-    }
-    piece_event(e, ENG_CONTENT, buf, ok);
-    return 0;
+    memcpy(g->all + g->n, s, n);
+    g->n += n;
+    g->all[g->n] = 0;
 }
 
-// the token of the logits: the test option keeps random weights to printable ASCII (and, while thinking, the tag that closes it)
-static int sample_tok(engine *e, sampler *smp, const float *logits, int in_think) {
+// the schema type of a parameter of a function of the request's tools, or NULL
+static const char *param_type(yyjson_doc *tools, const char *fn, const char *param) {
+    yyjson_val *root = tools ? yyjson_doc_get_root(tools) : NULL, *it;
+    size_t idx, max;
+    yyjson_arr_foreach(root, idx, max, it) {
+        yyjson_val *f = yyjson_obj_get(it, "function");
+        const char *name = yyjson_get_str(yyjson_obj_get(f, "name"));
+        if (name && !strcmp(name, fn)) return yyjson_get_str(yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(f, "parameters"), "properties"), param), "type"));
+    }
+    return NULL;
+}
+
+// the arguments of a parsed call as a JSON object: a parameter whose schema type is not "string" is the JSON that its text spells, when the text spells a value of that type; else a string
+static char *call_arguments(const gen *g, const tool_call *c) {
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *obj = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, obj);
+    for (int i = 0; i < c->n; i++) {
+        const char *type = param_type(g->tools, c->name, c->k[i]);
+        yyjson_mut_val *v = NULL;
+        if (type && strcmp(type, "string")) {
+            yyjson_doc *x = yyjson_read(c->v[i], strlen(c->v[i]), 0);
+            yyjson_val *r = x ? yyjson_doc_get_root(x) : NULL;
+            const int fits = r && (!strcmp(type, "integer") ? yyjson_is_int(r) : !strcmp(type, "number") ? yyjson_is_num(r) : !strcmp(type, "boolean") ? yyjson_is_bool(r)
+                                   : !strcmp(type, "object") ? yyjson_is_obj(r) : !strcmp(type, "array") ? yyjson_is_arr(r) : !strcmp(type, "null") ? yyjson_is_null(r) : 0);
+            if (fits) v = yyjson_val_mut_copy(d, r);
+            yyjson_doc_free(x);
+        }
+        yyjson_mut_obj_add(obj, yyjson_mut_strcpy(d, c->k[i]), v ? v : yyjson_mut_strcpy(d, c->v[i]));
+    }
+    char *s = yyjson_mut_write(d, 0, NULL);
+    yyjson_mut_doc_free(d);
+    return s ? s : xstrdup("{}");
+}
+
+static void call_event(gen *g, const tool_call *c) {
+    char id[64];
+    snprintf(id, sizeof id, "call_%llu_%d", (unsigned long long)g->e->n_turns, g->n_calls);
+    qev *q = mk(ENG_TOOL_CALL);
+    q->text = call_arguments(g, c);
+    q->tool_id = xstrdup(id);
+    q->tool_name = xstrdup(c->name);
+    q->ev.tool_id = q->tool_id;
+    q->ev.tool_name = q->tool_name;
+    q->ev.tool_index = g->n_calls++;
+    q->ev.text = q->text;
+    push(g->e, q);
+}
+
+static int is_space(char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
+
+// content up to `to`, without the white space at its end if `trim` (the white space before a call belongs to the template's rendering of the call)
+static void send_content(gen *g, size_t to, int trim) {
+    while (trim && to > g->sent && is_space(g->all[to - 1])) to--;
+    if (to <= g->sent) return;
+    piece_event(g->e, ENG_CONTENT, g->all + g->sent, to - g->sent);
+    g->sent = to;
+}
+
+// Sends what of the content can go out. final: the answer has ended.
+static void gen_advance(gen *g, int final) {
+    size_t limit = g->n;
+    for (size_t s = 0; s < g->r->n_stop && g->n > g->lead; s++) {
+        const char *f = *g->r->stop[s] ? strstr(g->all + g->lead, g->r->stop[s]) : NULL;
+        if (f && (size_t)(f - g->all) <= limit) { limit = (size_t)(f - g->all); g->stop_hit = g->r->stop[s]; }
+    }
+    if (g->stop_hit) final = 1;
+    else if (!final) { // what may be the start of a stop string waits
+        size_t hold = 0;
+        for (size_t s = 0; s < g->r->n_stop; s++) {
+            size_t k = strlen(g->r->stop[s]);
+            if (k) k--;
+            if (k > g->n - g->lead) k = g->n - g->lead;
+            while (k > hold && memcmp(g->all + g->n - k, g->r->stop[s], k)) k--;
+            if (k > hold) hold = k;
+        }
+        limit = g->n - hold;
+    }
+    if (!g->tp) { send_content(g, limit, 0); return; }
+    if (limit > g->fed) { tool_parser_feed(g->tp, g->all + g->fed, limit - g->fed); g->fed = limit; }
+    if (final) tool_parser_finish(g->tp);
+    for (; g->ci < tool_parser_count(g->tp) && !g->done; g->ci++) {
+        const tool_call *c = tool_parser_call(g->tp, g->ci);
+        if (c->error) continue; // a malformed or unfinished call is text: it goes out as content below
+        send_content(g, c->start, 1);
+        call_event(g, c);
+        g->sent = c->end;
+        if (g->r->one_tool_call) g->done = 1;
+    }
+    if (g->done) { g->sent = g->n; return; }
+    size_t to = final ? limit : tool_parser_safe(g->tp);
+    if (to > limit) to = limit;
+    send_content(g, to, !final || g->n_calls > 0);
+}
+
+// cleaned UTF-8 of one more byte of the model's output into out; returns the bytes written (at most 10: a broken character and what follows it)
+static size_t utf8_push(gen *g, unsigned char c, char *out) {
+    size_t w = 0;
+    if (g->ncarry) {
+        const unsigned char lead = g->carry[0];
+        unsigned char lo = 0x80, hi = 0xBF;
+        if (g->ncarry == 1) { lo = lead == 0xE0 ? 0xA0 : lead == 0xF0 ? 0x90 : 0x80; hi = lead == 0xED ? 0x9F : lead == 0xF4 ? 0x8F : 0xBF; }
+        if (c >= lo && c <= hi) {
+            g->carry[g->ncarry++] = c;
+            const size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+            if (g->ncarry < need) return 0;
+            memcpy(out, g->carry, need);
+            g->ncarry = 0;
+            return need;
+        }
+        memcpy(out, "\xEF\xBF\xBD", 3); // the broken character; the byte that broke it starts anew
+        w = 3;
+        g->ncarry = 0;
+    }
+    if (c && c < 0x80) out[w++] = (char)c;
+    else if (c >= 0xC2 && c <= 0xF4) g->carry[g->ncarry++] = c;
+    else { memcpy(out + w, "\xEF\xBF\xBD", 3); w += 3; }
+    return w;
+}
+
+static void gen_text(gen *g, const char *s, size_t n) {
+    if (!n) return;
+    if (g->in_think) piece_event(g->e, ENG_REASONING, s, n);
+    else { gen_bytes(g, s, n); gen_advance(g, 0); }
+}
+
+// a character cut off at the end of a part (the thinking, the answer) is one U+FFFD
+static void gen_flush(gen *g) {
+    if (!g->ncarry) return;
+    g->ncarry = 0;
+    gen_text(g, "\xEF\xBF\xBD", 3);
+}
+
+// Sends the text of one generated token as reasoning, content or a call. Returns 1 when a stop string ends the answer here: the token must then not stay in the state.
+static int gen_piece(gen *g, int tok) {
+    engine *e = g->e;
+    if (g->in_think && tok == e->think_close) { gen_flush(g); g->in_think = 0; return 0; } // the tag closes the thinking: it is in neither part
+    char piece[512], clean[2048];
+    const size_t w = tokenizer_decode(e->o.tk, tok, piece, sizeof piece);
+    size_t n = 0;
+    for (size_t i = 0; i < w && n + 10 < sizeof clean; i++) n += utf8_push(g, (unsigned char)piece[i], clean + n);
+    gen_text(g, clean, n);
+    return g->stop_hit != NULL;
+}
+
+// the answer has ended: what was held back goes out
+static void gen_end(gen *g) {
+    if (!g->stop_hit) gen_flush(g);
+    if (!g->in_think) gen_advance(g, 1);
+}
+
+// valid UTF-8 (no overlong form, no surrogate, nothing above U+10FFFF)
+static int utf8_valid(const char *s, size_t n) {
+    for (size_t i = 0; i < n;) {
+        const unsigned char c = (unsigned char)s[i];
+        const size_t l = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : (c & 0xF0) == 0xE0 ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        if (!l || i + l > n) return 0;
+        for (size_t k = 1; k < l; k++) if (((unsigned char)s[i + k] & 0xC0) != 0x80) return 0;
+        const unsigned char d = l > 1 ? (unsigned char)s[i + 1] : 0;
+        if ((c == 0xE0 && d < 0xA0) || (c == 0xED && d > 0x9F) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d > 0x8F)) return 0;
+        i += l;
+    }
+    return 1;
+}
+
+// The test reply as tokens. Text that is UTF-8 is tokenized as the tokenizer does it (the tokens a model that wrote it would have written); other bytes, which the tokenizer would
+// replace, become one token per byte (the thinking close and the tool call tags stay their special token), so the engine sees the very bytes of the file.
+static int *script_tokens(const engine *e, const settings *st, const char *t, size_t n, int *n_out) {
+    if (n && utf8_valid(t, n)) return tokenizer_encode(e->o.tk, t, n, n_out);
+    const int nv = model_n_vocab(e->o.m);
+    int byte_tok[256];
+    for (int b = 0; b < 256; b++) byte_tok[b] = -1;
+    for (int i = 0; i < nv; i++) {
+        char p[16];
+        if (tokenizer_decode(e->o.tk, i, p, sizeof p) == 1 && byte_tok[(unsigned char)p[0]] < 0) byte_tok[(unsigned char)p[0]] = i;
+    }
+    const char *tag[3] = {st->v[PK_THINK_CLOSE].str, st->v[PK_TOOL_CALL_OPEN].str, st->v[PK_TOOL_CALL_CLOSE].str};
+    int *out = xmalloc((n + 1) * sizeof *out), m = 0;
+    for (size_t i = 0; i < n;) {
+        int id = -1;
+        size_t len = 1;
+        for (int k = 0; k < 3 && id < 0; k++) {
+            const size_t l = tag[k] ? strlen(tag[k]) : 0;
+            if (l && l <= n - i && !memcmp(t + i, tag[k], l) && (id = tokenizer_lookup(e->o.tk, tag[k])) >= 0) len = l;
+        }
+        if (id < 0) id = byte_tok[(unsigned char)t[i]];
+        if (id < 0) die("test reply: the vocabulary has no token for the byte 0x%02x", (unsigned char)t[i]);
+        out[m++] = id;
+        i += len;
+    }
+    *n_out = m;
+    return out;
+}
+
+// the token of the logits (or of the test reply); the test option keeps random weights to printable ASCII (and, while thinking, the tag that closes it)
+static int sample_tok(engine *e, sampler *smp, const float *logits, int in_think, int64_t at) {
+    if (e->script) return at < e->n_script ? e->script[at] : e->eog_tok;
     const int nv = model_n_vocab(e->o.m);
     if (!e->opt.test_ascii_only) return sampler_sample(smp, logits, nv, e->sbuf);
     for (int i = 0; i < nv; i++) e->masked[i] = e->allowed[i] || (in_think && i == e->think_close) ? logits[i] : -1e30f;
@@ -611,7 +786,8 @@ static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, in
             if (atomic_load(&e->cancel)) { fin = ENG_FINISH_CANCELLED; break; }
             if (*n_gen >= limit) { fin = ENG_FINISH_LENGTH; break; }
             if (model_n_past(m) + n_suf >= n_ctx) { fin = ENG_FINISH_LENGTH; break; }
-            const int tok = sample_tok(e, smp, e->logits, g->in_think);
+            if (g->done) { fin = ENG_FINISH_STOP; break; }
+            const int tok = sample_tok(e, smp, e->logits, g->in_think, *n_gen);
             if (tokenizer_is_eog(e->o.tk, tok)) { fin = ENG_FINISH_STOP; break; }
             sampler_accept(smp, tok);
             if (gen_piece(g, tok)) { fin = ENG_FINISH_STOP; break; }
@@ -626,7 +802,7 @@ static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, in
     // drafting (chat.c's loop): the head proposes up to draft_max tokens, one verify batch decodes them, the first token that the sampler does not agree with ends the batch and the rest is
     // rolled back; the head catches up on what was accepted. The state after every round is the tokens that were kept.
     const int D = e->hw, nmax = e->o.draft_max;
-    int tok = sample_tok(e, smp, e->logits, g->in_think);
+    int tok = sample_tok(e, smp, e->logits, g->in_think, 0);
     for (;;) {
         if (atomic_load(&e->cancel)) { fin = ENG_FINISH_CANCELLED; break; }
         if (*n_gen >= limit) { fin = ENG_FINISH_LENGTH; break; }
@@ -635,11 +811,11 @@ static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, in
         sampler_accept(smp, tok);
         if (gen_piece(g, tok)) { fin = ENG_FINISH_STOP; break; }
         (*n_gen)++;
-        if (*n_gen >= limit) { // the emitted token still goes into the state
+        if (*n_gen >= limit || g->done) { // the emitted token still goes into the state
             slot_add(e, tok);
             model_decode(m, &tok, 1, e->logits);
             atomic_store(&e->ctx_used, model_n_past(m));
-            fin = ENG_FINISH_LENGTH;
+            fin = g->done ? ENG_FINISH_STOP : ENG_FINISH_LENGTH;
             break;
         }
         int room = n_ctx - n_suf - model_n_past(m) - 1, want = (int)(limit - *n_gen - 1), lim = nmax < room ? nmax : room;
@@ -652,25 +828,29 @@ static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, in
             model_mtp_step(m, e->dbatch[n_draft], e->dh, e->dlogits, e->dh);
             float pv;
             e->dbatch[++n_draft] = sampler_draft(e->dlogits, nv, &pv);
+            // test only: with a scripted reply the head "guesses" the script, except every third guess (a random head would never be right, and the accepting side of the loop would never run)
+            if (e->script && n_draft % 3) e->dbatch[n_draft] = sample_tok(e, smp, e->logits, 0, *n_gen - 1 + n_draft);
             atomic_store(&e->draft_hash, (atomic_load(&e->draft_hash) ^ (unsigned long long)(e->dbatch[n_draft] + 1)) * 0x100000001b3ull);
         }
         model_mtp_rewind(m);
         model_decode_rows(m, e->dbatch, n_draft + 1, n_draft + 1, n_draft);
         memcpy(e->rows, model_mtp_pending_h(m), (size_t)D * 4);
-        int rr = 0, next = 0, ended = 0;
+        int rr = 0, next = 0, ended = 0, closed = 0;
         for (;; rr++) {
             model_row_logits(m, rr, e->logits);
             memcpy(e->rows + (size_t)(rr + 1) * (size_t)D, model_row_h(m, rr), (size_t)D * 4);
-            next = sample_tok(e, smp, e->logits, g->in_think);
+            next = sample_tok(e, smp, e->logits, g->in_think, *n_gen);
             if (rr == n_draft || next != e->dbatch[rr + 1]) break;
             if (tokenizer_is_eog(e->o.tk, next)) { ended = 1; fin = ENG_FINISH_STOP; break; }
             sampler_accept(smp, next);
             if (gen_piece(g, next)) { ended = 1; fin = ENG_FINISH_STOP; break; }
             (*n_gen)++;
+            if (g->done) { ended = closed = 1; fin = ENG_FINISH_STOP; break; }
         }
         if (rr < n_draft) model_rollback(m, n_draft - rr);
         model_mtp_catchup(m, e->dbatch, e->rows, rr + 1, e->rows + (size_t)(rr + 1) * (size_t)D);
         for (int i = 0; i <= rr; i++) slot_add(e, e->dbatch[i]);
+        if (closed) { slot_add(e, next); model_decode(m, &next, 1, e->logits); } // the token that closed the call stays
         atomic_store(&e->ctx_used, model_n_past(m));
         sleep_ms(e->opt.test_delay_ms);
         if (ended) break;
@@ -704,7 +884,8 @@ static void run_turn(engine *e, const engine_request *r) {
     state_key(e, r, key, sizeof key);
     size_t cached = 0;
     const char *refused = NULL;
-    if (r->resume == ENG_RESUME_EXTEND) {
+    if (r->resume != ENG_RESUME_FRESH && e->opt.test_refuse_reuse) refused = "test: reuse is refused";
+    else if (r->resume == ENG_RESUME_EXTEND) {
         if (strcmp(key, e->slot_key)) refused = "the state key differs from the slot's";
         else if (r->keep != e->n_slot) refused = "keep is not the length of the slot";
         else if (memcmp(r->tokens, e->slot, r->keep * sizeof *e->slot)) refused = "the tokens do not start with the slot's";
@@ -778,12 +959,52 @@ static void run_turn(engine *e, const engine_request *r) {
     sampler_init(&smp, (float)temp, (int)top_k, (float)top_p, (uint64_t)seed);
     sampler_set_min_p(&smp, (float)min_p);
     sampler_set_presence(&smp, (float)pres);
-    gen g = {.e = e, .r = r, .in_think = st.v[PK_THINK].num != 0 && e->think_close >= 0};
+    const int forced = r->tools_json && (r->tool_choice == ENG_TOOL_REQUIRED || r->tool_choice == ENG_TOOL_NAMED);
+    e->n_turns++;
+    gen g = {.e = e, .r = r, .in_think = st.v[PK_THINK].num != 0 && e->think_close >= 0 && !forced};
+    if (r->tools_json && *r->tools_json && r->tool_choice != ENG_TOOL_NONE && (g.tp = tool_parser_new(&st))) g.tools = yyjson_read(r->tools_json, strlen(r->tools_json), 0);
+    { // the text that the answer already begins with: a forced call's opener (as chat_render_messages writes it) and the prefill. The client does not get it back.
+        if (forced && g.tp) {
+            gen_bytes(&g, st.v[PK_TOOL_CALL_OPEN].str, strlen(st.v[PK_TOOL_CALL_OPEN].str));
+            gen_bytes(&g, "\n", 1);
+            gen_bytes(&g, st.v[PK_TOOL_FUNCTION_OPEN].str, strlen(st.v[PK_TOOL_FUNCTION_OPEN].str));
+            if (r->tool_choice == ENG_TOOL_NAMED) {
+                gen_bytes(&g, r->tool_name, strlen(r->tool_name));
+                gen_bytes(&g, st.v[PK_TOOL_NAME_END].str, strlen(st.v[PK_TOOL_NAME_END].str));
+                gen_bytes(&g, "\n", 1);
+            }
+        }
+        if (r->prefill && !g.in_think) gen_bytes(&g, r->prefill, strlen(r->prefill));
+        g.lead = g.sent = g.n;
+    }
+    free(e->script);
+    e->script = NULL;
+    if (e->opt.test_reply_file) {
+        FILE *f = fopen(e->opt.test_reply_file, "rb");
+        if (f) {
+            char *t = NULL;
+            size_t tn = 0, tcap = 0, got;
+            char chunk[4096];
+            while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) {
+                if (tn + got + 1 > tcap) { tcap = (tn + got) * 2 + 1; t = realloc(t, tcap); if (!t) die("out of memory"); }
+                memcpy(t + tn, chunk, got);
+                tn += got;
+            }
+            fclose(f);
+            e->script = script_tokens(e, &st, t, tn, &e->n_script);
+            free(t);
+        }
+    }
     const int64_t limit = r->max_tokens > 0 ? r->max_tokens : INT64_MAX;
     int64_t n_gen = 0;
     atomic_store(&e->draft_hash, 0xcbf29ce484222325ull);
-    const engine_finish fin = generate(e, &g, &smp, limit, n_suf, &n_gen);
-    free(g.acc);
+    engine_finish fin = generate(e, &g, &smp, limit, n_suf, &n_gen);
+    gen_end(&g);
+    if (g.n_calls && fin == ENG_FINISH_STOP) fin = ENG_FINISH_TOOL_CALLS;
+    if (fin == ENG_FINISH_CANCELLED) logf_(e, "cancelled in the answer after %lld tokens", (long long)n_gen);
+    free(g.all);
+    tool_parser_free(g.tp);
+    yyjson_doc_free(g.tools);
     sampler_free(&smp);
     // the end of the assistant's turn, as the template wants it (chat.c does the same): the next prompt re-renders the answer with it
     if (suf && model_n_past(m) + n_suf <= n_ctx) {
@@ -876,6 +1097,8 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
         e->preset_st[i] = s;
     }
     e->think_close = e->o.st.v[PK_THINK_CLOSE].str ? tokenizer_lookup(e->o.tk, e->o.st.v[PK_THINK_CLOSE].str) : -1;
+    e->eog_tok = 0;
+    for (int t = 0; t < model_n_vocab(e->o.m); t++) if (tokenizer_is_eog(e->o.tk, t)) { e->eog_tok = t; break; }
     const char *ef = e->o.st.v[PK_EFFORTS].str;
     if (ef) {
         const char *c = ef;
@@ -973,6 +1196,7 @@ void engine_destroy(engine *e) {
     free(e->preset_st);
     points_clear(e);
     free(e->pts);
+    free(e->script);
     for (int i = 0; i < e->n_bsuf; i++) free(e->bsuf[i]);
     free(e->dlogits);
     free(e->dh);

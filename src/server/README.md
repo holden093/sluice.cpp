@@ -1,6 +1,6 @@
 # The server core
 
-The part of the planned `sluice-server` that does not need the model. The HTTP contract is [docs/dev/server-api.md](../../docs/dev/server-api.md).
+The part of `sluice-server` that does not need the model. The HTTP contract is [docs/dev/server-api.md](../../docs/dev/server-api.md).
 
 | Files | What they do |
 |---|---|
@@ -23,7 +23,7 @@ For both APIs, the server checks the tools, `tool_choice`, the tool calls in the
 
 `tools/server_soak.py` puts a running server under mixed load and watches its memory: see [docs/dev/server.md](../../docs/dev/server.md).
 
-There is no server program yet. The tests run `tests/server/test_api_main.c`, which joins the API and the stand-in engine.
+The program is `bridge/server_main.c` ([how to run it](../../docs/runbook/server.md)). The tests here run `tests/server/test_api_main.c`, which joins the API and the stand-in engine.
 
 Build and test it alone: `cmake -S . -B build-server -DSLUICE_SERVER_CORE_ONLY=ON`, then `cmake --build build-server` and `ctest --test-dir build-server`.
 

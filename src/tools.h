@@ -15,6 +15,7 @@ typedef struct {
     int n;
     char *error;                  // NULL, or why the call is malformed (a model error: it is fed back as the result)
     char *raw;                    // the text of the whole call, tags included
+    size_t start, end;            // where raw lies in the text that was fed (end: one past it)
 } tool_call;
 
 const char *tool_arg(const tool_call *c, const char *name); // NULL when absent
@@ -28,6 +29,8 @@ void tool_parser_reset(tool_parser *p);
 void tool_parser_feed(tool_parser *p, const char *text, size_t n); // any split of the text, down to single bytes
 void tool_parser_finish(tool_parser *p);                           // the reply ended: an unterminated call becomes a malformed one
 int tool_parser_count(const tool_parser *p);
+// The length of the fed text that cannot belong to a call: up to the open call, else up to a partial call opener at the end.
+size_t tool_parser_safe(const tool_parser *p);
 const tool_call *tool_parser_call(const tool_parser *p, int i);
 
 // ---- configuration (set once by main.c; the interactive modes read it)

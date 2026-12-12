@@ -256,15 +256,24 @@ static int t_tools_render(ctx *c) {
     CHECK(!tokenize(c->e, &r3, 32, &no_calls) && no_calls.ok && no_calls.n < with_calls.n, "the call text is not in the tokens");
     // the tools block itself shows the format with one <tool_call> tag; the assistant's call adds exactly one more
     CHECK(count_tok(&with_calls, SV_TOOL_CALL) == count_tok(&no_calls, SV_TOOL_CALL) + 1, "the assistant's tool call is not in the tokens (%d call markers, %d without it)", count_tok(&with_calls, SV_TOOL_CALL), count_tok(&no_calls, SV_TOOL_CALL));
-    // a forced call starts the answer with the opener of a call
+    // a forced call starts the answer with the opener of a call, after the closed thinking: a forced call is never part of the thinking, so the answer part is the same with thinking on and off (the system turn may differ)
     engine_request rf = mkreq(m, 1);
     rf.tools_json = TOOLS;
     rf.tool_choice = ENG_TOOL_NAMED;
     rf.tool_name = "get_weather";
-    tokres forced, plain;
+    rf.enable_thinking = 1;
+    tokres forced, forced_off, plain;
     CHECK(!tokenize(c->e, &rf, 33, &forced) && forced.ok);
+    rf.enable_thinking = 0;
+    CHECK(!tokenize(c->e, &rf, 35, &forced_off) && forced_off.ok, "the forced call with thinking off was not tokenized");
+    // from the tokens before the opener to the end: a call left inside an open thinking block has other tokens before its opener
+    int64_t at = forced.n - 1, at_off = forced_off.n - 1;
+    while (at > 0 && forced.p[at] != SV_TOOL_CALL) at--;
+    while (at_off > 0 && forced_off.p[at_off] != SV_TOOL_CALL) at_off--;
+    CHECK(at >= 6 && at_off >= 6 && forced.n - at == forced_off.n - at_off && !memcmp(forced.p + at - 6, forced_off.p + at_off - 6, (size_t)(forced.n - at + 6) * sizeof *forced.p),
+          "thinking on changes how a forced call's answer begins (opener at %lld of %lld, and %lld of %lld)", (long long)at, (long long)forced.n, (long long)at_off, (long long)forced_off.n);
     rf.tool_choice = ENG_TOOL_AUTO;
-    CHECK(!tokenize(c->e, &rf, 34, &plain) && plain.ok && forced.n > plain.n && forced.p[plain.n - 1] == plain.p[plain.n - 1] && count_tok(&forced, SV_TOOL_CALL) == count_tok(&plain, SV_TOOL_CALL) + 1, "the forced call is not in the tokens");
+    CHECK(!tokenize(c->e, &rf, 34, &plain) && plain.ok && forced_off.n > plain.n && forced_off.p[plain.n - 1] == plain.p[plain.n - 1] && count_tok(&forced_off, SV_TOOL_CALL) == count_tok(&plain, SV_TOOL_CALL) + 1, "the forced call is not in the tokens");
     return 0;
 }
 

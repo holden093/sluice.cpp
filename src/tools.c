@@ -324,6 +324,8 @@ static void scan(tool_parser *p) {
         const size_t end = (size_t)(hit - p->buf);
         tool_call *c = add_call(p);
         c->raw = dup_n(p->buf + p->open_at, end + cl - p->open_at);
+        c->start = p->open_at;
+        c->end = end + cl;
         parse_block(p, p->buf + p->open_at + ol, end - p->open_at - ol, c);
         p->in_open = 0;
         p->sf = end + cl;
@@ -339,10 +341,20 @@ void tool_parser_feed(tool_parser *p, const char *text, size_t n) {
     scan(p);
 }
 
+size_t tool_parser_safe(const tool_parser *p) {
+    if (p->in_open) return p->open_at;
+    size_t k = strlen(p->open) - 1;
+    if (k > p->n) k = p->n;
+    while (k && memcmp(p->buf + p->n - k, p->open, k)) k--;
+    return p->n - k;
+}
+
 void tool_parser_finish(tool_parser *p) {
     if (!p->in_open) return;
     tool_call *c = add_call(p);
     c->raw = dup_n(p->buf + p->open_at, p->n - p->open_at);
+    c->start = p->open_at;
+    c->end = p->n;
     fail_call(c, "the reply ended inside a tool call (no %s)", p->close);
     p->in_open = 0;
 }
