@@ -35,6 +35,7 @@ typedef struct {
     int64_t prompt_processed; // prompt tokens that went through the model in turns (what a reused turn must not process again)
     uint64_t draft_hash;     // a hash of every token that the draft head proposed in the last turn (a restored head must propose what a head that processed the prompt proposes)
     int points_peak;         // the most restore-point states alive at once (read between turns): never above the budget's count
+    int on_gpu;              // the loaded model decodes on the GPU
 } engine_real_info;
 void engine_real_info_get(engine *e, engine_real_info *i);
 // The heap that one restore point takes: model_state's recurrent, conv, n-gram history and draft state (model_state_data) plus its copy of the tokens (n_ctx ints); the KV cells are not

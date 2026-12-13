@@ -1,6 +1,7 @@
 // M2p-b: the real engine's restore points, resume modes, slot report, cancel and errors, on real forward passes: the two synthetic models (tests/synth_vocab.h) and, when
 // SLUICE_TEST_TINY_QWEN4_GGUF names it, the tiny Qwen4 (docs/dev/testing.md, "Qwen4 tiny"). Requests are made of tokens (engine_start needs only them, the mode and `keep`), built from
-// the template's own pieces, so every case is exact. The rule that every case checks: a turn that reuses (EXTEND, RESTORE) generates the very tokens of a turn that starts over
+// the template's own pieces, so every case is exact. With SLUICE_TEST_POINTS_GPU=1 the engine is asked for the GPU and only the cases that depend on the device run, on the tiny Qwen4, without
+// drafting (the GPU backend refuses the synthetic models, and drafting for qwen4exp); SLUICE_TEST_POINTS_UBATCH sets the batch (cmake/gpu_reach.cmake). The rule that every case checks: a turn that reuses (EXTEND, RESTORE) generates the very tokens of a turn that starts over
 // on the same prompt (greedy), and `cached_tokens` is what was really reused. Usage: test_engine_points WORKDIR
 #define _GNU_SOURCE
 #include <poll.h>
@@ -20,6 +21,7 @@
 #include "synth_qwen4.h"
 
 static int failed;
+static int gpu_mode, gpu_required, ubatch = 16; // SLUICE_TEST_POINTS_GPU (1, or "require": a missing GPU fails), SLUICE_TEST_POINTS_UBATCH
 #define CHECK(x, ...) \
     do { \
         if (!(x)) { \
@@ -485,7 +487,7 @@ static int c_cache_size(W *w) {
 // the points get what is left or nothing, the log says so, and with no room for a point every turn runs from the start
 static int c_clamp(W *w) {
     char err[300];
-    engine_open_opts oo = {.model = w->path, .no_config = 1, .n_ctx = 2048, .n_ubatch = 16, .n_threads = 2, .restore_points_mib = flag_mib, .given = 1u << PK_CACHE_MIB, .flag = {[PK_CACHE_MIB] = (double)cache_flag}};
+    engine_open_opts oo = {.model = w->path, .no_config = 1, .n_ctx = 2048, .n_ubatch = ubatch, .n_threads = 2, .gpu = gpu_mode, .restore_points_mib = flag_mib, .given = 1u << PK_CACHE_MIB, .flag = {[PK_CACHE_MIB] = (double)cache_flag}};
     engine_open_result r;
     CHECK(!engine_open(&oo, &r, err, sizeof err), "engine_open: %s", err);
     const size_t clamped = r.restore_points_bytes;
@@ -757,11 +759,52 @@ static int c_formula(W *w) {
     return 0;
 }
 
+// the state key of a request (ENG_TOKENS)
+static void key_of(engine *e, char *key, size_t cap) {
+    engine_message m = {.role = "user", .content = "hello"};
+    engine_request r = {.messages = &m, .n_messages = 1, .enable_thinking = 0, .tool_choice = ENG_TOOL_AUTO};
+    key[0] = 0;
+    if (engine_tokenize(e, &r, 7)) return;
+    engine_event ev;
+    do next_ev(e, &ev);
+    while (ev.type != ENG_TOKENS);
+    if (ev.state_key) snprintf(key, cap, "%s", ev.state_key);
+}
+
+static int c_restore_device(W *w) {
+    int n;
+    int *p = prompt_of(w, 2, &n); // sys + 2 user turns: points after each and at the start of the answer
+    tr base;
+    run(w, p, (size_t)n, ENG_RESUME_FRESH, 0, NULL, 4, 0, &base);
+    CHECK(!base.rc && base.last == ENG_DONE && base.n_pts == 4, "base turn: %zu points", base.n_pts);
+    const size_t first = base.pts[0], second = base.pts[1];
+    free(base.slot);
+    const size_t at[2] = {second, first};
+    for (int k = 0; k < 2; k++) {
+        int nt;
+        int *tl = tail_user(w, k, &nt);
+        size_t n2;
+        int *p2 = concat((const engine_token *)p, at[k], tl, (size_t)nt, &n2);
+        tr rs, f;
+        run(w, p2, n2, ENG_RESUME_RESTORE, at[k], NULL, 4, 0, &rs);
+        CHECK(!rs.rc && rs.last == ENG_DONE && rs.cached_prompt == (int64_t)at[k] && rs.cached_done == (int64_t)at[k], "RESTORE at %zu: rc %d cached %lld/%lld", at[k], rs.rc, (long long)rs.cached_prompt, (long long)rs.cached_done);
+        engine_real_info i, j;
+        engine_real_info_get(w->e, &i);
+        run(w, p2, n2, ENG_RESUME_FRESH, 0, NULL, 4, 0, &f);
+        engine_real_info_get(w->e, &j);
+        if (w->draft) CHECK(i.draft_hash != 0xcbf29ce484222325ull && i.draft_hash == j.draft_hash, "RESTORE at %zu: the draft head proposed %llx, after a fresh prompt %llx", at[k], (unsigned long long)i.draft_hash, (unsigned long long)j.draft_hash);
+        CHECK(same_gen(&rs, &f), "RESTORE at %zu: other tokens than a fresh turn (%lld and %lld tokens)", at[k], (long long)rs.completion, (long long)f.completion);
+        free(rs.slot); free(f.slot); free(p2); free(tl);
+    }
+    free(p);
+    return 0;
+}
+
 // ---- the models
 
 static engine *make(const char *path, int draft, size_t budget_bytes, int delay_ms, char *err, size_t errsz) {
     engine_real_options o = {.log = log_file, .tokenize_threads = 2, .test_restore_points_bytes = budget_bytes, .test_delay_ms = delay_ms, .test_ascii_only = 0};
-    o.open = (engine_open_opts){.model = path, .no_config = cfg_file == NULL, .config_path = cfg_file, .restore_points_mib = flag_mib, .n_ctx = 2048, .n_ubatch = 16, .n_threads = 2, .given = 1u << PK_CACHE_MIB | (draft ? 1u << PK_DRAFT_MAX : 0), .flag = {[PK_CACHE_MIB] = (double)cache_flag, [PK_DRAFT_MAX] = draft}};
+    o.open = (engine_open_opts){.model = path, .no_config = cfg_file == NULL, .config_path = cfg_file, .restore_points_mib = flag_mib, .n_ctx = 2048, .n_ubatch = ubatch, .n_threads = 2, .gpu = gpu_mode, .given = 1u << PK_CACHE_MIB | (draft ? 1u << PK_DRAFT_MAX : 0), .flag = {[PK_CACHE_MIB] = (double)cache_flag, [PK_DRAFT_MAX] = draft}};
     if (idle_s > 0) { o.open.interactive = 1; o.open.idle_release = idle_s; o.open.gov_given |= 1u << CK_IDLE_RELEASE; }
     if (gov_gib > 0) { o.open.mem_target_gib = gov_gib; o.open.gov_given |= 1u << CK_MEM_TARGET_GIB; }
     return engine_real_create(&o, err, errsz);
@@ -771,6 +814,15 @@ static int open_w(W *w, const char *path, int draft, size_t budget_bytes, int de
     char err[400];
     w->e = make(path, draft, budget_bytes, delay_ms, err, sizeof err);
     if (!w->e) { printf("FAIL: engine_real_create(%s): %s\n", path, err); failed++; return 1; }
+    { // the state key names the device that the loaded model decodes on, not the one asked for
+        engine_real_info i;
+        engine_real_info_get(w->e, &i);
+        char key[256];
+        key_of(w->e, key, sizeof key);
+        if (!strstr(key, i.on_gpu ? ";dev=gpu;" : ";dev=cpu;")) { printf("FAIL: the model decodes on the %s, the state key says %s\n", i.on_gpu ? "GPU" : "CPU", key); failed++; return 1; }
+        if (gpu_required && !i.on_gpu) { printf("FAIL: there is a device and the model does not decode on it\n"); exit(1); }
+        if (gpu_mode && !i.on_gpu) { printf(failed ? "FAILED\n" : "no Level Zero GPU (the model decodes on the CPU): skipped\n"); exit(failed ? 1 : 77); }
+    }
     engine_open_opts oo = {.model = path, .no_config = 1, .n_ctx = 512, .n_ubatch = 16, .n_threads = 1, .given = 1u << PK_CACHE_MIB, .flag = {[PK_CACHE_MIB] = 64}};
     if (engine_open(&oo, &w->r, err, sizeof err)) { printf("FAIL: engine_open: %s\n", err); failed++; return 1; }
     int n;
@@ -787,6 +839,48 @@ static int open_w(W *w, const char *path, int draft, size_t budget_bytes, int de
 static void close_w(W *w) { engine_destroy(w->e); engine_open_close(&w->r); }
 
 #define RUN(f, w) do { fprintf(stderr, "== %s on %s\n", #f, label); if (f(w)) printf("in %s (%s)\n", #f, label); } while (0)
+
+// The GPU mode with drafting: a synthetic qwen35moe in the shape that the GPU backend takes (8 routed experts, 8 query heads per KV head of 256, DeltaNet state 128) with an MTP block. The head
+// of random weights is mostly wrong, so the verify decodes roll back on the device; a greedy turn must give the same tokens with drafting as without it.
+static void run_gpu_q35(const char *work) {
+    label = "synthetic qwen35moe on the GPU path";
+    char path[600];
+    snprintf(path, sizeof path, "%s/pts_q35_gpu.gguf", work);
+    cfg k = {.n_layer = 2, .n_expert = 8, .n_used = 8, .H = 8, .HK = 1, .Dh = 256, .salt = 5, .D = 512, .F = 256, .Fs = 64, .vocab_text = 1, .mtp = 1, .sstate = 128, .gpu_types = 1};
+    write_model(path, &k);
+    int plain[64];
+    int64_t n_plain = 0;
+    for (int draft = 0; draft <= 2; draft += 2) {
+        label = draft ? "synthetic qwen35moe on the GPU path, drafting 2" : "synthetic qwen35moe on the GPU path";
+        W w = {.name = "synthetic qwen35moe", .tiny = 0};
+        if (open_w(&w, path, draft, 0, 0)) return;
+        int n;
+        int *p = prompt_of(&w, 2, &n);
+        tr t;
+        run(&w, p, (size_t)n, ENG_RESUME_FRESH, 0, NULL, 24, 0, &t);
+        if (t.rc || t.last != ENG_DONE || t.completion < 8 || t.completion > 64) { printf("FAIL: %s: the greedy turn: rc %d, %lld tokens\n", label, t.rc, (long long)t.completion); failed++; }
+        else if (!draft) { n_plain = t.completion; memcpy(plain, gen_of(&t), (size_t)n_plain * sizeof *plain); }
+        else if (t.completion != n_plain || memcmp(plain, gen_of(&t), (size_t)n_plain * sizeof *plain)) { printf("FAIL: %s: drafting gives other tokens than no drafting (%lld and %lld)\n", label, (long long)t.completion, (long long)n_plain); failed++; }
+        free(t.slot); free(p);
+        RUN(c_extend, &w);
+        RUN(c_restore_device, &w);
+        close_w(&w);
+    }
+}
+
+// the GPU mode: the cases that depend on the device
+static void run_gpu(const char *path) {
+    label = "tiny Qwen4 on the GPU path";
+    W w = {.name = "tiny Qwen4", .tiny = 1};
+    if (open_w(&w, path, 0, 0, 0)) return;
+    RUN(c_extend, &w);
+    RUN(c_restore_device, &w);
+    close_w(&w);
+    W ws = {.name = "tiny Qwen4", .tiny = 1};
+    if (open_w(&ws, path, 0, 0, 80)) return;
+    RUN(c_cancel_answer, &ws);
+    close_w(&ws);
+}
 
 static void run_model(const char *path, const char *name, int draft, int tiny) {
     W w = {.name = name, .tiny = tiny};
@@ -857,6 +951,10 @@ static void run_model(const char *path, const char *name, int draft, int tiny) {
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_engine_points WORKDIR\n"); return 2; }
     const char *work = argv[1];
+    const char *gm = getenv("SLUICE_TEST_POINTS_GPU");
+    gpu_required = gm && !strcmp(gm, "require");
+    gpu_mode = gm && (gpu_required || atoi(gm) != 0);
+    if (getenv("SLUICE_TEST_POINTS_UBATCH")) ubatch = atoi(getenv("SLUICE_TEST_POINTS_UBATCH"));
     mkdir(work, 0777);
     // the governor's readings: calm scripted system memory (whatever carl has free), and the process memory outside the cache and the restore points from a file that the cases write
     static char outside[600], script[600];
@@ -877,6 +975,18 @@ int main(int argc, char **argv) {
     cfg k2 = k;
     k2.mtp = 1;
     write_model(q35m, &k2);
+    const char *gpu_tiny = getenv("SLUICE_TEST_TINY_QWEN4_GGUF");
+    if (gpu_mode && getenv("SLUICE_TEST_POINTS_QWEN35")) {
+        run_gpu_q35(work);
+        printf(failed ? "FAILED\n" : "ok\n");
+        return failed ? 1 : 0;
+    }
+    if (gpu_mode) {
+        if (!gpu_tiny || !*gpu_tiny) { printf("no tiny Qwen4 (SLUICE_TEST_TINY_QWEN4_GGUF): skipped\n"); return 77; }
+        run_gpu(gpu_tiny);
+        printf(failed ? "FAILED\n" : "ok\n");
+        return failed ? 1 : 0;
+    }
     run_model(q4, "synthetic qwen4exp", 0, 0);
     run_model(q4, "synthetic qwen4exp", 2, 0);
     run_model(q35, "synthetic qwen35moe", 0, 0);

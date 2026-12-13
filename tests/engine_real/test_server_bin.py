@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""M2p-c: the sluice-server binary on the real CPU engine, over HTTP, against the command line.
+"""M2p-c: the sluice-server binary on the real engine (CPU, or the GPU path with SLUICE_TEST_SERVER_GPU=1), over HTTP, against the command line.
 Usage: test_server_bin.py SERVER SLUICE MAKE_SYNTH CHAT_TURNS WORKDIR [CASE ...]
 Models: the synthetic qwen4exp and qwen35moe (MAKE_SYNTH) and, with SLUICE_TEST_TINY_QWEN4_GGUF, the tiny Qwen4. SLUICE_TEST_LAUNCHER prefixes every program ("sde64 -lnl --" on a machine
-without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage options governor idle (all by default)."""
-import http.client, json, os, shlex, signal, socket, subprocess, sys, time
+without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage options governor idle (all by default).
+With SLUICE_TEST_SERVER_GPU=1 the programs run the GPU path (SERVER and SLUICE may be the OpenCL CPU device builds of cmake/gpu_reach.cmake) on the tiny Qwen4, and the default cases are
+gpu_device gpu_parity gpu_turns gpu_cancel. SLUICE_TEST_SERVER_UBATCH sets -b (the CPU device runs one-row batches only). Exit 77: no GPU, or no tiny set."""
+import atexit, http.client, json, os, shlex, signal, socket, subprocess, sys, time
 
 server_bin, cli_bin, make_synth, chat_turns, work = sys.argv[1:6]
-cases = sys.argv[6:] or ["parity", "turns", "tools", "draft", "text", "cancel", "usage", "options", "governor", "idle"]
+GPU = os.environ.get("SLUICE_TEST_SERVER_GPU") == "1"
+DEVICE = (["-b", os.environ["SLUICE_TEST_SERVER_UBATCH"]] if os.environ.get("SLUICE_TEST_SERVER_UBATCH") else []) if GPU else ["--cpu"]
+cases = sys.argv[6:] or (["gpu_device", "gpu_parity", "gpu_turns", "gpu_cancel"] if GPU else ["parity", "turns", "tools", "draft", "text", "cancel", "usage", "options", "governor", "idle"])
 os.makedirs(work, exist_ok=True)
 launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 made = subprocess.run(launcher + [make_synth, work], capture_output=True, text=True, check=True).stdout.split()
@@ -42,6 +46,7 @@ def threads_of(pid):
 
 class Server:
     n = 0
+    all = []  # every server that was started: none may outlive the test (a case that skips or raises does not reach its stop)
 
     def __init__(self, model, args=(), env=None, listen=("--port", "0"), base=None, ctx=CTX_DEFAULT):
         Server.n += 1
@@ -50,9 +55,10 @@ class Server:
         if os.path.exists(self.reply_path):
             os.remove(self.reply_path)
         e = dict(os.environ, SLUICE_TEST_SERVER_REPLY=self.reply_path, **(env or {}))
-        cmd = [server_bin, "--model", model] + (base if base is not None else ["--no-config", "--cpu", "-c", str(ctx), "-t", "2"]) + list(listen) + list(args)
+        cmd = [server_bin, "--model", model] + (base if base is not None else ["--no-config"] + DEVICE + ["-c", str(ctx), "-t", "2"]) + list(listen) + list(args)
         self.log = open(self.log_path, "w")
         self.p = subprocess.Popen(launcher + cmd, stdout=subprocess.PIPE, stderr=self.log, text=True, env=e, start_new_session=True)
+        Server.all.append(self)
         line = self.p.stdout.readline()
         if not line.startswith("listening "):
             raise RuntimeError("the server did not start: %r, log: %s" % (line, self.text()[-800:]))
@@ -100,6 +106,14 @@ class Server:
                 os.killpg(self.p.pid, signal.SIGKILL)
                 check(False, "the server did not end on SIGTERM (%s)" % self.log_path)
         self.log.close()
+
+
+@atexit.register
+def end_servers():
+    for s in Server.all:
+        if s.p.poll() is None:
+            os.killpg(s.p.pid, signal.SIGKILL)
+            s.p.wait()
 
 
 ANTHROPIC = {"anthropic-version": "2023-06-01"}
@@ -205,7 +219,7 @@ def clean(raw):
 
 
 def cli(model, prompt, think, n=12, extra=()):
-    p = subprocess.run(launcher + [cli_bin, "-m", model, "--cpu", "--no-config", "-c", str(CTX), "-t", "2", "--chat", "-p", prompt, "-n", str(n), "--temp", "0", "--think", "on" if think else "off"] + list(extra),
+    p = subprocess.run(launcher + [cli_bin, "-m", model] + DEVICE + ["--no-config", "-c", str(CTX), "-t", "2", "--chat", "-p", prompt, "-n", str(n), "--temp", "0", "--think", "on" if think else "off"] + list(extra),
                        capture_output=True, timeout=900)
     if p.returncode:
         raise RuntimeError("sluice failed: %s" % p.stderr.decode(errors="replace")[-800:])
@@ -643,6 +657,129 @@ def case_options():
     s.stop()
 
 
+# ---- the GPU path (the tiny Qwen4). SPARSE: the GPU attends any length with its sparse selection; without it (the default today) at most the dense reach, 35 tokens on the tiny model
+SPARSE = {"SLUICE_GPU_SPARSE": "1"}
+DENSE = {"SLUICE_GPU_SPARSE": "0"}
+REACH = 35
+
+
+def on_gpu(s):
+    text = s.text()
+    for line in text.splitlines():
+        if line.startswith("note: no SYCL GPU ("):
+            print("no Level Zero GPU (%s): skipped" % line[len("note: no SYCL GPU ("):].rsplit(")", 1)[0])
+            s.stop()
+            sys.exit(77)
+    return any(l.startswith("gpu ") and "(SYCL)" in l for l in text.splitlines())
+
+
+def case_gpu_device():
+    cfg = os.path.join(work, "device.cfg")
+    with open(cfg, "w") as f:
+        f.write("device = cpu\n")
+    for what, args, base, gpu in (("default", [], None, True), ("--cpu", ["--cpu"], None, False), ("device = cpu in the config", [], ["--config", cfg, "-c", str(CTX), "-t", "2"], False)):
+        s = Server(TINY, args, env=DENSE, base=base)
+        check(on_gpu(s) == gpu, "%s: the server %s: %s" % (what, "does not run the GPU path" if gpu else "runs the GPU path", s.text()[-600:]))
+        st = s.status()
+        limit = st["context"]["limit"]
+        check(limit == (REACH if gpu else CTX), "%s: context.limit %r" % (what, limit))
+        check("drafting" not in st, "%s: the status shows drafting without --draft-max: %r" % (what, st.get("drafting")))
+        s.stop()
+    # drafting on the GPU is refused for qwen4exp until Q4.9f, as the command line refuses it
+    p = subprocess.run(launcher + [server_bin, "--model", TINY, "--no-config", "--port", "0", "--draft-max", "3", "-c", str(CTX), "-t", "2"] + DEVICE, capture_output=True, text=True, timeout=900)
+    check(p.returncode != 0 and "not available for qwen4exp on the GPU yet" in p.stderr, "--draft-max 3 on the GPU: exit %d, %r" % (p.returncode, p.stderr[-300:]))
+
+
+def same(a, b):
+    return a["content"] == b["content"] and a["reasoning"] == b["reasoning"] and a["completion"] == b["completion"]
+
+
+def text_of(r):
+    return [r["reasoning"] + r["content"], r["reasoning"] + "</think>" + r["content"]]
+
+
+def case_gpu_parity():
+    for env, prompts, n in ((SPARSE, (("hello there", True),), 8), (DENSE, (("hi", False),), 4)):
+        s = Server(TINY, env=env)
+        os.environ.update(env)  # the command line runs with the same setting
+        for prompt, think in prompts:
+            want = cli(TINY, prompt, think, n)
+            check(want, "'%s': the command line wrote nothing" % prompt)
+            for api in ("openai", "anthropic"):
+                for stream in (False, True):
+                    r = ask(s, api, [{"role": "user", "content": prompt}], stream, think, n)
+                    check(r["status"] == 200 and want in text_of(r), "GPU %r %s think=%s stream=%s '%s': the server says %r, sluice %r %s" % (env, api, think, stream, prompt, text_of(r)[0], want, r["error"]))
+        check(on_gpu(s), "gpu_parity did not run on the GPU path")
+        s.stop()
+
+
+def turn(s, api, hist, stream, reply=None, n=5):
+    s.script(reply)
+    return ask(s, api, hist, stream, False, n)
+
+
+# (both APIs, streamed and whole, are gpu_parity's; here one API, whole: a token takes seconds on the CPU device)
+# three turns: at each, the model's own answer with reuse and without it. The client then keeps a fixed answer ("ok"), so the next turn goes back to a restore point (the model's own answer is
+# not in the history it sends) and, after the fixed answer was generated, extends the slot. Then a changed message: a restore to an earlier point.
+def case_gpu_turns():
+    on = Server(TINY, env=SPARSE)
+    off = Server(TINY, env=dict(SPARSE, SLUICE_TEST_SERVER_NO_REUSE="1"))
+    check(on_gpu(on), "gpu_turns does not run on the GPU path: %s" % on.text()[-600:])
+    for api, stream in (("anthropic", True),):
+        hist, slot = [], []
+        for k, user in enumerate(("hello there", "and then?", "go on")):
+            hist.append({"role": "user", "content": user})
+            a = turn(on, api, hist, stream)
+            b = turn(off, api, hist, stream)
+            tag = "GPU %s turn %d" % (api, k + 1)
+            check(a["status"] == 200 and b["status"] == 200 and a["completion"], "%s: %s %s" % (tag, a["error"], b["error"]))
+            check(same(a, b), "%s: with reuse %r, without %r" % (tag, text_of(a)[0], text_of(b)[0]))
+            check(b["cached"] == 0 and (a["cached"] > 0 or not k), "%s: cached %r with reuse, %r without" % (tag, a["cached"], b["cached"]))
+            kept = turn(on, api, hist, stream, "ok")  # the slot now holds the history that the client keeps
+            check(kept["content"] == "ok" and kept["cached"] > 0, "%s: %r, cached %r" % (tag, kept["content"], kept["cached"]))
+            slot.append(kept["prompt"])
+            hist.append({"role": "assistant", "content": "ok"})
+        # a changed message: back to the end of an earlier turn
+        for k, words in ((1, "another question"), (2, "something else")):
+            changed = hist[:2 * k] + [{"role": "user", "content": words}]
+            turn(on, api, hist, stream, "ok")  # the slot with the whole conversation again
+            a = turn(on, api, changed, stream)
+            b = turn(off, api, changed, stream)
+            tag = "GPU %s restore to the end of turn %d" % (api, k)
+            check(a["status"] == 200 and same(a, b) and a["completion"], "%s: with reuse %r, without %r %s" % (tag, text_of(a)[0], text_of(b)[0], a["error"]))
+            check(0 < a["cached"] < slot[k], "%s: cached %r, the prompt of turn %d was %r" % (tag, a["cached"], k + 1, slot[k]))
+    on.stop()
+    off.stop()
+
+
+def case_gpu_cancel():
+    s = Server(TINY, env=dict(SPARSE, SLUICE_TEST_SERVER_DELAY_MS="100"))
+    fresh = Server(TINY, env=SPARSE)
+    check(on_gpu(s), "gpu_cancel does not run on the GPU path")
+    s.script("y" * 600)
+    words = [{"role": "user", "content": "short"}]
+    c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=600)
+    c.request("POST", "/v1/chat/completions", json.dumps({"messages": words, "max_tokens": 600, "stream": True, "chat_template_kwargs": {"enable_thinking": False}}), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    r.fp.readline()  # the stream has begun
+    time.sleep(1.0)
+    c.sock.shutdown(socket.SHUT_RDWR)
+    c.close()
+    end = time.monotonic() + 120
+    while "cancelled in the answer" not in s.text() and time.monotonic() < end:
+        time.sleep(0.1)
+    check("cancelled in the answer" in s.text(), "a client that left did not cancel the turn: %s" % s.text()[-400:])
+    s.script(None)
+    a = ask(s, "openai", words, False, False, 8)
+    b = ask(fresh, "openai", words, False, False, 8)
+    check(a["status"] == 200 and same(a, b) and a["cached"] > 0, "after a cancel: %r (cached %r), fresh %r" % (text_of(a)[0], a["cached"], text_of(b)[0]))
+    s.stop()
+    fresh.stop()
+
+
+if GPU and not TINY:
+    print("no tiny Qwen4 (SLUICE_TEST_TINY_QWEN4_GGUF): skipped")
+    sys.exit(77)
 for c in cases:
     started = time.monotonic()
     try:

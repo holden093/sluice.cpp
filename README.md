@@ -4,7 +4,7 @@ sluice is a C inference program for one model family: Qwen3.6-35B-A3B (GGUF arch
 
 What it is not:
 
-- It is a command-line tool. The tree also holds `sluice-server` (the HTTP server; it runs the model on the CPU in tests with small models, not yet proven with a real model or the GPU) and `sluice-agent` (a coding agent that talks to a server); see the documentation below.
+- It is a command-line tool. The tree also holds `sluice-server` (the HTTP server; tested only with small models, on the CPU and on a stand-in for the GPU, not yet proven with a real model or a GPU) and `sluice-agent` (a coding agent that talks to a server); see the documentation below.
 - It runs two model architectures: `qwen35moe` (supported) and `qwen4exp` (in progress, [model pages](docs/models/README.md)). It refuses other models.
 - Nobody has tested it on other hardware than the laptop above (with the Arc 140V GPU). Other hardware can work.
 - llama.cpp is the test reference (a pinned checkout under `reference/`) and the source of the tables in `src/tables.c`. sluice never links it.

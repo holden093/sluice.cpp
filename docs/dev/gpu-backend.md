@@ -112,6 +112,8 @@ Weights, KV cache, recurrent state and the expert cache are imported into the GP
 
 ## Rollback and snapshots (Y5e)
 
+The checkpoints of a whole position (`model_state_save/load`: the chat's cancel and the server's restore points) need no kernel: the device works on the recurrent, conv and n-gram state in the host memory that they copy, and a decode returns only after its kernels ([the server's page](server.md#the-real-engine)). The snapshots below are the rollback points of drafting.
+
 Rollback points (Y5e): a decode with `n_keep > 0` of fewer than 64 tokens (MTP verify: the current token plus up to 62 drafts) runs on the GPU too (`model.gpu_rollback`, set by `gpu_create`; `decode_rows` sets `model.gpu_keep`).
 
 The snapshots `conv_snap`/`dn_snap` (model.c `ensure_snapshots`) are `map_shared` memory in this build, written by the kernels: `sk_gdn_snap` (the default `sk_gdn` layout with a `SNAP` template flag: the state rows still in registers are also stored after every token that has an `undo` in 1..n_keep) and `sk_conv_snap` (before `sk_conv` updates the state); `model_rollback` is the CPU `memcpy` of the old code, valid after the decode's final `sk_wait`, and truncates the KV by `n_past`.

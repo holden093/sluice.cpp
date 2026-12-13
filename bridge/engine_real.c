@@ -437,7 +437,7 @@ int engine_tokenize(engine *e, const engine_request *r, uint64_t id) {
     activity(e); // a chat request is here: a cache that was given back starts to come back while the request is tokenized and queued
     return submit(e, r, id, 0);
 }
-engine_trim engine_trim_kind(const engine *e) { (void)e; return ENG_TRIM_POINTS; } // the CPU's model_state_save/load restore every per-sequence state of both architectures (docs/dev/model.md)
+engine_trim engine_trim_kind(const engine *e) { (void)e; return ENG_TRIM_POINTS; } // model_state_save/load restore every per-sequence state of both architectures, on the CPU and on the GPU path, which keeps that state in the same host memory (docs/dev/model.md)
 
 size_t engine_real_point_bytes(engine *e) { return e->point_bytes; }
 
@@ -467,6 +467,7 @@ void engine_real_info_get(engine *e, engine_real_info *i) {
     i->prompt_processed = atomic_load(&e->prompt_processed);
     i->draft_hash = atomic_load(&e->draft_hash);
     i->points_peak = e->points_peak; // read between turns (test only)
+    i->on_gpu = model_on_gpu(e->o.m); // fixed at load
 }
 
 // ---- a turn (the worker)
@@ -1300,7 +1301,7 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     engine *e = xcalloc(1, sizeof *e);
     e->opt = *opt;
     if (engine_open(&opt->open, &e->o, err, errsz)) { free(e); return NULL; }
-    e->cpu_only = !(e->o.gpu && gpu_backend_present());
+    e->cpu_only = !model_on_gpu(e->o.m); // the loaded model, not the request: a GPU that is not there leaves the run on the CPU
     e->model_id = gguf_identity(e->o.g);
     // presets: the base, then each of the profile's, resolved once with the same flags
     const settings *base = &e->o.st;

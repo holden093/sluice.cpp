@@ -35,12 +35,13 @@
 // The real engine (bridge/engine_real.c, docs/dev/server.md "The real engine") implements exactly these rules. Where it chooses within them:
 //  - State key: "sluice-real;model=<gguf_identity: the model file, with the n-gram table>;profile=<a hash of the resolved template pieces that rendering uses (chat.*, tool.*,
 //    effort, render and stop tokens), never the sampling numbers or the thinking switch>;kv=cell<bytes of one KV cell>;dev=cpu|gpu;adapters=<the request's adapter set, "" for none>".
+//    dev is the device that the loaded model decodes on (cpu when a GPU was asked for and there is none). The two devices do not compute bit-equal states, so no state or point of one is resumed on the other.
 //    The thinking setting, the reasoning effort, the system prompt, the tools and the prefill are in the tokens, not in the key. Sampling settings never are.
 //  - Tokenizing and counting run on a pool of at least two threads of the engine, never on the caller's thread and never on the worker that runs a turn; they read only what is fixed at
 //    load and neither wait for a turn nor change it.
 //  - The answer: its bytes are cleaned to UTF-8 (U+FFFD); what may begin a stop string is held back; the calls of the profile's format are parsed (ENG_TOOL_CALL, one event per call, typed by the
 //    request's schemas) and their text never goes out as content; a forced call is rendered after the closed thinking.
-//  - Capability: ENG_TRIM_POINTS for both architectures on the CPU (model_state_save/load restore the whole per-sequence state of qwen35moe and qwen4exp).
+//  - Capability: ENG_TRIM_POINTS for both architectures on the CPU and on the GPU path (model_state_save/load restore the whole per-sequence state of qwen35moe and qwen4exp).
 //  - Restore points: one at every turn end of a processed prompt (after each token sequence of the profile's user, assistant and system suffix) and at the end of the prompt, the start
 //    of the answer, within a BYTE budget (config key restore_points_mib, default 512 MiB: as many points as fit; it comes out of the expert cache's configured size; docs/runbook/memory.md). One point is the same size for a model
 //    (engine_real_point_bytes; the formula is in docs/dev/server.md), so the budget is a count for it. When the budget is full, the real engine keeps the FIRST point (the end of the system prompt and the tools, which a

@@ -1,6 +1,6 @@
 # Runbook: the server
 
-`sluice-server` keeps one model loaded and answers requests over HTTP, in the form of OpenAI's and Anthropic's APIs. What the requests and answers look like is on [the API page](../dev/server-api.md); how the program works is on [the server's page](../dev/server.md#the-real-engine). It is new: it has been run only with small test models on the CPU, not yet with a real model or the GPU.
+`sluice-server` keeps one model loaded and answers requests over HTTP, in the form of OpenAI's and Anthropic's APIs. What the requests and answers look like is on [the API page](../dev/server-api.md); how the program works is on [the server's page](../dev/server.md#the-real-engine). It is new: it has been run only with small test models, on the CPU and on a stand-in for the GPU, not yet with a real model or a GPU.
 
 ## Start it
 
@@ -48,6 +48,19 @@ The server does not take the sampling flags of `sluice` (`--temp` and so on): a 
 
 - The memory is handled as by `sluice --tui`: the governor, the idle release, the background growth and the preload ([memory](memory.md#memory-in-the-server)). The server can also take restore points back.
 - The server holds one conversation. A request that continues it reuses what was computed; another conversation starts over.
+
+## On the GPU
+
+The server decodes on the integrated GPU when the build has the GPU backend (the default build), as `sluice` does. `--cpu`, or `device = cpu` in the config file, turns it off.
+
+1. Start the server as above and read its error output. A line that begins `gpu` and names the GPU with `(SYCL)` means the GPU is used.
+2. A line `note: no SYCL GPU (<reason>), decoding on the CPU` means it is not: the server runs, on the CPU ([troubleshooting](troubleshooting.md#the-gpu-is-not-found)).
+
+On the GPU:
+
+- The restore points work as on the CPU: a request that goes back in the conversation does not read the history again.
+- Drafting with Qwen4 is not available yet: the server refuses `--draft-max` above 0 at the start with an `error:` line. `drafting` is absent from the status.
+- Qwen4 has a context limit of its own, below.
 
 ## Long answers on the GPU
 

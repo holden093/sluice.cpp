@@ -165,6 +165,9 @@ int model_gpu_over_budget(const model *m, int pos0, int n, char *why, size_t cap
 // 1 and the reason when the model runs on the GPU and a prompt of n_tokens tokens is more than the GPU answers (main checks the prompt before the prefill); 0 otherwise (also on the CPU).
 int model_gpu_prompt_refusal(const model *m, int n_tokens, char *why, size_t cap) { return m->gpu && model_gpu_over_budget(m, 0, n_tokens, why, cap); }
 
+// 1 when the model decodes on the GPU: it was asked for and there is one (without one, gpu_create says so and the run is on the CPU).
+int model_on_gpu(const model *m) { return m->gpu != NULL; }
+
 // The tokens of context that this run can hold: n_ctx, or the GPU's attention reach where the model decodes on the GPU and that is smaller. why: the reason when it is the reach (the turn loops
 // stop at this number and print it), else "". Every turn loop stops before the decode that would pass it, so the GPU's own checks (gpu_sycl.cpp) are never reached from a request.
 int model_context_reach(const model *m, char *why, size_t cap) {
