@@ -60,6 +60,8 @@ void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_k
 // Row 0 is the first of the n_output rows. h is the state after output_norm, [n_embd].
 const float *model_row_h(const model *m, int row);
 void model_row_logits(model *m, int row, float *logits);
+// The tokens of context that this run can hold (n_ctx, or less on the GPU); why: the reason when the GPU's attention reach is the limit, else "" (model.c).
+int model_context_reach(const model *m, char *why, size_t cap);
 // 1 and the reason when the model runs on the GPU and a prompt of n_tokens is longer than the GPU answers (qwen4exp: 2,051 tokens until Q4.10); 0 otherwise.
 int model_gpu_prompt_refusal(const model *m, int n_tokens, char *why, size_t cap);
 

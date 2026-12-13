@@ -41,6 +41,8 @@ static void add_stop(yyjson_mut_doc *d, yyjson_mut_val *o, const engine_event *e
         yyjson_mut_obj_add_str(d, o, "stop_sequence", ev->stop_sequence);
     else
         yyjson_mut_obj_add_null(d, o, "stop_sequence");
+    if (ev && ev->finish_detail) // beside stop_reason
+        yyjson_mut_obj_add_str(d, o, "sluice_finish_detail", ev->finish_detail);
 }
 
 // input_tokens are those computed anew: the reused ones are counted as read from the cache, and nothing is "created"

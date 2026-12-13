@@ -436,6 +436,12 @@ static void test_write_params(const model_params *p) {
     fclose(f);
 }
 
+// The end of a generation at the last token the run can hold: the context, or the GPU's attention reach (why: model_context_reach).
+static void print_full(int reach, const char *why) {
+    if (why[0]) fprintf(stderr, "\ngeneration stopped at %d tokens of context: %s\n", reach, why);
+    else fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", reach);
+}
+
 // Loads the model and, with --mem-target-gib, starts the memory governor. Shared by the one-shot run and -i.
 static model *open_model(const args *a, const gguf *g, mem_gov *mt) {
     model_params mp = {.n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch, .expert_cache_bytes = a->cache_mib << 20, .n_threads = a->n_threads, .mtp = a->draft_max > 0 || a->dump_mtp, .draft_max = a->draft_max, .gpu = a->gpu, .dump_attn = a->dump_attn != NULL,
@@ -677,6 +683,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    char reach_why[300];
+    const int reach = model_context_reach(m, reach_why, sizeof reach_why);
+    if (a.warm_tokens > 0 && reach_why[0] && a.warm_tokens > reach) die("--warm-tokens %d: %s", a.warm_tokens, reach_why);
+
     const int nv = model_n_vocab(m);
     float *logits = xaligned((size_t)nv * 4);
     sampler_scored *sbuf = xmalloc((size_t)nv * sizeof *sbuf);
@@ -758,8 +768,8 @@ int main(int argc, char **argv) {
         while (!done) {
             // Same order as the no-draft loop below: the token is sampled for position n_past, and a full context stops before it is printed.
             if (n_gen >= a.n_predict) break;
-            if (model_n_past(m) >= a.n_ctx) {
-                fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", a.n_ctx);
+            if (model_n_past(m) >= reach) {
+                print_full(reach, reach_why);
                 break;
             }
             if (!a.ignore_eos && tokenizer_is_eog(tk, tok)) break;
@@ -773,7 +783,7 @@ int main(int argc, char **argv) {
             if (n_gen >= a.n_predict) break;
 
             // Draft from the head, starting at the token that is about to be decoded.
-            int room = a.n_ctx - model_n_past(m) - 1, want = a.n_predict - n_gen - 1;
+            int room = reach - model_n_past(m) - 1, want = a.n_predict - n_gen - 1;
             int limit = n_max < room ? n_max : room;
             if (want < limit) limit = want;
             if (limit < 0) limit = 0;
@@ -837,8 +847,8 @@ int main(int argc, char **argv) {
     FILE *force = NULL;
     if (force_path && !(force = fopen(force_path, "r"))) die_errno("open %s", force_path);
     for (; a.draft_max == 0 && n_gen < a.n_predict; n_gen++) {
-        if (model_n_past(m) >= a.n_ctx) {
-            fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", a.n_ctx);
+        if (model_n_past(m) >= reach) {
+            print_full(reach, reach_why);
             break;
         }
         const double ts = now_sec();

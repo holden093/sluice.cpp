@@ -806,6 +806,7 @@ void engine_get_status(engine *e, engine_status *s) {
         .quantization = "IQ4_XS",
         .context_used = used,
         .context_limit = e->opt.context ? e->opt.context : 32768,
+        .context_configured = e->opt.context ? e->opt.context : 32768,
         .generation_live = active ? 11.4 : -1,
         .generation_last = 10.9,
         .prompt_last = 35.1,

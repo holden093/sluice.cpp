@@ -159,6 +159,7 @@ def test_basic_endpoints(s, make):
     check(status == 200 and st["api_version"] == 1 and st["state"] == "ready" and st["queue"] == {"waiting": 0},
           "status %r" % st)
     check(st["model"]["file"] == meta["file"] and st["context"]["limit"] == meta["n_ctx"], "status model")
+    check(st["context"]["configured"] == st["context"]["limit"], "status context %r" % st["context"])  # the stand-in has no GPU: the whole context is usable
     check(st["speed"]["generation_last"] > 0 and "generation_live" not in st["speed"], "status speed")
     check(st["expert_cache"]["phase"] == "steady" and st["expert_cache"]["events"][0]["kind"] == "grow", "status cache")
     check(st["memory"]["available_bytes"] > 0 and "cgroup_limit_bytes" not in st["memory"], "status memory")

@@ -172,8 +172,8 @@ static void emit_tok(chat *ch, int tok) {
     status_tick(ch);
 }
 
-typedef enum { STOP_EOS, STOP_LENGTH, STOP_INT, STOP_FULL } stop_reason;
-static const char *const stop_name[] = {"eos", "length", "interrupted", "context full"};
+typedef enum { STOP_EOS, STOP_LENGTH, STOP_INT, STOP_FULL, STOP_REACH } stop_reason;
+static const char *const stop_name[] = {"eos", "length", "interrupted", "context full", "gpu limit"};
 
 static void decode_tokens(chat *ch, const int *ids, int n, int check_int, int *done) {
     repl_cfg *c = ch->c;
@@ -423,6 +423,14 @@ static int run_prompt(chat *ch, char *w) {
     int *suf;
     const int n_suf = encode_suffix(ch, &suf);
     const int n_past = model_n_past(c->m);
+    char reach_why[300];
+    const int reach = model_context_reach(c->m, reach_why, sizeof reach_why);
+    if (reach_why[0] && n_past + n_ids > reach) { // nothing is inserted
+        msg(ch, CHAT_ERR, "this turn (%d tokens) does not fit: the context holds %d and %s. Nothing was added; /reset starts a new conversation\n", n_ids, n_past, reach_why);
+        free(ids);
+        free(suf);
+        return 2;
+    }
     if (n_ids + n_suf + MIN_REPLY > c->n_ctx - n_past) { // nothing is inserted
         char a[24], b[24], d[24];
         fmt_int(a, sizeof a, n_ids);
@@ -448,7 +456,8 @@ static int run_prompt(chat *ch, char *w) {
     const double t1 = now_sec();
     int n_gen = 0;
     stop_reason why = STOP_INT;
-    if (n_done == n_ids && !chat_int(ch)) why = generate(ch, c->n_ctx - n_suf, &n_gen);
+    if (n_done == n_ids && !chat_int(ch)) why = generate(ch, reach - n_suf, &n_gen);
+    if (why == STOP_FULL && reach_why[0]) why = STOP_REACH;
     if (why == STOP_INT && n_gen == 0) {
         if (!model_state_load(c->m, ch->saved)) die("cannot restore the state before the interrupted turn");
         chat_int_clear(ch);
@@ -463,7 +472,7 @@ static int run_prompt(chat *ch, char *w) {
     const double t2 = now_sec();
     if (chat_int(ch)) chat_int_clear(ch);
     int dummy;
-    decode_tokens(ch, suf, n_suf, 0, &dummy); // the end of the assistant turn, as the template wants
+    if (!reach_why[0] || model_n_past(c->m) + n_suf <= reach) decode_tokens(ch, suf, n_suf, 0, &dummy); // the end of the assistant turn, as the template wants (not past the GPU's reach)
     if (ch->ui.reply_end) ch->ui.reply_end(ch->ui.u);
     free(ids);
     free(suf);
@@ -481,6 +490,7 @@ static int run_prompt(chat *ch, char *w) {
     if (t1 > t0 && n_done > 0) ch->last_prefill_tps = n_done / (t1 - t0);
     if (t2 > t1 && n_gen > 0) ch->last_gen_tps = n_gen / (t2 - t1);
     if (why == STOP_FULL) msg(ch, CHAT_ERR, "context full at %d tokens: the reply stopped. /reset starts a new conversation\n", c->n_ctx);
+    else if (why == STOP_REACH) msg(ch, CHAT_ERR, "the reply stopped: %s. /reset starts a new conversation\n", reach_why);
     else if (why == STOP_INT) msg(ch, CHAT_ERR, "(interrupted)\n");
     if (ctx_pct(ch) >= 90 && why != STOP_FULL) msg(ch, CHAT_ERR, "ctx %d%% - /reset starts a new conversation\n", ctx_pct(ch));
     if (c->stats)
