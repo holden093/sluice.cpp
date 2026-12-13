@@ -15,11 +15,12 @@ struct lp_scratch {
     size_t score_floats, score_bytes, total;
     float *scores;
     int *blocks, *count, *cells, *cnt;
-    size_t sizes[5];
+    float *ws; // the split partials of the list attention (NULL when no list of this model is split)
+    size_t sizes[6];
     void (*release)(void *, size_t);
 };
 
-lp_scratch *lp_scratch_new(int K, int C, int max_blocks, size_t score_budget, int chunk_cap, void *(*alloc)(size_t), void (*release)(void *, size_t)) {
+lp_scratch *lp_scratch_new(int K, int C, int max_blocks, size_t score_budget, int chunk_cap, void *(*alloc)(size_t), void (*release)(void *, size_t), int kv_heads) {
     if (K < 1 || K > 512) die("lp: %d blocks are more than the selection kernel takes (512)", K);
     lp_scratch *s = (lp_scratch *)xcalloc(1, sizeof *s);
     s->K = K; s->C = C; s->cap = chunk_cap; s->max_cells = K * C + C - 1; s->release = release;
@@ -29,8 +30,10 @@ lp_scratch *lp_scratch_new(int K, int C, int max_blocks, size_t score_budget, in
     s->sizes[2] = (size_t)chunk_cap * sizeof(int);
     s->sizes[3] = (size_t)chunk_cap * (size_t)s->max_cells * sizeof(int);
     s->sizes[4] = (size_t)chunk_cap * sizeof(int);
-    void **p[5] = {(void **)&s->scores, (void **)&s->blocks, (void **)&s->count, (void **)&s->cells, (void **)&s->cnt};
-    for (int i = 0; i < 5; i++) {
+    s->sizes[5] = sk_lp_attn_ws_bytes(chunk_cap, kv_heads, s->max_cells);
+    void **p[6] = {(void **)&s->scores, (void **)&s->blocks, (void **)&s->count, (void **)&s->cells, (void **)&s->cnt, (void **)&s->ws};
+    for (int i = 0; i < 6; i++) {
+        if (!s->sizes[i]) continue;
         *p[i] = alloc(s->sizes[i]);
         if (!*p[i]) die("lp: no device memory for the selection scratch (%zu bytes)", s->sizes[i]);
         s->total += s->sizes[i];
@@ -40,8 +43,8 @@ lp_scratch *lp_scratch_new(int K, int C, int max_blocks, size_t score_budget, in
 
 void lp_scratch_free(lp_scratch *s) {
     if (!s) return;
-    void *p[5] = {s->scores, s->blocks, s->count, s->cells, s->cnt};
-    for (int i = 0; i < 5; i++) if (p[i]) s->release(p[i], s->sizes[i]);
+    void *p[6] = {s->scores, s->blocks, s->count, s->cells, s->cnt, s->ws};
+    for (int i = 0; i < 6; i++) if (p[i]) s->release(p[i], s->sizes[i]);
     free(s);
 }
 
@@ -73,8 +76,8 @@ void lp_sparse_attn(lp_scratch *s, const lp_args *a) {
         sk_lp_idx_score(a->iq + (size_t)t0 * (size_t)H * (size_t)D, a->pool, s->scores, nt, pos, C, nb, ld, H, D);
         sk_lp_idx_topk(s->scores, s->blocks, s->count, nt, pos, C, ld, K);
         sk_lp_idx_cells(s->blocks, s->count, s->cells, s->cnt, nt, pos, C, K);
-        sk_lp_attn_list(a->q + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, a->kv_k, a->kv_v, s->cells, s->cnt, a->out + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, nt,
-                        a->kv_heads, a->n_ctx, s->max_cells);
+        sk_lp_attn_flash(a->q + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, a->kv_k, a->kv_v, s->cells, s->cnt, a->out + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, nt,
+                        a->kv_heads, a->n_ctx, s->max_cells, s->ws);
         if (a->on_chunk || a->dump_idx || a->dump_scores) {
             sk_wait();
             if (a->on_chunk) a->on_chunk(a->ctx, t0, nt, s->blocks, s->count, s->cells, s->cnt, s->scores, ld, s->max_cells);
