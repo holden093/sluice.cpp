@@ -667,15 +667,19 @@ About one warm 1,314-token antirez prompt in five takes about twice as long (17 
 
 ### Qwen4 BF16 products through oneMKL (Q4.10k-a)
 
-In a build with oneMKL 2026.2 the large BF16 batch products (64 or more inputs, 8 or more rows) run on oneMKL's GEMM instead of sluice's XMX kernel; `SLUICE_NO_ONEMKL=1` keeps the in-house kernel. Antirez's warm 1,314-token prompt, off (the switch) against on (the default), 10 interleaved pairs a batch size under the exclusive quiet lock, 12,288 MiB cache; a run over 1.5 x the best run of its batch size is a slow run, counted and left out of the medians (`docs/roadmap/epic-evidence/Q4/10k/a/numbers.md`, "Part 3 (i)"):
+In a build with oneMKL 2026.2 the large BF16 batch products (64 or more inputs, 8 or more rows) run on oneMKL's GEMM instead of sluice's XMX kernel; `SLUICE_NO_ONEMKL=1` keeps the in-house kernel. Antirez's warm 1,314-token prompt, off (the switch) against on (the default), interleaved pairs under the exclusive quiet lock (10 at the default batch, 4 at `-b 512`), 12,288 MiB cache; a run over 1.5 x the best run of its batch size is a slow run, counted and left out of the medians. The figures are the reviewer's series on c46567d8 plus this step (`docs/roadmap/epic-evidence/Q4/10k/a/review/logs/analyse.txt`):
 
 | warm prompt, antirez | off | on |
 |---|---|---|
-| default batch, prompt s, median of the fast runs | 2.250 | 2.000 |
-| default batch, slow runs of 10 | 1 | 0 |
-| default batch, generation tok/s (median) | 12.43 | 12.44 |
-| `-b 512`, prompt s, median of the fast runs | 2.885 | 2.680 |
-| `-b 512`, slow runs of 10 | 0 | 0 |
-| `-b 512`, generation tok/s (median) | 12.63 | 12.71 |
+| default batch, prompt s, median of the fast runs | 2.210 | 2.025 |
+| default batch, slow runs of 10 | 2 | 0 |
+| default batch, generation tok/s (median) | 12.48 | 12.44 |
+| `-b 512`, prompt s, median of the fast runs | 2.860 | 2.675 |
+| `-b 512`, slow runs of 4 | 0 | 0 |
+| `-b 512`, generation tok/s (median) | 12.73 | 12.71 |
 
-On was faster in 10 of 10 pairs at both batch sizes. A second series, by the reviewer on c46567d8 plus this step (10 pairs at the default batch, 4 at `-b 512`; `docs/roadmap/epic-evidence/Q4/10k/a/review/logs/analyse.txt`), gave fast medians of 2.210 to 2.025 s (slow runs: 2 off, 0 on) and 2.860 to 2.675 s (none slow), generation 12.48 / 12.44 and 12.73 / 12.71 tok/s. The bar for adoption was a saving of at least about 20% of the dense stage: this document's first series saves 0.250 s (26%) and 0.205 s (21%), the second 0.185 s at both batch sizes (19.2% of a dense stage of 965 ms and 19.4% of 952 ms), which is accepted as meeting it. The dense stage (the BF16 matrix stages of `q4_profile`, 4 pairs; the stages also hold their norms, the gates and the indexer's keys) falls from a median 966 ms to 755 ms. The reference tests against llama.cpp pass with unchanged limits, and `sycl_q4layer_antirez` passes after eight free-run caps of antirez's file were raised to oneMKL's deviations (only the summation order differs; [testing](dev/testing.md)). The first measurements of this document that say the laptop had no oneMKL were true for them.
+On was faster in every pair (10 of 10 and 4 of 4). The first series of the step itself (10 pairs a batch size, `docs/roadmap/epic-evidence/Q4/10k/a/numbers.md`, "Part 3 (i)") gave fast medians of 2.250 to 2.000 s (slow runs 1 off, 0 on) and 2.885 to 2.680 s (none slow). The bar for adoption was a saving of at least about 20% of the dense stage: the reviewer's series saves 0.185 s at both batch sizes (19.2% of a dense stage of 965 ms and 19.4% of 952 ms), which is accepted as meeting it (the step's own series saves 0.250 s, 26%, and 0.205 s, 21%). The dense stage (the BF16 matrix stages of `q4_profile`, 4 pairs; the stages also hold their norms, the gates and the indexer's keys) falls from a median 966 ms to 755 ms. The reference tests against llama.cpp pass with unchanged limits, and `sycl_q4layer_antirez` passes after eight free-run caps of antirez's file were raised to oneMKL's deviations (only the summation order differs; [testing](dev/testing.md)). The first measurements of this document that say the laptop had no oneMKL were true for them.
+
+### Qwen4 format-generic expert kernel on the GPU (Q4.10k-b)
+
+The format-generic routed-expert prompt kernel (off unless `SLUICE_GENERIC_EXPERTS=1`) on the GPU, on real expert tensors with a prompt-like routing (N tokens x 8 experts of 256, back-to-back launches, median of 3 repeats under the exclusive quiet lock; `docs/roadmap/epic-evidence/Q4/10k/b/numbers.md`): Q4_K is level with the current kernel (gate+up 7,025 against 6,705 us at 512 tokens, 9,918 against 9,626 at 1,314; down 3,649 against 3,612 and 6,112 against 6,096) with bit-identical output, IQ3_S 18 to 23% slower; so the current kernels stay the default. The first untuned version was 1.7 to 2.2 times slower. On the warm 1,314-token prompt of antirez's file (10 interleaved pairs a batch size, no slow runs) it is not faster either: median 2.005 s with the current kernels against 2.020 s with the switch at the default batch, 2.685 against 2.720 s at `-b 512` (the switch was faster in 4 and in 0 of 10 pairs); `q4_profile` puts its gate+up stage at 440 against 430 ms. Generation is about 5% slower with the switch (12.61 to 12.00 and 12.66 to 12.03 tok/s), because the decode's small calls also go to it and it has no few-member kernel.

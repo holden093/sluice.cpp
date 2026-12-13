@@ -66,7 +66,10 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
 
 # Built for this machine only: AVX-VNNI-INT8 and F16C are required.
-add_compile_options(-march=native -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
+# The CPU target of every source. "native" (the default) is the machine that builds. On a machine that lacks AVX-VNNI-INT8 (the CPU kernels need it),
+# build for the target that the tests will run on, for instance -DSLUICE_MARCH=lunarlake, and run the tests under an emulator (docs/dev/build.md).
+set(SLUICE_MARCH "native" CACHE STRING "the value of -march= for every source (native: the machine that builds; lunarlake: for a machine without AVX-VNNI-INT8 that runs the tests under Intel SDE)")
+add_compile_options(-march=${SLUICE_MARCH} -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 
 # Leak and memory-error checks (docs/dev/testing.md): -DSLUICE_SANITIZE=address (or undefined, address,undefined) with
@@ -187,12 +190,12 @@ if(SLUICE_SYCL)
 endif()
 
 set(SLUICE_SOURCES
-    src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
+    src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
     src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
-    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     if(SLUICE_HAVE_ONEMKL)
         list(APPEND SLUICE_SOURCES src/sycl/kernels_onemkl.cpp)
         list(APPEND SLUICE_LIBS ${SLUICE_MKL_LIBS})
@@ -241,6 +244,7 @@ if(SLUICE_SYCL)
     endif()
     set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_moe_gen.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     # --disable-new-dtags makes the RPATH (the oneAPI lib directories, CMAKE_BUILD_RPATH) a DT_RPATH, which also covers the
     # libraries the program's own libraries need (libsycl's dependencies; a DT_RUNPATH would not).
     target_link_options(sluicecore PUBLIC -fsycl ${SYCL_AOT} -no-intel-lib=libimf -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -Wl,--disable-new-dtags)
@@ -512,11 +516,27 @@ if(SLUICE_SYCL)
         target_include_directories(onemkl_bf16_bench PRIVATE ${SLUICE_MKL_INCLUDE})
         target_link_libraries(onemkl_bf16_bench PRIVATE sluicecore)
     endif()
+    # Q4.10k-b: the routed-expert prompt kernels on real expert tensors (tools/sycl/moe_gen_bench.cpp).
+    add_executable(moe_gen_bench tools/sycl/moe_gen_bench.cpp)
+    target_compile_options(moe_gen_bench PRIVATE -fsycl ${SYCL_AOT})
+    target_link_libraries(moe_gen_bench PRIVATE sluicecore)
     add_executable(q4_profile tools/sycl/q4_profile.cpp)
     target_compile_options(q4_profile PRIVATE -fsycl ${SYCL_AOT})
     target_link_libraries(q4_profile PRIVATE sluicecore)
     # Y1: SYCL kernels against the CPU on real weights. -fp-model=precise keeps the host reference division exact.
     if(SLUICE_TEST_MODEL)
+        # Q4.10k-b: the format-generic routed-expert kernel on real expert tensors (tests/test_sycl_moegen.cpp).
+        add_executable(test_sycl_moegen tests/test_sycl_moegen.cpp)
+        target_compile_options(test_sycl_moegen PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+        target_link_libraries(test_sycl_moegen PRIVATE sluicecore)
+        if(SLUICE_TEST_MODEL_ANTIREZ)
+            add_test(NAME sycl_moegen_antirez COMMAND test_sycl_moegen ${SLUICE_TEST_MODEL_ANTIREZ})
+            set_tests_properties(sycl_moegen_antirez PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 600)
+        endif()
+        if(SLUICE_TEST_MODEL_GSQ_QWEN4)
+            add_test(NAME sycl_moegen_gsq COMMAND test_sycl_moegen ${SLUICE_TEST_MODEL_GSQ_QWEN4})
+            set_tests_properties(sycl_moegen_gsq PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 600)
+        endif()
         add_executable(test_sycl_kernels tests/test_sycl_kernels.cpp)
         target_compile_options(test_sycl_kernels PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
         target_link_libraries(test_sycl_kernels PRIVATE sluicecore)
@@ -567,6 +587,9 @@ include(cmake/q4_7.cmake)
 # Q4.7b: the low-bit IQ types (cmake/q4_7b.cmake).
 include(cmake/q4_7b.cmake)
 
+# Q4.12k-a: block decoders of the expert types and the IQ1_S scalar dequantizer (cmake/q4_12k.cmake).
+include(cmake/q4_12k.cmake)
+
 # Q4.8: the GPU matrix kernels of the Qwen4 types (cmake/q4_8.cmake).
 include(cmake/q4_8.cmake)
 
@@ -598,3 +621,6 @@ include(cmake/q4_9d.cmake)
 
 # Q4.9e: the GPU variants of the Qwen4 reference tests (cmake/q4_9e.cmake).
 include(cmake/q4_9e.cmake)
+
+# Q4T: the tiny Qwen4 with an independent PyTorch oracle (cmake/q4_tiny.cmake, tools/tiny/).
+include(cmake/q4_tiny.cmake)

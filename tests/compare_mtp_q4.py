@@ -18,9 +18,10 @@ import math
 import os
 import sys
 
-V, W = 248320, 8192
+V, W = int(os.environ.get("Q4_MTP_V", 248320)), int(os.environ.get("Q4_MTP_W", 8192))  # tests/test_q4_tiny.sh sets both for the tiny model
 REC = V + W
-FACTOR, FLOOR = 2.0, 1e-6
+FACTOR, FLOOR = float(os.environ.get("Q4_MTP_FACTOR", 2.0)), 1e-6  # Q4_MTP_FACTOR: a factor set by measurement for one run (docs/dev/testing.md, rule 5(b)); tests/test_q4_tiny.sh
+TOP_MARGIN = float(os.environ.get("Q4_MTP_TOP_MARGIN", 0))  # the share of records by which a top-token count may fall below the noise's: rule 3's margin (0.05) for the tiny model's 96 records
 
 
 def load(path):
@@ -102,6 +103,7 @@ def main():
         print("%-22s %12.3e %12.3e %12.3e  %s" % (k.replace("dl", "logit 1-cos").replace("dh", "h 1-cos").replace("_", " "), e[k], worst, limit, "ok" if good else "FAIL"))
     for k, what in (("top", "top token equal"), ("top0", "step-0 top equal")):
         lo = min(n[k] for n in noises)
+        lo -= int(TOP_MARGIN * e["n"])
         good = e[k] >= lo
         ok &= good
         print("%-22s %12d %12d %12d  %s  (of %d records)" % (what, e[k], lo, lo, "ok" if good else "FAIL", e["n"]))

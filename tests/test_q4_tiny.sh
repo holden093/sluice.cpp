@@ -1,0 +1,119 @@
+#!/bin/bash
+# Q4T: sluice on the tiny Qwen4 (docs/dev/testing.md, "Qwen4 tiny") against the PyTorch oracle (transformers' Qwen4MoeTextModel, float32) and llama.cpp's own run of the same
+# file, on the CPU: four token sequences (24 tokens, 44 just past the sparse limit of 35 tokens, 280 and 700), two quantized files (routed experts Q4_K and Q8_0).
+# Usage: tests/test_q4_tiny.sh <tiny dir> <build dir> [q4k|q8|all]
+#   <tiny dir> is the output of tools/tiny/make_tiny.sh (-DSLUICE_TEST_TINY_QWEN4=<dir>); the test skips (77) without it.
+# Judged with tools/ref_compare.cpp by the rule of docs/dev/testing.md ("Qwen4 reference: noise floor and thresholds"): every layer (--cut 7: the tiny model has 8), the output
+# (KL, logit cosine, top token) and the routing, each at most 2 x llama.cpp's own deviation from the oracle plus 1e-6 (factor, floor and margin are the rule's; none is changed).
+# Besides: the blocks the indexer picks against the oracle's (the share of identical sets and the mean overlap at least llama.cpp's minus 0.005, as q4_forward_8k), and the MTP head
+# (tests/compare_mtp_q4.py) on the three sequences that have it.
+set -eu
+tiny=${1:-}
+build=$(cd "${2:-build}" && pwd)
+which=${3:-all}
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/.." && pwd)
+if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-q4k.gguf" ]; then
+    echo "no tiny Qwen4 set ($tiny; tools/tiny/make_tiny.sh makes it): skipped"
+    exit 77
+fi
+tiny=$(cd "$tiny" && pwd)
+. "$here/isolate_config.sh"
+case $which in all) variants="q4k q8" ;; q4k|q8) variants=$which ;; *) echo "q4k, q8 or all"; exit 2 ;; esac
+work=$build/q4_tiny
+. "$here/clean_dumps.sh"
+fresh_dir "$build" "$work"
+# the files are the ones the oracle was made with
+(cd "$tiny" && sha256sum -c --quiet SHA256SUMS) || { echo "q4_tiny: FAIL (a file of $tiny does not match its SHA256SUMS)"; exit 1; }
+# the sparse limit the documentation and meta.json state is the first position at which the oracle's indexer picks blocks: no earlier, and the 44-token sequence reaches it
+python3 -I - "$tiny" <<PY || { echo "q4_tiny: FAIL (first sparse position)"; exit 1; }
+import json, struct, sys
+t = sys.argv[1]
+want = json.load(open(t + "/oracle/meta.json"))["first_sparse_position"]
+b = open(t + "/oracle-q4k/p44.sel", "rb").read()
+pos, i = [], 0
+while i < len(b):
+    layer, p, n = struct.unpack_from("<3i", b, i)
+    pos.append(p)
+    i += 12 + 4 * n
+assert pos and min(pos) == want, "meta says %d, the oracle first picks at %s" % (want, min(pos) if pos else None)
+assert not open(t + "/oracle-q4k/s24.sel", "rb").read(), "the 24-token sequence must have no sparse token"
+PY
+${CXX_REF:-g++} -O2 -std=c++17 "$repo/tools/ref_compare.cpp" -o "$work/ref_compare"
+engine=("$build/sluice")
+# on a machine without AVX-VNNI-INT8 (a SLUICE_MARCH=lunarlake build, docs/dev/build.md): SLUICE_TEST_EMULATOR='sde64 -lnl --' runs the binary under Intel SDE
+if [ -n "${SLUICE_TEST_EMULATOR:-}" ]; then read -r -a emu <<< "$SLUICE_TEST_EMULATOR"; engine=("${emu[@]}" "$build/sluice"); fi
+fail=0
+for v in $variants; do
+    for c in s24 p44 x8 x20; do
+        ora=$tiny/oracle-$v
+        ref=$tiny/ref-$v
+        ngen=$(wc -w < "$ora/$c.gen.ids")
+        nprompt=$(wc -w < "$ora/$c.ids")
+        ub=$(python3 -I -c "import json;print([x['ubatch'] for x in json.load(open('$tiny/oracle/meta.json'))['cases'] if x['name']=='$c'][0])")
+        calls=$(python3 -I -c "
+n, ub, g = $nprompt, $ub, $ngen
+print(','.join([str(min(ub, n - i)) for i in range(0, n, ub)] + ['1'] * g))")
+        o=$work/$v-$c
+        SLUICE_TEST_DUMP_IDX="$o.sel" SLUICE_TEST_FORCE_TOKENS="$ora/$c.gen.ids" "${engine[@]}" -m "$tiny/gguf/tiny-$v.gguf" --cpu --tokens "$ora/$c.ids" -n "$ngen" --temp 0 --ignore-eos \
+            -b "$ub" -c $((nprompt + ngen + 64)) --cache-mib 512 --dump-logits "$o.logits" --dump-layers "$o.layers" --dump-experts "$o.experts" > "$o.run.log" 2>&1 \
+            || { tail -5 "$o.run.log"; echo "q4_tiny ($v $c): FAIL (sluice)"; fail=1; continue; }
+        python3 -I "$repo/tools/q4_layers_idx.py" "$o" 8 512 "$calls"
+        # 1. the layers, the output and the routing, with llama.cpp's deviation from the oracle as the noise: its default build and, when the set has them, its builds without
+        #    llamafile (r) and without the repacked kernels (n)
+        noise=(--noise "$ref/$c")
+        tight=()
+        for k in r n; do [ -f "$ref/$c$k.logits" ] && noise+=(--noise "$ref/$c$k") && tight+=(--noise "$ref/$c$k"); done
+        if ! "$work/ref_compare" "$o" "$ora/$c" 1024 512 8 --streams 4 "${noise[@]}" --cut 7 --factor 2 --floor 1e-6 --margin 0.05 > "$o.cmp.log"; then
+            tail -30 "$o.cmp.log"; echo "q4_tiny ($v $c): FAIL"; fail=1; continue
+        fi
+        # 1b. the first three layers (before the first sparse layer) against llama.cpp itself, not the oracle: the two agree to 1e-7 there (layer 0 to 3e-15), the noise between llama.cpp's
+        #     builds is the only slack. The layers from 3 on are not judged this way: a block pick that flips between two near-equal scores moves them by more than any noise of the first layers.
+        if ! "$work/ref_compare" "$o" "$ref/$c" 1024 512 8 --streams 4 --layers-only "${tight[@]}" --cut 2 --factor 2 --floor 1e-6 --margin 0.05 > "$o.tight.log"; then
+            tail -20 "$o.tight.log"; echo "q4_tiny ($v $c): FAIL (layers 0 to 2 against llama.cpp)"; fail=1; continue
+        fi
+        # 1c. the median of every layer against llama.cpp's own deviation from the oracle (--median-only, factor 1.25, floor 5e-8). FITTED to sluice's current output, not derived from noise:
+        #     1.25 is the smallest factor under which the 16 runs pass with llama.cpp's three builds as the noise (the worst run uses 83% of its limit; at layer 1 only the floor lets it pass).
+        #     A failure here calls for the analysis of rule 5 (docs/dev/testing.md), not for another factor. The median is not moved by the few tokens that flip at a near tie, so it sees an
+        #     error in a layer that is the same for every token: a 1% scale of the attention's logits moves layer 3's median by 20% to 40%.
+        medn=(--noise "$ref/$c")
+        for k in r n; do [ -f "$ref/$c$k.logits" ] && medn+=(--noise "$ref/$c$k"); done
+        if ! "$work/ref_compare" "$o" "$ora/$c" 1024 512 8 --streams 4 --layers-only --median-only "${medn[@]}" --cut 7 --factor 1.25 --floor 5e-8 > "$o.median.log"; then
+            tail -20 "$o.median.log"; echo "q4_tiny ($v $c): FAIL (the layers' medians against llama.cpp's)"; fail=1; continue
+        fi
+        # 2. the indexer's picked blocks (sparse sequences only)
+        if [ -s "$ora/$c.sel" ]; then
+            python3 -I "$here/q4_tiny_picks.py" "$ora/$c.sel" "$o.sel" "$ref/picks-$c.txt" > "$o.picks.log" || { cat "$o.picks.log"; echo "q4_tiny ($v $c): FAIL (picked blocks)"; fail=1; continue; }
+            tail -1 "$o.picks.log"
+        fi
+        # 3. the MTP head
+        if [ -f "$ora/$c.mtp" ]; then
+            SLUICE_TEST_FORCE_TOKENS="$ora/$c.gen.ids" "${engine[@]}" -m "$tiny/gguf/tiny-$v.gguf" --cpu --tokens "$ora/$c.ids" -n "$ngen" --temp 0 --ignore-eos -b "$ub" \
+                -c $((nprompt + ngen + 64)) --cache-mib 512 --dump-mtp "$o.mtp" > "$o.mtp.run.log" 2>&1 || { tail -5 "$o.mtp.run.log"; echo "q4_tiny ($v $c): FAIL (sluice --dump-mtp)"; fail=1; continue; }
+            # rule 5(b): the q8 file's 280-token run has llama.cpp's build without llamafile as the worst noise, and sluice, whose kernels are of that family (its logits are 7e-6 from that build's and
+            # 2.1e-5 from the oracle's, numbers.md round 3), is 2.06 times it in the median logit 1 - cosine and 2.04 times in h: the factor of this one run is 2.1; every other run keeps 2
+            mtp_factor=2
+            [ "$v $c" = "q8 x8" ] && mtp_factor=2.1
+            mnoise=("$ref/$c.mtp")
+            for k in r n; do [ -f "$ref/$c$k.mtp" ] && mnoise+=("$ref/$c$k.mtp"); done
+            Q4_MTP_V=1024 Q4_MTP_W=2048 Q4_MTP_TOP_MARGIN=0.05 Q4_MTP_FACTOR=${mtp_factor} python3 -I "$here/compare_mtp_q4.py" "$o.mtp" "$ora/$c.mtp" "${mnoise[@]}" > "$o.mtp.log" || { tail -12 "$o.mtp.log"; echo "q4_tiny ($v $c): FAIL (MTP head)"; fail=1; continue; }
+        fi
+        echo "q4_tiny ($v $c): PASS ($(grep -E '^per position' "$o.cmp.log" | sed 's/^per position: //'))"
+    done
+done
+# the low-bit mix (IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M experts, the file of the DASLab kernels' step): sluice does not load it yet, so what is checked is the refusal. When the loader
+# takes these types this block becomes a comparison like the one above (ref-iq and oracle-iq are in the set for it).
+if [ -f "$tiny/gguf/tiny-iq.gguf" ] && [ "$which" = all ]; then
+    if "${engine[@]}" -m "$tiny/gguf/tiny-iq.gguf" --cpu --tokens "$tiny/oracle/s24.ids" -n 2 --temp 0 --ignore-eos -c 128 --cache-mib 64 > "$work/iq.log" 2>&1; then
+        echo "q4_tiny (iq): sluice loads the low-bit mix now: make this check a comparison (docs/dev/testing.md, Qwen4 tiny)"; fail=1
+    elif grep -q "ffn_gate_exps.weight has weight type IQ3_S .*which this model does not use there" "$work/iq.log"; then
+        echo "q4_tiny (iq): PASS (refused: $(grep -o 'tensor [^ ]* has weight type [A-Z0-9_]*' "$work/iq.log" | head -1))"
+    else
+        tail -3 "$work/iq.log"; echo "q4_tiny (iq): FAIL (not the expected refusal)"; fail=1
+    fi
+fi
+[ "$fail" = 0 ] || exit 1
+clean_dumps "$build" "$work"
+# nothing big is left behind after a pass (the dumps of the 700-token sequence are 42 MB each)
+if [ "${SLUICE_TEST_KEEP_DUMPS:-}" != 1 ] && [ -n "$(find "$work" -type f -size +1M ! -name '*.log' | head -1)" ]; then echo "q4_tiny: FAIL (dumps left in $work)"; exit 1; fi
+echo "q4_tiny: PASS"

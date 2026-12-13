@@ -11,6 +11,8 @@
 //   --floor X       (default 1e-6) ... plus this much (the noise is zero for identical dumps)
 //   --cut L         the per-layer limits apply to the layers 0..L only (default: every layer)
 //   --margin M      (default 0.05) routing and top-token shares may fall M below the noise's
+//   --median-only  with --layers-only: judge only the median per-token deviation of each layer (no p1, no routing share): the median is not moved by the few tokens whose routing or
+//                   selection flips at a near tie, so a small error in a layer that is the same for every token (Q4T: a 1% attention scale) shows in it (docs/dev/testing.md, Qwen4 tiny)
 //   --layers-only   judge the layers (per-layer deviation and routing share, layers 0..cut) only: the logits files are not read and the output checks are left out (a test run whose
 //                   later layers are not finished, Q4.4: the n-gram layer is a stub)
 //
@@ -123,7 +125,7 @@ template <class T> static std::map<int, std::vector<const T *>> by_layer(const s
     return m;
 }
 
-static bool layers_only = false;
+static bool layers_only = false, median_only = false;
 
 static metrics measure(const std::string &a, const std::string &b, size_t nv, size_t ne, size_t nr, size_t streams, bool quiet) {
     metrics m;
@@ -264,7 +266,7 @@ static metrics measure(const std::string &a, const std::string &b, size_t nv, si
 }
 
 int main(int argc, char **argv) {
-    if (argc < 6) { fprintf(stderr, "usage: ref_compare A B n_vocab n_embd n_routed [--streams S] [--noise N] [--factor F] [--floor X] [--cut L] [--margin M] [--layers-only]\n"); return 2; }
+    if (argc < 6) { fprintf(stderr, "usage: ref_compare A B n_vocab n_embd n_routed [--streams S] [--noise N] [--factor F] [--floor X] [--cut L] [--margin M] [--layers-only [--median-only]]\n"); return 2; }
     const std::string A = argv[1], B = argv[2];
     const size_t nv = (size_t)atol(argv[3]), ne = (size_t)atol(argv[4]), nr = (size_t)atol(argv[5]);
     size_t streams = 1;
@@ -280,6 +282,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--cut")) cut = atol(val());
         else if (!strcmp(argv[i], "--margin")) margin = atof(val());
         else if (!strcmp(argv[i], "--layers-only")) layers_only = true;
+        else if (!strcmp(argv[i], "--median-only")) median_only = true;
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (!streams) streams = 1;
@@ -315,11 +318,12 @@ int main(int argc, char **argv) {
         const double lm = factor * (1 - it->second.med) + floor_, lp = factor * (1 - it->second.p1) + floor_;
         snprintf(w, sizeof w, "layer %d median deviation", kv.first);
         check(w, 1 - kv.second.med, lm, 1 - kv.second.med <= lm);
+        if (median_only) continue;
         snprintf(w, sizeof w, "layer %d p1 deviation", kv.first);
         check(w, 1 - kv.second.p1, lp, 1 - kv.second.p1 <= lp);
     }
     for (const auto &kv : t.route_layer) {
-        if (kv.first > cut) continue;
+        if (kv.first > cut || median_only) continue;
         const auto it = n.route_layer.find(kv.first);
         if (it == n.route_layer.end()) continue;
         char w[64];
