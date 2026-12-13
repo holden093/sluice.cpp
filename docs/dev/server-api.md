@@ -57,7 +57,7 @@ The prompt is also limited, per request, so that one huge request cannot use the
 | Limit | Default | Checked | Refused with |
 |---|---|---|---|
 | The text of the prompt (messages, thinking, tool calls, tools, prefill), `max_prompt_bytes` | 4 MiB | when the request has been read, before anything is tokenized, also for `count_tokens` | 413 `too_large` (Anthropic API: `request_too_large`) |
-| The tokens of the prompt, `max_prompt_tokens` | off: the context limit of the model | after the tokenization, also for `count_tokens` | with a limit given: 413 `too_large`; without: 400 `context_full` (the same error as a prompt that does not fit), before the engine starts a turn |
+| The tokens of the prompt, `max_prompt_tokens` | off: the context limit of the model (on the GPU the smaller of `-c` and the GPU's reach, `context.limit`) | after the tokenization, also for `count_tokens` | with a limit given: 413 `too_large`; without: 400 `context_full` (the same error as a prompt that does not fit), before the engine starts a turn |
 
 The defaults are made so that a normal agent session is never refused: a context of 262,144 tokens holds about 1 MiB of text, and the byte limit is four times that and half the body limit (8 MiB); the token limit that applies without a setting is the context itself, which the model cannot read beyond anyway. The sluice-server program (E7) takes the two limits as options and as the config keys `max_prompt_bytes` and `max_prompt_tokens` (0 for the default); the test program of the core takes `--max-prompt-bytes` and `--max-prompt-tokens`. The refusal leaves the slot, the queue and the running turn as they were. The `message` says the size and the limit.
 
@@ -169,10 +169,12 @@ An answer is always valid UTF-8 (the real engine): a sequence of the model's byt
 |---|---|
 | `stop` | The model ended its turn, or a `stop` string appeared. |
 | `tool_calls` | The answer holds tool calls. Run them and send the results. |
-| `length` | The answer reached `max_tokens` or the context limit. |
+| `length` | The answer reached `max_tokens`, the context limit or the GPU's attention limit (see `sluice_finish_detail`). |
 | `cancelled` | **Proposed.** The client used the cancel endpoint. |
 
 An answer without `stream` is one `chat.completion` object with `choices[0].message` and `finish_reason`.
+
+**`sluice_finish_detail`** (a sluice field) is present only when a `length` end came from neither `max_tokens` nor the context limit: today, Qwen4 on the GPU at the 2,051 tokens of context that its attention reaches ([running](../runbook/server.md#long-answers-on-the-gpu)). It is a sentence for people; do not parse it. It is in `choices[0]` beside `finish_reason`: in the body, and in a stream in the chunk that carries the `finish_reason`. The turn is consistent: the usage counts what was generated, and the conversation holds it.
 
 ### Usage
 
@@ -268,7 +270,7 @@ The `signature` of a thinking block is a mark made by sluice, such as `sluice-un
 
 - `content` is a list of `thinking`, `text` and `tool_use` blocks, in the order the model wrote them. It is empty when the model wrote nothing that is shown.
 - A `tool_use` block has `id` (`toolu_...`), `name` and `input` (an object). If the model wrote an input that is no JSON object, an answer without a stream gets status 500; a streamed one passes the text on as it is. A call cut off by `max_tokens` has the input `{}`.
-- `stop_reason` is `end_turn`, `max_tokens`, `tool_use` or `stop_sequence`. For `stop_sequence`, the field `stop_sequence` holds the string that matched.
+- `stop_reason` is `end_turn`, `max_tokens`, `tool_use` or `stop_sequence`. For `stop_sequence`, the field `stop_sequence` holds the string that matched. An answer that stopped at the GPU's attention limit has `max_tokens` and `sluice_finish_detail` beside `stop_reason`: in the body, and in a stream in the `delta` of `message_delta` ([finish reasons](#finish-reasons)).
 - `cache_read_input_tokens` is the part of the prompt that was reused. `input_tokens` is the rest, so the two add up to the whole prompt. `cache_creation_input_tokens` is always 0.
 - Every answer has a `request-id` header.
 
@@ -298,7 +300,7 @@ With an `anthropic-version` header, the list has Anthropic's shape ([its page](h
  "first_id": "sluice", "last_id": "sluice", "has_more": false}
 ```
 
-The ids are those of the OpenAI list. `created_at` is when the server started. `max_input_tokens` is the context limit. All entries come in one page: `limit`, `before_id` and `after_id` are not used. Errors for such a request have Anthropic's shape. `GET /v1/models/ID` does not exist.
+The ids are those of the OpenAI list. `created_at` is when the server started. `max_input_tokens` is the context limit (the status's `context.limit`). All entries come in one page: `limit`, `before_id` and `after_id` are not used. Errors for such a request have Anthropic's shape. `GET /v1/models/ID` does not exist.
 
 ### Errors
 
@@ -348,7 +350,7 @@ The list holds the model and one entry for each preset. A request with an `anthr
 - `file`: the name of the model file (the first file of a split model).
 - `quantization`: the compressed number format of the weights.
 - `sha256`: the checksum of the file, or `null` when the server does not know it. The server does not read the whole file only to compute it.
-- `n_ctx`: the context limit, in tokens. The context is all the text that the model can see at once.
+- `n_ctx`: the context limit, in tokens (the status's `context.limit`: on the GPU it can be smaller than `-c`). The context is all the text that the model can see at once. `sluice-agent` reads it once, at its start, for the point at which it offers `/compact`.
 
 ## Other endpoints
 
@@ -393,7 +395,8 @@ The **expert cache** is the memory that holds the most used parts of the model (
 | `model.file` | text | Model file name. | Today |
 | `model.quantization` | text | Number format of the weights. | E7 |
 | `context.used` | tokens | Tokens in the conversation slot: the last prompt and its answer (see Prompt reuse). While a request runs, the engine's own count. | Today |
-| `context.limit` | tokens | Context limit. | Today |
+| `context.limit` | tokens | The context that a conversation can really use: the configured context, or less where the GPU cannot attend that far (Qwen4: 2,051 tokens). Size a conversation by this number. | Today |
+| `context.configured` | tokens | The context that the server was started with (`-c`). Larger than `context.limit` only when the GPU sets the limit. | Today (server) |
 | `speed.generation_live` | tokens/s | Speed of the answer in progress. Only while one is made. | Today |
 | `speed.generation_last` | tokens/s | Speed of the last answer. | Today |
 | `speed.prompt_last` | tokens/s | Speed of the last prompt. | Today |
@@ -422,7 +425,7 @@ Example:
 ```json
 {"api_version": 1, "state": "busy",
  "model": {"file": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "quantization": "IQ4_XS"},
- "context": {"used": 4205, "limit": 32768},
+ "context": {"used": 4205, "limit": 32768, "configured": 32768},
  "speed": {"generation_live": 11.4, "generation_last": 10.9, "prompt_last": 35.1},
  "expert_cache": {"size_bytes": 8589934592, "target_bytes": 8589934592, "hit_rate": 95.2, "phase": "steady",
    "events": [{"time": 1796515100, "kind": "grow", "size_bytes": 8589934592}]},

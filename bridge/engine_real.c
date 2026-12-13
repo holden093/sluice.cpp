@@ -117,6 +117,7 @@ struct engine {
     engine_token *slot;
     size_t n_slot, cap_slot;
     char slot_key[640];
+    char reach_why[300];         // worker only: why the GPU's attention reach limits the answer, "" when the context does (model_context_reach); events point into it
     rpoint *pts;
     int n_pts, max_points;  // max_points: the budget in whole points
     int points_peak;        // the most point states that have been alive at once
@@ -549,11 +550,12 @@ static void turn_over(engine *e) {
 }
 
 static void publish(engine *e, const char *kind);
-static void last_event(engine *e, engine_event_type type, engine_finish finish, int64_t prompt, int64_t cached, int64_t completion, const char *stop_seq) {
+static void last_event(engine *e, engine_event_type type, engine_finish finish, int64_t prompt, int64_t cached, int64_t completion, const char *stop_seq, const char *detail) {
     if (e->has_gov) mem_gov_tick_now(&e->gov); // what the turn saved is counted, and the report has the points that are left
     publish(e, NULL); // before the event: whoever reads the status after the answer sees this turn's
     qev *q = mk(type);
     q->ev.finish = finish;
+    q->ev.finish_detail = detail; // points into the engine, which outlives the event
     q->ev.prompt_tokens = prompt;
     q->ev.cached_tokens = cached;
     q->ev.completion_tokens = completion;
@@ -819,7 +821,8 @@ static int sample_tok(engine *e, sampler *smp, const float *logits, int in_think
 
 static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, int n_suf, int64_t *n_gen) {
     model *m = e->o.m;
-    const int n_ctx = e->o.n_ctx, nv = model_n_vocab(m);
+    char unused[300];
+    const int n_ctx = model_context_reach(m, unused, sizeof unused), nv = model_n_vocab(m); // the GPU's reach where that is smaller than the context
     engine_finish fin = ENG_FINISH_LENGTH;
     if (e->o.draft_max <= 0) {
         for (;;) {
@@ -920,6 +923,7 @@ static void run_turn(engine *e, const engine_request *r) {
         error_event(e, 400, "context_full", msg, (int64_t)n);
         return;
     }
+    const int reach = model_context_reach(m, e->reach_why, sizeof e->reach_why); // the answer stops here (n_ctx, or the GPU's attention reach)
     if (model_gpu_prompt_refusal(m, (int)n, why, sizeof why)) { free(suf); error_event(e, 400, "context_full", why, (int64_t)n); return; }
     // the mode: reuse what the slot allows and the request asks, else start over (engine.h always allows that), with one log line and the true cached_tokens
     char key[640];
@@ -985,7 +989,7 @@ static void run_turn(engine *e, const engine_request *r) {
     if (cancelled) {
         free(suf);
         logf_(e, "cancelled in the prompt after %zu of %zu tokens", done, n);
-        last_event(e, ENG_DONE, ENG_FINISH_CANCELLED, (int64_t)n, (int64_t)cached, 0, NULL);
+        last_event(e, ENG_DONE, ENG_FINISH_CANCELLED, (int64_t)n, (int64_t)cached, 0, NULL, NULL);
         return;
     }
     // sampling: the settings of the preset, then what the request gave
@@ -1049,7 +1053,12 @@ static void run_turn(engine *e, const engine_request *r) {
     yyjson_doc_free(g.tools);
     sampler_free(&smp);
     // the end of the assistant's turn, as the template wants it (chat.c does the same): the next prompt re-renders the answer with it
-    if (suf && model_n_past(m) + n_suf <= n_ctx) {
+    const char *detail = NULL;
+    if (fin == ENG_FINISH_LENGTH && e->reach_why[0] && n_gen < limit && model_n_past(m) + n_suf >= reach) {
+        detail = e->reach_why;
+        logf_(e, "stopped in the answer after %lld tokens: %s", (long long)n_gen, detail);
+    }
+    if (suf && model_n_past(m) + n_suf <= reach) {
         for (int i = 0; i < n_suf; i += n_ubatch) {
             const int k = n_suf - i < n_ubatch ? n_suf - i : n_ubatch;
             model_decode(m, suf + i, k, e->logits);
@@ -1059,7 +1068,7 @@ static void run_turn(engine *e, const engine_request *r) {
     }
     free(suf);
     if (g.stop_hit) logf_(e, "stopped at the stop string");
-    last_event(e, ENG_DONE, fin, (int64_t)n, (int64_t)cached, n_gen, g.stop_hit);
+    last_event(e, ENG_DONE, fin, (int64_t)n, (int64_t)cached, n_gen, g.stop_hit, detail);
 }
 
 // ---- the memory: status, the governor's hooks, idle time
@@ -1249,7 +1258,9 @@ void engine_get_status(engine *e, engine_status *s) {
     s->state = ENG_READY;
     s->model_file = e->o.g ? gguf_part_path(e->o.g, 0) : NULL;
     s->context_used = atomic_load(&e->ctx_used);
-    s->context_limit = e->o.n_ctx;
+    char why[300];
+    s->context_limit = model_context_reach(e->o.m, why, sizeof why); // reads only what is fixed at load
+    s->context_configured = e->o.n_ctx;
     s->generation_live = s->generation_last = s->prompt_last = -1;
     s->memory_cgroup_limit_bytes = -1;
     pthread_mutex_lock(&e->smu);

@@ -49,6 +49,15 @@ The server does not take the sampling flags of `sluice` (`--temp` and so on): a 
 - The memory is handled as by `sluice --tui`: the governor, the idle release, the background growth and the preload ([memory](memory.md#memory-in-the-server)). The server can also take restore points back.
 - The server holds one conversation. A request that continues it reuses what was computed; another conversation starts over.
 
+## Long answers on the GPU
+
+Qwen4 on the GPU attends a context of at most 2,051 tokens, also when `-c` is larger (`--cpu` has no such limit). The server keeps serving:
+
+- An answer that reaches the limit ends with `finish_reason` `length` (Anthropic: `stop_reason` `max_tokens`) and the field `sluice_finish_detail`, which says why. The log has `stopped in the answer after N tokens:` and the same reason.
+- A request whose prompt is already past the limit gets status 400, `context_full`, with the reason. Start a shorter conversation.
+- A prompt that is within the limit but leaves no room for the end of the assistant's turn gets status 200 with an empty answer, `length` and `sluice_finish_detail`.
+- The server reports the limit that holds: the status field `context.limit`, `meta.n_ctx` of `/v1/models` and `max_input_tokens` of the Anthropic model list are 2,051 there, and `context.configured` is `-c`. `sluice-agent` takes the point at which it offers `/compact` from `meta.n_ctx`; it offers, it does not compact by itself.
+
 ## Errors
 
 A bad option or a model that cannot be opened writes `error: ` and a reason, and the program ends with exit code 1.

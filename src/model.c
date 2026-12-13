@@ -146,18 +146,30 @@ int model_gpu_fit(const model *m, char *why, size_t cap) {
     return gpu_impl_for(m, why, cap) != NULL;
 }
 
-// 1 and the reason when the GPU cannot answer a batch of n tokens at position pos0: qwen4exp's dense attention reads every cell of a context up to idx_top_blocks * idx_compress + idx_compress - 1
-// tokens (2,051), which is what the indexer's own answer is up to there; a longer context needs its sparse selection on the GPU (Q4.10). 0 when the batch is within it (or the model has no indexer).
+// The context that the GPU's attention reaches: qwen4exp's dense attention reads every cell of a context up to idx_top_blocks * idx_compress + idx_compress - 1 tokens (2,051), which is what the
+// indexer's own answer is up to there; a longer context needs its sparse selection on the GPU (Q4.10). 0 for a model without an indexer (no limit of this kind).
+static int gpu_dense_reach(const model *m) { return m->idx_dim > 0 ? m->idx_compress * m->idx_top_blocks + m->idx_compress - 1 : 0; }
+
+// 1 and the reason when the GPU cannot answer a batch of n tokens at position pos0 (it would pass that reach); 0 when the batch is within it.
 int model_gpu_over_budget(const model *m, int pos0, int n, char *why, size_t cap) {
-    if (m->idx_dim <= 0) return 0;
-    const int limit = m->idx_compress * m->idx_top_blocks + m->idx_compress - 1;
-    if (pos0 + n <= limit) return 0;
+    const int limit = gpu_dense_reach(m);
+    if (!limit || pos0 + n <= limit) return 0;
     snprintf(why, cap, "a context of %d tokens is more than the %d the GPU attends densely: the indexer's sparse selection on the GPU comes with Q4.10 (use --cpu)", pos0 + n, limit);
     return 1;
 }
 
 // 1 and the reason when the model runs on the GPU and a prompt of n_tokens tokens is more than the GPU answers (main checks the prompt before the prefill); 0 otherwise (also on the CPU).
 int model_gpu_prompt_refusal(const model *m, int n_tokens, char *why, size_t cap) { return m->gpu && model_gpu_over_budget(m, 0, n_tokens, why, cap); }
+
+// The tokens of context that this run can hold: n_ctx, or the GPU's attention reach where the model decodes on the GPU and that is smaller. why: the reason when it is the reach (the turn loops
+// stop at this number and print it), else "". Every turn loop stops before the decode that would pass it, so the GPU's own checks (gpu_sycl.cpp) are never reached from a request.
+int model_context_reach(const model *m, char *why, size_t cap) {
+    why[0] = 0;
+    const int limit = gpu_dense_reach(m);
+    if (!m->gpu || m->dump_attn || !limit || limit >= m->n_ctx) return m->n_ctx;
+    snprintf(why, cap, "the GPU attends at most %d tokens of context densely: the indexer's sparse selection on the GPU comes with Q4.10 (--cpu has no such limit)", limit);
+    return limit;
+}
 
 // True if no decode of this model falls back to the CPU, which reads the expert slots as the GGUF file stores them: the --dump-attn
 // debug path does. (--draft-max is capped at 62, so a verify never reaches the 64 rows the GPU path leaves to the CPU.) The SYCL backend

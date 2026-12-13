@@ -635,7 +635,7 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     model *m = g->m;
     Acts *a = &g->a;
     const int n = r.n, H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
-    { // a batch past the indexer's budget is refused before it is run (q4_over_budget, in gpu_sycl_q4_forward); a layer test calls this directly
+    { // an internal invariant: a batch past the indexer's budget is refused before this (q4_over_budget, in gpu_sycl_q4_forward and q4_decode); a layer test calls this directly
         char why[200];
         if (l->idx_k.t && q4_over_budget(m, pos0, n, why, sizeof why)) die("gpu: %s", why);
     }
@@ -765,7 +765,7 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
             idx_sel sel;
             const size_t mark = m->arena_used;
             model_idx_prepare(m, l, const_cast<slot_state *>(st), a->mixed, n, pos0, &sel);
-            for (int t = 0; t < n; t++)
+            for (int t = 0; t < n; t++) // an internal invariant: the indexer selects only past the reach, and no batch gets there (the check in q4_decode and gpu_sycl_q4_forward)
                 if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse attention on the GPU comes with Q4.10", pos0 + t, il);
             m->arena_used = mark;
             g->q4s.idx_batches++;
@@ -974,7 +974,8 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
 }
 
 // The normal decode of qwen4exp (gpu_decode_rows): the batch through q4_run, the output matrix on the GPU for up to GPU_LOGIT_ROWS rows (read by model_row_logits from the logits buffer), the CPU's
-// output matrix on m->h for more. A context beyond the dense attention's reach (Q4.10) ends the run with its message.
+// output matrix on m->h for more. A context beyond the dense attention's reach (Q4.10) dies with its message: an internal invariant, because a prompt past it is refused and every turn loop
+// (main.c, chat.c, bridge/engine_real.c) stops at model_context_reach, so no request gets here with such a batch.
 void q4_decode(model *m, const int *tokens, int n, int n_output) {
     gpu *g = m->gpu;
     Acts *a = &g->a;

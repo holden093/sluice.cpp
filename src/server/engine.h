@@ -192,6 +192,7 @@ typedef struct {
     int tool_index;                   // numbers the calls of one answer, from 0
     const char *tool_id, *tool_name;  // set on the first event of a call, NULL on later ones
     engine_finish finish;
+    const char *finish_detail;        // ENG_DONE: why a LENGTH end came although neither max_tokens nor the context limit was reached (the GPU's attention reach), or NULL
     int64_t prompt_tokens, completion_tokens, cached_tokens;
     uint64_t count_id;                // ENG_COUNT, ENG_TOKENS: the id given to engine_count or engine_tokenize
     // ENG_TOKENS: the whole prompt as the engine would process it (template, tools, thinking setting, prefill, the generation
@@ -233,7 +234,9 @@ typedef struct {
 typedef struct {
     engine_state state;
     const char *model_file, *quantization, *sha256;
-    int64_t context_used, context_limit;
+    // context_limit is what the slot can really hold: context_configured (the -c of the run), or less where the model's device cannot attend that far (the GPU's attention reach).
+    // Clients size their conversations by it. context_configured is 0 or less when the engine does not say.
+    int64_t context_used, context_limit, context_configured;
     double generation_live, generation_last, prompt_last;  // tokens/s
     int64_t cache_size_bytes, cache_target_bytes;
     double cache_hit_rate;  // percent

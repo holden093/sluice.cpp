@@ -306,7 +306,10 @@ static void respond_json(srv_conn *c, char *s) {
 static void finish_stream(job *j, const engine_event *ev) {
     begin_stream(j);
     yyjson_mut_val *delta, *root;
-    emit(j, chunk(j, &delta, finish_name(ev->finish)));
+    yyjson_mut_doc *end = chunk(j, &delta, finish_name(ev->finish));
+    if (end && ev->finish_detail) // beside finish_reason
+        yyjson_mut_obj_add_str(end, yyjson_mut_arr_get_first(yyjson_mut_obj_get(yyjson_mut_doc_get_root(end), "choices")), "sluice_finish_detail", ev->finish_detail);
+    emit(j, end);
     if (j->req->include_usage) {
         yyjson_mut_doc *d = envelope(j, "chat.completion.chunk", &root);
         if (d) {
@@ -347,6 +350,7 @@ static void finish_body(job *j, const engine_event *ev) {
             }
         }
         yyjson_mut_obj_add_str(d, choice, "finish_reason", finish_name(ev->finish));
+        add_text(d, choice, "sluice_finish_detail", ev->finish_detail);
         add_usage(d, root, ev);
     }
     respond_json(j->conn, write_doc(d));
@@ -433,7 +437,11 @@ static int token_cap(api *a, int64_t n, const char **type, char *message, size_t
     engine_get_status(a->e, &st);
     if (a->max_prompt_tokens <= 0 && st.context_limit > 0 && n > st.context_limit) {
         *type = "context_full";
-        snprintf(message, message_n, "The conversation is longer than the model can read.");
+        if (st.context_configured > st.context_limit) // only the GPU makes the limit smaller than the context that was asked for
+            snprintf(message, message_n, "The conversation is longer than the model can read: the GPU attends at most %lld tokens (the context is %lld).", (long long)st.context_limit,
+                     (long long)st.context_configured);
+        else
+            snprintf(message, message_n, "The conversation is longer than the model can read.");
         *hint = "Start a new conversation or shorten the history.";
         return 400;
     }
@@ -787,6 +795,7 @@ static char *status_json(api *a) {
     o = yyjson_mut_obj_add_obj(d, root, "context");
     add_count(d, o, "used", s.context_used);
     add_count(d, o, "limit", s.context_limit);
+    if (s.context_configured > 0) add_count(d, o, "configured", s.context_configured);
     o = yyjson_mut_obj_add_obj(d, root, "speed");
     add_real(d, o, "generation_live", s.generation_live);
     add_real(d, o, "generation_last", s.generation_last);

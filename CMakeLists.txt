@@ -557,3 +557,4 @@ include(cmake/fuzz_parsers.cmake)
 
 # M2p: the real engine behind src/server/engine.h (cmake/m2_engine.cmake).
 include(cmake/m2_engine.cmake)
+include(cmake/gpu_reach.cmake)
