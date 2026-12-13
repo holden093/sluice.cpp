@@ -25,7 +25,7 @@ struct tokenizer {
     int n_tokens;
     const char **strs;
     uint32_t *lens;
-    const int32_t *types;
+    const int32_t *types;   // a copy: the values in the file are not aligned
     table tokens, merges;
     int *specials;
     int n_specials;
@@ -107,13 +107,21 @@ tokenizer *tokenizer_create(const gguf *g) {
     const gguf_kv *types = gguf_find_kv(g, "tokenizer.ggml.token_type");
     const gguf_kv *merges = gguf_find_kv(g, "tokenizer.ggml.merges");
     if (!toks || !types || !merges) die("model has no gpt2 tokenizer");
+    // The vocabulary must be what the reader below takes it for: arrays of strings, and one int32 type for each token (the file is
+    // checked to hold the bytes of what it declares; what the values mean is not).
+    if (toks->type != 9 || toks->el_type != 8) die("tokenizer.ggml.tokens is not an array of strings");
+    if (merges->type != 9 || merges->el_type != 8) die("tokenizer.ggml.merges is not an array of strings");
+    if (types->type != 9 || types->el_type != 5) die("tokenizer.ggml.token_type is not an array of int32 values");
+    if (types->n < toks->n) die("tokenizer.ggml.token_type holds %llu values for %llu tokens", (unsigned long long)types->n, (unsigned long long)toks->n);
 
     tokenizer *t = xcalloc(1, sizeof *t);
     t->pre = pre;
     t->n_tokens = (int)toks->n;
     t->strs = xcalloc(toks->n, sizeof *t->strs);
     t->lens = xcalloc(toks->n, sizeof *t->lens);
-    t->types = (const int32_t *)types->data;
+    int32_t *tys = xmalloc(toks->n * sizeof *tys + 1);
+    memcpy(tys, types->data, toks->n * sizeof *tys);
+    t->types = tys;
     table_init(&t->tokens, toks->n);
 
     const uint8_t **ptr = xcalloc(toks->n, sizeof *ptr);
@@ -151,6 +159,7 @@ tokenizer *tokenizer_create(const gguf *g) {
 void tokenizer_free(tokenizer *t) {
     free(t->strs);
     free(t->lens);
+    free((void *)t->types);
     free(t->tokens.slots);
     free(t->merges.slots);
     free(t->specials);
@@ -212,10 +221,89 @@ static void vec_push(int_vec *v, int x) {
     v->data[v->n++] = x;
 }
 
-// One BPE word. sym holds byte ranges in enc. Merging is O(m^2), and words are short.
-static void bpe_word(const tokenizer *t, const char *word, size_t len, int_vec *out, char *enc, uint32_t *sym, char *keybuf) {
+typedef struct {
+    int32_t rank;      // the rank of the merge of this pair
+    uint32_t i;        // the left symbol (its index in sym)
+    uint32_t b1;       // where the right symbol ends in enc: the entry is stale if that has moved (see bpe_word)
+} pair_ent;
+
+typedef struct {
+    const tokenizer *t;
+    int_vec *out;
+    char *enc, *keybuf;
+    uint32_t *sym;
+    // the merge of one word (bpe_word): the links of the symbols and the queue of their adjacent pairs, grown as needed
+    uint32_t *link;     // next, then prev, 2 * (nsym + 1) entries
+    size_t link_cap;
+    pair_ent *heap;
+    size_t heap_n, heap_cap;
+} word_ctx;
+
+// The queue is a binary min-heap ordered by (rank, position): the best merge is the lowest rank, and of equal ranks the leftmost.
+static int pair_before(const pair_ent *x, const pair_ent *y) { return x->rank != y->rank ? x->rank < y->rank : x->i < y->i; }
+
+static void heap_push(word_ctx *w, pair_ent e) {
+    if (w->heap_n == w->heap_cap) {
+        w->heap_cap = w->heap_cap ? w->heap_cap * 2 : 1024;
+        pair_ent *p = realloc(w->heap, w->heap_cap * sizeof *p);
+        if (!p) die("out of memory");
+        w->heap = p;
+    }
+    size_t k = w->heap_n++;
+    while (k > 0) {
+        const size_t up = (k - 1) / 2;
+        if (!pair_before(&e, &w->heap[up])) break;
+        w->heap[k] = w->heap[up];
+        k = up;
+    }
+    w->heap[k] = e;
+}
+
+static pair_ent heap_pop(word_ctx *w) {
+    const pair_ent top = w->heap[0];
+    const pair_ent last = w->heap[--w->heap_n];
+    size_t k = 0;
+    for (;;) {
+        size_t c = 2 * k + 1;
+        if (c >= w->heap_n) break;
+        if (c + 1 < w->heap_n && pair_before(&w->heap[c + 1], &w->heap[c])) c++;
+        if (!pair_before(&w->heap[c], &last)) break;
+        w->heap[k] = w->heap[c];
+        k = c;
+    }
+    if (w->heap_n) w->heap[k] = last;
+    return top;
+}
+
+// The rank of the merge of the symbols [a0,a1) and [a1,b1) of enc, or -1.
+static int32_t pair_rank(const tokenizer *t, const char *enc, char *keybuf, uint32_t a0, uint32_t a1, uint32_t b1) {
+    const size_t la = a1 - a0, lb = b1 - a1;
+    memcpy(keybuf, enc + a0, la);
+    keybuf[la] = ' ';
+    memcpy(keybuf + la + 1, enc + a1, lb);
+    return table_get(&t->merges, keybuf, la + 1 + lb);
+}
+
+static void pair_push(word_ctx *w, const uint32_t *next, uint32_t i, uint32_t j) {
+    const uint32_t b1 = w->sym[next[j]];
+    const int32_t r = pair_rank(w->t, w->enc, w->keybuf, w->sym[i], w->sym[j], b1);
+    if (r >= 0) heap_push(w, (pair_ent){.rank = r, .i = i, .b1 = b1});
+}
+
+#define SYM_DEAD UINT32_MAX
+
+// One BPE word. sym holds byte ranges in enc. The symbols are a doubly linked list and the adjacent pairs that can merge are in a queue
+// (as llama.cpp does it): take the best pair, merge it, queue the two pairs that it makes. An entry of the queue that no longer
+// matches the list (a symbol was merged or moved) is skipped when it comes out. That is O(m log m) for a word of m bytes; the same
+// merges in the same order as scanning every pair each time (the lowest rank, the leftmost of equal ranks), which the test
+// tests/test_bpe_merge.c checks against the scan.
+static void bpe_word(word_ctx *w, const char *word, size_t len) {
+    const tokenizer *t = w->t;
+    int_vec *out = w->out;
+    char *enc = w->enc;
+    uint32_t *sym = w->sym;
     size_t elen = 0;
-    int nsym = 0;
+    uint32_t nsym = 0;
     for (size_t i = 0; i < len; i++) {
         uint8_t b = (uint8_t)word[i];
         sym[nsym++] = (uint32_t)elen;
@@ -233,33 +321,44 @@ static void bpe_word(const tokenizer *t, const char *word, size_t len, int_vec *
         }
     }
 
-    for (;;) {
-        int best = -1;
-        int32_t best_rank = INT32_MAX;
-        for (int i = 0; i + 1 < nsym; i++) {
-            uint32_t a0 = sym[i], a1 = sym[i + 1], b1 = sym[i + 2];
-            size_t la = a1 - a0, lb = b1 - a1;
-            memcpy(keybuf, enc + a0, la);
-            keybuf[la] = ' ';
-            memcpy(keybuf + la + 1, enc + a1, lb);
-            int32_t r = table_get(&t->merges, keybuf, la + 1 + lb);
-            if (r >= 0 && r < best_rank) { best_rank = r; best = i; }
-        }
-        if (best < 0) break;
-        memmove(&sym[best + 1], &sym[best + 2], (size_t)(nsym - best - 1) * sizeof(uint32_t));
-        nsym--;
+    if (w->link_cap < 2 * ((size_t)nsym + 1)) {
+        w->link_cap = 2 * ((size_t)nsym + 1);
+        free(w->link);
+        w->link = xmalloc(w->link_cap * sizeof *w->link);
+    }
+    uint32_t *next = w->link, *prev = w->link + nsym + 1;
+    for (uint32_t i = 0; i <= nsym; i++) {
+        next[i] = i + 1;
+        prev[i] = i ? i - 1 : 0;
+    }
+    w->heap_n = 0;
+    for (uint32_t i = 0; i + 1 < nsym; i++) pair_push(w, next, i, i + 1);
+
+    while (w->heap_n) {
+        const pair_ent e = heap_pop(w);
+        const uint32_t i = e.i, j = next[i];
+        // Stale if i is gone (next[i] is SYM_DEAD) or the right symbol is another one than when the entry was made: the right symbol of i only
+        // changes by a merge, which moves its end to a larger offset, so the end alone tells.
+        if (j >= nsym || sym[next[j]] != e.b1) continue;
+        const uint32_t after = next[j];
+        next[i] = after;
+        next[j] = SYM_DEAD;
+        prev[after] = i;
+        if (i > 0) pair_push(w, next, prev[i], i);
+        if (after < nsym) pair_push(w, next, i, after);
     }
 
-    for (int i = 0; i < nsym; i++) {
-        int id = table_get(&t->tokens, enc + sym[i], sym[i + 1] - sym[i]);
+    for (uint32_t i = 0; i < nsym; i = next[i]) {
+        const uint32_t from = sym[i], to = sym[next[i]];
+        int id = table_get(&t->tokens, enc + from, to - from);
         if (id >= 0) {
             vec_push(out, id);
             continue;
         }
         // Unknown merged piece: emit each byte token.
-        for (uint32_t p = sym[i]; p < sym[i + 1];) {
+        for (uint32_t p = from; p < to;) {
             size_t adv;
-            pretok_utf8_next(enc + p, sym[i + 1] - p, &adv);
+            pretok_utf8_next(enc + p, to - p, &adv);
             id = table_get(&t->tokens, enc + p, adv);
             if (id >= 0) vec_push(out, id);
             p += (uint32_t)adv;
@@ -267,17 +366,7 @@ static void bpe_word(const tokenizer *t, const char *word, size_t len, int_vec *
     }
 }
 
-typedef struct {
-    const tokenizer *t;
-    int_vec *out;
-    char *enc, *keybuf;
-    uint32_t *sym;
-} word_ctx;
-
-static void emit_word(void *ud, const char *word, size_t len) {
-    word_ctx *w = ud;
-    bpe_word(w->t, word, len, w->out, w->enc, w->sym, w->keybuf);
-}
+static void emit_word(void *ud, const char *word, size_t len) { bpe_word(ud, word, len); }
 
 static void encode_fragment(const tokenizer *t, const char *text, size_t len, int_vec *out) {
     if (len == 0) return;
@@ -290,6 +379,8 @@ static void encode_fragment(const tokenizer *t, const char *text, size_t len, in
     free(w.enc);
     free(w.sym);
     free(w.keybuf);
+    free(w.link);
+    free(w.heap);
 }
 
 int *tokenizer_encode(const tokenizer *t, const char *text, size_t len, int *n) {
