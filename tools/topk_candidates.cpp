@@ -1,11 +1,11 @@
-// LP-B0: host references of the GPU top-k candidates for the indexer's block selection (B1), run against model_topk (the CPU's replica of libstdc++'s std::partial_sort).
+// LP-B0: host references of the GPU top-k candidates for the indexer's block selection (B1), run against libstdc++'s std::partial_sort (the reference's order; sluice's CPU had the same order until LP-B1-tie and now takes `byid`).
 //   bisection  (ArcAngel, MIT, src/qwen4.cpp:4237-4311): the threshold is found by bisection over the bits of the float scores (monotone key), the picks are every score above it
 //              and then the scores equal to it, in the order that the work-items reach them. On the GPU that order is the atomic order; here it is modelled as ascending block id
 //              ("bisect_id"), descending ("bisect_rev") and a seeded shuffle ("bisect_rnd"), the three being possible runs of the same kernel.
 //   radix      (basalt, MIT, (c) 2026 Jesus Gulfo; qsa_topk_part.cu, partitioned radix top-k adapted from NInfer, Apache-2.0: attribution): an MSD radix select over the same key,
 //              4 passes of 8 bits (a histogram, the digit where the running count reaches k); the ties are taken by block id.
 //   byid       the total order (score descending, block id ascending), by sorting: what a deterministic tie rule means.
-// All of them pick the same SET whenever the k-th and (k+1)-th largest scores differ; they differ from model_topk (libstdc++) only through the ties at the boundary.
+// All of them pick the same SET whenever the k-th and (k+1)-th largest scores differ; they differ from partial_sort only through the ties at the boundary.
 // usage:  topk_candidates selftest
 //         topk_candidates scores K FILE...        FILE: SLUICE_TEST_DUMP_IDX_SCORES records (int32 layer, position, number of blocks, float32 scores)
 //         topk_candidates refdump PREFIX K BLOCK   the score arrays of a llama.cpp reference dump (PREFIX.tensors and .tensors.idx, records indexer_score-L [n_pool, tokens]): the real
@@ -22,10 +22,6 @@
 #include <random>
 #include <string>
 #include <vector>
-
-extern "C" {
-#include "model_topk.h"
-}
 
 // ---- the candidates ------------------------------------------------------------------------------------------------------------------------------
 
@@ -94,11 +90,13 @@ static std::vector<int> pick_byid(const std::vector<float> &s, int k) {
     return idx;
 }
 
-static std::vector<int> pick_cpu(const std::vector<float> &s, int k) {
-    std::vector<int> tmp(s.size());
-    model_topk(s.data(), (int)s.size(), k, tmp.data());
-    tmp.resize(k);
-    return tmp;
+// the reference's order (llama.cpp ggml top_k): what libstdc++'s partial_sort keeps at equal scores
+static std::vector<int> pick_ref(const std::vector<float> &s, int k) {
+    std::vector<int> idx(s.size());
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return s[a] > s[b]; });
+    idx.resize(k);
+    return idx;
 }
 
 static std::vector<int> drop_inf(std::vector<int> v, const std::vector<float> &s) {
@@ -112,8 +110,8 @@ static std::vector<int> drop_inf(std::vector<int> v, const std::vector<float> &s
 
 struct Stats {
     long pairs = 0, boundary_ties = 0;
-    long differ_cpu[5] = {0};         // set differs from model_topk: bisect_id, bisect_rev, bisect_rnd, radix, byid
-    long differ_cpu_no_tie[5] = {0};  // ... with no tie at the boundary: must be 0
+    long differ_ref[5] = {0};         // set differs from partial_sort: bisect_id, bisect_rev, bisect_rnd, radix, byid
+    long differ_ref_no_tie[5] = {0};  // ... with no tie at the boundary: must be 0
     long differ_byid[4] = {0};        // set differs from byid: bisect_id, bisect_rev, bisect_rnd, radix
     long nondeterministic = 0;        // bisect_rev or bisect_rnd differ from bisect_id
 };
@@ -130,11 +128,11 @@ static void one(const std::vector<float> &visible, int k, uint32_t seed, Stats &
     const bool tie = kk < (int)sorted.size() && sorted[kk - 1] == sorted[kk];
     st.pairs++;
     st.boundary_ties += tie;
-    const std::vector<int> cpu = drop_inf(pick_cpu(s, kk), s);
+    const std::vector<int> ref = drop_inf(pick_ref(s, kk), s);
     const std::vector<int> c[5] = {drop_inf(pick_bisect(s, kk, 0, seed), s), drop_inf(pick_bisect(s, kk, 1, seed), s), drop_inf(pick_bisect(s, kk, 2, seed), s),
                                    drop_inf(pick_radix(s, kk), s), drop_inf(pick_byid(s, kk), s)};
     for (int i = 0; i < 5; i++) {
-        if (c[i] != cpu) { st.differ_cpu[i]++; if (!tie) st.differ_cpu_no_tie[i]++; }
+        if (c[i] != ref) { st.differ_ref[i]++; if (!tie) st.differ_ref_no_tie[i]++; }
         if (i < 4 && c[i] != c[4]) st.differ_byid[i]++;
     }
     if (c[1] != c[0] || c[2] != c[0]) st.nondeterministic++;
@@ -143,8 +141,8 @@ static void one(const std::vector<float> &visible, int k, uint32_t seed, Stats &
 static void report(const char *what, const Stats &st) {
     printf("%s: pairs %ld  exact ties at the boundary %ld (%.4g%%)\n", what, st.pairs, st.boundary_ties, 100.0 * (double)st.boundary_ties / (double)std::max(st.pairs, 1L));
     for (int i = 0; i < 5; i++)
-        printf("  %-10s set differs from model_topk (libstdc++): %ld  (of which with no tie at the boundary: %ld)%s\n", NAMES[i], st.differ_cpu[i], st.differ_cpu_no_tie[i],
-               i < 4 ? "" : "   <- the by-id rule against the CPU");
+        printf("  %-10s set differs from partial_sort (libstdc++): %ld  (of which with no tie at the boundary: %ld)%s\n", NAMES[i], st.differ_ref[i], st.differ_ref_no_tie[i],
+               i < 4 ? "" : "   <- the by-id rule against the reference");
     for (int i = 0; i < 4; i++) printf("  %-10s set differs from the by-id rule: %ld\n", NAMES[i], st.differ_byid[i]);
     printf("  pairs where the tie order of the bisection changes the set: %ld\n", st.nondeterministic);
 }
@@ -152,11 +150,11 @@ static void report(const char *what, const Stats &st) {
 static int run_selftest() {
     int fails = 0;
     auto check = [&](bool ok, const char *what) { if (!ok) { printf("FAIL: %s\n", what); fails++; } };
-    // no ties: every candidate and the CPU agree
+    // no ties: every candidate and partial_sort agree
     std::vector<float> a = {5, 1, 9, 3, 7, 2, 8, 0.5f, 4, 6};
     check(drop_inf(pick_bisect(a, 4, 0, 1), a) == drop_inf(pick_byid(a, 4), a), "bisect without ties");
     check(drop_inf(pick_radix(a, 4), a) == (std::vector<int>{2, 4, 6, 9}), "radix without ties picks the 4 largest {2,4,6,9}");
-    check(drop_inf(pick_cpu(a, 4), a) == (std::vector<int>{2, 4, 6, 9}), "model_topk without ties");
+    check(drop_inf(pick_ref(a, 4), a) == (std::vector<int>{2, 4, 6, 9}), "partial_sort without ties");
     // a tie at the boundary: 7 at ids 1 and 3 and 5, k = 3 with 9 and 8 above: one of the three 7s
     std::vector<float> t = {1, 7, 2, 7, 9, 7, 8, 0};
     check(drop_inf(pick_byid(t, 3), t) == (std::vector<int>{1, 4, 6}), "by-id takes the lowest id among the ties");
@@ -211,7 +209,7 @@ int main(int argc, char **argv) {
             fclose(fp);
             report(argv[f], st);
             all.pairs += st.pairs; all.boundary_ties += st.boundary_ties; all.nondeterministic += st.nondeterministic;
-            for (int i = 0; i < 5; i++) { all.differ_cpu[i] += st.differ_cpu[i]; all.differ_cpu_no_tie[i] += st.differ_cpu_no_tie[i]; }
+            for (int i = 0; i < 5; i++) { all.differ_ref[i] += st.differ_ref[i]; all.differ_ref_no_tie[i] += st.differ_ref_no_tie[i]; }
             for (int i = 0; i < 4; i++) all.differ_byid[i] += st.differ_byid[i];
         }
         report("ALL", all);

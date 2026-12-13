@@ -1,7 +1,7 @@
 // LP-B12: lp_sparse_attn (src/sycl/lp_sparse.cpp: the indexer's selection and the attention over the picked cells, as the GPU forward calls it) against a host reference in double, on random data, on
 // whatever device tests/lp_cpu_dev.cpp finds (the OpenCL CPU device on carl; exit 77 without a usable one). No model.
-//   1. selection: the device's picks equal the host's total order (score descending, block id ascending) except where the two scores differ by float rounding (a near tie at 2e-6 of the largest
-//      score); the cell lists are exactly the picked blocks' cells and the token's own incomplete block;
+//   1. selection: the device's picks are exactly the host's total order (score descending, block id ascending; the host scores in double) and exactly what the CPU's model_topk picks
+//      from the device's own scores; the cell lists are exactly the picked blocks' cells and the token's own incomplete block;
 //   2. attention: over the device's own lists, within 1e-5 of the largest value of the host's double result (the exp port and the summation order are the device's);
 //   3. dense tokens (at most top_blocks blocks visible) get every cell up to themselves; the token with exactly top_blocks and with top_blocks + 1 blocks are the boundary;
 //   4. batch invariance: every token's attention output and picks are bit-equal whether it is run alone, in a batch of 4, 64, the whole sequence, or in a batch that straddles the limit, and whether
@@ -19,6 +19,7 @@
 #include <sycl/sycl.hpp>
 
 #include "lp_sparse.h"
+#include "model_topk.h"
 #include "sycl/gpu_sycl_test.h"
 #include "sycl/sycl_dev.hpp"
 #include "sycl/sycl_kernels.h"
@@ -209,15 +210,19 @@ static void check_run(const Data &s, const Run &r, int pos0, int n, const char *
             std::sort(host.begin(), host.end());
             const std::vector<int> &dev = r.picks[(size_t)t];
             CHECK((int)dev.size() == d.K, "%s: token %d picked %zu blocks", what, pos, dev.size());
+            // The host scores are in double: on another device a float-rounding near tie could differ here alone; then restore a near-tie allowance for this
+            // comparison only (the model_topk comparison below stays exact).
             if (dev != host) {
-                // allowed only where every swapped block is within float rounding of the boundary score
-                const double bnd = sc[(size_t)ord[(size_t)d.K - 1]], mxs = sc[(size_t)ord[0]];
-                bool ok = true;
-                for (int b : dev) if (!std::binary_search(host.begin(), host.end(), b) && std::fabs(sc[(size_t)b] - bnd) > 2e-6 * mxs) ok = false;
-                for (int b : host) if (!std::binary_search(dev.begin(), dev.end(), b) && std::fabs(sc[(size_t)b] - bnd) > 2e-6 * mxs) ok = false;
-                CHECK(ok, "%s: token %d: the device's picks differ from the host's beyond a near tie", what, pos);
+                CHECK(false, "%s: token %d: the device's picks differ from the host's", what, pos);
                 near_ties++;
             }
+            // the CPU's rule on the same float scores
+            const std::vector<float> &fs = r.scores[(size_t)t];
+            std::vector<int> cpu(fs.size());
+            model_topk(fs.data(), (int)fs.size(), d.K, cpu.data());
+            cpu.resize((size_t)d.K);
+            std::sort(cpu.begin(), cpu.end());
+            CHECK((int)fs.size() == nv && dev == cpu, "%s: token %d: the device's picks differ from model_topk on the device's scores", what, pos);
             for (int b : dev) for (int i = 0; i < d.C; i++) want.push_back(b * d.C + i);
             for (int c = nv * d.C; c <= pos; c++) want.push_back(c);
             (void)tail;
@@ -247,7 +252,7 @@ int main(int argc, char **argv) {
     // 1-3: the whole sequence in one batch (dense, boundary and sparse tokens)
     const Run whole = run(s, sc, 0, N);
     check_run(s, whole, 0, N, "whole", worst, near, sparse_tokens);
-    printf("whole sequence: %d tokens (%ld sparse), worst attention deviation %.3e of the largest value, %ld near-tie pick differences\n", N, sparse_tokens, worst, near);
+    printf("whole sequence: %d tokens (%ld sparse), worst attention deviation %.3e of the largest value, %ld pick differences\n", N, sparse_tokens, worst, near);
     // the boundary: the token with exactly K blocks visible (position 4K - 1 + ... ) is dense, the next block boundary is sparse
     CHECK(!whole.sparse[(size_t)(d0.C * K - 1)] && !whole.sparse[(size_t)(d0.C * (K + 1) - 2)] && whole.sparse[(size_t)(d0.C * (K + 1) - 1)], "the boundary: positions %d, %d dense and %d sparse", d0.C * K - 1, d0.C * (K + 1) - 2, d0.C * (K + 1) - 1);
     // 4: batch invariance
@@ -293,7 +298,7 @@ int main(int argc, char **argv) {
         long n2 = 0, sp2 = 0;
         const Run r2 = run(b, s2, 2040, 24); // tokens 2040 .. 2063: blocks visible 510 .. 516
         check_run(b, r2, 2040, 24, "K512", w2, n2, sp2);
-        printf("K 512: positions 2040..2063 (the limit is position 2051 = 513 blocks): %ld sparse tokens, worst attention deviation %.3e, %ld near-tie pick differences, longest list %zu cells\n", sp2, w2, n2, r2.cells[23].size());
+        printf("K 512: positions 2040..2063 (the limit is position 2051 = 513 blocks): %ld sparse tokens, worst attention deviation %.3e, %ld pick differences, longest list %zu cells\n", sp2, w2, n2, r2.cells[23].size());
         lp_scratch_free(s2);
     }
     // exact ties at the boundary: 11 distinct pooled keys repeated over 100 blocks, so every token's scores take at most 11 distinct values (blocks with the same key score exactly the same) and

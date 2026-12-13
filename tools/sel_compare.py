@@ -2,7 +2,7 @@
 """LP-B0: the selection comparison of the indexer's top-k (the R9-style harness for the GPU step B1): two dumps of the picked blocks of every sparse (layer, position),
 as SLUICE_TEST_DUMP_IDX writes them (int32 layer, position, count, the blocks) or the oracle's `.sel`, compared per position.
 
-usage: sel_compare.py REF.sel OTHER.sel [--ref-scores S] [--other-scores S] [--k 8] [--eps 1e-5] [--block 4] [--noise-mean-overlap X --margin M] [--json F]
+usage: sel_compare.py REF.sel OTHER.sel [--ref-scores S] [--other-scores S] [--k 8] [--eps 1e-5] [--block 4] [--noise-mean-overlap X --margin M] [--exact] [--json F]
   S is a file of score records (SLUICE_TEST_DUMP_IDX_SCORES: int32 layer, position, number of visible blocks, the float32 scores) or the prefix of the oracle's
   `.scores.L<layer>.npy` files (tools/tiny/longsel.py: float32 [T, n_blocks], row t valid for blocks < (t + 1) // block).
 
@@ -14,7 +14,8 @@ Per pair (layer, position) of REF:
   `near tie` if it is within eps of thr (relative to the LARGEST visible score of the row), else `unexplained` (a block that is clearly in or out was swapped: a bug, not noise).
   boundary_ties_ref   the pairs where the k-th and (k+1)-th largest visible scores of REF are exactly equal (whatever the picks)
 verdict(result, noise_mean_overlap, margin): passes when no position is missing, no difference is unexplained and the mean overlap is not below the noise (the overlap of the
-two reference implementations of the same step, for instance the oracle against sluice's CPU) minus the margin. The rule and its evidence: docs/roadmap/epic-evidence/Q4/longprompt/b0/."""
+two reference implementations of the same step, for instance the oracle against sluice's CPU) minus the margin. With --exact (two implementations of the same tie rule: sluice's CPU
+against its GPU) every set must also be identical. The rule and its evidence: docs/roadmap/epic-evidence/Q4/longprompt/b0/."""
 import argparse
 import glob
 import json
@@ -151,10 +152,12 @@ def compare(ref, other, k, ref_scores, other_scores, eps=1e-5):
     return r
 
 
-def verdict(r, noise_mean_overlap, margin):
+def verdict(r, noise_mean_overlap, margin, exact=False):
     """(passed, why)"""
     if r["missing"]:
         return False, "%d positions missing from the other dump" % r["missing"]
+    if exact and r["differ"]:
+        return False, "%d pairs differ and the two sides must be identical" % r["differ"]
     if r["unexplained"]:
         return False, "%d differences are not explained by a tie at the boundary" % r["unexplained"]
     if r["mean_overlap"] < noise_mean_overlap - margin:
@@ -173,6 +176,7 @@ def main():
     ap.add_argument("--block", type=int, default=4)
     ap.add_argument("--noise-mean-overlap", type=float)
     ap.add_argument("--margin", type=float, default=0.02)
+    ap.add_argument("--exact", action="store_true")
     ap.add_argument("--json")
     a = ap.parse_args()
     r = compare(load_sel(a.ref), load_sel(a.other), a.k, load_scores(a.ref_scores, a.block), load_scores(a.other_scores, a.block), a.eps)
@@ -182,8 +186,8 @@ def main():
         r["mean_overlap"], r["min_overlap"], r["boundary_ties_ref"], r["max_rel_gap_differ"]))
     if a.json:
         json.dump(dict(r, rel_gaps=gaps), open(a.json, "w"))
-    if a.noise_mean_overlap is not None:
-        ok, why = verdict(r, a.noise_mean_overlap, a.margin)
+    if a.noise_mean_overlap is not None or a.exact:
+        ok, why = verdict(r, a.noise_mean_overlap or 0.0, a.margin, a.exact)
         print("verdict:", "PASS" if ok else "FAIL", "-", why)
         return 0 if ok else 1
     return 0
