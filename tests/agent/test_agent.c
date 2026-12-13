@@ -715,6 +715,14 @@ static void test_compact(const char *models, const char *scratch) {
     }
     free(big);
     char t[32];
+    // the room for an answer, and which length stop the context made
+    CHECK(compact_reserve(2051, 0) == 256 && compact_reserve(32768, 0) == 1024);
+    CHECK(compact_reserve(32768, 7000) == 7000 && compact_reserve(10000, 7000) == 5000);
+    CHECK(compact_limit_cut("the GPU", 100, 10, 100, 0) == 1);
+    CHECK(compact_limit_cut("", 100, 9000, 100, 10000) == 0);  // at --max-tokens
+    CHECK(compact_limit_cut("", 100, 9000, 99, 10000) == 1);
+    CHECK(compact_limit_cut("", 0, 9000, 500, 10000) == 1 && compact_limit_cut("", 0, 100, 100, 10000) == 0);
+    CHECK(compact_limit_cut("", 0, -1, -1, 10000) == 1 && compact_limit_cut("", 0, 9000, 500, 0) == 0);
     compact_format_tokens(850, t, sizeof t);
     CHECK(!strcmp(t, "850"));
     compact_format_tokens(1800, t, sizeof t);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """D1/D2 check: the runbook (docs/runbook/*.md) documents every long option `sluice --help` prints, and docs/runbook/settings.md every key of the config file's grammar (the CKEY table of src/profile.c).
-Usage: tests/check_doc_flags.py PROGRAM [repo] [RUNBOOK_DIR]   (python3 -I; no model: --help does not open one). PROGRAM is sluice or sluice-server.
+Usage: tests/check_doc_flags.py PROGRAM [repo] [RUNBOOK_DIR]   (python3 -I; no model: --help does not open one). PROGRAM is sluice, sluice-server or sluice-agent.
 An option is documented when its name appears in the runbook as a whole word (`--name`); a config key when it appears in backticks (`name`) in settings.md. Exempt options are in ALLOW with the
 reason; an entry the help no longer prints fails too (the list must not rot)."""
 import os

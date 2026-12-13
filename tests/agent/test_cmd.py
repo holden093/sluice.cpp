@@ -1,10 +1,12 @@
 """Commands: the allowlist, the approval cards, system access, elevated commands, the output pager, the time limit,
 Ctrl+C and /changes, under a pseudo-terminal against a scripted server of the test. Usage: test_cmd.py AGENT SERVER WORK
 [CAPTURES]. Towards the machine's services the commands here only look whether a socket is there, or list names."""
+import ctypes
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -93,20 +95,55 @@ AGENTS = """## Read-Only Allowlist
 """
 
 
+def adopt_orphans():
+    """Makes this test the reaper of its descendants: a process that a command leaves behind stays below this test in the
+    process tree (it is not passed on to init), so sleeping() still sees it. PR_SET_CHILD_SUBREAPER is 36."""
+    check(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0, "cannot become a child subreaper")
+
+
+def parent(pid):
+    with open("/proc/%s/stat" % pid, "rb") as f:
+        return int(f.read().rsplit(b")", 1)[1].split()[1])
+
+
+def own(pid):
+    """Whether pid descends from this test."""
+    while pid > 1:
+        if pid == os.getpid():
+            return True
+        pid = parent(pid)
+    return False
+
+
 def sleeping():
+    """The naps that this test's own processes are running. Other runs on the machine sleep the same time and are not ours."""
     found = []
     for pid in os.listdir("/proc"):
         if pid.isdigit():
             try:
                 with open("/proc/%s/cmdline" % pid, "rb") as f:
-                    if f.read().split(b"\0")[:2] == [b"sleep", NAP.encode()]:
+                    if f.read().split(b"\0")[:2] == [b"sleep", NAP.encode()] and own(int(pid)):
                         found.append(pid)
             except OSError:
                 pass
     return found
 
 
+def check_sleeping():
+    """sleeping() sees a nap that was left behind by its parent: what the checks below rely on."""
+    out = subprocess.run(["sh", "-c", "sleep %s >/dev/null 2>&1 & echo $!" % NAP], capture_output=True, text=True, check=True).stdout
+    pid = int(out)
+    end = time.time() + 5
+    while str(pid) not in sleeping() and time.time() < end:
+        time.sleep(0.02)
+    check(str(pid) in sleeping(), "an orphaned nap is not seen")
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+
+
 def main():
+    adopt_orphans()
+    check_sleeping()
     project = make_project()
     files = {"AGENTS.md": AGENTS, "probe.sh": PROBE, "lines.sh": "i=1; while [ $i -le 300 ]; do echo \"row $i.\"; i=$((i+1)); done\n"
              "echo the-NEEDLE-here\nseq 1 50\necho another needle\n",
