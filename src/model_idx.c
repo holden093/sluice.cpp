@@ -5,10 +5,10 @@
 //   - a token's query heads are index_q_proj of its input, rms-normed per head with indexer.q_norm and rotated to its position;
 //   - the score of a block is sum over heads of max(q . pooled, 0) * (1 / sqrt(dim)), for the blocks complete before the token (the others are -inf);
 //   - the reference scores an array of n_pool = max(64, round_up(blocks + 1, 64)) entries (the blocks complete after the batch, padded; the invisible ones -inf) and
-//     takes the top min(n_pool, idx_top_blocks) of them with std::partial_sort; a pick whose score is -inf is dropped;
+//     takes the top min(n_pool, idx_top_blocks) of them; a pick whose score is -inf is dropped;
 //   - the attention reads the cells of the picked blocks and the cells of the token's own incomplete block (itself included), nothing else.
-// A token that sees no more blocks than the budget picks all of them: the dense scan. The tie rule is the one of std::partial_sort in libstdc++ (a heap of the
-// k best, the rest compared with its root), replicated here step by step: equal scores at the boundary of the selection keep the entry that algorithm keeps.
+// A token that sees no more blocks than the budget picks all of them: the dense scan. Equal scores at the boundary of the selection go to the lower block id
+// (model_topk.c), as on the GPU; the reference keeps what its std::partial_sort keeps, so the two can differ at an exact tie.
 #define _GNU_SOURCE
 #include "model_impl.h"
 #include "model_topk.h"
@@ -87,15 +87,6 @@ typedef struct {
 
 static pthread_mutex_t scores_dump_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// qsort_r order of the by-id tie rule: score descending, block id ascending
-static int cmp_score_id(const void *a, const void *b, void *arg) {
-    const float *s = arg;
-    const int x = *(const int *)a, y = *(const int *)b;
-    if (s[x] > s[y]) return -1;
-    if (s[x] < s[y]) return 1;
-    return x < y ? -1 : x > y;
-}
-
 // The selection of one token, from its scores: the blocks below nv are visible.
 static void select_token(const sel_ctx *c, int t, const float *score_vis, float *scores, int *tmp) {
     const int nv = (c->pos0 + t + 1) / c->c;
@@ -110,16 +101,7 @@ static void select_token(const sel_ctx *c, int t, const float *score_vis, float 
     memcpy(scores, score_vis, (size_t)nv * sizeof(float));
     for (int b = nv; b < n_pool; b++) scores[b] = -INFINITY;
     const int k = n_pool < c->top ? n_pool : c->top;
-    // LP-B12 test switch SLUICE_TEST_IDX_TIE=id: the tie rule of the GPU's selection (the lower block id wins at equal scores: the total order score descending, id ascending) instead of
-    // libstdc++'s partial_sort order; the set is otherwise the same
-    static int by_id = -1;
-    if (by_id < 0) { const char *e = getenv("SLUICE_TEST_IDX_TIE"); by_id = e && !strcmp(e, "id"); }
-    if (by_id) {
-        for (int j = 0; j < n_pool; j++) tmp[j] = j;
-        qsort_r(tmp, (size_t)n_pool, sizeof(int), cmp_score_id, scores);
-    } else {
-        model_topk(scores, n_pool, k, tmp);
-    }
+    model_topk(scores, n_pool, k, tmp);
     // the visible picks, as blocks in ascending order
     int nk = 0;
     for (int j = 0; j < k; j++) if (scores[tmp[j]] > -INFINITY) tmp[nk++] = tmp[j];

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Q4.6: the replica of std::partial_sort (src/model_topk.c) against the standard library, many ties (tests/test_q4_topk.cpp). Needs gcc and g++, no model.
+# Q4.6: the indexer's selection (src/model_topk.c: score descending, then block id ascending) against std::stable_sort and crafted exact ties (tests/test_q4_topk.cpp). Needs gcc and g++, no model.
 # Usage: tests/test_q4_topk.sh [build dir]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

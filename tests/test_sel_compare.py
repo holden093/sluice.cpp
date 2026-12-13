@@ -61,6 +61,13 @@ check(r["unexplained"] == 1, "a far swap is unexplained: %r" % r["unexplained"])
 check(r["boundary_ties_ref"] == 2, "exact ties at the boundary of the reference's scores: %r" % r["boundary_ties_ref"])
 check(abs(r["mean_overlap"] - (4 + 3 + 3 + 3 + 4) / 20.0) < 1e-12, "mean overlap %r" % r["mean_overlap"])
 check(abs(r["min_overlap"] - 0.75) < 1e-12, "min overlap %r" % r["min_overlap"])
+# --exact: any set that differs fails, even when every difference sits on a tie
+ties = S.compare(S.load_sel(d + "/a.sel"), S.load_sel(d + "/b.sel"), K, S.load_scores(d + "/a.scores"), None, eps=1e-6)
+only_ties = dict(ties, unexplained=0)
+check(S.verdict(only_ties, 0.0, 0.0)[0], "without --exact, differences at ties pass")
+check(not S.verdict(only_ties, 0.0, 0.0, exact=True)[0], "with --exact, differences at ties fail")
+same = S.compare(S.load_sel(d + "/a.sel"), S.load_sel(d + "/a.sel"), K, None, None)
+check(S.verdict(same, 0.0, 0.0, exact=True)[0], "with --exact, identical dumps pass")
 # a pair that the other side lacks, or a different count
 r2 = S.compare(S.load_sel(d + "/a.sel"), {}, K, None, None, eps=1e-6)
 check(r2["missing"] == 5, "positions that the other dump lacks: %r" % r2["missing"])

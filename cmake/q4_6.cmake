@@ -1,7 +1,7 @@
 # Q4.6 build entries: the qwen4exp indexer (src/model_idx.c ${CMAKE_SOURCE_DIR}/src/model_topk.c) is part of the core library; its tests.
 target_sources(sluicecore PRIVATE ${CMAKE_SOURCE_DIR}/src/model_idx.c ${CMAKE_SOURCE_DIR}/src/model_topk.c)
 
-# The indexer unit test (no model): pooled keys, selection, split batches, rollback, the cell copy of the prompt cache, the gathered attention; and the top-k against std::partial_sort.
+# The indexer unit test (no model): pooled keys, selection, split batches, rollback, the cell copy of the prompt cache, the gathered attention; and the top-k (score descending, block id ascending) against std::stable_sort.
 add_executable(test_q4_idx tests/test_q4_idx.c)
 target_compile_options(test_q4_idx PRIVATE -UNDEBUG)
 target_link_libraries(test_q4_idx PRIVATE sluicecore)

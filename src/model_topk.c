@@ -1,6 +1,8 @@
-// The top-k of the qwen4exp indexer as the reference takes it: std::partial_sort(first, first + k, last, [&](a, b) { return score[a] > score[b]; }) of libstdc++ over the
-// indices of the scores, replicated step by step, so that equal scores at the boundary of the selection keep the entries the reference keeps. No dependency on the model
-// (tests/test_q4_topk.cpp compares it with std::partial_sort itself).
+// The top-k of the qwen4exp indexer: the k first entries of the total order (score descending, block id ascending), the same rule as the GPU's selection
+// (lp_idx_topk, src/sycl/kernels_lp.hpp). The scores are sums of relu from +0: no NaN and no -0, so float order is the GPU's key order. The set is fixed by
+// the rule, not by the algorithm: a heap finds the k-th largest score (the loop of libstdc++'s std::partial_sort), then, when not every entry equal to it
+// is kept, the lowest ids among them are taken. The reference (llama.cpp) keeps the entries std::partial_sort itself keeps at equal scores, so the two can
+// differ there. No dependency on the model (tests/test_q4_topk.cpp).
 #include "model_topk.h"
 
 
@@ -48,14 +50,23 @@ void model_topk(const float *score, int n, int k, int *tmp) {
     for (int j = 0; j < n; j++) tmp[j] = j;
     if (k <= 0) return;
     if (k > n) k = n;
-    make_heap_(tmp, k, &c); // __heap_select(first, middle, last)
+    make_heap_(tmp, k, &c);
     for (int i = k; i < n; i++) {
-        if (COMP(&c, tmp[i], tmp[0])) { // __pop_heap(first, middle, i): the entry takes the root's place, the root goes to i
+        if (COMP(&c, tmp[i], tmp[0])) { // the entry takes the root's place, the root goes to i
             const int value = tmp[i];
             tmp[i] = tmp[0];
             adjust_heap(tmp, 0, k, value, &c);
         }
     }
-    // (partial_sort then sorts the heap: the order of the picks is of no consequence here)
+    // the tie rule. The root is the k-th largest score; unless every entry equal to it is kept, take the larger ones and then the lowest ids equal to it.
+    // (The order of the picks is of no consequence: the caller sorts them by block.)
+    const float kth = score[tmp[0]];
+    int all = 0, kept = 0;
+    for (int i = 0; i < n; i++) all += score[i] == kth;
+    for (int j = 0; j < k; j++) kept += score[tmp[j]] == kth;
+    if (all == kept) return;
+    int m = 0;
+    for (int i = 0; i < n; i++) if (score[i] > kth) tmp[m++] = i;
+    for (int i = 0; m < k; i++) if (score[i] == kth) tmp[m++] = i;
 }
 
