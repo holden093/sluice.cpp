@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
         return 77;
     }
     if (!sy_available()) {
-        fprintf(stderr, "skip: no Level Zero GPU: %s\n", sy_error());
+        fprintf(stderr, "no Level Zero GPU (%s): skipped\n", sy_error());
         return 77;
     }
     std::vector<int> ids = read_ids(std::string(argv[2]) + "/p1314.ids");

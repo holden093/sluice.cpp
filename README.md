@@ -52,7 +52,7 @@ Conditions:
 ## Requirements
 
 - Linux. The expert cache uses `O_DIRECT` and `mlock2`.
-- An x86-64 CPU with AVX-VNNI-INT8, F16C and FMA. The build uses `-march=native`, so the binary runs only on CPUs like the one that built it.
+- An x86-64 CPU with AVX-VNNI-INT8, F16C and FMA. The build uses `-march=native` by default (CMake setting `SLUICE_MARCH`), so the binary runs only on CPUs like the one that built it.
 - For the default GPU path: a Level Zero GPU. The device code is built ahead of time for Lunar Lake / Xe2 (`SLUICE_SYCL_TARGET`). Without such a GPU, use `--cpu`.
 - Optional: Intel oneMKL (a faster BF16 matrix product; it helps prompts on Qwen4 files whose dense matrices are BF16, such as antirez's; used by default when installed; Intel Simplified Software License, not MIT; a build meant to serve third parties uses `-DSLUICE_ONEMKL=OFF`; [build](docs/dev/build.md#onemkl-optional), [licence](docs/dev/build.md#onemkl-licence)).
 - Build tools: CMake 3.20 or newer, gcc (C11), the Intel oneAPI DPC++ compiler `icpx` with its runtime and UMF (under `/opt/intel/oneapi`, or `-DSLUICE_ONEAPI_ROOT=<dir>`, or `icpx` on `PATH`), and the Level Zero loader and headers. Without oneAPI, configure with `-DSLUICE_SYCL=OFF` for a CPU-only build.

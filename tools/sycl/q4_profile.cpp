@@ -169,7 +169,7 @@ int main(int argc, char **argv) {
         return 77;
     }
     if (!sy_available()) {
-        fprintf(stderr, "skip: no Level Zero GPU: %s\n", sy_error());
+        fprintf(stderr, "no Level Zero GPU (%s): skipped\n", sy_error());
         return 77;
     }
     const size_t cache_mib = argc > 3 ? (size_t)atoll(argv[3]) : 12288;

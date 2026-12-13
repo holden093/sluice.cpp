@@ -220,7 +220,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!sy_available()) {
-        fprintf(stderr, "skip: no Level Zero GPU: %s\n", sy_error());
+        fprintf(stderr, "no Level Zero GPU (%s): skipped\n", sy_error());
         return 77;
     }
     printf("DEVICE %s\n", sy_device_name());

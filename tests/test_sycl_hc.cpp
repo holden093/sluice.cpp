@@ -470,7 +470,7 @@ int main(int argc, char **argv) {
         return 77;
     }
     if (!sy_available()) {
-        fprintf(stderr, "skip: no Level Zero GPU: %s\n", sy_error());
+        fprintf(stderr, "no Level Zero GPU (%s): skipped\n", sy_error());
         return 77;
     }
     gguf *g = gguf_open(argv[1]);
