@@ -273,5 +273,112 @@ rc, out = run(lo["pert"], lo["ref"], "--noise", lo["same"], "--layers-only", "--
 need(rc == 0 and out.rstrip().endswith("PASS") and "layer 1 p1 deviation" not in out and "layer 0 p1 deviation" in out, "--layers-only --cut 0 judges layer 0 only (the perturbation is in layer 1, and the logits are not judged: PASS)", out)
 n_cases += 3
 
+# Q4.12k-b2: --exempt LAYER:TOKEN:REF:TEST leaves one token of one layer out of that layer's per-token cosines, and only when the expert REF of the reference is TEST in the tested dump there.
+# --allow "CHECK=FACTOR" replaces the factor of the one named check; 8 and above, and a name that no check has, are refused (exit status 2).
+def exp_swap(places):  # at (layer, token) the first expert is 99
+    def f(layer, tok):
+        e = experts(layer, tok)
+        return [99, e[1], e[2]] if (layer, tok) in places else e
+    return f
+
+
+def vec_orth(places):
+    def f(layer, tok):
+        return [1, 0, 0, 0, 1, 0, 0, 0] if (layer, tok) in places else vec(layer, tok)
+    return f
+
+
+def vec_eps(eps):  # layer 1: every token turned a little (the deviation grows as eps squared)
+    def f(layer, tok):
+        g = lcg(999)
+        return [x + (eps * next(g) if layer == 1 else 0) for x in vec(layer, tok)]
+    return f
+
+
+def verdict(name, test, noise, opts):
+    t, n = os.path.join(cases_dir, name + "_t"), os.path.join(cases_dir, name + "_n")
+    write(t, [5, 1], *test, npos=NP)
+    write(n, [5, 1], *noise, npos=NP)
+    rc, out = run(t, ref3, "--noise", n, *opts)
+    return rc, check_re.findall(out), out
+
+
+ref_exp = experts(1, 3)[0]
+one = (vec_orth({(1, 3)}), exp_swap({(1, 3)}), lg_ref)
+ex = ("--exempt", "1:3:%d:99" % ref_exp)
+rc, fails, out = verdict("ex_none", one, BASE, ())
+need(rc == 1 and fails == ["layer 1 p1 deviation"], "without --exempt the one deviating token fails layer 1 p1", out)
+rc, fails, out = verdict("ex_one", one, BASE, ex)
+need(rc == 0 and not fails and "exempted: layer 1 token 3" in out, "--exempt leaves that token out: PASS, and the output says so", out)
+rc, fails, out = verdict("ex_second", (vec_orth({(1, 3), (1, 1)}), exp_swap({(1, 3)}), lg_ref), BASE, ex)
+need(rc == 1 and fails == ["layer 1 p1 deviation"], "a second deviating token of the same layer still fails", out)
+rc, fails, out = verdict("ex_experts", one, BASE, ("--exempt", "1:3:%d:98" % ref_exp))
+need(rc == 1 and fails == ["layer 1 p1 deviation"] and "exemption not applied" in out, "another expert swap than the recorded one is not exempted", out)
+rc, fails, out = verdict("ex_noswap", (vec_orth({(1, 3)}), experts, lg_ref), BASE, ex)
+need(rc == 1 and fails == ["layer 1 p1 deviation"], "a deviation without the recorded swap is not exempted", out)
+rc, fails, out = verdict("ex_layer", one, BASE, ("--exempt", "0:3:%d:99" % experts(0, 3)[0]))
+need(rc == 1 and fails == ["layer 1 p1 deviation"], "an exemption of another layer changes nothing", out)
+rc, fails, out = verdict("ex_token", one, BASE, ("--exempt", "1:1:%d:99" % ref_exp))
+need(rc == 1 and fails == ["layer 1 p1 deviation"], "the recorded swap at another token than the exempted one is not left out", out)
+n_cases += 7
+
+small, noisy = (vec_eps(0.03), experts, lg_ref), (vec_eps(0.015), experts, lg_ref)
+rc, fails, out = verdict("al_none", small, noisy, ())
+need(rc == 1 and sorted(fails) == ["layer 1 median deviation", "layer 1 p1 deviation"], "four times the noise fails both checks of layer 1 at factor 2", out)
+rc, fails, out = verdict("al_both", small, noisy, ("--allow", "layer 1 median deviation=6", "--allow", "layer 1 p1 deviation=6"))
+need(rc == 0 and not fails and "allowed factor 6" in out, "--allow raises the factor of the named checks", out)
+rc, fails, out = verdict("al_one", small, noisy, ("--allow", "layer 1 p1 deviation=6"))
+need(rc == 1 and fails == ["layer 1 median deviation"], "--allow leaves every other check at the run's factor", out)
+rc, fails, out = verdict("al_low", small, noisy, ("--allow", "layer 1 median deviation=3", "--allow", "layer 1 p1 deviation=3"))
+need(rc == 1 and len(fails) == 2, "an allowed factor below the measured ratio still fails", out)
+for bad in ("layer 1 p1 deviation=8", "layer 1 p1 deviation=162", "layer 1 p2 deviation=6"):
+    rc, _, out = verdict("al_bad", small, noisy, ("--allow", bad))
+    need(rc == 2, "--allow %r is refused with exit status 2 (got %d)" % (bad, rc), out)
+n_cases += 5
+
+# Q4.12k-b2 round 4: LAYER:TOKEN:REF:TEST:LAST leaves the token out of layers LAYER to LAST, the swap being checked at LAYER only (the downstream of one router near tie).
+# --supported "CHECK=RATIO" is a bounded floor: the named check passes up to RATIO times its limit.
+def vec_orth_at(places):  # like vec_orth, for places in any layer
+    def f(layer, tok):
+        return [0, 0, 1, 0, 0, 0, 1, 0] if (layer, tok) in places else vec(layer, tok)
+    return f
+
+
+swap0 = exp_swap({(0, 3)})
+down = (vec_orth_at({(0, 3), (1, 3)}), swap0, lg_ref)
+ex_down = ("--exempt", "0:3:%d:99:1" % experts(0, 3)[0])
+rc, fails, out = verdict("down_none", down, BASE, ())
+need(rc == 1 and fails == ["layer 0 p1 deviation", "layer 1 p1 deviation"], "without the exemption the token fails in both layers", out)
+rc, fails, out = verdict("down_both", down, BASE, ex_down)
+need(rc == 0 and not fails and "exempted: layer 1 token 3" in out, "the range leaves the token out of the later layer too", out)
+rc, fails, out = verdict("down_only0", down, BASE, ("--exempt", "0:3:%d:99" % experts(0, 3)[0]))
+need(rc == 1 and fails == ["layer 1 p1 deviation"], "without a last layer only the swap's own layer is exempted", out)
+rc, fails, out = verdict("down_beyond", (vec_orth_at({(0, 3), (1, 3), (2, 3)}), swap0, lg_ref), BASE, ex_down)
+need(rc == 1 and fails == ["layer 2 p1 deviation"], "the layer after the last one is judged", out)
+rc, fails, out = verdict("down_other", (vec_orth_at({(0, 3), (1, 3), (1, 1)}), swap0, lg_ref), BASE, ex_down)
+need(rc == 1 and fails == ["layer 1 p1 deviation"], "another token of a layer in the range still fails", out)
+rc, fails, out = verdict("down_noswap", (vec_orth_at({(0, 3), (1, 3)}), experts, lg_ref), BASE, ex_down)
+need(rc == 1 and fails == ["layer 0 p1 deviation", "layer 1 p1 deviation"], "without the swap at the first layer nothing is left out in any layer", out)
+rc, _, out = verdict("down_bad", down, BASE, ("--exempt", "1:3:4:99:0"))
+need(rc == 2, "a last layer before the first is refused (got %d)" % rc, out)
+n_cases += 7
+
+rc, fails, out = verdict("sup_none", small, noisy, ("--allow", "layer 1 median deviation=6"))
+ratio = None
+m = re.search(r"layer 1 p1 deviation +([\d.]+e[+-]\d+) +limit +([\d.]+e[+-]\d+) +FAIL", out)
+need(rc == 1 and fails == ["layer 1 p1 deviation"] and m, "the p1 check is the one left failing", out)
+ratio = float(m.group(1)) / float(m.group(2))
+base = ("--allow", "layer 1 median deviation=6", "--supported")
+rc, fails, out = verdict("sup_ok", small, noisy, base + ("layer 1 p1 deviation=%.3f" % (ratio * 1.05),))
+need(rc == 0 and not fails and "SUPPORTED floor" in out, "a supported floor above the measured ratio passes and is printed", out)
+rc, fails, out = verdict("sup_low", small, noisy, base + ("layer 1 p1 deviation=%.3f" % (ratio * 0.95),))
+need(rc == 1 and fails == ["layer 1 p1 deviation"], "a measured value past the floor fails", out)
+rc, fails, out = verdict("sup_one", small, noisy, ("--supported", "layer 1 p1 deviation=%.3f" % (ratio * 1.05)))
+need(rc == 1 and fails == ["layer 1 median deviation"], "a supported floor covers the named check only", out)
+for bad in ("layer 1 p1 deviation=8", "layer 1 p1 deviation=1", "layer 1 p3 deviation=4", "layer 1 routing share <= 1 differing=2"):
+    rc, _, out = verdict("sup_bad", small, noisy, ("--supported", bad))
+    need(rc == 2, "--supported %r is refused with exit status 2 (got %d)" % (bad, rc), out)
+n_cases += 7
+
 print("ref_compare: %d verdict checks, each failing alone" % n_cases)
 print("ref_compare: PASS")

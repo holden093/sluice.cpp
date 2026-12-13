@@ -42,6 +42,7 @@ SQ size_t q4row(int type, int64_t n) {
         case 0: return (size_t)n * 4;
         case 1: return (size_t)n * 2;
         case 8: return (size_t)(n / 32) * 34;
+        case 11: return (size_t)(n / 256) * 110;
         case 12: return (size_t)(n / 256) * 144;
         case 13: return (size_t)(n / 256) * 176;
         case 14: return (size_t)(n / 256) * 210;
@@ -74,7 +75,8 @@ typedef struct {
     int ple_row_kv;         // when set: embedding_length_per_layer_input is written as this value instead of the row of the table
     int wrong_weight_type;  // 1: blk.1.ffn_gate_shexp.weight is F32, a type no weight matrix of the model uses
     int mixed;              // 1: a different expert type pair in every layer (so the layers' slot sizes differ) and BF16 where the loader takes it (embedding, n-gram tensors, keys, values)
-    int old_types;          // a type only the dropped GSQ file used: 1: blk.0 gate experts IQ2_S; 2: IQ3_S; 3: blk.3.attn_q Q4_K; 4: blk.4 (MTP) ffn_gate_shexp Q4_K
+    int old_types;          // a type that no supported file has in that role: 1: blk.0 gate experts Q3_K; 2: IQ4_NL; 3: blk.3.attn_q IQ2_S; 4: blk.4 (MTP) ffn_gate_shexp IQ2_S
+    int daslab;             // 1 (with mixed): the types of the GSQ-RCO files (Q4.12k-b1): IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_S, IQ1_M and Q4_K experts, IQ4_XS and Q4_K dense matrices
     int spread;             // 1: three files as ggml-org's Q8_0 splits it: part 1 without tensors, the tensors (and the experts of one layer) over parts 2 and 3, the table in part 2
     int bf16;               // 1: the types of Unsloth's UD-Q8_K_XL: BF16 dense matrices (trunk and MTP), Q8_0 experts, BF16 experts in the MTP block, Q8_0 embedding and output
     int single;             // 1: one file, the n-gram table inside it (antirez's layout)
@@ -82,7 +84,7 @@ typedef struct {
     int nl_output;          // 1: output.weight is IQ4_NL
     int bf16_expert;        // 1: blk.1.ffn_gate_exps (a trunk layer) is BF16
     int low_dense;          // 1: blk.1.ffn_gate_shexp.weight is IQ2_S, an expert type in a dense matrix
-    int wrong_role;         // 1: blk.1.ssm_beta_alpha is Q4_K; 2: blk.1.ffn_gate_shexp is Q4_K (only the MTP block's is); 3: blk.1.hc_attn_up is BF16; 4: blk.3.attn_k is IQ4_XS; 5: blk.4 (MTP) ffn_gate_shexp is IQ4_XS
+    int wrong_role;         // 1: blk.1.ssm_beta_alpha is Q4_K; 2: blk.1.ffn_gate_shexp is IQ4_NL; 3: blk.1.hc_attn_up is BF16; 4: blk.3.attn_k is IQ4_NL; 5: blk.4 (MTP) ffn_gate_shexp is IQ4_NL
 } q4opts;
 
 typedef struct { char name[96]; int ne[4]; int nd; int type; uint64_t off; size_t size; int part; } q4t;
@@ -122,6 +124,7 @@ SQ void q4layer(q4model *m, int il, const q4opts *o, int is_attn, int has_idx, i
     char n[96];
     // gate and up experts of the mixed file: a different pair in every layer
     static const int mix_gate[Q4S_BLOCKS] = {12, 13, 14, 8, 12}, mix_up[Q4S_BLOCKS] = {23, 8, 12, 8, 12};
+    static const int das_gate[Q4S_BLOCKS] = {21, 18, 16, 22, 12}; // gate and up of the experts, per layer; the last is the MTP block (the down matrices stay Q8_0: their rows are 32 values here)
 #define G(plain, mixed_type) (o->mixed ? (mixed_type) : (plain))
 #define NM(fmt) (snprintf(n, sizeof n, "blk.%d." fmt, il), n)
     const int hcd = Q4S_HC * Q4S_E;
@@ -133,16 +136,16 @@ SQ void q4layer(q4model *m, int il, const q4opts *o, int is_attn, int has_idx, i
     q4add(m, NM("hc_ffn_up.weight"), 14, 2, Q4S_R, hcd, 0, 0);
     if (!(il == 2 && o->drop_tensor)) q4add(m, NM("ffn_gate_inp.weight"), 0, 2, Q4S_E, Q4S_NE, 0, 0);
     q4add(m, NM("ffn_gate_inp_shexp.weight"), 0, 1, Q4S_E, 0, 0, 0);
-    q4add(m, NM("ffn_gate_exps.weight"), (il == 0 && o->old_types == 1) ? 22 : (il == 0 && o->old_types == 2) ? 21 : (il == 1 && o->bf16_expert) ? 30 : o->bf16 ? (mtp ? 30 : 8) : G(23, mix_gate[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
-    q4add(m, NM("ffn_up_exps.weight"), o->bf16 ? (mtp ? 30 : 8) : G(23, mix_up[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
+    q4add(m, NM("ffn_gate_exps.weight"), (il == 0 && o->old_types == 1) ? 11 : (il == 0 && o->old_types == 2) ? 20 : (il == 1 && o->bf16_expert) ? 30 : o->bf16 ? (mtp ? 30 : 8) : o->daslab ? das_gate[il] : G(23, mix_gate[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
+    q4add(m, NM("ffn_up_exps.weight"), o->bf16 ? (mtp ? 30 : 8) : o->daslab ? das_gate[il] : G(23, mix_up[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
     q4add(m, NM("ffn_down_exps.weight"), (o->bf16 && mtp) ? 30 : 8, 3, Q4S_FF, Q4S_E, Q4S_NE, 0);
-    q4add(m, NM("ffn_gate_shexp.weight"), (il == 1 && o->wrong_weight_type) ? 0 : (il == 1 && o->low_dense) ? 22 : (mtp && o->old_types == 4) ? 12 : (il == 1 && o->wrong_role == 2) ? 12 : (mtp && o->wrong_role == 5) ? 23 : 8, 2, Q4S_E, Q4S_FF, 0, 0);
+    q4add(m, NM("ffn_gate_shexp.weight"), (il == 1 && o->wrong_weight_type) ? 0 : (il == 1 && o->low_dense) ? 22 : (mtp && o->old_types == 4) ? 22 : (il == 1 && o->wrong_role == 2) ? 20 : (mtp && o->wrong_role == 5) ? 20 : o->daslab ? 12 : 8, 2, Q4S_E, Q4S_FF, 0, 0);
     q4add(m, NM("ffn_up_shexp.weight"), 8, 2, Q4S_E, Q4S_FF, 0, 0);
     q4add(m, NM("ffn_down_shexp.weight"), 8, 2, Q4S_FF, Q4S_E, 0, 0);
     if (is_attn) {
         const int qd = Q4S_HD * Q4S_HEADS, kd = Q4S_HD * Q4S_HKV;
-        q4add(m, NM("attn_q.weight"), (il == 3 && o->old_types == 3) ? 12 : 13, 2, Q4S_E, 2 * qd, 0, 0);
-        q4add(m, NM("attn_k.weight"), (il == 3 && o->wrong_role == 4) ? 23 : mtp ? 8 : G(8, 30), 2, Q4S_E, kd, 0, 0);
+        q4add(m, NM("attn_q.weight"), (il == 3 && o->old_types == 3) ? 22 : o->daslab ? 23 : 13, 2, Q4S_E, 2 * qd, 0, 0);
+        q4add(m, NM("attn_k.weight"), (il == 3 && o->wrong_role == 4) ? 20 : o->daslab ? 12 : mtp ? 8 : G(8, 30), 2, Q4S_E, kd, 0, 0);
         q4add(m, NM("attn_v.weight"), mtp ? 8 : G(8, 30), 2, Q4S_E, kd, 0, 0);
         q4add(m, NM("attn_output.weight"), 8, 2, qd, Q4S_E, 0, 0);
         q4add(m, NM("attn_q_norm.weight"), 0, 1, Q4S_HD, 0, 0, 0);
@@ -312,16 +315,26 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
     if (model_out) *model_out = m; else { free(m->data[0].buf); free(m->data[1].buf); free(m->data[2].buf); free(m); }
 }
 
+// The values of an exact Q8_0 table (q4table.exact_q8): the scale of block b of row r is k/64 with k from 1 to 13 (exact in fp16), the quants are in -127 to 127.
+SQ int q4_q8_k(int64_t r, int b) { return (int)((r * 7 + b) % 13) + 1; }
+SQ int q4_q8_q(int64_t r, int b, int j) { return (int)((r * 131 + b * 17 + j * 29) % 255) - 127; }
+SQ uint16_t q4_half_of_k64(int k) { // fp16 bits of k/64, k in 1..13: the float's exponent and the top 10 bits of its mantissa (exact for these values)
+    const float v = (float)k / 64.0f;
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    return (uint16_t)((((u >> 23) & 255) - 127 + 15) << 10 | ((u >> 13) & 0x3ff));
+}
+
 // A stand-alone n-gram table file (as Unsloth's engram file: one tensor, split.no 0, split.count 1). Its bytes differ from the model's own table (another name seeds them).
-typedef struct { int type, width, rows; const char *name, *arch; int ple_ngram; } q4table;
+typedef struct { int type, width, rows; const char *name, *arch; int ple_ngram; int part2_header; int exact_q8; } q4table; // exact_q8: Q8_0 rows from q4_q8_d and q4_q8_q (not random bytes), for a test of the decoding // part2_header: 1 = split.no 1 of 2 (DASLab's and Unsloth's IQ4_XS part 2), else 0 of 1 (Unsloth's engram file)
 SQ void q4write_table(const char *path, q4table t) {
     q4b kv = {0}, h = {0}, data = {0}, out = {0};
     q4_kvn = 0;
     if (t.arch) q4kv_str(&kv, "general.architecture", t.arch);
     if (t.ple_ngram) q4kv_u32(&kv, "qwen4exp.ple.ngram_size", (uint32_t)t.ple_ngram);
-    q4kv_u16(&kv, "split.no", 0);
-    q4kv_u16(&kv, "split.count", 1);
-    q4kv_u32(&kv, "split.tensors.count", 100);
+    q4kv_u16(&kv, "split.no", t.part2_header ? 1 : 0);
+    q4kv_u16(&kv, "split.count", t.part2_header ? 2 : 1);
+    q4kv_u32(&kv, "split.tensors.count", t.part2_header ? 912 : 100);
     uint32_t magic = 0x46554747u;
     q4put(&h, &magic, 4); q4u32(&h, 3); q4u64(&h, 1); q4u64(&h, (uint64_t)q4_kvn);
     q4put(&h, kv.buf, kv.n);
@@ -330,6 +343,15 @@ SQ void q4write_table(const char *path, q4table t) {
     while (h.n % 32) { char z = 0; q4put(&h, &z, 1); }
     const size_t bytes = q4row(t.type, t.width) * (size_t)t.rows;
     for (size_t j = 0; j < bytes; j++) { char x = (char)q4byte("a-separate-table", j); q4put(&data, &x, 1); }
+    if (t.exact_q8 && t.type == 8) { // block b of row r: the scale as fp16, then 32 quants
+        data.n = 0;
+        for (int64_t r = 0; r < t.rows; r++)
+            for (int b = 0; b < t.width / 32; b++) {
+                const uint16_t d = q4_half_of_k64(q4_q8_k(r, b));
+                q4put(&data, &d, 2);
+                for (int j = 0; j < 32; j++) { int8_t q = (int8_t)q4_q8_q(r, b, j); q4put(&data, &q, 1); }
+            }
+    }
     q4put(&out, h.buf, h.n);
     q4put(&out, data.buf, data.n);
     FILE *f = fopen(path, "wb"); assert(f); fwrite(out.buf, 1, out.n, f); fclose(f);

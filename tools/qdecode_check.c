@@ -19,6 +19,7 @@
 #include "tables.h"
 #include "sycl/qdecode.h"
 #include "../tests/qdecode_exact.h"
+#include "../tests/lowiq_batch_model.h"
 #include "ggml.h"
 #include "gguf.h"
 
@@ -42,10 +43,10 @@ static int slot(int t) {
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
-typedef struct { uint64_t blocks, bad, dot_bad, ex_bad, ex_skip; int qmin, qmax, imin, imax, mmax; } Stats;
+typedef struct { uint64_t blocks, bad, dot_bad, ex_bad, ex_skip; int qmin, qmax, imin, imax, mmax; uint64_t bm_bad, bm_skip, bm_n; } Stats;   // bm_*: the batch kernels' model (lowiq_batch_model.h)
 static Stats stats_new(void) { Stats s = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; s.qmin = 127; s.qmax = -128; s.imin = 1 << 20; return s; }
 static void stats_add(Stats *a, const Stats *o) {
-    a->blocks += o->blocks; a->bad += o->bad; a->dot_bad += o->dot_bad; a->ex_bad += o->ex_bad; a->ex_skip += o->ex_skip;
+    a->blocks += o->blocks; a->bad += o->bad; a->dot_bad += o->dot_bad; a->ex_bad += o->ex_bad; a->ex_skip += o->ex_skip; a->bm_bad += o->bm_bad; a->bm_skip += o->bm_skip; a->bm_n += o->bm_n;
     a->qmin = MIN(a->qmin, o->qmin); a->qmax = MAX(a->qmax, o->qmax); a->imin = MIN(a->imin, o->imin); a->imax = MAX(a->imax, o->imax); a->mmax = MAX(a->mmax, o->mmax);
 }
 
@@ -92,6 +93,10 @@ static int check_block(int type, const uint8_t *b, Stats *st, uint64_t *rs, cons
         const int ex = qx_check_sub(type, &o, a + 32 * s, ref + 32 * s);
         if (ex == 1) { if (!st->ex_bad) printf("EXACT %s %s sub %d: the dpas model differs from the exact dot of ggml's weights\n", name_of(type), what, s); st->ex_bad++; }
         st->ex_skip += ex == 2;
+        const int bm = lowiq_batch_sub(type, &o, a + 32 * s, ref + 32 * s);
+        if (bm == 1) { if (!st->bm_bad) printf("BATCH %s %s sub %d: the batch kernels' accumulation (two_scale_combine) differs from the exact dot of ggml's weights\n", name_of(type), what, s); st->bm_bad++; }
+        st->bm_skip += bm == 2;
+        st->bm_n += bm != 3;
         if (fabs(got - want) > 1e-6 * size + 1e-30) { if (!st->dot_bad) printf("DOT %s %s sub %d: formula %.12g, float dot %.12g\n", name_of(type), what, s, got, want); st->dot_bad++; }
     }
     st->blocks++;
@@ -245,8 +250,8 @@ static int run_random(int n) {
             if (bad && ++fail > 20) return 1;
         }
     }
-    for (int t = 0; t < 8; t++) printf("%-8s blocks %llu  differing %llu  dot %llu  exact %llu (skipped %llu)  q [%d, %d]  isc [%d, %d]  imin max %d\n", NAMES[t], (unsigned long long)all[t].blocks, (unsigned long long)all[t].bad, (unsigned long long)all[t].dot_bad, (unsigned long long)all[t].ex_bad, (unsigned long long)all[t].ex_skip, all[t].qmin, all[t].qmax, all[t].imin, all[t].imax, all[t].mmax);
-    for (int t = 0; t < 8; t++) if (all[t].bad || all[t].dot_bad || all[t].ex_bad) return 1;
+    for (int t = 0; t < 8; t++) printf("%-8s blocks %llu  differing %llu  dot %llu  exact %llu (skipped %llu)  batch model %llu of %llu differing (skipped %llu)  q [%d, %d]  isc [%d, %d]  imin max %d\n", NAMES[t], (unsigned long long)all[t].blocks, (unsigned long long)all[t].bad, (unsigned long long)all[t].dot_bad, (unsigned long long)all[t].ex_bad, (unsigned long long)all[t].ex_skip, (unsigned long long)all[t].bm_bad, (unsigned long long)all[t].bm_n, (unsigned long long)all[t].bm_skip, all[t].qmin, all[t].qmax, all[t].imin, all[t].imax, all[t].mmax);
+    for (int t = 0; t < 8; t++) if (all[t].bad || all[t].dot_bad || all[t].ex_bad || all[t].bm_bad) return 1;
     return 0;
 }
 
@@ -297,14 +302,14 @@ static int run_gguf(const char *path) {
         Stats st = stats_new();
         run_blocks(type, buf, size / (uint64_t)qd_block_bytes(type), gguf_get_tensor_name(g, i), &st);
         free(buf);
-        printf("%-40s %-8s blocks %10llu differing %llu dot %llu  exact %llu (skipped %llu)\n", gguf_get_tensor_name(g, i), name_of(type), (unsigned long long)st.blocks, (unsigned long long)st.bad, (unsigned long long)st.dot_bad, (unsigned long long)st.ex_bad, (unsigned long long)st.ex_skip);
+        printf("%-40s %-8s blocks %10llu differing %llu dot %llu  exact %llu (skipped %llu)  batch %llu of %llu\n", gguf_get_tensor_name(g, i), name_of(type), (unsigned long long)st.blocks, (unsigned long long)st.bad, (unsigned long long)st.dot_bad, (unsigned long long)st.ex_bad, (unsigned long long)st.ex_skip, (unsigned long long)st.bm_bad, (unsigned long long)st.bm_n);
         fflush(stdout);
         stats_add(&all[slot(type)], &st);
     }
     int rc = 0;
     for (int t = 0; t < 8; t++) {
-        printf("TOTAL %-8s blocks %llu  differing %llu  dot %llu  exact %llu (skipped %llu)  q [%d, %d]  isc [%d, %d]  imin max %d\n", NAMES[t], (unsigned long long)all[t].blocks, (unsigned long long)all[t].bad, (unsigned long long)all[t].dot_bad, (unsigned long long)all[t].ex_bad, (unsigned long long)all[t].ex_skip, all[t].qmin, all[t].qmax, all[t].imin, all[t].imax, all[t].mmax);
-        if (all[t].bad || all[t].dot_bad || all[t].ex_bad) rc = 1;
+        printf("TOTAL %-8s blocks %llu  differing %llu  dot %llu  exact %llu (skipped %llu)  batch model %llu of %llu differing (skipped %llu)  q [%d, %d]  isc [%d, %d]  imin max %d\n", NAMES[t], (unsigned long long)all[t].blocks, (unsigned long long)all[t].bad, (unsigned long long)all[t].dot_bad, (unsigned long long)all[t].ex_bad, (unsigned long long)all[t].ex_skip, (unsigned long long)all[t].bm_bad, (unsigned long long)all[t].bm_n, (unsigned long long)all[t].bm_skip, all[t].qmin, all[t].qmax, all[t].imin, all[t].imax, all[t].mmax);
+        if (all[t].bad || all[t].dot_bad || all[t].ex_bad || all[t].bm_bad) rc = 1;
     }
     return rc;
 }
@@ -318,8 +323,8 @@ static int run_raw(const char *tname, const char *path) {
     Stats st = stats_new();
     run_blocks(type, buf, size / (uint64_t)qd_block_bytes(type), path, &st);
     free(buf);
-    printf("%s %s blocks %llu differing %llu dot %llu  exact %llu (skipped %llu)  q [%d, %d]  isc [%d, %d]  imin max %d\n", path, tname, (unsigned long long)st.blocks, (unsigned long long)st.bad, (unsigned long long)st.dot_bad, (unsigned long long)st.ex_bad, (unsigned long long)st.ex_skip, st.qmin, st.qmax, st.imin, st.imax, st.mmax);
-    return st.bad || st.dot_bad || st.ex_bad || size % (uint64_t)qd_block_bytes(type) ? 1 : 0;
+    printf("%s %s blocks %llu differing %llu dot %llu  exact %llu (skipped %llu)  batch model %llu of %llu differing (skipped %llu)  q [%d, %d]  isc [%d, %d]  imin max %d\n", path, tname, (unsigned long long)st.blocks, (unsigned long long)st.bad, (unsigned long long)st.dot_bad, (unsigned long long)st.ex_bad, (unsigned long long)st.ex_skip, (unsigned long long)st.bm_bad, (unsigned long long)st.bm_n, (unsigned long long)st.bm_skip, st.qmin, st.qmax, st.imin, st.imax, st.mmax);
+    return st.bad || st.dot_bad || st.ex_bad || st.bm_bad || size % (uint64_t)qd_block_bytes(type) ? 1 : 0;
 }
 
 static FILE *gen_out;

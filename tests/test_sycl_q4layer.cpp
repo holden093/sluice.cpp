@@ -13,6 +13,7 @@
 //     tensor stays under an absolute ceiling of 5e-2. Routing: the experts the GPU picks are the CPU's, except where the CPU's own router scores of the two experts differ by less than
 //     1e-4 of the largest score (a near tie); the differences and the ties are counted and listed. The same experts in another order are order-only swaps, counted apart (harmless: each weight
 //     stays paired with its expert) and listed with the CPU's scores.
+// SLUICE_Q4L_MOVED=1 also prints, for every token of every run, a MOVED line with the GPU's router movement against the CPU (the yardstick of a GPU routing near tie).
 // Usage: test_sycl_q4layer MODEL ORACLE_DIR [LAYERS, e.g. 0,1,3,38,39]. Needs a Level Zero GPU and the files (skips with 77 without).
 #include <algorithm>
 #include <cmath>
@@ -162,6 +163,19 @@ static void compare_ids(Run &r, const uint32_t *gpu, const Rec &cpu, const Rec *
     for (int t = 0; t < r.n; t++) {
         std::vector<int> a(want + (size_t)t * R, want + (size_t)(t + 1) * R), b(R);
         for (int i = 0; i < R; i++) b[i] = (int)gpu[(size_t)t * R + i];
+        // SLUICE_Q4L_MOVED=1: the GPU's measured router movement of every token (docs/dev/testing.md, rule 5): the largest change of a router logit against the CPU's, the change of the gap between
+        // the CPU's 8th and 9th expert (the two that a swap exchanges), and that gap.
+        if (have && getenv("SLUICE_Q4L_MOVED")) {
+            const float *cpu_l = &logits->data[(size_t)t * logits->width], *gpu_l = &r.gpu_logits[(size_t)t * logits->width];
+            std::vector<int> rank((size_t)logits->width);
+            for (int e = 0; e < logits->width; e++) rank[(size_t)e] = e;
+            std::stable_sort(rank.begin(), rank.end(), [&](int x, int y) { return cpu_l[x] > cpu_l[y]; });
+            const int e8 = rank[(size_t)R - 1], e9 = rank[(size_t)R];
+            double moved = 0;
+            for (int e = 0; e < logits->width; e++) moved = std::max(moved, (double)std::fabs(gpu_l[e] - cpu_l[e]));
+            fprintf(stderr, "MOVED %s t %d logit_move %.3e gap_change %.3e gap %.3e experts %d %d swapped %d\n", r.what.c_str(), t, moved,
+                    (double)std::fabs((gpu_l[e8] - gpu_l[e9]) - (cpu_l[e8] - cpu_l[e9])), (double)(cpu_l[e8] - cpu_l[e9]), e8, e9, (int)(a != b));
+        }
         if (a == b) continue;
         r.ids_diff++;
         r.other_routing.insert(t);

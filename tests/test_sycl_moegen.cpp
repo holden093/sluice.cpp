@@ -2,7 +2,8 @@
 // For each type: the gate matrix (n_in 2048) and the down matrix (n_in 512) of the first tensors of that type; experts {0, 17, 101} with 7, 100 and 130 members (tiles of 64), member inputs
 // scattered (in_idx), outputs scattered (out_idx, pre-filled with NaN: a row no member owns must stay NaN). Compared:
 //   1. against the CPU (quant.c's quant_dot_for on quant_input's blocks of the same activations): max |difference| / max |value| <= 1e-5;
-//   2. against the current GPU kernel sk_mm_experts where it takes the type (Q4_K, IQ3_S): Q4_K must be bit-identical (the same expression in the same order), IQ3_S within 1e-5.
+//   2. the current GPU kernel sk_mm_experts (the low-bit kernels of Q4.12k-b1 for IQ3_XXS, IQ2_*, IQ1_M) against the CPU within 1e-5, and Q4_K bit-identical to the generic kernel in a prompt (the same expression in the same order).
+// A decode step (members 1,1,1 and 2,3,3) must take the few-member kernel, except IQ3_S with several members a tile, which takes the batch kernel by design (mv_experts_pick).
 // SLUICE_GENERIC_EXPERTS_NT=1|2 selects the tiles a sub-group (read once a process). Usage: test_sycl_moegen model.gguf. Skips (77) without a GPU.
 #include <algorithm>
 #include <cmath>
@@ -41,11 +42,12 @@ const char *type_name(uint32_t t) {
 
 bool generic_type(uint32_t t) { return t == T_Q4_K || t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ1_M; }
 
-int check_tensor(gguf *g, const gguf_tensor *t) {
+// members: members of the 3 experts (7, 100, 130 for a prompt; 1, 1, 1 or 2, 3, 3 for a decode step, which takes the few-member kernel)
+int check_tensor(gguf *g, const gguf_tensor *t, const int *members, bool decode) {
     const int n_in = (int)t->ne[0], n_rows = (int)t->ne[1], n_exp = (int)t->ne[2];
     const size_t row_bytes = gguf_row_bytes(t->type, n_in), mat = row_bytes * (size_t)n_rows;
-    const int experts[3] = {0, 17 < n_exp ? 17 : 1, 101 < n_exp ? 101 : 2}, members[3] = {7, 100, 130};
-    const int total = 7 + 100 + 130, n_inputs = total + 40; // more inputs than members: in_idx scatters
+    const int experts[3] = {0, 17 < n_exp ? 17 : 1, 101 < n_exp ? 101 : 2};
+    const int total = members[0] + members[1] + members[2], n_inputs = 277; // more inputs than members: in_idx scatters
     const int fd = open(gguf_part_path(g, t->part), O_RDONLY);
     if (fd < 0) die("moegen check: open %s", gguf_part_path(g, t->part));
     const void **table = (const void **)sy_alloc_shared(3 * sizeof(void *));
@@ -113,8 +115,8 @@ int check_tensor(gguf *g, const gguf_tensor *t) {
             for (int r = 0; r < n_rows; r++) bad_nan |= !std::isnan(y[(size_t)i * n_rows + r]);
     const double rel = max_diff / (max_ref > 0 ? max_ref : 1);
     int ok = rel <= 1e-5 && !bad_nan;
-    printf("%-34s %-8s %4d x %4d  vs CPU max diff / max value %.2e  unowned rows written: %s  %s\n", t->name, type_name(t->type), n_rows, n_in, rel, bad_nan ? "yes" : "no", ok ? "ok" : "FAIL");
-    { // the fused gate + up launch: the second table holds the same experts' weights, rotated by one; both outputs must be bit-identical to two single launches
+    printf("%-34s %-8s %4d x %4d %s generic vs CPU max diff / max value %.2e  unowned rows written: %s  %s\n", t->name, type_name(t->type), n_rows, n_in, decode ? "decode" : "prompt", rel, bad_nan ? "yes" : "no", ok ? "ok" : "FAIL");
+    if (!decode) { // the fused gate + up launch: the second table holds the same experts' weights, rotated by one; both outputs must be bit-identical to two single launches
         const void **table2 = (const void **)sy_alloc_shared(3 * sizeof(void *));
         for (int e = 0; e < 3; e++) table2[e] = table[(e + 1) % 3];
         float *y2 = (float *)sy_alloc_shared((size_t)n_inputs * n_rows * 4), *ya = (float *)sy_alloc_shared((size_t)n_inputs * n_rows * 4), *yb = (float *)sy_alloc_shared((size_t)n_inputs * n_rows * 4);
@@ -130,18 +132,33 @@ int check_tensor(gguf *g, const gguf_tensor *t) {
         sy_free(ya);
         sy_free(yb);
     }
-    if (t->type == T_Q4_K || t->type == T_IQ3_S) { // the current kernel
+    { // the current kernel (sk_mm_experts: the prompt kernels, or the few-member kernel for a decode step) against the CPU; Q4_K (in a prompt) also bit for bit against the generic kernel
         for (size_t i = 0; i < (size_t)n_inputs * n_rows; i++) yc[i] = NAN;
         sk_mm_experts(t->type, table, tiles, n_tiles, in_idx, out_idx, row_bytes, x, q, d, yc, n_in, n_rows, n_rows);
         sk_wait();
-        size_t differ = 0;
+        const int kind = sk_experts_last();
         double md = 0;
-        for (size_t i = 0; i < (size_t)n_inputs * n_rows; i++) {
-            differ += memcmp(&y[i], &yc[i], 4) != 0;
-            if (std::isfinite(y[i]) && std::isfinite(yc[i])) md = std::max(md, (double)fabs(y[i] - yc[i]));
+        size_t differ = 0;
+        bool unowned = false;
+        int gx2 = 0, m2 = members[0];
+        for (int m = 0; m < total; m++) {
+            while (m >= m2) m2 += members[++gx2];
+            const uint32_t orow = out_idx[m], irow = in_idx[m];
+            for (int r = 0; r < n_rows; r++) {
+                const double ref = dot(n_in, w[gx2] + (size_t)r * row_bytes, cq.data() + (size_t)irow * qb);
+                const double got = yc[(size_t)orow * n_rows + r];
+                md = std::isfinite(got) ? std::max(md, fabs(got - ref)) : INFINITY;
+                differ += memcmp(&yc[(size_t)orow * n_rows + r], &y[(size_t)orow * n_rows + r], 4) != 0;
+            }
         }
-        const int same_ok = t->type == T_Q4_K ? differ == 0 : md / (max_ref > 0 ? max_ref : 1) <= 1e-5;
-        printf("%-34s %-8s vs the current kernel: values differing in any bit %zu, max diff / max value %.2e  %s\n", t->name, type_name(t->type), differ, md / (max_ref > 0 ? max_ref : 1), same_ok ? "ok" : "FAIL");
+        for (int i = 0; i < n_inputs; i++)
+            if (!owned[i])
+                for (int r = 0; r < n_rows; r++) unowned |= !std::isnan(yc[(size_t)i * n_rows + r]);
+        const double crel = md / (max_ref > 0 ? max_ref : 1);
+        const bool few = kind == SK_EXP_MV;
+        const int same_ok = crel <= 1e-5 && !unowned && !(decode && !few && !(t->type == T_IQ3_S && members[1] > 1)) && !(t->type == T_Q4_K && !decode && differ);
+        printf("%-34s %-8s %4d x %4d %s current kernel (%s) vs CPU %.2e, values differing from the generic in any bit %zu  %s\n", t->name, type_name(t->type), n_rows, n_in, decode ? "decode" : "prompt", few ? "few-member" : "batch", crel, differ,
+               same_ok ? "ok" : "FAIL");
         ok &= same_ok;
     }
     sy_free(table);
@@ -183,7 +200,8 @@ int main(int argc, char **argv) {
     }
     if (picks.empty()) die("moegen check: no routed expert tensor in %s", argv[1]);
     int ok = 1;
-    for (const gguf_tensor *t : picks) ok &= check_tensor(g, t);
+    const int prompt[3] = {7, 100, 130}, one[3] = {1, 1, 1}, few[3] = {2, 3, 3};
+    for (const gguf_tensor *t : picks) ok &= check_tensor(g, t, prompt, false) & check_tensor(g, t, one, true) & check_tensor(g, t, few, true);
     gguf_close(g);
     printf("%s (%zu tensors)\n", ok ? "PASS" : "FAIL", picks.size());
     return ok ? 0 : 1;

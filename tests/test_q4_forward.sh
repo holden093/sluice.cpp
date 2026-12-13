@@ -69,7 +69,19 @@ if [ -n "${Q4_GPU:-}" ]; then python3 -I "$here/check_gpu_forward.py" "$work/run
 python3 -I "$repo/tools/q4_layers_idx.py" "$work/eng" 40 2048 "$calls"
 args=()
 for n in "${noise[@]}"; do args+=(--noise "$n"); done
-"$work/ref_compare" "$work/eng" "$oracle/$p" 248320 2048 8 --streams 4 "${args[@]}" --cut 15 --factor $factor --floor 1e-6 --margin 0.05 > "$work/cmp.log" || { tail -30 "$work/cmp.log"; echo "q4_forward ($which): FAIL"; exit 1; }
+# Q4.12k-b2: the recorded rule-5 factors and the one exempted record of this file, device and prompt (none for a file the table does not name; docs/dev/testing.md).
+dev=cpu; [ -z "${Q4_GPU:-}" ] || dev=gpu
+while IFS='|' read -r rfile rdev rrun kind value factor5; do
+    [ "$rfile|$rdev|$rrun" = "$(basename "$model")|$dev|$which" ] || continue
+    case $kind in
+        allow) args+=(--allow "$value=$factor5") ;;
+        exempt) args+=(--exempt "$value") ;;
+        floor) args+=(--supported "$value=$factor5") ;;
+        *) echo "q4_daslab_records.txt: unknown kind $kind"; exit 2 ;;
+    esac
+done < "$here/q4_daslab_records.txt"
+"$work/ref_compare" "$work/eng" "$oracle/$p" 248320 2048 8 --streams 4 "${args[@]}" --cut 15 --factor $factor --floor 1e-6 --margin 0.05 > "$work/cmp.log" || { grep -E "^exempt| FAIL$|allowed factor|SUPPORTED floor" "$work/cmp.log" || tail -30 "$work/cmp.log"; echo "q4_forward ($which): FAIL"; exit 1; }
+grep -E "^exempt|allowed factor|SUPPORTED floor" "$work/cmp.log" || true
 tail -3 "$work/cmp.log"
 if [ "$sets" = 1 ]; then # the blocks the indexer picks against the reference's own (its scores, its tie rule), judged against the reference's noise samples
     ${CXX_REF:-g++} -O2 -std=c++17 "$repo/tools/idx_sets.cpp" -o "$work/idx_sets"

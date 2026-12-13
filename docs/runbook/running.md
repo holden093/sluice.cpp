@@ -8,6 +8,8 @@ Qwen4-35B-A3B runs on the GPU (the Unsloth UD-IQ4_XS file and antirez's file; si
 
 Qwen4 reads an n-gram table from the SSD, a few rows for each token. By default it is the model's second file (`-00002-of-00002.gguf`). `--ngram-table FILE` reads another table file instead. The second file is then not needed.
 
+A model that is split in two files whose second file is only the n-gram table (Unsloth's files, and DASLab's GSQ-RCO files, which come without a second file) needs the table from `--ngram-table`: the table of any publisher of the same model does, as long as the file holds the tensor `per_layer_token_embd.weight` of rows of 128 values in BF16, Q8_0 or IQ4_NL with enough rows (a table is judged by that, not by its file name or its split numbers). If the second file is missing and no table is given, sluice says so and names the option.
+
 antirez's one-file model has its table inside and needs nothing else; `--ngram-table` still replaces it.
 
 Each model goes with its publisher's table ([supported files](../models/supported-files.md)). For the Unsloth model, Unsloth's BF16 table is recommended (38 GiB; its measured quality equals that of the 10.7 GiB part 2 within uncertainty):
@@ -26,7 +28,7 @@ ngram_table = /full/path/models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf
 `NAME` is a name of the model as [per-model sections](settings.md#per-model-sections) describes it. A key at the top level also works: models without an n-gram table print a note and ignore it.
 
 - sluice prints `sluice: n-gram table FILE` at the start when a separate table is used.
-- A file that does not match the model is refused: `the n-gram table FILE does not match the model MODEL: ...`. sluice checks the tensor name, the number type, the row width and the row count, and any other model setting that the table file carries. The published table files carry no hash settings, so a table of the right shape from another model family cannot be told apart.
+- A file that does not match the model is refused: `the n-gram table FILE does not match the model MODEL: ...`. sluice checks the tensor name, the number type (BF16, Q8_0 or IQ4_NL), the row width and the row count, and any other model setting that the table file carries. The published table files carry no hash settings, so a table of the right shape from another model family cannot be told apart.
 - A named file that passes those checks but is none of the [supported tables](../models/supported-files.md#how-sluice-recognises-a-table) still runs, and sluice prints `sluice: warning: the n-gram table FILE is none of the supported tables`.
 - A `--prompt-cache` file made with one table is refused with another (`made for another model file`).
 

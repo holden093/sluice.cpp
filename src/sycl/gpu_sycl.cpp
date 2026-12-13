@@ -89,7 +89,7 @@ struct gpu {
     double classic_below; // SLUICE_SYCL_CLASSIC_BELOW (tuning): caches with fewer layers' worth of slots than this use ec_prefetch
     uint64_t seq, pf0_seq, wait0_seq; // order marks of the last decode: the queueing of layer 0's reads and the CPU's first wait for the GPU (gpu_sycl_layer0_prefetch_first)
     int no_prefetch; // SLUICE_SYCL_NO_PREFETCH=1: no prefetch at all (to time what it costs the CPU side; the handoff test, which needs the CPU to wait right after the enqueue)
-    int generic_experts; // SLUICE_GENERIC_EXPERTS=1 (Q4.10k-b-draft, default off): the format-generic routed-expert prompt kernel for the types it takes
+    int generic_experts; // SLUICE_GENERIC_EXPERTS=1 (Q4.10k-b, default off): the format-generic routed-expert prompt kernel for Q4_K too (the low-bit types use it without this: use_generic)
     int drain;  // SLUICE_SYCL_HANDOFF=drain: the CPU waits for all enqueued work at each handoff
     int timing; // SLUICE_GPU_TIMING=1: a CPU-side time split after every batch of 1024 rows or more (qwen4exp: 256 rows or more, Q4.10e); 2: also a per-layer table
     // qwen4exp's per-layer handoff table (Q4.10e, SLUICE_GPU_TIMING, batches of Q4_TIMING_MIN rows or more): per layer the handoff time in s (the acquire's wait for reads included), the cache's misses and hits
@@ -336,6 +336,15 @@ void repack_hook(void *ctx, int layer, int part, uint8_t *data, size_t bytes) {
     sk_iq3s_repack(data, bytes / row, r->n_in);
 }
 
+// The low-bit expert types of DASLab's GSQ-RCO files (Q4.12k-b2): their prompt kernel is the format-generic one, a decode step's small tiles take the few-member kernel.
+bool lowiq_type(uint32_t t) { return t == T_IQ3_XXS || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ1_M; }
+
+// The generic kernel for an expert matrix of this type and these tiles (n_in the row length): the low-bit types when the tiles are not for the few-member kernel, Q4_K only with SLUICE_GENERIC_EXPERTS=1.
+bool use_generic(const gpu *g, uint32_t type, int n_tiles, int n_in) {
+    if (lowiq_type(type)) return !sk_mm_experts_few(type, g->a.tiles, n_tiles, n_in);
+    return g->generic_experts && type == T_Q4_K;
+}
+
 // The routed experts' gate and up of layer il for n_tiles tiles into gate and up: the one call of record_b (qwen35moe's decode) and q4_moe (qwen4exp's layer), so that both pass the
 // planar flag of a layer whose slots the cache's hook repacked (SK_PLANAR; IQ3_S layers) and no path can read repacked slots as the GGUF layout.
 void experts_gate_up(gpu *g, int il, int n_tiles) {
@@ -343,7 +352,7 @@ void experts_gate_up(gpu *g, int il, int n_tiles) {
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
     const uint32_t pl = g->planar[il] ? SK_PLANAR : 0;
-    if (g->generic_experts && !pl && l->type_gate == l->type_up && sk_mm_experts_gen_supported(l->type_gate)) { // Q4.10k-b: gate and up in one launch
+    if (!pl && l->type_gate == l->type_up && use_generic(g, l->type_gate, n_tiles, m->n_embd)) { // gate and up in one launch
         if (l->row_gate == l->row_up)
             sk_mm_experts_gen2(l->type_gate, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, a->qx, a->qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
         else {
@@ -355,11 +364,11 @@ void experts_gate_up(gpu *g, int il, int n_tiles) {
     sk_mm_experts2(l->type_gate | pl, l->type_up | pl, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, l->row_up, nullptr, a->qx, a->qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
 }
 
-// The routed experts' down matrix: the one call of record_b and q4_moe (the generic kernel when SLUICE_GENERIC_EXPERTS=1 and it takes the type, else sk_mm_experts).
+// The routed experts' down matrix: the one call of record_b and q4_moe (the generic kernel when use_generic says so, else sk_mm_experts).
 void experts_down(gpu *g, const layer *l, int n_tiles) {
     const model *m = g->m;
     Acts *a = &g->a;
-    if (g->generic_experts && !(l->type_down & SK_PLANAR) && sk_mm_experts_gen_supported(l->type_down)) {
+    if (!(l->type_down & SK_PLANAR) && use_generic(g, l->type_down, n_tiles, m->n_ff)) {
         sk_mm_experts_gen(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, a->qhid, a->qhidd, a->down, m->n_ff, m->n_embd, m->n_embd);
         return;
     }
@@ -449,11 +458,11 @@ size_t act_layout(const model *m, int FS, size_t off[64]) {
 bool type_ok(uint32_t type) {
     return type == T_F32 || type == T_Q8_0 || type == T_IQ3_S || type == T_IQ4_XS || type == T_Q6_K || type == T_Q4_K || type == T_Q5_K || type == T_BF16;
 }
-// The routed experts run on kernels whose input is Q8_K (the gate and up share one quantization, the down reads the quantized hidden): IQ3_S, IQ4_XS, Q4_K, Q5_K and Q6_K.
+// The routed experts run on kernels whose input is Q8_K (the gate and up share one quantization, the down reads the quantized hidden): IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K and the low-bit types (lowiq_type).
 // Q8_0 experts (the Q8_0 Qwen4 files) are CPU-only; BF16, F32 and F16 experts take a float input the expert path does not make. Gate and up must be one type.
 const char *expert_refusal(uint32_t gate, uint32_t up, uint32_t down) {
-    auto ok = [](uint32_t t) { return t == T_IQ3_S || t == T_IQ4_XS || t == T_Q4_K || t == T_Q5_K || t == T_Q6_K; };
-    if (!ok(gate) || !ok(up) || !ok(down)) return "the GPU runs routed experts of the types IQ3_S, IQ4_XS, Q4_K, Q5_K and Q6_K only (not Q8_0, BF16, F32 or F16)";
+    auto ok = [](uint32_t t) { return t == T_IQ3_S || t == T_IQ4_XS || t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || lowiq_type(t); };
+    if (!ok(gate) || !ok(up) || !ok(down)) return "the GPU runs routed experts of the types IQ3_S, IQ3_XXS, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q4_K, Q5_K and Q6_K only (not Q8_0, BF16, F32 or F16)";
     if (gate != up) return "the GPU needs the gate and up of a routed expert in one type";
     return nullptr;
 }
@@ -1363,9 +1372,10 @@ static gpu *create_impl(model *m) {
     int FS = 0;
     for (int il = 0; il < m->n_layer; il++) {
         const layer *l = &m->layers[il];
-        check_type(l->type_gate, "expert gate");
-        check_type(l->type_up, "expert up");
-        check_type(l->type_down, "expert down");
+        // the low-bit expert types have no dense kernel (type_ok), only the routed ones: expert_refusal below is their gate
+        if (!lowiq_type(l->type_gate)) check_type(l->type_gate, "expert gate");
+        if (!lowiq_type(l->type_up)) check_type(l->type_up, "expert up");
+        if (!lowiq_type(l->type_down)) check_type(l->type_down, "expert down");
         check_type(l->gate_inp.t->type, "router");
         check_type(l->gate_inp_shexp.t->type, "shared expert gate");
         check_matrix(&l->wqkv, "attn_qkv"); check_matrix(&l->wqkv_gate, "attn_gate"); check_matrix(&l->ssm_alpha, "ssm_alpha"); check_matrix(&l->ssm_beta, "ssm_beta");

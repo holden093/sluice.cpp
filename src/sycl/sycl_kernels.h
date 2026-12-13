@@ -77,6 +77,8 @@ void sk_iq3s_unpack(uint8_t *data, size_t rows, uint32_t n_in);
 int sk_experts_planar_last(void);
 // Test hook: 0 makes sk_mm_experts / sk_mm_experts2 always launch the joint_matrix kernels (as SK_EXP_NOMV=1 does), 1 allows the few-member kernel again.
 void sk_experts_allow_mv(int on);
+// 1 when sk_mm_experts would take the few-member kernel for these tiles (a decode step's small calls; tiles host-readable).
+int sk_mm_experts_few(uint32_t type, const uint32_t *tiles, int n_tiles, int n_in);
 // The key the cache orders experts by (Y5b): the persistent counts first, this session's token counts break ties.
 static inline uint64_t sk_order_key(uint32_t persistent_count, uint32_t session_heat) { return ((uint64_t)persistent_count << 32) | session_heat; }
 // Frees the batch kernels' device scratch (tests: the next call then allocates exactly what it needs).

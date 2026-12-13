@@ -75,7 +75,7 @@ void run_type(uint32_t type, const kb::Args &a, uint32_t n_tiles, int nt) {
 
 extern "C" {
 
-int sk_mm_experts_gen_supported(uint32_t type) { return type == QD_Q4_K; }
+int sk_mm_experts_gen_supported(uint32_t type) { return type == QD_Q4_K || type == QD_IQ3_XXS || type == QD_IQ2_XXS || type == QD_IQ2_XS || type == QD_IQ2_S || type == QD_IQ1_M; }
 
 // One pack of the inputs, then one launch: gate and up (two tables of the same type and row layout) or one matrix (table2 null).
 static void gen_launch(const char *where, uint32_t type, const void *const *table, const void *const *table2, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx, size_t row_bytes,
@@ -85,7 +85,7 @@ static void gen_launch(const char *where, uint32_t type, const void *const *tabl
     if (n_tiles <= 0) return;
     if (row_bytes % 4 != 0) die("sycl kernels: rows of %zu bytes are not word aligned", row_bytes);
     static const int nt_env = [] { const char *e = getenv("SLUICE_GENERIC_EXPERTS_NT"); return e ? atoi(e) : 0; }();
-    const int nt = nt_env ? nt_env : type == QD_Q4_K ? 1 : 2; // Q4_K: 1 tile a sub-group (128 GRF) measured faster than 2 (256 GRF); docs/roadmap/epic-evidence/Q4/10k/b
+    const int nt = nt_env ? nt_env : type == QD_IQ2_XS || type == QD_IQ2_S || type == QD_IQ1_M ? 2 : 1; // measured: 2 tiles for the types with a scale per 16 weights, 1 for the others (docs/roadmap/epic-evidence/Q4/12k/b2)
     const uint32_t subs = static_cast<uint32_t>(n_in) / 32, nbk = static_cast<uint32_t>(n_tiles) * 4 * subs;
     uint8_t *bp = static_cast<uint8_t *>(scratch(g_bp, static_cast<size_t>(nbk) * 512));
     float *dp = static_cast<float *>(scratch(g_dp, static_cast<size_t>(nbk) * 16 * 4));

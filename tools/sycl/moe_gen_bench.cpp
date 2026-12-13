@@ -42,7 +42,7 @@ const char *type_name(uint32_t t) {
         default: return "?";
     }
 }
-bool current_takes(uint32_t t) { return t == T_Q4_K || t == T_IQ3_S; }
+bool current_takes(uint32_t) { return true; } // since Q4.12k-b1 the current kernels take every routed-expert type
 
 struct Matrix {
     const gguf_tensor *t = nullptr;
@@ -165,21 +165,21 @@ int main(int argc, char **argv) {
         const gguf_tensor *td = nullptr;
         for (int k = 0; k < g->n_tensors && !td; k++)
             if (std::string(g->tensors[k].name).find("ffn_down_exps") != std::string::npos && g->tensors[k].type == t->type) td = &g->tensors[k];
-        if (!tu || tu->type != t->type || !td) continue;
+        if (!tu || tu->type != t->type) continue;
         done.push_back(t->type);
         Matrix gate, upm, dn;
         load(g, t, gate);
         load(g, tu, upm);
-        load(g, td, dn);
+        if (td) load(g, td, dn);
         for (int n : {512, 1314}) {
             Routing r = route(n, 77);
             unsigned seed = 5;
-            const int n_in = gate.n_in, n_hid = dn.n_in;
+            const int n_in = gate.n_in, n_hid = td ? dn.n_in : 512; // a type without a down matrix (IQ1_M): gate+up only
             float *x = (float *)sy_alloc_shared((size_t)n * n_in * 4), *xh = (float *)sy_alloc_shared((size_t)r.total * n_hid * 4);
             int8_t *q = (int8_t *)sy_alloc_shared((size_t)n * n_in), *qh = (int8_t *)sy_alloc_shared((size_t)r.total * n_hid);
             float *d = (float *)sy_alloc_shared((size_t)n * (n_in / 256) * 4 + 64), *dh = (float *)sy_alloc_shared((size_t)r.total * (n_hid / 256) * 4 + 64);
             float *yg = (float *)sy_alloc_shared((size_t)r.total * gate.n_rows * 4), *yu = (float *)sy_alloc_shared((size_t)r.total * upm.n_rows * 4);
-            float *yd = (float *)sy_alloc_shared((size_t)r.total * dn.n_rows * 4);
+            float *yd = (float *)sy_alloc_shared((size_t)r.total * (td ? dn.n_rows : 1) * 4);
             for (size_t k = 0; k < (size_t)n * n_in; k++) x[k] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * 3.0f;
             for (size_t k = 0; k < (size_t)r.total * n_hid; k++) xh[k] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * 3.0f;
             sk_quant_q8_k(x, q, d, n * n_in);
@@ -189,22 +189,22 @@ int main(int argc, char **argv) {
             if (current_takes(t->type)) {
                 const double cur = time_us([&] { sk_mm_experts2(t->type, t->type, gate.table, upm.table, r.tiles, r.n_tiles, r.in_idx, r.out_idx, gate.row_bytes, upm.row_bytes, x, q, d, yg, yu, n_in, gate.n_rows, gate.n_rows); }, reps);
                 printf("RES type=%s case=gate+up n=%d path=current tiles=%d us=%.1f\n", type_name(t->type), n, r.n_tiles, cur);
-                const double curd = time_us([&] { sk_mm_experts(t->type, dn.table, r.tiles, r.n_tiles, r.out_idx, r.out_idx, dn.row_bytes, xh, qh, dh, yd, n_hid, dn.n_rows, dn.n_rows); }, reps);
-                printf("RES type=%s case=down n=%d path=current tiles=%d us=%.1f\n", type_name(t->type), n, r.n_tiles, curd);
+                const double curd = !td ? 0.0 : time_us([&] { sk_mm_experts(t->type, dn.table, r.tiles, r.n_tiles, r.out_idx, r.out_idx, dn.row_bytes, xh, qh, dh, yd, n_hid, dn.n_rows, dn.n_rows); }, reps);
+                if (td) printf("RES type=%s case=down n=%d path=current tiles=%d us=%.1f\n", type_name(t->type), n, r.n_tiles, curd);
             }
             const double gen = time_us(
                 [&] { sk_mm_experts_gen2(t->type, gate.table, upm.table, r.tiles, r.n_tiles, r.in_idx, r.out_idx, gate.row_bytes, q, d, yg, yu, n_in, gate.n_rows, gate.n_rows); },
                 reps);
             printf("RES type=%s case=gate+up n=%d path=generic NT=%s tiles=%d us=%.1f\n", type_name(t->type), n, ntv, r.n_tiles, gen);
-            const double gend = time_us([&] { sk_mm_experts_gen(t->type, dn.table, r.tiles, r.n_tiles, r.out_idx, r.out_idx, dn.row_bytes, qh, dh, yd, n_hid, dn.n_rows, dn.n_rows); }, reps);
-            printf("RES type=%s case=down n=%d path=generic NT=%s tiles=%d us=%.1f\n", type_name(t->type), n, ntv, r.n_tiles, gend);
+            const double gend = !td ? 0.0 : time_us([&] { sk_mm_experts_gen(t->type, dn.table, r.tiles, r.n_tiles, r.out_idx, r.out_idx, dn.row_bytes, qh, dh, yd, n_hid, dn.n_rows, dn.n_rows); }, reps);
+            if (td) printf("RES type=%s case=down n=%d path=generic NT=%s tiles=%d us=%.1f\n", type_name(t->type), n, ntv, r.n_tiles, gend);
             fflush(stdout);
             sy_free(x); sy_free(xh); sy_free(q); sy_free(qh); sy_free(d); sy_free(dh); sy_free(yg); sy_free(yu); sy_free(yd);
             sy_free(r.tiles); sy_free(r.in_idx); sy_free(r.out_idx);
         }
         drop(gate);
         drop(upm);
-        drop(dn);
+        if (td) drop(dn);
     }
     gguf_close(g);
     return 0;

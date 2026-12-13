@@ -471,7 +471,25 @@ GSQ against Unsloth, with two uncertainties of the difference (the two ± added 
 | prose | GSQ worse (0.118 against 0.070) | equal within uncertainty (1.023 against 1.007) | GSQ worse (86.9% against 89.6%) |
 | code | GSQ worse (0.062 against 0.035) | equal within uncertainty (1.007 against 0.997) | equal within uncertainty (94.6% against 95.1%) |
 
-On 2026-12-07 the GSQ file was dropped from the supported files; this comparison stays as the record of why.
+On 2026-12-07 the GSQ file of this comparison was dropped from the supported files; this comparison stays as the record of why. DASLab's GSQ-RCO IQ3_XXS and IQ3_S files (Hub revision 5ad37d06) are supported files again since 2026-12-11 (CPU path, Q4.12k-b1; the GPU since Q4.12k-b2): [supported files](models/supported-files.md).
+
+### Qwen4: DASLab's files against antirez's file on the GPU (Q4.12k-b2)
+
+The starting point before any tuning for DASLab's files. Conditions: GPU path, runs of `sluice --tokens p1314.ids -n 64 --temp 0 --ignore-eos -c 1500 --cache-mib 12288 --stats --warm-tokens 1314`, DASLab's files with DASLab's BF16 n-gram table, 10 rounds with the three files' order rotating, medians of the runs that are not over 1.5 times the best of their series, laptop, one model at a time (2026-12-13).
+
+| | antirez Q4_K-Routed-BF16 | DASLab IQ3_XXS | DASLab IQ3_S |
+|---|---|---|---|
+| warm prompt, default batch (tok/s) | 593 | 590 | 615 |
+| warm prompt, `-b 512` (tok/s) | 461 | 451 | 485 |
+| generation after the default-batch prompt (tok/s; 6 pairs of the review) | 12.6 | 19.1 | 19.3 |
+| generation after the default-batch prompt (tok/s; 10 rounds) | 11.46 | 19.12 | 19.39 |
+| generation after the `-b 512` prompt (tok/s; 10 rounds) | 12.55 | 19.11 | 19.61 |
+| peak RSS, default batch (GiB) | 17.87 | 14.92 | 15.56 |
+| expert cache with `--cache-mib 12288` (GiB) | 12.03 | 11.68 | 12.27 |
+| expert hit rate, default batch / `-b 512` | 98.5% / 83.8% | 99.2% / 86.1% | 99.1% / 86.1% |
+| expert bytes read during generation (GiB) | 0.86 | 0.34 | 0.41 |
+
+The goal is that DASLab's file beats antirez's on both prompt and generation. **Generation does: 12.6 tok/s against 19.1 and 19.3** (6 of 6 pairs each, an independent series of 6 rounds; the 10 rounds above say the same, with antirez lower). **The warm prompt is about level for both DASLab files**: no difference is claimed. In the warm pass of `q4_profile` (no expert misses) DASLab's GPU prompt stages take 263 to 357 ms longer than antirez's (2.23 and 2.32 s against 1.97 s): mostly the dense matrices, which are Q4_K to Q6_K, IQ4_XS and Q8_0 there and BF16 (oneMKL) in antirez's file, and on IQ3_XXS the gate/up experts (+123 ms). Why the end-to-end prompt times are level all the same was not examined (antirez's `sluice` prompt, 2.21 s, is slower than its profile pass). Full tables: `docs/roadmap/epic-evidence/Q4/12k/b2/numbers.md`.
 
 ### Qwen4 n-gram table: IQ4_NL against BF16 (Q4.8c)
 
@@ -682,4 +700,4 @@ On was faster in every pair (10 of 10 and 4 of 4). The first series of the step 
 
 ### Qwen4 format-generic expert kernel on the GPU (Q4.10k-b)
 
-The format-generic routed-expert prompt kernel (off unless `SLUICE_GENERIC_EXPERTS=1`) on the GPU, on real expert tensors with a prompt-like routing (N tokens x 8 experts of 256, back-to-back launches, median of 3 repeats under the exclusive quiet lock; `docs/roadmap/epic-evidence/Q4/10k/b/numbers.md`): Q4_K is level with the current kernel (gate+up 7,025 against 6,705 us at 512 tokens, 9,918 against 9,626 at 1,314; down 3,649 against 3,612 and 6,112 against 6,096) with bit-identical output, IQ3_S 18 to 23% slower; so the current kernels stay the default. The first untuned version was 1.7 to 2.2 times slower. On the warm 1,314-token prompt of antirez's file (10 interleaved pairs a batch size, no slow runs) it is not faster either: median 2.005 s with the current kernels against 2.020 s with the switch at the default batch, 2.685 against 2.720 s at `-b 512` (the switch was faster in 4 and in 0 of 10 pairs); `q4_profile` puts its gate+up stage at 440 against 430 ms. Generation is about 5% slower with the switch (12.61 to 12.00 and 12.66 to 12.03 tok/s), because the decode's small calls also go to it and it has no few-member kernel.
+The format-generic routed-expert prompt kernel (for Q4_K, off unless `SLUICE_GENERIC_EXPERTS=1`) on the GPU, on real expert tensors with a prompt-like routing (N tokens x 8 experts of 256, back-to-back launches, median of 3 repeats under the exclusive quiet lock; `docs/roadmap/epic-evidence/Q4/10k/b/numbers.md`): Q4_K is level with the current kernel (gate+up 7,025 against 6,705 us at 512 tokens, 9,918 against 9,626 at 1,314; down 3,649 against 3,612 and 6,112 against 6,096) with bit-identical output, IQ3_S 18 to 23% slower; so the current kernels stay the default. The first untuned version was 1.7 to 2.2 times slower. On the warm 1,314-token prompt of antirez's file (10 interleaved pairs a batch size, no slow runs) it is not faster either: median 2.005 s with the current kernels against 2.020 s with the switch at the default batch, 2.685 against 2.720 s at `-b 512` (the switch was faster in 4 and in 0 of 10 pairs); `q4_profile` puts its gate+up stage at 440 against 430 ms. Generation is about 5% slower with the switch (12.61 to 12.00 and 12.66 to 12.03 tok/s), because the decode's small calls also go to it and it has no few-member kernel.

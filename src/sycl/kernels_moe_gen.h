@@ -1,5 +1,5 @@
 // Q4.10k-b: C entry point of the format-generic routed-expert prompt kernel (kernels_moe_gen.hpp says what it does). Added to the SYCL sources of CMakeLists.txt; called from
-// gpu_sycl.cpp (experts_gate_up and the down matrix of record_b / q4_moe) only when SLUICE_GENERIC_EXPERTS=1 (default off) and sk_mm_experts_gen_supported(type).
+// gpu_sycl.cpp (experts_gate_up and the down matrix of record_b / q4_moe) when use_generic says so: IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M unless the few-member kernel takes the tiles, Q4_K only with SLUICE_GENERIC_EXPERTS=1.
 #ifndef SLUICE_KERNELS_MOE_GEN_H
 #define SLUICE_KERNELS_MOE_GEN_H
 #include <stddef.h>

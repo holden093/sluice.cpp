@@ -1,0 +1,13 @@
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|short|allow|layer 1 p1 deviation|7.1
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|long|allow|layer 0 p1 deviation|6.2
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|allow|layer 5 median deviation|3.1
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|allow|layer 6 median deviation|3.2
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|allow|layer 7 median deviation|4.3
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|allow|layer 8 median deviation|2.8
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|allow|layer 9 median deviation|2.7
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|allow|layer 10 median deviation|2.2
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|allow|layer 11 median deviation|2.3
+Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf|gpu|short|allow|layer 14 p1 deviation|2.7
+Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf|gpu|short|exempt|0:22:13:101:2|
+Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf|gpu|long|floor|layer 0 p1 deviation|4.3
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|study|layer 10 routing share <= 1 differing|

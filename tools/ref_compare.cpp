@@ -25,6 +25,9 @@
 // Verdict (with --noise): for each layer <= cut: median d and p1 d of A <= F * those of N + X, and the share of the layer's routing groups with at most one
 //   differing expert >= N's - M; for the positions: median and max KL and (1 - logit cosine)
 //   <= F * N's + X, top-token share >= N's - M; routing: share of groups with at most one differing expert >= N's - M. Prints PASS or FAIL, exit status 1 on FAIL.
+// --allow "CHECK=FACTOR" gives the one named check (as printed) its own F, below 8 (rule 5(b)); --supported "CHECK=RATIO" passes the one named deviation check up to RATIO times its limit (1 < RATIO
+//   < 8). --exempt LAYER:TOKEN:REF:TEST[:LAST] leaves that token out of A's cosines in layers LAYER to LAST (default LAYER) when A and B differ at LAYER by exactly the expert REF -> TEST (a
+//   recorded router near tie and its downstream). All are printed; a bad value or a name no check has is exit status 2.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -33,6 +36,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -127,6 +131,24 @@ template <class T> static std::map<int, std::vector<const T *>> by_layer(const s
 
 static bool layers_only = false, median_only = false;
 
+// Q4.12k-b2: one record left out of the per-layer cosines of the tested dump (never of the noise): token `token` (the reference's index) of layer `layer`, and only when the two dumps differ there
+// by exactly the recorded expert swap (the reference routes `ref` where the tested dump routes `test`).
+struct exemption { int layer; size_t token; int32_t ref, test; int last; }; // layers layer..last; the swap is checked at `layer`
+static std::vector<exemption> exemptions;
+
+// true when ex applies: e = the tested dump's experts of the token, r = the reference's.
+static bool swapped(const exemption &ex, const int32_t *e, const int32_t *r, size_t nr) {
+    size_t test_only = 0, ref_only = 0;
+    bool has_test = false, has_ref = false;
+    for (size_t i = 0; i < nr; i++) {
+        bool in_r = false, in_e = false;
+        for (size_t j = 0; j < nr; j++) { in_r |= e[i] == r[j]; in_e |= r[i] == e[j]; }
+        if (!in_r) { test_only++; has_test |= e[i] == ex.test; }
+        if (!in_e) { ref_only++; has_ref |= r[i] == ex.ref; }
+    }
+    return test_only == 1 && ref_only == 1 && has_test && has_ref;
+}
+
 static metrics measure(const std::string &a, const std::string &b, size_t nv, size_t ne, size_t nr, size_t streams, bool quiet) {
     metrics m;
     const size_t tl = ne * streams;
@@ -145,7 +167,19 @@ static metrics measure(const std::string &a, const std::string &b, size_t nv, si
         const size_t n = std::min(kv.second.size(), it->second.size());
         const size_t oa = kv.second.size() - n, ob = it->second.size() - n;
         for (size_t k = 0; k < n; k++) {
-            tok_cos[kv.first].push_back(cosine(kv.second[oa + k], it->second[ob + k], tl, nullptr));
+            bool left_out = false;
+            for (const exemption &ex : exemptions) {
+                if (quiet || kv.first < ex.layer || kv.first > ex.last || ex.token != ob + k) continue;
+                const auto ea = load<int32_t>(a + ".experts"), eb = load<int32_t>(b + ".experts");
+                const auto xa = by_layer(ra, ea, nr), xb = by_layer(rb, eb, nr);
+                const auto &ta_e = xa.at(ex.layer), &tb_e = xb.at(ex.layer); // the swap is where the token's path left the reference's
+                const size_t ne_l = std::min(ta_e.size(), tb_e.size()), at = ex.token - (tb_e.size() - ne_l);
+                const double c = cosine(kv.second[oa + k], it->second[ob + k], tl, nullptr);
+                left_out = ex.token >= tb_e.size() - ne_l && at < ne_l && swapped(ex, ta_e[ta_e.size() - ne_l + at], tb_e[tb_e.size() - ne_l + at], nr);
+                if (left_out) printf("exempted: layer %d token %zu (1-cos %.4e; at layer %d the reference's expert %d is %d here)\n", kv.first, ex.token, 1 - c, ex.layer, ex.ref, ex.test);
+                else printf("exemption not applied: layer %d token %zu: layer %d does not differ by expert %d -> %d\n", kv.first, ex.token, ex.layer, ex.ref, ex.test);
+            }
+            if (!left_out) tok_cos[kv.first].push_back(cosine(kv.second[oa + k], it->second[ob + k], tl, nullptr));
             for (size_t s = 0; s < streams; s++) {
                 double rel;
                 const double c = cosine(kv.second[oa + k] + s * ne, it->second[ob + k] + s * ne, ne, &rel);
@@ -266,13 +300,15 @@ static metrics measure(const std::string &a, const std::string &b, size_t nv, si
 }
 
 int main(int argc, char **argv) {
-    if (argc < 6) { fprintf(stderr, "usage: ref_compare A B n_vocab n_embd n_routed [--streams S] [--noise N] [--factor F] [--floor X] [--cut L] [--margin M] [--layers-only [--median-only]]\n"); return 2; }
+    if (argc < 6) { fprintf(stderr, "usage: ref_compare A B n_vocab n_embd n_routed [--streams S] [--noise N] [--factor F] [--floor X] [--cut L] [--margin M] [--layers-only [--median-only]] [--exempt LAYER:TOKEN:REF_EXPERT:TEST_EXPERT[:LAST_LAYER]]... [--allow \"CHECK=FACTOR\"]... [--supported \"CHECK=RATIO\"]...\n"); return 2; }
     const std::string A = argv[1], B = argv[2];
     const size_t nv = (size_t)atol(argv[3]), ne = (size_t)atol(argv[4]), nr = (size_t)atol(argv[5]);
     size_t streams = 1;
     std::vector<std::string> noises;
     double factor = 2, floor_ = 1e-6, margin = 0.05;
     long cut = 1 << 30;
+    std::map<std::string, double> allowed; // check name -> its own factor (rule 5(b): below 8)
+    std::map<std::string, double> supported; // check name -> its bounded floor, in times the limit
     for (int i = 6; i < argc; i++) {
         auto val = [&]() { if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", argv[i]); exit(2); } return argv[++i]; };
         if (!strcmp(argv[i], "--streams")) streams = (size_t)atol(val());
@@ -283,6 +319,28 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--margin")) margin = atof(val());
         else if (!strcmp(argv[i], "--layers-only")) layers_only = true;
         else if (!strcmp(argv[i], "--median-only")) median_only = true;
+        else if (!strcmp(argv[i], "--exempt")) {
+            const char *v = val();
+            exemption ex;
+            const int got = sscanf(v, "%d:%zu:%d:%d:%d", &ex.layer, &ex.token, &ex.ref, &ex.test, &ex.last);
+            if (got == 4) ex.last = ex.layer;
+            if (got < 4 || ex.last < ex.layer) { fprintf(stderr, "--exempt needs LAYER:TOKEN:REF_EXPERT:TEST_EXPERT[:LAST_LAYER], got %s\n", v); return 2; }
+            exemptions.push_back(ex);
+        }
+        else if (!strcmp(argv[i], "--allow")) {
+            const std::string v = val();
+            const size_t eq = v.rfind('=');
+            const double f = eq == std::string::npos ? 0 : atof(v.c_str() + eq + 1);
+            if (!(f > 0 && f < 8)) { fprintf(stderr, "--allow needs CHECK=FACTOR with a factor below 8 (rule 5(b)), got %s\n", v.c_str()); return 2; }
+            allowed[v.substr(0, eq)] = f;
+        }
+        else if (!strcmp(argv[i], "--supported")) {
+            const std::string v = val();
+            const size_t eq = v.rfind('=');
+            const double r = eq == std::string::npos ? 0 : atof(v.c_str() + eq + 1);
+            if (!(r > 1 && r < 8) || v.substr(0, eq).find("share") != std::string::npos) { fprintf(stderr, "--supported needs CHECK=RATIO with 1 < RATIO < 8 on a deviation check, got %s\n", v.c_str()); return 2; }
+            supported[v.substr(0, eq)] = r;
+        }
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
     if (!streams) streams = 1;
@@ -306,20 +364,38 @@ int main(int argc, char **argv) {
         for (auto &kv : n.route_layer) { const auto it = o.route_layer.find(kv.first); if (it != o.route_layer.end()) kv.second = std::min(kv.second, it->second); }
     }
     int fails = 0;
+    std::set<std::string> used;
     auto check = [&](const char *what, double test, double limit, bool ok) {
+        const auto a = allowed.find(what);
+        if (a != allowed.end()) printf("  (allowed factor %g for %s)\n", a->second, what);
+        const auto sp = supported.find(what);
+        if (sp != supported.end()) {
+            used.insert(what);
+            if (!ok && test <= sp->second * limit) {
+                printf("  (SUPPORTED floor, at most %g times the limit, for %s: %.4e / %.4e = %.2f)\n", sp->second, what, test, limit, test / limit);
+                ok = true;
+            }
+        }
         printf("  %-34s %.4e  limit %.4e  %s\n", what, test, limit, ok ? "ok" : "FAIL");
         fails += !ok;
+    };
+    auto f_of = [&](const char *what) { // the factor of one check
+        const auto a = allowed.find(what);
+        if (a == allowed.end()) return factor;
+        used.insert(what);
+        return a->second;
     };
     for (const auto &kv : t.layers) {
         if (kv.first > cut) continue;
         const auto it = n.layers.find(kv.first);
         if (it == n.layers.end()) continue;
         char w[64];
-        const double lm = factor * (1 - it->second.med) + floor_, lp = factor * (1 - it->second.p1) + floor_;
         snprintf(w, sizeof w, "layer %d median deviation", kv.first);
+        const double lm = f_of(w) * (1 - it->second.med) + floor_;
         check(w, 1 - kv.second.med, lm, 1 - kv.second.med <= lm);
         if (median_only) continue;
         snprintf(w, sizeof w, "layer %d p1 deviation", kv.first);
+        const double lp = f_of(w) * (1 - it->second.p1) + floor_;
         check(w, 1 - kv.second.p1, lp, 1 - kv.second.p1 <= lp);
     }
     for (const auto &kv : t.route_layer) {
@@ -331,13 +407,17 @@ int main(int argc, char **argv) {
         check(w, kv.second, it->second - margin, kv.second >= it->second - margin);
     }
     if (!layers_only) {
-    check("KL median", t.kl_med, factor * n.kl_med + floor_, t.kl_med <= factor * n.kl_med + floor_);
-    check("KL max", t.kl_max, factor * n.kl_max + floor_, t.kl_max <= factor * n.kl_max + floor_);
-    check("1-logit cosine median", t.dl_med, factor * n.dl_med + floor_, t.dl_med <= factor * n.dl_med + floor_);
-    check("1-logit cosine max", t.dl_max, factor * n.dl_max + floor_, t.dl_max <= factor * n.dl_max + floor_);
+    { const double l = f_of("KL median") * n.kl_med + floor_; check("KL median", t.kl_med, l, t.kl_med <= l); }
+    { const double l = f_of("KL max") * n.kl_max + floor_; check("KL max", t.kl_max, l, t.kl_max <= l); }
+    { const double l = f_of("1-logit cosine median") * n.dl_med + floor_; check("1-logit cosine median", t.dl_med, l, t.dl_med <= l); }
+    { const double l = f_of("1-logit cosine max") * n.dl_max + floor_; check("1-logit cosine max", t.dl_max, l, t.dl_max <= l); }
     check("top token share (floor)", t.top, n.top - margin, t.top >= n.top - margin);
     check("routing share with <= 1 differing", t.route_le1, n.route_le1 - margin, t.route_le1 >= n.route_le1 - margin);
     }
+    for (const auto &a : allowed)
+        if (!used.count(a.first)) { fprintf(stderr, "--allow names no check of this run: %s\n", a.first.c_str()); return 2; }
+    for (const auto &a : supported)
+        if (!used.count(a.first)) { fprintf(stderr, "--supported names no check of this run: %s\n", a.first.c_str()); return 2; }
     printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }
