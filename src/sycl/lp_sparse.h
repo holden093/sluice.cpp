@@ -21,8 +21,8 @@ extern "C" {
 typedef struct lp_scratch lp_scratch;
 
 // The scratch of the chunks: scores (at most max(score_budget, one token's row) bytes), the picked blocks, the cell lists (max_cells ints a token). chunk_cap is the most tokens a chunk
-// holds. alloc returns device-readable memory (NULL on failure), release gives it back. Dies on failure.
-lp_scratch *lp_scratch_new(int top_blocks, int compress, int max_blocks, size_t score_budget, int chunk_cap, void *(*alloc)(size_t), void (*release)(void *, size_t));
+// holds. The sixth buffer is the split partials of the list attention (kv_heads KV heads). alloc returns device-readable memory (NULL on failure), release gives it back. Dies on failure.
+lp_scratch *lp_scratch_new(int top_blocks, int compress, int max_blocks, size_t score_budget, int chunk_cap, void *(*alloc)(size_t), void (*release)(void *, size_t), int kv_heads);
 void lp_scratch_free(lp_scratch *s);
 // The bytes the scratch holds (for the memory report) and the most tokens the next chunk of a batch with nb blocks holds.
 size_t lp_scratch_bytes(const lp_scratch *s);

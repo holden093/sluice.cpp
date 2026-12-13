@@ -1330,6 +1330,10 @@ size_t gpu_import_live_bytes(void) { return sy_live_import_bytes(); }
 void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_bytes) {
     *act_alloc = g->act_bytes;
     *act_touched = mem_touched(g->act, g->act_bytes);
+    if (g->lp) { // SLUICE_GPU_SPARSE=1: the sparse path's scratch is shared memory like the activations, locked when it is made
+        *act_alloc += lp_scratch_bytes(g->lp);
+        *act_touched += lp_scratch_bytes(g->lp);
+    }
     const model *m = g->m;
     const gpu_scratch_sizes &z = g->sc.sz;
     *heap_bytes = (size_t)m->n_layer * (size_t)m->n_expert * (sizeof(uint32_t) + sizeof(uint64_t)) + // heat, key
@@ -1605,10 +1609,10 @@ static gpu *create_impl(model *m) {
             const size_t budget = (size_t)(mb ? atoi(mb) : 32) << 20;
             const int cap = ck ? atoi(ck) : 1024;
             if (budget < 4096 || cap < 1) die("SLUICE_LP_SCORE_MB / SLUICE_LP_CHUNK must be positive");
-            g->lp = lp_scratch_new(m->idx_top_blocks, m->idx_compress, m->n_ctx / m->idx_compress + 1, budget, cap, map_shared, unmap_shared);
+            g->lp = lp_scratch_new(m->idx_top_blocks, m->idx_compress, m->n_ctx / m->idx_compress + 1, budget, cap, map_shared, unmap_shared, m->n_head_kv);
             if (getenv("SLUICE_TEST_DUMP_IDX")) g->lp_dump_idx = fopen(getenv("SLUICE_TEST_DUMP_IDX"), "wb");
             if (getenv("SLUICE_TEST_DUMP_IDX_SCORES")) g->lp_dump_scores = fopen(getenv("SLUICE_TEST_DUMP_IDX_SCORES"), "wb");
-            fprintf(stderr, "gpu         sparse attention on the device (SLUICE_GPU_SPARSE=1): selection scratch %.1f MiB, %d tokens a chunk at most\n", (double)lp_scratch_bytes(g->lp) / (1 << 20), cap);
+            fprintf(stderr, "gpu         sparse attention on the device (SLUICE_GPU_SPARSE=1): selection and list-attention scratch %.1f MiB, %d tokens a chunk at most\n", (double)lp_scratch_bytes(g->lp) / (1 << 20), cap);
         }
     }
     fprintf(stderr, "gpu         %s (SYCL), %.2f GiB activations, handoff: %s\n", sy_device_name(), (double)g->act_bytes / (1 << 30), g->drain ? "shared expert before the wait" : "shared expert after the handoff");

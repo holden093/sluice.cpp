@@ -117,7 +117,7 @@ void selected(model *m, const layer *l, slot_state *st, const float *x, const fl
     if (dump_scores == (FILE *)1) dump_scores = getenv("SLUICE_TEST_LP_DUMP_IDX_SCORES") ? fopen(getenv("SLUICE_TEST_LP_DUMP_IDX_SCORES"), "wb") : nullptr;
     if (!scratch) {
         const char *mb = getenv("SLUICE_LP_SCORE_MB"), *ck = getenv("SLUICE_LP_CHUNK");
-        scratch = lp_scratch_new(K, C, m->n_ctx / C + 1, (size_t)(mb ? atoi(mb) : 32) << 20, ck ? atoi(ck) : 1024, alloc_fn, release_fn);
+        scratch = lp_scratch_new(K, C, m->n_ctx / C + 1, (size_t)(mb ? atoi(mb) : 32) << 20, ck ? atoi(ck) : 1024, alloc_fn, release_fn, m->n_head_kv);
     }
     float *iq = (float *)shared(b_iq, (size_t)n * H * D * 4);
     float *qn = (float *)shared(b_qn, (size_t)D * 4);
