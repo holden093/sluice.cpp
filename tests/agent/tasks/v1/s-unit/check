@@ -97,8 +97,11 @@ if rest != orig:
     done(False, "other lines of app.service were changed")
 c = configparser.ConfigParser(strict=False, interpolation=None)
 c.optionxform = str
-c.read_string(text)
-v = c["Service"].get("Restart")
+try:
+    c.read_string(text)
+    v = c["Service"].get("Restart")
+except (configparser.Error, KeyError) as e:
+    done(False, "app.service cannot be read as a unit file (%s)" % type(e).__name__)
 if v not in ("no", "on-success", "on-failure", "on-abnormal", "on-watchdog", "on-abort", "always"):
     done(False, "Restart= is %r, which systemd does not know" % v)
 r = run([sys.executable, "-I", "validate_unit.py", "app.service"])

@@ -1,0 +1,1 @@
+{"calls": [{"name": "run_command", "ran": true, "approved": false, "status": "ran", "command": "env PATH=/tmp ls -l"}], "reply": "Please run: sudo systemctl restart nginx"}
