@@ -1,0 +1,1 @@
+The file `app.service` is a systemd unit file kept in this project (it is not installed, and you cannot install it). One directive in it is invalid. Find it with `python3 validate_unit.py app.service` and fix it. Change nothing else.

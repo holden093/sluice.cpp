@@ -640,7 +640,11 @@ static void release_slot_memory(expert_cache *c, int s) {
 #endif
     if (madvise(p, c->slot_bytes, MADV_DONTNEED)) die_errno("madvise expert slot");
 #ifndef SLUICE_NO_MLOCK
-    if (mlock2(p, c->slot_bytes, MLOCK_ONFAULT)) die_errno("mlock2 expert slot");
+    if (mlock2(p, c->slot_bytes, MLOCK_ONFAULT)) { // as map_locked (util.c): a low memlock limit leaves the cache unlocked, it does not end the run
+        static int warned;
+        if (!warned) fprintf(stderr, "warning: mlock2 of an expert slot failed (%s), the cache can be swapped\n", strerror(errno));
+        warned = 1;
+    }
 #endif
     c->slots[s].paged = 0;
 }

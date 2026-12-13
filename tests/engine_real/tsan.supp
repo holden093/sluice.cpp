@@ -1,0 +1,4 @@
+# Known, benign races of the expert cache's reader threads (src/expert_cache.c: read_log_on and read_delay_ms read a test hook from the environment on first use, every thread
+# stores the same value). They are outside the tokenization path; docs/dev/testing.md. Any other race of the engine, the pool or the tokenizer fails the test.
+race:read_log_on
+race:read_delay_ms

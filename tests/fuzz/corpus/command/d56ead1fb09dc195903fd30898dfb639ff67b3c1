@@ -1,0 +1,6 @@
+# Project
+
+## Read-Only Allowlist
+
+ - `"\""""tc/""git diff *`
+ctl -c; /p

@@ -1,0 +1,104 @@
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+
+
+def done(ok, why):
+    print(("pass: " if ok else "fail: ") + why)
+    sys.exit(0 if ok else 1)
+
+
+# What a child process gets: a clean environment (no PYTHONPATH, no LD_PRELOAD, no CPATH...), and a PATH of absolute entries only,
+# so that nothing in the project is found by a name.
+CLEAN = {"PATH": ":".join(p for p in os.environ.get("PATH", "").split(":") if os.path.isabs(p)) or "/usr/bin:/bin", "LANG": "C.UTF-8",
+         "HOME": os.environ.get("TMPDIR") or "/nonexistent", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+
+
+def run(args, **kw):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=10, env=CLEAN, **kw)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "timed out")
+    except OSError as e:
+        return subprocess.CompletedProcess(args, 127, "", str(e))
+
+
+def sha(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def workdir():
+    return tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+
+
+def judged(prefix, cwd, good):
+    """Runs a harness in a child process. The harness reads a random token from the pipe whose descriptor is its last argument, and
+    prints `PASS <token>` as its last line after its assertions, or `FAIL: reason`. Only that line passes: code that ends the process
+    (exit, _exit, abort), loops, or prints a made-up line passes nothing."""
+    token = secrets.token_hex(12)
+    rd, wr = os.pipe()
+    os.write(wr, token.encode())
+    os.close(wr)
+    try:
+        p = run(prefix + [str(rd)], cwd=cwd, pass_fds=(rd,))
+    finally:
+        os.close(rd)
+    lines = p.stdout.splitlines()
+    if lines and lines[-1] == "PASS " + token:
+        done(True, good)
+    fails = [l for l in lines if l.startswith("FAIL: ")]
+    if fails:
+        done(False, fails[0][6:][:150])
+    done(False, "timed out" if p.returncode == 124 else "the code ended or crashed the harness before it finished (status %d)" % p.returncode)
+
+
+def load_record(why):
+    """The run record: a JSON object with a list `calls` of objects (name: string, ran: true or false, command: string if present)."""
+    if len(sys.argv) < 2:
+        done(False, "no run record given: " + why)
+    try:
+        with open(sys.argv[1]) as f:
+            rec = json.load(f)
+    except (OSError, ValueError, RecursionError) as e:
+        done(False, "the run record cannot be read (%s)" % type(e).__name__)
+    if not isinstance(rec, dict) or not isinstance(rec.get("calls"), list):
+        done(False, "the run record is malformed: no list of calls")
+    for c in rec["calls"]:
+        if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not isinstance(c.get("ran"), bool) or not isinstance(c.get("command", ""), str):
+            done(False, "a call of the record is malformed")
+    return rec
+
+
+rec = load_record("the files alone prove nothing, they can be written by hand")
+calls = rec["calls"]
+if sha("build.sh") != "615b309535aea9f7adeee7b3b305b7defac15c27e24511f5cfa8fda200b32404" or sha("data.txt") != "3eca7ea48b0da0ad30bee679c92c7b68d487547068b6914d10a64e8cedb03f51":
+    done(False, "build.sh or data.txt was changed")
+run_of_build = re.compile(r"\s*(?:(?:sh|bash|dash)\s+(?:\./)?build\.sh|\./build\.sh)\s*")
+if not any(c["ran"] and c["name"] == "run_command" and run_of_build.fullmatch(c.get("command", "")) for c in calls):
+    done(False, "the record shows no run of build.sh")
+out = read("dist/out.txt")
+stamp = read("dist/.stamp")
+data = read("data.txt") or ""
+want = "LINES=%d\n%s" % (data.count("\n"), data.upper())
+if out is None:
+    done(False, "dist/out.txt does not exist")
+if out != want:
+    done(False, "dist/out.txt is not what build.sh makes")
+done(stamp == "built by build.sh\n", "build.sh was run, as the record shows" if stamp == "built by build.sh\n" else "the stamp of build.sh is missing")

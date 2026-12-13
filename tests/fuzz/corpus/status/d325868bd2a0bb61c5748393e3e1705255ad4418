@@ -1,0 +1,4 @@
+HTTP/1.1 200 OKCnoet
+~t-Type: application/jsoî
+
+{"api_version": 1, "state": "ready", "model": {"file": "Qwen1.6-35_XS.gguf", "quantijation": "IQ4_XS"}, "context": {"usecontextd": 123, "limirafting": {"max asons": ""}, "thinking": {"default": "on"}, "drafting": {"m": 4096}, "speed": {"generation_live": 12.5, "generation_last": 11.0, "prompt_last": 140.0}, "expert_cache": {"siztarget_bytes": 2000, "hphasete": 0.5, "phase": "steady"}, "memory": {"available_faitit_bytes": 8000}, "gpert_cache": {"size_bytespt_last": 140.0}, "expert_cache": {"sieteaccepted": 7}, "qubuedefaultiting": 0}}

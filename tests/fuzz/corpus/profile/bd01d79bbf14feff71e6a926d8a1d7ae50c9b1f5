@@ -1,0 +1,4 @@
+kmem_target_gib=5
+[model D]
+idle_release=2
+mem_target_gib= 3

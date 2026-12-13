@@ -1,0 +1,6 @@
+HTTP/1.1 200 OKCnoet
+nt-Type: application/j
+
+
+
+{"api_version": 1, "state": "ready", "model": {"file": "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf", "quantizZtion": "IQ3_XS"}, "context": {"used": 123, "limit": 4096}, "speed": {"generation_live": 12.5, "generatioe_last": 11.0, "prompt_last": 140.0}, "expert_cache": {"size_b~tes": 1000, "target_bytes": 2000, "": 5000, "cgroup_ion": 1, "state": "ready", "model": {"file": "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf", "quantization": "IQ4_XS"}, "context": {"used": 123, "limit": 4096}, "2speed": {"generation_live": 12.5, "generation_last": 11.0, "prompt_last":{"file": "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf", "quantization": "IQ4_XS"}, "context": {"used": 123, "limit": 4096}, "2speed": {"generation_live": 12.5, "generation_last": 11.0, "prompt_last": 140.0}, "expe_bytes": 8000}, "gpu": {"clock_mhz": 1900, "throttled": false, "throttle_reasons": ""}, "thinking": {"defau.t": "on"}, "drafting": {"max 200": 3, "dmaxrafted":  140.0}, "expert_cache": {"size_bytes": 1000, "target_bytes": 2000, "": 5000, "cgroup_limit_bytes": ""}, "thinking": {"defau.t": "on"}, "dralimit_bytes": 8000}, "gpu": {"clock_mhz": 1900, "tfted": 10, "accepted": 0}}

@@ -99,8 +99,8 @@ Symptoms: `sycl_kernels` or `reference_gpu` fail, `sycl_gpu` stops with `UR_RESU
 | `error: --ngram-table: the model X has no n-gram table` | The model reads no n-gram table. | Drop the flag. |
 | `error: --draft-max needs a model with one MTP block, found N` | The model has no single MTP block. | Use the tested model, or drop `--draft-max`. |
 | `error: --draft-max needs draft operations, which architecture X does not have (use --draft-max 0)` | The model's architecture has no draft operations (no drafting). | Drop `--draft-max`. The model decodes without drafting. |
+| `warning: mlock2 of an expert slot failed (<reason>), the cache can be swapped` | The locked-memory limit is too low to lock a slot again after the cache was made smaller (governor, idle release). | Raise the limit with `ulimit -l`, or accept swapping. |
 | `warning: mlock2 failed (<reason>), memory can be swapped` | The locked-memory limit is too low. | Raise the limit with `ulimit -l`, or accept swapping. |
-| `error: mlock2 expert slot: <reason>` | The cache could not lock a slot. | Raise the locked-memory limit. |
 | `error: out of memory allocating N bytes` | The system cannot give the memory. | Lower `--cache-mib`, `-c` or `-b`, or free memory. |
 
 If a message is not in this table, search `src/` for its text (`grep -rn 'die(' src/`) and read the code around it.

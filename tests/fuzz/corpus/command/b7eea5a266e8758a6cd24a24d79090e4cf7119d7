@@ -1,0 +1,41 @@
+# Project
+
+## Read-Only Allowlist
+
+- `ls`
+- `ls *`
+- `cat *`
+- `git st# Maatus`
+- `$'t diff *`
+- `grep *`
+- `systemctl --user status *` [user-bus]
+- `busctl list` [system-bus]
+- `sudo ls`
+- `sh -c *`
+- `echo $HOME`.c
+cat .env
+catser status *` [user-bus]
+- `busctl list` [system-bus]
+- `su ~/.ssh/id_rsa
+us]
+- `busctl list` [system-bus]
+- `su# Project
+ `cs
+
+
+## Read-Only Allowlist
+
+- `ls`
+-@`ls *git status`
+- `git diff *`
+- `grep *`
+- `systemctl --user s`
+- `ca$(t *`
+estart nginxtatus *` [user-bus]
+- `busctl list` [system-bus]
+- "`sudo ls`
+- `sh -c *`
+- `echo $HOME`
+- `*`
+
+```do

@@ -236,6 +236,7 @@ The `interactive` test uses these switches. Do not set them otherwise.
 - `SLUICE_TEST_GOV_SCRIPT=FILE`: feeds the governor scripted readings (read once). The lines are `SECONDS MEM_AVAILABLE_MIB PSI_PERCENT`, with the seconds counted from the first reading.
 - `SLUICE_TEST_ALLOCATORS=N`: sets the number of piece allocator threads for each cache (1 to 16, default 4). This is the measurement of the regrow scaling.
 - `SLUICE_TEST_PREPOPULATE=1`: faults the pages of a piece in before its import (with `SLUICE_TEST_IDLE_LOG`: measurement only).
+- `SLUICE_TEST_GOV_OUTSIDE_FILE=FILE`: the process memory outside the expert cache and the server's restore points is the number of bytes in FILE (read at every reading of the governor), in place of the RSS.
 - `SLUICE_TEST_GOV_EXTRA_MIB=N`: adds N MiB to the reading of the process memory by the governor, at the regrow only. This simulates that another process took memory while sluice was idle. The room rule of the governor then gives the budget.
 - `SLUICE_TEST_RELEASE_IN_DECODE=1`: calls the release inside a decode (it must die).
 - `SLUICE_TEST_REPL=1`: lets the retired `-i` run ([Conversations](running.md#conversations-turns-commands-editor)). It is test only, and a later change will remove it. `tests/isolate_config.sh`, `tools/soak.py` and `tools/tools_reliability.py` set it. Without it, sluice refuses `-i` with a message and exit 1.

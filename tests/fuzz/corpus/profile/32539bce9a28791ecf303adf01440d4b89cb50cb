@@ -1,0 +1,5 @@
+#
+tools= ask
+[model FB]
+device = cpu
+tools =ask

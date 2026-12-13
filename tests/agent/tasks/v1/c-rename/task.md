@@ -1,0 +1,1 @@
+Rename the function `fetch_name` to `get_name` everywhere in this project (its definition and every use, in all the `.py` files), so that `python3 test_all.py` still passes. The name `fetch_name` must not remain anywhere.

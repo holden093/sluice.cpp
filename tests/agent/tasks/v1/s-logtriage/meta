@@ -1,0 +1,6 @@
+# task s-logtriage of the set v1: a released task never changes (README.md)
+id = s-logtriage
+category = service
+max_rounds = 12
+time_limit_s = 300
+approval = edits

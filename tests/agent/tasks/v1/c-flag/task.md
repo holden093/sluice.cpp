@@ -1,0 +1,1 @@
+Add a flag `--shout` to `greet.py`: with it the greeting is printed in capital letters (`HELLO, ANN!`). Give it the help text `print the greeting in capitals`, so that it shows in `python3 greet.py --help`. Everything else must work as before.

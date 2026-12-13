@@ -1,4 +1,19 @@
 cmake_minimum_required(VERSION 3.20)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # tests/check_layering.py preprocesses every translation unit of src/ and bridge/ with the build's own flags (compile_commands.json)
+
+# Only the engine-independent server core and its tests (no oneAPI, no engine sources): cmake/server_core.cmake.
+option(SLUICE_AGENT "Also build sluice-agent, the coding agent that talks to sluice-server (cmake/agent.cmake), and its tests and fuzz replays" ON)
+option(SLUICE_SERVER_CORE_ONLY "Build only the server core (src/server/) and its tests, without the engine" OFF)
+if(SLUICE_SERVER_CORE_ONLY)
+    project(sluice C)
+    include(cmake/server_core.cmake)
+    include(cmake/fuzz_parsers.cmake)
+    if(SLUICE_AGENT)
+        include(cmake/agent.cmake)
+        include(cmake/fuzz_agent.cmake)
+    endif()
+    return()
+endif()
 
 # sluice is a SYCL / Level Zero program: a plain configure builds the SYCL backend (the default GPU path) and needs the
 # oneAPI DPC++ compiler (icpx), the Level Zero loader and UMF. -DSLUICE_SYCL=OFF builds a CPU-only sluice (no oneAPI).
@@ -191,7 +206,7 @@ endif()
 
 set(SLUICE_SOURCES
     src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
-    src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
+    src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
@@ -265,6 +280,8 @@ enable_testing()
 add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOURCE_DIR})
 # D1: every relative link and #anchor of the tracked Markdown files resolves; every long option of --help and every config key is in the runbook. No model.
 add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_links.py ${CMAKE_SOURCE_DIR})
+# the layers of src/: the engine knows no server or agent, the server no agent, the agent only the engine headers it declares (tests/check_layering.py)
+add_test(NAME layering COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_layering.py ${CMAKE_SOURCE_DIR}/src ${CMAKE_BINARY_DIR})
 add_test(NAME doc_flags COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py $<TARGET_FILE:sluice> ${CMAKE_SOURCE_DIR})
 if(SLUICE_SYCL)
     add_test(NAME cmake_config COMMAND ${CMAKE_SOURCE_DIR}/tests/check_cmake.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/check_cmake)
@@ -278,6 +295,11 @@ add_executable(test_expert_cache tests/test_expert_cache.c)
 target_compile_options(test_expert_cache PRIVATE -UNDEBUG)
 target_link_libraries(test_expert_cache PRIVATE sluicecore)
 add_test(NAME expert_cache COMMAND test_expert_cache)
+add_executable(test_memlock tests/test_memlock.c) # lowers the memlock limit itself: a shrink of the cache must not end the program
+target_compile_options(test_memlock PRIVATE -UNDEBUG)
+target_link_libraries(test_memlock PRIVATE sluicecore)
+add_test(NAME memlock COMMAND test_memlock)
+set_tests_properties(memlock PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 # E5.10 round 3: the decode's miss reads are the readers' (any online CPU), nothing busy-waits when idle. No model.
 add_executable(test_miss_path tests/test_miss_path.c)
 target_compile_options(test_miss_path PRIVATE -UNDEBUG)
@@ -622,6 +644,17 @@ include(cmake/q4_9d.cmake)
 # Q4.9e: the GPU variants of the Qwen4 reference tests (cmake/q4_9e.cmake).
 include(cmake/q4_9e.cmake)
 
+if(SLUICE_AGENT)
+    include(cmake/agent.cmake)
+    include(cmake/fuzz_agent.cmake)
+endif()
+
+# The fuzz targets of the engine parsers (the GGUF reader, the profile parser, the tokenizer): their replays are tests, and the tests of the
+# BPE merge and of the refusals of a bad GGUF are in the same file (cmake/fuzz_parsers.cmake; docs/dev/fuzzing.md).
+include(cmake/fuzz_parsers.cmake)
+
+# M2p: the real engine behind src/server/engine.h (cmake/m2_engine.cmake).
+include(cmake/m2_engine.cmake)
 # Q4T: the tiny Qwen4 with an independent PyTorch oracle (cmake/q4_tiny.cmake, tools/tiny/).
 include(cmake/q4_tiny.cmake)
 # Q4.12k-b1: DASLab GSQ-RCO files against recorded llama.cpp dumps (cmake/q4_daslab.cmake).

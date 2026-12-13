@@ -1,0 +1,4 @@
+HTTP/1.1 200 OKCnoet
+ion/json
+
+{"thinking": {"defaues": 2000, "hit_2ate": 0.5, "pha_mhz": 12, "drafted": 10, "acc^ptiting": 0}}

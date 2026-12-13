@@ -1,0 +1,7 @@
+# Unit file
+
+
+## Read-Only Allowlist
+ `ls`
+- `ls *`
+- `cat"r=  \`(usd/.git/config

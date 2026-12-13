@@ -1,0 +1,6 @@
+HTTP/1.1 200 OK
+Content-Length: 553
+Connection: close
+Content-Type: application/json
+
+{"api_version":1,"state":"ready","model":{"file":"stand-in-model.gguf","quantization":"IQ4_XS"},"context":{"used":496,"limit":32768},"speed":{"generation_last":10.9,"prompt_last":35.1},"expert_cache":{"size_bytes":8589934592,"target_bytes":8589934592,"hit_rate":95.2,"phase":"steady","events":[{"time":1796515100,"kind":"grow","size_bytes":8589934592}]},"memory":{"available_bytes":7516192768},"gpu":{"clock_mhz":1850,"throttled":false,"throttle_reasons":"none"},"thinking":{"default":"high","levels":["xhigh","high","low","off"]},"queue":{"waiting":0}}

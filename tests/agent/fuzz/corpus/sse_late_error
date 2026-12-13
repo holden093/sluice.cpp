@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1796706472,"model":"sluice","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1796706472,"model":"sluice","choices":[{"index":0,"delta":{"content":"partial "},"finish_reason":null}],"usage":null}
+
+data: {"error":{"type":"server_error","message":"The stand-in engine failed as asked.","hint":"Remove stub:late_error from the message."}}
+

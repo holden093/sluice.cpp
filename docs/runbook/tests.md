@@ -9,6 +9,15 @@
    ```
 
 2. To run every test that needs no model, run `ctest --test-dir build`. It also runs `names` (no old names are left in the tracked files). In a SYCL build, it also runs `cmake_config`. That test makes sure that a plain configure selects SYCL and that a missing oneAPI stops cmake with the `-DSLUICE_SYCL=OFF` message. It configures the repository three times under `build/check_cmake` and builds nothing.
+   To run the tests of the server core, the agent and the fuzz targets on any x86-64 machine, without a model, a GPU or oneAPI, build the core-only tree beside the normal one:
+
+   ```sh
+   cmake -S . -B build-core -DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_AGENT=ON
+   cmake --build build-core -j4
+   ctest --test-dir build-core -j2 --output-on-failure
+   ```
+
+   The fuzz replay tests (`fuzz_replay_*`) fail when a harness stops early on too many inputs (`reach check: the stage '...' was reached ...`). If you changed a corpus on purpose, run `python3 tests/fuzz/set_shares.py build-core`. `gguf_refusals` fails for a file of `tests/fuzz/regress/gguf/` that has no line in `tests/test_gguf_refusals.c`. [Fuzzing](../dev/fuzzing.md) explains each.
 3. A test that writes large files (model outputs, per-layer dumps, prompt caches) cleans up after itself:
 
    - When it passes, it deletes the files over 1 MiB in its own work directory. The logs and the small files stay.

@@ -1,0 +1,4 @@
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"api_version": 0, "state": "ready", "model": {"file": "Qwen3.6-35B-A3B-UD-IQ4_XS.g4_XS"}, "context": {"used-": 123, "tes": 5000, "cfffffffffffffffffffffffffff": "ready", "model": {"file": "Qwen4.6-35B-A3B-UD-IQ4_XS.g4_XS"}, "context": {"used": 123, "limit": 4096}, "speed": {"generatio_nlive": 12.5, "g.nerat}tefmodel": {"file": "Qwen3.6,35B-A3B-UD-IQ2_XS.g4_XS"}, "cfffffmodmlimit": 4096}, "z": 1900, "throttled": false, "tavailable_bytes": ""}, "thinking": {"default": "on"}, "drafting": {"max": 3, "drafted": 10, "acceed": 7}, "queue": {"waiting": 5}}

@@ -1,0 +1,3 @@
+HTTP/1.1 200 OKCnn/json
+
+{"api_v1e999ersion": 1, "state": "ready", "model": {"file": "Qwssssss,5B-A3B-UD-IQ4_XS.gguf", "quantiza||||||||||": 0.5, "phase": "steady"}, "memory": {"a999srieon": 1, "state": "ready", "model": {"f-ile": "sss,sss\u0001ssssssssssss\"promy"}, "memory": {"available_bytes": 5000, "cgroup_lytes": 8000}, "gpu": {"clock_mhz": 1900, "tttle_reasons": ""}, "thinking": {"default": "on"}, "drafrafted": 11, "accepted": 7}, "qubue": {"waiting": 0}}

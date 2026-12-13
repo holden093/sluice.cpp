@@ -1,0 +1,12 @@
+"input 0"
+"input 1"
+"input 2"
+"input 3content"
+"input 4"
+"input 5"
+"inæjºşZ"role":"user","content":"edit"}
+{"t":"msg","role"t":"edit"}
+{"t":"msg","role":"assistant","content":"Looking.","reastool_calls":["scrnt/models/default.prompt"}
+{"t":"msg","roltent":"Looking.","reasoning":"I will look.","tool_calls":["scrnt/models/default.prompt"}
+{"t":"msg","roent":"Looking.","reasoning":"I will look.","tool_calls":["scrnt/models/defau<t.prompt"}
+{"t":"msg","role":"/models/default.prompt":"msg","role":"assistant","pcountent":"t

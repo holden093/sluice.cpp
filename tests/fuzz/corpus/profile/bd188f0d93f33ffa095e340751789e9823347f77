@@ -1,0 +1,5 @@
+.chat.effort_line =i
+[preset ch]
+think = off
+[preset %%]
+[preset %]

@@ -1,0 +1,6 @@
+QHTTP/1.1 400 BAD_REQUEST
+Content-Length: 155
+Connection: close
+Content-Type: application/json
+
+{"error":{"type":"context_full","message":"The conversation is longer than the model can read.","hint":"Start a new conversation or shorten the history."}}

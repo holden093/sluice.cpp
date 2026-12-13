@@ -51,9 +51,10 @@ set_tests_properties(fuzz_replay_empty PROPERTIES TIMEOUT 60)
 # their replays run without the leak check. The profile parser frees everything: its replay keeps it.
 # the word of 64 KiB (finding 10) took 14 to 30 s with the quadratic merge: a replay of more than 20 s fails
 set_tests_properties(fuzz_replay_tokenizer PROPERTIES TIMEOUT 20)
-set_tests_properties(fuzz_replay_tokenizer PROPERTIES ENVIRONMENT "SLUICE_FUZZ_VOCAB=;ASAN_OPTIONS=detect_leaks=0")
+set_tests_properties(fuzz_replay_tokenizer PROPERTIES ENVIRONMENT "SLUICE_FUZZ_VOCAB=;ASAN_OPTIONS=detect_leaks=0;SLUICE_FUZZ_REACH_CHECK=1")
 # a count that asks for gigabytes must be refused, not allocated: the replay fails on an allocation of more than 256 MiB (findings 3 and 4 of F1-a)
-set_tests_properties(fuzz_replay_gguf PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:max_allocation_size_mb=256")
+set_tests_properties(fuzz_replay_gguf PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0:max_allocation_size_mb=256;SLUICE_FUZZ_REACH_CHECK=1")
+set_tests_properties(fuzz_replay_profile PROPERTIES ENVIRONMENT "SLUICE_FUZZ_REACH_CHECK=1")
 
 # The merge of one word of the tokenizer against the scan that it replaced (tests/test_bpe_merge.c; finding 10 of F1-a). The test
 # includes src/tokenizer.c itself, so that it can call the static bpe_word: tokenizer.c is not in its source list.

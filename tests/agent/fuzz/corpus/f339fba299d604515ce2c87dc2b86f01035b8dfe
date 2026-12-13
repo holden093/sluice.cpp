@@ -1,0 +1,7 @@
+(data: {"id":"chatcmpl-39","object":"chat.completiomessslukce","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-19","object":"chat.completio0n.chunk","cre{\"type\":\"function\",\"function\":{\"nameQHTTP/1\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},{\"typed":"chatcmpl-39","object":"chat.completion.chunk","created":1796993722,"model":"slukce","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"c.chunk","cre{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"objeties\":{}}}},{\"type\":\"function\",\"funt_file\",\"parameters\":{\"type\":\"object\",\"es\":{}}}},{\"type\":\"function\",\"function\"ngion\",\"function\":{\"nameroperties\":{}}}},{\"typed":"chatcmpl-39","object":"chat.co","created":1796993722,"model":"slukce","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-39","object":"chat.compleTio0n.c"read_file\",\"parameters.rt

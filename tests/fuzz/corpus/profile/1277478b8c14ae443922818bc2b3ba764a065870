@@ -1,0 +1,21 @@
+# 
+[model l]
+temp =1
+ctx = 81
+device = cpu
+tools = ask
+tools_max_calls = 3
+tui_mouse = off
+mem_target_gib = 12
+[model Fak1B]
+temp = .9
+ctx =6
+[model 1B]
+temp = .1
+top_k= 7
+ctx = 2048
+[model Otr]
+temp= 04
+presence_penalty = 05
+cache_mib =96
+ctx =p = 1

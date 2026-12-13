@@ -36,6 +36,16 @@ typedef struct {
     void (*tool_result)(void *u, int n, const char *summary, const char *result, int status, int user);
 } chat_ui;
 
+// What one run of chat_run_turn used, in tokens (not pieces), filled by every turn and read with chat_last_usage. prompt_tokens: the whole context the turn's
+// passes ran on (the tokens already held at the start of the turn, cached_tokens, plus those the turn processed: its prompt, and the tool results of its later passes);
+// completion_tokens: the generated tokens, counting a stop token that ended a pass; the times are the seconds in prefill and in generation. A turn whose render fails leaves all zeros (nothing
+// of the turn before); one refused for the context, or dropped (Ctrl-C before the first reply token), has cached and prompt tokens but no passes and no completion tokens.
+typedef struct {
+    long prompt_tokens, cached_tokens, completion_tokens;
+    double prefill_s, gen_s;
+    int passes; // model passes of the turn (more than one after tool calls)
+} chat_usage;
+
 typedef struct chat {
     repl_cfg *c;
     chat_ui ui;
@@ -56,6 +66,7 @@ typedef struct chat {
     char *always[16];            // classes the user allowed for the session
     int n_always, tool_n, last_why, tool_turn_calls;
     size_t tool_turn_bytes;
+    chat_usage usage;           // the last turn's
 } chat;
 
 typedef struct {
@@ -67,6 +78,35 @@ typedef struct {
 
 // The text of the first message of a conversation (first = 1) or a later one with the template pieces of the profile around it; NULL with err on a profile that lacks pieces.
 char *chat_render_prompt(const settings *st, const char *system, const char *tools_block, int first, const char *text, char *err, size_t errsz);
+// A whole conversation, for the server's engine (docs/dev/server-api.md): chat_render_messages gives the text that the turns of this file would have fed the model for it.
+// Tool calls and tool arguments arrive as strings the caller made (the arguments already as the text of each value).
+typedef struct {
+    const char *name;
+    size_t n;
+    const char *const *k, *const *v;
+} chat_call;
+typedef struct {
+    const char *role; // "system", "user", "assistant" or "tool"
+    const char *content, *reasoning; // reasoning: an assistant's thinking, or NULL (the message then renders as an answer given with thinking off)
+    const chat_call *calls;
+    size_t n_calls;
+} chat_message;
+typedef struct {
+    const chat_message *msgs;
+    size_t n;
+    const char *const *tools; // each tool as the JSON object that the tools block carries
+    size_t n_tools;
+    const char *prefill;      // the text the answer begins with, or NULL
+    int force_call;           // the answer starts with the profile's opener of a call, and with force_name's function when that is set
+    const char *force_name;
+} chat_conversation;
+// The system turn (leading system messages, the tools block, the effort line), every message with the template's pieces, and the generation prompt: the assistant
+// prefix, the thinking switch of st (think_on or think_off), the forced opener and the prefill. An assistant message with reasoning renders as think_on, the reasoning,
+// think_close and the content (what the model wrote after the thinking switch), one without as think_off and its content; its tool calls follow the content, written in the
+// profile's tool.* pieces. Consecutive tool messages are one result turn (tools_response_turn). Returns a malloc'd string, or NULL with the reason in err.
+char *chat_render_messages(const settings *st, const chat_conversation *c, char *err, size_t errsz);
+chat_usage chat_last_usage(const chat *ch);
+
 chat *chat_new(repl_cfg *c, const chat_ui *ui);
 void chat_free(chat *ch);
 void chat_run_turn(chat *ch, const char *text);   // one user message through the model; reports through the callbacks

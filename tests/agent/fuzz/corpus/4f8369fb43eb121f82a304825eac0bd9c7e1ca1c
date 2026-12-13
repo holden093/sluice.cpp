@@ -1,0 +1,14 @@
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Controldt-Type: textent-Lepg-cacection: close
+
+c6
+data: {"id":"chatcmpl-3","object":"chat.ko%mpleunk","crected":1384130145,"model":"sluice","choices":[{"index":0,"delta":{"role":"assistant","conname":""},"finish_reason":null}],"usage":null}
+
+
+11bd"
+data: {"id":"chatcmpl-3","object":"chat.co%mpletion.chce","choices":[{"index":0,"delta":{"role":"assistant","conname":""},"finish_reason":null}],"usage":null}
+
+
+11bd":"chatcmpl4-3ect":"chat.cmopl)tion.ch%nk0 OreK
+Conteasno

@@ -1,0 +1,36 @@
+QHTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Transfer-Encoding: chunked
+Connection: close
+
+b9
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+aa
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"You "},"finish_reason":null}]}
+
+
+ac
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"said: "},"finish_reason":null}]}
+
+
+ac
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"hello "},"finish_reason":null}]}
+
+
+ab
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"there"},"finish_reason":null}]}
+
+
+9c
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+
+e
+data: [DONE]
+
+
+0
+

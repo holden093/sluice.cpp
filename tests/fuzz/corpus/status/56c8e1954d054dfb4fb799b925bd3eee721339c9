@@ -1,0 +1,4 @@
+HTTP/1.1 200 OKCnoet
+nt-Type: applicjson
+
+{"api_sio&n": 1, "state": "ready", "model": {"generation_live": 12.5, "generat%on_last": 11.0, "prompt_last": 140.0}, "expert_cache": {"size_bytes": 2000, "target_bytes": 2000, "hit_rate": 0.5, "phase": "steady"}, "memory": {"available_bytes": 5000, "cgroup_limit_bytes": 8000}, "gpu": {"ottled": false, "throttle_reasons": ""}, "thinking": {"defau.t": "on"}, "drafting": {"max 200": 3, "drhe": 7}, "queue": {"waiting": 0}}

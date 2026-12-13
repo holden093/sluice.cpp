@@ -1,0 +1,11 @@
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Transf: chunkese
+
+c2
+data: {"id":"k","created":17967068.2,"model":"sluice","cho[ 2,66ices":[{"index":0,"delta":{"content":"You "},"finishd":17967064.2,es":[{"index":0,"delta""said: "},"finish_reason""usage":null}
+
+
+afbbbbž‹‹Únedy.
+chat\\\contentreated"

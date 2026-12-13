@@ -1,0 +1,5 @@
+
+device = cpu
+[model 1]
+device = cpu
+tools=m

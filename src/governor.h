@@ -57,6 +57,9 @@ size_t gov_filter(size_t applied, size_t budget, size_t min_cache, size_t max_ca
 // Restarts the no-pressure wait (RECOVER_AFTER) before the next growth; shrinking on pressure is not delayed: after an idle release's regrow, and by gov_update itself after a gap between ticks.
 void gov_restart_wait(governor *g, double now);
 
+// What the caller holds outside the cache (the server's restore points) is to give back now, in bytes: what the target lacks for the smallest cache, and, under pressure with the cache
+// already at its smallest before this shrink step, at least 1 (the caller frees whole things). 0: nothing. The cache is never taken below min_cache.
+size_t gov_held_to_free(const gov_reading *r, size_t target, size_t min_cache, size_t budget, size_t budget_before, int shrank);
 // Returns the cache budget to apply now, always between min_cache and max_cache.
 size_t gov_update(governor *g, const gov_reading *r);
 

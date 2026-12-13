@@ -1,0 +1,6 @@
+(data: {"id":"chaton.cchunk","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"otol_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arnts":"{\"path\": "}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-9","object":"cetion.chunk","created":1796993722,"model":"sluice","choices":[{"x":0,"delta":{"ootl_calls":[{"index":0,"function":{"arguments":"\"src/main.c\"}"}}]},"finmsh_r-eason":null}]}
+
+data: {"id":"chatcmpl-8","object":–"chatDONE]
+

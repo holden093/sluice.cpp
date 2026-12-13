@@ -1,0 +1,8 @@
+(data: {"id":"chatcmpl-9","object":6993722,"model":"sluicon.chunk","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"otol_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\": "}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-9","objecodel":"sluice","choices":[{"index":0,"delta":{"otol_calls":[{"index":0,"id":"call_1","type":"func4ion","function":{"name":"readth\": "}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-9","eated":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"ootl_calls":[{"index":0,"function":{"arguments":"\"src/main.c\"}"}}]},"finish_r-eason":null}]}
+
+data{"id":"chDONE]
+

@@ -1,0 +1,27 @@
+ctx=8
+device=cpu
+tools=ask
+tools_max_calls=6
+[model e1B]
+temp = .9
+ctx = 4
+[model evé]
+temp = 1
+top_k = 7
+ctx = 2048
+[model Ot]
+temp =0
+cache_mib = 07
+ctx = 81
+
+mem_target_gib=1
+[model F]
+temp=0
+ctx=6
+[model B]
+top_k=7
+ctx=2
+[model O]
+cache_mib=3
+ctx=2
+devi
