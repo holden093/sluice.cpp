@@ -98,6 +98,10 @@ Tests: `sycl_q4fwd_q4` and `sycl_q4fwd_antirez` (`tests/test_sycl_q4fwd.cpp`: th
 
 **Hooks in shared files**, for the merge. `gpu_sycl.cpp` (each marked `Q4.9f-c-draft hook Cn`): C1 `Acts` and `act_layout` (five buffers, `off[80]` for `off[64]`), C2 `q4_layer_run` (the head's slot for `si < 0`), C3 `q4_moe` and `handoff` (`si < 0`: no timing, no release, resident tables), C4 the include of `gpu_q4_mtp.inc`, C5 `gpu_q4_mtp`, `gpu_sycl_q4_mtp_tap`, `gpu_sycl_q4_mtp_subset`, C6 `struct gpu` (`mtp_vocab`), `gpu_destroy`; C6 also includes `mtp_vocab.h`. Other files: `gpu.h` and `gpu_stub.c` (`gpu_q4_mtp`, 0 in a CPU-only build); `CMakeLists.txt` (`include(cmake/q4_9fc.cmake)`); `model.c` / `model_impl.h`: `mtp_epoch`, bumped in `mtp_reset`, `mtp_state_load` and `mtp_fill`; `model_qwen4.c`: the first line of `model_q4_mtp_forward` (`if (m->gpu && gpu_q4_mtp(...)) return;`) and the include of `gpu.h`; `gpu_sycl_test.h`: the tap and the subset. The refusal of `--draft-max` on the GPU is not lifted here (9f-a's `SLUICE_TEST_Q4_GPU_DRAFT` stays the test switch; the laptop lifts it with 9f-a).
 
+## Packed block inputs and fused expert input (Q4.10k-d-draft, `SLUICE_PACK_ONCE=1`)
+
+With the switch (off by default) a Qwen4 prompt batch of 64 tokens or more packs each block's BF16 input once (`pack_in` after `block_in`: DeltaNet, attention and the MoE block), runs alpha and beta as one launch (`mm_pair`), and `q4_moe` makes the down matrix's quantized and packed input in one launch (`sk_ew_quant_pack`) unless the `ffn_hidden` tap is on. Stage lifetimes and what was checked: [sycl-kernels](sycl-kernels.md#packed-inputs-q410k-d-draft).
+
 ## Memory: map_shared and imports
 
 `sycl_mem.cpp` finds the Level Zero GPU and provides `map_shared` memory (util.c: `map_locked` imported once into Level Zero with `ze_external_memmap_sysmem_ext_desc_t`, never released while the model lives: resident weights, KV, MTP expert tensors) and the cache pieces.
