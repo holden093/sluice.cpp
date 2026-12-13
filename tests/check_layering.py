@@ -16,10 +16,15 @@ test runs the same compiler command with its own flags, -D and -I paths, as a pr
 followed, ".." folded), to the folder it lies in, and applies rules 1, 2, 5 and 6, and the agent's ban on server headers, to that list: so an include behind a macro, a comment, a symbolic link,
 another header, or a #if that the build's flags turn on, is seen. A translation unit that cannot be preprocessed fails the test. Rules 3 (the list AGENT_ENGINE: direct includes) and 4 (cycles)
 need the text of the includes and use it.
-The test fails when the build lists no translation unit of src/ or bridge/, and for every .c/.cpp file under src/ or bridge/ that compile_commands.json does not list (a target with
-EXPORT_COMPILE_COMMANDS off, a file no target compiles), except src/sycl/*.cpp (may_be_uncompiled: the SYCL files of a CPU-only build, which the SYCL configuration's run covers) and, in a -DSLUICE_SERVER_CORE_ONLY=ON build (its CMakeCache says so), everything but src/server and src/agent.
+The test fails when the build lists no translation unit of src/ or bridge/, and for every .c/.cpp file under src/ or bridge/ that compile_commands.json does not list (a new file that no
+target compiles, a target with EXPORT_COMPILE_COMMANDS off) and that the list EXEMPT below does not excuse for this configuration, with its reason. What each build (read from its CMakeCache)
+compiles, and so checks with the compiler:
+  SYCL (SLUICE_SYCL=ON): every file but src/sycl/gpu_stub.c.
+  CPU-only (SLUICE_SYCL=OFF): every file but the src/sycl/*.cpp that EXEMPT names one by one; only a SYCL build checks those.
+  core-only (SLUICE_SERVER_CORE_ONLY=ON): src/server/ and src/agent/ only; a new engine or bridge file passes there and is caught by the other two.
+An entry of EXEMPT without a reason, and an entry for a file that is gone, fail in every build.
 What this covers: every header the compiler opens for the translation units that the build under test compiles, with the flags it compiles them with. What it does not: code that the build
-does not compile (the SYCL files in a CPU-only build, which the list above lets pass; code behind a -D or a #if that this build does not set, so run it on the other configurations
+does not compile (the files above; code behind a -D or a #if that this build does not set, so run it on the other configurations
 too), and a header that no compiled translation unit includes. For those the TEXT PRE-CHECK is the only look, and it is only an extra: it reads the #include lines of every file under src/
 and bridge/ and resolves them to real paths against the file's folder and the include directories named in CMakeLists.txt and cmake/*.cmake (it does not understand an include built by a
 macro, and cannot be the authority).
@@ -31,10 +36,36 @@ import glob, os, re, sys
 AGENT_ENGINE = {"profile.h", "term.h", "tools.h", "util.h"}
 # quoted includes that no file of the repository provides: headers that the build generates into the build directory
 UNRESOLVED = set()
-# source files of src/ and bridge/ that a build may legitimately not compile: the SYCL files of a CPU-only build (src/sycl/*.cpp). Any other source file that the build does not list fails.
-def may_be_uncompiled(rel, core_only=False):
-    if core_only: return not rel.startswith((os.path.join("src", "server") + os.sep, os.path.join("src", "agent") + os.sep))  # -DSLUICE_SERVER_CORE_ONLY=ON builds the server core and the agent only
-    return rel.startswith(os.path.join("src", "sycl") + os.sep) and rel.endswith(".cpp")
+# The source files of src/ and bridge/ that a configuration does not compile: (file or folder, configuration, why). A file is named one by one; a folder ("x/" is all below it, "x/*" the
+# files directly in it) only for core-only, which compiles nothing there. A new file that no target compiles is on no entry and fails.
+SYCL_UNIT = "a SYCL translation unit (SLUICE_SYCL_SOURCES of CMakeLists.txt): a CPU-only build has no icpx compile line for it; the SYCL build compiles and checks it"
+CORE_ONLY = "a core-only build (SLUICE_SERVER_CORE_ONLY) compiles src/server/ and src/agent/ only; the full builds compile and check it"
+EXEMPT = [
+    ("src/sycl/gpu_stub.c", "sycl", "the GPU backend of a CPU-only build (CMakeLists.txt adds it only with SLUICE_SYCL=OFF); that build compiles and checks it"),
+    ("src/sycl/gpu_sycl.cpp", "cpu", SYCL_UNIT),
+    ("src/sycl/kernels.cpp", "cpu", SYCL_UNIT),
+    ("src/sycl/kernels_attn.cpp", "cpu", SYCL_UNIT),
+    ("src/sycl/kernels_misc.cpp", "cpu", SYCL_UNIT),
+    ("src/sycl/sycl_guard.cpp", "cpu", SYCL_UNIT),
+    ("src/sycl/sycl_mem.cpp", "cpu", SYCL_UNIT),
+    ("src/*", "core", CORE_ONLY),
+    ("src/sycl/", "core", CORE_ONLY),
+    ("bridge/", "core", CORE_ONLY),
+]
+
+def covers(entry, rel):
+    if entry.endswith("/*"): return os.path.dirname(rel) == entry[:-2]
+    return rel.startswith(entry) if entry.endswith("/") else rel == entry
+
+def exempt(rel, config):
+    return any(c == config and reason.strip() and covers(path, rel) for path, c, reason in EXEMPT)
+
+def exempt_problems(root):
+    bad = []
+    for path, config, reason in EXEMPT:
+        if not reason.strip(): bad.append("the exemption of %s (%s build) has no reason" % (path, config))
+        if not os.path.exists(os.path.join(root, path[:-1] if path.endswith(("/", "*")) else path)): bad.append("the exemption of %s (%s build) names nothing that exists" % (path, config))
+    return bad
 
 INC = re.compile(r'^\s*#\s*include\s+([<"])([^>"]+)[>"]', re.M)
 
@@ -207,12 +238,14 @@ def compiler_check(src, build):
     if not units: bad.append("the build lists no translation unit of src/ or bridge/ in %s: nothing was checked" % cc)
     have = {r for _, r in units}
     cache = os.path.join(build, "CMakeCache.txt")
-    core_only = os.path.isfile(cache) and re.search(r'^SLUICE_SERVER_CORE_ONLY:BOOL=(ON|TRUE|1)\s*$', open(cache, errors="replace").read(), re.M) is not None
+    def cache_on(name): return os.path.isfile(cache) and re.search(r'^%s:BOOL=(ON|TRUE|1)\s*$' % name, open(cache, errors="replace").read(), re.M) is not None
+    config = "core" if cache_on("SLUICE_SERVER_CORE_ONLY") else "sycl" if cache_on("SLUICE_SYCL") else "cpu"
+    bad += exempt_problems(root)
     for base in (os.path.join(root, "src"), os.path.join(root, "bridge")):
         for dp, dn, fn in os.walk(base):
             for f in fn:
                 r = rel_(os.path.join(dp, f))
-                if f.endswith((".c", ".cpp")) and r not in have and not may_be_uncompiled(r, core_only):
+                if f.endswith((".c", ".cpp")) and r not in have and not exempt(r, config):
                     bad.append("%s is a source file of src/ or bridge/ that compile_commands.json does not list (the build does not compile it, or its target has EXPORT_COMPILE_COMMANDS off): the compiler never looked at it" % r)
     with ThreadPoolExecutor(max_workers=4) as ex:
         results = list(ex.map(deps, units))
