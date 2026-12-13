@@ -206,7 +206,7 @@ endif()
 
 set(SLUICE_SOURCES
     src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
-    src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
+    src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c)
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
@@ -663,3 +663,6 @@ include(cmake/q4_daslab.cmake)
 
 # Q4.9f-a: the GPU rollback-point kernels of qwen4exp against the CPU path, functionally, on the device the test chooses (cmake/q4_9fa.cmake).
 include(cmake/q4_9fa.cmake)
+
+# Q4.9f-b: the depth of the draft loop (cmake/q4_9fb.cmake).
+include(cmake/q4_9fb.cmake)

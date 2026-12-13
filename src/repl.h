@@ -19,6 +19,7 @@ typedef struct {
     int draft_max;         // as loaded: drafting and the cache keep what was loaded
     size_t cache_mib;      // as loaded
     double draft_p_min;
+    int draft_cost;        // --draft-cost on: the depth of each drafting step comes from the cost model (draft_max is the bound); 0: always draft_max
     int ignore_eos, stats; // stats: one line per turn on stderr
     int status;            // 0 = --status off, 1 = the bar when stdout is a terminal
     // Re-resolves the settings for a preset (flags on the command line still win) into *out. Returns 0, or -1 with a message in err.

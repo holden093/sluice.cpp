@@ -30,7 +30,7 @@ sluice: preset coder, effective settings and where each comes from:
 Where the values come from:
 
 - The sampling values are the settings that unsloth recommends for this model. The three presets are thinking for precise coding, thinking for general use, and non-thinking for general use.
-- `--draft-max 1` is for code (+13 to 15% on code and -1 to -3% on prose at an 8 GiB cache, cells of 3 runs: [Choose the memory settings](memory.md#choose-the-memory-settings)).
+- `--draft-max 1` is for code (+13 to 15% on code and -1 to -3% on prose at an 8 GiB cache, cells of 3 runs: [Choose the memory settings](memory.md#choose-the-memory-settings)); those numbers are for the default, a fixed depth: every step drafts `--draft-max` tokens. `--draft-cost on` (config key `draft_cost`, off by default for every model and preset, not set by any preset) lets a cost model choose the depth of each step, with `--draft-max` as its upper bound; it is unmeasured on the GPU.
 - The cache of 8192 MiB comes from [Recommended settings](memory.md#recommended-settings-power-cap-and-cache-and-the-power-sweep).
 
 A preset does not turn `--chat` on. Thinking and the template matter only with `--chat`.
@@ -187,6 +187,7 @@ Keys at the top level:
 | `idle_floor_mib` | `--idle-floor-mib` | MiB that the cache keeps while released. 0 (default): the smallest possible size |
 | `restore_points_mib` | `--restore-points-mib` (of `sluice-server`) | The server's restore points: the MiB they may hold together (default 512, about 8 points of Qwen4 at the default context). 0: no points, every turn runs from the start. The server loads the expert cache with `cache_mib` minus this value, so the points do not come on top of the cache ([memory](memory.md#restore-points-of-the-server)); with the governor they are counted in the process memory instead, and the governor can take them back |
 | `ngram_table` | `--ngram-table` | Qwen4 only: the full path of the n-gram table file (BF16, Q8_0 or IQ4_NL rows) to read instead of the model's second part, which may then be missing (`~` is not expanded). Best in a `[model NAME]` section ([the n-gram table](running.md#the-n-gram-table)) |
+| `draft_cost` | `--draft-cost on\|off` | with `--draft-max`: a cost model chooses the depth of each drafting step (`--draft-max` is its upper bound) instead of always drafting `--draft-max` tokens. Default off, for every model and preset |
 | `preload_hot` | `--preload-hot on\|off` | `--tui`, `-i` and `sluice-server` on the GPU: fill the cache from the hot list while the program waits (default on when `profiles/<arch>.hotlist` exists) |
 | `grow_background` | `--grow-background on\|off` | `--tui`, `-i` and `sluice-server` on the GPU: start with a small cache (the idle floor) and grow it in the background (default on) |
 | `tools` | `--tools` with `--tui` | `off`, `ask` or `auto` |
@@ -223,7 +224,7 @@ The names of these keys are the flag names with `_` for `-` and without the dash
 
 From the lowest to the highest: built-in < architecture profile < GGUF `general.sampling.*` < per-model profile < the preset that the config names with `preset` < config file (top level, then the matching `[model NAME]` section) < preset chosen with `-P` or `/preset` < flags.
 
-- The machine keys (`ctx`, `batch`, `threads`, `device`, `mem_target_gib`, `ngram_table`, the tool keys, the mouse key, `status`, `model`) have no profile layer. A flag beats the config.
+- The machine keys (`ctx`, `batch`, `threads`, `device`, `mem_target_gib`, `ngram_table`, `draft_cost`, the tool keys, the mouse key, `status`, `model`) have no profile layer. A flag beats the config.
 - `-P` (or `/preset`) becomes the preset that the output shows, and it sits above the config. It decides every key that it sets. For the keys that neither it nor the own values of the config set, the preset that the config names still applies. Flags win over all.
 - `--preset` (it also prints at start when the config names a preset) and `/settings` print a config value as `<- config FILE:LINE`.
 - `/preset NAME` in `-i` and `--tui` resolves all of this again, so the config keeps its values for the keys that the new preset does not set.
