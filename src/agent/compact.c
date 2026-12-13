@@ -54,6 +54,20 @@ int compact_over_share(size_t used, long long limit, int percent) {
     return (unsigned __int128)used * 100 >= (unsigned __int128)limit * (unsigned)percent;  // no overflow whatever the numbers
 }
 
+long long compact_reserve(long long limit, long max_tokens) {
+    const long long room = max_tokens > 0 ? max_tokens : limit / 8 < 1024 ? limit / 8 : 1024;
+    return room < limit / 2 ? room : limit / 2;
+}
+
+int compact_limit_cut(const char *detail, long max_tokens, long long prompt, long long completion, long long limit) {
+    if (*detail) return 1;
+    if (max_tokens > 0 && completion >= max_tokens) return 0;  // cut where it was asked to
+    // a server has limits of its own: a cut far below the context is one of those, and a compaction would not help
+    if (limit <= 0) return 0;  // no context is known: nothing says that it was full
+    if (prompt < 0 || completion < 0) return 1;
+    return prompt >= limit / 2 || completion >= limit / 2 - prompt;
+}
+
 void compact_format_tokens(size_t tokens, char *out, size_t n) {
     if (tokens < 1000)
         snprintf(out, n, "%zu", tokens);

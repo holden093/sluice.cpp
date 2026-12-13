@@ -118,6 +118,8 @@ static int on_event(void *user, const char *event, const char *data, size_t len)
     tool_calls(r, yyjson_obj_get(delta, "tool_calls"));
     const char *finish = yyjson_get_str(yyjson_obj_get(choice, "finish_reason"));
     if (finish) snprintf(r->res->finish, sizeof r->res->finish, "%s", finish);
+    const char *detail = yyjson_get_str(yyjson_obj_get(choice, "sluice_finish_detail"));
+    if (detail) snprintf(r->res->detail, sizeof r->res->detail, "%s", detail);
     yyjson_doc_free(d);
     return 0;
 }

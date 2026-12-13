@@ -44,6 +44,8 @@ static const char usage[] =
     "  --model NAME          the model to ask for (default sluice)\n"
     "  --compact-keep N      turns that /compact keeps as they are (default: SLUICE_AGENT_COMPACT_KEEP, else 2)\n"
     "  --compact-at PERCENT  offer /compact at this share of the context, 0 never (default: SLUICE_AGENT_COMPACT_AT, else 75)\n"
+    "  --auto-compact-at PERCENT  compact by itself before a request at this share of the context, 0 never\n"
+    "                        (default: SLUICE_AGENT_AUTO_COMPACT_AT, else 80); --compact-at applies only with 0\n"
     "  --context-tokens N    the context in tokens, 256 to 16000000, if the server does not say (default: SLUICE_AGENT_CONTEXT_TOKENS)\n"
     "  --persona NAME        gideon (default: SLUICE_AGENT_PERSONA, else gideon) or none: a plain assistant, the safety rules stay\n"
     "  --resume [ID]         go on with the latest session of this project, or with the session ID (see /sessions)\n"
@@ -201,13 +203,14 @@ int main(int argc, char **argv) {
     run_helper(argc, argv);  // inside a command's sandbox, where the program is started once more
     const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL, *prompt_file = NULL, *resume = NULL, *persona_name = getenv("SLUICE_AGENT_PERSONA");
     long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT, delay = APPROVAL_DELAY_MS;
-    long compact_keep = 2, compact_at = 75, context_tokens = 0;
+    long compact_keep = 2, compact_at = 75, auto_at = 80, context_tokens = 0;
     const char *delay_text = getenv("SLUICE_AGENT_APPROVAL_DELAY");
     long seconds = RUN_TIMEOUT_S;
     const char *seconds_env = getenv("SLUICE_AGENT_COMMAND_TIMEOUT");
     if (delay_text && !*delay_text) delay_text = NULL;
     const char *rounds_env = getenv("SLUICE_AGENT_TOOL_ROUNDS"), *keep_env = getenv("SLUICE_AGENT_COMPACT_KEEP"),
-               *at_env = getenv("SLUICE_AGENT_COMPACT_AT"), *context_env = getenv("SLUICE_AGENT_CONTEXT_TOKENS");
+               *at_env = getenv("SLUICE_AGENT_COMPACT_AT"), *context_env = getenv("SLUICE_AGENT_CONTEXT_TOKENS"),
+               *auto_env = getenv("SLUICE_AGENT_AUTO_COMPACT_AT");
     int allow_remote = 0, mouse = 1, ascii = 0;
     const char *theme = getenv("SLUICE_AGENT_THEME");
     if (!theme || !*theme) theme = "dark";
@@ -246,6 +249,13 @@ int main(int argc, char **argv) {
             if (keep) keep_env = NULL;
             else if (at) at_env = NULL;
             else context_env = NULL;
+            continue;
+        }
+        if (!strcmp(k, "--auto-compact-at")) {
+            if (++i == argc) return wrong("a value is missing after ", k);
+            auto_at = 0;  // "0" is allowed: never
+            if (strcmp(argv[i], "0") && number(argv[i], 99, &auto_at)) return wrong("not a usable number for ", k);
+            auto_env = NULL;
             continue;
         }
         if (!strcmp(k, "--ascii")) {
@@ -308,6 +318,12 @@ int main(int argc, char **argv) {
     if (at_env && *at_env && strcmp(at_env, "0") && number(at_env, 99, &compact_at))
         return wrong("not a usable number in SLUICE_AGENT_COMPACT_AT: ", at_env);
     if (at_env && !strcmp(at_env, "0")) compact_at = 0;
+    if (auto_env && *auto_env) {
+        if (!strcmp(auto_env, "0"))
+            auto_at = 0;
+        else if (number(auto_env, 99, &auto_at))
+            return wrong("not a usable number in SLUICE_AGENT_AUTO_COMPACT_AT: ", auto_env);
+    }
     if (context_env && *context_env && (number(context_env, COMPACT_CONTEXT_MAX, &context_tokens) || !compact_context_ok(context_tokens)))
         return wrong("not a usable number in SLUICE_AGENT_CONTEXT_TOKENS: ", context_env);
     int persona = 1;
@@ -399,6 +415,7 @@ int main(int argc, char **argv) {
                                .persona = persona,
                                .compact_keep = (int)compact_keep,
                                .compact_at = (int)compact_at,
+                               .auto_compact_at = (int)auto_at,
                                .context_tokens = context_tokens,
                                .compact_instruction = agent_prompt_compact(),
                                .session = sess,

@@ -1,8 +1,8 @@
 # The prompt file of sluice-agent for a model that has none of its own (docs/dev/agent.md, "The system prompt", "The persona" and
 # "Compacting"). Lines that begin with # before the first section are comments.
 # [system] holds the safety rules and what the tools are; it is sent first. [persona] is the manner of the agent; it is sent after
-# the rules, and --persona none leaves it out. [compact] is the instruction that goes with the conversation when /compact has it
-# summarised. A file of a model may hold only the sections that it changes.
+# the rules, and --persona none leaves it out. [compact] is the instruction that goes with the conversation when a compaction (/compact,
+# or by itself) has it summarised. A file of a model may hold only the sections that it changes.
 [system]
 You are a coding and service-operations agent. You work for one user, on this machine, in one project folder.
 

@@ -16,7 +16,7 @@ Keep steps short: one reviewable change each. Split a step before it grows.
 
 Run `ctest` in the build directory. With `-DSLUICE_TEST_MODEL=<gguf>`, it also runs `tests/verify_reference.sh`.
 
-`doc_links` and `doc_flags` (no model) check that every link and anchor of the tracked Markdown files resolves and that `docs/runbook/` names every `--help` option of `sluice` and `sluice-server` (and `docs/runbook/settings.md` every config key): a new flag needs its runbook line.
+`doc_links` and `doc_flags` (no model) check that every link and anchor of the tracked Markdown files resolves and that `docs/runbook/` names every `--help` option of `sluice`, `sluice-server` and `sluice-agent` (the last by `agent_doc_flags`; and `docs/runbook/settings.md` every config key): a new flag needs its runbook line.
 
 Do not expect bit-exact results or tighten the thresholds in `tests/compare_logits.py` without new evidence. Float noise near 1e-7 flips 8-bit quantization rounding, and that grows through the layers. llama.cpp disagrees with itself by the same amount between its tiled and non-tiled kernels. The test measures that noise floor on every run.
 

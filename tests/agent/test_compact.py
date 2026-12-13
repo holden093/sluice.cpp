@@ -150,7 +150,7 @@ def main():
         s.pump(0.3)
         check(len(server.requests) == before + 1, "one request for the summary")
         r = server.requests[before]
-        check("tools" not in r, "no tools are offered to a summary")
+        check(r.get("tools") and r["tools"] == server.requests[0]["tools"], "the tools of every request are in the request for a summary")
         check([m["role"] for m in r["messages"]][0] == "system" and [m["role"] for m in r["messages"]].count("system") == 1
               and r["messages"][0]["content"] == "You are the compaction test.", "the system prompt first and once in the request")
         check(r["messages"][-1] == {"role": "user", "content": INSTRUCTION}, "the instruction from the prompt file: %r" % r["messages"][-1])
@@ -262,7 +262,7 @@ def main():
         leave(s)
 
         # ---- the offer: a note at the share of the context, nothing compacted by itself
-        s = start("--compact-keep", "1", "--context-tokens", "6000", "--compact-at", "50", env={"XDG_STATE_HOME": WORK + "/state-offer"})
+        s = start("--auto-compact-at", "0", "--compact-keep", "1", "--context-tokens", "6000", "--compact-at", "50", env={"XDG_STATE_HOME": WORK + "/state-offer"})
         s.sees("Agent")
         offer_from = len(server.requests)
         turn(s, "small")
@@ -280,14 +280,14 @@ def main():
         check(users == ["small", "small too", long_text, "more", "and more"], "the conversation is whole: %r" % [u[:20] for u in users])
         check(not [r for r in server.requests[offer_from:] if r["messages"][-1]["content"] == INSTRUCTION], "a summary was asked for by itself")
         leave(s)
-        s = start("--compact-keep", "1", "--context-tokens", "8000", env={"XDG_STATE_HOME": WORK + "/state-default-at"})
+        s = start("--auto-compact-at", "0", "--compact-keep", "1", "--context-tokens", "8000", env={"XDG_STATE_HOME": WORK + "/state-default-at"})
         s.sees("Agent")
         turn(s, long_text)
         check("makes it shorter" not in s.screen().text(), "the default share is not reached by one long message: " + s.screen().text())
         turn(s, long_text)
         check(s.screen().text().count("makes it shorter") == 1, "the default share (75%) is reached by two: " + s.screen().text())
         leave(s)
-        s = start("--compact-keep", "1", "--context-tokens", "6000", "--compact-at", "0", env={"XDG_STATE_HOME": WORK + "/state-never"})
+        s = start("--auto-compact-at", "0", "--compact-keep", "1", "--context-tokens", "6000", "--compact-at", "0", env={"XDG_STATE_HOME": WORK + "/state-never"})
         s.sees("Agent")
         turn(s, long_text)
         turn(s, long_text)
@@ -295,7 +295,7 @@ def main():
         leave(s)
 
         # ---- a summary that is shorter than the conversation, but not shorter than the part that it replaces, is refused
-        s = start("--compact-keep", "1", env={"XDG_STATE_HOME": WORK + "/state-edge"})
+        s = start("--auto-compact-at", "0", "--compact-keep", "1", env={"XDG_STATE_HOME": WORK + "/state-edge"})
         s.sees("Agent")
         turn(s, "x")
         turn(s, "k" * 3000)
@@ -318,7 +318,7 @@ def main():
                 ("other name", {"max_model_len": 6000}, True, False), ("in meta", {"meta": {"n_ctx": 6000}}, True, False)]
         for name, fields, offer, said in rows:
             server.model_fields = fields
-            s = start("--compact-keep", "1", "--compact-at", "50", env={"XDG_STATE_HOME": WORK + "/state-list-" + name.replace(" ", "")})
+            s = start("--auto-compact-at", "0", "--compact-keep", "1", "--compact-at", "50", env={"XDG_STATE_HOME": WORK + "/state-list-" + name.replace(" ", "")})
             s.sees("Agent")
             s.pump(0.5)
             at_start = s.screen().text()  # the note about the list is at the top, before the long message scrolls it away
@@ -329,7 +329,7 @@ def main():
             check(("cannot be used" in at_start) == said, "%s: the note: %s" % (name, at_start[:900]))
             leave(s)
         server.model_fields = {"context_length": 9000000000000000000}
-        s = start("--compact-keep", "1", "--compact-at", "50", "--context-tokens", "6000", env={"XDG_STATE_HOME": WORK + "/state-list-over"})
+        s = start("--auto-compact-at", "0", "--compact-keep", "1", "--compact-at", "50", "--context-tokens", "6000", env={"XDG_STATE_HOME": WORK + "/state-list-over"})
         s.sees("Agent")
         s.pump(0.5)
         at_start = s.screen().text()
@@ -341,7 +341,7 @@ def main():
         # --context-tokens wins over a list that can be used, whichever way they differ
         for fields, flag, offer in (({"context_length": 6000}, "16000000", False), ({"context_length": 16000000}, "6000", True)):
             server.model_fields = fields
-            s = start("--compact-keep", "1", "--compact-at", "50", "--context-tokens", flag, env={"XDG_STATE_HOME": WORK + "/state-wins-" + flag})
+            s = start("--auto-compact-at", "0", "--compact-keep", "1", "--compact-at", "50", "--context-tokens", flag, env={"XDG_STATE_HOME": WORK + "/state-wins-" + flag})
             s.sees("Agent")
             turn(s, "small")
             turn(s, long_text)

@@ -28,6 +28,7 @@ typedef struct {
     const char *system;       // the system prompt, sent first in every request, or NULL
     int compact_keep;         // turns kept as they are by /compact
     int compact_at;           // the share of the context (percent) at which /compact is offered; 0: never
+    int auto_compact_at;      // the share at which the conversation is compacted by itself; 0: never (then /compact is offered)
     long context_tokens;      // the context in tokens as set by the user, or 0: the server's model list says
     const char *compact_instruction;  // the text sent with the conversation to have it summarised
     int persona;              // 1: the persona of the prompt file is sent; 0: only the safety rules (--persona none)

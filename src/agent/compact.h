@@ -32,6 +32,13 @@ int compact_context_ok(long long tokens);
 size_t compact_estimate_after(const chat_message *m, size_t n, size_t cut, const char *summary);
 // 1 if the summary makes the conversation shorter than it is (the estimate after is less than the estimate before).
 int compact_shrinks(const chat_message *m, size_t n, size_t cut, const char *summary);
+// The room that a request is given for its answer: --max-tokens, else an eighth of the context and at most 1024; never more than
+// half the context.
+long long compact_reserve(long long limit, long max_tokens);
+// 1 if a "length" end came from the context and not from --max-tokens. detail: sluice_finish_detail or "". prompt and completion:
+// the server's usage, -1 if it did not say. limit: the context, 0 if not known
+// (then only a detail counts).
+int compact_limit_cut(const char *detail, long max_tokens, long long prompt, long long completion, long long limit);
 // 1 if `used` tokens are at least `percent` of `limit`: without an overflow, whatever the numbers.
 int compact_over_share(size_t used, long long limit, int percent);
 

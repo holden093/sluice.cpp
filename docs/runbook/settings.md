@@ -275,7 +275,8 @@ Set a switch in front of the command, for example `SLUICE_GPU_TIMING=1 build/slu
 | `SLUICE_AGENT_THEME` | `dark` | The colours of the chat screen: `dark`, `light` or `auto` (`--theme`). |
 | `SLUICE_AGENT_TOOL_ROUNDS` | 20 | The most rounds of tool calls in one turn, 1 to 1000 (`--tool-rounds`). |
 | `SLUICE_AGENT_COMPACT_KEEP` | 2 | The turns that `/compact` keeps as they are, 1 to 50 (`--compact-keep`). |
-| `SLUICE_AGENT_COMPACT_AT` | 75 | The share of the context (percent) at which `/compact` is offered; 0 never offers (`--compact-at`). |
+| `SLUICE_AGENT_COMPACT_AT` | 75 | The share of the context (percent) at which `/compact` is offered; 0 never offers (`--compact-at`). Applies only when `SLUICE_AGENT_AUTO_COMPACT_AT` is 0. |
+| `SLUICE_AGENT_AUTO_COMPACT_AT` | 80 | The share of the context (percent), counted with the room for the answer, at which the conversation is compacted by itself, also before a retry after a length stop; 1 to 99, 0 turns it off (`--auto-compact-at`). [agent](../dev/agent.md#compacting). |
 | `SLUICE_AGENT_CONTEXT_TOKENS` | what the server's model list says | The model's context in tokens, 256 to 16000000 (`--context-tokens`). |
 | `SLUICE_AGENT_COMMAND_TIMEOUT` | 120 | The time limit of a command in seconds, 1 to 3600 (`--command-timeout`). |
 | `SLUICE_AGENT_APPROVAL_DELAY` | 600 | How long a new approval card ignores the keys, in milliseconds, 0 to 10000 (`--approval-delay`). |
