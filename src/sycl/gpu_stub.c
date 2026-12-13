@@ -18,6 +18,11 @@ void gpu_decode_rows(struct model *m, const int *tokens, int n, int n_output) {
     die("gpu_decode_rows without a GPU backend");
 }
 
+int gpu_q4_mtp(struct model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
+    (void)m; (void)tokens; (void)h_in; (void)n; (void)h_out; (void)logits;
+    return 0;
+}
+
 void gpu_import_counts(size_t *total, size_t *live) { *total = 0; *live = 0; }
 size_t gpu_import_live_bytes(void) { return 0; }
 void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_bytes) { (void)g; *act_alloc = *act_touched = *heap_bytes = 0; }

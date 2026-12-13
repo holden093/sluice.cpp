@@ -666,3 +666,6 @@ include(cmake/q4_9fa.cmake)
 
 # Q4.9f-b: the depth of the draft loop (cmake/q4_9fb.cmake).
 include(cmake/q4_9fb.cmake)
+
+# Q4.9f-c-draft: the MTP head on the GPU backend, functionally, on the OpenCL CPU device (cmake/q4_9fc.cmake).
+include(cmake/q4_9fc.cmake)
