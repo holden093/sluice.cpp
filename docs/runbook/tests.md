@@ -119,7 +119,7 @@
 
    The SYCL build is the default ([Build](setup.md#build)). The next subsection lists the facts about the SYCL build and its tests.
 
-7. Run the full set. This is the full gate of the [verification tiers](../dev/testing.md#verification-tiers) (before the user's test and at the end of each epic); a step is verified by the tiers' Tier 1 tests, not by this run. It reads the model many times and takes a long time: about 15 minutes for the SYCL build on the test machine (`sycl_gpu` and `sycl_kernels` take most of it). Run it when the machine is on AC power and idle.
+7. Run the full set. This is the full gate of the [verification tiers](../dev/testing.md#verification-tiers) (before the user's test and at the end of each epic); a step is verified by the tiers' Tier 1 tests, not by this run (the server's tests are registered only in a core-only build, [build](../dev/build.md)). It reads the model many times and takes a long time: about 15 minutes for the SYCL build on the test machine (`sycl_gpu` and `sycl_kernels` take most of it). Run it when the machine is on AC power and idle.
 
    ```sh
    ctest --test-dir build --output-on-failure
