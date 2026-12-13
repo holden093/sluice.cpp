@@ -660,3 +660,6 @@ include(cmake/gpu_reach.cmake)
 include(cmake/q4_tiny.cmake)
 # Q4.12k-b1: DASLab GSQ-RCO files against recorded llama.cpp dumps (cmake/q4_daslab.cmake).
 include(cmake/q4_daslab.cmake)
+
+# Q4.9f-a: the GPU rollback-point kernels of qwen4exp against the CPU path, functionally, on the device the test chooses (cmake/q4_9fa.cmake).
+include(cmake/q4_9fa.cmake)

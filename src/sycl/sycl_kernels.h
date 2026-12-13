@@ -134,6 +134,8 @@ void sk_ple_gate(const float *key, const float *res, const float *value, const f
 void sk_idx_keys(const float *x, const uint16_t *w, uint16_t *out, int n, int n_in, int D);
 void sk_idx_pool(const uint16_t *raw, uint16_t *pool, const float *wn, const float *rope, int b0, int nb, int D, int C, int n_rot, float eps);
 void sk_ple_conv(float *res, const float *norm, const float *value, const float *z, float *hist, const float *w, int n, int hc, int D, int K, int dil, int H, int bf16);
+// Q4.9f rollback points: sk_ple_conv, and snap [n_keep][hc * D][H] gets the history after undoing k = 1..n_keep tokens at [k - 1] (the layout of m->ple_snap), read before hist advances. 0 <= n_keep <= n.
+void sk_ple_conv_snap(float *res, const float *norm, const float *value, const float *z, float *hist, const float *w, int n, int hc, int D, int K, int dil, int H, int bf16, float *snap, int n_keep);
 
 // ---- Y3a: the remaining non-attention kernels (kernels_misc.cpp). Each follows the earlier GPU shader of the same name and its CPU
 // twin in src/model.c; tests/test_sycl_kernels.cpp checks each against the CPU on real-shaped inputs (norm, conv and DeltaNet
