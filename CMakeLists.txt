@@ -210,7 +210,7 @@ set(SLUICE_SOURCES
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
-    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_lp.cpp src/sycl/lp_sparse.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     if(SLUICE_HAVE_ONEMKL)
         list(APPEND SLUICE_SOURCES src/sycl/kernels_onemkl.cpp)
         list(APPEND SLUICE_LIBS ${SLUICE_MKL_LIBS})
@@ -258,6 +258,8 @@ if(SLUICE_SYCL)
         set_source_files_properties(src/sycl/kernels_onemkl.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt" INCLUDE_DIRECTORIES ${SLUICE_MKL_INCLUDE})
     endif()
     set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_lp.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/lp_sparse.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise")
     set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_moe_gen.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_pack.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
@@ -679,3 +681,6 @@ include(cmake/q4_9fb.cmake)
 
 # Q4.9f-c-draft: the MTP head on the GPU backend, functionally, on the OpenCL CPU device (cmake/q4_9fc.cmake).
 include(cmake/q4_9fc.cmake)
+
+# LP-B12: the sparse path on the device, checked on the OpenCL CPU device (cmake/lp_b12.cmake).
+include(cmake/lp_b12.cmake)
