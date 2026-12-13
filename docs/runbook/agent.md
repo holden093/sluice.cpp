@@ -30,6 +30,9 @@ One question without the screen, the reply on the standard output: `build/sluice
 | `--api-key-file FILE` | The server's API key, from the first line of FILE (TCP only). |
 | `--model NAME` | The model to ask for (default `sluice`). |
 | `--once PROMPT` | Send one prompt, print the reply, end. |
+| `--task TEXT` or `--task @FILE` | Do a task without a terminal: the tool loop, a plain transcript on the standard output. Nothing that needs approval is approved, so edits and commands outside the allowlist are refused ([task mode](../dev/agent.md#task-mode)). Exit status 5: the limit of tool rounds; 6: the time limit. |
+| `--record FILE` | With `--task`: write the run record (JSON) to FILE, a place outside the project. |
+| `--task-time-limit S` | With `--task`: end the run after S seconds. |
 | `--resume [ID]` | Go on with the latest saved session of this project, or with the session ID. |
 | `--persona NAME` | `gideon` (the default) or `none`, see [Without the persona](#without-the-persona). |
 | `--prompt FILE` | The system prompt, from this file. |
