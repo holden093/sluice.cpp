@@ -4,7 +4,7 @@
 //
 // One call is one head pass over n tokens (the draft loop's step, its catch-up over the verified rows, the prompt's positions): the input of each stream is built on the host exactly as the CPU does it (the token's
 // embedding row normed with enorm, the stream's row of h normed with its hnorm: 4 * n rows of 2 * D values in a->mtp_cat, a few KB of work), then on the GPU: eh_proj over the n * hc rows into the residual a->res,
-// the head layer through q4_layer_run (its KV slot, the indexer's keys on the CPU as for any attention layer, the MoE on the head's resident experts), and, for the logits, the head mixer on the last row and output.weight
+// the head layer through q4_layer_run (its KV slot, the indexer's keys by the GPU kernels as for any attention layer (Q4.10i), the MoE on the head's resident experts), and, for the logits, the head mixer on the last row and output.weight
 // (the whole matrix, or the rows of the reduced vocabulary). The head's expert weights are resident (map_shared, imported with the rest): no cache visit, no read. (Most bytes of a step are output.weight's, not the head's layer: docs/dev/gpu-backend.md.)
 // A call the GPU cannot take (context past the dense attention's reach, a weight type without a kernel, a batch above the ubatch) returns 0 and the CPU head runs: both write the same slot and state.
 
@@ -112,6 +112,11 @@ int q4_mtp_gpu(model *m, const int *tokens, const float *h_in, int n, float *h_o
     if (fe != GPU_IN_FLOAT) quant_fmt(fe, a->mtp_cat, rows, 2 * D, a->mtp_q, a->mtp_qd);
     mm(&m->eh_proj, in_one(fe, a->mtp_cat, a->mtp_q, a->mtp_qd), a->res, rows);
     mtp_tap("mtp_eh", a->res, n, (int)row);
+    if (q4_idx_on_gpu(m, l)) { // the head layer's indexer keys are GPU kernels too (Q4.10i): the rope rows of the blocks its slot pools (no kernel reads them yet)
+        int first_new, nb_total;
+        q4_idx_range(m, &m->slots[m->head_slot], n, pos0, &first_new, &nb_total);
+        q4_idx_rope_rows(g, first_new, nb_total);
+    }
     q4_layer_run(g, m->head, -1, n, pos0, 0, nullptr, nullptr, nullptr);
     sk_wait();
     mtp_tap("mtp_layer", a->res, n, (int)row);
