@@ -343,7 +343,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are pieces: locked
     // anonymous mappings imported once (map_shared); without one this is the plain map_locked behavior.
     if (sy_available()) {
-        ec_use_shared_pieces(1, 0);
+        const char *pk = getenv("SLUICE_TEST_PIECE_KIB"); // test switch: pieces of N KiB (not 64 MiB), so that a tiny model's cache has several
+        ec_use_shared_pieces(1, pk ? (size_t)strtoul(pk, NULL, 10) << 10 : 0);
     } else {
         fprintf(stderr, "note: no SYCL device (%s), using plain memory\n", sy_error());
         ec_use_shared_pieces(0, 0);

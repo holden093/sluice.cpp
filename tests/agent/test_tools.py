@@ -53,8 +53,10 @@ class Scripted:
                     body += c.recv(65536)
                 request = json.loads(body.decode("utf-8"))
                 self.requests.append(request)
-                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
-                          + self.reply(request))
+                out = self.reply(request)
+                if not out.startswith(b"HTTP/"):  # a reply that is a whole HTTP answer (an error) is sent as it is
+                    out = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + out
+                c.sendall(out)
             c.close()
 
     def reply(self, request):

@@ -27,7 +27,8 @@ The words that this page uses (expert cache, governor, idle release, preload, KV
 
 The governor keeps the process near a target size. It makes the expert cache smaller when the context grows or when the system runs short of memory. It makes the cache larger again, slowly.
 
-- Pressure means one of two things: available memory under 1.5 GiB, or memory stall time at or above 5%.
+- Pressure means one of two things: available memory under 1.5 GiB, or memory stall time at or above 5% (the 10-second average `full avg10` of `/proc/pressure/memory`).
+- That average stays high for seconds after a short stall. So after a change of the cache size, it counts again only if the stall counter (`total`) has grown by 5% of the time since that change (of 10 seconds at most). One stall is one step.
 - Prefetch is on with the governor. The warm prefill is within 3% of a fixed cache of the same size. With prefetch off, it was 30 to 37% slower.
 
 ### The default in the interactive modes

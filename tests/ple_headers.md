@@ -12,7 +12,7 @@
 | `daslab-ngram-bf16.hdr` | `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` of the DASLab repository (header says part 2 of 2) | 8,192 (ends at 173) | 40,960,917,696 |
 | `daslab-ngram-q8_0.hdr` | `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` of the DASLab repository (part 2 of 2) | 8,192 (ends at 173) | 21,760,487,616 |
 
-The two DASLab table headers can be fetched without the whole file: `curl -L -r 0-8191 -o daslab-ngram-q8_0.hdr https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`.
+The two DASLab table headers can be fetched without the whole file: `curl -L -r 0-8191 -o daslab-ngram-q8_0.hdr https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d06/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (the pinned revision, [supported files](../docs/models/supported-files.md#download-pinned-revisions)).
 The tables hold one tensor, `per_layer_token_embd.weight`, 128 x 160,003,584 values: BF16 (Unsloth's engram file and DASLab's BF16 table), Q8_0 (DASLab's second table, 136 bytes a row) or IQ4_NL (part 2 of Unsloth's UD-IQ4_XS).
 
 ## Real Q8_0 rows (`tests/data/ple_q8_0_rows.raw` and `.f32`, test `q4_loader`)

@@ -438,10 +438,11 @@ static int token_cap(api *a, int64_t n, const char **type, char *message, size_t
     if (a->max_prompt_tokens <= 0 && st.context_limit > 0 && n > st.context_limit) {
         *type = "context_full";
         if (st.context_configured > st.context_limit) // only the GPU makes the limit smaller than the context that was asked for
-            snprintf(message, message_n, "The conversation is longer than the model can read: the GPU attends at most %lld tokens (the context is %lld).", (long long)st.context_limit,
-                     (long long)st.context_configured);
+            snprintf(message, message_n, "The conversation is longer than the model can read: the GPU attends at most %lld tokens (the context is %lld); this request has %lld tokens.",
+                     (long long)st.context_limit, (long long)st.context_configured, (long long)n);
         else
-            snprintf(message, message_n, "The conversation is longer than the model can read.");
+            snprintf(message, message_n, "The conversation is longer than the model can read: it holds at most %lld tokens; this request has %lld tokens.", (long long)st.context_limit,
+                     (long long)n);
         *hint = "Start a new conversation or shorten the history.";
         return 400;
     }
@@ -496,7 +497,7 @@ static void tokens_ready(api *a, const engine_event *ev) {
     if (!j) return;
     a->n_tokenizing--;
     const char *type = NULL, *hint = NULL;
-    char message[160];
+    char message[256];
     int status = 0;
     if (ev->n_tokens >= 0) status = token_cap(a, ev->n_tokens, &type, message, sizeof message, &hint);
     if (ev->n_tokens < 0 || status) {
@@ -665,7 +666,7 @@ static void counted(api *a, const engine_event *ev) {
         a->n_counts--;
         if (k->conn) {
             const char *type = NULL, *hint = NULL;
-            char message[160];
+            char message[256];
             int status = ev->prompt_tokens < 0 ? 0 : token_cap(a, ev->prompt_tokens, &type, message, sizeof message, &hint);
             if (status) {
                 srv_respond_error(k->conn, status, type, message, hint);
@@ -707,7 +708,7 @@ static size_t prompt_bytes(const engine_request *r) {
 static int check_bytes(api *a, srv_conn *c, const engine_request *r) {
     size_t n = prompt_bytes(r);
     if (n <= (size_t)a->max_prompt_bytes) return 0;
-    char message[160];
+    char message[256];
     snprintf(message, sizeof message, "The prompt is %zu bytes; the limit is %lld bytes.", n, a->max_prompt_bytes);
     srv_respond_error(c, 413, "too_large", message, "Shorten the conversation.");
     return -1;

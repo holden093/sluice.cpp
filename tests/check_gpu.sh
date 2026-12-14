@@ -21,7 +21,10 @@ fi
 if [ $ldd_fail -ne 0 ]; then exit 1; fi
 if [ $rc -eq 0 ]; then echo "ok: a Level Zero GPU was found and sycl_mem passed"; exit 0; fi
 if [ $rc -eq 77 ]; then
-    if [ "${SLUICE_TEST_ALLOW_NO_GPU:-0}" = 1 ]; then echo "no GPU, accepted (SLUICE_TEST_ALLOW_NO_GPU=1): skipped"; exit 77; fi
+    if [ "${SLUICE_TEST_ALLOW_NO_GPU:-0}" = 1 ]; then
+        reason=$(sed -n 's/^no Level Zero GPU (\(.*\)): skipped.*/\1/p' <<<"$out" | head -1)
+        echo "no Level Zero GPU (${reason:-sycl_mem found none}): skipped (accepted: SLUICE_TEST_ALLOW_NO_GPU=1)"; exit 77
+    fi
     echo "FAIL: this SYCL build found no Level Zero GPU, so every GPU test would skip. If the machine has the GPU, the binary cannot load the oneAPI libraries (readelf -d: RPATH, NEEDED libumf/libhwloc); if it has none, set SLUICE_TEST_ALLOW_NO_GPU=1."
     exit 1
 fi

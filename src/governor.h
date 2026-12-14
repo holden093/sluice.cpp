@@ -13,6 +13,7 @@ typedef struct {
     size_t non_cache;      // process memory outside the cache
     size_t mem_available;  // MemAvailable
     double psi_full_avg10; // /proc/pressure/memory, percent
+    uint64_t psi_full_total; // its stall counter in microseconds since boot (0: not known, e.g. a scripted reading)
     size_t returning;      // bytes freed recently but not yet back in MemAvailable (see gov_returning)
     size_t cache;          // the expert cache's size now (with cg_limited: the room below counts it)
     int cg_limited;        // the process's cgroup has a limit (gov_apply_cgroup set it)
@@ -23,6 +24,7 @@ typedef struct {
     size_t target, min_cache, max_cache;
     size_t pressure_limit, budget;
     double last_pressure, last_change;
+    uint64_t stall_at_change; // the PSI stall counter at the last step or growth (0: not known)
     double last_tick;      // the previous gov_update (0: none yet)
     int shrinks, grows;
 } governor;

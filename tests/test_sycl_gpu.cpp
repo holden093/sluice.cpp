@@ -571,7 +571,7 @@ static void t11_t12_second_cache(const char *path) {
 
 int main(int argc, char **argv) {
     if (argc != 2) die("usage: test_sycl_gpu model.gguf");
-    if (!sy_available()) { printf("no SYCL GPU: %s (skipped; ctest gpu_present fails on a machine that should have the GPU)\n", sy_error()); return 77; }
+    if (!sy_available()) { printf("no Level Zero GPU (%s): skipped (ctest gpu_present fails on a machine that should have the GPU)\n", sy_error()); return 77; }
     if (getenv("SYCL_GPU_ONLY_T16")) { // Y5f mutations: only the planar slots
         t16_planar_slots(argv[1]);
         printf(failures ? "test_sycl_gpu (T16 only): %d FAILED\n" : "test_sycl_gpu (T16 only): PASS\n", failures);

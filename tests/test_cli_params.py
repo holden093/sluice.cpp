@@ -36,7 +36,9 @@ for name, model, device, extra, stdin, differs in cases:
         args.append("-i")
         env["SLUICE_TEST_REPL"] = "1"
     p = subprocess.run(L + [sluice] + args, input=(stdin or "").encode(), capture_output=True, env=env, timeout=900)
-    if p.returncode or not os.path.exists(out):
+    # A GPU case on a machine with a GPU: the backend refuses the synthetic model (2 experts a token) after the parameters were written, which is all this test reads.
+    refused = "gpu" in differs and b"the GPU backend cannot run this model" in p.stderr
+    if (p.returncode and not refused) or not os.path.exists(out):
         bad.append("%s: exit %d, %s" % (name, p.returncode, p.stderr.decode(errors="replace")[-400:]))
         continue
     with open(out) as f:

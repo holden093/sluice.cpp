@@ -42,7 +42,7 @@ sycl::queue &sy_queue() {
     if (cpu_ok)
         for (const auto &d : sycl::device::get_devices(sycl::info::device_type::cpu))
             if (d.get_backend() == sycl::backend::opencl) return *(g_q = pick(d, "OpenCL CPU device"));
-    fprintf(stderr, "skipped: no device this build may use (Level Zero GPU: %s; OpenCL CPU device: %s)\n", gpu_ok ? "none present" : "not asked for",
+    fprintf(stderr, "no Level Zero GPU (%s; OpenCL CPU device: %s): skipped\n", gpu_ok ? "none present" : "not asked for",
             cpu_ok ? "none present" : "only in a JIT build (-DSLUICE_SYCL_TARGET=) or with SLUICE_TEST_LP_DEVICE=opencl_cpu");
     exit(77);
 }

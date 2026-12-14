@@ -1,6 +1,6 @@
 # The sluice server API
 
-**Draft until E7.** E7 is the planned work that adds the server. A first `sluice-server` exists ([how to run it](../runbook/server.md)); it has been run only with small test models, on the CPU and on a stand-in for the GPU. E7 implements the rest of this page and can change it. Items marked **proposed** are not decided.
+**Draft until E7.** E7 is the planned work that adds the server. A first `sluice-server` exists ([how to run it](../runbook/server.md)); it has been run with small test models and, at M1+2, with the real models on the laptop's GPU in short runs. E7 implements the rest of this page and can change it. Items marked **proposed** are not decided.
 
 What exists: the [server core](../../src/server/README.md) and the program that joins it to [the real engine](server.md#the-real-engine). It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue, the API key, and the [Anthropic API](#anthropic-api): `POST /v1/messages`, token counting and the model list. It does not have `/v1/completions` or `/v1/sluice/cancel`.
 
@@ -78,6 +78,8 @@ A client sends the whole conversation with every request. The engine turns the m
 A prompt that is **identical** to the one before is a request that differs at its last token: with `any`, all but the last token is reused, with `points` the last point (the start of the answer), with `none` nothing. The real Qwen engines are expected to be `points`, with a point at the start of each message: the recurrent state of a DeltaNet layer cannot be cut back to a token, only restored from a snapshot. A request that continues a conversation (the same messages, then new ones) is therefore reused whole by every engine, and one that changes an earlier message is reused up to the message before it. Where a request is cut in the middle of a message, a `points` engine goes back to the start of that message.
 
 To get reuse, send earlier assistant messages back exactly as you received them: `content`, `reasoning_content` and `tool_calls` with the same `id` values. The engine renders the previous answer from the messages, and if its template renders it differently from the tokens that it generated (for example a template that drops the thinking of earlier turns), the prompts differ at that message and the reuse stops there. This is an open question for the Qwen templates; the stand-in's word `stub:render_differs` tests it.
+
+**Text with and without reuse.** Reuse does not promise the text that a fresh start would give. A batched computation and a token-by-token one can differ in the last bits (on the GPU: DASLab's IQ3 files from 4 tokens a batch on; from 64 tokens a batch nothing is promised for any file), so a reused conversation can continue with slightly different, equally valid text ([what was measured](sycl-kernels.md#batch-size-and-bits-measured-at-m12)).
 
 **One slot.** Every request replaces what the slot holds, also one that was cancelled or that failed: the slot holds what the engine really computed, so a retry of a request that was cancelled in the middle of its prompt reuses the part that was done. Two clients that send different conversations in turn therefore find each other's slot: only what the conversations share is reused (the start of the template, a shared system prompt), never the rest. Use one slot for one conversation, or start several servers.
 
@@ -444,7 +446,7 @@ The numbers in the examples are made up.
 This section is for the other requests: those of the Anthropic API have their own shape (see there). Every error has this shape. It is OpenAI's error object with one more field, `hint`.
 
 ```json
-{"error": {"type": "context_full", "message": "The conversation is longer than the model can read.",
+{"error": {"type": "context_full", "message": "The conversation is longer than the model can read: it holds at most 4096 tokens; this request has 4200 tokens.",
            "hint": "Start a new conversation or shorten the history."}}
 ```
 
@@ -453,7 +455,7 @@ This section is for the other requests: those of the Anthropic API have their ow
 | Status | `type` | Cause |
 |---|---|---|
 | 400 | `invalid_request` | Bad JSON, a missing field or a value that is not allowed. |
-| 400 | `context_full` | The prompt and `max_tokens` do not fit the context. |
+| 400 | `context_full` | The prompt and `max_tokens` do not fit the context. The message names the limit and the request's size in tokens (on the GPU also the context that was asked for). |
 | 401 | `authentication` | On TCP, the API key is missing or wrong. |
 | 403 | `invalid_request` | On TCP, the `Origin` header names a web page that the server does not take requests from. |
 | 404 | `not_found` | No such endpoint. |

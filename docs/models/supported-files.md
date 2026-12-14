@@ -18,6 +18,34 @@ Each file is pinned by its SHA-256 checksum (for DASLab's tables, the one that t
 | Qwen4-35B-A3B, DASLab Q8_0 n-gram table (`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` of `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`), for `--ngram-table` | `Qwen4-35B-A3B-ngram-Q8_0.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` (the Hub's listing) | CPU: the loader and the decoding of its rows are tested (PLE1); the DASLab IQ3_XXS and IQ3_S files have run on the CPU with it (Q4.12k-b1); on the GPU not tested (the rows are decoded on the CPU either way) |
 | Qwen4-35B-A3B, DASLab BF16 n-gram table (`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`), for `--ngram-table` | `Qwen4-35B-A3B-ngram-BF16.gguf` | 40,960,917,696 | `7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49` (the Hub's listing; checked on the copy) | CPU and GPU with DASLab's files (Q4.12k-b2); the same bytes as Unsloth's BF16 table after a 173-byte header |
 
+## Download: pinned revisions
+
+A repository's `main` can change under the same file name, so download every file from the revision that holds the pinned bytes (checked on the Hub 2026-12-14), then compare the checksum:
+
+```sh
+curl -L -o models/FILE URL
+```
+
+| File | URL |
+|---|---|
+| Qwen3.6 UD-IQ4_XS | `https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/5bc3e238/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` |
+| Unsloth UD-IQ4_XS, part 1 | `https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/d49b0dd6/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` |
+| Unsloth UD-IQ4_XS, part 2 | `https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf` |
+| Unsloth UD-Q8_K_XL, part 1 | `https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` |
+| Unsloth BF16 table (save it as `Qwen4-35B-A3B-engram-BF16-unsloth.gguf`) | `https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d/engram/Qwen4-35B-A3B-engram-BF16.gguf_file` |
+| ggml-org Q8_0, part 1 | `https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf` |
+| ggml-org Q8_0, part 2 | `https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd/Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf` |
+| ggml-org Q8_0, part 3 | `https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd/Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf` |
+| antirez Q4_K-Routed-BF16 | `https://huggingface.co/antirez/qwen4-35b-a3b-gguf/resolve/8afcea34/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` |
+| DASLab IQ3_XXS, part 1 | `https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d06/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` |
+| DASLab IQ3_S, part 1 | `https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d06/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf` |
+| DASLab Q8_0 table | `https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d06/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` |
+| DASLab BF16 table | `https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d06/ngram/Qwen4-35B-A3B-ngram-BF16.gguf` |
+
+Two of these are **not** what `main` holds now: antirez's `main` has a vision encoder appended to the file (66,253,568,128 bytes; its checksum does not match), and Unsloth re-released UD-IQ4_XS part 1 on 7 December 2026 ("Official Qwen4 MTP update", commit 9bf17588, sha256 starts 9ac1d6d2): the pinned file (513d029c, the release before it) stays the supported one. The two Unsloth releases differ only in the MTP (drafting) weights; their headers are byte-identical and part 2 is unchanged.
+
+**Known limit:** sluice identifies a model for its prompt cache by the file's size, its header and the n-gram table, not by the tensor data. The two Unsloth releases therefore share one identity: a prompt cache saved with one loads with the other. The main model's states are the same (the trunk is unchanged); only a saved drafting state would come from the other head, which affects how many drafts are accepted, not the text.
+
 ## Which table goes with which model
 
 Each model is used with its own publisher's table.

@@ -5,6 +5,7 @@ Models: the synthetic qwen4exp and qwen35moe (MAKE_SYNTH) and, with SLUICE_TEST_
 without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage options governor idle (all by default).
 With SLUICE_TEST_SERVER_GPU=1 the programs run the GPU path (SERVER and SLUICE may be the OpenCL CPU device builds of cmake/gpu_reach.cmake) on the tiny Qwen4, and the default cases are
 gpu_device gpu_parity gpu_turns gpu_cancel. SLUICE_TEST_SERVER_UBATCH sets -b (the CPU device runs one-row batches only). Exit 77: no GPU, or no tiny set."""
+# Coverage of the reuse-against-fresh equality checks: the synthetic models and tiny-q4k only; they do not hold for every file (docs/dev/sycl-kernels.md, "Batch size and bits").
 import atexit, http.client, json, os, shlex, signal, socket, subprocess, sys, time
 
 server_bin, cli_bin, make_synth, chat_turns, work = sys.argv[1:6]
@@ -521,7 +522,8 @@ def case_governor():
 def case_idle():
     for name, model in MODELS.items():
         for gov in ([], ["--mem-target-gib", "1"]):
-            s = Server(model, ["--idle-release", "1"] + gov, ctx=2048)
+            # SYCL build on a machine with a GPU: the cache is made of 64 MiB pieces, and a synthetic model's whole cache is one; 64 KiB pieces show the release (the switch does nothing elsewhere)
+            s = Server(model, ["--idle-release", "1"] + gov, ctx=2048, env={"SLUICE_TEST_PIECE_KIB": "64"})
             user = [{"role": "user", "content": "what is this?"}]
             want = ask(s, "openai", user, False)
             warm = s.status()

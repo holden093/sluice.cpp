@@ -56,6 +56,8 @@ typedef struct {
     size_t n_saved, seen_changes;  // messages of the conversation, and changes of the edit log, that are in the file
     long context;                  // the context of the model in tokens as its server lists it, or 0
     int offered;                   // /compact was offered and the conversation has not been made shorter since
+    int compact_stuck;             // an automatic compaction failed: none is tried until a request goes through or a compaction succeeds
+    int full_said;                 // the server's reason for a too long conversation has been shown since then
     size_t anchor_n;               // the first anchor_n messages were anchor_tokens by the server's usage; 0: none
     long long anchor_tokens;
     textbuf sum;                   // the summary that is arriving
@@ -1570,6 +1572,21 @@ static void send_message(ui *u) {
     turn(u);
 }
 
+// The server refused the conversation as too long: its reason the first time, then one line; with it, what the user can do.
+static void say_full(ui *u, const char *reason) {
+    const char *todo = u->cfg->persona ? "Try /compact, a new session (quit and start again), --persona none to free room, or a server with a larger context."
+                                       : "Try /compact, a new session (quit and start again), or a server with a larger context.";
+    char line[900];
+    if (!u->full_said) {
+        note(u, TONE_ERR, reason);
+        note(u, TONE_WARN, todo);
+        u->full_said = 1;
+        return;
+    }
+    snprintf(line, sizeof line, "Still too long for the server, so the message was not answered. %s", todo);
+    note(u, TONE_ERR, line);
+}
+
 // The replies and tool calls that answer the last message.
 static void turn(ui *u) {
     u->streaming = 1;
@@ -1645,8 +1662,11 @@ static void turn(ui *u) {
         if (counted)
             u->anchor_n = answered ? sent + 1 : sent, u->anchor_tokens = res.prompt_tokens + (answered ? res.completion_tokens : 0);
         if (!answered && !rounds) forget_last(u);
+        if (res.status == AG_OK) u->compact_stuck = u->full_said = 0;  // the conversation goes through
         if (res.status == AG_CANCELLED)
             note(u, TONE_WARN, "(stopped)");
+        else if (res.status != AG_OK && res.context_full)
+            say_full(u, res.error);
         else if (res.status != AG_OK)
             note(u, TONE_ERR, res.error);
         else if (!strcmp(res.finish, "length") && !by_limit)
@@ -1702,6 +1722,7 @@ static int apply_compact(ui *u, const char *summary, size_t cut) {
     u->n_talk = u->cap_talk = kept + 1;
     u->n_saved = u->n_talk;  // the file has all of it: the event of the compaction stands for the summary
     u->offered = 0;
+    u->compact_stuck = u->full_said = 0;
     u->anchor_n = 0;  // the usage was of the conversation as it was
     return 0;
 }
@@ -1841,9 +1862,12 @@ static size_t auto_cut(const ui *u) {
 static int compact_before_send(ui *u) {
     const long limit = context_limit(u);
     if (!u->cfg->auto_compact_at || limit <= 0) return 0;
+    if (u->compact_stuck) return 1;  // it failed and nothing since could have changed that: the request is sent as it is
     if (!compact_over_share(context_used(u) + (size_t)compact_reserve(limit, u->cfg->max_tokens), limit, u->cfg->auto_compact_at)) return 0;
     const size_t cut = auto_cut(u);
-    return cut ? compact_run(u, cut, 1) : 0;
+    const int did = cut ? compact_run(u, cut, 1) : 0;
+    if (did == 1) u->compact_stuck = 1;
+    return did;
 }
 
 // The reply was cut by the context and is not asked for again: why, and what the user can do. head: the start of the line.
@@ -1884,6 +1908,7 @@ static int compact_after_cut(ui *u, const char *detail, int retried, int failed)
         note(u, TONE_WARN, "Compacted; asking again.");
         return 1;
     }
+    if (did == 1) u->compact_stuck = 1;
     say_cut_stays(u, "", did == 2 ? "The compaction was stopped" : "The conversation could not be compacted", 1);
     return 0;
 }

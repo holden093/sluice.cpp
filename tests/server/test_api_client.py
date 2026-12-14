@@ -1018,6 +1018,12 @@ def test_context_clamp(binary):
         status, _, got = answer(conn)
         check(status == 400, "a prompt that does not fit: %d" % status)
         anthropic_error(got, "invalid_request_error")
+        ask(conn, "x" * 400)  # the OpenAI form: the message names the limit and the request's size
+        status, _, got = answer(conn)
+        check(status == 400, "over the limit: %d" % status)
+        message = error_of(got, "context_full")["message"]
+        size = re.search(r"this request has (\d+) tokens", message)
+        check(size is not None and int(size.group(1)) > 60 and "at most 60 tokens" in message, "limit and size: %r" % message)
         s.stop()
     finally:
         if s.p.poll() is None:

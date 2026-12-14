@@ -50,6 +50,21 @@ template <class T> static T *shared(size_t n) {
     return p;
 }
 
+// The kernels read the expert table on the device: a table in host memory works on the OpenCL CPU device (system USM) and faults on the Level Zero GPU, which loses the device. Refuse it before a launch.
+static void need_usm(const void *p, const char *what) {
+    if (sycl::get_pointer_type(p, q->get_context()) != sycl::usm::alloc::unknown) return;
+    fprintf(stderr, "%s is not a USM allocation: a kernel cannot read it\n", what);
+    exit(1);
+}
+
+// The pack scratch buffers are device allocations: the host reads them through a copy (the OpenCL CPU device would also let it read them directly; the GPU does not).
+static bool device_equal(const void *a, const void *b, size_t bytes) {
+    std::vector<uint8_t> ha(bytes), hb(bytes);
+    q->memcpy(ha.data(), a, bytes).wait();
+    q->memcpy(hb.data(), b, bytes).wait();
+    return ha == hb;
+}
+
 static void expect(bool ok, const char *what, const char *detail = "") {
     checks++;
     if (!ok) { fails++; printf("FAIL %s %s\n", what, detail); }
@@ -162,10 +177,11 @@ static void check_fused(uint32_t type, int n, int R, int E, int F) {
     // the packed form of the unfused chain: sk_mm_experts stops after pack_inputs and decode (SK_MM_NOKERNEL)
     const int D = 64;
     const size_t rb = row_bytes_of(type, F);
-    std::vector<const void *> table(L.groups);
+    const void **table = shared<const void *>(L.groups);
     for (int g = 0; g < L.groups; g++) { void *w = shared<uint8_t>(rb * D); memset(w, 0, rb * D); table[g] = w; }
+    need_usm(table, "the expert table");
     float *y = shared<float>(static_cast<size_t>(L.rows) * D);
-    sk_mm_experts(type, table.data(), L.tiles, L.n_tiles, L.in_idx, L.in_idx, rb, nullptr, q_ref, d_ref, y, F, D, D);
+    sk_mm_experts(type, table, L.tiles, L.n_tiles, L.in_idx, L.in_idx, rb, nullptr, q_ref, d_ref, y, F, D, D);
     sk_wait();
     const int used = sk_experts_last();
     size_t nb_bp = 0, nb_dp = 0, nb_xs = 0;
@@ -186,16 +202,16 @@ static void check_fused(uint32_t type, int n, int R, int E, int F) {
                 if (cb * 16 >= static_cast<int>(L.tiles[4 * g + 2])) continue;
                 const size_t blk = static_cast<size_t>(g) * 4 + cb;
                 const size_t bp_off = blk * subs * 512, dp_off = blk * subs * 64;
-                bp_eq &= !memcmp(o_bp + bp_off, reinterpret_cast<const uint8_t *>(g_pkstage.bp) + bp_off, subs * 512);
-                dp_eq &= !memcmp(o_dp + dp_off, reinterpret_cast<const uint8_t *>(g_pkstage.dp) + dp_off, subs * 64);
-                if (has_min) xs_eq &= !memcmp(o_xs + dp_off, reinterpret_cast<const uint8_t *>(g_pkstage.xs) + dp_off, subs * 64);
+                bp_eq &= device_equal(o_bp + bp_off, reinterpret_cast<const uint8_t *>(g_pkstage.bp) + bp_off, subs * 512);
+                dp_eq &= device_equal(o_dp + dp_off, reinterpret_cast<const uint8_t *>(g_pkstage.dp) + dp_off, subs * 64);
+                if (has_min) xs_eq &= device_equal(o_xs + dp_off, reinterpret_cast<const uint8_t *>(g_pkstage.xs) + dp_off, subs * 64);
             }
         }
         expect(bp_eq, "fused bp equal", d);
         expect(dp_eq, "fused dp equal", d);
         expect(xs_eq, "fused xs equal", d);
         // the consumer: sk_mm_experts_pk takes the packed form without packing q again (and must not die)
-        sk_mm_experts_pk(type, table.data(), L.tiles, L.n_tiles, L.in_idx, L.in_idx, rb, q_new, d_new, y, F, D, D);
+        sk_mm_experts_pk(type, table, L.tiles, L.n_tiles, L.in_idx, L.in_idx, rb, q_new, d_new, y, F, D, D);
         sk_wait();
         expect(!g_pkstage.valid, "the packed form is consumed", d);
     }
@@ -204,6 +220,7 @@ static void check_fused(uint32_t type, int n, int R, int E, int F) {
     sycl::free(gate, *q); sycl::free(up, *q); sycl::free(q_ref, *q); sycl::free(q_new, *q); sycl::free(d_ref, *q); sycl::free(d_new, *q); sycl::free(hid, *q); sycl::free(y, *q);
     sycl::free(L.tiles, *q); sycl::free(L.in_idx, *q);
     for (int g = 0; g < L.groups; g++) sycl::free(const_cast<void *>(table[g]), *q);
+    sycl::free(table, *q);
 }
 
 // ---- 3. the products (needs the matrix engine: SYCL_PACK_PRODUCTS=1 on the GPU; not run on carl, whose OpenCL CPU device has none) -------------------------------------------------------------
@@ -243,18 +260,19 @@ static void check_expert_products(uint32_t type, int n, int R, int E, int F) {
     sk_ew(1, gate, hid, up, nullptr, N, 1);
     if (type == T_Q8_0) sk_quant_q8_0(hid, q_ref, d_ref, static_cast<int>(N)); else sk_quant_q8_k(hid, q_ref, d_ref, static_cast<int>(N));
     const size_t rb = row_bytes_of(type, F);
-    std::vector<const void *> table(L.groups);
+    const void **table = shared<const void *>(L.groups);
     for (int g = 0; g < L.groups; g++) {
         uint8_t *w = shared<uint8_t>(rb * D);
         for (size_t i = 0; i < rb * D; i++) w[i] = static_cast<uint8_t>(rnd());
         // keep the half-precision scales finite: a block's scale sits in its first bytes (Q8_0, IQ3_S, Q6_K: first 2 or last 2; the K types: first 4): a random half is finite 97% of the time and equal either way
         table[g] = w;
     }
+    need_usm(table, "the expert table");
     float *yo = shared<float>(static_cast<size_t>(L.rows) * D), *yn = shared<float>(static_cast<size_t>(L.rows) * D);
-    sk_mm_experts(type, table.data(), L.tiles, L.n_tiles, L.in_idx, L.in_idx, rb, nullptr, q_ref, d_ref, yo, F, D, D);
+    sk_mm_experts(type, table, L.tiles, L.n_tiles, L.in_idx, L.in_idx, rb, nullptr, q_ref, d_ref, yo, F, D, D);
     const int ret = sk_ew_quant_pack(type, gate, up, L.tiles, L.n_tiles, L.in_idx, q_new, d_new, F, rb, D, static_cast<size_t>(L.rows));
-    if (ret) sk_mm_experts_pk(type, table.data(), L.tiles, L.n_tiles, L.in_idx, L.in_idx, rb, q_new, d_new, yn, F, D, D);
-    else sk_mm_experts(type, table.data(), L.tiles, L.n_tiles, L.in_idx, L.in_idx, rb, nullptr, q_new, d_new, yn, F, D, D);
+    if (ret) sk_mm_experts_pk(type, table, L.tiles, L.n_tiles, L.in_idx, L.in_idx, rb, q_new, d_new, yn, F, D, D);
+    else sk_mm_experts(type, table, L.tiles, L.n_tiles, L.in_idx, L.in_idx, rb, nullptr, q_new, d_new, yn, F, D, D);
     sk_wait();
     expect(!memcmp(yo, yn, static_cast<size_t>(L.rows) * D * 4), "expert product equal", d);
 }

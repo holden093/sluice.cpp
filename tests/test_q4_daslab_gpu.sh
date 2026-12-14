@@ -14,7 +14,10 @@ work=$(mktemp -d "$build/q4_daslab_gpu.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 run() { "$build/sluice" -m "$model" --ngram-table "$table" --tokens "$ids" -n 16 --temp 0 --ignore-eos -c 512 --cache-mib 8192 > "$work/out$1" 2> "$work/err$1"; }
 run 1 || { grep -v "^$" "$work/err1" | tail -5; echo "q4_daslab_gpu: FAIL (sluice)"; exit 1; }
-if ! grep -q "Arc(TM) Graphics (SYCL)\|(SYCL)" "$work/err1"; then echo "q4_daslab_gpu: no GPU line: skipped"; grep -v "^$" "$work/err1" | head -5; exit 77; fi
+if ! grep -q "Arc(TM) Graphics (SYCL)\|(SYCL)" "$work/err1"; then
+    reason=$(sed -n 's/^note: no SYCL GPU (\(.*\)), decoding on the CPU$/\1/p' "$work/err1" | head -1)
+    echo "no Level Zero GPU (${reason:-sluice printed no GPU line}): skipped"; grep -v "^$" "$work/err1" | head -5; exit 77
+fi
 run 2 || { tail -5 "$work/err2"; echo "q4_daslab_gpu: FAIL (second run)"; exit 1; }
 [ -s "$work/out1" ] || { echo "q4_daslab_gpu: FAIL (no text generated)"; exit 1; }
 cmp -s "$work/out1" "$work/out2" || { echo "q4_daslab_gpu: FAIL (two runs differ)"; diff "$work/out1" "$work/out2" | head -5; exit 1; }

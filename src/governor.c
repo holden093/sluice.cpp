@@ -9,6 +9,7 @@
 
 #define PSI_HIGH 5.0                       // percent of time all tasks stalled on memory
 #define AVAILABLE_LOW ((size_t)1536 << 20) // leave the desktop this much
+#define PSI_WINDOW 10.0                    // seconds that avg10 covers
 #define SHRINK_INTERVAL 2.0                // seconds between pressure steps
 #define RECOVER_AFTER 30.0                 // seconds without pressure before growing
 #define GROW_INTERVAL 5.0
@@ -89,14 +90,22 @@ size_t gov_update(governor *g, const gov_reading *r) {
     // Outside an episode returning is ignored, so frees from the target path cannot hide pressure from outside (the
     // round-7 memhog run: they delayed the first step by 10-18 s). Returning bytes never count as process memory.
     const int episode = r->returning > 0 && r->now - g->last_pressure < RETURN_WINDOW;
+    // avg10 is a 10 s average: after one spike it stays above PSI_HIGH for seconds. After a change of the limit it counts as pressure again only if the stall counter has moved by
+    // PSI_HIGH percent of the time since then (of 10 s at most).
+    int tail = 0;
+    if (r->psi_full_total && g->stall_at_change) {
+        const double since = r->now - g->last_change < PSI_WINDOW ? r->now - g->last_change : PSI_WINDOW;
+        tail = (double)(r->psi_full_total - g->stall_at_change) < PSI_HIGH / 100 * since * 1e6;
+    }
     const int pressure = episode ? r->mem_available + r->returning < AVAILABLE_LOW
-                                 : r->psi_full_avg10 >= PSI_HIGH || r->mem_available < AVAILABLE_LOW;
+                                 : (r->psi_full_avg10 >= PSI_HIGH && !tail) || r->mem_available < AVAILABLE_LOW;
     if (pressure) {
         if (r->now - g->last_change >= SHRINK_INTERVAL) {
             // Step down from what is really in use, so an already-low limit keeps falling.
             const size_t from = g->budget < g->pressure_limit ? g->budget : g->pressure_limit;
             g->pressure_limit = (size_t)((double)from * SHRINK_FACTOR);
             g->last_change = r->now;
+            g->stall_at_change = r->psi_full_total;
             g->shrinks++;
         }
         g->last_pressure = r->now;
@@ -104,6 +113,7 @@ size_t gov_update(governor *g, const gov_reading *r) {
         const double grown = (double)g->pressure_limit * GROW_FACTOR;
         g->pressure_limit = grown > (double)g->max_cache ? g->max_cache : (size_t)grown;
         g->last_change = r->now;
+        g->stall_at_change = r->psi_full_total;
         g->grows++;
     }
     if (g->pressure_limit < g->min_cache) g->pressure_limit = g->min_cache;
@@ -329,13 +339,17 @@ void gov_read_system(gov_reading *r) {
         }
     }
     r->psi_full_avg10 = 0;
+    r->psi_full_total = 0;
     r->mem_available = SIZE_MAX;
     FILE *f = fopen("/proc/pressure/memory", "r");
     if (f) {
         char line[256];
         while (fgets(line, sizeof line, f)) {
             double v;
-            if (sscanf(line, "full avg10=%lf", &v) == 1) r->psi_full_avg10 = v;
+            unsigned long long total;
+            const int n = sscanf(line, "full avg10=%lf avg60=%*f avg300=%*f total=%llu", &v, &total);
+            if (n >= 1) r->psi_full_avg10 = v;
+            if (n == 2) r->psi_full_total = total;
         }
         fclose(f);
     }

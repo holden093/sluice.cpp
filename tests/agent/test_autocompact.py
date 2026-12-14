@@ -110,7 +110,7 @@ def events(kind, data):
 
 # ---- the scripted server: usage, length stops
 
-mode = {"cut": 0, "usage": None, "detail": None, "completion": 3, "summary": "SUMMARY-TEXT short.", "plain_usage": None}
+mode = {"cut": 0, "usage": None, "detail": None, "completion": 3, "summary": "SUMMARY-TEXT short.", "plain_usage": None, "full": 0}
 
 
 def event(delta, finish=None, **more):
@@ -126,6 +126,12 @@ def usage(prompt, completion):
 
 def reply(self, request):
     last = request["messages"][-1]
+    if mode["full"]:  # the conversation is over the server's reach: a summary is cut, any other request is refused
+        if is_summary(request):
+            return event({"content": "half a summ"}, "length") + b"data: [DONE]\n\n"
+        body = json.dumps({"error": {"type": "context_full", "message": "The conversation is longer than the model can read: the GPU attends at most 2051 tokens; "
+                                     "this request has 2100.", "hint": "Start a new conversation or shorten the history."}}).encode()
+        return b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body)
     if is_summary(request):
         return event({"content": mode["summary"]}, "stop") + b"data: [DONE]\n\n"
     word = [m["content"] for m in request["messages"] if m["role"] == "user"][-1]
@@ -338,6 +344,30 @@ def main():
             turn(s, "after that", reqs)
             check(server.requests[-1]["messages"][-1]["content"] == "after that", "%s: the session goes on" % name)
             leave(s)
+        # over the reach for good (M1+2): the compaction fails once and is not tried again, every turn is one request that says so, the server's reason shows once and what to do with it
+        s = start(server.port, env={"SLUICE_AGENT_PERSONA": "gideon"})
+        turn(s, W("a"), reqs)
+        mode["plain_usage"] = (7900, 100)
+        turn(s, W("b"), reqs)
+        mode.update(plain_usage=None, full=1)
+        got = turn(s, "over one", reqs)
+        check([is_summary(r) for r in got] == [True, False], "summary, then the request: %r" % [is_summary(r) for r in got])
+        screen = words(s)
+        check("this request has 2100" in screen and "/compact" in screen and "new session" in screen and "--persona none" in screen,
+              "the reason and what to do: " + screen)
+        for word in ("over two", "over three"):
+            got = turn(s, word, reqs)
+            check([is_summary(r) for r in got] == [False], "%s: the compaction is not tried again: %r" % (word, [is_summary(r) for r in got]))
+        screen = words(s)
+        check(screen.count("this request has 2100") == 1 and "still too long" in screen.lower(), "the server's reason once: " + screen)
+        # once a request goes through, compaction is tried again when it is needed
+        mode["full"] = 0
+        mode["plain_usage"] = (7900, 100)
+        turn(s, "fits again", reqs)
+        mode["plain_usage"] = None
+        got = turn(s, "over the share", reqs)
+        check([is_summary(r) for r in got] == [True, False], "compaction is back: %r" % [is_summary(r) for r in got])
+        leave(s)
         # off: the reason, no retry
         s = start(server.port, "--auto-compact-at", "0")
         turn(s, W("a"), reqs)

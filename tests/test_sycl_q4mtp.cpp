@@ -77,7 +77,7 @@ int main(int argc, char **argv) {
     model_params pb = pa;
     pb.gpu = 1;
     model *B = model_load(argv[1], gb, &pb);
-    if (!B->gpu) { printf("skipped: the GPU backend was not created\n"); return 77; }
+    if (!B->gpu) { printf("no Level Zero GPU (the GPU backend was not created): skipped\n"); return 77; }
     const int V = model_n_vocab(A), D = A->n_embd, hc = A->hc;
     const size_t row = (size_t)hc * (size_t)D;
     printf("test_sycl_q4mtp: %d rounds, vocabulary %d, hc %d, D %d, MTP layer %d, resident experts %.1f MiB\n", rounds, V, hc, D, A->head,

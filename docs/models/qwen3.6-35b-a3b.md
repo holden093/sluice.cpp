@@ -5,7 +5,7 @@ A mixture-of-experts model: 35 billion parameters in total, about 3 billion acti
 ## The file
 
 - File: `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`, 18.2 GB (18,209,036,576 bytes).
-- Source: <https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF>. Put the file in `models/`. The tests expect `models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`.
+- Source: <https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF> at revision `5bc3e238` ([pinned download URL](supported-files.md#download-pinned-revisions)). Put the file in `models/`. The tests expect `models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`.
 - Checksum: Hugging Face lists this SHA-256 for the file (the LFS object id): `df27a780435b7b45c2597536112ea3cb091f8544c3d0c3318d9f4258b31f7adf`. The repository `unsloth/Qwen3.6-35B-A3B-MTP-GGUF`, branch `main`, lists the file size as 18,209,036,576 bytes. The file that the project tests with has the same SHA-256 (computed on 1 December 2026). Compare it with the output of `sha256sum models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. A different value means a different file. The program can still work, but the numbers in [results](../results.md) do not apply.
 
 ## Profile

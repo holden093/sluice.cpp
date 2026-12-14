@@ -61,6 +61,8 @@ static void server_error(reply *r, yyjson_val *error, int status) {
     char where[48] = "", wait[48] = "";
     if (status != 200) snprintf(where, sizeof where, " (HTTP %d)", status);
     if (*r->retry_after) snprintf(wait, sizeof wait, " Try again in %s s.", r->retry_after);
+    const char *type = yyjson_get_str(yyjson_obj_get(error, "type"));
+    r->res->context_full = type && !strcmp(type, "context_full");
     r->res->status = AG_SERVER;
     snprintf(r->res->error, sizeof r->res->error, "%.350s%s%.200s%s%s%s", message ? message : "The server reported an error.",
              hint ? " " : "", hint ? hint : "", advice, wait, where);

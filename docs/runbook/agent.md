@@ -1,6 +1,6 @@
 # Runbook: the agent
 
-`sluice-agent` is a coding agent on the terminal. It holds no model: it talks to a running [`sluice-server`](server.md). The model can read and search your project, change files and run commands in a sandbox; every change, and every command that is not on your list, waits for your yes. It is new: it has been run only against small test models and a stand-in engine, not yet with a real model or the GPU. The details are on [the agent's page](../dev/agent.md).
+`sluice-agent` is a coding agent on the terminal. It holds no model: it talks to a running [`sluice-server`](server.md). The model can read and search your project, change files and run commands in a sandbox; every change, and every command that is not on your list, waits for your yes. It is new: apart from small test models and a stand-in engine, it has had one short run with a real model on the GPU (antirez's Qwen4 file: a task with a command, and a chat session). At the GPU's 2,051-token limit for Qwen4, compacting the conversation failed in that run ([Long answers on the GPU](server.md#long-answers-on-the-gpu)). The details are on [the agent's page](../dev/agent.md).
 
 ## Start it
 
@@ -63,6 +63,7 @@ A conversation fills the model's context. The agent takes the context from the s
 - **By hand:** type `/compact`.
 - **Settings:** `--auto-compact-at PERCENT` or `SLUICE_AGENT_AUTO_COMPACT_AT` (0 turns it off), `--compact-keep N` or `SLUICE_AGENT_COMPACT_KEEP`.
 - **If the server cuts an answer at the context limit,** the agent compacts and asks once more. If that cannot help, a line says that nothing is asked again and what you can do: `/compact`, a new session, `--persona none`, or a server with a larger context.
+- **If the server refuses the conversation as too long,** the agent shows the server's reason once with the same list of what you can do, and does not try to compact again. A later message that is refused gives one line, `Still too long for the server, so the message was not answered.`
 - At 2,051 tokens the system prompt and the tools take about half of the context, so long work does not fit there yet.
 
 More: [Compacting](../dev/agent.md#compacting).

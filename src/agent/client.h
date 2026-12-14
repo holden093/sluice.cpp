@@ -28,6 +28,7 @@ typedef enum {
 typedef struct {
     agent_status status;
     int http_status;   // 0 if none arrived
+    int context_full;  // the server's error type is "context_full": the conversation is too long for it
     char finish[24];   // "stop", "length", "tool_calls", ...
     char detail[200];  // sluice_finish_detail: why a "length" end came that neither max_tokens nor the context made; else empty
     long long prompt_tokens, completion_tokens;  // -1 if the server did not say

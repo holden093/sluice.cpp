@@ -18,7 +18,8 @@ if [[ " $VERIFY_SLUICE_ARGS " != *" --cpu "* ]]; then
         probe_rc=0
         probe=$("$build/sluice" -m "$model" -f "$here/data/verify_prompt.txt" -n 1 --temp 0 -c 4096 --cache-mib 6144 2>&1 >/dev/null) || probe_rc=$?
         if grep -q 'no SYCL GPU' <<<"$probe"; then
-            echo "no SYCL GPU: skipped"
+            reason=$(sed -n 's/^note: no SYCL GPU (\(.*\)), decoding on the CPU$/\1/p' <<<"$probe" | head -1)
+            echo "no Level Zero GPU (${reason:-sluice reports none}): skipped"
             exit 77
         elif [ "$probe_rc" -ne 0 ]; then
             echo "SYCL probe failed (sluice exit $probe_rc):"
@@ -30,7 +31,7 @@ if [[ " $VERIFY_SLUICE_ARGS " != *" --cpu "* ]]; then
             exit 1
         fi
     else
-        echo "CPU-only build (SLUICE_SYCL=OFF): no GPU backend, skipped"
+        echo "no Level Zero GPU (CPU-only build, SLUICE_SYCL=OFF): skipped"
         exit 77
     fi
 fi

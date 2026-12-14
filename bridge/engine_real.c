@@ -925,7 +925,13 @@ static void run_turn(engine *e, const engine_request *r) {
         return;
     }
     const int reach = model_context_reach(m, e->reach_why, sizeof e->reach_why); // the answer stops here (n_ctx, or the GPU's attention reach)
-    if (model_gpu_prompt_refusal(m, (int)n, why, sizeof why)) { free(suf); error_event(e, 400, "context_full", why, (int64_t)n); return; }
+    if (model_gpu_prompt_refusal(m, (int)n, why, sizeof why)) {
+        const size_t len = strlen(why);
+        snprintf(why + len, sizeof why - len, "; this request has %zu tokens", n);
+        free(suf);
+        error_event(e, 400, "context_full", why, (int64_t)n);
+        return;
+    }
     // the mode: reuse what the slot allows and the request asks, else start over (engine.h always allows that), with one log line and the true cached_tokens
     char key[640];
     state_key(e, r, key, sizeof key);

@@ -174,10 +174,46 @@ int main(void) {
         assert(gov_update(&c1, &r1) == gov_update(&c2, &r2) && c1.budget == 10 * GIB);
     }
 
+    // One stall is one step: avg10 is a 10 s average and stays high for seconds after a spike (the model load: 0.7 s of stall, then none). While the stall counter does not move, further
+    // readings of the same tail are not new pressure (M1+2: they shrank an 8 GiB cache to 2 GiB on a machine with 10 GiB free).
+    gov_init(&g, 16 * GIB, GIB, 14 * GIB);
+    r = calm(100, 2 * GIB);
+    r.psi_full_avg10 = 14;
+    r.psi_full_total = 5000000;
+    const size_t after_spike = gov_update(&g, &r);
+    assert(after_spike < 14 * GIB && g.shrinks == 1);
+    const double tail[] = {13.5, 11.1, 9.1, 7.4, 6.1};
+    for (int i = 0; i < 5; i++) {
+        r.now = 102 + 2 * i;
+        r.psi_full_avg10 = tail[i];
+        r.psi_full_total += 1000; // 1 ms in 2 s: 0.05 %
+        assert(gov_update(&g, &r) == after_spike && g.shrinks == 1);
+    }
+    // A stall that goes on (5 % of the time or more since the last step) still steps down every interval.
+    r.now = 112;
+    r.psi_full_avg10 = 8;
+    r.psi_full_total += 700000; // 0.7 s in the 12 s since the step
+    assert(gov_update(&g, &r) < after_spike && g.shrinks == 2);
+    r.now = 114;
+    r.psi_full_total += 150000; // 150 ms in 2 s: 7.5 %
+    gov_update(&g, &r);
+    assert(g.shrinks == 3);
+    // Low MemAvailable does not depend on the stall counter.
+    r.now = 116;
+    r.mem_available = GIB;
+    gov_update(&g, &r);
+    assert(g.shrinks == 4);
+
     // The system reading parses this machine's files.
     gov_reading sys = {0};
     gov_read_system(&sys);
     assert(sys.mem_available > 0 && sys.psi_full_avg10 >= 0);
+    // The stall counter exists only on a kernel with PSI (CONFIG_PSI, not psi=0); there it has moved at least once since boot. Without it the governor takes the counter as unknown.
+    FILE *psi = fopen("/proc/pressure/memory", "r");
+    char line[128];
+    if (psi && fgets(line, sizeof line, psi)) assert(sys.psi_full_total > 0);
+    else puts("no PSI on this kernel (/proc/pressure/memory): the check of the stall counter is skipped");
+    if (psi) fclose(psi);
     puts("PASS");
     return 0;
 }

@@ -132,7 +132,7 @@ int main(int argc, char **argv) {
 
     // The synthetic model file, as in tests/test_expert_cache.c but bigger so the cache spans several pieces.
     char path[4096];
-    snprintf(path, sizeof path, "%s.tmp", argv[0]);
+    snprintf(path, sizeof path, "%s.%d.tmp", argv[0], (int)getpid()); // gpu_present runs this program too, possibly at the same time
     uint64_t off = 1234;
     for (int l = 0; l < N_LAYERS; l++) {
         specs[l].gate_off = off; specs[l].gate_bytes = GATE; off += (uint64_t)GATE * N_EXPERTS + 17;

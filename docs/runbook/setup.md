@@ -68,7 +68,7 @@
 The facts about the model (file name, size, checksum, profile, recommended settings) are on its page in [models](../models/README.md). This section shows the steps.
 
 1. Use the file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. It is the only file that the project tests, and the tests expect it at `models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`.
-2. Download the file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (18.2 GB) from <https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF>. Put it in `models/`.
+2. Download the file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (18.2 GB) from <https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/5bc3e238/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf> (the pinned revision; other files and their revisions: [supported files](../models/supported-files.md#download-pinned-revisions)). Put it in `models/`.
 3. After the [Build](setup.md#build), make sure that the file is a readable GGUF file. Dump the token ids of a prompt.
 
    ```sh
