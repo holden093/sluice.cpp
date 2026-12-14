@@ -87,6 +87,8 @@ void sk_mm_reset_scratch(void);
 // engine (fewer than 8 rows); XMX: the in-house matrix-engine kernel; ONEMKL: oneMKL's BF16 GEMM. SK_MMPATH_NONE until the first BF16 call.
 enum { SK_MMPATH_NONE = 0, SK_MMPATH_MV = 1, SK_MMPATH_SIMT = 2, SK_MMPATH_XMX = 3, SK_MMPATH_ONEMKL = 4 };
 int sk_mm_bf16_last(void);
+// The batch kernel (index of sk_mm_variant) that sk_mm picks for a dense product of n inputs of n_in values by n_rows weight rows.
+int sk_mm_pick_dense(uint32_t type, int n, int n_in, int n_rows);
 // 1 when this build has oneMKL (CMake found it and -DSLUICE_ONEMKL was not OFF), else 0.
 int sk_have_onemkl(void);
 // From this many inputs a BF16 sk_mm with at least 8 rows takes oneMKL (when the build has it and SLUICE_NO_ONEMKL is not "1"): the batch-kernel boundary SK_MM_MIN_N, because oneMKL was faster than the

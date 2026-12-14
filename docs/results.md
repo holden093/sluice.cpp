@@ -473,6 +473,24 @@ GSQ against Unsloth, with two uncertainties of the difference (the two ± added 
 
 On 2026-12-07 the GSQ file of this comparison was dropped from the supported files; this comparison stays as the record of why. DASLab's GSQ-RCO IQ3_XXS and IQ3_S files (Hub revision 5ad37d06) are supported files again since 2026-12-11 (CPU path, Q4.12k-b1; the GPU since Q4.12k-b2): [supported files](models/supported-files.md).
 
+### Qwen4 prompt kernels for DASLab's files (Q4.12k-b2-b)
+
+Two changes, both bit-exact in the sense of the kernel rule (every check passes): the batch kernel of the Q8_0 hyper-connection matrices is chosen by the input count, and the IQ2_S, IQ2_XS and IQ2_XXS experts of the generic kernel decode straight into words (their kernel time -14 to -34%). Conditions: warm 1,314-token prompt and 64 generated, `--cache-mib 12288`, 10 interleaved rounds, medians of the fast runs, laptop with desktop apps open (2026-12-13).
+
+Old build against new, warm prompt at the default batch: IQ3_XXS is 5 to 7% faster (+6.9% in 10 rounds, 7.6% at `-b 512`; +4.7% in the review's 4 pairs; +5.8% in 4 pairs on the final rule) and IQ3_S 3 to 8% (+7.9% and +2.8% at `-b 512` in 10 rounds; +3.8% in the review's 4 pairs).
+
+**Unsloth and Qwen3.6 on the final rule** (4 interleaved pairs each, default batch, desktop apps open): Unsloth UD-IQ4_XS 592 tok/s against 578 before (median pair ratio 1.02, not slower), Qwen3.6 UD-IQ4_XS level (ratio 1.00). A first form of the rule, chosen by shape alone, had made Unsloth's prompt about 10% slower (its Q6_K hyper-connection matrices got a kernel 3 times slower); the table below was measured with that form, so its Unsloth column is too low and Unsloth is not compared with antirez here.
+
+All four files on the first form of the change (a second series of 10 rounds):
+
+| | antirez Q4_K-Routed-BF16 | Unsloth UD-IQ4_XS | DASLab IQ3_XXS | DASLab IQ3_S |
+|---|---|---|---|---|
+| warm prompt, default batch (tok/s) | 664 | 562 | 657 | 609 |
+| warm prompt, `-b 512` (tok/s) | 503 | 483 | 514 | 518 |
+| generation after the default-batch prompt (tok/s) | 12.5 | 19.8 | 20.2 | 19.7 |
+
+**At the default batch DASLab against antirez is not settled**: the series before this one had both DASLab files 7 to 10% ahead, this one level (IQ3_XXS) and 8% behind (IQ3_S), and one file's runs spread by up to 30% under these conditions. At `-b 512` both DASLab files are a little ahead in both series (+1% to +5%). Generation is about 1.6 times antirez's on both DASLab files and on Unsloth's. The dense matrices of DASLab's files are quantized and stay slower than antirez's BF16 ones; dequantizing them to BF16 would save an estimated 280 to 300 ms of the 2.2 s prompt for 1.8 GiB more memory and would change the results, so it is not done. Full tables: `docs/roadmap/epic-evidence/Q4/12k/b2b/round-1/numbers.md`.
+
 ### Qwen4: DASLab's files against antirez's file on the GPU (Q4.12k-b2)
 
 The starting point before any tuning for DASLab's files. Conditions: GPU path, runs of `sluice --tokens p1314.ids -n 64 --temp 0 --ignore-eos -c 1500 --cache-mib 12288 --stats --warm-tokens 1314`, DASLab's files with DASLab's BF16 n-gram table, 10 rounds with the three files' order rotating, medians of the runs that are not over 1.5 times the best of their series, laptop, one model at a time (2026-12-13).

@@ -85,6 +85,10 @@ Two measurement tools of the SYCL build (`tools/sycl/`, CMake targets `bf16_benc
 
 Host tools of the block decoders (`src/sycl/qdecode.h`; the tests and the oracle run are described in [testing.md](testing.md) under "Block decoders"): `qdecode_check` (CMake target, needs the built `reference/llama.cpp-qwen4`) with the modes `random N`, `raw TYPE FILE`, `gguf FILE` and `gen OUT.bin TYPE:FILE ...`; `tools/qdecode_extract.py FILE OUTDIR NAME ...` (raw bytes of named tensors by offset, for a 65 GB file that cannot be copied); `tools/qdecode_mutants.py REPO EVIDENCE_DIR` (the stub run, one mutant per type, the mutants of the dpas scheme and one wrong row per table). `qdecode_check gen` also writes the cover blocks (every grid row and sign index used); `tests/qdecode_exact.h` is the exact host model of the dpas dot product that `test_qdecode` and `qdecode_check` share.
 
+## dense_bench
+
+`tools/sycl/dense_bench.cpp` (CMake target `dense_bench`, needs a Level Zero GPU) times the dense prompt products on real matrices of a GGUF, one per role and weight type: `dense_bench MODEL [--variants] [--role NAME] [--n LIST] [--reps N]`. It prints `RES` lines for the kernel `sk_mm` runs (`cur`), a BF16 matrix of the same shape (`bf16`, random values) and, with `--variants`, every batch configuration. `SK_MM_NOKERNEL=1` (pack and decode only) and `SK_MM_NOPACK=1` split the time. Run it under the exclusive quiet lock for timing.
+
 ## moe_gen_bench
 
 `tools/sycl/moe_gen_bench.cpp` (CMake target `moe_gen_bench`, needs a Level Zero GPU) times the routed-expert prompt kernels on real expert tensors of a GGUF, all 256 experts of a gate, up and down matrix a type, with a prompt-like routing (N = 512 and 1,314 tokens x 8 experts): the current kernels where they take the type, and the generic kernel (`SLUICE_GENERIC_EXPERTS_NT` picks its tiles). One `RES` line a case, microseconds a back-to-back launch pair.

@@ -3295,6 +3295,33 @@ static int check_y5f_head(model *m, const bufs &b) {
     return ok;
 }
 
+// Q4.12k-b2-b: the batch kernel of the dense products of the hyper-connection shapes. Only Q8_0 (the type both were measured on) changes: from 128 inputs a down matrix (260 rows of 8192) and
+// an up matrix (8192 rows of 256) take the fused rowwise kernel below 768 inputs; the pre-decoded 4x2 kernel from 1024 for the down, from 768 for the up. Every other type, every other shape and
+// Q8_0 below 128 inputs keep the table's choice, pinned here per type so that no type's kernel changes unnoticed.
+static bool check_mm_pick() {
+    struct Case { uint32_t type; int n, n_in, rows; const char *want; };
+    const char *fused = "fused 1x4 kb4 wg4x1 prefetch rowwise", *pre4 = "pre 4x2 wg4x1", *def = "pre 2x2 wg4x2", *small = "fused 1x4 kb4 wg4x2";
+    std::vector<Case> cases = {
+        {T_Q8_0, 128, 8192, 260, fused}, {T_Q8_0, 290, 8192, 260, fused}, {T_Q8_0, 512, 8192, 260, fused}, {T_Q8_0, 767, 8192, 260, fused}, {T_Q8_0, 768, 8192, 260, def},
+        {T_Q8_0, 1023, 8192, 260, def}, {T_Q8_0, 1024, 8192, 260, pre4}, {T_Q8_0, 1314, 8192, 260, pre4}, {T_Q8_0, 100, 8192, 260, small},
+        {T_Q8_0, 128, 256, 8192, fused}, {T_Q8_0, 512, 256, 8192, fused}, {T_Q8_0, 768, 256, 8192, pre4}, {T_Q8_0, 1314, 256, 8192, pre4},
+        {T_Q8_0, 512, 2048, 8192, def}, {T_Q8_0, 1314, 2048, 512, def}, {T_Q4_K, 1314, 2048, 12288, def}, {T_Q6_K, 1314, 2048, 4096, def}};
+    // the types the rule was not measured on (or lost on): the table's choice on both hyper-connection shapes (Q6_K's up is Unsloth UD-IQ4_XS's; the new pick was 3x slower there)
+    for (uint32_t type : {(uint32_t)T_Q4_K, (uint32_t)T_Q5_K, (uint32_t)T_Q6_K, (uint32_t)T_IQ4_XS})
+        for (int n : {290, 512, 1314}) {
+            cases.push_back({type, n, 8192, 260, def});
+            cases.push_back({type, n, 256, 8192, def});
+        }
+    bool ok = true;
+    for (const Case &c : cases) {
+        const char *got = sk_mm_variant_name(c.type, sk_mm_pick_dense(c.type, c.n, c.n_in, c.rows));
+        const bool good = !strcmp(got, c.want);
+        printf("mm pick type %u n=%-4d %d rows of %d: %s (want %s) %s\n", c.type, c.n, c.rows, c.n_in, got, c.want, good ? "ok" : "FAIL");
+        ok &= good;
+    }
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: test_sycl_kernels model.gguf\n");
@@ -3311,6 +3338,13 @@ int main(int argc, char **argv) {
     model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)2048 << 20, .n_threads = 4, .mtp = 0, .gpu = 0};
     model *m = model_load(argv[1], g, &mp);
 
+    if (getenv("SYCL_CHECK_PICK_ONLY")) {
+        ok &= check_mm_pick();
+        model_free(m);
+        gguf_close(g);
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     if (getenv("SYCL_CHECK_Y3B_ONLY")) {
         ok &= check_y3b(m);
         model_free(m);
@@ -3597,6 +3631,7 @@ int main(int argc, char **argv) {
     }
 
     sy_free(b.x); sy_free(b.y); sy_free(b.d); sy_free(b.q);
+    ok &= check_mm_pick();
     ok &= check_y3a(m);
     ok &= check_y3b(m);
     model_free(m);

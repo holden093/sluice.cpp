@@ -105,6 +105,18 @@ template <int T> inline void decode_words(const uint8_t *row, uint32_t sb, const
     o.dscale = u.dscale;
     o.dmin = u.dmin;
 }
+// IQ2_S, IQ2_XS, IQ2_XXS (Q4.12k-b2-b): the grid entry of 8 weights is two words already; qdecode.h's word form writes them without the int8 array (bit for bit the byte decoder, test_qdecode).
+template <int T> inline void decode_words_iq2(const uint8_t *row, uint32_t sb, const qd_tables &tab, Sw &o) {
+    int16_t isc[2];
+    qd_decode_words_iq2(T, row + static_cast<size_t>(sb >> 3) * static_cast<size_t>(qd_block_bytes(T)), static_cast<int>(sb & 7u), &tab, o.w, isc, &o.dscale);
+    o.isc0 = isc[0];
+    o.isc1 = isc[1];
+    o.imin = 0;
+    o.dmin = 0.0f;
+}
+template <> inline void decode_words<QD_IQ2_S>(const uint8_t *row, uint32_t sb, const qd_tables &tab, Sw &o) { decode_words_iq2<QD_IQ2_S>(row, sb, tab, o); }
+template <> inline void decode_words<QD_IQ2_XS>(const uint8_t *row, uint32_t sb, const qd_tables &tab, Sw &o) { decode_words_iq2<QD_IQ2_XS>(row, sb, tab, o); }
+template <> inline void decode_words<QD_IQ2_XXS>(const uint8_t *row, uint32_t sb, const qd_tables &tab, Sw &o) { decode_words_iq2<QD_IQ2_XXS>(row, sb, tab, o); }
 // Q4_K with word loads (the rows are word aligned, a 144-byte superblock is 36 words): the same values as qd_decode_q4_k, checked on the GPU against sk_mm_experts bit for bit (test_sycl_moegen).
 template <> inline void decode_words<QD_Q4_K>(const uint8_t *row, uint32_t sb, const qd_tables &, Sw &o) {
     const uint32_t *B = reinterpret_cast<const uint32_t *>(row) + static_cast<size_t>(sb >> 3) * 36;

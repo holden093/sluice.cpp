@@ -286,6 +286,55 @@ QD_FN void qd_decode(int type, const uint8_t *b, int s, const qd_tables *t, qd_s
     }
 }
 
+// The bytes of v negated (two's complement) where the bit of `bits` (0..15, bit j for byte j) is set. m holds 0xFF in the chosen bytes; the addition of 1 is done on the low 7 bits of each
+// byte, with the top bit restored by xor, so no byte carries into the next.
+QD_FN uint32_t qd_neg_bytes(uint32_t v, uint32_t bits) {
+    const uint32_t one = (bits * 0x00204081u) & 0x01010101u, m = one * 0xFFu, a = v ^ m;
+    return ((a & 0x7f7f7f7fu) + one) ^ (a & 0x80808080u);
+}
+
+// Q4.12k-b2-b: the 32 weights of one sub-block of IQ2_S, IQ2_XS and IQ2_XXS as 8 words (4 int8 a word, in order) and the sub-block's scales, without the int8 array of qd_decode: the grid entry of
+// 8 weights is two words already, and its signs are applied 4 bytes at a time. Returns 0 (and writes nothing) for another type. Bit for bit qd_decode's values (test_qdecode).
+QD_FN int qd_decode_words_iq2(int type, const uint8_t *b, int s, const qd_tables *t, uint32_t *w, int16_t *isc, float *dscale) {
+    uint64_t g[4];
+    uint32_t sg[4];
+    if (type == QD_IQ2_S) {
+        const uint8_t *qs = b + 2 + 4 * s, *signs = b + 34 + 4 * s;
+        const uint32_t qh = b[66 + s], sc = b[74 + s];
+        for (int l = 0; l < 4; l++) {
+            g[l] = t->iq2s[qs[l] | ((qh << (8 - 2 * l)) & 0x300u)];
+            sg[l] = signs[l];
+        }
+        isc[0] = (int16_t)(2 * (sc & 15u) + 1);
+        isc[1] = (int16_t)(2 * (sc >> 4) + 1);
+    } else if (type == QD_IQ2_XS) {
+        const uint32_t sc = b[66 + s];
+        for (int l = 0; l < 4; l++) {
+            const uint32_t v = qd_rd16(b + 2 + 2 * (4 * s + l));
+            g[l] = t->iq2xs[v & 511u];
+            sg[l] = t->ksigns[v >> 9];
+        }
+        isc[0] = (int16_t)(2 * (sc & 15u) + 1);
+        isc[1] = (int16_t)(2 * (sc >> 4) + 1);
+    } else if (type == QD_IQ2_XXS) {
+        const uint8_t *p = b + 2 + 8 * s;
+        const uint32_t a0 = qd_rd32(p), a1 = qd_rd32(p + 4);
+        for (int l = 0; l < 4; l++) {
+            g[l] = t->iq2xxs[(a0 >> (8 * l)) & 255u];
+            sg[l] = t->ksigns[(a1 >> (7 * l)) & 127u];
+        }
+        isc[0] = isc[1] = (int16_t)(2 * (int)(a1 >> 28) + 1);
+    } else {
+        return 0;
+    }
+    for (int l = 0; l < 4; l++) {
+        w[2 * l] = qd_neg_bytes((uint32_t)g[l], sg[l] & 15u);
+        w[2 * l + 1] = qd_neg_bytes((uint32_t)(g[l] >> 32), sg[l] >> 4);
+    }
+    *dscale = qd_f16(qd_rd16(b)) * 0.125f;
+    return 1;
+}
+
 // 1 for the types whose scale covers 16 weights (the halves of a sub-block can differ): they need two dpas per sub-block (see THE DOT PRODUCT FORM).
 QD_FN int qd_split16(int type) { return type == QD_IQ2_XS || type == QD_IQ2_S || type == QD_IQ1_M; }
 

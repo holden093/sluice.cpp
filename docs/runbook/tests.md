@@ -189,6 +189,7 @@
   - `SYCL_CHECK_ATTN_BENCH=ctx,n[,variant|-1 all|-2 default[,nsplit]]` times a shape without a reference.
 - The same test checks the small kernels (rmsnorm, elementwise, conv, DeltaNet, rope, routing, combine). These variables control that check:
   - `SYCL_CHECK_Y3A_ONLY=1` runs only the small kernels.
+  - `SYCL_CHECK_PICK_ONLY=1` runs only the check of which batch kernel a dense product takes (`check_mm_pick`).
   - `SYCL_CHECK_CASE=rmsnorm|ew|conv|gdn|rope|route|combine` runs one kernel.
   - `SYCL_CHECK_TIME=1` times every layout.
 - The GPU throttles under sustained load (PL1). Take kernel timings per clock state:

@@ -1864,6 +1864,7 @@ const MmVariant mv_iq1_m[] = {MM_QUANT_VARIANTS_K(T_IQ1_M)};
 // Defaults (index into the tables above): the "pre" kernel for large batches, the "fused" one for small ones. The table's first
 // five entries are "pre", the last three "fused" for every quantized type.
 constexpr int MM_PRE_DEF = 1, MM_FUSED_DEF = 5, MM_FUSED_EXPERT_DEF = 16, MM_DEF_F32 = 0;
+constexpr int MM_PRE_4x2 = 4, MM_FUSED_WIDE = 13; // "pre 4x2 wg4x1" and "fused 1x4 kb4 wg4x1 prefetch rowwise": Q8_0 on the hyper-connection shapes (mm_pick)
 
 const MmVariant *mm_table(uint32_t type, int *n, int *def) {
     switch (type) {
@@ -1893,10 +1894,18 @@ const MmVariant *mm_table(uint32_t type, int *n, int *def) {
 // is what "pre" would add to each call, so "fused" (the prefetching, row-wise, 16-sub-group configuration) is chosen unless a group
 // averages SK_PRE_MEMBERS_EXPERTS members or more.
 constexpr uint32_t SK_PRE_MEMBERS_EXPERTS = 256;
-int mm_pick(uint32_t type, uint32_t members_per_matrix, size_t matrix_bytes, uint32_t n_rows, bool experts) {
+int mm_pick(uint32_t type, uint32_t members_per_matrix, size_t matrix_bytes, uint32_t n_rows, bool experts, uint32_t n_in = 0) {
     if (type == T_F32) return n_rows <= 8 ? 1 : MM_DEF_F32;
     if (type == T_BF16) return n_rows >= 8 ? MM_DEF_BF16 : 0; // the matrix-engine kernel needs 8 rows; the SIMT kernel (variant 0) takes the rest
     if (experts) return members_per_matrix >= SK_PRE_MEMBERS_EXPERTS ? MM_PRE_DEF : MM_FUSED_EXPERT_DEF;
+    // Q4.12k-b2-b: the hyper-connection shapes of qwen4exp (the down: 260 rows of 8192; the up: 8192 rows of 256), for Q8_0 only, the one type both were measured faster on (Unsloth's Q6_K up
+    // matrices ran 3x slower on the same pick): from 128 inputs the fused rowwise kernel below 768; the pre-decoded 4x2 kernel from 1024 for the down and from 768 for the up. Every other case
+    // takes the table's choice below (docs/dev/sycl-kernels.md; check_mm_pick pins it per type).
+    const bool hc_down = n_rows <= 512 && n_in >= 4096, hc_up = n_in != 0 && n_in <= 256 && n_rows >= 4096;
+    if (type == T_Q8_0 && (hc_down || hc_up) && members_per_matrix >= 128) {
+        if (members_per_matrix < 768) return MM_FUSED_WIDE;
+        if (hc_up || members_per_matrix >= 1024) return MM_PRE_4x2;
+    }
     uint32_t min_n = 64;
     if (type == T_Q8_0) min_n = matrix_bytes > (4u << 20) ? 384 : 128;
     return members_per_matrix >= min_n ? MM_PRE_DEF : MM_FUSED_DEF;
@@ -2072,6 +2081,9 @@ void sk_mm_experts_variant(uint32_t type, int v, const void *const *table, const
 static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n);
 
 int sk_mm_bf16_last(void) { return g_bf16_last; }
+int sk_mm_pick_dense(uint32_t type, int n, int n_in, int n_rows) {
+    return mm_pick(type, static_cast<uint32_t>(n), gguf_row_bytes(type, n_in) * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), false, static_cast<uint32_t>(n_in));
+}
 
 // Q4.10k-a: oneMKL's BF16 GEMM for the large BF16 batch products (kernels_onemkl.cpp, compiled only when CMake found oneMKL: SLUICE_HAVE_ONEMKL). Without it these are the whole of it.
 #ifdef SLUICE_HAVE_ONEMKL
@@ -2099,7 +2111,7 @@ void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const
         sk_mv_small(type, w, row_bytes, x, q, d, y, n_in, n_rows, n);
         return;
     }
-    const int v = mm_pick(type, static_cast<uint32_t>(n), row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), false);
+    const int v = mm_pick(type, static_cast<uint32_t>(n), row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), false, static_cast<uint32_t>(n_in));
 #ifdef SLUICE_HAVE_ONEMKL
     // From SK_ONEMKL_MIN_N (= SK_MM_MIN_N, so every batch kernel call) with the rows of the matrix-engine kernel (mm_pick gives the SIMT kernel under 8 rows): oneMKL (kernels_onemkl.cpp).
     if (type == T_BF16 && n >= SK_ONEMKL_MIN_N && v != 0 && !onemkl_switched_off()) {

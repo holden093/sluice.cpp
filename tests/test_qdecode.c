@@ -113,7 +113,7 @@ int main(int argc, char **argv) {
     FILE *f = fopen(argv[1], "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", argv[1]); return 2; }
     check_f16();
-    int records[32] = {0}, n = 0, split_diff = 0, exact_skipped = 0, batch_skipped = 0, batch_n = 0, batch_split = 0;
+    int records[32] = {0}, n = 0, split_diff = 0, exact_skipped = 0, batch_skipped = 0, batch_n = 0, batch_split = 0, words_checked = 0;
     uint8_t tb;
     while (fread(&tb, 1, 1, f) == 1) {
         const int type = tb, bs = qd_block_bytes(type);
@@ -132,6 +132,19 @@ int main(int argc, char **argv) {
         for (int s = 0; s < 8; s++) {
             qd_sub o;
             qd_decode(type, blk, s, &TB, &o);
+            { // Q4.12k-b2-b: the word decoder of the IQ2 types gives the same 32 weights and scales
+                uint32_t w[8];
+                int16_t isc[2];
+                float ds;
+                const int took = qd_decode_words_iq2(type, blk, s, &TB, w, isc, &ds);
+                CHECK(took == (type == QD_IQ2_S || type == QD_IQ2_XS || type == QD_IQ2_XXS), "record %d (%d): word decoder taken %d", n, type, took);
+                if (took) {
+                    int same = isc[0] == o.isc[0] && isc[1] == o.isc[1] && ds == o.dscale;
+                    for (int i = 0; i < 32; i++) same &= (int8_t)(uint8_t)(w[i / 4] >> (8 * (i & 3))) == o.q[i];
+                    CHECK(same, "record %d (%d) sub %d: the word decoder differs from the byte decoder", n, type, s);
+                    words_checked++;
+                }
+            }
             double dsum = 0, size = 0;
             for (int i = 0; i < 32; i++) {
                 y[32 * s + i] = qd_value(&o, i);
@@ -182,6 +195,16 @@ int main(int argc, char **argv) {
         for (int k = 0; k < 3; k++) CHECK(lowiq_row_ok(LOWIQ_TYPES[t], LOWIQ_SHAPES[k].n_in), "check_lowiq shape %d x %d: a row of type %d is not a multiple of 4 bytes (or n_in not a multiple of 64)", LOWIQ_SHAPES[k].n_in, LOWIQ_SHAPES[k].rows, LOWIQ_TYPES[t]);
     static const int ALL[8] = {QD_Q4_K, QD_IQ3_S, QD_IQ3_XXS, QD_IQ2_S, QD_IQ2_XS, QD_IQ2_XXS, QD_IQ1_M, QD_IQ1_S};
     for (int i = 0; i < 8; i++) CHECK(records[ALL[i]] >= 10, "type %d has %d records", ALL[i], records[ALL[i]]);
+    // every sign byte on random and all-zero magnitudes: the 4-byte negate has no borrow between the bytes
+    for (int sg = 0; sg < 256; sg++)
+        for (int k = 0; k < 64; k++) {
+            const uint32_t v = k ? rnd() : 0u, got = qd_neg_bytes(v, (uint32_t)sg & 15u);
+            for (int j = 0; j < 4; j++) {
+                const uint8_t x = (uint8_t)(v >> (8 * j)), want = (sg >> j) & 1 ? (uint8_t)(0 - x) : x;
+                CHECK((uint8_t)(got >> (8 * j)) == want, "qd_neg_bytes(%08x, %x) byte %d is %02x, want %02x", v, sg & 15, j, (uint8_t)(got >> (8 * j)), want);
+            }
+        }
+    CHECK(words_checked > 100, "the word decoder was checked on %d sub-blocks", words_checked);
     printf("%d records, %d sub-blocks with different half scales (%d of %d through the batch kernels' model), %d failures\n", n, split_diff, batch_split, batch_n, failures);
     return failures ? 1 : 0;
 }
