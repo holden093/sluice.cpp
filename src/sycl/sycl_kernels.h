@@ -85,7 +85,7 @@ static inline uint64_t sk_order_key(uint32_t persistent_count, uint32_t session_
 void sk_mm_reset_scratch(void);
 // Q4.10k-a: which path the last BF16 sk_mm took (tests; like sk_experts_last). SK_MMPATH_MV: sk_mv (one input) or the few-input kernel (2 .. SK_MM_MIN_N - 1); SIMT: the batch kernel without the matrix
 // engine (fewer than 8 rows); XMX: the in-house matrix-engine kernel; ONEMKL: oneMKL's BF16 GEMM. SK_MMPATH_NONE until the first BF16 call.
-enum { SK_MMPATH_NONE = 0, SK_MMPATH_MV = 1, SK_MMPATH_SIMT = 2, SK_MMPATH_XMX = 3, SK_MMPATH_ONEMKL = 4 };
+enum { SK_MMPATH_NONE = 0, SK_MMPATH_MV = 1, SK_MMPATH_SIMT = 2, SK_MMPATH_XMX = 3, SK_MMPATH_ONEMKL = 4, SK_MMPATH_OWN = 5 };
 int sk_mm_bf16_last(void);
 // 1 when this build has oneMKL (CMake found it and -DSLUICE_ONEMKL was not OFF), else 0.
 int sk_have_onemkl(void);
@@ -94,6 +94,14 @@ int sk_have_onemkl(void);
 #define SK_ONEMKL_MIN_N 64
 // Test only (T3): the rounding kernel of the oneMKL path on its own, out[i] = BF16 bits of x[i] (round to nearest even, ggml's NaN rule). Dies in a build without oneMKL.
 void sk_onemkl_round(const float *x, uint16_t *out, size_t count);
+// KO-BF16 (kernels_bf16.cpp): sluice's own BF16 GEMM for the products that oneMKL takes (64 inputs and 8 rows or more). SLUICE_BF16_OWN=1 sends them there, with or without oneMKL (off by default;
+// SK_MMPATH_OWN). The configurations, the one a weight shape takes (never the batch), one of them by number (y [n][n_rows] = BF16(x [n][n_in]) . w^T; n_in a multiple of 64), and freeing its scratch.
+int sk_bf16_own_on(void);
+int sk_bf16_own_variants(void);
+const char *sk_bf16_own_variant_name(int v);
+int sk_bf16_own_pick(int n_rows, int n_in);
+void sk_bf16_own_variant(int v, const void *w, size_t row_bytes, const float *x, float *y, int n_in, int n_rows, int n);
+void sk_bf16_own_reset(void);
 // Batches below this many inputs (the earlier GPU backend's tile threshold): sk_mm gives every input the result sk_mv gives it, bit for bit (one input: sk_mv; 2 or more: a
 // multi-input kernel with sk_mv's default layout and summation order), so a token's result does not depend on the chunking (results.md SYCL Y4).
 #define SK_MM_MIN_N 64

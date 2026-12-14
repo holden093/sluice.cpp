@@ -210,7 +210,7 @@ set(SLUICE_SOURCES
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
-    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_lp.cpp src/sycl/lp_sparse.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/lp_sparse.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     if(SLUICE_HAVE_ONEMKL)
         list(APPEND SLUICE_SOURCES src/sycl/kernels_onemkl.cpp)
         list(APPEND SLUICE_LIBS ${SLUICE_MKL_LIBS})
@@ -258,6 +258,7 @@ if(SLUICE_SYCL)
         set_source_files_properties(src/sycl/kernels_onemkl.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt" INCLUDE_DIRECTORIES ${SLUICE_MKL_INCLUDE})
     endif()
     set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_bf16.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_lp.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/lp_sparse.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise")
     set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
@@ -601,6 +602,8 @@ endforeach()
 
 # Q4.3: the qwen4 pre-tokenizer source and the tokenizer, profile and chat tests (cmake/q4_3.cmake).
 include(cmake/q4_3.cmake)
+# KO-BF16: the check and the tuning bench of sluice's own BF16 kernels (cmake/ko_bf16.cmake).
+include(cmake/ko_bf16.cmake)
 include(cmake/tr1.cmake)
 
 # Q4.2: the qwen4exp descriptor, the new types and the loader tests (cmake/q4_2.cmake).

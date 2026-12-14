@@ -55,14 +55,12 @@ extern "C" {
 
 // Work-group (blk, chunk): 16 members x 16 pairs of values. Load: work-item (m, kk) reads the pair k2 = chunk * 16 + kk of member m's row (adjacent work-items read adjacent 8-byte pairs of one
 // row: 128 contiguous bytes); the pairs go through local memory and are stored member-fastest (16 consecutive words a pair, 256 words contiguous).
-sk_bfpack sk_bf16_pack_stage(const float *x, int n_in, int n) {
-    sk_enter("sk_bf16_pack_stage");
+void sk_bf16_pack_into(const float *x, int n_in, int n, uint32_t *bp) {
+    sk_enter("sk_bf16_pack_into");
     if (n_in % 64 != 0 || n <= 0) die("sycl kernels: BF16 pack of %d inputs of %d values", n, n_in);
     if (reinterpret_cast<uintptr_t>(x) % 16 != 0) die("sycl kernels: the BF16 pack's inputs are not 16-byte aligned");
     const uint32_t n_tiles = (static_cast<uint32_t>(n) + SK_TILE - 1) / SK_TILE;
-    grow(g_stage, g_stage_bytes, static_cast<size_t>(n_tiles) * 4 * n_in * 32);
     const uint32_t kp = static_cast<uint32_t>(n_in) / 2, chunks = kp / 16, un = static_cast<uint32_t>(n), ni = static_cast<uint32_t>(n_in);
-    uint32_t *bp = static_cast<uint32_t *>(g_stage);
     const size_t groups = static_cast<size_t>(n_tiles) * 4 * chunks;
     Q().submit([&](sycl::handler &h) {
         sycl::local_accessor<uint32_t, 1> tl(256, h);
@@ -84,6 +82,13 @@ sk_bfpack sk_bf16_pack_stage(const float *x, int n_in, int n) {
             bp[(static_cast<size_t>(blk) * kp + ch * 16 + k2l) * 16 + m2] = tl[m2 * 16 + k2l];
         });
     });
+}
+
+sk_bfpack sk_bf16_pack_stage(const float *x, int n_in, int n) {
+    sk_enter("sk_bf16_pack_stage");
+    if (n_in % 64 != 0 || n <= 0) die("sycl kernels: BF16 pack of %d inputs of %d values", n, n_in);
+    grow(g_stage, g_stage_bytes, ((static_cast<size_t>(n) + SK_TILE - 1) / SK_TILE) * 4 * n_in * 32);
+    sk_bf16_pack_into(x, n_in, n, static_cast<uint32_t *>(g_stage));
     sk_bfpack r;
     r.bp = reinterpret_cast<const uint8_t *>(g_stage);
     r.n_in = n_in;
