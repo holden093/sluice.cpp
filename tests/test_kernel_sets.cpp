@@ -99,11 +99,11 @@ static void dispatch(void) {
     assert(!model_gpu_fit(&bad, why, sizeof why) && strstr(why, "routes 3 experts"));
     // Q4.9b: the embedding types the backend decodes (quant_decode_row on the CPU), and the weight types its kernels read; qwen4exp (hc > 0) is accepted since Q4.9e
     q.n_sched = 3;
-    for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_Q8_0, (uint32_t)T_Q5_K, (uint32_t)T_BF16, (uint32_t)T_F16}) {
+    for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_Q8_0, (uint32_t)T_Q5_K, (uint32_t)T_BF16, (uint32_t)T_F16, (uint32_t)T_IQ4_NL}) {
         q.embd_type = t;
         assert(model_gpu_fit(&q, why, sizeof why));
     }
-    for (uint32_t t : {(uint32_t)T_Q4_K, (uint32_t)T_Q6_K, (uint32_t)T_IQ4_XS, (uint32_t)T_IQ4_NL}) {
+    for (uint32_t t : {(uint32_t)T_Q4_K, (uint32_t)T_Q6_K, (uint32_t)T_IQ4_XS}) {
         q.embd_type = t;
         assert(!model_gpu_fit(&q, why, sizeof why) && strstr(why, "token embedding has weight type") && strstr(why, "does not decode"));
     }

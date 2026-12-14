@@ -189,7 +189,7 @@ static int type_ok(uint32_t t, const uint32_t *allowed) {
 #define EXPS_MTP (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_BF16, T_IQ3_S, T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, 0xffffffffu} // and of the MTP block
 #define HALF (const uint32_t[]){T_BF16, T_F16, T_Q8_0, 0xffffffffu}               // indexer and per-layer-embedding projections
 #define EMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, 0xffffffffu}      // output
-#define TOKEMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, 0xffffffffu}   // token embedding
+#define TOKEMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, T_IQ4_NL, 0xffffffffu}   // token embedding (IQ4_NL: Unsloth's UD-Q4_K_XL and others)
 #define F32_ONLY (const uint32_t[]){T_F32, 0xffffffffu}
 
 // One tensor: present, in part `part` when that is not 0, with the shape ne[0..nd) (a dimension of 0 is not checked) and one of the allowed types. Returns 0 and sets err on the first problem.

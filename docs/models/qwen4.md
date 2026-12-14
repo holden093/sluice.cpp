@@ -8,6 +8,7 @@ Architecture name in the GGUF file: `qwen4exp`. Unsloth's files are two parts: p
 
 - **Unsloth UD-IQ4_XS** (`Qwen4-35B-A3B-UD-IQ4_XS-0000{1,2}-of-00002.gguf`): the file that the reference tests use. It runs on the GPU (the default) and on the CPU (`--cpu`) since Q4.9e; on the GPU, `--draft-max` is refused until Q4.9f and a context over 2,051 tokens until the long-prompt step (the message says Q4.10).
 - **Unsloth UD-Q8_K_XL** (part 1, 40.5 GB, with Unsloth's BF16 table): an 8-bit option; CPU only. Dense matrices are BF16, experts Q8_0, the MTP block's experts BF16.
+- **Unsloth UD-Q4_K_XL** (not a supported file yet): **loads; unverified on the real file (after the test)**. Routed experts Q4_K, Q5_K and Q6_K by layer, the dense matrices Q8_0 and BF16, the token embedding IQ4_NL ([supported files](supported-files.md#loads-not-yet-verified-on-the-real-file)).
 - **ggml-org Q8_0** (three parts, 49 GB): an option, CPU only; it is the base of the quality comparisons. It has no MTP head, so `--draft-max` is refused.
 - **antirez Q4_K-Routed-BF16** (one file, 65 GB): Q4_K routed experts, every other tensor BF16, the BF16 table inside. It runs on the GPU (the default) and on the CPU (`--cpu`) since Q4.9e, with the same limits as the Unsloth file on the GPU. It has reference tests with its own oracle, on both.
 

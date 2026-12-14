@@ -18,6 +18,10 @@ Each file is pinned by its SHA-256 checksum (for DASLab's tables, the one that t
 | Qwen4-35B-A3B, DASLab Q8_0 n-gram table (`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` of `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`), for `--ngram-table` | `Qwen4-35B-A3B-ngram-Q8_0.gguf` | 21,760,487,616 | `537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e` (the Hub's listing) | CPU: the loader and the decoding of its rows are tested (PLE1); the DASLab IQ3_XXS and IQ3_S files have run on the CPU with it (Q4.12k-b1); on the GPU not tested (the rows are decoded on the CPU either way) |
 | Qwen4-35B-A3B, DASLab BF16 n-gram table (`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`), for `--ngram-table` | `Qwen4-35B-A3B-ngram-BF16.gguf` | 40,960,917,696 | `7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49` (the Hub's listing; checked on the copy) | CPU and GPU with DASLab's files (Q4.12k-b2); the same bytes as Unsloth's BF16 table after a 173-byte header |
 
+## Loads, not yet verified on the real file
+
+**Unsloth UD-Q4_K_XL** (`UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf` of `unsloth/Qwen4-35B-A3B-GGUF` at revision 3260a77d; part 1 is 24.7 GB, part 2 the 10.7 GiB IQ4_NL table): **loads; unverified on the real file (after the test)**. It is not in the list above and has no checksum pin. Its token embedding is IQ4_NL, which the loader and the GPU backend accept; that and its other types were read from the file's header, and the IQ4_NL embedding was run on the tiny Qwen4 only ([testing](../dev/testing.md#qwen4-tiny-q4t)). Unsloth's other files with an IQ4_NL token embedding pass the same type check; none is tested.
+
 ## Which table goes with which model
 
 Each model is used with its own publisher's table.

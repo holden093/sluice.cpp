@@ -84,6 +84,7 @@ typedef struct {
     int single;             // 1: one file, the n-gram table inside it (antirez's layout)
     int antirez;            // 1: antirez's types: Q4_K experts everywhere, every other matrix BF16 (embedding, output and table too)
     int nl_output;          // 1: output.weight is IQ4_NL
+    int nl_embd;            // 1: token_embd.weight is IQ4_NL (Unsloth's UD-Q4_K_XL)
     int bf16_expert;        // 1: blk.1.ffn_gate_exps (a trunk layer) is BF16
     int low_dense;          // 1: blk.1.ffn_gate_shexp.weight is IQ2_S, an expert type in a dense matrix
     int wrong_role;         // 1: blk.1.ssm_beta_alpha is Q4_K; 2: blk.1.ffn_gate_shexp is IQ4_NL; 3: blk.1.hc_attn_up is BF16; 4: blk.3.attn_k is IQ4_NL; 5: blk.4 (MTP) ffn_gate_shexp is IQ4_NL
@@ -289,7 +290,7 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
     q4_spread = o->spread;
     q4_single = o->single;
     q4_antirez = o->antirez;
-    q4add(m, "token_embd.weight", o->mixed ? 30 : 13, 2, Q4S_E, o->vocab_text ? SV_VOCAB : Q4S_V, 0, 0);
+    q4add(m, "token_embd.weight", o->nl_embd ? 20 : o->mixed ? 30 : 13, 2, Q4S_E, o->vocab_text ? SV_VOCAB : Q4S_V, 0, 0);
     q4add(m, "output.weight", o->nl_output ? 20 : 14, 2, Q4S_E, o->vocab_text ? SV_VOCAB : Q4S_V, 0, 0);
     q4add(m, "output_hc_norm.weight", 0, 1, Q4S_HC * Q4S_E, 0, 0, 0);
     q4add(m, "output_hc_down.weight", o->mixed ? 30 : 8, 2, Q4S_HC * Q4S_E, Q4S_R, 0, 0);

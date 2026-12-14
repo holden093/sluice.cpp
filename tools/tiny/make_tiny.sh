@@ -7,7 +7,7 @@
 # Environment: REF_DUMP=path of ref_dump_q4 and REF_MTP=path of ref_mtp_q4 (tools/build_reference.sh with REF_FLAVOR=qwen4; defaults build/ref_dump_q4, build/ref_mtp_q4 of this
 # repository; the llama.cpp runs are skipped when REF_DUMP is missing, the MTP runs when REF_MTP is). The noise builds build/ref_dump_q4_{r,n} and build/ref_mtp_q4_{r,n}
 # (llama.cpp with -DGGML_LLAMAFILE=OFF and -DGGML_CPU_REPACK=OFF) are used when present. Needs g++ (tools/idx_sets.cpp) and curl.
-# It writes DIR/{src,hf,gguf,oracle,oracle-q4k,oracle-q8,oracle-iq,ref-q4k,ref-q8,ref-iq,SHA256SUMS}; every step is deterministic (the seed is in q4tiny.py), so a rerun gives the same files.
+# It writes DIR/{src,hf,gguf,oracle,oracle-q4k,oracle-q8,oracle-iq,oracle-nl,ref-q4k,ref-q8,ref-iq,ref-nl,SHA256SUMS}; every step is deterministic (the seed is in q4tiny.py), so a rerun gives the same files.
 set -eu
 dir=$(mkdir -p "$1" && cd "$1" && pwd)
 llama=$(cd "$2" && pwd)
@@ -40,6 +40,8 @@ quant() { # NAME EXPERT_TYPE
 }
 quant q4k q4_k
 quant q8 q8_0
+# nl: the q4k recipe with an IQ4_NL token_embd (Unsloth's UD-Q4_K_XL and others have one); the first matching pattern wins, so token_embd stands before the catch-all
+[ -f gguf/tiny-nl.gguf ] || "$llama/build/bin/llama-quantize" --pure --tensor-type '^token_embd=iq4_nl' --tensor-type "ffn_(gate|up|down)_exps=q4_k" --tensor-type '(weight)$=bf16' gguf/tiny-bf16.gguf gguf/tiny-nl.gguf Q4_K 2> gguf/quantize-nl.log
 # the low-bit mix of the routed experts (what DASLab's IQ3_XXS build does, on the tiny model's 9 expert blocks: every type of tools/tiny/iq_mix.txt appears: IQ3_S, IQ3_XXS,
 # IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M). The very low-bit types need an importance matrix: it is llama.cpp's own llama-imatrix on the tiny BF16 model over the text the tokenizer was
 # trained on (20 chunks of 512 tokens); the MTP block is not run by llama-imatrix, so its experts take IQ3_S, which needs none. sluice does not load this file yet (its expert
@@ -51,7 +53,7 @@ fi
 
 # 3. the oracle holding the quantized experts' values (the comparison of a quantized file: what remains is the runtime's own arithmetic)
 export LLAMA_GGUF_PY="$llama/gguf-py"
-for v in q4k q8 iq; do
+for v in q4k q8 iq nl; do
     [ -f "oracle-$v/stats.txt" ] || "$py" -I "$here/q4tiny.py" oracle "oracle-$v" --experts-from "gguf/tiny-$v.gguf"
 done
 
@@ -61,7 +63,7 @@ ref_mtp=${REF_MTP:-$repo/build/ref_mtp_q4}
 if [ -x "$ref_dump" ]; then
     mkdir -p bin
     g++ -O2 -std=c++17 "$repo/tools/idx_sets.cpp" -o bin/idx_sets
-    for v in q4k q8 iq; do
+    for v in q4k q8 iq nl; do
         mkdir -p "ref-$v"
         for c in $("$py" -I -c "import json;print(' '.join(c['name'] for c in json.load(open('oracle/meta.json'))['cases']))"); do
             ub=$("$py" -I -c "import json;print([c['ubatch'] for c in json.load(open('oracle/meta.json'))['cases'] if c['name']=='$c'][0])")
@@ -99,5 +101,5 @@ if [ -x "$ref_dump" ]; then
 fi
 
 # 5. checksums of what the tests read
-find hf gguf oracle oracle-q4k oracle-q8 oracle-iq ref-q4k ref-q8 ref-iq -type f \( -name '*.gguf' -o -name '*.safetensors' -o -name '*.logits' -o -name '*.layers' -o -name '*.experts' -o -name '*.ids' -o -name '*.sel' -o -name '*.mtp' -o -name 'picks-*.txt' -o -name 'tokenizer.json' -o -name 'config.json' -o -name 'meta.json' \) 2>/dev/null | sort | xargs sha256sum > SHA256SUMS
+find hf gguf oracle oracle-q4k oracle-q8 oracle-iq oracle-nl ref-q4k ref-q8 ref-iq ref-nl -type f \( -name '*.gguf' -o -name '*.safetensors' -o -name '*.logits' -o -name '*.layers' -o -name '*.experts' -o -name '*.ids' -o -name '*.sel' -o -name '*.mtp' -o -name 'picks-*.txt' -o -name 'tokenizer.json' -o -name 'config.json' -o -name 'meta.json' \) 2>/dev/null | sort | xargs sha256sum > SHA256SUMS
 echo "done: $dir ($(wc -l < SHA256SUMS) files listed in SHA256SUMS)"

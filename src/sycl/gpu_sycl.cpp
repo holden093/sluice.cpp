@@ -1697,7 +1697,7 @@ static void decode_rows_impl(model *m, const int *tokens, int n, int n_output) {
     if (m->gpu_keep > 0 && n >= SK_MM_MIN_N) die("gpu: a decode with rollback points of %d tokens (batch invariance needs fewer than %d)", n, SK_MM_MIN_N);
 
     // The embedding rows are decoded on the CPU into the residual (shared memory): the function the CPU path uses, so the rows are the CPU's to the bit for every type
-    // (Q8_0, Q5_K, BF16, F16, F32); 2,048 values a token are far less work than the read of the row, and a device decode would gain nothing.
+    // (Q8_0, Q5_K, BF16, IQ4_NL, F16, F32); 2,048 values a token are far less work than the read of the row, and a device decode would gain nothing.
     for (int t = 0; t < n; t++) {
         m->kv_tokens[pos0 + t] = tokens[t];
         model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);

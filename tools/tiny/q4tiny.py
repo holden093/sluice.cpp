@@ -510,8 +510,8 @@ def case_stats(name, ids, n_prompt, logits, hk, picks):
 
 
 def load_experts_from_gguf(model, mtp, path):
-    """Replaces the routed experts of the trunk and of the MTP block by the values of the quantized GGUF file (dequantized to float32): the oracle then computes with exactly
-    the weights the file holds, and what remains between it and a runtime is the runtime's own arithmetic (the activations' quantization, the order of the sums)."""
+    """Replaces the routed experts of the trunk and of the MTP block, and the token embedding when the file holds it quantized, by the values of the quantized GGUF file
+    (dequantized to float32): the oracle then computes with exactly the weights the file holds, and what remains between it and a runtime is the runtime's own arithmetic (the activations' quantization, the order of the sums)."""
     sys.path.insert(0, os.environ.get("LLAMA_GGUF_PY", ""))
     import gguf
     rd = gguf.GGUFReader(path)
@@ -530,6 +530,10 @@ def load_experts_from_gguf(model, mtp, path):
             gate, up, down = (deq("blk.%d.ffn_%s_exps.weight" % (il, k)) for k in ("gate", "up", "down"))
             ex.gate_up_proj.copy_(torch.cat([gate, up], dim=1))
             ex.down_proj.copy_(down)
+        embd = by["token_embd.weight"]
+        if embd.tensor_type.name == "IQ4_NL": # its own list: the experts' types alone choose the oracle's activation quantization
+            print("token_embd from", embd.tensor_type.name)
+            model.model.embed_tokens.weight.copy_(torch.from_numpy(np.array(gguf.dequantize(embd.data, embd.tensor_type), dtype=np.float32)))
     return sorted(types)
 
 

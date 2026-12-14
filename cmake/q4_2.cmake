@@ -20,4 +20,8 @@ if(EXISTS ${Q4_REF}/build/ggml/src/libggml-base.a AND EXISTS ${Q4_REF}/build/ggm
     target_compile_options(test_q4_types PRIVATE -UNDEBUG)
     target_link_libraries(test_q4_types PRIVATE sluicecore ${Q4_REF}/build/ggml/src/libggml.a ${Q4_REF}/build/ggml/src/libggml-cpu.a ${Q4_REF}/build/ggml/src/libggml-base.a -fopenmp -ldl -lstdc++)
     add_test(NAME q4_types COMMAND test_q4_types ${SLUICE_TEST_MODEL_QWEN4})
+    if(SLUICE_TEST_TINY_QWEN4)
+        add_test(NAME q4_tiny_embd COMMAND test_q4_types --embd ${SLUICE_TEST_TINY_QWEN4}/gguf/tiny-nl.gguf)
+        set_tests_properties(q4_tiny_embd PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 endif()

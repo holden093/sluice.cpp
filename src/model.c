@@ -135,8 +135,8 @@ const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
 // 1 when a GPU kernel set and the layer schedule fit the model; else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
     // The embedding rows are decoded by quant_decode_row on the CPU (gpu_sycl_embed): the types of the supported files and the plain ones. (T_F32 = 0: a model struct that was never loaded, in the kernel-set tests)
-    if (m->embd_type != T_Q8_0 && m->embd_type != T_F32 && m->embd_type != T_Q5_K && m->embd_type != T_BF16 && m->embd_type != T_F16) {
-        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not decode (it takes Q8_0, Q5_K, BF16, F16 and F32)", m->embd_type);
+    if (m->embd_type != T_Q8_0 && m->embd_type != T_F32 && m->embd_type != T_Q5_K && m->embd_type != T_BF16 && m->embd_type != T_F16 && m->embd_type != T_IQ4_NL) {
+        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not decode (it takes Q8_0, Q5_K, BF16, IQ4_NL, F16 and F32)", m->embd_type);
         return 0;
     }
     if (!sched_is_identity(m)) {
@@ -414,7 +414,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 
     char buf[128];
     const gguf_tensor *embd = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_TOKEN_EMBD));
-    if (embd->type != T_Q8_0 && embd->type != T_Q5_K && embd->type != T_BF16) die("%s: expected Q8_0, Q5_K or BF16, found type %u", buf, embd->type);
+    if (embd->type != T_Q8_0 && embd->type != T_Q5_K && embd->type != T_BF16 && embd->type != T_IQ4_NL) die("%s: expected Q8_0, Q5_K, BF16 or IQ4_NL, found type %u", buf, embd->type);
     m->embd_type = embd->type;
     m->n_vocab = (int)embd->ne[1];
     m->embd_fd = m->part_fd[embd->part];

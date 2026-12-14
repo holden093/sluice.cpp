@@ -1,7 +1,8 @@
 #!/bin/bash
 # Q4T: sluice on the tiny Qwen4 (docs/dev/testing.md, "Qwen4 tiny") against the PyTorch oracle (transformers' Qwen4MoeTextModel, float32) and llama.cpp's own run of the same
 # file, on the CPU: four token sequences (24 tokens, 44 just past the sparse limit of 35 tokens, 280 and 700), three quantized files (routed experts Q4_K and Q8_0, and the low-bit mix of the DASLab builds: IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M, Q4.12k-b1).
-# Usage: tests/test_q4_tiny.sh <tiny dir> <build dir> [q4k|q8|iq|all] [cases]   (cases: a subset of "s24 p44 x8 x20", default all four)
+# A fourth file, nl, is the q4k recipe with an IQ4_NL token_embd; `all` judges it when the set has it (a set made before it has not: the line says so).
+# Usage: tests/test_q4_tiny.sh <tiny dir> <build dir> [q4k|q8|iq|nl|all] [cases]   (cases: a subset of "s24 p44 x8 x20", default all four)
 #   Q4T_ENGINE=<binary> runs that binary instead of <build dir>/sluice (LP-B12: sluice_lp with SLUICE_TEST_LP_HYBRID=full, the sparse path of the GPU forward in the loop on the OpenCL CPU device)
 #   <tiny dir> is the output of tools/tiny/make_tiny.sh (-DSLUICE_TEST_TINY_QWEN4=<dir>); the test skips (77) without it.
 # Judged with tools/ref_compare.cpp by the rule of docs/dev/testing.md ("Qwen4 reference: noise floor and thresholds"): every layer (--cut 7: the tiny model has 8), the output
@@ -21,7 +22,12 @@ if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-q4k.
 fi
 tiny=$(cd "$tiny" && pwd)
 . "$here/isolate_config.sh"
-case $which in all) variants="q4k q8 iq" ;; q4k|q8|iq) variants=$which ;; *) echo "q4k, q8, iq or all"; exit 2 ;; esac
+case $which in
+    all) variants="q4k q8 iq"
+         if [ -f "$tiny/gguf/tiny-nl.gguf" ]; then variants="$variants nl"; else echo "q4_tiny (nl): skipped (no gguf/tiny-nl.gguf: the set predates it; tools/tiny/make_tiny.sh adds it)"; fi ;;
+    q4k|q8|iq|nl) variants=$which ;;
+    *) echo "q4k, q8, iq, nl or all"; exit 2 ;;
+esac
 work=$build/q4_tiny
 . "$here/clean_dumps.sh"
 fresh_dir "$build" "$work"
@@ -76,7 +82,11 @@ print(','.join([str(min(ub, n - i)) for i in range(0, n, ub)] + ['1'] * g))")
         noise=(--noise "$ref/$c")
         tight=()
         for k in r n; do [ -f "$ref/$c$k.logits" ] && noise+=(--noise "$ref/$c$k") && tight+=(--noise "$ref/$c$k"); done
-        if ! "$work/ref_compare" "$o" "$ora/$c" 1024 512 8 --streams 4 "${noise[@]}" --cut 7 --factor 2 --floor 1e-6 --margin 0.05 > "$o.cmp.log"; then
+        # rule 5(b), nl x8 only, factors set by measurement: near ties of the indexer's picks at layer 3, the first sparse layer, put the p1 (the 4th largest deviation of 312 tokens) of layers 3
+        # and 4 on a swapped block (4.24 and 3.87 times llama.cpp's worst noise; docs/dev/testing.md, "Qwen4 tiny"). Every other check of this run keeps 2.
+        allow=()
+        [ "$v $c" = "nl x8" ] && allow=(--allow "layer 3 p1 deviation=4.3" --allow "layer 4 p1 deviation=3.9")
+        if ! "$work/ref_compare" "$o" "$ora/$c" 1024 512 8 --streams 4 "${noise[@]}" --cut 7 --factor 2 --floor 1e-6 --margin 0.05 "${allow[@]}" > "$o.cmp.log"; then
             tail -30 "$o.cmp.log"; echo "q4_tiny ($v $c): FAIL"; fail=1; continue
         fi
         # 1b. the first three layers (before the first sparse layer) against llama.cpp itself, not the oracle: the two agree to 1e-7 there (layer 0 to 3e-15), the noise between llama.cpp's

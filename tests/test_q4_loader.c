@@ -841,6 +841,14 @@ int main(int argc, char **argv) {
         CHECK(rc == 1 && strstr(out, "per_layer_other.weight") && strstr(out, table), "a file with another tensor is refused: %d %s", rc, out);
     }
     broken("IQ4_NL output", (q4opts){.nl_output = 1}, NULL, "output.weight has weight type IQ4_NL (20)");
+    // an IQ4_NL token embedding (Unsloth's UD-Q4_K_XL and others) is accepted by the descriptor and by model_load, and the GPU backend takes its type
+    {
+        q4write(work, "nl_embd", &(q4opts){.nl_embd = 1}, path, NULL);
+        const int ok = checked(path, err, sizeof err);
+        CHECK(ok, "the descriptor refuses an IQ4_NL token embedding: %s", err);
+        const int rc = in_child(load_model, path, out, sizeof out);
+        CHECK(rc == 0 && !strstr(out, "token embedding has weight type"), "model_load with an IQ4_NL token embedding: %d %s", rc, out);
+    }
 
     // ---- the supported tables of the descriptor: the published sizes and sample hashes (docs/models/supported-files.md)
     {

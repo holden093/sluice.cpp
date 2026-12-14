@@ -2,6 +2,8 @@
 // Random rows quantized by ggml, and with a model path (the Qwen4 GGUF, both parts) real rows of token_embd (Q5_K), a Q5_K weight and the n-gram table (IQ4_NL, part 2).
 // What must be equal bit for bit: quant_decode_row against ggml's to_float, quant_input(Q5_K) against ggml's quantize_row_q8_K, quant_dot_for(Q5_K) against ggml_vec_dot_q5_K_q8_K.
 // Usage: test_q4_types [model part 1 .gguf]
+//        test_q4_types --embd <gguf with an IQ4_NL token_embd>: every row of it, read at the offset of the token's row, against ggml's dequantize_row_iq4_nl (the tiny Qwen4's nl file);
+//        exit 77 when the file is not there.
 #include "../src/gguf.h"
 #include "../src/quant.h"
 #include "../src/util.h"
@@ -117,8 +119,42 @@ static void real_rows(const char *path) {
     gguf_close(g);
 }
 
+static void embd_rows(const char *path) {
+    gguf *g = gguf_open(path);
+    const gguf_tensor *te = gguf_find_tensor(g, "token_embd.weight");
+    CHECK(te && te->type == T_IQ4_NL, "token_embd is IQ4_NL");
+    if (!te || te->type != T_IQ4_NL) return;
+    const int fd = open(gguf_part_path(g, te->part), O_RDONLY);
+    const int n = (int)te->ne[0];
+    const size_t rb = gguf_row_bytes(T_IQ4_NL, te->ne[0]);
+    CHECK(rb == ggml_row_size(GGML_TYPE_IQ4_NL, n), "gguf_row_bytes %zu, ggml %zu", rb, ggml_row_size(GGML_TYPE_IQ4_NL, n));
+    uint8_t *row = malloc(rb);
+    float *ref = malloc((size_t)n * 4), *mine = malloc((size_t)n * 4);
+    for (int64_t tok = 0; tok < te->ne[1]; tok++) {
+        read_at(fd, row, rb, (off_t)(te->offset + (uint64_t)tok * rb));
+        ggml_get_type_traits(GGML_TYPE_IQ4_NL)->to_float(row, ref, n); // dequantize_row_iq4_nl
+        quant_decode_row(T_IQ4_NL, row, mine, n);
+        CHECK(!memcmp(ref, mine, (size_t)n * 4), "token %lld: the embedding row differs from ggml's dequantize_row_iq4_nl", (long long)tok);
+    }
+    printf("q4_types: %lld embedding rows of %d values\n", (long long)te->ne[1], n);
+    free(ref);
+    free(mine);
+    free(row);
+    close(fd);
+    gguf_close(g);
+}
+
 int main(int argc, char **argv) {
     ggml_cpu_init();
+    if (argc > 2 && !strcmp(argv[1], "--embd")) {
+        if (access(argv[2], R_OK)) {
+            printf("no %s: skipped\n", argv[2]);
+            return 77;
+        }
+        embd_rows(argv[2]);
+        printf("q4_types: %d checks, %s\n", checks, failures ? "FAILED" : "PASS");
+        return failures != 0;
+    }
     random_rows();
     if (argc > 1) real_rows(argv[1]);
     printf("q4_types: %d checks, %s\n", checks, failures ? "FAILED" : "PASS");

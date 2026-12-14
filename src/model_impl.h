@@ -149,7 +149,7 @@ struct model {
     int *part_fd, n_part_fd; // one plain descriptor per file of the model: a resident tensor is read from its own part
     uint64_t embd_off;
     size_t embd_row;
-    uint32_t embd_type; // the type of token_embd (Q8_0 or, for qwen4exp, Q5_K or BF16): quant_decode_row
+    uint32_t embd_type; // the type of token_embd (Q8_0, Q5_K, BF16 or IQ4_NL; model_load's check is for every architecture, qwen4exp's descriptor has its own list): quant_decode_row
     uint32_t ple_type;  // the type of the n-gram table's rows (IQ4_NL, Q8_0 or BF16)
     uint32_t ple_conv_type; // the type of the n-gram conv weights (F16 or BF16): with BF16 the conv's inputs are rounded to BF16
 
