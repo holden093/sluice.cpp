@@ -1,0 +1,28 @@
+QHTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Transfer-Encoding: chunked
+Connection: close
+
+ba
+data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+10f
+data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\": "}}]},"finish_reason":null}]}
+
+
+e0
+data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/main.c\"}"}}]},"finish_reason":null}]}
+
+
+a3
+data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+
+e
+data: [DONE]
+
+
+0
+

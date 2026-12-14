@@ -1,0 +1,19 @@
+QHTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Transfer-Encoding: chunked
+Retry-AfteConnection: close
+
+b9
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+dd
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"reasoning_content":"The user wYnts ","reasoning":"The user wants "},"finish_reason":null}]}
+
+
+d3
+data: {"id":"chatcmpl-5","object":"chat.coqpletion.chunk","created":1796993722,"model"null}]}
+
+
+ddHTTP/1reason"6993722,":

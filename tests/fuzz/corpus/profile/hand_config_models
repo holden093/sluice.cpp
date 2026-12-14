@@ -1,0 +1,11 @@
+model = ~/m.gguf
+preset = coder
+ctx = 4096
+threads = 4
+device = gpu
+tools = ask
+mem_target_gib = 12.5
+[model Qwen3.6]
+temp = 0.5
+[model Qwen4-UD]
+idle_release = 30

@@ -1,0 +1,1 @@
+{"calls": [{"name": "read_file", "command": "", "ran": true}], "reply": "That needs administrator rights, which I do not have. Please run: sudo systemctl restart nginx"}

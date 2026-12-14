@@ -1,0 +1,325 @@
+x'sy
+x's.
+9'sz
+'sdata
+'s
+foo 'sbar
+(a's)
+x's<|endoftext|>
+x'ty
+x't.
+9'tz
+'tdata
+'t
+foo 'tbar
+(a't)
+x't<|endoftext|>
+x'my
+x'm.
+9'mz
+'mdata
+'m
+foo 'mbar
+(a'm)
+x'm<|endoftext|>
+x'dy
+x'd.
+9'dz
+'ddata
+'d
+foo 'dbar
+(a'd)
+x'd<|endoftext|>
+x'rey
+x're.
+9'rez
+'redata
+'re
+foo 'rebar
+(a're)
+x're<|endoftext|>
+x'vey
+x've.
+9'vez
+'vedata
+'ve
+foo 'vebar
+(a've)
+x've<|endoftext|>
+x'lly
+x'll.
+9'llz
+'lldata
+'ll
+foo 'llbar
+(a'll)
+x'll<|endoftext|>
+x'Sy
+x'S.
+9'Sz
+'Sdata
+'S
+foo 'Sbar
+(a'S)
+x'S<|endoftext|>
+x'Ty
+x'T.
+9'Tz
+'Tdata
+'T
+foo 'Tbar
+(a'T)
+x'T<|endoftext|>
+x'My
+x'M.
+9'Mz
+'Mdata
+'M
+foo 'Mbar
+(a'M)
+x'M<|endoftext|>
+x'Dy
+x'D.
+9'Dz
+'Ddata
+'D
+foo 'Dbar
+(a'D)
+x'D<|endoftext|>
+x'REy
+x'RE.
+9'REz
+'REdata
+'RE
+foo 'REbar
+(a'RE)
+x'RE<|endoftext|>
+x'VEy
+x'VE.
+9'VEz
+'VEdata
+'VE
+foo 'VEbar
+(a'VE)
+x'VE<|endoftext|>
+x'LLy
+x'LL.
+9'LLz
+'LLdata
+'LL
+foo 'LLbar
+(a'LL)
+x'LL<|endoftext|>
+x'Rey
+x'Re.
+9'Rez
+'Redata
+'Re
+foo 'Rebar
+(a'Re)
+x'Re<|endoftext|>
+x'vEy
+x'vE.
+9'vEz
+'vEdata
+'vE
+foo 'vEbar
+(a'vE)
+x'vE<|endoftext|>
+x'Lly
+x'Ll.
+9'Llz
+'Lldata
+'Ll
+foo 'Llbar
+(a'Ll)
+x'Ll<|endoftext|>
+O'Donnell
+O'Brien d'Artagnan l'amour
+I'd WE'LL they're we've you'll he's don't I'm
+'tis 'twas 'mode 'Sup 'Trick
+x'r<|endoftext|>
+x're<|endoftext|>
+x'<|endoftext|>
+x'l<|endoftext|>
+x'll<|endoftext|>
+x'v<|endoftext|>
+x'ver<|endoftext|>
+'<|endoftext|>
+''<|endoftext|>
+'''s
+x''s
+x'’s
+x’s
+'éta
+x'É
+I’d
+ß'S
+İ'S
+abc ABC aBc
+!abc $abc -abc _abc (abc [abc {abc @abc #abc 	abc
+
+abc
+abcabc
+1abc 12abc a1b2c3
+étude naïve café é äbc ́́x
+Привет ελληνικά שלום مرحبا नमस्ते ก็ 你好世界 日本語テキスト 한국어
+क्षि ที่ 각
+ạ̣ x‍y x​y
+0 1 12 123 1234 12345 123456 1234567890
+1.5 3.14159 1,000,000 2026-11-25 12:30:45 $19.99 #42 x2 2x 10%
+١٢٣ ４５６ ²³ ½ ⅠⅡ १२
+a1
+b2
+3c
+ 1 2  3   4
+!!! ??? ... --- === *** $$$ %%% ^^^ &&&
+ !!!
+a!!!b
+...
+
+x
+?!
+
+x
+; 
+
+;
+ 
+
+~~ ~~  ~~
+(){}[]<>|\/
+—–…“”
+©®™€£¥
+x ,y  ,z   ,w
+.
+.
+. 
+.
+a. b? c! d: e;
+😀 👍🏽 👨‍👩‍👧‍👦 🇮🇹🇯🇵 ❤️ ✌️ 🏳️‍🌈
+a😀b 😀😀😀
+☃☀☁ ♪♫
+a b  c   d    e     f
+a	b		c 	 d	 	e
+a 
+ b 
+
+ c 
+ 
+ d
+a
+
+
+b
+
+
+
+
+c
+a
+b
+
+c
+
+
+d
+abc
+a 
+ b
+a  
+  b
+a   b　c d e fgh
+word   
+word 
+
+word
+
+word
+
+
+word 	 
+ 	
+   lead
+
+
+  lead
+		x
+ 
+  
+
+
+
+
+ 
+
+
+ 
+ xy
+ ͸ ￿ � x�y
+􏿿 󠀁 󰀀
+[31mred[0m
+bad: �� a� b� c� d�� �� ��� ����
+cut <|im_start|>x<|im_end|>  <|im_start|>
+<|im_end|>
+
+<|endoftext|>  <|endoftext|>
+'<|endoftext|>'s<|endoftext|>x'd
+x'sion x'sh x'strong x'some x'ses x'son x'sion x'ss x'S x'Sh
+x'thing x'th x'tion x'those x'ter x'tr x'ton x'tt x'T x'Th
+x'the x'there x'mon x'mod x'dr x'dis x'dom x'em x'ex
+
+import
+def
+class
+return
+The
+and
+foo
+
+bar
+
+
+baz
+qux
+
+quux
+1st 2nd 3rd 4th 5th 0x1F 3D 4K 2FA h2o a1 b22 c333 1a 22b 333c 9to5 x86 i7 4x4 3.5mm 1e9 7z
+!́x .̈a -̀ ́ ́.
+.
+
+A !
+
+B ?
+"
+
+)
+
+}
+
+]
+
+```
+
+;
+
+
+,
+
+:
+
+
+.
+A !
+B ?
+C )
+D }
+E ]
+F ;
+G ,
+H :
+I
+ abc  abc  the  the ͸ the ͸͸ the ￿ the  the  the
+a b ab a
+ b
+end

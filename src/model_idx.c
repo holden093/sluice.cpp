@@ -5,10 +5,10 @@
 //   - a token's query heads are index_q_proj of its input, rms-normed per head with indexer.q_norm and rotated to its position;
 //   - the score of a block is sum over heads of max(q . pooled, 0) * (1 / sqrt(dim)), for the blocks complete before the token (the others are -inf);
 //   - the reference scores an array of n_pool = max(64, round_up(blocks + 1, 64)) entries (the blocks complete after the batch, padded; the invisible ones -inf) and
-//     takes the top min(n_pool, idx_top_blocks) of them with std::partial_sort; a pick whose score is -inf is dropped;
+//     takes the top min(n_pool, idx_top_blocks) of them; a pick whose score is -inf is dropped;
 //   - the attention reads the cells of the picked blocks and the cells of the token's own incomplete block (itself included), nothing else.
-// A token that sees no more blocks than the budget picks all of them: the dense scan. The tie rule is the one of std::partial_sort in libstdc++ (a heap of the
-// k best, the rest compared with its root), replicated here step by step: equal scores at the boundary of the selection keep the entry that algorithm keeps.
+// A token that sees no more blocks than the budget picks all of them: the dense scan. Equal scores at the boundary of the selection go to the lower block id
+// (model_topk.c), as on the GPU; the reference keeps what its std::partial_sort keeps, so the two can differ at an exact tie.
 #define _GNU_SOURCE
 #include "model_impl.h"
 #include "model_topk.h"
@@ -16,9 +16,12 @@
 #include "util.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+model_test_hooks_t model_test_hooks;
 
 int model_idx_pool_pad(int nblocks) {
     const int r = (nblocks + 1 + 63) / 64 * 64;
@@ -78,12 +81,23 @@ typedef struct {
     int pos0, n, nb_total, n_pool, c, top;
     int *count, **cells;
     int max_cells;
+    int layer;
+    FILE *scores_dump;  // SLUICE_TEST_DUMP_IDX_SCORES, or NULL
 } sel_ctx;
+
+static pthread_mutex_t scores_dump_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // The selection of one token, from its scores: the blocks below nv are visible.
 static void select_token(const sel_ctx *c, int t, const float *score_vis, float *scores, int *tmp) {
     const int nv = (c->pos0 + t + 1) / c->c;
     const int n_pool = c->n_pool;
+    if (c->scores_dump) {  // LP-B0 test hook: int32 layer, position, number of visible blocks, then their scores (float32, vec_dot order), one record per sparse token
+        const int head[3] = {c->layer, c->pos0 + t, nv};
+        pthread_mutex_lock(&scores_dump_lock);
+        fwrite(head, sizeof(int), 3, c->scores_dump);
+        fwrite(score_vis, sizeof(float), (size_t)nv, c->scores_dump);
+        pthread_mutex_unlock(&scores_dump_lock);
+    }
     memcpy(scores, score_vis, (size_t)nv * sizeof(float));
     for (int b = nv; b < n_pool; b++) scores[b] = -INFINITY;
     const int k = n_pool < c->top ? n_pool : c->top;
@@ -137,12 +151,9 @@ static void chunk_task(void *arg, int task, int thread) {
     model_idx_score(c->m, c->st, c->q + (size_t)cc->t * (size_t)c->m->idx_heads * (size_t)c->m->idx_dim, b0, b1, cc->vis + b0);
 }
 
-void model_idx_prepare(model *m, const layer *l, slot_state *st, const float *x, int n, int pos0, idx_sel *sel) {
-    const double t0 = now_sec();
-    const int D = m->idx_dim, H = m->idx_heads, C = m->idx_compress;
+int model_idx_keys(model *m, const layer *l, slot_state *st, const float *x, int n, int pos0) {
+    const int D = m->idx_dim, C = m->idx_compress;
     const size_t mark = m->arena_used;
-    sel->count = model_arena_alloc(m, (size_t)n * sizeof(int));
-    sel->cells = model_arena_alloc(m, (size_t)n * sizeof(int *));
 
     // 1. the raw keys of the batch, as the cache holds them (F16)
     float *kraw = model_arena_alloc(m, (size_t)n * (size_t)D * 4);
@@ -155,6 +166,17 @@ void model_idx_prepare(model *m, const layer *l, slot_state *st, const float *x,
     const int nb_total = (pos0 + n) / C;
     for (int b = first_new; b < nb_total; b++) pool_block(m, l, st, b);
     st->idx_pooled = nb_total;
+    m->arena_used = mark; // the raw keys of the batch are in the cache now
+    return nb_total;
+}
+
+void model_idx_prepare_q(model *m, const layer *l, slot_state *st, const float *x, const float *attn_q, int n, int pos0, idx_sel *sel) {
+    const double t0 = now_sec();
+    const int D = m->idx_dim, H = m->idx_heads, C = m->idx_compress;
+    const size_t mark = m->arena_used;
+    sel->count = model_arena_alloc(m, (size_t)n * sizeof(int));
+    sel->cells = model_arena_alloc(m, (size_t)n * sizeof(int *));
+    const int nb_total = model_idx_keys(m, l, st, x, n, pos0); // 1. the raw keys and 2. the pooled keys 
 
     // 3. the queries of the batch: per head rms norm and rotation
     int n_sparse = 0;
@@ -177,7 +199,10 @@ void model_idx_prepare(model *m, const layer *l, slot_state *st, const float *x,
         // 4. scores and selection of every sparse token
         const int n_pool = model_idx_pool_pad(nb_total);
         const int max_cells = m->idx_top_blocks * C + C - 1;
-        sel_ctx c = {m, st, q, pos0, n, nb_total, n_pool, C, m->idx_top_blocks, sel->count, sel->cells, max_cells};
+        // Test hook SLUICE_TEST_DUMP_IDX_SCORES=FILE (read once): the visible scores of every sparse token (see select_token), for the selection comparison of LP-B0.
+        static FILE *sdump = (FILE *)1;
+        if (sdump == (FILE *)1) sdump = getenv("SLUICE_TEST_DUMP_IDX_SCORES") ? fopen(getenv("SLUICE_TEST_DUMP_IDX_SCORES"), "wb") : NULL;
+        sel_ctx c = {m, st, q, pos0, n, nb_total, n_pool, C, m->idx_top_blocks, sel->count, sel->cells, max_cells, (int)(l - m->layers), sdump};
         for (int t = 0; t < n; t++)
             if ((pos0 + t + 1) / C > m->idx_top_blocks) sel->cells[t] = model_arena_alloc(m, (size_t)max_cells * sizeof(int));
         if (n >= m->n_threads) {
@@ -197,6 +222,7 @@ void model_idx_prepare(model *m, const layer *l, slot_state *st, const float *x,
             }
         }
     }
+    if (model_test_hooks.selected) model_test_hooks.selected(m, l, st, x, attn_q, n, pos0, sel);
     // Test hook SLUICE_TEST_DUMP_IDX=FILE (read once): for every sparse token, int32 layer, position, number of picked blocks, the blocks in ascending order
     // (tools/idx_sets.cpp compares them with the blocks the reference's scores pick).
     static FILE *dump = (FILE *)1;
@@ -214,3 +240,5 @@ void model_idx_prepare(model *m, const layer *l, slot_state *st, const float *x,
     (void)mark; // the arena stays: the rows of sel live until the layer's attention is done
     m->t.idx += now_sec() - t0;
 }
+
+void model_idx_prepare(model *m, const layer *l, slot_state *st, const float *x, int n, int pos0, idx_sel *sel) { model_idx_prepare_q(m, l, st, x, NULL, n, pos0, sel); }

@@ -1,0 +1,7 @@
+model=*
+ctx=8
+[model e]
+temp =4
+[model l]
+temp =1
+top_k= 1

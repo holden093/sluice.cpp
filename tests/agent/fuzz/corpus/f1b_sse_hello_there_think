@@ -1,0 +1,14 @@
+(data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"You "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"said: "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"hello "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{"content":"there"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1797004445,"model":"sluice","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

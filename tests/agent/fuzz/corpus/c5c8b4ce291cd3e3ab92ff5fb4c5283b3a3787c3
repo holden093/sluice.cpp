@@ -1,0 +1,16 @@
+QHTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Transfer-Encoding: chunked
+Connection: close
+
+ba
+data: {"id":"chatcmpl-39","object":"chat.completion.chunk","created":1796993722,"model":"sluice","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+
+3e8
+data: {"id":"chatcmpl-39","object":"csluice","choices":[{"index":0,"delta":{"content":"{\"messages\":1,\"reasot\":\"high\",\"enable_thinking\":-1,\"max_tokens\":0,\"stop\":[]\"tools\":[{\"type\":\"function\",\"function\":{\,name\":\"read_fi: [DONE]
+
+
+0
+

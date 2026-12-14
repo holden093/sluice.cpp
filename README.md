@@ -4,7 +4,7 @@ sluice is a C inference program for one model family: Qwen3.6-35B-A3B (GGUF arch
 
 What it is not:
 
-- It is a command-line tool. There is no server.
+- It is a command-line tool. The tree also holds `sluice-server` (the HTTP server; tested only with small models, on the CPU and on a stand-in for the GPU, not yet proven with a real model or a GPU) and `sluice-agent` (a coding agent that talks to a server); see the documentation below.
 - It runs two model architectures: `qwen35moe` (supported) and `qwen4exp` (in progress, [model pages](docs/models/README.md)). It refuses other models.
 - Nobody has tested it on other hardware than the laptop above (with the Arc 140V GPU). Other hardware can work.
 - llama.cpp is the test reference (a pinned checkout under `reference/`) and the source of the tables in `src/tables.c`. sluice never links it.
@@ -52,7 +52,7 @@ Conditions:
 ## Requirements
 
 - Linux. The expert cache uses `O_DIRECT` and `mlock2`.
-- An x86-64 CPU with AVX-VNNI-INT8, F16C and FMA. The build uses `-march=native`, so the binary runs only on CPUs like the one that built it.
+- An x86-64 CPU with AVX-VNNI-INT8, F16C and FMA. The build uses `-march=native` by default (CMake setting `SLUICE_MARCH`), so the binary runs only on CPUs like the one that built it.
 - For the default GPU path: a Level Zero GPU. The device code is built ahead of time for Lunar Lake / Xe2 (`SLUICE_SYCL_TARGET`). Without such a GPU, use `--cpu`.
 - Optional: Intel oneMKL (a faster BF16 matrix product; it helps prompts on Qwen4 files whose dense matrices are BF16, such as antirez's; used by default when installed; Intel Simplified Software License, not MIT; a build meant to serve third parties uses `-DSLUICE_ONEMKL=OFF`; [build](docs/dev/build.md#onemkl-optional), [licence](docs/dev/build.md#onemkl-licence)).
 - Build tools: CMake 3.20 or newer, gcc (C11), the Intel oneAPI DPC++ compiler `icpx` with its runtime and UMF (under `/opt/intel/oneapi`, or `-DSLUICE_ONEAPI_ROOT=<dir>`, or `icpx` on `PATH`), and the Level Zero loader and headers. Without oneAPI, configure with `-DSLUICE_SYCL=OFF` for a CPU-only build.
@@ -77,7 +77,8 @@ The [runbook](docs/runbook/tests.md) covers how to run them. [docs/dev/testing.m
 - [Models](docs/models/README.md): the supported model and the planned ones.
 - [Results](docs/results.md): the numbers that hold today, with their conditions.
 - [Plan](docs/plan.md): the goal and the decisions in force.
-- [Server API](docs/dev/server-api.md): the planned HTTP interface of the server (draft, not built yet).
+- [Server API](docs/dev/server-api.md): the HTTP interface of `sluice-server`, with what exists today and what is still planned.
+- [Running the server](docs/runbook/server.md), [server](docs/dev/server.md), [agent](docs/dev/agent.md) and [fuzzing](docs/dev/fuzzing.md): how to start `sluice-server`, and the notes on `sluice-server`, `sluice-agent` and the fuzz targets and tests.
 - [History](docs/history/): the plans and measurements of finished phases.
 - [AGENTS.md](AGENTS.md): the router and rules for contributors. It points to [docs/dev/](docs/dev/) for the notes on each part of the code.
 

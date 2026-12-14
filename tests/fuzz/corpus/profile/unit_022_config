@@ -1,0 +1,15 @@
+temp = 1.0
+top_k = 20
+top_p = 0.95
+min_p = 0
+draft_max = 0
+think = on
+chat.user_prefix = U\n
+stop_tokens = <a>
+[preset p]
+temp = 0.3
+top_p = 0.9
+draft_max = 1
+cache_mib = 8192
+[preset q]
+temp = 0.7

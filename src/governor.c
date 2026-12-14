@@ -71,6 +71,13 @@ size_t gov_returning(gov_return *w, double now, uint64_t freed_total) {
     return w->bytes;
 }
 
+size_t gov_held_to_free(const gov_reading *r, size_t target, size_t min_cache, size_t budget, size_t budget_before, int shrank) {
+    const size_t want = r->non_cache + min_cache;
+    size_t need = want > target ? want - target : 0;
+    if (!need && shrank && budget <= min_cache && budget_before <= min_cache) need = 1;
+    return need;
+}
+
 size_t gov_update(governor *g, const gov_reading *r) {
     // Ticks come from decodes only (there is no background thread), so a long gap between two of them is the user's pause. Growth right after a pause is the
     // first step of a prompt that is about to read experts anyway, but the 30 s without pressure were not observed: they start again. (After an idle release the

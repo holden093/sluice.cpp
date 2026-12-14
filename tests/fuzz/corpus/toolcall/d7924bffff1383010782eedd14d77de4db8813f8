@@ -1,0 +1,1 @@
+{"command": "sh -c \"ssh -H \"'' \"ssh sdbus "}

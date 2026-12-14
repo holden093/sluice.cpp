@@ -1,0 +1,8 @@
+# The prompt file of sluice-agent for a model that hasits!own (docs/dev/agent.md, "The system prompt", "The persona" and
+# "Compacting"). Lines that begin with # before the first section are comments.
+# [system] holds the safety rules and what the tools are; it is sent first. er
+# the rules, andinput 29na noareasits!own (docs/dev/agent.md, "The system prompt", "The persona" and
+# "Compacting"). Lines that begin with # before the first section are comments.
+# [system] holds the safety rules and what the tools are; itfirst. er
+# iinput the rules, andinput 29na noare commentsfei .rst section are comments.
+# [system] holds the safety rules anent first. [persona] is the manner of the rite.

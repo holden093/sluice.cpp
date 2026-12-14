@@ -13,7 +13,7 @@ The words that this page uses (expert cache, governor, idle release, preload, KV
 7. Leave `-b` at its default of 2048, unless you have measured a better value. A larger batch reads each expert once per batch. At `-c 131072`, `-b 2048` takes 0.88 GiB of GPU working memory, against 0.40 GiB at `-b 512`.
 8. Leave `-t` alone. The default is 4 threads when the GPU backend decodes (the 4 P-cores, `cpu0-3`; 8 threads were as fast in the E5.8 and E5.10 runs with a cache of 8192 MiB or the governor, and the E-cores stay free; the cache-miss reads run on separate reader threads that use all 8 cores, so a small cache does not need `-t 8` either) and 8 with `--cpu` or in a CPU-only build (all cores). `-t N` and the config key `threads` change it.
 9. For the package power cap and the cache size for daily use, see [Recommended settings](#recommended-settings-power-cap-and-cache-and-the-power-sweep).
-10. `--draft-p-min F` (default 0, as in llama.cpp) stops a draft below that top probability. Leave it at 0 unless you tune drafting. Keep `--draft-max` off unless you work on code only.
+10. `--draft-p-min F` (default 0, as in llama.cpp) stops a draft below that top probability. Leave it at 0 unless you tune drafting. Keep `--draft-max` off unless you work on code only. With `--draft-max N` every step drafts N tokens: the numbers of this chapter (+13 to 15% at `--draft-max 1` and the rest of item 9) were measured in that mode, which is the default. `--draft-cost on` (config key `draft_cost`) lets a cost model choose the depth of each step with N as its upper bound (it measures the verify batches and the head, drafts nothing when drafting does not pay, and one plain step in 64 refreshes its numbers; `--stats` prints what it measured). It is off for every model and preset until it has been measured on the GPU: it was run on the CPU with Qwen4 tiny only, so the figures above say nothing about it. The output is the same either way.
 
     The verify and rollback steps of drafting run on the GPU ([GPU backend](../dev/gpu-backend.md) explains how). Measured at an 8 GiB cache ([history](../history/2026-11-sycl/results.md), the section on MTP verify and rollback on the GPU):
 
@@ -63,6 +63,22 @@ In the order of importance:
 4. It keeps the pools that hold every expert of their layers at their full size, whatever the budget. This model has two odd-sized groups of 3 layers. The other pools share what is left.
 
 `--stats` shows the effect: `governor N calls (X ms in all), M ticks read the system (Y ms in all), K resizes of the cache` and `pools 0: A of B slots 1: 512 of 512 slots (all) ...`.
+
+## Restore points of the server
+
+The server keeps the state of the conversation at the end of each message ("restore points"), so that a client that goes back in the conversation does not make the model read the history again. One point of Qwen4 holds about 63 MiB at the default context of 32768 (about 67 MiB at 1,048,576; computed from the model's dimensions, not yet measured; the formula is in [the server's page](../dev/server.md#the-real-engine)). The key `restore_points_mib`, or the flag `--restore-points-mib` of [`sluice-server`](server.md) (default 512), limits the bytes of all points: with the default the server keeps about 8.
+
+Without the governor (the CPU build, `--cache-mib`, or `--mem-target-gib 0`) the points are paid for by the expert cache when the server starts: it loads the cache with `cache_mib - restore_points_mib` (with the default profile 8192 - 512 = 7680 MiB), so the points never sit on top of the cache. When `cache_mib` is too small for the smallest cache plus the points, the cache stays at its smallest size, the points get what is left (possibly nothing) and the log says so. With the governor the points are part of the process memory that the governor keeps at the target (next section). A budget of 0, or one that is smaller than one point, gives no points and every turn starts from the start. The status shows `restore_points` (count, bytes, budget, bytes of one point).
+
+## Memory in the server
+
+[`sluice-server`](server.md) does what `--tui` does with the memory, with the same flags, config keys and defaults:
+
+- **The governor.** On the GPU, without `--cache-mib` and `--mem-target-gib`, it is on with the target of the interactive modes ([The default](#the-default-in-the-interactive-modes)); the CPU build runs it only with `--mem-target-gib`. It looks at the memory between the layers of a forward pass, and at the end of every turn. It does not look while no request runs, as `--tui` does not while you type.
+- **What it takes, in this order.** First the expert cache, down to its smallest size (`--idle-floor-mib`, or the experts of one layer for each pool). Then restore points: the oldest after the first go first, the first one (the system prompt and the tools) last. It takes points when the target cannot hold the smallest cache and all of them, and, under memory pressure with the cache already at its smallest, at least one at each further step. The cache never goes below its smallest size. A turn that asks for a point that is gone starts from the start; it is slower, and its answer is the same. The log says `memory governor: dropped N restore points`.
+- **Idle release.** After `--idle-release` seconds without a request (default 300, 0 never) the expert cache is given back. The next request starts the regrow while it is tokenized, and its first forward pass waits for the rest: at most the time of one regrow (about 1.2 to 1.5 s for 8 GiB on the GPU, measured with `sluice`, [What it costs](#what-it-costs)). The restore points stay.
+- **Start small and preload** (GPU): as in `--tui` (`--grow-background`, `--preload-hot`).
+- **What you see.** `GET /v1/sluice/status` has `expert_cache` (size, target, phase, the last actions), `restore_points` and, with the governor, `governor` (target, smallest cache, shrink and grow steps, points dropped).
 
 ## Idle release
 

@@ -1,0 +1,3 @@
+model = /m/model.gguf
+cache_mib = 4096
+ctx = 4096

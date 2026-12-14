@@ -1,0 +1,8 @@
+HTTP/1.0 200 OK
+Server: BaseHTTP/0.6 Python/3.12.15
+Date: Mon, 07 Dec 2026 22:14:36 GMT
+Content-Type: application/json
+Content-Length: 872
+Connection: close
+
+{"id": "chatcmpl-408a3095c02f41a3aedc540f", "object": "chat.completion", "created": 1796681675, "model": "inkling-2-mini-gsq-rco-iq3_s", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello!", "reasoning_content": "The user asks for one short greeting. Need answer concise. Need final only. Ensure one short greeting. Could say \"Hello!\" That's one short greeting. No extra."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 22, "completion_tokens": 50, "total_tokens": 72, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 43}}, "timings": {"cache_n": 0, "prompt_n": 22, "prompt_ms": 163.3, "prompt_per_token_ms": 7.423, "prompt_per_second": 134.7, "predicted_n": 50, "predicted_ms": 504.5, "predicted_per_token_ms": 10.09, "predicted_per_second": 99.1, "draft_n": 43, "draft_n_accepted": 40}}

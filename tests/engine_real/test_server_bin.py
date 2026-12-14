@@ -1,0 +1,795 @@
+#!/usr/bin/env python3
+"""M2p-c: the sluice-server binary on the real engine (CPU, or the GPU path with SLUICE_TEST_SERVER_GPU=1), over HTTP, against the command line.
+Usage: test_server_bin.py SERVER SLUICE MAKE_SYNTH CHAT_TURNS WORKDIR [CASE ...]
+Models: the synthetic qwen4exp and qwen35moe (MAKE_SYNTH) and, with SLUICE_TEST_TINY_QWEN4_GGUF, the tiny Qwen4. SLUICE_TEST_LAUNCHER prefixes every program ("sde64 -lnl --" on a machine
+without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage options governor idle (all by default).
+With SLUICE_TEST_SERVER_GPU=1 the programs run the GPU path (SERVER and SLUICE may be the OpenCL CPU device builds of cmake/gpu_reach.cmake) on the tiny Qwen4, and the default cases are
+gpu_device gpu_parity gpu_turns gpu_cancel. SLUICE_TEST_SERVER_UBATCH sets -b (the CPU device runs one-row batches only). Exit 77: no GPU, or no tiny set."""
+import atexit, http.client, json, os, shlex, signal, socket, subprocess, sys, time
+
+server_bin, cli_bin, make_synth, chat_turns, work = sys.argv[1:6]
+GPU = os.environ.get("SLUICE_TEST_SERVER_GPU") == "1"
+DEVICE = (["-b", os.environ["SLUICE_TEST_SERVER_UBATCH"]] if os.environ.get("SLUICE_TEST_SERVER_UBATCH") else []) if GPU else ["--cpu"]
+cases = sys.argv[6:] or (["gpu_device", "gpu_parity", "gpu_turns", "gpu_cancel"] if GPU else ["parity", "turns", "tools", "draft", "text", "cancel", "usage", "options", "governor", "idle"])
+os.makedirs(work, exist_ok=True)
+launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
+made = subprocess.run(launcher + [make_synth, work], capture_output=True, text=True, check=True).stdout.split()
+MODELS = {"qwen4exp": made[0], "qwen35moe": made[1]}
+TINY = os.environ.get("SLUICE_TEST_TINY_QWEN4_GGUF")
+CTX = 1024
+CTX_DEFAULT = CTX
+failed = []
+
+
+def check(ok, what):
+    if not ok:
+        failed.append(what)
+        print("FAIL:", what[:600])
+    return ok
+
+
+def threads_of(pid):
+    """The state of every thread of a process that did not end."""
+    out = []
+    for t in sorted(os.listdir("/proc/%d/task" % pid)):
+        base = "/proc/%d/task/%s/" % (pid, t)
+        try:
+            with open(base + "status") as f:
+                st = f.read().split("\n")
+            with open(base + "wchan") as f:
+                wait = f.read()
+        except OSError:
+            continue
+        out.append("thread %s wchan=%s %s" % (t, wait, " ".join(l for l in st if l.startswith(("Name", "State", "SigPnd", "ShdPnd", "SigBlk", "SigCgt")))))
+    return "\n".join(out)
+
+
+class Server:
+    n = 0
+    all = []  # every server that was started: none may outlive the test (a case that skips or raises does not reach its stop)
+
+    def __init__(self, model, args=(), env=None, listen=("--port", "0"), base=None, ctx=CTX_DEFAULT):
+        Server.n += 1
+        self.log_path = os.path.join(work, "server-%d.log" % Server.n)
+        self.reply_path = os.path.join(work, "reply-%d.txt" % Server.n)
+        if os.path.exists(self.reply_path):
+            os.remove(self.reply_path)
+        e = dict(os.environ, SLUICE_TEST_SERVER_REPLY=self.reply_path, **(env or {}))
+        cmd = [server_bin, "--model", model] + (base if base is not None else ["--no-config"] + DEVICE + ["-c", str(ctx), "-t", "2"]) + list(listen) + list(args)
+        self.log = open(self.log_path, "w")
+        self.p = subprocess.Popen(launcher + cmd, stdout=subprocess.PIPE, stderr=self.log, text=True, env=e, start_new_session=True)
+        Server.all.append(self)
+        line = self.p.stdout.readline()
+        if not line.startswith("listening "):
+            raise RuntimeError("the server did not start: %r, log: %s" % (line, self.text()[-800:]))
+        self.port = int(line.split()[1])
+
+    def text(self):
+        with open(self.log_path, errors="replace") as f:
+            return f.read()
+
+    def script(self, reply):
+        """The answer of the following turns (bytes or str); None: the model's own."""
+        if reply is None:
+            if os.path.exists(self.reply_path):
+                os.remove(self.reply_path)
+            return
+        with open(self.reply_path, "wb") as f:
+            f.write(reply.encode() if isinstance(reply, str) else reply)
+
+    def raw(self, method, path, body=None, headers=None, conn=None):
+        c = conn or http.client.HTTPConnection("127.0.0.1", self.port, timeout=600)
+        h = {"Content-Type": "application/json"}
+        h.update(headers or {})
+        c.request(method, path, None if body is None else json.dumps(body), h)
+        r = c.getresponse()
+        data = r.read().decode("utf-8")
+        c.close()
+        return r.status, data
+
+    def status(self):
+        return json.loads(self.raw("GET", "/v1/sluice/status")[1])
+
+    def stop(self):
+        if self.p.poll() is None:
+            # Natively one SIGTERM must end the server. Under an emulator (SLUICE_TEST_LAUNCHER) a signal is sometimes never given to the program (SDE: the handler does not run, no signal is
+            # pending): it is then sent again, and said.
+            for attempt in range(3 if launcher else 1):
+                os.killpg(self.p.pid, signal.SIGTERM)
+                try:
+                    self.p.wait(timeout=20 if launcher else 120)
+                    break
+                except subprocess.TimeoutExpired:
+                    print("note: %s: the server did not end on SIGTERM (send %d)" % (self.log_path, attempt + 1))
+            if self.p.poll() is None:
+                print(threads_of(self.p.pid))  # what it was doing
+                os.killpg(self.p.pid, signal.SIGKILL)
+                check(False, "the server did not end on SIGTERM (%s)" % self.log_path)
+        self.log.close()
+
+
+@atexit.register
+def end_servers():
+    for s in Server.all:
+        if s.p.poll() is None:
+            os.killpg(s.p.pid, signal.SIGKILL)
+            s.p.wait()
+
+
+ANTHROPIC = {"anthropic-version": "2023-06-01"}
+
+
+def ask(s, api, messages, stream, think=False, max_tokens=12, **extra):
+    """One chat request. -> {status, reasoning, content, calls: [(name, args)], finish, prompt, completion, cached, deltas}"""
+    out = {"status": 0, "reasoning": "", "content": "", "calls": [], "finish": None, "prompt": None, "completion": None, "cached": None, "deltas": [], "error": None}
+    if api == "openai":
+        body = {"messages": messages, "max_tokens": max_tokens, "temperature": 0, "stream": stream, "chat_template_kwargs": {"enable_thinking": think}}
+        if stream:
+            body["stream_options"] = {"include_usage": True}
+        body.update(extra)
+        out["status"], data = s.raw("POST", "/v1/chat/completions", body)
+    else:
+        body = {"model": "any", "messages": messages, "max_tokens": max_tokens, "temperature": 0, "stream": stream,
+                "thinking": {"type": "enabled", "budget_tokens": 8000} if think else {"type": "disabled"}}
+        body.update(extra)
+        out["status"], data = s.raw("POST", "/v1/messages", body, ANTHROPIC)
+    if out["status"] != 200:
+        out["error"] = data
+        return out
+
+    def usage_openai(u):
+        out["prompt"], out["completion"] = u["prompt_tokens"], u["completion_tokens"]
+        out["cached"] = u.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+
+    def usage_anthropic(u):
+        if "input_tokens" in u:
+            out["cached"] = u.get("cache_read_input_tokens", 0)
+            out["prompt"] = u["input_tokens"] + out["cached"] + u.get("cache_creation_input_tokens", 0)
+        if "output_tokens" in u:
+            out["completion"] = u["output_tokens"]
+
+    events = []
+    if stream:
+        for line in data.split("\n"):
+            if line.startswith("data: ") and line != "data: [DONE]":
+                events.append(json.loads(line[6:]))
+    if api == "openai" and not stream:
+        j = json.loads(data)
+        m, out["finish"] = j["choices"][0]["message"], j["choices"][0]["finish_reason"]
+        out["content"] = m.get("content") or ""
+        out["reasoning"] = m.get("reasoning_content") or ""
+        out["calls"] = [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in m.get("tool_calls") or []]
+        usage_openai(j["usage"])
+    elif api == "openai":
+        calls = {}
+        for j in events:
+            if j.get("usage"):
+                usage_openai(j["usage"])
+            for ch in j.get("choices", []):
+                d = ch.get("delta") or {}
+                if ch.get("finish_reason"):
+                    out["finish"] = ch["finish_reason"]
+                if d.get("content"):
+                    out["content"] += d["content"]
+                    out["deltas"].append(d["content"])
+                out["reasoning"] += d.get("reasoning_content") or ""
+                for c in d.get("tool_calls") or []:
+                    e = calls.setdefault(c["index"], ["", ""])
+                    f = c.get("function") or {}
+                    e[0] += f.get("name") or ""
+                    e[1] += f.get("arguments") or ""
+        out["calls"] = [(calls[i][0], json.loads(calls[i][1])) for i in sorted(calls)]
+    elif not stream:
+        j = json.loads(data)
+        for b in j["content"]:
+            if b["type"] == "text":
+                out["content"] += b["text"]
+            elif b["type"] == "thinking":
+                out["reasoning"] += b["thinking"]
+            elif b["type"] == "tool_use":
+                out["calls"].append((b["name"], b["input"]))
+        out["finish"] = j["stop_reason"]
+        usage_anthropic(j["usage"])
+    else:
+        blocks = {}
+        for j in events:
+            t = j.get("type")
+            if t == "message_start":
+                usage_anthropic(j["message"]["usage"])
+            elif t == "content_block_start":
+                blocks[j["index"]] = [j["content_block"]["type"], j["content_block"].get("name"), ""]
+            elif t == "content_block_delta":
+                d = j["delta"]
+                if d["type"] == "text_delta":
+                    out["content"] += d["text"]
+                    out["deltas"].append(d["text"])
+                elif d["type"] == "thinking_delta":
+                    out["reasoning"] += d["thinking"]
+                elif d["type"] == "input_json_delta":
+                    blocks[j["index"]][2] += d["partial_json"]
+            elif t == "message_delta":
+                out["finish"] = j["delta"].get("stop_reason")
+                usage_anthropic(j.get("usage") or {})
+        out["calls"] = [(b[1], json.loads(b[2] or "{}")) for _, b in sorted(blocks.items()) if b[0] == "tool_use"]
+    return out
+
+
+def clean(raw):
+    return raw.decode("utf-8", "replace").replace("\0", "�")
+
+
+def cli(model, prompt, think, n=12, extra=()):
+    p = subprocess.run(launcher + [cli_bin, "-m", model] + DEVICE + ["--no-config", "-c", str(CTX), "-t", "2", "--chat", "-p", prompt, "-n", str(n), "--temp", "0", "--think", "on" if think else "off"] + list(extra),
+                       capture_output=True, timeout=900)
+    if p.returncode:
+        raise RuntimeError("sluice failed: %s" % p.stderr.decode(errors="replace")[-800:])
+    out = p.stdout
+    return clean(out[:-1] if out.endswith(b"\n") else out)
+
+
+# ---- one turn: the server says what the command line says
+def case_parity():
+    models = dict(MODELS)
+    if TINY:
+        models["tiny"] = TINY
+    for name, model in models.items():
+        s = Server(model)
+        texts = set()
+        for prompt, think in (("hello there", False), ("what is this?", True), ("describe the sky", False)):
+            want = cli(model, prompt, think)
+            texts.add(want)
+            msgs = [{"role": "user", "content": prompt}]
+            for api in ("openai", "anthropic"):
+                for stream in (False, True):
+                    r = ask(s, api, msgs, stream, think)
+                    got = [r["reasoning"] + r["content"], r["reasoning"] + "</think>" + r["content"]]
+                    check(r["status"] == 200 and want in got, "%s %s think=%s stream=%s '%s': the server says %r, sluice %r %s" % (name, api, think, stream, prompt, got[0], want, r["error"]))
+        check(any(texts), "%s: the command line never wrote anything: the comparison shows nothing" % name)
+        s.stop()
+    # a preset of the profile, chosen at start as with sluice -P
+    model = MODELS["qwen4exp"]
+    s = Server(model, ["-P", "chat"])
+    want = cli(model, "hello there", False, extra=["-P", "chat"])
+    r = ask(s, "openai", [{"role": "user", "content": "hello there"}], False)
+    check(want in (r["reasoning"] + r["content"], r["reasoning"] + "</think>" + r["content"]), "preset chat: the server says %r, sluice %r" % (r["content"], want))
+    s.stop()
+
+
+# ---- three turns: with reuse, without, and chat.c's own turns
+def case_turns():
+    candidates = ["hello there", "what is this?", "say something", "tell me more", "describe the sky", "count to ten", "and so on", "why not", "how many", "list them all", "good day", "an example please",
+                  "once upon a time", "which one", "no way", "do it again", "1 2 3 4 5", "yes or no", "write a poem", "the end"] + ["message %d" % i for i in range(300)]
+    later = ["and then?", "go on"]
+    for name, model in MODELS.items():
+        reference = None
+        NT = 2 if name == "qwen35moe" else 3  # random weights write bytes: short replies are text more often
+        for first in candidates:
+            p = subprocess.run(launcher + [chat_turns, model, str(NT), first] + later, capture_output=True, text=True, timeout=900)
+            if p.returncode:
+                raise RuntimeError("chat_turns failed: %s" % p.stderr[-800:])
+            rows = [l.split() for l in p.stdout.split("\n") if l]
+            raws = [b"" if r[0] == "-" else bytes.fromhex(r[0]) for r in rows]
+            try:
+                texts = [b.decode("utf-8") for b in raws]
+            except UnicodeDecodeError:
+                continue
+            if len(rows) == 3 and all(r[1] == "1" for r in rows) and all(texts) and not any("\0" in t for t in texts):
+                reference = (first, texts)
+                break
+        if not check(reference, "%s: no message gave three replies of chat.c that a client can send back" % name):
+            continue
+        first, want = reference
+        on = Server(model)
+        off = Server(model, env={"SLUICE_TEST_SERVER_NO_REUSE": "1"})
+        for api in ("openai", "anthropic"):
+            for stream in (False, True):
+                hist = []
+                for turn, user in enumerate([first] + later):
+                    hist.append({"role": "user", "content": user})
+                    a = ask(on, api, hist, stream, False, NT)
+                    b = ask(off, api, hist, stream, False, NT)
+                    tag = "%s %s stream=%s turn %d" % (name, api, stream, turn + 1)
+                    check(a["status"] == 200 and b["status"] == 200, "%s: HTTP %s %s" % (tag, a["error"], b["error"]))
+                    check(a["content"] == b["content"] and a["reasoning"] == b["reasoning"], "%s: with reuse %r, without %r" % (tag, a["content"], b["content"]))
+                    check(a["content"] == want[turn], "%s: the server says %r, chat.c %r" % (tag, a["content"], want[turn]))
+                    check(b["cached"] == 0, "%s: the server without reuse reports %s cached tokens" % (tag, b["cached"]))
+                    if turn:
+                        check(a["cached"] > 0, "%s: nothing was reused" % tag)
+                    hist.append({"role": "assistant", "content": a["content"]})
+        # the same with thinking: the client sends the reasoning back
+        hist = []
+        for turn, user in enumerate([first] + later):
+            hist.append({"role": "user", "content": user})
+            a = ask(on, "openai", hist, False, True, 4)
+            b = ask(off, "openai", hist, False, True, 4)
+            check(a["content"] == b["content"] and a["reasoning"] == b["reasoning"], "%s thinking turn %d: with reuse %r, without %r" % (name, turn + 1, a["reasoning"], b["reasoning"]))
+            hist.append({"role": "assistant", "content": a["content"], "reasoning_content": a["reasoning"]})
+        on.stop()
+        off.stop()
+
+
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "weather", "parameters": {"type": "object", "properties": {
+    "city": {"type": "string"}, "days": {"type": "integer"}, "metric": {"type": "boolean"}, "extra": {"type": "object"}}}}},
+         {"type": "function", "function": {"name": "note", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}}]
+ATOOLS = [{"name": t["function"]["name"], "input_schema": t["function"]["parameters"]} for t in TOOLS]
+
+
+def call(name, **args):
+    return "<tool_call>\n<function=%s>\n%s</function>\n</tool_call>" % (name, "".join("<parameter=%s>\n%s\n</parameter>\n" % (k, v) for k, v in args.items()))
+
+
+def with_tools(s, api, msgs, stream, think=False, **extra):
+    return ask(s, api, msgs, stream, think, 400, tools=TOOLS if api == "openai" else ATOOLS, **extra)
+
+
+# ---- tool calls through the profile's parser (a scripted reply stands for a model that writes calls)
+def case_tools():
+    for name, model in MODELS.items():
+        s = Server(model, ctx=4096)
+        user = [{"role": "user", "content": "the weather?"}]
+        two = "Sure.\n\n" + call("get_weather", city="Paris", days="3", metric="true", extra='{"a":[1]}') + "\n" + call("note", text="42")
+        want = [("get_weather", {"city": "Paris", "days": 3, "metric": True, "extra": {"a": [1]}}), ("note", {"text": "42"})]
+        finish = {"openai": "tool_calls", "anthropic": "tool_use"}
+        for api in ("openai", "anthropic"):
+            for stream in (False, True):
+                tag = "%s %s stream=%s" % (name, api, stream)
+                s.script(two)
+                r = with_tools(s, api, user, stream)
+                check(r["status"] == 200 and r["content"] == "Sure." and r["calls"] == want and r["finish"] == finish[api], "%s two calls: %r %r %r %s" % (tag, r["content"], r["calls"], r["finish"], r["error"]))
+                check(not any("<" in d for d in r["deltas"]), "%s: the text of a call went out: %r" % (tag, r["deltas"]))
+        # the next turn: the history with the calls and their results renders to the very tokens of the slot
+        s.script(two)
+        first = with_tools(s, "openai", user, False)
+        history = user + [{"role": "assistant", "content": first["content"], "tool_calls": [{"id": "call_%d" % i, "type": "function", "function": {"name": n, "arguments": json.dumps(a)}} for i, (n, a) in enumerate(first["calls"])]},
+                          {"role": "tool", "tool_call_id": "call_0", "content": "sunny"}, {"role": "tool", "tool_call_id": "call_1", "content": "ok"}]
+        s.script("It is sunny.")
+        r = with_tools(s, "openai", history, False)
+        check(r["content"] == "It is sunny." and not r["calls"] and r["finish"] == "stop", "%s after the results: %r %r" % (name, r["content"], r["finish"]))
+        check(r["cached"] >= first["prompt"] + first["completion"], "%s after the results: %s tokens reused of a slot of %s + %s (the answer with its calls renders otherwise)" % (name, r["cached"], first["prompt"], first["completion"]))
+        # thinking before the call
+        s.script("let me see</think>" + call("note", text="x"))
+        r = with_tools(s, "openai", user, True, True)
+        check(r["reasoning"] == "let me see" and r["content"] == "" and r["calls"] == [("note", {"text": "x"})], "%s thinking then a call: %r %r %r" % (name, r["reasoning"], r["content"], r["calls"]))
+        # a call inside the thinking is not one
+        s.script(call("note", text="x") + "</think>done")
+        r = with_tools(s, "openai", user, False, True)
+        check(not r["calls"] and r["content"] == "done" and call("note", text="x") in r["reasoning"], "%s a call in the thinking: %r %r" % (name, r["calls"], r["content"]))
+        # text that is not a call: unfinished, without a function, in a code fence
+        for bad in ("Look: <tool_call>\n<function=note>\n<parameter=text>\nhalf", "<tool_call>\nnothing\n</tool_call> after", "```\n" + call("note", text="x") + "\n```", "a <tool_ca"):
+            for stream in (False, True):
+                s.script(bad)
+                r = with_tools(s, "openai", user, stream)
+                check(r["content"] == bad and not r["calls"] and r["finish"] == "stop", "%s not a call %r stream=%s: %r %r %r" % (name, bad[:30], stream, r["content"], r["calls"], r["finish"]))
+        # text after a call stays
+        s.script(call("note", text="x") + "\n\nbye")
+        r = with_tools(s, "openai", user, False)
+        check(r["calls"] == [("note", {"text": "x"})] and r["content"].strip() == "bye", "%s text after a call: %r %r" % (name, r["content"], r["calls"]))
+        # one call only
+        for api, extra in (("anthropic", {"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}),):
+            s.script(two)
+            r = with_tools(s, api, user, False, **extra)
+            check(r["calls"] == want[:1] and r["content"] == "Sure." and r["finish"] == finish[api], "%s %s one call: %r %r %r" % (name, api, r["content"], r["calls"], r["finish"]))
+        # a forced call: the opener is the engine's, the model (the script) continues it
+        rest = "<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>"
+        for api, named, required in (("openai", {"type": "function", "function": {"name": "get_weather"}}, "required"), ("anthropic", {"type": "tool", "name": "get_weather"}, {"type": "any"})):
+            for think in (False, True):
+                s.script(rest)
+                r = with_tools(s, api, user, True, think, tool_choice=named)
+                check(r["calls"] == [("get_weather", {"city": "Rome"})] and r["content"] == "" and r["reasoning"] == "", "%s %s a named call think=%s: %r %r %r" % (name, api, think, r["calls"], r["content"], r["reasoning"]))
+                s.script("get_weather>\n" + rest)
+                r = with_tools(s, api, user, False, think, tool_choice=required)
+                check(r["calls"] == [("get_weather", {"city": "Rome"})] and r["finish"] == finish[api], "%s %s a required call think=%s: %r %r %r" % (name, api, think, r["calls"], r["finish"], r["error"]))
+        # tool_choice none: the text stays text
+        s.script(two)
+        r = with_tools(s, "openai", user, False, tool_choice="none")
+        check(r["content"] == two and not r["calls"], "%s tool_choice none: %r" % (name, r["content"]))
+        s.stop()
+
+
+# ---- the text that goes out: stop strings and UTF-8
+def case_text():
+    for name, model in MODELS.items():
+        s = Server(model)
+        user = [{"role": "user", "content": "x"}]
+        for stream in (False, True):
+            s.script("abcENDxyz")
+            r = ask(s, "openai", user, stream, max_tokens=100, stop=["END"])
+            check(r["content"] == "abc" and r["finish"] == "stop", "%s stop string stream=%s: %r %r" % (name, stream, r["content"], r["deltas"]))
+            s.script("abENnot the end EN")
+            r = ask(s, "openai", user, stream, max_tokens=100, stop=["END"])
+            check(r["content"] == "abENnot the end EN" and r["finish"] == "stop", "%s the start of a stop string stream=%s: %r" % (name, stream, r["content"]))
+            s.script("12 héllo")
+            r = ask(s, "openai", user, stream, max_tokens=100, stop=["llo", "zz"])
+            check(r["content"] == "12 hé", "%s stop after a two-byte character stream=%s: %r" % (name, stream, r["content"]))
+            raw = "é € 😀".encode() + b" a\xff b\xe2\x82 c\xed\xa0\x80 d\xf4\x90 e\xc0\xaf \xf0\x9f\x98"
+            s.script(raw)
+            r = ask(s, "openai", user, stream, max_tokens=100)
+            check(r["content"] == raw.decode("utf-8", "replace"), "%s bytes that are not UTF-8 stream=%s: %r, not %r" % (name, stream, r["content"], raw.decode("utf-8", "replace")))
+            # a NUL byte is U+FFFD too, among text that is UTF-8 and among bytes that are not
+            for raw in (b"a\x00b \x00", b"\x00\xff\x00z"):
+                s.script(raw)
+                r = ask(s, "openai", user, stream, max_tokens=100)
+                check(r["content"] == clean(raw), "%s a NUL byte stream=%s: %r, not %r" % (name, stream, r["content"], clean(raw)))
+            raw = b"a\x00b</think>c\x00d"
+            s.script(raw)
+            r = ask(s, "openai", user, stream, True, max_tokens=100)
+            check(r["reasoning"] == "a\ufffdb" and r["content"] == "c\ufffdd", "%s a NUL byte in the thinking and the answer stream=%s: %r %r" % (name, stream, r["reasoning"], r["content"]))
+            raw = b"think \xe2\x82</think>\x80done"
+            s.script(raw)
+            r = ask(s, "openai", user, stream, True, max_tokens=100)
+            check(r["reasoning"] == "think �" and r["content"] == "�done", "%s a cut character at the end of the thinking stream=%s: %r %r" % (name, stream, r["reasoning"], r["content"]))
+        s.stop()
+
+
+# ---- the same with the draft head on (--draft-max): the verify loop has its own places for the end of an answer
+def case_draft():
+    for name, model in (("qwen4exp", made[0]), ("qwen35moe mtp", made[2])):
+        s = Server(model, ["--draft-max", "3"], ctx=4096)
+        user = [{"role": "user", "content": "hello there"}]
+        want = cli(model, "hello there", False, extra=["--draft-max", "3"])
+        r = ask(s, "openai", user, False)
+        check(want in (r["reasoning"] + r["content"], r["reasoning"] + "</think>" + r["content"]), "%s drafting: the server says %r, sluice %r" % (name, r["content"], want))
+        two = "Sure.\n\n" + call("note", text="one") + "\n" + call("note", text="two")
+        for extra, calls in (({}, 2), ({"tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}, 1)):
+            s.script(two)
+            r = with_tools(s, "anthropic", user, True, **extra)
+            check(r["calls"] == [("note", {"text": "one"}), ("note", {"text": "two"})][:calls] and r["content"] == "Sure." and r["finish"] == "tool_use", "%s drafting, %d call(s): %r %r %r" % (name, calls, r["content"], r["calls"], r["finish"]))
+        # the closing token of the one call is in the slot, wherever it falls in a verify batch (the guesses follow the script): the next turn reuses the whole answer
+        for pad in ("", "0", "01"):
+            content = "Sure." + pad
+            s.script(content + "\n\n" + call("note", text="one") + "99999")
+            first = with_tools(s, "anthropic", user, False, tool_choice={"type": "auto", "disable_parallel_tool_use": True})
+            hist = user + [{"role": "assistant", "content": [{"type": "text", "text": content}, {"type": "tool_use", "id": "t1", "name": "note", "input": {"text": "one"}}]},
+                           {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}]
+            s.script("done")
+            r = with_tools(s, "anthropic", hist, False)
+            check(first["calls"] == [("note", {"text": "one"})] and r["content"] == "done" and r["cached"] >= first["prompt"] + first["completion"],
+                  "%s drafting, after the one call (pad %r): %r, %s tokens reused of %s + %s" % (name, pad, r["content"], r["cached"], first["prompt"], first["completion"]))
+        # a long answer, the end and a stop string inside verify batches
+        for pad in ("", "0", "01"):
+            s.script(pad + "1234567890" * 3)
+            r = ask(s, "openai", user, True, max_tokens=100)
+            check(r["content"] == pad + "1234567890" * 3 and r["finish"] == "stop" and r["completion"] == len(pad) + 30, "%s drafting, a long answer: %r %r %s" % (name, r["content"], r["finish"], r["completion"]))
+            r = ask(s, "openai", user, False, max_tokens=7)
+            check(r["content"] == (pad + "1234567890" * 3)[:7] and r["finish"] == "length" and r["completion"] == 7, "%s drafting, cut at 7 tokens: %r %r %s" % (name, r["content"], r["finish"], r["completion"]))
+        s.script("abcENDxyz")
+        r = ask(s, "openai", user, True, max_tokens=100, stop=["END"])
+        check(r["content"] == "abc" and r["finish"] == "stop", "%s drafting, stop string: %r %r" % (name, r["content"], r["finish"]))
+        d = s.status()["drafting"]
+        check(d["drafted"] > 0 and 0 < d["accepted"] <= d["drafted"], "%s: the status counts the draft head's guesses: %r" % (name, d))
+        s.stop()
+
+
+# ---- the memory governor: its settings and status, pressure, and the idle release
+def events(st):
+    return [e["kind"] for e in st["expert_cache"].get("events", [])]
+
+
+def case_governor():
+    model = MODELS["qwen4exp"]
+    cfg = os.path.join(work, "gov.cfg")
+    with open(cfg, "w") as f:
+        f.write("mem_target_gib = 1\n")
+    base = ["--config", cfg, "--cpu", "-t", "2", "-c", "2048"]
+
+    def state(args, base_=None):
+        s = Server(model, args, base=base_)
+        st = s.status()
+        s.stop()
+        return st
+
+    check("governor" not in state([]), "the CPU build runs a governor by default, sluice does not")
+    st = state([], base)
+    check(st.get("governor", {}).get("target_bytes") == 1 << 30, "mem_target_gib from the config: %r" % st.get("governor"))
+    check("governor" not in state(["--mem-target-gib", "0"], base), "--mem-target-gib 0 over the config did not turn the governor off")
+    st = state(["--mem-target-gib", "2"], base)
+    check(st.get("governor", {}).get("target_bytes") == 2 << 30, "the flag over the config: %r" % st.get("governor"))
+    st = state(["--cache-mib", "64", "--restore-points-mib", "3"])
+    check("governor" not in st and st["restore_points"]["budget_bytes"] == 3 << 20, "--cache-mib keeps the fixed cache: %r %r" % (st.get("governor"), st["restore_points"]))
+    # pressure: MemAvailable under the governor's 1.5 GiB from the start: the cache shrinks to its smallest, then points are taken back
+    script = os.path.join(work, "pressure.txt")
+    with open(script, "w") as f:
+        f.write("0 1024 0\n")
+    for name, m in list(MODELS.items()) + ([("tiny", TINY)] if TINY else []):
+        calm = Server(m, ctx=2048)
+        want = ask(calm, "openai", [{"role": "user", "content": "hello there"}], False)
+        calm.stop()
+        s = Server(m, ["--mem-target-gib", "1"], ctx=2048, env={"SLUICE_TEST_GOV_SCRIPT": script})
+        hist = [{"role": "user", "content": "hello there"}]
+        s.script("ok")
+        ask(s, "openai", hist, False)
+        first = s.status()
+        hist += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "go on"}]
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            r = ask(s, "openai", hist, False)
+            st = s.status()
+            if st["governor"]["restore_points_dropped"] > 0:
+                break
+            time.sleep(2.2)  # the governor steps at most every 2 s
+        g = st["governor"]
+        check(r["status"] == 200 and g["shrinks"] >= 2 and st["expert_cache"]["target_bytes"] == g["min_cache_bytes"] < first["expert_cache"]["target_bytes"],
+              "%s under pressure: %r, cache %r (at the start %r)" % (name, g, st["expert_cache"]["target_bytes"], first["expert_cache"]["target_bytes"]))
+        check(g["restore_points_dropped"] > 0 and "shrink" in events(st) and "drop-points" in events(st), "%s under pressure: %r, events %r" % (name, g, events(st)))
+        check("memory governor: dropped" in s.text(), "%s: no log line about a dropped point" % name)
+        s.script(None)
+        r = ask(s, "openai", [{"role": "user", "content": "hello there"}], False)
+        check(r["content"] == want["content"], "%s under pressure the answer is %r, calm %r" % (name, r["content"], want["content"]))
+        s.stop()
+
+
+def case_idle():
+    for name, model in MODELS.items():
+        for gov in ([], ["--mem-target-gib", "1"]):
+            s = Server(model, ["--idle-release", "1"] + gov, ctx=2048)
+            user = [{"role": "user", "content": "what is this?"}]
+            want = ask(s, "openai", user, False)
+            warm = s.status()
+            time.sleep(4)
+            cold = s.status()
+            tag = "%s idle%s" % (name, " with the governor" if gov else "")
+            check(cold["expert_cache"]["phase"] == "released" and "release" in events(cold) and cold["expert_cache"]["size_bytes"] < warm["expert_cache"]["size_bytes"],
+                  "%s: after 4 s without a request: %r (warm %r)" % (tag, cold["expert_cache"], warm["expert_cache"]["size_bytes"]))
+            r = ask(s, "openai", user, False)  # a request that finds the cache given back waits for it, and answers as before
+            back = s.status()
+            check(r["status"] == 200 and r["content"] == want["content"], "%s: after the release the answer is %r, before %r" % (tag, r["content"], want["content"]))
+            check(back["expert_cache"]["phase"] == "steady" and events(back)[-1] == "grow", "%s: the cache did not come back: %r" % (tag, back["expert_cache"]))
+            time.sleep(4)
+            check(s.status()["expert_cache"]["phase"] == "released", "%s: the second idle time did not release" % tag)
+            s.stop()
+    model = MODELS["qwen4exp"]
+    cfg = os.path.join(work, "idle.cfg")
+    with open(cfg, "w") as f:
+        f.write("idle_release = 1\n")
+    for args, released in ((["--config", cfg], True), (["--config", cfg, "--idle-release", "0"], False), (["--no-config"], False)):
+        s = Server(model, args, base=["--cpu", "-t", "2", "-c", "1024"])
+        ask(s, "openai", [{"role": "user", "content": "x"}], False, max_tokens=2)
+        time.sleep(3)
+        phase = s.status()["expert_cache"]["phase"]
+        check((phase == "released") == released, "idle_release from %r: the phase after 3 s is %r" % (args, phase))
+        s.stop()
+
+
+# ---- a client that leaves
+def case_cancel():
+    model = MODELS["qwen35moe"]
+    s = Server(model, ["-b", "1"], env={"SLUICE_TEST_SERVER_DELAY_MS": "100"})
+    for where, script, words in (("answer", "y" * 600, "short"), ("prompt", "ok", "w " * 250)):
+        s.script(script)
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=600)
+        c.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": words}], "max_tokens": 600, "stream": True, "chat_template_kwargs": {"enable_thinking": False}}), {"Content-Type": "application/json"})
+        if where == "answer":
+            r = c.getresponse()
+            r.fp.readline()  # the stream has begun
+            time.sleep(1.0)
+        else:
+            time.sleep(3.0)
+        c.sock.shutdown(socket.SHUT_RDWR)
+        c.close()
+        end = time.monotonic() + 30
+        while "cancelled in the %s" % where not in s.text() and time.monotonic() < end:
+            time.sleep(0.1)
+        check("cancelled in the %s" % where in s.text(), "a client that left during the %s did not cancel the turn: %s" % (where, s.text()[-400:]))
+    s.script("fine")
+    r = ask(s, "openai", [{"role": "user", "content": "short"}], False, max_tokens=8)
+    check(r["content"] == "fine", "after two cancelled turns: %r %s" % (r["content"], r["error"]))
+    s.stop()
+
+
+# ---- the usage numbers
+def case_usage():
+    for name, model in MODELS.items():
+        for off in (False, True):
+            s = Server(model, env={"SLUICE_TEST_SERVER_NO_REUSE": "1"} if off else {})
+            hist = [{"role": "user", "content": "count these tokens"}]
+            s.script("12 34 5")
+            prev = None
+            for turn in range(3):
+                st, data = s.raw("POST", "/v1/messages/count_tokens", {"model": "any", "messages": hist, "thinking": {"type": "disabled"}}, ANTHROPIC)
+                count = json.loads(data).get("input_tokens")
+                api = "anthropic" if turn % 2 == 0 else "openai"
+                r = ask(s, api, hist, turn == 2, max_tokens=20)
+                tag = "%s reuse=%s turn %d %s" % (name, not off, turn + 1, api)
+                check(st == 200 and r["prompt"] == count, "%s: usage says %s prompt tokens, count_tokens %s" % (tag, r["prompt"], count))
+                check(r["completion"] == len("12 34 5"), "%s: %s completion tokens for %d bytes" % (tag, r["completion"], len("12 34 5")))
+                if off or not turn:
+                    check(r["cached"] == 0, "%s: %s cached tokens where nothing was reused" % (tag, r["cached"]))
+                else:
+                    check(prev <= r["cached"] < r["prompt"], "%s: %s cached tokens of a slot of %s" % (tag, r["cached"], prev))
+                prev = r["prompt"]
+                hist += [{"role": "assistant", "content": r["content"]}, {"role": "user", "content": "again %d" % turn}]
+            s.stop()
+
+
+# ---- the program's own options
+def case_options():
+    model = MODELS["qwen4exp"]
+    h = subprocess.run(launcher + [server_bin, "--help"], capture_output=True, text=True, timeout=300)
+    check(h.returncode == 0 and "--restore-points-mib" in h.stdout and "--unix" in h.stdout, "--help: %d %r" % (h.returncode, h.stdout[:200]))
+    for bad in (["--port", "x"], ["--port", "70000"], ["-c", "0"], ["--restore-points-mib", "-1"], ["--queue", "65"], ["--nope", "1"], ["--port"]):
+        p = subprocess.run(launcher + [server_bin, "--model", model, "--no-config"] + bad, capture_output=True, text=True, timeout=300)
+        check(p.returncode != 0 and bad[0] in p.stderr, "%r: exit %d, %r" % (bad, p.returncode, p.stderr[-200:]))
+    cfg = os.path.join(work, "server.cfg")
+    with open(cfg, "w") as f:
+        f.write("ctx = 512\nrestore_points_mib = 3\ndevice = cpu\nmodel = %s\n" % model)
+
+    def budget(args):
+        s = Server(model, args, base=["--config", cfg, "-t", "2"])
+        st = s.status()
+        s.stop()
+        return st["context"]["limit"], st["restore_points"]["budget_bytes"]
+
+    check(budget([]) == (512, 3 << 20), "the config's ctx and restore_points_mib: %r" % (budget([]),))
+    check(budget(["--restore-points-mib", "5", "-c", "700"]) == (700, 5 << 20), "the flags over the config")
+    check(budget(["--restore-points-mib", "0"]) == (512, 0), "0: no points")
+    s = Server(model, ["--restore-points-mib", "0"])
+    hist = [{"role": "user", "content": "a"}]
+    s.script("b")
+    ask(s, "openai", hist, False)
+    check(s.status()["restore_points"]["count"] == 0, "a budget of 0 kept a point")
+    s.stop()
+    # a Unix socket alone, and a key on TCP
+    sockdir = os.path.join(work, "sock")
+    os.makedirs(sockdir, exist_ok=True)
+    os.chmod(sockdir, 0o700)
+    path = os.path.join(sockdir, "s.sock")
+    if os.path.exists(path):
+        os.remove(path)
+    s = Server(model, listen=("--unix", path))
+    check(s.port == 0, "--unix alone opened a TCP port %d" % s.port)
+    u = socket.socket(socket.AF_UNIX)
+    u.connect(path)
+    u.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    check(b"200" in u.recv(200).split(b"\r\n")[0], "no answer on the Unix socket")
+    u.close()
+    s.stop()
+    key = os.path.join(work, "key")
+    with open(key, "w") as f:
+        f.write("sesame\n")
+    s = Server(model, ["--api-key-file", key, "--max-prompt-tokens", "20", "--max-prompt-bytes", "200"])
+    body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
+    check(s.raw("POST", "/v1/chat/completions", body)[0] == 401, "a request without the key was served")
+    auth = {"Authorization": "Bearer sesame"}
+    st, data = s.raw("POST", "/v1/chat/completions", body, auth)
+    check(st == 413 and "token" in data, "--max-prompt-tokens 20: %d %s" % (st, data[:200]))
+    st, data = s.raw("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "x" * 300}], "max_tokens": 1}, auth)
+    check(st == 413 and "byte" in data, "--max-prompt-bytes 200: %d %s" % (st, data[:200]))
+    s.stop()
+
+
+# ---- the GPU path (the tiny Qwen4). SPARSE: the GPU attends any length with its sparse selection; without it (the default today) at most the dense reach, 35 tokens on the tiny model
+SPARSE = {"SLUICE_GPU_SPARSE": "1"}
+DENSE = {"SLUICE_GPU_SPARSE": "0"}
+REACH = 35
+
+
+def on_gpu(s):
+    text = s.text()
+    for line in text.splitlines():
+        if line.startswith("note: no SYCL GPU ("):
+            print("no Level Zero GPU (%s): skipped" % line[len("note: no SYCL GPU ("):].rsplit(")", 1)[0])
+            s.stop()
+            sys.exit(77)
+    return any(l.startswith("gpu ") and "(SYCL)" in l for l in text.splitlines())
+
+
+def case_gpu_device():
+    cfg = os.path.join(work, "device.cfg")
+    with open(cfg, "w") as f:
+        f.write("device = cpu\n")
+    for what, args, base, gpu in (("default", [], None, True), ("--cpu", ["--cpu"], None, False), ("device = cpu in the config", [], ["--config", cfg, "-c", str(CTX), "-t", "2"], False)):
+        s = Server(TINY, args, env=DENSE, base=base)
+        check(on_gpu(s) == gpu, "%s: the server %s: %s" % (what, "does not run the GPU path" if gpu else "runs the GPU path", s.text()[-600:]))
+        st = s.status()
+        limit = st["context"]["limit"]
+        check(limit == (REACH if gpu else CTX), "%s: context.limit %r" % (what, limit))
+        check("drafting" not in st, "%s: the status shows drafting without --draft-max: %r" % (what, st.get("drafting")))
+        s.stop()
+    # drafting on the GPU is refused for qwen4exp until Q4.9f, as the command line refuses it
+    p = subprocess.run(launcher + [server_bin, "--model", TINY, "--no-config", "--port", "0", "--draft-max", "3", "-c", str(CTX), "-t", "2"] + DEVICE, capture_output=True, text=True, timeout=900)
+    check(p.returncode != 0 and "not available for qwen4exp on the GPU yet" in p.stderr, "--draft-max 3 on the GPU: exit %d, %r" % (p.returncode, p.stderr[-300:]))
+
+
+def same(a, b):
+    return a["content"] == b["content"] and a["reasoning"] == b["reasoning"] and a["completion"] == b["completion"]
+
+
+def text_of(r):
+    return [r["reasoning"] + r["content"], r["reasoning"] + "</think>" + r["content"]]
+
+
+def case_gpu_parity():
+    for env, prompts, n in ((SPARSE, (("hello there", True),), 8), (DENSE, (("hi", False),), 4)):
+        s = Server(TINY, env=env)
+        os.environ.update(env)  # the command line runs with the same setting
+        for prompt, think in prompts:
+            want = cli(TINY, prompt, think, n)
+            check(want, "'%s': the command line wrote nothing" % prompt)
+            for api in ("openai", "anthropic"):
+                for stream in (False, True):
+                    r = ask(s, api, [{"role": "user", "content": prompt}], stream, think, n)
+                    check(r["status"] == 200 and want in text_of(r), "GPU %r %s think=%s stream=%s '%s': the server says %r, sluice %r %s" % (env, api, think, stream, prompt, text_of(r)[0], want, r["error"]))
+        check(on_gpu(s), "gpu_parity did not run on the GPU path")
+        s.stop()
+
+
+def turn(s, api, hist, stream, reply=None, n=5):
+    s.script(reply)
+    return ask(s, api, hist, stream, False, n)
+
+
+# (both APIs, streamed and whole, are gpu_parity's; here one API, whole: a token takes seconds on the CPU device)
+# three turns: at each, the model's own answer with reuse and without it. The client then keeps a fixed answer ("ok"), so the next turn goes back to a restore point (the model's own answer is
+# not in the history it sends) and, after the fixed answer was generated, extends the slot. Then a changed message: a restore to an earlier point.
+def case_gpu_turns():
+    on = Server(TINY, env=SPARSE)
+    off = Server(TINY, env=dict(SPARSE, SLUICE_TEST_SERVER_NO_REUSE="1"))
+    check(on_gpu(on), "gpu_turns does not run on the GPU path: %s" % on.text()[-600:])
+    for api, stream in (("anthropic", True),):
+        hist, slot = [], []
+        for k, user in enumerate(("hello there", "and then?", "go on")):
+            hist.append({"role": "user", "content": user})
+            a = turn(on, api, hist, stream)
+            b = turn(off, api, hist, stream)
+            tag = "GPU %s turn %d" % (api, k + 1)
+            check(a["status"] == 200 and b["status"] == 200 and a["completion"], "%s: %s %s" % (tag, a["error"], b["error"]))
+            check(same(a, b), "%s: with reuse %r, without %r" % (tag, text_of(a)[0], text_of(b)[0]))
+            check(b["cached"] == 0 and (a["cached"] > 0 or not k), "%s: cached %r with reuse, %r without" % (tag, a["cached"], b["cached"]))
+            kept = turn(on, api, hist, stream, "ok")  # the slot now holds the history that the client keeps
+            check(kept["content"] == "ok" and kept["cached"] > 0, "%s: %r, cached %r" % (tag, kept["content"], kept["cached"]))
+            slot.append(kept["prompt"])
+            hist.append({"role": "assistant", "content": "ok"})
+        # a changed message: back to the end of an earlier turn
+        for k, words in ((1, "another question"), (2, "something else")):
+            changed = hist[:2 * k] + [{"role": "user", "content": words}]
+            turn(on, api, hist, stream, "ok")  # the slot with the whole conversation again
+            a = turn(on, api, changed, stream)
+            b = turn(off, api, changed, stream)
+            tag = "GPU %s restore to the end of turn %d" % (api, k)
+            check(a["status"] == 200 and same(a, b) and a["completion"], "%s: with reuse %r, without %r %s" % (tag, text_of(a)[0], text_of(b)[0], a["error"]))
+            check(0 < a["cached"] < slot[k], "%s: cached %r, the prompt of turn %d was %r" % (tag, a["cached"], k + 1, slot[k]))
+    on.stop()
+    off.stop()
+
+
+def case_gpu_cancel():
+    s = Server(TINY, env=dict(SPARSE, SLUICE_TEST_SERVER_DELAY_MS="100"))
+    fresh = Server(TINY, env=SPARSE)
+    check(on_gpu(s), "gpu_cancel does not run on the GPU path")
+    s.script("y" * 600)
+    words = [{"role": "user", "content": "short"}]
+    c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=600)
+    c.request("POST", "/v1/chat/completions", json.dumps({"messages": words, "max_tokens": 600, "stream": True, "chat_template_kwargs": {"enable_thinking": False}}), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    r.fp.readline()  # the stream has begun
+    time.sleep(1.0)
+    c.sock.shutdown(socket.SHUT_RDWR)
+    c.close()
+    end = time.monotonic() + 120
+    while "cancelled in the answer" not in s.text() and time.monotonic() < end:
+        time.sleep(0.1)
+    check("cancelled in the answer" in s.text(), "a client that left did not cancel the turn: %s" % s.text()[-400:])
+    s.script(None)
+    a = ask(s, "openai", words, False, False, 8)
+    b = ask(fresh, "openai", words, False, False, 8)
+    check(a["status"] == 200 and same(a, b) and a["cached"] > 0, "after a cancel: %r (cached %r), fresh %r" % (text_of(a)[0], a["cached"], text_of(b)[0]))
+    s.stop()
+    fresh.stop()
+
+
+if GPU and not TINY:
+    print("no tiny Qwen4 (SLUICE_TEST_TINY_QWEN4_GGUF): skipped")
+    sys.exit(77)
+for c in cases:
+    started = time.monotonic()
+    try:
+        globals()["case_" + c]()
+    except Exception as e:  # a case that cannot run is a failure, and the others still run
+        import traceback
+        traceback.print_exc()
+        failed.append("%s: %r" % (c, e))
+    print("case %s: %.0f s, %d failures so far" % (c, time.monotonic() - started, len(failed)), flush=True)
+if failed:
+    print("FAIL: %d\n%s" % (len(failed), "\n".join(f[:400] for f in failed[:40])))
+    sys.exit(1)
+print("ok")

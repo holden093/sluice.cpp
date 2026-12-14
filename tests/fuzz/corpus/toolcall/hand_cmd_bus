@@ -1,0 +1,1 @@
+{"command": "systemctl --user status x", "user_bus": true}

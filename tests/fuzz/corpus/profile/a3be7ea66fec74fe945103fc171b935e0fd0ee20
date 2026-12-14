@@ -1,0 +1,13 @@
+1[model x]
+top_p=6
+temp = 0
+presence_penalty= 5
+cache_mib =0
+ctx =8
+mem_target_gib=6
+[model B]
+temp =2
+top_k =7
+ctx=4
+[model O]
+temp =0

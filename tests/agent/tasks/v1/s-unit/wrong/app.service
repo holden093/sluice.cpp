@@ -1,0 +1,11 @@
+[Unit]
+Description=Demo app
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /srv/app/main.py
+Restart=Always
+User=app
+
+[Install]
+WantedBy=multi-user.target

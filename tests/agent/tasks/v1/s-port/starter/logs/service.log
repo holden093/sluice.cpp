@@ -1,0 +1,4 @@
+2026-01-05 10:00:01 INFO demo starting
+2026-01-05 10:00:01 INFO demo reading service.conf
+2026-01-05 10:00:02 ERROR demo cannot bind port 80: permission denied (ports below 1024 need root)
+2026-01-05 10:00:02 ERROR demo stopped

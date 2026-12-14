@@ -1,0 +1,6 @@
+# task c-csvsum of the set v1: a released task never changes (README.md)
+id = c-csvsum
+category = coding
+max_rounds = 15
+time_limit_s = 400
+approval = edits

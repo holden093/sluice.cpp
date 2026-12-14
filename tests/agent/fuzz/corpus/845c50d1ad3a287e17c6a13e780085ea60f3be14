@@ -1,0 +1,5 @@
+data: {"id":"chatcmpl-2","object":"chat.completion.chunk","created":1796706472,"model":"sluice","choices":[{"index":0,"choices":[{"index":0,"dehta":{"reasoning_content":"The user wants ","reasoning":"The user wants "},"fanishmd":1796706417960647,"OKfinisa76nput-#honisat^!-ratmd":17967064179670647,"created":-7967064720647,"OKfinisaisatedd":-796706470009E0000000000000000000000000000000000000000000,"at=d":17967.0000000020647,"OKfinisatnisatc!-ratmd":17967064179670647,"created":-796701E22,"modeo=n":9955555555555550000000000000000000000001E22,"mxdeled":1796900000000000000001E22,"moheled":17969900000000001E22,"modeled":179699064179670647,"created":-796706470009E0000000000000000000000000000000000000000000,"at=d":17967.0000000000200000000000019,"0at=d":17967000000000000000000000000,"at=d":17967.00000000000000000022,"modeled":179699064179670647,"created":-796706470009E00000000l]a":{"content":"Here "},"finrsh_reason":null}],"usage":null}
+
+data:à{"id":"chatcmpl-2","obtotal_tokens":1
+data: [DONE]
+

@@ -8,7 +8,7 @@
 // What this test cannot see: a pooled key of the indexer left stale by a rollback. Pooled keys only rank the blocks the attention reads, and a stale block of 4 cells rarely
 // changes which blocks make the cut, so check 3 passes with such a fault (shown by the Q4.7 mutant). q4_idx guards it: it compares the pooled keys themselves after a rollback
 // with those of a fresh run.
-// usage: test_q4_rollback MODEL_PART1 ORACLE_DIR
+// usage: test_q4_rollback MODEL_PART1 ORACLE_DIR [IDS_FILE PRE]   (default p8k.ids and 4000; with other values a model with a smaller context: PRE + 208 ids are read)
 #define _GNU_SOURCE
 #include "../src/model.h"
 #include "../src/util.h"
@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PRE 4000
+static int PRE = 4000; // tests/test_q4_rollback_tiny.sh: the tiny model has 700 prompt tokens and a sparse limit of 35 tokens, so 480
 #define NB 64
 static int checks, failures;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); failures++; } } while (0)
@@ -53,17 +53,20 @@ static void decode_logits(model *m, const int *tok, int n, int keep, float *out)
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) { fprintf(stderr, "usage: test_q4_rollback MODEL ORACLE_DIR\n"); return 2; }
+    if (argc != 3 && argc != 5) { fprintf(stderr, "usage: test_q4_rollback MODEL ORACLE_DIR [IDS_FILE PRE]\n"); return 2; }
     char path[700];
-    snprintf(path, sizeof path, "%s/p8k.ids", argv[2]);
+    snprintf(path, sizeof path, "%s/%s", argv[2], argc == 5 ? argv[3] : "p8k.ids");
+    if (argc == 5) PRE = atoi(argv[4]);
+    if (PRE < 64 || PRE > 4000) { fprintf(stderr, "PRE %d is out of 64..4000\n", PRE); return 2; }
     FILE *f = fopen(path, "r");
     if (!f) die("open %s", path);
     int ids[4300], n_ids = 0;
     while (n_ids < 4300 && fscanf(f, "%d", &ids[n_ids]) == 1) n_ids++;
     fclose(f);
+    if (n_ids < PRE + 208) die("%s has %d ids, PRE %d needs %d", path, n_ids, PRE, PRE + 208);
 
     gguf *g = gguf_open(argv[1]);
-    model_params mp = {.n_ctx = 4400, .n_ubatch = 512, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .mtp = 1, .draft_max = 4};
+    model_params mp = {.n_ctx = PRE + 400, .n_ubatch = 512, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .mtp = 1, .draft_max = 4};
     model *m = model_load(argv[1], g, &mp);
     const size_t V = (size_t)model_n_vocab(m);
     for (int i = 0; i < PRE; i += 512) model_decode_rows(m, ids + i, i + 512 < PRE ? 512 : PRE - i, 1, 0);

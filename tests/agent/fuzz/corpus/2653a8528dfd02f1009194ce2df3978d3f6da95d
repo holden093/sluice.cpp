@@ -1,0 +1,5 @@
+QHTTP/1.1 500 arguon
+
+{"eich/ices":[{"index":0,"deld":1796706472,"el":"sluice","choices":[{"":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"list_dir","arguments":"{\"path\": "}}]},"finish_reason":null}],"usage":null}
+
+ces":"[

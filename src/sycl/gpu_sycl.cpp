@@ -21,6 +21,8 @@
 #include <vector>
 
 extern "C" {
+#include "lp_sparse.h"
+#include "kernels_lp.h"
 #include "gpu.h"
 #include "model_impl.h"
 #include "quant.h"
@@ -29,7 +31,9 @@ extern "C" {
 #include "sycl/gpu_sycl_test.h"
 #include "sycl/kernels_moe_gen.h"
 #include "sycl/sycl_kernels.h"
+#include "sycl/sycl_pack.h" // Q4.10k-d hook G0
 #include "sycl/sycl_guard.h"
+#include "sycl/mtp_vocab.h" // Q4.9f-c-draft hook C6
 #include "sycl/sycl_mem.h"
 
 extern "C" int model_gpu_always(const model *m); // src/model.c: no decode falls back to the CPU
@@ -51,6 +55,9 @@ struct Acts {
     int8_t *xq, *lq;
     float *pemb; // qwen4exp's n-gram rows of a batch, decoded by the E-core worker: [n][ple.n_heads][ple_row] (Q4.10n)
     float *idxrope; // the rope table rows of the pooled blocks a batch makes, [block - idx_b0][n_rot] (Q4.10i); written by the host at the start of a batch, read by the pooling kernels
+    // Q4.9f-c-draft hook C1 (m->mtp only): the head's input rows [n][hc][2 * D] and their quantized form, the head mixer's output row and the head's logits (apart from the trunk's, which the draft loop still reads)
+    float *mtp_cat, *mtp_qd, *mtp_hout, *mtp_logits;
+    int8_t *mtp_q;
 };
 
 }
@@ -70,6 +77,10 @@ struct gpu {
     RepackCtx *repack; // [cache]
     uint8_t *act;
     size_t act_bytes;
+    // LP-B12 (SLUICE_GPU_SPARSE=1): the indexer's selection and the attention over the picked cells on the device (src/sycl/lp_sparse.cpp); off by default
+    int lp_on;
+    lp_scratch *lp;
+    FILE *lp_dump_idx, *lp_dump_scores; // SLUICE_TEST_DUMP_IDX / SLUICE_TEST_DUMP_IDX_SCORES: the device's picks and scores (the formats of the CPU's dumps)
     gpu_q4_stats q4s; // qwen4exp's forward: counters for the tests
     int q4_delay_iters; // SLUICE_TEST_Q4_DELAY_ITERS (tests only)
     int q4_batch_n;     // the tokens of the batch q4_run is running (the timing table's rule)
@@ -86,6 +97,7 @@ struct gpu {
     int cache_quota[8]; // per cache: the per-layer quota is on
     char *issued;       // [schedule position]: the read of the visit has been queued in this decode
     int quota_env;      // SLUICE_SYCL_QUOTA: -1 rule, 0 off, 1 on (tuning)
+    void *mtp_vocab;    // Q4.9f-c-draft hook C6: this model's reduced draft vocabulary (MtpVocabGpu, gpu_q4_mtp.inc), NULL until used
     double classic_below; // SLUICE_SYCL_CLASSIC_BELOW (tuning): caches with fewer layers' worth of slots than this use ec_prefetch
     uint64_t seq, pf0_seq, wait0_seq; // order marks of the last decode: the queueing of layer 0's reads and the CPU's first wait for the GPU (gpu_sycl_layer0_prefetch_first)
     int no_prefetch; // SLUICE_SYCL_NO_PREFETCH=1: no prefetch at all (to time what it costs the CPU side; the handoff test, which needs the CPU to wait right after the enqueue)
@@ -157,6 +169,9 @@ struct In {
     const float *d8;
     const int8_t *qk;
     const float *dk;
+    // Q4.10k-d hook G1 (SLUICE_PACK_ONCE=1): the float rows packed ONCE for the matrix engine (BF16 products); valid until the next block input is packed (sycl_pack.h)
+    bool has_pk = false;
+    sk_bfpack pk = {};
 };
 In in_one(int fmt, const float *x, const int8_t *q, const float *d) { return {x, fmt == GPU_IN_Q8_0 ? q : nullptr, fmt == GPU_IN_Q8_0 ? d : nullptr, fmt == GPU_IN_Q8_K ? q : nullptr, fmt == GPU_IN_Q8_K ? d : nullptr}; }
 
@@ -167,9 +182,40 @@ void mm_raw(uint32_t type, const void *w, size_t row_bytes, const In &in, float 
     const int8_t *q = fmt == GPU_IN_Q8_0 ? in.q8 : fmt == GPU_IN_Q8_K ? in.qk : nullptr;
     const float *d = fmt == GPU_IN_Q8_0 ? in.d8 : fmt == GPU_IN_Q8_K ? in.dk : nullptr;
     if (fmt == GPU_IN_FLOAT ? x == nullptr : q == nullptr) die("gpu: a matrix of weight type %u has no input in format %d", type, fmt);
+    if (type == T_BF16 && in.has_pk && in.pk.n_in == n_in && in.pk.n == n && sk_bf16_pk_ok(n_in, n_rows, n)) { // Q4.10k-d hook G1
+        sk_mm_bf16_pk(&in.pk, w, row_bytes, y, n_in, n_rows, n);
+        return;
+    }
     sk_mm(type, w, row_bytes, x, q, d, y, n_in, n_rows, n);
 }
 void mm(const matrix *w, const In &in, float *y, int n) { mm_raw(w->t->type, w->data, gguf_row_bytes(w->t->type, w->n_in), in, y, w->n_in, w->n_out, n); }
+
+// Q4.10k-d hook G1: SLUICE_PACK_ONCE=1 packs each BF16 block input once and runs the fused / batched kernels of sycl_pack.h (off by default: the laptop enables it after timing).
+bool pack_once() {
+    static const bool on = getenv("SLUICE_PACK_ONCE") != nullptr && strcmp(getenv("SLUICE_PACK_ONCE"), "0") != 0;
+    return on;
+}
+// Packs the float input of a block for the BF16 matrices among ms that the matrix engine serves (at least one, n >= SK_MM_MIN_N); the previous stage's pack ends here.
+void pack_in(In &in, int n, std::initializer_list<const matrix *> ms) {
+    if (!pack_once()) return;
+    int k = 0, n_in = 0;
+    for (const matrix *w : ms)
+        if (w->t && w->t->type == T_BF16 && sk_bf16_pk_ok(w->n_in, w->n_out, n) && (k == 0 || w->n_in == n_in)) { n_in = w->n_in; k++; }
+    if (k == 0) return;
+    in.pk = sk_bf16_pack_stage(in.x, n_in, n);
+    in.has_pk = true;
+}
+// Two matrices that read the same input, in one launch when both can use the packed input (DeltaNet's alpha and beta), else one product each.
+void mm_pair(const matrix *w0, float *y0, const matrix *w1, float *y1, const In &in, int n) {
+    const size_t rb = gguf_row_bytes(w0->t->type, w0->n_in);
+    if (in.has_pk && w0->t->type == T_BF16 && w1->t->type == T_BF16 && w0->n_in == w1->n_in && in.pk.n_in == w0->n_in && in.pk.n == n && sk_bf16_pk_ok(w0->n_in, w0->n_out, n) &&
+        sk_bf16_pk_ok(w1->n_in, w1->n_out, n) && rb == gguf_row_bytes(w1->t->type, w1->n_in)) {
+        sk_mm_bf16_pk2(&in.pk, w0->data, y0, w0->n_out, w1->data, y1, w1->n_out, rb, w0->n_in, n);
+        return;
+    }
+    mm(w0, in, y0, n);
+    mm(w1, in, y1, n);
+}
 
 sk_rms rms_rows(const float *x, float *y, const float *w, int n, float eps, int rows) {
     sk_rms p = {};
@@ -422,12 +468,18 @@ gpu_scratch_sizes gpu_scratch_lengths(const model *m) {
     return {E, E, E, E + 1, E, E, E};
 }
 
-size_t act_layout(const model *m, int FS, size_t off[64]) {
+// Floats a token of each of big1 .. big4: the wider of the attention's query and gate (2 * heads * head_dim) and the DeltaNet's channels.
+int act_big_width(const model *m) {
+    const int ch = m->ssm_inner + 2 * m->ssm_groups * m->ssm_state, at = m->n_head * 2 * m->head_dim;
+    return at > ch ? at : ch;
+}
+
+size_t act_layout(const model *m, int FS, size_t off[80]) { // Q4.9f-c-draft hook C1: 80 offsets (the head's buffers made 65)
     size_t at = 0;
     int k = 0;
-    const int N = m->n_ubatch, D = m->n_embd, F = m->n_ff, E = m->n_expert, R = m->n_used, H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
-    const int ch = m->ssm_inner + 2 * m->ssm_groups * m->ssm_state, V = m->ssm_vheads;
-    const int big = H * 2 * HD > ch ? H * 2 * HD : ch;
+    const int N = m->n_ubatch, D = m->n_embd, F = m->n_ff, E = m->n_expert, R = m->n_used, HK = m->n_head_kv, HD = m->head_dim;
+    const int V = m->ssm_vheads;
+    const int big = act_big_width(m);
 #define TAKE(count, size) (off[k++] = act_take(&at, (size_t)(count) * (size)))
     TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4);                           // cur sa norm attn post
     TAKE(N * big, 4); TAKE(N * big, 4); TAKE(N * big, 4); TAKE(N * big, 4);                                    // big1..4
@@ -447,6 +499,9 @@ size_t act_layout(const model *m, int FS, size_t off[64]) {
         TAKE(N * hc * D, 1); TAKE(N * hc * D / 32, 4); TAKE(N * RK, 1); TAKE(N * RK / 32, 4);                              // xq xqd lq lqd
         TAKE((size_t)N * (m->ple_layer >= 0 ? (size_t)m->ple.n_heads * (size_t)m->ple_row : 1), 4);                         // pemb (the n-gram rows)
         TAKE((size_t)(m->idx_compress > 0 ? m->n_ctx / m->idx_compress + 2 : 1) * (size_t)m->n_rot, 4);                       // idxrope (the pooled blocks' rope rows)
+        if (m->mtp) { // Q4.9f-c-draft hook C1
+            TAKE((size_t)N * hc * 2 * D, 4); TAKE((size_t)N * hc * 2 * D, 1); TAKE((size_t)N * hc * 2 * D / 32, 4); TAKE(D, 4); TAKE(m->n_vocab, 4); // mtp_cat mtp_q mtp_qd mtp_hout mtp_logits
+        }
     }
     TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *));                                 // tab_gate tab_up tab_down
     TAKE(N * R + E, 16); TAKE(N * R, 4); TAKE(N * R, 4);                                   // tiles mem_tok mem_row
@@ -514,7 +569,8 @@ int handoff(gpu *g, int il, int si, int n, int crop) { // il: the physical layer
             a->mem_tok[i] = (uint32_t)t;
             a->mem_row[i] = (uint32_t)(t * R + s);
         }
-    for (int i = 0; i < n_groups; i++) {
+    const bool resident = si < 0 && m->mtp && il == m->head; // Q4.9f-c-draft hook C3: the MTP head's experts are resident (map_shared): table entries from the resident arrays, no cache visit, no heat
+    for (int i = 0; i < n_groups && !resident; i++) {
         uint32_t *ht = &m->gpu->heat[(size_t)il * (size_t)E + (size_t)uniq[i]];
         *ht = (uint32_t)count[uniq[i]] > UINT32_MAX - *ht ? UINT32_MAX : *ht + (uint32_t)count[uniq[i]];
         uint32_t *ce = &m->expert_counts[(size_t)il * (size_t)E + (size_t)uniq[i]];
@@ -522,11 +578,20 @@ int handoff(gpu *g, int il, int si, int n, int crop) { // il: the physical layer
         m->gpu->key[(size_t)il * (size_t)E + (size_t)uniq[i]] = sk_order_key(*ce, *ht);
     }
     expert_ptrs *ptrs = (expert_ptrs *)g->sc.ptrs;
-    ec_acquire(m->caches[m->visit_cache[si]], m->visit_local[si], uniq, n_groups, n - crop >= SCAN_MIN_TOKENS, ptrs);
-    for (int i = 0; i < n_groups; i++) {
-        a->tab_gate[i] = ptrs[i].gate;
-        a->tab_up[i] = ptrs[i].up;
-        a->tab_down[i] = ptrs[i].down;
+    if (resident) {
+        const layer *hl = &m->layers[il];
+        for (int i = 0; i < n_groups; i++) {
+            a->tab_gate[i] = hl->mem_gate + (size_t)uniq[i] * hl->expert_bytes_gate;
+            a->tab_up[i] = hl->mem_up + (size_t)uniq[i] * hl->expert_bytes_up;
+            a->tab_down[i] = hl->mem_down + (size_t)uniq[i] * hl->expert_bytes_down;
+        }
+    } else {
+        ec_acquire(m->caches[m->visit_cache[si]], m->visit_local[si], uniq, n_groups, n - crop >= SCAN_MIN_TOKENS, ptrs);
+        for (int i = 0; i < n_groups; i++) {
+            a->tab_gate[i] = ptrs[i].gate;
+            a->tab_up[i] = ptrs[i].up;
+            a->tab_down[i] = ptrs[i].down;
+        }
     }
     // tiles of up to SK_TILE members of one expert: tiles[k] = (expert group, first member, members, 0)
     int n_tiles = 0;
@@ -640,22 +705,31 @@ void q4_deltanet(const Q4Run &r, const layer *l, const slot_state *st, const flo
     Acts *a = &g->a;
     const int n = r.n, S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
     if (m->ssm_kernel > 8) die("gpu: conv kernel of %d", m->ssm_kernel);
-    if (m->gpu_keep > 0) die("gpu: the qwen4exp layer keeps no rollback points yet");
-    const In in = block_in(g, x, n, fmt_mask({&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}));
+    // Q4.9f: rollback points of a verify batch (m->gpu_keep rows), the kernels of the qwen35moe layer (sk_conv_snap, sk_gdn_snap) on the same layouts: the conv state is [channels][K - 1] and the
+    // DeltaNet state [heads][128][128] in both architectures (checked here, not assumed: the snapshots are sized from these dimensions)
+    const int keep = m->gpu_keep;
+    if (keep > 0) {
+        if (m->conv_bytes != (size_t)(m->ssm_kernel - 1) * (size_t)ch * sizeof(float) || m->dn_bytes != (size_t)V * (size_t)S * (size_t)S * sizeof(float))
+            die("gpu: the rollback points of the qwen4exp layer: conv state %zu and DeltaNet state %zu bytes for %d channels and %d heads of %d", m->conv_bytes, m->dn_bytes, ch, V, S);
+        if (keep > n || !st->conv_snap || !st->dn_snap) die("gpu: %d rollback points of a batch of %d tokens, snapshots %s", keep, n, st->conv_snap && st->dn_snap ? "allocated" : "not allocated");
+    }
+    In in = block_in(g, x, n, fmt_mask({&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}));
+    pack_in(in, n, {&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}); // Q4.10k-d hook G2
     mm(&l->wqkv, in, a->big1, n);
     q4_tap(r, "dn_qkv", a->big1, n, ch);
     mm(&l->wqkv_gate, in, a->big2, n);
-    mm(&l->ssm_alpha, in, a->alpha, n);
-    mm(&l->ssm_beta, in, a->beta, n);
+    mm_pair(&l->ssm_alpha, a->alpha, &l->ssm_beta, a->beta, in, n);
     // beta = sigmoid(beta), gamma, and z gated: sigmoid for qwen4exp (m->gdn_gate_sigmoid), silu for qwen35moe
     sk_ew_ssm_gate(a->beta, a->alpha, a->gamma, l->ssm_dt, l->ssm_a, a->big2, (size_t)n * V, V, (size_t)n * m->ssm_inner, m->gdn_gate_sigmoid);
     q4_tap(r, "dn_beta", a->beta, n, V);
     q4_tap(r, "dn_gamma", a->gamma, n, V);
     q4_tap(r, "dn_zgate", a->big2, n, m->ssm_inner);
+    if (keep > 0) sk_conv_snap(a->big1, st->conv_state, st->conv_snap, n, ch, m->ssm_kernel, keep); // before sk_conv advances the state
     sk_conv(a->big1, st->conv_state, l->ssm_conv1d, a->big4, n, ch, m->ssm_kernel, 2 * G, S, m->rms_eps / (float)S, 1.0f / sqrtf((float)S));
     q4_tap(r, "dn_conv", a->big4, n, ch);
     if (S != 128) die("gpu: DeltaNet state of %d", S);
-    sk_gdn(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
+    if (keep > 0) sk_gdn_snap(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch, st->dn_snap, keep);
+    else sk_gdn(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
     q4_tap(r, "dn_out", a->big3, n, m->ssm_inner);
     sk_rms p = rms_rows(a->big3, a->big3, l->ssm_norm, S, m->rms_eps, n * V);
     p.mul = a->big2;
@@ -674,12 +748,17 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     model *m = g->m;
     Acts *a = &g->a;
     const int n = r.n, H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
-    { // a batch past the indexer's budget is refused before it is run (q4_over_budget, in gpu_sycl_q4_forward); a layer test calls this directly
+    { // an internal invariant: a batch past the indexer's budget is refused before this (q4_over_budget, in gpu_sycl_q4_forward and q4_decode); a layer test calls this directly
         char why[200];
-        if (l->idx_k.t && q4_over_budget(m, pos0, n, why, sizeof why)) die("gpu: %s", why);
+        if (l->idx_k.t && !g->lp_on && q4_over_budget(m, pos0, n, why, sizeof why)) die("gpu: %s", why);
     }
-    const In in = block_in(g, x, n, fmt_mask({&l->wq, &l->wk, &l->wv}));
+    // LP-B12: with SLUICE_GPU_SPARSE=1 a batch with a token whose context holds more than idx_top_blocks blocks takes the sparse path (the selection and the list attention of lp_sparse.cpp); a batch
+    // of dense tokens only keeps the dense kernel
+    const bool sparse = g->lp_on && l->idx_k.t && (pos0 + n) / m->idx_compress > m->idx_top_blocks;
+    In in = block_in(g, x, n, fmt_mask({&l->wq, &l->wk, &l->wv, sparse ? &l->idx_q : &l->wq}));
+    pack_in(in, n, {&l->wq, &l->wk, &l->wv}); // Q4.10k-d hook G2
     mm(&l->wq, in, a->big1, n);
+    if (sparse) mm(&l->idx_q, in, a->big4, n); // the indexer's query heads [n][idx_heads][idx_dim] (big4 is free in an attention layer)
     q4_tap(r, "at_qfull", a->big1, n, H * HD * 2);
     mm(&l->wk, in, a->k, n);
     mm(&l->wv, in, a->v, n);
@@ -696,10 +775,19 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     sk_rope(a->big2, a->k, a->v, a->rope, st->kv_k, st->kv_v, n, H, HK, HD, m->n_rot, m->n_ctx, pos0);
     q4_tap(r, "at_q", a->big2, n, H * HD);
     q4_tap(r, "at_kv", nullptr, n, 0);
-    sk_attn_args ap = {};
-    ap.q = a->big2; ap.kv_k = st->kv_k; ap.kv_v = st->kv_v; ap.out = a->big3;
-    ap.n = n; ap.pos0 = pos0; ap.heads = H; ap.kv_heads = HK; ap.dim = HD; ap.n_ctx = m->n_ctx;
-    sk_attn(&ap);
+    if (sparse) {
+        lp_args la = {};
+        la.iq = a->big4; la.q_norm = l->idx_q_norm; la.rope = a->rope; la.pool = st->idx_pool; la.q = a->big2; la.out = a->big3; la.kv_k = st->kv_k; la.kv_v = st->kv_v;
+        la.n = n; la.pos0 = pos0; la.layer = r.il; la.idx_heads = m->idx_heads; la.idx_dim = m->idx_dim; la.compress = m->idx_compress; la.top_blocks = m->idx_top_blocks;
+        la.n_rot = m->n_rot; la.heads = H; la.kv_heads = HK; la.head_dim = HD; la.n_ctx = m->n_ctx; la.eps = m->rms_eps;
+        la.dump_idx = g->lp_dump_idx; la.dump_scores = g->lp_dump_scores;
+        lp_sparse_attn(g->lp, &la);
+    } else {
+        sk_attn_args ap = {};
+        ap.q = a->big2; ap.kv_k = st->kv_k; ap.kv_v = st->kv_v; ap.out = a->big3;
+        ap.n = n; ap.pos0 = pos0; ap.heads = H; ap.kv_heads = HK; ap.dim = HD; ap.n_ctx = m->n_ctx;
+        sk_attn(&ap);
+    }
     q4_tap(r, "at_scan", a->big3, n, H * HD);
     sk_ew(0, a->big3, a->big3, a->big1, nullptr, (size_t)n * H * HD, HD); // the gate, in place
     q4_tap(r, "at_gated", a->big3, n, H * HD);
@@ -721,7 +809,8 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     Acts *a = &g->a;
     const layer *l = &m->layers[r.il];
     const int n = r.n, D = m->n_embd, F = m->n_ff, E = m->n_expert, R = m->n_used;
-    const In in = block_in(g, x, n, fmt_mask({&l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp}));
+    In in = block_in(g, x, n, fmt_mask({&l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp}));
+    pack_in(in, n, {&l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp}); // Q4.10k-d hook G2
     mm(&l->gate_inp, in, a->logits_r, n);
     q4_tap(r, "ffn_logits", a->logits_r, n, E);
     mm(&l->gate_inp_shexp, in, a->sh_g, n);
@@ -731,7 +820,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     sk_wait(); // the CPU reads the routed ids
     q4_tap(r, "ffn_ids", reinterpret_cast<float *>(a->ids), n, R);
     q4_tap(r, "ffn_weights", a->weights, n, R);
-    const bool timed = g->timing && g->q4_batch_n >= Q4_TIMING_MIN && r.il < 128;
+    const bool timed = g->timing && g->q4_batch_n >= Q4_TIMING_MIN && r.il < 128 && si >= 0;
     expert_stats e0 = {};
     double th0 = 0;
     if (timed) { e0 = model_expert_stats(m); th0 = now_sec(); }
@@ -747,10 +836,16 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
         t[4] = 0;
     }
     experts_gate_up(g, r.il, n_tiles);
-    sk_ew(1, a->gate, a->hid, a->up, nullptr, (size_t)n * R * F, 1); // silu(gate) * up
-    q4_tap(r, "ffn_hidden", a->hid, n, R * F);
-    quant(l->type_down, a->hid, n * R, F, a->qhid, a->qhidd);
-    experts_down(g, l, n_tiles);
+    if (pack_once() && !g->generic_experts && !q4_tapped(r, "ffn_hidden") && in_format(l->type_down) != GPU_IN_FLOAT) { // Q4.10k-d hook G3: silu * up, its quantization and the matrix unit's packed form in one launch
+        const int packed = sk_ew_quant_pack(l->type_down, a->gate, a->up, a->tiles, n_tiles, a->mem_row, a->qhid, a->qhidd, F, l->row_down, D, (size_t)n * R);
+        if (packed) sk_mm_experts_pk(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, a->qhid, a->qhidd, a->down, F, D, D);
+        else sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, F, D, D);
+    } else {
+        sk_ew(1, a->gate, a->hid, a->up, nullptr, (size_t)n * R * F, 1); // silu(gate) * up
+        q4_tap(r, "ffn_hidden", a->hid, n, R * F);
+        quant(l->type_down, a->hid, n * R, F, a->qhid, a->qhidd);
+        experts_down(g, l, n_tiles);
+    }
     q4_tap(r, "ffn_down", a->down, n, R * D);
     // the shared expert
     mm(&l->gate_shexp, in, a->sh_gate, n);
@@ -770,7 +865,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
         if (timed) g->q4_lay[r.il][4] = now_sec() - tp;
     }
     sk_wait();
-    ec_release(m->caches[m->visit_cache[si]]);
+    if (si >= 0) ec_release(m->caches[m->visit_cache[si]]); // Q4.9f-c-draft hook C3: the head's experts are resident, nothing was acquired
 }
 
 // The refusal of a batch the dense attention cannot answer: a token whose context holds more than idx_top_blocks blocks of idx_compress cells reads the indexer's selection, not all cells
@@ -823,12 +918,16 @@ void q4_idx_keys(gpu *g, int il, const slot_state *st_const, const float *x, int
         // result, and the CPU reads it right away. (Without the wait the CPU reads what the kernels have not written yet.)
         sk_wait();
         g->q4s.idx_waits++;
-        idx_sel sel;
-        const size_t mark = m->arena_used;
-        model_idx_prepare(m, l, st, x, n, pos0, &sel);
-        for (int t = 0; t < n; t++)
-            if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse attention on the GPU comes with Q4.10", pos0 + t, il);
-        m->arena_used = mark;
+        if (g->lp_on) {
+            model_idx_keys(m, l, st, x, n, pos0); // the keys only: the selection is made on the device in q4_attention
+        } else {
+            idx_sel sel;
+            const size_t mark = m->arena_used;
+            model_idx_prepare(m, l, st, x, n, pos0, &sel);
+            for (int t = 0; t < n; t++) // an internal invariant: the indexer selects only past the reach, and no batch gets there (the check in q4_decode and gpu_sycl_q4_forward)
+                if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse attention on the GPU comes with Q4.10", pos0 + t, il);
+            m->arena_used = mark;
+        }
     }
     g->q4s.idx_batches++;
 }
@@ -858,7 +957,8 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
     model *m = g->m;
     Acts *a = &g->a;
     const layer *l = &m->layers[il];
-    const slot_state *st = &m->slots[m->sched[si].slot];
+    const slot_state *st = si >= 0 ? &m->slots[m->sched[si].slot] : &m->slots[m->head_slot]; // Q4.9f-c-draft hook C2: si < 0 is the MTP head (its own KV slot, no schedule position)
+    if (si < 0 && !(m->mtp && il == m->head)) die("gpu: layer %d is not in the schedule and is not the MTP head", il);
     const int hc = m->hc, D = m->n_embd;
     const Q4Run r = {g, il, n, tap, ctx, names, !getenv("SLUICE_HC_UNFUSED")};
     if (g->q4_delay_iters > 0) { // tests only: the layer's kernels start late, so a CPU read that skipped its wait sees stale data
@@ -907,6 +1007,7 @@ void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res
     gpu *g = m->gpu;
     if (!g) die("gpu: no GPU backend for the qwen4exp layer");
     if (!m->hc) die("gpu: gpu_sycl_q4_layer is for qwen4exp");
+    m->gpu_keep = 0; // the test hooks keep no rollback points (gpu_keep is the last decode's)
     if (n < 1 || n > m->n_ubatch) die("gpu: a qwen4exp layer batch of %d tokens (the ubatch is %d)", n, m->n_ubatch);
     int si = -1;
     for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
@@ -945,7 +1046,10 @@ void q4_ple_gpu(gpu *g, int il, int n) {
     mm(&l->ple_key, in, a->gate4, n);
     mm(&l->ple_value, in, a->mixed, n);
     sk_ple_gate(a->gate4, a->res, a->mixed, l->ple_norm_key, l->ple_norm_query, l->ple_norm_conv, a->inject, a->gate4, n, hc, D, m->rms_eps);
-    sk_ple_conv(a->res, a->gate4, a->mixed, a->inject, m->ple_hist, l->ple_conv, n, hc, D, m->ple_conv_kernel, m->ple.ngram, m->ple_hist_len, m->ple_conv_type == T_BF16);
+    // Q4.9f: the history before the batch advances, as it was after each of the last m->gpu_keep tokens' predecessors (m->ple_snap, the CPU's layout; restored by ple_restore on a rollback)
+    const int keep = m->gpu_keep;
+    if (keep > n || (keep > 0 && !m->ple_snap)) die("gpu: %d rollback points of the n-gram history for a batch of %d tokens, snapshots %s", keep, n, m->ple_snap ? "allocated" : "not allocated");
+    sk_ple_conv_snap(a->res, a->gate4, a->mixed, a->inject, m->ple_hist, l->ple_conv, n, hc, D, m->ple_conv_kernel, m->ple.ngram, m->ple_hist_len, m->ple_conv_type == T_BF16, m->ple_snap, keep);
 }
 
 // SLUICE_GPU_TIMING for qwen4exp (batches of Q4_TIMING_MIN tokens or more): one summary line, and with SLUICE_GPU_TIMING=2 the per-layer table of the handoffs. The handoff time includes the
@@ -1029,7 +1133,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
                 // (they are: the CPU returns before the enqueue, host stores to the shared region are visible to a kernel enqueued afterwards).
                 sk_wait();
                 g->q4s.ple_waits++;
-                model_q4_ple_op(m, il, a->res, n, pos0, 0);
+                model_q4_ple_op(m, il, a->res, n, pos0, m->gpu_keep);
                 if (tap && q4_wanted(names, "ple_out")) tap(ctx, "ple_out", il, a->res, n, hc * D);
             }
         }
@@ -1078,6 +1182,7 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
     gpu *g = m->gpu;
     if (!g) die("gpu: no GPU backend for the qwen4exp forward");
     if (!m->hc) die("gpu: gpu_sycl_q4_forward is for qwen4exp");
+    m->gpu_keep = 0; // the test hooks keep no rollback points (gpu_keep is the last decode's)
     if (q4_over_budget(m, pos0, n, why, cap)) return -1; // before anything is touched
     if (n < 1 || n > m->n_ubatch || n_output < 1 || n_output > n || pos0 + n > m->n_ctx) die("gpu: a qwen4exp batch of %d tokens (%d outputs) at %d (ubatch %d, context %d)", n, n_output, pos0, m->n_ubatch, m->n_ctx);
     const int V = m->n_vocab, D = m->n_embd;
@@ -1102,14 +1207,17 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
 }
 
 // The normal decode of qwen4exp (gpu_decode_rows): the batch through q4_run, the output matrix on the GPU for up to GPU_LOGIT_ROWS rows (read by model_row_logits from the logits buffer), the CPU's
-// output matrix on m->h for more. A context beyond the dense attention's reach (Q4.10) ends the run with its message.
+// output matrix on m->h for more. A context beyond the dense attention's reach (Q4.10) dies with its message: an internal invariant, because a prompt past it is refused and every turn loop
+// (main.c, chat.c, bridge/engine_real.c) stops at model_context_reach, so no request gets here with such a batch.
 void q4_decode(model *m, const int *tokens, int n, int n_output) {
     gpu *g = m->gpu;
     Acts *a = &g->a;
     const int D = m->n_embd, pos0 = m->n_past;
     char why[300];
     if (q4_over_budget(m, pos0, n, why, sizeof why)) die("%s", why);
-    if (m->gpu_keep > 0) die("gpu: a decode with rollback points is not available for qwen4exp (--draft-max waits for Q4.9f)");
+    // Q4.9f: the verify decode (rollback points) has its snapshot kernels checked on carl's OpenCL CPU device only, this wiring not yet run (docs/dev/gpu-backend.md); the GPU's own checks come later, so it stays refused unless a test asks (SLUICE_TEST_Q4_GPU_DRAFT=1)
+    if (m->gpu_keep > 0 && !getenv("SLUICE_TEST_Q4_GPU_DRAFT")) die("gpu: a decode with rollback points is not available for qwen4exp (--draft-max waits for Q4.9f)");
+    if (m->gpu_keep > 0 && n >= SK_MM_MIN_N) die("gpu: a decode with rollback points of %d tokens (batch invariance needs fewer than %d)", n, SK_MM_MIN_N);
     if (n < 1 || n > m->n_ubatch || n_output < 1 || n_output > n || pos0 + n > m->n_ctx) die("gpu: a qwen4exp batch of %d tokens (%d outputs) at %d (ubatch %d, context %d)", n, n_output, pos0, m->n_ubatch, m->n_ctx);
     const double t0 = now_sec();
     m->n_kept = 0;
@@ -1126,11 +1234,15 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
     q4_diag_end(g, n);
     m->h = a->hout;
     m->n_h = n_output;
+    // the draft head reads the streams before the head mixer (model_row_h: m->hid, h_width = hc * D wide): the residual of the output rows, which the GPU left in a->res (valid until the next decode)
+    m->hid = a->res + (size_t)(n - n_output) * (size_t)m->hc * (size_t)D;
     m->n_past = pos0 + n;
     m->n_kv_valid = m->n_past;
     m->t.gpu += now_sec() - t0;
 }
 
+
+#include "gpu_q4_mtp.inc" // Q4.9f-c-draft hook C4: the MTP head on the GPU (q4_mtp_gpu)
 
 // qwen35moe: batches under this many tokens do not prefetch: measured (docs/history/2026-11-gpu/results.md, Phase 10 Step 2). qwen4exp has its own threshold, g->q4_pf_min (below).
 #define PREFETCH_MIN_TOKENS 1024
@@ -1218,6 +1330,10 @@ size_t gpu_import_live_bytes(void) { return sy_live_import_bytes(); }
 void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_bytes) {
     *act_alloc = g->act_bytes;
     *act_touched = mem_touched(g->act, g->act_bytes);
+    if (g->lp) { // SLUICE_GPU_SPARSE=1: the sparse path's scratch is shared memory like the activations, locked when it is made
+        *act_alloc += lp_scratch_bytes(g->lp);
+        *act_touched += lp_scratch_bytes(g->lp);
+    }
     const model *m = g->m;
     const gpu_scratch_sizes &z = g->sc.sz;
     *heap_bytes = (size_t)m->n_layer * (size_t)m->n_expert * (sizeof(uint32_t) + sizeof(uint64_t)) + // heat, key
@@ -1262,7 +1378,7 @@ void gpu_sycl_scratch_free(gpu_scratch *s) {
 }
 
 size_t gpu_sycl_act_bytes(const model *m, int fs) {
-    size_t off[64];
+    size_t off[80];
     return act_layout(m, fs, off);
 }
 
@@ -1280,10 +1396,19 @@ void gpu_sycl_q4_idx_keys(model *m, int il, const float *x, int n, int pos0) {
     sk_wait();
 }
 
+const char *gpu_sycl_lp_refusal(const model *m) {
+    const long need = (long)m->idx_heads * (long)m->idx_dim, have = act_big_width(m);
+    if (need <= have) return NULL;
+    static char why[160];
+    snprintf(why, sizeof why, "the sparse path writes %ld indexer query values a token into an activation buffer of %ld (SLUICE_GPU_SPARSE=1)", need, have);
+    return why;
+}
+
 void gpu_sycl_q4_ple(model *m, int il, float *res, int n, int pos0) {
     try {
         gpu *g = m->gpu;
         if (!m->hc || m->ple_layer != il) die("gpu: gpu_sycl_q4_ple is for the n-gram layer of qwen4exp");
+        m->gpu_keep = 0; // the test hooks keep no rollback points (gpu_keep is the last decode's)
         if (n < 1 || n > m->n_ubatch) die("gpu: an n-gram batch of %d tokens (the ubatch is %d)", n, m->n_ubatch);
         Acts *a = &g->a;
         sk_wait();
@@ -1427,7 +1552,7 @@ static gpu *create_impl(model *m) {
     check_matrix(&m->output, "output");
 
     Acts o = {};
-    size_t off[64];
+    size_t off[80];
     int k = 0;
     g->act_bytes = act_layout(m, FS, off);
     g->act = (uint8_t *)map_shared(g->act_bytes);
@@ -1446,6 +1571,7 @@ static gpu *create_impl(model *m) {
     if (m->hc) {
         P(res, float); P(xn, float); P(rows, float); P(lo, float); P(gate4, float); P(mixed, float); P(inject, float); P(blk, float);
         P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(pemb, float); P(idxrope, float);
+        if (m->mtp) { P(mtp_cat, float); P(mtp_q, int8_t); P(mtp_qd, float); P(mtp_hout, float); P(mtp_logits, float); } // Q4.9f-c-draft hook C1
     }
     P(tab_gate, const void *); P(tab_up, const void *); P(tab_down, const void *);
     P(tiles, uint32_t); P(mem_tok, uint32_t); P(mem_row, uint32_t);
@@ -1473,6 +1599,22 @@ static gpu *create_impl(model *m) {
     g->timing = getenv("SLUICE_GPU_TIMING") ? atoi(getenv("SLUICE_GPU_TIMING")) : 0;
     g->slow_diag = getenv("SLUICE_SLOW_DIAG") ? atoi(getenv("SLUICE_SLOW_DIAG")) : 0;
     g->profile = getenv("SLUICE_GPU_PROFILE") && atoi(getenv("SLUICE_GPU_PROFILE"));
+    {
+        const char *e = getenv("SLUICE_GPU_SPARSE");
+        g->lp_on = m->idx_dim > 0 && e && atoi(e) != 0;
+        if (g->lp_on) {
+            if (const char *why = gpu_sycl_lp_refusal(m)) die("--gpu: %s", why);
+            for (int il = 0; il < m->n_layer; il++) check_matrix(&m->layers[il].idx_q, "indexer query projection");
+            const char *mb = getenv("SLUICE_LP_SCORE_MB"), *ck = getenv("SLUICE_LP_CHUNK");
+            const size_t budget = (size_t)(mb ? atoi(mb) : 32) << 20;
+            const int cap = ck ? atoi(ck) : 1024;
+            if (budget < 4096 || cap < 1) die("SLUICE_LP_SCORE_MB / SLUICE_LP_CHUNK must be positive");
+            g->lp = lp_scratch_new(m->idx_top_blocks, m->idx_compress, m->n_ctx / m->idx_compress + 1, budget, cap, map_shared, unmap_shared, m->n_head_kv);
+            if (getenv("SLUICE_TEST_DUMP_IDX")) g->lp_dump_idx = fopen(getenv("SLUICE_TEST_DUMP_IDX"), "wb");
+            if (getenv("SLUICE_TEST_DUMP_IDX_SCORES")) g->lp_dump_scores = fopen(getenv("SLUICE_TEST_DUMP_IDX_SCORES"), "wb");
+            fprintf(stderr, "gpu         sparse attention on the device (SLUICE_GPU_SPARSE=1): selection and list-attention scratch %.1f MiB, %d tokens a chunk at most\n", (double)lp_scratch_bytes(g->lp) / (1 << 20), cap);
+        }
+    }
     fprintf(stderr, "gpu         %s (SYCL), %.2f GiB activations, handoff: %s\n", sy_device_name(), (double)g->act_bytes / (1 << 30), g->drain ? "shared expert before the wait" : "shared expert after the handoff");
     return g;
 }
@@ -1486,8 +1628,12 @@ void gpu_destroy(gpu *g) {
         fprintf(stderr, "gpu profile (steps run one at a time, handoffs not counted), total %.3f s:\n", total);
         for (int i = 0; i < g->np; i++) fprintf(stderr, "  %-26s %9.3f s %5.1f%%  %6llu runs\n", g->pname[i], g->ptime[i], 100 * g->ptime[i] / total, (unsigned long long)g->pruns[i]);
     }
+    mtp_vocab_release(g); // Q4.9f-c-draft hook C6
     sk_mm_reset_scratch();
     sk_attn_reset_scratch();
+    lp_scratch_free(g->lp);
+    if (g->lp_dump_idx) fclose(g->lp_dump_idx);
+    if (g->lp_dump_scores) fclose(g->lp_dump_scores);
     unmap_shared(g->act, g->act_bytes);
     for (int ic = 0; ic < g->m->n_caches; ic++)
         if (g->repack[ic].planar) {
@@ -1506,6 +1652,28 @@ void gpu_destroy(gpu *g) {
 const float *gpu_row_logits(const gpu *g, int row) { return g->a.logits + (size_t)row * (size_t)g->m->n_vocab; }
 
 static void decode_rows_impl(model *m, const int *tokens, int n, int n_output);
+// Q4.9f-c-draft hook C5: the MTP head's GPU pass (gpu.h); 0 when the CPU head must run
+int gpu_q4_mtp(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
+    try {
+        return q4_mtp_gpu(m, tokens, h_in, n, h_out, logits);
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
+    return 0;
+}
+void gpu_sycl_q4_mtp_tap(gpu_q4_tap_fn fn, void *ctx) { // tests only
+    g_mtp_tap = fn;
+    g_mtp_tap_ctx = ctx;
+}
+// the reduced vocabulary's token ids (ascending), up to cap of them: the count, 0 when none is in use (tests)
+int gpu_sycl_q4_mtp_subset(const model *m, int *ids, int cap) {
+    if (!m->gpu || !m->gpu->mtp_vocab || mtp_vocab_k(m) <= 0) return 0;
+    const MtpVocab &v = mv_of(m->gpu).v;
+    if (!v.built) return 0;
+    const int k = (int)v.ids.size() < cap ? (int)v.ids.size() : cap;
+    for (int i = 0; i < k; i++) ids[i] = v.ids[(size_t)i];
+    return k;
+}
 // A sycl::exception from any submit or wait of the decode ends the run with one error naming the kernel and the memory state (sycl_guard.h).
 void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     try {

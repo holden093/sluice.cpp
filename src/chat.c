@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 // The turn logic of the interactive modes (-i, later the full-screen interface), with no terminal output: see chat.h.
 #include "chat.h"
+#include "draft_ctl.h"
 #include "gpu.h"
 #include "term.h"
 #include "util.h"
@@ -147,6 +148,7 @@ void chat_free(chat *ch) {
     free(ch->system);
     free(ch->hint_preset);
     if (ch->saved) model_state_free(ch->saved);
+    draft_ctl_free(ch->dctl);
     free(ch);
 }
 
@@ -172,8 +174,8 @@ static void emit_tok(chat *ch, int tok) {
     status_tick(ch);
 }
 
-typedef enum { STOP_EOS, STOP_LENGTH, STOP_INT, STOP_FULL } stop_reason;
-static const char *const stop_name[] = {"eos", "length", "interrupted", "context full"};
+typedef enum { STOP_EOS, STOP_LENGTH, STOP_INT, STOP_FULL, STOP_REACH } stop_reason;
+static const char *const stop_name[] = {"eos", "length", "interrupted", "context full", "gpu limit"};
 
 static void decode_tokens(chat *ch, const int *ids, int n, int check_int, int *done) {
     repl_cfg *c = ch->c;
@@ -204,6 +206,8 @@ static stop_reason generate(chat *ch, int lim, int *n_gen_out) {
         const int D = model_h_width(c->m), n_max = c->draft_max;
         float *dlogits = xaligned((size_t)nv * 4), *dh = xaligned((size_t)D * 4), *rows = xaligned((size_t)(n_max + 2) * (size_t)D * 4);
         int *batch = xmalloc((size_t)(n_max + 1) * sizeof(int));
+        if (!ch->dctl) ch->dctl = draft_ctl_new(n_max, c->draft_cost); // kept over the replies: the verify times and the acceptance carry on
+        draft_ctl *dc = ch->dctl;
         int done = 0, tok = sampler_sample(c->smp, c->logits, nv, c->sbuf);
         while (!done) {
             if (n_gen >= c->n_predict) { why = STOP_LENGTH; break; }
@@ -218,23 +222,32 @@ static stop_reason generate(chat *ch, int lim, int *n_gen_out) {
                 why = STOP_LENGTH;
                 break;
             }
+            const int cap = draft_ctl_begin(dc);
             int room = lim - model_n_past(c->m) - 1, want = c->n_predict - n_gen - 1;
-            int limit = n_max < room ? n_max : room;
+            int limit = cap < room ? cap : room;
             if (want < limit) limit = want;
             if (limit < 0 || chat_int(ch)) limit = 0; // Ctrl-C during this token: no drafts, the reply ends here
             int n_draft = 0;
             batch[0] = tok;
             memcpy(dh, model_mtp_pending_h(c->m), (size_t)D * 4);
             while (n_draft < limit) {
+                const double th = now_sec();
                 model_mtp_step(c->m, batch[n_draft], dh, dlogits, dh);
+                draft_ctl_head_time(dc, now_sec() - th);
                 float top_p_value;
                 const int d = sampler_draft(dlogits, nv, &top_p_value);
                 if (top_p_value < c->draft_p_min) break;
+                const int sr = draft_ctl_step(dc, n_draft + 1, top_p_value);
+                if (sr == DRAFT_DROP) break;
                 batch[++n_draft] = d;
+                if (sr == DRAFT_KEEP_STOP) break;
             }
             model_mtp_rewind(c->m);
             ch->drafted += (uint64_t)n_draft;
+            const double tv = now_sec();
             model_decode_rows(c->m, batch, n_draft + 1, n_draft + 1, n_draft);
+            const double t_verify = now_sec() - tv;
+            const uint64_t acc_before = ch->accepted;
             memcpy(rows, model_mtp_pending_h(c->m), (size_t)D * 4);
             int r = 0, next = 0;
             for (;; r++) {
@@ -255,7 +268,10 @@ static stop_reason generate(chat *ch, int lim, int *n_gen_out) {
                 }
             }
             if (r < n_draft) model_rollback(c->m, n_draft - r);
+            const double tc = now_sec();
             model_mtp_catchup(c->m, batch, rows, r + 1, rows + (size_t)(r + 1) * (size_t)D);
+            draft_ctl_head_time(dc, (now_sec() - tc) / (double)(r + 1));
+            draft_ctl_end(dc, n_draft, (int)(ch->accepted - acc_before), t_verify);
             tok = next;
         }
         free(dlogits);
@@ -423,6 +439,14 @@ static int run_prompt(chat *ch, char *w) {
     int *suf;
     const int n_suf = encode_suffix(ch, &suf);
     const int n_past = model_n_past(c->m);
+    char reach_why[300];
+    const int reach = model_context_reach(c->m, reach_why, sizeof reach_why);
+    if (reach_why[0] && n_past + n_ids > reach) { // nothing is inserted
+        msg(ch, CHAT_ERR, "this turn (%d tokens) does not fit: the context holds %d and %s. Nothing was added; /reset starts a new conversation\n", n_ids, n_past, reach_why);
+        free(ids);
+        free(suf);
+        return 2;
+    }
     if (n_ids + n_suf + MIN_REPLY > c->n_ctx - n_past) { // nothing is inserted
         char a[24], b[24], d[24];
         fmt_int(a, sizeof a, n_ids);
@@ -448,7 +472,8 @@ static int run_prompt(chat *ch, char *w) {
     const double t1 = now_sec();
     int n_gen = 0;
     stop_reason why = STOP_INT;
-    if (n_done == n_ids && !chat_int(ch)) why = generate(ch, c->n_ctx - n_suf, &n_gen);
+    if (n_done == n_ids && !chat_int(ch)) why = generate(ch, reach - n_suf, &n_gen);
+    if (why == STOP_FULL && reach_why[0]) why = STOP_REACH;
     if (why == STOP_INT && n_gen == 0) {
         if (!model_state_load(c->m, ch->saved)) die("cannot restore the state before the interrupted turn");
         chat_int_clear(ch);
@@ -463,12 +488,17 @@ static int run_prompt(chat *ch, char *w) {
     const double t2 = now_sec();
     if (chat_int(ch)) chat_int_clear(ch);
     int dummy;
-    decode_tokens(ch, suf, n_suf, 0, &dummy); // the end of the assistant turn, as the template wants
+    if (!reach_why[0] || model_n_past(c->m) + n_suf <= reach) decode_tokens(ch, suf, n_suf, 0, &dummy); // the end of the assistant turn, as the template wants (not past the GPU's reach)
     if (ch->ui.reply_end) ch->ui.reply_end(ch->ui.u);
     free(ids);
     free(suf);
     ch->turns++;
     ch->sess_turns++;
+    ch->usage.prompt_tokens += n_done;
+    ch->usage.completion_tokens += n_gen;
+    ch->usage.prefill_s += t1 - t0;
+    ch->usage.gen_s += t2 - t1;
+    ch->usage.passes++;
     ch->sess_prompt += n_done;
     ch->sess_gen += n_gen;
     ch->sess_prefill_s += t1 - t0;
@@ -476,6 +506,7 @@ static int run_prompt(chat *ch, char *w) {
     if (t1 > t0 && n_done > 0) ch->last_prefill_tps = n_done / (t1 - t0);
     if (t2 > t1 && n_gen > 0) ch->last_gen_tps = n_gen / (t2 - t1);
     if (why == STOP_FULL) msg(ch, CHAT_ERR, "context full at %d tokens: the reply stopped. /reset starts a new conversation\n", c->n_ctx);
+    else if (why == STOP_REACH) msg(ch, CHAT_ERR, "the reply stopped: %s. /reset starts a new conversation\n", reach_why);
     else if (why == STOP_INT) msg(ch, CHAT_ERR, "(interrupted)\n");
     if (ctx_pct(ch) >= 90 && why != STOP_FULL) msg(ch, CHAT_ERR, "ctx %d%% - /reset starts a new conversation\n", ctx_pct(ch));
     if (c->stats)
@@ -505,6 +536,8 @@ void chat_run_turn(chat *ch, const char *text) {
     term_idle_busy(0);
 }
 
+static char *system_turn(const settings *st, const char *system, const char *tools_block, char *err, size_t errsz);
+
 // The text of a user message with everything the template puts around it (docs/dev/model.md, "Chat rendering"). `first` is the first message of a conversation: it
 // starts with the system turn. Without chat.effort_line (Qwen3.6) that turn exists only when there is a system prompt or a tools block, and holds them (the tools
 // block, chat.system_join and the prompt in one turn). With it (Qwen4) the turn is always there: the effort line, then the tools block, and the system prompt
@@ -512,65 +545,24 @@ void chat_run_turn(chat *ch, const char *text) {
 // the thinking switch (chat.think_on, or chat.think_off when thinking is off, which is also effort `off`). Returns a malloc'd string, or NULL with the reason in err.
 char *chat_render_prompt(const settings *st, const char *system, const char *tools_block, int first, const char *text, char *err, size_t errsz) {
     const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str;
-    const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str;
     const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
     if (!up || !us || !ap || !think || !st->v[PK_ASSISTANT_SUFFIX].str) {
         snprintf(err, errsz, "the model's profile lacks chat.user_prefix, user_suffix, assistant_prefix, assistant_suffix, think_on or think_off");
         return NULL;
     }
-    const char *join = st->v[PK_TOOL_SYSTEM_JOIN].str, *effort_line = st->v[PK_EFFORT_LINE].str;
-    const int has_sys = system && *system;
-    const int separate = st->v[PK_SYSTEM_SEPARATE].str && !strcmp(st->v[PK_SYSTEM_SEPARATE].str, "on");
-    const int with_system = first && (effort_line || has_sys || tools_block);
-    if (with_system && (!sp || !ss)) {
-        snprintf(err, errsz, "a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile");
-        return NULL;
-    }
-    size_t cap = strlen(text) + strlen(up) + strlen(us) + strlen(ap) + strlen(think) + 1;
-    char *line = NULL;
-    if (with_system) {
-        if (effort_line) {
-            const char *level = settings_effort(st), *at = strstr(effort_line, "{effort}");
-            if (!level || !at) {
-                snprintf(err, errsz, "the model's profile has chat.effort_line without a usable effort level");
-                return NULL;
-            }
-            line = xmalloc(strlen(effort_line) + strlen(level) + 1);
-            sprintf(line, "%.*s%s%s", (int)(at - effort_line), effort_line, level, at + strlen("{effort}"));
-        }
-        cap += 2 * (strlen(sp) + strlen(ss)) + (line ? strlen(line) : 0) + (tools_block ? strlen(tools_block) : 0) + (has_sys ? strlen(system) : 0) + (join ? strlen(join) : 0);
-    }
+    char *head = first ? system_turn(st, system, tools_block, err, errsz) : xstrdup("");
+    if (!head) return NULL;
+    const size_t cap = strlen(head) + strlen(text) + strlen(up) + strlen(us) + strlen(ap) + strlen(think) + 1;
     char *w = xmalloc(cap);
-    size_t o = 0;
-#define PUT(x) do { const char *p_ = (x); if (p_) o += (size_t)snprintf(w + o, cap - o, "%s", p_); } while (0)
-    if (with_system) {
-        PUT(sp);
-        PUT(line);
-        PUT(tools_block);
-        if (!(effort_line && separate)) {
-            if (tools_block && has_sys) PUT(join);
-            if (has_sys) PUT(system);
-        }
-        PUT(ss);
-        if (effort_line && separate && has_sys) {
-            PUT(sp);
-            PUT(system);
-            PUT(ss);
-        }
-    }
-    PUT(up);
-    PUT(text);
-    PUT(us);
-    PUT(ap);
-    PUT(think);
-#undef PUT
-    free(line);
+    snprintf(w, cap, "%s%s%s%s%s%s", head, up, text, us, ap, think);
+    free(head);
     return w;
 }
 
 static void run_turn_impl(chat *ch, const char *text) {
     repl_cfg *c = ch->c;
     settings *st = c->st;
+    ch->usage = (chat_usage){0}; // a turn that is refused before it begins (a profile without its pieces) leaves nothing of the one before
     char *tools_block = ch->turns == 0 && ch->tp ? tools_system_block(st) : NULL; // the first turn of a conversation tells the model about the tools
     char err[512];
     char *w = chat_render_prompt(st, ch->system, tools_block, ch->turns == 0, text, err, sizeof err);
@@ -578,6 +570,8 @@ static void run_turn_impl(chat *ch, const char *text) {
     if (!w) { msg(ch, CHAT_ERR, "error: %s\n", err); return; }
     ch->tool_turn_calls = 0;
     ch->tool_turn_bytes = 0;
+    ch->usage.cached_tokens = model_n_past(c->m); // the tokens the model state already holds
+    ch->usage.prompt_tokens = ch->usage.cached_tokens;
     int rc = run_prompt(ch, w);
     int limit_passes = 0;
     while (rc == 0 && ch->tp && ch->last_why != STOP_INT && tool_parser_count(ch->tp) > 0) {
@@ -637,6 +631,7 @@ static void stats_view(chat *ch) {
         ADD("drafting      up to %d per step, %llu drafted, %llu accepted (%.1f%%)\n", c->draft_max, (unsigned long long)ch->drafted, (unsigned long long)ch->accepted,
             ch->drafted ? 100.0 * (double)ch->accepted / (double)ch->drafted : 0.0);
     else ADD("drafting      off\n");
+    if (c->draft_max > 0 && ch->dctl) { char dt[1500]; draft_ctl_format(ch->dctl, dt, sizeof dt); ADD("%s", dt); }
     if (model_cache_starting(c->m)) ADD("expert cache  started small and is growing to its size (the first message waits for it)\n");
     else if (model_cache_given_back(c->m)) ADD("expert cache  released: %.0f MiB given back while idle, regrown at the next message (this command does not start it)\n", (double)model_cache_released_bytes(c->m) / (1 << 20));
     else ADD("expert cache  %.2f GiB of %.2f GiB used, hit rate %.1f%%, %.2f GiB read from NVMe\n", (double)es.used_bytes / (1 << 30), (double)es.pool_bytes / (1 << 30),
@@ -757,3 +752,193 @@ int chat_command(chat *ch, const char *line, const char *arg) {
     } else msg(ch, CHAT_ERR, "unknown command '%s' (try /help)\n", line);
     return 0;
 }
+
+// ---- the message-list entry (M2p-a): a whole conversation rendered as the CLI's turns would have rendered it, for the server's engine
+
+typedef struct { char *p; size_t n, cap; } rbuf;
+static void rb_add(rbuf *b, const char *s) {
+    if (!s) return;
+    const size_t l = strlen(s);
+    if (b->n + l + 1 > b->cap) { b->cap = (b->n + l + 1) * 2; b->p = realloc(b->p, b->cap); if (!b->p) die("out of memory"); }
+    memcpy(b->p + b->n, s, l + 1);
+    b->n += l;
+}
+static char *rb_take(rbuf *b) { if (!b->p) rb_add(b, ""); return b->p; }
+
+// The system turn of the first message of a conversation, "" when there is none (chat_render_prompt's rule, see there). NULL with err when a piece is missing.
+static char *system_turn(const settings *st, const char *system, const char *tools_block, char *err, size_t errsz) {
+    const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str;
+    const char *join = st->v[PK_TOOL_SYSTEM_JOIN].str, *effort_line = st->v[PK_EFFORT_LINE].str;
+    const int has_sys = system && *system;
+    const int separate = st->v[PK_SYSTEM_SEPARATE].str && !strcmp(st->v[PK_SYSTEM_SEPARATE].str, "on");
+    if (!(effort_line || has_sys || tools_block)) return xstrdup("");
+    if (!sp || !ss) {
+        snprintf(err, errsz, "a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile");
+        return NULL;
+    }
+    char *line = NULL;
+    if (effort_line) {
+        const char *level = settings_effort(st), *at = strstr(effort_line, "{effort}");
+        if (!level || !at) {
+            snprintf(err, errsz, "the model's profile has chat.effort_line without a usable effort level");
+            return NULL;
+        }
+        line = xmalloc(strlen(effort_line) + strlen(level) + 1);
+        sprintf(line, "%.*s%s%s", (int)(at - effort_line), effort_line, level, at + strlen("{effort}"));
+    }
+    rbuf b = {0};
+    rb_add(&b, sp);
+    rb_add(&b, line);
+    rb_add(&b, tools_block);
+    if (!(effort_line && separate)) {
+        if (tools_block && has_sys) rb_add(&b, join);
+        if (has_sys) rb_add(&b, system);
+    }
+    rb_add(&b, ss);
+    if (effort_line && separate && has_sys) {
+        rb_add(&b, sp);
+        rb_add(&b, system);
+        rb_add(&b, ss);
+    }
+    free(line);
+    return rb_take(&b);
+}
+
+static int tool_pieces_ok(const settings *st) {
+    static const int keys[] = {PK_TOOL_SYSTEM_HEAD, PK_TOOL_ITEM_PREFIX, PK_TOOL_SYSTEM_TAIL, PK_TOOL_CALL_OPEN, PK_TOOL_CALL_CLOSE, PK_TOOL_FUNCTION_OPEN, PK_TOOL_FUNCTION_CLOSE,
+                               PK_TOOL_PARAM_OPEN, PK_TOOL_PARAM_CLOSE, PK_TOOL_NAME_END, PK_TOOL_RESPONSE_TURN, PK_TOOL_RESPONSE_OPEN, PK_TOOL_RESPONSE_CLOSE};
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) if (!st->v[keys[i]].str) return 0;
+    return 1;
+}
+
+// One call as the model writes it (the example in tool.system_tail): <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>
+static void render_call(rbuf *b, const settings *st, const chat_call *c) {
+    rb_add(b, st->v[PK_TOOL_CALL_OPEN].str);
+    rb_add(b, "\n");
+    rb_add(b, st->v[PK_TOOL_FUNCTION_OPEN].str);
+    rb_add(b, c->name);
+    rb_add(b, st->v[PK_TOOL_NAME_END].str);
+    rb_add(b, "\n");
+    for (size_t i = 0; i < c->n; i++) {
+        rb_add(b, st->v[PK_TOOL_PARAM_OPEN].str);
+        rb_add(b, c->k[i]);
+        rb_add(b, st->v[PK_TOOL_NAME_END].str);
+        rb_add(b, "\n");
+        rb_add(b, c->v[i]);
+        rb_add(b, "\n");
+        rb_add(b, st->v[PK_TOOL_PARAM_CLOSE].str);
+        rb_add(b, "\n");
+    }
+    rb_add(b, st->v[PK_TOOL_FUNCTION_CLOSE].str);
+    rb_add(b, "\n");
+    rb_add(b, st->v[PK_TOOL_CALL_CLOSE].str);
+}
+
+char *chat_render_messages(const settings *st, const chat_conversation *c, char *err, size_t errsz) {
+    const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str, *as = st->v[PK_ASSISTANT_SUFFIX].str;
+    const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str, *join = st->v[PK_TOOL_SYSTEM_JOIN].str, *close = st->v[PK_THINK_CLOSE].str;
+    const char *think_on = st->v[PK_THINK_ON].str, *think_off = st->v[PK_THINK_OFF].str;
+    const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
+    if (!up || !us || !ap || !as || !think_on || !think_off) {
+        snprintf(err, errsz, "the model's profile lacks chat.user_prefix, user_suffix, assistant_prefix, assistant_suffix, think_on or think_off");
+        return NULL;
+    }
+    if ((c->n_tools || c->force_call) && !tool_pieces_ok(st)) {
+        snprintf(err, errsz, "the model's profile has no tool calling (the tool.* keys): tools cannot be rendered");
+        return NULL;
+    }
+    size_t i = 0;
+    rbuf sys = {0};
+    int n_sys = 0;
+    for (; i < c->n && !strcmp(c->msgs[i].role, "system"); i++) { // the leading system messages are one system prompt
+        if (n_sys++ && join) rb_add(&sys, join);
+        rb_add(&sys, c->msgs[i].content);
+    }
+    rbuf tb = {0};
+    if (c->n_tools) {
+        rb_add(&tb, st->v[PK_TOOL_SYSTEM_HEAD].str);
+        for (size_t k = 0; k < c->n_tools; k++) {
+            rb_add(&tb, st->v[PK_TOOL_ITEM_PREFIX].str);
+            rb_add(&tb, c->tools[k]);
+        }
+        rb_add(&tb, st->v[PK_TOOL_SYSTEM_TAIL].str);
+    }
+    char *head = system_turn(st, sys.p, tb.p, err, errsz);
+    free(sys.p);
+    free(tb.p);
+    if (!head) return NULL;
+    rbuf o = {0};
+    rb_add(&o, head);
+    free(head);
+    for (; i < c->n; i++) {
+        const chat_message *m = &c->msgs[i];
+        if (!strcmp(m->role, "user")) {
+            rb_add(&o, up);
+            rb_add(&o, m->content);
+            rb_add(&o, us);
+        } else if (!strcmp(m->role, "assistant")) {
+            rb_add(&o, ap);
+            if (m->reasoning && close) {
+                rb_add(&o, think_on);
+                rb_add(&o, m->reasoning);
+                rb_add(&o, close);
+            } else rb_add(&o, think_off);
+            rb_add(&o, m->content);
+            if (m->n_calls && !tool_pieces_ok(st)) {
+                snprintf(err, errsz, "the model's profile has no tool calling (the tool.* keys): the assistant's tool calls cannot be rendered");
+                free(o.p);
+                return NULL;
+            }
+            for (size_t k = 0; k < m->n_calls; k++) {
+                rb_add(&o, k ? "\n" : m->content && *m->content ? "\n\n" : "");
+                render_call(&o, st, &m->calls[k]);
+            }
+            rb_add(&o, as);
+        } else if (!strcmp(m->role, "tool")) {
+            size_t j = i;
+            while (j < c->n && !strcmp(c->msgs[j].role, "tool")) j++;
+            if (!tool_pieces_ok(st)) {
+                snprintf(err, errsz, "the model's profile has no tool calling (the tool.* keys): tool results cannot be rendered");
+                free(o.p);
+                return NULL;
+            }
+            char **res = xmalloc((j - i) * sizeof *res);
+            for (size_t k = i; k < j; k++) res[k - i] = (char *)(c->msgs[k].content ? c->msgs[k].content : "");
+            char *turn = tools_response_turn(st, res, (int)(j - i));
+            rb_add(&o, turn);
+            rb_add(&o, us);
+            free(turn);
+            free(res);
+            i = j - 1;
+        } else if (!strcmp(m->role, "system")) { // a system message after the conversation began
+            if (!sp || !ss) {
+                snprintf(err, errsz, "a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile");
+                free(o.p);
+                return NULL;
+            }
+            rb_add(&o, sp);
+            rb_add(&o, m->content);
+            rb_add(&o, ss);
+        } else {
+            snprintf(err, errsz, "unknown message role '%s'", m->role);
+            free(o.p);
+            return NULL;
+        }
+    }
+    rb_add(&o, ap);
+    rb_add(&o, c->force_call ? think_off : think); // a forced call is the answer itself, never part of the thinking
+    if (c->force_call) { // the call is forced: the answer starts with the profile's opener of a call (and the function's name)
+        rb_add(&o, st->v[PK_TOOL_CALL_OPEN].str);
+        rb_add(&o, "\n");
+        rb_add(&o, st->v[PK_TOOL_FUNCTION_OPEN].str);
+        if (c->force_name) {
+            rb_add(&o, c->force_name);
+            rb_add(&o, st->v[PK_TOOL_NAME_END].str);
+            rb_add(&o, "\n");
+        }
+    }
+    rb_add(&o, c->prefill);
+    return rb_take(&o);
+}
+
+chat_usage chat_last_usage(const chat *ch) { return ch->usage; }

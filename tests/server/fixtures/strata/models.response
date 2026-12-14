@@ -1,0 +1,8 @@
+HTTP/1.0 200 OK
+Server: BaseHTTP/0.6 Python/3.12.15
+Date: Mon, 07 Dec 2026 22:16:06 GMT
+Content-Type: application/json
+Content-Length: 451
+Connection: close
+
+{"object": "list", "data": [{"id": "inkling-2-mini-gsq-rco-iq3_s", "object": "model", "created": 1796594885, "owned_by": "strata", "status": {"value": "loaded"}, "max_model_len": 262144, "context_length": 262144, "max_context_length": 262144, "limit": {"context": 262144, "output": 262136}, "meta": {"n_ctx": 262144, "llamaswap": {"max_output_tokens": 262136}}, "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}}]}

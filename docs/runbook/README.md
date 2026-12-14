@@ -13,6 +13,8 @@ The guide does not depend on one model. Facts about a model are on its page in [
 | What does my machine need? How do I get the model and build the program? How do I start it the first time? | [Set up](setup.md) |
 | How do I run a prompt, a chat, the full-screen interface, or the tools? How do I reuse a prompt? | [Run](running.md) |
 | How much memory does it use? How do I set the cache size, the governor, the idle release, the preload and the power limit? | [Memory and power](memory.md) |
+| How do I serve the model over HTTP? | [The server](server.md) |
+| How do I use the coding agent, approve what it does, and keep a long conversation going? | [The agent](agent.md) |
 | How do I change the sampling, the presets, the profile, the config file or an environment switch? | [Settings](settings.md) |
 | How do I run the tests and the benchmarks? | [Tests and benchmarks](tests.md) |
 | It is slow, it was killed, the GPU is not found, or I have an error message. | [Troubleshooting](troubleshooting.md) |

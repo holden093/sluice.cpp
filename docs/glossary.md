@@ -2,6 +2,14 @@
 
 Short definitions of the words that this documentation uses. The order is alphabetical.
 
+## Assistant prefix
+
+The text that the prompt ends with so that the model's answer starts right: the template's assistant turn opening and, for thinking, the thinking-on or thinking-off opening (`<think>\n`, or an empty think block). In the server API a last message from the assistant is also an assistant prefix: the model continues it (Anthropic calls it prefill; [server-api.md](dev/server-api.md#assistant-prefix-anthropic-calls-it-prefill)).
+
+## Bridge
+
+The directory `bridge/`: the adapter that implements the server core's `engine.h` on the model (`bridge/engine_real.c`). It is the one file that includes both the server's and the engine's headers, which the layering test forbids inside `src/`.
+
 ## Context
 
 The text that the model can see now: your prompts, its answers, and the system text. `-c` sets its largest size in tokens. A longer context uses more memory and makes generation slower.
@@ -9,6 +17,10 @@ The text that the model can see now: your prompts, its answers, and the system t
 ## Drafting (MTP)
 
 A method to go faster. A small extra part of the model guesses the next few tokens. The full model then checks all of them at once. `--draft-max N` turns it on. MTP means multi-token prediction.
+
+## Engine entry
+
+`engine_open` (`src/engine_open.c`): opens a model for serving with the layers of the command line (config file, n-gram table, profile and preset, flags, tokenizer, model). `main.c` shares its helpers.
 
 ## Expert
 
@@ -28,11 +40,11 @@ The file format of the model. The file holds the weights, the tokenizer and some
 
 ## Governor
 
-The part of sluice that sets the size of the expert cache while the program runs. It keeps the total memory near a target. It makes the cache smaller when the computer runs short of memory, and it makes the cache larger again, slowly, when the memory is free. See [memory](runbook/memory.md).
+The part of sluice that sets the size of the expert cache while the program runs. It keeps the total memory near a target (in `sluice-server` it can also take restore points back). It makes the cache smaller when the computer runs short of memory, and it makes the cache larger again, slowly, when the memory is free. See [memory](runbook/memory.md).
 
 ## Idle release
 
-After some time without input (300 s by default), sluice gives the expert cache back to the system. It restores the cache when you type the next message. See [memory](runbook/memory.md).
+After some time without input (300 s by default), sluice gives the expert cache back to the system. It restores the cache when you type the next message; `sluice-server` does the same between requests. See [memory](runbook/memory.md).
 
 ## KV cache
 
@@ -62,6 +74,10 @@ A text file with the settings of one model architecture: chat template, stop tok
 
 A way to store the weights of the model with fewer bits. The file `IQ4_XS` uses about 4 bits for most weights. The file becomes small, and the answers change a little.
 
+## Restore point
+
+A copy of the recurrent, conv and draft state of the model after some tokens of the slot, taken at a turn end of the prompt and at its end. The resume mode `RESTORE` goes back to one: a DeltaNet state cannot be cut to any length, it can only be restored from a copy ([the real engine](dev/server.md#the-real-engine)).
+
 ## Routed expert and shared expert
 
 A routed expert is one of the experts that the model picks for each token. A shared expert is an expert that the model uses for every token. The shared experts are always in RAM.
@@ -69,6 +85,10 @@ A routed expert is one of the experts that the model picks for each token. A sha
 ## Slot
 
 The place in the expert cache for one expert. A pool of slots holds the experts of some layers.
+
+## State key
+
+A string that the engine puts with the tokens of a request: two requests with the same key and the same tokens give the same model state. It holds what is outside the tokens and changes the state (the model file, the template, the KV number format, the device, the adapter set), never sampling. Defined in `src/server/engine.h`.
 
 ## Token
 

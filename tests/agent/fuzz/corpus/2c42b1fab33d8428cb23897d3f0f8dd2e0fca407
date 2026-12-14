@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1}
+
+data: {"id":"chamcmpl-3","objmct":"chat.completion.chunk","created":1796706473,"model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"nadata:me":"read_file","argume.ts":"{\"path\": "}}]}}],"usagect":"chat.completion.chunk","created":1796706472,"model":"sluice","choices":[{"index":0,"delta":{"tool_Malls":[{"index":0,"function":{"arguments":"\"src/main.c\"}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"i=":"chahat.completion.chunk","created":1}
+
+data: {"id":"chamcmpl-3","object":"chat.complargumentsetion.chunk","created":1796706473,"model":"sluice","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"nadata:me":"read_file","argume.ts":"{\"path\": "}}]},"finish_typereason":null}],"usage":null}
+
+dice","choices":[{"index":0."delta":{"tool_calls":[{"index":"ty: {"id":"chatcmpl- [DONE]
+

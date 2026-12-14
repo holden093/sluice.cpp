@@ -1,0 +1,12 @@
+# test config
+model = /m/model.gguf
+preset = bare
+temp = 0.33
+top_k = 9
+cache_mib = 5000
+ctx = 8
+[model Some-Model]
+temp = 0.44
+[model Some-Other-Model]
+temp = 0.01
+top_k = 1

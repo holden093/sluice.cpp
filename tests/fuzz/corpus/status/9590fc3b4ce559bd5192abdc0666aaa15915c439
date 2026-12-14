@@ -1,0 +1,4 @@
+HTTP/1.1 200 OKCnoet
+ntn/json
+
+{"api_vermodel": {"ile": "Qwen2.65B-A3B-uf", "qu": 4096}, "speed": {"genTT.olsast": 11.0, "prstateqnti0": 3, "d": 12.5, "gast": 11.0, "p+rstateqnti0": 3, "drafped": 10, "acceptd": 10, "acbepted": 7}, "queue": {"waiting": 0}}

@@ -1,0 +1,161 @@
+// The chat screen as data: what is shown, and the frame that shows it. No terminal input or output here (ui.h does that).
+// All text that is not the program's own (replies, the model's name, paths, what was typed) is made safe with term_clean.
+#ifndef SLUICE_AGENT_SCREEN_H
+#define SLUICE_AGENT_SCREEN_H
+
+#include <stddef.h>
+
+// How the screen is drawn.
+typedef struct {
+    int colour;  // 0 none (bold and reverse only), 256, or 24 (truecolour)
+    int light;   // the "Warm Paper" palette instead of "Slate & Sage"
+    int ascii;   // ASCII characters only
+} look;
+
+int theme_known(const char *name);  // "dark", "light" or "auto"
+// From the theme's name, the --ascii flag and the environment (NO_COLOR, TERM, COLORTERM, COLORFGBG, the locale).
+look look_detect(const char *theme, int ascii);
+// The look used by the layout functions; view_frame sets the view's own.
+void layout_look(const look *l);
+
+// What colour says. Without colour the same is said by a tag in words.
+typedef enum {
+    TONE_PLAIN,
+    TONE_OK,
+    TONE_WARN,
+    TONE_ERR,
+    TONE_ACTION,    // an approval is waiting
+    TONE_ELEVATED,  // other rights are asked for
+    TONE_SYSTEM,    // system access
+    TONE_ADDED,     // lines a change adds
+    TONE_REMOVED,
+    TONE_COUNT
+} tone;
+
+// the tag of a tone, "" for TONE_PLAIN; n: the number of lines of TONE_ADDED and TONE_REMOVED
+void tone_tag(tone t, long n, char *out, size_t size);
+
+typedef enum {
+    G_PROMPT, G_CLOSED, G_OPEN, G_RULE, G_BULLET, G_CODE_TOP, G_CODE_END, G_CODE_BAR, G_CUT, G_DOTS, G_DOT,
+    G_OK, G_FAIL, G_BUSY, G_HALF, G_WARN, G_ARROW, G_COUNT
+} glyph_id;
+
+const char *glyph(glyph_id g, int ascii);
+
+#define NARROW_BELOW 68  // columns: under this the header is one line, the margins 1 cell, and buttons stand one per row
+
+// Rows of a given width, each a string with its own colour sequences.
+typedef struct {
+    char **p;
+    size_t n, cap;
+} rows;
+
+void rows_free(rows *r);
+// A reply: headings, lists, fenced code (cut at the edge, not wrapped), `code`, **bold**, *italic*; other text wrapped.
+void layout_markdown(rows *out, const char *text, size_t len, int width);
+// Text as it is, wrapped; first begins the first row, next every later one.
+void layout_plain(rows *out, const char *text, size_t len, int width, const char *first, const char *next, const char *style);
+
+typedef enum { ENTRY_USER, ENTRY_REPLY, ENTRY_THOUGHT, ENTRY_NOTE, ENTRY_TOOL, ENTRY_ASK } entry_kind;
+
+// what an approval card asks for
+// ASK_ELEVATED asks nothing: it shows a command that is never run.
+typedef enum { ASK_EDIT, ASK_READ, ASK_UNDO, ASK_COMMAND, ASK_SYSTEM, ASK_ELEVATED } ask_kind;
+
+#define CARD_LINES 40  // of a result shown in an open card
+#define CHANNEL_USER 1    // the user's service manager and session bus
+#define CHANNEL_SYSTEM 2  // the system bus
+#define NET_OFF "network off: kernel lacks Landlock abstract-socket scope"
+#define CARD_WHY 300   // bytes of the model's reason shown on an approval card
+
+typedef struct {
+    entry_kind kind;
+    char *text;
+    size_t len, cap;
+    int tokens;  // ENTRY_THOUGHT: pieces received
+    int open;    // ENTRY_THOUGHT, ENTRY_TOOL: unfolded
+    // ENTRY_TOOL (text holds the result): what was done, why it failed or what it found
+    char *title, *note;
+    long first_line, last_line, ms;  // 0, 0, -1: not said
+    int failed;
+    int output;  // ENTRY_TOOL: the card of a command, whose result the pager shows
+    // ENTRY_ASK: title is the target, note the reason, text the diff
+    ask_kind ask;
+    int creates, hidden;
+    int channels;  // ASK_SYSTEM: CHANNEL_*, the buses asked for
+    long added, removed;
+    tone tone;   // ENTRY_NOTE
+    // the rows made last time, and what they were made from
+    rows made;
+    int made_width, made_open, made_tokens;
+    size_t made_len;
+    int made_look, made_tone, made_height;
+} entry;
+
+typedef struct {
+    // the header; NULL or negative: left out
+    const char *project;
+    int rules;  // of AGENTS.md; -1 if there is no such file
+    const char *rules_error;  // or why the file cannot be read
+    look look;
+    int remote;
+    const char *name;  // what the header calls the agent ("Gideon")
+    const char *model, *thinking;
+    long long context_used, context_limit;
+    double speed;  // tokens/s of the last answer
+    const char *state;       // the server's state, or NULL
+    double speed_live;       // tokens/s of the answer that is coming, or negative
+    double cache_hit;        // percent of the experts found in memory, or negative
+    int status_unavailable;  // the status could not be had: the header says so
+    const char *drawer;      // the lines of the drawer under the header, or NULL when it is closed
+    // the conversation
+    entry *e;
+    size_t n, cap;
+    long top;    // the first row shown, while not following
+    int follow;  // the end is shown and stays shown
+    // the input box
+    const char *input;  // "" or UTF-8 with newlines
+    size_t cursor;      // a byte offset into input
+    const char *hint;  // items, one per line; those that do not fit are left out from the right
+    // shown over everything while set: a diff or a list, from modal_top on
+    const char *modal_title, *modal_text;
+    long modal_top;
+    int modal_plain;         // the text is not a diff
+    const char *modal_find;  // the text searched for (plain only), or NULL
+    int modal_seek;          // go to the next match: 1 from the top line on, 2 after it
+    int modal_missed;        // the last search found nothing
+    long modal_hit;          // the line of the last match, or -1
+    // the card whose first row is waited for (an entry, or -1), and whether it has been on the screen
+    int net_off;  // commands run without a network, and the cards say why
+    const char *home_read;  // what of the home folder commands can read, or NULL
+    long watch;
+    int seen;
+    // of the last frame
+    int pane_height, header_rows;
+    long *shown;  // for each row of the pane, the entry whose first row it is, or -1
+    int shown_n;
+} view;
+
+void view_init(view *v);
+void view_free(view *v);
+entry *view_add(view *v, entry_kind kind, const char *text, size_t len);  // NULL without memory
+void entry_append(entry *e, const char *text, size_t len);
+// The card of a tool call. first and last: the lines read (0: none); ms: negative if not said.
+entry *view_add_card(view *v, const char *title, const char *note, int failed, long first, long last, long ms,
+                     const char *result, size_t len);
+// An approval card; it takes the keys the caller gives it. view_settle makes it the card of what was done.
+entry *view_add_ask(view *v, ask_kind kind, const char *path, const char *why, const char *diff, int creates, int hidden,
+                    long added, long removed);
+void view_settle(entry *e, const char *title, const char *note, int failed, long first, long last, long ms,
+                 const char *details);
+// The whole screen as one string to be written at once. NULL without memory.
+char *view_frame(view *v, int width, int height, size_t *len);
+// Rows up (negative) or down; reaching the end follows it again.
+void view_scroll(view *v, long by);
+// The entry that begins on this row of the screen (counted from 1) in the last frame, or -1.
+long view_entry_at(const view *v, int screen_row);
+
+// The buttons of an approval card (A2): beside each other, or one per row in a narrow window.
+void layout_buttons(rows *out, const char *const *labels, size_t n, int window_width);
+
+#endif

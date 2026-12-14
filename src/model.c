@@ -146,18 +146,37 @@ int model_gpu_fit(const model *m, char *why, size_t cap) {
     return gpu_impl_for(m, why, cap) != NULL;
 }
 
-// 1 and the reason when the GPU cannot answer a batch of n tokens at position pos0: qwen4exp's dense attention reads every cell of a context up to idx_top_blocks * idx_compress + idx_compress - 1
-// tokens (2,051), which is what the indexer's own answer is up to there; a longer context needs its sparse selection on the GPU (Q4.10). 0 when the batch is within it (or the model has no indexer).
+// The context that the GPU's attention reaches: qwen4exp's dense attention reads every cell of a context up to idx_top_blocks * idx_compress + idx_compress - 1 tokens (2,051), which is what the
+// indexer's own answer is up to there; a longer context needs its sparse selection on the GPU (Q4.10). 0 for a model without an indexer (no limit of this kind).
+static int gpu_dense_reach(const model *m) {
+    const char *e = getenv("SLUICE_GPU_SPARSE"); // LP-B12: the sparse selection on the GPU is behind a switch until the laptop's B3; with it, no context is refused or stopped here
+    if (e && atoi(e) != 0) return 0;
+    return m->idx_dim > 0 ? m->idx_compress * m->idx_top_blocks + m->idx_compress - 1 : 0;
+}
+
+// 1 and the reason when the GPU cannot answer a batch of n tokens at position pos0 (it would pass that reach); 0 when the batch is within it.
 int model_gpu_over_budget(const model *m, int pos0, int n, char *why, size_t cap) {
-    if (m->idx_dim <= 0) return 0;
-    const int limit = m->idx_compress * m->idx_top_blocks + m->idx_compress - 1;
-    if (pos0 + n <= limit) return 0;
+    const int limit = gpu_dense_reach(m);
+    if (!limit || pos0 + n <= limit) return 0;
     snprintf(why, cap, "a context of %d tokens is more than the %d the GPU attends densely: the indexer's sparse selection on the GPU comes with Q4.10 (use --cpu)", pos0 + n, limit);
     return 1;
 }
 
 // 1 and the reason when the model runs on the GPU and a prompt of n_tokens tokens is more than the GPU answers (main checks the prompt before the prefill); 0 otherwise (also on the CPU).
 int model_gpu_prompt_refusal(const model *m, int n_tokens, char *why, size_t cap) { return m->gpu && model_gpu_over_budget(m, 0, n_tokens, why, cap); }
+
+// 1 when the model decodes on the GPU: it was asked for and there is one (without one, gpu_create says so and the run is on the CPU).
+int model_on_gpu(const model *m) { return m->gpu != NULL; }
+
+// The tokens of context that this run can hold: n_ctx, or the GPU's attention reach where the model decodes on the GPU and that is smaller. why: the reason when it is the reach (the turn loops
+// stop at this number and print it), else "". Every turn loop stops before the decode that would pass it, so the GPU's own checks (gpu_sycl.cpp) are never reached from a request.
+int model_context_reach(const model *m, char *why, size_t cap) {
+    why[0] = 0;
+    const int limit = gpu_dense_reach(m);
+    if (!m->gpu || m->dump_attn || !limit || limit >= m->n_ctx) return m->n_ctx;
+    snprintf(why, cap, "the GPU attends at most %d tokens of context densely: the indexer's sparse selection on the GPU comes with Q4.10 (--cpu has no such limit)", limit);
+    return limit;
+}
 
 // True if no decode of this model falls back to the CPU, which reads the expert slots as the GGUF file stores them: the --dump-attn
 // debug path does. (--draft-max is capped at 62, so a verify never reaches the 64 rows the GPU path leaves to the CPU.) The SYCL backend
@@ -413,8 +432,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (p->gpu) {
         char why[256];
         if (!model_gpu_fit(m, why, sizeof why)) die("the GPU backend cannot run this model: %s (use --cpu)", why);
-        // qwen4exp's MTP head runs on the CPU only until Q4.9f: drafting with the GPU forward is refused (the CPU path drafts).
-        if (m->hc && p->draft_max > 0) die("--draft-max %d is not available for qwen4exp on the GPU yet: its MTP head has no GPU kernels until Q4.9f (use --cpu, or --draft-max 0)", p->draft_max);
+        // qwen4exp's MTP head runs on the CPU only until Q4.9f: drafting with the GPU forward is refused (the CPU path drafts). Q4.9f-a built the verify decode's rollback on the GPU (its snapshot kernels checked on carl's OpenCL CPU device only, the wiring not yet run on the GPU);
+        // SLUICE_TEST_Q4_GPU_DRAFT=1 (a test) lifts the refusal here and in q4_decode until the GPU's own checks pass.
+        if (m->hc && p->draft_max > 0 && !getenv("SLUICE_TEST_Q4_GPU_DRAFT")) die("--draft-max %d is not available for qwen4exp on the GPU yet: its MTP head has no GPU kernels until Q4.9f (use --cpu, or --draft-max 0)", p->draft_max);
         // The shared expert width is a weight shape: read from the tensor, before any weight is loaded or imported.
         const gpu_impl *impl = gpu_impl_for(m, why, sizeof why);
         for (int il = 0; il < m->n_layer; il++) {
@@ -1920,7 +1940,7 @@ static void attn_full(model *m, layer *l, slot_state *st, const float *x, int n,
     Q4TAP("at_q", q, n, H * D);
     float *a = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
     idx_sel sel;
-    if (l->idx_k.t) model_idx_prepare(m, l, st, x, n, pos0, &sel); // qwen4exp: the indexer picks the cells of the tokens whose context is longer than its budget
+    if (l->idx_k.t) model_idx_prepare_q(m, l, st, x, q, n, pos0, &sel); // qwen4exp: the indexer picks the cells of the tokens whose context is longer than its budget
     attn_ctx c = {m, st, n, pos0, q, a, l->idx_k.t ? &sel : NULL};
     const double t_scan = now_sec();
     if (n * HK >= m->n_threads) {
@@ -1930,6 +1950,7 @@ static void attn_full(model *m, layer *l, slot_state *st, const float *x, int n,
             for (int kh = 0; kh < HK; kh++) attn_scan_parallel(&c, t, kh);
     }
     m->t.attention_scan += now_sec() - t_scan;
+    if (model_test_hooks.attended && l->idx_k.t) model_test_hooks.attended(m, l, st, n, pos0, &sel, a);
     if (m->dbg_attn && pos0 >= m->dbg_attn_from) {
         // One record: layer, n, pos0, queries [n][H][D], scan results [n][H][D].
         const int hdr[3] = {(int)(l - m->layers), n, pos0};
@@ -2592,6 +2613,7 @@ static void mtp_free(model *m) {
 }
 static void mtp_reset(model *m) {
     m->mtp_past = 0;
+    m->mtp_epoch++;
     memset(m->mtp_pending, 0, (size_t)m->h_width * sizeof(float));
 }
 static size_t mtp_state_bytes(const model *m) { return (size_t)m->h_width * sizeof(float); }
@@ -2599,9 +2621,13 @@ static void mtp_state_save(const model *m, void *dst) { memcpy(dst, m->mtp_pendi
 static void mtp_state_load(model *m, const void *src, int n_past) {
     memcpy(m->mtp_pending, src, (size_t)m->h_width * sizeof(float));
     m->mtp_past = n_past;
+    m->mtp_epoch++;
 }
 static void mtp_rollback(model *m) { m->mtp_past = m->n_past; }
-static void mtp_fill(model *m, int n_cells) { m->mtp_past = n_cells; }
+static void mtp_fill(model *m, int n_cells) {
+    m->mtp_past = n_cells;
+    m->mtp_epoch++;
+}
 
 // qwen35moe's MTP head behind the draft operations, unchanged: one attention + MoE block that re-enters with the embedding of the next token and the main
 // model's hidden state.

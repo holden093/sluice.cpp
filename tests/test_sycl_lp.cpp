@@ -1,0 +1,457 @@
+// LP-B12: lp_sparse_attn (src/sycl/lp_sparse.cpp: the indexer's selection and the attention over the picked cells, as the GPU forward calls it) against a host reference in double, on random data, on
+// whatever device tests/lp_cpu_dev.cpp finds (the OpenCL CPU device on carl; exit 77 without a usable one). No model.
+//   1. selection: the device's picks are exactly the host's total order (score descending, block id ascending; the host scores in double) and exactly what the CPU's model_topk picks
+//      from the device's own scores; the cell lists are exactly the picked blocks' cells and the token's own incomplete block;
+//   2. attention: over the device's own lists, within 1e-5 of the largest value of the host's double result (the exp port and the summation order are the device's);
+//   3. dense tokens (at most top_blocks blocks visible) get every cell up to themselves; the token with exactly top_blocks and with top_blocks + 1 blocks are the boundary;
+//   4. batch invariance: every token's attention output and picks are bit-equal whether it is run alone, in a batch of 4, 64, the whole sequence, or in a batch that straddles the limit, and whether
+//      the chunks hold 1 token or 1,024 (TQ = 1: no token's result depends on its neighbours);
+//   5. the scratch: a chunk never holds more tokens than its budget allows.
+// usage: test_sycl_lp [seed]
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include <sycl/sycl.hpp>
+
+#include "kernels_lp.h"
+#include "lp_sparse.h"
+#include "model_topk.h"
+#include "sycl/gpu_sycl_test.h"
+#include "sycl/sycl_dev.hpp"
+#include "sycl/sycl_kernels.h"
+#include "sycl/sycl_mem.h"
+extern "C" {
+#include "util.h"
+#include "model_impl.h"
+}
+
+static uint64_t rs = 88172645463325252ull;
+static double rnd() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (double)(rs >> 11) / 9007199254740992.0; }
+static float rndf(float a) { return (float)((rnd() * 2 - 1) * a); }
+static int fails = 0;
+#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static uint16_t f2h(float f) { return sycl::bit_cast<uint16_t>(sycl::half(f)); }
+static float h2f(uint16_t h) { return (float)sycl::bit_cast<sycl::half>(h); }
+
+template <class T> static T *sh(size_t n) {
+    T *p = (T *)sy_alloc_shared(n * sizeof(T));
+    if (!p) die("no shared memory");
+    memset(p, 0, n * sizeof(T));
+    return p;
+}
+
+struct Dims { int H = 4, D = 128, C = 4, K = 8, n_rot = 64, NH = 8, HK = 1, HD = 256, n_ctx; float eps = 1e-6f; };
+
+struct Data {
+    Dims d;
+    int N;                    // tokens of the sequence (positions 0 .. N - 1)
+    uint16_t *pool, *kk, *vv; // device-readable
+    float *qn;                // the norm weight
+    std::vector<float> iq0;   // [N][H][D] raw products
+    std::vector<float> rope;  // [N][n_rot]
+    std::vector<float> q;     // [N][NH][HD] attention queries
+};
+
+static void make(Data &s, int N, int K) {
+    s.d.K = K;
+    s.N = N;
+    s.d.n_ctx = N + 8;
+    const Dims &d = s.d;
+    const int nb = N / d.C + 1;
+    s.pool = sh<uint16_t>((size_t)nb * d.D);
+    s.kk = sh<uint16_t>((size_t)d.HK * d.n_ctx * d.HD);
+    s.vv = sh<uint16_t>((size_t)d.HK * d.n_ctx * d.HD);
+    s.qn = sh<float>(d.D);
+    for (int i = 0; i < d.D; i++) s.qn[i] = 0.5f + (float)rnd();
+    for (size_t i = 0; i < (size_t)nb * d.D; i++) s.pool[i] = f2h(rndf(1.0f));
+    // blocks that matter more: a few with large keys so the picks are not all near ties
+    for (int b = 0; b < nb; b += 7)
+        for (int i = 0; i < d.D; i++) s.pool[(size_t)b * d.D + i] = f2h(rndf(3.0f));
+    for (size_t i = 0; i < (size_t)d.HK * d.n_ctx * d.HD; i++) { s.kk[i] = f2h(rndf(1.0f)); s.vv[i] = f2h(rndf(1.0f)); }
+    s.iq0.resize((size_t)N * d.H * d.D);
+    for (auto &x : s.iq0) x = rndf(2.0f);
+    s.rope.resize((size_t)N * d.n_rot);
+    for (int t = 0; t < N; t++)
+        for (int i = 0; i < d.n_rot / 2; i++) {
+            const double ang = t * std::pow(10000.0, -2.0 * i / d.n_rot);
+            s.rope[(size_t)t * d.n_rot + 2 * i] = (float)std::cos(ang);
+            s.rope[(size_t)t * d.n_rot + 2 * i + 1] = (float)std::sin(ang);
+        }
+    s.q.resize((size_t)N * d.NH * d.HD);
+    for (auto &x : s.q) x = rndf(1.5f);
+}
+
+struct Run {
+    std::vector<float> out;                // [n][NH][HD]
+    std::vector<std::vector<int>> picks;   // per token (sparse only)
+    std::vector<std::vector<int>> cells;   // per token
+    std::vector<std::vector<float>> scores; // per token: the visible scores
+    std::vector<char> sparse;
+};
+
+struct Cap { Run *r; int pos0, t_base; const Dims *d; };
+static void on_chunk(void *ctx, int t0, int nt, const int *blocks, const int *count, const int *cells, const int *cnt, const float *scores, int ld, int max_cells) {
+    Cap *c = (Cap *)ctx;
+    for (int t = 0; t < nt; t++) {
+        const int tok = t0 + t, nv = (c->pos0 + tok + 1) / c->d->C;
+        c->r->cells[tok].assign(cells + (size_t)t * max_cells, cells + (size_t)t * max_cells + cnt[t]);
+        if (nv > c->d->K) {
+            c->r->sparse[tok] = 1;
+            c->r->picks[tok].assign(blocks + (size_t)t * c->d->K, blocks + (size_t)t * c->d->K + count[t]);
+            c->r->scores[tok].assign(scores + (size_t)t * ld, scores + (size_t)t * ld + nv);
+        }
+    }
+}
+
+// the production call for tokens pos0 .. pos0 + n - 1 of the sequence; the chunking is the scratch's
+static Run run(const Data &s, lp_scratch *sc, int pos0, int n) {
+    const Dims &d = s.d;
+    float *iq = sh<float>((size_t)n * d.H * d.D), *rope = sh<float>((size_t)n * d.n_rot), *q = sh<float>((size_t)n * d.NH * d.HD), *out = sh<float>((size_t)n * d.NH * d.HD);
+    memcpy(iq, s.iq0.data() + (size_t)pos0 * d.H * d.D, (size_t)n * d.H * d.D * 4);
+    memcpy(rope, s.rope.data() + (size_t)pos0 * d.n_rot, (size_t)n * d.n_rot * 4);
+    memcpy(q, s.q.data() + (size_t)pos0 * d.NH * d.HD, (size_t)n * d.NH * d.HD * 4);
+    Run r;
+    r.picks.resize((size_t)n); r.cells.resize((size_t)n); r.scores.resize((size_t)n); r.sparse.assign((size_t)n, 0);
+    Cap cap = {&r, pos0, 0, &d};
+    lp_args a = {};
+    a.iq = iq; a.q_norm = s.qn; a.rope = rope; a.pool = s.pool; a.q = q; a.out = out; a.kv_k = s.kk; a.kv_v = s.vv;
+    a.n = n; a.pos0 = pos0; a.layer = 0; a.idx_heads = d.H; a.idx_dim = d.D; a.compress = d.C; a.top_blocks = d.K; a.n_rot = d.n_rot; a.heads = d.NH; a.kv_heads = d.HK; a.head_dim = d.HD; a.n_ctx = d.n_ctx;
+    a.eps = d.eps; a.on_chunk = on_chunk; a.ctx = &cap;
+    lp_sparse_attn(sc, &a);
+    sk_wait();
+    r.out.assign(out, out + (size_t)n * d.NH * d.HD);
+    sy_free(iq); sy_free(rope); sy_free(q); sy_free(out);
+    return r;
+}
+
+// host reference of one token in double: normed and rotated query heads, scores of the visible blocks
+static std::vector<double> ref_scores(const Data &s, int pos) {
+    const Dims &d = s.d;
+    const int nv = (pos + 1) / d.C;
+    std::vector<double> sc((size_t)nv, 0.0);
+    std::vector<double> qh((size_t)d.H * d.D);
+    for (int h = 0; h < d.H; h++) {
+        const float *x = s.iq0.data() + ((size_t)pos * d.H + h) * d.D;
+        double ss = 0;
+        for (int i = 0; i < d.D; i++) ss += (double)x[i] * x[i];
+        const double inv = 1.0 / std::sqrt(ss / d.D + d.eps);
+        for (int i = 0; i < d.D; i++) qh[(size_t)h * d.D + i] = x[i] * inv * s.qn[i];
+        double *q = &qh[(size_t)h * d.D];
+        const int half = d.n_rot / 2;
+        for (int i = 0; i < half; i++) {
+            const double c = s.rope[(size_t)pos * d.n_rot + 2 * i], sn = s.rope[(size_t)pos * d.n_rot + 2 * i + 1];
+            const double x0 = q[i], x1 = q[i + half];
+            q[i] = x0 * c - x1 * sn;
+            q[i + half] = x0 * sn + x1 * c;
+        }
+    }
+    for (int b = 0; b < nv; b++) {
+        double tot = 0;
+        for (int h = 0; h < d.H; h++) {
+            double qk = 0;
+            for (int i = 0; i < d.D; i++) qk += qh[(size_t)h * d.D + i] * h2f(s.pool[(size_t)b * d.D + i]);
+            tot += (qk > 0 ? qk : 0) / std::sqrt((double)d.D);
+        }
+        sc[(size_t)b] = tot;
+    }
+    return sc;
+}
+
+static std::vector<double> ref_attn(const Data &s, int pos, const std::vector<int> &cells) {
+    const Dims &d = s.d;
+    std::vector<double> out((size_t)d.NH * d.HD, 0.0);
+    for (int head = 0; head < d.NH; head++) {
+        const int kh = head / (d.NH / d.HK);
+        const float *q = s.q.data() + ((size_t)pos * d.NH + head) * d.HD;
+        std::vector<double> sc;
+        double mx = -1e300;
+        for (int c : cells) {
+            double dot = 0;
+            for (int i = 0; i < d.HD; i++) dot += (double)q[i] * h2f(s.kk[((size_t)kh * d.n_ctx + c) * d.HD + i]);
+            dot /= std::sqrt((double)d.HD);
+            sc.push_back(dot);
+            mx = std::max(mx, dot);
+        }
+        double den = 0;
+        for (double &v : sc) { v = std::exp(v - mx); den += v; }
+        for (size_t j = 0; j < cells.size(); j++)
+            for (int i = 0; i < d.HD; i++) {
+                const int sl = i / 32, w = i % 32;
+                out[(size_t)head * d.HD + i] += sc[j] / den * h2f(s.vv[(((size_t)kh * (d.HD / 32) + sl) * d.n_ctx + cells[j]) * 32 + w]);
+            }
+    }
+    return out;
+}
+
+static void check_run(const Data &s, const Run &r, int pos0, int n, const char *what, double &worst_attn, long &near_ties, long &sparse_tokens) {
+    const Dims &d = s.d;
+    for (int t = 0; t < n; t++) {
+        const int pos = pos0 + t, nv = (pos + 1) / d.C;
+        const int tail = pos + 1 - nv * d.C;
+        const std::vector<int> &cl = r.cells[(size_t)t];
+        // the list: picked blocks' cells ascending, then the tail
+        std::vector<int> want;
+        if (nv <= d.K) {
+            for (int c = 0; c <= pos; c++) want.push_back(c);
+            CHECK(!r.sparse[(size_t)t], "%s: token %d (%d blocks) must be dense", what, pos, nv);
+        } else {
+            CHECK(r.sparse[(size_t)t], "%s: token %d (%d blocks) must be sparse", what, pos, nv);
+            sparse_tokens++;
+            const std::vector<double> sc = ref_scores(s, pos);
+            std::vector<int> ord((size_t)nv);
+            for (int b = 0; b < nv; b++) ord[(size_t)b] = b;
+            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return sc[(size_t)a] > sc[(size_t)b]; });
+            std::vector<int> host(ord.begin(), ord.begin() + d.K);
+            std::sort(host.begin(), host.end());
+            const std::vector<int> &dev = r.picks[(size_t)t];
+            CHECK((int)dev.size() == d.K, "%s: token %d picked %zu blocks", what, pos, dev.size());
+            // The host scores are in double: on another device a float-rounding near tie could differ here alone; then restore a near-tie allowance for this
+            // comparison only (the model_topk comparison below stays exact).
+            if (dev != host) {
+                CHECK(false, "%s: token %d: the device's picks differ from the host's", what, pos);
+                near_ties++;
+            }
+            // the CPU's rule on the same float scores
+            const std::vector<float> &fs = r.scores[(size_t)t];
+            std::vector<int> cpu(fs.size());
+            model_topk(fs.data(), (int)fs.size(), d.K, cpu.data());
+            cpu.resize((size_t)d.K);
+            std::sort(cpu.begin(), cpu.end());
+            CHECK((int)fs.size() == nv && dev == cpu, "%s: token %d: the device's picks differ from model_topk on the device's scores", what, pos);
+            for (int b : dev) for (int i = 0; i < d.C; i++) want.push_back(b * d.C + i);
+            for (int c = nv * d.C; c <= pos; c++) want.push_back(c);
+            (void)tail;
+        }
+        CHECK(cl == want, "%s: token %d: the list is not the picked blocks' cells plus the tail (%zu vs %zu cells)", what, pos, cl.size(), want.size());
+        // the attention over the device's own list
+        const std::vector<double> ref = ref_attn(s, pos, cl);
+        double mx = 0, md = 0;
+        for (size_t i = 0; i < ref.size(); i++) { mx = std::max(mx, std::fabs(ref[i])); md = std::max(md, std::fabs(ref[i] - r.out[(size_t)t * d.NH * d.HD + i])); }
+        worst_attn = std::max(worst_attn, md / mx);
+        CHECK(md <= 1e-5 * mx + 1e-9, "%s: token %d: attention %.3e of the largest value", what, pos, md / mx);
+    }
+}
+
+// 6. the flash-style list attention (sk_lp_attn_flash) on lists made here, against the plain list kernel and the host in double: every list length at the edges of the 16-cell matrix rows, the 128-cell blocks and
+// the 512-cell splits, scattered picked blocks (rows gathered), runs of consecutive cells (rows loaded in place) and single scattered cells. The keys grow with the cell index and the queries are large, so
+// the running maximum moves in every block (the rescale of the accumulator and of the sum) and the split-K partials differ by orders of magnitude.
+static void flash_section() {
+    Dims d;
+    d.HK = 2; d.NH = 16;
+    d.n_ctx = 6000;
+    Data s;
+    s.d = d;
+    s.N = 0;
+    const size_t kn = (size_t)d.HK * d.n_ctx * d.HD;
+    s.kk = sh<uint16_t>(kn);
+    s.vv = sh<uint16_t>(kn);
+    for (size_t i = 0; i < kn; i++) {
+        const int c = (int)((i / d.HD) % d.n_ctx);
+        s.kk[i] = f2h(rndf(0.2f) * (1.0f + 4.0f * c / d.n_ctx));
+    }
+    for (size_t i = 0; i < kn; i++) s.vv[i] = f2h(rndf(1.0f));
+    const int max_cells = 2051;
+    const int lens[] = {1, 5, 15, 16, 17, 127, 128, 129, 255, 256, 257, 511, 512, 513, 640, 1023, 1024, 1025, 1536, 1537, 2047, 2048, 2049, 2051};
+    const int n = (int)(sizeof lens / sizeof *lens) * 3;
+    s.q.resize((size_t)n * d.NH * d.HD);
+    for (auto &x : s.q) x = rndf(3.0f);
+    float *q = sh<float>(s.q.size()), *flash = sh<float>(s.q.size()), *plain = sh<float>(s.q.size());
+    int *cells = sh<int>((size_t)n * max_cells), *cnt = sh<int>((size_t)n);
+    memcpy(q, s.q.data(), s.q.size() * 4);
+    std::vector<std::vector<int>> lists((size_t)n);
+    for (int t = 0; t < n; t++) {
+        const int len = lens[t / 3], kind = t % 3;
+        std::vector<int> &l = lists[(size_t)t];
+        if (kind == 1) { // one run of consecutive cells, not starting on a block of 16
+            const int first = 3 + (int)(rnd() * (d.n_ctx - len - 3));
+            for (int i = 0; i < len; i++) l.push_back(first + i);
+        } else { // kind 0: picked blocks of 4 cells; kind 2: single cells
+            const int c = kind == 0 ? 4 : 1;
+            std::vector<int> ord((size_t)(d.n_ctx / c));
+            for (size_t i = 0; i < ord.size(); i++) ord[i] = (int)i;
+            const size_t nb = (size_t)(len + c - 1) / c;
+            for (size_t i = 0; i < nb; i++) std::swap(ord[i], ord[i + (size_t)(rnd() * (double)(ord.size() - i))]);
+            std::sort(ord.begin(), ord.begin() + (long)nb);
+            for (size_t i = 0; i < nb; i++)
+                for (int j = 0; j < c && (int)l.size() < len; j++) l.push_back(ord[i] * c + j);
+        }
+        cnt[t] = (int)l.size();
+        for (int i = 0; i < max_cells; i++) cells[(size_t)t * max_cells + i] = i < cnt[t] ? l[(size_t)i] : -123456789; // past the list: never to be read
+    }
+    float *ws = sh<float>(sk_lp_attn_ws_bytes(n, d.HK, max_cells) / 4);
+    sk_lp_attn_flash(q, s.kk, s.vv, cells, cnt, flash, n, d.HK, d.n_ctx, max_cells, ws);
+    sk_lp_attn_list(q, s.kk, s.vv, cells, cnt, plain, n, d.HK, d.n_ctx, max_cells);
+    sk_wait();
+    double worst_host = 0, worst_plain = 0;
+    int bad = 0;
+    for (int t = 0; t < n; t++) {
+        // the host reference reads the queries of position t of s.q
+        const std::vector<double> ref = ref_attn(s, t, lists[(size_t)t]);
+        double mh = 0, mp = 0;
+        for (int head = 0; head < d.NH; head++) { // per head: a head's output is judged against its own largest value
+            double mx = 0, dh = 0, dp = 0;
+            for (int i = 0; i < d.HD; i++) {
+                const size_t k = (size_t)head * d.HD + i, at = (size_t)t * d.NH * d.HD + k;
+                mx = std::max(mx, std::fabs(ref[k]));
+                dh = std::max(dh, std::fabs(ref[k] - flash[at]));
+                dp = std::max(dp, (double)std::fabs(plain[at] - flash[at]));
+            }
+            mh = std::max(mh, dh / mx);
+            mp = std::max(mp, dp / mx);
+        }
+        worst_host = std::max(worst_host, mh);
+        worst_plain = std::max(worst_plain, mp);
+        if (!(mh <= 1e-5 && mp <= 1e-5) && bad++ < 8)
+            CHECK(false, "flash: list %d (%d cells, kind %d): %.3e from the host, %.3e from the plain list kernel", t, cnt[t], t % 3, mh, mp);
+        else if (!(mh <= 1e-5 && mp <= 1e-5)) fails++;
+    }
+    printf("flash list attention: %d lists of 1 to 2051 cells: worst deviation %.3e from the host, %.3e from the plain list kernel (per head, limit 1e-5); %d over the limit\n", n, worst_host, worst_plain, bad);
+    // bit-equal alone and in a batch (the split of a token depends on its own list only)
+    float *one = sh<float>((size_t)d.NH * d.HD);
+    int diff = 0;
+    for (int t = 0; t < n; t += 5) {
+        sk_lp_attn_flash(q + (size_t)t * d.NH * d.HD, s.kk, s.vv, cells + (size_t)t * max_cells, cnt + t, one, 1, d.HK, d.n_ctx, max_cells, ws);
+        sk_wait();
+        diff += memcmp(one, flash + (size_t)t * d.NH * d.HD, (size_t)d.NH * d.HD * 4) != 0;
+    }
+    CHECK(diff == 0, "flash: %d tokens differ between alone and in the batch", diff);
+    printf("flash list attention: %d of the tokens run alone differ in bits from the batch (must be 0)\n", diff);
+    sy_free(ws);
+    sy_free(q); sy_free(flash); sy_free(plain); sy_free(cells); sy_free(cnt); sy_free(one); sy_free(s.kk); sy_free(s.vv);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) rs ^= (uint64_t)atoll(argv[1]) * 0x9e3779b97f4a7c15ull;
+    sy_queue();
+    Dims d0;
+    const int K = 8;
+    Data s;
+    const int N = 400; // 100 blocks: dense up to 35, sparse from 36 on
+    make(s, N, K);
+    const size_t big_budget = (size_t)64 << 20;
+    lp_scratch *sc = lp_scratch_new(K, d0.C, N / d0.C + 1, big_budget, 1024, [](size_t n) { return (void *)sy_alloc_shared(n); }, [](void *p, size_t) { sy_free(p); }, d0.HK);
+    double worst = 0;
+    long near = 0, sparse_tokens = 0;
+    // 1-3: the whole sequence in one batch (dense, boundary and sparse tokens)
+    const Run whole = run(s, sc, 0, N);
+    check_run(s, whole, 0, N, "whole", worst, near, sparse_tokens);
+    printf("whole sequence: %d tokens (%ld sparse), worst attention deviation %.3e of the largest value, %ld pick differences\n", N, sparse_tokens, worst, near);
+    // the boundary: the token with exactly K blocks visible (position 4K - 1 + ... ) is dense, the next block boundary is sparse
+    CHECK(!whole.sparse[(size_t)(d0.C * K - 1)] && !whole.sparse[(size_t)(d0.C * (K + 1) - 2)] && whole.sparse[(size_t)(d0.C * (K + 1) - 1)], "the boundary: positions %d, %d dense and %d sparse", d0.C * K - 1, d0.C * (K + 1) - 2, d0.C * (K + 1) - 1);
+    // 4: batch invariance
+    long diff_out = 0, diff_pick = 0, tokens = 0;
+    auto compare = [&](const Run &r, int pos0, int n) {
+        for (int t = 0; t < n; t++) {
+            tokens++;
+            if (memcmp(r.out.data() + (size_t)t * d0.NH * d0.HD, whole.out.data() + (size_t)(pos0 + t) * d0.NH * d0.HD, (size_t)d0.NH * d0.HD * 4)) diff_out++;
+            if (r.picks[(size_t)t] != whole.picks[(size_t)(pos0 + t)] || r.cells[(size_t)t] != whole.cells[(size_t)(pos0 + t)]) diff_pick++;
+        }
+    };
+    for (int bs : {1, 4, 64}) {
+        for (int p0 = 0; p0 < N; p0 += bs) {
+            const int n = std::min(bs, N - p0);
+            if (bs == 1 && p0 % 3) continue; // a third of the single-token runs: each is a launch sequence
+            compare(run(s, sc, p0, n), p0, n);
+        }
+    }
+    // batches that straddle the limit (position 35 is the last dense token, 36 the first sparse one) and the block boundary
+    for (int p0 : {20, 31, 33, 35, 36}) compare(run(s, sc, p0, 17), p0, 17);
+    // the chunking: a budget of one token's row, and a chunk of 3 tokens
+    {
+        lp_scratch *tiny = lp_scratch_new(K, d0.C, N / d0.C + 1, (size_t)(N / d0.C + 1) * 4, 1024, [](size_t n) { return (void *)sy_alloc_shared(n); }, [](void *p, size_t) { sy_free(p); }, d0.HK);
+        CHECK(lp_scratch_chunk(tiny, N / d0.C) == 1, "a one-row budget holds %d tokens a chunk", lp_scratch_chunk(tiny, N / d0.C));
+        compare(run(s, tiny, 0, N), 0, N);
+        lp_scratch_free(tiny);
+        lp_scratch *three = lp_scratch_new(K, d0.C, N / d0.C + 1, big_budget, 3, [](size_t n) { return (void *)sy_alloc_shared(n); }, [](void *p, size_t) { sy_free(p); }, d0.HK);
+        compare(run(s, three, 5, 200), 5, 200);
+        lp_scratch_free(three);
+    }
+    printf("batch invariance: %ld tokens in batches of 1, 4, 64, 17 (straddling) and chunks of 1, 3 tokens: %ld outputs and %ld lists differ from the whole batch's (must be 0)\n", tokens, diff_out, diff_pick);
+    CHECK(diff_out == 0 && diff_pick == 0, "batch or chunk invariance broken");
+    // 5: the chunk rule
+    CHECK(lp_scratch_chunk(sc, 5000) == std::min<size_t>(1024, big_budget / 4 / 5000), "chunk of the 64 MiB scratch at 5,000 blocks is %d", lp_scratch_chunk(sc, 5000));
+    printf("scratch: %.2f MiB for %d-token chunks of K %d; a 5,000-block row is %d bytes, so the chunk is %d tokens\n", (double)lp_scratch_bytes(sc) / (1 << 20), 1024, K, 5000 * 4, lp_scratch_chunk(sc, 5000));
+    // a larger K (the real model's 512 blocks of 4 cells) on one batch: the radix kernel's range
+    {
+        Data b;
+        const int KB = 512, NB = 2400 * 1; // 600 blocks: sparse from block 513 on
+        make(b, NB, KB);
+        lp_scratch *s2 = lp_scratch_new(KB, 4, NB / 4 + 1, (size_t)32 << 20, 64, [](size_t n) { return (void *)sy_alloc_shared(n); }, [](void *p, size_t) { sy_free(p); }, b.d.HK);
+        double w2 = 0;
+        long n2 = 0, sp2 = 0;
+        const Run r2 = run(b, s2, 2040, 24); // tokens 2040 .. 2063: blocks visible 510 .. 516
+        check_run(b, r2, 2040, 24, "K512", w2, n2, sp2);
+        printf("K 512: positions 2040..2063 (the limit is position 2051 = 513 blocks): %ld sparse tokens, worst attention deviation %.3e, %ld pick differences, longest list %zu cells\n", sp2, w2, n2, r2.cells[23].size());
+        lp_scratch_free(s2);
+    }
+    // exact ties at the boundary: 11 distinct pooled keys repeated over 100 blocks, so every token's scores take at most 11 distinct values (blocks with the same key score exactly the same) and
+    // the 8th and 9th best are equal: the lower block id must win (the total order of the selection, independent of the batch and of the thread schedule)
+    {
+        Data t;
+        make(t, N, K);
+        const int nbt = N / d0.C + 1;
+        for (int b = 0; b < nbt; b++) memmove(t.pool + (size_t)b * d0.D, t.pool + (size_t)(b % 11) * d0.D, (size_t)d0.D * 2);
+        double w3 = 0;
+        long near3 = 0, sp3 = 0;
+        const Run rt = run(t, sc, 0, N);
+        check_run(t, rt, 0, N, "ties", w3, near3, sp3);
+        long exact = 0;
+        for (int tok = 0; tok < N; tok++) {
+            if (!rt.sparse[(size_t)tok]) continue;
+            std::vector<float> v = rt.scores[(size_t)tok];
+            std::sort(v.begin(), v.end(), std::greater<float>());
+            exact += v[(size_t)K - 1] == v[(size_t)K];
+        }
+        CHECK(exact > 50, "the tie data has %ld boundary ties: not enough to test the tie rule", exact);
+        printf("ties: %ld sparse tokens, %ld of them with the 8th and 9th scores exactly equal; picks equal the by-id order (%ld differences)\n", sp3, exact, near3);
+        CHECK(near3 == 0, "with exact ties the picks must be exactly the lower ids");
+        for (int p0 : {0, 36, 100, 301}) {
+            const Run r4 = run(t, sc, p0, std::min(64, N - p0));
+            for (int tok = 0; tok < (int)r4.picks.size(); tok++) if (r4.picks[(size_t)tok] != rt.picks[(size_t)(p0 + tok)]) { CHECK(false, "ties: the picks of token %d depend on the batch", p0 + tok); break; }
+        }
+    }
+    // the memory of the sparse path at the real model's sizes (K 512, 4 cells a block, a 20,000-token context = 5,000 blocks): what a whole batch of 2,048, 4,096 and 8,192 tokens would need for
+    // its scores unchunked, and what the scratch holds with the default budget (32 MiB of scores, chunks of at most 1,024 tokens)
+    {
+        lp_scratch *real = lp_scratch_new(512, 4, 5001, (size_t)32 << 20, 1024, [](size_t n) { return (void *)sy_alloc_shared(n); }, [](void *p, size_t) { sy_free(p); }, 2);
+        printf("memory at K 512, 5,000 blocks: scratch %.1f MiB (scores 32 MiB, picks %.1f MiB, lists %.1f MiB, split partials 16.1 MiB); chunk %d tokens\n", (double)lp_scratch_bytes(real) / (1 << 20), 1024.0 * 512 * 4 / (1 << 20),
+               1024.0 * (512 * 4 + 3) * 4 / (1 << 20), lp_scratch_chunk(real, 5000));
+        for (int n : {2048, 4096, 8192})
+            printf("  batch %5d tokens: scores unchunked %6.1f MiB per layer, lists unchunked %5.1f MiB; chunked: %d chunks of %d tokens\n", n, (double)n * 5000 * 4 / (1 << 20), (double)n * 2051 * 4 / (1 << 20),
+                   (n + lp_scratch_chunk(real, 5000) - 1) / lp_scratch_chunk(real, 5000), std::min(n, lp_scratch_chunk(real, 5000)));
+        // scores 32 MiB, picks and counts, lists and counts of 1,024 tokens, and the attention's split partials: 256 tokens x 2 KV heads x 4 splits x 8 heads x (m, l, 256 values) floats
+        const size_t want = ((size_t)32 << 20) + 1024u * (512 + 1) * 4 + 1024u * (512 * 4 + 3 + 1) * 4 + (size_t)256 * 2 * 4 * 8 * 258 * 4;
+        CHECK(lp_scratch_bytes(real) == want, "the scratch of the real sizes is %zu bytes, expected %zu with the split partials", lp_scratch_bytes(real), want);
+        printf("scratch with the split partials at the real sizes: %zu bytes (%.1f MiB)\n", lp_scratch_bytes(real), (double)lp_scratch_bytes(real) / (1 << 20));
+        lp_scratch_free(real);
+    }
+    // the indexer's query heads share the activation buffer big4: a model whose heads do not fit it is refused at load (no GPU needed: the rule reads only the model's counts)
+    {
+        model *m = (model *)calloc(1, sizeof(model));
+        m->n_head = 8; m->head_dim = 256; m->ssm_inner = 512; m->ssm_groups = 1; m->ssm_state = 128; // widths: attention 2 * 8 * 256 = 4096, DeltaNet 512 + 256 = 768
+        m->idx_dim = 128;
+        m->idx_heads = 4; // the model's own: 512 values
+        CHECK(!gpu_sycl_lp_refusal(m), "4 indexer heads of 128 fit 4096: %s", gpu_sycl_lp_refusal(m));
+        m->idx_heads = 32; // 4096: exactly the width
+        CHECK(!gpu_sycl_lp_refusal(m), "4096 values fit 4096");
+        m->idx_heads = 33;
+        CHECK(gpu_sycl_lp_refusal(m), "33 heads of 128 (4224 values) do not fit 4096 and must be refused");
+        m->ssm_inner = 4096; // the DeltaNet's channels are the wider: 4096 + 256 = 4352
+        CHECK(!gpu_sycl_lp_refusal(m), "4224 values fit 4352");
+        m->idx_heads = 35;
+        CHECK(gpu_sycl_lp_refusal(m), "4480 values do not fit 4352");
+        free(m);
+        printf("big4 width: the indexer's heads are refused above max(2 * n_head * head_dim, DeltaNet channels)\n");
+    }
+    lp_scratch_free(sc);
+    flash_section();
+    if (fails) { printf("lp_sparse: %d checks FAILED\n", fails); return 1; }
+    printf("lp_sparse: PASS\n");
+    return 0;
+}

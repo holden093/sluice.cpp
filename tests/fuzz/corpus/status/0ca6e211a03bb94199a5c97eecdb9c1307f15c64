@@ -1,0 +1,6 @@
+HTTP/1.1 200 KO
+onuent-Tyption/json
+
+{"api_version": 1, "state": "ready", "model": {"file": "Qwen3.6-35B-Ady"}, "memory": {"availab_bty+es": 5000, "cffffffffffffffe": 100000000000000000000040.0000000000000000000, "leratiny]Yulast": 140.00000000000000000000, "leratioratknoaccepdy]Yulast": 140.0000000000000000,
+
+ "leoleration_live": 1000000000000000, "leratepdy]Yulast": 140.000000, "leraon_livffffffffffffffffffffffffffffmodel": {"file": "Qwen3.6-35B-A3B-UD-IQ4_XS.g4_XS"}, "context": {"us^d": 123, "limit": 4096}, "z": 1900, "throttle_red": 7}, "queue": {"waiting": 0}}

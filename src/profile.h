@@ -38,6 +38,8 @@ enum {
     CK_TEMP = PK_TEMP, CK_TOP_K, CK_TOP_P, CK_MIN_P, CK_PRESENCE, CK_DRAFT_MAX, CK_CACHE_MIB, CK_THINK,
     CK_MODEL = PK_N_NUM, CK_PRESET, CK_CTX, CK_BATCH, CK_THREADS, CK_DEVICE, CK_MEM_TARGET_GIB, CK_TOOLS, CK_TOOLS_I, CK_TOOLS_MAX_CALLS, CK_TUI_MOUSE, CK_STATUS, CK_IDLE_RELEASE, CK_IDLE_FLOOR_MIB, CK_GROW_BACKGROUND, CK_PRELOAD_HOT,
     CK_NGRAM_TABLE,
+    CK_RESTORE_POINTS_MIB,
+    CK_DRAFT_COST,
     CK_N
 };
 // The values in force for one model: the top level, then the matching [model NAME] sections. src reads "config FILE:LINE"; strings are text (device, tools, preset, model with ~ expanded).
@@ -79,6 +81,10 @@ void settings_apply_gguf(settings *st, const gguf *g);
 int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const char *preset, const cfgvals *cfg, settings *st, char *err, size_t errsz);
 // The same with the built-in search order: $SLUICE_PROFILE_DIR if set (only that), else <binary dir>/../share/sluice/profiles when it exists (the cmake --install layout), then the source tree's profiles/.
 int profile_resolve_default(const gguf *g, const char *preset, const cfgvals *cfg, settings *st, char *err, size_t errsz);
+
+// The command-line layer of the numeric settings, the last word of the layers above: for every PK_ number (PK_TEMP to PK_THINK) whose bit is set in
+// `given`, values[key] replaces the value in force, with the source "flag <FLAG>". main.c (the flags) and the engine entry (src/engine_open.c) share it.
+void settings_apply_flags(settings *st, unsigned given, const double *values);
 
 // Applies the numeric settings the config file names (sources "config FILE:LINE").
 void settings_apply_cfg(settings *st, const cfgvals *cfg);

@@ -1,0 +1,23 @@
+# LP-B12: the sparse path of the GPU forward (src/sycl/lp_sparse.cpp) checked functionally on the OpenCL CPU device of a machine without a Level Zero GPU (carl). tests/lp_cpu_dev.cpp stands in for
+# src/sycl/sycl_mem.cpp in these executables, so the kernels run on that device and the model code sees no GPU. Configure with -DSLUICE_SYCL_TARGET= (JIT): the ahead-of-time image for the laptop's
+# GPU has no code the OpenCL CPU device can run (the tests then exit 77, skipped). The hybrid test also needs -DSLUICE_TEST_TINY_QWEN4=<dir> and runs the CPU model under SLUICE_TEST_EMULATOR.
+if(SLUICE_SYCL)
+    set(LP_OPTS -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+    add_executable(test_sycl_lp tests/test_sycl_lp.cpp tests/lp_cpu_dev.cpp)
+    add_executable(sluice_lp src/main.c tests/lp_hybrid.cpp tests/lp_cpu_dev.cpp)
+    foreach(t test_sycl_lp sluice_lp)
+        target_include_directories(${t} PRIVATE src/sycl)
+        target_link_libraries(${t} PRIVATE sluicecore)
+        if(NOT SLUICE_SYCL_TARGET)
+            target_compile_definitions(${t} PRIVATE LP_JIT=1)
+        endif()
+    endforeach()
+    target_compile_options(test_sycl_lp PRIVATE ${LP_OPTS})
+    set_source_files_properties(tests/lp_hybrid.cpp tests/lp_cpu_dev.cpp PROPERTIES COMPILE_OPTIONS "${LP_OPTS}")
+    add_test(NAME lp_sparse COMMAND test_sycl_lp)
+    set_tests_properties(lp_sparse PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
+    if(SLUICE_TEST_TINY_QWEN4)
+        add_test(NAME lp_hybrid_tiny COMMAND ${CMAKE_SOURCE_DIR}/tests/test_lp_hybrid_tiny.sh ${SLUICE_TEST_TINY_QWEN4} ${CMAKE_BINARY_DIR})
+        set_tests_properties(lp_hybrid_tiny PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3500)
+    endif()
+endif()

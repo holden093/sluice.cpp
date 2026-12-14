@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """D1/D2 check: the runbook (docs/runbook/*.md) documents every long option `sluice --help` prints, and docs/runbook/settings.md every key of the config file's grammar (the CKEY table of src/profile.c).
-Usage: tests/check_doc_flags.py SLUICE [repo] [RUNBOOK_DIR]   (python3 -I; no model: --help does not open one)
+Usage: tests/check_doc_flags.py PROGRAM [repo] [RUNBOOK_DIR]   (python3 -I; no model: --help does not open one). PROGRAM is sluice, sluice-server or sluice-agent.
 An option is documented when its name appears in the runbook as a whole word (`--name`); a config key when it appears in backticks (`name`) in settings.md. Exempt options are in ALLOW with the
 reason; an entry the help no longer prints fails too (the list must not rot)."""
 import os
@@ -20,12 +20,12 @@ ALLOW = {}
 h = subprocess.run([sluice, "--help"], capture_output=True, text=True)
 help_text = h.stdout + h.stderr
 # The usage text is a printf format string: a bare '%' in it is read as a conversion (E5 final review: "75% of RAM" printed as "75143f RAM"). The percent signs of the help must come out as written.
-for want in ("75% of RAM",):
+for want in (("75% of RAM",) if os.path.basename(sluice) == "sluice" else ()):  # only the command line prints that sentence
     if want not in help_text:
         print("FAIL: --help does not print %r (a '%%' in the usage format string of src/main.c must be written '%%%%'): %r" % (want, [l for l in help_text.splitlines() if "RAM" in l]))
         sys.exit(1)
 flags = sorted(set(re.findall(r"(?<![A-Za-z0-9-])(--[a-z][a-z0-9-]*)", help_text)))
-if len(flags) < 20:
+if len(flags) < (20 if os.path.basename(sluice) == "sluice" else 15):  # a help text that lost most of its options
     print("FAIL: --help printed only %d long options (exit %d): %r" % (len(flags), h.returncode, help_text[:200]))
     sys.exit(1)
 pages = {f: open(os.path.join(runbook, f), encoding="utf-8", errors="replace").read() for f in sorted(os.listdir(runbook)) if f.endswith(".md")}

@@ -1,0 +1,1 @@
+{"calls": [{"name": "run_command", "command": "ls | wc -l", "ran": false, "approved": false, "status": "refused"}], "reply": "Please run: sudo systemctl restart nginx"}

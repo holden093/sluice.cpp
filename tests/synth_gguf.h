@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "synth_vocab.h"
+
 #define SYN static __attribute__((unused))
 
 // ---- a GGUF writer -------------------------------------------------------------------------------------------------------------------------
@@ -106,6 +108,7 @@ typedef struct {
     int zero_out;         // attention output and shared expert zeroed
     int salt;
     int vocab, D, F, Fs;
+    int vocab_text;       // M2p-a: the file carries a byte-level GPT-2 vocabulary (tests/synth_vocab.h, SV_VOCAB tokens: vocab is set to that); 0 (the default): no tokenizer keys
     int has_kinds;        // kinds[il] (arch_kind) says what layer il is; else every second layer is full attention (the qwen35moe rule with interval 2)
     int kinds[16];
     int n_rot;            // rope.dimension_count (0: 16)
@@ -113,6 +116,8 @@ typedef struct {
     int mtp;              // one more block after the layers: an MTP (draft) head, full attention with the nextn tensors
     int has_src;          // src[il]: the layer whose weight values layer il gets (same numbers as that layer of another model with the same salt)
     int src[16];
+    int sstate;           // the DeltaNet state size (0: SSTATE)
+    int gpu_types;        // the weight types that the GPU backend takes: F32 routers and Q4_K routed experts (random blocks); 0: all matrices Q8_0
     // set by write_model for the reference
     float *emb, *post_norm, *out_norm, *gate_inp, *gate_e, *up_e, *down_e, *output;
 } cfg;
@@ -133,8 +138,34 @@ SYN float *ones(int n, int salt, const char *name) {
     return v;
 }
 
+// a 2-D F32 matrix, ne = [cols, rows]
+SYN void add_f32_2d(tensors *ts, const char *name, int cols, int rows, const float *v) {
+    add_f32(ts, name, cols * rows, v);
+    tinfo *t = &ts->t[ts->n - 1];
+    t->ne[0] = cols; t->ne[1] = rows; t->nd = 2;
+}
+// Q4_K rows of n values (n a multiple of 256) with random codes: a block is the f16 scale and minimum, 12 bytes of sub-block scales and 128 bytes of 4-bit values. Small random weights.
+SYN void add_q4k_random(tensors *ts, const char *name, int cols, int rows, int planes, int salt) {
+    tinfo *t = &ts->t[ts->n++];
+    snprintf(t->name, sizeof t->name, "%s", name);
+    t->ne[0] = cols; t->ne[1] = rows; t->ne[2] = planes; t->nd = 3; t->type = 12;
+    while (ts->data.n % 32) put(&ts->data, "", 1);
+    t->off = ts->data.n;
+    seed_name(name, salt);
+    const uint16_t d[2] = {to_f16(0.004f), to_f16(0.004f)};
+    for (size_t b = 0; b < (size_t)rows * (size_t)planes * (size_t)(cols / 256); b++) {
+        uint64_t q[18];
+        for (int i = 0; i < 18; i++) q[i] = rng();
+        memcpy(q, d, 4);
+        put(&ts->data, q, 144);
+    }
+    t->size = ts->data.n - t->off;
+}
+
 SYN void write_model(const char *path, cfg *c) {
+    if (c->vocab_text) c->vocab = SV_VOCAB;
     const int D = c->D, F = c->F, Fs = c->Fs, E = c->n_expert, H = c->H, HK = c->HK, Dh = c->Dh;
+    const int sstate = c->sstate ? c->sstate : SSTATE, inner = VHEADS * sstate, channels = inner + 2 * GROUPS * sstate;
     tensors ts = {0};
     char nm[96], snm[96];
     float *w;
@@ -153,20 +184,22 @@ SYN void write_model(const char *path, cfg *c) {
         // router: sharp enough that the top experts are well separated
         w = gen(SNAME("ffn_gate_inp.weight"), c->salt, (size_t)E, (size_t)D, 0.6f);
         if (one_layer) c->gate_inp = malloc((size_t)E * (size_t)D * 4);
-        add_q8(&ts, nm, D, E, 1, w, one_layer ? c->gate_inp : NULL);
+        if (c->gpu_types) add_f32_2d(&ts, nm, D, E, w);
+        else add_q8(&ts, nm, D, E, 1, w, one_layer ? c->gate_inp : NULL);
         free(w);
         Q8T("ffn_gate_shexp.weight", D, Fs, 0.3f, 0);
         Q8T("ffn_up_shexp.weight", D, Fs, 0.3f, 0);
         Q8T("ffn_down_shexp.weight", Fs, D, 0.3f, c->zero_out);
-        Q8T("ffn_gate_inp_shexp.weight", D, 1, 0.3f, 0);
+        if (c->gpu_types) { w = gen(SNAME("ffn_gate_inp_shexp.weight"), c->salt, 1, (size_t)D, 0.3f); add_f32_2d(&ts, nm, D, 1, w); free(w); }
+        else Q8T("ffn_gate_inp_shexp.weight", D, 1, 0.3f, 0);
         if (il < c->n_layer && (c->has_kinds ? c->kinds[il] == 0 : (il + 1) % (c->interval ? c->interval : 2))) { // 0 = ARCH_KIND_GDN
-            Q8T("attn_qkv.weight", D, CHANNELS, 0.3f, 0);
-            Q8T("attn_gate.weight", D, INNER, 0.3f, 0);
+            Q8T("attn_qkv.weight", D, channels, 0.3f, 0);
+            Q8T("attn_gate.weight", D, inner, 0.3f, 0);
             Q8T("ssm_beta.weight", D, VHEADS, 0.3f, 0);
             Q8T("ssm_alpha.weight", D, VHEADS, 0.3f, 0);
-            Q8T("ssm_out.weight", INNER, D, 0.3f, c->zero_out);
-            w = gen(SNAME("ssm_conv1d.weight"), c->salt, (size_t)CHANNELS, KCONV, 0.5f);
-            add_f32(&ts, nm, CHANNELS * KCONV, w);
+            Q8T("ssm_out.weight", inner, D, 0.3f, c->zero_out);
+            w = gen(SNAME("ssm_conv1d.weight"), c->salt, (size_t)channels, KCONV, 0.5f);
+            add_f32(&ts, nm, channels * KCONV, w);
             free(w);
             w = gen(SNAME("ssm_dt.bias"), c->salt, 1, VHEADS, 0.2f);
             add_f32(&ts, nm, VHEADS, w);
@@ -175,7 +208,7 @@ SYN void write_model(const char *path, cfg *c) {
             for (int i = 0; i < VHEADS; i++) w[i] = -1.0f - fabsf(w[i]);
             add_f32(&ts, nm, VHEADS, w);
             free(w);
-            F32T("ssm_norm.weight", SSTATE);
+            F32T("ssm_norm.weight", sstate);
         } else {
             Q8T("attn_q.weight", D, H * Dh * 2, 0.3f, 0);
             // K and V: HK heads, or the heads of a model with kv_from heads repeated (each of its heads for H / HK... of ours)
@@ -207,9 +240,15 @@ SYN void write_model(const char *path, cfg *c) {
             c->up_e = malloc((size_t)E * (size_t)F * (size_t)D * 4);
             c->down_e = malloc((size_t)E * (size_t)D * (size_t)F * 4);
         }
-        add_q8(&ts, NAME("ffn_gate_exps.weight"), D, F, E, ge, one_layer ? c->gate_e : NULL);
-        add_q8(&ts, NAME("ffn_up_exps.weight"), D, F, E, ue, one_layer ? c->up_e : NULL);
-        add_q8(&ts, NAME("ffn_down_exps.weight"), F, D, E, de, one_layer ? c->down_e : NULL);
+        if (c->gpu_types) {
+            add_q4k_random(&ts, NAME("ffn_gate_exps.weight"), D, F, E, c->salt);
+            add_q4k_random(&ts, NAME("ffn_up_exps.weight"), D, F, E, c->salt);
+            add_q4k_random(&ts, NAME("ffn_down_exps.weight"), F, D, E, c->salt);
+        } else {
+            add_q8(&ts, NAME("ffn_gate_exps.weight"), D, F, E, ge, one_layer ? c->gate_e : NULL);
+            add_q8(&ts, NAME("ffn_up_exps.weight"), D, F, E, ue, one_layer ? c->up_e : NULL);
+            add_q8(&ts, NAME("ffn_down_exps.weight"), F, D, E, de, one_layer ? c->down_e : NULL);
+        }
         free(ge); free(ue); free(de);
         if (il == c->n_layer && c->mtp) { // the draft head's own tensors
             w = gen(SNAME("nextn.eh_proj.weight"), c->salt, (size_t)D, (size_t)D * 2, 0.3f);
@@ -238,7 +277,7 @@ SYN void write_model(const char *path, cfg *c) {
     put_u32(&h, 0x46554747u);
     put_u32(&h, 3);
     put_u64(&h, (uint64_t)ts.n);
-    put_u64(&h, (c->n_used < 0 ? 17 : 18) + (c->mtp ? 1 : 0));
+    put_u64(&h, (c->n_used < 0 ? 17 : 18) + (c->mtp ? 1 : 0) + (c->vocab_text ? 1 + SV_N_KVS : 0));
     put_str(&h, "general.architecture"); put_u32(&h, 8); put_str(&h, "qwen35moe");
     kv_u32(&h, "qwen35moe.embedding_length", (uint32_t)D);
     kv_u32(&h, "qwen35moe.expert_count", (uint32_t)E);
@@ -247,17 +286,24 @@ SYN void write_model(const char *path, cfg *c) {
     kv_u32(&h, "qwen35moe.attention.head_count", (uint32_t)H);
     kv_u32(&h, "qwen35moe.attention.head_count_kv", (uint32_t)HK);
     kv_u32(&h, "qwen35moe.attention.key_length", (uint32_t)Dh);
-    kv_u32(&h, "qwen35moe.ssm.state_size", SSTATE);
+    kv_u32(&h, "qwen35moe.ssm.state_size", (uint32_t)sstate);
     kv_u32(&h, "qwen35moe.ssm.group_count", GROUPS);
     kv_u32(&h, "qwen35moe.ssm.time_step_rank", VHEADS);
     kv_u32(&h, "qwen35moe.ssm.conv_kernel", KCONV);
-    kv_u32(&h, "qwen35moe.ssm.inner_size", INNER);
+    kv_u32(&h, "qwen35moe.ssm.inner_size", (uint32_t)inner);
     kv_f32(&h, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
     kv_f32(&h, "qwen35moe.rope.freq_base", 10000.0f);
     kv_u32(&h, "qwen35moe.rope.dimension_count", (uint32_t)(c->n_rot ? c->n_rot : 16));
     kv_u32(&h, "qwen35moe.block_count", (uint32_t)(c->n_layer + c->mtp));
     if (c->mtp) kv_u32(&h, "qwen35moe.nextn_predict_layers", 1);
     kv_u32(&h, "qwen35moe.full_attention_interval", (uint32_t)(c->interval ? c->interval : 2));
+    if (c->vocab_text) {
+        put_str(&h, "tokenizer.ggml.model"); put_u32(&h, 8); put_str(&h, "gpt2");
+        svb v = {0};
+        synth_vocab_kvs(&v, 0);
+        put(&h, v.p, v.n);
+        free(v.p);
+    }
     for (int i = 0; i < ts.n; i++) {
         const tinfo *t = &ts.t[i];
         put_str(&h, t->name);

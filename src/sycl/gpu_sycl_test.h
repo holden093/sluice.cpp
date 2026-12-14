@@ -20,6 +20,9 @@ gpu_scratch_sizes gpu_sycl_scratch_sizes(const struct model *m);
 typedef struct { gpu_scratch_sizes sz; int *count, *group_of, *uniq, *start, *fill, *cand; void *ptrs; } gpu_scratch;
 gpu_scratch gpu_sycl_scratch_new(const struct model *m);
 void gpu_sycl_scratch_free(gpu_scratch *s);
+// LP-B12: why the sparse path (SLUICE_GPU_SPARSE=1) cannot take this model, or NULL when it can (the text gpu_create dies with): the indexer's query heads (idx_heads * idx_dim values a token) are written
+// into the activation buffer big4, which is max(2 * n_head * head_dim, the DeltaNet's channels) wide.
+const char *gpu_sycl_lp_refusal(const struct model *m);
 // Q4.9c: one qwen4exp layer on the GPU, through the backend's own layer code, for tests/test_sycl_q4layer.cpp (since Q4.9e the normal decode runs qwen4exp too; this hook stays for the
 // tests' taps). res_in [n][hc][n_embd] is the layer's input residual, res_out its output (l_last); the layer's state (KV cells or
 // conv and DeltaNet state) is m->slots[...] as the CPU path uses it, pos0 the first position of the batch. Every tensor the CPU path taps is offered to `tap` after its stage has
@@ -51,6 +54,9 @@ void gpu_sycl_q4_ple(struct model *m, int il, float *res, int n, int pos0);
 // Q4.10i: the indexer's keys of layer il for n rows x [n][n_embd] (the attention mixer's output; host memory) at position pos0: exactly the code the forward runs at an indexer layer between the mixer and the
 // attention (the GPU kernels when the layer's idx_k is BF16 and SLUICE_IDX_CPU is unset, else model_idx_prepare after a wait), on the slot's key cache (idx_raw, idx_pool, idx_pooled). Returns after the GPU has finished.
 void gpu_sycl_q4_idx_keys(struct model *m, int il, const float *x, int n, int pos0);
+void gpu_sycl_q4_mtp_tap(gpu_q4_tap_fn fn, void *ctx); // the head's stages (tests): mtp_eh, mtp_layer, mtp_head_h, mtp_logits, see gpu_q4_mtp.inc
+// Q4.9f-c-draft: the token ids (ascending) of this model's MTP head's reduced vocabulary (SLUICE_Q4_MTP_VOCAB), at most cap of them; 0 when it is off or not built yet.
+int gpu_sycl_q4_mtp_subset(const struct model *m, int *ids, int cap);
 int gpu_sycl_q4_forward(struct model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *tap_names, void *ctx, char *why, size_t cap);
 // What the last forward did, for the tests that count work: the rows the last layer's MoE computed, the batches that waited for the GPU before the n-gram layer (SLUICE_PLE_CPU=1) and before the indexer (only
 // SLUICE_IDX_CPU=1 or a layer whose idx_k is not BF16: since Q4.10i the keys are GPU kernels), and idx_batches: the indexer layers' key batches, counted on both paths.

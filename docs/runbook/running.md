@@ -2,7 +2,7 @@
 
 ## Run Qwen4 (qwen4exp)
 
-Qwen4-35B-A3B runs on the GPU (the Unsloth UD-IQ4_XS file and antirez's file; since Q4.9e) and on the CPU (`--cpu`, every supported file). On the GPU: a prompt or a context of more than 2,051 tokens is refused with a message that names Q4.10 (use `--cpu`: from 2,051 tokens the indexer chooses the cells, and the GPU does not select yet); `--draft-max` above 0 is refused until Q4.9f (use `--cpu` or `--draft-max 0`); the Q8_0 files are refused (their routed experts: use `--cpu`). The first speed figures are in [results](../results.md) (preliminary). For a long context, start it with `--cpu`, for example `sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --cpu -c 20000 -p "..."`; the second file (`-00002-of-00002.gguf`, the n-gram table) must be next to the first, unless you name another table file ([the n-gram table](#the-n-gram-table)). The context can be as long as `-c` allows: from 2,051 tokens on the sparse-attention indexer chooses the cells each attention layer reads (generation is no slower per token from 8K to 20K than at 2K: 2,051 cells at most, plus the indexer's 2.6 ms). The prompt takes about 33 tokens a second on the CPU, so 20,000 tokens take 10 minutes. The n-gram table is read from the SSD, 16 reads of 4 KiB for each token, and is not kept in memory. [docs/models/qwen4.md](../models/qwen4.md) has the status.
+Qwen4-35B-A3B runs on the GPU (the Unsloth UD-IQ4_XS file and antirez's file; since Q4.9e) and on the CPU (`--cpu`, every supported file). On the GPU the context reaches 2,051 tokens: from there on the indexer chooses the cells, and the GPU does not select yet (that comes with Q4.10; use `--cpu` for more. The switch `SLUICE_GPU_SPARSE=1` builds the selection on the GPU, not validated on the GPU yet: [troubleshooting](troubleshooting.md)). A longer prompt is refused before it is processed, and a reply that reaches 2,051 tokens of context stops there with the reason ([at the GPU's limit](#at-the-gpus-limit)); `--draft-max` above 0 is refused until Q4.9f (use `--cpu` or `--draft-max 0`); the Q8_0 files are refused (their routed experts: use `--cpu`). The first speed figures are in [results](../results.md) (preliminary). For a long context, start it with `--cpu`, for example `sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --cpu -c 20000 -p "..."`; the second file (`-00002-of-00002.gguf`, the n-gram table) must be next to the first, unless you name another table file ([the n-gram table](#the-n-gram-table)). The context can be as long as `-c` allows: from 2,051 tokens on the sparse-attention indexer chooses the cells each attention layer reads (generation is no slower per token from 8K to 20K than at 2K: 2,051 cells at most, plus the indexer's 2.6 ms). The prompt takes about 33 tokens a second on the CPU, so 20,000 tokens take 10 minutes. The n-gram table is read from the SSD, 16 reads of 4 KiB for each token, and is not kept in memory. [docs/models/qwen4.md](../models/qwen4.md) has the status.
 
 ### The n-gram table
 
@@ -178,7 +178,7 @@ A command is a line that starts with `/`.
 | `/file PATH` | Insert a text file into the message that you are typing (editor only). |
 | `/stats` | Conversation tokens and turns, preset and thinking. Session prompt tokens and generated tokens. Last and average prefill and generation tok/s. Drafting. Expert cache size, hit rate and bytes read from NVMe. RSS, KV size, MemAvailable. GPU clock and throttle reasons. The `memory by kind` report (one line per kind, the sum lines against VmLck and VmRSS, the GPU imports). |
 
-An unknown command prints one line, and nothing else happens. With `--stats`, each turn also prints one stderr line: `turn N: prompt P tokens (context A -> B) ..., generated G tokens ..., stop eos|length|interrupted|context full`.
+An unknown command prints one line, and nothing else happens. With `--stats`, each turn also prints one stderr line: `turn N: prompt P tokens (context A -> B) ..., generated G tokens ..., stop eos|length|interrupted|context full|gpu limit`.
 
 ### Ctrl-C
 
@@ -196,6 +196,19 @@ One rule covers it. sluice saves the state before every turn. This copies about 
 - Before a turn, sluice makes sure that the turn, the assistant suffix and a minimum reply of 16 tokens fit. If they do not fit, it says so, suggests `/reset` and inserts nothing.
 - At 90%, the status bar shows `!ctx ... /reset` (and a line on stderr).
 - A reply that reaches the limit stops with `context full at N tokens`. sluice never truncates anything silently.
+
+#### At the GPU's limit
+
+Qwen4 on the GPU attends a context of at most 2,051 tokens, also when `-c` is larger. sluice stops before the token that would pass it, and the program keeps running:
+
+- A reply stops with `the reply stopped: the GPU attends at most 2051 tokens of context densely: ... Q4.10 (--cpu has no such limit). /reset starts a new conversation`. The text up to there stays in the conversation.
+- A turn that no longer fits prints `this turn (N tokens) does not fit: the context holds M and the GPU attends at most 2051 tokens ...`. Nothing is added to the context.
+- A one-shot run (`-p`, `-f`, `--tokens`) prints `generation stopped at 2051 tokens of context: ...` on stderr after the text, and ends with status 0.
+
+- The context figures (the status bar, `ctx N%`, `context now N/C`) count against `-c`, not against the GPU's limit, so the 90% warning does not come before the reply stops at 2,051.
+- Tool results are cut to fit `-c`, not the GPU's limit: results that pass 2,051 are not cut, and the turn that would send them is refused (`does not fit`).
+
+Use `/reset` for a new conversation, or start with `--cpu` for a long one.
 
 ### Status bar
 
@@ -236,6 +249,7 @@ The `interactive` test uses these switches. Do not set them otherwise.
 - `SLUICE_TEST_GOV_SCRIPT=FILE`: feeds the governor scripted readings (read once). The lines are `SECONDS MEM_AVAILABLE_MIB PSI_PERCENT`, with the seconds counted from the first reading.
 - `SLUICE_TEST_ALLOCATORS=N`: sets the number of piece allocator threads for each cache (1 to 16, default 4). This is the measurement of the regrow scaling.
 - `SLUICE_TEST_PREPOPULATE=1`: faults the pages of a piece in before its import (with `SLUICE_TEST_IDLE_LOG`: measurement only).
+- `SLUICE_TEST_GOV_OUTSIDE_FILE=FILE`: the process memory outside the expert cache and the server's restore points is the number of bytes in FILE (read at every reading of the governor), in place of the RSS.
 - `SLUICE_TEST_GOV_EXTRA_MIB=N`: adds N MiB to the reading of the process memory by the governor, at the regrow only. This simulates that another process took memory while sluice was idle. The room rule of the governor then gives the budget.
 - `SLUICE_TEST_RELEASE_IN_DECODE=1`: calls the release inside a decode (it must die).
 - `SLUICE_TEST_REPL=1`: lets the retired `-i` run ([Conversations](running.md#conversations-turns-commands-editor)). It is test only, and a later change will remove it. `tests/isolate_config.sh`, `tools/soak.py` and `tools/tools_reliability.py` set it. Without it, sluice refuses `-i` with a message and exit 1.

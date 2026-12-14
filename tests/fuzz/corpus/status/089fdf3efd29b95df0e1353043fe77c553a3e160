@@ -1,0 +1,4 @@
+HTTP/1.1 200 OKC
+non
+
+{"ai_version": 1, "memory": {"avaliable_bytesgpu": 50100, "cgrOupreadyt_bytes": 800}}

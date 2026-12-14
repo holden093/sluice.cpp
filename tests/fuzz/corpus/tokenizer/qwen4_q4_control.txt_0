@@ -1,0 +1,18 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+Hi<|im_end|>
+<|im_start|>assistant
+<think>x</think>y<tool_call>
+<function=f>
+<parameter=p>
+v
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+r
+<|im_end|>
+<tool_response>z</tool_response> <|endoftext|><|vision_start|><|image_pad|><|vision_end|><|audio_start|><|audio_end|>
+near misses: <think <|im_start <|im_end| <thinks> </think > < think> <|IM_START|> <tool_call
+double <think><think></think></think> and <|im_end|><|im_end|>

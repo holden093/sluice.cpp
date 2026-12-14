@@ -1,0 +1,9 @@
+<tool_call>
+<function=read>
+<parameter=path>
+src/a.c
+</parameter>
+</function>
+</tool_call><tool_response>
+ok
+</tool_response>

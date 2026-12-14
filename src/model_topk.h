@@ -1,6 +1,6 @@
 #pragma once
-// The k largest of score[0..n) by index into tmp[0..k) (tmp has n entries), as libstdc++'s std::partial_sort with a "greater score" comparison selects them: the same set,
-// ties included (the order of the k is not the reference's). k > n is clamped to n.
+// The k first entries of the total order (score descending, index ascending) of score[0..n), by index into tmp[0..k) in no particular order (tmp has n
+// entries); no NaN and no -0 among the scores. k > n is clamped to n. The GPU's selection has the same rule.
 #ifdef __cplusplus
 extern "C" {
 #endif

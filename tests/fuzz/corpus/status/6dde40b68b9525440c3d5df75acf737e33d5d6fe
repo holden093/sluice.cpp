@@ -1,0 +1,4 @@
+HTTP/1.1 200 OK
+Cjson
+
+{"xt": {"limit_bxtde": 4}, "queue": {"waitate": "redy", "model": {"file": "Qwen2.6-35-UD-_XS"}, "coxt": {"usd": 123, "limit": 4096}, "speed": {"gen_nt": ""}, "inkting": 0}}

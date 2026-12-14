@@ -1,0 +1,6 @@
+HTTP/1.1 400 BAD_REQUEST
+Content-Length: 140
+Connection: close
+Content-Type: application/json
+
+{"error":{"type":"invalid_request","message":"There is no preset \"nope\". The presets are: planner, coder.","hint":"Correct the request."}}

@@ -1,0 +1,6 @@
+device=cpu
+tools=auto
+[model O]
+
+device=cpu
+tools=auto

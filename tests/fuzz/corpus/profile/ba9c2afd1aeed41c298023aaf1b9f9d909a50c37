@@ -1,0 +1,5 @@
+[model F]
+device=cpu
+tools= ask
+[model B]
+device= cpu

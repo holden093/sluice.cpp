@@ -1,4 +1,19 @@
 cmake_minimum_required(VERSION 3.20)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # tests/check_layering.py preprocesses every translation unit of src/ and bridge/ with the build's own flags (compile_commands.json)
+
+# Only the engine-independent server core and its tests (no oneAPI, no engine sources): cmake/server_core.cmake.
+option(SLUICE_AGENT "Also build sluice-agent, the coding agent that talks to sluice-server (cmake/agent.cmake), and its tests and fuzz replays" ON)
+option(SLUICE_SERVER_CORE_ONLY "Build only the server core (src/server/) and its tests, without the engine" OFF)
+if(SLUICE_SERVER_CORE_ONLY)
+    project(sluice C)
+    include(cmake/server_core.cmake)
+    include(cmake/fuzz_parsers.cmake)
+    if(SLUICE_AGENT)
+        include(cmake/agent.cmake)
+        include(cmake/fuzz_agent.cmake)
+    endif()
+    return()
+endif()
 
 # sluice is a SYCL / Level Zero program: a plain configure builds the SYCL backend (the default GPU path) and needs the
 # oneAPI DPC++ compiler (icpx), the Level Zero loader and UMF. -DSLUICE_SYCL=OFF builds a CPU-only sluice (no oneAPI).
@@ -191,11 +206,11 @@ endif()
 
 set(SLUICE_SOURCES
     src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
-    src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c)
+    src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c)
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
-    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_lp.cpp src/sycl/lp_sparse.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     if(SLUICE_HAVE_ONEMKL)
         list(APPEND SLUICE_SOURCES src/sycl/kernels_onemkl.cpp)
         list(APPEND SLUICE_LIBS ${SLUICE_MKL_LIBS})
@@ -243,8 +258,11 @@ if(SLUICE_SYCL)
         set_source_files_properties(src/sycl/kernels_onemkl.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt" INCLUDE_DIRECTORIES ${SLUICE_MKL_INCLUDE})
     endif()
     set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_lp.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/lp_sparse.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise")
     set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_moe_gen.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_pack.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     # --disable-new-dtags makes the RPATH (the oneAPI lib directories, CMAKE_BUILD_RPATH) a DT_RPATH, which also covers the
     # libraries the program's own libraries need (libsycl's dependencies; a DT_RUNPATH would not).
     target_link_options(sluicecore PUBLIC -fsycl ${SYCL_AOT} -no-intel-lib=libimf -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -Wl,--disable-new-dtags)
@@ -265,6 +283,8 @@ enable_testing()
 add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOURCE_DIR})
 # D1: every relative link and #anchor of the tracked Markdown files resolves; every long option of --help and every config key is in the runbook. No model.
 add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_links.py ${CMAKE_SOURCE_DIR})
+# the layers of src/: the engine knows no server or agent, the server no agent, the agent only the engine headers it declares (tests/check_layering.py)
+add_test(NAME layering COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_layering.py ${CMAKE_SOURCE_DIR}/src ${CMAKE_BINARY_DIR})
 add_test(NAME doc_flags COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py $<TARGET_FILE:sluice> ${CMAKE_SOURCE_DIR})
 if(SLUICE_SYCL)
     add_test(NAME cmake_config COMMAND ${CMAKE_SOURCE_DIR}/tests/check_cmake.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/check_cmake)
@@ -278,6 +298,11 @@ add_executable(test_expert_cache tests/test_expert_cache.c)
 target_compile_options(test_expert_cache PRIVATE -UNDEBUG)
 target_link_libraries(test_expert_cache PRIVATE sluicecore)
 add_test(NAME expert_cache COMMAND test_expert_cache)
+add_executable(test_memlock tests/test_memlock.c) # lowers the memlock limit itself: a shrink of the cache must not end the program
+target_compile_options(test_memlock PRIVATE -UNDEBUG)
+target_link_libraries(test_memlock PRIVATE sluicecore)
+add_test(NAME memlock COMMAND test_memlock)
+set_tests_properties(memlock PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 # E5.10 round 3: the decode's miss reads are the readers' (any online CPU), nothing busy-waits when idle. No model.
 add_executable(test_miss_path tests/test_miss_path.c)
 target_compile_options(test_miss_path PRIVATE -UNDEBUG)
@@ -527,6 +552,15 @@ if(SLUICE_SYCL)
     add_executable(q4_profile tools/sycl/q4_profile.cpp)
     target_compile_options(q4_profile PRIVATE -fsycl ${SYCL_AOT})
     target_link_libraries(q4_profile PRIVATE sluicecore)
+    # Q4.10k-d-draft: the packed inputs (sycl_pack.h) against the unfused chain they replace, bit for bit; needs a SYCL device, no model (carl: cpuh/build.sh on the OpenCL CPU device).
+    add_executable(test_sycl_pack tests/test_sycl_pack.cpp)
+    target_compile_options(test_sycl_pack PRIVATE -UNDEBUG -fsycl ${SYCL_AOT})
+    target_link_libraries(test_sycl_pack PRIVATE sluicecore)
+    add_test(NAME sycl_pack COMMAND test_sycl_pack)
+    set_tests_properties(sycl_pack PROPERTIES RESOURCE_LOCK model SKIP_RETURN_CODE 77)
+    # a packed input used after the next stage's pack is an error: the run must end with the lifetime message (removing the generation check in bf16_pk_check fails this test)
+    add_test(NAME sycl_pack_stale COMMAND test_sycl_pack stale)
+    set_tests_properties(sycl_pack_stale PROPERTIES PASS_REGULAR_EXPRESSION "is used in stage" SKIP_REGULAR_EXPRESSION "no Level Zero GPU .*: skipped" RESOURCE_LOCK model)
     # Y1: SYCL kernels against the CPU on real weights. -fp-model=precise keeps the host reference division exact.
     if(SLUICE_TEST_MODEL)
         # Q4.10k-b: the format-generic routed-expert kernel on real expert tensors (tests/test_sycl_moegen.cpp).
@@ -626,7 +660,31 @@ include(cmake/q4_9d.cmake)
 # Q4.9e: the GPU variants of the Qwen4 reference tests (cmake/q4_9e.cmake).
 include(cmake/q4_9e.cmake)
 
+if(SLUICE_AGENT)
+    include(cmake/agent.cmake)
+    include(cmake/fuzz_agent.cmake)
+endif()
+
+# The fuzz targets of the engine parsers (the GGUF reader, the profile parser, the tokenizer): their replays are tests, and the tests of the
+# BPE merge and of the refusals of a bad GGUF are in the same file (cmake/fuzz_parsers.cmake; docs/dev/fuzzing.md).
+include(cmake/fuzz_parsers.cmake)
+
+# M2p: the real engine behind src/server/engine.h (cmake/m2_engine.cmake).
+include(cmake/m2_engine.cmake)
+include(cmake/gpu_reach.cmake)
 # Q4T: the tiny Qwen4 with an independent PyTorch oracle (cmake/q4_tiny.cmake, tools/tiny/).
 include(cmake/q4_tiny.cmake)
 # Q4.12k-b1: DASLab GSQ-RCO files against recorded llama.cpp dumps (cmake/q4_daslab.cmake).
 include(cmake/q4_daslab.cmake)
+
+# Q4.9f-a: the GPU rollback-point kernels of qwen4exp against the CPU path, functionally, on the device the test chooses (cmake/q4_9fa.cmake).
+include(cmake/q4_9fa.cmake)
+
+# Q4.9f-b: the depth of the draft loop (cmake/q4_9fb.cmake).
+include(cmake/q4_9fb.cmake)
+
+# Q4.9f-c-draft: the MTP head on the GPU backend, functionally, on the OpenCL CPU device (cmake/q4_9fc.cmake).
+include(cmake/q4_9fc.cmake)
+
+# LP-B12: the sparse path on the device, checked on the OpenCL CPU device (cmake/lp_b12.cmake).
+include(cmake/lp_b12.cmake)
