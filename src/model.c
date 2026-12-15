@@ -310,6 +310,16 @@ static void q4_check_hc(const model *m, const layer *l, int il) {
             die("layer %d: a hyper-connection mixer has shape %d x %d and %d x %d, expected %d x %d and %d x %d", il, down[i]->n_in, down[i]->n_out, up[i]->n_in, up[i]->n_out, hcd, m->hc_rank + m->hc, m->hc_rank, hcd);
 }
 
+int model_file_can_draft(const gguf *g) {
+    char err[256];
+    const arch_desc *arch = arch_from_gguf(g, err, sizeof err);
+    if (!arch) return 1; // model_load says what is wrong with the file
+    if (!arch->draft) return 0;
+    arch_params ap = {0};
+    arch->read_params(arch, g, &ap);
+    return ap.n_mtp == (uint32_t)arch->draft->blocks;
+}
+
 model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (p->draft_max > MODEL_MAX_DRAFT) die("draft_max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", p->draft_max, MODEL_MAX_DRAFT);
     // The architecture first: an unknown one is refused before anything is allocated.
@@ -433,9 +443,6 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (p->gpu) {
         char why[256];
         if (!model_gpu_fit(m, why, sizeof why)) die("the GPU backend cannot run this model: %s (use --cpu)", why);
-        // qwen4exp's MTP head runs on the CPU only until Q4.9f: drafting with the GPU forward is refused (the CPU path drafts). Q4.9f-a built the verify decode's rollback on the GPU (its snapshot kernels checked on carl's OpenCL CPU device only, the wiring not yet run on the GPU);
-        // SLUICE_TEST_Q4_GPU_DRAFT=1 (a test) lifts the refusal here and in q4_decode until the GPU's own checks pass.
-        if (m->hc && p->draft_max > 0 && !getenv("SLUICE_TEST_Q4_GPU_DRAFT")) die("--draft-max %d is not available for qwen4exp on the GPU yet: its MTP head has no GPU kernels until Q4.9f (use --cpu, or --draft-max 0)", p->draft_max);
         // The shared expert width is a weight shape: read from the tensor, before any weight is loaded or imported.
         const gpu_impl *impl = gpu_impl_for(m, why, sizeof why);
         for (int il = 0; il < m->n_layer; il++) {

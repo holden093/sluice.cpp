@@ -1,10 +1,10 @@
 #!/bin/bash
 # Q4.9e: what the GPU path of qwen4exp still refuses, with clear messages, on a real file (no --cpu):
-#   (a) --draft-max > 0: the MTP head runs on the CPU only until Q4.9f;
+#   (a) was --draft-max > 0, refused until Q4.9f (drafting on the GPU: q4_gpu_draft_tiny);
 #   (b) a prompt of 2,052 tokens (the first context the dense attention cannot answer): refused before the prefill, with the Q4.10 message (a context of 2,051 is accepted: the forward test of
 #       Q4.9d checks that boundary at the API);
 #   (c) a generation that reaches the limit: a 2,049-token prompt and -n 8 stops cleanly after two more tokens (status 0, the reason on stderr; the context is then 2,051).
-#   (d) a run under the limit, 37 tokens and 4 generated, is the GPU's: tests/check_gpu_forward.py reads its --stats table (a model that decoded on the CPU would pass (a) to (c) only by their messages);
+#   (d) a run under the limit, 37 tokens and 4 generated, is the GPU's: tests/check_gpu_forward.py reads its --stats table (a model that decoded on the CPU would pass (b) and (c) only by their messages);
 # Usage: tests/test_q4_gpu_refusals.sh <model part 1 .gguf> <build dir> <oracle dir>. Skips (77) without the model or the oracle's p8k.ids.
 set -eu
 model=$1
@@ -21,10 +21,6 @@ work=$build/q4_gpu_refusals_work$(basename "$oracle" | sed 's/^oracle//')
 fresh_dir "$build" "$work"
 tr -s ' \n' '\n\n' < "$oracle/p8k.ids" | head -2052 > "$work/p2052.ids"
 tr -s ' \n' '\n\n' < "$oracle/p8k.ids" | head -2049 > "$work/p2049.ids"
-# (a)
-rc=0
-"$build/sluice" -m "$model" --tokens "$work/p2052.ids" -n 1 --temp 0 --draft-max 2 -c 2200 --cache-mib 4096 > "$work/a.log" 2>&1 || rc=$?
-if [ "$rc" = 0 ] || ! grep -q -- "--draft-max" "$work/a.log" || ! grep -q "Q4.9f" "$work/a.log"; then tail -5 "$work/a.log"; echo "q4_gpu_refusals (a): FAIL (rc $rc)"; exit 1; fi
 # (b): refused before the prefill: the run is quick and says why
 rc=0
 "$build/sluice" -m "$model" --tokens "$work/p2052.ids" -n 1 --temp 0 -c 2200 --cache-mib 4096 > "$work/b.log" 2>&1 || rc=$?

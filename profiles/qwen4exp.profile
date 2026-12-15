@@ -52,11 +52,11 @@ top_k = 20
 top_p = 0.95
 min_p = 0
 presence_penalty = 0
-draft_max = 0
+draft_max = 1
 think = on
 cache_mib = 8192
 
-# --- presets: the card's two sets. draft_max stays 0: the head works (Q4.7) but on the CPU it gains 4 to 20% at 1 and loses at 2 and more (docs/results.md, Q4.7).
+# --- presets: the card's two sets. draft_max is 1 (Q4.9f): one draft a step gains 10 to 28% on the GPU (docs/results.md, Q4.9f) and 4 to 20% on the CPU (Q4.7); 2 and more lose or are break-even, so they stay a flag.
 [preset planner]
 think = on
 temp = 1.0
@@ -64,7 +64,7 @@ top_p = 0.95
 top_k = 20
 min_p = 0
 presence_penalty = 0
-draft_max = 0
+draft_max = 1
 cache_mib = 8192
 
 [preset chat]
@@ -74,5 +74,5 @@ top_p = 0.8
 top_k = 20
 min_p = 0
 presence_penalty = 1.5
-draft_max = 0
+draft_max = 1
 cache_mib = 8192

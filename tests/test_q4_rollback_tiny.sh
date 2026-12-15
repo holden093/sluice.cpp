@@ -14,8 +14,18 @@ tiny=$(cd "$tiny" && pwd)
 . "$here/isolate_config.sh"
 prog=("$build/test_q4_rollback")
 if [ -n "${SLUICE_TEST_EMULATOR:-}" ]; then read -r -a emu <<< "$SLUICE_TEST_EMULATOR"; prog=("${emu[@]}" "$build/test_q4_rollback"); fi
-for f in q4k q8; do
-    out=$("${prog[@]}" "$tiny/gguf/tiny-$f.gguf" "$tiny/oracle" x20.ids 480) || { echo "$out" | tail -5; echo "q4_rollback_tiny ($f): FAIL"; exit 1; }
+files="q4k q8"
+args=(x20.ids 480)
+if [ "${Q4_GPU:-0}" != 0 ]; then
+    # Q4.9f (ctest q4_gpu_rollback_tiny): on the GPU the tiny model attends 35 tokens densely, so 16 tokens, then batches of 8; tiny-q4k only (the GPU refuses Q8_0 experts)
+    files=q4k
+    args=(x20.ids 16 8)
+fi
+for f in $files; do
+    rc=0
+    out=$("${prog[@]}" "$tiny/gguf/tiny-$f.gguf" "$tiny/oracle" "${args[@]}") || rc=$?
+    [ "$rc" != 77 ] || { echo "$out" | tail -1; exit 77; }
+    [ "$rc" = 0 ] || { echo "$out" | tail -5; echo "q4_rollback_tiny ($f): FAIL"; exit 1; }
     echo "$f: $out" | tail -1
 done
 echo "q4_rollback_tiny: PASS"

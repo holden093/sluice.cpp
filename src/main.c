@@ -296,6 +296,10 @@ static void resolve_settings(args *a, const gguf *g, settings *st) {
     a->min_p = (float)st->v[PK_MIN_P].num;
     a->presence = (float)st->v[PK_PRESENCE].num;
     a->draft_max = (int)st->v[PK_DRAFT_MAX].num;
+    if (a->draft_max > 0 && !(a->given & (1u << PK_DRAFT_MAX)) && !model_file_can_draft(g)) { // a default or the config asks for drafting, this file has no head: run without (--draft-max N asks, and is refused)
+        fprintf(stderr, "note: this model file has no MTP head: running without drafting\n");
+        a->draft_max = 0;
+    }
     a->cache_mib = (size_t)st->v[PK_CACHE_MIB].num;
     a->think = st->v[PK_THINK].num != 0;
     if (a->draft_max > MODEL_MAX_DRAFT) die("--draft-max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", a->draft_max, MODEL_MAX_DRAFT);

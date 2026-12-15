@@ -3,7 +3,7 @@
 
 usage: test_draft_room.py SLUICE SLUICE_SERVER MAKE_SYNTH WORKDIR [case ...]   (cases: oneshot chat server)
 
-The room of a draft batch is computed from model_context_reach: -c here, on the CPU; on the GPU, where drafting is refused for Qwen4 today, the attention's reach. Each of the three draft loops
+The room of a draft batch is computed from model_context_reach: -c here, on the CPU; on the GPU (Qwen4 drafts there since Q4.9f), the attention's reach (the GPU cases are q4_gpu_draft_tiny's). Each of the three draft loops
 (main.c, chat.c, bridge/engine_real.c) is driven to the end of a small context on the synthetic models; a batch that ignores the room ends the program with "context full".
 SLUICE_TEST_LAUNCHER is put before every program.
 """

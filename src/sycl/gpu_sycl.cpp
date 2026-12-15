@@ -580,6 +580,7 @@ int handoff(gpu *g, int il, int si, int n, int crop) { // il: the physical layer
     expert_ptrs *ptrs = (expert_ptrs *)g->sc.ptrs;
     if (resident) {
         const layer *hl = &m->layers[il];
+        for (int i = 0; i < n_groups; i++) m->head_used[uniq[i]] = 1; // the statistics' "head experts used", as the CPU head counts them
         for (int i = 0; i < n_groups; i++) {
             a->tab_gate[i] = hl->mem_gate + (size_t)uniq[i] * hl->expert_bytes_gate;
             a->tab_up[i] = hl->mem_up + (size_t)uniq[i] * hl->expert_bytes_up;
@@ -1215,8 +1216,6 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
     const int D = m->n_embd, pos0 = m->n_past;
     char why[300];
     if (q4_over_budget(m, pos0, n, why, sizeof why)) die("%s", why);
-    // Q4.9f: the verify decode (rollback points) has its snapshot kernels checked on carl's OpenCL CPU device only, this wiring not yet run (docs/dev/gpu-backend.md); the GPU's own checks come later, so it stays refused unless a test asks (SLUICE_TEST_Q4_GPU_DRAFT=1)
-    if (m->gpu_keep > 0 && !getenv("SLUICE_TEST_Q4_GPU_DRAFT")) die("gpu: a decode with rollback points is not available for qwen4exp (--draft-max waits for Q4.9f)");
     if (m->gpu_keep > 0 && n >= SK_MM_MIN_N) die("gpu: a decode with rollback points of %d tokens (batch invariance needs fewer than %d)", n, SK_MM_MIN_N);
     if (n < 1 || n > m->n_ubatch || n_output < 1 || n_output > n || pos0 + n > m->n_ctx) die("gpu: a qwen4exp batch of %d tokens (%d outputs) at %d (ubatch %d, context %d)", n, n_output, pos0, m->n_ubatch, m->n_ctx);
     const double t0 = now_sec();
@@ -1511,7 +1510,7 @@ static gpu *create_impl(model *m) {
         if (l->gate_inp.t->type != T_F32 || l->gate_inp_shexp.t->type != T_F32) die("--gpu: layer %d router weights are not F32", il);
     }
     // Planar IQ3_S gate/up slots (Y5f): repacked once after each NVMe read by the cache's hook, read by the planar kernels. Not when the CPU may decode with the same slots.
-    g->planar = (char *)xcalloc((size_t)m->n_layer, 1);
+    g->planar = (char *)xcalloc((size_t)m->n_load, 1); // one entry more than the layers where there is an MTP head (its index is n_layer): the head's experts are resident, never repacked, so 0
     {
         const char *pe = getenv("SLUICE_SYCL_PLANAR");
         int on = pe ? atoi(pe) != 0 : 1;
@@ -1615,6 +1614,7 @@ static gpu *create_impl(model *m) {
             fprintf(stderr, "gpu         sparse attention on the device (SLUICE_GPU_SPARSE=1): selection and list-attention scratch %.1f MiB, %d tokens a chunk at most\n", (double)lp_scratch_bytes(g->lp) / (1 << 20), cap);
         }
     }
+    if (m->hc && m->mtp) fprintf(stderr, "gpu         MTP head on the %s\n", mtp_gpu_usable(m) ? "GPU" : mtp_gpu_on() ? "CPU (the GPU kernels do not take its weight types)" : "CPU (SLUICE_Q4_MTP_GPU=0)");
     fprintf(stderr, "gpu         %s (SYCL), %.2f GiB activations, handoff: %s\n", sy_device_name(), (double)g->act_bytes / (1 << 30), g->drain ? "shared expert before the wait" : "shared expert after the handoff");
     return g;
 }

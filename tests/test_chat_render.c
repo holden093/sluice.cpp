@@ -58,7 +58,7 @@ static void qwen4_profile(const char *dir) {
     resolve(dir, "qwen4exp", NULL, &st);
     // The plain defaults are the card's thinking mode (1.0, 0.95, 20, 0, 0), thinking on at level high.
     CHECK(st.v[PK_TEMP].num == 1.0 && st.v[PK_TOP_P].num == 0.95 && st.v[PK_TOP_K].num == 20 && st.v[PK_MIN_P].num == 0 && st.v[PK_PRESENCE].num == 0);
-    CHECK(st.v[PK_THINK].num == 1 && st.v[PK_DRAFT_MAX].num == 0);
+    CHECK(st.v[PK_THINK].num == 1 && st.v[PK_DRAFT_MAX].num == 1); // drafting at depth 1 by default since Q4.9f
     CHECK_STR(settings_effort(&st), "high");
     CHECK_STR(st.v[PK_STOP_TOKENS].str, "<|im_end|>, <|endoftext|>");
     CHECK_STR(st.v[PK_RENDER_TOKENS].str, "<think>, </think>, <tool_call>, </tool_call>, <tool_response>, </tool_response>");

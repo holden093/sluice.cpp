@@ -31,7 +31,7 @@ run() {
     local name=$1 cache=$2 ngen=$3
     shift 3
     local rc=0
-    env "$@" "$build/sluice" -m "$model" --tokens "$oracle/p1314.ids" -n "$ngen" --temp 0 --ignore-eos -c 1500 --cache-mib "$cache" --stats --dump-logits "$work/$name.logits" \
+    env "$@" "$build/sluice" -m "$model" --tokens "$oracle/p1314.ids" -n "$ngen" --temp 0 --ignore-eos --draft-max 0 -c 1500 --cache-mib "$cache" --stats --dump-logits "$work/$name.logits" \
         > "$work/$name.out" 2> "$work/$name.log" || rc=$?
     if [ "$rc" != 0 ]; then tail -5 "$work/$name.log"; echo "q4_gpu_prefetch ($name): FAIL (rc $rc)"; exit 1; fi
 }
@@ -76,7 +76,7 @@ cmp "$work/on_small.out" "$work/off_small.out" || fail c "the generated text dif
 # (f) SLUICE_Q4_PREFETCH_MIN is validated: a value that is not a whole number of at least 2 (0, negative, text, overflow, 1) is refused before the prompt, so no batch of one token reads ahead
 for v in 0 -5 abc 12x 99999999999 1 ""; do
     rc=0
-    env SLUICE_Q4_PREFETCH_MIN="$v" "$build/sluice" -m "$model" --tokens "$oracle/p1314.ids" -n 1 --temp 0 -c 1500 --cache-mib 6144 --stats > "$work/f.out" 2> "$work/f.log" || rc=$?
+    env SLUICE_Q4_PREFETCH_MIN="$v" "$build/sluice" -m "$model" --tokens "$oracle/p1314.ids" -n 1 --temp 0 --draft-max 0 -c 1500 --cache-mib 6144 --stats > "$work/f.out" 2> "$work/f.log" || rc=$?
     if [ "$rc" = 0 ] || ! grep -q "SLUICE_Q4_PREFETCH_MIN" "$work/f.log" || grep -q "^prompt " "$work/f.log"; then tail -3 "$work/f.log"; fail f "SLUICE_Q4_PREFETCH_MIN='$v' was not refused (rc $rc)"; fi
 done
 # (e)

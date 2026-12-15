@@ -22,7 +22,7 @@ ids = open(sys.argv[1]).read().split()
 for n in (2051, 2052):
     open("%s/p%d.ids" % (sys.argv[2], n), "w").write("\n".join((ids + ids)[:n]) + "\n")
 PY
-run() { "$build/sluice" -m "$model" --cpu --tokens "$work/p$1.ids" -n "$2" --temp 0 --ignore-eos -b 512 -c 4096 --cache-mib 6144 > "$work/run$1.log" 2>&1; }
+run() { "$build/sluice" -m "$model" --cpu --tokens "$work/p$1.ids" -n "$2" --temp 0 --ignore-eos --draft-max 0 -b 512 -c 4096 --cache-mib 6144 > "$work/run$1.log" 2>&1; }
 for n in 2051 2052; do
     rc=0
     run $n 0 || rc=$?

@@ -3,7 +3,7 @@
 // M2p-b: the real engine's restore points, resume modes, slot report, cancel and errors, on real forward passes: the two synthetic models (tests/synth_vocab.h) and, when
 // SLUICE_TEST_TINY_QWEN4_GGUF names it, the tiny Qwen4 (docs/dev/testing.md, "Qwen4 tiny"). Requests are made of tokens (engine_start needs only them, the mode and `keep`), built from
 // the template's own pieces, so every case is exact. With SLUICE_TEST_POINTS_GPU=1 the engine is asked for the GPU and only the cases that depend on the device run, on the tiny Qwen4, without
-// drafting (the GPU backend refuses the synthetic models, and drafting for qwen4exp); SLUICE_TEST_POINTS_UBATCH sets the batch (cmake/gpu_reach.cmake). The rule that every case checks: a turn that reuses (EXTEND, RESTORE) generates the very tokens of a turn that starts over
+// drafting (the GPU backend refuses the synthetic models; the tiny Qwen4 is opened with depth 0 here: its point sizes are the formula without the head); SLUICE_TEST_POINTS_UBATCH sets the batch (cmake/gpu_reach.cmake). The rule that every case checks: a turn that reuses (EXTEND, RESTORE) generates the very tokens of a turn that starts over
 // on the same prompt (greedy), and `cached_tokens` is what was really reused. Usage: test_engine_points WORKDIR
 #define _GNU_SOURCE
 #include <poll.h>
@@ -469,7 +469,7 @@ static int c_cache_size(W *w) {
     size_t got[6] = {0};
     for (int i = 0; i < 6; i++) {
         const size_t C = (size_t)cases[i][0] << 20, P = (size_t)cases[i][1] << 20;
-        engine_open_opts oo = {.model = w->path, .no_config = 1, .n_ctx = 512, .n_ubatch = 16, .n_threads = 1, .restore_points_mib = cases[i][1] ? cases[i][1] : -1, .given = 1u << PK_CACHE_MIB, .flag = {[PK_CACHE_MIB] = (double)cases[i][0]}};
+        engine_open_opts oo = {.model = w->path, .no_config = 1, .n_ctx = 512, .n_ubatch = 16, .n_threads = 1, .restore_points_mib = cases[i][1] ? cases[i][1] : -1, .given = 1u << PK_CACHE_MIB | 1u << PK_DRAFT_MAX, .flag = {[PK_DRAFT_MAX] = 0, [PK_CACHE_MIB] = (double)cases[i][0]}};
         engine_open_result r;
         CHECK(!engine_open(&oo, &r, err, sizeof err), "engine_open: %s", err);
         got[i] = r.cache_bytes;
@@ -489,7 +489,7 @@ static int c_cache_size(W *w) {
 // the points get what is left or nothing, the log says so, and with no room for a point every turn runs from the start
 static int c_clamp(W *w) {
     char err[300];
-    engine_open_opts oo = {.model = w->path, .no_config = 1, .n_ctx = 2048, .n_ubatch = ubatch, .n_threads = 2, .gpu = gpu_mode, .restore_points_mib = flag_mib, .given = 1u << PK_CACHE_MIB, .flag = {[PK_CACHE_MIB] = (double)cache_flag}};
+    engine_open_opts oo = {.model = w->path, .no_config = 1, .n_ctx = 2048, .n_ubatch = ubatch, .n_threads = 2, .gpu = gpu_mode, .restore_points_mib = flag_mib, .given = 1u << PK_CACHE_MIB | 1u << PK_DRAFT_MAX, .flag = {[PK_DRAFT_MAX] = 0, [PK_CACHE_MIB] = (double)cache_flag}};
     engine_open_result r;
     CHECK(!engine_open(&oo, &r, err, sizeof err), "engine_open: %s", err);
     const size_t clamped = r.restore_points_bytes;
@@ -806,7 +806,7 @@ static int c_restore_device(W *w) {
 
 static engine *make(const char *path, int draft, size_t budget_bytes, int delay_ms, char *err, size_t errsz) {
     engine_real_options o = {.log = log_file, .tokenize_threads = 2, .test_restore_points_bytes = budget_bytes, .test_delay_ms = delay_ms, .test_ascii_only = 0};
-    o.open = (engine_open_opts){.model = path, .no_config = cfg_file == NULL, .config_path = cfg_file, .restore_points_mib = flag_mib, .n_ctx = 2048, .n_ubatch = ubatch, .n_threads = 2, .gpu = gpu_mode, .given = 1u << PK_CACHE_MIB | (draft ? 1u << PK_DRAFT_MAX : 0), .flag = {[PK_CACHE_MIB] = (double)cache_flag, [PK_DRAFT_MAX] = draft}};
+    o.open = (engine_open_opts){.model = path, .no_config = cfg_file == NULL, .config_path = cfg_file, .restore_points_mib = flag_mib, .n_ctx = 2048, .n_ubatch = ubatch, .n_threads = 2, .gpu = gpu_mode, .given = 1u << PK_CACHE_MIB | 1u << PK_DRAFT_MAX, .flag = {[PK_CACHE_MIB] = (double)cache_flag, [PK_DRAFT_MAX] = draft}};
     if (idle_s > 0) { o.open.interactive = 1; o.open.idle_release = idle_s; o.open.gov_given |= 1u << CK_IDLE_RELEASE; }
     if (gov_gib > 0) { o.open.mem_target_gib = gov_gib; o.open.gov_given |= 1u << CK_MEM_TARGET_GIB; }
     return engine_real_create(&o, err, errsz);
@@ -825,7 +825,7 @@ static int open_w(W *w, const char *path, int draft, size_t budget_bytes, int de
         if (gpu_required && !i.on_gpu) { printf("FAIL: there is a device and the model does not decode on it\n"); exit(1); }
         if (gpu_mode && !i.on_gpu) { printf(failed ? "FAILED\n" : "no Level Zero GPU (the model decodes on the CPU): skipped\n"); exit(failed ? 1 : 77); }
     }
-    engine_open_opts oo = {.model = path, .no_config = 1, .n_ctx = 512, .n_ubatch = 16, .n_threads = 1, .given = 1u << PK_CACHE_MIB, .flag = {[PK_CACHE_MIB] = 64}};
+    engine_open_opts oo = {.model = path, .no_config = 1, .n_ctx = 512, .n_ubatch = 16, .n_threads = 1, .given = 1u << PK_CACHE_MIB | 1u << PK_DRAFT_MAX, .flag = {[PK_DRAFT_MAX] = 0, [PK_CACHE_MIB] = 64}};
     if (engine_open(&oo, &w->r, err, sizeof err)) { printf("FAIL: engine_open: %s\n", err); failed++; return 1; }
     int n;
     int *x = enc(w, "<|im_end|>\n", &n);

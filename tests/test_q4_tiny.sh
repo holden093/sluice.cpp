@@ -67,7 +67,7 @@ for v in $variants; do
 n, ub, g = $nprompt, $ub, $ngen
 print(','.join([str(min(ub, n - i)) for i in range(0, n, ub)] + ['1'] * g))")
         o=$work/$v-$c
-        SLUICE_TEST_DUMP_IDX="$o.sel" SLUICE_TEST_FORCE_TOKENS="$ora/$c.gen.ids" "${engine[@]}" -m "$tiny/gguf/tiny-$v.gguf" --cpu --tokens "$ora/$c.ids" -n "$ngen" --temp 0 --ignore-eos \
+        SLUICE_TEST_DUMP_IDX="$o.sel" SLUICE_TEST_FORCE_TOKENS="$ora/$c.gen.ids" "${engine[@]}" -m "$tiny/gguf/tiny-$v.gguf" --cpu --tokens "$ora/$c.ids" -n "$ngen" --temp 0 --ignore-eos --draft-max 0 \
             -b "$ub" -c $((nprompt + ngen + 64)) --cache-mib 512 --dump-logits "$o.logits" --dump-layers "$o.layers" --dump-experts "$o.experts" > "$o.run.log" 2>&1 \
             || { tail -5 "$o.run.log"; echo "q4_tiny ($v $c): FAIL (sluice)"; fail=1; continue; }
         python3 -I "$repo/tools/q4_layers_idx.py" "$o" 8 512 "$calls"
@@ -100,7 +100,7 @@ print(','.join([str(min(ub, n - i)) for i in range(0, n, ub)] + ['1'] * g))")
         fi
         # 3. the MTP head
         if [ -f "$ora/$c.mtp" ]; then
-            SLUICE_TEST_FORCE_TOKENS="$ora/$c.gen.ids" "${engine[@]}" -m "$tiny/gguf/tiny-$v.gguf" --cpu --tokens "$ora/$c.ids" -n "$ngen" --temp 0 --ignore-eos -b "$ub" \
+            SLUICE_TEST_FORCE_TOKENS="$ora/$c.gen.ids" "${engine[@]}" -m "$tiny/gguf/tiny-$v.gguf" --cpu --tokens "$ora/$c.ids" -n "$ngen" --temp 0 --ignore-eos --draft-max 0 -b "$ub" \
                 -c $((nprompt + ngen + 64)) --cache-mib 512 --dump-mtp "$o.mtp" > "$o.mtp.run.log" 2>&1 || { tail -5 "$o.mtp.run.log"; echo "q4_tiny ($v $c): FAIL (sluice --dump-mtp)"; fail=1; continue; }
             # rule 5(b): the q8 file's 280-token run has llama.cpp's build without llamafile as the worst noise, and sluice, whose kernels are of that family (its logits are 7e-6 from that build's and
             # 2.1e-5 from the oracle's, numbers.md round 3), is 2.06 times it in the median logit 1 - cosine and 2.04 times in h: the factor of this one run is 2.1; every other run keeps 2

@@ -54,7 +54,7 @@ if(SLUICE_SYCL AND SLUICE_TEST_TINY_QWEN4)
     set_tests_properties(m2_points_gpu_q35 PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3600
         ENVIRONMENT "${GPU_ENV};${_device};${_q35_batch};SLUICE_TEST_POINTS_GPU=${_points_gpu};SLUICE_TEST_POINTS_QWEN35=1")
     # two tests, so that each stays inside its timeout on the CPU device
-    set(_cases_m2_server_gpu gpu_device gpu_parity)
+    set(_cases_m2_server_gpu gpu_device gpu_parity gpu_draft)
     set(_cases_m2_server_gpu_turns gpu_turns gpu_cancel)
     foreach(t m2_server_gpu m2_server_gpu_turns)
         add_test(NAME ${t} COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/engine_real/test_server_bin.py $<TARGET_FILE:${_server}> $<TARGET_FILE:${_cli}> $<TARGET_FILE:make_synth> $<TARGET_FILE:chat_turns> ${CMAKE_BINARY_DIR}/${t}_work ${_cases_${t}})

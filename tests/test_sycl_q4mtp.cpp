@@ -297,8 +297,11 @@ int main(int argc, char **argv) {
     printf("end to end (reported): head layer output %.2e, h_out %.2e, full logits %.2e\n", worst_layer, worst_h, worst_lg);
     printf("greedy: argmax equal %ld, near ties %ld (gap <= 1e-3), different %ld%s\n", argmax_equal, argmax_near_tie, argmax_bad, subset_checked ? " (reduced vocabulary: over its subset)" : "");
     if (subset_checked) printf("reduced vocabulary: %ld checked passes, %ld distinct subsets seen\n", subset_checked, rebuilds);
-    // a bound for gross errors only (a wrong stream norm, KV slot or expert table), not a limit: the chain of quantized stages deviates by 1e-3 or less here
-    CHECK(worst_layer <= 1e-2 && worst_h <= 1e-2, "the head layer deviates by %.2e (h_out %.2e) from the CPU head", worst_layer, worst_h);
+    // a bound for gross errors only (a wrong stream norm, KV slot or expert table), not a limit: the chain of quantized stages deviates by 1e-3 or less on the tiny model. SLUICE_TEST_Q4MTP_E2E sets it for
+    // a real file: 5e-2, the absolute ceiling of the free runs of the layer rule (docs/dev/sycl-kernels.md), under the same precondition (every stage on identical inputs within 1e-5, above). Measured on
+    // antirez's head (Q4.9f): up to 3.9e-2, and the CPU head alone moves 4.0e-2 when its input rows move by 1e-6 (quantization rounding and routing near ties)
+    const double e2e = getenv("SLUICE_TEST_Q4MTP_E2E") ? atof(getenv("SLUICE_TEST_Q4MTP_E2E")) : 1e-2;
+    CHECK(worst_layer <= e2e && worst_h <= e2e, "the head layer deviates by %.2e (h_out %.2e) from the CPU head (bound %.0e)", worst_layer, worst_h, e2e);
     CHECK(worst_lg <= 5e-2, "the head's logits deviate by %.2e from the CPU head's", worst_lg);
     printf(fails ? "q4mtp: FAIL (%d)\n" : "q4mtp: PASS\n", fails);
     return fails ? 1 : 0;

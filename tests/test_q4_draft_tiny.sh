@@ -10,6 +10,8 @@
 #      drafts per 65 rounds (the forced plain round) and no more forced plain rounds than rounds without drafts; with the cost model and the random head the rounds by depth sum to the rounds;
 #      fixed depth 2 drafts in every round; a run without --draft-cost reports the depth as fixed (the cost model is off by default), one with --draft-cost on as the cost model. NOT asserted (printed as notes, they depend on measured times and so on the machine load): how deep the cost model drafts. The choice of depth is
 #      checked by the unit test draft_ctl (tests/test_draft_ctl.c), with times and acceptance fed in.
+# Q4_DRAFT_GPU=1 (Q4.9f, ctest q4_gpu_draft_tiny): the same on the GPU. There the tiny model attends 35 tokens densely, so each prompt is the first 4 ids of a case and 30 tokens are generated, on tiny-q4k only (the
+# GPU refuses Q8_0 experts), with the draft head on the GPU (the default) and on the CPU (SLUICE_Q4_MTP_GPU=0); each run must say where its head ran. Skips (77) without a Level Zero GPU.
 # Usage: tests/test_q4_draft_tiny.sh <tiny dir> <build dir> [FILE:CASE ...]. With FILE:CASE arguments (q4k:p44 q8:p44, the default is all five) only those runs are made (tests/draft_mutants.sh). Skips (77) without the set. SLUICE_TEST_EMULATOR='sde64 -lnl --' runs sluice under Intel SDE.
 set -eu
 tiny=${1:-}
@@ -22,21 +24,44 @@ if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-q4k.
 fi
 tiny=$(cd "$tiny" && pwd)
 . "$here/isolate_config.sh"
+gpu=${Q4_DRAFT_GPU:-0}
 work=$build/q4_draft_tiny
+[ "$gpu" = 0 ] || work=$build/q4_gpu_draft_tiny
 . "$here/clean_dumps.sh"
 fresh_dir "$build" "$work"
 engine=("$build/sluice")
 if [ -n "${SLUICE_TEST_EMULATOR:-}" ]; then read -r -a emu <<< "$SLUICE_TEST_EMULATOR"; engine=("${emu[@]}" "$build/sluice"); fi
 N=130
+[ "$gpu" = 0 ] || N=30
+device=(--cpu)
+[ "$gpu" = 0 ] || device=()
+heads="default"
+[ "$gpu" = 0 ] || heads="gpu cpu"
 fail=0
 run() { # name file case extra-args... (environment from the caller)
     local name=$1 file=$2 c=$3
     shift 3
     local np n=$N
-    np=$(wc -w < "$tiny/oracle/$c.ids")
+    local ids=$tiny/oracle/$c.ids
+    np=$(wc -w < "$ids")
     [ "$c" = x20 ] && n=80 # the 700-token prompt: 80 tokens are enough (a draft round is the same at any position)
-    "${engine[@]}" -m "$tiny/gguf/tiny-$file.gguf" --cpu --tokens "$tiny/oracle/$c.ids" -n $n --temp 0 --ignore-eos -b 512 -c $((np + n + 64)) --cache-mib 512 --stats \
+    if [ "$gpu" != 0 ]; then
+        tr ' ' '\n' < "$ids" | grep . | head -4 > "$work/$c.4.ids"
+        ids=$work/$c.4.ids np=4 n=$N
+    fi
+    "${engine[@]}" -m "$tiny/gguf/tiny-$file.gguf" "${device[@]}" --tokens "$ids" -n $n --temp 0 --ignore-eos -b 512 -c $((np + n + 64)) --cache-mib 512 --stats \
         --dump-logits "$work/$name.logits" "$@" > "$work/$name.out" 2> "$work/$name.err" || { tail -3 "$work/$name.err"; echo "q4_draft_tiny: FAIL (sluice, run $name)"; exit 1; }
+    [ "$gpu" = 0 ] && return 0
+    if ! grep -q '^gpu .*(SYCL)' "$work/$name.err"; then
+        reason=$(sed -n 's/^note: no SYCL GPU (\(.*\)), decoding on the CPU$/\1/p' "$work/$name.err" | head -1)
+        echo "no Level Zero GPU (${reason:-sluice printed no GPU line}): skipped"
+        exit 77
+    fi
+}
+head_ran() { # name where: the run says where its draft head ran, and the statistics count the experts it routed to
+    [ "$gpu" = 0 ] && return 0
+    grep -q "^gpu         MTP head on the $2" "$work/$1.err" || { echo "q4_draft_tiny: FAIL ($1: the draft head did not run on the $2)"; fail=1; }
+    grep -qE "^draft .*, [1-9][0-9]* head experts used" "$work/$1.err" || { echo "q4_draft_tiny: FAIL ($1: the statistics count no expert of the draft head)"; fail=1; }
 }
 check() { # name base: identical text, logits
     local name=$1 base=$2
@@ -44,11 +69,16 @@ check() { # name base: identical text, logits
     python3 -I "$here/q4_tiny_logit_cmp.py" "$work/$base.logits" "$work/$name.logits" 1024 1e-5 > "$work/$name.cmp" || { cat "$work/$name.cmp"; echo "q4_draft_tiny: FAIL ($name: logits differ from the run without drafting)"; fail=1; return; }
 }
 stat() { grep "^draft " "$work/$1.err" | head -1; }
-for file in q4k q8; do
+for head in $heads; do
+[ "$head" != cpu ] || export SLUICE_Q4_MTP_GPU=0
+files="q4k q8"
+[ "$gpu" = 0 ] || files=q4k
+for file in $files; do
     cases="s24 p44 x8 x20"
     [ "$file" = q8 ] && cases="p44"
     for c in $cases; do
         t=$file-$c
+        [ "$head" = default ] || t=$file-$c-$head
         if [ ${#only[@]} -gt 0 ]; then case " ${only[*]} " in *" $file:$c "*) ;; *) continue ;; esac; fi
         run "$t-0" "$file" "$c" --draft-max 0
         # the greedy tokens of the run without drafting: the oracle of the switch
@@ -57,6 +87,7 @@ for file in q4k q8; do
         for d in 1 2 3 4; do
             run "$t-f$d" "$file" "$c" --draft-max $d
             check "$t-f$d" "$t-0"
+            [ "$head" = default ] || head_ran "$t-f$d" "${head^^}"
         done
         for d in 4 8; do
             [ "$d" = 8 ] && [ "$c" != p44 ] && continue
@@ -101,6 +132,23 @@ assert r > 0 and d >= r, "fixed depth 2 drafts every round: %d drafted in %d rou
 PY
     done
 done
+done
+# on the GPU: drafting across the attention's reach (35 tokens for the tiny model). The reply stops there with the reason, as without drafting, and no verify batch passes it (the backend refuses such a batch,
+# which would end the run). 4 prompt tokens and 60 asked for: 31 are generated.
+if [ "$gpu" != 0 ]; then
+    export SLUICE_Q4_MTP_GPU=1
+    N=60
+    run reach-0 q4k s24 --draft-max 0
+    SLUICE_TEST_DUMP_GEN="$work/reach.gen" run reach-0g q4k s24 --draft-max 0
+    grep -q "generation stopped at 35 tokens of context" "$work/reach-0.err" || { echo "q4_draft_tiny: FAIL (the run without drafting does not stop at the reach)"; fail=1; }
+    for d in 1 3 8; do
+        SLUICE_TEST_DRAFT_ORACLE="$work/reach.gen" SLUICE_TEST_DRAFT_RATE=0.8 run reach-f$d q4k s24 --draft-max $d
+        check reach-f$d reach-0
+        head_ran reach-f$d GPU
+        grep -q "generation stopped at 35 tokens of context" "$work/reach-f$d.err" || { echo "q4_draft_tiny: FAIL (drafting $d does not stop at the reach)"; fail=1; }
+        echo "reach, oracle 0.8, fixed $d: $(stat reach-f$d | cut -c1-90)"
+    done
+fi
 [ "$fail" = 0 ] || exit 1
 clean_dumps "$build" "$work"
 echo "q4_draft_tiny: PASS"

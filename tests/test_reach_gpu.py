@@ -24,7 +24,7 @@ os.makedirs(work + "/xdg", exist_ok=True)
 launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 env = dict(os.environ, XDG_CONFIG_HOME=work + "/xdg", ONEAPI_DEVICE_SELECTOR="opencl:cpu", SYCL_CACHE_PERSISTENT="1", SYCL_CACHE_DIR=work + "/sycl-cache")
 # -b 1: a multi-row batch runs joint_matrix kernels, which the CPU device cannot build
-COMMON = ["-m", model, "--no-config", "-c", CTX, "-t", "2", "-b", "1"]
+COMMON = ["-m", model, "--no-config", "-c", CTX, "-t", "2", "-b", "1", "--draft-max", "0"]  # undrafted: a verify batch is more than one row (drafting across the reach is q4_gpu_draft_tiny)
 failures = []
 
 

@@ -21,7 +21,7 @@ head -2660 "$oracle/p8k.ids" > "$work/p2.ids"
 run() { # ids dump [extra flags]
     local ids=$1 dump=$2
     shift 2
-    "$build/sluice" -m "$model" --cpu --tokens "$ids" -n 2 --temp 0 --ignore-eos -b 512 -c 4096 --cache-mib 12288 --dump-logits "$dump" "$@"
+    "$build/sluice" -m "$model" --cpu --tokens "$ids" -n 2 --temp 0 --ignore-eos --draft-max 0 -b 512 -c 4096 --cache-mib 12288 --dump-logits "$dump" "$@"
 }
 run "$work/p1.ids" "$work/l1.logits" --prompt-cache "$work/pc.bin" > "$work/run1.log" 2>&1
 [ -s "$work/pc.bin" ] || { echo "q4_pcache: the first run wrote no cache"; exit 1; }

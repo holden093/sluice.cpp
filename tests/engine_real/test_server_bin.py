@@ -4,14 +4,14 @@ Usage: test_server_bin.py SERVER SLUICE MAKE_SYNTH CHAT_TURNS WORKDIR [CASE ...]
 Models: the synthetic qwen4exp and qwen35moe (MAKE_SYNTH) and, with SLUICE_TEST_TINY_QWEN4_GGUF, the tiny Qwen4. SLUICE_TEST_LAUNCHER prefixes every program ("sde64 -lnl --" on a machine
 without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage options governor idle (all by default).
 With SLUICE_TEST_SERVER_GPU=1 the programs run the GPU path (SERVER and SLUICE may be the OpenCL CPU device builds of cmake/gpu_reach.cmake) on the tiny Qwen4, and the default cases are
-gpu_device gpu_parity gpu_turns gpu_cancel. SLUICE_TEST_SERVER_UBATCH sets -b (the CPU device runs one-row batches only). Exit 77: no GPU, or no tiny set."""
+gpu_device gpu_parity gpu_draft gpu_turns gpu_cancel. SLUICE_TEST_SERVER_UBATCH sets -b (the CPU device runs one-row batches only). Exit 77: no GPU, or no tiny set."""
 # Coverage of the reuse-against-fresh equality checks: the synthetic models and tiny-q4k only; they do not hold for every file (docs/dev/sycl-kernels.md, "Batch size and bits").
 import atexit, http.client, json, os, shlex, signal, socket, subprocess, sys, time
 
 server_bin, cli_bin, make_synth, chat_turns, work = sys.argv[1:6]
 GPU = os.environ.get("SLUICE_TEST_SERVER_GPU") == "1"
-DEVICE = (["-b", os.environ["SLUICE_TEST_SERVER_UBATCH"]] if os.environ.get("SLUICE_TEST_SERVER_UBATCH") else []) if GPU else ["--cpu"]
-cases = sys.argv[6:] or (["gpu_device", "gpu_parity", "gpu_turns", "gpu_cancel"] if GPU else ["parity", "turns", "tools", "draft", "text", "cancel", "usage", "options", "governor", "idle"])
+DEVICE = (["-b", os.environ["SLUICE_TEST_SERVER_UBATCH"], "--draft-max", "0"] if os.environ.get("SLUICE_TEST_SERVER_UBATCH") else []) if GPU else ["--cpu"]
+cases = sys.argv[6:] or (["gpu_device", "gpu_parity", "gpu_draft", "gpu_turns", "gpu_cancel"] if GPU else ["parity", "turns", "tools", "draft", "text", "cancel", "usage", "options", "governor", "idle"])
 os.makedirs(work, exist_ok=True)
 launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 made = subprocess.run(launcher + [make_synth, work], capture_output=True, text=True, check=True).stdout.split()
@@ -219,9 +219,23 @@ def clean(raw):
     return raw.decode("utf-8", "replace").replace("\0", "�")
 
 
+NODRAFT = ["--draft-max", "0"]  # qwen4exp drafts at depth 1 by default (Q4.9f): the parity cases compare undrafted runs on both sides; the drafted ones (gpu_draft) say their depth
+
+
+cli_drafted = [None]  # the drafts the last cli() run counted in its --stats (0: it did not draft)
+
+
+def drafted_of(err):
+    import re
+    m = re.search(r"^draft +(\d+) drafted", err, re.M)
+    return int(m.group(1)) if m else 0
+
+
 def cli(model, prompt, think, n=12, extra=()):
-    p = subprocess.run(launcher + [cli_bin, "-m", model] + DEVICE + ["--no-config", "-c", str(CTX), "-t", "2", "--chat", "-p", prompt, "-n", str(n), "--temp", "0", "--think", "on" if think else "off"] + list(extra),
+    extra = list(extra) if "--draft-max" in extra else NODRAFT + list(extra)
+    p = subprocess.run(launcher + [cli_bin, "-m", model] + DEVICE + ["--no-config", "-c", str(CTX), "-t", "2", "--chat", "-p", prompt, "-n", str(n), "--temp", "0", "--think", "on" if think else "off", "--stats"] + list(extra),
                        capture_output=True, timeout=900)
+    cli_drafted[0] = drafted_of(p.stderr.decode(errors="replace"))
     if p.returncode:
         raise RuntimeError("sluice failed: %s" % p.stderr.decode(errors="replace")[-800:])
     out = p.stdout
@@ -234,7 +248,7 @@ def case_parity():
     if TINY:
         models["tiny"] = TINY
     for name, model in models.items():
-        s = Server(model)
+        s = Server(model, NODRAFT)
         texts = set()
         for prompt, think in (("hello there", False), ("what is this?", True), ("describe the sky", False)):
             want = cli(model, prompt, think)
@@ -249,7 +263,7 @@ def case_parity():
         s.stop()
     # a preset of the profile, chosen at start as with sluice -P
     model = MODELS["qwen4exp"]
-    s = Server(model, ["-P", "chat"])
+    s = Server(model, NODRAFT + ["-P", "chat"])
     want = cli(model, "hello there", False, extra=["-P", "chat"])
     r = ask(s, "openai", [{"role": "user", "content": "hello there"}], False)
     check(want in (r["reasoning"] + r["content"], r["reasoning"] + "</think>" + r["content"]), "preset chat: the server says %r, sluice %r" % (r["content"], want))
@@ -685,11 +699,48 @@ def case_gpu_device():
         st = s.status()
         limit = st["context"]["limit"]
         check(limit == (REACH if gpu else CTX), "%s: context.limit %r" % (what, limit))
-        check("drafting" not in st, "%s: the status shows drafting without --draft-max: %r" % (what, st.get("drafting")))
+        check((st.get("drafting") or {}).get("max") == 1, "%s: the status shows the profile's depth 1 without --draft-max: %r" % (what, st.get("drafting")))
         s.stop()
-    # drafting on the GPU is refused for qwen4exp until Q4.9f, as the command line refuses it
-    p = subprocess.run(launcher + [server_bin, "--model", TINY, "--no-config", "--port", "0", "--draft-max", "3", "-c", str(CTX), "-t", "2"] + DEVICE, capture_output=True, text=True, timeout=900)
-    check(p.returncode != 0 and "not available for qwen4exp on the GPU yet" in p.stderr, "--draft-max 3 on the GPU: exit %d, %r" % (p.returncode, p.stderr[-300:]))
+
+
+# Q4.9f: drafting on the GPU. The draft head (on the GPU) is the tiny model's random one, so the point is that nothing changes: the drafted turn equals the command line without drafting, the status counts
+# the drafts, and a turn after a drafted turn gives the same with reuse (a restore point with the head's state) and without it.
+def case_gpu_draft():
+    def run(s, turns):
+        hist, out = [{"role": "user", "content": "hi"}], []
+        for user in turns:
+            if user:
+                hist += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": user}]
+            out.append(ask(s, "openai", hist, False, False, 4))
+        return out
+
+    # dense (the default): the same request twice, the second restored from the point the drafted turn left. Sparse (the longer prompt): a turn that extends a drafted one.
+    for env, turns in ((DENSE, ("", "")), (SPARSE, ("", "and"))):
+        os.environ.update(env)
+        want = cli(TINY, "hi", False, 4, extra=NODRAFT)  # the undrafted command line
+        check(cli_drafted[0] == 0, "%r the reference run drafted (%s drafts): it must be the undrafted command line" % (env, cli_drafted[0]))
+        on = Server(TINY, ["--draft-max", "3"], env=env)
+        off = Server(TINY, ["--draft-max", "3"], env=dict(env, SLUICE_TEST_SERVER_NO_REUSE="1"))
+        check(on_gpu(on), "gpu_draft does not run on the GPU path: %s" % on.text()[-600:])
+        check("MTP head on the GPU" in on.text(), "the draft head is not on the GPU: %s" % on.text()[-600:])
+        a, b = run(on, turns), run(off, turns)
+        check(a[0]["status"] == 200 and want in text_of(a[0]), "%r a drafted turn: the server says %r, sluice without drafting %r %s" % (env, text_of(a[0])[0], want, a[0]["error"]))
+        check(a[1]["status"] == 200 and same(a[1], b[1]) and a[1]["cached"] > 0 and b[1]["cached"] == 0,
+              "%r after a drafted turn: %r (cached %r), without reuse %r %s" % (env, text_of(a[1])[0], a[1]["cached"], text_of(b[1])[0], a[1]["error"]))
+        d = on.status().get("drafting") or {}
+        check(d.get("drafted", 0) > 0, "%r the drafted server did not draft" % (env,))
+        check(d.get("max") == 3 and d.get("drafted", 0) > 0 and 0 <= d.get("accepted", -1) <= d.get("drafted", 0), "%r the status's drafting counts: %r" % (env, d))
+        on.stop()
+        off.stop()
+    # no flag: the profile's depth 1 (Q4.9f round 2); --draft-max 0 turns it off
+    dflt = Server(TINY, [], env=DENSE)
+    ask(dflt, "openai", [{"role": "user", "content": "hi"}], False, False, 4)
+    d = dflt.status().get("drafting") or {}
+    check(d.get("max") == 1 and d.get("drafted", 0) > 0, "the default drafts at depth 1: %r" % d)
+    dflt.stop()
+    none = Server(TINY, ["--draft-max", "0"], env=DENSE)
+    check("drafting" not in none.status(), "--draft-max 0: no drafting in the status")
+    none.stop()
 
 
 def same(a, b):
@@ -702,7 +753,7 @@ def text_of(r):
 
 def case_gpu_parity():
     for env, prompts, n in ((SPARSE, (("hello there", True),), 8), (DENSE, (("hi", False),), 4)):
-        s = Server(TINY, env=env)
+        s = Server(TINY, NODRAFT, env=env)
         os.environ.update(env)  # the command line runs with the same setting
         for prompt, think in prompts:
             want = cli(TINY, prompt, think, n)

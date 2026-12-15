@@ -1,5 +1,6 @@
 #!/bin/bash
 # Q4.7: the qwen4exp MTP head against the reference's (ref_mtp_q4 draft logits and the head's residual), judged by tests/compare_mtp_q4.py against the reference's untiled run.
+# --draft-max 0: --dump-mtp belongs to the loop without drafting (Qwen4 drafts at depth 1 by default since Q4.9f); the run needs the head loaded, which --dump-mtp does.
 # Usage: tests/test_q4_mtp.sh <model part 1 .gguf> <build dir> <oracle dir> short|long   (37 and 1,314 tokens; 4 greedy tokens, 3 draft steps each). Skips (77) without the model or the oracle.
 set -eu
 model=$1
@@ -21,7 +22,7 @@ tag=$(basename "$oracle" | sed 's/^oracle//')
 work=$build/q4_mtp_$which$tag
 . "$here/clean_dumps.sh"
 fresh_dir "$build" "$work"
-"$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n "$n" --temp 0 --ignore-eos -c 4096 --cache-mib 12288 --dump-mtp "$work/eng.mtp" --dump-logits "$work/eng.logits" > "$work/run.log" 2>&1
+"$build/sluice" -m "$model" --cpu --tokens "$oracle/$p.ids" -n "$n" --temp 0 --ignore-eos --draft-max 0 -c 4096 --cache-mib 12288 --dump-mtp "$work/eng.mtp" --dump-logits "$work/eng.logits" > "$work/run.log" 2>&1
 noise=("$oracle/${p}u.mtp")
 for s in r n; do # llama.cpp without llamafile (r) and without its repacked kernels (n), as test_q4_forward.sh
     [ -f "$oracle/${p}$s.mtp" ] && noise+=("$oracle/${p}$s.mtp")

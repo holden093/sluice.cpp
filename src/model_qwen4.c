@@ -519,7 +519,7 @@ void model_q4_mtp_load(model *m, const gguf *g) {
 void model_q4_mtp_forward(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
     if (!m->mtp) die("the MTP head is not loaded");
     if (m->mtp_past + n > m->n_ctx) die("MTP context full: %d + %d > %d", m->mtp_past, n, m->n_ctx);
-    if (m->gpu && gpu_q4_mtp(m, tokens, h_in, n, h_out, logits)) return; // Q4.9f-c-draft: the head on the GPU (SLUICE_Q4_MTP_GPU=1); 0: this pass runs here
+    if (m->gpu && gpu_q4_mtp(m, tokens, h_in, n, h_out, logits)) return; // Q4.9f: with the GPU backend the head runs on the device (SLUICE_Q4_MTP_GPU=0: here); 0: this pass runs here
     const int hc = m->hc, D = m->n_embd;
     const model_timers saved = m->t;
     const double t0 = now_sec();

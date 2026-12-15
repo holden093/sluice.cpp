@@ -16,7 +16,7 @@ The text that the model can see now: your prompts, its answers, and the system t
 
 ## Drafting (MTP)
 
-A method to go faster. A small extra part of the model guesses the next few tokens. The full model then checks all of them at once. `--draft-max N` turns it on. MTP means multi-token prediction.
+A method to go faster. A small extra part of the model guesses the next few tokens. The full model then checks all of them at once. Qwen4 drafts by default at depth 1 (Qwen3.6 only when a preset or `--draft-max N` asks); `--draft-max N` sets the depth and 0 turns it off. MTP means multi-token prediction.
 
 ## Engine entry
 

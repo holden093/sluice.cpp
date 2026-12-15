@@ -721,3 +721,33 @@ On was faster in every pair (10 of 10 and 4 of 4). The first series of the step 
 ### Qwen4 format-generic expert kernel on the GPU (Q4.10k-b)
 
 The format-generic routed-expert prompt kernel (for Q4_K, off unless `SLUICE_GENERIC_EXPERTS=1`) on the GPU, on real expert tensors with a prompt-like routing (N tokens x 8 experts of 256, back-to-back launches, median of 3 repeats under the exclusive quiet lock; `docs/roadmap/epic-evidence/Q4/10k/b/numbers.md`): Q4_K is level with the current kernel (gate+up 7,025 against 6,705 us at 512 tokens, 9,918 against 9,626 at 1,314; down 3,649 against 3,612 and 6,112 against 6,096) with bit-identical output, IQ3_S 18 to 23% slower; so the current kernels stay the default. The first untuned version was 1.7 to 2.2 times slower. On the warm 1,314-token prompt of antirez's file (10 interleaved pairs a batch size, no slow runs) it is not faster either: median 2.005 s with the current kernels against 2.020 s with the switch at the default batch, 2.685 against 2.720 s at `-b 512` (the switch was faster in 4 and in 0 of 10 pairs); `q4_profile` puts its gate+up stage at 440 against 430 ms. Generation is about 5% slower with the switch (12.61 to 12.00 and 12.66 to 12.03 tok/s), because the decode's small calls also go to it and it has no few-member kernel.
+
+## Qwen4 MTP drafting on the GPU (Q4.9f)
+
+One run each on the laptop, 15 December 2026, AC power, load below 2 at the start of each run: a snapshot, not a timing series (no repeats, no band). Greedy, 256 tokens after the 1,314-token prompt (`tests/data/bench/long.ids`), warmed with 1,442 tokens, `-c 4096 --cache-mib 8192`, the draft head on the GPU.
+
+| File | `--draft-max` | Generation, tok/s | Accepted | Peak RSS, GiB | Text equal to drafting off |
+|---|---|---|---|---|---|
+| antirez Q4_K | 0 | 12.4 | | 13.9 | |
+| antirez Q4_K | 1 | 15.0 | 79% | 14.7 | yes |
+| DASLab IQ3_S | 0 | 19.3 | | 12.0 | |
+| DASLab IQ3_S | 1 | 23.9 | 87% | 12.7 | yes |
+| DASLab IQ3_S | 2 | 20.4 | 71% | 12.8 | yes |
+| DASLab IQ3_S | 4 | 19.3 | 53% | 12.9 | **no** |
+| Unsloth UD-IQ4_XS | 0 | 18.4 | | 11.5 | |
+| Unsloth UD-IQ4_XS | 1 | 20.3 | 73% | 12.4 | yes |
+
+- **Acceptance is not comparable across files:** DASLab's file carries Qwen's newer head, antirez's the older one.
+- **DASLab at `--draft-max` 3 or more can change the text.** A verify batch is the draft depth plus one row, and for DASLab's IQ3 files a batch of 4 rows or more does not give the single-token bits ([batch size and bits](dev/sycl-kernels.md#batch-size-and-bits-measured-at-m12)). With the few-member kernel off (`SK_EXP_NOMV=1`) depth 4 gave the same text as depth 0.
+- **Prompt rate** was between 445 and 592 tok/s over these runs with no pattern by depth.
+- **Memory of drafting at depth 1:** 63 MiB of rollback snapshots and 0.16 GiB more activations; peak RSS 0.7 to 0.9 GiB above the run without drafting.
+- **The profile's `draft_max` is 1** (user decision after the Q4.9f review): one draft a step gains 10 to 28% on the GPU in the runs here and the reviewer's, and 13 to 15% on the CPU (Q4.7). Depth 2 and more stay a flag.
+
+Reviewer's snapshot, same settings, one run each, load 1.89 to 1.98, 15 December 02:31 to 02:47 (acceptance at depth 1 and 2 in brackets; output identical to depth 0):
+
+| File | depth 0 | depth 1 | depth 2 |
+|---|---|---|---|
+| antirez Q4_K | 11.74 | 15.05 (79%) | 13.60 (68%) |
+| DASLab IQ3_S | 20.49 | 23.66 (87%) | 20.64 (71%) |
+
+Depth 2 is worth about +16% on antirez and +1% on DASLab, below depth 1 on both. These are single runs, not a timing series.

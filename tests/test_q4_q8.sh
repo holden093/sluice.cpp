@@ -1,6 +1,6 @@
 #!/bin/bash
 # Q4.8d: the two Q8_0 files of Qwen4 on the CPU, 37-token prompt, 16 greedy tokens, finite logits.
-#   q8: ggml-org's Q8_0 (three files, the tensors in parts 2 and 3, its own n-gram table, no MTP head: --draft-max is refused).
+#   q8: ggml-org's Q8_0 (three files, the tensors in parts 2 and 3, its own n-gram table, no MTP head: an explicit --draft-max is refused; a run without the flag goes undrafted with a notice).
 #   xl: Unsloth's UD-Q8_K_XL with Unsloth's BF16 table (BF16 dense matrices and MTP experts); --draft-max 1 gives the same tokens.
 # The 17 greedy tokens must be those of llama.cpp on the same file (build/ref_dump_q4, commit 74e7f44, recorded 2026-12-08; docs/roadmap/epic-evidence/Q4/8d/greedy-vs-llama.log).
 # The two files differ from each other from the 7th token on: each has its own list.

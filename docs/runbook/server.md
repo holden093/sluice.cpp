@@ -59,7 +59,7 @@ The server decodes on the integrated GPU when the build has the GPU backend (the
 On the GPU:
 
 - The restore points work as on the CPU: a request that goes back in the conversation does not read the history again.
-- Drafting with Qwen4 is not available yet: the server refuses `--draft-max` above 0 at the start with an `error:` line. `drafting` is absent from the status.
+- Drafting with Qwen4 works (on by default at depth 1; `--draft-max 0` turns it off, `--draft-max 2` and more is opt-in; a model file without an MTP head runs without drafting and says so at the start): the draft head runs on the GPU, the answers are the same as without it (DASLab's IQ3 files: only at `--draft-max` 1 and 2), and `drafting` in the status counts the drafts.
 - Qwen4 has a context limit of its own, below.
 
 ## Long answers on the GPU

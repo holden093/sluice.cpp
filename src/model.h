@@ -64,6 +64,8 @@ void model_row_logits(model *m, int row, float *logits);
 int model_context_reach(const model *m, char *why, size_t cap);
 // 1 and the reason when the model runs on the GPU and a prompt of n_tokens is longer than the GPU answers (qwen4exp: 2,051 tokens until Q4.10); 0 otherwise.
 int model_gpu_prompt_refusal(const model *m, int n_tokens, char *why, size_t cap);
+// 1 when this file can draft (its architecture has draft operations and the file holds the MTP blocks they need); 0 otherwise. Used where drafting comes from a default, not from --draft-max.
+int model_file_can_draft(const gguf *g);
 int model_on_gpu(const model *m); // 1: this model decodes on the GPU (0 also where the GPU was asked for and there is none)
 
 // MTP draft head. model_decode runs it on every token, so its KV and pending h stay

@@ -686,5 +686,8 @@ include(cmake/q4_9fb.cmake)
 # Q4.9f-c-draft: the MTP head on the GPU backend, functionally, on the OpenCL CPU device (cmake/q4_9fc.cmake).
 include(cmake/q4_9fc.cmake)
 
+# Q4.9f: the GPU drafting tests (tiny model and real files).
+include(cmake/q4_9f.cmake)
+
 # LP-B12: the sparse path on the device, checked on the OpenCL CPU device (cmake/lp_b12.cmake).
 include(cmake/lp_b12.cmake)

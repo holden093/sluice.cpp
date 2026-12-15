@@ -33,7 +33,7 @@ for spec in "$@"; do
 p=${spec%%:*}
 floor=0
 case $spec in *:*) floor=${spec#*:} ;; esac
-"$build/sluice" -m "$model" "${engine[@]}" --tokens "$oracle/$p.ids" -n 64 --temp 0 --ignore-eos -c 4096 --cache-mib 6144 --dump-logits "$work/$p.logits" > "$work/$p.log" 2>&1
+"$build/sluice" -m "$model" "${engine[@]}" --tokens "$oracle/$p.ids" -n 64 --temp 0 --ignore-eos --draft-max 0 -c 4096 --cache-mib 6144 --dump-logits "$work/$p.logits" > "$work/$p.log" 2>&1
 if [ -n "${Q4_GPU:-}" ]; then python3 -I "$here/check_gpu_forward.py" "$work/$p.log" || { tail -3 "$work/$p.log"; echo "q4_gen: FAIL (not the GPU forward)"; exit 1; }; fi
 # the noise runs: the untiled one and, when recorded, one without llamafile; the one that leaves the reference first counts
 r=$oracle/${p}g64r.ids

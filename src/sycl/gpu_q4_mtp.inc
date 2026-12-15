@@ -1,5 +1,5 @@
 // Q4.9f-c-draft: qwen4exp's MTP head on the GPU (the CPU twin is model_q4_mtp_forward, src/model_qwen4.c). THIS FILE IS INCLUDED by gpu_sycl.cpp, inside its anonymous namespace, after q4_decode: it uses the backend's own
-// mm, quant_fmt, Q4Run, q4_hc_mix and q4_layer_run. Switches (both read once, both off by default): SLUICE_Q4_MTP_GPU=1 runs the head here; SLUICE_Q4_MTP_VOCAB=K (K > 0, with the first) drafts over the K tokens
+// mm, quant_fmt, Q4Run, q4_hc_mix and q4_layer_run. Switches (both read once): the head runs here unless SLUICE_Q4_MTP_GPU=0 (then on the CPU); SLUICE_Q4_MTP_VOCAB=K (K > 0, off by default; only with the head here) drafts over the K tokens
 // the head of THIS model has seen most (decayed counts, per model, cleared when the head's sequence starts over: mtp_vocab.h) instead of the whole vocabulary.
 //
 // One call is one head pass over n tokens (the draft loop's step, its catch-up over the verified rows, the prompt's positions): the input of each stream is built on the host exactly as the CPU does it (the token's
@@ -19,8 +19,18 @@ void mtp_tap(const char *name, float *data, int n, int width) {
 }
 
 bool mtp_gpu_on() {
-    static const bool on = getenv("SLUICE_Q4_MTP_GPU") != nullptr && strcmp(getenv("SLUICE_Q4_MTP_GPU"), "0") != 0;
+    static const bool on = getenv("SLUICE_Q4_MTP_GPU") == nullptr || strcmp(getenv("SLUICE_Q4_MTP_GPU"), "0") != 0;
     return on;
+}
+// The head runs on the GPU: not switched off, and the kernels take the types of its matrices and experts (else every pass falls to the CPU head).
+bool mtp_gpu_usable(const model *m) {
+    if (!mtp_gpu_on()) return false;
+    const layer *l = &m->layers[m->head];
+    for (const matrix *w : std::initializer_list<const matrix *>{&m->eh_proj, &m->mtp_hc_down, &m->mtp_hc_up, &m->output, &l->hc_attn_down, &l->hc_attn_up, &l->hc_ffn_down, &l->hc_ffn_up, &l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp,
+                            &l->down_shexp, &l->wq, &l->wk, &l->wv, &l->wo})
+        if (w->t && !type_ok(w->t->type)) return false;
+    if (expert_refusal(l->type_gate, l->type_up, l->type_down)) return false;
+    return true;
 }
 int mtp_vocab_k(const model *m) {
     static int k = -1;
@@ -77,16 +87,13 @@ void mtp_vocab_session(const model *m, int pos0, MtpVocabGpu &mv) {
 // 1 when the GPU ran the pass (h_out, logits and the head's position are the CPU path's), 0 when it cannot and the caller runs the CPU head.
 int q4_mtp_gpu(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
     gpu *g = m->gpu;
-    if (!g || !m->hc || !m->mtp || !mtp_gpu_on()) return 0;
+    if (!g || !m->hc || !m->mtp) return 0;
     const int hc = m->hc, D = m->n_embd, pos0 = m->mtp_past;
     const size_t row = (size_t)hc * (size_t)D;
     char why[300];
     if (n < 1 || n > m->n_ubatch || pos0 + n > m->n_ctx || q4_over_budget(m, pos0, n, why, sizeof why)) return 0;
+    if (!mtp_gpu_usable(m)) return 0;
     const layer *l = &m->layers[m->head];
-    for (const matrix *w : std::initializer_list<const matrix *>{&m->eh_proj, &m->mtp_hc_down, &m->mtp_hc_up, &m->output, &l->hc_attn_down, &l->hc_attn_up, &l->hc_ffn_down, &l->hc_ffn_up, &l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp,
-                            &l->down_shexp, &l->wq, &l->wk, &l->wv, &l->wo})
-        if (w->t && !type_ok(w->t->type)) return 0;
-    if (expert_refusal(l->type_gate, l->type_up, l->type_down)) return 0;
     Acts *a = &g->a;
     const model_timers saved = m->t;
     const double t0 = now_sec();

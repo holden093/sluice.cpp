@@ -8,7 +8,7 @@
 #          noise: the untiled and the ubatch-128 runs of each, factor 2; for 8k also the picked blocks per layer and position against the reference's (tools/idx_sets.cpp)
 # Q4_GPU=1 (Q4.9e, the q4_gpu_* registrations): the same run, the same oracle, limits and noise sets on the GPU (no --cpu); the work directory gets a _gpu suffix. A prompt over 2,051 tokens (8k, 20k) stays
 #          refused on the GPU until Q4.10.
-# sluice runs greedy (--temp 0 --ignore-eos) on the CPU (the GPU with Q4_GPU=1); the dumps line up with the oracle's when it picks the same tokens (the top-token share says so). Skips (77) without the model or the oracle.
+# sluice runs greedy (--temp 0 --ignore-eos --draft-max 0) on the CPU (the GPU with Q4_GPU=1); the dumps line up with the oracle's when it picks the same tokens (the top-token share says so). Skips (77) without the model or the oracle.
 set -eu
 model=$1
 build=$(cd "${2:-build}" && pwd)
@@ -62,7 +62,7 @@ dumpenv=(SLUICE_TEST_FORCE_TOKENS="$work/tokens.ids")
 if [ "$sets" = 1 ]; then dumpenv+=(SLUICE_TEST_DUMP_IDX="$work/eng.sel"); fi
 # Always built from the current source into the work directory (as tests/test_ref_compare.sh does): a binary left in the build directory by an older source must never judge a run.
 ${CXX_REF:-g++} -O2 -std=c++17 "$repo/tools/ref_compare.cpp" -o "$work/ref_compare"
-env "${dumpenv[@]}" "$build/sluice" -m "$model" "${engine[@]}" --tokens "$oracle/$p.ids" -n "$ngen" --temp 0 --ignore-eos -b "$ub" -c "$nctx" --cache-mib "$cache" \
+env "${dumpenv[@]}" "$build/sluice" -m "$model" "${engine[@]}" --tokens "$oracle/$p.ids" -n "$ngen" --temp 0 --ignore-eos --draft-max 0 -b "$ub" -c "$nctx" --cache-mib "$cache" \
     --dump-logits "$work/eng.logits" --dump-layers "$work/eng.layers" --dump-experts "$work/eng.experts" > "$work/run.log" 2>&1
 # the run must have been the GPU's: tests/check_gpu_forward.py reads the --stats table of the run (a model loaded for the GPU that decoded on the CPU would pass the limits)
 if [ -n "${Q4_GPU:-}" ]; then python3 -I "$here/check_gpu_forward.py" "$work/run.log" || { tail -3 "$work/run.log"; echo "q4_forward ($which): FAIL (not the GPU forward)"; exit 1; }; fi

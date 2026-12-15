@@ -209,6 +209,7 @@ The rule: a batch of 2-63 rows gives the one-token result bit for bit. It does n
 | DASLab's IQ3_S and IQ3_XXS | 2, 3 | 4, 8, 16, 31, 32, 48, 63, 80 |
 
 - **Why DASLab differs.** One token takes the few-member expert kernel (`mv_experts`), a batch of 4 or more the format-generic kernel (IQ3_XXS) or the matrix-engine kernel (IQ3_S). With the few-member kernel off (`SK_EXP_NOMV=1`, chunks of 1, 2 and 32 tried) they are bit-equal. The first differing tensor at a chunk of 32 is layer 0's `ffn_hidden` (the experts' gate and up), by at most about 1.9e-6 on values up to 10; it grows through the layers and can change the top token.
+- **Drafting** verifies `--draft-max` + 1 rows at once, so for DASLab's files the text equals the run without drafting at depth 1 and 2 only (measured in Q4.9f: depth 4 differed, and was equal again with `SK_EXP_NOMV=1`).
 - **From 64 rows** the rule promises nothing. At 80 tokens all four files differed (first in the hyper-connection stages of layer 0).
 
 The two ways out for DASLab (not taken before the test): switch the few-member kernel off for its types, which is about 5% slower in generation for IQ3_XXS and needs a condition that leaves Qwen3.6's IQ3_S experts alone, or make the few-member kernel accumulate as the batch kernels do.

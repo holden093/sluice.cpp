@@ -103,7 +103,11 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
         return -1;
     }
     settings_apply_flags(&st, o->given, o->flag);
-    const int draft_max = (int)st.v[PK_DRAFT_MAX].num;
+    int draft_max = (int)st.v[PK_DRAFT_MAX].num;
+    if (draft_max > 0 && !(o->given & (1u << PK_DRAFT_MAX)) && !model_file_can_draft(g)) { // a default or the config asks for drafting, this file has no head: run without
+        fprintf(stderr, "note: this model file has no MTP head: running without drafting\n");
+        draft_max = 0;
+    }
     if (draft_max > MODEL_MAX_DRAFT) {
         snprintf(err, errsz, "--draft-max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts)", draft_max, MODEL_MAX_DRAFT);
         settings_free(&st);

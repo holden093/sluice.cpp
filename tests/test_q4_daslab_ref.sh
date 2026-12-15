@@ -32,7 +32,7 @@ if [ -n "${SLUICE_TEST_EMULATOR:-}" ]; then read -r -a emu <<< "$SLUICE_TEST_EMU
 n_gen=$(wc -w < "$refd/gen.ids")
 n_prompt=$(wc -w < "$refd/prompt.ids")
 dev=(--cpu); [ -n "${Q4_GPU:-}" ] && dev=()   # Q4_GPU=1 (Q4.12k-b2): the same judgement of the GPU forward
-SLUICE_TEST_FORCE_TOKENS="$refd/gen.ids" "${engine[@]}" -m "$model" --ngram-table "$table" "${dev[@]+"${dev[@]}"}" --tokens "$refd/prompt.ids" -n "$n_gen" --temp 0 --ignore-eos -b 512 \
+SLUICE_TEST_FORCE_TOKENS="$refd/gen.ids" "${engine[@]}" -m "$model" --ngram-table "$table" "${dev[@]+"${dev[@]}"}" --tokens "$refd/prompt.ids" -n "$n_gen" --temp 0 --ignore-eos --draft-max 0 -b 512 \
     -c $((n_prompt + n_gen + 64)) --cache-mib 4096 --dump-logits "$work/sl.logits" --dump-layers "$work/sl.layers" --dump-experts "$work/sl.experts" > "$work/run.log" 2>&1 \
     || { tail -5 "$work/run.log"; echo "q4_daslab_$tag: FAIL (sluice)"; exit 1; }
 calls="$n_prompt$(printf ',1%.0s' $(seq "$n_gen"))"

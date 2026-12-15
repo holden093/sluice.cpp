@@ -26,7 +26,7 @@ fail() { echo "ngram_table: $*"; exit 1; }
 run() { # name sluice-args...
     local name=$1
     shift
-    "$build/sluice" -m "$model" --cpu --tokens "$oracle/p37.ids" -n 4 --temp 0 --ignore-eos -c 4096 --cache-mib 6144 --dump-logits "$work/$name.logits" "$@" > "$work/$name.out" 2> "$work/$name.err" ||
+    "$build/sluice" -m "$model" --cpu --tokens "$oracle/p37.ids" -n 4 --temp 0 --ignore-eos --draft-max 0 -c 4096 --cache-mib 6144 --dump-logits "$work/$name.logits" "$@" > "$work/$name.out" 2> "$work/$name.err" ||
         fail "run $name failed: $(tail -n 3 "$work/$name.err")"
 }
 run default
