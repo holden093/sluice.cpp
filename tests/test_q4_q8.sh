@@ -23,7 +23,9 @@ fresh_dir "$build" "$work"
 fail() { echo "q4_q8 $kind: $*"; exit 1; }
 args=(-m "$model" --cpu --tokens "$oracle/p37.ids" -n 16 --temp 0 --ignore-eos -c 4096 --cache-mib 6144)
 [ "$kind" = xl ] && args+=(--ngram-table "$table")
-"$build/sluice" "${args[@]}" --dump-logits "$work/logits" > "$work/out" 2> "$work/err" || fail "the run failed: $(tail -n 3 "$work/err")"
+first=()   # xl has an MTP head and drafts by default; --dump-logits then holds one row less. q8 has no head and keeps the default, undrafted with a notice.
+[ "$kind" = xl ] && first=(--draft-max 0)
+"$build/sluice" "${args[@]}" "${first[@]}" --dump-logits "$work/logits" > "$work/out" 2> "$work/err" || fail "the run failed: $(tail -n 3 "$work/err")"
 grep -q "warning: the n-gram table" "$work/err" && fail "the supported table is warned about"
 case $kind in
     q8) want="760 12515 7701 6105 1521 314 264 24057 2512 12870 60845 69377 11 1332 22602 89661 314" ;;

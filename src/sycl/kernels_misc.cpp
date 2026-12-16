@@ -470,6 +470,20 @@ RmsArgs rms_args(const sk_rms *p) {
     return a;
 }
 
+// The launch guard of the norm kernels: row r is n values at (r / inner) * outer + (r % inner) * in_.
+void rms_guard(const RmsArgs &a) {
+    if (a.rows == 0) return;
+    const uint32_t last = a.rows - 1, hc = a.hc ? a.hc : 1;
+    const size_t xn = (row_off(last, a.inner, a.x_outer, a.x_inner) + a.n) * 4, yn = (row_off(last, a.inner, a.y_outer, a.y_inner) + a.n) * 4;
+    sk_guard("x", a.x, xn);
+    sk_guard("y", a.y, yn);
+    if (a.w) sk_guard("w", a.w, static_cast<size_t>(hc) * a.n * 4);
+    if (a.add) sk_guard("add", a.add, xn), sk_guard("sum", a.sum, xn);
+    if (a.mul) sk_guard("mul", a.mul, yn);
+    if (a.cb) sk_guard("block", a.cb, static_cast<size_t>(a.rows / hc) * a.n * 4), sk_guard("inject", a.ci, static_cast<size_t>(a.rows) * 4);
+    if (a.q) sk_guard("q", a.q, static_cast<size_t>(a.rows) * a.n), sk_guard("d", a.dq, static_cast<size_t>(a.rows) * a.n / 256 * 4);
+}
+
 bool aligned16(const void *p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; }
 bool rms_can_vec(const RmsArgs &a) {
     return a.n % 4 == 0 && a.x_outer % 4 == 0 && a.x_inner % 4 == 0 && a.y_outer % 4 == 0 && a.y_inner % 4 == 0 && aligned16(a.x) && aligned16(a.y) &&
@@ -1296,6 +1310,7 @@ void sk_rmsnorm_variant(int v, const sk_rms *p) {
     const RmsArgs a = rms_args(p);
     if (a.rows == 0) return;
     if (rms_variants[v].vec && !rms_can_vec(a)) v = 0;
+    rms_guard(a);
     rms_variants[v].fn(a);
 }
 
@@ -1305,6 +1320,7 @@ void sk_rmsnorm(const sk_rms *p) {
     if (a.rows == 0) return;
     int v = rms_pick(a);
     if (rms_variants[v].vec && !rms_can_vec(a)) v = 0;
+    rms_guard(a);
     rms_variants[v].fn(a);
 }
 
@@ -1329,6 +1345,9 @@ void sk_rmsnorm_quant(uint32_t wtype, const sk_rms *p, int8_t *q, float *d) {
     if (a.rows == 0) return;
     if (a.n % qk != 0 || a.n > 2048 || a.inner != 1 || a.y_outer != a.n) die("sycl kernels: rmsnorm_quant of rows of %u values (y_outer %u, inner %u)", a.n, a.y_outer, a.inner);
     const int kind = sk_rmsnorm_quant_pick(wtype, p, q, d);
+    sk_guard("q", q, 1);
+    sk_guard("d", d, 1);
+    rms_guard(a);
     switch (kind) {
         case SK_RMSQ_ROW128: rms_row128_q8(a); break;
         case SK_RMSQ_WG16: rms_wg<16, 1, true, 32, 16>(a); break;
@@ -1348,6 +1367,11 @@ void sk_ew_variant(int v, int op, const float *x, float *y, const float *b, cons
     if (n == 0) return;
     if (v == 1 && (!aligned16(x) || !aligned16(y))) v = 0;
     if ((op == 0 || op == 3) && d <= 0) die("sycl kernels: ew op %d with d %d", op, d);
+    sk_guard("x", x, n * 4);
+    sk_guard("y", y, n * 4);
+    if (op == 0) sk_guard("b", b, n * 8);
+    if (op == 1) sk_guard("b", b, n * 4);
+    if (op == 3) sk_guard("b", b, static_cast<size_t>(d) * 4), sk_guard("c", c, static_cast<size_t>(d) * 4);
     ew_fns[v][op](x, y, b, c, n, static_cast<uint32_t>(d > 0 ? d : 1));
 }
 void sk_ew(int op, const float *x, float *y, const float *b, const float *c, size_t n, int d) {
@@ -1365,6 +1389,14 @@ void sk_test_spin(int *word, int iters) {
 void sk_ew_ssm_gate(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z, int z_sigmoid) {
     sk_enter("sk_ew_ssm");
     if (n_vh + n_z == 0) return;
+    if (n_vh) {
+        sk_guard("beta", beta, n_vh * 4);
+        sk_guard("alpha", alpha, n_vh * 4);
+        sk_guard("gamma", gamma, n_vh * 4);
+        sk_guard("dt", dt, static_cast<size_t>(V) * 4);
+        sk_guard("a", a, static_cast<size_t>(V) * 4);
+    }
+    if (n_z) sk_guard("z", z, n_z * 4);
     ew_ssm_launch(beta, alpha, gamma, dt, a, z, n_vh, static_cast<uint32_t>(V), n_z, z_sigmoid != 0);
 }
 void sk_ew_ssm(float *beta, const float *alpha, float *gamma, const float *dt, const float *a, float *z, size_t n_vh, int V, size_t n_z) {
@@ -1375,6 +1407,12 @@ void sk_ew_quant(int op, uint32_t wtype, const float *x, const float *b, int8_t 
     sk_enter("sk_ew_quant");
     const int qk = wtype == T_Q8_0 ? 32 : 256;
     if (n % qk != 0 || (op != 0 && op != 1) || (op == 0 && dd <= 0)) die("sycl kernels: ew_quant op %d of %zu values", op, n);
+    if (n) {
+        sk_guard("x", x, n * 4);
+        sk_guard("b", b, op == 0 ? n * 8 : n * 4);
+        sk_guard("q", q, n);
+        sk_guard("d", d, n / qk * 4);
+    }
     const uint32_t du = static_cast<uint32_t>(dd > 0 ? dd : 1);
     if (op == 0) {
         if (qk == 32) ew_quant_launch<0, 32>(x, b, q, d, n, du);
@@ -1396,6 +1434,13 @@ void sk_conv_variant(int v, const float *qkv, float *state, const float *w, floa
     if (n == 0) return;
     const bool tile_ok = K == 4 && S == 128 && channels % 128 == 0 && l2_heads * S <= channels;
     if (v > 0 && !tile_ok) v = 0;
+    {
+        const size_t ch = static_cast<size_t>(channels), values = static_cast<size_t>(n) * ch;
+        sk_guard("qkv", qkv, values * 4);
+        sk_guard("state", state, ch * (K - 1) * 4);
+        sk_guard("w", w, ch * K * 4);
+        sk_guard("out", out, values * 4);
+    }
     if (v == 0) {
         conv_plain(qkv, state, w, out, n, channels, K);
         if (l2_heads > 0) {
@@ -1426,6 +1471,11 @@ void sk_gdn_variant(int v, float *state, const float *conv, const float *gamma, 
     if (v < 0 || v >= N_GDN || n < 0) die("sycl kernels: gdn layout %d, n %d", v, n);
     if (n == 0) return;
     if (reinterpret_cast<uintptr_t>(state) % 16 != 0 || channels % 4 != 0 || reinterpret_cast<uintptr_t>(conv) % 16 != 0) die("sycl kernels: gdn state or conv not 16-byte aligned");
+    sk_guard("state", state, static_cast<size_t>(heads) * 128 * 128 * 4);
+    sk_guard("conv", conv, static_cast<size_t>(n) * channels * 4);
+    sk_guard("gamma", gamma, static_cast<size_t>(n) * heads * 4);
+    sk_guard("beta", beta, static_cast<size_t>(n) * heads * 4);
+    sk_guard("out", out, static_cast<size_t>(n) * heads * 128 * 4);
     GdnArgs a = {state, conv, gamma, beta, out, static_cast<uint32_t>(n), static_cast<uint32_t>(groups), static_cast<uint32_t>(heads), static_cast<uint32_t>(channels), 0.0f};
     a.scale = 1.0f / sqrtf(128.0f);
     gdn_variants[v].fn(a);
@@ -1442,6 +1492,12 @@ void sk_gdn_snap(float *state, const float *conv, const float *gamma, const floa
     if (n == 0) return;
     if (n_keep == 0) { sk_gdn(state, conv, gamma, beta, out, n, groups, heads, channels); return; }
     if (reinterpret_cast<uintptr_t>(state) % 16 != 0 || reinterpret_cast<uintptr_t>(snap) % 16 != 0 || channels % 4 != 0 || reinterpret_cast<uintptr_t>(conv) % 16 != 0) die("sycl kernels: gdn state, snap or conv not 16-byte aligned");
+    sk_guard("state", state, static_cast<size_t>(heads) * 128 * 128 * 4);
+    sk_guard("conv", conv, static_cast<size_t>(n) * channels * 4);
+    sk_guard("gamma", gamma, static_cast<size_t>(n) * heads * 4);
+    sk_guard("beta", beta, static_cast<size_t>(n) * heads * 4);
+    sk_guard("out", out, static_cast<size_t>(n) * heads * 128 * 4);
+    sk_guard("snap", snap, static_cast<size_t>(n_keep) * heads * 128 * 128 * 4);
     GdnArgs a = {state, conv, gamma, beta, out, static_cast<uint32_t>(n), static_cast<uint32_t>(groups), static_cast<uint32_t>(heads), static_cast<uint32_t>(channels), 0.0f, snap, static_cast<uint32_t>(n_keep)};
     a.scale = 1.0f / sqrtf(128.0f);
     gdn_sg<4, 4, true, false, false, true>(a);
@@ -1453,6 +1509,9 @@ void sk_conv_snap(const float *qkv, const float *state, float *snap, int n, int 
     sk_enter("sk_conv_snap");
     if (n <= 0 || n_keep <= 0) return;
     if (K < 2 || K > 8 || n_keep > n) die("sycl kernels: conv snap n %d keep %d K %d", n, n_keep, K);
+    sk_guard("qkv", qkv, static_cast<size_t>(n) * channels * 4);
+    sk_guard("state", state, static_cast<size_t>(channels) * (K - 1) * 4);
+    sk_guard("snap", snap, static_cast<size_t>(n_keep) * channels * (K - 1) * 4);
     const uint32_t Ku = static_cast<uint32_t>(K), nu = static_cast<uint32_t>(n), ch_n = static_cast<uint32_t>(channels);
     const size_t total = static_cast<size_t>(n_keep) * ch_n, groups = (total + 255) / 256;
     Q().parallel_for(sycl::nd_range<1>(groups * 256, 256), [=](sycl::nd_item<1> it) {
@@ -1476,6 +1535,15 @@ void sk_rope_variant(int v, float *q, float *k, const float *vv, const float *ro
     sk_enter("sk_rope_variant");
     if (v < 0 || v >= 2 || n < 0 || dim % 32 != 0 || n_rot % 2 != 0 || n_rot > dim) die("sycl kernels: rope layout %d, dim %d, n_rot %d", v, dim, n_rot);
     if (n == 0) return;
+    {
+        const size_t t = static_cast<size_t>(n), kv = static_cast<size_t>(kv_heads) * n_ctx * dim * 2;
+        sk_guard("q", q, t * heads * dim * 4);
+        sk_guard("k", k, t * kv_heads * dim * 4);
+        sk_guard("v", vv, t * kv_heads * dim * 4);
+        if (n_rot) sk_guard("rope", rope, t * n_rot * 4);
+        sk_guard("kv_k", kv_k, kv);
+        sk_guard("kv_v", kv_v, kv);
+    }
     RopeArgs a = {q, k, vv, rope, kv_k, kv_v, static_cast<uint32_t>(n), static_cast<uint32_t>(heads), static_cast<uint32_t>(kv_heads), static_cast<uint32_t>(dim), static_cast<uint32_t>(n_rot),
                   static_cast<uint32_t>(n_ctx), static_cast<uint32_t>(pos0)};
     if (v == 0) rope_wg(a);
@@ -1495,6 +1563,9 @@ void sk_route_variant(int v, const float *logits, uint32_t *ids, float *weights,
     sk_enter("sk_route_variant");
     if (v < 0 || v >= 2 || n_expert < 8 || n_expert > 256 || n < 0) die("sycl kernels: route layout %d, %d experts", v, n_expert);
     if (n == 0) return;
+    sk_guard("logits", logits, static_cast<size_t>(n) * n_expert * 4);
+    sk_guard("ids", ids, static_cast<size_t>(n) * 8 * 4);
+    sk_guard("weights", weights, static_cast<size_t>(n) * 8 * 4);
     if (v == 0) route_wg(logits, ids, weights, n, n_expert);
     else route_sg(logits, ids, weights, n, n_expert);
 }
@@ -1510,6 +1581,15 @@ void sk_combine_variant(int v, const float *down, const float *weights, const fl
     sk_enter("sk_combine_variant");
     if (v < 0 || v >= 2 || n_tok < 0) die("sycl kernels: combine layout %d", v);
     if (n_tok == 0) return;
+    {
+        const size_t values = static_cast<size_t>(n_tok) * D * 4;
+        sk_guard("down", down, values * 8);
+        sk_guard("weights", weights, static_cast<size_t>(n_tok) * 8 * 4);
+        sk_guard("shared_down", shared_down, values);
+        sk_guard("shared_gate", shared_gate, static_cast<size_t>(n_tok) * 4);
+        if (sa) sk_guard("sa", sa, values);
+        sk_guard("out", out, values);
+    }
     if (v == 1 && (D % 4 != 0 || !aligned16(down) || !aligned16(shared_down) || !aligned16(sa) || !aligned16(out))) v = 0;
     if (v == 0) combine_launch<1>(down, weights, shared_down, shared_gate, sa, out, n_tok, D);
     else combine_launch<4>(down, weights, shared_down, shared_gate, sa, out, n_tok, D);
@@ -1554,6 +1634,7 @@ void sk_hc_norm_one(const float *x, float *y, const float *w, int n, int hc, int
     sk_enter("sk_hc_norm_one");
     if (n <= 0) return;
     const RmsArgs a = hc_rms_args(x, y, w, n, hc, D, eps);
+    rms_guard(a);
     if (rms_can_vec(a) && D % 4 == 0) rms_wg<128, 4, true, 0, 0, 1>(a);
     else rms_wg<256, 1, true, 0, 0, 1>(a);
 }
@@ -1570,6 +1651,9 @@ void sk_hc_norm_quant(uint32_t wtype, const float *x, float *y, const float *w, 
     RmsArgs a = hc_rms_args(x, y, w, n, hc, D, eps);
     a.q = q;
     a.dq = d;
+    sk_guard("q", q, 1);
+    sk_guard("d", d, 1);
+    rms_guard(a);
     if (wtype == T_Q8_0) rms_wg<256, 1, true, 32, 0, 1>(a);
     else rms_wg<256, 1, true, 256, 0, 1>(a);
 }
@@ -1578,6 +1662,12 @@ void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const fl
     sk_enter("sk_hc_combine_norm");
     if (crop < 0 || crop > n) die("sycl kernels: the combine and norm with %d rows and a crop of %d", n, crop);
     if (wtype) hc_quant_check(wtype, D);
+    if (crop > 0) {
+        const size_t rows = static_cast<size_t>(crop) * hc;
+        sk_guard("res", res, rows * D * 4);
+        sk_guard("block", block, static_cast<size_t>(crop) * D * 4);
+        sk_guard("inject", inject, rows * 4);
+    }
     if (crop > 0) hc_combine_launch(res, block, inject, static_cast<size_t>(crop), static_cast<uint32_t>(hc), static_cast<uint32_t>(D)); // rows before the crop: combined only
     const int m = n - crop;
     if (m <= 0) return;
@@ -1588,6 +1678,8 @@ void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const fl
     a.ci = inject + static_cast<size_t>(crop) * hc;
     a.q = q;
     a.dq = d;
+    if (wtype) sk_guard("q", q, 1), sk_guard("d", d, 1);
+    rms_guard(a);
     if (wtype == T_Q8_0) rms_wg<256, 1, true, 32, 0, 2>(a);
     else if (wtype) rms_wg<256, 1, true, 256, 0, 2>(a);
     else if (rms_can_vec(a) && aligned16(a.cb) && D % 4 == 0) rms_wg<128, 4, true, 0, 0, 2>(a);
@@ -1597,16 +1689,33 @@ void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const fl
 void sk_hc_split(const float *rows, float *lo, float *inject, int n, int R, int n_inject, int hc) {
     sk_enter("sk_hc_split");
     if (n_inject && !inject) die("sycl kernels: sk_hc_split with %d inject rows needs inject", n_inject);
+    if (n > 0) {
+        sk_guard("rows", rows, static_cast<size_t>(n) * (R + n_inject) * 4);
+        sk_guard("lo", lo, static_cast<size_t>(n) * R * 4);
+        if (n_inject) sk_guard("inject", inject, static_cast<size_t>(n) * n_inject * 4);
+    }
     hc_split_launch(rows, lo, inject, static_cast<size_t>(n), static_cast<uint32_t>(R), static_cast<uint32_t>(n_inject), 1.0f / static_cast<float>(hc));
 }
 
 void sk_hc_gate_mix(const float *xn, const float *gate, float *mixed, int n, int hc, int D) {
     sk_enter("sk_hc_gate_mix");
+    if (n > 0) {
+        const size_t mixed_bytes = static_cast<size_t>(n) * D * 4;
+        sk_guard("xn", xn, mixed_bytes * hc);
+        sk_guard("gate", gate, mixed_bytes * hc);
+        sk_guard("mixed", mixed, mixed_bytes);
+    }
     hc_gate_mix_launch(xn, gate, mixed, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D));
 }
 
 void sk_hc_combine(float *res, const float *block, const float *inject, int n, int hc, int D) {
     sk_enter("sk_hc_combine");
+    if (n > 0) {
+        const size_t rows = static_cast<size_t>(n) * hc;
+        sk_guard("res", res, rows * D * 4);
+        sk_guard("block", block, static_cast<size_t>(n) * D * 4);
+        sk_guard("inject", inject, rows * 4);
+    }
     hc_combine_launch(res, block, inject, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D));
 }
 
@@ -1614,6 +1723,17 @@ void sk_ple_gate(const float *key, const float *res, const float *value, const f
     sk_enter("sk_ple_gate");
     if (D % 256 != 0 || D > 2048 || D < 256) die("sycl kernels: the n-gram gate kernel takes rows of 256 to 2048 values in steps of 256 (%d)", D);
     if (n <= 0) return;
+    {
+        const size_t row = static_cast<size_t>(D) * 4, rows = static_cast<size_t>(n) * hc;
+        sk_guard("key", key, rows * row);
+        sk_guard("res", res, rows * row);
+        sk_guard("value", value, static_cast<size_t>(n) * row);
+        sk_guard("wk", wk, static_cast<size_t>(hc) * row);
+        sk_guard("wq", wq, static_cast<size_t>(hc) * row);
+        sk_guard("wc", wc, static_cast<size_t>(hc) * row);
+        sk_guard("z", z, rows * 4);
+        sk_guard("out", out, rows * row);
+    }
     ple_gate_launch(key, res, value, wk, wq, wc, z, out, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D), eps);
 }
 
@@ -1627,6 +1747,16 @@ void sk_ple_conv_snap(float *res, const float *norm, const float *value, const f
     if (n_keep < 0 || n_keep > n || (n_keep > 0 && !snap)) die("sycl kernels: the n-gram conv keeps %d rollback points of a batch of %d", n_keep, n);
     if (K < 1 || dil < 1 || H != (K - 1) * dil) die("sycl kernels: the n-gram conv has %d taps, dilation %d and a history of %d (expected %d)", K, dil, H, (K - 1) * dil);
     if (n <= 0) return;
+    {
+        const size_t ch = static_cast<size_t>(hc) * D, t = static_cast<size_t>(n);
+        sk_guard("res", res, t * ch * 4);
+        sk_guard("norm", norm, t * ch * 4);
+        sk_guard("value", value, t * D * 4);
+        sk_guard("z", z, t * hc * 4);
+        if (H) sk_guard("hist", hist, ch * H * 4);
+        sk_guard("w", w, ch * K * 4);
+        if (n_keep && H) sk_guard("snap", snap, static_cast<size_t>(n_keep) * ch * H * 4);
+    }
     ple_conv_launch(res, norm, value, z, hist, w, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D), static_cast<uint32_t>(K), static_cast<uint32_t>(dil), static_cast<uint32_t>(H), bf16 != 0, snap, static_cast<uint32_t>(n_keep));
 }
 
@@ -1634,6 +1764,9 @@ void sk_idx_keys(const float *x, const uint16_t *w, uint16_t *out, int n, int n_
     sk_enter("sk_idx_keys");
     if (n_in % 32 != 0 || n_in <= 0 || D <= 0) die("sycl kernels: the indexer keys take rows of a multiple of 32 values (%d) and %d outputs", n_in, D);
     if (n <= 0) return;
+    sk_guard("x", x, static_cast<size_t>(n) * n_in * 4);
+    sk_guard("w", w, static_cast<size_t>(D) * n_in * 2);
+    sk_guard("out", out, static_cast<size_t>(n) * D * 2);
     idx_keys_launch(x, w, out, static_cast<size_t>(n), static_cast<uint32_t>(n_in), static_cast<uint32_t>(D));
 }
 
@@ -1641,6 +1774,10 @@ void sk_idx_pool(const uint16_t *raw, uint16_t *pool, const float *wn, const flo
     sk_enter("sk_idx_pool");
     if (D <= 0 || D > 256 || C < 1 || n_rot < 0 || n_rot > D || n_rot % 2) die("sycl kernels: the indexer pool takes rows of up to 256 values (%d), %d cells a block and a rotation of %d", D, C, n_rot);
     if (nb <= 0) return;
+    sk_guard("raw", raw, (static_cast<size_t>(b0) + nb) * C * D * 2);
+    sk_guard("pool", pool, (static_cast<size_t>(b0) + nb) * D * 2);
+    sk_guard("wn", wn, static_cast<size_t>(D) * 4);
+    if (n_rot) sk_guard("rope", rope, static_cast<size_t>(nb) * n_rot * 4);
     idx_pool_launch(raw, pool, wn, rope, static_cast<uint32_t>(b0), static_cast<uint32_t>(nb), static_cast<uint32_t>(D), static_cast<uint32_t>(C), static_cast<uint32_t>(n_rot), eps);
 }
 

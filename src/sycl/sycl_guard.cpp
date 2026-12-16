@@ -5,8 +5,12 @@
 
 #include <sycl/sycl.hpp>
 
+#include <level_zero/ze_api.h>
+
+#include <algorithm>
 #include <atomic>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <stdio.h>
@@ -19,6 +23,7 @@ const char *sk_where = "(none)";
 int sk_layer = -1;
 int sk_inject_on = 0;
 int sk_depth = 0;
+int sk_trace_on = 0, sk_batch_n = 0, sk_batch_keep = 0, sk_batch_pos = 0;
 
 }
 
@@ -42,6 +47,8 @@ std::atomic<int> async_set{0};
 
 struct Init {
     Init() {
+        const char *t = getenv("SLUICE_GPU_TRACE");
+        sk_trace_on = t && atoi(t) != 0;
         const char *s = getenv("SLUICE_TEST_SYCL_FAIL");
         if (!s || !*s) return;
         char kind[16] = "";
@@ -85,9 +92,83 @@ void memory_state(char *buf, size_t cap) {
     snprintf(buf, cap, "MemAvailable %.2f GiB, VmRSS %.2f GiB, VmLck %.2f GiB, imports %zu live of %zu total", avail, rss, lck, sy_live_imports(), sy_total_imports());
 }
 
+std::mutex gmu;
+std::map<uintptr_t, uintptr_t> granges; // allocation base -> end, as the driver reported it
+
+[[noreturn]] void guard_fail(const char *arg, const void *p, size_t bytes, const char *why, size_t have) {
+    fprintf(stderr, "error: GPU launch guard: kernel %s (layer %d): argument '%s' (%p, %zu bytes) %s", sk_where, sk_layer, arg, p, bytes, why);
+    if (have) fprintf(stderr, " (%zu bytes from that address)", have);
+    fprintf(stderr, "; the kernel was not launched. This is a bug in sluice: please report this line.\n");
+    exit(1);
+}
+
+// The Level Zero context of the kernel queue, or null on a device without one.
+ze_context_handle_t guard_context() {
+    static const ze_context_handle_t ctx = [] {
+        sycl::queue &q = sk_queue();
+        if (!q.get_device().is_gpu() || q.get_backend() != sycl::backend::ext_oneapi_level_zero) return ze_context_handle_t(nullptr);
+        return sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+    }();
+    return ctx;
+}
+
+// The end of the allocation that holds p, or 0. gmu held.
+uintptr_t range_end(ze_context_handle_t ctx, uintptr_t p, bool fresh) {
+    auto it = granges.upper_bound(p);
+    if (it != granges.begin()) {
+        --it;
+        if (p < it->second) {
+            if (!fresh) return it->second;
+            granges.erase(it);
+        }
+    }
+    void *base = nullptr;
+    size_t size = 0;
+    if (zeMemGetAddressRange(ctx, reinterpret_cast<const void *>(p), &base, &size) != ZE_RESULT_SUCCESS || !base || !size) return 0;
+    const uintptr_t b = reinterpret_cast<uintptr_t>(base);
+    granges[b] = b + size;
+    return p < b + size ? b + size : 0;
+}
+
 } // namespace
 
 extern "C" {
+
+void sk_guard_forget(void) {
+    std::lock_guard<std::mutex> l(gmu);
+    granges.clear();
+}
+
+void sk_guard(const char *arg, const void *p, size_t bytes) {
+    if (!p) guard_fail(arg, p, bytes, "is null", 0);
+    const ze_context_handle_t ctx = guard_context();
+    if (!ctx) return;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p), need = a + std::max<size_t>(bytes, 1);
+    std::lock_guard<std::mutex> l(gmu);
+    uintptr_t end = range_end(ctx, a, false);
+    if (end && end < need) end = range_end(ctx, a, true); // a cached range may be an older allocation at the same base
+    if (!end) guard_fail(arg, p, bytes, "is in no device allocation", 0);
+    while (end < need) { // a buffer imported in pieces: the next allocation must start where this one ends
+        const uintptr_t next = range_end(ctx, end, false);
+        if (!next) guard_fail(arg, p, bytes, "is longer than its allocation", end - a);
+        end = next;
+    }
+}
+
+void sk_guard_table(const char *arg, const void *const *table, const uint32_t *tiles, int n_tiles, size_t row_bytes, int n_rows) {
+    if (n_tiles <= 0) return;
+    sk_guard("tiles", tiles, static_cast<size_t>(n_tiles) * 16);
+    uint32_t top = 0;
+    for (int i = 0; i < n_tiles; i++) top = std::max(top, tiles[4 * i]);
+    sk_guard(arg, table, (static_cast<size_t>(top) + 1) * sizeof *table);
+    const void *last = nullptr;
+    for (int i = 0; i < n_tiles; i++) { // the tiles of one expert follow each other
+        const void *w = table[tiles[4 * i]];
+        if (w && w == last) continue;
+        sk_guard(arg, w, row_bytes * static_cast<size_t>(n_rows));
+        last = w;
+    }
+}
 
 void sk_record_async(const char *err) {
     std::lock_guard<std::mutex> l(amu);
@@ -105,6 +186,16 @@ void sk_check_async(void) {
         snprintf(err, sizeof err, "%s (the kernel submitted last when it was recorded: %s)", async_msg, async_where);
     }
     sk_fail(err, " (asynchronous)");
+}
+
+void sk_trace_point(void) {
+    fprintf(stderr, "gputrace: %s layer %d n=%d keep=%d pos=%d\n", sk_where, sk_layer, sk_batch_n, sk_batch_keep, sk_batch_pos); // before the wait: the last line names the kernel
+    try {
+        sk_queue().wait_and_throw();
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
+    sk_check_async();
 }
 
 void sk_fail(const char *err, const char *what) {

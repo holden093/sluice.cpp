@@ -743,6 +743,19 @@ The warm prompt speed falls with the length, as it should for an attention that 
 
 **Correctness against the reference** (CPU and GPU, `tests/test_q4_forward.sh`, standard factor 2, with the reference's tie-order sample `i`, [testing](dev/testing.md#qwen4-reference-noise-floor-and-thresholds)): Unsloth 8K and 20K, antirez 8K and 20K pass on the GPU; on the CPU all pass but antirez's 20K KL median (3.41e-2 against the limit 2.42e-2), which has a lead-approved entry (factor 3 for that one check). Device losses: 1 in 45 long-prompt GPU runs (`docs/roadmap/epic-evidence/Q4/longprompt/laptop/round-1b/device-loss.md`: runs of the sparse path on the real files, counted from the run scopes; the loss was the first antirez 20K run).
 
+## Qwen4 generation speed to expect (the gate, 16 December 2026)
+
+At the settings of the user's test (`--cache-mib 12288`, drafting at its default, the 1,314-token prompt `p1314.ids`, warm, greedy, 64 generated tokens, AC power), expect **about 14 tok/s on antirez's file and about 22 tok/s on DASLab IQ3_S**. The higher figures in the two sections below are single runs of another day.
+
+| Measurement | antirez Q4_K | DASLab IQ3_S |
+|---|---|---|
+| The gate's snapshot (e5b1f6d9, 2 runs; `docs/roadmap/epic-evidence/GATE/round-1/numbers.md`) | 13.2, 13.7 | 19.6, 21.8 |
+| The same command, Q4.9f's binary (dcc618b1), 2 runs | 15.1, 13.7 | 22.2, 22.4 |
+| The same command, the gate's binary (e5b1f6d9), 2 runs | 14.6, 13.8 | 21.9, 22.3 |
+| Q4.9f's own command (256 tokens, `-c 4096 --cache-mib 8192`), Q4.9f's binary, 2 runs | 14.4, 13.3 | 22.4, 22.5 |
+
+The comparison (`docs/roadmap/epic-evidence/GATE/fix/round-1/generation.md`) found no difference between the two binaries and no cost of the sparse path at a short context. Q4.9f's own command gave 15.05 and 23.66 on 15 December and the figures above on 16 December, so the gap is on the machine's side. Which condition of the machine makes it is not established.
+
 ## Qwen4 MTP drafting on the GPU (Q4.9f)
 
 One run each on the laptop, 15 December 2026, AC power, load below 2 at the start of each run: a snapshot, not a timing series (no repeats, no band). Greedy, 256 tokens after the 1,314-token prompt (`tests/data/bench/long.ids`), warmed with 1,442 tokens, `-c 4096 --cache-mib 8192`, the draft head on the GPU.

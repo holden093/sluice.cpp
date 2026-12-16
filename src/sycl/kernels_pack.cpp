@@ -33,7 +33,7 @@ SkPkStage g_pkstage;
 static void grow(void *&p, size_t &have, size_t bytes) {
     if (bytes <= have) return;
     Q().wait();
-    if (p) sycl::free(p, Q());
+    if (p) sycl::free(p, Q()), sk_guard_forget();
     p = sycl::malloc_device(bytes, Q());
     if (!p) die("sycl kernels: stage buffer of %zu bytes failed", bytes);
     have = bytes;
@@ -59,6 +59,7 @@ sk_bfpack sk_bf16_pack_stage(const float *x, int n_in, int n) {
     sk_enter("sk_bf16_pack_stage");
     if (n_in % 64 != 0 || n <= 0) die("sycl kernels: BF16 pack of %d inputs of %d values", n, n_in);
     if (reinterpret_cast<uintptr_t>(x) % 16 != 0) die("sycl kernels: the BF16 pack's inputs are not 16-byte aligned");
+    sk_guard("x", x, static_cast<size_t>(n) * n_in * 4);
     const uint32_t n_tiles = (static_cast<uint32_t>(n) + SK_TILE - 1) / SK_TILE;
     grow(g_stage, g_stage_bytes, static_cast<size_t>(n_tiles) * 4 * n_in * 32);
     const uint32_t kp = static_cast<uint32_t>(n_in) / 2, chunks = kp / 16, un = static_cast<uint32_t>(n), ni = static_cast<uint32_t>(n_in);

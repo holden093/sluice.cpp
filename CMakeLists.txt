@@ -517,6 +517,12 @@ if(SLUICE_SYCL)
         add_test(NAME sycl_mem COMMAND test_sycl_mem)
     endif()
     set_tests_properties(sycl_mem PROPERTIES SKIP_RETURN_CODE 77)
+    # The launch guard: a null, unallocated or short kernel argument stops the process before the launch.
+    add_executable(test_sycl_guard tests/test_sycl_guard.cpp)
+    target_compile_options(test_sycl_guard PRIVATE -UNDEBUG -fsycl ${SYCL_AOT})
+    target_link_libraries(test_sycl_guard PRIVATE sluicecore)
+    add_test(NAME sycl_guard COMMAND test_sycl_guard)
+    set_tests_properties(sycl_guard PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model)
     # Fails (not skips) when the GPU is not found, unless SLUICE_TEST_ALLOW_NO_GPU=1; see tests/check_gpu.sh.
     # The kernel-set dispatch and the buffer sizes from the model's counts: no device, no model file.
     add_executable(test_kernel_sets tests/test_kernel_sets.cpp)

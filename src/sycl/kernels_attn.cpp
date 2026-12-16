@@ -364,7 +364,7 @@ size_t g_qp_halves = 0;
 half *qp_get(size_t halves) {
     if (halves > g_qp_halves) {
         sk_wait();
-        if (g_qp) sycl::free(g_qp, Q());
+        if (g_qp) sycl::free(g_qp, Q()), sk_guard_forget();
         g_qp = sycl::malloc_device<half>(halves, Q());
         if (!g_qp) die("sycl attention: Q scratch of %zu halves", halves);
         g_qp_halves = halves;
@@ -375,7 +375,7 @@ half *qp_get(size_t halves) {
 float *ws_get(size_t floats) {
     if (floats > g_ws_floats) {
         sk_wait();
-        if (g_ws) sycl::free(g_ws, Q());
+        if (g_ws) sycl::free(g_ws, Q()), sk_guard_forget();
         g_ws = sycl::malloc_device<float>(floats, Q());
         if (!g_ws) die("sycl attention: scratch of %zu floats", floats);
         g_ws_floats = floats;
@@ -394,6 +394,14 @@ void run_variant(int v, const sk_attn_args *p, int nsplit_force) {
     if (v < 0 || v >= N_VAR) die("sycl attention: variant %d of %d", v, N_VAR);
     if (p->dim != D || p->heads != 8 * p->kv_heads) die("sycl attention: dim %d heads %d kv_heads %d (need dim 256, 8 query heads per KV head)", p->dim, p->heads, p->kv_heads);
     if (p->n <= 0) return;
+    {
+        const size_t values = static_cast<size_t>(p->n) * p->heads * D * 4;
+        const size_t kv = (static_cast<size_t>(p->kv_heads - 1) * p->n_ctx + p->pos0 + p->n) * D * 2;
+        sk_guard("q", p->q, values);
+        sk_guard("out", p->out, values);
+        sk_guard("kv_k", p->kv_k, kv);
+        sk_guard("kv_v", p->kv_v, kv);
+    }
     AttnArgs a = {p->q, reinterpret_cast<const half *>(p->kv_k), reinterpret_cast<const half *>(p->kv_v), nullptr, p->out, nullptr, p->n, p->pos0, p->heads, p->kv_heads, p->n_ctx, 1, 0};
     const int tq = variants[v].tq;
     a.tiles = (p->n + tq - 1) / tq;
@@ -441,10 +449,10 @@ void sk_attn_exp(const float *x, float *y, size_t n) {
 }
 void sk_attn_reset_scratch(void) {
     sk_wait();
-    if (g_ws) sycl::free(g_ws, Q());
+    if (g_ws) sycl::free(g_ws, Q()), sk_guard_forget();
     g_ws = nullptr;
     g_ws_floats = 0;
-    if (g_qp) sycl::free(g_qp, Q());
+    if (g_qp) sycl::free(g_qp, Q()), sk_guard_forget();
     g_qp = nullptr;
     g_qp_halves = 0;
 }

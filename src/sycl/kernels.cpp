@@ -606,6 +606,7 @@ void *scratch(Scratch &s, size_t bytes) {
     if (bytes > s.bytes) {
         Q().wait();
         if (s.p) sycl::free(s.p, Q());
+        sk_guard_forget();
         s.bytes = bytes; // exact: no slack that could hide an out-of-bounds read
         s.p = sycl::malloc_device(s.bytes, Q());
         if (!s.p) die("sycl kernels: scratch of %zu bytes failed", s.bytes);
@@ -1936,6 +1937,40 @@ bool pk_take(uint32_t type, MmArgs &a, uint32_t n_tiles, int nb) {
     return true;
 }
 
+// The launch guard over the arguments of one expert or dense matmul (before the pack and decode passes, which read them already).
+void mm_guard(uint32_t type, const MmArgs &a, uint32_t n_tiles, bool packed) {
+    if (n_tiles == 0) return;
+    const bool flt = type == T_F32 || type == T_BF16;
+    size_t in_rows = a.n, out_end = static_cast<size_t>(a.n) * a.y_stride;
+    if (a.tiles) {
+        sk_guard_table("table", reinterpret_cast<const void *const *>(a.table), a.tiles, static_cast<int>(n_tiles), a.row_bytes, a.n_rows);
+        if (a.table2) sk_guard_table("table2", reinterpret_cast<const void *const *>(a.table2), a.tiles, static_cast<int>(n_tiles), a.row_bytes, a.n_rows);
+        size_t members = 0;
+        for (uint32_t i = 0; i < n_tiles; i++) members = std::max<size_t>(members, a.tiles[4 * i + 1] + a.tiles[4 * i + 2]);
+        if (a.in_idx) sk_guard("in_idx", a.in_idx, members * 4);
+        if (a.out_idx) sk_guard("out_idx", a.out_idx, members * 4);
+        uint32_t in_top = 0, out_top = 0;
+        for (uint32_t i = 0; i < n_tiles; i++)
+            for (uint32_t m = a.tiles[4 * i + 1], k = 0; k < a.tiles[4 * i + 2]; k++, m++) {
+                in_top = std::max(in_top, a.in_idx ? a.in_idx[m] : m);
+                out_top = std::max(out_top, a.out_idx ? a.out_idx[m] : m);
+            }
+        in_rows = static_cast<size_t>(in_top) + 1;
+        out_end = static_cast<size_t>(out_top) * a.y_stride + a.n_rows;
+    } else {
+        sk_guard("w", a.w, a.row_bytes * a.n_rows);
+        if (a.w2) sk_guard("w2", a.w2, a.row_bytes * a.n_rows2);
+    }
+    if (packed) sk_guard("bp", a.bp, 1);
+    else if (flt) sk_guard("x", a.x, in_rows * a.n_in * 4);
+    else {
+        sk_guard("q", a.q, in_rows * a.n_in);
+        sk_guard("d", a.d, in_rows * (a.n_in / 256) * 4);
+    }
+    sk_guard("y", a.y, out_end * 4);
+    if (a.y2) sk_guard("y2", a.y2, (a.tiles ? out_end : static_cast<size_t>(a.n) * a.n_rows2) * 4);
+}
+
 void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
     if (a.tiles) g_experts_last = SK_EXP_MM;
     const bool planar = (type_in & SK_PLANAR) != 0;
@@ -1948,6 +1983,7 @@ void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
     if (v < 0 || v >= n) die("sycl kernels: batch kernel %d of %d", v, n);
     if (a.n_in % 64 != 0) die("sycl kernels: n_in %u is not a multiple of 64", a.n_in);
     if (n_tiles == 0) return;
+    mm_guard(type, a, n_tiles, a.bp != nullptr && a.x == nullptr && a.q == nullptr);
     if (type == T_F32 || type == T_BF16) {
         if (reinterpret_cast<uintptr_t>(a.x) % 16 != 0 || a.row_bytes % 16 != 0) die("sycl kernels: f32 batch weights or inputs are not 16-byte aligned");
         if (type == T_BF16 && v != 0) {
@@ -2055,7 +2091,7 @@ void sk_mm_reset_scratch(void) {
     onemkl_reset_scratch(Q());
 #endif
     for (Scratch *sc : {&g_bp, &g_dp, &g_ap, &g_wd, &g_lo, &g_hi, &g_xs, &g_wm}) {
-        if (sc->p) sycl::free(sc->p, Q());
+        if (sc->p) sycl::free(sc->p, Q()), sk_guard_forget();
         *sc = Scratch();
     }
 }
@@ -2139,6 +2175,9 @@ void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const
     // From SK_ONEMKL_MIN_N (= SK_MM_MIN_N, so every batch kernel call) with the rows of the matrix-engine kernel (mm_pick gives the SIMT kernel under 8 rows): oneMKL (kernels_onemkl.cpp).
     if (type == T_BF16 && n >= SK_ONEMKL_MIN_N && v != 0 && !onemkl_switched_off()) {
         g_bf16_last = SK_MMPATH_ONEMKL;
+        sk_guard("w", w, row_bytes * static_cast<size_t>(n_rows));
+        sk_guard("x", x, static_cast<size_t>(n) * n_in * 4);
+        sk_guard("y", y, static_cast<size_t>(n) * n_rows * 4);
         onemkl_gemm_bf16(Q(), w, row_bytes, x, y, n_in, n_rows, n);
         return;
     }
@@ -2155,6 +2194,8 @@ static bool experts_mv(uint32_t type, MmArgs a, uint32_t n_tiles) {
     a.grid = (type & ~SK_PLANAR) == T_IQ3_S ? grid_dev() : LOWIQ_TYPE(type) ? lowiq_dev(Q()) : nullptr; // Q4.12k-b1 (hook 4)
     g_experts_last = SK_EXP_MV;
     g_experts_planar = (type & SK_PLANAR) != 0;
+    mm_guard(type & ~SK_PLANAR, a, n_tiles, false);
+    if (a.grid) sk_guard("grid", a.grid, 1);
     f(a, n_tiles);
     return true;
 }
@@ -2251,6 +2292,18 @@ const char *sk_mv_variant_name(uint32_t type, int v) {
     return t[v].name;
 }
 
+// The launch guard of the matrix-vector and few-input products: n inputs of n_in values, n rows of outputs.
+static void mv_guard(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, const float *y, int n_in, int n_rows, int n) {
+    const size_t in = static_cast<size_t>(n) * n_in;
+    sk_guard("w", w, row_bytes * static_cast<size_t>(n_rows));
+    if (type == T_F32 || type == T_BF16) sk_guard("x", x, in * 4);
+    else {
+        sk_guard("q", q, in);
+        sk_guard("d", d, in / 256 * 4);
+    }
+    sk_guard("y", y, static_cast<size_t>(n) * n_rows * 4);
+}
+
 void sk_mv_variant(uint32_t type, int v, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows) {
     sk_enter("sk_mv_variant");
     int n, def;
@@ -2262,6 +2315,7 @@ void sk_mv_variant(uint32_t type, int v, const void *w, size_t row_bytes, const 
     if ((type == T_F32 || type == T_BF16) && (reinterpret_cast<uintptr_t>(wp) % 16 != 0 || row_bytes % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0))
         die("sycl kernels: f32 weights or input are not 16-byte aligned");
     MvArgs a = {wp, row_bytes, x, q, d, y, n_in, n_rows, type == T_IQ3_S ? grid_dev() : nullptr};
+    mv_guard(type, wp, row_bytes, x, q, d, y, n_in, n_rows, 1);
     t[v].fn(a);
 }
 
@@ -2290,6 +2344,7 @@ static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const fl
     if ((type == T_F32 || type == T_BF16) && (reinterpret_cast<uintptr_t>(wp) % 16 != 0 || row_bytes % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0))
         die("sycl kernels: f32 weights or input are not 16-byte aligned");
     MvnArgs a = {wp, row_bytes, x, q, d, y, n_in, n_rows, n, 0, nullptr};
+    mv_guard(type, wp, row_bytes, x, q, d, y, n_in, n_rows, n);
     // The lane mapping of the defaults of table() (Q8_0 and IQ3_S sg32, IQ4_XS and Q6_K sg16, F32 "A" sg16) fixes each row's summation order; the rows a
     // sub-group takes do not, so the quantized types take MVN_ROWS rows (the inputs are loaded once for all of them) where sk_mv takes 1 (Q8_0, IQ3_S, Q6_K).
     switch (type) {
@@ -2321,6 +2376,7 @@ void sk_wait(void) {
 // (the lowest index on ties, as the CPU's strict > scan) is found with a butterfly exchange of (magnitude, index).
 void sk_quant_q8_k(const float *x, int8_t *q, float *d, int n) {
     sk_enter("sk_quant_q8_k");
+    if (n > 0) sk_guard("x", x, static_cast<size_t>(n) * 4), sk_guard("q", q, n), sk_guard("d", d, n / 256 * 4);
     if (n % 256 != 0) die("sycl kernels: quant_q8_k of %d values", n);
     constexpr int SPW = 4;
     const uint32_t nb = static_cast<uint32_t>(n) / 256;
@@ -2360,6 +2416,7 @@ void sk_quant_q8_k(const float *x, int8_t *q, float *d, int n) {
 // Q8_0: one sub-group per 32-value block, two values a lane. The scale is the float of the f16 amax / 127.
 void sk_quant_q8_0(const float *x, int8_t *q, float *d, int n) {
     sk_enter("sk_quant_q8_0");
+    if (n > 0) sk_guard("x", x, static_cast<size_t>(n) * 4), sk_guard("q", q, n), sk_guard("d", d, n / 32 * 4);
     if (n % 32 != 0) die("sycl kernels: quant_q8_0 of %d values", n);
     constexpr int SPW = 4;
     const uint32_t nb = static_cast<uint32_t>(n) / 32;
@@ -2430,6 +2487,7 @@ void sk_mm_bf16_pk2(const sk_bfpack *pk, const void *w0, float *y0, int rows0, c
     a.n_in = n_in; a.n_rows = rows0; a.n_rows2 = rows1; a.n = n; a.y_stride = rows0;
     a.bp = pk->bp;
     g_experts_last = SK_EXP_NONE;
+    mm_guard(T_BF16, a, (static_cast<uint32_t>(n) + SK_TILE - 1) / SK_TILE, true);
     mm_bf16_xmx<2, true>(a, (static_cast<uint32_t>(n) + SK_TILE - 1) / SK_TILE); // MM_DEF_BF16 = 2 row blocks
 }
 
@@ -2456,6 +2514,15 @@ int sk_ew_quant_pack(uint32_t type_full, const float *gate, const float *up, con
     }
     const size_t subs = static_cast<size_t>(n_in) / 32, nt = static_cast<size_t>(n_tiles);
     const bool has_min = type == T_Q4_K || type == T_Q5_K;
+    {
+        const size_t values = rows * static_cast<size_t>(n_in);
+        sk_guard("gate", gate, values * 4);
+        sk_guard("up", up, values * 4);
+        sk_guard("q", q, values);
+        sk_guard("d", d, values / 256 * 4);
+        sk_guard("tiles", tiles, nt * 16);
+        sk_guard("in_idx", in_idx, 4);
+    }
     sk_pk_reserve(g_pkstage, nt * 4 * subs * 512, nt * 4 * subs * 16 * 4, has_min ? nt * 4 * subs * 16 * 4 : 0);
     sk_ew_quant_pack_launch(type, gate, up, q, d, static_cast<uint32_t>(n_in), tiles, static_cast<uint32_t>(n_tiles), in_idx, g_pkstage.bp, g_pkstage.dp, has_min ? g_pkstage.xs : nullptr);
     SkPkStage &s = g_pkstage;

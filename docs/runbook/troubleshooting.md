@@ -49,6 +49,22 @@ Symptoms: `sycl_kernels` or `reference_gpu` fail, `sycl_gpu` stops with `UR_RESU
 3. After the idle time (300 s by default), the program gives the cache back. The first message after that waits about 1.3 s for the regrow, and the preload does not run again. Set `--idle-release 0` to never release the cache, or a larger number of seconds.
 4. If the model file is not in the page cache of the system, the first run reads it from the SSD. This is slower (288 tok/s of prefill against 750). Reading the file once (`cat` to `/dev/null`) fills the page cache, if the free RAM allows it.
 
+### A GPU fault or a launch-guard stop
+
+A **GPU fault** looks like this: the process ends with `error: GPU failure in <kernel> (layer N): ... UR_RESULT_ERROR_DEVICE_LOST`, often in the middle of a reply. The screen may flicker while the GPU is reset. There is a known rare GPU fault on DASLab IQ3_XXS, under investigation. The line about host memory pressure in the message does not apply to it.
+
+A **launch-guard stop** looks like this: the process ends with `error: GPU launch guard: kernel <name> (layer N): argument '<a>' ...; the kernel was not launched. ...`. The GPU was not reset. Send back that line, the command and the stderr.
+
+After a GPU fault, do these steps in this order. The devcoredump does not stay: copy it within minutes.
+
+1. Find the dump: `ls /sys/class/devcoredump/`. It is the `devcdN` directory.
+2. Copy it: `sudo cp /sys/class/devcoredump/devcdN/data sluice-gpu.devcoredump`
+3. Make it readable: `sudo chmod 644 sluice-gpu.devcoredump`
+4. Save the kernel log of the window of the fault, for example `journalctl -k --since "10 minutes ago" > sluice-kern.log`.
+5. Free the old dump: `echo 1 | sudo tee /sys/class/devcoredump/devcdN/data`. While an old dump is there, expect none for a later fault.
+
+Send back the stderr of the run, `sluice-kern.log`, the dump (or its path) and the command. To name the kernel, run the same command again with the trace and keep stderr in a file: `SLUICE_GPU_TRACE=1 build/sluice ... 2>sluice.err`. The last `gputrace:` line before the error names the kernel, if the fault is in layer 0 ([settings](settings.md)). The fault can be absent in the second run. Send `sluice.err` in all cases.
+
 ## Troubleshoot
 
 | Message | Cause | Action |
@@ -61,7 +77,8 @@ Symptoms: `sycl_kernels` or `reference_gpu` fail, `sycl_gpu` stops with `UR_RESU
 | `error: unsupported pre-tokenizer 'X' (tokenizer.ggml.pre; supported: qwen35)` | The GGUF names a pre-tokenizer sluice does not have. | Use the Qwen3.6-35B-A3B file. |
 | `error: the GPU backend cannot run this model: <reason> (use --cpu)` | The model has a size the GPU kernels are not built for. The reason names it: `it routes N experts per token, the GPU backend is built for 8`, `it has N experts per layer, the GPU backend handles at most 256` / `needs at least 8`, `it has N query heads per KV head, ... built for 8`, `its head size is N, ... built for 256`, `its hidden size is N, the GPU backend handles at most 2048`, `its hidden size N is not a multiple of 512` / `its expert width N is not a multiple of 64`, `its DeltaNet state size is N, ... built for 128`, `its DeltaNet inner size N is not H heads of 128`, `its DeltaNet conv width is N, the GPU backend handles 2 to 8`, `its shared expert width in layer L is N, not a multiple of 64`, or `its layer schedule is not each layer once, in order`. A CPU-only build does not check this (it decodes on the CPU). | Run it with `--cpu`. |
 | `error: <file>: the rotary dimension count is N, it must be even and at most the head size M` | The GGUF's `rope.dimension_count` is odd or above the head size (checked at load, CPU and GPU). | The file is damaged or not a supported model. |
-| `error: GPU failure in <kernel> (layer N): <driver text>` followed by `memory: MemAvailable ... GiB, VmRSS ... GiB, VmLck ... GiB, imports L live of T total` | The GPU driver failed a submit or a wait (`OUT_OF_RESOURCES`, `DEVICE_LOST`), usually because the host ran out of memory while sluice held imported memory. `GPU failure (asynchronous)` is an error the driver reported after the submit, found at the next wait (the kernel named is the last one submitted when it was recorded). Sluice exits with status 1 (no core dump) and restores the terminal first. | Free memory (close other programs), lower `--cache-mib` or use `--mem-target-gib`, or run with `--cpu`. If it repeats with memory free, report the line. |
+| `error: GPU failure in <kernel> (layer N): <driver text>` followed by `memory: MemAvailable ... GiB, VmRSS ... GiB, VmLck ... GiB, imports L live of T total` | The GPU driver failed a submit or a wait (`OUT_OF_RESOURCES`, `DEVICE_LOST`), usually because the host ran out of memory while sluice held imported memory. `GPU failure (asynchronous)` is an error the driver reported after the submit, found at the next wait (the kernel named is the last one submitted when it was recorded). A device loss can also be a GPU fault with free memory: see [A GPU fault or a launch-guard stop](#a-gpu-fault-or-a-launch-guard-stop). Sluice exits with status 1 (no core dump) and restores the terminal first. | Free memory (close other programs), lower `--cache-mib` or use `--mem-target-gib`, or run with `--cpu`. If it repeats with memory free, report the line. |
+| `error: GPU launch guard: kernel <name> (layer N): argument '<a>' (<pointer>, B bytes) <why>; the kernel was not launched. This is a bug in sluice: please report this line.` | sluice was about to give a GPU kernel a pointer that is null, in no device allocation, or in one that is too short. Nothing was launched, so the GPU is not reset. The layer number is that of the last layer that started: a kernel outside the layers (the output head, Qwen4's kernels before the first layer) shows an earlier layer's number, or -1 when none has started. | Report the whole line and the command. `--cpu` avoids the GPU path meanwhile. |
 | `error: tensor <name> extends past end of file` | The file is truncated. | Download it again. |
 | `error: <file>: N metadata keys cannot fit in the header of the file` | The count of keys that the header declares is larger than the header can hold: the file is damaged or not a GGUF. | Download the file again. |
 | `error: <file>: N tensors cannot fit in the header of the file` | The count of tensors is larger than the header can hold: the file is damaged. | Download the file again. |

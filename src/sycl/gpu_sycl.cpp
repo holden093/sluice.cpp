@@ -955,6 +955,7 @@ void q4_idx_rope_prepare(gpu *g, int n, int pos0) {
 // changes the residual between the two (q4_run decides: not before the n-gram layer, not with --dump-layers, not before the head mixer): the layer's last combine is then fused with that
 // layer's attention norm, unless a tap is offered at l_last or hc_norm. Returns true when it was (the next layer is called with normed_in).
 bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_fn tap, const char *names, void *ctx, bool normed_in = false, const layer *next = nullptr) {
+    sk_layer = il; // the GPU failure and guard messages name it
     model *m = g->m;
     Acts *a = &g->a;
     const layer *l = &m->layers[il];
@@ -1103,6 +1104,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     g->q4s = {};
     g->q4_delay_iters = getenv("SLUICE_TEST_Q4_DELAY_ITERS") ? atoi(getenv("SLUICE_TEST_Q4_DELAY_ITERS")) : 0;
     g->q4_batch_n = n;
+    sk_batch_n = n, sk_batch_keep = m->gpu_keep, sk_batch_pos = pos0;
     g->q4_idx0 = m->t.idx;
     sk_wait(); // nothing of an earlier batch is pending; the CPU writes the residual next
     if (g->slow_diag && n >= Q4_TIMING_MIN) { g->diag_t0 = now_sec(); memset(g->diag_enq, 0, sizeof g->diag_enq); memset(g->diag_done, 0, sizeof g->diag_done); g->diag_enq_end = 0; }

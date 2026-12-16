@@ -1,6 +1,7 @@
 // See sycl_mem.h.
 #include "sycl_mem.h"
 #include "sycl_dev.hpp"
+#include "sycl_guard.h"
 
 #include <chrono>
 #include <cstdio>
@@ -117,7 +118,7 @@ size_t g_free_calls = 0;
 size_t sy_free_calls(void) { std::lock_guard<std::mutex> lk(g_mu); return g_free_calls; }
 
 void sy_free(void *p) {
-    if (p) { { std::lock_guard<std::mutex> lk(g_mu); g_free_calls++; } sycl::free(p, *g_queue); }
+    if (p) { { std::lock_guard<std::mutex> lk(g_mu); g_free_calls++; } sycl::free(p, *g_queue); sk_guard_forget(); }
 }
 
 size_t sy_usable_bytes(const void *p) {
@@ -164,6 +165,7 @@ static void release_locked(void *p) { // g_mu held
     if (it == g_imports.end()) return;
     g_free_calls++; // counts released regions as well as sy_free calls: the cache's pieces are imported regions now
     for (void *c : it->second) zeMemFree(g_ctx, c);
+    sk_guard_forget();
     g_imports.erase(it);
     g_import_bytes.erase(p);
 }

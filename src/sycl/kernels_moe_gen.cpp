@@ -44,6 +44,7 @@ void *scratch(Scratch &s, size_t bytes) {
     if (bytes > s.bytes) {
         sk_wait();
         if (s.p) sycl::free(s.p, sk_queue());
+        sk_guard_forget();
         s.bytes = bytes;
         s.p = sycl::malloc_device(bytes, sk_queue());
         if (!s.p) die("sycl kernels: scratch of %zu bytes failed", bytes);
@@ -86,6 +87,25 @@ static void gen_launch(const char *where, uint32_t type, const void *const *tabl
     if (row_bytes % 4 != 0) die("sycl kernels: rows of %zu bytes are not word aligned", row_bytes);
     static const int nt_env = [] { const char *e = getenv("SLUICE_GENERIC_EXPERTS_NT"); return e ? atoi(e) : 0; }();
     const int nt = nt_env ? nt_env : type == QD_IQ2_XS || type == QD_IQ2_S || type == QD_IQ1_M ? 2 : 1; // measured: 2 tiles for the types with a scale per 16 weights, 1 for the others (docs/roadmap/epic-evidence/Q4/12k/b2)
+    {
+        sk_guard_table("table", table, tiles, n_tiles, row_bytes, n_rows);
+        if (table2) sk_guard_table("table2", table2, tiles, n_tiles, row_bytes, n_rows);
+        size_t members = 0;
+        for (int i = 0; i < n_tiles; i++) members = std::max<size_t>(members, tiles[4 * i + 1] + tiles[4 * i + 2]);
+        if (in_idx) sk_guard("in_idx", in_idx, members * 4);
+        if (out_idx) sk_guard("out_idx", out_idx, members * 4);
+        uint32_t in_top = 0, out_top = 0;
+        for (int i = 0; i < n_tiles; i++)
+            for (uint32_t m = tiles[4 * i + 1], k = 0; k < tiles[4 * i + 2]; k++, m++) {
+                in_top = std::max(in_top, in_idx ? in_idx[m] : m);
+                out_top = std::max(out_top, out_idx ? out_idx[m] : m);
+            }
+        const size_t in_rows = static_cast<size_t>(in_top) + 1, out_end = static_cast<size_t>(out_top) * y_stride + n_rows;
+        sk_guard("q", q, in_rows * n_in);
+        sk_guard("d", d, in_rows * (n_in / 256) * 4);
+        sk_guard("y", y, out_end * 4);
+        if (table2) sk_guard("y2", y2, out_end * 4);
+    }
     const uint32_t subs = static_cast<uint32_t>(n_in) / 32, nbk = static_cast<uint32_t>(n_tiles) * 4 * subs;
     uint8_t *bp = static_cast<uint8_t *>(scratch(g_bp, static_cast<size_t>(nbk) * 512));
     float *dp = static_cast<float *>(scratch(g_dp, static_cast<size_t>(nbk) * 16 * 4));
