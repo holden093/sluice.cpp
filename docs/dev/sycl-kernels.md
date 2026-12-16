@@ -183,7 +183,7 @@ The qwen4exp loader takes Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0 and DASLab's low-bit ty
 
 ## Packed inputs (Q4.10k-d-draft)
 
-Compiled and checked on carl's OpenCL CPU device; not yet run on a GPU.
+Compiled and checked on carl's OpenCL CPU device first; the pack passes have since run on the laptop GPU (M1+2), the products and the timing have not.
 
 Switch: `SLUICE_PACK_ONCE=1` (off by default; the laptop enables it after timing). The pack passes pass on the laptop GPU (`sycl_pack`, M1+2); the products (`SYCL_PACK_PRODUCTS=1`) and the timing have not been run there. A test of these kernels must keep what a kernel reads (the expert table too) in USM, and read device buffers through `memcpy`: the OpenCL CPU device allows host memory in both places, the GPU faults and loses the device. The fused silu+quant+pack launch of the routed experts is not used for the low-bit IQ types, for a two-scale type in the "pre" configuration, or with `SLUICE_GENERIC_EXPERTS=1`: those take the unfused launches. New code: `src/sycl/sycl_pack.h` (the API and its lifetimes), `src/sycl/kernels_pack.cpp` (the BF16 pack), the fused kernel in `kernels_misc.cpp`, the wrappers at the end of `kernels.cpp`.
 

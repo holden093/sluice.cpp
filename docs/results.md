@@ -754,6 +754,10 @@ At the settings of the user's test (`--cache-mib 12288`, drafting at its default
 | The same command, the gate's binary (e5b1f6d9), 2 runs | 14.6, 13.8 | 21.9, 22.3 |
 | Q4.9f's own command (256 tokens, `-c 4096 --cache-mib 8192`), Q4.9f's binary, 2 runs | 14.4, 13.3 | 22.4, 22.5 |
 
+Unsloth UD-IQ4_XS with Unsloth's BF16 table, the gate's snapshot (the same settings, 2 runs): prompt 536 and 550 tok/s, generation 21.4 and 21.9 tok/s.
+
+With DASLab's IQ3 files the text of a fresh server turn can differ from `sluice --chat` ([batch size and bits](dev/sycl-kernels.md#batch-size-and-bits-measured-at-m12); the speeds are not affected).
+
 The comparison (`docs/roadmap/epic-evidence/GATE/fix/round-1/generation.md`) found no difference between the two binaries and no cost of the sparse path at a short context. Q4.9f's own command gave 15.05 and 23.66 on 15 December and the figures above on 16 December, so the gap is on the machine's side. Which condition of the machine makes it is not established.
 
 ## Qwen4 MTP drafting on the GPU (Q4.9f)

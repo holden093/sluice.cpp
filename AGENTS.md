@@ -2,7 +2,7 @@
 
 ## Project
 
-sluice (sluice.cpp) is a custom C inference program for Qwen3.6-35B-A3B GGUF (arch `qwen35moe`) on one machine: Core Ultra 7 258V (4P+4E, no SMT), 32 GiB LPDDR5X, PCIe 4 NVMe. It runs on the integrated GPU by default, or on the CPU with `--cpu`, and streams routed experts from NVMe. It also runs Qwen4-35B-A3B (arch `qwen4exp`) on the CPU. The GPU path for Qwen4 is in progress. The [supported files](docs/models/supported-files.md) are pinned by checksum.
+sluice (sluice.cpp) is a custom C inference program for Qwen3.6-35B-A3B GGUF (arch `qwen35moe`) on one machine: Core Ultra 7 258V (4P+4E, no SMT), 32 GiB LPDDR5X, PCIe 4 NVMe. It runs on the integrated GPU by default, or on the CPU with `--cpu`, and streams routed experts from NVMe. It also runs Qwen4-35B-A3B (arch `qwen4exp`): on the GPU by default (the Unsloth UD-IQ4_XS, antirez and DASLab IQ3 files), with drafting at depth 1, long prompts on the sparse path past 2,051 tokens and `sluice-server`; `--cpu` runs every supported file (the Q8_0 and Q8_K_XL files are CPU only). The [supported files](docs/models/supported-files.md) are pinned by checksum.
 
 ## Workflow
 

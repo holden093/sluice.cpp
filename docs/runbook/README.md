@@ -17,6 +17,7 @@ The guide does not depend on one model. Facts about a model are on its page in [
 | How do I use the coding agent, approve what it does, and keep a long conversation going? | [The agent](agent.md) |
 | How do I change the sampling, the presets, the profile, the config file or an environment switch? | [Settings](settings.md) |
 | How do I run the tests and the benchmarks? | [Tests and benchmarks](tests.md) |
+| How do I run the Qwen4 test with the server and the agent? | [The test](test.md) |
 | It is slow, it was killed, the GPU is not found, or I have an error message. | [Troubleshooting](troubleshooting.md) |
 
 ## Where the old section numbers went

@@ -72,6 +72,7 @@ The [runbook](docs/runbook/tests.md) covers how to run them. [docs/dev/testing.m
 ## Documentation
 
 - [Runbook](docs/runbook/README.md): setup, running, memory, settings, tests and troubleshooting.
+- [The Qwen4 test](docs/runbook/test.md): the three test files, the server and the agent, expected speeds, and what to do when something goes wrong.
 - [Overview](docs/overview.md): how a prompt flows through the program.
 - [Glossary](docs/glossary.md): the words that the documentation uses.
 - [Models](docs/models/README.md): the supported model and the planned ones.

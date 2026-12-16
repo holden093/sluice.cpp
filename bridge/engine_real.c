@@ -862,8 +862,9 @@ static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, in
             fin = g->done ? ENG_FINISH_STOP : ENG_FINISH_LENGTH;
             break;
         }
-        int room = n_ctx - n_suf - model_n_past(m) - 1, want = (int)(limit - *n_gen - 1), lim = nmax < room ? nmax : room;
-        if (want < lim) lim = want;
+        int room = n_ctx - n_suf - model_n_past(m) - 1, lim = nmax < room ? nmax : room;
+        const int64_t want = limit - *n_gen - 1; // 64 bits: without max_tokens the limit is INT64_MAX
+        if (want < lim) lim = (int)want;
         if (lim < 0) lim = 0;
         int n_draft = 0;
         e->dbatch[0] = tok;
@@ -1009,7 +1010,7 @@ static void run_turn(engine *e, const engine_request *r) {
     if (r->set & ENG_SET_PRESENCE_PENALTY) pres = r->presence_penalty;
     if (r->set & ENG_SET_SEED) seed = r->seed;
     sampler smp;
-    sampler_init(&smp, (float)temp, (int)top_k, (float)top_p, (uint64_t)seed);
+    sampler_init(&smp, (float)temp, top_k > INT_MAX ? INT_MAX : (int)top_k, (float)top_p, (uint64_t)seed);
     sampler_set_min_p(&smp, (float)min_p);
     sampler_set_presence(&smp, (float)pres);
     const int forced = r->tools_json && (r->tool_choice == ENG_TOOL_REQUIRED || r->tool_choice == ENG_TOOL_NAMED);

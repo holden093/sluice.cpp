@@ -37,7 +37,7 @@ void sk_guard_table(const char *arg, const void *const *table, const uint32_t *t
 void sk_guard_forget(void);
 }
 
-// SLUICE_GPU_TRACE=1 (a diagnostic, off by default): when an outermost entry of layer 0 returns, its name and the batch's shape are printed and the queue is waited for, so a device loss
+// SLUICE_GPU_TRACE=1 (a diagnostic, off by default): when an outermost entry of layer 0 returns, its name and the batch's shape are printed and the queue is waited for, so a device loss in layer 0
 // is reported at the kernel that caused it. The shape is set by the decode.
 extern "C" {
 extern int sk_trace_on, sk_batch_n, sk_batch_keep, sk_batch_pos;

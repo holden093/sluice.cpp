@@ -127,6 +127,8 @@ def ask(s, api, messages, stream, think=False, max_tokens=12, **extra):
         body = {"messages": messages, "max_tokens": max_tokens, "temperature": 0, "stream": stream, "chat_template_kwargs": {"enable_thinking": think}}
         if stream:
             body["stream_options"] = {"include_usage": True}
+        if max_tokens is None:  # the request names no limit (as sluice-agent's)
+            del body["max_tokens"]
         body.update(extra)
         out["status"], data = s.raw("POST", "/v1/chat/completions", body)
     else:
@@ -472,7 +474,24 @@ def case_draft():
         check(r["content"] == "abc" and r["finish"] == "stop", "%s drafting, stop string: %r %r" % (name, r["content"], r["finish"]))
         d = s.status()["drafting"]
         check(d["drafted"] > 0 and 0 < d["accepted"] <= d["drafted"], "%s: the status counts the draft head's guesses: %r" % (name, d))
+        no_limit(s, name, user)
         s.stop()
+    # a top_k beyond the int range keeps every token; it must not wrap (2^32 + 1 cast to int is 1: greedy)
+    s = Server(made[0], ["--draft-max", "0"], ctx=4096)
+    a, b = (ask(s, "openai", [{"role": "user", "content": "hello there"}], False, temperature=1, seed=7, top_k=k) for k in (0, 2 ** 32 + 1))
+    check(a["status"] == 200 and same(a, b), "top_k 2^32+1: %r, top_k 0: %r" % (text_of(b), text_of(a)))
+    s.stop()
+
+
+# a request without max_tokens answers up to the context's end, and the head drafts as with a limit
+def no_limit(s, name, user, reply="1234567890" * 3):
+    before = s.status()["drafting"]["drafted"]
+    s.script(reply)
+    r = ask(s, "openai", user, False, max_tokens=None)
+    d = s.status()["drafting"]
+    check(r["content"] == reply and r["finish"] == "stop", "%s without max_tokens: %r %r %s" % (name, r["content"], r["finish"], r["error"]))
+    check(d["drafted"] > before, "%s: a request without max_tokens was not drafted: %r (drafted before it: %s)" % (name, d, before))
+    s.script(None)
 
 
 # ---- the memory governor: its settings and status, pressure, and the idle release
@@ -737,6 +756,7 @@ def case_gpu_draft():
     ask(dflt, "openai", [{"role": "user", "content": "hi"}], False, False, 4)
     d = dflt.status().get("drafting") or {}
     check(d.get("max") == 1 and d.get("drafted", 0) > 0, "the default drafts at depth 1: %r" % d)
+    no_limit(dflt, "gpu", [{"role": "user", "content": "hi"}], "12345")  # DENSE: the tiny model's reach is 35 tokens
     dflt.stop()
     none = Server(TINY, ["--draft-max", "0"], env=DENSE)
     check("drafting" not in none.status(), "--draft-max 0: no drafting in the status")

@@ -1,6 +1,6 @@
 # Runbook: the server
 
-`sluice-server` keeps one model loaded and answers requests over HTTP, in the form of OpenAI's and Anthropic's APIs. What the requests and answers look like is on [the API page](../dev/server-api.md); how the program works is on [the server's page](../dev/server.md#the-real-engine). It is new: it has been run with small test models and, at M1+2, with the real models on the laptop's GPU in short runs (antirez's Qwen4 file, DASLab's IQ3_S, Unsloth's Qwen4 UD-IQ4_XS and Qwen3.6: greedy answers equal to `sluice --chat` over both APIs), not yet in long use.
+`sluice-server` keeps one model loaded and answers requests over HTTP, in the form of OpenAI's and Anthropic's APIs. What the requests and answers look like is on [the API page](../dev/server-api.md); how the program works is on [the server's page](../dev/server.md#the-real-engine). It is new: it has been run with small test models and, at M1+2, with the real models on the laptop's GPU in short runs (antirez's Qwen4 file, DASLab's IQ3_S, Unsloth's Qwen4 UD-IQ4_XS and Qwen3.6: greedy answers equal to `sluice --chat` over both APIs on the prompts of that run), not yet in long use. With DASLab's IQ3 files a fresh server turn can differ from `sluice --chat` in wording (the server decodes in other batch sizes: [batch size and bits](../dev/sycl-kernels.md#batch-size-and-bits-measured-at-m12)); it is not a server fault. The step-by-step test page for Qwen4 is [the test runbook](test.md).
 
 ## Start it
 
