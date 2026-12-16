@@ -1,0 +1,26 @@
+# LP-B3: the long prompts on the GPU (contexts past the dense reach of 2,051 tokens: the sparse selection and the list attention on the device, on by default; docs/dev/gpu-backend.md). SYCL build only;
+# every test skips (77) without its file or oracle and fails without a Level Zero GPU where it needs one. The 8K and 20K forward tests are the CPU's (tests/test_q4_forward.sh) with Q4_GPU=1: the same
+# oracle, noise set, limits and factors, drafting off (the script pins --draft-max 0); the drafted checks are q4_gpu_draft_long (the text with and without drafting, across 2,051 and at 8K).
+if(SLUICE_SYCL)
+    if(SLUICE_TEST_TINY_QWEN4)
+        # the tiny Qwen4 on the GPU against the oracle: the sparse path from token 36 on (its reach is 35); the Q8_0 and low-bit files are refused by the GPU, and the MTP head is judged elsewhere
+        add_test(NAME q4_gpu_tiny COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_tiny.sh ${SLUICE_TEST_TINY_QWEN4} ${CMAKE_BINARY_DIR} q4k "s24 p44 x8 x20")
+        set_tests_properties(q4_gpu_tiny PROPERTIES ENVIRONMENT "Q4T_GPU=1" SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
+    endif()
+    if(SLUICE_TEST_MODEL_QWEN4)
+        set(uq ${SLUICE_TEST_MODEL_QWEN4} ${CMAKE_BINARY_DIR} ${SLUICE_TEST_QWEN4_ORACLE})
+        add_test(NAME q4_gpu_forward_8k COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_forward.sh ${uq} 8k)
+        add_test(NAME q4_gpu_forward_20k COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_forward.sh ${uq} 20k)
+        add_test(NAME q4_gpu_draft_long COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_gpu_draft_long.sh ${uq})
+        set_tests_properties(q4_gpu_forward_8k q4_gpu_forward_20k q4_gpu_draft_long PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 5400)
+        set_tests_properties(q4_gpu_forward_8k q4_gpu_forward_20k PROPERTIES ENVIRONMENT "Q4_GPU=1")
+    endif()
+    if(SLUICE_TEST_MODEL_ANTIREZ)
+        set(az ${SLUICE_TEST_MODEL_ANTIREZ} ${CMAKE_BINARY_DIR} ${SLUICE_TEST_ANTIREZ_ORACLE})
+        add_test(NAME q4_gpu_antirez_forward_8k COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_forward.sh ${az} 8k)
+        add_test(NAME q4_gpu_antirez_forward_20k COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_forward.sh ${az} 20k)
+        add_test(NAME q4_gpu_antirez_draft_long COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_gpu_draft_long.sh ${az})
+        set_tests_properties(q4_gpu_antirez_forward_8k q4_gpu_antirez_forward_20k q4_gpu_antirez_draft_long PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 5400)
+        set_tests_properties(q4_gpu_antirez_forward_8k q4_gpu_antirez_forward_20k PROPERTIES ENVIRONMENT "Q4_GPU=1")
+    endif()
+endif()

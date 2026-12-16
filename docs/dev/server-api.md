@@ -176,7 +176,7 @@ An answer is always valid UTF-8 (the real engine): a sequence of the model's byt
 
 An answer without `stream` is one `chat.completion` object with `choices[0].message` and `finish_reason`.
 
-**`sluice_finish_detail`** (a sluice field) is present only when a `length` end came from neither `max_tokens` nor the context limit: today, Qwen4 on the GPU at the 2,051 tokens of context that its attention reaches ([running](../runbook/server.md#long-answers-on-the-gpu)). It is a sentence for people; do not parse it. It is in `choices[0]` beside `finish_reason`: in the body, and in a stream in the chunk that carries the `finish_reason`. The turn is consistent: the usage counts what was generated, and the conversation holds it.
+**`sluice_finish_detail`** (a sluice field) is present only when a `length` end came from neither `max_tokens` nor the context limit: today, Qwen4 on the GPU with `SLUICE_GPU_SPARSE=0`, at the 2,051 tokens of context that its dense attention reaches ([running](../runbook/server.md#long-answers-on-the-gpu)). It is a sentence for people; do not parse it. It is in `choices[0]` beside `finish_reason`: in the body, and in a stream in the chunk that carries the `finish_reason`. The turn is consistent: the usage counts what was generated, and the conversation holds it.
 
 ### Usage
 
@@ -397,7 +397,7 @@ The **expert cache** is the memory that holds the most used parts of the model (
 | `model.file` | text | Model file name. | Today |
 | `model.quantization` | text | Number format of the weights. | E7 |
 | `context.used` | tokens | Tokens in the conversation slot: the last prompt and its answer (see Prompt reuse). While a request runs, the engine's own count. | Today |
-| `context.limit` | tokens | The context that a conversation can really use: the configured context, or less where the GPU cannot attend that far (Qwen4: 2,051 tokens). Size a conversation by this number. | Today |
+| `context.limit` | tokens | The context that a conversation can really use: the configured context, or less where the GPU cannot attend that far (Qwen4 on the GPU with `SLUICE_GPU_SPARSE=0`: 2,051 tokens; by default the sparse path is on and the limit is the configured context). Size a conversation by this number. | Today |
 | `context.configured` | tokens | The context that the server was started with (`-c`). Larger than `context.limit` only when the GPU sets the limit. | Today (server) |
 | `speed.generation_live` | tokens/s | Speed of the answer in progress. Only while one is made. | Today |
 | `speed.generation_last` | tokens/s | Speed of the last answer. | Today |

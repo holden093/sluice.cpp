@@ -64,12 +64,12 @@ On the GPU:
 
 ## Long answers on the GPU
 
-Qwen4 on the GPU attends a context of at most 2,051 tokens, also when `-c` is larger (`--cpu` has no such limit). The server keeps serving:
+By default Qwen4 on the GPU attends a context as long as `-c` (the sparse selection runs on the device past 2,051 tokens). Only with `SLUICE_GPU_SPARSE=0` does it attend at most 2,051 tokens, also when `-c` is larger (`--cpu` has no such limit). The server keeps serving then:
 
 - An answer that reaches the limit ends with `finish_reason` `length` (Anthropic: `stop_reason` `max_tokens`) and the field `sluice_finish_detail`, which says why. The log has `stopped in the answer after N tokens:` and the same reason.
 - A request whose prompt is already past the limit gets status 400, `context_full`, with the limit and the request's size. Start a shorter conversation.
 - A prompt that is within the limit but leaves no room for the end of the assistant's turn gets status 200 with an empty answer, `length` and `sluice_finish_detail`.
-- The server reports the limit that holds: the status field `context.limit`, `meta.n_ctx` of `/v1/models` and `max_input_tokens` of the Anthropic model list are 2,051 there, and `context.configured` is `-c`. `sluice-agent` takes the context from `meta.n_ctx` and compacts the conversation by itself before it reaches it; after a length stop it compacts and asks once more ([agent](../dev/agent.md#compacting), `--auto-compact-at`). At 2,051 tokens the system prompt and the tools take about half, so long sessions there still stop, and the compaction itself can fail because the summary does not fit (seen at M1+2 with antirez's file: `Automatic compaction failed: the summary was cut at the token limit`). For a longer agent session use `--cpu` with a larger `-c`, or `--persona none`.
+- The server reports the limit that holds: the status field `context.limit`, `meta.n_ctx` of `/v1/models` and `max_input_tokens` of the Anthropic model list are 2,051 there, and `context.configured` is `-c` (by default they equal `-c`). `sluice-agent` takes the context from `meta.n_ctx` and compacts the conversation by itself before it reaches it; after a length stop it compacts and asks once more ([agent](../dev/agent.md#compacting), `--auto-compact-at`). At 2,051 tokens the system prompt and the tools take about half, so long sessions there still stop, and the compaction itself can fail because the summary does not fit (seen at M1+2 with antirez's file: `Automatic compaction failed: the summary was cut at the token limit`). For a longer agent session use a larger `-c` (the default, sparse path), or `--persona none`.
 
 ## Errors
 

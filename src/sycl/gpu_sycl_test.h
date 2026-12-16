@@ -36,7 +36,7 @@ void gpu_sycl_q4_layer(struct model *m, int il, const float *res_in, int n, int 
 // embedding on the four streams, the n-gram layer (since Q4.10n the rows are fetched on the E-cores and the rest runs as GPU kernels; on the CPU only with SLUICE_PLE_CPU=1), 40 layers through the layer code of gpu_sycl_q4_layer (the indexer's keys as GPU kernels since Q4.10i, on the CPU with SLUICE_IDX_CPU=1), the last layer's MoE on the output rows
 // only, the head mixer and the output head. logits receives [n_output][n_vocab] floats (the last n_output rows; NULL: none). tap (may be NULL) is offered, besides the stage tensors of
 // gpu_sycl_q4_layer, "ple_out" (the residual after the n-gram layer, [n][hc*D]) and "head_h" (the head mixer's output [n_output][D]); the layer taps use the layer number and "l_last" has the
-// rows of the output only for the last layer. Returns 0, or -1 when the batch is refused (a context of more than 2,051 tokens needs the indexer's sparse selection: "until Q4.10"), with
+// rows of the output only for the last layer. Returns 0, or -1 when the batch is refused (a context of more than 2,051 tokens with SLUICE_GPU_SPARSE=0; by default the sparse selection answers it), with
 // the reason in why. The model's position (n_past) advances by n.
 // Q4.10h-a, the fused hyper-connection kernels and the taps: where no tap sits on a boundary the backend fuses the norm of all streams (and its quantization) and, between the attention block and the FFN mixer
 // and between the FFN block and the next layer's mixer, the combine with the norm that follows it (sk_hc_combine_norm). A fused kernel still writes every tensor the unfused chain tapped, but it cannot stop between

@@ -3,6 +3,7 @@
 # file, on the CPU: four token sequences (24 tokens, 44 just past the sparse limit of 35 tokens, 280 and 700), three quantized files (routed experts Q4_K and Q8_0, and the low-bit mix of the DASLab builds: IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M, Q4.12k-b1).
 # Usage: tests/test_q4_tiny.sh <tiny dir> <build dir> [q4k|q8|iq|all] [cases]   (cases: a subset of "s24 p44 x8 x20", default all four)
 #   Q4T_ENGINE=<binary> runs that binary instead of <build dir>/sluice (LP-B12: sluice_lp with SLUICE_TEST_LP_HYBRID=full, the sparse path of the GPU forward in the loop on the OpenCL CPU device)
+#   Q4T_GPU=1 runs sluice on the GPU instead of --cpu (no MTP-head part: --dump-mtp is the CPU loop's) (a context past the tiny model's reach of 35 runs on the sparse path by default; work directory q4_tiny_gpu)
 #   <tiny dir> is the output of tools/tiny/make_tiny.sh (-DSLUICE_TEST_TINY_QWEN4=<dir>); the test skips (77) without it.
 # Judged with tools/ref_compare.cpp by the rule of docs/dev/testing.md ("Qwen4 reference: noise floor and thresholds"): every layer (--cut 7: the tiny model has 8), the output
 # (KL, logit cosine, top token) and the routing, each at most 2 x llama.cpp's own deviation from the oracle plus 1e-6 (factor, floor and margin are the rule's; none is changed).
@@ -22,7 +23,10 @@ fi
 tiny=$(cd "$tiny" && pwd)
 . "$here/isolate_config.sh"
 case $which in all) variants="q4k q8 iq" ;; q4k|q8|iq) variants=$which ;; *) echo "q4k, q8, iq or all"; exit 2 ;; esac
-work=$build/q4_tiny
+# Q4T_GPU=1 (Q4.LP): the same runs on the GPU (no --cpu; the sparse path is the default past the reach); the work directory gets a _gpu suffix. The limits, factors and noise are the CPU's: rule 5.
+dev=(--cpu); suffix=
+if [ -n "${Q4T_GPU:-}" ]; then dev=(--stats); suffix=_gpu; fi
+work=$build/q4_tiny$suffix
 . "$here/clean_dumps.sh"
 fresh_dir "$build" "$work"
 # the files are the ones the oracle was made with
@@ -67,7 +71,7 @@ for v in $variants; do
 n, ub, g = $nprompt, $ub, $ngen
 print(','.join([str(min(ub, n - i)) for i in range(0, n, ub)] + ['1'] * g))")
         o=$work/$v-$c
-        SLUICE_TEST_DUMP_IDX="$o.sel" SLUICE_TEST_FORCE_TOKENS="$ora/$c.gen.ids" "${engine[@]}" -m "$tiny/gguf/tiny-$v.gguf" --cpu --tokens "$ora/$c.ids" -n "$ngen" --temp 0 --ignore-eos --draft-max 0 \
+        SLUICE_TEST_DUMP_IDX="$o.sel" SLUICE_TEST_FORCE_TOKENS="$ora/$c.gen.ids" "${engine[@]}" -m "$tiny/gguf/tiny-$v.gguf" ${dev[@]} --tokens "$ora/$c.ids" -n "$ngen" --temp 0 --ignore-eos --draft-max 0 \
             -b "$ub" -c $((nprompt + ngen + 64)) --cache-mib 512 --dump-logits "$o.logits" --dump-layers "$o.layers" --dump-experts "$o.experts" > "$o.run.log" 2>&1 \
             || { tail -5 "$o.run.log"; echo "q4_tiny ($v $c): FAIL (sluice)"; fail=1; continue; }
         python3 -I "$repo/tools/q4_layers_idx.py" "$o" 8 512 "$calls"
@@ -99,8 +103,9 @@ print(','.join([str(min(ub, n - i)) for i in range(0, n, ub)] + ['1'] * g))")
             tail -1 "$o.picks.log"
         fi
         # 3. the MTP head
-        if [ -f "$ora/$c.mtp" ]; then
-            SLUICE_TEST_FORCE_TOKENS="$ora/$c.gen.ids" "${engine[@]}" -m "$tiny/gguf/tiny-$v.gguf" --cpu --tokens "$ora/$c.ids" -n "$ngen" --temp 0 --ignore-eos --draft-max 0 -b "$ub" \
+        # (on the GPU --dump-mtp does not dump the device's head: that one is judged by q4_gpu_draft_tiny and sycl_q4mtp; Q4T_GPU skips this part)
+        if [ -f "$ora/$c.mtp" ] && [ -z "${Q4T_GPU:-}" ]; then
+            SLUICE_TEST_FORCE_TOKENS="$ora/$c.gen.ids" "${engine[@]}" -m "$tiny/gguf/tiny-$v.gguf" ${dev[@]} --tokens "$ora/$c.ids" -n "$ngen" --temp 0 --ignore-eos --draft-max 0 -b "$ub" \
                 -c $((nprompt + ngen + 64)) --cache-mib 512 --dump-mtp "$o.mtp" > "$o.mtp.run.log" 2>&1 || { tail -5 "$o.mtp.run.log"; echo "q4_tiny ($v $c): FAIL (sluice --dump-mtp)"; fail=1; continue; }
             # rule 5(b): the q8 file's 280-token run has llama.cpp's build without llamafile as the worst noise, and sluice, whose kernels are of that family (its logits are 7e-6 from that build's and
             # 2.1e-5 from the oracle's, numbers.md round 3), is 2.06 times it in the median logit 1 - cosine and 2.04 times in h: the factor of this one run is 2.1; every other run keeps 2

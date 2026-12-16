@@ -57,6 +57,12 @@ int lp_scratch_chunk(const lp_scratch *s, int nb) {
     return c < 1 ? 1 : (int)c;
 }
 
+// SLUICE_TEST_LP_PLAIN=1 (a test hook): the plain list kernel runs in place of the flash kernel.
+static bool plain_list_kernel() {
+    static const bool plain = getenv("SLUICE_TEST_LP_PLAIN") && atoi(getenv("SLUICE_TEST_LP_PLAIN")) != 0;
+    return plain;
+}
+
 void lp_sparse_attn(lp_scratch *s, const lp_args *a) {
     const int n = a->n, H = a->idx_heads, D = a->idx_dim, C = a->compress, K = a->top_blocks;
     if (D != 128 || a->head_dim != 256 || a->heads != 8 * a->kv_heads || K != s->K || C != s->C)
@@ -76,8 +82,12 @@ void lp_sparse_attn(lp_scratch *s, const lp_args *a) {
         sk_lp_idx_score(a->iq + (size_t)t0 * (size_t)H * (size_t)D, a->pool, s->scores, nt, pos, C, nb, ld, H, D);
         sk_lp_idx_topk(s->scores, s->blocks, s->count, nt, pos, C, ld, K);
         sk_lp_idx_cells(s->blocks, s->count, s->cells, s->cnt, nt, pos, C, K);
-        sk_lp_attn_flash(a->q + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, a->kv_k, a->kv_v, s->cells, s->cnt, a->out + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, nt,
-                        a->kv_heads, a->n_ctx, s->max_cells, s->ws);
+        if (plain_list_kernel()) // test hook: the plain list kernel of LP-B0 instead of the flash kernel (tells a kernel's deviation from its inputs', docs/dev/testing.md)
+            sk_lp_attn_list(a->q + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, a->kv_k, a->kv_v, s->cells, s->cnt, a->out + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, nt,
+                            a->kv_heads, a->n_ctx, s->max_cells);
+        else
+            sk_lp_attn_flash(a->q + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, a->kv_k, a->kv_v, s->cells, s->cnt, a->out + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, nt,
+                            a->kv_heads, a->n_ctx, s->max_cells, s->ws);
         if (a->on_chunk || a->dump_idx || a->dump_scores) {
             sk_wait();
             if (a->on_chunk) a->on_chunk(a->ctx, t0, nt, s->blocks, s->count, s->cells, s->cnt, s->scores, ld, s->max_cells);

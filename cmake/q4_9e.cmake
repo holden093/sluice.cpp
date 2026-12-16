@@ -1,7 +1,7 @@
 # Q4.9e build entries: the GPU variants of the Qwen4 reference tests (SYCL build only): the same scripts, oracles, limits and noise sets as the CPU tests, run without --cpu (Q4_GPU=1).
 # -DSLUICE_TEST_MODEL_QWEN4 adds q4_gpu_forward_short, q4_gpu_forward_long and q4_gpu_gen; -DSLUICE_TEST_MODEL_ANTIREZ the q4_gpu_antirez_* ones. Each skips (77) without the file or the oracle.
 # Q4.10e adds q4_gpu_prefetch and q4_gpu_antirez_prefetch (the expert read-ahead of the prompt path: on/off, bit-identity, the threshold).
-# The 8K and 20K prompts stay refused on the GPU until Q4.10 (a test below checks the refusal).
+# The 8K and 20K prompts run on the GPU since LP-B3 (cmake/lp_b3.cmake; the refusal that q4_gpu_refusals checks is the one of SLUICE_GPU_SPARSE=0).
 if(SLUICE_SYCL)
     if(SLUICE_TEST_MODEL_QWEN4)
         set(uq ${SLUICE_TEST_MODEL_QWEN4} ${CMAKE_BINARY_DIR} ${SLUICE_TEST_QWEN4_ORACLE})

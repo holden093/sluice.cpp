@@ -100,6 +100,21 @@ static void on_chunk(void *ctx, int t0, int nt, const int *blocks, const int *co
     Cap *c = (Cap *)ctx;
     for (int t = 0; t < nt; t++) {
         const int tok = t0 + t, nv = (c->pos0 + tok + 1) / c->d->C;
+        // bounds of the lists (round 1b, after a device loss of a 20K run): the picked blocks are distinct ids below the visible blocks, the cells ascend and stay at or below the token's position,
+        // the count is within the list's row. Any scores (also NaN or all equal) must keep these: a cell past the cache would be a device-side out-of-bounds read.
+        const int pos = c->pos0 + tok;
+        CHECK(cnt[t] >= 1 && cnt[t] <= max_cells, "list bounds: token %d has %d cells (row of %d)", pos, cnt[t], max_cells);
+        for (int i = 0; i < cnt[t] && i < max_cells; i++) {
+            const int cell = cells[(size_t)t * max_cells + i];
+            CHECK(cell >= 0 && cell <= pos && (i == 0 || cell > cells[(size_t)t * max_cells + i - 1]), "list bounds: token %d cell %d is %d", pos, i, cell);
+        }
+        if (nv > c->d->K) {
+            CHECK(count[t] == c->d->K, "list bounds: token %d has %d picks", pos, count[t]);
+            for (int i = 0; i < count[t] && i < c->d->K; i++) {
+                const int b = blocks[(size_t)t * c->d->K + i];
+                CHECK(b >= 0 && b < nv && (i == 0 || b > blocks[(size_t)t * c->d->K + i - 1]), "list bounds: token %d pick %d is block %d of %d", pos, i, b, nv);
+            }
+        }
         c->r->cells[tok].assign(cells + (size_t)t * max_cells, cells + (size_t)t * max_cells + cnt[t]);
         if (nv > c->d->K) {
             c->r->sparse[tok] = 1;
@@ -389,6 +404,18 @@ int main(int argc, char **argv) {
         check_run(b, r2, 2040, 24, "K512", w2, n2, sp2);
         printf("K 512: positions 2040..2063 (the limit is position 2051 = 513 blocks): %ld sparse tokens, worst attention deviation %.3e, %ld pick differences, longest list %zu cells\n", sp2, w2, n2, r2.cells[23].size());
         lp_scratch_free(s2);
+    }
+    // poisoned pooled keys (NaN, infinity, all zero, all equal): the scores are garbage, the lists must stay in bounds (checked by on_chunk for every chunk)
+    for (uint16_t v : {(uint16_t)0x7e00, (uint16_t)0x7c00, (uint16_t)0xfc00, (uint16_t)0x0000, (uint16_t)0x3c00}) {
+        Data t;
+        make(t, N, K);
+        const int nbt = N / d0.C + 1;
+        for (size_t i = 0; i < (size_t)nbt * d0.D; i++) t.pool[i] = v;
+        const Run pr = run(t, sc, 0, N);
+        long nsp = 0;
+        for (int i = 0; i < N; i++) nsp += pr.sparse[(size_t)i];
+        CHECK(nsp > 0, "poisoned pool %#x: no sparse token ran", v);
+        printf("poisoned pooled keys %#06x: %d tokens (%ld sparse), every list in bounds\n", v, N, nsp);
     }
     // exact ties at the boundary: 11 distinct pooled keys repeated over 100 blocks, so every token's scores take at most 11 distinct values (blocks with the same key score exactly the same) and
     // the 8th and 9th best are equal: the lower block id must win (the total order of the selection, independent of the batch and of the thread schedule)

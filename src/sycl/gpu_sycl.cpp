@@ -77,7 +77,7 @@ struct gpu {
     RepackCtx *repack; // [cache]
     uint8_t *act;
     size_t act_bytes;
-    // LP-B12 (SLUICE_GPU_SPARSE=1): the indexer's selection and the attention over the picked cells on the device (src/sycl/lp_sparse.cpp); off by default
+    // LP-B12 (model_gpu_sparse: on for a context past the dense reach unless SLUICE_GPU_SPARSE=0): the indexer's selection and the attention over the picked cells on the device (src/sycl/lp_sparse.cpp)
     int lp_on;
     lp_scratch *lp;
     FILE *lp_dump_idx, *lp_dump_scores; // SLUICE_TEST_DUMP_IDX / SLUICE_TEST_DUMP_IDX_SCORES: the device's picks and scores (the formats of the CPU's dumps)
@@ -753,7 +753,7 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
         char why[200];
         if (l->idx_k.t && !g->lp_on && q4_over_budget(m, pos0, n, why, sizeof why)) die("gpu: %s", why);
     }
-    // LP-B12: with SLUICE_GPU_SPARSE=1 a batch with a token whose context holds more than idx_top_blocks blocks takes the sparse path (the selection and the list attention of lp_sparse.cpp); a batch
+    // LP-B12/B3: with the sparse path on a batch with a token whose context holds more than idx_top_blocks blocks takes the sparse path (the selection and the list attention of lp_sparse.cpp); a batch
     // of dense tokens only keeps the dense kernel
     const bool sparse = g->lp_on && l->idx_k.t && (pos0 + n) / m->idx_compress > m->idx_top_blocks;
     In in = block_in(g, x, n, fmt_mask({&l->wq, &l->wk, &l->wv, sparse ? &l->idx_q : &l->wq}));
@@ -870,7 +870,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
 }
 
 // The refusal of a batch the dense attention cannot answer: a token whose context holds more than idx_top_blocks blocks of idx_compress cells reads the indexer's selection, not all cells
-// (the sparse selection after the indexer's keys, which model_idx_prepare computes on the CPU and the GPU does not: Q4.10). 0 when the batch is within the budget, else 1 and the reason. The refusal comes
+// (the sparse selection past the indexer's keys: on the device by default since LP-B3, so this refusal holds only with SLUICE_GPU_SPARSE=0). 0 when the batch is within the budget, else 1 and the reason. The refusal comes
 // before the key code of Q4.10i, so no batch with a sparse token reaches it.
 int q4_over_budget(const model *m, int pos0, int n, char *why, size_t cap) { return model_gpu_over_budget(m, pos0, n, why, cap); }
 
@@ -926,7 +926,7 @@ void q4_idx_keys(gpu *g, int il, const slot_state *st_const, const float *x, int
             const size_t mark = m->arena_used;
             model_idx_prepare(m, l, st, x, n, pos0, &sel);
             for (int t = 0; t < n; t++) // an internal invariant: the indexer selects only past the reach, and no batch gets there (the check in q4_decode and gpu_sycl_q4_forward)
-                if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse attention on the GPU comes with Q4.10", pos0 + t, il);
+                if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse path of the GPU is off (SLUICE_GPU_SPARSE=0) or not taken here", pos0 + t, il);
             m->arena_used = mark;
         }
     }
@@ -1208,7 +1208,7 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
 }
 
 // The normal decode of qwen4exp (gpu_decode_rows): the batch through q4_run, the output matrix on the GPU for up to GPU_LOGIT_ROWS rows (read by model_row_logits from the logits buffer), the CPU's
-// output matrix on m->h for more. A context beyond the dense attention's reach (Q4.10) dies with its message: an internal invariant, because a prompt past it is refused and every turn loop
+// output matrix on m->h for more. With SLUICE_GPU_SPARSE=0 a context beyond the dense attention's reach dies with its message: an internal invariant, because a prompt past it is refused and every turn loop
 // (main.c, chat.c, bridge/engine_real.c) stops at model_context_reach, so no request gets here with such a batch.
 void q4_decode(model *m, const int *tokens, int n, int n_output) {
     gpu *g = m->gpu;
@@ -1329,7 +1329,7 @@ size_t gpu_import_live_bytes(void) { return sy_live_import_bytes(); }
 void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_bytes) {
     *act_alloc = g->act_bytes;
     *act_touched = mem_touched(g->act, g->act_bytes);
-    if (g->lp) { // SLUICE_GPU_SPARSE=1: the sparse path's scratch is shared memory like the activations, locked when it is made
+    if (g->lp) { // the sparse path's scratch is shared memory like the activations, locked when it is made
         *act_alloc += lp_scratch_bytes(g->lp);
         *act_touched += lp_scratch_bytes(g->lp);
     }
@@ -1399,7 +1399,7 @@ const char *gpu_sycl_lp_refusal(const model *m) {
     const long need = (long)m->idx_heads * (long)m->idx_dim, have = act_big_width(m);
     if (need <= have) return NULL;
     static char why[160];
-    snprintf(why, sizeof why, "the sparse path writes %ld indexer query values a token into an activation buffer of %ld (SLUICE_GPU_SPARSE=1)", need, have);
+    snprintf(why, sizeof why, "the sparse path writes %ld indexer query values a token into an activation buffer of %ld (the sparse path of a context past the dense reach; SLUICE_GPU_SPARSE=0 turns it off)", need, have);
     return why;
 }
 
@@ -1599,8 +1599,7 @@ static gpu *create_impl(model *m) {
     g->slow_diag = getenv("SLUICE_SLOW_DIAG") ? atoi(getenv("SLUICE_SLOW_DIAG")) : 0;
     g->profile = getenv("SLUICE_GPU_PROFILE") && atoi(getenv("SLUICE_GPU_PROFILE"));
     {
-        const char *e = getenv("SLUICE_GPU_SPARSE");
-        g->lp_on = m->idx_dim > 0 && e && atoi(e) != 0;
+        g->lp_on = model_gpu_sparse(m) != 0; // LP-B3: on by default for a context past the dense reach; SLUICE_GPU_SPARSE=0 / 1 turn it off / force it on
         if (g->lp_on) {
             if (const char *why = gpu_sycl_lp_refusal(m)) die("--gpu: %s", why);
             for (int il = 0; il < m->n_layer; il++) check_matrix(&m->layers[il].idx_q, "indexer query projection");
@@ -1611,7 +1610,7 @@ static gpu *create_impl(model *m) {
             g->lp = lp_scratch_new(m->idx_top_blocks, m->idx_compress, m->n_ctx / m->idx_compress + 1, budget, cap, map_shared, unmap_shared, m->n_head_kv);
             if (getenv("SLUICE_TEST_DUMP_IDX")) g->lp_dump_idx = fopen(getenv("SLUICE_TEST_DUMP_IDX"), "wb");
             if (getenv("SLUICE_TEST_DUMP_IDX_SCORES")) g->lp_dump_scores = fopen(getenv("SLUICE_TEST_DUMP_IDX_SCORES"), "wb");
-            fprintf(stderr, "gpu         sparse attention on the device (SLUICE_GPU_SPARSE=1): selection and list-attention scratch %.1f MiB, %d tokens a chunk at most\n", (double)lp_scratch_bytes(g->lp) / (1 << 20), cap);
+            fprintf(stderr, "gpu         sparse attention on the device (a context past %d tokens): selection and list-attention scratch %.1f MiB, %d tokens a chunk at most\n", (int)(m->idx_compress * m->idx_top_blocks + m->idx_compress - 1), (double)lp_scratch_bytes(g->lp) / (1 << 20), cap);
         }
     }
     if (m->hc && m->mtp) fprintf(stderr, "gpu         MTP head on the %s\n", mtp_gpu_usable(m) ? "GPU" : mtp_gpu_on() ? "CPU (the GPU kernels do not take its weight types)" : "CPU (SLUICE_Q4_MTP_GPU=0)");

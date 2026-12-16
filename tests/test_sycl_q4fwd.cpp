@@ -34,7 +34,8 @@
 //  R6b (Q4.10i) the no-tap forward of the 120-token case with the GPU key path and with SLUICE_IDX_CPU=1: the keys of every indexer layer and the logits bit-equal, and the counters show two different paths.
 //  R9 (Q4.10i, run first, on a model of its own with a 1,314-row batch) the GPU's key code (gpu_sycl_q4_idx_keys) against model_idx_prepare: every raw and pooled key bit-equal, in chained batches of odd sizes,
 //     one batch of 1,314, a rollback case, on rows of unit scale, of wide exponent range and a real mixer output, for the first and the last indexer layer. SLUICE_Q4F_R9_ONLY=1 stops after R9.
-//  R8 a context of 2,051 tokens is accepted and one of 2,052 (and 2,060) is refused ("Q4.10") before anything is touched (the position and the token ids of the cells).
+//  R8 with the sparse selection off (SLUICE_GPU_SPARSE=0; on by default for a context past the reach since LP-B3), a context of 2,051 tokens is accepted and one of 2,052 (and 2,060) is refused
+//     (the reason names SLUICE_GPU_SPARSE=0) before anything is touched (the position and the token ids of the cells).
 //  Q4.10h-a: which hyper-connection kernels each pass runs depends on its taps (docs/dev/gpu-backend.md): the free pass with taps offers every name and runs the unfused chain, the forced pass (l_last and ple_out)
 //     fuses the combine of the attention block with the FFN mixer's norm, the delay pass (no taps) the whole fused chain. SLUICE_HC_UNFUSED=1 runs all three unfused (the comparison of the step's A/B). A pass whose
 //     taps did not all arrive, or arrived with the wrong size, FAILS and ends there (a missing l_last used to exit 139).
@@ -846,6 +847,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, failures ? "sycl_q4fwd (R9 only): %d FAILED\n" : "sycl_q4fwd (R9 only): PASS\n", failures);
         return failures ? 1 : 0;
     }
+    setenv("SLUICE_GPU_SPARSE", "0", 1); // R8 is the refusal of the off setting: with n_ctx 2100 the default would make the sparse path
     gguf *g = gguf_open(argv[1]);
     model_params mp = {.n_ctx = 2100, .n_ubatch = 128, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .gpu = 1};
     model *m = model_load(argv[1], g, &mp);
@@ -869,7 +871,7 @@ int main(int argc, char **argv) {
             char lab[96];
             snprintf(lab, sizeof lab, "R8 a context of %d tokens is refused", pos0 + n_try);
             report("refusal", lab, rc == -1 ? 0 : 1, 0);
-            report("refusal", "R8 the reason names Q4.10", strstr(why, "Q4.10") ? 0 : 1, 0);
+            report("refusal", "R8 the reason names SLUICE_GPU_SPARSE=0", strstr(why, "SLUICE_GPU_SPARSE=0") ? 0 : 1, 0);
             int touched = 0;
             for (int i = 0; i < 24; i++) touched += m->kv_tokens[2040 + i] != -7;
             report("refusal", "R8 nothing was touched (position, token ids)", (m->n_past == before ? 0 : 1) + touched, 0);

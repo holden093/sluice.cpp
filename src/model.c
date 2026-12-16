@@ -146,19 +146,28 @@ int model_gpu_fit(const model *m, char *why, size_t cap) {
     return gpu_impl_for(m, why, cap) != NULL;
 }
 
-// The context that the GPU's attention reaches: qwen4exp's dense attention reads every cell of a context up to idx_top_blocks * idx_compress + idx_compress - 1 tokens (2,051), which is what the
-// indexer's own answer is up to there; a longer context needs its sparse selection on the GPU (Q4.10). 0 for a model without an indexer (no limit of this kind).
-static int gpu_dense_reach(const model *m) {
-    const char *e = getenv("SLUICE_GPU_SPARSE"); // LP-B12: the sparse selection on the GPU is behind a switch until the laptop's B3; with it, no context is refused or stopped here
-    if (e && atoi(e) != 0) return 0;
-    return m->idx_dim > 0 ? m->idx_compress * m->idx_top_blocks + m->idx_compress - 1 : 0;
+// The dense reach of the GPU's attention: qwen4exp's dense kernel reads every cell of a context up to idx_top_blocks * idx_compress + idx_compress - 1 tokens (2,051), which is what the indexer's own
+// answer is up to there. Beyond it the indexer's sparse selection and the list attention run on the device (src/sycl/lp_sparse.cpp, LP-B1 to B3). 0 for a model without an indexer.
+static int gpu_formula_reach(const model *m) { return m->idx_dim > 0 ? m->idx_compress * m->idx_top_blocks + m->idx_compress - 1 : 0; }
+
+// 1 when the GPU runs the sparse selection and the list attention for the contexts past the dense reach. By default it does when the run's context is past the reach (n_ctx: the scratch of
+// 58.1 MiB is made only then, and a run inside the reach is the dense path unchanged); SLUICE_GPU_SPARSE=1 forces it on for any context (the tests of a tiny model), SLUICE_GPU_SPARSE=0 turns it
+// off: the GPU then stops at the reach and says so, as before LP-B3 (--cpu has no such limit).
+int model_gpu_sparse(const model *m) {
+    if (m->idx_dim <= 0) return 0;
+    const char *e = getenv("SLUICE_GPU_SPARSE");
+    if (e && *e) return atoi(e) != 0;
+    return m->n_ctx > gpu_formula_reach(m);
 }
+
+// The context that the GPU's attention reaches densely when its sparse path is off, else 0 (no limit of this kind): see model_gpu_sparse.
+static int gpu_dense_reach(const model *m) { return model_gpu_sparse(m) ? 0 : gpu_formula_reach(m); }
 
 // 1 and the reason when the GPU cannot answer a batch of n tokens at position pos0 (it would pass that reach); 0 when the batch is within it.
 int model_gpu_over_budget(const model *m, int pos0, int n, char *why, size_t cap) {
     const int limit = gpu_dense_reach(m);
     if (!limit || pos0 + n <= limit) return 0;
-    snprintf(why, cap, "a context of %d tokens is more than the %d the GPU attends densely: the indexer's sparse selection on the GPU comes with Q4.10 (use --cpu)", pos0 + n, limit);
+    snprintf(why, cap, "a context of %d tokens is more than the %d the GPU attends densely: the sparse selection is off (SLUICE_GPU_SPARSE=0; unset it, or use --cpu)", pos0 + n, limit);
     return 1;
 }
 
@@ -174,7 +183,7 @@ int model_context_reach(const model *m, char *why, size_t cap) {
     why[0] = 0;
     const int limit = gpu_dense_reach(m);
     if (!m->gpu || m->dump_attn || !limit || limit >= m->n_ctx) return m->n_ctx;
-    snprintf(why, cap, "the GPU attends at most %d tokens of context densely: the indexer's sparse selection on the GPU comes with Q4.10 (--cpu has no such limit)", limit);
+    snprintf(why, cap, "the GPU attends at most %d tokens of context densely because SLUICE_GPU_SPARSE=0 turned the sparse selection off (unset it, or use --cpu)", limit);
     return limit;
 }
 

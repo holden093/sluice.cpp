@@ -1,6 +1,6 @@
 # Runbook: the agent
 
-`sluice-agent` is a coding agent on the terminal. It holds no model: it talks to a running [`sluice-server`](server.md). The model can read and search your project, change files and run commands in a sandbox; every change, and every command that is not on your list, waits for your yes. It is new: apart from small test models and a stand-in engine, it has had one short run with a real model on the GPU (antirez's Qwen4 file: a task with a command, and a chat session). At the GPU's 2,051-token limit for Qwen4, compacting the conversation failed in that run ([Long answers on the GPU](server.md#long-answers-on-the-gpu)). The details are on [the agent's page](../dev/agent.md).
+`sluice-agent` is a coding agent on the terminal. It holds no model: it talks to a running [`sluice-server`](server.md). The model can read and search your project, change files and run commands in a sandbox; every change, and every command that is not on your list, waits for your yes. It is new: apart from small test models and a stand-in engine, it has had one short run with a real model on the GPU (antirez's Qwen4 file: a task with a command, and a chat session). At the 2,051-token limit that Qwen4 on the GPU had then (it has none by default since the long-prompt step), compacting the conversation failed in that run ([Long answers on the GPU](server.md#long-answers-on-the-gpu)). The details are on [the agent's page](../dev/agent.md).
 
 ## Start it
 
@@ -57,14 +57,14 @@ An edit, a read of a hidden file, a command that is not on your list and `/undo`
 
 ## Long conversations
 
-A conversation fills the model's context. The agent takes the context from the server (2,051 tokens for Qwen4 on the GPU, see [long answers on the GPU](server.md#long-answers-on-the-gpu)).
+A conversation fills the model's context. The agent takes the context from the server (the server's `-c`; 2,051 tokens only for Qwen4 on the GPU with `SLUICE_GPU_SPARSE=0`, see [long answers on the GPU](server.md#long-answers-on-the-gpu)).
 
 - **By itself** (on by default): before a request that would reach 80 % of the context, counted with room for the answer, the older turns are replaced by a summary that the model writes. A line says `Conversation compacted: N -> M tokens`.
 - **By hand:** type `/compact`.
 - **Settings:** `--auto-compact-at PERCENT` or `SLUICE_AGENT_AUTO_COMPACT_AT` (0 turns it off), `--compact-keep N` or `SLUICE_AGENT_COMPACT_KEEP`.
 - **If the server cuts an answer at the context limit,** the agent compacts and asks once more. If that cannot help, a line says that nothing is asked again and what you can do: `/compact`, a new session, `--persona none`, or a server with a larger context.
 - **If the server refuses the conversation as too long,** the agent shows the server's reason once with the same list of what you can do, and does not try to compact again. A later message that is refused gives one line, `Still too long for the server, so the message was not answered.`
-- At 2,051 tokens the system prompt and the tools take about half of the context, so long work does not fit there yet.
+- With a context of 2,051 tokens the system prompt and the tools take about half of it, so long work does not fit there. Qwen4 on the GPU has no such limit by default any more (`-c 8192` or more); only `SLUICE_GPU_SPARSE=0` brings it back.
 
 More: [Compacting](../dev/agent.md#compacting).
 

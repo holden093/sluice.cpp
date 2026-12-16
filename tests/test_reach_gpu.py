@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""A turn that reaches the GPU's dense attention limit stops cleanly (docs/dev/testing.md, "gpu_reach").
+"""A turn that reaches the GPU's dense attention limit stops cleanly when the sparse selection is off (SLUICE_GPU_SPARSE=0), and by default the limit is the context (docs/dev/testing.md, "gpu_reach").
 
 usage: test_reach_gpu.py SLUICE_CPUDEV SERVER_CPUDEV TINY_GGUF WORKDIR [case ...]   (cases: oneshot chat server status)
 
 The programs run the GPU backend on the OpenCL CPU device (cmake/gpu_reach.cmake). The tiny Qwen4 has indexer_budget 32 and compress ratio 4, so the GPU attends at most
-32 + 4 - 1 = 35 tokens of context (2,051 for the real model). SLUICE_TEST_LAUNCHER is put before every program (Intel SDE on a machine without AVX-VNNI-INT8).
+32 + 4 - 1 = 35 tokens of context (2,051 for the real model). Since the long-prompt step (LP-B3) the sparse path is on by default for a context past that reach, so the stop is the behaviour of
+SLUICE_GPU_SPARSE=0 (every case but `status` sets it) and `status` also checks that the default limit is the context (-c). SLUICE_TEST_LAUNCHER is put before every program (Intel SDE on a machine without AVX-VNNI-INT8).
 """
 import http.client
 import json
@@ -22,7 +23,7 @@ cli, server_bin, model, work = sys.argv[1:5]
 cases = sys.argv[5:] or ["oneshot", "chat", "server", "status"]
 os.makedirs(work + "/xdg", exist_ok=True)
 launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
-env = dict(os.environ, XDG_CONFIG_HOME=work + "/xdg", ONEAPI_DEVICE_SELECTOR="opencl:cpu", SYCL_CACHE_PERSISTENT="1", SYCL_CACHE_DIR=work + "/sycl-cache")
+env = dict(os.environ, XDG_CONFIG_HOME=work + "/xdg", ONEAPI_DEVICE_SELECTOR="opencl:cpu", SYCL_CACHE_PERSISTENT="1", SYCL_CACHE_DIR=work + "/sycl-cache", SLUICE_GPU_SPARSE="0")
 # -b 1: a multi-row batch runs joint_matrix kernels, which the CPU device cannot build
 COMMON = ["-m", model, "--no-config", "-c", CTX, "-t", "2", "-b", "1", "--draft-max", "0"]  # undrafted: a verify batch is more than one row (drafting across the reach is q4_gpu_draft_tiny)
 failures = []
@@ -65,13 +66,16 @@ def chat():
 
 
 class Server:
-    def __init__(self, extra=()):
+    def __init__(self, extra=(), sparse="0"):
         reply = work + "/reply.txt"
         with open(reply, "w") as f:
             f.write("0123456789 " * 40)
         self.log = open(work + "/server.log", "w+")
         args = [server_bin] + COMMON + ["--port", "0", "--mem-target-gib", "0", "--idle-release", "0", "--preload-hot", "off", "--grow-background", "off"] + list(extra)
-        self.p = subprocess.Popen(launcher + args, stdout=subprocess.PIPE, stderr=self.log, text=True, env=dict(env, SLUICE_TEST_SERVER_REPLY=reply), start_new_session=True)
+        senv = dict(env, SLUICE_TEST_SERVER_REPLY=reply)
+        if sparse is None:
+            del senv["SLUICE_GPU_SPARSE"]  # the default: on for a context past the reach
+        self.p = subprocess.Popen(launcher + args, stdout=subprocess.PIPE, stderr=self.log, text=True, env=senv, start_new_session=True)
         line = self.p.stdout.readline()
         if not line.startswith("listening "):
             sys.exit("server did not start: " + self.text())
@@ -184,10 +188,10 @@ def server():
         s.stop()
 
 
-# what a client is told the context holds: the GPU's limit where it is smaller than -c, else -c. sluice-agent takes its /compact threshold from /v1/models (meta.n_ctx).
+# what a client is told the context holds: the GPU's limit where it is smaller than -c (only with the sparse selection off), else -c. sluice-agent takes its /compact threshold from /v1/models (meta.n_ctx).
 def status():
-    for path, extra, limit in (("GPU", (), REACH), ("CPU", ("--cpu",), int(CTX))):
-        s = Server(extra)
+    for path, extra, sparse, limit in (("GPU, SLUICE_GPU_SPARSE=0", (), "0", REACH), ("GPU, default", (), None, int(CTX)), ("CPU", ("--cpu",), "0", int(CTX))):
+        s = Server(extra, sparse)
         try:
             c = s.context()
             check(c.get("limit") == limit, "status %s: context.limit is %d (got %r)" % (path, limit, c.get("limit")))

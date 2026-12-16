@@ -133,20 +133,32 @@ PY
     done
 done
 done
-# on the GPU: drafting across the attention's reach (35 tokens for the tiny model). The reply stops there with the reason, as without drafting, and no verify batch passes it (the backend refuses such a batch,
-# which would end the run). 4 prompt tokens and 60 asked for: 31 are generated.
+# on the GPU: drafting across the attention's dense reach (35 tokens for the tiny model), twice. (1) SLUICE_GPU_SPARSE=0: the reply stops there with the reason, as without drafting, and no verify batch passes
+# it (the backend refuses such a batch, which would end the run). (2) By default (LP-B3: the sparse path is on for a context past the reach): no stop, and the drafted text equals the undrafted one across
+# the reach (a verify batch straddles it). 4 prompt tokens and 60 asked for: 31 are generated in (1), 60 in (2).
 if [ "$gpu" != 0 ]; then
     export SLUICE_Q4_MTP_GPU=1
     N=60
-    run reach-0 q4k s24 --draft-max 0
-    SLUICE_TEST_DUMP_GEN="$work/reach.gen" run reach-0g q4k s24 --draft-max 0
+    SLUICE_GPU_SPARSE=0 run reach-0 q4k s24 --draft-max 0
+    SLUICE_GPU_SPARSE=0 SLUICE_TEST_DUMP_GEN="$work/reach.gen" run reach-0g q4k s24 --draft-max 0
     grep -q "generation stopped at 35 tokens of context" "$work/reach-0.err" || { echo "q4_draft_tiny: FAIL (the run without drafting does not stop at the reach)"; fail=1; }
     for d in 1 3 8; do
-        SLUICE_TEST_DRAFT_ORACLE="$work/reach.gen" SLUICE_TEST_DRAFT_RATE=0.8 run reach-f$d q4k s24 --draft-max $d
+        SLUICE_GPU_SPARSE=0 SLUICE_TEST_DRAFT_ORACLE="$work/reach.gen" SLUICE_TEST_DRAFT_RATE=0.8 run reach-f$d q4k s24 --draft-max $d
         check reach-f$d reach-0
         head_ran reach-f$d GPU
         grep -q "generation stopped at 35 tokens of context" "$work/reach-f$d.err" || { echo "q4_draft_tiny: FAIL (drafting $d does not stop at the reach)"; fail=1; }
         echo "reach, oracle 0.8, fixed $d: $(stat reach-f$d | cut -c1-90)"
+    done
+    unset SLUICE_GPU_SPARSE
+    SLUICE_TEST_DUMP_GEN="$work/sparse.gen" run sparse-0 q4k s24 --draft-max 0
+    ! grep -q "generation stopped" "$work/sparse-0.err" || { echo "q4_draft_tiny: FAIL (the default run stops at the dense reach)"; fail=1; }
+    grep -q "sparse attention on the device" "$work/sparse-0.err" || { echo "q4_draft_tiny: FAIL (the sparse path is not on by default for a context past the reach)"; fail=1; }
+    for d in 1 3 8; do
+        SLUICE_TEST_DRAFT_ORACLE="$work/sparse.gen" SLUICE_TEST_DRAFT_RATE=0.8 run sparse-f$d q4k s24 --draft-max $d
+        check sparse-f$d sparse-0
+        head_ran sparse-f$d GPU
+        ! grep -q "generation stopped" "$work/sparse-f$d.err" || { echo "q4_draft_tiny: FAIL (drafting $d stops at the dense reach by default)"; fail=1; }
+        echo "across the reach, sparse path, oracle 0.8, fixed $d: $(stat sparse-f$d | cut -c1-90)"
     done
 fi
 [ "$fail" = 0 ] || exit 1

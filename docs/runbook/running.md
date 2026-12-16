@@ -2,7 +2,7 @@
 
 ## Run Qwen4 (qwen4exp)
 
-Qwen4-35B-A3B runs on the GPU (the Unsloth UD-IQ4_XS file and antirez's file; since Q4.9e) and on the CPU (`--cpu`, every supported file). On the GPU the context reaches 2,051 tokens: from there on the indexer chooses the cells, and the GPU does not select yet (that comes with Q4.10; use `--cpu` for more. The switch `SLUICE_GPU_SPARSE=1` builds the selection on the GPU, not validated on the GPU yet: [troubleshooting](troubleshooting.md)). A longer prompt is refused before it is processed, and a reply that reaches 2,051 tokens of context stops there with the reason ([at the GPU's limit](#at-the-gpus-limit)); Qwen4 drafts with its MTP head at depth 1 by default, on the GPU ([settings](settings.md#flags); `--draft-max 0` turns it off; with DASLab's IQ3 files stay at 1 or 2, above that the text can differ); the Q8_0 files are refused (their routed experts: use `--cpu`). The first speed figures are in [results](../results.md) (preliminary). For a long context, start it with `--cpu`, for example `sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --cpu -c 20000 -p "..."`; the second file (`-00002-of-00002.gguf`, the n-gram table) must be next to the first, unless you name another table file ([the n-gram table](#the-n-gram-table)). The context can be as long as `-c` allows: from 2,051 tokens on the sparse-attention indexer chooses the cells each attention layer reads (generation is no slower per token from 8K to 20K than at 2K: 2,051 cells at most, plus the indexer's 2.6 ms). The prompt takes about 33 tokens a second on the CPU, so 20,000 tokens take 10 minutes. The n-gram table is read from the SSD, 16 reads of 4 KiB for each token, and is not kept in memory. [docs/models/qwen4.md](../models/qwen4.md) has the status.
+Qwen4-35B-A3B runs on the GPU (the Unsloth UD-IQ4_XS file and antirez's file; since Q4.9e) and on the CPU (`--cpu`, every supported file). On the GPU the context can be as long as `-c` allows: past 2,051 tokens the indexer's sparse selection and the list attention run on the device too (a 20,000-token prompt takes about 3.5 minutes; `SLUICE_GPU_SPARSE=0` turns that off and the GPU stops at 2,051 tokens: [at the GPU's limit](#at-the-gpus-limit)); Qwen4 drafts with its MTP head at depth 1 by default, on the GPU ([settings](settings.md#flags); `--draft-max 0` turns it off; with DASLab's IQ3 files stay at 1 or 2, above that the text can differ); the Q8_0 files are refused (their routed experts: use `--cpu`). The first speed figures are in [results](../results.md) (preliminary). For a long context, give `-c`, for example `sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 20000 -p "..."` (`--cpu` does the same, slower); the second file (`-00002-of-00002.gguf`, the n-gram table) must be next to the first, unless you name another table file ([the n-gram table](#the-n-gram-table)). The context can be as long as `-c` allows: from 2,051 tokens on the sparse-attention indexer chooses the cells each attention layer reads (generation is no slower per token from 8K to 20K than at 2K: 2,051 cells at most, plus the indexer's 2.6 ms). The prompt takes about 33 tokens a second on the CPU, so 20,000 tokens take 10 minutes. The n-gram table is read from the SSD, 16 reads of 4 KiB for each token, and is not kept in memory. [docs/models/qwen4.md](../models/qwen4.md) has the status.
 
 ### The n-gram table
 
@@ -199,16 +199,15 @@ One rule covers it. sluice saves the state before every turn. This copies about 
 
 #### At the GPU's limit
 
-Qwen4 on the GPU attends a context of at most 2,051 tokens, also when `-c` is larger. sluice stops before the token that would pass it, and the program keeps running:
+By default Qwen4 on the GPU has no such limit: with `-c` above 2,051 the sparse selection is on and the context can be as long as `-c`. Only with `SLUICE_GPU_SPARSE=0` does the GPU attend a context of at most 2,051 tokens, also when `-c` is larger. sluice then stops before the token that would pass it, and the program keeps running:
 
-- A reply stops with `the reply stopped: the GPU attends at most 2051 tokens of context densely: ... Q4.10 (--cpu has no such limit). /reset starts a new conversation`. The text up to there stays in the conversation.
+- A reply stops with `the reply stopped: the GPU attends at most 2051 tokens of context densely because SLUICE_GPU_SPARSE=0 turned the sparse selection off (unset it, or use --cpu). /reset starts a new conversation`. The text up to there stays in the conversation.
 - A turn that no longer fits prints `this turn (N tokens) does not fit: the context holds M and the GPU attends at most 2051 tokens ...`. Nothing is added to the context.
 - A one-shot run (`-p`, `-f`, `--tokens`) prints `generation stopped at 2051 tokens of context: ...` on stderr after the text, and ends with status 0.
+- The context figures (the status bar, `ctx N%`, `context now N/C`) count against `-c`, not against that limit, so the 90% warning does not come before the reply stops at 2,051.
+- Tool results are cut to fit `-c`, not that limit: results that pass 2,051 are not cut, and the turn that would send them is refused (`does not fit`).
 
-- The context figures (the status bar, `ctx N%`, `context now N/C`) count against `-c`, not against the GPU's limit, so the 90% warning does not come before the reply stops at 2,051.
-- Tool results are cut to fit `-c`, not the GPU's limit: results that pass 2,051 are not cut, and the turn that would send them is refused (`does not fit`).
-
-Use `/reset` for a new conversation, or start with `--cpu` for a long one.
+Use `/reset` for a new conversation, or unset `SLUICE_GPU_SPARSE` (or use `--cpu`) for a long one.
 
 ### Status bar
 

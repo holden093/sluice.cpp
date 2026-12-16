@@ -6,8 +6,8 @@
 #   long:  the 1,314-token prompt, 8 greedy tokens, ubatch 512, noise p1314u and p1314t128 (the reference's tiled ubatch-128 dump), factor 2
 #   8k, 20k (Q4.6, the indexer selects blocks above 2,051 tokens): the 8,192-token prompt (build/igpu/real8k.ids) with 8 greedy tokens and a 20,000-token prompt of the repository's documents with 4;
 #          noise: the untiled and the ubatch-128 runs of each, factor 2; for 8k also the picked blocks per layer and position against the reference's (tools/idx_sets.cpp)
-# Q4_GPU=1 (Q4.9e, the q4_gpu_* registrations): the same run, the same oracle, limits and noise sets on the GPU (no --cpu); the work directory gets a _gpu suffix. A prompt over 2,051 tokens (8k, 20k) stays
-#          refused on the GPU until Q4.10.
+# Q4_GPU=1 (Q4.9e, the q4_gpu_* registrations): the same run, the same oracle, limits and noise sets on the GPU (no --cpu); the work directory gets a _gpu suffix. A prompt over 2,051 tokens (8k, 20k) runs on the GPU's
+#          sparse path since LP-B3 (on by default for a context past the dense reach; q4_gpu_forward_8k and _20k, cmake/lp_b3.cmake).
 # sluice runs greedy (--temp 0 --ignore-eos --draft-max 0) on the CPU (the GPU with Q4_GPU=1); the dumps line up with the oracle's when it picks the same tokens (the top-token share says so). Skips (77) without the model or the oracle.
 set -eu
 model=$1
@@ -31,7 +31,7 @@ case $which in
 esac
 # An oracle with an "r" sample (llama.cpp built without llamafile, fed the oracle's tokens) counts it too: for a file of BF16 weights the untiled and small-ubatch runs are
 # bit-identical to the oracle, because BF16 products go through llamafile's kernels either way, and only another kernel set measures the file's noise.
-for s in r n; do # n: llama.cpp without its repacked CPU kernels
+for s in r n i; do # n: llama.cpp without its repacked CPU kernels; i: llama.cpp with the indexer's top-k ties broken by the lower block id (sluice's rule; docs/dev/testing.md, "The reference's tie order")
     if [ -f "$oracle/${p}$s.logits" ]; then noise+=("$oracle/${p}$s"); fi
 done
 [ $# -lt 5 ] || factor=$5 # a factor measured for one file's run, given by its registration (docs/dev/testing.md, rule 5)

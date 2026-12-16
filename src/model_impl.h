@@ -253,6 +253,7 @@ static inline uint16_t *kv_value(const model *m, const slot_state *s, int kh, in
 
 // 1 when the model is within the GPU backend's fixed counts, else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap);
+int model_gpu_sparse(const model *m);
 int model_gpu_over_budget(const model *m, int pos0, int n, char *why, size_t cap);
 
 // cos and sin of each rotated pair at pos, [n_rot / 2][2]. Shared with the GPU backend.
