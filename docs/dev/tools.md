@@ -95,6 +95,10 @@ Host tools of the block decoders (`src/sycl/qdecode.h`; the tests and the oracle
 
 `tools/sycl/dense_bench.cpp` (CMake target `dense_bench`, needs a Level Zero GPU) times the dense prompt products on real matrices of a GGUF, one per role and weight type: `dense_bench MODEL [--variants] [--role NAME] [--n LIST] [--reps N]`. It prints `RES` lines for the kernel `sk_mm` runs (`cur`), a BF16 matrix of the same shape (`bf16`, random values) and, with `--variants`, every batch configuration. `SK_MM_NOKERNEL=1` (pack and decode only) and `SK_MM_NOPACK=1` split the time. Run it under the exclusive quiet lock for timing.
 
+## lp_flash_bench
+
+`tools/sycl/lp_flash_bench.cpp` (CMake target `lp_flash_bench`, needs a Level Zero GPU) times one launch of the flash list attention (`lp::flash::attn_tokens`, [sycl-attention.md](sycl-attention.md)) on one slice of a long prompt (256 tokens, 2 KV heads, lists of at most 2,051 cells, random q, K and V): `lp_flash_bench [--reps N] [--sel FILE --real LAYER:POS ...]`. The lists: `empty` (0 cells), `consec` (cells 0 to 2,050, loaded in place), `scatter` (every third block, every group gathered into local memory) and, with `--sel` and `--real`, the lists of the 256 tokens from position POS of layer LAYER in a picks dump (`SLUICE_TEST_DUMP_IDX` format). Each list runs with the engine's matrix unit (`xmx`) and with the matrix loads and multiplies removed (`nomat`). One `RES` line a case: the median, the least and the most of 7 samples in milliseconds a launch, the number of 16-entry groups and the share the kernel loads in place. Run it under the exclusive quiet lock for timing.
+
 ## moe_gen_bench
 
 `tools/sycl/moe_gen_bench.cpp` (CMake target `moe_gen_bench`, needs a Level Zero GPU) times the routed-expert prompt kernels on real expert tensors of a GGUF, all 256 experts of a gate, up and down matrix a type, with a prompt-like routing (N = 512 and 1,314 tokens x 8 experts): the current kernels where they take the type, and the generic kernel (`SLUICE_GENERIC_EXPERTS_NT` picks its tiles). One `RES` line a case, microseconds a back-to-back launch pair.
