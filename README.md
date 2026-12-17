@@ -1,6 +1,6 @@
 # sluice.cpp
 
-sluice runs two large language models, Qwen3.6-35B-A3B and Qwen4-35B-A3B, on one laptop. It uses the laptop's built-in GPU. These models split part of their weights into many small "experts" and use only a few for each token (word piece). sluice reads the experts it needs from the SSD and keeps a cache of them in RAM. It comes with `sluice-server`, which keeps a model loaded and answers requests from other programs, and Gideon (`sluice-agent`), a coding agent that uses that server.
+sluice runs two large language models, Qwen3.6-35B-A3B and Qwen4-35B-A3B, on one laptop. It uses the laptop's built-in GPU. These models split part of their weights into many small "experts" and use only a few for each token (word piece). sluice reads the experts it needs from the SSD and keeps a cache of them in RAM. It comes with `sluice-server`, which keeps a model loaded and answers requests from other programs, and `sluice-agent`, a coding agent that uses that server.
 
 It is new and has been tested only on this laptop: an Intel Core Ultra 7 258V (Arc 140V GPU), 32 GiB of RAM and a fast (PCIe 4) NVMe SSD.
 
@@ -65,7 +65,7 @@ Speeds are in tokens per second (tok/s). The prompt is the text you send (1,314 
 | Qwen4, antirez Q4_K | about 520 to 590 | about 14 |
 | Qwen4, Unsloth UD-IQ4_XS | about 540 to 550 | about 21 to 22 |
 | Qwen4, DASLab IQ3_S | about 520 to 570 | about 20 to 24 |
-| Qwen3.6, UD-IQ4_XS | 748 | 24.4 |
+| Qwen3.6, UD-IQ4_XS | about 750 | about 24 |
 
 Conditions: the laptop's GPU on mains power, model already warmed up; Qwen4 with a 12,288 MiB expert cache and drafting (guessing the next token ahead) on; Qwen3.6 with 8,192 MiB and drafting off. [Results](docs/results.md) has the details and more measurements.
 

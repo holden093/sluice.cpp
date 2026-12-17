@@ -1,6 +1,6 @@
-# Runbook: the Qwen4 test (the server and Gideon on the laptop GPU)
+# Runbook: the Qwen4 test (the server and the agent on the laptop GPU)
 
-`sluice-server` keeps a Qwen4-35B-A3B model loaded on the GPU. `sluice-agent` (Gideon) sends it requests and runs the tools that the model asks for. Both run on the same machine and talk over a Unix socket (a file that only your user can open). Related pages: [the server](server.md), [the agent](agent.md), [memory](memory.md), [troubleshooting](troubleshooting.md).
+`sluice-server` keeps a Qwen4-35B-A3B model loaded on the GPU. `sluice-agent` (the coding agent) sends it requests and runs the tools that the model asks for. Both run on the same machine and talk over a Unix socket (a file that only your user can open). Related pages: [the server](server.md), [the agent](agent.md), [memory](memory.md), [troubleshooting](troubleshooting.md).
 
 Use one terminal for the server and a second one for everything else. In both, go to the repository root, in the environment where sluice is built (on the test laptop, the `dev` distrobox). Make one folder for the files of the test:
 
@@ -148,7 +148,7 @@ The answer is in `choices[0].message.content`, the token counts in `usage`. A re
 
 With DASLab's IQ3 files the server's greedy text can differ from that of `sluice --chat` for the same prompt (the server decodes in other batch sizes); it is not a fault.
 
-## Gideon (the agent)
+## The agent (sluice-agent)
 
 The agent finds the socket `$XDG_RUNTIME_DIR/sluice/server.sock` by itself and needs no key. Run it from the repository root, so that the path of the settings file is right. Make a practice project:
 
@@ -174,7 +174,7 @@ Try `Add a second line to notes.txt with today's date.`
 
 - **Approvals.** Every file change and every command waits for your yes, except the commands on the project's allowlist ([agent](agent.md)). A card shows the change. `A` approves once, `R` rejects, `N` rejects with a reason, `Ctrl+C` stops the turn, `/undo` takes back the last change, `/quit` leaves. A new card ignores the keys for 600 ms on purpose. `sudo` is never run. Do not use your home folder as the project.
 - **Auto-compaction.** Near the end of the context (80% by default, `--auto-compact-at PERCENT`, 0 off) the agent summarises the older turns by itself and goes on. `/compact` does it by hand.
-- **Without the persona.** `--persona none` leaves out Gideon's persona (a shorter system prompt, the same tools and approvals).
+- **Without the persona.** `--persona none` leaves out the default persona, Gideon (a shorter system prompt, the same tools and approvals).
 
 ## Expected speeds
 

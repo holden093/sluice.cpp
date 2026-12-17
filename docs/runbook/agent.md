@@ -70,7 +70,7 @@ More: [Compacting](../dev/agent.md#compacting).
 
 ## Without the persona
 
-The default agent has a persona, Gideon. `--persona none`, or `SLUICE_AGENT_PERSONA=none`, leaves it out: a plain assistant with the header `Agent`. The safety rules, the four tools and the approvals are the same. It also makes the system prompt shorter.
+The agent has a default persona, Gideon. `--persona none`, or `SLUICE_AGENT_PERSONA=none`, leaves it out: a plain assistant with the header `Agent`. The safety rules, the four tools and the approvals are the same. It also makes the system prompt shorter.
 
 ## Where things are written
 
