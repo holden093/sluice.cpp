@@ -1,6 +1,8 @@
 # Qwen4-35B-A3B
 
-Status: in progress. The model runs on the CPU (`--cpu`), with the sparse-attention indexer and the MTP head. The Unsloth file matches the llama.cpp reference on prompts of 37, 1,314, 8,192 and 20,000 tokens (Q4.6). It also runs on the GPU (the default, since Q4.9e; the MTP head drafts there, and contexts over 2,051 tokens run on the sparse path since the long-prompt step LP-B3: see below).
+Status: supported. On the GPU (the default): antirez's Q4_K file, Unsloth's UD-IQ4_XS and DASLab's IQ3_S and IQ3_XXS files, with drafting by the MTP head and with contexts over 2,051 tokens on the sparse path. The CPU (`--cpu`) runs every supported file; the Q8_0 and Q8_K_XL files run there only. The Unsloth file matches the llama.cpp reference on prompts of 37, 1,314, 8,192 and 20,000 tokens. `sluice-server` and `sluice-agent` have run it on the laptop's GPU in short runs, not yet in long use ([the Qwen4 test](../runbook/test.md)).
+
+Known fault and work for after the user's first test: DASLab's IQ3_XXS file has a rare GPU fault (the program ends with a device loss; to be investigated); support for Unsloth's UD-Q4_K_XL file and more GPU speed (first of all sluice's own BF16 kernels in place of oneMKL) are planned.
 
 Architecture name in the GGUF file: `qwen4exp`. Unsloth's files are two parts: part 1 holds the model and the tokenizer, part 2 the n-gram table (a separate table file can stand in for it, `--ngram-table`; DASLab's GSQ-RCO files have no part 2 at all and need one). ggml-org's Q8_0 is three parts: part 1 the tokenizer, parts 2 and 3 the weights, with the table in part 2. antirez's file is one file with the table inside. The checksums are in [supported files](supported-files.md).
 
@@ -28,7 +30,8 @@ The two Q8_0 files are larger than the 32 GiB of memory: sluice streams their ro
 
 ## GPU status
 
-- **Unsloth UD-IQ4_XS**: the file the GPU is to run (user decision, 2026-12-07). It runs on the GPU since Q4.9e (the n-gram layer's rows are fetched on the E-cores since Q4.10n); the MTP head and, since the long-prompt step, contexts over 2,051 tokens run on the GPU too (the sparse path).
+- **Unsloth UD-IQ4_XS**: the first file chosen for the GPU (user decision, 2026-12-07). It runs on the GPU since Q4.9e (the n-gram layer's rows are fetched on the E-cores since Q4.10n); the MTP head and, since the long-prompt step, contexts over 2,051 tokens run on the GPU too (the sparse path).
+- antirez's file and DASLab's IQ3 files run on the GPU too ([the supported files](#the-supported-files)).
 
 ## Quality of the file and its tables
 
@@ -59,8 +62,8 @@ These are the values of Qwen's model card and of the GGUF file.
 - The n-gram table is read row by row with `O_DIRECT` (16 reads of 4 KiB per token, about 1% of a token): it is not loaded and not in the page cache. Unsloth's IQ4_NL table is 10.7 GiB, part 2 of its split files; Unsloth's BF16 table is 38 GiB, a separate file chosen with `--ngram-table` or the config key `ngram_table`.
 - Measured on the CPU (results.md, "Qwen4-35B-A3B on the CPU"): prefill 33 to 36 tok/s (best measured 37.6 tok/s at 1,314 tokens, warm cache, `-b 512`), generation 9 to 12 tok/s with the experts cached, from a context of 1.3K to 20K.
 
-## Not done
+## The GPU forward, drafting and the limits
 
 - The GPU forward is built (Q4.9e) and judged against the same reference oracles as the CPU (tests `q4_gpu_*`, docs/dev/testing.md). Drafting on the GPU is built (Q4.9f): the MTP head runs on the device (`SLUICE_Q4_MTP_GPU=0` keeps it on the CPU), the output is identical with and without it on antirez's and Unsloth's files, and on DASLab's IQ3 files at `--draft-max` 1 and 2 (at 3 or more their text can differ: [batch size and bits](../dev/sycl-kernels.md#batch-size-and-bits-measured-at-m12)). One-off numbers at depth 1 are in results.md, "Qwen4 MTP drafting on the GPU"; drafting is on by default at depth 1 (`draft_max = 1` in the profile and both presets; `--draft-max 0` turns it off, 2 and more is a flag). The ggml-org Q8_0 file has no MTP head: it runs without drafting and says so in one line. Contexts over 2,051 tokens run on the GPU by default (LP-B3: the indexer's selection and the list attention are device kernels, on when `-c` is above 2,051; `SLUICE_GPU_SPARSE=0` turns them off; judged on the GPU against the oracles in docs/dev/testing.md; the rule-5 questions of the 20K prompts are settled there: the tie-order noise sample and one lead-approved entry, [Qwen4 reference](../dev/testing.md#qwen4-reference-noise-floor-and-thresholds)). The indexer's keys are GPU kernels since Q4.10i; since Q4.10n the n-gram layer's table rows are fetched on the E-cores and the rest of it runs as GPU kernels ([gpu-backend](../dev/gpu-backend.md)). What is left on the GPU is speed (the first measurement, results.md, "Qwen4-35B-A3B on the GPU: first measurement (Q4.9e)"; the first measurement had unoptimised kernels; they are partly optimised since (Q4.10b-b, Q4.10b-d, Q4.10n)). The Q8_0 files stay CPU only: the GPU refuses their routed experts.
 - The MTP head works on the CPU (`--cpu --draft-max N`, Q4.7): output is identical with and without it, the draft logits match the reference within its own noise. Generation at `--draft-max` 1 is 12.0 tok/s (code) and 12.2 (prose) against 11.6 and 10.2 without, 9.4 and 10.6 at 2, 7.5 and 7.7 at 4: the profile's `draft_max` is 1 since Q4.9f (on the GPU and on the CPU: +13 to 15% on the CPU at 1, losses at 2 and more). See results.md, "Qwen4 MTP head on the CPU".
-- The one-shot `--chat` prompt of `src/main.c` does not have the Qwen4 system turn yet.
+- The one-shot `--chat` prompt of `src/main.c` is rendered as a turn of `--tui` is: it has the Qwen4 system turn of the profile, with the effort line.

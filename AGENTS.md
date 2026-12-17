@@ -6,9 +6,13 @@ sluice (sluice.cpp) is a custom C inference program for Qwen3.6-35B-A3B GGUF (ar
 
 ## Workflow
 
-Work follows `docs/plan.md`. Current results go in `docs/results.md`. The operator runbook is `docs/runbook/` (its index is `docs/runbook/README.md`, its row is in the Layout table below). Update it with any change to flags, messages or settings. When a step changes a headline number, update the README Performance table and `docs/results.md`. The plans and measurements of finished phases are in `docs/history/`: do not rewrite them.
+Work follows `docs/plan.md` and, where it exists in the checkout, the untracked roadmap `docs/roadmap/` (the lead's plans `merge-plan.md`, `qwen4-plan.md` and `backlog-plan.md`, the handover note `HANDOVER.md`, which a new lead session reads first, and the evidence under `docs/roadmap/epic-evidence/`). Current results go in `docs/results.md`. The operator runbook is `docs/runbook/` (its index is `docs/runbook/README.md`, its row is in the Layout table below). Update it with any change to flags, messages or settings. When a step changes a headline number, update the README Performance table and `docs/results.md`. The plans and measurements of finished phases are in `docs/history/`: do not rewrite them.
 
 Keep steps short: one reviewable change each. Split a step before it grows.
+
+**Roles.** A lead plans and writes the briefs. Executors implement one brief each and do not commit. A fresh reviewer checks each step and, on PASS, commits it on a side branch or worktree. The user runs the merges, the fast-forwards and the pushes. Agents use no `sudo` and never push.
+
+**The remote CPU machine `carl`** (`ssh kevin@carl`, the checkout is `/home/kevin/GIT/sluice`) has no Level Zero GPU. It is for CPU-only work and for drafting code ahead of the laptop: tests run under Intel SDE (it lacks AVX-VNNI-INT8), and SYCL kernel code is compiled and checked on the OpenCL CPU device. What carl builds is unverified on the GPU until the laptop runs it.
 
 **HARD RULE: no stale text.** A change can alter behaviour, flags, messages, settings, numbers, supported files, structure or names. The same step then updates every affected document, reference and text: README, `docs/runbook/`, `docs/dev/`, `docs/models/`, `docs/results.md`, `docs/glossary.md`, `docs/overview.md`, this file, the help text and the messages. A step that leaves any of them stale is not done. A reviewer reports a stale document as a medium (blocking) finding.
 
@@ -77,6 +81,7 @@ Everything an agent must follow without following a link is above; each area's n
 | Testing | [docs/dev/testing.md](docs/dev/testing.md) | tests: what the kernel and model tests guard, test hooks and switches, reference tools, mutation tooling, capped scopes. |
 | Tools | [docs/dev/tools.md](docs/dev/tools.md) | measurement tools: bench.py, sim_cache.py, memhog.py, bench_sustained.py, the power-sweep scripts. |
 | Runbook | [docs/runbook/README.md](docs/runbook/README.md) | operator procedures, one page per topic, with the old section numbers mapped. |
+| Qwen4 test | [docs/runbook/test.md](docs/runbook/test.md) | the user's test of the server and the agent on the laptop GPU: files, start commands, expected speeds, what to do after a fault. |
 | Models | [docs/models/README.md](docs/models/README.md) | the supported and planned models, one page per supported model. |
 | Overview | [docs/overview.md](docs/overview.md) | how a prompt flows through the program, with a diagram. |
 | Glossary | [docs/glossary.md](docs/glossary.md) | the words that the documentation uses. |

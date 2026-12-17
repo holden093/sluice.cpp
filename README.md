@@ -1,11 +1,16 @@
 # sluice.cpp
 
-sluice is a C inference program for one model family: Qwen3.6-35B-A3B (GGUF architecture `qwen35moe`) is the supported model, and Qwen4-35B-A3B (`qwen4exp`) is in progress (see the [model pages](docs/models/README.md)). It is built for one machine, an Intel Core Ultra 7 258V laptop with 32 GiB of RAM and a PCIe 4 NVMe drive. It runs the forward pass on the integrated GPU through SYCL and Level Zero. It streams the routed experts (8 of 256 per layer for each token) from the NVMe drive into a RAM cache of a size that you choose. `--cpu` runs everything on the CPU.
+sluice is a C inference program for two models on one machine, an Intel Core Ultra 7 258V laptop with 32 GiB of RAM and a PCIe 4 NVMe drive: Qwen3.6-35B-A3B (GGUF architecture `qwen35moe`) and Qwen4-35B-A3B (`qwen4exp`). It runs the forward pass on the integrated GPU through SYCL and Level Zero. It streams the routed experts (8 of 256 per layer for each token) from the NVMe drive into a RAM cache of a size that you choose. `--cpu` runs everything on the CPU. This is a first draft of the whole program.
+
+- **Programs.** `sluice` is the command-line program. `sluice-server` keeps a model loaded and serves OpenAI-style and Anthropic-style HTTP APIs. `sluice-agent` (Gideon) is a coding agent that talks to the server.
+- **Qwen3.6** runs `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` ([model page](docs/models/qwen3.6-35b-a3b.md)).
+- **Qwen4** runs on the GPU with the antirez Q4_K, Unsloth UD-IQ4_XS and DASLab IQ3_S and IQ3_XXS files; the Q8_0 and Q8_K_XL files run on the CPU only ([model page](docs/models/qwen4.md), [supported files](docs/models/supported-files.md), pinned by checksum). DASLab's IQ3_XXS file has a known rare GPU fault (the program ends with a device loss).
+- **Drafting** (the model's MTP head) is on by default at depth 1, and **long prompts** (past 2,051 tokens) run on the GPU, for the Qwen4 files that support them.
 
 What it is not:
 
-- It is a command-line tool. The tree also holds `sluice-server` (the HTTP server; checked with the real models on the laptop's GPU in short runs, not yet in long use) and `sluice-agent` (a coding agent that talks to a server); see the documentation below.
-- It runs two model architectures: `qwen35moe` (supported) and `qwen4exp` (in progress, [model pages](docs/models/README.md)). It refuses other models.
+- It is new: `sluice-server` and `sluice-agent` have been run with the real models on the laptop's GPU in short runs, not yet in long use.
+- It refuses models other than the two architectures.
 - Nobody has tested it on other hardware than the laptop above (with the Arc 140V GPU). Other hardware can work.
 - llama.cpp is the test reference (a pinned checkout under `reference/`) and the source of the tables in `src/tables.c`. sluice never links it.
 
@@ -17,13 +22,41 @@ From the repository root, on a Linux machine that meets the [requirements](#requ
 mkdir -p models && curl -L -o models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/5bc3e238/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
 sha256sum models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
 cmake -S . -B build
-cmake --build build
+cmake --build build -j4
 build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --tui -P chat
 ```
 
-The model file is 18.2 GB. Compare the output of `sha256sum` with the value on the [model page](docs/models/qwen3.6-35b-a3b.md). `--tui` opens the full-screen interface. The expert cache starts small and grows while you type. For a single answer, use `-p TEXT` or `-f FILE` and add `--chat`. Without oneAPI, add `-DSLUICE_SYCL=OFF` to the `cmake` configure command for a CPU-only build. Run `build/sluice` with no arguments for the list of options.
+A full GPU build takes about 20 minutes on the laptop (`-j4` runs four compile jobs at a time). The model file is 18.2 GB. Compare the output of `sha256sum` with the value on the [model page](docs/models/qwen3.6-35b-a3b.md). `--tui` opens the full-screen interface. The expert cache starts small and grows while you type. For a single answer, use `-p TEXT` or `-f FILE` and add `--chat`. Without oneAPI, add `-DSLUICE_SYCL=OFF` to the `cmake` configure command for a CPU-only build. Run `build/sluice` with no arguments for the list of options.
+
+### Server and agent (Qwen4)
+
+The same build makes `build/sluice-server` and `build/sluice-agent`; the agent also needs `bwrap` (bubblewrap). Get a Qwen4 file as in [the Qwen4 test](docs/runbook/test.md#the-model-files) (antirez's is one file of 65 GB), then start the server in one terminal:
+
+```sh
+build/sluice-server -m models/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --unix "$XDG_RUNTIME_DIR/sluice/server.sock" --cache-mib 12288
+```
+
+and the agent in a second one, with a project folder of your own:
+
+```sh
+build/sluice-agent --project <folder> --settings src/agent/models/qwen4.profile
+```
+
+[The Qwen4 test](docs/runbook/test.md) has the other files, the checks, the expected speeds and what to do when something goes wrong.
 
 ## Performance
+
+### Qwen4-35B-A3B
+
+On the laptop above, on the GPU, AC power, `--cache-mib 12288`, drafting at its default (depth 1), warm expert cache, greedy ([results](docs/results.md), "Qwen4 long prompts on the GPU" and "Qwen4 generation speed to expect"). These are the figures of [the Qwen4 test](docs/runbook/test.md#expected-speeds). They come from runs of different days, and days differ by some 10%. A cold first prompt is slower.
+
+| File | Prompt, 1,314 tokens | Prompt, 8,192 / 20,000 tokens | Generation |
+|---|---|---|---|
+| antirez Q4_K | about 520 to 590 tok/s | about 180 / 150 tok/s | about 14 tok/s |
+| Unsloth UD-IQ4_XS | about 540 to 550 tok/s | not measured | about 21 to 22 tok/s |
+| DASLab IQ3_S | about 520 to 570 tok/s | about 180 tok/s / not measured | about 20 to 24 tok/s |
+
+### Qwen3.6-35B-A3B
 
 Model `Qwen3.6-35B-A3B-UD-IQ4_XS` on the laptop above, on the GPU, on AC power. Each row has its own conditions, because the numbers come from different runs. The letters refer to the list below the table.
 
@@ -56,7 +89,8 @@ Conditions:
 - For the default GPU path: a Level Zero GPU. The device code is built ahead of time for Lunar Lake / Xe2 (`SLUICE_SYCL_TARGET`). Without such a GPU, use `--cpu`.
 - Optional: Intel oneMKL (a faster BF16 matrix product; it helps prompts on Qwen4 files whose dense matrices are BF16, such as antirez's; used by default when installed; Intel Simplified Software License, not MIT; a build meant to serve third parties uses `-DSLUICE_ONEMKL=OFF`; [build](docs/dev/build.md#onemkl-optional), [licence](docs/dev/build.md#onemkl-licence)).
 - Build tools: CMake 3.20 or newer, gcc (C11), the Intel oneAPI DPC++ compiler `icpx` with its runtime and UMF (under `/opt/intel/oneapi`, or `-DSLUICE_ONEAPI_ROOT=<dir>`, or `icpx` on `PATH`), and the Level Zero loader and headers. Without oneAPI, configure with `-DSLUICE_SYCL=OFF` for a CPU-only build.
-- The model file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (18.2 GB) and free disk space for it. See the [model page](docs/models/qwen3.6-35b-a3b.md).
+- A model file and free disk space for it: `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (18.2 GB, [model page](docs/models/qwen3.6-35b-a3b.md)), or a Qwen4 file ([supported files](docs/models/supported-files.md); a Unsloth or DASLab file also takes an n-gram table of 40,960,917,696 bytes for `--ngram-table` in the test setup).
+- For `sluice-agent`: `bwrap` (bubblewrap).
 - RAM: 32 GiB on the test machine. The process held 13.6 GiB at `--cache-mib 8192` in one-shot runs. `--mem-target-gib` keeps it near a target, and interactive sessions give the expert cache back after 5 minutes without input (`--idle-release`).
 
 ## Tests
@@ -71,17 +105,17 @@ The [runbook](docs/runbook/tests.md) covers how to run them. [docs/dev/testing.m
 
 ## Documentation
 
-- [Runbook](docs/runbook/README.md): setup, running, memory, settings, tests and troubleshooting.
+- [Runbook](docs/runbook/README.md): [setup](docs/runbook/setup.md), [running](docs/runbook/running.md), [the server](docs/runbook/server.md), [the agent](docs/runbook/agent.md), [memory and power](docs/runbook/memory.md), [settings](docs/runbook/settings.md), [tests](docs/runbook/tests.md) and [troubleshooting](docs/runbook/troubleshooting.md).
 - [The Qwen4 test](docs/runbook/test.md): the three test files, the server and the agent, expected speeds, and what to do when something goes wrong.
 - [Overview](docs/overview.md): how a prompt flows through the program.
 - [Glossary](docs/glossary.md): the words that the documentation uses.
-- [Models](docs/models/README.md): the supported model and the planned ones.
+- [Models](docs/models/README.md): [Qwen3.6](docs/models/qwen3.6-35b-a3b.md), [Qwen4](docs/models/qwen4.md) and the [supported files](docs/models/supported-files.md).
 - [Results](docs/results.md): the numbers that hold today, with their conditions.
 - [Plan](docs/plan.md): the goal and the decisions in force.
-- [Server API](docs/dev/server-api.md): the HTTP interface of `sluice-server`, with what exists today and what is still planned.
-- [Running the server](docs/runbook/server.md), [server](docs/dev/server.md), [agent](docs/dev/agent.md) and [fuzzing](docs/dev/fuzzing.md): how to start `sluice-server`, and the notes on `sluice-server`, `sluice-agent` and the fuzz targets and tests.
+- Developer notes: [build](docs/dev/build.md), [model core](docs/dev/model.md), [profiles](docs/dev/profiles.md), [expert cache](docs/dev/expert-cache.md), [GPU backend](docs/dev/gpu-backend.md), [SYCL kernels](docs/dev/sycl-kernels.md), [SYCL attention](docs/dev/sycl-attention.md), [SYCL misc kernels](docs/dev/sycl-misc.md), [interactive mode](docs/dev/interactive.md), [tool calling](docs/dev/tools-calling.md), [testing](docs/dev/testing.md) and [tools](docs/dev/tools.md).
+- [Server API](docs/dev/server-api.md), [server](docs/dev/server.md), [agent](docs/dev/agent.md) and [fuzzing](docs/dev/fuzzing.md): the HTTP interface of `sluice-server` (what exists today and what is still planned), and the notes on `sluice-server`, `sluice-agent` and the fuzz targets and tests.
 - [History](docs/history/): the plans and measurements of finished phases.
-- [AGENTS.md](AGENTS.md): the router and rules for contributors. It points to [docs/dev/](docs/dev/) for the notes on each part of the code.
+- [AGENTS.md](AGENTS.md): the router and rules for contributors.
 
 ## Acknowledgements
 

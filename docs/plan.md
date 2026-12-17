@@ -4,7 +4,7 @@ This page states what sluice is for and the decisions that are still in force. T
 
 ## Goal
 
-sluice runs `Qwen3.6-35B-A3B` (a GGUF file) on one laptop with 32 GiB of RAM. The integrated GPU does the arithmetic. The routed experts stay on the NVMe drive and move through a cache in RAM. The goals are speed in prompt processing and in generation, a small and steady memory footprint, and stability on a computer that you also use as a desktop.
+sluice runs `Qwen3.6-35B-A3B` (a GGUF file), and since 2026-12 also `Qwen4-35B-A3B` ([models](models/README.md)), on one laptop with 32 GiB of RAM. The integrated GPU does the arithmetic. The routed experts stay on the NVMe drive and move through a cache in RAM. The goals are speed in prompt processing and in generation, a small and steady memory footprint, and stability on a computer that you also use as a desktop.
 
 ## Decisions in force
 
@@ -36,7 +36,9 @@ Do not change these without asking the owner of the project.
 
 ## Out of scope for now
 
-A server with an OpenAI-style API, vision, the NPU, and several sequences at once. The code of the model (`model.h`) does not depend on the command line, so a server can use it later.
+Vision, the NPU, and several sequences at once.
+
+A server with an OpenAI-style API was on this list. That entry is superseded (2026-12): `sluice-server` ([server](dev/server.md)) and the coding agent `sluice-agent` ([agent](dev/agent.md)) exist. The server holds one conversation and runs one generation at a time, and uses the code of the model (`model.h`), which does not depend on the command line.
 
 ## Next models
 
