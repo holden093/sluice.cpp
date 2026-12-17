@@ -125,6 +125,14 @@ sluice was inspired by [ds4](https://github.com/antirez/ds4) (DwarfStar) by anti
 
 sluice was written with AI coding agents (Anthropic's Claude models, and others for some reviews and scouting) under close direction from its author. The author set the goals, the design decisions and the constraints, chose between options, and approved each plan. Agents wrote the code and the tests; every change was checked by an independent AI reviewer against a written plan, with the reference test against llama.cpp, kernel checks and measurements on real hardware. Results in docs/results.md come from those runs on the author's machine.
 
+## Acknowledgements
+
+sluice was inspired by [ds4](https://github.com/antirez/ds4) (DwarfStar) by antirez, which streams experts of large MoE models from SSD. llama.cpp is the test reference and the source of the quantization tables.
+
+## How it was made
+
+sluice was written with AI coding agents (Anthropic's Claude models, and others for some reviews and scouting) under close direction from its author. The author set the goals, the design decisions and the constraints, chose between options, and approved each plan. Agents wrote the code and the tests; every change was checked by an independent AI reviewer against a written plan, with the reference test against llama.cpp, kernel checks and measurements on real hardware. Results in docs/results.md come from those runs on the author's machine.
+
 ## License
 
 MIT; see [LICENSE](LICENSE). `src/tables.c` contains tables copied from llama.cpp (also MIT, Copyright (c) 2023-2026 The ggml authors) by `tools/gen_tables.py`; the notice is in LICENSE. The optional oneMKL libraries are not part of sluice and are not MIT: see the [oneMKL licence](docs/dev/build.md#onemkl-licence).
