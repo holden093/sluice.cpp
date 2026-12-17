@@ -7,6 +7,7 @@
 //   real     with --sel FILE --real LAYER:POS: the lists of the 256 tokens POS .. POS + 255 of LAYER from a picks dump (SLUICE_TEST_DUMP_IDX format: int32 layer, position, count, then the blocks).
 // Policies: xmx (the kernel as the engine runs it) and nomat (the same kernel with the matrix loads and multiplies as no-ops: what is left is the gather, the softmax, the barriers and the rescale).
 // Time per case: one launch to warm, then 7 samples of REPS back-to-back launches and one wait; the median, the least and the most, in milliseconds a launch. One RES line a case.
+// out_hash is the FNV-1a hash of the bytes of out and of the split partials after the last launch: two builds with equal hashes on a case give bit-equal results on it.
 // Usage: lp_flash_bench [--reps N] [--sel FILE --real LAYER:POS ...]. Needs a Level Zero GPU. Run it under the exclusive quiet lock for timing.
 #include <algorithm>
 #include <chrono>
@@ -180,8 +181,11 @@ int main(int argc, char **argv) {
             std::sort(v.begin(), v.end());
             double sum = 0.0; // of the split partials: shows that the kernel wrote (the lists of 512 cells or more go to ws)
             for (size_t i = 0; i < wsn; i++) sum += ws[i];
-            printf("RES case=%s policy=%s ms_med=%.2f ms_min=%.2f ms_max=%.2f tokens=%d groups16=%ld runs16=%ld run_share=%.3f ws_sum=%.6g\n", c.name.c_str(), pol == 0 ? "xmx" : "nomat", v[3], v[0], v[6], N,
-                   groups, runs, groups ? (double)runs / (double)groups : 0.0, sum);
+            uint64_t hash = 1469598103934665603ull; // FNV-1a over the bytes of out, then of ws
+            for (size_t i = 0; i < qn * 4; i++) hash = (hash ^ ((const uint8_t *)out)[i]) * 1099511628211ull;
+            for (size_t i = 0; i < wsn * 4; i++) hash = (hash ^ ((const uint8_t *)ws)[i]) * 1099511628211ull;
+            printf("RES case=%s policy=%s ms_med=%.2f ms_min=%.2f ms_max=%.2f tokens=%d groups16=%ld runs16=%ld run_share=%.3f ws_sum=%.6g out_hash=%016llx\n", c.name.c_str(), pol == 0 ? "xmx" : "nomat", v[3], v[0],
+                   v[6], N, groups, runs, groups ? (double)runs / (double)groups : 0.0, sum, (unsigned long long)hash);
             fflush(stdout);
         }
     }

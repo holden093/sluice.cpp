@@ -5,7 +5,7 @@
 // half matrices are 16 x 16 x 16, so the 16 query columns are the 8 heads twice (the second 8 are computed and dropped: the matrix work of phases 1 and 3 is twice the need; B2/B3 measure whether a narrower
 // shape pays). Per block of BK = 128 list entries, 8 sub-groups:
 //   phase 1   S^T[entry][query] = K[cells[entry]][:] . q[:]   a 16-entry group a sub-group. 16 cells that are consecutive (first and last differ by 15; the list is ascending and distinct) are loaded in place;
-//             others are gathered into local memory first (16 rows of 256 halves).
+//             others are gathered into local memory first (16 rows of 256 halves; a lane copies one row, 16 halves a load: copies of single values made a launch about 4 times slower).
 //   phase 2   online softmax per query column, masked to the entries of this split (all of which are < cnt[t]).
 //   phase 3   O = alpha * O + P V, the V rows of a 16-entry group in place or gathered, as in phase 1.
 // The splits of a token depend on its own list alone (max(1, min(NSMAX, cnt / 512))), so a token's result does not depend on the other tokens of the batch. Q^T is packed into local memory by the work-group
@@ -171,10 +171,16 @@ template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, cons
                     const int j0 = cb + u * 16;
                     if (j0 >= c_end) continue;
                     const bool run = j0 + 16 <= len && cl[j0 + 15] - cl[j0] == 15; // 16 consecutive cells
-                    if (!run) {
-                        for (int idx = lane; idx < 16 * D; idx += 16) {
-                            const int r = idx / D;
-                            kst[idx] = j0 + r < len ? Kb[static_cast<size_t>(cl[j0 + r]) * D + idx % D] : half(0.0f);
+                    if (!run) { // lane r copies row r, 16 halves (8 words) a load; a row past the list is zero
+                        const bool live = j0 + lane < len; // key row
+                        int cell = 0;
+                        if (live) cell = cl[j0 + lane];
+                        const uint32_t *src = reinterpret_cast<const uint32_t *>(Kb + static_cast<size_t>(cell) * D);
+                        uint32_t *dst = reinterpret_cast<uint32_t *>(kst + lane * D);
+                        for (int w = 0; w < D / 16; w++) {
+                            sycl::vec<uint32_t, 8> x(0u);
+                            if (live) x.load(w, GP(src));
+                            x.store(w, LP(dst));
                         }
                         sycl::group_barrier(sg);
                     }
@@ -253,11 +259,11 @@ template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, cons
                         const size_t slice = static_cast<size_t>(dim0 / 32), off = static_cast<size_t>(dim0 % 32);
                         const half *Vb = kv + (static_cast<size_t>(kh) * (D / 32) + slice) * n_ctx * 32;
                         typename M::Br bv;
-                        if (!run) {
-                            for (int idx = lane; idx < 256; idx += 16) {
-                                const int r = idx / 16;
-                                vst[nn * 256 + idx] = j0 + r < len ? Vb[static_cast<size_t>(cl[j0 + r]) * 32 + off + idx % 16] : half(0.0f);
-                            }
+                        if (!run) { // lane r copies the 16 halves of row r in one load; a row past the list is zero
+                            const bool live = j0 + lane < len; // value row
+                            sycl::vec<uint32_t, 8> x(0u);
+                            if (live) x.load(0, GP(reinterpret_cast<const uint32_t *>(Vb + static_cast<size_t>(cl[j0 + lane]) * 32 + off)));
+                            x.store(0, LP(reinterpret_cast<uint32_t *>(vst + nn * 256 + lane * 16)));
                             sycl::group_barrier(sg);
                             M::br_local(sg, bv, vst + nn * 256, 16);
                         } else {
