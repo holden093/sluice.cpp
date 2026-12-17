@@ -186,7 +186,7 @@
 - `SLUICE_NO_ONEMKL=1` makes a build with oneMKL take sluice's own BF16 kernel, to compare the two.
 - `SLUICE_SYCL_NO_PREFETCH=1` turns the prefetch off, to time what it does for the CPU side. Qwen4 on the GPU reads experts ahead too since Q4.10e (batches of 1,024 tokens or more; `SLUICE_Q4_PREFETCH_MIN=N` changes that); the switch turns it off there as well, and `q4_gpu_prefetch` / `q4_gpu_antirez_prefetch` check that the results are byte-identical with it on and off.
 - `SLUICE_GPU_TIMING=1` prints, for each batch of 1,024 tokens or more (Qwen4: 256 tokens or more), the decode time split into CPU enqueue, waiting for the GPU, handoffs and prefetch calls (Qwen4: the handoffs, the prefetch waits and calls, the misses and hits; `=2` adds the per-layer table).
-- `SLUICE_GPU_PROFILE=1` makes every step wait for the GPU. At exit, it prints the wall time per kind of step. The steps run one at a time, so the total is above the unprofiled GPU time.
+- `SLUICE_GPU_PROFILE=1` makes every marked step wait for the GPU. Qwen3.6 prints the wall time per kind of step at exit; Qwen4 prints one table per batch of 256 tokens or more, after the batch (`gpu profile q4 batch N: pos0=... n=... outputs=..., wall ... s (steps run one at a time):`, stage rows and `(not timed)`), and no exit table; batches under 256 tokens are not profiled. The steps run one at a time, so the totals are above the unprofiled GPU time.
 - `SLUICE_PIECE_LOG=1` traces the frees of pieces.
 - `SLUICE_GOV_LOG=1` prints one governor line per tick: process memory, budget, pressure steps, memory returning, MemAvailable and PSI.
 

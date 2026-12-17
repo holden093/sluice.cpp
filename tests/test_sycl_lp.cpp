@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include <sycl/sycl.hpp>
@@ -94,6 +95,13 @@ struct Run {
     std::vector<std::vector<float>> scores; // per token: the visible scores
     std::vector<char> sparse;
 };
+
+struct StageLog { std::vector<std::string> names; };
+static void stage_hook(void *ctx, const char *name) {
+    StageLog *log = (StageLog *)ctx;
+    log->names.push_back(name);
+    sk_wait();
+}
 
 struct Cap { Run *r; int pos0, t_base; const Dims *d; };
 static void on_chunk(void *ctx, int t0, int nt, const int *blocks, const int *count, const int *cells, const int *cnt, const float *scores, int ld, int max_cells) {
@@ -403,6 +411,54 @@ int main(int argc, char **argv) {
         const Run r2 = run(b, s2, 2040, 24); // tokens 2040 .. 2063: blocks visible 510 .. 516
         check_run(b, r2, 2040, 24, "K512", w2, n2, sp2);
         printf("K 512: positions 2040..2063 (the limit is position 2051 = 513 blocks): %ld sparse tokens, worst attention deviation %.3e, %ld pick differences, longest list %zu cells\n", sp2, w2, n2, r2.cells[23].size());
+        // the stage hook of the sparse path: 24 tokens in 2 chunks of 16 and 8, split lists (nsmax 4), 1 slice a chunk
+        {
+            StageLog log;
+            const int hook_n = 24, hook_pos0 = 2040;
+            const int max_cells = KB * 4 + 4 - 1;
+            const int nsmax = max_cells / 512 < 1 ? 1 : max_cells / 512 > 4 ? 4 : max_cells / 512;
+            lp_scratch *hsc = lp_scratch_new(KB, 4, NB / 4 + 1, (size_t)32 << 20, 16, [](size_t n) { return (void *)sy_alloc_shared(n); }, [](void *p, size_t) { sy_free(p); }, b.d.HK);
+            const int chunk = lp_scratch_chunk(hsc, (hook_pos0 + hook_n) / 4);
+            std::vector<std::string> want;
+            want.push_back("lp_q_norm");
+            want.push_back("lp_idx_rope");
+            int chunks = 0;
+            for (int t0 = 0; t0 < hook_n; t0 += chunk) {
+                const int nt = std::min(chunk, hook_n - t0);
+                chunks++;
+                want.push_back("lp_idx_score");
+                want.push_back("lp_idx_topk");
+                want.push_back("lp_idx_cells");
+                for (int s0 = 0; s0 < nt; s0 += 256) {
+                    want.push_back("lp_attn_tokens");
+                    if (nsmax > 1) want.push_back("lp_attn_reduce");
+                }
+            }
+            CHECK(chunks == 2 && nsmax > 1, "the hook case must take 2 chunks with split lists (chunk %d, chunks %d, nsmax %d)", chunk, chunks, nsmax);
+            sk_lp_stage_hook(stage_hook, &log);
+            const Run with_hook = run(b, hsc, hook_pos0, hook_n);
+            bool same = log.names.size() == want.size();
+            for (size_t i = 0; same && i < want.size(); i++) same = log.names[i] == want[i];
+            CHECK(same, "stage hook recorded %zu names, expected %zu", log.names.size(), want.size());
+            if (!same) {
+                printf("stage hook sequence (%zu):", log.names.size());
+                for (const std::string &nm : log.names) printf(" %s", nm.c_str());
+                printf("\nexpected (%zu):", want.size());
+                for (const std::string &nm : want) printf(" %s", nm.c_str());
+                printf("\n");
+            } else {
+                printf("stage hook: %zu calls in %d chunks of %d and %d tokens (nsmax %d): names in order\n", log.names.size(), chunks, chunk, hook_n - chunk, nsmax);
+            }
+            sk_lp_stage_hook(nullptr, nullptr);
+            log.names.clear();
+            const Run no_hook = run(b, hsc, hook_pos0, hook_n);
+            CHECK(log.names.empty(), "after sk_lp_stage_hook(nullptr, nullptr) %zu stage names were recorded", log.names.size());
+            CHECK(with_hook.out.size() == no_hook.out.size() && memcmp(with_hook.out.data(), no_hook.out.data(), with_hook.out.size() * sizeof(float)) == 0,
+                  "stage hook changed the attention output (%zu vs %zu values)", with_hook.out.size(), no_hook.out.size());
+            CHECK(with_hook.picks == no_hook.picks && with_hook.cells == no_hook.cells && with_hook.sparse == no_hook.sparse, "stage hook changed the picks or the cell lists");
+            printf("stage hook: outputs byte-equal with and without the hook; after clearing the hook 0 names recorded\n");
+            lp_scratch_free(hsc);
+        }
         lp_scratch_free(s2);
     }
     // poisoned pooled keys (NaN, infinity, all zero, all equal): the scores are garbage, the lists must stay in bounds (checked by on_chunk for every chunk)

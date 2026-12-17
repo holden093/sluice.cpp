@@ -1,5 +1,5 @@
 // Q4.10b-a: where does the time of a Qwen4 decode on the GPU go? A test-only harness (no engine change) that drives the test hook gpu_sycl_q4_forward (the same code as the normal decode, q4_run).
-// The existing switches (SLUICE_GPU_PROFILE, SLUICE_GPU_TIMING) are those of qwen35moe's decode and print nothing for qwen4exp (docs/roadmap/epic-evidence/Q4/10b-a/numbers.md).
+// SLUICE_GPU_TIMING prints handoff numbers for qwen4exp and SLUICE_GPU_PROFILE prints a per-stage table per batch of 256 tokens or more; this tool's tap-based passes remain a separate harness.
 //
 //  Three passes over the same prompt and tokens, one after the other (the expert cache keeps its experts between them):
 //  A untapped-cold: the 1,314-token prompt in batches of 512, then 64 greedy tokens one at a time; the wall time of the prompt and of every token, and the expert cache's I/O time (the first pass

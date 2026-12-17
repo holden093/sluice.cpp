@@ -15,6 +15,9 @@ extern "C" {
 
 constexpr int FLASH_SLICE = 256; // tokens a launch of the flash list attention: bounds its split partials
 
+static sk_lp_stage_fn lp_stage_fn = nullptr;
+static void *lp_stage_ctx = nullptr;
+
 static void list_guard(const float *q, const uint16_t *kk, const uint16_t *vv, const int *cells, const int *cnt, const float *out, int n, int kv_heads, int n_ctx, int max_cells) {
     const size_t values = static_cast<size_t>(n) * kv_heads * 8 * 256 * 4, kv = (static_cast<size_t>(kv_heads - 1) * n_ctx + 1) * 256 * 2;
     sk_guard("q", q, values);
@@ -26,6 +29,8 @@ static void list_guard(const float *q, const uint16_t *kk, const uint16_t *vv, c
 }
 
 extern "C" {
+void sk_lp_stage_hook(sk_lp_stage_fn fn, void *ctx) { lp_stage_fn = fn; lp_stage_ctx = fn ? ctx : nullptr; }
+void sk_lp_stage(const char *name) { if (lp_stage_fn) lp_stage_fn(lp_stage_ctx, name); }
 void sk_lp_idx_rope(float *q, const float *rope, int n, int H, int D, int n_rot) {
     sk_enter("sk_lp_idx_rope");
     if (n > 0 && n_rot > 0) {
@@ -83,7 +88,11 @@ void sk_lp_attn_flash(const float *q, const uint16_t *kk, const uint16_t *vv, co
         const half *k = reinterpret_cast<const half *>(kk), *v = reinterpret_cast<const half *>(vv);
         if (xmx) fl::attn_tokens<fl::Xmx>(Q, qt, k, v, ct, cnt + t0, ot, ws, nt, kv_heads, n_ctx, max_cells, nsmax);
         else fl::attn_tokens<fl::Emu>(Q, qt, k, v, ct, cnt + t0, ot, ws, nt, kv_heads, n_ctx, max_cells, nsmax);
-        if (nsmax > 1) fl::reduce(Q, ws, cnt + t0, ot, nt, kv_heads, nsmax);
+        sk_lp_stage("lp_attn_tokens");
+        if (nsmax > 1) {
+            fl::reduce(Q, ws, cnt + t0, ot, nt, kv_heads, nsmax);
+            sk_lp_stage("lp_attn_reduce");
+        }
     }
 }
 }

@@ -74,18 +74,24 @@ void lp_sparse_attn(lp_scratch *s, const lp_args *a) {
         p.x = a->iq; p.y = a->iq; p.w = a->q_norm; p.n = D; p.inner = 1; p.x_outer = D; p.y_outer = D; p.rows = n * H; p.eps = a->eps;
         sk_rmsnorm(&p);
     }
+    sk_lp_stage("lp_q_norm");
     sk_lp_idx_rope(a->iq, a->rope, n, H, D, a->n_rot);
+    sk_lp_stage("lp_idx_rope");
     const int chunk = lp_scratch_chunk(s, ld);
     for (int t0 = 0; t0 < n; t0 += chunk) {
         const int nt = n - t0 < chunk ? n - t0 : chunk;
         const int pos = a->pos0 + t0;
         sk_lp_idx_score(a->iq + (size_t)t0 * (size_t)H * (size_t)D, a->pool, s->scores, nt, pos, C, nb, ld, H, D);
+        sk_lp_stage("lp_idx_score");
         sk_lp_idx_topk(s->scores, s->blocks, s->count, nt, pos, C, ld, K);
+        sk_lp_stage("lp_idx_topk");
         sk_lp_idx_cells(s->blocks, s->count, s->cells, s->cnt, nt, pos, C, K);
-        if (plain_list_kernel()) // test hook: the plain list kernel of LP-B0 instead of the flash kernel (tells a kernel's deviation from its inputs', docs/dev/testing.md)
+        sk_lp_stage("lp_idx_cells");
+        if (plain_list_kernel()) { // test hook: the plain list kernel of LP-B0 instead of the flash kernel (tells a kernel's deviation from its inputs', docs/dev/testing.md)
             sk_lp_attn_list(a->q + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, a->kv_k, a->kv_v, s->cells, s->cnt, a->out + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, nt,
                             a->kv_heads, a->n_ctx, s->max_cells);
-        else
+            sk_lp_stage("lp_attn_list");
+        } else
             sk_lp_attn_flash(a->q + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, a->kv_k, a->kv_v, s->cells, s->cnt, a->out + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, nt,
                             a->kv_heads, a->n_ctx, s->max_cells, s->ws);
         if (a->on_chunk || a->dump_idx || a->dump_scores) {

@@ -7,6 +7,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// Stage hook of the sparse path (SLUICE_GPU_PROFILE): called after a stage's kernels are enqueued, in order; NULL by default and NULL clears it.
+// sk_lp_stage(name) calls the hook if one is set, else does nothing. The hook does not wait inside these files.
+typedef void (*sk_lp_stage_fn)(void *ctx, const char *name);
+void sk_lp_stage_hook(sk_lp_stage_fn fn, void *ctx);
+void sk_lp_stage(const char *name);
 void sk_lp_idx_rope(float *q, const float *rope, int n, int H, int D, int n_rot);
 void sk_lp_idx_score(const float *q, const uint16_t *pool, float *scores, int n, int pos0, int C, int nb, int ld, int H, int D);
 void sk_lp_idx_topk(const float *scores, int *blocks, int *count, int n, int pos0, int C, int ld, int K);

@@ -111,9 +111,12 @@ struct gpu {
     // =2 the time at which the GPU had finished them (a sk_wait after every layer: it changes the overlap, so =2 is for finding the slow layers, =1 for the host/GPU split). Off: nothing runs.
     int slow_diag;
     double diag_t0, diag_enq[128], diag_done[128], diag_enq_end;
-    // SLUICE_GPU_PROFILE=1: every step waits for the GPU (sk_wait) and its wall time is added to its kind; totals per kind at exit.
-    // The steps run one at a time, so the totals are a little above the unprofiled GPU time. Handoffs are not counted.
+    // SLUICE_GPU_PROFILE=1: every step waits for the GPU (sk_wait) and its wall time is added to its kind; qwen35moe prints totals at exit, qwen4exp one table per
+    // profiled batch (q4_prof: SLUICE_GPU_PROFILE and n >= Q4_TIMING_MIN) and then resets the counters. The steps run one at a time, so the totals are a little above
+    // the unprofiled GPU time. Handoffs are not counted.
     int profile;
+    int q4_prof;         // this qwen4exp batch is profiled (its marks and the sparse path's stage hook are active)
+    int q4_prof_batches; // tables printed so far (the batch number of the next table, over the whole process)
     const char *pname[24];
     double ptime[24];
     uint64_t pruns[24];
@@ -134,6 +137,13 @@ void prof(gpu *g, const char *name) {
     g->pruns[i]++;
     g->plast = now_sec();
 }
+
+// qwen4exp's stage marks (q4_run): active only for a profiled batch. The sparse path reaches them through sk_lp_stage_hook.
+static void q4_prof_mark(gpu *g, const char *name) {
+    if (!g->q4_prof) return;
+    prof(g, name);
+}
+static void q4_stage_hook(void *ctx, const char *name) { q4_prof_mark((gpu *)ctx, name); }
 
 // The input format of a weight type (Q4.9b): the pairing of quant_input in src/quant.c. Q8_0 weights read Q8_0 input, the K-quants and IQ types read Q8_K (256-value blocks),
 // BF16 and F32 weights read the float input (the BF16 kernels round it as the CPU does).
@@ -774,6 +784,7 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
         sk_rmsnorm(&pk);
     }
     sk_rope(a->big2, a->k, a->v, a->rope, st->kv_k, st->kv_v, n, H, HK, HD, m->n_rot, m->n_ctx, pos0);
+    q4_prof_mark(g, "attn_qkv_idxq");
     q4_tap(r, "at_q", a->big2, n, H * HD);
     q4_tap(r, "at_kv", nullptr, n, 0);
     if (sparse) {
@@ -788,6 +799,7 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
         ap.q = a->big2; ap.kv_k = st->kv_k; ap.kv_v = st->kv_v; ap.out = a->big3;
         ap.n = n; ap.pos0 = pos0; ap.heads = H; ap.kv_heads = HK; ap.dim = HD; ap.n_ctx = m->n_ctx;
         sk_attn(&ap);
+        q4_prof_mark(g, "attn_dense");
     }
     q4_tap(r, "at_scan", a->big3, n, H * HD);
     sk_ew(0, a->big3, a->big3, a->big1, nullptr, (size_t)n * H * HD, HD); // the gate, in place
@@ -795,6 +807,7 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     const int fo = in_format(l->wo.t->type);
     if (fo != GPU_IN_FLOAT) quant_fmt(fo, a->big3, n, H * HD, a->qbig, a->qbigd);
     mm(&l->wo, in_one(fo, a->big3, a->qbig, a->qbigd), out, n);
+    q4_prof_mark(g, "attn_out");
 }
 
 // The MoE block with its shared expert (ffn, without the qwen35moe residual term): x [n][D] -> out [n][D]. si: the schedule position of the visit.
@@ -819,6 +832,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     quant(l->type_up, x, n, D, a->qx, a->qxd); // the experts' input: Q8_K, shared by gate and up
     sk_route(a->logits_r, a->ids, a->weights, n, E);
     sk_wait(); // the CPU reads the routed ids
+    q4_prof_mark(g, "moe_route");
     q4_tap(r, "ffn_ids", reinterpret_cast<float *>(a->ids), n, R);
     q4_tap(r, "ffn_weights", a->weights, n, R);
     const bool timed = g->timing && g->q4_batch_n >= Q4_TIMING_MIN && r.il < 128 && si >= 0;
@@ -826,6 +840,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     double th0 = 0;
     if (timed) { e0 = model_expert_stats(m); th0 = now_sec(); }
     const int n_tiles = handoff(g, r.il, si, n, 0);
+    q4_prof_mark(g, "moe_handoff");
     if (timed) {
         const double th1 = now_sec();
         const expert_stats e1 = model_expert_stats(m);
@@ -847,6 +862,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
         quant(l->type_down, a->hid, n * R, F, a->qhid, a->qhidd);
         experts_down(g, l, n_tiles);
     }
+    q4_prof_mark(g, "moe_experts");
     q4_tap(r, "ffn_down", a->down, n, R * D);
     // the shared expert
     mm(&l->gate_shexp, in, a->sh_gate, n);
@@ -858,6 +874,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     mm(&l->down_shexp, in_one(fd, a->sh_hid, a->qshid, a->qshidd), a->sh_down, n);
     q4_tap(r, "ffn_shdown", a->sh_down, n, D);
     sk_combine(a->down, a->weights, a->sh_down, a->sh_g, nullptr, out, n, D);
+    q4_prof_mark(g, "moe_shared");
     // The GPU has this layer's experts, the shared expert and the combine now, and the layer is still pinned: queue the reads of the layers ahead (the qwen35moe loop's order). The handoff of a later layer
     // waits for them in its acquire. (Q4.10e: only batches of g->q4_pf_min tokens or more; the gpu struct carries the batch's n and output rows, since `n` here is the layer's rows.)
     if (g->q4_pf_on) {
@@ -866,6 +883,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
         if (timed) g->q4_lay[r.il][4] = now_sec() - tp;
     }
     sk_wait();
+    q4_prof_mark(g, "layer_end");
     if (si >= 0) ec_release(m->caches[m->visit_cache[si]]); // Q4.9f-c-draft hook C3: the head's experts are resident, nothing was acquired
 }
 
@@ -909,9 +927,11 @@ void q4_idx_keys(gpu *g, int il, const slot_state *st_const, const float *x, int
         int first_new, nb_total;
         q4_idx_range(m, st, n, pos0, &first_new, &nb_total);
         sk_idx_keys(x, reinterpret_cast<const uint16_t *>(l->idx_k.data), st->idx_raw + (size_t)pos0 * (size_t)D, n, l->idx_k.n_in, D);
+        q4_prof_mark(g, "idx_keys");
         if (nb_total > first_new) {
             if (first_new < g->idx_b0 || nb_total > g->idx_b1) die("gpu: the rope rows of blocks %d..%d are not ready (they hold %d..%d)", first_new, nb_total, g->idx_b0, g->idx_b1);
             sk_idx_pool(st->idx_raw, st->idx_pool, l->idx_k_norm, g->a.idxrope + (size_t)(first_new - g->idx_b0) * (size_t)m->n_rot, first_new, nb_total - first_new, D, C, m->n_rot, m->rms_eps);
+            q4_prof_mark(g, "idx_pool");
         }
         st->idx_pooled = nb_total;
     } else {
@@ -929,6 +949,7 @@ void q4_idx_keys(gpu *g, int il, const slot_state *st_const, const float *x, int
                 if (sel.count[t] != -1) die("gpu: the indexer selected cells for token %d of layer %d: the sparse path of the GPU is off (SLUICE_GPU_SPARSE=0) or not taken here", pos0 + t, il);
             m->arena_used = mark;
         }
+        q4_prof_mark(g, "idx_keys");
     }
     g->q4s.idx_batches++;
 }
@@ -967,8 +988,10 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
         sk_test_spin(reinterpret_cast<int *>(g->a.sh_g), g->q4_delay_iters); // a device-readable word of the activations
     }
     q4_hc_mix(r, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, a->res, a->mixed, a->inject, normed_in);
+    q4_prof_mark(g, "hc_mix");
     if (l->recurrent) {
         q4_deltanet(r, l, st, a->mixed, a->blk);
+        q4_prof_mark(g, "deltanet");
     } else {
         if (l->idx_k.t) q4_idx_keys(g, il, st, a->mixed, n, pos0); // the GPU kernels (no wait), or model_idx_prepare after a wait
         q4_attention(r, l, st, pos0, a->mixed, a->blk);
@@ -983,12 +1006,15 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
     if (r.fuse && !q4_tapped(r, "hc_combine") && !q4_tapped(r, "hc_norm")) {
         // the attention's combine and the FFN mixer's norm (and its quantization) in one kernel; the rows before the crop are combined only
         sk_hc_combine_norm(ffd != GPU_IN_FLOAT ? l->hc_ffn_down.t->type : 0, a->res, a->blk, a->inject, a->xn, l->hc_ffn_norm, n, crop, hc, D, m->rms_eps, a->xq, a->xqd);
+        q4_prof_mark(g, "hc_mix");
         ffn_normed = true;
     } else {
         sk_hc_combine(a->res, a->blk, a->inject, n, hc, D);
+        q4_prof_mark(g, "hc_mix");
         q4_tap(r, "hc_combine", a->res, n, hc * D);
     }
     q4_hc_mix(rf, l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, hc, res_f, a->mixed, a->inject, ffn_normed);
+    q4_prof_mark(g, "hc_mix");
     g->q4s.last_moe_rows = rf.n;
     q4_moe(rf, si, a->mixed, a->blk);
     q4_tap(rf, "blk_out", a->blk, rf.n, D);
@@ -998,9 +1024,11 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
         // across the layers: the combine and the next layer's attention norm (crop is 0 here: the layer is not the last)
         const int fnd = in_format(next->hc_attn_down.t->type);
         sk_hc_combine_norm(fnd != GPU_IN_FLOAT ? next->hc_attn_down.t->type : 0, res_f, a->blk, a->inject, a->xn, next->hc_attn_norm, rf.n, 0, hc, D, m->rms_eps, a->xq, a->xqd);
+        q4_prof_mark(g, "hc_mix");
         return true;
     }
     sk_hc_combine(res_f, a->blk, a->inject, rf.n, hc, D);
+    q4_prof_mark(g, "hc_mix");
     q4_tap(rf, "l_last", res_f, rf.n, hc * D);
     return false;
 }
@@ -1069,6 +1097,24 @@ void q4_print_timing(gpu *g, int n, int n_output) {
     memset(g->q4_lay, 0, sizeof g->q4_lay);
 }
 
+// SLUICE_GPU_PROFILE for qwen4exp (batches of Q4_TIMING_MIN tokens or more): one table after the batch, then the counters are reset. The last row is the wall time
+// not in any stage (wall is from q4_run's entry to the last mark).
+static void q4_prof_print(gpu *g, int pos0, int n, int n_output, double wall) {
+    if (!g->q4_prof) return;
+    g->q4_prof_batches++;
+    double sum = 0;
+    for (int i = 0; i < g->np; i++) sum += g->ptime[i];
+    const double rest = wall - sum;
+    fprintf(stderr, "gpu profile q4 batch %d: pos0=%d n=%d outputs=%d, wall %.3f s (steps run one at a time):\n", g->q4_prof_batches, pos0, n, n_output, wall);
+    for (int i = 0; i < g->np; i++)
+        fprintf(stderr, "  %-26s %9.3f s %5.1f%%  %6llu runs\n", g->pname[i], g->ptime[i], 100 * g->ptime[i] / wall, (unsigned long long)g->pruns[i]);
+    fprintf(stderr, "  %-26s %9.3f s %5.1f%%  %6llu runs\n", "(not timed)", rest, 100 * rest / wall, 0ULL);
+    g->np = 0;
+    memset(g->ptime, 0, sizeof g->ptime);
+    memset(g->pruns, 0, sizeof g->pruns);
+    g->q4_prof = 0;
+}
+
 // The expert read-ahead of one qwen4exp batch (Q4.10e): the setup of the qwen35moe decode loop (gpu_sycl_decode, "The per-layer quota is for batches that read ahead"), copied and not shared so that the qwen35moe
 // loop stays as it was. A batch reads ahead when the switch is not set (SLUICE_SYCL_NO_PREFETCH=1: nothing below runs, the path is the one before Q4.10e) and it has g->q4_pf_min tokens or more: the
 // cache policy (depth, quota) of its caches is chosen, the per-layer quota is switched on for it and off for every other batch (a decode after the prompt goes back to the plain rules), the ordering key is
@@ -1101,6 +1147,8 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     const int hc = m->hc, D = m->n_embd;
     const size_t row = (size_t)hc * (size_t)D;
     g->plast = now_sec();
+    g->q4_prof = g->profile && n >= Q4_TIMING_MIN;
+    const double q4_t0 = g->plast;
     g->q4s = {};
     g->q4_delay_iters = getenv("SLUICE_TEST_Q4_DELAY_ITERS") ? atoi(getenv("SLUICE_TEST_Q4_DELAY_ITERS")) : 0;
     g->q4_batch_n = n;
@@ -1119,6 +1167,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
     for (int t = 0; t < n; t++)
         for (int s = 0; s < hc; s++) memcpy(a->res + (size_t)t * row + (size_t)s * (size_t)D, a->cur + (size_t)t * (size_t)D, (size_t)D * sizeof(float));
+    q4_prof_mark(g, "batch_setup");
     bool normed = false; // the next layer's attention norm was made by this layer's last kernel
     for (int si = 0; si < m->n_sched; si++) {
         const int il = m->sched[si].physical;
@@ -1139,6 +1188,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
                 model_q4_ple_op(m, il, a->res, n, pos0, m->gpu_keep);
                 if (tap && q4_wanted(names, "ple_out")) tap(ctx, "ple_out", il, a->res, n, hc * D);
             }
+            q4_prof_mark(g, "ple");
         }
         // the next layer's norm joins this layer's last combine only where nothing reads or changes the residual in between: not before the n-gram layer (it adds into the residual first), not with
         // --dump-layers (the host reads the residual), not before the head mixer (it reads the output rows only)
@@ -1158,9 +1208,12 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     // The head mixer is the output norm, on the output rows.
     const Q4Run rh = {g, -1, n_output, tap, ctx, names, !getenv("SLUICE_HC_UNFUSED")};
     q4_hc_mix(rh, m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, 0, a->res + (size_t)(n - n_output) * row, a->hout, nullptr);
+    q4_prof_mark(g, "head_mix");
+    const double q4_wall = g->plast - q4_t0;
     q4_tap(rh, "head_h", a->hout, n_output, D);
     if (g->slow_diag && n >= Q4_TIMING_MIN) g->diag_enq_end = now_sec() - g->diag_t0;
     if (g->timing && n >= Q4_TIMING_MIN) q4_print_timing(g, n, n_output);
+    q4_prof_print(g, pos0, n, n_output, q4_wall);
 }
 
 // SLUICE_SLOW_DIAG (Q4.10s): called after the batch's final wait. One line: the host time at which everything was enqueued, the time at which the GPU was done, the host's wait for it; with =2 the
@@ -1600,6 +1653,7 @@ static gpu *create_impl(model *m) {
     g->timing = getenv("SLUICE_GPU_TIMING") ? atoi(getenv("SLUICE_GPU_TIMING")) : 0;
     g->slow_diag = getenv("SLUICE_SLOW_DIAG") ? atoi(getenv("SLUICE_SLOW_DIAG")) : 0;
     g->profile = getenv("SLUICE_GPU_PROFILE") && atoi(getenv("SLUICE_GPU_PROFILE"));
+    if (g->profile) sk_lp_stage_hook(q4_stage_hook, g);
     {
         g->lp_on = model_gpu_sparse(m) != 0; // LP-B3: on by default for a context past the dense reach; SLUICE_GPU_SPARSE=0 / 1 turn it off / force it on
         if (g->lp_on) {
@@ -1622,8 +1676,9 @@ static gpu *create_impl(model *m) {
 
 void gpu_destroy(gpu *g) {
     if (!g) return;
+    sk_lp_stage_hook(nullptr, nullptr);
     sk_wait();
-    if (g->profile) {
+    if (g->profile && g->np > 0) {
         double total = 0;
         for (int i = 0; i < g->np; i++) total += g->ptime[i];
         fprintf(stderr, "gpu profile (steps run one at a time, handoffs not counted), total %.3f s:\n", total);
