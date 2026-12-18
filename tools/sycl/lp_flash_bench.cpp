@@ -35,10 +35,12 @@ using half = sycl::half;
 struct NoMat : fl::Xmx {
     static void a_global(sycl::sub_group, A &, const half *, int) {}
     static void a_local(sycl::sub_group, A &, const half *, int) {}
+    static void a_local(sycl::sub_group, A8 &, const half *, int) {}
     static void bp_local(sycl::sub_group, Bp &, const half *, int) {}
     static void br_global(sycl::sub_group, Br &, const half *, int) {}
     static void br_local(sycl::sub_group, Br &, const half *, int) {}
     template <class B> static void mad(sycl::sub_group, C &, const A &, const B &) {}
+    template <class B> static void mad(sycl::sub_group, C8 &, const A8 &, const B &) {}
 };
 
 constexpr int N = 256, KVH = 2, NCTX = 8256, K = 512, CC = 4, MAXC = K * CC + CC - 1;

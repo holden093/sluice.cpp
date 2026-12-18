@@ -1,13 +1,13 @@
 // LP-B2 (draft): the attention of the long prompts over a cell list, flash style: the split-K / online-softmax design of kernels_attn.cpp's attn_flash (docs/dev/sycl-attention.md) with the K, V loads going through
 // the token's list cells[t][0 .. cnt[t]) (the picked blocks and the token's own incomplete block, kernels_lp.hpp's idx_cells). Same arguments and layouts as lp::attn_list, which is its plain reference.
 //
-// A work-group owns ONE token, one KV head (its 8 query heads) and, in split-K mode, a range of the LIST. The tile is one token (TQ = 1): every token has its own list, so no K load is shared between tokens. The
-// half matrices are 16 x 16 x 16, so the 16 query columns are the 8 heads twice (the second 8 are computed and dropped: the matrix work of phases 1 and 3 is twice the need; B2/B3 measure whether a narrower
-// shape pays). Per block of BK = 128 list entries, 8 sub-groups:
+// A work-group owns ONE token, one KV head (its 8 query heads) and, in split-K mode, a range of the LIST. The tile is one token (TQ = 1): every token has its own list, so no K load is shared between tokens. In
+// phase 1 the query heads are the columns of a 16 x 16 x 16 half product and the device refuses B operands with 8 and with 32 columns, so phases 1 and 2 compute 16 query columns, the 8 heads twice (columns 8..15 repeat
+// 0..7). In phase 3 the query heads are the rows of P, so phase 3 uses 8 x 16 x 16 products on rows 0..7 only (the A operand and the accumulators have 8 rows). Per block of BK = 128 list entries, 8 sub-groups:
 //   phase 1   S^T[entry][query] = K[cells[entry]][:] . q[:]   a 16-entry group a sub-group. 16 cells that are consecutive (first and last differ by 15; the list is ascending and distinct) are loaded in place;
 //             others are gathered into local memory first (16 rows of 256 halves; a lane copies one row, 16 halves a load: copies of single values made a launch about 4 times slower).
 //   phase 2   online softmax per query column, masked to the entries of this split (all of which are < cnt[t]).
-//   phase 3   O = alpha * O + P V, the V rows of a 16-entry group in place or gathered, as in phase 1.
+//   phase 3   O = alpha * O + P V for the 8 heads (rows 0..7 of P), the V rows of a 16-entry group in place or gathered, as in phase 1.
 // The splits of a token depend on its own list alone (max(1, min(NSMAX, cnt / 512))), so a token's result does not depend on the other tokens of the batch. Q^T is packed into local memory by the work-group
 // itself (no pre-pass). The matrix operations are a policy: XMX (joint_matrix, the laptop's GPU) and Emu (the same element layouts in plain loops, for a device with no matrix engine: carl's OpenCL CPU
 // device). Everything else (lists, offsets, staging, softmax, rescale, splits, reduction) is the one source for both.
@@ -66,22 +66,29 @@ template <class U> inline auto GP(const U *p) { return sycl::address_space_cast<
 template <class U> inline auto LP(U *p) { return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(p); }
 
 // The matrix unit. A: 16 rows x 16 half, row-major with a row stride. Bp: a 16 x 16 half B operand whose memory is already packed (element (k, n) at (k / 2) * stride + 2n + (k & 1)). Br: a 16 x 16 half B
-// operand in row-major memory (element (k, n) at k * stride + n). C: the 16 x 16 fp32 accumulator. Strides are in elements.
+// operand in row-major memory (element (k, n) at k * stride + n). C: the 16 x 16 fp32 accumulator. A8 and C8: the same with 8 rows (phase 3: the 8 query heads). Strides are in elements.
 struct Xmx {
     static constexpr bool LARGE_GRF = true;
     using A = mxe::joint_matrix<sycl::sub_group, half, mxe::use::a, 16, 16, mxe::layout::row_major>;
     using Br = mxe::joint_matrix<sycl::sub_group, half, mxe::use::b, 16, 16, mxe::layout::row_major>;
     using Bp = mxe::joint_matrix<sycl::sub_group, half, mxe::use::b, 16, 16, mxe::layout::ext_intel_packed>;
     using C = mxe::joint_matrix<sycl::sub_group, float, mxe::use::accumulator, 16, 16>;
+    using A8 = mxe::joint_matrix<sycl::sub_group, half, mxe::use::a, 8, 16, mxe::layout::row_major>;
+    using C8 = mxe::joint_matrix<sycl::sub_group, float, mxe::use::accumulator, 8, 16>;
     static void zero(sycl::sub_group sg, C &c) { mxe::joint_matrix_fill(sg, c, 0.0f); }
+    static void zero(sycl::sub_group sg, C8 &c) { mxe::joint_matrix_fill(sg, c, 0.0f); }
     static void a_global(sycl::sub_group sg, A &a, const half *p, int st) { mxe::joint_matrix_load(sg, a, GP(p), st); }
     static void a_local(sycl::sub_group sg, A &a, const half *p, int st) { mxe::joint_matrix_load(sg, a, LP(const_cast<half *>(p)), st); }
+    static void a_local(sycl::sub_group sg, A8 &a, const half *p, int st) { mxe::joint_matrix_load(sg, a, LP(const_cast<half *>(p)), st); }
     static void bp_local(sycl::sub_group sg, Bp &b, const half *p, int st) { mxe::joint_matrix_load(sg, b, LP(const_cast<half *>(p)), st); }
     static void br_global(sycl::sub_group sg, Br &b, const half *p, int st) { mxe::joint_matrix_load(sg, b, GP(p), st); }
     static void br_local(sycl::sub_group sg, Br &b, const half *p, int st) { mxe::joint_matrix_load(sg, b, LP(const_cast<half *>(p)), st); }
     template <class B> static void mad(sycl::sub_group sg, C &c, const A &a, const B &b) { mxe::joint_matrix_mad(sg, c, a, b, c); }
+    template <class B> static void mad(sycl::sub_group sg, C8 &c, const A8 &a, const B &b) { mxe::joint_matrix_mad(sg, c, a, b, c); }
     static void store(sycl::sub_group sg, C &c, float *p, int st) { mxe::joint_matrix_store(sg, c, LP(p), st, mxe::layout::row_major); }
+    static void store(sycl::sub_group sg, C8 &c, float *p, int st) { mxe::joint_matrix_store(sg, c, LP(p), st, mxe::layout::row_major); }
     static void load(sycl::sub_group sg, C &c, float *p, int st) { mxe::joint_matrix_load(sg, c, LP(p), st, mxe::layout::row_major); }
+    static void load(sycl::sub_group sg, C8 &c, float *p, int st) { mxe::joint_matrix_load(sg, c, LP(p), st, mxe::layout::row_major); }
 };
 
 // The same operations in plain loops: lane n of the sub-group keeps column n of the accumulator.
@@ -91,9 +98,13 @@ struct Emu {
     struct Br { const half *p; int st; };
     struct Bp { const half *p; int st; };
     struct C { float v[16]; };
+    struct A8 { const half *p; int st; };
+    struct C8 { float v[8]; };
     static void zero(sycl::sub_group, C &c) { for (int i = 0; i < 16; i++) c.v[i] = 0.0f; }
+    static void zero(sycl::sub_group, C8 &c) { for (int i = 0; i < 8; i++) c.v[i] = 0.0f; }
     static void a_global(sycl::sub_group, A &a, const half *p, int st) { a = {p, st}; }
     static void a_local(sycl::sub_group, A &a, const half *p, int st) { a = {p, st}; }
+    static void a_local(sycl::sub_group, A8 &a, const half *p, int st) { a = {p, st}; }
     static void bp_local(sycl::sub_group, Bp &b, const half *p, int st) { b = {p, st}; }
     static void br_global(sycl::sub_group, Br &b, const half *p, int st) { b = {p, st}; }
     static void br_local(sycl::sub_group, Br &b, const half *p, int st) { b = {p, st}; }
@@ -107,8 +118,15 @@ struct Emu {
         for (int i = 0; i < 16; i++)
             for (int k = 0; k < 16; k++) c.v[i] += static_cast<float>(a.p[i * a.st + k]) * static_cast<float>(b.p[k * b.st + n]);
     }
+    static void mad(sycl::sub_group sg, C8 &c, const A8 &a, const Br &b) {
+        const int n = static_cast<int>(sg.get_local_linear_id());
+        for (int i = 0; i < 8; i++)
+            for (int k = 0; k < 16; k++) c.v[i] += static_cast<float>(a.p[i * a.st + k]) * static_cast<float>(b.p[k * b.st + n]);
+    }
     static void store(sycl::sub_group sg, C &c, float *p, int st) { for (int i = 0; i < 16; i++) p[i * st + sg.get_local_linear_id()] = c.v[i]; }
+    static void store(sycl::sub_group sg, C8 &c, float *p, int st) { for (int i = 0; i < 8; i++) p[i * st + sg.get_local_linear_id()] = c.v[i]; }
     static void load(sycl::sub_group sg, C &c, float *p, int st) { for (int i = 0; i < 16; i++) c.v[i] = p[i * st + sg.get_local_linear_id()]; }
+    static void load(sycl::sub_group sg, C8 &c, float *p, int st) { for (int i = 0; i < 8; i++) c.v[i] = p[i * st + sg.get_local_linear_id()]; }
 };
 
 // Floats of split partials for n tokens: per (token, KV head, split) 8 x (m, l) and 8 x D values of O.
@@ -160,7 +178,7 @@ template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, cons
             const int jq = tid % NQ, cgi = tid / NQ; // phase 2 owner of query column jq, entries cgi * CPT ..
 
             float lcomp = 0.0f; // Kahan compensation of lrun, owned by the cgi == 0 threads
-            typename M::C acc[NN];
+            typename M::C8 acc[NN]; // O of the 8 query heads: rows 0..7 of P
             _Pragma("unroll") for (int i = 0; i < NN; i++) M::zero(sg, acc[i]);
             sycl::group_barrier(it.get_group());
 
@@ -244,7 +262,7 @@ template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, cons
                     _Pragma("unroll") for (int nn = 0; nn < NN; nn++) {
                         M::store(sg, acc[nn], rst, 16);
                         sycl::group_barrier(sg);
-                        for (int i = 0; i < 16; i++) rst[i * 16 + lane] *= alph[i];
+                        for (int i = 0; i < 8; i++) rst[i * 16 + lane] *= alph[i];
                         sycl::group_barrier(sg);
                         M::load(sg, acc[nn], rst, 16);
                         sycl::group_barrier(sg);
@@ -269,7 +287,7 @@ template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, cons
                         } else {
                             M::br_global(sg, bv, Vb + static_cast<size_t>(cl[j0]) * 32 + off, 32);
                         }
-                        typename M::A ph, pl;
+                        typename M::A8 ph, pl; // rows 0..7 of P: the 8 query heads
                         M::a_local(sg, ph, Phi + ks * 16, PLD);
                         M::a_local(sg, pl, Plo + ks * 16, PLD);
                         M::mad(sg, acc[nn], ph, bv);
@@ -278,7 +296,7 @@ template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, cons
                     sycl::group_barrier(sg); // the next group reuses the gathered tiles
                 }
             }
-            // ---- epilogue: the 8 heads through the output stage (S .. Plo, 16 x D floats)
+            // ---- epilogue: the 8 heads through the output stage (S .. Plo, 8 x D floats)
             float *w = ns > 1 ? ws + (static_cast<size_t>(t * kv_heads + kh) * nsmax + sp) * (8 * (D + 2)) : nullptr;
             if (ns > 1 && tid < 8) {
                 w[tid] = mrun[tid];
