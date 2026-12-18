@@ -182,9 +182,9 @@ These are for this laptop on AC power with `--cache-mib 12288`, drafting at its 
 
 | File | Prompt, 1,314 tokens | Prompt, 8,192 / 20,000 tokens | Generation |
 |---|---|---|---|
-| antirez | about 520 to 590 tok/s | about 370 / 340 tok/s | about 14 tok/s |
+| antirez | about 520 to 590 tok/s | about 390 / 390 tok/s | about 14 tok/s |
 | Unsloth UD-IQ4_XS | about 540 to 550 tok/s | not measured | about 21 to 22 tok/s |
-| DASLab IQ3_S | about 520 to 570 tok/s | about 360 tok/s / not measured | about 20 to 24 tok/s |
+| DASLab IQ3_S | about 520 to 570 tok/s | about 410 tok/s / not measured | about 20 to 24 tok/s |
 
 A request's speed through the server: `completion_tokens` divided by the time of the request (`-w '\ntime_total=%{time_total}\n'` for `curl`), which includes the prompt.
 

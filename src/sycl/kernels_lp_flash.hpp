@@ -189,7 +189,7 @@ template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, cons
                     const int j0 = cb + u * 16;
                     if (j0 >= c_end) continue;
                     const bool run = j0 + 16 <= len && cl[j0 + 15] - cl[j0] == 15; // 16 consecutive cells
-                    if (!run) { // lane r copies row r, 16 halves (8 words) a load; a row past the list is zero
+                    if (!run) { // lane r copies row r, 16 halves (8 words) a load; a row past the list is zero. A deliberate word copy of half data: K and the local staging memory must be 4-byte aligned (USM allocations and the local accessor are)
                         const bool live = j0 + lane < len; // key row
                         int cell = 0;
                         if (live) cell = cl[j0 + lane];
@@ -277,7 +277,7 @@ template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, cons
                         const size_t slice = static_cast<size_t>(dim0 / 32), off = static_cast<size_t>(dim0 % 32);
                         const half *Vb = kv + (static_cast<size_t>(kh) * (D / 32) + slice) * n_ctx * 32;
                         typename M::Br bv;
-                        if (!run) { // lane r copies the 16 halves of row r in one load; a row past the list is zero
+                        if (!run) { // lane r copies the 16 halves of row r in one load; a row past the list is zero. A deliberate word copy of half data: V and the local staging memory must be 4-byte aligned (USM allocations and the local accessor are)
                             const bool live = j0 + lane < len; // value row
                             sycl::vec<uint32_t, 8> x(0u);
                             if (live) x.load(0, GP(reinterpret_cast<const uint32_t *>(Vb + static_cast<size_t>(cl[j0 + lane]) * 32 + off)));
