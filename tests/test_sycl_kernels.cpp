@@ -1132,16 +1132,21 @@ static int check_bf16_batch(const bigbufs &bb) {
 // ---- Q4.10k-a: oneMKL's BF16 GEMM behind sk_mm (SYCL_CHECK_BF16_ONLY=1 runs this with the other BF16 cases).
 // The path that sk_mm must take for a BF16 product of n inputs and `rows` rows: sk_mv below SK_MM_MIN_N, the SIMT kernel under 8 rows, else oneMKL when the build has it (and the switch is off), else the
 // in-house matrix-engine kernel. SLUICE_TEST_EXPECT_ONEMKL=1 (set by CMake's test properties when oneMKL is in the build) makes a build without oneMKL a failure.
+// KO-BF16: with SLUICE_BF16_OWN exactly "1" in the environment, sk_mm sends the products that reach the matrix engine (SK_MM_MIN_N inputs or more, 8 rows or more: mm_pick's BF16 variant is not 0)
+// to sluice's own kernels (SK_MMPATH_OWN), whatever SLUICE_NO_ONEMKL says.
 static int expected_bf16_path(int n, int rows, bool switch_on) {
     if (n < SK_MM_MIN_N) return SK_MMPATH_MV;
     if (rows < 8) return SK_MMPATH_SIMT;
+    const char *own = getenv("SLUICE_BF16_OWN");
+    if (own && strcmp(own, "1") == 0) return SK_MMPATH_OWN;
     return (sk_have_onemkl() || getenv("SLUICE_TEST_EXPECT_ONEMKL")) && !switch_on ? SK_MMPATH_ONEMKL : SK_MMPATH_XMX;
 }
 static const char *path_name(int p) {
-    return p == SK_MMPATH_MV ? "sk_mv" : p == SK_MMPATH_SIMT ? "simt" : p == SK_MMPATH_XMX ? "xmx" : p == SK_MMPATH_ONEMKL ? "onemkl" : "none";
+    return p == SK_MMPATH_MV ? "sk_mv" : p == SK_MMPATH_SIMT ? "simt" : p == SK_MMPATH_XMX ? "xmx" : p == SK_MMPATH_ONEMKL ? "onemkl" : p == SK_MMPATH_OWN ? "own" : "none";
 }
 // One case: weights w (rows x n_in, BF16), n inputs of unit scale, Y pre-filled with NaN. T1: the default (or, with the switch, the in-house) path against the CPU within 1e-5 and the path counter.
-// With the switch set, T2: the same Y bit for bit as sk_mm_variant with the batch default.
+// With the switch set, T2: the same Y bit for bit as sk_mm_variant with the batch default, except on the own path (SLUICE_BF16_OWN=1) with a split-K pick (sk_bf16_own_pick): there within
+// the test's 1e-5 of the largest value of sk_mm_variant's result.
 static int onemkl_case(const char *what, const uint8_t *w, int n_in, int rows, int n, bool switch_on, bool all_tokens) {
     const size_t row_bytes = gguf_row_bytes(T_BF16, n_in);
     float *x = (float *)sy_alloc_shared((size_t)n * n_in * 4), *y = (float *)sy_alloc_shared((size_t)n * rows * 4), *y2 = (float *)sy_alloc_shared((size_t)n * rows * 4);
@@ -1172,13 +1177,28 @@ static int onemkl_case(const char *what, const uint8_t *w, int n_in, int rows, i
         fprintf(stderr, "%-44s n=%d  path %s, expected %s  FAIL\n", nm, n, path_name(path), path_name(want));
         ok = 0;
     }
-    if (switch_on && n >= SK_MM_MIN_N) { // T2: bit-identical to the in-house kernel that sk_mm picked before this step
+    if (switch_on && n >= SK_MM_MIN_N) { // T2: bit-identical to sk_mm_variant (batch default), except a split-K pick of the own path: within the test's 1e-5 (below)
         for (size_t i = 0; i < (size_t)n * rows; i++) y2[i] = NAN;
         sk_mm_variant(T_BF16, rows >= 8 ? sk_mm_default(T_BF16) : 0, w, row_bytes, x, nullptr, nullptr, y2, n_in, rows, n);
         sk_wait();
-        const long bad = memcmp(y, y2, (size_t)n * rows * 4) != 0 ? 1 : 0;
-        fprintf(stderr, "%-44s n=%d  bits differing from sk_mm_variant (batch default): %s  %s\n", nm, n, bad ? "yes" : "none", bad ? "FAIL" : "ok");
-        ok &= bad == 0;
+        // KO-BF16: on the own path, a split-K configuration (the pick sk_mm makes, read through sk_bf16_own_pick) adds its partial sums in another order: within the kernel tolerance of
+        // sk_mm_variant (report's 1e-5 of the largest value, every token), not bit for bit. Every other configuration of the own path, and every other path, stays bit for bit.
+        const bool split = want == SK_MMPATH_OWN && strncmp(sk_bf16_own_variant_name(sk_bf16_own_pick(rows, n_in)), "splitk", 6) == 0;
+        if (split) {
+            std::vector<double> ref2((size_t)n * rows);
+            for (size_t i = 0; i < (size_t)n * rows; i++) ref2[i] = y2[i];
+            check_diff d2 = {0, 0};
+            g_compare_all = true;
+            compare_rows(ref2.data(), y, n, rows, &d2);
+            g_compare_all = all_tokens;
+            char nm2[260];
+            snprintf(nm2, sizeof nm2, "%s split-K against sk_mm_variant (batch default)", nm);
+            ok &= report(nm2, n, d2, 0);
+        } else {
+            const long bad = memcmp(y, y2, (size_t)n * rows * 4) != 0 ? 1 : 0;
+            fprintf(stderr, "%-44s n=%d  bits differing from sk_mm_variant (batch default): %s  %s\n", nm, n, bad ? "yes" : "none", bad ? "FAIL" : "ok");
+            ok &= bad == 0;
+        }
     }
     g_compare_all = false;
     free(cq);

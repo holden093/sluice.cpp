@@ -2090,6 +2090,7 @@ void sk_mm_reset_scratch(void) {
 #ifdef SLUICE_HAVE_ONEMKL
     onemkl_reset_scratch(Q());
 #endif
+    sk_bf16_own_reset();
     for (Scratch *sc : {&g_bp, &g_dp, &g_ap, &g_wd, &g_lo, &g_hi, &g_xs, &g_wm}) {
         if (sc->p) sycl::free(sc->p, Q()), sk_guard_forget();
         *sc = Scratch();
@@ -2171,6 +2172,15 @@ void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const
         return;
     }
     const int v = mm_pick(type, static_cast<uint32_t>(n), row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), false, static_cast<uint32_t>(n_in));
+    // KO-BF16: sluice's own kernels for the same products as oneMKL's, behind SLUICE_BF16_OWN=1 (kernels_bf16.cpp)
+    if (type == T_BF16 && v != 0 && sk_bf16_own_on()) {
+        g_bf16_last = SK_MMPATH_OWN;
+        sk_guard("w", w, row_bytes * static_cast<size_t>(n_rows));
+        // "x" is guarded once, by sk_bf16_pack_into (kernels_pack.cpp), which every sk_bf16_own_variant call runs.
+        sk_guard("y", y, static_cast<size_t>(n) * n_rows * 4);
+        sk_bf16_own_variant(sk_bf16_own_pick(n_rows, n_in), w, row_bytes, x, y, n_in, n_rows, n);
+        return;
+    }
 #ifdef SLUICE_HAVE_ONEMKL
     // From SK_ONEMKL_MIN_N (= SK_MM_MIN_N, so every batch kernel call) with the rows of the matrix-engine kernel (mm_pick gives the SIMT kernel under 8 rows): oneMKL (kernels_onemkl.cpp).
     if (type == T_BF16 && n >= SK_ONEMKL_MIN_N && v != 0 && !onemkl_switched_off()) {
