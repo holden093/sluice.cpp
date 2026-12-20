@@ -11,6 +11,7 @@ Find your symptom first. If you have an exact error message, go to [Troubleshoot
 3. Read the power limit. Run `cat /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw /sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw`. The lower value wins. At 20 W, an 8K prompt is about 25% slower than at 30 W. See [Recommended settings](memory.md#recommended-settings-power-cap-and-cache-and-the-power-sweep) to set the cap.
 4. Read the size of the expert cache. Run with `--stats` and look at the hit rate of the cache. A small cache gives slow generation: 13 tok/s with 4 GiB, 20 tok/s with 8 GiB, 26 tok/s with 12 GiB. If the memory allows it, raise `--cache-mib` (one-shot runs) or `--mem-target-gib` (interactive runs). See [Choose the memory settings](memory.md#choose-the-memory-settings).
 5. Make sure that the GPU is in use. The start-up lines name the device. If they say `decoding on the CPU`, see [The GPU is not found](#the-gpu-is-not-found).
+6. Look for development switches in the environment: run `env | grep SLUICE_`. With `SLUICE_BF16_OWN=1`, some long prompts at the default batch take almost twice as long ([results](../results.md#qwen4-the-own-bf16-prompt-kernels-against-onemkl-ko-bf16-19-december-2026-measured-not-tuned)); with `SLUICE_NO_ONEMKL=1`, some take about one and a half times to twice as long ([results](../results.md#qwen4-bf16-products-through-onemkl-q410k-a)). Unset them for normal runs. See [settings](settings.md).
 
 ### The program is killed for memory
 
