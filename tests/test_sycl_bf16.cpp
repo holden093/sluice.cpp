@@ -1,7 +1,8 @@
 // KO-BF16: every configuration of sluice's own BF16 GEMM (src/sycl/kernels_bf16.hpp) against a reference computed on the host, the addition order between configurations, batch invariance,
-// the rule that picks a configuration and the switch in sk_mm. In a JIT build on a machine without a matrix engine the file kernels_bf16.cpp is built with the plain-loop matrix operations
+// the rule that picks a configuration, the scratch reservation of the engine (KO-BF16-TUNE F1) and the switch in sk_mm. In a JIT build on a machine without a matrix engine the file kernels_bf16.cpp is built with the plain-loop matrix operations
 // (SK_BF16_EMULATE, cmake/ko_bf16.cmake): that checks the addressing, the block and tile indexing, the tails, the local-memory staging and the split-K, not the matrix instructions, their
 // operand layout in hardware, registers or speed. Skips (77) without a usable device (tests/sycl_cpu_dev.cpp).
+// "test_sycl_bf16 over" and "over_part" (ctests sycl_bf16_over, sycl_bf16_over_part): a request above the reservation must die with the message that names both sizes.
 #include "sycl/sycl_dev.hpp"
 #include "sycl/sycl_kernels.h"
 extern "C" {
@@ -88,7 +89,26 @@ static double run_check(Problem &p, int v, std::vector<float> *out) {
     return dmax / rmax;
 }
 
-int main() {
+static void info(sk_bf16_own_scratch &s) { sk_bf16_own_scratch_info(&s); }
+
+// over / over_part: one product above the reservation; the process must die in sk_bf16_own_variant (the ctest matches the message). Returning is the failure.
+static int over(bool part) {
+    sk_bf16_own_reset();
+    if (!part) {
+        sk_bf16_own_reserve(sk_bf16_own_pack_bytes(512, 64), 0);
+        Problem p = make(2048, 512, 65, 3);
+        sk_bf16_own_variant(sk_bf16_own_pick(2048, 512), p.w, (size_t)p.n_in * 2, p.x, p.y, p.n_in, p.n_rows, p.n);
+    } else {
+        sk_bf16_own_reserve(sk_bf16_own_pack_bytes(8192, 70), sk_bf16_own_part_bytes(260, 8192, 64));
+        Problem p = make(260, 8192, 70, 3);
+        sk_bf16_own_variant(sk_bf16_own_pick(260, 8192), p.w, (size_t)p.n_in * 2, p.x, p.y, p.n_in, p.n_rows, p.n);
+    }
+    sk_wait();
+    printf("FAIL: a request above the reservation of the %s did not stop the process\n", part ? "split-K partials" : "packed inputs");
+    return 1;
+}
+
+int main(int argc, char **argv) {
     fprintf(stderr, "sycl_bf16: matrix operations: %s\n",
 #ifdef SK_BF16_EMULATE
             "plain loops (no matrix engine under test)"
@@ -100,16 +120,25 @@ int main() {
     // the library's own queue needs the GPU: ask before anything is allocated on it
     if (!sy_available()) { fprintf(stderr, "no Level Zero GPU (%s): skipped\n", sy_error()); return 77; }
 #endif
+    if (argc > 1) {
+        if (!strcmp(argv[1], "over")) return over(false);
+        if (!strcmp(argv[1], "over_part")) return over(true);
+        fprintf(stderr, "usage: test_sycl_bf16 [over|over_part]\n");
+        return 2;
+    }
     const int nv = sk_bf16_own_variants();
     // rows x n_in x n: the engine's classes scaled down (32 x 2048; 260 x 8192; 512 x 2048; 8192 x 256; 2048 x 512), one real size, and tails (rows not a multiple of 8, a K block tail,
     // members not a multiple of 16 or 64)
     const int shapes[][3] = {{32, 2048, 200}, {260, 8192, 70}, {512, 2048, 64}, {8192, 256, 72}, {2048, 512, 65}, {100, 192, 130}, {41, 320, 129}, {8, 64, 64}, {8192, 2048, 64}};
+    std::vector<Problem> kept;               // every shape's problem and the output of its picked configuration, for the reservation check below
+    std::vector<std::vector<float>> picked;
     for (const auto &s : shapes) {
         Problem p = make(s[0], s[1], s[2], 100u + (unsigned)s[0]);
         std::vector<float> first;
         for (int v = 0; v < nv; v++) {
             std::vector<float> y;
             const double rel = run_check(p, v, &y);
+            if (v == sk_bf16_own_pick(s[0], s[1])) picked.push_back(y);
             const bool split = strncmp(sk_bf16_own_variant_name(v), "splitk", 6) == 0;
             const char *why = "";
             bool ok = rel <= 1e-5;
@@ -132,8 +161,56 @@ int main() {
             if (!ok) { printf("FAIL %d x %d, %d inputs, '%s': max diff / max %g%s\n", s[0], s[1], s[2], sk_bf16_own_variant_name(v), rel, why); failed++; }
         }
         printf("shape %d x %d, %d inputs: checked %d configurations; picked '%s'\n", s[0], s[1], s[2], nv, sk_bf16_own_variant_name(sk_bf16_own_pick(s[0], s[1])));
-        drop(p);
+        kept.push_back(p);
     }
+    // F1: the reservation (sk_bf16_own_reserve, what gpu_create makes with the switch on). The size formulas; nothing is allocated at the reserve; both blocks are allocated once, at the
+    // reserved sizes, at the first product and never again (a request exactly at the reservation passes); every shape's picked output is the one of the loop above, bit for bit; the reset frees both.
+    {
+        sk_bf16_own_reset();
+        sk_bf16_own_scratch s0, s1, s2, s3;
+        info(s0);
+        if (s0.reserved || s0.pack_held || s0.part_held) { printf("FAIL reserve: after a reset reserved %d, held %zu + %zu\n", s0.reserved, s0.pack_held, s0.part_held); failed++; }
+        const struct { int n_in, n; size_t want; } packs[] = {{8192, 200, 4194304}, {4096, 5256, 43515904}, {64, 64, 8192}};
+        for (const auto &c : packs)
+            if (sk_bf16_own_pack_bytes(c.n_in, c.n) != c.want) { printf("FAIL pack bytes %d values x %d: %zu, want %zu\n", c.n_in, c.n, sk_bf16_own_pack_bytes(c.n_in, c.n), c.want); failed++; }
+        const struct { int rows, n_in, n; size_t want; } parts[] = {{260, 8192, 70, 291200}, {32, 2048, 200, 204800}, {8192, 2048, 64, 0}, {260, 8192, 1314, 5466240}};
+        for (const auto &c : parts)
+            if (sk_bf16_own_part_bytes(c.rows, c.n_in, c.n) != c.want) { printf("FAIL part bytes %d x %d at %d: %zu, want %zu\n", c.rows, c.n_in, c.n, sk_bf16_own_part_bytes(c.rows, c.n_in, c.n), c.want); failed++; }
+        size_t P = 0, Q = 0;
+        for (const auto &s : shapes) {
+            P = std::max(P, sk_bf16_own_pack_bytes(s[1], s[2]));
+            Q = std::max(Q, sk_bf16_own_part_bytes(s[0], s[1], s[2]));
+        }
+        if (P != 2097152 || Q != 291200) { printf("FAIL reserve: the largest requests of the shapes are %zu + %zu, want 2097152 + 291200\n", P, Q); failed++; }
+        sk_bf16_own_reserve(P, Q);
+        info(s1);
+        if (!s1.reserved || s1.pack_reserved != P || s1.part_reserved != Q || s1.pack_held || s1.part_held || s1.allocs != s0.allocs || s1.frees != s0.frees) {
+            printf("FAIL reserve: after the reserve reserved %d (%zu + %zu), held %zu + %zu, %ld allocations and %ld frees more (want 0 and 0)\n", s1.reserved, s1.pack_reserved, s1.part_reserved,
+                   s1.pack_held, s1.part_held, s1.allocs - s0.allocs, s1.frees - s0.frees);
+            failed++;
+        }
+        for (size_t i = 0; i < kept.size(); i++) {
+            Problem &p = kept[i];
+            std::vector<float> y;
+            run_check(p, sk_bf16_own_pick(p.n_rows, p.n_in), &y);
+            if (y.size() != picked[i].size() || memcmp(y.data(), picked[i].data(), y.size() * 4) != 0) { printf("FAIL reserve: %d x %d, %d inputs: the output differs from the one without a reservation\n", p.n_rows, p.n_in, p.n); failed++; }
+            if (p.n_rows == 260 && p.n_in == 8192 && sk_bf16_own_pack_bytes(p.n_in, p.n) == P && sk_bf16_own_part_bytes(p.n_rows, p.n_in, p.n) == Q)
+                printf("reserve: 260 x 8192, 70 inputs: a request of exactly the reservation (%zu + %zu bytes) passed\n", P, Q);
+        }
+        info(s2);
+        if (s2.allocs != s0.allocs + 2 || s2.frees != s0.frees || s2.pack_held != P || s2.part_held != Q) {
+            printf("FAIL reserve: after the %zu shapes %ld allocations and %ld frees more (want 2 and 0), held %zu + %zu (want %zu + %zu)\n", kept.size(), s2.allocs - s0.allocs, s2.frees - s0.frees, s2.pack_held, s2.part_held, P, Q);
+            failed++;
+        }
+        sk_bf16_own_reset();
+        info(s3);
+        if (s3.reserved || s3.pack_held || s3.part_held || s3.frees != s0.frees + 2 || s3.allocs != s2.allocs) {
+            printf("FAIL reserve: after the reset reserved %d, held %zu + %zu, %ld frees more (want 2)\n", s3.reserved, s3.pack_held, s3.part_held, s3.frees - s0.frees);
+            failed++;
+        }
+        printf("reserve: %zu + %zu bytes reserved for the %zu shapes, %ld allocations, %ld frees from the reserve to the reset\n", P, Q, kept.size(), s3.allocs - s0.allocs, s3.frees - s0.frees);
+    }
+    for (Problem &p : kept) drop(p);
     // the picking rule on the engine's shapes
     const struct { int rows, n_in; const char *want; } picks[] = {{32, 2048, "splitk8 4x4 grf256"}, {260, 8192, "splitk4 4x4 grf256"}, {8192, 256, "direct 4x4 grf256"}, {2048, 512, "direct 4x4 grf256"},
                                                                   {8192, 2048, "direct 4x4 grf256"}, {2048, 4096, "direct 4x4 grf256"}, {512, 2048, "direct 4x4 grf256"}};

@@ -97,13 +97,22 @@ int sk_have_onemkl(void);
 // Test only (T3): the rounding kernel of the oneMKL path on its own, out[i] = BF16 bits of x[i] (round to nearest even, ggml's NaN rule). Dies in a build without oneMKL.
 void sk_onemkl_round(const float *x, uint16_t *out, size_t count);
 // KO-BF16 (kernels_bf16.cpp): sluice's own BF16 GEMM for the products that oneMKL takes (64 inputs and 8 rows or more). SLUICE_BF16_OWN=1 sends them there, with or without oneMKL (off by default;
-// SK_MMPATH_OWN). The configurations, the one a weight shape takes (never the batch), one of them by number (y [n][n_rows] = BF16(x [n][n_in]) . w^T; n_in a multiple of 64), and freeing its scratch.
+// SK_MMPATH_OWN). The configurations, the one a weight shape takes (never the batch), one of them by number (y [n][n_rows] = BF16(x [n][n_in]) . w^T; n_in a multiple of 64), and freeing its scratch (and its reservation).
 int sk_bf16_own_on(void);
 int sk_bf16_own_variants(void);
 const char *sk_bf16_own_variant_name(int v);
 int sk_bf16_own_pick(int n_rows, int n_in);
 void sk_bf16_own_variant(int v, const void *w, size_t row_bytes, const float *x, float *y, int n_in, int n_rows, int n);
 void sk_bf16_own_reset(void);
+// KO-BF16-TUNE F1: the scratch of sk_bf16_own_variant. Bytes of the packed inputs for n inputs of n_in values: ceil(n / 64) * 4 * n_in * 32.
+size_t sk_bf16_own_pack_bytes(int n_in, int n);
+// Bytes of the split-K partial sums of the configuration that sk_bf16_own_pick takes for (n_rows, n_in) at n inputs: parts * n * n_rows * 4, or 0 when it is not split-K.
+size_t sk_bf16_own_part_bytes(int n_rows, int n_in, int n);
+// The engine's reservation (gpu_create, with the switch on): both blocks are allocated once at these sizes at the next own product and never replaced; a request above dies. sk_bf16_own_reset clears it.
+void sk_bf16_own_reserve(size_t pack_bytes, size_t part_bytes);
+// Test hook: the state of the two blocks. allocs and frees count every malloc_device and free of the two blocks since the process started.
+typedef struct { int reserved; size_t pack_reserved, part_reserved, pack_held, part_held; long allocs, frees; } sk_bf16_own_scratch;
+void sk_bf16_own_scratch_info(sk_bf16_own_scratch *out);
 // Batches below this many inputs (the earlier GPU backend's tile threshold): sk_mm gives every input the result sk_mv gives it, bit for bit (one input: sk_mv; 2 or more: a
 // multi-input kernel with sk_mv's default layout and summation order), so a token's result does not depend on the chunking (results.md SYCL Y4).
 #define SK_MM_MIN_N 64
