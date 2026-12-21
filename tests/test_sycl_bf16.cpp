@@ -1,5 +1,5 @@
 // KO-BF16: every configuration of sluice's own BF16 GEMM (src/sycl/kernels_bf16.hpp) against a reference computed on the host, the addition order between configurations, batch invariance,
-// the rule that picks a configuration, the scratch reservation of the engine (KO-BF16-TUNE F1) and the switch in sk_mm. In a JIT build on a machine without a matrix engine the file kernels_bf16.cpp is built with the plain-loop matrix operations
+// the rule that picks a configuration, the scratch reservation of the engine (KO-BF16-TUNE F1; K0: with blocks that exist before the reserve) and the switch in sk_mm. In a JIT build on a machine without a matrix engine the file kernels_bf16.cpp is built with the plain-loop matrix operations
 // (SK_BF16_EMULATE, cmake/ko_bf16.cmake): that checks the addressing, the block and tile indexing, the tails, the local-memory staging and the split-K, not the matrix instructions, their
 // operand layout in hardware, registers or speed. Skips (77) without a usable device (tests/sycl_cpu_dev.cpp).
 // "test_sycl_bf16 over" and "over_part" (ctests sycl_bf16_over, sycl_bf16_over_part): a request above the reservation must die with the message that names both sizes.
@@ -70,11 +70,18 @@ static Problem make(int n_rows, int n_in, int n, unsigned seed) {
 
 static void drop(Problem &p) { sy_free(p.w); sy_free(p.x); sy_free(p.y); }
 
+// KO-BF16-TUNE K0: sk_bf16_own_last() must name the configuration that the last product ran (want), or -1 after a reset (want -1)
+static void check_last(const char *where, int n_rows, int n_in, int n, int want) {
+    const int got = sk_bf16_own_last();
+    if (got != want) { printf("FAIL last: %s, %d x %d, %d inputs: sk_bf16_own_last() = %d, want %d\n", where, n_rows, n_in, n, got, want); failed++; }
+}
+
 // max |y - ref| / max |ref| over the sampled outputs; also every output must have been written (NaN otherwise) and the guard untouched
 static double run_check(Problem &p, int v, std::vector<float> *out) {
     for (size_t i = 0; i < (size_t)p.n * p.n_rows + GUARD; i++) p.y[i] = NAN;
     sk_bf16_own_variant(v, p.w, (size_t)p.n_in * 2, p.x, p.y, p.n_in, p.n_rows, p.n);
     sk_wait();
+    check_last("after sk_bf16_own_variant", p.n_rows, p.n_in, p.n, v);
     double dmax = 0, rmax = 0;
     size_t unwritten = 0, over = 0;
     for (size_t i = 0; i < (size_t)p.n * p.n_rows; i++) {
@@ -127,6 +134,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     const int nv = sk_bf16_own_variants();
+    check_last("at the start, before any product", 0, 0, 0, -1); // the first read of the process
     // rows x n_in x n: the engine's classes scaled down (32 x 2048; 260 x 8192; 512 x 2048; 8192 x 256; 2048 x 512), one real size, and tails (rows not a multiple of 8, a K block tail,
     // members not a multiple of 16 or 64)
     const int shapes[][3] = {{32, 2048, 200}, {260, 8192, 70}, {512, 2048, 64}, {8192, 256, 72}, {2048, 512, 65}, {100, 192, 130}, {41, 320, 129}, {8, 64, 64}, {8192, 2048, 64}};
@@ -155,6 +163,7 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < (size_t)n0 * p.n_rows; i++) p.y[i] = NAN;
                 sk_bf16_own_variant(v, p.w, (size_t)p.n_in * 2, p.x, p.y, p.n_in, p.n_rows, n0);
                 sk_wait();
+                check_last("after the batch-invariance call", p.n_rows, p.n_in, n0, v);
                 p.n = full;
                 if (memcmp(p.y, y.data(), (size_t)n0 * p.n_rows * 4) != 0) { ok = false; why = " (the first 64 members differ between a batch of 64 and the whole batch)"; }
             }
@@ -203,12 +212,92 @@ int main(int argc, char **argv) {
             failed++;
         }
         sk_bf16_own_reset();
+        // the last product before this reset ran the pick of the last kept shape (8192 x 2048, 'direct 4x4 grf256', not -1): the reset sets -1
+        check_last("after the reset that follows the reservation case", 0, 0, 0, -1);
         info(s3);
         if (s3.reserved || s3.pack_held || s3.part_held || s3.frees != s0.frees + 2 || s3.allocs != s2.allocs) {
             printf("FAIL reserve: after the reset reserved %d, held %zu + %zu, %ld frees more (want 2)\n", s3.reserved, s3.pack_held, s3.part_held, s3.frees - s0.frees);
             failed++;
         }
         printf("reserve: %zu + %zu bytes reserved for the %zu shapes, %ld allocations, %ld frees from the reserve to the reset\n", P, Q, kept.size(), s3.allocs - s0.allocs, s3.frees - s0.frees);
+    }
+    // KO-BF16-TUNE K0 (d): a block that exists BEFORE the reserve (sk_bf16_own_reserve's two branches). Counts only through sk_bf16_own_scratch_info. A split-K shape, so that both blocks exist.
+    // Smaller than the reservation: the reserve frees it (no allocation there) and the next product allocates it once at the reserved size. Larger: the reserve keeps it (no free, no allocation)
+    // and raises the reservation to the held size, so that a request at the held size passes. The outputs are bit for bit those without a reservation.
+    {
+        Problem p = make(260, 8192, 70, 11);
+        const int v = sk_bf16_own_pick(p.n_rows, p.n_in);
+        sk_bf16_own_scratch a0, a1, a2, a3, b1, b2, b3;
+        std::vector<float> y1, y3, yb1, yb3;
+        // 1. no reservation: grow-on-demand allocates both blocks
+        sk_bf16_own_reset();
+        info(a0);
+        const double r1 = run_check(p, v, &y1);
+        info(a1);
+        const size_t p0 = a1.pack_held, q0 = a1.part_held;
+        if (!(r1 <= 1e-5) || a1.reserved || !p0 || !q0 || a1.allocs != a0.allocs + 2 || a1.frees != a0.frees) {
+            printf("FAIL reserve-after: the product without a reservation: max diff / max %g, reserved %d, held %zu + %zu, %ld allocations and %ld frees more (want 2 and 0)\n", r1, a1.reserved, p0, q0,
+                   a1.allocs - a0.allocs, a1.frees - a0.frees);
+            failed++;
+        }
+        // 2. a reservation above both held blocks: both freed at the reserve, nothing allocated there
+        const size_t P2 = 2 * p0, Q2 = 2 * q0;
+        sk_bf16_own_reserve(P2, Q2);
+        info(a2);
+        if (!a2.reserved || a2.pack_reserved != P2 || a2.part_reserved != Q2 || a2.pack_held || a2.part_held || a2.allocs != a1.allocs || a2.frees != a1.frees + 2) {
+            printf("FAIL reserve-after: a reserve of %zu + %zu above the held %zu + %zu: reserved %d (%zu + %zu), held %zu + %zu, %ld allocations and %ld frees more (want 0 and 2, held 0 + 0)\n", P2, Q2, p0,
+                   q0, a2.reserved, a2.pack_reserved, a2.part_reserved, a2.pack_held, a2.part_held, a2.allocs - a1.allocs, a2.frees - a1.frees);
+            failed++;
+        }
+        // 3. the next product allocates each block once, at the reserved size; the output is the one of step 1
+        run_check(p, v, &y3);
+        info(a3);
+        if (a3.allocs != a2.allocs + 2 || a3.frees != a2.frees || a3.pack_held != P2 || a3.part_held != Q2) {
+            printf("FAIL reserve-after: the product after the reserve: %ld allocations and %ld frees more (want 2 and 0), held %zu + %zu (want %zu + %zu)\n", a3.allocs - a2.allocs, a3.frees - a2.frees,
+                   a3.pack_held, a3.part_held, P2, Q2);
+            failed++;
+        }
+        if (y3.size() != y1.size() || memcmp(y3.data(), y1.data(), y1.size() * 4) != 0) { printf("FAIL reserve-after: the output after the reserve differs from the one without it\n"); failed++; }
+        // 4. a reservation below both held blocks: kept (no free, no allocation), the reservation raised to the held sizes; a request at the held size then passes
+        sk_bf16_own_reset();
+        run_check(p, v, &yb1);
+        info(b1);
+        sk_bf16_own_reserve(b1.pack_held / 2, b1.part_held / 2);
+        info(b2);
+        if (!b2.reserved || b2.pack_reserved != b1.pack_held || b2.part_reserved != b1.part_held || b2.pack_held != b1.pack_held || b2.part_held != b1.part_held || b2.allocs != b1.allocs ||
+            b2.frees != b1.frees) {
+            printf("FAIL reserve-after: a reserve of %zu + %zu below the held %zu + %zu: reserved %d (%zu + %zu, want the held sizes), held %zu + %zu, %ld allocations and %ld frees more (want 0 and 0)\n",
+                   b1.pack_held / 2, b1.part_held / 2, b1.pack_held, b1.part_held, b2.reserved, b2.pack_reserved, b2.part_reserved, b2.pack_held, b2.part_held, b2.allocs - b1.allocs, b2.frees - b1.frees);
+            failed++;
+        }
+        run_check(p, v, &yb3); // dies here if the reservation was not raised (the request is at the held size)
+        info(b3);
+        if (b3.allocs != b2.allocs || b3.frees != b2.frees) { printf("FAIL reserve-after: the product after the lower reserve: %ld allocations and %ld frees more (want 0 and 0)\n", b3.allocs - b2.allocs, b3.frees - b2.frees); failed++; }
+        if (yb1.size() != y1.size() || memcmp(yb1.data(), y1.data(), y1.size() * 4) != 0 || yb3.size() != y1.size() || memcmp(yb3.data(), y1.data(), y1.size() * 4) != 0) { printf("FAIL reserve-after: the output with the kept blocks differs from the one without a reservation\n"); failed++; }
+        printf("reserve-after: held %zu + %zu, then a reserve of %zu + %zu (freed, %ld allocations at the next product) and of %zu + %zu (kept, reserved %zu + %zu)\n", p0, q0, P2, Q2, a3.allocs - a2.allocs,
+               b1.pack_held / 2, b1.part_held / 2, b2.pack_reserved, b2.part_reserved);
+        // 5. as the cases below expect; the last product ran v (the pick of 260 x 8192, 'splitk4', not -1), so the reset must give -1
+        sk_bf16_own_reset();
+        check_last("after the reset that ends the reserve-after case", 0, 0, 0, -1);
+        drop(p);
+    }
+    // KO-BF16-TUNE K0: the reservation never shrinks. With no block allocated, a second, smaller reserve leaves both reservations as they were, allocates nothing and frees nothing.
+    {
+        sk_bf16_own_reset();
+        const size_t P = sk_bf16_own_pack_bytes(8192, 70), Q = sk_bf16_own_part_bytes(260, 8192, 70);
+        sk_bf16_own_scratch r0, r1, r2;
+        info(r0);
+        sk_bf16_own_reserve(P, Q);
+        info(r1);
+        sk_bf16_own_reserve(P / 2, Q / 2);
+        info(r2);
+        if (r1.pack_reserved != P || r1.part_reserved != Q || r2.pack_reserved != P || r2.part_reserved != Q || r2.pack_held || r2.part_held || r2.allocs != r0.allocs || r2.frees != r0.frees) {
+            printf("FAIL reserve twice: %zu + %zu, then %zu + %zu: reserved %zu + %zu (want %zu + %zu), held %zu + %zu, %ld allocations and %ld frees more (want 0 and 0)\n", P, Q, P / 2, Q / 2, r2.pack_reserved,
+                   r2.part_reserved, P, Q, r2.pack_held, r2.part_held, r2.allocs - r0.allocs, r2.frees - r0.frees);
+            failed++;
+        }
+        printf("reserve twice: %zu + %zu then %zu + %zu: reserved %zu + %zu\n", P, Q, P / 2, Q / 2, r2.pack_reserved, r2.part_reserved);
+        sk_bf16_own_reset();
     }
     for (Problem &p : kept) drop(p);
     // the picking rule on the engine's shapes
@@ -235,6 +324,7 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < (size_t)p.n * p.n_rows; i++)
             if (!std::isnan(p.ref[i])) { rmax = std::max(rmax, fabs(p.ref[i])); dmax = std::max(dmax, fabs((double)p.y[i] - p.ref[i])); }
         if (sk_mm_bf16_last() != SK_MMPATH_OWN || !(dmax / rmax <= 1e-5)) { printf("FAIL switch: sk_mm took path %d, max diff / max %g\n", sk_mm_bf16_last(), dmax / rmax); failed++; }
+        check_last("after sk_mm with the switch on (want the pick)", p.n_rows, p.n_in, p.n, sk_bf16_own_pick(p.n_rows, p.n_in));
         drop(p);
     }
     sk_bf16_own_reset();

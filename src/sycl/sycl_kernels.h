@@ -104,6 +104,8 @@ const char *sk_bf16_own_variant_name(int v);
 int sk_bf16_own_pick(int n_rows, int n_in);
 void sk_bf16_own_variant(int v, const void *w, size_t row_bytes, const float *x, float *y, int n_in, int n_rows, int n);
 void sk_bf16_own_reset(void);
+// KO-BF16-TUNE K0: the configuration that the last sk_bf16_own_variant call ran (sk_mm's included), -1 if none ran since the start or the last sk_bf16_own_reset.
+int sk_bf16_own_last(void);
 // KO-BF16-TUNE F1: the scratch of sk_bf16_own_variant. Bytes of the packed inputs for n inputs of n_in values: ceil(n / 64) * 4 * n_in * 32.
 size_t sk_bf16_own_pack_bytes(int n_in, int n);
 // Bytes of the split-K partial sums of the configuration that sk_bf16_own_pick takes for (n_rows, n_in) at n inputs: parts * n * n_rows * 4, or 0 when it is not split-K.

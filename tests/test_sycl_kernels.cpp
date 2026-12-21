@@ -1145,8 +1145,8 @@ static const char *path_name(int p) {
     return p == SK_MMPATH_MV ? "sk_mv" : p == SK_MMPATH_SIMT ? "simt" : p == SK_MMPATH_XMX ? "xmx" : p == SK_MMPATH_ONEMKL ? "onemkl" : p == SK_MMPATH_OWN ? "own" : "none";
 }
 // One case: weights w (rows x n_in, BF16), n inputs of unit scale, Y pre-filled with NaN. T1: the default (or, with the switch, the in-house) path against the CPU within 1e-5 and the path counter.
-// With the switch set, T2: the same Y bit for bit as sk_mm_variant with the batch default, except on the own path (SLUICE_BF16_OWN=1) with a split-K pick (sk_bf16_own_pick): there within
-// the test's 1e-5 of the largest value of sk_mm_variant's result.
+// With the switch set, T2: the same Y bit for bit as sk_mm_variant with the batch default, except on the own path (SLUICE_BF16_OWN=1) when the configuration that ran (sk_bf16_own_last) is
+// split-K: there within the test's 1e-5 of the largest value of sk_mm_variant's result. On the own path that configuration must be one of sk_bf16_own_variants().
 static int onemkl_case(const char *what, const uint8_t *w, int n_in, int rows, int n, bool switch_on, bool all_tokens) {
     const size_t row_bytes = gguf_row_bytes(T_BF16, n_in);
     float *x = (float *)sy_alloc_shared((size_t)n * n_in * 4), *y = (float *)sy_alloc_shared((size_t)n * rows * 4), *y2 = (float *)sy_alloc_shared((size_t)n * rows * 4);
@@ -1168,6 +1168,8 @@ static int onemkl_case(const char *what, const uint8_t *w, int n_in, int rows, i
     sk_wait();
     unsetenv("SLUICE_NO_ONEMKL");
     const int path = sk_mm_bf16_last(), want = expected_bf16_path(n, rows, switch_on);
+    // KO-BF16-TUNE K0: on the own path, the configuration that this sk_mm call ran (read before anything else runs; never read off the own path)
+    const int own_last = want == SK_MMPATH_OWN ? sk_bf16_own_last() : -1;
     check_diff d = {0, 0};
     compare_rows(ref.data(), y, n, rows, &d);
     char nm[220];
@@ -1177,13 +1179,23 @@ static int onemkl_case(const char *what, const uint8_t *w, int n_in, int rows, i
         fprintf(stderr, "%-44s n=%d  path %s, expected %s  FAIL\n", nm, n, path_name(path), path_name(want));
         ok = 0;
     }
+    if (want == SK_MMPATH_OWN && (own_last < 0 || own_last >= sk_bf16_own_variants())) {
+        fprintf(stderr, "%-44s n=%d  %d x %d: sk_bf16_own_last() = %d, not a configuration of the own path (0 to %d)  FAIL\n", nm, n, rows, n_in, own_last, sk_bf16_own_variants() - 1);
+        ok = 0;
+    }
+    // K0: on the own path, what ran is what the pick names (a wrong or stale configuration fails here instead of being judged by the rule of another one; the rule below still follows what ran)
+    if (want == SK_MMPATH_OWN && own_last != sk_bf16_own_pick(rows, n_in)) {
+        fprintf(stderr, "%-44s n=%d  %d x %d: sk_mm ran configuration %d, the pick names %d  FAIL\n", nm, n, rows, n_in, own_last, sk_bf16_own_pick(rows, n_in));
+        ok = 0;
+    }
     if (switch_on && n >= SK_MM_MIN_N) { // T2: bit-identical to sk_mm_variant (batch default), except a split-K pick of the own path: within the test's 1e-5 (below)
         for (size_t i = 0; i < (size_t)n * rows; i++) y2[i] = NAN;
         sk_mm_variant(T_BF16, rows >= 8 ? sk_mm_default(T_BF16) : 0, w, row_bytes, x, nullptr, nullptr, y2, n_in, rows, n);
         sk_wait();
-        // KO-BF16: on the own path, a split-K configuration (the pick sk_mm makes, read through sk_bf16_own_pick) adds its partial sums in another order: within the kernel tolerance of
-        // sk_mm_variant (report's 1e-5 of the largest value, every token), not bit for bit. Every other configuration of the own path, and every other path, stays bit for bit.
-        const bool split = want == SK_MMPATH_OWN && strncmp(sk_bf16_own_variant_name(sk_bf16_own_pick(rows, n_in)), "splitk", 6) == 0;
+        // KO-BF16: on the own path, a split-K configuration adds its partial sums in another order: within the kernel tolerance of sk_mm_variant (report's 1e-5 of the largest value, every
+        // token), not bit for bit. Every other configuration of the own path, and every other path, stays bit for bit. Which configuration ran is what sk_bf16_own_last() said after the sk_mm
+        // call (KO-BF16-TUNE K0), not what sk_bf16_own_pick says: a pick that differs from what ran cannot hide behind it.
+        const bool split = want == SK_MMPATH_OWN && own_last >= 0 && own_last < sk_bf16_own_variants() && strncmp(sk_bf16_own_variant_name(own_last), "splitk", 6) == 0;
         if (split) {
             std::vector<double> ref2((size_t)n * rows);
             for (size_t i = 0; i < (size_t)n * rows; i++) ref2[i] = y2[i];

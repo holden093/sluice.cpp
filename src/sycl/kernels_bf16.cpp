@@ -57,6 +57,7 @@ struct Scratch {
 };
 Scratch g_pack, g_part;
 bool g_reserved; // sk_bf16_own_reserve was called since the start or the last reset
+int g_last = -1;  // the configuration that the last sk_bf16_own_variant ran (sk_bf16_own_last; KO-BF16-TUNE K0), -1 since the start or the last reset
 
 // The bytes of the split-K partials of configuration v at n inputs (0 when v is not split-K): the one formula of sk_bf16_own_variant and sk_bf16_own_part_bytes.
 size_t part_need_bytes(int v, int n_rows, int n) {
@@ -138,11 +139,17 @@ void sk_bf16_own_variant(int v, const void *w, size_t row_bytes, const float *x,
         die("sycl bf16: %d inputs x %d rows in %u slices need %zu bytes of split-K partials, above the %zu bytes reserved at the start (a caller that the reservation does not cover)", n, n_rows,
             skbf::variant_parts(v), part_need, g_part.reserved);
     uint32_t *bp = static_cast<uint32_t *>(g_reserved ? g_pack.p : g_pack.grow(pack_need));
+    if (part_need > 0) a.part = static_cast<float *>(g_reserved ? g_part.p : g_part.grow(part_need));
+    // the launch guard on both blocks (KO-BF16-TUNE K0): a null or short block stops here with the guard's one line, before the pack and the product are launched
+    sk_guard("bp", bp, pack_need);
+    if (part_need > 0) sk_guard("part", a.part, part_need);
     sk_bf16_pack_into(x, n_in, n, bp);
     a.bp = bp;
-    if (part_need > 0) a.part = static_cast<float *>(g_reserved ? g_part.p : g_part.grow(part_need));
     skbf::run_variant<Ops, BIG>(q, v, a);
+    g_last = v;
 }
+
+int sk_bf16_own_last(void) { return g_last; }
 
 void sk_bf16_own_reset(void) {
     sk_queue().wait();
@@ -151,6 +158,7 @@ void sk_bf16_own_reset(void) {
         s->reserved = 0;
     }
     g_reserved = false;
+    g_last = -1;
 }
 
 } // extern "C"

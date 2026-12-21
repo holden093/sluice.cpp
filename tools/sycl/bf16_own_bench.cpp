@@ -3,7 +3,10 @@
 // Back-to-back time per call (16 calls, one wait, median of 7), TFLOPS from it, and the deviations of each kernel: against a sampled double reference, against the oneMKL result and against the
 // in-house one (bit equality), with the count of non-finite outputs. One COND line first (device, oneMKL, AOT target, SLUICE_NO_ONEMKL, the reference sample), then one RES line a kernel. The
 // deviations are computed in a separate pass after the timed loops of a case (one call each), so they do not change the times. It reports only and enforces no tolerance. Needs a Level Zero GPU.
-// Usage: bf16_own_bench [--shape NAME] [--n N] [--list]
+// KO-BF16-TUNE K0: --rot N starts each case's timed kernel list at position N mod K (K = 2 + the own configurations) and wraps; --reverse runs the shapes in reverse order. y has a guard zone
+// of GUARD_FLOATS floats after the largest output, filled with a NaN pattern before each kernel's timed calls and before its deviation call; guard_hit= on its RES line counts the zone floats
+// that no longer hold the pattern (the larger count of the two). Neither flag changes the deviation pass, which runs in one fixed order.
+// Usage: bf16_own_bench [--shape NAME] [--n N] [--rot N] [--reverse] [--list]
 #include "sycl/sycl_dev.hpp"
 #include "sycl/sycl_kernels.h"
 extern "C" {
@@ -33,6 +36,22 @@ static const Shape SHAPES[] = {
     {"hc_down", 260, 8192, 80},    {"hc_up", 8192, 256, 80},
     {"shexp_gate", 512, 2048, 40}, {"shexp_up", 512, 2048, 40},      {"shexp_down", 2048, 512, 40},
 };
+
+static const size_t GUARD_FLOATS = 4096;      // 16,384 bytes of host-shared memory after each y (bench only)
+static const uint32_t GUARD_BITS = 0x7fe5a5a5u; // a quiet NaN that no kernel writes
+
+static void guard_fill(float *zone) {
+    for (size_t i = 0; i < GUARD_FLOATS; i++) memcpy(zone + i, &GUARD_BITS, 4);
+}
+static size_t guard_count(const float *zone) {
+    size_t hit = 0;
+    for (size_t i = 0; i < GUARD_FLOATS; i++) {
+        uint32_t u;
+        memcpy(&u, zone + i, 4);
+        hit += u != GUARD_BITS;
+    }
+    return hit;
+}
 
 static double now_us() { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -83,24 +102,29 @@ static std::string fmt_dev(double d) {
 
 int main(int argc, char **argv) {
     const char *only = nullptr;
-    int only_n = 0;
+    int only_n = 0, rot = 0;
+    bool reverse = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--shape") && i + 1 < argc) only = argv[++i];
         else if (!strcmp(argv[i], "--n") && i + 1 < argc) only_n = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--rot") && i + 1 < argc && atoi(argv[i + 1]) >= 0) rot = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--reverse")) reverse = true;
         else if (!strcmp(argv[i], "--list")) { for (const Shape &s : SHAPES) printf("%s %d x %d x%d\n", s.name, s.n_rows, s.n_in, s.calls); return 0; }
-        else { fprintf(stderr, "usage: bf16_own_bench [--shape NAME] [--n N] [--list]\n"); return 2; }
+        else { fprintf(stderr, "usage: bf16_own_bench [--shape NAME] [--n N] [--rot N] [--reverse] [--list]\n"); return 2; }
     }
     if (!sy_available()) { fprintf(stderr, "no Level Zero GPU (%s): skipped\n", sy_error()); return 77; }
     unsetenv("SLUICE_BF16_OWN"); // sk_mm below is the path that the engine takes without the switch
     const char *no_mk_env = getenv("SLUICE_NO_ONEMKL");
-    printf("COND device=\"%s\" onemkl_built=%d aot=%s no_onemkl_env=%s ref_sample=\"members m<4, m>=n-4, m%%64==63; rows r<32, r>=rows-32, r%%32==31\"\n", sy_device_name(), sk_have_onemkl() ? 1 : 0,
-           BF16_BENCH_SYCL_TARGET[0] ? BF16_BENCH_SYCL_TARGET : "jit", no_mk_env ? no_mk_env : "unset");
+    printf("COND device=\"%s\" onemkl_built=%d aot=%s no_onemkl_env=%s ref_sample=\"members m<4, m>=n-4, m%%64==63; rows r<32, r>=rows-32, r%%32==31\" rot=%d reverse=%d\n", sy_device_name(),
+           sk_have_onemkl() ? 1 : 0, BF16_BENCH_SYCL_TARGET[0] ? BF16_BENCH_SYCL_TARGET : "jit", no_mk_env ? no_mk_env : "unset", rot, reverse ? 1 : 0);
     fflush(stdout);
-    const int n_own = sk_bf16_own_variants();
-    for (const Shape &s : SHAPES) {
+    const int n_own = sk_bf16_own_variants(), n_kern = 2 + n_own; // the timed list: in-house, sk_mm, own 0 .. n_own-1
+    const int n_shapes = (int)(sizeof SHAPES / sizeof SHAPES[0]);
+    for (int si = 0; si < n_shapes; si++) {
+        const Shape &s = SHAPES[reverse ? n_shapes - 1 - si : si];
         if (only && strcmp(only, s.name)) continue;
         uint16_t *w = (uint16_t *)sy_alloc_shared((size_t)s.n_rows * s.n_in * 2);
-        float *x = (float *)sy_alloc_shared((size_t)s.n_in * 2048 * 4), *y = (float *)sy_alloc_shared((size_t)s.n_rows * 2048 * 4);
+        float *x = (float *)sy_alloc_shared((size_t)s.n_in * 2048 * 4), *y = (float *)sy_alloc_shared(((size_t)s.n_rows * 2048 + GUARD_FLOATS) * 4);
         unsigned seed = 777;
         for (size_t i = 0; i < (size_t)s.n_rows * s.n_in; i++) w[i] = (uint16_t)(((rand_r(&seed) & 1) << 15) | ((117 + rand_r(&seed) % 14) << 7) | (rand_r(&seed) & 0x7f));
         for (size_t i = 0; i < (size_t)s.n_in * 2048; i++) x[i] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * 3.4641f;
@@ -110,12 +134,22 @@ int main(int argc, char **argv) {
             const double flop = 2.0 * s.n_rows * (double)n * s.n_in;
             const size_t rb = (size_t)s.n_in * 2;
             const int pick = sk_bf16_own_pick(s.n_rows, s.n_in);
-            // the timed calls, in this order: in-house, sk_mm, own 0 .. n_own-1
-            const double ih_us = b2b_us([&] { sk_mm_variant(T_BF16, sk_mm_default(T_BF16), w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); });
-            const double mk_us = b2b_us([&] { sk_mm(T_BF16, w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); });
-            const int path = sk_mm_bf16_last();
-            std::vector<double> own_us(n_own);
-            for (int v = 0; v < n_own; v++) own_us[v] = b2b_us([&] { sk_bf16_own_variant(v, w, rb, x, y, s.n_in, s.n_rows, n); });
+            float *const zone = y + (size_t)n * s.n_rows; // the guard zone right after this case's output
+            // the timed calls: in-house (0), sk_mm (1), own 0 .. n_own-1 (2 ..), starting at position rot mod n_kern and wrapping
+            std::vector<double> us(n_kern);
+            std::vector<size_t> hit(n_kern);
+            std::vector<int> order(n_kern);
+            int path = SK_MMPATH_NONE;
+            for (int j = 0; j < n_kern; j++) {
+                const int k = order[j] = (rot + j) % n_kern;
+                guard_fill(zone);
+                if (k == 0) us[k] = b2b_us([&] { sk_mm_variant(T_BF16, sk_mm_default(T_BF16), w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); });
+                else if (k == 1) {
+                    us[k] = b2b_us([&] { sk_mm(T_BF16, w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); });
+                    path = sk_mm_bf16_last();
+                } else us[k] = b2b_us([&] { sk_bf16_own_variant(k - 2, w, rb, x, y, s.n_in, s.n_rows, n); });
+                hit[k] = guard_count(zone);
+            }
 
             // the deviation pass: the sampled double reference on BF16-rounded inputs (as tests/test_sycl_bf16.cpp)
             const size_t out_n = (size_t)n * s.n_rows;
@@ -139,10 +173,12 @@ int main(int argc, char **argv) {
             }
             struct Dev { double ref, mk; int same_mk, same_ih; size_t nonfinite; };
             // one call of a kernel on a NaN-filled output, then its deviation from the reference and the count of non-finite outputs
-            auto measure = [&](auto call, Dev &d) {
+            auto measure = [&](auto call, Dev &d, int k) {
                 for (size_t i = 0; i < out_n; i++) y[i] = NAN;
+                guard_fill(zone);
                 call();
                 sk_wait();
+                hit[k] = std::max(hit[k], guard_count(zone));
                 d.nonfinite = 0;
                 for (size_t i = 0; i < out_n; i++) d.nonfinite += !std::isfinite(y[i]);
                 double dm = 0;
@@ -171,35 +207,38 @@ int main(int argc, char **argv) {
             Dev d_mk, d_ih;
             std::vector<Dev> d_own(n_own);
             // sk_mm first, so that the oneMKL result exists for every comparison after it
-            measure([&] { sk_mm(T_BF16, w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); }, d_mk);
+            measure([&] { sk_mm(T_BF16, w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); }, d_mk, 1);
             if (sk_mm_bf16_last() == SK_MMPATH_ONEMKL) {
                 y_mk.assign(y, y + out_n);
                 have_mk = true;
             }
-            measure([&] { sk_mm_variant(T_BF16, sk_mm_default(T_BF16), w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); }, d_ih);
+            measure([&] { sk_mm_variant(T_BF16, sk_mm_default(T_BF16), w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); }, d_ih, 0);
             against_mk(d_ih);
             y_ih.assign(y, y + out_n);
             for (int v = 0; v < n_own; v++) {
-                measure([&] { sk_bf16_own_variant(v, w, rb, x, y, s.n_in, s.n_rows, n); }, d_own[v]);
+                measure([&] { sk_bf16_own_variant(v, w, rb, x, y, s.n_in, s.n_rows, n); }, d_own[v], 2 + v);
                 against_mk(d_own[v]);
                 d_own[v].same_ih = memcmp(y, y_ih.data(), out_n * 4) == 0;
             }
 
             // the lines, in the order of the timed calls
-            auto line = [&](const char *what, double us, const Dev &d, bool is_mk) {
+            auto line = [&](const char *what, double us, const Dev &d, bool is_mk, size_t guard_hit) {
                 const std::string dmk = is_mk ? "-" : !have_mk ? "na" : fmt_dev(d.mk);
                 const char *smk = is_mk ? "-" : !have_mk ? "na" : d.same_mk ? "1" : "0";
                 const char *sih = d.same_ih < 0 ? "-" : d.same_ih ? "1" : "0";
-                printf("RES shape=%s rows=%d n_in=%d n=%d calls=%d kernel=\"%s\" us=%.1f tflops=%.2f pick=%d path=%s ref_n=%zux%zu dev_ref=%s dev_mk=%s same_mk=%s same_ih=%s nonfinite=%zu\n", s.name,
-                       s.n_rows, s.n_in, n, s.calls, what, us, flop / us * 1e-6, pick, path_name(path), ms.size(), rs.size(), fmt_dev(d.ref).c_str(), dmk.c_str(), smk, sih, d.nonfinite);
+                printf("RES shape=%s rows=%d n_in=%d n=%d calls=%d kernel=\"%s\" us=%.1f tflops=%.2f pick=%d path=%s ref_n=%zux%zu dev_ref=%s dev_mk=%s same_mk=%s same_ih=%s nonfinite=%zu guard_hit=%zu\n",
+                       s.name, s.n_rows, s.n_in, n, s.calls, what, us, flop / us * 1e-6, pick, path_name(path), ms.size(), rs.size(), fmt_dev(d.ref).c_str(), dmk.c_str(), smk, sih, d.nonfinite, guard_hit);
                 fflush(stdout);
             };
-            line("in-house", ih_us, d_ih, false);
-            line(path == SK_MMPATH_ONEMKL ? "onemkl" : "sk_mm (no oneMKL)", mk_us, d_mk, true);
-            for (int v = 0; v < n_own; v++) {
-                char name[96];
-                snprintf(name, sizeof name, "own %d %s%s", v, sk_bf16_own_variant_name(v), v == pick ? " (picked)" : "");
-                line(name, own_us[v], d_own[v], false);
+            for (int k : order) {
+                if (k == 0) line("in-house", us[k], d_ih, false, hit[k]);
+                else if (k == 1) line(path == SK_MMPATH_ONEMKL ? "onemkl" : "sk_mm (no oneMKL)", us[k], d_mk, true, hit[k]);
+                else {
+                    const int v = k - 2;
+                    char name[96];
+                    snprintf(name, sizeof name, "own %d %s%s", v, sk_bf16_own_variant_name(v), v == pick ? " (picked)" : "");
+                    line(name, us[k], d_own[v], false, hit[k]);
+                }
             }
         }
         sy_free(w);
