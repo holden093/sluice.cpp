@@ -106,6 +106,9 @@ void sk_bf16_own_variant(int v, const void *w, size_t row_bytes, const float *x,
 void sk_bf16_own_reset(void);
 // KO-BF16-TUNE K0: the configuration that the last sk_bf16_own_variant call ran (sk_mm's included), -1 if none ran since the start or the last sk_bf16_own_reset.
 int sk_bf16_own_last(void);
+// KO-BF16-TUNE K2: the store that configuration 9 (E5) takes for a weight of n_rows rows and the output y: 1 the matrix unit's block store, 0 the per-lane store (the host rule of
+// kernels_bf16.cpp; it reads n_rows and the address of y only). A y that is not 4-byte aligned dies.
+int sk_bf16_own_e5_block(int n_rows, const float *y);
 // KO-BF16-TUNE F1: the scratch of sk_bf16_own_variant. Bytes of the packed inputs for n inputs of n_in values: ceil(n / 64) * 4 * n_in * 32.
 size_t sk_bf16_own_pack_bytes(int n_in, int n);
 // Bytes of the split-K partial sums of the configuration that sk_bf16_own_pick takes for (n_rows, n_in) at n inputs: parts * n * n_rows * 4, or 0 when it is not split-K.

@@ -2176,7 +2176,7 @@ void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const
     if (type == T_BF16 && v != 0 && sk_bf16_own_on()) {
         g_bf16_last = SK_MMPATH_OWN;
         sk_guard("w", w, row_bytes * static_cast<size_t>(n_rows));
-        // "x" is guarded once, by sk_bf16_pack_into (kernels_pack.cpp), which every sk_bf16_own_variant call runs.
+        // "x" is guarded once, by sk_bf16_pack_into or, for E5, sk_bf16_round_into (kernels_pack.cpp): every sk_bf16_own_variant call runs one of the two.
         sk_guard("y", y, static_cast<size_t>(n) * n_rows * 4);
         sk_bf16_own_variant(sk_bf16_own_pick(n_rows, n_in), w, row_bytes, x, y, n_in, n_rows, n);
         return;

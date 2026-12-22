@@ -6,7 +6,7 @@
 // and sqrt equal the CPU's bit for bit). SYCL_CHECK_TIME=1 times every kernel layout (n = 512 and 2048 and the expert
 // tiles for the batch kernels); SYCL_CHECK_NMAX=n skips sizes above n. Y3a (rmsnorm, ew, conv, gdn, rope, route, combine): SYCL_CHECK_CASE=text
 // runs only kernels whose name contains it, SYCL_CHECK_Y3A_ONLY=1 skips the Y1/Y2 cases. Needs a Level Zero GPU and a model
-// (skips with 77 without). Q4.10k-a: the oneMKL BF16 cases (T1 path and accuracy, T2 the SLUICE_NO_ONEMKL switch, T3 the rounding, T4 determinism); SYCL_CHECK_ONEMKL_ONLY=1 runs them alone,
+// (skips with 77 without). Q4.10k-a: the oneMKL BF16 cases (T1 path and accuracy, T2 the SLUICE_NO_ONEMKL switch, T3 the rounding, T3 own the own path's rounding in every build, T4 determinism); SYCL_CHECK_ONEMKL_ONLY=1 runs them alone,
 // SLUICE_TEST_EXPECT_ONEMKL=1 makes a build without oneMKL fail. Usage: test_sycl_kernels model.gguf
 #include <algorithm>
 #include <functional>
@@ -29,6 +29,7 @@ extern "C" {
 }
 #include "sycl/sycl_kernels.h"
 #include "sycl/sycl_mem.h"
+#include "sycl/sycl_pack.h"
 #include "lowiq_shapes.h" // Q4.12k-b1 round 3: the check_lowiq shapes and their rule
 
 struct check_diff { double max_abs, max_ref; };
@@ -1263,6 +1264,34 @@ static int check_bf16_onemkl(const bigbufs &) {
             }
         }
         fprintf(stderr, "%-44s %zu values (edge cases and random bits), device rounding differing from the CPU's: %ld  %s\n", "onemkl T3 rounding", cnt, bad, bad ? "FAIL" : "ok");
+        ok &= bad == 0;
+        sy_free(x);
+        sy_free(out);
+    }
+    // T3 own (KO-BF16-TUNE K2): the rounding of the own path's E5 (sk_bf16_round_into, the pack's own rounding, src/sycl/kernels_pack.cpp) equals the CPU's f32_to_bf16 bit for bit on the same 25
+    // edge patterns and random bits as T3 (65,536 values, 1,024 inputs of 64). It does not need oneMKL and runs in every build.
+    {
+        std::vector<uint32_t> bits = {0x3f808000u, 0x3f818000u, 0x3f808001u, 0x3f817fffu, 0xbf808000u, 0xbf818000u, 0x3fff8000u, 0x3fffffffu, 0x7f7f8000u, 0x7f7fffffu, 0xff7fffffu, 0x00000001u, 0x00008000u, 0x00018000u,
+                                      0x007fffffu, 0x80008000u, 0x00000000u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7f800001u, 0xffffffffu, 0xff800001u, 0x7fbfffffu};
+        unsigned seed = 99;
+        while (bits.size() < 65536) bits.push_back((uint32_t)rand_r(&seed) ^ ((uint32_t)rand_r(&seed) << 16));
+        const size_t cnt = bits.size();
+        float *x = (float *)sy_alloc_shared(cnt * 4);
+        uint16_t *out = (uint16_t *)sy_alloc_shared(cnt * 2);
+        memcpy(x, bits.data(), cnt * 4);
+        for (size_t i = 0; i < cnt; i++) out[i] = 0x5a5a;
+        sk_bf16_round_into(x, 64, (int)(cnt / 64), out);
+        sk_wait();
+        std::vector<uint16_t> cpu(cnt);
+        quant_input(T_BF16, x, cpu.data(), (int)cnt);
+        long bad = 0;
+        for (size_t i = 0; i < cnt; i++) {
+            if (out[i] != cpu[i]) {
+                if (bad < 4) fprintf(stderr, "  T3 own: %08x -> device %04x, cpu %04x\n", bits[i], out[i], cpu[i]);
+                bad++;
+            }
+        }
+        fprintf(stderr, "%-44s %zu values (edge cases and random bits), device rounding differing from the CPU's: %ld  %s\n", "own T3 rounding (sk_bf16_round_into)", cnt, bad, bad ? "FAIL" : "ok");
         ok &= bad == 0;
         sy_free(x);
         sy_free(out);

@@ -1,6 +1,7 @@
 #pragma once
 // KO-BF16: sluice's own BF16 GEMM for the large prompt products (the shapes that oneMKL takes: docs/dev/sycl-kernels.md, "Our own BF16 kernels"), as templates over the queue.
-//   y[n][n_rows] = round_bf16(x[n][n_in]) . w[n_rows][n_in]^T,  w BF16 rows row_bytes apart, x rounded and packed by sk_bf16_pack_into (the matrix unit's B layout of pack_bf16).
+//   y[n][n_rows] = round_bf16(x[n][n_in]) . w[n_rows][n_in]^T,  w BF16 rows row_bytes apart, x rounded and packed by sk_bf16_pack_into (the matrix unit's B layout of pack_bf16); for E5
+//   (configurations 9 and 10) x rounded by sk_bf16_round_into instead, row-major [n][n_in], and the operands swapped.
 // The templates take the matrix operations as a parameter: XmxOps is joint_matrix (the engine), EmuOps the same operand layouts and indexing in plain loops, for a device without a matrix
 // engine (tests/test_sycl_bf16.cpp on the OpenCL CPU device). One table of configurations, run_variant, serves both, so the test runs the very instantiations' parameters.
 //
@@ -23,7 +24,7 @@ constexpr uint32_t TILE = 64; // members of a packed tile (SK_TILE); a tile is 4
 struct Args {
     const uint8_t *w;    // BF16 rows
     size_t row_bytes;
-    const uint32_t *bp;  // the packed inputs, device memory
+    const uint32_t *bp;  // the packed inputs, device memory (E5: the inputs rounded to BF16, row-major [n][n_in], 2 bytes a value)
     float *y;            // [n][n_rows]
     float *part;         // split-K: [S][n][n_rows]
     uint32_t n_in, n_rows, n;
@@ -41,6 +42,12 @@ struct XmxOps {
     static void load_b_local(sycl::sub_group sg, B &b, const bf *p) { mxe::joint_matrix_load(sg, b, lp(p), 32); }
     static void mad(sycl::sub_group sg, C &c, A &a, B &b) { mxe::joint_matrix_mad(sg, c, a, b, c); }
     static void store_c_local(sycl::sub_group sg, C &c, float *p) { mxe::joint_matrix_store(sg, c, lp(p), 16, mxe::layout::row_major); } // row r at p + 16 r
+    // E5 (KO-BF16-TUNE K2): B in col_major, 16 values x 16 rows of the weights (element (k, j) at p[j * stride + k]); the accumulator stored row-major to global memory (row r at p + stride r),
+    // which the device does right only for the strides and bases of the host rule (kernels_bf16.cpp, e5_block_ok)
+    using Bc = mxe::joint_matrix<sycl::sub_group, bf, mxe::use::b, 16, 16, mxe::layout::col_major>;
+    static void load_bc(sycl::sub_group sg, Bc &b, const bf *p, size_t stride) { mxe::joint_matrix_load(sg, b, gp(p), stride); }
+    static void mad(sycl::sub_group sg, C &c, A &a, Bc &b) { mxe::joint_matrix_mad(sg, c, a, b, c); }
+    static void store_c(sycl::sub_group sg, C &c, float *p, size_t stride) { mxe::joint_matrix_store(sg, c, gp(p), stride, mxe::layout::row_major); }
     static void get(sycl::sub_group sg, C &c, float *v) {
         auto wi = sycl::ext::oneapi::detail::get_wi_data(sg, c);
         for (int e = 0; e < 8; e++) v[e] = static_cast<float>(wi[e]);
@@ -78,6 +85,16 @@ struct EmuOps {
     static void store_c_local(sycl::sub_group sg, C &c, float *p) { // as XmxOps: row-major, row r at p + 16 r; the lane writes its column
         const uint32_t lane = sg.get_local_linear_id();
         for (int r = 0; r < 8; r++) p[r * 16 + lane] = c.v[r];
+    }
+    // E5: col_major B, element (k, j) at p[j * stride + k]; lane L holds column L, its 16 k values (the form of B above, so mad serves both)
+    using Bc = B;
+    static void load_bc(sycl::sub_group sg, Bc &b, const bf *p, size_t stride) {
+        const uint32_t lane = sg.get_local_linear_id();
+        for (int k = 0; k < 16; k++) b.v[k] = static_cast<float>(p[static_cast<size_t>(lane) * stride + k]);
+    }
+    static void store_c(sycl::sub_group sg, C &c, float *p, size_t stride) { // row-major to global memory, row r at p + stride r; the lane writes its column (always right: plain stores)
+        const uint32_t lane = sg.get_local_linear_id();
+        for (int r = 0; r < 8; r++) p[static_cast<size_t>(r) * stride + lane] = c.v[r];
     }
     static void prefetch_a(sycl::sub_group, const bf *, size_t) {}
 };
@@ -226,6 +243,61 @@ template <class Ops, int TM, int TN, int GRF> sycl::event gemm_e3(sycl::queue &q
     });
 }
 
+// E5 (KO-BF16-TUNE K2): the operands swapped. A = the inputs rounded to BF16 (a.bp: row-major [n][n_in], from sk_bf16_round_into), 8 inputs x 16 values a tile; B = the weights in col_major,
+// 16 values x 16 rows (element (k, j) = w[r0 + j][k0 + k]); C = 8 inputs x 16 rows, which is y's own layout. A sub-group takes 4 tiles of 8 inputs and 4 blocks of 16 rows (32 inputs x 64 rows,
+// 16 accumulators), input tiles shifted back to end at n - 8 and row blocks at n_rows - 16 (the overlaps write the same values again), so it needs n >= 8 and n_rows >= 16 (the caller runs E3
+// below). S = 1, no local memory, no barrier. Store: BLOCK, the row-major block store of each tile (stride n_rows), which the device does right only where the host's rule allows it
+// (kernels_bf16.cpp, e5_block_ok: the probe matrix of KO-BF16-TUNE T2); else per lane: lane l writes row r0 + l of the tile, its 8 values = inputs m0 .. m0 + 7. Each output adds its products
+// in increasing k, one 16-value matrix step after the other, as gemm_direct: bit for bit its result.
+template <class Ops, int GRF, bool BLOCK> sycl::event gemm_e5(sycl::queue &q, const Args &a) {
+    constexpr int TM = 4, TN = 4;
+    const Args ar = a;
+    const uint32_t n_rg = (a.n_rows + 16 * TN - 1) / (16 * TN), n_ig = (a.n + 8 * TM - 1) / (8 * TM);
+    return q.submit([&](sycl::handler &h) {
+        const sycl::nd_range<2> range({n_rg, static_cast<size_t>(n_ig) * 16}, {1, 16});
+        launch<GRF>(h, range, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+            sycl::sub_group sg = it.get_sub_group();
+            const uint32_t lane = sg.get_local_linear_id();
+            const uint32_t rg = static_cast<uint32_t>(it.get_group(0)), ig = static_cast<uint32_t>(it.get_group(1));
+            const uint32_t n_in = ar.n_in, n_rows = ar.n_rows, n = ar.n;
+            const size_t ws = ar.row_bytes / 2;
+            const bf *wb = reinterpret_cast<const bf *>(ar.w), *xb = reinterpret_cast<const bf *>(ar.bp);
+            const auto in_of = [&](int i) { return sycl::min(ig * 8 * TM + i * 8, n - 8); };
+            const auto row_of = [&](int j) { return sycl::min(rg * 16 * TN + j * 16, n_rows - 16); };
+            typename Ops::C acc[TM][TN];
+            _Pragma("unroll")
+            for (int i = 0; i < TM; i++)
+                _Pragma("unroll")
+                for (int j = 0; j < TN; j++) Ops::zero(sg, acc[i][j]);
+            for (uint32_t k0 = 0; k0 < n_in; k0 += 16) {
+                typename Ops::Bc b[TN];
+                _Pragma("unroll")
+                for (int j = 0; j < TN; j++) Ops::load_bc(sg, b[j], wb + static_cast<size_t>(row_of(j)) * ws + k0, ws);
+                _Pragma("unroll")
+                for (int i = 0; i < TM; i++) {
+                    typename Ops::A am;
+                    Ops::load_a(sg, am, xb + static_cast<size_t>(in_of(i)) * n_in + k0, n_in);
+                    _Pragma("unroll")
+                    for (int j = 0; j < TN; j++) Ops::mad(sg, acc[i][j], am, b[j]);
+                }
+            }
+            _Pragma("unroll")
+            for (int i = 0; i < TM; i++)
+                _Pragma("unroll")
+                for (int j = 0; j < TN; j++) {
+                    float *t = ar.y + static_cast<size_t>(in_of(i)) * n_rows + row_of(j);
+                    if constexpr (BLOCK) Ops::store_c(sg, acc[i][j], t, n_rows);
+                    else {
+                        float v[8];
+                        Ops::get(sg, acc[i][j], v);
+                        _Pragma("unroll")
+                        for (int e = 0; e < 8; e++) t[static_cast<size_t>(e) * n_rows + lane] = v[e];
+                    }
+                }
+        });
+    });
+}
+
 // The split-K partials added in slice order.
 inline void reduce_parts(sycl::queue &q, const Args &a, uint32_t S) {
     const Args ar = a;
@@ -324,11 +396,11 @@ template <class Ops, int TM, int TN, int W, int KB, int GRF> sycl::event gemm_sl
 }
 
 // The configurations. parts(v) > 1: split-K with that many slices, which needs a.part of parts * n * n_rows floats.
-constexpr int N_VARIANTS = 9;
+constexpr int N_VARIANTS = 11;
 inline const char *variant_name(int v) {
     static const char *const names[N_VARIANTS] = {"direct 2x4", "direct 4x4 grf256", "direct 2x8 grf256", "direct 4x4 grf256 prefetch",
                                                   "slm 4x4 w4 kb64 grf256", "slm 4x4 w4 kb128 grf256", "splitk4 4x4 grf256", "splitk8 4x4 grf256",
-                                                  "e3 4x4 grf256"};
+                                                  "e3 4x4 grf256", "e5 swapped 4x4 grf256", "e5 swapped lane 4x4 grf256"};
     return names[v];
 }
 inline uint32_t variant_parts(int v) { return v == 6 ? 4u : v == 7 ? 8u : 1u; }
@@ -344,17 +416,22 @@ template <class Ops, bool BIG> void run_variant(sycl::queue &q, int v, const Arg
         case 4: gemm_slm<Ops, 4, 4, 4, 64, G>(q, a); break;
         case 5: gemm_slm<Ops, 4, 4, 4, 128, G>(q, a); break;
         case 8: gemm_e3<Ops, 4, 4, G>(q, a); break;
+        case 9: gemm_e5<Ops, G, true>(q, a); break;   // the block store: only where the caller's host rule allows it (sk_bf16_own_variant)
+        case 10: gemm_e5<Ops, G, false>(q, a); break; // the per-lane store
         default: gemm_direct<Ops, 4, 4, G, 0>(q, a, variant_parts(v)); reduce_parts(q, a, variant_parts(v)); break; // 6 and 7: split-K
     }
 }
 
-// Which configuration a shape takes. It reads the weight's shape only, never the batch. The two split-K branches are still the starting rule from the shapes' classes; the direct shapes take
-// E3 since KO-BF16-TUNE K1 (measured in its T2: never slower than configuration 1 on any shape and number of inputs, and bit for bit its result).
+// Which configuration a shape takes. It reads the weight's shape only, never the batch. The two split-K branches are still the starting rule from the shapes' classes. Weights of 256 values a
+// row or fewer take E5 since KO-BF16-TUNE K2 (from its T2 and T3 on hc_up, 8192 x 256; E5 was slower than the pick on every measured key with 2,048 values a row or more); E5's limit of 16
+// rows always holds there, because every weight of 64 rows or fewer takes the first split-K branch. The other direct shapes take E3 since K1 (measured in its T2: never slower than
+// configuration 1 on any shape and number of inputs, and bit for bit its result).
 // It names only kernels that the lnl_m compiler keeps in registers: "direct 2x8" and the two local-memory kernels still hold 64 bytes a lane in memory (zeInfo private_space).
 inline int pick(uint32_t n_rows, uint32_t n_in) {
     if (n_rows <= 64) return 7;                        // DeltaNet alpha / beta (32 rows): too few row groups for the threads without split-K
     if (n_in >= 4096 && n_rows <= 512) return 6;       // tall and skinny (hc_down, 260 x 8192): split-K
-    return 8;                                          // everything else (wqkv, wq, ssm_out, wo, hc_up, the shared expert): E3
+    if (n_in <= 256) return 9;                         // hc_up (8192 x 256): E5, the operands swapped
+    return 8;                                          // everything else (wqkv, wq, ssm_out, wo, the shared expert): E3
 }
 
 } // namespace skbf

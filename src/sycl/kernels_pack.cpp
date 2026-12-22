@@ -85,6 +85,15 @@ void sk_bf16_pack_into(const float *x, int n_in, int n, uint32_t *bp) {
     });
 }
 
+// KO-BF16-TUNE K2: x [n][n_in] rounded to BF16 by the pack's rounding (bf_round above), row-major [n][n_in], 2 bytes a value: the A operand of the own path's E5. One work-item a value.
+void sk_bf16_round_into(const float *x, int n_in, int n, uint16_t *dst) {
+    sk_enter("sk_bf16_round_into");
+    if (n_in <= 0 || n <= 0) die("sycl kernels: BF16 rounding of %d inputs of %d values", n, n_in);
+    const size_t count = static_cast<size_t>(n) * static_cast<size_t>(n_in);
+    sk_guard("x", x, count * 4);
+    Q().parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) { dst[i] = static_cast<uint16_t>(sycl::bit_cast<uint32_t>(bf_round(x[i])) >> 16); });
+}
+
 sk_bfpack sk_bf16_pack_stage(const float *x, int n_in, int n) {
     sk_enter("sk_bf16_pack_stage");
     if (n_in % 64 != 0 || n <= 0) die("sycl kernels: BF16 pack of %d inputs of %d values", n, n_in);

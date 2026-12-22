@@ -25,6 +25,8 @@ typedef struct sk_bfpack {
 sk_bfpack sk_bf16_pack_stage(const float *x, int n_in, int n);
 // The same packed form into the caller's device buffer of ((n + 63) / 64) * 4 * n_in * 32 bytes (KO-BF16's own scratch: it leaves the stage and its handles alone).
 void sk_bf16_pack_into(const float *x, int n_in, int n, uint32_t *bp);
+// KO-BF16-TUNE K2: x [n][n_in] rounded to BF16 as the pack rounds it (round to nearest even, ggml's NaN rule), row-major into the caller's device buffer of n * n_in * 2 bytes (the own path's E5).
+void sk_bf16_round_into(const float *x, int n_in, int n, uint16_t *dst);
 // y[t][row] = BF16 weight row . packed input t, as sk_mm for a BF16 matrix with n_rows >= 8 and n >= SK_MM_MIN_N members.
 void sk_mm_bf16_pk(const sk_bfpack *pk, const void *w, size_t row_bytes, float *y, int n_in, int n_rows, int n);
 // The same for two matrices with the same row length (row_bytes) and input: y0 [n][rows0], y1 [n][rows1], one launch.

@@ -76,12 +76,15 @@ static void check_last(const char *where, int n_rows, int n_in, int n, int want)
     if (got != want) { printf("FAIL last: %s, %d x %d, %d inputs: sk_bf16_own_last() = %d, want %d\n", where, n_rows, n_in, n, got, want); failed++; }
 }
 
+// KO-BF16-TUNE K2: E5 (configurations 9 and 10) needs 16 rows or more and 8 inputs or more; below, a direct call runs E3 (configuration 8) and sk_bf16_own_last() names 8
+static int ran(int v, int n_rows, int n) { return (v == 9 || v == 10) && (n_rows < 16 || n < 8) ? 8 : v; }
+
 // max |y - ref| / max |ref| over the sampled outputs; also every output must have been written (NaN otherwise) and the guard untouched
 static double run_check(Problem &p, int v, std::vector<float> *out) {
     for (size_t i = 0; i < (size_t)p.n * p.n_rows + GUARD; i++) p.y[i] = NAN;
     sk_bf16_own_variant(v, p.w, (size_t)p.n_in * 2, p.x, p.y, p.n_in, p.n_rows, p.n);
     sk_wait();
-    check_last("after sk_bf16_own_variant", p.n_rows, p.n_in, p.n, v);
+    check_last("after sk_bf16_own_variant", p.n_rows, p.n_in, p.n, ran(v, p.n_rows, p.n));
     double dmax = 0, rmax = 0;
     size_t unwritten = 0, over = 0;
     for (size_t i = 0; i < (size_t)p.n * p.n_rows; i++) {
@@ -163,7 +166,7 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < (size_t)n0 * p.n_rows; i++) p.y[i] = NAN;
                 sk_bf16_own_variant(v, p.w, (size_t)p.n_in * 2, p.x, p.y, p.n_in, p.n_rows, n0);
                 sk_wait();
-                check_last("after the batch-invariance call", p.n_rows, p.n_in, n0, v);
+                check_last("after the batch-invariance call", p.n_rows, p.n_in, n0, ran(v, p.n_rows, n0));
                 p.n = full;
                 if (memcmp(p.y, y.data(), (size_t)n0 * p.n_rows * 4) != 0) { ok = false; why = " (the first 64 members differ between a batch of 64 and the whole batch)"; }
             }
@@ -301,9 +304,11 @@ int main(int argc, char **argv) {
     }
     for (Problem &p : kept) drop(p);
     // the picking rule on the engine's shapes
-    // (KO-BF16-TUNE K1: the direct shapes take E3, configuration 8; the split-K picks are unchanged)
-    const struct { int rows, n_in; const char *want; } picks[] = {{32, 2048, "splitk8 4x4 grf256"}, {260, 8192, "splitk4 4x4 grf256"}, {8192, 256, "e3 4x4 grf256"}, {2048, 512, "e3 4x4 grf256"},
-                                                                  {8192, 2048, "e3 4x4 grf256"}, {2048, 4096, "e3 4x4 grf256"}, {512, 2048, "e3 4x4 grf256"}};
+    // (KO-BF16-TUNE K1: the direct shapes take E3, configuration 8; the split-K picks are unchanged. K2: after the split-K branches, 256 values a row or fewer take E5, configuration 9:
+    // 8192 x 256 (hc_up); the boundaries of the rows (64 rows or fewer take the first split-K branch, so E5 never sees fewer than 65) and of n_in (256 against 320))
+    const char *const E5 = "e5 swapped 4x4 grf256", *const E3 = "e3 4x4 grf256", *const SK8 = "splitk8 4x4 grf256";
+    const struct { int rows, n_in; const char *want; } picks[] = {{32, 2048, SK8}, {260, 8192, "splitk4 4x4 grf256"}, {8192, 256, E5}, {2048, 512, E3}, {8192, 2048, E3}, {2048, 4096, E3},
+                                                                  {512, 2048, E3}, {100, 192, E5}, {8, 64, SK8}, {64, 256, SK8}, {65, 256, E5}, {2048, 256, E5}, {2048, 320, E3}};
     for (const auto &c : picks)
         if (strcmp(sk_bf16_own_variant_name(sk_bf16_own_pick(c.rows, c.n_in)), c.want)) { printf("FAIL pick %d x %d: '%s', want '%s'\n", c.rows, c.n_in, sk_bf16_own_variant_name(sk_bf16_own_pick(c.rows, c.n_in)), c.want); failed++; }
     // KO-BF16-TUNE K1: E3 (configuration 8) writes y two rows a lane, as one float2 only where that address is 8-byte aligned, so its store depends on where y lies. For 16, 20 and 24 rows (fewer
@@ -355,6 +360,88 @@ int main(int argc, char **argv) {
             sy_free(buf);
             drop(p);
         }
+    }
+    // KO-BF16-TUNE K2 (c): E5's store. Configuration 9 writes y with the matrix unit's row-major block store only where the host rule (sk_bf16_own_e5_block) says the device's store is right
+    // for that stride and every tile base (the probe matrix of KO-BF16-TUNE T2: a wrong block store silently drops the last columns of each row), else per lane; configuration 10 always per
+    // lane. For each row count, 64 values and 70 inputs (a tail and a shifted-back input tile), y placed 0 to 15 floats past a 64-byte boundary: configurations 9 and 10 bit for bit configuration
+    // 1's at the same y, every output of every row written, the 16 floats before y and the GUARD floats after it untouched; and sk_bf16_own_e5_block(rows, y) as the table says.
+    // The expected values are data, written from the T2 table and its gcd rule, not computed by the function under test: bit `off` of block[] = 1 when the block store is taken at y `off`
+    // floats past a 64-byte boundary (16 rows: only at 0; 20: never; 24: at 0 and 8; 32, 260 and 8192: always).
+    {
+        const struct { int rows; unsigned block; } cells[] = {{16, 0x0001u}, {20, 0x0000u}, {24, 0x0101u}, {32, 0xffffu}, {260, 0xffffu}, {8192, 0xffffu}};
+        float *al = (float *)sy_alloc_shared(256);
+        float *a64 = (float *)(((uintptr_t)al + 63) & ~(uintptr_t)63);
+        const struct { int rows, want; } named[] = {{8192, 1}, {520, 0}, {17, 0}}; // y 64-byte aligned: 8192 is verified; 520 is not in the table; 17 is in it with no correct offset
+        for (const auto &c : named)
+            if (sk_bf16_own_e5_block(c.rows, a64) != c.want) { printf("FAIL e5 store rule: %d rows, y 64-byte aligned: sk_bf16_own_e5_block = %d, want %d\n", c.rows, sk_bf16_own_e5_block(c.rows, a64), c.want); failed++; }
+        sy_free(al);
+        for (const auto &c : cells) {
+            const int rows = c.rows;
+            Problem p = make(rows, 64, 70, 700u + (unsigned)rows);
+            const size_t total = (size_t)p.n * rows, cap = 16 + 16 + total + GUARD + 16;
+            float *buf = (float *)sy_alloc_shared(cap * 4);
+            float *base = (float *)(((uintptr_t)buf + 63) & ~(uintptr_t)63) + 16; // a 64-byte boundary with 16 floats before it inside buf
+            int bad = 0, blocks = 0;
+            for (int off = 0; off < 16; off++) {
+                float *y = base + off;
+                const int want_block = (int)((c.block >> off) & 1u);
+                const int got_block = sk_bf16_own_e5_block(rows, y);
+                blocks += got_block;
+                if (got_block != want_block) {
+                    printf("FAIL e5 store rule: %d rows, y %d floats past a 64-byte boundary: sk_bf16_own_e5_block = %d, want %d\n", rows, off, got_block, want_block);
+                    failed++;
+                    bad++;
+                }
+                std::vector<float> got[3];
+                const int vs[3] = {1, 9, 10};
+                for (int t = 0; t < 3; t++) {
+                    for (size_t i = 0; i < cap; i++) buf[i] = NAN;
+                    sk_bf16_own_variant(vs[t], p.w, (size_t)p.n_in * 2, p.x, y, p.n_in, rows, p.n);
+                    sk_wait();
+                    check_last("after an E5 store-rule product", rows, p.n_in, p.n, vs[t]);
+                    size_t unwritten = 0, touched = 0;
+                    double dmax = 0, rmax = 0;
+                    for (size_t i = 0; i < total; i++) {
+                        if (std::isnan(y[i])) unwritten++;
+                        if (std::isnan(p.ref[i])) continue;
+                        rmax = std::max(rmax, fabs(p.ref[i]));
+                        dmax = std::max(dmax, fabs((double)y[i] - p.ref[i]));
+                    }
+                    for (float *q = buf; q < y; q++) touched += !std::isnan(*q);
+                    for (int i = 0; i < GUARD; i++) touched += !std::isnan(y[total + i]);
+                    got[t].assign(y, y + total);
+                    if (unwritten || touched || !(dmax / rmax <= 1e-5)) {
+                        printf("FAIL e5 store: %d x 64, %d inputs, configuration %d, y %d floats past a 64-byte boundary: %zu outputs unwritten, %zu floats written outside y, max diff / max %g\n", rows,
+                               p.n, vs[t], off, unwritten, touched, dmax / rmax);
+                        failed++;
+                        bad++;
+                    }
+                }
+                for (int t = 1; t < 3; t++)
+                    if (memcmp(got[0].data(), got[t].data(), total * 4) != 0) {
+                        printf("FAIL e5 store: %d x 64, %d inputs, y %d floats past a 64-byte boundary: configuration %d's bits differ from configuration 1's\n", rows, p.n, off, vs[t]);
+                        failed++;
+                        bad++;
+                    }
+            }
+            printf("e5 store: %d x 64, %d inputs, y 0 to 15 floats past a 64-byte boundary: configurations 1, 9 and 10 checked, block store at %d of 16 offsets, %d failures\n", rows, p.n, blocks, bad);
+            sy_free(buf);
+            drop(p);
+        }
+    }
+    // KO-BF16-TUNE K2 (d): E5 with few inputs. A 32 x 64 weight at n = 1, 7, 8 and 9: configurations 9 and 10 within 1e-5, bit for bit configuration 1, and below 8 inputs they run E3 (sk_bf16_own_last
+    // names 8, run_check checks it).
+    for (int n : {1, 7, 8, 9}) {
+        Problem p = make(32, 64, n, 900u + (unsigned)n);
+        std::vector<float> y1, y9, y10;
+        const double r1 = run_check(p, 1, &y1), r9 = run_check(p, 9, &y9), r10 = run_check(p, 10, &y10);
+        const bool same = memcmp(y1.data(), y9.data(), y1.size() * 4) == 0 && memcmp(y1.data(), y10.data(), y1.size() * 4) == 0;
+        if (!(r1 <= 1e-5) || !(r9 <= 1e-5) || !(r10 <= 1e-5) || !same) {
+            printf("FAIL e5 small n: 32 x 64, %d inputs: max diff / max %g (1), %g (9), %g (10), bits of 9 and 10 equal to 1's: %s\n", n, r1, r9, r10, same ? "yes" : "no");
+            failed++;
+        }
+        printf("e5 small n: 32 x 64, %d inputs: configurations 9 and 10 ran %d and %d\n", n, ran(9, 32, n), ran(10, 32, n));
+        drop(p);
     }
     // the switch: off by default; on, sk_mm sends a large BF16 product to these kernels
     unsetenv("SLUICE_BF16_OWN");
