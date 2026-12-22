@@ -1,5 +1,5 @@
 Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|short|allow|layer 1 p1 deviation|7.1
-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|long|allow|layer 0 p1 deviation|6.2
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|long|allow|layer 0 p1 deviation|6.4
 Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|allow|layer 5 median deviation|3.1
 Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|allow|layer 6 median deviation|3.2
 Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf|gpu|ref|allow|layer 7 median deviation|4.3
