@@ -40,6 +40,7 @@ struct XmxOps {
     static void load_b(sycl::sub_group sg, B &b, const bf *p) { mxe::joint_matrix_load(sg, b, gp(p), 32); }
     static void load_b_local(sycl::sub_group sg, B &b, const bf *p) { mxe::joint_matrix_load(sg, b, lp(p), 32); }
     static void mad(sycl::sub_group sg, C &c, A &a, B &b) { mxe::joint_matrix_mad(sg, c, a, b, c); }
+    static void store_c_local(sycl::sub_group sg, C &c, float *p) { mxe::joint_matrix_store(sg, c, lp(p), 16, mxe::layout::row_major); } // row r at p + 16 r
     static void get(sycl::sub_group sg, C &c, float *v) {
         auto wi = sycl::ext::oneapi::detail::get_wi_data(sg, c);
         for (int e = 0; e < 8; e++) v[e] = static_cast<float>(wi[e]);
@@ -74,6 +75,10 @@ struct EmuOps {
         }
     }
     static void get(sycl::sub_group, C &c, float *v) { for (int e = 0; e < 8; e++) v[e] = c.v[e]; }
+    static void store_c_local(sycl::sub_group sg, C &c, float *p) { // as XmxOps: row-major, row r at p + 16 r; the lane writes its column
+        const uint32_t lane = sg.get_local_linear_id();
+        for (int r = 0; r < 8; r++) p[r * 16 + lane] = c.v[r];
+    }
     static void prefetch_a(sycl::sub_group, const bf *, size_t) {}
 };
 
@@ -145,6 +150,77 @@ template <class Ops, int TM, int TN, int GRF, int PF> sycl::event gemm_direct(sy
                     Ops::get(sg, acc[i][j], v);
                     store_col(out + static_cast<size_t>(col) * n_rows + row_of(i), v);
                 }
+            }
+        });
+    });
+}
+
+// E3 (KO-BF16-TUNE K1): gemm_direct's tile and K loop at S = 1, with the accumulators written to y through local memory. Per block j: the TM accumulators stored row_major into a local buffer
+// of 8*TM x 16 floats (tile i at rows 8i .. 8i+7), a sub-group barrier, then for each of the block's 16 inputs c (skipped, uniformly, past n) the 16 lanes write column c's 8*TM rows: lane l rows
+// l*RPL .. l*RPL+RPL-1 (RPL = TM/2; at TM = 4 rows 2l and 2l+1, as one float2 when 8-byte aligned), so one store instruction writes one column's 8*TM contiguous floats (shifted-back tiles aside);
+// a barrier before the next block. Local memory 8*TM*16*4 bytes a work-group (2048 at TM = 4). The same additions in the same order as gemm_direct: bit for bit its result.
+template <class Ops, int TM, int TN, int GRF> sycl::event gemm_e3(sycl::queue &q, const Args &a) {
+    static_assert(TM % 2 == 0, "16 lanes share 8*TM rows");
+    constexpr int RPL = TM / 2;
+    const Args ar = a;
+    const uint32_t n_rg = (a.n_rows + 8 * TM - 1) / (8 * TM), n_mg = (a.n + 16 * TN - 1) / (16 * TN);
+    const uint32_t n_blk = 4 * ((a.n + TILE - 1) / TILE);
+    return q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<float, 1> lc(sycl::range<1>(8 * TM * 16), h);
+        const sycl::nd_range<2> range({n_rg, static_cast<size_t>(n_mg) * 16}, {1, 16});
+        launch<GRF>(h, range, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+            sycl::sub_group sg = it.get_sub_group();
+            const uint32_t lane = sg.get_local_linear_id();
+            const uint32_t rg = static_cast<uint32_t>(it.get_group(0)), mg = static_cast<uint32_t>(it.get_group(1));
+            const uint32_t n_in = ar.n_in, n_rows = ar.n_rows, kp = n_in / 2;
+            const size_t ws = ar.row_bytes / 2;
+            const bf *wb = reinterpret_cast<const bf *>(ar.w), *bb = reinterpret_cast<const bf *>(ar.bp);
+            float *slm = lc.template get_multi_ptr<sycl::access::decorated::no>().get();
+            const auto row_of = [&](int i) { return sycl::min(rg * 8 * TM + i * 8, n_rows - 8); };
+            const auto blk_of = [&](int j) { return sycl::min(mg * TN + j, n_blk - 1); };
+            typename Ops::C acc[TM][TN];
+            _Pragma("unroll")
+            for (int i = 0; i < TM; i++)
+                _Pragma("unroll")
+                for (int j = 0; j < TN; j++) Ops::zero(sg, acc[i][j]);
+            for (uint32_t k0 = 0; k0 < n_in; k0 += 16) {
+                typename Ops::B b[TN];
+                _Pragma("unroll")
+                for (int j = 0; j < TN; j++) Ops::load_b(sg, b[j], bb + (static_cast<size_t>(blk_of(j)) * kp + k0 / 2) * 32);
+                _Pragma("unroll")
+                for (int i = 0; i < TM; i++) {
+                    typename Ops::A am;
+                    Ops::load_a(sg, am, wb + static_cast<size_t>(row_of(i)) * ws + k0, ws);
+                    _Pragma("unroll")
+                    for (int j = 0; j < TN; j++) Ops::mad(sg, acc[i][j], am, b[j]);
+                }
+            }
+            float *out = ar.y;
+            _Pragma("unroll")
+            for (int j = 0; j < TN; j++) {
+                const uint32_t col0 = (mg * TN + j) * 16;
+                if (col0 >= ar.n) break; // uniform over the sub-group; later blocks are past n too
+                _Pragma("unroll")
+                for (int i = 0; i < TM; i++) Ops::store_c_local(sg, acc[i][j], slm + 8 * i * 16);
+                sycl::group_barrier(sg);
+                for (uint32_t c = 0; c < 16; c++) {
+                    if (col0 + c >= ar.n) break; // uniform
+                    float *yc = out + static_cast<size_t>(col0 + c) * n_rows;
+                    if constexpr (RPL == 2) {
+                        const uint32_t r = 2 * lane;
+                        float *p = yc + row_of(static_cast<int>(r / 8)) + r % 8;
+                        const float v0 = slm[r * 16 + c], v1 = slm[(r + 1) * 16 + c];
+                        if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0) *reinterpret_cast<sycl::float2 *>(p) = sycl::float2(v0, v1);
+                        else { p[0] = v0; p[1] = v1; }
+                    } else {
+                        _Pragma("unroll")
+                        for (int e = 0; e < RPL; e++) {
+                            const uint32_t r = lane * RPL + e;
+                            yc[row_of(static_cast<int>(r / 8)) + r % 8] = slm[r * 16 + c];
+                        }
+                    }
+                }
+                sycl::group_barrier(sg);
             }
         });
     });
@@ -248,10 +324,11 @@ template <class Ops, int TM, int TN, int W, int KB, int GRF> sycl::event gemm_sl
 }
 
 // The configurations. parts(v) > 1: split-K with that many slices, which needs a.part of parts * n * n_rows floats.
-constexpr int N_VARIANTS = 8;
+constexpr int N_VARIANTS = 9;
 inline const char *variant_name(int v) {
     static const char *const names[N_VARIANTS] = {"direct 2x4", "direct 4x4 grf256", "direct 2x8 grf256", "direct 4x4 grf256 prefetch",
-                                                  "slm 4x4 w4 kb64 grf256", "slm 4x4 w4 kb128 grf256", "splitk4 4x4 grf256", "splitk8 4x4 grf256"};
+                                                  "slm 4x4 w4 kb64 grf256", "slm 4x4 w4 kb128 grf256", "splitk4 4x4 grf256", "splitk8 4x4 grf256",
+                                                  "e3 4x4 grf256"};
     return names[v];
 }
 inline uint32_t variant_parts(int v) { return v == 6 ? 4u : v == 7 ? 8u : 1u; }
@@ -266,16 +343,18 @@ template <class Ops, bool BIG> void run_variant(sycl::queue &q, int v, const Arg
         case 3: gemm_direct<Ops, 4, 4, G, 1>(q, a, 1); break;
         case 4: gemm_slm<Ops, 4, 4, 4, 64, G>(q, a); break;
         case 5: gemm_slm<Ops, 4, 4, 4, 128, G>(q, a); break;
-        default: gemm_direct<Ops, 4, 4, G, 0>(q, a, variant_parts(v)); reduce_parts(q, a, variant_parts(v)); break;
+        case 8: gemm_e3<Ops, 4, 4, G>(q, a); break;
+        default: gemm_direct<Ops, 4, 4, G, 0>(q, a, variant_parts(v)); reduce_parts(q, a, variant_parts(v)); break; // 6 and 7: split-K
     }
 }
 
-// Which configuration a shape takes. A STARTING rule from the shapes' classes, not from measurements: the laptop's tuning replaces it. It reads the weight's shape only, never the batch.
+// Which configuration a shape takes. It reads the weight's shape only, never the batch. The two split-K branches are still the starting rule from the shapes' classes; the direct shapes take
+// E3 since KO-BF16-TUNE K1 (measured in its T2: never slower than configuration 1 on any shape and number of inputs, and bit for bit its result).
 // It names only kernels that the lnl_m compiler keeps in registers: "direct 2x8" and the two local-memory kernels still hold 64 bytes a lane in memory (zeInfo private_space).
 inline int pick(uint32_t n_rows, uint32_t n_in) {
     if (n_rows <= 64) return 7;                        // DeltaNet alpha / beta (32 rows): too few row groups for the threads without split-K
     if (n_in >= 4096 && n_rows <= 512) return 6;       // tall and skinny (hc_down, 260 x 8192): split-K
-    return 1;                                          // everything else (wqkv, wq, ssm_out, wo, hc_up, the shared expert)
+    return 8;                                          // everything else (wqkv, wq, ssm_out, wo, hc_up, the shared expert): E3
 }
 
 } // namespace skbf

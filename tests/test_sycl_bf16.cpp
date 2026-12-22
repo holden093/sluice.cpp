@@ -212,7 +212,7 @@ int main(int argc, char **argv) {
             failed++;
         }
         sk_bf16_own_reset();
-        // the last product before this reset ran the pick of the last kept shape (8192 x 2048, 'direct 4x4 grf256', not -1): the reset sets -1
+        // the last product before this reset ran the pick of the last kept shape (8192 x 2048, 'e3 4x4 grf256', not -1): the reset sets -1
         check_last("after the reset that follows the reservation case", 0, 0, 0, -1);
         info(s3);
         if (s3.reserved || s3.pack_held || s3.part_held || s3.frees != s0.frees + 2 || s3.allocs != s2.allocs) {
@@ -301,10 +301,61 @@ int main(int argc, char **argv) {
     }
     for (Problem &p : kept) drop(p);
     // the picking rule on the engine's shapes
-    const struct { int rows, n_in; const char *want; } picks[] = {{32, 2048, "splitk8 4x4 grf256"}, {260, 8192, "splitk4 4x4 grf256"}, {8192, 256, "direct 4x4 grf256"}, {2048, 512, "direct 4x4 grf256"},
-                                                                  {8192, 2048, "direct 4x4 grf256"}, {2048, 4096, "direct 4x4 grf256"}, {512, 2048, "direct 4x4 grf256"}};
+    // (KO-BF16-TUNE K1: the direct shapes take E3, configuration 8; the split-K picks are unchanged)
+    const struct { int rows, n_in; const char *want; } picks[] = {{32, 2048, "splitk8 4x4 grf256"}, {260, 8192, "splitk4 4x4 grf256"}, {8192, 256, "e3 4x4 grf256"}, {2048, 512, "e3 4x4 grf256"},
+                                                                  {8192, 2048, "e3 4x4 grf256"}, {2048, 4096, "e3 4x4 grf256"}, {512, 2048, "e3 4x4 grf256"}};
     for (const auto &c : picks)
         if (strcmp(sk_bf16_own_variant_name(sk_bf16_own_pick(c.rows, c.n_in)), c.want)) { printf("FAIL pick %d x %d: '%s', want '%s'\n", c.rows, c.n_in, sk_bf16_own_variant_name(sk_bf16_own_pick(c.rows, c.n_in)), c.want); failed++; }
+    // KO-BF16-TUNE K1: E3 (configuration 8) writes y two rows a lane, as one float2 only where that address is 8-byte aligned, so its store depends on where y lies. For 16, 20 and 24 rows (fewer
+    // than E3's 32-row tile: the shifted-back tiles), 64 values and 70 inputs (a tail of 6 past the last block of 16), y placed 0 to 15 floats past a 64-byte boundary: configuration 8's output
+    // is bit for bit configuration 1's at the same y and within 1e-5 of the host reference, every output is written, and the 16 floats before y and the GUARD floats after it stay untouched.
+    if (nv <= 8) { printf("FAIL y offsets: configuration 8 does not exist (%d configurations)\n", nv); failed++; }
+    else {
+        const int y_rows[] = {16, 20, 24};
+        for (int rows : y_rows) {
+            Problem p = make(rows, 64, 70, 500u + (unsigned)rows);
+            const size_t total = (size_t)p.n * rows, cap = 16 + 16 + total + GUARD + 16;
+            float *buf = (float *)sy_alloc_shared(cap * 4);
+            float *base = (float *)(((uintptr_t)buf + 63) & ~(uintptr_t)63) + 16; // a 64-byte boundary with 16 floats before it inside buf
+            int bad = 0;
+            for (int off = 0; off < 16; off++) {
+                float *y = base + off;
+                std::vector<float> got[2];
+                const int vs[2] = {1, 8};
+                for (int t = 0; t < 2; t++) {
+                    for (size_t i = 0; i < cap; i++) buf[i] = NAN;
+                    sk_bf16_own_variant(vs[t], p.w, (size_t)p.n_in * 2, p.x, y, p.n_in, rows, p.n);
+                    sk_wait();
+                    check_last("after a y-offset product", rows, p.n_in, p.n, vs[t]);
+                    size_t unwritten = 0, touched = 0;
+                    double dmax = 0, rmax = 0;
+                    for (size_t i = 0; i < total; i++) {
+                        if (std::isnan(y[i])) unwritten++;
+                        if (std::isnan(p.ref[i])) continue;
+                        rmax = std::max(rmax, fabs(p.ref[i]));
+                        dmax = std::max(dmax, fabs((double)y[i] - p.ref[i]));
+                    }
+                    for (float *q = buf; q < y; q++) touched += !std::isnan(*q);
+                    for (int i = 0; i < GUARD; i++) touched += !std::isnan(y[total + i]);
+                    got[t].assign(y, y + total);
+                    if (unwritten || touched || !(dmax / rmax <= 1e-5)) {
+                        printf("FAIL y offsets: %d x 64, %d inputs, configuration %d, y %d floats past a 64-byte boundary: %zu outputs unwritten, %zu floats written outside y, max diff / max %g\n", rows, p.n,
+                               vs[t], off, unwritten, touched, dmax / rmax);
+                        failed++;
+                        bad++;
+                    }
+                }
+                if (memcmp(got[0].data(), got[1].data(), total * 4) != 0) {
+                    printf("FAIL y offsets: %d x 64, %d inputs, y %d floats past a 64-byte boundary: configuration 8's bits differ from configuration 1's\n", rows, p.n, off);
+                    failed++;
+                    bad++;
+                }
+            }
+            printf("y offsets: %d x 64, %d inputs, y 0 to 15 floats past a 64-byte boundary: configurations 1 and 8 checked, %d failures\n", rows, p.n, bad);
+            sy_free(buf);
+            drop(p);
+        }
+    }
     // the switch: off by default; on, sk_mm sends a large BF16 product to these kernels
     unsetenv("SLUICE_BF16_OWN");
     if (sk_bf16_own_on()) { printf("FAIL: the switch is on without SLUICE_BF16_OWN\n"); failed++; }
