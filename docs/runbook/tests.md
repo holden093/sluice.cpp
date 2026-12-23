@@ -8,7 +8,7 @@
    ctest --test-dir build -R '^(expert_cache|sampler|governor|kernels)$' --output-on-failure
    ```
 
-2. To run every test that needs no model, run `ctest --test-dir build`. It also runs `names` (no old names are left in the tracked files). In a SYCL build, it also runs `cmake_config`. That test makes sure that a plain configure selects SYCL and that a missing oneAPI stops cmake with the `-DSLUICE_SYCL=OFF` message. It configures the repository three times under `build/check_cmake` and builds nothing.
+2. To run every test that needs no model, run `ctest --test-dir build`. It also runs `names` (no old names are left in the tracked files, and no identifier of the removed oneMKL parts outside seven dated record lines). In a SYCL build, it also runs `cmake_config`. That test makes sure that a plain configure selects SYCL and that a missing oneAPI stops cmake with the `-DSLUICE_SYCL=OFF` message, and that neither the default configure's output, its cache, `CMakeLists.txt` nor `cmake/` holds mkl. It configures the repository three times under `build/check_cmake` and builds nothing.
    To run the tests of the server core, the agent and the fuzz targets on any x86-64 machine, without a model, a GPU or oneAPI, build the core-only tree beside the normal one:
 
    ```sh
@@ -131,7 +131,7 @@
 
    [testing](../dev/testing.md) has the full list of tests, what each test guards, and the number of tests per kind of build. Three facts about the full set:
 
-   - `gpu_present` also runs `ldd` on `sluice` with `LD_LIBRARY_PATH` unset: every library must be found; a build with oneMKL must find `libmkl_sycl_blas`, a build without it must list no mkl library.
+   - `gpu_present` also runs `ldd` on `sluice` with `LD_LIBRARY_PATH` unset: every library must be found, and none may be a `libmkl_` library (sluice does not use oneMKL since KO-BF16-SWITCH W2).
    - `gpu_present` runs the `sycl_mem` test with `LD_LIBRARY_PATH` unset. It FAILS (it does not skip) when the build finds no Level Zero GPU. A binary that cannot load the oneAPI libraries therefore cannot turn all GPU tests into silent skips.
    - On a machine that has no GPU, set `SLUICE_TEST_ALLOW_NO_GPU=1`. Then `gpu_present` reports a skip (exit 77), and the GPU tests skip with their reason (`no Level Zero GPU (<reason>): skipped`).
    - All tests passed on the test machine at the time of the rename to sluice. The SYCL build passed 18 of 18 tests in about 15 minutes. The CPU-only build passed 12 of 13 tests and skipped `reference_gpu`, in about 6 minutes.
@@ -183,7 +183,7 @@
 - Run the program as `build/sluice <options>`. The default GPU path and `--gpu` run the SYCL forward pass (`src/sycl/gpu_sycl.cpp`). `--cpu` runs the CPU path. There is no separate flag.
 - The CPU waits for part A up to the routing. Then it does the handoff and enqueues the shared expert, the routed experts and part A of the next layer.
 - `SLUICE_SYCL_HANDOFF=drain` enqueues the shared expert with part A instead. The wait then covers it. The handoff test `sycl_gpu` T5 compares the two.
-- `SLUICE_BF16_OWN=0` turns off sluice's own BF16 kernels (the default since KO-BF16-SWITCH W1) and gives the path of before: oneMKL in a build that has it, else the in-house kernel. With it, `SLUICE_NO_ONEMKL=1` makes a build with oneMKL take the in-house BF16 kernel, to compare the two; without it that switch changes nothing (the own kernels win over it).
+- `SLUICE_BF16_OWN=0` turns off sluice's own BF16 kernels (the default since KO-BF16-SWITCH W1): the large BF16 products then take the in-house kernel, to compare the two.
 - `SLUICE_SYCL_NO_PREFETCH=1` turns the prefetch off, to time what it does for the CPU side. Qwen4 on the GPU reads experts ahead too since Q4.10e (batches of 1,024 tokens or more; `SLUICE_Q4_PREFETCH_MIN=N` changes that); the switch turns it off there as well, and `q4_gpu_prefetch` / `q4_gpu_antirez_prefetch` check that the results are byte-identical with it on and off.
 - `SLUICE_GPU_TIMING=1` prints, for each batch of 1,024 tokens or more (Qwen4: 256 tokens or more), the decode time split into CPU enqueue, waiting for the GPU, handoffs and prefetch calls (Qwen4: the handoffs, the prefetch waits and calls, the misses and hits; `=2` adds the per-layer table).
 - `SLUICE_GPU_PROFILE=1` makes every marked step wait for the GPU. Qwen3.6 prints the wall time per kind of step at exit; Qwen4 prints one table per batch of 256 tokens or more, after the batch (`gpu profile q4 batch N: pos0=... n=... outputs=..., wall ... s (steps run one at a time):`, stage rows and `(not timed)`), and no exit table; batches under 256 tokens are not profiled. The steps run one at a time, so the totals are above the unprofiled GPU time.

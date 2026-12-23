@@ -34,24 +34,7 @@ The same flags at the compile of `kernels*.cpp` change no result and are kept fo
 
 The `sycl_kernels` self-test named here is part of the kernel check harness, described in [sycl-kernels.md](sycl-kernels.md).
 
-## oneMKL (optional)
-
-The large BF16 batch products take sluice's own BF16 kernels (`src/sycl/kernels_bf16.cpp`) by default since KO-BF16-SWITCH W1 (23 December 2026); they are in every SYCL build, with or without oneMKL ([kernels](sycl-kernels.md)). With `SLUICE_BF16_OWN=0` a SYCL build uses oneMKL's BF16 matrix product for these products when CMake found oneMKL ([kernels](sycl-kernels.md#q4_k-q5_k-and-bf16-q48-the-unsloth-qwen4-file) says which calls). oneMKL is never required: without it, or with `-DSLUICE_ONEMKL=OFF`, sluice builds without that path, and with `SLUICE_BF16_OWN=0` these products take the in-house kernel (`mm_bf16_xmx<2>`, the XMX kernel of the GPU's matrix engines). oneMKL is Intel's, under Intel's licence, not under sluice's MIT licence ([oneMKL licence](#onemkl-licence)).
-
-- **Option:** `SLUICE_ONEMKL` (default ON). CMake prints `sluice oneMKL: BF16 GEMM on (<dir>)`, `sluice oneMKL: not found, ... (searched ...)` or `sluice oneMKL: off (-DSLUICE_ONEMKL=OFF)`.
-- **Discovery:** `-DSLUICE_MKL_ROOT=<dir>` if given; else `$MKLROOT`, then `<oneAPI root>/mkl/latest`, then the newest `<oneAPI root>/mkl/<version>`. A root needs `include/oneapi/mkl/blas.hpp` and `lib/` with `libmkl_sycl_blas`, `libmkl_intel_ilp64`, `libmkl_sequential` and `libmkl_core` (`libmkl_sycl_blas` alone does not link: it needs the three host libraries).
-- **Linking:** `find_library` takes the file names with the version number first (`libmkl_sycl_blas.so.6`, the others `.so.3`), so no unversioned link is needed; the libraries are linked by full path and their directory is added to the RPATH. The `gpu_present` test checks with `ldd` and no `LD_LIBRARY_PATH` that every library resolves (and that a build without oneMKL lists no mkl library).
-
-### oneMKL licence
-
-sluice is MIT. oneMKL is not: it is Intel's software under the **Intel Simplified Software License (Version October 2022)**. The full text is in `<oneMKL root>/share/doc/mkl/licensing/license.txt`. The host also carries the oneAPI agreement (Intel End User License Agreement for Developer Tools, Version August 2024); which of the two governs the libraries of a shipped build is not settled.
-
-- oneMKL is an optional component. A local build links it by default when it is installed (since KO-BF16-SWITCH W1 its matrix product runs only with `SLUICE_BF16_OWN=0`).
-- Clause 3.1(xi) of the oneAPI agreement: "You may NOT: [...] (xi) use the Materials directly or indirectly for SaaS services or service bureau purposes (i.e., a service that allows use of or access to the Materials by a third party as part of that service, such as the salesforce.com service business model)."
-- Build a sluice that is meant to serve third parties with `-DSLUICE_ONEMKL=OFF`.
-- `SLUICE_NO_ONEMKL=1`, and the default own BF16 kernels, are **not** the way to avoid oneMKL. They only keep the code path from running: the libraries stay linked and are still loaded (`ldd` of such a build lists `libmkl_sycl_blas`, `libmkl_intel_ilp64`, `libmkl_sequential` and `libmkl_core`).
-- Any future package or image of sluice ships without oneMKL until the licence is clarified.
-- Anyone who ships the libraries has to meet the licence's redistribution conditions. Its words: use and redistribution "without modification"; "Redistributions must reproduce the above copyright notice and these terms of use in the Software and in the documentation and/or other materials provided with the distribution."; "No reverse engineering, decompilation, or disassembly of the Software is permitted, nor any modification or alteration of the Software or its operation at any time, including during execution."
+**An existing build directory.** sluice does not use oneMKL since KO-BF16-SWITCH W2 (23 December 2026). A build directory configured before that keeps the two removed oneMKL options in its `CMakeCache.txt` when it is configured again: they are unused entries, they do nothing, and nothing links oneMKL. `cmake -U 'SLUICE_*MKL*' -S . -B build` (or a fresh build directory) removes them.
 
 ## AOT target and JIT fallback
 

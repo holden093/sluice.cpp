@@ -475,14 +475,13 @@ int main(int argc, char **argv) {
     }
     setenv("SLUICE_BF16_OWN", "0", 1);
     if (sk_bf16_own_on()) { printf("FAIL: SLUICE_BF16_OWN=0 after the other values leaves the switch on (read per call)\n"); failed++; }
-    // sk_mm with the switch unset (the default) and with SLUICE_BF16_OWN=0 (the path of before: oneMKL where it is built and SLUICE_NO_ONEMKL is not 1, else the in-house kernel)
+    // sk_mm with the switch unset (the default: the own kernels) and with SLUICE_BF16_OWN=0 (the in-house kernel)
     for (int off = 0; off < 2; off++) {
         if (off) setenv("SLUICE_BF16_OWN", "0", 1);
         else unsetenv("SLUICE_BF16_OWN");
-        const char *nm = getenv("SLUICE_NO_ONEMKL");
-        const int want = !off ? SK_MMPATH_OWN : sk_have_onemkl() && !(nm && !strcmp(nm, "1")) ? SK_MMPATH_ONEMKL : SK_MMPATH_XMX;
+        const int want = !off ? SK_MMPATH_OWN : SK_MMPATH_XMX;
 #ifdef SK_BF16_EMULATE
-        if (off) { // the in-house kernel's joint_matrix code is not built for the CPU device (cmake/ko_bf16.cmake), and oneMKL is not run there
+        if (off) { // the in-house kernel's joint_matrix code is not built for the CPU device (cmake/ko_bf16.cmake)
             printf("switch: sk_mm with SLUICE_BF16_OWN=0 not run in the emulate build (want path %d)\n", want);
             continue;
         }

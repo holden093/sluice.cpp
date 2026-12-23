@@ -1,7 +1,7 @@
 // Q4.12k-b2-b: the dense prompt products timed on real matrices of a GGUF. A test-only tool (no engine change).
 // For each role (a tensor name part) and each weight type that role has in the file: the first such tensor; N tokens of random activations in {512, 1314}. Cases:
 //   cur:  sk_mm, what the engine runs (the input quantized beforehand, as the engine's is);
-//   bf16: a BF16 matrix of the same shape (random values: the time does not depend on them) through sk_mm (the own BF16 kernels by default since KO-BF16-SWITCH W1; with SLUICE_BF16_OWN=0 oneMKL or the XMX BF16 kernel);
+//   bf16: a BF16 matrix of the same shape (random values: the time does not depend on them) through sk_mm (the own BF16 kernels by default since KO-BF16-SWITCH W1; with SLUICE_BF16_OWN=0 the XMX BF16 kernel);
 //   v<i>: with --variants, every batch configuration of the type (sk_mm_variant), one line each.
 // Time per case: REPS back-to-back launches, one wait, the time per launch; the median of 5 such batches, in microseconds. The diagnostics SK_MM_NOKERNEL=1 (only the pack and decode passes)
 // and SK_MM_NOPACK=1 of kernels.cpp apply to the quantized cases. One RES line a case. Usage: dense_bench model.gguf [--variants] [--reps N] [--role NAME]. Needs a Level Zero GPU.

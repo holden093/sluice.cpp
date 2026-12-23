@@ -2078,18 +2078,8 @@ void sk_iq3s_repack(uint8_t *data, size_t rows, uint32_t n_in) { iq3s_permute(da
 void sk_iq3s_unpack(uint8_t *data, size_t rows, uint32_t n_in) { iq3s_permute(data, rows, n_in, false); }
 void sk_experts_allow_mv(int on) { g_experts_mv = on != 0; }
 
-#ifdef SLUICE_HAVE_ONEMKL
-// kernels_onemkl.cpp (Q4.10k-a)
-void onemkl_gemm_bf16(sycl::queue &q, const void *w, size_t row_bytes, const float *x, float *y, int n_in, int n_rows, int n);
-void onemkl_reset_scratch(sycl::queue &q);
-void onemkl_round_bf16(sycl::queue &q, const float *x, uint16_t *out, size_t count);
-#endif
-
 void sk_mm_reset_scratch(void) {
     Q().wait();
-#ifdef SLUICE_HAVE_ONEMKL
-    onemkl_reset_scratch(Q());
-#endif
     sk_bf16_own_reset();
     for (Scratch *sc : {&g_bp, &g_dp, &g_ap, &g_wd, &g_lo, &g_hi, &g_xs, &g_wm}) {
         if (sc->p) sycl::free(sc->p, Q()), sk_guard_forget();
@@ -2145,20 +2135,6 @@ int sk_mm_pick_dense(uint32_t type, int n, int n_in, int n_rows) {
     return mm_pick(type, static_cast<uint32_t>(n), gguf_row_bytes(type, n_in) * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), false, static_cast<uint32_t>(n_in));
 }
 
-// Q4.10k-a: oneMKL's BF16 GEMM for the large BF16 batch products (kernels_onemkl.cpp, compiled only when CMake found oneMKL: SLUICE_HAVE_ONEMKL). Without it these are the whole of it.
-#ifdef SLUICE_HAVE_ONEMKL
-int sk_have_onemkl(void) { return 1; }
-void sk_onemkl_round(const float *x, uint16_t *out, size_t count) { onemkl_round_bf16(Q(), x, out, count); }
-// SLUICE_NO_ONEMKL=1 forces the in-house kernel for every call that the own kernels do not take (those are off only with SLUICE_BF16_OWN=0 since KO-BF16-SWITCH W1) (read per call: a getenv is nothing next to a GEMM; the tests set and clear it between calls).
-static bool onemkl_switched_off() {
-    const char *e = getenv("SLUICE_NO_ONEMKL");
-    return e && e[0] == '1' && e[1] == 0;
-}
-#else
-int sk_have_onemkl(void) { return 0; }
-void sk_onemkl_round(const float *, uint16_t *, size_t) { die("sycl kernels: sk_onemkl_round in a build without oneMKL"); }
-#endif
-
 void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n) {
     sk_enter("sk_mm");
     if (n == 1) {
@@ -2172,7 +2148,8 @@ void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const
         return;
     }
     const int v = mm_pick(type, static_cast<uint32_t>(n), row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), false, static_cast<uint32_t>(n_in));
-    // KO-BF16: sluice's own kernels for the same products as oneMKL's (kernels_bf16.cpp); the default since KO-BF16-SWITCH W1, off with SLUICE_BF16_OWN=0 (then oneMKL or the in-house kernel, below)
+    // KO-BF16: sluice's own kernels for the large BF16 products (from SK_MM_MIN_N inputs with the 8 rows of the matrix-engine kernel: mm_pick gives the SIMT kernel, variant 0, under 8 rows;
+    // kernels_bf16.cpp); the default since KO-BF16-SWITCH W1, off with SLUICE_BF16_OWN=0 (then the in-house kernel, below)
     if (type == T_BF16 && v != 0 && sk_bf16_own_on()) {
         g_bf16_last = SK_MMPATH_OWN;
         sk_guard("w", w, row_bytes * static_cast<size_t>(n_rows));
@@ -2181,17 +2158,6 @@ void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const
         sk_bf16_own_variant(sk_bf16_own_pick(n_rows, n_in), w, row_bytes, x, y, n_in, n_rows, n);
         return;
     }
-#ifdef SLUICE_HAVE_ONEMKL
-    // From SK_ONEMKL_MIN_N (= SK_MM_MIN_N, so every batch kernel call) with the rows of the matrix-engine kernel (mm_pick gives the SIMT kernel under 8 rows): oneMKL (kernels_onemkl.cpp).
-    if (type == T_BF16 && n >= SK_ONEMKL_MIN_N && v != 0 && !onemkl_switched_off()) {
-        g_bf16_last = SK_MMPATH_ONEMKL;
-        sk_guard("w", w, row_bytes * static_cast<size_t>(n_rows));
-        sk_guard("x", x, static_cast<size_t>(n) * n_in * 4);
-        sk_guard("y", y, static_cast<size_t>(n) * n_rows * 4);
-        onemkl_gemm_bf16(Q(), w, row_bytes, x, y, n_in, n_rows, n);
-        return;
-    }
-#endif
     if (type == T_BF16) g_bf16_last = v == 0 ? SK_MMPATH_SIMT : SK_MMPATH_XMX;
     sk_mm_variant(type, v, w, row_bytes, x, q, d, y, n_in, n_rows, n);
 }

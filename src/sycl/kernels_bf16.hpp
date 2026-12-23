@@ -1,5 +1,5 @@
 #pragma once
-// KO-BF16: sluice's own BF16 GEMM for the large prompt products (the shapes that oneMKL takes: docs/dev/sycl-kernels.md, "Our own BF16 kernels"), as templates over the queue.
+// KO-BF16: sluice's own BF16 GEMM for the large prompt products (64 inputs or more and 8 rows or more: docs/dev/sycl-kernels.md, "Our own BF16 kernels"), as templates over the queue.
 //   y[n][n_rows] = round_bf16(x[n][n_in]) . w[n_rows][n_in]^T,  w BF16 rows row_bytes apart, x rounded and packed by sk_bf16_pack_into (the matrix unit's B layout of pack_bf16); for E5
 //   (configurations 9 and 10) x rounded by sk_bf16_round_into instead, row-major [n][n_in], and the operands swapped.
 // The templates take the matrix operations as a parameter: XmxOps is joint_matrix (the engine), EmuOps the same operand layouts and indexing in plain loops, for a device without a matrix

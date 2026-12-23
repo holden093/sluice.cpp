@@ -26,7 +26,6 @@
 
    - CMake 3.20 or newer.
    - A C11 compiler (gcc).
-   - Optional: Intel oneMKL. Since KO-BF16-SWITCH W1 sluice's own BF16 kernels take the large BF16 products by default; oneMKL's matrix product is used only when they are turned off with `SLUICE_BF16_OWN=0` ([Build](../dev/build.md#onemkl-optional)). Without it, sluice builds and runs without change. It has the Intel Simplified Software License, not sluice's MIT licence, and clause 3.1(xi) of the oneAPI agreement says that you may not "use the Materials directly or indirectly for SaaS services or service bureau purposes": for a build meant to serve third parties, configure with `-DSLUICE_ONEMKL=OFF` (`SLUICE_NO_ONEMKL=1` is not enough, the libraries are still loaded). Read the [oneMKL licence](../dev/build.md#onemkl-licence) before you give a build with oneMKL to anyone.
    - The Intel oneAPI DPC++ compiler `icpx` with its runtime and UMF. It can be in `/opt/intel/oneapi`, in the directory of `-DSLUICE_ONEAPI_ROOT=` or `$ONEAPI_ROOT`, or on `PATH`.
    - The Level Zero loader and headers (package `level-zero-devel` on Fedora).
 

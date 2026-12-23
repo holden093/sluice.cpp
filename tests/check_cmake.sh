@@ -1,6 +1,6 @@
 #!/bin/bash
 # Y6 check (configure only, no build): a plain configure selects SYCL, and a missing oneAPI stops cmake with a message that
-# names -DSLUICE_SYCL=OFF instead of building something else; and (Q4.10k-a) the three oneMKL cases at the end. Usage: tests/check_cmake.sh [repo] [scratch dir]
+# names -DSLUICE_SYCL=OFF instead of building something else; and (KO-BF16-SWITCH W2) that neither the default configure nor the build files have oneMKL left. Usage: tests/check_cmake.sh [repo] [scratch dir]
 repo=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 scratch=${2:-$repo/build/check_cmake}
 scratch=$(realpath -m "$scratch")
@@ -19,16 +19,15 @@ else echo "ok: a missing oneAPI stops cmake and names -DSLUICE_SYCL=OFF"; fi
 # CPU-only configure works without any oneAPI.
 env -i PATH=/usr/bin:/usr/local/bin HOME="$HOME" cmake -S "$repo" -B "$scratch/cpu" -DSLUICE_SYCL=OFF -DSLUICE_ONEAPI_ROOT=/nonexistent/oneapi > "$scratch/cpu.log" 2>&1 \
     || { echo "FAIL: -DSLUICE_SYCL=OFF does not configure"; fail=1; }
-# Q4.10k-a (T6): oneMKL is optional. With oneMKL installed, the default configure selects it; -DSLUICE_ONEMKL=OFF does not; an empty -DSLUICE_MKL_ROOT configures (never fails) without it and says what was searched.
-if ls /opt/intel/oneapi/mkl/*/include/oneapi/mkl/blas.hpp > /dev/null 2>&1; then
-    if grep -q 'sluice oneMKL: BF16 GEMM on' "$scratch/default.log" && grep -q '^SLUICE_ONEMKL:BOOL=ON' "$scratch/default/CMakeCache.txt"; then echo "ok: the default configure selects oneMKL"
-    else echo "FAIL: the default configure does not select oneMKL although it is installed"; fail=1; fi
-fi
-cmake -S "$repo" -B "$scratch/nomkl" -DSLUICE_ONEMKL=OFF > "$scratch/nomkl.log" 2>&1 \
-    && grep -q 'sluice oneMKL: off' "$scratch/nomkl.log" && ! grep -q 'BF16 GEMM on' "$scratch/nomkl.log" \
-    && echo "ok: -DSLUICE_ONEMKL=OFF configures without oneMKL" || { echo "FAIL: -DSLUICE_ONEMKL=OFF does not configure without oneMKL"; fail=1; }
-mkdir -p "$scratch/empty-mkl-root"
-cmake -S "$repo" -B "$scratch/emptymkl" -DSLUICE_MKL_ROOT="$scratch/empty-mkl-root" > "$scratch/emptymkl.log" 2>&1 \
-    && grep -q 'sluice oneMKL: not found' "$scratch/emptymkl.log" && grep -q "searched $scratch/empty-mkl-root" "$scratch/emptymkl.log" && ! grep -q 'BF16 GEMM on' "$scratch/emptymkl.log" \
-    && echo "ok: an empty -DSLUICE_MKL_ROOT configures without oneMKL and names what was searched" || { echo "FAIL: an empty -DSLUICE_MKL_ROOT does not configure without oneMKL, or does not say what was searched"; fail=1; }
+# KO-BF16-SWITCH W2: sluice does not use oneMKL. The default configure prints no line that names it (oneMKL or mkl, in any case), and no line of its
+# whole cache holds mkl in any case (a search for oneMKL leaves its result there, whatever the variable's name).
+if [ ! -f "$scratch/default/CMakeCache.txt" ]; then echo "FAIL: the default configure wrote no cache"; fail=1
+elif grep -i -e 'onemkl' -e 'mkl' "$scratch/default.log"; then echo "FAIL: the default configure prints the lines above, which name oneMKL or mkl"; fail=1
+elif grep -n -i 'mkl' "$scratch/default/CMakeCache.txt"; then echo "FAIL: the cache of the default configure has the lines above, which hold mkl"; fail=1
+else echo "ok: the default configure names no oneMKL or mkl, and no line of its cache holds mkl"; fi
+# The build files themselves: no mkl in any case in CMakeLists.txt or in any file under cmake/ (a search with NO_CACHE leaves no trace in the cache).
+src_hits=$(grep -n -i -r 'mkl' "$repo/CMakeLists.txt" "$repo/cmake"); rc=$?
+if [ $rc -eq 0 ]; then echo "$src_hits"; echo "FAIL: the build files have the lines above, which hold mkl"; fail=1
+elif [ $rc -ne 1 ]; then echo "FAIL: grep could not read $repo/CMakeLists.txt or $repo/cmake (exit $rc)"; fail=1
+else echo "ok: CMakeLists.txt and cmake/ hold no mkl"; fi
 exit $fail

@@ -6,8 +6,9 @@
 //  Per case (a kernel and a number of inputs n): LATENCY = the call plus sk_wait, 200 times (median, min, max, in microseconds); BACK-TO-BACK = 64 calls enqueued, one wait, the time per call
 //  (5 batches, median): the launch overhead is overlapped there. GB/s = the weight bytes of the matrix over the time (one read of the weights per call, whatever n is).
 //  Quantization of the inputs is outside the timing (Q8_0 weights read pre-quantized input; in the engine the input is quantized once for several products).
-//  Paths: n = 1 sk_mv_variant (every layout of the type); n = 2 and 4 sk_mm (the multi-input kernel under SK_MM_MIN_N); n = 64 and 512 sk_mm (the batch path: for BF16 the own kernels by default since KO-BF16-SWITCH W1, oneMKL or the in-house kernel with SLUICE_BF16_OWN=0; 512 skipped for matrices whose
-//  output would be large).
+//  Paths: n = 1 sk_mv_variant (every layout of the type); n = 2 and 4 sk_mm (the multi-input kernel under SK_MM_MIN_N); n = 64 and 512 sk_mm (the batch path: for BF16 the own kernels by default since KO-BF16-SWITCH W1, the in-house kernel with SLUICE_BF16_OWN=0; 512 skipped for matrices whose
+//  output would be large). The label of an sk_mm line names what ran (KO-BF16-SWITCH W2): for BF16 the path of the last call (sk_mm_bf16_last) with the own configuration (sk_bf16_own_last) or the
+//  batch configuration it took, for the other types the batch configuration that sk_mm picks (sk_mm_pick_dense).
 // Usage: bf16_bench [--reps N] [--shape NAME] [--list]. Prints one line starting with RES per case. Needs a Level Zero GPU.
 #include <algorithm>
 #include <chrono>
@@ -183,10 +184,15 @@ void run_type(const Shape &s, uint32_t type, int n_rows, int reps) {
     }
     for (int n : {2, 4, 64, 512}) {
         if (n > nmax) continue;
-        char nm[96];
-        snprintf(nm, sizeof nm, "sk_mm [%s]", sk_mm_variant_name(type, sk_mm_default(type)));
-        if (n < SK_MM_MIN_N) snprintf(nm, sizeof nm, "sk_mm n<%d (multi-input kernel)", SK_MM_MIN_N);
         const Timing t = measure([&](int i) { sk_mm(type, w.copy(i), w.row_bytes, in.x, in.q, in.d, in.y, s.n_in, n_rows, n); }, n >= 64 ? std::max(20, reps / 5) : reps);
+        // the label names what the calls above ran (read after them)
+        char nm[96];
+        if (n < SK_MM_MIN_N) snprintf(nm, sizeof nm, "sk_mm n<%d (multi-input kernel)", SK_MM_MIN_N);
+        else if (type == T_BF16 && sk_mm_bf16_last() == SK_MMPATH_OWN) snprintf(nm, sizeof nm, "sk_mm [own %s]", sk_bf16_own_variant_name(sk_bf16_own_last()));
+        else if (type == T_BF16 && (sk_mm_bf16_last() == SK_MMPATH_XMX || sk_mm_bf16_last() == SK_MMPATH_SIMT))
+            snprintf(nm, sizeof nm, "sk_mm [%s]", sk_mm_variant_name(type, sk_mm_pick_dense(type, n, s.n_in, n_rows)));
+        else if (type == T_BF16) snprintf(nm, sizeof nm, "sk_mm [path %d]", sk_mm_bf16_last());
+        else snprintf(nm, sizeof nm, "sk_mm [%s]", sk_mm_variant_name(type, sk_mm_pick_dense(type, n, s.n_in, n_rows)));
         print(s, w, nm, n, t);
     }
     // Q4.10b-d: every batch configuration of the type (BF16: the SIMT kernel is variant 0, the matrix-engine kernels follow), for the per-shape before / after
