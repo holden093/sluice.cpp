@@ -60,12 +60,12 @@ Speeds are in tokens per second (tok/s). The prompt is the text you send (1,314 
 
 | Model file | Reading the prompt | Generation |
 |---|---|---|
-| Qwen4, antirez Q4_K | about 520 to 590 | about 14 |
-| Qwen4, Unsloth UD-IQ4_XS | about 540 to 550 | about 21 to 22 |
-| Qwen4, DASLab IQ3_S | about 520 to 570 | about 20 to 24 |
+| Qwen4, antirez Q4_K | about 550 to 600 | about 15 to 17 |
+| Qwen4, Unsloth UD-IQ4_XS | about 550 to 580 | about 22 to 23 |
+| Qwen4, DASLab IQ3_S | about 580 to 610 | about 21 to 22 |
 | Qwen3.6, UD-IQ4_XS | about 750 | about 24 |
 
-Conditions: the laptop's GPU on mains power, model already warmed up; Qwen4 with a 12,288 MiB expert cache and drafting (guessing the next token ahead) on; Qwen3.6 with 8,192 MiB and drafting off. [Results](docs/results.md) has the details and more measurements.
+Conditions: the laptop's GPU on mains power, model already warmed up; Qwen4 with a 12,288 MiB expert cache, drafting (guessing the next token ahead) on and the n-gram table of [the test runbook](docs/runbook/test.md) (the Qwen4 rows: measured on 23 December 2026 in two sessions of the same day, ten runs a file and three runs a file, warm, on AC power; each range covers the fast runs of both sessions); Qwen3.6 with 8,192 MiB and drafting off. Speeds differ between sessions by a few percent and, in generation, between days by some 10%, so a run can fall outside these ranges. Now and then a prompt takes much longer: see [The program is slow](docs/runbook/troubleshooting.md#the-program-is-slow). [Results](docs/results.md#qwen4-speeds-with-the-own-bf16-kernels-as-the-default-23-december-2026-measured) has the details and more measurements.
 
 ## Documentation
 

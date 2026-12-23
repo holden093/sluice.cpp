@@ -178,13 +178,13 @@ Try `Add a second line to notes.txt with today's date.`
 
 ## Expected speeds
 
-These are for this laptop on AC power with `--cache-mib 12288`, drafting at its default, a warm expert cache (the same prompt was run once before) and greedy sampling ([results](../results.md), "Qwen4 long prompts on the GPU" and "Qwen4 generation speed to expect"). Prompt speed is measured with `sluice`; the server reports no speeds. A first (cold) prompt is slower, as it reads its experts from the SSD. Measurements differ between days by some 10%.
+These are for this laptop on AC power with `--cache-mib 12288`, the files and tables of the commands above, drafting at its default, a warm expert cache (the same prompt was run once before) and greedy sampling ([results](../results.md#qwen4-speeds-with-the-own-bf16-kernels-as-the-default-23-december-2026-measured): two sessions of 23 December 2026: at 1,314 tokens ten runs and three runs a file; at 8,192 tokens antirez four runs and one run, DASLab two runs of the first session; at 20,000 tokens two runs of the first session; each range covers the fast runs of both sessions). Prompt speed is measured with `sluice`; the server reports no speeds. A first (cold) prompt is slower, as it reads its experts from the SSD. Speeds differ between sessions by a few percent (the one antirez 8,192-token run of the second session gave 359.13 tok/s, the first session's four 381.88 to 394.04) and, in generation, between days by some 10%, so a run can fall outside these ranges. Now and then a prompt takes much longer (none of the 39 runs at 1,314 tokens of the two sessions; see [The program is slow](troubleshooting.md#the-program-is-slow)).
 
 | File | Prompt, 1,314 tokens | Prompt, 8,192 / 20,000 tokens | Generation |
 |---|---|---|---|
-| antirez | about 520 to 590 tok/s | about 390 / 390 tok/s | about 14 tok/s |
-| Unsloth UD-IQ4_XS | about 540 to 550 tok/s | not measured | about 21 to 22 tok/s |
-| DASLab IQ3_S | about 520 to 570 tok/s | about 410 tok/s / not measured | about 20 to 24 tok/s |
+| antirez | about 550 to 600 tok/s | about 350 to 390 / 360 to 370 tok/s | about 15 to 17 tok/s |
+| Unsloth UD-IQ4_XS | about 550 to 580 tok/s | not measured | about 22 to 23 tok/s |
+| DASLab IQ3_S | about 580 to 610 tok/s | about 400 tok/s / not measured | about 21 to 22 tok/s |
 
 A request's speed through the server: `completion_tokens` divided by the time of the request (`-w '\ntime_total=%{time_total}\n'` for `curl`), which includes the prompt.
 

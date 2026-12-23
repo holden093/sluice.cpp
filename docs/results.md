@@ -867,9 +867,46 @@ At the default batch the one slow run with the switch on was an N run in the slo
 
 Limits: one session each for the table and the whole prompt, one prompt, one model file, one machine; the bench runs random weights that stay in the GPU cache. Two keys that the own path runs in this 1,314-token prompt at the default batch have no row in the bench table: 2,048 x 2,048 (1 call, E3) and 256 x 8,192 (1 call, `splitk4`), 2 of the prompt's 486 own calls (counted by task 6's final review with an instrumented copy, `docs/roadmap/epic-evidence/KO/bf16-tune/final/round-1/review/reach/summary.txt`); their time is inside the whole-prompt figure only. The times of other sessions (task 5's table above, the three whole-prompt series above, M1) are their sessions' figures; no ratio is taken across sessions. The slow GPU mode came once with the switch on in 24 runs; its cause is not understood.
 
+## Qwen4 speeds with the own BF16 kernels as the default (23 December 2026, measured)
+
+Since KO-BF16-SWITCH W1 and W2 sluice's own BF16 kernels take the large BF16 products of a prompt on the GPU, and oneMKL is gone. The first measurement is one timing session of that default (nothing set), 23 December 2026, 06:20:56 to 07:36:33 CET, `build/sluice` of commit 71a4bb1d (sha256 `cc52a70f…`), under the exclusive quiet lock, on AC power, every run in a 20G scope with the 1-minute load below 2.5 at its start (`docs/roadmap/epic-evidence/KO/bf16-switch/W3/round-1/numbers.md`). The files and tables are those of the [test runbook](runbook/test.md): antirez Q4_K-Routed-BF16; Unsloth UD-IQ4_XS with Unsloth's BF16 n-gram table (`--ngram-table Qwen4-35B-A3B-engram-BF16-unsloth.gguf`); DASLab IQ3_S with DASLab's BF16 table. The 1,314-token prompt (`p1314.ids`) with the command of the gate's snapshot of 16 December 2026 (`-c 1500 --warm-tokens 1314 --cache-mib 12288`, 64 generated tokens, greedy, drafting at its default), 10 rounds of the three files in a rotated order: 30 runs. A run is slow if its prompt takes more than 1.5 times the best run of its file in the session.
+
+| File | Prompt tok/s, fast runs: min / median / max | Prompt s, median | Generation tok/s (64 tokens): min / median / max | Slow runs |
+|---|---|---|---|---|
+| antirez | 550.88 / 592.37 / 601.39 | 2.21 | 15.15 / 16.92 / 17.01 | 0 of 10 |
+| Unsloth UD-IQ4_XS, BF16 table | 569.09 / 573.11 / 576.82 | 2.29 | 22.52 / 22.78 / 23.08 | 0 of 10 |
+| DASLab IQ3_S | 602.71 / 604.03 / 605.66 | 2.17 | 21.96 / 22.19 / 22.34 | 0 of 10 |
+
+No run was slow, of either kind (GPU-mode or host-side): 0 of 30, so the fast runs are all runs (mean over all runs: antirez 587.63, Unsloth 572.79, DASLab 604.18 tok/s). That does not show that slow prompts are gone ([troubleshooting](runbook/troubleshooting.md#the-program-is-slow)).
+
+The long prompts, after them in the same session, with the commands of the 18 December runs below (warm, `-c` the length plus 64, 32 generated tokens):
+
+| Prompt | Runs | Prompt tok/s | Prompt s | Generation tok/s (32 tokens) | First (dense) batch s | Later batches s |
+|---|---|---|---|---|---|---|
+| antirez, 8,192 tokens | 4 | 381.88, 384.59, 386.14, 394.04 (median 385.37) | 20.79 to 21.45 | 18.70 to 18.84 | 3.642 to 3.737 | 5.187 to 5.595 (median 5.423) |
+| antirez, 20,000 tokens | 2 | 363.08, 370.47 | 55.08, 53.99 | 14.61, 14.71 | 3.844, 3.803 | 4.390 to 5.764 (median 5.332) |
+| DASLab IQ3_S, 8,192 tokens | 2 | 399.41, 399.25 | 20.51, 20.52 | 27.29, 27.18 | 3.611, 3.591 | 5.155 to 5.338 |
+
+The 38 runs started at 1-minute loads of 2.30 to 2.49, with no process not ours above 50% CPU, no kernel-log line, no device loss and every exit status 0. The own scratch, reserved at the load and held with 0 frees in every run: antirez 49,283,072 + 6,240,000 bytes at `-c 1500` (67,108,864 + 8,519,680 at the long prompts), Unsloth with its BF16 table 6,291,456 + 0, DASLab IQ3_S 25,165,824 + 6,144,000 (33,554,432 + 8,388,608 at 8,192 tokens). At the defaults Unsloth with its BF16 table reserves 8,388,608 + 0 bytes, as without it.
+
+**The review's session** (the same morning, 07:47:45 to 08:08:42 CET, the same binary and commands, under the same rules: 3 rounds of the three files and one antirez 8,192-token run, 1-minute loads 2.20 to 2.49 at the start of its runs, no slow run, 0 of 9; `docs/roadmap/epic-evidence/KO/bf16-switch/W3/round-2/numbers-both.md`). Its ranges are quoted beside those of the first session, not merged with them:
+
+| Prompt and file | First session (10 runs) | The review's session (3 runs) |
+|---|---|---|
+| 1,314 tokens, antirez: prompt / generation tok/s | 550.88 to 601.39 / 15.15 to 17.01 | 557.25 to 589.79 / 15.23 to 16.63 |
+| 1,314 tokens, Unsloth UD-IQ4_XS, BF16 table | 569.09 to 576.82 / 22.52 to 23.08 | 554.62 to 560.21 / 22.04 to 22.18 |
+| 1,314 tokens, DASLab IQ3_S | 602.71 to 605.66 / 21.96 to 22.34 | 585.39 to 590.24 / 21.51 to 21.81 |
+| 8,192 tokens, antirez: prompt tok/s | 381.88 to 394.04 (4 runs) | 359.13 (1 run) |
+
+Every Unsloth and DASLab run of the review's session, and its antirez 8,192-token run, fell below the first session's ranges; its antirez 1,314-token runs fell inside them. The tables of the [README](../README.md#performance) and the [test runbook](runbook/test.md#expected-speeds) give the union of the two sessions' ranges, the lower end rounded down and the upper end to the nearest ten (to the nearest whole number for generation), so that no fast run lies below a stated range; one exception: the DASLab IQ3_S 8,192-token cell, measured in the first session only with two runs of 399.25 and 399.41 tok/s, reads "about 400".
+
+Limits: two sessions of one day, one machine, 10 and 3 runs a file at 1,314 tokens and 1 to 4 at the long prompts (the 20,000-token and the DASLab 8,192-token prompts in the first session only), AC power, the expert cache warm, one prompt. The own kernels on Unsloth with its BF16 table were not checked against llama.cpp; no reference exists on this machine (the 64-token greedy text of the 1,314-token prompt is byte-equal with the default and with `SLUICE_BF16_OWN=0`, `W3/round-1/unsloth-check.md`). The older figures below ("Qwen4 long prompts on the GPU", "Qwen4 generation speed to expect") are their sessions' figures; no ratio is taken across sessions. Qwen3.6 was not measured again (it has no BF16 matrix on the GPU). The only comparison with oneMKL is task 6's same-session one ([the own BF16 prompt kernels after KO-BF16-TUNE K1 and K2](#qwen4-the-own-bf16-prompt-kernels-after-ko-bf16-tune-k1-and-k2-22-december-2026-measured)): on antirez's 1,314-token prompt the own kernels took 1.067 times oneMKL's prompt time at the default batch (level by its rule) and 1.045 times at `-b 512` (slower). The figures of this section are higher than the oneMKL figures that the tables gave before, but those came from other sessions at an earlier state of the program: they show no gain over oneMKL.
+
 ## Qwen4 long prompts on the GPU (LP-B3)
 
 ### Today's numbers (after the 8-row phase 3, 18 December 2026)
+
+Since 23 December 2026 the numbers to expect are in [Qwen4 speeds with the own BF16 kernels as the default](#qwen4-speeds-with-the-own-bf16-kernels-as-the-default-23-december-2026-measured), which measured the 1,314-token prompt and the 8,192- and 20,000-token antirez and 8,192-token DASLab IQ3_S prompts again; the numbers of this section were measured when oneMKL took the large BF16 products of the dense first batch, and stay as a dated record. The 4,000-token run and the 20,000-token run in a fresh process of this section were not measured again.
 
 Commit bd419e06 ("K1: phase 3 of the flash list attention multiplies 8-row matrices") changed the third phase of the list attention (`attn_tokens` in `src/sycl/kernels_lp_flash.hpp`): it multiplies the probabilities of the 8 query heads of a KV head as 8-row matrices into 8-row accumulators, where it multiplied 16 rows and dropped rows 8 to 15, which were copies of rows 0 to 7. The results are bit-equal: the generated texts of the 12 runs of the before-and-after series below, of the profiled pair and of the reviewer's 8 runs are byte-equal, the `lp_sparse` deviations are unchanged, and `lp_flash_bench` gives equal output hashes in its 9 `xmx` cases in each of two checks (its 9 `nomat` cases do not depend on the keys and values, so they prove nothing here).
 
@@ -959,6 +996,8 @@ In LP-B3 the warm prompt speed fell with the length, as it should for an attenti
 **Correctness against the reference** (CPU and GPU, `tests/test_q4_forward.sh`, standard factor 2, with the reference's tie-order sample `i`, [testing](dev/testing.md#qwen4-reference-noise-floor-and-thresholds)): Unsloth 8K and 20K, antirez 8K and 20K pass on the GPU; on the CPU all pass but antirez's 20K KL median (3.41e-2 against the limit 2.42e-2), which has a lead-approved entry (factor 3 for that one check). Device losses: 1 in 45 long-prompt GPU runs (`docs/roadmap/epic-evidence/Q4/longprompt/laptop/round-1b/device-loss.md`: runs of the sparse path on the real files, counted from the run scopes; the loss was the first antirez 20K run).
 
 ## Qwen4 generation speed to expect (the gate, 16 December 2026)
+
+Since 23 December 2026 the generation speeds to expect are in [Qwen4 speeds with the own BF16 kernels as the default](#qwen4-speeds-with-the-own-bf16-kernels-as-the-default-23-december-2026-measured) (10 runs a file with the own BF16 kernels); this section is the gate's dated record, measured with oneMKL.
 
 At the settings of the user's test (`--cache-mib 12288`, drafting at its default, the 1,314-token prompt `p1314.ids`, warm, greedy, 64 generated tokens, AC power), expect **about 14 tok/s on antirez's file and about 22 tok/s on DASLab IQ3_S**. The higher figures in the two sections below are single runs of another day.
 
