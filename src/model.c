@@ -858,6 +858,7 @@ model_timers model_get_timers(const model *m) {
 }
 
 void model_reset(model *m) {
+    model_q4_ple_pre_settle(m); // N1: an n-gram read-ahead is dropped
     for (int i = 0; i < m->n_slots; i++)
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->recurrent) state_ops_for(m->slots[i].kind)->reset(m, &m->slots[i]);
     if (m->arch->extra) m->arch->extra->reset(m);
@@ -1304,6 +1305,7 @@ static void ensure_snapshots(model *m, int n_keep) {
 
 void model_rollback(model *m, int n) {
     if (n <= 0 || n > m->n_kept) die("rollback of %d tokens: %d kept", n, m->n_kept);
+    model_q4_ple_pre_settle(m); // N1: an n-gram read-ahead is dropped
     for (int i = 0; i < m->n_slots; i++)
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->recurrent) state_ops_for(m->slots[i].kind)->restore(m, &m->slots[i], n);
     if (m->arch->extra) m->arch->extra->restore(m, n);
@@ -1367,6 +1369,7 @@ const int *model_history(const model *m, int *n) {
 
 void model_set_history(model *m, const int *tokens, int n) {
     if (n > m->n_ctx) die("history of %d tokens exceeds context %d", n, m->n_ctx);
+    model_q4_ple_pre_settle(m); // N1: an n-gram read-ahead is dropped (model_reset does it too)
     model_reset(m);
     if (n) memcpy(m->kv_tokens, tokens, (size_t)n * sizeof(int));
     m->n_kv_valid = n;
@@ -1405,6 +1408,7 @@ void model_kv_cell_write(model *m, int cell, const void *in) {
 }
 
 int model_state_load(model *m, const model_state *s) {
+    model_q4_ple_pre_settle(m); // N1: an n-gram read-ahead is dropped, whether the state loads or not
     if (s->n_past > m->n_kv_valid || memcmp(s->tokens, m->kv_tokens, (size_t)s->n_past * sizeof(int)) != 0) return 0;
     const char *p = s->data;
     for (int i = 0; i < m->n_slots; i++) {
@@ -2670,6 +2674,13 @@ void model_mtp_step(model *m, int tok, const float *h_in, float *logits, float *
 void model_mtp_rewind(model *m) { need_draft(m)->rewind(m); }
 const float *model_mtp_pending_h(const model *m) { return need_draft(m)->pending(m); }
 void model_mtp_catchup(model *m, const int *tokens, const float *h_in, int n, const float *h_next) { need_draft(m)->catchup(m, tokens, h_in, n, h_next); }
+
+// N1: the hint of the n-gram read-ahead (model.h). Only the GPU path reads the rows on the E-core worker; the CPU (--cpu, SLUICE_PLE_CPU, --dump-attn, which decodes on the CPU) reads them
+// on its own thread, so the hint is ignored there.
+void model_decode_hint(model *m, const int *next_tokens, int n_next) {
+    if (!m->gpu || m->dbg_attn || m->ple_layer < 0 || getenv("SLUICE_PLE_CPU")) return;
+    model_q4_ple_pre_hint(m, next_tokens, n_next);
+}
 
 void model_decode(model *m, const int *tokens, int n, float *logits_out) {
     if (!m->draft) {

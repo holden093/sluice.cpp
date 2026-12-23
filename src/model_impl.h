@@ -167,7 +167,8 @@ struct model {
     ple_hash_params ple;
     struct ple_reader *ple_rd;
     struct ple_probe *ple_probe; // test only (Q4.10n): when set, the CPU's n-gram layer copies its intermediate tensors there
-    struct ple_pre *ple_pre; // the E-core worker that fetches the rows of a batch ahead (Q4.10n), created at the first job
+    struct ple_pre *ple_pre; // the E-core worker that fetches the rows of a batch ahead (Q4.10n), created at the first job or hint
+    int ple_ahead; // N1: the read-ahead of the next batch's rows: 0 not read yet, 1 on, 2 off (SLUICE_PLE_AHEAD=0), read at the model's first hint
     int ple_conv_kernel, ple_hist_len, ple_row; // ple_row: values of one table row (128)
     float *ple_hist, *ple_snap;
     // the indexer (idx_dim > 0): heads, key width, block size, blocks selected per token
@@ -335,9 +336,18 @@ typedef struct ple_probe { float *key, *value, *gate, *normalized; } ple_probe;
 // *seconds (may be NULL) gets the time of the hash and the reads.
 void model_q4_ple_rows(model *m, struct pool *p, int n, int pos0, float *emb, double *seconds);
 // The same on the E-core worker, asynchronously: _start returns at once, _wait returns when the rows are in emb (and the seconds the hash and reads took), _free stops the worker.
+// _start is the current batch's job alone (the test hook gpu_sycl_q4_ple; it settles an ahead job first); the forward starts a batch with _batch.
 void model_q4_ple_pre_start(model *m, int n, int pos0, float *emb);
 double model_q4_ple_pre_wait(model *m);
 void model_q4_ple_pre_free(model *m);
+// N1, the read-ahead of the next batch's rows (src/model_qwen4.c, docs/dev/gpu-backend.md): _hint is the qwen4exp part of model_decode_hint (the model-free tests call it directly: they have
+// no GPU backend); _batch starts a batch whose ids q4_run wrote into m->kv_tokens[pos0 ..] and returns the buffer of its rows (emb, or emb_ahead when the ahead job read exactly this batch;
+// an ahead job then goes into the other one); _settle stops and drops the ahead job and the pending hint (model_reset, model_set_history, model_state_load, model_rollback, gpu_destroy, the
+// CPU's n-gram layer, _free); _idle (tests) waits until no job is pending or running.
+void model_q4_ple_pre_hint(model *m, const int *ids, int n);
+float *model_q4_ple_pre_batch(model *m, const int *tokens, int n, int pos0, float *emb, float *emb_ahead);
+void model_q4_ple_pre_settle(model *m);
+void model_q4_ple_pre_idle(model *m);
 
 // The indexer of qwen4exp (src/model_idx.c): per token, which cells the attention of an indexed layer reads. A token whose context holds no more blocks than the budget reads
 // them all (count -1: the dense scan); else the top idx_top_blocks blocks by score and the cells of its own incomplete block (cells[t], ascending).

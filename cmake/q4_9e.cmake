@@ -26,6 +26,9 @@ if(SLUICE_SYCL)
         # KO-BF16-TUNE F1: the own BF16 kernels' device scratch, reserved by gpu_create and allocated once at the first own product (the default since KO-BF16-SWITCH W1; SLUICE_BF16_OWN=0 reserves nothing; tests/test_q4_own_scratch.sh).
         add_test(NAME q4_gpu_antirez_own_scratch COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_own_scratch.sh ${az})
         set_tests_properties(q4_gpu_antirez_own_scratch PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
+        # N1: the n-gram rows of the next prompt batch read ahead: the 1,314-token prompt at -b 512 with the read-ahead on and off (SLUICE_PLE_AHEAD=0), the --stats counts and the same text (tests/test_q4_gpu_ngram_ahead.sh).
+        add_test(NAME q4_gpu_antirez_ngram_ahead COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_gpu_ngram_ahead.sh ${az})
+        set_tests_properties(q4_gpu_antirez_ngram_ahead PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
         set_tests_properties(q4_gpu_antirez_forward_short q4_gpu_antirez_forward_long q4_gpu_antirez_gen PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000 ENVIRONMENT "Q4_GPU=1")
     endif()
 endif()

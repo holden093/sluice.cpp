@@ -532,6 +532,18 @@ static size_t find_boundaries(const engine *e, const engine_token *t, size_t n, 
     return k;
 }
 
+// N1, the hint of the n-gram read-ahead: the length of the batch that the prefill loop of run_turn decodes after the one that ends at `at` (it starts at `at`), 0 when the prompt ends there.
+// The loop's own rule: a batch ends at the segment's end (the next turn boundary bs[bi], or n) or after n_ubatch tokens; at a segment's end the loop saves a point and moves bi past it.
+static size_t prefill_next(const size_t *bs, size_t nb, size_t bi, size_t seg_end, size_t at, size_t n, size_t n_ubatch) {
+    size_t s = seg_end;
+    while (at >= s) {
+        if (at >= n) return 0;
+        if (bi < nb && bs[bi] == s) bi++;
+        s = bi < nb && bs[bi] < n ? bs[bi] : n;
+    }
+    return s - at < n_ubatch ? s - at : n_ubatch;
+}
+
 static void report(engine *e, qev *q) {
     q->ev.n_slot_tokens = (int64_t)e->n_slot;
     if (e->n_slot) { q->slot = xmalloc(e->n_slot * sizeof *q->slot); memcpy(q->slot, e->slot, e->n_slot * sizeof *q->slot); }
@@ -982,6 +994,8 @@ static void run_turn(engine *e, const engine_request *r) {
         while (done < seg_end) {
             if (atomic_load(&e->cancel)) { cancelled = 1; break; }
             const size_t k = seg_end - done < (size_t)n_ubatch ? seg_end - done : (size_t)n_ubatch;
+            const size_t nk = prefill_next(bs, nb, bi, seg_end, done + k, n, (size_t)n_ubatch); // N1: the next batch, for the n-gram read-ahead
+            if (nk) model_decode_hint(m, (const int *)r->tokens + done + k, (int)nk);
             model_decode(m, (const int *)r->tokens + done, (int)k, e->logits);
             for (size_t i = 0; i < k; i++) slot_add(e, r->tokens[done + i]);
             done += k;
@@ -1069,6 +1083,8 @@ static void run_turn(engine *e, const engine_request *r) {
     if (suf && model_n_past(m) + n_suf <= reach) {
         for (int i = 0; i < n_suf; i += n_ubatch) {
             const int k = n_suf - i < n_ubatch ? n_suf - i : n_ubatch;
+            const int left = n_suf - i - k; // N1: the next batch, for the n-gram read-ahead
+            if (left > 0) model_decode_hint(m, suf + i + k, left < n_ubatch ? left : n_ubatch);
             model_decode(m, suf + i, k, e->logits);
             for (int j = 0; j < k; j++) slot_add(e, suf[i + j]);
         }

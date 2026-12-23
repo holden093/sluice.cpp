@@ -115,6 +115,15 @@ void pc_after_token(prompt_cache *c) {
     if (model_n_past(c->m) % c->interval == 0) pc_checkpoint(c);
 }
 
+// The end of the batch that starts at i: at most n_ubatch tokens, cut at the next checkpoint, and before the last token too, so resending this prompt can skip all the rest.
+static int pc_cut(const prompt_cache *c, int i, int n, int n_ubatch) {
+    int j = i + n_ubatch < n ? i + n_ubatch : n;
+    const int next_ck = (i / c->interval + 1) * c->interval;
+    if (next_ck < j) j = next_ck;
+    if (i < n - 1 && j > n - 1) j = n - 1;
+    return j;
+}
+
 int pc_decode_prompt(prompt_cache *c, const int *ids, int n, int n_ubatch, float *logits) {
     model *m = c->m;
     int n_hist;
@@ -139,11 +148,8 @@ int pc_decode_prompt(prompt_cache *c, const int *ids, int n, int n_ubatch, float
 
     int i = resume;
     while (i < n) {
-        int j = i + n_ubatch < n ? i + n_ubatch : n;
-        const int next_ck = (i / c->interval + 1) * c->interval;
-        if (next_ck < j) j = next_ck;
-        // Stop before the last token too, so resending this prompt can skip all the rest.
-        if (i < n - 1 && j > n - 1) j = n - 1;
+        const int j = pc_cut(c, i, n, n_ubatch);
+        if (j < n) model_decode_hint(m, ids + j, pc_cut(c, j, n, n_ubatch) - j); // N1: the next batch (the same rule), for the n-gram read-ahead
         model_decode(m, ids + i, j - i, logits);
         i = j;
         if (i < n && (i % c->interval == 0 || i == n - 1)) pc_checkpoint(c);

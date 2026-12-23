@@ -183,6 +183,8 @@ static void decode_tokens(chat *ch, const int *ids, int n, int check_int, int *d
     for (; i < n; i += c->n_ubatch) {
         if (check_int && i > 0 && chat_int(ch)) break;
         const int k = n - i < c->n_ubatch ? n - i : c->n_ubatch;
+        const int left = n - i - k; // N1: the next batch, for the n-gram read-ahead (an interrupt before it only costs the read)
+        if (left > 0) model_decode_hint(c->m, ids + i + k, left < c->n_ubatch ? left : c->n_ubatch);
         model_decode(c->m, ids + i, k, c->logits);
         if (check_int && ch->hook_turn == ch->attempts && (ch->hook_last ? i + k >= n : (i == 0 && i + k < n))) { ch->hook_turn = 0; ch->int_local = 1; }
         status_tick(ch);

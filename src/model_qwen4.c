@@ -218,16 +218,17 @@ static void ple_conv_task(void *arg, int task, int thread) {
     free(half);
 }
 
-// The token-only part of the n-gram layer (Q4.10n): the table's rows of the batch (the hash of each token and its predecessors in m->kv_tokens, the reads) decoded to floats,
-// emb [n][n_heads][ple_row]. It reads nothing of the residual, so the GPU backend runs it on the E-cores while layer 0 runs. p is the pool of the reads; *seconds gets the hash and read time.
-void model_q4_ple_rows(model *m, pool *p, int n, int pos0, float *emb, double *seconds) {
+// The token-only part of the n-gram layer (Q4.10n): the table's rows of the batch (the hash of each token and its predecessors, the reads) decoded to floats, emb [n][n_heads][ple_row].
+// It reads nothing of the residual, so the GPU backend runs it on the E-cores while layer 0 runs. p is the pool of the reads; *seconds gets the hash and read time. seq[t] is the id at
+// position pos0 + t, for t from -(ngram - 1) where that position is 0 or more: m->kv_tokens + pos0 for a batch that q4_run wrote there, or an ahead job's own copy (N1).
+static void ple_rows_seq(model *m, pool *p, int n, int pos0, const int *seq, float *emb, double *seconds) {
     const int nh = m->ple.n_heads;
     const double t0 = now_sec();
     int64_t *rows = xmalloc((size_t)n * (size_t)nh * sizeof(int64_t));
     for (int t = 0; t < n; t++) {
         int prev[8];
-        for (int k = 0; k < m->ple.ngram - 1; k++) prev[k] = pos0 + t - 1 - k >= 0 ? m->kv_tokens[pos0 + t - 1 - k] : -1;
-        ple_hash_rows(&m->ple, m->kv_tokens[pos0 + t], prev, rows + (size_t)t * (size_t)nh);
+        for (int k = 0; k < m->ple.ngram - 1; k++) prev[k] = pos0 + t - 1 - k >= 0 ? seq[t - 1 - k] : -1;
+        ple_hash_rows(&m->ple, seq[t], prev, rows + (size_t)t * (size_t)nh);
     }
     const int row_vals = m->ple_row;
     const size_t rb = gguf_row_bytes(m->ple_type, row_vals);
@@ -240,19 +241,32 @@ void model_q4_ple_rows(model *m, pool *p, int n, int pos0, float *emb, double *s
     free(rows);
 }
 
-// The E-core worker (Q4.10n): one thread pinned to the first E-core with a pool of E-cores for the reads, started lazily; a job is a batch's rows. The CPUs are the upper half of the online
-// ones (cpu4-7 of the Core Ultra 7 258V: the P-cores keep cpu0-3). SLUICE_TEST_PLE_PRE_DELAY_MS (tests only): the worker waits this long before the job, so a reader that does not wait for it sees stale rows.
+void model_q4_ple_rows(model *m, pool *p, int n, int pos0, float *emb, double *seconds) { ple_rows_seq(m, p, n, pos0, m->kv_tokens + pos0, emb, seconds); }
+
+// The E-core worker (Q4.10n): one thread pinned to the first E-core with a pool of E-cores for the reads, started lazily (at the model's first job or hint); a job is a batch's rows. The CPUs
+// are the upper half of the online ones (cpu4-7 of the Core Ultra 7 258V: the P-cores keep cpu0-3). SLUICE_TEST_PLE_PRE_DELAY_MS (tests only): the worker waits this long before every job
+// (the current batch's and an ahead job), so a reader that does not wait for it sees stale rows.
+// N1, the read-ahead: two jobs, run one after the other by the one thread (the table reader and its row cache have no lock): the current batch's job (cur) first, then the ahead job, the rows
+// of the batch that a hint (model_q4_ple_pre_hint) announced, read while the current batch runs on the GPU. An ahead job carries its own copy of the ids it hashes from (the ngram - 1 ids
+// before its batch, -1 before position 0, then its n ids): m->kv_tokens changes under it (rollback, model_set_history). All counters of m->t are written by the calling thread only.
+typedef struct ple_job {
+    int state; // 0 none, 1 pending, 2 running, 3 done
+    int n, pos0;
+    float *emb;
+    int *ids; // NULL: the current batch's job, which hashes from m->kv_tokens as before N1; an ahead job: its copy, [ngram - 1 + n]
+    double seconds;
+} ple_job;
+
 typedef struct ple_pre {
     pthread_t thread;
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    int state; // 0 idle, 1 job pending, 2 job running, 3 done, 4 quit
+    int quit;
     model *m;
-    int n, pos0;
-    float *emb;
+    ple_job cur, ahead;
+    int *ahead_ids; // the ahead job's copy: ngram - 1 + n_ubatch ids
+    int *hint, hint_n; // the pending hint: its ids (n_ubatch), 0: none
     int first_cpu, n_cpus;
-    double seconds;
-    char started;
 } ple_pre;
 
 static void *ple_pre_main(void *arg) {
@@ -260,15 +274,18 @@ static void *ple_pre_main(void *arg) {
     pool *p = pool_create_on(w->n_cpus, w->first_cpu); // this thread is worker 0 of the pool, pinned to first_cpu
     for (;;) {
         pthread_mutex_lock(&w->mu);
-        while (w->state != 1 && w->state != 4) pthread_cond_wait(&w->cv, &w->mu);
-        if (w->state == 4) { pthread_mutex_unlock(&w->mu); break; }
-        w->state = 2;
+        while (!w->quit && w->cur.state != 1 && w->ahead.state != 1) pthread_cond_wait(&w->cv, &w->mu);
+        if (w->quit) { pthread_mutex_unlock(&w->mu); break; }
+        ple_job *j = w->cur.state == 1 ? &w->cur : &w->ahead; // the current batch's job first
+        j->state = 2;
         pthread_mutex_unlock(&w->mu);
         const char *delay = getenv("SLUICE_TEST_PLE_PRE_DELAY_MS");
         if (delay) usleep((useconds_t)atoi(delay) * 1000);
-        model_q4_ple_rows(w->m, p, w->n, w->pos0, w->emb, &w->seconds);
+        const model *m = w->m;
+        if (j->ids) ple_rows_seq(w->m, p, j->n, j->pos0, j->ids + (m->ple.ngram - 1), j->emb, &j->seconds);
+        else model_q4_ple_rows(w->m, p, j->n, j->pos0, j->emb, &j->seconds);
         pthread_mutex_lock(&w->mu);
-        w->state = 3;
+        j->state = 3;
         pthread_cond_broadcast(&w->cv);
         pthread_mutex_unlock(&w->mu);
     }
@@ -276,52 +293,175 @@ static void *ple_pre_main(void *arg) {
     return NULL;
 }
 
-void model_q4_ple_pre_start(model *m, int n, int pos0, float *emb) {
-    if (!m->ple_pre) {
-        ple_pre *w = xcalloc(1, sizeof *w);
-        pthread_mutex_init(&w->mu, NULL);
-        pthread_cond_init(&w->cv, NULL);
-        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        w->first_cpu = ncpu >= 2 ? (int)(ncpu / 2) : 0;
-        w->n_cpus = ncpu >= 2 ? (int)(ncpu - ncpu / 2) : 1;
-        if (w->n_cpus > pool_threads(m->pool)) w->n_cpus = pool_threads(m->pool); // the reader has a buffer a thread of the main pool
-        if (pthread_create(&w->thread, NULL, ple_pre_main, w)) die_errno("pthread_create n-gram prefetch");
-        w->started = 1;
-        m->ple_pre = w;
-    }
-    ple_pre *w = m->ple_pre;
-    pthread_mutex_lock(&w->mu);
-    if (w->state == 1 || w->state == 2) die("n-gram prefetch: a job is still running");
+static ple_pre *ple_pre_get(model *m) {
+    if (m->ple_pre) return m->ple_pre;
+    ple_pre *w = xcalloc(1, sizeof *w);
+    pthread_mutex_init(&w->mu, NULL);
+    pthread_cond_init(&w->cv, NULL);
     w->m = m;
-    w->n = n;
-    w->pos0 = pos0;
-    w->emb = emb;
-    w->state = 1;
+    const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    w->first_cpu = ncpu >= 2 ? (int)(ncpu / 2) : 0;
+    w->n_cpus = ncpu >= 2 ? (int)(ncpu - ncpu / 2) : 1;
+    if (w->n_cpus > pool_threads(m->pool)) w->n_cpus = pool_threads(m->pool); // the reader has a buffer a thread of the main pool
+    w->hint = xmalloc((size_t)(m->n_ubatch > 0 ? m->n_ubatch : 1) * sizeof(int));
+    w->ahead_ids = xmalloc(((size_t)m->ple.ngram + (size_t)(m->n_ubatch > 0 ? m->n_ubatch : 1)) * sizeof(int));
+    if (pthread_create(&w->thread, NULL, ple_pre_main, w)) die_errno("pthread_create n-gram prefetch");
+    m->ple_pre = w;
+    return w;
+}
+
+// With w->mu held: blocks while job j is pending or running; the time goes to the --stats "(n-gram wait)" line.
+static void job_wait_locked(model *m, ple_pre *w, ple_job *j) {
+    if (j->state != 1 && j->state != 2) return;
+    const double t0 = now_sec();
+    while (j->state == 1 || j->state == 2) pthread_cond_wait(&w->cv, &w->mu);
+    m->t.ple_wait += now_sec() - t0;
+}
+
+// With w->mu held: the ahead job stops (a pending one is taken back before it starts, a running one is waited for) and its rows are dropped; counted as a dropped read-ahead. Its seconds of
+// work, if it ran, go to m->t.ple ("(n-gram reads)").
+static void ahead_drop_locked(model *m, ple_pre *w) {
+    if (!w->ahead.state) return;
+    if (w->ahead.state == 1) w->ahead.state = 0;
+    job_wait_locked(m, w, &w->ahead);
+    if (w->ahead.state == 3) m->t.ple += w->ahead.seconds;
+    w->ahead.state = 0;
+    m->t.ple_ahead_dropped++;
+}
+
+// Settle (N1): before anything that changes what an ahead job assumes (the position, the history, the state) and before the caller frees a row buffer or reads the table itself. Waits for
+// every job of the worker to stop, drops the ahead job and the pending hint. A no-op without a worker.
+void model_q4_ple_pre_settle(model *m) {
+    ple_pre *w = m->ple_pre;
+    if (!w) return;
+    pthread_mutex_lock(&w->mu);
+    w->hint_n = 0;
+    ahead_drop_locked(m, w);
+    job_wait_locked(m, w, &w->cur);
+    pthread_mutex_unlock(&w->mu);
+}
+
+// The qwen4exp part of model_decode_hint (src/model.c checks the backend first): the ids of the batch after the next one, copied. Ignored without an n-gram layer, with SLUICE_PLE_AHEAD=0
+// (read at the model's first hint) and for fewer than 64 or more than n_ubatch tokens; a later hint replaces an earlier one that no batch has taken yet.
+void model_q4_ple_pre_hint(model *m, const int *ids, int n) {
+    if (m->ple_layer < 0 || !m->ple_rd) return;
+    if (!m->ple_ahead) {
+        const char *v = getenv("SLUICE_PLE_AHEAD");
+        m->ple_ahead = v && !strcmp(v, "0") ? 2 : 1;
+    }
+    if (m->ple_ahead != 1 || !ids || n < 64 || n > m->n_ubatch) return;
+    ple_pre *w = ple_pre_get(m);
+    pthread_mutex_lock(&w->mu);
+    memcpy(w->hint, ids, (size_t)n * sizeof(int));
+    w->hint_n = n;
+    pthread_mutex_unlock(&w->mu);
+}
+
+// The ahead job holds exactly the arriving batch: the same position, the same count, every id the same, and the ngram - 1 ids before the position (m->kv_tokens, -1 before 0) the same as its copy.
+static int ahead_matches(const model *m, const ple_pre *w, const int *tokens, int n, int pos0) {
+    const ple_job *j = &w->ahead;
+    if (j->pos0 != pos0 || j->n != n) return 0;
+    const int c = m->ple.ngram - 1;
+    for (int i = 0; i < c; i++) {
+        const int pos = pos0 - c + i;
+        if (j->ids[i] != (pos >= 0 ? m->kv_tokens[pos] : -1)) return 0;
+    }
+    for (int t = 0; t < n; t++)
+        if (j->ids[c + t] != tokens[t]) return 0;
+    return 1;
+}
+
+// A batch starts (q4_run, after it wrote tokens into m->kv_tokens[pos0 ..]): returns the buffer that holds, or will hold once model_q4_ple_pre_wait returns, this batch's rows: emb or, when
+// an ahead job read exactly this batch, emb_ahead (the caller swaps its two buffers then). An ahead job that does not match is dropped after it stopped, and the current job is started into emb.
+// A pending hint then becomes the next ahead job, into the buffer that does not hold this batch's rows, unless its batch would end past the context.
+float *model_q4_ple_pre_batch(model *m, const int *tokens, int n, int pos0, float *emb, float *emb_ahead) {
+    ple_pre *w = ple_pre_get(m);
+    pthread_mutex_lock(&w->mu);
+    if (w->cur.state == 1 || w->cur.state == 2) die("n-gram prefetch: a job is still running");
+    float *rows = emb;
+    int matched = 0;
+    if (w->ahead.state) {
+        if (ahead_matches(m, w, tokens, n, pos0)) {
+            if (w->ahead.emb != emb_ahead) die("n-gram read-ahead: the rows are not in the ahead buffer");
+            job_wait_locked(m, w, &w->ahead);
+            m->t.ple += w->ahead.seconds;
+            w->ahead.state = 0;
+            m->t.ple_ahead_used++;
+            rows = emb_ahead;
+            matched = 1;
+        } else {
+            ahead_drop_locked(m, w);
+        }
+    }
+    if (!matched) w->cur = (ple_job){.state = 1, .n = n, .pos0 = pos0, .emb = emb};
+    else w->cur.state = 0;
+    if (w->hint_n) {
+        const int nn = w->hint_n, p1 = pos0 + n, c = m->ple.ngram - 1;
+        w->hint_n = 0;
+        if (p1 + nn <= m->n_ctx) {
+            int *ids = w->ahead_ids;
+            for (int i = 0; i < c; i++) {
+                const int pos = p1 - c + i;
+                ids[i] = pos >= 0 ? m->kv_tokens[pos] : -1;
+            }
+            memcpy(ids + c, w->hint, (size_t)nn * sizeof(int));
+            w->ahead = (ple_job){.state = 1, .n = nn, .pos0 = p1, .emb = rows == emb ? emb_ahead : emb, .ids = ids};
+        }
+    }
+    pthread_cond_broadcast(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+    return rows;
+}
+
+// The current batch's job alone (the test hook gpu_sycl_q4_ple): an ahead job is settled first.
+void model_q4_ple_pre_start(model *m, int n, int pos0, float *emb) {
+    model_q4_ple_pre_settle(m);
+    ple_pre *w = ple_pre_get(m);
+    pthread_mutex_lock(&w->mu);
+    if (w->cur.state == 1 || w->cur.state == 2) die("n-gram prefetch: a job is still running");
+    w->cur = (ple_job){.state = 1, .n = n, .pos0 = pos0, .emb = emb};
     pthread_cond_broadcast(&w->cv);
     pthread_mutex_unlock(&w->mu);
 }
 
-// Blocks until the job started last is done (a no-op when none is pending); returns the seconds of the hash and the reads.
+// Blocks until the current batch's job is done (an ahead job goes on); returns the seconds of its hash and reads, 0 when the batch started none (no worker, or its rows came from the
+// read-ahead). The time blocked goes to m->t.ple_wait.
 double model_q4_ple_pre_wait(model *m) {
     ple_pre *w = m->ple_pre;
     if (!w) return 0;
     pthread_mutex_lock(&w->mu);
-    while (w->state == 1 || w->state == 2) pthread_cond_wait(&w->cv, &w->mu);
-    if (w->state == 3) w->state = 0;
-    const double s = w->seconds;
+    job_wait_locked(m, w, &w->cur);
+    double s = 0;
+    if (w->cur.state == 3) {
+        w->cur.state = 0;
+        s = w->cur.seconds;
+    }
     pthread_mutex_unlock(&w->mu);
     return s;
+}
+
+// Tests: blocks until the worker has no job pending or running, and changes nothing else (a done ahead job stays for its batch).
+void model_q4_ple_pre_idle(model *m) {
+    ple_pre *w = m->ple_pre;
+    if (!w) return;
+    pthread_mutex_lock(&w->mu);
+    while (w->cur.state == 1 || w->cur.state == 2 || w->ahead.state == 1 || w->ahead.state == 2) pthread_cond_wait(&w->cv, &w->mu);
+    pthread_mutex_unlock(&w->mu);
 }
 
 void model_q4_ple_pre_free(model *m) {
     ple_pre *w = m->ple_pre;
     if (!w) return;
-    model_q4_ple_pre_wait(m);
+    model_q4_ple_pre_settle(m);
     pthread_mutex_lock(&w->mu);
-    w->state = 4;
+    w->quit = 1;
     pthread_cond_broadcast(&w->cv);
     pthread_mutex_unlock(&w->mu);
     pthread_join(w->thread, NULL);
+    pthread_mutex_destroy(&w->mu);
+    pthread_cond_destroy(&w->cv);
+    free(w->hint);
+    free(w->ahead_ids);
     free(w);
     m->ple_pre = NULL;
 }
@@ -334,6 +474,7 @@ static void q4_ple(model *m, int il, float *res, int n, int pos0, int n_keep, q4
     const int row_vals = m->ple_row;
     float *emb = model_arena_alloc(m, (size_t)n * (size_t)nh * (size_t)row_vals * 4);
     double secs = 0;
+    model_q4_ple_pre_settle(m); // N1: the reader has one user; the CPU path reads on this thread
     model_q4_ple_rows(m, m->pool, n, pos0, emb, &secs);
     m->t.ple += secs;
     if (tap) tap(tap_ctx, "ple_embd", -1, emb, n, nh * row_vals);

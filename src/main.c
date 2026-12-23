@@ -419,6 +419,7 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
     print_stage_line("mtp head", b->mtp - a->mtp, c->mtp - b->mtp, t_prompt, t_gen, n_gen);
     print_stage_line("(indexer)", b->idx - a->idx, c->idx - b->idx, t_prompt, t_gen, n_gen);
     print_stage_line("(n-gram reads)", b->ple - a->ple, c->ple - b->ple, t_prompt, t_gen, n_gen);
+    print_stage_line("(n-gram wait)", b->ple_wait - a->ple_wait, c->ple_wait - b->ple_wait, t_prompt, t_gen, n_gen);
     print_stage_line("(gdn update)", b->deltanet_update - a->deltanet_update, c->deltanet_update - b->deltanet_update, t_prompt, t_gen, n_gen);
     print_stage_line("(attn scan)", b->attention_scan - a->attention_scan, c->attention_scan - b->attention_scan, t_prompt, t_gen, n_gen);
     print_stage_line("(pool wake)", b->pool_wake - a->pool_wake, c->pool_wake - b->pool_wake, t_prompt, t_gen, n_gen);
@@ -429,6 +430,9 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
                 (unsigned long long)(p1->rows - p0->rows), (unsigned long long)(p1->unique - p0->unique), (unsigned long long)(p1->cache_hits - p0->cache_hits), (unsigned long long)(p1->reads - p0->reads), (double)(p1->bytes - p0->bytes) / (1 << 20),
                 (unsigned long long)(p2->rows - p1->rows), (unsigned long long)(p2->unique - p1->unique), (unsigned long long)(p2->cache_hits - p1->cache_hits), (unsigned long long)(p2->reads - p1->reads), (double)(p2->bytes - p1->bytes) / (1 << 20),
                 n_gen ? (double)(p2->reads - p1->reads) / n_gen : 0, n_gen ? (double)(p2->bytes - p1->bytes) / 1024.0 / n_gen : 0);
+        // N1: the prompt's batches that took their rows from the read-ahead, and the read-aheads dropped (docs/dev/gpu-backend.md)
+        fprintf(stderr, "n-gram      prompt read-ahead: %llu batches from the read-ahead, %llu dropped\n", (unsigned long long)(b->ple_ahead_used - a->ple_ahead_used),
+                (unsigned long long)(b->ple_ahead_dropped - a->ple_ahead_dropped));
     }
     const double wall_p = b->pool_wall - a->pool_wall, wall_g = c->pool_wall - b->pool_wall;
     const int th = model_n_threads(m);
@@ -718,6 +722,8 @@ int main(int argc, char **argv) {
         const int n_warm_prompt = a.warm_tokens < n_ids ? a.warm_tokens : n_ids;
         for (int i = 0; i < n_warm_prompt; i += a.n_ubatch) {
             const int n = n_warm_prompt - i < a.n_ubatch ? n_warm_prompt - i : a.n_ubatch;
+            const int left = n_warm_prompt - i - n; // N1: the next batch, for the n-gram read-ahead
+            if (left > 0) model_decode_hint(m, ids + i + n, left < a.n_ubatch ? left : a.n_ubatch);
             model_decode(m, ids + i, n, logits);
         }
         sampler greedy;
@@ -756,6 +762,8 @@ int main(int argc, char **argv) {
     } else {
         for (int i = 0; i < n_ids; i += a.n_ubatch) {
             int n = n_ids - i < a.n_ubatch ? n_ids - i : a.n_ubatch;
+            const int left = n_ids - i - n; // N1: the next batch, for the n-gram read-ahead
+            if (left > 0) model_decode_hint(m, ids + i + n, left < a.n_ubatch ? left : a.n_ubatch);
             model_decode(m, ids + i, n, logits);
         }
     }

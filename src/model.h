@@ -33,7 +33,9 @@ typedef struct {
     double embed, routing, experts, shared, deltanet, deltanet_update, attention, attention_scan, lm_head, mtp;
     double gpu; // waiting for the GPU, which covers all stages except embed and routing
     double io;
-    double ple; // the n-gram table reads (qwen4exp), inside embed/the layers
+    double ple; // the n-gram table reads (qwen4exp): the E-core worker's hash and read seconds of the batches' jobs and of the read-ahead's jobs (overlapped work, not a wait)
+    double ple_wait; // the forward blocked for n-gram rows (qwen4exp on the GPU): at the n-gram layer, and at a batch's start for its read-ahead or to drop one (N1)
+    uint64_t ple_ahead_used, ple_ahead_dropped; // batches whose rows came from the read-ahead; read-aheads dropped (N1)
     double idx; // the indexer (qwen4exp): keys, pooling, scores, selection, inside attention
     double pool_wake, pool_wait, pool_wall, pool_busy;
     uint64_t pool_runs;
@@ -50,6 +52,13 @@ int model_n_ctx(const model *m);
 // Decodes tokens at the current position and writes the last token's logits.
 // n must not exceed n_ubatch, and the context must have room.
 void model_decode(model *m, const int *tokens, int n, float *logits);
+
+// A hint for the n-gram read-ahead (qwen4exp on the GPU, N1): after the batch of the NEXT model_decode or
+// model_decode_rows, the batch after it starts right behind it and is these n_next tokens. The model copies
+// them. Advice only: a wrong or missing hint never changes a result. Ignored without an n-gram layer, on
+// the CPU, with SLUICE_PLE_AHEAD=0, for fewer than 64 or more than n_ubatch tokens, and when that batch
+// would end past the context; a second hint before the next decode replaces the first.
+void model_decode_hint(model *m, const int *next_tokens, int n_next);
 
 // Decodes tokens at the current position without computing logits. The last
 // n_output rows get an output, read with model_row_h and model_row_logits until

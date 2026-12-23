@@ -54,6 +54,7 @@ struct Acts {
     float *res, *xn, *rows, *lo, *gate4, *mixed, *inject, *blk, *xqd, *lqd;
     int8_t *xq, *lq;
     float *pemb; // qwen4exp's n-gram rows of a batch, decoded by the E-core worker: [n][ple.n_heads][ple_row] (Q4.10n)
+    float *pemb2; // N1: the second buffer of the same size: the read-ahead of the next batch's rows (q4_run swaps the two when a batch takes its rows from the read-ahead)
     float *idxrope; // the rope table rows of the pooled blocks a batch makes, [block - idx_b0][n_rot] (Q4.10i); written by the host at the start of a batch, read by the pooling kernels
     // Q4.9f-c-draft hook C1 (m->mtp only): the head's input rows [n][hc][2 * D] and their quantized form, the head mixer's output row and the head's logits (apart from the trunk's, which the draft loop still reads)
     float *mtp_cat, *mtp_qd, *mtp_hout, *mtp_logits;
@@ -508,6 +509,7 @@ size_t act_layout(const model *m, int FS, size_t off[80]) { // Q4.9f-c-draft hoo
         TAKE(N * D, 4); TAKE(N * hc, 4); TAKE(N * D, 4);                                                                   // mixed inject blk
         TAKE(N * hc * D, 1); TAKE(N * hc * D / 32, 4); TAKE(N * RK, 1); TAKE(N * RK / 32, 4);                              // xq xqd lq lqd
         TAKE((size_t)N * (m->ple_layer >= 0 ? (size_t)m->ple.n_heads * (size_t)m->ple_row : 1), 4);                         // pemb (the n-gram rows)
+        TAKE((size_t)N * (m->ple_layer >= 0 ? (size_t)m->ple.n_heads * (size_t)m->ple_row : 1), 4);                         // pemb2 (the next batch's n-gram rows, read ahead: N1)
         TAKE((size_t)(m->idx_compress > 0 ? m->n_ctx / m->idx_compress + 2 : 1) * (size_t)m->n_rot, 4);                       // idxrope (the pooled blocks' rope rows)
         if (m->mtp) { // Q4.9f-c-draft hook C1
             TAKE((size_t)N * hc * 2 * D, 4); TAKE((size_t)N * hc * 2 * D, 1); TAKE((size_t)N * hc * 2 * D / 32, 4); TAKE(D, 4); TAKE(m->n_vocab, 4); // mtp_cat mtp_q mtp_qd mtp_hout mtp_logits
@@ -1056,8 +1058,8 @@ void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res
     memcpy(res_out, a->res, (size_t)n * row * sizeof(float));
 }
 
-// The n-gram layer (Q4.10n). The rows of the batch were fetched and decoded on the E-cores (model_q4_ple_pre_start, started when the forward began); here the CPU thread waits for them (the GPU keeps
-// running what is enqueued) and enqueues the layer's GPU part: the key and value products of the rows (the layer's BF16 matrices), the gate and the normalizations (sk_ple_gate), and the dilated
+// The n-gram layer (Q4.10n). The rows of the batch were fetched and decoded on the E-cores (model_q4_ple_pre_batch, started when the forward began, or read ahead during the batch before: N1);
+// here the CPU thread waits for them (the GPU keeps running what is enqueued; a batch whose rows came from the read-ahead has nothing to wait for here) and enqueues the layer's GPU part: the key and value products of the rows (the layer's BF16 matrices), the gate and the normalizations (sk_ple_gate), and the dilated
 // convolution with its history, the silu and the addition into the residual (sk_ple_conv). Nothing waits for the device. The key lives in a->gate4 (the normalized rows replace it), the value in a->mixed
 // and the gates in a->inject: the buffers of the layer's first mixer, which comes after. SLUICE_PLE_CPU=1 keeps the CPU's path (a comparison switch).
 bool q4_ple_on_gpu(const model *m) { return m->ple_layer >= 0 && !getenv("SLUICE_PLE_CPU"); }
@@ -1067,7 +1069,7 @@ void q4_ple_gpu(gpu *g, int il, int n) {
     Acts *a = &g->a;
     layer *l = &m->layers[il];
     const int hc = m->hc, D = m->n_embd, ein = m->ple.n_heads * m->ple_row;
-    m->t.ple += model_q4_ple_pre_wait(m); // the worker's hash and read seconds: overlapped work (the --stats "(n-gram reads)" line), not time on the critical path
+    m->t.ple += model_q4_ple_pre_wait(m); // the worker's hash and read seconds: overlapped work (the --stats "(n-gram reads)" line); the time blocked here is m->t.ple_wait ("(n-gram wait)")
     const int fk = in_format(l->ple_key.t->type), fv = in_format(l->ple_value.t->type);
     if (fk != fv) die("gpu: the n-gram key and value matrices take different input formats");
     if (l->ple_key.n_in != ein || l->ple_value.n_in != ein || l->ple_key.n_out != hc * D || l->ple_value.n_out != D) die("gpu: the n-gram matrices have shapes %dx%d and %dx%d", l->ple_key.n_out, l->ple_key.n_in, l->ple_value.n_out, l->ple_value.n_in);
@@ -1162,7 +1164,10 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
         model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
     }
     q4_prefetch_setup(g, n, n_output);
-    if (q4_ple_on_gpu(m)) model_q4_ple_pre_start(m, n, pos0, a->pemb); // the n-gram rows on the E-cores while the embedding and layer 0 run
+    if (q4_ple_on_gpu(m)) { // the n-gram rows on the E-cores while the embedding and layer 0 run, or (N1) taken from the read-ahead that ran during the batch before
+        float *rows = model_q4_ple_pre_batch(m, tokens, n, pos0, a->pemb, a->pemb2);
+        if (rows == a->pemb2) std::swap(a->pemb, a->pemb2); // the kernels of q4_ple_gpu read a->pemb; the next ahead job writes a->pemb2
+    }
     // the embedding rows (CPU decode, as the decode loop does), repeated on the streams
     gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
     for (int t = 0; t < n; t++)
@@ -1661,7 +1666,7 @@ static gpu *create_impl(model *m) {
     P(qshid, int8_t); P(qshidd, float); P(qh, int8_t); P(qhd, float); P(qk0, int8_t); P(qk0d, float);
     if (m->hc) {
         P(res, float); P(xn, float); P(rows, float); P(lo, float); P(gate4, float); P(mixed, float); P(inject, float); P(blk, float);
-        P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(pemb, float); P(idxrope, float);
+        P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(pemb, float); P(pemb2, float); P(idxrope, float);
         if (m->mtp) { P(mtp_cat, float); P(mtp_q, int8_t); P(mtp_qd, float); P(mtp_hout, float); P(mtp_logits, float); } // Q4.9f-c-draft hook C1
     }
     P(tab_gate, const void *); P(tab_up, const void *); P(tab_down, const void *);
@@ -1716,6 +1721,7 @@ void gpu_destroy(gpu *g) {
     if (!g) return;
     sk_lp_stage_hook(nullptr, nullptr);
     sk_wait();
+    model_q4_ple_pre_settle(g->m); // N1: no job of the E-core worker writes a row buffer (both are in g->act) after it is unmapped below
     if (g->profile && g->np > 0) {
         double total = 0;
         for (int i = 0; i < g->np; i++) total += g->ptime[i];
