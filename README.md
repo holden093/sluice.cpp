@@ -14,7 +14,7 @@ It is new and has been tested only on this laptop: an Intel Core Ultra 7 258V (A
 - Disk space for a model file (18.2 GB for Qwen3.6, more for Qwen4).
 - For the agent: `bwrap` (bubblewrap, a sandbox tool).
 
-If Intel oneMKL (a math library) is installed, the build uses it. It is not MIT-licensed; `-DSLUICE_ONEMKL=OFF` turns it off ([details](docs/dev/build.md#onemkl-optional)).
+If Intel oneMKL (a math library) is installed, the build links it; its matrix product runs only with `SLUICE_BF16_OWN=0`, because sluice's own BF16 kernels are the default. It is not MIT-licensed; `-DSLUICE_ONEMKL=OFF` turns it off ([details](docs/dev/build.md#onemkl-optional)).
 
 ## Build
 

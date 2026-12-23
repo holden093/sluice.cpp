@@ -1226,7 +1226,7 @@ void q4_diag_end(gpu *g, int n) {
     fprintf(stderr, "slowdiag n=%d: all enqueued at %.1f ms, GPU done at %.1f ms (the host waited %.1f ms for the GPU after enqueueing), mode %d, end at epoch %.3f\n", n, 1e3 * g->diag_enq_end, 1e3 * done, 1e3 * (done - g->diag_enq_end), g->slow_diag, (double)wall.tv_sec + 1e-9 * (double)wall.tv_nsec);
     sk_bf16_own_scratch os;
     sk_bf16_own_scratch_info(&os);
-    if (os.reserved) // KO-BF16-TUNE F1: the own BF16 kernels' blocks (reserved only with SLUICE_BF16_OWN=1 at creation)
+    if (os.reserved) // KO-BF16-TUNE F1: the own BF16 kernels' blocks (reserved at creation unless SLUICE_BF16_OWN=0, KO-BF16-SWITCH W1)
         fprintf(stderr, "slowdiag own bf16 scratch: reserved %zu + %zu bytes, held %zu bytes, %ld allocations, %ld frees\n", os.pack_reserved, os.part_reserved, os.pack_held + os.part_held, os.allocs, os.frees);
     if (g->slow_diag >= 2) {
         const int L = g->m->n_sched < 128 ? g->m->n_sched : 128;
@@ -1540,7 +1540,7 @@ gpu *gpu_create(model *m) {
     }
 }
 
-// KO-BF16-TUNE F1: with SLUICE_BF16_OWN=1 at creation, the own BF16 kernels' two device blocks (kernels_bf16.cpp) are reserved here at the largest request this backend can make, and are then
+// KO-BF16-TUNE F1: with the own BF16 kernels on at creation (the default since KO-BF16-SWITCH W1; SLUICE_BF16_OWN=0 turns them off), their two device blocks (kernels_bf16.cpp) are reserved here at the largest request this backend can make, and are then
 // allocated once at the first own product and never replaced (a request above dies there). The rule: every matrix the backend multiplies, at the largest n of its calls; a new matrix needs its
 // line here. Every product of tokens has n <= n_ubatch and pos0 + n <= n_ctx (decode_rows, q4_forward, q4_decode, the n-gram and indexer hooks), so n <= nb; eh_proj takes hc rows a token and
 // runs on the GPU only with the GPU head (q4_mtp_gpu); the output matrix (at most GPU_LOGIT_ROWS rows) and the head's mixers (one row) never reach the own path, and are counted at nb anyway
@@ -1570,7 +1570,7 @@ static void own_bf16_reserve(const model *m) {
         take(m->eh_proj, (long long)m->hc * nb);
     }
     sk_bf16_own_reserve(pack, part);
-    fprintf(stderr, "gpu         own BF16 kernels (SLUICE_BF16_OWN=1): %zu + %zu bytes of device scratch (packed inputs + split-K partials) reserved for batches of up to %d tokens, allocated at the first own product\n", pack, part, nb);
+    fprintf(stderr, "gpu         own BF16 kernels: %zu + %zu bytes of device scratch (packed inputs + split-K partials) reserved for batches of up to %d tokens, allocated at the first own product\n", pack, part, nb);
 }
 
 static gpu *create_impl(model *m) {
@@ -1707,7 +1707,7 @@ static gpu *create_impl(model *m) {
         }
     }
     if (m->hc && m->mtp) fprintf(stderr, "gpu         MTP head on the %s\n", mtp_gpu_usable(m) ? "GPU" : mtp_gpu_on() ? "CPU (the GPU kernels do not take its weight types)" : "CPU (SLUICE_Q4_MTP_GPU=0)");
-    if (sk_bf16_own_on()) own_bf16_reserve(m); // KO-BF16-TUNE F1
+    if (sk_bf16_own_on()) own_bf16_reserve(m); // KO-BF16-TUNE F1; on by default since KO-BF16-SWITCH W1 (off with SLUICE_BF16_OWN=0)
     fprintf(stderr, "gpu         %s (SYCL), %.2f GiB activations, handoff: %s\n", sy_device_name(), (double)g->act_bytes / (1 << 30), g->drain ? "shared expert before the wait" : "shared expert after the handoff");
     return g;
 }

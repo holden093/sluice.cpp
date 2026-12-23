@@ -2149,7 +2149,7 @@ int sk_mm_pick_dense(uint32_t type, int n, int n_in, int n_rows) {
 #ifdef SLUICE_HAVE_ONEMKL
 int sk_have_onemkl(void) { return 1; }
 void sk_onemkl_round(const float *x, uint16_t *out, size_t count) { onemkl_round_bf16(Q(), x, out, count); }
-// SLUICE_NO_ONEMKL=1 forces the in-house kernel for every call (read per call: a getenv is nothing next to a GEMM; the tests set and clear it between calls).
+// SLUICE_NO_ONEMKL=1 forces the in-house kernel for every call that the own kernels do not take (those are off only with SLUICE_BF16_OWN=0 since KO-BF16-SWITCH W1) (read per call: a getenv is nothing next to a GEMM; the tests set and clear it between calls).
 static bool onemkl_switched_off() {
     const char *e = getenv("SLUICE_NO_ONEMKL");
     return e && e[0] == '1' && e[1] == 0;
@@ -2172,7 +2172,7 @@ void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const
         return;
     }
     const int v = mm_pick(type, static_cast<uint32_t>(n), row_bytes * static_cast<size_t>(n_rows), static_cast<uint32_t>(n_rows), false, static_cast<uint32_t>(n_in));
-    // KO-BF16: sluice's own kernels for the same products as oneMKL's, behind SLUICE_BF16_OWN=1 (kernels_bf16.cpp)
+    // KO-BF16: sluice's own kernels for the same products as oneMKL's (kernels_bf16.cpp); the default since KO-BF16-SWITCH W1, off with SLUICE_BF16_OWN=0 (then oneMKL or the in-house kernel, below)
     if (type == T_BF16 && v != 0 && sk_bf16_own_on()) {
         g_bf16_last = SK_MMPATH_OWN;
         sk_guard("w", w, row_bytes * static_cast<size_t>(n_rows));

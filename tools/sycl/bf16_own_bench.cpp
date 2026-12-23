@@ -1,5 +1,5 @@
 // KO-BF16: the tuning bench of sluice's own BF16 kernels, for the laptop's GPU. For each dense BF16 shape of antirez's Qwen4 file and each n: every configuration of the own kernels
-// (sk_bf16_own_variant), the in-house kernel (sk_mm_variant, the default) and sk_mm's large-product path with the own switch off (oneMKL in a build that has it; sk_mm_bf16_last says which).
+// (sk_bf16_own_variant), the in-house kernel (sk_mm_variant with sk_mm_default, the batch kernel's default configuration) and sk_mm's large-product path with the own kernels off (SLUICE_BF16_OWN=0: oneMKL in a build that has it; sk_mm_bf16_last says which).
 // Back-to-back time per call (16 calls, one wait, median of 7), TFLOPS from it, and the deviations of each kernel: against a sampled double reference, against the oneMKL result and against the
 // in-house one (bit equality), with the count of non-finite outputs. One COND line first (device, oneMKL, AOT target, SLUICE_NO_ONEMKL, the reference sample), then one RES line a kernel. The
 // deviations are computed in a separate pass after the timed loops of a case (one call each), so they do not change the times. It reports only and enforces no tolerance. Needs a Level Zero GPU.
@@ -113,7 +113,16 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "usage: bf16_own_bench [--shape NAME] [--n N] [--rot N] [--reverse] [--list]\n"); return 2; }
     }
     if (!sy_available()) { fprintf(stderr, "no Level Zero GPU (%s): skipped\n", sy_error()); return 77; }
-    unsetenv("SLUICE_BF16_OWN"); // sk_mm below is the path that the engine takes without the switch
+    // KO-BF16-SWITCH W1: the own kernels are sk_mm's default, so the sk_mm calls below run with SLUICE_BF16_OWN=0 (the path of before: oneMKL in a build that has it, else the in-house kernel),
+    // and the caller's value is put back after each of them
+    const char *user_own = getenv("SLUICE_BF16_OWN");
+    const std::string user_own_val = user_own ? user_own : "";
+    auto own_off = [&](auto call) {
+        setenv("SLUICE_BF16_OWN", "0", 1);
+        call();
+        if (user_own) setenv("SLUICE_BF16_OWN", user_own_val.c_str(), 1);
+        else unsetenv("SLUICE_BF16_OWN");
+    };
     const char *no_mk_env = getenv("SLUICE_NO_ONEMKL");
     printf("COND device=\"%s\" onemkl_built=%d aot=%s no_onemkl_env=%s ref_sample=\"members m<4, m>=n-4, m%%64==63; rows r<32, r>=rows-32, r%%32==31\" rot=%d reverse=%d\n", sy_device_name(),
            sk_have_onemkl() ? 1 : 0, BF16_BENCH_SYCL_TARGET[0] ? BF16_BENCH_SYCL_TARGET : "jit", no_mk_env ? no_mk_env : "unset", rot, reverse ? 1 : 0);
@@ -145,7 +154,7 @@ int main(int argc, char **argv) {
                 guard_fill(zone);
                 if (k == 0) us[k] = b2b_us([&] { sk_mm_variant(T_BF16, sk_mm_default(T_BF16), w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); });
                 else if (k == 1) {
-                    us[k] = b2b_us([&] { sk_mm(T_BF16, w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); });
+                    own_off([&] { us[k] = b2b_us([&] { sk_mm(T_BF16, w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); }); });
                     path = sk_mm_bf16_last();
                 } else us[k] = b2b_us([&] { sk_bf16_own_variant(k - 2, w, rb, x, y, s.n_in, s.n_rows, n); });
                 hit[k] = guard_count(zone);
@@ -207,7 +216,7 @@ int main(int argc, char **argv) {
             Dev d_mk, d_ih;
             std::vector<Dev> d_own(n_own);
             // sk_mm first, so that the oneMKL result exists for every comparison after it
-            measure([&] { sk_mm(T_BF16, w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); }, d_mk, 1);
+            own_off([&] { measure([&] { sk_mm(T_BF16, w, rb, x, nullptr, nullptr, y, s.n_in, s.n_rows, n); }, d_mk, 1); });
             if (sk_mm_bf16_last() == SK_MMPATH_ONEMKL) {
                 y_mk.assign(y, y + out_n);
                 have_mk = true;

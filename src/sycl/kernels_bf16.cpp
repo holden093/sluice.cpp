@@ -1,4 +1,5 @@
-// KO-BF16: the C entry points of sluice's own BF16 GEMM (kernels_bf16.hpp). sk_mm takes it for the large BF16 products when SLUICE_BF16_OWN=1 (off by default; docs/dev/sycl-kernels.md).
+// KO-BF16: the C entry points of sluice's own BF16 GEMM (kernels_bf16.hpp). sk_mm takes it for the large BF16 products by default (KO-BF16-SWITCH W1); SLUICE_BF16_OWN=0 turns it off
+// (docs/dev/sycl-kernels.md).
 // SK_BF16_EMULATE builds the same file with the plain-loop matrix operations, for tests/test_sycl_bf16.cpp on a device without a matrix engine; the programs never define it.
 #include "kernels_bf16.hpp"
 #include "sycl_dev.hpp"
@@ -101,9 +102,11 @@ bool e5_block_ok(uint32_t n_rows, const float *y) {
 
 extern "C" {
 
-int sk_bf16_own_on(void) { // read per call (a getenv is nothing next to a GEMM; the tests set and clear it)
+// KO-BF16-SWITCH W1: on by default; off only when SLUICE_BF16_OWN is exactly "0" (one character): unset, empty, "1", "00" or any other value leaves it on. Read per call (a getenv is nothing
+// next to a GEMM; the tests set and clear it).
+int sk_bf16_own_on(void) {
     const char *e = getenv("SLUICE_BF16_OWN");
-    return e && e[0] == '1' && e[1] == 0;
+    return !(e && e[0] == '0' && e[1] == 0);
 }
 
 int sk_bf16_own_variants(void) { return skbf::N_VARIANTS; }

@@ -52,7 +52,7 @@ The memory in which the model keeps the keys and values of the earlier tokens, s
 
 ## oneMKL
 
-Intel's math library. A build of sluice can use its matrix product for the large BF16 matrices (optional; see [Build](dev/build.md#onemkl-optional)). It is Intel's software under the Intel Simplified Software License, not MIT ([licence](dev/build.md#onemkl-licence)).
+Intel's math library. A build of sluice can use its matrix product for the large BF16 matrices (optional; see [Build](dev/build.md#onemkl-optional)); since KO-BF16-SWITCH W1 (23 December 2026) only with `SLUICE_BF16_OWN=0`, because sluice's own BF16 kernels take those products by default ([settings](runbook/settings.md)). It is Intel's software under the Intel Simplified Software License, not MIT ([licence](dev/build.md#onemkl-licence)).
 
 ## Piece
 

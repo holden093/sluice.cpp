@@ -6,7 +6,7 @@
 //  Per case (a kernel and a number of inputs n): LATENCY = the call plus sk_wait, 200 times (median, min, max, in microseconds); BACK-TO-BACK = 64 calls enqueued, one wait, the time per call
 //  (5 batches, median): the launch overhead is overlapped there. GB/s = the weight bytes of the matrix over the time (one read of the weights per call, whatever n is).
 //  Quantization of the inputs is outside the timing (Q8_0 weights read pre-quantized input; in the engine the input is quantized once for several products).
-//  Paths: n = 1 sk_mv_variant (every layout of the type); n = 2 and 4 sk_mm (the multi-input kernel under SK_MM_MIN_N); n = 64 and 512 sk_mm (the batch kernel; 512 skipped for matrices whose
+//  Paths: n = 1 sk_mv_variant (every layout of the type); n = 2 and 4 sk_mm (the multi-input kernel under SK_MM_MIN_N); n = 64 and 512 sk_mm (the batch path: for BF16 the own kernels by default since KO-BF16-SWITCH W1, oneMKL or the in-house kernel with SLUICE_BF16_OWN=0; 512 skipped for matrices whose
 //  output would be large).
 // Usage: bf16_bench [--reps N] [--shape NAME] [--list]. Prints one line starting with RES per case. Needs a Level Zero GPU.
 #include <algorithm>

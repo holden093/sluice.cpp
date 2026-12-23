@@ -2,7 +2,7 @@
 // nothing is linked into sluice. oneMKL is a black box here: it is timed with wall clock and nothing else.
 //
 // For each shape and n in {512, 1314, 2048}, on the same data:
-//   inhouse: sk_mm_variant(T_BF16, sk_mm_default(T_BF16), ...), that is pack_bf16 plus mm_bf16_xmx<2> (what sk_mm runs from n = 64 today).
+//   inhouse: sk_mm_variant(T_BF16, sk_mm_default(T_BF16), ...), that is pack_bf16 plus mm_bf16_xmx<2> (what sk_mm ran from n = 64 before Q4.10k-a; since KO-BF16-SWITCH W1 only with SLUICE_BF16_OWN=0, in a build without oneMKL or with SLUICE_NO_ONEMKL=1).
 //   onemkl:  a rounding kernel (bf_round, the same bits as pack_bf16 and the CPU's f32_to_bf16) writing the activations as BF16, then
 //            oneapi::mkl::blas::row_major::gemm(nontrans, trans, m = n, n = n_rows, k = n_in, lda = n_in, ldb = row stride, ldc = n_rows, alpha 1, beta 0) with BF16 A and B, float C and
 //            compute_mode::standard. The rounding pass is inside oneMKL's time, as pack_bf16 is inside the in-house time.

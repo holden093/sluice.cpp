@@ -16,6 +16,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 static int failed;
@@ -175,7 +176,7 @@ int main(int argc, char **argv) {
         printf("shape %d x %d, %d inputs: checked %d configurations; picked '%s'\n", s[0], s[1], s[2], nv, sk_bf16_own_variant_name(sk_bf16_own_pick(s[0], s[1])));
         kept.push_back(p);
     }
-    // F1: the reservation (sk_bf16_own_reserve, what gpu_create makes with the switch on). The size formulas; nothing is allocated at the reserve; both blocks are allocated once, at the
+    // F1: the reservation (sk_bf16_own_reserve, what gpu_create makes with the own kernels on, the default since KO-BF16-SWITCH W1). The size formulas; nothing is allocated at the reserve; both blocks are allocated once, at the
     // reserved sizes, at the first product and never again (a request exactly at the reservation passes); every shape's picked output is the one of the loop above, bit for bit; the reset frees both.
     {
         sk_bf16_own_reset();
@@ -443,17 +444,49 @@ int main(int argc, char **argv) {
         printf("e5 small n: 32 x 64, %d inputs: configurations 9 and 10 ran %d and %d\n", n, ran(9, 32, n), ran(10, 32, n));
         drop(p);
     }
-    // the switch: off by default; on, sk_mm sends a large BF16 product to these kernels
+    // the switch (KO-BF16-SWITCH W1): on by default; only SLUICE_BF16_OWN set to exactly "0" turns it off. On, sk_mm sends a large BF16 product to these kernels.
+    const char *user_own = getenv("SLUICE_BF16_OWN"); // the caller's value, restored below (the parse cases overwrite it)
+    const std::string user_own_val = user_own ? user_own : "";
     unsetenv("SLUICE_BF16_OWN");
-    if (sk_bf16_own_on()) { printf("FAIL: the switch is on without SLUICE_BF16_OWN\n"); failed++; }
+    if (!sk_bf16_own_on()) { printf("FAIL: the switch is off without SLUICE_BF16_OWN (the default is on)\n"); failed++; }
     setenv("SLUICE_BF16_OWN", "0", 1);
-    if (sk_bf16_own_on()) { printf("FAIL: SLUICE_BF16_OWN=0 turns the switch on\n"); failed++; }
-    setenv("SLUICE_BF16_OWN", "10", 1);
-    if (sk_bf16_own_on()) { printf("FAIL: SLUICE_BF16_OWN=10 turns the switch on\n"); failed++; }
-    setenv("SLUICE_BF16_OWN", "2", 1);
-    if (sk_bf16_own_on()) { printf("FAIL: SLUICE_BF16_OWN=2 turns the switch on\n"); failed++; }
-    setenv("SLUICE_BF16_OWN", "1", 1);
+    if (sk_bf16_own_on()) { printf("FAIL: SLUICE_BF16_OWN=0 leaves the switch on\n"); failed++; }
+    for (const char *val : {"1", "2", "10", "00", "000", "", "+0", "-0", "0x", "off", "0 ", " 0", " 0 ", "0\n", "0\t", "0\r\n"}) { // W1 rounds 2 to 4: named values that are not exactly 0
+        setenv("SLUICE_BF16_OWN", val, 1);
+        const char *got = getenv("SLUICE_BF16_OWN"); // W1 round 4: read back, so a value the environment did not take fails instead of being judged
+        if (!got || strcmp(got, val) != 0) { printf("FAIL: SLUICE_BF16_OWN='%s' was not taken by setenv\n", val); failed++; continue; }
+        if (!sk_bf16_own_on()) { printf("FAIL: SLUICE_BF16_OWN='%s' turns the switch off (only exactly 0 does)\n", val); failed++; }
+    }
+    // W1 round 3: the rule closed for two bytes. For every byte c from 1 to 255 (setenv cannot carry a NUL, so 0 is not a value), "0" + c and c + "0" are on; c = '0' gives "00" twice.
+    // Each value is read back through getenv before it is judged, so a value the environment did not take fails instead of being skipped.
     {
+        int two = 0;
+        for (int c = 1; c <= 255; c++) {
+            for (int before = 0; before < 2; before++) {
+                char v[3] = {before ? (char)c : '0', before ? '0' : (char)c, 0};
+                setenv("SLUICE_BF16_OWN", v, 1);
+                const char *got = getenv("SLUICE_BF16_OWN");
+                if (!got || strcmp(got, v) != 0) { printf("FAIL: SLUICE_BF16_OWN with byte 0x%02x %s '0' was not taken by setenv\n", c, before ? "before" : "after"); failed++; continue; }
+                two++;
+                if (!sk_bf16_own_on()) { printf("FAIL: SLUICE_BF16_OWN='0' with byte 0x%02x %s it turns the switch off (only exactly 0 does)\n", c, before ? "before" : "after"); failed++; }
+            }
+        }
+        printf("switch: %d two-byte values (0 with each byte 1 to 255 after it and before it) checked on\n", two);
+    }
+    setenv("SLUICE_BF16_OWN", "0", 1);
+    if (sk_bf16_own_on()) { printf("FAIL: SLUICE_BF16_OWN=0 after the other values leaves the switch on (read per call)\n"); failed++; }
+    // sk_mm with the switch unset (the default) and with SLUICE_BF16_OWN=0 (the path of before: oneMKL where it is built and SLUICE_NO_ONEMKL is not 1, else the in-house kernel)
+    for (int off = 0; off < 2; off++) {
+        if (off) setenv("SLUICE_BF16_OWN", "0", 1);
+        else unsetenv("SLUICE_BF16_OWN");
+        const char *nm = getenv("SLUICE_NO_ONEMKL");
+        const int want = !off ? SK_MMPATH_OWN : sk_have_onemkl() && !(nm && !strcmp(nm, "1")) ? SK_MMPATH_ONEMKL : SK_MMPATH_XMX;
+#ifdef SK_BF16_EMULATE
+        if (off) { // the in-house kernel's joint_matrix code is not built for the CPU device (cmake/ko_bf16.cmake), and oneMKL is not run there
+            printf("switch: sk_mm with SLUICE_BF16_OWN=0 not run in the emulate build (want path %d)\n", want);
+            continue;
+        }
+#endif
         Problem p = make(512, 2048, 64, 7);
         for (size_t i = 0; i < (size_t)p.n * p.n_rows; i++) p.y[i] = NAN;
         sk_mm(T_BF16, p.w, (size_t)p.n_in * 2, p.x, nullptr, nullptr, p.y, p.n_in, p.n_rows, p.n);
@@ -461,10 +494,16 @@ int main(int argc, char **argv) {
         double dmax = 0, rmax = 0;
         for (size_t i = 0; i < (size_t)p.n * p.n_rows; i++)
             if (!std::isnan(p.ref[i])) { rmax = std::max(rmax, fabs(p.ref[i])); dmax = std::max(dmax, fabs((double)p.y[i] - p.ref[i])); }
-        if (sk_mm_bf16_last() != SK_MMPATH_OWN || !(dmax / rmax <= 1e-5)) { printf("FAIL switch: sk_mm took path %d, max diff / max %g\n", sk_mm_bf16_last(), dmax / rmax); failed++; }
-        check_last("after sk_mm with the switch on (want the pick)", p.n_rows, p.n_in, p.n, sk_bf16_own_pick(p.n_rows, p.n_in));
+        if (sk_mm_bf16_last() != want || !(dmax / rmax <= 1e-5)) {
+            printf("FAIL switch %s: sk_mm took path %d (want %d), max diff / max %g\n", off ? "SLUICE_BF16_OWN=0" : "unset", sk_mm_bf16_last(), want, dmax / rmax);
+            failed++;
+        }
+        printf("switch %s: sk_mm took path %d (want %d)\n", off ? "SLUICE_BF16_OWN=0" : "unset", sk_mm_bf16_last(), want);
+        if (!off) check_last("after sk_mm with the switch unset (want the pick)", p.n_rows, p.n_in, p.n, sk_bf16_own_pick(p.n_rows, p.n_in));
         drop(p);
     }
+    if (user_own) setenv("SLUICE_BF16_OWN", user_own_val.c_str(), 1);
+    else unsetenv("SLUICE_BF16_OWN");
     sk_bf16_own_reset();
     printf(failed ? "FAILED\n" : "ok\n");
     return failed ? 1 : 0;

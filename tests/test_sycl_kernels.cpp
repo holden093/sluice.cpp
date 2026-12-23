@@ -6,13 +6,14 @@
 // and sqrt equal the CPU's bit for bit). SYCL_CHECK_TIME=1 times every kernel layout (n = 512 and 2048 and the expert
 // tiles for the batch kernels); SYCL_CHECK_NMAX=n skips sizes above n. Y3a (rmsnorm, ew, conv, gdn, rope, route, combine): SYCL_CHECK_CASE=text
 // runs only kernels whose name contains it, SYCL_CHECK_Y3A_ONLY=1 skips the Y1/Y2 cases. Needs a Level Zero GPU and a model
-// (skips with 77 without). Q4.10k-a: the oneMKL BF16 cases (T1 path and accuracy, T2 the SLUICE_NO_ONEMKL switch, T3 the rounding, T3 own the own path's rounding in every build, T4 determinism); SYCL_CHECK_ONEMKL_ONLY=1 runs them alone,
+// (skips with 77 without). Q4.10k-a: the oneMKL BF16 cases (T1 path and accuracy, T2 bit for bit against sk_mm_variant with the batch default, on the in-house path (SLUICE_NO_ONEMKL=1 with SLUICE_BF16_OWN=0) and on the own path (the default since KO-BF16-SWITCH W1), T3 the rounding, T3 own the own path's rounding in every build, T4 determinism); SYCL_CHECK_ONEMKL_ONLY=1 runs them alone,
 // SLUICE_TEST_EXPECT_ONEMKL=1 makes a build without oneMKL fail. Usage: test_sycl_kernels model.gguf
 #include <algorithm>
 #include <functional>
 #include <immintrin.h>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -1131,23 +1132,25 @@ static int check_bf16_batch(const bigbufs &bb) {
 }
 
 // ---- Q4.10k-a: oneMKL's BF16 GEMM behind sk_mm (SYCL_CHECK_BF16_ONLY=1 runs this with the other BF16 cases).
-// The path that sk_mm must take for a BF16 product of n inputs and `rows` rows: sk_mv below SK_MM_MIN_N, the SIMT kernel under 8 rows, else oneMKL when the build has it (and the switch is off), else the
-// in-house matrix-engine kernel. SLUICE_TEST_EXPECT_ONEMKL=1 (set by CMake's test properties when oneMKL is in the build) makes a build without oneMKL a failure.
-// KO-BF16: with SLUICE_BF16_OWN exactly "1" in the environment, sk_mm sends the products that reach the matrix engine (SK_MM_MIN_N inputs or more, 8 rows or more: mm_pick's BF16 variant is not 0)
-// to sluice's own kernels (SK_MMPATH_OWN), whatever SLUICE_NO_ONEMKL says.
+// The path that sk_mm must take for a BF16 product of n inputs and `rows` rows: sk_mv below SK_MM_MIN_N, the SIMT kernel under 8 rows, else (KO-BF16-SWITCH W1) sluice's own kernels
+// (SK_MMPATH_OWN) unless SLUICE_BF16_OWN is exactly "0" (the default since W1; mm_pick's BF16 variant is not 0 from SK_MM_MIN_N inputs and 8 rows), whatever SLUICE_NO_ONEMKL says; with the own
+// kernels off, oneMKL when the build has it and SLUICE_NO_ONEMKL is not "1", else the in-house matrix-engine kernel. switch_on: the case sets SLUICE_NO_ONEMKL=1 and SLUICE_BF16_OWN=0 (the in-house
+// kernel). SLUICE_TEST_EXPECT_ONEMKL=1 (set by CMake's test properties when oneMKL is in the build) makes a build without oneMKL a failure.
 static int expected_bf16_path(int n, int rows, bool switch_on) {
     if (n < SK_MM_MIN_N) return SK_MMPATH_MV;
     if (rows < 8) return SK_MMPATH_SIMT;
     const char *own = getenv("SLUICE_BF16_OWN");
-    if (own && strcmp(own, "1") == 0) return SK_MMPATH_OWN;
-    return (sk_have_onemkl() || getenv("SLUICE_TEST_EXPECT_ONEMKL")) && !switch_on ? SK_MMPATH_ONEMKL : SK_MMPATH_XMX;
+    if (!switch_on && !(own && strcmp(own, "0") == 0)) return SK_MMPATH_OWN;
+    const char *no = getenv("SLUICE_NO_ONEMKL");
+    return (sk_have_onemkl() || getenv("SLUICE_TEST_EXPECT_ONEMKL")) && !switch_on && !(no && strcmp(no, "1") == 0) ? SK_MMPATH_ONEMKL : SK_MMPATH_XMX;
 }
 static const char *path_name(int p) {
     return p == SK_MMPATH_MV ? "sk_mv" : p == SK_MMPATH_SIMT ? "simt" : p == SK_MMPATH_XMX ? "xmx" : p == SK_MMPATH_ONEMKL ? "onemkl" : p == SK_MMPATH_OWN ? "own" : "none";
 }
 // One case: weights w (rows x n_in, BF16), n inputs of unit scale, Y pre-filled with NaN. T1: the default (or, with the switch, the in-house) path against the CPU within 1e-5 and the path counter.
-// With the switch set, T2: the same Y bit for bit as sk_mm_variant with the batch default, except on the own path (SLUICE_BF16_OWN=1) when the configuration that ran (sk_bf16_own_last) is
-// split-K: there within the test's 1e-5 of the largest value of sk_mm_variant's result. On the own path that configuration must be one of sk_bf16_own_variants().
+// With the switch set (SLUICE_NO_ONEMKL=1 and, since KO-BF16-SWITCH W1, SLUICE_BF16_OWN=0: the in-house kernel), and on the own path (the default since W1, which T2 covered before W1 in the runs
+// with SLUICE_BF16_OWN=1), T2: the same Y bit for bit as sk_mm_variant with the batch default, except on the own path when the configuration that ran (sk_bf16_own_last) is split-K: there within the
+// test's 1e-5 of the largest value of sk_mm_variant's result. On the own path that configuration must be one of sk_bf16_own_variants(). The caller's SLUICE_BF16_OWN is restored after the call.
 static int onemkl_case(const char *what, const uint8_t *w, int n_in, int rows, int n, bool switch_on, bool all_tokens) {
     const size_t row_bytes = gguf_row_bytes(T_BF16, n_in);
     float *x = (float *)sy_alloc_shared((size_t)n * n_in * 4), *y = (float *)sy_alloc_shared((size_t)n * rows * 4), *y2 = (float *)sy_alloc_shared((size_t)n * rows * 4);
@@ -1163,18 +1166,24 @@ static int onemkl_case(const char *what, const uint8_t *w, int n_in, int rows, i
         if (compared(t, n))
             for (int r = 0; r < rows; r++) ref[(size_t)t * rows + r] = dot(n_in, w + (size_t)r * row_bytes, cq + (size_t)t * qb);
     for (size_t i = 0; i < (size_t)n * rows; i++) y[i] = NAN;
-    if (switch_on) setenv("SLUICE_NO_ONEMKL", "1", 1);
-    else unsetenv("SLUICE_NO_ONEMKL");
+    const char *user_own = getenv("SLUICE_BF16_OWN");
+    const std::string user_own_val = user_own ? user_own : "";
+    if (switch_on) {
+        setenv("SLUICE_NO_ONEMKL", "1", 1);
+        setenv("SLUICE_BF16_OWN", "0", 1);
+    } else unsetenv("SLUICE_NO_ONEMKL");
     sk_mm(T_BF16, w, row_bytes, x, nullptr, nullptr, y, n_in, rows, n);
     sk_wait();
     unsetenv("SLUICE_NO_ONEMKL");
+    if (user_own) setenv("SLUICE_BF16_OWN", user_own_val.c_str(), 1);
+    else unsetenv("SLUICE_BF16_OWN");
     const int path = sk_mm_bf16_last(), want = expected_bf16_path(n, rows, switch_on);
     // KO-BF16-TUNE K0: on the own path, the configuration that this sk_mm call ran (read before anything else runs; never read off the own path)
     const int own_last = want == SK_MMPATH_OWN ? sk_bf16_own_last() : -1;
     check_diff d = {0, 0};
     compare_rows(ref.data(), y, n, rows, &d);
     char nm[220];
-    snprintf(nm, sizeof nm, "%s%s [%s]", what, switch_on ? " NO_ONEMKL" : "", path_name(path));
+    snprintf(nm, sizeof nm, "%s%s [%s]", what, switch_on ? " NO_ONEMKL OWN=0" : "", path_name(path));
     int ok = report(nm, n, d, 0);
     if (path != want) {
         fprintf(stderr, "%-44s n=%d  path %s, expected %s  FAIL\n", nm, n, path_name(path), path_name(want));
@@ -1189,7 +1198,7 @@ static int onemkl_case(const char *what, const uint8_t *w, int n_in, int rows, i
         fprintf(stderr, "%-44s n=%d  %d x %d: sk_mm ran configuration %d, the pick names %d  FAIL\n", nm, n, rows, n_in, own_last, sk_bf16_own_pick(rows, n_in));
         ok = 0;
     }
-    if (switch_on && n >= SK_MM_MIN_N) { // T2: bit-identical to sk_mm_variant (batch default), except a split-K pick of the own path: within the test's 1e-5 (below)
+    if ((switch_on || want == SK_MMPATH_OWN) && n >= SK_MM_MIN_N) { // T2: bit-identical to sk_mm_variant (batch default), except a split-K pick of the own path: within the test's 1e-5 (below)
         for (size_t i = 0; i < (size_t)n * rows; i++) y2[i] = NAN;
         sk_mm_variant(T_BF16, rows >= 8 ? sk_mm_default(T_BF16) : 0, w, row_bytes, x, nullptr, nullptr, y2, n_in, rows, n);
         sk_wait();
@@ -1236,7 +1245,7 @@ static int check_bf16_onemkl(const bigbufs &) {
         for (int n : {SK_MM_MIN_N - 1, 64, 100, 512, 1313, 1314, 2048}) { // 64 and 100 are literal: they pin the documented threshold (SK_ONEMKL_MIN_N = 64), which a case written with the macro would follow
             if (sh.rows == 4 && n > 512) continue; // the SIMT kernel: slow, and not an engine shape
             ok &= onemkl_case(what, w, sh.n_in, sh.rows, n, false, false);
-            ok &= onemkl_case(what, w, sh.n_in, sh.rows, n, true, false); // T2 below: the same cases with the switch set (env read per call)
+            ok &= onemkl_case(what, w, sh.n_in, sh.rows, n, true, false); // T2 below: the same cases with the switch set (SLUICE_NO_ONEMKL=1 and SLUICE_BF16_OWN=0; env read per call)
         }
         sy_free(w);
     }
@@ -1296,7 +1305,8 @@ static int check_bf16_onemkl(const bigbufs &) {
         sy_free(x);
         sy_free(out);
     }
-    // T4: two identical oneMKL calls give identical bits
+    // T4: two identical sk_mm calls on the default path give identical bits (KO-BF16-SWITCH W1: the default path is the own kernels' unless SLUICE_BF16_OWN=0, then oneMKL where it is built;
+    // the line names the path that ran)
     {
         uint8_t *w = wide_bf16_weights(2048, 8192, 2048 * 17 + 8192);
         const int n = 1314;
@@ -1307,7 +1317,7 @@ static int check_bf16_onemkl(const bigbufs &) {
         sk_mm(T_BF16, w, gguf_row_bytes(T_BF16, 2048), x, nullptr, nullptr, yb, 2048, 8192, n);
         sk_wait();
         const bool same = memcmp(ya, yb, (size_t)n * 8192 * 4) == 0;
-        fprintf(stderr, "%-44s 8192 x 2048 at %d: two identical calls (path %s) give the same bits: %s  %s\n", "onemkl T4 determinism", n, path_name(sk_mm_bf16_last()), same ? "yes" : "no", same ? "ok" : "FAIL");
+        fprintf(stderr, "%-44s 8192 x 2048 at %d: two identical calls (path %s) give the same bits: %s  %s\n", "T4 determinism (default path)", n, path_name(sk_mm_bf16_last()), same ? "yes" : "no", same ? "ok" : "FAIL");
         ok &= same;
         sy_free(x);
         sy_free(ya);

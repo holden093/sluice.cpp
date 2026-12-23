@@ -149,10 +149,10 @@ if(SLUICE_SYCL)
     message(STATUS "sluice SYCL backend: icpx ${CMAKE_CXX_COMPILER}, runtime ${SLUICE_SYCL_LIBDIR}, umf ${SLUICE_UMF_LIBDIR}, target '${SLUICE_SYCL_TARGET}'")
 
     # Q4.10k-a: oneMKL's BF16 GEMM for the large BF16 batch products (src/sycl/kernels_onemkl.cpp). Optional and never required: when the option is OFF or oneMKL is not found, sluice builds
-    # with the in-house kernel only (docs/dev/build.md). oneMKL is Intel's, under its own licence (docs/roadmap/epic-evidence/Q4/10k/a/licence.md); sluice stays MIT.
+    # without it: the own BF16 kernels by default (KO-BF16-SWITCH W1), the in-house kernel with SLUICE_BF16_OWN=0 (docs/dev/build.md). oneMKL is Intel's, under its own licence (docs/roadmap/epic-evidence/Q4/10k/a/licence.md); sluice stays MIT.
     # Discovery: -DSLUICE_MKL_ROOT, else $MKLROOT, else <oneAPI root>/mkl/latest, else the newest <oneAPI root>/mkl/<version>. The libraries are found by file name, the SONAME names first
     # (libmkl_sycl_blas.so.6 and so on), so that no unversioned symlink is needed; they are linked by full path, and their directory goes into the RPATH.
-    option(SLUICE_ONEMKL "Use oneMKL's BF16 GEMM for large BF16 batch products when oneMKL is found (optional; OFF keeps the in-house kernel only)" ON)
+    option(SLUICE_ONEMKL "Use oneMKL's BF16 GEMM for large BF16 batch products when oneMKL is found (optional; reached only with SLUICE_BF16_OWN=0; OFF leaves the own kernels, and the in-house kernel with SLUICE_BF16_OWN=0)" ON)
     set(SLUICE_MKL_ROOT "" CACHE PATH "oneMKL root (default: $MKLROOT, then <oneAPI root>/mkl/latest, then the newest <oneAPI root>/mkl/<version>)")
     set(SLUICE_HAVE_ONEMKL OFF)
     if(SLUICE_ONEMKL)
@@ -197,10 +197,10 @@ if(SLUICE_SYCL)
             list(REMOVE_DUPLICATES CMAKE_BUILD_RPATH)
             message(STATUS "sluice oneMKL: BF16 GEMM on (${SLUICE_MKL_LIBDIR})")
         else()
-            message(STATUS "sluice oneMKL: not found, the in-house BF16 kernel only (searched ${_mkl_roots}; needs include/oneapi/mkl/blas.hpp and lib/libmkl_{sycl_blas,intel_ilp64,sequential,core}.so)")
+            message(STATUS "sluice oneMKL: not found, the own BF16 kernels (the in-house kernel with SLUICE_BF16_OWN=0) (searched ${_mkl_roots}; needs include/oneapi/mkl/blas.hpp and lib/libmkl_{sycl_blas,intel_ilp64,sequential,core}.so)")
         endif()
     else()
-        message(STATUS "sluice oneMKL: off (-DSLUICE_ONEMKL=OFF), the in-house BF16 kernel only")
+        message(STATUS "sluice oneMKL: off (-DSLUICE_ONEMKL=OFF), the own BF16 kernels (the in-house kernel with SLUICE_BF16_OWN=0)")
     endif()
 endif()
 

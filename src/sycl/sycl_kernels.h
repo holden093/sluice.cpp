@@ -84,20 +84,20 @@ static inline uint64_t sk_order_key(uint32_t persistent_count, uint32_t session_
 // Frees the batch kernels' device scratch (tests: the next call then allocates exactly what it needs).
 void sk_mm_reset_scratch(void);
 // Q4.10k-a: which path the last BF16 sk_mm took (tests; like sk_experts_last). SK_MMPATH_MV: sk_mv (one input) or the few-input kernel (2 .. SK_MM_MIN_N - 1); SIMT: the batch kernel without the matrix
-// engine (fewer than 8 rows); XMX: the in-house matrix-engine kernel; ONEMKL: oneMKL's BF16 GEMM. SK_MMPATH_NONE until the first BF16 call.
+// engine (fewer than 8 rows); XMX: the in-house matrix-engine kernel; ONEMKL: oneMKL's BF16 GEMM; OWN: sluice's own kernels (the default since KO-BF16-SWITCH W1). SK_MMPATH_NONE until the first BF16 call.
 enum { SK_MMPATH_NONE = 0, SK_MMPATH_MV = 1, SK_MMPATH_SIMT = 2, SK_MMPATH_XMX = 3, SK_MMPATH_ONEMKL = 4, SK_MMPATH_OWN = 5 };
 int sk_mm_bf16_last(void);
 // The batch kernel (index of sk_mm_variant) that sk_mm picks for a dense product of n inputs of n_in values by n_rows weight rows.
 int sk_mm_pick_dense(uint32_t type, int n, int n_in, int n_rows);
 // 1 when this build has oneMKL (CMake found it and -DSLUICE_ONEMKL was not OFF), else 0.
 int sk_have_onemkl(void);
-// From this many inputs a BF16 sk_mm with at least 8 rows takes oneMKL (when the build has it and SLUICE_NO_ONEMKL is not "1"): the batch-kernel boundary SK_MM_MIN_N, because oneMKL was faster than the
+// From this many inputs a BF16 sk_mm with at least 8 rows takes oneMKL (when the own kernels are off, SLUICE_BF16_OWN=0, the build has it and SLUICE_NO_ONEMKL is not "1"): the batch-kernel boundary SK_MM_MIN_N, because oneMKL was faster than the
 // in-house kernel for every engine shape at every n from 64 up (docs/roadmap/epic-evidence/Q4/10k/a/numbers.md, "Part 1" and the sweep).
 #define SK_ONEMKL_MIN_N 64
 // Test only (T3): the rounding kernel of the oneMKL path on its own, out[i] = BF16 bits of x[i] (round to nearest even, ggml's NaN rule). Dies in a build without oneMKL.
 void sk_onemkl_round(const float *x, uint16_t *out, size_t count);
-// KO-BF16 (kernels_bf16.cpp): sluice's own BF16 GEMM for the products that oneMKL takes (64 inputs and 8 rows or more). SLUICE_BF16_OWN=1 sends them there, with or without oneMKL (off by default;
-// SK_MMPATH_OWN). The configurations, the one a weight shape takes (never the batch), one of them by number (y [n][n_rows] = BF16(x [n][n_in]) . w^T; n_in a multiple of 64), and freeing its scratch (and its reservation).
+// KO-BF16 (kernels_bf16.cpp): sluice's own BF16 GEMM for the products that oneMKL takes (64 inputs and 8 rows or more). sk_mm sends them there by default, with or without oneMKL (KO-BF16-SWITCH W1;
+// SK_MMPATH_OWN); SLUICE_BF16_OWN=0, read per call by sk_bf16_own_on, turns that off. The configurations, the one a weight shape takes (never the batch), one of them by number (y [n][n_rows] = BF16(x [n][n_in]) . w^T; n_in a multiple of 64), and freeing its scratch (and its reservation).
 int sk_bf16_own_on(void);
 int sk_bf16_own_variants(void);
 const char *sk_bf16_own_variant_name(int v);
@@ -113,7 +113,7 @@ int sk_bf16_own_e5_block(int n_rows, const float *y);
 size_t sk_bf16_own_pack_bytes(int n_in, int n);
 // Bytes of the split-K partial sums of the configuration that sk_bf16_own_pick takes for (n_rows, n_in) at n inputs: parts * n * n_rows * 4, or 0 when it is not split-K.
 size_t sk_bf16_own_part_bytes(int n_rows, int n_in, int n);
-// The engine's reservation (gpu_create, with the switch on): both blocks are allocated once at these sizes at the next own product and never replaced; a request above dies. sk_bf16_own_reset clears it.
+// The engine's reservation (gpu_create, with the own kernels on: the default since KO-BF16-SWITCH W1, not with SLUICE_BF16_OWN=0): both blocks are allocated once at these sizes at the next own product and never replaced; a request above dies. sk_bf16_own_reset clears it.
 void sk_bf16_own_reserve(size_t pack_bytes, size_t part_bytes);
 // Test hook: the state of the two blocks. allocs and frees count every malloc_device and free of the two blocks since the process started.
 typedef struct { int reserved; size_t pack_reserved, part_reserved, pack_held, part_held; long allocs, frees; } sk_bf16_own_scratch;
