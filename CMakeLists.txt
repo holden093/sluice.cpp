@@ -176,9 +176,11 @@ target_link_libraries(sluicecore PUBLIC ${SLUICE_LIBS})
 if(SLUICE_SYCL)
     target_include_directories(sluicecore PUBLIC ${SLUICE_ZE_INCLUDE})
     # The C sources stay C11 and are built by gcc. Only the src/sycl/*.cpp units (and tests/test_sycl_*.cpp) are C++ with -fsycl.
-    # The link is done by icpx, which needs -fsycl for libsycl. -no-intel-lib=libimf is required there: otherwise icpx links
+    # The link is done by icpx. -no-intel-lib=libimf is required there: otherwise icpx links
     # Intel's libimf statically and the binary defines its own expf/exp/logf/powf, replacing glibc's (vec_sigmoid and the
-    # softmax use libm expf on purpose, AGENTS.md), and the CPU results change. Every target linked by icpx gets all options.
+    # softmax use libm expf on purpose, AGENTS.md), and the CPU results change. Every program that links sluicecore gets
+    # -no-intel-lib=libimf, --disable-new-dtags and libsycl; only the programs that run kernels also get the device link
+    # (-fsycl, the AOT target and the precision options below), through sluice_device (cmake/device_link.cmake).
     target_compile_definitions(sluicecore PUBLIC SLUICE_SYCL=1)
     # Device division and sqrt are not IEEE-correct by default (up to 2 ulp off the CPU's). Quantization scales must
     # equal the CPU's bit for bit. -foffload-fp32-prec-div and -foffload-fp32-prec-sqrt matter at the LINK, with AOT and with
@@ -203,7 +205,9 @@ if(SLUICE_SYCL)
     set_source_files_properties(src/sycl/kernels_pack.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     # --disable-new-dtags makes the RPATH (the oneAPI lib directories, CMAKE_BUILD_RPATH) a DT_RPATH, which also covers the
     # libraries the program's own libraries need (libsycl's dependencies; a DT_RUNPATH would not).
-    target_link_options(sluicecore PUBLIC -fsycl ${SYCL_AOT} -no-intel-lib=libimf -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -Wl,--disable-new-dtags)
+    # The device link options (-fsycl ${SYCL_AOT} -foffload-fp32-prec-div -foffload-fp32-prec-sqrt) are those of sluice_device.
+    target_link_options(sluicecore PUBLIC -no-intel-lib=libimf -Wl,--disable-new-dtags)
+    target_link_libraries(sluicecore PUBLIC ${SLUICE_SYCL_LIB})
 endif()
 
 add_executable(sluice src/main.c)
@@ -629,3 +633,7 @@ include(cmake/lp_b12.cmake)
 
 # LP-B3: the long prompts on the GPU, by default (cmake/lp_b3.cmake).
 include(cmake/lp_b3.cmake)
+
+# BLT B1: the device link only for the programs that run kernels, and the test link_classes (cmake/device_link.cmake). Last: it
+# reads every target defined above.
+include(cmake/device_link.cmake)
