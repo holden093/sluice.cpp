@@ -1,8 +1,8 @@
 // SYCL kernels Y3a: rmsnorm, elementwise steps, DeltaNet conv, gated DeltaNet update, rope, routing and the layer combine. Each follows the earlier
 // GPU shader of the same name and its CPU twin in src/model.c; tests/test_sycl_kernels.cpp checks every layout against the CPU.
 //
-// Device math: division and sqrt are IEEE-exact with the flags of CMakeLists.txt (-fp-model=precise at the compile, -foffload-fp32-prec-div and
-// -foffload-fp32-prec-sqrt at the link), so 1.0f / sqrt(x) equals the CPU's 1.0f / sqrtf(x). exp_poly is a bit-exact port of ggml's AVX2
+// Device math: division and sqrt are IEEE-exact with the flags of CMakeLists.txt (-fp-model=precise, -foffload-fp32-prec-div and
+// -foffload-fp32-prec-sqrt at the compile; the last two at the link too, where a JIT build needs them), so 1.0f / sqrt(x) equals the CPU's 1.0f / sqrtf(x). exp_poly is a bit-exact port of ggml's AVX2
 // polynomial (src/quant.c v_exp, where sluice uses it: vec_silu, vec_softmax); exp_acc is the port of the shader's expf stand-in (within
 // 1 ulp of glibc expf, where sluice uses expf). sycl::native::exp and rsqrt are never used.
 //

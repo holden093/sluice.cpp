@@ -1,6 +1,6 @@
 # Measurement tools
 
-Measurement tools: bench.py, regress.py, memwatch.py, sim_cache.py, memhog.py, bench_sustained.py and the power-sweep scripts. The numbers they produced are in [../results.md](../results.md); how to run benchmarks is [Benchmark](../runbook/tests.md#benchmark); tests and mutations are [testing.md](testing.md).
+Measurement tools: bench.py, regress.py, memwatch.py, sim_cache.py, memhog.py, bench_sustained.py and the power-sweep scripts; and kernel_compare.py, which compares the GPU kernels of two builds. The numbers they produced are in [../results.md](../results.md); how to run benchmarks is [Benchmark](../runbook/tests.md#benchmark); tests and mutations are [testing.md](testing.md).
 
 ## `bf16_own_bench`
 
@@ -56,6 +56,10 @@ Three measurement tools. They only read: the `--stats` block and the timing swit
 ## sim_cache.py, memhog.py, bench_sustained.py
 
 `tools/sim_cache.py`: replays expert traces (`--dump-experts`) through eviction policies and prints hit rates and the expert bytes read per generated token; `MODEL` (comma-separated parts for a split model) and `CACHE_MIB` select the file and the cache sizes. `tools/memhog.py` and `tools/bench_sustained.py`: stress and sustained runs. `tools/soak.py`: a long piped `-i` session (sets `SLUICE_TEST_REPL=1` itself) (hundreds of turns, `/reset`, `/preset`, `/think`, optional memhog and governor) that samples VmRSS, VmLck and the SYCL import counters per turn into a CSV and fails on a leak or a tok/s drift (rules and command: [Conversations](../runbook/running.md#conversations-turns-commands-editor); the counters need `SLUICE_TEST_MEM_TRACE`, which it sets).
+
+## kernel_compare.py (BLT B3)
+
+`python3 tools/sycl/kernel_compare.py [--allow-unpaired] OLD_PROGRAM NEW_PROGRAM` compares the GPU kernels of two programs of ahead-of-time builds, kernel by kernel: code, size, spills, arguments and constant data. A part of a program's device section that it cannot read is a failure too. Use it after every update of the compiler, `ocloc` or `libigc` ([the device compile](build.md#the-device-compile) says how, and what PASS, FAIL and the warning mean). It only reads the two files, needs Python 3 and nothing else, and takes about a second. The last line is `PASS` (exit status 0) or `FAIL` (1). `--allow-unpaired` is for two different programs: kernels that only one of them has are then no failure. The head of the file says which bytes are compared and which are not. Test: `kernel_compare` ([testing](testing.md#the-guards-of-a-compiler-update-kernel_compare-device_compiler-blt-b3)).
 
 ## Power sweep scripts (Y5s)
 

@@ -50,10 +50,11 @@
    `<tag>` is the name of the oracle directory without its leading `oracle`: empty for `oracle`, `-antirez` for `oracle-antirez`.
 
    While they run, the long tests still need the space: about 25 GB for the 20,000-token prompt and 10 GB for the 8,192-token one.
-4. To enable the model tests, configure with the model path.
+4. To enable the model tests, configure with the model path and build again: some test programs are built only with this option.
 
    ```sh
    cmake -S . -B build -DSLUICE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+   cmake --build build -j4
    ```
 
 5. The tests `reference` and `reference_gpu` need the reference. The reference is llama.cpp at a pinned commit, under `reference/`. You do not have to build it by hand. When `ref_dump` or `ref_mtp` is missing from the build directory, `tests/verify_reference.sh` runs `tools/build_reference.sh <build dir>`. That script:

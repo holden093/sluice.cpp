@@ -48,8 +48,20 @@ if(SLUICE_SYCL)
         foreach(_s ${_core_srcs})
             if(_s MATCHES "^src/sycl/[^/]+\\.cpp$")
                 set_property(SOURCE ${_s} APPEND PROPERTY COMPILE_OPTIONS -fno-sycl-rdc -Xclang -fgpu-rdc)
+                set_property(SOURCE ${_s} APPEND PROPERTY OBJECT_DEPENDS ${CMAKE_BINARY_DIR}/device_compiler.txt)
             endif()
         endforeach()
+        # BLT B3: a unit is compiled again when the version of icpx, ocloc or libigc changes. The rule runs at every build (it depends on
+        # device_compiler_check, which never exists) and writes the file only when a version changed, so that otherwise nothing is
+        # compiled (cmake/device_compiler.cmake; the test device_compiler). A rule of sluicecore and not a target of its own: a target
+        # would hold back the start of sluicecore's long compiles (measured: a build from nothing 7 s slower).
+        add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/device_compiler_check COMMAND ${CMAKE_COMMAND} -E true COMMENT "")
+        set_source_files_properties(${CMAKE_BINARY_DIR}/device_compiler_check PROPERTIES SYMBOLIC ON)
+        add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/device_compiler.txt DEPENDS ${CMAKE_BINARY_DIR}/device_compiler_check
+            COMMAND ${CMAKE_COMMAND} -DICPX=${CMAKE_CXX_COMPILER} -DTARGET=${SLUICE_SYCL_TARGET}
+                -DOUT=${CMAKE_BINARY_DIR}/device_compiler.txt -P ${CMAKE_SOURCE_DIR}/cmake/device_compiler.cmake
+            COMMENT "Checking the version of the device compiler" VERBATIM)
+        target_sources(sluicecore PRIVATE ${CMAKE_BINARY_DIR}/device_compiler.txt)
     endif()
     if(SLUICE_SYCL_TARGET)
         set(_link_mode aot)
@@ -137,5 +149,10 @@ function(sluice_device_link_classes)
     file(GENERATE OUTPUT ${CMAKE_BINARY_DIR}/link_classes.txt CONTENT "${_link_classes}")
     add_test(NAME link_classes COMMAND ${CMAKE_SOURCE_DIR}/tests/check_link_classes.sh ${CMAKE_BINARY_DIR}/link_classes.txt ${_link_mode}
         ${CMAKE_BINARY_DIR}/compile_commands.json)
+    # BLT B3: the guards of a compiler update (skipped, 77, without ahead-of-time device code).
+    foreach(_t kernel_compare device_compiler)
+        add_test(NAME ${_t} COMMAND ${CMAKE_SOURCE_DIR}/tests/test_device_compile.sh ${_t} ${CMAKE_BINARY_DIR} ${_link_mode})
+        set_tests_properties(${_t} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endforeach()
 endfunction()
 cmake_language(DEFER CALL sluice_device_link_classes)

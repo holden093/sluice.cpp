@@ -4,8 +4,8 @@
 // (and, for outputs, write) at that address: malloc_shared/host memory, imported regions (map_shared) or
 // expert cache pieces. Calls only enqueue on an in-order queue; sk_wait() waits for them.
 //
-// The kernels need -foffload-fp32-prec-div -foffload-fp32-prec-sqrt at the link (where the device image is finished;
-// CMakeLists.txt passes them at the compile too, for consistency) and -fp-model=precise at the compile: otherwise device
+// The kernels need -foffload-fp32-prec-div -foffload-fp32-prec-sqrt where the device image is finished (at each file's compile in
+// an ahead-of-time build, at the link in a JIT build; CMakeLists.txt passes them at both) and -fp-model=precise at the compile: otherwise device
 // division and sqrt differ from the CPU's by up to 2 ulp, and a scale one ulp off changes quantized values.
 #include <stddef.h>
 #include <stdint.h>

@@ -2,9 +2,9 @@
 // functions per 32-value sub-block, as the earlier GPU matrix shader did: an exact integer dot product of 32 values, scaled by
 // the weight's and the input's block scales; only the order of float additions differs from the CPU.
 //
-// Floating-point flags (CMakeLists.txt): the device image is finished at the link, so -foffload-fp32-prec-div and
-// -foffload-fp32-prec-sqrt take effect there (the quantization scales use float division, which must equal the CPU's bit
-// for bit); they are passed at the compile as well, for consistency. -fp-model=precise is required at the compile.
+// Floating-point flags (CMakeLists.txt): -foffload-fp32-prec-div and -foffload-fp32-prec-sqrt act where the device image is
+// finished: at this file's compile in an ahead-of-time build, at the link in a JIT build, so both get them (the quantization
+// scales use float division, which must equal the CPU's bit for bit). -fp-model=precise is required at the compile.
 #include "sycl_kernels.h"
 #include "sycl_dev.hpp"
 #include "sycl_mem.h"

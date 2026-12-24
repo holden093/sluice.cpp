@@ -56,42 +56,41 @@ In an ahead-of-time build (`SLUICE_SYCL_TARGET` set, the default) the 11 `src/sy
 - `-Xclang -fgpu-rdc` keeps the compiled code the same. `-fno-sycl-rdc` alone also gives the device compiler `-fno-gpu-rdc`, which changes the integer and address code of the device bitcode (its floating-point instructions stay the same, in the same order), and from there the compiled code of 28 of the 459 kernels of `sluice` (the dense attention, the routed-expert prompt kernels, the long-prompt attention, `attn_reduce<2>` and `pack_bf16`; three attention kernels spill more). With `-fgpu-rdc` given back, all 459 kernels have the same instructions, sizes and spills as before. The files are not byte-identical: four constants after the end of each kernel, which are never executed, the embedded SPIR-V and some names differ. The compiler's documentation describes `-fno-sycl-rdc`, but not this pair: `-Xclang` hands `-fgpu-rdc` to the compiler's internal front end, behind the driver's own choice. What the pair does was observed with icpx 2026.2.1 (`docs/roadmap/epic-evidence/BLT/B2/round-1/option.md`, `kernels.md`, `variants.md`).
 - A JIT build has neither option: its images are not finished at the compile, so there is nothing to gain. Its compile commands are what they were.
 
-**After ANY update of the compiler or of `ocloc`, compare the kernels with those of the build before.** The test `link_classes` ([testing](testing.md#the-device-link-guard-link_classes-blt-b1)) sees the options, NOT the compiled code. Do not rely on the result tests to notice a change of the kernels: without `-Xclang -fgpu-rdc` 28 kernels have other code, yet `sycl_kernels` passes and the dumps of antirez's 1,314-token prompt stay equal (the two that were run). So compare, for every kernel of `sluice`, the instructions, the code size, the spill size and the arguments.
+**After ANY update of the compiler, of `ocloc` or of `libigc`, compare the kernels with those of the build before**, with one command: `tools/sycl/kernel_compare.py`. The test `link_classes` ([testing](testing.md#the-device-link-guard-link_classes-blt-b1)) sees the options, NOT the compiled code. Do not rely on the result tests to notice a change of the kernels: without `-Xclang -fgpu-rdc` 28 kernels have other code, yet `sycl_kernels` passes and the dumps of antirez's 1,314-token prompt stay equal (the two that were run).
 
-**Build from nothing after the update**: in a new build directory, or with `cmake --build build -j4 --clean-first` when only `ocloc` changed. A plain `cmake --build build` keeps the old kernels: the device code of a `src/sycl` unit is finished when the unit is compiled, and a unit is compiled again only when its flags, its source or a header it reads changes. The build system does not watch the programs `ocloc` and `icpx`. (A compiler update can bring newer headers and so compile units again; do not count on it.) Tested with `ocloc` replaced by a program that counts its runs (24 December 2026, target `sluice`): a plain rebuild ran it once, for the link, and compiled no `src/sycl` unit, also after a new `cmake`; `--clean-first` and a new directory ran it 34 times and compiled all 11 units.
+**The rule:** after an update of `ocloc`, `libigc` or the compiler in place, build again: a plain rebuild compiles the GPU kernels again; after a oneAPI installed into a new directory, use a new build directory: the old one can keep the old compiler. When in doubt, use a new build directory. In both cases then compare the kernels.
 
-The procedure compares two programs, both from ahead-of-time builds:
-
-- `OLD`: the `sluice` of the build before the update. Copy it before you build again (`cp build/sluice build/sluice.old`; `--clean-first` keeps the copy).
-- `NEW`: the `sluice` built from nothing after the update. With the `sluice` of a plain rebuild the comparison shows no difference, whatever changed: it compares the old kernels with themselves.
-
-Run this in the repository directory; the directory `W` must not exist yet:
+In place (for example a package update of `ocloc` and `libigc`): copy the old `sluice` first, then build in the same directory:
 
 ```sh
+[ -e build/sluice.old ] || cp build/sluice build/sluice.old      # before you build with the new version
+cmake --build build -j4
 OLD=build/sluice.old
 NEW=build/sluice
-T=docs/roadmap/epic-evidence/BLT/B2/round-1/tools
-W=build/kernel-compare
-mkdir "$W"
-objcopy -O binary --only-section=__CLANG_OFFLOAD_BUNDLE__sycl-spir64_gen "$OLD" "$W/old.bin"
-objcopy -O binary --only-section=__CLANG_OFFLOAD_BUNDLE__sycl-spir64_gen "$NEW" "$W/new.bin"
-python3 -I "$T/split_zebin.py" "$W/old.bin" "$W/old"
-python3 -I "$T/split_zebin.py" "$W/new.bin" "$W/new"
-python3 -I "$T/asmcmp.py" "$W/old.bin" "$W/new.bin" "$W/asm" > "$W/code.txt"
-python3 -I "$T/zeinfo_kernels.py" "$W/old" "$W/new" > "$W/info.txt"
-tail -n 1 "$W/code.txt"
-head -n 1 "$W/info.txt"
-grep -c '^DIFF kernels ' "$W/info.txt"
+python3 tools/sycl/kernel_compare.py "$OLD" "$NEW"
 ```
 
-- `objcopy` takes the device images out of each program, `split_zebin.py` writes each image to a file, `asmcmp.py` compares the instructions and sizes, `zeinfo_kernels.py` the compiler's record of each kernel (spill size, registers, arguments).
-- **First check that something was compared.** The tools do not fail on an empty comparison: given the programs themselves instead of the extracted files, they find 0 kernels, report no difference and exit with 0. The line of `asmcmp.py` must say `# kernels: 459` (all kernels of `sluice` today) and the line of `zeinfo_kernels.py` `ze_info blocks: 919 / 919`. With 0, nothing was compared and the result means nothing (a wrong file, or a JIT build). Any other number means that kernels were added or removed since this was written: find out which.
-- **The kernels are the same** when `code differs` and `unpaired` are 0 and the last line, the number of kernels whose record differs, is 0. `equal once identifier moves masked` counts as the same: only the constants after the end of the kernel differ. `equal bytes: 459` can mean that the new compiler makes the same code, but a plain rebuild shows it too: make sure that `NEW` was built from nothing. The word `differ` in the line of `zeinfo_kernels.py` also counts differences in the names of argument types (lines `DIFF kernels_misc_info`), which do not matter. Go by these numbers, not by an exit status: the last `grep` exits with 1 when it counts 0.
-- **Kernels that differ** are named in `$W/code.txt` (lines `CODE`: number, old and new size, name), with both listings in `$W/asm`, and in `$W/info.txt` (lines `DIFF kernels`). The update has then changed the GPU kernels.
+The first line keeps a copy that is already there, so you can run the block again. Delete `build/sluice.old` after `PASS` (with the byte-equal `WARNING`, only after you compared again as it says), or after `FAIL` when the GPU tests passed: a file that stays would be taken as the old program at the next update.
 
-The three Python tools are not in the tree today: `T` is an untracked evidence directory, which a clone of the repository does not have. A follow-up step is planned that puts a comparison tool into the tree; it replaces these commands. `asmcmp.py` needs the library `libiga64.so.2`, which `ocloc` uses too.
+A oneAPI in a new directory (a new version of oneAPI usually is): a build directory that was configured after `setvars.sh` names the versioned compiler (`compiler/2026.2/bin/icpx`, `SLUICE_ICPX` in `CMakeCache.txt`) and stays with it: a plain rebuild then compiled no unit, also after a new `cmake`. (Configured without `setvars.sh` it can name `compiler/latest` and follow the moved link.) Use a new build directory, with the configure options of the old one:
 
-The results of this step are the same bit for bit: the dumps of the GPU forward and reference tests of antirez's and Unsloth's files (up to 20,000 tokens), DASLab IQ3_S and Qwen3.6 (`docs/roadmap/epic-evidence/BLT/B2/round-1/bits.md`).
+```sh
+cmake -S . -B build-new
+cmake --build build-new -j4
+OLD=build/sluice
+NEW=build-new/sluice
+python3 tools/sycl/kernel_compare.py "$OLD" "$NEW"
+```
+
+- **PASS** (exit status 0): every kernel of both programs was compared (459 in `sluice` today) and has the same code, size, spills, arguments and constant data. Four words after the end of each kernel, which are never executed, may differ.
+- **FAIL** (exit status 1): a kernel differs (the tool names it and says what differs), a kernel is in one program only, or there was nothing to compare: the same file twice, a host program, a JIT build. When kernels differ, the new compiler made other code: that is not an error by itself, but these kernels are not the ones that were tested. Run the GPU tests before you trust the build: `ctest --test-dir DIR -R '^(sycl_kernels|sycl_gpu|reference_gpu)$'`, where `DIR` is the build directory of the NEW program: `build` after an update in place, `build-new` when you used a new build directory (`build` then still tests the old program). Configure `DIR` with `-DSLUICE_TEST_MODEL=<gguf>` and build it again (`cmake --build DIR -j4`) first, if it was not built with that option: else ctest finds no tests, or not their programs. `<gguf>` is the Qwen3.6 file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` ([supported files](../models/supported-files.md)) with its full path: `cmake -S . -B DIR -DSLUICE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. This does not change `sluice`. More: [Run the tests](../runbook/tests.md#run-the-tests); `sycl_kernels` guards the numbers of the kernels. When the tool compared nothing, or cannot read a part of a program, the comparison went wrong: check the two paths.
+- **WARNING: every kernel is byte-equal**, also the four words. A rebuild with the same compiler gives this. After an update it can mean that the build kept the old kernels: compare `device_compiler.txt` (below) of the build directory of the NEW program with the installed versions, build NEW from nothing (in a new build directory; after an update in place also with `cmake --build build -j4 --clean-first`) and compare again.
+
+**What the build notices by itself.** The device code of a `src/sycl` unit is finished when the unit is compiled, and make compiles a unit again only when something that it knows of changes. So every ahead-of-time build first runs `cmake/device_compiler.cmake` (a rule of `sluicecore`, about 50 ms). It records in `device_compiler.txt` in the build directory the version of `icpx`, of the `ocloc` that `icpx` calls (the first one in `PATH`) and of the library `libigc`, which generates the code and has a package of its own. The file is written only when a version changes, and the `src/sycl` objects depend on it: a plain `cmake --build build` then compiles all 11 units again. Measured with stand-in programs that report another version, with make and with Ninja (24 December 2026, target `sluice`): 11 units compiled and 34 runs of `ocloc` after a new version of any of the three, none compiled after no change.
+
+**What it does not notice**, so that you must build from nothing: another program with the same version text; a oneAPI in a new directory (the rule above). Only the `src/sycl` units are compiled again: a test's or tool's own C++ files are not. A new GPU driver or Level Zero loader starts no compile either: it does not change the kernels in the built program. A JIT build has no such check: its kernels are compiled at run time.
+
+The results of BLT B2 are the same bit for bit: the dumps of the GPU forward and reference tests of antirez's and Unsloth's files (up to 20,000 tokens), DASLab IQ3_S and Qwen3.6 (`docs/roadmap/epic-evidence/BLT/B2/round-1/bits.md`).
 
 The build times on the laptop (`-j4`, Unix Makefiles, fresh build directories, the model options set). "Before B1" and "after B1" are one session of 23 December 2026; "B2, before" (the tree after B1) and "B2, after" are one session of 24 December 2026, one run each (`docs/roadmap/epic-evidence/BLT/B1/round-1/build-times.md`, `.../BLT/B2/round-1/build-times.md`):
 
@@ -104,7 +103,7 @@ The build times on the laptop (`-j4`, Unix Makefiles, fresh build directories, t
 | touch `src/model.h`, build `test_sampler` | 49 s | 4.0 s | 3.7 s | 4.4 s |
 | touch `tests/test_sycl_kernels.cpp`, build `test_sycl_kernels` | | | 57 s | 5.1 s |
 
-The slowest single change left is `src/sycl/kernels.cpp`: its device modules are compiled one after the other in its own compile (54.5 s in the experiment before this step, with `-fno-sycl-rdc` alone). A new run of `cmake` still links the device programs again (icpx's link dependency file names temporary files that are gone), which now takes about 4 s in all.
+The slowest single change left is `src/sycl/kernels.cpp`: its device modules are compiled one after the other in its own compile (54.5 s in the experiment before this step, with `-fno-sycl-rdc` alone). Every `cmake --build` links the 29 device programs again, also when nothing changed (icpx's link dependency file names temporary files that are gone); this takes about 4 s in all in an ahead-of-time build, and about a minute in a JIT build.
 
 ## Functional checks on an OpenCL CPU device (carl, Q4.10k-d-draft)
 
@@ -113,7 +112,7 @@ A machine without a Level Zero GPU can still run the kernels that need no matrix
 ## Ubuntu container with oneAPI 2026.2 (checked 2 December 2026)
 
 - Run `source /opt/intel/oneapi/setvars.sh` in the shell before `cmake` and `cmake --build`. The compiler is `icpx` 2026.2.1 and the runtime is `libsycl.so.9`. A binary that an older oneAPI built links `libsycl.so.8` and does not start, so build again from nothing, in a new build directory.
-- The ahead-of-time device code needs the program `ocloc`. It is in the package `intel-ocloc`. Without it, the build stops with `ocloc tool could not be found`. After you change the GPU runtime, build again from nothing (a new build directory, or `cmake --build build -j4 --clean-first`), so that the device code comes from the new `ocloc`: a plain rebuild keeps the old kernels. Keep the old `sluice`: after any update of the compiler or of `ocloc`, compare the kernels with it ([the device compile](#the-device-compile)).
+- The ahead-of-time device code needs the program `ocloc`. It is in the package `intel-ocloc`. Without it, the build stops with `ocloc tool could not be found`. The rule for updates: after an update of `ocloc`, `libigc` or the compiler in place, build again: a plain rebuild compiles the GPU kernels again; after a oneAPI installed into a new directory, use a new build directory: the old one can keep the old compiler. Copy the old `sluice` first, and in both cases then compare the kernels with the old ones (`tools/sycl/kernel_compare.py`, [the device compile](#the-device-compile)).
 - The GPU runtime of Ubuntu 26.04 itself (compute-runtime 26.05.37020, driver 1.14.37020) gives wrong results here. With it, `sycl_kernels` fails the q8_0 quantization check (64 values differ), `reference_gpu` is below the noise floor, `sycl_gpu` stops with `UR_RESULT_ERROR_OUT_OF_RESOURCES`, and some tests crash at exit.
 - The PPA `ppa:kobuk-team/intel-graphics` provides both the GPU runtime (26.40.40196.15, driver 1.18.40196) and a newer Level Zero loader (`libze1` and `libze-dev` 1.34.0). Install all of them:
 
@@ -123,7 +122,7 @@ A machine without a Level Zero GPU can still run the kernels that need no matrix
   sudo apt install libze-intel-gpu1 intel-opencl-icd intel-ocloc libze1 libze-dev
   ```
 
-  Then build sluice again from nothing, as above. With these versions, all tests of the SYCL build pass (`ctest -N` in the build directory lists them; 62 with `-DSLUICE_TEST_MODEL` and `-DSLUICE_TEST_MODEL_QWEN4` set, December 2026), and the golden outputs of the GPU path are identical to the earlier ones.
+  Then build sluice again, as above. With these versions, all tests of the SYCL build pass (`ctest -N` in the build directory lists them; 62 with `-DSLUICE_TEST_MODEL` and `-DSLUICE_TEST_MODEL_QWEN4` set, December 2026), and the golden outputs of the GPU path are identical to the earlier ones.
 - Make sure of the versions: `sycl-ls` must list the `level_zero:gpu` device with a driver version of 1.18.40196 or newer, and `dpkg -l libze1` must show 1.34 or newer.
 - The loader matters. With the PPA GPU runtime but the loader 1.28.2 of Ubuntu, the test `sycl_mem` crashes with a segmentation fault after the line `A allocator: ok`. The crash is a call of a null function pointer in the v2 adapter of oneAPI 2026.2 (`libur_adapter_level_zero_v2.so.0`, `ur_command_list_manager::queryGraphCaptureActive`). The adapter calls `zeCommandListIsGraphCaptureEnabledExp`, a function of the graph extension that the old loader does not know. `SYCL_UR_USE_LEVEL_ZERO_V2=0` (the older adapter) avoided the crash. The legacy driver (24.35) was not the cause.
 - `tools/sycl/min_v2.cpp` is kept as a reproducer of that crash. It is not part of the build. Build it with `icpx -fsycl tools/sycl/min_v2.cpp -lze_loader -o build/min_v2` and run `build/min_v2 import`. It prints `step 2 (imported region): ok` with a good loader.
