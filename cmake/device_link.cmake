@@ -1,7 +1,9 @@
 # BLT B1: which programs get the device link (docs/dev/build.md, "The device link"). The device link is the SYCL link of icpx
-# (-fsycl, the ahead-of-time target and the precision options): it compiles the device code of every kernel unit the program pulls
-# from libsluicecore.a with ocloc (about 50 s a program). Only the programs that run SYCL kernels need it; the others link as plain
-# host programs (with libsycl, which sluicecore names) and carry no device image.
+# (-fsycl, the ahead-of-time target and the precision options). It compiles the program's own device code. In an ahead-of-time build
+# it also puts the finished device images of ALL src/sycl units of libsluicecore.a into the program, also of units whose host code the
+# program does not pull (since BLT B2 the images are finished at each unit's compile, below; before, each link compiled the device
+# code of the units the program pulls with ocloc, about 50 s a program; a JIT link still takes only those units). Only the programs
+# that run SYCL kernels need it; the others link as plain host programs (with libsycl, which sluicecore names) and carry no device image.
 #
 # Every executable that links sluicecore, directly or through sluice_engine_real, is named in exactly one of the two lists: a new
 # program is one more name in one of them, and configure stops for a program in neither or in both, for a host program that
@@ -31,6 +33,24 @@ if(SLUICE_SYCL)
     # Device division and sqrt must be correctly rounded at this link (the comment at sluicecore's link options in CMakeLists.txt).
     add_library(sluice_device INTERFACE)
     target_link_options(sluice_device INTERFACE -fsycl ${SYCL_AOT} -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
+    # BLT B2 (docs/roadmap/build-link-plan.md; docs/dev/build.md, "The device compile"): the device code of each SYCL unit of
+    # sluicecore is compiled, linked and given to ocloc once, at the unit's compile (-fno-sycl-rdc), and the object carries the
+    # finished images; a device link copies them instead of compiling the whole device code again (a full build 481 s -> 89 s,
+    # one session). -fno-sycl-rdc alone also switches the device -cc1 to -fno-gpu-rdc, which changes the integer and address code of the
+    # device bitcode (never a floating-point instruction) and from there the compiled code of 28 of 459 kernels (3 spill more);
+    # -Xclang -fgpu-rdc after it gives the -cc1 the base's language option back: the device bitcode is then byte-identical to the
+    # base's and all 459 kernels compile to the same instructions (BLT/B2/round-1 evidence: kernels.md, variants.md). The tree has
+    # no SYCL_EXTERNAL, which -fno-sycl-rdc forbids. Ahead-of-time builds only: in a JIT build the compile finishes no image, the
+    # link does the same work with and without the option, and nothing is gained, so the JIT build keeps its compile lines.
+    # tests/check_link_classes.sh (link_classes) checks both words on every unit, and that a JIT build has none.
+    if(SLUICE_SYCL_TARGET)
+        get_target_property(_core_srcs sluicecore SOURCES)
+        foreach(_s ${_core_srcs})
+            if(_s MATCHES "^src/sycl/[^/]+\\.cpp$")
+                set_property(SOURCE ${_s} APPEND PROPERTY COMPILE_OPTIONS -fno-sycl-rdc -Xclang -fgpu-rdc)
+            endif()
+        endforeach()
+    endif()
     if(SLUICE_SYCL_TARGET)
         set(_link_mode aot)
     else()
@@ -115,6 +135,7 @@ function(sluice_device_link_classes)
             "SLUICE_DEVICE_PROGRAMS if it runs SYCL kernels (it then gets the device link), else to SLUICE_HOST_PROGRAMS.")
     endif()
     file(GENERATE OUTPUT ${CMAKE_BINARY_DIR}/link_classes.txt CONTENT "${_link_classes}")
-    add_test(NAME link_classes COMMAND ${CMAKE_SOURCE_DIR}/tests/check_link_classes.sh ${CMAKE_BINARY_DIR}/link_classes.txt ${_link_mode})
+    add_test(NAME link_classes COMMAND ${CMAKE_SOURCE_DIR}/tests/check_link_classes.sh ${CMAKE_BINARY_DIR}/link_classes.txt ${_link_mode}
+        ${CMAKE_BINARY_DIR}/compile_commands.json)
 endfunction()
 cmake_language(DEFER CALL sluice_device_link_classes)

@@ -41,7 +41,7 @@ Symptoms: `sycl_kernels` or `reference_gpu` fail, `sycl_gpu` stops with `UR_RESU
 1. Read the driver version. Run `sycl-ls` and look at the version in brackets on the `level_zero:gpu` line. It must be 1.18.40196 or newer.
 2. Read the loader version. Run `dpkg -l libze1 libze-dev libze-intel-gpu1`. `libze1` must be 1.34 or newer.
 3. If a version is older, install the packages from the PPA: `sudo add-apt-repository ppa:kobuk-team/intel-graphics`, `sudo apt update`, `sudo apt install libze-intel-gpu1 intel-opencl-icd intel-ocloc libze1 libze-dev`.
-4. Build sluice again, so that the device code comes from the new `ocloc` ([Build](setup.md#build)).
+4. Build sluice again from nothing, in a new build directory or with `cmake --build build --clean-first`, so that the device code comes from the new `ocloc`: a plain `cmake --build build` keeps the old GPU kernels ([Build](setup.md#build), [why](../dev/build.md#the-device-compile)).
 
 ### The first answer is slow
 

@@ -23,7 +23,7 @@ cmake -S . -B build
 cmake --build build -j4
 ```
 
-A full GPU build takes about 8 minutes on the laptop (490 s from nothing on 23 December 2026; [build](docs/dev/build.md#the-device-link)). `-j4` compiles four files at a time.
+A first GPU build, from nothing, takes about a minute and a half with `-j4` on the laptop (89 s, measured on 24 December 2026; [build times](docs/dev/build.md#the-device-compile)). `-j4` compiles four files at a time.
 
 ## First run
 

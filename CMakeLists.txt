@@ -186,7 +186,10 @@ if(SLUICE_SYCL)
     # equal the CPU's bit for bit. -foffload-fp32-prec-div and -foffload-fp32-prec-sqrt matter at the LINK, with AOT and with
     # JIT (Y6 round 2, fresh builds: flags at compile and link: pass; link only: pass; compile only: the fp self-test at the
     # start of test_sycl_kernels FAILS; neither: FAILS; dropping them from the link of an existing build and rebuilding fails
-    # too). They are also passed at the compile of the kernels*.cpp units; that changes no result and is kept for consistency.
+    # too). That was measured with the device code linked at the link (RDC). Since BLT B2 an ahead-of-time build compiles the src/sycl units with
+    # -fno-sycl-rdc (cmake/device_link.cmake): their device link and ocloc run at the unit's compile, so for their kernels the
+    # two flags must be on the compile of the kernels*.cpp units below (they reach ocloc as -ze-fp32-correctly-rounded-divide-sqrt;
+    # link_classes checks it); the link still passes them for the program's own device code (tests and tools with kernels).
     # -fp-model=precise is required at the compile: it stops the compiler rewriting x / 127 as a multiplication (Y1 mutation
     # F_prec fails; not re-measured in Y6). tests/test_sycl_kernels.cpp checks the result with the fp self-test.
     # Either -foffload-fp32-prec-div or -foffload-fp32-prec-sqrt alone enables the same IGC option (precise division and sqrt

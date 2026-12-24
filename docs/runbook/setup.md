@@ -45,7 +45,7 @@
    sudo apt install libze-intel-gpu1 intel-opencl-icd intel-ocloc libze1 libze-dev
    ```
 
-   Then `sycl-ls` must show a driver version of 1.18.40196 or newer for the `level_zero:gpu` device, and `dpkg -l libze1` must show 1.34 or newer. Build sluice again after the change ([Build](setup.md#build)). The package `intel-ocloc` is also needed for the ahead-of-time device code.
+   Then `sycl-ls` must show a driver version of 1.18.40196 or newer for the `level_zero:gpu` device, and `dpkg -l libze1` must show 1.34 or newer. If you built sluice before the change, build it again from nothing, in a new build directory or with `cmake --build build --clean-first`: a plain `cmake --build build` keeps the old GPU kernels ([Build](setup.md#build), [why](../dev/build.md#the-device-compile)). The package `intel-ocloc` is also needed for the ahead-of-time device code.
 6. If the GPU is missing, sluice prints `note: no SYCL GPU (...), decoding on the CPU` and runs on the CPU. Add `--cpu` ([First run](setup.md#first-run)) to run on the CPU on purpose.
 7. The slots of the routed experts and the activations are locked memory that Level Zero imports. If the imports fail, make sure that the locked-memory limit is high enough (`ulimit -l`).
 8. Make sure that the disk has room for the model file (18.2 GB for the tested file).
