@@ -35,7 +35,13 @@ The model files that work, with their checksums, are listed in [supported files]
   - Skipped: `agent_mux_screen` (the program `screen` is not installed), `kernel_compare` and `device_compiler` (they need a GPU build), `reference_gpu` (it needs the GPU).
 - **sluice against llama.cpp.** These tests of that run compare the results of sluice on the CPU with those of llama.cpp: `reference`, `q4_forward_*`, `q4_antirez_forward_*`, `q4_daslab_*` and `q4_tiny`. `q4_tiny` judges 11 of its 12 cases. The other one, the low-bit file with 280 tokens, is a recorded study. The tests `reference_qwen4*` compare llama.cpp with its own recorded output and do not run sluice.
 - **Fixed prompts.** On the same day and at the same commit, nine stored outputs of fixed prompts (three models, on the CPU, with drafting off) were equal to those of 12 December 2026.
-- **The GPU.** The full set of GPU tests has not been run for this version yet.
+- **The tests of the GPU build with the full models** ran on 25 December 2026 at commit `ba81b255`. Since then only this part of the changelog changed. Of 213 tests, 211 passed, 1 failed and 1 was skipped. The number includes tests that run on the CPU or need no model.
+  - Failed: `agent_command`, for the reason above.
+  - Skipped: `agent_mux_screen`, for the reason above.
+- **DASLab's two files** have 16 more tests in a second build of the same source, 10 on the GPU and 6 on the CPU. They ran on the same day: all 16 passed.
+- **sluice on the GPU against llama.cpp.** These tests of the two runs compare the results of sluice on the GPU with those of llama.cpp: `reference_gpu`, `q4_gpu_forward_*`, `q4_gpu_gen`, `q4_gpu_antirez_forward_*`, `q4_gpu_antirez_gen`, `q4_gpu_daslab_forward_*` and `q4_gpu_daslab_ref_*`. All of them passed. Some checks have a wider limit than the standard one or leave out a recorded case ([which and why](docs/dev/testing.md#qwen4-reference-noise-floor-and-thresholds)).
+- **Two switches.** Seven of the GPU tests were repeated: three with sluice's own BF16 kernels turned off (`SLUICE_BF16_OWN=0`) and four with the read-ahead of the n-gram table turned off (`SLUICE_PLE_AHEAD=0`). All seven passed.
+- **What these GPU tests do not cover.** The longest prompts that are compared with llama.cpp have 20,000 tokens for Unsloth's Qwen4 UD-IQ4_XS and antirez's file and 1,314 tokens for DASLab's. The UD-IQ4_XS file is compared with the n-gram table that comes with it, not with Unsloth's separate BF16 table. The tests do not measure speed.
 
 ### Known limits
 
