@@ -43,6 +43,7 @@ for twin in "$@"; do
         continue
     fi
     refused $name "$twin" --help
+    refused $name "$twin" --version
     refused $name "$twin" --no-such-option
     refused $name "$twin"
     if [ $name = sluice-agent ]; then

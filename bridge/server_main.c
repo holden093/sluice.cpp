@@ -51,7 +51,8 @@ static const char usage_text[] =
     "      --queue N               requests that may wait behind the running one (0 to 64, default 4)\n"
     "      --max-prompt-bytes N    cap of the prompt text of a request (default 4 MiB)\n"
     "      --max-prompt-tokens N   cap of the prompt tokens of a request\n"
-    "      --help                  this text\n";
+    "      --help                  this text\n"
+    "      --version               print the version and exit\n";
 
 static volatile sig_atomic_t stop;
 
@@ -102,6 +103,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i];
         if (!strcmp(k, "--help") || !strcmp(k, "-h")) { fputs(usage_text, stdout); return 0; }
+        if (!strcmp(k, "--version")) { puts("sluice-server " SLUICE_VERSION); return 0; }
         if (!strcmp(k, "--no-config")) { opt.open.no_config = 1; continue; }
         if (!strcmp(k, "--cpu")) { opt.open.gpu = 0; opt.open.device_from_config = 0; continue; }
         if (!strcmp(k, "--gpu")) { opt.open.gpu = 1; opt.open.device_from_config = 0; continue; }

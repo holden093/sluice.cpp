@@ -50,6 +50,7 @@ One question without the screen, the reply on the standard output: `build/sluice
 | `--theme NAME` | `dark`, `light` or `auto`. |
 | `--ascii` | ASCII characters only. |
 | `--no-mouse` | Do not take the mouse, so that the terminal selects text as usual. |
+| `--version` | Print the name and the version of the program and exit. |
 
 ## Approvals
 

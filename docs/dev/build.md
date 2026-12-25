@@ -30,7 +30,7 @@ The first statement of `main` in `sluice`, `sluice-server` and `sluice-agent` is
 
 - **What it asks for** is what the program was compiled for. The header computes `CPU_NEEDED` from the compiler's own macros (`__AVX__`, `__AVX2__`, `__FMA__`, `__F16C__`, `__AVXVNNIINT8__`) in the file that includes it. In a full build all five are set. `__AVX__` stands for the AVX registers, which the operating system must save. A core-only build sets no `-march`, so its agent asks for nothing and runs on any x86-64 CPU.
 - **Its own flag.** `src/cpu_check.c` is compiled with `-march=x86-64`, set in `cmake/cpu_check.cmake`. The option comes after `-march=${SLUICE_MARCH}`, and gcc takes the last one. The file stops the compile with `#error` when it is compiled for more. It calls no other function of the tree, because those are compiled for the high target.
-- **No way around it.** No option and no environment variable skips the check. A full build for another target (`-DSLUICE_MARCH=lunarlake` on a machine without AVX-VNNI-INT8) needs the emulator for every start of a program, also for `--help`. Tests that start a program without the emulator fail there (`doc_flags`, `doc_flags_server`, the `agent_*` tests that start the agent). The tests of the agent run without the emulator in a core-only build.
+- **No way around it.** No option and no environment variable skips the check. A full build for another target (`-DSLUICE_MARCH=lunarlake` on a machine without AVX-VNNI-INT8) needs the emulator for every start of a program, also for `--help`. Tests that start a program without the emulator fail there (`doc_flags`, `doc_flags_server`, `version` without `SLUICE_TEST_LAUNCHER`, the `agent_*` tests that start the agent). The tests of the agent run without the emulator in a core-only build.
 - **The limit.** The check covers a CPU that has AVX and lacks another of the features. It does not cover `sluice` and `sluice-server` of the SYCL (default) build when the CPU has no AVX, or when the operating system does not switch AVX on: they then end with an illegal instruction (SIGILL) and print nothing. The likely cause is that C++ constructors with AVX instructions run before `main`. This was measured with `--help` under QEMU, which emulates the CPU in software; no real CPU without the features was tried:
 
   | Programs | AVX on, another feature missing | No AVX, or AVX not switched on by the system |
@@ -43,6 +43,12 @@ The first statement of `main` in `sluice`, `sluice-server` and `sluice-agent` is
   The check also knows only these five features: a `-march` for a CPU with more (AVX-512, for example) can use instructions that it does not ask for.
 
 The tests are `cpu_check` and `cpu_check_start` ([testing](testing.md#the-cpu-check-cpu_check-cpu_check_start)).
+
+## The version
+
+The version stands in one place in the code: the line `set(SLUICE_VERSION ...)` near the top of `CMakeLists.txt`. Every `project()` call takes it. It reaches C as the compile definition `SLUICE_VERSION` of the three `main` files: `src/main.c` and `bridge/server_main.c` (set in `CMakeLists.txt`) and `src/agent/main.c` (set in `cmake/agent.cmake`). `--version` of `sluice`, `sluice-server` and `sluice-agent` prints the name and this version on one line and exits with status 0. The CPU check comes before it.
+
+A new version needs two edits: this line, and a heading `## N.N.N` with that version in [CHANGELOG.md](../../CHANGELOG.md). The tests `version` (`sluice` and `sluice-server`, full builds) and `agent_version` (every build with the agent) compare what the programs print with the version that CMake passes, and fail when the heading is missing (`tests/test_version.sh`, no model).
 
 ## The real engine (`bridge/`, `cmake/m2_engine.cmake`)
 

@@ -7,7 +7,7 @@ It is new and has been tested only on this laptop: an Intel Core Ultra 7 258V (A
 ## Requirements
 
 - Linux.
-- An x86-64 CPU with the AVX2, FMA, F16C and AVX-VNNI-INT8 instructions. The programs are built for the CPU of the machine that builds them. On a CPU that has AVX but lacks one of these, they say so and stop. Without AVX, `sluice` and `sluice-server` end with an illegal instruction.
+- An x86-64 CPU with the AVX2, FMA, F16C and AVX-VNNI-INT8 instructions. The programs are built for the CPU of the machine that builds them. On a CPU that has AVX but lacks one of these, they say so and stop. Without AVX, `sluice` and `sluice-server` of the default build end with an illegal instruction.
 - An Intel Lunar Lake GPU with Level Zero (Intel's low-level GPU interface). Without it, run on the CPU with `--cpu`, which is much slower.
 - CMake 3.20 or newer and gcc.
 - For the GPU: the Intel oneAPI compiler `icpx` and the Level Zero loader and headers. Without oneAPI, add `-DSLUICE_SYCL=OFF` to the first `cmake` command to build for the CPU only.
@@ -75,6 +75,7 @@ Conditions: the laptop's GPU on mains power, model already warmed up; Qwen4 with
 - [Results](docs/results.md): measured speeds and memory use.
 - [Overview](docs/overview.md): how the program works.
 - [Glossary](docs/glossary.md): the technical words.
+- [Changelog](CHANGELOG.md): what each version contains, what was tested and the known limits. `build/sluice --version` prints the version that you have.
 - [Developer notes](docs/dev/): for people who change the code.
 - [AGENTS.md](AGENTS.md): the rules for contributors.
 

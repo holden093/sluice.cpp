@@ -129,7 +129,8 @@ static void usage(void) {
         "  --dump-experts FILE write routed expert ids (raw I32)\n"
         "  --dump-attn FILE    write each attention scan's queries and results, for debugging\n"
         "  --dump-attn-from N  only scans at position N or later\n"
-        "  --dump-kv FILE      write the attention layers' KV cells at the end of the run\n");
+        "  --dump-kv FILE      write the attention layers' KV cells at the end of the run\n"
+        "  --version           print the version and exit\n");
     exit(2);
 }
 
@@ -226,6 +227,7 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--dump-kv")) a.dump_kv = VAL();
         else if (!strcmp(s, "--gpu")) { a.gpu = 1; a.mgiven |= 1u << CK_DEVICE; }
         else if (!strcmp(s, "--cpu")) { a.gpu = 0; a.mgiven |= 1u << CK_DEVICE; }
+        else if (!strcmp(s, "--version")) { puts("sluice " SLUICE_VERSION); exit(0); }
         else usage();
 #undef VAL
     }

@@ -88,3 +88,4 @@ Everything an agent must follow without following a link is above; each area's n
 | Results | [docs/results.md](docs/results.md) | the numbers that hold today, with their conditions. |
 | History | [docs/history/](docs/history/) | the plans and measurements of finished phases, by month and phase. |
 | README | [README.md](README.md) | what sluice is, the requirements, the build and first run, the quick start and the Documentation list. |
+| Changelog | [CHANGELOG.md](CHANGELOG.md) | what each version contains, what was tested and the known limits; a new version needs its heading there ([The version](docs/dev/build.md#the-version)). |

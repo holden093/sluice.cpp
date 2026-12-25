@@ -115,6 +115,8 @@ The facts about the model (file name, size, checksum, profile, recommended setti
    build/sluice
    ```
 
+   `build/sluice --version` prints one line, the name and the version of the program, and exits. It needs no model.
+
 4. The binary records the oneAPI library directories as an RPATH. It also links `libumf` and `libhwloc`, which the Level Zero adapter needs and cannot find otherwise. The binary therefore runs without `LD_LIBRARY_PATH`. Make sure of the RPATH with `readelf -d build/sluice | grep RPATH`.
 
    If you move the oneAPI install, configure again. If an older checkout made the build directory (its cache has the old option names), configure from scratch with `rm build/CMakeCache.txt`.

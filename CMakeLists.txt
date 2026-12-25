@@ -1,11 +1,14 @@
 cmake_minimum_required(VERSION 3.20)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # tests/check_layering.py preprocesses every translation unit of src/ and bridge/ with the build's own flags (compile_commands.json)
 
+# The version of the programs, in this one place (docs/dev/build.md, "The version"). A new version needs its heading in CHANGELOG.md.
+set(SLUICE_VERSION 0.0.1)
+
 # Only the engine-independent server core and its tests (no oneAPI, no engine sources): cmake/server_core.cmake.
 option(SLUICE_AGENT "Also build sluice-agent, the coding agent that talks to sluice-server (cmake/agent.cmake), and its tests and fuzz replays" ON)
 option(SLUICE_SERVER_CORE_ONLY "Build only the server core (src/server/) and its tests, without the engine" OFF)
 if(SLUICE_SERVER_CORE_ONLY)
-    project(sluice C)
+    project(sluice VERSION ${SLUICE_VERSION} LANGUAGES C)
     include(cmake/server_core.cmake)
     include(cmake/fuzz_parsers.cmake)
     if(SLUICE_AGENT)
@@ -69,9 +72,9 @@ if(SLUICE_SYCL)
             set(CMAKE_C_COMPILER ${SLUICE_GCC})
         endif()
     endif()
-    project(sluice C CXX)
+    project(sluice VERSION ${SLUICE_VERSION} LANGUAGES C CXX)
 else()
-    project(sluice C)
+    project(sluice VERSION ${SLUICE_VERSION} LANGUAGES C)
 endif()
 
 if(NOT CMAKE_BUILD_TYPE)
@@ -217,6 +220,8 @@ endif()
 add_executable(sluice src/main.c)
 # E5 fix: a format string with a stray % (the usage text printed "75143f RAM") is an error, not a warning.
 set_source_files_properties(src/main.c PROPERTIES COMPILE_OPTIONS "-Werror=format")
+# What --version prints, for every target built from these files (sluice-agent's main file: cmake/agent.cmake).
+set_source_files_properties(src/main.c bridge/server_main.c PROPERTIES COMPILE_DEFINITIONS SLUICE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(sluice PRIVATE sluicecore)
 # The binary keeps the oneAPI library directories it was linked with (CMAKE_BUILD_RPATH) as its RPATH once installed.
 set_target_properties(sluice PROPERTIES INSTALL_RPATH "${CMAKE_BUILD_RPATH}")
@@ -232,6 +237,9 @@ add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_l
 # the layers of src/: the engine knows no server or agent, the server no agent, the agent only the engine headers it declares (tests/check_layering.py)
 add_test(NAME layering COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_layering.py ${CMAKE_SOURCE_DIR}/src ${CMAKE_BINARY_DIR})
 add_test(NAME doc_flags COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py $<TARGET_FILE:sluice> ${CMAKE_SOURCE_DIR})
+# --version of sluice and sluice-server, and the heading of CHANGELOG.md (sluice-agent has its own test, agent_version). No model.
+add_test(NAME version COMMAND ${CMAKE_SOURCE_DIR}/tests/test_version.sh ${CMAKE_BINARY_DIR} ${PROJECT_VERSION} $<TARGET_FILE:sluice> $<TARGET_FILE:sluice-server>)
+set_tests_properties(version PROPERTIES TIMEOUT 300)
 if(SLUICE_SYCL)
     add_test(NAME cmake_config COMMAND ${CMAKE_SOURCE_DIR}/tests/check_cmake.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/check_cmake)
 endif()

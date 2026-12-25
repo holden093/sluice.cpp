@@ -58,6 +58,7 @@ static const char usage[] =
     "  --timeout SECONDS     give up after this long without a byte from the server (default 600)\n"
     "  --record FILE         with --task: write the run record (JSON) to FILE, a place outside the project\n"
     "  --task-time-limit S   with --task: end the run after S seconds\n"
+    "  --version             print the version and exit\n"
     "With --task nothing that needs approval is approved: an edit and a command outside the allowlist are refused.\n"
     "Exit status: 0 done; 1 the server reported an error, or the output failed; 2 wrong use; 3 no server, or the reply\n"
     "was lost; 4 the reply was cut short; 5 --task reached the limit of tool rounds; 6 --task reached its time limit;\n"
@@ -229,6 +230,10 @@ int main(int argc, char **argv) {
         const char *k = argv[i];
         if (!strcmp(k, "--help") || !strcmp(k, "-h")) {
             fputs(usage, stdout);
+            return EXIT_DONE;
+        }
+        if (!strcmp(k, "--version")) {
+            puts("sluice-agent " SLUICE_VERSION);
             return EXIT_DONE;
         }
         if (!strcmp(k, "--allow-remote")) {

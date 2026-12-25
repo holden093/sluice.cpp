@@ -46,6 +46,7 @@ target_compile_options(sluice_agent_core PRIVATE -Wall -Wextra -Wshadow)
 target_link_libraries(sluice_agent_core PUBLIC sluice_agent_reused ${_agent_vendor})
 
 add_executable(sluice-agent src/agent/main.c src/agent/ui.c)
+set_source_files_properties(src/agent/main.c PROPERTIES COMPILE_DEFINITIONS SLUICE_VERSION="${PROJECT_VERSION}")  # what --version prints
 target_compile_options(sluice-agent PRIVATE -Wall -Wextra -Wshadow)
 target_link_libraries(sluice-agent PRIVATE sluice_agent_core)
 
@@ -200,6 +201,10 @@ add_test(NAME agent_install COMMAND sh ${CMAKE_SOURCE_DIR}/tests/agent/test_inst
     ${CMAKE_BINARY_DIR}/agent_install_work)
 set_tests_properties(agent_install PROPERTIES TIMEOUT 120)
 
+# --version, and the heading of CHANGELOG.md
+add_test(NAME agent_version COMMAND ${CMAKE_SOURCE_DIR}/tests/test_version.sh ${CMAKE_BINARY_DIR} ${PROJECT_VERSION} $<TARGET_FILE:sluice-agent>)
+set_tests_properties(agent_version PROPERTIES TIMEOUT 300)
+
 # The isolation of every test of the agent, in this one place: the user's own config folder and home folder never reach a test.
 # The config folder is empty; the home folder is a throwaway one with a malformed decoy where a stray lookup would find it
 # (its first line is text before [system]), so that a test that reads the home folder's config fails instead of passing by chance.
@@ -228,7 +233,7 @@ set_tests_properties(agent_isolation PROPERTIES TIMEOUT 60)
 
 # Every test of the agent gets the isolated folders. A new test is added to this list; test_isolation.cmake fails if one is missing.
 foreach(_t agent_unit agent_edit agent_grant agent_screen agent_command agent_fuzz_replay_client agent_client agent_ui
-        agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_install agent_isolation)
+        agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_install agent_version agent_isolation)
     set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT HOME=${_agent_home} XDG_CONFIG_HOME=${_agent_xdg} XDG_STATE_HOME=${_agent_state})
     if(NOT _t STREQUAL agent_isolation)
         list(APPEND _agent_others ${_t})

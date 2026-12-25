@@ -41,6 +41,7 @@ The model and the settings are resolved as for `sluice`: the profile, the config
 | `--allow-open-bind` | Listen on an address beyond this machine without a key. Do not do this. |
 | `--queue N` | Requests that may wait behind the running one (0 to 64, default 4). |
 | `--max-prompt-bytes N`, `--max-prompt-tokens N` | The caps of one request's prompt ([limits](../dev/server-api.md)). |
+| `--version` | Print the name and the version of the program and exit. No model is loaded. |
 
 The server does not take the sampling flags of `sluice` (`--temp` and so on): a request gives them, and what it leaves out comes from the profile, the config file and the preset.
 

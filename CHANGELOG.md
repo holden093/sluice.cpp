@@ -1,0 +1,43 @@
+# Changelog
+
+## 0.0.1
+
+The first version.
+
+sluice runs two large language models, Qwen3.6-35B-A3B and Qwen4-35B-A3B, on one laptop with its built-in GPU. It reads the parts of the model that it needs (the "experts") from the SSD and keeps a cache of them in RAM.
+
+### What is in it
+
+- `sluice`: the command line program. It answers one prompt, or opens a full-screen chat with `--tui`.
+- `sluice-server`: keeps one model loaded and answers requests over HTTP, in the form of OpenAI's and Anthropic's APIs.
+- `sluice-agent`: a coding agent on the terminal. It uses a running `sluice-server`. Changes to files, and commands that are not on your list, wait for your yes.
+
+The model files that work, with their checksums, are listed in [supported files](docs/models/supported-files.md):
+
+- On the GPU and on the CPU: Qwen3.6 UD-IQ4_XS (Unsloth), Qwen4 UD-IQ4_XS (Unsloth), Qwen4 Q4_K-Routed-BF16 (antirez), Qwen4 GSQ-RCO IQ3_XXS and IQ3_S (DASLab).
+- On the CPU only: Qwen4 Q8_0 (ggml-org) and Qwen4 UD-Q8_K_XL (Unsloth).
+
+### Changes since commit `ff52d021`
+
+- **`--version`.** The three programs print their name and version and exit.
+- **A check of the CPU at the start.** The programs need a CPU with AVX2, FMA, F16C and AVX-VNNI-INT8. On a CPU that has AVX but lacks one of these, the three programs print one line that names what is missing and exit with status 7. The check has a limit. On a CPU without AVX, or where the system does not switch AVX on, `sluice` and `sluice-server` of the default (GPU) build end with an illegal instruction and no message; `sluice-agent` still prints the line. This was seen under QEMU (an emulator), not on a real CPU without the features. [Details](docs/dev/build.md#the-cpu-check-at-the-start).
+- **The memory governor and long cgroup paths.** The governor sets the size of the expert cache while the program runs. For a cgroup path of 512 bytes or more, it now also obeys the memory limit of the process's own cgroup. Before, it missed that one and read only the limits of the cgroups above it.
+- **A cut message.** When `--gpu` is refused because of the sparse path, the reason now prints in full. Before, it was cut at 159 characters.
+
+### What was tested
+
+- **The CPU tests with the full models** ran on 25 December 2026 at commit `ff52d021`, before the changes above. Of 165 tests, 159 passed, 2 failed and 4 were skipped.
+  - Failed: `layering`, a check of the source tree, fixed since. `agent_command`: one of its checks needs a socket that belongs to root, and the container on the test machine has none.
+  - Skipped: `agent_mux_screen` (the program `screen` is not installed), `kernel_compare` and `device_compiler` (they need a GPU build), `reference_gpu` (it needs the GPU).
+- **sluice against llama.cpp.** These tests of that run compare the results of sluice on the CPU with those of llama.cpp: `reference`, `q4_forward_*`, `q4_antirez_forward_*`, `q4_daslab_*` and `q4_tiny`. `q4_tiny` judges 11 of its 12 cases. The other one, the low-bit file with 280 tokens, is a recorded study. The tests `reference_qwen4*` compare llama.cpp with its own recorded output and do not run sluice.
+- **Fixed prompts.** On the same day and at the same commit, nine stored outputs of fixed prompts (three models, on the CPU, with drafting off) were equal to those of 12 December 2026.
+- **The GPU.** The full set of GPU tests has not been run for this version yet.
+
+### Known limits
+
+- sluice has been tested on one laptop only: an Intel Core Ultra 7 258V (Arc 140V GPU) with 32 GiB of RAM and a PCIe 4 NVMe SSD.
+- DASLab's IQ3_XXS file has a known rare GPU fault, under investigation. [What to do after a GPU fault](docs/runbook/troubleshooting.md#a-gpu-fault-or-a-launch-guard-stop).
+- The Qwen4 Q8_0 and Q8_K_XL files run on the CPU only.
+- The first prompt after the start (a cold one) is slower, because it reads the experts from the SSD. Now and then a prompt takes much longer. [The program is slow](docs/runbook/troubleshooting.md#the-program-is-slow).
+- `sluice-server` holds one conversation at a time: another conversation starts over. It is new and not yet in long use.
+- `sluice-agent` is new too: it has had one short run with a real model on the GPU.
