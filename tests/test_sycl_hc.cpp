@@ -483,12 +483,12 @@ int main(int argc, char **argv) {
         while (fgets(line, sizeof line, f)) {
             if (*line == '#') continue;
             line[strcspn(line, "\n")] = 0;
-            std::vector<std::string> f; // file, mixer, n, floor, CPU-only lower bound
-            for (char *at = line, *tok; (tok = strsep(&at, "|"));) f.push_back(tok);
-            if (f.size() == 5 && f[0] == g_file_key) {
-                const std::string k = f[1] + "|" + f[2];
+            std::vector<std::string> col; // file, mixer, n, floor, CPU-only lower bound
+            for (char *at = line, *tok; (tok = strsep(&at, "|"));) col.push_back(tok);
+            if (col.size() == 5 && col[0] == g_file_key) {
+                const std::string k = col[1] + "|" + col[2];
                 if (g_floors.count(k)) g_floors_duplicate.insert(k);
-                g_floors[k] = atof(f[3].c_str());
+                g_floors[k] = atof(col[3].c_str());
             }
         }
         fclose(f);

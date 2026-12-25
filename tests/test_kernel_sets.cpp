@@ -121,8 +121,8 @@ static void dispatch(void) {
         for (uint32_t b : no) {
             for (uint32_t g : ok) {
                 assert(gpu_sycl_expert_refusal(b, b, g) && gpu_sycl_expert_refusal(g, b, g) && gpu_sycl_expert_refusal(b, g, g) && gpu_sycl_expert_refusal(g, g, b));
-                const char *why = gpu_sycl_expert_refusal(g, g, b);
-                assert(strstr(why, "routed expert") && strstr(why, "IQ4_XS"));
+                const char *msg = gpu_sycl_expert_refusal(g, g, b);
+                assert(strstr(msg, "routed expert") && strstr(msg, "IQ4_XS"));
             }
         }
         assert(gpu_sycl_expert_refusal(T_Q4_K, T_Q5_K, T_Q4_K) && strstr(gpu_sycl_expert_refusal(T_Q4_K, T_Q5_K, T_Q4_K), "gate and up"));

@@ -47,7 +47,7 @@ static int lowiq_batch_one(int type, const qd_sub *o, const int8_t *a, const flo
 }
 
 // The caller's activations and the two extremes (all -128, all 127), whose sums are the largest the int8 tile can give.
-static int lowiq_batch_sub(int type, const qd_sub *o, const int8_t *a, const float *w) {
+static inline int lowiq_batch_sub(int type, const qd_sub *o, const int8_t *a, const float *w) {
     if (type == QD_Q4_K) return 3;
     int8_t lo[32], hi[32];
     for (int i = 0; i < 32; i++) { lo[i] = (int8_t)-128; hi[i] = (int8_t)(i & 1 ? 127 : -128); }

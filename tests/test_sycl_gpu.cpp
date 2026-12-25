@@ -28,7 +28,6 @@
 //  T15 (Y5e round 2) no import during generation: a model loaded for drafting (draft_max 3, fixed cache) holds its rollback snapshots from load (snap_cap 3), and
 //     neither the number of live imported regions nor the cumulative number of imports (a free and re-import) changes while generating 48 tokens at depth 1, 2 and 3 (round 1 imported 60 regions on the first verify).
 //  T6 prefetch: a decode of 1,100 tokens prefetches with no tick installed and with one (the governor on: since E5.5 it no longer turns the read-ahead off); the rows are the same.
-#define _GNU_SOURCE
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -273,7 +272,7 @@ static void t14_state_after_rollback(model *m, int nv, int n, int back) {
 
 static void t14_mtp_verify(const char *path) {
     gguf *g = gguf_open(path);
-    model_params p = {.n_ctx = 1024, .n_ubatch = 128, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 1, .gpu = 1};
+    model_params p = {.n_ctx = 1024, .n_ubatch = 128, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 1, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m = model_load(path, g, &p);
     if (!m->gpu) { EXPECT(0, "T14: no GPU backend"); return; }
     tokenizer *tk = tokenizer_create(g);
@@ -317,7 +316,7 @@ static void t14_mtp_verify(const char *path) {
 // ---- T15 (Y5e round 2) ----
 static void t15_no_import_during_generation(const char *path) {
     gguf *g = gguf_open(path);
-    model_params p = {.n_ctx = 1024, .n_ubatch = 128, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 1, .draft_max = 3, .gpu = 1, .fixed_cache = 1};
+    model_params p = {.n_ctx = 1024, .n_ubatch = 128, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 1, .draft_max = 3, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 1};
     model *m = model_load(path, g, &p);
     if (!m->gpu) { EXPECT(0, "T15: no GPU backend"); return; }
     EXPECT(m->snap_cap == 3, "T15: snapshots hold %d slots after load, expected 3", m->snap_cap);
@@ -353,7 +352,7 @@ struct PlanarRun {
 static PlanarRun t16_run(const char *path, const char *planar) {
     setenv("SLUICE_SYCL_PLANAR", planar, 1);
     gguf *g = gguf_open(path);
-    model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)8192 << 20, .n_threads = 8, .mtp = 0, .gpu = 1};
+    model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)8192 << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m = model_load(path, g, &p);
     unsetenv("SLUICE_SYCL_PLANAR");
     const int D = m->n_embd, nv = model_n_vocab(m);
@@ -430,7 +429,7 @@ struct BigRun { std::vector<float> rows; uint64_t prefetched; double pf_seconds,
 static BigRun big_run(const char *path, const char *handoff, int with_tick, int second_pass = 0) {
     if (handoff) setenv("SLUICE_SYCL_HANDOFF", handoff, 1); else unsetenv("SLUICE_SYCL_HANDOFF");
     gguf *g = gguf_open(path);
-    model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .gpu = 1};
+    model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m = model_load(path, g, &p);
     if (with_tick) model_set_tick(m, [](void *) {}, nullptr);
     const int nv = model_n_vocab(m), D = m->n_embd;
@@ -462,7 +461,7 @@ static BigRun big_run(const char *path, const char *handoff, int with_tick, int 
 // ---- T10: the keys sluice built ----
 static void t10_keys(const char *path) {
     gguf *g = gguf_open(path);
-    model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .gpu = 1};
+    model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m = model_load(path, g, &p);
     const size_t NE = (size_t)m->n_layer * (size_t)m->n_expert;
     for (size_t i = 0; i < NE; i++) m->expert_counts[i] = 1 + (uint32_t)((i * 2654435761u) % 1000);
@@ -499,7 +498,7 @@ static void t10_keys(const char *path) {
 // ---- T7 ----
 static void t7_fixed_cache(const char *path) {
     gguf *g = gguf_open(path);
-    model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .gpu = 1, .fixed_cache = 1};
+    model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 1};
     model *m = model_load(path, g, &p);
     expert_pieces a = model_cache_pieces(m);
     printf("T7 fixed cache after load: %d live of %d (limit), %llu allocated, %d pending\n", a.live, a.limit_pieces, (unsigned long long)a.allocated, a.pending);
@@ -515,7 +514,7 @@ static void t7_fixed_cache(const char *path) {
     EXPECT(b.allocated == a.allocated && b.live == a.live, "T7: pieces were imported during the prompt (%llu allocated after, %llu before)", (unsigned long long)b.allocated, (unsigned long long)a.allocated);
     model_free(m);
     gguf *g2 = gguf_open(path);
-    model_params p2 = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .gpu = 1, .fixed_cache = 0};
+    model_params p2 = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m2 = model_load(path, g2, &p2);
     model_set_tick(m2, [](void *) {}, nullptr);
     const expert_pieces c = model_cache_pieces(m2);
@@ -537,7 +536,7 @@ static const splitcase split_cases[] = {
 static void t11_t12_second_cache(const char *path) {
     for (const splitcase &sc : split_cases) {
         gguf *g = gguf_open(path);
-        model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = sc.mib << 20, .n_threads = 8, .mtp = 0, .gpu = 1};
+        model_params p = {.n_ctx = 1536, .n_ubatch = 1100, .expert_cache_bytes = sc.mib << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
         model *m = model_load(path, g, &p);
         const int E = m->n_expert;
         EXPECT(m->n_caches == 3, "T11: expected three caches (%d)", m->n_caches);
@@ -592,7 +591,7 @@ int main(int argc, char **argv) {
     int nv;
     {
         gguf *g = gguf_open(argv[1]);
-        model_params p = {.n_ctx = 256, .n_ubatch = 64, .expert_cache_bytes = (size_t)1536 << 20, .n_threads = 8, .mtp = 0, .gpu = 0};
+        model_params p = {.n_ctx = 256, .n_ubatch = 64, .expert_cache_bytes = (size_t)1536 << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
         model *m = model_load(argv[1], g, &p);
         nv = model_n_vocab(m);
         cpu = run_sequence(m, nv);
@@ -600,7 +599,7 @@ int main(int argc, char **argv) {
     }
     {
         gguf *g = gguf_open(argv[1]);
-        model_params p = {.n_ctx = 4096, .n_ubatch = 1024, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .gpu = 1};
+        model_params p = {.n_ctx = 4096, .n_ubatch = 1024, .expert_cache_bytes = (size_t)6144 << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
         model *m = model_load(argv[1], g, &p);
         EXPECT(m->gpu != NULL, "the model has no GPU backend (the SYCL forward pass is not active)");
         if (!m->gpu) return 1;

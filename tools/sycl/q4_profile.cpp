@@ -178,7 +178,7 @@ int main(int argc, char **argv) {
     std::vector<int> ids = read_ids(std::string(argv[2]) + "/p1314.ids");
     const int n_prompt = (int)ids.size();
     gguf *g = gguf_open(argv[1]);
-    model_params mp = {.n_ctx = 1500, .n_ubatch = ub, .expert_cache_bytes = cache_mib << 20, .n_threads = 4, .gpu = 1};
+    model_params mp = {.n_ctx = 1500, .n_ubatch = ub, .expert_cache_bytes = cache_mib << 20, .n_threads = 4, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m = model_load(argv[1], g, &mp);
     if (!m->gpu) die("no GPU backend");
     const int V = m->n_vocab;

@@ -16,7 +16,6 @@
 namespace {
 std::unique_ptr<sycl::queue> g_queue;
 ze_context_handle_t g_ctx = nullptr;
-ze_device_handle_t g_dev = nullptr;
 std::string g_error = "not initialized";
 std::string g_name;
 int g_state = -1; // -1 not tried, 0 failed, 1 ready
@@ -91,7 +90,6 @@ int sy_available(void) {
             return 0;
         }
         g_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(g_queue->get_context());
-        g_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(g_queue->get_device());
     } catch (const sycl::exception &e) {
         g_error = std::string("SYCL: ") + e.what();
         return 0;

@@ -208,12 +208,14 @@ int main(int argc, char **argv) {
     // a step inside a decode dies (a child: the GPU is not idle)
     const pid_t pid = fork();
     if (pid == 0) {
-        freopen("/dev/null", "w", stderr);
+        if (!freopen("/dev/null", "w", stderr)) _exit(126); // the parent fails on 126
         execl(argv[0], argv[0], "--decode-child", path, list, (char *)NULL);
         _exit(127);
     }
     int st = 0;
-    assert(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) != 0 && "a preload step inside a decode dies");
+    assert(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st));
+    assert(WEXITSTATUS(st) != 126 && "the child could not send stderr to /dev/null");
+    assert(WEXITSTATUS(st) != 0 && "a preload step inside a decode dies");
     puts("preload: a step inside a decode dies");
     puts("test_preload: PASS");
     return 0;

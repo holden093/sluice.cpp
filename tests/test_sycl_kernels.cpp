@@ -1847,11 +1847,11 @@ static int check_rmsnorm_all(model *m, const std::vector<int> &ns) {
     const int nv = sk_rmsnorm_variants();
     for (int v = -1; v < nv; v++)
         for (int n : ns) {
-            ok &= check_rms({"rmsnorm attn D", D, 1, D, 0, D, 0, 1, w_attn, false, false, false, eps, 1.0f, (size_t)D, (size_t)D}, v, n);
-            ok &= check_rms({"rmsnorm post +residual", D, 1, D, 0, D, 0, 1, w_post, true, false, false, eps, 1.0f, (size_t)D, (size_t)D}, v, n);
-            ok &= check_rms({"rmsnorm q_norm strided", HD, H, H * 2 * HD, 2 * HD, H * HD, HD, H, w_q, false, false, false, eps, 1.0f, (size_t)H * 2 * HD, (size_t)H * HD}, v, n);
-            ok &= check_rms({"rmsnorm k_norm in place", HD, 1, HD, 0, HD, 0, HK, w_k, false, false, true, eps, 1.0f, (size_t)HK * HD, (size_t)HK * HD}, v, n);
-            ok &= check_rms({"rmsnorm L2 q,k in place", S, 2 * G, ch, S, ch, S, 2 * G, nullptr, false, false, true, eps / (float)S, 1.0f / sqrtf((float)S), (size_t)ch, (size_t)ch}, v, n);
+            ok &= check_rms({"rmsnorm attn D", D, 1, D, 0, D, 0, 1, w_attn, false, false, false, eps, 1.0f, (size_t)D, (size_t)D, false}, v, n);
+            ok &= check_rms({"rmsnorm post +residual", D, 1, D, 0, D, 0, 1, w_post, true, false, false, eps, 1.0f, (size_t)D, (size_t)D, false}, v, n);
+            ok &= check_rms({"rmsnorm q_norm strided", HD, H, H * 2 * HD, 2 * HD, H * HD, HD, H, w_q, false, false, false, eps, 1.0f, (size_t)H * 2 * HD, (size_t)H * HD, false}, v, n);
+            ok &= check_rms({"rmsnorm k_norm in place", HD, 1, HD, 0, HD, 0, HK, w_k, false, false, true, eps, 1.0f, (size_t)HK * HD, (size_t)HK * HD, false}, v, n);
+            ok &= check_rms({"rmsnorm L2 q,k in place", S, 2 * G, ch, S, ch, S, 2 * G, nullptr, false, false, true, eps / (float)S, 1.0f / sqrtf((float)S), (size_t)ch, (size_t)ch, false}, v, n);
             ok &= check_rms({"rmsnorm gated ssm *z", S, 1, S, 0, S, 0, V, w_ssm, false, true, false, eps, 1.0f, (size_t)V * S, (size_t)V * S, false}, v, n);
             ok &= check_rms({"rmsnorm gated ssm *silu(z)", S, 1, S, 0, S, 0, V, w_ssm, false, true, false, eps, 1.0f, (size_t)V * S, (size_t)V * S, true}, v, n);
         }
@@ -3371,7 +3371,7 @@ int main(int argc, char **argv) {
     int ok = fp_selftest();
 
     gguf *g = gguf_open(argv[1]);
-    model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)2048 << 20, .n_threads = 4, .mtp = 0, .gpu = 0};
+    model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)2048 << 20, .n_threads = 4, .mtp = 0, .draft_max = 0, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m = model_load(argv[1], g, &mp);
 
     if (getenv("SYCL_CHECK_PICK_ONLY")) {

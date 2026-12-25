@@ -1462,7 +1462,7 @@ void gpu_sycl_q4_idx_keys(model *m, int il, const float *x, int n, int pos0) {
 const char *gpu_sycl_lp_refusal(const model *m) {
     const long need = (long)m->idx_heads * (long)m->idx_dim, have = act_big_width(m);
     if (need <= have) return NULL;
-    static char why[160];
+    static char why[256];
     snprintf(why, sizeof why, "the sparse path writes %ld indexer query values a token into an activation buffer of %ld (the sparse path of a context past the dense reach; SLUICE_GPU_SPARSE=0 turns it off)", need, have);
     return why;
 }

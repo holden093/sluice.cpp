@@ -326,11 +326,11 @@ int main(int argc, char **argv) {
         expert_cache *d = ec_create(p, path, slot * N_LAYERS * N_EXPERTS, N_LAYERS, N_EXPERTS, specs);
         expect(ec_pieces(d).slots_per_piece == 4, "small pieces of 4 slots");
         request(d, 0, all_ids());
-        const expert_pieces q = ec_pieces(d);
-        printf("C4 a layer of %d experts in pieces of 4: %d live, %llu allocated, %llu by the allocator threads\n", N_EXPERTS, q.live, (unsigned long long)q.allocated,
-               (unsigned long long)q.allocated_by_helpers);
-        expect(q.live == N_EXPERTS / 4 && q.allocated == (uint64_t)(N_EXPERTS / 4), "exactly the pieces the slots touch are allocated");
-        expect(q.allocated_by_helpers == q.allocated, "pieces of the load were allocated by the taker, one after the other, not by the allocator threads");
+        const expert_pieces q1 = ec_pieces(d);
+        printf("C4 a layer of %d experts in pieces of 4: %d live, %llu allocated, %llu by the allocator threads\n", N_EXPERTS, q1.live, (unsigned long long)q1.allocated,
+               (unsigned long long)q1.allocated_by_helpers);
+        expect(q1.live == N_EXPERTS / 4 && q1.allocated == (uint64_t)(N_EXPERTS / 4), "exactly the pieces the slots touch are allocated");
+        expect(q1.allocated_by_helpers == q1.allocated, "pieces of the load were allocated by the taker, one after the other, not by the allocator threads");
         expect(ec_check(d) == 0, "tables after a parallel allocation");
         // the same for a prefetch (the cold prompt's path): the next layer's 32 experts take 8 more pieces
         ec_prefetch(d, 1, all_ids().data(), N_EXPERTS);
@@ -471,7 +471,7 @@ int main(int argc, char **argv) {
         {
             gguf *g = gguf_open(argv[1]);
             const size_t before = sy_live_imports();
-            model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)1024 << 20, .n_threads = 8, .mtp = 1, .gpu = 0};
+            model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)1024 << 20, .n_threads = 8, .mtp = 1, .draft_max = 0, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
             model *m = model_load(argv[1], g, &mp);
             const size_t during = sy_live_imports();
             model_free(m);
@@ -496,7 +496,7 @@ int main(int argc, char **argv) {
             } tc = {};
             gguf *g = gguf_open(argv[1]);
             const double lck_load0 = vmlck_mib();
-            model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)2048 << 20, .n_threads = 8, .mtp = 0, .gpu = 0};
+            model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)2048 << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
             model *m = model_load(argv[1], g, &mp);
             tc.m = m;
             const double lck1 = vmlck_mib();

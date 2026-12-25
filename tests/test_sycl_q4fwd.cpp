@@ -139,7 +139,6 @@ struct Chain {
     std::vector<float> idx_raw[64], idx_pool[64]; // per layer: the indexer's keys after the batch
 };
 
-static model *g_m;
 static void noise_inject(float *x, size_t count, int seed, int layer) {
     uint64_t s = 0x9E3779B97F4A7C15ull ^ ((uint64_t)seed * 0xD1B54A32D192ED03ull) ^ ((uint64_t)(layer + 1) * 0x8CB92BA72F3D8DD7ull);
     for (size_t i = 0; i < count; i++) {
@@ -775,7 +774,7 @@ static void r9_tap(void *, const char *name, int il, float *data, int n, int wid
 }
 static void run_r9(const char *path, const std::vector<int> &ids) {
     gguf *g = gguf_open(path);
-    model_params mp = {.n_ctx = 2100, .n_ubatch = 1314, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .gpu = 1};
+    model_params mp = {.n_ctx = 2100, .n_ubatch = 1314, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m = model_load(path, g, &mp);
     if (!m->gpu) die("the GPU backend was not created for this model");
     std::vector<int> il_idx;
@@ -849,9 +848,8 @@ int main(int argc, char **argv) {
     }
     setenv("SLUICE_GPU_SPARSE", "0", 1); // R8 is the refusal of the off setting: with n_ctx 2100 the default would make the sparse path
     gguf *g = gguf_open(argv[1]);
-    model_params mp = {.n_ctx = 2100, .n_ubatch = 128, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .gpu = 1};
+    model_params mp = {.n_ctx = 2100, .n_ubatch = 128, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m = model_load(argv[1], g, &mp);
-    g_m = m;
     if (!m->gpu) die("the GPU backend was not created for this model");
 
     // R8: a context of 2,051 tokens is accepted, one of 2,052 is refused (and 2,060), and a refusal touches nothing (position, the token ids of the cells)

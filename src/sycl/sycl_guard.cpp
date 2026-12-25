@@ -38,38 +38,40 @@ struct Inject {
     long nth = 1, seen = 0, total = 0;
     int by_index = 0;
     int fired = 0;
-} inj;
+};
 
 std::mutex amu;
 char async_msg[512];
 const char *async_where = "";
 std::atomic<int> async_set{0};
 
-struct Init {
-    Init() {
-        const char *t = getenv("SLUICE_GPU_TRACE");
-        sk_trace_on = t && atoi(t) != 0;
-        const char *s = getenv("SLUICE_TEST_SYCL_FAIL");
-        if (!s || !*s) return;
-        char kind[16] = "";
-        char rest[128] = "";
-        if (sscanf(s, "%15[^:]:%127s", kind, rest) != 2) {
-            fprintf(stderr, "error: SLUICE_TEST_SYCL_FAIL=%s: wanted KIND:WHERE[:N]\n", s);
-            exit(1);
-        }
-        inj.kind = !strcmp(kind, "oor") ? 1 : !strcmp(kind, "lost") ? 2 : !strcmp(kind, "async") ? 3 : !strcmp(kind, "escape") ? 4 : 0;
-        if (!inj.kind) {
-            fprintf(stderr, "error: SLUICE_TEST_SYCL_FAIL=%s: kind must be oor, lost, async or escape\n", s);
-            exit(1);
-        }
-        char *colon = strchr(rest, ':');
-        if (colon) { *colon = 0; inj.nth = atol(colon + 1); }
-        if (rest[0] == '#') { inj.by_index = 1; inj.nth = atol(rest + 1); }
-        else snprintf(inj.where, sizeof inj.where, "%s", rest);
-        if (inj.nth < 1) inj.nth = 1;
-        sk_inject_on = 1;
+// Runs before main: reads SLUICE_GPU_TRACE and SLUICE_TEST_SYCL_FAIL.
+Inject inject_from_env() {
+    Inject inj;
+    const char *t = getenv("SLUICE_GPU_TRACE");
+    sk_trace_on = t && atoi(t) != 0;
+    const char *s = getenv("SLUICE_TEST_SYCL_FAIL");
+    if (!s || !*s) return inj;
+    char kind[16] = "";
+    char rest[128] = "";
+    if (sscanf(s, "%15[^:]:%127s", kind, rest) != 2) {
+        fprintf(stderr, "error: SLUICE_TEST_SYCL_FAIL=%s: wanted KIND:WHERE[:N]\n", s);
+        exit(1);
     }
-} init;
+    inj.kind = !strcmp(kind, "oor") ? 1 : !strcmp(kind, "lost") ? 2 : !strcmp(kind, "async") ? 3 : !strcmp(kind, "escape") ? 4 : 0;
+    if (!inj.kind) {
+        fprintf(stderr, "error: SLUICE_TEST_SYCL_FAIL=%s: kind must be oor, lost, async or escape\n", s);
+        exit(1);
+    }
+    char *colon = strchr(rest, ':');
+    if (colon) { *colon = 0; inj.nth = atol(colon + 1); }
+    if (rest[0] == '#') { inj.by_index = 1; inj.nth = atol(rest + 1); }
+    else snprintf(inj.where, sizeof inj.where, "%s", rest);
+    if (inj.nth < 1) inj.nth = 1;
+    sk_inject_on = 1;
+    return inj;
+}
+Inject inj = inject_from_env();
 
 void memory_state(char *buf, size_t cap) {
     double avail = -1, rss = -1, lck = -1;

@@ -416,7 +416,7 @@ int main(int argc, char **argv) {
     }
 
     gguf *g = gguf_open(argv[1]);
-    model_params mp = {.n_ctx = 256, .n_ubatch = 128, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .gpu = 1};
+    model_params mp = {.n_ctx = 256, .n_ubatch = 128, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m = model_load(argv[1], g, &mp);
     g_m = m;
     if (!m->gpu) die("the GPU backend was not created for this model");

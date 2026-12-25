@@ -52,7 +52,7 @@ static int qx_diff(qx_num x, qx_num y, double *d, int *eq) {
     return 0;
 }
 
-static int qx_check_sub(int type, const qd_sub *o, const int8_t *a, const float *w) {
+static inline int qx_check_sub(int type, const qd_sub *o, const int8_t *a, const float *w) {
     int64_t m[40];
     int ex[40];
     int n = 0;

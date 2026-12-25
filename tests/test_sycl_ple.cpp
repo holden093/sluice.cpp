@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
     }
     std::vector<int> ids = read_ids(std::string(argv[2]) + "/p1314.ids");
     gguf *g = gguf_open(argv[1]);
-    model_params mp = {.n_ctx = 1500, .n_ubatch = 512, .expert_cache_bytes = (size_t)2 << 30, .n_threads = 4, .gpu = 1};
+    model_params mp = {.n_ctx = 1500, .n_ubatch = 512, .expert_cache_bytes = (size_t)2 << 30, .n_threads = 4, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
     model *m = model_load(argv[1], g, &mp);
     if (!m->gpu) die("no GPU backend");
     if (m->ple_layer < 0) die("the model has no n-gram layer");

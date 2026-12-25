@@ -225,7 +225,7 @@ static int cg_host_tree(const char *rel, char *own, size_t ownsz, char *mount, s
 static void cg_find(void) {
     cg_n = 0;
     const char *root = getenv("SLUICE_TEST_CGROUP_ROOT");
-    char rel[512] = "";
+    char rel[1024] = ""; // as long as the line of /proc/self/cgroup below
     if (root && *root) {
         const char *r = getenv("SLUICE_TEST_CGROUP_REL");
         snprintf(rel, sizeof rel, "%s", r ? r : "");

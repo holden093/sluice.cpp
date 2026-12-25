@@ -44,7 +44,7 @@ static int slot(int t) {
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 typedef struct { uint64_t blocks, bad, dot_bad, ex_bad, ex_skip; int qmin, qmax, imin, imax, mmax; uint64_t bm_bad, bm_skip, bm_n; } Stats;   // bm_*: the batch kernels' model (lowiq_batch_model.h)
-static Stats stats_new(void) { Stats s = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; s.qmin = 127; s.qmax = -128; s.imin = 1 << 20; return s; }
+static Stats stats_new(void) { Stats s = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; s.qmin = 127; s.qmax = -128; s.imin = 1 << 20; return s; }
 static void stats_add(Stats *a, const Stats *o) {
     a->blocks += o->blocks; a->bad += o->bad; a->dot_bad += o->dot_bad; a->ex_bad += o->ex_bad; a->ex_skip += o->ex_skip; a->bm_bad += o->bm_bad; a->bm_skip += o->bm_skip; a->bm_n += o->bm_n;
     a->qmin = MIN(a->qmin, o->qmin); a->qmax = MAX(a->qmax, o->qmax); a->imin = MIN(a->imin, o->imin); a->imax = MAX(a->imax, o->imax); a->mmax = MAX(a->mmax, o->mmax);
