@@ -1,6 +1,6 @@
 # Measurement tools
 
-Measurement tools: bench.py, regress.py, memwatch.py, sim_cache.py, memhog.py, bench_sustained.py and the power-sweep scripts; kernel_compare.py, which compares the GPU kernels of two builds; and package.sh, which makes the tarball. The numbers they produced are in [../results.md](../results.md); how to run benchmarks is [Benchmark](../runbook/tests.md#benchmark); tests and mutations are [testing.md](testing.md).
+Measurement tools: bench.py, regress.py, memwatch.py, sim_cache.py, memhog.py, bench_sustained.py and the power-sweep scripts; kernel_compare.py, which compares the GPU kernels of two builds; package.sh, which makes the tarball; and setup.sh, which sets sluice up on Ubuntu. The numbers they produced are in [../results.md](../results.md); how to run benchmarks is [Benchmark](../runbook/tests.md#benchmark); tests and mutations are [testing.md](testing.md).
 
 ## `bf16_own_bench`
 
@@ -64,6 +64,10 @@ Three measurement tools. They only read: the `--stats` block and the timing swit
 ## package.sh
 
 `tools/package.sh [--cpu-only] [BUILD_DIR]` builds the three programs from nothing and makes the tarball of the precompiled programs, after it has checked the file list (`tools/package_files.txt`), the paths, the versions and the RPATH. `tools/package_README.txt` is the text of the tarball's `README`. What it does and what the tarball holds: [the package](build.md#the-package).
+
+## setup.sh
+
+`tools/setup.sh [--route build|runtime] [--build-dir DIR] [--yes] [--allow-newer] [--dry-run]` installs the tested packages on Ubuntu 26.04 and builds sluice, or installs the runtime packages only. It asks before it runs a root command. How to use it: [Check the prerequisites](../runbook/setup.md#check-the-prerequisites). Its pinned versions and what to change at an update: [the setup script](build.md#the-setup-script).
 
 ## Power sweep scripts (Y5s)
 

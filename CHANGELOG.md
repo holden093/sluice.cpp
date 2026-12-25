@@ -2,7 +2,7 @@
 
 ## 0.0.1
 
-The first version.
+The first version. This is a personal experiment: I started sluice to learn C and how large language models work, and AI coding agents wrote all of the code under my direction ("vibe coded").
 
 sluice runs two large language models, Qwen3.6-35B-A3B and Qwen4-35B-A3B, on one laptop with its built-in GPU. It reads the parts of the model that it needs (the "experts") from the SSD and keeps a cache of them in RAM.
 
@@ -22,6 +22,8 @@ The model files that work, with their checksums, are listed in [supported files]
 - **`--version`.** The three programs print their name and version and exit.
 - **The speeds of each request.** `sluice-server` writes one line to its error output when a request that it began to process ends, for example `request done: prompt 23 tokens in 0.82 s, 28.17 tok/s (1100 reused); generated 64 tokens in 4.25 s, 15.04 tok/s`. [What the numbers mean](docs/runbook/server.md#the-speed-of-each-request).
 - **A package of precompiled programs.** `tools/package.sh` makes a tarball with the three programs, their data files and the licences, for a laptop with a Lunar Lake CPU and GPU. Intel's libraries are not files in it: the runtime packages must be installed. The project publishes no binary: you build the tarball yourself. [How it is made](docs/dev/build.md#the-package). `cmake --install` now also installs `sluice-server`, this changelog and the licences.
+- **A setup script for Ubuntu 26.04.** `tools/setup.sh` installs the packages that sluice was tested with and builds it, or installs only the runtime packages for a tarball that you built yourself. It shows every command that needs root and asks first. Its installation has not been tried on a fresh system yet. [What it does](docs/runbook/setup.md#check-the-prerequisites).
+- **A `Containerfile`** for an image with sluice, built by that script. Nobody has built or run the image yet. [Details](docs/dev/build.md#the-containerfile).
 - **A check of the CPU at the start.** The programs need a CPU with AVX2, FMA, F16C and AVX-VNNI-INT8. On a CPU that has AVX but lacks one of these, the three programs print one line that names what is missing and exit with status 7. The check has a limit. On a CPU without AVX, or where the system does not switch AVX on, `sluice` and `sluice-server` of the default (GPU) build end with an illegal instruction and no message; `sluice-agent` still prints the line. This was seen under QEMU (an emulator), not on a real CPU without the features. [Details](docs/dev/build.md#the-cpu-check-at-the-start).
 - **The memory governor and long cgroup paths.** The governor sets the size of the expert cache while the program runs. For a cgroup path of 512 bytes or more, it now also obeys the memory limit of the process's own cgroup. Before, it missed that one and read only the limits of the cgroups above it.
 - **A cut message.** When `--gpu` is refused because of the sparse path, the reason now prints in full. Before, it was cut at 159 characters.

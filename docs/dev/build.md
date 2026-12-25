@@ -80,6 +80,40 @@ It builds `sluice`, `sluice-server` and `sluice-agent` from nothing in `build/pa
 
 **`--cpu-only`** builds without the GPU part and without oneAPI and adds `-cpu` to the name. It is for the test `package` ([testing](testing.md#the-package-package)), which runs the whole script this way. Do not use that tarball for anything else: its programs do not use the GPU.
 
+## The setup script
+
+`tools/setup.sh` is the published way to get sluice: on Ubuntu 26.04 it installs the packages and builds sluice from the source tree (route `build`), or installs only the runtime packages for a tarball that the user built on another machine (route `runtime`). How to use it, its options and its exit statuses: [Check the prerequisites](../runbook/setup.md#check-the-prerequisites). Its messages: [Troubleshoot](../runbook/troubleshooting.md#the-setup-script-stops).
+
+**Not verified** (25 December 2026): no installation on a fresh system, no run as root, and the installation part of neither route. What was run for real on the laptop, where every package was installed already: the report, the version check, and the configure and build of the route `build`. The test `setup` ([testing](testing.md#the-setup-script-setup)) runs the installation of both routes, with stand-in programs only. On 25 December 2026, apt simulated both install lines (`apt-get -s`, a simulation and not an installation) with the package lists that the laptop had, on an empty package database: all pinned versions were chosen, with no removal and no downgrade; 209 packages and about 1.25 GB to download for the route `build`, 27 packages for the route `runtime`.
+
+**The pinned block.** Every version number of the script stands in one block at its top: the system, the oneAPI release, each package with its version, Intel's key and repository, the PPA. The versions are those of the laptop on which sluice was tested. Three facts explain its form:
+
+- Intel's packages depend on "this version or a later one" of each other. A pin on `intel-oneapi-compiler-dpcpp-cpp-2026.2`, which holds no compiler itself, would not hold `icpx` at that version. So the block names each package of the compiler that the build or the programs use a file of; `icpx` itself is in `intel-oneapi-dpcpp-cpp-2026.2`.
+- The names contain `2026.2`, because a name without it moves to the next release.
+- `intel-opencl-icd` (Intel's OpenCL driver) is not in it: sluice, its build and its tests use the Level Zero driver, and the tests on an OpenCL CPU device use the one of oneAPI.
+
+**The version rule.** The script installs exactly `package=version`. It stops with status 4 when a newer version is installed, or when the package sources do not offer the pinned one. Intel's repository keeps older versions; the PPA offered only one version of each package when this was written, so its next update makes the script stop. `--allow-newer` then takes the newer version and says that the combination was not tested. It never takes an older one, and it does not apply to the packages with `2026.2` in their names, because the RPATH and the script need that release. When a run would change the compiler, `intel-ocloc` or `libigc2`, the script does not build in a directory that holds a build (status 6): the old program is needed for the comparison of [the device compile](#the-device-compile).
+
+**An update of the compiler or the driver** follows the rule of [the device compile](#the-device-compile) first. Then change together: the block of `tools/setup.sh`; the lists `tests/data/setup_build.txt` and `tests/data/setup_runtime.txt`, by hand; the manual commands in [setup.md](../runbook/setup.md#check-the-prerequisites); the versions in this file; `oneapi` in `tools/package.sh`; and `FROM` in `Containerfile` when the system changes. The test `setup` fails when the script, the lists, the manual commands, `tools/package.sh` and `Containerfile` do not agree. It does not read the versions in this file. When Intel changes the keys in its key file, the script stops with status 5: check the new fingerprints with Intel before you change the block.
+
+**One source for the commands.** `--dry-run` prints the same strings that a run executes. The test `setup` compares the commands that a run of each route executes with the lists, from the first to the last. The configure command uses the clean environment and the compiler path of [the package](#the-package), but `SLUICE_MARCH` stays `native`: this build is for the machine that makes it.
+
+## The Containerfile
+
+**Nobody has built or run this image yet. The author's run is its first test.** `Containerfile` takes Ubuntu 26.04, copies the source tree (`.containerignore` leaves out the git data, the builds, the models and the reference checkouts), runs `tools/setup.sh --route build --yes` as root and then changes to a user without root rights. The models are a volume, not a part of the image.
+
+```sh
+podman build -t sluice .
+podman run --rm -it --device /dev/dri --group-add keep-groups --security-opt label=disable --ulimit memlock=-1 \
+    -v "$PWD/models:/sluice/models:ro" sluice build/sluice -m models/<model file> --tui -P chat
+```
+
+- The build is for the CPU of the machine that builds the image (`-march=native`). Build it on the laptop that will run it.
+- `--device`, `--group-add` and `--security-opt` are those of `tools/sycl/container_build.sh`: they give the container the GPU and the volume.
+- `--ulimit memlock=-1` is there because sluice locks its memory. Rootless podman cannot go above the hard limit of your own user (`ulimit -Hl`).
+- The sandbox of `sluice-agent` was not tried in a container: `bubblewrap` needs user namespaces there.
+- The base image has no digest: a digest would freeze the system without its security updates. The script pins the versions that the results depend on.
+
 ## The real engine (`bridge/`, `cmake/m2_engine.cmake`)
 
 The full tree (not the `-DSLUICE_SERVER_CORE_ONLY=ON` build) also builds `sluice_engine_real` (`bridge/engine_real.c`: `engine.h` on the model, docs/dev/server.md "The real engine") and its tests `m2_*`; `src/engine_open.c`, which both `main.c` and the adapter use, is part of `sluicecore`. The CPU-only configuration under Intel SDE builds and runs them: `cmake -S . -B build-cpu -DSLUICE_SYCL=OFF -DSLUICE_MARCH=lunarlake "-DCMAKE_CROSSCOMPILING_EMULATOR=<sde64>;-lnl;--"`, then `SLUICE_TEST_LAUNCHER="<sde64> -lnl --" ctest --test-dir build-cpu` (the C test programs run under the emulator through CMake, the shell tests through the variable; docs/dev/testing.md).
@@ -169,18 +203,12 @@ A machine without a Level Zero GPU can still run the kernels that need no matrix
 
 ## Ubuntu container with oneAPI 2026.2 (checked 2 December 2026)
 
-- Run `source /opt/intel/oneapi/setvars.sh` in the shell before `cmake` and `cmake --build`. The compiler is `icpx` 2026.2.1 and the runtime is `libsycl.so.9`. A binary that an older oneAPI built links `libsycl.so.8` and does not start, so build again from nothing, in a new build directory.
+- [The setup script](#the-setup-script) installs these packages and builds, without `setvars.sh`. For a build by hand, run `source /opt/intel/oneapi/setvars.sh` in the shell before `cmake` and `cmake --build`, or use the commands of [setup.md](../runbook/setup.md#check-the-prerequisites). The compiler is `icpx` 2026.2.1 and the runtime is `libsycl.so.9`. A binary that an older oneAPI built links `libsycl.so.8` and does not start, so build again from nothing, in a new build directory.
 - The ahead-of-time device code needs the program `ocloc`. It is in the package `intel-ocloc`. Without it, the build stops with `ocloc tool could not be found`. The rule for updates: after an update of `ocloc`, `libigc` or the compiler in place, build again: a plain rebuild compiles the GPU kernels again; after a oneAPI installed into a new directory, use a new build directory: the old one can keep the old compiler. Copy the old `sluice` first, and in both cases then compare the kernels with the old ones (`tools/sycl/kernel_compare.py`, [the device compile](#the-device-compile)).
 - The GPU runtime of Ubuntu 26.04 itself (compute-runtime 26.05.37020, driver 1.14.37020) gives wrong results here. With it, `sycl_kernels` fails the q8_0 quantization check (64 values differ), `reference_gpu` is below the noise floor, `sycl_gpu` stops with `UR_RESULT_ERROR_OUT_OF_RESOURCES`, and some tests crash at exit.
-- The PPA `ppa:kobuk-team/intel-graphics` provides both the GPU runtime (26.40.40196.15, driver 1.18.40196) and a newer Level Zero loader (`libze1` and `libze-dev` 1.34.0). Install all of them:
+- The PPA `ppa:kobuk-team/intel-graphics` provides both the GPU runtime (26.40.40196.15, driver 1.18.40196) and a newer Level Zero loader (`libze1` and `libze-dev` 1.34.0). [The setup script](#the-setup-script) installs them from there; [setup.md](../runbook/setup.md#check-the-prerequisites) has the commands.
 
-  ```sh
-  sudo add-apt-repository ppa:kobuk-team/intel-graphics
-  sudo apt update
-  sudo apt install libze-intel-gpu1 intel-opencl-icd intel-ocloc libze1 libze-dev
-  ```
-
-  Then build sluice again, as above. With these versions, all tests of the SYCL build pass (`ctest -N` in the build directory lists them; 62 with `-DSLUICE_TEST_MODEL` and `-DSLUICE_TEST_MODEL_QWEN4` set, December 2026), and the golden outputs of the GPU path are identical to the earlier ones.
+  Then build sluice again, as above. With these versions (and `intel-opencl-icd` of the same PPA, which was installed too), all tests of the SYCL build pass (`ctest -N` in the build directory lists them; 62 with `-DSLUICE_TEST_MODEL` and `-DSLUICE_TEST_MODEL_QWEN4` set, December 2026), and the golden outputs of the GPU path are identical to the earlier ones.
 - Make sure of the versions: `sycl-ls` must list the `level_zero:gpu` device with a driver version of 1.18.40196 or newer, and `dpkg -l libze1` must show 1.34 or newer.
 - The loader matters. With the PPA GPU runtime but the loader 1.28.2 of Ubuntu, the test `sycl_mem` crashes with a segmentation fault after the line `A allocator: ok`. The crash is a call of a null function pointer in the v2 adapter of oneAPI 2026.2 (`libur_adapter_level_zero_v2.so.0`, `ur_command_list_manager::queryGraphCaptureActive`). The adapter calls `zeCommandListIsGraphCaptureEnabledExp`, a function of the graph extension that the old loader does not know. `SYCL_UR_USE_LEVEL_ZERO_V2=0` (the older adapter) avoided the crash. The legacy driver (24.35) was not the cause.
 - `tools/sycl/min_v2.cpp` is kept as a reproducer of that crash. It is not part of the build. Build it with `icpx -fsycl tools/sycl/min_v2.cpp -lze_loader -o build/min_v2` and run `build/min_v2 import`. It prints `step 2 (imported region): ok` with a good loader.

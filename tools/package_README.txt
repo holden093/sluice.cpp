@@ -1,5 +1,8 @@
 sluice @VERSION@: precompiled programs for a laptop with an Intel Lunar Lake CPU and GPU
 
+This is a personal experiment: I started sluice to learn C and how large language models work, and AI coding agents wrote all of the code
+under my direction ("vibe coded").
+
 The project publishes no binary, because sluice and sluice-server contain code of Intel's compiler library (libirc). This tarball was
 built with tools/package.sh from the source tree of sluice. Build your own the same way.
 
@@ -24,7 +27,8 @@ What it needs
   - The Level Zero loader, version 1.34 or newer.
   - Intel's GPU driver 26.40 (1.18.40196 or newer).
   - For sluice-agent: bubblewrap (the program bwrap).
-  How to install them: docs/runbook/setup.md in the source tree of sluice.
+  How to install them: on Ubuntu 26.04, run "tools/setup.sh --route runtime". The script is in the source tree of sluice, and you can copy
+  it alone to this laptop. By hand: docs/runbook/setup.md in the source tree.
   "ldd bin/sluice" shows "not found" beside a library that is missing.
 - A model file. docs/models/supported-files.md in the source tree lists the files that work and where to download them.
 

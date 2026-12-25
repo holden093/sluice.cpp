@@ -1,0 +1,11 @@
+# What `podman build` does not copy into the image (Containerfile). The configure and the build need none of it.
+.git
+.worktrees
+build
+build-*
+models
+reference
+docs/roadmap
+**/*.gguf
+**/*.gguf.part
+**/__pycache__

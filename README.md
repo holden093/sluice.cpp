@@ -1,22 +1,32 @@
 # sluice.cpp
 
+> **A personal experiment.** I started sluice to learn C and how large language models work. The ideas come from my own study and from reading other projects. I did not write a single line of the code: AI coding agents wrote it under my direction ("vibe coded"). It has tests, and I reviewed the work myself. It is tested on one laptop. Use it at your own risk.
+
 sluice runs two large language models, Qwen3.6-35B-A3B and Qwen4-35B-A3B, on one laptop. It uses the laptop's built-in GPU. These models split part of their weights into many small "experts" and use only a few for each token (word piece). sluice reads the experts it needs from the SSD and keeps a cache of them in RAM. It comes with `sluice-server`, which keeps a model loaded and answers requests from other programs, and `sluice-agent`, a coding agent that uses that server.
 
-It is new, and on the GPU it has been tested only on this laptop: an Intel Core Ultra 7 258V (Arc 140V GPU), 32 GiB of RAM and a fast (PCIe 4) NVMe SSD.
+It is new, and I have tested it on the GPU only on my laptop: an Intel Core Ultra 7 258V (Arc 140V GPU), 32 GiB of RAM and a fast (PCIe 4) NVMe SSD.
 
 ## Requirements
 
-- Linux.
+- Linux. On Ubuntu 26.04, the [setup script](#build) installs every package of this list.
 - An x86-64 CPU with the AVX2, FMA, F16C and AVX-VNNI-INT8 instructions. The programs are built for the CPU of the machine that builds them; those of the [precompiled package](#precompiled-package) are built for Lunar Lake. On a CPU that has AVX but lacks one of these, they say so and stop. Without AVX, `sluice` and `sluice-server` of the default build end with an illegal instruction.
 - An Intel Lunar Lake GPU with Level Zero (Intel's low-level GPU interface). Without it, run on the CPU with `--cpu`, which is much slower.
-- CMake 3.20 or newer and gcc.
+- CMake 3.20 or newer, make and gcc.
 - For the GPU: the Intel oneAPI compiler `icpx` and the Level Zero loader and headers. Without oneAPI, add `-DSLUICE_SYCL=OFF` to the first `cmake` command to build for the CPU only.
 - Disk space for a model file (18.2 GB for Qwen3.6, more for Qwen4).
 - For the agent: `bwrap` (bubblewrap, a sandbox tool).
 
 ## Build
 
-Run these commands in the repository folder:
+On Ubuntu 26.04, run the setup script in the repository folder:
+
+```sh
+tools/setup.sh
+```
+
+It shows what it found and asks which route you want: install the packages and build sluice (the usual way), or install only the runtime packages for a [tarball](#precompiled-package) that you built yourself. It shows every command that needs root and asks before it runs them. On a fresh system it downloads about 1 GB, most of it Intel's compiler. It installs the versions that sluice was tested with. `tools/setup.sh --help` lists its options; [the runbook](docs/runbook/setup.md#check-the-prerequisites) has the same commands to run by hand. The installation itself has not been tried on a fresh system yet.
+
+On another system, install the packages of the list above yourself. Then run these commands in the repository folder:
 
 ```sh
 cmake -S . -B build
@@ -27,7 +37,7 @@ A first GPU build, from nothing, takes about a minute and a half with `-j4` on t
 
 ## Precompiled package
 
-The project publishes no binary. You can build a tarball of the three programs with their data files yourself, with `tools/package.sh`, for example for a second laptop with a Lunar Lake CPU and GPU. That laptop then needs no compiler: only the runtime packages of Intel and the Level Zero loader, which are not in the tarball. [Install from the tarball](docs/runbook/setup.md#install-from-the-tarball) says how to use it, and [The package](docs/dev/build.md#the-package) says how it is made and why none is published.
+The project publishes no binary. You can build a tarball of the three programs with their data files yourself, with `tools/package.sh`, for example for a second laptop with a Lunar Lake CPU and GPU. That laptop then needs no compiler: only the runtime packages of Intel and the Level Zero loader, which are not in the tarball. On Ubuntu 26.04, `tools/setup.sh --route runtime` installs them; the script also works when you copy it there alone. [Install from the tarball](docs/runbook/setup.md#install-from-the-tarball) says how to use it, and [The package](docs/dev/build.md#the-package) says how it is made and why none is published.
 
 ## First run
 
@@ -89,7 +99,7 @@ sluice was inspired by [ds4](https://github.com/antirez/ds4) (DwarfStar) by anti
 
 ## How it was made
 
-AI coding agents wrote the code and the tests: Anthropic's Claude models, and others for some reviews and scouting. The author directed them closely: they set the goals and design decisions and approved each plan. An independent AI reviewer checked every change, with tests against llama.cpp and measurements on real hardware. The numbers in [results](docs/results.md) come from the author's machine.
+AI coding agents wrote the code and the tests: Anthropic's Claude models, and others for some reviews and scouting. I directed them closely: I set the goals and design decisions and approved each plan. An independent AI reviewer checked every change, with tests against llama.cpp and measurements on real hardware. The numbers in [results](docs/results.md) come from my machine.
 
 ## License
 

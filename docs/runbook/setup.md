@@ -2,6 +2,71 @@
 
 ## Check the prerequisites
 
+**On Ubuntu 26.04, start with the setup script.** Run it in the repository folder:
+
+```sh
+tools/setup.sh
+```
+
+It does steps 1 to 5 below and the [Build](setup.md#build) for you. In this order, it:
+
+1. shows the system, the CPU features, the GPU device, the locked-memory limit and the installed packages;
+2. asks for the route: `build` installs the packages and builds sluice from this source tree; `runtime` installs only the runtime packages, for a [tarball](setup.md#install-from-the-tarball) that you built on another machine of your own;
+3. shows every command that needs root, and asks once before it runs them. No is the default. It uses `sudo`, and only for these commands;
+4. checks that the installed versions are the tested ones;
+5. for the route `build`: configures and builds, and prints the version of the three programs. It downloads no model.
+
+It never deletes anything in a build directory. If the directory is absent or empty, it builds there. If it holds a build of this source tree with the same compiler, it asks whether to build in it again and keeps its options. In any other case it stops and asks for another `--build-dir`.
+
+On a fresh system the route `build` downloads about 1 GB, most of it Intel's compiler. The installation has not been tried on a fresh system yet: if a command fails, the script names it and stops.
+
+| Option | Meaning |
+|---|---|
+| `--route build`, `--route runtime` | The route, without the question. |
+| `--build-dir DIR` | Build in `DIR` in place of `build` (route `build`). |
+| `--yes` | Answer yes to every question. Needs `--route`. |
+| `--allow-newer` | Take a newer version of a package when the tested one is not offered any more, or when a newer one is installed. Such a combination was not tested. The option never takes an older version, and it does not apply to the packages with `2026.2` in their names. |
+| `--dry-run` | Print the commands for a fresh Ubuntu 26.04 and run none. Needs `--route`. |
+| `-h`, `--help` | Print the options, the versions and the exit statuses. |
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Done, or nothing to do. |
+| 1 | This machine cannot be used: another system or architecture, a CPU feature is missing (route `build`), not root and no `sudo`, or no source tree (route `build`). |
+| 2 | Wrong use. |
+| 3 | Not confirmed: you said no, or there is no terminal and `--route` or `--yes` is missing. |
+| 4 | A version is not the tested one. |
+| 5 | A command failed (download, fingerprint of Intel's key, apt, cmake). |
+| 6 | The build directory cannot be used. |
+
+The messages of the script are in [Troubleshoot](troubleshooting.md#the-setup-script-stops).
+
+**The same by hand.** On a fresh Ubuntu 26.04, these commands do what `tools/setup.sh --route build` does (they are the output of `tools/setup.sh --dry-run --route build`). Run them in the repository folder, one after the other, and stop at the first one that fails:
+
+```sh
+sudo apt-get update
+sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg software-properties-common
+work=$(mktemp -d)
+curl -fsSL -o "$work/intel.asc" https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB
+[ "$(gpg --homedir "$work" --show-keys --with-colons "$work/intel.asc" | awk -F: '$1 == "fpr" { print $10 }' | xargs)" = 'BF4385F91CA5FC005AB39E1C1A8497B11911E097 52ABD6E87E421793971873FFACFA9FC57E6C5DBE E1BA4ECEFB0656C61BF9794936B9569B3F1A1BC7 6113D31362A0D280FC025AAB640736427872A220 E9BF0AFC46D6E8B7DA5882F1BAC6F0C353D04109' ] || { echo 'error: this is not the key file of Intel that sluice knows' >&2; rm -f "$work/intel.asc"; false; }
+gpg --homedir "$work" --dearmor -o "$work/intel.gpg" "$work/intel.asc"
+sudo install -m 644 "$work/intel.gpg" /usr/share/keyrings/oneapi-archive-keyring.gpg
+echo 'deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main' | sudo tee /etc/apt/sources.list.d/oneAPI.list
+rm -rf "$work"
+sudo add-apt-repository -y ppa:kobuk-team/intel-graphics
+sudo apt-get update
+sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2=2026.2.1-990 intel-oneapi-compiler-shared-runtime-2026.2=2026.2.1-990 intel-oneapi-openmp-2026.2=2026.2.1-990 intel-oneapi-umf-1.2=1.2.0-116 intel-oneapi-tcm-1.6=1.6.0-178 libze1=1.34.0-1~26.04~ppa1 libze-intel-gpu1=26.40.40196.15-1~26.04~ppa1 libigc2=2.42.14-1~26.04 intel-oneapi-dpcpp-cpp-2026.2=2026.2.1-990 intel-oneapi-compiler-dpcpp-cpp-common-2026.2=2026.2.1-990 intel-oneapi-compiler-shared-2026.2=2026.2.1-990 intel-oneapi-compiler-shared-common-2026.2=2026.2.1-990 intel-ocloc=26.40.40196.15-1~26.04~ppa1 libze-dev=1.34.0-1~26.04~ppa1 bubblewrap cmake make gcc g++ git python3
+env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$HOME" LC_ALL=C cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSLUICE_SYCL_TARGET=intel_gpu_lnl_m -DCMAKE_CXX_COMPILER=/opt/intel/oneapi/compiler/2026.2/bin/icpx
+cmake --build build -j4
+build/sluice --version
+build/sluice-server --version
+build/sluice-agent --version
+```
+
+The line that begins with `[ "$(gpg` compares the keys in the downloaded file with the ones that sluice knows. If they differ, it prints an error and deletes the file, so the next commands fail. The later commands install Intel's packages and the PPA in the tested versions (`package=version`).
+
+On another system, or to check a machine that is set up already, follow these steps:
+
 1. Make sure that the machine runs Linux on an x86-64 CPU.
 2. Make sure that the CPU has the flags that the build needs.
 
@@ -27,7 +92,9 @@
 
    ```sh
    cmake --version; gcc --version
-   ls /opt/intel/oneapi/compiler/latest/bin/icpx; ls /usr/lib64/libze_loader.so.1 /usr/include/level_zero/ze_api.h
+   ls /opt/intel/oneapi/compiler/latest/bin/icpx /usr/include/level_zero/ze_api.h
+   ls /usr/lib/x86_64-linux-gnu/libze_loader.so.1    # Ubuntu
+   ls /usr/lib64/libze_loader.so.1                   # Fedora
    ```
 
    The build needs these tools:
@@ -35,9 +102,10 @@
    - CMake 3.20 or newer.
    - A C11 compiler (gcc).
    - The Intel oneAPI DPC++ compiler `icpx` with its runtime and UMF. It can be in `/opt/intel/oneapi`, in the directory of `-DSLUICE_ONEAPI_ROOT=` or `$ONEAPI_ROOT`, or on `PATH`.
-   - The Level Zero loader and headers (package `level-zero-devel` on Fedora).
+   - The Level Zero loader and headers (packages `libze1` and `libze-dev` on Ubuntu, from the PPA of step 5; `level-zero-devel` on Fedora).
+   - `make`, and `ocloc` for the ahead-of-time device code (package `intel-ocloc` on Ubuntu).
 
-   The paths above are the Fedora paths. If a tool is missing, `cmake -S . -B build` stops and names what it did not find. Without oneAPI, build a CPU-only sluice with `-DSLUICE_SYCL=OFF` ([Build](setup.md#build)). Every run is then on the CPU.
+   If a tool is missing, `cmake -S . -B build` stops and names what it did not find; a missing `ocloc` stops the build itself with `ocloc tool could not be found`. Without oneAPI, build a CPU-only sluice with `-DSLUICE_SYCL=OFF` ([Build](setup.md#build)). Every run is then on the CPU.
 4. If you want the GPU path (the default), make sure that Level Zero sees the GPU.
 
    ```sh
@@ -45,13 +113,7 @@
    ```
 
    `sycl-ls` must list a `level_zero:gpu` device (on the test machine, the Arc 140V). sluice uses the first Level Zero GPU. The device code is compiled ahead of time for Lunar Lake / Xe2 (`SLUICE_SYCL_TARGET`, [Build](setup.md#build)).
-5. On Ubuntu 26.04, make sure that the Intel GPU runtime and the Level Zero loader are the ones from the PPA. The packages of Ubuntu itself give wrong GPU results or a crash. Install the newer ones:
-
-   ```sh
-   sudo add-apt-repository ppa:kobuk-team/intel-graphics
-   sudo apt update
-   sudo apt install libze-intel-gpu1 intel-opencl-icd intel-ocloc libze1 libze-dev
-   ```
+5. On Ubuntu 26.04, make sure that the Intel GPU runtime and the Level Zero loader are the ones from the PPA (a package source on Launchpad, `ppa:kobuk-team/intel-graphics`). The packages of Ubuntu itself give wrong GPU results or a crash. The script and the commands above install the right ones.
 
    Then `sycl-ls` must show a driver version of 1.18.40196 or newer for the `level_zero:gpu` device, and `dpkg -l libze1` must show 1.34 or newer. If you built sluice before the change, copy the program first (`[ -e build/sluice.old ] || cp build/sluice build/sluice.old`: a copy that is already there stays). Delete `build/sluice.old` after `PASS` (with the byte-equal `WARNING`, only after you compared again as it says), or after `FAIL` when the GPU tests passed: a file that stays would be taken as the old program at the next update. The rule: after an update of `ocloc`, `libigc` or the compiler in place, build again: a plain rebuild compiles the GPU kernels again; after a oneAPI installed into a new directory, use a new build directory: the old one can keep the old compiler ([Build](setup.md#build)). When in doubt, use a new build directory. In both cases then compare the kernels with the old ones: `python3 tools/sycl/kernel_compare.py OLD NEW`. After an update in place the two programs are `build/sluice.old` and `build/sluice`; with a new build directory `build-new` they are `build/sluice` and `build-new/sluice`. `PASS`: the kernels are the same as in the old program: what was tested with it still holds. `FAIL` with named kernels: the new compiler made other code; that is not an error by itself, and after this change of `ocloc` it can happen. Run the GPU tests before you trust the build: `ctest --test-dir DIR -R '^(sycl_kernels|sycl_gpu|reference_gpu)$'`, where `DIR` is the build directory of the NEW program: `build` after an update in place, `build-new` when you used a new build directory (`build` then still tests the old program). Configure `DIR` with `-DSLUICE_TEST_MODEL=<gguf>` and build it again (`cmake --build DIR -j4`) first, if it was not built with that option: else ctest finds no tests, or not their programs. `<gguf>` is the Qwen3.6 file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` ([supported files](../models/supported-files.md)) with its full path: `cmake -S . -B DIR -DSLUICE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. This does not change `sluice`. More: [Run the tests](tests.md#run-the-tests); `sycl_kernels` guards the numbers of the kernels. `FAIL` for another reason (nothing compared, the same file, a part that cannot be read): the comparison itself went wrong, check the two paths ([details](../dev/build.md#the-device-compile)). The package `intel-ocloc` is also needed for the ahead-of-time device code.
 6. If the GPU is missing, sluice prints `note: no SYCL GPU (...), decoding on the CPU` and runs on the CPU. Add `--cpu` ([First run](setup.md#first-run)) to run on the CPU on purpose.
@@ -128,7 +190,13 @@ This section is for a tarball that you built yourself with `tools/package.sh` ([
 The tarball `sluice-<version>-linux-x86_64-lunarlake.tar.gz` holds the three programs with their data files. It is for a laptop with a Lunar Lake CPU and its GPU: the GPU code runs on no other GPU. The laptop on which you install it needs no compiler and no source tree.
 
 1. Check the prerequisites: steps 1, 2 and 4 to 9 of [Check the prerequisites](setup.md#check-the-prerequisites). In step 2, the test with `gcc` needs gcc. Without gcc, start a program (step 4 below): it says what the CPU lacks. In step 4, `sycl-ls` belongs to Intel's compiler packages. If it is not installed, the first run shows whether sluice finds the GPU.
-2. Install the runtime packages. They are not in the tarball. On Ubuntu 26.04:
+2. Install the runtime packages. They are not in the tarball. On Ubuntu 26.04, copy the file `tools/setup.sh` of the source tree to the laptop, with the tarball. It works there alone. Run it in the folder where you put it:
+
+   ```sh
+   ./setup.sh --route runtime
+   ```
+
+   It shows the root commands, asks, and installs the tested versions ([its options](setup.md#check-the-prerequisites)). To install them by hand, these are the packages; `./setup.sh --dry-run --route runtime` prints the commands:
 
    | Package | From | What the programs need from it |
    |---|---|---|
@@ -157,8 +225,15 @@ The tarball `sluice-<version>-linux-x86_64-lunarlake.tar.gz` holds the three pro
 
    The first command must print nothing. If it names a library, see `error while loading shared libraries` in [Troubleshoot](troubleshooting.md#troubleshoot).
 
-   These commands do not show whether the Level Zero adapter (from `intel-oneapi-openmp-2026.2`) or the GPU driver is missing: the programs load these two only when they first use the GPU. The first run with a model (step 5) shows it. With the GPU, `sluice` prints a line `gpu         <device name> (SYCL), ...`. If it prints `note: no SYCL GPU (...), decoding on the CPU`, it runs on the CPU: see [The GPU is not found](troubleshooting.md#the-gpu-is-not-found).
-5. [Get a model file](setup.md#get-the-model-file) and start a chat.
+   These commands do not show whether the Level Zero adapter (from `intel-oneapi-openmp-2026.2`) or the GPU driver is missing: the programs load these two only when they first use the GPU. The first run with a model (step 5) shows it. With the GPU, `sluice` prints a line `gpu         <device name> (SYCL), ...` while it loads the model. If it prints `note: no SYCL GPU (...), decoding on the CPU`, it runs on the CPU: see [The GPU is not found](troubleshooting.md#the-gpu-is-not-found).
+5. [Get a model file](setup.md#get-the-model-file) and run one short prompt.
+
+   ```sh
+   bin/sluice -m <model file> --chat -p "Why is the sky blue?" -n 64
+   ```
+
+   Look for the line `gpu ...` of step 4 above the answer. Do this before you start the chat: the full screen of `--tui` covers the line until you leave it.
+6. Start a chat.
 
    ```sh
    bin/sluice -m <model file> --tui -P chat

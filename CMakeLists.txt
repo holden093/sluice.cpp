@@ -241,6 +241,9 @@ enable_testing()
 # Y6 checks, no model needed: no old names left in tracked files, and (SYCL builds) a plain configure selects SYCL and a
 # missing oneAPI stops cmake with a message. check_cmake configures the repository three times in build/check_cmake.
 add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOURCE_DIR})
+# tools/setup.sh, the setup script for Ubuntu: its lists of commands, questions and refusals. Nothing is installed; no model, GPU, network or root.
+add_test(NAME setup COMMAND ${CMAKE_SOURCE_DIR}/tests/test_setup.sh ${CMAKE_BINARY_DIR})
+set_tests_properties(setup PROPERTIES TIMEOUT 300)
 # D1: every relative link and #anchor of the tracked Markdown files resolves; every long option of --help and every config key is in the runbook. No model.
 add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_links.py ${CMAKE_SOURCE_DIR})
 # the layers of src/: the engine knows no server or agent, the server no agent, the agent only the engine headers it declares (tests/check_layering.py)
