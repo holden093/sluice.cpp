@@ -1,6 +1,6 @@
 # Measurement tools
 
-Measurement tools: bench.py, regress.py, memwatch.py, sim_cache.py, memhog.py, bench_sustained.py and the power-sweep scripts; and kernel_compare.py, which compares the GPU kernels of two builds. The numbers they produced are in [../results.md](../results.md); how to run benchmarks is [Benchmark](../runbook/tests.md#benchmark); tests and mutations are [testing.md](testing.md).
+Measurement tools: bench.py, regress.py, memwatch.py, sim_cache.py, memhog.py, bench_sustained.py and the power-sweep scripts; kernel_compare.py, which compares the GPU kernels of two builds; and package.sh, which makes the tarball. The numbers they produced are in [../results.md](../results.md); how to run benchmarks is [Benchmark](../runbook/tests.md#benchmark); tests and mutations are [testing.md](testing.md).
 
 ## `bf16_own_bench`
 
@@ -60,6 +60,10 @@ Three measurement tools. They only read: the `--stats` block and the timing swit
 ## kernel_compare.py (BLT B3)
 
 `python3 tools/sycl/kernel_compare.py [--allow-unpaired] OLD_PROGRAM NEW_PROGRAM` compares the GPU kernels of two programs of ahead-of-time builds, kernel by kernel: code, size, spills, arguments and constant data. A part of a program's device section that it cannot read is a failure too. Use it after every update of the compiler, `ocloc` or `libigc` ([the device compile](build.md#the-device-compile) says how, and what PASS, FAIL and the warning mean). It only reads the two files, needs Python 3 and nothing else, and takes about a second. The last line is `PASS` (exit status 0) or `FAIL` (1). `--allow-unpaired` is for two different programs: kernels that only one of them has are then no failure. The head of the file says which bytes are compared and which are not. Test: `kernel_compare` ([testing](testing.md#the-guards-of-a-compiler-update-kernel_compare-device_compiler-blt-b3)).
+
+## package.sh
+
+`tools/package.sh [--cpu-only] [BUILD_DIR]` builds the three programs from nothing and makes the tarball of the precompiled programs, after it has checked the file list (`tools/package_files.txt`), the paths, the versions and the RPATH. `tools/package_README.txt` is the text of the tarball's `README`. What it does and what the tarball holds: [the package](build.md#the-package).
 
 ## Power sweep scripts (Y5s)
 

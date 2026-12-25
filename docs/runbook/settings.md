@@ -87,7 +87,7 @@ sluice looks for `<architecture>.profile` (for example `qwen35moe.profile`) in t
 
 1. If `SLUICE_PROFILE_DIR` is set, only in that directory. An empty directory therefore gives the "no profile" error.
 2. Otherwise, in `<directory of the running binary>/../share/sluice/profiles` if it exists. sluice finds the binary through `/proc/self/exe`. `cmake --install --prefix P` lays out `P/bin/sluice` and `P/share/sluice/profiles`, so a binary that you install under any prefix finds its own profiles, whatever the prefix at configure time.
-3. Then in the `profiles/` of the source tree, recorded at build time. A binary in the build tree uses this directory.
+3. Then in the `profiles/` of the source tree, recorded at build time. A binary in the build tree uses this directory. The programs of the [tarball](setup.md#install-from-the-tarball) have no such directory: they look only in 1 and 2.
 
 sluice looks for the per-model profile in the same directory, as `<architecture>/<name>.profile`. The `<name>` is the first of these that exists: `<basename>-<finetune>`, `<basename>`, `<size_label>`. They come from `general.basename`, `general.finetune` and `general.size_label` of the GGUF file. sluice skips names with `/`.
 
@@ -297,4 +297,4 @@ Set a switch in front of the command, for example `SLUICE_GPU_TIMING=1 build/slu
 | `SLUICE_AGENT_APPROVAL_DELAY` | 600 | How long a new approval card ignores the keys, in milliseconds, 0 to 10000 (`--approval-delay`). |
 | `SLUICE_AGENT_HOME_READ` | none | Folders or files of your home that commands may read, separated by `:` (`--home-read`, which can be given more than once). |
 | `SLUICE_AGENT_PERSONA` | `gideon` | `gideon`, or `none` for a plain assistant (`--persona`). |
-| `SLUICE_AGENT_PROMPT_DIR` | none | The only folder in which the prompt files are looked for; without it: your config folder, the installed `share/sluice/agent/`, then the source tree (docs/dev/agent.md, The system prompt). |
+| `SLUICE_AGENT_PROMPT_DIR` | none | The only folder in which the prompt files are looked for; without it: your config folder, the installed `share/sluice/agent/`, then the source tree (not for the program of the [tarball](setup.md#install-from-the-tarball)) (docs/dev/agent.md, The system prompt). |

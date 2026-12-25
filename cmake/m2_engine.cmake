@@ -17,6 +17,8 @@ add_executable(sluice-server bridge/server_main.c src/server/server.c src/server
 target_include_directories(sluice-server PRIVATE src src/server bridge)
 target_compile_options(sluice-server PRIVATE -Wall -Wextra -Wshadow)
 target_link_libraries(sluice-server PRIVATE sluice_engine_real)
+set_target_properties(sluice-server PROPERTIES INSTALL_RPATH "${CMAKE_BUILD_RPATH}")  # as sluice (CMakeLists.txt)
+install(TARGETS sluice-server RUNTIME DESTINATION bin)
 add_test(NAME doc_flags_server COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py $<TARGET_FILE:sluice-server> ${CMAKE_SOURCE_DIR})
 
 # the contract tests against the real engine and the stand-in (one switch), and the concurrency test

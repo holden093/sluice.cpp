@@ -79,7 +79,7 @@ void settings_apply_gguf(settings *st, const gguf *g);
 // Returns 0, or -1 with a message in err (a missing architecture profile, a parse error, an unknown preset with the available ones).
 // cfg (may be NULL) is the user's config file: it goes above every plain value and above the preset its own `preset` key names (a default), and below a preset chosen with `preset` (-P, /preset) and the flags, which main.c sets after.
 int profile_resolve(const gguf *g, const char *const *dirs, int n_dirs, const char *preset, const cfgvals *cfg, settings *st, char *err, size_t errsz);
-// The same with the built-in search order: $SLUICE_PROFILE_DIR if set (only that), else <binary dir>/../share/sluice/profiles when it exists (the cmake --install layout), then the source tree's profiles/.
+// The same with the built-in search order: $SLUICE_PROFILE_DIR if set (only that), else <binary dir>/../share/sluice/profiles when it exists (the cmake --install layout), then the source tree's profiles/ (not in a build with -DSLUICE_PACKAGE=ON).
 int profile_resolve_default(const gguf *g, const char *preset, const cfgvals *cfg, settings *st, char *err, size_t errsz);
 
 // The command-line layer of the numeric settings, the last word of the layers above: for every PK_ number (PK_TEMP to PK_THINK) whose bit is set in
@@ -101,6 +101,6 @@ void cfgvals_free(cfgvals *cv);
 // One line per number and thinking: "  key  value <- source".
 void settings_print(const settings *st, FILE *f);
 
-// A file that ships next to the profiles (the hot list, E5.6): looked for where profile_resolve_default looks (SLUICE_PROFILE_DIR, the installed share/sluice/profiles, the source tree's).
-// Returns 0 and the path when the file exists, -1 when it does not.
+// A file that ships next to the profiles (the hot list, E5.6): looked for where profile_resolve_default looks (SLUICE_PROFILE_DIR, the installed share/sluice/profiles, the source tree's unless the build has -DSLUICE_PACKAGE=ON).
+// Returns 0 and the path when the file exists, -1 when it does not (path then holds the last place that was looked in, or the name alone).
 int profile_find_file(const char *name, char *path, size_t pathsz);

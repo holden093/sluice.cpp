@@ -14,7 +14,7 @@
 
    Do not test AVX-VNNI-INT8 through `/proc/cpuinfo`. On the test machine, the kernel lists `avx_vnni` and not `avx_vnni_int8`, but the feature is enabled.
 
-   If the CPU lacks a feature, the build stops with a compiler error (the target option is not enabled for the intrinsic). The rest of this step is for programs that someone built on another machine and copied here.
+   If the CPU lacks a feature, the build stops with a compiler error (the target option is not enabled for the intrinsic). The rest of this step is for programs that were built on another machine: those of a [tarball](setup.md#install-from-the-tarball) that you built, which are for Lunar Lake, or others that someone copied here.
 
    If the CPU has AVX but lacks another needed feature, the programs print `error: sluice needs a CPU with ...; missing here: ...` and end with exit code 7 ([Troubleshoot](troubleshooting.md#troubleshoot)).
 
@@ -120,6 +120,51 @@ The facts about the model (file name, size, checksum, profile, recommended setti
 4. The binary records the oneAPI library directories as an RPATH. It also links `libumf` and `libhwloc`, which the Level Zero adapter needs and cannot find otherwise. The binary therefore runs without `LD_LIBRARY_PATH`. Make sure of the RPATH with `readelf -d build/sluice | grep RPATH`.
 
    If you move the oneAPI install, configure again. If an older checkout made the build directory (its cache has the old option names), configure from scratch with `rm build/CMakeCache.txt`.
+
+## Install from the tarball
+
+This section is for a tarball that you built yourself with `tools/package.sh` ([how](../dev/build.md#the-package)), for example on another laptop. The project publishes no binary.
+
+The tarball `sluice-<version>-linux-x86_64-lunarlake.tar.gz` holds the three programs with their data files. It is for a laptop with a Lunar Lake CPU and its GPU: the GPU code runs on no other GPU. The laptop on which you install it needs no compiler and no source tree.
+
+1. Check the prerequisites: steps 1, 2 and 4 to 9 of [Check the prerequisites](setup.md#check-the-prerequisites). In step 2, the test with `gcc` needs gcc. Without gcc, start a program (step 4 below): it says what the CPU lacks. In step 4, `sycl-ls` belongs to Intel's compiler packages. If it is not installed, the first run shows whether sluice finds the GPU.
+2. Install the runtime packages. They are not in the tarball. On Ubuntu 26.04:
+
+   | Package | From | What the programs need from it |
+   |---|---|---|
+   | `intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2` | Intel's oneAPI package repository | `libsycl.so.9`. Its dependencies bring the rest: `intel-oneapi-openmp-2026.2` (the loader and the adapters that find the GPU), `intel-oneapi-umf-1.2` (`libumf.so.1`) and `intel-oneapi-tcm-1.6` (`libhwloc.so.15`). |
+   | `libze1`, 1.34 or newer | the PPA of step 5 of the prerequisites | `libze_loader.so.1`, the Level Zero loader. |
+   | `libze-intel-gpu1`, 26.40 or newer | the same PPA | The GPU driver. |
+   | `bubblewrap` | Ubuntu | `bwrap`, the sandbox of `sluice-agent`. |
+
+   The package names and what depends on what were read on a machine that has the whole compiler installed. An installation of only these packages has not been tried.
+
+   Intel's packages must be in `/opt/intel/oneapi`, where they install themselves. The programs look for the libraries in `/opt/intel/oneapi/compiler/2026.2/lib`, `/opt/intel/oneapi/umf/latest/lib` and `/opt/intel/oneapi/tcm/latest/lib`.
+3. Copy the tarball to the laptop and unpack it.
+
+   ```sh
+   tar -xzf sluice-<version>-linux-x86_64-lunarlake.tar.gz
+   cd sluice-<version>-linux-x86_64-lunarlake
+   ```
+
+   Keep the folders `bin/` and `share/` together: the programs find their profiles and the agent's files relative to `bin/`.
+4. See whether a library is missing, and start the programs.
+
+   ```sh
+   ldd bin/sluice | grep 'not found'
+   bin/sluice --version; bin/sluice-server --version; bin/sluice-agent --version
+   ```
+
+   The first command must print nothing. If it names a library, see `error while loading shared libraries` in [Troubleshoot](troubleshooting.md#troubleshoot).
+
+   These commands do not show whether the Level Zero adapter (from `intel-oneapi-openmp-2026.2`) or the GPU driver is missing: the programs load these two only when they first use the GPU. The first run with a model (step 5) shows it. With the GPU, `sluice` prints a line `gpu         <device name> (SYCL), ...`. If it prints `note: no SYCL GPU (...), decoding on the CPU`, it runs on the CPU: see [The GPU is not found](troubleshooting.md#the-gpu-is-not-found).
+5. [Get a model file](setup.md#get-the-model-file) and start a chat.
+
+   ```sh
+   bin/sluice -m <model file> --tui -P chat
+   ```
+
+   Everywhere in this guide, read `bin/sluice` for `build/sluice`, and the same for the other two programs. The settings file of the agent is `share/sluice/agent/qwen4.profile` in place of `src/agent/models/qwen4.profile`.
 
 ## First run
 

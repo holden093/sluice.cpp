@@ -6,6 +6,7 @@ set(SLUICE_VERSION 0.0.1)
 
 # Only the engine-independent server core and its tests (no oneAPI, no engine sources): cmake/server_core.cmake.
 option(SLUICE_AGENT "Also build sluice-agent, the coding agent that talks to sluice-server (cmake/agent.cmake), and its tests and fuzz replays" ON)
+option(SLUICE_PACKAGE "The programs do not look for their data files in the source tree and do not hold its path (tools/package.sh; docs/dev/build.md, The package)" OFF)
 option(SLUICE_SERVER_CORE_ONLY "Build only the server core (src/server/) and its tests, without the engine" OFF)
 if(SLUICE_SERVER_CORE_ONLY)
     project(sluice VERSION ${SLUICE_VERSION} LANGUAGES C)
@@ -84,9 +85,9 @@ endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
 
-# Built for this machine only: AVX2, FMA, F16C and AVX-VNNI-INT8 are required.
+# Built for the CPU of this machine, unless SLUICE_MARCH says otherwise: AVX2, FMA, F16C and AVX-VNNI-INT8 are required.
 # The CPU target of every source but src/cpu_check.c, which stops the programs on a CPU without them (cmake/cpu_check.cmake). "native" (the default) is the machine that builds. On a machine that lacks AVX-VNNI-INT8 (the CPU kernels need it),
-# build for the target that the tests will run on, for instance -DSLUICE_MARCH=lunarlake, and run the tests under an emulator (docs/dev/build.md).
+# build for the target that the tests will run on, for instance -DSLUICE_MARCH=lunarlake, and run the tests under an emulator (docs/dev/build.md). The package is built for lunarlake too (tools/package.sh).
 set(SLUICE_MARCH "native" CACHE STRING "the value of -march= for every source but src/cpu_check.c (native: the machine that builds; lunarlake: for a machine without AVX-VNNI-INT8 that runs the tests under Intel SDE)")
 add_compile_options(-march=${SLUICE_MARCH} -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
@@ -173,8 +174,11 @@ endif()
 add_library(sluicecore STATIC ${SLUICE_SOURCES})
 target_include_directories(sluicecore PUBLIC src)
 # Where src/profile.c looks for profiles (docs/runbook/settings.md): $SLUICE_PROFILE_DIR; else <binary dir>/../share/sluice/profiles when it
-# exists (the layout of cmake --install, wherever the prefix is); else the source tree's profiles/ recorded here.
-target_compile_definitions(sluicecore PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
+# exists (the layout of cmake --install, wherever the prefix is); else the source tree's profiles/ recorded here, but not in a build for the
+# package (SLUICE_PACKAGE).
+if(NOT SLUICE_PACKAGE)
+    target_compile_definitions(sluicecore PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
+endif()
 install(DIRECTORY profiles/ DESTINATION share/sluice/profiles)
 target_link_libraries(sluicecore PUBLIC ${SLUICE_LIBS})
 if(SLUICE_SYCL)
@@ -226,6 +230,11 @@ target_link_libraries(sluice PRIVATE sluicecore)
 # The binary keeps the oneAPI library directories it was linked with (CMAKE_BUILD_RPATH) as its RPATH once installed.
 set_target_properties(sluice PROPERTIES INSTALL_RPATH "${CMAKE_BUILD_RPATH}")
 install(TARGETS sluice RUNTIME DESTINATION bin)
+# The licence of sluice and the notices of the code in third_party/. Every installed file is listed in tools/package_files.txt.
+install(FILES LICENSE CHANGELOG.md DESTINATION share/doc/sluice)
+install(FILES third_party/yyjson/LICENSE DESTINATION share/doc/sluice/licenses RENAME yyjson-LICENSE)
+install(FILES third_party/llhttp/LICENSE DESTINATION share/doc/sluice/licenses RENAME llhttp-LICENSE)
+install(FILES third_party/llhttp/LICENSE-MIT DESTINATION share/doc/sluice/licenses RENAME llhttp-LICENSE-MIT)
 
 enable_testing()
 
@@ -240,6 +249,12 @@ add_test(NAME doc_flags COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_f
 # --version of sluice and sluice-server, and the heading of CHANGELOG.md (sluice-agent has its own test, agent_version). No model.
 add_test(NAME version COMMAND ${CMAKE_SOURCE_DIR}/tests/test_version.sh ${CMAKE_BINARY_DIR} ${PROJECT_VERSION} $<TARGET_FILE:sluice> $<TARGET_FILE:sluice-server>)
 set_tests_properties(version PROPERTIES TIMEOUT 300)
+# The tarball of the precompiled programs: tools/package.sh --cpu-only builds one from nothing, and its programs run where it is unpacked. The
+# stand-in server is a target of the agent's tests. PROCESSORS: the compile uses four.
+if(SLUICE_AGENT AND NOT SLUICE_PACKAGE)
+    add_test(NAME package COMMAND ${CMAKE_SOURCE_DIR}/tests/test_package.sh ${CMAKE_BINARY_DIR} ${PROJECT_VERSION} $<TARGET_FILE:make_synth> $<TARGET_FILE:test_api_main>)
+    set_tests_properties(package PROPERTIES TIMEOUT 900 PROCESSORS 4)
+endif()
 if(SLUICE_SYCL)
     add_test(NAME cmake_config COMMAND ${CMAKE_SOURCE_DIR}/tests/check_cmake.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/check_cmake)
 endif()

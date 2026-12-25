@@ -20,7 +20,9 @@ endif()
 add_library(sluice_agent_reused STATIC src/util.c src/term.c src/tools.c src/agent/paths.c src/profile.c src/gguf.c src/cpu_check.c)
 target_include_directories(sluice_agent_reused PUBLIC src)
 target_link_libraries(sluice_agent_reused PUBLIC m)  # profile.c uses floor()
-target_compile_definitions(sluice_agent_reused PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
+if(NOT SLUICE_PACKAGE)  # the programs of the package do not look in the source tree (docs/dev/build.md, The package)
+    target_compile_definitions(sluice_agent_reused PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
+endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     set_source_files_properties(src/util.c PROPERTIES COMPILE_OPTIONS "-msse4.2")  # util.c's crc32c
 endif()
@@ -33,8 +35,10 @@ file(READ ${_prompt_file} _prompt_hex HEX)
 string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _prompt_bytes "${_prompt_hex}")
 file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/agent_default_prompt.c
     CONTENT "const unsigned char agent_default_prompt_file[] = {${_prompt_bytes}0};\nconst unsigned long agent_default_prompt_size = sizeof agent_default_prompt_file - 1;\n")
-set_source_files_properties(src/agent/prompt.c PROPERTIES COMPILE_DEFINITIONS
-    SLUICE_AGENT_MODELS_DIR="${CMAKE_SOURCE_DIR}/src/agent/models")
+if(NOT SLUICE_PACKAGE)
+    set_source_files_properties(src/agent/prompt.c PROPERTIES COMPILE_DEFINITIONS
+        SLUICE_AGENT_MODELS_DIR="${CMAKE_SOURCE_DIR}/src/agent/models")
+endif()
 
 add_library(sluice_agent_core STATIC src/agent/sse.c src/agent/endpoint.c src/agent/client.c src/agent/request.c
     src/agent/diff.c src/agent/edit.c

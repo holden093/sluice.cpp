@@ -349,7 +349,7 @@ The model is told what it is and how it works with a system prompt. It is **mode
 1. `SLUICE_AGENT_PROMPT_DIR`, and then no other folder is looked in;
 2. `$XDG_CONFIG_HOME/sluice/agent/` (else `~/.config/sluice/agent/`), yours;
 3. `<prefix>/share/sluice/agent/` next to an installed program (where `cmake --install` puts them; a run from the build tree uses 4);
-4. `src/agent/models/` of the source tree (the folder of the files below).
+4. `src/agent/models/` of the source tree (the folder of the files below); a program built with `-DSLUICE_PACKAGE=ON`, as the one of the tarball is, does not look there ([the package](build.md#the-package)).
 
 If no file is anywhere, the **built-in copy** of `default.prompt` is sent and the screen shows one line, `no prompt file for MODEL: using the built-in default prompt`. The built-in copy is made from `src/agent/models/default.prompt` when the program is built (`cmake/agent.cmake`), so there is one text; a test compares the two.
 
@@ -627,7 +627,7 @@ The files are compiled into a library of the agent's own. The changes that they 
 | `src/cpu_check.c` | The check of the CPU, the first statement of `main` ([the CPU check](build.md#the-cpu-check-at-the-start)). | `-march=x86-64` (set in `cmake/cpu_check.cmake`) |
 | `src/tui.c` | Nothing: the agent has its own screen. | |
 
-Changes that these files needed, made in the merge (M1): `tools.c` has its path functions and the declaration of a tool public in `tools.h` (`paths.c` no longer includes the `.c` file); `SLUICE_AGENT` is ON by default; the history file names (`.bash_history`, `.zsh_history`, `fish_history`, `.python_history`, `.lesshst`, `.mysql_history`, `.psql_history`) are in `secret_names` of `tools.c` (so the read tools of `sluice` ask about them too), and the wrapper `agent_fnmatch` is gone; `cmake --install` (or `cmake --install BUILD --component agent` for these alone) puts `sluice-agent` in `bin/` and the files of `src/agent/models/` in `share/sluice/agent/` (the test `agent_install`).
+Changes that these files needed, made in the merge (M1): `tools.c` has its path functions and the declaration of a tool public in `tools.h` (`paths.c` no longer includes the `.c` file); `SLUICE_AGENT` is ON by default; the history file names (`.bash_history`, `.zsh_history`, `fish_history`, `.python_history`, `.lesshst`, `.mysql_history`, `.psql_history`) are in `secret_names` of `tools.c` (so the read tools of `sluice` ask about them too), and the wrapper `agent_fnmatch` is gone; `cmake --install` (or `cmake --install BUILD --component agent` for these alone) puts `sluice-agent` in `bin/` and the files of `src/agent/models/` in `share/sluice/agent/` (the test `agent_install`); the [tarball](build.md#the-package) is made from the same install rules.
 
 Still to be made where the engine is developed:
 

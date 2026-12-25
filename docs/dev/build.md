@@ -20,7 +20,7 @@ The server core's own tests are registered by `-DSLUICE_SERVER_CORE_ONLY=ON` bui
 
 ## The CPU target (`SLUICE_MARCH`)
 
-Every source of a full build is compiled with `-march=${SLUICE_MARCH}`, with one exception: `src/cpu_check.c` ([the CPU check](#the-cpu-check-at-the-start)). The default is `native`, so the build and the results on the laptop are what they were. The CPU kernels need AVX2, FMA, F16C and AVX-VNNI-INT8. A machine that does not have them (a Raptor Lake, for example) can still compile everything with `-DSLUICE_MARCH=lunarlake` (the name that gcc accepts for the laptop's CPU; check `gcc -march=lunarlake -dM -E - </dev/null | grep AVXVNNIINT8`), but the program then stops at its start with the message of the CPU check, unless it runs under an emulator such as Intel SDE (`sde64 -lnl -- ./test`; the test scripts that take `SLUICE_TEST_EMULATOR='sde64 -lnl --'`, such as `q4_tiny`, put it in front of `sluice`). A build for another target is for tests only: the numbers of speed measurements are not the laptop's.
+Every source of a full build is compiled with `-march=${SLUICE_MARCH}`, with one exception: `src/cpu_check.c` ([the CPU check](#the-cpu-check-at-the-start)). The default is `native`, so the build and the results on the laptop are what they were. The CPU kernels need AVX2, FMA, F16C and AVX-VNNI-INT8. A machine that does not have them (a Raptor Lake, for example) can still compile everything with `-DSLUICE_MARCH=lunarlake` (the name that gcc accepts for the laptop's CPU; check `gcc -march=lunarlake -dM -E - </dev/null | grep AVXVNNIINT8`), but the program then stops at its start with the message of the CPU check, unless it runs under an emulator such as Intel SDE (`sde64 -lnl -- ./test`; the test scripts that take `SLUICE_TEST_EMULATOR='sde64 -lnl --'`, such as `q4_tiny`, put it in front of `sluice`). A build for another target than the machine's own is for tests, with one exception: [the package](#the-package) is built with `-DSLUICE_MARCH=lunarlake`, for laptops with that CPU. Speeds measured under an emulator or on another CPU are not the laptop's.
 
 ## The CPU check at the start
 
@@ -49,6 +49,36 @@ The tests are `cpu_check` and `cpu_check_start` ([testing](testing.md#the-cpu-ch
 The version stands in one place in the code: the line `set(SLUICE_VERSION ...)` near the top of `CMakeLists.txt`. Every `project()` call takes it. It reaches C as the compile definition `SLUICE_VERSION` of the three `main` files: `src/main.c` and `bridge/server_main.c` (set in `CMakeLists.txt`) and `src/agent/main.c` (set in `cmake/agent.cmake`). `--version` of `sluice`, `sluice-server` and `sluice-agent` prints the name and this version on one line and exits with status 0. The CPU check comes before it.
 
 A new version needs two edits: this line, and a heading `## N.N.N` with that version in [CHANGELOG.md](../../CHANGELOG.md). The tests `version` (`sluice` and `sluice-server`, full builds) and `agent_version` (every build with the agent) compare what the programs print with the version that CMake passes, and fail when the heading is missing (`tests/test_version.sh`, no model).
+
+## The package
+
+One command makes the tarball of the precompiled programs:
+
+```sh
+tools/package.sh            # or: tools/package.sh BUILD_DIR
+```
+
+It builds `sluice`, `sluice-server` and `sluice-agent` from nothing in `build/package` (the directory must be empty or absent), installs them, checks the result and writes `build/package/sluice-<version>-linux-x86_64-lunarlake.tar.gz`. It prints the size and the sha256, and a warning when the source tree has changes that are not committed. Commit first: the tarball is then the state of a commit. How to install it: [Install from the tarball](../runbook/setup.md#install-from-the-tarball).
+
+**The project publishes no binary**, because `sluice` and `sluice-server` contain code of Intel's compiler library `libirc`. It publishes the source; build the tarball yourself. `icpx` links 13 members of its static library `libirc.a` into both (Intel's `memcpy` and `memset` and their CPU detection, 67,745 bytes in memory). The C++ files that `icpx` compiles call them (`_intel_fast_memcpy`, `_intel_fast_memset`, `__cpu_core_type`, `__detect_cpu_core_type`). Intel's list of redistributable files (`credist.txt`) names `libirc.so` and no static library. `libsvml.a`, `libirng.a`, `libirc_s.a` and `libsycl-devicelib-host.a` are opened by the linker and give nothing. A link of `sluice` with `-no-intel-lib` in place of `-no-intel-lib=libimf` fails, because the compiled files need those four functions. Besides `libirc.a`, the programs contain functions from the SYCL headers, and the compile of the GPU code links Intel's device libraries; whether code of these stays in the finished kernels is not known. `sluice-agent` is built by gcc and contains nothing of Intel. Read from the link maps of the GPU build, 25 December 2026, icpx 2026.2.1.
+
+**What the tarball holds** is listed in one place, `tools/package_files.txt`: the three programs, the profiles and the hot list, the agent's files, `CHANGELOG.md`, the licence and the notices of the code in `third_party/`, and a `README` made from `tools/package_README.txt`. The script stops when the installed files are not exactly these. It holds no library: Intel's runtime, the Level Zero loader and the GPU driver are packages that the user installs.
+
+**The install rules** are those of `cmake --install`: the programs go to `bin/`, the data to `share/sluice/`, the texts to `share/doc/sluice/`. `cmake --install` does not build; the three programs must exist.
+
+**The option `SLUICE_PACKAGE`** (OFF by default) leaves out the two paths of the source tree that the programs otherwise hold: `SLUICE_PROFILE_SRC_DIR` (`src/profile.c`) and `SLUICE_AGENT_MODELS_DIR` (`src/agent/prompt.c`). With it, a program finds its data only relative to its own place, or where the environment says. Its `sluice` and `sluice-server` find no profile in the build tree without `SLUICE_PROFILE_DIR`. The option also leaves out the test `package`.
+
+**What is fixed, and why:**
+
+- `-DSLUICE_MARCH=lunarlake`, and GPU code for `intel_gpu_lnl_m` only. With `native`, gcc compiled the C code for another CPU name on the laptop (`arrowlake-s`). The packaged `sluice` passed `q4_tiny`, and its 459 kernels and those of `sluice-server` are the same as in the normal build (25 December 2026).
+- The compiler is `/opt/intel/oneapi/compiler/2026.2/bin/icpx`, named in the script, because the RPATH follows the path of the compiler. A configure that searches for `icpx` can find `compiler/latest`, and the tarball would then depend on the shell that made it. The oneAPI version stands once, at the top of the script.
+- The RPATH is the absolute list `/opt/intel/oneapi/compiler/2026.2/lib`, `/opt/intel/oneapi/umf/latest/lib`, `/opt/intel/oneapi/tcm/latest/lib`, because Intel's packages install themselves there. `sluice-agent` has none.
+- cmake and the compilers run with a clean environment (`env -i`), so `setvars.sh` is not needed and changes nothing.
+- The programs are not stripped: `kernel_compare.py` and a crash report need them as they were built.
+
+**What is reproducible.** Two runs on the same machine, from the same source tree into two build directories, gave the same tarball, byte for byte (25 December 2026). The names in it are sorted, the owner is 0/0, the modes are fixed, and all times are that of the last commit (or `SOURCE_DATE_EPOCH`). Not tried: a source tree at another path, another machine, other versions of the compilers, `ocloc`, tar or gzip.
+
+**`--cpu-only`** builds without the GPU part and without oneAPI and adds `-cpu` to the name. It is for the test `package` ([testing](testing.md#the-package-package)), which runs the whole script this way. Do not use that tarball for anything else: its programs do not use the GPU.
 
 ## The real engine (`bridge/`, `cmake/m2_engine.cmake`)
 

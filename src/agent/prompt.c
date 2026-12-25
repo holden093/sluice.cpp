@@ -262,7 +262,9 @@ static size_t folders(char dirs[4][4096]) {
             }
         }
     }
+#ifdef SLUICE_AGENT_MODELS_DIR  // not in a build for the package (-DSLUICE_PACKAGE=ON)
     snprintf(dirs[n++], 4096, "%s", SLUICE_AGENT_MODELS_DIR);
+#endif
     return n;
 }
 

@@ -7,7 +7,7 @@ It is new, and on the GPU it has been tested only on this laptop: an Intel Core 
 ## Requirements
 
 - Linux.
-- An x86-64 CPU with the AVX2, FMA, F16C and AVX-VNNI-INT8 instructions. The programs are built for the CPU of the machine that builds them. On a CPU that has AVX but lacks one of these, they say so and stop. Without AVX, `sluice` and `sluice-server` of the default build end with an illegal instruction.
+- An x86-64 CPU with the AVX2, FMA, F16C and AVX-VNNI-INT8 instructions. The programs are built for the CPU of the machine that builds them; those of the [precompiled package](#precompiled-package) are built for Lunar Lake. On a CPU that has AVX but lacks one of these, they say so and stop. Without AVX, `sluice` and `sluice-server` of the default build end with an illegal instruction.
 - An Intel Lunar Lake GPU with Level Zero (Intel's low-level GPU interface). Without it, run on the CPU with `--cpu`, which is much slower.
 - CMake 3.20 or newer and gcc.
 - For the GPU: the Intel oneAPI compiler `icpx` and the Level Zero loader and headers. Without oneAPI, add `-DSLUICE_SYCL=OFF` to the first `cmake` command to build for the CPU only.
@@ -24,6 +24,10 @@ cmake --build build -j4
 ```
 
 A first GPU build, from nothing, takes about a minute and a half with `-j4` on the laptop (89 s, measured on 24 December 2026; [build times](docs/dev/build.md#the-device-compile)). `-j4` compiles four files at a time.
+
+## Precompiled package
+
+The project publishes no binary. You can build a tarball of the three programs with their data files yourself, with `tools/package.sh`, for example for a second laptop with a Lunar Lake CPU and GPU. That laptop then needs no compiler: only the runtime packages of Intel and the Level Zero loader, which are not in the tarball. [Install from the tarball](docs/runbook/setup.md#install-from-the-tarball) says how to use it, and [The package](docs/dev/build.md#the-package) says how it is made and why none is published.
 
 ## First run
 

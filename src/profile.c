@@ -643,7 +643,9 @@ int profile_resolve_default(const gguf *g, const char *preset, const cfgvals *cf
             }
         }
     }
+#ifdef SLUICE_PROFILE_SRC_DIR // not in a build for the package (-DSLUICE_PACKAGE=ON)
     dirs[n++] = SLUICE_PROFILE_SRC_DIR;
+#endif
     return profile_resolve(g, dirs, n, preset, cfg, st, err, errsz);
 }
 
@@ -653,6 +655,7 @@ int profile_find_file(const char *name, char *path, size_t pathsz) {
         snprintf(path, pathsz, "%s/%s", env, name);
         return access(path, R_OK) == 0 ? 0 : -1;
     }
+    snprintf(path, pathsz, "%s", name); // what the caller can name when there is no folder to look in
     char exe[4000];
     const ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (len > 0) {
@@ -668,8 +671,11 @@ int profile_find_file(const char *name, char *path, size_t pathsz) {
             }
         }
     }
+#ifdef SLUICE_PROFILE_SRC_DIR
     snprintf(path, pathsz, "%s/%s", SLUICE_PROFILE_SRC_DIR, name);
-    return access(path, R_OK) == 0 ? 0 : -1;
+    if (access(path, R_OK) == 0) return 0;
+#endif
+    return -1;
 }
 
 void settings_print(const settings *st, FILE *f) {
