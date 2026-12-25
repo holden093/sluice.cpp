@@ -45,6 +45,7 @@ EXEMPT = [
     ("src/sycl/gpu_sycl.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels_attn.cpp", "cpu", SYCL_UNIT),
+    ("src/sycl/kernels_bf16.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels_misc.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/sycl_guard.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/sycl_mem.cpp", "cpu", SYCL_UNIT),
