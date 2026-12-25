@@ -50,6 +50,23 @@ The server does not take the sampling flags of `sluice` (`--temp` and so on): a 
 - The memory is handled as by `sluice --tui`: the governor, the idle release, the background growth and the preload ([memory](memory.md#memory-in-the-server)). The server can also take restore points back.
 - The server holds one conversation. A request that continues it reuses what was computed; another conversation starts over.
 
+## The speed of each request
+
+When a request that the server began to process ends, the server writes one line to its error output. This is always on; there is no option for it. An example from this laptop's GPU (antirez's Qwen4 file, the second request of a conversation):
+
+    request done: prompt 23 tokens in 0.82 s, 28.17 tok/s (1100 reused); generated 64 tokens in 4.25 s, 15.04 tok/s
+
+- **`prompt N tokens in S s`**: the prompt tokens that the server computed for this request, the time and the speed. The time includes reading experts from the SSD, a wait for an expert cache that comes back, and saving restore points. It does not include the wait in the queue, the tokenizing and the loading of a restore point.
+- **`(N reused)`**: the prompt tokens that were already there from the request before. Computed and reused tokens together are the `prompt_tokens` of the answer's `usage`.
+- **`generated N tokens in S s`**: the tokens of the answer (`completion_tokens`), the time and the speed. The time includes choosing the tokens, drafting and sending the text.
+- A part with 0 tokens has no speed.
+- **`request cancelled:`** in place of `request done:` means that the request was stopped before its answer was complete, for example because the client left, or because the server was stopped with Ctrl-C or `kill`. The numbers are what was done until then.
+- No line comes for a request that the server never began to process: one that it refused (a bad form, a full queue, a prompt that does not fit the context), or one that was still waiting when its client left or the server was stopped. A fault that ends the program gives no line for the running request either.
+
+Read the prompt speed with care: a request that computes only a few tokens shows a low one. The first request after the start, or after the server gave its cache back ([idle release](memory.md#idle-release)), is slower, because it reads its experts from the SSD.
+
+`2>server.log` after the start command keeps the lines in a file, and `grep '^request ' server.log` shows them. A program that starts the server with a pipe on the error output must read that pipe: when it is full, the server waits.
+
 ## On the GPU
 
 The server decodes on the integrated GPU when the build has the GPU backend (the default build), as `sluice` does. `--cpu`, or `device = cpu` in the config file, turns it off.

@@ -2,16 +2,16 @@
 """M2p-c: the sluice-server binary on the real engine (CPU, or the GPU path with SLUICE_TEST_SERVER_GPU=1), over HTTP, against the command line.
 Usage: test_server_bin.py SERVER SLUICE MAKE_SYNTH CHAT_TURNS WORKDIR [CASE ...]
 Models: the synthetic qwen4exp and qwen35moe (MAKE_SYNTH) and, with SLUICE_TEST_TINY_QWEN4_GGUF, the tiny Qwen4. SLUICE_TEST_LAUNCHER prefixes every program ("sde64 -lnl --" on a machine
-without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage options governor idle (all by default).
+without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage speeds options governor idle (all by default).
 With SLUICE_TEST_SERVER_GPU=1 the programs run the GPU path (SERVER and SLUICE may be the OpenCL CPU device builds of cmake/gpu_reach.cmake) on the tiny Qwen4, and the default cases are
 gpu_device gpu_parity gpu_draft gpu_turns gpu_cancel. SLUICE_TEST_SERVER_UBATCH sets -b (the CPU device runs one-row batches only). Exit 77: no GPU, or no tiny set."""
 # Coverage of the reuse-against-fresh equality checks: the synthetic models and tiny-q4k only; they do not hold for every file (docs/dev/sycl-kernels.md, "Batch size and bits").
-import atexit, http.client, json, os, shlex, signal, socket, subprocess, sys, time
+import atexit, http.client, json, os, re, shlex, signal, socket, subprocess, sys, time
 
 server_bin, cli_bin, make_synth, chat_turns, work = sys.argv[1:6]
 GPU = os.environ.get("SLUICE_TEST_SERVER_GPU") == "1"
 DEVICE = (["-b", os.environ["SLUICE_TEST_SERVER_UBATCH"], "--draft-max", "0"] if os.environ.get("SLUICE_TEST_SERVER_UBATCH") else []) if GPU else ["--cpu"]
-cases = sys.argv[6:] or (["gpu_device", "gpu_parity", "gpu_draft", "gpu_turns", "gpu_cancel"] if GPU else ["parity", "turns", "tools", "draft", "text", "cancel", "usage", "options", "governor", "idle"])
+cases = sys.argv[6:] or (["gpu_device", "gpu_parity", "gpu_draft", "gpu_turns", "gpu_cancel"] if GPU else ["parity", "turns", "tools", "draft", "text", "cancel", "usage", "speeds", "options", "governor", "idle"])
 os.makedirs(work, exist_ok=True)
 launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 made = subprocess.run(launcher + [make_synth, work], capture_output=True, text=True, check=True).stdout.split()
@@ -45,6 +45,10 @@ def threads_of(pid):
     return "\n".join(out)
 
 
+REQUEST_LINE = re.compile(r"request (done|cancelled): prompt (\d+) tokens in (\d+\.\d\d) s(?:, (\d+\.\d\d) tok/s)? \((\d+) reused\); "
+                          r"generated (\d+) tokens in (\d+\.\d\d) s(?:, (\d+\.\d\d) tok/s)?\Z")
+
+
 class Server:
     n = 0
     all = []  # every server that was started: none may outlive the test (a case that skips or raises does not reach its stop)
@@ -63,11 +67,25 @@ class Server:
         line = self.p.stdout.readline()
         if not line.startswith("listening "):
             raise RuntimeError("the server did not start: %r, log: %s" % (line, self.text()[-800:]))
+        self.first = line
         self.port = int(line.split()[1])
 
     def text(self):
         with open(self.log_path, errors="replace") as f:
             return f.read()
+
+    def requests(self):
+        """The log's lines about the speeds of the requests, parsed: {end, computed, prompt_s, prompt_speed, reused, generated, gen_s, gen_speed} (a speed that is left out: None)."""
+        text, out = self.text(), []
+        for line in text.split("\n")[:-1]:  # whole lines only
+            if line.startswith("request "):
+                m = REQUEST_LINE.match(line)
+                if check(m, "a line of the log that is not in the form of a request's speeds: %r" % line):
+                    f = m.groups()
+                    out.append({"end": f[0], "computed": int(f[1]), "prompt_s": float(f[2]), "prompt_speed": f[3] and float(f[3]), "reused": int(f[4]),
+                                "generated": int(f[5]), "gen_s": float(f[6]), "gen_speed": f[7] and float(f[7])})
+        check(len(re.findall("request (?:done|cancelled):", text)) == len(out), "a request's speeds do not stand on a line of their own: %s" % text[-400:])
+        return out
 
     def script(self, reply):
         """The answer of the following turns (bytes or str); None: the model's own."""
@@ -228,7 +246,6 @@ cli_drafted = [None]  # the drafts the last cli() run counted in its --stats (0:
 
 
 def drafted_of(err):
-    import re
     m = re.search(r"^draft +(\d+) drafted", err, re.M)
     return int(m.group(1)) if m else 0
 
@@ -585,10 +602,78 @@ def case_idle():
         s.stop()
 
 
+# ---- the line about the speeds of each request
+def speeds_fit(l, tag):
+    """Each speed is the tokens divided by the seconds (which are rounded to 0.01), and is left out where nothing was computed."""
+    for tokens, sec, speed in ((l["computed"], l["prompt_s"], l["prompt_speed"]), (l["generated"], l["gen_s"], l["gen_speed"])):
+        if check((speed is not None) == (tokens > 0), "%s: a speed for 0 tokens, or none for some: %r" % (tag, l)) and tokens:
+            low = tokens / (sec + 0.0051) - 0.0051
+            high = tokens / (sec - 0.0051) + 0.0051 if sec > 0.0051 else float("inf")
+            check(low <= speed <= high, "%s: %d tokens in %.2f s are not %.2f tok/s: %r" % (tag, tokens, sec, speed, l))
+
+
+def one_more(s, before, r, tag):
+    """The request r wrote exactly one line after the `before` earlier ones, with the numbers of its usage. -> the line, or None"""
+    lines = s.requests()
+    if not check(r["status"] == 200 and len(lines) == before + 1, "%s: HTTP %s, %d lines about requests, not %d: %r %s" % (tag, r["status"], len(lines), before + 1, lines, r["error"])):
+        return None
+    l = lines[-1]
+    check(l["end"] == "done" and l["reused"] == r["cached"] and l["computed"] == r["prompt"] - r["cached"] and l["computed"] >= 1 and l["generated"] == r["completion"],
+          "%s: %r, the usage says prompt %s, cached %s, completion %s" % (tag, l, r["prompt"], r["cached"], r["completion"]))
+    speeds_fit(l, tag)
+    return l
+
+
+def case_speeds():
+    for name, model in MODELS.items():
+        s = Server(model)
+        hist = [{"role": "user", "content": "count these tokens"}]
+        s.script("12 34 5")
+        r = ask(s, "openai", hist, False, max_tokens=20)
+        l = one_more(s, 0, r, "%s the first request" % name)
+        check(l and l["reused"] == 0 and l["computed"] == r["prompt"] and l["generated"] == len("12 34 5"), "%s the first request: %r" % (name, l))
+        hist += [{"role": "assistant", "content": r["content"]}, {"role": "user", "content": "again"}]
+        r = ask(s, "openai", hist, True, max_tokens=20)
+        l = one_more(s, 1, r, "%s the conversation continued, streamed" % name)
+        check(l and l["reused"] > 0, "%s the conversation continued: nothing was reused: %r" % (name, l))
+        one_more(s, 2, ask(s, "openai", hist, False, max_tokens=20), "%s the same prompt again" % name)
+        one_more(s, 3, ask(s, "anthropic", hist, True, max_tokens=20), "%s Anthropic, streamed" % name)
+        s.script("")
+        r = ask(s, "openai", hist, False, max_tokens=20)
+        l = one_more(s, 4, r, "%s an empty answer" % name)
+        check(r["completion"] == 0 and l and l["generated"] == 0 and l["gen_speed"] is None, "%s an empty answer: completion %s, %r" % (name, r["completion"], l))
+        # refused: no line, whether the server core refuses (the form, the context) or the engine (no room for a reply)
+        def user_y(k):
+            return [{"role": "user", "content": "y" * k}]
+
+        def count(k):
+            return json.loads(s.raw("POST", "/v1/messages/count_tokens", {"model": "any", "messages": user_y(k), "thinking": {"type": "disabled"}}, ANTHROPIC)[1])["input_tokens"]
+
+        k = 1015 - (count(100) - 100)
+        check(count(k) == 1015, "%s: %d letters are %d tokens, not 1015" % (name, k, count(k)))
+        st, data = s.raw("POST", "/v1/chat/completions", {"messages": "x"})
+        check(st == 400, "%s messages that are no list: %d %s" % (name, st, data[:200]))
+        r = ask(s, "openai", user_y(CTX + 100), False)
+        check(r["status"] == 400 and "context_full" in r["error"], "%s a prompt longer than the context: %d %s" % (name, r["status"], r["error"]))
+        r = ask(s, "openai", user_y(k), False)
+        check(r["status"] == 400 and "room for a reply" in r["error"], "%s a prompt without room for a reply: %d %s" % (name, r["status"], r["error"]))
+        check(len(s.requests()) == 5, "%s: refused requests and counts wrote a line: %r" % (name, s.requests()))
+        s.stop()
+        rest = s.p.stdout.read()
+        check(s.first == "listening %d\n" % s.port and rest == "", "%s: the standard output is %r, then %r" % (name, s.first, rest))
+    s = Server(made[2], ["--draft-max", "3"])
+    s.script("1234567890" * 3)
+    r = ask(s, "openai", [{"role": "user", "content": "hello there"}], False, max_tokens=100)
+    l = one_more(s, 0, r, "drafting")
+    check(r["completion"] == 30 and l and l["generated"] == 30, "drafting, 30 digits: completion %s, %r" % (r["completion"], l))
+    s.stop()
+
+
 # ---- a client that leaves
 def case_cancel():
     model = MODELS["qwen35moe"]
     s = Server(model, ["-b", "1"], env={"SLUICE_TEST_SERVER_DELAY_MS": "100"})
+    n = 0
     for where, script, words in (("answer", "y" * 600, "short"), ("prompt", "ok", "w " * 250)):
         s.script(script)
         c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=600)
@@ -601,13 +686,29 @@ def case_cancel():
             time.sleep(3.0)
         c.sock.shutdown(socket.SHUT_RDWR)
         c.close()
+        n += 1
         end = time.monotonic() + 30
-        while "cancelled in the %s" % where not in s.text() and time.monotonic() < end:
+        while s.text().count("request cancelled:") < n and time.monotonic() < end:  # the turn's last line: "cancelled in the ..." stands before it
             time.sleep(0.1)
-        check("cancelled in the %s" % where in s.text(), "a client that left during the %s did not cancel the turn: %s" % (where, s.text()[-400:]))
+        said = re.search(r"^cancelled in the %s after (\d+) (?:of \d+ )?tokens$" % where, s.text(), re.M)
+        check(said, "a client that left during the %s did not cancel the turn: %s" % (where, s.text()[-400:]))
+        lines = s.requests()
+        if check(len(lines) == n and lines[-1]["end"] == "cancelled", "cancelled in the %s: %d lines about requests, not %d: %r" % (where, len(lines), n, lines)) and said:
+            l = lines[-1]
+            speeds_fit(l, "cancelled in the %s" % where)
+            if where == "answer":
+                check(l["generated"] == int(said.group(1)) > 0, "cancelled in the answer after %s tokens: %r" % (said.group(1), l))
+            else:
+                check(l["computed"] + l["reused"] == int(said.group(1)) and l["generated"] == 0 and l["gen_s"] == 0, "cancelled in the prompt after %s tokens: %r" % (said.group(1), l))
     s.script("fine")
+    started = time.monotonic()
     r = ask(s, "openai", [{"role": "user", "content": "short"}], False, max_tokens=8)
+    wall = time.monotonic() - started
     check(r["content"] == "fine", "after two cancelled turns: %r %s" % (r["content"], r["error"]))
+    l = one_more(s, n, r, "after two cancelled turns")
+    if l:  # every prompt token (a batch of one) and every generated token waited 0.1 s
+        check(l["prompt_s"] >= 0.1 * l["computed"] - 0.01 and l["gen_s"] >= 0.1 * l["generated"] - 0.01, "the times are below the delays of the tokens: %r" % l)
+        check(l["prompt_s"] + l["gen_s"] <= wall + 0.02, "the times are above the %.2f s that the client measured: %r" % (wall, l))
     s.stop()
 
 

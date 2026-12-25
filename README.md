@@ -2,7 +2,7 @@
 
 sluice runs two large language models, Qwen3.6-35B-A3B and Qwen4-35B-A3B, on one laptop. It uses the laptop's built-in GPU. These models split part of their weights into many small "experts" and use only a few for each token (word piece). sluice reads the experts it needs from the SSD and keeps a cache of them in RAM. It comes with `sluice-server`, which keeps a model loaded and answers requests from other programs, and `sluice-agent`, a coding agent that uses that server.
 
-It is new and has been tested only on this laptop: an Intel Core Ultra 7 258V (Arc 140V GPU), 32 GiB of RAM and a fast (PCIe 4) NVMe SSD.
+It is new, and on the GPU it has been tested only on this laptop: an Intel Core Ultra 7 258V (Arc 140V GPU), 32 GiB of RAM and a fast (PCIe 4) NVMe SSD.
 
 ## Requirements
 

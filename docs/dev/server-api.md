@@ -375,7 +375,7 @@ The same rules as for the other endpoints apply: the browser rules and the API k
 
 The token counters grow when a request ends. A request that ends with an error adds nothing.
 
-The values come from the engine. The real engine gives the model file, the context, the expert cache, the governor and the restore points, the thinking levels and drafting; it does not yet give speeds or GPU values.
+The values come from the engine. The real engine gives the model file, the context, the expert cache, the governor and the restore points, the thinking levels and drafting; it does not yet give speeds or GPU values. The program writes the speeds of each request that it began to process to its error output ([the speed of each request](../runbook/server.md#the-speed-of-each-request)).
 
 ## sluice extensions
 

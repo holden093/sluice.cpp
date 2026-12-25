@@ -918,6 +918,19 @@ static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, in
     return fin;
 }
 
+// The line about a turn: the prompt tokens that were computed (not the reused ones), the generated tokens and the speed of each phase; a phase without tokens or measured time has no speed.
+// One write for the whole line, so that no other thread's message lands inside it.
+static void log_speeds(const engine *e, engine_finish fin, size_t computed, double prompt_s, size_t cached, int64_t n_gen, double gen_s) {
+    if (!e->opt.log) return;
+    char prompt_speed[64] = "", gen_speed[64] = "", line[512];
+    if (computed > 0 && prompt_s > 0) snprintf(prompt_speed, sizeof prompt_speed, ", %.2f tok/s", (double)computed / prompt_s);
+    if (n_gen > 0 && gen_s > 0) snprintf(gen_speed, sizeof gen_speed, ", %.2f tok/s", (double)n_gen / gen_s);
+    snprintf(line, sizeof line, "request %s: prompt %zu tokens in %.2f s%s (%zu reused); generated %lld tokens in %.2f s%s\n", fin == ENG_FINISH_CANCELLED ? "cancelled" : "done",
+             computed, prompt_s, prompt_speed, cached, (long long)n_gen, gen_s, gen_speed);
+    fputs(line, e->opt.log);
+    fflush(e->opt.log);
+}
+
 static void run_turn(engine *e, const engine_request *r) {
     model *m = e->o.m;
     tokenizer *tk = e->o.tk;
@@ -989,6 +1002,7 @@ static void run_turn(engine *e, const engine_request *r) {
     size_t done = cached, bi = 0;
     while (bi < nb && bs[bi] <= done) bi++;
     int cancelled = 0;
+    const double t_prompt = now_sec();
     while (done < n && !cancelled) {
         const size_t seg_end = bi < nb && bs[bi] < n ? bs[bi] : n;
         while (done < seg_end) {
@@ -1007,10 +1021,12 @@ static void run_turn(engine *e, const engine_request *r) {
         point_add(e, seg_end);
         if (bi < nb && bs[bi] == seg_end) bi++;
     }
+    const double prompt_s = now_sec() - t_prompt;
     free(bs);
     if (cancelled) {
         free(suf);
         logf_(e, "cancelled in the prompt after %zu of %zu tokens", done, n);
+        log_speeds(e, ENG_FINISH_CANCELLED, done - cached, prompt_s, cached, 0, 0); // before the last event: it is in the log when the client has its answer
         last_event(e, ENG_DONE, ENG_FINISH_CANCELLED, (int64_t)n, (int64_t)cached, 0, NULL, NULL);
         return;
     }
@@ -1066,7 +1082,9 @@ static void run_turn(engine *e, const engine_request *r) {
     const int64_t limit = r->max_tokens > 0 ? r->max_tokens : INT64_MAX;
     int64_t n_gen = 0;
     atomic_store(&e->draft_hash, 0xcbf29ce484222325ull);
+    const double t_gen = now_sec();
     engine_finish fin = generate(e, &g, &smp, limit, n_suf, &n_gen);
+    const double gen_s = now_sec() - t_gen;
     gen_end(&g);
     if (g.n_calls && fin == ENG_FINISH_STOP) fin = ENG_FINISH_TOOL_CALLS;
     if (fin == ENG_FINISH_CANCELLED) logf_(e, "cancelled in the answer after %lld tokens", (long long)n_gen);
@@ -1092,6 +1110,7 @@ static void run_turn(engine *e, const engine_request *r) {
     }
     free(suf);
     if (g.stop_hit) logf_(e, "stopped at the stop string");
+    log_speeds(e, fin, done - cached, prompt_s, cached, n_gen, gen_s);
     last_event(e, ENG_DONE, fin, (int64_t)n, (int64_t)cached, n_gen, g.stop_hit, detail);
 }
 

@@ -12,7 +12,7 @@
 typedef struct {
     engine_open_opts open;   // the model, the profile layers and the flags, as on the command line (engine_open.h)
     int tokenize_threads;    // the pool that renders and tokenizes (engine_tokenize, engine_count): at least 2; 0 for 2
-    FILE *log;               // NULL, or one line for every start-over, cancel and refusal
+    FILE *log;               // NULL, or one line for every start-over, cancel and refusal, and one with the speeds of every request that was processed
     size_t test_restore_points_bytes; // test only: the byte budget of the restore points, in place of restore_points_mib (a test needs a budget of a few points)
     // --- test only (docs/dev/testing.md): they make a model with random weights usable and a turn slow enough to act on
     int test_delay_ms;       // every prompt batch and every generated token waits this long
