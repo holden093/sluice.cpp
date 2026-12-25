@@ -65,6 +65,7 @@ With `--once` the reply goes to standard output as it arrives. No system prompt 
 | 4 | The reply was cut short (the token limit). |
 | 5 | `--task` reached the limit of tool rounds (`--tool-rounds`). |
 | 6 | `--task` reached its time limit (`--task-time-limit`). |
+| 7 | This CPU lacks instructions that the program was built with ([the CPU check](build.md#the-cpu-check-at-the-start)). The check comes first, before the options are read. |
 | 130 | Cancelled with Ctrl-C. |
 
 ## The chat screen
@@ -614,7 +615,7 @@ cmake --build build-fuzz --target fuzz_agent_client
 
 ## What the agent reuses from the engine
 
-The files are compiled as they are, into a library of the agent's own. None was changed.
+The files are compiled into a library of the agent's own. The changes that they needed are below the table.
 
 | Source | Used for | Needs |
 |---|---|---|
@@ -622,6 +623,7 @@ The files are compiled as they are, into a library of the agent's own. None was 
 | `src/tools.c` | The read tools (`tools_check`, `tools_execute`) and their declarations (`tools_json`), and the path rules for writing, which are public in `tools.h` (`tools_resolve`, `tools_need_of_rel`, `tools_lexical`, `tools_under`, `tools_open_beneath`); `src/agent/paths.c` uses them. A call is a `tool_call` (at most 8 arguments, all text), so the JSON arguments are converted. | `util.c`, `profile.h` |
 | `src/profile.c` | The settings file (`profile_parse`, `settings_apply`). | `util.c`, `gguf.c` (it refers to GGUF keys), headers of `model.h` |
 | `src/util.c` | `die` and the allocation helpers. | `-msse4.2` (its checksum) |
+| `src/cpu_check.c` | The check of the CPU, the first statement of `main` ([the CPU check](build.md#the-cpu-check-at-the-start)). | `-march=x86-64` (set in `cmake/cpu_check.cmake`) |
 | `src/tui.c` | Nothing: the agent has its own screen. | |
 
 Changes that these files needed, made in the merge (M1): `tools.c` has its path functions and the declaration of a tool public in `tools.h` (`paths.c` no longer includes the `.c` file); `SLUICE_AGENT` is ON by default; the history file names (`.bash_history`, `.zsh_history`, `fish_history`, `.python_history`, `.lesshst`, `.mysql_history`, `.psql_history`) are in `secret_names` of `tools.c` (so the read tools of `sluice` ask about them too), and the wrapper `agent_fnmatch` is gone; `cmake --install` (or `cmake --install BUILD --component agent` for these alone) puts `sluice-agent` in `bin/` and the files of `src/agent/models/` in `share/sluice/agent/` (the test `agent_install`).

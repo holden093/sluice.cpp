@@ -12,7 +12,7 @@ That build leaves the executable in the build directory. Run it as `build/sluice
 
 Three parts of the tree need neither oneAPI nor the AVX-VNNI-INT8 CPU:
 
-- `-DSLUICE_SERVER_CORE_ONLY=ON` builds only `src/server/` (the HTTP server core with its stand-in engine) and its tests, the fuzz replays of the engine parsers (`cmake/fuzz_parsers.cmake`) and, with `-DSLUICE_AGENT=ON`, the agent and its tests (`cmake/agent.cmake`, `cmake/fuzz_agent.cmake`). No engine source is compiled, so any x86-64 machine with a C compiler and Python 3 can build and test it: `cmake -S . -B build-core -DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_AGENT=ON && cmake --build build-core -j4 && ctest --test-dir build-core`. `-DSLUICE_SANITIZE=address,undefined` makes a checking build (core-only builds only).
+- `-DSLUICE_SERVER_CORE_ONLY=ON` builds only `src/server/` (the HTTP server core with its stand-in engine) and its tests, the fuzz replays of the engine parsers (`cmake/fuzz_parsers.cmake`) and, with `-DSLUICE_AGENT=ON`, the agent and its tests (`cmake/agent.cmake`, `cmake/fuzz_agent.cmake`). No engine source is compiled, so any x86-64 machine with a C compiler and Python 3 can build and test it (the agent of such a build needs nothing special of the CPU, and its [CPU check](#the-cpu-check-at-the-start) asks for nothing): `cmake -S . -B build-core -DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_AGENT=ON && cmake --build build-core -j4 && ctest --test-dir build-core`. `-DSLUICE_SANITIZE=address,undefined` makes a checking build (core-only builds only).
 - `-DSLUICE_AGENT` (ON by default; OFF leaves the agent out) builds `sluice-agent`, its tests and the fuzz replays of its input handling next to the full program. The agent runs commands in a sandbox of `bubblewrap` (`bwrap`), so the tests that run commands (`agent_command`, `agent_cmd`) need it installed.
 - The fuzz replay tests of the engine parsers, `bpe_merge_diff`, `bpe_merge_speed` and `gguf_refusals` are in every build (`cmake/fuzz_parsers.cmake`; `-DSLUICE_SERVER_FUZZ=ON` with clang also builds the libFuzzer executables; [fuzzing.md](fuzzing.md)).
 
@@ -20,7 +20,29 @@ The server core's own tests are registered by `-DSLUICE_SERVER_CORE_ONLY=ON` bui
 
 ## The CPU target (`SLUICE_MARCH`)
 
-Every source is compiled with `-march=${SLUICE_MARCH}`; the default is `native`, so the build and the results on the laptop are what they were. The CPU kernels need AVX-VNNI-INT8, F16C and FMA. A machine that does not have them (a Raptor Lake, for example) can still compile everything with `-DSLUICE_MARCH=lunarlake` (the name that gcc accepts for the laptop's CPU; check `gcc -march=lunarlake -dM -E - </dev/null | grep AVXVNNIINT8`), but the program then faults on its first VNNI-INT8 instruction unless it runs under an emulator such as Intel SDE (`sde64 -lnl -- ./test`; the test scripts that take `SLUICE_TEST_EMULATOR='sde64 -lnl --'`, such as `q4_tiny`, put it in front of `sluice`). A build for another target is for tests only: the numbers of speed measurements are not the laptop's.
+Every source of a full build is compiled with `-march=${SLUICE_MARCH}`, with one exception: `src/cpu_check.c` ([the CPU check](#the-cpu-check-at-the-start)). The default is `native`, so the build and the results on the laptop are what they were. The CPU kernels need AVX2, FMA, F16C and AVX-VNNI-INT8. A machine that does not have them (a Raptor Lake, for example) can still compile everything with `-DSLUICE_MARCH=lunarlake` (the name that gcc accepts for the laptop's CPU; check `gcc -march=lunarlake -dM -E - </dev/null | grep AVXVNNIINT8`), but the program then stops at its start with the message of the CPU check, unless it runs under an emulator such as Intel SDE (`sde64 -lnl -- ./test`; the test scripts that take `SLUICE_TEST_EMULATOR='sde64 -lnl --'`, such as `q4_tiny`, put it in front of `sluice`). A build for another target is for tests only: the numbers of speed measurements are not the laptop's.
+
+## The CPU check at the start
+
+The first statement of `main` in `sluice`, `sluice-server` and `sluice-agent` is `cpu_check(NAME, CPU_NEEDED)` (`src/cpu_check.c`, `src/cpu_check.h`). It reads the CPU with `cpuid` and `xgetbv`. When something is missing, it prints one line to the error output and ends the program with status 7 (`CPU_CHECK_STATUS`):
+
+    error: sluice needs a CPU with AVX2, FMA, F16C and AVX-VNNI-INT8; missing here: AVX-VNNI-INT8
+
+- **What it asks for** is what the program was compiled for. The header computes `CPU_NEEDED` from the compiler's own macros (`__AVX__`, `__AVX2__`, `__FMA__`, `__F16C__`, `__AVXVNNIINT8__`) in the file that includes it. In a full build all five are set. `__AVX__` stands for the AVX registers, which the operating system must save. A core-only build sets no `-march`, so its agent asks for nothing and runs on any x86-64 CPU.
+- **Its own flag.** `src/cpu_check.c` is compiled with `-march=x86-64`, set in `cmake/cpu_check.cmake`. The option comes after `-march=${SLUICE_MARCH}`, and gcc takes the last one. The file stops the compile with `#error` when it is compiled for more. It calls no other function of the tree, because those are compiled for the high target.
+- **No way around it.** No option and no environment variable skips the check. A full build for another target (`-DSLUICE_MARCH=lunarlake` on a machine without AVX-VNNI-INT8) needs the emulator for every start of a program, also for `--help`. Tests that start a program without the emulator fail there (`doc_flags`, `doc_flags_server`, the `agent_*` tests that start the agent). The tests of the agent run without the emulator in a core-only build.
+- **The limit.** The check covers a CPU that has AVX and lacks another of the features. It does not cover `sluice` and `sluice-server` of the SYCL (default) build when the CPU has no AVX, or when the operating system does not switch AVX on: they then end with an illegal instruction (SIGILL) and print nothing. The likely cause is that C++ constructors with AVX instructions run before `main`. This was measured with `--help` under QEMU, which emulates the CPU in software; no real CPU without the features was tried:
+
+  | Programs | AVX on, another feature missing | No AVX, or AVX not switched on by the system |
+  |---|---|---|
+  | SYCL build: `sluice`, `sluice-server` | the line, status 7 | SIGILL, no output |
+  | SYCL build: `sluice-agent` | the line, status 7 | the line, status 7 |
+  | CPU-only build: all three | the line, status 7 | the line, status 7 |
+  | Core-only build: `sluice-agent` | runs | runs |
+
+  The check also knows only these five features: a `-march` for a CPU with more (AVX-512, for example) can use instructions that it does not ask for.
+
+The tests are `cpu_check` and `cpu_check_start` ([testing](testing.md#the-cpu-check-cpu_check-cpu_check_start)).
 
 ## The real engine (`bridge/`, `cmake/m2_engine.cmake`)
 

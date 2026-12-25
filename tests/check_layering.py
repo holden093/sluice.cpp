@@ -33,7 +33,7 @@ usage: check_layering.py SRC_DIR BUILD_DIR
 import glob, os, re, sys
 
 # the engine headers that src/agent/ includes directly, and the engine files that carry them
-AGENT_ENGINE = {"profile.h", "term.h", "tools.h", "util.h"}
+AGENT_ENGINE = {"cpu_check.h", "profile.h", "term.h", "tools.h", "util.h"}
 # quoted includes that no file of the repository provides: headers that the build generates into the build directory
 UNRESOLVED = set()
 # The source files of src/ and bridge/ that a configuration does not compile: (file or folder, configuration, why). A file is named one by one; a folder ("x/" is all below it, "x/*" the

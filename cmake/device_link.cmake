@@ -15,6 +15,8 @@
 set(SLUICE_DEVICE_PROGRAMS
     # the shipped programs
     sluice sluice-server
+    # their test twins of cmake/cpu_check.cmake (CPU-only builds)
+    sluice_oldcpu sluice_server_oldcpu
     # programs with SYCL sources of their own
     sluice_lp sluice_cpudev sluice_server_cpudev test_engine_points_cpudev
     test_sycl_mem test_sycl_guard test_sycl_pack test_sycl_moegen test_sycl_kernels test_sycl_gpu test_sycl_bf16 test_sycl_lp test_sycl_ple

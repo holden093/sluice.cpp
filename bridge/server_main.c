@@ -2,6 +2,7 @@
 // The model, the config file, the profile and its presets are resolved as the command line resolves them (src/engine_open.c). Operator page: docs/runbook/server.md.
 #define _GNU_SOURCE
 #include "api.h"
+#include "cpu_check.h"
 #include "engine_real.h"
 #include "util.h"
 
@@ -90,6 +91,7 @@ static const char *read_key(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    cpu_check("sluice-server", CPU_NEEDED); // first: everything after it may use instructions that this CPU lacks
     srv_config cfg;
     srv_config_defaults(&cfg);
     engine_real_options opt = {.log = stderr};

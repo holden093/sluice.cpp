@@ -73,4 +73,4 @@ By default Qwen4 on the GPU attends a context as long as `-c` (the sparse select
 
 ## Errors
 
-A bad option or a model that cannot be opened writes `error: ` and a reason, and the program ends with exit code 1.
+A bad option or a model that cannot be opened writes `error: ` and a reason, and the program ends with exit code 1. On a CPU that has AVX but lacks another needed instruction set, the program writes `error: sluice-server needs a CPU with ...` and ends with exit code 7. Without AVX, it can end with an illegal instruction and no message ([Troubleshoot](troubleshooting.md#troubleshoot)).

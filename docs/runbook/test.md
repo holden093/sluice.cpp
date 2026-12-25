@@ -218,6 +218,7 @@ To name the kernel, start the server again with the trace and repeat the request
 | HTTP 429 `busy` | Another request runs and the queue is full. Use one client at a time. |
 | The answer is slow and `cached_tokens` is small | Another client used the server in between, or it started over: look for `start over:` in the log. |
 | `sluice-agent` exits with status 3 / 2 | No server or a lost connection / a wrong option or path. |
+| A program prints `error: ... needs a CPU with ...` and exits with status 7 | This CPU lacks instructions that the program was built with: [troubleshooting](troubleshooting.md#troubleshoot). |
 
 Memory while the server runs: `grep -E 'VmHWM|VmRSS|VmLck' /proc/$(pidof sluice-server)/status`, and `free -h`. With the 12 GiB cache the server's memory reaches about 20 GiB (`VmHWM`, measured with antirez's file).
 

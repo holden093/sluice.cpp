@@ -2,7 +2,7 @@
 
 This is the guide for the person who sets up and runs sluice. It assumes that you know Linux and a shell, but not the code of sluice. Every command runs from the repository root. sluice writes its messages and statistics to stderr and the generated text to stdout.
 
-Every error message in this guide begins with `error: ` and ends the run with exit code 1. A run with a bad option prints the usage text and ends with exit code 2.
+Every error message in this guide begins with `error: ` and ends the run with exit code 1. There is one exception: on a CPU that has AVX but lacks another needed instruction set, `sluice`, `sluice-server` and `sluice-agent` print the message and end with exit code 7. Without AVX, `sluice` and `sluice-server` can end with an illegal instruction and no message ([Troubleshoot](troubleshooting.md#troubleshoot)). A run with a bad option prints the usage text and ends with exit code 2.
 
 The guide does not depend on one model. Facts about a model are on its page in [models](../models/README.md). The words are in the [glossary](../glossary.md). A picture of the whole flow is in the [overview](../overview.md).
 

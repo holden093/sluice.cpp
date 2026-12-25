@@ -10,6 +10,7 @@ if(SLUICE_SERVER_CORE_ONLY)
     include(cmake/fuzz_parsers.cmake)
     if(SLUICE_AGENT)
         include(cmake/agent.cmake)
+        include(cmake/cpu_check.cmake)
         include(cmake/fuzz_agent.cmake)
     endif()
     return()
@@ -80,10 +81,10 @@ endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
 
-# Built for this machine only: AVX-VNNI-INT8 and F16C are required.
-# The CPU target of every source. "native" (the default) is the machine that builds. On a machine that lacks AVX-VNNI-INT8 (the CPU kernels need it),
+# Built for this machine only: AVX2, FMA, F16C and AVX-VNNI-INT8 are required.
+# The CPU target of every source but src/cpu_check.c, which stops the programs on a CPU without them (cmake/cpu_check.cmake). "native" (the default) is the machine that builds. On a machine that lacks AVX-VNNI-INT8 (the CPU kernels need it),
 # build for the target that the tests will run on, for instance -DSLUICE_MARCH=lunarlake, and run the tests under an emulator (docs/dev/build.md).
-set(SLUICE_MARCH "native" CACHE STRING "the value of -march= for every source (native: the machine that builds; lunarlake: for a machine without AVX-VNNI-INT8 that runs the tests under Intel SDE)")
+set(SLUICE_MARCH "native" CACHE STRING "the value of -march= for every source but src/cpu_check.c (native: the machine that builds; lunarlake: for a machine without AVX-VNNI-INT8 that runs the tests under Intel SDE)")
 add_compile_options(-march=${SLUICE_MARCH} -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 
@@ -151,7 +152,7 @@ endif()
 
 set(SLUICE_SOURCES
     src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
-    src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c)
+    src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c src/cpu_check.c)
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
@@ -636,6 +637,9 @@ include(cmake/lp_b12.cmake)
 
 # LP-B3: the long prompts on the GPU, by default (cmake/lp_b3.cmake).
 include(cmake/lp_b3.cmake)
+
+# The CPU check at the start of the programs and its tests (cmake/cpu_check.cmake).
+include(cmake/cpu_check.cmake)
 
 # BLT B1: the device link only for the programs that run kernels, and the test link_classes (cmake/device_link.cmake). Last: it
 # reads every target defined above.

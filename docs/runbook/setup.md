@@ -7,14 +7,22 @@
 
    ```sh
    gcc -march=native -Q --help=target | grep avxvnniint8
-   grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(f16c|fma)$'
+   grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|f16c|fma)$'
    ```
 
-   The build needs AVX-VNNI-INT8 (the code uses `_mm256_dpbssd_epi32`), F16C and FMA. The `gcc` command must print a line with `[enabled]`. On the test machine, the line is `-mavxvnniint8 [enabled]`. The second command must print `f16c` and `fma`.
+   The build needs AVX-VNNI-INT8 (the code uses `_mm256_dpbssd_epi32`), AVX2, F16C and FMA. The `gcc` command must print a line with `[enabled]`. On the test machine, the line is `-mavxvnniint8 [enabled]`. The second command must print `avx2`, `f16c` and `fma`.
 
    Do not test AVX-VNNI-INT8 through `/proc/cpuinfo`. On the test machine, the kernel lists `avx_vnni` and not `avx_vnni_int8`, but the feature is enabled.
 
-   If the CPU lacks a feature, the build stops with a compiler error (the target option is not enabled for the intrinsic). It does not produce an illegal instruction. An illegal instruction at run time means that someone built the binary on another machine and copied it here. Build it on this machine.
+   If the CPU lacks a feature, the build stops with a compiler error (the target option is not enabled for the intrinsic). The rest of this step is for programs that someone built on another machine and copied here.
+
+   If the CPU has AVX but lacks another needed feature, the programs print `error: sluice needs a CPU with ...; missing here: ...` and end with exit code 7 ([Troubleshoot](troubleshooting.md#troubleshoot)).
+
+   If a program ends with `Illegal instruction` and prints no message of its own, there are three possible causes:
+
+   1. The CPU has no AVX. Use another machine.
+   2. The system or the virtual machine does not switch AVX on. Switch it on there, or use another machine.
+   3. The program was built for a newer CPU, with instructions that its check does not ask for. Build the programs on this machine.
 3. Make sure that the build tools are present.
 
    ```sh

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "arch.h"
 #include "chat.h"
+#include "cpu_check.h"
 #include "gguf.h"
 #include "governor.h"
 #include "mem_gov.h"
@@ -594,6 +595,7 @@ static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) 
 }
 
 int main(int argc, char **argv) {
+    cpu_check("sluice", CPU_NEEDED); // first: everything after it may use instructions that this CPU lacks
     args a = parse_args(argc, argv);
     // The config file: a parse error stops here, before anything else is opened. Its top level may name the model.
     profile *cfg_file = NULL;

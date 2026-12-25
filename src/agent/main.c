@@ -9,6 +9,7 @@
 
 #include "client.h"
 #include "command.h"
+#include "cpu_check.h"
 #include "paths.h"
 #include "prompt.h"
 #include "compact.h"
@@ -60,7 +61,7 @@ static const char usage[] =
     "With --task nothing that needs approval is approved: an edit and a command outside the allowlist are refused.\n"
     "Exit status: 0 done; 1 the server reported an error, or the output failed; 2 wrong use; 3 no server, or the reply\n"
     "was lost; 4 the reply was cut short; 5 --task reached the limit of tool rounds; 6 --task reached its time limit;\n"
-    "130 cancelled with Ctrl-C.\n";
+    "7 this CPU lacks instructions that the program was built with; 130 cancelled with Ctrl-C.\n";
 
 static volatile sig_atomic_t interrupted;
 
@@ -206,6 +207,7 @@ static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
 }
 
 int main(int argc, char **argv) {
+    cpu_check("sluice-agent", CPU_NEEDED);  // first: everything after it may use instructions that this CPU lacks
     run_helper(argc, argv);  // inside a command's sandbox, where the program is started once more
     const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL, *prompt_file = NULL, *resume = NULL, *persona_name = getenv("SLUICE_AGENT_PERSONA");
     long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT, delay = APPROVAL_DELAY_MS;
