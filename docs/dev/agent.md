@@ -2,7 +2,7 @@
 
 `sluice-agent` is a coding agent in the making. It is a separate program that talks to a running sluice server (the [server API](server-api.md)); it holds no model. On its full screen the model can read and search the project, change files and run commands in a sandbox; every change, and every command that is not on your list, waits for your approval (see Tools and Approval). With one prompt from the command line it only answers. The conversation of the chat screen is saved as it goes, in your state folder, and can be taken up again (see Sessions and input history); the conversation of `--once` is not saved.
 
-How to use it is in the [runbook](../runbook/agent.md). The server program for the real model is [`sluice-server`](../runbook/server.md); it has been run with small test models and, at M1+2, with the real models on the laptop's GPU; the agent has been run against it once with antirez's Qwen4 file (a task and a chat session), not yet in long use. The agent's own tests run it against the [server core](server.md) with its stand-in engine; it also talks to other OpenAI-style servers.
+How to use it is in the [runbook](../runbook/agent.md). The server program for the real model is [`sluice-server`](../runbook/server.md); it has been run with small test models and, at M1+2, with the real models on the laptop's GPU; the agent has been run against it with antirez's Qwen4 file in short runs only (a task and a chat session, later one question and one task that only reads), not yet in long use. The agent's own tests run it against the [server core](server.md) with its stand-in engine; it also talks to other OpenAI-style servers.
 
 ## Build
 
