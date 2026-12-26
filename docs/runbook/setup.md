@@ -41,7 +41,7 @@ On a fresh system the route `build` downloads about 1 GB, most of it Intel's com
 
 The messages of the script are in [Troubleshoot](troubleshooting.md#the-setup-script-stops).
 
-**The same by hand.** On a fresh Ubuntu 26.04, these commands do what `tools/setup.sh --route build` does (they are the output of `tools/setup.sh --dry-run --route build`). Run them in the repository folder, one after the other, and stop at the first one that fails:
+**The same by hand.** On a fresh Ubuntu 26.04, these commands do what `tools/setup.sh --route build` does (they are the output of `tools/setup.sh --dry-run --route build`, without its line `cd <source tree>`). Run them in the repository folder, one after the other, and stop at the first one that fails:
 
 ```sh
 sudo apt-get update
@@ -71,7 +71,7 @@ On another system, or to check a machine that is set up already, follow these st
 2. Make sure that the CPU has the flags that the build needs.
 
    ```sh
-   gcc -march=native -Q --help=target | grep avxvnniint8
+   LC_ALL=C gcc -march=native -Q --help=target | grep avxvnniint8
    grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|f16c|fma)$'
    ```
 
@@ -118,7 +118,7 @@ On another system, or to check a machine that is set up already, follow these st
    Then `sycl-ls` must show a driver version of 1.18.40196 or newer for the `level_zero:gpu` device, and `dpkg -l libze1` must show 1.34 or newer. If you built sluice before the change, copy the program first (`[ -e build/sluice.old ] || cp build/sluice build/sluice.old`: a copy that is already there stays). Delete `build/sluice.old` after `PASS` (with the byte-equal `WARNING`, only after you compared again as it says), or after `FAIL` when the GPU tests passed: a file that stays would be taken as the old program at the next update. The rule: after an update of `ocloc`, `libigc` or the compiler in place, build again: a plain rebuild compiles the GPU kernels again; after a oneAPI installed into a new directory, use a new build directory: the old one can keep the old compiler ([Build](setup.md#build)). When in doubt, use a new build directory. In both cases then compare the kernels with the old ones: `python3 tools/sycl/kernel_compare.py OLD NEW`. After an update in place the two programs are `build/sluice.old` and `build/sluice`; with a new build directory `build-new` they are `build/sluice` and `build-new/sluice`. `PASS`: the kernels are the same as in the old program: what was tested with it still holds. `FAIL` with named kernels: the new compiler made other code; that is not an error by itself, and after this change of `ocloc` it can happen. Run the GPU tests before you trust the build: `ctest --test-dir DIR -R '^(sycl_kernels|sycl_gpu|reference_gpu)$'`, where `DIR` is the build directory of the NEW program: `build` after an update in place, `build-new` when you used a new build directory (`build` then still tests the old program). Configure `DIR` with `-DSLUICE_TEST_MODEL=<gguf>` and build it again (`cmake --build DIR -j4`) first, if it was not built with that option: else ctest finds no tests, or not their programs. `<gguf>` is the Qwen3.6 file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` ([supported files](../models/supported-files.md)) with its full path: `cmake -S . -B DIR -DSLUICE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. This does not change `sluice`. More: [Run the tests](tests.md#run-the-tests); `sycl_kernels` guards the numbers of the kernels. `FAIL` for another reason (nothing compared, the same file, a part that cannot be read): the comparison itself went wrong, check the two paths ([details](../dev/build.md#the-device-compile)). The package `intel-ocloc` is also needed for the ahead-of-time device code.
 6. If the GPU is missing, sluice prints `note: no SYCL GPU (...), decoding on the CPU` and runs on the CPU. Add `--cpu` ([First run](setup.md#first-run)) to run on the CPU on purpose.
 7. The slots of the routed experts and the activations are locked memory that Level Zero imports. If the imports fail, make sure that the locked-memory limit is high enough (`ulimit -l`).
-8. Make sure that the disk has room for the model file (18.2 GB for the tested file).
+8. Make sure that the disk has room for the model file (18.2 GB for `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`; the other sizes are in [supported files](../models/supported-files.md)).
 
    ```sh
    df -h models
@@ -136,7 +136,7 @@ On another system, or to check a machine that is set up already, follow these st
 
 The facts about the model (file name, size, checksum, profile, recommended settings) are on its page in [models](../models/README.md). This section shows the steps.
 
-1. Use the file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. It is the only file that the project tests, and the tests expect it at `models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`.
+1. Choose a model file. The commands on this page use `models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`. sluice also runs files of Qwen4: [supported files](../models/supported-files.md) lists every file that is supported, with its checksum, and [the Qwen4 test](test.md#the-model-files) has the download commands for three of them.
 2. Download the file `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (18.2 GB) from <https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/5bc3e238/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf> (the pinned revision; other files and their revisions: [supported files](../models/supported-files.md#download-pinned-revisions)). Put it in `models/`.
 3. After the [Build](setup.md#build), make sure that the file is a readable GGUF file. Dump the token ids of a prompt.
 
@@ -144,7 +144,7 @@ The facts about the model (file name, size, checksum, profile, recommended setti
    build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -p "hello" --dump-tokens /dev/stdout
    ```
 
-   The command reads the header and the tokenizer, prints the token ids (one per line), and exits without a load of the weights. If the file is not GGUF, the command stops with `error: <path> is not a GGUF file`. The check of the architecture (`only the qwen35moe architecture is supported`) happens when the model loads in a normal run.
+   The command reads the header and the tokenizer, prints the token ids (one per line), and exits without a load of the weights. If the file is not GGUF, the command stops with `error: <path> is not a GGUF file`.
 
 ## Build
 

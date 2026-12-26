@@ -116,7 +116,7 @@ A good start has a line `gpu         MTP head on the GPU`, a line `gpu         <
 curl -s --unix-socket "$XDG_RUNTIME_DIR/sluice/server.sock" http://localhost/health
 ```
 
-It answers `{"status": "ok", "state": "ready"}`.
+It answers `{"status":"ok","state":"ready"}`.
 
 ```sh
 curl -s --unix-socket "$XDG_RUNTIME_DIR/sluice/server.sock" http://localhost/v1/sluice/status | python3 -I -m json.tool

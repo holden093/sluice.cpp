@@ -32,7 +32,7 @@ The model and the settings are resolved as for `sluice`: the profile, the config
 | `--draft-max N` | Drafting with the model's draft head (0: off). |
 | `--restore-points-mib N` | MiB for the restore points (default 512, 0: none; [memory](memory.md#restore-points-of-the-server)). It wins over the config key `restore_points_mib`. |
 | `--host ADDR`, `--port N` | Where to listen on TCP (default `127.0.0.1` and 8080; port 0 lets the system choose). |
-| `--unix PATH` | A Unix socket. Given without `--host` and `--port`, there is no TCP listener. The directory must be yours with mode 0700. |
+| `--unix PATH` | A Unix socket. Given without `--host` and `--port`, there is no TCP listener. The directory must be yours with mode 0700. The empty file `PATH.lock` beside the socket stays when the server stops. It keeps a second server off the same socket: leave it there. |
 | `--mem-target-gib N` | Keep the process near N GiB with the governor (0: a fixed cache) ([memory](memory.md#memory-in-the-server)). |
 | `--idle-release SECONDS` | Give the expert cache back after this long without a request (default 300, 0: never). |
 | `--idle-floor-mib N` | What the cache keeps while it is given back, and the least the governor leaves (default: the smallest it can be). |

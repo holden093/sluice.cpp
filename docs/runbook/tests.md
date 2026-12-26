@@ -124,13 +124,13 @@
 
    The SYCL build is the default ([Build](setup.md#build)). The next subsection lists the facts about the SYCL build and its tests.
 
-7. Run the full set. This is the full gate of the [verification tiers](../dev/testing.md#verification-tiers) (before the user's test and at the end of each epic); a step is verified by the tiers' Tier 1 tests, not by this run (the server's tests are registered only in a core-only build, [build](../dev/build.md)). It reads the model many times and takes a long time: about 15 minutes for the SYCL build on the test machine (`sycl_gpu` and `sycl_kernels` take most of it). Run it when the machine is on AC power and idle.
+7. Run the full set. This is the full gate of the [verification tiers](../dev/testing.md#verification-tiers) (before the user's test and at the end of each epic); a step is verified by the tiers' Tier 1 tests, not by this run (the server's tests are registered only in a core-only build, [build](../dev/build.md)). It reads the model many times and takes a long time. On the test machine, the 213 tests of a SYCL build took about 2 h 50 min, one after the other (25 December 2026; with the model options for Qwen3.6, for Unsloth's UD-IQ4_XS, UD-Q8_K_XL and BF16 n-gram table, ggml-org's Q8_0 and antirez's file of Qwen4, and for `Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf`; without those for DASLab's files and the tiny Qwen4). With fewer model options there are fewer tests. Run it when the machine is on AC power and idle.
 
    ```sh
    ctest --test-dir build --output-on-failure
    ```
 
-   [testing](../dev/testing.md) has the full list of tests, what each test guards, and the number of tests per kind of build. Three facts about the full set:
+   [testing](../dev/testing.md#verification-tiers) has the names of the tests by tier, and it says what the tests guard. `ctest --test-dir build -N` lists the tests of your build, with their number. Four facts about the full set:
 
    - `gpu_present` also runs `ldd` on `sluice` with `LD_LIBRARY_PATH` unset: every library must be found, and none may be a `libmkl_` library (sluice does not use oneMKL since KO-BF16-SWITCH W2).
    - `gpu_present` runs the `sycl_mem` test with `LD_LIBRARY_PATH` unset. It FAILS (it does not skip) when the build finds no Level Zero GPU. A binary that cannot load the oneAPI libraries therefore cannot turn all GPU tests into silent skips.

@@ -330,9 +330,9 @@ Every error for a path under `/v1/messages`, and for `GET /v1/models` with `anth
 | State of the server | Status | Body |
 |---|---|---|
 | Starting or loading the model | 503 | the error object with type `loading` |
-| Ready | 200 | `{"status": "ok", "state": "ready"}` |
-| Busy | 200 | `{"status": "ok", "state": "busy"}` |
-| Ready, with the expert cache released | 200 | `{"status": "ok", "state": "ready"}` |
+| Ready | 200 | `{"status":"ok","state":"ready"}` |
+| Busy | 200 | `{"status":"ok","state":"busy"}` |
+| Ready, with the expert cache released | 200 | `{"status":"ok","state":"ready"}` |
 
 The server listens before it loads the model, so that `/health` and the status endpoints answer during the load. They also answer during a generation.
 

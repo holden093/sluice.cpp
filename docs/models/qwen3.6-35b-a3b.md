@@ -42,7 +42,7 @@ All measured numbers are in [results](../results.md): speed, memory modes, first
 
 ## Known limits
 
-- Only this architecture is supported. A file of another architecture stops with `error: unsupported model architecture 'X' (supported: qwen35moe)`.
+- sluice supports this architecture and `qwen4exp` ([models](README.md)). It refuses a file of any other architecture with an error that names the architecture.
 - The GPU path needs an Intel GPU with Level Zero (tested on Lunar Lake). Without it the program runs on the CPU, about 15 times slower in prefill: 48 tok/s in the `--cpu` row of the memory-mode table against 748 tok/s on the GPU in the speed table of [results](../results.md) (different sessions and prompts, so read it as an order of magnitude).
 - The default build uses `-march=native` (CMake setting `SLUICE_MARCH`) and needs AVX2, FMA, F16C and AVX-VNNI-INT8. On a CPU that has AVX but lacks one of them, a program prints one line and exits with status 7; without AVX, `sluice` and `sluice-server` end with an illegal instruction ([build](../dev/build.md#the-cpu-check-at-the-start)).
 - The numbers are from one laptop. Other machines will differ.
