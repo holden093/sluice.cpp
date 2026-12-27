@@ -33,6 +33,17 @@ A token of a context longer than 2,051 tokens attends only the cells of the bloc
 - **Tried and not taken** (the same scratch bench, one run on 10 layers): a 16-row load for the groups of 16 consecutive cells gives 10.61 against 10.64 ms at 124,928 and 9.07 against 9.08 at 8,192; 8-row loads where the blocks are neighbours two by two are slower (10.81 and 9.39).
 - **V keeps its gather.** Its rows are the B operand, which must have 16 rows. With the copy left out (wrong results, for the time only) a launch takes 9.41 instead of 10.64 ms at 124,928 and 8.20 instead of 9.08 at 8,192: that is the most there is to gain. Evidence: `docs/roadmap/pf-evidence/F3/round-1/`.
 
+## NemoChonk MQA-16 flash attention and token-level DSA (`kernels_dsa.hpp`, `kernels_dsa.cpp`)
+
+`src/sycl/kernels_dsa.hpp` and `src/sycl/kernels_dsa.cpp` (declared in `src/sycl/kernels_nemochonk.h`) provide the attention and indexer kernels for NemoChonk (`group = 16`, `kv_heads = 1`, `head_dim = 256`, NoPE, token-level DSA with `idx_dim = 128`):
+
+- `sk_nc_kv_store`: writes F16 `k` into `kv_k`, `v` into `MIX_DIMS_PER_TASK=32` sliced `kv_v`, and optional normalized F16 indexer key `ik` into `idx_raw`.
+- `sk_nc_dsa_score`: computes `sum_{h} max(dot(iq[t][h], idx_raw[c]), 0) * (iw[t][h] * wscale)` per visible cell `c <= pos0 + t` (`-inf` past causal limit).
+- `sk_nc_dsa_topk`: 4-pass 8-bit MSD radix select (normalizing `-0.0f` to `+0.0f`, lowest cell ID breaks ties), ascending cell output, bypassing radix when `nv <= top_k`.
+- `sk_nc_attn_mqa16` (and `sk_nc_attn_ws_bytes`): single-source flash attention for all 16 query heads with dual `Xmx` (`joint_matrix` 16×16×16 in both phase 1 and phase 3, `grf_size<256>`) and `Emu` policies. Handles both dense causal (`cells == NULL`) and sparse cell-list (`cells != NULL`) modes with `exp_fast` / `exp_acc`, Kahan denominator compensation, and split-K (`NSMAX = 4`).
+
+Functional test: `tests/test_sycl_nc_kernels.cpp`.
+
 ## Harness, timing and mutations
 
 Harness `check_y3b` (`SYCL_CHECK_Y3B_ONLY=1`, `SYCL_CHECK_ATTN_DEFAULT_ONLY=1`, `SYCL_CHECK_CTXMAX`, `SYCL_CHECK_ONE=pos0,n,nsplit,all_variants`, `SYCL_CHECK_ATTN_BENCH=ctx,n[,variant|-1 all|-2 default[,nsplit]]`): CPU `scan` copied from model.c + quant.c, the host emulation of the earlier backend's shader math (a test oracle, no such code is built), and an exact double reference, on random F16 KV at contexts up to 131,072; time with `tools/sycl/y3b_clock_timing.py` (jobs `sycl:CTX,N`; sessions of one or two jobs after minutes of rest, PL1 throttles after about 40 s of load), mutate with `tools/sycl/y3b_mutate.py`.

@@ -7,6 +7,11 @@ target_compile_options(test_qdecode PRIVATE -ffp-contract=off -UNDEBUG)
 target_link_libraries(test_qdecode PRIVATE m)
 add_test(NAME qdecode COMMAND test_qdecode ${CMAKE_SOURCE_DIR}/tests/data/qdecode_blocks.bin)
 
+# NemoChonk N0.1: IQ1_S and MXFP4 row sizes, decode (bit-exact) and AVX-VNNI-INT8 dot/dot4 checks.
+add_executable(test_quant_n01 tests/test_quant_n01.c)
+target_link_libraries(test_quant_n01 PRIVATE sluicecore m)
+add_test(NAME quant_n01 COMMAND test_quant_n01)
+
 # qdecode_check (the oracle run, tools/qdecode_check.c) links llama.cpp's ggml-base from reference/llama.cpp-qwen4/build; without it the tool and its ctest are not added.
 set(SLUICE_REF_GGML_BASE_12K ${CMAKE_SOURCE_DIR}/reference/llama.cpp-qwen4/build/ggml/src/libggml-base.a)
 if(NOT EXISTS ${SLUICE_REF_GGML_BASE_12K})

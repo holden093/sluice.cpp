@@ -51,15 +51,15 @@ void *model_res_alloc(model *m, size_t n) {
     return m->res + a;
 }
 
-static void *load_bytes(model *m, const gguf_tensor *t) {
+static void *load_bytes_from(model *m, const gguf_tensor *t, int fd_override) {
     void *p = model_res_alloc(m, t->size);
-    read_full(m->part_fd[t->part], p, t->size, t->offset);
+    read_full(fd_override >= 0 ? fd_override : m->part_fd[t->part], p, t->size, t->offset);
     m->resident += t->size;
     return p;
 }
 
-// Upper bound of resident bytes: every tensor except routed experts and the embeddings,
-// which are read on demand, plus room for alignment and recurrent state.
+static void *load_bytes(model *m, const gguf_tensor *t) { return load_bytes_from(m, t, -1); }
+
 static size_t resident_bound(const arch_desc *arch, const gguf *g, size_t state_bytes) {
     size_t total = state_bytes;
     for (int i = 0; i < g->n_tensors; i++) {
@@ -70,13 +70,31 @@ static size_t resident_bound(const arch_desc *arch, const gguf *g, size_t state_
     return total;
 }
 
+static float *load_f32_from(model *m, const gguf *g, int fd_override, const char *name) {
+    const gguf_tensor *t = need_tensor(g, name);
+    if (t->type == T_F32) return load_bytes_from(m, t, fd_override);
+    if (t->type == T_F16 || t->type == T_BF16) {
+        uint64_t n = 1;
+        for (int i = 0; i < 4; i++) n *= t->ne[i] ? t->ne[i] : 1;
+        uint16_t *raw = xmalloc(t->size);
+        read_full(fd_override >= 0 ? fd_override : m->part_fd[t->part], raw, t->size, t->offset);
+        float *p = model_res_alloc(m, (size_t)n * sizeof(float));
+        quant_decode_row(t->type, raw, p, (int)n);
+        free(raw);
+        m->resident += (size_t)n * sizeof(float);
+        return p;
+    }
+    die("tensor %s: expected F32, F16 or BF16, found type %u", name, t->type);
+    return NULL;
+}
+
 static float *load_f32(model *m, const gguf *g, const char *name) {
     const gguf_tensor *t = need_tensor(g, name);
     if (t->type != T_F32) die("tensor %s: expected F32, found type %u", name, t->type);
     return load_bytes(m, t);
 }
 
-static void load_matrix(model *m, const gguf *g, const char *name, matrix *out) {
+static void load_matrix_from(model *m, const gguf *g, int fd_override, const char *name, matrix *out) {
     const gguf_tensor *t = need_tensor(g, name);
     out->t = t;
     out->n_in = (int)t->ne[0];
@@ -84,8 +102,10 @@ static void load_matrix(model *m, const gguf *g, const char *name, matrix *out) 
     out->row_bytes = gguf_row_bytes(t->type, t->ne[0]);
     out->dot = quant_dot_for(t->type);
     out->dot4 = quant_dot4_for(t->type);
-    out->data = load_bytes(m, t);
+    out->data = load_bytes_from(m, t, fd_override);
 }
+
+static void load_matrix(model *m, const gguf *g, const char *name, matrix *out) { load_matrix_from(m, g, -1, name, out); }
 
 // Each layer once, in order: the only schedule the GPU runs (until the cache sees visits, E4c.7).
 static int sched_is_identity(const model *m) {
@@ -99,7 +119,9 @@ static int sched_is_identity(const model *m) {
 // head of 256 dims (kernels_attn.cpp), hidden size up to 2048 (fused rmsnorm+quant), DeltaNet state 128. A new set is a new line here and the kernels it names.
 static const gpu_impl gpu_impls[] = {
     {"qwen35moe: top-8 routing, 8 query heads per KV head, head size 256", .n_used = 8, .min_experts = 8, .max_experts = 256, .group = 8, .head_dim = 256,
-     .max_embd = 2048, .embd_multiple = 512, .ff_multiple = 64, .ssm_state = 128, .min_conv = 2, .max_conv = 8, .shexp_multiple = 64},
+     .max_embd = 2048, .embd_multiple = 512, .ff_multiple = 64, .ssm_state = 128, .ssm_v_dim = 0, .min_conv = 2, .max_conv = 8, .shexp_multiple = 64},
+    {"nemochonk: top-10 routing, 16 query heads per KV head, head size 256", .n_used = 10, .min_experts = 10, .max_experts = 512, .group = 16, .head_dim = 256,
+     .max_embd = 3072, .embd_multiple = 256, .ff_multiple = 64, .ssm_state = 128, .ssm_v_dim = 64, .min_conv = 4, .max_conv = 4, .shexp_multiple = 64},
 };
 
 // 1 when the set takes the model; else 0 and, in why, the first thing it does not take.
@@ -112,6 +134,7 @@ static int has_gdn(const model *m) {
 static int impl_fits(const gpu_impl *g, const model *m, char *why, size_t cap) {
     const int gdn = has_gdn(m); // the DeltaNet sizes matter only to a model that has such layers
     const int group = m->n_head / m->n_head_kv;
+    const int v_dim = g->ssm_v_dim ? g->ssm_v_dim : g->ssm_state;
     if (m->n_used != g->n_used) snprintf(why, cap, "it routes %d experts per token, the GPU backend is built for %d", m->n_used, g->n_used);
     else if (m->n_expert > g->max_experts) snprintf(why, cap, "it has %d experts per layer, the GPU backend handles at most %d", m->n_expert, g->max_experts);
     else if (m->n_expert < g->min_experts) snprintf(why, cap, "it has %d experts per layer, the GPU backend needs at least %d", m->n_expert, g->min_experts);
@@ -121,16 +144,23 @@ static int impl_fits(const gpu_impl *g, const model *m, char *why, size_t cap) {
     else if (m->n_embd % g->embd_multiple) snprintf(why, cap, "its hidden size %d is not a multiple of %d, which the GPU backend needs", m->n_embd, g->embd_multiple);
     else if (m->n_ff % g->ff_multiple) snprintf(why, cap, "its expert width %d is not a multiple of %d, which the GPU backend needs", m->n_ff, g->ff_multiple);
     else if (gdn && m->ssm_state != g->ssm_state) snprintf(why, cap, "its DeltaNet state size is %d, the GPU backend is built for %d", m->ssm_state, g->ssm_state);
-    else if (gdn && m->ssm_inner != m->ssm_vheads * m->ssm_state) snprintf(why, cap, "its DeltaNet inner size %d is not %d heads of %d", m->ssm_inner, m->ssm_vheads, m->ssm_state);
+    else if (gdn && m->ssm_inner != m->ssm_vheads * v_dim) snprintf(why, cap, "its DeltaNet inner size %d is not %d heads of %d", m->ssm_inner, m->ssm_vheads, v_dim);
     else if (gdn && (m->ssm_kernel < g->min_conv || m->ssm_kernel > g->max_conv)) snprintf(why, cap, "its DeltaNet conv width is %d, the GPU backend handles %d to %d", m->ssm_kernel, g->min_conv, g->max_conv);
     else return 1;
     return 0;
 }
 
-// The set that runs this model on the GPU, or NULL with, in why, the first thing the (first) set does not take.
+// The set that runs this model on the GPU, or NULL with, in why, the first thing the matching (or first) set does not take.
 const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
-    for (size_t i = 0; i < sizeof gpu_impls / sizeof *gpu_impls; i++)
-        if (impl_fits(&gpu_impls[i], m, why, cap)) return &gpu_impls[i];
+    int had_reason = 0;
+    for (size_t i = 0; i < sizeof gpu_impls / sizeof *gpu_impls; i++) {
+        char tmp[256];
+        if (impl_fits(&gpu_impls[i], m, tmp, sizeof tmp)) return &gpu_impls[i];
+        if (!had_reason || m->n_used == gpu_impls[i].n_used) {
+            snprintf(why, cap, "%s", tmp);
+            had_reason = 1;
+        }
+    }
     return NULL;
 }
 
@@ -150,13 +180,13 @@ int model_gpu_fit(const model *m, char *why, size_t cap) {
 
 // The dense reach of the GPU's attention: qwen4exp's dense kernel reads every cell of a context up to idx_top_blocks * idx_compress + idx_compress - 1 tokens (2,051), which is what the indexer's own
 // answer is up to there. Beyond it the indexer's sparse selection and the list attention run on the device (src/sycl/lp_sparse.cpp, LP-B1 to B3). 0 for a model without an indexer.
-static int gpu_formula_reach(const model *m) { return m->idx_dim > 0 ? m->idx_compress * m->idx_top_blocks + m->idx_compress - 1 : 0; }
+static int gpu_formula_reach(const model *m) { return (m->idx_dim > 0 && m->idx_compress > 0) ? m->idx_compress * m->idx_top_blocks + m->idx_compress - 1 : 0; }
 
 // 1 when the GPU runs the sparse selection and the list attention for the contexts past the dense reach. By default it does when the run's context is past the reach (n_ctx: the scratch of
 // 58.1 MiB is made only then, and a run inside the reach is the dense path unchanged); SLUICE_GPU_SPARSE=1 forces it on for any context (the tests of a tiny model), SLUICE_GPU_SPARSE=0 turns it
 // off: the GPU then stops at the reach and says so, as before LP-B3 (--cpu has no such limit).
 int model_gpu_sparse(const model *m) {
-    if (m->idx_dim <= 0) return 0;
+    if (m->idx_dim <= 0 || m->idx_compress <= 0) return 0;
     const char *e = getenv("SLUICE_GPU_SPARSE");
     if (e && *e) return atoi(e) != 0;
     return m->n_ctx > gpu_formula_reach(m);
@@ -215,12 +245,20 @@ static void create_caches(model *m, const gguf *g_file, const char *path, size_t
     for (int il = 0; il < m->n_layer; il++) {
         const expert_layer_spec *s = &specs[il];
         const uint64_t key = (uint64_t)s->gate_bytes + s->up_bytes + s->down_bytes;
+        if (!key) { m->layer_cache[il] = -1; m->layer_local[il] = -1; continue; }
         int g = 0;
         while (g < n_groups && group_key[g] != key) g++;
         if (g == n_groups) group_key[n_groups++] = key;
         m->layer_cache[il] = g;
         group_bytes[g] += key * (uint64_t)m->n_expert;
         total += key * (uint64_t)m->n_expert;
+    }
+    if (!total) {
+        for (int si = 0; si < m->n_sched; si++) { m->visit_cache[si] = -1; m->visit_local[si] = -1; }
+        m->n_caches = 0;
+        free(group_bytes);
+        free(group_key);
+        return;
     }
 
     // A group that is only a few layers (the model's odd-sized layers: 2 of 40) and whose layers, together with those of the other such groups, fit in 1/8 of the budget gets slots for every one of
@@ -276,6 +314,7 @@ static void create_caches(model *m, const gguf *g_file, const char *path, size_t
         int nv = 0;
         for (int si = 0; si < m->n_sched; si++) {
             const int il = m->sched[si].physical;
+            if (m->layer_cache[il] < 0) { m->visit_cache[si] = -1; m->visit_local[si] = -1; continue; }
             if (m->layer_cache[il] != g) continue;
             int first = 1;
             for (int j = 0; j < nv; j++) first &= vis[j] != m->layer_local[il];
@@ -341,9 +380,35 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     arch->read_params(arch, g, &ap);
     // Drafting is optional per architecture: without draft ops, or without the blocks they need, --draft-max > 0 is refused (not clamped to 0). Before the
     // thread pool, the file and any allocation.
+    gguf *draft_g = NULL;
+    int draft_fd = -1;
+    arch_params draft_ap = {0};
     if (p->mtp) {
         if (!arch->draft) die("--draft-max needs draft operations, which architecture %s does not have (use --draft-max 0)", arch->name);
-        if (ap.n_mtp != (uint32_t)arch->draft->blocks) {
+        if (ap.n_mtp == 0 && p->draft_model) {
+            draft_g = gguf_open(p->draft_model);
+            if (draft_g->n_parts != 1) die("--draft-model %s: split draft files are not supported", p->draft_model);
+            char derr[256];
+            const arch_desc *darch = arch_from_gguf(draft_g, derr, sizeof derr);
+            if (!darch || strcmp(darch->name, arch->name)) die("--draft-model %s: expected architecture %s, got %s", p->draft_model, arch->name, darch ? darch->name : derr);
+            arch->read_params(arch, draft_g, &draft_ap);
+            if (draft_ap.n_mtp != (uint32_t)arch->draft->blocks)
+                die("--draft-model %s: expected %d MTP block(s), found %u", p->draft_model, arch->draft->blocks, draft_ap.n_mtp);
+            if (draft_ap.n_embd != ap.n_embd || draft_ap.n_head != ap.n_head || draft_ap.head_dim != ap.head_dim ||
+                draft_ap.n_expert != ap.n_expert || draft_ap.n_expert_used != ap.n_expert_used ||
+                (ap.nc.enabled && draft_ap.nc.moe_latent != ap.nc.moe_latent))
+                die("--draft-model %s: dimensions do not match %s", p->draft_model, path);
+            if (arch->check) {
+                char cerr[512];
+                if (!arch->check(arch, draft_g, &draft_ap, cerr, sizeof cerr, stderr)) die("%s: %s", p->draft_model, cerr);
+            }
+            const gguf_tensor *demb = gguf_find_tensor(draft_g, "token_embd.weight");
+            const gguf_tensor *temb = gguf_find_tensor(g, "token_embd.weight");
+            if (demb && temb && demb->ne[1] != temb->ne[1])
+                die("--draft-model %s: vocabulary size %lld does not match %s (%lld)", p->draft_model, (long long)demb->ne[1], path, (long long)temb->ne[1]);
+            draft_fd = open(p->draft_model, O_RDONLY);
+            if (draft_fd < 0) die_errno("open %s", p->draft_model);
+        } else if (ap.n_mtp != (uint32_t)arch->draft->blocks) {
             char need[32];
             if (arch->draft->blocks == 1) snprintf(need, sizeof need, "one MTP block");
             else snprintf(need, sizeof need, "%d MTP blocks", arch->draft->blocks);
@@ -373,6 +438,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 #endif
     model *m = xcalloc(1, sizeof *m);
     m->arch = arch;
+    m->draft_g = draft_g;
+    m->draft_fd = draft_fd;
     m->n_threads = p->cpus && p->n_cpus > 0 ? p->n_cpus : p->n_threads;
     if (p->cpus && p->n_cpus > 0) m->pool = pool_create_cpus(p->cpus, p->n_cpus, !p->no_pin);
     else if (p->no_pin) m->pool = pool_create_cpus(NULL, p->n_threads, 0);
@@ -400,6 +467,25 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->hc_rank = ap.q4.hc_rank;
     m->ple_layer = ap.q4.hc ? ap.q4.ple_layer : -1;
     m->gdn_gate_sigmoid = ap.gdn_gate_sigmoid;
+    if (ap.nc.enabled) {
+        m->nc.enabled = 1;
+        m->nc.n_stream = ap.nc.n_stream;
+        m->nc.n_householder = ap.nc.n_householder;
+        m->nc.moe_latent = ap.nc.moe_latent;
+        m->nc.exp_weights_norm = ap.nc.exp_weights_norm;
+        m->nc.router_bias_on_logits = ap.nc.router_bias_on_logits;
+        m->nc.idx_top_k = ap.nc.idx_top_k;
+        m->nc.exp_weights_scale = ap.nc.exp_weights_scale;
+        m->nc.ln_eps = ap.nc.ln_eps;
+        m->nc.ssm_decay_min = ap.nc.ssm_decay_min;
+        m->nc.relu_clamp = ap.nc.relu_clamp;
+        m->nc.mtp_il = draft_g ? (int)(draft_ap.n_block - draft_ap.n_mtp) : (int)(ap.n_block - ap.n_mtp);
+        m->idx_dim = ap.nc.idx_dim;
+        m->idx_heads = ap.nc.idx_heads;
+        m->idx_compress = 0;
+        m->idx_top_blocks = 0;
+        m->h_width = m->n_embd;
+    }
     if (m->hc) {
         m->ple_conv_kernel = ap.q4.ple_conv;
         m->ple_row = ap.q4.ple_row;
@@ -426,7 +512,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     const uint32_t n_mtp = ap.n_mtp;
     m->n_layer = (int)(ap.n_block - n_mtp);
     if (m->n_used < 1 || m->n_used > m->n_expert) die("%s: experts used per token is %d, the model has %d experts", path, m->n_used, m->n_expert);
-    if (m->n_rot < 2 || m->n_rot % 2 != 0 || m->n_rot > m->head_dim) die("%s: the rotary dimension count is %d, it must be even and at most the head size %d", path, m->n_rot, m->head_dim);
+    if (m->n_rot != 0 && (m->n_rot < 2 || m->n_rot % 2 != 0 || m->n_rot > m->head_dim)) die("%s: the rotary dimension count is %d, it must be even and at most the head size %d", path, m->n_rot, m->head_dim);
+    if (m->n_rot == 0 && !m->nc.enabled) die("%s: the rotary dimension count is 0, which this architecture does not support", path);
     if (m->n_head < 1 || m->n_head_kv < 1 || m->n_head % m->n_head_kv != 0) die("%s: %d query heads are not a multiple of %d KV heads", path, m->n_head, m->n_head_kv);
 
     m->n_part_fd = g->n_parts;
@@ -459,6 +546,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         // The shared expert width is a weight shape: read from the tensor, before any weight is loaded or imported.
         const gpu_impl *impl = gpu_impl_for(m, why, sizeof why);
         for (int il = 0; il < m->n_layer; il++) {
+            if (ap.nc.enabled && !ap.nc.n_ff_exp[il]) continue;
             const gguf_tensor *t = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, il, ARCH_T_UP_SHEXP));
             if (t->ne[1] % (uint64_t)impl->shexp_multiple)
                 die("the GPU backend cannot run this model: its shared expert width in layer %d is %d, not a multiple of %d (use --cpu)", il, (int)t->ne[1], impl->shexp_multiple);
@@ -471,8 +559,15 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->mtp = p->mtp;
     if (m->mtp) m->draft = m->arch->draft;
     m->head = m->n_layer;
-    m->conv_bytes = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
-    m->dn_bytes = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
+    if (m->nc.enabled) {
+        const size_t v_head = (size_t)(m->ssm_inner / m->ssm_groups);
+        const size_t conv_ch = (size_t)m->ssm_groups * ((size_t)m->ssm_state + (size_t)m->nc.n_householder * ((size_t)m->ssm_state + v_head));
+        m->conv_bytes = (size_t)(m->ssm_kernel - 1) * conv_ch * sizeof(float);
+        m->dn_bytes = (size_t)m->ssm_inner * (size_t)m->ssm_state * sizeof(float); // [h][v_head][d_state]
+    } else {
+        m->conv_bytes = (size_t)(m->ssm_kernel - 1) * (size_t)(m->ssm_inner + 2 * m->ssm_groups * m->ssm_state) * sizeof(float);
+        m->dn_bytes = (size_t)m->ssm_vheads * (size_t)m->ssm_state * (size_t)m->ssm_state * sizeof(float);
+    }
     // The state slots of the schedule (arch_step.slot), then the MTP head's own KV slot.
     for (int i = 0; i < m->n_sched; i++) if (m->sched[i].slot >= m->n_slots) m->n_slots = m->sched[i].slot + 1;
     m->head_slot = m->n_slots;
@@ -484,7 +579,19 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->layers = xcalloc((size_t)m->n_load, sizeof *m->layers);
     {
         const int state_slots = m->n_slots + (m->mtp ? 1 : 0) > m->n_load ? m->n_slots + (m->mtp ? 1 : 0) : m->n_load; // = n_load for one slot per layer
-        m->res_cap = (resident_bound(m->arch, g, (size_t)state_slots * (m->conv_bytes + m->dn_bytes + 512) + (m->hc ? (size_t)m->hc * (size_t)m->n_embd * (size_t)(m->ple_hist_len + 1) * 4 + 4096 : 0)) + 4095) & ~(size_t)4095;
+        size_t extra_res = (size_t)state_slots * (m->conv_bytes + m->dn_bytes + 512) + (m->hc ? (size_t)m->hc * (size_t)m->n_embd * (size_t)(m->ple_hist_len + 1) * 4 + 4096 : 0);
+        if (m->nc.enabled) {
+            // Room for F16/BF16 -> F32 decoded small tensors (norms, biases, hc_*).
+            extra_res += (size_t)m->n_load * 65536;
+            if (m->draft_g) {
+                for (int i = 0; i < m->draft_g->n_tensors; i++) {
+                    const gguf_tensor *t = &m->draft_g->tensors[i];
+                    if (m->arch->streamed(t->name) || !strcmp(t->name, "output.weight")) continue;
+                    extra_res += (t->type == T_F16 || t->type == T_BF16 ? t->size * 2 : t->size) + 256;
+                }
+            }
+        }
+        m->res_cap = (resident_bound(m->arch, g, extra_res) + 4095) & ~(size_t)4095;
         m->res = map_shared(m->res_cap);
     }
     expert_layer_spec *specs = xcalloc((size_t)m->n_load, sizeof *specs);
@@ -492,7 +599,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 #define MAT(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, g, buf, &l->field))
 #define MAT_INTO(var, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, g, buf, &(var)))
 
-    for (int il = 0; il < m->n_load; il++) {
+    if (m->nc.enabled) {
+        model_nc_load_layers(m, g, &ap, specs);
+    } else for (int il = 0; il < m->n_load; il++) {
         layer *l = &m->layers[il];
         l->recurrent = il != m->head && layer_kind[il] == ARCH_KIND_GDN;
         if (m->hc) {
@@ -629,6 +738,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         m->out_hc_norm = load_f32(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_NORM));
         load_matrix(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_DOWN), &m->out_hc_down);
         load_matrix(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_UP), &m->out_hc_up);
+    } else if (m->nc.enabled) {
+        m->output_norm = load_f32_from(m, g, -1, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT_NORM));
+        m->hc_head_read = load_f32_from(m, g, -1, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_HC_HEAD_READ));
     } else {
         m->output_norm = load_f32(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT_NORM));
     }
@@ -667,7 +779,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     m->arena = mmap(NULL, m->arena_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (m->arena == MAP_FAILED) die_errno("mmap scratch arena");
 
-    m->rope_table = xaligned((size_t)m->n_rot * sizeof(float));
+    if (m->n_rot > 0) m->rope_table = xaligned((size_t)m->n_rot * sizeof(float));
     m->kv_tokens = xmalloc((size_t)p->n_ctx * sizeof(int));
     m->attn_scores = xcalloc((size_t)p->n_threads, sizeof *m->attn_scores);
     for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * (size_t)attn_group_padded(m) * sizeof(float));
@@ -715,12 +827,12 @@ void model_free(model *m) {
     free_snapshots(m);
     for (int il = 0; il < m->n_load; il++) {
         layer *l = &m->layers[il];
-        if (l->mem_gate) {
-            unmap_shared(l->mem_gate, l->mem_bytes[0]);
-            unmap_shared(l->mem_up, l->mem_bytes[1]);
-            unmap_shared(l->mem_down, l->mem_bytes[2]);
-        }
+        if (l->mem_gate) unmap_shared(l->mem_gate, l->mem_bytes[0]);
+        if (l->mem_up) unmap_shared(l->mem_up, l->mem_bytes[1]);
+        if (l->mem_down) unmap_shared(l->mem_down, l->mem_bytes[2]);
     }
+    if (m->draft_fd >= 0) close(m->draft_fd);
+    if (m->draft_g) gguf_close(m->draft_g);
     for (int i = 0; i <= m->n_slots; i++)
         if (m->slots[i].kind >= 0) state_ops_for(m->slots[i].kind)->free(m, &m->slots[i]);
     free(m->slots);
@@ -1153,6 +1265,7 @@ size_t model_preload(model *m, size_t bytes) {
     size_t loaded = 0;
     for (int i = 0; i < n_hot; i++) {
         const int il = hot[i].layer, pc = m->layer_cache[il];
+        if (pc < 0) continue;
         const size_t slot = ec_stats(m->caches[pc]).slot_bytes;
         if (free_slots[pc] == 0 || loaded + slot > bytes) continue;
         free_slots[pc]--;
@@ -1247,6 +1360,7 @@ static void preload_plan(model *m) {
     m->pre_bytes = 0;
     for (int i = 0; i < n_hot; i++) {
         const int il = hot[i].layer, pc = m->layer_cache[il];
+        if (pc < 0) continue;
         if (free_slots[pc] == 0) continue;
         free_slots[pc]--;
         m->pre_bytes += ec_stats(m->caches[pc]).slot_bytes;
@@ -1270,6 +1384,7 @@ int model_preload_step(model *m, int max_experts) {
     const int E = m->n_expert;
     while (m->pre_il < m->n_layer) {
         const int il = m->pre_il;
+        if (m->layer_cache[il] < 0) { m->pre_il++; continue; }
         expert_cache *c = m->caches[m->layer_cache[il]];
         const expert_stats s = ec_stats(c);
         int n = m->pre_n[il] - m->pre_pos[il];
@@ -2716,6 +2831,8 @@ void model_set_lora(model *m, struct lora_set *ls) {
 const struct lora_set *model_lora(const model *m) { return m ? m->lora : NULL; }
 
 void model_load_matrix(model *m, const gguf *g, const char *name, matrix *out) { load_matrix(m, g, name, out); }
+float *model_load_f32_from(model *m, const gguf *g, int fd_override, const char *name) { return load_f32_from(m, g, fd_override, name); }
+void model_load_matrix_from(model *m, const gguf *g, int fd_override, const char *name, matrix *out) { load_matrix_from(m, g, fd_override, name, out); }
 void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out) { mat_mul(m, w, in, n, out); }
 void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps) { rms_norm_mul(dim, y, x, w, eps); }
 void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out) { attn_linear(m, l, st, x, n, n_keep, out); }

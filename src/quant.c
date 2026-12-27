@@ -59,9 +59,11 @@ typedef struct {
 } __attribute__((packed)) block_q5_k;
 
 typedef struct { uint16_t d; uint8_t qs[16]; } __attribute__((packed)) block_iq4_nl;
+typedef struct { uint8_t e; uint8_t qs[16]; } __attribute__((packed)) block_mxfp4;
 
 _Static_assert(sizeof(block_q5_k) == 176, "q5_k");
 _Static_assert(sizeof(block_iq4_nl) == 18, "iq4_nl");
+_Static_assert(sizeof(block_mxfp4) == 17, "mxfp4");
 _Static_assert(sizeof(block_q3_k) == 110, "q3_k");
 _Static_assert(sizeof(block_q4_k) == 144, "q4_k");
 _Static_assert(sizeof(block_q8_k) == 292, "q8_k");
@@ -151,8 +153,8 @@ size_t quant_input_bytes(uint32_t weight_type, int n) {
     switch (weight_type) {
         case T_F32: return (size_t)n * 4;
         case T_BF16: return (size_t)n * 2;
-        case T_Q8_0: return (size_t)(n / 32) * sizeof(block_q8_0);
-        case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: case T_IQ1_M: case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: return (size_t)(n / QK_K) * sizeof(block_q8_k);
+        case T_Q8_0: case T_MXFP4: return (size_t)(n / 32) * sizeof(block_q8_0);
+        case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: case T_IQ1_M: case T_IQ1_S: case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: return (size_t)(n / QK_K) * sizeof(block_q8_k);
     }
     die("no input quantization for weight type %u", weight_type);
 }
@@ -161,8 +163,8 @@ void quant_input(uint32_t weight_type, const float *x, void *out, int n) {
     switch (weight_type) {
         case T_F32: memcpy(out, x, (size_t)n * 4); return;
         case T_BF16: f32_to_bf16(x, out, n); return;
-        case T_Q8_0: quant_q8_0(x, out, n); return;
-        case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: case T_IQ1_M: case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: quant_q8_k(x, out, n); return;
+        case T_Q8_0: case T_MXFP4: quant_q8_0(x, out, n); return;
+        case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: case T_IQ1_M: case T_IQ1_S: case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: quant_q8_k(x, out, n); return;
     }
     die("no input quantization for weight type %u", weight_type);
 }
@@ -481,7 +483,7 @@ static void dot4_iq4_xs(int n, const void *row, const void *const *inputs, float
 // follow ggml-quants.c; IQ1_M's grid values are -1, 0 or 1 shifted by +-1/8, kept here as 8 g +- 1.
 //
 
-enum { LOW_BYTES_IQ1_M = 56, LOW_BYTES_IQ2_XXS = 66, LOW_BYTES_IQ2_XS = 74, LOW_BYTES_IQ2_S = 82, LOW_BYTES_IQ3_XXS = 98 };
+enum { LOW_BYTES_IQ1_S = 50, LOW_BYTES_IQ1_M = 56, LOW_BYTES_IQ2_XXS = 66, LOW_BYTES_IQ2_XS = 74, LOW_BYTES_IQ2_S = 82, LOW_BYTES_IQ3_XXS = 98 };
 
 // The value of one unit of (scale * int8 weight) of a block.
 static inline __attribute__((always_inline)) float low_factor(uint32_t type, const uint8_t *blk) {
@@ -550,6 +552,17 @@ static inline __attribute__((always_inline)) __m256i low_values(uint32_t type, c
         *s0 = *s1 = 2 * (int)(aux >> 28) + 1;
         return low_negate(v, low_sign_mask(signs));
     }
+    if (type == T_IQ1_S) { // d[2], qs[32], qh[16] (a 16-bit word per 32 weights: 4 x 3 high index bits, 3-bit scale, delta sign)
+        const uint8_t *q = blk + 2 + 4 * g;
+        uint16_t qh;
+        memcpy(&qh, blk + 34 + 2 * g, 2);
+        const __m256i grid = _mm256_set_epi64x((long long)iq1s_grid[q[3] | (((qh >> 9) & 7) << 8)], (long long)iq1s_grid[q[2] | (((qh >> 6) & 7) << 8)],
+                                               (long long)iq1s_grid[q[1] | (((qh >> 3) & 7) << 8)], (long long)iq1s_grid[q[0] | ((qh & 7) << 8)]);
+        const __m256i delta = _mm256_set1_epi8((qh & 0x8000) ? -1 : 1);
+        const __m256i g2 = _mm256_add_epi8(grid, grid), g4 = _mm256_add_epi8(g2, g2);
+        *s0 = *s1 = 2 * (int)((qh >> 12) & 7) + 1;
+        return _mm256_add_epi8(_mm256_add_epi8(g4, g4), delta);
+    }
     // IQ1_M: qs[32], qh[16] (the high 3 index bits and the sign of the 1/8 shift, a nibble per 8 values), scales[8]
     const uint8_t *q = blk + 4 * g;
     const uint8_t *h = blk + 32 + 2 * g;
@@ -607,6 +620,7 @@ static void low_decode_row(uint32_t type, size_t block_bytes, const void *row, f
         return out;                                                                                                            \
     }                                                                                                                          \
     static void dot4_##name(int n, const void *row, const void *const *inputs, float *out) { low_dot(TYPE, BYTES, n, row, inputs, 4, out); }
+LOW_TYPE(iq1_s, T_IQ1_S, LOW_BYTES_IQ1_S)
 LOW_TYPE(iq1_m, T_IQ1_M, LOW_BYTES_IQ1_M)
 LOW_TYPE(iq2_xxs, T_IQ2_XXS, LOW_BYTES_IQ2_XXS)
 LOW_TYPE(iq2_xs, T_IQ2_XS, LOW_BYTES_IQ2_XS)
@@ -614,11 +628,51 @@ LOW_TYPE(iq2_s, T_IQ2_S, LOW_BYTES_IQ2_S)
 LOW_TYPE(iq3_xxs, T_IQ3_XXS, LOW_BYTES_IQ3_XXS)
 #undef LOW_TYPE
 
+// MXFP4 (32-weight blocks, 17 bytes: E8M0 scale + 16 bytes of split-half E2M1 nibbles), Q8_0 input.
+static const int8_t kvalues_mxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+static inline float e8m0_to_fp32_half(uint8_t x) {
+    const uint32_t bits = x < 2 ? (0x00200000u << x) : ((uint32_t)(x - 1u) << 23);
+    float r;
+    memcpy(&r, &bits, 4);
+    return r;
+}
+
+static inline __attribute__((always_inline)) void mxfp4_dot(int n, const void *row, const void *const *inputs, int n_in, float *out) {
+    const block_mxfp4 *x = row;
+    const int nb = n / 32;
+    const __m128i lut = _mm_loadu_si128((const __m128i *)kvalues_mxfp4);
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int i = 0; i < nb; i++) {
+        const __m128i b = _mm_loadu_si128((const __m128i *)x[i].qs);
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(b, m4));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(b, 4), m4));
+        const __m256i w = _mm256_set_m128i(hi, lo);
+        const float dx = e8m0_to_fp32_half(x[i].e);
+        for (int j = 0; j < n_in; j++) {
+            const block_q8_0 *y = (const block_q8_0 *)inputs[j] + i;
+            const __m256i p = _mm256_dpbssd_epi32(_mm256_setzero_si256(), w, _mm256_loadu_si256((const __m256i *)y->qs));
+            acc[j] = _mm256_fmadd_ps(_mm256_set1_ps(dx * fp16_to_f32(y->d)), _mm256_cvtepi32_ps(p), acc[j]);
+        }
+    }
+    for (int j = 0; j < n_in; j++) out[j] = hsum8(acc[j]);
+}
+
+static float dot_mxfp4(int n, const void *row, const void *input) {
+    float out;
+    mxfp4_dot(n, row, &input, 1, &out);
+    return out;
+}
+static void dot4_mxfp4(int n, const void *row, const void *const *inputs, float *out) { mxfp4_dot(n, row, inputs, 4, out); }
+
 quant_dot4_fn quant_dot4_for(uint32_t weight_type) {
     switch (weight_type) {
         case T_Q8_0: return dot4_q8_0;
+        case T_MXFP4: return dot4_mxfp4;
         case T_IQ3_S: return dot4_iq3_s;
         case T_IQ4_XS: return dot4_iq4_xs;
+        case T_IQ1_S: return dot4_iq1_s;
         case T_IQ1_M: return dot4_iq1_m;
         case T_IQ2_XXS: return dot4_iq2_xxs;
         case T_IQ2_XS: return dot4_iq2_xs;
@@ -842,8 +896,10 @@ quant_dot_fn quant_dot_for(uint32_t weight_type) {
         case T_Q4_K: return dot_q4_k;
         case T_Q5_K: return dot_q5_k;
         case T_Q8_0: return dot_q8_0;
+        case T_MXFP4: return dot_mxfp4;
         case T_IQ3_S: return dot_iq3_s;
         case T_IQ4_XS: return dot_iq4_xs;
+        case T_IQ1_S: return dot_iq1_s;
         case T_IQ1_M: return dot_iq1_m;
         case T_IQ2_XXS: return dot_iq2_xxs;
         case T_IQ2_XS: return dot_iq2_xs;
@@ -906,6 +962,18 @@ void quant_decode_row(uint32_t type, const void *row, float *out, int n) {
             return;
         }
         case T_Q8_0: q8_0_decode_row(row, out, n); return;
+        case T_MXFP4: {
+            const block_mxfp4 *x = row;
+            for (int i = 0; i < n / 32; i++) {
+                const float d = e8m0_to_fp32_half(x[i].e);
+                for (int j = 0; j < 16; j++) {
+                    out[i * 32 + j] = (float)kvalues_mxfp4[x[i].qs[j] & 0x0f] * d;
+                    out[i * 32 + j + 16] = (float)kvalues_mxfp4[x[i].qs[j] >> 4] * d;
+                }
+            }
+            return;
+        }
+        case T_IQ1_S: low_decode_row(T_IQ1_S, LOW_BYTES_IQ1_S, row, out, n); return;
         case T_IQ1_M: low_decode_row(T_IQ1_M, LOW_BYTES_IQ1_M, row, out, n); return;
         case T_IQ2_XXS: low_decode_row(T_IQ2_XXS, LOW_BYTES_IQ2_XXS, row, out, n); return;
         case T_IQ2_XS: low_decode_row(T_IQ2_XS, LOW_BYTES_IQ2_XS, row, out, n); return;

@@ -84,7 +84,20 @@ int main(void) {
     assert(!arch_find("llama") && !arch_find("") && !arch_find("qwen35moe2") && !arch_find("qwen35mo"));
     char list[64];
     arch_list(list, sizeof list);
-    assert(!strcmp(list, "qwen35moe, qwen4exp"));
+    assert(!strcmp(list, "qwen35moe, qwen4exp, nemochonk"));
+
+    const arch_desc *nc = arch_find("nemochonk");
+    assert(nc && nc == &arch_nemochonk && !strcmp(nc->name, "nemochonk"));
+    char nckey[96];
+    assert(!strcmp(arch_key(nc, nckey, sizeof nckey, "moe_latent_size"), "nemochonk.moe_latent_size"));
+    expect_name(nc, 0, ARCH_T_HC_HEAD_READ, "hc_head_read.weight");
+    expect_name(nc, 2, ARCH_T_EXP_PROBS_B, "blk.2.exp_probs_b.bias");
+    expect_name(nc, 2, ARCH_T_IDX_ATTN_Q_B, "blk.2.indexer.attn_q_b.weight");
+    expect_name(nc, 2, ARCH_T_IDX_Q_NORM_B, "blk.2.indexer.q_norm.bias");
+    expect_name(nc, 0, ARCH_T_SSM_A, "blk.0.ssm_a.weight");
+    expect_name(nc, 0, ARCH_T_SSM_GATE, "blk.0.attn_gate.weight");
+    assert(nc->streamed("blk.2.ffn_up_exps.weight") && nc->streamed("token_embd.weight"));
+    assert(!nc->streamed("blk.2.ffn_up_shexp.weight") && !nc->streamed("output.weight"));
 
     // Key prefix.
     char key[96];

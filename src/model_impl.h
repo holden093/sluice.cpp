@@ -21,7 +21,8 @@ typedef struct {
     int max_embd;        // hidden size: at most this (fused rmsnorm+quant row buffer, kernels_misc.cpp)
     int embd_multiple;   // hidden size is a multiple of this (the planar IQ3_S gate/up rows read n_in = hidden size in 512s, kernels.cpp)
     int ff_multiple;     // expert width is a multiple of this (the batch kernels read n_in in 64s, kernels.cpp)
-    int ssm_state;       // DeltaNet state rows/columns (gdn, conv-tile, gated-norm kernels), when the model has recurrent layers
+    int ssm_state;       // DeltaNet key/state columns (gdn, conv-tile, gated-norm kernels), when the model has recurrent layers
+    int ssm_v_dim;       // DeltaNet value/state rows per head (0 means ssm_state: square state)
     int min_conv, max_conv; // conv kernel width
     int shexp_multiple;  // shared expert width is a multiple of this (batch kernels read n_in in 64s, kernels.cpp); checked from the tensor shapes at load
 } gpu_impl;
@@ -106,6 +107,15 @@ typedef struct {
     // Full attention
     matrix wq, wk, wv, wo;
     float *q_norm, *k_norm;
+
+    // nemochonk: static 3-stream residual weights, dense/latent MoE, LayerNorm DSA indexer
+    float *hc_attn_read, *hc_attn_write, *hc_attn_mix;
+    float *hc_ffn_read, *hc_ffn_write, *hc_ffn_mix, *hc_moe_read;
+    float *ffn_norm, *ffn_pre_exp_norm, *ffn_routed_norm, *exp_probs_b;
+    matrix ffn_up, ffn_down, ffn_latent_down, ffn_latent_up;
+    float *idx_q_norm_b, *idx_k_norm_b;
+    matrix idx_proj;
+    int nc_has_ffn, nc_is_moe;
 
     // MoE
     matrix gate_inp, gate_shexp, up_shexp, down_shexp;
@@ -212,6 +222,15 @@ struct model {
     // qwen4exp's MTP head: its own head mixer (nextn.hc_head_*)
     float *mtp_hc_norm;
     matrix mtp_hc_down, mtp_hc_up;
+    // NemoChonk: static 3-stream wide residual, GDP, token-level DSA, shortcut latent MoE, optional companion draft GGUF
+    struct {
+        int enabled, n_stream, n_householder, moe_latent, exp_weights_norm, router_bias_on_logits, idx_top_k;
+        float exp_weights_scale, ln_eps, ssm_decay_min, relu_clamp;
+        int mtp_il;
+    } nc;
+    float *hc_head_read;
+    gguf *draft_g;
+    int draft_fd;
     const struct draft_ops *draft; // the arch's draft ops when drafting is on (mtp), else NULL
     int mtp_past;
     unsigned mtp_epoch; // bumped when the head's sequence starts over (draft reset, checkpoint load, cache fill): the GPU head's reduced-vocabulary counts are cleared by it (src/sycl/mtp_vocab.h)
@@ -306,6 +325,10 @@ typedef struct draft_ops {
 void *model_arena_alloc(model *m, size_t n);
 float *model_load_f32(model *m, const gguf *g, const char *name);          // resident tensors for the draft head's loader
 void model_load_matrix(model *m, const gguf *g, const char *name, matrix *out);
+float *model_load_f32_from(model *m, const gguf *g, int fd_override, const char *name);
+void model_load_matrix_from(model *m, const gguf *g, int fd_override, const char *name, matrix *out);
+void model_nc_load_layers(model *m, const gguf *g, const arch_params *ap, expert_layer_spec *specs);
+float *model_nc_forward(struct model *m, const float *emb, int n, int n_output, int n_keep, int pos0);
 void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out);
 void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps);
 void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out);

@@ -74,11 +74,24 @@ const char *tools_root(void) {
 }
 int tools_max_calls(void) { return g_max_calls; }
 
+static int tool_is_json(const settings *st) {
+    return st->v[PK_TOOL_FORMAT].str && !strcmp(st->v[PK_TOOL_FORMAT].str, "json");
+}
+
 static const int tool_keys[] = {PK_TOOL_SYSTEM_HEAD, PK_TOOL_ITEM_PREFIX, PK_TOOL_SYSTEM_TAIL, PK_TOOL_CALL_OPEN, PK_TOOL_CALL_CLOSE, PK_TOOL_FUNCTION_OPEN, PK_TOOL_FUNCTION_CLOSE,
                                 PK_TOOL_PARAM_OPEN, PK_TOOL_PARAM_CLOSE, PK_TOOL_NAME_END, PK_TOOL_RESPONSE_TURN, PK_TOOL_RESPONSE_OPEN, PK_TOOL_RESPONSE_CLOSE};
 
 static int profile_has_tools(const settings *st) {
     if (!st->v[PK_TOOL_SUPPORTED].str || strcmp(st->v[PK_TOOL_SUPPORTED].str, "on") != 0) return 0;
+    if (tool_is_json(st)) {
+        static const int req_nonnull[] = {PK_TOOL_SYSTEM_HEAD, PK_TOOL_SYSTEM_TAIL};
+        static const int req_nonempty[] = {PK_TOOL_CALL_OPEN, PK_TOOL_ARGS_OPEN, PK_TOOL_RESPONSE_OPEN, PK_TOOL_RESPONSE_CLOSE};
+        for (size_t i = 0; i < sizeof req_nonnull / sizeof *req_nonnull; i++)
+            if (!st->v[req_nonnull[i]].str) return 0;
+        for (size_t i = 0; i < sizeof req_nonempty / sizeof *req_nonempty; i++)
+            if (!st->v[req_nonempty[i]].str || !*st->v[req_nonempty[i]].str) return 0;
+        return 1;
+    }
     for (size_t i = 0; i < sizeof tool_keys / sizeof *tool_keys; i++) {
         const char *s = st->v[tool_keys[i]].str;
         if (!s) return 0;
@@ -149,7 +162,8 @@ char *tools_system_block(const settings *st) {
     sb b = {0};
     sb_str(&b, st->v[PK_TOOL_SYSTEM_HEAD].str);
     for (int i = 0; i < N_DEFS; i++) {
-        sb_str(&b, st->v[PK_TOOL_ITEM_PREFIX].str);
+        if (i > 0 && st->v[PK_TOOL_ITEM_SEP].str) sb_str(&b, st->v[PK_TOOL_ITEM_SEP].str);
+        if (st->v[PK_TOOL_ITEM_PREFIX].str) sb_str(&b, st->v[PK_TOOL_ITEM_PREFIX].str);
         char *j = tool_json(i);
         sb_str(&b, j);
         free(j);
@@ -159,15 +173,17 @@ char *tools_system_block(const settings *st) {
 }
 
 // All the results in one turn (Qwen3.6: a user turn with a <tool_response> block each), or with tool.response_separate = on one turn for each result (Qwen4: the
-// `tool` role): then every result but the last is followed by the turn end (chat.user_suffix) and the next result opens a turn of its own; the caller adds the last one.
+// `tool` role): then every result but the last is followed by the turn end (chat.user_suffix, unless tool.response_suffix = off) and the next result opens a turn of its own; the caller adds the last one.
 char *tools_response_turn(const settings *st, char *const *results, int n) {
     sb b = {0};
     const int separate = st->v[PK_TOOL_RESPONSE_SEPARATE].str && !strcmp(st->v[PK_TOOL_RESPONSE_SEPARATE].str, "on");
-    if (!separate) sb_str(&b, st->v[PK_TOOL_RESPONSE_TURN].str);
+    const int add_suf = !(st->v[PK_TOOL_RESPONSE_SUFFIX].str && !strcmp(st->v[PK_TOOL_RESPONSE_SUFFIX].str, "off"));
+    const char *turn = st->v[PK_TOOL_RESPONSE_TURN].str ? st->v[PK_TOOL_RESPONSE_TURN].str : "";
+    if (!separate) sb_str(&b, turn);
     for (int i = 0; i < n; i++) {
         if (separate) {
-            if (i) sb_str(&b, st->v[PK_USER_SUFFIX].str);
-            sb_str(&b, st->v[PK_TOOL_RESPONSE_TURN].str);
+            if (i && add_suf && st->v[PK_USER_SUFFIX].str) sb_str(&b, st->v[PK_USER_SUFFIX].str);
+            sb_str(&b, turn);
         }
         sb_str(&b, st->v[PK_TOOL_RESPONSE_OPEN].str);
         sb_str(&b, results[i]);
@@ -193,7 +209,8 @@ void tool_call_free(tool_call *c) {
 // ---- the parser
 
 struct tool_parser {
-    char *open, *close, *fopen, *fclose, *popen, *pclose, *name_end;
+    int json;
+    char *open, *close, *fopen, *fclose, *popen, *pclose, *name_end, *args_open;
     char *buf;
     size_t n, cap, sf; // the text so far; where the search for the next call goes on
     int in_open;       // a call opened at open_at and is waiting for its close
@@ -205,13 +222,18 @@ struct tool_parser {
 tool_parser *tool_parser_new(const settings *st) {
     if (!profile_has_tools(st)) return NULL;
     tool_parser *p = xcalloc(1, sizeof *p);
+    p->json = tool_is_json(st);
     p->open = xstrdup(st->v[PK_TOOL_CALL_OPEN].str);
-    p->close = xstrdup(st->v[PK_TOOL_CALL_CLOSE].str);
-    p->fopen = xstrdup(st->v[PK_TOOL_FUNCTION_OPEN].str);
-    p->fclose = xstrdup(st->v[PK_TOOL_FUNCTION_CLOSE].str);
-    p->popen = xstrdup(st->v[PK_TOOL_PARAM_OPEN].str);
-    p->pclose = xstrdup(st->v[PK_TOOL_PARAM_CLOSE].str);
-    p->name_end = xstrdup(st->v[PK_TOOL_NAME_END].str);
+    if (p->json) {
+        p->args_open = xstrdup(st->v[PK_TOOL_ARGS_OPEN].str);
+    } else {
+        p->close = xstrdup(st->v[PK_TOOL_CALL_CLOSE].str);
+        p->fopen = xstrdup(st->v[PK_TOOL_FUNCTION_OPEN].str);
+        p->fclose = xstrdup(st->v[PK_TOOL_FUNCTION_CLOSE].str);
+        p->popen = xstrdup(st->v[PK_TOOL_PARAM_OPEN].str);
+        p->pclose = xstrdup(st->v[PK_TOOL_PARAM_CLOSE].str);
+        p->name_end = xstrdup(st->v[PK_TOOL_NAME_END].str);
+    }
     return p;
 }
 
@@ -228,7 +250,7 @@ void tool_parser_free(tool_parser *p) {
     tool_parser_reset(p);
     free(p->calls);
     free(p->buf);
-    free(p->open); free(p->close); free(p->fopen); free(p->fclose); free(p->popen); free(p->pclose); free(p->name_end);
+    free(p->open); free(p->close); free(p->fopen); free(p->fclose); free(p->popen); free(p->pclose); free(p->name_end); free(p->args_open);
     free(p);
 }
 
@@ -307,7 +329,259 @@ static int in_fence(const char *t, size_t idx) {
     return open;
 }
 
+static int is_func_name_ok(const char *name) {
+    int ok = *name != 0;
+    for (const char *q = name; *q && ok; q++)
+        ok = (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || *q == '_' || *q == '-' || *q == '.';
+    return ok;
+}
+
+static int jws(char ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; }
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int parse_hex4(const char *s, size_t rem, uint32_t *out) {
+    if (rem < 4) return -1;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        const int h = hex_val(s[i]);
+        if (h < 0) return -1;
+        v = (v << 4) | (uint32_t)h;
+    }
+    *out = v;
+    return 0;
+}
+
+static void sb_utf8(sb *b, uint32_t cp) {
+    char tmp[4];
+    if (cp < 0x80) { tmp[0] = (char)cp; sb_add(b, tmp, 1); }
+    else if (cp < 0x800) { tmp[0] = (char)(0xC0 | (cp >> 6)); tmp[1] = (char)(0x80 | (cp & 0x3F)); sb_add(b, tmp, 2); }
+    else if (cp < 0x10000) { tmp[0] = (char)(0xE0 | (cp >> 12)); tmp[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); tmp[2] = (char)(0x80 | (cp & 0x3F)); sb_add(b, tmp, 3); }
+    else { tmp[0] = (char)(0xF0 | (cp >> 18)); tmp[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); tmp[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); tmp[3] = (char)(0x80 | (cp & 0x3F)); sb_add(b, tmp, 4); }
+}
+
+// Parse a JSON string starting at s[*pos] == '"'. Returns malloc'd UTF-8 string or NULL on error.
+static char *parse_jstr(const char *s, size_t n, size_t *pos) {
+    if (*pos >= n || s[*pos] != '"') return NULL;
+    size_t i = *pos + 1;
+    sb b = {0};
+    while (i < n) {
+        const unsigned char ch = (unsigned char)s[i++];
+        if (ch == '"') { *pos = i; return sb_take(&b); }
+        if (ch < 0x20) { free(b.p); return NULL; }
+        if (ch != '\\') { sb_add(&b, (const char *)&ch, 1); continue; }
+        if (i >= n) { free(b.p); return NULL; }
+        const char e = s[i++];
+        if (e == '"' || e == '\\' || e == '/') sb_add(&b, &e, 1);
+        else if (e == 'b') sb_add(&b, "\b", 1);
+        else if (e == 'f') sb_add(&b, "\f", 1);
+        else if (e == 'n') sb_add(&b, "\n", 1);
+        else if (e == 'r') sb_add(&b, "\r", 1);
+        else if (e == 't') sb_add(&b, "\t", 1);
+        else if (e == 'u') {
+            uint32_t cp = 0;
+            if (parse_hex4(s + i, n - i, &cp)) { free(b.p); return NULL; }
+            i += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                uint32_t lo = 0;
+                if (n - i < 6 || s[i] != '\\' || s[i + 1] != 'u' || parse_hex4(s + i + 2, n - i - 2, &lo) || lo < 0xDC00 || lo > 0xDFFF) { free(b.p); return NULL; }
+                i += 6;
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                free(b.p);
+                return NULL;
+            }
+            sb_utf8(&b, cp);
+        } else { free(b.p); return NULL; }
+    }
+    free(b.p);
+    return NULL;
+}
+
+// Parse a non-string JSON value (number, bool, null, nested object/array) as a trimmed raw slice.
+static char *parse_jraw(const char *s, size_t n, size_t *pos) {
+    const size_t start = *pos;
+    if (start >= n) return NULL;
+    if (s[start] == '{' || s[start] == '[') {
+        int depth = 0, in_str = 0, esc = 0;
+        size_t i = start;
+        while (i < n) {
+            const char ch = s[i++];
+            if (in_str) {
+                if (esc) esc = 0;
+                else if (ch == '\\') esc = 1;
+                else if (ch == '"') in_str = 0;
+            } else {
+                if (ch == '"') in_str = 1;
+                else if (ch == '{' || ch == '[') depth++;
+                else if (ch == '}' || ch == ']') {
+                    depth--;
+                    if (depth == 0) { *pos = i; return trimmed(s + start, i - start); }
+                }
+            }
+        }
+        return NULL;
+    }
+    size_t i = start;
+    while (i < n && !jws(s[i]) && s[i] != ',' && s[i] != '}') i++;
+    if (i == start) return NULL;
+    const size_t len = i - start;
+    if (!strncmp(s + start, "true", len) && len == 4) { *pos = i; return dup_n(s + start, len); }
+    if (!strncmp(s + start, "false", len) && len == 5) { *pos = i; return dup_n(s + start, len); }
+    if (!strncmp(s + start, "null", len) && len == 4) { *pos = i; return dup_n(s + start, len); }
+    // Strict JSON number validation: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+    size_t j = start;
+    if (j < i && s[j] == '-') j++;
+    if (j >= i) return NULL;
+    if (s[j] == '0') j++;
+    else if (s[j] >= '1' && s[j] <= '9') { while (j < i && s[j] >= '0' && s[j] <= '9') j++; }
+    else return NULL;
+    if (j < i && s[j] == '.') {
+        j++;
+        if (j >= i || s[j] < '0' || s[j] > '9') return NULL;
+        while (j < i && s[j] >= '0' && s[j] <= '9') j++;
+    }
+    if (j < i && (s[j] == 'e' || s[j] == 'E')) {
+        j++;
+        if (j < i && (s[j] == '+' || s[j] == '-')) j++;
+        if (j >= i || s[j] < '0' || s[j] > '9') return NULL;
+        while (j < i && s[j] >= '0' && s[j] <= '9') j++;
+    }
+    if (j != i) return NULL;
+    *pos = i;
+    return dup_n(s + start, len);
+}
+
+static void parse_json_call(const char *name_raw, size_t name_len, const char *obj, size_t obj_len, tool_call *c) {
+    char *name = trimmed(name_raw, name_len);
+    if (!is_func_name_ok(name)) { fail_call(c, "bad function name '%.60s'", name); free(name); return; }
+    c->name = name;
+    size_t i = 0;
+    while (i < obj_len && jws(obj[i])) i++;
+    if (i >= obj_len || obj[i] != '{') { fail_call(c, "tool arguments must be a JSON object"); return; }
+    i++;
+    while (i < obj_len && jws(obj[i])) i++;
+    if (i < obj_len && obj[i] == '}') {
+        i++;
+        while (i < obj_len && jws(obj[i])) i++;
+        if (i != obj_len) fail_call(c, "trailing data after JSON arguments");
+        return;
+    }
+    for (;;) {
+        while (i < obj_len && jws(obj[i])) i++;
+        char *key = parse_jstr(obj, obj_len, &i);
+        if (!key) { fail_call(c, "invalid JSON argument key"); return; }
+        while (i < obj_len && jws(obj[i])) i++;
+        if (i >= obj_len || obj[i] != ':') { free(key); fail_call(c, "expected ':' after JSON argument key"); return; }
+        i++;
+        while (i < obj_len && jws(obj[i])) i++;
+        char *val = (i < obj_len && obj[i] == '"') ? parse_jstr(obj, obj_len, &i) : parse_jraw(obj, obj_len, &i);
+        if (!val) { free(key); fail_call(c, "invalid JSON argument value"); return; }
+        if (c->n == TOOL_MAX_ARGS) { free(key); free(val); fail_call(c, "more than %d parameters", TOOL_MAX_ARGS); return; }
+        c->k[c->n] = key;
+        c->v[c->n] = val;
+        c->n++;
+        while (i < obj_len && jws(obj[i])) i++;
+        if (i < obj_len && obj[i] == ',') { i++; continue; }
+        if (i < obj_len && obj[i] == '}') {
+            i++;
+            while (i < obj_len && jws(obj[i])) i++;
+            if (i != obj_len) fail_call(c, "trailing data after JSON arguments");
+            return;
+        }
+        fail_call(c, "expected ',' or '}' in JSON arguments");
+        return;
+    }
+}
+
+static void scan_json(tool_parser *p) {
+    const size_t ol = strlen(p->open), al = strlen(p->args_open);
+    for (;;) {
+        if (!p->in_open) {
+            const char *hit = p->sf < p->n ? memmem(p->buf + p->sf, p->n - p->sf, p->open, ol) : NULL;
+            if (!hit) { p->sf = p->n >= ol ? p->n - (ol - 1) : 0; if (p->sf < p->open_at) p->sf = p->open_at; return; }
+            const size_t at = (size_t)(hit - p->buf);
+            if (in_fence(p->buf, at)) { p->sf = at + ol; continue; }
+            p->in_open = 1;
+            p->open_at = at;
+            p->sf = at + ol;
+        }
+        const size_t name_start = p->open_at + ol;
+        const char *ah = memmem(p->buf + name_start, p->n - name_start, p->args_open, al);
+        const char *nh = memmem(p->buf + name_start, p->n - name_start, p->open, ol);
+        if (!ah || (nh && nh < ah)) {
+            if (nh) {
+                const size_t next_open = (size_t)(nh - p->buf);
+                tool_call *c = add_call(p);
+                c->raw = dup_n(p->buf + p->open_at, next_open - p->open_at);
+                c->start = p->open_at;
+                c->end = next_open;
+                fail_call(c, "the call has no %s", p->args_open);
+                p->in_open = 0;
+                p->sf = next_open;
+                p->open_at = next_open;
+                continue;
+            }
+            return;
+        }
+        const size_t args_pos = (size_t)(ah - p->buf);
+        size_t obj_start = args_pos + al;
+        while (obj_start < p->n && jws(p->buf[obj_start])) obj_start++;
+        if (obj_start >= p->n) return;
+        if (p->buf[obj_start] != '{') {
+            const char *nh2 = memmem(p->buf + obj_start, p->n - obj_start, p->open, ol);
+            if (nh2) {
+                const size_t next_open = (size_t)(nh2 - p->buf);
+                tool_call *c = add_call(p);
+                c->raw = dup_n(p->buf + p->open_at, next_open - p->open_at);
+                c->start = p->open_at;
+                c->end = next_open;
+                fail_call(c, "tool arguments must be a JSON object");
+                p->in_open = 0;
+                p->sf = next_open;
+                p->open_at = next_open;
+                continue;
+            }
+            return;
+        }
+        int depth = 0, in_str = 0, esc = 0;
+        size_t i = obj_start, close_idx = 0;
+        int found = 0;
+        while (i < p->n) {
+            const char ch = p->buf[i];
+            if (in_str) {
+                if (esc) esc = 0;
+                else if (ch == '\\') esc = 1;
+                else if (ch == '"') in_str = 0;
+            } else {
+                if (ch == '"') in_str = 1;
+                else if (ch == '{') depth++;
+                else if (ch == '}') {
+                    depth--;
+                    if (depth == 0) { close_idx = i; found = 1; break; }
+                }
+            }
+            i++;
+        }
+        if (!found) return;
+        tool_call *c = add_call(p);
+        c->raw = dup_n(p->buf + p->open_at, close_idx + 1 - p->open_at);
+        c->start = p->open_at;
+        c->end = close_idx + 1;
+        parse_json_call(p->buf + name_start, args_pos - name_start, p->buf + obj_start, close_idx + 1 - obj_start, c);
+        p->in_open = 0;
+        p->sf = close_idx + 1;
+        p->open_at = p->sf;
+    }
+}
+
 static void scan(tool_parser *p) {
+    if (p->json) { scan_json(p); return; }
     const size_t ol = strlen(p->open), cl = strlen(p->close);
     for (;;) {
         if (!p->in_open) {
@@ -355,7 +629,8 @@ void tool_parser_finish(tool_parser *p) {
     c->raw = dup_n(p->buf + p->open_at, p->n - p->open_at);
     c->start = p->open_at;
     c->end = p->n;
-    fail_call(c, "the reply ended inside a tool call (no %s)", p->close);
+    if (p->json) fail_call(c, "the reply ended inside a tool call");
+    else fail_call(c, "the reply ended inside a tool call (no %s)", p->close);
     p->in_open = 0;
 }
 

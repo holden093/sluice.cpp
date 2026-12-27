@@ -33,3 +33,5 @@ uint32_t pretok_utf8_next(const char *s, size_t n, size_t *adv); // invalid byte
 
 extern const pretok_desc pretok_qwen35;
 extern const pretok_desc pretok_qwen4;
+extern const pretok_desc pretok_tekken;
+extern const pretok_desc pretok_tekken_num3;

@@ -18,3 +18,13 @@ Tool calls from the server (H4 parses the same format; its tool_calls deltas are
 ## Qwen4 (Q4.3)
 
 The call syntax of Qwen4 is the one of Qwen3.6. Two things differ. First, `<tool_call>` and `</tool_call>` are control tokens, and a control token decodes to nothing, so the parser would never see them. The profile's `render_tokens` list makes `tokenizer_decode` return their text, and the parser works on that text as before (`tests/test_chat_render.c` feeds it the decoded tokens of a reply, with and without the list). Second, each result is a turn of the `tool` role: `tool.response_separate = on` builds `<|im_start|>tool\n` + result + `\n<|im_end|>\n` for every result, in the order of the calls.
+
+## JSON call format (`tool.format = json`)
+
+When `tool.format = json` (used by `profiles/nemochonk.profile`), `src/tools.c` parses calls of the form `tool.call_open + name + tool.args_open + {json-object}` (for example `[TOOL_CALLS]read_file[ARGS]{"path": "src/a.c", "start_line": 3}`) using a self-contained C11 streaming scanner (`scan_json`, `parse_json_call`, no `yyjson` dependency):
+
+- Back-to-back calls with no separator work cleanly, as do fenced code block suppression (`in_fence`) and `tool_parser_safe`.
+- String values are unescaped (including `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\uXXXX` with surrogate pairs); numbers, booleans, `null`, and nested objects/arrays are stored as their trimmed raw JSON slices.
+- `tool.item_sep` separates consecutive tool definitions in `tools_system_block` and `chat_render_messages`.
+- `tool.response_suffix = off` omits `chat.user_suffix` between and after tool result blocks.
+- `chat.c` (`render_call`, `chat_render_messages`) and `bridge/engine_real.c` (`script_tokens`, forced call prefill) branch on `tool.format = json` while leaving the XML path unchanged. Tested in `tests/test_tools.c` (`test_json_parser`) and `tests/test_chat_render.c` (`nemochonk_profile`).

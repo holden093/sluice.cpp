@@ -36,10 +36,12 @@ extern "C" {
 }
 #include "sycl/gpu_sycl_test.h"
 #include "sycl/kernels_moe_gen.h"
+#include "sycl/kernels_nemochonk.h"
 #include "sycl/sycl_kernels.h"
 #include "sycl/sycl_pack.h" // Q4.10k-d hook G0
 #include "sycl/sycl_guard.h"
 #include "sycl/mtp_vocab.h" // Q4.9f-c-draft hook C6
+#include "sycl/sycl_dev.hpp"
 #include "sycl/sycl_mem.h"
 
 extern "C" int model_gpu_always(const model *m); // src/model.c: no decode falls back to the CPU
@@ -65,6 +67,8 @@ struct Acts {
     // Q4.9f-c-draft hook C1 (m->mtp only): the head's input rows [n][hc][2 * D] and their quantized form, the head mixer's output row and the head's logits (apart from the trunk's, which the draft loop still reads)
     float *mtp_cat, *mtp_qd, *mtp_hout, *mtp_logits;
     int8_t *mtp_q;
+    // nemochonk (m->nc.enabled): indexer and latent MoE scratch
+    float *nc_ik, *nc_iq, *nc_iw, *nc_xln, *nc_lat_in, *nc_lat_out, *nc_routed;
 };
 
 }
@@ -92,6 +96,12 @@ struct gpu {
     // LP-B12 (model_gpu_sparse: on for a context past the dense reach unless SLUICE_GPU_SPARSE=0): the indexer's selection and the attention over the picked cells on the device (src/sycl/lp_sparse.cpp)
     int lp_on;
     lp_scratch *lp;
+    // nemochonk token-level DSA and split-K attention scratch
+    uint8_t *nc_dsa;
+    size_t nc_dsa_bytes;
+    float *nc_scores, *nc_attn_ws;
+    int *nc_cells, *nc_cnt;
+    int nc_dsa_chunk;
     FILE *lp_dump_idx, *lp_dump_scores; // SLUICE_TEST_DUMP_IDX / SLUICE_TEST_DUMP_IDX_SCORES: the device's picks and scores (the formats of the CPU's dumps)
     gpu_q4_stats q4s; // qwen4exp's forward: counters for the tests
     int q4_delay_iters; // SLUICE_TEST_Q4_DELAY_ITERS (tests only)
@@ -250,9 +260,9 @@ static void q4_prof_part(gpu *g, const char *part) {
 static void q4_prof_end(gpu *g, const char *stage, const char *last_part) { q4_prof_mark(g, g->prof_parts ? last_part : stage); }
 static void q4_stage_hook(void *ctx, const char *name) { q4_prof_mark((gpu *)ctx, name); }
 
-// The input format of a weight type (Q4.9b): the pairing of quant_input in src/quant.c. Q8_0 weights read Q8_0 input, the K-quants and IQ types read Q8_K (256-value blocks),
+// The input format of a weight type (Q4.9b): the pairing of quant_input in src/quant.c. Q8_0 and MXFP4 weights read Q8_0 input (32-value blocks), the K-quants and IQ types read Q8_K (256-value blocks),
 // BF16 and F32 weights read the float input (the BF16 kernels round it as the CPU does).
-int in_format(uint32_t wtype) { return wtype == T_F32 || wtype == T_BF16 ? GPU_IN_FLOAT : wtype == T_Q8_0 ? GPU_IN_Q8_0 : GPU_IN_Q8_K; }
+int in_format(uint32_t wtype) { return wtype == T_F32 || wtype == T_BF16 ? GPU_IN_FLOAT : (wtype == T_Q8_0 || wtype == T_MXFP4) ? GPU_IN_Q8_0 : GPU_IN_Q8_K; }
 unsigned fmt_bit(int fmt) { return 1u << fmt; }
 
 // The formats the matrices of one input need (bit per GPU_IN_*); matrices a layer kind does not have (no tensor) count for nothing.
@@ -506,7 +516,7 @@ void repack_hook(void *ctx, int layer, int part, uint8_t *data, size_t bytes) {
 }
 
 // The low-bit expert types of DASLab's GSQ-RCO files (Q4.12k-b2): their prompt kernel is the format-generic one, a decode step's small tiles take the few-member kernel.
-bool lowiq_type(uint32_t t) { return t == T_IQ3_XXS || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ1_M; }
+bool lowiq_type(uint32_t t) { return t == T_IQ3_XXS || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ1_M || t == T_IQ1_S; }
 
 // The generic kernel for an expert matrix of this type and these tiles (n_in the row length): the low-bit types when the tiles are not for the few-member kernel, Q4_K only with SLUICE_GENERIC_EXPERTS=1.
 bool use_generic(const gpu *g, uint32_t type, int n_tiles, int n_in) {
@@ -606,22 +616,26 @@ gpu_scratch_sizes gpu_scratch_lengths(const model *m) {
     return {E, E, E, E + 1, E, E, E};
 }
 
-// Floats a token of each of big1 .. big4: the wider of the attention's query and gate (2 * heads * head_dim) and the DeltaNet's channels.
+// Floats a token of each of big1 .. big4: the wider of the attention's query and gate (2 * heads * head_dim) and the DeltaNet/GDP channels.
 int act_big_width(const model *m) {
-    const int ch = m->ssm_inner + 2 * m->ssm_groups * m->ssm_state, at = m->n_head * 2 * m->head_dim;
+    const int ch = m->nc.enabled
+        ? m->ssm_groups * (m->ssm_state + m->nc.n_householder * (m->ssm_state + (m->ssm_groups ? m->ssm_inner / m->ssm_groups : 0)))
+        : m->ssm_inner + 2 * m->ssm_groups * m->ssm_state;
+    const int at = m->n_head * 2 * m->head_dim;
     return at > ch ? at : ch;
 }
 
-size_t act_layout(const model *m, int FS, size_t off[80]) { // Q4.9f-c-draft hook C1: 80 offsets (the head's buffers made 65)
+size_t act_layout(const model *m, int FS, size_t off[96]) { // Q4.9f-c-draft hook C1 + nemochonk scratch
     size_t at = 0;
     int k = 0;
     const int N = m->n_ubatch, D = m->n_embd, F = m->n_ff, E = m->n_expert, R = m->n_used, HK = m->n_head_kv, HD = m->head_dim;
     const int V = m->ssm_vheads;
+    const int beta_mult = m->nc.enabled ? m->nc.n_householder : 1;
     const int big = act_big_width(m);
 #define TAKE(count, size) (off[k++] = act_take(&at, (size_t)(count) * (size)))
     TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4); TAKE(N * D, 4);                           // cur sa norm attn post
     TAKE(N * big, 4); TAKE(N * big, 4); TAKE(N * big, 4); TAKE(N * big, 4);                                    // big1..4
-    TAKE(N * HK * HD, 4); TAKE(N * HK * HD, 4); TAKE(N * V, 4); TAKE(N * V, 4); TAKE(N * V, 4);                // k v alpha beta gamma
+    TAKE(N * HK * HD, 4); TAKE(N * HK * HD, 4); TAKE(N * V, 4); TAKE(N * V * beta_mult, 4); TAKE(N * V, 4);    // k v alpha beta gamma
     TAKE(N * E, 4); TAKE(N * R, 4); TAKE(N * R, 4);                                              // logits_r ids weights
     TAKE(N * R * F, 4); TAKE(N * R * F, 4); TAKE(N * R * F, 4); TAKE(N * R * D, 4); // gate up hid down
     TAKE(N * FS, 4); TAKE(N * FS, 4); TAKE(N * FS, 4); TAKE(N * D, 4); TAKE(N, 4);                             // sh_gate sh_up sh_hid sh_down sh_g
@@ -642,21 +656,41 @@ size_t act_layout(const model *m, int FS, size_t off[80]) { // Q4.9f-c-draft hoo
             TAKE((size_t)N * hc * 2 * D, 4); TAKE((size_t)N * hc * 2 * D, 1); TAKE((size_t)N * hc * 2 * D / 32, 4); TAKE(D, 4); TAKE(m->n_vocab, 4); // mtp_cat mtp_q mtp_qd mtp_hout mtp_logits
         }
     }
+    if (m->nc.enabled) { // nemochonk: 3-stream residual, indexer, latent MoE, optional companion MTP
+        TAKE((size_t)N * m->nc.n_stream * D, 4);                        // res
+        TAKE((size_t)N * D, 4); TAKE((size_t)N * D, 4);                 // mixed blk
+        TAKE((size_t)N * m->idx_dim, 4);                                // nc_ik
+        TAKE((size_t)N * m->idx_heads * m->idx_dim, 4);                 // nc_iq
+        TAKE((size_t)N * m->idx_heads, 4);                              // nc_iw
+        TAKE((size_t)N * D, 4);                                         // nc_xln
+        TAKE((size_t)N * m->nc.moe_latent, 4);                          // nc_lat_in
+        TAKE((size_t)N * m->nc.moe_latent, 4);                          // nc_lat_out
+        TAKE((size_t)N * D, 4);                                         // nc_routed
+        if (m->mtp) {
+            TAKE((size_t)N * 2 * D, 4); TAKE((size_t)N * 2 * D, 1); TAKE((size_t)N * 2 * D / 32, 4); TAKE(m->n_vocab, 4); // mtp_cat mtp_q mtp_qd mtp_logits
+        }
+    }
     TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *)); TAKE(E, sizeof(void *));                                 // tab_gate tab_up tab_down
     TAKE(N * R + E, 16); TAKE(N * R, 4); TAKE(N * R, 4);                                   // tiles mem_tok mem_row
 #undef TAKE
     return (at + 4095) & ~(size_t)4095;
 }
 
-// The weight types the SYCL matrix kernels read (sk_mm and sk_mm_experts: Q8_0, IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K, F32 and BF16).
+// The weight types the SYCL matrix kernels read (all 15 supported types: F32, BF16, Q8_0, K-quants, IQ types, MXFP4).
 bool type_ok(uint32_t type) {
-    return type == T_F32 || type == T_Q8_0 || type == T_IQ3_S || type == T_IQ4_XS || type == T_Q6_K || type == T_Q4_K || type == T_Q5_K || type == T_BF16;
+    return type == T_F32 || type == T_Q8_0 || type == T_IQ3_S || type == T_IQ4_XS || type == T_Q6_K || type == T_Q4_K || type == T_Q5_K || type == T_BF16 ||
+           type == T_IQ3_XXS || type == T_IQ2_XXS || type == T_IQ2_XS || type == T_IQ2_S || type == T_IQ1_M || type == T_IQ1_S || type == T_MXFP4;
 }
 // The routed experts run on kernels whose input is Q8_K (the gate and up share one quantization, the down reads the quantized hidden): IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K and the low-bit types (lowiq_type).
-// Q8_0 experts (the Q8_0 Qwen4 files) are CPU-only; BF16, F32 and F16 experts take a float input the expert path does not make. Gate and up must be one type.
+// For 2-part non-gated MoE (gate == UINT32_MAX, NemoChonk — note T_F32 is 0!), up and down may be any type supported by type_ok (including MXFP4, Q8_0, BF16, F32).
+// For 3-part gated MoE (gate != UINT32_MAX, Qwen3.5/Qwen4), Q8_0, BF16, F32 and F16 experts stay refused and gate and up must be one type.
 const char *expert_refusal(uint32_t gate, uint32_t up, uint32_t down) {
+    if (gate == UINT32_MAX) {
+        if (!type_ok(up) || !type_ok(down)) return "the GPU runs 2-part routed experts of supported SYCL types only (not F16 or IQ4_NL)";
+        return nullptr;
+    }
     auto ok = [](uint32_t t) { return t == T_IQ3_S || t == T_IQ4_XS || t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || lowiq_type(t); };
-    if (!ok(gate) || !ok(up) || !ok(down)) return "the GPU runs routed experts of the types IQ3_S, IQ3_XXS, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q4_K, Q5_K and Q6_K only (not Q8_0, BF16, F32 or F16)";
+    if (!ok(gate) || !ok(up) || !ok(down)) return "the GPU runs routed experts of the types IQ3_S, IQ3_XXS, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, IQ1_S, Q4_K, Q5_K and Q6_K only (not Q8_0, BF16, F32 or F16)";
     if (gate != up) return "the GPU needs the gate and up of a routed expert in one type";
     return nullptr;
 }
@@ -721,7 +755,7 @@ int handoff(gpu *g, int il, int si, int n, int crop) { // il: the physical layer
         const layer *hl = &m->layers[il];
         for (int i = 0; i < n_groups; i++) m->head_used[uniq[i]] = 1; // the statistics' "head experts used", as the CPU head counts them
         for (int i = 0; i < n_groups; i++) {
-            a->tab_gate[i] = hl->mem_gate + (size_t)uniq[i] * hl->expert_bytes_gate;
+            a->tab_gate[i] = hl->mem_gate ? hl->mem_gate + (size_t)uniq[i] * hl->expert_bytes_gate : nullptr;
             a->tab_up[i] = hl->mem_up + (size_t)uniq[i] * hl->expert_bytes_up;
             a->tab_down[i] = hl->mem_down + (size_t)uniq[i] * hl->expert_bytes_down;
         }
@@ -1540,6 +1574,7 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
 
 
 #include "gpu_q4_mtp.inc" // Q4.9f-c-draft hook C4: the MTP head on the GPU (q4_mtp_gpu)
+#include "gpu_nemochonk.inc" // NemoChonk forward pass and companion MTP head on the GPU
 
 // qwen35moe: batches under this many tokens do not prefetch: measured (docs/history/2026-11-gpu/results.md, Phase 10 Step 2). qwen4exp has its own threshold, g->q4_pf_min (below).
 #define PREFETCH_MIN_TOKENS 1024
@@ -1577,6 +1612,7 @@ void gpu_prefetch_layer(model *m, int sj, int tokens) { // sj: a position of the
         cand[k + 1] = v;
     }
     const int ic = m->visit_cache[sj];
+    if (ic < 0) return;
     if (m->gpu->cache_depth[ic] == 0) ec_prefetch(m->caches[ic], m->visit_local[sj], cand, E);
     else ec_prefetch_ahead(m->caches[ic], m->visit_local[sj], cand, E);
 }
@@ -1610,7 +1646,9 @@ void gpu_prefetch_pump(model *m, int si, int n, int n_output) {
     const int NS = m->n_sched;
     for (int sj = si + 1 < 0 ? 0 : si + 1; sj < NS; sj++) {
         if (g->issued[sj]) continue;
-        const int d = g->cache_depth[m->visit_cache[sj]];
+        const int ic = m->visit_cache[sj];
+        if (ic < 0) continue;
+        const int d = g->cache_depth[ic];
         if (sj > si + (d < 1 ? 1 : d)) continue;
         g->issued[sj] = 1;
         if (sj == 0) g->pf0_seq = ++g->seq;
@@ -1630,6 +1668,10 @@ void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_
     if (g->lp) { // the sparse path's scratch is shared memory like the activations, locked when it is made
         *act_alloc += lp_scratch_bytes(g->lp);
         *act_touched += lp_scratch_bytes(g->lp);
+    }
+    if (g->nc_dsa) {
+        *act_alloc += g->nc_dsa_bytes;
+        *act_touched += mem_touched(g->nc_dsa, g->nc_dsa_bytes);
     }
     const model *m = g->m;
     const gpu_scratch_sizes &z = g->sc.sz;
@@ -1675,7 +1717,7 @@ void gpu_sycl_scratch_free(gpu_scratch *s) {
 }
 
 size_t gpu_sycl_act_bytes(const model *m, int fs) {
-    size_t off[80];
+    size_t off[96];
     return act_layout(m, fs, off);
 }
 
@@ -1796,15 +1838,18 @@ static void own_bf16_reserve(const model *m) {
         part = std::max(part, sk_bf16_own_part_bytes(w.n_out, w.n_in, n));
     };
     auto take_layer = [&](const layer &l, int n) { // every matrix field of layer (model_impl.h)
-        for (const matrix *w : {&l.hc_attn_down, &l.hc_attn_up, &l.hc_ffn_down, &l.hc_ffn_up, &l.ple_key, &l.ple_value, &l.idx_q, &l.idx_k, &l.wqkv, &l.wqkv_gate, &l.ssm_beta, &l.ssm_alpha,
-                                &l.ssm_out, &l.wq, &l.wk, &l.wv, &l.wo, &l.gate_inp, &l.gate_shexp, &l.up_shexp, &l.down_shexp, &l.gate_inp_shexp})
+        for (const matrix *w : {&l.hc_attn_down, &l.hc_attn_up, &l.hc_ffn_down, &l.hc_ffn_up, &l.ple_key, &l.ple_value, &l.idx_q, &l.idx_k, &l.idx_proj, &l.wqkv, &l.wqkv_gate, &l.ssm_beta, &l.ssm_alpha,
+                                &l.ssm_out, &l.wq, &l.wk, &l.wv, &l.wo, &l.ffn_up, &l.ffn_down, &l.ffn_latent_down, &l.ffn_latent_up, &l.gate_inp, &l.gate_shexp, &l.up_shexp, &l.down_shexp, &l.gate_inp_shexp})
             take(*w, n);
     };
     for (int il = 0; il < m->n_layer; il++) take_layer(m->layers[il], nb);
     take(m->output, nb);
     take(m->out_hc_down, nb);
     take(m->out_hc_up, nb);
-    if (m->hc && m->mtp && mtp_gpu_usable(m)) {
+    if (m->nc.enabled && m->mtp && nc_mtp_gpu_usable(m)) {
+        take_layer(m->layers[m->head], nb);
+        take(m->eh_proj, nb);
+    } else if (m->hc && m->mtp && mtp_gpu_usable(m)) {
         take_layer(m->layers[m->head], nb);
         take(m->mtp_hc_down, nb);
         take(m->mtp_hc_up, nb);
@@ -1829,6 +1874,30 @@ static gpu *create_impl(model *m) {
     int FS = 0;
     for (int il = 0; il < m->n_layer; il++) {
         const layer *l = &m->layers[il];
+        if (m->nc.enabled) {
+            if (l->recurrent) {
+                check_matrix(&l->wq, "attn_q"); check_matrix(&l->wk, "attn_k"); check_matrix(&l->wv, "attn_v");
+                check_matrix(&l->ssm_out, "ssm_out"); check_matrix(&l->wqkv_gate, "attn_gate");
+                check_matrix(&l->ssm_alpha, "ssm_alpha"); check_matrix(&l->ssm_beta, "ssm_beta");
+            } else {
+                check_matrix(&l->wq, "attn_q"); check_matrix(&l->wk, "attn_k"); check_matrix(&l->wv, "attn_v"); check_matrix(&l->wo, "attn_output");
+                check_matrix(&l->idx_q, "indexer q"); check_matrix(&l->idx_k, "indexer k"); check_matrix(&l->idx_proj, "indexer proj");
+            }
+            if (l->nc_has_ffn) {
+                if (l->nc_is_moe) {
+                    check_matrix(&l->gate_inp, "router");
+                    check_matrix(&l->ffn_latent_down, "ffn_latent_down"); check_matrix(&l->ffn_latent_up, "ffn_latent_up");
+                    check_matrix(&l->up_shexp, "shared expert up"); check_matrix(&l->down_shexp, "shared expert down");
+                    if (l->up_shexp.n_out > FS) FS = l->up_shexp.n_out;
+                    if (const char *why = expert_refusal(UINT32_MAX, l->type_up, l->type_down))
+                        die("--gpu: layer %d: %s (up %u, down %u; use --cpu)", il, why, l->type_up, l->type_down);
+                } else {
+                    check_matrix(&l->ffn_up, "ffn_up"); check_matrix(&l->ffn_down, "ffn_down");
+                    if (l->ffn_up.n_out > FS) FS = l->ffn_up.n_out;
+                }
+            }
+            continue;
+        }
         // the low-bit expert types have no dense kernel (type_ok), only the routed ones: expert_refusal below is their gate
         if (!lowiq_type(l->type_gate)) check_type(l->type_gate, "expert gate");
         if (!lowiq_type(l->type_up)) check_type(l->type_up, "expert up");
@@ -1846,7 +1915,7 @@ static gpu *create_impl(model *m) {
     g->planar = (char *)xcalloc((size_t)m->n_load, 1); // one entry more than the layers where there is an MTP head (its index is n_layer): the head's experts are resident, never repacked, so 0
     {
         const char *pe = getenv("SLUICE_SYCL_PLANAR");
-        int on = pe ? atoi(pe) != 0 : 1;
+        int on = (pe ? atoi(pe) != 0 : 1) && !m->nc.enabled;
         if (on && !model_gpu_always(m)) {
             on = 0;
             fprintf(stderr, "note: --dump-attn decodes on the CPU: IQ3_S expert slots stay in the GGUF layout\n");
@@ -1854,6 +1923,7 @@ static gpu *create_impl(model *m) {
         g->repack = (RepackCtx *)xcalloc((size_t)m->n_caches, sizeof *g->repack);
         std::vector<std::vector<char>> loc((size_t)m->n_caches);
         for (int il = 0; il < m->n_layer; il++) {
+            if (m->layer_cache[il] < 0) continue;
             const layer *l = &m->layers[il];
             std::vector<char> &v = loc[(size_t)m->layer_cache[il]];
             if ((size_t)m->layer_local[il] >= v.size()) v.resize((size_t)m->layer_local[il] + 1, 0);
@@ -1884,7 +1954,7 @@ static gpu *create_impl(model *m) {
     check_matrix(&m->output, "output");
 
     Acts o = {};
-    size_t off[80];
+    size_t off[96];
     int k = 0;
     g->act_bytes = act_layout(m, FS, off);
     g->act = (uint8_t *)map_shared(g->act_bytes);
@@ -1905,6 +1975,11 @@ static gpu *create_impl(model *m) {
         P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(pemb, float); P(pemb2, float); P(idxrope, float);
         if (m->mtp) { P(mtp_cat, float); P(mtp_q, int8_t); P(mtp_qd, float); P(mtp_hout, float); P(mtp_logits, float); } // Q4.9f-c-draft hook C1
     }
+    if (m->nc.enabled) {
+        P(res, float); P(mixed, float); P(blk, float);
+        P(nc_ik, float); P(nc_iq, float); P(nc_iw, float); P(nc_xln, float); P(nc_lat_in, float); P(nc_lat_out, float); P(nc_routed, float);
+        if (m->mtp) { P(mtp_cat, float); P(mtp_q, int8_t); P(mtp_qd, float); P(mtp_logits, float); }
+    }
     P(tab_gate, const void *); P(tab_up, const void *); P(tab_down, const void *);
     P(tiles, uint32_t); P(mem_tok, uint32_t); P(mem_row, uint32_t);
 #undef P
@@ -1914,7 +1989,7 @@ static gpu *create_impl(model *m) {
     g->no_prefetch = getenv("SLUICE_SYCL_NO_PREFETCH") != NULL;
     g->generic_experts = getenv("SLUICE_GENERIC_EXPERTS") && atoi(getenv("SLUICE_GENERIC_EXPERTS")) != 0; // Q4.10k-b-draft: default off
     g->q4_pf_min = Q4_PREFETCH_MIN_DEFAULT;
-    if (m->hc && getenv("SLUICE_Q4_PREFETCH_MIN")) {
+    if (m->hc && !m->nc.enabled && getenv("SLUICE_Q4_PREFETCH_MIN")) {
         // refused, not clamped: a threshold under 2 would make every decode batch (one token) read ahead and switch the quota on
         const char *v = getenv("SLUICE_Q4_PREFETCH_MIN");
         char *end = NULL;
@@ -1949,7 +2024,30 @@ static gpu *create_impl(model *m) {
             fprintf(stderr, "gpu         sparse attention on the device (a context past %d tokens): selection and list-attention scratch %.1f MiB, %d tokens a chunk at most\n", (int)(m->idx_compress * m->idx_top_blocks + m->idx_compress - 1), (double)lp_scratch_bytes(g->lp) / (1 << 20), cap);
         }
     }
-    if (m->hc && m->mtp) fprintf(stderr, "gpu         MTP head on the %s\n", mtp_gpu_usable(m) ? "GPU" : mtp_gpu_on() ? "CPU (the GPU kernels do not take its weight types)" : "CPU (SLUICE_Q4_MTP_GPU=0)");
+    if (m->nc.enabled) {
+        const int top_k = m->nc.idx_top_k > 0 ? m->nc.idx_top_k : 2048;
+        const size_t budget = (size_t)32 << 20;
+        const size_t row_bytes = (size_t)m->n_ctx * sizeof(float);
+        int chunk = row_bytes ? (int)(budget / row_bytes) : 1;
+        if (chunk < 1) chunk = 1;
+        if (chunk > m->n_ubatch) chunk = m->n_ubatch;
+        g->nc_dsa_chunk = chunk;
+        size_t at = 0;
+        const size_t o_sc = act_take(&at, (size_t)chunk * row_bytes);
+        const size_t o_cl = act_take(&at, (size_t)m->n_ubatch * (size_t)top_k * sizeof(int));
+        const size_t o_cn = act_take(&at, (size_t)m->n_ubatch * sizeof(int));
+        const int max_len = m->n_ctx > top_k ? m->n_ctx : top_k;
+        const size_t wsb = sk_nc_attn_ws_bytes(m->n_ubatch, max_len);
+        const size_t o_ws = act_take(&at, wsb);
+        g->nc_dsa_bytes = (at + 4095) & ~(size_t)4095;
+        g->nc_dsa = (uint8_t *)map_shared(g->nc_dsa_bytes);
+        g->nc_scores = (float *)(g->nc_dsa + o_sc);
+        g->nc_cells = (int *)(g->nc_dsa + o_cl);
+        g->nc_cnt = (int *)(g->nc_dsa + o_cn);
+        g->nc_attn_ws = wsb ? (float *)(g->nc_dsa + o_ws) : nullptr;
+    }
+    if (m->nc.enabled && m->mtp) fprintf(stderr, "gpu         MTP head on the %s\n", nc_mtp_gpu_usable(m) ? "GPU" : nc_mtp_gpu_on() ? "CPU (the GPU kernels do not take its weight types)" : "CPU (SLUICE_NC_MTP_GPU=0)");
+    else if (m->hc && m->mtp) fprintf(stderr, "gpu         MTP head on the %s\n", mtp_gpu_usable(m) ? "GPU" : mtp_gpu_on() ? "CPU (the GPU kernels do not take its weight types)" : "CPU (SLUICE_Q4_MTP_GPU=0)");
     if (sk_bf16_own_on()) own_bf16_reserve(m); // KO-BF16-TUNE F1; on by default since KO-BF16-SWITCH W1 (off with SLUICE_BF16_OWN=0)
     fprintf(stderr, "gpu         %s (SYCL), %.2f GiB activations, handoff: %s\n", sy_device_name(), (double)g->act_bytes / (1 << 30), g->drain ? "shared expert before the wait" : "shared expert after the handoff");
     g_gpu_live.fetch_add(1, std::memory_order_relaxed);
@@ -1979,6 +2077,7 @@ void gpu_destroy(gpu *g) {
     if (g->lp_dump_scores) fclose(g->lp_dump_scores);
     if (g->steer_dev) unmap_shared(g->steer_dev, g->steer_dev_bytes);
     unmap_shared(g->act, g->act_bytes);
+    if (g->nc_dsa) unmap_shared(g->nc_dsa, g->nc_dsa_bytes);
     for (int ic = 0; ic < g->m->n_caches; ic++)
         if (g->repack[ic].planar) {
             ec_set_repack(g->m->caches[ic], NULL, NULL); // dies if the cache read experts: the hook is off before its context is freed
@@ -2062,10 +2161,19 @@ int gpu_sycl_q4_mtp_subset(const model *m, int *ids, int cap) {
     for (int i = 0; i < k; i++) ids[i] = v.ids[(size_t)i];
     return k;
 }
+int gpu_nc_mtp(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
+    try {
+        return nc_mtp_gpu(m, tokens, h_in, n, h_out, logits);
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
+    return 0;
+}
 // A sycl::exception from any submit or wait of the decode ends the run with one error naming the kernel and the memory state (sycl_guard.h).
 void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     try {
-        if (m->hc) q4_decode(m, tokens, n, n_output);
+        if (m->nc.enabled) nc_decode(m, tokens, n, n_output);
+        else if (m->hc) q4_decode(m, tokens, n, n_output);
         else decode_rows_impl(m, tokens, n, n_output);
     } catch (const sycl::exception &e) {
         sk_fail(e.what(), "");

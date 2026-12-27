@@ -827,12 +827,12 @@ static int *script_tokens(const engine *e, const settings *st, const char *t, si
         char p[16];
         if (tokenizer_decode(e->o.tk, i, p, sizeof p) == 1 && byte_tok[(unsigned char)p[0]] < 0) byte_tok[(unsigned char)p[0]] = i;
     }
-    const char *tag[3] = {st->v[PK_THINK_CLOSE].str, st->v[PK_TOOL_CALL_OPEN].str, st->v[PK_TOOL_CALL_CLOSE].str};
+    const char *tag[4] = {st->v[PK_THINK_CLOSE].str, st->v[PK_TOOL_CALL_OPEN].str, st->v[PK_TOOL_CALL_CLOSE].str, st->v[PK_TOOL_ARGS_OPEN].str};
     int *out = xmalloc((n + 1) * sizeof *out), m = 0;
     for (size_t i = 0; i < n;) {
         int id = -1;
         size_t len = 1;
-        for (int k = 0; k < 3 && id < 0; k++) {
+        for (int k = 0; k < 4 && id < 0; k++) {
             const size_t l = tag[k] ? strlen(tag[k]) : 0;
             if (l && l <= n - i && !memcmp(t + i, tag[k], l) && (id = tokenizer_lookup(e->o.tk, tag[k])) >= 0) len = l;
         }
@@ -1105,13 +1105,21 @@ static void run_turn(engine *e, const engine_request *r) {
     if (r->tools_json && *r->tools_json && r->tool_choice != ENG_TOOL_NONE && (g.tp = tool_parser_new(&st))) g.tools = yyjson_read(r->tools_json, strlen(r->tools_json), 0);
     { // the text that the answer already begins with: a forced call's opener (as chat_render_messages writes it) and the prefill. The client does not get it back.
         if (forced && g.tp) {
+            const int json_tools = st.v[PK_TOOL_FORMAT].str && !strcmp(st.v[PK_TOOL_FORMAT].str, "json");
             gen_bytes(&g, st.v[PK_TOOL_CALL_OPEN].str, strlen(st.v[PK_TOOL_CALL_OPEN].str));
-            gen_bytes(&g, "\n", 1);
-            gen_bytes(&g, st.v[PK_TOOL_FUNCTION_OPEN].str, strlen(st.v[PK_TOOL_FUNCTION_OPEN].str));
-            if (r->tool_choice == ENG_TOOL_NAMED) {
-                gen_bytes(&g, r->tool_name, strlen(r->tool_name));
-                gen_bytes(&g, st.v[PK_TOOL_NAME_END].str, strlen(st.v[PK_TOOL_NAME_END].str));
+            if (json_tools) {
+                if (r->tool_choice == ENG_TOOL_NAMED) {
+                    gen_bytes(&g, r->tool_name, strlen(r->tool_name));
+                    gen_bytes(&g, st.v[PK_TOOL_ARGS_OPEN].str, strlen(st.v[PK_TOOL_ARGS_OPEN].str));
+                }
+            } else {
                 gen_bytes(&g, "\n", 1);
+                gen_bytes(&g, st.v[PK_TOOL_FUNCTION_OPEN].str, strlen(st.v[PK_TOOL_FUNCTION_OPEN].str));
+                if (r->tool_choice == ENG_TOOL_NAMED) {
+                    gen_bytes(&g, r->tool_name, strlen(r->tool_name));
+                    gen_bytes(&g, st.v[PK_TOOL_NAME_END].str, strlen(st.v[PK_TOOL_NAME_END].str));
+                    gen_bytes(&g, "\n", 1);
+                }
             }
         }
         if (r->prefill && !g.in_think) gen_bytes(&g, r->prefill, strlen(r->prefill));

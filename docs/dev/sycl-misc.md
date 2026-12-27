@@ -42,6 +42,21 @@ Tests: `tests/test_sycl_ple.cpp` (`sycl_ple_q4`, `sycl_ple_antirez`; [testing.md
 
 Harness cases for every kernel and layout in `check_y3a` (`SYCL_CHECK_Y3A_ONLY=1` skips Y1/Y2, `SYCL_CHECK_CASE=text` filters by kernel name); time with `tools/sycl/y3a_clock_timing.py` (per clock state), mutate with `tools/sycl/y3a_mutate.py`.
 
+## NemoChonk elementwise, residual, routing, and GDP kernels (`kernels_nemochonk.cpp`)
+
+`src/sycl/kernels_nemochonk.cpp` (header `src/sycl/kernels_nemochonk.h`) implements the non-attention device kernels for NemoChonk (`nemochonk`), sharing `sk_queue()`, `sk_enter`/`sk_guard`, compensated float sums, `exp_acc`, `exp_poly`, `silu_poly`, `sigmoid_acc`, and bit-exact Q8_0 / Q8_K quantization (with `T_MXFP4` paired to Q8_0, float types skipping quantization):
+
+- `sk_nc_hc_read_norm`: weighted 3-stream residual read + RMSNorm (`E <= 3072`) + optional fused Q8_0/Q8_K quant.
+- `sk_nc_hc_write`: in-place 3-stream `mix[3][3]` + `w_write[3] * update`.
+- `sk_nc_layernorm`: LayerNorm with weight and bias (`dim <= 3072`, compensated mean/variance, in-place allowed) + optional fused quant.
+- `sk_nc_relu_sqr_clamp` / `sk_nc_relu_sqr_clamp_quant`: non-gated `(max(0, limit * tanh(x / limit)))^2` + optional fused Q8_0/Q8_K quant (zero SLM, 256-value blocks).
+- `sk_nc_route`: sigmoid top-K router (`n_expert <= 512`, `K <= 16`, one 16-lane sub-group per token, lowest ID breaks ties, score- or logit-space bias, unbiased gather, optional renorm + scale).
+- `sk_nc_combine_norm`: latent weighted combine + RMSNorm (`d_lat <= 3072`) + optional fused quant.
+- `sk_nc_eh_concat`: MTP `concat(RMSNorm(e, enorm), RMSNorm(h, hnorm))` + optional `sk_quant_q8_0`/`sk_quant_q8_k`.
+- `sk_nc_gdp_conv_silu_l2`, `sk_nc_gdp_decay`, `sk_nc_gdp_update`, `sk_nc_gdp_gate_norm`: rectangular `[h][v][d]` (`d = 128`, `v = 64`) 3-step rank-1 Gated DeltaNet pipeline (decay on step 0 only, query read after step `r - 1` only, rollback snapshots into `conv_snap` / `dn_snap`, per-head unweighted RMSNorm * `ssm_norm` + optional fused quant).
+
+Functional test: `tests/test_sycl_nc_kernels.cpp` (`sycl_nc_kernels`, runs on OpenCL CPU in JIT builds and skips 77 on AOT builds without a GPU).
+
 ## GPU stub for CPU-only builds
 
 `gpu_stub.c` is the GPU backend of a CPU-only build (`-DSLUICE_SYCL=OFF`; the GPU falls back to the CPU with a stderr line); a SYCL build uses `gpu_sycl.cpp` instead.

@@ -39,6 +39,7 @@ static const char usage_text[] =
     "      --lora PATH[:SCALE]     apply a GGUF LoRA adapter at run time (repeatable; default scale 1.0)\n"
     "      --cache-mib N           MiB of the routed expert cache; the restore points come out of it\n"
     "      --draft-max N           speculative decoding with the model's draft head (0: off)\n"
+    "      --draft-model FILE      companion GGUF file holding the MTP draft head\n"
     "      --restore-points-mib N  MiB for the restore points of the conversation (default 512; 0: none)\n"
     "\n"
     "memory, as sluice --tui (docs/runbook/server.md):\n"
@@ -149,6 +150,7 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(k, "--cache-mib")) { opt.open.flag[PK_CACHE_MIB] = (double)number(k, v, 0, 1 << 30); opt.open.given |= 1u << PK_CACHE_MIB; }
         else if (!strcmp(k, "--draft-max")) { opt.open.flag[PK_DRAFT_MAX] = (double)number(k, v, 0, INT_MAX); opt.open.given |= 1u << PK_DRAFT_MAX; }
+        else if (!strcmp(k, "--draft-model")) opt.open.draft_model = v;
         else if (!strcmp(k, "--restore-points-mib")) { const long long n = number(k, v, 0, 1 << 30); opt.open.restore_points_mib = n ? (int)n : -1; }
         else if (!strcmp(k, "--mem-target-gib")) { opt.open.mem_target_gib = fraction(k, v); opt.open.gov_given |= 1u << CK_MEM_TARGET_GIB; }
         else if (!strcmp(k, "--idle-release")) { opt.open.idle_release = fraction(k, v); opt.open.gov_given |= 1u << CK_IDLE_RELEASE; }

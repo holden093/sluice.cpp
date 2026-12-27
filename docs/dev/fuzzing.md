@@ -38,7 +38,7 @@ The input is text. Each input goes through the tokenizer and through both pre-to
 
 - `tokenizer_encode` must return ids that are in range.
 - For valid UTF-8, decoding the ids and joining the pieces must give the input back, byte for byte. (Decode hides control tokens by default, so the harness makes them visible first, with `tokenizer_add_render`.)
-- Each pre-tokenizer alone (`pretok_qwen35` and `pretok_qwen4`) must cut the text into non-empty words that cover it, in order, without a gap or an overlap. For `qwen4` the cover is the text in which each invalid byte has become U+FFFD (`EF BF BD`), as `src/pretok_qwen4.c` says.
+- Each pre-tokenizer alone (`pretok_qwen35`, `pretok_qwen4`, `pretok_tekken` and `pretok_tekken_num3`) must cut the text into non-empty words that cover it, in order, without a gap or an overlap. For `qwen4`, `tekken` and `tekken-num3` the cover is the text in which each invalid byte has become U+FFFD (`EF BF BD`), as `src/pretok_qwen4.c` and `src/pretok_tekken.c` say.
 
 The vocabulary is loaded once, on the first input:
 

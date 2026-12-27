@@ -298,7 +298,7 @@ static void split_cover(const pretok_desc *d, const char *text, size_t size) {
     memset(&c, 0, sizeof c);
     d->split(text, size, on_word, &c);
     bytes want = {0};
-    if (!strcmp(d->name, "qwen4")) {
+    if (!strcmp(d->name, "qwen4") || !strcmp(d->name, "tekken") || !strcmp(d->name, "tekken-num3")) {
         for (size_t i = 0; i < size;) {
             const size_t k = valid_run((const uint8_t *)text + i, size - i);
             if (!k) { put(&want, "\xEF\xBF\xBD", 3); i++; }
@@ -327,6 +327,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     for (int i = 0; i < n_vocabs; i++) round_trip(&vocabs[i], text, size);
     split_cover(pretok_find("qwen35"), text, size);
     split_cover(pretok_find("qwen4"), text, size);
+    split_cover(pretok_find("tekken"), text, size);
+    split_cover(pretok_find("tekken-num3"), text, size);
     free(text);
     return 0;
 }

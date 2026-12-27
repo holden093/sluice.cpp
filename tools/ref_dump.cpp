@@ -66,7 +66,7 @@ static bool on_eval(ggml_tensor *t, bool ask, void *) {
         dump_rows(t, g_experts);
     }
     if (is_named) {
-        if (t->type != GGML_TYPE_F32) { fprintf(stderr, "REF_DUMP_NAMES: %s is not F32, skipped\n", t->name); return true; }
+        if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_I32) { fprintf(stderr, "REF_DUMP_NAMES: %s is not F32 or I32, skipped\n", t->name); return true; }
         const size_t n = dump_rows(t, g_names);
         fprintf(g_names_idx, "%s %lld %lld %lld %lld %zu %llu\n", t->name, (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3], n, (unsigned long long)g_names_off);
         g_names_off += n;

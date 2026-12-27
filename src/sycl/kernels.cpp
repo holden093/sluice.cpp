@@ -110,19 +110,39 @@ struct Sub { uint32_t w[8]; int lo, hi; float d, dm; }; // dm: Q4_K and Q5_K onl
 #include "kernels_lowiq.h" // Q4.12k-b1 (hook 2): LOWIQ<T>, decode_lowiq<T>, lowiq_dev
 #include "two_scale.h"     // Q4.12k-b1 round 3: two_scale_type, two_scale_combine (the batch kernels of the types with a scale per 16 weights)
 
+// Input format shared with Q8_0 (32-element blocks, one scale per sub-block): Q8_0 and MXFP4.
+template <uint32_t T> constexpr bool IN_Q80 = T == T_Q8_0 || T == T_MXFP4;
+inline bool IN_Q80_TYPE(uint32_t t) { return t == T_Q8_0 || t == T_MXFP4; }
+
 // Q4_K and Q5_K weights are d * scale * q - dmin * min (scale and min per 32 values), so a sub-block's term needs the sum of its 32 input values too. Every kernel adds
 // the same expression (kterm), which keeps the bit identities between the kernel families.
 template <uint32_t T> constexpr bool HASMIN = T == T_Q4_K || T == T_Q5_K;
 // A scale per 16 weights (Q6_K, IQ2_XS, IQ2_S, IQ1_M: Sub.lo != Sub.hi): the batch kernels run two matrix steps per sub-block, A with the weights 16..31 zeroed and with 0..15 zeroed,
 // and combine the two sums with two_scale_combine (src/sycl/two_scale.h). Every other type has lo == hi and takes one step.
 template <uint32_t T> constexpr bool TWO_SCALE = two_scale_type(T) != 0;
-static_assert(TWO_SCALE<T_Q6_K> && TWO_SCALE<T_IQ2_XS> && TWO_SCALE<T_IQ2_S> && TWO_SCALE<T_IQ1_M> && !TWO_SCALE<T_IQ3_XXS> && !TWO_SCALE<T_IQ2_XXS> && !TWO_SCALE<T_IQ3_S> && !TWO_SCALE<T_Q4_K>, "two_scale_type");
+static_assert(TWO_SCALE<T_Q6_K> && TWO_SCALE<T_IQ2_XS> && TWO_SCALE<T_IQ2_S> && TWO_SCALE<T_IQ1_M> && !TWO_SCALE<T_IQ3_XXS> && !TWO_SCALE<T_IQ2_XXS> && !TWO_SCALE<T_IQ3_S> && !TWO_SCALE<T_IQ1_S> && !TWO_SCALE<T_MXFP4> && !TWO_SCALE<T_Q4_K>, "two_scale_type");
 inline float kterm(float d, float dm, float dx, int v, int xs) { return (d * dx) * static_cast<float>(v) - (dm * dx) * static_cast<float>(xs); }
 
 template <uint32_t T> inline Sub decode(const uint8_t *row, uint32_t sb, const uint32_t *grid) {
     Sub r;
     if constexpr (LOWIQ<T>) { // Q4.12k-b1 (hook 3)
         r = decode_lowiq<T>(row, sb, grid);
+    } else if constexpr (T == T_MXFP4) {
+        static constexpr int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const uint8_t *mb = row + static_cast<size_t>(sb) * 17;
+        for (uint32_t i = 0; i < 4; i++) {
+            uint32_t lo = 0, hi = 0;
+            for (uint32_t k = 0; k < 4; k++) {
+                const uint8_t q = mb[1 + i * 4 + k];
+                lo |= (static_cast<uint32_t>(static_cast<uint8_t>(kv[q & 0x0fu]))) << (8 * k);
+                hi |= (static_cast<uint32_t>(static_cast<uint8_t>(kv[q >> 4]))) << (8 * k);
+            }
+            r.w[i] = lo;
+            r.w[4 + i] = hi;
+        }
+        r.d = qd_e8m0_half(mb[0]);
+        r.lo = r.hi = 1;
+        r.dm = 0.0f;
     } else if constexpr (T == T_Q8_0) {
         // 34-byte blocks: an even block starts on a word, an odd one 2 bytes into one. Rows are word aligned
         // (n_in % 64 == 0), so 9 word loads cover a block either way.
@@ -257,7 +277,7 @@ typedef void (*MvFn)(const MvArgs &);
 // Quantized weights on quantized input. A sub-group of SGS lanes takes R weight rows; lane i handles sub-blocks
 // i, i + SGS, ...; SPW sub-groups make a work-group. The lanes' sums are added with a sub-group reduction.
 template <uint32_t T, int R, int SGS, int SPW> void mv_quant(const MvArgs &a) {
-    constexpr uint32_t xblk = T == T_Q8_0 ? 32 : 256;
+    constexpr uint32_t xblk = IN_Q80<T> ? 32 : 256;
     const size_t groups = (static_cast<size_t>(a.n_rows) + R * SPW - 1) / (R * SPW);
     const uint8_t *w = a.w;
     const size_t row_bytes = a.row_bytes;
@@ -417,7 +437,7 @@ int mvn_slice(int n, size_t row_groups, int NI) {
 }
 
 template <uint32_t T, int R, int SGS, int SPW, int NI> void mvn_quant(const MvnArgs &a) {
-    constexpr uint32_t xblk = T == T_Q8_0 ? 32 : 256;
+    constexpr uint32_t xblk = IN_Q80<T> ? 32 : 256;
     const size_t groups = (static_cast<size_t>(a.n_rows) + R * SPW - 1) / (R * SPW);
     const uint8_t *w = a.w;
     const size_t row_bytes = a.row_bytes;
@@ -533,11 +553,21 @@ struct Variant { const char *name; MvFn fn; };
     {"r1 sg16", mv_quant<T, 1, 16, 4>}, {"r2 sg16", mv_quant<T, 2, 16, 4>}, {"r4 sg16", mv_quant<T, 4, 16, 4>}, \
     {"r1 sg32", mv_quant<T, 1, 32, 2>}, {"r2 sg32", mv_quant<T, 2, 32, 2>}
 const Variant v_q8_0[] = {QUANT_VARIANTS(T_Q8_0)};
+const Variant v_mxfp4[] = {QUANT_VARIANTS(T_MXFP4)};
 const Variant v_iq3_s[] = {QUANT_VARIANTS(T_IQ3_S)};
 const Variant v_iq4_xs[] = {QUANT_VARIANTS(T_IQ4_XS)};
 const Variant v_q6_k[] = {QUANT_VARIANTS(T_Q6_K)};
 const Variant v_q4_k[] = {QUANT_VARIANTS(T_Q4_K)};
 const Variant v_q5_k[] = {QUANT_VARIANTS(T_Q5_K)};
+// Dense low-bit IQ (SG16 only to match DEF_LOWIQ and avoid SIMD32 spills/bloat).
+#define LOWIQ_MV_VARIANTS(T) \
+    {"r1 sg16", mv_quant<T, 1, 16, 4>}, {"r2 sg16", mv_quant<T, 2, 16, 4>}, {"r4 sg16", mv_quant<T, 4, 16, 4>}
+const Variant v_iq3_xxs[] = {LOWIQ_MV_VARIANTS(T_IQ3_XXS)};
+const Variant v_iq2_xxs[] = {LOWIQ_MV_VARIANTS(T_IQ2_XXS)};
+const Variant v_iq2_xs[]  = {LOWIQ_MV_VARIANTS(T_IQ2_XS)};
+const Variant v_iq2_s[]   = {LOWIQ_MV_VARIANTS(T_IQ2_S)};
+const Variant v_iq1_m[]   = {LOWIQ_MV_VARIANTS(T_IQ1_M)};
+const Variant v_iq1_s[]   = {LOWIQ_MV_VARIANTS(T_IQ1_S)};
 const Variant v_bf16[] = {{"A r1 sg16", mv_f32_a<1, 16, 4, true>}, {"A r2 sg16", mv_f32_a<2, 16, 4, true>}, {"A r4 sg16", mv_f32_a<4, 16, 4, true>}};
 const Variant v_f32[] = {
     {"A r1 sg16", mv_f32_a<1, 16, 4>}, {"A r2 sg16", mv_f32_a<2, 16, 4>}, {"A r4 sg16", mv_f32_a<4, 16, 4>},
@@ -548,17 +578,24 @@ const Variant v_f32[] = {
 // Default layout per type (index into the table), the fastest measured (results.md, SYCL Y1). BF16 (Q4.10b): A r1 sg16, one row a sub-group: it reads the weights of Qwen4's matrices at 82 to 100
 // GB/s where A r2 sg16 (the earlier default) read 66 to 89 (docs/roadmap/epic-evidence/Q4/10b-a/numbers.md). The layouts give the same result in every bit (a row's summation order is fixed by
 // the lane mapping over the sub-blocks and the sub-group's reduction, not by how many rows a sub-group takes), so no result changes and the multi-input path keeps every input equal to sk_mv.
-constexpr int DEF_Q8_0 = 3, DEF_IQ3_S = 3, DEF_IQ4_XS = 2, DEF_Q6_K = 2, DEF_F32 = 1, DEF_Q4_K = 2, DEF_Q5_K = 2, DEF_BF16 = 0;
+constexpr int DEF_Q8_0 = 3, DEF_MXFP4 = 3, DEF_IQ3_S = 3, DEF_IQ4_XS = 2, DEF_Q6_K = 2, DEF_F32 = 1, DEF_Q4_K = 2, DEF_Q5_K = 2, DEF_BF16 = 0, DEF_LOWIQ = 2;
 
 const Variant *table(uint32_t type, int *n, int *def) {
     switch (type) {
         case T_F32: *n = sizeof v_f32 / sizeof *v_f32; *def = DEF_F32; return v_f32;
         case T_Q8_0: *n = sizeof v_q8_0 / sizeof *v_q8_0; *def = DEF_Q8_0; return v_q8_0;
+        case T_MXFP4: *n = sizeof v_mxfp4 / sizeof *v_mxfp4; *def = DEF_MXFP4; return v_mxfp4;
         case T_IQ3_S: *n = sizeof v_iq3_s / sizeof *v_iq3_s; *def = DEF_IQ3_S; return v_iq3_s;
         case T_IQ4_XS: *n = sizeof v_iq4_xs / sizeof *v_iq4_xs; *def = DEF_IQ4_XS; return v_iq4_xs;
         case T_Q6_K: *n = sizeof v_q6_k / sizeof *v_q6_k; *def = DEF_Q6_K; return v_q6_k;
         case T_Q4_K: *n = sizeof v_q4_k / sizeof *v_q4_k; *def = DEF_Q4_K; return v_q4_k;
         case T_Q5_K: *n = sizeof v_q5_k / sizeof *v_q5_k; *def = DEF_Q5_K; return v_q5_k;
+        case T_IQ3_XXS: *n = sizeof v_iq3_xxs / sizeof *v_iq3_xxs; *def = DEF_LOWIQ; return v_iq3_xxs;
+        case T_IQ2_XXS: *n = sizeof v_iq2_xxs / sizeof *v_iq2_xxs; *def = DEF_LOWIQ; return v_iq2_xxs;
+        case T_IQ2_XS: *n = sizeof v_iq2_xs / sizeof *v_iq2_xs; *def = DEF_LOWIQ; return v_iq2_xs;
+        case T_IQ2_S: *n = sizeof v_iq2_s / sizeof *v_iq2_s; *def = DEF_LOWIQ; return v_iq2_s;
+        case T_IQ1_M: *n = sizeof v_iq1_m / sizeof *v_iq1_m; *def = DEF_LOWIQ; return v_iq1_m;
+        case T_IQ1_S: *n = sizeof v_iq1_s / sizeof *v_iq1_s; *def = DEF_LOWIQ; return v_iq1_s;
         case T_BF16: *n = sizeof v_bf16 / sizeof *v_bf16; *def = DEF_BF16; return v_bf16;
     }
     die("sycl kernels: no matrix kernel for weight type %u", type);
@@ -641,7 +678,7 @@ __attribute__((always_inline)) inline void store8(float *yp, WI &wa, uint32_t ro
 // 512-byte B operand ([k / 4][member][4 bytes], VNNI) and the 16 members' scales. Members beyond the count are zero.
 void pack_inputs(uint32_t type, const MmArgs &a, uint32_t n_tiles, int nb) {
     const uint32_t subs = a.n_in / 32, n_in = a.n_in, n = a.n;
-    const uint32_t dsub = type == T_Q8_0 ? 1 : 8; // sub-blocks per input scale
+    const uint32_t dsub = IN_Q80_TYPE(type) ? 1 : 8; // sub-blocks per input scale
     const int8_t *q = a.q;
     const float *d = a.d;
     const uint32_t *tiles = a.tiles, *in_idx = a.in_idx;
@@ -684,7 +721,7 @@ void pack_inputs(uint32_t type, const MmArgs &a, uint32_t n_tiles, int nb) {
 // 32-value sub-block: its s32 tile is scaled before it joins the float accumulator. The types with a scale per 16 weights
 // (TWO_SCALE: Q6_K, IQ2_XS, IQ2_S, IQ1_M) run two steps, A with the first or the second 16 values zeroed, and combine the two sums with their two scales (two_scale_combine).
 template <uint32_t T, int TM, int TN, int KB, int WR, int WC, int MAP = 0, int PF = 0> void mm_quant(const MmArgs &a, uint32_t n_tiles) {
-    constexpr bool TWO = TWO_SCALE<T>, Q80 = T == T_Q8_0;
+    constexpr bool TWO = TWO_SCALE<T>, Q80 = IN_Q80<T>;
     constexpr int CSPT = 4 / TN, RR = 8 * TM, NA = TWO ? 2 : 1, SCN = KB * RR, WSW = NA * SCN * 8, WGC = WR * WC;
     static_assert(4 % TN == 0, "a tile is 4 blocks of 16 members");
     const uint32_t n_cs = n_tiles * CSPT;
@@ -832,7 +869,7 @@ template <uint32_t T, int TM, int TN, int KB, int WR, int WC, int MAP = 0, int P
 // others return. Every output column still sums its 32-value sub-blocks in the same order, so a row does not depend on how the
 // members were split into tiles. With table2 set the launch has twice the row groups: the second half runs the second table into y2.
 template <uint32_t T, int NT, bool SINGLE_ONLY = false, int GRF = (NT == 1 ? 0 : 256)> void mm_expert(const MmArgs &a, uint32_t n_tiles) {
-    constexpr bool TWO = TWO_SCALE<T>, Q80 = T == T_Q8_0;
+    constexpr bool TWO = TWO_SCALE<T>, Q80 = IN_Q80<T>;
     constexpr int TN = 4, KB = 4, WR = 16, RR = 8, NA = TWO ? 2 : 1, SCN = KB * RR, WSW = NA * SCN * 8;
     const uint32_t n_rg = (a.n_rows + RR - 1) / RR, n_wgr = (n_rg + WR - 1) / WR, sets = a.table2 ? 2 : 1;
     const MmArgs ar = a;
@@ -995,7 +1032,7 @@ template <uint32_t T, int NT, bool SINGLE_ONLY = false, int GRF = (NT == 1 ? 0 :
 // decoded once per chain of 4 tiles instead of once per tile. Handles the chains of experts with more than one tile
 // (mm_expert<T, 1, true> takes the others); a dense call (no tiles) is left to it. Same per-column math as mm_expert.
 template <uint32_t T, int KB> void mm_expert_shared(const MmArgs &a, uint32_t n_tiles) {
-    constexpr bool TWO = TWO_SCALE<T>, Q80 = T == T_Q8_0;
+    constexpr bool TWO = TWO_SCALE<T>, Q80 = IN_Q80<T>;
     constexpr int RGS = 4, NTS = 4, TN = 4, RR = 8, NA = TWO ? 2 : 1, SCN = KB * RR, WSW = NA * SCN * 8, WG = RGS * NTS * 16;
     static_assert(RGS * SCN == 256, "one decode item a thread");
     if (!a.tiles) return;
@@ -1149,7 +1186,7 @@ template <uint32_t T> void mm_expert_hybrid(const MmArgs &a, uint32_t n_tiles) {
 // do not depend on the tile split. MULTI_ONLY: only experts with more than one tile (mm_expert<T, 1, true> takes the others); a dense
 // call (no tiles) is then left to it. Same fused-table support as mm_expert.
 template <uint32_t T, int WR, bool MULTI_ONLY> void mm_expert_down(const MmArgs &a, uint32_t n_tiles) {
-    constexpr bool TWO = TWO_SCALE<T>, Q80 = T == T_Q8_0;
+    constexpr bool TWO = TWO_SCALE<T>, Q80 = IN_Q80<T>;
     constexpr int RR = 8, NA = TWO ? 2 : 1, TN = 4;
     if (MULTI_ONLY && !a.tiles) return;
     const uint32_t subs = a.n_in / 32, SCN = subs * RR;
@@ -1432,7 +1469,7 @@ template <uint32_t T> void decode_weights(const MmArgs &a) {
         const size_t si = ((static_cast<size_t>(grp) * (rows_pad / 8) + row / 8) * subs + sb) * 8 + row % 8;
         ar.wdpre[si] = d.d;
         if constexpr (HASMIN<T>) ar.wmpre[si] = d.dm;
-        if constexpr (T != T_Q8_0) ar.lopre[si] = d.lo;
+        if constexpr (!IN_Q80<T>) ar.lopre[si] = d.lo;
         if constexpr (TWO_SCALE<T>) ar.hipre[si] = d.hi;
     });
 }
@@ -1454,7 +1491,7 @@ struct PreCtx {
 // One sub-block of one sub-group: GUARD false means all TN blocks are live.
 template <uint32_t T, int TM, int TN, bool GUARD>
 __attribute__((always_inline)) inline void pre_step(sycl::sub_group sg, jm_cf (&acc)[TM][TN], const PreCtx &c, uint32_t sb) {
-    constexpr bool TWO = TWO_SCALE<T>, Q80 = T == T_Q8_0;
+    constexpr bool TWO = TWO_SCALE<T>, Q80 = IN_Q80<T>;
     constexpr int NB = TWO ? 2 : 1;
     jm_a am[TM];
     for (int i = 0; i < TM; i++)
@@ -1680,7 +1717,7 @@ constexpr int MVX_SGW = 4; // sub-groups a work-group
 #define MVX_ROWS 4 // rows a sub-group takes (measured: 2 and 8 were slower, 16 slower still; results.md SYCL Y5d)
 #endif
 template <uint32_t T, int NI, int R> void mv_experts(const MmArgs &a, uint32_t n_tiles) {
-    static_assert(T != T_Q8_0 && T != T_F32, "few-member kernel: K and IQ types on Q8_K input");
+    static_assert(T != T_F32, "few-member kernel: quantized types only");
     static_assert(R <= 16, "one lane a row in the sum");
     constexpr uint32_t RWG = R * MVX_SGW, TERMS = R * NI * 16;
     const uint32_t n_wgr = (a.n_rows + RWG - 1) / RWG, sets = a.table2 ? 2 : 1;
@@ -1705,7 +1742,7 @@ template <uint32_t T, int NI, int R> void mv_experts(const MmArgs &a, uint32_t n
             const TileDesc t = tile_of(ar.tiles, ar.n, g);
             const uint8_t *wbase = (set ? ar.table2 : ar.table)[t.group];
             float *const yo = set ? ar.y2 : ar.y;
-            const uint32_t subs = ar.n_in / 32, nsc = ar.n_in / 256, n_in = ar.n_in, n_rows = ar.n_rows;
+            const uint32_t subs = ar.n_in / 32, nsc = ar.n_in / (IN_Q80<T> ? 32 : 256), n_in = ar.n_in, n_rows = ar.n_rows;
             float *P = lp.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * TERMS;
             int *V = lv.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * TERMS;
             const int8_t *xq[NI];
@@ -1728,7 +1765,7 @@ template <uint32_t T, int NI, int R> void mv_experts(const MmArgs &a, uint32_t n
                     if (live && static_cast<uint32_t>(k) < t.count) {
                         const uint32_t *X = reinterpret_cast<const uint32_t *>(xq[k] + static_cast<size_t>(sb) * 32);
                         for (int j = 0; j < 8; j++) xw[k][j] = X[j];
-                        dx[k] = xd[k][sb >> 3];
+                        dx[k] = xd[k][IN_Q80<T> ? sb : (sb >> 3)];
                     } else {
                         for (int j = 0; j < 8; j++) xw[k][j] = 0;
                         dx[k] = 0.0f;
@@ -1797,7 +1834,7 @@ template <uint32_t T, int NI, int R> void mv_experts(const MmArgs &a, uint32_t n
 // Tiles of one member each (the decode) take the one-member kernel.
 using ExpFn = void (*)(const MmArgs &, uint32_t);
 ExpFn mv_experts_pick(uint32_t type, const MmArgs &a, uint32_t n_tiles) {
-    if (!g_experts_mv || !a.tiles || n_tiles == 0 || a.n_in % 256 != 0) return nullptr;
+    if (!g_experts_mv || !a.tiles || n_tiles == 0 || a.n_in % (IN_Q80_TYPE(type) ? 64 : 256) != 0) return nullptr;
     // the decode (8 tiles) and a verify of up to 3 tokens (24); larger batches exceed these limits (at most 9 tokens can fit 24 tiles of 3 members) and keep the joint_matrix kernels; a 2-3 token prompt batch takes this kernel with identical bits
     if (n_tiles > static_cast<uint32_t>(SK_EXP_MV_TILES)) return nullptr;
     uint32_t most = 0;
@@ -1819,6 +1856,8 @@ ExpFn mv_experts_pick(uint32_t type, const MmArgs &a, uint32_t n_tiles) {
         case T_IQ2_XS: return most == 1 ? mv_experts<T_IQ2_XS, 1, MVX_ROWS> : mv_experts<T_IQ2_XS, SK_EXP_MV_MEMBERS, MVX_ROWS>;
         case T_IQ2_S: return most == 1 ? mv_experts<T_IQ2_S, 1, MVX_ROWS> : mv_experts<T_IQ2_S, SK_EXP_MV_MEMBERS, MVX_ROWS>;
         case T_IQ1_M: return most == 1 ? mv_experts<T_IQ1_M, 1, MVX_ROWS> : mv_experts<T_IQ1_M, SK_EXP_MV_MEMBERS, MVX_ROWS>;
+        case T_IQ1_S: return most == 1 ? mv_experts<T_IQ1_S, 1, MVX_ROWS> : mv_experts<T_IQ1_S, SK_EXP_MV_MEMBERS, MVX_ROWS>;
+        case T_MXFP4: return most == 1 ? mv_experts<T_MXFP4, 1, MVX_ROWS> : mv_experts<T_MXFP4, SK_EXP_MV_MEMBERS, MVX_ROWS>;
     }
     return nullptr;
 }
@@ -1868,6 +1907,8 @@ const MmVariant mv_iq2_xxs[] = {MM_QUANT_VARIANTS_K(T_IQ2_XXS)};
 const MmVariant mv_iq2_xs[] = {MM_QUANT_VARIANTS_K(T_IQ2_XS)};
 const MmVariant mv_iq2_s[] = {MM_QUANT_VARIANTS_K(T_IQ2_S)};
 const MmVariant mv_iq1_m[] = {MM_QUANT_VARIANTS_K(T_IQ1_M)};
+const MmVariant mv_iq1_s[] = {MM_QUANT_VARIANTS_K(T_IQ1_S)};
+const MmVariant mv_mxfp4[] = {MM_QUANT_VARIANTS_K(T_MXFP4)};
 // Defaults (index into the tables above): the "pre" kernel for large batches, the "fused" one for small ones. The table's first
 // five entries are "pre", the last three "fused" for every quantized type.
 constexpr int MM_PRE_DEF = 1, MM_FUSED_DEF = 5, MM_FUSED_EXPERT_DEF = 16, MM_DEF_F32 = 0;
@@ -1888,6 +1929,8 @@ const MmVariant *mm_table(uint32_t type, int *n, int *def) {
         case T_IQ2_XS: *n = sizeof mv_iq2_xs / sizeof *mv_iq2_xs; *def = MM_PRE_DEF; return mv_iq2_xs;
         case T_IQ2_S: *n = sizeof mv_iq2_s / sizeof *mv_iq2_s; *def = MM_PRE_DEF; return mv_iq2_s;
         case T_IQ1_M: *n = sizeof mv_iq1_m / sizeof *mv_iq1_m; *def = MM_PRE_DEF; return mv_iq1_m;
+        case T_IQ1_S: *n = sizeof mv_iq1_s / sizeof *mv_iq1_s; *def = MM_PRE_DEF; return mv_iq1_s;
+        case T_MXFP4: *n = sizeof mv_mxfp4 / sizeof *mv_mxfp4; *def = MM_PRE_DEF; return mv_mxfp4;
         case T_BF16: *n = sizeof mv_bf16b / sizeof *mv_bf16b; *def = MM_DEF_BF16; return mv_bf16b;
     }
     die("sycl kernels: no batch kernel for weight type %u", type);
@@ -1919,9 +1962,10 @@ int mm_pick(uint32_t type, uint32_t members_per_matrix, size_t matrix_bytes, uin
 }
 
 // What a row of the batch and routed-expert kernels must be a multiple of. Q6_K (210 bytes a block of 256) and IQ3_S (110) rows are only 2-byte aligned when they hold an
-// odd number of blocks; their decoders use 16-bit loads and ldw2, which read at any even address. Every other quantized decoder loads 32-bit words from the row's start
-// (planar IQ3_S too); their rows are word aligned for any n_in the kernels take.
-inline size_t row_align(uint32_t type_in) { return type_in == T_Q6_K || type_in == T_IQ3_S ? 2 : 4; }
+// odd number of blocks; their decoders use 16-bit loads and ldw2, which read at any even address. LOWIQ_TYPE decoders (qdecode.h) read bytes and all their block sizes are
+// even (50..98 bytes), and MXFP4 blocks are 17 bytes (34 per pair, even for n_in % 64 == 0), so odd-block rows like n_in = 768 (3 * 256) are 2-byte aligned and safe.
+// Every other quantized decoder loads 32-bit words from the row's start (planar IQ3_S too); their rows are word aligned for any n_in the kernels take.
+inline size_t row_align(uint32_t type_in) { return type_in == T_Q6_K || type_in == T_IQ3_S || type_in == T_MXFP4 || LOWIQ_TYPE(type_in) ? 2 : 4; }
 
 // Q4.10k-d hook K3: sk_mm_experts_pk makes the next mm_run take the packed inputs sk_ew_quant_pack wrote (g_pkstage) instead of packing q again; the stage must be exactly what this call reads.
 bool g_pk_active = false;
@@ -1965,7 +2009,7 @@ void mm_guard(uint32_t type, const MmArgs &a, uint32_t n_tiles, bool packed) {
     else if (flt) sk_guard("x", a.x, in_rows * a.n_in * 4);
     else {
         sk_guard("q", a.q, in_rows * a.n_in);
-        sk_guard("d", a.d, in_rows * (a.n_in / 256) * 4);
+        sk_guard("d", a.d, in_rows * (a.n_in / (IN_Q80_TYPE(type) ? 32 : 256)) * 4);
     }
     sk_guard("y", a.y, out_end * 4);
     if (a.y2) sk_guard("y2", a.y2, (a.tiles ? out_end : static_cast<size_t>(a.n) * a.n_rows2) * 4);
@@ -2018,11 +2062,12 @@ void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
             a.apre = static_cast<int8_t *>(scratch(g_ap, static_cast<size_t>(groups) * rows_pad * a.n_in));
             const size_t ns = static_cast<size_t>(groups) * (rows_pad / 8) * subs * 8;
             a.wdpre = static_cast<float *>(scratch(g_wd, ns * 4));
-            a.lopre = type == T_Q8_0 ? nullptr : static_cast<int *>(scratch(g_lo, ns * 4));
+            a.lopre = IN_Q80_TYPE(type) ? nullptr : static_cast<int *>(scratch(g_lo, ns * 4));
             a.hipre = two_scale_type(type) ? static_cast<int *>(scratch(g_hi, ns * 4)) : nullptr;
             a.wmpre = has_min ? static_cast<float *>(scratch(g_wm, ns * 4)) : nullptr;
             switch (type) {
                 case T_Q8_0: decode_weights<T_Q8_0>(a); break;
+                case T_MXFP4: decode_weights<T_MXFP4>(a); break;
                 case T_IQ3_S: if (planar) decode_weights<T_IQ3_S_P>(a); else decode_weights<T_IQ3_S>(a); break;
                 case T_IQ4_XS: decode_weights<T_IQ4_XS>(a); break;
                 case T_Q4_K: decode_weights<T_Q4_K>(a); break;
@@ -2032,6 +2077,7 @@ void mm_run(uint32_t type_in, int v, MmArgs a, uint32_t n_tiles) {
                 case T_IQ2_XS: decode_weights<T_IQ2_XS>(a); break;
                 case T_IQ2_S: decode_weights<T_IQ2_S>(a); break;
                 case T_IQ1_M: decode_weights<T_IQ1_M>(a); break;
+                case T_IQ1_S: decode_weights<T_IQ1_S>(a); break;
                 default: decode_weights<T_Q6_K>(a); break;
             }
         }
@@ -2275,7 +2321,7 @@ static void mv_guard(uint32_t type, const void *w, size_t row_bytes, const float
     if (type == T_F32 || type == T_BF16) sk_guard("x", x, in * 4);
     else {
         sk_guard("q", q, in);
-        sk_guard("d", d, in / 256 * 4);
+        sk_guard("d", d, in / (IN_Q80_TYPE(type) ? 32 : 256) * 4);
     }
     sk_guard("y", y, static_cast<size_t>(n) * n_rows * 4);
 }
@@ -2290,7 +2336,7 @@ void sk_mv_variant(uint32_t type, int v, const void *w, size_t row_bytes, const 
     if (reinterpret_cast<uintptr_t>(wp) % 4 != 0 || row_bytes % 2 != 0) die("sycl kernels: weights are not word aligned");
     if ((type == T_F32 || type == T_BF16) && (reinterpret_cast<uintptr_t>(wp) % 16 != 0 || row_bytes % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0))
         die("sycl kernels: f32 weights or input are not 16-byte aligned");
-    MvArgs a = {wp, row_bytes, x, q, d, y, n_in, n_rows, type == T_IQ3_S ? grid_dev() : nullptr};
+    MvArgs a = {wp, row_bytes, x, q, d, y, n_in, n_rows, type == T_IQ3_S ? grid_dev() : LOWIQ_TYPE(type) ? lowiq_dev(Q()) : nullptr};
     mv_guard(type, wp, row_bytes, x, q, d, y, n_in, n_rows, 1);
     t[v].fn(a);
 }
@@ -2319,12 +2365,13 @@ static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const fl
     if (reinterpret_cast<uintptr_t>(wp) % 4 != 0 || row_bytes % 2 != 0) die("sycl kernels: weights are not word aligned");
     if ((type == T_F32 || type == T_BF16) && (reinterpret_cast<uintptr_t>(wp) % 16 != 0 || row_bytes % 16 != 0 || reinterpret_cast<uintptr_t>(x) % 16 != 0))
         die("sycl kernels: f32 weights or input are not 16-byte aligned");
-    MvnArgs a = {wp, row_bytes, x, q, d, y, n_in, n_rows, n, 0, nullptr};
+    MvnArgs a = {wp, row_bytes, x, q, d, y, n_in, n_rows, n, 0, type == T_IQ3_S ? grid_dev() : LOWIQ_TYPE(type) ? lowiq_dev(Q()) : nullptr};
     mv_guard(type, wp, row_bytes, x, q, d, y, n_in, n_rows, n);
-    // The lane mapping of the defaults of table() (Q8_0 and IQ3_S sg32, IQ4_XS and Q6_K sg16, F32 "A" sg16) fixes each row's summation order; the rows a
+    // The lane mapping of the defaults of table() (Q8_0 and IQ3_S sg32, IQ4_XS, Q6_K, Q4_K, Q5_K and low-bit IQ sg16, F32 "A" sg16) fixes each row's summation order; the rows a
     // sub-group takes do not, so the quantized types take MVN_ROWS rows (the inputs are loaded once for all of them) where sk_mv takes 1 (Q8_0, IQ3_S, Q6_K).
     switch (type) {
         case T_Q8_0: a.slice = mvn_slice(n, (n_rows + 7) / 8, 2); mvn_quant<T_Q8_0, 4, 32, 2, 2>(a); break;
+        case T_MXFP4: a.slice = mvn_slice(n, (n_rows + 7) / 8, 2); mvn_quant<T_MXFP4, 4, 32, 2, 2>(a); break;
         case T_IQ3_S: { // no dense IQ3_S matrix in the model (its routed experts take sk_mm_experts); the multi-input kernel spills at SIMD32, so each input runs sk_mv
             for (int t = 0; t < n; t++) sk_mv(type, w, row_bytes, nullptr, q + static_cast<size_t>(t) * n_in, d + static_cast<size_t>(t) * (n_in / 256), y + static_cast<size_t>(t) * n_rows, n_in, n_rows);
             break;
@@ -2335,6 +2382,12 @@ static void sk_mv_small(uint32_t type, const void *w, size_t row_bytes, const fl
         case T_BF16: a.slice = mvn_slice(n, (n_rows + 4 * MVN_BF16_R - 1) / (4 * MVN_BF16_R), MVN_F32_N); mvn_f32_a<MVN_BF16_R, 16, 4, MVN_F32_N, true>(a); break;
         case T_Q4_K: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_Q4_K, 4, 16, 4, 4>(a); break;
         case T_Q5_K: a.slice = mvn_slice(n, (n_rows + 15) / 16, 4); mvn_quant<T_Q5_K, 4, 16, 4, 4>(a); break;
+        case T_IQ3_XXS: a.slice = mvn_slice(n, (n_rows + 15) / 16, 2); mvn_quant<T_IQ3_XXS, 4, 16, 4, 2>(a); break;
+        case T_IQ2_XXS: a.slice = mvn_slice(n, (n_rows + 15) / 16, 2); mvn_quant<T_IQ2_XXS, 4, 16, 4, 2>(a); break;
+        case T_IQ2_XS: a.slice = mvn_slice(n, (n_rows + 15) / 16, 2); mvn_quant<T_IQ2_XS, 4, 16, 4, 2>(a); break;
+        case T_IQ2_S: a.slice = mvn_slice(n, (n_rows + 15) / 16, 2); mvn_quant<T_IQ2_S, 4, 16, 4, 2>(a); break;
+        case T_IQ1_M: a.slice = mvn_slice(n, (n_rows + 15) / 16, 2); mvn_quant<T_IQ1_M, 4, 16, 4, 2>(a); break;
+        case T_IQ1_S: a.slice = mvn_slice(n, (n_rows + 15) / 16, 2); mvn_quant<T_IQ1_S, 4, 16, 4, 2>(a); break;
         default: die("sycl kernels: no matrix kernel for weight type %u", type);
     }
 }
@@ -2472,7 +2525,7 @@ int sk_ew_quant_pack(uint32_t type_full, const float *gate, const float *up, con
     sk_enter("sk_ew_quant_pack");
     g_pkstage.valid = false;
     const uint32_t type = type_full & ~SK_PLANAR;
-    bool pack = tiles && in_idx && n_tiles > 0 && n_in % 256 == 0 && type != T_F32 && type != T_BF16 && !LOWIQ_TYPE(type);
+    bool pack = tiles && in_idx && n_tiles > 0 && n_in % 256 == 0 && type != T_F32 && type != T_BF16 && !LOWIQ_TYPE(type) && !IN_Q80_TYPE(type);
     if (pack) {
         MmArgs a = {};
         a.tiles = tiles; a.in_idx = in_idx; a.n_in = n_in;

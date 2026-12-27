@@ -15,10 +15,10 @@
 #pragma once
 #include "qdecode.h"
 
-template <uint32_t T> constexpr bool LOWIQ = T == T_IQ3_XXS || T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ1_M;
+template <uint32_t T> constexpr bool LOWIQ = T == T_IQ3_XXS || T == T_IQ2_XXS || T == T_IQ2_XS || T == T_IQ2_S || T == T_IQ1_M || T == T_IQ1_S;
 
 // The runtime form of LOWIQ<T>.
-inline bool LOWIQ_TYPE(uint32_t t) { return t == T_IQ3_XXS || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ1_M; }
+inline bool LOWIQ_TYPE(uint32_t t) { return t == T_IQ3_XXS || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ1_M || t == T_IQ1_S; }
 
 // The grids and the sign table of the five types, in one block of device memory (31,872 bytes).
 struct LowIqTables {

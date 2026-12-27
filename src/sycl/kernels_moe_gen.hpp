@@ -283,7 +283,7 @@ template <int T, int NT, int MODE> void experts(sycl::queue &q_, const Args &a, 
                 const uint32_t nsb = sycl::min(static_cast<uint32_t>(KB), subs - sb0);
                 for (uint32_t s = 0; s < nsb; s++) {
                     const uint32_t sb = sb0 + s;
-                    jm_a am[NAT];  // the A operand(s) of this sub-block: the same for every tile and member block
+                    std::conditional_t<MODE == XMX, jm_a, int> am[NAT];  // the A operand(s) of this sub-block: the same for every tile and member block
                     if constexpr (MODE == XMX)
                         for (int na = 0; na < NAT; na++)
                             mxe::joint_matrix_load(sg, am[na], sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(Wb + static_cast<size_t>((na * KB + s) * RR) * 32), 32);
@@ -291,7 +291,7 @@ template <int T, int NT, int MODE> void experts(sycl::queue &q_, const Args &a, 
                         if (u >= nt) continue;
                         const uint32_t nl = sycl::min(static_cast<uint32_t>(TN), (tcount[u] + 15) / 16);
                         // every member block's B operand, input scale and sum first, then the matrix steps (the loads overlap, as in mm_expert)
-                        jm_b bj[TN];
+                        std::conditional_t<MODE == XMX, jm_b, int> bj[TN];
                         float dxj[TN];
                         int xsum[TN];
                         for (int j = 0; j < TN; j++) {

@@ -848,6 +848,106 @@ static void test_case_insensitive(void) {
     rm_rf("sub/.SSH");
 }
 
+static void test_json_parser(void) {
+    settings js;
+    settings_init(&js);
+    settings_set_str(&js, PK_TOOL_SUPPORTED, "on", "t");
+    settings_set_str(&js, PK_TOOL_FORMAT, "json", "t");
+    settings_set_str(&js, PK_TOOL_SYSTEM_HEAD, "[AVAILABLE_TOOLS][", "t");
+    settings_set_str(&js, PK_TOOL_ITEM_SEP, ", ", "t");
+    settings_set_str(&js, PK_TOOL_SYSTEM_TAIL, "][/AVAILABLE_TOOLS]", "t");
+    settings_set_str(&js, PK_TOOL_CALL_OPEN, "[TOOL_CALLS]", "t");
+    settings_set_str(&js, PK_TOOL_ARGS_OPEN, "[ARGS]", "t");
+    settings_set_str(&js, PK_TOOL_RESPONSE_OPEN, "[TOOL_RESULTS]", "t");
+    settings_set_str(&js, PK_TOOL_RESPONSE_CLOSE, "[/TOOL_RESULTS]", "t");
+    settings_set_str(&js, PK_TOOL_RESPONSE_SEPARATE, "on", "t");
+    settings_set_str(&js, PK_TOOL_RESPONSE_SUFFIX, "off", "t");
+
+    tool_parser *p = tool_parser_new(&js);
+    CHECK(p != NULL);
+    static const char jcall[] = "Checking.[TOOL_CALLS]read_file[ARGS]{\"path\": \"src/a.c\", \"start_line\": 3}";
+    const size_t n = strlen(jcall);
+    for (size_t k = 0; k <= n; k++) {
+        tool_parser_reset(p);
+        tool_parser_feed(p, jcall, k);
+        tool_parser_feed(p, jcall + k, n - k);
+        tool_parser_finish(p);
+        CHECKF(tool_parser_count(p) == 1, "json split %zu: %d calls", k, tool_parser_count(p));
+        if (tool_parser_count(p) == 1) {
+            const tool_call *c = tool_parser_call(p, 0);
+            CHECKF(!c->error && c->name && !strcmp(c->name, "read_file"), "json split %zu: bad name/error %s", k, c->error ? c->error : "?");
+            CHECKF(tool_arg(c, "path") && !strcmp(tool_arg(c, "path"), "src/a.c"), "json split %zu: path", k);
+            CHECKF(tool_arg(c, "start_line") && !strcmp(tool_arg(c, "start_line"), "3"), "json split %zu: start_line", k);
+        }
+    }
+    tool_parser_reset(p);
+    for (size_t i = 0; i < n; i++) tool_parser_feed(p, jcall + i, 1);
+    tool_parser_finish(p);
+    CHECK(tool_parser_count(p) == 1 && !tool_parser_call(p, 0)->error);
+
+    // Back-to-back calls with zero separator
+    tool_parser_reset(p);
+    static const char pair[] = "[TOOL_CALLS]a[ARGS]{\"k\": \"v\"}[TOOL_CALLS]b[ARGS]{}";
+    tool_parser_feed(p, pair, strlen(pair));
+    tool_parser_finish(p);
+    CHECK(tool_parser_count(p) == 2 && !tool_parser_call(p, 0)->error && !tool_parser_call(p, 1)->error);
+    if (tool_parser_count(p) == 2) {
+        CHECK(!strcmp(tool_parser_call(p, 0)->name, "a") && !strcmp(tool_arg(tool_parser_call(p, 0), "k"), "v"));
+        CHECK(!strcmp(tool_parser_call(p, 1)->name, "b") && tool_parser_call(p, 1)->n == 0);
+    }
+
+    // Escapes and braces inside JSON strings
+    tool_parser_reset(p);
+    static const char esc[] = "[TOOL_CALLS]search[ARGS]{\"text\": \"a}b{c\\\"\\\\\\n\\t\\u0041\\uD83D\\uDE00\", \"flag\": true}";
+    tool_parser_feed(p, esc, strlen(esc));
+    tool_parser_finish(p);
+    CHECK(tool_parser_count(p) == 1 && !tool_parser_call(p, 0)->error);
+    if (tool_parser_count(p) == 1) {
+        const tool_call *c = tool_parser_call(p, 0);
+        CHECK(tool_arg(c, "text") && !strcmp(tool_arg(c, "text"), "a}b{c\"\\\n\tA\xF0\x9F\x98\x80"));
+        CHECK(tool_arg(c, "flag") && !strcmp(tool_arg(c, "flag"), "true"));
+    }
+
+    // tool_parser_safe hides in-progress call
+    tool_parser_reset(p);
+    static const char partial[] = "Hello [TOOL_CALLS]read_file[ARGS]{\"pa";
+    tool_parser_feed(p, partial, strlen(partial));
+    CHECK(tool_parser_safe(p) == 6);
+    tool_parser_finish(p);
+    CHECK(tool_parser_count(p) == 1 && tool_parser_call(p, 0)->error != NULL);
+
+    // Fenced code block suppression
+    tool_parser_reset(p);
+    static const char fenced[] = "```\n[TOOL_CALLS]read_file[ARGS]{\"path\": \"x\"}\n```\n[TOOL_CALLS]list_dir[ARGS]{}";
+    tool_parser_feed(p, fenced, strlen(fenced));
+    tool_parser_finish(p);
+    CHECK(tool_parser_count(p) == 1 && !strcmp(tool_parser_call(p, 0)->name, "list_dir"));
+
+    // Malformed calls
+    static const char *const bad[] = {
+        "[TOOL_CALLS]read_file[TOOL_CALLS]list_dir[ARGS]{}",
+        "[TOOL_CALLS]bad name![ARGS]{}",
+        "[TOOL_CALLS]read_file[ARGS]{bad}",
+        "[TOOL_CALLS]read_file[ARGS][1,2]",
+        "[TOOL_CALLS]read_file[ARGS]{\"a\": 01}",
+        "[TOOL_CALLS]read_file[ARGS]{\"a\": 1, \"b\": 2, \"c\": 3, \"d\": 4, \"e\": 5, \"f\": 6, \"g\": 7, \"h\": 8, \"i\": 9, \"j\": 10, \"k\": 11, \"l\": 12, \"m\": 13, \"n\": 14, \"o\": 15, \"p\": 16, \"q\": 17}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        tool_parser_reset(p);
+        tool_parser_feed(p, bad[i], strlen(bad[i]));
+        tool_parser_finish(p);
+        CHECKF(tool_parser_count(p) >= 1 && tool_parser_call(p, 0)->error != NULL, "json malformed %zu", i);
+    }
+
+    // tools_system_block uses tool.item_sep
+    char *blk = tools_system_block(&js);
+    CHECK(blk && !strncmp(blk, "[AVAILABLE_TOOLS][{", 19) && strstr(blk, "}}, {\"type\": \"function\"") && strstr(blk, "}}][/AVAILABLE_TOOLS]"));
+    free(blk);
+
+    tool_parser_free(p);
+    settings_free(&js);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) { fprintf(stderr, "usage: test_tools PROFILE WORKDIR\n"); return 2; }
     FILE *f = fopen(argv[1], "rb");
@@ -870,6 +970,7 @@ int main(int argc, char **argv) {
     snprintf(work, sizeof work, "%s", rp);
     free(rp);
     test_parser();
+    test_json_parser();
     test_prompt();
     test_scope();
     test_modes();

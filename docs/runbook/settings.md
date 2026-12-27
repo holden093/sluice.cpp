@@ -108,23 +108,28 @@ Keys in the plain defaults and in presets:
 
 Keys only in the top level:
 
-- `chat.user_prefix`, `chat.user_suffix`, `chat.assistant_prefix`, `chat.think_on` and `chat.think_off`. The prompt of `--chat` is `user_prefix + text + user_suffix + assistant_prefix + think_on|think_off`.
+- `chat.user_prefix`, `chat.user_suffix`, `chat.assistant_prefix`, `chat.think_on` and `chat.think_off`. `chat.assistant_prefix` is optional (omit it for templates with no assistant turn opener). The prompt of `--chat` is `user_prefix + text + user_suffix + assistant_prefix + think_on|think_off`.
+- `chat.bos` is optional text placed once at the start of a conversation before the first turn or system block.
 - `chat.system_prefix` and `chat.system_suffix`. A system turn is `system_prefix + text + system_suffix` before the first user turn (`-i` only).
+- `chat.system_first` (`on` or `off`, default `off`). With `on`, the start of a conversation emits `chat.bos` (if set), the system prompt turn (only when a system prompt is given), the standalone tool list block (when tools are active), and the standalone reasoning-effort block (when `chat.effort_line` is set).
 - `chat.assistant_suffix` ends each reply in the context (`-i` only).
 - `chat.think_close` is the vocabulary text of the token that ends a thinking block (`-i` only).
+- String values understand `\n` (newline), `\t` (tab), `\s` (space, useful for trailing or leading spaces such as `tool.item_sep = ,\s`), and `\\` (backslash).
 - The tool keys. A profile without them offers no tools ([Tools](running.md#tools---tui), [tools-calling](../dev/tools-calling.md)).
   - `tool.supported` (`on`).
-  - `tool.system_head`, `tool.item_prefix`, `tool.system_tail` and `tool.system_join` build the tool list in the first system turn.
-  - `tool.call_open`, `tool.call_close`, `tool.function_open`, `tool.function_close`, `tool.param_open`, `tool.param_close` and `tool.name_end` set the call syntax that the parser reads.
-  - `tool.response_turn`, `tool.response_open` and `tool.response_close` build the user turn that carries the results.
+  - `tool.format` (`xml` or `json`, default `xml`). With `xml`, calls use the tag syntax below. With `json`, calls use `tool.call_open + name + tool.args_open + {json-object}` (for example `[TOOL_CALLS]read_file[ARGS]{"path": "a.c"}`).
+  - `tool.system_head`, `tool.item_prefix`, `tool.item_sep`, `tool.system_tail` and `tool.system_join` build the tool list in the first system turn. `tool.item_sep` is inserted between consecutive tool entries.
+  - `tool.call_open`, `tool.call_close`, `tool.function_open`, `tool.function_close`, `tool.param_open`, `tool.param_close` and `tool.name_end` set the XML call syntax that the parser reads. For `tool.format = json`, only `tool.call_open` and `tool.args_open` are required.
+  - `tool.response_turn`, `tool.response_open` and `tool.response_close` build the turn that carries the results.
+  - `tool.response_suffix` (`on` or `off`, default `on`). With `off`, `chat.user_suffix` is not appended between or after tool result blocks.
 - `stop_tokens`: vocabulary texts, separated by commas. The eos token of the GGUF file always stops generation too. A name that the vocabulary lacks is a fatal error.
 - `render_tokens`: vocabulary texts, separated by commas, of control tokens whose text the chat must show and parse. Qwen4 made `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>` and `</tool_response>` control tokens, and a control token prints nothing unless it is on this list. The ids do not change. A name that the vocabulary lacks is a fatal error. Chat modes apply it (`-i`, `--tui`).
 - Reasoning effort (a model that has levels, Qwen4):
   - `chat.effort_line` is the first line of the system turn that the first message always starts with. `{effort}` stands for the level. Without this key there are no levels (Qwen3.6).
-  - `chat.efforts` lists the levels, separated by commas. `chat.effort_off` is the level that means no thinking. It is the same as `think = off`.
-  - `effort` is the level that is used while thinking is on. It must be in `chat.efforts` and must not be the `chat.effort_off` level. A wrong value is an error that names the key.
+  - `chat.efforts` lists the levels, separated by commas. `chat.effort_off` is optional: when set, it is the level that means no thinking and is the same as `think = off`; when omitted, `think = off` keeps the effort label and closes the thinking block immediately.
+  - `effort` is the level that is used while thinking is on. It must be in `chat.efforts` and (when `chat.effort_off` is set) must not be the `chat.effort_off` level. A wrong value is an error that names the key.
   - `chat.system_separate` (`on`): the system prompt of the user is a system turn of its own after that line. With `off` it is joined to it with `tool.system_join`.
-- `tool.response_separate` (`on`): each tool result is a turn of its own: `tool.response_turn + tool.response_open + result + tool.response_close + chat.user_suffix`.
+- `tool.response_separate` (`on`): each tool result is a turn of its own: `tool.response_turn + tool.response_open + result + tool.response_close` (followed by `chat.user_suffix` unless `tool.response_suffix = off`).
 
 Errors name the file and the line (`qwen35moe.profile:12: temp: 'abc' is not a number`). These cases are errors: an unknown key or section, a line without `=`, a duplicate key or preset, a bad number or a bad `on` or `off`, a bad escape, and a string key inside a preset. A per-model file can only override presets that the architecture profile defines.
 
@@ -194,6 +199,7 @@ Keys at the top level:
 | `steer_mode` | `--steer-mode` | `add` or `project` (default `add`) |
 | `steer_layers` | `--steer-layers` | zero-indexed inclusive layer range `A-B` or single layer `A` (default: all layers in the file) |
 | `lora` | `--lora` | One or more comma-separated `PATH[:SCALE]` entries for GGUF LoRA adapters applied at run time (default scale `1.0`; `~` is not expanded). Any `--lora` flag on the command line replaces this list |
+| `draft_model` | `--draft-model` | Full path of a companion GGUF file holding the MTP draft head when the main model file does not include one (`~` is not expanded). Best in a `[model NAME]` section |
 | `draft_cost` | `--draft-cost on\|off` | with `--draft-max`: a cost model chooses the depth of each drafting step (`--draft-max` is its upper bound) instead of always drafting `--draft-max` tokens. Default off, for every model and preset. `sluice` only: `sluice-server` always drafts at `--draft-max` and ignores the key |
 | `preload_hot` | `--preload-hot on\|off` | `--tui`, `-i` and `sluice-server` on the GPU: fill the cache from the hot list while the program waits (default on when `profiles/<arch>.hotlist` exists) |
 | `grow_background` | `--grow-background on\|off` | `--tui`, `-i` and `sluice-server` on the GPU: start with a small cache (the idle floor) and grow it in the background (default on) |

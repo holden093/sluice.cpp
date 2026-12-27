@@ -53,17 +53,19 @@ struct bufs { float *x, *y, *d; int8_t *q; };
 #define MAX_N 2048
 #define MAX_ROWS 8192
 
+static inline bool in_q80(uint32_t t) { return t == T_Q8_0 || t == T_MXFP4; }
+
 // The CPU quantizes x into cq (qb bytes); returns how many of the device's values and scales (q, d) differ.
 static long check_quant(uint32_t type, const float *x, int n_in, const int8_t *q, const float *d, uint8_t *cq) {
     quant_input(type, x, cq, n_in);
     if (type == T_F32) return 0;
-    const int blk = type == T_Q8_0 ? 32 : 256;
+    const int blk = in_q80(type) ? 32 : 256;
     long bad = 0;
     for (int b = 0; b < n_in / blk; b++) {
-        const uint8_t *cb = cq + (size_t)b * (type == T_Q8_0 ? 34 : 292);
+        const uint8_t *cb = cq + (size_t)b * (in_q80(type) ? 34 : 292);
         float cd;
         int8_t vals[256];
-        if (type == T_Q8_0) {
+        if (in_q80(type)) {
             uint16_t h;
             memcpy(&h, cb, 2);
             cd = _cvtsh_ss(h);
@@ -86,7 +88,7 @@ static long check_quant(uint32_t type, const float *x, int n_in, const int8_t *q
 }
 
 static void enqueue_quant(uint32_t type, const bufs &b, int n_in) {
-    if (type == T_Q8_0) sk_quant_q8_0(b.x, b.q, b.d, n_in);
+    if (in_q80(type)) sk_quant_q8_0(b.x, b.q, b.d, n_in);
     else sk_quant_q8_k(b.x, b.q, b.d, n_in);
 }
 
@@ -119,6 +121,8 @@ static const char *type_name(uint32_t t) {
         case T_IQ2_XS: return "iq2_xs";
         case T_IQ2_S: return "iq2_s";
         case T_IQ1_M: return "iq1_m";
+        case T_IQ1_S: return "iq1_s";
+        case T_MXFP4: return "mxfp4";
     }
     return "?";
 }
@@ -259,14 +263,14 @@ static bool compared(int t, int n) { return g_compare_all || n <= 128 || t < 16 
 static long check_quant_n(uint32_t type, const float *x, int n, int n_in, const int8_t *q, const float *d, uint8_t *cq) {
     long bad = 0;
     const size_t qb = quant_input_bytes(type, n_in);
-    const int blk = type == T_Q8_0 ? 32 : 256, nb = n_in / blk;
+    const int blk = in_q80(type) ? 32 : 256, nb = n_in / blk;
     for (int t = 0; t < n; t++) bad += check_quant(type, x + (size_t)t * n_in, n_in, q + (size_t)t * n_in, d + (size_t)t * nb, cq + (size_t)t * qb);
     return bad;
 }
 
 // Quantizes all n inputs at once on the device (rows are blocks of one array), as sluice will.
 static void quant_batch(uint32_t type, const bigbufs &b, int n, int n_in) {
-    if (type == T_Q8_0) sk_quant_q8_0(b.x, b.q, b.d, n * n_in);
+    if (in_q80(type)) sk_quant_q8_0(b.x, b.q, b.d, n * n_in);
     else sk_quant_q8_k(b.x, b.q, b.d, n * n_in);
 }
 
@@ -337,7 +341,7 @@ static int check_dense(const bigbufs &b, const char *what, uint32_t type, const 
         ok &= report(nm, n, d, 0);
         if (timing && n < 512 && v >= 0) { // small batches: every batch kernel against one sk_mv per input
             const double bt = time_us([&] { sk_mm_variant(type, v, w_host, row_bytes, b.x, b.q, b.d, b.y, n_in, n_rows, n); }, 12);
-            const size_t dstride = type == T_Q8_0 ? n_in / 32 : n_in / 256;
+            const size_t dstride = in_q80(type) ? n_in / 32 : n_in / 256;
             const double mt = v != 0 ? 0.0 : time_us([&] {
                 for (int t = 0; t < n; t++)
                     sk_mv(type, w_host, row_bytes, b.x + (size_t)t * n_in, b.q + (size_t)t * n_in, b.d + t * dstride, b.y + (size_t)t * n_rows, n_in, n_rows);
@@ -394,7 +398,7 @@ static int check_experts(const bigbufs &b, const char *what, uint32_t type, int 
     if (type != T_F32) {
         for (size_t i = 0; i < (size_t)n_inputs * n_in; i++) b.q[i] = 99;
         for (size_t i = 0; i < (size_t)n_inputs * n_in / 32; i++) b.d[i] = NAN;
-        if (type == T_Q8_0) sk_quant_q8_0(b.x, b.q, b.d, n_inputs * n_in);
+        if (in_q80(type)) sk_quant_q8_0(b.x, b.q, b.d, n_inputs * n_in);
         else sk_quant_q8_k(b.x, b.q, b.d, n_inputs * n_in);
         sk_wait();
         bad_q = check_quant_n(type, b.x, n_inputs, n_in, b.q, b.d, cq);
@@ -500,7 +504,7 @@ static int run_layer_matrix(const bigbufs &b, const char *what, uint32_t type, i
     for (int g = 0; g < lm.n_present; g++) b.table[g] = w_host[g];
     const uint32_t n_tiles = build_tiles(b.tiles, lm.start.data(), lm.n_present, SK_TILE);
     fill_inputs(b.x, n_inputs, n_in, (unsigned)(n_in * 41 + n_rows + lm.total));
-    if (type == T_Q8_0) sk_quant_q8_0(b.x, b.q, b.d, n_inputs * n_in);
+    if (in_q80(type)) sk_quant_q8_0(b.x, b.q, b.d, n_inputs * n_in);
     else sk_quant_q8_k(b.x, b.q, b.d, n_inputs * n_in);
     sk_wait();
     int ok = 1;
@@ -630,7 +634,7 @@ static int check_inv_dense(const bigbufs &b, const char *what, uint32_t type, co
     float *y2 = b.y + (size_t)MAX_N * MAX_ROWS;
     for (size_t i = 0; i < (size_t)n * n_rows; i++) b.y[i] = y2[i] = NAN;
     sk_mm(type, w, row_bytes, b.x, type == T_F32 ? nullptr : b.q, type == T_F32 ? nullptr : b.d, b.y, n_in, n_rows, n);
-    const size_t dstride = type == T_Q8_0 ? n_in / 32 : n_in / 256;
+    const size_t dstride = in_q80(type) ? n_in / 32 : n_in / 256;
     for (int t = 0; t < n; t++)
         sk_mv(type, w, row_bytes, type == T_F32 ? b.x + (size_t)t * n_in : nullptr, type == T_F32 ? nullptr : b.q + (size_t)t * n_in, type == T_F32 ? nullptr : b.d + t * dstride,
               y2 + (size_t)t * n_rows, n_in, n_rows);
@@ -952,8 +956,9 @@ static uint8_t *random_weights(uint32_t type, int n_in, int rows, unsigned seed)
     } else if (type == T_BF16) {
         for (size_t i = 0; i < bytes / 2; i++) ((uint16_t *)w)[i] = (uint16_t)((rand_r(&seed) & 1 ? 0x8000 : 0) | (0x3c00 + rand_r(&seed) % 0x0300));
     } else {
-        const size_t blk = type == T_Q8_0 ? 34 : type == T_Q6_K ? 210 : type == T_IQ3_S ? 110 : type == T_IQ4_XS ? 136 : type == T_Q4_K ? 144 : type == T_IQ3_XXS ? 98 : type == T_IQ2_XXS ? 66 : type == T_IQ2_XS ? 74 : type == T_IQ2_S ? 82 : type == T_IQ1_M ? 56 : 176;
+        const size_t blk = type == T_Q8_0 ? 34 : type == T_MXFP4 ? 17 : type == T_Q6_K ? 210 : type == T_IQ3_S ? 110 : type == T_IQ4_XS ? 136 : type == T_Q4_K ? 144 : type == T_IQ3_XXS ? 98 : type == T_IQ2_XXS ? 66 : type == T_IQ2_XS ? 74 : type == T_IQ2_S ? 82 : type == T_IQ1_M ? 56 : type == T_IQ1_S ? 50 : 176;
         for (size_t at = 0; at + blk <= bytes; at += blk) {
+            if (type == T_MXFP4) { w[at] = (uint8_t)(120 + rand_r(&seed) % 5); continue; } // small finite E8M0 scale
             const uint16_t d = small(), dmin = small();
             if (type == T_IQ1_M) { // the half d is spread over the top nibbles of the four 16-bit scale words at byte 48 (qdecode.h)
                 for (int k = 0; k < 4; k++) w[at + 48 + 2 * k + 1] = (uint8_t)((w[at + 48 + 2 * k + 1] & 0x0f) | (((d >> (4 * k)) & 15u) << 4));
@@ -999,13 +1004,13 @@ static int check_row_lengths(const bigbufs &bb) {
 // it first and alone (SYCL_LOWIQ_ONLY=1); the real blocks of both DASLab files are the next step of the test plan (docs/dev/sycl-kernels.md, "Low-bit IQ experts").
 static int check_lowiq(const bigbufs &bb) {
     int ok = 1;
-    const uint32_t types[] = {T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M};
-    const lowiq_shape *shapes = LOWIQ_SHAPES; // tests/lowiq_shapes.h: n_in a multiple of 512 (a row a multiple of 4 bytes for every type), checked on the host by test_qdecode
+    const uint32_t types[] = {T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, T_IQ1_S};
+    const lowiq_shape *shapes = LOWIQ_SHAPES; // tests/lowiq_shapes.h: n_in a multiple of 256 (2-byte aligned rows, incl. 768 = 3 * 256), checked on the host by test_qdecode
     for (uint32_t type : types)
-        for (int k = 0; k < 3; k++)
+        for (int k = 0; k < LOWIQ_NSHAPES; k++)
             if (!lowiq_row_ok((int)type, shapes[k].n_in)) die("check_lowiq: shape %d x %d is not legal for type %u", shapes[k].n_in, shapes[k].rows, type);
     for (uint32_t type : types)
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < LOWIQ_NSHAPES; k++) {
             const lowiq_shape &sh = shapes[k];
             const void *w[4];
             for (int e = 0; e < 4; e++) w[e] = random_weights(type, sh.n_in, sh.rows, (unsigned)(type * 31 + sh.n_in + e));
@@ -1017,6 +1022,24 @@ static int check_lowiq(const bigbufs &bb) {
             ok &= check_experts(bb, what, type, sh.n_in, sh.rows, 4, w, few, 11);
             for (int e = 0; e < 4; e++) sy_free((void *)w[e]);
         }
+    // Dense paths (sk_mv, sk_mv_small, sk_mm) at odd-block latent width 768 x 64 for all 6 low-bit IQ types + MXFP4
+    for (uint32_t type : {T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, T_IQ1_S, T_MXFP4}) {
+        uint8_t *w = random_weights(type, 768, 64, (unsigned)(type * 43 + 768));
+        for (int n : {1, 7, 70}) {
+            char what[96];
+            snprintf(what, sizeof what, "lowiq dense %s 768 x 64 n=%d", type_name(type), n);
+            ok &= check_dense(bb, what, type, w, 768, 64, n);
+        }
+        sy_free(w);
+    }
+    {
+        const void *w[4];
+        for (int e = 0; e < 4; e++) w[e] = random_weights(T_MXFP4, 768, 64, (unsigned)(T_MXFP4 * 31 + 768 + e));
+        const int cnt[4] = {1, 40, 7, 70}, few[4] = {1, 3, 2, 1};
+        ok &= check_experts(bb, "lowiq mxfp4 experts 768 x 64", T_MXFP4, 768, 64, 4, w, cnt, 97);
+        ok &= check_experts(bb, "lowiq mxfp4 experts 768 x 64, few members", T_MXFP4, 768, 64, 4, w, few, 11);
+        for (int e = 0; e < 4; e++) sy_free((void *)w[e]);
+    }
     return ok;
 }
 

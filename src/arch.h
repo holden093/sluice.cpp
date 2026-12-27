@@ -31,6 +31,25 @@ typedef struct {
         uint64_t ple_off[16], ple_vocab[16]; // per head: first row and number of rows
         int ple_n_heads;                     // (ngram - 1) * heads
     } q4;
+    // nemochonk (src/arch_nemochonk.c): static 3-stream residual, GDP recurrent layers, token-level DSA MQA, Shortcut Latent MoE. Zero in every other architecture.
+    struct {
+        int enabled;
+        int n_stream;              // 3 (hyper_connection.count)
+        int n_householder;         // 3 (GDP rank-1 updates per token)
+        int moe_latent;            // 768 (moe_latent_size)
+        int n_expert_shared;       // 1
+        int exp_gating;            // 2 (SIGMOID)
+        int exp_weights_norm;      // 1 (NORMALIZED_SIGMOID)
+        float exp_weights_scale;   // 3.16
+        int router_bias_on_logits; // 0 ("score") or 1 ("logit")
+        float ln_eps;              // 1e-6 (LayerNorm epsilon for DSA indexer)
+        float ssm_decay_min;       // 0.0f if absent, < 0 if clamped
+        float relu_clamp;          // 16.0f
+        int idx_heads, idx_dim, idx_top_k;
+        int is_attn[64];           // 1: MQA/DSA (n_head_kv[il] == 1), 0: GDP (n_head_kv[il] == 0)
+        int n_ff_dense[64];        // per-block dense FFN width (0 if none)
+        int n_ff_exp[64];          // per-block MoE expert width (0 if none)
+    } nc;
 } arch_params;
 
 // The tensors a model is made of. Per-layer ones are named by the layer index passed to the resolver.
@@ -50,6 +69,12 @@ typedef enum {
     ARCH_T_IDX_Q_PROJ, ARCH_T_IDX_K_PROJ, ARCH_T_IDX_Q_NORM, ARCH_T_IDX_K_NORM,
     ARCH_T_PLE_KEY, ARCH_T_PLE_VALUE, ARCH_T_PLE_CONV1D, ARCH_T_PLE_NORM_KEY, ARCH_T_PLE_NORM_QUERY, ARCH_T_PLE_NORM_CONV, ARCH_T_PLE_TABLE,
     ARCH_T_MTP_HC_HEAD_NORM, ARCH_T_MTP_HC_HEAD_DOWN, ARCH_T_MTP_HC_HEAD_UP,
+    // nemochonk: static 3-stream residual, dense/latent MoE, LayerNorm DSA indexer
+    ARCH_T_HC_HEAD_READ, ARCH_T_HC_ATTN_READ, ARCH_T_HC_ATTN_WRITE, ARCH_T_HC_ATTN_MIX,
+    ARCH_T_HC_FFN_READ, ARCH_T_HC_FFN_WRITE, ARCH_T_HC_FFN_MIX, ARCH_T_HC_MOE_READ,
+    ARCH_T_FFN_NORM, ARCH_T_FFN_UP, ARCH_T_FFN_DOWN,
+    ARCH_T_FFN_PRE_EXP_NORM, ARCH_T_EXP_PROBS_B, ARCH_T_FFN_LATENT_DOWN, ARCH_T_FFN_LATENT_UP, ARCH_T_FFN_ROUTED_NORM,
+    ARCH_T_IDX_Q_NORM_B, ARCH_T_IDX_K_NORM_B, ARCH_T_IDX_ATTN_Q_B, ARCH_T_IDX_ATTN_K, ARCH_T_IDX_PROJ,
     ARCH_T_COUNT
 } arch_tensor;
 
@@ -80,6 +105,7 @@ struct extra_ops;
 struct model;
 extern const struct draft_ops draft_mtp_ops;    // qwen35moe's MTP head (model.c)
 extern const struct draft_ops draft_mtp_hc_ops; // qwen4exp's MTP head, a block of hyper-connection streams (model.c, model_qwen4.c)
+extern const struct draft_ops draft_mtp_nc_ops; // nemochonk's MTP head, single-stream MQA/DSA + MoE (model_nemochonk.c)
 struct arch_desc {
     const char *name;       // the value of general.architecture
     const char *key_prefix; // GGUF keys of this architecture start with "<key_prefix>."
@@ -137,3 +163,4 @@ char *arch_tensor_name(const arch_desc *d, char *buf, size_t cap, int il, arch_t
 
 extern const arch_desc arch_qwen35moe;
 extern const arch_desc arch_qwen4exp;
+extern const arch_desc arch_nemochonk;

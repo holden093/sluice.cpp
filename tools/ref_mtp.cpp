@@ -44,7 +44,7 @@ static void dump_call(const llama_token *ids, int n, llama_pos pos, int step, co
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5) { fprintf(stderr, "usage: ref_mtp model.gguf tokens.txt n_gen out_file\n"); return 2; }
+    if (argc != 5 && argc != 6) { fprintf(stderr, "usage: ref_mtp model.gguf tokens.txt n_gen out_file [draft.gguf]\n"); return 2; }
     std::vector<llama_token> tokens;
     std::ifstream in(argv[2]);
     for (int id; in >> id;) tokens.push_back(id);
@@ -54,9 +54,16 @@ int main(int argc, char **argv) {
 
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
-    mp.load_mtp = true;
+    mp.load_mtp = (argc == 5);
     llama_model *model = llama_model_load_from_file(argv[1], mp);
     if (!model) return 1;
+    llama_model *draft_model = model;
+    if (argc == 6) {
+        llama_model_params mp_dft = llama_model_default_params();
+        mp_dft.load_mtp = true;
+        draft_model = llama_model_load_from_file(argv[5], mp_dft);
+        if (!draft_model) return 1;
+    }
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = (uint32_t)tokens.size() + (uint32_t)n_gen + 16;
     cp.n_batch = cp.n_ubatch = 512;
@@ -72,7 +79,7 @@ int main(int argc, char **argv) {
         if (!g_calls || !g_tensors || !g_tensors_idx) { perror("REF_MTP_DUMP"); return 1; }
         cp.cb_eval = on_eval;
     }
-    llama_context *dft = llama_init_from_model(model, cp);
+    llama_context *dft = llama_init_from_model(draft_model, cp);
     if (!tgt || !dft) { fprintf(stderr, "context failed\n"); return 1; }
     llama_set_embeddings_nextn(tgt, true, false);
     llama_set_embeddings_nextn(dft, true, true);
@@ -143,6 +150,7 @@ int main(int argc, char **argv) {
     fclose(out);
     llama_free(dft);
     llama_free(tgt);
+    if (draft_model != model) llama_model_free(draft_model);
     llama_model_free(model);
     llama_backend_free();
     return 0;

@@ -261,6 +261,95 @@ static void model_checks(const char *dir, const char *path) {
     puts(q4 ? "qwen4exp control tokens and tool-call parsing: done" : "qwen35moe control tokens and tool-call parsing: done");
 }
 
+// NemoChonk (Mistral 5 Nano Preview): <s>, optional [SYSTEM_PROMPT], [AVAILABLE_TOOLS], [MODEL_SETTINGS], [INST],
+// [THINK], [TOOL_CALLS]name[ARGS]{...}, [TOOL_RESULTS]...[/TOOL_RESULTS] without trailing user suffix.
+static void nemochonk_profile(const char *dir) {
+    settings st;
+    resolve(dir, "nemochonk", NULL, &st);
+    CHECK(st.v[PK_TEMP].num == 1.0 && st.v[PK_TOP_P].num == 1.0 && st.v[PK_TOP_K].num == 0 && st.v[PK_MIN_P].num == 0.005 && st.v[PK_PRESENCE].num == 0);
+    CHECK(st.v[PK_THINK].num == 1 && st.v[PK_DRAFT_MAX].num == 0);
+    CHECK_STR(settings_effort(&st), "high");
+    CHECK_STR(st.v[PK_STOP_TOKENS].str, "</s>");
+    CHECK_STR(st.v[PK_RENDER_TOKENS].str, "[THINK], [/THINK], [TOOL_CALLS], [ARGS], [TOOL_RESULTS], [/TOOL_RESULTS]");
+    CHECK(settings_effort_valid(&st, "low") && settings_effort_valid(&st, "high") && settings_effort_valid(&st, "max"));
+    CHECK(!settings_effort_valid(&st, "off") && !settings_effort_valid(&st, "xhigh"));
+
+    tools_configure(TOOLS_OFF, ".", 0);
+    char *w = render(&st, NULL, 1, "Hi", 0);
+    CHECK_STR(w, "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]");
+    free(w);
+    w = render(&st, "Be brief.", 1, "Hi", 0);
+    CHECK_STR(w, "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]");
+    free(w);
+    w = render(&st, "Be brief.", 0, "Next", 0);
+    CHECK_STR(w, "[INST]Next[/INST][THINK]");
+    free(w);
+    settings_set_num(&st, PK_THINK, 0, "test");
+    w = render(&st, NULL, 1, "Hi", 0);
+    CHECK_STR(w, "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK][/THINK]");
+    free(w);
+    settings_set_num(&st, PK_THINK, 1, "test");
+
+    tools_configure(TOOLS_AUTO, ".", 0);
+    CHECK(tools_active(&st));
+    w = render(&st, "Be brief.", 1, "Hi", 1);
+    CHECK(w && strstr(w, "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{"));
+    CHECK(w && strstr(w, "}}, {\"type\": \"function\""));
+    CHECK(w && strstr(w, "}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]"));
+    free(w);
+
+    char *rs[2] = {xstrdup("one"), xstrdup("two")};
+    char *t = tools_response_turn(&st, rs, 2);
+    CHECK_STR(t, "[TOOL_RESULTS]one[/TOOL_RESULTS][TOOL_RESULTS]two[/TOOL_RESULTS]");
+    free(t);
+    t = tools_response_turn(&st, rs, 1);
+    CHECK_STR(t, "[TOOL_RESULTS]one[/TOOL_RESULTS]");
+    free(t);
+    free(rs[0]);
+    free(rs[1]);
+
+    // Full multi-turn conversation via chat_render_messages
+    char err[512];
+    const char *t_k1[1] = {"path"}, *t_v1[1] = {"a.c"};
+    const char *t_k2[1] = {"text"}, *t_v2[1] = {"hi"};
+    chat_call calls[2] = {{.name = "read_file", .k = t_k1, .v = t_v1, .n = 1}, {.name = "search", .k = t_k2, .v = t_v2, .n = 1}};
+    chat_message msgs[5] = {
+        {.role = "system", .content = "Sys."},
+        {.role = "user", .content = "Go."},
+        {.role = "assistant", .reasoning = "Plan.", .content = "", .calls = calls, .n_calls = 2},
+        {.role = "tool", .content = "res1"},
+        {.role = "tool", .content = "res2"},
+    };
+    const char *tools_list[2] = {"{\"type\": \"function\", \"function\": {\"name\": \"read_file\"}}", "{\"type\": \"function\", \"function\": {\"name\": \"search\"}}"};
+    chat_conversation cv = {.msgs = msgs, .n = 5, .tools = tools_list, .n_tools = 2};
+    char *m = chat_render_messages(&st, &cv, err, sizeof err);
+    CHECK_STR(m, "<s>[SYSTEM_PROMPT]Sys.[/SYSTEM_PROMPT]"
+                 "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"read_file\"}}, {\"type\": \"function\", \"function\": {\"name\": \"search\"}}][/AVAILABLE_TOOLS]"
+                 "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+                 "[INST]Go.[/INST]"
+                 "[THINK]Plan.[/THINK][TOOL_CALLS]read_file[ARGS]{\"path\": \"a.c\"}[TOOL_CALLS]search[ARGS]{\"text\": \"hi\"}</s>"
+                 "[TOOL_RESULTS]res1[/TOOL_RESULTS][TOOL_RESULTS]res2[/TOOL_RESULTS]"
+                 "[THINK]");
+    free(m);
+
+    // Forced tool call in JSON format
+    cv.force_call = 1;
+    cv.force_name = "read_file";
+    m = chat_render_messages(&st, &cv, err, sizeof err);
+    CHECK(m && strstr(m, "[THINK][/THINK][TOOL_CALLS]read_file[ARGS]") && !strcmp(m + strlen(m) - strlen("[TOOL_CALLS]read_file[ARGS]"), "[TOOL_CALLS]read_file[ARGS]"));
+    free(m);
+
+    // Presets
+    settings_free(&st);
+    resolve(dir, "nemochonk", "planner", &st);
+    CHECK(st.v[PK_THINK].num == 1 && st.v[PK_TEMP].num == 1.0 && st.v[PK_TOP_P].num == 1.0 && st.v[PK_MIN_P].num == 0.005);
+    settings_free(&st);
+    resolve(dir, "nemochonk", "chat", &st);
+    CHECK(st.v[PK_THINK].num == 0 && st.v[PK_TEMP].num == 0.7 && st.v[PK_TOP_P].num == 0.95 && st.v[PK_MIN_P].num == 0.005);
+    settings_free(&st);
+    puts("nemochonk profile and rendering: done");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: test_chat_render PROFILES_DIR [MODEL.gguf]\n");
@@ -269,6 +358,7 @@ int main(int argc, char **argv) {
     if (argc == 2) {
         qwen4_profile(argv[1]);
         qwen35_profile(argv[1]);
+        nemochonk_profile(argv[1]);
         bad_effort();
     } else {
         model_checks(argv[1], argv[2]);

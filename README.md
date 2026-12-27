@@ -6,7 +6,7 @@ sluice runs Qwen4-35B-A3B on a 32 GiB Intel Lunar Lake Linux laptop with its bui
 
 Both models split most of their weights into 256 small experts per layer and use only 8 experts for each token (word piece). The full model does not fit in GPU memory alongside a desktop. sluice keeps the dense weights, the KV cache (memory of earlier tokens), and the recurrent state in RAM. It reads routed experts from the NVMe SSD into a locked RAM cache that Level Zero (Intel's GPU interface) maps directly to the GPU. A memory governor, a startup preload, background growth, and idle release after 300 s keep the laptop usable as a desktop.
 
-sluice is not a general-purpose inference engine. It supports two model architectures (`qwen4exp` and `qwen35moe`) and compiles GPU code ahead of time for Lunar Lake. The repository also contains `sluice-server` (an HTTP server for OpenAI and Anthropic APIs) and `sluice-agent` (a terminal coding agent). Both are newer than the core runner.
+sluice is not a general-purpose inference engine. It supports two production model architectures (`qwen4exp` and `qwen35moe`), plus experimental text-only support for `nemochonk` (NemoChonk Nano 95B-A7B Preview; [model notes](docs/models/nemochonk.md)), and compiles GPU code ahead of time for Lunar Lake. The repository also contains `sluice-server` (an HTTP server for OpenAI and Anthropic APIs) and `sluice-agent` (a terminal coding agent). Both are newer than the core runner.
 
 Tested on the GPU on one machine: Intel Core Ultra 7 258V (Arc 140V GPU, 4P+4E), 32 GiB LPDDR5X, PCIe 4 NVMe SSD, Linux (Ubuntu 26.04).
 

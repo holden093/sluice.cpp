@@ -21,6 +21,7 @@ typedef struct {
     uint64_t mgiven;
     int restore_points_mib; // the bytes budget of the engine's restore points (config key restore_points_mib, default RESTORE_POINTS_MIB_DEFAULT); only the serving engine uses it
     const char *cpus;       // --cpus or config key `cpus` (NULL: discovered defaults)
+    const char *draft_model;
 } engine_machine;
 void engine_apply_machine_keys(engine_machine *m, const cfgvals *cv);
 
@@ -43,6 +44,7 @@ typedef struct {
     const char *ngram_table;  // --ngram-table
     const char *const *lora_args; // repeatable --lora PATH[:SCALE] (CLI overrides config key `lora`)
     int n_lora_args;
+    const char *draft_model;  // --draft-model
     const char *preset;       // -P
     unsigned given;           // bits of PK_TEMP .. PK_THINK: the flags given, with their values in flag[]
     double flag[PK_N_NUM];

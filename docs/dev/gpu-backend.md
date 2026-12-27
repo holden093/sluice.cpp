@@ -22,8 +22,16 @@
 | `ff_multiple` 64 | expert width (`n_ff`) | the batch kernels read `n_in` in 64s (kernels.cpp: the `n_in % 64` checks of `sk_mm_variant`, `sk_mv_variant` and `sk_mm`); the down projection is not planar. The GGUF K-quant formats make it a multiple of 256 anyway |
 | `shexp_multiple` 64 | shared expert width | the same `n_in % 64`; read from the `ffn_up_shexp` tensor shape in `model_load`, right after the fit check and before any weight is loaded or imported |
 | `ssm_state` 128 | DeltaNet state size (a model with DeltaNet layers) | kernels_misc.cpp: `conv_tile`, `gdn_sg`, `gdn_wg`, `sk_gdn_variant` and `sk_gdn_snap` (the 1/sqrt(128) scale); gpu_sycl.cpp, `record_a_gdn` (`S != 128`) |
-| `ssm_inner` = heads x 128 | DeltaNet inner size | gdn writes [n][heads][128]; conv tiles split the channels in 128s (`conv_tile` in kernels_misc.cpp) |
+| `ssm_inner` = heads x 128 | DeltaNet inner size | gdn writes [n][heads][128]; conv tiles split the channels in 128s (`conv_tile` in kernels_misc.cpp). `gpu_impl.ssm_v_dim` generalizes the value head dimension (0 means `ssm_state`) |
 | `min_conv` 2, `max_conv` 8 | DeltaNet conv width | kernels_misc.cpp: `sk_conv_variant` and `sk_conv_snap` (K 2 to 8; a width other than 4 runs the plain conv, `tile_ok`); gpu_sycl.cpp, `record_a_gdn` |
+
+A second entry in `gpu_impls[]` (`nemochonk`: `n_used = 10`, `min_experts = 10`, `max_experts = 512`, `group = 16`, `head_dim = 256`, `max_embd = 3072`, `embd_multiple = 256`, `ff_multiple = 64`, `ssm_state = 128`, `ssm_v_dim = 64`, `min_conv = max_conv = 4`, `shexp_multiple = 64`) registers the NemoChonk kernel sizes (`tests/test_kernel_sets.cpp`). Its SYCL backend lives in `src/sycl/gpu_nemochonk.inc` (included by `src/sycl/gpu_sycl.cpp`) and implements:
+
+- `type_ok()` covering all 15 supported SYCL types (`F32`, `BF16`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_M`, `IQ1_S`, and `MXFP4`), with `in_format(T_MXFP4)` paired to `GPU_IN_Q8_0` (32-value blocks).
+- 2-part non-gated MoE support in `expert_refusal(UINT32_MAX, up, down)` and `nc_experts_one()` (using `sk_mm_experts_gen` / `sk_mm_experts` on GPU, and `mv_experts` / `sk_mv` fallback on non-GPU OpenCL CPU test devices).
+- `nc_decode()` for the static 3-stream wide residual, rectangular `[h][64][128]` 3-step GDP with rollback snapshots, token-level DSA MQA-16 attention (chunked scratch `g->nc_dsa`), dense FFN, and Shortcut Latent MoE (skipping `layer_cache[il] < 0` in prefetch/repack).
+- `gpu_nc_mtp()` / `nc_mtp_gpu()` for the companion `--draft-model` MTP head (`SLUICE_NC_MTP_GPU=0` falls back to CPU).
+- `tests/test_sycl_nc_fwd.cpp` (`sycl_nc_fwd`) verifies end-to-end GPU-vs-CPU parity, rollback, `MXFP4` MTP parity, and speculative decoding depths 1–3 on `nc_tiny` using the OpenCL CPU device (`carl`) ahead of the final laptop Arc 140V GPU run.
 
 The rotary dimension count (`rope.dimension_count`: even, at most the head size; `sk_rope_variant` in kernels_misc.cpp) is checked at load for every backend (`model_load`). The DeltaNet limits apply only to a model whose schedule has DeltaNet layers. Not limits: the vocabulary (logits and the output matrix size from the model), the context length, the layer count (the timing array of gpu_sycl.cpp is guarded by `il < 128`), K-quant row widths (the GGUF format makes them multiples of 256). The attention output width (heads x 256) and the DeltaNet output width (`ssm_inner`) are multiples of 64 whenever the head size and `ssm_inner` rules hold.
 

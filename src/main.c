@@ -41,6 +41,7 @@ typedef struct {
     lora_spec *lora_specs;   // repeatable --lora PATH[:SCALE] (CLI overrides config key `lora`)
     int n_lora_specs;
     int lora_from_cli;
+    const char *draft_model; // --draft-model or the config key: companion MTP draft GGUF file
     int draft_cost, tools_mode, tools_max_calls; const char *tools_root; int interactive, i_given, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib; // --mem-target-gib: -1 not given (the governor is on by default in --tui and -i: auto_mem_target), 0 off
@@ -100,6 +101,7 @@ static void usage(void) {
         "  --ignore-eos        keep generating past end of turn, for benchmarks\n"
         "  --stats             print memory and per-stage timing to stderr\n"
         "  --draft-max N       draft up to N tokens per step with the MTP head (default: the profile, 0 = off; at most 62)\n"
+        "  --draft-model FILE  companion GGUF file holding the MTP draft head (config key draft_model)\n"
         "  --draft-p-min F     stop a draft below this top probability (default 0, as in llama.cpp)\n"
         "  --draft-cost on|off the depth of each drafting step comes from a cost model (measured verify\n"
         "                      times and the head's probabilities; --draft-max is its upper bound);\n"
@@ -202,6 +204,7 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--ignore-eos")) a.ignore_eos = 1;
         else if (!strcmp(s, "--stats")) a.stats = 1;
         else if (!strcmp(s, "--draft-max")) { a.draft_max = atoi(VAL()); a.given |= 1u << PK_DRAFT_MAX; }
+        else if (!strcmp(s, "--draft-model")) { a.draft_model = VAL(); a.mgiven |= 1ULL << CK_DRAFT_MODEL; }
         else if (!strcmp(s, "--draft-p-min")) a.draft_p_min = (float)atof(VAL());
         else if (!strcmp(s, "--draft-cost")) {
             const char *v = VAL();
@@ -303,7 +306,7 @@ static double auto_mem_target(const args *a, const cfgvals *cv) {
 
 static void apply_config(args *a, const cfgvals *cv) {
 #define FREE(k) (cv->v[k].set && !(a->mgiven & (1ULL << (k))))
-    engine_machine mc = {a->n_ctx, a->n_ubatch, a->n_threads, a->gpu, a->ngram_table, a->mgiven, 0, a->cpus}; // -c, -b, -t, --cpu/--gpu, --ngram-table and --cpus: shared with the engine entry
+    engine_machine mc = {.n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch, .n_threads = a->n_threads, .gpu = a->gpu, .ngram_table = a->ngram_table, .mgiven = a->mgiven, .restore_points_mib = 0, .cpus = a->cpus, .draft_model = a->draft_model}; // -c, -b, -t, --cpu/--gpu, --ngram-table, --cpus and --draft-model: shared with the engine entry
     engine_apply_machine_keys(&mc, cv);
     a->n_ctx = mc.n_ctx;
     a->n_ubatch = mc.n_ubatch;
@@ -311,6 +314,7 @@ static void apply_config(args *a, const cfgvals *cv) {
     a->gpu = mc.gpu;
     a->ngram_table = mc.ngram_table;
     a->cpus = mc.cpus;
+    a->draft_model = mc.draft_model;
     if (FREE(CK_MEM_TARGET_GIB)) a->mem_target_gib = cv->v[CK_MEM_TARGET_GIB].num;
     if (FREE(CK_IDLE_RELEASE)) a->idle_release = cv->v[CK_IDLE_RELEASE].num;
     if (FREE(CK_IDLE_FLOOR_MIB)) a->idle_floor_mib = (size_t)cv->v[CK_IDLE_FLOOR_MIB].num;
@@ -352,7 +356,7 @@ static void resolve_settings(args *a, const gguf *g, settings *st) {
     a->min_p = (float)st->v[PK_MIN_P].num;
     a->presence = (float)st->v[PK_PRESENCE].num;
     a->draft_max = (int)st->v[PK_DRAFT_MAX].num;
-    if (a->draft_max > 0 && !(a->given & (1u << PK_DRAFT_MAX)) && !model_file_can_draft(g)) { // a default or the config asks for drafting, this file has no head: run without (--draft-max N asks, and is refused)
+    if (a->draft_max > 0 && !(a->given & (1u << PK_DRAFT_MAX)) && !a->draft_model && !model_file_can_draft(g)) { // a default or the config asks for drafting, this file has no head: run without (--draft-max N asks, and is refused)
         fprintf(stderr, "note: this model file has no MTP head: running without drafting\n");
         a->draft_max = 0;
     }
@@ -502,11 +506,11 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
 static void test_write_params(const model_params *p) {
     const char *path = getenv("SLUICE_TEST_MODEL_PARAMS");
     if (!path) return;
-    _Static_assert(sizeof(model_params) == 80, "a field of model_params changed: write it here and check it in tests/test_cli_params.py");
+    _Static_assert(sizeof(model_params) == 88, "a field of model_params changed: write it here and check it in tests/test_cli_params.py");
     FILE *f = fopen(path, "w");
     if (!f) die_errno("open %s", path);
-    fprintf(f, "n_ctx %d\nn_ubatch %d\nexpert_cache_bytes %zu\nn_threads %d\nmtp %d\ndraft_max %d\ngpu %d\ndump_attn %d\narch_override %d\nstart_cache_bytes %zu\nfixed_cache %d\ncpus_set %d\nn_cpus %d\nno_pin %d\n", p->n_ctx, p->n_ubatch,
-            p->expert_cache_bytes, p->n_threads, p->mtp, p->draft_max, p->gpu, p->dump_attn, p->arch_override != NULL, p->start_cache_bytes, p->fixed_cache, p->cpus != NULL, p->n_cpus, p->no_pin);
+    fprintf(f, "n_ctx %d\nn_ubatch %d\nexpert_cache_bytes %zu\nn_threads %d\nmtp %d\ndraft_max %d\ndraft_model %d\ngpu %d\ndump_attn %d\narch_override %d\nstart_cache_bytes %zu\nfixed_cache %d\ncpus_set %d\nn_cpus %d\nno_pin %d\n", p->n_ctx, p->n_ubatch,
+            p->expert_cache_bytes, p->n_threads, p->mtp, p->draft_max, p->draft_model != NULL, p->gpu, p->dump_attn, p->arch_override != NULL, p->start_cache_bytes, p->fixed_cache, p->cpus != NULL, p->n_cpus, p->no_pin);
     fclose(f);
 }
 
@@ -518,7 +522,7 @@ static void print_full(int reach, const char *why) {
 
 // Loads the model and, with --mem-target-gib, starts the memory governor. Shared by the one-shot run and -i.
 static model *open_model(const args *a, const gguf *g, mem_gov *mt) {
-    model_params mp = {.n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch, .expert_cache_bytes = a->cache_mib << 20, .n_threads = a->n_threads, .mtp = a->draft_max > 0 || a->dump_mtp, .draft_max = a->draft_max, .gpu = a->gpu, .dump_attn = a->dump_attn != NULL,
+    model_params mp = {.n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch, .expert_cache_bytes = a->cache_mib << 20, .n_threads = a->n_threads, .mtp = a->draft_max > 0 || a->dump_mtp, .draft_max = a->draft_max, .draft_model = a->draft_model, .gpu = a->gpu, .dump_attn = a->dump_attn != NULL,
                       .fixed_cache = a->mem_target_gib <= 0,
                       // --tui and -i: start with the idle floor (at least one layer's experts) and grow in the background (run_interactive begins the regrow)
                       .start_cache_bytes = a->interactive && a->gpu && a->grow_bg != 0 ? (a->idle_floor_mib ? a->idle_floor_mib << 20 : 1) : 0,

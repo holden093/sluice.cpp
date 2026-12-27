@@ -25,9 +25,9 @@ size_t mem_touched(const void *p, size_t len) {
     return pages * page;
 }
 
-// The indexer cache of an attention slot (qwen4exp): F16 raw keys of every cell, F16 pooled keys of every complete block.
+// The indexer cache of an attention slot (qwen4exp: pooled + raw; nemochonk: raw only, idx_compress == 0): F16 raw keys of every cell, F16 pooled keys of every complete block.
 size_t idx_raw_bytes(const model *m) { return (size_t)m->n_ctx * (size_t)m->idx_dim * sizeof(uint16_t); }
-size_t idx_pool_bytes(const model *m) { return ((size_t)m->n_ctx / (size_t)m->idx_compress + 1) * (size_t)m->idx_dim * sizeof(uint16_t); }
+size_t idx_pool_bytes(const model *m) { return m->idx_compress > 0 ? ((size_t)m->n_ctx / (size_t)m->idx_compress + 1) * (size_t)m->idx_dim * sizeof(uint16_t) : 0; }
 
 // The memory the slots hold, by what it is: the KV cells of the attention slots (allocated, resident) and the rollback snapshots of the recurrent ones.
 void state_mem(const model *m, size_t *kv_alloc, size_t *kv_touched, size_t *snap_alloc, size_t *snap_touched) {
@@ -45,9 +45,9 @@ void state_mem(const model *m, size_t *kv_alloc, size_t *kv_touched, size_t *sna
             *kv_alloc += 2 * b;
             *kv_touched += mem_touched(s->kv_k, b) + mem_touched(s->kv_v, b);
         }
-        if (s->idx_raw) { // the indexer cache: the raw keys of every cell and the pooled keys of every block
-            *kv_alloc += idx_raw_bytes(m) + idx_pool_bytes(m);
-            *kv_touched += mem_touched(s->idx_raw, idx_raw_bytes(m)) + mem_touched(s->idx_pool, idx_pool_bytes(m));
+        if (s->idx_raw) { // the indexer cache: the raw keys of every cell and (when pooled) the pooled keys of every block
+            *kv_alloc += idx_raw_bytes(m) + (s->idx_pool ? idx_pool_bytes(m) : 0);
+            *kv_touched += mem_touched(s->idx_raw, idx_raw_bytes(m)) + (s->idx_pool ? mem_touched(s->idx_pool, idx_pool_bytes(m)) : 0);
         }
         if (s->conv_snap) { // shared (map_shared, page-rounded) with a GPU rollback backend, else C heap, exactly as gdn_snap_alloc made them
             const size_t c = m->gpu_rollback ? ((size_t)m->snap_cap * m->conv_bytes + 4095) & ~(size_t)4095 : (size_t)m->snap_cap * m->conv_bytes;
@@ -127,7 +127,7 @@ static void attn_alloc(model *m, slot_state *s) {
     s->kv_v = map_shared(kv_slot_bytes(m));
     if (m->idx_dim > 0) {
         s->idx_raw = map_shared(idx_raw_bytes(m));
-        s->idx_pool = map_shared(idx_pool_bytes(m));
+        if (m->idx_compress > 0) s->idx_pool = map_shared(idx_pool_bytes(m));
         s->idx_pooled = 0;
     }
 }
@@ -139,7 +139,7 @@ static void attn_free(model *m, slot_state *s) {
     s->kv_k = s->kv_v = NULL;
     if (s->idx_raw) {
         unmap_shared(s->idx_raw, idx_raw_bytes(m));
-        unmap_shared(s->idx_pool, idx_pool_bytes(m));
+        if (s->idx_pool) unmap_shared(s->idx_pool, idx_pool_bytes(m));
         s->idx_raw = s->idx_pool = NULL;
     }
 }
@@ -163,7 +163,7 @@ static void attn_cell_write(model *m, slot_state *s, int cell, const void *in) {
             memcpy(kv_value(m, s, kh, sl, cell), p, MIX_DIMS_PER_TASK * sizeof(uint16_t));
     if (m->idx_dim > 0) { // the raw indexer key; a pooled key that covers this cell is stale
         memcpy(s->idx_raw + (size_t)cell * (size_t)m->idx_dim, p, (size_t)m->idx_dim * sizeof(uint16_t));
-        if (s->idx_pooled > cell / m->idx_compress) s->idx_pooled = cell / m->idx_compress;
+        if (m->idx_compress > 0 && s->idx_pooled > cell / m->idx_compress) s->idx_pooled = cell / m->idx_compress;
     }
 }
 
@@ -177,7 +177,7 @@ static void attn_cell_fill(model *m, slot_state *s, int from, int to) {
         }
     if (m->idx_dim > 0) {
         for (int r = from; r < to; r++) memcpy(s->idx_raw + (size_t)r * (size_t)m->idx_dim, s->idx_raw + (size_t)(r % from) * (size_t)m->idx_dim, (size_t)m->idx_dim * sizeof(uint16_t));
-        if (s->idx_pooled > from / m->idx_compress) s->idx_pooled = from / m->idx_compress;
+        if (m->idx_compress > 0 && s->idx_pooled > from / m->idx_compress) s->idx_pooled = from / m->idx_compress;
     }
 }
 

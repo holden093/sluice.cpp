@@ -108,11 +108,61 @@ static void check_rows(int nrec) {
     }
 }
 
+static void check_e8m0() {
+    for (int x = 0; x < 256; x++) {
+        const float got = qd_e8m0_half((uint8_t)x);
+        const float want = ldexpf(1.0f, x - 128);
+        CHECK(memcmp(&got, &want, 4) == 0, "e8m0 %d: got %.9g, want %.9g", x, (double)got, (double)want);
+    }
+}
+
+static void check_mxfp4() {
+    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    for (int round = 0; round < 256; round++) {
+        uint8_t blk[136];
+        for (int s = 0; s < 8; s++) {
+            uint8_t *mb = blk + 17 * s;
+            mb[0] = (uint8_t)((round + s * 31) & 255);
+            for (int j = 0; j < 16; j++) mb[1 + j] = round == 0 ? 0 : round == 1 ? 0xff : (uint8_t)rnd();
+        }
+        int8_t a[256];
+        for (int i = 0; i < 256; i++) a[i] = (int8_t)(rnd() >> 24);
+        for (int s = 0; s < 8; s++) {
+            const uint8_t *mb = blk + 17 * s;
+            qd_sub o;
+            qd_decode(QD_MXFP4, blk, s, &TB, &o);
+            CHECK(o.isc[0] == 1 && o.isc[1] == 1 && o.imin == 0 && o.dmin == 0.0f, "MXFP4 round %d sub %d: bad scales/min", round, s);
+            const float d = qd_e8m0_half(mb[0]);
+            CHECK(memcmp(&o.dscale, &d, 4) == 0, "MXFP4 round %d sub %d: bad dscale", round, s);
+            float y[32];
+            double dsum = 0.0, size = 0.0;
+            for (int j = 0; j < 16; j++) {
+                const int8_t q0 = kv[mb[1 + j] & 0x0fu], q1 = kv[mb[1 + j] >> 4];
+                CHECK(o.q[j] == q0 && o.q[j + 16] == q1, "MXFP4 round %d sub %d j %d: nibble decode mismatch", round, s, j);
+            }
+            for (int i = 0; i < 32; i++) {
+                y[i] = qd_value(&o, i);
+                const float ref = (float)o.q[i] * d;
+                CHECK(memcmp(&y[i], &ref, 4) == 0, "MXFP4 round %d sub %d i %d: value mismatch", round, s, i);
+                dsum += (double)y[i] * a[32 * s + i];
+                size += fabs((double)y[i] * a[32 * s + i]);
+            }
+            if (mb[0] <= 251) { // y[i] stays finite in float32 (12 * 2^(251-128) < FLT_MAX)
+                const double got = qd_dot32_ref(QD_MXFP4, &o, a + 32 * s);
+                CHECK(fabs(got - dsum) <= 1e-6 * size + 1e-45, "MXFP4 round %d sub %d: dot form %.12g, ref %.12g", round, s, got, dsum);
+            }
+            if (mb[0] >= 2 && mb[0] <= 240) CHECK(lowiq_batch_sub(QD_MXFP4, &o, a + 32 * s, y) != 1, "MXFP4 round %d sub %d: batch model mismatch", round, s);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_qdecode qdecode_blocks.bin\n"); return 2; }
     FILE *f = fopen(argv[1], "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", argv[1]); return 2; }
     check_f16();
+    check_e8m0();
+    check_mxfp4();
     int records[32] = {0}, n = 0, split_diff = 0, exact_skipped = 0, batch_skipped = 0, batch_n = 0, batch_split = 0, words_checked = 0;
     uint8_t tb;
     while (fread(&tb, 1, 1, f) == 1) {
@@ -190,9 +240,11 @@ int main(int argc, char **argv) {
     CHECK(batch_skipped == 0, "%d sub-blocks were not representable in the batch kernels' model", batch_skipped);
     CHECK(batch_split >= 100, "only %d sub-blocks with different half scales went through the batch kernels' two-step model", batch_split);
     // the shapes of the GPU check of the low-bit IQ kernels obey their rule (tests/lowiq_shapes.h)
-    static const int LOWIQ_TYPES[5] = {QD_IQ3_XXS, QD_IQ2_XXS, QD_IQ2_XS, QD_IQ2_S, QD_IQ1_M};
-    for (int t = 0; t < 5; t++)
-        for (int k = 0; k < 3; k++) CHECK(lowiq_row_ok(LOWIQ_TYPES[t], LOWIQ_SHAPES[k].n_in), "check_lowiq shape %d x %d: a row of type %d is not a multiple of 4 bytes (or n_in not a multiple of 64)", LOWIQ_SHAPES[k].n_in, LOWIQ_SHAPES[k].rows, LOWIQ_TYPES[t]);
+    static const int LOWIQ_TYPES[6] = {QD_IQ3_XXS, QD_IQ2_XXS, QD_IQ2_XS, QD_IQ2_S, QD_IQ1_M, QD_IQ1_S};
+    for (int t = 0; t < 6; t++)
+        for (int k = 0; k < LOWIQ_NSHAPES; k++) CHECK(lowiq_row_ok(LOWIQ_TYPES[t], LOWIQ_SHAPES[k].n_in), "check_lowiq shape %d x %d: a row of type %d is not a multiple of 2 bytes (or n_in not a multiple of 64)", LOWIQ_SHAPES[k].n_in, LOWIQ_SHAPES[k].rows, LOWIQ_TYPES[t]);
+    // 768 = 3 * 256 genuinely exercises non-4-byte (2-byte only) row alignment (IQ3_XXS: 3 * 98 = 294 bytes)
+    CHECK(((768 / 256) * qd_block_bytes(QD_IQ3_XXS)) % 4 == 2, "expected 768-wide IQ3_XXS row to be 2-byte aligned, not 4-byte aligned");
     static const int ALL[8] = {QD_Q4_K, QD_IQ3_S, QD_IQ3_XXS, QD_IQ2_S, QD_IQ2_XS, QD_IQ2_XXS, QD_IQ1_M, QD_IQ1_S};
     for (int i = 0; i < 8; i++) CHECK(records[ALL[i]] >= 10, "type %d has %d records", ALL[i], records[ALL[i]]);
     // every sign byte on random and all-zero magnitudes: the 4-byte negate has no borrow between the bytes

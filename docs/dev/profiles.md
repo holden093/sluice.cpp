@@ -41,3 +41,15 @@ Refused keys (per-run options, test switches, `tools_root`, `system`) name the r
 - `chat.system_separate`, `tool.response_separate`: the system prompt and the tool results as turns of their own.
 
 `chat_render_prompt` (`src/chat.c`) builds the text of a message from these keys. The Qwen3.6 profile does not use the new keys, and its text is unchanged (`tests/test_chat_render.c`).
+
+## NemoChonk and generic JSON tool-call keys
+
+`profiles/nemochonk.profile` adds generic top-level string keys (also in `src/profile.c`, `docs/runbook/settings.md`):
+
+- `chat.bos` (`PK_BOS`): optional conversation-start prefix (e.g. `<s>`).
+- `chat.system_first` (`PK_SYSTEM_FIRST`, `on|off`): emits `chat.bos`, optional `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, standalone tools block, and standalone `chat.effort_line`.
+- `chat.assistant_prefix` is now optional (treated as empty when unset).
+- `chat.effort_off` is now optional (`settings_effort` returns `effort` when `think` is off and `chat.effort_off` is unset).
+- `tool.format` (`PK_TOOL_FORMAT`, `xml|json`), `tool.args_open` (`PK_TOOL_ARGS_OPEN`), `tool.item_sep` (`PK_TOOL_ITEM_SEP`), `tool.response_suffix` (`PK_TOOL_RESPONSE_SUFFIX`, `on|off`), and the `\s` space escape in `unescape()`.
+
+The `nemochonk` profile is included in `tools/package_files.txt` and tested in `tests/test_chat_render.c` (`nemochonk_profile`).

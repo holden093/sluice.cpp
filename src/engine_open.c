@@ -18,6 +18,7 @@ void engine_apply_machine_keys(engine_machine *m, const cfgvals *cv) {
     if (FREE(CK_THREADS)) m->n_threads = (int)cv->v[CK_THREADS].num;
     if (FREE(CK_DEVICE)) m->gpu = !strcmp(cv->v[CK_DEVICE].str, "gpu");
     if (FREE(CK_NGRAM_TABLE)) m->ngram_table = cv->v[CK_NGRAM_TABLE].str;
+    if (FREE(CK_DRAFT_MODEL)) m->draft_model = cv->v[CK_DRAFT_MODEL].str;
     if (FREE(CK_RESTORE_POINTS_MIB)) m->restore_points_mib = (int)cv->v[CK_RESTORE_POINTS_MIB].num;
     if (FREE(CK_CPUS)) m->cpus = cv->v[CK_CPUS].str;
 #undef FREE
@@ -104,8 +105,8 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
     }
     gguf *first = gguf_open_first(path);
     engine_machine mc = {.n_ctx = o->n_ctx ? o->n_ctx : 32768, .n_ubatch = o->n_ubatch ? o->n_ubatch : 2048, .n_threads = o->n_threads ? o->n_threads : -1, .gpu = o->device_from_config ? 1 : o->gpu,
-                         .ngram_table = o->ngram_table, .restore_points_mib = o->restore_points_mib > 0 ? o->restore_points_mib : o->restore_points_mib < 0 ? 0 : RESTORE_POINTS_MIB_DEFAULT, .cpus = o->cpus};
-    mc.mgiven = (o->restore_points_mib ? 1u << CK_RESTORE_POINTS_MIB : 0) | (o->n_ctx ? 1u << CK_CTX : 0) | (o->n_ubatch ? 1u << CK_BATCH : 0) | (o->n_threads ? 1u << CK_THREADS : 0) | (o->device_from_config ? 0 : 1u << CK_DEVICE) | (o->ngram_table ? 1u << CK_NGRAM_TABLE : 0) | (o->cpus ? 1u << CK_CPUS : 0);
+                         .ngram_table = o->ngram_table, .draft_model = o->draft_model, .restore_points_mib = o->restore_points_mib > 0 ? o->restore_points_mib : o->restore_points_mib < 0 ? 0 : RESTORE_POINTS_MIB_DEFAULT, .cpus = o->cpus};
+    mc.mgiven = (o->restore_points_mib ? 1ULL << CK_RESTORE_POINTS_MIB : 0) | (o->n_ctx ? 1ULL << CK_CTX : 0) | (o->n_ubatch ? 1ULL << CK_BATCH : 0) | (o->n_threads ? 1ULL << CK_THREADS : 0) | (o->device_from_config ? 0 : 1ULL << CK_DEVICE) | (o->ngram_table ? 1ULL << CK_NGRAM_TABLE : 0) | (o->draft_model ? 1ULL << CK_DRAFT_MODEL : 0) | (o->cpus ? 1ULL << CK_CPUS : 0);
     if (cfg_file) { // the [model NAME] sections apply once the GGUF says which model this is
         char names[3][512];
         const int n_names = profile_model_names(first, names);
@@ -134,7 +135,7 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
     }
     settings_apply_flags(&st, o->given, o->flag);
     int draft_max = (int)st.v[PK_DRAFT_MAX].num;
-    if (draft_max > 0 && !(o->given & (1u << PK_DRAFT_MAX)) && !model_file_can_draft(g)) { // a default or the config asks for drafting, this file has no head: run without
+    if (draft_max > 0 && !(o->given & (1u << PK_DRAFT_MAX)) && !mc.draft_model && !model_file_can_draft(g)) { // a default or the config asks for drafting, this file has no head: run without
         fprintf(stderr, "note: this model file has no MTP head: running without drafting\n");
         draft_max = 0;
     }
@@ -169,7 +170,7 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
         cache_cfg = (size_t)(mem_target * 1024) << 20;
     }
     model_params mp = {.n_ctx = mc.n_ctx, .n_ubatch = mc.n_ubatch, .expert_cache_bytes = mem_target > 0 ? cache_cfg : cache_cfg > points ? cache_cfg - points : 0, .n_threads = mc.n_threads, .mtp = draft_max > 0,
-                       .draft_max = draft_max, .gpu = mc.gpu, .fixed_cache = mem_target <= 0,
+                       .draft_max = draft_max, .draft_model = mc.draft_model, .gpu = mc.gpu, .fixed_cache = mem_target <= 0,
                        .start_cache_bytes = o->interactive && mc.gpu && grow_bg != 0 ? (idle_floor ? idle_floor : 1) : 0,
                        .cpus = cpu_list, .n_cpus = n_cpus, .no_pin = o->no_pin};
     {

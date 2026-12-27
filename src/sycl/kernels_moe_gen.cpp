@@ -76,7 +76,7 @@ void run_type(uint32_t type, const kb::Args &a, uint32_t n_tiles, int nt) {
 
 extern "C" {
 
-int sk_mm_experts_gen_supported(uint32_t type) { return type == QD_Q4_K || type == QD_IQ3_XXS || type == QD_IQ2_XXS || type == QD_IQ2_XS || type == QD_IQ2_S || type == QD_IQ1_M; }
+int sk_mm_experts_gen_supported(uint32_t type) { return type == QD_Q4_K || type == QD_IQ3_XXS || type == QD_IQ2_XXS || type == QD_IQ2_XS || type == QD_IQ2_S || type == QD_IQ1_M || type == QD_IQ1_S; }
 
 // One pack of the inputs, then one launch: gate and up (two tables of the same type and row layout) or one matrix (table2 null).
 static void gen_launch(const char *where, uint32_t type, const void *const *table, const void *const *table2, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx, size_t row_bytes,
@@ -84,7 +84,8 @@ static void gen_launch(const char *where, uint32_t type, const void *const *tabl
     sk_enter(where);
     if (n_in % 256 != 0) die("sycl kernels: generic experts need n_in %% 256 == 0 (%d)", n_in);
     if (n_tiles <= 0) return;
-    if (row_bytes % 4 != 0) die("sycl kernels: rows of %zu bytes are not word aligned", row_bytes);
+    const size_t align = type == QD_Q4_K ? 4 : 2;
+    if (row_bytes % align != 0) die("sycl kernels: rows of %zu bytes are not %zu-byte aligned", row_bytes, align);
     static const int nt_env = [] { const char *e = getenv("SLUICE_GENERIC_EXPERTS_NT"); return e ? atoi(e) : 0; }();
     const int nt = nt_env ? nt_env : type == QD_IQ2_XS || type == QD_IQ2_S || type == QD_IQ1_M ? 2 : 1; // measured: 2 tiles for the types with a scale per 16 weights, 1 for the others (docs/roadmap/epic-evidence/Q4/12k/b2)
     {

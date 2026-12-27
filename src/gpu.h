@@ -29,6 +29,9 @@ void gpu_decode_rows(struct model *m, const int *tokens, int n, int n_output);
 // because the CPU head writes h_out (mtp_catchup, model.c).
 int gpu_q4_mtp(struct model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits);
 
+// NemoChonk MTP head on the GPU (SLUICE_NC_MTP_GPU=0 switches it off). Returns 1 when it ran on GPU, 0 when CPU head must run.
+int gpu_nc_mtp(struct model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits);
+
 // Imported regions so far and still live (SLUICE_TEST_MEM_TRACE, tools/soak.py); 0 and 0 without a GPU backend.
 void gpu_import_counts(size_t *total, size_t *live);
 // Bytes of the imported regions that are live now (views of memory sluice owns, not extra memory), and the backend's own region: the activations, allocated and resident.

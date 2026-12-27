@@ -156,12 +156,12 @@ if(SLUICE_SYCL)
 endif()
 
 set(SLUICE_SOURCES
-    src/util.c src/gguf.c src/lora.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
-    src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c)
+    src/util.c src/gguf.c src/lora.c src/arch.c src/arch_qwen35moe.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
+    src/pool.c src/expert_cache.c src/state.c src/model.c src/model_nemochonk.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c)
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
-    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/kernels_lora.cpp src/sycl/lp_sparse.cpp src/sycl/kernels_steer.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/kernels_lora.cpp src/sycl/lp_sparse.cpp src/sycl/kernels_steer.cpp src/sycl/kernels_nemochonk.cpp src/sycl/kernels_dsa.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     # libumf and libhwloc (which libumf needs) are linked in, kept although no symbol of them is used: the SYCL loader dlopens its
     # Level Zero adapter, whose own RUNPATH does not reach the umf directory, and libumf's RUNPATH does not reach libhwloc, so
     # they are found only because the program has already loaded them through its RPATH. Without this, device discovery fails
@@ -217,6 +217,8 @@ if(SLUICE_SYCL)
     set_source_files_properties(src/sycl/kernels_moe_gen.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_pack.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_steer.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_nemochonk.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_dsa.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     # --disable-new-dtags makes the RPATH (the oneAPI lib directories, CMAKE_BUILD_RPATH) a DT_RPATH, which also covers the
     # libraries the program's own libraries need (libsycl's dependencies; a DT_RUNPATH would not).
     # The device link options (-fsycl ${SYCL_AOT} -foffload-fp32-prec-div -foffload-fp32-prec-sqrt) are those of sluice_device.
@@ -309,10 +311,30 @@ target_compile_options(test_arch PRIVATE -UNDEBUG)
 target_link_libraries(test_arch PRIVATE sluicecore)
 add_test(NAME arch COMMAND test_arch)
 
+add_executable(test_nc_load tests/test_nc_load.c)
+target_compile_options(test_nc_load PRIVATE -UNDEBUG)
+target_link_libraries(test_nc_load PRIVATE sluicecore)
+add_test(NAME nc_load COMMAND test_nc_load)
+
+add_executable(test_nc_forward tests/test_nc_forward.c)
+target_compile_options(test_nc_forward PRIVATE -UNDEBUG)
+target_link_libraries(test_nc_forward PRIVATE sluicecore)
+add_test(NAME nc_forward COMMAND test_nc_forward)
+
+add_executable(test_nc_mtp tests/test_nc_mtp.c)
+target_compile_options(test_nc_mtp PRIVATE -UNDEBUG)
+target_link_libraries(test_nc_mtp PRIVATE sluicecore)
+add_test(NAME nc_mtp COMMAND test_nc_mtp)
+
 add_executable(test_pretok tests/test_pretok.c)
 target_compile_options(test_pretok PRIVATE -UNDEBUG)
 target_link_libraries(test_pretok PRIVATE sluicecore)
 add_test(NAME pretok COMMAND test_pretok)
+
+add_executable(test_tok_tekken tests/test_tok_tekken.c)
+target_compile_options(test_tok_tekken PRIVATE -UNDEBUG)
+target_link_libraries(test_tok_tekken PRIVATE sluicecore)
+add_test(NAME tok_tekken_unit COMMAND test_tok_tekken)
 
 add_executable(test_draft_ops tests/test_draft_ops.c)
 target_compile_options(test_draft_ops PRIVATE -UNDEBUG)
@@ -666,6 +688,30 @@ include(cmake/lp_b12.cmake)
 
 # Task 19 (BH): bits-unchanged hash test for flash list attention (cmake/lp_hash.cmake).
 include(cmake/lp_hash.cmake)
+
+# NemoChonk SYCL kernels functional test (OpenCL CPU device in JIT build, skips 77 on AOT without GPU).
+if(SLUICE_SYCL)
+    add_executable(test_sycl_nc_kernels tests/test_sycl_nc_kernels.cpp tests/lp_cpu_dev.cpp)
+    target_include_directories(test_sycl_nc_kernels PRIVATE src/sycl)
+    target_link_libraries(test_sycl_nc_kernels PRIVATE sluicecore)
+    target_compile_options(test_sycl_nc_kernels PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+    if(NOT SLUICE_SYCL_TARGET)
+        target_compile_definitions(test_sycl_nc_kernels PRIVATE LP_JIT=1)
+        target_link_options(test_sycl_nc_kernels PRIVATE -fsycl-device-code-split=per_kernel)
+    endif()
+    add_test(NAME sycl_nc_kernels COMMAND test_sycl_nc_kernels)
+    set_tests_properties(sycl_nc_kernels PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+    add_executable(test_sycl_nc_fwd tests/test_sycl_nc_fwd.cpp tests/sycl_cpu_dev_gpu.cpp)
+    target_link_libraries(test_sycl_nc_fwd PRIVATE sluicecore)
+    target_compile_options(test_sycl_nc_fwd PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+    if(NOT SLUICE_SYCL_TARGET)
+        target_compile_definitions(test_sycl_nc_fwd PRIVATE Q4SNAP_JIT=1)
+        target_link_options(test_sycl_nc_fwd PRIVATE -fsycl-device-code-split=per_kernel)
+    endif()
+    add_test(NAME sycl_nc_fwd COMMAND test_sycl_nc_fwd)
+    set_tests_properties(sycl_nc_fwd PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
 
 # LP-B3: the long prompts on the GPU, by default (cmake/lp_b3.cmake).
 include(cmake/lp_b3.cmake)

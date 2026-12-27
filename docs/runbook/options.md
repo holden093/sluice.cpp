@@ -52,6 +52,7 @@ This page lists every command-line option for `sluice`, `sluice-server`, `sluice
 | `--ignore-eos` | off | Keep generating past end-of-turn tokens (for benchmarks). |
 | `--stats` | off | Print memory and per-stage timing breakdown to stderr. |
 | `--draft-max N` | profile (`1` for Qwen4, `0` for Qwen3.6) | Draft up to `N` tokens per step with the MTP head (`0` disables; max `62`). |
+| `--draft-model FILE` | none | Companion GGUF file holding the MTP draft head when the main model file does not include one. |
 | `--draft-p-min F` | `0` | Stop drafting when top draft probability falls below `F`. |
 | `--draft-cost on\|off` | `off` | Choose draft depth dynamically from a cost model up to `--draft-max`. |
 | `--prompt-cache FILE` | none | Save and reuse the common prompt prefix in `FILE` (one-shot runs). |
@@ -94,6 +95,7 @@ This page lists every command-line option for `sluice`, `sluice-server`, `sluice
 | `--lora PATH[:SCALE]` | none | Apply a GGUF LoRA adapter at run time without changing model weights. Repeatable; default scale is `1.0`. Overrides the `lora` config key. |
 | `--cache-mib N` | governor or config | Fixed expert cache size in MiB. Restore points come out of this budget. |
 | `--draft-max N` | profile (`1` for Qwen4) | Speculative drafting depth with the MTP head (`0` disables). |
+| `--draft-model FILE` | none | Companion GGUF file holding the MTP draft head. |
 | `--restore-points-mib N` | `512` | Memory budget in MiB for saved conversation restore points (`0` disables). |
 | `--mem-target-gib N` | auto (up to 24 GiB) | Keep total process memory near `N` GiB with the governor (`0` fixes the cache). |
 | `--idle-release SECONDS` | `300` | Release the expert cache after `SECONDS` without a request (`0` disables). |

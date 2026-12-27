@@ -407,8 +407,10 @@ static char *run_tool_call(chat *ch, const tool_call *c) {
 static char *tool_follow_up(chat *ch, char *const *results, int n) {
     repl_cfg *c = ch->c;
     settings *st = c->st;
-    const char *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str;
+    const char *us = st->v[PK_USER_SUFFIX].str;
+    const char *ap = st->v[PK_ASSISTANT_PREFIX].str ? st->v[PK_ASSISTANT_PREFIX].str : "";
     const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
+    const int add_suf = !(st->v[PK_TOOL_RESPONSE_SUFFIX].str && !strcmp(st->v[PK_TOOL_RESPONSE_SUFFIX].str, "off"));
     int *suf;
     const int n_suf = encode_suffix(ch, &suf);
     free(suf);
@@ -427,9 +429,10 @@ static char *tool_follow_up(chat *ch, char *const *results, int n) {
         }
         char *turn = tools_response_turn(st, cutr, n);
         for (int i = 0; i < n; i++) free(cutr[i]);
-        const size_t cp = strlen(turn) + strlen(us) + strlen(ap) + strlen(think) + 1;
+        const char *suf_s = add_suf ? us : "";
+        const size_t cp = strlen(turn) + strlen(suf_s) + strlen(ap) + strlen(think) + 1;
         char *w = xmalloc(cp);
-        snprintf(w, cp, "%s%s%s%s", turn, us, ap, think);
+        snprintf(w, cp, "%s%s%s%s", turn, suf_s, ap, think);
         free(turn);
         int n_ids = 0;
         int *ids = tokenizer_encode(c->tk, w, strlen(w), &n_ids);
@@ -567,10 +570,11 @@ static char *system_turn(const settings *st, const char *system, const char *too
 // follows as a turn of its own when chat.system_separate is on (in the same turn after chat.system_join otherwise). The user turn ends with the assistant prefix and
 // the thinking switch (chat.think_on, or chat.think_off when thinking is off, which is also effort `off`). Returns a malloc'd string, or NULL with the reason in err.
 char *chat_render_prompt(const settings *st, const char *system, const char *tools_block, int first, const char *text, char *err, size_t errsz) {
-    const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str;
+    const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str;
+    const char *ap = st->v[PK_ASSISTANT_PREFIX].str ? st->v[PK_ASSISTANT_PREFIX].str : "";
     const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
-    if (!up || !us || !ap || !think || !st->v[PK_ASSISTANT_SUFFIX].str) {
-        snprintf(err, errsz, "the model's profile lacks chat.user_prefix, user_suffix, assistant_prefix, assistant_suffix, think_on or think_off");
+    if (!up || !us || !think || !st->v[PK_ASSISTANT_SUFFIX].str) {
+        snprintf(err, errsz, "the model's profile lacks chat.user_prefix, user_suffix, assistant_suffix, think_on or think_off");
         return NULL;
     }
     char *head = first ? system_turn(st, system, tools_block, err, errsz) : xstrdup("");
@@ -752,8 +756,9 @@ int chat_command(chat *ch, const char *line, const char *arg) {
         if (!*arg) msg(ch, CHAT_OUT, "reasoning effort is %s (levels: %s); /effort LEVEL sets it for the next conversation\n", settings_effort(c->st), c->st->v[PK_EFFORTS].str);
         else if (!settings_effort_valid(c->st, arg)) msg(ch, CHAT_ERR, "unknown effort '%s' (levels: %s)\n", arg, c->st->v[PK_EFFORTS].str);
         else {
-            if (strcmp(arg, off)) settings_set_str(c->st, PK_EFFORT, arg, "/effort");
-            settings_set_num(c->st, PK_THINK, strcmp(arg, off) != 0, "/effort");
+            const int is_off = off && !strcmp(arg, off);
+            if (!is_off) settings_set_str(c->st, PK_EFFORT, arg, "/effort");
+            settings_set_num(c->st, PK_THINK, !is_off, "/effort");
             msg(ch, CHAT_OUT, "reasoning effort %s: the thinking switch follows at the next turn, the level the model is told starts with the next conversation (/reset)\n", arg);
         }
     } else if (!strcmp(line, "/preset")) {
@@ -788,14 +793,37 @@ static void rb_add(rbuf *b, const char *s) {
 }
 static char *rb_take(rbuf *b) { if (!b->p) rb_add(b, ""); return b->p; }
 
+static int tool_is_json(const settings *st) {
+    return st->v[PK_TOOL_FORMAT].str && !strcmp(st->v[PK_TOOL_FORMAT].str, "json");
+}
+
+static void rb_json_str(rbuf *b, const char *s) {
+    rb_add(b, "\"");
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
+        char esc[8];
+        if (*p == '"') rb_add(b, "\\\"");
+        else if (*p == '\\') rb_add(b, "\\\\");
+        else if (*p == '\b') rb_add(b, "\\b");
+        else if (*p == '\f') rb_add(b, "\\f");
+        else if (*p == '\n') rb_add(b, "\\n");
+        else if (*p == '\r') rb_add(b, "\\r");
+        else if (*p == '\t') rb_add(b, "\\t");
+        else if (*p < 0x20) { snprintf(esc, sizeof esc, "\\u%04x", *p); rb_add(b, esc); }
+        else { esc[0] = (char)*p; esc[1] = 0; rb_add(b, esc); }
+    }
+    rb_add(b, "\"");
+}
+
 // The system turn of the first message of a conversation, "" when there is none (chat_render_prompt's rule, see there). NULL with err when a piece is missing.
 static char *system_turn(const settings *st, const char *system, const char *tools_block, char *err, size_t errsz) {
     const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str;
     const char *join = st->v[PK_TOOL_SYSTEM_JOIN].str, *effort_line = st->v[PK_EFFORT_LINE].str;
+    const char *bos = st->v[PK_BOS].str;
     const int has_sys = system && *system;
     const int separate = st->v[PK_SYSTEM_SEPARATE].str && !strcmp(st->v[PK_SYSTEM_SEPARATE].str, "on");
-    if (!(effort_line || has_sys || tools_block)) return xstrdup("");
-    if (!sp || !ss) {
+    const int sys_first = st->v[PK_SYSTEM_FIRST].str && !strcmp(st->v[PK_SYSTEM_FIRST].str, "on");
+    if (!(bos || effort_line || has_sys || tools_block)) return xstrdup("");
+    if ((has_sys || (!sys_first && (effort_line || tools_block))) && (!sp || !ss)) {
         snprintf(err, errsz, "a system prompt needs chat.system_prefix and chat.system_suffix in the model's profile");
         return NULL;
     }
@@ -810,32 +838,61 @@ static char *system_turn(const settings *st, const char *system, const char *too
         sprintf(line, "%.*s%s%s", (int)(at - effort_line), effort_line, level, at + strlen("{effort}"));
     }
     rbuf b = {0};
-    rb_add(&b, sp);
-    rb_add(&b, line);
-    rb_add(&b, tools_block);
-    if (!(effort_line && separate)) {
-        if (tools_block && has_sys) rb_add(&b, join);
-        if (has_sys) rb_add(&b, system);
+    if (bos) rb_add(&b, bos);
+    if (sys_first) {
+        if (has_sys) { rb_add(&b, sp); rb_add(&b, system); rb_add(&b, ss); }
+        if (tools_block) rb_add(&b, tools_block);
+        if (line) rb_add(&b, line);
+        free(line);
+        return rb_take(&b);
     }
-    rb_add(&b, ss);
-    if (effort_line && separate && has_sys) {
+    if (effort_line || has_sys || tools_block) {
         rb_add(&b, sp);
-        rb_add(&b, system);
+        rb_add(&b, line);
+        rb_add(&b, tools_block);
+        if (!(effort_line && separate)) {
+            if (tools_block && has_sys) rb_add(&b, join);
+            if (has_sys) rb_add(&b, system);
+        }
         rb_add(&b, ss);
+        if (effort_line && separate && has_sys) {
+            rb_add(&b, sp);
+            rb_add(&b, system);
+            rb_add(&b, ss);
+        }
     }
     free(line);
     return rb_take(&b);
 }
 
 static int tool_pieces_ok(const settings *st) {
+    if (tool_is_json(st)) {
+        static const int jkeys[] = {PK_TOOL_SYSTEM_HEAD, PK_TOOL_SYSTEM_TAIL, PK_TOOL_CALL_OPEN, PK_TOOL_ARGS_OPEN, PK_TOOL_RESPONSE_OPEN, PK_TOOL_RESPONSE_CLOSE};
+        for (size_t i = 0; i < sizeof jkeys / sizeof *jkeys; i++) if (!st->v[jkeys[i]].str) return 0;
+        return 1;
+    }
     static const int keys[] = {PK_TOOL_SYSTEM_HEAD, PK_TOOL_ITEM_PREFIX, PK_TOOL_SYSTEM_TAIL, PK_TOOL_CALL_OPEN, PK_TOOL_CALL_CLOSE, PK_TOOL_FUNCTION_OPEN, PK_TOOL_FUNCTION_CLOSE,
                                PK_TOOL_PARAM_OPEN, PK_TOOL_PARAM_CLOSE, PK_TOOL_NAME_END, PK_TOOL_RESPONSE_TURN, PK_TOOL_RESPONSE_OPEN, PK_TOOL_RESPONSE_CLOSE};
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) if (!st->v[keys[i]].str) return 0;
     return 1;
 }
 
-// One call as the model writes it (the example in tool.system_tail): <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>
+// One call as the model writes it: XML (<tool_call>\n<function=NAME>...) or JSON ([TOOL_CALLS]NAME[ARGS]{...}).
 static void render_call(rbuf *b, const settings *st, const chat_call *c) {
+    if (tool_is_json(st)) {
+        rb_add(b, st->v[PK_TOOL_CALL_OPEN].str);
+        rb_add(b, c->name);
+        rb_add(b, st->v[PK_TOOL_ARGS_OPEN].str);
+        rb_add(b, "{");
+        for (size_t i = 0; i < c->n; i++) {
+            if (i) rb_add(b, ", ");
+            rb_json_str(b, c->k[i]);
+            rb_add(b, ": ");
+            rb_json_str(b, c->v[i]);
+        }
+        rb_add(b, "}");
+        return;
+    }
     rb_add(b, st->v[PK_TOOL_CALL_OPEN].str);
     rb_add(b, "\n");
     rb_add(b, st->v[PK_TOOL_FUNCTION_OPEN].str);
@@ -858,12 +915,16 @@ static void render_call(rbuf *b, const settings *st, const chat_call *c) {
 }
 
 char *chat_render_messages(const settings *st, const chat_conversation *c, char *err, size_t errsz) {
-    const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str, *ap = st->v[PK_ASSISTANT_PREFIX].str, *as = st->v[PK_ASSISTANT_SUFFIX].str;
+    const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str;
+    const char *ap = st->v[PK_ASSISTANT_PREFIX].str ? st->v[PK_ASSISTANT_PREFIX].str : "";
+    const char *as = st->v[PK_ASSISTANT_SUFFIX].str;
     const char *sp = st->v[PK_SYSTEM_PREFIX].str, *ss = st->v[PK_SYSTEM_SUFFIX].str, *join = st->v[PK_TOOL_SYSTEM_JOIN].str, *close = st->v[PK_THINK_CLOSE].str;
     const char *think_on = st->v[PK_THINK_ON].str, *think_off = st->v[PK_THINK_OFF].str;
     const char *think = st->v[st->v[PK_THINK].num != 0 ? PK_THINK_ON : PK_THINK_OFF].str;
-    if (!up || !us || !ap || !as || !think_on || !think_off) {
-        snprintf(err, errsz, "the model's profile lacks chat.user_prefix, user_suffix, assistant_prefix, assistant_suffix, think_on or think_off");
+    const int json_tools = tool_is_json(st);
+    const int add_resp_suf = !(st->v[PK_TOOL_RESPONSE_SUFFIX].str && !strcmp(st->v[PK_TOOL_RESPONSE_SUFFIX].str, "off"));
+    if (!up || !us || !as || !think_on || !think_off) {
+        snprintf(err, errsz, "the model's profile lacks chat.user_prefix, user_suffix, assistant_suffix, think_on or think_off");
         return NULL;
     }
     if ((c->n_tools || c->force_call) && !tool_pieces_ok(st)) {
@@ -881,7 +942,8 @@ char *chat_render_messages(const settings *st, const chat_conversation *c, char 
     if (c->n_tools) {
         rb_add(&tb, st->v[PK_TOOL_SYSTEM_HEAD].str);
         for (size_t k = 0; k < c->n_tools; k++) {
-            rb_add(&tb, st->v[PK_TOOL_ITEM_PREFIX].str);
+            if (k && st->v[PK_TOOL_ITEM_SEP].str) rb_add(&tb, st->v[PK_TOOL_ITEM_SEP].str);
+            if (st->v[PK_TOOL_ITEM_PREFIX].str) rb_add(&tb, st->v[PK_TOOL_ITEM_PREFIX].str);
             rb_add(&tb, c->tools[k]);
         }
         rb_add(&tb, st->v[PK_TOOL_SYSTEM_TAIL].str);
@@ -913,7 +975,7 @@ char *chat_render_messages(const settings *st, const chat_conversation *c, char 
                 return NULL;
             }
             for (size_t k = 0; k < m->n_calls; k++) {
-                rb_add(&o, k ? "\n" : m->content && *m->content ? "\n\n" : "");
+                if (!json_tools) rb_add(&o, k ? "\n" : m->content && *m->content ? "\n\n" : "");
                 render_call(&o, st, &m->calls[k]);
             }
             rb_add(&o, as);
@@ -929,7 +991,7 @@ char *chat_render_messages(const settings *st, const chat_conversation *c, char 
             for (size_t k = i; k < j; k++) res[k - i] = (char *)(c->msgs[k].content ? c->msgs[k].content : "");
             char *turn = tools_response_turn(st, res, (int)(j - i));
             rb_add(&o, turn);
-            rb_add(&o, us);
+            if (add_resp_suf) rb_add(&o, us);
             free(turn);
             free(res);
             i = j - 1;
@@ -952,12 +1014,19 @@ char *chat_render_messages(const settings *st, const chat_conversation *c, char 
     rb_add(&o, c->force_call ? think_off : think); // a forced call is the answer itself, never part of the thinking
     if (c->force_call) { // the call is forced: the answer starts with the profile's opener of a call (and the function's name)
         rb_add(&o, st->v[PK_TOOL_CALL_OPEN].str);
-        rb_add(&o, "\n");
-        rb_add(&o, st->v[PK_TOOL_FUNCTION_OPEN].str);
-        if (c->force_name) {
-            rb_add(&o, c->force_name);
-            rb_add(&o, st->v[PK_TOOL_NAME_END].str);
+        if (json_tools) {
+            if (c->force_name) {
+                rb_add(&o, c->force_name);
+                rb_add(&o, st->v[PK_TOOL_ARGS_OPEN].str);
+            }
+        } else {
             rb_add(&o, "\n");
+            rb_add(&o, st->v[PK_TOOL_FUNCTION_OPEN].str);
+            if (c->force_name) {
+                rb_add(&o, c->force_name);
+                rb_add(&o, st->v[PK_TOOL_NAME_END].str);
+                rb_add(&o, "\n");
+            }
         }
     }
     rb_add(&o, c->prefill);

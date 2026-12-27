@@ -9,6 +9,7 @@
 // (tests/data/qdecode_blocks.bin: random, edge, grid-cover and real blocks) and random blocks of each type.
 // usage: ONEAPI_DEVICE_SELECTOR=opencl:cpu test_lowiq_cpu_dev qdecode_blocks.bin [n_random [TYPE:raw tensor file ...]]   (raw files: tools/qdecode_extract.py; every k-th block, at most 60000 of each)
 #include <sycl/sycl.hpp>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +23,7 @@ extern "C" {
 #include "lowiq_batch_model.h"
 
 // what kernels.cpp provides to kernels_lowiq.h
-constexpr uint32_t T_IQ3_XXS = 18, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ2_S = 22, T_IQ1_M = 29;
+constexpr uint32_t T_IQ3_XXS = 18, T_IQ1_S = 19, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ2_S = 22, T_IQ1_M = 29, T_MXFP4 = 39;
 struct Sub { uint32_t w[8]; int lo, hi; float d, dm; };
 [[noreturn]] static void die(const char *fmt, ...) {
     va_list ap;
@@ -37,12 +38,126 @@ struct Sub { uint32_t w[8]; int lo, hi; float d, dm; };
 
 struct Out { int v, lo, hi; float d; };
 
+template <uint32_t T> static inline Sub decode_any(const uint8_t *row, uint32_t sb, const uint32_t *grid) {
+    if constexpr (T == T_MXFP4) {
+        qd_sub o;
+        qd_decode_mxfp4(row + static_cast<size_t>(sb >> 3) * 136u, static_cast<int>(sb & 7u), nullptr, &o);
+        Sub d;
+        for (uint32_t g = 0; g < 8; g++)
+            d.w[g] = static_cast<uint32_t>(static_cast<uint8_t>(o.q[4 * g])) | (static_cast<uint32_t>(static_cast<uint8_t>(o.q[4 * g + 1])) << 8) |
+                     (static_cast<uint32_t>(static_cast<uint8_t>(o.q[4 * g + 2])) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(o.q[4 * g + 3])) << 24);
+        d.lo = o.isc[0];
+        d.hi = o.isc[1];
+        d.d = o.dscale;
+        d.dm = 0.0f;
+        return d;
+    } else {
+        return decode_lowiq<T>(row, sb, grid);
+    }
+}
+
+template <uint32_t T> static int check_dense_768(sycl::queue &q, const char *name, const qd_tables &tb) {
+    constexpr int N_IN = 768, N_ROWS = 16, N_VEC = 3, SUBS = N_IN / 32;
+    constexpr int QT = static_cast<int>(T);
+    const size_t row_bytes = static_cast<size_t>(N_IN / 256) * static_cast<size_t>(qd_block_bytes(QT));
+    const size_t xblk = T == T_MXFP4 ? 32 : 256;
+    const size_t nsc = static_cast<size_t>(N_IN) / xblk;
+    if (row_bytes % 2 != 0) { printf("FAIL: %s 768-wide row_bytes %zu not 2-byte aligned\n", name, row_bytes); return 1; }
+    std::vector<uint8_t> w(row_bytes * N_ROWS);
+    std::vector<int8_t> xq(static_cast<size_t>(N_VEC) * N_IN);
+    std::vector<float> xd(static_cast<size_t>(N_VEC) * nsc);
+    uint64_t s = 0x517cc1b727220a95ull ^ (static_cast<uint64_t>(T) * 2654435761ull);
+    auto rn = [&]() -> uint64_t { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; };
+    for (size_t r = 0; r < N_ROWS; r++)
+        for (size_t b = 0; b < N_IN / 256; b++) {
+            uint8_t *blk = w.data() + r * row_bytes + b * static_cast<size_t>(qd_block_bytes(QT));
+            for (int i = 0; i < qd_block_bytes(QT); i++) blk[i] = static_cast<uint8_t>(rn() >> 40);
+            if constexpr (T == T_IQ1_M) {
+                const uint16_t dh = static_cast<uint16_t>(0x2000 + (rn() % 0x0800));
+                for (int k = 0; k < 4; k++) blk[48 + 2 * k + 1] = static_cast<uint8_t>((blk[48 + 2 * k + 1] & 0x0f) | (((dh >> (4 * k)) & 15u) << 4));
+            } else if constexpr (T == T_MXFP4) {
+                for (int sb = 0; sb < 8; sb++) blk[17 * sb] = static_cast<uint8_t>(120 + (rn() % 5));
+            } else {
+                const uint16_t dh = static_cast<uint16_t>(0x2000 + (rn() % 0x0800));
+                memcpy(blk, &dh, 2);
+            }
+        }
+    for (auto &v : xq) v = static_cast<int8_t>((rn() % 255) - 127);
+    for (auto &v : xd) v = static_cast<float>((rn() % 1000) + 1) / 20000.0f;
+    uint8_t *dw = sycl::malloc_device<uint8_t>(w.size(), q);
+    int8_t *dxq = sycl::malloc_device<int8_t>(xq.size(), q);
+    float *dxd = sycl::malloc_device<float>(xd.size(), q);
+    float *dy = sycl::malloc_device<float>(N_VEC * N_ROWS, q);
+    q.memcpy(dw, w.data(), w.size()).wait();
+    q.memcpy(dxq, xq.data(), xq.size()).wait();
+    q.memcpy(dxd, xd.data(), xd.size() * 4).wait();
+    const uint32_t *grid = T == T_MXFP4 ? nullptr : lowiq_dev(q);
+    // SG16 mv_quant-equivalent reduction over the odd-block (768-wide, 2-byte aligned) rows
+    q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(N_VEC) * N_ROWS * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        sycl::sub_group sg = it.get_sub_group();
+        const uint32_t lane = sg.get_local_linear_id();
+        const uint32_t row_all = static_cast<uint32_t>(it.get_group(0));
+        const uint32_t v = row_all / N_ROWS, row = row_all % N_ROWS;
+        float acc = 0.0f;
+        for (uint32_t sb = lane; sb < SUBS; sb += 16) {
+            const Sub d = decode_any<T>(dw + static_cast<size_t>(row) * row_bytes, sb, grid);
+            const int8_t *xp = dxq + static_cast<size_t>(v) * N_IN + static_cast<size_t>(sb) * 32;
+            int lo = 0, hi = 0;
+            for (int i = 0; i < 16; i++) lo += static_cast<int>(static_cast<int8_t>((d.w[i >> 2] >> (8 * (i & 3))) & 255u)) * static_cast<int>(xp[i]);
+            for (int i = 16; i < 32; i++) hi += static_cast<int>(static_cast<int8_t>((d.w[i >> 2] >> (8 * (i & 3))) & 255u)) * static_cast<int>(xp[i]);
+            const float dx = dxd[static_cast<size_t>(v) * nsc + (sb * 32) / xblk];
+            acc += (d.d * dx) * static_cast<float>(lo * d.lo + hi * d.hi);
+        }
+        const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (lane == 0) dy[static_cast<size_t>(v) * N_ROWS + row] = sum;
+    }).wait();
+    std::vector<float> y(N_VEC * N_ROWS);
+    q.memcpy(y.data(), dy, y.size() * 4).wait();
+    sycl::free(dw, q); sycl::free(dxq, q); sycl::free(dxd, q); sycl::free(dy, q);
+    double worst = 0.0;
+    long bad = 0;
+    for (int v = 0; v < N_VEC; v++)
+        for (int r = 0; r < N_ROWS; r++) {
+            double ref = 0.0, mag = 0.0;
+            for (int sb = 0; sb < SUBS; sb++) {
+                qd_sub o;
+                qd_decode(QT, w.data() + static_cast<size_t>(r) * row_bytes + static_cast<size_t>(sb >> 3) * static_cast<size_t>(qd_block_bytes(QT)), sb & 7, &tb, &o);
+                const float dx = xd[static_cast<size_t>(v) * nsc + (sb * 32) / xblk];
+                for (int i = 0; i < 32; i++) {
+                    const double term = static_cast<double>(qd_value(&o, i)) * static_cast<double>(xq[static_cast<size_t>(v) * N_IN + sb * 32 + i]) * static_cast<double>(dx);
+                    ref += term;
+                    mag += std::fabs(term);
+                }
+            }
+            const float got = y[static_cast<size_t>(v) * N_ROWS + r];
+            const double rel = std::isfinite(got) ? std::fabs(static_cast<double>(got) - ref) / (mag > 1e-30 ? mag : 1e-30) : INFINITY;
+            if (rel > worst) worst = rel;
+            if (rel > 1e-5) bad++;
+        }
+    printf("dense768 %-8s row_bytes %zu (mod4=%zu)  outputs %d  worst rel %.3g  mismatches %ld\n",
+           name, row_bytes, row_bytes % 4, N_VEC * N_ROWS, worst, bad);
+    return bad != 0;
+}
+
 template <uint32_t T> static void run(sycl::queue &q, const uint8_t *blocks, size_t nblk, const int8_t *act, Out *out) {
-    const uint32_t *grid = lowiq_dev(q);
+    const uint32_t *grid = T == T_MXFP4 ? nullptr : lowiq_dev(q);
     const size_t nsub = nblk * 8;
     q.parallel_for(sycl::range<1>(nsub), [=](sycl::id<1> id) {
         const uint32_t sb = static_cast<uint32_t>(id[0]);
-        const Sub d = decode_lowiq<T>(blocks, sb, grid);   // row = the consecutive blocks; sub-block sb of the row, as the kernels address it
+        Sub d;
+        if constexpr (T == T_MXFP4) {
+            qd_sub o;
+            qd_decode_mxfp4(blocks + static_cast<size_t>(sb >> 3) * 136u, static_cast<int>(sb & 7u), nullptr, &o);
+            for (uint32_t g = 0; g < 8; g++)
+                d.w[g] = static_cast<uint32_t>(static_cast<uint8_t>(o.q[4 * g])) | (static_cast<uint32_t>(static_cast<uint8_t>(o.q[4 * g + 1])) << 8) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(o.q[4 * g + 2])) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(o.q[4 * g + 3])) << 24);
+            d.lo = o.isc[0];
+            d.hi = o.isc[1];
+            d.d = o.dscale;
+            d.dm = 0.0f;
+        } else {
+            d = decode_lowiq<T>(blocks, sb, grid);   // row = the consecutive blocks; sub-block sb of the row, as the kernels address it
+        }
         const int8_t *a = act + static_cast<size_t>(sb) * 32;
         // the tiles as mm_quant builds them: lo = words 0..3, hi = words 4..7, the other words zero
         uint32_t lo[8], hi[8];
@@ -64,36 +179,39 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_lowiq_cpu_dev qdecode_blocks.bin [n_random]\n"); return 2; }
     const int n_random = argc > 2 ? atoi(argv[2]) : 2000;
     static const qd_tables TB = {ksigns_iq2xs, iq2xxs_grid, iq2xs_grid, iq2s_grid, iq1s_grid, iq3xxs_grid, iq3s_grid};
-    static const int TYPES[5] = {QD_IQ3_XXS, QD_IQ2_XXS, QD_IQ2_XS, QD_IQ2_S, QD_IQ1_M};
-    std::vector<uint8_t> blk[5];
+    static const int TYPES[7] = {QD_IQ3_XXS, QD_IQ2_XXS, QD_IQ2_XS, QD_IQ2_S, QD_IQ1_M, QD_IQ1_S, QD_MXFP4};
+    std::vector<uint8_t> blk[7];
     FILE *f = fopen(argv[1], "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", argv[1]); return 2; }
     uint8_t tb;
-    long golden[5] = {0, 0, 0, 0, 0};
+    long golden[7] = {0, 0, 0, 0, 0, 0, 0};
     while (fread(&tb, 1, 1, f) == 1) {
         const int bs = qd_block_bytes(tb);
         uint8_t b[256], h[8];
         if (bs <= 0 || fread(b, 1, bs, f) != (size_t)bs || fread(h, 1, 8, f) != 8) { fprintf(stderr, "bad golden file\n"); return 2; }
-        for (int t = 0; t < 5; t++)
+        for (int t = 0; t < 7; t++)
             if (TYPES[t] == tb) { blk[t].insert(blk[t].end(), b, b + bs); golden[t]++; }
     }
     fclose(f);
-    for (int t = 0; t < 5; t++) {
+    for (int t = 0; t < 7; t++) {
         const int bs = qd_block_bytes(TYPES[t]);
         for (int k = 0; k < n_random; k++) {
             uint8_t b[256];
             for (int i = 0; i < bs; i++) b[i] = (uint8_t)(xs() >> 40);
-            if (TYPES[t] == QD_IQ1_M) b[55] &= 0xbf; else b[1] &= 0x7b;   // a finite fp16 d
+            if (TYPES[t] == QD_IQ1_M) b[55] &= 0xbf;
+            else if (TYPES[t] == QD_MXFP4) {
+                for (int s = 0; s < 8; s++) b[17 * s] = (uint8_t)(2 + ((k * 8 + s) % 239));
+            } else b[1] &= 0x7b;   // a finite fp16 d
             blk[t].insert(blk[t].end(), b, b + bs);
         }
     }
-    static const char *NAMES5[5] = {"IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_M"};
-    long real[5] = {0, 0, 0, 0, 0};
+    static const char *NAMES5[7] = {"IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_M", "IQ1_S", "MXFP4"};
+    long real[7] = {0, 0, 0, 0, 0, 0, 0};
     for (int a = 3; a < argc; a++) {   // TYPE:file of consecutive real blocks
         const char *colon = strchr(argv[a], ':');
         if (!colon) { fprintf(stderr, "TYPE:file expected: %s\n", argv[a]); return 2; }
         int t = -1;
-        for (int k = 0; k < 5; k++) if (strlen(NAMES5[k]) == (size_t)(colon - argv[a]) && !strncmp(NAMES5[k], argv[a], colon - argv[a])) t = k;
+        for (int k = 0; k < 7; k++) if (strlen(NAMES5[k]) == (size_t)(colon - argv[a]) && !strncmp(NAMES5[k], argv[a], colon - argv[a])) t = k;
         FILE *rf = t < 0 ? nullptr : fopen(colon + 1, "rb");
         if (!rf) { fprintf(stderr, "cannot use %s\n", argv[a]); return 2; }
         const int bs = qd_block_bytes(TYPES[t]);
@@ -115,7 +233,7 @@ int main(int argc, char **argv) {
     }
     printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
     int rc = 0;
-    for (int t = 0; t < 5; t++) {
+    for (int t = 0; t < 7; t++) {
         const int type = TYPES[t], bs = qd_block_bytes(type);
         const size_t nblk = blk[t].size() / bs, nsub = nblk * 8;
         uint8_t *dblk = sycl::malloc_device<uint8_t>(blk[t].size(), q);
@@ -131,7 +249,9 @@ int main(int argc, char **argv) {
             case QD_IQ2_XXS: run<T_IQ2_XXS>(q, dblk, nblk, dact, dout); break;
             case QD_IQ2_XS: run<T_IQ2_XS>(q, dblk, nblk, dact, dout); break;
             case QD_IQ2_S: run<T_IQ2_S>(q, dblk, nblk, dact, dout); break;
-            default: run<T_IQ1_M>(q, dblk, nblk, dact, dout); break;
+            case QD_IQ1_M: run<T_IQ1_M>(q, dblk, nblk, dact, dout); break;
+            case QD_IQ1_S: run<T_IQ1_S>(q, dblk, nblk, dact, dout); break;
+            default: run<T_MXFP4>(q, dblk, nblk, dact, dout); break;
         }
         std::vector<Out> out(nsub);
         q.memcpy(out.data(), dout, nsub * sizeof(Out)).wait();
@@ -164,9 +284,16 @@ int main(int argc, char **argv) {
             split += out[sb].lo != out[sb].hi;
         }
         printf("%-8s blocks %zu (golden %ld, real %ld)  sub-blocks %zu  differing halves' scales %ld  device v != host v %ld  device decode != host %ld  device dot != exact %ld  skipped %ld\n",
-               type == QD_IQ3_XXS ? "IQ3_XXS" : type == QD_IQ2_XXS ? "IQ2_XXS" : type == QD_IQ2_XS ? "IQ2_XS" : type == QD_IQ2_S ? "IQ2_S" : "IQ1_M", nblk, golden[t], real[t], nsub, split, bad_v, bad_dec, bad_exact, skipped);
+               type == QD_IQ3_XXS ? "IQ3_XXS" : type == QD_IQ2_XXS ? "IQ2_XXS" : type == QD_IQ2_XS ? "IQ2_XS" : type == QD_IQ2_S ? "IQ2_S" : type == QD_IQ1_M ? "IQ1_M" : type == QD_IQ1_S ? "IQ1_S" : "MXFP4", nblk, golden[t], real[t], nsub, split, bad_v, bad_dec, bad_exact, skipped);
         if (bad_v || bad_dec || bad_exact || skipped > (long)nsub / 100) rc = 1;
     }
+    rc |= check_dense_768<T_IQ3_XXS>(q, "IQ3_XXS", TB);
+    rc |= check_dense_768<T_IQ2_XXS>(q, "IQ2_XXS", TB);
+    rc |= check_dense_768<T_IQ2_XS>(q, "IQ2_XS", TB);
+    rc |= check_dense_768<T_IQ2_S>(q, "IQ2_S", TB);
+    rc |= check_dense_768<T_IQ1_M>(q, "IQ1_M", TB);
+    rc |= check_dense_768<T_IQ1_S>(q, "IQ1_S", TB);
+    rc |= check_dense_768<T_MXFP4>(q, "MXFP4", TB);
     printf("%s\n", rc ? "FAIL" : "PASS");
     return rc;
 }

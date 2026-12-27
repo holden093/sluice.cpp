@@ -64,7 +64,7 @@
 #define QD_BLOCK 256
 
 // Type ids are ggml's.
-enum { QD_Q4_K = 12, QD_IQ1_S = 19, QD_IQ2_XXS = 16, QD_IQ2_XS = 17, QD_IQ3_XXS = 18, QD_IQ3_S = 21, QD_IQ2_S = 22, QD_IQ1_M = 29 };
+enum { QD_Q4_K = 12, QD_IQ1_S = 19, QD_IQ2_XXS = 16, QD_IQ2_XS = 17, QD_IQ3_XXS = 18, QD_IQ3_S = 21, QD_IQ2_S = 22, QD_IQ1_M = 29, QD_MXFP4 = 39 };
 
 typedef struct qd_sub {
     int8_t q[32];
@@ -96,6 +96,7 @@ QD_FN int qd_block_bytes(int type) {
         case QD_IQ2_XXS: return 66;
         case QD_IQ1_M: return 56;
         case QD_IQ1_S: return 50;
+        case QD_MXFP4: return 136;
         default: return 0;
     }
 }
@@ -272,6 +273,28 @@ QD_FN void qd_decode_iq1_m(const uint8_t *b, int s, const qd_tables *t, qd_sub *
     qd_zero_min(o);
 }
 
+// E8M0 scale divided by 2 (bit-identical to ggml_e8m0_to_fp32_half; E2M1 integer LUT values are doubled).
+QD_FN float qd_e8m0_half(uint8_t x) {
+    const uint32_t bits = x < 2 ? (0x00200000u << x) : ((uint32_t)(x - 1u) << 23);
+    float f;
+    __builtin_memcpy(&f, &bits, 4);
+    return f;
+}
+
+// MXFP4: 8 consecutive 17-byte blocks (e (1) + qs[16] split-half nibbles) per 256-weight super-block.
+QD_FN void qd_decode_mxfp4(const uint8_t *b, int s, const qd_tables *t, qd_sub *o) {
+    (void)t;
+    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    const uint8_t *mb = b + 17 * s;
+    for (int j = 0; j < 16; j++) {
+        o->q[j] = kv[mb[1 + j] & 0x0fu];
+        o->q[j + 16] = kv[mb[1 + j] >> 4];
+    }
+    o->isc[0] = o->isc[1] = 1;
+    o->dscale = qd_e8m0_half(mb[0]);
+    qd_zero_min(o);
+}
+
 QD_FN void qd_decode(int type, const uint8_t *b, int s, const qd_tables *t, qd_sub *o) {
     switch (type) {
         case QD_Q4_K: qd_decode_q4_k(b, s, t, o); break;
@@ -282,6 +305,7 @@ QD_FN void qd_decode(int type, const uint8_t *b, int s, const qd_tables *t, qd_s
         case QD_IQ2_S: qd_decode_iq2_s(b, s, t, o); break;
         case QD_IQ1_S: qd_decode_iq1_s(b, s, t, o); break;
         case QD_IQ1_M: qd_decode_iq1_m(b, s, t, o); break;
+        case QD_MXFP4: qd_decode_mxfp4(b, s, t, o); break;
         default: for (int i = 0; i < 32; i++) o->q[i] = 0; o->isc[0] = o->isc[1] = 1; o->imin = 0; o->dscale = o->dmin = 0.0f; break;
     }
 }

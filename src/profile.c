@@ -65,6 +65,12 @@ static const key_def keys[PK_N] = {
     [PK_EFFORT] = {"effort", K_STR},
     [PK_SYSTEM_SEPARATE] = {"chat.system_separate", K_STR, 0, 0, "on|off"},
     [PK_TOOL_RESPONSE_SEPARATE] = {"tool.response_separate", K_STR, 0, 0, "on|off"},
+    [PK_BOS] = {"chat.bos", K_STR},
+    [PK_SYSTEM_FIRST] = {"chat.system_first", K_STR, 0, 0, "on|off"},
+    [PK_TOOL_FORMAT] = {"tool.format", K_STR, 0, 0, "xml|json"},
+    [PK_TOOL_ARGS_OPEN] = {"tool.args_open", K_STR},
+    [PK_TOOL_ITEM_SEP] = {"tool.item_sep", K_STR},
+    [PK_TOOL_RESPONSE_SUFFIX] = {"tool.response_suffix", K_STR, 0, 0, "on|off"},
 };
 
 const char *profile_key_name(int key) { return keys[key].name; }
@@ -113,7 +119,7 @@ static char *trim(char *s) {
     return s;
 }
 
-// Backslash escapes in string values: \n, \t and \\. Returns NULL (and the offending character in *bad) on any other.
+// Backslash escapes in string values: \n, \t, \s (space) and \\. Returns NULL (and the offending character in *bad) on any other.
 static char *unescape(const char *s, char *bad) {
     char *out = xmalloc(strlen(s) + 1), *w = out;
     for (; *s; s++) {
@@ -121,6 +127,7 @@ static char *unescape(const char *s, char *bad) {
         s++;
         if (*s == 'n') *w++ = '\n';
         else if (*s == 't') *w++ = '\t';
+        else if (*s == 's') *w++ = ' ';
         else if (*s == '\\') *w++ = '\\';
         else { *bad = *s; free(out); return NULL; }
     }
@@ -294,19 +301,21 @@ int settings_effort_valid(const settings *st, const char *name) {
 
 const char *settings_effort(const settings *st) {
     if (!st->v[PK_EFFORT_LINE].str) return NULL;
-    if (st->v[PK_THINK].num == 0) return st->v[PK_EFFORT_OFF].str;
+    if (st->v[PK_THINK].num == 0 && st->v[PK_EFFORT_OFF].str) return st->v[PK_EFFORT_OFF].str;
     return st->v[PK_EFFORT].str;
 }
 
-// A profile with chat.effort_line must name its levels: chat.efforts lists them, chat.effort_off is one of them (the level that means no thinking) and `effort`,
-// the level used while thinking is on, is another. Without chat.effort_line these keys are not used and may be absent.
+// A profile with chat.effort_line must name its levels: chat.efforts lists them, `effort` is one of them (the level used while thinking is on),
+// and chat.effort_off, when set, is another (the level that means no thinking). Without chat.effort_line these keys are not used and may be absent.
 static int check_effort(const settings *st, char *err, size_t errsz) {
     if (!st->v[PK_EFFORT_LINE].str) return 0;
     const setting *l = &st->v[PK_EFFORT_LINE], *ls = &st->v[PK_EFFORTS], *off = &st->v[PK_EFFORT_OFF], *e = &st->v[PK_EFFORT];
     if (!strstr(l->str, "{effort}")) { snprintf(err, errsz, "chat.effort_line (%s) must contain {effort}", l->src); return -1; }
-    if (!ls->str || !off->str || !e->str) { snprintf(err, errsz, "chat.effort_line is set (%s): chat.efforts, chat.effort_off and effort must be set too", l->src); return -1; }
-    if (!settings_effort_valid(st, off->str)) { snprintf(err, errsz, "chat.effort_off '%s' (%s) is not one of chat.efforts (%s)", off->str, off->src, ls->str); return -1; }
-    if (!strcmp(e->str, off->str)) { snprintf(err, errsz, "effort '%s' (%s) is the level that means no thinking: leave it out and set think = off", e->str, e->src); return -1; }
+    if (!ls->str || !e->str) { snprintf(err, errsz, "chat.effort_line is set (%s): chat.efforts and effort must be set too", l->src); return -1; }
+    if (off->str) {
+        if (!settings_effort_valid(st, off->str)) { snprintf(err, errsz, "chat.effort_off '%s' (%s) is not one of chat.efforts (%s)", off->str, off->src, ls->str); return -1; }
+        if (!strcmp(e->str, off->str)) { snprintf(err, errsz, "effort '%s' (%s) is the level that means no thinking: leave it out and set think = off", e->str, e->src); return -1; }
+    }
     if (!settings_effort_valid(st, e->str)) { snprintf(err, errsz, "effort '%s' (%s) is not one of chat.efforts (%s)", e->str, e->src, ls->str); return -1; }
     return 0;
 }
@@ -379,6 +388,7 @@ static const key_def config_keys[CK_N] = {
     CKEY(CK_GROW_BACKGROUND, "grow_background", K_BOOL),
     CKEY(CK_PRELOAD_HOT, "preload_hot", K_BOOL),
     CKEY(CK_NGRAM_TABLE, "ngram_table", K_STR),
+    CKEY(CK_DRAFT_MODEL, "draft_model", K_STR),
     CKEY(CK_RESTORE_POINTS_MIB, "restore_points_mib", K_WHOLE, 0, 0, NULL, CK_MIB_MAX),
     CKEY(CK_DRAFT_COST, "draft_cost", K_BOOL),
     CKEY(CK_CPUS, "cpus", K_STR),

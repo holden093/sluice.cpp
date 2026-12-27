@@ -21,6 +21,7 @@ typedef struct {
     int n_threads;
     int mtp; // load the MTP draft head, and run it on every decoded token
     int draft_max; // --draft-max: the largest n_keep of a verify decode; a GPU backend that keeps rollback points allocates and imports its snapshots at load
+    const char *draft_model; // --draft-model: companion GGUF carrying the MTP head when the main model file has none
     int gpu; // decode on the integrated GPU (src/sycl/gpu_sycl.cpp) where it can, else on the CPU
     int dump_attn; // --dump-attn: the CPU decodes (the attention dump is a CPU debug path), so a GPU backend must leave the expert slots in the GGUF layout
     const struct arch_desc *arch_override; // tests: use this architecture descriptor instead of the one named by the GGUF (NULL: the GGUF's)

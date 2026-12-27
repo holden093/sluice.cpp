@@ -9,7 +9,7 @@
 option(SLUICE_SERVER_FUZZ "Build the libFuzzer targets of the server core and of the engine parsers (needs clang)" OFF)
 set(SLUICE_FUZZ_EXTRA "" CACHE STRING "Extra compile options of the libFuzzer targets of the engine parsers, a ;-separated list (still accepted, and no longer needed: -fno-sanitize=alignment was how the campaigns got past finding 1 of F1-a, which is fixed; docs/dev/fuzzing.md)")
 set(_pf tests/fuzz)
-set(_pf_engine src/util.c src/gguf.c src/profile.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_qwen4.c src/tables.c)
+set(_pf_engine src/util.c src/gguf.c src/profile.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_qwen4.c src/pretok_tekken.c src/tables.c)
 set(_pf_sources_gguf ${_pf}/fuzz_gguf.c ${_pf}/support.c ${_pf}/fuzz_arch.c ${_pf_engine})
 set(_pf_sources_profile ${_pf}/fuzz_profile.c ${_pf}/support.c src/util.c src/gguf.c src/profile.c)
 set(_pf_sources_tokenizer ${_pf}/fuzz_tokenizer.c ${_pf}/support.c ${_pf}/fuzz_arch.c ${_pf_engine})
@@ -58,7 +58,7 @@ set_tests_properties(fuzz_replay_profile PROPERTIES ENVIRONMENT "SLUICE_FUZZ_REA
 
 # The merge of one word of the tokenizer against the scan that it replaced (tests/test_bpe_merge.c; finding 10 of F1-a). The test
 # includes src/tokenizer.c itself, so that it can call the static bpe_word: tokenizer.c is not in its source list.
-set(_bpe_engine src/util.c src/gguf.c src/profile.c src/pretok.c src/pretok_qwen35.c src/pretok_qwen4.c src/tables.c)
+set(_bpe_engine src/util.c src/gguf.c src/profile.c src/pretok.c src/pretok_qwen35.c src/pretok_qwen4.c src/pretok_tekken.c src/tables.c)
 add_executable(test_bpe_merge tests/test_bpe_merge.c ${_pf}/support.c ${_pf}/fuzz_arch.c ${_bpe_engine})
 target_compile_options(test_bpe_merge PRIVATE -UNDEBUG -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Wall -Wextra -Wshadow)
 target_compile_definitions(test_bpe_merge PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")

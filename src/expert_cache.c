@@ -145,6 +145,7 @@ uint8_t *ec_slot_ptr(const expert_cache *c, int s) { return slot_ptr(c, s); }
 
 static inline uint64_t align_down(uint64_t v) { return v & ~(uint64_t)(SECTOR - 1); }
 static inline uint64_t align_up(uint64_t v) { return (v + SECTOR - 1) & ~(uint64_t)(SECTOR - 1); }
+static inline size_t gate_slot_span(const expert_layer_spec *sp) { return sp->gate_bytes ? align_up(sp->gate_bytes) + SECTOR : 0; }
 
 static uint64_t aligned_span(uint64_t off, uint32_t bytes) { return align_up(off + bytes) - align_down(off); }
 
@@ -286,7 +287,7 @@ expert_cache *ec_create_visits(pool *p, const char *path, size_t bytes, int n_la
     uint64_t slot_bytes = 0;
     for (int l = 0; l < n_layers; l++) {
         const expert_layer_spec *s = &specs[l];
-        uint64_t b = (align_up(s->gate_bytes) + SECTOR) + (align_up(s->up_bytes) + SECTOR) + (align_up(s->down_bytes) + SECTOR);
+        uint64_t b = gate_slot_span(s) + (align_up(s->up_bytes) + SECTOR) + (align_up(s->down_bytes) + SECTOR);
         if (b > slot_bytes) slot_bytes = b;
     }
     c->slot_bytes = slot_bytes;
@@ -700,6 +701,7 @@ static void part_range(const expert_cache *c, int layer, int expert, int part, u
     const expert_layer_spec *sp = &c->specs[layer];
     uint64_t off = part == 0 ? sp->gate_off : part == 1 ? sp->up_off : sp->down_off;
     const uint32_t bytes = part == 0 ? sp->gate_bytes : part == 1 ? sp->up_bytes : sp->down_bytes;
+    if (!bytes) { *base = *span = 0; return; }
     off += (uint64_t)expert * bytes;
     *base = align_down(off);
     *span = aligned_span(off, bytes);
@@ -744,9 +746,10 @@ static void load_part(expert_cache *c, int layer, int slot_idx, int expert, int 
     size_t start = 0;
     switch (part) {
         case 0: off = sp->gate_off; bytes = sp->gate_bytes; break;
-        case 1: off = sp->up_off; bytes = sp->up_bytes; start = align_up(sp->gate_bytes) + SECTOR; break;
-        default: off = sp->down_off; bytes = sp->down_bytes; start = align_up(sp->gate_bytes) + SECTOR + align_up(sp->up_bytes) + SECTOR; break;
+        case 1: off = sp->up_off; bytes = sp->up_bytes; start = gate_slot_span(sp); break;
+        default: off = sp->down_off; bytes = sp->down_bytes; start = gate_slot_span(sp) + align_up(sp->up_bytes) + SECTOR; break;
     }
+    if (!bytes) return;
     off += (uint64_t)expert * bytes;
     uint64_t base = align_down(off);
     uint64_t span = aligned_span(off, bytes);
@@ -815,9 +818,10 @@ static void load_run(expert_cache *c, long i0, int k, int part, uint64_t *log_ba
     size_t start = 0;
     switch (part) {
         case 0: part_off = sp->gate_off; bytes = sp->gate_bytes; break;
-        case 1: part_off = sp->up_off; bytes = sp->up_bytes; start = align_up(sp->gate_bytes) + SECTOR; break;
-        default: part_off = sp->down_off; bytes = sp->down_bytes; start = align_up(sp->gate_bytes) + SECTOR + align_up(sp->up_bytes) + SECTOR; break;
+        case 1: part_off = sp->up_off; bytes = sp->up_bytes; start = gate_slot_span(sp); break;
+        default: part_off = sp->down_off; bytes = sp->down_bytes; start = gate_slot_span(sp) + align_up(sp->up_bytes) + SECTOR; break;
     }
+    if (!bytes) return;
     struct iovec iov[EC_RUN_MAX_CAP];
     uint8_t *dst[EC_RUN_MAX_CAP];
     uint64_t base[EC_RUN_MAX_CAP], off[EC_RUN_MAX_CAP], span[EC_RUN_MAX_CAP], ov[EC_RUN_MAX_CAP];
@@ -1068,13 +1072,13 @@ void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch,
         c->stats.io_seconds += now_sec() - t0;
         for (int m = 0; m < nmiss; m++) {
             int e = miss_expert[m];
-            c->stats.bytes_read += aligned_span(sp->gate_off + (uint64_t)e * sp->gate_bytes, sp->gate_bytes) +
+            c->stats.bytes_read += (sp->gate_bytes ? aligned_span(sp->gate_off + (uint64_t)e * sp->gate_bytes, sp->gate_bytes) : 0) +
                                    aligned_span(sp->up_off + (uint64_t)e * sp->up_bytes, sp->up_bytes) +
                                    aligned_span(sp->down_off + (uint64_t)e * sp->down_bytes, sp->down_bytes);
         }
     }
 
-    size_t up_start = align_up(sp->gate_bytes) + SECTOR;
+    size_t up_start = gate_slot_span(sp);
     size_t down_start = up_start + align_up(sp->up_bytes) + SECTOR;
     for (int i = 0; i < n; i++) {
         int e = ids[i];
@@ -1082,7 +1086,7 @@ void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch,
         uint64_t g = sp->gate_off + (uint64_t)e * sp->gate_bytes;
         uint64_t u = sp->up_off + (uint64_t)e * sp->up_bytes;
         uint64_t d = sp->down_off + (uint64_t)e * sp->down_bytes;
-        out[i].gate = base + (g - align_down(g));
+        out[i].gate = sp->gate_bytes ? base + (g - align_down(g)) : NULL;
         out[i].up = base + up_start + (u - align_down(u));
         out[i].down = base + down_start + (d - align_down(d));
     }
@@ -1176,7 +1180,7 @@ static void prefetch_impl(expert_cache *c, int visit, const int *ids, int n, int
     q_append(c, visit, load_slot, load_expert, nload, 0, 1);
     for (int m = 0; m < nload; m++) {
         const int e = load_expert[m];
-        c->stats.prefetch_bytes += aligned_span(sp->gate_off + (uint64_t)e * sp->gate_bytes, sp->gate_bytes) +
+        c->stats.prefetch_bytes += (sp->gate_bytes ? aligned_span(sp->gate_off + (uint64_t)e * sp->gate_bytes, sp->gate_bytes) : 0) +
                                    aligned_span(sp->up_off + (uint64_t)e * sp->up_bytes, sp->up_bytes) +
                                    aligned_span(sp->down_off + (uint64_t)e * sp->down_bytes, sp->down_bytes);
     }
