@@ -133,19 +133,28 @@ build/sluice -m models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf --ngram-t
 
 #### Server and coding agent (`sluice-server` and `sluice-agent`)
 
-Start the server in terminal 1 (replace the `-m` and optional `--ngram-table` arguments to match your chosen model):
+To use any OpenAI- or Anthropic-compatible coding agent or client on `http://127.0.0.1:8080` (the default TCP address; replace `-m` and optional `--ngram-table` for your model):
 
 ```sh
+build/sluice-server -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --cache-mib 12288
+```
+
+Point OpenAI clients at `http://127.0.0.1:8080/v1` and Anthropic clients at `http://127.0.0.1:8080`, using model name `sluice`.
+
+To use `sluice-agent` over a private Unix socket (preferred with `sluice-agent`), start the server in terminal 1:
+
+```sh
+mkdir -p -m 700 "$XDG_RUNTIME_DIR/sluice"
 build/sluice-server -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --unix "$XDG_RUNTIME_DIR/sluice/server.sock" --cache-mib 12288
 ```
 
-Start the coding agent in terminal 2, replacing `<folder>` with your project folder:
+Start `sluice-agent` in terminal 2, replacing `<folder>` with your project folder:
 
 ```sh
 build/sluice-agent --project <folder> --settings src/agent/models/qwen4.profile
 ```
 
-See the [Qwen4 server and agent guide](docs/runbook/test.md) for status checks, sample curl requests, and fault recovery.
+Add `--port 8080` alongside `--unix` to listen on both at once, or pass `--url http://127.0.0.1:8080` to `sluice-agent` to connect over TCP. See the [Qwen4 server and agent guide](docs/runbook/test.md) and [All command-line options](docs/runbook/options.md) for details.
 
 ## Also supported: Qwen3.6-35B-A3B
 
@@ -233,6 +242,7 @@ Work in progress or planned next:
 - [Set up sluice](docs/runbook/setup.md): prerequisites, manual Ubuntu 26.04 install, building, and first run.
 - [Supported model files](docs/models/supported-files.md): every model file, pinned download URL, and SHA-256 checksum.
 - [Qwen4 server and agent guide](docs/runbook/test.md): running `sluice-server` and `sluice-agent` with Qwen4, health checks, and fault recovery.
+- [All command-line options](docs/runbook/options.md): every flag for `sluice`, `sluice-server`, and `sluice-agent`.
 - [Runbook index](docs/runbook/README.md): memory settings, presets, server, agent, tests, and troubleshooting.
 - [Overview](docs/overview.md): diagram of how a prompt flows through sluice.
 - [Results](docs/results.md): full speed, memory, and profiling tables.

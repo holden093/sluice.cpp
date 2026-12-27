@@ -15,6 +15,7 @@ The guide does not depend on one model. Facts about a model are on its page in [
 | How much memory does it use? How do I set the cache size, the governor, the idle release, the preload and the power limit? | [Memory and power](memory.md) |
 | How do I serve the model over HTTP? | [The server](server.md) |
 | How do I use the coding agent, approve what it does, and keep a long conversation going? | [The agent](agent.md) |
+| What are all the command-line flags for `sluice`, `sluice-server`, and `sluice-agent`? | [All options](options.md) |
 | How do I change the sampling, the presets, the profile, the config file or an environment switch? | [Settings](settings.md) |
 | How do I run the tests and the benchmarks? | [Tests and benchmarks](tests.md) |
 | How do I run the Qwen4 test with the server and the agent? | [The test](test.md) |

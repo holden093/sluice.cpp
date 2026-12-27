@@ -1,8 +1,14 @@
 # Runbook: Qwen4 server and coding agent
 
-`sluice-server` keeps a Qwen4-35B-A3B model loaded on the laptop GPU and serves OpenAI- and Anthropic-style HTTP APIs. `sluice-agent` is a terminal coding agent that talks to `sluice-server` over a local Unix socket (a socket file accessible only by your user). Related pages: [the server](server.md), [the agent](agent.md), [memory](memory.md), [troubleshooting](troubleshooting.md).
+`sluice-server` keeps a Qwen4-35B-A3B model loaded on the laptop GPU and serves OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) APIs over HTTP.
 
-Use terminal 1 for the server and terminal 2 for client commands and the agent. Run all commands from the repository root folder. Create a small scratch folder for trying the agent:
+You can connect to `sluice-server` in two ways:
+- Local HTTP on `http://127.0.0.1:8080` (the default): works with any OpenAI- or Anthropic-compatible coding agent or client.
+- A local Unix socket (`--unix`): preferred with `sluice-agent` because only your Linux user can open the socket file. You can also enable both at once by passing `--port 8080` alongside `--unix`.
+
+Related pages: [All command-line options](options.md), [the server](server.md), [the agent](agent.md), [memory](memory.md), [troubleshooting](troubleshooting.md).
+
+Use terminal 1 for the server and terminal 2 for client commands or the coding agent. Run all commands from the repository root folder. Create a small scratch folder for logs and testing:
 
 ```sh
 mkdir -p ~/sluice-test/project
@@ -17,7 +23,7 @@ cmake -S . -B build
 cmake --build build -j4
 ```
 
-`sluice-agent` also needs `bwrap` (bubblewrap) to sandbox shell commands. Verify it is installed with `command -v bwrap`.
+If you plan to run `sluice-agent`, make sure that `bwrap` (bubblewrap) is installed: `command -v bwrap`.
 
 ## The model files
 
@@ -71,37 +77,59 @@ DASLab's smaller `IQ3_XXS` file is not recommended yet because it has a known ra
 
 ## Start the server
 
-Close other heavy programs and run `free -h`. Keep `--cache-mib 12288` if at least 22 GiB is available. If less RAM is available, use `--cache-mib 8192`. Run one of the commands below in terminal 1. If you have a `~/.config/sluice/config` file, pass `--no-config` to ignore it.
+Close other heavy programs and run `free -h`. Keep `--cache-mib 12288` if at least 22 GiB is available. If less RAM is available, use `--cache-mib 8192`. If you have a `~/.config/sluice/config` file and want to ignore it, add `--no-config`.
+
+### Option 1: Listen on `http://127.0.0.1:8080` (for external coding agents and HTTP clients)
+
+Without `--unix`, `sluice-server` listens on `127.0.0.1` port `8080` by default (use `--host` and `--port` to change the address or port). Point OpenAI-compatible clients at `http://127.0.0.1:8080/v1` and Anthropic-compatible clients at `http://127.0.0.1:8080`, using model name `sluice`.
+
+Run one of these commands in terminal 1:
 
 Unsloth UD-IQ4_XS (using built-in part 2 table):
 
 ```sh
-build/sluice-server -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --unix "$XDG_RUNTIME_DIR/sluice/server.sock" --cache-mib 12288 2>~/sluice-test/server.log
+build/sluice-server -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --cache-mib 12288 2>~/sluice-test/server.log
 ```
 
 Unsloth UD-IQ4_XS (with separate BF16 table):
 
 ```sh
-build/sluice-server -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --ngram-table models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf --unix "$XDG_RUNTIME_DIR/sluice/server.sock" --cache-mib 12288 2>~/sluice-test/server.log
+build/sluice-server -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --ngram-table models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf --cache-mib 12288 2>~/sluice-test/server.log
 ```
 
 antirez Q4_K-Routed-BF16:
 
 ```sh
-build/sluice-server -m models/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --unix "$XDG_RUNTIME_DIR/sluice/server.sock" --cache-mib 12288 2>~/sluice-test/server.log
+build/sluice-server -m models/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --cache-mib 12288 2>~/sluice-test/server.log
 ```
 
 DASLab IQ3_S:
 
 ```sh
-build/sluice-server -m models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf --ngram-table models/Qwen4-35B-A3B-ngram-BF16.gguf --unix "$XDG_RUNTIME_DIR/sluice/server.sock" --cache-mib 12288 2>~/sluice-test/server.log
+build/sluice-server -m models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf --ngram-table models/Qwen4-35B-A3B-ngram-BF16.gguf --cache-mib 12288 2>~/sluice-test/server.log
 ```
 
-Key settings:
+### Option 2: Listen on a Unix socket (preferred with `sluice-agent`)
+
+Create the user-only socket folder (`0700`) first, then add `--unix "$XDG_RUNTIME_DIR/sluice/server.sock"` to any of the commands above. For example, with Unsloth UD-IQ4_XS:
+
+```sh
+mkdir -p -m 700 "$XDG_RUNTIME_DIR/sluice"
+build/sluice-server -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --unix "$XDG_RUNTIME_DIR/sluice/server.sock" --cache-mib 12288 2>~/sluice-test/server.log
+```
+
+If you want both the Unix socket and `http://127.0.0.1:8080` at the same time, add `--port 8080` alongside `--unix`:
+
+```sh
+build/sluice-server -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --unix "$XDG_RUNTIME_DIR/sluice/server.sock" --port 8080 --cache-mib 12288 2>~/sluice-test/server.log
+```
+
+### Important server settings
 
 - `--cache-mib 12288` fixes the expert cache size (512 MiB of it is reserved for [restore points](memory.md#restore-points-of-the-server), leaving 11,776 MiB for experts). Without a fixed size, the memory governor shrinks the cache during the load spike.
 - Drafting is on by default at depth 1 (MTP head on the GPU). Pass `--draft-max 0` to turn it off.
 - Default context is 32,768 tokens. Prompts past 2,051 tokens run on the GPU sparse-attention path automatically.
+- For every flag of `sluice`, `sluice-server`, and `sluice-agent`, see [All command-line options](options.md).
 
 Check the server log in terminal 2:
 
@@ -109,22 +137,27 @@ Check the server log in terminal 2:
 cat ~/sluice-test/server.log
 ```
 
-A healthy start prints `gpu         MTP head on the GPU`, `gpu         <GPU name> (SYCL), ...`, and `sluice-server: listening on ...` (with no `decoding on the CPU` line). Seeing `listening 0` is normal when using a Unix socket without a TCP port.
+A healthy start prints `gpu         MTP head on the GPU`, `gpu         <GPU name> (SYCL), ...`, and `sluice-server: listening on ...` (with no `decoding on the CPU` line). Seeing `listening 0` on stdout is normal when listening on a Unix socket only; TCP prints `listening 8080`.
 
 ## Check that the server is ready
 
+Over HTTP (`localhost:8080`):
+
 ```sh
-curl -s --unix-socket "$XDG_RUNTIME_DIR/sluice/server.sock" http://localhost/health
+curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/v1/sluice/status | python3 -I -m json.tool
+curl -s http://127.0.0.1:8080/v1/models
 ```
 
-Expected response: `{"status":"ok","state":"ready"}`.
-
-Check detailed status and loaded model info:
+Over the Unix socket:
 
 ```sh
+curl -s --unix-socket "$XDG_RUNTIME_DIR/sluice/server.sock" http://localhost/health
 curl -s --unix-socket "$XDG_RUNTIME_DIR/sluice/server.sock" http://localhost/v1/sluice/status | python3 -I -m json.tool
 curl -s --unix-socket "$XDG_RUNTIME_DIR/sluice/server.sock" http://localhost/v1/models
 ```
+
+`/health` answers `{"status":"ok","state":"ready"}`.
 
 | Status field | Meaning |
 |---|---|
@@ -136,17 +169,21 @@ curl -s --unix-socket "$XDG_RUNTIME_DIR/sluice/server.sock" http://localhost/v1/
 | `expert_cache` | Current cache size and phase. |
 | `queue.waiting` | Requests waiting in queue. |
 
-Send a test completion:
+Send a test completion over HTTP (`localhost:8080`):
 
 ```sh
-curl -s --unix-socket "$XDG_RUNTIME_DIR/sluice/server.sock" -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"Answer with the single word OK."}],"enable_thinking":false,"temperature":0,"max_tokens":16}' http://localhost/v1/chat/completions
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"Answer with the single word OK."}],"enable_thinking":false,"temperature":0,"max_tokens":16}'
 ```
+
+For the Unix socket, add `--unix-socket "$XDG_RUNTIME_DIR/sluice/server.sock"` and replace `127.0.0.1:8080` with `localhost`.
 
 The server holds one conversation at a time. Follow-up requests that extend the conversation reuse the prompt state (`usage.prompt_tokens_details.cached_tokens > 0`).
 
 ## Run the coding agent (`sluice-agent`)
 
-`sluice-agent` connects to `$XDG_RUNTIME_DIR/sluice/server.sock` automatically. Create a test file in the scratch project:
+`sluice-agent` connects to `$XDG_RUNTIME_DIR/sluice/server.sock` by default. If your server listens on TCP (`127.0.0.1:8080`) instead, add `--url http://127.0.0.1:8080`.
+
+Create a test file in the scratch project:
 
 ```sh
 printf 'The code word is heron.\n' > ~/sluice-test/project/notes.txt

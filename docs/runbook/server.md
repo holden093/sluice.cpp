@@ -5,11 +5,11 @@
 ## Start it
 
 1. Build it with the rest: `cmake --build build`. The program is `build/sluice-server`. A build with `-DSLUICE_SERVER_CORE_ONLY=ON` does not make it.
-2. Start it:
+2. Start it on `127.0.0.1:8080` (default, for any OpenAI- or Anthropic-compatible coding agent or HTTP client):
 
-       build/sluice-server --model /path/to/model.gguf
+       build/sluice-server --model /path/to/model.gguf --cache-mib 12288
 
-   It loads the model, then writes `sluice-server: listening on 127.0.0.1 port 8080` on the error output and `listening 8080` on the standard output. Nothing is answered before the load is done.
+   It loads the model, then writes `sluice-server: listening on 127.0.0.1 port 8080` on stderr and `listening 8080` on stdout. Point OpenAI clients at `http://127.0.0.1:8080/v1` and Anthropic clients at `http://127.0.0.1:8080` (model name `sluice`). To listen on a local Unix socket instead (preferred for `sluice-agent`), pass `--unix "$XDG_RUNTIME_DIR/sluice/server.sock"` in a `0700` directory; add `--port 8080` alongside `--unix` to listen on both. Nothing is answered before the load is done.
 3. Send it a request:
 
        curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages": [{"role": "user", "content": "hello"}]}'
@@ -18,7 +18,7 @@
 
 ## The options
 
-The model and the settings are resolved as for `sluice`: the profile, the config file ([Settings](settings.md#the-config-file-settings-once)) and then the flags. `sluice-server --help` prints this list.
+The model and the settings are resolved as for `sluice`: the profile, the config file ([Settings](settings.md#the-config-file-settings-once)) and then the flags. `sluice-server --help` prints this list. For a combined reference of `sluice`, `sluice-server`, and `sluice-agent`, see [All command-line options](options.md).
 
 | Flag | What it does |
 |---|---|
