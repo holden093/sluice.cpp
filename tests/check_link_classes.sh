@@ -71,7 +71,7 @@ if not bad: print(f'ok: {len(seen)} src/sycl units compiled {how}; precise math 
 sys.exit(bad)
 EOF
 fi
-while read -r cls file target inall; do
+while read -r cls target inall file; do
     [ -n "$cls" ] || continue
     if [ ! -f "$file" ]; then
         if [ "$inall" = 0 ]; then skipped=$((skipped + 1)); continue; fi

@@ -167,7 +167,7 @@ template <int WG, int VW, bool COMP, int QK, int KM = 0, int HC = 0> void rms_wg
         const RmsArgs c = a;
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(c.rows) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             sycl::sub_group sg = it.get_sub_group();
-            const uint32_t t = it.get_local_linear_id(), r = it.get_group(0);
+            const uint32_t t = static_cast<uint32_t>(it.get_local_linear_id()), r = static_cast<uint32_t>(it.get_group(0));
             const size_t xo = row_off(r, c.inner, c.x_outer, c.x_inner), yo = row_off(r, c.inner, c.y_outer, c.y_inner);
             const size_t wofs = HC ? static_cast<size_t>(r % c.hc) * c.n : 0; // the stream's own weight row
             const uint32_t ng = c.n / VW; // groups of VW values (the host only picks VW 4 when n % 4 == 0)
@@ -315,7 +315,7 @@ template <bool COMP, int VW> void rms_sg(const RmsArgs &a) {
     Q().parallel_for(sycl::nd_range<1>(groups * RPW * 16, RPW * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         sycl::sub_group sg = it.get_sub_group();
         const uint32_t lane = sg.get_local_linear_id();
-        const uint32_t r = it.get_group(0) * RPW + sg.get_group_linear_id();
+        const uint32_t r = static_cast<uint32_t>(it.get_group(0) * RPW + sg.get_group_linear_id());
         if (r >= c.rows) return;
         const size_t xo = row_off(r, c.inner, c.x_outer, c.x_inner), yo = row_off(r, c.inner, c.y_outer, c.y_inner);
         const uint32_t ng = c.n / VW;
@@ -407,7 +407,7 @@ void rms_row128_q8(const RmsArgs &a) {
     Q().parallel_for(sycl::nd_range<1>(groups * RPW * 16, RPW * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         sycl::sub_group sg = it.get_sub_group();
         const uint32_t lane = sg.get_local_linear_id();
-        const uint32_t r = it.get_group(0) * RPW + sg.get_group_linear_id();
+        const uint32_t r = static_cast<uint32_t>(it.get_group(0) * RPW + sg.get_group_linear_id());
         if (r >= c.rows) return;
         const size_t xo = static_cast<size_t>(r) * 128 + lane * 8;
         float v[8];
@@ -586,7 +586,7 @@ void conv_plain(const float *qkv, const float *state, const float *w, float *out
 
 void conv_state_update(const float *qkv, float *state, uint32_t n, uint32_t channels, uint32_t K) {
     Q().parallel_for(sycl::nd_range<1>((channels + 63) / 64 * 64, 64), [=](sycl::nd_item<1> it) {
-        const uint32_t ch = it.get_global_linear_id();
+        const uint32_t ch = static_cast<uint32_t>(it.get_global_linear_id());
         if (ch >= channels) return;
         float nw[7];
         for (uint32_t i = 0; i + 1 < K; i++) {
@@ -667,7 +667,7 @@ template <int SGS, int RPS, bool CONTIG, bool PF, bool BFLY = false, bool SNAP =
     Q().parallel_for(sycl::nd_range<1>(static_cast<size_t>(c.heads) * NY * SGS * 16, SGS * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         sycl::sub_group sg = it.get_sub_group();
         const uint32_t lane = sg.get_local_linear_id();
-        const uint32_t h = it.get_group(0) / NY, yb = it.get_group(0) % NY;
+        const uint32_t h = static_cast<uint32_t>(it.get_group(0) / NY), yb = static_cast<uint32_t>(it.get_group(0) % NY);
         const uint32_t j0 = (yb * SGS + sg.get_group_linear_id()) * RPS;
         const uint32_t G = c.groups;
         float *St = c.state + static_cast<size_t>(h) * S * S;
@@ -785,7 +785,7 @@ void gdn_wg(const GdnArgs &a) {
         sycl::local_accessor<float, 1> tot(sycl::range<1>(ROWS), h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(c.heads) * (S / ROWS) * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             sycl::sub_group sg = it.get_sub_group();
-            const uint32_t hh = it.get_group(0) / (S / ROWS), j0 = (it.get_group(0) % (S / ROWS)) * ROWS, cc = it.get_local_linear_id();
+            const uint32_t hh = static_cast<uint32_t>(it.get_group(0) / (S / ROWS)), j0 = static_cast<uint32_t>((it.get_group(0) % (S / ROWS)) * ROWS), cc = static_cast<uint32_t>(it.get_local_linear_id());
             const uint32_t G = c.groups;
             float *St = c.state + static_cast<size_t>(hh) * S * S;
             float row[ROWS], v[ROWS];
@@ -853,7 +853,7 @@ inline uint16_t f16_bits(float f) { return sycl::bit_cast<uint16_t>(static_cast<
 void rope_wg(const RopeArgs &a) {
     const RopeArgs c = a;
     Q().parallel_for(sycl::nd_range<1>(static_cast<size_t>(c.n) * 256, 256), [=](sycl::nd_item<1> it) {
-        const uint32_t t = it.get_group(0), l = it.get_local_linear_id();
+        const uint32_t t = static_cast<uint32_t>(it.get_group(0)), l = static_cast<uint32_t>(it.get_local_linear_id());
         const uint32_t D = c.dim, half_rot = c.n_rot / 2;
         const float *R = c.rope + static_cast<size_t>(t) * half_rot * 2;
         for (uint32_t j = l; j < c.heads * half_rot; j += 256) {
@@ -928,7 +928,7 @@ void route_wg(const float *logits, uint32_t *ids, float *weights, uint32_t n, ui
         sycl::local_accessor<float, 1> red(sycl::range<1>(256), h), best_v(sycl::range<1>(256), h), prob(sycl::range<1>(256), h);
         sycl::local_accessor<uint32_t, 1> best_i(sycl::range<1>(256), h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * 256, 256), [=](sycl::nd_item<1> it) {
-            const uint32_t t = it.get_local_linear_id(), tok = it.get_group(0);
+            const uint32_t t = static_cast<uint32_t>(it.get_local_linear_id()), tok = static_cast<uint32_t>(it.get_group(0));
             const float v = t < E ? logits[static_cast<size_t>(tok) * E + t] : -INFINITY;
             red[t] = v;
             it.barrier(sycl::access::fence_space::local_space);
@@ -991,7 +991,7 @@ void route_sg(const float *logits, uint32_t *ids, float *weights, uint32_t n, ui
     Q().parallel_for(sycl::nd_range<1>(groups * TPW * 16, TPW * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         sycl::sub_group sg = it.get_sub_group();
         const uint32_t lane = sg.get_local_linear_id();
-        const uint32_t tok = it.get_group(0) * TPW + sg.get_group_linear_id();
+        const uint32_t tok = static_cast<uint32_t>(it.get_group(0) * TPW + sg.get_group_linear_id());
         if (tok >= n) return;
         const float *L = logits + static_cast<size_t>(tok) * E;
         float p[EPL];

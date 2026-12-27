@@ -5,6 +5,7 @@ An option is documented when its name appears in the runbook as a whole word (`-
 reason; an entry the help no longer prints fails too (the list must not rot)."""
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -17,7 +18,8 @@ runbook = sys.argv[3] if len(sys.argv) > 3 else os.path.join(repo, "docs", "runb
 # option -> why the runbook need not name it (none today: every option --help prints is a documented one)
 ALLOW = {}
 
-h = subprocess.run([sluice, "--help"], capture_output=True, text=True)
+launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
+h = subprocess.run(launcher + [sluice, "--help"], capture_output=True, text=True)
 help_text = h.stdout + h.stderr
 # The usage text is a printf format string: a bare '%' in it is read as a conversion (E5 final review: "75% of RAM" printed as "75143f RAM"). The percent signs of the help must come out as written.
 for want in (("75% of RAM",) if os.path.basename(sluice) == "sluice" else ()):  # only the command line prints that sentence

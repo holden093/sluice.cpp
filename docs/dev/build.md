@@ -197,6 +197,18 @@ The build times on the laptop (`-j4`, Unix Makefiles, fresh build directories, t
 
 The slowest single change left is `src/sycl/kernels.cpp`: its device modules are compiled one after the other in its own compile (54.5 s in the experiment before this step, with `-fno-sycl-rdc` alone). Every `cmake --build` links the 29 device programs again, also when nothing changed (icpx's link dependency file names temporary files that are gone); this takes about 4 s in all in an ahead-of-time build, and about a minute in a JIT build.
 
+### Known build warnings (oneAPI 2026.3 and `ocloc`)
+
+Ahead-of-time builds with `icpx` 2026.3 and `ocloc` emit the following warnings without changing compiled kernel code (none are suppressed with compiler flags or pragmas):
+
+- **`-Wdeprecated-declarations` on `parallel_for` with `properties{grf_size<GRF>}`** (`src/sycl/kernels.cpp`, `kernels_attn.cpp`, `kernels_bf16.hpp`, `kernels_moe_gen.hpp`, `kernels_lp_flash.hpp`): oneAPI 2026.3 deprecates passing kernel properties directly to `parallel_for`, while `launch_config` rejects `grf_size` because it is a compile-time property. Migrating to named kernel functors with `get(properties_tag)` would change the mangled kernel names compared by `kernel_compare.py` and needs checking on the pinned `icpx` 2026.2 toolchain.
+- **`-Wignored-attributes` on `[[sycl::reqd_sub_group_size(16)]]`** (same five files): emitted whenever a kernel lambda carries both `sycl::reqd_sub_group_size` and kernel properties (`grf_size`), warning that any `sub_group_size` property in the list would be ignored (none is passed).
+- **`-Wdeprecated-declarations` on `nd_item::barrier(sycl::access::fence_space::local_space)`** (`src/sycl/kernels_misc.cpp`): kept as `it.barrier(local_space)` because replacing it with `sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group)` adds a wider memory fence and changes 20 compiled kernels in `kernel_compare.py`.
+- **`ocloc` / IGC `[lnl_m] warning:` messages (no source position)**:
+  - `[RetryManager] Start recompilation of the kernel` (several matrix kernels in `kernels.cpp`, `kernels_moe_gen.hpp`, `kernels_bf16.hpp`, `kernels_lp_flash.hpp`).
+  - `compiled SIMD16 allocated ... regs and spilled around ...` (register-allocation notices from IGC on `gdn_sg`, `attn_flash`, `skbf::gemm_slm`, and selected `mm_expert` / `mm_quant` instantiations).
+  - `Adding ... occurrences of additional control flow due to presence of generic address space operations` (emitted for the `lp::flash::attn_tokens<lp::flash::Emu>` instantiation).
+
 ## Functional checks on an OpenCL CPU device (carl, Q4.10k-d-draft)
 
 A machine without a Level Zero GPU can still run the kernels that need no matrix engine: `cpuh/build.sh OUT TEST.cpp` builds the kernel sources (`kernels*.cpp`, `sycl_guard.cpp`, `util.c`, `tables.c`) JIT with one module a kernel and a `sy_queue()` on the OpenCL CPU device (`cpuh/shim.cpp`); run with `ONEAPI_DEVICE_SELECTOR=opencl:cpu` after `source /opt/intel/oneapi/setvars.sh`. `joint_matrix` kernels cannot run there ("no matrix hardware"). It is a test harness, not a sluice build.

@@ -336,7 +336,10 @@ check_offered() {
     local i p v offered best o
     for i in "${!missing[@]}"; do
         p=${missing[i]%%=*} v=${missing[i]#*=}
-        offered=$(LC_ALL=C apt-cache madison "$p" | awk '{ print $3 }')
+        if ! offered=$(LC_ALL=C apt-cache madison "$p"); then
+            stop 5 "apt-cache madison $p failed"
+        fi
+        offered=$(awk '{ print $3 }' <<< "$offered")
         ! grep -qxF -e "$v" <<< "$offered" || continue
         best=
         for o in $offered; do [ -n "$best" ] && ! newer "$o" "$best" || best=$o; done
@@ -373,7 +376,7 @@ names_source() { # WHERE NAME
                 n = split(value["uris"], w)
                 for (i = 1; i <= n; i++) if (wanted(w[i])) named = 1
                 enabled = tolower(value["enabled"]) # the whole value, as apt reads it: "no way" does not disable, a zero in any C spelling does
-                gsub(/^[ \t]+|[ \t]+$/, "", enabled)
+                gsub(/^[ \t]+|[ \t\r]+$/, "", enabled)
                 if (deb && named && enabled !~ /^(no|false|without|off|disable|[+-]?(0[xb])?0+)$/) found = 1
                 value["types"] = value["uris"] = value["enabled"] = field = ""
             }

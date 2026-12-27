@@ -12,6 +12,7 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1637,6 +1638,8 @@ void gpu_sycl_embed(uint32_t type, int fd, uint64_t offset, size_t row_bytes, co
 
 int gpu_sycl_layer0_prefetch_first(const model *m) { return m->gpu && m->gpu->pf0_seq != 0 && m->gpu->wait0_seq != 0 && m->gpu->pf0_seq < m->gpu->wait0_seq; }
 
+static std::atomic<int> g_gpu_live{0}; // live gpu backends sharing sk_mm / sk_attn global scratch
+
 static gpu *create_impl(model *m);
 extern "C" int gpu_backend_present(void) { return 1; }
 
@@ -1819,6 +1822,7 @@ static gpu *create_impl(model *m) {
     if (m->hc && m->mtp) fprintf(stderr, "gpu         MTP head on the %s\n", mtp_gpu_usable(m) ? "GPU" : mtp_gpu_on() ? "CPU (the GPU kernels do not take its weight types)" : "CPU (SLUICE_Q4_MTP_GPU=0)");
     if (sk_bf16_own_on()) own_bf16_reserve(m); // KO-BF16-TUNE F1; on by default since KO-BF16-SWITCH W1 (off with SLUICE_BF16_OWN=0)
     fprintf(stderr, "gpu         %s (SYCL), %.2f GiB activations, handoff: %s\n", sy_device_name(), (double)g->act_bytes / (1 << 30), g->drain ? "shared expert before the wait" : "shared expert after the handoff");
+    g_gpu_live.fetch_add(1, std::memory_order_relaxed);
     return g;
 }
 
@@ -1835,8 +1839,10 @@ void gpu_destroy(gpu *g) {
     }
     q4_prof_small_print(g);
     mtp_vocab_release(g); // Q4.9f-c-draft hook C6
-    sk_mm_reset_scratch();
-    sk_attn_reset_scratch();
+    if (g_gpu_live.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        sk_mm_reset_scratch();
+        sk_attn_reset_scratch();
+    }
     lp_scratch_free(g->lp);
     if (g->lp_dump_idx) fclose(g->lp_dump_idx);
     if (g->lp_dump_scores) fclose(g->lp_dump_scores);

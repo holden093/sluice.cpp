@@ -282,6 +282,8 @@ INSTALLED=$work/all run "a link that points nowhere is refused" 6 "" --route bui
 says "the message says that it is no directory" "is not a directory"
 sed -i -e 's|2026.1/lib/libsycl|2026.2/lib/libsycl|' -e 's|^CMAKE_HOME_DIRECTORY:INTERNAL=.*|CMAKE_HOME_DIRECTORY:INTERNAL=/elsewhere|' "$work/ours/CMakeCache.txt"
 INSTALLED=$work/all run "a build directory of another tree is refused" 6 "" --route build --yes --build-dir "$work/ours"
+INSTALLED=$work/all run "a build directory of another tree is refused without --yes" 6 "" --route build --build-dir "$work/ours"
+run "a build directory of another tree is refused before the question, also when packages are missing" 6 "" --route build --build-dir "$work/ours"
 INSTALLED=$work/all run "a new directory, named from the caller's folder, is configured with the options of the list (the env stub fails)" 5 \
     "env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME LC_ALL=C cmake -S [.] -B $work/elsewhere/new -DCMAKE_BUILD_TYPE=Release -DSLUICE_SYCL_TARGET=intel_gpu_lnl_m -DCMAKE_CXX_COMPILER=/opt/intel/oneapi/compiler/2026.2/bin/icpx;" \
     --route build --yes --build-dir new
@@ -382,9 +384,9 @@ case "$*" in
     *--dearmor*) echo key > "$5" ;;
 esac
 EOF
-printf '#!/bin/bash\n[ "$1" = madison ] && awk -v p="$2" '"'"'$1 == p { print p " | " $2 " | https://example.invalid" }'"'"' "$OFFERED"\n' > "$work/fake/apt-cache"
+printf '#!/bin/bash\n[ -n "$APT_CACHE_FAILS" ] && exit 1\n[ "$1" = madison ] && awk -v p="$2" '"'"'$1 == p { print p " | " $2 " | https://example.invalid" }'"'"' "$OFFERED"\n' > "$work/fake/apt-cache"
 keys=$(sed -n "s/^\[ .* = '\([0-9A-F ]*\)' \].*/\1/p" "$work/runtime.want")
-export KEYS=$keys OFFERED=$work/all GCC_LATER=1 OLD_GCC= APT_SKIPS= APT_GIVES= APT_FAILS= BROKEN= CURL_WAITS=
+export KEYS=$keys OFFERED=$work/all GCC_LATER=1 OLD_GCC= APT_SKIPS= APT_GIVES= APT_FAILS= APT_CACHE_FAILS= BROKEN= CURL_WAITS=
 
 # The calls that the stubs must record for a list: a line that starts none of them is left out, the rest as the shell gives it to the program.
 calls_of() {
@@ -704,7 +706,7 @@ sources "both disabled" 1 1
 new_case
 for uri in "$ppa_uri" https://apt.repos.intel.com/oneapi; do
     for value in ' no' ' NO' ' No' ' nO' ' false' ' FALSE' ' False' ' without' ' WITHOUT' ' Without' ' off' ' OFF' ' Off' ' oFf' ' disable' ' DISABLE' ' Disable' \
-        ' 0' ' 00' ' 0x0' ' 0X0' ' +0' ' -0' ' 0b0' no 0 '   no   ' $'\tno\t' $' 0\t' $'\n no' $' no\n '; do
+        ' 0' ' 00' ' 0x0' ' 0X0' ' +0' ' -0' ' 0b0' no 0 '   no   ' $'\tno\t' $' 0\t' $'\n no' $' no\n ' $' no\r'; do
         stanza deb "$uri"
         printf 'Enabled:%s\n\n' "$value"
     done > "$work/stanzas"
@@ -829,6 +831,10 @@ says "the message says that only a newer one would be" "but the package sources 
 check "nothing was installed" $?
 with intel-oneapi-openmp-2026.2 2026.2.9-1
 fresh "--allow-newer does not apply to the packages of the oneAPI release" 4 --route runtime --yes --allow-newer
+! grep -q libze1 "$CALLS"
+check "nothing was installed" $?
+APT_CACHE_FAILS=1 fresh "apt-cache madison failing stops with status 5" 5 --route runtime --yes
+says "the message names apt-cache" "apt-cache madison"
 ! grep -q libze1 "$CALLS"
 check "nothing was installed" $?
 

@@ -7,18 +7,18 @@
 # which can be older than the objects. Never fails: what cannot be read is recorded as "not found", and the compile then says what is missing.
 cmake_minimum_required(VERSION 3.16)
 
-execute_process(COMMAND ${ICPX} --version OUTPUT_VARIABLE _icpx ERROR_QUIET RESULT_VARIABLE _rc)
+execute_process(COMMAND "${ICPX}" --version OUTPUT_VARIABLE _icpx ERROR_QUIET RESULT_VARIABLE _rc)
 string(REGEX REPLACE "\n.*" "" _icpx "${_icpx}")
 if(_rc OR _icpx STREQUAL "")
     set(_icpx "not found")
 endif()
 
 # The driver's own answer (-###: print the commands, run none): it searches PATH.
-execute_process(COMMAND ${ICPX} -fsycl -fsycl-targets=${TARGET} -fno-sycl-rdc -x c++ -c /dev/null -o /dev/null -\#\#\#
+execute_process(COMMAND "${ICPX}" -fsycl -fsycl-targets=${TARGET} -fno-sycl-rdc -x c++ -c /dev/null -o /dev/null -\#\#\#
     OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
 set(_ocloc "not found")
 if("${_out}${_err}" MATCHES "\"([^\"]*/ocloc)\"")
-    execute_process(COMMAND ${CMAKE_MATCH_1} --version OUTPUT_VARIABLE _ocloc ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+    execute_process(COMMAND "${CMAKE_MATCH_1}" --version OUTPUT_VARIABLE _ocloc ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
     if(_ocloc STREQUAL "")
         set(_ocloc "not found")
     endif()
@@ -45,11 +45,11 @@ endif()
 
 set(_new "icpx: ${_icpx}\nocloc: ${_ocloc}\nlibigc: ${_igc}\n")
 set(_old "")
-if(EXISTS ${OUT})
-    file(READ ${OUT} _old)
+if(EXISTS "${OUT}")
+    file(READ "${OUT}" _old)
 endif()
 if(NOT _new STREQUAL _old)
-    file(WRITE ${OUT} "${_new}")
+    file(WRITE "${OUT}" "${_new}")
     if(NOT _old STREQUAL "")
         message(STATUS "sluice: the device compiler changed, the GPU kernels are compiled again. It was:\n${_old}Now:\n${_new}")
     endif()
