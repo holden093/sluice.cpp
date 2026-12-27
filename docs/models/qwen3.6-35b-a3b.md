@@ -14,9 +14,9 @@ The file `profiles/qwen35moe.profile` holds the chat template pieces, the stop t
 
 ## Memory
 
-- The expert cache is the part that you can size. Generation speed depends on it: 13 tok/s with 4 GiB, 20 tok/s with 8 GiB, 26 tok/s with 12 GiB. These are the interactive sessions of the memory-mode table in [results](../results.md) (commit 8f48e55 plus uncommitted changes, 1 December 2026, 2 repetitions for each cache size, load below 2 at the start).
-- The default one-shot cache is 8192 MiB. The process then holds about 13.6 GiB of locked memory in one-shot runs with `-c 131072` (weights, cache, KV cache and activations). This is the figure of the llama.cpp comparison in [results](../results.md) (commit c7bce3c, 23 November 2026).
-- The interactive modes (`--tui`, `-i`) start the cache at 8192 MiB and let the memory governor change it. See [memory](../runbook/memory.md).
+- The expert cache is the part that you can size. Generation speed depends on it: 13 tok/s with 4 GiB, 20 tok/s with 8 GiB, and 26 tok/s with 12 GiB ([results](../results.md#memory-modes-and-desktop-behavior-qwen36)).
+- The default one-shot cache is 8192 MiB. The process then holds about 13.6 GiB of locked memory in one-shot runs with `-c 131072` (weights, cache, KV cache, and activations).
+- In `--tui`, sluice starts the cache at 8192 MiB and lets the memory governor adjust it. See [memory](../runbook/memory.md).
 - The tests ran on a machine with 32 GiB of RAM. A machine with less RAM needs a smaller cache and is slower. It was not tested.
 
 ## Recommended settings

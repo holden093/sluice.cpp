@@ -8,7 +8,7 @@
    ctest --test-dir build -R '^(expert_cache|sampler|governor|kernels)$' --output-on-failure
    ```
 
-2. To run every test that needs no model, run `ctest --test-dir build`. It also runs `names` (no old names are left in the tracked files, and no identifier of the removed oneMKL parts outside seven dated record lines). In a SYCL build, it also runs `cmake_config`. That test makes sure that a plain configure selects SYCL and that a missing oneAPI stops cmake with the `-DSLUICE_SYCL=OFF` message, and that neither the default configure's output, its cache, `CMakeLists.txt` nor `cmake/` holds mkl. It configures the repository three times under `build/check_cmake` and builds nothing.
+2. To run every test that needs no model, run `ctest --test-dir build`. It also runs `names` (no old names are left in the tracked files, and no identifier of the removed oneMKL parts outside the dated record lines). In a SYCL build, it also runs `cmake_config`. That test makes sure that a plain configure selects SYCL and that a missing oneAPI stops cmake with the `-DSLUICE_SYCL=OFF` message, and that neither the default configure's output, its cache, `CMakeLists.txt` nor `cmake/` holds mkl. It configures the repository three times under `build/check_cmake` and builds nothing.
    To run the tests of the server core, the agent and the fuzz targets on any x86-64 machine, without a model, a GPU or oneAPI, build the core-only tree beside the normal one:
 
    ```sh

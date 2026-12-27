@@ -1,95 +1,107 @@
 # Glossary
 
-Short definitions of the words that this documentation uses. The order is alphabetical.
+Short plain-English definitions of terms used across the sluice documentation, in alphabetical order.
 
 ## Assistant prefix
 
-The text that the prompt ends with so that the model's answer starts right: the template's assistant turn opening and, for thinking, the thinking-on or thinking-off opening (`<think>\n`, or an empty think block). In the server API a last message from the assistant is also an assistant prefix: the model continues it (Anthropic calls it prefill; [server-api.md](dev/server-api.md#assistant-prefix-anthropic-calls-it-prefill)).
+The text at the end of a prompt that starts the model's reply: the template's assistant header and, when thinking is configured, either `<think>\n` or a closed empty think block. In the server API, a trailing assistant message acts as an assistant prefix that the model continues (Anthropic calls this prefill; [server-api.md](dev/server-api.md#assistant-prefix-anthropic-calls-it-prefill)).
 
 ## Bridge
 
-The directory `bridge/`: the adapter that implements the server core's `engine.h` on the model (`bridge/engine_real.c`). It is the one file that includes both the server's and the engine's headers, which the layering test forbids inside `src/`.
+The `bridge/` directory, which implements the server core's `engine.h` interface on top of the model (`bridge/engine_real.c`). It is the only layer allowed to include both engine and server headers (enforced by the `layering` test).
 
 ## Context
 
-The text that the model can see now: your prompts, its answers, and the system text. `-c` sets its largest size in tokens. A longer context uses more memory and makes generation slower.
+All tokens currently visible to the model: system prompt, earlier turns, current prompt, and generated reply. `-c` sets the maximum context length in tokens. Longer context uses more KV cache RAM and slows attention.
 
 ## Drafting (MTP)
 
-A method to go faster. A small extra part of the model guesses the next few tokens. The full model then checks all of them at once. Qwen4 drafts by default at depth 1 (Qwen3.6 only when a preset or `--draft-max N` asks); `--draft-max N` sets the depth and 0 turns it off. MTP means multi-token prediction.
+Speculative decoding using a small Multi-Token Prediction (MTP) head inside the model. The head guesses the next token(s), and the main model verifies them in one forward pass. Qwen4 drafts at depth 1 by default; Qwen3.6 enables it with `-P coder` or `--draft-max N`. `--draft-max 0` disables drafting.
 
 ## Engine entry
 
-`engine_open` (`src/engine_open.c`): opens a model for serving with the layers of the command line (config file, n-gram table, profile and preset, flags, tokenizer, model). `main.c` shares its helpers.
+`engine_open` (`src/engine_open.c`), shared by `sluice` and `sluice-server` to resolve config files, profiles, presets, n-gram tables, flags, and model loading in one consistent order.
 
 ## Expert
 
-One of many small neural networks in each layer of a mixture-of-experts model. For each token, the model picks a few experts and skips the rest. This model has 256 experts in each of its 40 layers, and it uses 8 of them (the routed experts) for each token.
+One of many small feed-forward networks inside each Mixture-of-Experts layer. Both Qwen4-35B-A3B and Qwen3.6-35B-A3B have 256 routed experts per layer and activate 8 of them per token.
 
 ## Expert cache
 
-A part of RAM that holds the experts that were used lately. The experts are most of the 17 GiB file. They do not all fit in RAM next to the rest of the program. sluice keeps the most used ones in the cache and reads the others from the SSD when they are needed.
+A fixed or governor-managed pool of locked RAM slots holding recently used routed experts. Because all experts do not fit in RAM alongside a Linux desktop, sluice keeps hot experts in this cache and reads missing ones from the NVMe SSD with `O_DIRECT`.
 
 ## Generation
 
-The step in which the model writes its answer, one token after another. Its speed is in tokens per second (tok/s).
+Writing the model's answer one token at a time, measured in tokens per second (tok/s).
 
 ## GGUF
 
-The file format of the model. The file holds the weights, the tokenizer and some settings.
+The binary file format used for quantized model weights, tokenizer tables, and metadata.
 
 ## Governor
 
-The part of sluice that sets the size of the expert cache while the program runs. It keeps the total memory near a target (in `sluice-server` it can also take restore points back). It makes the cache smaller when the computer runs short of memory, and it makes the cache larger again, slowly, when the memory is free. See [memory](runbook/memory.md).
+The memory controller that resizes the expert cache during runs to keep total process memory near a target (and within cgroup limits). It shrinks the cache under memory pressure and grows it slowly when memory is free. In `sluice-server`, it can also drop restore points when needed. See [Memory and power](runbook/memory.md).
 
 ## Idle release
 
-After some time without input (300 s by default), sluice gives the expert cache back to the system. It restores the cache when you type the next message; `sluice-server` does the same between requests. See [memory](runbook/memory.md).
+Returning the expert cache (and its GPU memory imports) to the OS after a period without input or requests (300 s by default). The next keypress or request regrows the cache in about 1.2 to 1.5 s. See [Memory and power](runbook/memory.md).
 
 ## KV cache
 
-The memory in which the model keeps the keys and values of the earlier tokens, so it does not compute them again. It grows with the context. In sluice it always stays in RAM.
+The keys and values saved for earlier tokens so the model does not recompute them on every generated token. It grows with context length and always stays in RAM.
+
+## N-gram table (PLE)
+
+A large per-layer embedding lookup table used by Qwen4-35B-A3B (11.5 to 41.0 GB depending on precision). sluice does not load it into RAM; it reads the rows needed for each token directly from the SSD with `O_DIRECT` on the efficiency cores and reads the next prompt batch ahead during long prompts.
 
 ## Piece
 
-A block of memory (large, with a fixed size) that holds several slots of the expert cache. The program makes and releases the cache piece by piece.
-
-## Preload
-
-At the start of an interactive session, sluice reads the most used experts into the expert cache before you send the first prompt. The list of those experts is the hot list in the profile folder. The preload makes the first prompt faster. See [memory](runbook/memory.md).
+A 64 MiB locked memory block imported into Level Zero that holds multiple expert-cache slots. sluice allocates and frees the GPU expert cache in whole pieces.
 
 ## Prefill
 
-The step in which the model reads your prompt, many tokens at once. Its speed is in tokens per second too, and it is much higher than the speed of generation.
+Reading and processing the input prompt in batches of tokens before generating the first output token, measured in tokens per second (tok/s).
+
+## Preload
+
+Filling free expert-cache slots at startup with frequently used experts listed in `profiles/<arch>.hotlist`, cutting cold first-prompt time roughly in half. See [Memory and power](runbook/memory.md).
 
 ## Profile
 
-A text file with the settings of one model architecture: chat template, stop tokens, sampling defaults, and presets. See [settings](runbook/settings.md).
+A text file under `profiles/` holding model-specific data: chat template pieces, stop tokens, tool-call syntax, sampling defaults, and named presets. See [Settings](runbook/settings.md).
 
 ## Quantization
 
-A way to store the weights of the model with fewer bits. The file `IQ4_XS` uses about 4 bits for most weights. The file becomes small, and the answers change a little.
+Storing model weights with fewer bits per number (for example, `IQ4_XS` or `Q4_K` at ~4 bits, or `IQ3_S` at ~3 bits) to shrink file size and memory bandwidth at a small accuracy cost.
 
 ## Restore point
 
-A copy of the recurrent, conv and draft state of the model after some tokens of the slot, taken at a turn end of the prompt and at its end. The resume mode `RESTORE` goes back to one: a DeltaNet state cannot be cut to any length, it can only be restored from a copy ([the real engine](dev/server.md#the-real-engine)).
+A saved snapshot of the model's recurrent, convolution, and draft state at a conversation turn boundary. `sluice-server` uses restore points so follow-up or branched requests do not re-read the entire conversation history ([the real engine](dev/server.md#the-real-engine)).
 
 ## Routed expert and shared expert
 
-A routed expert is one of the experts that the model picks for each token. A shared expert is an expert that the model uses for every token. The shared experts are always in RAM.
+A routed expert is one of the 8 experts selected by the router for a specific token (streamed from SSD through the expert cache). A shared expert runs on every token and stays resident in RAM.
 
 ## Slot
 
-The place in the expert cache for one expert. A pool of slots holds the experts of some layers.
+One expert-sized entry inside the expert cache. Layers with the same expert byte size share one pool of slots.
+
+## Sparse attention (QSA)
+
+Qwen4's long-context attention mechanism past 2,051 tokens. An indexer scores 4-token blocks of the context and picks at most 2,051 KV cells for each token, keeping attention cost bounded at long context.
 
 ## State key
 
-A string that the engine puts with the tokens of a request: two requests with the same key and the same tokens give the same model state. It holds what is outside the tokens and changes the state (the model file, the template, the KV number format, the device, the adapter set), never sampling. Defined in `src/server/engine.h`.
+A string generated by the server engine that identifies everything outside the token list that affects model state (model file, n-gram table, template pieces, KV cell format, device, and adapters, never sampling). Two requests can reuse cached state only when their state keys match (`src/server/engine.h`).
 
 ## Token
 
-A piece of text that the model reads or writes. A token is a word or a part of a word. One token is about 4 characters of English text.
+A word or sub-word unit read or generated by the model (roughly 4 characters of English text).
+
+## Unix socket
+
+A local socket file (such as `$XDG_RUNTIME_DIR/sluice/server.sock`) that lets programs on the same machine talk over HTTP without opening a TCP network port. File permissions (`0700` folder) restrict access to your user.
 
 ## Warm and cold
 
-A run is warm when the caches are full (the expert cache, and the model file in the page cache of the system). A run is cold when they are empty. A new sluice process always starts with an empty expert cache, so its first prompt is cold in that sense.
+A warm run starts with the expert cache already populated. A cold run starts with an empty expert cache (every new sluice process starts cold) and must read experts from the SSD.

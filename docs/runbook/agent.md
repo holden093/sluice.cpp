@@ -1,6 +1,6 @@
 # Runbook: the agent
 
-`sluice-agent` is a coding agent on the terminal. It holds no model: it talks to a running [`sluice-server`](server.md). The model can read and search your project, change files and run commands in a sandbox; every change, and every command that is not on your list, waits for your yes. It is new: apart from small test models and a stand-in engine, it has had only short runs with a real model on the GPU (antirez's Qwen4 file: first a task with a command and a chat session, later one question and one task that only reads). At the 2,051-token limit that Qwen4 on the GPU had then (it has none by default since the long-prompt step), compacting the conversation failed in the first of them ([Long answers on the GPU](server.md#long-answers-on-the-gpu)). The details are on [the agent's page](../dev/agent.md).
+`sluice-agent` is a terminal coding agent. It holds no model of its own and talks to a running [`sluice-server`](server.md) (or another OpenAI-compatible server). The model can read and search your project, edit files, and run commands inside a `bwrap` sandbox. Every edit and every command outside your allowlist waits for your approval. It is newer than the core runner and has had only short runs with a real Qwen4 model on the laptop GPU. See [the agent developer notes](../dev/agent.md) for internals and [All command-line options](options.md) for every flag.
 
 ## Start it
 

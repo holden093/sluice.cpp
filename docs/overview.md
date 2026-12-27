@@ -1,41 +1,47 @@
 # Overview
 
-This page shows how a prompt flows through sluice and where each memory feature fits. The details are in the [developer notes](dev/model.md). The words are in the [glossary](glossary.md).
+This page explains how a prompt moves through sluice and where the memory features fit. For code details, see [Model core](dev/model.md) and [GPU backend](dev/gpu-backend.md). For definitions, see the [Glossary](glossary.md).
 
-## The flow of a prompt
+## How a prompt runs
 
-The model has 40 layers. Each layer has 256 experts, and the model uses 8 of them for each token. The experts are most of the file. The rest of the weights (attention, shared experts, embeddings) stay in RAM.
+sluice runs two Mixture-of-Experts models: Qwen4-35B-A3B (the newer focus) and Qwen3.6-35B-A3B. Both split most of their weights into 256 small experts per layer and activate 8 experts for each token. Because all experts do not fit in RAM alongside a Linux desktop, sluice keeps dense weights, the KV cache, and recurrent state in RAM, and streams routed experts from the NVMe SSD into a locked RAM cache mapped directly into the integrated GPU through Level Zero.
+
+Qwen4 adds two extra pieces: an n-gram table (read row by row from the SSD on the efficiency cores, with prompt read-ahead between batches) and GPU sparse attention past 2,051 tokens (an indexer picks at most 2,051 KV cells per token). Both models also support speculative drafting (MTP head on the GPU; on by default at depth 1 for Qwen4).
 
 ```mermaid
 flowchart LR
-    SSD["SSD: the GGUF file<br/>all experts"] -->|"reads on a cache miss<br/>(read-ahead in prefill)"| CACHE["RAM: expert cache<br/>slots in locked pieces"]
-    CACHE -->|"experts of the layer"| GPU["GPU: matrix kernels<br/>attention, routing, experts"]
-    RAM["RAM: weights, KV cache,<br/>recurrent state"] --> GPU
+    CLI["sluice (--tui / CLI)<br/>or sluice-server + sluice-agent"] --> GPU
+    SSD["NVMe SSD: GGUF file<br/>routed experts + Qwen4 n-gram table"] -->|"O_DIRECT on cache miss<br/>(read-ahead in prefill)"| CACHE["RAM: locked expert cache<br/>64 MiB Level Zero pieces"]
+    CACHE -->|"layer experts"| GPU["Integrated GPU (SYCL / Level Zero)<br/>dense matmuls, attention, sparse QSA,<br/>routing, experts, MTP draft head"]
+    RAM["RAM: dense weights,<br/>KV cache, recurrent state"] --> GPU
     GPU --> TOK["next token"]
-    GOV["governor"] -.->|"sets the size"| CACHE
-    IDLE["idle release"] -.->|"gives the cache back,<br/>regrows on the next key"| CACHE
-    PRE["preload"] -.->|"fills free slots at start"| CACHE
-    GROW["background growth"] -.->|"grows the cache after the start"| CACHE
+    GOV["memory governor"] -.->|"resizes"| CACHE
+    IDLE["idle release (300 s)"] -.->|"returns memory,<br/>regrows on input"| CACHE
+    PRE["hot-list preload"] -.->|"fills free slots at start"| CACHE
+    GROW["background growth"] -.->|"grows after startup"| CACHE
 ```
 
-## The steps for one layer
+## Steps for one layer
 
-1. The router picks the experts for the tokens of the batch.
-2. The expert cache gives the slots of those experts. A hit costs nothing. A miss reads the expert from the SSD into a free or an evicted slot.
-3. The GPU computes the layer. For a prompt (prefill), many tokens use one read of an expert. For generation, one token uses 8 experts.
-4. In prefill, the program reads the experts of the next layers ahead of time, so the SSD works while the GPU computes.
+1. The router selects 8 experts for each token in the batch.
+2. The expert cache returns the slot for each selected expert. A cache hit costs no I/O. A miss reads the expert from the SSD with `O_DIRECT` into a free or evicted slot.
+3. The GPU computes the layer. During prompt reading (prefill), many tokens share one read of an expert. During generation, one token uses 8 experts.
+4. During long prompts, sluice reads upcoming experts and (for Qwen4) the next batch's n-gram rows ahead of time while the GPU computes.
 
 ## Where the memory features fit
 
-- Background growth. The interface starts with a small cache (about 1 GiB) and is ready in about one second. The cache grows to its size while you type. See [memory](runbook/memory.md).
-- Preload. After the cache has grown, the program fills its free slots with the experts that most prompts use. The first prompt then reads less from the SSD.
-- Governor. It sets the size of the cache. It makes it smaller when the computer runs short of memory and larger when memory is free.
-- Idle release. After 300 s without input, the cache goes back to the system. The next message regrows it in about 1.3 s.
+- Background growth: the interface starts with a small cache (about 1 GiB) and becomes ready in about one second, then grows the cache in the background.
+- Hot-list preload: after the cache grows, sluice fills free slots with the most-used experts while waiting for input, cutting cold first-prompt time roughly in half.
+- Memory governor: adjusts the cache size to keep total process memory near its target (respecting cgroup limits) and shrinks the cache under desktop memory pressure.
+- Idle release: after 300 s without input or requests, sluice unmaps the expert cache and returns the RAM to the OS, then regrows it in about 1.2 to 1.5 s on the next keypress or request.
+
+See [Memory and power](runbook/memory.md) for settings and tuning.
 
 ## Where to read more
 
-- [Model core and the CPU path](dev/model.md)
+- [Set up sluice](runbook/setup.md)
+- [Qwen4 server and coding agent](runbook/test.md)
+- [Model core and CPU path](dev/model.md)
 - [GPU backend](dev/gpu-backend.md)
 - [Expert cache](dev/expert-cache.md)
-- [Profiles](dev/profiles.md)
 - [Testing](dev/testing.md)

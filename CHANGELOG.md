@@ -2,7 +2,7 @@
 
 ## 0.0.1
 
-The first version. This is a personal experiment: I started sluice to learn C and how large language models work, and AI coding agents wrote all of the code under my direction ("vibe coded").
+The first version. This is a personal experiment: I started sluice to learn C and how large language models work, and AI coding agents wrote the code under my direction, checked by an independent reviewer, logit tests against llama.cpp, and hardware benchmarks on one laptop.
 
 sluice runs two large language models, Qwen3.6-35B-A3B and Qwen4-35B-A3B, on one laptop with its built-in GPU. It reads the parts of the model that it needs (the "experts") from the SSD and keeps a cache of them in RAM.
 

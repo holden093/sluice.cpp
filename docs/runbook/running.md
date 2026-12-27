@@ -2,20 +2,22 @@
 
 ## Run Qwen4 (qwen4exp)
 
-Qwen4-35B-A3B runs on the GPU (the Unsloth UD-IQ4_XS file and antirez's file since Q4.9e, DASLab's IQ3_S and IQ3_XXS files since Q4.12k-b2) and on the CPU (`--cpu`, every supported file). On the GPU the context can be as long as `-c` allows: past 2,051 tokens the indexer's sparse selection and the list attention run on the device too (a 20,000-token prompt takes under one minute: 56 s in a fresh process (18 December 2026, before the own BF16 kernels became the default: [results](../history/2026-12-results/results.md#qwen4-long-prompts-on-the-gpu-lp-b3)), about 49 to 51 s with a warm expert cache and the n-gram read-ahead (23 December 2026, one session, two runs; 57 to 58 s with `SLUICE_PLE_AHEAD=0`: [results](../results.md#qwen4-35b-a3b-long-prompts-on-the-gpu)); `SLUICE_GPU_SPARSE=0` turns that off and the GPU stops at 2,051 tokens: [at the GPU's limit](#at-the-gpus-limit)); Qwen4 drafts with its MTP head at depth 1 by default, on the GPU ([settings](settings.md#flags); `--draft-max 0` turns it off; with DASLab's IQ3 files stay at 1 or 2, above that the text can differ); the Q8_0 files are refused (their routed experts: use `--cpu`). The first speed figures are in [results](../results.md) (preliminary). For a long context, give `-c`, for example `sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 20000 -p "..."` (`--cpu` does the same, slower); the second file (`-00002-of-00002.gguf`, the n-gram table) must be next to the first, unless you name another table file ([the n-gram table](#the-n-gram-table)). The context can be as long as `-c` allows: from 2,051 tokens on the sparse-attention indexer chooses the cells each attention layer reads (generation is no slower per token from 8K to 20K than at 2K: 2,051 cells at most, plus the indexer's 2.6 ms). The prompt takes about 33 tokens a second on the CPU, so 20,000 tokens take 10 minutes. The n-gram table is read from the SSD, 16 reads of 4 KiB for each token, and is not kept in memory. [docs/models/qwen4.md](../models/qwen4.md) has the status.
+Qwen4-35B-A3B runs on the integrated GPU by default (Unsloth `UD-IQ4_XS`, antirez `Q4_K-Routed-BF16`, and DASLab `IQ3_S`; `IQ3_XXS` has a rare GPU fault) and on the CPU with `--cpu` (every supported file, including `Q8_0` and `UD-Q8_K_XL`).
+
+- Context length: set `-c` as needed. Past 2,051 tokens on the GPU, sluice switches to GPU sparse attention and reads upcoming n-gram table rows ahead on the efficiency cores (a warm 20,000-token prompt takes about 50 s; [results](../results.md#qwen4-35b-a3b-long-prompts-on-the-gpu)). Setting `SLUICE_GPU_SPARSE=0` disables sparse attention and caps GPU context at 2,051 tokens ([at the GPU's limit](#at-the-gpus-limit)).
+- Drafting: enabled by default at depth 1 on the GPU (`--draft-max 0` disables it; for DASLab IQ3 files keep `--draft-max` at 1 or 2).
+- Long-context example: `build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 20000 --cache-mib 12288 -p "..."`. Keep part 2 (`-00002-of-00002.gguf`) next to part 1, or pass another table with `--ngram-table` ([the n-gram table](#the-n-gram-table)).
+
+See [Qwen4-35B-A3B](../models/qwen4.md) and [Results](../results.md) for model details and speeds.
 
 ### The n-gram table
 
-Qwen4 reads an n-gram table from the SSD, a few rows for each token. By default it is the model's second file (`-00002-of-00002.gguf`). `--ngram-table FILE` reads another table file instead. The second file is then not needed.
+Qwen4 reads an n-gram table row by row from the SSD with `O_DIRECT` (16 reads of 4 KiB per token; not kept in RAM). By default sluice reads the model's part 2 (`-00002-of-00002.gguf`), or the table built inside antirez's single file. Passing `--ngram-table FILE` overrides the table, and part 2 is then not needed.
 
-A model that is split in two files whose second file is only the n-gram table (Unsloth's files, and DASLab's GSQ-RCO files, which come without a second file) needs the table from `--ngram-table`: the table of any publisher of the same model does, as long as the file holds the tensor `per_layer_token_embd.weight` of rows of 128 values in BF16, Q8_0 or IQ4_NL with enough rows (a table is judged by that, not by its file name or its split numbers). If the second file is missing and no table is given, sluice says so and names the option.
-
-antirez's one-file model has its table inside and needs nothing else; `--ngram-table` still replaces it.
-
-Each model goes with its publisher's table ([supported files](../models/supported-files.md)). For the Unsloth model, Unsloth's BF16 table is recommended (38 GiB; its measured quality equals that of the 10.7 GiB part 2 within uncertainty):
+DASLab's GSQ-RCO files ship without part 2, so always pass `--ngram-table` with them. For Unsloth's `UD-IQ4_XS`, part 2 works out of the box, or you can pass Unsloth's 41.0 GB BF16 table ([supported files](../models/supported-files.md)):
 
 ```sh
-sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --cpu --ngram-table models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf -p "..."
+build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --ngram-table models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf --cache-mib 12288 -p "..."
 ```
 
 To keep that choice, put it in your own [config file](settings.md#the-config-file-settings-once), in the section of that model, with the full path:
@@ -62,7 +64,7 @@ ngram_table = /full/path/models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf
 ## Conversations: turns, commands, editor
 
 ```sh
-build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --tui -P chat -c 65536
+build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tui -P chat --cache-mib 12288
 ```
 
 `--tui` ([Full-screen use](running.md#full-screen-use---tui)) is the one interactive interface. It is a loop of turns in one process on one loaded model.

@@ -1,6 +1,6 @@
 # The sluice server API
 
-**Draft until E7.** E7 is the planned work that adds the server. A first `sluice-server` exists ([how to run it](../runbook/server.md)); it has been run with small test models and, at M1+2, with the real models on the laptop's GPU in short runs. E7 implements the rest of this page and can change it. Items marked **proposed** are not decided.
+`sluice-server` implements the core contract below ([how to run it](../runbook/server.md)); items marked **proposed** are not implemented yet.
 
 What exists: the [server core](../../src/server/README.md) and the program that joins it to [the real engine](server.md#the-real-engine). It has the transport, `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, the two status endpoints, `GET /metrics`, the queue, the API key, and the [Anthropic API](#anthropic-api): `POST /v1/messages`, token counting and the model list. It does not have `/v1/completions` or `/v1/sluice/cancel`.
 
