@@ -241,7 +241,7 @@ The project publishes no binary. You can build a tarball with the three programs
 
 Work in progress or planned next:
 
-- KV cache quantization to cut memory traffic at long context.
+- KV cache quantization, to save memory at very long context and, on Qwen3.6, to cut memory traffic during generation.
 - Still faster reading of long Qwen4 prompts (sparse attention): about 425 to 435 tok/s at 128,559 tokens today with a desktop app drawing on the screen, and about 480 on a quiet desktop (one run); the goal of 700 to 1,000 tok/s is not reached.
 - Fixing a rare GPU fault on DASLab's `IQ3_XXS` file.
 - Longer real-world runs on `sluice-server` and `sluice-agent`.

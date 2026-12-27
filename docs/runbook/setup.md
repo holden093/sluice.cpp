@@ -295,4 +295,4 @@ This section is for a tarball you built yourself with `tools/package.sh` ([detai
 | `pools` | Slot limits of each expert-cache pool (`(all)` means every expert of those layers fits in RAM). |
 | `preload` | GiB and seconds preloaded from an expert-counts file. |
 | `prompt cache reused` | Tokens reused, GiB written, seconds, and checkpoints (with `--prompt-cache`). |
-| `memory by kind` | Resident and allocated GiB per buffer kind (weights, recurrent state, unused tail, MTP experts, KV cache, drafting snapshots, expert cache, GPU activations, 64 GiB virtual scratch reserve, host buffers, prompt-cache checkpoints), followed by totals against `VmLck`, `VmRSS`, and GPU imports. |
+| `memory by kind` | Resident and allocated GiB per buffer kind (weights, recurrent state, unused tail, MTP experts, KV cache, drafting snapshots, expert cache, GPU activations, 64 GiB virtual scratch reserve, host buffers, prompt-cache checkpoints), followed by totals against `VmLck`, `VmRSS`, and GPU imports. In a GPU build, the whole KV cache for the chosen `-c` is locked in RAM when the model loads, even for a short prompt. A smaller `-c` takes less. |

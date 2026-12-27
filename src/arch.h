@@ -1,5 +1,5 @@
 // Model architectures. model_load picks one descriptor from general.architecture at load time; everything that names a GGUF key or a
-// tensor of one architecture lives in that architecture's file (src/arch_<name>.c), not in the core. Nothing here runs in a hot path.
+// tensor of one architecture lives in that architecture's file (src/arch_<name>.c), not in the core. Load-time resolvers run once; arch_desc.forward runs once per batch, extra ops run at state transitions, and draft ops run during drafting.
 // A new architecture adds a file with one arch_desc and one line in the registry of src/arch.c (docs/dev/model.md).
 #pragma once
 #include "gguf.h"

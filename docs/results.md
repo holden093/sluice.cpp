@@ -133,7 +133,7 @@ Profiled on Qwen3.6-35B-A3B (`--cache-mib 8192`, `SLUICE_GPU_PROFILE=1`, warm ca
 Takeaways from the profile:
 
 - Dense matrices (DeltaNet and attention) already run at 90 to 105 GB/s against a ~100 GB/s LPDDR5X bus. Only smaller weights or fewer bytes read can speed them up.
-- At 131K context, the KV attention scan takes 27.6 ms (43% of GPU time) reading ~2.5 GB/token at ~90 GB/s. Quantizing the KV cache is the largest remaining lever for long-context decode.
+- At 131K context, the KV attention scan takes 27.6 ms (43% of GPU time) reading ~2.5 GB/token at ~90 GB/s. For Qwen3.6, a smaller KV cache format is the largest remaining lever for long-context decode. Qwen4 reads at most 2,051 cells for each generated token at any context length, so there a smaller format would save memory and hardly any generation time.
 - Four CPU threads on the P-cores (`-t 4`, default on GPU) match eight threads (`-t 8`) on GPU runs; `--cpu` stays fastest with `-t 8`.
 
 ## Detailed archive
