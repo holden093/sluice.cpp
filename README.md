@@ -180,7 +180,7 @@ Speeds are in tokens per second (tok/s). The prompt has 1,314 tokens. Generation
 | Qwen4, antirez Q4_K | about 550 to 600 | about 15 to 17 |
 | Qwen3.6, UD-IQ4_XS | about 750 | about 24 |
 
-Conditions: laptop GPU on AC power, warm expert cache. Qwen4 ran with a 12,288 MiB expert cache, depth-1 drafting (guessing one token ahead) on, and the BF16 n-gram table (measured on 23 December 2026 across two sessions of ten runs and three runs per file; each range covers the fast runs of both sessions). Qwen3.6 ran with an 8,192 MiB cache and drafting off. On Qwen3.6 at longer context, warm generation is about 18 tok/s at 32K tokens and 13 tok/s at 131K tokens. Speeds vary by a few percent between sessions and about 10% in generation between days. Occasional prompts run slower. See [The program is slow](docs/runbook/troubleshooting.md#the-program-is-slow) and [Results](docs/results.md#qwen4-speeds-with-the-own-bf16-kernels-as-the-default-23-december-2026-measured).
+Conditions: laptop GPU on AC power, warm expert cache. Qwen4 ran with a 12,288 MiB expert cache, depth-1 drafting (guessing one token ahead) on, and the BF16 n-gram table (measured on 23 December 2026 across two sessions of ten runs and three runs per file; each range covers the fast runs of both sessions). Qwen3.6 ran with an 8,192 MiB cache and drafting off. On Qwen3.6 at longer context, warm generation is about 18 tok/s at 32K tokens and 13 tok/s at 131K tokens. Speeds vary by a few percent between sessions and about 10% in generation between days. Occasional prompts run slower. See [The program is slow](docs/runbook/troubleshooting.md#the-program-is-slow) and [Results](docs/results.md#qwen4-35b-a3b-gpu-speeds).
 
 ### Comparison with llama.cpp on the same laptop
 

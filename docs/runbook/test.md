@@ -209,7 +209,7 @@ Try asking: `Add a second line to notes.txt with today's date.`
 
 ## Expected speeds
 
-Measured on the Lunar Lake laptop on AC power with `--cache-mib 12288`, BF16 n-gram table, depth-1 drafting, warm cache, and greedy sampling (23 December 2026; details in [results](../results.md#qwen4-speeds-with-the-own-bf16-kernels-as-the-default-23-december-2026-measured) and [read-ahead results](../results.md#qwen4-long-prompts-with-the-n-gram-read-ahead-23-december-2026-measured)). Cold first prompts are slower while reading experts from SSD.
+Measured on the Lunar Lake laptop on AC power with `--cache-mib 12288`, BF16 n-gram table, depth-1 drafting, warm cache, and greedy sampling (23 December 2026; details in [results](../results.md#qwen4-35b-a3b-gpu-speeds) and [long-prompt results](../results.md#qwen4-35b-a3b-long-prompts-on-the-gpu)). Cold first prompts are slower while reading experts from SSD.
 
 | File | Prompt, 1,314 tokens | Prompt, 8,192 / 20,000 tokens | Generation |
 |---|---|---|---|
