@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import select
+import shlex
 import signal
 import socket
 import stat
@@ -93,8 +94,11 @@ def exercise(make):
     conn.close()
 
 
+LAUNCHER = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
+
+
 def start(binary, *args):
-    p = subprocess.Popen([binary, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.Popen(LAUNCHER + [binary, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if not select.select([p.stdout], [], [], 5)[0]:
         p.kill()
         raise AssertionError("no start line")
@@ -120,7 +124,7 @@ def main():
         exercise(lambda: UnixConnection(SOCK))
         print("ok   unix")
 
-        second = subprocess.run([binary, *args], capture_output=True, timeout=5)
+        second = subprocess.run(LAUNCHER + [binary, *args], capture_output=True, timeout=5)
         check(second.returncode == 1 and b"already" in second.stderr, "second server: %r" % second.stderr)
         check(request(UnixConnection(SOCK), "GET", "/hello")[0] == 200, "first server still answers")
         print("ok   second server refused")

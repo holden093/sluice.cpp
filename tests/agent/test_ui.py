@@ -5,6 +5,7 @@ import json
 import os
 import pty
 import select
+import shlex
 import signal
 import socket
 import struct
@@ -15,6 +16,7 @@ import threading
 import time
 
 AGENT, SERVER, WORK = (os.path.abspath(a) for a in sys.argv[1:4])
+LAUNCHER = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 CAPTURES = sys.argv[4] if len(sys.argv) > 4 else None
 ROWS, COLS = 20, 72
 
@@ -87,7 +89,7 @@ class Session:
         base.update(TERM="xterm", LANG="C.UTF-8", XDG_STATE_HOME="%s/session-state-%d" % (WORK, Session.count))  # one for each session
 
         base.update(env or {})
-        self.p = subprocess.Popen([AGENT, *args], stdin=self.slave, stdout=self.slave, stderr=self.slave,
+        self.p = subprocess.Popen(LAUNCHER + [AGENT, *args], stdin=self.slave, stdout=self.slave, stderr=self.slave,
                                   env=base, start_new_session=True,
                                   preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
 
@@ -166,7 +168,7 @@ def capture(name, screen):
 class Server:
     def __init__(self, *args):
         self.log = []
-        self.p = subprocess.Popen([SERVER, "--port", "0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen(LAUNCHER + [SERVER, "--port", "0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         check(select.select([self.p.stdout], [], [], 10)[0], "no start line")
         self.port = int(self.p.stdout.readline().split()[1])
         threading.Thread(target=lambda: self.log.extend(self.p.stderr), daemon=True).start()
@@ -276,7 +278,7 @@ def themes(start, project, sessions):
         check(want in s.out, "%r %r: no %r" % (args, env, want))
         s.send("\x04")
         s.finish(0)
-    p = subprocess.run([AGENT, "--theme", "pink", "--once", "x"], capture_output=True, timeout=10)
+    p = subprocess.run(LAUNCHER + [AGENT, "--theme", "pink", "--once", "x"], capture_output=True, timeout=10)
     check(p.returncode == 2 and b"dark, light or auto" in p.stderr, "bad theme: %r" % p)
 
     # no colour: no colour code at all, notes tagged
@@ -580,10 +582,10 @@ def main():
         s.finish(0)
 
         # not a terminal, or one that cannot do it: said, not tried
-        p = subprocess.run([AGENT], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        p = subprocess.run(LAUNCHER + [AGENT], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         check(p.returncode == 2 and b"--once" in p.stderr, "no terminal: %r" % p)
         master, slave = pty.openpty()
-        p = subprocess.run([AGENT, "--url", "http://127.0.0.1:%d" % server.port], stdin=slave, stdout=slave,
+        p = subprocess.run(LAUNCHER + [AGENT, "--url", "http://127.0.0.1:%d" % server.port], stdin=slave, stdout=slave,
                            stderr=subprocess.PIPE, timeout=10, env=dict(os.environ, TERM="dumb"))
         check(p.returncode == 2 and b"terminal" in p.stderr, "dumb terminal: %r" % p)
         os.close(master)

@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -118,7 +119,8 @@ def compare_stream(name, theirs, ours, asked_usage):
 
 def main():
     binary, fixtures = sys.argv[1], sys.argv[2]
-    p = subprocess.Popen([binary, "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
+    p = subprocess.Popen(launcher + [binary, "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     try:
         check(select.select([p.stdout], [], [], 10)[0], "no start line")
         port = int(p.stdout.readline().split()[1])

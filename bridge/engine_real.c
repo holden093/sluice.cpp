@@ -102,6 +102,9 @@ struct engine {
         int64_t cache_size, cache_target, mem_available, shrinks, grows, dropped;
         double hit_rate;
         const char *phase;
+        double gen_last, prompt_last, gen_t0;
+        int64_t gen_live_n;
+        int gen_live_active;
         engine_cache_event ev[8];
         size_t n_ev;
     } pub;
@@ -832,6 +835,35 @@ static int sample_tok(engine *e, sampler *smp, const float *logits, int in_think
     return sampler_sample(smp, e->masked, nv, e->sbuf);
 }
 
+static void publish_prompt_speed(engine *e, size_t computed, double prompt_s) {
+    if (computed == 0 || prompt_s <= 0) return;
+    pthread_mutex_lock(&e->smu);
+    e->pub.prompt_last = (double)computed / prompt_s;
+    pthread_mutex_unlock(&e->smu);
+}
+
+static void publish_gen_start(engine *e, double t_gen) {
+    pthread_mutex_lock(&e->smu);
+    e->pub.gen_live_active = 1;
+    e->pub.gen_t0 = t_gen;
+    e->pub.gen_live_n = 0;
+    pthread_mutex_unlock(&e->smu);
+}
+
+static void publish_gen_progress(engine *e, int64_t n_gen) {
+    pthread_mutex_lock(&e->smu);
+    e->pub.gen_live_n = n_gen;
+    pthread_mutex_unlock(&e->smu);
+}
+
+static void publish_gen_end(engine *e, int64_t n_gen, double gen_s) {
+    pthread_mutex_lock(&e->smu);
+    e->pub.gen_live_active = 0;
+    e->pub.gen_live_n = 0;
+    if (n_gen > 0 && gen_s > 0) e->pub.gen_last = (double)n_gen / gen_s;
+    pthread_mutex_unlock(&e->smu);
+}
+
 static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, int n_suf, int64_t *n_gen) {
     model *m = e->o.m;
     char unused[300];
@@ -848,6 +880,7 @@ static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, in
             sampler_accept(smp, tok);
             if (gen_piece(g, tok)) { fin = ENG_FINISH_STOP; break; }
             (*n_gen)++;
+            publish_gen_progress(e, *n_gen);
             slot_add(e, tok);
             model_decode(m, &tok, 1, e->logits);
             atomic_store(&e->ctx_used, model_n_past(m));
@@ -867,6 +900,7 @@ static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, in
         sampler_accept(smp, tok);
         if (gen_piece(g, tok)) { fin = ENG_FINISH_STOP; break; }
         (*n_gen)++;
+        publish_gen_progress(e, *n_gen);
         if (*n_gen >= limit || g->done) { // the emitted token still goes into the state
             slot_add(e, tok);
             model_decode(m, &tok, 1, e->logits);
@@ -902,6 +936,7 @@ static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, in
             sampler_accept(smp, next);
             if (gen_piece(g, next)) { ended = 1; fin = ENG_FINISH_STOP; break; }
             (*n_gen)++;
+            publish_gen_progress(e, *n_gen);
             if (g->done) { ended = closed = 1; fin = ENG_FINISH_STOP; break; }
         }
         atomic_fetch_add(&e->drafted, n_draft);
@@ -1022,6 +1057,7 @@ static void run_turn(engine *e, const engine_request *r) {
         if (bi < nb && bs[bi] == seg_end) bi++;
     }
     const double prompt_s = now_sec() - t_prompt;
+    publish_prompt_speed(e, done - cached, prompt_s);
     free(bs);
     if (cancelled) {
         free(suf);
@@ -1083,8 +1119,10 @@ static void run_turn(engine *e, const engine_request *r) {
     int64_t n_gen = 0;
     atomic_store(&e->draft_hash, 0xcbf29ce484222325ull);
     const double t_gen = now_sec();
+    publish_gen_start(e, t_gen);
     engine_finish fin = generate(e, &g, &smp, limit, n_suf, &n_gen);
     const double gen_s = now_sec() - t_gen;
+    publish_gen_end(e, n_gen, gen_s);
     gen_end(&g);
     if (g.n_calls && fin == ENG_FINISH_STOP) fin = ENG_FINISH_TOOL_CALLS;
     if (fin == ENG_FINISH_CANCELLED) logf_(e, "cancelled in the answer after %lld tokens", (long long)n_gen);
@@ -1304,9 +1342,14 @@ void engine_get_status(engine *e, engine_status *s) {
     char why[300];
     s->context_limit = model_context_reach(e->o.m, why, sizeof why); // reads only what is fixed at load
     s->context_configured = e->o.n_ctx;
-    s->generation_live = s->generation_last = s->prompt_last = -1;
     s->memory_cgroup_limit_bytes = -1;
     pthread_mutex_lock(&e->smu);
+    if (e->pub.gen_live_active && e->pub.gen_live_n > 0) {
+        const double dt = now_sec() - e->pub.gen_t0;
+        s->generation_live = dt > 0 ? (double)e->pub.gen_live_n / dt : -1;
+    } else s->generation_live = -1;
+    s->generation_last = e->pub.gen_last;
+    s->prompt_last = e->pub.prompt_last;
     s->cache_size_bytes = e->pub.cache_size;
     s->cache_target_bytes = e->pub.cache_target;
     s->cache_hit_rate = e->pub.hit_rate;
@@ -1434,6 +1477,7 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     pthread_mutex_init(&e->smu, NULL);
     e->pub.cache_size = e->pub.cache_target = e->pub.mem_available = e->pub.shrinks = e->pub.grows = e->pub.dropped = -1;
     e->pub.hit_rate = -1;
+    e->pub.gen_last = e->pub.prompt_last = -1;
     e->last_activity = mono_sec();
     if (e->o.mem_target_gib > 0) { // as the command line starts it (src/mem_gov.c), with the restore points as what the process holds that it may take back
         e->has_gov = 1;

@@ -10,7 +10,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 MODELS = sys.argv.pop(4)
-from test_ui import AGENT, WORK, Session, check  # noqa: E402
+from test_ui import AGENT, LAUNCHER, WORK, Session, check  # noqa: E402
 from test_tools import Scripted, make_project, read  # noqa: E402
 
 MARK = "COMPACT-MARK"
@@ -349,10 +349,10 @@ def main():
             leave(s)
         server.model_fields = {}
         for bad in ("0", "255", "16000001", "-1", "x"):
-            p = subprocess.run([AGENT, "--once", "x", "--url", "http://127.0.0.1:9", "--context-tokens", bad], capture_output=True, timeout=10)
+            p = subprocess.run(LAUNCHER + [AGENT, "--once", "x", "--url", "http://127.0.0.1:9", "--context-tokens", bad], capture_output=True, timeout=10)
             check(p.returncode == 2, "--context-tokens %s: %r" % (bad, p))
         for good in ("256", "16000000"):
-            p = subprocess.run([AGENT, "--once", "x", "--url", "http://127.0.0.1:9", "--context-tokens", good], capture_output=True, timeout=10)
+            p = subprocess.run(LAUNCHER + [AGENT, "--once", "x", "--url", "http://127.0.0.1:9", "--context-tokens", good], capture_output=True, timeout=10)
             check(p.returncode == 3, "--context-tokens %s: %r" % (good, p))
 
         # ---- the instruction is the one of the prompt file: of the model's file, else of the shipped one, never of the user's folder

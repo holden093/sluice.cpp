@@ -25,6 +25,18 @@ static void test_clean(void) {
     EQ(CLEAN("\xc3", 0, 0), "\xef\xbf\xbd");                 // a start without its continuation at the end
     EQ(CLEAN("\xe2\x82", 0, 0), "\xef\xbf\xbd\xef\xbf\xbd"); // an incomplete 3-byte sequence: both bytes
     EQ(CLEAN("\x80", 0, 0), "\xef\xbf\xbd");                 // a stray continuation byte
+    EQ(CLEAN("\xf0\x9f\x98", 0, 0), "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"); // an incomplete 4-byte sequence
+    EQ(CLEAN("\xc0\xaf", 0, 0), "\xef\xbf\xbd\xef\xbf\xbd"); // overlong '/'
+    EQ(CLEAN("\xed\xa0\x80", 0, 0), "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"); // UTF-16 surrogate
+    EQ(CLEAN("\xf4\x90\x80\x80", 0, 0), "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"); // above U+10FFFF
+    // a preset name with control characters and multi-byte text stays safe and valid UTF-8
+    {
+        char *pn = CLEAN("fast\033[31m\x07\x9b" "X\n\t", 0, 40);
+        CHECK(valid_utf8(pn));
+        CHECK(strchr(pn, 033) == NULL && strchr(pn, '\x07') == NULL && strchr(pn, '\n') == NULL && strchr(pn, '\t') == NULL);
+        CHECK(term_text_cells(pn) <= 40);
+        free(pn);
+    }
     // controls
     EQ(CLEAN("a\033[2Jb", 0, 0), "a\xef\xbf\xbd[2Jb");
     EQ(CLEAN("a\nb\tc", 0, 0), "a\xef\xbf\xbd" "b\xef\xbf\xbd" "c");
@@ -94,6 +106,23 @@ static void test_bar(void) {
     CHECK(term_bar_fit(g, 1, 14, &used) == 1 && used == 12);
     CHECK(term_bar_fit(g, 1, 13, &used) == 0);
     CHECK(strlen(g[0]) + 2 > 14);                           // by bytes it would not have fitted at 14
+    // 40 3-byte symbols (120 bytes, 40 cells) cleaned to 40 cells then bounded for a 96-byte status field with ", think off"
+    {
+        char big[200];
+        size_t o = 0;
+        for (int i = 0; i < 40; i++) { memcpy(big + o, "\xe2\x98\x83", 3); o += 3; }
+        big[o] = 0;
+        const size_t tail_len = strlen(", think off");
+        int mc = 40;
+        char *pn = term_clean(big, o, 0, mc);
+        while (strlen(pn) + tail_len >= 96 && mc > 1) { free(pn); pn = term_clean(big, o, 0, --mc); }
+        char field[96];
+        snprintf(field, sizeof field, "%s, think off", pn);
+        CHECK(valid_utf8(field));
+        CHECK(strstr(field, ", think off") != NULL);
+        CHECK(strstr(field, "\xe2\x80\xa6, think off") != NULL);
+        free(pn);
+    }
 }
 
 static void test_tool_lines(void) {

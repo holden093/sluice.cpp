@@ -13,7 +13,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_ui import AGENT, WORK, Session, capture, check  # noqa: E402  (the same arguments)
+from test_ui import AGENT, LAUNCHER, WORK, Session, capture, check  # noqa: E402  (the same arguments)
 from test_tools import SECRET_TEXT, Scripted, make_project  # noqa: E402
 
 RUNTIME = "/run/user/%d" % os.getuid()
@@ -351,7 +351,7 @@ def main():
             s.sees("time limit of 1 s")
             leave(s)
         for bad in ("0", "x", "3601"):
-            p = subprocess.run([AGENT, "--command-timeout", bad, "--once", "x"], capture_output=True, timeout=10)
+            p = subprocess.run(LAUNCHER + [AGENT, "--command-timeout", bad, "--once", "x"], capture_output=True, timeout=10)
             check(p.returncode == 2, "--command-timeout %s: %r" % (bad, p))
         s = start()
         before = len(server.requests)
@@ -549,7 +549,7 @@ def main():
             leave(s)
         for bad, word in (("~/.ssh", "secret"), ("~/toolchain/../.ssh", "secret"), ("/etc", "home folder"),
                           ("~/not-there", "~/not-there")):
-            p = subprocess.run([AGENT, "--home-read", bad, "--once", "x"], capture_output=True, timeout=10,
+            p = subprocess.run(LAUNCHER + [AGENT, "--home-read", bad, "--once", "x"], capture_output=True, timeout=10,
                                env=dict(os.environ, HOME=home))
             check(p.returncode == 2 and word.encode() in p.stderr, "--home-read %s: %r" % (bad, p))
 

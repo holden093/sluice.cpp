@@ -375,7 +375,7 @@ The same rules as for the other endpoints apply: the browser rules and the API k
 
 The token counters grow when a request ends. A request that ends with an error adds nothing.
 
-The values come from the engine. The real engine gives the model file, the context, the expert cache, the governor and the restore points, the thinking levels and drafting; it does not yet give speeds or GPU values. The program writes the speeds of each request that it began to process to its error output ([the speed of each request](../runbook/server.md#the-speed-of-each-request)).
+The values come from the engine. The real engine gives the model file, the context, the speeds, the expert cache, the governor and the restore points, the thinking levels and drafting; it does not yet give GPU values. The program writes the speeds of each request that it began to process to its error output ([the speed of each request](../runbook/server.md#the-speed-of-each-request)).
 
 ## sluice extensions
 
@@ -388,7 +388,7 @@ These endpoints are under `/v1/sluice/`. Other OpenAI-style servers do not have 
 
 The **expert cache** is the memory that holds the most used parts of the model (the experts). The rest stays on the SSD. The server can give this memory back when it is idle, and fill it again later. These are the phases `released` and `growing`.
 
-"Today" means that sluice already has the value, for example in the status bar or in `/stats`, or that the server gives it. "E7" means that E7 adds it. A field that has no value is absent. `sluice-server` sends today: `api_version`, `state`, `model.file`, `context`, `expert_cache` (size, target, hit rate, phase, events), `restore_points`, `governor` and `memory.available_bytes` (with the governor), `thinking`, `drafting` and `queue.waiting`; it does not yet send `model.quantization`, `speed`, `memory.cgroup_limit_bytes` or `gpu`.
+"Today" means that sluice already has the value, for example in the status bar or in `/stats`, or that the server gives it. "E7" means that E7 adds it. A field that has no value is absent. `sluice-server` sends today: `api_version`, `state`, `model.file`, `context`, `speed` (`generation_live` while an answer is being generated, `generation_last` and `prompt_last` once a phase has completed), `expert_cache` (size, target, hit rate, phase, events), `restore_points`, `governor` and `memory.available_bytes` (with the governor), `thinking`, `drafting` and `queue.waiting`; it does not yet send `model.quantization`, `memory.cgroup_limit_bytes` or `gpu`.
 
 | Field | Unit | Meaning | When |
 |---|---|---|---|

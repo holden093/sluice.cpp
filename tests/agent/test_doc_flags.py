@@ -3,12 +3,13 @@ sources name, must be written in the document, and the help must not list an opt
 Usage: test_doc_flags.py AGENT REPO"""
 import os
 import re
+import shlex
 import subprocess
 import sys
 
 agent, repo = sys.argv[1], sys.argv[2]
 doc = open(os.path.join(repo, "docs/dev/agent.md")).read()
-help_text = subprocess.run([agent, "--help"], capture_output=True, text=True).stdout
+help_text = subprocess.run(shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", "")) + [agent, "--help"], capture_output=True, text=True).stdout
 options = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", help_text))
 settings = set(re.findall(r"SLUICE_AGENT_[A-Z_]+", help_text))
 src = os.path.join(repo, "src/agent")

@@ -96,8 +96,29 @@ int chat_bar_fields(const chat *ch, char f[][96], int *warn) {
     const repl_cfg *c = ch->c;
     chat_status cs;
     chat_status_get(ch, &cs);
-    char *pn = term_clean(c->preset ? c->preset : "no preset", strlen(c->preset ? c->preset : "no preset"), 0, 40); // the preset name comes from -P or a profile file
-    snprintf(f[n++], 96, "%s, think %s", pn, c->st->v[PK_THINK].num != 0 ? "on" : "off");
+    const char *raw = c->preset ? c->preset : "no preset";
+    const char *think = c->st->v[PK_THINK].num != 0 ? "on" : "off";
+    const size_t tail_len = strlen(", think ") + strlen(think);
+    int mc = 40;
+    char *pn = term_clean(raw, strlen(raw), 0, mc); // the preset name comes from -P or a profile file
+    while (strlen(pn) + tail_len >= 96 && mc > 1) {
+        free(pn);
+        pn = term_clean(raw, strlen(raw), 0, --mc);
+    }
+    if (strlen(pn) + tail_len >= 96) { // a single cluster wider than the field in bytes (e.g. many combining marks)
+        const size_t lim = 96 - 1 - tail_len - 3;
+        size_t cut = 0;
+        for (size_t i = 0; pn[i];) {
+            uint32_t cp;
+            const int l = term_u8dec((const unsigned char *)pn + i, strlen(pn + i), &cp);
+            const size_t step = l > 0 ? (size_t)l : 1;
+            if (i + step > lim) break;
+            i += step;
+            cut = i;
+        }
+        memcpy(pn + cut, "\xe2\x80\xa6", 4);
+    }
+    snprintf(f[n++], 96, "%s, think %s", pn, think);
     free(pn);
     char a[24], b[24];
     fmt_int(a, sizeof a, cs.n_past);

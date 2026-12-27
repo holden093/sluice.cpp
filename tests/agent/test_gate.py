@@ -9,7 +9,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_ui import AGENT, WORK, Server, Session, capture, check  # noqa: E402  (the same arguments)
+from test_ui import AGENT, LAUNCHER, WORK, Server, Session, capture, check  # noqa: E402  (the same arguments)
 from test_tools import SECRET_TEXT, Scripted, make_project, read  # noqa: E402
 
 NOTES = "alpha\nbravo needle\ncharlie\ndelta needle\necho\n"
@@ -196,7 +196,7 @@ def main():
         answer(s, "a")
         leave(s)
         for bad in ("-1", "x", "10001"):
-            p = subprocess.run([AGENT, "--approval-delay", bad, "--once", "x"], capture_output=True, timeout=10)
+            p = subprocess.run(LAUNCHER + [AGENT, "--approval-delay", bad, "--once", "x"], capture_output=True, timeout=10)
             check(p.returncode == 2, "--approval-delay %s: %r" % (bad, p))
 
         # ---- the full diff

@@ -12,7 +12,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_ui import AGENT, SERVER, WORK, Session, check  # noqa: E402
+from test_ui import AGENT, LAUNCHER, SERVER, WORK, Session, check  # noqa: E402
 from test_tools import Scripted, make_project, read  # noqa: E402
 
 INSTRUCTION = "AUTO-MARK: write the summary now."
@@ -208,7 +208,7 @@ def main():
         with socket.socket() as t:
             t.bind(("127.0.0.1", 0))
             port = t.getsockname()[1]
-        p = subprocess.Popen([SERVER, "--port", str(port), "--context", str(CONTEXT), "--trim", "points", "--max-points", "60"],
+        p = subprocess.Popen(LAUNCHER + [SERVER, "--port", str(port), "--context", str(CONTEXT), "--trim", "points", "--max-points", "60"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         servers.append(p)
         end = time.time() + 10
@@ -292,9 +292,9 @@ def main():
                 sent += turn(s, W(w, 3700), reqs)
             check(any(is_summary(r) for r in sent) == compacts, "%s: compacted %r" % (name, not compacts))
             leave(s)
-        p = subprocess.run([AGENT, "--once", "x", "--url", "http://127.0.0.1:9", "--auto-compact-at", "100"], capture_output=True, timeout=10)
+        p = subprocess.run(LAUNCHER + [AGENT, "--once", "x", "--url", "http://127.0.0.1:9", "--auto-compact-at", "100"], capture_output=True, timeout=10)
         check(p.returncode == 2 and b"--auto-compact-at" in p.stderr, "100: %r" % p)
-        p = subprocess.run([AGENT, "--once", "x", "--url", "http://127.0.0.1:9"], capture_output=True, timeout=10,
+        p = subprocess.run(LAUNCHER + [AGENT, "--once", "x", "--url", "http://127.0.0.1:9"], capture_output=True, timeout=10,
                            env=dict(os.environ, SLUICE_AGENT_AUTO_COMPACT_AT="x"))
         check(p.returncode == 2 and b"SLUICE_AGENT_AUTO_COMPACT_AT" in p.stderr, "x: %r" % p)
 

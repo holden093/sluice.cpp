@@ -6,7 +6,7 @@ without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage speeds
 With SLUICE_TEST_SERVER_GPU=1 the programs run the GPU path (SERVER and SLUICE may be the OpenCL CPU device builds of cmake/gpu_reach.cmake) on the tiny Qwen4, and the default cases are
 gpu_device gpu_parity gpu_draft gpu_turns gpu_cancel. SLUICE_TEST_SERVER_UBATCH sets -b (the CPU device runs one-row batches only). Exit 77: no GPU, or no tiny set."""
 # Coverage of the reuse-against-fresh equality checks: the synthetic models and tiny-q4k only; they do not hold for every file (docs/dev/sycl-kernels.md, "Batch size and bits").
-import atexit, http.client, json, os, re, shlex, signal, socket, subprocess, sys, time
+import atexit, http.client, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time
 
 server_bin, cli_bin, make_synth, chat_turns, work = sys.argv[1:6]
 GPU = os.environ.get("SLUICE_TEST_SERVER_GPU") == "1"
@@ -627,11 +627,23 @@ def one_more(s, before, r, tag):
 def case_speeds():
     for name, model in MODELS.items():
         s = Server(model)
+        st0 = s.status()
+        check("generation_live" not in st0.get("speed", {}) and "generation_last" not in st0.get("speed", {}) and "prompt_last" not in st0.get("speed", {}),
+              "%s before first request, speed should be empty: %r" % (name, st0.get("speed")))
         hist = [{"role": "user", "content": "count these tokens"}]
         s.script("12 34 5")
         r = ask(s, "openai", hist, False, max_tokens=20)
         l = one_more(s, 0, r, "%s the first request" % name)
         check(l and l["reused"] == 0 and l["computed"] == r["prompt"] and l["generated"] == len("12 34 5"), "%s the first request: %r" % (name, l))
+        st1 = s.status().get("speed", {})
+        check("generation_live" not in st1 and st1.get("prompt_last", -1) > 0 and st1.get("generation_last", -1) > 0,
+              "%s status speed after first request: %r" % (name, st1))
+        if l and l["prompt_speed"] is not None:
+            check(abs(st1["prompt_last"] - l["prompt_speed"]) <= max(0.05, 0.05 * l["prompt_speed"]),
+                  "%s status prompt_last %.4f != log %.4f" % (name, st1["prompt_last"], l["prompt_speed"]))
+        if l and l["gen_speed"] is not None:
+            check(abs(st1["generation_last"] - l["gen_speed"]) <= max(0.05, 0.05 * l["gen_speed"]),
+                  "%s status generation_last %.4f != log %.4f" % (name, st1["generation_last"], l["gen_speed"]))
         hist += [{"role": "assistant", "content": r["content"]}, {"role": "user", "content": "again"}]
         r = ask(s, "openai", hist, True, max_tokens=20)
         l = one_more(s, 1, r, "%s the conversation continued, streamed" % name)
@@ -666,7 +678,43 @@ def case_speeds():
     r = ask(s, "openai", [{"role": "user", "content": "hello there"}], False, max_tokens=100)
     l = one_more(s, 0, r, "drafting")
     check(r["completion"] == 30 and l and l["generated"] == 30, "drafting, 30 digits: completion %s, %r" % (r["completion"], l))
+    st_d = s.status().get("speed", {})
+    check("generation_live" not in st_d and st_d.get("generation_last", -1) > 0 and st_d.get("prompt_last", -1) > 0, "drafting status speed: %r" % st_d)
     s.stop()
+    # live generation speed while streaming, and end-of-turn suffix tokens excluded from generation time
+    s = Server(MODELS["qwen4exp"], ["-b", "1", "--draft-max", "0"], env={"SLUICE_TEST_SERVER_DELAY_MS": "120"})
+    s.script("abcdefgh")
+    c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=600)
+    c.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20, "stream": True, "chat_template_kwargs": {"enable_thinking": False}}), {"Content-Type": "application/json"})
+    resp = c.getresponse()
+    seen_live = False
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        line = resp.fp.readline()
+        if not line:
+            break
+        if b"content" in line:
+            sp = s.status().get("speed", {})
+            if sp.get("generation_live", -1) > 0:
+                seen_live = True
+    c.close()
+    check(seen_live, "speed.generation_live was never positive while streaming")
+    sp_after = s.status().get("speed", {})
+    check("generation_live" not in sp_after and sp_after.get("generation_last", -1) > 0, "speed after streaming: %r" % sp_after)
+    s.script("a")
+    r = ask(s, "openai", [{"role": "user", "content": "hi"}], False, max_tokens=20)
+    l = one_more(s, 1, r, "single-token EOT exclusion")
+    # 1 generated token sleeps once (0.12 s); the EOT suffix (<|im_end|>\n, 2 tokens at -b 1) must not be inside gen_s.
+    check(l and l["generated"] == 1 and 0.08 <= l["gen_s"] <= 0.30, "EOT timing check: %r" % l)
+    s.stop()
+    # structural check: generation timer stops before the end-of-assistant-turn suffix tokens are decoded
+    bridge = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "bridge", "engine_real.c")
+    if os.path.exists(bridge):
+        src = open(bridge).read()
+        i_end = src.find("const double gen_s = now_sec() - t_gen;")
+        i_pub = src.find("publish_gen_end(e, n_gen, gen_s);")
+        i_suf = src.find("if (suf && model_n_past(m) + n_suf <= reach)")
+        check(0 < i_end < i_pub < i_suf, "bridge/engine_real.c must stop gen_s and publish speed before decoding suf (%d, %d, %d)" % (i_end, i_pub, i_suf))
 
 
 # ---- a client that leaves
@@ -764,21 +812,21 @@ def case_options():
     ask(s, "openai", hist, False)
     check(s.status()["restore_points"]["count"] == 0, "a budget of 0 kept a point")
     s.stop()
-    # a Unix socket alone, and a key on TCP
-    sockdir = os.path.join(work, "sock")
-    os.makedirs(sockdir, exist_ok=True)
+    # a Unix socket alone, and a key on TCP (short temp dir so sun_path stays <= 107 bytes)
+    sockdir = tempfile.mkdtemp(prefix="sl-s-", dir="/tmp")
     os.chmod(sockdir, 0o700)
     path = os.path.join(sockdir, "s.sock")
-    if os.path.exists(path):
-        os.remove(path)
-    s = Server(model, listen=("--unix", path))
-    check(s.port == 0, "--unix alone opened a TCP port %d" % s.port)
-    u = socket.socket(socket.AF_UNIX)
-    u.connect(path)
-    u.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-    check(b"200" in u.recv(200).split(b"\r\n")[0], "no answer on the Unix socket")
-    u.close()
-    s.stop()
+    try:
+        s = Server(model, listen=("--unix", path))
+        check(s.port == 0, "--unix alone opened a TCP port %d" % s.port)
+        u = socket.socket(socket.AF_UNIX)
+        u.connect(path)
+        u.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        check(b"200" in u.recv(200).split(b"\r\n")[0], "no answer on the Unix socket")
+        u.close()
+        s.stop()
+    finally:
+        shutil.rmtree(sockdir, ignore_errors=True)
     key = os.path.join(work, "key")
     with open(key, "w") as f:
         f.write("sesame\n")

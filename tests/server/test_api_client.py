@@ -8,6 +8,7 @@ import json
 import os
 import re
 import select
+import shlex
 import signal
 import socket
 import subprocess
@@ -15,6 +16,7 @@ import sys
 import threading
 import time
 
+LAUNCHER = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 SOCK = "run/sluice/server.sock"
 
 
@@ -37,7 +39,7 @@ def check(ok, what):
 class Server:
     def __init__(self, binary, *args):
         self.log = []
-        self.p = subprocess.Popen([binary, "--port", "0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen(LAUNCHER + [binary, "--port", "0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if not select.select([self.p.stdout], [], [], 10)[0]:
             self.p.kill()
             raise AssertionError("no start line")
@@ -581,7 +583,7 @@ def test_key_and_bind(binary):
     # No test may listen beyond loopback without a key, not even with a broken server. 192.0.2.1 is reserved for
     # documentation (RFC 5737) and belongs to no machine: binding it fails, so nothing listens whatever the server does.
     def run(*args):
-        p = subprocess.run([binary, "--port", "0", "--host", "192.0.2.1", *args], capture_output=True, text=True, timeout=10)
+        p = subprocess.run(LAUNCHER + [binary, "--port", "0", "--host", "192.0.2.1", *args], capture_output=True, text=True, timeout=10)
         check(p.returncode == 1, "started on 192.0.2.1: %r" % p.stdout)
         return p.stderr
 

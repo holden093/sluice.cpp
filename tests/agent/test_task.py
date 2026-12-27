@@ -10,6 +10,7 @@ What is proved here (docs/dev/agent.md, "Task mode"):
 - the record is written by the program outside the project: `calls[].ran` is true only for a call that was executed."""
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -19,6 +20,7 @@ import threading
 import time
 
 AGENT, WORK = sys.argv[1], os.path.abspath(sys.argv[2])
+LAUNCHER = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 failures = []
 
 
@@ -127,7 +129,7 @@ class Case:
 
     def run(self, replies, *args, env=None, task="do the task", timeout=60, project=True, record=True):
         server = Server(replies)
-        cmd = [AGENT, "--task", task, "--url", "http://127.0.0.1:%d" % server.port]
+        cmd = LAUNCHER + [AGENT, "--task", task, "--url", "http://127.0.0.1:%d" % server.port]
         if project:
             cmd += ["--project", self.project]
         if record:
@@ -270,12 +272,12 @@ refused("marker-link", "task's own copy", "--runner-approve", "all", setup=symli
 refused("bad-level", "never, edits or all", "--runner-approve", "yes", setup=lambda c: c.marker())
 c = Case("chat")
 c.marker()
-p = subprocess.run([AGENT, "--runner-approve", "all", "--project", c.project, "--url", "http://127.0.0.1:1"], capture_output=True, timeout=30,
+p = subprocess.run(LAUNCHER + [AGENT, "--runner-approve", "all", "--project", c.project, "--url", "http://127.0.0.1:1"], capture_output=True, timeout=30,
                    stdin=subprocess.DEVNULL)
 check(p.returncode == 2 and b"--task" in p.stderr, "the chat screen takes --runner-approve: %d %r" % (p.returncode, p.stderr))
-p = subprocess.run([AGENT, "--once", "hi", "--runner-approve", "all", "--url", "http://127.0.0.1:1"], capture_output=True, timeout=30)
+p = subprocess.run(LAUNCHER + [AGENT, "--once", "hi", "--runner-approve", "all", "--url", "http://127.0.0.1:1"], capture_output=True, timeout=30)
 check(p.returncode == 2, "--once takes --runner-approve: %d" % p.returncode)
-check("runner-approve" not in subprocess.run([AGENT, "--help"], capture_output=True, text=True).stdout, "--runner-approve is in --help")
+check("runner-approve" not in subprocess.run(LAUNCHER + [AGENT, "--help"], capture_output=True, text=True).stdout, "--runner-approve is in --help")
 
 
 # ---- 5. what cannot turn it on
@@ -334,7 +336,7 @@ c = Case("server-error")
 c.run([{"status": 500}])
 check(c.rc == 1 and c.rec and c.rec["end"]["reason"] == "error", "server error: %d %r" % (c.rc, c.rec and c.rec["end"]))
 c = Case("no-server")
-p = subprocess.run([AGENT, "--task", "x", "--project", c.project, "--record", c.record, "--url", "http://127.0.0.1:1"], capture_output=True, timeout=30)
+p = subprocess.run(LAUNCHER + [AGENT, "--task", "x", "--project", c.project, "--record", c.record, "--url", "http://127.0.0.1:1"], capture_output=True, timeout=30)
 check(p.returncode == 3 and json.load(open(c.record))["end"]["reason"] == "error", "no server: %d" % p.returncode)
 c = Case("time")
 start = time.monotonic()
@@ -344,13 +346,13 @@ c = Case("file")
 with open(c.dir + "/task.md", "w") as f:
     f.write("Fix the thing\x1b[2J please.\n")
 server = Server([{"content": "ok\x1b]0;evil\x07 done"}])
-p = subprocess.run([AGENT, "--task", "@" + c.dir + "/task.md", "--project", c.project, "--record", c.record, "--url", "http://127.0.0.1:%d" % server.port],
+p = subprocess.run(LAUNCHER + [AGENT, "--task", "@" + c.dir + "/task.md", "--project", c.project, "--record", c.record, "--url", "http://127.0.0.1:%d" % server.port],
                    capture_output=True, timeout=30, env={"PATH": os.environ.get("PATH", ""), "HOME": c.dir + "/home", "XDG_STATE_HOME": c.dir + "/state"})
 first = server.requests[0]["messages"] if server.requests else []
 check(p.returncode == 0 and any(m["role"] == "user" and "Fix the thing" in m["content"] for m in first), "task from a file: %d %r" % (p.returncode, p.stderr))
 check(b"\x1b" not in p.stdout and b"evil" in p.stdout, "the transcript is not sanitised: %r" % p.stdout)
 check(any(m["role"] == "system" for m in first), "the system prompt is not sent")
-p = subprocess.run([AGENT, "--task", "@" + c.dir + "/missing.md", "--project", c.project, "--url", "http://127.0.0.1:1"], capture_output=True, timeout=30)
+p = subprocess.run(LAUNCHER + [AGENT, "--task", "@" + c.dir + "/missing.md", "--project", c.project, "--url", "http://127.0.0.1:1"], capture_output=True, timeout=30)
 check(p.returncode == 2, "a missing task file: %d" % p.returncode)
 server.close()
 

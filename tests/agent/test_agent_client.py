@@ -7,6 +7,7 @@ import shutil
 import atexit
 import pty
 import select
+import shlex
 import signal
 import socket
 import subprocess
@@ -15,6 +16,7 @@ import threading
 import time
 
 AGENT = SERVER = MODELS = None
+LAUNCHER = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 
 
 def check(ok, what):
@@ -25,7 +27,7 @@ def check(ok, what):
 class Server:
     def __init__(self, *args):
         self.log = []
-        self.p = subprocess.Popen([SERVER, "--port", "0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen(LAUNCHER + [SERVER, "--port", "0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         check(select.select([self.p.stdout], [], [], 10)[0], "no start line")
         self.port = int(self.p.stdout.readline().split()[1])
         self.reader = threading.Thread(target=lambda: self.log.extend(self.p.stderr), daemon=True)
@@ -46,7 +48,7 @@ class Server:
 
 
 def agent(prompt, *args, env=None):
-    p = subprocess.run([AGENT, "--once", prompt, *args], capture_output=True, timeout=30,
+    p = subprocess.run(LAUNCHER + [AGENT, "--once", prompt, *args], capture_output=True, timeout=30,
                        env=dict(os.environ, **(env or {})))
     return p.returncode, p.stdout.decode(), p.stderr.decode()
 
@@ -80,7 +82,7 @@ def against_standin(s, at):
 
     # cancel: Ctrl-C closes the connection, and the server stops the turn
     tag = "stub:forever " + at[1][:4]
-    p = subprocess.Popen([AGENT, "--once", tag, *at], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.Popen(LAUNCHER + [AGENT, "--once", tag, *at], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     check(select.select([p.stdout], [], [], 10)[0] and os.read(p.stdout.fileno(), 100).startswith(b"more "), "streaming")
     p.send_signal(signal.SIGINT)
     _, err = p.communicate(timeout=10)
@@ -91,7 +93,7 @@ def against_standin(s, at):
 def on_a_terminal(args):
     """What reaches a terminal: stdout is a pseudo-terminal."""
     master, slave = pty.openpty()
-    p = subprocess.Popen([AGENT, *args], stdout=slave, stderr=subprocess.PIPE)
+    p = subprocess.Popen(LAUNCHER + [AGENT, *args], stdout=slave, stderr=subprocess.PIPE)
     os.close(slave)
     out = b""
     while select.select([master], [], [], 10)[0]:
@@ -255,12 +257,12 @@ def main():
         for bad in (["--url", "https://127.0.0.1"], ["--max-tokens", "x"], ["--nope"], ["--timeout", "0"]):
             expect(agent("x", *bad), 2, "")
         expect(agent("\udcff"), 2, "", ["UTF-8"])
-        p = subprocess.run([AGENT], capture_output=True, timeout=10)
+        p = subprocess.run(LAUNCHER + [AGENT], capture_output=True, timeout=10)
         check(p.returncode == 2 and b"--once" in p.stderr, "no arguments, no terminal %r" % p)
-        p = subprocess.run([AGENT, "--help"], capture_output=True, timeout=10)
+        p = subprocess.run(LAUNCHER + [AGENT, "--help"], capture_output=True, timeout=10)
         check(p.returncode == 0 and b"--allow-remote" in p.stdout, "help %r" % p)
         # a reader that goes away
-        p = subprocess.run('"%s" --once "stub:slow=50,2" | head -c 3' % AGENT, shell=True, capture_output=True, timeout=20)
+        p = subprocess.run(shlex.join(LAUNCHER + [AGENT, "--once", "stub:slow=50,2"]) + " | head -c 3", shell=True, capture_output=True, timeout=20)
         check(p.stdout == b"t0 " and b"write" in p.stderr, "broken pipe %r" % p)
         against_fake()
         limits(s, tcp, work)

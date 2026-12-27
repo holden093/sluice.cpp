@@ -761,6 +761,62 @@ static void test_utf8_cut(void) {
     char *r = run("read_file", "path", "u8.txt", NULL, NULL, 0, &cut);
     CHECKF(has(r, "\xe2\x82\xac [line cut]"), "a character that fits is kept: %.20s", r + strlen(r) - 30);
     free(r);
+    // search 200-byte snippet cut: 3-byte and 4-byte characters straddling byte 200 must end on a boundary
+    for (int k = 0; k < 2; k++) {
+        const char *ch = k ? "\xf0\x9f\x98\x80" : "\xe2\x82\xac";
+        const size_t cl = k ? 4 : 3;
+        for (size_t off = 1; off < cl; off++) {
+            const size_t na = 200 - off;
+            memcpy(line, "needle", 6);
+            memset(line + 6, 'a', na - 6);
+            memcpy(line + na, ch, cl);
+            memcpy(line + na + cl, "tail\n", 5);
+            write_file("u8.txt", line, na + cl + 5);
+            r = run("search", "text", "needle", "path", "u8.txt", 0, &cut);
+            const char *m = strstr(r, " [line cut]");
+            CHECKF(m && m > r && (unsigned char)m[-1] == 'a', "search snippet cut inside a %zu-byte char after %zu bytes", cl, off);
+            int bad = 0;
+            for (const char *q = r; *q; q++) if ((unsigned char)*q >= 0x80) bad = 1;
+            CHECKF(!bad, "no partial character in search snippet (%zu/%zu)", cl, off);
+            free(r);
+        }
+    }
+    memcpy(line, "needle", 6);
+    memset(line + 6, 'a', 197 - 6);
+    memcpy(line + 197, "\xe2\x82\xac", 3);
+    memcpy(line + 200, "tail\n", 5);
+    write_file("u8.txt", line, 205);
+    r = run("search", "text", "needle", "path", "u8.txt", 0, &cut);
+    CHECKF(has(r, "\xe2\x82\xac [line cut]"), "search snippet keeps a character ending at byte 200");
+    free(r);
+    // 32 KiB result cap (MAX_RESULT_BYTES = 32768): a multi-byte character straddling byte 32768 must not be split
+    {
+        // Fill every line with 3-byte euros so byte 32768 falls inside a multi-byte char (do_read_file stops after crossing 32768, then tools_execute cuts at 32768)
+        char row[320];
+        size_t o = 0;
+        for (int i = 0; i < 100; i++) { memcpy(row + o, "\xe2\x82\xac", 3); o += 3; }
+        row[o++] = '\n';
+        const size_t nlines = 130; // ~39 KB > 32768 bytes
+        char *big = xmalloc(nlines * o);
+        for (size_t i = 0; i < nlines; i++) memcpy(big + i * o, row, o);
+        write_file("u8.txt", big, nlines * o);
+        free(big);
+        tool_call c = {.name = "read_file", .k = {"path", "max_lines"}, .v = {"u8.txt", "130"}, .n = 2};
+        r = tools_execute(&c, 0, &cut);
+        CHECK(cut);
+        CHECK(strstr(r, "\n[cut: result limit 32 KiB]") != NULL);
+        CHECK(strlen(r) <= 32768 + 64);
+        int ok = 1;
+        for (size_t i = 0, rn = strlen(r); i < rn;) {
+            const unsigned char b = (unsigned char)r[i];
+            if (b < 0x80) { i++; continue; }
+            if (i + 3 <= rn && b == 0xe2 && (unsigned char)r[i + 1] == 0x82 && (unsigned char)r[i + 2] == 0xac) { i += 3; continue; }
+            ok = 0;
+            break;
+        }
+        CHECKF(ok, "32 KiB result cap left invalid UTF-8");
+        free(r);
+    }
     char p[8300];
     snprintf(p, sizeof p, "%s/u8.txt", work);
     unlink(p);

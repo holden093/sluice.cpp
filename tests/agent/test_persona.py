@@ -11,7 +11,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 MODELS = sys.argv.pop(4)
-from test_ui import AGENT, WORK, Session, check  # noqa: E402
+from test_ui import AGENT, LAUNCHER, WORK, Session, check  # noqa: E402
 from test_tools import Scripted, make_project  # noqa: E402
 
 Scripted.SCRIPT = {"edit": [("edit_file", {"path": "notes.txt", "old_string": "alpha", "new_string": "ALPHA", "why": "a capital"})]}
@@ -98,9 +98,9 @@ def main():
         got, _ = sent_with("--persona", "gideon", env={"SLUICE_AGENT_PERSONA": "none"})
         check(got == {safety + "\n\n" + persona}, "the option wins over the variable")
         for bad in ("Gideon", "", "plain", "none "):
-            p = subprocess.run([AGENT, "--persona", bad, "--once", "x", "--url", "http://127.0.0.1:9"], capture_output=True, timeout=10)
+            p = subprocess.run(LAUNCHER + [AGENT, "--persona", bad, "--once", "x", "--url", "http://127.0.0.1:9"], capture_output=True, timeout=10)
             check(p.returncode == 2 and b"persona" in p.stderr, "--persona %r: %r" % (bad, p))
-        p = subprocess.run([AGENT, "--once", "x", "--url", "http://127.0.0.1:9"], capture_output=True, timeout=10, env=dict(os.environ, SLUICE_AGENT_PERSONA="plain"))
+        p = subprocess.run(LAUNCHER + [AGENT, "--once", "x", "--url", "http://127.0.0.1:9"], capture_output=True, timeout=10, env=dict(os.environ, SLUICE_AGENT_PERSONA="plain"))
         check(p.returncode == 2 and b"SLUICE_AGENT_PERSONA" in p.stderr, "the variable is checked too: %r" % p)
 
         # ---- a model's own file overrides the persona; what it leaves out is the shipped one's

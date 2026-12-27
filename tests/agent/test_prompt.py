@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 MODELS = sys.argv.pop(4)  # the same arguments as the other tests; the fourth is the folder of the shipped files
-from test_ui import AGENT, WORK, Session, check  # noqa: E402
+from test_ui import AGENT, LAUNCHER, WORK, Session, check  # noqa: E402
 from test_tools import Scripted, make_project, read  # noqa: E402
 
 Scripted.SCRIPT = {"read": [read("notes.txt", start_line=2, max_lines="2")], "two": [read("notes.txt"), read("hello.txt")]}
@@ -169,14 +169,14 @@ def main():
         said = bad("--prompt", folder)
         check(folder in said, said)
         # the same with --once, which sends a prompt only when one is named
-        p = subprocess.run([AGENT, "--once", "x", "--prompt", folder + "/ctl.prompt"], capture_output=True, timeout=10)
+        p = subprocess.run(LAUNCHER + [AGENT, "--once", "x", "--prompt", folder + "/ctl.prompt"], capture_output=True, timeout=10)
         check(p.returncode == 2 and b"ctl.prompt" in p.stderr and b"control character" in p.stderr, repr(p))
         check(len(server.requests) == before, "the server was asked for a refused prompt")
-        p = subprocess.run([AGENT, "--once", "x", "--url", "http://127.0.0.1:%d" % server.port, "--model", "scripted",
+        p = subprocess.run(LAUNCHER + [AGENT, "--once", "x", "--url", "http://127.0.0.1:%d" % server.port, "--model", "scripted",
                             "--prompt", named], capture_output=True, timeout=30, env=dict(os.environ, SLUICE_AGENT_PERSONA="none"))
         check(p.returncode == 0 and server.requests[-1]["messages"][0] == {"role": "system", "content": "Named one."}
               and [m["role"] for m in server.requests[-1]["messages"]] == ["system", "user"], repr(p))
-        p = subprocess.run([AGENT, "--once", "x", "--url", "http://127.0.0.1:%d" % server.port, "--model", "scripted"],
+        p = subprocess.run(LAUNCHER + [AGENT, "--once", "x", "--url", "http://127.0.0.1:%d" % server.port, "--model", "scripted"],
                            capture_output=True, timeout=30, env=dict(os.environ, SLUICE_AGENT_PROMPT_DIR=folder))
         check(p.returncode == 0 and [m["role"] for m in server.requests[-1]["messages"]] == ["user"],
               "--once without --prompt sends none: %r" % server.requests[-1]["messages"])

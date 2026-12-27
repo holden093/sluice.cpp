@@ -47,6 +47,7 @@ typedef struct {
 } W;
 
 static const char *label = "";
+static const char *work_dir = ".";
 
 static int *enc(W *w, const char *text, int *n) { return tokenizer_encode(w->r.tk, text, strlen(text), n); }
 
@@ -698,10 +699,11 @@ static int c_config(W *w) {
     char path[600], cfgp[700];
     (void)w;
     snprintf(path, sizeof path, "%s", w->path);
-    snprintf(cfgp, sizeof cfgp, "%s.cfg", w->path);
+    snprintf(cfgp, sizeof cfgp, "%s/c_config.cfg", work_dir);
     FILE *f = fopen(cfgp, "w");
-    fputs("restore_points_mib = 2\n", f);
-    fclose(f);
+    CHECK(f != NULL, "fopen %s failed", cfgp);
+    CHECK(fputs("restore_points_mib = 2\n", f) >= 0, "fputs %s failed", cfgp);
+    CHECK(fclose(f) == 0, "fclose %s failed", cfgp);
     char err[300];
     cfg_file = cfgp;
     flag_mib = 0;
@@ -730,6 +732,7 @@ static int c_config(W *w) {
     CHECK(st.restore_points_budget_bytes == ((int64_t)RESTORE_POINTS_MIB_DEFAULT << 20), "the default budget is %lld bytes", (long long)st.restore_points_budget_bytes);
     engine_destroy(e);
     cache_flag = 256;
+    unlink(cfgp);
     return 0;
 }
 
@@ -953,6 +956,7 @@ static void run_model(const char *path, const char *name, int draft, int tiny) {
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_engine_points WORKDIR\n"); return 2; }
     const char *work = argv[1];
+    work_dir = work;
     const char *gm = getenv("SLUICE_TEST_POINTS_GPU");
     gpu_required = gm && !strcmp(gm, "require");
     gpu_mode = gm && (gpu_required || atoi(gm) != 0);

@@ -10,7 +10,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_ui import AGENT, WORK, Server, Session, capture, check  # noqa: E402  (the same arguments)
+from test_ui import AGENT, LAUNCHER, WORK, Server, Session, capture, check  # noqa: E402  (the same arguments)
 
 OUTSIDE_TEXT = "outside-content-7391"
 SECRET_TEXT = "secret-content-5528"
@@ -284,7 +284,7 @@ def main():
             leave(s)
         for bad in ("0", "x", "100000"):
             import subprocess
-            p = subprocess.run([AGENT, "--tool-rounds", bad, "--once", "x"], capture_output=True, timeout=10)
+            p = subprocess.run(LAUNCHER + [AGENT, "--tool-rounds", bad, "--once", "x"], capture_output=True, timeout=10)
             check(p.returncode == 2, "--tool-rounds %s: %r" % (bad, p))
 
         # ---- Ctrl+C while a tool runs: it is killed, the second is not run, nothing more is sent
