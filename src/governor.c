@@ -12,6 +12,7 @@
 #define PSI_WINDOW 10.0                    // seconds that avg10 covers
 #define SHRINK_INTERVAL 2.0                // seconds between pressure steps
 #define RECOVER_AFTER 30.0                 // seconds without pressure before growing
+#define LOAD_GRACE_S 20.0                  // seconds after gov_set_start during which PSI stalls alone do not shrink (low MemAvailable still does)
 #define GROW_INTERVAL 5.0
 #define SHRINK_FACTOR 0.8
 #define GROW_FACTOR 1.05
@@ -27,6 +28,8 @@ void gov_init(governor *g, size_t target, size_t min_cache, size_t max_cache) {
     g->budget = max_cache;
     g->last_pressure = -1e30;
     g->last_change = -1e30;
+    g->stall_since = -1e30;
+    g->load_grace_until = -1e30;
 }
 
 void gov_set_start(governor *g, size_t start, double now) {
@@ -35,6 +38,7 @@ void gov_set_start(governor *g, size_t start, double now) {
     g->pressure_limit = start;
     g->budget = start;
     g->last_pressure = now; // the RECOVER_AFTER wait before the first growth starts now (a shrink is not delayed)
+    g->load_grace_until = now + LOAD_GRACE_S;
 }
 
 size_t gov_min_cache(size_t model_min, size_t idle_floor, size_t max_cache) {
@@ -90,15 +94,16 @@ size_t gov_update(governor *g, const gov_reading *r) {
     // Outside an episode returning is ignored, so frees from the target path cannot hide pressure from outside (the
     // round-7 memhog run: they delayed the first step by 10-18 s). Returning bytes never count as process memory.
     const int episode = r->returning > 0 && r->now - g->last_pressure < RETURN_WINDOW;
-    // avg10 is a 10 s average: after one spike it stays above PSI_HIGH for seconds. After a change of the limit it counts as pressure again only if the stall counter has moved by
-    // PSI_HIGH percent of the time since then (of 10 s at most).
+    // avg10 is a 10 s average: after one spike it stays above PSI_HIGH for seconds. After a change of the limit (or a load-grace PSI reading) it counts as pressure again only if
+    // the stall counter has moved by PSI_HIGH percent of the time since then (of 10 s at most).
     int tail = 0;
     if (r->psi_full_total && g->stall_at_change) {
-        const double since = r->now - g->last_change < PSI_WINDOW ? r->now - g->last_change : PSI_WINDOW;
+        const double since = r->now - g->stall_since < PSI_WINDOW ? r->now - g->stall_since : PSI_WINDOW;
         tail = (double)(r->psi_full_total - g->stall_at_change) < PSI_HIGH / 100 * since * 1e6;
     }
+    const int in_load_grace = r->now < g->load_grace_until;
     const int pressure = episode ? r->mem_available + r->returning < AVAILABLE_LOW
-                                 : (r->psi_full_avg10 >= PSI_HIGH && !tail) || r->mem_available < AVAILABLE_LOW;
+                                 : (!in_load_grace && r->psi_full_avg10 >= PSI_HIGH && !tail) || r->mem_available < AVAILABLE_LOW;
     if (pressure) {
         if (r->now - g->last_change >= SHRINK_INTERVAL) {
             // Step down from what is really in use, so an already-low limit keeps falling.
@@ -106,15 +111,25 @@ size_t gov_update(governor *g, const gov_reading *r) {
             g->pressure_limit = (size_t)((double)from * SHRINK_FACTOR);
             g->last_change = r->now;
             g->stall_at_change = r->psi_full_total;
+            g->stall_since = r->now;
+            g->load_grace_until = -1e30; // real pressure ends the load grace window
             g->shrinks++;
         }
         g->last_pressure = r->now;
-    } else if (g->pressure_limit < g->max_cache && r->now - g->last_pressure >= RECOVER_AFTER && r->now - g->last_change >= GROW_INTERVAL) {
-        const double grown = (double)g->pressure_limit * GROW_FACTOR;
-        g->pressure_limit = grown > (double)g->max_cache ? g->max_cache : (size_t)grown;
-        g->last_change = r->now;
-        g->stall_at_change = r->psi_full_total;
-        g->grows++;
+    } else {
+        if (in_load_grace && !episode && r->psi_full_avg10 >= PSI_HIGH) {
+            // Record the load-time stall counter without updating last_change, so the decaying avg10 tail after the grace window does not shrink and low MemAvailable is not delayed.
+            g->stall_at_change = r->psi_full_total;
+            g->stall_since = r->now;
+        }
+        if (g->pressure_limit < g->max_cache && r->now - g->last_pressure >= RECOVER_AFTER && r->now - g->last_change >= GROW_INTERVAL) {
+            const double grown = (double)g->pressure_limit * GROW_FACTOR;
+            g->pressure_limit = grown > (double)g->max_cache ? g->max_cache : (size_t)grown;
+            g->last_change = r->now;
+            g->stall_at_change = r->psi_full_total;
+            g->stall_since = r->now;
+            g->grows++;
+        }
     }
     if (g->pressure_limit < g->min_cache) g->pressure_limit = g->min_cache;
 

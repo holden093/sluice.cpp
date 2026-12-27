@@ -174,6 +174,14 @@ size_t mem_gov_regrow_cap(mem_gov *t) {
 void mem_gov_regrow_done(mem_gov *t) {
     const double now = now_sec();
     gov_restart_wait(&t->g, now);
+    if (now < t->g.load_grace_until) { // snapshot the post-regrow stall counter so a decaying avg10 tail from load does not shrink the first request after the grace window
+        gov_reading r = {.now = now};
+        gov_read_system(&r);
+        if (r.psi_full_total) {
+            t->g.stall_at_change = r.psi_full_total;
+            t->g.stall_since = now;
+        }
+    }
     if (mem_gov_idle_log()) fprintf(stderr, "idle: the governor's no-pressure wait restarted (last pressure %.0f s ago)\n", now - t->g.last_pressure);
 }
 

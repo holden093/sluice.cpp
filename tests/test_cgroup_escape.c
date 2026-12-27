@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define GIB ((size_t)1 << 30)
@@ -110,6 +111,46 @@ int main(int argc, char **argv) {
         assert(gov_cgroup_limit() == 16 * GIB && gov_cgroup_room() == 12 * GIB && "the limit of the namespace root is used");
         puts("cgroup escape (no host tree): hidden, the namespace root's limit, one warning");
     } else {
+        // Regression test: a cgroup relative path of >= 512 bytes must not be truncated (cg_find used rel[512] before 7bf358ae).
+        // Fork BEFORE the parent calls gov_cgroup_hidden(), so the child starts with cg_n uninitialized (-1).
+        char lroot[4200], cur[4400], lrel[1024];
+        snprintf(lroot, sizeof lroot, "%s/longroot", w);
+        mkdir(lroot, 0777);
+        wr(lroot, "memory.current", "1073741824");
+        wr(lroot, "memory.max", "17179869184"); // 16 GiB at the root: truncation above byte 512 would miss the leaf limit below
+        lrel[0] = 0;
+        snprintf(cur, sizeof cur, "%s", lroot);
+        char seg[100];
+        memset(seg, 'c', 88);
+        seg[88] = 0;
+        for (int i = 0; i < 6; i++) {
+            size_t len = strlen(lrel);
+            snprintf(lrel + len, sizeof lrel - len, "/%s_%d", seg, i);
+            len = strlen(cur);
+            snprintf(cur + len, sizeof cur - len, "/%s_%d", seg, i);
+            mkdir(cur, 0777);
+        }
+        assert(strlen(lrel) >= 512);
+        assert(strlen(lroot) + strlen(lrel) < 1090);
+        wr(cur, "memory.current", "2147483648"); // 2 GiB
+        wr(cur, "memory.max", "5368709120");     // 5 GiB -> room 3 GiB
+        fflush(stdout);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            setenv("SLUICE_TEST_CGROUP_ROOT", lroot, 1);
+            setenv("SLUICE_TEST_CGROUP_REL", lrel, 1);
+            unsetenv("SLUICE_TEST_CGROUP_NSROOT");
+            unsetenv("SLUICE_TEST_CGROUP_MOUNTINFO");
+            assert(gov_cgroup_hidden() == 0);
+            assert(gov_cgroup_limit() == 5 * GIB && "a cgroup path >= 512 bytes reads the leaf's own memory.max");
+            assert(gov_cgroup_room() == 3 * GIB && "a cgroup path >= 512 bytes reads the leaf's own room");
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        puts("cgroup long path (>= 512 bytes): the leaf's own limit and room are read");
+
         assert(gov_cgroup_hidden() == 0 && "the host tree is found: not hidden");
         assert(gov_cgroup_limit() == 6 * GIB && "the smallest limit of the own cgroup and its ancestors: x.slice 6 GiB");
         assert(gov_cgroup_room() == 3 * GIB && "the smallest room: x.slice 6 - 3 GiB");

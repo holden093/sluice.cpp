@@ -204,6 +204,82 @@ int main(void) {
     gov_update(&g, &r);
     assert(g.shrinks == 4);
 
+    // Load-time stalls (Cause 2): real 150-200 ms stalls per 0.5 s during model load while MemAvailable is well above 1.5 GiB
+    // must not shrink the default governor from its starting budget, nor should the decaying avg10 tail after the grace window.
+    {
+        const double T0 = 1000.0;
+        const size_t MIB = (size_t)1 << 20;
+        const size_t start = 8 * GIB;
+        governor lg;
+        gov_init(&lg, 15 * GIB, 435 * MIB, 17400 * MIB);
+        gov_set_start(&lg, start, T0);
+        uint64_t total = 10925038224ull;
+        // 2 to 15 s after start: 175 ms stall in every 0.5 s, MemAvailable comfortably above floor (9.5 GiB).
+        for (int i = 0; i < 26; i++) {
+            const double t = T0 + 2.0 + 0.5 * i;
+            total += 175000;
+            const double avg10 = (double)(i + 1) * 1.0 < 24.0 ? (double)(i + 1) * 1.0 : 24.0;
+            gov_reading lr = {.now = t, .non_cache = 6 * GIB, .mem_available = 9500 * MIB, .psi_full_avg10 = avg10, .psi_full_total = total};
+            assert(gov_update(&lg, &lr) == start && lg.shrinks == 0);
+        }
+        // 15.5 to 30 s: stalls stopped, avg10 decays from 24 down through 5 (crosses past the grace window end).
+        double avg10 = 24.0;
+        for (int i = 0; i < 30; i++) {
+            const double t = T0 + 15.5 + 0.5 * i;
+            total += 1000; // 1 ms in 0.5 s: 0.2 %
+            avg10 *= 0.94;
+            gov_reading lr = {.now = t, .non_cache = 6 * GIB, .mem_available = 9500 * MIB, .psi_full_avg10 = avg10, .psi_full_total = total};
+            const size_t b = gov_update(&lg, &lr);
+            assert(lg.shrinks == 0);
+            assert(t < T0 + 30.0 ? b == start : b >= start); // at 30 s without pressure, calm recovery may begin growing
+        }
+        assert(avg10 < 5.0);
+
+        // Low MemAvailable during the load grace window must still shrink immediately, even right after a suppressed PSI tick.
+        governor lm;
+        gov_init(&lm, 15 * GIB, 435 * MIB, 17400 * MIB);
+        gov_set_start(&lm, start, T0);
+        gov_reading lr = {.now = T0 + 1.5, .non_cache = 6 * GIB, .mem_available = 9500 * MIB, .psi_full_avg10 = 20.0, .psi_full_total = 5000000};
+        assert(gov_update(&lm, &lr) == start && lm.shrinks == 0);
+        lr.now = T0 + 2.0;
+        lr.mem_available = GIB;
+        lr.psi_full_avg10 = 0;
+        const size_t after_low = gov_update(&lm, &lr);
+        assert(after_low < start && lm.shrinks == 1);
+        // Once real pressure ends the grace window, continuing real PSI stalls shrink immediately too.
+        lr.now = T0 + 4.5;
+        lr.mem_available = 9500 * MIB;
+        lr.psi_full_avg10 = 20.0;
+        lr.psi_full_total += 800000; // 800 ms in 2.5 s: 32 %
+        assert(gov_update(&lm, &lr) < after_low && lm.shrinks == 2);
+
+        // Post-load stalls after the grace window ends must still shrink promptly.
+        governor pl;
+        gov_init(&pl, 15 * GIB, 435 * MIB, 17400 * MIB);
+        gov_set_start(&pl, start, T0);
+        gov_reading pr = {.now = T0 + 10.0, .non_cache = 6 * GIB, .mem_available = 9500 * MIB, .psi_full_avg10 = 0, .psi_full_total = 5000000};
+        assert(gov_update(&pl, &pr) == start && pl.shrinks == 0);
+        pr.now = T0 + 22.0;
+        pr.psi_full_avg10 = 15.0;
+        pr.psi_full_total += 175000;
+        const size_t after_post1 = gov_update(&pl, &pr);
+        assert(after_post1 < start && pl.shrinks == 1);
+        pr.now = T0 + 24.5;
+        pr.psi_full_total += 800000;
+        assert(gov_update(&pl, &pr) < after_post1 && pl.shrinks == 2);
+
+        // Boundary check: a decaying avg10 tail with zero new stalls right after grace ends must not shrink.
+        governor tb;
+        gov_init(&tb, 15 * GIB, 435 * MIB, 17400 * MIB);
+        gov_set_start(&tb, start, T0);
+        gov_reading tr = {.now = T0 + 19.5, .non_cache = 6 * GIB, .mem_available = 9500 * MIB, .psi_full_avg10 = 18.0, .psi_full_total = 9000000};
+        assert(gov_update(&tb, &tr) == start && tb.shrinks == 0);
+        tr.now = T0 + 20.5;
+        tr.psi_full_avg10 = 15.0;
+        tr.psi_full_total = 9001000; // 1 ms in 1 s: 0.1 %
+        assert(gov_update(&tb, &tr) == start && tb.shrinks == 0);
+    }
+
     // The system reading parses this machine's files.
     gov_reading sys = {0};
     gov_read_system(&sys);
