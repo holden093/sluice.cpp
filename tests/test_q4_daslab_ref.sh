@@ -25,16 +25,20 @@ case $tag in
     iq3_s) floors=() ;;
     *) echo "iq3_xxs or iq3_s"; exit 2 ;;
 esac
+. "$here/clean_dumps.sh"
 work=$(mktemp -d "$build/q4_daslab.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+fresh_dir "$build" "$work"
 engine=("$build/sluice")
 if [ -n "${SLUICE_TEST_EMULATOR:-}" ]; then read -r -a emu <<< "$SLUICE_TEST_EMULATOR"; engine=("${emu[@]}" "$build/sluice"); fi
 n_gen=$(wc -w < "$refd/gen.ids")
 n_prompt=$(wc -w < "$refd/prompt.ids")
 dev=(--cpu); [ -n "${Q4_GPU:-}" ] && dev=()   # Q4_GPU=1 (Q4.12k-b2): the same judgement of the GPU forward
 SLUICE_TEST_FORCE_TOKENS="$refd/gen.ids" "${engine[@]}" -m "$model" --ngram-table "$table" "${dev[@]+"${dev[@]}"}" --tokens "$refd/prompt.ids" -n "$n_gen" --temp 0 --ignore-eos --draft-max 0 -b 512 \
-    -c $((n_prompt + n_gen + 64)) --cache-mib 4096 --dump-logits "$work/sl.logits" --dump-layers "$work/sl.layers" --dump-experts "$work/sl.experts" > "$work/run.log" 2>&1 \
+    -c $((n_prompt + n_gen + 64)) --cache-mib 4096 --stats --dump-logits "$work/sl.logits" --dump-layers "$work/sl.layers" --dump-experts "$work/sl.experts" > "$work/run.log" 2>&1 \
     || { tail -5 "$work/run.log"; echo "q4_daslab_$tag: FAIL (sluice)"; exit 1; }
+if [ -n "${Q4_GPU:-}" ]; then
+    python3 -I "$here/check_gpu_forward.py" "$work/run.log" || { echo "q4_daslab_$tag: FAIL (Q4_GPU=1 did not run on the GPU backend)"; exit 1; }
+fi
 calls="$n_prompt$(printf ',1%.0s' $(seq "$n_gen"))"
 python3 -I "$repo/tools/q4_layers_idx.py" "$work/sl" 40 2048 "$calls"
 noise=()
@@ -87,4 +91,5 @@ while IFS= read -r line; do
     if [ $isp = 1 ]; then echo "q4_daslab_$tag: SUPPORTED floor: $line  (evidence: $evidence)"; else echo "$line"; bad=1; fi
 done <<< "$fails"
 [ $bad = 0 ] || { echo "q4_daslab_$tag: FAIL"; exit 1; }
+clean_dumps "$build" "$work"
 echo "q4_daslab_$tag: PASS"

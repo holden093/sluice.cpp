@@ -128,6 +128,7 @@ int main(int argc, char **argv) {
     fflush(stdout);
     const int n_own = sk_bf16_own_variants(), n_kern = 1 + n_own; // the timed list: in-house, own 0 .. n_own-1
     const int n_shapes = (int)(sizeof SHAPES / sizeof SHAPES[0]);
+    size_t overflow_cases = 0;
     for (int si = 0; si < n_shapes; si++) {
         const Shape &s = SHAPES[reverse ? n_shapes - 1 - si : si];
         if (only && strcmp(only, s.name)) continue;
@@ -211,6 +212,7 @@ int main(int argc, char **argv) {
             // the lines, in the order of the timed calls
             auto line = [&](const char *what, double us, const Dev &d, size_t guard_hit) {
                 const char *sih = d.same_ih < 0 ? "-" : d.same_ih ? "1" : "0";
+                if (guard_hit > 0) overflow_cases++;
                 printf("RES shape=%s rows=%d n_in=%d n=%d calls=%d kernel=\"%s\" us=%.1f tflops=%.2f pick=%d path=%s ref_n=%zux%zu dev_ref=%s same_ih=%s nonfinite=%zu guard_hit=%zu\n",
                        s.name, s.n_rows, s.n_in, n, s.calls, what, us, flop / us * 1e-6, pick, path_name(path), ms.size(), rs.size(), fmt_dev(d.ref).c_str(), sih, d.nonfinite, guard_hit);
                 fflush(stdout);
@@ -228,6 +230,10 @@ int main(int argc, char **argv) {
         sy_free(w);
         sy_free(x);
         sy_free(y);
+    }
+    if (overflow_cases > 0) {
+        fprintf(stderr, "bf16_own_bench: FAIL: output overflow canary hit in %zu kernel run(s)\n", overflow_cases);
+        return 1;
     }
     return 0;
 }

@@ -18,7 +18,7 @@ two (paired: the same drift hits both); the stored reference is then only printe
 --write-ref stores the medians, ranges and the conditions (commit, settings, power, load,
 temperature, AC state, date) in tools/regress_ref.json. Every run is watched by tools/memwatch.py (kills it when
 MemAvailable stays below 3 GiB; --no-memwatch turns that off). Exit 0 unless a metric FAILs (exit 1);
-exit 2: not started (load > 2 without --force, missing file, power)."""
+exit 2: not started (load > 2.5 without --force, missing file, power)."""
 import hashlib
 import json
 import os
@@ -34,7 +34,7 @@ import bench  # noqa: E402
 
 REF_FILE = os.path.join(HERE, "regress_ref.json")
 REAL8K_SHA = "32524210452794ab2a891a38738553900464f4d87b160e9caf7716a884637dd3"
-MAX_LOAD = 2.0
+MAX_LOAD = 2.5
 FLOOR = {"prefill": 0.15, "gen": 0.06}  # the documented noise rule (results.md Y5s, docs/runbook/memory.md)
 # metric -> (setting label, bench.parse key, kind)
 METRICS = {

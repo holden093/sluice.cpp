@@ -704,6 +704,47 @@ static void test_ahead(const char *work) {
         COUNTS(r, u0, d0, 0, 0, k ? "13b (model_set_history drops a pending hint)" : "13a (model_reset drops a pending hint)");
     }
 
+    // 14 (NH): identical token ids and identical preceding context, but at another position: rejected as a mismatch
+    model_reset(m);
+    seq(x0, 0, AN, 33); seq(x1, AN, AN, 33);
+    u0 = used(m); d0 = dropped(m);
+    model_q4_ple_pre_hint(m, x1, AN); rig_batch(r, x0, AN, 0, "14 batch 0");
+    model_q4_ple_pre_idle(m);
+    const int ctx_n = m->ple.ngram - 1;
+    for (int i = 0; i < ctx_n; i++) m->kv_tokens[2 * AN - ctx_n + i] = m->kv_tokens[AN - ctx_n + i];
+    rig_batch(r, x1, AN, 2 * AN, "14 batch 1 (same ids and context, another position)");
+    COUNTS(r, u0, d0, 0, 1, "14 (identical ids and context at another position)");
+
+    // 15 (NH): a read-ahead hint followed by the CPU operator (model_q4_ple_op) instead of model_q4_ple_pre_batch:
+    // the CPU operator ignores the pending ahead job and computes the exact same residual as a clean CPU run,
+    // and settling afterwards drops the unused ahead job cleanly.
+    {
+        const int ch = m->hc * m->n_embd;
+        float *res_a = xmalloc((size_t)AN * ch * 4), *res_b = xmalloc((size_t)AN * ch * 4);
+        float *hist_a = xmalloc(q4_extra_ops.state_bytes(m));
+        for (int i = 0; i < AN * ch; i++) res_a[i] = res_b[i] = (float)((i % 29) - 14) * 0.05f;
+        model_reset(m);
+        seq(x0, 0, AN, 34); seq(x1, AN, AN, 34);
+        u0 = used(m); d0 = dropped(m);
+        model_q4_ple_pre_hint(m, x1, AN); rig_batch(r, x0, AN, 0, "15 batch 0 (hint active)");
+        model_q4_ple_pre_idle(m);
+        for (int t = 0; t < AN; t++) m->kv_tokens[AN + t] = x1[t];
+        q4_extra_ops.reset(m);
+        model_q4_ple_op(m, 1, res_a, AN, AN, 0);
+        memcpy(hist_a, m->ple_hist, q4_extra_ops.state_bytes(m));
+        model_q4_ple_pre_settle(m);
+        COUNTS(r, u0, d0, 0, 1, "15 (hint followed by CPU operator, dropped on settle)");
+        // Reference: clean CPU operator with no hint
+        model_reset(m);
+        for (int t = 0; t < AN; t++) m->kv_tokens[t] = x0[t];
+        for (int t = 0; t < AN; t++) m->kv_tokens[AN + t] = x1[t];
+        q4_extra_ops.reset(m);
+        model_q4_ple_op(m, 1, res_b, AN, AN, 0);
+        CHECK(!memcmp(res_a, res_b, (size_t)AN * ch * 4), "15: CPU operator output differs after a pending read-ahead hint");
+        CHECK(!memcmp(hist_a, m->ple_hist, q4_extra_ops.state_bytes(m)), "15: CPU operator history differs after a pending read-ahead hint");
+        free(res_a); free(res_b); free(hist_a);
+    }
+
     // 9d: the switch, read once per model at its first hint: SLUICE_PLE_AHEAD=0 turns the read-ahead off, another value leaves it on
     const char *vals[2] = {"0", "1"};
     for (int k = 0; k < 2; k++) {

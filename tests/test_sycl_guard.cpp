@@ -71,6 +71,17 @@ int child(const std::string &what) {
         else sk_mm_experts(q4_k, table, tiles, 1, idx, idx, row_bytes, nullptr, q, d, y, 256, 16, 16);
         sk_wait();
     }
+    if (what == "mm-w" || what == "mm-x" || what == "mm-y") { // bad w/x/y pointer on sk_mm BF16 own path (kills mutant M2)
+        unsetenv("SLUICE_BF16_OWN");
+        const uint32_t bf16 = 30; // T_BF16
+        const int n_in = 256, n_rows = 64, n = 64;
+        const size_t rb = (size_t)n_in * 2;
+        void *w = what == "mm-w" ? nullptr : shared(rb * n_rows);
+        float *xm = what == "mm-x" ? nullptr : shared((size_t)n * n_in * 4);
+        float *y = what == "mm-y" ? nullptr : shared((size_t)n * n_rows * 4);
+        sk_mm(bf16, w, rb, xm, nullptr, nullptr, y, n_in, n_rows, n);
+        sk_wait();
+    }
     fprintf(stderr, "test_sycl_guard: case %s was launched\n", what.c_str());
     return 3;
 }
@@ -108,6 +119,9 @@ int main(int argc, char **argv) {
         {"host", "sk_rmsnorm", "'y'", "is in no device allocation"},
         {"table-gen", "sk_mm_experts_gen", "'table'", "is null"},
         {"table-few", "sk_mm_experts", "'table'", "is null"},
+        {"mm-w", "sk_mm", "'w'", "is null"},
+        {"mm-x", "sk_bf16_pack_into", "'x'", "is null"},
+        {"mm-y", "sk_mm", "'y'", "is null"},
     };
     int bad = 0;
     for (const auto &c : cases) {

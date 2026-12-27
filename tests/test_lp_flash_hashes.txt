@@ -1,0 +1,10 @@
+# Expected FNV-1a 64-bit output bit hashes for lp_flash_hash (test_sycl_lp --hash).
+# Format: <policy> <case> <n_tokens> <fnv1a_hex|PENDING_LAPTOP_GPU>
+# Updating any recorded hash requires explicit user approval for the bit change:
+#   SLUICE_LP_HASH_APPROVE=1 ./test_sycl_lp --hash --table tests/test_lp_flash_hashes.txt --update
+#
+# Arc 140V xmx hashes MUST be recorded and verified on the laptop GPU gate (never fabricated).
+xmx consec 16 PENDING_LAPTOP_GPU
+xmx scatter 16 PENDING_LAPTOP_GPU
+emu consec 16 bebb786b2acde164
+emu scatter 16 d28b1552c85c5389

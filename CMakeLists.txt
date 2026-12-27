@@ -661,6 +661,9 @@ include(cmake/q4_9f.cmake)
 # LP-B12: the sparse path on the device, checked on the OpenCL CPU device (cmake/lp_b12.cmake).
 include(cmake/lp_b12.cmake)
 
+# Task 19 (BH): bits-unchanged hash test for flash list attention (cmake/lp_hash.cmake).
+include(cmake/lp_hash.cmake)
+
 # LP-B3: the long prompts on the GPU, by default (cmake/lp_b3.cmake).
 include(cmake/lp_b3.cmake)
 

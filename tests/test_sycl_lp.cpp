@@ -475,6 +475,160 @@ static void flash_edges() {
     sy_free(s.kk); sy_free(s.vv); sy_free(q); sy_free(out[0]); sy_free(out[1]); sy_free(ws); sy_free(cells); sy_free(cnt);
 }
 
+// Task 19 (BH): bits-unchanged FNV-1a hash check for flash list attention (sk_lp_attn_flash: attn_tokens + reduce).
+// Uses the synthetic consec and scatter list shapes of tools/sycl/lp_flash_bench.cpp (KVH = 2, NCTX = 8256, K = 512, CC = 4, MAXC = 2051, nsmax = 4) with a deterministic seed.
+// On a GPU device sk_lp_attn_flash selects fl::Xmx; on OpenCL CPU it selects fl::Emu.
+// Updating the tracked table requires explicit user approval (SLUICE_LP_HASH_APPROVE=1).
+static uint64_t fnv1a_update(uint64_t h, const void *buf, size_t bytes) {
+    const uint8_t *p = static_cast<const uint8_t *>(buf);
+    for (size_t i = 0; i < bytes; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+static int hash_mode(const char *table_path, bool update, int n_tokens) {
+    sycl::queue &Q = sk_queue();
+    const bool is_gpu = Q.get_device().is_gpu();
+    const char *policy = is_gpu ? "xmx" : "emu";
+    if (update) {
+        const char *approve = getenv("SLUICE_LP_HASH_APPROVE");
+        if (!approve || strcmp(approve, "1") != 0) {
+            fprintf(stderr, "lp_flash_hash: --update changes expected bit hashes and requires explicit user approval (set SLUICE_LP_HASH_APPROVE=1)\n");
+            return 2;
+        }
+    }
+    constexpr int KVH = 2, NCTX = 8256, K = 512, CC = 4, MAXC = K * CC + CC - 1, HD = 256;
+    const int n = n_tokens;
+    const size_t qn = (size_t)n * KVH * 8 * HD, kvn = (size_t)KVH * NCTX * HD;
+    const size_t wsb = sk_lp_attn_ws_bytes(n, KVH, MAXC), wsn = wsb / sizeof(float);
+    float *q = sh<float>(qn), *out = sh<float>(qn), *ws = sh<float>(wsn > 0 ? wsn : 1);
+    uint16_t *kk = sh<uint16_t>(kvn), *kv = sh<uint16_t>(kvn);
+    int *cells = sh<int>((size_t)n * MAXC), *cnt = sh<int>((size_t)n);
+    // Deterministic seeded data independent of libc rand_r
+    uint64_t hseed = 0x51a5f1a5b0123456ull;
+    auto hnext = [&]() -> double {
+        hseed ^= hseed << 13;
+        hseed ^= hseed >> 7;
+        hseed ^= hseed << 17;
+        return (double)(hseed >> 11) / 9007199254740992.0;
+    };
+    for (size_t i = 0; i < qn; i++) q[i] = (float)(hnext() * 2.0 - 1.0);
+    for (size_t i = 0; i < kvn; i++) kk[i] = f2h((float)(hnext() * 2.0 - 1.0));
+    for (size_t i = 0; i < kvn; i++) kv[i] = f2h((float)(hnext() * 2.0 - 1.0));
+
+    struct HashCase { const char *name; uint64_t got; double ws_sum; };
+    std::vector<HashCase> cases = {{"consec", 0, 0.0}, {"scatter", 0, 0.0}};
+    for (HashCase &c : cases) {
+        memset(cells, 0, (size_t)n * MAXC * sizeof(int));
+        for (int t = 0; t < n; t++) {
+            cnt[t] = MAXC;
+            if (!strcmp(c.name, "consec")) {
+                for (int i = 0; i < MAXC; i++) cells[(size_t)t * MAXC + i] = i;
+            } else {
+                for (int i = 0; i < K * CC; i++) cells[(size_t)t * MAXC + i] = (i / CC) * 3 * CC + i % CC;
+                for (int i = 0; i < CC - 1; i++) cells[(size_t)t * MAXC + K * CC + i] = 8188 + i;
+            }
+        }
+        memset(out, 0, qn * sizeof(float));
+        if (wsb > 0) memset(ws, 0, wsb);
+        sk_lp_attn_flash(q, kk, kv, cells, cnt, out, n, KVH, NCTX, MAXC, wsb > 0 ? ws : nullptr);
+        sk_wait();
+        double ws_sum = 0.0;
+        for (size_t i = 0; i < wsn; i++) ws_sum += ws[i];
+        uint64_t h = 1469598103934665603ull;
+        h = fnv1a_update(h, out, qn * sizeof(float));
+        if (wsb > 0) h = fnv1a_update(h, ws, wsb);
+        c.got = h;
+        c.ws_sum = ws_sum;
+    }
+
+    sy_free(q); sy_free(out); sy_free(ws); sy_free(kk); sy_free(kv); sy_free(cells); sy_free(cnt);
+
+    // Load table lines if present
+    std::vector<std::string> lines;
+    if (table_path) {
+        FILE *f = fopen(table_path, "r");
+        if (f) {
+            char buf[512];
+            while (fgets(buf, sizeof buf, f)) {
+                std::string s(buf);
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+                lines.push_back(s);
+            }
+            fclose(f);
+        } else if (!update) {
+            fprintf(stderr, "lp_flash_hash: cannot open table %s\n", table_path);
+            return 1;
+        }
+    }
+
+    if (update) {
+        if (!table_path) {
+            for (const HashCase &c : cases) printf("%s %s %d %016llx\n", policy, c.name, n, (unsigned long long)c.got);
+            return 0;
+        }
+        std::vector<bool> replaced(cases.size(), false);
+        for (std::string &ln : lines) {
+            char p[32] = "", nm[64] = "", hv[64] = "";
+            int tn = 0;
+            if (sscanf(ln.c_str(), "%31s %63s %d %63s", p, nm, &tn, hv) == 4 && !strcmp(p, policy)) {
+                for (size_t i = 0; i < cases.size(); i++) {
+                    if (!strcmp(nm, cases[i].name)) {
+                        char out_ln[160];
+                        snprintf(out_ln, sizeof out_ln, "%s %s %d %016llx", policy, cases[i].name, n, (unsigned long long)cases[i].got);
+                        ln = out_ln;
+                        replaced[i] = true;
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < cases.size(); i++) {
+            if (!replaced[i]) {
+                char out_ln[160];
+                snprintf(out_ln, sizeof out_ln, "%s %s %d %016llx", policy, cases[i].name, n, (unsigned long long)cases[i].got);
+                lines.push_back(out_ln);
+            }
+        }
+        FILE *f = fopen(table_path, "w");
+        if (!f) { fprintf(stderr, "lp_flash_hash: cannot write table %s\n", table_path); return 1; }
+        for (const std::string &ln : lines) fprintf(f, "%s\n", ln.c_str());
+        fclose(f);
+        printf("lp_flash_hash: updated %s hashes in %s (user-approved)\n", policy, table_path);
+        for (const HashCase &c : cases) printf("  %s %s %d %016llx ws_sum=%.6g\n", policy, c.name, n, (unsigned long long)c.got, c.ws_sum);
+        return 0;
+    }
+
+    bool pending = false;
+    int bad = 0;
+    for (const HashCase &c : cases) {
+        std::string want;
+        for (const std::string &ln : lines) {
+            if (ln.empty() || ln[0] == '#') continue;
+            char p[32] = "", nm[64] = "", hv[64] = "";
+            int tn = 0;
+            if (sscanf(ln.c_str(), "%31s %63s %d %63s", p, nm, &tn, hv) == 4 && !strcmp(p, policy) && !strcmp(nm, c.name) && tn == n) {
+                want = hv;
+                break;
+            }
+        }
+        char got_s[32];
+        snprintf(got_s, sizeof got_s, "%016llx", (unsigned long long)c.got);
+        if (want.empty() || want == "PENDING" || want == "PENDING_LAPTOP_GPU") {
+            printf("lp_flash_hash: %s %s n=%d got=%s ws_sum=%.6g (%s: record with SLUICE_LP_HASH_APPROVE=1 test_sycl_lp --hash --table %s --update)\n",
+                   policy, c.name, n, got_s, c.ws_sum, want.empty() ? "missing" : want.c_str(), table_path ? table_path : "<table.txt>");
+            pending = true;
+        } else if (want != got_s) {
+            printf("lp_flash_hash: FAIL %s %s n=%d expected=%s got=%s ws_sum=%.6g\n", policy, c.name, n, want.c_str(), got_s, c.ws_sum);
+            bad++;
+        } else {
+            printf("lp_flash_hash: OK %s %s n=%d hash=%s ws_sum=%.6g\n", policy, c.name, n, got_s, c.ws_sum);
+        }
+    }
+    if (bad) { printf("lp_flash_hash: FAIL (%d mismatch(es))\n", bad); return 1; }
+    if (pending) { printf("lp_flash_hash: SKIPPED (pending baseline hash for policy %s)\n", policy); return 77; }
+    printf("lp_flash_hash: PASS\n");
+    return 0;
+}
+
 // Sections 1 to 5, the stage hook, the poisoned keys and the ties, with the block-score kernel that is chosen at the call (which names it). Returns the picks of the whole-sequence run and of the K 512 run, so
 // that main can compare the two kernels.
 struct Picks { Run whole, k512; };
@@ -1009,6 +1163,20 @@ static void switch_section(const char *var, const char *child, const std::vector
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--hash")) {
+        bool do_update = false;
+        const char *hash_table = nullptr;
+        int hash_n = 16;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--table") && i + 1 < argc) hash_table = argv[++i];
+            else if (!strcmp(argv[i], "--update")) do_update = true;
+            else if (!strcmp(argv[i], "--n") && i + 1 < argc) hash_n = atoi(argv[++i]);
+            else { fprintf(stderr, "usage: test_sycl_lp --hash [--table FILE] [--n N] [--update]\n"); return 2; }
+        }
+        if (hash_n < 1 || hash_n > 256) { fprintf(stderr, "lp_flash_hash: --n must be 1..256\n"); return 2; }
+        sy_queue();
+        return hash_mode(hash_table, do_update, hash_n);
+    }
     if (argc > 1 && !strcmp(argv[1], "switch")) return switch_child(argc > 2 ? argv[2] : "");
     if (argc > 1 && !strcmp(argv[1], "flash")) return flash_switch_child(argc > 2 ? argv[2] : "");
     switch_section("SLUICE_LP_SCORE_MX", "switch", {{nullptr, "matrix"}, {"0", "plain"}, {"00", "matrix"}});

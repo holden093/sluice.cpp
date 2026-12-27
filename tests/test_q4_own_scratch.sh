@@ -100,5 +100,19 @@ if [ "$rc" != 0 ]; then tail -5 "$work/empty.log"; fail G "rc $rc"; fi
 [ "$(grep -c 'own BF16 kernels' "$work/empty.log")" = 1 ] || fail G "$(grep -c 'own BF16 kernels' "$work/empty.log") load lines of the own kernels, want 1"
 grep -qxF "$loadc" "$work/empty.log" || fail G "the load line is not: $loadc (it is: $(grep 'own BF16 kernels' "$work/empty.log"))"
 echo "G: SLUICE_BF16_OWN set to the empty value, -c 1378: the same reservation as C: ok"
+
+# H (SW #1): optional Unsloth load-only check when SLUICE_TEST_MODEL_QWEN4 (or arg 4) points to an existing file.
+# Verifies that the own BF16 scratch reservation covers Unsloth's BF16 tensors (>= 8 MiB packed inputs at -c 1378).
+unsloth=${4:-${SLUICE_TEST_MODEL_QWEN4:-}}
+if [ -n "$unsloth" ] && [ -f "$unsloth" ]; then
+    rc=0
+    env -u SLUICE_SLOW_DIAG -u SLUICE_BF16_OWN "$build/sluice" -m "$unsloth" -p hi -n 1 --temp 0 -c 1378 --cache-mib 6144 > "$work/unsloth.out" 2> "$work/unsloth.log" || rc=$?
+    if [ "$rc" != 0 ]; then tail -5 "$work/unsloth.log"; fail H "Unsloth rc $rc"; fi
+    uline=$(grep '^gpu         own BF16 kernels:' "$work/unsloth.log" || true)
+    [ -n "$uline" ] || fail H "no own BF16 kernels load line for Unsloth"
+    upack=$(sed -n 's/^gpu         own BF16 kernels: \([0-9]*\) + .*/\1/p' <<<"$uline")
+    [ -n "$upack" ] && [ "$upack" -ge 8388608 ] || fail H "Unsloth packed scratch bytes '${upack:-none}' < 8388608 (line: $uline)"
+    echo "H: Unsloth load-only reservation >= 8 MiB ($upack bytes): ok"
+fi
 clean_dumps "$build" "$work"
 echo "q4_gpu_antirez_own_scratch: ok"
