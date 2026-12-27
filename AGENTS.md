@@ -5,8 +5,8 @@
 sluice (`sluice.cpp`) is a custom C and SYCL inference program for one target laptop: Intel Core Ultra 7 258V (4P+4E, no SMT, Arc 140V iGPU), 32 GiB LPDDR5X, PCIe 4 NVMe. It runs on the integrated GPU by default (`--cpu` falls back to CPU) and streams routed MoE experts from NVMe through a locked RAM cache.
 
 Supported architectures (files pinned by checksum in [docs/models/supported-files.md](docs/models/supported-files.md)):
+- **`qwen4exp` (Qwen4-35B-A3B, current focus):** GPU by default for Unsloth `UD-IQ4_XS`, antirez `Q4_K-Routed-BF16`, and DASLab `IQ3` files (with depth-1 drafting, sparse attention past 2,051 tokens, and `sluice-server`); `--cpu` runs every supported file (`Q8_0` and `Q8_K_XL` are CPU only).
 - **`qwen35moe` (Qwen3.6-35B-A3B):** GPU and CPU.
-- **`qwen4exp` (Qwen4-35B-A3B):** GPU by default for Unsloth `UD-IQ4_XS`, antirez `Q4_K-Routed-BF16`, and DASLab `IQ3` files (with depth-1 drafting, sparse attention past 2,051 tokens, and `sluice-server`); `--cpu` runs every supported file (`Q8_0` and `Q8_K_XL` are CPU only).
 
 ## Workflow
 
@@ -15,6 +15,11 @@ Supported architectures (files pinned by checksum in [docs/models/supported-file
 - **Roles.** A lead plans and writes briefs. Executors implement one brief each and do not commit. A fresh reviewer checks each step and, on PASS, commits it on a side branch or worktree. **The user runs all merges, fast-forwards, and pushes. Agents never use `sudo` and never push.**
 - **Remote CPU host (`carl`, when configured).** Has no Level Zero GPU and lacks AVX-VNNI-INT8. Used for CPU-only work and drafting ahead of the laptop: CPU tests run under Intel SDE, and SYCL kernels are compiled/checked on the OpenCL CPU device. Anything built there stays unverified on the GPU until the laptop runs it.
 - **HARD RULE: no stale text.** Any change that alters behaviour, flags, messages, settings, headline numbers, supported files, structure, or names must update every affected document and text in the **same step**: `README.md` (including its Performance table for headline changes), `docs/runbook/`, `docs/dev/`, `docs/models/`, `docs/results.md`, `docs/glossary.md`, `docs/overview.md`, `AGENTS.md`, `--help` text, and program messages. A step that leaves stale docs is incomplete; a reviewer reports stale text as a blocking (medium) finding.
+- **HARD RULE: human-readable user docs.** Keep user-facing documentation (`README.md`, `docs/results.md`, `docs/overview.md`, `docs/glossary.md`, `docs/models/`, and `docs/runbook/`) cleanly separated from internal developer notes (`docs/dev/`) and historical logs (`docs/history/`):
+  - Write user-facing pages in plain English, Qwen4-first, with complete copy-paste commands and pinned download URLs (`docs/models/supported-files.md`). Never put internal epic or phase codes (`Q4.10k-a`, `E5.8`, `M1+2`, `LP-B3`, `KO-BF16-SWITCH`), personal usernames, hostnames, or local paths (`/home/...`, `~/m3-test`) in user-facing pages.
+  - Keep `docs/results.md` concise (around 150 lines, current numbers only). When a new phase supersedes earlier benchmark series, archive the superseded detailed logs into `docs/history/<YYYY-MM>-<topic>/results.md` and update links (and `tests/check_names.sh` if needed) rather than appending forever.
+  - Update `docs/runbook/options.md` (alongside the relevant topic page and `docs/runbook/settings.md`) whenever a CLI option of `sluice`, `sluice-server`, or `sluice-agent` is added, changed, or removed.
+  - Reviewers report violations of these documentation rules as blocking (medium) findings, just like stale text.
 
 ## Verification rules
 
