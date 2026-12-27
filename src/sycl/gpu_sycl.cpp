@@ -115,7 +115,10 @@ struct gpu {
     // SLUICE_GPU_PROFILE=1: every step waits for the GPU (sk_wait) and its wall time is added to its kind; qwen35moe prints totals at exit, qwen4exp one table per
     // profiled batch (q4_prof: SLUICE_GPU_PROFILE and n >= Q4_TIMING_MIN) and then resets the counters. The steps run one at a time, so the totals are a little above
     // the unprofiled GPU time. Handoffs are not counted.
+    // SLUICE_TEST_Q4_PROF_DECODE=1 with it: the calls below Q4_TIMING_MIN tokens are profiled too, up to their output product; each call's stages are added to small_* (q4_prof_small_end) and
+    // gpu_destroy prints them once. The MTP head's passes are not in them.
     int profile;
+    int prof_small;      // SLUICE_TEST_Q4_PROF_DECODE
     int q4_prof;         // this qwen4exp batch is profiled (its marks and the sparse path's stage hook are active)
     int q4_prof_batches; // tables printed so far (the batch number of the next table, over the whole process)
     const char *pname[24];
@@ -123,6 +126,11 @@ struct gpu {
     uint64_t pruns[24];
     int np;
     double plast;
+    double q4_prof_t0; // the start of the profiled qwen4exp batch
+    const char *small_name[24];
+    double small_time[24], small_wall;
+    uint64_t small_runs[24], small_calls, small_tokens;
+    int small_np;
 };
 
 namespace {
@@ -1099,6 +1107,13 @@ void q4_print_timing(gpu *g, int n, int n_output) {
     memset(g->q4_lay, 0, sizeof g->q4_lay);
 }
 
+static void q4_prof_clear(gpu *g) {
+    g->np = 0;
+    memset(g->ptime, 0, sizeof g->ptime);
+    memset(g->pruns, 0, sizeof g->pruns);
+    g->q4_prof = 0;
+}
+
 // SLUICE_GPU_PROFILE for qwen4exp (batches of Q4_TIMING_MIN tokens or more): one table after the batch, then the counters are reset. The last row is the wall time
 // not in any stage (wall is from q4_run's entry to the last mark).
 static void q4_prof_print(gpu *g, int pos0, int n, int n_output, double wall) {
@@ -1111,10 +1126,39 @@ static void q4_prof_print(gpu *g, int pos0, int n, int n_output, double wall) {
     for (int i = 0; i < g->np; i++)
         fprintf(stderr, "  %-26s %9.3f s %5.1f%%  %6llu runs\n", g->pname[i], g->ptime[i], 100 * g->ptime[i] / wall, (unsigned long long)g->pruns[i]);
     fprintf(stderr, "  %-26s %9.3f s %5.1f%%  %6llu runs\n", "(not timed)", rest, 100 * rest / wall, 0ULL);
-    g->np = 0;
-    memset(g->ptime, 0, sizeof g->ptime);
-    memset(g->pruns, 0, sizeof g->pruns);
-    g->q4_prof = 0;
+    q4_prof_clear(g);
+}
+
+// SLUICE_TEST_Q4_PROF_DECODE: the end of a call of n < Q4_TIMING_MIN tokens, after its output product and its final wait. The call's stages move from the shared counters into small_*, so a large
+// batch's table and the exit printer of the shared counters never see them. A call of Q4_TIMING_MIN tokens or more has printed its table in q4_run (q4_prof is 0 here).
+static void q4_prof_small_end(gpu *g, int n) {
+    if (!g->q4_prof) return;
+    q4_prof_mark(g, "output");
+    for (int i = 0; i < g->np; i++) {
+        int k = 0;
+        while (k < g->small_np && g->small_name[k] != g->pname[i]) k++;
+        if (k == g->small_np) { if (g->small_np == 24) die("gpu profile: too many step kinds"); g->small_name[g->small_np++] = g->pname[i]; }
+        g->small_time[k] += g->ptime[i];
+        g->small_runs[k] += g->pruns[i];
+    }
+    g->small_wall += g->plast - g->q4_prof_t0;
+    g->small_calls++;
+    g->small_tokens += (uint64_t)n;
+    q4_prof_clear(g);
+}
+
+// The one table of the small calls (gpu_destroy). The wall time runs from the start of each call to its last mark.
+static void q4_prof_small_print(const gpu *g) {
+    if (!g->small_calls) return;
+    const double wall = g->small_wall, tok = (double)g->small_tokens;
+    double sum = 0;
+    fprintf(stderr, "gpu profile q4 small calls (below %d tokens; the MTP head's passes are not counted; with drafting the tokens are the rows of the verify batches, rejected drafts included): %llu calls, %llu tokens, wall %.3f s, %.3f ms a token (steps run one at a time):\n", Q4_TIMING_MIN,
+            (unsigned long long)g->small_calls, (unsigned long long)g->small_tokens, wall, 1e3 * wall / tok);
+    for (int i = 0; i < g->small_np; i++) {
+        sum += g->small_time[i];
+        fprintf(stderr, "  %-26s %9.3f s %5.1f%%  %6llu runs %9.3f ms a token\n", g->small_name[i], g->small_time[i], 100 * g->small_time[i] / wall, (unsigned long long)g->small_runs[i], 1e3 * g->small_time[i] / tok);
+    }
+    fprintf(stderr, "  %-26s %9.3f s %5.1f%%  %6llu runs %9.3f ms a token\n", "(not timed)", wall - sum, 100 * (wall - sum) / wall, 0ULL, 1e3 * (wall - sum) / tok);
 }
 
 // The expert read-ahead of one qwen4exp batch (Q4.10e): the setup of the qwen35moe decode loop (gpu_sycl_decode, "The per-layer quota is for batches that read ahead"), copied and not shared so that the qwen35moe
@@ -1149,8 +1193,8 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     const int hc = m->hc, D = m->n_embd;
     const size_t row = (size_t)hc * (size_t)D;
     g->plast = now_sec();
-    g->q4_prof = g->profile && n >= Q4_TIMING_MIN;
-    const double q4_t0 = g->plast;
+    g->q4_prof = g->profile && (n >= Q4_TIMING_MIN || g->prof_small);
+    const double q4_t0 = g->q4_prof_t0 = g->plast;
     g->q4s = {};
     g->q4_delay_iters = getenv("SLUICE_TEST_Q4_DELAY_ITERS") ? atoi(getenv("SLUICE_TEST_Q4_DELAY_ITERS")) : 0;
     g->q4_batch_n = n;
@@ -1218,7 +1262,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     q4_tap(rh, "head_h", a->hout, n_output, D);
     if (g->slow_diag && n >= Q4_TIMING_MIN) g->diag_enq_end = now_sec() - g->diag_t0;
     if (g->timing && n >= Q4_TIMING_MIN) q4_print_timing(g, n, n_output);
-    q4_prof_print(g, pos0, n, n_output, q4_wall);
+    if (n >= Q4_TIMING_MIN) q4_prof_print(g, pos0, n, n_output, q4_wall); // a smaller profiled call ends in q4_prof_small_end, after its output product
 }
 
 // SLUICE_SLOW_DIAG (Q4.10s): called after the batch's final wait. One line: the host time at which everything was enqueued, the time at which the GPU was done, the host's wait for it; with =2 the
@@ -1265,6 +1309,7 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
         }
     }
     sk_wait();
+    q4_prof_small_end(g, n);
     q4_diag_end(g, n);
     m->n_past = pos0 + n;
     m->n_kv_valid = m->n_past;
@@ -1294,6 +1339,7 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
         m->gpu_logits = n_output;
     }
     sk_wait();
+    q4_prof_small_end(g, n);
     q4_diag_end(g, n);
     m->h = a->hout;
     m->n_h = n_output;
@@ -1696,6 +1742,7 @@ static gpu *create_impl(model *m) {
     g->slow_diag = getenv("SLUICE_SLOW_DIAG") ? atoi(getenv("SLUICE_SLOW_DIAG")) : 0;
     g->profile = getenv("SLUICE_GPU_PROFILE") && atoi(getenv("SLUICE_GPU_PROFILE"));
     if (g->profile) sk_lp_stage_hook(q4_stage_hook, g);
+    g->prof_small = g->profile && getenv("SLUICE_TEST_Q4_PROF_DECODE") && atoi(getenv("SLUICE_TEST_Q4_PROF_DECODE"));
     {
         g->lp_on = model_gpu_sparse(m) != 0; // LP-B3: on by default for a context past the dense reach; SLUICE_GPU_SPARSE=0 / 1 turn it off / force it on
         if (g->lp_on) {
@@ -1728,6 +1775,7 @@ void gpu_destroy(gpu *g) {
         fprintf(stderr, "gpu profile (steps run one at a time, handoffs not counted), total %.3f s:\n", total);
         for (int i = 0; i < g->np; i++) fprintf(stderr, "  %-26s %9.3f s %5.1f%%  %6llu runs\n", g->pname[i], g->ptime[i], 100 * g->ptime[i] / total, (unsigned long long)g->pruns[i]);
     }
+    q4_prof_small_print(g);
     mtp_vocab_release(g); // Q4.9f-c-draft hook C6
     sk_mm_reset_scratch();
     sk_attn_reset_scratch();
