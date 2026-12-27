@@ -253,7 +253,11 @@ Work in progress or planned next:
 
 ## Acknowledgements
 
-sluice was inspired by [ds4](https://github.com/antirez/ds4) (DwarfStar) by antirez, which also streams MoE experts from SSD. Its habit of loading the hottest experts at startup led to sluice's `--preload-hot` option. llama.cpp is the reference that the test suite compares against and the source of several lookup tables.
+sluice was inspired by [ds4](https://github.com/antirez/ds4) (DwarfStar) by antirez, which also streams MoE experts from SSD. Its habit of loading the hottest experts at startup led to sluice's `--preload-hot` option.
+
+[colibri](https://github.com/JustVugg/colibri) by JustVugg inspired the tiny-model oracle testing workflow (`q4_tiny`, verifying forward passes against a reference model without loading full-size weights) and the dynamic drafting cost gate (`--draft-cost`, `src/draft_ctl.c`, following colibri's `spec_draft.h`).
+
+llama.cpp is the numerical reference that the test suite compares against and the source of several lookup tables.
 
 ## How it was made
 
