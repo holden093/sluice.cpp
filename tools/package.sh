@@ -9,13 +9,13 @@ target=linux-x86_64-lunarlake
 
 icpx=/opt/intel/oneapi/compiler/$oneapi/bin/icpx
 rpath=/opt/intel/oneapi/compiler/$oneapi/lib:/opt/intel/oneapi/umf/latest/lib:/opt/intel/oneapi/tcm/latest/lib
-programs=(sluice sluice-server sluice-agent)
+programs=(sluice sluice-server sluice-agent sluice-download)
 
 usage() {
     cat << EOF
 usage: tools/package.sh [--cpu-only] [BUILD_DIR]
 
-Builds sluice, sluice-server and sluice-agent from nothing in BUILD_DIR (default: build/package in the source tree) and makes
+Builds sluice, sluice-server, sluice-agent, and sluice-download from nothing in BUILD_DIR (default: build/package in the source tree) and makes
 BUILD_DIR/sluice-VERSION-$target.tar.gz. BUILD_DIR must be empty or absent.
 Needs $icpx.
 
@@ -99,7 +99,7 @@ for p in "${programs[@]}"; do
     [ "$printed" = "$p $version" ] || stop "bin/$p --version prints '$printed', not '$p $version'"
     if [ $cpu_only -eq 0 ]; then
         wanted=$rpath
-        [ "$p" != sluice-agent ] || wanted=
+        case $p in sluice-agent|sluice-download) wanted= ;; esac
         found=$(readelf -d "$file" | sed -n -E 's/.*\((RPATH|RUNPATH)\).*\[(.*)\]$/\2/p')
         [ "$found" = "$wanted" ] || stop "bin/$p has the RPATH '$found', not '$wanted'"
     fi

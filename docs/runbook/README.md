@@ -11,6 +11,7 @@ The guide does not depend on one model. Facts about a model are on its page in [
 | Question | Page |
 |---|---|
 | What does my machine need? How do I get the model and build the program? How do I start it the first time? | [Set up](setup.md) |
+| How do I download and verify pinned model files? | [Download models](download.md) |
 | How do I run a prompt, a chat, the full-screen interface, or the tools? How do I reuse a prompt? | [Run](running.md) |
 | How much memory does it use? How do I set the cache size, the governor, the idle release, the preload and the power limit? | [Memory and power](memory.md) |
 | How do I serve the model over HTTP? | [The server](server.md) |

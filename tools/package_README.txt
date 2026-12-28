@@ -11,6 +11,7 @@ sluice runs two large language models, Qwen3.6-35B-A3B and Qwen4-35B-A3B, on the
   bin/sluice          the command line program, with a full-screen chat (--tui)
   bin/sluice-server   keeps a model loaded and answers requests from other programs
   bin/sluice-agent    a coding agent that uses sluice-server
+  bin/sluice-download downloads and verifies pinned model files
 
 The programs find their files relative to bin/. Keep the folders bin/ and share/ together.
 

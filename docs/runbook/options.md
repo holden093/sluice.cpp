@@ -1,6 +1,6 @@
 # Runbook: All command-line options
 
-This page lists every command-line option for `sluice`, `sluice-server`, and `sluice-agent`. Options on the command line override values from `~/.config/sluice/config` and from the model profile ([Settings](settings.md)).
+This page lists every command-line option for `sluice`, `sluice-server`, `sluice-agent`, and `sluice-download`. Options on the command line override values from `~/.config/sluice/config` and from the model profile ([Settings](settings.md)).
 
 ## sluice
 
@@ -133,3 +133,19 @@ This page lists every command-line option for `sluice`, `sluice-server`, and `sl
 | `--main-screen` | off | Render on the main screen with native scrollback (keeps conversation on exit). |
 | `-h`, `--help` | none | Print usage text and exit. |
 | `--version` | none | Print `sluice-agent <version>` and exit. |
+
+## sluice-download
+
+`sluice-download` downloads and verifies pinned model files from `catalog/models.catalog` into `<dir>/<model>/<filename>` ([Download models](download.md)).
+
+| Option | Default | What it does |
+|---|---|---|
+| `--list` | off | List every catalog entry and exit. |
+| `--info NAME` | none | Show details, target path, size, SHA-256, license, and paired table for `NAME` and exit. |
+| `--dir DIR` | `models` | Base directory for downloaded files. |
+| `--source URI` | `SLUICE_DOWNLOAD_SOURCES`, else `https://huggingface.co` | Source base URI. Repeat to try mirrors in order. |
+| `--catalog FILE` | `SLUICE_CATALOG_FILE`, else installed or source catalog | Read model entries from `FILE`. |
+| `--verify-only` | off | Check existing file size and SHA-256 without downloading. |
+| `--no-table` | off | Skip downloading the paired n-gram table. |
+| `-h`, `--help` | none | Print usage text and exit. |
+| `--version` | none | Print `sluice-download <version>` and exit. |

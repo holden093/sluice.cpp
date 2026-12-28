@@ -12,6 +12,7 @@ if(SLUICE_SERVER_CORE_ONLY)
     project(sluice VERSION ${SLUICE_VERSION} LANGUAGES C)
     include(cmake/server_core.cmake)
     include(cmake/fuzz_parsers.cmake)
+    include(cmake/download.cmake)
     if(SLUICE_AGENT)
         include(cmake/agent.cmake)
         include(cmake/cpu_check.cmake)
@@ -669,6 +670,9 @@ include(cmake/lp_b3.cmake)
 
 # The CPU check at the start of the programs and its tests (cmake/cpu_check.cmake).
 include(cmake/cpu_check.cmake)
+
+# Standalone model downloader (cmake/download.cmake).
+include(cmake/download.cmake)
 
 # BLT B1: the device link only for the programs that run kernels, and the test link_classes (cmake/device_link.cmake). Last: it
 # reads every target defined above.

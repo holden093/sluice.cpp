@@ -301,3 +301,12 @@ Set a switch in front of the command, for example `SLUICE_GPU_TIMING=1 build/slu
 | `SLUICE_AGENT_HOME_READ` | none | Folders or files of your home that commands may read, separated by `:` (`--home-read`, which can be given more than once). |
 | `SLUICE_AGENT_PERSONA` | `gideon` | `gideon`, or `none` for a plain assistant (`--persona`). |
 | `SLUICE_AGENT_PROMPT_DIR` | none | The only folder in which the prompt files are looked for; without it: your config folder, the installed `share/sluice/agent/`, then the source tree (not for the program of the [tarball](setup.md#install-from-the-tarball)) (docs/dev/agent.md, The system prompt). |
+
+## sluice-download environment variables
+
+`sluice-download` ([Download models](download.md)) reads these environment variables. Command-line flags override them.
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `SLUICE_DOWNLOAD_SOURCES` | `https://huggingface.co` | Space-separated or comma-separated list of fallback source base URIs (`--source`). |
+| `SLUICE_CATALOG_FILE` | installed `share/sluice/catalog/models.catalog`, then `catalog/models.catalog` | Path to the pinned model catalog file (`--catalog`). |

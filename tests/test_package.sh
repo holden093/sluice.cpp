@@ -1,6 +1,6 @@
 #!/bin/bash
 # tools/package.sh makes a tarball that works where it is unpacked (docs/dev/build.md, "The package"): the script builds a CPU-only package from
-# nothing; then the tarball's name, file list, modes, times and contents are checked, and the three programs run from it, without the source tree's
+# nothing; then the tarball's name, file list, modes, times and contents are checked, and the four programs run from it, without the source tree's
 # files. The script's refusals are checked too. No model file, no GPU. What this test does not see: docs/dev/testing.md, "The package".
 # Usage: tests/test_package.sh BUILD_DIR VERSION MAKE_SYNTH STAND_IN_SERVER
 unset CDPATH # with it, cd can go to another directory and print it
@@ -18,7 +18,7 @@ unset SLUICE_PROFILE_DIR SLUICE_AGENT_PROMPT_DIR
 # What this test knows by itself. It is not read from the files that are checked: what is taken out of them must be missed here.
 # The statement about binaries, on one line of the README of the tarball (tools/package_README.txt) and of docs/dev/build.md, "The package".
 phrase='The project publishes no binary'
-programs=(sluice sluice-agent sluice-server)                             # all that bin/ holds
+programs=(sluice sluice-agent sluice-download sluice-server)                             # all that bin/ holds
 texts=(CHANGELOG.md LICENSE licenses/llhttp-LICENSE licenses/llhttp-LICENSE-MIT licenses/yyjson-LICENSE) # in share/doc/sluice/
 epoch=1000000000                                                         # the time that every entry of the tarball gets
 
@@ -56,7 +56,7 @@ made=$(cd "$work/build" && ls -- *.tar.gz 2> /dev/null)
 [ "$made" = "$name.tar.gz" ] || stop "the tarball is '$made', not '$name.tar.gz'"
 check "the package is built, with the version $version in its name" 0
 [ "$(cd "$work/build" && find . -maxdepth 1 -type f -perm -u+x | sed 's|^\./||' | LC_ALL=C sort)" = "$(printf '%s\n' "${programs[@]}")" ]
-check "only the three programs are built" $?
+check "only the four programs are built" $?
 sum=$(sha256sum "$tarball" | cut -d' ' -f1)
 grep -qxF "tarball: $tarball" "$work/package.log" && grep -qxF "size:    $(stat -c %s "$tarball") bytes" "$work/package.log" &&
     grep -qxF "sha256:  $sum" "$work/package.log"
@@ -132,7 +132,7 @@ tar -xzf "$tarball" -C "$work/unpacked" || stop "tar cannot unpack the tarball"
 top=$work/unpacked/$name
 [ -d "$top/bin" ] || stop "there is no $top/bin"
 [ "$(LC_ALL=C ls -A "$top/bin")" = "$(printf '%s\n' "${programs[@]}")" ]
-check "bin/ holds the three programs and nothing else" $?
+check "bin/ holds the four programs and nothing else" $?
 bad=0
 for f in "${texts[@]}"; do
     [ -s "$top/share/doc/sluice/$f" ] || { echo "  share/doc/sluice/$f is not in the package"; bad=1; }
@@ -150,12 +150,13 @@ source_of() { # the source of a file of the tarball, empty if this test does not
         share/doc/sluice/licenses/llhttp-LICENSE) echo third_party/llhttp/LICENSE ;;
         share/doc/sluice/licenses/llhttp-LICENSE-MIT) echo third_party/llhttp/LICENSE-MIT ;;
         share/sluice/agent/*) echo "src/agent/models/${1#share/sluice/agent/}" ;;
+        share/sluice/catalog/*) echo "catalog/${1#share/sluice/catalog/}" ;;
         share/sluice/profiles/*) echo "profiles/${1#share/sluice/profiles/}" ;;
     esac
 }
 bad=0; n=0
 while IFS= read -r f; do
-    case $f in bin/sluice | bin/sluice-agent | bin/sluice-server | README) continue ;; esac
+    case $f in bin/sluice | bin/sluice-agent | bin/sluice-download | bin/sluice-server | README) continue ;; esac
     from=$(source_of "$f")
     if [ -z "$from" ] || ! cmp -s "$src/$from" "$top/$f"; then echo "  $f is not equal to its source '$from'"; bad=1; fi
     n=$((n + 1))
@@ -183,7 +184,7 @@ grep -rlaF -e "$src" "$top" > "$work/paths"
 check "no file holds the path of the source tree" $?
 cat "$work/paths"
 
-# 5. the three programs start from another directory
+# 5. the four programs start from another directory
 for p in "${programs[@]}"; do
     out=$(launch "$top/bin/$p" --version 2> "$work/err")
     rc=$?
