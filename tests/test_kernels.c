@@ -53,6 +53,79 @@ static void fill_input(float *x, int n, int edge) {
     }
 }
 
+static uint64_t check_hash = 14695981039346656037ull;
+static void hash_bytes(const void *data, size_t n) {
+    const uint8_t *p = data;
+    for (size_t i = 0; i < n; i++) check_hash = (check_hash ^ p[i]) * 1099511628211ull;
+}
+
+// Exhaustive 256x256 signed int8 x int8 test (including -128 * -128 = 16384) across all 32 bytes and 8 lanes.
+// Exercises dp_i8_i8 in both dot_q8_0 and dot4_q8_0 with exact FP16 scale 1.0 (0x3c00).
+static void check_i8_i8_exhaustive(void) {
+    typedef struct { uint16_t d; int8_t qs[32]; } __attribute__((packed)) q8_0_blk;
+    quant_dot_fn dot = quant_dot_for(T_Q8_0);
+    quant_dot4_fn dot4 = quant_dot4_for(T_Q8_0);
+    q8_0_blk x = {.d = 0x3c00};
+    q8_0_blk y[4];
+    for (int j = 0; j < 4; j++) {
+        memset(&y[j], 0, sizeof y[j]);
+        y[j].d = 0x3c00;
+    }
+
+    int64_t pairs = 0;
+    // Test every (a, b) pair placed at a cycling lane position (covering all 32 byte positions).
+    for (int a = -128; a <= 127; a++) {
+        for (int b = -128; b <= 127; b++) {
+            const int pos = (int)(pairs & 31);
+            memset(x.qs, 0, sizeof x.qs);
+            x.qs[pos] = (int8_t)a;
+            const int lane = (int)(pairs & 3);
+            memset(y[lane].qs, 0, sizeof y[lane].qs);
+            y[lane].qs[pos] = (int8_t)b;
+            const float want = (float)(a * b);
+            const float got1 = dot(32, &x, &y[lane]);
+            if (memcmp(&want, &got1, 4))
+                die("int8xint8 single (%d * %d at pos %d): %.9g, expected %.9g", a, b, pos, (double)got1, (double)want);
+            hash_bytes(&got1, 4);
+            if (lane == 3) {
+                const void *in[4] = {&y[0], &y[1], &y[2], &y[3]};
+                float got4[4];
+                dot4(32, &x, in, got4);
+                const float w4 = (float)(a * b);
+                // All 4 inputs were set for (a, b - 3..b) at previous positions; compare against single dots.
+                for (int j = 0; j < 4; j++) {
+                    const float ref = dot(32, &x, &y[j]);
+                    if (memcmp(&ref, &got4[j], 4))
+                        die("int8xint8 dot4 (%d, j=%d): %.9g, expected %.9g", a, j, (double)got4[j], (double)ref);
+                    hash_bytes(&got4[j], 4);
+                }
+                (void)w4;
+            }
+            pairs++;
+        }
+    }
+
+    // Also test full 32-byte worst-case saturation (-128 * -128 in every byte = 32 * 16384 = 524288)
+    // and mixed signs across all 4 bytes of every 32-bit lane.
+    for (int edge = 0; edge < 4; edge++) {
+        for (int i = 0; i < 32; i++) {
+            if (edge == 0) { x.qs[i] = -128; y[0].qs[i] = -128; }
+            else if (edge == 1) { x.qs[i] = -128; y[0].qs[i] = 127; }
+            else if (edge == 2) { x.qs[i] = 127; y[0].qs[i] = -128; }
+            else { x.qs[i] = (int8_t)((i * 37 - 128) & 0xff); y[0].qs[i] = (int8_t)((i * 73 - 64) & 0xff); }
+        }
+        int32_t wanti = 0;
+        for (int i = 0; i < 32; i++) wanti += (int32_t)x.qs[i] * (int32_t)y[0].qs[i];
+        const float want = (float)wanti;
+        const float got = dot(32, &x, &y[0]);
+        if (memcmp(&want, &got, 4))
+            die("int8xint8 full edge %d: %.9g, expected %.9g", edge, (double)got, (double)want);
+        hash_bytes(&got, 4);
+    }
+    printf("int8xint8 exhaustive %lld pairs + 4 full-block edges match [hash %016llx]\n",
+           (long long)pairs, (unsigned long long)check_hash);
+}
+
 static void check_kind(const kind *k) {
     quant_dot_fn dot = quant_dot_for(k->type);
     quant_dot4_fn dot4 = quant_dot4_for(k->type);
@@ -78,6 +151,7 @@ static void check_kind(const kind *k) {
         for (int j = 0; j < 4; j++) {
             const float want = dot(k->n, row, q[j]);
             if (memcmp(&want, &got[j], 4)) die("%s round %d input %d: %.9g, expected %.9g", k->name, round, j, (double)got[j], (double)want);
+            hash_bytes(&got[j], 4);
             cases++;
         }
     }
@@ -299,10 +373,50 @@ static void check_attention(void) {
 }
 
 int main(void) {
+    check_i8_i8_exhaustive();
     for (size_t i = 0; i < sizeof KINDS / sizeof KINDS[0]; i++) check_kind(&KINDS[i]);
+    // Also exercise low_dot's dp_i8_i8 path (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS) for deterministic cross-target hash.
+    const kind low_kinds[] = {
+        {T_IQ1_M, "IQ1_M", 256, 256, 56, 0},
+        {T_IQ2_XXS, "IQ2_XXS", 256, 256, 66, 0},
+        {T_IQ2_XS, "IQ2_XS", 256, 256, 74, 0},
+        {T_IQ2_S, "IQ2_S", 256, 256, 82, 0},
+        {T_IQ3_XXS, "IQ3_XXS", 256, 256, 98, 0},
+    };
+    for (size_t i = 0; i < sizeof low_kinds / sizeof low_kinds[0]; i++) {
+        const kind *k = &low_kinds[i];
+        quant_dot_fn dot = quant_dot_for(k->type);
+        quant_dot4_fn dot4 = quant_dot4_for(k->type);
+        assert(dot4);
+        uint8_t *row = xaligned(k->block_bytes);
+        uint8_t *q[4];
+        float *x = xaligned((size_t)k->n * 4);
+        size_t qbytes = quant_input_bytes(k->type, k->n);
+        for (int j = 0; j < 4; j++) q[j] = xaligned(qbytes);
+        for (int round = 0; round < 32; round++) {
+            fill_row(row, k, 0);
+            if (k->type == T_IQ1_M) {
+                uint16_t sc[4];
+                for (int s = 0; s < 4; s++) sc[s] = (uint16_t)(0x3000 | (next_u32() & 0x0fff));
+                memcpy(row + 48, sc, 8);
+            }
+            for (int j = 0; j < 4; j++) { fill_input(x, k->n, round < 5 ? round : 0); quant_input(k->type, x, q[j], k->n); }
+            const void *in[4] = {q[0], q[1], q[2], q[3]};
+            float got[4];
+            dot4(k->n, row, in, got);
+            for (int j = 0; j < 4; j++) {
+                const float want = dot(k->n, row, q[j]);
+                if (memcmp(&want, &got[j], 4)) die("%s round %d input %d: %.9g, expected %.9g", k->name, round, j, (double)got[j], (double)want);
+                hash_bytes(&got[j], 4);
+            }
+        }
+        free(row); free(x);
+        for (int j = 0; j < 4; j++) free(q[j]);
+    }
     assert(quant_dot4_for(T_F32) == NULL);
     check_attention();
     check_head_kernels();
+    printf("kernel_hash %016llx\n", (unsigned long long)check_hash);
     puts("PASS");
     return 0;
 }

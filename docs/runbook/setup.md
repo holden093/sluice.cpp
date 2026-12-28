@@ -74,14 +74,14 @@ The `gpg` check verifies Intel's signing key fingerprints before installing the 
 If you are not on Ubuntu 26.04, or want to check an existing setup, verify these items:
 
 1. **OS and architecture:** Linux on x86-64.
-2. **CPU instruction sets:** AVX2, FMA, F16C, and AVX-VNNI-INT8 (`_mm256_dpbssd_epi32`).
+2. **CPU instruction sets:** AVX2, FMA, F16C, and either AVX-VNNI-INT8 (`_mm256_dpbssd_epi32`) or AVX-VNNI (`_mm256_dpbusd_epi32`).
 
    ```sh
-   LC_ALL=C gcc -march=native -Q --help=target | grep avxvnniint8
-   grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|f16c|fma)$'
+   LC_ALL=C gcc -march=native -Q --help=target | grep -E 'avxvnni(int8)?\b'
+   grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|f16c|fma|avx_vnni)$'
    ```
 
-   The first command must show `[enabled]` (do not rely on `/proc/cpuinfo` for AVX-VNNI-INT8, as the kernel often reports only `avx_vnni`). The second command must print `avx2`, `f16c`, and `fma`.
+   At least one of `-mavxvnniint8` or `-mavxvnni` must show `[enabled]` (do not rely on `/proc/cpuinfo` for AVX-VNNI-INT8, as the kernel often reports only `avx_vnni`). The second command must print `avx2`, `f16c`, and `fma`. On CPUs with AVX-VNNI only, sluice uses an exact fallback for signed 8-bit dot products.
 
    If you run binaries built on another machine (such as a [tarball](setup.md#install-from-the-tarball)):
    - On a CPU with AVX that lacks another needed feature, the programs print `error: sluice needs a CPU with ...; missing here: ...` and exit with status 7 ([Troubleshoot](troubleshooting.md#troubleshoot)).

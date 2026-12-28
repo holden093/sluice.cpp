@@ -34,6 +34,8 @@ typedef struct {
     const char *preset, *system;
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
     const char *ngram_table; // --ngram-table or the config key: the n-gram table from a file of its own
+    const char *cpus;        // --cpus LIST|all or the config key `cpus`
+    int cpu_list[POOL_MAX_CPUS], n_cpus, no_pin;
     int draft_cost, tools_mode, tools_max_calls; const char *tools_root; int interactive, i_given, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib; // --mem-target-gib: -1 not given (the governor is on by default in --tui and -i: auto_mem_target), 0 off
@@ -76,6 +78,8 @@ static void usage(void) {
         "  -c N                context size (default 32768)\n"
         "  -b N                prompt batch size (default 2048)\n"
         "  -t N                threads (default 4 on the GPU, the 4 P-cores; 8 with --cpu or without a GPU backend)\n"
+        "  --cpus LIST|all     CPUs for the worker pool (e.g. 0-3,6,8-9 or all physical cores; default: discovered P-cores first; config key cpus)\n"
+        "  --no-pin            do not pin worker threads to specific CPUs\n"
         "  --cache-mib N       expert cache in MiB (default: the preset's, else the profile's 8192)\n"
         "  -P, --preset NAME   settings of a preset of the model's profile and the source of each value; the flags below override\n"
         "                      the preset. The presets come from the model's profile; an unknown name lists them (docs/runbook/settings.md)\n"        "  --temp F            temperature, 0 for greedy (default: the model's profile and GGUF)\n"
@@ -164,6 +168,8 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "-c")) { a.n_ctx = atoi(VAL()); a.mgiven |= 1u << CK_CTX; }
         else if (!strcmp(s, "-b")) { a.n_ubatch = atoi(VAL()); a.mgiven |= 1u << CK_BATCH; }
         else if (!strcmp(s, "-t")) { a.n_threads = atoi(VAL()); a.mgiven |= 1u << CK_THREADS; }
+        else if (!strcmp(s, "--cpus")) { a.cpus = VAL(); a.mgiven |= 1u << CK_CPUS; }
+        else if (!strcmp(s, "--no-pin")) a.no_pin = 1;
         else if (!strcmp(s, "--cache-mib")) { a.cache_mib = (size_t)atoll(VAL()); a.given |= 1u << PK_CACHE_MIB; }
         else if (!strcmp(s, "--preset") || !strcmp(s, "-P")) { a.preset = VAL(); a.mgiven |= 1u << CK_PRESET; }
         else if (!strcmp(s, "--temp")) { a.temp = (float)atof(VAL()); a.given |= 1u << PK_TEMP; }
@@ -260,13 +266,14 @@ static double auto_mem_target(const args *a, const cfgvals *cv) {
 
 static void apply_config(args *a, const cfgvals *cv) {
 #define FREE(k) (cv->v[k].set && !(a->mgiven & (1u << (k))))
-    engine_machine mc = {a->n_ctx, a->n_ubatch, a->n_threads, a->gpu, a->ngram_table, a->mgiven, 0}; // -c, -b, -t, --cpu/--gpu and --ngram-table: shared with the engine entry
+    engine_machine mc = {a->n_ctx, a->n_ubatch, a->n_threads, a->gpu, a->ngram_table, a->mgiven, 0, a->cpus}; // -c, -b, -t, --cpu/--gpu, --ngram-table and --cpus: shared with the engine entry
     engine_apply_machine_keys(&mc, cv);
     a->n_ctx = mc.n_ctx;
     a->n_ubatch = mc.n_ubatch;
     a->n_threads = mc.n_threads;
     a->gpu = mc.gpu;
     a->ngram_table = mc.ngram_table;
+    a->cpus = mc.cpus;
     if (FREE(CK_MEM_TARGET_GIB)) a->mem_target_gib = cv->v[CK_MEM_TARGET_GIB].num;
     if (FREE(CK_IDLE_RELEASE)) a->idle_release = cv->v[CK_IDLE_RELEASE].num;
     if (FREE(CK_IDLE_FLOOR_MIB)) a->idle_floor_mib = (size_t)cv->v[CK_IDLE_FLOOR_MIB].num;
@@ -449,11 +456,11 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
 static void test_write_params(const model_params *p) {
     const char *path = getenv("SLUICE_TEST_MODEL_PARAMS");
     if (!path) return;
-    _Static_assert(sizeof(model_params) == 64, "a field of model_params changed: write it here and check it in tests/test_cli_params.py");
+    _Static_assert(sizeof(model_params) == 80, "a field of model_params changed: write it here and check it in tests/test_cli_params.py");
     FILE *f = fopen(path, "w");
     if (!f) die_errno("open %s", path);
-    fprintf(f, "n_ctx %d\nn_ubatch %d\nexpert_cache_bytes %zu\nn_threads %d\nmtp %d\ndraft_max %d\ngpu %d\ndump_attn %d\narch_override %d\nstart_cache_bytes %zu\nfixed_cache %d\n", p->n_ctx, p->n_ubatch,
-            p->expert_cache_bytes, p->n_threads, p->mtp, p->draft_max, p->gpu, p->dump_attn, p->arch_override != NULL, p->start_cache_bytes, p->fixed_cache);
+    fprintf(f, "n_ctx %d\nn_ubatch %d\nexpert_cache_bytes %zu\nn_threads %d\nmtp %d\ndraft_max %d\ngpu %d\ndump_attn %d\narch_override %d\nstart_cache_bytes %zu\nfixed_cache %d\ncpus_set %d\nn_cpus %d\nno_pin %d\n", p->n_ctx, p->n_ubatch,
+            p->expert_cache_bytes, p->n_threads, p->mtp, p->draft_max, p->gpu, p->dump_attn, p->arch_override != NULL, p->start_cache_bytes, p->fixed_cache, p->cpus != NULL, p->n_cpus, p->no_pin);
     fclose(f);
 }
 
@@ -468,8 +475,14 @@ static model *open_model(const args *a, const gguf *g, mem_gov *mt) {
     model_params mp = {.n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch, .expert_cache_bytes = a->cache_mib << 20, .n_threads = a->n_threads, .mtp = a->draft_max > 0 || a->dump_mtp, .draft_max = a->draft_max, .gpu = a->gpu, .dump_attn = a->dump_attn != NULL,
                       .fixed_cache = a->mem_target_gib <= 0,
                       // --tui and -i: start with the idle floor (at least one layer's experts) and grow in the background (run_interactive begins the regrow)
-                      .start_cache_bytes = a->interactive && a->gpu && a->grow_bg != 0 ? (a->idle_floor_mib ? a->idle_floor_mib << 20 : 1) : 0};
+                      .start_cache_bytes = a->interactive && a->gpu && a->grow_bg != 0 ? (a->idle_floor_mib ? a->idle_floor_mib << 20 : 1) : 0,
+                      .cpus = a->cpu_list, .n_cpus = a->n_cpus, .no_pin = a->no_pin};
     test_write_params(&mp);
+    {
+        char cbuf[512];
+        pool_format_cpulist(a->cpu_list, a->n_cpus, cbuf, sizeof cbuf);
+        fprintf(stderr, "sluice: cpus %s (%s)\n", cbuf, a->no_pin ? "unpinned" : "pinned");
+    }
     model *m = model_load(a->model, g, &mp);
     *mt = (mem_gov){.m = m};
     if (a->mem_target_gib > 0) mem_gov_start(mt, m, a->mem_target_gib, a->idle_floor_mib << 20, a->gov_start_mib << 20);
@@ -628,7 +641,12 @@ int main(int argc, char **argv) {
         a.cfg = &cv;
     }
     gguf *g = engine_open_gguf(first, a.model, &a.ngram_table, (a.mgiven & (1u << CK_NGRAM_TABLE)) != 0); // closes `first`; the n-gram table and its checks (src/engine_open.c)
-    if (a.n_threads < 0) a.n_threads = a.gpu && gpu_backend_present() ? GPU_DEFAULT_THREADS : CPU_DEFAULT_THREADS; // not given by -t or the config key `threads`: 4 only when the GPU backend decodes (not with --cpu, not in a CPU-only build)
+    {
+        char cpu_err[256];
+        if (engine_resolve_cpus(a.cpus, a.gpu && gpu_backend_present(), a.n_threads, a.cpu_list, POOL_MAX_CPUS, &a.n_cpus, cpu_err, sizeof cpu_err))
+            die("--cpus: %s", cpu_err);
+        a.n_threads = a.n_cpus;
+    }
     const int auto_gov = a.mem_target_gib < 0;
     if (auto_gov) a.mem_target_gib = auto_mem_target(&a, &cv);
     settings st;

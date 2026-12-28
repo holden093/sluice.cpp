@@ -25,6 +25,9 @@ typedef struct {
     const struct arch_desc *arch_override; // tests: use this architecture descriptor instead of the one named by the GGUF (NULL: the GGUF's)
     size_t start_cache_bytes; // 0: the cache starts at its full size; else (SYCL, interactive runs) it starts at this size and model_regrow_start brings it to its size in the background (E5.4)
     int fixed_cache; // the expert cache keeps its size (no governor, no --mem-target-gib): a SYCL build then allocates every cache piece at load
+    const int *cpus; // optional CPU list of length n_cpus (NULL: default 0..n_threads-1)
+    int n_cpus;
+    int no_pin; // 1: do not pin pool worker threads to specific CPUs
 } model_params;
 
 // Cumulative seconds on the main thread, except the pool's busy total, which

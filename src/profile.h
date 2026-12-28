@@ -40,6 +40,7 @@ enum {
     CK_NGRAM_TABLE,
     CK_RESTORE_POINTS_MIB,
     CK_DRAFT_COST,
+    CK_CPUS,
     CK_N
 };
 // The values in force for one model: the top level, then the matching [model NAME] sections. src reads "config FILE:LINE"; strings are text (device, tools, preset, model with ~ expanded).

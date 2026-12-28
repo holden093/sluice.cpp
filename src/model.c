@@ -371,8 +371,10 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 #endif
     model *m = xcalloc(1, sizeof *m);
     m->arch = arch;
-    m->n_threads = p->n_threads;
-    m->pool = pool_create(p->n_threads);
+    m->n_threads = p->cpus && p->n_cpus > 0 ? p->n_cpus : p->n_threads;
+    if (p->cpus && p->n_cpus > 0) m->pool = pool_create_cpus(p->cpus, p->n_cpus, !p->no_pin);
+    else if (p->no_pin) m->pool = pool_create_cpus(NULL, p->n_threads, 0);
+    else m->pool = pool_create(p->n_threads);
     m->n_ctx = p->n_ctx;
     m->n_ubatch = p->n_ubatch;
 

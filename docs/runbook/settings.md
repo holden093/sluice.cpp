@@ -181,7 +181,8 @@ Keys at the top level:
 | `model` | `-m` (`~` is your home directory, only at the top level) | path |
 | `preset` | `-P` | a preset of the model's profile |
 | `temp`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `draft_max`, `cache_mib`, `think` | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--presence-penalty`, `--draft-max`, `--cache-mib`, `--think` | as the flags. `think` is `on` or `off`. `top_k` up to 2147483647, `draft_max` up to 62, `cache_mib` up to 1073741824 |
-| `ctx`, `batch`, `threads` | `-c`, `-b`, `-t` | whole numbers, 1 to 2147483647. Without `threads` and `-t`, the thread count is 4 when the GPU backend decodes (the 4 P-cores) and 8 otherwise (`--cpu`, or a CPU-only build) |
+| `ctx`, `batch`, `threads` | `-c`, `-b`, `-t` | whole numbers, 1 to 2147483647. Without `threads` and `-t`, the thread count is up to 4 P-cores when the GPU backend decodes and up to 8 physical cores otherwise (`--cpu`, or a CPU-only build) |
+| `cpus` | `--cpus` | a CPU list such as `0-3,6,8-9` or `all` (all physical cores, one sibling per core). When unset, sluice picks discovered P-cores first and E-cores next |
 | `device` | `--gpu`, `--cpu` | `gpu` or `cpu` |
 | `mem_target_gib` | `--mem-target-gib` | a number from 0 (off) to 1048576 |
 | `idle_release` | `--idle-release` | seconds without input before the expert cache is given back in `--tui`, `-i` and `sluice-server` (without a request): a number from 0 (never) to 1048576. Default 300 |
@@ -225,7 +226,7 @@ The names of these keys are the flag names with `_` for `-` and without the dash
 
 From the lowest to the highest: built-in < architecture profile < GGUF `general.sampling.*` < per-model profile < the preset that the config names with `preset` < config file (top level, then the matching `[model NAME]` section) < preset chosen with `-P` or `/preset` < flags.
 
-- The machine keys (`ctx`, `batch`, `threads`, `device`, `mem_target_gib`, `ngram_table`, `draft_cost`, the tool keys, the mouse key, `status`, `model`) have no profile layer. A flag beats the config.
+- The machine keys (`ctx`, `batch`, `threads`, `cpus`, `device`, `mem_target_gib`, `ngram_table`, `draft_cost`, the tool keys, the mouse key, `status`, `model`) have no profile layer. A flag beats the config.
 - `-P` (or `/preset`) becomes the preset that the output shows, and it sits above the config. It decides every key that it sets. For the keys that neither it nor the own values of the config set, the preset that the config names still applies. Flags win over all.
 - `--preset` (it also prints at start when the config names a preset) and `/settings` print a config value as `<- config FILE:LINE`.
 - `/preset NAME` in `-i` and `--tui` resolves all of this again, so the config keeps its values for the keys that the new preset does not set.

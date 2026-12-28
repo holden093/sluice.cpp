@@ -4,10 +4,15 @@
 # compile time by a CPU without AVX-VNNI-INT8 (SLUICE_TEST_CPU_HAVE). In a full build every start must end with status 7, an empty
 # standard output and the one line; in a core-only build, which needs nothing of the CPU, the agent's twin must run. It also reads
 # compile_commands.json: only the twins have the definition, and -march=x86-64 is the last -march of every compile of src/cpu_check.c.
-# No model. Usage: tests/test_cpu_check_start.sh BUILD_DIR full|core [TWIN...]
+# No model. Usage: tests/test_cpu_check_start.sh BUILD_DIR full|full-vnni|core [TWIN...]
 build=$1; mode=$2; shift 2
 . "$(dirname "$0")/isolate_config.sh"
-case $mode in full|core) ;; *) echo "FAIL: mode '$mode' is not full or core"; exit 1 ;; esac
+case $mode in
+    full) vnni_name=AVX-VNNI-INT8 ;;
+    full-vnni) vnni_name=AVX-VNNI ;;
+    core) vnni_name= ;;
+    *) echo "FAIL: mode '$mode' is not full, full-vnni or core"; exit 1 ;;
+esac
 work=$build/cpu_check_start_work
 rm -rf "$work"
 mkdir -p "$work" || exit 1
@@ -19,7 +24,7 @@ start() { timeout 60 "$@" < /dev/null > "$work/out" 2> "$work/err"; rc=$?; n=$((
 refused() { # PROGRAM-NAME TWIN ARGS...
     local name=$1; shift
     start "$@"
-    printf 'error: %s needs a CPU with AVX2, FMA, F16C and AVX-VNNI-INT8; missing here: AVX-VNNI-INT8\n' "$name" > "$work/want"
+    printf 'error: %s needs a CPU with AVX2, FMA, F16C and %s; missing here: %s\n' "$name" "$vnni_name" "$vnni_name" > "$work/want"
     if [ "$rc" -ne 7 ] || [ -s "$work/out" ] || ! cmp -s "$work/err" "$work/want"; then
         fail=1
         echo "FAIL: $(basename "$1") ${*:2}: status $rc (7 expected); standard output: '$(head -c 150 "$work/out")'; error output: '$(head -c 300 "$work/err")'"

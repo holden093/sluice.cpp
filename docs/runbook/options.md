@@ -28,6 +28,8 @@ This page lists every command-line option for `sluice`, `sluice-server`, `sluice
 | `-c N` | `32768` | Context size in tokens. |
 | `-b N` | `2048` | Prompt batch size in tokens. |
 | `-t N` | `4` (GPU) or `8` (CPU) | CPU worker thread count. |
+| `--cpus LIST\|all` | discovered P-cores first | CPUs for the worker pool, such as `0-3,6,8-9` or `all` physical cores (one sibling per core). Config key `cpus`. |
+| `--no-pin` | off | Do not pin worker threads to specific CPUs. |
 | `--ngram-table FILE` | model built-in part | Qwen4 only: read the n-gram table from `FILE` instead of the model's part file. |
 | `--cache-mib N` | `8192` or preset | Fixed size of the routed-expert cache in MiB. |
 | `--mem-target-gib F` | auto in `--tui` (up to 24 GiB, max 75% RAM/cgroup); `0` in one-shot | Keep total process memory near `F` GiB by resizing the expert cache. Replaces `--cache-mib`. `0` disables the governor. |
@@ -75,6 +77,8 @@ This page lists every command-line option for `sluice`, `sluice-server`, `sluice
 | `-c N` | `32768` | Context size in tokens. |
 | `-b N` | `2048` | Prompt batch size in tokens. |
 | `-t N` | `4` (GPU) or `8` (CPU) | CPU worker thread count. |
+| `--cpus LIST\|all` | discovered P-cores first | CPUs for the worker pool, such as `0-3,6,8-9` or `all` physical cores (one sibling per core). Config key `cpus`. |
+| `--no-pin` | off | Do not pin worker threads to specific CPUs. |
 | `--gpu` | on | Decode on the integrated GPU (default when built with SYCL). |
 | `--cpu` | off | Decode on the CPU only. |
 | `--ngram-table FILE` | model built-in part | Qwen4 only: read the n-gram table from `FILE`. |

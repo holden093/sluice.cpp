@@ -11,11 +11,12 @@ enum {
     CPU_AVX2 = 2,
     CPU_FMA = 4,
     CPU_F16C = 8,
-    CPU_AVXVNNIINT8 = 16
+    CPU_AVXVNNIINT8 = 16,
+    CPU_AVXVNNI = 32
 };
 
-// What the file that includes this header is compiled for, from the compiler's own macros: all five in a full build, none in a
-// core-only build, which sets no -march.
+// What the file that includes this header is compiled for, from the compiler's own macros: all five in a full build
+// (AVX-VNNI-INT8 when compiled for it, else AVX-VNNI when compiled for that), none in a core-only build, which sets no -march.
 enum {
     CPU_NEEDED = 0
 #ifdef __AVX__
@@ -30,8 +31,10 @@ enum {
 #ifdef __F16C__
         | CPU_F16C
 #endif
-#ifdef __AVXVNNIINT8__
+#if defined(__AVXVNNIINT8__)
         | CPU_AVXVNNIINT8
+#elif defined(__AVXVNNI__)
+        | CPU_AVXVNNI
 #endif
 };
 
@@ -43,7 +46,8 @@ typedef struct {
     uint32_t leaf1_ecx;
     uint32_t leaf7_eax;   // subleaf 0: the largest subleaf of leaf 7
     uint32_t leaf7_ebx;   // subleaf 0
-    uint32_t leaf7_1_edx; // subleaf 1
+    uint32_t leaf7_1_eax; // subleaf 1 (bit 4: AVX-VNNI)
+    uint32_t leaf7_1_edx; // subleaf 1 (bit 4: AVX-VNNI-INT8)
     uint32_t xcr0;        // the low half
 } cpu_regs;
 

@@ -12,6 +12,7 @@
 
 unsigned cpu_features(const cpu_regs *r) {
     const uint32_t ebx7 = r->max_leaf >= 7 ? r->leaf7_ebx : 0;
+    const uint32_t eax7_1 = r->max_leaf >= 7 && r->leaf7_eax >= 1 ? r->leaf7_1_eax : 0;
     const uint32_t edx7_1 = r->max_leaf >= 7 && r->leaf7_eax >= 1 ? r->leaf7_1_edx : 0;
     unsigned have = 0;
     if ((r->leaf1_ecx & 1u << 27) && (r->xcr0 & 6) == 6) have |= CPU_AVX_STATE;  // OSXSAVE; XCR0: the SSE and the AVX state
@@ -19,6 +20,7 @@ unsigned cpu_features(const cpu_regs *r) {
     if (r->leaf1_ecx & 1u << 12) have |= CPU_FMA;
     if (r->leaf1_ecx & 1u << 29) have |= CPU_F16C;
     if (edx7_1 & 1u << 4) have |= CPU_AVXVNNIINT8;
+    if (eax7_1 & 1u << 4) have |= CPU_AVXVNNI;
     return have;
 }
 
@@ -31,6 +33,7 @@ static const struct {
     {CPU_FMA, "FMA"},
     {CPU_F16C, "F16C"},
     {CPU_AVXVNNIINT8, "AVX-VNNI-INT8"},
+    {CPU_AVXVNNI, "AVX-VNNI"},
 };
 
 // The names of `bits`, separated by ", ", the last one by `last`. 200 bytes hold all of them.
@@ -71,6 +74,7 @@ unsigned cpu_present(void) {
         r.leaf7_ebx = b;
         if (r.leaf7_eax >= 1) {
             __cpuid_count(7, 1, a, b, c, d);
+            r.leaf7_1_eax = a;
             r.leaf7_1_edx = d;
         }
     }

@@ -11,7 +11,7 @@ os.makedirs(work + "/config", exist_ok=True)
 L = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 made = subprocess.run(L + [make_synth, work], capture_output=True, text=True, check=True).stdout.split()
 q4, mtp = made[0], made[2]
-base = {"n_ctx": 512, "n_ubatch": 16, "expert_cache_bytes": 64 << 20, "n_threads": 2, "mtp": 0, "draft_max": 0, "gpu": 0, "dump_attn": 0, "arch_override": 0, "start_cache_bytes": 0, "fixed_cache": 1}
+base = {"n_ctx": 512, "n_ubatch": 16, "expert_cache_bytes": 64 << 20, "n_threads": 2, "mtp": 0, "draft_max": 0, "gpu": 0, "dump_attn": 0, "arch_override": 0, "start_cache_bytes": 0, "fixed_cache": 1, "cpus_set": 1, "n_cpus": 2, "no_pin": 0}
 ONE = ["--chat", "-p", "hello", "-n", "1", "--temp", "0"]
 # (name, model, device flag, other flags, standard input, what differs from `base`)
 cases = [
@@ -24,6 +24,8 @@ cases = [
     ("interactive", q4, [], [], "/quit\n", {"gpu": 1, "start_cache_bytes": 1}),
     ("interactive-floor", q4, [], ["--idle-floor-mib", "5"], "/quit\n", {"gpu": 1, "start_cache_bytes": 5 << 20}),
     ("interactive-no-grow", q4, [], ["--grow-background", "off"], "/quit\n", {"gpu": 1}),
+    ("no-pin", q4, ["--cpu"], ONE + ["--no-pin"], None, {"no_pin": 1}),
+    ("cpus-list", q4, ["--cpu"], ONE + ["--cpus", "0-1"], None, {"cpus_set": 1, "n_cpus": 2}),
 ]
 bad = []
 for name, model, device, extra, stdin, differs in cases:

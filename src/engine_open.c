@@ -18,7 +18,28 @@ void engine_apply_machine_keys(engine_machine *m, const cfgvals *cv) {
     if (FREE(CK_DEVICE)) m->gpu = !strcmp(cv->v[CK_DEVICE].str, "gpu");
     if (FREE(CK_NGRAM_TABLE)) m->ngram_table = cv->v[CK_NGRAM_TABLE].str;
     if (FREE(CK_RESTORE_POINTS_MIB)) m->restore_points_mib = (int)cv->v[CK_RESTORE_POINTS_MIB].num;
+    if (FREE(CK_CPUS)) m->cpus = cv->v[CK_CPUS].str;
 #undef FREE
+}
+
+int engine_resolve_cpus(const char *cpus_spec, int is_gpu, int req_threads, int *out_cpus, int max_out, int *out_n_threads, char *err, size_t errsz) {
+    if (err && errsz) err[0] = 0;
+    pool_topo topo;
+    pool_discover_cpus(NULL, &topo);
+    if (cpus_spec) {
+        int parsed[POOL_MAX_CPUS];
+        int n_parsed = pool_parse_cpulist_or_all(cpus_spec, &topo, parsed, POOL_MAX_CPUS, err, errsz);
+        if (n_parsed <= 0) return -1;
+        int n = req_threads > 0 ? req_threads : n_parsed;
+        if (n > max_out) n = max_out;
+        for (int i = 0; i < n; i++) out_cpus[i] = parsed[i % n_parsed];
+        *out_n_threads = n;
+        return 0;
+    }
+    const int cap = is_gpu ? GPU_DEFAULT_THREADS : CPU_DEFAULT_THREADS;
+    int n = pool_default_cpus(&topo, is_gpu, req_threads, cap, out_cpus, max_out);
+    *out_n_threads = n;
+    return 0;
 }
 
 gguf *engine_open_gguf(gguf *first, const char *path, const char **ngram_table, int table_given) {
@@ -82,8 +103,8 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
     }
     gguf *first = gguf_open_first(path);
     engine_machine mc = {.n_ctx = o->n_ctx ? o->n_ctx : 32768, .n_ubatch = o->n_ubatch ? o->n_ubatch : 2048, .n_threads = o->n_threads ? o->n_threads : -1, .gpu = o->device_from_config ? 1 : o->gpu,
-                         .ngram_table = o->ngram_table, .restore_points_mib = o->restore_points_mib > 0 ? o->restore_points_mib : o->restore_points_mib < 0 ? 0 : RESTORE_POINTS_MIB_DEFAULT};
-    mc.mgiven = (o->restore_points_mib ? 1u << CK_RESTORE_POINTS_MIB : 0) | (o->n_ctx ? 1u << CK_CTX : 0) | (o->n_ubatch ? 1u << CK_BATCH : 0) | (o->n_threads ? 1u << CK_THREADS : 0) | (o->device_from_config ? 0 : 1u << CK_DEVICE) | (o->ngram_table ? 1u << CK_NGRAM_TABLE : 0);
+                         .ngram_table = o->ngram_table, .restore_points_mib = o->restore_points_mib > 0 ? o->restore_points_mib : o->restore_points_mib < 0 ? 0 : RESTORE_POINTS_MIB_DEFAULT, .cpus = o->cpus};
+    mc.mgiven = (o->restore_points_mib ? 1u << CK_RESTORE_POINTS_MIB : 0) | (o->n_ctx ? 1u << CK_CTX : 0) | (o->n_ubatch ? 1u << CK_BATCH : 0) | (o->n_threads ? 1u << CK_THREADS : 0) | (o->device_from_config ? 0 : 1u << CK_DEVICE) | (o->ngram_table ? 1u << CK_NGRAM_TABLE : 0) | (o->cpus ? 1u << CK_CPUS : 0);
     if (cfg_file) { // the [model NAME] sections apply once the GGUF says which model this is
         char names[3][512];
         const int n_names = profile_model_names(first, names);
@@ -93,7 +114,15 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
     }
     const char *table = mc.ngram_table;
     gguf *g = engine_open_gguf(first, path, &table, (mc.mgiven & (1u << CK_NGRAM_TABLE)) != 0);
-    if (mc.n_threads < 0) mc.n_threads = mc.gpu && gpu_backend_present() ? GPU_DEFAULT_THREADS : CPU_DEFAULT_THREADS;
+    int cpu_list[POOL_MAX_CPUS], n_cpus = 0;
+    if (engine_resolve_cpus(mc.cpus, mc.gpu && gpu_backend_present(), mc.n_threads, cpu_list, POOL_MAX_CPUS, &n_cpus, err, errsz)) {
+        gguf_close(g);
+        profile_free(cfg_file);
+        cfgvals_free(&cv);
+        free(model_copy);
+        return -1;
+    }
+    mc.n_threads = n_cpus;
     settings st;
     if (profile_resolve_default(g, o->preset, cfg_file ? &cv : NULL, &st, err, errsz)) {
         gguf_close(g);
@@ -140,7 +169,13 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
     }
     model_params mp = {.n_ctx = mc.n_ctx, .n_ubatch = mc.n_ubatch, .expert_cache_bytes = mem_target > 0 ? cache_cfg : cache_cfg > points ? cache_cfg - points : 0, .n_threads = mc.n_threads, .mtp = draft_max > 0,
                        .draft_max = draft_max, .gpu = mc.gpu, .fixed_cache = mem_target <= 0,
-                       .start_cache_bytes = o->interactive && mc.gpu && grow_bg != 0 ? (idle_floor ? idle_floor : 1) : 0};
+                       .start_cache_bytes = o->interactive && mc.gpu && grow_bg != 0 ? (idle_floor ? idle_floor : 1) : 0,
+                       .cpus = cpu_list, .n_cpus = n_cpus, .no_pin = o->no_pin};
+    {
+        char cbuf[512];
+        pool_format_cpulist(cpu_list, n_cpus, cbuf, sizeof cbuf);
+        fprintf(stderr, "sluice: cpus %s (%s)\n", cbuf, o->no_pin ? "unpinned" : "pinned");
+    }
     model *m = model_load(path, g, &mp);
     r->g = g;
     r->st = st;
@@ -152,6 +187,9 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
     r->n_ctx = mc.n_ctx;
     r->n_ubatch = mc.n_ubatch;
     r->n_threads = mc.n_threads;
+    memcpy(r->cpu_list, cpu_list, (size_t)n_cpus * sizeof *cpu_list);
+    r->n_cpus = n_cpus;
+    r->no_pin = o->no_pin;
     r->gpu = mc.gpu;
     r->draft_max = draft_max;
     r->restore_points_mib = mc.restore_points_mib;

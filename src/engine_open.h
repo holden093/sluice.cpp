@@ -4,6 +4,7 @@
 // two cannot resolve a setting differently.
 #include "gguf.h"
 #include "model.h"
+#include "pool.h"
 #include "profile.h"
 #include "tokenizer.h"
 
@@ -18,8 +19,13 @@ typedef struct {
     const char *ngram_table;
     unsigned mgiven;
     int restore_points_mib; // the bytes budget of the engine's restore points (config key restore_points_mib, default RESTORE_POINTS_MIB_DEFAULT); only the serving engine uses it
+    const char *cpus;       // --cpus or config key `cpus` (NULL: discovered defaults)
 } engine_machine;
 void engine_apply_machine_keys(engine_machine *m, const cfgvals *cv);
+
+// Resolves the CPU list and thread count from cpus_spec (--cpus / config `cpus`), is_gpu, and req_threads (-t / config `threads`, <= 0 for default).
+// Returns 0 on success, or -1 with an error message in err.
+int engine_resolve_cpus(const char *cpus_spec, int is_gpu, int req_threads, int *out_cpus, int max_out, int *out_n_threads, char *err, size_t errsz);
 
 // The model's GGUF with its n-gram table: `first` (gguf_open_first of `path`) says which model this is; it is closed here. *ngram_table is the table file of a flag or of the config
 // (NULL for none); table_given is nonzero when a FLAG gave it (a model without an n-gram table is then an error, else the line is ignored with a note and *ngram_table is cleared).
@@ -38,6 +44,8 @@ typedef struct {
     unsigned given;           // bits of PK_TEMP .. PK_THINK: the flags given, with their values in flag[]
     double flag[PK_N_NUM];
     int n_ctx, n_ubatch, n_threads; // 0: the command line's defaults (32768, 2048, CPU_DEFAULT_THREADS or GPU_DEFAULT_THREADS)
+    const char *cpus;               // --cpus LIST|all
+    int no_pin;                     // --no-pin
     int gpu;                  // decode on the GPU where the build has one (the command line's default); 0 is --cpu
     int device_from_config;   // no --cpu/--gpu was given: the config key `device` decides, else the GPU (gpu is then ignored)
     int restore_points_mib;   // the budget of the restore points in MiB; 0: not given (the config key restore_points_mib, else RESTORE_POINTS_MIB_DEFAULT); -1: given as 0 (no points)
@@ -59,6 +67,9 @@ typedef struct {
     cfgvals cv;
     char *model_copy;
     int n_ctx, n_ubatch, n_threads, gpu, draft_max;
+    int cpu_list[POOL_MAX_CPUS];
+    int n_cpus;
+    int no_pin;
     int restore_points_mib;   // as resolved: the flag, else the config key, else the default; 0 means no restore points
     // Without the memory governor the expert cache and the restore points share the configured cache size: the cache is loaded with cache_mib - restore_points_mib. With it the cache's
     // most is the target and the governor counts the points in the process memory.

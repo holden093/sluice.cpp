@@ -27,7 +27,7 @@ set(SLUICE_DEVICE_PROGRAMS
 set(SLUICE_HOST_PROGRAMS
     test_expert_cache test_memlock test_miss_path test_expert_visits test_sampler test_sampler_penalty test_profile test_arch test_pretok
     test_draft_ops test_idle_release test_state test_cache_compat test_governor test_governor_script test_preload test_cgroup_escape
-    test_kernels test_tools test_kernel_sets test_rollback test_prompt_cache test_term_ui test_draft_ctl
+    test_kernels test_tools test_kernel_sets test_rollback test_prompt_cache test_term_ui test_draft_ctl test_pool_topo
     test_q4_types test_q4_layers test_q4_ops test_q4_ple test_q4_idx test_q4_draft_ops test_iq_low test_tok_q4 test_chat_render
     io_probe make_synth chat_turns measure_tokenize_mem test_engine_contract_real test_chat_parity test_api_real_main)
 

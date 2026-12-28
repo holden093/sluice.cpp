@@ -668,6 +668,9 @@ include(cmake/lp_hash.cmake)
 # LP-B3: the long prompts on the GPU, by default (cmake/lp_b3.cmake).
 include(cmake/lp_b3.cmake)
 
+# Portable CPU discovery and pinning tests (cmake/portable_cpu.cmake).
+include(cmake/portable_cpu.cmake)
+
 # The CPU check at the start of the programs and its tests (cmake/cpu_check.cmake).
 include(cmake/cpu_check.cmake)
 

@@ -26,6 +26,8 @@ static const char usage_text[] =
     "  -c N                        context size in tokens (default 32768)\n"
     "  -b N                        prompt batch size (default 2048)\n"
     "  -t N                        threads of the CPU pool\n"
+    "      --cpus LIST|all         CPUs for the worker pool (e.g. 0-3,6,8-9 or all physical cores; config key cpus)\n"
+    "      --no-pin                do not pin worker threads to specific CPUs\n"
     "      --cpu                   decode on the CPU\n"
     "      --gpu                   decode on the GPU (the default, where the build has one)\n"
     "      --ngram-table FILE      Qwen4: the n-gram table file\n"
@@ -107,6 +109,7 @@ int main(int argc, char **argv) {
         if (!strcmp(k, "--no-config")) { opt.open.no_config = 1; continue; }
         if (!strcmp(k, "--cpu")) { opt.open.gpu = 0; opt.open.device_from_config = 0; continue; }
         if (!strcmp(k, "--gpu")) { opt.open.gpu = 1; opt.open.device_from_config = 0; continue; }
+        if (!strcmp(k, "--no-pin")) { opt.open.no_pin = 1; continue; }
         if (!strcmp(k, "--allow-open-bind")) { cfg.allow_open_bind = 1; continue; }
         if (i + 1 >= argc) die("%s is not an option, or it needs a value (--help)", k);
         const char *v = argv[++i];
@@ -116,6 +119,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(k, "-c")) opt.open.n_ctx = (int)number(k, v, 1, INT_MAX);
         else if (!strcmp(k, "-b")) opt.open.n_ubatch = (int)number(k, v, 1, INT_MAX);
         else if (!strcmp(k, "-t")) opt.open.n_threads = (int)number(k, v, 1, INT_MAX);
+        else if (!strcmp(k, "--cpus")) opt.open.cpus = v;
         else if (!strcmp(k, "--ngram-table")) opt.open.ngram_table = v;
         else if (!strcmp(k, "--cache-mib")) { opt.open.flag[PK_CACHE_MIB] = (double)number(k, v, 0, 1 << 30); opt.open.given |= 1u << PK_CACHE_MIB; }
         else if (!strcmp(k, "--draft-max")) { opt.open.flag[PK_DRAFT_MAX] = (double)number(k, v, 0, INT_MAX); opt.open.given |= 1u << PK_DRAFT_MAX; }

@@ -173,6 +173,18 @@ void quant_input(uint32_t weight_type, const float *x, void *out, int n) {
 
 static float dot_f32(int n, const void *row, const void *input) { return vec_dot(n, row, input); }
 
+static inline __m256i dp_i8_i8(__m256i acc, __m256i a, __m256i b) {
+#if defined(__AVXVNNIINT8__)
+    return _mm256_dpbssd_epi32(acc, a, b);
+#elif defined(__AVXVNNI__)
+    const __m256i bias = _mm256_set1_epi8((char)0x80);
+    return _mm256_sub_epi32(_mm256_dpbusd_epi32(acc, _mm256_xor_si256(a, bias), b),
+                            _mm256_dpbusd_epi32(_mm256_setzero_si256(), bias, b));
+#else
+#error "AVX-VNNI or AVX-VNNI-INT8 is required"
+#endif
+}
+
 static float dot_q8_0(int n, const void *row, const void *input) {
     const block_q8_0 *x = row, *y = input;
     int nb = n / 32;
@@ -181,7 +193,7 @@ static float dot_q8_0(int n, const void *row, const void *input) {
         const __m256 d = _mm256_set1_ps(fp16_to_f32(x[i].d) * fp16_to_f32(y[i].d));
         __m256i qx = _mm256_loadu_si256((const __m256i *)x[i].qs);
         __m256i qy = _mm256_loadu_si256((const __m256i *)y[i].qs);
-        __m256i s = _mm256_dpbssd_epi32(_mm256_setzero_si256(), qx, qy);
+        __m256i s = dp_i8_i8(_mm256_setzero_si256(), qx, qy);
         acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s), acc);
     }
     return hsum8(acc);
@@ -362,7 +374,7 @@ static void dot4_q8_0(int n, const void *row, const void *const *inputs, float *
         for (int j = 0; j < 4; j++) {
             const __m256 d = _mm256_set1_ps(dx * fp16_to_f32(y[j][i].d));
             const __m256i qy = _mm256_loadu_si256((const __m256i *)y[j][i].qs);
-            const __m256i s = _mm256_dpbssd_epi32(_mm256_setzero_si256(), qx, qy);
+            const __m256i s = dp_i8_i8(_mm256_setzero_si256(), qx, qy);
             acc[j] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(s), acc[j]);
         }
     }
@@ -564,7 +576,7 @@ static inline __attribute__((always_inline)) void low_dot(uint32_t type, size_t 
             const __m256i s = _mm256_setr_epi32(s0, s0, s0, s0, s1, s1, s1, s1);
             for (int j = 0; j < n_in; j++) {
                 const int8_t *q8 = ((const block_q8_k *)inputs[j])[i].qs + 32 * g;
-                const __m256i p = _mm256_dpbssd_epi32(_mm256_setzero_si256(), w, _mm256_loadu_si256((const __m256i *)q8));
+                const __m256i p = dp_i8_i8(_mm256_setzero_si256(), w, _mm256_loadu_si256((const __m256i *)q8));
                 sum[j] = _mm256_add_epi32(sum[j], _mm256_mullo_epi32(p, s));
             }
         }
