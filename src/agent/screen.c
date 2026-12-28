@@ -1209,18 +1209,30 @@ char *view_frame(view *v, int width, int height, size_t *len) {
     if (cursor_row >= box_height) box_top = cursor_row - box_height + 1;
 
     const int pane = height - top_rows - 1 - (int)box_height - 1;
-    v->pane_height = pane;
+    // Inline autocomplete popup sits at the bottom of the conversation pane (above the rule), keeping header/input steady.
+    int ac_rows = 0;
+    size_t ac_from = 0;
+    if (v->ac_items && v->ac_n && pane >= 2) {
+        ac_rows = (int)(v->ac_n < AC_MAX_SHOW ? v->ac_n : AC_MAX_SHOW);
+        if (ac_rows > pane - 1) ac_rows = pane - 1;
+        if (ac_rows > 0) {
+            const size_t sel = v->ac_sel < v->ac_n ? v->ac_sel : 0;
+            if (sel >= (size_t)ac_rows) ac_from = sel - (size_t)ac_rows + 1;
+        }
+    }
+    const int conv_pane = pane - ac_rows;
+    v->pane_height = conv_pane;
     long *shown = realloc(v->shown, (size_t)(pane > 0 ? pane : 1) * sizeof *shown);
     if (shown) v->shown = shown;
-    v->shown_n = shown ? pane : 0;
-    const long total = total_rows(v, inner), max = total > pane ? total - pane : 0;
+    v->shown_n = shown ? conv_pane : 0;
+    const long total = total_rows(v, inner), max = total > conv_pane ? total - conv_pane : 0;
     if (v->follow || v->top > max) v->top = max;
     long first = 0;  // of the entry at hand, among all rows
     int row = 0;
-    for (size_t i = 0; i < v->n && row < pane; i++) {
+    for (size_t i = 0; i < v->n && row < conv_pane; i++) {
         const int gap = gap_before(v, i);
-        const rows *r = entry_rows(&v->e[i], inner, pane);
-        for (long k = 0; k < gap + (long)r->n && row < pane; k++) {
+        const rows *r = entry_rows(&v->e[i], inner, conv_pane);
+        for (long k = 0; k < gap + (long)r->n && row < conv_pane; k++) {
             if (first + k < v->top) continue;
             at_row(&f, top_rows + 1 + row, R_TEXT, margin);
             if (k >= gap) add_s(&f, r->p[k - gap]);
@@ -1230,16 +1242,56 @@ char *view_frame(view *v, int width, int height, size_t *len) {
         }
         first += gap + (long)r->n;
     }
-    for (; row < pane; row++) {
+    for (; row < conv_pane; row++) {
         at_row(&f, top_rows + 1 + row, R_TEXT, margin);
         if (row < v->shown_n) v->shown[row] = -1;
+    }
+    // Render autocomplete popup rows right above the rule.
+    if (ac_rows > 0) {
+        int max_lbl = 10;
+        for (int r = 0; r < ac_rows; r++) {
+            const int cw = cells_in(v->ac_items[ac_from + (size_t)r].label);
+            if (cw > max_lbl) max_lbl = cw;
+        }
+        if (max_lbl > inner / 2) max_lbl = inner / 2;
+        for (int r = 0; r < ac_rows; r++) {
+            const size_t idx = ac_from + (size_t)r;
+            const int selected = idx == v->ac_sel;
+            const ac_view_item *it = &v->ac_items[idx];
+            at_row(&f, top_rows + 1 + conv_pane + r, selected ? R_CARD : R_TEXT, margin);
+            const int lstyle = selected ? (current.colour ? BOLD | ROLE(R_CARD_ACCENT) : BOLD | REVERSE) : ROLE(R_ACCENT);
+            const int dstyle = selected ? (current.colour ? ROLE(R_CARD) : REVERSE) : ROLE(R_SECOND);
+            put_style(&f, lstyle);
+            add_s(&f, selected ? G(G_PROMPT) : " ");
+            add_s(&f, " ");
+            put_cut(&f, it->label, max_lbl, lstyle, 0);
+            const int lw = cells_in(it->label);
+            for (int pad = lw; pad < max_lbl; pad++) { put_style(&f, lstyle); add_s(&f, " "); }
+            const int desc_room = inner - 2 - max_lbl - 2;
+            if (desc_room > 4 && it->desc && *it->desc) {
+                put_style(&f, dstyle);
+                add_s(&f, "  ");
+                put_cut(&f, it->desc, desc_room, dstyle, 0);
+            }
+            if (selected && current.colour) {
+                put_style(&f, ROLE(R_CARD));
+            }
+        }
     }
 
     at_row(&f, top_rows + 1 + pane, R_TEXT, margin);
     put_style(&f, ROLE(R_BORDER));
-    char below[48] = "";
-    if (!v->follow) snprintf(below, sizeof below, " %ld rows below (End) ", total - v->top - pane);
-    for (int i = 0; i < inner - (int)strlen(below); i++) add_s(&f, G(G_RULE));
+    char below[96] = "";
+    if (!v->follow && box.n > 1)
+        snprintf(below, sizeof below, " %ld lines %s %ld rows below (End) ", (long)box.n, G(G_DOT), total - v->top - conv_pane);
+    else if (!v->follow)
+        snprintf(below, sizeof below, " %ld rows below (End) ", total - v->top - conv_pane);
+    else if (box.n > 1)
+        snprintf(below, sizeof below, " %ld lines ", (long)box.n);
+    const int below_cells = cells_in(below);
+    if (below_cells > inner) below[0] = 0;
+    const int rule_n = inner - (below[0] ? below_cells : 0);
+    for (int i = 0; i < rule_n; i++) add_s(&f, G(G_RULE));
     put_style(&f, ROLE(R_SECOND));
     add_s(&f, below);
     for (long i = 0; i < box_height; i++) {

@@ -205,11 +205,50 @@ static void test_bidi(void) {
     }
 }
 
+static term_key_kind decode_bytes(const char *s, size_t n, term_key *k) {
+    term_discard((size_t)-1);
+    term_unread(s, n);
+    return term_key_decode(k);
+}
+
+static void test_keys(void) {
+    term_key k;
+    CHECK(decode_bytes("\t", 1, &k) == TK_TAB);
+    CHECK(decode_bytes("\x1b[Z", 3, &k) == TK_SHIFT_TAB);
+    CHECK(decode_bytes("\x01", 1, &k) == TK_CTRL_A);
+    CHECK(decode_bytes("\x05", 1, &k) == TK_CTRL_E);
+    CHECK(decode_bytes("\x17", 1, &k) == TK_CTRL_W);
+    CHECK(decode_bytes("\x15", 1, &k) == TK_CTRL_U && TK_CTRL_U == TK_KILL);
+    CHECK(decode_bytes("\x19", 1, &k) == TK_CTRL_Y);
+    CHECK(decode_bytes("\x1a", 1, &k) == TK_CTRL_Z);
+    CHECK(decode_bytes("\x1b[1;5D", 6, &k) == TK_CTRL_LEFT);
+    CHECK(decode_bytes("\x1b[1;5C", 6, &k) == TK_CTRL_RIGHT);
+    CHECK(decode_bytes("\x1b[5D", 4, &k) == TK_CTRL_LEFT);
+    CHECK(decode_bytes("\x1b[5C", 4, &k) == TK_CTRL_RIGHT);
+    CHECK(decode_bytes("\x1b[1;3D", 6, &k) == TK_ALT_LEFT);
+    CHECK(decode_bytes("\x1b[1;3C", 6, &k) == TK_ALT_RIGHT);
+    CHECK(decode_bytes("\x1b" "b", 2, &k) == TK_ALT_B);
+    CHECK(decode_bytes("\x1b" "f", 2, &k) == TK_ALT_F);
+    CHECK(decode_bytes("\x1b" "d", 2, &k) == TK_ALT_D);
+    CHECK(decode_bytes("\x1b\x7f", 2, &k) == TK_ALT_BACKSPACE);
+    CHECK(decode_bytes("\x1b\x08", 2, &k) == TK_ALT_BACKSPACE);
+    // Existing keys preserved.
+    CHECK(decode_bytes("\x14", 1, &k) == TK_CTRL_T);
+    CHECK(decode_bytes("\x12", 1, &k) == TK_CTRL_R);
+    CHECK(decode_bytes("\x03", 1, &k) == TK_CTRL_C);
+    CHECK(decode_bytes("\x04", 1, &k) == TK_CTRL_D);
+    // ESC + Ctrl-C cancels ESC and leaves Ctrl-C queued.
+    CHECK(decode_bytes("\x1b\x03", 2, &k) == TK_NONE);
+    CHECK(term_key_decode(&k) == TK_CTRL_C);
+    term_discard((size_t)-1);
+}
+
 int main(void) {
     test_clean();
     test_bar();
     test_tool_lines();
     test_bidi();
+    test_keys();
     if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     puts("test_term_ui: PASS");
     return 0;

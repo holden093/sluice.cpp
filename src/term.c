@@ -764,11 +764,13 @@ term_key_kind term_key_decode(term_key *k) {
                 if (par[0] == '<' && sscanf(par + 1, "%d;%d;%d", &b, &x, &y) == 3) { k->mb = b; k->mx = x; k->my = y; k->mrel = fin == 'm'; return TK_MOUSE; }
                 return TK_NONE;
             }
-            const int ctrl = strstr(par, ";5") != NULL;
+            const int ctrl = strstr(par, ";5") != NULL || !strcmp(par, "5");
+            const int alt = strstr(par, ";3") != NULL || !strcmp(par, "3");
             if (fin == 'A') return TK_UP;
             if (fin == 'B') return TK_DOWN;
-            if (fin == 'C') return TK_RIGHT;
-            if (fin == 'D') return TK_LEFT;
+            if (fin == 'C') return ctrl ? TK_CTRL_RIGHT : alt ? TK_ALT_RIGHT : TK_RIGHT;
+            if (fin == 'D') return ctrl ? TK_CTRL_LEFT : alt ? TK_ALT_LEFT : TK_LEFT;
+            if (fin == 'Z') return TK_SHIFT_TAB;
             if (fin == 'H') return ctrl ? TK_CTRL_HOME : TK_HOME;
             if (fin == 'F') return ctrl ? TK_CTRL_END : TK_END;
             if (fin == '~') {
@@ -792,21 +794,31 @@ term_key_kind term_key_decode(term_key *k) {
             return fin == 'H' ? TK_HOME : fin == 'F' ? TK_END : fin == 'P' ? TK_F1 : TK_NONE;
         }
         const int nl = p[1] == '\r' || p[1] == '\n';
+        if (p[1] == 0x7f || p[1] == 0x08) { ibuf_eat(2); return TK_ALT_BACKSPACE; }
         if (p[1] < 0x20 && !nl) { ibuf_eat(1); return TK_NONE; } // ESC before another C0 byte (Ctrl-C, ESC): a plain Escape, the byte is read as itself next
-        ibuf_eat(2); // Alt-Enter is a newline, any other Alt-key is ignored
-        return nl ? TK_NEWLINE : TK_NONE;
+        const unsigned char a = p[1];
+        ibuf_eat(2); // Alt-Enter is a newline, Alt+b/f/d navigate/delete words, any other Alt-key is ignored
+        if (nl) return TK_NEWLINE;
+        if (a == 'b') return TK_ALT_B;
+        if (a == 'f') return TK_ALT_F;
+        if (a == 'd') return TK_ALT_D;
+        return TK_NONE;
     }
     term_key_kind ctl = TK_NONE;
     switch (c) {
+    case '\t': ctl = TK_TAB; break;
     case '\r': ctl = TK_ENTER; break;
     case '\n': ctl = TK_NEWLINE; break;
     case 0x03: ctl = TK_CTRL_C; break;
     case 0x04: ctl = TK_CTRL_D; break;
-    case 0x01: ctl = TK_HOME; break;
-    case 0x05: ctl = TK_END; break;
+    case 0x01: ctl = TK_CTRL_A; break;
+    case 0x05: ctl = TK_CTRL_E; break;
     case 0x02: ctl = TK_LEFT; break;
     case 0x06: ctl = TK_RIGHT; break;
     case 0x15: ctl = TK_KILL; break;
+    case 0x17: ctl = TK_CTRL_W; break;
+    case 0x19: ctl = TK_CTRL_Y; break;
+    case 0x1a: ctl = TK_CTRL_Z; break;
     case 0x0c: ctl = TK_REDRAW; break;
     case 0x14: ctl = TK_CTRL_T; break;
     case 0x10: ctl = TK_CTRL_P; break;
@@ -990,8 +1002,8 @@ static char *ed_read(const char *pr, int *status, int *plain_bs) {
                 break;
             case TK_RIGHT: if (cur < b.n) { cur++; redraw = 1; } break;
             case TK_LEFT: if (cur > 0) { cur--; redraw = 1; } break;
-            case TK_HOME: case TK_CTRL_HOME: cur = 0; redraw = 1; break;
-            case TK_END: case TK_CTRL_END: cur = b.n; redraw = 1; break;
+            case TK_HOME: case TK_CTRL_HOME: case TK_CTRL_A: cur = 0; redraw = 1; break;
+            case TK_END: case TK_CTRL_END: case TK_CTRL_E: cur = b.n; redraw = 1; break;
             case TK_DELETE: if (cur < b.n) { iv_del(&b, cur); redraw = 1; } break;
             case TK_PASTE_BEGIN: inpaste = 1; break;
             case TK_NEWLINE: iv_ins(&b, cur++, (item){'\n', -1, 0}); redraw = 1; break;

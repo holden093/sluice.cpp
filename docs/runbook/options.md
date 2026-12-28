@@ -128,6 +128,7 @@ This page lists every command-line option for `sluice`, `sluice-server`, and `sl
 | `--timeout SECONDS` | `600` | Give up after `SECONDS` with no bytes from the server. |
 | `--theme NAME` | `dark` (`SLUICE_AGENT_THEME`) | Terminal color theme: `dark`, `light`, or `auto`. |
 | `--ascii` | off (auto without UTF-8) | Draw the screen with ASCII characters only. |
-| `--no-mouse` | off | Do not capture mouse events so normal terminal text selection works. |
+| `--mouse` | off | Capture mouse wheel and clicks (hold Shift to select text). |
+| `--no-mouse` | on | Do not capture mouse events (default; normal terminal text selection works). |
 | `-h`, `--help` | none | Print usage text and exit. |
 | `--version` | none | Print `sluice-agent <version>` and exit. |

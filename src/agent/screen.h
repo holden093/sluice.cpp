@@ -67,6 +67,12 @@ typedef enum { ASK_EDIT, ASK_READ, ASK_UNDO, ASK_COMMAND, ASK_SYSTEM, ASK_ELEVAT
 #define CHANNEL_SYSTEM 2  // the system bus
 #define NET_OFF "network off: kernel lacks Landlock abstract-socket scope"
 #define CARD_WHY 300   // bytes of the model's reason shown on an approval card
+#define AC_MAX_SHOW 6  // max visible rows in the inline autocomplete popup
+
+typedef struct {
+    const char *label;
+    const char *desc;
+} ac_view_item;
 
 typedef struct {
     entry_kind kind;
@@ -117,6 +123,9 @@ typedef struct {
     const char *input;  // "" or UTF-8 with newlines
     size_t cursor;      // a byte offset into input
     const char *hint;  // items, one per line; those that do not fit are left out from the right
+    // inline autocomplete popup above the input box (optional)
+    const ac_view_item *ac_items;
+    size_t ac_n, ac_sel;
     // shown over everything while set: a diff or a list, from modal_top on
     const char *modal_title, *modal_text;
     long modal_top;

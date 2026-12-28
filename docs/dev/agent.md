@@ -32,7 +32,8 @@ Without `--once` the program shows the chat screen; standard input and output mu
 | `--record FILE` | With `--task`: the run record (JSON) is written to FILE by the program. FILE must be outside the project folder. |
 | `--task-time-limit SECONDS` | With `--task`: end the run after this long (exit status 6), 1 to 86400. |
 | `--project DIR` | The project folder of the chat screen. Default: the current folder. |
-| `--no-mouse` | The chat screen does not take the mouse. |
+| `--mouse` | The chat screen captures mouse wheel and clicks (hold Shift to select text). |
+| `--no-mouse` | Do not capture the mouse (the default, so normal terminal text selection works; kept for compatibility). |
 | `--theme NAME` | The chat screen's colours: `dark`, `light` or `auto`. Default: the environment variable `SLUICE_AGENT_THEME`, else `dark`. |
 | `--ascii` | The chat screen uses ASCII characters only. |
 | `--tool-rounds N` | The most rounds of tool calls in one turn of the chat screen, 1 to 1000. Default: the environment variable `SLUICE_AGENT_TOOL_ROUNDS`, else 20. |
@@ -88,6 +89,14 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 | Enter | Send. While a reply is coming, the text stays in the box. With an empty box: open or close the lowest tool card on the screen. |
 | Alt+Enter (or Ctrl+J) | A new line. A paste keeps its lines and sends nothing by itself. |
 | Up, Down | In an empty box: your earlier inputs to this project, also those of earlier runs (see Sessions and input history); a multi-line input comes back whole. Else: between the lines of the input. |
+| Tab / Shift+Tab | Accept or cycle inline autocomplete for `/command` (at column 0, including `/theme ` and `/copy ` arguments) or `@file` (project-relative paths, excluding `.git`, secret files, hidden files unless prefixed with `.`, and symlinks outside the project root). |
+| Ctrl+A / Ctrl+E | Start / end of line in the input box. |
+| Ctrl/Alt+Left, Alt+B | Move backward one word. |
+| Ctrl/Alt+Right, Alt+F | Move forward one word. |
+| Ctrl+W / Alt+Backspace | Delete the previous word into the kill ring. |
+| Alt+D | Delete the next word into the kill ring. |
+| Ctrl+U / Ctrl+Y | Kill to the start of the input into the kill ring / yank the most recent killed text. |
+| Ctrl+Z / Ctrl+_ | Undo the last edit in the input box (bounded undo stack). |
 | Ctrl+R | Search the earlier inputs, the newest first: type to narrow, Ctrl+R for the next older match, Enter to take the match into the box (a second Enter sends it), Esc to give the box back as it was. |
 | Ctrl+K | Open or close the status drawer under the header (see The status). It takes no other key: typing, the reply and the scrolling go on behind it. Not Ctrl+S or Ctrl+Q, which are the terminal's flow control. |
 | PgUp, PgDn | Scroll. |
@@ -96,13 +105,15 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 | Ctrl+T, Alt+t | The same without Esc. Esc and t typed with no pause between them are Alt+t. |
 | Ctrl+C | Stop the reply (the request is closed); with no reply coming, empty the box. |
 | Ctrl+D | With an empty box and no reply coming: leave. Otherwise: delete the character under the cursor (nothing in an empty box during a reply). The hint says `Ctrl+D quit` only when it does. |
+| `/help` | Show all slash commands and keybindings in a viewer (`q` or Esc closes). |
+| `/copy [N\|code]` | Copy the last assistant reply, entry `N` (1-based), or the last fenced code block (`/copy code`) to the terminal clipboard with OSC 52 (base64-encoded, up to 1 MiB). |
 | `/undo` | Take back the last change, after a confirmation (see Approval). |
 | `/output`, Ctrl+O | The output of a command over the whole screen: the lowest command card on the screen, else the last. `/` searches (ASCII text, either case; Enter, then n for the next, round to the first), q or Esc closes. |
 | `/changes`, Ctrl+G | The files changed and the commands run in this session, and (after `--resume`) the changes of the sessions before, marked `(earlier session)`, over the whole screen; `/` searches, q or Esc closes. |
 | `/sessions` | The saved sessions of this project: id, time, number of turns and the first line of the first prompt. `*` marks this one. |
 | `/compact` | Replace the older part of the conversation by a summary that the model writes (see Compacting; the program also does it by itself). |
 | `/quit` | Leave (typed and sent with Enter; during a reply, stop it first with Ctrl+C). |
-| Mouse | The wheel scrolls; a click on a thought line or a tool card shows or hides it. With the mouse taken, most terminals select text with Shift held. |
+| Mouse | Off by default so normal terminal click-and-drag text selection works. Pass `--mouse` to enable wheel scrolling and clicks on thought lines or tool cards (hold Shift to select text). |
 
 The end of the conversation is followed while you are there. Scrolled up, the view stays put as text arrives, and the rule above the input says how many rows are below.
 

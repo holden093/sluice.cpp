@@ -12,6 +12,7 @@
 
 #include "client.h"
 #include "compact.h"
+#include "complete.h"
 #include "history.h"
 #include "paths.h"
 #include "request.h"
@@ -30,6 +31,13 @@
 #define MAX_CALLS 64              // in one reply
 #define MAX_ARGUMENTS (1u << 20)  // of one call, in bytes
 #define MAX_NOTE 500              // of a reason typed for the model, in bytes
+#define UNDO_MAX 100              // bounded input undo snapshots
+#define KILL_MAX 16               // bounded kill-ring entries
+
+typedef struct {
+    char *text;
+    size_t len, cursor;
+} undo_snap;
 
 typedef struct {
     char *text;
@@ -41,6 +49,14 @@ typedef struct {
     view v;
     char *input;
     size_t len, cap, cursor;
+    undo_snap undo_stack[UNDO_MAX];
+    size_t n_undo;
+    int undo_typing;  // coalesces consecutive non-whitespace typing into one undo step
+    char *kill_ring[KILL_MAX];
+    size_t n_kill;
+    int last_was_kill;
+    ac_list ac;       // inline autocomplete popup (/command or @file)
+    int ac_dismissed; // Esc dismissed popup until next edit or cursor change
     input_history hist;
     int hist_said;  // the file of the input history cannot be written, and the user was told
     long asked;  // the entry of the card that asked for the call at hand, or -1
@@ -321,6 +337,32 @@ static void draw(ui *u) {
     char search[260];
     snprintf(search, sizeof search, "history search: %.160s%s\nEnter take it\nCtrl+R older\nEsc cancel", u->hs.query,
              u->hs.len && u->hs.match < 0 ? "  (no match)" : "");
+    char footer[512];
+    if (u->ac.kind != AC_NONE && u->ac.n) {
+        snprintf(footer, sizeof footer, "Tab/Enter accept\nUp/Down move\nEsc dismiss");
+    } else if (u->streaming) {
+        size_t at = (size_t)snprintf(footer, sizeof footer, "Ctrl+C stop");
+        if (u->v.speed_live >= 0 && at < sizeof footer)
+            at += (size_t)snprintf(footer + at, sizeof footer - at, "\n%.1f tok/s", u->v.speed_live);
+        if (u->v.context_used >= 0 && u->v.context_limit > 0 && at < sizeof footer)
+            at += (size_t)snprintf(footer + at, sizeof footer - at, "\n%lld%% ctx", u->v.context_used * 100 / u->v.context_limit);
+        if (at < sizeof footer)
+            snprintf(footer + at, sizeof footer - at, "\nPgUp/PgDn scroll\nCtrl+K status");
+    } else if (u->len) {
+        snprintf(footer, sizeof footer, "Enter send\nAlt+Enter newline\nTab complete\nCtrl+Z undo\nCtrl+K status");
+    } else {
+        size_t at = (size_t)snprintf(footer, sizeof footer, "Ctrl+D quit\nCtrl+T think\n/copy\n/help");
+        if (u->v.speed_live >= 0 && at < sizeof footer)
+            at += (size_t)snprintf(footer + at, sizeof footer - at, "\n%.1f tok/s", u->v.speed_live);
+        else if (u->v.speed >= 0 && at < sizeof footer)
+            at += (size_t)snprintf(footer + at, sizeof footer - at, "\n%.1f tok/s", u->v.speed);
+        if (u->v.context_used >= 0 && u->v.context_limit > 0 && at < sizeof footer)
+            at += (size_t)snprintf(footer + at, sizeof footer - at, "\n%lld%% ctx", u->v.context_used * 100 / u->v.context_limit);
+        if (u->v.thinking && *u->v.thinking && at < sizeof footer)
+            at += (size_t)snprintf(footer + at, sizeof footer - at, "\nthink %s", u->v.thinking);
+        if (u->v.model && *u->v.model && at < sizeof footer)
+            snprintf(footer + at, sizeof footer - at, "\n%.32s", u->v.model);
+    }
     u->v.hint = u->hs.on ? search
                 : u->modal && u->v.modal_plain ? viewer
                 : unread && now_ms() - u->gate.shown_at >= u->cfg->approval_delay_ms
@@ -329,16 +371,31 @@ static void draw(ui *u) {
                 : u->gate.open && now_ms() - u->gate.shown_at < u->cfg->approval_delay_ms
                     ? "Keys are ignored for a moment\nCtrl+C stop"
                 : u->gate.open ? "Waiting for your answer\nCtrl+C stop\nPgUp/PgDn scroll"
-                : u->streaming  ? "Ctrl+C stop\nPgUp/PgDn scroll\nCtrl+K status"
                 : u->browsing ? "t thinking\nany other key types\nPgUp/PgDn scroll"
-                : u->len      ? "Enter send\nAlt+Enter new line\nPgUp/PgDn scroll\nCtrl+K status"
-                              : "Ctrl+D quit\nEnter send\nAlt+Enter new line\nEsc t thinking\nPgUp/PgDn scroll\nCtrl+K status";
+                              : footer;
+    ac_view_item ac_items[AC_MAX_ITEMS];
+    if (!u->modal && !u->gate.open && !u->hs.on && u->ac.kind != AC_NONE && u->ac.n) {
+        for (size_t i = 0; i < u->ac.n; i++) {
+            ac_items[i].label = u->ac.items[i].label;
+            ac_items[i].desc = u->ac.items[i].desc;
+        }
+        u->v.ac_items = ac_items;
+        u->v.ac_n = u->ac.n;
+        u->v.ac_sel = u->ac.sel;
+    } else {
+        u->v.ac_items = NULL;
+        u->v.ac_n = 0;
+        u->v.ac_sel = 0;
+    }
     size_t len;
     const int seen = u->v.seen, missed = u->v.modal_missed;
     char *drawer = u->drawer ? drawer_text(u) : NULL;
     u->v.drawer = drawer;
     char *frame = view_frame(&u->v, width, height, &len);
     u->v.drawer = NULL;
+    u->v.ac_items = NULL;
+    u->v.ac_n = 0;
+    u->v.ac_sel = 0;
     free(drawer);
     if (frame) term_wr(frame, len);
     free(frame);
@@ -411,11 +468,200 @@ static size_t after(const ui *u, size_t at) {
 }
 
 static void erase(ui *u, size_t from, size_t to) {
-    if (!u->len) return;
+    if (!u->len || from >= to) return;
     memmove(u->input + from, u->input + to, u->len - to + 1);
     u->len -= to - from;
     u->cursor = from;
     u->recall = -1;
+}
+
+// ---- undo stack (bounded, pi-inspired)
+
+static void undo_free_all(ui *u) {
+    for (size_t i = 0; i < u->n_undo; i++) free(u->undo_stack[i].text);
+    u->n_undo = 0;
+}
+
+static void undo_push(ui *u) {
+    const char *cur = u->input ? u->input : "";
+    // Skip duplicate top snapshot.
+    if (u->n_undo) {
+        const undo_snap *top = &u->undo_stack[u->n_undo - 1];
+        if (top->len == u->len && top->cursor == u->cursor && !memcmp(top->text, cur, u->len)) return;
+    }
+    char *copy = malloc(u->len + 1);
+    if (!copy) return;
+    memcpy(copy, cur, u->len);
+    copy[u->len] = 0;
+    if (u->n_undo >= UNDO_MAX) {
+        free(u->undo_stack[0].text);
+        memmove(u->undo_stack, u->undo_stack + 1, (UNDO_MAX - 1) * sizeof *u->undo_stack);
+        u->n_undo--;
+    }
+    u->undo_stack[u->n_undo++] = (undo_snap){.text = copy, .len = u->len, .cursor = u->cursor};
+}
+
+static void undo_pop(ui *u) {
+    if (!u->n_undo) return;
+    undo_snap s = u->undo_stack[--u->n_undo];
+    set_input(u, s.text ? s.text : "");
+    u->cursor = s.cursor <= u->len ? s.cursor : u->len;
+    u->recall = -1;
+    u->undo_typing = 0;
+    u->last_was_kill = 0;
+    free(s.text);
+}
+
+// ---- kill ring (bounded, pi-inspired)
+
+static void kill_free_all(ui *u) {
+    for (size_t i = 0; i < u->n_kill; i++) free(u->kill_ring[i]);
+    u->n_kill = 0;
+}
+
+static void kill_push(ui *u, const char *text, size_t n, int prepend, int accumulate) {
+    if (!n) return;
+    if (accumulate && u->last_was_kill && u->n_kill) {
+        char *old = u->kill_ring[u->n_kill - 1];
+        const size_t olen = strlen(old);
+        char *merged = malloc(olen + n + 1);
+        if (merged) {
+            if (prepend) {
+                memcpy(merged, text, n);
+                memcpy(merged + n, old, olen + 1);
+            } else {
+                memcpy(merged, old, olen);
+                memcpy(merged + olen, text, n);
+                merged[olen + n] = 0;
+            }
+            free(old);
+            u->kill_ring[u->n_kill - 1] = merged;
+            u->last_was_kill = 1;
+            return;
+        }
+    }
+    char *copy = malloc(n + 1);
+    if (!copy) return;
+    memcpy(copy, text, n);
+    copy[n] = 0;
+    if (u->n_kill >= KILL_MAX) {
+        free(u->kill_ring[0]);
+        memmove(u->kill_ring, u->kill_ring + 1, (KILL_MAX - 1) * sizeof *u->kill_ring);
+        u->n_kill--;
+    }
+    u->kill_ring[u->n_kill++] = copy;
+    u->last_was_kill = 1;
+}
+
+static void kill_erase(ui *u, size_t from, size_t to, int prepend) {
+    if (!u->input || from >= to || to > u->len) return;
+    undo_push(u);
+    u->undo_typing = 0;
+    kill_push(u, u->input + from, to - from, prepend, 1);
+    erase(u, from, to);
+}
+
+static void yank(ui *u) {
+    if (!u->n_kill) return;
+    const char *top = u->kill_ring[u->n_kill - 1];
+    if (!top || !*top) return;
+    undo_push(u);
+    u->undo_typing = 0;
+    u->last_was_kill = 0;
+    insert(u, top, strlen(top));
+}
+
+// ---- word navigation (UTF-8 aware)
+
+static int char_class(const char *s, size_t n) {
+    if (!n) return 0;
+    const unsigned char c = (unsigned char)s[0];
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return 0; // whitespace
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80) return 1; // word
+    return 2; // punctuation
+}
+
+static size_t word_left(const ui *u, size_t at) {
+    if (!u->input || !at) return 0;
+    while (at > 0) {
+        const size_t p = before(u, at);
+        if (char_class(u->input + p, at - p) != 0) break;
+        at = p;
+    }
+    if (!at) return 0;
+    const size_t p0 = before(u, at);
+    const int cls = char_class(u->input + p0, at - p0);
+    at = p0;
+    while (at > 0) {
+        const size_t p = before(u, at);
+        if (char_class(u->input + p, at - p) != cls) break;
+        at = p;
+    }
+    return at;
+}
+
+static size_t word_right(const ui *u, size_t at) {
+    if (!u->input || at >= u->len) return u->len;
+    while (at < u->len) {
+        const size_t n = after(u, at);
+        if (char_class(u->input + at, n - at) != 0) break;
+        at = n;
+    }
+    if (at >= u->len) return u->len;
+    const size_t n0 = after(u, at);
+    const int cls = char_class(u->input + at, n0 - at);
+    at = n0;
+    while (at < u->len) {
+        const size_t n = after(u, at);
+        if (char_class(u->input + at, n - at) != cls) break;
+        at = n;
+    }
+    return at;
+}
+
+// ---- inline autocomplete
+
+static void ac_clear(ui *u) {
+    u->ac.kind = AC_NONE;
+    u->ac.n = 0;
+    u->ac.sel = 0;
+}
+
+static void ac_update(ui *u) {
+    if (u->ac_dismissed || u->gate.open || u->modal || u->hs.on || u->pasting) {
+        ac_clear(u);
+        return;
+    }
+    const size_t prev_sel = u->ac.sel;
+    const ac_kind prev_kind = u->ac.kind;
+    ac_compute(&u->ac, u->input ? u->input : "", u->len, u->cursor, agent_project());
+    if (u->ac.kind == prev_kind && prev_sel < u->ac.n) u->ac.sel = prev_sel;
+    else u->ac.sel = 0;
+}
+
+static void ac_accept(ui *u) {
+    if (u->ac.kind == AC_NONE || !u->ac.n) return;
+    const ac_entry *it = &u->ac.items[u->ac.sel < u->ac.n ? u->ac.sel : 0];
+    undo_push(u);
+    u->undo_typing = 0;
+    u->last_was_kill = 0;
+    erase(u, u->ac.start, u->ac.end);
+    insert(u, it->value, strlen(it->value));
+    u->ac_dismissed = 0;
+    if (it->is_dir)
+        ac_update(u);
+    else
+        ac_clear(u);
+}
+
+static int is_exact_slash_cmd(const char *s, size_t len) {
+    if (!len || s[0] != '/') return 0;
+    const size_t w = strcspn(s, " ");
+    size_t nc = 0;
+    const slash_cmd *cmds = agent_slash_cmds(&nc);
+    for (size_t i = 0; i < nc; i++)
+        if (strlen(cmds[i].name) == w && !strncmp(cmds[i].name, s, w)) return 1;
+    return 0;
 }
 
 static size_t line_start(const ui *u, size_t at) {
@@ -759,13 +1005,27 @@ static void note_key(ui *u, term_key_kind k, const term_key *tk) {
     case TK_CHAR:
         if (u->len < MAX_NOTE) insert_char(u, tk->cp);
         break;
+    case TK_TAB:
+        if (u->pasting && u->len < MAX_NOTE) insert(u, " ", 1);
+        break;
     case TK_BACKSPACE: erase(u, before(u, u->cursor), u->cursor); break;
     case TK_DELETE: erase(u, u->cursor, after(u, u->cursor)); break;
-    case TK_KILL: erase(u, 0, u->len); break;
+    case TK_CTRL_W:
+    case TK_ALT_BACKSPACE: erase(u, word_left(u, u->cursor), u->cursor); break;
+    case TK_ALT_D: erase(u, u->cursor, word_right(u, u->cursor)); break;
+    case TK_KILL: erase(u, 0, u->cursor); break;
     case TK_LEFT: u->cursor = before(u, u->cursor); break;
     case TK_RIGHT: u->cursor = after(u, u->cursor); break;
-    case TK_HOME: u->cursor = 0; break;
-    case TK_END: u->cursor = u->len; break;
+    case TK_CTRL_LEFT:
+    case TK_ALT_LEFT:
+    case TK_ALT_B: u->cursor = word_left(u, u->cursor); break;
+    case TK_CTRL_RIGHT:
+    case TK_ALT_RIGHT:
+    case TK_ALT_F: u->cursor = word_right(u, u->cursor); break;
+    case TK_HOME:
+    case TK_CTRL_A: u->cursor = 0; break;
+    case TK_END:
+    case TK_CTRL_E: u->cursor = u->len; break;
     case TK_ENTER:
         if (u->pasting) {  // a line end inside a paste
             insert(u, " ", 1);
@@ -841,13 +1101,19 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
         else viewer_key(u, k, tk);
         return;
     }
-    if (u->pasting) {  // everything between the paste marks is text
-        if (k == TK_PASTE_END)
+    if (u->pasting) {  // everything between the paste marks is text (never runs commands or triggers keys)
+        if (k == TK_PASTE_END) {
             u->pasting = 0;
-        else if (k == TK_CHAR)
+            u->undo_typing = 0;
+            u->last_was_kill = 0;
+            ac_clear(u);
+        } else if (k == TK_CHAR) {
             insert_char(u, tk->cp);
-        else if (k == TK_ENTER || (k == TK_NEWLINE && u->pasting == 1))
+        } else if (k == TK_TAB) {
+            insert(u, "\t", 1);
+        } else if (k == TK_ENTER || (k == TK_NEWLINE && u->pasting == 1)) {
             insert(u, "\n", 1);
+        }
         u->pasting = u->pasting ? (k == TK_ENTER ? 2 : 1) : 0;  // 2: after a CR, whose LF is the same line end
         return;
     }
@@ -862,52 +1128,222 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
     // browsing lasts while one scrolls; anything else goes back to typing
     if (k != TK_PGUP && k != TK_PGDN && k != TK_HOME && k != TK_END && k != TK_NONE) u->browsing = 0;
     const int page = u->v.pane_height > 2 ? u->v.pane_height - 1 : 1;
+    // Inline autocomplete popup navigation when active.
+    if (u->ac.kind != AC_NONE && u->ac.n) {
+        if (k == TK_TAB) {
+            ac_accept(u);
+            return;
+        }
+        if (k == TK_SHIFT_TAB || k == TK_UP) {
+            u->ac.sel = u->ac.sel ? u->ac.sel - 1 : u->ac.n - 1;
+            return;
+        }
+        if (k == TK_DOWN) {
+            u->ac.sel = (u->ac.sel + 1) % u->ac.n;
+            return;
+        }
+        if (k == TK_ENTER) {
+            if (u->ac.kind == AC_FILE || (u->ac.kind == AC_SLASH && !is_exact_slash_cmd(u->input, u->len))) {
+                ac_accept(u);
+                return;
+            }
+            ac_clear(u);
+            send_message(u);
+            return;
+        }
+    }
     switch (k) {
-    case TK_CHAR: insert_char(u, tk->cp); break;
-    case TK_PASTE_BEGIN: u->pasting = 1; break;
-    case TK_NEWLINE: insert(u, "\n", 1); break;
+    case TK_CHAR: {
+        const int is_ws = tk->cp == ' ' || tk->cp == '\t';
+        if (!u->undo_typing || is_ws) undo_push(u);
+        u->undo_typing = !is_ws;
+        u->last_was_kill = 0;
+        u->ac_dismissed = 0;
+        insert_char(u, tk->cp);
+        ac_update(u);
+        break;
+    }
+    case TK_TAB:
+        u->ac_dismissed = 0;
+        ac_update(u);
+        if (u->ac.kind != AC_NONE && u->ac.n) ac_accept(u);
+        break;
+    case TK_PASTE_BEGIN:
+        undo_push(u);
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        u->ac_dismissed = 0;
+        ac_clear(u);
+        u->pasting = 1;
+        break;
+    case TK_NEWLINE:
+        undo_push(u);
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        u->ac_dismissed = 0;
+        insert(u, "\n", 1);
+        ac_update(u);
+        break;
     case TK_ENTER:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        ac_clear(u);
         if (u->len)
             send_message(u);
         else
             toggle_card(u);
         break;
-    case TK_BACKSPACE: erase(u, before(u, u->cursor), u->cursor); break;
-    case TK_DELETE: erase(u, u->cursor, after(u, u->cursor)); break;
-    case TK_KILL: erase(u, 0, u->len); break;
-    case TK_LEFT: u->cursor = before(u, u->cursor); break;
-    case TK_RIGHT: u->cursor = after(u, u->cursor); break;
-    case TK_UP: up_down(u, 1); break;
-    case TK_DOWN: up_down(u, 0); break;
+    case TK_BACKSPACE:
+        if (u->cursor > 0) {
+            undo_push(u);
+            u->undo_typing = 0;
+            u->last_was_kill = 0;
+            u->ac_dismissed = 0;
+            erase(u, before(u, u->cursor), u->cursor);
+            ac_update(u);
+        }
+        break;
+    case TK_DELETE:
+        if (u->cursor < u->len) {
+            undo_push(u);
+            u->undo_typing = 0;
+            u->last_was_kill = 0;
+            u->ac_dismissed = 0;
+            erase(u, u->cursor, after(u, u->cursor));
+            ac_update(u);
+        }
+        break;
+    case TK_CTRL_W:
+    case TK_ALT_BACKSPACE:
+        kill_erase(u, word_left(u, u->cursor), u->cursor, 1);
+        u->ac_dismissed = 0;
+        ac_update(u);
+        break;
+    case TK_ALT_D:
+        kill_erase(u, u->cursor, word_right(u, u->cursor), 0);
+        u->ac_dismissed = 0;
+        ac_update(u);
+        break;
+    case TK_KILL:
+        kill_erase(u, 0, u->cursor, 1);
+        u->ac_dismissed = 0;
+        ac_update(u);
+        break;
+    case TK_CTRL_Y:
+        yank(u);
+        u->ac_dismissed = 0;
+        ac_update(u);
+        break;
+    case TK_CTRL_Z:
+        undo_pop(u);
+        ac_clear(u);
+        break;
+    case TK_LEFT:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        u->ac_dismissed = 0;
+        u->cursor = before(u, u->cursor);
+        ac_update(u);
+        break;
+    case TK_RIGHT:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        u->ac_dismissed = 0;
+        u->cursor = after(u, u->cursor);
+        ac_update(u);
+        break;
+    case TK_CTRL_LEFT:
+    case TK_ALT_LEFT:
+    case TK_ALT_B:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        u->ac_dismissed = 0;
+        u->cursor = word_left(u, u->cursor);
+        ac_update(u);
+        break;
+    case TK_CTRL_RIGHT:
+    case TK_ALT_RIGHT:
+    case TK_ALT_F:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        u->ac_dismissed = 0;
+        u->cursor = word_right(u, u->cursor);
+        ac_update(u);
+        break;
+    case TK_UP:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        up_down(u, 1);
+        ac_clear(u);
+        break;
+    case TK_DOWN:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        up_down(u, 0);
+        ac_clear(u);
+        break;
+    case TK_CTRL_A:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        u->cursor = line_start(u, u->cursor);
+        ac_clear(u);
+        break;
+    case TK_CTRL_E:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        u->cursor = line_end(u, u->cursor);
+        ac_clear(u);
+        break;
     case TK_HOME:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
         if (u->len)
             u->cursor = line_start(u, u->cursor);
         else
             view_scroll(&u->v, -1000000000L);
+        ac_clear(u);
         break;
     case TK_END:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
         if (u->len)
             u->cursor = line_end(u, u->cursor);
         else
             view_scroll(&u->v, 1000000000L);
+        ac_clear(u);
         break;
     case TK_CTRL_HOME: view_scroll(&u->v, -1000000000L); break;
     case TK_CTRL_END: view_scroll(&u->v, 1000000000L); break;
     case TK_PGUP: view_scroll(&u->v, -page); break;
     case TK_PGDN: view_scroll(&u->v, page); break;
     case TK_CTRL_T: toggle_thinking(u); break;
-    case TK_CTRL_R: search_start(u); break;
+    case TK_CTRL_R:
+        u->undo_typing = 0;
+        u->last_was_kill = 0;
+        ac_clear(u);
+        search_start(u);
+        break;
     case TK_CTRL_C:
         if (u->streaming)
             stop_reply(u);
-        else
+        else if (u->len) {
+            undo_push(u);
+            u->undo_typing = 0;
+            u->last_was_kill = 0;
             erase(u, 0, u->len);
+            ac_clear(u);
+        }
         break;
     case TK_CTRL_D:  // as in a shell: leaves from an empty line, when nothing is running
         if (!u->len && !u->streaming)
             u->quit = 1;
-        else
+        else if (u->cursor < u->len) {
+            undo_push(u);
+            u->undo_typing = 0;
+            u->last_was_kill = 0;
             erase(u, u->cursor, after(u, u->cursor));
+            ac_update(u);
+        }
         break;
     case TK_MOUSE:
         if (tk->mb == 64)
@@ -931,10 +1367,15 @@ static int read_keys(ui *u, int wait_ms) {
     while (term_pending() && !u->quit) {
         size_t queued;
         const unsigned char *head = term_queue(&queued);
-        if (queued >= 2 && head[0] == 0x1b && head[1] == 't') {  // Alt+t: as Ctrl+T (nothing in a paste)
+        if (queued >= 2 && head[0] == 0x1b && head[1] == 't' && !u->pasting) {  // Alt+t: as Ctrl+T (never in a paste)
             term_discard(2);
             key(u, TK_CTRL_T, &(term_key){0});
             u->escape_at = 0;
+            continue;
+        }
+        if (head[0] == 0x1f && !u->pasting) {  // Ctrl+_: undo edit in input box (like Ctrl+Z)
+            term_discard(1);
+            if (!u->gate.open && !u->modal && !u->hs.on) undo_pop(u), ac_clear(u), u->dirty = 1;
             continue;
         }
         if (head[0] == 0x0f && !u->pasting) {  // Ctrl+O: the output of a command
@@ -976,6 +1417,9 @@ static int read_keys(ui *u, int wait_ms) {
                     u->searching = 0;
                 } else if (u->modal) {
                     close_modal(u);
+                } else if (u->ac.kind != AC_NONE && u->ac.n) {
+                    u->ac_dismissed = 1;
+                    ac_clear(u);
                 } else {
                     u->browsing = !u->browsing;
                 }
@@ -1529,12 +1973,89 @@ short_of_memory:
     return -1;
 }
 
+static void copy_command(ui *u, const char *arg) {
+    while (*arg == ' ' || *arg == '\t') arg++;
+    const char *src = NULL;
+    size_t slen = 0;
+    if (!*arg) {
+        for (long i = (long)u->v.n - 1; i >= 0; i--) {
+            if (u->v.e[i].kind == ENTRY_REPLY && u->v.e[i].text && u->v.e[i].len) {
+                src = u->v.e[i].text;
+                slen = u->v.e[i].len;
+                break;
+            }
+        }
+        if (!src) {
+            note(u, TONE_WARN, "nothing to copy");
+            return;
+        }
+    } else if (!strcmp(arg, "code")) {
+        for (long i = (long)u->v.n - 1; i >= 0; i--) {
+            if (u->v.e[i].kind == ENTRY_REPLY && u->v.e[i].text && u->v.e[i].len) {
+                if (extract_last_code_block(u->v.e[i].text, u->v.e[i].len, &src, &slen)) break;
+            }
+        }
+        if (!src) {
+            note(u, TONE_WARN, "no code block to copy");
+            return;
+        }
+    } else {
+        char *end = NULL;
+        const long idx = strtol(arg, &end, 10);
+        if (!end || end == arg || *end || idx < 1 || (size_t)idx > u->v.n) {
+            if (end && end != arg && !*end)
+                note(u, TONE_WARN, "no such entry to copy (use /copy [N|code])");
+            else
+                note(u, TONE_WARN, "usage: /copy [N|code]");
+            return;
+        }
+        const entry *e = &u->v.e[idx - 1];
+        if (!e->text || !e->len) {
+            note(u, TONE_WARN, "nothing to copy in that entry");
+            return;
+        }
+        src = e->text;
+        slen = e->len;
+    }
+    char *seq = NULL;
+    size_t seq_len = 0;
+    const int rc = osc52_encode(src, slen, &seq, &seq_len);
+    if (rc == -1) {
+        note(u, TONE_WARN, "nothing to copy");
+        return;
+    }
+    if (rc == -2) {
+        note(u, TONE_WARN, "too large to copy (limit 1 MiB)");
+        return;
+    }
+    if (rc) {
+        note(u, TONE_ERR, "out of memory while copying");
+        return;
+    }
+    term_wr(seq, seq_len);
+    free(seq);
+    char msg[96];
+    snprintf(msg, sizeof msg, "copied %zu bytes to clipboard", slen);
+    note(u, TONE_OK, msg);
+}
+
+static void show_help(ui *u) {
+    char *text = agent_help_text();
+    if (!text) return;
+    open_modal(u, "Help (q or Esc closes)", text);
+    u->v.modal_plain = 1;
+}
+
 static void send_message(ui *u) {
     if (u->streaming) return;  // the text stays in the box until the reply is over
     if (!u->len || strspn(u->input, " \t\n") == u->len) return;
     if (u->input[0] == '/' && !strchr(u->input, '\n')) {
         if (!strcmp(u->input, "/quit")) {
             u->quit = 1;
+        } else if (!strcmp(u->input, "/help")) {
+            show_help(u);
+        } else if (!strncmp(u->input, "/copy", 5) && (!u->input[5] || u->input[5] == ' ')) {
+            copy_command(u, u->input + 5);
         } else if (!strncmp(u->input, "/theme", 6) && (!u->input[6] || u->input[6] == ' ')) {
             const char *name = u->input + 6 + strspn(u->input + 6, " ");
             if (theme_known(name))
@@ -1556,7 +2077,7 @@ static void send_message(ui *u) {
             undo(u);
             return;
         } else {
-            note(u, TONE_WARN, "unknown command (/quit, /undo, /changes, /sessions, /compact, /output, /theme)");
+            note(u, TONE_WARN, "unknown command (/help, /copy, /undo, /changes, /sessions, /compact, /output, /theme, /quit)");
         }
         set_input(u, "");
         return;
@@ -2174,6 +2695,8 @@ int ui_run(const ui_config *cfg) {
     for (size_t i = 0; i < u.grants.n; i++) free(u.grants.g[i].folder);
     if (u.edits) edit_session_close(u.edits);
     close_modal(&u);
+    undo_free_all(&u);
+    kill_free_all(&u);
     free(u.talk);
     free(u.input);
     view_free(&u.v);

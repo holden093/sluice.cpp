@@ -808,6 +808,7 @@ static int ui_key(term_key_kind k, const term_key *tk, size_t input_len) {
     switch (k) {
     case TK_PGUP: case TK_PGDN: case TK_CTRL_HOME: case TK_CTRL_END: scroll_key(k); break;
     case TK_HOME: case TK_END: if (input_len) return 0; scroll_key(k); break;
+    case TK_CTRL_A: case TK_CTRL_E: return 0;
     case TK_MOUSE: pane_mouse(tk); break;
     case TK_CTRL_T: think_toggle_all(); break;
     case TK_F1: open_help(); break;

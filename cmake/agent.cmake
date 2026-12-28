@@ -44,7 +44,7 @@ add_library(sluice_agent_core STATIC src/agent/sse.c src/agent/endpoint.c src/ag
     src/agent/diff.c src/agent/edit.c
     src/agent/command.c src/agent/run.c src/agent/prompt.c ${CMAKE_CURRENT_BINARY_DIR}/agent_default_prompt.c
     src/agent/session.c src/agent/history.c src/agent/compact.c src/agent/status.c
-    src/agent/screen.c src/agent/toolrun.c src/agent/task.c)
+    src/agent/complete.c src/agent/screen.c src/agent/toolrun.c src/agent/task.c)
 target_include_directories(sluice_agent_core PUBLIC src/agent)
 target_compile_options(sluice_agent_core PRIVATE -Wall -Wextra -Wshadow)
 target_link_libraries(sluice_agent_core PUBLIC sluice_agent_reused ${_agent_vendor})
@@ -76,6 +76,12 @@ target_compile_options(test_screen PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
 target_link_libraries(test_screen PRIVATE sluice_agent_core)
 add_test(NAME agent_screen COMMAND test_screen)
 set_tests_properties(agent_screen PROPERTIES TIMEOUT 120)
+
+add_executable(test_ux tests/agent/test_ux.c)
+target_compile_options(test_ux PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
+target_link_libraries(test_ux PRIVATE sluice_agent_core)
+add_test(NAME agent_ux COMMAND test_ux ${CMAKE_BINARY_DIR}/agent_ux_work)
+set_tests_properties(agent_ux PROPERTIES TIMEOUT 120)
 
 # needs bubblewrap, like the commands themselves
 add_executable(test_command tests/agent/test_command.c)
@@ -236,7 +242,7 @@ add_test(NAME agent_isolation COMMAND ${CMAKE_COMMAND} -DBUILD=${CMAKE_BINARY_DI
 set_tests_properties(agent_isolation PROPERTIES TIMEOUT 60)
 
 # Every test of the agent gets the isolated folders. A new test is added to this list; test_isolation.cmake fails if one is missing.
-foreach(_t agent_unit agent_edit agent_grant agent_screen agent_command agent_fuzz_replay_client agent_client agent_ui
+foreach(_t agent_unit agent_edit agent_grant agent_screen agent_ux agent_command agent_fuzz_replay_client agent_client agent_ui
         agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_install agent_version agent_isolation)
     set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT HOME=${_agent_home} XDG_CONFIG_HOME=${_agent_xdg} XDG_STATE_HOME=${_agent_state})
     if(NOT _t STREQUAL agent_isolation)

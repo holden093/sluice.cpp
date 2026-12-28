@@ -69,6 +69,14 @@ typedef enum {
     TK_CTRL_HOME, TK_CTRL_END, // ESC [ 1 ; 5 H and F (the line editor takes them as Home and End)
     TK_MOUSE,             // SGR mouse report ESC [ < b ; x ; y M|m (only arrives when the UI turned mouse reporting on): mb, mx, my, mrel in the term_key
     TK_ESC,               // a lone Escape: only the line editor's 50 ms timeout reports it, to the UI key hook
+    TK_TAB, TK_SHIFT_TAB, // 0x09 and ESC [ Z
+    TK_CTRL_A, TK_CTRL_E, // 0x01, 0x05 (line start / end)
+    TK_CTRL_W, TK_CTRL_Y, TK_CTRL_Z, // 0x17, 0x19, 0x1a (word kill, yank, undo)
+    TK_CTRL_LEFT, TK_CTRL_RIGHT,     // ESC [ 1 ; 5 D / C (word navigation)
+    TK_ALT_LEFT, TK_ALT_RIGHT,       // ESC [ 1 ; 3 D / C (word navigation)
+    TK_ALT_B, TK_ALT_F, TK_ALT_D,    // ESC b / f / d (word nav / forward delete)
+    TK_ALT_BACKSPACE,                // ESC 0x7f / ESC 0x08 (word delete backward)
+    TK_CTRL_U = TK_KILL              // alias for Ctrl-U (kept at end so enum values do not shift)
 } term_key_kind;
 typedef struct { uint32_t cp; int mb, mx, my, mrel; } term_key; // mb: the SGR button code (0 left, 64 wheel up, 65 wheel down; +4 shift, +8 alt, +16 ctrl), mx and my: 1-based cell, mrel: a release
 term_key_kind term_key_decode(term_key *k); // consumes one key from the input queue; call with queued input only (after term_wait returned 1)

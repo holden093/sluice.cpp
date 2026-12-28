@@ -34,7 +34,8 @@ static const char usage[] =
     "       sluice-agent --task TEXT|@FILE [options]  do a task without a terminal: the tool loop, a plain transcript on standard output\n"
     "Talks to a sluice server (or another OpenAI-style server).\n"
     "  --project DIR         the project folder (default: the current one)\n"
-    "  --no-mouse            do not take the mouse (the terminal then selects text as usual)\n"
+    "  --mouse               capture mouse wheel and clicks (hold Shift to select text)\n"
+    "  --no-mouse            do not capture the mouse (default; kept for compatibility)\n"
     "  --theme NAME          dark, light or auto (default: SLUICE_AGENT_THEME, else dark)\n"
     "  --ascii               ASCII characters only on the screen (automatic without a UTF-8 locale)\n"
     "  --tool-rounds N       the most rounds of tool calls in one turn (default: SLUICE_AGENT_TOOL_ROUNDS, else 20)\n"
@@ -220,7 +221,7 @@ int main(int argc, char **argv) {
     const char *rounds_env = getenv("SLUICE_AGENT_TOOL_ROUNDS"), *keep_env = getenv("SLUICE_AGENT_COMPACT_KEEP"),
                *at_env = getenv("SLUICE_AGENT_COMPACT_AT"), *context_env = getenv("SLUICE_AGENT_CONTEXT_TOKENS"),
                *auto_env = getenv("SLUICE_AGENT_AUTO_COMPACT_AT");
-    int allow_remote = 0, mouse = 1, ascii = 0;
+    int allow_remote = 0, mouse = 0, ascii = 0;
     const char *theme = getenv("SLUICE_AGENT_THEME");
     if (!theme || !*theme) theme = "dark";
     const char *project = ".", *task_arg = NULL, *record = NULL, *runner_approve = NULL;
@@ -276,6 +277,10 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(k, "--ascii")) {
             ascii = 1;
+            continue;
+        }
+        if (!strcmp(k, "--mouse")) {
+            mouse = 1;
             continue;
         }
         if (!strcmp(k, "--no-mouse")) {

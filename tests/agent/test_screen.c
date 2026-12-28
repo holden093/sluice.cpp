@@ -874,6 +874,36 @@ static void test_detect(void) {
     CHECK(theme_known("dark") && theme_known("light") && theme_known("auto") && !theme_known("solarized") && !theme_known(""));
 }
 
+static void test_autocomplete_and_multiline(void) {
+    view v;
+    view_init(&v);
+    v.project = "/proj";
+    v.input = "line1\nline2\nline3";
+    v.cursor = strlen(v.input);
+    v.hint = "Tab accept";
+    static const ac_view_item items[] = {
+        {"/help", "list commands"},
+        {"/copy", "copy last reply"},
+        {"/undo", "revert last edit"},
+        {"/changes", "list changes"},
+        {"/sessions", "list sessions"},
+        {"/output", "last output"},
+        {"/compact", "summarize turns"},
+        {"/quit", "exit"},
+    };
+    v.ac_items = items;
+    v.ac_n = sizeof items / sizeof *items;
+    v.ac_sel = 7; // scrolled to bottom item
+    draw(&v);
+    CHECK(on_screen("3 lines") > 0);
+    CHECK(on_screen("/quit") > 0 && on_screen("exit") > 0);
+    CHECK(!on_screen("/help")); // scrolled past top of AC_MAX_SHOW
+    v.ac_items = NULL;
+    v.ac_n = 0;
+    v.ac_sel = 0;
+    view_free(&v);
+}
+
 int main(int argc, char **argv) {
     capture_dir = argc > 1 ? argv[1] : NULL;
     test_markdown();
@@ -890,6 +920,7 @@ int main(int argc, char **argv) {
     test_commands();
     test_network_off();
     test_detect();
+    test_autocomplete_and_multiline();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

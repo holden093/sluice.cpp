@@ -1,9 +1,11 @@
 """The chat screen under a pseudo-terminal, against the stand-in server. Usage: test_ui.py AGENT SERVER WORK [CAPTURES]"""
+import base64
 import codecs
 import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shlex
 import signal
@@ -369,6 +371,7 @@ def main():
         check("sluice-agent · " in L[0] and "AGENTS.md (2 rules)" in L[0] and "[LOCAL]" in L[0], "header 1: %r" % L[0])
         check("Gideon" in L[1] and "sluice" in L[1] and "thinking high" in L[1] and "/32768" in L[1], "header 2: %r" % L[1])
         check(b"\x1b[?1049h" in s.out and not termios.tcgetattr(s.slave)[3] & termios.ICANON, "not a raw full screen")
+        check(b"\x1b[?1000h" not in s.out, "mouse reporting must be off by default")
         capture("1-start", sc)
 
         s.send("hello there\r")
@@ -408,11 +411,6 @@ def main():
         sc = s.sees("pasted")
         check("The user wants" not in sc.text(), "a paste toggled the thinking: %s" % sc.text())
         s.send("\x15")
-        row = [i for i, line in enumerate(s.screen().lines()) if "▸ Thought" in line][0] + 1
-        s.send("\x1b[<0;3;%dM\x1b[<0;3;%dm" % (row, row))
-        s.sees("The user wants an answer.")
-        s.send("\x1b[<0;3;%dM\x1b[<0;3;%dm" % (row, row))
-        s.until(lambda sc: "The user wants" not in sc.text(), "a second click folds")
         # typing, also a message that begins with t, goes into the box
         s.send("the t key types")
         s.sees("› the t key types")
@@ -467,10 +465,6 @@ def main():
         s.until(lambda sc: "below" in sc.text(), "PgUp")
         s.send("\x1b[6~")
         s.until(lambda sc: "below" not in sc.text(), "PgDn")
-        s.send("\x1b[<64;5;5M")
-        s.until(lambda sc: "below" in sc.text(), "wheel up")
-        s.send("\x1b[<65;5;5M")
-        s.until(lambda sc: "below" not in sc.text(), "wheel down")
 
         # a new size: everything is laid out again
         before = len(s.out)
@@ -568,12 +562,128 @@ def main():
             check(s.p.poll() is not None, "still running after %r" % sig)
             s.restored()
 
-        # without the mouse; a remote server is marked; a server that is not there
+        # --mouse enables click and wheel; --no-mouse keeps mouse off; a remote server is marked
+        s = start("--mouse")
+        s.sees("Gideon")
+        check(b"\x1b[?1000h" in s.out and b"\x1b[?1006h" in s.out, "no mouse reporting with --mouse")
+        s.send("stub:reasoning\r")
+        sc = s.sees("▸ Thought · 2 tokens")
+        row = [i for i, line in enumerate(sc.lines()) if "▸ Thought" in line][0] + 1
+        s.send("\x1b[<0;3;%dM\x1b[<0;3;%dm" % (row, row))
+        s.sees("The user wants an answer.")
+        s.send("\x1b[<0;3;%dM\x1b[<0;3;%dm" % (row, row))
+        s.until(lambda sc: "The user wants" not in sc.text(), "a second click folds")
+        s.send("stub:slow=200,1\r")
+        s.sees("t199")
+        s.send("\x1b[<64;5;5M")
+        s.until(lambda sc: "below" in sc.text(), "wheel up")
+        s.send("\x1b[<65;5;5M")
+        s.until(lambda sc: "below" not in sc.text(), "wheel down")
+        s.send("\x04")
+        s.finish(0)
+
         s = start("--no-mouse")
         s.sees("Gideon")
         check(b"\x1b[?1000h" not in s.out, "mouse reporting despite --no-mouse")
         s.send("\x04")
-        check(s.p.wait(10) == 0, "exit")
+        s.finish(0)
+
+        # UX: /copy (empty refusal, reply, code block, index, out-of-range), /help, paste tabs & slash cmd,
+        # editor keys (Ctrl+A/E/W/U/Y/Z, Alt+B/F/D/BS, Ctrl+Left/Right), and autocomplete (/ and @file)
+        with open(project + "/.env", "w") as f:
+            f.write("SECRET=topsecret\n")
+        with open(project + "/note.txt", "w") as f:
+            f.write("hello\n")
+        os.makedirs(project + "/.git", exist_ok=True)
+        with open(project + "/.git/config", "w") as f:
+            f.write("[core]\n")
+        s = start()
+        s.sees("Gideon")
+        # /copy on empty conversation
+        s.send("/copy\r")
+        s.sees("nothing to copy")
+        # /help modal
+        s.send("/help\r")
+        s.sees("/copy [N|code]")
+        s.send("\x1b[6~")  # PgDn to see keybindings & --mouse
+        sc = s.sees("Ctrl+Z")
+        s.send("\x1b[F")   # End
+        sc = s.sees("--mouse")
+        s.send("q")
+        s.until(lambda sc: "Help (q or Esc closes)" not in sc.text(), "help closed")
+        # /copy last reply emits valid OSC 52
+        before = len(s.out)
+        s.send("alpha beta\r")
+        s.sees("You said: alpha beta")
+        s.send("/copy\r")
+        s.sees("copied 20 bytes to clipboard")
+        m = re.search(rb"\x1b\]52;c;([A-Za-z0-9+/=]+)\x07", s.out[before:])
+        check(m is not None and base64.b64decode(m.group(1)) == b"You said: alpha beta", "OSC 52 reply mismatch")
+        # /copy code extracts fenced block
+        before = len(s.out)
+        s.send("here\x1b\r```c\x1b\rint x = 7;\x1b\r```\r")
+        s.sees("int x = 7;")
+        s.send("/copy code\r")
+        s.sees("copied 10 bytes to clipboard")
+        m = re.search(rb"\x1b\]52;c;([A-Za-z0-9+/=]+)\x07", s.out[before:])
+        check(m is not None and base64.b64decode(m.group(1)) == b"int x = 7;", "OSC 52 code mismatch")
+        # /copy N and out-of-range refusal
+        before = len(s.out)
+        s.send("/copy 1\r")
+        s.sees("copied ")
+        m = re.search(rb"\x1b\]52;c;([A-Za-z0-9+/=]+)\x07", s.out[before:])
+        check(m is not None, "no OSC 52 for /copy 1")
+        s.send("/copy 999\r")
+        s.sees("no such entry")
+        # bracketed paste preserves tab, handles CRLF, ignores /quit inside paste
+        s.send("\x1b[200~/quit\r\n\tindented\x1b[201~")
+        s.sees("indented")
+        s.sees("2 lines")
+        check(s.p.poll() is None, "pasted /quit exited agent")
+        s.send("\r")
+        s.sees("You said: /quit")
+        # editor ergonomics: Ctrl+A/E, Ctrl+W, Ctrl+Y, Ctrl+Z, Alt+B/F/D/Backspace, Ctrl+Left/Right
+        s.send("one two three")
+        s.send("\x17")  # Ctrl+W kills "three"
+        s.until(lambda sc: sc.lines()[-2].strip() == "› one two", "Ctrl+W: %r" % s.screen().lines()[-2])
+        s.send("\x19")  # Ctrl+Y yanks "three"
+        s.until(lambda sc: sc.lines()[-2].strip() == "› one two three", "Ctrl+Y: %r" % s.screen().lines()[-2])
+        s.send("\x1a")  # Ctrl+Z undoes yank
+        s.until(lambda sc: sc.lines()[-2].strip() == "› one two", "Ctrl+Z: %r" % s.screen().lines()[-2])
+        s.send("\x01\x1b" + "d")  # Ctrl+A then Alt+D kills "one"
+        s.until(lambda sc: sc.lines()[-2].strip() == "›  two", "Ctrl+A Alt+D: %r" % s.screen().lines()[-2])
+        s.send("\x05\x1b\x7f")  # Ctrl+E then Alt+Backspace kills "two"
+        s.until(lambda sc: sc.lines()[-2].strip() == "›", "Alt+Backspace: %r" % s.screen().lines()[-2])
+        s.send("hello world")
+        s.send("\x1b[1;5D\x1b[1;5D")  # Ctrl+Left x2 to start of "hello"
+        s.send("X")
+        s.until(lambda sc: "Xhello world" in sc.lines()[-2], "Ctrl+Left: %r" % s.screen().lines()[-2])
+        s.send("\x1b[1;5C ")  # Ctrl+Right past "hello"
+        s.until(lambda sc: "Xhello  world" in sc.lines()[-2], "Ctrl+Right: %r" % s.screen().lines()[-2])
+        s.send("\x15")  # Ctrl+U kills to start ("Xhello "), leaving " world"
+        s.until(lambda sc: sc.lines()[-2].rstrip() == "›  world", "Ctrl+U mid-line: %r" % s.screen().lines()[-2])
+        s.send("\x19")  # Ctrl+Y restores "Xhello "
+        s.until(lambda sc: "Xhello  world" in sc.lines()[-2], "Ctrl+Y after Ctrl+U")
+        s.send("\x05\x15")  # Ctrl+E then Ctrl+U clears full line
+        s.until(lambda sc: sc.lines()[-2].strip() == "›", "Ctrl+E Ctrl+U cleared")
+        # autocomplete: '/' command popup, Tab completes, Esc dismisses
+        s.send("/co")
+        sc = s.sees("Tab/Enter accept")
+        check("/copy" in sc.text() and "/compact" in sc.text(), "slash popup: " + sc.text())
+        s.send("\x1b[B")  # Down selects second item
+        s.send("\t")      # Tab accepts
+        s.until(lambda sc: sc.lines()[-2].strip() in ("› /copy", "› /compact"), "Tab completed slash cmd")
+        s.send("\x15")
+        # autocomplete: '@' file popup excludes .env and .git
+        s.send("@")
+        sc = s.sees("note.txt")
+        check(".env" not in sc.text() and ".git" not in sc.text(), "secret leaked in @ popup: " + sc.text())
+        s.send("\x1b")
+        time.sleep(0.15)
+        s.until(lambda sc: "Tab/Enter accept" not in sc.text(), "Esc dismissed popup")
+        s.send("\x15\x04")
+        s.finish(0)
+
         s = Session("--url", "http://192.0.2.1:9", "--allow-remote", "--project", project, "--timeout", "1")
         sessions.append(s)
         sc = s.sees("Cannot connect", 20)

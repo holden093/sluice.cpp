@@ -49,8 +49,18 @@ One question without the screen, the reply on the standard output: `build/sluice
 | `--timeout SECONDS` | Give up after this long without a byte from the server (default 600). |
 | `--theme NAME` | `dark`, `light` or `auto`. |
 | `--ascii` | ASCII characters only. |
-| `--no-mouse` | Do not take the mouse, so that the terminal selects text as usual. |
+| `--mouse` | Capture mouse wheel and clicks (hold Shift to select text). |
+| `--no-mouse` | Do not capture the mouse (default, so normal terminal text selection works). |
 | `--version` | Print the name and the version of the program and exit. |
+
+## Copy, paste, and editing
+
+- Normal terminal click-and-drag selection works by default. Use `--mouse` to enable wheel scrolling and clicks on thought lines or tool cards.
+- `/copy` copies the last assistant reply to the clipboard with OSC 52. `/copy code` copies the last fenced code block. `/copy N` copies entry `N`.
+- `/help` lists all slash commands and editing keys.
+- Type `/` at the start of the input to open command completion, or `@` to complete project-relative file paths (`.git`, secret files, and links outside the project are excluded). Use `Tab`, `Up`/`Down`, `Enter`, or `Esc`.
+- Bracketed paste keeps tabs and line breaks and never runs pasted commands or approvals.
+- Standard editing keys work in the input box: `Ctrl+A`/`Ctrl+E`, `Ctrl`/`Alt+Left`/`Right`, `Alt+B`/`Alt+F`, `Ctrl+W`, `Alt+Backspace`, `Alt+D`, `Ctrl+U`, `Ctrl+Y`, and `Ctrl+Z`/`Ctrl+_`.
 
 ## Approvals
 
