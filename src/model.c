@@ -20,6 +20,7 @@
 #endif
 #include "model_impl.h"
 #include "gpu.h"
+#include "lora.h"
 
 //
 // Arena: scratch for one decode. Pages are only committed when touched.
@@ -682,6 +683,7 @@ static void free_snapshots(model *m);
 
 void model_free(model *m) {
     gpu_destroy(m->gpu);
+    lora_free(m->lora);
     free(m->sched);
     pool_destroy(m->pool);
     for (int i = 0; i < m->n_caches; i++) ec_destroy(m->caches[i]);
@@ -1517,6 +1519,7 @@ static void mat_mul(model *m, const matrix *w, const float *in, int n, float *ou
     c.q = arena_alloc(m, c.qbytes * (size_t)n);
     pool_run(m->pool, mm_quant_task, &c, n);
     pool_run(m->pool, mm_row_task, &c, (w->n_out + ROWS_PER_TASK - 1) / ROWS_PER_TASK);
+    if (__builtin_expect(m->lora_active, 0) && w->t) lora_apply(m->lora, w->t->name, in, out, n);
 }
 
 // rms_norm(x) * w, per row of dim values.
@@ -2703,6 +2706,15 @@ void model_decode(model *m, const int *tokens, int n, float *logits_out) {
 
 void *model_arena_alloc(model *m, size_t n) { return arena_alloc(m, n); }
 float *model_load_f32(model *m, const gguf *g, const char *name) { return load_f32(m, g, name); }
+void model_set_lora(model *m, struct lora_set *ls) {
+    if (m->lora && m->lora != ls) lora_free(m->lora);
+    m->lora = ls;
+    m->lora_active = lora_active(ls);
+    if (m->gpu) gpu_lora_attach(m->gpu, m->lora_active ? ls : NULL);
+}
+
+const struct lora_set *model_lora(const model *m) { return m ? m->lora : NULL; }
+
 void model_load_matrix(model *m, const gguf *g, const char *name, matrix *out) { load_matrix(m, g, name, out); }
 void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out) { mat_mul(m, w, in, n, out); }
 void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps) { rms_norm_mul(dim, y, x, w, eps); }

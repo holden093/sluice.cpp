@@ -12,7 +12,7 @@
 #include <string.h>
 
 void engine_apply_machine_keys(engine_machine *m, const cfgvals *cv) {
-#define FREE(k) (cv->v[k].set && !(m->mgiven & (1u << (k))))
+#define FREE(k) (cv->v[k].set && !(m->mgiven & (1ULL << (k))))
     if (FREE(CK_CTX)) m->n_ctx = (int)cv->v[CK_CTX].num;
     if (FREE(CK_BATCH)) m->n_ubatch = (int)cv->v[CK_BATCH].num;
     if (FREE(CK_THREADS)) m->n_threads = (int)cv->v[CK_THREADS].num;
@@ -207,6 +207,41 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
                 steer_layers_s && *steer_layers_s ? ", layers " : "", steer_layers_s && *steer_layers_s ? steer_layers_s : "");
     }
     r->steer_scale = steer_scale;
+    // Runtime LoRA adapters: CLI --lora overrides config key `lora`.
+    lora_spec *lspecs = NULL;
+    int n_lspecs = 0;
+    if (o->n_lora_args > 0) {
+        lspecs = xcalloc((size_t)o->n_lora_args, sizeof *lspecs);
+        n_lspecs = o->n_lora_args;
+        for (int i = 0; i < o->n_lora_args; i++) {
+            if (lora_parse_spec(o->lora_args[i], &lspecs[i], err, errsz) != 0) {
+                lora_free_specs(lspecs, n_lspecs);
+                model_free(m); tokenizer_free(tk); settings_free(&st); gguf_close(g);
+                profile_free(cfg_file); cfgvals_free(&cv); free(model_copy);
+                return -1;
+            }
+        }
+    } else if (cv.v[CK_LORA].set && cv.v[CK_LORA].str && *cv.v[CK_LORA].str) {
+        if (lora_parse_config_list(cv.v[CK_LORA].str, &lspecs, &n_lspecs, err, errsz) != 0) {
+            lora_free_specs(lspecs, n_lspecs);
+            model_free(m); tokenizer_free(tk); settings_free(&st); gguf_close(g);
+            profile_free(cfg_file); cfgvals_free(&cv); free(model_copy);
+            return -1;
+        }
+    }
+    if (n_lspecs > 0) {
+        lora_set *ls = lora_load(g, lspecs, n_lspecs, err, errsz);
+        lora_free_specs(lspecs, n_lspecs);
+        if (!ls) {
+            model_free(m); tokenizer_free(tk); settings_free(&st); gguf_close(g);
+            profile_free(cfg_file); cfgvals_free(&cv); free(model_copy);
+            return -1;
+        }
+        char lsum[256];
+        lora_summary(ls, lsum, sizeof lsum);
+        fprintf(stderr, "sluice: lora %s\n", lsum);
+        model_set_lora(m, ls);
+    }
     r->g = g;
     r->st = st;
     r->tk = tk;

@@ -5,6 +5,7 @@
 #include "pool.h"
 
 struct arch_desc;
+struct lora_set;
 #include <stdio.h>
 
 typedef struct model model;
@@ -46,6 +47,9 @@ typedef struct {
 
 model *model_load(const char *path, const gguf *g, const model_params *p);
 void model_free(model *m);
+// Transfers ownership of ls (may be NULL) to m; model_free frees it. Also attaches active adapters to the GPU backend if present.
+void model_set_lora(model *m, struct lora_set *ls);
+const struct lora_set *model_lora(const model *m);
 
 int model_n_vocab(const model *m);
 int model_n_past(const model *m);

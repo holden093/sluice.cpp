@@ -19,13 +19,16 @@
 #include <cstring>
 #include <climits>
 #include <cerrno>
+#include <string>
 #include <vector>
 
 extern "C" {
 #include "lp_sparse.h"
 #include "kernels_lp.h"
 #include "kernels_steer.h"
+#include "kernels_lora.h"
 #include "gpu.h"
+#include "lora.h"
 #include "model_impl.h"
 #include "quant.h"
 #include "steer.h"
@@ -107,6 +110,7 @@ struct gpu {
     char *issued;       // [schedule position]: the read of the visit has been queued in this decode
     int quota_env;      // SLUICE_SYCL_QUOTA: -1 rule, 0 off, 1 on (tuning)
     void *mtp_vocab;    // Q4.9f-c-draft hook C6: this model's reduced draft vocabulary (MtpVocabGpu, gpu_q4_mtp.inc), NULL until used
+    void *lora;         // Runtime LoRA adapters (GpuLora), NULL unless active adapters are attached
     double classic_below; // SLUICE_SYCL_CLASSIC_BELOW (tuning): caches with fewer layers' worth of slots than this use ec_prefetch
     uint64_t seq, pf0_seq, wait0_seq; // order marks of the last decode: the queueing of layer 0's reads and the CPU's first wait for the GPU (gpu_sycl_layer0_prefetch_first)
     int no_prefetch; // SLUICE_SYCL_NO_PREFETCH=1: no prefetch at all (to time what it costs the CPU side; the handoff test, which needs the CPU to wait right after the enqueue)
@@ -145,6 +149,81 @@ struct gpu {
 };
 
 namespace {
+
+struct GpuLoraPair {
+    int n_in, n_out, rank;
+    float scale;
+    float *a, *b;
+};
+struct GpuLoraTarget {
+    std::string name;
+    std::vector<GpuLoraPair> pairs;
+};
+struct GpuLora {
+    std::vector<GpuLoraTarget> targets;
+    float *tmp = nullptr;
+    size_t tmp_cap = 0;
+    int *row_ids = nullptr;
+    size_t row_ids_cap = 0;
+};
+
+void gpu_lora_free(gpu *g) {
+    GpuLora *gl = static_cast<GpuLora *>(g->lora);
+    if (!gl) return;
+    sk_wait();
+    for (auto &tg : gl->targets) {
+        for (auto &p : tg.pairs) {
+            if (p.a) sy_free(p.a);
+            if (p.b) sy_free(p.b);
+        }
+    }
+    if (gl->tmp) sy_free(gl->tmp);
+    if (gl->row_ids) sy_free(gl->row_ids);
+    delete gl;
+    g->lora = nullptr;
+}
+
+const GpuLoraTarget *gpu_lora_find(const gpu *g, const char *name) {
+    if (!g || !g->lora || !name) return nullptr;
+    const GpuLora *gl = static_cast<const GpuLora *>(g->lora);
+    for (const auto &tg : gl->targets) {
+        if (tg.name == name) return &tg;
+    }
+    return nullptr;
+}
+
+void gpu_lora_apply_rows(gpu *g, const char *name, const float *x, float *y, int n_rows, int n_out_sel, const int *host_row_ids) {
+    const GpuLoraTarget *tg = gpu_lora_find(g, name);
+    if (!tg || n_rows <= 0 || n_out_sel <= 0) return;
+    GpuLora *gl = static_cast<GpuLora *>(g->lora);
+    const int *d_ids = nullptr;
+    if (host_row_ids) {
+        const size_t need = (size_t)n_out_sel;
+        if (need > gl->row_ids_cap) {
+            sk_wait();
+            if (gl->row_ids) sy_free(gl->row_ids);
+            gl->row_ids = static_cast<int *>(sy_alloc_shared(need * sizeof(int)));
+            if (!gl->row_ids) die("gpu: LoRA row_ids allocation of %zu bytes failed", need * sizeof(int));
+            gl->row_ids_cap = need;
+        } else {
+            sk_wait();
+        }
+        memcpy(gl->row_ids, host_row_ids, need * sizeof(int));
+        d_ids = gl->row_ids;
+    }
+    for (const auto &p : tg->pairs) {
+        sk_lora_apply_rows(x, y, n_rows, p.n_in, n_out_sel, p.rank, p.scale, p.a, p.b, d_ids, gl->tmp);
+    }
+}
+
+void gpu_lora_apply(gpu *g, const char *name, const float *x, float *y, int n_rows) {
+    const GpuLoraTarget *tg = gpu_lora_find(g, name);
+    if (!tg || n_rows <= 0) return;
+    GpuLora *gl = static_cast<GpuLora *>(g->lora);
+    for (const auto &p : tg->pairs) {
+        sk_lora_apply(x, y, n_rows, p.n_in, p.n_out, p.rank, p.scale, p.a, p.b, gl->tmp);
+    }
+}
 
 void prof(gpu *g, const char *name) {
     if (!g->profile) return;
@@ -365,8 +444,11 @@ void record_a_attn(gpu *g, int il, int slot, int n, int pos0) {
         const int H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
         const In in = norm_in(a);
         mm(&l->wq, in, a->big1, n);
+        if (g->lora) gpu_lora_apply(g, l->wq.t->name, a->norm, a->big1, n);
         mm(&l->wk, in, a->k, n);
+        if (g->lora) gpu_lora_apply(g, l->wk.t->name, a->norm, a->k, n);
         mm(&l->wv, in, a->v, n);
+        if (g->lora) gpu_lora_apply(g, l->wv.t->name, a->norm, a->v, n);
         prof(g, "attention matrices");
         {
             sk_rms p = {};
@@ -385,10 +467,15 @@ void record_a_attn(gpu *g, int il, int slot, int n, int pos0) {
         sk_attn(&ap);
         prof(g, "attention scan");
         const int fo = in_format(l->wo.t->type);
-        if (fo == GPU_IN_FLOAT) sk_ew(0, a->big3, a->big3, a->big1, nullptr, (size_t)n * H * HD, HD); // in place
-        else sk_ew_quant(0, l->wo.t->type, a->big3, a->big1, a->qbig, a->qbigd, (size_t)n * H * HD, HD);
+        if (fo == GPU_IN_FLOAT || (g->lora && gpu_lora_find(g, l->wo.t->name))) {
+            sk_ew(0, a->big3, a->big3, a->big1, nullptr, (size_t)n * H * HD, HD); // keep gated float in a->big3 for LoRA
+            if (fo != GPU_IN_FLOAT) quant_fmt(fo, a->big3, n, H * HD, a->qbig, a->qbigd);
+        } else {
+            sk_ew_quant(0, l->wo.t->type, a->big3, a->big1, a->qbig, a->qbigd, (size_t)n * H * HD, HD);
+        }
         prof(g, "attention gate+quant");
         mm(&l->wo, in_one(fo, a->big3, a->qbig, a->qbigd), a->attn, n);
+        if (g->lora) gpu_lora_apply(g, l->wo.t->name, a->big3, a->attn, n);
         prof(g, "attention matrices");
     }
     a_tail(g, il, n);
@@ -499,6 +586,7 @@ void record_head(gpu *g, int n, int n_output) {
         const int fmt = in_format(m->output.t->type);
         if (fmt != GPU_IN_FLOAT) quant_fmt(fmt, a->hout, n_output, D, a->qh, a->qhd);
         mm(&m->output, in_one(fmt, a->hout, a->qh, a->qhd), a->logits, n_output);
+        if (g->lora) gpu_lora_apply(g, m->output.t->name, a->hout, a->logits, n_output);
     }
     prof(g, "output head");
 }
@@ -836,7 +924,10 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     if (cells_only) pack_in(in, n, {&l->wk, &l->wv});
     else pack_in(in, n, {&l->wq, &l->wk, &l->wv}); // Q4.10k-d hook G2
     if (in_work(in, fmts)) q4_prof_part(g, "attn_qkv_idxq.quant_in");
-    if (!cells_only) mm(&l->wq, in, a->big1, n);
+    if (!cells_only) {
+        mm(&l->wq, in, a->big1, n);
+        if (g->lora) gpu_lora_apply(g, l->wq.t->name, x, a->big1, n);
+    }
     q4_prof_part(g, "attn_qkv_idxq.wq");
     if (sparse) {
         mm(&l->idx_q, in, a->big4, n); // the indexer's query heads [n][idx_heads][idx_dim] (big4 is free in an attention layer)
@@ -844,7 +935,9 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     }
     if (!cells_only) q4_tap(r, "at_qfull", a->big1, n, H * HD * 2);
     mm(&l->wk, in, a->k, n);
+    if (g->lora) gpu_lora_apply(g, l->wk.t->name, x, a->k, n);
     mm(&l->wv, in, a->v, n);
+    if (g->lora) gpu_lora_apply(g, l->wv.t->name, x, a->v, n);
     q4_prof_part(g, "attn_qkv_idxq.wk_wv");
     q4_tap(r, "at_kraw", a->k, n, HK * HD);
     q4_tap(r, "at_v", a->v, n, HK * HD);
@@ -882,6 +975,7 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     const int fo = in_format(l->wo.t->type);
     if (fo != GPU_IN_FLOAT) quant_fmt(fo, a->big3, n, H * HD, a->qbig, a->qbigd);
     mm(&l->wo, in_one(fo, a->big3, a->qbig, a->qbigd), out, n);
+    if (g->lora) gpu_lora_apply(g, l->wo.t->name, a->big3, out, n);
     q4_prof_mark(g, "attn_out");
 }
 
@@ -1396,6 +1490,7 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
             const int k = std::min(GPU_LOGIT_ROWS, n_output - c0);
             if (fmt != GPU_IN_FLOAT) quant_fmt(fmt, a->hout + (size_t)c0 * (size_t)D, k, D, a->qh, a->qhd);
             mm(&m->output, in_one(fmt, a->hout + (size_t)c0 * (size_t)D, a->qh, a->qhd), a->logits, k);
+            if (g->lora) gpu_lora_apply(g, m->output.t->name, a->hout + (size_t)c0 * (size_t)D, a->logits, k);
             sk_wait();
             memcpy(logits + (size_t)c0 * (size_t)V, a->logits, (size_t)k * (size_t)V * sizeof(float));
         }
@@ -1428,6 +1523,7 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
         const int fmt = in_format(m->output.t->type);
         if (fmt != GPU_IN_FLOAT) quant_fmt(fmt, a->hout, n_output, D, a->qh, a->qhd);
         mm(&m->output, in_one(fmt, a->hout, a->qh, a->qhd), a->logits, n_output);
+        if (g->lora) gpu_lora_apply(g, m->output.t->name, a->hout, a->logits, n_output);
         m->gpu_logits = n_output;
     }
     sk_wait();
@@ -1873,6 +1969,7 @@ void gpu_destroy(gpu *g) {
     }
     q4_prof_small_print(g);
     mtp_vocab_release(g); // Q4.9f-c-draft hook C6
+    gpu_lora_free(g);
     if (g_gpu_live.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         sk_mm_reset_scratch();
         sk_attn_reset_scratch();
@@ -1897,6 +1994,50 @@ void gpu_destroy(gpu *g) {
 }
 
 const float *gpu_row_logits(const gpu *g, int row) { return g->a.logits + (size_t)row * (size_t)g->m->n_vocab; }
+
+void gpu_lora_attach(gpu *g, const struct lora_set *ls) {
+    if (!g) return;
+    gpu_lora_free(g);
+    if (!ls || !lora_active(ls)) return;
+    try {
+        GpuLora *gl = new GpuLora();
+        int max_rank = 0;
+        for (int i = 0; i < ls->n_targets; i++) {
+            const lora_target &src = ls->targets[i];
+            GpuLoraTarget dst;
+            dst.name = src.name;
+            for (int j = 0; j < src.n_pairs; j++) {
+                const lora_pair *p = src.pairs[j];
+                if (p->scale == 0.0f) continue;
+                GpuLoraPair gp = {};
+                gp.n_in = p->n_in;
+                gp.n_out = p->n_out;
+                gp.rank = p->rank;
+                gp.scale = p->scale;
+                const size_t a_bytes = (size_t)p->rank * (size_t)p->n_in * sizeof(float);
+                const size_t b_bytes = (size_t)p->n_out * (size_t)p->rank * sizeof(float);
+                gp.a = static_cast<float *>(sy_alloc_shared(a_bytes));
+                gp.b = static_cast<float *>(sy_alloc_shared(b_bytes));
+                if (!gp.a || !gp.b) die("gpu: LoRA upload allocation failed for '%s'", p->name);
+                memcpy(gp.a, p->a, a_bytes);
+                memcpy(gp.b, p->b, b_bytes);
+                if (p->rank > max_rank) max_rank = p->rank;
+                dst.pairs.push_back(gp);
+            }
+            if (!dst.pairs.empty()) gl->targets.push_back(std::move(dst));
+        }
+        if (max_rank > 0) {
+            gl->tmp_cap = (size_t)g->m->n_ubatch * (size_t)max_rank;
+            gl->tmp = static_cast<float *>(sy_alloc_shared(gl->tmp_cap * sizeof(float)));
+            if (!gl->tmp) die("gpu: LoRA scratch allocation of %zu bytes failed", gl->tmp_cap * sizeof(float));
+            g->lora = gl;
+        } else {
+            delete gl;
+        }
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
+}
 
 static void decode_rows_impl(model *m, const int *tokens, int n, int n_output);
 // Q4.9f-c-draft hook C5: the MTP head's GPU pass (gpu.h); 0 when the CPU head must run

@@ -36,6 +36,7 @@ static const char usage_text[] =
     "      --steer-scale F         default steering strength (default 0: strict no-op)\n"
     "      --steer-mode M          add or project (default add)\n"
     "      --steer-layers A-B      0-indexed inclusive layer range (default: all layers in file)\n"
+    "      --lora PATH[:SCALE]     apply a GGUF LoRA adapter at run time (repeatable; default scale 1.0)\n"
     "      --cache-mib N           MiB of the routed expert cache; the restore points come out of it\n"
     "      --draft-max N           speculative decoding with the model's draft head (0: off)\n"
     "      --restore-points-mib N  MiB for the restore points of the conversation (default 512; 0: none)\n"
@@ -106,6 +107,8 @@ int main(int argc, char **argv) {
     opt.open.device_from_config = 1;
     opt.open.interactive = 1;
     int queue = 4, tcp_given = 0;
+    const char **lora_args = NULL;
+    int n_lora_args = 0;
     long long max_prompt_bytes = 0, max_prompt_tokens = 0;
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i];
@@ -136,6 +139,14 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(k, "--steer-mode")) { opt.open.steer_mode = v; opt.open.steer_given |= STEER_GIVEN_MODE; }
         else if (!strcmp(k, "--steer-layers")) { opt.open.steer_layers = v; opt.open.steer_given |= STEER_GIVEN_LAYERS; }
+        else if (!strcmp(k, "--lora")) {
+            const char **nl = realloc(lora_args, (size_t)(n_lora_args + 1) * sizeof *nl);
+            if (!nl) die("out of memory");
+            lora_args = nl;
+            lora_args[n_lora_args++] = v;
+            opt.open.lora_args = lora_args;
+            opt.open.n_lora_args = n_lora_args;
+        }
         else if (!strcmp(k, "--cache-mib")) { opt.open.flag[PK_CACHE_MIB] = (double)number(k, v, 0, 1 << 30); opt.open.given |= 1u << PK_CACHE_MIB; }
         else if (!strcmp(k, "--draft-max")) { opt.open.flag[PK_DRAFT_MAX] = (double)number(k, v, 0, INT_MAX); opt.open.given |= 1u << PK_DRAFT_MAX; }
         else if (!strcmp(k, "--restore-points-mib")) { const long long n = number(k, v, 0, 1 << 30); opt.open.restore_points_mib = n ? (int)n : -1; }
@@ -164,6 +175,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_signal);
     char err[2048] = "cannot create the server";
     engine *e = engine_real_create(&opt, err, sizeof err);
+    free(lora_args);
     if (!e) die("%s", err);
     api *a = api_create(e, queue);
     if (!a) die("cannot create the server");

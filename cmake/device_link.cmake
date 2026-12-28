@@ -19,7 +19,7 @@ set(SLUICE_DEVICE_PROGRAMS
     sluice_oldcpu sluice_server_oldcpu
     # programs with SYCL sources of their own
     sluice_lp sluice_cpudev sluice_server_cpudev test_engine_points_cpudev
-    test_sycl_mem test_sycl_guard test_sycl_pack test_sycl_moegen test_sycl_kernels test_sycl_gpu test_sycl_bf16 test_sycl_lp test_sycl_ple
+    test_sycl_mem test_sycl_guard test_sycl_pack test_sycl_moegen test_sycl_kernels test_sycl_gpu test_sycl_bf16 test_sycl_lp test_sycl_lora test_sycl_ple
     test_sycl_qk test_sycl_hc test_sycl_dense test_sycl_q4layer test_sycl_q4fwd test_sycl_q4snap test_sycl_q4mtp test_sycl_steer test_lowiq_cpu_dev
     bf16_bench bf16_own_bench moe_gen_bench dense_bench lp_flash_bench q4_profile
     # C programs that ask for the GPU (.gpu = 1, Q4_GPU, SLUICE_TEST_POINTS_GPU), and test_q4_loader, whose cases start the GPU runtime
@@ -28,7 +28,7 @@ set(SLUICE_HOST_PROGRAMS
     test_expert_cache test_memlock test_miss_path test_expert_visits test_sampler test_sampler_penalty test_profile test_arch test_pretok
     test_draft_ops test_idle_release test_state test_cache_compat test_governor test_governor_script test_preload test_cgroup_escape
     test_kernels test_tools test_kernel_sets test_rollback test_prompt_cache test_term_ui test_draft_ctl test_pool_topo test_steer
-    test_q4_types test_q4_layers test_q4_ops test_q4_ple test_q4_idx test_q4_draft_ops test_iq_low test_tok_q4 test_chat_render
+    test_q4_types test_q4_layers test_q4_ops test_q4_ple test_q4_idx test_q4_draft_ops test_iq_low test_tok_q4 test_chat_render test_lora
     io_probe make_synth chat_turns measure_tokenize_mem test_engine_contract_real test_chat_parity test_api_real_main)
 
 if(SLUICE_SYCL)

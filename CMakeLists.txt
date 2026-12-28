@@ -156,12 +156,12 @@ if(SLUICE_SYCL)
 endif()
 
 set(SLUICE_SOURCES
-    src/util.c src/gguf.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
+    src/util.c src/gguf.c src/lora.c src/arch.c src/arch_qwen35moe.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c
     src/pool.c src/expert_cache.c src/state.c src/model.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c)
 set(SLUICE_LIBS m pthread)
 
 if(SLUICE_SYCL)
-    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/lp_sparse.cpp src/sycl/kernels_steer.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/kernels_lora.cpp src/sycl/lp_sparse.cpp src/sycl/kernels_steer.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     # libumf and libhwloc (which libumf needs) are linked in, kept although no symbol of them is used: the SYCL loader dlopens its
     # Level Zero adapter, whose own RUNPATH does not reach the umf directory, and libumf's RUNPATH does not reach libhwloc, so
     # they are found only because the program has already loaded them through its RPATH. Without this, device discovery fails
@@ -211,6 +211,7 @@ if(SLUICE_SYCL)
     set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_bf16.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_lp.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels_lora.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/lp_sparse.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise")
     set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_moe_gen.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
@@ -671,6 +672,9 @@ include(cmake/lp_b3.cmake)
 
 # Portable CPU discovery and pinning tests (cmake/portable_cpu.cmake).
 include(cmake/portable_cpu.cmake)
+
+# Runtime LoRA adapters (cmake/lora.cmake).
+include(cmake/lora.cmake)
 
 # The CPU check at the start of the programs and its tests (cmake/cpu_check.cmake).
 include(cmake/cpu_check.cmake)

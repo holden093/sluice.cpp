@@ -35,6 +35,7 @@ This page lists every command-line option for `sluice`, `sluice-server`, `sluice
 | `--steer-scale F` | `0` | Activation steering strength (`-100` to `100`). `0` leaves output byte-identical. |
 | `--steer-mode M` | `add` | Activation steering mode: `add` (add scaled direction) or `project` (remove component along unit direction). |
 | `--steer-layers A-B` | all in file | Zero-indexed inclusive layer range (or single layer `A`) where steering is applied. |
+| `--lora PATH[:SCALE]` | none | Apply a GGUF LoRA adapter at run time without changing model weights. Repeatable; default scale is `1.0`. Overrides the `lora` config key. |
 | `--cache-mib N` | `8192` or preset | Fixed size of the routed-expert cache in MiB. |
 | `--mem-target-gib F` | auto in `--tui` (up to 24 GiB, max 75% RAM/cgroup); `0` in one-shot | Keep total process memory near `F` GiB by resizing the expert cache. Replaces `--cache-mib`. `0` disables the governor. |
 | `--idle-release S` | `300` in `--tui`; `0` in one-shot | Give the expert cache and GPU imports back after `S` seconds idle. `0` disables release. |
@@ -90,6 +91,7 @@ This page lists every command-line option for `sluice`, `sluice-server`, `sluice
 | `--steer-scale F` | `0` | Default activation steering strength (`-100` to `100`). Requests may override it with `steer_scale`. |
 | `--steer-mode M` | `add` | Activation steering mode: `add` or `project`. |
 | `--steer-layers A-B` | all in file | Zero-indexed inclusive layer range (or single layer `A`) where steering is applied. |
+| `--lora PATH[:SCALE]` | none | Apply a GGUF LoRA adapter at run time without changing model weights. Repeatable; default scale is `1.0`. Overrides the `lora` config key. |
 | `--cache-mib N` | governor or config | Fixed expert cache size in MiB. Restore points come out of this budget. |
 | `--draft-max N` | profile (`1` for Qwen4) | Speculative drafting depth with the MTP head (`0` disables). |
 | `--restore-points-mib N` | `512` | Memory budget in MiB for saved conversation restore points (`0` disables). |

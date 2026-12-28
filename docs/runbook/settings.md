@@ -193,6 +193,7 @@ Keys at the top level:
 | `steer_scale` | `--steer-scale` | steering strength (number; default `0`, which is a strict no-op) |
 | `steer_mode` | `--steer-mode` | `add` or `project` (default `add`) |
 | `steer_layers` | `--steer-layers` | zero-indexed inclusive layer range `A-B` or single layer `A` (default: all layers in the file) |
+| `lora` | `--lora` | One or more comma-separated `PATH[:SCALE]` entries for GGUF LoRA adapters applied at run time (default scale `1.0`; `~` is not expanded). Any `--lora` flag on the command line replaces this list |
 | `draft_cost` | `--draft-cost on\|off` | with `--draft-max`: a cost model chooses the depth of each drafting step (`--draft-max` is its upper bound) instead of always drafting `--draft-max` tokens. Default off, for every model and preset. `sluice` only: `sluice-server` always drafts at `--draft-max` and ignores the key |
 | `preload_hot` | `--preload-hot on\|off` | `--tui`, `-i` and `sluice-server` on the GPU: fill the cache from the hot list while the program waits (default on when `profiles/<arch>.hotlist` exists) |
 | `grow_background` | `--grow-background on\|off` | `--tui`, `-i` and `sluice-server` on the GPU: start with a small cache (the idle floor) and grow it in the background (default on) |
@@ -230,7 +231,7 @@ The names of these keys are the flag names with `_` for `-` and without the dash
 
 From the lowest to the highest: built-in < architecture profile < GGUF `general.sampling.*` < per-model profile < the preset that the config names with `preset` < config file (top level, then the matching `[model NAME]` section) < preset chosen with `-P` or `/preset` < flags.
 
-- The machine keys (`ctx`, `batch`, `threads`, `cpus`, `device`, `mem_target_gib`, `ngram_table`, `draft_cost`, the tool keys, the mouse key, `status`, `model`) have no profile layer. A flag beats the config.
+- The machine keys (`ctx`, `batch`, `threads`, `cpus`, `device`, `mem_target_gib`, `ngram_table`, `lora`, `draft_cost`, the tool keys, the mouse key, `status`, `model`) have no profile layer. A flag beats the config.
 - `-P` (or `/preset`) becomes the preset that the output shows, and it sits above the config. It decides every key that it sets. For the keys that neither it nor the own values of the config set, the preset that the config names still applies. Flags win over all.
 - `--preset` (it also prints at start when the config names a preset) and `/settings` print a config value as `<- config FILE:LINE`.
 - `/preset NAME` in `-i` and `--tui` resolves all of this again, so the config keeps its values for the keys that the new preset does not set.

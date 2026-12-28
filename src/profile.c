@@ -386,6 +386,7 @@ static const key_def config_keys[CK_N] = {
     CKEY(CK_STEER_SCALE, "steer_scale", K_NUM),
     CKEY(CK_STEER_MODE, "steer_mode", K_STR, 0, 0, "add|project"),
     CKEY(CK_STEER_LAYERS, "steer_layers", K_STR),
+    CKEY(CK_LORA, "lora", K_STR),
 };
 #undef CKEY
 

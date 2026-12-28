@@ -7,6 +7,7 @@
 #include "mem_gov.h"
 #include <time.h>
 #include "gpu.h"
+#include "lora.h"
 #include "draft_ctl.h"
 #include "model.h"
 #include "profile.h"
@@ -37,6 +38,9 @@ typedef struct {
     const char *ngram_table; // --ngram-table or the config key: the n-gram table from a file of its own
     const char *cpus;        // --cpus LIST|all or the config key `cpus`
     int cpu_list[POOL_MAX_CPUS], n_cpus, no_pin;
+    lora_spec *lora_specs;   // repeatable --lora PATH[:SCALE] (CLI overrides config key `lora`)
+    int n_lora_specs;
+    int lora_from_cli;
     int draft_cost, tools_mode, tools_max_calls; const char *tools_root; int interactive, i_given, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     size_t cache_mib, preload_mib;
     double mem_target_gib; // --mem-target-gib: -1 not given (the governor is on by default in --tui and -i: auto_mem_target), 0 off
@@ -47,7 +51,7 @@ typedef struct {
     size_t idle_floor_mib; // --idle-floor-mib: the cache's size while released (0: the smallest it can be)
     float temp, top_p, min_p, presence, draft_p_min;
     unsigned given; // bit PK_x: the flag was on the command line, so it wins over every profile layer
-    unsigned mgiven; // bit CK_x: the machine flag (-m, -P, -c, -b, -t, --cpus, --cpu/--gpu, --mem-target-gib, --tools, --tools-max-calls, --tui-mouse, --status) was on the command line, so it wins over the config file
+    uint64_t mgiven; // bit CK_x: the machine flag (-m, -P, -c, -b, -t, --cpus, --cpu/--gpu, --mem-target-gib, --tools, --tools-max-calls, --tui-mouse, --status, --lora) was on the command line, so it wins over the config file
     const char *config_path;
     int no_config;
     const cfgvals *cfg; // the config file's values for this model (NULL without a config file)
@@ -124,6 +128,8 @@ static void usage(void) {
         "  --steer-scale F     steering strength (default 0: strict no-op; config key steer_scale)\n"
         "  --steer-mode M      add or project (default add; config key steer_mode)\n"
         "  --steer-layers A-B  0-indexed inclusive layer range (default: all layers in file)\n"
+        "  --lora PATH[:SCALE] apply a GGUF LoRA adapter at run time (repeatable; default scale 1.0;\n"
+        "                      config key lora takes a comma-separated list)\n"
         "  --prompt-cache FILE reuse the common prefix with the previous run, saved in FILE\n"
         "  --expert-counts FILE\n"
         "                      remember expert use between runs (default FILE.counts\n"
@@ -238,6 +244,18 @@ static args parse_args(int argc, char **argv) {
         }
         else if (!strcmp(s, "--steer-mode")) { a.steer_mode = VAL(); a.steer_given |= STEER_GIVEN_MODE; }
         else if (!strcmp(s, "--steer-layers")) { a.steer_layers = VAL(); a.steer_given |= STEER_GIVEN_LAYERS; }
+        else if (!strcmp(s, "--lora")) {
+            const char *v = VAL();
+            lora_spec sp = {0};
+            char lerr[512];
+            if (lora_parse_spec(v, &sp, lerr, sizeof lerr) != 0) die("--lora: %s", lerr);
+            lora_spec *nl = realloc(a.lora_specs, (size_t)(a.n_lora_specs + 1) * sizeof *nl);
+            if (!nl) die("out of memory");
+            a.lora_specs = nl;
+            a.lora_specs[a.n_lora_specs++] = sp;
+            a.lora_from_cli = 1;
+            a.mgiven |= 1ULL << CK_LORA;
+        }
         else if (!strcmp(s, "--prompt-cache")) a.prompt_cache_path = VAL();
         else if (!strcmp(s, "--expert-counts")) a.counts_path = VAL();
         else if (!strcmp(s, "--preload-mib")) a.preload_mib = (size_t)atoll(VAL());
@@ -284,7 +302,7 @@ static double auto_mem_target(const args *a, const cfgvals *cv) {
 }
 
 static void apply_config(args *a, const cfgvals *cv) {
-#define FREE(k) (cv->v[k].set && !(a->mgiven & (1u << (k))))
+#define FREE(k) (cv->v[k].set && !(a->mgiven & (1ULL << (k))))
     engine_machine mc = {a->n_ctx, a->n_ubatch, a->n_threads, a->gpu, a->ngram_table, a->mgiven, 0, a->cpus}; // -c, -b, -t, --cpu/--gpu, --ngram-table and --cpus: shared with the engine entry
     engine_apply_machine_keys(&mc, cv);
     a->n_ctx = mc.n_ctx;
@@ -304,6 +322,11 @@ static void apply_config(args *a, const cfgvals *cv) {
     if (cv->v[CK_STEER_SCALE].set && !(a->steer_given & STEER_GIVEN_SCALE)) a->steer_scale = (float)cv->v[CK_STEER_SCALE].num;
     if (cv->v[CK_STEER_MODE].set && !(a->steer_given & STEER_GIVEN_MODE)) a->steer_mode = cv->v[CK_STEER_MODE].str;
     if (cv->v[CK_STEER_LAYERS].set && !(a->steer_given & STEER_GIVEN_LAYERS)) a->steer_layers = cv->v[CK_STEER_LAYERS].str;
+    if (!a->lora_from_cli && cv->v[CK_LORA].set && cv->v[CK_LORA].str && *cv->v[CK_LORA].str) {
+        char lerr[512];
+        if (lora_parse_config_list(cv->v[CK_LORA].str, &a->lora_specs, &a->n_lora_specs, lerr, sizeof lerr) != 0)
+            die("config lora: %s", lerr);
+    }
     if (a->interactive) { // these keys mean something only in -i and --tui; a one-shot run ignores them (its flags are an error there)
         const int tk = a->tui ? CK_TOOLS : CK_TOOLS_I;
         if (cv->v[tk].set && !(a->mgiven & (1u << CK_TOOLS))) a->tools_mode = !strcmp(cv->v[tk].str, "off") ? 1 : !strcmp(cv->v[tk].str, "ask") ? 2 : 3;
@@ -519,6 +542,15 @@ static model *open_model(const args *a, const gguf *g, mem_gov *mt) {
         fprintf(stderr, "sluice: steering %s (mode %s, scale %.4g%s%s)\n", a->steer_path, smode == STEER_PROJECT ? "project" : "add", (double)a->steer_scale,
                 a->steer_layers && *a->steer_layers ? ", layers " : "", a->steer_layers && *a->steer_layers ? a->steer_layers : "");
     }
+    if (a->n_lora_specs > 0) {
+        char lerr[512];
+        lora_set *ls = lora_load(g, a->lora_specs, a->n_lora_specs, lerr, sizeof lerr);
+        if (!ls) die("%s", lerr);
+        char lsum[256];
+        lora_summary(ls, lsum, sizeof lsum);
+        fprintf(stderr, "sluice: lora %s\n", lsum);
+        model_set_lora(m, ls);
+    }
     *mt = (mem_gov){.m = m};
     if (a->mem_target_gib > 0) mem_gov_start(mt, m, a->mem_target_gib, a->idle_floor_mib << 20, a->gov_start_mib << 20);
     return m;
@@ -695,6 +727,7 @@ int main(int argc, char **argv) {
 
     if (a.interactive) {
         const int rc = run_interactive(&a, g, tk, &st);
+        lora_free_specs(a.lora_specs, a.n_lora_specs);
         profile_free(cfg_file);
         cfgvals_free(&cv);
         free(model_copy);
@@ -738,7 +771,7 @@ int main(int argc, char **argv) {
     model *m = open_model(&a, g, &mt);
     double t_load = now_sec() - t0;
 
-    const uint64_t identity = gguf_identity(g);
+    const uint64_t identity = lora_identity_mix(gguf_identity(g), model_lora(m));
     char counts_default[4096];
     const char *counts_path = a.counts_path;
     if (!counts_path && a.prompt_cache_path) {
@@ -1050,6 +1083,7 @@ int main(int argc, char **argv) {
     free(sbuf);
     free(logits);
     model_free(m);
+    lora_free_specs(a.lora_specs, a.n_lora_specs);
     tokenizer_free(tk);
     gguf_close(g);
     profile_free(cfg_file);

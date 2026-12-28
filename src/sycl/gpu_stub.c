@@ -23,6 +23,8 @@ int gpu_q4_mtp(struct model *m, const int *tokens, const float *h_in, int n, flo
     return 0;
 }
 
+void gpu_lora_attach(gpu *g, const struct lora_set *ls) { (void)g; (void)ls; }
+
 void gpu_import_counts(size_t *total, size_t *live) { *total = 0; *live = 0; }
 size_t gpu_import_live_bytes(void) { return 0; }
 void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_bytes) { (void)g; *act_alloc = *act_touched = *heap_bytes = 0; }

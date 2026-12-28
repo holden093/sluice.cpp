@@ -3,6 +3,7 @@
 // preset, then the flags; the tokenizer with the profile's render and stop tokens; the model. main.c and the engine adapter (bridge/engine_real.c) share these functions, so the
 // two cannot resolve a setting differently.
 #include "gguf.h"
+#include "lora.h"
 #include "model.h"
 #include "pool.h"
 #include "profile.h"
@@ -17,7 +18,7 @@
 typedef struct {
     int n_ctx, n_ubatch, n_threads, gpu;
     const char *ngram_table;
-    unsigned mgiven;
+    uint64_t mgiven;
     int restore_points_mib; // the bytes budget of the engine's restore points (config key restore_points_mib, default RESTORE_POINTS_MIB_DEFAULT); only the serving engine uses it
     const char *cpus;       // --cpus or config key `cpus` (NULL: discovered defaults)
 } engine_machine;
@@ -40,6 +41,8 @@ typedef struct {
     const char *config_path;  // NULL: the default config file (docs/runbook/settings.md)
     int no_config;            // the tests: the user's config never reaches them
     const char *ngram_table;  // --ngram-table
+    const char *const *lora_args; // repeatable --lora PATH[:SCALE] (CLI overrides config key `lora`)
+    int n_lora_args;
     const char *preset;       // -P
     unsigned given;           // bits of PK_TEMP .. PK_THINK: the flags given, with their values in flag[]
     double flag[PK_N_NUM];

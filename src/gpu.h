@@ -9,6 +9,7 @@
 #include <stddef.h>
 
 struct model;
+struct lora_set;
 typedef struct gpu gpu;
 
 // 1 when this build has a GPU backend (SYCL), 0 in a CPU-only build (the stub): the default thread count follows the backend that decodes (main.c).
@@ -36,4 +37,7 @@ void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_
 
 // Logits of output row `row` of the last GPU decode, for row < model.gpu_logits.
 const float *gpu_row_logits(const gpu *g, int row);
+
+// Attaches (or clears when ls is NULL or inactive) runtime LoRA adapters on the GPU backend.
+void gpu_lora_attach(gpu *g, const struct lora_set *ls);
 

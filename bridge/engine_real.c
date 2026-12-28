@@ -10,6 +10,7 @@
 
 #include "chat.h"
 #include "gpu.h"
+#include "lora.h"
 #include "mem_gov.h"
 #include "model.h"
 #include "profile.h"
@@ -317,12 +318,18 @@ static float request_steer_scale(const engine *e, const engine_request *r) {
 }
 
 static void state_key(const engine *e, const engine_request *r, char *key, size_t keysz) {
+    const char *server_fp = lora_fingerprint(model_lora(e->o.m));
+    const char *req_ad = r->adapters ? r->adapters : "";
+    char ad_buf[256];
+    if (server_fp[0] && req_ad[0]) snprintf(ad_buf, sizeof ad_buf, "%s+%s", server_fp, req_ad);
+    else if (server_fp[0]) snprintf(ad_buf, sizeof ad_buf, "%s", server_fp);
+    else snprintf(ad_buf, sizeof ad_buf, "%s", req_ad);
     const float sc = request_steer_scale(e, r);
     char steer_hex[65] = "";
     if (model_steer_loaded(e->o.m) && sc != 0.0f)
         model_steer_fingerprint_at(e->o.m, sc, steer_hex);
     snprintf(key, keysz, "sluice-real;model=%016llx;profile=%016llx;kv=cell%zu;dev=%s;adapters=%s%s%s", (unsigned long long)e->model_id, (unsigned long long)e->profile_id,
-             model_kv_cell_bytes(e->o.m), e->cpu_only ? "cpu" : "gpu", r->adapters ? r->adapters : "", steer_hex[0] ? ";steer=" : "", steer_hex);
+             model_kv_cell_bytes(e->o.m), e->cpu_only ? "cpu" : "gpu", ad_buf, steer_hex[0] ? ";steer=" : "", steer_hex);
 }
 
 // the tokens of the request and its state key. 0, or -1 with err.
@@ -386,7 +393,7 @@ static int render_request(const engine *e, const engine_request *r, engine_token
 static void answer_job(engine *e, const job *j, int worker_thread) {
     engine_token *toks = NULL;
     int64_t n = 0;
-    char key[600], err[300];
+    char key[640], err[300];
     const int rc = render_request(e, j->r, &toks, &n, key, sizeof key, err, sizeof err);
     qev *q = mk(j->count ? ENG_COUNT : ENG_TOKENS);
     q->ev.count_id = j->id;
@@ -1400,7 +1407,7 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     e->opt = *opt;
     if (engine_open(&opt->open, &e->o, err, errsz)) { free(e); return NULL; }
     e->cpu_only = !model_on_gpu(e->o.m); // the loaded model, not the request: a GPU that is not there leaves the run on the CPU
-    e->model_id = gguf_identity(e->o.g);
+    e->model_id = lora_identity_mix(gguf_identity(e->o.g), model_lora(e->o.m));
     // presets: the base, then each of the profile's, resolved once with the same flags
     const settings *base = &e->o.st;
     e->profile_id = profile_identity(base);

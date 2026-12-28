@@ -239,9 +239,10 @@ struct model {
 
     struct gpu *gpu; // NULL unless the model was loaded with model_params.gpu
     int gpu_logits;  // output rows of the last decode whose logits the GPU computed
-
     struct steer_vec *steer; // loaded activation steering vector (src/steer.h), or NULL
     float steer_scale;       // active steering scale (0.0f = strict no-op)
+    struct lora_set *lora;   // runtime LoRA adapters (owned by model, freed in model_free), or NULL
+    int lora_active;         // cached lora_active(lora) for fast no-op check in mat_mul
 };
 
 // KV layout keeps each scan's reads contiguous, so the prefetcher can follow them.

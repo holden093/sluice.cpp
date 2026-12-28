@@ -177,12 +177,14 @@ int q4_mtp_gpu(model *m, const int *tokens, const float *h_in, int n, float *h_o
             sub.n_out = K;
             sub.data = mv.rows;
             mm(&sub, in, a->mtp_logits, 1);
+            if (g->lora) gpu_lora_apply_rows(g, m->output.t->name, a->mtp_hout, a->mtp_logits, 1, K, mv.v.ids.data());
             mtp_tap("mtp_logits", a->mtp_logits, 1, K);
             sk_wait();
             for (int i = 0; i < V; i++) logits[i] = -INFINITY;
             for (int i = 0; i < K; i++) logits[mv.v.ids[(size_t)i]] = a->mtp_logits[i];
         } else {
             mm(&m->output, in, a->mtp_logits, 1);
+            if (g->lora) gpu_lora_apply(g, m->output.t->name, a->mtp_hout, a->mtp_logits, 1);
             mtp_tap("mtp_logits", a->mtp_logits, 1, V);
             sk_wait();
             memcpy(logits, a->mtp_logits, (size_t)V * sizeof(float));
