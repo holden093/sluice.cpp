@@ -56,6 +56,10 @@ typedef struct {
     double idle_release;   // --idle-release seconds: 0 never
     int idle_floor_mib, grow_bg, preload_hot;
     int interactive;       // a program that waits for requests (the server): the governor's default target applies, and the idle release, start small and preload
+    // Activation steering (src/steer.h): steer_given holds STEER_GIVEN_* bits for flags that override config keys.
+    unsigned steer_given;
+    const char *steer_path, *steer_mode, *steer_layers;
+    float steer_scale;
 } engine_open_opts;
 
 typedef struct {
@@ -82,6 +86,7 @@ typedef struct {
     double mem_target_gib, idle_release;
     size_t gov_start_bytes, idle_floor_bytes;
     int preload_hot;
+    float steer_scale; // resolved default steering scale (0.0f when off)
 } engine_open_result;
 
 // 0, or -1 with the reason in err (a config or profile error, an unknown preset, a draft limit). A file that cannot be read is fatal, as on the command line.

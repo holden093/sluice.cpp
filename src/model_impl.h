@@ -239,6 +239,9 @@ struct model {
 
     struct gpu *gpu; // NULL unless the model was loaded with model_params.gpu
     int gpu_logits;  // output rows of the last decode whose logits the GPU computed
+
+    struct steer_vec *steer; // loaded activation steering vector (src/steer.h), or NULL
+    float steer_scale;       // active steering scale (0.0f = strict no-op)
 };
 
 // KV layout keeps each scan's reads contiguous, so the prefetcher can follow them.

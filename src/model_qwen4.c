@@ -8,6 +8,7 @@
 #include "gpu.h"
 #include "model_impl.h"
 #include "quant.h"
+#include "steer.h"
 #include "util.h"
 
 #include <math.h>
@@ -579,6 +580,8 @@ void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop,
     model_ffn(m, l, il, si, mixed, nf, out);
     if (tap && m->q4_inner_taps) tap(tap_ctx, "blk_out", il, out, nf, D);
     model_q4_hc_combine(m, res_f, out, inject, nf);
+    if (!is_head && steer_layer_active(m->steer, il, m->steer_scale))
+        steer_apply_cpu(steer_layer_vec(m->steer, il), steer_mode(m->steer), m->steer_scale, res_f, nf * hc, D);
     if (tap) tap(tap_ctx, "l_last", il, res_f, nf, hc * D);
     m->q4_tap = NULL;
     m->q4_tap_ctx = NULL;

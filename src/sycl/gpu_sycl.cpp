@@ -24,9 +24,11 @@
 extern "C" {
 #include "lp_sparse.h"
 #include "kernels_lp.h"
+#include "kernels_steer.h"
 #include "gpu.h"
 #include "model_impl.h"
 #include "quant.h"
+#include "steer.h"
 #include "util.h"
 }
 #include "sycl/gpu_sycl_test.h"
@@ -81,6 +83,9 @@ struct gpu {
     RepackCtx *repack; // [cache]
     uint8_t *act;
     size_t act_bytes;
+    float *steer_dev;           // lazily allocated [n_layer][n_embd] shared buffer when steering is active
+    size_t steer_dev_bytes;
+    const struct steer_vec *steer_src; // tracks m->steer pointer to refresh device copy on reload
     // LP-B12 (model_gpu_sparse: on for a context past the dense reach unless SLUICE_GPU_SPARSE=0): the indexer's selection and the attention over the picked cells on the device (src/sycl/lp_sparse.cpp)
     int lp_on;
     lp_scratch *lp;
@@ -466,6 +471,20 @@ void record_b(gpu *g, int il, int n, int n_tiles) {
     experts_down(g, l, n_tiles);
     prof(g, "experts down");
     sk_combine(a->down, a->weights, a->sh_down, a->sh_g, a->sa, a->cur, n, D);
+    if (!m->hc && steer_layer_active(m->steer, il, m->steer_scale)) {
+        const size_t bytes = (size_t)m->n_layer * (size_t)D * sizeof(float);
+        const size_t map_bytes = (bytes + 4095) & ~(size_t)4095;
+        if (g->steer_src != m->steer) {
+            if (!g->steer_dev) {
+                g->steer_dev = static_cast<float *>(map_shared(map_bytes));
+                g->steer_dev_bytes = map_bytes;
+            }
+            sk_wait();
+            memcpy(g->steer_dev, steer_all_vecs(m->steer), bytes);
+            g->steer_src = m->steer;
+        }
+        sk_steer_apply(g->steer_dev + (size_t)il * (size_t)D, steer_mode(m->steer), m->steer_scale, a->cur, n, D);
+    }
     prof(g, "combine");
 }
 
@@ -1088,7 +1107,8 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
     q4_tap(rf, "blk_out", a->blk, rf.n, D);
     // tests only: the layer's LAST kernel starts late (the waits inside the layer have absorbed the spin at its start), so a CPU read of the residual that skipped its wait sees the layer's input
     if (g->q4_delay_iters > 0) sk_test_spin(reinterpret_cast<int *>(g->a.sh_g), g->q4_delay_iters);
-    if (next && r.fuse && !q4_tapped(r, "l_last") && !q4_tapped(r, "hc_norm")) {
+    const bool steer_here = (si >= 0) && steer_layer_active(m->steer, il, m->steer_scale);
+    if (next && !steer_here && r.fuse && !q4_tapped(r, "l_last") && !q4_tapped(r, "hc_norm")) {
         // across the layers: the combine and the next layer's attention norm (crop is 0 here: the layer is not the last)
         const int fnd = in_format(next->hc_attn_down.t->type);
         sk_hc_combine_norm(fnd != GPU_IN_FLOAT ? next->hc_attn_down.t->type : 0, res_f, a->blk, a->inject, a->xn, next->hc_attn_norm, rf.n, 0, hc, D, m->rms_eps, a->xq, a->xqd);
@@ -1096,6 +1116,20 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
         return true;
     }
     sk_hc_combine(res_f, a->blk, a->inject, rf.n, hc, D);
+    if (steer_here) {
+        const size_t bytes = (size_t)m->n_layer * (size_t)D * sizeof(float);
+        const size_t map_bytes = (bytes + 4095) & ~(size_t)4095;
+        if (g->steer_src != m->steer) {
+            if (!g->steer_dev) {
+                g->steer_dev = static_cast<float *>(map_shared(map_bytes));
+                g->steer_dev_bytes = map_bytes;
+            }
+            sk_wait();
+            memcpy(g->steer_dev, steer_all_vecs(m->steer), bytes);
+            g->steer_src = m->steer;
+        }
+        sk_steer_apply(g->steer_dev + (size_t)il * (size_t)D, steer_mode(m->steer), m->steer_scale, res_f, rf.n * hc, D);
+    }
     q4_prof_end(g, "hc_mix", "hc_mix.combine");
     q4_tap(rf, "l_last", res_f, rf.n, hc * D);
     return false;
@@ -1846,6 +1880,7 @@ void gpu_destroy(gpu *g) {
     lp_scratch_free(g->lp);
     if (g->lp_dump_idx) fclose(g->lp_dump_idx);
     if (g->lp_dump_scores) fclose(g->lp_dump_scores);
+    if (g->steer_dev) unmap_shared(g->steer_dev, g->steer_dev_bytes);
     unmap_shared(g->act, g->act_bytes);
     for (int ic = 0; ic < g->m->n_caches; ic++)
         if (g->repack[ic].planar) {

@@ -382,6 +382,10 @@ static const key_def config_keys[CK_N] = {
     CKEY(CK_RESTORE_POINTS_MIB, "restore_points_mib", K_WHOLE, 0, 0, NULL, CK_MIB_MAX),
     CKEY(CK_DRAFT_COST, "draft_cost", K_BOOL),
     CKEY(CK_CPUS, "cpus", K_STR),
+    CKEY(CK_STEER, "steer", K_STR, 1),
+    CKEY(CK_STEER_SCALE, "steer_scale", K_NUM),
+    CKEY(CK_STEER_MODE, "steer_mode", K_STR, 0, 0, "add|project"),
+    CKEY(CK_STEER_LAYERS, "steer_layers", K_STR),
 };
 #undef CKEY
 

@@ -189,6 +189,10 @@ Keys at the top level:
 | `idle_floor_mib` | `--idle-floor-mib` | MiB that the cache keeps while released. 0 (default): the smallest possible size |
 | `restore_points_mib` | `--restore-points-mib` (of `sluice-server`) | The server's restore points: the MiB they may hold together (default 512, about 8 points of Qwen4 at the default context). 0: no points, every turn runs from the start. The server loads the expert cache with `cache_mib` minus this value, so the points do not come on top of the cache ([memory](memory.md#restore-points-of-the-server)); with the governor they are counted in the process memory instead, and the governor can take them back |
 | `ngram_table` | `--ngram-table` | Qwen4 only: the full path of the n-gram table file (BF16, Q8_0 or IQ4_NL rows) to read instead of the model's second part, which may then be missing (`~` is not expanded). Best in a `[model NAME]` section ([the n-gram table](running.md#the-n-gram-table)) |
+| `steer` | `--steer` | path to an activation steering vector (GGUF control vector or raw `SLVS` f32 file; `~` is expanded at top level) |
+| `steer_scale` | `--steer-scale` | steering strength (number; default `0`, which is a strict no-op) |
+| `steer_mode` | `--steer-mode` | `add` or `project` (default `add`) |
+| `steer_layers` | `--steer-layers` | zero-indexed inclusive layer range `A-B` or single layer `A` (default: all layers in the file) |
 | `draft_cost` | `--draft-cost on\|off` | with `--draft-max`: a cost model chooses the depth of each drafting step (`--draft-max` is its upper bound) instead of always drafting `--draft-max` tokens. Default off, for every model and preset. `sluice` only: `sluice-server` always drafts at `--draft-max` and ignores the key |
 | `preload_hot` | `--preload-hot on\|off` | `--tui`, `-i` and `sluice-server` on the GPU: fill the cache from the hot list while the program waits (default on when `profiles/<arch>.hotlist` exists) |
 | `grow_background` | `--grow-background on\|off` | `--tui`, `-i` and `sluice-server` on the GPU: start with a small cache (the idle floor) and grow it in the background (default on) |

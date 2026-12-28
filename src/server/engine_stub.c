@@ -304,6 +304,7 @@ static char *describe(const engine_request *r) {
     if (r->set & ENG_SET_TOP_K) yyjson_mut_obj_add_sint(d, o, "top_k", r->top_k);
     if (r->set & ENG_SET_MIN_P) yyjson_mut_obj_add_real(d, o, "min_p", r->min_p);
     if (r->set & ENG_SET_PRESENCE_PENALTY) yyjson_mut_obj_add_real(d, o, "presence_penalty", r->presence_penalty);
+    if (r->set & ENG_SET_STEER_SCALE) yyjson_mut_obj_add_real(d, o, "steer_scale", r->steer_scale);
     if (r->set & ENG_SET_SEED) yyjson_mut_obj_add_sint(d, o, "seed", r->seed);
     if (r->prefill) yyjson_mut_obj_add_str(d, o, "prefill", r->prefill);
     if (r->one_tool_call) yyjson_mut_obj_add_bool(d, o, "one_tool_call", 1);
@@ -481,7 +482,12 @@ static void state_key(engine *e, const engine_request *r, char *key, size_t n) {
             fclose(f);
         }
     }
-    snprintf(key, n, "stub;adapters=%s%s%s", r->adapters ? r->adapters : "", *extra ? ";" : "", extra);
+    char steer_part[48] = "";
+    if (r->set & ENG_SET_STEER_SCALE) {
+        double sc = r->steer_scale == 0.0 ? 0.0 : r->steer_scale;
+        if (sc != 0.0) snprintf(steer_part, sizeof steer_part, ";steer_scale=%.6g", sc);
+    }
+    snprintf(key, n, "stub;adapters=%s%s%s%s", r->adapters ? r->adapters : "", *extra ? ";" : "", extra, steer_part);
 }
 
 // counts (one thread, in the order they were asked for) and tokenizations (a pool of STUB_TOKENIZERS threads: a slow one does not hold up another)

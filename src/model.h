@@ -222,3 +222,13 @@ void model_set_debug(model *m, FILE *layer_out, FILE *experts_out);
 // and the attention layers' KV cells. See model.c for the formats.
 void model_set_attn_dump(model *m, FILE *out, int from_pos);
 void model_dump_kv(const model *m, FILE *out);
+
+// Activation steering (src/steer.h): loads a GGUF control vector or raw SLVS file and sets the active scale.
+// Passing path == NULL clears steering. Returns 0 on success, -1 with err populated on failure.
+int model_set_steer(model *m, const char *path, float scale, int mode, int layer_first, int layer_last, char *err, size_t errsz);
+void model_set_steer_scale(model *m, float scale);
+float model_steer_scale(const model *m);
+int model_steer_loaded(const model *m);
+void model_steer_fingerprint(const model *m, char out_hex[65]);
+void model_steer_fingerprint_at(const model *m, float scale, char out_hex[65]);
+uint64_t model_steer_fingerprint_u64(const model *m);

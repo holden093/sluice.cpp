@@ -31,6 +31,10 @@ This page lists every command-line option for `sluice`, `sluice-server`, `sluice
 | `--cpus LIST\|all` | discovered P-cores first | CPUs for the worker pool, such as `0-3,6,8-9` or `all` physical cores (one sibling per core). Config key `cpus`. |
 | `--no-pin` | off | Do not pin worker threads to specific CPUs. |
 | `--ngram-table FILE` | model built-in part | Qwen4 only: read the n-gram table from `FILE` instead of the model's part file. |
+| `--steer FILE` | none | Load an activation steering vector (GGUF control vector or raw `SLVS` f32 file). |
+| `--steer-scale F` | `0` | Activation steering strength (`-100` to `100`). `0` leaves output byte-identical. |
+| `--steer-mode M` | `add` | Activation steering mode: `add` (add scaled direction) or `project` (remove component along unit direction). |
+| `--steer-layers A-B` | all in file | Zero-indexed inclusive layer range (or single layer `A`) where steering is applied. |
 | `--cache-mib N` | `8192` or preset | Fixed size of the routed-expert cache in MiB. |
 | `--mem-target-gib F` | auto in `--tui` (up to 24 GiB, max 75% RAM/cgroup); `0` in one-shot | Keep total process memory near `F` GiB by resizing the expert cache. Replaces `--cache-mib`. `0` disables the governor. |
 | `--idle-release S` | `300` in `--tui`; `0` in one-shot | Give the expert cache and GPU imports back after `S` seconds idle. `0` disables release. |
@@ -82,6 +86,10 @@ This page lists every command-line option for `sluice`, `sluice-server`, `sluice
 | `--gpu` | on | Decode on the integrated GPU (default when built with SYCL). |
 | `--cpu` | off | Decode on the CPU only. |
 | `--ngram-table FILE` | model built-in part | Qwen4 only: read the n-gram table from `FILE`. |
+| `--steer FILE` | none | Load an activation steering vector (GGUF control vector or raw `SLVS` f32 file). |
+| `--steer-scale F` | `0` | Default activation steering strength (`-100` to `100`). Requests may override it with `steer_scale`. |
+| `--steer-mode M` | `add` | Activation steering mode: `add` or `project`. |
+| `--steer-layers A-B` | all in file | Zero-indexed inclusive layer range (or single layer `A`) where steering is applied. |
 | `--cache-mib N` | governor or config | Fixed expert cache size in MiB. Restore points come out of this budget. |
 | `--draft-max N` | profile (`1` for Qwen4) | Speculative drafting depth with the MTP head (`0` disables). |
 | `--restore-points-mib N` | `512` | Memory budget in MiB for saved conversation restore points (`0` disables). |

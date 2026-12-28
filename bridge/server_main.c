@@ -4,6 +4,7 @@
 #include "api.h"
 #include "cpu_check.h"
 #include "engine_real.h"
+#include "steer.h"
 #include "util.h"
 
 #include <errno.h>
@@ -31,6 +32,10 @@ static const char usage_text[] =
     "      --cpu                   decode on the CPU\n"
     "      --gpu                   decode on the GPU (the default, where the build has one)\n"
     "      --ngram-table FILE      Qwen4: the n-gram table file\n"
+    "      --steer FILE            activation steering vector (GGUF control vector or raw SLVS f32)\n"
+    "      --steer-scale F         default steering strength (default 0: strict no-op)\n"
+    "      --steer-mode M          add or project (default add)\n"
+    "      --steer-layers A-B      0-indexed inclusive layer range (default: all layers in file)\n"
     "      --cache-mib N           MiB of the routed expert cache; the restore points come out of it\n"
     "      --draft-max N           speculative decoding with the model's draft head (0: off)\n"
     "      --restore-points-mib N  MiB for the restore points of the conversation (default 512; 0: none)\n"
@@ -121,6 +126,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(k, "-t")) opt.open.n_threads = (int)number(k, v, 1, INT_MAX);
         else if (!strcmp(k, "--cpus")) opt.open.cpus = v;
         else if (!strcmp(k, "--ngram-table")) opt.open.ngram_table = v;
+        else if (!strcmp(k, "--steer")) { opt.open.steer_path = v; opt.open.steer_given |= STEER_GIVEN_PATH; }
+        else if (!strcmp(k, "--steer-scale")) {
+            char *end;
+            const double sc = strtod(v, &end);
+            if (end == v || *end || !(sc >= -100.0 && sc <= 100.0)) die("%s takes a number from -100 to 100, not '%s'", k, v);
+            opt.open.steer_scale = (float)sc;
+            opt.open.steer_given |= STEER_GIVEN_SCALE;
+        }
+        else if (!strcmp(k, "--steer-mode")) { opt.open.steer_mode = v; opt.open.steer_given |= STEER_GIVEN_MODE; }
+        else if (!strcmp(k, "--steer-layers")) { opt.open.steer_layers = v; opt.open.steer_given |= STEER_GIVEN_LAYERS; }
         else if (!strcmp(k, "--cache-mib")) { opt.open.flag[PK_CACHE_MIB] = (double)number(k, v, 0, 1 << 30); opt.open.given |= 1u << PK_CACHE_MIB; }
         else if (!strcmp(k, "--draft-max")) { opt.open.flag[PK_DRAFT_MAX] = (double)number(k, v, 0, INT_MAX); opt.open.given |= 1u << PK_DRAFT_MAX; }
         else if (!strcmp(k, "--restore-points-mib")) { const long long n = number(k, v, 0, 1 << 30); opt.open.restore_points_mib = n ? (int)n : -1; }

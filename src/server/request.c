@@ -330,7 +330,8 @@ static int options_of(parsed *p, yyjson_val *root, const char *const *presets) {
     if (number_of(p, root, "temperature", 0, 1e300, ENG_SET_TEMPERATURE, &e->temperature) ||
         number_of(p, root, "top_p", 0, 1, ENG_SET_TOP_P, &e->top_p) ||
         number_of(p, root, "min_p", 0, 1, ENG_SET_MIN_P, &e->min_p) ||
-        number_of(p, root, "presence_penalty", -2, 2, ENG_SET_PRESENCE_PENALTY, &e->presence_penalty))
+        number_of(p, root, "presence_penalty", -2, 2, ENG_SET_PRESENCE_PENALTY, &e->presence_penalty) ||
+        number_of(p, root, "steer_scale", -100, 100, ENG_SET_STEER_SCALE, &e->steer_scale))
         return -1;
     int given;
     if (integer_of(p, root, "top_k", 0, &e->top_k, &given)) return -1;

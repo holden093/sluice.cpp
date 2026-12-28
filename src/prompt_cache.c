@@ -237,7 +237,15 @@ static const char *load_body(prompt_cache *c, int fd, const file_header *h) {
     return err;
 }
 
+static uint64_t effective_identity(const model *m, uint64_t identity) {
+    const uint64_t sf = model_steer_fingerprint_u64(m);
+    if (!sf) return identity;
+    const uint64_t h = identity ^ (sf + 0x9e3779b97f4a7c15ULL + (identity << 6) + (identity >> 2));
+    return h ? h : 1;
+}
+
 const char *pc_load(prompt_cache *c, const char *path, uint64_t identity) {
+    identity = effective_identity(c->m, identity);
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         if (errno == ENOENT) return NULL;
@@ -267,6 +275,7 @@ const char *pc_load(prompt_cache *c, const char *path, uint64_t identity) {
 
 uint64_t pc_save(prompt_cache *c, const char *path, uint64_t identity) {
     model *m = c->m;
+    identity = effective_identity(m, identity);
     int n_hist;
     const int *hist = model_history(m, &n_hist);
     const uint64_t cell_bytes = model_kv_cell_bytes(m);

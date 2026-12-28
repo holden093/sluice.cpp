@@ -308,9 +308,17 @@ static int build_call(rbuild *b, const engine_tool_call *tc, chat_call *out, cha
 }
 
 // The state key (engine.h): what is outside the tokens and changes the state. A turn recomputes it to check a resume against the slot's.
+static float request_steer_scale(const engine *e, const engine_request *r) {
+    return (r->set & ENG_SET_STEER_SCALE) ? (float)r->steer_scale : e->o.steer_scale;
+}
+
 static void state_key(const engine *e, const engine_request *r, char *key, size_t keysz) {
-    snprintf(key, keysz, "sluice-real;model=%016llx;profile=%016llx;kv=cell%zu;dev=%s;adapters=%s", (unsigned long long)e->model_id, (unsigned long long)e->profile_id,
-             model_kv_cell_bytes(e->o.m), e->cpu_only ? "cpu" : "gpu", r->adapters ? r->adapters : "");
+    const float sc = request_steer_scale(e, r);
+    char steer_hex[65] = "";
+    if (model_steer_loaded(e->o.m) && sc != 0.0f)
+        model_steer_fingerprint_at(e->o.m, sc, steer_hex);
+    snprintf(key, keysz, "sluice-real;model=%016llx;profile=%016llx;kv=cell%zu;dev=%s;adapters=%s%s%s", (unsigned long long)e->model_id, (unsigned long long)e->profile_id,
+             model_kv_cell_bytes(e->o.m), e->cpu_only ? "cpu" : "gpu", r->adapters ? r->adapters : "", steer_hex[0] ? ";steer=" : "", steer_hex);
 }
 
 // the tokens of the request and its state key. 0, or -1 with err.
@@ -1026,6 +1034,7 @@ static void run_turn(engine *e, const engine_request *r) {
         slot_set(e, NULL, 0);
     }
     snprintf(e->slot_key, sizeof e->slot_key, "%s", key);
+    model_set_steer_scale(m, request_steer_scale(e, r));
     atomic_store(&e->ctx_used, model_n_past(m));
     qev *pq = mk(ENG_PROMPT);
     pq->ev.prompt_tokens = (int64_t)n;

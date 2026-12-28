@@ -13,6 +13,7 @@
 #include "prompt_cache.h"
 #include "repl.h"
 #include "sampler.h"
+#include "steer.h"
 #include "tokenizer.h"
 #include "tools.h"
 #include "term.h"
@@ -51,6 +52,9 @@ typedef struct {
     int no_config;
     const cfgvals *cfg; // the config file's values for this model (NULL without a config file)
     uint64_t seed;
+    unsigned steer_given; // STEER_GIVEN_* bits
+    const char *steer_path, *steer_mode, *steer_layers;
+    float steer_scale;
 } args;
 
 // Test and log switches, read once (E5 fix: they were read with getenv at every release, regrow and preload end).
@@ -116,6 +120,10 @@ static void usage(void) {
         "                      grow it to its size in the background (default on)\n"
         "  --ngram-table FILE  models with an n-gram table: read the table from FILE instead of the model's\n"
         "                      own part file (config key ngram_table)\n"
+        "  --steer FILE        activation steering vector (GGUF control vector or raw SLVS f32)\n"
+        "  --steer-scale F     steering strength (default 0: strict no-op; config key steer_scale)\n"
+        "  --steer-mode M      add or project (default add; config key steer_mode)\n"
+        "  --steer-layers A-B  0-indexed inclusive layer range (default: all layers in file)\n"
         "  --prompt-cache FILE reuse the common prefix with the previous run, saved in FILE\n"
         "  --expert-counts FILE\n"
         "                      remember expert use between runs (default FILE.counts\n"
@@ -219,6 +227,17 @@ static args parse_args(int argc, char **argv) {
             a.mgiven |= 1u << CK_IDLE_FLOOR_MIB;
         }
         else if (!strcmp(s, "--ngram-table")) { a.ngram_table = VAL(); a.mgiven |= 1u << CK_NGRAM_TABLE; }
+        else if (!strcmp(s, "--steer")) { a.steer_path = VAL(); a.steer_given |= STEER_GIVEN_PATH; }
+        else if (!strcmp(s, "--steer-scale")) {
+            const char *v = VAL();
+            char *end;
+            const double sc = strtod(v, &end);
+            if (end == v || *end || !(sc >= -100.0 && sc <= 100.0)) die("--steer-scale takes a number from -100 to 100, not '%s'", v);
+            a.steer_scale = (float)sc;
+            a.steer_given |= STEER_GIVEN_SCALE;
+        }
+        else if (!strcmp(s, "--steer-mode")) { a.steer_mode = VAL(); a.steer_given |= STEER_GIVEN_MODE; }
+        else if (!strcmp(s, "--steer-layers")) { a.steer_layers = VAL(); a.steer_given |= STEER_GIVEN_LAYERS; }
         else if (!strcmp(s, "--prompt-cache")) a.prompt_cache_path = VAL();
         else if (!strcmp(s, "--expert-counts")) a.counts_path = VAL();
         else if (!strcmp(s, "--preload-mib")) a.preload_mib = (size_t)atoll(VAL());
@@ -281,6 +300,10 @@ static void apply_config(args *a, const cfgvals *cv) {
     if (FREE(CK_PRELOAD_HOT)) a->preload_hot = cv->v[CK_PRELOAD_HOT].num != 0;
     if (FREE(CK_TUI_MOUSE)) a->tui_mouse = cv->v[CK_TUI_MOUSE].num != 0;
     if (FREE(CK_DRAFT_COST)) a->draft_cost = cv->v[CK_DRAFT_COST].num != 0;
+    if (cv->v[CK_STEER].set && !(a->steer_given & STEER_GIVEN_PATH)) a->steer_path = cv->v[CK_STEER].str;
+    if (cv->v[CK_STEER_SCALE].set && !(a->steer_given & STEER_GIVEN_SCALE)) a->steer_scale = (float)cv->v[CK_STEER_SCALE].num;
+    if (cv->v[CK_STEER_MODE].set && !(a->steer_given & STEER_GIVEN_MODE)) a->steer_mode = cv->v[CK_STEER_MODE].str;
+    if (cv->v[CK_STEER_LAYERS].set && !(a->steer_given & STEER_GIVEN_LAYERS)) a->steer_layers = cv->v[CK_STEER_LAYERS].str;
     if (a->interactive) { // these keys mean something only in -i and --tui; a one-shot run ignores them (its flags are an error there)
         const int tk = a->tui ? CK_TOOLS : CK_TOOLS_I;
         if (cv->v[tk].set && !(a->mgiven & (1u << CK_TOOLS))) a->tools_mode = !strcmp(cv->v[tk].str, "off") ? 1 : !strcmp(cv->v[tk].str, "ask") ? 2 : 3;
@@ -484,6 +507,18 @@ static model *open_model(const args *a, const gguf *g, mem_gov *mt) {
         fprintf(stderr, "sluice: cpus %s (%s)\n", cbuf, a->no_pin ? "unpinned" : "pinned");
     }
     model *m = model_load(a->model, g, &mp);
+    if (a->steer_path && *a->steer_path) {
+        int smode = STEER_ADD, l0 = -1, l1 = -1;
+        if (steer_parse_mode(a->steer_mode ? a->steer_mode : "add", &smode) < 0)
+            die("--steer-mode takes add or project, not '%s'", a->steer_mode ? a->steer_mode : "");
+        if (a->steer_layers && *a->steer_layers && steer_parse_layers(a->steer_layers, &l0, &l1) < 0)
+            die("--steer-layers takes A-B or A (0-indexed inclusive), not '%s'", a->steer_layers);
+        char serr[512];
+        if (model_set_steer(m, a->steer_path, a->steer_scale, smode, l0, l1, serr, sizeof serr) < 0)
+            die("steering: %s", serr);
+        fprintf(stderr, "sluice: steering %s (mode %s, scale %.4g%s%s)\n", a->steer_path, smode == STEER_PROJECT ? "project" : "add", (double)a->steer_scale,
+                a->steer_layers && *a->steer_layers ? ", layers " : "", a->steer_layers && *a->steer_layers ? a->steer_layers : "");
+    }
     *mt = (mem_gov){.m = m};
     if (a->mem_target_gib > 0) mem_gov_start(mt, m, a->mem_target_gib, a->idle_floor_mib << 20, a->gov_start_mib << 20);
     return m;

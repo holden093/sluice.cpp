@@ -4,6 +4,7 @@
 #include "arch.h"
 #include "gpu.h"
 #include "mem_gov.h"
+#include "steer.h"
 #include "util.h"
 
 #include <stdio.h>
@@ -177,6 +178,35 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
         fprintf(stderr, "sluice: cpus %s (%s)\n", cbuf, o->no_pin ? "unpinned" : "pinned");
     }
     model *m = model_load(path, g, &mp);
+    const char *steer_path = (o->steer_given & STEER_GIVEN_PATH) ? o->steer_path : (cv.v[CK_STEER].set ? cv.v[CK_STEER].str : NULL);
+    const float steer_scale = (o->steer_given & STEER_GIVEN_SCALE) ? o->steer_scale : (cv.v[CK_STEER_SCALE].set ? (float)cv.v[CK_STEER_SCALE].num : 0.0f);
+    const char *steer_mode_s = (o->steer_given & STEER_GIVEN_MODE) ? o->steer_mode : (cv.v[CK_STEER_MODE].set ? cv.v[CK_STEER_MODE].str : "add");
+    const char *steer_layers_s = (o->steer_given & STEER_GIVEN_LAYERS) ? o->steer_layers : (cv.v[CK_STEER_LAYERS].set ? cv.v[CK_STEER_LAYERS].str : NULL);
+    int steer_mode = STEER_ADD, steer_l0 = -1, steer_l1 = -1;
+    if (steer_path && *steer_path) {
+        if (steer_parse_mode(steer_mode_s, &steer_mode) < 0) {
+            snprintf(err, errsz, "--steer-mode takes add or project, not '%s'", steer_mode_s ? steer_mode_s : "");
+            goto steer_fail;
+        }
+        if (steer_layers_s && *steer_layers_s && steer_parse_layers(steer_layers_s, &steer_l0, &steer_l1) < 0) {
+            snprintf(err, errsz, "--steer-layers takes A-B or A (0-indexed inclusive), not '%s'", steer_layers_s);
+            goto steer_fail;
+        }
+        if (model_set_steer(m, steer_path, steer_scale, steer_mode, steer_l0, steer_l1, err, errsz) < 0) {
+        steer_fail:
+            model_free(m);
+            tokenizer_free(tk);
+            settings_free(&st);
+            gguf_close(g);
+            profile_free(cfg_file);
+            cfgvals_free(&cv);
+            free(model_copy);
+            return -1;
+        }
+        fprintf(stderr, "sluice: steering %s (mode %s, scale %.4g%s%s)\n", steer_path, steer_mode == STEER_PROJECT ? "project" : "add", (double)steer_scale,
+                steer_layers_s && *steer_layers_s ? ", layers " : "", steer_layers_s && *steer_layers_s ? steer_layers_s : "");
+    }
+    r->steer_scale = steer_scale;
     r->g = g;
     r->st = st;
     r->tk = tk;

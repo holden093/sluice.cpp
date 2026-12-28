@@ -101,6 +101,7 @@ enum {
     ENG_SET_MIN_P = 8,
     ENG_SET_PRESENCE_PENALTY = 16,
     ENG_SET_SEED = 32,
+    ENG_SET_STEER_SCALE = 64,
 };
 
 typedef enum {
@@ -132,7 +133,7 @@ typedef struct {
     const char *reasoning_effort;  // as sent ("none" arrives as "off"), or NULL; unknown values are the engine's to ignore
     int enable_thinking;           // -1 not given, 0: no ENG_REASONING events and no thinking at all, 1
     unsigned set;                  // ENG_SET_*
-    double temperature, top_p, min_p, presence_penalty;
+    double temperature, top_p, min_p, presence_penalty, steer_scale;
     int64_t top_k;
     int64_t seed;
     // 0 not given. The engine also applies its own limit, and cuts a larger value to what the context still holds; the

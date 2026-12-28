@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include "model.h"
 #include "quant.h"
+#include "steer.h"
 #include "util.h"
 
 #include <errno.h>
@@ -722,6 +723,7 @@ void model_free(model *m) {
         if (m->slots[i].kind >= 0) state_ops_for(m->slots[i].kind)->free(m, &m->slots[i]);
     free(m->slots);
     unmap_shared(m->res, m->res_cap);
+    steer_free(m->steer);
     free(m->layers);
     free(m);
 }
@@ -2351,6 +2353,8 @@ static void layer_tail(const visit *v, const float *attn) {
         const float *s = sa + (size_t)t * (size_t)D;
         for (int i = 0; i < D; i++) o[i] = f[i] + s[i];
     }
+    if (!(m->mtp && v->il == m->head) && steer_layer_active(m->steer, v->il, m->steer_scale))
+        steer_apply_cpu(steer_layer_vec(m->steer, v->il), steer_mode(m->steer), m->steer_scale, v->next, nf, D);
     if (m->dbg_layer) fwrite(v->next, 4, (size_t)nf * (size_t)D, m->dbg_layer);
 }
 
@@ -2714,4 +2718,34 @@ void model_attn_scan(model *m, slot_state *st, const float *q, int pos, const in
     idx_sel sel = {&count, &cp};
     attn_ctx c = {m, st, 1, pos, q, out, &sel};
     for (int kh = 0; kh < m->n_head_kv; kh++) attn_scan_parallel(&c, 0, kh);
+}
+
+int model_set_steer(model *m, const char *path, float scale, int mode, int layer_first, int layer_last, char *err, size_t errsz) {
+    if (!path || !*path) {
+        steer_free(m->steer);
+        m->steer = NULL;
+        m->steer_scale = 0.0f;
+        return 0;
+    }
+    steer_vec *sv = steer_load(path, m->n_layer, m->n_embd, mode, layer_first, layer_last, err, errsz);
+    if (!sv) return -1;
+    steer_free(m->steer);
+    m->steer = sv;
+    m->steer_scale = scale;
+    return 0;
+}
+
+void model_set_steer_scale(model *m, float scale) { m->steer_scale = scale; }
+float model_steer_scale(const model *m) { return m ? m->steer_scale : 0.0f; }
+int model_steer_loaded(const model *m) { return m && m->steer != NULL; }
+void model_steer_fingerprint(const model *m, char out_hex[65]) {
+    if (!m) { out_hex[0] = '\0'; return; }
+    steer_fingerprint(m->steer, m->steer_scale, out_hex);
+}
+void model_steer_fingerprint_at(const model *m, float scale, char out_hex[65]) {
+    if (!m) { out_hex[0] = '\0'; return; }
+    steer_fingerprint(m->steer, scale, out_hex);
+}
+uint64_t model_steer_fingerprint_u64(const model *m) {
+    return m ? steer_fingerprint_u64(m->steer, m->steer_scale) : 0;
 }
