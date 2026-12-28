@@ -750,7 +750,8 @@ int main(int argc, char **argv) {
 
     prompt_cache *pc = NULL;
     if (a.prompt_cache_path) {
-        pc = pc_create(m, (size_t)PROMPT_CACHE_BUDGET_MIB << 20, PROMPT_CACHE_INTERVAL);
+        const char *iv = getenv("SLUICE_TEST_PCACHE_INTERVAL"); // measurement only: the checkpoint interval in tokens
+        pc = pc_create(m, (size_t)PROMPT_CACHE_BUDGET_MIB << 20, iv && atoi(iv) > 0 ? atoi(iv) : PROMPT_CACHE_INTERVAL);
         const char *err = pc_load(pc, a.prompt_cache_path, identity);
         if (err) die("prompt cache %s refused: %s. Delete it to start over", a.prompt_cache_path, err);
     }
