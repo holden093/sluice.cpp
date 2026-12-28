@@ -81,8 +81,13 @@ typedef struct {
     long long last_active_ms;      // of the last key or reply
     double speeds[STATUS_HISTORY]; // the speeds of the last answers as the server said them, oldest first
     size_t n_speeds;
+    double last_speed_gen, last_speed_prompt, local_speed_live;
+    long long last_cached_tokens, last_prompt_tokens, stream_first_ms, stream_chunks;
     char state_text[48], thinking_default[40];
     int drawer;                    // the status drawer is open
+    int drag_down, drag_moved;
+    char toast[64];
+    long long toast_until_ms;
     long long quiet_ms;            // without a key or a reply for this long, the status is asked for less often
     int save_said;                 // the file cannot be written, and the user was told
     struct {
@@ -244,6 +249,26 @@ static void human_bytes(long long bytes, char *out, size_t n) {
 
 static char *clean_text(const char *s) { return term_clean(s, strlen(s), 0, 0); }
 
+static long context_limit(const ui *u);
+static size_t context_used(const ui *u);
+
+static void append_compact_note(const ui *u, long long used, long long limit, char *t, size_t cap, size_t *at) {
+    const int compact_at = u->cfg->auto_compact_at > 0 ? u->cfg->auto_compact_at : u->cfg->compact_at;
+    if (compact_at <= 0 || limit <= 0) return;
+    const long long reserve = compact_reserve(limit, u->cfg->max_tokens);
+    long long trigger = limit * compact_at / 100 - reserve;
+    if (trigger < 1) trigger = 1;
+    const long long left = trigger - used;
+    char trig_b[24], left_b[24];
+    compact_format_tokens((size_t)trigger, trig_b, sizeof trig_b);
+    compact_format_tokens((size_t)(left > 0 ? left : 0), left_b, sizeof left_b);
+    if (*at < cap)
+        *at += (size_t)snprintf(t + *at, cap - *at, ", %scompact at %d%% (%s), %s",
+                                u->cfg->auto_compact_at > 0 ? "auto-" : "", compact_at, trig_b,
+                                left <= 0 ? "due next turn" : left_b);
+    if (left > 0 && *at < cap) *at += (size_t)snprintf(t + *at, cap - *at, " left");
+}
+
 // The lines of the status drawer: what the server said, in words, and what it did not say left out.
 static char *drawer_text(const ui *u) {
     const status_data *d = u->poll ? status_poll_data(u->poll) : NULL;
@@ -264,6 +289,24 @@ static char *drawer_text(const ui *u) {
             ADD("model     %.120s\n", m ? m : "");
             free(m);
         }
+        const long lim = context_limit(u);
+        if (lim > 0) {
+            const long long used = (long long)context_used(u);
+            ADD("context   %lld of %lld tokens (%lld%%", used, (long long)lim, used * 100 / lim);
+            append_compact_note(u, used, lim, t, cap, &at);
+            ADD(")\n");
+        }
+        if ((u->streaming && u->local_speed_live >= 0) || u->last_speed_gen >= 0 || u->last_speed_prompt >= 0) {
+            ADD("speed    ");
+            const char *sep = " ";
+            if (u->streaming && u->local_speed_live >= 0) ADD("%snow %.1f", sep, u->local_speed_live), sep = ", ";
+            if (u->last_speed_gen >= 0) ADD("%sdecode %.1f", sep, u->last_speed_gen), sep = ", ";
+            if (u->last_speed_prompt >= 0) ADD("%sencode %.1f", sep, u->last_speed_prompt);
+            ADD(" tok/s\n");
+        }
+        if (u->last_cached_tokens >= 0 && u->last_prompt_tokens > 0)
+            ADD("cache     %lld of %lld prompt tokens cached (%lld%%)\n", u->last_cached_tokens, u->last_prompt_tokens,
+                u->last_cached_tokens * 100 / u->last_prompt_tokens);
     } else {
         char *state = clean_text(d->state), *file = clean_text(d->model_file), *quant = clean_text(d->quantization);
         char *phase = clean_text(d->cache_phase), *reasons = clean_text(d->throttle_reasons);
@@ -274,8 +317,11 @@ static char *drawer_text(const ui *u) {
             ADD("\n");
         }
         if (*d->model_file) ADD("model     %.120s%s%.40s%s\n", file ? file : "", *d->quantization ? " (" : "", quant ? quant : "", *d->quantization ? ")" : "");
-        if (d->ctx_used >= 0 && d->ctx_limit > 0)
-            ADD("context   %lld of %lld tokens (%lld%%)\n", d->ctx_used, d->ctx_limit, d->ctx_used * 100 / d->ctx_limit);
+        if (d->ctx_used >= 0 && d->ctx_limit > 0) {
+            ADD("context   %lld of %lld tokens (%lld%%", d->ctx_used, d->ctx_limit, d->ctx_used * 100 / d->ctx_limit);
+            append_compact_note(u, d->ctx_used, d->ctx_limit, t, cap, &at);
+            ADD(")\n");
+        }
         if (d->speed_live >= 0 || d->speed_last >= 0 || d->speed_prompt >= 0) {
             ADD("speed    ");
             const char *sep = " ";
@@ -325,10 +371,24 @@ static char *drawer_text(const ui *u) {
     return t;
 }
 
-static const char leave_alt[] = "\x1b[?2026l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l";
-static const char leave_main[] = "\x1b[?2026l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h";
+static const char leave_alt[] = "\x1b[?2026l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l";
+static const char leave_main[] = "\x1b[?2026l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h";
+
+static void sync_telemetry(ui *u) {
+    const long lim = context_limit(u);
+    u->v.local_ctx_limit = lim > 0 ? lim : -1;
+    u->v.local_ctx_used = lim > 0 ? (long long)context_used(u) : -1;
+    u->v.compact_at = u->cfg->auto_compact_at > 0 ? u->cfg->auto_compact_at : u->cfg->compact_at;
+    u->v.compact_auto = u->cfg->auto_compact_at > 0;
+    u->v.compact_reserve = lim > 0 ? compact_reserve(lim, u->cfg->max_tokens) : 0;
+    u->v.local_speed_gen = u->last_speed_gen;
+    u->v.local_speed_live = u->streaming ? u->local_speed_live : -1;
+    const status_data *sd = u->poll ? status_poll_data(u->poll) : NULL;
+    u->v.speed_prompt = (sd && sd->extension && sd->speed_prompt >= 0) ? sd->speed_prompt : u->last_speed_prompt;
+}
 
 static void draw(ui *u) {
+    sync_telemetry(u);
     int height = 24, width = 80;
     term_geometry(&height, &width);
     u->v.input = u->input ? u->input : "";
@@ -343,40 +403,17 @@ static void draw(ui *u) {
     snprintf(search, sizeof search, "history search: %.160s%s\nEnter take it\nCtrl+R older\nEsc cancel", u->hs.query,
              u->hs.len && u->hs.match < 0 ? "  (no match)" : "");
     char footer[512];
-    if (!u->cfg->alt_screen) {
-        if (u->ac.kind != AC_NONE && u->ac.n)
-            snprintf(footer, sizeof footer, "Tab accept\nEsc dismiss");
-        else if (u->streaming)
-            snprintf(footer, sizeof footer, "Ctrl+C stop");
-        else if (u->len)
-            snprintf(footer, sizeof footer, "Enter send\nAlt+Enter newline\nTab complete");
-        else
-            snprintf(footer, sizeof footer, "Ctrl+T think\n/copy\n/help");
-    } else if (u->ac.kind != AC_NONE && u->ac.n) {
-        snprintf(footer, sizeof footer, "Tab/Enter accept\nUp/Down move\nEsc dismiss");
-    } else if (u->streaming) {
-        size_t at = (size_t)snprintf(footer, sizeof footer, "Ctrl+C stop");
-        if (u->v.speed_live >= 0 && at < sizeof footer)
-            at += (size_t)snprintf(footer + at, sizeof footer - at, "\n%.1f tok/s", u->v.speed_live);
-        if (u->v.context_used >= 0 && u->v.context_limit > 0 && at < sizeof footer)
-            at += (size_t)snprintf(footer + at, sizeof footer - at, "\n%lld%% ctx", u->v.context_used * 100 / u->v.context_limit);
-        if (at < sizeof footer)
-            snprintf(footer + at, sizeof footer - at, "\nPgUp/PgDn scroll\nCtrl+K status");
-    } else if (u->len) {
-        snprintf(footer, sizeof footer, "Enter send\nAlt+Enter newline\nTab complete\nCtrl+Z undo\nCtrl+K status");
-    } else {
-        size_t at = (size_t)snprintf(footer, sizeof footer, "Ctrl+D quit\nCtrl+T think\n/copy\n/help");
-        if (u->v.speed_live >= 0 && at < sizeof footer)
-            at += (size_t)snprintf(footer + at, sizeof footer - at, "\n%.1f tok/s", u->v.speed_live);
-        else if (u->v.speed >= 0 && at < sizeof footer)
-            at += (size_t)snprintf(footer + at, sizeof footer - at, "\n%.1f tok/s", u->v.speed);
-        if (u->v.context_used >= 0 && u->v.context_limit > 0 && at < sizeof footer)
-            at += (size_t)snprintf(footer + at, sizeof footer - at, "\n%lld%% ctx", u->v.context_used * 100 / u->v.context_limit);
-        if (u->v.thinking && *u->v.thinking && at < sizeof footer)
-            at += (size_t)snprintf(footer + at, sizeof footer - at, "\nthink %s", u->v.thinking);
-        if (u->v.model && *u->v.model && at < sizeof footer)
-            snprintf(footer + at, sizeof footer - at, "\n%.32s", u->v.model);
-    }
+    if (u->toast[0] && now_ms() >= u->toast_until_ms) u->toast[0] = 0;
+    if (u->ac.kind != AC_NONE && u->ac.n)
+        snprintf(footer, sizeof footer, "Tab accept\nEsc dismiss");
+    else if (u->toast[0])
+        snprintf(footer, sizeof footer, "%s", u->toast);
+    else if (u->streaming)
+        snprintf(footer, sizeof footer, "Ctrl+C stop");
+    else if (u->len)
+        snprintf(footer, sizeof footer, "Enter send\nAlt+Enter newline\nTab complete");
+    else
+        snprintf(footer, sizeof footer, "Ctrl+T think\n/copy\n/help");
     u->v.hint = u->hs.on ? search
                 : u->modal && u->v.modal_plain ? viewer
                 : unread && now_ms() - u->gate.shown_at >= u->cfg->approval_delay_ms
@@ -403,7 +440,28 @@ static void draw(ui *u) {
     }
     size_t len;
     const int seen = u->v.seen, missed = u->v.modal_missed;
-    if (!u->cfg->alt_screen) {
+    char spin[96] = "";
+    if (u->streaming && u->reply < 0) {
+        static const char *const braille[] = {"\u280b", "\u2819", "\u2839", "\u2838", "\u283c",
+                                              "\u2834", "\u2826", "\u2827", "\u2807", "\u280f"};
+        static const char *const ascii_sp[] = {"-", "\\", "|", "/"};
+        const long long elapsed = u->spin_start_ms > 0 ? now_ms() - u->spin_start_ms : 0;
+        const int idx = u->v.look.ascii ? (int)((elapsed / 100) % 4) : (int)((elapsed / 100) % 10);
+        const char *sym = u->v.look.ascii ? ascii_sp[idx] : braille[idx];
+        const double sec = elapsed > 0 ? (double)elapsed / 1000.0 : 0.0;
+        if (u->thought >= 0)
+            snprintf(spin, sizeof spin, "%s Thinking%s (%d token%s) %.1fs", sym, glyph(G_DOTS, u->v.look.ascii),
+                     u->v.e[u->thought].tokens, u->v.e[u->thought].tokens == 1 ? "" : "s", sec);
+        else
+            snprintf(spin, sizeof spin, "%s Working%s %.1fs", sym, glyph(G_DOTS, u->v.look.ascii), sec);
+        u->v.spinner = spin;
+    } else {
+        u->v.spinner = NULL;
+    }
+    u->v.placeholder = (!u->streaming && !u->gate.open && !u->hs.on && !u->len)
+                           ? (u->v.look.ascii ? "Ask anything... (/help)" : "Ask anything\u2026 (/help)")
+                           : NULL;
+    if (u->cfg->main_screen) {
         const int alt_view = u->modal || u->drawer || !u->v.follow;
         if (alt_view) {
             if (!u->mt.in_modal) {
@@ -441,27 +499,6 @@ static void draw(ui *u) {
                 u->mt.in_modal = 0;
                 if (u->mt.prev_w != width || u->mt.prev_h != height) u->mt.force_full = 1;
             }
-            char spin[96] = "";
-            if (u->streaming && u->reply < 0) {
-                static const char *const braille[] = {"\u280b", "\u2819", "\u2839", "\u2838", "\u283c",
-                                                      "\u2834", "\u2826", "\u2827", "\u2807", "\u280f"};
-                static const char *const ascii_sp[] = {"-", "\\", "|", "/"};
-                const long long elapsed = u->spin_start_ms > 0 ? now_ms() - u->spin_start_ms : 0;
-                const int idx = u->v.look.ascii ? (int)((elapsed / 100) % 4) : (int)((elapsed / 100) % 10);
-                const char *sym = u->v.look.ascii ? ascii_sp[idx] : braille[idx];
-                const double sec = elapsed > 0 ? (double)elapsed / 1000.0 : 0.0;
-                if (u->thought >= 0)
-                    snprintf(spin, sizeof spin, "%s Thinking%s (%d token%s) %.1fs", sym, glyph(G_DOTS, u->v.look.ascii),
-                             u->v.e[u->thought].tokens, u->v.e[u->thought].tokens == 1 ? "" : "s", sec);
-                else
-                    snprintf(spin, sizeof spin, "%s Working%s %.1fs", sym, glyph(G_DOTS, u->v.look.ascii), sec);
-                u->v.spinner = spin;
-            } else {
-                u->v.spinner = NULL;
-            }
-            u->v.placeholder = (!u->streaming && !u->gate.open && !u->hs.on && !u->len)
-                                   ? (u->v.look.ascii ? "Ask anything... (/help)" : "Ask anything\u2026 (/help)")
-                                   : NULL;
             rows curr = {0};
             int cur_row = 0, cur_col = 2, dock_row = 0;
             if (!view_main_lines(&u->v, width, height, &curr, &cur_row, &cur_col, &dock_row)) {
@@ -470,8 +507,6 @@ static void draw(ui *u) {
                 free(frame);
             }
             rows_free(&curr);
-            u->v.spinner = NULL;
-            u->v.placeholder = NULL;
         }
     } else {
         char *drawer = u->drawer ? drawer_text(u) : NULL;
@@ -482,6 +517,8 @@ static void draw(ui *u) {
         if (frame) term_wr(frame, len);
         free(frame);
     }
+    u->v.spinner = NULL;
+    u->v.placeholder = NULL;
     u->v.ac_items = NULL;
     u->v.ac_n = 0;
     u->v.ac_sel = 0;
@@ -1039,8 +1076,64 @@ static void show_output(ui *u) {
     u->v.modal_plain = 1;
 }
 
+static void handle_mouse(ui *u, const term_key *tk, int allow_fold) {
+    if (tk->mb == 64 || tk->mb == 65) {
+        u->v.sel_on = 0;
+        u->drag_down = 0;
+        const long by = tk->mb == 64 ? -WHEEL : WHEEL;
+        if (u->modal) {
+            u->v.modal_top += by;
+            if (u->v.modal_top < 0) u->v.modal_top = 0;
+        } else {
+            view_scroll(&u->v, by);
+        }
+        return;
+    }
+    if ((tk->mb & 35) == 0 && !tk->mrel) {
+        u->drag_down = 1;
+        u->drag_moved = 0;
+        u->v.sel_on = 0;
+        u->v.sel_r1 = u->v.sel_r2 = tk->my;
+        u->v.sel_c1 = u->v.sel_c2 = tk->mx;
+    } else if ((tk->mb & 32) && (tk->mb & 3) == 0 && !tk->mrel) {
+        if (u->drag_down) {
+            if (tk->my != u->v.sel_r1 || tk->mx != u->v.sel_c1) u->drag_moved = 1, u->v.sel_on = 1;
+            u->v.sel_r2 = tk->my;
+            u->v.sel_c2 = tk->mx;
+        }
+    } else if ((tk->mb & 3) == 0 && tk->mrel) {
+        if (!u->drag_down) return;
+        u->drag_down = 0;
+        if (u->drag_moved && u->v.sel_on) {
+            size_t tlen = 0;
+            char *txt = view_copy_selection(&u->v, u->v.sel_r1, u->v.sel_c1, u->v.sel_r2, u->v.sel_c2, &tlen);
+            if (txt && tlen) {
+                char *seq = NULL;
+                size_t seq_len = 0;
+                if (!osc52_encode(txt, tlen, &seq, &seq_len) && seq) {
+                    term_wr(seq, seq_len);
+                    free(seq);
+                    snprintf(u->toast, sizeof u->toast, "copied %zu bytes", tlen);
+                    u->toast_until_ms = now_ms() + 2500;
+                }
+            }
+            free(txt);
+            u->v.sel_on = 0;
+        } else if (allow_fold) {
+            const long i = view_entry_at(&u->v, tk->my);
+            if (i >= 0 && folds(&u->v.e[i])) u->v.e[i].open = !u->v.e[i].open;
+        }
+    }
+}
+
 // the keys of the viewer that are not scrolling: q closes; in plain text / searches and n goes on
 static void viewer_key(ui *u, term_key_kind k, const term_key *tk) {
+    if (k == TK_MOUSE) {
+        handle_mouse(u, tk, 0);
+        return;
+    }
+    u->v.sel_on = 0;
+    u->drag_down = 0;
     if (u->searching) {
         const size_t n = strlen(u->find);
         if (k == TK_CHAR && tk->cp >= 0x20 && tk->cp < 0x7f && n + 1 < sizeof u->find) {
@@ -1178,6 +1271,10 @@ static void gate_key(ui *u, term_key_kind k, const term_key *tk) {
 static void key(ui *u, term_key_kind k, const term_key *tk) {
     u->dirty = 1;
     u->last_active_ms = now_ms();
+    if (k != TK_MOUSE) {
+        u->v.sel_on = 0;
+        u->drag_down = 0;
+    }
     if (u->gate.open) {
         if (!u->gate.answered) gate_key(u, k, tk);
         return;
@@ -1432,14 +1529,7 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
         }
         break;
     case TK_MOUSE:
-        if (tk->mb == 64)
-            view_scroll(&u->v, -WHEEL);
-        else if (tk->mb == 65)
-            view_scroll(&u->v, WHEEL);
-        else if (!tk->mb && !tk->mrel) {
-            const long i = view_entry_at(&u->v, tk->my);
-            if (i >= 0 && folds(&u->v.e[i])) u->v.e[i].open = !u->v.e[i].open;
-        }
+        handle_mouse(u, tk, 1);
         break;
     default: break;
     }
@@ -1540,8 +1630,17 @@ static int pump(void *user) {
 
 // ---- the reply
 
+static void note_stream_chunk(ui *u) {
+    const long long now = now_ms();
+    if (!u->stream_first_ms) u->stream_first_ms = now;
+    u->stream_chunks++;
+    if (u->stream_chunks >= 3 && now - u->stream_first_ms >= 250)
+        u->local_speed_live = (double)u->stream_chunks * 1000.0 / (double)(now - u->stream_first_ms);
+}
+
 static void on_reasoning(void *user, const char *text, size_t len) {
     ui *u = user;
+    note_stream_chunk(u);
     if (u->thought < 0 && view_add(&u->v, ENTRY_THOUGHT, "", 0)) u->thought = (long)u->v.n - 1;
     if (u->thought >= 0) {
         entry_append(&u->v.e[u->thought], text, len);
@@ -1552,6 +1651,7 @@ static void on_reasoning(void *user, const char *text, size_t len) {
 
 static void on_content(void *user, const char *text, size_t len) {
     ui *u = user;
+    note_stream_chunk(u);
     if (u->reply < 0 && view_add(&u->v, ENTRY_REPLY, "", 0)) u->reply = (long)u->v.n - 1;
     if (u->reply >= 0) entry_append(&u->v.e[u->reply], text, len);
     u->dirty = 1;
@@ -1559,6 +1659,7 @@ static void on_content(void *user, const char *text, size_t len) {
 
 static void on_tool_call(void *user, int index, const char *id, const char *name, const char *arguments) {
     ui *u = user;
+    note_stream_chunk(u);
     if (index < 0) return;
     if (index >= MAX_CALLS) {
         u->over = 1;
@@ -1677,17 +1778,41 @@ static void refresh(ui *u) {
     u->dirty = 1;  // the end of a turn changes the hint
 }
 
+static int safe_model_query(const char *s) {
+    if (!s || !*s) return 0;
+    for (const char *p = s; *p; p++) {
+        const unsigned char c = (unsigned char)*p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+              c == ':' || c == '/' || c == '-'))
+            return 0;
+    }
+    return 1;
+}
+
 static void greet(ui *u) {
     char why[700] = "";
     yyjson_doc *d = ask(u, "/v1/models", why, sizeof why);
-    const char *id = yyjson_get_str(yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(d), "data"), 0), "id"));
+    yyjson_val *data = yyjson_obj_get(yyjson_doc_get_root(d), "data");
+    yyjson_val *first = NULL;
+    if (u->cfg->model && *u->cfg->model && yyjson_is_arr(data)) {
+        size_t i, max;
+        yyjson_val *it;
+        yyjson_arr_foreach(data, i, max, it) {
+            const char *mid = yyjson_get_str(yyjson_obj_get(it, "id"));
+            if (mid && !strcmp(mid, u->cfg->model)) {
+                first = it;
+                break;
+            }
+        }
+    }
+    if (!first) first = yyjson_arr_get(data, 0);
+    const char *id = yyjson_get_str(yyjson_obj_get(first, "id"));
     if (id) {
         snprintf(u->model, sizeof u->model, "%s", id);
         u->v.model = u->model;
     }
     // the context, for the offer of /compact, under the names that servers use: the first that is a whole number. It is believed
     // in a sane range; else it is ignored, with a note (unless --context-tokens is set, which wins anyway).
-    yyjson_val *first = yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(d), "data"), 0);
     yyjson_val *given = NULL;
     static const char *const sizes[] = {"context_length", "max_model_len", "max_context_length"};
     for (size_t i = 0; i < sizeof sizes / sizeof *sizes && !given; i++) {
@@ -1712,7 +1837,44 @@ static void greet(ui *u) {
             note(u, TONE_WARN, line);
         }
     }
+    // llama-server router/loaded entries report --ctx-size in status.args.
+    if (!u->context && !u->cfg->context_tokens) {
+        yyjson_val *args = yyjson_obj_get(yyjson_obj_get(first, "status"), "args");
+        if (yyjson_is_arr(args)) {
+            size_t n = yyjson_arr_size(args);
+            for (size_t i = 0; i + 1 < n; i++) {
+                const char *a = yyjson_get_str(yyjson_arr_get(args, i));
+                if (!a || (strcmp(a, "--ctx-size") && strcmp(a, "-c"))) continue;
+                const char *val = yyjson_get_str(yyjson_arr_get(args, i + 1));
+                if (val && *val) {
+                    char *end = NULL;
+                    long long tokens = strtoll(val, &end, 10);
+                    if (end && end != val && !*end && compact_context_ok(tokens)) {
+                        u->context = (long)tokens;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const char *owned = yyjson_get_str(yyjson_obj_get(first, "owned_by"));
+    const int is_llamacpp = owned && !strcmp(owned, "llamacpp");
     yyjson_doc_free(d);
+    // Silent fallback to /props only when the server identifies as llama.cpp and /v1/models had no context size.
+    if (!*why && !u->context && !u->cfg->context_tokens && is_llamacpp) {
+        char ppath[256];
+        char pwhy[128] = "";
+        if (safe_model_query(u->model))
+            snprintf(ppath, sizeof ppath, "/props?model=%s", u->model);
+        else
+            snprintf(ppath, sizeof ppath, "/props");
+        yyjson_doc *pd = ask(u, ppath, pwhy, sizeof pwhy);
+        if (pd) {
+            yyjson_val *nctx = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(pd), "default_generation_settings"), "n_ctx");
+            if (yyjson_is_int(nctx) && compact_context_ok(yyjson_get_sint(nctx))) u->context = (long)yyjson_get_sint(nctx);
+            yyjson_doc_free(pd);
+        }
+    }
     if (*why)
         note(u, TONE_ERR, why);
     else
@@ -2145,9 +2307,10 @@ static void send_message(ui *u) {
             copy_command(u, u->input + 5);
         } else if (!strncmp(u->input, "/theme", 6) && (!u->input[6] || u->input[6] == ' ')) {
             const char *name = u->input + 6 + strspn(u->input + 6, " ");
-            if (theme_known(name))
+            if (theme_known(name)) {
                 u->v.look = look_detect(name, u->cfg->ascii);
-            else
+                u->v.look.transparent = 1;
+            } else
                 note(u, TONE_WARN, "/theme takes dark, light or auto");
         } else if (!strcmp(u->input, "/output")) {
             show_output(u);
@@ -2219,6 +2382,9 @@ static void turn(ui *u) {
             break;
         }
         u->thought = u->reply = -1;
+        u->stream_first_ms = 0;
+        u->stream_chunks = 0;
+        u->local_speed_live = -1;
         drop_calls(u);
         draw(u);
         const agent_handlers h = {.user = u, .reasoning = on_reasoning, .content = on_content, .tool_call = on_tool_call,
@@ -2227,6 +2393,10 @@ static void turn(ui *u) {
         const size_t sent = u->n_talk;
         agent_chat(u->cfg->ep, u->cfg->api_key, body, strlen(body), u->cfg->timeout_s, &h, &res);
         free(body);
+        if (res.speed_gen >= 0) u->last_speed_gen = res.speed_gen;
+        if (res.speed_prompt >= 0) u->last_speed_prompt = res.speed_prompt;
+        if (res.cached_tokens >= 0) u->last_cached_tokens = res.cached_tokens;
+        if (res.prompt_tokens >= 0) u->last_prompt_tokens = res.prompt_tokens;
         const int counted = res.status == AG_OK && res.prompt_tokens >= 0 && res.completion_tokens >= 0 &&
                             res.prompt_tokens <= COMPACT_CONTEXT_MAX && res.completion_tokens <= COMPACT_CONTEXT_MAX;
 
@@ -2285,6 +2455,7 @@ static void turn(ui *u) {
     drop_calls(u);
     u->streaming = 0;
     u->stop = 0;
+    u->local_speed_live = -1;
     if (!u->quit) {
         refresh(u);
         maybe_offer(u);
@@ -2688,14 +2859,23 @@ static void restore(ui *u, const char *id) {
     u->v.follow = 1;
 }
 
-// Takes the screen (main screen by default, alternate screen with --alt-screen).
-static void enter_screen(int alt_screen) {
-    if (alt_screen) term_wr("\x1b[?1049h\x1b[2J", 12);
+// Takes the screen (alternate screen by default, main screen with --main-screen).
+static void enter_screen(int main_screen) {
+    if (!main_screen) term_wr("\x1b[?1049h\x1b[2J", 12);
     if (getenv("SLUICE_TEST_AGENT_KILL_ON_ENTER")) raise(SIGTERM);  // for the test of just that
 }
 
 int ui_run(const ui_config *cfg) {
-    ui u = {.cfg = cfg, .recall = -1, .thought = -1, .reply = -1, .asked = -1};
+    ui u = {.cfg = cfg,
+            .recall = -1,
+            .thought = -1,
+            .reply = -1,
+            .asked = -1,
+            .last_speed_gen = -1,
+            .last_speed_prompt = -1,
+            .local_speed_live = -1,
+            .last_cached_tokens = -1,
+            .last_prompt_tokens = -1};
     view_init(&u.v);
     main_term_init(&u.mt);
     u.v.rules = cfg->rules;
@@ -2703,7 +2883,7 @@ int ui_run(const ui_config *cfg) {
     u.v.remote = cfg->ep->remote;
     u.v.rules_error = cfg->rules_error;
     u.v.look = look_detect(cfg->theme, cfg->ascii);
-    u.v.look.transparent = !cfg->alt_screen;
+    u.v.look.transparent = 1;
     if (cfg->rules_error) {
         char why[600];
         snprintf(why, sizeof why, "AGENTS.md: %s. Its allowlist is not used.", cfg->rules_error);
@@ -2744,15 +2924,15 @@ int ui_run(const ui_config *cfg) {
     term_init();
     const int slot = term_restore_register();
     u.restore_slot = slot;
-    if (cfg->alt_screen)
-        term_restore_set(slot, leave_alt, sizeof leave_alt - 1);
-    else
+    if (cfg->main_screen)
         term_restore_set(slot, leave_main, sizeof leave_main - 1);
+    else
+        term_restore_set(slot, leave_alt, sizeof leave_alt - 1);
     term_capture_stderr();
     term_raw_enter();
     term_restore_arm(slot);
-    enter_screen(cfg->alt_screen);
-    if (cfg->mouse) term_wr("\x1b[?1000h\x1b[?1006h", 16);
+    enter_screen(cfg->main_screen);
+    if (cfg->mouse) term_wr("\x1b[?1000h\x1b[?1002h\x1b[?1006h", 24);
 
     draw(&u);
     greet(&u);
@@ -2771,7 +2951,7 @@ int ui_run(const ui_config *cfg) {
         }
         term_stderr_trim();
     }
-    if (!cfg->alt_screen) {
+    if (cfg->main_screen) {
         if (u.mt.in_modal) {
             term_wr("\x1b[?1049l", 8);
             u.mt.in_modal = 0;

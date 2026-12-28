@@ -208,7 +208,7 @@ class Session:
     def restored(self):
         # the terminal is as it was: line mode, no alternate screen, no mouse reports, no bracketed paste, a cursor
         check(termios.tcgetattr(self.slave) == self.before, "terminal modes were not restored")
-        for on, off in ((b"\x1b[?1049h", b"\x1b[?1049l"), (b"\x1b[?2004h", b"\x1b[?2004l"), (b"\x1b[?1000h", b"\x1b[?1000l")):
+        for on, off in ((b"\x1b[?1049h", b"\x1b[?1049l"), (b"\x1b[?2004h", b"\x1b[?2004l"), (b"\x1b[?1000h", b"\x1b[?1000l"), (b"\x1b[?1002h", b"\x1b[?1002l")):
             if self.out.rfind(on) >= 0:
                 check(self.out.rfind(off) > self.out.rfind(on), "%r was left on" % on)
         check(self.out.rfind(b"\x1b[?25h") > self.out.rfind(b"\x1b[?25l"), "the cursor was left hidden")
@@ -315,10 +315,11 @@ def hostile(project, sessions):
 
 
 def themes(start, project, sessions):
-    codes = {"dark": b"48;2;20;22;25", "light": b"48;2;247;246;242"}
-    s = start("--alt-screen", env={"COLORTERM": "truecolor"})
+    codes = {"dark": b"48;2;25;39;58", "light": b"48;2;234;238;244"}
+    s = start(env={"COLORTERM": "truecolor"})
     s.sees("Gideon")
     check(codes["dark"] in s.out and codes["light"] not in s.out, "dark by default")
+    check(b"48;2;20;22;25" not in s.out and b"48;2;247;246;242" not in s.out, "no opaque canvas background")
     for name, other in (("light", "dark"), ("dark", "light")):
         before = len(s.out)
         s.send("/theme %s\r" % name)
@@ -331,10 +332,10 @@ def themes(start, project, sessions):
     s.finish(0)
     # the setting, auto with COLORFGBG, 256 colours, and the flag before the setting
     for args, env, want in (((), {"SLUICE_AGENT_THEME": "light", "COLORTERM": "24bit"}, codes["light"]),
-                            (("--theme", "auto"), {"COLORFGBG": "0;15"}, b"48;5;255"),
-                            (("--theme", "auto"), {"COLORFGBG": "15;0"}, b"48;5;233"),
-                            (("--theme", "dark"), {"SLUICE_AGENT_THEME": "light"}, b"48;5;233")):
-        s = start("--alt-screen", *args, env=env)
+                            (("--theme", "auto"), {"COLORFGBG": "0;15"}, b"48;5;254"),
+                            (("--theme", "auto"), {"COLORFGBG": "15;0"}, b"48;5;236"),
+                            (("--theme", "dark"), {"SLUICE_AGENT_THEME": "light"}, b"48;5;236")):
+        s = start(*args, env=env)
         s.sees("Gideon")
         check(want in s.out, "%r %r: no %r" % (args, env, want))
         s.send("\x04")
@@ -354,7 +355,7 @@ def themes(start, project, sessions):
     s.finish(0)
     # ASCII by flag and by locale
     for args, env in ((("--ascii",), {}), ((), {"LANG": "C"})):
-        s = start("--alt-screen", *args, env=env)
+        s = start(*args, env=env)
         s.sees("Gideon")
         s.send("stub:reasoning\r")
         s.sees("> Thought - 2 tokens")
@@ -397,7 +398,7 @@ def bad_model_id(project, sessions):
     s = Session("--url", "http://127.0.0.1:%d" % server.port, "--project", project, cols=100)
     sessions.append(s)
     sc = s.sees("Gideon")
-    s.sees("ctx 50%")
+    s.sees("ctx 1/2 (50%)")
     server.turn = 1
     s.send("again\r")
     s.sees("cannot read")
@@ -424,14 +425,14 @@ def main():
     try:
         s = start()
         sc = s.sees("Gideon")
-        s.sees("ctx ")
+        s.sees("dec 10.9 tok/s")
         sc = s.screen()
         L = sc.lines()
         check("Gideon" in L[0] and "sluice" in L[0] and "AGENTS.md (2 rules)" in L[0] and "[LOCAL]" not in L[0], "header 1: %r" % L[0])
-        check("think high" in sc.text() and "ctx " in sc.text(), "footer: %r" % sc.text())
-        check(b"\x1b[?1049h" not in s.out and not termios.tcgetattr(s.slave)[3] & termios.ICANON, "main screen must not use alt-screen at startup")
-        check(b"48;2;20;22;25" not in s.out and b"48;5;233" not in s.out, "main screen must not paint opaque canvas background")
-        check(b"\x1b[?1000h" not in s.out, "mouse reporting must be off by default")
+        check("dec 10.9 tok/s" in sc.text() and "ctx " in sc.text(), "footer: %r" % sc.text())
+        check(b"\x1b[?1049h" in s.out and not termios.tcgetattr(s.slave)[3] & termios.ICANON, "default UI uses fixed-viewport alternate screen")
+        check(b"48;2;20;22;25" not in s.out and b"48;5;233" not in s.out, "default UI must not paint opaque canvas background")
+        check(b"\x1b[?1000h" in s.out and b"\x1b[?1002h" in s.out and b"\x1b[?1006h" in s.out, "mouse capture on by default on fixed screen")
         capture("1-start", sc)
 
         s.send("hello there\r")
@@ -598,7 +599,7 @@ def main():
         s.finish(0)
 
         # killed the moment it has entered the alternate screen: the terminal is restored all the same
-        s = start("--alt-screen", env={"SLUICE_TEST_AGENT_KILL_ON_ENTER": "1"})
+        s = start(env={"SLUICE_TEST_AGENT_KILL_ON_ENTER": "1"})
         end = time.monotonic() + 10
         while s.p.poll() is None and time.monotonic() < end:
             s.pump(0.05)
@@ -623,10 +624,10 @@ def main():
             check(s.p.poll() is not None, "still running after %r" % sig)
             s.restored()
 
-        # --mouse enables click and wheel; --no-mouse keeps mouse off; a remote server is marked
-        s = start("--mouse")
+        # Default fixed screen enables wheel, click-to-fold, and drag-select-to-copy (OSC 52).
+        s = start()
         s.sees("Gideon")
-        check(b"\x1b[?1000h" in s.out and b"\x1b[?1006h" in s.out, "no mouse reporting with --mouse")
+        check(b"\x1b[?1000h" in s.out and b"\x1b[?1002h" in s.out and b"\x1b[?1006h" in s.out, "no mouse reporting by default")
         s.send("stub:reasoning\r")
         sc = s.sees("▸ Thought · 2 tokens")
         row = [i for i, line in enumerate(sc.lines()) if "▸ Thought" in line][0] + 1
@@ -634,6 +635,12 @@ def main():
         s.sees("The user wants an answer.")
         s.send("\x1b[<0;3;%dM\x1b[<0;3;%dm" % (row, row))
         s.until(lambda sc: "The user wants" not in sc.text(), "a second click folds")
+        # Drag-select "Here is the answer." and verify OSC 52 clipboard output + toast.
+        arow = [i for i, line in enumerate(s.screen().lines()) if "Here is the answer." in line][0] + 1
+        before = len(s.out)
+        s.send("\x1b[<0;1;%dM\x1b[<32;19;%dM\x1b[<0;19;%dm" % (arow, arow, arow))
+        s.sees("copied ")
+        check(b"\x1b]52;c;" in s.out[before:], "drag-select did not emit OSC 52")
         s.send("stub:slow=200,1\r")
         s.sees("t199")
         s.send("\x1b[<64;5;5M")
@@ -646,6 +653,12 @@ def main():
         s = start("--no-mouse")
         s.sees("Gideon")
         check(b"\x1b[?1000h" not in s.out, "mouse reporting despite --no-mouse")
+        s.send("\x04")
+        s.finish(0)
+
+        s = start("--main-screen")
+        s.sees("Gideon")
+        check(b"\x1b[?1000h" not in s.out and b"\x1b[?1049h" not in s.out, "--main-screen leaves mouse and alt-screen off")
         s.send("\x04")
         s.finish(0)
 

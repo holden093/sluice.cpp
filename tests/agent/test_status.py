@@ -133,7 +133,7 @@ def main():
     def start(*args, env=None, rows=40, cols=120, port=None, url=None):
         e = {"HOME": WORK + "/home"}
         e.update(env or {})
-        s = Session("--alt-screen", "--url", url or "http://127.0.0.1:%d" % (port or server.port), "--project", project, "--model", "scripted", *args,
+        s = Session("--url", url or "http://127.0.0.1:%d" % (port or server.port), "--project", project, "--model", "scripted", *args,
                     rows=rows, cols=cols, env=e)
         live.append(s)
         return s
@@ -143,7 +143,7 @@ def main():
         s.finish(0)
 
     def header(s):
-        return s.screen().lines()[1]
+        return s.screen().lines()[-1]
 
     def say(s, word, wait=15):
         """Sends a message and waits until the reply is on the screen."""
@@ -166,37 +166,37 @@ def main():
         # ---- the header: the fields of the status, and what comes after a change
         s = start()
         s.sees("Gideon")
-        s.until(lambda sc: "cache 95%" in sc.lines()[1], "the header shows the status")
+        s.until(lambda sc: "cache 95%" in sc.lines()[-1], "the header shows the status")
         h = header(s)
-        check("ready" in h and "ctx 4205/32768" in h and "10.9 tok/s" in h and "cache 95%" in h and "scripted" in h, "header: " + h)
+        check("ctx 4.2K/32.8K" in h and "10.9 tok/s" in h and "cache 95%" in h and "scripted" in h, "header: " + h)
         check("unavailable" not in s.screen().text(), "no complaint when the status is there")
         server.status["state"] = "busy"
         server.status["speed"]["generation_live"] = 12.5
         server.status["context"]["used"] = 5000
         server.status["expert_cache"]["hit_rate"] = 90.4
         say(s, "hello")  # a reply asks for the status at once
-        s.until(lambda sc: "busy" in sc.lines()[1], "the header follows the status (after a reply, at once)", 2.5)
+        s.until(lambda sc: "cache 90%" in sc.lines()[-1], "the header follows the status (after a reply, at once)", 2.5)
         h = header(s)
-        check("12.5 tok/s" in h and "10.9" not in h and "ctx 5000/32768" in h and "cache 90%" in h, "header after a change: " + h)
+        check("12.5 tok/s" in h and "10.9" not in h and "ctx 5.0K/32.8K" in h and "cache 90%" in h, "header after a change: " + h)
         del server.status["speed"]["generation_live"]
         server.status["state"] = "ready"
         say(s, "again")
-        s.until(lambda sc: "10.9 tok/s" in sc.lines()[1], "the last speed when nothing is generated", 2.5)
+        s.until(lambda sc: "10.9 tok/s" in sc.lines()[-1], "the last speed when nothing is generated", 2.5)
         # a number that cannot be right is not shown
         server.status["context"]["used"] = -5
         say(s, "negative")
-        s.until(lambda sc: "ctx" not in sc.lines()[1], "a negative count is no count", 2.5)
+        s.until(lambda sc: "ctx" not in sc.lines()[-1], "a negative count is no count", 2.5)
         server.status["context"]["used"] = 4205
         say(s, "valid again")
-        s.until(lambda sc: "ctx 4205/32768" in sc.lines()[1], "the count is back", 2.5)
+        s.until(lambda sc: "ctx 4.2K/32.8K" in sc.lines()[-1], "the count is back", 2.5)
         server.status["context"]["limit"] = 2000000000000000  # a count that no context has
         say(s, "huge")
-        s.until(lambda sc: "ctx" not in sc.lines()[1], "a count that is absurd is no count", 2.5)
+        s.until(lambda sc: "ctx" not in sc.lines()[-1], "a count that is absurd is no count", 2.5)
         server.status["context"]["limit"] = 32768
         # a status that fails takes the values of before away: they would not be true
         server.mode = "500"
         say(s, "broken")
-        s.until(lambda sc: "status unavailable" in sc.lines()[1], "the failure is said", 2.5)
+        s.until(lambda sc: "status unavailable" in sc.lines()[-1], "the failure is said", 2.5)
         h = header(s)
         check(not re.search(r"ready|busy|ctx|tok/s|cache", h), "no value of before is kept: " + h)
         server.mode = "ok"
@@ -239,7 +239,7 @@ def main():
         server.mode = "big"
         s = start()
         s.sees("Gideon")
-        s.until(lambda sc: "status unavailable" in sc.lines()[1], "an answer over 64 KiB is a failure", 6)
+        s.until(lambda sc: "status unavailable" in sc.lines()[-1], "an answer over 64 KiB is a failure", 6)
         leave(s)
 
         # ---- a status that fails or never answers does not hold the chat; the header says so once, and takes it back
@@ -249,7 +249,7 @@ def main():
             server.chunks, server.delay = 8, 0.4
             s = start()
             s.sees("Gideon")
-            s.until(lambda sc: "status unavailable" in sc.lines()[1], "mode %s: the header says it" % mode, 10)
+            s.until(lambda sc: "status unavailable" in sc.lines()[-1], "mode %s: the header says it" % mode, 10)
             started = time.time()
             first = len(server.chat_times)
             s.send("hello\r")
@@ -267,7 +267,7 @@ def main():
             server.chunks, server.delay = 1, 0.0
             s.send("\x15")
             say(s, "back")
-            s.until(lambda sc: "status unavailable" not in sc.text() and "cache 95%" in sc.lines()[1], "mode %s: it comes back" % mode, 10)
+            s.until(lambda sc: "status unavailable" not in sc.text() and "cache 95%" in sc.lines()[-1], "mode %s: it comes back" % mode, 10)
             leave(s)
         server.mode = "ok"
 
@@ -276,7 +276,7 @@ def main():
         server.chunks, server.delay = 14, 0.4
         s = start()
         s.sees("Gideon")
-        s.until(lambda sc: "cache 95%" in sc.lines()[1], "header")
+        s.until(lambda sc: "cache 95%" in sc.lines()[-1], "header")
         s.send("question\r")
         s.sees("piece1")
         s.send("dxyz")
@@ -373,13 +373,14 @@ def main():
         fresh()
         for cols in (120, 100, 80, 68, 60, 44, 30, 24):
             s = start(cols=cols, rows=30)
-            s.sees("sluice-agent")
+            s.sees("Gideon")
             s.pump(2.0)
             top = s.screen().lines()[:2]
-            check(all(len(l) <= cols for l in top), "no row is wider than %d: %r" % (cols, top))
+            foot = s.screen().lines()[-1]
+            check(all(len(l) <= cols for l in top + [foot]), "no row is wider than %d: %r" % (cols, top + [foot]))
             joined = "\n".join(top)
             if cols >= 120:
-                check("cache 95%" in joined and "ctx 4205/32768" in joined and "ready" in joined, "wide: " + joined)
+                check("cache 95%" in foot and "ctx 4.2K/32.8K" in foot, "wide: " + foot)
             if cols >= 68:
                 check("Gideon" in joined, "%d: the name stays: %s" % (cols, joined))
             check("�" not in joined and not re.search(r"cache 9$|ctx 4$", joined), "%d: cut cleanly: %s" % (cols, joined))
@@ -391,9 +392,9 @@ def main():
         mark = len(server.status_auth)
         s = start(url=unix)
         s.sees("Gideon")
-        s.until(lambda sc: "cache 95%" in sc.lines()[1], "the status over a Unix socket", 8)
+        s.until(lambda sc: "cache 95%" in sc.lines()[-1], "the status over a Unix socket", 8)
         say(s, "hello")
-        s.until(lambda sc: "ready" in sc.lines()[1] and "unavailable" not in sc.text(), "a reply over the socket", 4)
+        s.until(lambda sc: "cache 95%" in sc.lines()[-1] and "unavailable" not in sc.text(), "a reply over the socket", 4)
         check(len(server.status_auth) > mark and all(a is None for a in server.status_auth[mark:]), "no key asked for or sent: %r" % server.status_auth[mark:])
         leave(s)
         keyfile = WORK + "/key"
@@ -402,14 +403,14 @@ def main():
         mark = len(server.status_auth)
         s = start("--api-key-file", keyfile, url=unix)
         s.sees("Gideon")
-        s.until(lambda sc: "cache 95%" in sc.lines()[1], "the status over a Unix socket with a key file", 8)
+        s.until(lambda sc: "cache 95%" in sc.lines()[-1], "the status over a Unix socket with a key file", 8)
         check(all(a is None for a in server.status_auth[mark:]), "the key is not sent over a Unix socket: %r" % server.status_auth[mark:])
         leave(s)
         server.key = "sekrit"
         mark = len(server.status_auth)
         s = start("--api-key-file", keyfile)
         s.sees("Gideon")
-        s.until(lambda sc: "cache 95%" in sc.lines()[1], "the status over TCP with the key", 8)
+        s.until(lambda sc: "cache 95%" in sc.lines()[-1], "the status over TCP with the key", 8)
         check(len(server.status_auth) > mark and set(server.status_auth[mark:]) == {"Bearer sekrit"}, "the key goes with every request: %r" % server.status_auth[mark:])
         check("unavailable" not in s.screen().text(), "no complaint with the right key")
         leave(s)
@@ -418,7 +419,7 @@ def main():
         mark = len(server.status_auth)
         s = start("--api-key-file", keyfile)
         s.sees("Gideon")
-        s.until(lambda sc: "status unavailable" in sc.lines()[1], "a wrong key is 'status unavailable'", 8)
+        s.until(lambda sc: "status unavailable" in sc.lines()[-1], "a wrong key is 'status unavailable'", 8)
         check(set(server.status_auth[mark:]) == {"Bearer wrong"}, "the wrong key was sent: %r" % server.status_auth[mark:])
         say(s, "still chatting")  # the chat goes on (the test server does not ask for a key for it)
         check(s.p.poll() is None, "the program keeps running")
@@ -426,7 +427,7 @@ def main():
         server.key = None
         s = start()  # no key file at all against a server that wants none
         s.sees("Gideon")
-        s.until(lambda sc: "cache 95%" in sc.lines()[1], "no key, no complaint", 8)
+        s.until(lambda sc: "cache 95%" in sc.lines()[-1], "no key, no complaint", 8)
         check(server.status_auth[-1] is None, "no Authorization header without a key")
         leave(s)
 
@@ -435,18 +436,18 @@ def main():
         server.mode = "500"
         s = start(env={"NO_COLOR": "1"})
         s.sees("Gideon")
-        s.until(lambda sc: "status unavailable" in sc.lines()[1], "no colour: the complaint", 10)
+        s.until(lambda sc: "status unavailable" in sc.lines()[-1], "no colour: the complaint", 10)
         check("[WARN] status unavailable" in header(s), "no colour says it in words: " + header(s))
         leave(s)
         s = start()
         s.sees("Gideon")
-        s.until(lambda sc: "status unavailable" in sc.lines()[1], "colour: the complaint", 10)
+        s.until(lambda sc: "status unavailable" in sc.lines()[-1], "colour: the complaint", 10)
         check("[WARN]" not in header(s), "colour does not need the tag: " + header(s))
         leave(s)
         server.mode = "ok"
         s = start("--ascii")
         s.sees("Gideon")
-        s.until(lambda sc: "cache 95%" in sc.lines()[1], "ascii header", 10)
+        s.until(lambda sc: "cache 95%" in sc.lines()[-1], "ascii header", 10)
         s.send("\x0b")
         s.sees("Status")
         s.pump(0.3)

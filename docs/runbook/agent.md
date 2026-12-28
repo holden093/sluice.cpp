@@ -49,15 +49,15 @@ One question without the screen, the reply on the standard output: `build/sluice
 | `--timeout SECONDS` | Give up after this long without a byte from the server (default 600). |
 | `--theme NAME` | `dark`, `light` or `auto`. |
 | `--ascii` | ASCII characters only. |
-| `--mouse` | Capture mouse wheel and clicks (hold Shift to select text). |
-| `--no-mouse` | Do not capture the mouse (default, so normal terminal text selection works). |
-| `--alt-screen` | Use the legacy fixed-viewport alternate screen instead of native scrollback. |
+| `--mouse` | Capture mouse wheel, clicks, and drag-to-copy (default on fixed screen). |
+| `--no-mouse` | Disable mouse capture (default with `--main-screen`). |
+| `--main-screen` | Render on the main screen with native scrollback (keeps the conversation on exit). |
 | `--version` | Print the name and the version of the program and exit. |
 
 ## Copy, paste, and editing
 
-- By default the agent renders straight onto your terminal's main screen with your terminal's own background and native scrollback. Code blocks have no left gutter or trailing padding, so dragging over them copies plain source code. On exit the input box clears and the conversation stays in your terminal. Pass `--alt-screen` for the legacy fixed-viewport mode.
-- Normal terminal click-and-drag selection works by default. Use `--mouse` to enable wheel scrolling and clicks on thought lines or tool cards.
+- By default the agent uses a fixed-viewport alternate screen: the top banner and bottom input bar (with context usage, tokens remaining before compaction, decode speed, and encode speed on both `sluice-server` and `llama-server`) stay pinned even while scrolling up, and exiting restores a clean terminal with no leftover text. Prose stays transparent while user prompts, tool cards, code blocks, notices, and the input box use subtle surface tints with blank-line spacing between sections; code blocks have no left gutter or trailing padding, so dragging over them copies plain source code. Answers format Markdown headings, rules, quotes, ordered lists, task checkboxes, tables, links, strikethrough, and inline code. Pass `--main-screen` to render on the main screen with native terminal scrollback and keep the conversation on exit.
+- On the default fixed screen, mouse wheel scrolls the conversation output (and modals), clicking folds or unfolds thought lines and tool cards, and dragging selects text and copies plain text to the clipboard with OSC 52. Hold `Shift` while dragging for native terminal selection, or pass `--no-mouse` to disable mouse capture (also off by default with `--main-screen`).
 - `/copy` copies the last assistant reply to the clipboard with OSC 52. `/copy code` copies the last fenced code block. `/copy N` copies entry `N`.
 - `/help` lists all slash commands and editing keys.
 - Type `/` at the start of the input to open command completion, or `@` to complete project-relative file paths (`.git`, secret files, and links outside the project are excluded). Use `Tab`, `Up`/`Down`, `Enter`, or `Esc`.

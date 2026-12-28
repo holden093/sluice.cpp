@@ -33,6 +33,7 @@ typedef struct {
     char detail[200];  // sluice_finish_detail: why a "length" end came that neither max_tokens nor the context made; else empty
     long long prompt_tokens, completion_tokens;  // -1 if the server did not say
     long long cached_tokens;                     // of the prompt, from usage.prompt_tokens_details; -1 if the server did not say
+    double speed_prompt, speed_gen;              // encode/decode tok/s (from server timings or client clock); negative if unknown
     char error[700];   // plain English, for AG_SERVER and AG_CONNECTION
 } agent_result;
 

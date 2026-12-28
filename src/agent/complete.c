@@ -63,7 +63,7 @@ char *agent_help_text(void) {
     PUT("  PgUp / PgDn              scroll conversation\n");
     PUT("  Ctrl+C                   stop reply (or clear box when idle)\n");
     PUT("  Ctrl+D                   quit (when empty and idle), else delete char\n");
-    PUT("\nMouse selection works by default. Pass --mouse to enable wheel and click.\n");
+    PUT("\nMouse wheel scrolls output, click folds cards, drag copies to clipboard (Shift+drag for native selection; --no-mouse disables, --mouse forces on).\n");
 #undef PUT
     return buf;
 }

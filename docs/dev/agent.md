@@ -32,9 +32,9 @@ Without `--once` the program shows the chat screen; standard input and output mu
 | `--record FILE` | With `--task`: the run record (JSON) is written to FILE by the program. FILE must be outside the project folder. |
 | `--task-time-limit SECONDS` | With `--task`: end the run after this long (exit status 6), 1 to 86400. |
 | `--project DIR` | The project folder of the chat screen. Default: the current folder. |
-| `--mouse` | The chat screen captures mouse wheel and clicks (hold Shift to select text). |
-| `--no-mouse` | Do not capture the mouse (the default, so normal terminal text selection works; kept for compatibility). |
-| `--alt-screen` | Use the legacy fixed-viewport alternate screen instead of native main-screen scrollback with transparent terminal colors. |
+| `--mouse` | Capture mouse wheel, clicks, and drag-to-copy (default on fixed screen). |
+| `--no-mouse` | Disable mouse capture (default with `--main-screen`). |
+| `--main-screen` | Render on the main screen with native scrollback and transparent terminal colors (keeps the conversation on exit) instead of the default fixed-viewport alternate screen. |
 | `--theme NAME` | The chat screen's colours: `dark`, `light` or `auto`. Default: the environment variable `SLUICE_AGENT_THEME`, else `dark`. |
 | `--ascii` | The chat screen uses ASCII characters only. |
 | `--tool-rounds N` | The most rounds of tool calls in one turn of the chat screen, 1 to 1000. Default: the environment variable `SLUICE_AGENT_TOOL_ROUNDS`, else 20. |
@@ -114,8 +114,8 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 | `/sessions` | The saved sessions of this project: id, time, number of turns and the first line of the first prompt. `*` marks this one. |
 | `/compact` | Replace the older part of the conversation by a summary that the model writes (see Compacting; the program also does it by itself). |
 | `/quit` | Leave (typed and sent with Enter; during a reply, stop it first with Ctrl+C). |
-| Screen mode | Main screen by default: transparent terminal background, native scrollback, copy-clean code blocks (no left gutter or trailing spaces), differential updates wrapped in synchronized output, animated spinner, and transient alternate screen only for full-screen modals (`d`, `/help`, `/output`, `/changes`, `/sessions`, `Ctrl+K`). On exit the composer dock is erased and the conversation stays in the terminal. `--alt-screen` selects the legacy fixed-viewport alternate screen. |
-| Mouse | Off by default so normal terminal click-and-drag text selection works. Pass `--mouse` to enable wheel scrolling and clicks on thought lines or tool cards (hold Shift to select text). |
+| Screen mode | Fixed-viewport alternate screen by default: pinned top banner and pinned bottom composer + telemetry footer (even while scrolling up), clean terminal restore on exit, transparent prose with subtle BCE (`\x1b[K`) surface tints on user turns, tool cards, code blocks, notices, autocomplete selection, and composer dock; generous vertical interline spacing between sections; copy-clean code blocks (no left gutter or trailing spaces); rich Markdown answers (headings, rules, blockquotes, ordered lists, checkboxes, pipe tables, links, strikethrough, word-boundary `_em_`/`__bold__`); live footer showing context usage, compaction headroom, decode speed, encode speed, and cache hit (from `/v1/sluice/status` or client/stream timings and `llama-server` `/v1/models`/`/props`); animated spinner; and full-screen modals (`d`, `/help`, `/output`, `/changes`, `/sessions`). Pass `--main-screen` to render straight onto the main screen with differential updates, native scrollback, and conversation kept on exit. |
+| Mouse | On by default on the fixed screen (`\x1b[?1000h\x1b[?1002h\x1b[?1006h`): wheel scrolls conversation output and modals, click folds/unfolds thought lines and tool cards, and drag-select highlights with reverse video and copies clean plain text to the clipboard via OSC 52 (`Shift+drag` falls back to native terminal selection). Off by default with `--main-screen`; `--no-mouse` disables and `--mouse` forces on. |
 
 The end of the conversation is followed while you are there. Scrolled up, the view stays put as text arrives, and the rule above the input says how many rows are below.
 

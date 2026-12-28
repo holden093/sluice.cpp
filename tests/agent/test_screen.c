@@ -904,6 +904,55 @@ static void test_autocomplete_and_multiline(void) {
     view_free(&v);
 }
 
+static void test_markdown_rich(void) {
+    // Rich Markdown in transparent truecolour mode: headings, hrule, blockquote, ordered list, checkboxes, table, inline styles.
+    look l = {24, 0, 0, 1};
+    layout_look(&l);
+    rows r = {0};
+    const char *md =
+        "Intro paragraph.\n"
+        "# Heading One\n"
+        "### Heading Three\n"
+        "---\n"
+        "> Quoted *thought*\n"
+        "1. First item that wraps cleanly across lines\n"
+        "- [ ] Todo item\n"
+        "- [x] Done item\n"
+        "| Name | Val |\n"
+        "| --- | --- |\n"
+        "| alpha | 42 |\n"
+        "Use `snake_case_var`, _em_, and ~~old~~.\n"
+        "See [Docs](https://example.com).\n";
+    layout_markdown(&r, md, strlen(md), 40);
+    int saw_h1_blank = 0, saw_h1_accent = 0, saw_hrule = 0, saw_quote = 0, saw_ord_wrap = 0;
+    int saw_todo = 0, saw_done = 0, saw_table_div = 0, saw_table_row = 0, saw_link = 0, saw_snake = 0;
+    int saw_em = 0, saw_strike = 0;
+    for (size_t i = 0; i < r.n; i++) {
+        char p[600];
+        snprintf(p, sizeof p, "%s", plain(r.p[i]));
+        if (strstr(p, "Heading One")) {
+            saw_h1_blank = (i > 0 && plain(r.p[i - 1])[0] == 0);
+            saw_h1_accent = has(r.p[i], "38;2;122;162;247");
+        }
+        if (strstr(p, "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80") && !strstr(p, "\xe2\x94\xbc")) saw_hrule = 1;
+        if (strstr(p, "\xe2\x96\x8e Quoted")) saw_quote = 1;
+        if (strstr(p, "   lines") || strstr(p, "   across")) saw_ord_wrap = 1;
+        if (strstr(p, "\xe2\x98\x90 Todo item")) saw_todo = 1;
+        if (strstr(p, "\xe2\x98\x91 Done item")) saw_done = 1;
+        if (strstr(p, "\xe2\x94\xbc")) saw_table_div = 1;
+        if (strstr(p, "alpha") && strstr(p, "42") && strstr(p, "\xe2\x94\x82")) saw_table_row = 1;
+        if (strstr(p, "Docs (https://example.com)")) saw_link = 1;
+        if (strstr(p, "snake_case_var")) saw_snake = 1;
+        if ((has(r.p[i], ";3;") || has(r.p[i], ";3m")) && strstr(p, "em")) saw_em = 1;
+        if (strstr(p, "old") && has(r.p[i], "38;2;142;150;164")) saw_strike = 1;
+    }
+    CHECK(saw_h1_blank && saw_h1_accent && saw_hrule && saw_quote && saw_ord_wrap);
+    CHECK(saw_todo && saw_done && saw_table_div && saw_table_row && saw_link && saw_snake && saw_em && saw_strike);
+    rows_free(&r);
+    look def = {0};
+    layout_look(&def);
+}
+
 static void test_main_screen(void) {
     view v;
     view_init(&v);
@@ -914,40 +963,101 @@ static void test_main_screen(void) {
     v.thinking = "high";
     v.context_used = 4000;
     v.context_limit = 32768;
+    v.compact_at = 80;
+    v.compact_reserve = 1024;
     v.speed = 21.4;
+    v.speed_prompt = 412.0;
     v.look = (look){24, 0, 0, 1};
-    v.hint = "Ctrl+T think\n/copy\n/help";
+    v.hint = "/help";
     v.placeholder = "Ask anything\u2026 (/help)";
     view_add(&v, ENTRY_USER, "show code", 9);
+    entry *th = view_add(&v, ENTRY_THOUGHT, "hmm", 3);
+    th->tokens = 3;
     const char *reply = "Here:\n```c\nint x = 1;\nreturn x;\n```\n";
     view_add(&v, ENTRY_REPLY, reply, strlen(reply));
+    view_add_card(&v, "Read a.c", "1 ms", 0, 1, 10, 1, "", 0);
+    view_add_card(&v, "Read b.c", "not found", 1, 0, 0, -1, "", 0);
+    view_add(&v, ENTRY_USER, "next question", 13);
 
     rows curr = {0};
     int m_row = 0, m_col = 0, dock_row = 0;
-    CHECK(!view_main_lines(&v, 80, 24, &curr, &m_row, &m_col, &dock_row));
-    CHECK(curr.n > 6 && dock_row > 0 && m_row > dock_row && m_col == 2);
-    // Banner shows agent name, model, project, rules — no [LOCAL] noise.
+    CHECK(!view_main_lines(&v, 110, 30, &curr, &m_row, &m_col, &dock_row));
+    CHECK(curr.n > 10 && dock_row > 0 && m_row > dock_row && m_col == 2);
+    // Banner shows agent name, model, project, rules — no [LOCAL] noise, followed by a hairline rule.
     CHECK(has(curr.p[0], "Gideon") && has(curr.p[0], "Qwen4-35B-A3B") && has(curr.p[0], "AGENTS.md (2 rules)") &&
           !has(curr.p[0], "[LOCAL]"));
-    // Transparent mode emits NO opaque canvas background on banner, prose, or code lines.
-    int found_code = 0;
+    CHECK(has(curr.p[1], "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"));
+    // Transparent mode emits NO opaque canvas background; subtle BCE bands mark user/tool/error/code/input rows.
+    int found_user = 0, found_tool_ok = 0, found_tool_err = 0, found_code = 0, found_input = 0;
+    int thought_row = -1, reply_row = -1, user2_row = -1;
     for (size_t i = 0; i < curr.n; i++) {
         CHECK(!has(curr.p[i], "48;2;20;22;25") && !has(curr.p[i], "48;5;233"));
+        if (has(curr.p[i], "show code")) {
+            found_user = 1;
+            CHECK(has(curr.p[i], "48;2;33;48;71") && has(curr.p[i], "\x1b[K"));
+        }
+        if (has(curr.p[i], "Thought")) thought_row = (int)i;
+        if (has(curr.p[i], "Here:")) reply_row = (int)i;
+        if (has(curr.p[i], "next question")) user2_row = (int)i;
+        if (has(curr.p[i], "Read a.c")) {
+            found_tool_ok = 1;
+            CHECK(has(curr.p[i], "48;2;22;36;54") && has(curr.p[i], "\x1b[K"));
+        }
+        if (has(curr.p[i], "Read b.c")) {
+            found_tool_err = 1;
+            CHECK(has(curr.p[i], "48;2;44;28;30") && has(curr.p[i], "\x1b[K"));
+        }
         if (has(curr.p[i], "int x = 1;")) {
             found_code = 1;
-            // Copy-clean: no left gutter bar and no right-side space padding.
-            CHECK(!has(curr.p[i], "\u2502") && !has(curr.p[i], "   "));
+            // Copy-clean: subtle BCE tint, no left gutter bar, and no right-side space padding.
+            CHECK(has(curr.p[i], "48;2;22;36;54") && has(curr.p[i], "\x1b[K") &&
+                  !has(curr.p[i], "\u2502") && !has(curr.p[i], "   "));
+        }
+        if ((int)i == m_row) {
+            found_input = 1;
+            CHECK(has(curr.p[i], "48;2;25;39;58") && has(curr.p[i], "\x1b[K"));
         }
     }
-    CHECK(found_code);
-    // Footer has quiet metadata and hints.
-    CHECK(has(curr.p[curr.n - 1], "ctx 12%") && has(curr.p[curr.n - 1], "21.4 tok/s") && has(curr.p[curr.n - 1], "/copy"));
+    CHECK(found_user && found_tool_ok && found_tool_err && found_code && found_input);
+    // Interline spacing: 1 blank line after Thought, 2 blank lines before second user turn.
+    CHECK(thought_row >= 0 && reply_row == thought_row + 2 && plain(curr.p[thought_row + 1])[0] == 0);
+    CHECK(user2_row >= 3 && plain(curr.p[user2_row - 1])[0] == 0 && plain(curr.p[user2_row - 2])[0] == 0);
+    // Informative footer shows context size, compaction headroom, decode speed, and encode speed.
+    const char *foot = curr.p[curr.n - 1];
+    CHECK(has(foot, "ctx 4.0K/32.8K (12%)") && has(foot, "to compact") && has(foot, "dec 21.4 tok/s") &&
+          has(foot, "enc 412 tok/s"));
+
+    // Fixed-viewport transparent frame (default UI) keeps pinned banner, pinned footer, BCE bands, no opaque canvas.
+    size_t flen = 0;
+    char *vf = view_frame(&v, 110, 30, &flen);
+    CHECK(vf && has(vf, "Gideon") && has(vf, "ctx 4.0K/32.8K (12%)") && has(vf, "dec 21.4 tok/s") &&
+          has(vf, "enc 412 tok/s") && has(vf, "48;2;33;48;71") && has(vf, "48;2;25;39;58") &&
+          !has(vf, "48;2;20;22;25") && !has(vf, "48;5;233"));
+    free(vf);
+
+    // Drag selection extracts clean plain text from code block rows and highlights with \x1b[7m.
+    int code_sr = 0;
+    for (size_t i = 0; i < v.screen_plain.n; i++)
+        if (v.screen_plain.p[i] && strstr(v.screen_plain.p[i], "int x = 1;")) code_sr = (int)i + 1;
+    CHECK(code_sr > 0);
+    size_t slen = 0;
+    char *sel = view_copy_selection(&v, code_sr, 1, code_sr, 10, &slen);
+    CHECK(sel && !strcmp(sel, "int x = 1;") && !has(sel, "\x1b") && !has(sel, "\u2502"));
+    free(sel);
+    v.sel_on = 1;
+    v.sel_r1 = v.sel_r2 = code_sr;
+    v.sel_c1 = 1;
+    v.sel_c2 = 10;
+    char *vh = view_frame(&v, 110, 30, &flen);
+    CHECK(vh && has(vh, "\x1b[7m") && has(vh, "\x1b[27m"));
+    free(vh);
+    v.sel_on = 0;
 
     // Differential renderer: first frame clears; typing one char does an incremental update (NO \x1b[2J).
     main_term mt;
     main_term_init(&mt);
     size_t len = 0;
-    char *f1 = main_term_diff(&mt, &curr, 80, 24, m_row, m_col, dock_row, &len);
+    char *f1 = main_term_diff(&mt, &curr, 110, 30, m_row, m_col, dock_row, &len);
     CHECK(f1 && has(f1, "\x1b[?2026h") && has(f1, "\x1b[2J") && !has(f1, "\x1b[?1049h"));
     free(f1);
     rows_free(&curr);
@@ -955,8 +1065,8 @@ static void test_main_screen(void) {
     v.input = "hi";
     v.cursor = 2;
     v.placeholder = NULL;
-    CHECK(!view_main_lines(&v, 80, 24, &curr, &m_row, &m_col, &dock_row));
-    char *f2 = main_term_diff(&mt, &curr, 80, 24, m_row, m_col, dock_row, &len);
+    CHECK(!view_main_lines(&v, 110, 30, &curr, &m_row, &m_col, &dock_row));
+    char *f2 = main_term_diff(&mt, &curr, 110, 30, m_row, m_col, dock_row, &len);
     CHECK(f2 && has(f2, "\x1b[?2026h") && !has(f2, "\x1b[2J") && has(f2, "hi") && m_col == 4);
     free(f2);
     rows_free(&curr);
@@ -986,6 +1096,7 @@ int main(int argc, char **argv) {
     test_network_off();
     test_detect();
     test_autocomplete_and_multiline();
+    test_markdown_rich();
     test_main_screen();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

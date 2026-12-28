@@ -112,7 +112,13 @@ typedef struct {
     double speed;  // tokens/s of the last answer
     const char *state;       // the server's state, or NULL
     double speed_live;       // tokens/s of the answer that is coming, or negative
+    double speed_prompt;     // encode/prefill tokens/s of the last turn, or negative
     double cache_hit;        // percent of the experts found in memory, or negative
+    // Client-side telemetry fallbacks (used in main-screen footer when /v1/sluice/status is absent).
+    long long local_ctx_used, local_ctx_limit;
+    double local_speed_gen, local_speed_live;
+    int compact_at, compact_auto;
+    long long compact_reserve;
     int status_unavailable;  // the status could not be had: the header says so
     const char *drawer;      // the lines of the drawer under the header, or NULL when it is closed
     // the conversation
@@ -148,6 +154,9 @@ typedef struct {
     int pane_height, header_rows;
     long *shown;  // for each row of the pane, the entry whose first row it is, or -1
     int shown_n;
+    // Active 1-based inclusive mouse drag selection and plain-text copy of the last frame's rows.
+    int sel_on, sel_r1, sel_c1, sel_r2, sel_c2;
+    rows screen_plain;
 } view;
 
 void view_init(view *v);
@@ -190,6 +199,8 @@ char *main_term_leave(const main_term *mt, size_t *out_len);
 void view_scroll(view *v, long by);
 // The entry that begins on this row of the screen (counted from 1) in the last frame, or -1.
 long view_entry_at(const view *v, int screen_row);
+// Extracts plain UTF-8 text from the last frame for a 1-based inclusive selection (NULL if empty).
+char *view_copy_selection(const view *v, int r1, int c1, int r2, int c2, size_t *out_len);
 
 // The buttons of an approval card (A2): beside each other, or one per row in a narrow window.
 void layout_buttons(rows *out, const char *const *labels, size_t n, int window_width);

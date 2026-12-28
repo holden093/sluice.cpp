@@ -34,6 +34,7 @@ typedef struct {
     size_t body_len;
     int ended;   // nothing more to read
     int page;    // a plain answer: the body is kept, whatever the status
+    long long req_start_ms, first_tok_ms;
 } reply;
 
 static long long now_ms(void) {
@@ -110,16 +111,35 @@ static int on_event(void *user, const char *event, const char *data, size_t len)
         yyjson_val *cached = yyjson_obj_get(yyjson_obj_get(usage, "prompt_tokens_details"), "cached_tokens");
         if (yyjson_is_int(cached)) r->res->cached_tokens = yyjson_get_sint(cached);
     }
+    yyjson_val *timings = yyjson_obj_get(root, "timings");
+    if (yyjson_is_obj(timings)) {
+        yyjson_val *pps = yyjson_obj_get(timings, "prompt_per_second");
+        if (yyjson_is_num(pps) && yyjson_get_num(pps) >= 0 && yyjson_get_num(pps) < 1e15)
+            r->res->speed_prompt = yyjson_get_num(pps);
+        yyjson_val *gps = yyjson_obj_get(timings, "predicted_per_second");
+        if (yyjson_is_num(gps) && yyjson_get_num(gps) >= 0 && yyjson_get_num(gps) < 1e15)
+            r->res->speed_gen = yyjson_get_num(gps);
+        if (r->res->cached_tokens < 0) {
+            yyjson_val *cn = yyjson_obj_get(timings, "cache_n");
+            if (yyjson_is_int(cn) && yyjson_get_sint(cn) >= 0) r->res->cached_tokens = yyjson_get_sint(cn);
+        }
+    }
     yyjson_val *choice = yyjson_arr_get(yyjson_obj_get(root, "choices"), 0);
     yyjson_val *delta = yyjson_obj_get(choice, "delta");
     yyjson_val *think = yyjson_obj_get(delta, "reasoning_content");
     if (!yyjson_is_str(think)) think = yyjson_obj_get(delta, "reasoning");  // other servers
-    if (yyjson_get_len(think) && yyjson_is_str(think) && r->h->reasoning)
-        r->h->reasoning(r->h->user, yyjson_get_str(think), yyjson_get_len(think));
+    if (yyjson_get_len(think) && yyjson_is_str(think)) {
+        if (!r->first_tok_ms) r->first_tok_ms = now_ms();
+        if (r->h->reasoning) r->h->reasoning(r->h->user, yyjson_get_str(think), yyjson_get_len(think));
+    }
     yyjson_val *content = yyjson_obj_get(delta, "content");
-    if (yyjson_is_str(content) && yyjson_get_len(content) && r->h->content)
-        r->h->content(r->h->user, yyjson_get_str(content), yyjson_get_len(content));
-    tool_calls(r, yyjson_obj_get(delta, "tool_calls"));
+    if (yyjson_is_str(content) && yyjson_get_len(content)) {
+        if (!r->first_tok_ms) r->first_tok_ms = now_ms();
+        if (r->h->content) r->h->content(r->h->user, yyjson_get_str(content), yyjson_get_len(content));
+    }
+    yyjson_val *tcs = yyjson_obj_get(delta, "tool_calls");
+    if (yyjson_is_arr(tcs) && yyjson_arr_size(tcs) && !r->first_tok_ms) r->first_tok_ms = now_ms();
+    tool_calls(r, tcs);
     const char *finish = yyjson_get_str(yyjson_obj_get(choice, "finish_reason"));
     if (finish) snprintf(r->res->finish, sizeof r->res->finish, "%s", finish);
     const char *detail = yyjson_get_str(yyjson_obj_get(choice, "sluice_finish_detail"));
@@ -381,6 +401,7 @@ void agent_chat(const endpoint *ep, const char *api_key, const char *body, size_
                 const agent_handlers *h, agent_result *res) {
     memset(res, 0, sizeof *res);
     res->prompt_tokens = res->completion_tokens = res->cached_tokens = -1;
+    res->speed_prompt = res->speed_gen = -1;
     res->status = AG_CONNECTION;
 
     char host[300], auth[600], head[1200];
@@ -409,11 +430,23 @@ void agent_chat(const endpoint *ep, const char *api_key, const char *body, size_
         return;
     }
 
-    reply r = {.h = h, .res = res};
+    reply r = {.h = h, .res = res, .req_start_ms = now_ms()};
     sse_init(&r.events);
     llhttp_settings_t cb;
     reader(&r, &cb);
     receive(&r, fd, timeout_s);
+    if (res->status == AG_OK) {
+        const long long end_ms = now_ms();
+        if (res->speed_gen < 0 && res->completion_tokens >= 2 && r.first_tok_ms > 0 && end_ms > r.first_tok_ms)
+            res->speed_gen = (double)res->completion_tokens * 1000.0 / (double)(end_ms - r.first_tok_ms);
+        if (res->speed_prompt < 0 && res->prompt_tokens > 0 && r.first_tok_ms > r.req_start_ms) {
+            const long long uncached = (res->cached_tokens > 0 && res->cached_tokens < res->prompt_tokens)
+                                           ? (res->prompt_tokens - res->cached_tokens)
+                                           : res->prompt_tokens;
+            if (uncached >= 16)
+                res->speed_prompt = (double)uncached * 1000.0 / (double)(r.first_tok_ms - r.req_start_ms);
+        }
+    }
     close(fd);
     sse_free(&r.events);
     free(r.body);
