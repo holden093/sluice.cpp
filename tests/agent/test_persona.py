@@ -72,7 +72,7 @@ def main():
             "--persona" not in args and (kw.get("env") or {}).get("SLUICE_AGENT_PERSONA") == "none")
         s.sees("Agent" if plain else "Gideon")
         got = systems(turn(s, "hello") + turn(s, "again"))
-        top = s.screen().lines()[1]
+        top = s.screen().lines()[0]
         leave(s)
         return got, top
 

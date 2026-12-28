@@ -130,5 +130,6 @@ This page lists every command-line option for `sluice`, `sluice-server`, and `sl
 | `--ascii` | off (auto without UTF-8) | Draw the screen with ASCII characters only. |
 | `--mouse` | off | Capture mouse wheel and clicks (hold Shift to select text). |
 | `--no-mouse` | on | Do not capture mouse events (default; normal terminal text selection works). |
+| `--alt-screen` | off | Use the legacy fixed-viewport alternate screen instead of native main-screen scrollback. |
 | `-h`, `--help` | none | Print usage text and exit. |
 | `--version` | none | Print `sluice-agent <version>` and exit. |

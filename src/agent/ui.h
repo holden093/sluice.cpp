@@ -18,6 +18,7 @@ typedef struct {
     int timeout_s;
     int rules;  // of AGENTS.md; -1 if there is none
     int mouse;
+    int alt_screen;           // 1: legacy full-screen alternate screen; 0 (default): main screen with native scrollback
     const char *rules_error;  // why AGENTS.md cannot be read, or NULL
     const char *theme;        // "dark", "light" or "auto"
     int ascii;                // ASCII characters only, whatever the locale says

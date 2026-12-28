@@ -29,55 +29,114 @@ def check(ok, what):
 
 
 class Screen:
-    """The part of a terminal that the program uses: cursor position, clear line and screen, printed characters."""
+    """VT100 terminal emulator covering both main-screen differential rendering and alternate-screen modals."""
 
     def __init__(self, rows, cols):
         self.rows, self.cols = rows, cols
-        self.g = [[" "] * cols for _ in range(rows)]
+        self.main_g = [[" "] * cols for _ in range(rows)]
+        self.alt_g = [[" "] * cols for _ in range(rows)]
+        self.in_alt = False
+        self.g = self.main_g
         self.x = self.y = 0
+        self.main_xy = (0, 0)
+        self.alt_xy = (0, 0)
         self.dec = codecs.getincrementaldecoder("utf-8")("replace")
         self.state, self.par = 0, ""
+
+    def _scroll_up(self):
+        self.g.pop(0)
+        self.g.append([" "] * self.cols)
 
     def feed(self, data):
         for ch in self.dec.decode(data):
             if self.state == 1:
-                self.state = 2 if ch == "[" else 0
-                self.par = ""
+                if ch == "[":
+                    self.state = 2
+                    self.par = ""
+                elif ch == "]":
+                    self.state = 3  # OSC (e.g. OSC 52 clipboard)
+                else:
+                    self.state = 0
             elif self.state == 2:
                 if "@" <= ch <= "~":
                     self.state = 0
                     self.control(ch, self.par)
                 else:
                     self.par += ch
+            elif self.state == 3:
+                if ch == "\x07":
+                    self.state = 0
             elif ch == "\x1b":
                 self.state = 1
+            elif ch == "\r":
+                self.x = 0
+            elif ch == "\n":
+                if self.y + 1 < self.rows:
+                    self.y += 1
+                else:
+                    self._scroll_up()
             elif ch >= " ":
                 if self.x < self.cols and self.y < self.rows:
                     self.g[self.y][self.x] = ch
-                    wide = ord(ch) >= 0x2e80 and ch != "�"
+                    wide = ord(ch) >= 0x2e80 and ch != "\ufffd"
                     if wide and self.x + 1 < self.cols:
                         self.g[self.y][self.x + 1] = ""
                     self.x += 2 if wide else 1
 
     def control(self, ch, par):
         if par.startswith("?"):
+            mode = par[1:]
+            if mode == "1049" and ch == "h" and not self.in_alt:
+                self.main_xy = (self.x, self.y)
+                self.in_alt = True
+                self.g = self.alt_g
+                self.x = self.y = 0
+            elif mode == "1049" and ch == "l" and self.in_alt:
+                self.alt_xy = (self.x, self.y)
+                self.in_alt = False
+                self.g = self.main_g
+                self.x, self.y = self.main_xy
             return
         nums = [int(v) if v else 0 for v in par.split(";")]
+        n = nums[0] if nums and nums[0] else 1
         if ch == "H":
-            self.y = max(nums[0], 1) - 1
-            self.x = (max(nums[1], 1) if len(nums) > 1 else 1) - 1
+            self.y = min(max(nums[0], 1) - 1, self.rows - 1)
+            self.x = min((max(nums[1], 1) if len(nums) > 1 else 1) - 1, self.cols - 1)
+        elif ch == "A":
+            self.y = max(0, self.y - n)
+        elif ch == "B":
+            self.y = min(self.rows - 1, self.y + n)
+        elif ch == "C":
+            self.x = min(self.cols - 1, self.x + n)
+        elif ch == "D":
+            self.x = max(0, self.x - n)
+        elif ch == "G":
+            self.x = min(self.cols - 1, max(0, n - 1))
         elif ch == "K" and self.y < self.rows:
-            self.g[self.y] = [" "] * self.cols
+            p = nums[0] if nums else 0
+            if p == 2:
+                self.g[self.y] = [" "] * self.cols
+            elif p == 0:
+                for i in range(self.x, self.cols):
+                    self.g[self.y][i] = " "
+            elif p == 1:
+                for i in range(0, min(self.x + 1, self.cols)):
+                    self.g[self.y][i] = " "
         elif ch == "J":
-            self.g = [[" "] * self.cols for _ in range(self.rows)]
+            p = nums[0] if nums else 0
+            if p in (2, 3):
+                self.g[:] = [[" "] * self.cols for _ in range(self.rows)]
+            elif p == 0:
+                for i in range(self.x, self.cols):
+                    self.g[self.y][i] = " "
+                for r in range(self.y + 1, self.rows):
+                    self.g[r] = [" "] * self.cols
 
     def lines(self):
-        margin = 1 if self.cols < 68 else 2  # the program's outer margin
-        return ["".join(r[margin:]).rstrip() for r in self.g]
+        return ["".join(r).rstrip() for r in self.g]
 
     def text(self):
         return "\n".join(self.lines())
-
 
 class Session:
     def __init__(self, *args, rows=ROWS, cols=COLS, env=None):
@@ -115,12 +174,11 @@ class Session:
                 return
 
     def screen(self):
-        """What the last complete frame shows."""
+        """What the terminal shows after all complete frames so far (supports differential updates)."""
         end = self.out.rfind(b"\x1b[?2026l")
-        start = self.out.rfind(b"\x1b[?2026h", 0, end)
         sc = Screen(self.rows, self.cols)
-        if start >= 0:
-            sc.feed(self.out[start:end])
+        if end >= 0:
+            sc.feed(self.out[:end + 8])
         return sc
 
     def until(self, condition, what, seconds=10):
@@ -151,7 +209,8 @@ class Session:
         # the terminal is as it was: line mode, no alternate screen, no mouse reports, no bracketed paste, a cursor
         check(termios.tcgetattr(self.slave) == self.before, "terminal modes were not restored")
         for on, off in ((b"\x1b[?1049h", b"\x1b[?1049l"), (b"\x1b[?2004h", b"\x1b[?2004l"), (b"\x1b[?1000h", b"\x1b[?1000l")):
-            check(self.out.rfind(off) > self.out.rfind(on), "%r was left on" % on)
+            if self.out.rfind(on) >= 0:
+                check(self.out.rfind(off) > self.out.rfind(on), "%r was left on" % on)
         check(self.out.rfind(b"\x1b[?25h") > self.out.rfind(b"\x1b[?25l"), "the cursor was left hidden")
 
     def close(self):
@@ -257,7 +316,7 @@ def hostile(project, sessions):
 
 def themes(start, project, sessions):
     codes = {"dark": b"48;2;20;22;25", "light": b"48;2;247;246;242"}
-    s = start(env={"COLORTERM": "truecolor"})
+    s = start("--alt-screen", env={"COLORTERM": "truecolor"})
     s.sees("Gideon")
     check(codes["dark"] in s.out and codes["light"] not in s.out, "dark by default")
     for name, other in (("light", "dark"), ("dark", "light")):
@@ -275,7 +334,7 @@ def themes(start, project, sessions):
                             (("--theme", "auto"), {"COLORFGBG": "0;15"}, b"48;5;255"),
                             (("--theme", "auto"), {"COLORFGBG": "15;0"}, b"48;5;233"),
                             (("--theme", "dark"), {"SLUICE_AGENT_THEME": "light"}, b"48;5;233")):
-        s = start(*args, env=env)
+        s = start("--alt-screen", *args, env=env)
         s.sees("Gideon")
         check(want in s.out, "%r %r: no %r" % (args, env, want))
         s.send("\x04")
@@ -295,7 +354,7 @@ def themes(start, project, sessions):
     s.finish(0)
     # ASCII by flag and by locale
     for args, env in ((("--ascii",), {}), ((), {"LANG": "C"})):
-        s = start(*args, env=env)
+        s = start("--alt-screen", *args, env=env)
         s.sees("Gideon")
         s.send("stub:reasoning\r")
         s.sees("> Thought - 2 tokens")
@@ -325,7 +384,7 @@ def unreadable_rules(server, sessions):
         s = Session("--url", "http://127.0.0.1:%d" % server.port, "--project", project, cols=120)
         sessions.append(s)
         sc = s.sees("Gideon")
-        check("AGENTS.md unreadable: " + reason in sc.lines()[0] and "AGENTS.md: " + reason in sc.text()
+        check("AGENTS.md unreadable" in sc.lines()[0] and "AGENTS.md: " + reason in sc.text()
               and "no AGENTS.md" not in sc.text(), sc.text())
         s.send("\x04")
         s.finish(0)
@@ -338,7 +397,7 @@ def bad_model_id(project, sessions):
     s = Session("--url", "http://127.0.0.1:%d" % server.port, "--project", project, cols=100)
     sessions.append(s)
     sc = s.sees("Gideon")
-    s.sees("ctx 1/2")
+    s.sees("ctx 50%")
     server.turn = 1
     s.send("again\r")
     s.sees("cannot read")
@@ -368,9 +427,10 @@ def main():
         s.sees("ctx ")
         sc = s.screen()
         L = sc.lines()
-        check("sluice-agent · " in L[0] and "AGENTS.md (2 rules)" in L[0] and "[LOCAL]" in L[0], "header 1: %r" % L[0])
-        check("Gideon" in L[1] and "sluice" in L[1] and "thinking high" in L[1] and "/32768" in L[1], "header 2: %r" % L[1])
-        check(b"\x1b[?1049h" in s.out and not termios.tcgetattr(s.slave)[3] & termios.ICANON, "not a raw full screen")
+        check("Gideon" in L[0] and "sluice" in L[0] and "AGENTS.md (2 rules)" in L[0] and "[LOCAL]" not in L[0], "header 1: %r" % L[0])
+        check("think high" in sc.text() and "ctx " in sc.text(), "footer: %r" % sc.text())
+        check(b"\x1b[?1049h" not in s.out and not termios.tcgetattr(s.slave)[3] & termios.ICANON, "main screen must not use alt-screen at startup")
+        check(b"48;2;20;22;25" not in s.out and b"48;5;233" not in s.out, "main screen must not paint opaque canvas background")
         check(b"\x1b[?1000h" not in s.out, "mouse reporting must be off by default")
         capture("1-start", sc)
 
@@ -444,7 +504,7 @@ def main():
         s.send("\x1b[B")
         s.sees("› stub:forever ui")
         s.send("\x1b[B")
-        s.until(lambda sc: sc.lines()[-2].strip() == "›", "an empty box again")
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3].strip() in ("›", "› Ask anything… (/help)"), "an empty box again")
 
         # Alt+Enter is a new line; a paste keeps its lines and sends nothing by itself
         s.send("first\x1b\rsecond")
@@ -469,8 +529,8 @@ def main():
         # a new size: everything is laid out again
         before = len(s.out)
         s.resize(14, 40)
-        sc = s.until(lambda sc: "[LOCAL]" in sc.lines()[0] and sc.lines()[-1] and len(s.out) > before, "resize")
-        check(len(sc.lines()) == 14 and all(len(line) <= 39 for line in sc.lines()) and "Gideon" not in sc.lines()[1], sc.text())
+        sc = s.until(lambda sc: "t39" in sc.text() and sc.lines()[-1] and len(s.out) > before, "resize")
+        check(len(sc.lines()) == 14 and all(len(line) <= 40 for line in sc.lines()), sc.text())
         capture("4-small", sc)
         s.resize(ROWS, COLS)
         s.sees("t39")
@@ -494,31 +554,32 @@ def main():
         # Ctrl+D leaves only with an empty box and no reply coming; else it deletes the character under the cursor
         s = start()
         s.sees("Gideon")
-        check("Ctrl+D quit" in s.screen().lines()[-1], "hint: %r" % s.screen().lines()[-1])
+        check("/copy" in [l for l in s.screen().lines() if l.strip()][-1], "hint: %r" % s.screen().lines())
         s.send("abc\x1b[D\x1b[D")
-        s.until(lambda sc: sc.lines()[-2] == "\u203a abc", "typed")
-        check("Ctrl+D" not in s.screen().lines()[-1], "hint with text in the box: %r" % s.screen().lines()[-1])
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3] == "\u203a abc", "typed")
+        check("Enter send" in [l for l in s.screen().lines() if l.strip()][-1], "hint with text in the box: %r" % s.screen().lines())
         s.send("\x04")
-        s.until(lambda sc: sc.lines()[-2] == "\u203a ac", "Ctrl+D deletes")
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3] == "\u203a ac", "Ctrl+D deletes")
         s.send("\x15stub:forever bye\r")
         s.sees("more")
         s.send("\x04")
         time.sleep(0.3)
         s.pump(0.2)
-        check(s.p.poll() is None and "Ctrl+D" not in s.screen().lines()[-1], "Ctrl+D during a reply")
+        check(s.p.poll() is None and "Ctrl+C stop" in [l for l in s.screen().lines() if l.strip()][-1], "Ctrl+D during a reply")
         s.send("xy\x1b[D\x04")
-        s.until(lambda sc: sc.lines()[-2] == "\u203a x", "Ctrl+D during a reply deletes")
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3] == "\u203a x", "Ctrl+D during a reply deletes")
         s.send("\x15\x03")
         server.wait_log("cancel stub:forever bye")
         s.sees("(stopped)")
         s.send("\x04")
         s.finish(0)
 
-        # at 80 columns the whole idle hint that is shown fits; at the smallest width the way out is still there
+        # at 80 columns the whole idle hint that is shown fits; at the smallest width no ellipsis cut happens
         for rows, cols in ((ROWS, 80), (8, 20)):
             s = start(rows=rows, cols=cols)
-            s.until(lambda sc: "Ctrl+D quit" in sc.lines()[-1], "the way out at %d columns" % cols)
-            check("\u2026" not in s.screen().lines()[-1], "a cut hint: %r" % s.screen().lines()[-1])
+            s.until(lambda sc: any(x in [l for l in sc.lines() if l.strip()][-1] for x in ("Ctrl+T think", "/help")),
+                    "the hint at %d columns" % cols)
+            check("\u2026" not in [l for l in s.screen().lines() if l.strip()][-1], "a cut hint: %r" % s.screen().lines()[-1])
             s.send("\x04")
             s.finish(0)
 
@@ -529,7 +590,7 @@ def main():
         s.sees("Ctrl+C stop")
         time.sleep(0.3)
         s.resize(12, 40)
-        s.until(lambda sc: "[LOCAL]" in sc.lines()[0] and "Ctrl+C stop" in sc.lines()[11], "resize during a stalled reply", 3)
+        s.until(lambda sc: "Gideon" in sc.lines()[0] and "Ctrl+C stop" in sc.text(), "resize during a stalled reply", 3)
         check("t0" not in s.screen().text(), "the reply was not stalled")
         s.send("\x03")
         s.sees("(stopped)")
@@ -537,7 +598,7 @@ def main():
         s.finish(0)
 
         # killed the moment it has entered the alternate screen: the terminal is restored all the same
-        s = start(env={"SLUICE_TEST_AGENT_KILL_ON_ENTER": "1"})
+        s = start("--alt-screen", env={"SLUICE_TEST_AGENT_KILL_ON_ENTER": "1"})
         end = time.monotonic() + 10
         while s.p.poll() is None and time.monotonic() < end:
             s.pump(0.05)
@@ -645,34 +706,34 @@ def main():
         # editor ergonomics: Ctrl+A/E, Ctrl+W, Ctrl+Y, Ctrl+Z, Alt+B/F/D/Backspace, Ctrl+Left/Right
         s.send("one two three")
         s.send("\x17")  # Ctrl+W kills "three"
-        s.until(lambda sc: sc.lines()[-2].strip() == "› one two", "Ctrl+W: %r" % s.screen().lines()[-2])
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3].strip() == "› one two", "Ctrl+W")
         s.send("\x19")  # Ctrl+Y yanks "three"
-        s.until(lambda sc: sc.lines()[-2].strip() == "› one two three", "Ctrl+Y: %r" % s.screen().lines()[-2])
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3].strip() == "› one two three", "Ctrl+Y")
         s.send("\x1a")  # Ctrl+Z undoes yank
-        s.until(lambda sc: sc.lines()[-2].strip() == "› one two", "Ctrl+Z: %r" % s.screen().lines()[-2])
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3].strip() == "› one two", "Ctrl+Z")
         s.send("\x01\x1b" + "d")  # Ctrl+A then Alt+D kills "one"
-        s.until(lambda sc: sc.lines()[-2].strip() == "›  two", "Ctrl+A Alt+D: %r" % s.screen().lines()[-2])
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3].strip() == "›  two", "Ctrl+A Alt+D")
         s.send("\x05\x1b\x7f")  # Ctrl+E then Alt+Backspace kills "two"
-        s.until(lambda sc: sc.lines()[-2].strip() == "›", "Alt+Backspace: %r" % s.screen().lines()[-2])
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3].strip() in ("›", "› Ask anything… (/help)"), "Alt+Backspace")
         s.send("hello world")
         s.send("\x1b[1;5D\x1b[1;5D")  # Ctrl+Left x2 to start of "hello"
         s.send("X")
-        s.until(lambda sc: "Xhello world" in sc.lines()[-2], "Ctrl+Left: %r" % s.screen().lines()[-2])
+        s.until(lambda sc: "Xhello world" in [l for l in sc.lines() if l.strip()][-3], "Ctrl+Left")
         s.send("\x1b[1;5C ")  # Ctrl+Right past "hello"
-        s.until(lambda sc: "Xhello  world" in sc.lines()[-2], "Ctrl+Right: %r" % s.screen().lines()[-2])
+        s.until(lambda sc: "Xhello  world" in [l for l in sc.lines() if l.strip()][-3], "Ctrl+Right")
         s.send("\x15")  # Ctrl+U kills to start ("Xhello "), leaving " world"
-        s.until(lambda sc: sc.lines()[-2].rstrip() == "›  world", "Ctrl+U mid-line: %r" % s.screen().lines()[-2])
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3].rstrip() == "›  world", "Ctrl+U mid-line")
         s.send("\x19")  # Ctrl+Y restores "Xhello "
-        s.until(lambda sc: "Xhello  world" in sc.lines()[-2], "Ctrl+Y after Ctrl+U")
+        s.until(lambda sc: "Xhello  world" in [l for l in sc.lines() if l.strip()][-3], "Ctrl+Y after Ctrl+U")
         s.send("\x05\x15")  # Ctrl+E then Ctrl+U clears full line
-        s.until(lambda sc: sc.lines()[-2].strip() == "›", "Ctrl+E Ctrl+U cleared")
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3].strip() in ("›", "› Ask anything… (/help)"), "Ctrl+E Ctrl+U cleared")
         # autocomplete: '/' command popup, Tab completes, Esc dismisses
         s.send("/co")
-        sc = s.sees("Tab/Enter accept")
+        sc = s.sees("Tab accept")
         check("/copy" in sc.text() and "/compact" in sc.text(), "slash popup: " + sc.text())
         s.send("\x1b[B")  # Down selects second item
         s.send("\t")      # Tab accepts
-        s.until(lambda sc: sc.lines()[-2].strip() in ("› /copy", "› /compact"), "Tab completed slash cmd")
+        s.until(lambda sc: [l for l in sc.lines() if l.strip()][-3].strip() in ("› /copy", "› /compact"), "Tab completed slash cmd")
         s.send("\x15")
         # autocomplete: '@' file popup excludes .env and .git
         s.send("@")
@@ -680,7 +741,7 @@ def main():
         check(".env" not in sc.text() and ".git" not in sc.text(), "secret leaked in @ popup: " + sc.text())
         s.send("\x1b")
         time.sleep(0.15)
-        s.until(lambda sc: "Tab/Enter accept" not in sc.text(), "Esc dismissed popup")
+        s.until(lambda sc: "Tab accept" not in sc.text(), "Esc dismissed popup")
         s.send("\x15\x04")
         s.finish(0)
 

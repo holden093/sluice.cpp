@@ -133,7 +133,7 @@ def main():
     def start(*args, env=None, rows=40, cols=120, port=None, url=None):
         e = {"HOME": WORK + "/home"}
         e.update(env or {})
-        s = Session("--url", url or "http://127.0.0.1:%d" % (port or server.port), "--project", project, "--model", "scripted", *args,
+        s = Session("--alt-screen", "--url", url or "http://127.0.0.1:%d" % (port or server.port), "--project", project, "--model", "scripted", *args,
                     rows=rows, cols=cols, env=e)
         live.append(s)
         return s
@@ -313,7 +313,7 @@ def main():
         s.send("\x0b")
         sc = s.sees("Status")
         check(all(x in sc.text() for x in ("10.9", "11.8", "9.2")), "the speeds of the last answers: " + sc.text())
-        answers = [l for l in sc.lines() if l.startswith("answers")]
+        answers = [l.lstrip() for l in sc.lines() if l.lstrip().startswith("answers")]
         check(answers and re.findall(r"\d+\.\d", answers[0]) == ["10.9", "11.8", "9.2"], "each speed once, the oldest first: %r" % answers)
         leave(s)
 

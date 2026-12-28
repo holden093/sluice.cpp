@@ -36,6 +36,7 @@ static const char usage[] =
     "  --project DIR         the project folder (default: the current one)\n"
     "  --mouse               capture mouse wheel and clicks (hold Shift to select text)\n"
     "  --no-mouse            do not capture the mouse (default; kept for compatibility)\n"
+    "  --alt-screen          use the legacy fixed-viewport alternate screen instead of native scrollback\n"
     "  --theme NAME          dark, light or auto (default: SLUICE_AGENT_THEME, else dark)\n"
     "  --ascii               ASCII characters only on the screen (automatic without a UTF-8 locale)\n"
     "  --tool-rounds N       the most rounds of tool calls in one turn (default: SLUICE_AGENT_TOOL_ROUNDS, else 20)\n"
@@ -221,7 +222,7 @@ int main(int argc, char **argv) {
     const char *rounds_env = getenv("SLUICE_AGENT_TOOL_ROUNDS"), *keep_env = getenv("SLUICE_AGENT_COMPACT_KEEP"),
                *at_env = getenv("SLUICE_AGENT_COMPACT_AT"), *context_env = getenv("SLUICE_AGENT_CONTEXT_TOKENS"),
                *auto_env = getenv("SLUICE_AGENT_AUTO_COMPACT_AT");
-    int allow_remote = 0, mouse = 0, ascii = 0;
+    int allow_remote = 0, mouse = 0, alt_screen = 0, ascii = 0;
     const char *theme = getenv("SLUICE_AGENT_THEME");
     if (!theme || !*theme) theme = "dark";
     const char *project = ".", *task_arg = NULL, *record = NULL, *runner_approve = NULL;
@@ -285,6 +286,10 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(k, "--no-mouse")) {
             mouse = 0;
+            continue;
+        }
+        if (!strcmp(k, "--alt-screen")) {
+            alt_screen = 1;
             continue;
         }
         const char **text = !strcmp(k, "--once")           ? &prompt
@@ -483,7 +488,7 @@ int main(int argc, char **argv) {
         *err = 0;
         allowlist *rules = allowlist_load(err, sizeof err);
         const ui_config cfg = {.ep = &ep, .api_key = key_file ? key : NULL, .model = model, .st = &st, .max_tokens = max_tokens,
-                               .timeout_s = (int)timeout, .mouse = mouse,
+                               .timeout_s = (int)timeout, .mouse = mouse, .alt_screen = alt_screen,
                                .rules = rules && there ? (int)allowlist_size(rules) : -1,
                                .rules_error = rules ? NULL : strncmp(err, "AGENTS.md: ", 11) ? err : err + 11,
                                .theme = theme,

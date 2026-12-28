@@ -86,12 +86,12 @@ exec sleep 60
 """
 
 
-def command(name, port, colorterm=None):
+def command(name, port, colorterm=None, extra=()):
     env = ["env", "-u", "NO_COLOR", "-u", "COLORTERM", "-u", "COLORFGBG", "-u", "LC_ALL", "-u", "LC_CTYPE",
            "-u", "SLUICE_AGENT_THEME", "LANG=C.UTF-8", "XDG_STATE_HOME=" + WORK + "/state"]
     if colorterm:
         env.append("COLORTERM=" + colorterm)
-    return ["sh", WORK + "/run.sh", WORK + "/" + name, *env, AGENT, "--url", "http://127.0.0.1:%d" % port,
+    return ["sh", WORK + "/run.sh", WORK + "/" + name, *env, AGENT, *extra, "--url", "http://127.0.0.1:%d" % port,
             "--project", WORK + "/project"]
 
 
@@ -145,11 +145,11 @@ def tmux(port):
     try:
         t.start("a", command("tmux-a", port))
         t.sees("Gideon")
-        check(t.flag("alternate_on") == b"1", "no alternate screen")
-        # TERM=tmux-256color without COLORTERM: the 256 colours, and an empty row has the canvas too
+        check(t.flag("alternate_on") == b"0", "main screen must not enter alternate screen")
+        # TERM=tmux-256color without COLORTERM: transparent background (no opaque DARK_256 canvas on empty rows)
         shown = t.coloured()
-        check(DARK_256 in shown and b"48;2;" not in shown, "colours without COLORTERM: %r" % shown[:300])
-        check(backgrounds(shown)[8] == {DARK_256}, "an empty row without the background: %r" % backgrounds(shown)[8])
+        check(DARK_256 not in shown and b"48;2;" not in shown, "unexpected opaque background: %r" % shown[:300])
+        check(backgrounds(shown)[8] in (set(), {b""}), "an empty row should be transparent: %r" % backgrounds(shown)[8])
         t.type("hello from tmux")
         t.keys("Enter")
         t.sees("You said: hello from tmux")
@@ -183,19 +183,19 @@ def tmux(port):
         capture("9-tmux", t.text())
         t.keys("C-u")
         t.run("resize-window", "-t", "a", "-x", "60", "-y", "18")
-        sc = until(t.text, lambda s: "[LOCAL]" in s.split("\n")[0] and "Gideon" not in s.split("\n")[1], "narrow")
+        sc = until(t.text, lambda s: "Gideon" in s.split("\n")[0] and "project" in s.split("\n")[0], "narrow")
         check(all(len(line) <= 60 for line in sc.split("\n")), sc)
         capture("9-tmux-narrow", sc)
         t.run("resize-window", "-t", "a", "-x", "90", "-y", "24")
-        until(t.text, lambda s: "Gideon" in s.split("\n")[1], "wide again")
+        until(t.text, lambda s: "Gideon" in s.split("\n")[0], "wide again")
         t.keys("C-u")
         t.keys("C-d")
         sc = t.sees("SHELL-AFTER 0")
-        check("SHELL-BEFORE" in sc and "Gideon" not in sc and "hello from tmux" not in sc, "the pane is not as before:\n" + sc)
+        check("hello from tmux" in sc and "Ask anything" not in sc, "conversation should stay and dock clear:\n" + sc)
         check(t.flag("alternate_on") == b"0" and t.flag("mouse_any_flag") == b"0" and t.flag("cursor_flag") == b"1",
               "modes of the pane were left on")
         modes_back("tmux-a")
-        t.start("b", command("tmux-b", port, "truecolor"))
+        t.start("b", command("tmux-b", port, "truecolor", ("--alt-screen",)))
         t.sees("Gideon")
         shown = t.coloured()
         check(DARK_TRUE in shown and DARK_256 not in shown, "truecolour with COLORTERM: %r" % shown[:300])
@@ -293,7 +293,7 @@ def screen(port):
     s = Screen()
     client = None
     try:
-        s.start(command("screen-a", port))
+        s.start(command("screen-a", port, None, ("--alt-screen",)))
         s.sees("Gideon")
         client = Client(s)
         until(lambda: client.out, lambda o: "Gideon".encode() in o, "the attached screen shows nothing")
@@ -337,7 +337,7 @@ def screen(port):
         check(DARK_256 in out and b"48;2;" not in out, "colours without COLORTERM")
         s.stop()
         time.sleep(0.3)
-        s.start(command("screen-b", port, "truecolor"))
+        s.start(command("screen-b", port, "truecolor", ("--alt-screen",)))
         s.sees("Gideon")
         until(s.raw, lambda o: DARK_TRUE in o, "truecolour with COLORTERM")
         s.keys("\x04")

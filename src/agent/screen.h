@@ -7,9 +7,10 @@
 
 // How the screen is drawn.
 typedef struct {
-    int colour;  // 0 none (bold and reverse only), 256, or 24 (truecolour)
-    int light;   // the "Warm Paper" palette instead of "Slate & Sage"
-    int ascii;   // ASCII characters only
+    int colour;      // 0 none (bold and reverse only), 256, or 24 (truecolour)
+    int light;       // the "Warm Paper" palette instead of "Slate & Sage"
+    int ascii;       // ASCII characters only
+    int transparent; // no opaque canvas background; native terminal background shines through
 } look;
 
 int theme_known(const char *name);  // "dark", "light" or "auto"
@@ -126,6 +127,10 @@ typedef struct {
     // inline autocomplete popup above the input box (optional)
     const ac_view_item *ac_items;
     size_t ac_n, ac_sel;
+    // optional live spinner shown below the conversation while waiting or running tools (main-screen mode)
+    const char *spinner;
+    // optional dimmed placeholder shown inside an empty idle composer (main-screen mode)
+    const char *placeholder;
     // shown over everything while set: a diff or a list, from modal_top on
     const char *modal_title, *modal_text;
     long modal_top;
@@ -159,6 +164,28 @@ void view_settle(entry *e, const char *title, const char *note, int failed, long
                  const char *details);
 // The whole screen as one string to be written at once. NULL without memory.
 char *view_frame(view *v, int width, int height, size_t *len);
+
+// Main-screen differential renderer (native terminal scrollback, transparent background).
+typedef struct {
+    rows prev;
+    int prev_w, prev_h;
+    int hw_row;      // 0-based line index where the hardware cursor was parked in prev
+    int dock_row;    // 0-based start of the composer dock in prev
+    int in_modal;    // 1 while a transient alternate-screen modal is open
+    int force_full;  // 1 forces a full clear + repaint on the next diff
+} main_term;
+
+void main_term_init(main_term *mt);
+void main_term_free(main_term *mt);
+// Builds the logical document lines for main-screen mode (no cursor-position escapes).
+// Sets *cur_row, *cur_col (0-based cursor inside out->p), and *dock_row (first row of composer dock).
+int view_main_lines(view *v, int width, int height, rows *out, int *cur_row, int *cur_col, int *dock_row);
+// Produces the minimal ANSI update from mt->prev to curr (full repaint on width change, resize, or off-screen edit).
+char *main_term_diff(main_term *mt, const rows *curr, int width, int height, int cur_row, int cur_col, int dock_row,
+                     size_t *out_len);
+// Erases the composer dock and restores cursor/SGR on exit while keeping the conversation in the terminal.
+char *main_term_leave(const main_term *mt, size_t *out_len);
+
 // Rows up (negative) or down; reaching the end follows it again.
 void view_scroll(view *v, long by);
 // The entry that begins on this row of the screen (counted from 1) in the last frame, or -1.

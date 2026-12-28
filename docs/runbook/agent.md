@@ -51,10 +51,12 @@ One question without the screen, the reply on the standard output: `build/sluice
 | `--ascii` | ASCII characters only. |
 | `--mouse` | Capture mouse wheel and clicks (hold Shift to select text). |
 | `--no-mouse` | Do not capture the mouse (default, so normal terminal text selection works). |
+| `--alt-screen` | Use the legacy fixed-viewport alternate screen instead of native scrollback. |
 | `--version` | Print the name and the version of the program and exit. |
 
 ## Copy, paste, and editing
 
+- By default the agent renders straight onto your terminal's main screen with your terminal's own background and native scrollback. Code blocks have no left gutter or trailing padding, so dragging over them copies plain source code. On exit the input box clears and the conversation stays in your terminal. Pass `--alt-screen` for the legacy fixed-viewport mode.
 - Normal terminal click-and-drag selection works by default. Use `--mouse` to enable wheel scrolling and clicks on thought lines or tool cards.
 - `/copy` copies the last assistant reply to the clipboard with OSC 52. `/copy code` copies the last fenced code block. `/copy N` copies entry `N`.
 - `/help` lists all slash commands and editing keys.

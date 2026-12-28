@@ -73,7 +73,7 @@ def main():
         s = Session("--url", "http://127.0.0.1:%d" % server.port, "--project", project, *args, rows=rows, cols=cols,
                     env=env)
         sessions.append(s)
-        s.sees("Gideon" if cols >= 68 else "[LOCAL]")
+        s.sees("Gideon" if cols >= 68 else "scripted")
         return s
 
     def ask(s, word, wait=0.8):
@@ -117,7 +117,7 @@ def main():
         for want in ("Edit a file", "File: notes.txt", "Why: The name should be upper case.", "-charlie", "+CHARLIE",
                      " bravo needle", "[A] approve and write", "[N] reject with a note", "[d] diff"):
             check(want in text, "not on the card: %r\n%s" % (want, text))
-        check(s.screen().lines()[-2].strip() == "\u203a", "ignored keys went into the box: " + text)
+        check([l for l in s.screen().lines() if l.strip()][-3].strip() == "\u203a", "ignored keys went into the box: " + text)
         check(b"38;2;224;169;109" in s.out and b"38;2;224;122;122" in s.out and b"38;2;127;176;136" in s.out, "colours")
         capture("21-edit-card", s.screen())
         s.send("\r\x1b[200~a\x1b[201~xyz")  # Enter, a paste and other keys are no yes
@@ -154,7 +154,7 @@ def main():
         check("\u2717 Rejected notes.txt \u00b7 use a constant instead" in sc.text() and content("notes.txt") == NOTES,
               sc.text())
         check("The user says: use a constant instead" in last_result(), last_result())
-        check(sc.lines()[-2].strip() == "\u203a", "the note stayed in the box")
+        check([l for l in sc.lines() if l.strip()][-3].strip() in ("\u203a", "\u203a Ask anything\u2026 (/help)"), "the note stayed in the box")
         # Ctrl+C on a card: nothing is written, nothing more is sent, also at once
         s.send("twice\r")
         s.sees("[R] reject")

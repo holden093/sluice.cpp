@@ -129,7 +129,9 @@ typedef struct {
     } *ran;  // the commands of this session
     size_t n_ran;
     char modal_title[400];
-    long long drawn_at, escape_at;
+    main_term mt;
+    int restore_slot;
+    long long drawn_at, escape_at, spin_start_ms;
     char note_text[MAX_NOTE + 8];  // the reason typed for a no
 } ui;
 
@@ -323,6 +325,9 @@ static char *drawer_text(const ui *u) {
     return t;
 }
 
+static const char leave_alt[] = "\x1b[?2026l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l";
+static const char leave_main[] = "\x1b[?2026l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h";
+
 static void draw(ui *u) {
     int height = 24, width = 80;
     term_geometry(&height, &width);
@@ -338,7 +343,16 @@ static void draw(ui *u) {
     snprintf(search, sizeof search, "history search: %.160s%s\nEnter take it\nCtrl+R older\nEsc cancel", u->hs.query,
              u->hs.len && u->hs.match < 0 ? "  (no match)" : "");
     char footer[512];
-    if (u->ac.kind != AC_NONE && u->ac.n) {
+    if (!u->cfg->alt_screen) {
+        if (u->ac.kind != AC_NONE && u->ac.n)
+            snprintf(footer, sizeof footer, "Tab accept\nEsc dismiss");
+        else if (u->streaming)
+            snprintf(footer, sizeof footer, "Ctrl+C stop");
+        else if (u->len)
+            snprintf(footer, sizeof footer, "Enter send\nAlt+Enter newline\nTab complete");
+        else
+            snprintf(footer, sizeof footer, "Ctrl+T think\n/copy\n/help");
+    } else if (u->ac.kind != AC_NONE && u->ac.n) {
         snprintf(footer, sizeof footer, "Tab/Enter accept\nUp/Down move\nEsc dismiss");
     } else if (u->streaming) {
         size_t at = (size_t)snprintf(footer, sizeof footer, "Ctrl+C stop");
@@ -366,12 +380,12 @@ static void draw(ui *u) {
     u->v.hint = u->hs.on ? search
                 : u->modal && u->v.modal_plain ? viewer
                 : unread && now_ms() - u->gate.shown_at >= u->cfg->approval_delay_ms
-                    ? "Scroll up to read all of it\nCtrl+C stop\nPgUp/PgDn"
+                    ? "Scroll up to read all of it\nCtrl+C stop"
                 : u->gate.noting  ? "Enter send the note\nEsc back"
                 : u->gate.open && now_ms() - u->gate.shown_at < u->cfg->approval_delay_ms
                     ? "Keys are ignored for a moment\nCtrl+C stop"
-                : u->gate.open ? "Waiting for your answer\nCtrl+C stop\nPgUp/PgDn scroll"
-                : u->browsing ? "t thinking\nany other key types\nPgUp/PgDn scroll"
+                : u->gate.open ? "Waiting for your answer\nCtrl+C stop"
+                : u->browsing ? "t thinking\nany other key types"
                               : footer;
     ac_view_item ac_items[AC_MAX_ITEMS];
     if (!u->modal && !u->gate.open && !u->hs.on && u->ac.kind != AC_NONE && u->ac.n) {
@@ -389,16 +403,88 @@ static void draw(ui *u) {
     }
     size_t len;
     const int seen = u->v.seen, missed = u->v.modal_missed;
-    char *drawer = u->drawer ? drawer_text(u) : NULL;
-    u->v.drawer = drawer;
-    char *frame = view_frame(&u->v, width, height, &len);
-    u->v.drawer = NULL;
+    if (!u->cfg->alt_screen) {
+        const int alt_view = u->modal || u->drawer || !u->v.follow;
+        if (alt_view) {
+            if (!u->mt.in_modal) {
+                term_restore_set(u->restore_slot, leave_alt, sizeof leave_alt - 1);
+                term_wr("\x1b[?1049h\x1b[2J\x1b[H", 16);
+                u->mt.in_modal = 1;
+            }
+            char *drawer = NULL;
+            const char *saved_title = u->v.modal_title, *saved_text = u->v.modal_text, *saved_hint = u->v.hint;
+            const int saved_plain = u->v.modal_plain;
+            const long saved_top = u->v.modal_top;
+            if (!u->modal && u->drawer) {
+                drawer = drawer_text(u);
+                u->v.modal_title = "Server status";
+                u->v.modal_text = drawer ? drawer : "";
+                u->v.modal_plain = 1;
+                u->v.modal_top = 0;
+                u->v.hint = "Ctrl+K back\nPgUp/PgDn scroll";
+            }
+            char *frame = view_frame(&u->v, width, height, &len);
+            if (frame) term_wr(frame, len);
+            free(frame);
+            if (!u->modal && u->drawer) {
+                u->v.modal_title = saved_title;
+                u->v.modal_text = saved_text;
+                u->v.modal_plain = saved_plain;
+                u->v.modal_top = saved_top;
+                u->v.hint = saved_hint;
+                free(drawer);
+            }
+        } else {
+            if (u->mt.in_modal) {
+                term_wr("\x1b[?1049l", 8);
+                term_restore_set(u->restore_slot, leave_main, sizeof leave_main - 1);
+                u->mt.in_modal = 0;
+                if (u->mt.prev_w != width || u->mt.prev_h != height) u->mt.force_full = 1;
+            }
+            char spin[96] = "";
+            if (u->streaming && u->reply < 0) {
+                static const char *const braille[] = {"\u280b", "\u2819", "\u2839", "\u2838", "\u283c",
+                                                      "\u2834", "\u2826", "\u2827", "\u2807", "\u280f"};
+                static const char *const ascii_sp[] = {"-", "\\", "|", "/"};
+                const long long elapsed = u->spin_start_ms > 0 ? now_ms() - u->spin_start_ms : 0;
+                const int idx = u->v.look.ascii ? (int)((elapsed / 100) % 4) : (int)((elapsed / 100) % 10);
+                const char *sym = u->v.look.ascii ? ascii_sp[idx] : braille[idx];
+                const double sec = elapsed > 0 ? (double)elapsed / 1000.0 : 0.0;
+                if (u->thought >= 0)
+                    snprintf(spin, sizeof spin, "%s Thinking%s (%d token%s) %.1fs", sym, glyph(G_DOTS, u->v.look.ascii),
+                             u->v.e[u->thought].tokens, u->v.e[u->thought].tokens == 1 ? "" : "s", sec);
+                else
+                    snprintf(spin, sizeof spin, "%s Working%s %.1fs", sym, glyph(G_DOTS, u->v.look.ascii), sec);
+                u->v.spinner = spin;
+            } else {
+                u->v.spinner = NULL;
+            }
+            u->v.placeholder = (!u->streaming && !u->gate.open && !u->hs.on && !u->len)
+                                   ? (u->v.look.ascii ? "Ask anything... (/help)" : "Ask anything\u2026 (/help)")
+                                   : NULL;
+            rows curr = {0};
+            int cur_row = 0, cur_col = 2, dock_row = 0;
+            if (!view_main_lines(&u->v, width, height, &curr, &cur_row, &cur_col, &dock_row)) {
+                char *frame = main_term_diff(&u->mt, &curr, width, height, cur_row, cur_col, dock_row, &len);
+                if (frame) term_wr(frame, len);
+                free(frame);
+            }
+            rows_free(&curr);
+            u->v.spinner = NULL;
+            u->v.placeholder = NULL;
+        }
+    } else {
+        char *drawer = u->drawer ? drawer_text(u) : NULL;
+        u->v.drawer = drawer;
+        char *frame = view_frame(&u->v, width, height, &len);
+        u->v.drawer = NULL;
+        free(drawer);
+        if (frame) term_wr(frame, len);
+        free(frame);
+    }
     u->v.ac_items = NULL;
     u->v.ac_n = 0;
     u->v.ac_sel = 0;
-    free(drawer);
-    if (frame) term_wr(frame, len);
-    free(frame);
     u->dirty = seen != u->v.seen || missed != u->v.modal_missed;  // the hint then says something else
     u->drawn_at = now_ms();
     u->v.hint = NULL;  // it may point into this frame's buffer
@@ -1447,6 +1533,7 @@ static int pump(void *user) {
         u->dirty = 1;
     }
     status_tick(u);
+    if (u->streaming && u->reply < 0 && now_ms() - u->drawn_at >= 100) u->dirty = 1;
     if (u->dirty && now_ms() - u->drawn_at >= FRAME_MS) draw(u);
     return u->stop;
 }
@@ -2112,6 +2199,7 @@ static void say_full(ui *u, const char *reason) {
 static void turn(ui *u) {
     u->streaming = 1;
     u->stop = 0;
+    u->spin_start_ms = now_ms();
     // retried: the one retry after a length stop is used. resend: this request is that retry. failed: no further automatic try
     int retried = 0, resend = 0, failed = 0;
     for (int rounds = 0;; rounds++) {
@@ -2291,6 +2379,7 @@ static int compact_run(ui *u, size_t cut, int automatic) {
     const int was_streaming = u->streaming;
     u->streaming = 1;
     u->stop = 0;
+    u->spin_start_ms = now_ms();
     draw(u);
     const agent_handlers h = {.user = u, .reasoning = sum_thinking, .content = sum_text, .tool_call = sum_call, .stop = pump};
     agent_result res;
@@ -2599,20 +2688,22 @@ static void restore(ui *u, const char *id) {
     u->v.follow = 1;
 }
 
-// Takes the alternate screen. The way back must be armed before: a signal may come at any moment from here on.
-static void enter_screen(void) {
-    term_wr("\x1b[?1049h\x1b[2J", 12);
+// Takes the screen (main screen by default, alternate screen with --alt-screen).
+static void enter_screen(int alt_screen) {
+    if (alt_screen) term_wr("\x1b[?1049h\x1b[2J", 12);
     if (getenv("SLUICE_TEST_AGENT_KILL_ON_ENTER")) raise(SIGTERM);  // for the test of just that
 }
 
 int ui_run(const ui_config *cfg) {
     ui u = {.cfg = cfg, .recall = -1, .thought = -1, .reply = -1, .asked = -1};
     view_init(&u.v);
+    main_term_init(&u.mt);
     u.v.rules = cfg->rules;
     u.v.name = cfg->persona ? "Gideon" : "Agent";
     u.v.remote = cfg->ep->remote;
     u.v.rules_error = cfg->rules_error;
     u.v.look = look_detect(cfg->theme, cfg->ascii);
+    u.v.look.transparent = !cfg->alt_screen;
     if (cfg->rules_error) {
         char why[600];
         snprintf(why, sizeof why, "AGENTS.md: %s. Its allowlist is not used.", cfg->rules_error);
@@ -2652,13 +2743,15 @@ int ui_run(const ui_config *cfg) {
 
     term_init();
     const int slot = term_restore_register();
-    // leave the alternate screen however the program ends: mouse reports off, cursor shown
-    static const char leave[] = "\x1b[?2026l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l";
-    term_restore_set(slot, leave, sizeof leave - 1);
+    u.restore_slot = slot;
+    if (cfg->alt_screen)
+        term_restore_set(slot, leave_alt, sizeof leave_alt - 1);
+    else
+        term_restore_set(slot, leave_main, sizeof leave_main - 1);
     term_capture_stderr();
     term_raw_enter();
     term_restore_arm(slot);
-    enter_screen();
+    enter_screen(cfg->alt_screen);
     if (cfg->mouse) term_wr("\x1b[?1000h\x1b[?1006h", 16);
 
     draw(&u);
@@ -2677,6 +2770,16 @@ int ui_run(const ui_config *cfg) {
             u.dirty = 1;
         }
         term_stderr_trim();
+    }
+    if (!cfg->alt_screen) {
+        if (u.mt.in_modal) {
+            term_wr("\x1b[?1049l", 8);
+            u.mt.in_modal = 0;
+        }
+        size_t leave_len = 0;
+        char *leave_seq = main_term_leave(&u.mt, &leave_len);
+        if (leave_seq) term_wr(leave_seq, leave_len);
+        free(leave_seq);
     }
     term_restore();
 
@@ -2699,6 +2802,7 @@ int ui_run(const ui_config *cfg) {
     kill_free_all(&u);
     free(u.talk);
     free(u.input);
+    main_term_free(&u.mt);
     view_free(&u.v);
     return 0;
 }

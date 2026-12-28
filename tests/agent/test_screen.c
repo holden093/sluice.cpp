@@ -337,14 +337,14 @@ static void test_themes(void) {
         look l;
         const char *canvas, *text, *accent, *second, *ok, *warn, *err, *card;
     } themes[] = {
-        {"dark-truecolour", {24, 0, 0}, "48;2;20;22;25", "38;2;230;233;239", "38;2;122;162;247", "38;2;142;150;164",
+        {"dark-truecolour", {24, 0, 0, 0}, "48;2;20;22;25", "38;2;230;233;239", "38;2;122;162;247", "38;2;142;150;164",
          "38;2;127;176;136;48;2;27;42;34", "38;2;224;169;109;48;2;43;35;25", "38;2;224;122;122;48;2;44;28;30", "48;2;28;31;36"},
-        {"light-truecolour", {24, 1, 0}, "48;2;247;246;242", "38;2;30;34;41", "38;2;43;91;158", "38;2;92;100;112",
+        {"light-truecolour", {24, 1, 0, 0}, "48;2;247;246;242", "38;2;30;34;41", "38;2;43;91;158", "38;2;92;100;112",
          "38;2;46;111;64;48;2;227;240;230", "38;2;154;91;19;48;2;247;236;217", "38;2;179;58;58;48;2;246;226;226",
          "48;2;238;236;230"},
-        {"dark-256", {256, 0, 0}, "48;5;233", "38;5;255", "38;5;111", "38;5;246", "38;5;108;48;5;235", "38;5;179;48;5;235",
+        {"dark-256", {256, 0, 0, 0}, "48;5;233", "38;5;255", "38;5;111", "38;5;246", "38;5;108;48;5;235", "38;5;179;48;5;235",
          "38;5;174;48;5;235", "48;5;234"},
-        {"light-256", {256, 1, 0}, "48;5;255", "38;5;235", "38;5;25", "38;5;241", "38;5;29;48;5;254", "38;5;94;48;5;230",
+        {"light-256", {256, 1, 0, 0}, "48;5;255", "38;5;235", "38;5;25", "38;5;241", "38;5;29;48;5;254", "38;5;94;48;5;230",
          "38;5;131;48;5;224", "48;5;254"},
     };
     for (size_t i = 0; i < sizeof themes / sizeof *themes; i++) {
@@ -360,7 +360,7 @@ static void test_themes(void) {
     }
 
     // without colour: no colour code at all, only bold and reverse, and every tone in words
-    v.look = (look){0, 0, 0};
+    v.look = (look){0, 0, 0, 0};
     char *f = frame_of(&v, 80, 40, "no-colour");
     int colour = 0, other = 0;
     for (const char *p = f; p && (p = strstr(p, "\x1b[")); p++) {
@@ -408,7 +408,7 @@ static void test_themes(void) {
     }
     CHECK(!strcmp(glyph(G_CLOSED, 1), ">") && !strcmp(glyph(G_OPEN, 1), "v") && !strcmp(glyph(G_OK, 1), "[ok]") &&
           !strcmp(glyph(G_FAIL, 1), "[x]") && !strcmp(glyph(G_ARROW, 1), "->") && !strcmp(glyph(G_CODE_TOP, 1), "+-"));
-    v.look = (look){24, 0, 1};
+    v.look = (look){24, 0, 1, 0};
     v.input = "typed \xe6\x97\xa5";
     v.project = "/home/\xc3\xa9/a/very/long/path/that/needs/cutting/because/it/does/not/fit/at/all/here";
     v.e[1].open = 1;
@@ -431,7 +431,7 @@ static void test_cards(void) {
     view_add_card(&v, "Read notes.txt", NULL, 0, 2, 3, 8, result, sizeof result - 1);
     view_add_card(&v, "Search \"x\"", "2 matches", 0, 0, 0, -1, "a:1: x\n", 7);
     view_add_card(&v, "Read \x1b[2Jkey", "refused: secret", 1, 0, 0, -1, "error: no", 9);
-    v.look = (look){24, 0, 0};
+    v.look = (look){24, 0, 0, 0};
     char *f = frame_of(&v, 80, 24, "cards-colour");
     CHECK(says(f, "\xe2\x96\xb8 \xe2\x9c\x93 Read notes.txt (lines 2\xe2\x80\x93" "3) \xc2\xb7 8 ms"));
     CHECK(says(f, "\xe2\x96\xb8 \xe2\x9c\x93 Search \"x\" \xc2\xb7 2 matches"));
@@ -442,11 +442,11 @@ static void test_cards(void) {
     f = frame_of(&v, 80, 24, NULL);
     CHECK(says(f, "\xe2\x96\xbe \xe2\x9c\x93 Read") && says(f, "  2: bravo") && says(f, "  3: charlie"));
     free(f);
-    v.look = (look){24, 0, 1};
+    v.look = (look){24, 0, 1, 0};
     f = frame_of(&v, 80, 24, "cards-ascii");
     CHECK(says(f, "v [ok] Read notes.txt (lines 2-3) - 8 ms") && says(f, "> [x] Read ?[2Jkey - refused: secret"));
     free(f);
-    v.look = (look){0, 0, 0};
+    v.look = (look){0, 0, 0, 0};
     f = frame_of(&v, 80, 24, "cards-no-colour");
     CHECK(says(f, "[OK] Read notes.txt") && says(f, "[ERR] Read") && !says(f, "\xe2\x9c\x93"));
     free(f);
@@ -474,7 +474,7 @@ static void test_ask(void) {
     v.hint = "h";
     static const char diff[] = "--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";
     view_add_ask(&v, ASK_EDIT, "n.txt", "Because\nit is \x1b[2J so", diff, 0, 1, 1, 1);
-    v.look = (look){24, 0, 0};
+    v.look = (look){24, 0, 0, 0};
     char *f = frame_of(&v, 80, 30, "ask-colour");
     CHECK(says(f, "Edit a file") && says(f, "File: n.txt (hidden file)") && says(f, "Why: Because it is \xef\xbf\xbd[2J so"));
     CHECK(says(f, "-old") && says(f, "+new") && says(f, " keep") && !says(f, "+++ b/") && !has(f, "\x1b[2J so"));
@@ -482,11 +482,11 @@ static void test_ask(void) {
     CHECK(has(f, "38;2;224;169;109") && has(f, "38;2;224;122;122") && has(f, "38;2;127;176;136") && says(f, "\xe2\x94\x8c") &&
           says(f, "\xe2\x94\x98"));
     free(f);
-    v.look = (look){0, 0, 0};
+    v.look = (look){0, 0, 0, 0};
     f = frame_of(&v, 80, 30, "ask-no-colour");
     CHECK(has(f, "\x1b[0;1;7m[ACTION REQUIRED] Edit a file") && says(f, "[- 1] [+ 1]"));
     free(f);
-    v.look = (look){24, 0, 1};
+    v.look = (look){24, 0, 1, 0};
     f = frame_of(&v, 50, 30, "ask-narrow-ascii");
     int high = 0;
     for (const char *p = f; p && *p; p++) high |= (unsigned char)*p >= 128;
@@ -497,7 +497,7 @@ static void test_ask(void) {
     view_init(&v);
     v.input = "";
     v.hint = "h";
-    v.look = (look){24, 0, 0};
+    v.look = (look){24, 0, 0, 0};
     view_add_ask(&v, ASK_EDIT, "new.txt", "", "@@ -0,0 +1,1 @@\n+x\n", 1, 0, 1, 0);
     f = frame_of(&v, 80, 30, NULL);
     CHECK(says(f, "Create a file") && says(f, "File: new.txt (new file)") && says(f, "Why: no reason given"));
@@ -508,7 +508,7 @@ static void test_ask(void) {
     view_init(&v);
     v.input = "";
     v.hint = "h";
-    v.look = (look){24, 0, 0};
+    v.look = (look){24, 0, 0, 0};
     char big[4000] = "@@ -1,100 +1,100 @@\n";
     for (int i = 1; i <= 100; i++) snprintf(big + strlen(big), sizeof big - strlen(big), "+row %d.\n", i);
     view_add_ask(&v, ASK_EDIT, "big.txt", "w", big, 0, 0, 100, 0);
@@ -542,7 +542,7 @@ static void test_ask_flood(void) {
     view_init(&v);
     v.input = "";
     v.hint = "h";
-    v.look = (look){24, 0, 0};
+    v.look = (look){24, 0, 0, 0};
     static char why[20000], diff[40000];
     memset(why, 'w', sizeof why - 1);
     strcpy(diff, "@@ -1,1 +1,1 @@\n+");
@@ -560,7 +560,7 @@ static void test_commands(void) {
     view_init(&v);
     v.input = "";
     v.hint = "h";
-    v.look = (look){24, 0, 0};
+    v.look = (look){24, 0, 0, 0};
     view_add_ask(&v, ASK_COMMAND, "/home/me/project", "To see.", "ls -la |\nwc -l", 0, 0, 0, 0);
     char *f = frame_of(&v, 100, 30, "command-colour");
     CHECK(says(f, "Run a command") && says(f, "ls -la |") && says(f, "wc -l") && says(f, "Why: To see.") &&
@@ -572,7 +572,7 @@ static void test_commands(void) {
     view_init(&v);
     v.input = "";
     v.hint = "h";
-    v.look = (look){24, 0, 0};
+    v.look = (look){24, 0, 0, 0};
     entry *access_card = view_add_ask(&v, ASK_SYSTEM, "/p", "", "systemctl status x", 0, 0, 0, 0);
     CHECK(access_card != NULL);
     if (access_card) access_card->channels = CHANNEL_SYSTEM;
@@ -594,7 +594,7 @@ static void test_commands(void) {
           says(f, "[W] run without it") && says(f, "[R] do not run") && has(f, "38;2;224;122;122") &&
           !has(f, "38;2;224;169;109"));
     free(f);
-    v.look = (look){0, 0, 0};
+    v.look = (look){0, 0, 0, 0};
     f = frame_of(&v, 100, 30, "system-no-colour");
     CHECK(has(f, "\x1b[0;1;7m[SYSTEM ACCESS]"));
     free(f);
@@ -603,7 +603,7 @@ static void test_commands(void) {
     view_init(&v);
     v.input = "";
     v.hint = "h";
-    v.look = (look){24, 0, 0};
+    v.look = (look){24, 0, 0, 0};
     view_add_ask(&v, ASK_ELEVATED, "/p", "root is needed", "sudo id", 0, 0, 0, 0);
     f = frame_of(&v, 100, 30, "elevated-colour");
     CHECK(says(f, "[ELEVATED] Not run") && says(f, "sudo id") && says(f, "Why: root is needed") && !says(f, "[A]") &&
@@ -660,7 +660,7 @@ static void test_network_off(void) {
     view_init(&v);
     v.input = "";
     v.hint = "h";
-    v.look = (look){24, 0, 0};
+    v.look = (look){24, 0, 0, 0};
     view_add_ask(&v, ASK_COMMAND, "/p", "", "true", 0, 0, 0, 0);
     char *f = frame_of(&v, 100, 30, NULL);
     CHECK(says(f, "the network is on") && !says(f, "network off") && says(f, "your home folder is hidden"));
@@ -669,7 +669,7 @@ static void test_network_off(void) {
     view_init(&v);
     v.input = "";
     v.hint = "h";
-    v.look = (look){24, 0, 0};
+    v.look = (look){24, 0, 0, 0};
     v.net_off = 1;
     v.home_read = "~/.cargo, ~/.rustup";
     view_add_ask(&v, ASK_COMMAND, "/p", "", "true", 0, 0, 0, 0);
@@ -713,11 +713,11 @@ static void test_telemetry(void) {
     free(f);
     // the status that cannot be had: in words, with a tag where there is no colour
     v.status_unavailable = 1;
-    v.look = (look){256, 0, 0};
+    v.look = (look){256, 0, 0, 0};
     f = frame_of(&v, 120, 24, NULL);
     CHECK(says(f, "status unavailable") && !says(f, "[WARN]"));
     free(f);
-    v.look = (look){0, 0, 0};
+    v.look = (look){0, 0, 0, 0};
     f = frame_of(&v, 120, 24, NULL);
     CHECK(says(f, "[WARN] status unavailable"));
     free(f);
@@ -813,7 +813,7 @@ static void test_widths(void) {
     f = frame_of(&v, 120, 24, NULL);
     CHECK(has(f, "AGENTS.md unreadable: Permission denied") && !has(f, "no AGENTS.md"));
     free(f);
-    v.look = (look){0, 0, 0};
+    v.look = (look){0, 0, 0, 0};
     f = frame_of(&v, 120, 24, NULL);
     CHECK(says(f, "[ERR] AGENTS.md unreadable"));
     free(f);
@@ -904,6 +904,71 @@ static void test_autocomplete_and_multiline(void) {
     view_free(&v);
 }
 
+static void test_main_screen(void) {
+    view v;
+    view_init(&v);
+    v.name = "Gideon";
+    v.model = "Qwen4-35B-A3B";
+    v.project = "/tmp/my-project";
+    v.rules = 2;
+    v.thinking = "high";
+    v.context_used = 4000;
+    v.context_limit = 32768;
+    v.speed = 21.4;
+    v.look = (look){24, 0, 0, 1};
+    v.hint = "Ctrl+T think\n/copy\n/help";
+    v.placeholder = "Ask anything\u2026 (/help)";
+    view_add(&v, ENTRY_USER, "show code", 9);
+    const char *reply = "Here:\n```c\nint x = 1;\nreturn x;\n```\n";
+    view_add(&v, ENTRY_REPLY, reply, strlen(reply));
+
+    rows curr = {0};
+    int m_row = 0, m_col = 0, dock_row = 0;
+    CHECK(!view_main_lines(&v, 80, 24, &curr, &m_row, &m_col, &dock_row));
+    CHECK(curr.n > 6 && dock_row > 0 && m_row > dock_row && m_col == 2);
+    // Banner shows agent name, model, project, rules — no [LOCAL] noise.
+    CHECK(has(curr.p[0], "Gideon") && has(curr.p[0], "Qwen4-35B-A3B") && has(curr.p[0], "AGENTS.md (2 rules)") &&
+          !has(curr.p[0], "[LOCAL]"));
+    // Transparent mode emits NO opaque canvas background on banner, prose, or code lines.
+    int found_code = 0;
+    for (size_t i = 0; i < curr.n; i++) {
+        CHECK(!has(curr.p[i], "48;2;20;22;25") && !has(curr.p[i], "48;5;233"));
+        if (has(curr.p[i], "int x = 1;")) {
+            found_code = 1;
+            // Copy-clean: no left gutter bar and no right-side space padding.
+            CHECK(!has(curr.p[i], "\u2502") && !has(curr.p[i], "   "));
+        }
+    }
+    CHECK(found_code);
+    // Footer has quiet metadata and hints.
+    CHECK(has(curr.p[curr.n - 1], "ctx 12%") && has(curr.p[curr.n - 1], "21.4 tok/s") && has(curr.p[curr.n - 1], "/copy"));
+
+    // Differential renderer: first frame clears; typing one char does an incremental update (NO \x1b[2J).
+    main_term mt;
+    main_term_init(&mt);
+    size_t len = 0;
+    char *f1 = main_term_diff(&mt, &curr, 80, 24, m_row, m_col, dock_row, &len);
+    CHECK(f1 && has(f1, "\x1b[?2026h") && has(f1, "\x1b[2J") && !has(f1, "\x1b[?1049h"));
+    free(f1);
+    rows_free(&curr);
+
+    v.input = "hi";
+    v.cursor = 2;
+    v.placeholder = NULL;
+    CHECK(!view_main_lines(&v, 80, 24, &curr, &m_row, &m_col, &dock_row));
+    char *f2 = main_term_diff(&mt, &curr, 80, 24, m_row, m_col, dock_row, &len);
+    CHECK(f2 && has(f2, "\x1b[?2026h") && !has(f2, "\x1b[2J") && has(f2, "hi") && m_col == 4);
+    free(f2);
+    rows_free(&curr);
+
+    // Leave erases composer dock cleanly without touching alt-screen.
+    char *lv = main_term_leave(&mt, &len);
+    CHECK(lv && has(lv, "\x1b[J") && !has(lv, "\x1b[?1049l"));
+    free(lv);
+    main_term_free(&mt);
+    view_free(&v);
+}
+
 int main(int argc, char **argv) {
     capture_dir = argc > 1 ? argv[1] : NULL;
     test_markdown();
@@ -921,6 +986,7 @@ int main(int argc, char **argv) {
     test_network_off();
     test_detect();
     test_autocomplete_and_multiline();
+    test_main_screen();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

@@ -34,6 +34,7 @@ Without `--once` the program shows the chat screen; standard input and output mu
 | `--project DIR` | The project folder of the chat screen. Default: the current folder. |
 | `--mouse` | The chat screen captures mouse wheel and clicks (hold Shift to select text). |
 | `--no-mouse` | Do not capture the mouse (the default, so normal terminal text selection works; kept for compatibility). |
+| `--alt-screen` | Use the legacy fixed-viewport alternate screen instead of native main-screen scrollback with transparent terminal colors. |
 | `--theme NAME` | The chat screen's colours: `dark`, `light` or `auto`. Default: the environment variable `SLUICE_AGENT_THEME`, else `dark`. |
 | `--ascii` | The chat screen uses ASCII characters only. |
 | `--tool-rounds N` | The most rounds of tool calls in one turn of the chat screen, 1 to 1000. Default: the environment variable `SLUICE_AGENT_TOOL_ROUNDS`, else 20. |
@@ -113,6 +114,7 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 | `/sessions` | The saved sessions of this project: id, time, number of turns and the first line of the first prompt. `*` marks this one. |
 | `/compact` | Replace the older part of the conversation by a summary that the model writes (see Compacting; the program also does it by itself). |
 | `/quit` | Leave (typed and sent with Enter; during a reply, stop it first with Ctrl+C). |
+| Screen mode | Main screen by default: transparent terminal background, native scrollback, copy-clean code blocks (no left gutter or trailing spaces), differential updates wrapped in synchronized output, animated spinner, and transient alternate screen only for full-screen modals (`d`, `/help`, `/output`, `/changes`, `/sessions`, `Ctrl+K`). On exit the composer dock is erased and the conversation stays in the terminal. `--alt-screen` selects the legacy fixed-viewport alternate screen. |
 | Mouse | Off by default so normal terminal click-and-drag text selection works. Pass `--mouse` to enable wheel scrolling and clicks on thought lines or tool cards (hold Shift to select text). |
 
 The end of the conversation is followed while you are there. Scrolled up, the view stays put as text arrives, and the rule above the input says how many rows are below.

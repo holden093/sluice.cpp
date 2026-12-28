@@ -299,7 +299,7 @@ def main():
         with open("/proc/%d/task/%d/children" % (s.p.pid, s.p.pid)) as f:
             check(not f.read().split(), "the tool's process is left over")
         sc = s.screen()
-        check(sc.text().count("cancelled") >= 2 and "Ctrl+D quit" in sc.text(), sc.text())
+        check(sc.text().count("cancelled") >= 2 and "Ask anything" in sc.text(), sc.text())
         s.pump(0.5)
         check(len(server.requests) - before == 1, "sent after Ctrl+C")
         say(s, "hello", "plain answer")

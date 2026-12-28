@@ -13,7 +13,7 @@
 
 // A style is attributes plus a role, which stands for a pair of colours.
 enum { BOLD = 1, ITALIC = 2, REVERSE = 4 };
-enum { R_TEXT, R_SECOND, R_ACCENT, R_BORDER, R_CODE, R_CARD, R_CARD_ACCENT, R_OK, R_WARN, R_ERR, R_COUNT };
+enum { R_TEXT, R_SECOND, R_ACCENT, R_BORDER, R_CODE, R_CARD, R_CARD_ACCENT, R_OK, R_WARN, R_ERR, R_SEL, R_COUNT };
 #define ROLE(r) ((r) << 3)
 
 typedef struct {
@@ -39,7 +39,7 @@ static const struct {
     [R_TEXT] = {C_TEXT, C_CANVAS},       [R_SECOND] = {C_SECOND, C_CANVAS}, [R_ACCENT] = {C_ACCENT, C_CANVAS},
     [R_BORDER] = {C_BORDER, C_CANVAS},   [R_CODE] = {C_ACCENT, C_CARD},     [R_CARD] = {C_TEXT, C_CARD},
     [R_CARD_ACCENT] = {C_ACCENT, C_CARD}, [R_OK] = {C_OK, C_OK_BG},          [R_WARN] = {C_WARN, C_WARN_BG},
-    [R_ERR] = {C_ERR, C_ERR_BG},
+    [R_ERR] = {C_ERR, C_ERR_BG},          [R_SEL] = {C_TEXT, C_CARD},
 };
 
 static look current;  // of the layout at hand
@@ -48,7 +48,7 @@ static const char *home_read;  // what of the home folder they can read
 
 void layout_look(const look *l) { current = *l; }
 
-static int look_key(void) { return 1 + current.colour * 4 + current.light * 2 + current.ascii; }
+static int look_key(void) { return 1 + current.colour * 4 + current.light * 2 + current.ascii + current.transparent * 256; }
 
 static const char *const glyphs[G_COUNT][2] = {
     [G_PROMPT] = {"›", ">"},      [G_CLOSED] = {"▸", ">"},   [G_OPEN] = {"▾", "v"},
@@ -201,13 +201,33 @@ static void put_style(str *s, int style) {
     if (style & REVERSE) add_s(s, ";7");
     if (current.colour) {
         if (style & ITALIC) add_s(s, ";3");
+        const int role = style >> 3;
         const colour *pal = palettes[current.light];
-        const colour *fg = &pal[roles[style >> 3].fg], *bg = &pal[roles[style >> 3].bg];
+        const colour *fg = &pal[roles[role].fg], *bg = &pal[roles[role].bg];
+        // Transparent (main-screen) mode lets the terminal's own background shine through.
+        // Only semantic diff/badge roles (R_OK/R_WARN/R_ERR) and selected autocomplete rows (R_SEL) emit a background.
+        const int want_bg = !current.transparent || role == R_OK || role == R_WARN || role == R_ERR || role == R_SEL;
+        const int want_fg = !current.transparent || role != R_TEXT;
         char code[64];
-        if (current.colour == 24)
-            snprintf(code, sizeof code, ";38;2;%d;%d;%d;48;2;%d;%d;%d", fg->r, fg->g, fg->b, bg->r, bg->g, bg->b);
-        else
-            snprintf(code, sizeof code, ";38;5;%d;48;5;%d", fg->index, bg->index);
+        if (current.colour == 24) {
+            if (want_fg && want_bg)
+                snprintf(code, sizeof code, ";38;2;%d;%d;%d;48;2;%d;%d;%d", fg->r, fg->g, fg->b, bg->r, bg->g, bg->b);
+            else if (want_fg)
+                snprintf(code, sizeof code, ";38;2;%d;%d;%d", fg->r, fg->g, fg->b);
+            else if (want_bg)
+                snprintf(code, sizeof code, ";48;2;%d;%d;%d", bg->r, bg->g, bg->b);
+            else
+                code[0] = 0;
+        } else {
+            if (want_fg && want_bg)
+                snprintf(code, sizeof code, ";38;5;%d;48;5;%d", fg->index, bg->index);
+            else if (want_fg)
+                snprintf(code, sizeof code, ";38;5;%d", fg->index);
+            else if (want_bg)
+                snprintf(code, sizeof code, ";48;5;%d", bg->index);
+            else
+                code[0] = 0;
+        }
         add_s(s, code);
     }
     add_s(s, "m");
@@ -340,22 +360,42 @@ void layout_markdown(rows *out, const char *text, size_t len, int width) {
         str row = {0};
         const int card = ROLE(R_CARD), edge = ROLE(R_CARD_ACCENT);
         if (!strncmp(t, "```", 3)) {
-            const char *mark = G(code ? G_CODE_END : G_CODE_TOP);
-            add_cells(&l, mark, strlen(mark), edge);
-            if (!code && t[3]) add_cells(&l, " ", 1, edge), add_cells(&l, t + 3, strlen(t + 3), edge);
+            if (current.transparent) {
+                const int bstyle = ROLE(R_BORDER), lstyle = ROLE(R_SECOND);
+                const char *rule = G(G_RULE);
+                add_cells(&l, rule, strlen(rule), bstyle);
+                add_cells(&l, rule, strlen(rule), bstyle);
+                add_cells(&l, rule, strlen(rule), bstyle);
+                if (!code && t[3]) add_cells(&l, " ", 1, lstyle), add_cells(&l, t + 3, strlen(t + 3), lstyle);
+            } else {
+                const char *mark = G(code ? G_CODE_END : G_CODE_TOP);
+                add_cells(&l, mark, strlen(mark), edge);
+                if (!code && t[3]) add_cells(&l, " ", 1, edge), add_cells(&l, t + 3, strlen(t + 3), edge);
+            }
             code = !code;
             wrap(out, &l, width, "", "", 0);
         } else if (code) {
-            add_cells(&l, G(G_CODE_BAR), strlen(G(G_CODE_BAR)), edge);
-            add_cells(&l, " ", 1, card);
-            add_cells(&l, s, strlen(s), card);
-            size_t k = l.n;
-            if (width_of(l.c, k) > width) {  // code is cut at the edge, not wrapped
-                while (k && width_of(l.c, k) > width - 1) k--;
-                l.n = k;
-                add_cells(&l, G(G_CUT), strlen(G(G_CUT)), edge);
-            } else if (current.colour) {
-                while (width_of(l.c, l.n) < width) add_cells(&l, " ", 1, card);
+            if (current.transparent) {
+                // Copy-clean code lines: no left gutter and no right-side padding.
+                add_cells(&l, s, strlen(s), ROLE(R_TEXT));
+                size_t k = l.n;
+                if (width_of(l.c, k) > width) {
+                    while (k && width_of(l.c, k) > width - 1) k--;
+                    l.n = k;
+                    add_cells(&l, G(G_CUT), strlen(G(G_CUT)), ROLE(R_SECOND));
+                }
+            } else {
+                add_cells(&l, G(G_CODE_BAR), strlen(G(G_CODE_BAR)), edge);
+                add_cells(&l, " ", 1, card);
+                add_cells(&l, s, strlen(s), card);
+                size_t k = l.n;
+                if (width_of(l.c, k) > width) {  // code is cut at the edge, not wrapped
+                    while (k && width_of(l.c, k) > width - 1) k--;
+                    l.n = k;
+                    add_cells(&l, G(G_CUT), strlen(G(G_CUT)), edge);
+                } else if (current.colour) {
+                    while (width_of(l.c, l.n) < width) add_cells(&l, " ", 1, card);
+                }
             }
             put_cells(&row, l.c, l.n);
             push(out, &row);
@@ -521,8 +561,22 @@ static int visible_cells(const char *s) {
     return w;
 }
 
-// The rows of content between two bars: "│ content │". role: the frame's colour.
+// The rows of content between two bars: "│ content │" (alt-screen) or clean indented rules (transparent).
 static void framed(rows *out, const rows *content, int width, int role) {
+    if (current.transparent) {
+        const int edge = ROLE(role);
+        for (size_t i = 0; i < content->n; i++) {
+            str s = {0};
+            put_style(&s, edge);
+            add_s(&s, current.ascii ? "|" : "\u2502");
+            put_style(&s, ROLE(R_TEXT));
+            add_s(&s, " ");
+            add_s(&s, content->p[i]);
+            put_style(&s, ROLE(R_TEXT));
+            push(out, &s);
+        }
+        return;
+    }
     const int amber = BOLD | ROLE(role), inner = width - 4;
     for (size_t i = 0; i < content->n; i++) {
         str s = {0};
@@ -542,6 +596,14 @@ static void framed(rows *out, const rows *content, int width, int role) {
 }
 
 static void frame_edge(rows *out, int top, int width, int role) {
+    if (current.transparent) {
+        str s = {0};
+        put_style(&s, ROLE(role));
+        for (int i = 0; i < width; i++) add_s(&s, G(G_RULE));
+        put_style(&s, ROLE(R_TEXT));
+        push(out, &s);
+        return;
+    }
     // the code frame's corners, closed on the right
     const char *left = current.ascii ? "+" : top ? "┌" : "└", *right = current.ascii ? "+" : top ? "┐" : "┘";
     str s = {0};
@@ -806,7 +868,7 @@ static const rows *entry_rows(entry *e, int width, int height) {
         snprintf(head, sizeof head, "%s Thought %s %d token%s", G(e->open ? G_OPEN : G_CLOSED), G(G_DOT), e->tokens,
                  e->tokens == 1 ? "" : "s");
         cells l = {0};
-        add_cells(&l, head, strlen(head), ROLE(R_SECOND));
+        add_cells(&l, head, strlen(head), current.transparent ? ROLE(R_SECOND) | ITALIC : ROLE(R_SECOND));
         wrap(&e->made, &l, width, "", "", 0);
         free(l.c);
         if (e->open) layout_plain(&e->made, text, e->len, width, "  ", "  ", "dim");
@@ -1185,7 +1247,7 @@ char *view_frame(view *v, int width, int height, size_t *len) {
         v->shown_n = 0;
         return f.failed ? (free(f.p), NULL) : f.p;
     }
-    const int margin = width < NARROW_BELOW ? 1 : 2, inner = width - 2 * margin;
+    const int margin = current.transparent ? 0 : (width < NARROW_BELOW ? 1 : 2), inner = width - 2 * margin;
     if (v->modal_text) {
         modal_frame(v, &f, width, height, margin);
         add_s(&f, "\x1b[?2026l");
@@ -1352,4 +1414,446 @@ void view_settle(entry *e, const char *title, const char *note, int failed, long
     e->len = 0;
     entry_append(e, details, strlen(details));
     rows_free(&e->made);
+}
+
+// ---- Main-screen differential renderer (native scrollback, transparent background)
+
+void main_term_init(main_term *mt) {
+    memset(mt, 0, sizeof *mt);
+    mt->force_full = 1;
+}
+
+void main_term_free(main_term *mt) {
+    rows_free(&mt->prev);
+    memset(mt, 0, sizeof *mt);
+}
+
+// Builds a compact 1-line startup banner: "<Gideon|Agent> · <model> · <path> [· AGENTS.md (N rules)] [· [REMOTE]]".
+static void main_banner(const view *v, rows *out, int width) {
+    str s = {0};
+    char sep[16];
+    separator(sep, sizeof sep);
+    const char *who = v->name && *v->name ? v->name : "Agent";
+    put_style(&s, BOLD);
+    add_s(&s, who);
+    int used = cells_in(who);
+    if (v->model && *v->model) {
+        const int maxm = width / 3 > 12 ? width / 3 : 12;
+        if (used + 3 + 4 < width) {
+            put_style(&s, ROLE(R_SECOND));
+            add_s(&s, sep);
+            put_cut(&s, v->model, width - used - 3 < maxm ? width - used - 3 : maxm, ROLE(R_ACCENT), 0);
+            used += 3 + (cells_in(v->model) < maxm ? cells_in(v->model) : maxm);
+        }
+    }
+    if (v->remote && used + 3 + 8 <= width) {
+        put_style(&s, ROLE(R_SECOND));
+        add_s(&s, sep);
+        put_style(&s, current.colour ? BOLD | ROLE(R_WARN) : BOLD | REVERSE);
+        add_s(&s, "[REMOTE]");
+        used += 3 + 8;
+    }
+    char rules[200] = "";
+    if (v->rules_error)
+        snprintf(rules, sizeof rules, "%sAGENTS.md unreadable", current.colour ? "" : "[ERR] ");
+    else if (v->rules >= 0)
+        snprintf(rules, sizeof rules, "AGENTS.md (%d rule%s)", v->rules, v->rules == 1 ? "" : "s");
+    const int rcells = rules[0] ? cells_in(rules) + 3 : 0;
+    const char *proj = v->project && *v->project ? v->project : "";
+    if (width < NARROW_BELOW) {
+        const char *slash = strrchr(proj, '/');
+        if (slash && slash[1]) proj = slash + 1;
+    }
+    const int proom = width - used - 3 - rcells;
+    if (*proj && proom >= 6) {
+        put_style(&s, ROLE(R_SECOND));
+        add_s(&s, sep);
+        put_cut(&s, proj, proom, ROLE(R_SECOND), 1);
+        used += 3 + (cells_in(proj) < proom ? cells_in(proj) : proom);
+    }
+    if (rules[0] && used + rcells <= width) {
+        put_style(&s, ROLE(R_SECOND));
+        add_s(&s, sep);
+        put_cut(&s, rules, width - used - 3, v->rules_error ? ROLE(R_ERR) : ROLE(R_SECOND), 0);
+    }
+    put_style(&s, ROLE(R_TEXT));
+    push(out, &s);
+}
+
+static void push_rule(rows *out, int width, const char *badge) {
+    str s = {0};
+    char clean[128] = "";
+    if (badge && *badge) snprintf(clean, sizeof clean, "%s", badge);
+    int bcells = clean[0] ? cells_in(clean) : 0;
+    if (bcells > width) clean[0] = 0, bcells = 0;
+    const int left = width - bcells;
+    put_style(&s, ROLE(R_BORDER));
+    for (int i = 0; i < left; i++) add_s(&s, G(G_RULE));
+    if (clean[0]) {
+        put_style(&s, ROLE(R_SECOND));
+        add_s(&s, clean);
+    }
+    put_style(&s, ROLE(R_TEXT));
+    push(out, &s);
+}
+
+// Quiet single-line footer: left = metadata (model, think, ctx, speed, status error), right = short hint.
+static void main_footer(const view *v, rows *out, int width) {
+    char sep[16];
+    separator(sep, sizeof sep);
+    item left[8];
+    size_t nl = 0;
+    if (v->status_unavailable) {
+        snprintf(left[nl].text, sizeof left[nl].text, "%sstatus unavailable", current.colour ? "" : "[WARN] ");
+        left[nl++].style = ROLE(R_WARN);
+    }
+    if (v->model && *v->model && nl < 8) {
+        snprintf(left[nl].text, sizeof left[nl].text, "%.40s", v->model);
+        left[nl++].style = ROLE(R_SECOND);
+    }
+    if (v->thinking && *v->thinking && nl < 8) {
+        snprintf(left[nl].text, sizeof left[nl].text, "think %.16s", v->thinking);
+        left[nl++].style = ROLE(R_SECOND);
+    }
+    if (v->context_used >= 0 && v->context_limit > 0 && nl < 8) {
+        const long long pct = v->context_used * 100 / v->context_limit;
+        snprintf(left[nl].text, sizeof left[nl].text, "ctx %lld%%", pct);
+        left[nl++].style = pct >= 85 ? ROLE(R_WARN) : ROLE(R_SECOND);
+    }
+    if (v->speed_live >= 0 && nl < 8) {
+        snprintf(left[nl].text, sizeof left[nl].text, "%.1f tok/s", v->speed_live);
+        left[nl++].style = ROLE(R_SECOND);
+    } else if (v->speed >= 0 && nl < 8) {
+        snprintf(left[nl].text, sizeof left[nl].text, "%.1f tok/s", v->speed);
+        left[nl++].style = ROLE(R_SECOND);
+    }
+    char right[220] = "";
+    if (v->hint && *v->hint) {
+        size_t at = 0;
+        for (const char *p = v->hint; *p;) {
+            const size_t len = strcspn(p, "\n");
+            char seg[160];
+            snprintf(seg, sizeof seg, "%.*s", (int)(len < sizeof seg - 1 ? len : sizeof seg - 1), p);
+            const size_t need = (at ? strlen(sep) : 0) + strlen(seg);
+            if (at && at + need > (size_t)width) break;
+            if (at) at += (size_t)snprintf(right + at, sizeof right - at, "%s", sep);
+            at += (size_t)snprintf(right + at, sizeof right - at, "%s", seg);
+            p += len + (p[len] == '\n');
+            if (at >= sizeof right - 1) break;
+        }
+    }
+    str s = {0};
+    int rcells = right[0] ? cells_in(right) : 0;
+    int lroom = width;
+    if (rcells && rcells + 2 < width) lroom = width - rcells - 2;
+    else if (rcells >= width) lroom = 0;
+    int lused = 0;
+    if (lroom > 0 && nl > 0) {
+        for (size_t i = 0; i < nl; i++) {
+            const int iw = (lused ? 3 : 0) + cells_in(left[i].text);
+            if (lused && lused + iw > lroom) break;
+            if (!lused && iw > lroom) {
+                put_cut(&s, left[i].text, lroom, left[i].style, 0);
+                lused = lroom;
+                break;
+            }
+            if (lused) put_style(&s, ROLE(R_SECOND)), add_s(&s, sep);
+            put_cut(&s, left[i].text, lroom - lused - (lused ? 3 : 0), left[i].style, 0);
+            lused += iw;
+        }
+    }
+    if (right[0]) {
+        const int rem = width - lused;
+        if (lused > 0 && rem > rcells + 1) {
+            put_style(&s, ROLE(R_TEXT));
+            for (int p = 0; p < rem - rcells; p++) add_s(&s, " ");
+            put_cut(&s, right, rcells, ROLE(R_SECOND), 0);
+        } else if (lused == 0) {
+            put_cut(&s, right, width, ROLE(R_SECOND), 0);
+        }
+    }
+    put_style(&s, ROLE(R_TEXT));
+    push(out, &s);
+}
+
+int view_main_lines(view *v, int width, int height, rows *out, int *cur_row, int *cur_col, int *dock_row) {
+    *out = (rows){0};
+    *cur_row = 0;
+    *cur_col = 2;
+    *dock_row = 0;
+    v->shown_n = 0;
+    v->header_rows = 0;
+    if (width < 4) width = 4;
+    if (height < 4) height = 4;
+    look l = v->look;
+    l.transparent = 1;
+    layout_look(&l);
+    net_off = v->net_off;
+    home_read = v->home_read && *v->home_read ? v->home_read : NULL;
+
+    // 1. Compact 1-line startup banner (scrolls naturally into scrollback).
+    main_banner(v, out, width);
+
+    // 2. Conversation entries (cached per entry with transparent look_key).
+    const int avail = height > 7 ? height - 6 : height > 4 ? height - 4 : height;
+    v->pane_height = avail;
+    long watch_first = -1;
+    // Track which entry starts on each line so Enter (toggle_card) and --mouse clicks work in main-screen mode.
+    long *entry_at = calloc(1, sizeof *entry_at);
+    size_t ea_cap = 1, ea_n = 0;
+    if (entry_at) entry_at[ea_n++] = -1;  // banner line 0
+    for (size_t i = 0; i < v->n; i++) {
+        if (i == 0 || gap_before(v, i)) {
+            str blank = {0};
+            add_s(&blank, "");
+            push(out, &blank);
+            if (ea_n == ea_cap) {
+                size_t nc = ea_cap * 2;
+                long *g = realloc(entry_at, nc * sizeof *g);
+                if (g) entry_at = g, ea_cap = nc;
+            }
+            if (ea_n < ea_cap) entry_at[ea_n++] = -1;
+        }
+        if ((long)i == v->watch) watch_first = (long)out->n;
+        const rows *r = entry_rows(&v->e[i], width, avail);
+        for (size_t k = 0; k < r->n; k++) {
+            str line = {0};
+            add_s(&line, r->p[k]);
+            push(out, &line);
+            if (ea_n == ea_cap) {
+                size_t nc = ea_cap * 2;
+                long *g = realloc(entry_at, nc * sizeof *g);
+                if (g) entry_at = g, ea_cap = nc;
+            }
+            if (ea_n < ea_cap) entry_at[ea_n++] = k == 0 ? (long)i : -1;
+        }
+    }
+
+    // 3. Optional live spinner line while waiting for tokens or running tools.
+    if (v->spinner && *v->spinner) {
+        str sp = {0};
+        if (v->n) {
+            str blank = {0};
+            add_s(&blank, "");
+            push(out, &blank);
+        }
+        char *safe = safe_line(v->spinner, strlen(v->spinner));
+        const char *p = safe ? safe : "";
+        const char *space = strchr(p, ' ');
+        if (space) {
+            const int sw = cells_in(p) - cells_in(space);
+            put_style(&sp, ROLE(R_ACCENT));
+            add(&sp, p, (size_t)(space - p));
+            put_cut(&sp, space, width > sw ? width - sw : 0, ROLE(R_SECOND), 0);
+        } else {
+            put_cut(&sp, p, width, ROLE(R_ACCENT), 0);
+        }
+        free(safe);
+        put_style(&sp, ROLE(R_TEXT));
+        push(out, &sp);
+    }
+
+    // Blank spacer before composer dock.
+    {
+        str blank = {0};
+        add_s(&blank, "");
+        push(out, &blank);
+    }
+    *dock_row = (int)out->n;
+
+    // 4. Optional inline autocomplete popup directly above the top composer divider.
+    if (v->ac_items && v->ac_n && height >= 7) {
+        int ac_rows = (int)(v->ac_n < AC_MAX_SHOW ? v->ac_n : AC_MAX_SHOW);
+        if (ac_rows > height - 5) ac_rows = height - 5;
+        if (ac_rows > 0) {
+            size_t ac_from = 0;
+            const size_t sel = v->ac_sel < v->ac_n ? v->ac_sel : 0;
+            if (sel >= (size_t)ac_rows) ac_from = sel - (size_t)ac_rows + 1;
+            int max_lbl = 10;
+            for (int r = 0; r < ac_rows; r++) {
+                const int cw = cells_in(v->ac_items[ac_from + (size_t)r].label);
+                if (cw > max_lbl) max_lbl = cw;
+            }
+            if (max_lbl > width / 2) max_lbl = width / 2;
+            for (int r = 0; r < ac_rows; r++) {
+                const size_t idx = ac_from + (size_t)r;
+                const int selected = idx == v->ac_sel;
+                const ac_view_item *it = &v->ac_items[idx];
+                str line = {0};
+                const int lstyle = selected ? (current.colour ? BOLD | ROLE(R_SEL) : BOLD | REVERSE) : ROLE(R_ACCENT);
+                const int dstyle = selected ? (current.colour ? ROLE(R_SEL) : REVERSE) : ROLE(R_SECOND);
+                put_style(&line, lstyle);
+                add_s(&line, selected ? G(G_PROMPT) : " ");
+                add_s(&line, " ");
+                put_cut(&line, it->label, max_lbl, lstyle, 0);
+                const int lw = cells_in(it->label);
+                for (int pad = lw; pad < max_lbl; pad++) put_style(&line, lstyle), add_s(&line, " ");
+                const int desc_room = width - 2 - max_lbl - 2;
+                if (desc_room > 4 && it->desc && *it->desc) {
+                    put_style(&line, dstyle);
+                    add_s(&line, "  ");
+                    put_cut(&line, it->desc, desc_room, dstyle, 0);
+                }
+                put_style(&line, ROLE(R_TEXT));
+                push(out, &line);
+            }
+        }
+    }
+
+    // 5. Composer input rows (computed first so top rule can show "N lines").
+    rows box = {0};
+    long box_cur_row = 0;
+    int box_cur_col = 2;
+    input_rows(v, width, &box, &box_cur_row, &box_cur_col);
+    const long max_box = height / 2 > 1 ? height / 2 : 1;
+    const long box_h = (long)box.n > max_box ? max_box : (long)box.n;
+    long box_top = 0;
+    if (box_cur_row >= box_h) box_top = box_cur_row - box_h + 1;
+
+    char badge[48] = "";
+    if (box.n > 1) snprintf(badge, sizeof badge, " %ld lines ", (long)box.n);
+    push_rule(out, width, badge);
+
+    const int input_start = (int)out->n;
+    const int empty_input = (!v->input || !*v->input);
+    for (long i = 0; i < box_h; i++) {
+        str line = {0};
+        if (empty_input && i == 0 && v->placeholder && *v->placeholder) {
+            put_style(&line, ROLE(R_ACCENT));
+            add_s(&line, G(G_PROMPT));
+            add_s(&line, " ");
+            put_cut(&line, v->placeholder, width - 2, ROLE(R_SECOND), 0);
+            put_style(&line, ROLE(R_TEXT));
+        } else if (box_top + i < (long)box.n) {
+            add_s(&line, box.p[box_top + i]);
+            put_style(&line, ROLE(R_TEXT));
+        }
+        push(out, &line);
+    }
+    rows_free(&box);
+
+    push_rule(out, width, NULL);
+    main_footer(v, out, width);
+
+    *cur_row = input_start + (int)(box_cur_row - box_top);
+    *cur_col = box_cur_col;
+    // Mark watched approval card seen if its top row is inside the visible viewport, and populate v->shown.
+    const long vp_top = (long)out->n > height ? (long)out->n - height : 0;
+    if (watch_first >= 0 && watch_first >= vp_top) v->seen = 1;
+    const int vis_n = (int)((long)out->n > vp_top ? (long)out->n - vp_top : 0);
+    if (vis_n > 0 && entry_at) {
+        long *shown = realloc(v->shown, (size_t)vis_n * sizeof *shown);
+        if (shown) {
+            v->shown = shown;
+            v->shown_n = vis_n;
+            for (int r = 0; r < vis_n; r++) {
+                const size_t doc_i = (size_t)(vp_top + r);
+                v->shown[r] = doc_i < ea_n ? entry_at[doc_i] : -1;
+            }
+        }
+    }
+    free(entry_at);
+    return out->n ? 0 : -1;
+}
+
+static void add_move_v(str *b, int delta) {
+    if (!delta) return;
+    char seq[24];
+    snprintf(seq, sizeof seq, "\x1b[%d%c", delta < 0 ? -delta : delta, delta < 0 ? 'A' : 'B');
+    add_s(b, seq);
+}
+
+static void add_cursor_col(str *b, int col) {
+    add_s(b, "\r");
+    if (col > 0) {
+        char seq[24];
+        snprintf(seq, sizeof seq, "\x1b[%dC", col);
+        add_s(b, seq);
+    }
+}
+
+static void save_prev(main_term *mt, const rows *curr, int width, int height, int cur_row, int dock_row) {
+    rows_free(&mt->prev);
+    mt->prev.p = calloc(curr->n ? curr->n : 1, sizeof *mt->prev.p);
+    if (mt->prev.p) {
+        mt->prev.cap = curr->n ? curr->n : 1;
+        for (size_t i = 0; i < curr->n; i++) {
+            mt->prev.p[i] = strdup(curr->p[i]);
+            if (mt->prev.p[i]) mt->prev.n++;
+        }
+    }
+    mt->prev_w = width;
+    mt->prev_h = height;
+    mt->hw_row = cur_row;
+    mt->dock_row = dock_row;
+    mt->force_full = 0;
+}
+
+char *main_term_diff(main_term *mt, const rows *curr, int width, int height, int cur_row, int cur_col, int dock_row,
+                     size_t *out_len) {
+    str b = {0};
+    const size_t vp_top = mt->prev.n > (size_t)height ? mt->prev.n - (size_t)height : 0;
+    size_t first_diff = 0;
+    while (first_diff < mt->prev.n && first_diff < curr->n && !strcmp(mt->prev.p[first_diff], curr->p[first_diff]))
+        first_diff++;
+    const int incremental = !mt->force_full && mt->prev_w == width && mt->prev_h == height && mt->prev.n > 0 &&
+                            first_diff >= vp_top;
+
+    add_s(&b, "\x1b[?2026h\x1b[?25l");
+    if (incremental) {
+        if (first_diff == mt->prev.n && first_diff == curr->n) {
+            add_move_v(&b, cur_row - mt->hw_row);
+            add_cursor_col(&b, cur_col);
+        } else {
+            if (first_diff >= mt->prev.n) {
+                add_move_v(&b, ((int)mt->prev.n - 1) - mt->hw_row);
+                add_s(&b, "\r\n");
+            } else {
+                add_move_v(&b, (int)first_diff - mt->hw_row);
+                add_s(&b, "\r");
+            }
+            for (size_t i = first_diff; i < curr->n; i++) {
+                add_s(&b, "\x1b[2K");
+                add_s(&b, curr->p[i]);
+                add_s(&b, "\x1b[0m");
+                if (i + 1 < curr->n) add_s(&b, "\r\n");
+            }
+            int at_row = curr->n ? (int)curr->n - 1 : 0;
+            if (curr->n < mt->prev.n) {
+                if (curr->n > 0)
+                    add_s(&b, "\r\n\x1b[J\x1b[1A");
+                else
+                    add_s(&b, "\r\x1b[J");
+            }
+            add_move_v(&b, cur_row - at_row);
+            add_cursor_col(&b, cur_col);
+        }
+    } else {
+        add_s(&b, "\x1b[3J\x1b[2J\x1b[H");
+        for (size_t i = 0; i < curr->n; i++) {
+            add_s(&b, "\x1b[2K");
+            add_s(&b, curr->p[i]);
+            add_s(&b, "\x1b[0m");
+            if (i + 1 < curr->n) add_s(&b, "\r\n");
+        }
+        const int at_row = curr->n ? (int)curr->n - 1 : 0;
+        add_move_v(&b, cur_row - at_row);
+        add_cursor_col(&b, cur_col);
+    }
+    add_s(&b, "\x1b[?25h\x1b[?2026l");
+    save_prev(mt, curr, width, height, cur_row, dock_row);
+    *out_len = b.len;
+    return b.failed ? (free(b.p), NULL) : b.p;
+}
+
+char *main_term_leave(const main_term *mt, size_t *out_len) {
+    str b = {0};
+    add_s(&b, "\x1b[?2026l\x1b[?25l");
+    if (mt->prev.n > 0) {
+        add_move_v(&b, mt->dock_row - mt->hw_row);
+        add_s(&b, "\r\x1b[J");
+    }
+    add_s(&b, "\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h");
+    *out_len = b.len;
+    return b.failed ? (free(b.p), NULL) : b.p;
 }

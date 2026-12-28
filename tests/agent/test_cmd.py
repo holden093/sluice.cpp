@@ -573,7 +573,7 @@ def main():
         s = Session("--url", "http://127.0.0.1:%d" % server.port, "--project", project, "--ascii", rows=40, cols=50,
                     env={"XDG_STATE_HOME": WORK + "/state"})
         sessions.append(s)
-        s.sees("[LOCAL]")
+        s.sees("AGENTS.md (10 rules)")
         runs(s, "listed")
         ask(s, "unlisted")
         s.send("r")

@@ -179,7 +179,7 @@ def main():
         s = Session("--url", "http://127.0.0.1:%d" % port, "--project", project, "--model", "scripted", "--approval-delay", "0",
                     *args, rows=40, cols=110, env=e)
         live.append(s)
-        s.sees("Ctrl+D")
+        s.sees("Ask anything")
         return s
 
     def leave(s):
