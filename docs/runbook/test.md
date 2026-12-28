@@ -126,7 +126,7 @@ build/sluice-server -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --unix
 
 ### Important server settings
 
-- `--cache-mib 12288` fixes the expert cache size (512 MiB of it is reserved for [restore points](memory.md#restore-points-of-the-server), leaving 11,776 MiB for experts). Without a fixed size, the memory governor shrinks the cache during the load spike.
+- `--cache-mib 12288` fixes the expert cache size (512 MiB of it is reserved for [restore points](memory.md#restore-points-of-the-server), leaving 11,776 MiB for experts). Without a fixed size, the memory governor starts automatically and ignores load-time stalls during its 20-second start grace window (see [The governor](memory.md#the-governor)).
 - Drafting is on by default at depth 1 (MTP head on the GPU). Pass `--draft-max 0` to turn it off.
 - Default context is 32,768 tokens. Prompts past 2,051 tokens run on the GPU sparse-attention path automatically.
 - For every flag of `sluice`, `sluice-server`, and `sluice-agent`, see [All command-line options](options.md).
