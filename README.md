@@ -180,7 +180,16 @@ Speeds are in tokens per second (tok/s). The prompt has 1,314 tokens. Generation
 | Qwen4, antirez Q4_K | about 550 to 600 | about 15 to 17 |
 | Qwen3.6, UD-IQ4_XS | about 750 | about 24 |
 
-Conditions: laptop GPU on AC power, warm expert cache. Qwen4 ran with a 12,288 MiB expert cache, depth-1 drafting (guessing one token ahead) on, and the BF16 n-gram table (measured on 23 December 2026 across two sessions of ten runs and three runs per file; each range covers the fast runs of both sessions). Qwen3.6 ran with an 8,192 MiB cache and drafting off. On Qwen3.6 at longer context, warm generation is about 18 tok/s at 32K tokens and 13 tok/s at 131K tokens. Speeds vary by a few percent between sessions and about 10% in generation between days. Occasional prompts run slower. See [The program is slow](docs/runbook/troubleshooting.md#the-program-is-slow) and [Results](docs/results.md#qwen4-35b-a3b-gpu-speeds).
+Very long prompts take minutes. A Qwen4 prompt of 128,559 tokens, close to a full 131,072-token context (28 December 2026, on a quiet desktop; one run for IQ3_S, to be repeated, and the median of 3 runs for antirez):
+
+| Model file | Reading the prompt | Time for the prompt | Generation |
+|---|---|---|---|
+| Qwen4, DASLab IQ3_S | about 380 | about 5.5 minutes | about 24 |
+| Qwen4, antirez Q4_K | about 390 | about 5.5 minutes | about 15 |
+
+Conditions of this second table: the default GPU build, AC power, warm expert cache of 10,240 MiB (IQ3_S) and 8,192 MiB (antirez), depth-1 drafting on, the BF16 n-gram table, `-c 131072`, and a memory cap of 20 GiB. With the desktop in use during the runs, IQ3_S read the prompt at about 360 tok/s, about 6 minutes (3 runs). The text is easy to draft; other text generates more slowly. [More on long prompts](docs/results.md#qwen4-35b-a3b-long-prompts-on-the-gpu).
+
+Conditions of the first table: laptop GPU on AC power, warm expert cache. Qwen4 ran with a 12,288 MiB expert cache, depth-1 drafting (guessing one token ahead) on, and the BF16 n-gram table (measured on 23 December 2026 across two sessions of ten runs and three runs per file; each range covers the fast runs of both sessions). Qwen3.6 ran with an 8,192 MiB cache and drafting off. On Qwen3.6 at longer context, warm generation is about 18 tok/s at 32K tokens and 13 tok/s at 131K tokens. Speeds vary by a few percent between sessions and about 10% in generation between days. Occasional prompts run slower. See [The program is slow](docs/runbook/troubleshooting.md#the-program-is-slow) and [Results](docs/results.md#qwen4-35b-a3b-gpu-speeds).
 
 ### Comparison with llama.cpp on the same laptop
 
@@ -233,7 +242,7 @@ The project publishes no binary. You can build a tarball with the three programs
 Work in progress or planned next:
 
 - KV cache quantization to cut memory traffic at long context.
-- Faster prefill for Qwen4 sparse attention (QSA).
+- Still faster reading of long Qwen4 prompts (sparse attention, QSA): about 380 to 390 tok/s at 128,559 tokens on a quiet desktop today; the goal is 700 to 1,000 tok/s.
 - Fixing a rare GPU fault on DASLab's `IQ3_XXS` file.
 - Longer real-world runs on `sluice-server` and `sluice-agent`.
 

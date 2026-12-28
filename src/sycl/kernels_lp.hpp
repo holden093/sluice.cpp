@@ -1,6 +1,6 @@
-// LP-B0 (draft, not part of any build yet): the kernels of the long-prompt step B1 (the indexer's selection on the GPU) and B2 (attention over a cell list), written as
-// functions of a sycl::queue so that they run on any SYCL device (the laptop's GPU, or the OpenCL CPU device of carl, where tools/lp_kernels_test.cpp checks them against host
-// references) and compile ahead of time for intel_gpu_lnl_m (src/sycl/kernels_lp.cpp). Conventions as in kernels_misc.cpp and kernels_attn.cpp: sub-group size 16, IEEE division and
+// The kernels of the long prompts on the GPU: the indexer's selection (B1) and the plain attention over a cell list (B2), in every SYCL build (src/sycl/kernels_lp.cpp has their entry points, lp_sparse.cpp calls them).
+// They are functions of a sycl::queue, so that they run on any SYCL device (the laptop's GPU, or the OpenCL CPU device, where tools/lp_kernels_test.cpp checks them against host
+// references), and compile ahead of time for intel_gpu_lnl_m. Conventions as in kernels_misc.cpp and kernels_attn.cpp: sub-group size 16, IEEE division and
 // sqrt (the offload flags of CMakeLists.txt), never native::exp (exp_acc below is the bit-identical copy of kernels_attn.cpp's), pointers are device-readable.
 //
 // CREDITS (ds4-credit practice; the algorithms are reimplemented here, no code is copied): the by-id radix top-k (lp_idx_topk) follows basalt's partitioned radix select
@@ -13,6 +13,7 @@
 //                 matrix kernels: hooks in the notes of docs/roadmap/epic-evidence/Q4/longprompt/b0/.)
 //   lp_idx_score  scores [n][ld], ld >= nb: block b of token t: sum over heads of max(q . pool[b], 0) * (1 / sqrt(D)) for b < nv = (pos0 + t + 1) / C, else -inf. One sub-group per
 //                 (token, block); the dot product is summed 8 values a lane then across the lanes: NOT the CPU's vec_dot order, so a score differs from the CPU's in the last bits.
+//                 The default is the matrix-engine kernel of kernels_lp.cpp (idx_score_mx); this plain one is its reference and runs with SLUICE_LP_SCORE_MX=0.
 //   lp_idx_topk   per token one work-group: the K highest visible scores by an MSD radix select on the float key (4 passes of 8 bits, local histogram), ties at the boundary
 //                 broken BY BLOCK ID (the lower id wins): the total order (score descending, id ascending). Deterministic and independent of the batch and of the thread schedule.
 //                 Writes the picked blocks in ascending order, blocks[t][K] with count[t] = min(K, nv): a token with nv <= K picks all its blocks (the dense case).

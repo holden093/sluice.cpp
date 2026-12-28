@@ -27,14 +27,32 @@ A cold first prompt in a fresh process is slower because sluice reads experts an
 
 ## Qwen4-35B-A3B: long prompts on the GPU
 
-Past 2,051 tokens, Qwen4 switches to GPU sparse attention and reads the next batch's n-gram table rows ahead on the efficiency cores while the GPU computes the current batch. Measured on 23 December 2026 with `--cache-mib 12288`, default batch size 2,048, BF16 n-gram table, depth-1 drafting, and a warm cache.
+Past 2,051 tokens, Qwen4 switches to GPU sparse attention: for each token, an indexer scores the blocks of the context and the attention reads only the best ones. Since 28 December 2026 these scores run on the GPU's matrix engine, which is what makes very long prompts faster.
 
-| Model file and prompt length | Prefill median (range) | Prompt time | Gain from n-gram read-ahead |
+Measured on 28 December 2026 with the default GPU build, one program with the new scoring switched off (before) and on (after, the default): batch size 2,048, BF16 n-gram table, depth-1 drafting (the default), greedy sampling, a warm cache, and a memory cap of 20 GiB for the program. The context was `-c 131072` for the long prompt and `-c 8400` for the short one. Where the table names no number of runs, it gives the median and the range of 3 interleaved pairs.
+
+| Model file and prompt length | `--cache-mib` | Prefill before | Prefill after | Prompt time after | Generation after |
+|---|---|---|---|---|---|
+| DASLab IQ3_S, 128,559 tokens, quiet desktop | 10240 | 294 and 300 tok/s (2 runs) | **382 tok/s** (1 run) | 336 s | 24.0 tok/s |
+| DASLab IQ3_S, 128,559 tokens, desktop in use | 10240 | 257 and 260 tok/s (2 runs) | 359 to 361 tok/s (3 runs) | 356 to 358 s | 23.3 to 23.6 tok/s |
+| antirez Q4_K, 128,559 tokens | 8192 | 301 tok/s (281 to 301) | **393 tok/s** (389 to 394) | 327 s | 15.2 tok/s (15.1 to 15.7) |
+| DASLab IQ3_S, 8,192 tokens | 12288 | 450 tok/s (420 to 453) | 457 tok/s (438 to 458) | 17.9 s | 27.2 tok/s (27.2 to 27.4) |
+| antirez Q4_K, 8,192 tokens | 12288 | 460 tok/s (375 to 461) | 473 tok/s (472 to 474) | 17.3 s | 18.3 tok/s (18.3 to 18.4) |
+
+- **IQ3_S at 128,559 tokens:** in most of these runs the desktop was in use (a chat program and the desktop's own display process, which shares the GPU), so the table shows them apart. On a quiet desktop, the one complete pair of runs went from 294 to 382 tok/s, 30% faster. With the desktop in use, the runs were slower both before and after; the desktop is the likely cause, but this is not proven. The three pairs will be measured again on a quiet machine.
+- **antirez's file at 128,559 tokens:** the prompt is read 31% faster, and the ranges do not overlap. The desktop was quiet in all six runs.
+- At 8,192 tokens the prompt did not get slower. The differences (2% and 3%) are far below the noise rule at the top of this page. The desktop was in use during the first of the three IQ3_S pairs, which has the slowest run of each side (420 and 438 tok/s); the other two pairs gave 450 and 453 before, 457 and 458 after.
+- No change in generation speed is claimed: the medians, and the quiet IQ3_S pair at 128,559 tokens (23.2 tok/s before, 24.0 after), differ by less than the noise rule. The long prompt is a list of names and numbers that is easy to draft (every draft was accepted), so other text generates more slowly.
+- The goal for long prompts is 700 to 1,000 tok/s. It is **not reached**: at 128,559 tokens sluice is at a little over half of the lower end.
+
+Prompts of 20,000 tokens were measured on the same day on a quiet desktop with the new scoring only (3 runs per file, `-c 20200`, `--cache-mib 12288`, 64 generated tokens, the other conditions as above):
+
+| Model file and prompt length | Prefill median (range) | Prompt time | Generation |
 |---|---|---|---|
-| Unsloth UD-IQ4_XS, 8,192 tokens | 423 tok/s (416 to 423) | 19.4 s | +13% |
-| DASLab IQ3_S, 8,192 tokens | 425 tok/s (424 to 425) | 19.3 s | +9% |
-| antirez Q4_K, 8,192 tokens | 436 tok/s (425 to 441) | 18.8 s | +13% |
-| antirez Q4_K, 20,000 tokens | 400 tok/s (393 to 408) | 50.0 s | +15% |
+| DASLab IQ3_S, 20,000 tokens | 431 tok/s (424 to 445) | 46.4 s | 23.8 tok/s (23.6 to 23.9) |
+| antirez Q4_K, 20,000 tokens | 433 tok/s (413 to 437) | 46.2 s | 16.7 tok/s (16.7 to 16.7) |
+
+One number is older: Unsloth UD-IQ4_XS reads 8,192 tokens at 423 tok/s (416 to 423), measured on 23 December 2026 with `--cache-mib 12288`, before the new scoring. The replaced numbers of that day are in [the long-prompt archive](history/2026-12-long-prompts/results.md).
 
 ## Qwen4-35B-A3B: drafting, quality, and CPU speed
 
@@ -121,4 +139,5 @@ Takeaways from the profile:
 Full per-step logs, rejected experiments (such as offline speculative expert prefetching in E5.9), BF16 kernel micro-benchmarks, and earlier phase tables are archived in:
 
 - [December 2026 detailed results archive](history/2026-12-results/results.md): E5.8 to E5.12 profiling and tuning, Qwen4 CPU and GPU bring-up, BF16 kernel benchmarks, and LP-B3 sparse-attention optimization history.
+- [December 2026 long-prompt archive](history/2026-12-long-prompts/results.md): Qwen4 prompts of 8,192 and 20,000 tokens before the faster block scores, and every run of the comparison of 28 December.
 - [November 2026 epic archive](history/2026-11-epic/results.md): earlier Qwen3.6 bring-up and full llama.cpp backend matrix.

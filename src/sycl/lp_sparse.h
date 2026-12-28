@@ -6,7 +6,7 @@
 //   1. rms norm of the n * H indexer query heads with the layer's indexer.q_norm (sk_rmsnorm), in place;
 //   2. the rotation of the first n_rot values of each head by the token's rope table (sk_lp_idx_rope), in place;
 //   3. in chunks of tokens (the score buffer is chunk * nb * 4 bytes: 164 MB per layer for a whole 8,192-token batch at 5,000 blocks, so the chunk is what a byte budget allows):
-//      block scores (sk_lp_idx_score), the K best blocks of every token with ties by block id (sk_lp_idx_topk), their cells and the token's own incomplete block (sk_lp_idx_cells),
+//      block scores (sk_lp_idx_score_mx, or sk_lp_idx_score with SLUICE_LP_SCORE_MX=0), the K best blocks of every token with ties by block id (sk_lp_idx_topk), their cells and the token's own incomplete block (sk_lp_idx_cells),
 //      and the attention of each token over exactly that list (sk_lp_attn_list; one token a work-group: a token's result does not depend on the other tokens of the batch).
 // A token that sees no more blocks than the budget gets all of them (the dense case of the top-k): its list is every cell up to itself, and it takes the same path.
 #ifndef SLUICE_LP_SPARSE_H
@@ -45,6 +45,11 @@ typedef struct {
     void *ctx;
     FILE *dump_idx, *dump_scores; // test hooks (NULL: none): the picks (SLUICE_TEST_DUMP_IDX format) and the visible scores (SLUICE_TEST_DUMP_IDX_SCORES format) of the sparse tokens
 } lp_args;
+
+// The kernel of the block scores: the matrix-engine kernel (sk_lp_idx_score_mx) by default, the plain kernel (sk_lp_idx_score) with SLUICE_LP_SCORE_MX=0 (only the exact value 0; read once, at the first batch).
+// lp_score_mx_set (tests: both kernels in one process) overrides the variable: 1 the matrix kernel, 0 the plain one. lp_score_mx_from is the rule for a value of the variable (NULL: unset).
+int lp_score_mx_from(const char *value);
+void lp_score_mx_set(int on);
 
 // Enqueues the sequence on the kernel queue (waits only when a dump is asked for). Dies on dimensions the kernels do not handle (idx_dim 128, head_dim 256, heads = 8 * kv_heads, K <= 512).
 void lp_sparse_attn(lp_scratch *s, const lp_args *a);

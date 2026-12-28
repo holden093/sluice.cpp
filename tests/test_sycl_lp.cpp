@@ -8,7 +8,9 @@
 //      the chunks hold 1 token or 1,024 (TQ = 1: no token's result depends on its neighbours);
 //   5. the scratch: a chunk never holds more tokens than its budget allows.
 // usage: test_sycl_lp [seed]
+//        test_sycl_lp switch matrix|plain   (the test starts itself this way: does the variable SLUICE_LP_SCORE_MX of this process select that block-score kernel?)
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -17,7 +19,13 @@
 #include <string>
 #include <vector>
 
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/virtual_mem/physical_mem.hpp>
+#include <sycl/ext/oneapi/virtual_mem/virtual_mem.hpp>
 
 #include "kernels_lp.h"
 #include "lp_sparse.h"
@@ -349,9 +357,12 @@ static void flash_section() {
     sy_free(q); sy_free(flash); sy_free(plain); sy_free(cells); sy_free(cnt); sy_free(one); sy_free(s.kk); sy_free(s.vv);
 }
 
-int main(int argc, char **argv) {
-    if (argc > 1) rs ^= (uint64_t)atoll(argv[1]) * 0x9e3779b97f4a7c15ull;
-    sy_queue();
+// Sections 1 to 5, the stage hook, the poisoned keys and the ties, with the block-score kernel that is chosen at the call (which names it). Returns the picks of the whole-sequence run and of the K 512 run, so
+// that main can compare the two kernels.
+struct Picks { Run whole, k512; };
+static Picks sparse_sections(const char *which) {
+    printf("---- the sparse path with the %s block-score kernel\n", which);
+    Picks picks;
     Dims d0;
     const int K = 8;
     Data s;
@@ -411,6 +422,7 @@ int main(int argc, char **argv) {
         const Run r2 = run(b, s2, 2040, 24); // tokens 2040 .. 2063: blocks visible 510 .. 516
         check_run(b, r2, 2040, 24, "K512", w2, n2, sp2);
         printf("K 512: positions 2040..2063 (the limit is position 2051 = 513 blocks): %ld sparse tokens, worst attention deviation %.3e, %ld pick differences, longest list %zu cells\n", sp2, w2, n2, r2.cells[23].size());
+        picks.k512 = r2;
         // the stage hook of the sparse path: 24 tokens in 2 chunks of 16 and 8, split lists (nsmax 4), 1 slice a chunk
         {
             StageLog log;
@@ -499,6 +511,327 @@ int main(int argc, char **argv) {
             for (int tok = 0; tok < (int)r4.picks.size(); tok++) if (r4.picks[(size_t)tok] != rt.picks[(size_t)(p0 + tok)]) { CHECK(false, "ties: the picks of token %d depend on the batch", p0 + tok); break; }
         }
     }
+    lp_scratch_free(sc);
+    picks.whole = whole;
+    return picks;
+}
+
+// 7. the block scores themselves (sk_lp_idx_score, the plain kernel, and sk_lp_idx_score_mx, the matrix-engine kernel, called directly).
+typedef void (*score_fn)(const float *, const uint16_t *, float *, int, int, int, int, int, int, int);
+static const struct { const char *name; score_fn fn; } score_kernels[2] = {{"plain", sk_lp_idx_score}, {"matrix", sk_lp_idx_score_mx}};
+constexpr int SH = 4, SD = 128, SC = 4;      // heads, head dim, cells a block
+constexpr uint32_t UNWRITTEN = 0x7fc12345u;  // the scores' memory before a call: a NaN no kernel makes
+static uint32_t bits(float f) { return sycl::bit_cast<uint32_t>(f); }
+
+// The scores of n tokens at pos0 against the definition in double. Limit: 2e-6 of the sum of the absolute products (the limit of tools/lp_kernels_test.cpp for the plain kernel). The matrix kernel multiplies
+// hi + lo halves of 64 q: the split leaves at most 2^-22 (2.4e-7) of each product and at most 2^-31 absolute per query value (the smallest half over 64), the rest of the limit is the float sum. Without the lo half
+// the error of a product is up to 2^-11 (4.9e-4). Memory past row nb of the pool is NaN and memory outside [n][ld] must stay as it was.
+static void score_values() {
+    struct Case { int n, pos0, nb, ld; } cases[] = {
+        {1, 3, 1, 1},        // one token, one block
+        {1, 43, 11, 11},     // nb below 16
+        {2, 40, 10, 13},     // ld > nb, below 16
+        {3, 61, 16, 16},     // exactly one tile, a block boundary inside the group
+        {5, 70, 18, 18},     // a last group of one token; a last tile of two blocks
+        {8, 130, 34, 40},    // ld > nb across a tile's end
+        {16, 4094, 1027, 1027}, // past one work-group's blocks
+        {17, 4099, 1029, 1040}, // a token past one work-group's tokens
+        {37, 8190, 2056, 2056}, // a multiple of 8, not of 16
+        {40, 0, 10, 10},     // tokens that see no block at all, then one more every fourth token
+        {21, 501, 90, 96},   // the pool ends before the tokens' last visible block
+        {35, 262, 74, 74},
+    };
+    for (const auto &k : score_kernels) {
+        double worst = 0;
+        long values = 0, masked = 0, bad = 0, badmask = 0, outside = 0;
+        for (const Case &c : cases) {
+            rs = 987654321ull + (uint64_t)c.pos0;
+            const int guard = 64; // floats after the last row
+            float *q = sh<float>((size_t)c.n * SH * SD), *sc = sh<float>((size_t)c.n * c.ld + guard);
+            uint16_t *pool = sh<uint16_t>((size_t)(c.nb + 16) * SD);
+            for (size_t i = 0; i < (size_t)c.n * SH * SD; i++) q[i] = rndf(i % 5 == 0 ? 0.01f : 2.0f);
+            for (size_t i = 0; i < (size_t)(c.nb + 16) * SD; i++) pool[i] = i < (size_t)c.nb * SD ? f2h(rndf(i % 7 == 0 ? 3.0f : 1.0f)) : (uint16_t)0x7e00;
+            for (size_t i = 0; i < (size_t)c.n * c.ld + guard; i++) sc[i] = sycl::bit_cast<float>(UNWRITTEN);
+            k.fn(q, pool, sc, c.n, c.pos0, SC, c.nb, c.ld, SH, SD);
+            sk_wait();
+            for (int i = 0; i < guard; i++) outside += bits(sc[(size_t)c.n * c.ld + i]) != UNWRITTEN;
+            for (int t = 0; t < c.n; t++)
+                for (int b = 0; b < c.ld; b++) {
+                    const float got = sc[(size_t)t * c.ld + b];
+                    if (!(b < (c.pos0 + t + 1) / SC && b < c.nb)) { masked++; badmask += bits(got) != 0xff800000u; continue; }
+                    double want = 0, mag = 0;
+                    for (int h = 0; h < SH; h++) {
+                        double dot = 0;
+                        for (int i = 0; i < SD; i++) {
+                            const double p = (double)q[((size_t)t * SH + h) * SD + i] * h2f(pool[(size_t)b * SD + i]);
+                            dot += p;
+                            mag += std::fabs(p);
+                        }
+                        want += std::max(dot, 0.0) / std::sqrt((double)SD);
+                    }
+                    mag /= std::sqrt((double)SD);
+                    values++;
+                    const double e = std::fabs(got - want) / mag;
+                    if (!(e <= 2e-6) && bad++ < 4) printf("  %s: n %d pos0 %d nb %d ld %d: token %d block %d is %.9g, the host has %.9g (%.3e of the absolute products)\n", k.name, c.n, c.pos0, c.nb, c.ld, t, b, got, want, e);
+                    if (e == e) worst = std::max(worst, e);
+                }
+            sy_free(q); sy_free(sc); sy_free(pool);
+        }
+        CHECK(bad == 0, "scores, %s kernel: %ld of %ld values are more than 2e-6 of the absolute products from the host", k.name, bad, values);
+        CHECK(badmask == 0, "scores, %s kernel: %ld of %ld entries that must be -inf are not", k.name, badmask, masked);
+        CHECK(outside == 0, "scores, %s kernel: %ld floats after the last row were written", k.name, outside);
+        printf("scores, %s kernel: %ld values, worst %.3e of the absolute products (limit 2e-6); %ld entries -inf\n", k.name, values, worst, masked);
+    }
+}
+
+// Special keys and queries: a NaN in a key makes the head's product NaN, and a NaN product counts as 0 (the relu), in both kernels. Infinite keys: a head counts 0 or +inf; the two kernels may differ there (the hi and
+// lo products can be infinities of opposite signs), so only the set of allowed values is checked.
+static void score_specials() {
+    const int n = 4, nb = 20, pos0 = 100;
+    float *q = sh<float>((size_t)n * SH * SD), *sc[2] = {sh<float>((size_t)n * nb), sh<float>((size_t)n * nb)};
+    uint16_t *pool = sh<uint16_t>((size_t)nb * SD);
+    rs = 4242;
+    for (size_t i = 0; i < (size_t)n * SH * SD; i++) q[i] = rndf(2.0f);
+    for (size_t i = 0; i < (size_t)nb * SD; i++) pool[i] = f2h(rndf(1.0f));
+    pool[3 * SD + 17] = 0x7e00;                                     // one NaN value
+    for (int i = 0; i < SD; i++) pool[7 * SD + i] = 0xfe00;         // a whole NaN row
+    pool[17 * SD + 127] = 0x7e00;                                   // a NaN in the last, partial tile
+    for (int i = 0; i < SD; i++) { pool[9 * SD + i] = 0x7c00; pool[18 * SD + i] = 0; }
+    pool[11 * SD + 5] = 0xfc00;
+    for (int k = 0; k < 2; k++) score_kernels[k].fn(q, pool, sc[k], n, pos0, SC, nb, nb, SH, SD);
+    sk_wait();
+    for (int k = 0; k < 2; k++)
+        for (int t = 0; t < n; t++) {
+            for (int b : {3, 7, 17, 18}) CHECK(sc[k][t * nb + b] == 0.0f, "scores, %s kernel: token %d, block %d (a NaN or zero key) is %g, not 0", score_kernels[k].name, t, b, sc[k][t * nb + b]);
+            for (int b : {9, 11}) CHECK(sc[k][t * nb + b] >= 0.0f, "scores, %s kernel: token %d, block %d (an infinite key) is %g", score_kernels[k].name, t, b, sc[k][t * nb + b]);
+        }
+    printf("scores, special keys: a NaN key counts 0 in both kernels; an infinite key gives a value of 0 or more, or +inf\n");
+    sy_free(q); sy_free(sc[0]); sy_free(sc[1]); sy_free(pool);
+}
+
+// 8. neighbour independence, bit for bit: 3 probe queries and 3 probe keys, whose 9 scores are first computed alone (one token, one block), are placed at random tokens and blocks between ordinary, huge, infinite and
+// NaN neighbours, in calls of different sizes, and in chunks of 1, 3, 4, 7 and 1,024 tokens. Every score of a probe query with a probe key must have the bits of the call that ran alone.
+static void score_neighbours() {
+    constexpr int NP = 3;
+    std::vector<float> pq((size_t)NP * SH * SD);
+    std::vector<uint16_t> pk((size_t)NP * SD);
+    rs = 1357911;
+    for (auto &x : pq) x = rndf(2.0f);
+    for (auto &x : pk) x = f2h(rndf(1.0f));
+    struct Shape { int n, pos0, nb; } shapes[] = {{37, 303, 85}, {16, 4111, 1031}, {130, 97, 56}, {1024, 2001, 756}, {6, 1029, 258}, {64, 8193, 2063}};
+    for (const auto &k : score_kernels) {
+        uint32_t alone[NP][NP];
+        {
+            float *q = sh<float>((size_t)SH * SD), *one = sh<float>(1);
+            uint16_t *key = sh<uint16_t>(SD);
+            for (int i = 0; i < NP; i++)
+                for (int j = 0; j < NP; j++) {
+                    memcpy(q, &pq[(size_t)i * SH * SD], (size_t)SH * SD * 4);
+                    memcpy(key, &pk[(size_t)j * SD], (size_t)SD * 2);
+                    *one = sycl::bit_cast<float>(UNWRITTEN);
+                    k.fn(q, key, one, 1, SC - 1, SC, 1, 1, SH, SD);
+                    sk_wait();
+                    alone[i][j] = bits(*one);
+                    CHECK(*one > 0.0f && *one < 1e6f, "neighbours, %s kernel: probe %d %d alone scores %g", k.name, i, j, *one);
+                }
+            sy_free(q); sy_free(one); sy_free(key);
+        }
+        long seen = 0, differ = 0;
+        for (const Shape &s : shapes)
+            for (int kind = 0; kind < 3; kind++) { // the neighbours: ordinary, huge, NaN and infinite
+                float *q = sh<float>((size_t)s.n * SH * SD), *sc = sh<float>((size_t)s.n * s.nb);
+                uint16_t *pool = sh<uint16_t>((size_t)s.nb * SD);
+                std::vector<int> qi((size_t)s.n), ki((size_t)s.nb); // the probe at a token or block, or -1
+                for (int t = 0; t < s.n; t++) {
+                    qi[(size_t)t] = rnd() < 0.5 ? (int)(rnd() * NP) : -1;
+                    for (int i = 0; i < SH * SD; i++) {
+                        float &x = q[(size_t)t * SH * SD + i];
+                        if (qi[(size_t)t] >= 0) x = pq[(size_t)qi[(size_t)t] * SH * SD + i];
+                        else x = kind == 0 ? rndf(2.0f) : kind == 1 ? rndf(1e30f) : i % 3 ? NAN : INFINITY;
+                    }
+                }
+                for (int b = 0; b < s.nb; b++) {
+                    ki[(size_t)b] = rnd() < 0.5 ? (int)(rnd() * NP) : -1;
+                    for (int i = 0; i < SD; i++)
+                        pool[(size_t)b * SD + i] = ki[(size_t)b] >= 0 ? pk[(size_t)ki[(size_t)b] * SD + i] : kind == 0 ? f2h(rndf(1.0f)) : kind == 1 ? (uint16_t)(rnd() < 0.5 ? 0x7bff : 0xfbff) : (uint16_t)(i % 3 ? 0x7e00 : 0x7c00);
+                }
+                for (int chunk : {1, 3, 4, 7, 1024}) {
+                    if (chunk == 1 && s.n > 200) continue;
+                    for (size_t i = 0; i < (size_t)s.n * s.nb; i++) sc[i] = sycl::bit_cast<float>(UNWRITTEN);
+                    for (int t0 = 0; t0 < s.n; t0 += chunk) k.fn(q + (size_t)t0 * SH * SD, pool, sc + (size_t)t0 * s.nb, std::min(chunk, s.n - t0), s.pos0 + t0, SC, s.nb, s.nb, SH, SD);
+                    sk_wait();
+                    for (int t = 0; t < s.n; t++)
+                        for (int b = 0; b < s.nb && b < (s.pos0 + t + 1) / SC; b++) {
+                            if (qi[(size_t)t] < 0 || ki[(size_t)b] < 0) continue;
+                            seen++;
+                            const uint32_t want = alone[qi[(size_t)t]][ki[(size_t)b]], got = bits(sc[(size_t)t * s.nb + b]);
+                            if (got != want && differ++ < 4) printf("  %s: n %d nb %d kind %d chunk %d: token %d block %d has %08x, alone %08x\n", k.name, s.n, s.nb, kind, chunk, t, b, got, want);
+                        }
+                }
+                sy_free(q); sy_free(sc); sy_free(pool);
+            }
+        CHECK(seen > 1000000 && differ == 0, "neighbours, %s kernel: %ld of %ld scores depend on their neighbours, their place or the chunk", k.name, differ, seen);
+        printf("neighbours, %s kernel: %ld scores at random places, with ordinary, huge, NaN and infinite neighbours, in chunks of 1, 3, 4, 7 and 1,024 tokens: %ld differ in bits from the score alone (must be 0)\n", k.name, seen, differ);
+    }
+}
+
+// 9. no access outside the arrays: the queries, the keys and the scores each end exactly at the end of a mapping whose next pages are reserved and not mapped. A read there gives 0 and no error at once, but the GPU
+// driver ends the context: the next kernel fails with DEVICE_LOST (seen with a probe on the laptop's Arc 140V). So a kernel that reads row nb of the pool, or a token past n, fails here although no score shows it.
+struct Guarded {
+    size_t map, bytes;
+    uintptr_t at;
+    sycl::ext::oneapi::experimental::physical_mem mem;
+    static size_t round(size_t b, size_t g) { return (b + g - 1) / g * g; }
+    Guarded(size_t b, size_t g) : map(round(b, g)), bytes(b), at(sycl::ext::oneapi::experimental::reserve_virtual_mem(0, 2 * map, sy_queue().get_context())), mem(sy_queue().get_device(), sy_queue().get_context(), map) {
+        mem.map(at, map, sycl::ext::oneapi::experimental::address_access_mode::read_write);
+    }
+    Guarded(const Guarded &) = delete;
+    Guarded &operator=(const Guarded &) = delete;
+    ~Guarded() {
+        sycl::ext::oneapi::experimental::unmap(reinterpret_cast<void *>(at), map, sy_queue().get_context());
+        sycl::ext::oneapi::experimental::free_virtual_mem(at, 2 * map, sy_queue().get_context());
+    }
+    template <class T> T *end() const { return reinterpret_cast<T *>(at + map - bytes); } // the array of `bytes` bytes that ends where the mapping ends
+};
+static void score_bounds() {
+    if (!sy_queue().get_device().has(sycl::aspect::ext_oneapi_virtual_mem) || !sy_queue().get_device().is_gpu()) {
+        printf("bounds: NOT RUN: this device has no virtual memory reservations\n");
+        return;
+    }
+    const size_t gran = sycl::ext::oneapi::experimental::get_mem_granularity(sy_queue().get_device(), sy_queue().get_context());
+    struct Case { int n, pos0, nb; } cases[] = {{1, 1023, 250}, {2, 1023, 256}, {5, 1100, 249}, {17, 4300, 1031}, {16, 90, 7}, {33, 2500, 255}};
+    for (const auto &k : score_kernels) {
+        try {
+            for (const Case &c : cases) {
+                const size_t nq = (size_t)c.n * SH * SD, np = (size_t)c.nb * SD, ns = (size_t)c.n * c.nb;
+                std::vector<float> q(nq, 0.5f), got(ns);
+                std::vector<uint16_t> pool(np, 0x3c00);
+                Guarded gq(nq * 4, gran), gp(np * 2, gran), gs(ns * 4, gran);
+                sy_queue().memcpy(gq.end<float>(), q.data(), nq * 4).wait();
+                sy_queue().memcpy(gp.end<uint16_t>(), pool.data(), np * 2).wait();
+                k.fn(gq.end<float>(), gp.end<uint16_t>(), gs.end<float>(), c.n, c.pos0, SC, c.nb, c.nb, SH, SD);
+                for (int i = 0; i < 3; i++) { // a fault shows at the next kernel; not sk_wait, which would end the program with its own message
+                    sk_queue().wait_and_throw();
+                    sk_queue().single_task([]() {});
+                }
+                sk_wait();
+                sy_queue().memcpy(got.data(), gs.end<float>(), ns * 4).wait_and_throw();
+                long bad = 0;
+                for (int t = 0; t < c.n; t++)
+                    for (int b = 0; b < c.nb; b++) {
+                        const float v = got[(size_t)t * c.nb + b], want = 4 * 64.0f / std::sqrt(128.0f); // 128 products of 0.5 and 1 a head
+                        bad += b < (c.pos0 + t + 1) / SC ? !(std::fabs(v - want) <= 1e-4f) : bits(v) != 0xff800000u;
+                    }
+                CHECK(bad == 0, "bounds, %s kernel: n %d nb %d: %ld wrong scores", k.name, c.n, c.nb, bad);
+            }
+        } catch (const std::exception &e) { // the device is gone: nothing else can run in this process
+            printf("FAIL line %d: bounds, %s kernel: an access outside the arrays (%s)\nlp_sparse: %d checks FAILED\n", __LINE__, k.name, e.what(), fails + 1);
+            fflush(stdout);
+            _Exit(1);
+        }
+        printf("bounds, %s kernel: %d calls with every array at the end of its mapping: no access outside them\n", k.name, (int)(sizeof cases / sizeof *cases));
+    }
+}
+
+// The two kernels on the same data through lp_sparse_attn: the same picks for every token; the scores are not the same bits (so the setter does select another kernel) but within 4e-6 of the row's largest.
+static void compare_kernels(const Run &a, const Run &b, const char *what) {
+    long tokens = 0, differ = 0, values = 0, other_bits = 0;
+    double worst = 0;
+    CHECK(a.picks.size() == b.picks.size() && !a.picks.empty(), "%s: the runs of the two kernels have %zu and %zu tokens", what, a.picks.size(), b.picks.size());
+    for (size_t t = 0; t < a.picks.size() && t < b.picks.size(); t++) {
+        if (!a.sparse[t]) continue;
+        tokens++;
+        differ += a.picks[t] != b.picks[t];
+        CHECK(a.scores[t].size() == b.scores[t].size(), "%s: token %zu has %zu and %zu scores", what, t, a.scores[t].size(), b.scores[t].size());
+        double top = 0, d = 0;
+        for (size_t i = 0; i < a.scores[t].size() && i < b.scores[t].size(); i++) {
+            values++;
+            other_bits += bits(a.scores[t][i]) != bits(b.scores[t][i]);
+            top = std::max(top, (double)a.scores[t][i]);
+            d = std::max(d, std::fabs((double)a.scores[t][i] - b.scores[t][i]));
+        }
+        worst = std::max(worst, d / top);
+    }
+    CHECK(differ == 0, "%s: %ld of %ld tokens have other picks with the matrix kernel than with the plain one", what, differ, tokens);
+    CHECK(other_bits > 0, "%s: the scores of the two kernels are bit-equal: the setter did not select another kernel", what);
+    CHECK(worst <= 4e-6, "%s: the scores of the two kernels are up to %.3e of the row's largest apart", what, worst);
+    printf("%s: plain against matrix kernel: %ld of %ld tokens have other picks (must be 0); %ld of %ld scores have other bits, at most %.3e of the row's largest apart\n", what, differ, tokens, other_bits, values, worst);
+}
+
+// 10. the kernel that SLUICE_LP_SCORE_MX selects. lp_sparse.cpp reads the variable once a process and lp_score_mx_set overrides it for good, so every value needs a process of its own: the child runs lp_sparse_attn
+// first without the setter (the variable decides), then with each kernel set, and compares the bits of the scores.
+static int switch_child(const char *expected) {
+    const bool matrix = !strcmp(expected, "matrix");
+    if (!matrix && strcmp(expected, "plain")) { printf("switch: matrix or plain, not %s\n", expected); return 1; }
+    sy_queue(); // exits with 77 without a usable device
+    Dims d;
+    Data s;
+    const int N = 400, K = 8;
+    make(s, N, K);
+    lp_scratch *sc = lp_scratch_new(K, d.C, N / d.C + 1, (size_t)64 << 20, 1024, [](size_t n) { return (void *)sy_alloc_shared(n); }, [](void *p, size_t) { sy_free(p); }, d.HK);
+    const Run chosen = run(s, sc, 0, N); // no lp_score_mx_set before this line
+    lp_score_mx_set(0);
+    const Run plain = run(s, sc, 0, N);
+    lp_score_mx_set(1);
+    const Run mx = run(s, sc, 0, N);
+    lp_scratch_free(sc);
+    long values = 0, apart = 0, from_plain = 0, from_matrix = 0;
+    for (size_t t = 0; t < (size_t)N; t++) {
+        const size_t n = plain.scores[t].size();
+        if (mx.scores[t].size() != n || chosen.scores[t].size() != n) { printf("switch: token %zu has %zu, %zu and %zu scores\n", t, chosen.scores[t].size(), n, mx.scores[t].size()); return 1; }
+        for (size_t i = 0; i < n; i++) {
+            const uint32_t c = bits(chosen.scores[t][i]), p = bits(plain.scores[t][i]), m = bits(mx.scores[t][i]);
+            values++; apart += p != m; from_plain += c != p; from_matrix += c != m;
+        }
+    }
+    const bool ok = apart > 0 && (matrix ? from_matrix : from_plain) == 0;
+    printf("  switch child: %ld scores, %ld differ between the kernels; the variable's run differs from the plain kernel in %ld and from the matrix kernel in %ld; expected the %s kernel: %s\n", values, apart, from_plain, from_matrix, expected, ok ? "ok" : "NOT IT");
+    return ok ? 0 : 1;
+}
+// Before the parent has a device queue and before any lp_score_mx_set. The variable of the caller is put back at the end.
+static void switch_section() {
+    const char *var = "SLUICE_LP_SCORE_MX", *was = getenv(var);
+    const std::string old = was ? was : "";
+    static const struct { const char *value, *expected; } rows[] = {{nullptr, "matrix"}, {"0", "plain"}, {"00", "matrix"}};
+    for (const auto &r : rows) {
+        if (r.value) setenv(var, r.value, 1); else unsetenv(var);
+        const std::string name = r.value ? std::string("=") + r.value : " unset";
+        char prog[] = "test_sycl_lp", mode[] = "switch", expected[16];
+        snprintf(expected, sizeof expected, "%s", r.expected);
+        char *args[] = {prog, mode, expected, nullptr};
+        pid_t pid = 0, got = 0;
+        int st = 0;
+        fflush(stdout);
+        const int e = posix_spawn(&pid, "/proc/self/exe", nullptr, nullptr, args, environ);
+        CHECK(e == 0, "%s%s: cannot start the child process: %s", var, name.c_str(), strerror(e));
+        if (e) continue;
+        do got = waitpid(pid, &st, 0); while (got < 0 && errno == EINTR);
+        const bool exited = got == pid && WIFEXITED(st);
+        if (exited && WEXITSTATUS(st) == 77) { printf("switch: %s%s: not checked, the child found no usable device\n", var, name.c_str()); continue; }
+        CHECK(exited && WEXITSTATUS(st) == 0, "%s%s: the child process (expected the %s kernel) %s %d", var, name.c_str(), r.expected, exited ? "ended with status" : "died with signal", exited ? WEXITSTATUS(st) : WTERMSIG(st));
+        if (exited && WEXITSTATUS(st) == 0) printf("switch: %s%s runs the %s kernel\n", var, name.c_str(), r.expected);
+    }
+    if (was) setenv(var, old.c_str(), 1); else unsetenv(var);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "switch")) return switch_child(argc > 2 ? argv[2] : "");
+    switch_section();
+    if (argc > 1) rs ^= (uint64_t)atoll(argv[1]) * 0x9e3779b97f4a7c15ull;
+    sy_queue();
+    // the choice of the block-score kernel: SLUICE_LP_SCORE_MX, only the exact value 0 selects the plain one
+    CHECK(lp_score_mx_from(nullptr) && lp_score_mx_from("") && lp_score_mx_from("1") && lp_score_mx_from("00") && lp_score_mx_from("no") && !lp_score_mx_from("0"), "SLUICE_LP_SCORE_MX: only the exact value 0 selects the plain kernel");
+    const uint64_t seed = rs;
+    lp_score_mx_set(0);
+    const Picks plain = sparse_sections("plain");
+    lp_score_mx_set(1);
+    rs = seed; // the same data
+    const Picks matrix = sparse_sections("matrix");
+    compare_kernels(plain.whole, matrix.whole, "K 8");
+    compare_kernels(plain.k512, matrix.k512, "K 512");
+    score_values();
+    score_specials();
+    score_neighbours();
     // the memory of the sparse path at the real model's sizes (K 512, 4 cells a block, a 20,000-token context = 5,000 blocks): what a whole batch of 2,048, 4,096 and 8,192 tokens would need for
     // its scores unchunked, and what the scratch holds with the default budget (32 MiB of scores, chunks of at most 1,024 tokens)
     {
@@ -532,8 +865,8 @@ int main(int argc, char **argv) {
         free(m);
         printf("big4 width: the indexer's heads are refused above max(2 * n_head * head_dim, DeltaNet channels)\n");
     }
-    lp_scratch_free(sc);
     flash_section();
+    score_bounds(); // last: a fault here ends the device's context
     if (fails) { printf("lp_sparse: %d checks FAILED\n", fails); return 1; }
     printf("lp_sparse: PASS\n");
     return 0;

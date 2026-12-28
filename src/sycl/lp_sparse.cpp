@@ -63,6 +63,14 @@ static bool plain_list_kernel() {
     return plain;
 }
 
+static int score_mx_set = -1; // lp_score_mx_set's choice; -1: the variable's
+int lp_score_mx_from(const char *v) { return !(v && v[0] == '0' && v[1] == 0); }
+void lp_score_mx_set(int on) { score_mx_set = on != 0; }
+static bool score_mx() {
+    static const bool env = lp_score_mx_from(getenv("SLUICE_LP_SCORE_MX"));
+    return score_mx_set < 0 ? env : score_mx_set != 0;
+}
+
 void lp_sparse_attn(lp_scratch *s, const lp_args *a) {
     const int n = a->n, H = a->idx_heads, D = a->idx_dim, C = a->compress, K = a->top_blocks;
     if (D != 128 || a->head_dim != 256 || a->heads != 8 * a->kv_heads || K != s->K || C != s->C)
@@ -81,7 +89,7 @@ void lp_sparse_attn(lp_scratch *s, const lp_args *a) {
     for (int t0 = 0; t0 < n; t0 += chunk) {
         const int nt = n - t0 < chunk ? n - t0 : chunk;
         const int pos = a->pos0 + t0;
-        sk_lp_idx_score(a->iq + (size_t)t0 * (size_t)H * (size_t)D, a->pool, s->scores, nt, pos, C, nb, ld, H, D);
+        (score_mx() ? sk_lp_idx_score_mx : sk_lp_idx_score)(a->iq + (size_t)t0 * (size_t)H * (size_t)D, a->pool, s->scores, nt, pos, C, nb, ld, H, D);
         sk_lp_stage("lp_idx_score");
         sk_lp_idx_topk(s->scores, s->blocks, s->count, nt, pos, C, ld, K);
         sk_lp_stage("lp_idx_topk");

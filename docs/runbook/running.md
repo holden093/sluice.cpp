@@ -4,7 +4,7 @@
 
 Qwen4-35B-A3B runs on the integrated GPU by default (Unsloth `UD-IQ4_XS`, antirez `Q4_K-Routed-BF16`, and DASLab `IQ3_S`; `IQ3_XXS` has a rare GPU fault) and on the CPU with `--cpu` (every supported file, including `Q8_0` and `UD-Q8_K_XL`).
 
-- Context length: set `-c` as needed. Past 2,051 tokens on the GPU, sluice switches to GPU sparse attention and reads upcoming n-gram table rows ahead on the efficiency cores (a warm 20,000-token prompt takes about 50 s; [results](../results.md#qwen4-35b-a3b-long-prompts-on-the-gpu)). Setting `SLUICE_GPU_SPARSE=0` disables sparse attention and caps GPU context at 2,051 tokens ([at the GPU's limit](#at-the-gpus-limit)).
+- Context length: set `-c` as needed. Past 2,051 tokens on the GPU, sluice switches to GPU sparse attention and reads upcoming n-gram table rows ahead on the efficiency cores (a warm 20,000-token prompt takes about 45 to 48 s with DASLab's IQ3_S or antirez's file, measured on 28 December 2026 with `--cache-mib 12288` and drafting on; [results](../results.md#qwen4-35b-a3b-long-prompts-on-the-gpu)). Setting `SLUICE_GPU_SPARSE=0` disables sparse attention and caps GPU context at 2,051 tokens ([at the GPU's limit](#at-the-gpus-limit)).
 - Drafting: enabled by default at depth 1 on the GPU (`--draft-max 0` disables it; for DASLab IQ3 files keep `--draft-max` at 1 or 2).
 - Long-context example: `build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 20000 --cache-mib 12288 -p "..."`. Keep part 2 (`-00002-of-00002.gguf`) next to part 1, or pass another table with `--ngram-table` ([the n-gram table](#the-n-gram-table)).
 
