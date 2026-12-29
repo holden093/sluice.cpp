@@ -31,7 +31,7 @@ Past 2,051 tokens, Qwen4 switches to GPU sparse attention: for each token, an in
 
 - **The new scoring:** the scores of the blocks run on the GPU's matrix engine.
 - **The short draft pass:** while the prompt is read, the draft head computes only what later drafts need and skips the rest.
-- **Attention without the copy:** the attention reads the picked blocks where they are, instead of copying them first. The results are the same, bit for bit.
+- **Attention without the copy:** the attention reads the keys of the picked blocks where they are; before, it copied them first. Most of the values are still copied. The results are the same, bit for bit.
 
 Measured on 29 December 2026 with the default GPU build: batch size 2,048, BF16 n-gram table, depth-1 drafting (the default), greedy sampling, AC power, a warm cache, and a memory cap of 20 GiB for the program. The context was `-c 131072`, `-c 20200` and `-c 8400` for the three lengths. `--cache-mib` was 12288, but for the longest prompt 10240 (IQ3_S) and 8192 (antirez). "Before" is the same program with only the last change switched off (`SLUICE_LP_FLASH_GATHER=1`), in interleaved runs.
 
@@ -48,7 +48,7 @@ The desktop shares the processor and the GPU with sluice. **A desktop app was dr
 
 Each cell is the median and the range of 3 runs. 128 tokens were generated after the longest prompt and 64 after the others.
 
-- **The last change alone** reads the prompt 14 to 16% faster on both files and at both lengths, and the ranges do not overlap. That is close to the noise rule at the top of this page (15%).
+- **The last change alone** reads the prompt 14 to 16% faster on both files and at both lengths, and the ranges do not overlap. Three of the four gains are just below the noise rule at the top of this page (15%), and one is just above it.
 - **All three changes together:** on 28 December, with a desktop app drawing too, the 128,559-token prompt of IQ3_S was read at 276 tok/s (272 to 284) with the first two switched off and the third not yet made. Today it is 424 tok/s, about 50% faster: 5 minutes instead of 7.8. These are two sessions, so take it as a rough figure.
 - **Generation:** no gain is shown after the 128,559-token prompt. The ranges with and without the last change overlap. After 8,192 tokens the differences (1 to 2%) are far below the noise rule. An earlier version of this page gave 12% for the first two changes; at equal desktop load it was 5%, below the noise rule.
 - The long prompt is a list of names and numbers that is easy to draft (every draft was accepted), so other text generates more slowly.
