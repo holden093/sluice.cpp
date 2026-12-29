@@ -466,7 +466,7 @@ static void draw(ui *u) {
         if (alt_view) {
             if (!u->mt.in_modal) {
                 term_restore_set(u->restore_slot, leave_alt, sizeof leave_alt - 1);
-                term_wr("\x1b[?1049h\x1b[2J\x1b[H", 16);
+                term_wr("\x1b[?1049h\x1b[2J\x1b[H", 15);
                 u->mt.in_modal = 1;
             }
             char *drawer = NULL;
