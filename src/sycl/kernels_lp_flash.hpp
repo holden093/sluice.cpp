@@ -2,12 +2,14 @@
 // the token's list cells[t][0 .. cnt[t]) (the picked blocks and the token's own incomplete block, kernels_lp.hpp's idx_cells). Same arguments and layouts as lp::attn_list, which is its plain reference.
 //
 // A work-group owns ONE token, one KV head (its 8 query heads) and, in split-K mode, a range of the LIST. The tile is one token (TQ = 1): every token has its own list, so no K load is shared between tokens. In
-// phase 1 the query heads are the columns of a 16 x 16 x 16 half product and the device refuses B operands with 8 and with 32 columns, so phases 1 and 2 compute 16 query columns, the 8 heads twice (columns 8..15 repeat
+// phase 1 the query heads are the columns of a 4 x 16 x 16 half product and the device refuses B operands with 8 and with 32 columns, so phases 1 and 2 compute 16 query columns, the 8 heads twice (columns 8..15 repeat
 // 0..7). In phase 3 the query heads are the rows of P, so phase 3 uses 8 x 16 x 16 products on rows 0..7 only (the A operand and the accumulators have 8 rows). Per block of BK = 128 list entries, 8 sub-groups:
-//   phase 1   S^T[entry][query] = K[cells[entry]][:] . q[:]   a 16-entry group a sub-group. 16 cells that are consecutive (first and last differ by 15; the list is ascending and distinct) are loaded in place;
-//             others are gathered into local memory first (16 rows of 256 halves; a lane copies one row, 16 halves a load: copies of single values made a launch about 4 times slower).
+//   phase 1   S^T[entry][query] = K[cells[entry]][:] . q[:]   a 16-entry group a sub-group, as four products of 4 rows. 4 cells that are consecutive (the list is ascending and distinct, so first and last differ
+//             by 3; every picked block is) are loaded in place, without a copy. Others (the token's last 1 to 3 cells, and lists that are not made of blocks) are staged in the sub-group's tile of phase 3, half a row
+//             at a time. Keys::GATHER is the kernel of before, kept as the reference: 16 rows a product, in place when all 16 cells are consecutive, else copied into 8 KiB of local memory a sub-group first. A score
+//             is the same sum of the same products in both, so the outputs are bit-equal; without the copies' 64 KiB two work-groups fit in the local memory of a core, which is most of what the change gains.
 //   phase 2   online softmax per query column, masked to the entries of this split (all of which are < cnt[t]).
-//   phase 3   O = alpha * O + P V for the 8 heads (rows 0..7 of P), the V rows of a 16-entry group in place or gathered, as in phase 1.
+//   phase 3   O = alpha * O + P V for the 8 heads (rows 0..7 of P), the V rows of a 16-entry group in place when its 16 cells are consecutive, else gathered into local memory (one load a lane).
 // The splits of a token depend on its own list alone (max(1, min(NSMAX, cnt / 512))), so a token's result does not depend on the other tokens of the batch. Q^T is packed into local memory by the work-group
 // itself (no pre-pass). The matrix operations are a policy: XMX (joint_matrix, the laptop's GPU) and Emu (the same element layouts in plain loops, for a device with no matrix engine: carl's OpenCL CPU
 // device). Everything else (lists, offsets, staging, softmax, rescale, splits, reduction) is the one source for both.
@@ -38,11 +40,15 @@ constexpr size_t o_mx = al(o_plo + sz_p), sz_cg = static_cast<size_t>(CG) * NQ *
 constexpr size_t o_sum = al(o_mx + sz_cg);
 constexpr size_t o_m = al(o_sum + sz_cg), o_l = al(o_m + NQ * 4), o_al = al(o_l + NQ * 4);
 constexpr size_t o_q = al(o_al + NQ * 4), sz_q = static_cast<size_t>(D) * NQ * 2;       // Q^T hi, then lo
-constexpr size_t o_kst = al(o_q + 2 * sz_q), sz_kst = static_cast<size_t>(16) * D * 2;  // a sub-group's gathered K rows
-constexpr size_t o_vst = al(o_kst + SGS * sz_kst), sz_vst = static_cast<size_t>(NN) * 256 * 2 > 1024 ? static_cast<size_t>(NN) * 512 : 1024; // gathered V tiles, and in turn the rescale tile
-constexpr size_t LOCAL = al(o_vst + SGS * sz_vst);
+constexpr size_t o_kst = al(o_q + 2 * sz_q), sz_kst = static_cast<size_t>(16) * D * 2;  // a sub-group's gathered K rows (Keys::GATHER only)
+constexpr size_t sz_vst = static_cast<size_t>(NN) * 256 * 2 > 1024 ? static_cast<size_t>(NN) * 512 : 1024; // gathered V tiles, and in turn the rescale tile and (Keys::BLOCKS) 4 staged half rows of K
+enum class Keys { BLOCKS, GATHER }; // how phase 1 reads the keys (above)
+constexpr size_t o_vst(Keys k) { return k == Keys::GATHER ? al(o_kst + SGS * sz_kst) : o_kst; }
+constexpr size_t local_bytes(Keys k) { return al(o_vst(k) + SGS * sz_vst); }
 static_assert(o_mx - o_s >= 16ull * D * 4, "output stage");
-static_assert(LOCAL <= 131072 - 4096, "local memory");
+static_assert(local_bytes(Keys::GATHER) <= 131072 - 4096, "local memory");
+static_assert(local_bytes(Keys::BLOCKS) < 65536, "two work-groups must fit in the local memory of a core");
+static_assert(sz_vst >= 4ull * (D / 2) * 2 && D % 32 == 0, "4 half rows of K fit a sub-group's tile");
 
 inline int splits(int len, int nsmax) { return sycl::max(1, sycl::min(nsmax, len / 512)); }
 
@@ -66,7 +72,7 @@ template <class U> inline auto GP(const U *p) { return sycl::address_space_cast<
 template <class U> inline auto LP(U *p) { return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(p); }
 
 // The matrix unit. A: 16 rows x 16 half, row-major with a row stride. Bp: a 16 x 16 half B operand whose memory is already packed (element (k, n) at (k / 2) * stride + 2n + (k & 1)). Br: a 16 x 16 half B
-// operand in row-major memory (element (k, n) at k * stride + n). C: the 16 x 16 fp32 accumulator. A8 and C8: the same with 8 rows (phase 3: the 8 query heads). Strides are in elements.
+// operand in row-major memory (element (k, n) at k * stride + n). C: the 16 x 16 fp32 accumulator. A8 and C8: the same with 8 rows (phase 3: the 8 query heads). A4 and C4: with 4 rows (phase 1: a block of 4 cells). Strides are in elements.
 struct Xmx {
     static constexpr bool LARGE_GRF = true;
     using A = mxe::joint_matrix<sycl::sub_group, half, mxe::use::a, 16, 16, mxe::layout::row_major>;
@@ -75,9 +81,14 @@ struct Xmx {
     using C = mxe::joint_matrix<sycl::sub_group, float, mxe::use::accumulator, 16, 16>;
     using A8 = mxe::joint_matrix<sycl::sub_group, half, mxe::use::a, 8, 16, mxe::layout::row_major>;
     using C8 = mxe::joint_matrix<sycl::sub_group, float, mxe::use::accumulator, 8, 16>;
+    using A4 = mxe::joint_matrix<sycl::sub_group, half, mxe::use::a, 4, 16, mxe::layout::row_major>;
+    using C4 = mxe::joint_matrix<sycl::sub_group, float, mxe::use::accumulator, 4, 16>;
     static void zero(sycl::sub_group sg, C &c) { mxe::joint_matrix_fill(sg, c, 0.0f); }
     static void zero(sycl::sub_group sg, C8 &c) { mxe::joint_matrix_fill(sg, c, 0.0f); }
+    static void zero(sycl::sub_group sg, C4 &c) { mxe::joint_matrix_fill(sg, c, 0.0f); }
     static void a_global(sycl::sub_group sg, A &a, const half *p, int st) { mxe::joint_matrix_load(sg, a, GP(p), st); }
+    static void a_global(sycl::sub_group sg, A4 &a, const half *p, int st) { mxe::joint_matrix_load(sg, a, GP(p), st); }
+    static void a_local(sycl::sub_group sg, A4 &a, const half *p, int st) { mxe::joint_matrix_load(sg, a, LP(const_cast<half *>(p)), st); }
     static void a_local(sycl::sub_group sg, A &a, const half *p, int st) { mxe::joint_matrix_load(sg, a, LP(const_cast<half *>(p)), st); }
     static void a_local(sycl::sub_group sg, A8 &a, const half *p, int st) { mxe::joint_matrix_load(sg, a, LP(const_cast<half *>(p)), st); }
     static void bp_local(sycl::sub_group sg, Bp &b, const half *p, int st) { mxe::joint_matrix_load(sg, b, LP(const_cast<half *>(p)), st); }
@@ -85,6 +96,8 @@ struct Xmx {
     static void br_local(sycl::sub_group sg, Br &b, const half *p, int st) { mxe::joint_matrix_load(sg, b, LP(const_cast<half *>(p)), st); }
     template <class B> static void mad(sycl::sub_group sg, C &c, const A &a, const B &b) { mxe::joint_matrix_mad(sg, c, a, b, c); }
     template <class B> static void mad(sycl::sub_group sg, C8 &c, const A8 &a, const B &b) { mxe::joint_matrix_mad(sg, c, a, b, c); }
+    template <class B> static void mad(sycl::sub_group sg, C4 &c, const A4 &a, const B &b) { mxe::joint_matrix_mad(sg, c, a, b, c); }
+    static void store(sycl::sub_group sg, C4 &c, float *p, int st) { mxe::joint_matrix_store(sg, c, LP(p), st, mxe::layout::row_major); }
     static void store(sycl::sub_group sg, C &c, float *p, int st) { mxe::joint_matrix_store(sg, c, LP(p), st, mxe::layout::row_major); }
     static void store(sycl::sub_group sg, C8 &c, float *p, int st) { mxe::joint_matrix_store(sg, c, LP(p), st, mxe::layout::row_major); }
     static void load(sycl::sub_group sg, C &c, float *p, int st) { mxe::joint_matrix_load(sg, c, LP(p), st, mxe::layout::row_major); }
@@ -100,6 +113,17 @@ struct Emu {
     struct C { float v[16]; };
     struct A8 { const half *p; int st; };
     struct C8 { float v[8]; };
+    struct A4 { const half *p; int st; };
+    struct C4 { float v[4]; };
+    static void zero(sycl::sub_group, C4 &c) { for (int i = 0; i < 4; i++) c.v[i] = 0.0f; }
+    static void a_global(sycl::sub_group, A4 &a, const half *p, int st) { a = {p, st}; }
+    static void a_local(sycl::sub_group, A4 &a, const half *p, int st) { a = {p, st}; }
+    static void mad(sycl::sub_group sg, C4 &c, const A4 &a, const Bp &b) {
+        const int n = static_cast<int>(sg.get_local_linear_id());
+        for (int i = 0; i < 4; i++)
+            for (int k = 0; k < 16; k++) c.v[i] += static_cast<float>(a.p[i * a.st + k]) * static_cast<float>(b.p[(k / 2) * b.st + 2 * n + (k & 1)]);
+    }
+    static void store(sycl::sub_group sg, C4 &c, float *p, int st) { for (int i = 0; i < 4; i++) p[i * st + sg.get_local_linear_id()] = c.v[i]; }
     static void zero(sycl::sub_group, C &c) { for (int i = 0; i < 16; i++) c.v[i] = 0.0f; }
     static void zero(sycl::sub_group, C8 &c) { for (int i = 0; i < 8; i++) c.v[i] = 0.0f; }
     static void a_global(sycl::sub_group, A &a, const half *p, int st) { a = {p, st}; }
@@ -134,11 +158,11 @@ inline size_t ws_floats(int n, int kv_heads, int nsmax) { return nsmax > 1 ? sta
 // The most splits a token of a model with lists of at most max_cells entries can have.
 inline int nsplit_max(int max_cells) { return max_cells / 512 < 1 ? 1 : max_cells / 512 > NSMAX ? NSMAX : max_cells / 512; }
 
-template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, const half *kk, const half *kv, const int *cells, const int *cnt, float *out, float *ws, int n, int kv_heads, int n_ctx, int max_cells,
+template <class M, Keys KEYS> inline void attn_tokens(sycl::queue &q, const float *qv, const half *kk, const half *kv, const int *cells, const int *cnt, float *out, float *ws, int n, int kv_heads, int n_ctx, int max_cells,
                                            int nsmax) {
     const size_t groups = static_cast<size_t>(n) * kv_heads * nsmax;
     q.submit([&](sycl::handler &h) {
-        sycl::local_accessor<uint8_t, 1> lm(LOCAL, h);
+        sycl::local_accessor<uint8_t, 1> lm(local_bytes(KEYS), h);
         const auto kernel = [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             sycl::sub_group sg = it.get_sub_group();
             const int tid = static_cast<int>(it.get_local_id(0)), sgi = tid / 16, lane = tid % 16;
@@ -160,7 +184,8 @@ template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, cons
             float *mxs = reinterpret_cast<float *>(base + o_mx), *sums = reinterpret_cast<float *>(base + o_sum);
             float *mrun = reinterpret_cast<float *>(base + o_m), *lrun = reinterpret_cast<float *>(base + o_l), *alph = reinterpret_cast<float *>(base + o_al);
             half *Qh = reinterpret_cast<half *>(base + o_q), *Ql = Qh + D * NQ;
-            half *kst = reinterpret_cast<half *>(base + o_kst + static_cast<size_t>(sgi) * sz_kst), *vst = reinterpret_cast<half *>(base + o_vst + static_cast<size_t>(sgi) * sz_vst);
+            [[maybe_unused]] half *kst = reinterpret_cast<half *>(base + o_kst + static_cast<size_t>(sgi) * sz_kst); // Keys::GATHER only: Keys::BLOCKS has no such memory
+            half *vst = reinterpret_cast<half *>(base + o_vst(KEYS) + static_cast<size_t>(sgi) * sz_vst);
             float *rst = reinterpret_cast<float *>(vst);
 
             for (int idx = tid; idx < D * NQ; idx += T) { // Q^T hi / lo, packed for the B operand of phase 1: query column j is head j % 8 (columns 8..15 repeat 0..7)
@@ -188,33 +213,93 @@ template <class M> inline void attn_tokens(sycl::queue &q, const float *qv, cons
                 for (int u = sgi; u < GR; u += SGS) {
                     const int j0 = cb + u * 16;
                     if (j0 >= c_end) continue;
-                    const bool run = j0 + 16 <= len && cl[j0 + 15] - cl[j0] == 15; // 16 consecutive cells
-                    if (!run) { // lane r copies row r, 16 halves (8 words) a load; a row past the list is zero. A deliberate word copy of half data: K and the local staging memory must be 4-byte aligned (USM allocations and the local accessor are)
-                        const bool live = j0 + lane < len; // key row
-                        int cell = 0;
-                        if (live) cell = cl[j0 + lane];
-                        const uint32_t *src = reinterpret_cast<const uint32_t *>(Kb + static_cast<size_t>(cell) * D);
-                        uint32_t *dst = reinterpret_cast<uint32_t *>(kst + lane * D);
-                        for (int w = 0; w < D / 16; w++) {
-                            sycl::vec<uint32_t, 8> x(0u);
-                            if (live) x.load(w, GP(src));
-                            x.store(w, LP(dst));
+                    if constexpr (KEYS == Keys::BLOCKS) {
+                        const int own = j0 + lane < len ? cl[j0 + lane] : -1; // the cell of this lane's entry
+                        int first[4]; // of each 4 entries: the first cell, and whether the 4 are consecutive cells of the list
+                        bool block[4];
+                        _Pragma("unroll") for (int i = 0; i < 4; i++) {
+                            first[i] = sycl::select_from_group(sg, own, i * 4);
+                            block[i] = sycl::select_from_group(sg, own, i * 4 + 3) - first[i] == 3;
                         }
-                        sycl::group_barrier(sg);
+                        float *Su = S + (u * 16) * NQ;
+                        if (block[0] && block[1] && block[2] && block[3]) {
+                            typename M::C4 cs[4];
+                            _Pragma("unroll") for (int i = 0; i < 4; i++) M::zero(sg, cs[i]);
+                            for (int ks = 0; ks < D / 16; ks++) {
+                                typename M::Bp bh, bl;
+                                M::bp_local(sg, bh, Qh + (ks * 8) * 2 * NQ, 2 * NQ);
+                                M::bp_local(sg, bl, Ql + (ks * 8) * 2 * NQ, 2 * NQ);
+                                typename M::A4 ka[4];
+                                _Pragma("unroll") for (int i = 0; i < 4; i++) M::a_global(sg, ka[i], Kb + static_cast<size_t>(first[i]) * D + ks * 16, D);
+                                _Pragma("unroll") for (int i = 0; i < 4; i++) {
+                                    M::mad(sg, cs[i], ka[i], bh);
+                                    M::mad(sg, cs[i], ka[i], bl);
+                                }
+                            }
+                            _Pragma("unroll") for (int i = 0; i < 4; i++) M::store(sg, cs[i], Su + i * 4 * NQ, NQ);
+                            continue;
+                        }
+                        for (int i = 0; i < 4 && j0 + i * 4 < len; i++) { // one product after the other; rows of S past the list stay unwritten or hold products of zero rows: phase 2 masks them
+                            const int at = sycl::select_from_group(sg, own, i * 4), row = lane / 4, cell = sycl::select_from_group(sg, own, i * 4 + row);
+                            const bool in = sycl::select_from_group(sg, own, i * 4 + 3) - at == 3;
+                            typename M::C4 cs;
+                            M::zero(sg, cs);
+                            for (int hd = 0; hd < 2; hd++) { // the halves of a row
+                                if (!in) { // lane r copies 32 halves (64 bytes, in two loads) of row r / 4; a row past the list is zero and is not read. A deliberate word copy of half data, as the gather's below
+                                    const bool live = cell >= 0;
+                                    const uint32_t *src = reinterpret_cast<const uint32_t *>(Kb + static_cast<size_t>(live ? cell : 0) * D + hd * (D / 2) + lane % 4 * (D / 8));
+                                    uint32_t *dst = reinterpret_cast<uint32_t *>(vst + row * (D / 2) + lane % 4 * (D / 8));
+                                    for (int w = 0; w < D / 128; w++) {
+                                        sycl::vec<uint32_t, 8> x(0u);
+                                        if (live) x.load(w, GP(src));
+                                        x.store(w, LP(dst));
+                                    }
+                                    sycl::group_barrier(sg);
+                                }
+                                for (int k = 0; k < D / 32; k++) {
+                                    const int ks = hd * (D / 32) + k;
+                                    typename M::A4 ka;
+                                    if (in) M::a_global(sg, ka, Kb + static_cast<size_t>(at) * D + ks * 16, D);
+                                    else M::a_local(sg, ka, vst + k * 16, D / 2);
+                                    typename M::Bp bh, bl;
+                                    M::bp_local(sg, bh, Qh + (ks * 8) * 2 * NQ, 2 * NQ);
+                                    M::bp_local(sg, bl, Ql + (ks * 8) * 2 * NQ, 2 * NQ);
+                                    M::mad(sg, cs, ka, bh);
+                                    M::mad(sg, cs, ka, bl);
+                                }
+                                sycl::group_barrier(sg); // the tile is used again
+                            }
+                            M::store(sg, cs, Su + i * 4 * NQ, NQ);
+                        }
+                    } else {
+                        const bool run = j0 + 16 <= len && cl[j0 + 15] - cl[j0] == 15; // 16 consecutive cells
+                        if (!run) { // lane r copies row r, 16 halves (8 words) a load; a row past the list is zero. A deliberate word copy of half data: K and the local staging memory must be 4-byte aligned (USM allocations and the local accessor are)
+                            const bool live = j0 + lane < len; // key row
+                            int cell = 0;
+                            if (live) cell = cl[j0 + lane];
+                            const uint32_t *src = reinterpret_cast<const uint32_t *>(Kb + static_cast<size_t>(cell) * D);
+                            uint32_t *dst = reinterpret_cast<uint32_t *>(kst + lane * D);
+                            for (int w = 0; w < D / 16; w++) {
+                                sycl::vec<uint32_t, 8> x(0u);
+                                if (live) x.load(w, GP(src));
+                                x.store(w, LP(dst));
+                            }
+                            sycl::group_barrier(sg);
+                        }
+                        typename M::C cs;
+                        M::zero(sg, cs);
+                        for (int ks = 0; ks < D / 16; ks++) {
+                            typename M::A ka;
+                            if (run) M::a_global(sg, ka, Kb + static_cast<size_t>(cl[j0]) * D + ks * 16, D);
+                            else M::a_local(sg, ka, kst + ks * 16, D);
+                            typename M::Bp bh, bl;
+                            M::bp_local(sg, bh, Qh + (ks * 8) * 2 * NQ, 2 * NQ);
+                            M::bp_local(sg, bl, Ql + (ks * 8) * 2 * NQ, 2 * NQ);
+                            M::mad(sg, cs, ka, bh);
+                            M::mad(sg, cs, ka, bl);
+                        }
+                        M::store(sg, cs, S + (u * 16) * NQ, NQ);
                     }
-                    typename M::C cs;
-                    M::zero(sg, cs);
-                    for (int ks = 0; ks < D / 16; ks++) {
-                        typename M::A ka;
-                        if (run) M::a_global(sg, ka, Kb + static_cast<size_t>(cl[j0]) * D + ks * 16, D);
-                        else M::a_local(sg, ka, kst + ks * 16, D);
-                        typename M::Bp bh, bl;
-                        M::bp_local(sg, bh, Qh + (ks * 8) * 2 * NQ, 2 * NQ);
-                        M::bp_local(sg, bl, Ql + (ks * 8) * 2 * NQ, 2 * NQ);
-                        M::mad(sg, cs, ka, bh);
-                        M::mad(sg, cs, ka, bl);
-                    }
-                    M::store(sg, cs, S + (u * 16) * NQ, NQ);
                 }
                 sycl::group_barrier(it.get_group());
                 // ---- phase 2

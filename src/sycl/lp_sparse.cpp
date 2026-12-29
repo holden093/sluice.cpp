@@ -71,6 +71,14 @@ static bool score_mx() {
     return score_mx_set < 0 ? env : score_mx_set != 0;
 }
 
+static int flash_gather_set = -1; // lp_flash_gather_set's choice; -1: the variable's
+int lp_flash_gather_from(const char *v) { return v && v[0] == '1' && v[1] == 0; }
+void lp_flash_gather_set(int on) { flash_gather_set = on != 0; }
+static bool flash_gather() {
+    static const bool env = lp_flash_gather_from(getenv("SLUICE_LP_FLASH_GATHER"));
+    return flash_gather_set < 0 ? env : flash_gather_set != 0;
+}
+
 void lp_sparse_attn(lp_scratch *s, const lp_args *a) {
     const int n = a->n, H = a->idx_heads, D = a->idx_dim, C = a->compress, K = a->top_blocks;
     if (D != 128 || a->head_dim != 256 || a->heads != 8 * a->kv_heads || K != s->K || C != s->C)
@@ -100,8 +108,8 @@ void lp_sparse_attn(lp_scratch *s, const lp_args *a) {
                             a->kv_heads, a->n_ctx, s->max_cells);
             sk_lp_stage("lp_attn_list");
         } else
-            sk_lp_attn_flash(a->q + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, a->kv_k, a->kv_v, s->cells, s->cnt, a->out + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, nt,
-                            a->kv_heads, a->n_ctx, s->max_cells, s->ws);
+            (flash_gather() ? sk_lp_attn_flash_gather : sk_lp_attn_flash)(a->q + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, a->kv_k, a->kv_v, s->cells, s->cnt, a->out + (size_t)t0 * (size_t)a->heads * (size_t)a->head_dim, nt,
+                                                                          a->kv_heads, a->n_ctx, s->max_cells, s->ws);
         if (a->on_chunk || a->dump_idx || a->dump_scores) {
             sk_wait();
             if (a->on_chunk) a->on_chunk(a->ctx, t0, nt, s->blocks, s->count, s->cells, s->cnt, s->scores, ld, s->max_cells);

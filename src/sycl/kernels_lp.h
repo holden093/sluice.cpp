@@ -20,6 +20,11 @@ void sk_lp_idx_cells(const int *blocks, const int *count, int *cells, int *cnt, 
 void sk_lp_attn_list(const float *q, const uint16_t *kk, const uint16_t *vv, const int *cells, const int *cnt, float *out, int n, int kv_heads, int n_ctx, int max_cells);
 // The same attention as sk_lp_attn_list (same arguments, same layouts) by the flash-style kernel of kernels_lp_flash.hpp, with the split-K partials in ws; no wait.
 void sk_lp_attn_flash(const float *q, const uint16_t *kk, const uint16_t *vv, const int *cells, const int *cnt, float *out, int n, int kv_heads, int n_ctx, int max_cells, float *ws);
+// The kernel of before (the same arguments; bit-equal outputs): phase 1 copies the keys of 16 cells that are not consecutive into local memory instead of loading each block of 4 in place. The reference of the kernel
+// above and SLUICE_LP_FLASH_GATHER=1.
+void sk_lp_attn_flash_gather(const float *q, const uint16_t *kk, const uint16_t *vv, const int *cells, const int *cnt, float *out, int n, int kv_heads, int n_ctx, int max_cells, float *ws);
+// For tests: the launches of sk_lp_attn_flash (0) or of sk_lp_attn_flash_gather (1) so far in this process. Their outputs are bit-equal, so only this tells which one ran.
+unsigned long sk_lp_flash_launches(int gather);
 // The bytes of ws for calls of up to n tokens (0 when a list of max_cells entries is never split); ws is device memory of the caller.
 size_t sk_lp_attn_ws_bytes(int n, int kv_heads, int max_cells);
 #ifdef __cplusplus

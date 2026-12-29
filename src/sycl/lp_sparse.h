@@ -7,7 +7,7 @@
 //   2. the rotation of the first n_rot values of each head by the token's rope table (sk_lp_idx_rope), in place;
 //   3. in chunks of tokens (the score buffer is chunk * nb * 4 bytes: 164 MB per layer for a whole 8,192-token batch at 5,000 blocks, so the chunk is what a byte budget allows):
 //      block scores (sk_lp_idx_score_mx, or sk_lp_idx_score with SLUICE_LP_SCORE_MX=0), the K best blocks of every token with ties by block id (sk_lp_idx_topk), their cells and the token's own incomplete block (sk_lp_idx_cells),
-//      and the attention of each token over exactly that list (sk_lp_attn_list; one token a work-group: a token's result does not depend on the other tokens of the batch).
+//      and the attention of each token over exactly that list (sk_lp_attn_flash; one token a work-group: a token's result does not depend on the other tokens of the batch).
 // A token that sees no more blocks than the budget gets all of them (the dense case of the top-k): its list is every cell up to itself, and it takes the same path.
 #ifndef SLUICE_LP_SPARSE_H
 #define SLUICE_LP_SPARSE_H
@@ -50,6 +50,11 @@ typedef struct {
 // lp_score_mx_set (tests: both kernels in one process) overrides the variable: 1 the matrix kernel, 0 the plain one. lp_score_mx_from is the rule for a value of the variable (NULL: unset).
 int lp_score_mx_from(const char *value);
 void lp_score_mx_set(int on);
+
+// The kernel of the list attention: each block of 4 keys loaded in place (sk_lp_attn_flash) by default, the kernel of before (sk_lp_attn_flash_gather, bit-equal outputs) with SLUICE_LP_FLASH_GATHER=1 (only the exact
+// value 1; read once, at the first batch). lp_flash_gather_set (tests) overrides the variable: 1 the kernel of before, 0 the default one. lp_flash_gather_from is the rule for a value of the variable (NULL: unset).
+int lp_flash_gather_from(const char *value);
+void lp_flash_gather_set(int on);
 
 // Enqueues the sequence on the kernel queue (waits only when a dump is asked for). Dies on dimensions the kernels do not handle (idx_dim 128, head_dim 256, heads = 8 * kv_heads, K <= 512).
 void lp_sparse_attn(lp_scratch *s, const lp_args *a);

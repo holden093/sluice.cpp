@@ -91,3 +91,83 @@ The desktop column gives the CPU seconds a minute of all other programs during t
 All runs of one file and prompt gave the same text and the same drafts. The generation speed of the last run (13.19 tok/s) is far below its two neighbours; the cause was not looked for.
 
 In IQ3_S's long runs the load of the desktop was not the same in every arm: 16 to 21 seconds a minute before both changes, 8 to 22 with the new scoring, and 5 to 22 with both. In the one round with the same load in all three arms (round 3, 21 to 22), the speeds were 276, 360 and 378 tok/s.
+
+### The table that Results had for these runs
+
+This table stood in [Results](../../results.md#qwen4-35b-a3b-long-prompts-on-the-gpu) until 29 December 2026: medians and ranges of 3 runs unless it says otherwise. The quiet runs of antirez's file are from the series of 28 December above.
+
+| Prompt, model file, desktop | Before both changes | With the new scoring | With both | Prompt time with both | Generation with both |
+|---|---|---|---|---|---|
+| 128,559 tokens, DASLab IQ3_S, desktop app drawing | 276 tok/s (272 to 284) | 367 tok/s (360 to 386) | 386 tok/s (378 and 394, 2 runs) | 333 s | 24.0 tok/s (23.9 and 24.2) |
+| 128,559 tokens, DASLab IQ3_S, quiet | not measured | not measured | 400 tok/s (1 run) | 321 s | 25.1 tok/s |
+| 128,559 tokens, antirez Q4_K, desktop app drawing | not measured | 352 tok/s (351 to 357) | 375 tok/s (374 to 377) | 343 s | 15.0 tok/s (14.9 to 15.0) |
+| 128,559 tokens, antirez Q4_K, quiet | 301 tok/s (281 to 301) | 393 tok/s (389 to 394) | not measured | not measured | not measured |
+| 8,192 tokens, DASLab IQ3_S, desktop app drawing | not measured | 432 tok/s (431 to 434) | 452 tok/s (450 to 453) | 18.1 s | 26.0 tok/s (26.0 to 26.3) |
+| 8,192 tokens, antirez Q4_K, desktop app drawing | not measured | 422 tok/s (412 to 438) | 461 tok/s (458 to 461) | 17.8 s | 17.4 tok/s (13.2 to 17.5) |
+
+What it showed, with a desktop app drawing and ranges that do not overlap: both changes together read IQ3_S's 128,559-token prompt 40% faster, and the new scoring alone 33%. The short draft pass alone read the prompt 6% faster on antirez's file at 128,559 tokens, and 5% (IQ3_S) and 9% (antirez) at 8,192 tokens, all below the 15% noise rule; for IQ3_S at 128,559 tokens its ranges overlap, so no gain was claimed.
+
+**Correction.** Results also gave 12% more generation speed for both changes together on IQ3_S (21.5 to 24.0 tok/s). That is not shown: at equal desktop load the difference was 5.0%, below the 6% noise rule.
+
+## 29 December 2026: the attention without the copy, every run
+
+One program, two arms: before is `SLUICE_LP_FLASH_GATHER=1` (the attention copies the keys of most picked blocks first), after is the default. Both have the faster scoring and the short draft pass. Three interleaved pairs (before and after, after and before, before and after) at 128,559 and 8,192 tokens, and three runs of the default at 20,000. Warm pass first in every run, greedy sampling, drafting on (the default), AC power, 1-minute load 2.31 to 2.49 at each start, memory cap 20 GiB, a discarded warm-up run before the first run of each file (and again when the file changed back). `-c 131072` with `--cache-mib 10240` (IQ3_S) or `8192` (antirez) and 128 generated tokens for the longest prompt; `-c 20200` and `-c 8400` with `--cache-mib 12288` and 64 generated tokens for the others. The rows are in the order of the runs.
+
+The desktop column is as in the section above. Every run had the label "app drawing". No run was repeated and none failed. All runs of one file and prompt gave the same text and the same drafts.
+
+| Model file, prompt tokens | Round | Arm | Desktop | Prefill tok/s | Generation tok/s |
+|---|---|---|---|---|---|
+| DASLab IQ3_S, 128,559 | 1 | before | app drawing, 22.4 | 373.33 | 24.05 |
+| DASLab IQ3_S, 128,559 | 1 | after (default) | app drawing, 23.3 | 422.74 | 23.88 |
+| DASLab IQ3_S, 128,559 | 2 | after (default) | app drawing, 23.7 | 423.87 | 22.60 |
+| DASLab IQ3_S, 128,559 | 2 | before | app drawing, 22.2 | 370.66 | 23.84 |
+| DASLab IQ3_S, 128,559 | 3 | before | app drawing, 26.9 | 369.66 | 23.74 |
+| DASLab IQ3_S, 128,559 | 3 | after (default) | app drawing, 23.2 | 434.52 | 23.01 |
+| DASLab IQ3_S, 8,192 | 1 | before | app drawing, 21.0 | 439.52 | 25.97 |
+| DASLab IQ3_S, 8,192 | 1 | after (default) | app drawing, 20.9 | 523.82 | 26.57 |
+| DASLab IQ3_S, 8,192 | 2 | after (default) | app drawing, 20.8 | 524.89 | 26.82 |
+| DASLab IQ3_S, 8,192 | 2 | before | app drawing, 20.7 | 455.36 | 26.21 |
+| DASLab IQ3_S, 8,192 | 3 | before | app drawing, 20.7 | 453.64 | 26.07 |
+| DASLab IQ3_S, 8,192 | 3 | after (default) | app drawing, 20.7 | 525.18 | 26.63 |
+| antirez Q4_K, 128,559 | 1 | before | app drawing, 24.2 | 374.83 | 15.18 |
+| antirez Q4_K, 128,559 | 1 | after (default) | app drawing, 25.9 | 433.84 | 14.55 |
+| antirez Q4_K, 128,559 | 2 | after (default) | app drawing, 25.7 | 432.57 | 14.79 |
+| antirez Q4_K, 128,559 | 2 | before | app drawing, 24.2 | 377.44 | 15.02 |
+| antirez Q4_K, 128,559 | 3 | before | app drawing, 24.1 | 380.05 | 14.53 |
+| antirez Q4_K, 128,559 | 3 | after (default) | app drawing, 26.8 | 432.81 | 14.19 |
+| antirez Q4_K, 8,192 | 1 | before | app drawing, 22.4 | 440.13 | 17.58 |
+| antirez Q4_K, 8,192 | 1 | after (default) | app drawing, 22.6 | 509.41 | 17.70 |
+| antirez Q4_K, 8,192 | 2 | after (default) | app drawing, 22.9 | 501.27 | 17.67 |
+| antirez Q4_K, 8,192 | 2 | before | app drawing, 22.4 | 446.72 | 17.66 |
+| antirez Q4_K, 8,192 | 3 | before | app drawing, 22.3 | 447.68 | 17.56 |
+| antirez Q4_K, 8,192 | 3 | after (default) | app drawing, 23.1 | 515.51 | 17.68 |
+| antirez Q4_K, 20,000 | 1 | after (default) | app drawing, 25.0 | 461.79 | 16.07 |
+| antirez Q4_K, 20,000 | 2 | after (default) | app drawing, 23.8 | 529.34 | 15.63 |
+| antirez Q4_K, 20,000 | 3 | after (default) | app drawing, 24.0 | 537.62 | 15.96 |
+| DASLab IQ3_S, 20,000 | 1 | after (default) | app drawing, 20.5 | 518.10 | 22.99 |
+| DASLab IQ3_S, 20,000 | 2 | after (default) | app drawing, 20.3 | 520.02 | 23.35 |
+| DASLab IQ3_S, 20,000 | 3 | after (default) | app drawing, 20.4 | 518.19 | 23.34 |
+
+The first 20,000-token run of antirez's file (461.79 tok/s) is far below the other two; the cause was not looked for.
+
+**Where the time goes now.** One run of IQ3_S's 128,559-token prompt with the default, without drafting (`--draft-max 0`) and with `SLUICE_GPU_PROFILE=1`, the other conditions as above (desktop app drawing, 23.4): 442.88 tok/s, 289.9 s in the profiled batches. The profile runs the steps one at a time. Stages of 1.5 s or more:
+
+| Stage | Seconds | Share |
+|---|---|---|
+| `moe_experts` | 66.9 | 23.1% |
+| `deltanet` | 61.9 | 21.3% |
+| `lp_attn_tokens` | 57.6 | 19.9% |
+| `hc_mix` | 44.9 | 15.5% |
+| `lp_idx_topk` | 12.6 | 4.3% |
+| `moe_shared` | 8.8 | 3.0% |
+| `attn_qkv_idxq` | 8.2 | 2.8% |
+| `moe_route` | 6.0 | 2.1% |
+| `idx_keys` | 5.2 | 1.8% |
+| `lp_idx_score` | 5.0 | 1.7% |
+| `attn_out` | 4.2 | 1.4% |
+| `lp_attn_reduce` | 2.3 | 0.8% |
+| `layer_end` | 1.9 | 0.6% |
+| `ple` | 1.8 | 0.6% |
+| `batch_setup` | 1.7 | 0.6% |
+
+`lp_attn_tokens`, the attention over the picked blocks, took 105 to 107 s in the profiles of 27 December, before the three changes.

@@ -16,6 +16,7 @@ extern "C" {
 
 constexpr int FLASH_SLICE = 256; // tokens a launch of the flash list attention: bounds its split partials
 
+static unsigned long flash_launches[2]; // by kernel: the blocks in place, the gather
 static sk_lp_stage_fn lp_stage_fn = nullptr;
 static void *lp_stage_ctx = nullptr;
 
@@ -172,8 +173,8 @@ void sk_lp_attn_list(const float *q, const uint16_t *kk, const uint16_t *vv, con
 size_t sk_lp_attn_ws_bytes(int n, int kv_heads, int max_cells) {
     return lp::flash::ws_floats(n < FLASH_SLICE ? n : FLASH_SLICE, kv_heads, lp::flash::nsplit_max(max_cells)) * sizeof(float);
 }
-void sk_lp_attn_flash(const float *q, const uint16_t *kk, const uint16_t *vv, const int *cells, const int *cnt, float *out, int n, int kv_heads, int n_ctx, int max_cells, float *ws) {
-    sk_enter("sk_lp_attn_flash");
+unsigned long sk_lp_flash_launches(int gather) { return flash_launches[gather != 0]; }
+static void attn_flash(lp::flash::Keys keys, const float *q, const uint16_t *kk, const uint16_t *vv, const int *cells, const int *cnt, float *out, int n, int kv_heads, int n_ctx, int max_cells, float *ws) {
     sycl::queue &Q = sk_queue();
     namespace fl = lp::flash;
     using half = sycl::half;
@@ -189,13 +190,23 @@ void sk_lp_attn_flash(const float *q, const uint16_t *kk, const uint16_t *vv, co
         float *ot = out + (size_t)t0 * kv_heads * 8 * fl::D;
         const int *ct = cells + (size_t)t0 * max_cells;
         const half *k = reinterpret_cast<const half *>(kk), *v = reinterpret_cast<const half *>(vv);
-        if (xmx) fl::attn_tokens<fl::Xmx>(Q, qt, k, v, ct, cnt + t0, ot, ws, nt, kv_heads, n_ctx, max_cells, nsmax);
-        else fl::attn_tokens<fl::Emu>(Q, qt, k, v, ct, cnt + t0, ot, ws, nt, kv_heads, n_ctx, max_cells, nsmax);
+        const auto launch = keys == fl::Keys::GATHER ? (xmx ? fl::attn_tokens<fl::Xmx, fl::Keys::GATHER> : fl::attn_tokens<fl::Emu, fl::Keys::GATHER>)
+                                                     : (xmx ? fl::attn_tokens<fl::Xmx, fl::Keys::BLOCKS> : fl::attn_tokens<fl::Emu, fl::Keys::BLOCKS>);
+        launch(Q, qt, k, v, ct, cnt + t0, ot, ws, nt, kv_heads, n_ctx, max_cells, nsmax);
+        flash_launches[keys == fl::Keys::GATHER]++;
         sk_lp_stage("lp_attn_tokens");
         if (nsmax > 1) {
             fl::reduce(Q, ws, cnt + t0, ot, nt, kv_heads, nsmax);
             sk_lp_stage("lp_attn_reduce");
         }
     }
+}
+void sk_lp_attn_flash(const float *q, const uint16_t *kk, const uint16_t *vv, const int *cells, const int *cnt, float *out, int n, int kv_heads, int n_ctx, int max_cells, float *ws) {
+    sk_enter("sk_lp_attn_flash");
+    attn_flash(lp::flash::Keys::BLOCKS, q, kk, vv, cells, cnt, out, n, kv_heads, n_ctx, max_cells, ws);
+}
+void sk_lp_attn_flash_gather(const float *q, const uint16_t *kk, const uint16_t *vv, const int *cells, const int *cnt, float *out, int n, int kv_heads, int n_ctx, int max_cells, float *ws) {
+    sk_enter("sk_lp_attn_flash_gather");
+    attn_flash(lp::flash::Keys::GATHER, q, kk, vv, cells, cnt, out, n, kv_heads, n_ctx, max_cells, ws);
 }
 }

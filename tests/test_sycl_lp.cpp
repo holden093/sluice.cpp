@@ -9,6 +9,7 @@
 //   5. the scratch: a chunk never holds more tokens than its budget allows.
 // usage: test_sycl_lp [seed]
 //        test_sycl_lp switch matrix|plain   (the test starts itself this way: does the variable SLUICE_LP_SCORE_MX of this process select that block-score kernel?)
+//        test_sycl_lp flash blocks|gather   (the same for SLUICE_LP_FLASH_GATHER and the list attention's kernel)
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -271,7 +272,10 @@ static void check_run(const Data &s, const Run &r, int pos0, int n, const char *
 
 // 6. the flash-style list attention (sk_lp_attn_flash) on lists made here, against the plain list kernel and the host in double: every list length at the edges of the 16-cell matrix rows, the 128-cell blocks and
 // the 512-cell splits, scattered picked blocks (rows gathered), runs of consecutive cells (rows loaded in place) and single scattered cells. The keys grow with the cell index and the queries are large, so
-// the running maximum moves in every block (the rescale of the accumulator and of the sum) and the split-K partials differ by orders of magnitude.
+// the running maximum moves in every block (the rescale of the accumulator and of the sum) and the split-K partials differ by orders of magnitude. Both kernels (the blocks of 4 keys in place, and the gather, the
+// kernel of before) run every list in the batch and alone; their outputs must have the same bits.
+typedef void (*flash_fn)(const float *, const uint16_t *, const uint16_t *, const int *, const int *, float *, int, int, int, int, float *);
+static const struct { const char *name; flash_fn fn; } flash_kernels[2] = {{"blocks in place", sk_lp_attn_flash}, {"gather", sk_lp_attn_flash_gather}};
 static void flash_section() {
     Dims d;
     d.HK = 2; d.NH = 16;
@@ -292,7 +296,7 @@ static void flash_section() {
     const int n = (int)(sizeof lens / sizeof *lens) * 3;
     s.q.resize((size_t)n * d.NH * d.HD);
     for (auto &x : s.q) x = rndf(3.0f);
-    float *q = sh<float>(s.q.size()), *flash = sh<float>(s.q.size()), *plain = sh<float>(s.q.size());
+    float *q = sh<float>(s.q.size()), *both[2] = {sh<float>(s.q.size()), sh<float>(s.q.size())}, *plain = sh<float>(s.q.size());
     int *cells = sh<int>((size_t)n * max_cells), *cnt = sh<int>((size_t)n);
     memcpy(q, s.q.data(), s.q.size() * 4);
     std::vector<std::vector<int>> lists((size_t)n);
@@ -316,45 +320,159 @@ static void flash_section() {
         for (int i = 0; i < max_cells; i++) cells[(size_t)t * max_cells + i] = i < cnt[t] ? l[(size_t)i] : -123456789; // past the list: never to be read
     }
     float *ws = sh<float>(sk_lp_attn_ws_bytes(n, d.HK, max_cells) / 4);
-    sk_lp_attn_flash(q, s.kk, s.vv, cells, cnt, flash, n, d.HK, d.n_ctx, max_cells, ws);
     sk_lp_attn_list(q, s.kk, s.vv, cells, cnt, plain, n, d.HK, d.n_ctx, max_cells);
-    sk_wait();
-    double worst_host = 0, worst_plain = 0;
-    int bad = 0;
-    for (int t = 0; t < n; t++) {
-        // the host reference reads the queries of position t of s.q
-        const std::vector<double> ref = ref_attn(s, t, lists[(size_t)t]);
-        double mh = 0, mp = 0;
-        for (int head = 0; head < d.NH; head++) { // per head: a head's output is judged against its own largest value
-            double mx = 0, dh = 0, dp = 0;
-            for (int i = 0; i < d.HD; i++) {
-                const size_t k = (size_t)head * d.HD + i, at = (size_t)t * d.NH * d.HD + k;
-                mx = std::max(mx, std::fabs(ref[k]));
-                dh = std::max(dh, std::fabs(ref[k] - flash[at]));
-                dp = std::max(dp, (double)std::fabs(plain[at] - flash[at]));
-            }
-            mh = std::max(mh, dh / mx);
-            mp = std::max(mp, dp / mx);
-        }
-        worst_host = std::max(worst_host, mh);
-        worst_plain = std::max(worst_plain, mp);
-        if (!(mh <= 1e-5 && mp <= 1e-5) && bad++ < 8)
-            CHECK(false, "flash: list %d (%d cells, kind %d): %.3e from the host, %.3e from the plain list kernel", t, cnt[t], t % 3, mh, mp);
-        else if (!(mh <= 1e-5 && mp <= 1e-5)) fails++;
-    }
-    printf("flash list attention: %d lists of 1 to 2051 cells: worst deviation %.3e from the host, %.3e from the plain list kernel (per head, limit 1e-5); %d over the limit\n", n, worst_host, worst_plain, bad);
-    // bit-equal alone and in a batch (the split of a token depends on its own list only)
-    float *one = sh<float>((size_t)d.NH * d.HD);
-    int diff = 0;
-    for (int t = 0; t < n; t += 5) {
-        sk_lp_attn_flash(q + (size_t)t * d.NH * d.HD, s.kk, s.vv, cells + (size_t)t * max_cells, cnt + t, one, 1, d.HK, d.n_ctx, max_cells, ws);
+    const size_t vals = (size_t)d.NH * d.HD;
+    float *one = sh<float>(vals);
+    for (int k = 0; k < 2; k++) {
+        const char *name = flash_kernels[k].name;
+        const float *flash = both[k];
+        flash_kernels[k].fn(q, s.kk, s.vv, cells, cnt, both[k], n, d.HK, d.n_ctx, max_cells, ws);
         sk_wait();
-        diff += memcmp(one, flash + (size_t)t * d.NH * d.HD, (size_t)d.NH * d.HD * 4) != 0;
+        double worst_host = 0, worst_plain = 0;
+        int bad = 0;
+        for (int t = 0; t < n; t++) {
+            // the host reference reads the queries of position t of s.q
+            const std::vector<double> ref = ref_attn(s, t, lists[(size_t)t]);
+            double mh = 0, mp = 0;
+            for (int head = 0; head < d.NH; head++) { // per head: a head's output is judged against its own largest value
+                double mx = 0, dh = 0, dp = 0;
+                for (int i = 0; i < d.HD; i++) {
+                    const size_t j = (size_t)head * d.HD + i, at = (size_t)t * vals + j;
+                    mx = std::max(mx, std::fabs(ref[j]));
+                    dh = std::max(dh, std::fabs(ref[j] - flash[at]));
+                    dp = std::max(dp, (double)std::fabs(plain[at] - flash[at]));
+                }
+                mh = std::max(mh, dh / mx);
+                mp = std::max(mp, dp / mx);
+            }
+            worst_host = std::max(worst_host, mh);
+            worst_plain = std::max(worst_plain, mp);
+            if (!(mh <= 1e-5 && mp <= 1e-5) && bad++ < 8)
+                CHECK(false, "flash, %s: list %d (%d cells, kind %d): %.3e from the host, %.3e from the plain list kernel", name, t, cnt[t], t % 3, mh, mp);
+            else if (!(mh <= 1e-5 && mp <= 1e-5)) fails++;
+        }
+        printf("flash list attention, %s: %d lists of 1 to 2051 cells: worst deviation %.3e from the host, %.3e from the plain list kernel (per head, limit 1e-5); %d over the limit\n", name, n, worst_host, worst_plain, bad);
+        // bit-equal alone and in a batch (the split of a token depends on its own list only)
+        int diff = 0;
+        for (int t = 0; t < n; t++) {
+            flash_kernels[k].fn(q + (size_t)t * vals, s.kk, s.vv, cells + (size_t)t * max_cells, cnt + t, one, 1, d.HK, d.n_ctx, max_cells, ws);
+            sk_wait();
+            diff += memcmp(one, flash + (size_t)t * vals, vals * 4) != 0;
+        }
+        CHECK(diff == 0, "flash, %s: %d tokens differ between alone and in the batch", name, diff);
+        printf("flash list attention, %s: %d of the %d lists run alone differ in bits from the batch (must be 0)\n", name, diff, n);
     }
-    CHECK(diff == 0, "flash: %d tokens differ between alone and in the batch", diff);
-    printf("flash list attention: %d of the tokens run alone differ in bits from the batch (must be 0)\n", diff);
+    int differ = 0;
+    for (int t = 0; t < n; t++) differ += memcmp(both[0] + (size_t)t * vals, both[1] + (size_t)t * vals, vals * 4) != 0;
+    CHECK(differ == 0, "flash: %d of %d lists have other bits with the blocks in place than with the gather", differ, n);
+    printf("flash list attention: %d of %d lists have other bits with the blocks in place than with the gather (must be 0)\n", differ, n);
     sy_free(ws);
-    sy_free(q); sy_free(flash); sy_free(plain); sy_free(cells); sy_free(cnt); sy_free(one); sy_free(s.kk); sy_free(s.vv);
+    sy_free(q); sy_free(both[0]); sy_free(both[1]); sy_free(plain); sy_free(cells); sy_free(cnt); sy_free(one); sy_free(s.kk); sy_free(s.vv);
+}
+
+// 6b. the edges of the loading of the keys: lists made to cross each of them, in a context whose length is no multiple of 4 or 16. Every key and value that is not in the list is NaN (also the rows after the last
+// cell), so a row that is off by one, or a cell past the list, shows in the output; both kernels, against the host and bit for bit against each other.
+struct EdgeList { std::string name; std::vector<int> cells; };
+static void add_block(std::vector<int> &l, int first, int n) { for (int i = 0; i < n; i++) l.push_back(first + i); }
+static std::vector<EdgeList> edge_lists(int n_ctx) {
+    std::vector<EdgeList> v;
+    // groups of four blocks: how many of them follow each other. Between the runs one block is left out.
+    static const struct { const char *name; std::vector<int> runs; } kinds[] = {{"four neighbours", {4}}, {"two by two", {2, 2}}, {"no neighbours", {1}}, {"three and one", {3, 1}}, {"one and three", {1, 3}}, {"two between", {1, 2, 1}}};
+    for (const auto &k : kinds)
+        for (int blocks : {4, 32, 36, 64}) // one group; exactly a 128-entry block; one group more; two blocks
+            for (int tail = 0; tail < 4; tail++) {
+                EdgeList e{std::string(k.name) + ", " + std::to_string(blocks) + " blocks, tail " + std::to_string(tail), {}};
+                int b = 1, left = blocks;
+                for (size_t i = 0; left > 0; i = (i + 1) % k.runs.size()) {
+                    const int run = std::min(k.runs[i], left);
+                    add_block(e.cells, b * 4, run * 4);
+                    b += run + 1;
+                    left -= run;
+                }
+                add_block(e.cells, b * 4, tail);
+                v.push_back(e);
+            }
+    for (int blocks = 0; blocks < 8; blocks++) // a last group that is partial: 0 to 3 blocks in it (alone and after a whole group), and a tail; the shortest lists are the tail alone
+        for (int tail = 0; tail < 4; tail++) {
+            if (blocks + tail == 0) continue;
+            EdgeList e{"partial, " + std::to_string(blocks) + " blocks, tail " + std::to_string(tail), {}};
+            for (int b = 0; b < blocks; b++) add_block(e.cells, 8 + b * 12, 4);
+            add_block(e.cells, 200, tail);
+            v.push_back(e);
+        }
+    const int last = n_ctx / 4 * 4; // the first cell after the last whole block
+    for (int tail = 0; tail <= n_ctx - last; tail++) { // the last block of the context, then the cells after it, up to the context's last cell
+        EdgeList e{"the context's last block, tail " + std::to_string(tail), {}};
+        for (int b : {3, 40, 41}) add_block(e.cells, b * 4, 4);
+        add_block(e.cells, last - 4, 4);
+        add_block(e.cells, last, tail);
+        v.push_back(e);
+    }
+    add_block(v.emplace_back(EdgeList{"the last 16 cells of the context", {}}).cells, n_ctx - 16, 16);
+    add_block(v.emplace_back(EdgeList{"the last 5 cells of the context", {}}).cells, n_ctx - 5, 5);
+    { // four consecutive cells that do not start on a block, and single cells between them
+        EdgeList e{"runs of 4 off the blocks, single cells", {}};
+        for (int i = 0, c = 1; i < 40; i++) { const int n = i % 5 == 4 ? 1 : 4; add_block(e.cells, c, n); c += n + 2; }
+        v.push_back(e);
+    }
+    return v;
+}
+static void flash_edges() {
+    Data s;
+    Dims &d = s.d;
+    d.HK = 2; d.NH = 16; d.n_ctx = 1027;
+    const std::vector<EdgeList> lists = edge_lists(d.n_ctx);
+    const int n = (int)lists.size(), max_cells = 2051, guard = 32; // rows after the last cell of the last head
+    const size_t cellsn = (size_t)d.HK * d.n_ctx, vals = (size_t)d.NH * d.HD, rows = cellsn + guard;
+    std::vector<uint16_t> k0(rows * d.HD), v0(rows * d.HD);
+    for (auto &x : k0) x = f2h(rndf(1.0f));
+    for (auto &x : v0) x = f2h(rndf(1.0f));
+    s.kk = sh<uint16_t>(k0.size()); s.vv = sh<uint16_t>(v0.size());
+    s.q.resize((size_t)n * vals);
+    for (auto &x : s.q) x = rndf(3.0f);
+    float *q = sh<float>(vals), *out[2] = {sh<float>(vals), sh<float>(vals)}, *ws = sh<float>(sk_lp_attn_ws_bytes(1, d.HK, max_cells) / 4);
+    int *cells = sh<int>(max_cells), *cnt = sh<int>(1);
+    int over[2] = {0, 0}, differ = 0;
+    double worst = 0;
+    for (int t = 0; t < n; t++) {
+        const std::vector<int> &l = lists[(size_t)t].cells;
+        for (size_t i = 0; i < l.size(); i++) CHECK(l[i] >= 0 && l[i] < d.n_ctx && (i == 0 || l[i] > l[i - 1]), "flash edges, %s: entry %zu is cell %d", lists[(size_t)t].name.c_str(), i, l[i]);
+        for (size_t i = 0; i < k0.size(); i++) s.kk[i] = s.vv[i] = 0x7e00;
+        for (int kh = 0; kh < d.HK; kh++)
+            for (int c : l) {
+                const size_t row = ((size_t)kh * d.n_ctx + c) * d.HD;
+                memcpy(s.kk + row, &k0[row], (size_t)d.HD * 2);
+                for (int sl = 0; sl < d.HD / 32; sl++) { const size_t at = (((size_t)kh * (d.HD / 32) + sl) * d.n_ctx + c) * 32; memcpy(s.vv + at, &v0[at], 64); }
+            }
+        memcpy(q, s.q.data() + (size_t)t * vals, vals * 4);
+        for (int i = 0; i < max_cells; i++) cells[i] = i < (int)l.size() ? l[(size_t)i] : -123456789;
+        *cnt = (int)l.size();
+        const std::vector<double> ref = ref_attn(s, t, l);
+        for (int k = 0; k < 2; k++) {
+            flash_kernels[k].fn(q, s.kk, s.vv, cells, cnt, out[k], 1, d.HK, d.n_ctx, max_cells, ws);
+            sk_wait();
+            double m = 0;
+            for (int head = 0; head < d.NH; head++) {
+                double mx = 0, dh = 0;
+                bool nan = false;
+                for (int i = 0; i < d.HD; i++) {
+                    const size_t j = (size_t)head * d.HD + i;
+                    mx = std::max(mx, std::fabs(ref[j]));
+                    dh = std::max(dh, std::fabs(ref[j] - out[k][j]));
+                    nan |= out[k][j] != out[k][j];
+                }
+                m = std::max(m, nan ? INFINITY : dh / mx);
+            }
+            worst = std::max(worst, m);
+            if (!(m <= 1e-5) && over[k]++ < 4) printf("  %s, %s: %.3e from the host\n", flash_kernels[k].name, lists[(size_t)t].name.c_str(), m);
+        }
+        const bool same = memcmp(out[0], out[1], vals * 4) == 0;
+        if (!same && differ++ < 4) printf("  %s: the two kernels have other bits\n", lists[(size_t)t].name.c_str());
+    }
+    for (int k = 0; k < 2; k++) CHECK(over[k] == 0, "flash edges, %s: %d of %d lists are more than 1e-5 from the host", flash_kernels[k].name, over[k], n);
+    CHECK(differ == 0, "flash edges: %d of %d lists have other bits with the blocks in place than with the gather", differ, n);
+    printf("flash edges: %d lists, all other keys and values NaN: worst deviation %.3e from the host (limit 1e-5), %d with other bits in the two kernels (must be 0)\n", n, worst, differ);
+    sy_free(s.kk); sy_free(s.vv); sy_free(q); sy_free(out[0]); sy_free(out[1]); sy_free(ws); sy_free(cells); sy_free(cnt);
 }
 
 // Sections 1 to 5, the stage hook, the poisoned keys and the ties, with the block-score kernel that is chosen at the call (which names it). Returns the picks of the whole-sequence run and of the K 512 run, so
@@ -733,6 +851,54 @@ static void score_bounds() {
     }
 }
 
+// 9b. the same for the list attention: K and V end at the end of a mapping, and lists end at the context's last cell with a tail of 1 to 3 cells and with a whole block. A load in place of the 4 rows of a tail's block
+// reads past the list; the scores of those rows are masked, so no output shows it.
+static void flash_bounds() {
+    if (!sy_queue().get_device().has(sycl::aspect::ext_oneapi_virtual_mem) || !sy_queue().get_device().is_gpu()) {
+        printf("flash bounds: NOT RUN: this device has no virtual memory reservations\n");
+        return;
+    }
+    const size_t gran = sycl::ext::oneapi::experimental::get_mem_granularity(sy_queue().get_device(), sy_queue().get_context());
+    constexpr int HK = 2, HD = 256, NH = 16, max_cells = 2051;
+    for (const auto &k : flash_kernels) {
+        int calls = 0;
+        try {
+            for (int n_ctx : {1024, 1025, 1026, 1027})
+                for (int blocks : {0, 1, 3, 4, 7}) { // whole blocks before the end; the tail is the context's last n_ctx % 4 cells
+                    std::vector<int> l;
+                    for (int b = 0; b < blocks; b++) add_block(l, b == blocks - 1 ? n_ctx / 4 * 4 - 4 : b * 8, 4);
+                    add_block(l, n_ctx / 4 * 4, n_ctx % 4);
+                    if (l.empty()) continue;
+                    const size_t kvn = (size_t)HK * n_ctx * HD, vals = (size_t)NH * HD;
+                    Guarded gk(kvn * 2, gran), gv(kvn * 2, gran);
+                    sy_queue().fill(gk.end<uint16_t>(), (uint16_t)0x3c00, kvn).wait(); // every key and value is 1: the output is 1
+                    sy_queue().fill(gv.end<uint16_t>(), (uint16_t)0x3c00, kvn).wait();
+                    float *q = sh<float>(vals), *out = sh<float>(vals), *ws = sh<float>(sk_lp_attn_ws_bytes(1, HK, max_cells) / 4);
+                    int *cells = sh<int>(max_cells), *cnt = sh<int>(1);
+                    for (size_t i = 0; i < vals; i++) q[i] = 0.25f;
+                    std::copy(l.begin(), l.end(), cells);
+                    *cnt = (int)l.size();
+                    k.fn(q, gk.end<uint16_t>(), gv.end<uint16_t>(), cells, cnt, out, 1, HK, n_ctx, max_cells, ws);
+                    for (int i = 0; i < 3; i++) { // as in score_bounds
+                        sk_queue().wait_and_throw();
+                        sk_queue().single_task([]() {});
+                    }
+                    sk_queue().wait_and_throw();
+                    long bad = 0;
+                    for (size_t i = 0; i < vals; i++) bad += !(std::fabs(out[i] - 1.0f) <= 1e-5f);
+                    CHECK(bad == 0, "flash bounds, %s: context %d, %zu cells: %ld wrong values", k.name, n_ctx, l.size(), bad);
+                    calls++;
+                    sy_free(q); sy_free(out); sy_free(ws); sy_free(cells); sy_free(cnt);
+                }
+        } catch (const std::exception &e) { // the device is gone: nothing else can run in this process
+            printf("FAIL line %d: flash bounds, %s: an access outside the arrays (%s)\nlp_sparse: %d checks FAILED\n", __LINE__, k.name, e.what(), fails + 1);
+            fflush(stdout);
+            _Exit(1);
+        }
+        printf("flash bounds, %s: %d calls with the keys and the values at the end of their mappings: no access outside them\n", k.name, calls);
+    }
+}
+
 // The two kernels on the same data through lp_sparse_attn: the same picks for every token; the scores are not the same bits (so the setter does select another kernel) but within 4e-6 of the row's largest.
 static void compare_kernels(const Run &a, const Run &b, const char *what) {
     long tokens = 0, differ = 0, values = 0, other_bits = 0;
@@ -788,15 +954,43 @@ static int switch_child(const char *expected) {
     printf("  switch child: %ld scores, %ld differ between the kernels; the variable's run differs from the plain kernel in %ld and from the matrix kernel in %ld; expected the %s kernel: %s\n", values, apart, from_plain, from_matrix, expected, ok ? "ok" : "NOT IT");
     return ok ? 0 : 1;
 }
-// Before the parent has a device queue and before any lp_score_mx_set. The variable of the caller is put back at the end.
-static void switch_section() {
-    const char *var = "SLUICE_LP_SCORE_MX", *was = getenv(var);
+// The same for SLUICE_LP_FLASH_GATHER and lp_flash_gather_set. The outputs of the two kernels are bit-equal, so the launches that kernels_lp.cpp counts tell which one ran.
+static int flash_switch_child(const char *expected) {
+    const int gather = !strcmp(expected, "gather");
+    if (!gather && strcmp(expected, "blocks")) { printf("flash switch: blocks or gather, not %s\n", expected); return 1; }
+    sy_queue(); // exits with 77 without a usable device
+    Dims d;
+    Data s;
+    const int N = 400, K = 8;
+    make(s, N, K);
+    lp_scratch *sc = lp_scratch_new(K, d.C, N / d.C + 1, (size_t)64 << 20, 1024, [](size_t n) { return (void *)sy_alloc_shared(n); }, [](void *p, size_t) { sy_free(p); }, d.HK);
+    bool ok = true;
+    std::vector<float> first;
+    for (int step = 0; step < 3; step++) { // the variable decides (no setter yet), then each kernel set
+        if (step) lp_flash_gather_set(step == 1);
+        const int want = step ? step == 1 : gather;
+        const unsigned long b0 = sk_lp_flash_launches(0), g0 = sk_lp_flash_launches(1);
+        const Run r = run(s, sc, 0, N);
+        const unsigned long b = sk_lp_flash_launches(0) - b0, g = sk_lp_flash_launches(1) - g0;
+        if (!step) first = r.out;
+        const bool same = r.out.size() == first.size() && memcmp(r.out.data(), first.data(), first.size() * 4) == 0, right = want ? g > 0 && b == 0 : b > 0 && g == 0;
+        printf("  flash switch child, %s: %lu launches with the blocks in place, %lu with the gather; expected the %s kernel: %s; outputs %s\n", step == 0 ? "the variable" : step == 1 ? "set to 1" : "set to 0", b, g, want ? "gather" : "blocks",
+               right ? "ok" : "NOT IT", same ? "bit-equal to the first run's" : "DIFFER from the first run's");
+        ok = ok && right && same;
+    }
+    lp_scratch_free(sc);
+    return ok ? 0 : 1;
+}
+// Before the parent has a device queue and before any setter. The variable of the caller is put back at the end.
+struct SwitchRow { const char *value, *expected; };
+static void switch_section(const char *var, const char *child, const std::vector<SwitchRow> &rows) {
+    const char *was = getenv(var);
     const std::string old = was ? was : "";
-    static const struct { const char *value, *expected; } rows[] = {{nullptr, "matrix"}, {"0", "plain"}, {"00", "matrix"}};
     for (const auto &r : rows) {
         if (r.value) setenv(var, r.value, 1); else unsetenv(var);
         const std::string name = r.value ? std::string("=") + r.value : " unset";
-        char prog[] = "test_sycl_lp", mode[] = "switch", expected[16];
+        char prog[] = "test_sycl_lp", mode[16], expected[16];
+        snprintf(mode, sizeof mode, "%s", child);
         snprintf(expected, sizeof expected, "%s", r.expected);
         char *args[] = {prog, mode, expected, nullptr};
         pid_t pid = 0, got = 0;
@@ -816,11 +1010,14 @@ static void switch_section() {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "switch")) return switch_child(argc > 2 ? argv[2] : "");
-    switch_section();
+    if (argc > 1 && !strcmp(argv[1], "flash")) return flash_switch_child(argc > 2 ? argv[2] : "");
+    switch_section("SLUICE_LP_SCORE_MX", "switch", {{nullptr, "matrix"}, {"0", "plain"}, {"00", "matrix"}});
+    switch_section("SLUICE_LP_FLASH_GATHER", "flash", {{nullptr, "blocks"}, {"1", "gather"}, {"0", "blocks"}, {"11", "blocks"}});
     if (argc > 1) rs ^= (uint64_t)atoll(argv[1]) * 0x9e3779b97f4a7c15ull;
     sy_queue();
     // the choice of the block-score kernel: SLUICE_LP_SCORE_MX, only the exact value 0 selects the plain one
     CHECK(lp_score_mx_from(nullptr) && lp_score_mx_from("") && lp_score_mx_from("1") && lp_score_mx_from("00") && lp_score_mx_from("no") && !lp_score_mx_from("0"), "SLUICE_LP_SCORE_MX: only the exact value 0 selects the plain kernel");
+    CHECK(!lp_flash_gather_from(nullptr) && !lp_flash_gather_from("") && !lp_flash_gather_from("0") && !lp_flash_gather_from("11") && !lp_flash_gather_from("yes") && lp_flash_gather_from("1"), "SLUICE_LP_FLASH_GATHER: only the exact value 1 selects the kernel of before");
     const uint64_t seed = rs;
     lp_score_mx_set(0);
     const Picks plain = sparse_sections("plain");
@@ -866,7 +1063,9 @@ int main(int argc, char **argv) {
         printf("big4 width: the indexer's heads are refused above max(2 * n_head * head_dim, DeltaNet channels)\n");
     }
     flash_section();
-    score_bounds(); // last: a fault here ends the device's context
+    flash_edges();
+    score_bounds(); // last, with flash_bounds: a fault here ends the device's context
+    flash_bounds();
     if (fails) { printf("lp_sparse: %d checks FAILED\n", fails); return 1; }
     printf("lp_sparse: PASS\n");
     return 0;
