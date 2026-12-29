@@ -290,7 +290,7 @@ This section is for a tarball you built yourself with `tools/package.sh` ([detai
 | `n-gram` (Qwen4 only) | Row lookups, row-cache hits, SSD reads, and prompt read-ahead batches used or dropped. |
 | `pool` | Thread-pool runs and worker busy percentage. |
 | `peak rss` | Highest process RSS in GiB. |
-| `draft` | Drafted tokens, accepted tokens, and acceptance rate (with `--draft-max`). |
+| `draft` | Drafted tokens, accepted tokens, drafting rounds, acceptance rate, and how many different experts the draft head used (with `--draft-max`). For Qwen4 on the GPU, only the drafting steps count towards the draft head's experts, not the prompt. |
 | `governor` | Memory governor target, cache size, shrinks, grows, and ticks (one-shot runs with `--mem-target-gib` only). |
 | `pools` | Slot limits of each expert-cache pool (`(all)` means every expert of those layers fits in RAM). |
 | `preload` | GiB and seconds preloaded from an expert-counts file. |

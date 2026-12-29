@@ -24,7 +24,8 @@ void gpu_decode_rows(struct model *m, const int *tokens, int n, int n_output);
 #define GPU_LOGIT_ROWS 8
 
 // Q4.9f-c-draft: one pass of qwen4exp's MTP head on the GPU (the default; SLUICE_Q4_MTP_GPU=0 switches it off), the arguments of model_q4_mtp_forward. Returns 1 when it ran (h_out, logits and m->mtp_past are the CPU head's), 0 when the CPU head must (no GPU,
-// the switch off, a context or weight type the GPU kernels do not take). The stub returns 0.
+// the switch off, a context or weight type the GPU kernels do not take). The stub returns 0. h_out NULL (with logits NULL) asks for the head's state only (its cells, indexer keys and position): the short pass; the caller then passes a buffer when 0 comes back,
+// because the CPU head writes h_out (mtp_catchup, model.c).
 int gpu_q4_mtp(struct model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits);
 
 // Imported regions so far and still live (SLUICE_TEST_MEM_TRACE, tools/soak.py); 0 and 0 without a GPU backend.

@@ -6,6 +6,11 @@
 // embedding row normed with enorm, the stream's row of h normed with its hnorm: 4 * n rows of 2 * D values in a->mtp_cat, a few KB of work), then on the GPU: eh_proj over the n * hc rows into the residual a->res,
 // the head layer through q4_layer_run (its KV slot, the indexer's keys by the GPU kernels as for any attention layer (Q4.10i), the MoE on the head's resident experts), and, for the logits, the head mixer on the last row and output.weight
 // (the whole matrix, or the rows of the reduced vocabulary). The head's expert weights are resident (map_shared, imported with the rest): no cache visit, no read. (Most bytes of a step are output.weight's, not the head's layer: docs/dev/gpu-backend.md.)
+// THE SHORT PASS (F2): a call with h_out NULL wants only the head's state after the tokens (mtp_catchup, model.c: the prompt's positions and the verified rows of a round, whose head output nobody reads).
+// It writes exactly what the full pass writes into the head's slot (the K and V cells, the raw and pooled indexer keys, idx_pooled) and advances mtp_past, with the full pass's kernels on the same inputs
+// (q4_head_cells), and skips the rest of the layer: the queries, the selection, the attention, the FFN side's mixer and the MoE. A call that asks for h_out runs the full layer, with or without logits.
+// SLUICE_Q4_MTP_FULL_CATCHUP=1 (exactly 1, read once) runs the full layer for h_out NULL too, as before F2: the reference the short pass is compared with. The head's experts are counted (m->head_used) only
+// by the passes that run its MoE.
 // A call the GPU cannot take (context past the dense attention's reach, a weight type without a kernel, a batch above the ubatch) returns 0 and the CPU head runs: both write the same slot and state.
 
 // tests only (gpu_sycl_q4_mtp_tap): a callback that sees the head's stages: "mtp_eh" (the residual [n][hc * D] after eh_proj), "mtp_layer" (after the head layer), "mtp_head_h" ([1][D], the head mixer's output) and
@@ -31,6 +36,10 @@ bool mtp_gpu_usable(const model *m) {
         if (w->t && !type_ok(w->t->type)) return false;
     if (expert_refusal(l->type_gate, l->type_up, l->type_down)) return false;
     return true;
+}
+bool mtp_full_catchup() {
+    static const bool full = getenv("SLUICE_Q4_MTP_FULL_CATCHUP") != nullptr && strcmp(getenv("SLUICE_Q4_MTP_FULL_CATCHUP"), "1") == 0;
+    return full;
 }
 int mtp_vocab_k(const model *m) {
     static int k = -1;
@@ -84,13 +93,30 @@ void mtp_vocab_session(const model *m, int pos0, MtpVocabGpu &mv) {
     if (!mv.v.current(m->n_vocab, m->mtp_epoch) || pos0 == 0) mv.v.reset(m->n_vocab, m->mtp_epoch);
 }
 
+// The short pass over the head's layer, a->res [n][hc][D] in: the first part of q4_layer_run (the attention side's mixer, the indexer's keys) and of q4_attention (K and V up to the write of the cells).
+void q4_head_cells(gpu *g, int n, int pos0) {
+    model *m = g->m;
+    Acts *a = &g->a;
+    const int il = m->head;
+    sk_layer = il; // the GPU failure and guard messages name it
+    const layer *l = &m->layers[il];
+    const slot_state *st = &m->slots[m->head_slot];
+    const Q4Run r = {g, il, n, nullptr, nullptr, nullptr, !getenv("SLUICE_HC_UNFUSED")};
+    if (g->q4_delay_iters > 0) sk_test_spin(reinterpret_cast<int *>(a->sh_g), g->q4_delay_iters); // tests only, as in q4_layer_run
+    q4_hc_mix(r, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, m->hc, a->res, a->mixed, a->inject);
+    if (l->idx_k.t) q4_idx_keys(g, il, st, a->mixed, n, pos0);
+    q4_attention(r, l, st, pos0, a->mixed, nullptr);
+}
+
 // 1 when the GPU ran the pass (h_out, logits and the head's position are the CPU path's), 0 when it cannot and the caller runs the CPU head.
+// h_out NULL (then logits is NULL too): the caller needs the head's state only, and the short pass runs (see the top of this file); 0 means the same as for a full pass.
 int q4_mtp_gpu(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
     gpu *g = m->gpu;
     if (!g || !m->hc || !m->mtp) return 0;
     const int hc = m->hc, D = m->n_embd, pos0 = m->mtp_past;
     const size_t row = (size_t)hc * (size_t)D;
     char why[300];
+    if (!h_out && logits) die("gpu: the MTP head's logits need its full pass");
     if (n < 1 || n > m->n_ubatch || pos0 + n > m->n_ctx || q4_over_budget(m, pos0, n, why, sizeof why)) return 0;
     if (!mtp_gpu_usable(m)) return 0;
     const layer *l = &m->layers[m->head];
@@ -124,10 +150,16 @@ int q4_mtp_gpu(model *m, const int *tokens, const float *h_in, int n, float *h_o
         q4_idx_range(m, &m->slots[m->head_slot], n, pos0, &first_new, &nb_total);
         q4_idx_rope_rows(g, first_new, nb_total);
     }
-    q4_layer_run(g, m->head, -1, n, pos0, 0, nullptr, nullptr, nullptr);
-    sk_wait();
-    mtp_tap("mtp_layer", a->res, n, (int)row);
-    memcpy(h_out, a->res, (size_t)n * row * sizeof(float));
+    if (!h_out && !mtp_full_catchup()) {
+        q4_head_cells(g, n, pos0);
+        sk_wait();
+    } else {
+        q4_layer_run(g, m->head, -1, n, pos0, 0, nullptr, nullptr, nullptr);
+        sk_wait();
+        mtp_tap("mtp_layer", a->res, n, (int)row);
+        std::vector<float> unread(h_out ? 0 : (size_t)n * row); // the reference pass does the work of before F2, the copy of the unread output included
+        memcpy(h_out ? h_out : unread.data(), a->res, (size_t)n * row * sizeof(float));
+    }
     if (logits) {
         const Q4Run rh = {g, -1, 1, nullptr, nullptr, nullptr, !getenv("SLUICE_HC_UNFUSED")};
         q4_hc_mix(rh, m->mtp_hc_norm, &m->mtp_hc_down, &m->mtp_hc_up, 0, a->res + (size_t)(n - 1) * row, a->mtp_hout, nullptr);

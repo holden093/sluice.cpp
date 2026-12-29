@@ -2591,9 +2591,13 @@ static const float *mtp_pending_h(const model *m) { return m->mtp_pending; }
 static void mtp_catchup(model *m, const int *tokens, const float *h_in, int n, const float *h_next) {
     // Accepted rows only reach here, after the caller rolled back the rest.
     m->mtp_past = m->n_past - n;
-    float *h_out = xaligned((size_t)n * (size_t)m->h_width * sizeof(float));
-    m->draft->forward(m, tokens, h_in, n, h_out, NULL);
-    free(h_out);
+    // Nobody reads the head's output for these rows. qwen4exp's head on the GPU takes h_out NULL for that and writes its cells and keys only (gpu_q4_mtp.inc); any other head, and a
+    // batch the GPU does not take, runs the full pass into a scratch buffer.
+    if (!(m->hc && m->gpu && gpu_q4_mtp(m, tokens, h_in, n, NULL, NULL))) {
+        float *h_out = xaligned((size_t)n * (size_t)m->h_width * sizeof(float));
+        m->draft->forward(m, tokens, h_in, n, h_out, NULL);
+        free(h_out);
+    }
     memcpy(m->mtp_pending, h_next, (size_t)m->h_width * sizeof(float));
 }
 

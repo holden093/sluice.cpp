@@ -764,6 +764,7 @@ void q4_deltanet(const Q4Run &r, const layer *l, const slot_state *st, const flo
 int q4_over_budget(const model *m, int pos0, int n, char *why, size_t cap);
 
 // The full-attention block (attn_full), dense (the indexer's sparse selection is a later step: batches here stay within the indexer's budget): x [n][D] -> out [n][D].
+// out NULL (the MTP head's short pass, gpu_q4_mtp.inc): only the K and V cells of the rows are written, by the same kernels on the same inputs; no query products, no selection, no attention.
 void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0, const float *x, float *out) {
     gpu *g = r.g;
     model *m = g->m;
@@ -775,12 +776,14 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     }
     // LP-B12/B3: with the sparse path on a batch with a token whose context holds more than idx_top_blocks blocks takes the sparse path (the selection and the list attention of lp_sparse.cpp); a batch
     // of dense tokens only keeps the dense kernel
-    const bool sparse = g->lp_on && l->idx_k.t && (pos0 + n) / m->idx_compress > m->idx_top_blocks;
-    In in = block_in(g, x, n, fmt_mask({&l->wq, &l->wk, &l->wv, sparse ? &l->idx_q : &l->wq}));
-    pack_in(in, n, {&l->wq, &l->wk, &l->wv}); // Q4.10k-d hook G2
-    mm(&l->wq, in, a->big1, n);
+    const bool cells_only = out == nullptr;
+    const bool sparse = !cells_only && g->lp_on && l->idx_k.t && (pos0 + n) / m->idx_compress > m->idx_top_blocks;
+    In in = block_in(g, x, n, cells_only ? fmt_mask({&l->wk, &l->wv}) : fmt_mask({&l->wq, &l->wk, &l->wv, sparse ? &l->idx_q : &l->wq}));
+    if (cells_only) pack_in(in, n, {&l->wk, &l->wv});
+    else pack_in(in, n, {&l->wq, &l->wk, &l->wv}); // Q4.10k-d hook G2
+    if (!cells_only) mm(&l->wq, in, a->big1, n);
     if (sparse) mm(&l->idx_q, in, a->big4, n); // the indexer's query heads [n][idx_heads][idx_dim] (big4 is free in an attention layer)
-    q4_tap(r, "at_qfull", a->big1, n, H * HD * 2);
+    if (!cells_only) q4_tap(r, "at_qfull", a->big1, n, H * HD * 2);
     mm(&l->wk, in, a->k, n);
     mm(&l->wv, in, a->v, n);
     q4_tap(r, "at_kraw", a->k, n, HK * HD);
@@ -789,12 +792,13 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
         sk_rms p = {};
         p.x = a->big1; p.y = a->big2; p.w = l->q_norm; p.n = HD; p.inner = H; p.x_outer = H * 2 * HD; p.x_inner = 2 * HD;
         p.y_outer = H * HD; p.y_inner = HD; p.rows = n * H; p.eps = m->rms_eps;
-        sk_rmsnorm(&p);
+        if (!cells_only) sk_rmsnorm(&p);
         sk_rms pk = rms_rows(a->k, a->k, l->k_norm, HD, m->rms_eps, n * HK);
         sk_rmsnorm(&pk);
     }
     sk_rope(a->big2, a->k, a->v, a->rope, st->kv_k, st->kv_v, n, H, HK, HD, m->n_rot, m->n_ctx, pos0);
     q4_prof_mark(g, "attn_qkv_idxq");
+    if (cells_only) return; // sk_rope also rotated the q rows of a->big2, which hold an earlier batch's values here: nothing reads them before the next pass writes them
     q4_tap(r, "at_q", a->big2, n, H * HD);
     q4_tap(r, "at_kv", nullptr, n, 0);
     if (sparse) {

@@ -4,6 +4,11 @@
 #   (b) the 8,192-token prompt and 48 generated tokens: every verify batch is sparse.
 # Each case runs undrafted (--draft-max 0) and at depth 1 (the default, named here): the greedy text must be byte-identical (the verify batch of a draft gives the same tokens as plain decodes),
 # the drafted run must have drafted (its --stats say so), and both must be the GPU's (tests/check_gpu_forward.py) with the sparse attention on the device.
+# F2, the head's short pass: where its output is not used (the prompt, the verified rows of a round) the MTP head writes its cells and indexer keys only and skips the rest of its layer;
+# SLUICE_Q4_MTP_FULL_CATCHUP=1 runs the whole layer there. Each prompt runs drafted with both passes and a prompt cache saved after the generation (it holds every slot's K, V and raw indexer keys, the
+# head's included, and the pending hidden state): the two files must be byte-equal, the texts and the drafted, accepted and rounds counts too, and the short pass must have used fewer head experts
+# (the statistics count those of the passes that run the head's MoE: equal counts mean that the short pass did not run). At 8,192 tokens three draft steps after each of 4 tokens (--dump-mtp:
+# logits and hidden state) must be byte-equal too: they read the pooled indexer keys, which the cache file does not hold.
 # Usage: tests/test_q4_gpu_draft_long.sh <model part 1 .gguf> <build dir> <oracle dir>. Skips (77) without the model or the oracle's p8k.ids.
 set -eu
 model=$1
@@ -24,6 +29,21 @@ run() { # name ids ctx depth
     "$build/sluice" -m "$model" --tokens "$work/$2.ids" -n 48 --temp 0 --ignore-eos --draft-max "$4" -b 512 -c "$3" --cache-mib 4096 --stats > "$work/$1.out" 2> "$work/$1.err" \
         || { tail -5 "$work/$1.err"; echo "q4_gpu_draft_long: FAIL (sluice $1)"; exit 1; }
 }
+passes() { # name ids ctx args...: the same run with the head's short pass (NAME-short) and with its full pass (NAME-full)
+    local name=$1 ids=$2 ctx=$3 p
+    shift 3
+    for p in short full; do
+        local sw=(-u SLUICE_Q4_MTP_FULL_CATCHUP)
+        [ $p = short ] || sw=(SLUICE_Q4_MTP_FULL_CATCHUP=1)
+        env "${sw[@]}" SLUICE_TEST_PCACHE_INTERVAL=2048 "$build/sluice" -m "$model" --tokens "$work/$ids.ids" --temp 0 --ignore-eos -b 512 -c "$ctx" --cache-mib 4096 --stats "${@//PASS/$p}" \
+            > "$work/$name-$p.out" 2> "$work/$name-$p.err" || { tail -5 "$work/$name-$p.err"; echo "q4_gpu_draft_long: FAIL (sluice $name-$p)"; exit 1; }
+        grep -q "^gpu         MTP head on the GPU" "$work/$name-$p.err" || { echo "q4_gpu_draft_long: FAIL ($name-$p: the head is not on the GPU)"; exit 1; }
+    done
+}
+drafts() { sed -n 's/^draft  *\([0-9]* drafted, [0-9]* accepted, [0-9]* rounds\).*/\1/p' "$1"; }
+experts() { sed -n 's/^draft .*, \([0-9]*\) head experts used.*/\1/p' "$1"; }
+bad=0
+no() { echo "q4_gpu_draft_long: FAIL ($1)"; bad=1; }
 for c in "p2030 2200" "p8192 8300"; do
     set -- $c
     run "$1-plain" "$1" "$2" 0
@@ -38,6 +58,19 @@ for c in "p2030 2200" "p8192 8300"; do
         python3 -I "$here/check_gpu_forward.py" "$work/$1-$r.err" > /dev/null || { echo "q4_gpu_draft_long: FAIL ($1 $r: not the GPU forward)"; exit 1; }
     done
     echo "q4_gpu_draft_long ($1): drafted $d, text identical ($(wc -c < "$work/$1-plain.out") bytes)"
+    passes "$1-state" "$1" "$2" -n 48 --draft-max 1 --prompt-cache "$work/$1-PASS.pc"
+    a=$work/$1-state-short b=$work/$1-state-full
+    cmp "$work/$1-short.pc" "$work/$1-full.pc" || no "$1: the prompt cache files of the head's short and full pass differ"
+    cmp "$a.out" "$b.out" || no "$1: the texts of the head's short and full pass differ"
+    [ -n "$(drafts "$a.err")" ] && [ "$(drafts "$a.err")" = "$(drafts "$b.err")" ] || no "$1: drafts of the short pass: $(drafts "$a.err"); of the full pass: $(drafts "$b.err")"
+    [ "$(experts "$a.err")" -lt "$(experts "$b.err")" ] || no "$1: the short pass is not short: $(experts "$a.err") head experts used, $(experts "$b.err") with the full pass"
+    echo "q4_gpu_draft_long ($1): head passes: cache files of $(stat -c %s "$work/$1-short.pc") bytes compared, $(drafts "$a.err"), head experts used $(experts "$a.err") (short) and $(experts "$b.err") (full)"
+    rm -f "$work/$1"-short.pc* "$work/$1"-full.pc*
 done
+passes p8192-steps p8192 8300 -n 4 --draft-max 0 --dump-mtp "$work/p8192-PASS.mtp"
+[ -s "$work/p8192-short.mtp" ] || no "p8192: no draft steps were dumped"
+cmp "$work/p8192-short.mtp" "$work/p8192-full.mtp" || no "p8192: the draft steps after the short and the full pass differ"
+rm -f "$work"/p8192-short.mtp "$work"/p8192-full.mtp
+[ "$bad" = 0 ] || exit 1
 clean_dumps "$build" "$work"
 echo "q4_gpu_draft_long: PASS"

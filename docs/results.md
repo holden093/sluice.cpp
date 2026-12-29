@@ -27,32 +27,40 @@ A cold first prompt in a fresh process is slower because sluice reads experts an
 
 ## Qwen4-35B-A3B: long prompts on the GPU
 
-Past 2,051 tokens, Qwen4 switches to GPU sparse attention: for each token, an indexer scores the blocks of the context and the attention reads only the best ones. Since 28 December 2026 these scores run on the GPU's matrix engine, which is what makes very long prompts faster.
+Past 2,051 tokens, Qwen4 switches to GPU sparse attention: for each token, an indexer scores the blocks of the context and the attention reads only the best ones. Two changes of 28 December 2026 make very long prompts faster, and both are on by default:
 
-Measured on 28 December 2026 with the default GPU build, one program with the new scoring switched off (before) and on (after, the default): batch size 2,048, BF16 n-gram table, depth-1 drafting (the default), greedy sampling, a warm cache, and a memory cap of 20 GiB for the program. The context was `-c 131072` for the long prompt and `-c 8400` for the short one. Where the table names no number of runs, it gives the median and the range of 3 interleaved pairs.
+- **The new scoring:** the scores of the blocks run on the GPU's matrix engine.
+- **The short draft pass:** while the prompt is read, the draft head computes only what later drafts need and skips the rest.
 
-| Model file and prompt length | `--cache-mib` | Prefill before | Prefill after | Prompt time after | Generation after |
+Measured on 28 and 29 December 2026 with the default GPU build: batch size 2,048, BF16 n-gram table, depth-1 drafting (the default), greedy sampling, AC power, a warm cache, and a memory cap of 20 GiB for the program. The context was `-c 131072` for the long prompt and `-c 8400` for the short one; `--cache-mib` was 10240 (IQ3_S) and 8192 (antirez) for the long prompt and 12288 for the short one. The changes were switched off one after the other in the same program, and the runs were interleaved.
+
+The desktop shares the processor and the GPU with sluice, so the table names its state. **Desktop app drawing** is how the laptop is used daily: other programs (mostly a chat program that redraws its window, in some runs a web browser, and the desktop's own display process) used 5 to 26 seconds of CPU time a minute. **Quiet** means below 5 seconds a minute. Compare only numbers with the same state.
+
+| Prompt, model file, desktop | Before both changes | With the new scoring | With both (today) | Prompt time today | Generation today |
 |---|---|---|---|---|---|
-| DASLab IQ3_S, 128,559 tokens, quiet desktop | 10240 | 294 and 300 tok/s (2 runs) | **382 tok/s** (1 run) | 336 s | 24.0 tok/s |
-| DASLab IQ3_S, 128,559 tokens, desktop in use | 10240 | 257 and 260 tok/s (2 runs) | 359 to 361 tok/s (3 runs) | 356 to 358 s | 23.3 to 23.6 tok/s |
-| antirez Q4_K, 128,559 tokens | 8192 | 301 tok/s (281 to 301) | **393 tok/s** (389 to 394) | 327 s | 15.2 tok/s (15.1 to 15.7) |
-| DASLab IQ3_S, 8,192 tokens | 12288 | 450 tok/s (420 to 453) | 457 tok/s (438 to 458) | 17.9 s | 27.2 tok/s (27.2 to 27.4) |
-| antirez Q4_K, 8,192 tokens | 12288 | 460 tok/s (375 to 461) | 473 tok/s (472 to 474) | 17.3 s | 18.3 tok/s (18.3 to 18.4) |
+| 128,559 tokens, DASLab IQ3_S, desktop app drawing | 276 tok/s (272 to 284) | 367 tok/s (360 to 386) | **386 tok/s** (378 and 394, 2 runs) | 333 s | 24.0 tok/s (23.9 and 24.2) |
+| 128,559 tokens, DASLab IQ3_S, quiet | not measured | not measured | 400 tok/s (1 run) | 321 s | 25.1 tok/s |
+| 128,559 tokens, antirez Q4_K, desktop app drawing | not measured | 352 tok/s (351 to 357) | **375 tok/s** (374 to 377) | 343 s | 15.0 tok/s (14.9 to 15.0) |
+| 128,559 tokens, antirez Q4_K, quiet | 301 tok/s (281 to 301) | 393 tok/s (389 to 394) | not measured | not measured | not measured |
+| 8,192 tokens, DASLab IQ3_S, desktop app drawing | not measured | 432 tok/s (431 to 434) | **452 tok/s** (450 to 453) | 18.1 s | 26.0 tok/s (26.0 to 26.3) |
+| 8,192 tokens, antirez Q4_K, desktop app drawing | not measured | 422 tok/s (412 to 438) | **461 tok/s** (458 to 461) | 17.8 s | 17.4 tok/s (13.2 to 17.5) |
 
-- **IQ3_S at 128,559 tokens:** in most of these runs the desktop was in use (a chat program and the desktop's own display process, which shares the GPU), so the table shows them apart. On a quiet desktop, the one complete pair of runs went from 294 to 382 tok/s, 30% faster. With the desktop in use, the runs were slower both before and after; the desktop is the likely cause, but this is not proven. The three pairs will be measured again on a quiet machine.
-- **antirez's file at 128,559 tokens:** the prompt is read 31% faster, and the ranges do not overlap. The desktop was quiet in all six runs.
-- At 8,192 tokens the prompt did not get slower. The differences (2% and 3%) are far below the noise rule at the top of this page. The desktop was in use during the first of the three IQ3_S pairs, which has the slowest run of each side (420 and 438 tok/s); the other two pairs gave 450 and 453 before, 457 and 458 after.
-- No change in generation speed is claimed: the medians, and the quiet IQ3_S pair at 128,559 tokens (23.2 tok/s before, 24.0 after), differ by less than the noise rule. The long prompt is a list of names and numbers that is easy to draft (every draft was accepted), so other text generates more slowly.
+Each cell is the median and the range of 3 runs unless it says otherwise. The quiet runs of antirez's file are from an earlier series of 28 December.
+
+- **Both changes together** read the 128,559-token prompt of IQ3_S 40% faster than before (276 to 386 tok/s, desktop app drawing), and the ranges do not overlap. That is about 5.6 minutes instead of 7.8. Generation after it went from 21.5 to 24.0 tok/s (12%).
+- **The new scoring alone** gives 33% there, and 31% on antirez's file on a quiet desktop. At 8,192 tokens it made no measurable difference ([every run](history/2026-12-long-prompts/results.md)).
+- **The short draft pass alone:** the time of the draft head during the prompt fell from 23 to 4 s (IQ3_S) and from 24 to 5 s (antirez) at 128,559 tokens, and from 1.1 to 0.2 s and from 1.2 to 0.3 s at 8,192. The whole prompt was read 6% faster on antirez's file at 128,559 tokens, and 5% (IQ3_S) and 9% (antirez) faster at 8,192 tokens. The ranges of these interleaved runs do not overlap, but the differences are below the noise rule at the top of this page. For IQ3_S at 128,559 tokens the ranges overlap (360 to 386 and 378 to 394 tok/s), so no gain is claimed there. No gain in generation is claimed for this change.
+- The long prompt is a list of names and numbers that is easy to draft (every draft was accepted), so other text generates more slowly.
 - The goal for long prompts is 700 to 1,000 tok/s. It is **not reached**: at 128,559 tokens sluice is at a little over half of the lower end.
 
-Prompts of 20,000 tokens were measured on the same day on a quiet desktop with the new scoring only (3 runs per file, `-c 20200`, `--cache-mib 12288`, 64 generated tokens, the other conditions as above):
+Prompts of 20,000 tokens were measured on 28 December 2026 on a quiet desktop with the new scoring, before the short draft pass (3 runs per file, `-c 20200`, `--cache-mib 12288`, 64 generated tokens, the other conditions as above):
 
 | Model file and prompt length | Prefill median (range) | Prompt time | Generation |
 |---|---|---|---|
 | DASLab IQ3_S, 20,000 tokens | 431 tok/s (424 to 445) | 46.4 s | 23.8 tok/s (23.6 to 23.9) |
 | antirez Q4_K, 20,000 tokens | 433 tok/s (413 to 437) | 46.2 s | 16.7 tok/s (16.7 to 16.7) |
 
-One number is older: Unsloth UD-IQ4_XS reads 8,192 tokens at 423 tok/s (416 to 423), measured on 23 December 2026 with `--cache-mib 12288`, before the new scoring. The replaced numbers of that day are in [the long-prompt archive](history/2026-12-long-prompts/results.md).
+One number is older: Unsloth UD-IQ4_XS reads 8,192 tokens at 423 tok/s (416 to 423), measured on 23 December 2026 with `--cache-mib 12288`, before both changes. The replaced numbers are in [the long-prompt archive](history/2026-12-long-prompts/results.md).
 
 ## Qwen4-35B-A3B: drafting, quality, and CPU speed
 

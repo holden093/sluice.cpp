@@ -209,15 +209,15 @@ Try asking: `Add a second line to notes.txt with today's date.`
 
 ## Expected speeds
 
-Measured on the Lunar Lake laptop on AC power with `--cache-mib 12288`, BF16 n-gram table, depth-1 drafting, warm cache, and greedy sampling. The 1,314-token and generation columns are from 23 December 2026. The 8,192- and 20,000-token speeds of the DASLab and antirez files are from 28 December 2026 (3 runs each); Unsloth's 8,192-token speed is still the one of 23 December, before sluice computed the block scores of long prompts faster (details in [results](../results.md#qwen4-35b-a3b-gpu-speeds) and [long-prompt results](../results.md#qwen4-35b-a3b-long-prompts-on-the-gpu)). Cold first prompts are slower while reading experts from SSD.
+Measured on the Lunar Lake laptop on AC power with `--cache-mib 12288`, BF16 n-gram table, depth-1 drafting, warm cache, and greedy sampling. The 1,314-token and generation columns are from 23 December 2026. The 8,192-token speeds of the DASLab and antirez files are from 29 December 2026, with a desktop app drawing on the screen, and their 20,000-token speeds from 28 December, on a quiet desktop and before the draft head skipped work during the prompt (3 runs each); Unsloth's 8,192-token speed is still the one of 23 December, before sluice computed the block scores of long prompts faster (details in [results](../results.md#qwen4-35b-a3b-gpu-speeds) and [long-prompt results](../results.md#qwen4-35b-a3b-long-prompts-on-the-gpu)). Cold first prompts are slower while reading experts from SSD.
 
 | File | Prompt, 1,314 tokens | Prompt, 8,192 / 20,000 tokens | Generation |
 |---|---|---|---|
 | Unsloth UD-IQ4_XS | about 550 to 580 tok/s | about 410 to 420 tok/s / not measured | about 22 to 23 tok/s |
-| DASLab IQ3_S | about 580 to 610 tok/s | about 440 to 460 / 420 to 445 tok/s | about 21 to 22 tok/s |
-| antirez Q4_K | about 550 to 600 tok/s | about 470 to 475 / 410 to 440 tok/s | about 15 to 17 tok/s |
+| DASLab IQ3_S | about 580 to 610 tok/s | about 450 / 420 to 445 tok/s | about 21 to 22 tok/s |
+| antirez Q4_K | about 550 to 600 tok/s | about 460 / 410 to 440 tok/s | about 15 to 17 tok/s |
 
-Generation can be faster than the table when the text is easy to draft. On 28 December 2026, 64 tokens after the 8,192-token prompt came at about 27 tok/s on IQ3_S and 18 tok/s on antirez's file, and after the 20,000-token prompt at about 24 and 17 tok/s.
+Generation can be faster than the table when the text is easy to draft. In the same runs, 64 tokens after the 8,192-token prompt came at about 26 tok/s on IQ3_S and 17 tok/s on antirez's file, and after the 20,000-token prompt at about 24 and 17 tok/s.
 
 Each completed server request logs a timing line to stderr (`grep '^request ' ~/sluice-test/server.log`; [details](server.md#the-speed-of-each-request)).
 
