@@ -70,6 +70,8 @@ struct RepackCtx {
     size_t row_gate, row_up;
 };
 
+#define PROF_MAX_NAMES 72 // the names of one profile table: with SLUICE_GPU_PROFILE=2 it has at most 56
+
 struct gpu {
     model *m;
     // The handoff's scratch, sized from the model's expert count at load: per expert and per prefetch candidate
@@ -118,18 +120,21 @@ struct gpu {
     // SLUICE_TEST_Q4_PROF_DECODE=1 with it: the calls below Q4_TIMING_MIN tokens are profiled too, up to their output product; each call's stages are added to small_* (q4_prof_small_end) and
     // gpu_destroy prints them once. The MTP head's passes are not in them.
     int profile;
+    // SLUICE_GPU_PROFILE=2 (exactly 2; qwen35moe treats it as 1): qwen4exp's marks INSIDE the stages hc_mix, deltanet, attn_qkv_idxq, moe_route, moe_experts and moe_shared too: these stages' rows
+    // are replaced by one row per kind of call, stage.part (q4_prof_part, q4_prof_end), which sum to the stage. A part is a call, not a launch: a matrix product (pack, decode, product) is one.
+    int prof_parts;      // SLUICE_GPU_PROFILE=2
     int prof_small;      // SLUICE_TEST_Q4_PROF_DECODE
     int q4_prof;         // this qwen4exp batch is profiled (its marks and the sparse path's stage hook are active)
     int q4_prof_batches; // tables printed so far (the batch number of the next table, over the whole process)
-    const char *pname[24];
-    double ptime[24];
-    uint64_t pruns[24];
+    const char *pname[PROF_MAX_NAMES];
+    double ptime[PROF_MAX_NAMES];
+    uint64_t pruns[PROF_MAX_NAMES];
     int np;
     double plast;
     double q4_prof_t0; // the start of the profiled qwen4exp batch
-    const char *small_name[24];
-    double small_time[24], small_wall;
-    uint64_t small_runs[24], small_calls, small_tokens;
+    const char *small_name[PROF_MAX_NAMES];
+    double small_time[PROF_MAX_NAMES], small_wall;
+    uint64_t small_runs[PROF_MAX_NAMES], small_calls, small_tokens;
     int small_np;
 };
 
@@ -141,7 +146,7 @@ void prof(gpu *g, const char *name) {
     const double t = now_sec();
     int i = 0;
     while (i < g->np && g->pname[i] != name) i++;
-    if (i == g->np) { if (g->np == 24) die("gpu profile: too many step kinds"); g->pname[g->np++] = name; }
+    if (i == g->np) { if (g->np == PROF_MAX_NAMES) die("gpu profile: too many step kinds"); g->pname[g->np++] = name; }
     g->ptime[i] += t - g->plast;
     g->pruns[i]++;
     g->plast = now_sec();
@@ -152,6 +157,12 @@ static void q4_prof_mark(gpu *g, const char *name) {
     if (!g->q4_prof) return;
     prof(g, name);
 }
+// SLUICE_GPU_PROFILE=2: the end of one kind of call inside a stage ("stage.part"); nothing at level 1.
+static void q4_prof_part(gpu *g, const char *part) {
+    if (g->prof_parts) q4_prof_mark(g, part);
+}
+// The end of a stage that has parts: its own name at level 1, the name of its last part at level 2 (one wait at both levels).
+static void q4_prof_end(gpu *g, const char *stage, const char *last_part) { q4_prof_mark(g, g->prof_parts ? last_part : stage); }
 static void q4_stage_hook(void *ctx, const char *name) { q4_prof_mark((gpu *)ctx, name); }
 
 // The input format of a weight type (Q4.9b): the pairing of quant_input in src/quant.c. Q8_0 weights read Q8_0 input, the K-quants and IQ types read Q8_K (256-value blocks),
@@ -684,6 +695,8 @@ In block_in(gpu *g, const float *x, int n, unsigned mask) {
     if (mask & fmt_bit(GPU_IN_Q8_K)) quant_k(g, x, n);
     return {x, a->qx0, a->qx0d, a->qk0, a->qk0d};
 }
+// For the profile: block_in (these formats) or pack_in enqueued something.
+bool in_work(const In &in, unsigned mask) { return in.has_pk || (mask & (fmt_bit(GPU_IN_Q8_0) | fmt_bit(GPU_IN_Q8_K))) != 0; }
 
 // The hyper-connection mixer: x [n][hc][D] -> mixed [n][D] and, with n_inject = hc, inject [n][hc] (model_q4_hc_mix).
 // normed: the norm of x (and its quantization for the down matrix) is already in a->xn / a->xq: the fused combine and norm made it (q4_combine_norm).
@@ -692,6 +705,7 @@ void q4_hc_mix(const Q4Run &r, const float *norm_w, const matrix *down, const ma
     const model *m = g->m;
     Acts *a = &g->a;
     const int n = r.n, hc = m->hc, D = m->n_embd, R = m->hc_rank;
+    const bool parts = r.il >= 0; // the head mixer is a stage of its own (head_mix), without parts
     if (down->n_out != R + n_inject) die("gpu: the hyper-connection mixer of layer %d has %d rows, expected %d", r.il, down->n_out, R + n_inject);
     const int fd = in_format(down->t->type);
     if (normed) {
@@ -707,13 +721,20 @@ void q4_hc_mix(const Q4Run &r, const float *norm_w, const matrix *down, const ma
         q4_tap(r, "hc_norm", a->xn, n, hc * D);
         if (fd != GPU_IN_FLOAT) quant_fmt(fd, a->xn, n, hc * D, a->xq, a->xqd);
     }
+    if (parts && !normed) q4_prof_part(g, "hc_mix.norm");
     mm(down, in_one(fd, a->xn, a->xq, a->xqd), a->rows, n);
+    if (parts) q4_prof_part(g, "hc_mix.down");
     q4_tap(r, "hc_down", a->rows, n, R + n_inject);
     sk_hc_split(a->rows, a->lo, n_inject ? inject : nullptr, n, R, n_inject, hc);
+    if (parts) q4_prof_part(g, "hc_mix.split");
     if (n_inject) q4_tap(r, "hc_inject", inject, n, n_inject);
     const int fu = in_format(up->t->type);
-    if (fu != GPU_IN_FLOAT) quant_fmt(fu, a->lo, n, R, a->lq, a->lqd);
+    if (fu != GPU_IN_FLOAT) {
+        quant_fmt(fu, a->lo, n, R, a->lq, a->lqd);
+        if (parts) q4_prof_part(g, "hc_mix.quant");
+    }
     mm(up, in_one(fu, a->lo, a->lq, a->lqd), a->gate4, n);
+    if (parts) q4_prof_part(g, "hc_mix.up");
     q4_tap(r, "hc_gate", a->gate4, n, hc * D);
     sk_hc_gate_mix(a->xn, a->gate4, mixed, n, hc, D);
     q4_tap(r, "hc_mixed", mixed, n, D);
@@ -734,30 +755,42 @@ void q4_deltanet(const Q4Run &r, const layer *l, const slot_state *st, const flo
             die("gpu: the rollback points of the qwen4exp layer: conv state %zu and DeltaNet state %zu bytes for %d channels and %d heads of %d", m->conv_bytes, m->dn_bytes, ch, V, S);
         if (keep > n || !st->conv_snap || !st->dn_snap) die("gpu: %d rollback points of a batch of %d tokens, snapshots %s", keep, n, st->conv_snap && st->dn_snap ? "allocated" : "not allocated");
     }
-    In in = block_in(g, x, n, fmt_mask({&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}));
+    const unsigned fmts = fmt_mask({&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta});
+    In in = block_in(g, x, n, fmts);
     pack_in(in, n, {&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}); // Q4.10k-d hook G2
+    if (in_work(in, fmts)) q4_prof_part(g, "deltanet.quant_in");
     mm(&l->wqkv, in, a->big1, n);
+    q4_prof_part(g, "deltanet.wqkv");
     q4_tap(r, "dn_qkv", a->big1, n, ch);
     mm(&l->wqkv_gate, in, a->big2, n);
+    q4_prof_part(g, "deltanet.wqkv_gate");
     mm_pair(&l->ssm_alpha, a->alpha, &l->ssm_beta, a->beta, in, n);
+    q4_prof_part(g, "deltanet.alpha_beta");
     // beta = sigmoid(beta), gamma, and z gated: sigmoid for qwen4exp (m->gdn_gate_sigmoid), silu for qwen35moe
     sk_ew_ssm_gate(a->beta, a->alpha, a->gamma, l->ssm_dt, l->ssm_a, a->big2, (size_t)n * V, V, (size_t)n * m->ssm_inner, m->gdn_gate_sigmoid);
+    q4_prof_part(g, "deltanet.gate");
     q4_tap(r, "dn_beta", a->beta, n, V);
     q4_tap(r, "dn_gamma", a->gamma, n, V);
     q4_tap(r, "dn_zgate", a->big2, n, m->ssm_inner);
     if (keep > 0) sk_conv_snap(a->big1, st->conv_state, st->conv_snap, n, ch, m->ssm_kernel, keep); // before sk_conv advances the state
     sk_conv(a->big1, st->conv_state, l->ssm_conv1d, a->big4, n, ch, m->ssm_kernel, 2 * G, S, m->rms_eps / (float)S, 1.0f / sqrtf((float)S));
+    q4_prof_part(g, "deltanet.conv");
     q4_tap(r, "dn_conv", a->big4, n, ch);
     if (S != 128) die("gpu: DeltaNet state of %d", S);
     if (keep > 0) sk_gdn_snap(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch, st->dn_snap, keep);
     else sk_gdn(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
+    q4_prof_part(g, "deltanet.gdn");
     q4_tap(r, "dn_out", a->big3, n, m->ssm_inner);
     sk_rms p = rms_rows(a->big3, a->big3, l->ssm_norm, S, m->rms_eps, n * V);
     p.mul = a->big2;
     sk_rmsnorm(&p);
+    q4_prof_part(g, "deltanet.norm");
     q4_tap(r, "dn_normed", a->big3, n, m->ssm_inner);
     const int fo = in_format(l->ssm_out.t->type);
-    if (fo != GPU_IN_FLOAT) quant_fmt(fo, a->big3, n, m->ssm_inner, a->qbig, a->qbigd);
+    if (fo != GPU_IN_FLOAT) {
+        quant_fmt(fo, a->big3, n, m->ssm_inner, a->qbig, a->qbigd);
+        q4_prof_part(g, "deltanet.quant_out");
+    }
     mm(&l->ssm_out, in_one(fo, a->big3, a->qbig, a->qbigd), out, n);
 }
 
@@ -778,14 +811,21 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     // of dense tokens only keeps the dense kernel
     const bool cells_only = out == nullptr;
     const bool sparse = !cells_only && g->lp_on && l->idx_k.t && (pos0 + n) / m->idx_compress > m->idx_top_blocks;
-    In in = block_in(g, x, n, cells_only ? fmt_mask({&l->wk, &l->wv}) : fmt_mask({&l->wq, &l->wk, &l->wv, sparse ? &l->idx_q : &l->wq}));
+    const unsigned fmts = cells_only ? fmt_mask({&l->wk, &l->wv}) : fmt_mask({&l->wq, &l->wk, &l->wv, sparse ? &l->idx_q : &l->wq});
+    In in = block_in(g, x, n, fmts);
     if (cells_only) pack_in(in, n, {&l->wk, &l->wv});
     else pack_in(in, n, {&l->wq, &l->wk, &l->wv}); // Q4.10k-d hook G2
+    if (in_work(in, fmts)) q4_prof_part(g, "attn_qkv_idxq.quant_in");
     if (!cells_only) mm(&l->wq, in, a->big1, n);
-    if (sparse) mm(&l->idx_q, in, a->big4, n); // the indexer's query heads [n][idx_heads][idx_dim] (big4 is free in an attention layer)
+    q4_prof_part(g, "attn_qkv_idxq.wq");
+    if (sparse) {
+        mm(&l->idx_q, in, a->big4, n); // the indexer's query heads [n][idx_heads][idx_dim] (big4 is free in an attention layer)
+        q4_prof_part(g, "attn_qkv_idxq.idx_q");
+    }
     if (!cells_only) q4_tap(r, "at_qfull", a->big1, n, H * HD * 2);
     mm(&l->wk, in, a->k, n);
     mm(&l->wv, in, a->v, n);
+    q4_prof_part(g, "attn_qkv_idxq.wk_wv");
     q4_tap(r, "at_kraw", a->k, n, HK * HD);
     q4_tap(r, "at_v", a->v, n, HK * HD);
     {
@@ -796,8 +836,9 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
         sk_rms pk = rms_rows(a->k, a->k, l->k_norm, HD, m->rms_eps, n * HK);
         sk_rmsnorm(&pk);
     }
+    q4_prof_part(g, "attn_qkv_idxq.norm");
     sk_rope(a->big2, a->k, a->v, a->rope, st->kv_k, st->kv_v, n, H, HK, HD, m->n_rot, m->n_ctx, pos0);
-    q4_prof_mark(g, "attn_qkv_idxq");
+    q4_prof_end(g, "attn_qkv_idxq", "attn_qkv_idxq.rope");
     if (cells_only) return; // sk_rope also rotated the q rows of a->big2, which hold an earlier batch's values here: nothing reads them before the next pass writes them
     q4_tap(r, "at_q", a->big2, n, H * HD);
     q4_tap(r, "at_kv", nullptr, n, 0);
@@ -837,16 +878,21 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     Acts *a = &g->a;
     const layer *l = &m->layers[r.il];
     const int n = r.n, D = m->n_embd, F = m->n_ff, E = m->n_expert, R = m->n_used;
-    In in = block_in(g, x, n, fmt_mask({&l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp}));
+    const unsigned fmts = fmt_mask({&l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp});
+    In in = block_in(g, x, n, fmts);
     pack_in(in, n, {&l->gate_inp, &l->gate_inp_shexp, &l->gate_shexp, &l->up_shexp}); // Q4.10k-d hook G2
+    if (in_work(in, fmts)) q4_prof_part(g, "moe_route.quant_in");
     mm(&l->gate_inp, in, a->logits_r, n);
+    q4_prof_part(g, "moe_route.router");
     q4_tap(r, "ffn_logits", a->logits_r, n, E);
     mm(&l->gate_inp_shexp, in, a->sh_g, n);
+    q4_prof_part(g, "moe_route.shared_gate");
     q4_tap(r, "ffn_shg", a->sh_g, n, 1);
     quant(l->type_up, x, n, D, a->qx, a->qxd); // the experts' input: Q8_K, shared by gate and up
+    q4_prof_part(g, "moe_route.quant_experts");
     sk_route(a->logits_r, a->ids, a->weights, n, E);
     sk_wait(); // the CPU reads the routed ids
-    q4_prof_mark(g, "moe_route");
+    q4_prof_end(g, "moe_route", "moe_route.route");
     q4_tap(r, "ffn_ids", reinterpret_cast<float *>(a->ids), n, R);
     q4_tap(r, "ffn_weights", a->weights, n, R);
     const bool timed = g->timing && g->q4_batch_n >= Q4_TIMING_MIN && r.il < 128 && si >= 0;
@@ -866,29 +912,36 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
         t[4] = 0;
     }
     experts_gate_up(g, r.il, n_tiles);
+    q4_prof_part(g, "moe_experts.gate_up");
     if (pack_once() && !g->generic_experts && !q4_tapped(r, "ffn_hidden") && in_format(l->type_down) != GPU_IN_FLOAT) { // Q4.10k-d hook G3: silu * up, its quantization and the matrix unit's packed form in one launch
         const int packed = sk_ew_quant_pack(l->type_down, a->gate, a->up, a->tiles, n_tiles, a->mem_row, a->qhid, a->qhidd, F, l->row_down, D, (size_t)n * R);
+        q4_prof_part(g, "moe_experts.silu_quant_pack");
         if (packed) sk_mm_experts_pk(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, a->qhid, a->qhidd, a->down, F, D, D);
         else sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, F, D, D);
     } else {
         sk_ew(1, a->gate, a->hid, a->up, nullptr, (size_t)n * R * F, 1); // silu(gate) * up
+        q4_prof_part(g, "moe_experts.silu");
         q4_tap(r, "ffn_hidden", a->hid, n, R * F);
         quant(l->type_down, a->hid, n * R, F, a->qhid, a->qhidd);
+        q4_prof_part(g, "moe_experts.quant");
         experts_down(g, l, n_tiles);
     }
-    q4_prof_mark(g, "moe_experts");
+    q4_prof_end(g, "moe_experts", "moe_experts.down");
     q4_tap(r, "ffn_down", a->down, n, R * D);
     // the shared expert
     mm(&l->gate_shexp, in, a->sh_gate, n);
     mm(&l->up_shexp, in, a->sh_up, n);
+    q4_prof_part(g, "moe_shared.gate_up");
     const int FS = l->up_shexp.n_out, fd = in_format(l->down_shexp.t->type);
     sk_ew(1, a->sh_gate, a->sh_hid, a->sh_up, nullptr, (size_t)n * FS, 1);
     q4_tap(r, "ffn_shhid", a->sh_hid, n, FS);
     if (fd != GPU_IN_FLOAT) quant_fmt(fd, a->sh_hid, n, FS, a->qshid, a->qshidd);
+    q4_prof_part(g, "moe_shared.silu_quant");
     mm(&l->down_shexp, in_one(fd, a->sh_hid, a->qshid, a->qshidd), a->sh_down, n);
+    q4_prof_part(g, "moe_shared.down");
     q4_tap(r, "ffn_shdown", a->sh_down, n, D);
     sk_combine(a->down, a->weights, a->sh_down, a->sh_g, nullptr, out, n, D);
-    q4_prof_mark(g, "moe_shared");
+    q4_prof_end(g, "moe_shared", "moe_shared.combine");
     // The GPU has this layer's experts, the shared expert and the combine now, and the layer is still pinned: queue the reads of the layers ahead (the qwen35moe loop's order). The handoff of a later layer
     // waits for them in its acquire. (Q4.10e: only batches of g->q4_pf_min tokens or more; the gpu struct carries the batch's n and output rows, since `n` here is the layer's rows.)
     if (g->q4_pf_on) {
@@ -1002,10 +1055,10 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
         sk_test_spin(reinterpret_cast<int *>(g->a.sh_g), g->q4_delay_iters); // a device-readable word of the activations
     }
     q4_hc_mix(r, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, a->res, a->mixed, a->inject, normed_in);
-    q4_prof_mark(g, "hc_mix");
+    q4_prof_end(g, "hc_mix", "hc_mix.gate_mix");
     if (l->recurrent) {
         q4_deltanet(r, l, st, a->mixed, a->blk);
-        q4_prof_mark(g, "deltanet");
+        q4_prof_end(g, "deltanet", "deltanet.ssm_out");
     } else {
         if (l->idx_k.t) q4_idx_keys(g, il, st, a->mixed, n, pos0); // the GPU kernels (no wait), or model_idx_prepare after a wait
         q4_attention(r, l, st, pos0, a->mixed, a->blk);
@@ -1020,15 +1073,15 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
     if (r.fuse && !q4_tapped(r, "hc_combine") && !q4_tapped(r, "hc_norm")) {
         // the attention's combine and the FFN mixer's norm (and its quantization) in one kernel; the rows before the crop are combined only
         sk_hc_combine_norm(ffd != GPU_IN_FLOAT ? l->hc_ffn_down.t->type : 0, a->res, a->blk, a->inject, a->xn, l->hc_ffn_norm, n, crop, hc, D, m->rms_eps, a->xq, a->xqd);
-        q4_prof_mark(g, "hc_mix");
+        q4_prof_end(g, "hc_mix", "hc_mix.combine_norm");
         ffn_normed = true;
     } else {
         sk_hc_combine(a->res, a->blk, a->inject, n, hc, D);
-        q4_prof_mark(g, "hc_mix");
+        q4_prof_end(g, "hc_mix", "hc_mix.combine");
         q4_tap(r, "hc_combine", a->res, n, hc * D);
     }
     q4_hc_mix(rf, l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, hc, res_f, a->mixed, a->inject, ffn_normed);
-    q4_prof_mark(g, "hc_mix");
+    q4_prof_end(g, "hc_mix", "hc_mix.gate_mix");
     g->q4s.last_moe_rows = rf.n;
     q4_moe(rf, si, a->mixed, a->blk);
     q4_tap(rf, "blk_out", a->blk, rf.n, D);
@@ -1038,11 +1091,11 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
         // across the layers: the combine and the next layer's attention norm (crop is 0 here: the layer is not the last)
         const int fnd = in_format(next->hc_attn_down.t->type);
         sk_hc_combine_norm(fnd != GPU_IN_FLOAT ? next->hc_attn_down.t->type : 0, res_f, a->blk, a->inject, a->xn, next->hc_attn_norm, rf.n, 0, hc, D, m->rms_eps, a->xq, a->xqd);
-        q4_prof_mark(g, "hc_mix");
+        q4_prof_end(g, "hc_mix", "hc_mix.combine_norm");
         return true;
     }
     sk_hc_combine(res_f, a->blk, a->inject, rf.n, hc, D);
-    q4_prof_mark(g, "hc_mix");
+    q4_prof_end(g, "hc_mix", "hc_mix.combine");
     q4_tap(rf, "l_last", res_f, rf.n, hc * D);
     return false;
 }
@@ -1141,7 +1194,7 @@ static void q4_prof_small_end(gpu *g, int n) {
     for (int i = 0; i < g->np; i++) {
         int k = 0;
         while (k < g->small_np && g->small_name[k] != g->pname[i]) k++;
-        if (k == g->small_np) { if (g->small_np == 24) die("gpu profile: too many step kinds"); g->small_name[g->small_np++] = g->pname[i]; }
+        if (k == g->small_np) { if (g->small_np == PROF_MAX_NAMES) die("gpu profile: too many step kinds"); g->small_name[g->small_np++] = g->pname[i]; }
         g->small_time[k] += g->ptime[i];
         g->small_runs[k] += g->pruns[i];
     }
@@ -1745,6 +1798,7 @@ static gpu *create_impl(model *m) {
     g->timing = getenv("SLUICE_GPU_TIMING") ? atoi(getenv("SLUICE_GPU_TIMING")) : 0;
     g->slow_diag = getenv("SLUICE_SLOW_DIAG") ? atoi(getenv("SLUICE_SLOW_DIAG")) : 0;
     g->profile = getenv("SLUICE_GPU_PROFILE") && atoi(getenv("SLUICE_GPU_PROFILE"));
+    g->prof_parts = g->profile && strcmp(getenv("SLUICE_GPU_PROFILE"), "2") == 0;
     if (g->profile) sk_lp_stage_hook(q4_stage_hook, g);
     g->prof_small = g->profile && getenv("SLUICE_TEST_Q4_PROF_DECODE") && atoi(getenv("SLUICE_TEST_Q4_PROF_DECODE"));
     {

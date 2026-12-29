@@ -8,7 +8,8 @@ Usage:
   breakdown.py decode PROFILE_N.json PROFILE_1.json                 the decode profile per token: (profile of -n N minus profile of -n 1) / the extra decodes
 
 What it reads (no new hook in the program): the `--stats` block (prefill and generation speed, hit rates, misses, NVMe reads, the stage table with ms per
-generated token), the `SLUICE_GPU_PROFILE=1` table (seconds per kind of step, steps run one at a time, so the total is above the real GPU time) and the
+generated token), the `SLUICE_GPU_PROFILE` table (seconds per kind of step, steps run one at a time, so the total is above the real GPU time; Qwen4 prints one
+table a batch, which are added up, and one of the small calls, kept apart) and the
 `SLUICE_GPU_TIMING=1` lines (CPU enqueue, wait for the GPU, handoffs, prefetch waits of each batch of 1,024 tokens or more).
 The decode profile subtracts a run with -n 1 (only the prompt batch) from a run with -n N, which leaves N - 1 single-token decodes."""
 import json
@@ -47,13 +48,20 @@ def parse(text):
         stages[m.group(1)] = {"prompt_s": float(m.group(2)), "gen_s": float(m.group(3)), "gen_ms_per_tok": float(m.group(4))}
     if stages:
         r["stages"] = stages
-    prof = {}
-    for m in re.finditer(r"^  ([a-z][a-z +,()]*?)\s{2,}([\d.]+) s\s+[\d.]+%\s+(\d+) runs$", text, re.M):
-        prof[m.group(1).strip()] = {"s": float(m.group(2)), "runs": int(m.group(3))}
+    prof, small = {}, {}
+    for m in re.finditer(r"^  ([a-z][\w. +,()]*?)\s{2,}([\d.]+) s\s+[\d.]+%\s+(\d+) runs(?:\s+([\d.]+) ms a token)?$", text, re.M):
+        if m.group(4):
+            small[m.group(1)] = {"s": float(m.group(2)), "runs": int(m.group(3)), "ms_per_tok": float(m.group(4))}
+            continue
+        e = prof.setdefault(m.group(1), {"s": 0.0, "runs": 0})  # Qwen4: one table a batch
+        e["s"], e["runs"] = round(e["s"] + float(m.group(2)), 3), e["runs"] + int(m.group(3))
+    if small:
+        r["profile_small"] = small
     if prof:
         r["profile"] = prof
         m = re.search(r"total ([\d.]+) s:", text)
-        r["profile_total_s"] = float(m.group(1)) if m else None
+        walls = re.findall(r"^gpu profile q4 batch .* wall ([\d.]+) s ", text, re.M)
+        r["profile_total_s"] = float(m.group(1)) if m else round(sum(map(float, walls)), 3) if walls else None
     timing = []
     for m in re.finditer(r"gpu timing n=(\d+): decode ([\d.]+) s = embed ([\d.]+) \+ run ([\d.]+); CPU: enqueue ([\d.]+) s, waiting for the GPU ([\d.]+) s.*?handoffs ([\d.]+) s, prefetch calls ([\d.]+) s, prefetch waits ([\d.]+) s.*?final wait ([\d.]+) s", text):
         k = ["n", "decode_s", "embed_s", "run_s", "enqueue_s", "wait_gpu_s", "handoffs_s", "prefetch_calls_s", "prefetch_waits_s", "final_wait_s"]

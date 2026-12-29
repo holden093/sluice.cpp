@@ -9,6 +9,8 @@
 # head's included, and the pending hidden state): the two files must be byte-equal, the texts and the drafted, accepted and rounds counts too, and the short pass must have used fewer head experts
 # (the statistics count those of the passes that run the head's MoE: equal counts mean that the short pass did not run). At 8,192 tokens three draft steps after each of 4 tokens (--dump-mtp:
 # logits and hidden state) must be byte-equal too: they read the pooled indexer keys, which the cache file does not hold.
+# The undrafted 2,030-token run also has the second level of the GPU profile (SLUICE_GPU_PROFILE=2, docs/dev/gpu-backend.md): each of its four batch tables must hold the names of the calls inside hc_mix,
+# deltanet and moe_experts, not those three stages' own names, and the rows must add up to the batch's wall time.
 # Usage: tests/test_q4_gpu_draft_long.sh <model part 1 .gguf> <build dir> <oracle dir>. Skips (77) without the model or the oracle's p8k.ids.
 set -eu
 model=$1
@@ -25,8 +27,8 @@ work=$build/q4_gpu_draft_long_work$(basename "$oracle" | sed 's/^oracle//')
 fresh_dir "$build" "$work"
 tr -s ' \n' '\n\n' < "$oracle/p8k.ids" | head -2030 > "$work/p2030.ids"
 cp "$oracle/p8k.ids" "$work/p8192.ids"
-run() { # name ids ctx depth
-    "$build/sluice" -m "$model" --tokens "$work/$2.ids" -n 48 --temp 0 --ignore-eos --draft-max "$4" -b 512 -c "$3" --cache-mib 4096 --stats > "$work/$1.out" 2> "$work/$1.err" \
+run() { # name ids ctx depth [VAR=VALUE]
+    env "${@:5}" "$build/sluice" -m "$model" --tokens "$work/$2.ids" -n 48 --temp 0 --ignore-eos --draft-max "$4" -b 512 -c "$3" --cache-mib 4096 --stats > "$work/$1.out" 2> "$work/$1.err" \
         || { tail -5 "$work/$1.err"; echo "q4_gpu_draft_long: FAIL (sluice $1)"; exit 1; }
 }
 passes() { # name ids ctx args...: the same run with the head's short pass (NAME-short) and with its full pass (NAME-full)
@@ -40,13 +42,43 @@ passes() { # name ids ctx args...: the same run with the head's short pass (NAME
         grep -q "^gpu         MTP head on the GPU" "$work/$name-$p.err" || { echo "q4_gpu_draft_long: FAIL ($name-$p: the head is not on the GPU)"; exit 1; }
     done
 }
+parts() { # the log of a run of p2030 with SLUICE_GPU_PROFILE=2
+    python3 -I - "$1" "$(basename "$oracle")" <<'PY' || exit 1
+import re, sys
+want = {"hc_mix": "norm down split up gate_mix combine_norm combine", "deltanet": "wqkv wqkv_gate alpha_beta gate conv gdn norm ssm_out", "moe_experts": "gate_up silu quant down"}
+if not sys.argv[2].endswith("-antirez"): # its mixers and DeltaNet matrices are BF16, which read the float rows: nothing is quantized for them
+    want["hc_mix"] += " quant"
+    want["deltanet"] += " quant_in quant_out"
+want = {"%s.%s" % (s, p) for s, ps in want.items() for p in ps.split()}
+def fail(why):
+    print("q4_gpu_draft_long: FAIL (p2030, SLUICE_GPU_PROFILE=2: %s)" % why)
+    sys.exit(1)
+tables = []
+for l in open(sys.argv[1], errors="replace"):
+    m = re.match(r"gpu profile q4 batch \d+: pos0=\d+ n=\d+ outputs=\d+, wall ([\d.]+) s ", l)
+    if m: tables.append((float(m[1]), {}))
+    m = re.match(r"  (\S+) +([\d.]+) s +[\d.]+% +\d+ runs$", l)
+    if m and tables: tables[-1][1][m[1]] = float(m[2])
+if len(tables) != 4: fail("%d tables, not one for each of the 4 batches" % len(tables))
+for i, (wall, rows) in enumerate(tables, 1):
+    have = {r for r in rows if r.split(".")[0] in ("hc_mix", "deltanet", "moe_experts")}
+    if have != want: fail("batch %d: missing %s, not expected %s" % (i, sorted(want - have), sorted(have - want)))
+    if wall <= 0 or abs(sum(rows.values()) - wall) > 0.0005 * (len(rows) + 1) + 1e-9: fail("batch %d: the rows add up to %.3f s, the wall is %.3f s" % (i, sum(rows.values()), wall)) # every number is rounded to 1 ms
+print("q4_gpu_draft_long (p2030): SLUICE_GPU_PROFILE=2: 4 batch tables of %d rows, the names inside the three stages complete" % len(tables[0][1]))
+PY
+}
 drafts() { sed -n 's/^draft  *\([0-9]* drafted, [0-9]* accepted, [0-9]* rounds\).*/\1/p' "$1"; }
 experts() { sed -n 's/^draft .*, \([0-9]*\) head experts used.*/\1/p' "$1"; }
 bad=0
 no() { echo "q4_gpu_draft_long: FAIL ($1)"; bad=1; }
 for c in "p2030 2200" "p8192 8300"; do
     set -- $c
-    run "$1-plain" "$1" "$2" 0
+    if [ "$1" = p2030 ]; then
+        run "$1-plain" "$1" "$2" 0 SLUICE_GPU_PROFILE=2
+        parts "$work/$1-plain.err"
+    else
+        run "$1-plain" "$1" "$2" 0
+    fi
     run "$1-draft" "$1" "$2" 1
     cmp -s "$work/$1-plain.out" "$work/$1-draft.out" || { echo "q4_gpu_draft_long: FAIL ($1: the drafted text differs from the undrafted one)"; exit 1; }
     [ -s "$work/$1-plain.out" ] || { echo "q4_gpu_draft_long: FAIL ($1: no text)"; exit 1; }
