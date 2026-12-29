@@ -239,7 +239,7 @@ This section is for a tarball you built yourself with `tools/package.sh` ([detai
 
    ```sh
    ldd bin/sluice | grep 'not found'
-   bin/sluice --version; bin/sluice-server --version; bin/sluice-agent --version
+   bin/sluice --version; bin/sluice-server --version; bin/sluice-agent --version; bin/sluice-download --version
    ```
 
    The `ldd` command must print nothing. If a library is missing, see [Troubleshoot](troubleshooting.md#troubleshoot).

@@ -235,7 +235,7 @@ cmake --build build -j4
 
 ## Precompiled package
 
-The project publishes no binary. You can build a tarball with the three programs, their profiles, and the licenses using `tools/package.sh` (for example, to copy to a second Lunar Lake laptop). The second laptop needs no compiler, only the Intel runtime packages and Level Zero loader (`tools/setup.sh --route runtime` on Ubuntu 26.04). See [Install from the tarball](docs/runbook/setup.md#install-from-the-tarball) and [The package](docs/dev/build.md#the-package).
+The project publishes no binary. You can build a tarball with the four programs, their profiles, the model catalog, and the licenses using `tools/package.sh` (for example, to copy to a second Lunar Lake laptop). The second laptop needs no compiler, only the Intel runtime packages and Level Zero loader (`tools/setup.sh --route runtime` on Ubuntu 26.04). See [Install from the tarball](docs/runbook/setup.md#install-from-the-tarball) and [The package](docs/dev/build.md#the-package).
 
 ## On the roadmap
 

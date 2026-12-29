@@ -12,7 +12,7 @@ A missing architecture profile is an error.
 
 ## Search order and install
 
-`cmake --install` installs the three programs in `bin/`, `profiles/` in `share/sluice/profiles/`, the agent's files in `share/sluice/agent/`, and `CHANGELOG.md` and the licences in `share/doc/sluice/`.
+`cmake --install` installs the four programs in `bin/`, `profiles/` in `share/sluice/profiles/`, the agent's files in `share/sluice/agent/`, the model catalog in `share/sluice/catalog/`, and `CHANGELOG.md` and the licences in `share/doc/sluice/`.
 
 The search order is in [Where profiles are found](../runbook/settings.md#where-profiles-are-found). Its last place, the source tree's `profiles/`, is the compile definition `SLUICE_PROFILE_SRC_DIR`. A build with `-DSLUICE_PACKAGE=ON` does not have it ([the package](build.md#the-package)): its programs then find a profile only through `SLUICE_PROFILE_DIR` or next to themselves.
 

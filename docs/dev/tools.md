@@ -63,7 +63,7 @@ Three measurement tools. They only read: the `--stats` block and the timing swit
 
 ## package.sh
 
-`tools/package.sh [--cpu-only] [BUILD_DIR]` builds the three programs from nothing and makes the tarball of the precompiled programs, after it has checked the file list (`tools/package_files.txt`), the paths, the versions and the RPATH. `tools/package_README.txt` is the text of the tarball's `README`. What it does and what the tarball holds: [the package](build.md#the-package).
+`tools/package.sh [--cpu-only] [BUILD_DIR]` builds the four programs from nothing and makes the tarball of the precompiled programs, after it has checked the file list (`tools/package_files.txt`), the paths, the versions and the RPATH. `tools/package_README.txt` is the text of the tarball's `README`. What it does and what the tarball holds: [the package](build.md#the-package).
 
 ## setup.sh
 

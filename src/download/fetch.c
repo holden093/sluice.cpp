@@ -212,7 +212,7 @@ static int copy_from_file(const char *src_path, const char *part_path, uint64_t 
         return -1;
     }
 
-    int dfd = open(part_path, O_WRONLY | O_CREAT | (resume_from > 0 ? O_APPEND : O_TRUNC), 0644);
+    int dfd = open(part_path, O_WRONLY | O_CREAT | O_NOFOLLOW | (resume_from > 0 ? O_APPEND : O_TRUNC), 0644);
     if (dfd < 0) {
         close(sfd);
         set_errf(err, err_size, "cannot open '%s' for writing: %s", part_path, strerror(errno));
@@ -298,9 +298,13 @@ static int fetch_from_file_uri(const char *uri, const dl_entry *entry, const cha
 
 #ifdef SLUICE_HAVE_CURL
 typedef struct {
+    CURL     *curl;
     FILE     *fp;
     uint64_t  written;
     uint64_t  limit;
+    uint64_t  resume_from;
+    int       checked_status;
+    int       range_ignored;
     int       overflow;
     int       write_err;
 } curl_write_state;
@@ -312,7 +316,23 @@ static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata
         st->overflow = 1;
         return 0;
     }
-    if (st->written + (uint64_t)n > st->limit) {
+    if (n == 0) {
+        return 0;
+    }
+    if (st->resume_from > 0 && !st->checked_status) {
+        long code = 0;
+        curl_easy_getinfo(st->curl, CURLINFO_RESPONSE_CODE, &code);
+        st->checked_status = 1;
+        if (code == 200L) {
+            // Server ignored Range header and sent full body; abort cleanly so caller retries from 0.
+            st->range_ignored = 1;
+            return 0;
+        }
+        if (code != 206L) {
+            return 0;
+        }
+    }
+    if (st->written > st->limit || (uint64_t)n > st->limit - st->written) {
         st->overflow = 1;
         return 0;
     }
@@ -345,26 +365,44 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
         return -1;
     }
 
-    FILE *fp = fopen(part_path, resume_from > 0 ? "ab" : "wb");
-    if (!fp) {
+    int dfd = open(part_path, O_WRONLY | O_CREAT | O_NOFOLLOW | (resume_from > 0 ? O_APPEND : O_TRUNC), 0644);
+    if (dfd < 0) {
         curl_easy_cleanup(curl);
-        char msg[512];
-        snprintf(msg, sizeof(msg), "cannot open '%s' for writing: %s", part_path, strerror(errno));
-        set_err(err, err_size, msg);
+        set_errf(err, err_size, "cannot open '%s' for writing: %s", part_path, strerror(errno));
+        return -1;
+    }
+    FILE *fp = fdopen(dfd, resume_from > 0 ? "ab" : "wb");
+    if (!fp) {
+        close(dfd);
+        curl_easy_cleanup(curl);
+        set_errf(err, err_size, "cannot fdopen '%s' for writing: %s", part_path, strerror(errno));
         return -1;
     }
 
     curl_write_state st;
+    st.curl = curl;
     st.fp = fp;
     st.written = resume_from;
     st.limit = entry->size;
+    st.resume_from = resume_from;
+    st.checked_status = 0;
+    st.range_ignored = 0;
     st.overflow = 0;
     st.write_err = 0;
 
     char curl_err[CURL_ERROR_SIZE];
     curl_err[0] = '\0';
 
+    const int is_https = (strncmp(uri, "https://", 8) == 0);
     curl_easy_setopt(curl, CURLOPT_URL, url);
+#if defined(CURLOPT_PROTOCOLS_STR) && defined(CURLOPT_REDIR_PROTOCOLS_STR)
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, is_https ? "https" : "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, is_https ? "https" : "http,https");
+#else
+    const long proto = is_https ? CURLPROTO_HTTPS : (CURLPROTO_HTTP | CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, proto);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, proto);
+#endif
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
@@ -389,6 +427,11 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
         return -1;
     }
 
+    if (st.range_ignored) {
+        // Server ignored Range and replied 200 OK; retry cleanly from 0 once (opens with O_TRUNC).
+        return fetch_from_http_uri(uri, entry, part_path, 0, err, err_size);
+    }
+
     if (res != CURLE_OK) {
         if (st.overflow) {
             unlink(part_path);
@@ -404,9 +447,12 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
     }
 
     if (resume_from > 0 && code != 206L) {
-        // Server ignored Range header; restart cleanly from 0 once.
-        unlink(part_path);
-        return fetch_from_http_uri(uri, entry, part_path, 0, err, err_size);
+        if (code == 200L) {
+            // Empty or non-chunked 200 response where Range was ignored; restart cleanly from 0 once.
+            return fetch_from_http_uri(uri, entry, part_path, 0, err, err_size);
+        }
+        set_errf(err, err_size, "unexpected HTTP status %ld on ranged request", code);
+        return -1;
     }
     return 0;
 }
@@ -437,7 +483,11 @@ int dl_fetch_entry(const dl_entry *entry, const dl_fetch_opts *opts, char *err, 
     }
 
     struct stat target_st;
-    if (stat(target, &target_st) == 0) {
+    if (lstat(target, &target_st) == 0) {
+        if (!S_ISREG(target_st.st_mode)) {
+            set_errf(err, err_size, "%s: '%s' is not a regular file", entry->name, target);
+            return -1;
+        }
         int vr = dl_verify_file(target, entry, err, err_size);
         if (vr == 0) {
             printf("%s: already verified (%s)\n", entry->name, target);
@@ -472,7 +522,7 @@ int dl_fetch_entry(const dl_entry *entry, const dl_fetch_opts *opts, char *err, 
 
     uint64_t resume_from = 0;
     struct stat part_st;
-    if (stat(part, &part_st) == 0) {
+    if (lstat(part, &part_st) == 0) {
         if (!S_ISREG(part_st.st_mode)) {
             set_errf(err, err_size, "%s: '%s' is not a regular file", entry->name, part);
             return -1;
@@ -520,7 +570,11 @@ int dl_fetch_entry(const dl_entry *entry, const dl_fetch_opts *opts, char *err, 
         }
         fprintf(stderr, "warning: %s: source %s failed: %s\n", entry->name, uri, last_err);
         // Re-check .part length before trying next source.
-        if (stat(part, &part_st) == 0 && S_ISREG(part_st.st_mode)) {
+        if (lstat(part, &part_st) == 0) {
+            if (!S_ISREG(part_st.st_mode)) {
+                set_errf(err, err_size, "%s: '%s' is not a regular file", entry->name, part);
+                return -1;
+            }
             if ((uint64_t)part_st.st_size > entry->size) {
                 unlink(part);
                 set_err(err, err_size, "partial file exceeded expected size");

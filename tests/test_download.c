@@ -264,6 +264,25 @@ static void test_fetch_resume_tamper_fallback(const char *work) {
     assert(dl_fetch_entry(&entry, &opts_bad, err, sizeof(err)) != 0);
     assert(!file_exists(target));
 
+    // 7. Symlink at destination .part is refused without modifying or deleting the symlink target.
+    char victim[1024];
+    snprintf(victim, sizeof(victim), "%s/victim.txt", work);
+    const char *sentinel = "KEEP_ME_SAFE";
+    write_file_bytes(victim, sentinel, strlen(sentinel));
+    unlink(part);
+    assert(symlink(victim, part) == 0);
+    assert(dl_fetch_entry(&entry, &opts_ok, err, sizeof(err)) != 0);
+    struct stat lst;
+    assert(lstat(part, &lst) == 0 && S_ISLNK(lst.st_mode));
+    assert(file_exists(victim));
+    FILE *vf = fopen(victim, "rb");
+    assert(vf != NULL);
+    char vbuf[32];
+    size_t vn = fread(vbuf, 1, sizeof(vbuf), vf);
+    fclose(vf);
+    assert(vn == strlen(sentinel) && memcmp(vbuf, sentinel, vn) == 0);
+    unlink(part);
+
     printf("fetch/resume/tamper/fallback: ok\n");
 }
 
