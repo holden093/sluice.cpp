@@ -58,7 +58,7 @@ env -u SLUICE_PLE_AHEAD -u SLUICE_PLE_CPU "$build/sluice" -m "$model" --prompt-c
     > "$work/pc_store.out" 2> "$work/pc_store.log" || rc=$?
 [ "$rc" = 0 ] || { tail -5 "$work/pc_store.log"; fail pc_store "rc $rc"; }
 [ -f "$work/pcache_seed" ] || fail pc_store "no prompt cache file written"
-python3 -I "$here/check_gpu_forward.py" "$work/pc_store.log" > /dev/null || fail pc_store "not the GPU forward"
+python3 -I "$here/check_gpu_forward.py" "$work/pc_store.log" --no-generation > /dev/null || fail pc_store "not the GPU forward"
 
 run_pc() {
     local name=$1

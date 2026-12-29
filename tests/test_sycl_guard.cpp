@@ -120,7 +120,7 @@ int main(int argc, char **argv) {
         {"table-gen", "sk_mm_experts_gen", "'table'", "is null"},
         {"table-few", "sk_mm_experts", "'table'", "is null"},
         {"mm-w", "sk_mm", "'w'", "is null"},
-        {"mm-x", "sk_bf16_pack_into", "'x'", "is null"},
+        {"mm-x", "sk_mm", "'x'", "is null"},
         {"mm-y", "sk_mm", "'y'", "is null"},
     };
     int bad = 0;

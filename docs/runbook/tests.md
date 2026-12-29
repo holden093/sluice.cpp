@@ -136,7 +136,7 @@
    - `gpu_present` runs the `sycl_mem` test with `LD_LIBRARY_PATH` unset. It FAILS (it does not skip) when the build finds no Level Zero GPU. A binary that cannot load the oneAPI libraries therefore cannot turn all GPU tests into silent skips.
    - On a machine that has no GPU, set `SLUICE_TEST_ALLOW_NO_GPU=1`. Then `gpu_present` reports a skip (exit 77), and the GPU tests skip with their reason (`no Level Zero GPU (<reason>): skipped`).
    - Tests that write large dump files remove them automatically when they pass and keep them when they fail; set `SLUICE_TEST_KEEP_DUMPS=1` to keep dumps after a pass.
-   - `lp_flash_hash` checks the bit hashes of flash list attention against `tests/test_lp_flash_hashes.txt` (skipping entries marked `PENDING_LAPTOP_GPU` until recorded on the GPU; changing expected hashes requires explicit approval with `SLUICE_LP_HASH_APPROVE=1`).
+   - `lp_flash_hash` checks the bit hashes of flash list attention against `tests/test_lp_flash_hashes.txt` (any entry marked `PENDING_LAPTOP_GPU` skips until recorded on the GPU; changing expected hashes requires explicit approval with `SLUICE_LP_HASH_APPROVE=1`).
    - The number of registered tests depends on which model and build options are enabled; run `ctest --test-dir build -N` to see the exact list for your build.
 
    `ctest -j` is safe. The tests that load the model or hold many GiB share the ctest resource lock `model`, and they run one at a time. The light tests (`names`, `cmake_config`, `gpu_present`, `expert_cache`, `sampler`, `governor`, `kernels`, `io_probe`) run in parallel with them.
