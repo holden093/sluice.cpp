@@ -373,9 +373,10 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
     }
     FILE *fp = fdopen(dfd, resume_from > 0 ? "ab" : "wb");
     if (!fp) {
+        int saved_errno = errno;
         close(dfd);
         curl_easy_cleanup(curl);
-        set_errf(err, err_size, "cannot fdopen '%s' for writing: %s", part_path, strerror(errno));
+        set_errf(err, err_size, "cannot fdopen '%s' for writing: %s", part_path, strerror(saved_errno));
         return -1;
     }
 
@@ -395,7 +396,7 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
 
     const int is_https = (strncmp(uri, "https://", 8) == 0);
     curl_easy_setopt(curl, CURLOPT_URL, url);
-#if defined(CURLOPT_PROTOCOLS_STR) && defined(CURLOPT_REDIR_PROTOCOLS_STR)
+#if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x075500
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, is_https ? "https" : "http,https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, is_https ? "https" : "http,https");
 #else
