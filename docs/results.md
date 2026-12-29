@@ -35,7 +35,7 @@ Past 2,051 tokens, Qwen4 switches to GPU sparse attention: for each token, an in
 
 Measured on 29 December 2026 with the default GPU build: batch size 2,048, BF16 n-gram table, depth-1 drafting (the default), greedy sampling, AC power, a warm cache, and a memory cap of 20 GiB for the program. The context was `-c 131072`, `-c 20200` and `-c 8400` for the three lengths. `--cache-mib` was 12288, but for the longest prompt 10240 (IQ3_S) and 8192 (antirez). "Before" is the same program with only the last change switched off (`SLUICE_LP_FLASH_GATHER=1`), in interleaved runs.
 
-The desktop shares the processor and the GPU with sluice. **A desktop app was drawing in every run**, as in daily use: other programs (mostly a chat program that redraws its window, and the desktop's own display process) used 20 to 27 seconds of CPU time a minute. No run was made on a quiet desktop.
+The desktop shares the processor and the GPU with sluice. **A desktop app was drawing in every run of the table**, as in daily use: other programs (mostly a chat program that redraws its window, and the desktop's own display process) used 20 to 27 seconds of CPU time a minute. One further run of the 128,559-token prompt on IQ3_S had a quiet desktop while the timed prompt was read (other programs used about 2 seconds of CPU time a minute): it read the prompt at about 480 tok/s. That is one run, so it is not in the table.
 
 | Prompt, model file | Before the last change | Today | Prompt time today | Generation today |
 |---|---|---|---|---|
@@ -50,11 +50,11 @@ Each cell is the median and the range of 3 runs. 128 tokens were generated after
 
 - **The last change alone** reads the prompt 14 to 16% faster on both files and at both lengths, and the ranges do not overlap. Three of the four gains are just below the noise rule at the top of this page (15%), and one is just above it.
 - **All three changes together:** on 28 December, with a desktop app drawing too, the 128,559-token prompt of IQ3_S was read at 276 tok/s (272 to 284) with the first two switched off and the third not yet made. Today it is 424 tok/s, about 50% faster: 5 minutes instead of 7.8. These are two sessions, so take it as a rough figure.
-- **Generation:** no gain is shown after the 128,559-token prompt. The ranges with and without the last change overlap. After 8,192 tokens the differences (1 to 2%) are far below the noise rule. An earlier version of this page gave 12% for the first two changes; at equal desktop load it was 5%, below the noise rule.
+- **Generation:** no gain is shown after the 128,559-token prompt. The ranges with and without the last change overlap. After 8,192 tokens the differences (1 to 2%) are far below the noise rule.
 - The long prompt is a list of names and numbers that is easy to draft (every draft was accepted), so other text generates more slowly.
 - The goal for long prompts is 700 to 1,000 tok/s. It is **not reached**: at 128,559 tokens sluice is at about 60% of the lower end.
 
-One number is older: Unsloth UD-IQ4_XS reads 8,192 tokens at 423 tok/s (416 to 423), measured on 23 December 2026 with `--cache-mib 12288`, before the three changes. Every run, the steps before, and the runs on a quiet desktop are in [the long-prompt archive](history/2026-12-long-prompts/results.md).
+One number is older: Unsloth UD-IQ4_XS reads 8,192 tokens at 423 tok/s (416 to 423), measured on 23 December 2026 with `--cache-mib 12288`, before the three changes. Every run of the table, the steps before, and the runs on a quiet desktop are in [the long-prompt archive](history/2026-12-long-prompts/results.md).
 
 ## Qwen4-35B-A3B: drafting, quality, and CPU speed
 

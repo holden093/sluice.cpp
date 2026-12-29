@@ -150,6 +150,8 @@ The desktop column is as in the section above. Every run had the label "app draw
 
 The first 20,000-token run of antirez's file (461.79 tok/s) is far below the other two; the cause was not looked for.
 
+**One run with a quiet desktop during the timed pass.** Made once, during the final check of the branch, with the default program of that day: DASLab IQ3_S, 128,559 tokens, a warm pass first, default drafting, `-c 131072 --cache-mib 10240`, memory cap 20 GiB, 128 generated tokens, 1-minute load 2.47 at the start. It read the prompt at **480.60 tok/s** (267.50 s) and generated at 24.24 tok/s. The CPU seconds of all other programs, minute by minute, were 23.1, 23.4, 22.3, 15.1, 2.4, 1.7, 1.7, 1.6 and 1.9 (9.99 a minute over the whole run): the desktop app drew during the load and the warm pass, and the timed pass was the last five (2.4, 1.7, 1.7, 1.6, 1.9). It is one run with no "before" arm, so it is not in the table above and no gain is computed from it.
+
 **Where the time goes now.** One run of IQ3_S's 128,559-token prompt with the default, without drafting (`--draft-max 0`) and with `SLUICE_GPU_PROFILE=1`, the other conditions as above (desktop app drawing, 23.4): 442.88 tok/s, 289.9 s in the profiled batches. The profile runs the steps one at a time. Stages of 1.5 s or more:
 
 | Stage | Seconds | Share |
