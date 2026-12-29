@@ -1,6 +1,6 @@
 #!/bin/bash
 # BLT B1: only the programs that run SYCL kernels carry device code. cmake/device_link.cmake writes LIST (link_classes.txt in the build
-# directory): one line per program that links sluicecore, "<class> <file> <target> <built-by-all>", class device or host. MODE is the build:
+# directory): one line per program that links sluicecore, "<class> <target> <built-by-all> <file>", class device or host. MODE is the build:
 #   aot  (SLUICE_SYCL_TARGET set): every device program has a non-empty ahead-of-time image section __CLANG_OFFLOAD_BUNDLE__sycl-spir64_gen*,
 #        every host program has no __CLANG_OFFLOAD_BUNDLE__sycl* section at all;
 #   jit  (SLUICE_SYCL_TARGET empty): the same with a non-empty JIT image section __CLANG_OFFLOAD_BUNDLE__sycl-spir64;
