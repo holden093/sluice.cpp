@@ -1,5 +1,5 @@
 #!/bin/bash
-# E5.10: the default thread count follows the backend that decodes. When the GPU backend runs, the pool is the 4 P-cores (cpu0-3: the pool pins worker i to cpu i); with --cpu, in a
+# E5.10: the default thread count follows the backend that decodes. When the GPU backend runs, the pool uses the discovered P-cores (4 on Lunar Lake); with --cpu, or in a
 # CPU-only build (SLUICE_SYCL=OFF: the default GPU run falls back to the CPU) it is 8. -t and the config key `threads` override both. Read from the "settings" line of --stats of
 # a one-token run; no answer is compared.
 # Usage: tests/test_threads_default.sh model.gguf [build dir] [ON|OFF: the SLUICE_SYCL option of that build, default ON]

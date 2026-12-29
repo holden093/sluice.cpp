@@ -208,7 +208,7 @@ The memory row compares two different mechanisms. sluice locks its cache in RAM 
 ## Requirements
 
 - Linux. On Ubuntu 26.04, `tools/setup.sh` installs every required package.
-- An x86-64 CPU with AVX2, FMA, F16C, and AVX-VNNI-INT8. The build targets the build machine (`-march=native`) by default, or Lunar Lake in a [precompiled package](#precompiled-package). If a CPU has AVX but lacks another required feature, the programs print what is missing and exit with status 7. Without AVX, `sluice` and `sluice-server` in a GPU build stop with an illegal instruction.
+- An x86-64 CPU with AVX2, FMA, F16C, and either AVX-VNNI-INT8 or AVX-VNNI. The build targets the build machine (`-march=native`) by default, or Lunar Lake in a [precompiled package](#precompiled-package). If a CPU has AVX but lacks another required feature, the programs print what is missing and exit with status 7. Without AVX, `sluice` and `sluice-server` in a GPU build stop with an illegal instruction.
 - An Intel Lunar Lake GPU with Level Zero. Without it, add `--cpu` to run on the CPU (much slower).
 - CMake 3.20 or newer, `make`, and `gcc`.
 - For the GPU build: Intel oneAPI DPC++ compiler (`icpx`) and the Level Zero loader and headers. Without oneAPI, pass `-DSLUICE_SYCL=OFF` to build CPU-only.

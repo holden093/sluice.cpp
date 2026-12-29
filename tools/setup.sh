@@ -129,10 +129,10 @@ installed() {
 }
 newer() { dpkg --compare-versions "$1" gt "$2"; }
 
-# The state of a CPU feature: yes, missing, or unknown without a gcc that knows it. /proc/cpuinfo does not name AVX-VNNI-INT8 on every kernel that
+# The state of a CPU feature: yes, missing, or unknown without a gcc that knows it. /proc/cpuinfo does not name AVX-VNNI-INT8 or AVX-VNNI on every kernel that
 # has it, so gcc is asked, in English: it can translate "enabled". The output goes to /dev/null because gcc otherwise makes a temporary file for it.
 read_cpu() { cpu=$(LC_ALL=C gcc -march=native -Q --help=target -S -o /dev/null 2> /dev/null || true); }
-features=("AVX2 -mavx2" "FMA -mfma" "F16C -mf16c" "AVX-VNNI-INT8 -mavxvnniint8") # the names are those of src/cpu_check.c
+features=("AVX2 -mavx2" "FMA -mfma" "F16C -mf16c" "AVX-VNNI-INT8 -mavxvnniint8" "AVX-VNNI -mavxvnni") # the names are those of src/cpu_check.c
 feature_state() {
     case $(awk -v f="$1" '$1 == f { print $2 }' <<< "$cpu") in
         '[enabled]') echo yes ;;
@@ -148,9 +148,14 @@ cpu_with() { # STATE: the names of the features that have it
     echo "$names"
 }
 refuse_old_cpu() {
-    local missing
-    missing=$(cpu_with missing)
-    [ -z "$missing" ] || stop 1 "sluice needs a CPU with AVX2, FMA, F16C and AVX-VNNI-INT8; missing here: $missing"
+    local f missing=
+    for f in "AVX2 -mavx2" "FMA -mfma" "F16C -mf16c"; do
+        [ "$(feature_state "${f#* }")" = missing ] && missing+="${missing:+, }${f% *}"
+    done
+    if [ "$(feature_state -mavxvnniint8)" = missing ] && [ "$(feature_state -mavxvnni)" = missing ]; then
+        missing+="${missing:+, }AVX-VNNI-INT8 or AVX-VNNI"
+    fi
+    [ -z "$missing" ] || stop 1 "sluice needs a CPU with AVX2, FMA, F16C and (AVX-VNNI-INT8 or AVX-VNNI); missing here: $missing"
 }
 
 report() {

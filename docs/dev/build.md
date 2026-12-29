@@ -10,7 +10,7 @@ That build leaves the executable in the build directory. Run it as `build/sluice
 
 ## The server core, the agent and the fuzz tests
 
-Three parts of the tree need neither oneAPI nor the AVX-VNNI-INT8 CPU:
+Three parts of the tree need neither oneAPI nor AVX-VNNI-INT8 / AVX-VNNI:
 
 - `-DSLUICE_SERVER_CORE_ONLY=ON` builds only `src/server/` (the HTTP server core with its stand-in engine) and its tests, the fuzz replays of the engine parsers (`cmake/fuzz_parsers.cmake`) and, with `-DSLUICE_AGENT=ON`, the agent and its tests (`cmake/agent.cmake`, `cmake/fuzz_agent.cmake`). No engine source is compiled, so any x86-64 machine with a C compiler and Python 3 can build and test it (the agent of such a build needs nothing special of the CPU, and its [CPU check](#the-cpu-check-at-the-start) asks for nothing): `cmake -S . -B build-core -DSLUICE_SERVER_CORE_ONLY=ON -DSLUICE_AGENT=ON && cmake --build build-core -j4 && ctest --test-dir build-core`. `-DSLUICE_SANITIZE=address,undefined` makes a checking build (core-only builds only).
 - `-DSLUICE_AGENT` (ON by default; OFF leaves the agent out) builds `sluice-agent`, its tests and the fuzz replays of its input handling next to the full program. The agent runs commands in a sandbox of `bubblewrap` (`bwrap`), so the tests that run commands (`agent_command`, `agent_cmd`) need it installed.

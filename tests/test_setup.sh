@@ -46,7 +46,7 @@ cat > "$work/stubs/gcc" << 'EOF'
 [ -z "$OLD_GCC" ] || { echo "  -mtune=native"; exit 0; }
 on=abilitato off=disabilitato
 [ "$LC_ALL" != C ] || on=enabled off=disabled
-for f in avx2 fma f16c avxvnniint8; do
+for f in avx2 fma f16c avxvnniint8 avxvnni; do
     case " $LACKS " in *" $f "*) state=$off ;; *) state=$on ;; esac
     printf '  -m%-28s[%s]\n' "$f" "$state"
 done
@@ -223,25 +223,27 @@ says "it shows the root commands first" "sudo apt-get update" "libze1=1.34.0-1~2
 run "the same for the route build" 3 "" --route build --build-dir "$work/new"
 run "with --yes it starts the first command, which fails (stub), and stops there" 5 "sudo apt-get update;" --route runtime --yes
 USER_ID=0 run "root runs the same command without sudo" 5 "apt-get update;" --route runtime --yes
-LACKS=avxvnniint8 run "a CPU without AVX-VNNI-INT8 is refused before anything is installed (route build)" 1 "" --route build --yes --build-dir "$work/new"
-says "the message names it" AVX-VNNI-INT8
+LACKS="avxvnniint8 avxvnni" run "a CPU without AVX-VNNI-INT8 or AVX-VNNI is refused before anything is installed (route build)" 1 "" --route build --yes --build-dir "$work/new"
+says "the message names both" "missing here: AVX-VNNI-INT8 or AVX-VNNI"
 for f in "avx2 AVX2" "fma FMA" "f16c F16C"; do
     LACKS=${f% *} run "a CPU without ${f#* } is refused too" 1 "" --route build --yes --build-dir "$work/new"
-    [ "$(tail -n 1 "$work/err")" = "error: sluice needs a CPU with AVX2, FMA, F16C and AVX-VNNI-INT8; missing here: ${f#* }" ]
+    [ "$(tail -n 1 "$work/err")" = "error: sluice needs a CPU with AVX2, FMA, F16C and (AVX-VNNI-INT8 or AVX-VNNI); missing here: ${f#* }" ]
     check "the message names ${f#* } alone" $?
 done
-LACKS="avx2 fma f16c avxvnniint8" run "a CPU without any of them is refused" 1 "" --route build --yes --build-dir "$work/new"
-says "the message names all" "missing here: AVX2, FMA, F16C, AVX-VNNI-INT8"
+LACKS="avx2 fma f16c avxvnniint8 avxvnni" run "a CPU without any of them is refused" 1 "" --route build --yes --build-dir "$work/new"
+says "the message names all" "missing here: AVX2, FMA, F16C, AVX-VNNI-INT8 or AVX-VNNI"
 
 # 6. the versions
 with() { awk -v p="$1" -v v="$2" '$1 == p { $2 = v } { print }' "$work/all" > "$work/changed"; } # PACKAGE VERSION: the installed packages, one changed
 INSTALLED=$work/all run "every pinned version is installed" 0 "" --route runtime
 says "it says that there is nothing to install" "nothing to install"
 says "the report names a package with its tested and its installed version, the memory limit and the test root" "  libze1 1.34.0-1~26.04~ppa1: 1.34.0-1~26.04~ppa1" \
-    "Locked memory (ulimit -l): $(ulimit -l) " "GPU:" "AVX-VNNI-INT8: yes" "note: SLUICE_TEST_ROOT is set (for tests only): the system and the package sources are read from $work/roots/ubuntu"
+    "Locked memory (ulimit -l): $(ulimit -l) " "GPU:" "AVX-VNNI-INT8: yes" "AVX-VNNI: yes" "note: SLUICE_TEST_ROOT is set (for tests only): the system and the package sources are read from $work/roots/ubuntu"
 says "the last message says what to do with the tarball" "unpack the tarball" "bin/sluice --version"
-LACKS=avxvnniint8 INSTALLED=$work/all run "the route runtime does not refuse a CPU" 0 "" --route runtime
-says "but the report says what is missing" "AVX-VNNI-INT8: missing"
+LACKS=avxvnniint8 INSTALLED=$work/all run "the route runtime reports AVX-VNNI-INT8 missing and AVX-VNNI yes" 0 "" --route runtime
+says "report shows AVX-VNNI-INT8 missing and AVX-VNNI yes" "AVX-VNNI-INT8: missing" "AVX-VNNI: yes"
+LACKS="avxvnniint8 avxvnni" INSTALLED=$work/all run "the route runtime does not refuse a CPU" 0 "" --route runtime
+says "but the report says what is missing" "AVX-VNNI-INT8: missing" "AVX-VNNI: missing"
 with libze1 1.99.0-1
 INSTALLED=$work/changed run "a newer version is refused" 4 "" --route runtime --yes
 says "the message names the package, both versions and the option" libze1 1.34.0-1~26.04~ppa1 1.99.0-1 --allow-newer
@@ -506,7 +508,7 @@ for route in build runtime; do
     grep ' libze1=' "$work/$route.calls" | tr ' ' '\n' | grep = | LC_ALL=C sort > "$work/pins.want"
     grep ' apt-get install -y .*libze1' "$CALLS" | tr ' ' '\n' | grep = | LC_ALL=C sort > "$work/pins"
     same "route $route: every package has its pinned version in the call" "$work/pins.want" "$work/pins"
-    says "route $route: without gcc the CPU features are not known yet" "AVX2: not known yet" "FMA: not known yet" "F16C: not known yet" "AVX-VNNI-INT8: not known yet"
+    says "route $route: without gcc the CPU features are not known yet" "AVX2: not known yet" "FMA: not known yet" "F16C: not known yet" "AVX-VNNI-INT8: not known yet" "AVX-VNNI: not known yet"
     ! grep -q ': missing' "$work/err"
     check "route $route: and none is called missing" $?
     says "route $route: the report names the packages that are not installed" "  libze1 1.34.0-1~26.04~ppa1: not installed" "  intel-ocloc 26.40.40196.15-1~26.04~ppa1: not installed (route build only)"
@@ -582,8 +584,10 @@ calls_are "root and no sudo: the calls are the list without sudo" "$work/root.ca
 
 # after the installation: the CPU, the versions, the kernels
 no_build
-LACKS=avxvnniint8 fresh "gcc is there now and says that a CPU feature is missing" 1 --route build --yes
-says "cpu: the message names it" "missing here: AVX-VNNI-INT8"
+BUILDS=1 LACKS=avxvnniint8 fresh "gcc is there now and AVX-VNNI without AVX-VNNI-INT8 is accepted" 0 --route build --yes
+no_build
+LACKS="avxvnniint8 avxvnni" fresh "gcc is there now and says that a CPU feature is missing" 1 --route build --yes
+says "cpu: the message names it" "missing here: AVX-VNNI-INT8 or AVX-VNNI"
 calls_are "cpu: nothing is called after the installation" "$work/installed.calls"
 OLD_GCC=1 fresh "a gcc that does not know the features" 5 --route build --yes
 says "old gcc: the message says so" "does not tell the CPU features"

@@ -46,7 +46,7 @@ typedef struct {
     size_t idle_floor_mib; // --idle-floor-mib: the cache's size while released (0: the smallest it can be)
     float temp, top_p, min_p, presence, draft_p_min;
     unsigned given; // bit PK_x: the flag was on the command line, so it wins over every profile layer
-    unsigned mgiven; // bit CK_x: the machine flag (-m, -P, -c, -b, -t, --cpu/--gpu, --mem-target-gib, --tools, --tools-max-calls, --tui-mouse, --status) was on the command line, so it wins over the config file
+    unsigned mgiven; // bit CK_x: the machine flag (-m, -P, -c, -b, -t, --cpus, --cpu/--gpu, --mem-target-gib, --tools, --tools-max-calls, --tui-mouse, --status) was on the command line, so it wins over the config file
     const char *config_path;
     int no_config;
     const cfgvals *cfg; // the config file's values for this model (NULL without a config file)
@@ -77,7 +77,7 @@ static void usage(void) {
         "  -n N                tokens to generate (default 128)\n"
         "  -c N                context size (default 32768)\n"
         "  -b N                prompt batch size (default 2048)\n"
-        "  -t N                threads (default 4 on the GPU, the 4 P-cores; 8 with --cpu or without a GPU backend)\n"
+        "  -t N                threads (default: discovered P-cores on the GPU, 4 on Lunar Lake; all physical cores with --cpu or without a GPU backend)\n"
         "  --cpus LIST|all     CPUs for the worker pool (e.g. 0-3,6,8-9 or all physical cores; default: discovered P-cores first; config key cpus)\n"
         "  --no-pin            do not pin worker threads to specific CPUs\n"
         "  --cache-mib N       expert cache in MiB (default: the preset's, else the profile's 8192)\n"

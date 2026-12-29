@@ -86,10 +86,10 @@ endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
 
-# Built for the CPU of this machine, unless SLUICE_MARCH says otherwise: AVX2, FMA, F16C and AVX-VNNI-INT8 are required.
-# The CPU target of every source but src/cpu_check.c, which stops the programs on a CPU without them (cmake/cpu_check.cmake). "native" (the default) is the machine that builds. On a machine that lacks AVX-VNNI-INT8 (the CPU kernels need it),
+# Built for the CPU of this machine, unless SLUICE_MARCH says otherwise: AVX2, FMA, F16C, and either AVX-VNNI-INT8 or AVX-VNNI are required.
+# The CPU target of every source but src/cpu_check.c, which stops the programs on a CPU without them (cmake/cpu_check.cmake). "native" (the default) is the machine that builds. On a machine that lacks AVX-VNNI-INT8 and AVX-VNNI (or to test Lunar Lake on a machine without AVX-VNNI-INT8),
 # build for the target that the tests will run on, for instance -DSLUICE_MARCH=lunarlake, and run the tests under an emulator (docs/dev/build.md). The package is built for lunarlake too (tools/package.sh).
-set(SLUICE_MARCH "native" CACHE STRING "the value of -march= for every source but src/cpu_check.c (native: the machine that builds; lunarlake: for a machine without AVX-VNNI-INT8 that runs the tests under Intel SDE)")
+set(SLUICE_MARCH "native" CACHE STRING "the value of -march= for every source but src/cpu_check.c (native: the machine that builds; raptorlake: AVX-VNNI fallback; lunarlake: AVX-VNNI-INT8)")
 add_compile_options(-march=${SLUICE_MARCH} -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 set(CMAKE_C_FLAGS_RELEASE "-O3 -fno-math-errno")
 
