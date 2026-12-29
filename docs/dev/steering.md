@@ -10,7 +10,7 @@ Activation steering modifies hidden states during the forward pass using a per-l
    - `general.alignment` metadata is honored (default 32 bytes).
    - Validation rejects truncated headers/data, duplicate `direction.<layer>` entries, unsupported types, layer indices `>= n_layer`, element counts not equal to `n_embd`, and non-finite (`NaN`/`Inf`) values.
 2. **Raw `SLVS` v1 format**
-   - 24-byte little-endian header: magic `"SLVS"`, `u32 version = 1`, `u32 n_layer`, `u32 n_embd`, `u32 site` (`0 = ffn`, `1 = attn`), `u32 flags = 0`, followed by `float[n_layer * n_embd]`.
+   - 24-byte little-endian header: magic `"SLVS"`, `u32 version = 1`, `u32 n_layer`, `u32 n_embd`, `u32 site` (only `0 = ffn` is currently supported; `1 = attn` is refused at load time), `u32 flags = 0`, followed by `float[n_layer * n_embd]`.
    - Validation checks exact file size, matching model dimensions, valid site/flags, and finite values.
 
 ## Modes and numerical rules

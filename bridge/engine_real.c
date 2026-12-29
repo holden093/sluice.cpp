@@ -229,6 +229,10 @@ static int request_settings(const engine *e, const engine_request *r, settings *
         if (!found) { snprintf(err, errsz, "unknown preset '%s'", r->preset); return -1; }
     }
     *out = *base;
+    if ((r->set & ENG_SET_STEER_SCALE) && r->steer_scale != 0.0 && !model_steer_loaded(e->o.m)) {
+        snprintf(err, errsz, "steer_scale requires the server to be started with --steer");
+        return -1;
+    }
     if (r->enable_thinking >= 0) out->v[PK_THINK].num = r->enable_thinking ? 1 : 0;
     if (r->reasoning_effort && *r->reasoning_effort) {
         const char *eff = r->reasoning_effort;

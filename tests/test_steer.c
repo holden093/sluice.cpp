@@ -258,6 +258,12 @@ static void test_gguf_formats_and_math(void) {
     write_slvs(p_bad, 1, (uint32_t)L, (uint32_t)D, 0, 0, raw_vecs);
     CHECK(steer_load(p_bad, L, D, STEER_ADD, -1, -1, err, sizeof err) == NULL, "reject raw NaN");
 
+    raw_vecs[0] = 0.0f;
+    err[0] = '\0';
+    write_slvs(p_bad, 1, (uint32_t)L, (uint32_t)D, STEER_SITE_ATTN, 0, raw_vecs);
+    CHECK(steer_load(p_bad, L, D, STEER_ADD, -1, -1, err, sizeof err) == NULL, "reject raw site=1 (attn)");
+    CHECK(strstr(err, "site=1") != NULL, "site=1 refusal message mentions site=1, got: %s", err);
+
     const int bad_layers[1] = {L};
     const uint32_t bad_types[1] = {0};
     write_gguf_cv(p_bad, 1, bad_layers, bad_types, D, vecs);

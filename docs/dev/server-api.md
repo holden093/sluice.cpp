@@ -101,7 +101,7 @@ This endpoint follows the OpenAI chat API. The server ignores request fields tha
 | `stream` | `true` sends the answer in pieces as it is made. Default `false`. |
 | `stream_options.include_usage` | `true` adds a last chunk with the usage block and an empty `choices`. Every earlier chunk then has `"usage": null`. Without it, no chunk has `usage`. |
 | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | Sampling settings: how the server picks the next token. `temperature: 0` always picks the most likely one. Ranges: `temperature` 0 or more; `top_p` and `min_p` 0 to 1; `top_k` a whole number, 0 or more; `presence_penalty` -2 to 2. |
-| `steer_scale` | Optional activation steering strength override for this request (`-100` to `100`). Requires the server to be started with `--steer`. `0` disables steering for this request. Included in the state key so prefix reuse never crosses different scales or vectors. |
+| `steer_scale` | Optional activation steering strength override for this request (`-100` to `100`). Non-zero values require the server to be started with `--steer` (otherwise HTTP 400 `invalid_request_error`). `0` disables steering for this request and is allowed without `--steer`. Included in the state key so prefix reuse never crosses different scales or vectors. |
 | `seed` | A number that makes random sampling repeatable. |
 | `max_tokens`, `max_completion_tokens` | The largest number of tokens in the answer, 1 or more. With both, `max_completion_tokens` counts. The server also has its own limit. |
 | `stop` | A string or a list of strings. Generation stops before the first one that appears. |

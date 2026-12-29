@@ -330,8 +330,12 @@ static int load_raw_slvs(const uint8_t *buf, size_t size, int n_layer, int n_emb
         if (err && errsz) snprintf(err, errsz, "raw steering file: unsupported flags 0x%x (expected 0)", flags);
         return -1;
     }
-    if (site != STEER_SITE_FFN && site != STEER_SITE_ATTN) {
-        if (err && errsz) snprintf(err, errsz, "raw steering file: invalid site %u (expected 0=ffn or 1=attn)", site);
+    if (site == STEER_SITE_ATTN) {
+        if (err && errsz) snprintf(err, errsz, "raw steering file: site=1 (attn) is not supported yet; only site=0 (ffn) is supported");
+        return -1;
+    }
+    if (site != STEER_SITE_FFN) {
+        if (err && errsz) snprintf(err, errsz, "raw steering file: invalid site %u (only 0=ffn is supported)", site);
         return -1;
     }
     if ((int)fn_layer != n_layer || (int)fn_embd != n_embd) {
