@@ -145,7 +145,49 @@ static uint64_t expert_span(int layer, int e) {
            span(specs[layer].down_off + (uint64_t)e * DOWN, DOWN);
 }
 
+// Returns 1 if the VMA covering addr has the given token (e.g. "hg") in /proc/self/smaps VmFlags, 0 otherwise.
+static int smaps_has_flag(const void *addr, const char *flag) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    assert(f);
+    const unsigned long long target = (unsigned long long)(uintptr_t)addr;
+    char line[512];
+    int in_vma = 0, found = 0;
+    const size_t flen = strlen(flag);
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long lo = 0, hi = 0;
+        char perm[8];
+        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perm) == 3) {
+            in_vma = (target >= lo && target < hi);
+            continue;
+        }
+        if (in_vma && !strncmp(line, "VmFlags:", 8)) {
+            const char *p = line + 8;
+            while (*p) {
+                while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+                if (!*p) break;
+                const char *s = p;
+                while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+                if ((size_t)(p - s) == flen && !memcmp(s, flag, flen)) {
+                    found = 1;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--huge-map")) {
+        const size_t sz = (size_t)4 << 20;
+        void *q = map_locked(sz);
+        assert(smaps_has_flag(q, "hg") && "SLUICE_TEST_HUGE_MAP=1 should set hg");
+        munmap(q, sz);
+        return 0;
+    }
+    unsetenv("SLUICE_TEST_HUGE_MAP");
     (void)argc;
     char path[4096];
     snprintf(path, sizeof path, "%s.tmp", argv[0]);
@@ -1418,6 +1460,25 @@ int main(int argc, char **argv) {
         }
         int st = 0;
         assert(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && "T34 child");
+    }
+    {   // T36: map_locked() leaves MADV_HUGEPAGE off by default; map_locked_opt(, 1) and SLUICE_TEST_HUGE_MAP=1 set hg.
+        const size_t sz = (size_t)4 << 20;
+        void *a = map_locked(sz);
+        assert(!smaps_has_flag(a, "hg") && "map_locked() must not set hg by default");
+        munmap(a, sz);
+        void *b = map_locked_opt(sz, 1);
+        assert(smaps_has_flag(b, "hg") && "map_locked_opt(, 1) must set hg");
+        munmap(b, sz);
+        fflush(stdout);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            setenv("SLUICE_TEST_HUGE_MAP", "1", 1);
+            execl(argv[0], argv[0], "--huge-map", (char *)NULL);
+            _exit(127);
+        }
+        int st = 0;
+        assert(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && "T36 child");
+        puts("T36 map_locked huge pages off by default ok");
     }
     puts("PASS");
     return 0;

@@ -77,7 +77,7 @@ verify cpu_long
 check "--cpu, 1,314-token prompt" $?
 
 # the KV cache's allocated part follows the context (-c 4096: 10 attention layers x K and V x 4 MiB, 0.08 GiB; 0.09 with the MTP head's layer); its resident part is
-# whole huge pages at this size (madvise HUGEPAGE), so how much of it is resident is not asserted
+# only the pages touched so far (MLOCK_ONFAULT, huge pages off by default), so how much of it is resident is not asserted
 awk '/^  KV cache/ { exit !($(NF - 2) >= 0.075 && $(NF - 2) <= 0.10) }' "$out/cpu_long.err"
 check "the KV cache's allocated part follows the context ($(awk '/^  KV cache/ { print $(NF - 2) }' "$out/cpu_long.err") GiB at -c 4096)" $?
 

@@ -71,7 +71,19 @@ void *map_locked_opt(size_t n, int huge) {
 #include "sycl/sycl_mem.h"
 #endif
 
-void *map_locked(size_t n) { return map_locked_opt(n, 1); }
+// Whether map_locked() asks for transparent huge pages (MADV_HUGEPAGE): no by default.
+// Huge-page faults stall in direct compaction and fall back under memory pressure.
+// SLUICE_TEST_HUGE_MAP=1 re-enables them (read once).
+static int huge_map_default(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SLUICE_TEST_HUGE_MAP");
+        on = (e && *e && atoi(e) != 0) ? 1 : 0;
+    }
+    return on;
+}
+
+void *map_locked(size_t n) { return map_locked_opt(n, huge_map_default()); }
 
 void *map_shared(size_t n) {
     void *p = map_locked(n);
