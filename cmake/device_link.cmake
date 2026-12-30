@@ -42,7 +42,7 @@ if(SLUICE_SYCL)
     # device bitcode (never a floating-point instruction) and from there the compiled code of 28 of 459 kernels (3 spill more);
     # -Xclang -fgpu-rdc after it gives the -cc1 the base's language option back: the device bitcode is then byte-identical to the
     # base's and all 459 kernels compile to the same instructions (BLT/B2/round-1 evidence: kernels.md, variants.md). The tree has
-    # no SYCL_EXTERNAL, which -fno-sycl-rdc forbids. Ahead-of-time builds only: in a JIT build the compile finishes no image, the
+    # no cross-TU SYCL_EXTERNAL definitions (only the __spirv_SDotKHR intrinsic declaration in src/sycl/kernels.cpp), which -fno-sycl-rdc allows. Ahead-of-time builds only: in a JIT build the compile finishes no image, the
     # link does the same work with and without the option, and nothing is gained, so the JIT build keeps its compile lines.
     # tests/check_link_classes.sh (link_classes) checks both words on every unit, and that a JIT build has none.
     if(SLUICE_SYCL_TARGET)

@@ -9,7 +9,7 @@ out=$1; shift
 SRC=${KD_SRC:-src}; OBJ=${KD_OBJ:-cpuh/obj}
 mkdir -p $OBJ
 for c in util tables; do [ $OBJ/$c.o -nt $SRC/$c.c ] || gcc -O2 -march=native -c -I$SRC $SRC/$c.c -o $OBJ/$c.o; done
-FL="-fsycl -O2 -std=c++17 -fp-model=precise -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -march=native -I$SRC -I$SRC/sycl -fsycl-device-code-split=per_kernel"
+FL="-fsycl -O2 -std=c++17 -fp-model=precise -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -Xspirv-translator -spirv-ext=+SPV_KHR_integer_dot_product -march=native -I$SRC -I$SRC/sycl -fsycl-device-code-split=per_kernel"
 for f in $SRC/sycl/kernels.cpp $SRC/sycl/kernels_misc.cpp $SRC/sycl/kernels_attn.cpp $SRC/sycl/sycl_guard.cpp $SRC/sycl/kernels_pack.cpp cpuh/shim.cpp; do
     [ -f $f ] || continue
     o=$OBJ/$(basename $f .cpp).o
