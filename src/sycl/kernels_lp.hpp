@@ -109,17 +109,204 @@ inline void idx_score(sycl::queue &q, const float *qv, const uint16_t *pool, flo
 }
 
 // One work-group (WG threads) a token. scores [n][ld]; blocks [n][K] ascending (the entries past count[t] are unspecified), count[t].
+// Fast path (K <= 512, nv > K, boundary 12-bit bucket <= 2048): 2 coalesced global reads of scores (12-bit MSB histogram in SLM, collect above+boundary in SLM,
+// finish radix select and tie-break by lowest id in SLM, sort ascending in SLM). Falls back to the 4-pass 8-bit global radix select when K > 512 or the boundary bucket overflows.
+// nv <= K picks every block [0, nv) with 0 global reads.
 inline void idx_topk(sycl::queue &q, const float *scores, int *blocks, int *count, int n, int pos0, int C, int ld, int K) {
-    constexpr int WG = 256;
+    constexpr int WG = 256, HIST = 4096, CAP = 2048, MAXK = 512;
     q.submit([&](sycl::handler &h) {
-        sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(256), h);
-        sycl::local_accessor<uint32_t, 1> sh(sycl::range<1>(4), h);
+        // smem layout: [0..4095] hist (pass 1) -> reused as cand_key[0..2047] + cand_id[0..2047] (pass 2+);
+        //              [4096..4607] out_ids[512]; [4608..4863] hist256[256]; [4864..4879] control vars.
+        sycl::local_accessor<uint32_t, 1> smem(sycl::range<1>(HIST + MAXK + 256 + 16), h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * WG, WG), [=](sycl::nd_item<1> it) {
             const int t = static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
             const int nv = sycl::min((pos0 + t + 1) / C, ld);
             const int need0 = sycl::min(K, nv);
             const float *row = scores + static_cast<size_t>(t) * ld;
             sycl::group<1> grp = it.get_group();
+            uint32_t *base = smem.get_multi_ptr<sycl::access::decorated::no>().get();
+            uint32_t *hist = base;                     // [4096]
+            uint32_t *ckey = base;                     // [2048] (aliases hist[0..2047])
+            uint32_t *cid = base + CAP;                // [2048] (aliases hist[2048..4095])
+            uint32_t *out_ids = base + HIST;           // [512]
+            uint32_t *h256 = base + HIST + MAXK;       // [256]
+            uint32_t *sh = base + HIST + MAXK + 256;   // [16]
+
+            if (need0 <= 0) {
+                if (tid == 0) count[t] = 0;
+                return;
+            }
+            if (nv <= K) {
+                for (int b = tid; b < nv; b += WG) blocks[static_cast<size_t>(t) * K + b] = b;
+                if (tid == 0) count[t] = nv;
+                return;
+            }
+
+            bool fallback = (K > MAXK);
+            if (!fallback) {
+                for (int i = tid; i < HIST; i += WG) hist[i] = 0;
+                sycl::group_barrier(grp);
+                for (int b = tid; b < nv; b += WG) {
+                    const uint32_t key = key_of(row[b]);
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(hist[key >> 20]).fetch_add(1u);
+                }
+                sycl::group_barrier(grp);
+                if (tid == 0) {
+                    uint32_t above = 0;
+                    int d = HIST - 1;
+                    for (; d > 0 && above + hist[d] < static_cast<uint32_t>(need0); d--) above += hist[d];
+                    const uint32_t bcnt = hist[d];
+                    sh[0] = static_cast<uint32_t>(d);                    // b_hi
+                    sh[1] = above;                                        // strict > b_hi count
+                    sh[2] = static_cast<uint32_t>(need0) - above;         // need inside b_hi bucket
+                    sh[3] = bcnt;                                         // bucket count
+                    sh[4] = 0;                                            // out_ids write cursor
+                    sh[5] = 0;                                            // cand write cursor
+                    sh[6] = (bcnt <= static_cast<uint32_t>(CAP) && above < static_cast<uint32_t>(MAXK)) ? 0u : 1u;
+                }
+                sycl::group_barrier(grp);
+                fallback = (sh[6] != 0u);
+            }
+
+            if (!fallback) {
+                const uint32_t b_hi = sh[0];
+                const uint32_t bcnt = sh[3];
+                const uint32_t need_b = sh[2];
+                // Read 2: emit strictly-above ids to out_ids, collect b_hi candidates to (ckey, cid).
+                for (int b = tid; b < nv; b += WG) {
+                    const uint32_t key = key_of(row[b]);
+                    const uint32_t hi = key >> 20;
+                    if (hi > b_hi) {
+                        const uint32_t p = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(sh[4]).fetch_add(1u);
+                        out_ids[p] = static_cast<uint32_t>(b);
+                    } else if (hi == b_hi) {
+                        const uint32_t p = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(sh[5]).fetch_add(1u);
+                        ckey[p] = key;
+                        cid[p] = static_cast<uint32_t>(b);
+                    }
+                }
+                sycl::group_barrier(grp);
+
+                // In SLM: refine the lower 20 bits of the threshold key T (passes at shifts 12, 6, 0 using h256).
+                if (tid == 0) {
+                    sh[7] = b_hi << 20;      // prefix
+                    sh[8] = 0xfff00000u;     // mask
+                    sh[9] = need_b;          // remaining to find
+                }
+                sycl::group_barrier(grp);
+                for (int pass = 0; pass < 3; pass++) {
+                    const int shift = (pass == 0) ? 12 : (pass == 1) ? 6 : 0;
+                    const uint32_t bins = (pass == 0) ? 256u : 64u;
+                    const uint32_t dmask = bins - 1u;
+                    h256[tid] = 0;
+                    sycl::group_barrier(grp);
+                    const uint32_t prefix = sh[7], mask = sh[8];
+                    for (uint32_t i = static_cast<uint32_t>(tid); i < bcnt; i += WG) {
+                        const uint32_t key = ckey[i];
+                        if ((key & mask) == prefix)
+                            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(h256[(key >> shift) & dmask]).fetch_add(1u);
+                    }
+                    sycl::group_barrier(grp);
+                    if (tid == 0) {
+                        uint32_t need = sh[9], ab = 0;
+                        int d = static_cast<int>(bins) - 1;
+                        for (; d > 0 && ab + h256[d] < need; d--) ab += h256[d];
+                        sh[9] = need - ab;
+                        sh[7] = prefix | (static_cast<uint32_t>(d) << shift);
+                        sh[8] = mask | (dmask << shift);
+                    }
+                    sycl::group_barrier(grp);
+                }
+
+                const uint32_t T = sh[7];
+                const uint32_t ties_left = sh[9];
+                // Count exact ties and emit strictly-above candidates in SLM.
+                if (tid == 0) sh[10] = 0; // total ties == T
+                sycl::group_barrier(grp);
+                for (uint32_t i = static_cast<uint32_t>(tid); i < bcnt; i += WG) {
+                    const uint32_t key = ckey[i];
+                    if (key > T) {
+                        const uint32_t p = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(sh[4]).fetch_add(1u);
+                        out_ids[p] = cid[i];
+                    } else if (key == T) {
+                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(sh[10]).fetch_add(1u);
+                    }
+                }
+                sycl::group_barrier(grp);
+                const uint32_t n_ties = sh[10];
+                if (n_ties <= ties_left) {
+                    for (uint32_t i = static_cast<uint32_t>(tid); i < bcnt; i += WG) {
+                        if (ckey[i] == T) {
+                            const uint32_t p = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(sh[4]).fetch_add(1u);
+                            out_ids[p] = cid[i];
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                } else {
+                    // Break exact ties by lowest block id using 4-pass 8-bit LSB-first? No, MSD-first ascending radix select on cid among ckey == T!
+                    if (tid == 0) {
+                        sh[7] = 0;          // id prefix
+                        sh[8] = 0;          // id mask
+                        sh[9] = ties_left;  // remaining ties to take
+                    }
+                    sycl::group_barrier(grp);
+                    for (int pass = 0; pass < 4; pass++) {
+                        const int shift = 24 - 8 * pass;
+                        h256[tid] = 0;
+                        sycl::group_barrier(grp);
+                        const uint32_t prefix = sh[7], mask = sh[8];
+                        for (uint32_t i = static_cast<uint32_t>(tid); i < bcnt; i += WG) {
+                            if (ckey[i] == T && (cid[i] & mask) == prefix)
+                                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(h256[(cid[i] >> shift) & 255u]).fetch_add(1u);
+                        }
+                        sycl::group_barrier(grp);
+                        if (tid == 0) {
+                            uint32_t need = sh[9], below = 0;
+                            int d = 0;
+                            for (; d < 255 && below + h256[d] < need; d++) below += h256[d];
+                            sh[9] = need - below;
+                            sh[7] = prefix | (static_cast<uint32_t>(d) << shift);
+                            sh[8] = mask | (255u << shift);
+                        }
+                        sycl::group_barrier(grp);
+                    }
+                    const uint32_t id_cut = sh[7];
+                    for (uint32_t i = static_cast<uint32_t>(tid); i < bcnt; i += WG) {
+                        if (ckey[i] == T && cid[i] <= id_cut) {
+                            const uint32_t p = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(sh[4]).fetch_add(1u);
+                            out_ids[p] = cid[i];
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                }
+
+                // Bitonic sort out_ids[0..need0) ascending in SLM (power-of-2 M <= 512, padded with 0xffffffffu).
+                uint32_t M = 1u;
+                while (M < static_cast<uint32_t>(need0)) M <<= 1;
+                for (uint32_t i = static_cast<uint32_t>(need0) + tid; i < M; i += WG) out_ids[i] = 0xffffffffu;
+                sycl::group_barrier(grp);
+                for (uint32_t k = 2u; k <= M; k <<= 1) {
+                    for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                        for (uint32_t i = static_cast<uint32_t>(tid); i < M; i += WG) {
+                            const uint32_t ixj = i ^ j;
+                            if (ixj > i) {
+                                const bool asc = (i & k) == 0u;
+                                const uint32_t a = out_ids[i], b = out_ids[ixj];
+                                if (asc ? (a > b) : (a < b)) {
+                                    out_ids[i] = b;
+                                    out_ids[ixj] = a;
+                                }
+                            }
+                        }
+                        sycl::group_barrier(grp);
+                    }
+                }
+                for (int i = tid; i < need0; i += WG) blocks[static_cast<size_t>(t) * K + i] = static_cast<int>(out_ids[i]);
+                if (tid == 0) count[t] = need0;
+                return;
+            }
+
+            // Fallback: original 4-pass 8-bit global radix select (handles K > 512 or boundary bucket > 2048).
             if (tid == 0) {
                 sh[0] = 0;          // prefix of the k-th key
                 sh[1] = 0;          // mask
@@ -128,18 +315,18 @@ inline void idx_topk(sycl::queue &q, const float *scores, int *blocks, int *coun
             sycl::group_barrier(grp);
             for (int pass = 0; pass < 4 && need0 > 0; pass++) {
                 const int shift = 24 - 8 * pass;
-                hist[tid] = 0;
+                h256[tid] = 0;
                 sycl::group_barrier(grp);
                 const uint32_t prefix = sh[0], mask = sh[1];
                 for (int b = tid; b < nv; b += WG) {
                     const uint32_t key = key_of(row[b]);
-                    if ((key & mask) == prefix) sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(hist[(key >> shift) & 255]).fetch_add(1u);
+                    if ((key & mask) == prefix) sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(h256[(key >> shift) & 255]).fetch_add(1u);
                 }
                 sycl::group_barrier(grp);
                 if (tid == 0) {  // the digit at which the running count from the top reaches `need`
                     uint32_t need = sh[2], above = 0;
                     int d = 255;
-                    for (; d > 0 && above + hist[d] < need; d--) above += hist[d];
+                    for (; d > 0 && above + h256[d] < need; d--) above += h256[d];
                     sh[2] = need - above;
                     sh[0] = prefix | (static_cast<uint32_t>(d) << shift);
                     sh[1] = mask | (255u << shift);
