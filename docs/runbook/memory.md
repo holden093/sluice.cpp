@@ -131,9 +131,10 @@ The pieces do not ask for huge pages. On a machine whose memory is in use, a hug
 
 ## Preload from the hot list
 
-In `--tui` and `-i` on the GPU, the idle loop fills the free slots of the cache with the most used experts. It starts when the cache has grown. The experts come from `profiles/<arch>.hotlist`. For qwen35moe the file is `profiles/qwen35moe.hotlist`, and `tools/make_hotlist.py` builds it from routing traces. The loop loads a chunk at a time while the prompt waits for input, and never during a turn.
+In `--tui` and `-i` on the GPU, the idle loop fills the free slots of the cache with the most used experts. It starts when the cache has grown. The experts come from `profiles/<arch>.hotlist`. Both `profiles/qwen4exp.hotlist` and `profiles/qwen35moe.hotlist` are shipped, and `tools/make_hotlist.py` builds them from routing traces. The loop loads a chunk at a time while the prompt waits for input, and never during a turn.
 
-- At `--cache-mib 8192`, the cache is full about 4.7 s after the launch. The first cold prompt then takes about 2 s instead of 4.3 s.
+- For Qwen4-35B-A3B (`IQ3_S`, `--cache-mib 8192`, desktop drawing), the preload loads 8.28 GiB in about 2.7 s and cuts a cold 920-token first prompt from 4.34 s to 2.69 s (median of 3 alternating runs).
+- For Qwen3.6-35B-A3B (`--cache-mib 8192`), the cache is full about 4.7 s after the launch, and a cold first prompt takes about 2 s instead of 4.3 s.
 - `--preload-hot on|off` sets it (config key `preload_hot`). The default is on when the list exists. If the list is missing, `on` prints a warning.
 - The log line `preload: X GiB of the hot list in Y s` shows with `SLUICE_TEST_IDLE_LOG=1`.
 - Tests: `SLUICE_TEST_HOTLIST=FILE` replaces the list. `SLUICE_TEST_PRELOAD_SYNC=1` loads all of it before the first prompt.

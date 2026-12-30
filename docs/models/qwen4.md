@@ -23,7 +23,7 @@ In `~/.config/sluice/config`, `[model NAME]` matches `Qwen4` and `35B-A3B` for a
 ## Features supported
 
 - Tokenizer matches llama.cpp on all test inputs.
-- Profile `profiles/qwen4exp.profile` supplies chat template, stop tokens, tool-call syntax, and Qwen's recommended sampling values.
+- Profile `profiles/qwen4exp.profile` supplies chat template, stop tokens, tool-call syntax, and Qwen's recommended sampling values. `profiles/qwen4exp.hotlist` lists the most used experts for startup preload on the GPU.
 - Reasoning effort supports four levels: `xhigh`, `high` (default), `low`, and `off` (same as `--think off`). In `--tui`, `/effort LEVEL` changes it mid-session.
 - Tool calling parses Qwen4's native tool syntax and feeds results back as `tool` turns.
 - N-gram table (PLE) rows are read from SSD with `O_DIRECT` (16 reads of 4 KiB per token) on the efficiency cores, with batch read-ahead during long GPU prompts (`SLUICE_PLE_AHEAD=0` disables read-ahead).

@@ -52,4 +52,4 @@ Refused keys (per-run options, test switches, `tools_root`, `system`) name the r
 - `chat.effort_off` is now optional (`settings_effort` returns `effort` when `think` is off and `chat.effort_off` is unset).
 - `tool.format` (`PK_TOOL_FORMAT`, `xml|json`), `tool.args_open` (`PK_TOOL_ARGS_OPEN`), `tool.item_sep` (`PK_TOOL_ITEM_SEP`), `tool.response_suffix` (`PK_TOOL_RESPONSE_SUFFIX`, `on|off`), and the `\s` space escape in `unescape()`.
 
-The `nemochonk` profile is included in `tools/package_files.txt` and tested in `tests/test_chat_render.c` (`nemochonk_profile`).
+The `nemochonk` profile is included in `tools/package_files.txt` and tested in `tests/test_chat_render.c` (`nemochonk_profile`). `profiles/qwen4exp.hotlist` ships alongside `profiles/qwen35moe.hotlist` in `tools/package_files.txt`.
