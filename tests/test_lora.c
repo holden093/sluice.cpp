@@ -490,6 +490,15 @@ int main(int argc, char **argv) {
         write_gguf(p_bad, "adapter", "qwen4exp", "lora", 1, 8.0f, bad_inf_f16, 2);
         assert(lora_load(mg, &sp, 1, err, sizeof err) == NULL);
 
+        // NaN in BF16 lora_a
+        nan_a[3] = NAN;
+        tspec_t bad_nan_bf16[] = {
+            {"blk.39.attn_q.weight.lora_a", 2, {D, RANK_A, 1, 1}, T_BF16, nan_a},
+            {"blk.39.attn_q.weight.lora_b", 2, {RANK_A, NQ, 1, 1}, T_BF16, ok_b},
+        };
+        write_gguf(p_bad, "adapter", "qwen4exp", "lora", 1, 8.0f, bad_nan_bf16, 2);
+        assert(lora_load(mg, &sp, 1, err, sizeof err) == NULL);
+
         // -Inf in lora_b (F32)
         float ok_a[RANK_A * D]; fill_seq(ok_a, RANK_A * D, 5.0f);
         float inf_b[NQ * RANK_A]; fill_seq(inf_b, NQ * RANK_A, 6.0f);

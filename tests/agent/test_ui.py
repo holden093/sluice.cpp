@@ -659,6 +659,14 @@ def main():
         s = start("--main-screen")
         s.sees("Gideon")
         check(b"\x1b[?1000h" not in s.out and b"\x1b[?1049h" not in s.out, "--main-screen leaves mouse and alt-screen off")
+        s.send("\x0b")  # Ctrl+K opens status drawer in alt-screen modal view
+        s.sees("Server status")
+        s.send("\x1b[6~")  # PgDn scrolls drawer (modal_top) without clearing chat follow
+        s.send("\x1b[5~")  # PgUp back to top (must not clear u->v.follow)
+        mark = len(s.out)
+        s.send("\x0b")  # Ctrl+K closes drawer
+        s.until(lambda sc: "Server status" not in sc.text(), "--main-screen Ctrl+K drawer closed")
+        check(b"\x1b[?1049l" in s.out[mark:], "--main-screen Ctrl+K + PgUp must exit alt-screen on close (follow stayed on)")
         s.send("\x04")
         s.finish(0)
 

@@ -1281,6 +1281,10 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
         else viewer_key(u, k, tk);
         return;
     }
+    if (u->cfg->main_screen && u->drawer && !u->pasting && !u->hs.on && scroll_key(u, k, tk)) {
+        if (u->v.modal_top < 0) u->v.modal_top = 0;
+        return;
+    }
     if (u->pasting) {  // everything between the paste marks is text (never runs commands or triggers keys)
         if (k == TK_PASTE_END) {
             u->pasting = 0;
