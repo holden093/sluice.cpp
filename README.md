@@ -81,7 +81,7 @@ On Qwen3.6, warm generation is about 18 tok/s at 32K context and 13 tok/s at 131
 
 ### Comparison with llama.cpp on the same laptop
 
-Measured with `Qwen4-35B-A3B-UD-IQ4_XS` (two-part file with the `IQ4_NL` n-gram table, 29.83 GiB total, identical bytes in both engines), 1,314-token prompt, 64 generated tokens, greedy sampling, `-c 4096 -b 2048`, AC power, median of 3 alternating runs on 30 December 2026 (desktop app drawing, 47.5 to 76.8 foreign CPU seconds per minute; details in [Results](docs/results.md#qwen4-35b-a3b-comparison-with-llamacpp)). `llama.cpp` (`5595b906d`, CPU-only Release build) uses `-lzm auto` to map the n-gram table on demand. `sluice` uses `--cache-mib 12288` with a warm expert cache (cold n-gram rows still read 36.0 MiB in 0.59 s during the prompt).
+Measured with `Qwen4-35B-A3B-UD-IQ4_XS` (two-part file with the `IQ4_NL` n-gram table, 29.83 GiB total, identical bytes in both engines), 1,314-token prompt, 64 generated tokens, greedy sampling, `-c 4096 -b 2048`, AC power, a 20 GiB memory cap, median of 3 alternating runs on 30 December 2026 (desktop app drawing, 47.5 to 76.8 CPU seconds per minute from other programs; details in [Results](docs/results.md#qwen4-35b-a3b-comparison-with-llamacpp)). `llama.cpp` (`5595b906d`, CPU-only Release build) uses `-lzm auto` and memory-maps the file under the 20 GiB cap so the OS can evict pages under pressure. `sluice` locks a `--cache-mib 12288` expert cache in RAM (`mlock2`) and runs with a warm expert cache (cold n-gram rows still read 36.0 MiB in 0.59 s during the prompt), so peak RSS does not compare like with like.
 
 | Engine and mode | Prefill (1,314 tok) | Generation (64 tok) | Peak RSS |
 |---|---|---|---|

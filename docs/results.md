@@ -83,7 +83,7 @@ Measured in December 2026 on `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` with `--cache-mib 
 
 ## Qwen4-35B-A3B: comparison with llama.cpp
 
-Measured on 30 December 2026 on the same 32 GiB Lunar Lake laptop with the same `Qwen4-35B-A3B-UD-IQ4_XS` two-part file (29.83 GiB total, `IQ4_NL` n-gram table in part 2), 1,314-token prompt, 64 generated tokens, greedy sampling, `-c 4096 -b 2048`, AC power, and a 20 GiB memory cap (median and range of 3 alternating runs per arm). `llama.cpp` is commit `5595b906d` (CPU-only Release build) with `-lzm auto` and `-ub 512`. `sluice` runs with `--cache-mib 12288` and `--warm-tokens 64`. A desktop app was drawing in every run (47.5 to 76.8 foreign CPU seconds per minute).
+Measured on 30 December 2026 on the same 32 GiB Lunar Lake laptop with the same `Qwen4-35B-A3B-UD-IQ4_XS` two-part file (29.83 GiB total, `IQ4_NL` n-gram table in part 2), 1,314-token prompt, 64 generated tokens, greedy sampling, `-c 4096 -b 2048`, AC power, and a 20 GiB memory cap (median and range of 3 alternating runs per arm). `llama.cpp` is commit `5595b906d` (CPU-only Release build) with `-lzm auto` and `-ub 512`. `sluice` runs with `--cache-mib 12288` and `--warm-tokens 64`. A desktop app was drawing in every run (47.5 to 76.8 CPU seconds per minute from other programs).
 
 | Engine and mode | Prefill (1,314 tok) | Generation (64 tok) | Peak RSS |
 |---|---|---|---|
@@ -95,8 +95,8 @@ Measured on 30 December 2026 on the same 32 GiB Lunar Lake laptop with the same 
 
 Notes on fairness and other Qwen4 files:
 
-- In this `sluice` run, `--warm-tokens 64` warmed the expert cache only; the n-gram row cache still read 9,096 cold rows (36.0 MiB, 0.59 s) during the prompt, explaining why prompt speed is lower than the 23 December BF16-table run above.
-- With the desktop app using about one core, `llama.cpp` at 8 threads contended across all 8 physical cores and ran much slower than at 4 threads. On the `sluice` CPU path, 8 threads beat `llama.cpp` at 4 threads on both prompt (40.7 vs 38.6 tok/s) and generation (13.1 vs 10.9 tok/s) with 5.1 GiB lower peak RSS.
+- In this `sluice` run, `--warm-tokens 64` warmed the expert cache only; the n-gram row cache still read 9,096 cold rows (36.0 MiB, 0.59 s) during the prompt, accounting for most of the 0.89 s gap versus the 23 December BF16-table run above (alongside desktop drawing and the `IQ4_NL` vs `BF16` table).
+- With the desktop app using about one core, `llama.cpp` at 8 threads contended across all 8 physical cores and ran much slower than at 4 threads. On the `sluice` CPU path, 8 threads beat `llama.cpp` at 4 threads on generation (13.1 vs 10.9 tok/s, +20.2%, clearly above the 6% noise rule) with 5.1 GiB lower peak RSS. On prompt reading, the ranges do not overlap (40.4 to 40.7 vs 37.0 to 39.4 tok/s), but the +5.4% median difference (40.7 vs 38.6 tok/s) is below the 15% prefill noise rule above.
 - `Qwen4-35B-A3B-Q4_K-Routed-BF16` (60.85 GiB single file) loads in `llama.cpp` with `-lzm on`, but a 1-run probe at `-t 4` (1,314-token prompt, 15 generated tokens) ran at 31.4 tok/s prefill and 0.38 tok/s generation because active expert pages thrashed against the 20 GiB cap.
 - `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` part 1 cannot load in `llama.cpp` `5595b906d` because it expects a matching part 2 file and has no standalone n-gram table flag.
 - Memory does not compare like with like: `sluice` locks its cache in RAM (`mlock2`), while `llama.cpp` maps the model file so the OS can evict pages under pressure.
