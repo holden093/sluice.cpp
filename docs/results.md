@@ -108,6 +108,34 @@ Measured on 30 December 2026 on `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gg
 
 With `--cache-mib 8192`, NemoChonk locks `10.48 GiB` of expert cache because each pool holds at least one layer. Depth-1 MTP drafting produced byte-identical output compared with undrafted decode on both cold and warm runs.
 
+## Qwen4-35B-A3B: `.sluice` format (v1 calibration files)
+
+Preliminary speed measurements of the native `.sluice` container format (`XE2_Q8`, `XE2_Q4`, `XE2_Q3`, `XE2_Q2` weights using `Q8_0` activations and direct `O_DIRECT` expert streaming without repacking) compared against DASLab `IQ3_S` on 30 December 2026.
+
+**Important:** These two `.sluice` files are v1 calibration builds used to verify the loader, CPU-versus-GPU parity, and Lunar Lake Arc 140V speeds. Do not treat them as final model quality baselines; updated v2 files are generated separately.
+
+Measured on AC power with batch size 2,048, the same external BF16 n-gram table, greedy sampling, `--warm-tokens 64`, 64 generated tokens, and a 20 GiB memory cap (median and range of 3 alternating runs per model per row; `--cache-mib 12288` for 1.3K to 20K and `10240` for 128.5K). A desktop app was drawing during every run (foreign CPU load 51.8 to 122.4 CPU seconds per minute, 1-minute load 6.61 to 21.09).
+
+| Prompt and drafting | `qwen4_balanced.sluice` (v1) pp / tg (acc) | `qwen4_fast_dense.sluice` (v1) pp / tg (acc) | DASLab `IQ3_S` pp / tg (acc) |
+|---|---|---|---|
+| 1,314 tok, depth-1 draft | 403.2 (371.0–469.5) / 25.84 (25.81–25.94) (72.2%) | 455.6 (370.1–476.8) / 30.63 (29.84–31.91) (85.3%) | 370.7 (350.9–465.0) / 22.23 (22.07–22.42) (77.1%) |
+| 1,314 tok, no draft | 492.7 (490.2–512.8) / 20.59 (20.37–21.56) | 511.9 (511.3–533.0) / 23.13 (23.04–23.61) | 395.0 (182.9–441.6) / 19.43 (18.55–19.65) |
+| 8,192 tok, depth-1 draft | 410.8 (395.7–463.9) / 29.42 (26.88–29.58) (90.9%) | 480.9 (358.7–499.1) / 34.08 (33.97–35.09) (90.9%) | 341.3 (330.8–436.1) / 23.31 (20.78–25.71) (90.9%) |
+| 8,192 tok, no draft | 469.2 (419.4–478.0) / 16.12 (12.69–21.93) | 524.1 (459.3–537.7) / 24.12 (22.43–24.77) | 466.0 (396.4–502.6) / 20.48 (18.18–20.56) |
+| 20,000 tok, depth-1 draft | 407.3 (402.2–407.7) / 25.86 (24.62–26.70) (70.3%) | 509.0 (435.1–510.8) / 31.63 (28.11–32.35) (72.2%) | 420.1 (406.4–469.3) / 21.89 (21.00–23.28) (70.3%) |
+| 128,559 tok, depth-1 draft | 422.2 (403.4–433.6) / 24.64 (23.28–25.81) (100.0%) | 413.1 (404.2–451.3) / 29.64 (27.13–29.66) (100.0%) | 398.3 (387.2–412.9) / 22.22 (22.12–23.62) (100.0%) |
+
+Per-stage GPU profile at 1,314 tokens (no draft, 32 generated tokens, desktop drawing 60.8 to 61.9 CPU s/min):
+
+| Stage | `qwen4_balanced.sluice` | `qwen4_fast_dense.sluice` | DASLab `IQ3_S` |
+|---|---|---|---|
+| Prefill `moe_experts.gate_up` / `down` | 0.314 s / 0.229 s | 0.299 s / 0.223 s | 0.462 s / 0.254 s |
+| Prefill `deltanet.wqkv` / `wqkv_gate` | 0.119 s / 0.063 s | 0.120 s / 0.064 s | 0.169 s / 0.090 s |
+| Prefill `hc_mix.down` / `moe_handoff` | 0.140 s / 0.006 s | 0.119 s / 0.144 s | 0.069 s / 0.275 s |
+| Decode `moe_experts.gate_up` / `down` | 2.459 / 1.366 ms/tok | 2.388 / 1.282 ms/tok | 3.753 / 1.841 ms/tok |
+| Decode `deltanet.wqkv` / `wqkv_gate` | 1.204 / 0.646 ms/tok | 1.129 / 0.645 ms/tok | 2.096 / 0.985 ms/tok |
+| Decode `output` / `moe_handoff` | 1.978 / 21.122 ms/tok | 1.036 / 19.300 ms/tok | 1.730 / 18.294 ms/tok |
+
 ## Detailed archive
 
 Full per-step logs, rejected experiments (such as offline speculative expert prefetching), BF16 kernel micro-benchmarks, and earlier phase tables are archived in:

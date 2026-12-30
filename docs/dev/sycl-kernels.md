@@ -285,4 +285,20 @@ The harness has a real-layer case (`check_layer`): ctest reads the committed fix
 
 `tests/test_sycl_kernels.cpp` (ctest `sycl_kernels`, needs the model; `SYCL_CHECK_TIME=1` times every layout and batch configuration (n = 512 and 2048, small n, expert tiles; `tools/sycl/y2_table.py` summarizes the log), `SYCL_CHECK_NMAX=n` skips larger batch sizes, `SYCL_CHECK_CASE=text` runs only dense cases whose name contains it, `SYCL_CHECK_VERBOSE=1` prints mismatches).
 
+## Unified Xe2 SYCL kernels (`src/sycl/kernels_xe2.cpp`, `.h`)
+
+The four `.sluice` formats (`XE2_Q8=101`, `XE2_Q4=102`, `XE2_Q3=103`, `XE2_Q2=104`) share a dedicated SYCL unit compiled ahead-of-time for `intel_gpu_lnl_m` with `-fp-model=precise -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -Xspirv-translator -spirv-ext=+SPV_KHR_integer_dot_product`.
+
+- **Single activation format:** every `XE2_*` matrix reads `Q8_0` activations (32-element block). `src/sycl/kernels_misc.cpp` uses `is_q80_wtype(wtype)` (`T_Q8_0 || T_MXFP4 || gguf_is_xe2(wtype)`) so fused norm/quant kernels emit `Q8_0` once and skip `Q8_K` passes.
+- **Branchless v1/v2-compatible unpacking:** Spec 3.3 word unpackers run in registers with zero LUT memory, zero `HASMIN`, and zero `TWO_SCALE`, accepting `u == 0` for both v1 and v2 grids. Device `half_f_norm` normalizes `-0.0` FP16 scales to `+0.0f` to match CPU `xe2_fp16_scale` bit-for-bit.
+- **Kernel families (all with `sk_enter`, `sk_guard`/`sk_guard_table`, `dpas` via `8x16x32` int8 `joint_matrix`):**
+  - `xe2_mvn<T, 4, NI>` (`NI = 1, 2, 4`): single-token `mv` and 2..63 batch-invariant `mvn` (fixed SGS=16 lane mapping, bit-exact across `n = 1..63`).
+  - `xe2_mv_experts<T, NI, 4>` (`NI = 1, 3`): few-member decode/verify experts matching batch sub-block summation order (`0` bits differing vs `mm_expert`).
+  - `xe2_mm_q8_direct` / `xe2_mm_expert_q8_direct`: **direct-load fast path for `XE2_Q8`** loading `8x32` int8 directly from the contiguous `quants` plane via `joint_matrix_load` (zero SLM decode pass; tail rows not divisible by 8 stage through a 256-byte per-SG SLM tile; `bj` loads inside the `j` loop to eliminate register spills).
+  - `xe2_mm_quant<T, 1, 4, 4, 16, 1>` / `xe2_mm_expert<T>`: unified `XE2_Q4`/`Q3`/`Q2` `joint_matrix` kernels (1 `dpas` per 32 weights, L1 prefetch of next `KB` tile). `sk_xe2_mm_experts2` fuses same-type gate+up into one launch and packs `Q8_0` inputs once for mixed-type pairs (`XE2_Q2` gate + `XE2_Q3` up in `qwen4_fast_dense.sluice`).
+- **Device `dot4` link note:** `kernels_xe2.cpp` calls `__spirv_SDotKHR` directly on device without including `<sycl/ext/oneapi/dot_product.hpp>` (whose oneAPI 2026.2 header emits non-inline `dot_acc` definitions that collide with `kernels.cpp`).
+- **IGC zero-spill audit (`intel_gpu_lnl_m`, `tools/sycl/igc_summary.sh`):** 29 of 29 kernels compile at `numGRF=128 spill=0` with zero warnings and zero `RetryManager` recompiles (`xe2_mm_q8_direct` dropped from `spill=3200` and `xe2_mm_expert_q8_direct` from `spill=3904` to `0` after moving `jm_b` inside the `j` loop).
+- **Checks:** `sycl_xe2` (`build/test_sycl_kernels --xe2-only`) verifies bit-exact `Q8_0` input quant, real Qwen4 dense shapes (including `8192 x 260` tail and split-row sub-matrices), bit-exact `1..63` invariance, `<= 1e-5` vs CPU (measured `2.7e-7..3.9e-7`), `mv_experts` vs `mm_expert` bit-exactness, and mixed `XE2_Q2+XE2_Q3` `sk_xe2_mm_experts2`.
+- **Known optimization opportunity:** `SLUICE_GPU_PROFILE=2` shows `hc_mix.down` at 1,314 tokens takes `0.140 s` (`qwen4_balanced.sluice`) / `0.119 s` (`qwen4_fast_dense.sluice`) vs `0.069 s` (`DASLab IQ3_S`), because `xe2_mm_quant` currently uses the fused SLM-decode kernel for large dense batches instead of a `pre`-decoded direct `joint_matrix` pass.
+
 The whole-forward comparison of the GPU path against the CPU (`sycl_gpu`) is [testing.md](testing.md).

@@ -415,7 +415,7 @@ int main(int argc, char **argv) {
         fclose(f);
     }
 
-    gguf *g = gguf_open(argv[1]);
+    gguf *g = gguf_open_with(argv[1], getenv("SLUICE_TEST_NGRAM_TABLE"));
     model_params mp = {.n_ctx = 256, .n_ubatch = 128, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .mtp = 0, .draft_max = 0, .draft_model = nullptr, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0, .cpus = nullptr, .n_cpus = 0, .no_pin = 0};
     model *m = model_load(argv[1], g, &mp);
     g_m = m;

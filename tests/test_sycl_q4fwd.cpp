@@ -773,7 +773,7 @@ static void r9_tap(void *, const char *name, int il, float *data, int n, int wid
     g_r9tap->mixed[il].assign(data, data + (size_t)n * (size_t)width);
 }
 static void run_r9(const char *path, const std::vector<int> &ids) {
-    gguf *g = gguf_open(path);
+    gguf *g = gguf_open_with(path, getenv("SLUICE_TEST_NGRAM_TABLE"));
     model_params mp = {.n_ctx = 2100, .n_ubatch = 1314, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .mtp = 0, .draft_max = 0, .draft_model = nullptr, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0, .cpus = nullptr, .n_cpus = 0, .no_pin = 0};
     model *m = model_load(path, g, &mp);
     if (!m->gpu) die("the GPU backend was not created for this model");
@@ -847,7 +847,7 @@ int main(int argc, char **argv) {
         return failures ? 1 : 0;
     }
     setenv("SLUICE_GPU_SPARSE", "0", 1); // R8 is the refusal of the off setting: with n_ctx 2100 the default would make the sparse path
-    gguf *g = gguf_open(argv[1]);
+    gguf *g = gguf_open_with(argv[1], getenv("SLUICE_TEST_NGRAM_TABLE"));
     model_params mp = {.n_ctx = 2100, .n_ubatch = 128, .expert_cache_bytes = (size_t)6 << 30, .n_threads = 8, .mtp = 0, .draft_max = 0, .draft_model = nullptr, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0, .cpus = nullptr, .n_cpus = 0, .no_pin = 0};
     model *m = model_load(argv[1], g, &mp);
     if (!m->gpu) die("the GPU backend was not created for this model");

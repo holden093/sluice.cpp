@@ -75,7 +75,7 @@ For a 128,559-token Qwen4 prompt (29 December 2026, medians of 3 runs, desktop a
 | Qwen4, DASLab IQ3_S (10,240 MiB cache) | about 425 | about 5 minutes | about 23 |
 | Qwen4, antirez Q4_K (8,192 MiB cache) | about 435 | about 5 minutes | about 15 |
 
-See [Results](docs/results.md) for full tables and [Troubleshooting](docs/runbook/troubleshooting.md#the-program-is-slow) if runs are slow.
+See [Results](docs/results.md) for full tables (including preliminary `.sluice` container speed benchmarks) and [Troubleshooting](docs/runbook/troubleshooting.md#the-program-is-slow) if runs are slow.
 
 ### Comparison with llama.cpp on the same laptop
 
