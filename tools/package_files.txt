@@ -1,6 +1,6 @@
 README
-bin/sluice
 bin/sluice-agent
+bin/sluice-cli
 bin/sluice-download
 bin/sluice-server
 share/doc/sluice/CHANGELOG.md
@@ -11,7 +11,7 @@ share/doc/sluice/licenses/yyjson-LICENSE
 share/sluice/agent/default.prompt
 share/sluice/agent/qwen4.profile
 share/sluice/agent/stand-in.profile
-share/sluice/catalog/models.catalog
+share/sluice/config.json
 share/sluice/profiles/nemochonk.profile
 share/sluice/profiles/qwen4exp.hotlist
 share/sluice/profiles/qwen4exp.profile

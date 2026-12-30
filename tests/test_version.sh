@@ -9,7 +9,7 @@ build=$1; version=$2; shift 2
 work=$build/version_work_$(basename "$1") # the tests `version` and `agent_version` may run at the same time
 rm -rf "$work"
 mkdir -p "$work/xdg/sluice" || exit 1
-echo "this line is no setting" > "$work/xdg/sluice/config"
+echo "{ this is malformed json" > "$work/xdg/sluice/config.json"
 fail=0; n=0
 
 check() { # PROGRAM ARGS...
@@ -28,15 +28,18 @@ check() { # PROGRAM ARGS...
 
 for program in "$@"; do
     [ -x "$program" ] || { echo "FAIL: no program $program"; fail=1; continue; }
+    other=
+    check_xdg=0
     case $(basename "$program") in
-        sluice|sluice-server) other=--no-config ;;
-        sluice-agent) other=--no-mouse ;;
+        sluice|sluice-server|sluice-cli) other=--no-config; check_xdg=1 ;;
+        sluice-agent) other=--no-mouse; check_xdg=1 ;;
+        sluice-download) check_xdg=1 ;;
         *) echo "FAIL: unknown program $program"; fail=1; continue ;;
     esac
     check "$program" --version
-    check "$program" $other --version
-    # the user's config file is not read: a malformed one changes nothing
-    [ $other = --no-config ] && XDG_CONFIG_HOME=$(cd "$work/xdg" && pwd) check "$program" --version
+    [ -n "$other" ] && check "$program" "$other" --version
+    # the user's config.json file is not read: a malformed one changes nothing
+    [ $check_xdg -eq 1 ] && XDG_CONFIG_HOME=$(cd "$work/xdg" && pwd) check "$program" --version
 done
 
 changelog=$(dirname "$0")/../CHANGELOG.md

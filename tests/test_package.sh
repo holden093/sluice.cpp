@@ -18,7 +18,8 @@ unset SLUICE_PROFILE_DIR SLUICE_AGENT_PROMPT_DIR
 # What this test knows by itself. It is not read from the files that are checked: what is taken out of them must be missed here.
 # The statement about binaries, on one line of the README of the tarball (tools/package_README.txt) and of docs/dev/build.md, "The package".
 phrase='The project publishes no binary'
-programs=(sluice sluice-agent sluice-download sluice-server)                             # all that bin/ holds
+build_bins=(sluice-agent sluice-download sluice-server)                                  # real binaries built in build dir
+programs=(sluice-agent sluice-cli sluice-download sluice-server)                         # all that bin/ holds (sluice-cli is a symlink)
 texts=(CHANGELOG.md LICENSE licenses/llhttp-LICENSE licenses/llhttp-LICENSE-MIT licenses/yyjson-LICENSE) # in share/doc/sluice/
 epoch=1000000000                                                         # the time that every entry of the tarball gets
 
@@ -55,8 +56,10 @@ tarball=$work/build/$name.tar.gz
 made=$(cd "$work/build" && ls -- *.tar.gz 2> /dev/null)
 [ "$made" = "$name.tar.gz" ] || stop "the tarball is '$made', not '$name.tar.gz'"
 check "the package is built, with the version $version in its name" 0
-[ "$(cd "$work/build" && find . -maxdepth 1 -type f -perm -u+x | sed 's|^\./||' | LC_ALL=C sort)" = "$(printf '%s\n' "${programs[@]}")" ]
-check "only the four programs are built" $?
+[ "$(cd "$work/build" && find . -maxdepth 1 -type f -perm -u+x | sed 's|^\./||' | LC_ALL=C sort)" = "$(printf '%s\n' "${build_bins[@]}")" ]
+check "only the three real binaries are built" $?
+[ -L "$work/build/sluice-cli" ] && [ "$(readlink "$work/build/sluice-cli")" = "sluice-agent" ]
+check "sluice-cli in build dir is a relative symlink to sluice-agent" $?
 sum=$(sha256sum "$tarball" | cut -d' ' -f1)
 grep -qxF "tarball: $tarball" "$work/package.log" && grep -qxF "size:    $(stat -c %s "$tarball") bytes" "$work/package.log" &&
     grep -qxF "sha256:  $sum" "$work/package.log"
@@ -99,10 +102,14 @@ LC_ALL=C sort "$src/tools/package_files.txt" | diff - "$work/files" > "$work/fil
 check "the files are those of tools/package_files.txt" $?
 cat "$work/files.diff"
 tar --numeric-owner -tvzf "$tarball" | awk -v top="$name/" '
-    { want = $1 ~ /^d/ ? "drwxr-xr-x" : index($6, top "bin/") == 1 ? "-rwxr-xr-x" : "-rw-r--r--"
+    { if ($6 == top "bin/sluice-cli") {
+          if (substr($1, 1, 1) != "l" || $2 != "0/0" || $8 != "sluice-agent") { print "wrong symlink (" top "bin/sluice-cli -> sluice-agent 0/0 expected): " $0; bad = 1 }
+          next
+      }
+      want = $1 ~ /^d/ ? "drwxr-xr-x" : index($6, top "bin/") == 1 ? "-rwxr-xr-x" : "-rw-r--r--"
       if ($1 != want || $2 != "0/0") { print "wrong mode or owner (" want " 0/0 expected): " $0; bad = 1 } }
     END { exit bad || !NR }'
-check "programs 0755, other files 0644, owner 0/0" $?
+check "programs 0755, sluice-cli symlink, other files 0644, owner 0/0" $?
 python3 -I - "$tarball" $epoch << 'EOF'
 import gzip, sys, tarfile
 path, epoch = sys.argv[1], int(sys.argv[2])
@@ -140,9 +147,14 @@ done
 check "the changelog and the licences are in it" $bad
 bad=0
 for p in "${programs[@]}"; do
+    if [ "$p" = sluice-cli ]; then
+        [ -L "$top/bin/sluice-cli" ] && [ "$(readlink "$top/bin/sluice-cli")" = "sluice-agent" ] ||
+            { echo "  bin/sluice-cli is not a relative symlink to sluice-agent"; bad=1; }
+        continue
+    fi
     readelf -SW "$top/bin/$p" | grep -qF ' .symtab ' || { echo "  bin/$p has no symbol table: it is stripped"; bad=1; }
 done
-check "the programs are not stripped" $bad
+check "the programs are not stripped and sluice-cli links to sluice-agent" $bad
 source_of() { # the source of a file of the tarball, empty if this test does not know the file
     case $1 in
         share/doc/sluice/CHANGELOG.md | share/doc/sluice/LICENSE) echo "${1##*/}" ;;
@@ -150,13 +162,13 @@ source_of() { # the source of a file of the tarball, empty if this test does not
         share/doc/sluice/licenses/llhttp-LICENSE) echo third_party/llhttp/LICENSE ;;
         share/doc/sluice/licenses/llhttp-LICENSE-MIT) echo third_party/llhttp/LICENSE-MIT ;;
         share/sluice/agent/*) echo "src/agent/models/${1#share/sluice/agent/}" ;;
-        share/sluice/catalog/*) echo "catalog/${1#share/sluice/catalog/}" ;;
+        share/sluice/config.json) echo "catalog/config.json" ;;
         share/sluice/profiles/*) echo "profiles/${1#share/sluice/profiles/}" ;;
     esac
 }
 bad=0; n=0
 while IFS= read -r f; do
-    case $f in bin/sluice | bin/sluice-agent | bin/sluice-download | bin/sluice-server | README) continue ;; esac
+    case $f in bin/sluice-agent | bin/sluice-cli | bin/sluice-download | bin/sluice-server | README) continue ;; esac
     from=$(source_of "$f")
     if [ -z "$from" ] || ! cmp -s "$src/$from" "$top/$f"; then echo "  $f is not equal to its source '$from'"; bad=1; fi
     n=$((n + 1))
@@ -192,33 +204,98 @@ for p in "${programs[@]}"; do
     check "$p --version (status $rc, '$out')" $?
 done
 
-# 6. sluice loads synthetic qwen4exp models with the unpacked profiles
+# 6. sluice-server loads synthetic qwen4exp models with the unpacked profiles
 "$synth" "$work/models" > "$work/models.txt" || stop "make_synth failed"
 q4=$(sed -n 1p "$work/models.txt")
 q4s=$(sed -n 2p "$work/models.txt")
-opts=(--cpu --no-config --cache-mib 64 -c 512 -b 16 -t 2 -p hi)
-launch "$top/bin/sluice" -m "$q4s" "${opts[@]}" -P chat --dump-tokens "$work/q4s.ids" > "$work/q4s.out" 2> "$work/q4s.err"
-check "sluice loads the single-file synthetic qwen4exp model" $?
-[ -s "$work/q4s.ids" ] && grep -qF "$top/share/sluice/profiles/qwen4exp.profile" "$work/q4s.err"
-check "it reads the unpacked profile" $?
-launch "$top/bin/sluice" -m "$q4" "${opts[@]}" --dump-tokens "$work/q4.ids" > "$work/q4.out" 2> "$work/q4.err"
-[ $? -eq 0 ] && [ -s "$work/q4.ids" ]
-check "sluice loads the split synthetic qwen4exp model" $?
+server_opts=(--port 0 --no-config --cpu --cache-mib 64 -c 512 -b 16 -t 2)
+srv_check() { # LABEL ARGS...
+    local label=$1; shift
+    python3 -I - "$top/bin/sluice-server" "$work/elsewhere" "$label" "$@" << 'EOF'
+import http.client, json, os, shlex, signal, subprocess, sys
+exe, cwd, label, *args = sys.argv[1:]
+launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
+p = subprocess.Popen(launcher + [exe] + args, cwd=cwd, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+try:
+    line = p.stdout.readline().strip()
+    if not line.startswith("listening "):
+        err = p.communicate(timeout=30)[1]
+        print("FAIL:", label, "stdout=%r stderr=%r" % (line, err[:400]))
+        sys.exit(1)
+    port = int(line.split()[1])
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("GET", "/health")
+    r = c.getresponse()
+    body = r.read().decode("utf-8", "replace")
+    c.close()
+    if r.status != 200:
+        print("FAIL:", label, "/health status", r.status, body)
+        sys.exit(1)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("GET", "/v1/models")
+    r = c.getresponse()
+    models = json.loads(r.read().decode("utf-8", "replace"))
+    c.close()
+    ids = [m.get("id") for m in models.get("data", [])]
+    if "sluice" not in ids:
+        print("FAIL:", label, "/v1/models missing sluice:", ids)
+        sys.exit(1)
+finally:
+    if p.poll() is None:
+        os.killpg(p.pid, signal.SIGTERM)
+    try:
+        p.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate(timeout=10)
+EOF
+}
+srv_check "q4s" -m "$q4s" "${server_opts[@]}" -P chat
+check "sluice-server loads the single-file synthetic qwen4exp model" $?
+srv_check "q4" -m "$q4" "${server_opts[@]}"
+check "sluice-server loads the split synthetic qwen4exp model" $?
 
 # 7. without the data files it refuses, and does not look in the source tree
 mv "$top/share" "$work/share-away" || exit 1
-launch "$top/bin/sluice" -m "$q4s" "${opts[@]}" -P chat --dump-tokens "$work/none.ids" > "$work/none.out" 2> "$work/none.err"
+launch "$top/bin/sluice-server" -m "$q4s" "${server_opts[@]}" -P chat > "$work/none.out" 2> "$work/none.err"
 rc=$?
 mv "$work/share-away" "$top/share" || exit 1
 [ $rc -ne 0 ] && grep -qF "no profile for architecture" "$work/none.err" && ! grep -qF "$src/profiles" "$work/none.err"
 check "without share/ it refuses, and names no folder of the source tree (status $rc)" $?
-[ $fail -eq 0 ] || tail -n 5 "$work/q4s.err" "$work/q4.err" "$work/none.err"
+[ $fail -eq 0 ] || tail -n 10 "$work/none.err"
 
-# 8. the agent talks to the stand-in server
+# 8. the agent and sluice-cli talk to the stand-in server
 timeout 300 python3 -I "$src/tests/agent/test_agent_client.py" "$top/bin/sluice-agent" "$server" "$work/client" "$top/share/sluice/agent" > "$work/client.log" 2>&1
 rc=$?
 check "sluice-agent --once against the stand-in server" $rc
 [ $rc -eq 0 ] || tail -n 20 "$work/client.log"
+
+python3 -I - "$top/bin/sluice-cli" "$server" "$work/cli" << 'EOF' > "$work/cli.log" 2>&1
+import os, select, signal, subprocess, sys
+cli, srv, wd = sys.argv[1:4]
+os.makedirs(wd, exist_ok=True)
+p = subprocess.Popen([srv, "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+try:
+    if not select.select([p.stdout], [], [], 10)[0]:
+        raise RuntimeError("stand-in did not print listening line: " + p.stderr.read())
+    line = p.stdout.readline().strip()
+    if not line.startswith("listening "):
+        raise RuntimeError("bad stand-in line: %r stderr=%r" % (line, p.stderr.read()))
+    port = int(line.split()[1])
+    r = subprocess.run([cli, "-u", "http://127.0.0.1:%d" % port, "-p", "hello", "--no-config"],
+                       cwd=wd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not r.stdout.strip():
+        print("rc:", r.returncode, "stdout:", repr(r.stdout), "stderr:", repr(r.stderr))
+        sys.exit(1)
+finally:
+    if p.poll() is None:
+        os.killpg(p.pid, signal.SIGTERM)
+    p.communicate(timeout=15)
+EOF
+rc=$?
+check "sluice-cli -p against the stand-in server" $rc
+[ $rc -eq 0 ] || tail -n 20 "$work/cli.log"
 
 [ $fail -eq 0 ] && rm -rf "$work"
 exit $fail

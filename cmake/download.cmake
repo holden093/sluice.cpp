@@ -53,6 +53,7 @@ target_compile_options(test_download PRIVATE -UNDEBUG -Wall -Wextra -Wshadow -Wc
 target_link_libraries(test_download PRIVATE sluice_download_core)
 add_test(NAME download COMMAND test_download ${CMAKE_BINARY_DIR}/download_test_work ${CMAKE_SOURCE_DIR}/catalog/config.json)
 add_test(NAME download_sh COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_download.sh $<TARGET_FILE:sluice-download> ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR}/catalog/config.json)
+add_test(NAME doc_flags_download COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py $<TARGET_FILE:sluice-download> ${CMAKE_SOURCE_DIR})
 set_tests_properties(download download_sh PROPERTIES TIMEOUT 120)
 if(SLUICE_DOWNLOAD_CURL AND CURL_FOUND)
     add_test(NAME download_http COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_download_http.py $<TARGET_FILE:sluice-download> ${CMAKE_BINARY_DIR}/download_http_work)

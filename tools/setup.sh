@@ -445,7 +445,7 @@ fi
 # --- 6. the end of the route
 if [ "$route" = runtime ]; then
     say ""
-    say "The runtime packages are installed. Now unpack the tarball that you built with tools/package.sh, and start bin/sluice --version in its folder."
+    say "The runtime packages are installed. Now unpack the tarball that you built with tools/package.sh, and start bin/sluice-server --version in its folder."
     exit 0
 fi
 

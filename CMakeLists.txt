@@ -257,13 +257,12 @@ add_test(NAME names COMMAND ${CMAKE_SOURCE_DIR}/tests/check_names.sh ${CMAKE_SOU
 # tools/setup.sh, the setup script for Ubuntu: its lists of commands, questions and refusals. Nothing is installed; no model, GPU, network or root.
 add_test(NAME setup COMMAND ${CMAKE_SOURCE_DIR}/tests/test_setup.sh ${CMAKE_BINARY_DIR})
 set_tests_properties(setup PROPERTIES TIMEOUT 300)
-# D1: every relative link and #anchor of the tracked Markdown files resolves; every long option of --help and every config key is in the runbook. No model.
+# D1: every relative link and #anchor of the tracked Markdown files resolves. User-facing options and config.json keys are checked by doc_flags_server, doc_flags_download, agent_runbook_flags, and cli_runbook_flags. No model.
 add_test(NAME doc_links COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_links.py ${CMAKE_SOURCE_DIR})
 # the layers of src/: the engine knows no server or agent, the server no agent, the agent only the engine headers it declares (tests/check_layering.py)
 add_test(NAME layering COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_layering.py ${CMAKE_SOURCE_DIR}/src ${CMAKE_BINARY_DIR})
-add_test(NAME doc_flags COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py $<TARGET_FILE:sluice> ${CMAKE_SOURCE_DIR})
-# --version of sluice and sluice-server, and the heading of CHANGELOG.md (sluice-agent has its own test, agent_version). No model.
-add_test(NAME version COMMAND ${CMAKE_SOURCE_DIR}/tests/test_version.sh ${CMAKE_BINARY_DIR} ${PROJECT_VERSION} $<TARGET_FILE:sluice> $<TARGET_FILE:sluice-server>)
+# --version of sluice-server and sluice-download, and the heading of CHANGELOG.md (sluice-agent and sluice-cli have agent_version). No model.
+add_test(NAME version COMMAND ${CMAKE_SOURCE_DIR}/tests/test_version.sh ${CMAKE_BINARY_DIR} ${PROJECT_VERSION} $<TARGET_FILE:sluice-server> $<TARGET_FILE:sluice-download>)
 set_tests_properties(version PROPERTIES TIMEOUT 300)
 # The tarball of the precompiled programs: tools/package.sh --cpu-only builds one from nothing, and its programs run where it is unpacked. The
 # stand-in server is a target of the agent's tests. PROCESSORS: the compile uses four.

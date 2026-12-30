@@ -9,13 +9,14 @@ target=linux-x86_64-lunarlake
 
 icpx=/opt/intel/oneapi/compiler/$oneapi/bin/icpx
 rpath=/opt/intel/oneapi/compiler/$oneapi/lib:/opt/intel/oneapi/umf/latest/lib:/opt/intel/oneapi/tcm/latest/lib
-programs=(sluice sluice-server sluice-agent sluice-download)
+build_targets=(sluice-server sluice-agent sluice-download)
+programs=(sluice-server sluice-agent sluice-cli sluice-download)
 
 usage() {
     cat << EOF
 usage: tools/package.sh [--cpu-only] [BUILD_DIR]
 
-Builds sluice, sluice-server, sluice-agent, and sluice-download from nothing in BUILD_DIR (default: build/package in the source tree) and makes
+Builds sluice-server, sluice-agent (with sluice-cli symlink), and sluice-download from nothing in BUILD_DIR (default: build/package in the source tree) and makes
 BUILD_DIR/sluice-VERSION-$target.tar.gz. BUILD_DIR must be empty or absent.
 Needs $icpx.
 
@@ -71,7 +72,7 @@ else
     options+=(-DSLUICE_SYCL_TARGET=intel_gpu_lnl_m -DCMAKE_CXX_COMPILER="$icpx")
 fi
 clean cmake -S "$src" -B "$build" "${options[@]}"
-clean cmake --build "$build" -j4 --target "${programs[@]}"
+clean cmake --build "$build" -j4 --target "${build_targets[@]}"
 
 version=$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$build/CMakeCache.txt")
 [ -n "$version" ] || stop "$build/CMakeCache.txt has no CMAKE_PROJECT_VERSION"
@@ -90,14 +91,19 @@ extra=$(LC_ALL=C comm -13 "$build/package_files.wanted" "$build/package_files.fo
 
 for p in "${programs[@]}"; do
     file=$stage/bin/$p
-    for path in "$src" "$build"; do
-        if grep -qaF -e "$path" "$file"; then stop "bin/$p holds a path of the build machine: $path"; fi
-    done
+    if [ "$p" = sluice-cli ]; then
+        [ -L "$file" ] && [ "$(readlink "$file")" = "sluice-agent" ] ||
+            stop "bin/sluice-cli is not a relative symlink to sluice-agent"
+    else
+        for path in "$src" "$build"; do
+            if grep -qaF -e "$path" "$file"; then stop "bin/$p holds a path of the build machine: $path"; fi
+        done
+    fi
     # SLUICE_TEST_LAUNCHER is a prefix of several words
     # shellcheck disable=SC2086
     printed=$(timeout 60 ${SLUICE_TEST_LAUNCHER:-} "$file" --version < /dev/null) || stop "bin/$p --version failed"
     [ "$printed" = "$p $version" ] || stop "bin/$p --version prints '$printed', not '$p $version'"
-    if [ $cpu_only -eq 0 ]; then
+    if [ $cpu_only -eq 0 ] && [ "$p" != sluice-cli ]; then
         wanted=$rpath
         case $p in sluice-agent|sluice-download) wanted= ;; esac
         found=$(readelf -d "$file" | sed -n -E 's/.*\((RPATH|RUNPATH)\).*\[(.*)\]$/\2/p')

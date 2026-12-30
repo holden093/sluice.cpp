@@ -181,9 +181,11 @@ if(SLUICE_AGENT_PYTHON)
     add_test(NAME agent_autocompact COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_autocompact.py $<TARGET_FILE:sluice-agent>
         $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_autocompact_work)
     set_tests_properties(agent_autocompact PROPERTIES TIMEOUT 300)
-    # every option of the agent's --help is named in the runbook (the twin of doc_flags, which reads sluice's)
+    # every option of sluice-agent's and sluice-cli's --help is named in the runbook
     add_test(NAME agent_runbook_flags COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py $<TARGET_FILE:sluice-agent> ${CMAKE_SOURCE_DIR})
     set_tests_properties(agent_runbook_flags PROPERTIES TIMEOUT 60)
+    add_test(NAME cli_runbook_flags COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py ${CMAKE_CURRENT_BINARY_DIR}/sluice-cli ${CMAKE_SOURCE_DIR})
+    set_tests_properties(cli_runbook_flags PROPERTIES TIMEOUT 60)
     # sessions and the input history
     add_test(NAME agent_session COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_session.py $<TARGET_FILE:sluice-agent>
         $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_session_work)
@@ -207,7 +209,7 @@ if(SLUICE_AGENT_PYTHON)
         set_tests_properties(agent_mux_${_mux} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endforeach()
 else()
-    foreach(_t agent_client agent_autostart agent_cli agent_ui agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen)
+    foreach(_t agent_client agent_autostart agent_cli agent_ui agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags cli_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen)
         add_test(NAME ${_t} COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: python3 was not found when cmake ran")
         set_tests_properties(${_t} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
     endforeach()
@@ -224,7 +226,7 @@ add_test(NAME agent_install COMMAND sh ${CMAKE_SOURCE_DIR}/tests/agent/test_inst
 set_tests_properties(agent_install PROPERTIES TIMEOUT 120)
 
 # --version, and the heading of CHANGELOG.md
-add_test(NAME agent_version COMMAND ${CMAKE_SOURCE_DIR}/tests/test_version.sh ${CMAKE_BINARY_DIR} ${PROJECT_VERSION} $<TARGET_FILE:sluice-agent>)
+add_test(NAME agent_version COMMAND ${CMAKE_SOURCE_DIR}/tests/test_version.sh ${CMAKE_BINARY_DIR} ${PROJECT_VERSION} $<TARGET_FILE:sluice-agent> ${CMAKE_CURRENT_BINARY_DIR}/sluice-cli)
 set_tests_properties(agent_version PROPERTIES TIMEOUT 300)
 
 # The isolation of every test of the agent, in this one place: the user's own config folder and home folder never reach a test.
@@ -255,7 +257,7 @@ set_tests_properties(agent_isolation PROPERTIES TIMEOUT 60)
 
 # Every test of the agent gets the isolated folders. A new test is added to this list; test_isolation.cmake fails if one is missing.
 foreach(_t agent_unit agent_edit agent_grant agent_screen agent_ux agent_command agent_fuzz_replay_client agent_client agent_autostart agent_cli agent_ui
-        agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_install agent_version agent_isolation)
+        agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags cli_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_install agent_version agent_isolation)
     set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT HOME=${_agent_home} XDG_CONFIG_HOME=${_agent_xdg} XDG_STATE_HOME=${_agent_state})
     if(NOT _t STREQUAL agent_isolation)
         list(APPEND _agent_others ${_t})

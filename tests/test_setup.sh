@@ -239,7 +239,7 @@ INSTALLED=$work/all run "every pinned version is installed" 0 "" --route runtime
 says "it says that there is nothing to install" "nothing to install"
 says "the report names a package with its tested and its installed version, the memory limit and the test root" "  libze1 1.34.0-1~26.04~ppa1: 1.34.0-1~26.04~ppa1" \
     "Locked memory (ulimit -l): $(ulimit -l) " "GPU:" "AVX-VNNI-INT8: yes" "AVX-VNNI: yes" "note: SLUICE_TEST_ROOT is set (for tests only): the system and the package sources are read from $work/roots/ubuntu"
-says "the last message says what to do with the tarball" "unpack the tarball" "bin/sluice --version"
+says "the last message says what to do with the tarball" "unpack the tarball" "bin/sluice-server --version"
 LACKS=avxvnniint8 INSTALLED=$work/all run "the route runtime reports AVX-VNNI-INT8 missing and AVX-VNNI yes" 0 "" --route runtime
 says "report shows AVX-VNNI-INT8 missing and AVX-VNNI yes" "AVX-VNNI-INT8: missing" "AVX-VNNI: yes"
 LACKS=avxvnni INSTALLED=$work/all run "the route runtime reports AVX-VNNI-INT8 yes and AVX-VNNI missing" 0 "" --route runtime
