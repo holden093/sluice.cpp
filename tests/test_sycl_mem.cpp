@@ -171,7 +171,7 @@ int main(int argc, char **argv) {
         const expert_pieces pc = ec_pieces(d);
         printf("C7 bg-unpace: %d live pieces in %.1f ms (SLUICE_TEST_BG_PACE_MS=500)\n", pc.live, ms);
         expect(pc.live == 16 && pc.allocated == 16, "bg-unpace allocated all 16 pieces");
-        expect(ms < 2500.0, "ec_regrow_wait did not unpace sleeping allocator threads");
+        expect(ms < 500.0, "ec_regrow_wait did not unpace sleeping allocator threads");
         ec_destroy(d);
         ec_use_shared_pieces(0, 0);
         pool_destroy(p);

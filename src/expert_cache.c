@@ -103,6 +103,7 @@ struct expert_cache {
     pthread_t allocators[EC_ALLOCATORS_MAX];
     int n_allocators, al_stop;
     int al_bg, al_busy;       // al_bg: 1 while idle background regrow is active; al_busy: helpers currently in piece_alloc()
+    struct timespec al_next_bg; // pool-global earliest CLOCK_REALTIME start for the next bg piece (under pmu)
     int want_lo, want_hi;     // pieces in [want_lo, want_hi) are being reserved for the load in progress
     int budget_pieces;        // pieces the current slot limit needs
     int rel_slots, rel_live;  // ec_release: the slot limit and the live pieces before ec_idle_release (0: not released)
@@ -388,6 +389,7 @@ void ec_destroy(expert_cache *c) {
         pthread_mutex_lock(&c->pmu);
         c->al_stop = 1;
         c->al_bg = 0;
+        c->al_next_bg = (struct timespec){0};
         pthread_cond_broadcast(&c->pcv);
         pthread_mutex_unlock(&c->pmu);
         for (int i = 0; i < c->n_allocators; i++) pthread_join(c->allocators[i], NULL);
@@ -453,6 +455,10 @@ static int bg_conc(void) {
     return n;
 }
 
+static int ts_before(const struct timespec *a, const struct timespec *b) {
+    return a->tv_sec < b->tv_sec || (a->tv_sec == b->tv_sec && a->tv_nsec < b->tv_nsec);
+}
+
 // Allocates the lowest unallocated piece of [want_lo, want_hi) (within the slot limit), outside the lock. pmu held on entry and on
 // return. Returns 0 if there is none.
 static int alloc_wanted_locked(expert_cache *c, int helper) {
@@ -479,6 +485,20 @@ static int alloc_wanted_locked(expert_cache *c, int helper) {
     c->n_live++;
     c->pieces_allocated++;
     c->pieces_by_helpers += helper;
+    if (helper && c->al_bg && !c->al_stop) {
+        const int ms = bg_pace_ms();
+        if (ms > 0) {
+            struct timespec dl;
+            clock_gettime(CLOCK_REALTIME, &dl);
+            dl.tv_sec += ms / 1000;
+            dl.tv_nsec += (long)(ms % 1000) * 1000000L;
+            if (dl.tv_nsec >= 1000000000L) {
+                dl.tv_sec += 1;
+                dl.tv_nsec -= 1000000000L;
+            }
+            c->al_next_bg = dl;
+        }
+    }
     pthread_cond_broadcast(&c->pcv);
     return 1;
 }
@@ -512,6 +532,7 @@ static void quiesce_at_exit(void) {
             usleep(1000);
         }
         c->al_bg = 0;
+        c->al_next_bg = (struct timespec){0};
         c->want_lo = c->want_hi = 0;
         pthread_cond_broadcast(&c->pcv);
         if (piece_timing()) { // test log (SLUICE_TEST_IDLE_LOG): how many pieces are in flight
@@ -552,29 +573,26 @@ static void *allocator_main(void *arg) {
     }
     pthread_mutex_lock(&c->pmu);
     while (!c->al_stop) {
+        if (c->al_bg && c->want_hi > c->want_lo && c->al_next_bg.tv_sec != 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_REALTIME, &now);
+            if (ts_before(&now, &c->al_next_bg)) {
+                const struct timespec dl = c->al_next_bg;
+                if (pthread_cond_timedwait(&c->pcv, &c->pmu, &dl) == ETIMEDOUT &&
+                    c->al_next_bg.tv_sec == dl.tv_sec && c->al_next_bg.tv_nsec == dl.tv_nsec)
+                    c->al_next_bg = (struct timespec){0};
+                continue;
+            }
+            c->al_next_bg = (struct timespec){0};
+        }
         if (!alloc_wanted_locked(c, 1)) {
             pthread_cond_wait(&c->pcv, &c->pmu);
             continue;
         }
-        if (c->al_bg && !c->al_stop) {
-            const int ms = bg_pace_ms();
-            if (ms == 0) {
-                pthread_mutex_unlock(&c->pmu);
-                sched_yield();
-                pthread_mutex_lock(&c->pmu);
-            } else {
-                struct timespec dl;
-                clock_gettime(CLOCK_REALTIME, &dl);
-                dl.tv_sec += ms / 1000;
-                dl.tv_nsec += (long)(ms % 1000) * 1000000L;
-                if (dl.tv_nsec >= 1000000000L) {
-                    dl.tv_sec += 1;
-                    dl.tv_nsec -= 1000000000L;
-                }
-                while (c->al_bg && !c->al_stop && c->want_hi > c->want_lo) {
-                    if (pthread_cond_timedwait(&c->pcv, &c->pmu, &dl) == ETIMEDOUT) break;
-                }
-            }
+        if (c->al_bg && !c->al_stop && bg_pace_ms() == 0) {
+            pthread_mutex_unlock(&c->pmu);
+            sched_yield();
+            pthread_mutex_lock(&c->pmu);
         }
     }
     pthread_mutex_unlock(&c->pmu);
@@ -589,6 +607,7 @@ static void reserve_fresh(expert_cache *c, int fresh) {
     if (last >= c->n_pieces) last = c->n_pieces - 1;
     pthread_mutex_lock(&c->pmu);
     c->al_bg = 0;
+    c->al_next_bg = (struct timespec){0};
     c->want_lo = first;
     c->want_hi = last + 1;
     pthread_cond_broadcast(&c->pcv);
@@ -604,6 +623,7 @@ void ec_preallocate(expert_cache *c) {
     pthread_mutex_lock(&c->pmu);
     const int hi = c->budget_pieces < c->n_pieces ? c->budget_pieces : c->n_pieces;
     c->al_bg = 0;
+    c->al_next_bg = (struct timespec){0};
     c->want_lo = 0;
     c->want_hi = hi;
     pthread_cond_broadcast(&c->pcv);
@@ -1373,6 +1393,7 @@ void ec_regrow_wait(expert_cache *c) {
     if (c->shared) {
         pthread_mutex_lock(&c->pmu);
         c->al_bg = 0;
+        c->al_next_bg = (struct timespec){0};
         pthread_cond_broadcast(&c->pcv);
         const int hi = c->want_hi;
         for (int k = 0; k < hi; k++)
