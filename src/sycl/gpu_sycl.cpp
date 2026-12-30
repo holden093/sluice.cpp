@@ -1722,17 +1722,21 @@ size_t gpu_sycl_act_bytes(const model *m, int fs) {
 }
 
 void gpu_sycl_q4_idx_keys(model *m, int il, const float *x, int n, int pos0) {
-    gpu *g = m->gpu;
-    if (!g || !m->hc) die("gpu: gpu_sycl_q4_idx_keys is for qwen4exp");
-    if (n < 1 || n > m->n_ubatch || pos0 < 0 || pos0 + n > m->n_ctx) die("gpu: a key batch of %d rows at %d (ubatch %d, context %d)", n, pos0, m->n_ubatch, m->n_ctx);
-    int si = -1;
-    for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
-    if (si < 0 || !m->layers[il].idx_k.t) die("gpu: layer %d has no indexer", il);
-    sk_wait();
-    q4_idx_rope_prepare(g, n, pos0);
-    memcpy(g->a.mixed, x, (size_t)n * (size_t)m->n_embd * sizeof(float));
-    q4_idx_keys(g, il, &m->slots[m->sched[si].slot], g->a.mixed, n, pos0);
-    sk_wait();
+    try {
+        gpu *g = m->gpu;
+        if (!g || !m->hc) die("gpu: gpu_sycl_q4_idx_keys is for qwen4exp");
+        if (n < 1 || n > m->n_ubatch || pos0 < 0 || pos0 + n > m->n_ctx) die("gpu: a key batch of %d rows at %d (ubatch %d, context %d)", n, pos0, m->n_ubatch, m->n_ctx);
+        int si = -1;
+        for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
+        if (si < 0 || !m->layers[il].idx_k.t) die("gpu: layer %d has no indexer", il);
+        sk_wait();
+        q4_idx_rope_prepare(g, n, pos0);
+        memcpy(g->a.mixed, x, (size_t)n * (size_t)m->n_embd * sizeof(float));
+        q4_idx_keys(g, il, &m->slots[m->sched[si].slot], g->a.mixed, n, pos0);
+        sk_wait();
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
+    }
 }
 
 const char *gpu_sycl_lp_refusal(const model *m) {
@@ -1781,22 +1785,26 @@ const char *gpu_sycl_expert_refusal(uint32_t g, uint32_t u, uint32_t d) { return
 int gpu_sycl_input_format(uint32_t weight_type) { return in_format(weight_type); }
 
 int gpu_sycl_dense(uint32_t type, const void *w, size_t row_bytes, int n_in, int n_out, const float *x, int n, float *y, int8_t *q_copy, float *d_copy) {
-    const int fmt = in_format(type);
-    int8_t *q = nullptr;
-    float *d = nullptr;
-    if (fmt != GPU_IN_FLOAT) {
-        q = (int8_t *)sy_alloc_shared((size_t)n * (size_t)n_in);
-        d = (float *)sy_alloc_shared((size_t)n * (size_t)n_in / 32 * sizeof(float));
-        quant_fmt(fmt, x, n, n_in, q, d);
+    try {
+        const int fmt = in_format(type);
+        int8_t *q = nullptr;
+        float *d = nullptr;
+        if (fmt != GPU_IN_FLOAT) {
+            q = (int8_t *)sy_alloc_shared((size_t)n * (size_t)n_in);
+            d = (float *)sy_alloc_shared((size_t)n * (size_t)n_in / 32 * sizeof(float));
+            quant_fmt(fmt, x, n, n_in, q, d);
+            sk_wait();
+            if (q_copy) memcpy(q_copy, q, (size_t)n * (size_t)n_in);
+            if (d_copy) memcpy(d_copy, d, (size_t)n * (size_t)n_in / (fmt == GPU_IN_Q8_0 ? 32 : 256) * sizeof(float));
+        }
+        mm_raw(type, w, row_bytes, in_one(fmt, x, q, d), y, n_in, n_out, n);
         sk_wait();
-        if (q_copy) memcpy(q_copy, q, (size_t)n * (size_t)n_in);
-        if (d_copy) memcpy(d_copy, d, (size_t)n * (size_t)n_in / (fmt == GPU_IN_Q8_0 ? 32 : 256) * sizeof(float));
+        if (q) sy_free(q);
+        if (d) sy_free(d);
+        return fmt;
+    } catch (const sycl::exception &e) {
+        sk_fail(e.what(), "");
     }
-    mm_raw(type, w, row_bytes, in_one(fmt, x, q, d), y, n_in, n_out, n);
-    sk_wait();
-    if (q) sy_free(q);
-    if (d) sy_free(d);
-    return fmt;
 }
 
 void gpu_sycl_embed(uint32_t type, int fd, uint64_t offset, size_t row_bytes, const int *tokens, int n, int dim, float *out) {
