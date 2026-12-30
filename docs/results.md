@@ -136,6 +136,20 @@ Takeaways from the profile:
 - At 131K context, the KV attention scan takes 27.6 ms (43% of GPU time) reading ~2.5 GB/token at ~90 GB/s. For Qwen3.6, a smaller KV cache format is the largest remaining lever for long-context decode. Qwen4 reads at most 2,051 cells for each generated token at any context length, so there a smaller format would save memory and hardly any generation time.
 - Four CPU threads on the P-cores (`-t 4`, default on GPU) match eight threads (`-t 8`) on GPU runs; `--cpu` stays fastest with `-t 8`.
 
+## NemoChonk Nano 95B-A7B Preview (experimental)
+
+Measured on 30 December 2026 on `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (40.0 GB) and optional `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (3.5 GB) with `-c 4096 -b 512` and greedy sampling (single run per case). Details and checksums are in [the NemoChonk model page](models/nemochonk.md).
+
+| Case | Prefill | Generation | Peak RSS |
+|---|---|---|---|
+| Short prompt (9 tok), CPU, `--cache-mib 8192` | 3.77 tok/s | 4.63 tok/s | 13.34 GiB |
+| Short prompt (9 tok), GPU, `--cache-mib 8192` | 5.44 tok/s | 6.30 tok/s | 14.09 GiB |
+| Chat (25 tok), GPU, warm, `--cache-mib 10240`, no draft | 36.51 tok/s | 7.85 tok/s | 15.27 GiB |
+| Chat (25 tok), GPU, warm, `--cache-mib 10240`, MTP depth 1 | 34.09 tok/s | 9.60 tok/s (80.8% accepted) | 17.10 GiB |
+| Sparse attention (2,201 tok), GPU, `--cache-mib 8192` | 129.03 tok/s | 7.26 tok/s | 14.12 GiB |
+
+With `--cache-mib 8192`, NemoChonk locks `10.48 GiB` of expert cache because each pool holds at least one layer. Depth-1 MTP drafting produced byte-identical output compared with undrafted decode on both cold and warm runs.
+
 ## Detailed archive
 
 Full per-step logs, rejected experiments (such as offline speculative expert prefetching), BF16 kernel micro-benchmarks, and earlier phase tables are archived in:

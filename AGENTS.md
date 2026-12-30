@@ -7,7 +7,7 @@ sluice (`sluice.cpp`) is a custom C and SYCL inference program for one target la
 Supported architectures (files pinned by checksum in [docs/models/supported-files.md](docs/models/supported-files.md)):
 - **`qwen4exp` (Qwen4-35B-A3B, current focus):** GPU by default for Unsloth `UD-IQ4_XS`, antirez `Q4_K-Routed-BF16`, and DASLab `IQ3` files (with depth-1 drafting, sparse attention past 2,051 tokens, and `sluice-server`); `--cpu` runs every supported file (`Q8_0` and `Q8_K_XL` are CPU only).
 - **`qwen35moe` (Qwen3.6-35B-A3B):** GPU and CPU.
-- **`nemochonk` (NemoChonk Nano 95B-A7B Preview, experimental, text-only):** Loader, Tekken pre-tokenizer, `[TOOL_CALLS]` parser, CPU/SYCL forward, token-level DSA, and companion `--draft-model` `MXFP4` MTP drafting implemented; GPU kernels and backend compiled AOT for `intel_gpu_lnl_m` and verified on OpenCL CPU device (`carl`), pending final laptop Arc 140V GPU run ([docs/models/nemochonk.md](docs/models/nemochonk.md)).
+- **`nemochonk` (NemoChonk Nano 95B-A7B Preview, experimental, text-only):** Loader, Tekken pre-tokenizer, `[TOOL_CALLS]` parser, CPU/SYCL forward, token-level DSA, and companion `--draft-model` `MXFP4` MTP drafting implemented; Arc 140V GPU kernels and real-file `IQ3_S` + `MXFP4` MTP verified on the laptop (cold/warm, DSA >2048, byte-identical drafting, CPU vs GPU parity explained; see [docs/models/nemochonk.md](docs/models/nemochonk.md)).
 
 ## Workflow
 
