@@ -53,6 +53,9 @@ add_executable(sluice-agent src/agent/main.c src/agent/ui.c)
 set_source_files_properties(src/agent/main.c PROPERTIES COMPILE_DEFINITIONS SLUICE_VERSION="${PROJECT_VERSION}")  # what --version prints
 target_compile_options(sluice-agent PRIVATE -Wall -Wextra -Wshadow)
 target_link_libraries(sluice-agent PRIVATE sluice_agent_core)
+add_custom_command(TARGET sluice-agent POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink sluice-agent $<TARGET_FILE_DIR:sluice-agent>/sluice-cli
+    COMMENT "Creating sluice-cli -> sluice-agent symlink")
 
 enable_testing()
 add_executable(test_agent tests/agent/test_agent.c)
@@ -134,6 +137,10 @@ if(SLUICE_AGENT_PYTHON)
     add_test(NAME agent_autostart COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_autostart.py
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_autostart_work)
     set_tests_properties(agent_autostart PROPERTIES TIMEOUT 120)
+    # sluice-cli / --chat mode (no tools, no persona, chat preset, symlink, -p)
+    add_test(NAME agent_cli COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_cli_mode.py
+        $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_cli_work ${PROJECT_VERSION})
+    set_tests_properties(agent_cli PROPERTIES TIMEOUT 120)
     # the chat screen under a pseudo-terminal
     add_test(NAME agent_ui COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_ui.py $<TARGET_FILE:sluice-agent>
         $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_ui_work)
@@ -200,7 +207,7 @@ if(SLUICE_AGENT_PYTHON)
         set_tests_properties(agent_mux_${_mux} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endforeach()
 else()
-    foreach(_t agent_client agent_autostart agent_ui agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen)
+    foreach(_t agent_client agent_autostart agent_cli agent_ui agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen)
         add_test(NAME ${_t} COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: python3 was not found when cmake ran")
         set_tests_properties(${_t} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
     endforeach()
@@ -210,6 +217,7 @@ endif()
 # (<prefix>/share/sluice/agent/, next to the installed program; docs/dev/agent.md, The system prompt).
 # (component `agent`: `cmake --install BUILD --component agent` installs these alone, which a machine that cannot build the engine can test)
 install(TARGETS sluice-agent RUNTIME DESTINATION bin COMPONENT agent)
+install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink sluice-agent \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/sluice-cli\")" COMPONENT agent)
 install(DIRECTORY src/agent/models/ DESTINATION share/sluice/agent COMPONENT agent FILES_MATCHING PATTERN "*.prompt" PATTERN "*.profile")
 add_test(NAME agent_install COMMAND sh ${CMAKE_SOURCE_DIR}/tests/agent/test_install.sh ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR}/src/agent/models
     ${CMAKE_BINARY_DIR}/agent_install_work)
@@ -246,7 +254,7 @@ add_test(NAME agent_isolation COMMAND ${CMAKE_COMMAND} -DBUILD=${CMAKE_BINARY_DI
 set_tests_properties(agent_isolation PROPERTIES TIMEOUT 60)
 
 # Every test of the agent gets the isolated folders. A new test is added to this list; test_isolation.cmake fails if one is missing.
-foreach(_t agent_unit agent_edit agent_grant agent_screen agent_ux agent_command agent_fuzz_replay_client agent_client agent_autostart agent_ui
+foreach(_t agent_unit agent_edit agent_grant agent_screen agent_ux agent_command agent_fuzz_replay_client agent_client agent_autostart agent_cli agent_ui
         agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_install agent_version agent_isolation)
     set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT HOME=${_agent_home} XDG_CONFIG_HOME=${_agent_xdg} XDG_STATE_HOME=${_agent_state})
     if(NOT _t STREQUAL agent_isolation)

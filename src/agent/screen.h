@@ -106,6 +106,8 @@ typedef struct {
     const char *rules_error;  // or why the file cannot be read
     look look;
     int remote;
+    int chat_mode;       // 1: plain chat mode (no AGENTS.md or project chrome)
+    const char *app_name;  // header title ("sluice-agent", "sluice-cli", or "sluice"); NULL -> "sluice-agent"
     const char *name;  // what the header calls the agent ("Gideon")
     const char *model, *thinking;
     long long context_used, context_limit;

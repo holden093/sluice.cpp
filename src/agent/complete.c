@@ -30,24 +30,43 @@ static const slash_cmd k_cmds[] = {
     {"/quit", "/quit", "exit sluice-agent"},
 };
 
-const slash_cmd *agent_slash_cmds(size_t *n) {
+static const slash_cmd k_chat_cmds[] = {
+    {"/help", "/help", "list commands and keybindings"},
+    {"/copy", "/copy [N|code]", "copy reply, entry N, or code block"},
+    {"/sessions", "/sessions", "list saved conversations"},
+    {"/compact", "/compact", "summarize older turns to free context"},
+    {"/theme", "/theme dark|light|auto", "switch color theme"},
+    {"/quit", "/quit", "exit sluice-cli"},
+};
+
+const slash_cmd *agent_slash_cmds_mode(size_t *n, int chat_mode) {
+    if (chat_mode) {
+        if (n) *n = sizeof k_chat_cmds / sizeof *k_chat_cmds;
+        return k_chat_cmds;
+    }
     if (n) *n = sizeof k_cmds / sizeof *k_cmds;
     return k_cmds;
 }
 
-char *agent_help_text(void) {
+const slash_cmd *agent_slash_cmds(size_t *n) {
+    return agent_slash_cmds_mode(n, 0);
+}
+
+char *agent_help_text_mode(int chat_mode) {
     const size_t cap = 2048;
     char *buf = malloc(cap);
     if (!buf) return NULL;
+    size_t nc = 0;
+    const slash_cmd *cmds = agent_slash_cmds_mode(&nc, chat_mode);
     size_t at = 0;
 #define PUT(...) at += at < cap ? (size_t)snprintf(buf + at, cap - at, __VA_ARGS__) : 0
     PUT("Commands\n");
-    for (size_t i = 0; i < sizeof k_cmds / sizeof *k_cmds; i++)
-        PUT("  %-24s %s\n", k_cmds[i].usage, k_cmds[i].desc);
+    for (size_t i = 0; i < nc; i++)
+        PUT("  %-24s %s\n", cmds[i].usage, cmds[i].desc);
     PUT("\nKeys\n");
-    PUT("  Enter                    send message (or toggle tool card when empty)\n");
+    PUT("  Enter                    %s\n", chat_mode ? "send message" : "send message (or toggle tool card when empty)");
     PUT("  Alt+Enter / Ctrl+J       insert newline\n");
-    PUT("  Tab / Shift+Tab          complete /command or @file path\n");
+    PUT("  Tab / Shift+Tab          %s\n", chat_mode ? "complete /command" : "complete /command or @file path");
     PUT("  Up / Down                history (when empty), lines, or popup selection\n");
     PUT("  Ctrl+A / Ctrl+E          start / end of line\n");
     PUT("  Ctrl/Alt+Left, Alt+B     previous word\n");
@@ -57,15 +76,20 @@ char *agent_help_text(void) {
     PUT("  Ctrl+U / Ctrl+Y          kill to start / yank from kill ring\n");
     PUT("  Ctrl+Z / Ctrl+_          undo edit in input box\n");
     PUT("  Ctrl+R                   search input history\n");
-    PUT("  Ctrl+T / Alt+t / Esc t   toggle thinking and tool cards\n");
+    PUT("  Ctrl+T / Alt+t / Esc t   %s\n", chat_mode ? "toggle thinking" : "toggle thinking and tool cards");
     PUT("  Ctrl+K                   toggle status drawer\n");
-    PUT("  Ctrl+O / Ctrl+G          command output / session changes viewer\n");
+    if (!chat_mode)
+        PUT("  Ctrl+O / Ctrl+G          command output / session changes viewer\n");
     PUT("  PgUp / PgDn              scroll conversation\n");
-    PUT("  Ctrl+C                   stop reply (or clear box when idle)\n");
+    PUT("  Ctrl+C                   %s\n", chat_mode ? "stop reply, clear box, or exit when empty" : "stop reply (or clear box when idle)");
     PUT("  Ctrl+D                   quit (when empty and idle), else delete char\n");
     PUT("\nMouse wheel scrolls output, click folds cards, drag copies to clipboard (Shift+drag for native selection; --no-mouse disables, --mouse forces on).\n");
 #undef PUT
     return buf;
+}
+
+char *agent_help_text(void) {
+    return agent_help_text_mode(0);
 }
 
 static int ci_starts_with(const char *s, const char *prefix) {
@@ -202,7 +226,7 @@ static void add_item(ac_list *out, const char *label, const char *value, const c
     e->is_dir = is_dir;
 }
 
-static void complete_slash(ac_list *out, const char *input, size_t len, size_t cursor) {
+static void complete_slash(ac_list *out, const char *input, size_t len, size_t cursor, int chat_mode) {
     // Only single-line command prefix starting at index 0.
     if (!len || input[0] != '/' || memchr(input, '\n', cursor)) return;
     const size_t sp = (size_t)(memchr(input, ' ', cursor) ? (const char *)memchr(input, ' ', cursor) - input : (ptrdiff_t)cursor);
@@ -245,9 +269,11 @@ static void complete_slash(ac_list *out, const char *input, size_t len, size_t c
     out->kind = AC_SLASH;
     out->start = 0;
     out->end = cursor;
-    for (size_t i = 0; i < sizeof k_cmds / sizeof *k_cmds; i++) {
-        if (ci_starts_with(k_cmds[i].name, prefix))
-            add_item(out, k_cmds[i].name, k_cmds[i].name, k_cmds[i].desc, 0);
+    size_t nc = 0;
+    const slash_cmd *cmds = agent_slash_cmds_mode(&nc, chat_mode);
+    for (size_t i = 0; i < nc; i++) {
+        if (ci_starts_with(cmds[i].name, prefix))
+            add_item(out, cmds[i].name, cmds[i].name, cmds[i].desc, 0);
     }
     if (!out->n) out->kind = AC_NONE;
 }
@@ -294,14 +320,18 @@ static void complete_file(ac_list *out, const char *input, size_t cursor, const 
     if (!out->n) out->kind = AC_NONE;
 }
 
-void ac_compute(ac_list *out, const char *input, size_t len, size_t cursor, const char *root) {
+void ac_compute_mode(ac_list *out, const char *input, size_t len, size_t cursor, const char *root, int chat_mode) {
     memset(out, 0, sizeof *out);
     if (!input || cursor > len) return;
     if (len && input[0] == '/') {
-        complete_slash(out, input, len, cursor);
+        complete_slash(out, input, len, cursor, chat_mode);
         if (out->kind != AC_NONE) return;
     }
-    complete_file(out, input, cursor, root);
+    if (!chat_mode) complete_file(out, input, cursor, root);
+}
+
+void ac_compute(ac_list *out, const char *input, size_t len, size_t cursor, const char *root) {
+    ac_compute_mode(out, input, len, cursor, root, 0);
 }
 
 static int is_fence(const char *line, size_t len) {

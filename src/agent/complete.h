@@ -17,8 +17,10 @@ typedef struct {
 
 // Single source of truth for slash commands (used by autocomplete, /help, and unknown command notice).
 const slash_cmd *agent_slash_cmds(size_t *n);
+const slash_cmd *agent_slash_cmds_mode(size_t *n, int chat_mode);
 // Format the /help viewer text (malloc'd; caller frees).
 char *agent_help_text(void);
+char *agent_help_text_mode(int chat_mode);
 
 typedef enum {
     AC_NONE = 0,
@@ -46,6 +48,7 @@ typedef struct {
 // Uses `root` for @file completion (if NULL, @file returns AC_NONE).
 // Never leaks secret files, .git entries, out-of-root symlinks, or '..' traversals.
 void ac_compute(ac_list *out, const char *input, size_t len, size_t cursor, const char *root);
+void ac_compute_mode(ac_list *out, const char *input, size_t len, size_t cursor, const char *root, int chat_mode);
 
 // Extract the last fenced code block (```...```) from `text[0..len)`.
 // Returns 1 and sets *out_start/*out_len (slice inside `text`) if found with non-empty content, else 0.

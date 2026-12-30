@@ -33,6 +33,8 @@ typedef struct {
     long context_tokens;      // the context in tokens as set by the user, or 0: the server's model list says
     const char *compact_instruction;  // the text sent with the conversation to have it summarised
     int persona;              // 1: the persona of the prompt file is sent; 0: only the safety rules (--persona none)
+    int chat_mode;            // 1: plain chat mode (no tools, no AGENTS.md/project chrome, hide /undo & /changes)
+    const char *app_name;     // header / resume program name ("sluice-agent", "sluice-cli", or "sluice"); NULL -> "sluice-agent"
     struct session *session;  // where the conversation is saved (taken over), or NULL
     const char *session_error;  // why there is none
     const char *resume_id;    // the session to restore the conversation from (the one in session), or NULL

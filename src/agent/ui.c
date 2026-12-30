@@ -86,7 +86,6 @@ typedef struct {
     char state_text[48], thinking_default[40];
     int drawer;                    // the status drawer is open
     int drag_down, drag_moved;
-    long long last_ctrl_c_ms;
     char toast[64];
     long long toast_until_ms;
     long long quiet_ms;            // without a key or a reply for this long, the status is asked for less often
@@ -755,7 +754,8 @@ static void ac_update(ui *u) {
     }
     const size_t prev_sel = u->ac.sel;
     const ac_kind prev_kind = u->ac.kind;
-    ac_compute(&u->ac, u->input ? u->input : "", u->len, u->cursor, agent_project());
+    ac_compute_mode(&u->ac, u->input ? u->input : "", u->len, u->cursor, u->cfg->chat_mode ? NULL : agent_project(),
+                    u->cfg->chat_mode);
     if (u->ac.kind == prev_kind && prev_sel < u->ac.n) u->ac.sel = prev_sel;
     else u->ac.sel = 0;
 }
@@ -775,11 +775,11 @@ static void ac_accept(ui *u) {
         ac_clear(u);
 }
 
-static int is_exact_slash_cmd(const char *s, size_t len) {
+static int is_exact_slash_cmd(const char *s, size_t len, int chat_mode) {
     if (!len || s[0] != '/') return 0;
     const size_t w = strcspn(s, " ");
     size_t nc = 0;
-    const slash_cmd *cmds = agent_slash_cmds(&nc);
+    const slash_cmd *cmds = agent_slash_cmds_mode(&nc, chat_mode);
     for (size_t i = 0; i < nc; i++)
         if (strlen(cmds[i].name) == w && !strncmp(cmds[i].name, s, w)) return 1;
     return 0;
@@ -1050,7 +1050,8 @@ static void show_sessions(ui *u) {
         at += (size_t)snprintf(text + at, size - at, " %s %s  %s  %d turn%s  %s\n", here ? "*" : " ", v[i].id, when, v[i].turns,
                                v[i].turns == 1 ? "" : "s", v[i].first ? v[i].first : "(no prompt)");
     }
-    at += (size_t)snprintf(text + at, size - at, "\nsluice-agent --resume ID goes on with one of them (* is this one).\n");
+    at += (size_t)snprintf(text + at, size - at, "\n%s --resume ID goes on with one of them (* is this one).\n",
+                           u->cfg->app_name && *u->cfg->app_name ? u->cfg->app_name : "sluice-agent");
     session_list_free(v, n);
     open_modal(u, "Sessions of this project", text);
     u->v.modal_plain = 1;
@@ -1328,7 +1329,7 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
             return;
         }
         if (k == TK_ENTER) {
-            if (u->ac.kind == AC_FILE || (u->ac.kind == AC_SLASH && !is_exact_slash_cmd(u->input, u->len))) {
+            if (u->ac.kind == AC_FILE || (u->ac.kind == AC_SLASH && !is_exact_slash_cmd(u->input, u->len, u->cfg->chat_mode))) {
                 ac_accept(u);
                 return;
             }
@@ -1517,9 +1518,8 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
             u->last_was_kill = 0;
             erase(u, 0, u->len);
             ac_clear(u);
-            u->last_ctrl_c_ms = now_ms();
             snprintf(u->toast, sizeof u->toast, "Press Ctrl-C again to exit");
-            u->toast_until_ms = u->last_ctrl_c_ms + 1000;
+            u->toast_until_ms = now_ms() + 1000;
         } else {
             u->quit = 1;
         }
@@ -1563,7 +1563,7 @@ static int read_keys(ui *u, int wait_ms) {
         }
         if (head[0] == 0x0f && !u->pasting) {  // Ctrl+O: the output of a command
             term_discard(1);
-            if (!u->gate.open) show_output(u), u->dirty = 1;
+            if (!u->cfg->chat_mode && !u->gate.open) show_output(u), u->dirty = 1;
             continue;
         }
         if (head[0] == 0x0b && !u->pasting) {  // Ctrl+K, which the decoder does not know: the status drawer (not Ctrl+S or Ctrl+Q: flow control)
@@ -1578,7 +1578,7 @@ static int read_keys(ui *u, int wait_ms) {
         }
         if (head[0] == 0x07 && !u->pasting) {  // Ctrl+G, which the decoder does not know: the changes
             term_discard(1);
-            if (!u->gate.open) show_changes(u), u->dirty = 1;
+            if (!u->cfg->chat_mode && !u->gate.open) show_changes(u), u->dirty = 1;
             continue;
         }
         term_key tk;
@@ -2299,7 +2299,7 @@ static void copy_command(ui *u, const char *arg) {
 }
 
 static void show_help(ui *u) {
-    char *text = agent_help_text();
+    char *text = agent_help_text_mode(u->cfg->chat_mode);
     if (!text) return;
     open_modal(u, "Help (q or Esc closes)", text);
     u->v.modal_plain = 1;
@@ -2322,9 +2322,9 @@ static void send_message(ui *u) {
                 u->v.look.transparent = 1;
             } else
                 note(u, TONE_WARN, "/theme takes dark, light or auto");
-        } else if (!strcmp(u->input, "/output")) {
+        } else if (!u->cfg->chat_mode && !strcmp(u->input, "/output")) {
             show_output(u);
-        } else if (!strcmp(u->input, "/changes")) {
+        } else if (!u->cfg->chat_mode && !strcmp(u->input, "/changes")) {
             show_changes(u);
         } else if (!strcmp(u->input, "/sessions")) {
             show_sessions(u);
@@ -2332,12 +2332,14 @@ static void send_message(ui *u) {
             set_input(u, "");
             compact_now(u);
             return;
-        } else if (!strcmp(u->input, "/undo")) {
+        } else if (!u->cfg->chat_mode && !strcmp(u->input, "/undo")) {
             set_input(u, "");
             undo(u);
             return;
         } else {
-            note(u, TONE_WARN, "unknown command (/help, /copy, /undo, /changes, /sessions, /compact, /output, /theme, /quit)");
+            note(u, TONE_WARN,
+                 u->cfg->chat_mode ? "unknown command (/help, /copy, /sessions, /compact, /theme, /quit)"
+                                   : "unknown command (/help, /copy, /undo, /changes, /sessions, /compact, /output, /theme, /quit)");
         }
         set_input(u, "");
         return;
@@ -2888,13 +2890,15 @@ int ui_run(const ui_config *cfg) {
             .last_prompt_tokens = -1};
     view_init(&u.v);
     main_term_init(&u.mt);
-    u.v.rules = cfg->rules;
-    u.v.name = cfg->persona ? "Gideon" : "Agent";
+    u.v.rules = cfg->chat_mode ? -1 : cfg->rules;
+    u.v.chat_mode = cfg->chat_mode;
+    u.v.app_name = cfg->app_name;
+    u.v.name = cfg->chat_mode ? "sluice" : cfg->persona ? "Gideon" : "Agent";
     u.v.remote = cfg->ep->remote;
-    u.v.rules_error = cfg->rules_error;
+    u.v.rules_error = cfg->chat_mode ? NULL : cfg->rules_error;
     u.v.look = look_detect(cfg->theme, cfg->ascii);
     u.v.look.transparent = 1;
-    if (cfg->rules_error) {
+    if (!cfg->chat_mode && cfg->rules_error) {
         char why[600];
         snprintf(why, sizeof why, "AGENTS.md: %s. Its allowlist is not used.", cfg->rules_error);
         note(&u, TONE_ERR, why);
@@ -2902,18 +2906,20 @@ int ui_run(const ui_config *cfg) {
 
     if (cfg->prompt_note) note(&u, TONE_WARN, cfg->prompt_note);
 
-    if (!(u.tools = agent_tools_json())) note(&u, TONE_ERR, "Memory is short: no tools are offered.");
+    if (!cfg->chat_mode) {
+        if (!(u.tools = agent_tools_json())) note(&u, TONE_ERR, "Memory is short: no tools are offered.");
 
-    char why[700] = "";
-    if (!(u.edits = edit_session_open(agent_project(), why, sizeof why))) note(&u, TONE_ERR, why);
-    u.v.project = agent_project();  // only now: opening the session sets the project again, and frees the old name
+        char why[700] = "";
+        if (!(u.edits = edit_session_open(agent_project(), why, sizeof why))) note(&u, TONE_ERR, why);
+        u.v.project = agent_project();  // only now: opening the session sets the project again, and frees the old name
 
-    if ((u.v.net_off = run_network_off())) note(&u, TONE_WARN, "Commands run with " NET_OFF ".");
-    u.v.home_read = run_home_listed();
-    if (*u.v.home_read) {  // also for the commands that get no card
-        char line[2200];
-        snprintf(line, sizeof line, "Commands can read in your home: %s", u.v.home_read);
-        note(&u, TONE_WARN, line);
+        if ((u.v.net_off = run_network_off())) note(&u, TONE_WARN, "Commands run with " NET_OFF ".");
+        u.v.home_read = run_home_listed();
+        if (*u.v.home_read) {  // also for the commands that get no card
+            char line[2200];
+            snprintf(line, sizeof line, "Commands can read in your home: %s", u.v.home_read);
+            note(&u, TONE_WARN, line);
+        }
     }
 
     u.sess = cfg->session;
@@ -2958,9 +2964,8 @@ int ui_run(const ui_config *cfg) {
                 u.last_was_kill = 0;
                 erase(&u, 0, u.len);
                 ac_clear(&u);
-                u.last_ctrl_c_ms = now_ms();
                 snprintf(u.toast, sizeof u.toast, "Press Ctrl-C again to exit");
-                u.toast_until_ms = u.last_ctrl_c_ms + 1000;
+                u.toast_until_ms = now_ms() + 1000;
             } else {
                 u.quit = 1;
             }

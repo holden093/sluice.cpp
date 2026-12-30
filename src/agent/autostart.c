@@ -302,7 +302,8 @@ static char **build_server_argv(const char *bin, const char *sock_path, const ag
     if (f->draft_max) { arg_push(&argv, &n, &cap, "--draft-max"); arg_push(&argv, &n, &cap, f->draft_max); }
     if (f->draft_model) { arg_push(&argv, &n, &cap, "--draft-model"); arg_push(&argv, &n, &cap, f->draft_model); }
     if (f->ngram_table) { arg_push(&argv, &n, &cap, "--ngram-table"); arg_push(&argv, &n, &cap, f->ngram_table); }
-    if (f->preset) { arg_push(&argv, &n, &cap, "-P"); arg_push(&argv, &n, &cap, f->preset); }
+    const char *preset = f->preset ? f->preset : f->default_preset;
+    if (preset && *preset) { arg_push(&argv, &n, &cap, "-P"); arg_push(&argv, &n, &cap, preset); }
     if (f->temp) { arg_push(&argv, &n, &cap, "--temp"); arg_push(&argv, &n, &cap, f->temp); }
     if (f->top_p) { arg_push(&argv, &n, &cap, "--top-p"); arg_push(&argv, &n, &cap, f->top_p); }
     if (f->top_k) { arg_push(&argv, &n, &cap, "--top-k"); arg_push(&argv, &n, &cap, f->top_k); }

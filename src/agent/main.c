@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "autostart.h"
+#include "catalog.h"
 #include "client.h"
 #include "command.h"
 #include "cpu_check.h"
@@ -29,6 +30,8 @@ enum { EXIT_DONE = 0, EXIT_SERVER = 1, EXIT_USAGE = 2, EXIT_CONNECTION = 3, EXIT
 #define MAX_ARGUMENT_BYTES (1 << 20)  // of one call
 #define MAX_KEY_BYTES 511
 
+static const char *prog_name = "sluice-agent";
+
 static const char usage[] =
     "Quick start:\n"
     "  sluice-download qwen4-xe2-q4-d8\n"
@@ -40,6 +43,7 @@ static const char usage[] =
     "Connects to --url, an already running $XDG_RUNTIME_DIR/sluice/server.sock, or auto-starts a private sluice-server\n"
     "using config.json and stops it on exit.\n"
     "  -C, --project DIR     the project folder (default: the current one)\n"
+    "      --chat            plain chat mode: no tools, no persona, default chat preset (same as sluice-cli)\n"
     "  -p, --once PROMPT     send one prompt and write the reply to standard output\n"
     "  -u, --url URL         http://HOST[:PORT], :PORT, or unix:/path; disables auto-start\n"
     "      --port N          shorthand for --url http://127.0.0.1:N (disables auto-start)\n"
@@ -106,6 +110,70 @@ static const char usage[] =
     "Exit status: 0 done; 1 the server reported an error, or the output failed; 2 wrong use; 3 no server, or the reply\n"
     "was lost; 4 the reply was cut short; 5 --task reached the limit of tool rounds; 6 --task reached its time limit;\n"
     "7 this CPU lacks instructions that the program was built with; 130 cancelled with Ctrl-C.\n";
+
+static const char cli_usage[] =
+    "Quick start:\n"
+    "  sluice-download qwen4-xe2-q4-d8\n"
+    "  sluice-cli                                     # uses config.json; auto-starts sluice-server if needed\n"
+    "\n"
+    "usage: sluice-cli [MODEL] [options]            plain chat on the full screen (needs a terminal)\n"
+    "       sluice-cli -p PROMPT [options]          send PROMPT and write the reply to standard output\n"
+    "Connects to --url, an already running $XDG_RUNTIME_DIR/sluice/server.sock, or auto-starts a private sluice-server\n"
+    "using config.json and stops it on exit. Runs with no tools, no persona, and the chat preset by default.\n"
+    "  -p, --once PROMPT     send one prompt and write the reply to standard output\n"
+    "  -u, --url URL         http://HOST[:PORT], :PORT, or unix:/path; disables auto-start\n"
+    "      --config FILE     config.json for model defaults and auto-start (default: $SLUICE_CONFIG_FILE, then ~/.config/sluice/config.json)\n"
+    "      --no-config       ignore config.json\n"
+    "  -m, --model NAME      model to ask for (or catalog name / .sluice path when auto-starting)\n"
+    "  -P, --preset NAME     preset name from config.json (default: chat)\n"
+    "  -c, --ctx-size N      context size in tokens (forwarded to auto-started server)\n"
+    "  -b, --batch-size N    prompt batch size (forwarded)\n"
+    "  -t, --threads N       CPU pool threads (forwarded)\n"
+    "      --cpus LIST|all   CPUs for the worker pool (forwarded)\n"
+    "      --no-pin          do not pin worker threads (forwarded)\n"
+    "      --cpu             decode on the CPU (forwarded)\n"
+    "      --gpu             decode on the GPU (forwarded)\n"
+    "      --cache-mib N     MiB of the routed expert cache (forwarded)\n"
+    "      --draft-max N     speculative decoding draft length (forwarded)\n"
+    "      --draft-model FILE  companion GGUF draft head (forwarded)\n"
+    "      --ngram-table FILE  Qwen4 n-gram table file (forwarded)\n"
+    "      --temp F          default temperature (forwarded and sent with requests)\n"
+    "      --top-p F         default top-p (forwarded and sent with requests)\n"
+    "      --top-k N         default top-k (forwarded and sent with requests)\n"
+    "      --min-p F         default min-p (forwarded and sent with requests)\n"
+    "      --presence-penalty F  default presence penalty (forwarded and sent with requests)\n"
+    "      --think on|off    default thinking mode (forwarded and sent with requests)\n"
+    "      --effort LEVEL    default reasoning effort (forwarded and sent with requests)\n"
+    "      --lora PATH[:SCALE]  apply a GGUF LoRA adapter (repeatable; forwarded)\n"
+    "      --steer FILE      activation steering vector (forwarded)\n"
+    "      --steer-scale F   default steering strength (forwarded)\n"
+    "      --steer-mode M    steering mode: add or project (forwarded)\n"
+    "      --steer-layers A-B  steering layer range (forwarded)\n"
+    "      --mem-target-gib N  memory governor target GiB (forwarded)\n"
+    "      --idle-release S  expert cache idle release seconds (forwarded)\n"
+    "      --idle-floor-mib N  cache floor while idle-released (forwarded)\n"
+    "      --grow-background on|off  background cache growth (forwarded)\n"
+    "      --preload-hot on|off  hot-list cache preload (forwarded)\n"
+    "      --restore-points-mib N  MiB for conversation restore points (forwarded)\n"
+    "  -n, --max-tokens N    the longest reply\n"
+    "  -r, --resume [ID]     go on with the latest saved chat, or with session ID (see /sessions)\n"
+    "      --mouse           capture mouse wheel, clicks, and drag-to-copy (default on fixed screen)\n"
+    "      --no-mouse        disable mouse capture (default with --main-screen)\n"
+    "      --main-screen     render on the main screen with native scrollback (keeps conversation on exit)\n"
+    "      --theme NAME      dark, light or auto (default: SLUICE_AGENT_THEME, else dark)\n"
+    "      --ascii           ASCII characters only on the screen (automatic without a UTF-8 locale)\n"
+    "      --allow-remote    permit an address outside this machine and the local network (not encrypted)\n"
+    "      --compact-keep N  turns that /compact keeps as they are (default: 2)\n"
+    "      --compact-at PERCENT  offer /compact at this share of the context, 0 never (default: 75)\n"
+    "      --auto-compact-at PERCENT  compact automatically at this share of the context, 0 never (default: 80)\n"
+    "      --context-tokens N  the context in tokens, 256 to 16000000, if the server does not say\n"
+    "      --settings FILE   per-model settings file (profile format)\n"
+    "      --prompt FILE     optional system prompt file (none sent by default)\n"
+    "      --timeout SECONDS give up after this long without a byte from the server (default: 600)\n"
+    "  -h, --help            this text\n"
+    "  -V, --version         print the version and exit\n"
+    "Exit status: 0 done; 1 the server reported an error, or the output failed; 2 wrong use; 3 no server, or the reply\n"
+    "was lost; 4 the reply was cut short; 7 this CPU lacks instructions that the program was built with; 130 cancelled.\n";
 
 static volatile sig_atomic_t interrupted;
 
@@ -218,13 +286,145 @@ static void put_calls(output *o) {
 // a message that holds the server's words
 static void complain(const char *message) {
     char *safe = term_clean(message, strlen(message), 0, 0);
-    fprintf(stderr, "sluice-agent: %s\n", safe);
+    fprintf(stderr, "%s: %s\n", prog_name, safe);
     free(safe);
 }
 
 static int wrong(const char *message, const char *what) {
-    fprintf(stderr, "sluice-agent: %s%s\n(sluice-agent --help lists the options)\n", message, what);
+    fprintf(stderr, "%s: %s%s\n(%s --help lists the options)\n", prog_name, message, what, prog_name);
     return EXIT_USAGE;
+}
+
+static void set_num_setting(settings *st, int key, double val, const char *src) {
+    st->v[key].set = 1;
+    st->v[key].num = val;
+    snprintf(st->v[key].src, sizeof st->v[key].src, "%s", src);
+}
+
+static void set_str_setting(settings *st, int key, const char *val, const char *src) {
+    char *dup = strdup(val);
+    if (!dup) return;
+    free(st->v[key].str);
+    st->v[key].str = dup;
+    st->v[key].set = 1;
+    snprintf(st->v[key].src, sizeof st->v[key].src, "%s", src);
+}
+
+static void apply_dl_sampling(settings *st, const dl_settings *ds, const char *src) {
+    if (ds->has_temp) set_num_setting(st, PK_TEMP, ds->temp, src);
+    if (ds->has_top_p) set_num_setting(st, PK_TOP_P, ds->top_p, src);
+    if (ds->has_top_k) set_num_setting(st, PK_TOP_K, (double)ds->top_k, src);
+    if (ds->has_min_p) set_num_setting(st, PK_MIN_P, ds->min_p, src);
+    if (ds->has_presence_penalty) set_num_setting(st, PK_PRESENCE, ds->presence_penalty, src);
+    if (ds->has_think) set_num_setting(st, PK_THINK, ds->think ? 1.0 : 0.0, src);
+    if (ds->has_effort && ds->effort) set_str_setting(st, PK_EFFORT, ds->effort, src);
+}
+
+static int parse_real_opt(const char *flag, const char *s, int has_lo, double lo, int has_hi, double hi, double *out) {
+    char *end = NULL;
+    errno = 0;
+    const double x = strtod(s, &end);
+    if (errno || end == s || *end || (has_lo && x < lo) || (has_hi && x > hi) || x != x) {
+        (void)flag;
+        return -1;
+    }
+    *out = x;
+    return 0;
+}
+
+static int apply_chat_settings(settings *st, const agent_engine_flags *ef, const char *settings_file, char *err, size_t errn) {
+    memset(st, 0, sizeof *st);
+    const char *eff_preset = ef->preset ? ef->preset : "chat";
+    int got_preset = 0;
+    if (!ef->no_config) {
+        char cfg_path[PATH_MAX], cfg_err[512] = "";
+        int is_explicit = 0;
+        if (dl_config_resolve_path(ef->config_path, cfg_path, sizeof cfg_path, &is_explicit, cfg_err, sizeof cfg_err) == 0) {
+            dl_catalog cat;
+            memset(&cat, 0, sizeof cat);
+            if (dl_catalog_load(cfg_path, &cat, cfg_err, sizeof cfg_err) == 0) {
+                const char *eff_model = (ef->model_explicit && ef->model && *ef->model) ? ef->model : cat.default_model;
+                const dl_entry *e = eff_model ? dl_catalog_find(&cat, eff_model) : NULL;
+                if (e) {
+                    apply_dl_sampling(st, &e->settings, "config.json");
+                    const dl_preset *p = dl_preset_find(e, eff_preset);
+                    if (p) {
+                        apply_dl_sampling(st, &p->settings, "config.json preset");
+                        got_preset = 1;
+                    }
+                }
+                dl_catalog_free(&cat);
+            }
+        }
+    }
+    if (!got_preset && !strcmp(eff_preset, "chat")) {
+        set_num_setting(st, PK_THINK, 0.0, "default chat preset");
+        set_num_setting(st, PK_TEMP, 0.7, "default chat preset");
+        set_num_setting(st, PK_TOP_P, 0.8, "default chat preset");
+        set_num_setting(st, PK_TOP_K, 20.0, "default chat preset");
+        set_num_setting(st, PK_MIN_P, 0.0, "default chat preset");
+        set_num_setting(st, PK_PRESENCE, 1.5, "default chat preset");
+    }
+    if (settings_file) {
+        settings prof = {0};
+        if (agent_settings_load(settings_file, &prof, err, errn)) {
+            settings_free(st);
+            return -1;
+        }
+        for (int i = 0; i < PK_N; i++) {
+            if (!prof.v[i].set) continue;
+            if (prof.v[i].str) set_str_setting(st, i, prof.v[i].str, prof.v[i].src);
+            else set_num_setting(st, i, prof.v[i].num, prof.v[i].src);
+        }
+        settings_free(&prof);
+    }
+    double val = 0.0;
+    if (ef->temp) {
+        if (parse_real_opt("--temp", ef->temp, 1, 0.0, 0, 0.0, &val)) {
+            snprintf(err, errn, "not a usable number for --temp: %s", ef->temp);
+            settings_free(st);
+            return -1;
+        }
+        set_num_setting(st, PK_TEMP, val, "--temp");
+    }
+    if (ef->top_p) {
+        if (parse_real_opt("--top-p", ef->top_p, 1, 0.0, 1, 1.0, &val)) {
+            snprintf(err, errn, "not a usable number for --top-p: %s", ef->top_p);
+            settings_free(st);
+            return -1;
+        }
+        set_num_setting(st, PK_TOP_P, val, "--top-p");
+    }
+    if (ef->top_k) {
+        char *end = NULL;
+        errno = 0;
+        long k = strtol(ef->top_k, &end, 10);
+        if (errno || end == ef->top_k || *end || k < 0 || k > 1000000) {
+            snprintf(err, errn, "not a usable number for --top-k: %s", ef->top_k);
+            settings_free(st);
+            return -1;
+        }
+        set_num_setting(st, PK_TOP_K, (double)k, "--top-k");
+    }
+    if (ef->min_p) {
+        if (parse_real_opt("--min-p", ef->min_p, 1, 0.0, 1, 1.0, &val)) {
+            snprintf(err, errn, "not a usable number for --min-p: %s", ef->min_p);
+            settings_free(st);
+            return -1;
+        }
+        set_num_setting(st, PK_MIN_P, val, "--min-p");
+    }
+    if (ef->presence_penalty) {
+        if (parse_real_opt("--presence-penalty", ef->presence_penalty, 0, 0.0, 0, 0.0, &val)) {
+            snprintf(err, errn, "not a usable number for --presence-penalty: %s", ef->presence_penalty);
+            settings_free(st);
+            return -1;
+        }
+        set_num_setting(st, PK_PRESENCE, val, "--presence-penalty");
+    }
+    if (ef->think) set_num_setting(st, PK_THINK, !strcmp(ef->think, "on") ? 1.0 : 0.0, "--think");
+    if (ef->effort) set_str_setting(st, PK_EFFORT, ef->effort, "--effort");
+    return 0;
 }
 
 static int number(const char *s, long max, long *out) {
@@ -251,9 +451,18 @@ static int read_key(const char *path, char key[MAX_KEY_BYTES + 3]) {
 }
 
 int main(int argc, char **argv) {
-    cpu_check("sluice-agent", CPU_NEEDED);  // first: everything after it may use instructions that this CPU lacks
+    const char *base = argc > 0 && argv[0] ? argv[0] : "sluice-agent";
+    const char *slash = strrchr(base, '/');
+    if (slash) base = slash + 1;
+    const int is_cli = !strcmp(base, "sluice-cli");
+    int chat_mode = is_cli;
+    prog_name = is_cli ? "sluice-cli" : "sluice-agent";
+    const char *active_usage = is_cli ? cli_usage : usage;
+
+    cpu_check(prog_name, CPU_NEEDED);  // first: everything after it may use instructions that this CPU lacks
     run_helper(argc, argv);  // inside a command's sandbox, where the program is started once more
-    const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL, *prompt_file = NULL, *resume = NULL, *persona_name = getenv("SLUICE_AGENT_PERSONA");
+    const char *prompt = NULL, *url = NULL, *key_file = NULL, *model = "sluice", *settings_file = NULL, *prompt_file = NULL, *resume = NULL;
+    const char *persona_name = is_cli ? NULL : getenv("SLUICE_AGENT_PERSONA");
     long max_tokens = 0, timeout = 600, tool_rounds = TOOL_ROUNDS_DEFAULT, delay = APPROVAL_DELAY_MS;
     long compact_keep = 2, compact_at = 75, auto_at = 80, context_tokens = 0;
     const char *delay_text = getenv("SLUICE_AGENT_APPROVAL_DELAY");
@@ -276,14 +485,26 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i];
         if (!strcmp(k, "--help") || !strcmp(k, "-h")) {
-            fputs(usage, stdout);
+            fputs(active_usage, stdout);
             agent_engine_flags_free(&ef);
             return EXIT_DONE;
         }
         if (!strcmp(k, "--version") || !strcmp(k, "-V")) {
-            puts("sluice-agent " SLUICE_VERSION);
+            printf("%s %s\n", prog_name, SLUICE_VERSION);
             agent_engine_flags_free(&ef);
             return EXIT_DONE;
+        }
+        if (!strcmp(k, "--chat")) {
+            chat_mode = 1;
+            continue;
+        }
+        if (is_cli && (!strcmp(k, "--task") || !strcmp(k, "--tool-rounds") || !strcmp(k, "--approval-delay") ||
+                       !strcmp(k, "--command-timeout") || !strcmp(k, "--home-read") || !strcmp(k, "--persona") ||
+                       !strcmp(k, "--record") || !strcmp(k, "--task-time-limit") || !strcmp(k, "-C") ||
+                       !strcmp(k, "--project") || !strcmp(k, "--port") || !strcmp(k, "--api-key-file") ||
+                       !strcmp(k, "--runner-approve"))) {
+            agent_engine_flags_free(&ef);
+            return wrong("option is not available in sluice-cli: ", k);
         }
         if (!strcmp(k, "--allow-remote")) {
             allow_remote = 1;
@@ -478,67 +699,94 @@ int main(int argc, char **argv) {
         agent_engine_flags_free(&ef);
         return wrong("--effort requires a non-empty level name", "");
     }
-    if (seconds_env && *seconds_env && number(seconds_env, COMMAND_SECONDS_MAX, &seconds))
+    if (seconds_env && *seconds_env && number(seconds_env, COMMAND_SECONDS_MAX, &seconds)) {
+        agent_engine_flags_free(&ef);
         return wrong("not a usable number in SLUICE_AGENT_COMMAND_TIMEOUT: ", seconds_env);
-    if (rounds_env && *rounds_env && number(rounds_env, TOOL_ROUNDS_MAX, &tool_rounds))
+    }
+    if (rounds_env && *rounds_env && number(rounds_env, TOOL_ROUNDS_MAX, &tool_rounds)) {
+        agent_engine_flags_free(&ef);
         return wrong("not a usable number in SLUICE_AGENT_TOOL_ROUNDS: ", rounds_env);
+    }
     if (delay_text) {  // 0 is allowed, unlike the other numbers
         if (!strcmp(delay_text, "0"))
             delay = 0;
-        else if (number(delay_text, APPROVAL_DELAY_MAX, &delay))
+        else if (number(delay_text, APPROVAL_DELAY_MAX, &delay)) {
+            agent_engine_flags_free(&ef);
             return wrong("the approval delay is 0 to 10000 milliseconds, not ", delay_text);
+        }
     }
     const char *home_env = getenv("SLUICE_AGENT_HOME_READ");
-    for (const char *p = home_env ? home_env : ""; *p;) {
+    for (const char *p = chat_mode ? "" : (home_env ? home_env : ""); *p;) {
         const size_t len = strcspn(p, ":");
         char one[4096], why[600];
         if (len && len < sizeof one) {
             memcpy(one, p, len);
             one[len] = 0;
-            if (run_home_read(one, why, sizeof why)) return wrong(why, " (from SLUICE_AGENT_HOME_READ)");
+            if (run_home_read(one, why, sizeof why)) {
+                agent_engine_flags_free(&ef);
+                return wrong(why, " (from SLUICE_AGENT_HOME_READ)");
+            }
         }
         p += len + (p[len] == ':');
     }
-    if (keep_env && *keep_env && number(keep_env, COMPACT_KEEP_MAX, &compact_keep))
+    if (keep_env && *keep_env && number(keep_env, COMPACT_KEEP_MAX, &compact_keep)) {
+        agent_engine_flags_free(&ef);
         return wrong("not a usable number in SLUICE_AGENT_COMPACT_KEEP: ", keep_env);
-    if (at_env && *at_env && strcmp(at_env, "0") && number(at_env, 99, &compact_at))
+    }
+    if (at_env && *at_env && strcmp(at_env, "0") && number(at_env, 99, &compact_at)) {
+        agent_engine_flags_free(&ef);
         return wrong("not a usable number in SLUICE_AGENT_COMPACT_AT: ", at_env);
+    }
     if (at_env && !strcmp(at_env, "0")) compact_at = 0;
     if (auto_env && *auto_env) {
         if (!strcmp(auto_env, "0"))
             auto_at = 0;
-        else if (number(auto_env, 99, &auto_at))
+        else if (number(auto_env, 99, &auto_at)) {
+            agent_engine_flags_free(&ef);
             return wrong("not a usable number in SLUICE_AGENT_AUTO_COMPACT_AT: ", auto_env);
+        }
     }
-    if (context_env && *context_env && (number(context_env, COMPACT_CONTEXT_MAX, &context_tokens) || !compact_context_ok(context_tokens)))
+    if (context_env && *context_env && (number(context_env, COMPACT_CONTEXT_MAX, &context_tokens) || !compact_context_ok(context_tokens))) {
+        agent_engine_flags_free(&ef);
         return wrong("not a usable number in SLUICE_AGENT_CONTEXT_TOKENS: ", context_env);
-    int persona = 1;
-    if (persona_name && !strcmp(persona_name, "none")) {
-        persona = 0;
-    } else if (persona_name && strcmp(persona_name, "gideon")) {
-        return wrong(persona_name == getenv("SLUICE_AGENT_PERSONA") ? "SLUICE_AGENT_PERSONA is gideon or none, not " : "--persona is gideon or none, not ", persona_name);
     }
-    if (resume && prompt) return wrong("--resume goes with the chat screen, not with --once", "");
-    if (task_arg && (prompt || resume)) return wrong("--task cannot go with --once or --resume", "");
-    if (!task_arg && (record || task_time || runner_approve)) return wrong("--record, --task-time-limit and the unattended approval go with --task", "");
+    int persona = chat_mode ? 0 : 1;
+    if (!chat_mode) {
+        if (persona_name && !strcmp(persona_name, "none")) {
+            persona = 0;
+        } else if (persona_name && strcmp(persona_name, "gideon")) {
+            agent_engine_flags_free(&ef);
+            return wrong(persona_name == getenv("SLUICE_AGENT_PERSONA") ? "SLUICE_AGENT_PERSONA is gideon or none, not " : "--persona is gideon or none, not ", persona_name);
+        }
+    }
+    if (chat_mode && !ef.preset) ef.default_preset = "chat";
+    if (resume && prompt) { agent_engine_flags_free(&ef); return wrong("--resume goes with the chat screen, not with --once", ""); }
+    if (task_arg && (prompt || resume)) { agent_engine_flags_free(&ef); return wrong("--task cannot go with --once or --resume", ""); }
+    if (task_arg && chat_mode) { agent_engine_flags_free(&ef); return wrong("--task cannot go with --chat", ""); }
+    if (!task_arg && (record || task_time || runner_approve)) { agent_engine_flags_free(&ef); return wrong("--record, --task-time-limit and the unattended approval go with --task", ""); }
     task_policy policy = TASK_NEVER;
     if (runner_approve) {
         if (!strcmp(runner_approve, "edits")) policy = TASK_EDITS;
         else if (!strcmp(runner_approve, "all")) policy = TASK_ALL;
-        else if (strcmp(runner_approve, "never")) return wrong("the approval is never, edits or all, not ", runner_approve);
+        else if (strcmp(runner_approve, "never")) { agent_engine_flags_free(&ef); return wrong("the approval is never, edits or all, not ", runner_approve); }
     }
     // an unattended run keeps its home folder out of reach: what --home-read or SLUICE_AGENT_HOME_READ lists would be read by approved commands
-    if (policy != TASK_NEVER && (home_flag || (getenv("SLUICE_AGENT_HOME_READ") && *getenv("SLUICE_AGENT_HOME_READ"))))
+    if (policy != TASK_NEVER && (home_flag || (getenv("SLUICE_AGENT_HOME_READ") && *getenv("SLUICE_AGENT_HOME_READ")))) {
+        agent_engine_flags_free(&ef);
         return wrong("the unattended approval does not go with --home-read or SLUICE_AGENT_HOME_READ: a run of tasks sees nothing of your home folder", "");
-    if (!theme_known(theme)) return wrong("the theme must be dark, light or auto, not ", theme);
+    }
+    if (!theme_known(theme)) { agent_engine_flags_free(&ef); return wrong("the theme must be dark, light or auto, not ", theme); }
     if (!prompt && !task_arg) {
         const char *term = getenv("TERM");
         if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
-            fputs(usage, stderr);
+            agent_engine_flags_free(&ef);
+            fputs(active_usage, stderr);
             return EXIT_USAGE;
         }
-        if (!term || !*term || !strcmp(term, "dumb"))
+        if (!term || !*term || !strcmp(term, "dumb")) {
+            agent_engine_flags_free(&ef);
             return wrong("this terminal cannot show the chat screen (TERM is not set or is dumb): use --once", "");
+        }
     }
 
     endpoint ep;
@@ -561,13 +809,18 @@ int main(int argc, char **argv) {
         return wrong(bad_key == -2 ? "the API key is longer than 511 bytes, in " : "cannot read an API key from ", key_file);
     }
     settings st = {0};
-    if (settings_file && agent_settings_load(settings_file, &st, err, sizeof err)) {
+    if (chat_mode) {
+        if (apply_chat_settings(&st, &ef, settings_file, err, sizeof err)) {
+            agent_engine_flags_free(&ef);
+            return wrong(err, "");
+        }
+    } else if (settings_file && agent_settings_load(settings_file, &st, err, sizeof err)) {
         agent_engine_flags_free(&ef);
         return wrong(err, "");
     }
-    // the chat screen always sends a prompt; --once only one that is named (it offers no tools to talk about)
+    // the coding chat screen always sends a prompt; chat mode and --once send only one explicitly given via --prompt
     char *system = NULL, prompt_note[400] = "";
-    if ((!prompt || prompt_file) && agent_prompt_load(model, prompt_file, &system, prompt_note, sizeof prompt_note, err, sizeof err)) {
+    if (((!prompt && !chat_mode) || prompt_file) && agent_prompt_load(model, prompt_file, &system, prompt_note, sizeof prompt_note, err, sizeof err)) {
         settings_free(&st);
         agent_engine_flags_free(&ef);
         return wrong(err, "");
@@ -674,10 +927,14 @@ int main(int argc, char **argv) {
             settings_free(&st);
             return wrong(err, "");
         }
-        char path[4200];
-        snprintf(path, sizeof path, "%s/AGENTS.md", agent_project());
-        struct stat sb;
-        const int there = !lstat(path, &sb);
+        int there = 0;
+        allowlist *rules = NULL;
+        if (!chat_mode) {
+            char path[4200];
+            snprintf(path, sizeof path, "%s/AGENTS.md", agent_project());
+            struct stat sb;
+            there = !lstat(path, &sb);
+        }
         // the conversation is saved as it goes; --resume takes an earlier one up again
         session *sess = NULL;
         char resume_id[SESSION_ID_MAX] = "", session_error[600] = "";
@@ -696,16 +953,16 @@ int main(int argc, char **argv) {
                 settings_free(&st);
                 return wrong(err, "");
             }
-        } else if (!(sess = session_new(agent_project(), model, agent_prompt_source(), session_error, sizeof session_error))) {
+        } else if (!(sess = session_new(agent_project(), model, chat_mode ? "none" : agent_prompt_source(), session_error, sizeof session_error))) {
             if (!*session_error) snprintf(session_error, sizeof session_error, "no reason given");
         }
         *err = 0;
-        allowlist *rules = allowlist_load(err, sizeof err);
+        if (!chat_mode) rules = allowlist_load(err, sizeof err);
         if (mouse < 0) mouse = !main_screen;
         const ui_config cfg = {.ep = &ep, .api_key = key_file ? key : NULL, .model = model, .st = &st, .max_tokens = max_tokens,
                                .timeout_s = (int)timeout, .mouse = mouse, .main_screen = main_screen,
-                               .rules = rules && there ? (int)allowlist_size(rules) : -1,
-                               .rules_error = rules ? NULL : strncmp(err, "AGENTS.md: ", 11) ? err : err + 11,
+                               .rules = !chat_mode && rules && there ? (int)allowlist_size(rules) : -1,
+                               .rules_error = chat_mode || rules ? NULL : strncmp(err, "AGENTS.md: ", 11) ? err : err + 11,
                                .theme = theme,
                                .ascii = ascii,
                                .tool_rounds = (int)tool_rounds,
@@ -714,6 +971,8 @@ int main(int argc, char **argv) {
                                .command_seconds = (int)seconds,
                                .system = system,
                                .persona = persona,
+                               .chat_mode = chat_mode,
+                               .app_name = is_cli ? "sluice-cli" : chat_mode ? "sluice" : "sluice-agent",
                                .compact_keep = (int)compact_keep,
                                .compact_at = (int)compact_at,
                                .auto_compact_at = (int)auto_at,

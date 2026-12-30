@@ -1519,33 +1519,37 @@ static int header(const view *v, str *f, int width, int margin, int room) {
     const int rules_style = v->rules_error ? ROLE(R_ERR) : ROLE(R_SECOND);
     char rules[300];
     rules_text(v, rules, sizeof rules);
+    const char *app = v->app_name && *v->app_name ? v->app_name : "sluice-agent";
     if (width < NARROW_BELOW) {  // one line, what matters most first
         item items[16];
         size_t n = 0;
-        snprintf(items[n].text, sizeof items[n].text, "sluice-agent");
+        snprintf(items[n].text, sizeof items[n].text, "%.40s", app);
         items[n++].style = BOLD;
         snprintf(items[n].text, sizeof items[n].text, "%s", badge);
         items[n++].style = badge_style;
-        snprintf(items[n].text, sizeof items[n].text, "%.190s", rules);
-        items[n++].style = rules_style;
-        const char *project = v->project ? v->project : "", *last = strrchr(project, '/');
-        snprintf(items[n].text, sizeof items[n].text, "%.190s", last && last[1] ? last + 1 : project);
-        items[n++].style = 0;
+        if (!v->chat_mode) {
+            snprintf(items[n].text, sizeof items[n].text, "%.190s", rules);
+            items[n++].style = rules_style;
+            const char *project = v->project ? v->project : "", *last = strrchr(project, '/');
+            snprintf(items[n].text, sizeof items[n].text, "%.190s", last && last[1] ? last + 1 : project);
+            items[n++].style = 0;
+        }
         n += server_items(v, items + n);
         at_row(f, 1, R_TEXT, margin);
         put_items(f, items, n, inner);
         return 1 + drawer_lines(v, f, 2, width, margin, room);
     }
     char name[48];
-    snprintf(name, sizeof name, "sluice-agent %s ", G(G_DOT));
+    snprintf(name, sizeof name, "%.36s%s", app, v->chat_mode ? "" : (current.ascii ? " - " : " \xc2\xb7 "));
     const int badge_cells = cells_in(badge) + 2;
     // the rules beside the badge if they leave room for the folder
-    const int rules_cells = cells_in(rules) + 2 + badge_cells + cells_in(name) + 8 <= inner ? cells_in(rules) + 2 : 0;
+    const int rules_cells = !v->chat_mode && cells_in(rules) + 2 + badge_cells + cells_in(name) + 8 <= inner ? cells_in(rules) + 2 : 0;
     const int right = badge_cells + rules_cells;
     at_row(f, 1, R_TEXT, margin);
     put_style(f, BOLD);
     add_s(f, name);
-    put_cut(f, v->project ? v->project : "", inner - cells_in(name) - right, 0, 1);
+    if (!v->chat_mode)
+        put_cut(f, v->project ? v->project : "", inner - cells_in(name) - right, 0, 1);
     char column[24];
     snprintf(column, sizeof column, "\x1b[1;%dH", margin + inner - right + 1);
     add_s(f, column);
@@ -2238,7 +2242,9 @@ void main_term_free(main_term *mt) {
 static void format_main_banner_line(const view *v, str *s, int width) {
     char sep[16];
     separator(sep, sizeof sep);
-    const char *who = v->name && *v->name ? v->name : "Agent";
+    const char *who = v->chat_mode && v->app_name && *v->app_name ? v->app_name
+                      : v->name && *v->name                       ? v->name
+                                                                  : "Agent";
     put_style(s, BOLD);
     add_s(s, who);
     int used = cells_in(who);
@@ -2259,12 +2265,14 @@ static void format_main_banner_line(const view *v, str *s, int width) {
         used += 3 + 8;
     }
     char rules[200] = "";
-    if (v->rules_error)
-        snprintf(rules, sizeof rules, "%sAGENTS.md unreadable", current.colour ? "" : "[ERR] ");
-    else if (v->rules >= 0)
-        snprintf(rules, sizeof rules, "AGENTS.md (%d rule%s)", v->rules, v->rules == 1 ? "" : "s");
+    if (!v->chat_mode) {
+        if (v->rules_error)
+            snprintf(rules, sizeof rules, "%sAGENTS.md unreadable", current.colour ? "" : "[ERR] ");
+        else if (v->rules >= 0)
+            snprintf(rules, sizeof rules, "AGENTS.md (%d rule%s)", v->rules, v->rules == 1 ? "" : "s");
+    }
     const int rcells = rules[0] ? cells_in(rules) + 3 : 0;
-    const char *proj = v->project && *v->project ? v->project : "";
+    const char *proj = !v->chat_mode && v->project && *v->project ? v->project : "";
     if (width < NARROW_BELOW) {
         const char *slash = strrchr(proj, '/');
         if (slash && slash[1]) proj = slash + 1;

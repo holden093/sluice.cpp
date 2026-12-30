@@ -28,6 +28,7 @@ typedef struct {
     const char *draft_model;
     const char *ngram_table;
     const char *preset;
+    const char *default_preset;  // forwarded as -P when spawning if `preset` is NULL; does not bypass Case 2 reuse
     const char *temp;
     const char *top_p;
     const char *top_k;
