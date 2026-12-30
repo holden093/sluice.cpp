@@ -72,7 +72,7 @@ On a 1,314-token warm prompt with a 12,288 MiB cache, depth-1 drafting, and the 
 | DASLab `IQ3_S` | 580 to 610 tok/s | 21 to 22 tok/s |
 | antirez `Q4_K-Routed-BF16` | 550 to 600 tok/s | 15 to 17 tok/s |
 
-The first request after startup or idle release is slower while experts load from the SSD.
+The first request after startup or idle release is slower while experts load from the SSD. On a busy desktop (54 to 104 CPU seconds per minute from other programs) with cold n-gram rows, generation holds near 22 tok/s on Unsloth and DASLab and 15 tok/s on antirez, while prompt reading varies around 350 to 480 tok/s ([Results](../results.md#qwen4-35b-a3b-gpu-speeds)).
 
 ## If something goes wrong
 

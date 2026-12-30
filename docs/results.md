@@ -15,15 +15,15 @@ All measurements come from one laptop unless noted otherwise.
 
 ## Qwen4-35B-A3B: GPU speeds
 
-Measured on 23 December 2026 on AC power with `--cache-mib 12288`, depth-1 drafting on (the default), BF16 n-gram table, greedy sampling, and a warm expert cache. Two sessions of 10 runs and 3 runs per file ran on a 1,314-token prompt with 64 generated tokens.
+Measured on AC power with `--cache-mib 12288`, depth-1 drafting on (the default), BF16 n-gram table, greedy sampling, and a warm expert cache on a 1,314-token prompt with 64 generated tokens. The first block is 23 December 2026 (quiet desktop, 2 sessions of 10 and 3 runs). The second block is 30 December 2026 (3 alternating runs per file, desktop app drawing 54.0 to 103.8 CPU seconds per minute from other programs, cold n-gram rows during the prompt because `--warm-tokens 64` warms only the expert cache):
 
-| Model file | Prefill (1,314 tokens) | Generation (64 tokens) | Slow runs |
+| Model file | 23 Dec prefill / gen (quiet) | 30 Dec prefill (desktop drawing) | 30 Dec gen / accept / peak RSS |
 |---|---|---|---|
-| Unsloth UD-IQ4_XS (BF16 table) | 555 to 577 tok/s (median 573, 2.29 s) | 22.0 to 23.1 tok/s (median 22.8) | 0 of 13 |
-| DASLab IQ3_S (BF16 table) | 585 to 606 tok/s (median 604, 2.17 s) | 21.5 to 22.3 tok/s (median 22.2) | 0 of 13 |
-| antirez Q4_K-Routed-BF16 | 551 to 601 tok/s (median 592, 2.21 s) | 15.2 to 17.0 tok/s (median 16.9) | 0 of 13 |
+| Unsloth UD-IQ4_XS (BF16) | 573 (555–577) / 22.8 (22.0–23.1) | 387 (342–451) tok/s | 22.5 (21.1–22.6) / 77.1% / 16.34 GiB |
+| DASLab IQ3_S (BF16) | 604 (585–606) / 22.2 (21.5–22.3) | 452 (386–480) tok/s | 22.1 (21.3–22.4) / 77.1% / 16.36 GiB |
+| antirez Q4_K-Routed-BF16 | 592 (551–601) / 16.9 (15.2–17.0) | 347 (174–357) tok/s | 14.8 (14.1–16.0) / 93.8% / 18.66 GiB |
 
-A cold first prompt in a fresh process is slower because sluice reads experts and n-gram rows from SSD. On antirez's file (1,314 tokens, 2 runs), a cold prompt took 5.20 to 5.25 s (250 to 253 tok/s). Occasional long prompts still hit a slow mode; see [The program is slow](runbook/troubleshooting.md#the-program-is-slow).
+Without drafting (`--draft-max 0`, 30 Dec desktop drawing), generation medians were 18.8 tok/s (Unsloth), 19.7 tok/s (DASLab IQ3_S), and 12.1 tok/s (antirez). A cold first prompt in a fresh process reads experts and n-gram rows from SSD (antirez 1,314 tokens, 2 runs: 5.20 to 5.25 s, 250 to 253 tok/s). See [The program is slow](runbook/troubleshooting.md#the-program-is-slow) for slow modes.
 
 ## Qwen4-35B-A3B: long prompts on the GPU
 
@@ -52,7 +52,7 @@ Each cell is the median and the range of 3 runs. 128 tokens were generated after
 - **All three changes together:** on 28 December, with a desktop app drawing too, the 128,559-token prompt of IQ3_S was read at 276 tok/s (272 to 284) with the first two switched off and the third not yet made. Today it is 424 tok/s, about 50% faster: 5 minutes instead of 7.8. These are two sessions, so take it as a rough figure.
 - **Generation:** no gain is shown after the 128,559-token prompt. The ranges with and without the last change overlap. After 8,192 tokens the differences (1 to 2%) are far below the noise rule.
 - The long prompt is a list of names and numbers that is easy to draft (every draft was accepted), so other text generates more slowly.
-- The goal for long prompts is 700 to 1,000 tok/s. It is **not reached**: at 128,559 tokens sluice is at about 60% of the lower end.
+- The goal for long prompts is 700 to 1,000 tok/s. It is **not reached**: at 128,559 tokens sluice is at about 60% of the lower end. Two follow-up changes on 30 December 2026 (faster top-k block selection and skipped mixer intermediate writes) raised a 128,155-token DASLab IQ3_S prompt from 408.9 (400.5 to 417.4) to 426.1 (420.4 to 431.8) tok/s (+4.2%, −12.7 s, 2 alternating pairs, desktop drawing 54.4 to 60.8 CPU seconds per minute).
 
 One number is older: Unsloth UD-IQ4_XS reads 8,192 tokens at 423 tok/s (416 to 423), measured on 23 December 2026 with `--cache-mib 12288`, before the three changes. Every run of the table, the steps before, and the runs on a quiet desktop are in [the long-prompt archive](history/2026-12-long-prompts/results.md).
 
@@ -61,14 +61,17 @@ One number is older: Unsloth UD-IQ4_XS reads 8,192 tokens at 423 tok/s (416 to 4
 - Depth-1 drafting (`--draft-max 1`, on by default) runs the MTP head on the GPU and adds about 0.7 to 0.9 GiB of peak RSS (63 MiB rollback snapshots plus activations). In a single-run snapshot at `--cache-mib 8192` (256 tokens, 15 December 2026), it raised generation from 18.4 to 20.3 tok/s on Unsloth UD-IQ4_XS (73% accepted), 19.3 to 23.9 tok/s on DASLab IQ3_S (87% accepted), and 12.4 to 15.0 tok/s on antirez Q4_K (79% accepted).
 - On the CPU (`--cpu`), Unsloth UD-IQ4_XS runs at 33 to 36 tok/s prefill and 9 to 12 tok/s generation across 1.3K to 20K context. The CPU-only Q8_0 and UD-Q8_K_XL files generate at about 6 tok/s.
 
-Quantization quality measured with llama.cpp against ggml-org Q8_0 (lower KL is closer to Q8_0; PPL ratio 1.000 means equal perplexity):
+Teacher-forced quality measured on `sluice` GPU (30 December 2026) against `sluice --cpu` `Q8_0` (32 seed + 128 forced prose tokens and 32 seed + 128 forced code tokens; exact fp64 KL `sum p * log(p / q)` in nats, lower is closer to `Q8_0`; small 256-token sample):
 
-| Model file and table | Prose (PPL ratio / mean KL / same top token) | Code (PPL ratio / mean KL / same top token) |
-|---|---|---|
-| Unsloth UD-IQ4_XS + IQ4_NL table (part 2) | 1.007 / 0.070 / 89.6% | 0.997 / 0.035 / 95.1% |
-| Unsloth UD-IQ4_XS + Unsloth BF16 table | 1.007 / 0.071 / 89.6% | 0.997 / 0.038 / 94.9% |
-| antirez Q4_K-Routed-BF16 | 1.016 / 0.062 / 90.4% | 1.007 / 0.029 / 95.7% |
-| Unsloth UD-Q8_K_XL + Unsloth BF16 table | 1.000 / 0.028 / 93.7% | 1.000 / 0.017 / 97.1% |
+| Model file and table | Prose mean / med / max KL, top-1 | Code mean / med / max KL, top-1 | Combined KL, top-1 |
+|---|---|---|---|
+| antirez Q4_K-Routed-BF16 | 0.0528 / 0.0277 / 0.580, 89.8% | 0.0280 / 0.0031 / 0.400, 93.8% | 0.0404, 91.8% |
+| Unsloth UD-IQ4_XS + IQ4_NL (part 2) | 0.0591 / 0.0337 / 0.684, 89.1% | 0.0291 / 0.0025 / 0.789, 93.8% | 0.0441, 91.4% |
+| Unsloth UD-IQ4_XS + BF16 table | 0.0663 / 0.0325 / 0.851, 86.7% | 0.0371 / 0.0043 / 0.585, 93.0% | 0.0517, 89.8% |
+| DASLab IQ3_XXS + BF16 table | 0.0910 / 0.0461 / 0.496, 85.9% | 0.0562 / 0.0059 / 0.554, 92.2% | 0.0736, 89.1% |
+| DASLab IQ3_S + BF16 table | 0.1295 / 0.0524 / 3.187, 79.7% | 0.0585 / 0.0058 / 0.882, 91.4% | 0.0940, 85.5% |
+
+Quantization quality measured earlier with llama.cpp against ggml-org Q8_0 (PPL ratio / mean KL / same top token): Unsloth UD-IQ4_XS + IQ4_NL (`1.007 / 0.070 / 89.6%` prose, `0.997 / 0.035 / 95.1%` code), Unsloth UD-IQ4_XS + BF16 (`1.007 / 0.071 / 89.6%`, `0.997 / 0.038 / 94.9%`), antirez (`1.016 / 0.062 / 90.4%`, `1.007 / 0.029 / 95.7%`), UD-Q8_K_XL + BF16 (`1.000 / 0.028 / 93.7%`, `1.000 / 0.017 / 97.1%`).
 
 ## Qwen3.6-35B-A3B: speed across context lengths
 
@@ -125,23 +128,14 @@ Key startup and desktop numbers (`--cache-mib 8192`):
 
 Profiled on Qwen3.6-35B-A3B (`--cache-mib 8192`, `SLUICE_GPU_PROFILE=1`, warm cache, 65 generated tokens). GB/s is tensor bytes read divided by kernel time.
 
-| Stage | MiB read per token | 1.3K ms (GB/s) | 8K ms (GB/s) | 32K ms (GB/s) | 131K ms (GB/s) |
+| Stage | MiB/tok | 1.3K ms (GB/s) | 8K ms (GB/s) | 32K ms (GB/s) | 131K ms (GB/s) |
 |---|---|---|---|---|---|
-| DeltaNet matrices | 1,035 | 10.95 (99) | 12.11 (90) | 12.06 (90) | 11.67 (93) |
-| Output head | 398 | 4.80 (87) | 5.06 (82) | 4.98 (84) | 4.89 (85) |
-| Routed experts (gate + up + down) | 465 | 7.41 (66) | 8.40 (58) | 8.36 (58) | 7.92 (62) |
-| Attention matrices | 304 | 3.05 (105) | 3.23 (99) | 3.09 (103) | 3.12 (102) |
-| Shared expert + router | 212 | 3.68 (60) | 4.34 (51) | 4.17 (53) | 4.11 (54) |
-| Attention scan (KV cache) | grows with context | 1.14 | 2.72 | 7.69 | 27.64 |
-| DeltaNet update + norms + routing + misc | small | 4.16 | 4.45 | 4.48 | 4.36 |
-| Total wall time per token (plain run) | | 41.5 ms | 44.8 ms | 50.5 ms | 70.7 ms |
-| Of which waiting on SSD (`io`) | | 4.6 ms (98.6% hit) | 6.6 ms (98.0% hit) | 6.9 ms (97.9% hit) | 7.9 ms (97.7% hit) |
+| DeltaNet / Output head / Routed experts | 1,035 / 398 / 465 | 10.95 / 4.80 / 7.41 | 12.11 / 5.06 / 8.40 | 12.06 / 4.98 / 8.36 | 11.67 / 4.89 / 7.92 |
+| Attention matrices / Shared + router | 304 / 212 | 3.05 / 3.68 | 3.23 / 4.34 | 3.09 / 4.17 | 3.12 / 4.11 |
+| Attention scan (KV cache) / misc | grows / small | 1.14 / 4.16 | 2.72 / 4.45 | 7.69 / 4.48 | 27.64 / 4.36 |
+| Total wall time (of which SSD wait) | | 41.5 ms (4.6 ms) | 44.8 ms (6.6 ms) | 50.5 ms (6.9 ms) | 70.7 ms (7.9 ms) |
 
-Takeaways from the profile:
-
-- Dense matrices (DeltaNet and attention) already run at 90 to 105 GB/s against a ~100 GB/s LPDDR5X bus. Only smaller weights or fewer bytes read can speed them up.
-- At 131K context, the KV attention scan takes 27.6 ms (43% of GPU time) reading ~2.5 GB/token at ~90 GB/s. For Qwen3.6, a smaller KV cache format is the largest remaining lever for long-context decode. Qwen4 reads at most 2,051 cells for each generated token at any context length, so there a smaller format would save memory and hardly any generation time.
-- Four CPU threads on the P-cores (`-t 4`, default on GPU) match eight threads (`-t 8`) on GPU runs; `--cpu` stays fastest with `-t 8`.
+Dense matrices run at 90 to 105 GB/s against a ~100 GB/s bus. At 131K context, the KV scan takes 27.6 ms (43% of GPU time) reading ~2.5 GB/token on Qwen3.6; Qwen4 reads at most 2,051 cells per generated token at any context length. Four CPU threads (`-t 4`, GPU default) match eight (`-t 8`); `--cpu` stays fastest with `-t 8`. Full stage tables live in [the December 2026 archive](history/2026-12-results/results.md).
 
 ## NemoChonk Nano 95B-A7B Preview (experimental)
 

@@ -31,7 +31,7 @@ flowchart LR
 ## Where the memory features fit
 
 - Background growth: the interface starts with a small cache (about 1 GiB) and becomes ready in about one second, then grows the cache in the background.
-- Hot-list preload: after the cache grows, sluice fills free slots with the most-used experts while waiting for input, cutting cold first-prompt time roughly in half.
+- Hot-list preload: after the cache grows, sluice fills free slots with the most-used experts while waiting for input, cutting cold first-prompt time by about 38% to 50%.
 - Memory governor: adjusts the cache size to keep total process memory near its target (respecting cgroup limits) and shrinks the cache under desktop memory pressure.
 - Idle release: after 300 s without input or requests, sluice unmaps the expert cache and returns the RAM to the OS, then regrows it in about 1.2 to 1.5 s on the next keypress or request.
 

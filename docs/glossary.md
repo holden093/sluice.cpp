@@ -64,7 +64,7 @@ Reading and processing the input prompt in batches of tokens before generating t
 
 ## Preload
 
-Filling free expert-cache slots at startup with frequently used experts listed in `profiles/<arch>.hotlist`, cutting cold first-prompt time roughly in half. See [Memory and power](runbook/memory.md).
+Filling free expert-cache slots at startup with frequently used experts listed in `profiles/<arch>.hotlist`, cutting cold first-prompt time by about 38% to 50%. See [Memory and power](runbook/memory.md).
 
 ## Profile
 
