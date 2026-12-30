@@ -1,7 +1,9 @@
 # Standalone model downloader (sluice-download): no dependency on engine, server, or agent.
 option(SLUICE_DOWNLOAD_CURL "Enable http:// and https:// transport in sluice-download via libcurl (auto-disabled when absent)" ON)
 
-add_library(sluice_catalog STATIC src/download/catalog.c)
+add_library(sluice_catalog STATIC
+    src/download/sha256.c
+    src/download/catalog.c)
 target_include_directories(sluice_catalog PUBLIC src/download)
 target_compile_options(sluice_catalog PRIVATE -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 if(NOT SLUICE_PACKAGE)
@@ -9,7 +11,6 @@ if(NOT SLUICE_PACKAGE)
 endif()
 
 add_library(sluice_download_core STATIC
-    src/download/sha256.c
     src/download/fetch.c)
 target_include_directories(sluice_download_core PUBLIC src/download)
 target_link_libraries(sluice_download_core PUBLIC sluice_catalog)
