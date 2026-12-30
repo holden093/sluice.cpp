@@ -211,17 +211,18 @@ void xe2_pack_inputs(const uint32_t *tiles, uint32_t n_tiles, const uint32_t *in
 }
 
 // ---- Kernel 1 & 2: Single-token mv and batch-invariant 2..63 mvn -----------------------------
-// Fixed SGS=16 lane mapping & accumulation order guarantees bit-exact results across n = 1..63.
-template <uint32_t T, int R, int NI>
+// Fixed per-matrix SGS lane mapping & accumulation order guarantees bit-exact results across n = 1..63.
+// Wide matrices (n_in >= 1024) use r1 sg32 for coalesced DRAM bandwidth and high occupancy;
+// narrow matrices (n_in < 1024, e.g. hc_up 8192x256) use r2 sg16 so short rows do not waste lanes.
+template <uint32_t T, int R, int SGS, int SPW, int NI>
 void xe2_mvn(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
              const int8_t *xq, const float *xd, float *y, uint32_t n_in, uint32_t n_rows, uint32_t n) {
-    constexpr int SPW = 4;
     const uint32_t subs = n_in >> 5;
     const uint32_t n_rg = (n_rows + R - 1) / R;
     const uint32_t n_wg = (n_rg + SPW - 1) / SPW;
     const uint32_t n_slices = (n + NI - 1) / NI;
-    Q().parallel_for(sycl::nd_range<2>({n_slices, static_cast<size_t>(n_wg) * SPW * 16}, {1, SPW * 16}),
-                     [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+    Q().parallel_for(sycl::nd_range<2>({n_slices, static_cast<size_t>(n_wg) * SPW * SGS}, {1, SPW * SGS}),
+                     [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SGS)]] {
         sycl::sub_group sg = it.get_sub_group();
         const uint32_t lane = sg.get_local_linear_id();
         const uint32_t row0 = (static_cast<uint32_t>(it.get_group(1)) * SPW + sg.get_group_linear_id()) * R;
@@ -233,12 +234,18 @@ void xe2_mvn(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
             _Pragma("unroll")
             for (int k = 0; k < NI; k++) acc[r][k] = 0.0f;
 
-        for (uint32_t sb = lane; sb < subs; sb += 16) {
+        for (uint32_t sb = lane; sb < subs; sb += SGS) {
             uint32_t xw[NI][8];
             float dx[NI];
             _Pragma("unroll")
             for (int k = 0; k < NI; k++) {
-                if (t0 + k < n) {
+                if constexpr (NI == 1) {
+                    const sycl::uint4 *xp = reinterpret_cast<const sycl::uint4 *>(xq + static_cast<size_t>(t0) * n_in + static_cast<size_t>(sb) * 32);
+                    const sycl::uint4 v0 = xp[0], v1 = xp[1];
+                    xw[0][0] = v0.x(); xw[0][1] = v0.y(); xw[0][2] = v0.z(); xw[0][3] = v0.w();
+                    xw[0][4] = v1.x(); xw[0][5] = v1.y(); xw[0][6] = v1.z(); xw[0][7] = v1.w();
+                    dx[0] = xd[static_cast<size_t>(t0) * subs + sb];
+                } else if (t0 + k < n) {
                     const sycl::uint4 *xp = reinterpret_cast<const sycl::uint4 *>(xq + static_cast<size_t>(t0 + k) * n_in + static_cast<size_t>(sb) * 32);
                     const sycl::uint4 v0 = xp[0], v1 = xp[1];
                     xw[k][0] = v0.x(); xw[k][1] = v0.y(); xw[k][2] = v0.z(); xw[k][3] = v0.w();
@@ -268,7 +275,7 @@ void xe2_mvn(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
             _Pragma("unroll")
             for (int k = 0; k < NI; k++) {
                 const float v = sycl::reduce_over_group(sg, acc[r][k], sycl::plus<float>());
-                if (lane == 0 && row0 + r < n_rows && t0 + k < n)
+                if (lane == 0 && row0 + r < n_rows && (NI == 1 || t0 + k < n))
                     y[static_cast<size_t>(t0 + k) * n_rows + row0 + r] = v;
             }
         }
@@ -278,9 +285,14 @@ void xe2_mvn(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
 template <uint32_t T>
 void launch_mv_small(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
                      const int8_t *q, const float *d, float *y, uint32_t n_in, uint32_t n_rows, uint32_t n) {
-    if (n == 1)      xe2_mvn<T, 4, 1>(p0, p1, p2, q, d, y, n_in, n_rows, 1);
-    else if (n <= 3) xe2_mvn<T, 4, 2>(p0, p1, p2, q, d, y, n_in, n_rows, n);
-    else             xe2_mvn<T, 4, 4>(p0, p1, p2, q, d, y, n_in, n_rows, n);
+    if (n_in >= 1024) {
+        if (n == 1) xe2_mvn<T, 1, 32, 2, 1>(p0, p1, p2, q, d, y, n_in, n_rows, 1);
+        else        xe2_mvn<T, 1, 32, 2, 2>(p0, p1, p2, q, d, y, n_in, n_rows, n);
+    } else {
+        if (n == 1)      xe2_mvn<T, 2, 16, 4, 1>(p0, p1, p2, q, d, y, n_in, n_rows, 1);
+        else if (n <= 3) xe2_mvn<T, 2, 16, 4, 2>(p0, p1, p2, q, d, y, n_in, n_rows, n);
+        else             xe2_mvn<T, 2, 16, 4, 4>(p0, p1, p2, q, d, y, n_in, n_rows, n);
+    }
 }
 
 // ---- Kernel 3: Few-member routed experts (bit-exact with mm_expert) --------------------------
