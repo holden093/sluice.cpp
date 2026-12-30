@@ -313,7 +313,7 @@ void launch_mv_small(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
 constexpr int MVX_SGW = 4;
 constexpr int MVX_ROWS = 4;
 
-template <uint32_t T, int NI, int R>
+template <uint32_t TA, uint32_t TB, int NI, int R>
 void xe2_mv_experts(const void *const *table, const void *const *table2, const uint32_t *tiles, uint32_t n_tiles,
                     const uint32_t *in_idx, const uint32_t *out_idx,
                     const int8_t *xq, const float *xd, float *y, float *y2,
@@ -335,7 +335,12 @@ void xe2_mv_experts(const void *const *table, const void *const *table2, const u
             const TileDesc t = tile_of(tiles, 0, g);
             const uint8_t *base = static_cast<const uint8_t *>((set ? table2 : table)[t.group]);
             const uint8_t *p0, *p1, *p2;
-            xe2_exp_planes<T>(base, n_in, n_rows, p0, p1, p2);
+            if constexpr (TA == TB) {
+                xe2_exp_planes<TA>(base, n_in, n_rows, p0, p1, p2);
+            } else {
+                if (set == 0) xe2_exp_planes<TA>(base, n_in, n_rows, p0, p1, p2);
+                else          xe2_exp_planes<TB>(base, n_in, n_rows, p0, p1, p2);
+            }
             float *const yo = set ? y2 : y;
             float *P = lp.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * TERMS;
             int   *V = lv.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(sgi) * TERMS;
@@ -372,11 +377,25 @@ void xe2_mv_experts(const void *const *table, const void *const *table2, const u
                     float pr[NI];
                     int iv[NI];
                     if (live && row0 + r < n_rows) {
-                        const Xe2Sub<T> ws = xe2_decode_sb<T>(p0, p1, p2, row0 + r, sb, n_in);
+                        uint32_t ww[8];
+                        float wd;
+                        if constexpr (TA == TB) {
+                            const Xe2Sub<TA> ws = xe2_decode_sb<TA>(p0, p1, p2, row0 + r, sb, n_in);
+                            for (int j = 0; j < 8; j++) ww[j] = ws.w[j];
+                            wd = ws.d;
+                        } else if (set == 0) {
+                            const Xe2Sub<TA> ws = xe2_decode_sb<TA>(p0, p1, p2, row0 + r, sb, n_in);
+                            for (int j = 0; j < 8; j++) ww[j] = ws.w[j];
+                            wd = ws.d;
+                        } else {
+                            const Xe2Sub<TB> ws = xe2_decode_sb<TB>(p0, p1, p2, row0 + r, sb, n_in);
+                            for (int j = 0; j < 8; j++) ww[j] = ws.w[j];
+                            wd = ws.d;
+                        }
                         for (int k = 0; k < NI; k++) {
                             int s = 0;
-                            for (int j = 0; j < 8; j++) s += dot4(ws.w[j], xw[k][j]);
-                            pr[k] = ws.d * dx[k];
+                            for (int j = 0; j < 8; j++) s += dot4(ww[j], xw[k][j]);
+                            pr[k] = wd * dx[k];
                             iv[k] = s;
                         }
                     } else {
@@ -816,8 +835,8 @@ void xe2_mm_quant(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
     });
 }
 
-// Routed-expert joint_matrix kernel for XE2_Q4/Q3/Q2 (fused table2 optional).
-template <uint32_t T>
+// Routed-expert joint_matrix kernel for XE2_Q4/Q3/Q2 (fused table2 optional, same or mixed type).
+template <uint32_t TA, uint32_t TB>
 void xe2_mm_expert(const void *const *table, const void *const *table2, const uint8_t *bp, const float *dp,
                    const uint32_t *tiles, uint32_t n_tiles, const uint32_t *out_idx,
                    float *y, float *y2, uint32_t n_in, uint32_t n_rows, uint32_t y_stride) {
@@ -838,7 +857,12 @@ void xe2_mm_expert(const void *const *table, const void *const *table2, const ui
             const TileDesc td = tile_of(tiles, 0, g);
             const uint8_t *base = static_cast<const uint8_t *>((set ? table2 : table)[td.group]);
             const uint8_t *p0, *p1, *p2;
-            xe2_exp_planes<T>(base, n_in, n_rows, p0, p1, p2);
+            if constexpr (TA == TB) {
+                xe2_exp_planes<TA>(base, n_in, n_rows, p0, p1, p2);
+            } else {
+                if (set == 0) xe2_exp_planes<TA>(base, n_in, n_rows, p0, p1, p2);
+                else          xe2_exp_planes<TB>(base, n_in, n_rows, p0, p1, p2);
+            }
             float *const yo = set ? y2 : y;
             const uint32_t row0 = rg * RR;
             const uint32_t nl = sycl::min(static_cast<uint32_t>(TN), (td.count + 15) / 16);
@@ -855,9 +879,19 @@ void xe2_mm_expert(const void *const *table, const void *const *table2, const ui
                     const uint32_t r = uu / KB, s = uu % KB, u = s * RR + r, sbi = sb0 + s, gr = row0 + r;
                     uint32_t *o = W32 + static_cast<size_t>(u) * 8;
                     if (gr < n_rows && sbi < subs) {
-                        const Xe2Sub<T> d = xe2_decode_sb<T>(p0, p1, p2, gr, sbi, n_in);
-                        for (int k = 0; k < 8; k++) o[k] = d.w[k];
-                        D[u] = d.d;
+                        if constexpr (TA == TB) {
+                            const Xe2Sub<TA> d = xe2_decode_sb<TA>(p0, p1, p2, gr, sbi, n_in);
+                            for (int k = 0; k < 8; k++) o[k] = d.w[k];
+                            D[u] = d.d;
+                        } else if (set == 0) {
+                            const Xe2Sub<TA> d = xe2_decode_sb<TA>(p0, p1, p2, gr, sbi, n_in);
+                            for (int k = 0; k < 8; k++) o[k] = d.w[k];
+                            D[u] = d.d;
+                        } else {
+                            const Xe2Sub<TB> d = xe2_decode_sb<TB>(p0, p1, p2, gr, sbi, n_in);
+                            for (int k = 0; k < 8; k++) o[k] = d.w[k];
+                            D[u] = d.d;
+                        }
                     } else {
                         for (int k = 0; k < 8; k++) o[k] = 0u;
                         D[u] = 0.0f;
@@ -966,10 +1000,21 @@ void launch_expert_mm(uint32_t type, const void *const *table, const void *const
                       const uint32_t *out_idx, float *y, float *y2, uint32_t n_in, uint32_t n_rows, uint32_t y_stride) {
     switch (type) {
         case T_XE2_Q8: xe2_mm_expert_q8_direct(table, table2, bp, dp, tiles, n_tiles, out_idx, y, y2, n_in, n_rows, y_stride); break;
-        case T_XE2_Q4: xe2_mm_expert<T_XE2_Q4>(table, table2, bp, dp, tiles, n_tiles, out_idx, y, y2, n_in, n_rows, y_stride); break;
-        case T_XE2_Q3: xe2_mm_expert<T_XE2_Q3>(table, table2, bp, dp, tiles, n_tiles, out_idx, y, y2, n_in, n_rows, y_stride); break;
-        case T_XE2_Q2: xe2_mm_expert<T_XE2_Q2>(table, table2, bp, dp, tiles, n_tiles, out_idx, y, y2, n_in, n_rows, y_stride); break;
+        case T_XE2_Q4: xe2_mm_expert<T_XE2_Q4, T_XE2_Q4>(table, table2, bp, dp, tiles, n_tiles, out_idx, y, y2, n_in, n_rows, y_stride); break;
+        case T_XE2_Q3: xe2_mm_expert<T_XE2_Q3, T_XE2_Q3>(table, table2, bp, dp, tiles, n_tiles, out_idx, y, y2, n_in, n_rows, y_stride); break;
+        case T_XE2_Q2: xe2_mm_expert<T_XE2_Q2, T_XE2_Q2>(table, table2, bp, dp, tiles, n_tiles, out_idx, y, y2, n_in, n_rows, y_stride); break;
     }
+}
+
+// Canonicalize supported fused mixed-type expert pairs: (Q2, Q3) and (Q3, Q4).
+bool canonical_mixed_pair(uint32_t &ta, uint32_t &tb, const void *const *&taba, const void *const *&tabb,
+                          float *&ya, float *&yb) {
+    if ((ta == T_XE2_Q2 && tb == T_XE2_Q3) || (ta == T_XE2_Q3 && tb == T_XE2_Q4)) return true;
+    if ((ta == T_XE2_Q3 && tb == T_XE2_Q2) || (ta == T_XE2_Q4 && tb == T_XE2_Q3)) {
+        std::swap(ta, tb); std::swap(taba, tabb); std::swap(ya, yb);
+        return true;
+    }
+    return false;
 }
 
 bool launch_expert_mv_if_few(uint32_t type, const void *const *table, const void *const *table2,
@@ -992,20 +1037,20 @@ bool launch_expert_mv_if_few(uint32_t type, const void *const *table, const void
     g_xe2_experts_last = SK_EXP_MV;
     switch (type) {
         case T_XE2_Q8:
-            if (most == 1) xe2_mv_experts<T_XE2_Q8, 1, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
-            else           xe2_mv_experts<T_XE2_Q8, SK_EXP_MV_MEMBERS, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
+            if (most == 1) xe2_mv_experts<T_XE2_Q8, T_XE2_Q8, 1, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
+            else           xe2_mv_experts<T_XE2_Q8, T_XE2_Q8, SK_EXP_MV_MEMBERS, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
             break;
         case T_XE2_Q4:
-            if (most == 1) xe2_mv_experts<T_XE2_Q4, 1, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
-            else           xe2_mv_experts<T_XE2_Q4, SK_EXP_MV_MEMBERS, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
+            if (most == 1) xe2_mv_experts<T_XE2_Q4, T_XE2_Q4, 1, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
+            else           xe2_mv_experts<T_XE2_Q4, T_XE2_Q4, SK_EXP_MV_MEMBERS, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
             break;
         case T_XE2_Q3:
-            if (most == 1) xe2_mv_experts<T_XE2_Q3, 1, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
-            else           xe2_mv_experts<T_XE2_Q3, SK_EXP_MV_MEMBERS, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
+            if (most == 1) xe2_mv_experts<T_XE2_Q3, T_XE2_Q3, 1, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
+            else           xe2_mv_experts<T_XE2_Q3, T_XE2_Q3, SK_EXP_MV_MEMBERS, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
             break;
         case T_XE2_Q2:
-            if (most == 1) xe2_mv_experts<T_XE2_Q2, 1, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
-            else           xe2_mv_experts<T_XE2_Q2, SK_EXP_MV_MEMBERS, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
+            if (most == 1) xe2_mv_experts<T_XE2_Q2, T_XE2_Q2, 1, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
+            else           xe2_mv_experts<T_XE2_Q2, T_XE2_Q2, SK_EXP_MV_MEMBERS, MVX_ROWS>(table, table2, tiles, nt, in_idx, out_idx, q, d, y, y2, ni, nr, ys);
             break;
     }
     return true;
@@ -1105,11 +1150,27 @@ void sk_xe2_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *tab
         launch_expert_mm(type_a, table_a, table_b, bp, dp, tiles, nt, out_idx, y_a, y_b, static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_rows), static_cast<uint32_t>(y_stride));
         return;
     }
-    // Mixed XE2 types (e.g. XE2_Q2 gate + XE2_Q3 up): check few-member first, else pack Q8_0 inputs ONCE and run both.
+    // Mixed XE2 types: fuse (Q2, Q3) / (Q3, Q2) and (Q3, Q4) / (Q4, Q3) into one work-group-uniform launch.
+    const bool fused_pair = canonical_mixed_pair(type_a, type_b, table_a, table_b, y_a, y_b);
     if (g_xe2_experts_mv && tiles && n_tiles <= SK_EXP_MV_TILES) {
         uint32_t most = 0;
         for (int i = 0; i < n_tiles; i++) most = std::max(most, tiles[4 * i + 2]);
         if (most <= static_cast<uint32_t>(SK_EXP_MV_MEMBERS)) {
+            if (fused_pair) {
+                const uint32_t ni = static_cast<uint32_t>(n_in), nr = static_cast<uint32_t>(n_rows), ys = static_cast<uint32_t>(y_stride), nt = static_cast<uint32_t>(n_tiles);
+                sk_guard_table("table_a", table_a, tiles, n_tiles, xe2_expert_stride(type_a, n_in, n_rows, 64), 1);
+                sk_guard_table("table_b", table_b, tiles, n_tiles, xe2_expert_stride(type_b, n_in, n_rows, 64), 1);
+                sk_guard("q", q, 1); sk_guard("d", d, 1); sk_guard("y_a", y_a, 1); sk_guard("y_b", y_b, 1);
+                g_xe2_experts_last = SK_EXP_MV;
+                if (type_a == T_XE2_Q2) {
+                    if (most == 1) xe2_mv_experts<T_XE2_Q2, T_XE2_Q3, 1, MVX_ROWS>(table_a, table_b, tiles, nt, in_idx, out_idx, q, d, y_a, y_b, ni, nr, ys);
+                    else           xe2_mv_experts<T_XE2_Q2, T_XE2_Q3, SK_EXP_MV_MEMBERS, MVX_ROWS>(table_a, table_b, tiles, nt, in_idx, out_idx, q, d, y_a, y_b, ni, nr, ys);
+                } else {
+                    if (most == 1) xe2_mv_experts<T_XE2_Q3, T_XE2_Q4, 1, MVX_ROWS>(table_a, table_b, tiles, nt, in_idx, out_idx, q, d, y_a, y_b, ni, nr, ys);
+                    else           xe2_mv_experts<T_XE2_Q3, T_XE2_Q4, SK_EXP_MV_MEMBERS, MVX_ROWS>(table_a, table_b, tiles, nt, in_idx, out_idx, q, d, y_a, y_b, ni, nr, ys);
+                }
+                return;
+            }
             launch_expert_mv_if_few(type_a, table_a, nullptr, tiles, n_tiles, in_idx, out_idx, q, d, y_a, nullptr, n_in, n_rows, y_stride);
             launch_expert_mv_if_few(type_b, table_b, nullptr, tiles, n_tiles, in_idx, out_idx, q, d, y_b, nullptr, n_in, n_rows, y_stride);
             return;
@@ -1123,6 +1184,12 @@ void sk_xe2_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *tab
     uint8_t *bp = static_cast<uint8_t *>(scratch_get(g_xe2_bp, static_cast<size_t>(nt) * 4 * subs * 512));
     float   *dp = static_cast<float   *>(scratch_get(g_xe2_dp, static_cast<size_t>(nt) * 4 * subs * 16 * 4));
     xe2_pack_inputs(tiles, nt, in_idx, 0, q, d, static_cast<uint32_t>(n_in), bp, dp);
+    if (fused_pair) {
+        const uint32_t ni = static_cast<uint32_t>(n_in), nr = static_cast<uint32_t>(n_rows), ys = static_cast<uint32_t>(y_stride);
+        if (type_a == T_XE2_Q2) xe2_mm_expert<T_XE2_Q2, T_XE2_Q3>(table_a, table_b, bp, dp, tiles, nt, out_idx, y_a, y_b, ni, nr, ys);
+        else                    xe2_mm_expert<T_XE2_Q3, T_XE2_Q4>(table_a, table_b, bp, dp, tiles, nt, out_idx, y_a, y_b, ni, nr, ys);
+        return;
+    }
     launch_expert_mm(type_a, table_a, nullptr, bp, dp, tiles, nt, out_idx, y_a, nullptr, static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_rows), static_cast<uint32_t>(y_stride));
     launch_expert_mm(type_b, table_b, nullptr, bp, dp, tiles, nt, out_idx, y_b, nullptr, static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_rows), static_cast<uint32_t>(y_stride));
 }

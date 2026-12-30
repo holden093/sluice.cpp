@@ -3584,6 +3584,20 @@ static int check_xe2_standalone() {
             fprintf(stderr, "%-48s mv=%d(want %d) mm=%d bad_a=%ld bad_b=%ld  FAIL\n", label, last_mv, expect_mv ? SK_EXP_MV : SK_EXP_MM, last_mm, bad_a, bad_b);
             ok = 0;
         }
+        // Verify fused experts2 is bit-exact against separate single-type calls.
+        if (ta != tb) {
+            sk_xe2_experts_allow_mv(expect_mv ? 1 : 0);
+            sk_xe2_mm_experts(ta, tab, tiles, (int)n_tiles, in_idx, out_idx, q, d, ya_mv, D, F, F);
+            sk_xe2_mm_experts(tb, tab + E, tiles, (int)n_tiles, in_idx, out_idx, q, d, yb_mv, D, F, F);
+            sk_wait();
+            sk_xe2_experts_allow_mv(1);
+            const long sep_a = bits_differ(ya_mv, ya_mm, (size_t)total * F);
+            const long sep_b = bits_differ(yb_mv, yb_mm, (size_t)total * F);
+            if (sep_a || sep_b) {
+                fprintf(stderr, "%-48s fused vs separate sep_a=%ld sep_b=%ld  FAIL\n", label, sep_a, sep_b);
+                ok = 0;
+            }
+        }
         // Check accuracy vs CPU for first member of each expert
         const size_t qb = quant_input_bytes(ta, D);
         std::vector<uint8_t> cq(qb);
@@ -3612,6 +3626,12 @@ static int check_xe2_standalone() {
     }
     run_exp_case("xe2 exp mixed few Q2+Q3", T_XE2_Q2, T_XE2_Q3, few, true);
     run_exp_case("xe2 exp mixed batch Q2+Q3", T_XE2_Q2, T_XE2_Q3, batch, false);
+    run_exp_case("xe2 exp mixed few Q3+Q2", T_XE2_Q3, T_XE2_Q2, few, true);
+    run_exp_case("xe2 exp mixed batch Q3+Q2", T_XE2_Q3, T_XE2_Q2, batch, false);
+    run_exp_case("xe2 exp mixed few Q3+Q4", T_XE2_Q3, T_XE2_Q4, few, true);
+    run_exp_case("xe2 exp mixed batch Q3+Q4", T_XE2_Q3, T_XE2_Q4, batch, false);
+    run_exp_case("xe2 exp mixed few Q4+Q3", T_XE2_Q4, T_XE2_Q3, few, true);
+    run_exp_case("xe2 exp mixed batch Q4+Q3", T_XE2_Q4, T_XE2_Q3, batch, false);
     // 4. Staged dense pack_once (sk_xe2_pack_stage + sk_xe2_mm_pk) bit-exact vs sk_xe2_mm
     {
         const int n_in = 256, n_rows = 64, n_max = 256, psubs = n_in / 32;
