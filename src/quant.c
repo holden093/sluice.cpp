@@ -2,6 +2,7 @@
 // be compared with the llama.cpp reference. Rewrites for speed must keep these
 // results: tests/compare_logits.py checks them against the reference.
 #include "quant.h"
+#include "quant_xe2.h"
 #include "gguf.h"
 #include "tables.h"
 #include "util.h"
@@ -153,7 +154,7 @@ size_t quant_input_bytes(uint32_t weight_type, int n) {
     switch (weight_type) {
         case T_F32: return (size_t)n * 4;
         case T_BF16: return (size_t)n * 2;
-        case T_Q8_0: case T_MXFP4: return (size_t)(n / 32) * sizeof(block_q8_0);
+        case T_Q8_0: case T_MXFP4: case T_XE2_Q8: case T_XE2_Q4: case T_XE2_Q3: case T_XE2_Q2: return (size_t)(n / 32) * sizeof(block_q8_0);
         case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: case T_IQ1_M: case T_IQ1_S: case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: return (size_t)(n / QK_K) * sizeof(block_q8_k);
     }
     die("no input quantization for weight type %u", weight_type);
@@ -163,7 +164,7 @@ void quant_input(uint32_t weight_type, const float *x, void *out, int n) {
     switch (weight_type) {
         case T_F32: memcpy(out, x, (size_t)n * 4); return;
         case T_BF16: f32_to_bf16(x, out, n); return;
-        case T_Q8_0: case T_MXFP4: quant_q8_0(x, out, n); return;
+        case T_Q8_0: case T_MXFP4: case T_XE2_Q8: case T_XE2_Q4: case T_XE2_Q3: case T_XE2_Q2: quant_q8_0(x, out, n); return;
         case T_Q3_K: case T_Q4_K: case T_Q5_K: case T_Q6_K: case T_IQ3_S: case T_IQ4_XS: case T_IQ1_M: case T_IQ1_S: case T_IQ2_XXS: case T_IQ2_XS: case T_IQ2_S: case T_IQ3_XXS: quant_q8_k(x, out, n); return;
     }
     die("no input quantization for weight type %u", weight_type);
@@ -906,6 +907,7 @@ quant_dot_fn quant_dot_for(uint32_t weight_type) {
         case T_IQ2_S: return dot_iq2_s;
         case T_IQ3_XXS: return dot_iq3_xxs;
         case T_Q6_K: return dot_q6_k;
+        case T_XE2_Q8: case T_XE2_Q4: case T_XE2_Q3: case T_XE2_Q2: return NULL;
     }
     die("no dot product for weight type %u", weight_type);
 }
@@ -962,6 +964,13 @@ void quant_decode_row(uint32_t type, const void *row, float *out, int n) {
             return;
         }
         case T_Q8_0: q8_0_decode_row(row, out, n); return;
+        case T_XE2_Q8: case T_XE2_Q4: case T_XE2_Q3: case T_XE2_Q2: {
+            const uint8_t *p0 = row;
+            const uint8_t *p1 = p0 + xe2_plane_row_bytes(type, 0, n);
+            const uint8_t *p2 = type == T_XE2_Q3 ? p1 + xe2_plane_row_bytes(type, 1, n) : NULL;
+            xe2_decode_row(type, p0, p1, p2, out, n);
+            return;
+        }
         case T_MXFP4: {
             const block_mxfp4 *x = row;
             for (int i = 0; i < n / 32; i++) {

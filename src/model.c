@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include "model.h"
 #include "quant.h"
+#include "quant_xe2.h"
 #include "steer.h"
 #include "util.h"
 
@@ -1637,6 +1638,38 @@ static void mm_row_task(void *arg, int task, int thread) {
     const matrix *w = c->w;
     int r0 = task * ROWS_PER_TASK;
     int r1 = r0 + ROWS_PER_TASK < w->n_out ? r0 + ROWS_PER_TASK : w->n_out;
+    if (gguf_is_xe2(w->t->type)) {
+        const uint32_t wt = w->t->type;
+        const size_t rp0 = xe2_plane_row_bytes(wt, 0, w->n_in);
+        const size_t rp1 = xe2_plane_row_bytes(wt, 1, w->n_in);
+        const size_t rp2 = xe2_plane_row_bytes(wt, 2, w->n_in);
+        if (c->n >= DOT4_MIN_INPUTS) {
+            for (int r = r0; r < r1; r++) {
+                const uint8_t *p0 = w->plane[0] + (size_t)r * rp0;
+                const uint8_t *p1 = w->plane[1] + (size_t)r * rp1;
+                const uint8_t *p2 = w->plane[2] ? w->plane[2] + (size_t)r * rp2 : NULL;
+                int t = 0;
+                for (; t + 4 <= c->n; t += 4) {
+                    const void *in[4] = {c->q + (size_t)t * c->qbytes, c->q + (size_t)(t + 1) * c->qbytes,
+                                         c->q + (size_t)(t + 2) * c->qbytes, c->q + (size_t)(t + 3) * c->qbytes};
+                    float res[4];
+                    xe2_dot4(wt, w->n_in, p0, p1, p2, in, res);
+                    for (int j = 0; j < 4; j++) c->out[(size_t)(t + j) * (size_t)w->n_out + (size_t)r] = res[j];
+                }
+                for (; t < c->n; t++)
+                    c->out[(size_t)t * (size_t)w->n_out + (size_t)r] = xe2_dot(wt, w->n_in, p0, p1, p2, c->q + (size_t)t * c->qbytes);
+            }
+            return;
+        }
+        for (int t = 0; t < c->n; t++) {
+            const uint8_t *q = c->q + (size_t)t * c->qbytes;
+            float *o = c->out + (size_t)t * (size_t)w->n_out;
+            for (int r = r0; r < r1; r++)
+                o[r] = xe2_dot(wt, w->n_in, w->plane[0] + (size_t)r * rp0, w->plane[1] + (size_t)r * rp1,
+                               w->plane[2] ? w->plane[2] + (size_t)r * rp2 : NULL, q);
+        }
+        return;
+    }
     if (c->n >= DOT4_MIN_INPUTS && w->dot4) {
         for (int r = r0; r < r1; r++) {
             const uint8_t *row = w->data + (size_t)r * w->row_bytes;
@@ -2166,6 +2199,18 @@ typedef struct {
     int rows;
 } moe_ctx;
 
+static inline void xe2_split_expert(uint32_t type, const uint8_t *base, int n_in, int n_rows,
+                                    const uint8_t **p0, const uint8_t **p1, const uint8_t **p2,
+                                    size_t *rp0, size_t *rp1, size_t *rp2) {
+    *rp0 = xe2_plane_row_bytes(type, 0, n_in);
+    *rp1 = xe2_plane_row_bytes(type, 1, n_in);
+    *rp2 = xe2_plane_row_bytes(type, 2, n_in);
+    const uint64_t o1 = xe2_align_up((uint64_t)n_rows * (*rp0), 64);
+    *p0 = base;
+    *p1 = *rp1 ? base + o1 : NULL;
+    *p2 = *rp2 ? base + o1 + xe2_align_up((uint64_t)n_rows * (*rp1), 64) : NULL;
+}
+
 static void moe_up_gate_task(void *arg, int task, int thread) {
     (void)thread;
     moe_ctx *c = arg;
@@ -2176,6 +2221,51 @@ static void moe_up_gate_task(void *arg, int task, int thread) {
     const int r1 = r0 + ROWS_PER_TASK < m->n_ff ? r0 + ROWS_PER_TASK : m->n_ff;
     const expert_ptrs *e = &c->ptrs[g];
     const int i0 = c->group_start[g], i1 = c->group_start[g + 1];
+    if (gguf_is_xe2(l->type_up) || gguf_is_xe2(l->type_gate)) {
+        const uint8_t *up0, *up1, *up2, *gt0, *gt1, *gt2;
+        size_t ur0, ur1, ur2, gr0, gr1, gr2;
+        xe2_split_expert(l->type_up, e->up, m->n_embd, m->n_ff, &up0, &up1, &up2, &ur0, &ur1, &ur2);
+        xe2_split_expert(l->type_gate, e->gate, m->n_embd, m->n_ff, &gt0, &gt1, &gt2, &gr0, &gr1, &gr2);
+        if (i1 - i0 >= DOT4_MIN_INPUTS) {
+            for (int r = r0; r < r1; r++) {
+                const uint8_t *ru0 = up0 + (size_t)r * ur0, *ru1 = up1 + (size_t)r * ur1, *ru2 = up2 ? up2 + (size_t)r * ur2 : NULL;
+                const uint8_t *rg0 = gt0 + (size_t)r * gr0, *rg1 = gt1 + (size_t)r * gr1, *rg2 = gt2 ? gt2 + (size_t)r * gr2 : NULL;
+                int i = i0;
+                for (; i + 4 <= i1; i += 4) {
+                    const void *in[4];
+                    for (int j = 0; j < 4; j++) in[j] = c->xq + (size_t)c->members[i + j].token * c->qx;
+                    float res_up[4], res_gate[4];
+                    xe2_dot4(l->type_up, m->n_embd, ru0, ru1, ru2, in, res_up);
+                    xe2_dot4(l->type_gate, m->n_embd, rg0, rg1, rg2, in, res_gate);
+                    for (int j = 0; j < 4; j++) {
+                        const member me = c->members[i + j];
+                        const size_t at = ((size_t)me.token * m->n_used + (size_t)me.slot) * (size_t)m->n_ff + (size_t)r;
+                        c->up[at] = res_up[j];
+                        c->gate[at] = res_gate[j];
+                    }
+                }
+                for (; i < i1; i++) {
+                    const member me = c->members[i];
+                    const uint8_t *q = c->xq + (size_t)me.token * c->qx;
+                    const size_t at = ((size_t)me.token * m->n_used + (size_t)me.slot) * (size_t)m->n_ff + (size_t)r;
+                    c->up[at] = xe2_dot(l->type_up, m->n_embd, ru0, ru1, ru2, q);
+                    c->gate[at] = xe2_dot(l->type_gate, m->n_embd, rg0, rg1, rg2, q);
+                }
+            }
+            return;
+        }
+        for (int i = i0; i < i1; i++) {
+            const member me = c->members[i];
+            const uint8_t *q = c->xq + (size_t)me.token * c->qx;
+            const size_t base = ((size_t)me.token * m->n_used + (size_t)me.slot) * (size_t)m->n_ff;
+            float *up = c->up + base, *gate = c->gate + base;
+            for (int r = r0; r < r1; r++) {
+                up[r] = xe2_dot(l->type_up, m->n_embd, up0 + (size_t)r * ur0, up1 + (size_t)r * ur1, up2 ? up2 + (size_t)r * ur2 : NULL, q);
+                gate[r] = xe2_dot(l->type_gate, m->n_embd, gt0 + (size_t)r * gr0, gt1 + (size_t)r * gr1, gt2 ? gt2 + (size_t)r * gr2 : NULL, q);
+            }
+        }
+        return;
+    }
     if (i1 - i0 >= DOT4_MIN_INPUTS && l->dot4_up && l->dot4_gate) {
         for (int r = r0; r < r1; r++) {
             const uint8_t *row_up = e->up + (size_t)r * l->row_up, *row_gate = e->gate + (size_t)r * l->row_gate;
@@ -2239,6 +2329,42 @@ static void moe_down_task(void *arg, int task, int thread) {
     const int r1 = r0 + ROWS_PER_TASK < m->n_embd ? r0 + ROWS_PER_TASK : m->n_embd;
     const expert_ptrs *e = &c->ptrs[g];
     const int i0 = c->group_start[g], i1 = c->group_start[g + 1];
+    if (gguf_is_xe2(l->type_down)) {
+        const uint8_t *dn0, *dn1, *dn2;
+        size_t dr0, dr1, dr2;
+        xe2_split_expert(l->type_down, e->down, m->n_ff, m->n_embd, &dn0, &dn1, &dn2, &dr0, &dr1, &dr2);
+        if (i1 - i0 >= DOT4_MIN_INPUTS) {
+            for (int r = r0; r < r1; r++) {
+                const uint8_t *rd0 = dn0 + (size_t)r * dr0, *rd1 = dn1 + (size_t)r * dr1, *rd2 = dn2 ? dn2 + (size_t)r * dr2 : NULL;
+                int i = i0;
+                for (; i + 4 <= i1; i += 4) {
+                    const void *in[4];
+                    size_t idx[4];
+                    for (int j = 0; j < 4; j++) {
+                        idx[j] = (size_t)c->members[i + j].token * m->n_used + (size_t)c->members[i + j].slot;
+                        in[j] = c->hq + idx[j] * c->qh;
+                    }
+                    float res[4];
+                    xe2_dot4(l->type_down, m->n_ff, rd0, rd1, rd2, in, res);
+                    for (int j = 0; j < 4; j++) c->down[idx[j] * (size_t)m->n_embd + (size_t)r] = res[j];
+                }
+                for (; i < i1; i++) {
+                    const size_t idx1 = (size_t)c->members[i].token * m->n_used + (size_t)c->members[i].slot;
+                    c->down[idx1 * (size_t)m->n_embd + (size_t)r] = xe2_dot(l->type_down, m->n_ff, rd0, rd1, rd2, c->hq + idx1 * c->qh);
+                }
+            }
+            return;
+        }
+        for (int i = i0; i < i1; i++) {
+            const member me = c->members[i];
+            const size_t idx = (size_t)me.token * m->n_used + (size_t)me.slot;
+            const uint8_t *q = c->hq + idx * c->qh;
+            float *down = c->down + idx * (size_t)m->n_embd;
+            for (int r = r0; r < r1; r++)
+                down[r] = xe2_dot(l->type_down, m->n_ff, dn0 + (size_t)r * dr0, dn1 + (size_t)r * dr1, dn2 ? dn2 + (size_t)r * dr2 : NULL, q);
+        }
+        return;
+    }
     if (i1 - i0 >= DOT4_MIN_INPUTS && l->dot4_down) {
         for (int r = r0; r < r1; r++) {
             const uint8_t *row = e->down + (size_t)r * l->row_down;
@@ -2353,6 +2479,8 @@ static void ffn(model *m, layer *l, int il, int si, const float *x, int n, float
     // Up and gate share the Q8_K input format, so they share one quantization.
     moe_ctx c = {.m = m, .l = l, .n_groups = n_groups, .group_start = group_start, .members = members, .ptrs = ptrs};
     c.qx = quant_input_bytes(l->type_up, D);
+    if (c.qx != quant_input_bytes(l->type_gate, D))
+        die("layer %d: expert up (%u) and gate (%u) disagree on input quantization size", il, l->type_up, l->type_gate);
     uint8_t *xq = arena_alloc(m, (size_t)n * c.qx);
     matrix dummy = {.t = NULL, .n_in = D};
     gguf_tensor t_type = {.type = l->type_up};
@@ -2459,7 +2587,17 @@ static void route_pred_write(model *m, const layer *l, const float *cur, FILE *f
 }
 
 void model_read_embed_row(const model *m, int tok, float *out) {
-    if (gguf_is_xe2(m->embd_type)) die("XE2_* embedding decode not wired yet (Commit 2)");
+    if (gguf_is_xe2(m->embd_type)) {
+        const size_t r0 = m->embd_plane_row[0];
+        const size_t r1 = m->embd_plane_row[1];
+        const size_t r2 = m->embd_plane_row[2];
+        uint8_t b0[r0], b1[r1 ? r1 : 1], b2[r2 ? r2 : 1];
+        read_full(m->embd_fd, b0, r0, m->embd_plane_off[0] + (uint64_t)tok * r0);
+        if (r1) read_full(m->embd_fd, b1, r1, m->embd_plane_off[1] + (uint64_t)tok * r1);
+        if (r2) read_full(m->embd_fd, b2, r2, m->embd_plane_off[2] + (uint64_t)tok * r2);
+        xe2_decode_row(m->embd_type, b0, r1 ? b1 : NULL, r2 ? b2 : NULL, out, m->n_embd);
+        return;
+    }
     uint8_t row_buf[m->embd_row];
     read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tok * m->embd_row);
     quant_decode_row(m->embd_type, row_buf, out, m->n_embd);

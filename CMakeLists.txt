@@ -156,7 +156,7 @@ if(SLUICE_SYCL)
 endif()
 
 set(SLUICE_SOURCES
-    src/util.c src/gguf.c src/sluice_fmt.c src/lora.c src/arch.c src/arch_qwen35moe.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
+    src/util.c src/gguf.c src/sluice_fmt.c src/lora.c src/arch.c src/arch_qwen35moe.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_iq1s.c src/quant_xe2.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
     src/pool.c src/expert_cache.c src/state.c src/model.c src/model_nemochonk.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c)
 set(SLUICE_LIBS m pthread)
 
@@ -279,6 +279,11 @@ add_executable(test_expert_cache tests/test_expert_cache.c)
 target_compile_options(test_expert_cache PRIVATE -UNDEBUG)
 target_link_libraries(test_expert_cache PRIVATE sluicecore)
 add_test(NAME expert_cache COMMAND test_expert_cache)
+
+add_executable(test_quant_xe2 tests/test_quant_xe2.c)
+target_compile_options(test_quant_xe2 PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
+target_link_libraries(test_quant_xe2 PRIVATE sluicecore)
+add_test(NAME quant_xe2 COMMAND test_quant_xe2)
 add_executable(test_memlock tests/test_memlock.c) # lowers the memlock limit itself: a shrink of the cache must not end the program
 target_compile_options(test_memlock PRIVATE -UNDEBUG)
 target_link_libraries(test_memlock PRIVATE sluicecore)
