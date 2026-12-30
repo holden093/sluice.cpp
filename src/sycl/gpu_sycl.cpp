@@ -59,7 +59,7 @@ struct Acts {
     const void **tab_gate, **tab_up, **tab_down;
     uint32_t *tiles, *mem_tok, *mem_row;
     // qwen4exp (hc > 0): the residual streams and the hyper-connection mixer's tensors
-    float *res, *xn, *rows, *lo, *gate4, *mixed, *inject, *blk, *xqd, *lqd;
+    float *res, *xn, *rows, *lo, *gate4, *mixed, *inject, *blk, *xqd, *lqd, *hc_sc;
     int8_t *xq, *lq;
     float *pemb; // qwen4exp's n-gram rows of a batch, decoded by the E-core worker: [n][ple.n_heads][ple_row] (Q4.10n)
     float *pemb2; // N1: the second buffer of the same size: the read-ahead of the next batch's rows (q4_run swaps the two when a batch takes its rows from the read-ahead)
@@ -649,6 +649,7 @@ size_t act_layout(const model *m, int FS, size_t off[96]) { // Q4.9f-c-draft hoo
         TAKE(N * hc * D, 4); TAKE(N * hc * D, 4); TAKE(N * (RK + hc), 4); TAKE(N * RK, 4); TAKE(N * hc * D, 4);            // res xn rows lo gate4
         TAKE(N * D, 4); TAKE(N * hc, 4); TAKE(N * D, 4);                                                                   // mixed inject blk
         TAKE(N * hc * D, 1); TAKE(N * hc * D / 32, 4); TAKE(N * RK, 1); TAKE(N * RK / 32, 4);                              // xq xqd lq lqd
+        TAKE(N * hc, 4);                                                                                                   // hc_sc (rms scales when xn write is skipped)
         TAKE((size_t)N * (m->ple_layer >= 0 ? (size_t)m->ple.n_heads * (size_t)m->ple_row : 1), 4);                         // pemb (the n-gram rows)
         TAKE((size_t)N * (m->ple_layer >= 0 ? (size_t)m->ple.n_heads * (size_t)m->ple_row : 1), 4);                         // pemb2 (the next batch's n-gram rows, read ahead: N1)
         TAKE((size_t)(m->idx_compress > 0 ? m->n_ctx / m->idx_compress + 2 : 1) * (size_t)m->n_rot, 4);                       // idxrope (the pooled blocks' rope rows)
@@ -842,7 +843,7 @@ bool in_work(const In &in, unsigned mask) { return in.has_pk || (mask & (fmt_bit
 
 // The hyper-connection mixer: x [n][hc][D] -> mixed [n][D] and, with n_inject = hc, inject [n][hc] (model_q4_hc_mix).
 // normed: the norm of x (and its quantization for the down matrix) is already in a->xn / a->xq: the fused combine and norm made it (q4_combine_norm).
-void q4_hc_mix(const Q4Run &r, const float *norm_w, const matrix *down, const matrix *up, int n_inject, const float *x, float *mixed, float *inject, bool normed = false) {
+void q4_hc_mix(const Q4Run &r, const float *norm_w, const matrix *down, const matrix *up, int n_inject, const float *x, float *mixed, float *inject, bool normed = false, bool xn_in_res = false) {
     gpu *g = r.g;
     const model *m = g->m;
     Acts *a = &g->a;
@@ -851,13 +852,18 @@ void q4_hc_mix(const Q4Run &r, const float *norm_w, const matrix *down, const ma
     if (down->n_out != R + n_inject) die("gpu: the hyper-connection mixer of layer %d has %d rows, expected %d", r.il, down->n_out, R + n_inject);
     const int fd = in_format(down->t->type);
     if (normed) {
-        // a->xn and the quantized form are in place
+        // a->xn (or a->hc_sc when xn_in_res) and the quantized form are in place
     } else if (!r.fuse) {
         sk_hc_norm(x, a->xn, norm_w, n, hc, D, m->rms_eps);
         q4_tap(r, "hc_norm", a->xn, n, hc * D);
         if (fd != GPU_IN_FLOAT) quant_fmt(fd, a->xn, n, hc * D, a->xq, a->xqd);
     } else if (fd != GPU_IN_FLOAT && !q4_tapped(r, "hc_norm")) {
-        sk_hc_norm_quant(down->t->type, x, a->xn, norm_w, n, hc, D, m->rms_eps, a->xq, a->xqd);
+        if (!r.tap && down->t->type == T_Q8_0 && n >= 64) {
+            sk_hc_norm_quant_sc(down->t->type, x, norm_w, n, hc, D, m->rms_eps, a->xq, a->xqd, a->hc_sc);
+            xn_in_res = true;
+        } else {
+            sk_hc_norm_quant(down->t->type, x, a->xn, norm_w, n, hc, D, m->rms_eps, a->xq, a->xqd);
+        }
     } else {
         sk_hc_norm_one(x, a->xn, norm_w, n, hc, D, m->rms_eps);
         q4_tap(r, "hc_norm", a->xn, n, hc * D);
@@ -878,7 +884,8 @@ void q4_hc_mix(const Q4Run &r, const float *norm_w, const matrix *down, const ma
     mm(up, in_one(fu, a->lo, a->lq, a->lqd), a->gate4, n);
     if (parts) q4_prof_part(g, "hc_mix.up");
     q4_tap(r, "hc_gate", a->gate4, n, hc * D);
-    sk_hc_gate_mix(a->xn, a->gate4, mixed, n, hc, D);
+    if (xn_in_res) sk_hc_gate_mix_res(x, norm_w, a->hc_sc, a->gate4, mixed, n, hc, D);
+    else sk_hc_gate_mix(a->xn, a->gate4, mixed, n, hc, D);
     q4_tap(r, "hc_mixed", mixed, n, D);
 }
 
@@ -1190,7 +1197,8 @@ void q4_idx_rope_prepare(gpu *g, int n, int pos0) {
 // normed_in: the layer's attention mixer finds its norm made (a->xn, a->xq: the previous layer's last kernel was the fused combine and norm). next: the layer that follows when nothing reads or
 // changes the residual between the two (q4_run decides: not before the n-gram layer, not with --dump-layers, not before the head mixer): the layer's last combine is then fused with that
 // layer's attention norm, unless a tap is offered at l_last or hc_norm. Returns true when it was (the next layer is called with normed_in).
-bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_fn tap, const char *names, void *ctx, bool normed_in = false, const layer *next = nullptr) {
+// Returns 0 (not normed), 1 (normed in a->xn), or 2 (normed in a->res + a->hc_sc: xn write skipped).
+int q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_fn tap, const char *names, void *ctx, int normed_in = 0, const layer *next = nullptr) {
     sk_layer = il; // the GPU failure and guard messages name it
     model *m = g->m;
     Acts *a = &g->a;
@@ -1202,7 +1210,7 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
     if (g->q4_delay_iters > 0) { // tests only: the layer's kernels start late, so a CPU read that skipped its wait sees stale data
         sk_test_spin(reinterpret_cast<int *>(g->a.sh_g), g->q4_delay_iters); // a device-readable word of the activations
     }
-    q4_hc_mix(r, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, a->res, a->mixed, a->inject, normed_in);
+    q4_hc_mix(r, l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, hc, a->res, a->mixed, a->inject, normed_in != 0, normed_in == 2);
     q4_prof_end(g, "hc_mix", "hc_mix.gate_mix");
     if (l->recurrent) {
         q4_deltanet(r, l, st, a->mixed, a->blk);
@@ -1217,10 +1225,15 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
     Q4Run rf = r;
     rf.n = n - crop;
     const int ffd = in_format(l->hc_ffn_down.t->type);
-    bool ffn_normed = false;
+    bool ffn_normed = false, ffn_xn_res = false;
     if (r.fuse && !q4_tapped(r, "hc_combine") && !q4_tapped(r, "hc_norm")) {
         // the attention's combine and the FFN mixer's norm (and its quantization) in one kernel; the rows before the crop are combined only
-        sk_hc_combine_norm(ffd != GPU_IN_FLOAT ? l->hc_ffn_down.t->type : 0, a->res, a->blk, a->inject, a->xn, l->hc_ffn_norm, n, crop, hc, D, m->rms_eps, a->xq, a->xqd);
+        if (!r.tap && l->hc_ffn_down.t->type == T_Q8_0 && rf.n >= 64) {
+            sk_hc_combine_norm_sc(l->hc_ffn_down.t->type, a->res, a->blk, a->inject, l->hc_ffn_norm, n, crop, hc, D, m->rms_eps, a->xq, a->xqd, a->hc_sc);
+            ffn_xn_res = true;
+        } else {
+            sk_hc_combine_norm(ffd != GPU_IN_FLOAT ? l->hc_ffn_down.t->type : 0, a->res, a->blk, a->inject, a->xn, l->hc_ffn_norm, n, crop, hc, D, m->rms_eps, a->xq, a->xqd);
+        }
         q4_prof_end(g, "hc_mix", "hc_mix.combine_norm");
         ffn_normed = true;
     } else {
@@ -1228,7 +1241,7 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
         q4_prof_end(g, "hc_mix", "hc_mix.combine");
         q4_tap(r, "hc_combine", a->res, n, hc * D);
     }
-    q4_hc_mix(rf, l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, hc, res_f, a->mixed, a->inject, ffn_normed);
+    q4_hc_mix(rf, l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, hc, res_f, a->mixed, a->inject, ffn_normed, ffn_xn_res);
     q4_prof_end(g, "hc_mix", "hc_mix.gate_mix");
     g->q4s.last_moe_rows = rf.n;
     q4_moe(rf, si, a->mixed, a->blk);
@@ -1239,9 +1252,14 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
     if (next && !steer_here && r.fuse && !q4_tapped(r, "l_last") && !q4_tapped(r, "hc_norm")) {
         // across the layers: the combine and the next layer's attention norm (crop is 0 here: the layer is not the last)
         const int fnd = in_format(next->hc_attn_down.t->type);
+        if (!r.tap && next->hc_attn_down.t->type == T_Q8_0 && rf.n >= 64) {
+            sk_hc_combine_norm_sc(next->hc_attn_down.t->type, res_f, a->blk, a->inject, next->hc_attn_norm, rf.n, 0, hc, D, m->rms_eps, a->xq, a->xqd, a->hc_sc);
+            q4_prof_end(g, "hc_mix", "hc_mix.combine_norm");
+            return 2;
+        }
         sk_hc_combine_norm(fnd != GPU_IN_FLOAT ? next->hc_attn_down.t->type : 0, res_f, a->blk, a->inject, a->xn, next->hc_attn_norm, rf.n, 0, hc, D, m->rms_eps, a->xq, a->xqd);
         q4_prof_end(g, "hc_mix", "hc_mix.combine_norm");
-        return true;
+        return 1;
     }
     sk_hc_combine(res_f, a->blk, a->inject, rf.n, hc, D);
     if (steer_here) {
@@ -1260,7 +1278,7 @@ bool q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_
     }
     q4_prof_end(g, "hc_mix", "hc_mix.combine");
     q4_tap(rf, "l_last", res_f, rf.n, hc * D);
-    return false;
+    return 0;
 }
 
 void q4_layer(model *m, int il, const float *res_in, int n, int pos0, float *res_out, gpu_q4_tap_fn tap, void *ctx) {
@@ -1437,7 +1455,7 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     for (int t = 0; t < n; t++)
         for (int s = 0; s < hc; s++) memcpy(a->res + (size_t)t * row + (size_t)s * (size_t)D, a->cur + (size_t)t * (size_t)D, (size_t)D * sizeof(float));
     q4_prof_mark(g, "batch_setup");
-    bool normed = false; // the next layer's attention norm was made by this layer's last kernel
+    int normed = 0; // 0 not normed, 1 normed in a->xn, 2 normed in a->res + a->hc_sc
     for (int si = 0; si < m->n_sched; si++) {
         const int il = m->sched[si].physical;
         const bool last = si == m->n_sched - 1;
@@ -1980,7 +1998,7 @@ static gpu *create_impl(model *m) {
     P(qshid, int8_t); P(qshidd, float); P(qh, int8_t); P(qhd, float); P(qk0, int8_t); P(qk0d, float);
     if (m->hc) {
         P(res, float); P(xn, float); P(rows, float); P(lo, float); P(gate4, float); P(mixed, float); P(inject, float); P(blk, float);
-        P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(pemb, float); P(pemb2, float); P(idxrope, float);
+        P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(hc_sc, float); P(pemb, float); P(pemb2, float); P(idxrope, float);
         if (m->mtp) { P(mtp_cat, float); P(mtp_q, int8_t); P(mtp_qd, float); P(mtp_hout, float); P(mtp_logits, float); } // Q4.9f-c-draft hook C1
     }
     if (m->nc.enabled) {

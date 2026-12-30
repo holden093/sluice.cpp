@@ -150,12 +150,13 @@ struct RmsArgs {
     // x += cb[r / hc][i] * (2 * sigmoid(ci[r])), written back to x (the residual, in place), then the norm of that sum (sk_hc_combine_norm).
     const float *cb, *ci;
     float *x_w; // x as writable memory (HC 2: the sum is written back to it)
+    float *sc;  // optional [rows] output: writes the row rms scale when non-null (used when WRITE_Y == false)
     uint32_t hc;
 };
 
 // One work-group of WG threads per row. VW values per access (1 or 4). Values of up to KMAX groups per thread stay in registers between the two passes.
 // QK 32 / 256 fuses the quantization of the row into the kernel (the row goes through local memory).
-template <int WG, int VW, bool COMP, int QK, int KM = 0, int HC = 0> void rms_wg(const RmsArgs &a) {
+template <int WG, int VW, bool COMP, int QK, int KM = 0, int HC = 0, bool WRITE_Y = true> void rms_wg(const RmsArgs &a) {
     if constexpr (QK == 32 && WG == 16) rmsq_last = SK_RMSQ_WG16;
     else if constexpr (QK == 32 && WG == 256) rmsq_last = SK_RMSQ_WG256;
     else if constexpr (QK == 256 && WG == 256) rmsq_last = SK_RMSQ_WG256_K;
@@ -231,6 +232,9 @@ template <int WG, int VW, bool COMP, int QK, int KM = 0, int HC = 0> void rms_wg
             FF tot = red[0];
             for (int i = 1; i < NSG; i++) tot = ff_merge(tot, red[i], COMP);
             const float scale = 1.0f / sycl::sqrt(ff_val(tot) / static_cast<float>(c.n) + c.eps);
+            if constexpr (!WRITE_Y) {
+                if (t == 0) c.sc[r] = scale;
+            }
             auto finish = [&](uint32_t g, const float (&in)[VW]) {
                 float o[VW];
                 for (int e = 0; e < VW; e++) {
@@ -240,8 +244,10 @@ template <int WG, int VW, bool COMP, int QK, int KM = 0, int HC = 0> void rms_wg
                     if (c.mul) f *= c.mul_silu ? silu_poly(c.mul[yo + g * VW + e]) : c.mul[yo + g * VW + e];
                     o[e] = f;
                 }
-                if constexpr (VW == 4) *reinterpret_cast<sycl::float4 *>(c.y + yo + g * 4) = sycl::float4(o[0], o[1], o[2], o[3]);
-                else c.y[yo + g] = o[0];
+                if constexpr (WRITE_Y) {
+                    if constexpr (VW == 4) *reinterpret_cast<sycl::float4 *>(c.y + yo + g * 4) = sycl::float4(o[0], o[1], o[2], o[3]);
+                    else c.y[yo + g] = o[0];
+                }
                 if constexpr (QK != 0)
                     for (int e = 0; e < VW; e++) rowbuf[QK == 32 ? (g * VW + e) / 32 * 33 + (g * VW + e) % 32 : g * VW + e] = o[e];
             };
@@ -1107,6 +1113,22 @@ void hc_gate_mix_launch(const float *xn, const float *gate, float *mixed, size_t
     });
 }
 
+// Same math as hc_gate_mix_launch, reconstructing xn[s][i] = (res[s][i] * sc[t*hc+s]) * w[s*D+i] on the fly (avoids writing 64 MiB xn).
+void hc_gate_mix_res_launch(const float *res, const float *w, const float *sc, const float *gate, float *mixed, size_t n, uint32_t hc, uint32_t D) {
+    const float inv = 1.0f / static_cast<float>(hc);
+    hc_launch(n * D, [=](size_t g) {
+        const size_t t = g / D, i = g % D, at = t * hc * D + i;
+        float acc = ((res[at] * sc[t * hc]) * w[i]) * sigmoid_acc(gate[at]);
+        for (uint32_t s = 1; s < hc; s++) {
+            const size_t off = at + static_cast<size_t>(s) * D;
+            const float xn_s = (res[off] * sc[t * hc + s]) * w[static_cast<size_t>(s) * D + i];
+            const float p = xn_s * sigmoid_acc(gate[off]);
+            acc += p;
+        }
+        mixed[g] = acc * inv;
+    });
+}
+
 void hc_combine_launch(float *res, const float *block, const float *inject, size_t n, uint32_t hc, uint32_t D) {
     hc_launch(n * hc * D, [=](size_t g) {
         const size_t stream = g / D, i = g % D, t = stream / hc;
@@ -1658,6 +1680,24 @@ void sk_hc_norm_quant(uint32_t wtype, const float *x, float *y, const float *w, 
     else rms_wg<256, 1, true, 256, 0, 1>(a);
 }
 
+void sk_hc_norm_quant_sc(uint32_t wtype, const float *x, const float *w, int n, int hc, int D, float eps, int8_t *q, float *d, float *sc) {
+    sk_enter("sk_hc_norm_quant_sc");
+    hc_quant_check(wtype, D);
+    if (n <= 0) return;
+    RmsArgs a = hc_rms_args(x, nullptr, w, n, hc, D, eps);
+    a.q = q;
+    a.dq = d;
+    a.sc = sc;
+    sk_guard("x", a.x, static_cast<size_t>(a.rows) * a.n * 4);
+    sk_guard("w", a.w, static_cast<size_t>(a.hc) * a.n * 4);
+    sk_guard("q", q, 1);
+    sk_guard("d", d, 1);
+    sk_guard("sc", sc, static_cast<size_t>(a.rows) * 4);
+    if (wtype == T_Q8_0 && aligned16(a.x) && D % 4 == 0) rms_wg<256, 4, true, 32, 0, 1, false>(a);
+    else if (wtype == T_Q8_0) rms_wg<256, 1, true, 32, 0, 1, false>(a);
+    else rms_wg<256, 1, true, 256, 0, 1, false>(a);
+}
+
 void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const float *inject, float *y, const float *w, int n, int crop, int hc, int D, float eps, int8_t *q, float *d) {
     sk_enter("sk_hc_combine_norm");
     if (crop < 0 || crop > n) die("sycl kernels: the combine and norm with %d rows and a crop of %d", n, crop);
@@ -1686,6 +1726,39 @@ void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const fl
     else rms_wg<256, 1, true, 0, 0, 2>(a);
 }
 
+void sk_hc_combine_norm_sc(uint32_t wtype, float *res, const float *block, const float *inject, const float *w, int n, int crop, int hc, int D, float eps, int8_t *q, float *d, float *sc) {
+    sk_enter("sk_hc_combine_norm_sc");
+    if (crop < 0 || crop > n) die("sycl kernels: the combine and norm with %d rows and a crop of %d", n, crop);
+    hc_quant_check(wtype, D);
+    if (crop > 0) {
+        const size_t rows = static_cast<size_t>(crop) * hc;
+        sk_guard("res", res, rows * D * 4);
+        sk_guard("block", block, static_cast<size_t>(crop) * D * 4);
+        sk_guard("inject", inject, rows * 4);
+        hc_combine_launch(res, block, inject, static_cast<size_t>(crop), static_cast<uint32_t>(hc), static_cast<uint32_t>(D));
+    }
+    const int m = n - crop;
+    if (m <= 0) return;
+    float *r = res + static_cast<size_t>(crop) * hc * D;
+    RmsArgs a = hc_rms_args(r, nullptr, w, m, hc, D, eps);
+    a.x_w = r;
+    a.cb = block + static_cast<size_t>(crop) * D;
+    a.ci = inject + static_cast<size_t>(crop) * hc;
+    a.q = q;
+    a.dq = d;
+    a.sc = sc;
+    sk_guard("x", a.x, static_cast<size_t>(a.rows) * a.n * 4);
+    sk_guard("w", a.w, static_cast<size_t>(a.hc) * a.n * 4);
+    sk_guard("cb", a.cb, static_cast<size_t>(m) * D * 4);
+    sk_guard("ci", a.ci, static_cast<size_t>(a.rows) * 4);
+    sk_guard("q", q, 1);
+    sk_guard("d", d, 1);
+    sk_guard("sc", sc, static_cast<size_t>(a.rows) * 4);
+    if (wtype == T_Q8_0 && aligned16(a.x) && aligned16(a.cb) && D % 4 == 0) rms_wg<256, 4, true, 32, 0, 2, false>(a);
+    else if (wtype == T_Q8_0) rms_wg<256, 1, true, 32, 0, 2, false>(a);
+    else rms_wg<256, 1, true, 256, 0, 2, false>(a);
+}
+
 void sk_hc_split(const float *rows, float *lo, float *inject, int n, int R, int n_inject, int hc) {
     sk_enter("sk_hc_split");
     if (n_inject && !inject) die("sycl kernels: sk_hc_split with %d inject rows needs inject", n_inject);
@@ -1706,6 +1779,19 @@ void sk_hc_gate_mix(const float *xn, const float *gate, float *mixed, int n, int
         sk_guard("mixed", mixed, mixed_bytes);
     }
     hc_gate_mix_launch(xn, gate, mixed, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D));
+}
+
+void sk_hc_gate_mix_res(const float *res, const float *w, const float *sc, const float *gate, float *mixed, int n, int hc, int D) {
+    sk_enter("sk_hc_gate_mix_res");
+    if (n > 0) {
+        const size_t mixed_bytes = static_cast<size_t>(n) * D * 4;
+        sk_guard("res", res, mixed_bytes * hc);
+        sk_guard("w", w, static_cast<size_t>(hc) * D * 4);
+        sk_guard("sc", sc, static_cast<size_t>(n) * hc * 4);
+        sk_guard("gate", gate, mixed_bytes * hc);
+        sk_guard("mixed", mixed, mixed_bytes);
+    }
+    hc_gate_mix_res_launch(res, w, sc, gate, mixed, static_cast<size_t>(n), static_cast<uint32_t>(hc), static_cast<uint32_t>(D));
 }
 
 void sk_hc_combine(float *res, const float *block, const float *inject, int n, int hc, int D) {

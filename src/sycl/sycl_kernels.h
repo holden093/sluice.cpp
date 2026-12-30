@@ -134,11 +134,14 @@ void sk_hc_norm(const float *x, float *y, const float *w, int n, int hc, int D, 
 // wtype is not 0. The norm is bit-equal to sk_hc_norm's. In place on res; inject [n][hc], block [n][D].
 void sk_hc_norm_one(const float *x, float *y, const float *w, int n, int hc, int D, float eps);
 void sk_hc_norm_quant(uint32_t wtype, const float *x, float *y, const float *w, int n, int hc, int D, float eps, int8_t *q, float *d);
+void sk_hc_norm_quant_sc(uint32_t wtype, const float *x, const float *w, int n, int hc, int D, float eps, int8_t *q, float *d, float *sc);
 void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const float *inject, float *y, const float *w, int n, int crop, int hc, int D, float eps, int8_t *q, float *d);
+void sk_hc_combine_norm_sc(uint32_t wtype, float *res, const float *block, const float *inject, const float *w, int n, int crop, int hc, int D, float eps, int8_t *q, float *d, float *sc);
 // rows [n][R + n_inject] (the down product) -> lo[n][R] = silu(rows / hc) and inject[n][n_inject] = rows[R ..] / hc (inject may be NULL when n_inject is 0). Bit-exact with the CPU.
 void sk_hc_split(const float *rows, float *lo, float *inject, int n, int R, int n_inject, int hc);
 // mixed[n][D] = mean over the streams of xn * sigmoid(gate), both [n][hc][D].
 void sk_hc_gate_mix(const float *xn, const float *gate, float *mixed, int n, int hc, int D);
+void sk_hc_gate_mix_res(const float *res, const float *w, const float *sc, const float *gate, float *mixed, int n, int hc, int D);
 // res[n][hc][D] += block[n][D] * 2 * sigmoid(inject[n][hc]), in place.
 void sk_hc_combine(float *res, const float *block, const float *inject, int n, int hc, int D);
 // Q4.10n: the n-gram layer's GPU part (the CPU twin is q4_ple in src/model_qwen4.c). sk_ple_gate: per row (token, stream) of the key [n][hc][D]: kn = rmsnorm(key) * wk[s], qn = rmsnorm(res) * wq[s],
