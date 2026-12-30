@@ -14,9 +14,9 @@ target_link_libraries(sluice_engine_real PUBLIC sluicecore sluice_bridge_vendor 
 
 # the server program: the API of src/server/ with the real engine (docs/runbook/server.md)
 add_executable(sluice-server bridge/server_main.c src/server/server.c src/server/json.c src/server/request.c src/server/api.c src/server/messages.c src/server/prefix.c)
-target_include_directories(sluice-server PRIVATE src src/server bridge)
+target_include_directories(sluice-server PRIVATE src src/server src/download bridge)
 target_compile_options(sluice-server PRIVATE -Wall -Wextra -Wshadow)
-target_link_libraries(sluice-server PRIVATE sluice_engine_real)
+target_link_libraries(sluice-server PRIVATE sluice_engine_real sluice_catalog)
 set_target_properties(sluice-server PROPERTIES INSTALL_RPATH "${CMAKE_BUILD_RPATH}")  # as sluice (CMakeLists.txt)
 install(TARGETS sluice-server RUNTIME DESTINATION bin)
 add_test(NAME doc_flags_server COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/check_doc_flags.py $<TARGET_FILE:sluice-server> ${CMAKE_SOURCE_DIR})

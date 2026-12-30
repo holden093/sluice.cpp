@@ -59,8 +59,21 @@ int endpoint_parse(endpoint *ep, const char *url, char *err, size_t errn) {
         if (url[5] != '/' || unix_path(ep, url + 5)) return fail(err, errn, "unix: needs an absolute path of a socket", url);
         return 0;
     }
+    char norm[64];
+    if (url[0] == ':') {
+        const char *q = url + 1;
+        long port_n = 0;
+        if (!*q) return fail(err, errn, "The port shortcut must be :PORT (1 to 65535)", url);
+        for (; *q; q++) {
+            if (*q < '0' || *q > '9' || port_n > 65535) return fail(err, errn, "The port shortcut must be :PORT (1 to 65535)", url);
+            port_n = port_n * 10 + (*q - '0');
+        }
+        if (port_n < 1 || port_n > 65535) return fail(err, errn, "The URL's port is not between 1 and 65535", url);
+        snprintf(norm, sizeof norm, "http://127.0.0.1:%ld", port_n);
+        url = norm;
+    }
     if (strncmp(url, "http://", 7))
-        return fail(err, errn, "The URL must begin with http:// or unix: (https is not supported)", url);
+        return fail(err, errn, "The URL must begin with http://, :PORT, or unix: (https is not supported)", url);
 
     const char *p = url + 7, *host = p, *end;
     size_t host_len;

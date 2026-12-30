@@ -29,38 +29,46 @@ enum { EXIT_DONE = 0, EXIT_SERVER = 1, EXIT_USAGE = 2, EXIT_CONNECTION = 3, EXIT
 #define MAX_KEY_BYTES 511
 
 static const char usage[] =
-    "usage: sluice-agent [options]               chat on the full screen (needs a terminal)\n"
-    "       sluice-agent --once PROMPT [options]  send PROMPT and write the reply to standard output\n"
-    "       sluice-agent --task TEXT|@FILE [options]  do a task without a terminal: the tool loop, a plain transcript on standard output\n"
+    "Quick start:\n"
+    "  sluice-download qwen4-ud-iq4xs\n"
+    "  sluice-server qwen4-ud-iq4xs --unix\n"
+    "  sluice-agent\n"
+    "\n"
+    "usage: sluice-agent [options]                  chat on the full screen (needs a terminal)\n"
+    "       sluice-agent -p PROMPT [options]        send PROMPT and write the reply to standard output\n"
+    "       sluice-agent --task TEXT|@FILE [options]  do a task without a terminal: the tool loop, plain transcript\n"
     "Talks to a sluice server (or another OpenAI-style server).\n"
-    "  --project DIR         the project folder (default: the current one)\n"
-    "  --mouse               capture mouse wheel, clicks, and drag-to-copy (default on fixed screen)\n"
-    "  --no-mouse            disable mouse capture (default with --main-screen)\n"
-    "  --main-screen         render on the main screen with native scrollback (keeps conversation on exit)\n"
-    "  --theme NAME          dark, light or auto (default: SLUICE_AGENT_THEME, else dark)\n"
-    "  --ascii               ASCII characters only on the screen (automatic without a UTF-8 locale)\n"
-    "  --tool-rounds N       the most rounds of tool calls in one turn (default: SLUICE_AGENT_TOOL_ROUNDS, else 20)\n"
-    "  --approval-delay MS   how long a new approval card ignores the keys (default: SLUICE_AGENT_APPROVAL_DELAY, else 600)\n"
-    "  --command-timeout S   the time limit of a command (default: SLUICE_AGENT_COMMAND_TIMEOUT, else 120)\n"
-    "  --home-read PATH      let commands read this part of your home folder (repeatable; also SLUICE_AGENT_HOME_READ=A:B)\n"
-    "  --url URL             http://HOST[:PORT] or unix:/path; default $XDG_RUNTIME_DIR/sluice/server.sock\n"
-    "  --allow-remote        permit an address outside this machine and the local network (not encrypted)\n"
-    "  --api-key-file FILE   the server's API key, from the first line of FILE (TCP only)\n"
-    "  --model NAME          the model to ask for (default sluice)\n"
-    "  --compact-keep N      turns that /compact keeps as they are (default: SLUICE_AGENT_COMPACT_KEEP, else 2)\n"
-    "  --compact-at PERCENT  offer /compact at this share of the context, 0 never (default: SLUICE_AGENT_COMPACT_AT, else 75)\n"
-    "  --auto-compact-at PERCENT  compact by itself before a request at this share of the context, 0 never\n"
+    "  -C, --project DIR     the project folder (default: the current one)\n"
+    "  -p, --once PROMPT     send one prompt and write the reply to standard output\n"
+    "  -u, --url URL         http://HOST[:PORT], :PORT, or unix:/path; default $XDG_RUNTIME_DIR/sluice/server.sock\n"
+    "      --port N          shorthand for --url http://127.0.0.1:N\n"
+    "  -m, --model NAME      the model to ask for (default sluice)\n"
+    "  -n, --max-tokens N    the longest reply\n"
+    "  -r, --resume [ID]     go on with the latest session of this project, or with the session ID (see /sessions)\n"
+    "      --mouse           capture mouse wheel, clicks, and drag-to-copy (default on fixed screen)\n"
+    "      --no-mouse        disable mouse capture (default with --main-screen)\n"
+    "      --main-screen     render on the main screen with native scrollback (keeps conversation on exit)\n"
+    "      --theme NAME      dark, light or auto (default: SLUICE_AGENT_THEME, else dark)\n"
+    "      --ascii           ASCII characters only on the screen (automatic without a UTF-8 locale)\n"
+    "      --tool-rounds N   the most rounds of tool calls in one turn (default: SLUICE_AGENT_TOOL_ROUNDS, else 20)\n"
+    "      --approval-delay MS  how long a new approval card ignores the keys (default: SLUICE_AGENT_APPROVAL_DELAY, else 600)\n"
+    "      --command-timeout S  the time limit of a command (default: SLUICE_AGENT_COMMAND_TIMEOUT, else 120)\n"
+    "      --home-read PATH  let commands read this part of your home folder (repeatable; also SLUICE_AGENT_HOME_READ=A:B)\n"
+    "      --allow-remote    permit an address outside this machine and the local network (not encrypted)\n"
+    "      --api-key-file FILE  the server's API key, from the first line of FILE (TCP only)\n"
+    "      --compact-keep N  turns that /compact keeps as they are (default: SLUICE_AGENT_COMPACT_KEEP, else 2)\n"
+    "      --compact-at PERCENT  offer /compact at this share of the context, 0 never (default: SLUICE_AGENT_COMPACT_AT, else 75)\n"
+    "      --auto-compact-at PERCENT  compact by itself before a request at this share of the context, 0 never\n"
     "                        (default: SLUICE_AGENT_AUTO_COMPACT_AT, else 80); --compact-at applies only with 0\n"
-    "  --context-tokens N    the context in tokens, 256 to 16000000, if the server does not say (default: SLUICE_AGENT_CONTEXT_TOKENS)\n"
-    "  --persona NAME        gideon (default: SLUICE_AGENT_PERSONA, else gideon) or none: a plain assistant, the safety rules stay\n"
-    "  --resume [ID]         go on with the latest session of this project, or with the session ID (see /sessions)\n"
-    "  --settings FILE       per-model settings (the format of sluice's profiles)\n"
-    "  --prompt FILE         the system prompt (default: MODEL.prompt, else default.prompt, else the built-in one)\n"
-    "  --max-tokens N        the longest reply\n"
-    "  --timeout SECONDS     give up after this long without a byte from the server (default 600)\n"
-    "  --record FILE         with --task: write the run record (JSON) to FILE, a place outside the project\n"
-    "  --task-time-limit S   with --task: end the run after S seconds\n"
-    "  --version             print the version and exit\n"
+    "      --context-tokens N  the context in tokens, 256 to 16000000, if the server does not say (default: SLUICE_AGENT_CONTEXT_TOKENS)\n"
+    "      --persona NAME    gideon (default: SLUICE_AGENT_PERSONA, else gideon) or none: a plain assistant, the safety rules stay\n"
+    "      --settings FILE   per-model settings (the format of sluice's profiles)\n"
+    "      --prompt FILE     the system prompt (default: MODEL.prompt, else default.prompt, else the built-in one)\n"
+    "      --timeout SECONDS give up after this long without a byte from the server (default 600)\n"
+    "      --record FILE     with --task: write the run record (JSON) to FILE, a place outside the project\n"
+    "      --task-time-limit S  with --task: end the run after S seconds\n"
+    "  -h, --help            this text\n"
+    "  -V, --version         print the version and exit\n"
     "With --task nothing that needs approval is approved: an edit and a command outside the allowlist are refused.\n"
     "Exit status: 0 done; 1 the server reported an error, or the output failed; 2 wrong use; 3 no server, or the reply\n"
     "was lost; 4 the reply was cut short; 5 --task reached the limit of tool rounds; 6 --task reached its time limit;\n"
@@ -226,6 +234,7 @@ int main(int argc, char **argv) {
     const char *theme = getenv("SLUICE_AGENT_THEME");
     if (!theme || !*theme) theme = "dark";
     const char *project = ".", *task_arg = NULL, *record = NULL, *runner_approve = NULL;
+    char port_url[64] = "";
     long task_time = 0;
     int home_flag = 0;  // --home-read was given
     for (int i = 1; i < argc; i++) {
@@ -234,7 +243,7 @@ int main(int argc, char **argv) {
             fputs(usage, stdout);
             return EXIT_DONE;
         }
-        if (!strcmp(k, "--version")) {
+        if (!strcmp(k, "--version") || !strcmp(k, "-V")) {
             puts("sluice-agent " SLUICE_VERSION);
             return EXIT_DONE;
         }
@@ -249,8 +258,16 @@ int main(int argc, char **argv) {
             if (run_home_read(argv[i], why, sizeof why)) return wrong(why, "");
             continue;
         }
-        if (!strcmp(k, "--resume")) {  // with an id if one follows
+        if (!strcmp(k, "--resume") || !strcmp(k, "-r")) {  // with an id if one follows
             resume = i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : "";
+            continue;
+        }
+        if (!strcmp(k, "--port")) {
+            if (++i == argc) return wrong("a value is missing after ", k);
+            long pn = 0;
+            if (number(argv[i], 65535, &pn)) return wrong("not a usable port for ", k);
+            snprintf(port_url, sizeof port_url, "http://127.0.0.1:%ld", pn);
+            url = port_url;
             continue;
         }
         if (!strcmp(k, "--compact-keep") || !strcmp(k, "--compact-at") || !strcmp(k, "--context-tokens")) {
@@ -292,26 +309,26 @@ int main(int argc, char **argv) {
             main_screen = 1;
             continue;
         }
-        const char **text = !strcmp(k, "--once")           ? &prompt
-                            : !strcmp(k, "--url")          ? &url
-                            : !strcmp(k, "--api-key-file") ? &key_file
-                            : !strcmp(k, "--model")        ? &model
-                            : !strcmp(k, "--settings")     ? &settings_file
-                            : !strcmp(k, "--prompt")       ? &prompt_file
-                            : !strcmp(k, "--persona")      ? &persona_name
-                            : !strcmp(k, "--project")      ? &project
-                            : !strcmp(k, "--theme")        ? &theme
-                            : !strcmp(k, "--approval-delay") ? &delay_text
-                            : !strcmp(k, "--task")         ? &task_arg
-                            : !strcmp(k, "--record")       ? &record
-                            : !strcmp(k, "--runner-approve") ? &runner_approve  // for the evaluation runner only: not in --help
-                                                           : NULL;
-        long *count = !strcmp(k, "--max-tokens")    ? &max_tokens
-                      : !strcmp(k, "--timeout")     ? &timeout
-                      : !strcmp(k, "--tool-rounds") ? &tool_rounds
-                      : !strcmp(k, "--command-timeout") ? &seconds
-                      : !strcmp(k, "--task-time-limit") ? &task_time
-                                                    : NULL;
+        const char **text = (!strcmp(k, "--once") || !strcmp(k, "-p"))    ? &prompt
+                            : (!strcmp(k, "--url") || !strcmp(k, "-u"))    ? &url
+                            : !strcmp(k, "--api-key-file")                 ? &key_file
+                            : (!strcmp(k, "--model") || !strcmp(k, "-m"))  ? &model
+                            : !strcmp(k, "--settings")                     ? &settings_file
+                            : !strcmp(k, "--prompt")                       ? &prompt_file
+                            : !strcmp(k, "--persona")                      ? &persona_name
+                            : (!strcmp(k, "--project") || !strcmp(k, "-C")) ? &project
+                            : !strcmp(k, "--theme")                        ? &theme
+                            : !strcmp(k, "--approval-delay")               ? &delay_text
+                            : !strcmp(k, "--task")                         ? &task_arg
+                            : !strcmp(k, "--record")                       ? &record
+                            : !strcmp(k, "--runner-approve")               ? &runner_approve  // for the evaluation runner only: not in --help
+                                                                           : NULL;
+        long *count = (!strcmp(k, "--max-tokens") || !strcmp(k, "-n")) ? &max_tokens
+                      : !strcmp(k, "--timeout")                        ? &timeout
+                      : !strcmp(k, "--tool-rounds")                    ? &tool_rounds
+                      : !strcmp(k, "--command-timeout")                ? &seconds
+                      : !strcmp(k, "--task-time-limit")                ? &task_time
+                                                                       : NULL;
         if (!text && !count) return wrong("unknown option ", k);
         if (++i == argc) return wrong("a value is missing after ", k);
         if (text) *text = argv[i];

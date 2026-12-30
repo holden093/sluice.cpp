@@ -659,6 +659,8 @@ def main():
         s = start("--main-screen")
         s.sees("Gideon")
         check(b"\x1b[?1000h" not in s.out and b"\x1b[?1049h" not in s.out, "--main-screen leaves mouse and alt-screen off")
+        s.send("stub:slow=200,1\r")  # fill scrollback so total_rows > pane_height
+        s.sees("t199")
         s.send("\x0b")  # Ctrl+K opens status drawer in alt-screen modal view
         s.sees("Server status")
         s.send("\x1b[6~")  # PgDn scrolls drawer (modal_top) without clearing chat follow
