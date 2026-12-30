@@ -17,7 +17,7 @@ All measurements come from one laptop unless noted otherwise.
 
 Measured on AC power with `--cache-mib 12288`, depth-1 drafting on (the default), BF16 n-gram table, greedy sampling, and a warm expert cache on a 1,314-token prompt with 64 generated tokens. The first block is 23 December 2026 (quiet desktop, 2 sessions of 10 and 3 runs). The second block is 30 December 2026 (3 alternating runs per file, desktop app drawing 54.0 to 103.8 CPU seconds per minute from other programs, cold n-gram rows during the prompt because `--warm-tokens 64` warms only the expert cache):
 
-| Model file | 23 Dec prefill / gen (quiet) | 30 Dec prefill (desktop drawing) | 30 Dec gen / accept / peak RSS |
+| Model file | 23 Dec prefill / gen tok/s (quiet) | 30 Dec prefill (desktop drawing) | 30 Dec gen / accept / peak RSS |
 |---|---|---|---|
 | Unsloth UD-IQ4_XS (BF16) | 573 (555–577) / 22.8 (22.0–23.1) | 387 (342–451) tok/s | 22.5 (21.1–22.6) / 77.1% / 16.34 GiB |
 | DASLab IQ3_S (BF16) | 604 (585–606) / 22.2 (21.5–22.3) | 452 (386–480) tok/s | 22.1 (21.3–22.4) / 77.1% / 16.36 GiB |
@@ -61,7 +61,7 @@ One number is older: Unsloth UD-IQ4_XS reads 8,192 tokens at 423 tok/s (416 to 4
 - Depth-1 drafting (`--draft-max 1`, on by default) runs the MTP head on the GPU and adds about 0.7 to 0.9 GiB of peak RSS (63 MiB rollback snapshots plus activations). In a single-run snapshot at `--cache-mib 8192` (256 tokens, 15 December 2026), it raised generation from 18.4 to 20.3 tok/s on Unsloth UD-IQ4_XS (73% accepted), 19.3 to 23.9 tok/s on DASLab IQ3_S (87% accepted), and 12.4 to 15.0 tok/s on antirez Q4_K (79% accepted).
 - On the CPU (`--cpu`), Unsloth UD-IQ4_XS runs at 33 to 36 tok/s prefill and 9 to 12 tok/s generation across 1.3K to 20K context. The CPU-only Q8_0 and UD-Q8_K_XL files generate at about 6 tok/s.
 
-Teacher-forced quality measured on `sluice` GPU (30 December 2026) against `sluice --cpu` `Q8_0` (32 seed + 128 forced prose tokens and 32 seed + 128 forced code tokens; exact fp64 KL `sum p * log(p / q)` in nats, lower is closer to `Q8_0`; small 256-token sample):
+Teacher-forced quality measured on `sluice` GPU (30 December 2026) against `sluice --cpu` `Q8_0` (32 seed + 128 forced prose tokens and 32 seed + 128 forced code tokens; exact fp64 KL `sum p * log(p / q)` in nats, lower is closer to `Q8_0`; small 256-token sample, where a single prose outlier of `max 3.187` lifts `DASLab IQ3_S`'s mean `0.1295` well above its median `0.0524`):
 
 | Model file and table | Prose mean / med / max KL, top-1 | Code mean / med / max KL, top-1 | Combined KL, top-1 |
 |---|---|---|---|
@@ -126,9 +126,9 @@ Key startup and desktop numbers (`--cache-mib 8192`):
 
 ## Where the time goes (one generated token)
 
-Profiled on Qwen3.6-35B-A3B (`--cache-mib 8192`, `SLUICE_GPU_PROFILE=1`, warm cache, 65 generated tokens). GB/s is tensor bytes read divided by kernel time.
+Profiled on Qwen3.6-35B-A3B (`--cache-mib 8192`, `SLUICE_GPU_PROFILE=1`, warm cache, 65 generated tokens). Per-stage GB/s figures are in [the December 2026 archive](history/2026-12-results/results.md).
 
-| Stage | MiB/tok | 1.3K ms (GB/s) | 8K ms (GB/s) | 32K ms (GB/s) | 131K ms (GB/s) |
+| Stage | MiB/tok | 1.3K ms | 8K ms | 32K ms | 131K ms |
 |---|---|---|---|---|---|
 | DeltaNet / Output head / Routed experts | 1,035 / 398 / 465 | 10.95 / 4.80 / 7.41 | 12.11 / 5.06 / 8.40 | 12.06 / 4.98 / 8.36 | 11.67 / 4.89 / 7.92 |
 | Attention matrices / Shared + router | 304 / 212 | 3.05 / 3.68 | 3.23 / 4.34 | 3.09 / 4.17 | 3.12 / 4.11 |
