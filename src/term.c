@@ -177,8 +177,16 @@ void term_restore(void) {
     err_replay();
 }
 
+static _Atomic(void (*)(void)) g_fatal_hook;
+
+void term_set_fatal_hook(void (*fn)(void)) {
+    atomic_store_explicit(&g_fatal_hook, fn, memory_order_release);
+}
+
 static void on_fatal(int sig) {
     term_restore();
+    void (*hook)(void) = atomic_load_explicit(&g_fatal_hook, memory_order_acquire);
+    if (hook) hook();
     signal(sig, SIG_DFL);
     raise(sig);
 }

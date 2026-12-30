@@ -40,14 +40,14 @@ if(NOT SLUICE_PACKAGE)
         SLUICE_AGENT_MODELS_DIR="${CMAKE_SOURCE_DIR}/src/agent/models")
 endif()
 
-add_library(sluice_agent_core STATIC src/agent/sse.c src/agent/endpoint.c src/agent/client.c src/agent/request.c
+add_library(sluice_agent_core STATIC src/agent/sse.c src/agent/endpoint.c src/agent/client.c src/agent/autostart.c src/agent/request.c
     src/agent/diff.c src/agent/edit.c
     src/agent/command.c src/agent/run.c src/agent/prompt.c ${CMAKE_CURRENT_BINARY_DIR}/agent_default_prompt.c
     src/agent/session.c src/agent/history.c src/agent/compact.c src/agent/status.c
     src/agent/complete.c src/agent/screen.c src/agent/toolrun.c src/agent/task.c)
 target_include_directories(sluice_agent_core PUBLIC src/agent)
 target_compile_options(sluice_agent_core PRIVATE -Wall -Wextra -Wshadow)
-target_link_libraries(sluice_agent_core PUBLIC sluice_agent_reused ${_agent_vendor})
+target_link_libraries(sluice_agent_core PUBLIC sluice_agent_reused sluice_catalog ${_agent_vendor})
 
 add_executable(sluice-agent src/agent/main.c src/agent/ui.c)
 set_source_files_properties(src/agent/main.c PROPERTIES COMPILE_DEFINITIONS SLUICE_VERSION="${PROJECT_VERSION}")  # what --version prints
@@ -130,6 +130,10 @@ if(SLUICE_AGENT_PYTHON)
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_client_work
         ${CMAKE_SOURCE_DIR}/src/agent/models)
     set_tests_properties(agent_client PROPERTIES TIMEOUT 120)
+    # transparent auto-start and clean Ctrl-C / shutdown
+    add_test(NAME agent_autostart COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_autostart.py
+        $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_autostart_work)
+    set_tests_properties(agent_autostart PROPERTIES TIMEOUT 120)
     # the chat screen under a pseudo-terminal
     add_test(NAME agent_ui COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_ui.py $<TARGET_FILE:sluice-agent>
         $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_ui_work)
@@ -196,7 +200,7 @@ if(SLUICE_AGENT_PYTHON)
         set_tests_properties(agent_mux_${_mux} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endforeach()
 else()
-    foreach(_t agent_client agent_ui agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen)
+    foreach(_t agent_client agent_autostart agent_ui agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen)
         add_test(NAME ${_t} COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: python3 was not found when cmake ran")
         set_tests_properties(${_t} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
     endforeach()
@@ -242,7 +246,7 @@ add_test(NAME agent_isolation COMMAND ${CMAKE_COMMAND} -DBUILD=${CMAKE_BINARY_DI
 set_tests_properties(agent_isolation PROPERTIES TIMEOUT 60)
 
 # Every test of the agent gets the isolated folders. A new test is added to this list; test_isolation.cmake fails if one is missing.
-foreach(_t agent_unit agent_edit agent_grant agent_screen agent_ux agent_command agent_fuzz_replay_client agent_client agent_ui
+foreach(_t agent_unit agent_edit agent_grant agent_screen agent_ux agent_command agent_fuzz_replay_client agent_client agent_autostart agent_ui
         agent_tools agent_gate agent_prompt agent_session agent_compact agent_autocompact agent_status agent_persona agent_tasks_selftest agent_tasks_standin agent_task agent_doc_flags agent_runbook_flags agent_cmd agent_mux_tmux agent_mux_screen agent_nopython agent_install agent_version agent_isolation)
     set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT HOME=${_agent_home} XDG_CONFIG_HOME=${_agent_xdg} XDG_STATE_HOME=${_agent_state})
     if(NOT _t STREQUAL agent_isolation)

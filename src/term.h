@@ -20,8 +20,10 @@ int term_cpw(uint32_t cp);               // display width of a code point: 0, 1 
 typedef struct { int last_emoji, joined; } term_wstate; // start every logical line as {0, 0}
 int term_cell_width(uint32_t cp, term_wstate *st); // the width of the next code point of a line, with the emoji-cluster rule of the editor (a ZWJ joins two emoji into one cell pair)
 
-// Self-pipe, signal handlers (fatal: restore, then re-raise; SIGINT and SIGWINCH: flag plus a byte in the pipe the prompt polls) and atexit(term_restore).
+// Self-pipe, signal handlers (fatal: restore, optional fatal hook, then re-raise; SIGINT and SIGWINCH: flag plus a byte in the pipe the prompt polls) and atexit(term_restore).
 void term_init(void);
+// Optional async-signal-safe cleanup callback run by the fatal-signal handler after term_restore() and before re-raising. Passing NULL clears it.
+void term_set_fatal_hook(void (*fn)(void));
 // Idle callbacks (E5.2): after `seconds` without input while no turn is running (term_idle_busy), on_idle(ctx) is called once, from the wait for input; the first input
 // byte after it calls on_active(ctx) once (before the byte is handled), so work that takes a moment (regrowing the expert cache) overlaps the typing. seconds 0: off.
 void term_idle_set(double seconds, void (*on_idle)(void *), void (*on_active)(void *), void *ctx);

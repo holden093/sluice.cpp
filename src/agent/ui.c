@@ -86,6 +86,7 @@ typedef struct {
     char state_text[48], thinking_default[40];
     int drawer;                    // the status drawer is open
     int drag_down, drag_moved;
+    long long last_ctrl_c_ms;
     char toast[64];
     long long toast_until_ms;
     long long quiet_ms;            // without a key or a reply for this long, the status is asked for less often
@@ -1508,14 +1509,19 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
         search_start(u);
         break;
     case TK_CTRL_C:
-        if (u->streaming)
+        if (u->streaming) {
             stop_reply(u);
-        else if (u->len) {
+        } else if (u->len) {
             undo_push(u);
             u->undo_typing = 0;
             u->last_was_kill = 0;
             erase(u, 0, u->len);
             ac_clear(u);
+            u->last_ctrl_c_ms = now_ms();
+            snprintf(u->toast, sizeof u->toast, "Press Ctrl-C again to exit");
+            u->toast_until_ms = u->last_ctrl_c_ms + 1000;
+        } else {
+            u->quit = 1;
         }
         break;
     case TK_CTRL_D:  // as in a shell: leaves from an empty line, when nothing is running
@@ -2946,7 +2952,18 @@ int ui_run(const ui_config *cfg) {
         status_tick(&u);
         if (term_int) {
             term_int = 0;
-            erase(&u, 0, u.len);
+            if (u.len) {
+                undo_push(&u);
+                u.undo_typing = 0;
+                u.last_was_kill = 0;
+                erase(&u, 0, u.len);
+                ac_clear(&u);
+                u.last_ctrl_c_ms = now_ms();
+                snprintf(u.toast, sizeof u.toast, "Press Ctrl-C again to exit");
+                u.toast_until_ms = u.last_ctrl_c_ms + 1000;
+            } else {
+                u.quit = 1;
+            }
             u.dirty = 1;
         }
         if (term_winch) {

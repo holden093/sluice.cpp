@@ -92,6 +92,12 @@ endif()
 add_test(NAME m2_server_config COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/engine_real/test_server_config.py $<TARGET_FILE:sluice-server> $<TARGET_FILE:make_synth> ${CMAKE_BINARY_DIR}/m2_server_config_work)
 set_tests_properties(m2_server_config PROPERTIES TIMEOUT 600)
 
+if(TARGET sluice-agent)
+    add_test(NAME m2_agent_autostart COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/engine_real/test_agent_autostart.py $<TARGET_FILE:sluice-agent> $<TARGET_FILE:sluice-server> $<TARGET_FILE:make_synth> ${CMAKE_BINARY_DIR}/m2_agent_autostart_work)
+    set_tests_properties(m2_agent_autostart PROPERTIES TIMEOUT 600
+        ENVIRONMENT "HOME=${_agent_home};XDG_CONFIG_HOME=${_agent_xdg};XDG_STATE_HOME=${_agent_state}")
+endif()
+
 # M2p-d: the parameters that the command line gives model_load, field by field (main.c open_model)
 add_test(NAME m2_cli_params COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_cli_params.py $<TARGET_FILE:sluice> $<TARGET_FILE:make_synth> ${CMAKE_BINARY_DIR}/m2_cli_params_work)
 set_tests_properties(m2_cli_params PROPERTIES TIMEOUT 3000)

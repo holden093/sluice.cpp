@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "autostart.h"
 #include "client.h"
 #include "command.h"
 #include "cpu_check.h"
@@ -31,18 +32,50 @@ enum { EXIT_DONE = 0, EXIT_SERVER = 1, EXIT_USAGE = 2, EXIT_CONNECTION = 3, EXIT
 static const char usage[] =
     "Quick start:\n"
     "  sluice-download qwen4-xe2-q4-d8\n"
-    "  sluice-server qwen4-xe2-q4-d8 --unix\n"
-    "  sluice-agent\n"
+    "  sluice-agent                                   # auto-starts sluice-server if none is running\n"
     "\n"
-    "usage: sluice-agent [options]                  chat on the full screen (needs a terminal)\n"
+    "usage: sluice-agent [MODEL] [options]          chat on the full screen (needs a terminal)\n"
     "       sluice-agent -p PROMPT [options]        send PROMPT and write the reply to standard output\n"
     "       sluice-agent --task TEXT|@FILE [options]  do a task without a terminal: the tool loop, plain transcript\n"
-    "Talks to a sluice server (or another OpenAI-style server).\n"
+    "Connects to --url, an already running $XDG_RUNTIME_DIR/sluice/server.sock, or auto-starts a private sluice-server\n"
+    "using config.json and stops it on exit.\n"
     "  -C, --project DIR     the project folder (default: the current one)\n"
     "  -p, --once PROMPT     send one prompt and write the reply to standard output\n"
-    "  -u, --url URL         http://HOST[:PORT], :PORT, or unix:/path; default $XDG_RUNTIME_DIR/sluice/server.sock\n"
-    "      --port N          shorthand for --url http://127.0.0.1:N\n"
-    "  -m, --model NAME      the model to ask for (default sluice)\n"
+    "  -u, --url URL         http://HOST[:PORT], :PORT, or unix:/path; disables auto-start\n"
+    "      --port N          shorthand for --url http://127.0.0.1:N (disables auto-start)\n"
+    "      --config FILE     config.json for auto-started server (default: $SLUICE_CONFIG_FILE, then ~/.config/sluice/config.json)\n"
+    "      --no-config       ignore config.json when auto-starting\n"
+    "  -m, --model NAME      model to ask for (or catalog name / .sluice path when auto-starting)\n"
+    "  -P, --preset NAME     preset for auto-started server\n"
+    "  -c, --ctx-size N      context size in tokens (forwarded to auto-started server)\n"
+    "  -b, --batch-size N    prompt batch size (forwarded)\n"
+    "  -t, --threads N       CPU pool threads (forwarded)\n"
+    "      --cpus LIST|all   CPUs for the worker pool (forwarded)\n"
+    "      --no-pin          do not pin worker threads (forwarded)\n"
+    "      --cpu             decode on the CPU (forwarded)\n"
+    "      --gpu             decode on the GPU (forwarded)\n"
+    "      --cache-mib N     MiB of the routed expert cache (forwarded)\n"
+    "      --draft-max N     speculative decoding draft length (forwarded)\n"
+    "      --draft-model FILE  companion GGUF draft head (forwarded)\n"
+    "      --ngram-table FILE  Qwen4 n-gram table file (forwarded)\n"
+    "      --temp F          default temperature (forwarded)\n"
+    "      --top-p F         default top-p (forwarded)\n"
+    "      --top-k N         default top-k (forwarded)\n"
+    "      --min-p F         default min-p (forwarded)\n"
+    "      --presence-penalty F  default presence penalty (forwarded)\n"
+    "      --think on|off    default thinking mode (forwarded)\n"
+    "      --effort LEVEL    default reasoning effort (forwarded)\n"
+    "      --lora PATH[:SCALE]  apply a GGUF LoRA adapter (repeatable; forwarded)\n"
+    "      --steer FILE      activation steering vector (forwarded)\n"
+    "      --steer-scale F   default steering strength (forwarded)\n"
+    "      --steer-mode M    steering mode: add or project (forwarded)\n"
+    "      --steer-layers A-B  steering layer range (forwarded)\n"
+    "      --mem-target-gib N  memory governor target GiB (forwarded)\n"
+    "      --idle-release S  expert cache idle release seconds (forwarded)\n"
+    "      --idle-floor-mib N  cache floor while idle-released (forwarded)\n"
+    "      --grow-background on|off  background cache growth (forwarded)\n"
+    "      --preload-hot on|off  hot-list cache preload (forwarded)\n"
+    "      --restore-points-mib N  MiB for conversation restore points (forwarded)\n"
     "  -n, --max-tokens N    the longest reply\n"
     "  -r, --resume [ID]     go on with the latest session of this project, or with the session ID (see /sessions)\n"
     "      --mouse           capture mouse wheel, clicks, and drag-to-copy (default on fixed screen)\n"
@@ -237,25 +270,56 @@ int main(int argc, char **argv) {
     char port_url[64] = "";
     long task_time = 0;
     int home_flag = 0;  // --home-read was given
+    int model_flag = 0;
+    const char *positional_model = NULL;
+    agent_engine_flags ef = {0};
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i];
         if (!strcmp(k, "--help") || !strcmp(k, "-h")) {
             fputs(usage, stdout);
+            agent_engine_flags_free(&ef);
             return EXIT_DONE;
         }
         if (!strcmp(k, "--version") || !strcmp(k, "-V")) {
             puts("sluice-agent " SLUICE_VERSION);
+            agent_engine_flags_free(&ef);
             return EXIT_DONE;
         }
         if (!strcmp(k, "--allow-remote")) {
             allow_remote = 1;
             continue;
         }
+        if (!strcmp(k, "--no-config")) {
+            ef.no_config = 1;
+            continue;
+        }
+        if (!strcmp(k, "--no-pin")) {
+            ef.no_pin = 1;
+            continue;
+        }
+        if (!strcmp(k, "--cpu")) {
+            ef.cpu = 1;
+            ef.gpu = 0;
+            continue;
+        }
+        if (!strcmp(k, "--gpu")) {
+            ef.gpu = 1;
+            ef.cpu = 0;
+            continue;
+        }
+        if (!strcmp(k, "--lora")) {
+            if (++i == argc) { agent_engine_flags_free(&ef); return wrong("a value is missing after ", k); }
+            const char **nl = realloc(ef.lora, (ef.n_lora + 1) * sizeof *nl);
+            if (!nl) { agent_engine_flags_free(&ef); return wrong("memory is short", ""); }
+            ef.lora = nl;
+            ef.lora[ef.n_lora++] = argv[i];
+            continue;
+        }
         if (!strcmp(k, "--home-read")) {  // may be given more than once
-            if (++i == argc) return wrong("a value is missing after ", k);
+            if (++i == argc) { agent_engine_flags_free(&ef); return wrong("a value is missing after ", k); }
             char why[600];
             home_flag = 1;
-            if (run_home_read(argv[i], why, sizeof why)) return wrong(why, "");
+            if (run_home_read(argv[i], why, sizeof why)) { agent_engine_flags_free(&ef); return wrong(why, ""); }
             continue;
         }
         if (!strcmp(k, "--resume") || !strcmp(k, "-r")) {  // with an id if one follows
@@ -263,33 +327,38 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strcmp(k, "--port")) {
-            if (++i == argc) return wrong("a value is missing after ", k);
+            if (++i == argc) { agent_engine_flags_free(&ef); return wrong("a value is missing after ", k); }
             long pn = 0;
-            if (number(argv[i], 65535, &pn)) return wrong("not a usable port for ", k);
+            if (number(argv[i], 65535, &pn)) { agent_engine_flags_free(&ef); return wrong("not a usable port for ", k); }
             snprintf(port_url, sizeof port_url, "http://127.0.0.1:%ld", pn);
             url = port_url;
             continue;
         }
         if (!strcmp(k, "--compact-keep") || !strcmp(k, "--compact-at") || !strcmp(k, "--context-tokens")) {
             const int keep = !strcmp(k, "--compact-keep"), at = !strcmp(k, "--compact-at");
-            if (++i == argc) return wrong("a value is missing after ", k);
+            if (++i == argc) { agent_engine_flags_free(&ef); return wrong("a value is missing after ", k); }
             if (at && !strcmp(argv[i], "0")) {  // 0 is allowed here: never offer
                 compact_at = 0;
                 at_env = NULL;
                 continue;
             }
             if (number(argv[i], keep ? COMPACT_KEEP_MAX : at ? 99 : COMPACT_CONTEXT_MAX, keep ? &compact_keep : at ? &compact_at : &context_tokens) ||
-                (!keep && !at && !compact_context_ok(context_tokens)))
+                (!keep && !at && !compact_context_ok(context_tokens))) {
+                agent_engine_flags_free(&ef);
                 return wrong("not a usable number for ", k);
+            }
             if (keep) keep_env = NULL;
             else if (at) at_env = NULL;
             else context_env = NULL;
             continue;
         }
         if (!strcmp(k, "--auto-compact-at")) {
-            if (++i == argc) return wrong("a value is missing after ", k);
+            if (++i == argc) { agent_engine_flags_free(&ef); return wrong("a value is missing after ", k); }
             auto_at = 0;  // "0" is allowed: never
-            if (strcmp(argv[i], "0") && number(argv[i], 99, &auto_at)) return wrong("not a usable number for ", k);
+            if (strcmp(argv[i], "0") && number(argv[i], 99, &auto_at)) {
+                agent_engine_flags_free(&ef);
+                return wrong("not a usable number for ", k);
+            }
             auto_env = NULL;
             continue;
         }
@@ -309,6 +378,12 @@ int main(int argc, char **argv) {
             main_screen = 1;
             continue;
         }
+        if (k[0] != '-') {
+            if (positional_model) { agent_engine_flags_free(&ef); return wrong("unexpected extra argument ", k); }
+            if (model_flag) { agent_engine_flags_free(&ef); return wrong("cannot give both a positional model and --model/-m: ", k); }
+            positional_model = k;
+            continue;
+        }
         const char **text = (!strcmp(k, "--once") || !strcmp(k, "-p"))    ? &prompt
                             : (!strcmp(k, "--url") || !strcmp(k, "-u"))    ? &url
                             : !strcmp(k, "--api-key-file")                 ? &key_file
@@ -322,6 +397,33 @@ int main(int argc, char **argv) {
                             : !strcmp(k, "--task")                         ? &task_arg
                             : !strcmp(k, "--record")                       ? &record
                             : !strcmp(k, "--runner-approve")               ? &runner_approve  // for the evaluation runner only: not in --help
+                            : !strcmp(k, "--config")                       ? &ef.config_path
+                            : (!strcmp(k, "--ctx-size") || !strcmp(k, "-c")) ? &ef.ctx_size
+                            : (!strcmp(k, "--batch-size") || !strcmp(k, "-b")) ? &ef.batch_size
+                            : (!strcmp(k, "--threads") || !strcmp(k, "-t")) ? &ef.threads
+                            : !strcmp(k, "--cpus")                         ? &ef.cpus
+                            : !strcmp(k, "--cache-mib")                    ? &ef.cache_mib
+                            : !strcmp(k, "--draft-max")                    ? &ef.draft_max
+                            : !strcmp(k, "--draft-model")                  ? &ef.draft_model
+                            : !strcmp(k, "--ngram-table")                  ? &ef.ngram_table
+                            : (!strcmp(k, "--preset") || !strcmp(k, "-P")) ? &ef.preset
+                            : !strcmp(k, "--temp")                         ? &ef.temp
+                            : !strcmp(k, "--top-p")                        ? &ef.top_p
+                            : !strcmp(k, "--top-k")                        ? &ef.top_k
+                            : !strcmp(k, "--min-p")                        ? &ef.min_p
+                            : !strcmp(k, "--presence-penalty")             ? &ef.presence_penalty
+                            : !strcmp(k, "--think")                        ? &ef.think
+                            : !strcmp(k, "--effort")                       ? &ef.effort
+                            : !strcmp(k, "--steer")                        ? &ef.steer
+                            : !strcmp(k, "--steer-scale")                  ? &ef.steer_scale
+                            : !strcmp(k, "--steer-mode")                   ? &ef.steer_mode
+                            : !strcmp(k, "--steer-layers")                 ? &ef.steer_layers
+                            : !strcmp(k, "--mem-target-gib")               ? &ef.mem_target_gib
+                            : !strcmp(k, "--idle-release")                 ? &ef.idle_release
+                            : !strcmp(k, "--idle-floor-mib")               ? &ef.idle_floor_mib
+                            : !strcmp(k, "--grow-background")              ? &ef.grow_background
+                            : !strcmp(k, "--preload-hot")                  ? &ef.preload_hot
+                            : !strcmp(k, "--restore-points-mib")           ? &ef.restore_points_mib
                                                                            : NULL;
         long *count = (!strcmp(k, "--max-tokens") || !strcmp(k, "-n")) ? &max_tokens
                       : !strcmp(k, "--timeout")                        ? &timeout
@@ -329,15 +431,52 @@ int main(int argc, char **argv) {
                       : !strcmp(k, "--command-timeout")                ? &seconds
                       : !strcmp(k, "--task-time-limit")                ? &task_time
                                                                        : NULL;
-        if (!text && !count) return wrong("unknown option ", k);
-        if (++i == argc) return wrong("a value is missing after ", k);
-        if (text) *text = argv[i];
+        if (!text && !count) { agent_engine_flags_free(&ef); return wrong("unknown option ", k); }
+        if (++i == argc) { agent_engine_flags_free(&ef); return wrong("a value is missing after ", k); }
+        if (text) {
+            if (text == &model) {
+                if (positional_model) { agent_engine_flags_free(&ef); return wrong("cannot give both a positional model and --model/-m: ", argv[i]); }
+                model_flag = 1;
+                ef.model = argv[i];
+                ef.model_explicit = 1;
+            }
+            *text = argv[i];
+        }
         if (count && number(argv[i], count == &timeout || count == &task_time ? 86400 : count == &tool_rounds ? TOOL_ROUNDS_MAX
                                                        : count == &seconds   ? COMMAND_SECONDS_MAX
-                                                                             : 1000000000, count))
+                                                                             : 1000000000, count)) {
+            agent_engine_flags_free(&ef);
             return wrong("not a usable number for ", k);
+        }
         if (count == &tool_rounds) rounds_env = NULL;  // the option wins
         if (count == &seconds) seconds_env = NULL;
+    }
+    if (positional_model) {
+        ef.model = positional_model;
+        ef.model_explicit = 1;
+    }
+    if (ef.config_path && ef.no_config) {
+        agent_engine_flags_free(&ef);
+        return wrong("--config and --no-config exclude each other", "");
+    }
+    if (ef.think && strcmp(ef.think, "on") && strcmp(ef.think, "off")) {
+        const char *bad = ef.think;
+        agent_engine_flags_free(&ef);
+        return wrong("--think takes on or off, not ", bad);
+    }
+    if (ef.grow_background && strcmp(ef.grow_background, "on") && strcmp(ef.grow_background, "off")) {
+        const char *bad = ef.grow_background;
+        agent_engine_flags_free(&ef);
+        return wrong("--grow-background takes on or off, not ", bad);
+    }
+    if (ef.preload_hot && strcmp(ef.preload_hot, "on") && strcmp(ef.preload_hot, "off")) {
+        const char *bad = ef.preload_hot;
+        agent_engine_flags_free(&ef);
+        return wrong("--preload-hot takes on or off, not ", bad);
+    }
+    if (ef.effort && !*ef.effort) {
+        agent_engine_flags_free(&ef);
+        return wrong("--effort requires a non-empty level name", "");
     }
     if (seconds_env && *seconds_env && number(seconds_env, COMMAND_SECONDS_MAX, &seconds))
         return wrong("not a usable number in SLUICE_AGENT_COMMAND_TIMEOUT: ", seconds_env);
@@ -403,20 +542,34 @@ int main(int argc, char **argv) {
     }
 
     endpoint ep;
-    char err[600], key[MAX_KEY_BYTES + 3];
-    if (endpoint_parse(&ep, url, err, sizeof err)) return wrong(err, "");
-    if (ep.remote && !allow_remote)
-        return wrong("this is a remote address (not this machine or the local network). The prompt would leave your "
-                     "network unencrypted; add --allow-remote if you want that: ", url);
+    agent_server srv = {0};
+    char err[2560], key[MAX_KEY_BYTES + 3];
+    if (url && *url) {
+        if (endpoint_parse(&ep, url, err, sizeof err)) {
+            agent_engine_flags_free(&ef);
+            return wrong(err, "");
+        }
+        if (ep.remote && !allow_remote) {
+            agent_engine_flags_free(&ef);
+            return wrong("this is a remote address (not this machine or the local network). The prompt would leave your "
+                         "network unencrypted; add --allow-remote if you want that: ", url);
+        }
+    }
     int bad_key = key_file ? read_key(key_file, key) : 0;
-    if (bad_key)
+    if (bad_key) {
+        agent_engine_flags_free(&ef);
         return wrong(bad_key == -2 ? "the API key is longer than 511 bytes, in " : "cannot read an API key from ", key_file);
+    }
     settings st = {0};
-    if (settings_file && agent_settings_load(settings_file, &st, err, sizeof err)) return wrong(err, "");
+    if (settings_file && agent_settings_load(settings_file, &st, err, sizeof err)) {
+        agent_engine_flags_free(&ef);
+        return wrong(err, "");
+    }
     // the chat screen always sends a prompt; --once only one that is named (it offers no tools to talk about)
     char *system = NULL, prompt_note[400] = "";
     if ((!prompt || prompt_file) && agent_prompt_load(model, prompt_file, &system, prompt_note, sizeof prompt_note, err, sizeof err)) {
         settings_free(&st);
+        agent_engine_flags_free(&ef);
         return wrong(err, "");
     }
     if (system) {  // the safety rules, and after them the persona
@@ -424,57 +577,99 @@ int main(int argc, char **argv) {
         free(system);
         if (!(system = whole)) {
             settings_free(&st);
+            agent_engine_flags_free(&ef);
             return wrong("memory is short", "");
         }
     }
-    signal(SIGPIPE, SIG_IGN);
+    // Validate task paths / prompt UTF-8 before auto-starting a server.
+    char *once_body = NULL;
+    char *task_text = NULL;
+    allowlist *task_rules = NULL;
     if (task_arg) {
-        char *text = NULL;
         if (task_arg[0] == '@') {  // the task's own file, read from where the program was started, not from the project
             FILE *f = fopen(task_arg + 1, "r");
-            text = f ? calloc(1, MAX_ARGUMENT_BYTES + 1) : NULL;
-            const size_t got = text ? fread(text, 1, MAX_ARGUMENT_BYTES, f) : 0;
+            task_text = f ? calloc(1, MAX_ARGUMENT_BYTES + 1) : NULL;
+            const size_t got = task_text ? fread(task_text, 1, MAX_ARGUMENT_BYTES, f) : 0;
             if (f) fclose(f);
-            if (!text || !got) {
-                free(text);
+            if (!task_text || !got) {
+                free(task_text);
                 free(system);
                 settings_free(&st);
+                agent_engine_flags_free(&ef);
                 return wrong("cannot read a task from ", task_arg + 1);
             }
-        } else if (!(text = strdup(task_arg)) || !*text) {
-            free(text);
+        } else if (!(task_text = strdup(task_arg)) || !*task_text) {
+            free(task_text);
             free(system);
             settings_free(&st);
+            agent_engine_flags_free(&ef);
             return wrong("the task is empty", "");
         }
         if (agent_project_set(project, err, sizeof err) || (policy != TASK_NEVER && task_runner_copy_check(agent_project(), err, sizeof err)) ||
             (record && task_record_path_check(record, agent_project(), err, sizeof err))) {
-            free(text);
+            free(task_text);
             free(system);
             settings_free(&st);
+            agent_engine_flags_free(&ef);
             return wrong(err, "");
         }
         *err = 0;
-        allowlist *rules = allowlist_load(err, sizeof err);
-        if (!rules) {
-            free(text);
+        task_rules = allowlist_load(err, sizeof err);
+        if (!task_rules) {
+            free(task_text);
             free(system);
             settings_free(&st);
+            agent_engine_flags_free(&ef);
             return wrong(err, "");
         }
+    } else if (prompt) {
+        const chat_message ask = {.role = "user", .content = (char *)prompt};  // only read
+        once_body = agent_chat_json(&st, model, system, &ask, 1, NULL, max_tokens);
+        if (!once_body) {
+            free(system);
+            settings_free(&st);
+            agent_engine_flags_free(&ef);
+            return wrong("the prompt or the model name is not valid UTF-8", "");
+        }
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    if (!(url && *url)) {
+        const int arc = agent_server_ensure(&srv, NULL, &ef, &interrupted, err, sizeof err);
+        if (arc != 0) {
+            allowlist_free(task_rules);
+            free(task_text);
+            free(once_body);
+            free(system);
+            settings_free(&st);
+            agent_engine_flags_free(&ef);
+            if (arc == -2) {
+                complain("cancelled");
+                return EXIT_INTERRUPTED;
+            }
+            complain(err);
+            return EXIT_CONNECTION;
+        }
+        ep = srv.ep;
+    }
+    agent_engine_flags_free(&ef);
+
+    if (task_arg) {
         if (ep.remote) fprintf(stderr, "[REMOTE %s:%d] The connection is not encrypted.\n", ep.host, ep.port);
         const task_config tc = {.ep = &ep, .api_key = key_file ? key : NULL, .model = model, .st = &st, .max_tokens = max_tokens, .timeout_s = (int)timeout,
-                                .system = system, .task = text, .tool_rounds = (int)tool_rounds, .command_seconds = (int)seconds,
-                                .time_limit_s = (int)task_time, .allow = rules, .policy = policy, .record_path = record};
+                                .system = system, .task = task_text, .tool_rounds = (int)tool_rounds, .command_seconds = (int)seconds,
+                                .time_limit_s = (int)task_time, .allow = task_rules, .policy = policy, .record_path = record};
         const int code = task_run(&tc);
-        allowlist_free(rules);
-        free(text);
+        agent_server_stop(&srv);
+        allowlist_free(task_rules);
+        free(task_text);
         free(system);
         settings_free(&st);
         return code;
     }
     if (!prompt) {
         if (agent_project_set(project, err, sizeof err)) {
+            agent_server_stop(&srv);
             free(system);
             settings_free(&st);
             return wrong(err, "");
@@ -490,11 +685,13 @@ int main(int argc, char **argv) {
             if (*resume) {
                 snprintf(resume_id, sizeof resume_id, "%s", resume);
             } else if (session_latest(agent_project(), resume_id, sizeof resume_id, err, sizeof err)) {
+                agent_server_stop(&srv);
                 free(system);
                 settings_free(&st);
                 return wrong(err, "");
             }
             if (!(sess = session_reopen(resume_id, agent_project(), err, sizeof err))) {
+                agent_server_stop(&srv);
                 free(system);
                 settings_free(&st);
                 return wrong(err, "");
@@ -505,7 +702,7 @@ int main(int argc, char **argv) {
         *err = 0;
         allowlist *rules = allowlist_load(err, sizeof err);
         if (mouse < 0) mouse = !main_screen;
-    const ui_config cfg = {.ep = &ep, .api_key = key_file ? key : NULL, .model = model, .st = &st, .max_tokens = max_tokens,
+        const ui_config cfg = {.ep = &ep, .api_key = key_file ? key : NULL, .model = model, .st = &st, .max_tokens = max_tokens,
                                .timeout_s = (int)timeout, .mouse = mouse, .main_screen = main_screen,
                                .rules = rules && there ? (int)allowlist_size(rules) : -1,
                                .rules_error = rules ? NULL : strncmp(err, "AGENTS.md: ", 11) ? err : err + 11,
@@ -527,16 +724,14 @@ int main(int argc, char **argv) {
                                .resume_id = *resume_id ? resume_id : NULL,
                                .prompt_note = *prompt_note ? prompt_note : NULL};
         const int rc = ui_run(&cfg);
+        agent_server_stop(&srv);
         allowlist_free(rules);
         settings_free(&st);
         free(system);
         return rc ? EXIT_SERVER : EXIT_DONE;
     }
-    const chat_message ask = {.role = "user", .content = (char *)prompt};  // only read
-    char *body = agent_chat_json(&st, model, system, &ask, 1, NULL, max_tokens);
     settings_free(&st);
     free(system);
-    if (!body) return wrong("the prompt or the model name is not valid UTF-8", "");
     if (ep.remote) fprintf(stderr, "[REMOTE %s:%d] The connection is not encrypted.\n", ep.host, ep.port);
 
     struct sigaction sa = {.sa_handler = on_signal};
@@ -547,8 +742,9 @@ int main(int argc, char **argv) {
     const agent_handlers h = {.user = &out, .reasoning = on_reasoning, .content = on_content, .tool_call = on_tool_call,
                               .stop = on_stop};
     agent_result res;
-    agent_chat(&ep, key_file ? key : NULL, body, strlen(body), (int)timeout, &h, &res);
-    free(body);
+    agent_chat(&ep, key_file ? key : NULL, once_body, strlen(once_body), (int)timeout, &h, &res);
+    free(once_body);
+    agent_server_stop(&srv);
 
     fold(&out);
     if (res.status == AG_OK && !out.over) put_calls(&out);
