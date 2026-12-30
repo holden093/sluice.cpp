@@ -157,7 +157,7 @@
    flock build/model-run.lock systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 3600 <command>
    ```
 
-8. To run only the reference comparison by hand, run these commands:
+8. To run only the legacy internal `qwen35moe` reference comparison by hand (for the retired Qwen3.6 fixture file), run these commands:
 
    ```sh
    tests/verify_reference.sh models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf build

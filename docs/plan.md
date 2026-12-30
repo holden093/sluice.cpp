@@ -4,7 +4,7 @@ This page states what sluice is for, the engineering decisions in force, and wha
 
 ## Goal
 
-sluice runs `Qwen4-35B-A3B` and `Qwen3.6-35B-A3B` ([models](models/README.md)) on one 32 GiB Intel Lunar Lake Linux laptop. The integrated Arc 140V GPU runs the math through SYCL and Level Zero. Routed experts stay on the NVMe SSD and stream through a locked RAM cache. The goals are high prompt and generation speed, predictable memory use, and stability while sharing the laptop with a desktop.
+sluice runs `Qwen4-35B-A3B` and experimental `NemoChonk Nano 95B-A7B Preview` ([models](models/README.md)) on one 32 GiB Intel Lunar Lake Linux laptop. The integrated Arc 140V GPU runs the math through SYCL and Level Zero. Routed experts stay on the NVMe SSD and stream through a locked RAM cache. The goals are high prompt and generation speed, predictable memory use, and stability while sharing the laptop with a desktop.
 
 `sluice-server` (an OpenAI- and Anthropic-compatible single-conversation HTTP server) bridges the server core to the model core (`model.h`). `sluice-agent` (a sandboxed terminal coding agent) talks to `sluice-server` over HTTP.
 

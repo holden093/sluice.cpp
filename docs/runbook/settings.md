@@ -62,7 +62,7 @@ built-in < architecture profile < GGUF < per-model profile < preset named in the
 
 The preset that the config names is only a default, so what you write in the config wins over it. Otherwise every key that the preset sets makes your config lines dead, and the shipped presets set all eight keys. A preset that you choose at run time must do what it says, and a config key that the preset does not set stays in force. The shipped presets set temp, top-p, top-k, min-p, presence penalty, `--draft-max`, `--cache-mib` and thinking. To change a preset for one model, put a `[preset NAME]` section in the per-model file of that model.
 
-Without `--preset`, the result is the plain values plus the flags: thinking on, no drafting, and temp 1.0, top-p 0.95 and top-k 20 from the GGUF file. Before profiles existed, the plain default temperature was 0.6 (the own value of `main.c`). It is now 1.0, the recommended value of the model. Runs with `--temp 0` are not affected.
+Without `--preset`, the result is the plain values plus the flags: for Qwen4 (`profiles/qwen4exp.profile`), thinking on, `draft_max = 1`, and temp 1.0, top-p 0.95 and top-k 20 from the GGUF file. Before profiles existed, the plain default temperature was 0.6 (the own value of `main.c`). It is now 1.0, the recommended value of the model. Runs with `--temp 0` are not affected.
 
 The output prints the source of each value as one of these: the path of the profile file with `[default]` or `[preset NAME]`, `gguf general.sampling.KEY`, `built-in fallback`, or `flag --NAME`.
 
@@ -71,8 +71,8 @@ Example: the file `profiles/qwen4exp/Qwen4-35B-A3B.profile` (the name is the `ge
 ```
 # plain: applies when no preset is chosen (and to keys no chosen preset sets)
 top_k = 40
-# changes the coder preset for this model only
-[preset coder]
+# changes the planner preset for this model only
+[preset planner]
 temp = 0.5
 top_k = 40
 ```
@@ -137,7 +137,7 @@ To change one value for one model, create `profiles/qwen4exp/Qwen4-35B-A3B.profi
 
 ```
 top_k = 40
-[preset coder]
+[preset planner]
 temp = 0.5
 ```
 
@@ -159,7 +159,7 @@ A working example:
 ```
 # ~/.config/sluice/config
 model = ~/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
-preset = coder
+preset = planner
 cache_mib = 6144
 ctx = 32768
 tools = ask
@@ -171,11 +171,11 @@ temp = 0.5
 
 Every line takes effect:
 
-- The `coder` preset is the default for the settings that the file does not give (top-p, top-k, min-p, presence penalty, `--draft-max`, thinking).
+- The `planner` preset is the default for the settings that the file does not give (top-p, top-k, min-p, presence penalty, `--draft-max`, thinking).
 - `cache_mib = 6144` replaces the 8192 of the preset.
-- `temp = 0.5` replaces the 0.6 of the preset for this model.
+- `temp = 0.5` replaces the 1.0 of the preset for this model.
 
-If you then run `sluice -P planner` or `/preset planner`, the values of the planner preset replace all of these for the keys that it sets. The other keys of the config stay.
+If you then run `sluice -P chat` or `/preset chat`, the values of the chat preset replace all of these for the keys that it sets. The other keys of the config stay.
 
 Keys at the top level:
 

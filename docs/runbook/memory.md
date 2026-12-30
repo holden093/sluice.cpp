@@ -15,13 +15,7 @@ The words that this page uses (expert cache, governor, idle release, preload, KV
 9. For the package power cap and the cache size for daily use, see [Recommended settings](#recommended-settings-power-cap-and-cache-and-the-power-sweep).
 10. `--draft-p-min F` (default 0, as in llama.cpp) stops a draft below that top probability. Leave it at 0 unless you tune drafting. Qwen4 drafts at depth 1 by default ([settings](settings.md#flags)). With `--draft-max N` every step drafts N tokens: the numbers of this chapter (+13 to 15% at `--draft-max 1` and the rest of item 9) were measured in that mode, which is the default. `--draft-cost on` (config key `draft_cost`) lets a cost model choose the depth of each step with N as its upper bound (it measures the verify batches and the head, drafts nothing when drafting does not pay, and one plain step in 64 refreshes its numbers; `--stats` prints what it measured). It is off for every model and preset. The output is the same either way.
 
-    The verify and rollback steps of drafting run on the GPU ([GPU backend](../dev/gpu-backend.md) explains how). Measured at an 8 GiB cache ([history](../history/2026-11-sycl/results.md), the section on MTP verify and rollback on the GPU):
-
-    - Code: +13 to 15% at `--draft-max 1` (22.7 to 23.6 tok/s against 19.8 to 20.8), +3 to 10% at 2 and +4 to 18% at 3 (cells of 3 runs).
-    - Prose: -1 to -3% at 1 and -12 to -27% at 2 and 3.
-    - Greedy text after a long prompt: no gain at any depth.
-
-    Use 1 for code. Greedy output and seeded sampled output equal the output without drafting.
+    The verify and rollback steps of drafting run on the GPU ([GPU backend](../dev/gpu-backend.md) explains how). On retired Qwen3.6 at an 8 GiB cache (archived: [history](../history/2026-11-sycl/results.md), MTP verify and rollback on the GPU), depth-1 drafting gained +13 to 15% on code (22.7 to 23.6 vs 19.8 to 20.8 tok/s), changed prose by -1 to -3%, and gave no gain on greedy text after a long prompt. Current Qwen4 measurements are in [Results](../results.md). Greedy output and seeded sampled output equal the output without drafting.
 
 ## The governor
 
@@ -166,11 +160,11 @@ To turn a feature off:
 - `--preload-hot off`: no preload.
 - `--idle-release 0`: no idle release.
 
-A one-shot run (`-p`, `-f`, `--tokens`) and `--cpu` keep the fixed cache of 8192 MiB. With `--cpu`, generation is 13.6 tok/s at 1.5K and 10.4 tok/s at 9.5K of context, and RSS is 11.7 GiB. `--cache-mib 12288` gives 30% more generation for 4 GiB more memory.
+A one-shot run (`-p`, `-f`, `--tokens`) and `--cpu` keep the fixed cache of 8192 MiB. (In archived runs on retired Qwen3.6, `--cpu` generated at 13.6 tok/s at 1.5K and 10.4 tok/s at 9.5K with 11.7 GiB RSS, and `--cache-mib 12288` added 30% generation speed for 4 GiB more RAM; see [the November 2026 archive](../history/2026-11-epic/results.md).)
 
 ## Recommended settings (power cap and cache) and the power sweep
 
-These values come from the full sweep of 2026-11-17 ([history](../history/2026-11-sycl/results.md), the section on the power and cache sweep). The sweep made one run per cell on a loaded host. Read small differences as noise.
+These power-sweep values come from retired Qwen3.6 runs on 2026-11-17 ([history](../history/2026-11-sycl/results.md), the section on the power and cache sweep). The sweep made one run per cell on a loaded host; read small differences as noise. For current Qwen4 speeds, see [Results](../results.md).
 
 ### The three settings
 
