@@ -16,7 +16,7 @@ mkdir -p ~/sluice-test/project
 
 ## The build
 
-Build `build/sluice`, `build/sluice-server`, and `build/sluice-agent` ([Set up sluice](setup.md)):
+Build `build/sluice`, `build/sluice-server`, `build/sluice-agent`, and `build/sluice-download` ([Set up sluice](setup.md)):
 
 ```sh
 cmake -S . -B build
@@ -28,6 +28,20 @@ If you plan to run `sluice-agent`, make sure that `bwrap` (bubblewrap) is instal
 ## The model files
 
 Pick one of the three GPU Qwen4 files below. Every URL is pinned to a tested Hugging Face revision ([all supported files and checksums](../models/supported-files.md#download-pinned-revisions)). Run the commands from the repository root folder.
+
+### Recommended: `build/sluice-download`
+
+`build/sluice-download` downloads pinned files into `models/qwen4-35b-a3b/<filename>`, resumes `.part` files, and verifies byte size and SHA-256 automatically ([Download models](download.md)):
+
+```sh
+build/sluice-download qwen4-ud-iq4xs          # Option A: Unsloth UD-IQ4_XS + part 2 table
+build/sluice-download qwen4-antirez-q4k-bf16  # Option B: antirez Q4_K-Routed-BF16
+build/sluice-download qwen4-daslab-iq3s       # Option C: DASLab IQ3_S + BF16 table
+```
+
+Add `build/sluice-download qwen4-engram-bf16-unsloth` if you want Unsloth's separate BF16 table. Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). Without `libcurl`, `sluice-download` supports `file:///` mirrors only—use the manual `curl` commands below instead (which put files directly in `models/`).
+
+If you used `sluice-download`, pass the `models/qwen4-35b-a3b/...` path to `-m` (and `--ngram-table`) when starting the server.
 
 ### Option A: Unsloth UD-IQ4_XS (recommended, 22 to 23 tok/s)
 

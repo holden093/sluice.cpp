@@ -22,7 +22,7 @@ On Ubuntu 26.04, run the setup script:
 tools/setup.sh
 ```
 
-The script checks your system, asks which packages to install, shows every `sudo` command for confirmation, and builds `build/sluice`, `build/sluice-server`, and `build/sluice-agent`. On a fresh system, it downloads about 1 GB, mostly Intel's compiler. Note that the setup script and `Containerfile` have not run on a fresh system yet.
+The script checks your system, asks which packages to install, shows every `sudo` command for confirmation, and builds `build/sluice`, `build/sluice-server`, `build/sluice-agent`, and `build/sluice-download`. On a fresh system, it downloads about 1 GB, mostly Intel's compiler. Note that the setup script and `Containerfile` have not run on a fresh system yet.
 
 On another Linux system, install the tools in [Requirements](#requirements) and run:
 
@@ -45,7 +45,21 @@ Qwen4-35B-A3B uses an n-gram table (a large lookup table that sluice reads row b
 
 Download from the pinned Hugging Face links below, not from the `main` branch of those repositories. The `main` branch changed for antirez and Unsloth, so its bytes do not match the tested checksums.
 
-#### Option A: Unsloth UD-IQ4_XS (recommended)
+#### Recommended: `build/sluice-download`
+
+`build/sluice-download` downloads pinned files into `models/<model>/<filename>` (for example `models/qwen4-35b-a3b/...`), resumes `.part` files, and checks byte size and SHA-256 automatically ([download runbook](docs/runbook/download.md)). Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). If `sluice-download` was built without `libcurl`, it supports `file:///` mirrors only—use the manual `curl` commands below instead (which put files directly in `models/`).
+
+```sh
+build/sluice-download qwen4-ud-iq4xs          # Option A: Unsloth UD-IQ4_XS + part 2 table
+build/sluice-download qwen4-antirez-q4k-bf16  # Option B: antirez Q4_K-Routed-BF16
+build/sluice-download qwen4-daslab-iq3s       # Option C: DASLab IQ3_S + BF16 table
+```
+
+Add `build/sluice-download qwen4-engram-bf16-unsloth` if you want Unsloth's separate BF16 table. Pass the matching `models/qwen4-35b-a3b/...` path to `-m` (and `--ngram-table` when using a separate table) in Step 3.
+
+#### Manual download with `curl` (places files directly in `models/`)
+
+##### Option A: Unsloth UD-IQ4_XS (recommended)
 
 Create the `models/` folder and download both model parts (32.0 GB total). Part 2 holds the IQ4_NL n-gram table, so these two files run on their own:
 
@@ -72,7 +86,7 @@ Expected values:
 - `Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf`: `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`
 - `Qwen4-35B-A3B-engram-BF16-unsloth.gguf` (if downloaded): `a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f`
 
-#### Option B: antirez Q4_K-Routed-BF16 (single file)
+##### Option B: antirez Q4_K-Routed-BF16 (single file)
 
 This 65.4 GB file contains the model and its BF16 n-gram table in one file:
 
@@ -84,7 +98,7 @@ sha256sum models/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
 
 Expected SHA-256: `53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3`.
 
-#### Option C: DASLab GSQ-RCO IQ3_S
+##### Option C: DASLab GSQ-RCO IQ3_S
 
 This file has no built-in n-gram table, so download both the model (16.6 GB) and the BF16 table (41.0 GB):
 
@@ -158,7 +172,7 @@ Add `--port 8080` alongside `--unix` to listen on both at once, or pass `--url h
 
 ## Also supported: Qwen3.6-35B-A3B
 
-If you want a smaller download (18.2 GB, one file, no n-gram table), sluice also runs Qwen3.6-35B-A3B:
+If you want a smaller download (18.2 GB, one file, no n-gram table), sluice also runs Qwen3.6-35B-A3B. With `libcurl` enabled, `build/sluice-download qwen3.6-ud-iq4xs` downloads and verifies it into `models/qwen3.6-35b-a3b/` ([download runbook](docs/runbook/download.md)). Or download it manually into `models/`:
 
 ```sh
 mkdir -p models
@@ -212,6 +226,7 @@ The memory row compares two different mechanisms. sluice locks its cache in RAM 
 - An Intel Lunar Lake GPU with Level Zero. Without it, add `--cpu` to run on the CPU (much slower).
 - CMake 3.20 or newer, `make`, and `gcc`.
 - For the GPU build: Intel oneAPI DPC++ compiler (`icpx`) and the Level Zero loader and headers. Without oneAPI, pass `-DSLUICE_SYCL=OFF` to build CPU-only.
+- Optional, for HTTPS downloads with `sluice-download`: `libcurl` development files (`libcurl4-openssl-dev` on Ubuntu/Debian). Without `libcurl`, `sluice-download` supports `file:///` mirrors only.
 - Disk space for a model file (32 to 65 GB for Qwen4 files and tables, or 18.2 GB for Qwen3.6).
 - For `sluice-agent`: `bwrap` (bubblewrap, a Linux sandbox tool).
 
@@ -249,7 +264,8 @@ Work in progress or planned next:
 ## Documentation
 
 - [Set up sluice](docs/runbook/setup.md): prerequisites, manual Ubuntu 26.04 install, building, and first run.
-- [Supported model files](docs/models/supported-files.md): every model file, pinned download URL, and SHA-256 checksum.
+- [Download models](docs/runbook/download.md): using `sluice-download` to fetch, resume, and verify pinned model files.
+- [Supported model files](docs/models/supported-files.md): every model file, catalog name, pinned download URL, and SHA-256 checksum.
 - [Qwen4 server and agent guide](docs/runbook/test.md): running `sluice-server` and `sluice-agent` with Qwen4, health checks, and fault recovery.
 - [All command-line options](docs/runbook/options.md): every flag for `sluice`, `sluice-server`, and `sluice-agent`.
 - [Runbook index](docs/runbook/README.md): memory settings, presets, server, agent, tests, and troubleshooting.

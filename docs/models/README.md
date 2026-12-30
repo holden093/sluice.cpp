@@ -9,7 +9,7 @@ sluice runs three model architectures today: `qwen4exp`, `qwen35moe`, and experi
 | NemoChonk Nano 95B-A7B Preview | `nemochonk` | GSQ-RCO (`IQ3_S`–`IQ2_XXS`) + optional `MXFP4` MTP `--draft-model` | Experimental (text only; CPU and OpenCL-CPU verified, awaiting laptop GPU run). | [NemoChonk Nano 95B-A7B Preview](nemochonk.md) |
 | Qwen3.8 | not yet tested | not yet chosen | Planned (known files exceed 32 GiB). | none |
 
-All pinned download URLs and SHA-256 checksums are in [supported files](supported-files.md).
+All pinned download URLs, catalog names, and SHA-256 checksums are in [supported files](supported-files.md). Use `build/sluice-download` to download, resume, and verify pinned files into `models/<model>/<filename>` ([download runbook](../runbook/download.md)).
 
 Status meanings:
 

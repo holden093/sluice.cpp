@@ -10,7 +10,7 @@ Architecture name in GGUF: `qwen4exp`.
 
 ## The supported files
 
-Download every file from its pinned Hugging Face revision, not from `main` ([download commands and SHA-256 checksums](supported-files.md#download-pinned-revisions)).
+Download every file from its pinned Hugging Face revision, not from `main` ([download commands and SHA-256 checksums](supported-files.md#download-pinned-revisions)). For automated download, resume, and SHA-256 verification into `models/qwen4-35b-a3b/`, use `build/sluice-download` (for example `build/sluice-download qwen4-ud-iq4xs`; requires `libcurl` for HTTPS, [download runbook](../runbook/download.md)).
 
 - Unsloth `UD-IQ4_XS` (two parts, 32.0 GB total): runs on GPU and CPU. Part 1 holds the model and tokenizer; part 2 holds the 11.5 GB IQ4_NL n-gram table. You can optionally pass Unsloth's 41.0 GB BF16 n-gram table with `--ngram-table`. Matches the llama.cpp reference on prompts up to 20,000 tokens.
 - antirez `Q4_K-Routed-BF16` (one file, 65.4 GB): runs on GPU and CPU. Uses `Q4_K` routed experts, BF16 dense tensors, and has the BF16 n-gram table built into the single file.

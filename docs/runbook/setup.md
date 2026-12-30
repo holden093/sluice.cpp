@@ -124,7 +124,22 @@ If you are not on Ubuntu 26.04, or want to check an existing setup, verify these
 
 Pick one model below and run the commands from the repository root folder. All download URLs are pinned to tested Hugging Face revisions. For every option and CPU-only files, see [supported files](../models/supported-files.md).
 
-### Qwen4-35B-A3B (recommended)
+### Recommended: `build/sluice-download`
+
+After building, `build/sluice-download` downloads pinned files into `models/<model>/<filename>`, resumes `.part` files, and verifies byte size and SHA-256 automatically ([Download models](download.md)):
+
+```sh
+build/sluice-download qwen4-ud-iq4xs          # Unsloth UD-IQ4_XS + part 2 table
+build/sluice-download qwen4-antirez-q4k-bf16  # antirez Q4_K-Routed-BF16
+build/sluice-download qwen4-daslab-iq3s       # DASLab IQ3_S + BF16 table
+build/sluice-download qwen3.6-ud-iq4xs        # Qwen3.6-35B-A3B (smaller alternative)
+```
+
+Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). If `sluice-download` was built without `libcurl`, it supports `file:///` mirrors only—use the manual `curl` commands below instead (which place files directly in `models/`).
+
+When you run `sluice` or `sluice-server` with files fetched by `sluice-download`, pass the `models/qwen4-35b-a3b/...` or `models/qwen3.6-35b-a3b/...` path to `-m` (and `--ngram-table` when using a separate table).
+
+### Manual download: Qwen4-35B-A3B (recommended)
 
 **Option A: Unsloth UD-IQ4_XS (32.0 GB, fastest at 22 to 23 tok/s)**
 
@@ -157,7 +172,7 @@ curl -L -o models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf https://huggin
 curl -L -o models/Qwen4-35B-A3B-ngram-BF16.gguf https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d06/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
 ```
 
-### Qwen3.6-35B-A3B (smaller alternative, 18.2 GB)
+### Manual download: Qwen3.6-35B-A3B (smaller alternative, 18.2 GB)
 
 ```sh
 mkdir -p models
@@ -202,6 +217,7 @@ curl -L -o models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf https://huggingface.co/unsloth/
    build/sluice --version
    build/sluice-server --version
    build/sluice-agent --version
+   build/sluice-download --version
    ```
 
 4. The binaries embed the oneAPI library directories in `RPATH` and link `libumf` and `libhwloc`, so no `LD_LIBRARY_PATH` is needed (`readelf -d build/sluice | grep RPATH`). If you move oneAPI or switch compiler versions, delete `build/CMakeCache.txt` and configure again.

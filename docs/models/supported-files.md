@@ -22,7 +22,30 @@ Qwen4-35B-A3B uses an n-gram table (a large lookup table that sluice reads row b
 
 ## Download: pinned revisions
 
-### Qwen4-35B-A3B (GPU and CPU)
+### Recommended: `build/sluice-download`
+
+`build/sluice-download` reads `catalog/models.catalog`, writes each file to `models/<model>/<filename>`, resumes `.part` files, and verifies byte size and SHA-256 automatically ([Download models](../runbook/download.md)). Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). Without `libcurl`, `sluice-download` supports `file:///` mirrors only—use the manual `curl` commands below instead (which put files directly in `models/`).
+
+| Catalog name | Downloads to | Paired files fetched automatically |
+|---|---|---|
+| `qwen4-ud-iq4xs` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` | `qwen4-ud-iq4xs-table` (part 2 IQ4_NL table) |
+| `qwen4-engram-bf16-unsloth` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-engram-BF16-unsloth.gguf` | none |
+| `qwen4-antirez-q4k-bf16` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` | none (table built in) |
+| `qwen4-daslab-iq3s` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf` | `qwen4-daslab-ngram-bf16` (BF16 table) |
+| `qwen4-daslab-iq3xxs` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | `qwen4-daslab-ngram-bf16` (BF16 table) |
+| `qwen4-daslab-ngram-q8_0` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-ngram-Q8_0.gguf` | none |
+| `qwen4-ud-q8kxl` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` | `qwen4-engram-bf16-unsloth` (BF16 table) |
+| `qwen4-ggml-q8_0` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf` | `qwen4-ggml-q8_0-part2`, `qwen4-ggml-q8_0-part3` |
+| `qwen3.6-ud-iq4xs` | `models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` | none |
+
+```sh
+build/sluice-download --list
+build/sluice-download qwen4-ud-iq4xs
+```
+
+Pass `--no-table` to skip the paired n-gram table (for example when using `qwen4-daslab-ngram-q8_0`).
+
+### Manual download: Qwen4-35B-A3B (GPU and CPU)
 
 #### Unsloth UD-IQ4_XS
 
