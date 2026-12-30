@@ -130,7 +130,9 @@ For `.sluice` `XE2_*` models, the equivalent `Q8_0` optimizations are **on by de
 
 ## Memory: map_shared and imports
 
-`sycl_mem.cpp` finds the Level Zero GPU and provides `map_shared` memory (util.c: `map_locked` imported once into Level Zero with `ze_external_memmap_sysmem_ext_desc_t`, never released while the model lives: resident weights, KV, MTP expert tensors) and the cache pieces.
+`sycl_mem.cpp` finds the Level Zero GPU and provides `map_shared` memory (`util.c`: `map_locked` with `MADV_HUGEPAGE` off by default — `SLUICE_TEST_HUGE_MAP=1` re-enables it — imported once into Level Zero with `ze_external_memmap_sysmem_ext_desc_t`, never released while the model lives: resident weights, KV, MTP expert tensors, activations) and the cache pieces.
+
+`sy_import_region(p, bytes)` rejects `NULL` and `0` bytes and always imports in 64 MiB chunks with `sched_yield()` between chunks so the `xe` driver never stalls in a single monolithic import of hundreds of MiB or GiB. On failure it frees all earlier chunks before returning `0`. Multi-chunk imports still count as one live region in `g_imports` / `sy_live_imports()`, one byte entry in `g_import_bytes`, and one free call when released. `sy_usable_bytes(p)` checks `g_import_bytes` (under `g_mu`, overflow-safe `uintptr_t` math), releases `g_mu`, verifies `zeMemGetAddressRange()`, and returns the remaining bytes of the full imported region (not just the current 64 MiB chunk), falling back to `zeMemGetAddressRange()` for non-imported allocations such as `sy_alloc_shared()`.
 
 Weights, KV cache, recurrent state and the expert cache are imported into the GPU without copies.
 
@@ -170,3 +172,5 @@ A quantization row is absent where the file's matrices read float rows (`BF16`/`
 The counters are reset after each batch, so at exit `qwen4exp` prints no table unless `SLUICE_TEST_Q4_PROF_DECODE=1` is also set. **Small calls:** `SLUICE_TEST_Q4_PROF_DECODE=1` together with `SLUICE_GPU_PROFILE=1` or `2` (alone it does nothing) also profiles decode calls below 256 tokens, printing one aggregated table (including an `output` row) at backend destruction. `SLUICE_GPU_TIMING=1` prints one line per batch of 256 tokens or more (`gpu timing q4 n=...`: handoff time, prefetch waits, read-ahead calls, misses, hits, and CPU indexer time `m->t.idx`); `SLUICE_GPU_TIMING=2` adds the per-layer table (`gpu layers q4`). For `qwen4exp`, `SLUICE_SLOW_DIAG=1` (or `2`, per layer, with a wait after each) prints host/GPU batch split diagnostics (`q4_diag_end`; see [settings](../runbook/settings.md)). `SLUICE_SYCL_NO_PREFETCH=1` turns prefetch off. For `qwen4exp` a tap-based per-stage profile of a decode is also available via `q4_profile` ([tools.md](tools.md)).
 
 The guards for this backend's behaviour (`sycl_gpu` T15, the draft-loop edge cases in `tests/test_cli.sh`) are listed in [testing.md](testing.md).
+
+`SLUICE_LOAD_TIMING=1` (zero overhead when unset; cached once in `load_timing_on()`, `src/util.c`) logs per-stage load times to stderr, including `gpu_create()` sub-stages `gpu_act_map`, `gpu_lp_scratch`, and `gpu_nc_dsa` (see [model.md](model.md)).

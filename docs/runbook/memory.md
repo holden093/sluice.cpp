@@ -123,6 +123,15 @@ In `sluice-server` on the GPU, sluice loads the expert cache at the idle floor s
 
 The pieces do not ask for huge pages. On a machine whose memory is in use, a huge-page fault stalls in compaction and falls back to 4 KiB pages. That made a regrow of 7.1 GiB take 4 s. Without the request, it takes 1.2 s, and the speed is the same.
 
+## Keeping the desktop responsive during load
+
+Model loading uses four defaults so starting sluice on a shared desktop does not freeze the screen or stall memory reclaim:
+
+- **4 KiB pages by default.** Resident weights, the KV cache, GPU activation buffers, and expert cache pieces do not request transparent huge pages (`MADV_HUGEPAGE`). Avoiding huge-page faults prevents direct compaction stalls during load and cache growth without slowing prefill or decode.
+- **64 MiB chunked GPU imports.** Fixed buffers imported for the GPU are registered in 64 MiB chunks, yielding the CPU between chunks so the graphics driver never blocks the desktop on one multi-gigabyte import.
+- **Dropping weight-load page cache.** Dense model weights and resident draft-head experts are read with `POSIX_FADV_DONTNEED` so reading them into locked memory does not leave gigabytes of duplicate file cache behind. Embedding rows read during inference are left alone.
+- **Low-priority, paced background cache growth.** When the server grows the expert cache in the background, the allocator threads run at lowered scheduling priority (without changing the main thread's priority) and pace allocations across the pool. If a prompt arrives before growth finishes, pacing lifts immediately so the request does not wait unnecessarily.
+
 ## Preload from the hot list
 
 In `sluice-server` on the GPU, the idle loop fills the free slots of the cache with the most used experts. It starts when the cache has grown. The experts come from `profiles/<arch>.hotlist`. `profiles/qwen4exp.hotlist` is shipped, and `tools/make_hotlist.py` builds lists from routing traces. The loop loads a chunk at a time while waiting for requests, and never during a turn.
