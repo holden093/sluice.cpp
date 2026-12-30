@@ -396,6 +396,9 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
 
     const int is_https = (strncmp(uri, "https://", 8) == 0);
     curl_easy_setopt(curl, CURLOPT_URL, url);
+    const char *ca = getenv("CURL_CA_BUNDLE");
+    if (!ca || !*ca) ca = getenv("SSL_CERT_FILE");
+    if (ca && *ca) curl_easy_setopt(curl, CURLOPT_CAINFO, ca);
 #if defined(LIBCURL_VERSION_NUM) && LIBCURL_VERSION_NUM >= 0x075500
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, is_https ? "https" : "http,https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, is_https ? "https" : "http,https");
@@ -428,8 +431,9 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
         return -1;
     }
 
-    if (st.range_ignored) {
-        // Server ignored Range and replied 200 OK; retry cleanly from 0 once (opens with O_TRUNC).
+    if (st.range_ignored || (resume_from > 0 && res == CURLE_RANGE_ERROR && (code == 200L || code == 0L))) {
+        // Server ignored Range and replied 200 OK (newer libcurl returns CURLE_RANGE_ERROR before invoking write_cb);
+        // retry cleanly from 0 once (opens with O_TRUNC).
         return fetch_from_http_uri(uri, entry, part_path, 0, err, err_size);
     }
 
