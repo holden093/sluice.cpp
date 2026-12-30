@@ -14,7 +14,8 @@
 //     limit is 1e-5 (docs/dev/sycl-kernels.md, "The composite mixer rule"). SLUICE_HC_RECORD=path writes the measured floors in the format of tests/hc_floors.txt.
 // Q4.10h-a: the fused kernels (check_fused): sk_hc_norm_one bit-equal to the CPU's norm; sk_hc_norm_quant (Q8_0 and Q8_K): the norm bit-equal and the quantized input equal to the CPU's quant_input of
 //     it; sk_hc_combine_norm with crops of 0, n/2 and n-1: the residual within the kernel rule of model_q4_hc_combine, the norm of the rows from the crop on bit-equal to the CPU's norm of the residual
-//     the kernel wrote (also quantized), the rows before the crop combined and not normed, guards after both outputs. All at 1, 13, 63, 64, 97, 256 and 512 tokens.
+//     the kernel wrote (also quantized), the rows before the crop combined and not normed, guards after both outputs. Also checks sk_hc_norm_quant_sc, sk_hc_combine_norm_sc, and sk_hc_gate_mix_res
+//     (skip-xn Q8_0 fast path: quantized output bit-equal to CPU, guards after q/d/sc untouched, sk_hc_gate_mix_res matches sk_hc_gate_mix). All at 1, 13, 63, 64, 97, 256 and 512 tokens.
 // Usage: test_sycl_hc <Qwen4 part 1 .gguf>. Needs a Level Zero GPU and the file (skips with 77 without).
 #include <algorithm>
 #include <cmath>
@@ -110,7 +111,7 @@ static void tap(void *ctx, const char *name, int, const float *data, int n, int 
 }
 
 struct bufs {
-    float *x, *y, *z, *w, *d; // device-readable scratch
+    float *x, *y, *z, *w, *d, *sc; // device-readable scratch
     int8_t *q;
 };
 
@@ -412,6 +413,35 @@ static void check_fused(model *cpu, const bufs &b, const std::string &what, cons
         snprintf(sub, sizeof sub, "sk_hc_norm_quant %s, n=%d: quantized values differing from the CPU's", wtype == T_Q8_0 ? "Q8_0" : "Q8_K", n);
         result(what, sub, 0, quant_differing(b, wtype, cq, nx));
     }
+    // skip-xn Q8_0 fast path: sk_hc_norm_quant_sc + sk_hc_gate_mix_res
+    {
+        const size_t qb = quant_input_bytes(T_Q8_0, hc * D), nd = nx / 32;
+        std::vector<uint8_t> cq(qb * (size_t)n);
+        for (int t = 0; t < n; t++) quant_input(T_Q8_0, want.data() + (size_t)t * hc * D, cq.data() + (size_t)t * qb, hc * D);
+        memset(b.q, 0x5a, nx + guard);
+        nan(b.d, nd + guard / 32);
+        nan(b.sc, ni + guard);
+        sk_hc_norm_quant_sc(T_Q8_0, b.x, w_norm, n, hc, D, cpu->rms_eps, b.q, b.d, b.sc);
+        sk_wait();
+        long q_guard = 0;
+        for (size_t i = nx; i < nx + guard; i++) q_guard += b.q[i] != 0x5a;
+        snprintf(sub, sizeof sub, "sk_hc_norm_quant_sc Q8_0, n=%d: quantized values differing from the CPU's", n);
+        result(what, sub, 0, quant_differing(b, T_Q8_0, cq, nx) + q_guard + untouched(b.d, nd, nd + guard / 32) + untouched(b.sc, ni, ni + guard));
+        // reconstruct (res * sc) * w * sigmoid(gate) via sk_hc_gate_mix_res vs sk_hc_gate_mix(want, gate)
+        fill_inputs(b.z, nx, 3.0f, (unsigned)(n * 17 + 3));
+        nan(b.w, nm + guard);
+        memcpy(b.y, want.data(), nx * 4);
+        sk_hc_gate_mix(b.y, b.z, b.w, n, hc, D);
+        sk_wait();
+        std::vector<float> ref_mixed(b.w, b.w + nm);
+        nan(b.w, nm + guard);
+        std::vector<float> w_dev(w_norm, w_norm + (size_t)hc * D);
+        memcpy(b.y, w_dev.data(), (size_t)hc * D * 4);
+        sk_hc_gate_mix_res(b.x, b.y, b.sc, b.z, b.w, n, hc, D);
+        sk_wait();
+        snprintf(sub, sizeof sub, "sk_hc_gate_mix_res, n=%d (%ld bits differ vs sk_hc_gate_mix)", n, bits_differing(ref_mixed, b.w));
+        result(what, sub, rel_diff(ref_mixed, b.w), untouched(b.w, nm, nm + guard));
+    }
     // the combine fused with the norm of the rows from `crop` on
     std::vector<int> crops = {0};
     if (n > 1) crops.push_back(n / 2);
@@ -444,6 +474,47 @@ static void check_fused(model *cpu, const bufs &b, const std::string &what, cons
                 snprintf(sub, sizeof sub, "sk_hc_combine_norm %s, n=%d crop=%d: quantized values differing from the CPU's", wn, n, crop);
                 result(what, sub, 0, quant_differing(b, wtype, cq, ny));
             }
+        }
+        // skip-xn Q8_0 combine + norm + quant: sk_hc_combine_norm_sc + sk_hc_gate_mix_res
+        {
+            const int m = n - crop;
+            const size_t ny = (size_t)m * hc * D, nd = ny / 32, nsc = (size_t)m * hc;
+            fill_inputs(b.x, nx, 6.0f, (unsigned)n + 21);
+            for (size_t i = nx; i < nx + guard; i++) b.x[i] = NAN;
+            fill_inputs(b.z, nm, 4.0f, (unsigned)n + 22);
+            fill_inputs(b.w, ni, 6.0f, (unsigned)n + 23);
+            std::vector<float> res(b.x, b.x + nx), block(b.z, b.z + nm), inject(b.w, b.w + ni);
+            model_q4_hc_combine(cpu, res.data(), block.data(), inject.data(), n);
+            memset(b.q, 0x5a, nx + guard);
+            nan(b.d, nx / 32 + guard / 32);
+            nan(b.sc, ni + guard);
+            sk_hc_combine_norm_sc(T_Q8_0, b.x, b.z, b.w, w_norm, n, crop, hc, D, cpu->rms_eps, b.q, b.d, b.sc);
+            sk_wait();
+            snprintf(sub, sizeof sub, "sk_hc_combine_norm_sc Q8_0, n=%d crop=%d: residual (%ld bits differ)", n, crop, bits_differing(res, b.x));
+            result(what, sub, rel_diff(res, b.x), untouched(b.x, nx, nx + guard));
+            std::vector<float> got(b.x, b.x + nx), norm(ny);
+            cpu_norm_rows(cpu, got.data() + (size_t)crop * hc * D, w_norm, m * hc, norm.data());
+            const size_t qb = quant_input_bytes(T_Q8_0, hc * D);
+            std::vector<uint8_t> cq(qb * (size_t)m);
+            for (int t = 0; t < m; t++) quant_input(T_Q8_0, norm.data() + (size_t)t * hc * D, cq.data() + (size_t)t * qb, hc * D);
+            long q_guard = 0;
+            for (size_t i = ny; i < ny + guard; i++) q_guard += b.q[i] != 0x5a;
+            snprintf(sub, sizeof sub, "sk_hc_combine_norm_sc Q8_0, n=%d crop=%d: quantized values differing from the CPU's", n, crop);
+            result(what, sub, 0, quant_differing(b, T_Q8_0, cq, ny) + q_guard + untouched(b.d, nd, nd + guard / 32) + untouched(b.sc, nsc, nsc + guard));
+            // verify sc feeds sk_hc_gate_mix_res cleanly for the post-crop rows
+            const size_t mg = (size_t)m * D;
+            fill_inputs(b.z, ny, 3.0f, (unsigned)(n * 29 + crop + 5));
+            nan(b.w, mg + guard);
+            memcpy(b.y, norm.data(), ny * 4);
+            sk_hc_gate_mix(b.y, b.z, b.w, m, hc, D);
+            sk_wait();
+            std::vector<float> ref_mixed(b.w, b.w + mg);
+            nan(b.w, mg + guard);
+            memcpy(b.y, w_norm, (size_t)hc * D * 4);
+            sk_hc_gate_mix_res(b.x + (size_t)crop * hc * D, b.y, b.sc, b.z, b.w, m, hc, D);
+            sk_wait();
+            snprintf(sub, sizeof sub, "sk_hc_combine_norm_sc+gate_mix_res, n=%d crop=%d (%ld bits differ)", n, crop, bits_differing(ref_mixed, b.w));
+            result(what, sub, rel_diff(ref_mixed, b.w), untouched(b.w, mg, mg + guard));
         }
     }
 }
@@ -512,7 +583,8 @@ int main(int argc, char **argv) {
     b.y = (float *)sy_alloc_shared(most * 4);
     b.z = (float *)sy_alloc_shared(most * 4);
     b.w = (float *)sy_alloc_shared(most * 4);
-    b.d = (float *)sy_alloc_shared(most / 32 * 4);
+    b.d = (float *)sy_alloc_shared((most / 32 + 4096) * 4);
+    b.sc = (float *)sy_alloc_shared((size_t)(513 * hc + 4096) * 4);
     b.q = (int8_t *)sy_alloc_shared(most);
 
     struct mixer { std::string what, norm, down, up; int n_inject; };
