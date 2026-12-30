@@ -10,6 +10,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -101,6 +102,7 @@ struct expert_cache {
     pthread_cond_t pcv;       // a piece changed state
     pthread_t allocators[EC_ALLOCATORS_MAX];
     int n_allocators, al_stop;
+    int al_bg, al_busy;       // al_bg: 1 while idle background regrow is active; al_busy: helpers currently in piece_alloc()
     int want_lo, want_hi;     // pieces in [want_lo, want_hi) are being reserved for the load in progress
     int budget_pieces;        // pieces the current slot limit needs
     int rel_slots, rel_live;  // ec_release: the slot limit and the live pieces before ec_idle_release (0: not released)
@@ -385,6 +387,7 @@ void ec_destroy(expert_cache *c) {
     if (c->shared) {
         pthread_mutex_lock(&c->pmu);
         c->al_stop = 1;
+        c->al_bg = 0;
         pthread_cond_broadcast(&c->pcv);
         pthread_mutex_unlock(&c->pmu);
         for (int i = 0; i < c->n_allocators; i++) pthread_join(c->allocators[i], NULL);
@@ -428,17 +431,42 @@ void ec_destroy(expert_cache *c) {
     free(c);
 }
 
+// Idle background regrow pacing (read once): delay between pieces and max concurrent helpers.
+static int bg_pace_ms(void) {
+    static int ms = -1;
+    if (ms < 0) {
+        const char *e = getenv("SLUICE_TEST_BG_PACE_MS");
+        ms = (e && *e) ? atoi(e) : 2;
+        if (ms < 0) ms = 0;
+    }
+    return ms;
+}
+
+static int bg_conc(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("SLUICE_TEST_BG_CONC");
+        n = (e && *e) ? atoi(e) : 1;
+        if (n < 1) n = 1;
+        if (n > EC_ALLOCATORS_MAX) n = EC_ALLOCATORS_MAX;
+    }
+    return n;
+}
+
 // Allocates the lowest unallocated piece of [want_lo, want_hi) (within the slot limit), outside the lock. pmu held on entry and on
 // return. Returns 0 if there is none.
 static int alloc_wanted_locked(expert_cache *c, int helper) {
+    if (helper && c->al_bg && c->al_busy >= bg_conc()) return 0;
     const int hi = c->want_hi < c->budget_pieces ? c->want_hi : c->budget_pieces;
     int i = -1;
     for (int k = c->want_lo; k < hi; k++) if (c->pstate[k] == PC_NONE) { i = k; break; }
     if (i < 0) return 0;
     c->pstate[i] = PC_BUSY;
+    c->al_busy++;
     pthread_mutex_unlock(&c->pmu);
     uint8_t *p = piece_alloc(c->piece_bytes);
     pthread_mutex_lock(&c->pmu);
+    c->al_busy--;
     // test hook SLUICE_TEST_HOLD_PMU_MS=N and SLUICE_TEST_HOLD_PMU_AFTER=K (read once): the allocator that finishes the K-th piece holds the cache lock for N ms (an exit meanwhile must not hang)
     static int hold_ms = -1, hold_after;
     if (hold_ms < 0) {
@@ -483,6 +511,7 @@ static void quiesce_at_exit(void) {
             }
             usleep(1000);
         }
+        c->al_bg = 0;
         c->want_lo = c->want_hi = 0;
         pthread_cond_broadcast(&c->pcv);
         if (piece_timing()) { // test log (SLUICE_TEST_IDLE_LOG): how many pieces are in flight
@@ -516,9 +545,37 @@ static void live_remove(expert_cache *c) {
 static void *allocator_main(void *arg) {
     expert_cache *c = arg;
     t_is_allocator = 1;
+    {
+        struct sched_param sp = {0};
+        (void)pthread_setschedparam(pthread_self(), SCHED_BATCH, &sp);
+        (void)setpriority(PRIO_PROCESS, 0, 10);
+    }
     pthread_mutex_lock(&c->pmu);
     while (!c->al_stop) {
-        if (!alloc_wanted_locked(c, 1)) pthread_cond_wait(&c->pcv, &c->pmu);
+        if (!alloc_wanted_locked(c, 1)) {
+            pthread_cond_wait(&c->pcv, &c->pmu);
+            continue;
+        }
+        if (c->al_bg && !c->al_stop) {
+            const int ms = bg_pace_ms();
+            if (ms == 0) {
+                pthread_mutex_unlock(&c->pmu);
+                sched_yield();
+                pthread_mutex_lock(&c->pmu);
+            } else {
+                struct timespec dl;
+                clock_gettime(CLOCK_REALTIME, &dl);
+                dl.tv_sec += ms / 1000;
+                dl.tv_nsec += (long)(ms % 1000) * 1000000L;
+                if (dl.tv_nsec >= 1000000000L) {
+                    dl.tv_sec += 1;
+                    dl.tv_nsec -= 1000000000L;
+                }
+                while (c->al_bg && !c->al_stop && c->want_hi > c->want_lo) {
+                    if (pthread_cond_timedwait(&c->pcv, &c->pmu, &dl) == ETIMEDOUT) break;
+                }
+            }
+        }
     }
     pthread_mutex_unlock(&c->pmu);
     return NULL;
@@ -531,6 +588,7 @@ static void reserve_fresh(expert_cache *c, int fresh) {
     int first = c->n_used / c->spp, last = (c->n_used + fresh - 1) / c->spp;
     if (last >= c->n_pieces) last = c->n_pieces - 1;
     pthread_mutex_lock(&c->pmu);
+    c->al_bg = 0;
     c->want_lo = first;
     c->want_hi = last + 1;
     pthread_cond_broadcast(&c->pcv);
@@ -545,6 +603,7 @@ void ec_preallocate(expert_cache *c) {
     if (!c->shared) return;
     pthread_mutex_lock(&c->pmu);
     const int hi = c->budget_pieces < c->n_pieces ? c->budget_pieces : c->n_pieces;
+    c->al_bg = 0;
     c->want_lo = 0;
     c->want_hi = hi;
     pthread_cond_broadcast(&c->pcv);
@@ -1302,6 +1361,7 @@ void ec_regrow_begin(expert_cache *c, int max_slots) {
     if (!c->shared) return;
     pthread_mutex_lock(&c->pmu);
     const int hi = c->rel_live < c->budget_pieces ? c->rel_live : c->budget_pieces; // never more than the limit now in force needs
+    c->al_bg = 1;
     c->want_lo = 0;
     c->want_hi = hi < c->n_pieces ? hi : c->n_pieces;
     pthread_cond_broadcast(&c->pcv);
@@ -1312,6 +1372,8 @@ void ec_regrow_wait(expert_cache *c) {
     if (!c->rel_slots) return;
     if (c->shared) {
         pthread_mutex_lock(&c->pmu);
+        c->al_bg = 0;
+        pthread_cond_broadcast(&c->pcv);
         const int hi = c->want_hi;
         for (int k = 0; k < hi; k++)
             while (c->pstate[k] == PC_BUSY || c->pstate[k] == PC_NONE) pthread_cond_wait(&c->pcv, &c->pmu);

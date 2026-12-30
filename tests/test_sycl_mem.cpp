@@ -10,6 +10,8 @@
 #include <fcntl.h>
 #include <string>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -132,6 +134,8 @@ int main(int argc, char **argv) {
     sycl::queue &q = sy_queue();
     printf("device %s\n", sy_device_name());
 
+    const bool bg_child = (argc == 2 && !strcmp(argv[1], "--bg-unpace"));
+    const bool has_model = (argc > 1 && !bg_child);
     // The synthetic model file, as in tests/test_expert_cache.c but bigger so the cache spans several pieces.
     char path[4096];
     snprintf(path, sizeof path, "%s.%d.tmp", argv[0], (int)getpid()); // gpu_present runs this program too, possibly at the same time
@@ -155,6 +159,26 @@ int main(int argc, char **argv) {
     }
     pool *p = pool_create(2);
 
+    if (bg_child) {
+        const size_t sl = 3 * (303104 + 4096);
+        expect(ec_use_shared_pieces(1, 4 * sl) == 1, "bg-unpace ec_use_shared_pieces");
+        expert_cache *d = ec_create(p, path, sl * 2 * N_EXPERTS, N_LAYERS, N_EXPERTS, specs); // 16 pieces
+        expect(ec_start_small(d, 4) == 1, "bg-unpace ec_start_small");
+        const double t0 = now_sec();
+        ec_regrow_begin(d, 0);
+        ec_regrow_wait(d);
+        const double ms = (now_sec() - t0) * 1000.0;
+        const expert_pieces pc = ec_pieces(d);
+        printf("C7 bg-unpace: %d live pieces in %.1f ms (SLUICE_TEST_BG_PACE_MS=500)\n", pc.live, ms);
+        expect(pc.live == 16 && pc.allocated == 16, "bg-unpace allocated all 16 pieces");
+        expect(ms < 2500.0, "ec_regrow_wait did not unpace sleeping allocator threads");
+        ec_destroy(d);
+        ec_use_shared_pieces(0, 0);
+        pool_destroy(p);
+        unlink(path);
+        return 0;
+    }
+
     // A: the allocator returns what was asked for and a kernel can write its last byte.
     {
         const size_t n = 64 * MiB;
@@ -174,12 +198,12 @@ int main(int argc, char **argv) {
     const size_t RB = 256 * MiB;
     uint8_t *region = (uint8_t *)map_shared(RB);
     {
-        const char *src = argc > 1 ? argv[1] : path;
+        const char *src = has_model ? argv[1] : path;
         int fd = open(src, O_RDONLY | O_DIRECT), bfd = open(src, O_RDONLY);
         expect(fd >= 0 && bfd >= 0, "open the span source");
         const off_t fsz = lseek(bfd, 0, SEEK_END);
         const size_t span = 2 * MiB, nsp = 64;
-        const off_t base = argc > 1 ? (off_t)(1024 * MiB) : 0;
+        const off_t base = has_model ? (off_t)(1024 * MiB) : 0;
         const size_t stride = (((size_t)fsz - (size_t)base - span) / nsp) & ~(size_t)4095;
         uint8_t *ref = (uint8_t *)aligned_alloc(4096, span);
         for (size_t i = 0; i < nsp; i++) {
@@ -498,12 +522,34 @@ int main(int argc, char **argv) {
         printf("C4 one dispatch over cache slots and a fixed region: ok\n");
     }
 
+    // C7: allocator threads run at lowered nice without changing main thread priority, and ec_regrow_wait() unpaces immediately.
+    {
+        const int nice0 = getpriority(PRIO_PROCESS, 0);
+        expect(ec_use_shared_pieces(1, 4 * slot) == 1, "C7 ec_use_shared_pieces");
+        expert_cache *d = ec_create(p, path, slot * 2 * N_EXPERTS, N_LAYERS, N_EXPERTS, specs);
+        const int nice1 = getpriority(PRIO_PROCESS, 0);
+        expect(nice1 == nice0, "allocator thread priority change must not alter main thread nice");
+        ec_destroy(d);
+        expect(ec_use_shared_pieces(1, 0) == 1, "C7 ec_use_shared_pieces back to default");
+        fflush(stdout);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            setenv("SLUICE_TEST_BG_PACE_MS", "500", 1);
+            setenv("SLUICE_TEST_BG_CONC", "1", 1);
+            execl("/proc/self/exe", argv[0], "--bg-unpace", (char *)NULL);
+            _exit(127);
+        }
+        int st = 0;
+        expect(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "C7 bg-unpace child");
+        printf("C7 allocator priority (main nice %d unchanged) and unpace: ok\n", nice1);
+    }
+
     expect(sy_usable_bytes(region) == RB && sy_usable_bytes(region + 100 * MiB) == RB - 100 * MiB, "256 MiB map_shared sy_usable_bytes spans chunks");
     ec_destroy(c);
     unmap_shared(region, RB);
     expect(sy_usable_bytes(region) == 0 && sy_usable_bytes(region + 64 * MiB) == 0, "256 MiB map_shared sy_usable_bytes is 0 after unmap_shared");
 
-    if (argc > 1) {
+    if (has_model) {
         // M1 (review-4 low 2): a model with the MTP head imports its fixed regions, and freeing it releases them all.
         {
             gguf *g = gguf_open(argv[1]);
