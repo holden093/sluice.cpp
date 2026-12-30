@@ -22,11 +22,8 @@ float vec_dot(int n, const float *a, const float *b);
 void vec_mad(int n, float *y, const float *x, float a);
 void vec_scale(int n, float *y, float a);
 
-// Row of n values of a tensor of type F32, F16, BF16, Q8_0, Q5_K or IQ4_NL as floats (aborts on another type).
+// Row of n values of a tensor of type F32, F16, BF16, or packed XE2_* as floats (aborts on another type).
 void quant_decode_row(uint32_t type, const void *row, float *out, int n);
-
-// Row n floats of a Q8_0 tensor.
-void q8_0_decode_row(const void *row, float *out, int n);
 
 // Elementwise functions. Accuracy matches the reference: exp is its AVX2 polynomial.
 void vec_silu(int n, float *y, const float *x);

@@ -29,11 +29,10 @@ double now_us() { return std::chrono::duration<double, std::micro>(std::chrono::
 
 const char *type_name(uint32_t t) {
     switch (t) {
-        case T_Q8_0: return "Q8_0";
-        case T_Q4_K: return "Q4_K";
-        case T_Q5_K: return "Q5_K";
-        case T_Q6_K: return "Q6_K";
-        case T_IQ4_XS: return "IQ4_XS";
+        case T_XE2_Q8: return "XE2_Q8";
+        case T_XE2_Q4: return "XE2_Q4";
+        case T_XE2_Q3: return "XE2_Q3";
+        case T_XE2_Q2: return "XE2_Q2";
         case T_BF16: return "BF16";
         default: return "?";
     }

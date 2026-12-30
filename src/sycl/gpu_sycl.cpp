@@ -361,14 +361,14 @@ sk_rms rms_rows(const float *x, float *y, const float *w, int n, float eps, int 
 void record_shared(gpu *g, int il, int n);
 
 // Every kind starts with the attention norm and its quantization.
-// mask: the formats the layer's matrices read the norm in (fmt_mask). Q8_0 is the fused norm and quantization; Q8_K a second pass over the norm's output; the float is the output itself.
+// mask: the formats the layer's matrices read the norm in (fmt_mask). Q8_0 is the fused norm and quantization; the float is the output itself.
 void a_head(gpu *g, int il, int n, unsigned mask) {
     sk_layer = il;
     model *m = g->m;
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
     sk_rms p = rms_rows(a->cur, a->norm, l->attn_norm, m->n_embd, m->rms_eps, n);
-    if (mask & fmt_bit(GPU_IN_Q8_0)) sk_rmsnorm_quant(T_Q8_0, &p, a->qx0, a->qx0d);
+    if (mask & fmt_bit(GPU_IN_Q8_0)) sk_rmsnorm_quant(T_XE2_Q8, &p, a->qx0, a->qx0d);
     else sk_rmsnorm(&p);
     prof(g, "attn_norm+quant");
 }
@@ -436,7 +436,7 @@ void record_a_gdn(gpu *g, int il, int slot, int n, int pos0) {
             sk_rms p = rms_rows(a->big3, a->big3, l->ssm_norm, S, m->rms_eps, n * V);
             p.mul = a->big2;
             if (fo == GPU_IN_Q8_0) {
-                sk_rmsnorm_quant(T_Q8_0, &p, a->qbig, a->qbigd);
+                sk_rmsnorm_quant(T_XE2_Q8, &p, a->qbig, a->qbigd);
             } else {
                 sk_rmsnorm(&p);
             }
@@ -769,7 +769,7 @@ const gpu_kind gpu_kinds[ARCH_KIND_COUNT] = {
 // hc_mix -> DeltaNet or attention -> hc_combine -> hc_mix -> MoE -> hc_combine (model_q4_run_layer). Reached through gpu_sycl_q4_layer (a test hook) and, since Q4.9e, through q4_run, which the normal decode uses.
 // The hyper-connection kernels are those of Q4.9a, the matrices go through mm with the input format of their weight type, the quantization sites are the ones qwen35moe uses (quant_k,
 // quant_fmt). The stages are unfused where a tap is offered (a float tensor exists after each, so a test can look at it and give the next stage the CPU's). Without a tap on the boundary (Q4.10h-a)
-// the norm of all streams is ONE launch and makes the Q8_0 / Q8_K form of its output too, and the combine of a block into the residual is fused with the norm of the next mixer (sk_hc_combine_norm);
+// the norm of all streams is ONE launch and makes the Q8_0 form of its output too, and the combine of a block into the residual is fused with the norm of the next mixer (sk_hc_combine_norm);
 // SLUICE_HC_UNFUSED=1 keeps the unfused chain (one norm launch a stream, a separate quantization, a separate combine).
 
 struct Q4Run {
@@ -1014,7 +1014,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     q4_tap(r, "ffn_shg", a->sh_g, n, 1);
     const bool reuse_q8 = xe2_fuse_on() && (fmts & fmt_bit(GPU_IN_Q8_0)) && in_format(l->type_up) == GPU_IN_Q8_0 && in.q8 != nullptr;
     if (!reuse_q8) {
-        quant(l->type_up, x, n, D, a->qx, a->qxd); // the experts' input: Q8_K (or Q8_0 when not shared with block_in)
+        quant(l->type_up, x, n, D, a->qx, a->qxd); // the experts' input: Q8_0 when not shared with block_in
         q4_prof_part(g, "moe_route.quant_experts");
     }
     sk_route(a->logits_r, a->ids, a->weights, n, E);

@@ -34,6 +34,16 @@ extern "C" {
 #include "sycl/sycl_mem.h"
 #include "sycl/sycl_pack.h"
 
+// Temporary legacy GGML type IDs kept local to dead non-XE2 branches until test cleanup (Commit 5).
+enum {
+    T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_NL = 20,
+    T_IQ3_S = 21, T_IQ4_XS = 23, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18,
+    T_IQ1_S = 19, T_IQ2_S = 22, T_IQ1_M = 29, T_MXFP4 = 39,
+};
+#ifndef SK_PLANAR
+#define SK_PLANAR 0u
+#endif
+
 struct check_diff { double max_abs, max_ref; };
 
 // x holds up to CHECK_ROW floats, as in the removed Vulkan backend's gpu.c.

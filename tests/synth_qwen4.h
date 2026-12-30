@@ -106,8 +106,6 @@ SQ uint8_t q4byte(const char *name, size_t j) {
 
 static int q4_bf16, q4_spread, q4_single, q4_antirez; // the layout of the file being written
 SQ void q4add(q4model *m, const char *name, int type, int nd, int a, int b, int c, int part) {
-    if (q4_bf16 && nd == 2 && type != 0 && strstr(name, "_exps") == NULL && strcmp(name, "output.weight") && strcmp(name, "per_layer_token_embd.weight")) type = strcmp(name, "token_embd.weight") ? 30 : 8;
-    if (q4_antirez && nd >= 2 && type != 0) type = strstr(name, "_down_exps") ? type : strstr(name, "_exps") ? 12 : 30; // (the synthetic down rows are shorter than a Q4_K block)
     if (q4_single) part = 0;
     if (q4_spread) part = !strcmp(name, "per_layer_token_embd.weight") ? 1 : 1 + (m->n & 1);
     q4t *t = &m->t[m->n++];
@@ -125,32 +123,29 @@ SQ void q4add(q4model *m, const char *name, int type, int nd, int a, int b, int 
 
 SQ void q4layer(q4model *m, int il, const q4opts *o, int is_attn, int has_idx, int ple, int mtp) {
     char n[96];
-    // gate and up experts of the mixed file: a different pair in every layer
-    static const int mix_gate[Q4S_BLOCKS] = {12, 13, 14, 8, 12}, mix_up[Q4S_BLOCKS] = {23, 8, 12, 8, 12};
-    static const int das_gate[Q4S_BLOCKS] = {21, 18, 16, 22, 12}; // gate and up of the experts, per layer; the last is the MTP block (the down matrices stay Q8_0: their rows are 32 values here)
-#define G(plain, mixed_type) (o->mixed ? (mixed_type) : (plain))
+    // gate and up experts of the mixed file: BF16 / F32 / etc. (only BF16 is valid in raw GGUF files)
 #define NM(fmt) (snprintf(n, sizeof n, "blk.%d." fmt, il), n)
     const int hcd = Q4S_HC * Q4S_E;
-    q4add(m, NM("hc_attn_norm.weight"), (il == 0 && o->bad_type) ? 8 : 0, 1, hcd, 0, 0, 0);
+    q4add(m, NM("hc_attn_norm.weight"), (il == 0 && o->bad_type) ? 30 : 0, 1, hcd, 0, 0, 0);
     q4add(m, NM("hc_ffn_norm.weight"), 0, 1, hcd, 0, 0, 0);
-    q4add(m, NM("hc_attn_down_inject.weight"), 8, 2, hcd, Q4S_R + Q4S_HC, 0, 0);
-    q4add(m, NM("hc_ffn_down_inject.weight"), 8, 2, hcd, Q4S_R + Q4S_HC, 0, 0);
-    q4add(m, NM("hc_attn_up.weight"), (il == 1 && o->wrong_role == 3) ? 30 : 14, 2, Q4S_R, hcd, 0, 0);
-    q4add(m, NM("hc_ffn_up.weight"), 14, 2, Q4S_R, hcd, 0, 0);
+    q4add(m, NM("hc_attn_down_inject.weight"), 30, 2, hcd, Q4S_R + Q4S_HC, 0, 0);
+    q4add(m, NM("hc_ffn_down_inject.weight"), 30, 2, hcd, Q4S_R + Q4S_HC, 0, 0);
+    q4add(m, NM("hc_attn_up.weight"), (il == 1 && o->wrong_role == 3) ? 1 : 30, 2, Q4S_R, hcd, 0, 0);
+    q4add(m, NM("hc_ffn_up.weight"), 30, 2, Q4S_R, hcd, 0, 0);
     if (!(il == 2 && o->drop_tensor)) q4add(m, NM("ffn_gate_inp.weight"), 0, 2, Q4S_E, Q4S_NE, 0, 0);
     q4add(m, NM("ffn_gate_inp_shexp.weight"), 0, 1, Q4S_E, 0, 0, 0);
-    q4add(m, NM("ffn_gate_exps.weight"), (il == 0 && o->old_types == 1) ? 11 : (il == 0 && o->old_types == 2) ? 20 : (il == 1 && o->bf16_expert) ? 30 : o->bf16 ? (mtp ? 30 : 8) : o->daslab ? das_gate[il] : G(23, mix_gate[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
-    q4add(m, NM("ffn_up_exps.weight"), o->bf16 ? (mtp ? 30 : 8) : o->daslab ? das_gate[il] : G(23, mix_up[il]), 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
-    q4add(m, NM("ffn_down_exps.weight"), (o->bf16 && mtp) ? 30 : 8, 3, Q4S_FF, Q4S_E, Q4S_NE, 0);
-    q4add(m, NM("ffn_gate_shexp.weight"), (il == 1 && o->wrong_weight_type) ? 0 : (il == 1 && o->low_dense) ? 22 : (mtp && o->old_types == 4) ? 22 : (il == 1 && o->wrong_role == 2) ? 20 : (mtp && o->wrong_role == 5) ? 20 : o->daslab ? 12 : 8, 2, Q4S_E, Q4S_FF, 0, 0);
-    q4add(m, NM("ffn_up_shexp.weight"), 8, 2, Q4S_E, Q4S_FF, 0, 0);
-    q4add(m, NM("ffn_down_shexp.weight"), 8, 2, Q4S_FF, Q4S_E, 0, 0);
+    q4add(m, NM("ffn_gate_exps.weight"), (il == 0 && o->old_types == 1) ? 11 : (il == 0 && o->old_types == 2) ? 20 : (il == 1 && o->bf16_expert) ? 1 : 30, 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
+    q4add(m, NM("ffn_up_exps.weight"), 30, 3, Q4S_E, Q4S_FF, Q4S_NE, 0);
+    q4add(m, NM("ffn_down_exps.weight"), 30, 3, Q4S_FF, Q4S_E, Q4S_NE, 0);
+    q4add(m, NM("ffn_gate_shexp.weight"), (il == 1 && o->wrong_weight_type) ? 0 : (il == 1 && o->low_dense) ? 22 : (mtp && o->old_types == 4) ? 22 : (il == 1 && o->wrong_role == 2) ? 20 : (mtp && o->wrong_role == 5) ? 20 : 30, 2, Q4S_E, Q4S_FF, 0, 0);
+    q4add(m, NM("ffn_up_shexp.weight"), 30, 2, Q4S_E, Q4S_FF, 0, 0);
+    q4add(m, NM("ffn_down_shexp.weight"), 30, 2, Q4S_FF, Q4S_E, 0, 0);
     if (is_attn) {
         const int qd = Q4S_HD * Q4S_HEADS, kd = Q4S_HD * Q4S_HKV;
-        q4add(m, NM("attn_q.weight"), (il == 3 && o->old_types == 3) ? 22 : o->daslab ? 23 : 13, 2, Q4S_E, 2 * qd, 0, 0);
-        q4add(m, NM("attn_k.weight"), (il == 3 && o->wrong_role == 4) ? 20 : o->daslab ? 12 : mtp ? 8 : G(8, 30), 2, Q4S_E, kd, 0, 0);
-        q4add(m, NM("attn_v.weight"), mtp ? 8 : G(8, 30), 2, Q4S_E, kd, 0, 0);
-        q4add(m, NM("attn_output.weight"), 8, 2, qd, Q4S_E, 0, 0);
+        q4add(m, NM("attn_q.weight"), (il == 3 && o->old_types == 3) ? 22 : 30, 2, Q4S_E, 2 * qd, 0, 0);
+        q4add(m, NM("attn_k.weight"), (il == 3 && o->wrong_role == 4) ? 20 : 30, 2, Q4S_E, kd, 0, 0);
+        q4add(m, NM("attn_v.weight"), 30, 2, Q4S_E, kd, 0, 0);
+        q4add(m, NM("attn_output.weight"), 30, 2, qd, Q4S_E, 0, 0);
         q4add(m, NM("attn_q_norm.weight"), 0, 1, Q4S_HD, 0, 0, 0);
         q4add(m, NM("attn_k_norm.weight"), 0, 1, Q4S_HD, 0, 0, 0);
         if (has_idx) {
@@ -161,32 +156,31 @@ SQ void q4layer(q4model *m, int il, const q4opts *o, int is_attn, int has_idx, i
         }
     } else {
         const int conv = 2 * Q4S_SGROUPS * Q4S_SSTATE + Q4S_SVHEADS * Q4S_SSTATE, inner = Q4S_SVHEADS * Q4S_SSTATE;
-        q4add(m, NM("attn_qkv_gate.weight"), 13, 2, Q4S_E, conv + inner, 0, 0);
-        q4add(m, NM("ssm_beta_alpha.weight"), (il == 1 && o->wrong_role == 1) ? 12 : G(8, 30), 2, Q4S_E, 2 * Q4S_SVHEADS + (il == 1 && o->wrong_shape), 0, 0);
+        q4add(m, NM("attn_qkv_gate.weight"), 30, 2, Q4S_E, conv + inner, 0, 0);
+        q4add(m, NM("ssm_beta_alpha.weight"), (il == 1 && o->wrong_role == 1) ? 1 : 30, 2, Q4S_E, 2 * Q4S_SVHEADS + (il == 1 && o->wrong_shape), 0, 0);
         q4add(m, NM("ssm_conv1d.weight"), 0, 2, 4, conv, 0, 0);
         q4add(m, NM("ssm_dt.bias"), 0, 1, Q4S_SVHEADS, 0, 0, 0);
         q4add(m, NM("ssm_a"), 0, 1, Q4S_SVHEADS, 0, 0, 0);
         q4add(m, NM("ssm_norm.weight"), 0, 1, Q4S_SSTATE, 0, 0, 0);
-        q4add(m, NM("ssm_out.weight"), 8, 2, inner, Q4S_E, 0, 0);
+        q4add(m, NM("ssm_out.weight"), 30, 2, inner, Q4S_E, 0, 0);
     }
     if (ple) {
         q4add(m, NM("ple_key.weight"), 30, 2, 2 * Q4S_PLE_HEADS * Q4S_PLE_ROW, hcd, 0, 0);
         q4add(m, NM("ple_value.weight"), 30, 2, 2 * Q4S_PLE_HEADS * Q4S_PLE_ROW, Q4S_E, 0, 0);
-        q4add(m, NM("ple_conv1d.weight"), G(1, 30), 2, 4, hcd, 0, 0);
+        q4add(m, NM("ple_conv1d.weight"), o->mixed ? 30 : 1, 2, 4, hcd, 0, 0);
         q4add(m, NM("ple_norm_key.weight"), 0, 1, hcd, 0, 0, 0);
         q4add(m, NM("ple_norm_query.weight"), 0, 1, hcd, 0, 0, 0);
         q4add(m, NM("ple_norm_conv.weight"), 0, 1, hcd, 0, 0, 0);
     }
     if (mtp) {
-        q4add(m, NM("nextn.eh_proj.weight"), 13, 2, 2 * Q4S_E, Q4S_E, 0, 0);
+        q4add(m, NM("nextn.eh_proj.weight"), 30, 2, 2 * Q4S_E, Q4S_E, 0, 0);
         q4add(m, NM("nextn.enorm.weight"), 0, 1, Q4S_E, 0, 0, 0);
         q4add(m, NM("nextn.hnorm.weight"), 0, 1, hcd, 0, 0, 0);
         q4add(m, NM("nextn.hc_head_norm.weight"), 0, 1, hcd, 0, 0, 0);
-        q4add(m, NM("nextn.hc_head_down.weight"), 13, 2, hcd, Q4S_R, 0, 0);
-        q4add(m, NM("nextn.hc_head_up.weight"), 13, 2, Q4S_R, hcd, 0, 0);
+        q4add(m, NM("nextn.hc_head_down.weight"), 30, 2, hcd, Q4S_R, 0, 0);
+        q4add(m, NM("nextn.hc_head_up.weight"), 30, 2, Q4S_R, hcd, 0, 0);
     }
 #undef NM
-#undef G
 }
 
 // file image of one part: header, tensor infos, data
@@ -289,15 +283,15 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
     q4_spread = o->spread;
     q4_single = o->single;
     q4_antirez = o->antirez;
-    q4add(m, "token_embd.weight", o->mixed ? 30 : 13, 2, Q4S_E, o->vocab_text ? SV_VOCAB : Q4S_V, 0, 0);
-    q4add(m, "output.weight", o->nl_output ? 20 : 14, 2, Q4S_E, o->vocab_text ? SV_VOCAB : Q4S_V, 0, 0);
+    q4add(m, "token_embd.weight", 30, 2, Q4S_E, o->vocab_text ? SV_VOCAB : Q4S_V, 0, 0);
+    q4add(m, "output.weight", o->nl_output ? 20 : 30, 2, Q4S_E, o->vocab_text ? SV_VOCAB : Q4S_V, 0, 0);
     q4add(m, "output_hc_norm.weight", 0, 1, Q4S_HC * Q4S_E, 0, 0, 0);
-    q4add(m, "output_hc_down.weight", o->mixed ? 30 : 8, 2, Q4S_HC * Q4S_E, Q4S_R, 0, 0);
-    q4add(m, "output_hc_up.weight", o->mixed ? 30 : 8, 2, Q4S_R, Q4S_HC * Q4S_E, 0, 0);
+    q4add(m, "output_hc_down.weight", 30, 2, Q4S_HC * Q4S_E, Q4S_R, 0, 0);
+    q4add(m, "output_hc_up.weight", 30, 2, Q4S_R, Q4S_HC * Q4S_E, 0, 0);
     for (int il = 0; il < Q4S_BLOCKS; il++) q4layer(m, il, o, il == 3 || il == 4, il == 3 || il == 4, il == 1, il == 4);
     if (o->extra_tensor) q4add(m, "blk.0.mystery.weight", 0, 1, 32, 0, 0, 0);
     const int rows = o->wrong_ple_rows ? Q4S_PLE_ROWS - 1100 : Q4S_PLE_ROWS;
-    q4add(m, "per_layer_token_embd.weight", o->mixed ? 30 : 20, 2, Q4S_PLE_ROW, rows, 0, o->table_in_part1 ? 0 : 1);
+    q4add(m, "per_layer_token_embd.weight", 30, 2, Q4S_PLE_ROW, rows, 0, o->table_in_part1 ? 0 : 1);
     int total = m->n;
     char p1[512], p2[512];
     const int count = o->split_count ? o->split_count : o->spread ? 3 : o->single ? 1 : 2;

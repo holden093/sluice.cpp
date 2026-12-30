@@ -11,7 +11,7 @@ extern "C" {
 
 // Fused quantization rule across all sk_nc_* kernels taking `wtype`:
 //   wtype == 0, T_F32, T_BF16, T_F16 -> float output only (q, dq ignored)
-//   wtype == T_Q8_0 or T_XE2_*       -> Q8_0 (32-value blocks)
+//   wtype == T_XE2_*                 -> Q8_0 (32-value blocks)
 
 // 1. Static 3-stream weighted read + RMSNorm (+ optional fused quant).
 // streams [n][3][E], w_read [3], w_norm [E], y [n][E]. E <= 3072.

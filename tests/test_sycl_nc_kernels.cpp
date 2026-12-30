@@ -137,7 +137,7 @@ void test_hc_read_norm(int n, int E) {
             tmp[j] = wr[0] * st[t * 3 * E + j] + wr[1] * st[t * 3 * E + E + j] + wr[2] * st[t * 3 * E + 2 * E + j];
         ref_rmsnorm(tmp.data(), wn, ref.data() + static_cast<size_t>(t) * E, E, eps);
     }
-    for (uint32_t wt : {uint32_t(0), uint32_t(T_Q8_0), uint32_t(T_XE2_Q4)}) {
+    for (uint32_t wt : {uint32_t(0), uint32_t(T_XE2_Q8), uint32_t(T_XE2_Q4)}) {
         sk_nc_hc_read_norm(wt, st, wr, wn, y, q, dq, n, E, eps);
         sk_wait();
         char tag[64];
@@ -195,7 +195,7 @@ void test_layernorm(int n, int dim) {
         for (int i = 0; i < dim; i++) ref[t * dim + i] = static_cast<float>(xr[i] - mean) * inv * w[i] + b[i];
     }
     const std::vector<uint32_t> types = (dim % 32 == 0)
-        ? std::vector<uint32_t>{0, T_Q8_0, T_XE2_Q4}
+        ? std::vector<uint32_t>{0, T_XE2_Q8, T_XE2_Q4}
         : std::vector<uint32_t>{0};
     for (uint32_t wt : types) {
         sk_nc_layernorm(wt, x, w, b, y, q, dq, n, dim, eps);
@@ -230,7 +230,7 @@ void test_relu_sqr(size_t n) {
     char tag[64];
     snprintf(tag, sizeof tag, "relu_sqr_clamp n=%zu", n);
     check_tol(tag, max_abs(y, ref.data(), n), 1e-4f);
-    for (uint32_t wt : {uint32_t(T_Q8_0), uint32_t(T_XE2_Q4), uint32_t(T_XE2_Q2)}) {
+    for (uint32_t wt : {uint32_t(T_XE2_Q8), uint32_t(T_XE2_Q4), uint32_t(T_XE2_Q2)}) {
         memset(q, 0, n); memset(dq, 0, (n / 32) * 4);
         sk_nc_relu_sqr_clamp_quant(wt, x, y, q, dq, n, limit);
         sk_wait();
@@ -304,7 +304,7 @@ void test_combine_norm(int n, int K, int d_lat) {
                 tmp[j] += ws[t * K + k] * eo[(t * K + k) * d_lat + j];
         ref_rmsnorm(tmp.data(), nw, ref.data() + static_cast<size_t>(t) * d_lat, d_lat, eps);
     }
-    for (uint32_t wt : {uint32_t(0), uint32_t(T_Q8_0), uint32_t(T_XE2_Q3)}) {
+    for (uint32_t wt : {uint32_t(0), uint32_t(T_XE2_Q8), uint32_t(T_XE2_Q3)}) {
         sk_nc_combine_norm(wt, eo, ws, nw, y, q, dq, n, K, d_lat, eps);
         sk_wait();
         char tag[64];
@@ -329,7 +329,7 @@ void test_eh_concat(int n, int E) {
         ref_rmsnorm(e + t * E, en, ref.data() + t * 2 * E, E, eps);
         ref_rmsnorm(h + t * E, hn, ref.data() + t * 2 * E + E, E, eps);
     }
-    for (uint32_t wt : {uint32_t(0), uint32_t(T_Q8_0), uint32_t(T_XE2_Q4)}) {
+    for (uint32_t wt : {uint32_t(0), uint32_t(T_XE2_Q8), uint32_t(T_XE2_Q4)}) {
         sk_nc_eh_concat(wt, e, h, en, hn, y, q, dq, n, E, eps);
         sk_wait();
         char tag[64];
@@ -472,7 +472,7 @@ void test_gdp(int n, int n_keep, int h, int d, int v, int r, int K) {
             ref_rmsnorm(tmp.data(), sn + head * v, ref_gn.data() + off, v, rms_eps);
         }
     }
-    for (uint32_t wt : {uint32_t(0), uint32_t(T_Q8_0), uint32_t(T_XE2_Q4)}) {
+    for (uint32_t wt : {uint32_t(0), uint32_t(T_XE2_Q8), uint32_t(T_XE2_Q4)}) {
         sk_nc_gdp_gate_norm(wt, out, z, sn, y, q, dq, n, h, v, rms_eps);
         sk_wait();
         snprintf(tag, sizeof tag, "gdp_gate_norm h=%d t=%u", h, wt);

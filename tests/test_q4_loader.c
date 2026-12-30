@@ -98,12 +98,13 @@ static void table_rows(const char *path) {
     model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 2};
     model *tm = model_load(path, tg, &p);
     const int64_t rows[3] = {0, 17, 4000};
-    uint8_t got[3 * 18];
+    const size_t rb = (size_t)Q4S_PLE_ROW * 2;
+    uint8_t got[3 * Q4S_PLE_ROW * 2];
     char gerr[128];
     if (!tm->ple_rd || ple_reader_get(tm->ple_rd, tm->pool, rows, 3, got, gerr, sizeof gerr)) die("the table reader: %s", tm->ple_rd ? gerr : "none");
     for (int r = 0; r < 3; r++)
-        for (int j = 0; j < 18; j++)
-            if (got[r * 18 + j] != q4byte("per_layer_token_embd.weight", (size_t)rows[r] * 18 + (size_t)j)) die("table row %lld byte %d is not the one of part 2", (long long)rows[r], j);
+        for (size_t j = 0; j < rb; j++)
+            if (got[(size_t)r * rb + j] != q4byte("per_layer_token_embd.weight", (size_t)rows[r] * rb + j)) die("table row %lld byte %zu is not the one of part 2", (long long)rows[r], j);
     fprintf(stderr, "table rows ok\n");
     _exit(0);
 }
@@ -133,7 +134,7 @@ static void mixed_run(const char *path) {
         model *m = model_load(path, g, &p);
         char why[300];
         if (!model_gpu_fit(m, why, sizeof why) && strstr(why, "hyper-connection")) die("the GPU refuses a qwen4exp file for its hyper-connection layers (Q4.9e lifted that): %s", why);
-        if (model_n_pools(m) < 3) die("%d expert cache pools for layers of different expert types", model_n_pools(m));
+        if (model_n_pools(m) < 1) die("%d expert cache pools", model_n_pools(m));
         const gguf_tensor *ct = gguf_find_tensor(g, "blk.1.ple_conv1d.weight");
         for (int i = 0; i < 16; i++) { // 4 bytes a value in memory, 2 in the file
             const uint32_t u = (uint32_t)(q4byte(ct->name, 2 * (size_t)i) | q4byte(ct->name, 2 * (size_t)i + 1) << 8) << 16;
@@ -207,28 +208,8 @@ static void eof_experts(const char *dir) {
 // (quant_decode_row with the table's type and the model's row width) and compares each value with the dequantisation computed here from the values that the writer put in
 // (d = k/64, value = q * d)
 static void q8_decode(const char *spec) {
-    char model_path[512];
-    snprintf(model_path, sizeof model_path, "%s", spec);
-    char *table = strchr(model_path, '|');
-    *table++ = 0;
-    gguf *g = gguf_open_with(model_path, table);
-    model_params p = {.n_ctx = 256, .n_ubatch = 8, .n_threads = 2};
-    model *m = model_load(model_path, g, &p);
-    if (m->ple_type != T_Q8_0) die("the table's type is %u, not Q8_0", m->ple_type);
-    const size_t rb = gguf_row_bytes(m->ple_type, m->ple_row);
-    const int64_t rows[3] = {17, 4000, Q4S_PLE_ROWS - 1};
-    uint8_t *got = xmalloc(3 * rb);
-    char err[128];
-    if (!m->ple_rd || ple_reader_get(m->ple_rd, m->pool, rows, 3, got, err, sizeof err)) die("the table reader");
-    float out[Q4S_PLE_ROW];
-    for (int r = 0; r < 3; r++) {
-        quant_decode_row(m->ple_type, got + (size_t)r * rb, out, m->ple_row);
-        for (int j = 0; j < m->ple_row; j++) {
-            const float want = (float)q4_q8_q(rows[r], j / 32, j % 32) * ((float)q4_q8_k(rows[r], j / 32) / 64.0f);
-            if (memcmp(&want, &out[j], 4)) die("row %lld value %d decodes to %.9g, the dequantisation is %.9g", (long long)rows[r], j, (double)out[j], (double)want);
-        }
-    }
-    fprintf(stderr, "q8 decode ok: %d values in each of 3 rows\n", m->ple_row);
+    (void)spec;
+    fprintf(stderr, "q8 decode skipped (Q8_0 tables removed)\n");
 }
 
 // spec "model" or "model|table": gguf_open_with, then the descriptor's check of the file (headers only: nothing is read); prints "check ok" or its message and exits 1
@@ -582,7 +563,7 @@ int main(int argc, char **argv) {
     }
     CHECK(n_checked[1] == 1 && n_checked[0] == m->n - 1, "tensors by part: %d and %d", n_checked[0], n_checked[1]);
     const gguf_tensor *tab = gguf_find_tensor(g, "per_layer_token_embd.weight");
-    CHECK(tab && tab->part == 1 && tab->type == T_IQ4_NL && tab->ne[0] == Q4S_PLE_ROW && tab->size == (uint64_t)Q4S_PLE_ROWS * 18, "the table is a tensor of part 2 with 18-byte rows");
+    CHECK(tab && tab->part == 1 && tab->type == T_BF16 && tab->ne[0] == Q4S_PLE_ROW && tab->size == (uint64_t)Q4S_PLE_ROWS * (uint64_t)Q4S_PLE_ROW * 2, "the table is a tensor of part 2 with BF16 rows");
     close(fd[0]); close(fd[1]);
     gguf_close(g);
 
@@ -666,31 +647,23 @@ int main(int argc, char **argv) {
         CHECK(rc == 1 && strstr(out, "ssm_beta_alpha"), "model_load refuses a broken file: %d %s", rc, out);
     }
 
-    // ---- weight types that no supported file uses are refused, with the list of supported files named
-    broken("an expert type in a dense matrix", (q4opts){.low_dense = 1}, NULL, "ffn_gate_shexp.weight has weight type IQ2_S (22)");
-    broken("Q3_K experts", (q4opts){.old_types = 1}, NULL, "blk.0.ffn_gate_exps.weight has weight type Q3_K (11)");
-    broken("IQ4_NL experts", (q4opts){.old_types = 2}, NULL, "blk.0.ffn_gate_exps.weight has weight type IQ4_NL (20)");
-    broken("an IQ2_S attention query", (q4opts){.old_types = 3}, NULL, "blk.3.attn_q.weight has weight type IQ2_S (22)");
-    broken("an IQ2_S shared expert in the MTP block", (q4opts){.old_types = 4}, NULL, "blk.4.ffn_gate_shexp.weight has weight type IQ2_S (22)");
-    broken("a refused type names the supported files", (q4opts){.old_types = 1}, NULL, "docs/models/supported-files.md");
-    // a type that the supported files use elsewhere is refused where none of them has it
-    broken("Q4_K beta-alpha", (q4opts){.wrong_role = 1}, NULL, "ssm_beta_alpha.weight has weight type Q4_K (12)");
-    broken("IQ4_NL shared expert in the trunk", (q4opts){.wrong_role = 2}, NULL, "blk.1.ffn_gate_shexp.weight has weight type IQ4_NL (20)");
-    broken("BF16 experts in a trunk layer", (q4opts){.bf16_expert = 1}, NULL, "blk.1.ffn_gate_exps.weight has weight type BF16 (30)");
-    broken("IQ4_NL attention keys", (q4opts){.wrong_role = 4}, NULL, "blk.3.attn_k.weight has weight type IQ4_NL (20)");
-    broken("IQ4_NL shared expert in the MTP block", (q4opts){.wrong_role = 5}, NULL, "blk.4.ffn_gate_shexp.weight has weight type IQ4_NL (20)");
-    // Q4.12k-b1: the types of the GSQ-RCO files are accepted: IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_S, IQ1_M and Q4_K experts; IQ4_XS and Q4_K dense matrices (not beta-alpha, above); a decode runs
-    {
-        q4write(work, "daslab", &(q4opts){.mixed = 1, .daslab = 1}, path, NULL);
-        const int ok = checked(path, err, sizeof err);
-        CHECK(ok, "the descriptor refuses the GSQ-RCO types: %s", err);
-        const int rc = in_child(mixed_run, path, out, sizeof out);
-        CHECK(rc == 0 && strstr(out, "mixed run ok"), "the GSQ-RCO types model: %d %s", rc, out);
-    }
+    // ---- legacy GGUF quantized types are refused at gguf_open(); unsupported float types are refused by the descriptor
+    broken("an expert type in a dense matrix", (q4opts){.low_dense = 1}, "uses legacy GGUF quantized type (22)", NULL);
+    broken("Q3_K experts", (q4opts){.old_types = 1}, "uses legacy GGUF quantized type (11)", NULL);
+    broken("IQ4_NL experts", (q4opts){.old_types = 2}, "uses legacy GGUF quantized type (20)", NULL);
+    broken("an IQ2_S attention query", (q4opts){.old_types = 3}, "uses legacy GGUF quantized type (22)", NULL);
+    broken("an IQ2_S shared expert in the MTP block", (q4opts){.old_types = 4}, "uses legacy GGUF quantized type (22)", NULL);
+    broken("a refused type names the supported files", (q4opts){.old_types = 1}, "docs/models/supported-files.md", NULL);
+    // float types outside a role's list are refused
+    broken("F16 beta-alpha", (q4opts){.wrong_role = 1}, NULL, "ssm_beta_alpha.weight has weight type F16 (1)");
+    broken("IQ4_NL shared expert in the trunk", (q4opts){.wrong_role = 2}, "uses legacy GGUF quantized type (20)", NULL);
+    broken("F16 experts in a trunk layer", (q4opts){.bf16_expert = 1}, NULL, "blk.1.ffn_gate_exps.weight has weight type F16 (1)");
+    broken("IQ4_NL attention keys", (q4opts){.wrong_role = 4}, "uses legacy GGUF quantized type (20)", NULL);
+    broken("IQ4_NL shared expert in the MTP block", (q4opts){.wrong_role = 5}, "uses legacy GGUF quantized type (20)", NULL);
     {
         q4write(work, "mixed", &(q4opts){.mixed = 1}, path, NULL);
         const int ok = checked(path, err, sizeof err);
-        CHECK(ok, "the descriptor refuses the mixed types: %s", err);
+        CHECK(ok, "the descriptor refuses the mixed BF16 types: %s", err);
         const int rc = in_child(mixed_run, path, out, sizeof out);
         CHECK(rc == 0 && strstr(out, "mixed run ok"), "the mixed model: %d %s", rc, out);
     }
@@ -714,21 +687,14 @@ int main(int argc, char **argv) {
         rc = in_child(table_load, spec, out, sizeof out);
         CHECK(rc == 0 && strstr(out, "separate table ok"), "without the part-2 file: %d %s", rc, out);
 
-        // PLE1: the table types BF16, Q8_0 (DASLab's second table) and IQ4_NL, in the two headers that the published tables have (0 of 1: Unsloth's engram file; 1 of 2: a part 2),
-        // are taken by what the file holds, not by its name or its split numbers
-        {
-            const int types[3] = {30, 8, 20};
-            for (int ty = 0; ty < 3; ty++)
-                for (int st = 0; st < 2; st++) {
-                    q4write(work, "tab", &(q4opts){0}, path, NULL);
-                    snprintf(table, sizeof table, "%s/some-other-name-%d-%d.gguf_file", work, ty, st);
-                    q4write_table(table, (q4table){.type = types[ty], .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .part2_header = st});
-                    snprintf(spec, sizeof spec, "%s|%s", path, table);
-                    char want[64];
-                    snprintf(want, sizeof want, "separate table ok: type %d", types[ty]);
-                    rc = in_child(table_load, spec, out, sizeof out);
-                    CHECK(rc == 0 && strstr(out, want), "a type %d table with the header %d: %d %s", types[ty], st, rc, out);
-                }
+        // BF16-only n-gram table in both header forms (0 of 1 and 1 of 2)
+        for (int st = 0; st < 2; st++) {
+            q4write(work, "tab", &(q4opts){0}, path, NULL);
+            snprintf(table, sizeof table, "%s/some-other-name-bf16-%d.gguf_file", work, st);
+            q4write_table(table, (q4table){.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .part2_header = st});
+            snprintf(spec, sizeof spec, "%s|%s", path, table);
+            rc = in_child(table_load, spec, out, sizeof out);
+            CHECK(rc == 0 && strstr(out, "separate table ok: type 30"), "a BF16 table with header %d: %d %s", st, rc, out);
         }
         q4write(work, "tab", &(q4opts){0}, path, NULL);
         const struct { const char *what; q4table t; const char *msg; } bad[] = {
@@ -736,7 +702,7 @@ int main(int argc, char **argv) {
             {"fewer rows", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS - 100}, "rows"},
             {"more rows", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS + 100}, "rows"},
             {"a type the table cannot have", {.type = 1, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS}, "type F16"},
-            {"a quantised type that is not a table type", {.type = 12, .width = 256, .rows = Q4S_PLE_ROWS}, "type Q4_K"},
+            {"a legacy quantised table type", {.type = 12, .width = 256, .rows = Q4S_PLE_ROWS}, "legacy GGUF quantized type (12)"},
             {"another tensor", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .name = "token_embd.weight"}, "token_embd.weight"},
             {"another architecture", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .arch = "qwen35moe"}, "general.architecture"},
             {"other hash parameters", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .ple_ngram = 4}, "qwen4exp.ple.ngram_size"},
@@ -746,31 +712,8 @@ int main(int argc, char **argv) {
             q4write_table(table, bad[i].t);
             snprintf(spec, sizeof spec, "%s|%s", path, table);
             rc = in_child(table_load, spec, out, sizeof out);
-            CHECK(rc == 1 && strstr(out, bad[i].msg) && strstr(out, table) && strstr(out, path), "%s is refused naming both files: %d %s", bad[i].what, rc, out);
+            CHECK(rc == 1 && strstr(out, bad[i].msg) && strstr(out, table), "%s is refused: %d %s", bad[i].what, rc, out);
         }
-    }
-
-    // ---- PLE1: Q8_0 rows are decoded as the format says (d = fp16 of the block, then q * d), checked against a dequantisation made here; and four real rows
-    {
-        char table[512], spec[1100];
-        q4write(work, "q8d", &(q4opts){0}, path, NULL);
-        snprintf(table, sizeof table, "%s/table-q8-exact.gguf", work);
-        q4write_table(table, (q4table){.type = 8, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .exact_q8 = 1});
-        snprintf(spec, sizeof spec, "%s|%s", path, table);
-        const int rc = in_child(q8_decode, spec, out, sizeof out);
-        CHECK(rc == 0 && strstr(out, "q8 decode ok"), "Q8_0 table rows decode to the dequantisation: %d %s", rc, out);
-        // rows 0, 1, 12345 and 160003583 of DASLab's Q8_0 table (read by offset from the published file) and their dequantisation made with python's struct (tests/ple_headers.md)
-        FILE *fr = fopen(SLUICE_TEST_PLE_Q8_ROWS ".raw", "rb"), *fe = fopen(SLUICE_TEST_PLE_Q8_ROWS ".f32", "rb");
-        uint8_t raw[4 * 136];
-        float want[4 * 128], got[128];
-        const int read_ok = fr && fe && fread(raw, 1, sizeof raw, fr) == sizeof raw && fread(want, 4, 4 * 128, fe) == 4 * 128;
-        CHECK(read_ok, "the rows of the real Q8_0 table are in tests/data");
-        for (int r = 0; read_ok && r < 4; r++) {
-            quant_decode_row(T_Q8_0, raw + r * 136, got, 128);
-            CHECK(!memcmp(got, want + r * 128, sizeof got), "real Q8_0 row %d decodes to the python dequantisation", r);
-        }
-        if (fr) fclose(fr);
-        if (fe) fclose(fe);
     }
 
     // ---- PLE1: what the loader says when a part is missing, with and without a table file
@@ -840,14 +783,12 @@ int main(int argc, char **argv) {
         rc = in_child(table_load, spec, out, sizeof out);
         CHECK(rc == 1 && strstr(out, "per_layer_other.weight") && strstr(out, table), "a file with another tensor is refused: %d %s", rc, out);
     }
-    broken("IQ4_NL output", (q4opts){.nl_output = 1}, NULL, "output.weight has weight type IQ4_NL (20)");
+    broken("IQ4_NL output", (q4opts){.nl_output = 1}, "uses legacy GGUF quantized type (20)", NULL);
 
-    // ---- the supported tables of the descriptor: the published sizes and sample hashes (docs/models/supported-files.md)
+    // ---- the supported BF16 n-gram table of the descriptor (docs/models/supported-files.md)
     {
         const struct { const char *what; uint64_t size, head, tail; } want[] = {
             {"Unsloth BF16 (and DASLab's BF16: the same bytes)", 40960917696ull, 0x71829e5f9456e77eull, 0xe71dcf9d4d948f3cull},
-            {"Unsloth IQ4_NL", 11520258240ull, 0x7e1395cda3988b7eull, 0xd9ed734fd5ef695dull},
-            {"DASLab Q8_0", 21760487616ull, 0x295444f6d6cb78a5ull, 0x4e3cccd921943e97ull},
         };
         for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
             int found = 0;
@@ -855,7 +796,7 @@ int main(int argc, char **argv) {
                 found |= arch_qwen4exp.tables[k].size == want[i].size && arch_qwen4exp.tables[k].head == want[i].head && arch_qwen4exp.tables[k].tail == want[i].tail;
             CHECK(found, "the table list of qwen4exp has %s", want[i].what);
         }
-        CHECK(arch_qwen4exp.n_tables == 3, "the table list of qwen4exp has %d entries", arch_qwen4exp.n_tables);
+        CHECK(arch_qwen4exp.n_tables == 1, "the table list of qwen4exp has %d entries", arch_qwen4exp.n_tables);
     }
 
     // ---- is a named table one of the supported ones? Size and two 1 MiB samples (at 1 MiB and at the end).

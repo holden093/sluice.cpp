@@ -27,7 +27,7 @@ namespace {
 inline sycl::queue &Q() { return sk_queue(); }
 
 static inline bool is_q80_wtype(uint32_t wtype) {
-    return wtype == T_Q8_0 || gguf_is_xe2(wtype);
+    return gguf_is_xe2(wtype);
 }
 
 inline float bits_f(uint32_t u) { return sycl::bit_cast<float>(u); }
@@ -1586,7 +1586,7 @@ void sk_hc_norm(const float *x, float *y, const float *w, int n, int hc, int D, 
 }
 
 // Q4.10h-a: the same norm in ONE launch for all hc streams (row r = token * hc + stream, its weight w + stream * D), and with the quantization of the rows fused (the
-// Q8_0 or Q8_K form of the matrix that reads them: wtype T_Q8_0 or another quantized type), and the combine in front of it.
+// Q8_0 form of the matrix that reads them: wtype XE2_*), and the combine in front of it.
 static RmsArgs hc_rms_args(const float *x, float *y, const float *w, int n, int hc, int D, float eps) {
     RmsArgs a = {};
     a.x = x;

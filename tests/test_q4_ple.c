@@ -175,19 +175,21 @@ static matrix f32_matrix(int n_in, int n_out, float scale) {
     return w;
 }
 
-// A table of NROWS2 rows of IQ4_NL: valid blocks (a small half-precision scale, random nibbles).
+// A table of NROWS2 rows of BF16 (128 values = 256 bytes per row).
 #define NROWS2 16 * 50
-static void write_iq4_table(const char *path) {
+#define PLE_ROW_BYTES (128 * 2)
+static void write_bf16_table(const char *path) {
     FILE *f = fopen(path, "wb");
     uint8_t head[TOFF];
     memset(head, 0, sizeof head);
     fwrite(head, 1, sizeof head, f);
     for (int r = 0; r < NROWS2; r++)
-        for (int b = 0; b < 4; b++) {
-            uint8_t blk[18];
-            blk[0] = 0x00; blk[1] = 0x2C; // half 0.0625 * ... (0x2C00 = 0.0625)
-            for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)((rnd() + 1.0f) * 127.0f);
-            fwrite(blk, 1, 18, f);
+        for (int j = 0; j < 128; j++) {
+            const float v = rnd() * 0.1f;
+            uint32_t u;
+            memcpy(&u, &v, 4);
+            const uint16_t b = (uint16_t)((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+            fwrite(&b, 2, 1, f);
         }
     fclose(f);
 }
@@ -203,7 +205,7 @@ static model *make_model(const char *table_path, pool *pl) {
     m->ple_conv_kernel = 4;
     m->ple_hist_len = HLEN;
     m->ple_row = 128;
-    m->ple_type = T_IQ4_NL;
+    m->ple_type = T_BF16;
     m->ple = (ple_hash_params){.ngram = NGRAM, .heads = 8, .n_heads = 16, .eos = 7};
     m->ple.mult[0] = 23703573157769ull; m->ple.mult[1] = 20109073645365ull; m->ple.mult[2] = 8052911324071ull;
     for (int h = 0; h < 16; h++) { m->ple.vocab[h] = 49; m->ple.off[h] = (uint64_t)h * 50; } // rows h * 50 .. h * 50 + 48
@@ -221,7 +223,7 @@ static model *make_model(const char *table_path, pool *pl) {
     fill(l->ple_conv, (size_t)CH * 4, 0.7f);
     l->ple_norm_key = xmalloc((size_t)CH * 4); l->ple_norm_query = xmalloc((size_t)CH * 4); l->ple_norm_conv = xmalloc((size_t)CH * 4);
     for (int i = 0; i < CH; i++) { l->ple_norm_key[i] = 1.0f + 0.3f * rnd(); l->ple_norm_query[i] = 1.0f + 0.3f * rnd(); l->ple_norm_conv[i] = 1.0f + 0.3f * rnd(); }
-    m->ple_rd = ple_reader_open(table_path, TOFF, 72, NROWS2, 3, 128, 1);
+    m->ple_rd = ple_reader_open(table_path, TOFF, PLE_ROW_BYTES, NROWS2, 3, 128, 1);
     q4_extra_ops.alloc(m);
     return m;
 }
@@ -237,13 +239,13 @@ static void ref_ple(model *m, const float *res_in, int n, double *out) {
         int prev[2] = {t >= 1 ? m->kv_tokens[t - 1] : -1, t >= 2 ? m->kv_tokens[t - 2] : -1};
         int64_t rows[16];
         ple_hash_rows(&m->ple, m->kv_tokens[t], prev, rows);
-        uint8_t raw[16 * 72];
+        uint8_t raw[16 * PLE_ROW_BYTES];
         char err[128];
         pool *p1 = pool_create(1);
         if (ple_reader_get(m->ple_rd, p1, rows, 16, raw, err, sizeof err)) die("%s", err);
         pool_destroy(p1);
         float emb[2048];
-        for (int h = 0; h < 16; h++) quant_decode_row(T_IQ4_NL, raw + h * 72, emb + h * 128, 128);
+        for (int h = 0; h < 16; h++) quant_decode_row(T_BF16, raw + h * PLE_ROW_BYTES, emb + h * 128, 128);
         double key[CH], value[D];
         for (int c = 0; c < CH; c++) { double a = 0; for (int j = 0; j < 2048; j++) a += (double)((const float *)l->ple_key.data)[(size_t)c * 2048 + (size_t)j] * emb[j]; key[c] = a; }
         for (int c = 0; c < D; c++) { double a = 0; for (int j = 0; j < 2048; j++) a += (double)((const float *)l->ple_value.data)[(size_t)c * 2048 + (size_t)j] * emb[j]; value[c] = a; }
@@ -284,8 +286,8 @@ static double max_diff(const float *a, const double *b, size_t n, double *mx) {
 
 static void test_operator(const char *work) {
     char path[600];
-    snprintf(path, sizeof path, "%s/iq4_table.bin", work);
-    write_iq4_table(path);
+    snprintf(path, sizeof path, "%s/bf16_table.bin", work);
+    write_bf16_table(path);
     pool *pl = pool_create(3);
     model *m = make_model(path, pl);
     for (int t = 0; t < NT; t++) m->kv_tokens[t] = (t * 5 + 1) % 11; // includes the EOS id 7: the cut
@@ -419,8 +421,8 @@ static int all_bytes(const float *p, size_t floats, uint8_t v) {
 
 static void test_ahead(const char *work) {
     char path[600];
-    snprintf(path, sizeof path, "%s/iq4_table_ahead.bin", work);
-    write_iq4_table(path);
+    snprintf(path, sizeof path, "%s/bf16_table_ahead.bin", work);
+    write_bf16_table(path);
     unsetenv("SLUICE_PLE_AHEAD");
     unsetenv("SLUICE_TEST_PLE_PRE_DELAY_MS");
     ahead_rig R, *r = &R;

@@ -156,7 +156,7 @@ if(SLUICE_SYCL)
 endif()
 
 set(SLUICE_SOURCES
-    src/util.c src/gguf.c src/sluice_fmt.c src/lora.c src/arch.c src/arch_qwen35moe.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_iq1s.c src/quant_xe2.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
+    src/util.c src/gguf.c src/sluice_fmt.c src/lora.c src/arch.c src/arch_qwen35moe.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_xe2.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
     src/pool.c src/expert_cache.c src/state.c src/model.c src/model_nemochonk.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c)
 set(SLUICE_LIBS m pthread)
 
@@ -617,11 +617,9 @@ include(cmake/q4_6.cmake)
 # Q4.7: the qwen4exp MTP head (drafting) and its tests (cmake/q4_7.cmake).
 include(cmake/q4_7.cmake)
 
-# Q4.7b: the low-bit IQ types (cmake/q4_7b.cmake).
-include(cmake/q4_7b.cmake)
-
-# Q4.12k-a: block decoders of the expert types and the IQ1_S scalar dequantizer (cmake/q4_12k.cmake).
-include(cmake/q4_12k.cmake)
+# tools/memwatch.py ends promptly after SIGTERM (no model).
+add_test(NAME memwatch COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_memwatch.py ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/memwatch_work)
+set_tests_properties(memwatch PROPERTIES TIMEOUT 60)
 
 # Q4.8c: a separate n-gram table file (cmake/q4_8c.cmake).
 include(cmake/q4_8c.cmake)

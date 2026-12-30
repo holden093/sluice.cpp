@@ -6,6 +6,7 @@
 #include "model_impl.h"
 #include "gpu.h"
 #include "quant.h"
+#include "quant_xe2.h"
 #include "util.h"
 
 #include <math.h>
@@ -78,8 +79,10 @@ static void nc_fill_exps_meta(model *m, layer *l, const gguf *g, int il, expert_
     if (spec) {
         *spec = (expert_layer_spec){
             .gate_off = 0, .gate_bytes = 0,
-            .up_off = ec_file_offset(u_e->part, u_e->offset), .up_bytes = (uint32_t)(u_e->size / (uint64_t)m->n_expert),
-            .down_off = ec_file_offset(d_e->part, d_e->offset), .down_bytes = (uint32_t)(d_e->size / (uint64_t)m->n_expert),
+            .up_off = ec_file_offset(u_e->part, u_e->offset),
+            .up_bytes = u_e->expert_stride ? u_e->expert_stride : (uint32_t)(u_e->size / (uint64_t)m->n_expert),
+            .down_off = ec_file_offset(d_e->part, d_e->offset),
+            .down_bytes = d_e->expert_stride ? d_e->expert_stride : (uint32_t)(d_e->size / (uint64_t)m->n_expert),
         };
     }
 }
@@ -503,6 +506,19 @@ typedef struct {
     float *exp_out; // [n * K][d_lat]
 } nc_moe_work;
 
+static inline void nc_xe2_split_expert(uint32_t type, const uint8_t *base, int n_in, int n_rows,
+                                       const uint8_t **p0, const uint8_t **p1, const uint8_t **p2,
+                                       size_t *r0, size_t *r1, size_t *r2) {
+    *r0 = xe2_plane_row_bytes(type, 0, n_in);
+    *r1 = xe2_plane_row_bytes(type, 1, n_in);
+    *r2 = xe2_plane_row_bytes(type, 2, n_in);
+    const uint64_t o1 = xe2_align_up((uint64_t)n_rows * *r0, 64);
+    const uint64_t o2 = o1 + xe2_align_up((uint64_t)n_rows * *r1, 64);
+    *p0 = base;
+    *p1 = *r1 ? base + o1 : NULL;
+    *p2 = *r2 ? base + o2 : NULL;
+}
+
 static void nc_moe_expert_task(void *arg, int ei, int thread) {
     (void)thread;
     nc_moe_work *w = arg;
@@ -510,8 +526,11 @@ static void nc_moe_expert_task(void *arg, int ei, int thread) {
     const layer *l = w->l;
     const expert_ptrs *e = &w->ptrs[ei];
     const int d_lat = w->d_lat, f = w->f_exp;
-    const uint8_t *in_ptrs[4];
-    float out4[4];
+    const int up_xe2 = gguf_is_xe2(l->type_up), dn_xe2 = gguf_is_xe2(l->type_down);
+    const uint8_t *up0 = NULL, *up1 = NULL, *up2 = NULL, *dn0 = NULL, *dn1 = NULL, *dn2 = NULL;
+    size_t ur0 = 0, ur1 = 0, ur2 = 0, dr0 = 0, dr1 = 0, dr2 = 0;
+    if (up_xe2) nc_xe2_split_expert(l->type_up, e->up, d_lat, f, &up0, &up1, &up2, &ur0, &ur1, &ur2);
+    if (dn_xe2) nc_xe2_split_expert(l->type_down, e->down, f, d_lat, &dn0, &dn1, &dn2, &dr0, &dr1, &dr2);
     float *hbuf = xmalloc((size_t)f * 4);
     uint8_t *qdown = xmalloc(w->q_down);
 
@@ -519,14 +538,17 @@ static void nc_moe_expert_task(void *arg, int ei, int thread) {
         const nc_moe_entry me = w->entries[off + i];
         const uint8_t *qx = w->xq + (size_t)me.token * w->q_up;
         for (int r = 0; r < f; r++) {
-            const float u = l->dot_up(d_lat, e->up + (size_t)r * l->row_up, qx);
+            const float u = up_xe2
+                ? xe2_dot(l->type_up, d_lat, up0 + (size_t)r * ur0, up1 ? up1 + (size_t)r * ur1 : NULL, up2 ? up2 + (size_t)r * ur2 : NULL, qx)
+                : l->dot_up(d_lat, e->up + (size_t)r * l->row_up, qx);
             hbuf[r] = nc_relu_sqr_clamped(u, w->limit);
         }
-        (void)in_ptrs; (void)out4;
         quant_input(l->type_down, hbuf, qdown, f);
         float *dst = w->exp_out + ((size_t)me.token * (size_t)w->K + (size_t)me.slot) * (size_t)d_lat;
         for (int r = 0; r < d_lat; r++)
-            dst[r] = l->dot_down(f, e->down + (size_t)r * l->row_down, qdown);
+            dst[r] = dn_xe2
+                ? xe2_dot(l->type_down, f, dn0 + (size_t)r * dr0, dn1 ? dn1 + (size_t)r * dr1 : NULL, dn2 ? dn2 + (size_t)r * dr2 : NULL, qdown)
+                : l->dot_down(f, e->down + (size_t)r * l->row_down, qdown);
     }
     free(qdown);
     free(hbuf);
@@ -733,8 +755,8 @@ static void nc_mtp_load(model *m, const gguf *g, int n_ubatch) {
     const gguf_tensor *u_e = nc_need(dg, arch_tensor_name(m->arch, buf, sizeof buf, il, ARCH_T_UP_EXPS));
     const gguf_tensor *d_e = nc_need(dg, arch_tensor_name(m->arch, buf, sizeof buf, il, ARCH_T_DOWN_EXPS));
     l->expert_bytes_gate = 0;
-    l->expert_bytes_up = (size_t)(u_e->size / (uint64_t)m->n_expert);
-    l->expert_bytes_down = (size_t)(d_e->size / (uint64_t)m->n_expert);
+    l->expert_bytes_up = u_e->expert_stride ? u_e->expert_stride : (size_t)(u_e->size / (uint64_t)m->n_expert);
+    l->expert_bytes_down = d_e->expert_stride ? d_e->expert_stride : (size_t)(d_e->size / (uint64_t)m->n_expert);
     l->mem_gate = NULL;
     l->mem_up = map_shared(u_e->size);
     l->mem_down = map_shared(d_e->size);
@@ -788,11 +810,9 @@ static void nc_mtp_forward(model *m, const int *tokens, const float *h_in, int n
 
     m->arena_used = 0;
     float *concat = model_arena_alloc(m, (size_t)n * (size_t)E * 2 * 4);
-    uint8_t *row_buf = model_arena_alloc(m, m->embd_row);
     float *embd = model_arena_alloc(m, (size_t)E * 4);
     for (int t = 0; t < n; t++) {
-        read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
-        quant_decode_row(m->embd_type, row_buf, embd, E);
+        model_read_embed_row(m, tokens[t], embd);
         float *row = concat + (size_t)t * (size_t)E * 2;
         model_rms_norm_mul(E, row, embd, m->enorm, m->rms_eps);
         model_rms_norm_mul(E, row + E, h_in + (size_t)t * (size_t)E, m->hnorm, m->rms_eps);

@@ -97,25 +97,25 @@ static void dispatch(void) {
     model bad = fake(3, 256, 16, 2, 256);
     bad.n_layer = 3; bad.sched = plain; bad.n_sched = 3;
     assert(!model_gpu_fit(&bad, why, sizeof why) && strstr(why, "routes 3 experts"));
-    // Q4.9b: the embedding types the backend decodes (quant_decode_row on the CPU), and the weight types its kernels read; qwen4exp (hc > 0) is accepted since Q4.9e
+    // The embedding types the backend decodes (model_read_embed_row on the CPU), and the weight types its kernels read.
     q.n_sched = 3;
-    for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_Q8_0, (uint32_t)T_Q5_K, (uint32_t)T_BF16, (uint32_t)T_F16}) {
+    for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_BF16, (uint32_t)T_F16, (uint32_t)T_XE2_Q8, (uint32_t)T_XE2_Q4, (uint32_t)T_XE2_Q3, (uint32_t)T_XE2_Q2}) {
         q.embd_type = t;
         assert(model_gpu_fit(&q, why, sizeof why));
     }
-    for (uint32_t t : {(uint32_t)T_Q4_K, (uint32_t)T_Q6_K, (uint32_t)T_IQ4_XS, (uint32_t)T_IQ4_NL}) {
+    for (uint32_t t : {8u, 12u, 14u, 20u, 23u, 99u}) {
         q.embd_type = t;
         assert(!model_gpu_fit(&q, why, sizeof why) && strstr(why, "token embedding has weight type") && strstr(why, "does not decode"));
     }
-    q.embd_type = T_Q5_K;
-    q.hc = 4; // Q4.9e: qwen4exp runs on the GPU
+    q.embd_type = T_BF16;
+    q.hc = 4; // qwen4exp runs on the GPU
     assert(model_gpu_fit(&q, why, sizeof why));
     q.hc = 0;
     for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_BF16, (uint32_t)T_XE2_Q8, (uint32_t)T_XE2_Q4, (uint32_t)T_XE2_Q3, (uint32_t)T_XE2_Q2}) assert(gpu_sycl_type_ok(t));
-    for (uint32_t t : {(uint32_t)T_F16, (uint32_t)T_Q8_0, (uint32_t)T_Q4_K, (uint32_t)T_IQ4_NL, 99u}) assert(!gpu_sycl_type_ok(t));
+    for (uint32_t t : {(uint32_t)T_F16, 8u, 12u, 20u, 99u}) assert(!gpu_sycl_type_ok(t));
     // Routed experts: 3-part gated MoE requires XE2_* only (mixed allowed); 2-part non-gated MoE allows XE2_*, BF16, F32.
     {
-        const uint32_t xe2_ok[] = {T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2}, no[] = {T_BF16, T_F32, T_F16, T_Q8_0, T_IQ4_NL, T_Q4_K, 99};
+        const uint32_t xe2_ok[] = {T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2}, no[] = {T_BF16, T_F32, T_F16, 8u, 20u, 12u, 99u};
         for (uint32_t g : xe2_ok)
             for (uint32_t u : xe2_ok)
                 for (uint32_t d : xe2_ok) assert(!gpu_sycl_expert_refusal(g, u, d));
@@ -128,7 +128,7 @@ static void dispatch(void) {
         }
         for (uint32_t u : {(uint32_t)T_XE2_Q8, (uint32_t)T_XE2_Q4, (uint32_t)T_XE2_Q3, (uint32_t)T_XE2_Q2, (uint32_t)T_BF16, (uint32_t)T_F32})
             assert(!gpu_sycl_expert_refusal(UINT32_MAX, u, u));
-        for (uint32_t b : {(uint32_t)T_F16, (uint32_t)T_Q8_0, (uint32_t)T_MXFP4, (uint32_t)T_IQ4_NL, 99u}) {
+        for (uint32_t b : {(uint32_t)T_F16, 8u, 39u, 20u, 99u}) {
             assert(gpu_sycl_expert_refusal(UINT32_MAX, b, T_XE2_Q4) && gpu_sycl_expert_refusal(UINT32_MAX, T_XE2_Q4, b));
         }
     }

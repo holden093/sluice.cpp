@@ -1,4 +1,4 @@
-// A writer of small random qwen35moe GGUFs (Q8_0 matrices), shared by the synthetic-model tests. Weights come from the tensor's name and the salt, so two
+// A writer of small random qwen35moe GGUFs (BF16 matrices), shared by the synthetic-model tests. Weights come from the tensor's name and the salt, so two
 // models with the same salt and layer names get the same numbers.
 #pragma once
 #include "util.h"
@@ -58,23 +58,20 @@ SYN float *gen(const char *name, int salt, size_t rows, size_t cols, float scale
 SYN uint16_t to_f16(float x) { return (uint16_t)_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x), 0)); }
 SYN float from_f16(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h))); }
 
-// Q8_0 rows of n floats (n a multiple of 32); deq, when not NULL, gets the values the engine will read back
+// BF16 rows of n floats (round-to-nearest-even, matching src/quant.c); deq, when not NULL, gets the values the engine will read back
 SYN void quant_q8(bytes *out, const float *w, size_t rows, size_t n, float *deq) {
-    for (size_t r = 0; r < rows; r++)
-        for (size_t b = 0; b < n / 32; b++) {
-            const float *x = w + r * n + b * 32;
-            float amax = 0;
-            for (int i = 0; i < 32; i++) if (fabsf(x[i]) > amax) amax = fabsf(x[i]);
-            const uint16_t d16 = to_f16(amax / 127.0f);
-            const float d = from_f16(d16);
-            int8_t q[32];
-            for (int i = 0; i < 32; i++) {
-                q[i] = d > 0 ? (int8_t)lrintf(x[i] / d) : 0;
-                if (deq) deq[r * n + b * 32 + (size_t)i] = d * (float)q[i];
-            }
-            put(out, &d16, 2);
-            put(out, q, 32);
+    for (size_t i = 0; i < rows * n; i++) {
+        uint32_t u;
+        memcpy(&u, &w[i], 4);
+        const uint16_t b = ((u & 0x7fffffffu) > 0x7f800000u)
+            ? (uint16_t)((u >> 16) | 64u)
+            : (uint16_t)((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+        if (deq) {
+            const uint32_t r = (uint32_t)b << 16;
+            memcpy(&deq[i], &r, 4);
         }
+        put(out, &b, 2);
+    }
 }
 
 typedef struct { char name[96]; int ne[3]; int nd; int type; size_t off, size; } tinfo;
@@ -93,7 +90,7 @@ SYN void add_f32(tensors *ts, const char *name, int n, const float *v) {
 SYN void add_q8(tensors *ts, const char *name, int cols, int rows, int planes, const float *w, float *deq) {
     tinfo *t = &ts->t[ts->n++];
     snprintf(t->name, sizeof t->name, "%s", name);
-    t->ne[0] = cols; t->ne[1] = rows; t->ne[2] = planes; t->nd = planes > 1 ? 3 : 2; t->type = 8;
+    t->ne[0] = cols; t->ne[1] = rows; t->ne[2] = planes; t->nd = planes > 1 ? 3 : 2; t->type = 30;
     while (ts->data.n % 32) put(&ts->data, "", 1);
     t->off = ts->data.n;
     quant_q8(&ts->data, w, (size_t)rows * (size_t)planes, (size_t)cols, deq);

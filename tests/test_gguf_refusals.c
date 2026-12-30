@@ -64,6 +64,7 @@ static const struct { const char *file, *expect; } table[] = {
     {"f1a-08-types_too_short", "tokenizer.ggml.token_type holds"},
     {"f1a-08-types_u8", "tokenizer.ggml.token_type is not an array of int32 values"},
     {"f1a-09-tokens_count_wraps", "more than the header can hold"},
+    {"legacy_q4k_refused", "uses legacy GGUF quantized type (12), which is no longer supported; use a .sluice v1 model file"},
 };
 
 // Runs fn with stderr into a memory file; the text is returned (malloc'd)

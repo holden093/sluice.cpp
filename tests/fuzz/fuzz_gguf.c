@@ -117,10 +117,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     char path[64];
     static int armed;
     if (!armed++) {  // the stages that the corpus must reach (SLUICE_FUZZ_REACH_CHECK, support.h)
-        fz_expect("gguf-opened", 2491);
-        fz_expect("keys-walked", 2442);
-        fz_expect("tensors-looked-up", 374);
-        fz_expect("tokenizer-built", 1058);
+        fz_expect("gguf-opened", 2191);
+        fz_expect("keys-walked", 2159);
+        fz_expect("tensors-looked-up", 81);
+        fz_expect("tokenizer-built", 1055);
     }
     const int fd = fz_memfd(data, size, path, sizeof path);
     if (fd < 0) fz_fail("cannot make a memory file");

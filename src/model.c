@@ -176,9 +176,9 @@ const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
 
 // 1 when a GPU kernel set and the layer schedule fit the model; else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
-    // The embedding rows are decoded by quant_decode_row on the CPU (gpu_sycl_embed): the types of the supported files and the plain ones. (T_F32 = 0: a model struct that was never loaded, in the kernel-set tests)
-    if (m->embd_type != T_Q8_0 && m->embd_type != T_F32 && m->embd_type != T_Q5_K && m->embd_type != T_BF16 && m->embd_type != T_F16 && !gguf_is_xe2(m->embd_type)) {
-        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not decode (it takes Q8_0, Q5_K, BF16, F16, F32 and XE2_*)", m->embd_type);
+    // The embedding rows are decoded by model_read_embed_row on the CPU (gpu_sycl_embed): F32, F16, BF16 and XE2_*. (T_F32 = 0: a model struct that was never loaded, in the kernel-set tests)
+    if (m->embd_type != T_F32 && m->embd_type != T_BF16 && m->embd_type != T_F16 && !gguf_is_xe2(m->embd_type)) {
+        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not decode (it takes BF16, F16, F32 and XE2_*)", m->embd_type);
         return 0;
     }
     if (!sched_is_identity(m)) {
@@ -231,7 +231,7 @@ int model_context_reach(const model *m, char *why, size_t cap) {
 
 // True if no decode of this model falls back to the CPU, which reads the expert slots as the GGUF file stores them: the --dump-attn
 // debug path does. (--draft-max is capped at 62, so a verify never reaches the 64 rows the GPU path leaves to the CPU.) The SYCL backend
-// keeps planar IQ3_S slots only when it returns true.
+// keeps repacked expert slots only when it returns true.
 int model_gpu_always(const model *m) { return !m->dump_attn; }
 
 // Groups layers by expert size and splits the budget by each group's share of the
@@ -535,7 +535,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 
     char buf[128];
     const gguf_tensor *embd = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_TOKEN_EMBD));
-    if (embd->type != T_Q8_0 && embd->type != T_Q5_K && embd->type != T_BF16 && !gguf_is_xe2(embd->type)) die("%s: expected Q8_0, Q5_K, BF16 or XE2_*, found type %u", buf, embd->type);
+    if (embd->type != T_BF16 && !gguf_is_xe2(embd->type)) die("%s: expected BF16 or XE2_*, found type %u", buf, embd->type);
     m->embd_type = embd->type;
     m->n_vocab = (int)embd->ne[1];
     m->embd_fd = m->part_fd[embd->part];
@@ -775,8 +775,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     if (m->hc && m->ple_layer >= 0) { // the n-gram table: its own descriptor on part 2, O_DIRECT reads (src/model_ple.c)
         const gguf_tensor *tab = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_PLE_TABLE));
         const size_t row = gguf_row_bytes(tab->type, tab->ne[0]);
-        if ((tab->type != T_IQ4_NL && tab->type != T_Q8_0 && tab->type != T_BF16) || tab->ne[0] != m->ple_row || (uint64_t)tab->ne[1] < m->ple.vocab[m->ple.n_heads - 1] + m->ple.off[m->ple.n_heads - 1])
-            die("%s: the table is not rows of %d IQ4_NL, Q8_0 or BF16 values that cover the heads", buf, m->ple_row);
+        if (tab->type != T_BF16 || tab->ne[0] != m->ple_row || (uint64_t)tab->ne[1] < m->ple.vocab[m->ple.n_heads - 1] + m->ple.off[m->ple.n_heads - 1])
+            die("%s: the table is not rows of %d BF16 values that cover the heads", buf, m->ple_row);
         m->ple_type = tab->type;
         m->ple_rd = ple_reader_open(gguf_part_path(g, tab->part), tab->offset, row, (uint64_t)tab->ne[1], p->n_threads, 16384, 1);
     }
@@ -2471,12 +2471,12 @@ static void ffn(model *m, layer *l, int il, int si, const float *x, int n, float
         }
     } else {
         // A verification batch is short and is ordinary use. Only a prompt batch is a scan.
-        if (ec_repacked(cache)) die("the CPU path cannot read planar IQ3_S expert slots (SYCL backend)");
+        if (ec_repacked(cache)) die("the CPU path cannot read repacked expert slots (SYCL backend)");
         ec_acquire(cache, m->visit_local[si], uniq, n_groups, n >= SCAN_MIN_TOKENS, ptrs);
     }
     const double t_experts = now_sec();
 
-    // Up and gate share the Q8_K input format, so they share one quantization.
+    // Up and gate share the Q8_0 input format, so they share one quantization.
     moe_ctx c = {.m = m, .l = l, .n_groups = n_groups, .group_start = group_start, .members = members, .ptrs = ptrs};
     c.qx = quant_input_bytes(l->type_up, D);
     if (c.qx != quant_input_bytes(l->type_gate, D))

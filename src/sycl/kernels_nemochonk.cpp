@@ -94,8 +94,8 @@ inline FF sg_sum(sycl::sub_group sg, FF a) {
 // ---- quantization helpers (matching src/quant.c & kernels_misc.cpp bit-for-bit; Q8_0 32-element blocks only) ----
 inline int wtype_qmode(uint32_t wtype) {
     if (wtype == 0 || wtype == T_F32 || wtype == T_BF16 || wtype == T_F16) return 0;
-    if (wtype == T_Q8_0 || gguf_is_xe2(wtype)) return 32;
-    die("sycl nemochonk: unsupported weight type %u for fused quantization (expected F32/BF16/F16/Q8_0/XE2_*)", wtype);
+    if (gguf_is_xe2(wtype)) return 32;
+    die("sycl nemochonk: unsupported weight type %u for fused quantization (expected F32/BF16/F16/XE2_*)", wtype);
 }
 
 inline void quant32_block(const float *rb, int8_t *q_out, float *d_out) {

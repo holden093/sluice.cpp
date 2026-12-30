@@ -88,49 +88,11 @@ int main(void) {
         puts("nc_load bf16 trunk: PASS");
     }
 
-    // 2. Mixed low-bit IQ trunk (all 10 quant types)
-    {
-        gguf *g = gguf_open(iq);
-        model_params mp = {.n_ctx = 128, .n_ubatch = 16, .expert_cache_bytes = (size_t)128 << 20, .n_threads = 2, .gpu = 0};
-        model *m = model_load(iq, g, &mp);
-        assert(m->layers[2].type_up == T_IQ3_S && m->layers[2].type_down == T_IQ3_XXS);
-        assert(m->layers[3].type_up == T_IQ2_S && m->layers[3].type_down == T_IQ2_XS);
-        assert(m->layers[4].type_up == T_IQ2_XXS && m->layers[4].type_down == T_IQ1_S);
-        assert(m->layers[2].up_shexp.t->type == T_IQ1_M);
-        assert(m->layers[3].up_shexp.t->type == T_Q4_K);
-        assert(m->layers[4].up_shexp.t->type == T_Q8_0);
-        model_free(m);
-        gguf_close(g);
-        puts("nc_load iq trunk: PASS");
-    }
-
-    // 3. IQ trunk + companion MXFP4 MTP draft file
-    {
-        gguf *g = gguf_open(iq);
-        model_params mp = {.n_ctx = 128, .n_ubatch = 16, .expert_cache_bytes = (size_t)128 << 20, .n_threads = 2,
-                           .mtp = 1, .draft_max = 3, .draft_model = mtp_mxfp4, .gpu = 0};
-        model *m = model_load(iq, g, &mp);
-        const layer *h = &m->layers[m->head];
-        assert(m->draft && m->draft_g && m->draft_fd >= 0);
-        assert(h->mem_gate == NULL && h->mem_up != NULL && h->mem_down != NULL);
-        assert(h->type_up == T_MXFP4 && h->type_down == T_MXFP4);
-        assert(m->slots[m->head_slot].idx_raw != NULL && m->slots[m->head_slot].idx_pool == NULL);
-        assert(m->h_width == 512);
-        model_state *st = model_state_new(m);
-        model_state_save(m, st);
-        assert(model_state_load(m, st) == 1);
-        model_state_free(st);
-        mem_item items[MEM_MAX_ITEMS];
-        assert(model_mem_items(m, items) > 0);
-        model_free(m);
-        gguf_close(g);
-        puts("nc_load iq + mxfp4 mtp: PASS");
-    }
-
-    // 4. Refusals: --draft-max without --draft-model on trunk-only file, and mismatched draft model
+    // 2. Refusals: --draft-max without --draft-model on trunk-only file, and mismatched draft model
     fflush(stdout);
-    assert(load_expect_fail(iq, NULL, 1, "needs a model with one MTP block"));
-    assert(load_expect_fail(iq, iq, 1, "expected 1 MTP block"));
+    assert(load_expect_fail(bf16, NULL, 1, "needs a model with one MTP block"));
+    assert(load_expect_fail(bf16, bf16, 1, "expected 1 MTP block"));
+    (void)iq; (void)mtp_bf16; (void)mtp_mxfp4;
     puts("nc_load refusals: PASS");
     return 0;
 }

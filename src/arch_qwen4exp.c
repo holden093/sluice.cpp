@@ -157,19 +157,6 @@ static const char *type_name(uint32_t t) {
         case T_F32: return "F32";
         case T_F16: return "F16";
         case T_BF16: return "BF16";
-        case T_Q8_0: return "Q8_0";
-        case T_Q3_K: return "Q3_K";
-        case T_Q4_K: return "Q4_K";
-        case T_Q5_K: return "Q5_K";
-        case T_Q6_K: return "Q6_K";
-        case T_IQ3_S: return "IQ3_S";
-        case T_IQ4_XS: return "IQ4_XS";
-        case T_IQ4_NL: return "IQ4_NL";
-        case T_IQ1_M: return "IQ1_M";
-        case T_IQ2_XXS: return "IQ2_XXS";
-        case T_IQ2_XS: return "IQ2_XS";
-        case T_IQ2_S: return "IQ2_S";
-        case T_IQ3_XXS: return "IQ3_XXS";
         case T_XE2_Q8: return "XE2_Q8";
         case T_XE2_Q4: return "XE2_Q4";
         case T_XE2_Q3: return "XE2_Q3";
@@ -185,15 +172,13 @@ static int type_ok(uint32_t t, const uint32_t *allowed) {
 }
 
 // The weight types the supported files use, by role (docs/models/supported-files.md): a type outside a role's list is refused at load.
-#define PROJ (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_BF16, T_XE2_Q8, T_XE2_Q4, 0xffffffffu}      // dense matrices: attention, DeltaNet, shared expert, hyper-connection, MTP and output mixer
-// The GSQ-RCO files (Q4.12k-b1) also have Q4_K and IQ4_XS dense matrices, in these roles only: attention q, k, v and output, the DeltaNet's qkv and gate and output projection, the shared expert, the
-// hyper-connections' inject and up matrices, and the MTP block's eh_proj and head mixer. The beta-alpha matrix and the output mixer keep PROJ (BF16 in every supported file).
-#define PROJ_LOW (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_BF16, T_Q4_K, T_IQ4_XS, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu}
-#define EXPS (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_IQ3_S, T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu}         // routed expert matrices of the trunk
-#define EXPS_MTP (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_BF16, T_IQ3_S, T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu} // and of the MTP block
-#define HALF (const uint32_t[]){T_BF16, T_F16, T_Q8_0, T_XE2_Q8, 0xffffffffu}               // indexer and per-layer-embedding projections
-#define EMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, T_XE2_Q8, T_XE2_Q4, 0xffffffffu}      // output
-#define TOKEMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, T_XE2_Q8, T_XE2_Q4, 0xffffffffu}   // token embedding
+#define PROJ (const uint32_t[]){T_BF16, T_XE2_Q8, T_XE2_Q4, 0xffffffffu}      // dense matrices: attention, DeltaNet, shared expert, hyper-connection, MTP and output mixer
+#define PROJ_LOW (const uint32_t[]){T_BF16, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu}
+#define EXPS (const uint32_t[]){T_BF16, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu}         // routed expert matrices of the trunk (GPU requires XE2_*)
+#define EXPS_MTP (const uint32_t[]){T_BF16, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu} // and of the MTP block
+#define HALF (const uint32_t[]){T_BF16, T_F16, T_XE2_Q8, 0xffffffffu}               // indexer and per-layer-embedding projections
+#define EMBD (const uint32_t[]){T_BF16, T_XE2_Q8, T_XE2_Q4, 0xffffffffu}      // output
+#define TOKEMBD (const uint32_t[]){T_BF16, T_XE2_Q8, T_XE2_Q4, 0xffffffffu}   // token embedding
 #define F32_ONLY (const uint32_t[]){T_F32, 0xffffffffu}
 
 // One tensor: present, in part `part` when that is not 0, with the shape ne[0..nd) (a dimension of 0 is not checked) and one of the allowed types. Returns 0 and sets err on the first problem.
@@ -250,8 +235,8 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
         const uint64_t padded = (rows + 511) / 512 * 512; // the published tables pad the rows the hash can reach to a multiple of 512
         if (!tb || strcmp(gguf_part_path(g, tb->part), g->table))
             snprintf(err, errsz, "the n-gram table %s does not match the model %s: it has no tensor %s", g->table, model_path, name);
-        else if (tb->type != T_IQ4_NL && tb->type != T_BF16 && tb->type != T_Q8_0)
-            snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows are type %s, not IQ4_NL, Q8_0 or BF16", g->table, model_path, type_name(tb->type));
+        else if (tb->type != T_BF16)
+            snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows are type %s, not BF16", g->table, model_path, type_name(tb->type));
         else if (tb->ne[0] != p->q4.ple_row)
             snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows have %lld values, the model's %d", g->table, model_path, (long long)tb->ne[0], p->q4.ple_row);
         else if ((uint64_t)tb->ne[1] < rows || (uint64_t)tb->ne[1] > padded)
@@ -263,7 +248,7 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
         snprintf(err, errsz, ".sluice models omit the external n-gram table (%s): pass it with --ngram-table FILE", NAME(0, ARCH_T_PLE_TABLE));
         return 0;
     }
-    want(&c, NAME(0, ARCH_T_PLE_TABLE), 2, p->q4.ple_row, 0, 0, (const uint32_t[]){T_IQ4_NL, T_Q8_0, T_BF16, 0xffffffffu}, g->n_parts > 1 ? 1 : 0, 3); // a one-file model has it inside
+    want(&c, NAME(0, ARCH_T_PLE_TABLE), 2, p->q4.ple_row, 0, 0, (const uint32_t[]){T_BF16, 0xffffffffu}, g->n_parts > 1 ? 1 : 0, 3); // a one-file model has it inside
     if (!c.err[0]) {
         const gguf_tensor *tb = gguf_find_tensor(g, NAME(0, ARCH_T_PLE_TABLE));
         if ((uint64_t)tb->ne[1] < rows) snprintf(err, errsz, "the n-gram table has %lld rows, the head ranges need %llu", (long long)tb->ne[1], (unsigned long long)rows);
@@ -344,11 +329,9 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
     return 1;
 }
 
-// Unsloth's BF16 table (DASLab's BF16 table has the same bytes after its header) and the IQ4_NL table (part 2 of Unsloth's split model), and DASLab's Q8_0 table: the values of docs/models/supported-files.md.
+// The supported BF16 n-gram table (Unsloth / DASLab share identical bytes after the header): see docs/models/supported-files.md.
 static const arch_table TABLES[] = {
     {.size = 40960917696ull, .head = 0x71829e5f9456e77eull, .tail = 0xe71dcf9d4d948f3cull},
-    {.size = 11520258240ull, .head = 0x7e1395cda3988b7eull, .tail = 0xd9ed734fd5ef695dull},
-    {.size = 21760487616ull, .head = 0x295444f6d6cb78a5ull, .tail = 0x4e3cccd921943e97ull},
 };
 
 const arch_desc arch_qwen4exp = {

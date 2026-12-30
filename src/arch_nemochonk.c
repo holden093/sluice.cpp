@@ -220,19 +220,10 @@ static const char *nc_type_name(uint32_t t) {
         case T_F32: return "F32";
         case T_F16: return "F16";
         case T_BF16: return "BF16";
-        case T_Q8_0: return "Q8_0";
-        case T_Q4_K: return "Q4_K";
-        case T_Q5_K: return "Q5_K";
-        case T_Q6_K: return "Q6_K";
-        case T_IQ1_S: return "IQ1_S";
-        case T_IQ1_M: return "IQ1_M";
-        case T_IQ2_XXS: return "IQ2_XXS";
-        case T_IQ2_XS: return "IQ2_XS";
-        case T_IQ2_S: return "IQ2_S";
-        case T_IQ3_XXS: return "IQ3_XXS";
-        case T_IQ3_S: return "IQ3_S";
-        case T_IQ4_XS: return "IQ4_XS";
-        case T_MXFP4: return "MXFP4";
+        case T_XE2_Q8: return "XE2_Q8";
+        case T_XE2_Q4: return "XE2_Q4";
+        case T_XE2_Q3: return "XE2_Q3";
+        case T_XE2_Q2: return "XE2_Q2";
         default: return "an unknown type";
     }
 }
@@ -244,9 +235,9 @@ static int nc_type_ok(uint32_t t, const uint32_t *allowed) {
 }
 
 #define NC_SMALL     (const uint32_t[]){T_F32, T_F16, T_BF16, 0xffffffffu}
-#define NC_EMBD      (const uint32_t[]){T_BF16, T_Q8_0, T_Q5_K, T_Q6_K, T_Q4_K, T_IQ4_XS, T_IQ3_S, 0xffffffffu}
-#define NC_QUANT_ALL (const uint32_t[]){T_F32, T_F16, T_BF16, T_Q8_0, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ1_M, T_IQ1_S, 0xffffffffu}
-#define NC_EXPS      (const uint32_t[]){T_F32, T_F16, T_BF16, T_Q8_0, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ1_M, T_IQ1_S, T_MXFP4, 0xffffffffu}
+#define NC_EMBD      (const uint32_t[]){T_BF16, T_XE2_Q8, T_XE2_Q4, 0xffffffffu}
+#define NC_QUANT_ALL (const uint32_t[]){T_F32, T_F16, T_BF16, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu}
+#define NC_EXPS      (const uint32_t[]){T_F32, T_F16, T_BF16, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu}
 
 static int nc_want(nc_ck *c, const char *name, int nd, int64_t a, int64_t b, int64_t e, const uint32_t *types, int kind, int optional) {
     if (c->err[0]) return 0;

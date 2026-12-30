@@ -19,7 +19,7 @@ typedef struct {
     const char *name;
     int n_used, min_experts, max_experts, group, head_dim;
     int max_embd;        // hidden size: at most this (fused rmsnorm+quant row buffer, kernels_misc.cpp)
-    int embd_multiple;   // hidden size is a multiple of this (the planar IQ3_S gate/up rows read n_in = hidden size in 512s, kernels.cpp)
+    int embd_multiple;   // hidden size is a multiple of this
     int ff_multiple;     // expert width is a multiple of this (the batch kernels read n_in in 64s, kernels.cpp)
     int ssm_state;       // DeltaNet key/state columns (gdn, conv-tile, gated-norm kernels), when the model has recurrent layers
     int ssm_v_dim;       // DeltaNet value/state rows per head (0 means ssm_state: square state)
@@ -162,8 +162,8 @@ struct model {
     size_t embd_row;
     uint64_t embd_plane_off[3]; // per-plane file offsets for split-plane XE2_* token_embd
     size_t embd_plane_row[3];   // per-plane row byte sizes for split-plane XE2_* token_embd
-    uint32_t embd_type; // the type of token_embd (Q8_0, Q5_K, BF16, or XE2_*): model_read_embed_row
-    uint32_t ple_type;  // the type of the n-gram table's rows (IQ4_NL, Q8_0 or BF16)
+    uint32_t embd_type; // the type of token_embd (BF16 or XE2_*): model_read_embed_row
+    uint32_t ple_type;  // the type of the n-gram table's rows (BF16)
     uint32_t ple_conv_type; // the type of the n-gram conv weights (F16 or BF16): with BF16 the conv's inputs are rounded to BF16
 
     layer *layers;

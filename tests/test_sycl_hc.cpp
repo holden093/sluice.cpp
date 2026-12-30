@@ -394,7 +394,7 @@ static void check_fused(model *cpu, const bufs &b, const std::string &what, cons
     result(what, sub, rel_diff(want, b.y), bits_differing(want, b.y) + untouched(b.y, nx, nx + guard));
     // with Q8_0 quantization of the rows
     {
-        const uint32_t wtype = T_Q8_0;
+        const uint32_t wtype = T_XE2_Q8;
         const size_t qb = quant_input_bytes(wtype, hc * D);
         std::vector<uint8_t> cq(qb * (size_t)n);
         for (int t = 0; t < n; t++) quant_input(wtype, want.data() + (size_t)t * hc * D, cq.data() + (size_t)t * qb, hc * D);
@@ -409,18 +409,18 @@ static void check_fused(model *cpu, const bufs &b, const std::string &what, cons
     }
     // skip-xn Q8_0 fast path: sk_hc_norm_quant_sc + sk_hc_gate_mix_res
     {
-        const size_t qb = quant_input_bytes(T_Q8_0, hc * D), nd = nx / 32;
+        const size_t qb = quant_input_bytes(T_XE2_Q8, hc * D), nd = nx / 32;
         std::vector<uint8_t> cq(qb * (size_t)n);
-        for (int t = 0; t < n; t++) quant_input(T_Q8_0, want.data() + (size_t)t * hc * D, cq.data() + (size_t)t * qb, hc * D);
+        for (int t = 0; t < n; t++) quant_input(T_XE2_Q8, want.data() + (size_t)t * hc * D, cq.data() + (size_t)t * qb, hc * D);
         memset(b.q, 0x5a, nx + guard);
         nan(b.d, nd + guard / 32);
         nan(b.sc, ni + guard);
-        sk_hc_norm_quant_sc(T_Q8_0, b.x, w_norm, n, hc, D, cpu->rms_eps, b.q, b.d, b.sc);
+        sk_hc_norm_quant_sc(T_XE2_Q8, b.x, w_norm, n, hc, D, cpu->rms_eps, b.q, b.d, b.sc);
         sk_wait();
         long q_guard = 0;
         for (size_t i = nx; i < nx + guard; i++) q_guard += b.q[i] != 0x5a;
         snprintf(sub, sizeof sub, "sk_hc_norm_quant_sc Q8_0, n=%d: quantized values differing from the CPU's", n);
-        result(what, sub, 0, quant_differing(b, T_Q8_0, cq, nx) + q_guard + untouched(b.d, nd, nd + guard / 32) + untouched(b.sc, ni, ni + guard));
+        result(what, sub, 0, quant_differing(b, T_XE2_Q8, cq, nx) + q_guard + untouched(b.d, nd, nd + guard / 32) + untouched(b.sc, ni, ni + guard));
         // reconstruct (res * sc) * w * sigmoid(gate) via sk_hc_gate_mix_res vs sk_hc_gate_mix(want, gate)
         fill_inputs(b.z, nx, 3.0f, (unsigned)(n * 17 + 3));
         nan(b.w, nm + guard);
@@ -441,7 +441,7 @@ static void check_fused(model *cpu, const bufs &b, const std::string &what, cons
     if (n > 1) crops.push_back(n / 2);
     if (n > 2) crops.push_back(n - 1);
     for (int crop : crops) {
-        for (uint32_t wtype : {(uint32_t)0, (uint32_t)T_Q8_0}) {
+        for (uint32_t wtype : {(uint32_t)0, (uint32_t)T_XE2_Q8}) {
             const int m = n - crop;
             const size_t ny = (size_t)m * hc * D;
             fill_inputs(b.x, nx, 6.0f, (unsigned)n + 11);
@@ -482,19 +482,19 @@ static void check_fused(model *cpu, const bufs &b, const std::string &what, cons
             memset(b.q, 0x5a, nx + guard);
             nan(b.d, nx / 32 + guard / 32);
             nan(b.sc, ni + guard);
-            sk_hc_combine_norm_sc(T_Q8_0, b.x, b.z, b.w, w_norm, n, crop, hc, D, cpu->rms_eps, b.q, b.d, b.sc);
+            sk_hc_combine_norm_sc(T_XE2_Q8, b.x, b.z, b.w, w_norm, n, crop, hc, D, cpu->rms_eps, b.q, b.d, b.sc);
             sk_wait();
             snprintf(sub, sizeof sub, "sk_hc_combine_norm_sc Q8_0, n=%d crop=%d: residual (%ld bits differ)", n, crop, bits_differing(res, b.x));
             result(what, sub, rel_diff(res, b.x), untouched(b.x, nx, nx + guard));
             std::vector<float> got(b.x, b.x + nx), norm(ny);
             cpu_norm_rows(cpu, got.data() + (size_t)crop * hc * D, w_norm, m * hc, norm.data());
-            const size_t qb = quant_input_bytes(T_Q8_0, hc * D);
+            const size_t qb = quant_input_bytes(T_XE2_Q8, hc * D);
             std::vector<uint8_t> cq(qb * (size_t)m);
-            for (int t = 0; t < m; t++) quant_input(T_Q8_0, norm.data() + (size_t)t * hc * D, cq.data() + (size_t)t * qb, hc * D);
+            for (int t = 0; t < m; t++) quant_input(T_XE2_Q8, norm.data() + (size_t)t * hc * D, cq.data() + (size_t)t * qb, hc * D);
             long q_guard = 0;
             for (size_t i = ny; i < ny + guard; i++) q_guard += b.q[i] != 0x5a;
             snprintf(sub, sizeof sub, "sk_hc_combine_norm_sc Q8_0, n=%d crop=%d: quantized values differing from the CPU's", n, crop);
-            result(what, sub, 0, quant_differing(b, T_Q8_0, cq, ny) + q_guard + untouched(b.d, nd, nd + guard / 32) + untouched(b.sc, nsc, nsc + guard));
+            result(what, sub, 0, quant_differing(b, T_XE2_Q8, cq, ny) + q_guard + untouched(b.d, nd, nd + guard / 32) + untouched(b.sc, nsc, nsc + guard));
             // verify sc feeds sk_hc_gate_mix_res cleanly for the post-crop rows
             const size_t mg = (size_t)m * D;
             fill_inputs(b.z, ny, 3.0f, (unsigned)(n * 29 + crop + 5));

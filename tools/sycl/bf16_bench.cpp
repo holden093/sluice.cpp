@@ -234,7 +234,6 @@ int main(int argc, char **argv) {
         if (only && strcmp(only, s.name)) continue;
         run_type(s, T_BF16, s.n_rows, reps);
         run_type(s, T_F32, std::max(1, s.n_rows / 2), reps); // the same bytes as the BF16 matrix
-        run_type(s, T_Q8_0, s.n_rows, reps);
     }
     return 0;
 }
