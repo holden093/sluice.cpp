@@ -56,6 +56,19 @@ int child(const std::string &what) {
         sy_release_region(m + BYTES / 2);
         return 0;
     }
+    if (what == "chunk-ok" || what == "chunk-over") {
+        // single 128 MiB region imported as 2x64 MiB chunks
+        const size_t MB64 = (size_t)64 << 20;
+        const size_t MB128 = (size_t)128 << 20;
+        char *m = static_cast<char *>(mmap(nullptr, MB128, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+        if (m == MAP_FAILED) return 2;
+        if (sy_import_region(m, MB128) != 2) { munmap(m, MB128); return 2; }
+        const size_t off = (what == "chunk-ok" ? MB64 : MB128) - BYTES / 2;
+        run(x, reinterpret_cast<float *>(m + off));
+        sy_release_region(m);
+        munmap(m, MB128);
+        return 0;
+    }
     if (what == "null") run(x, nullptr);
     if (what == "short") run(x, shared(4096));
     if (what == "host") run(x, static_cast<float *>(aligned_alloc(4096, BYTES)));
@@ -113,6 +126,8 @@ int main(int argc, char **argv) {
     if (argc > 1) return child(argv[1]);
     static const struct { const char *what, *kernel, *arg, *why; } cases[] = {
         {"ok", nullptr, nullptr, nullptr},
+        {"chunk-ok", nullptr, nullptr, nullptr},
+        {"chunk-over", "sk_rmsnorm", "'y'", "is longer than its allocation"},
         {"null", "sk_rmsnorm", "'y'", "is null"},
         {"short", "sk_rmsnorm", "'y'", "is longer than its allocation"},
         {"host", "sk_rmsnorm", "'y'", "is in no device allocation"},

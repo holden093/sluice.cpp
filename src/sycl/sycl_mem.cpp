@@ -4,10 +4,12 @@
 #include "sycl_guard.h"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <sched.h>
 #include <sys/mman.h>
 #include <memory>
 #include <string>
@@ -20,7 +22,9 @@ std::string g_error = "not initialized";
 std::string g_name;
 int g_state = -1; // -1 not tried, 0 failed, 1 ready
 std::map<void *, std::vector<void *>> g_imports; // region -> imported chunks
-std::mutex g_mu; // g_imports, g_zombies and g_free_calls: the expert cache's allocator threads import pieces while the main thread frees or counts them
+std::map<void *, size_t> g_import_bytes; // region -> bytes, for live total and multi-chunk sy_usable_bytes (g_mu)
+size_t g_total_imports; // regions imported so far, released or not (g_mu)
+std::mutex g_mu; // g_imports, g_import_bytes, g_total_imports, g_zombies and g_free_calls: the expert cache's allocator threads import pieces while the main thread frees or counts them
 struct Zombie { void *p; size_t n; double t; };
 std::vector<Zombie> g_zombies; // freed imports whose munmap is deferred
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -120,34 +124,48 @@ void sy_free(void *p) {
 }
 
 size_t sy_usable_bytes(const void *p) {
+    if (!p || !g_ctx) return 0;
+    const uintptr_t addr = (uintptr_t)p;
+    size_t reg_rem = 0;
+    bool in_import = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto it = g_import_bytes.upper_bound(const_cast<void *>(p));
+        if (it != g_import_bytes.begin()) {
+            --it;
+            const uintptr_t reg_base = (uintptr_t)it->first;
+            const size_t reg_bytes = it->second;
+            if (addr >= reg_base && addr - reg_base < reg_bytes) {
+                reg_rem = reg_bytes - (addr - reg_base);
+                in_import = true;
+            }
+        }
+    }
     void *base = nullptr;
     size_t size = 0;
     if (zeMemGetAddressRange(g_ctx, p, &base, &size) != ZE_RESULT_SUCCESS) return 0;
-    return size - (size_t)((const char *)p - (const char *)base);
+    if (in_import) return reg_rem;
+    return size - (addr - (uintptr_t)base);
 }
 
-static size_t g_total_imports; // regions imported so far, released or not (g_mu)
-static std::map<void *, size_t> g_import_bytes; // region -> bytes, for the live total (g_mu)
 size_t sy_import_region(void *p, size_t bytes) {
+    if (!p) { g_error = "sy_import_region: null pointer"; return 0; }
+    if (bytes == 0) { g_error = "sy_import_region: zero bytes"; return 0; }
     if (!sy_available()) return 0;
     { std::lock_guard<std::mutex> lk(g_mu); reap_zombies(); }
     bytes = (bytes + PAGE - 1) & ~(PAGE - 1);
     std::vector<void *> chunks;
-    ze_result_t rc;
-    void *whole = import_one(p, bytes, &rc);
-    if (whole) {
-        chunks.push_back(whole);
-    } else {
-        for (size_t o = 0; o < bytes; o += CHUNK) {
-            const size_t n = bytes - o < CHUNK ? bytes - o : CHUNK;
-            void *c = import_one((char *)p + o, n, &rc);
-            if (!c) {
-                for (void *u : chunks) zeMemFree(g_ctx, u);
-                g_error = "zeMemAllocHost memmap import failed, rc 0x" + std::to_string((unsigned)rc);
-                return 0;
-            }
-            chunks.push_back(c);
+    ze_result_t rc = ZE_RESULT_SUCCESS;
+    for (size_t o = 0; o < bytes; o += CHUNK) {
+        const size_t n = bytes - o < CHUNK ? bytes - o : CHUNK;
+        void *c = import_one((char *)p + o, n, &rc);
+        if (!c) {
+            for (void *u : chunks) zeMemFree(g_ctx, u);
+            g_error = "zeMemAllocHost memmap import failed, rc 0x" + std::to_string((unsigned)rc);
+            return 0;
         }
+        chunks.push_back(c);
+        if (o + n < bytes) sched_yield();
     }
     {
         std::lock_guard<std::mutex> lk(g_mu);

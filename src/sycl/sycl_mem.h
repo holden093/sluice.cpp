@@ -25,8 +25,9 @@ size_t sy_usable_bytes(const void *p);
 size_t sy_free_calls(void);
 
 // Imports memory sluice owns (page-aligned, e.g. map_locked) with
-// ze_external_memmap_sysmem_ext_desc_t, so a kernel can use it at the same address. One import of the
-// whole region, else 64 MiB chunks. Returns the number of imports, 0 on failure (sy_error says why).
+// ze_external_memmap_sysmem_ext_desc_t, so a kernel can use it at the same address. Always imports in
+// 64 MiB chunks (yielding between chunks) to avoid long xe driver stalls. Returns the number of chunks,
+// 0 on failure (sy_error says why). Multi-chunk imports still count as one live region in sy_live_imports().
 // The region is imported once and released by sy_release_region before it is unmapped.
 size_t sy_import_region(void *p, size_t bytes);
 void sy_release_region(void *p);

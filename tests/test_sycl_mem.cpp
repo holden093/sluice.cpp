@@ -228,6 +228,39 @@ int main(int argc, char **argv) {
         printf("B2 live import bytes: ok\n");
     }
 
+    // B3: sy_import_region always chunks in 64 MiB pieces, counts as 1 live region, and sy_usable_bytes spans chunks
+    {
+        const size_t MB192 = 192 * MiB;
+        uint8_t *mc = (uint8_t *)map_locked(MB192);
+        expect(sy_import_region(nullptr, 4096) == 0, "sy_import_region rejects NULL");
+        expect(sy_import_region(mc, 0) == 0, "sy_import_region rejects zero bytes");
+        const size_t imp0 = sy_live_imports(), bytes0 = sy_live_import_bytes(), frees0 = sy_free_calls();
+        const size_t nch = sy_import_region(mc, MB192);
+        expect(nch == 3, "192 MiB sy_import_region returns 3 chunks of 64 MiB");
+        expect(sy_live_imports() == imp0 + 1, "multi-chunk import counts as 1 live region");
+        expect(sy_live_import_bytes() == bytes0 + MB192, "multi-chunk import adds exact region bytes");
+        expect(sy_usable_bytes(mc) == MB192, "sy_usable_bytes at base of 192 MiB multi-chunk region");
+        expect(sy_usable_bytes(mc + 100 * MiB) == MB192 - 100 * MiB, "sy_usable_bytes inside second chunk of 192 MiB region");
+        // Verify GPU reads/writes across both 64 MiB chunk boundaries
+        const size_t b1 = 64 * MiB - 2048, b2 = 128 * MiB - 2048;
+        memset(mc + b1, 0x11, 4096);
+        memset(mc + b2, 0x22, 4096);
+        q.parallel_for(sycl::range<1>(4096), [=](sycl::id<1> i) {
+            mc[b1 + i[0]] = (uint8_t)(mc[b1 + i[0]] + (i[0] & 0xff));
+            mc[b2 + i[0]] = (uint8_t)(mc[b2 + i[0]] + ((i[0] * 3) & 0xff));
+        }).wait();
+        kernel_guard(q, "kernel read/write across 64 MiB chunk boundaries");
+        for (size_t i = 0; i < 4096; i++) {
+            expect(mc[b1 + i] == (uint8_t)(0x11 + (i & 0xff)), "first 64 MiB boundary readback");
+            expect(mc[b2 + i] == (uint8_t)(0x22 + ((i * 3) & 0xff)), "second 64 MiB boundary readback");
+        }
+        unmap_shared(mc, MB192);
+        expect(sy_live_imports() == imp0 && sy_live_import_bytes() == bytes0, "multi-chunk release restores live counts");
+        expect(sy_free_calls() == frees0 + 1, "multi-chunk release counts as 1 free call");
+        expect(sy_usable_bytes(mc) == 0 && sy_usable_bytes(mc + 64 * MiB) == 0, "sy_usable_bytes is 0 after unmap_shared");
+        printf("B3 chunked sy_import_region (3x64 MiB): ok\n");
+    }
+
     // C: the cache as pieces.
     expect(ec_use_shared_pieces(1, 0) == 1, "ec_use_shared_pieces");
     const size_t slot = 3 * (303104 + 4096);
@@ -465,8 +498,10 @@ int main(int argc, char **argv) {
         printf("C4 one dispatch over cache slots and a fixed region: ok\n");
     }
 
+    expect(sy_usable_bytes(region) == RB && sy_usable_bytes(region + 100 * MiB) == RB - 100 * MiB, "256 MiB map_shared sy_usable_bytes spans chunks");
     ec_destroy(c);
     unmap_shared(region, RB);
+    expect(sy_usable_bytes(region) == 0 && sy_usable_bytes(region + 64 * MiB) == 0, "256 MiB map_shared sy_usable_bytes is 0 after unmap_shared");
 
     if (argc > 1) {
         // M1 (review-4 low 2): a model with the MTP head imports its fixed regions, and freeing it releases them all.
