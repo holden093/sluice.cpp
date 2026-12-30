@@ -1,5 +1,5 @@
 # Q4.9b build entries: the GPU backend's dense path and embedding decode against the CPU, on real files. SYCL build only; each entry needs its model variable and a GPU
-# (skips without): -DSLUICE_TEST_MODEL_QWEN4 (Unsloth), -DSLUICE_TEST_MODEL_ANTIREZ, -DSLUICE_TEST_MODEL (qwen35moe).
+# (skips without): -DSLUICE_TEST_MODEL_QWEN4 (Unsloth), -DSLUICE_TEST_MODEL_ANTIREZ, -DSLUICE_TEST_MODEL (optional extra model).
 if(SLUICE_SYCL AND (SLUICE_TEST_MODEL_QWEN4 OR SLUICE_TEST_MODEL_ANTIREZ OR SLUICE_TEST_MODEL))
     add_executable(test_sycl_dense tests/test_sycl_dense.cpp)
     target_compile_options(test_sycl_dense PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
@@ -14,7 +14,7 @@ if(SLUICE_SYCL AND (SLUICE_TEST_MODEL_QWEN4 OR SLUICE_TEST_MODEL_ANTIREZ OR SLUI
         endif()
     endforeach()
     if(SLUICE_TEST_MODEL)
-        add_test(NAME sycl_dense_q35 COMMAND test_sycl_dense ${SLUICE_TEST_MODEL})
-        set_tests_properties(sycl_dense_q35 PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 1800)
+        add_test(NAME sycl_dense_extra COMMAND test_sycl_dense ${SLUICE_TEST_MODEL})
+        set_tests_properties(sycl_dense_extra PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 1800)
     endif()
 endif()

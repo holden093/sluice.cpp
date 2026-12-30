@@ -1,5 +1,5 @@
 // Architecture qwen4exp (Qwen4-35B-A3B): its GGUF keys and tensor names, and the check that a file holds every tensor of the model with the expected shape.
-// The backbone is qwen35moe's (Gated DeltaNet and attention blocks, a routed and a shared expert); new are the hyper-connection mixers, the indexer of the
+// The backbone has Gated DeltaNet and attention blocks, a routed and a shared expert; added are the hyper-connection mixers, the indexer of the
 // attention blocks, the n-gram (PLE) layer and a different MTP head (docs/roadmap/epic-evidence/Q4/0/report.md). The CPU forward is src/model_qwen4.c; the GPU forward is src/sycl/gpu_sycl.cpp (q4_run, Q4.9e).
 #include "arch.h"
 #include "model_impl.h"
@@ -125,7 +125,7 @@ static char *tensor_name(char *buf, size_t cap, int il, arch_tensor t) {
     return buf;
 }
 
-// Same rule as qwen35moe: layer il once, state slot il; the blocks that recurrent_layers marks are attention, the rest Gated DeltaNet.
+// Layer il once, state slot il; the blocks that recurrent_layers marks are attention, the rest Gated DeltaNet.
 static int build_schedule(const arch_desc *d, const arch_params *p, int n_layer, arch_step *out, char *err, size_t errsz) {
     (void)d;
     if (n_layer > ARCH_MAX_STEPS || n_layer > 64) {

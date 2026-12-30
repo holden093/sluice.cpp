@@ -24,7 +24,7 @@ os.makedirs(work + "/xdg", exist_ok=True)
 launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 env = dict(os.environ, XDG_CONFIG_HOME=work + "/xdg")
 made = subprocess.run(launcher + [make_synth, work], capture_output=True, text=True, env=env, check=True).stdout.split()
-models = [("qwen4exp", made[0]), ("qwen35moe", made[2])]  # both with a draft head
+models = [("qwen4exp", made[0]), ("qwen4exp-single", made[2])]  # both with a draft head
 failures = []
 
 

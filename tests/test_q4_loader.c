@@ -704,7 +704,7 @@ int main(int argc, char **argv) {
             {"a type the table cannot have", {.type = 1, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS}, "type F16"},
             {"a legacy quantised table type", {.type = 12, .width = 256, .rows = Q4S_PLE_ROWS}, "legacy GGUF quantized type (12)"},
             {"another tensor", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .name = "token_embd.weight"}, "token_embd.weight"},
-            {"another architecture", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .arch = "qwen35moe"}, "general.architecture"},
+            {"another architecture", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .arch = "other_arch"}, "general.architecture"},
             {"other hash parameters", {.type = 30, .width = Q4S_PLE_ROW, .rows = Q4S_PLE_ROWS, .ple_ngram = 4}, "qwen4exp.ple.ngram_size"},
         };
         for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {

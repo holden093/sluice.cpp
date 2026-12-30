@@ -1,6 +1,6 @@
 // The layer schedule (src/arch.h): construction and validation without a model, and a forward pass that follows a schedule that is not the plain layer
 // order, on small random GGUFs written by the test (tests/synth_gguf.h).
-//   1. qwen35moe's schedule: 40 layers, one visit each, every 4th layer full attention, state slot = layer, pass 0.
+//   1. qwen4exp's schedule: 40 layers, one visit each, every 4th layer full attention, state slot = layer, pass 0.
 //   2. malformed schedules are refused with a reason.
 //   3. a model whose schedule permutes its layers (and so their kinds) gives, bit for bit, the logits of a model whose layers are the same weights stored in
 //      the schedule's order with the plain order; and the permutation is not the identity (the logits differ from the same file run in plain order).
@@ -19,11 +19,12 @@
 
 // ---- 1, 2 ----------------------------------------------------------------------------------------------------------------------------------
 
-static void test_qwen35moe_schedule(void) {
+static void test_qwen4exp_schedule(void) {
     arch_params p = {.attn_every = 4};
+    for (int i = 0; i < 40; i++) p.q4.is_attn[i] = ((i + 1) % 4 == 0);
     arch_step s[ARCH_MAX_STEPS];
     char err[256];
-    int n = arch_schedule(&arch_qwen35moe, &p, 40, s, err, sizeof err);
+    int n = arch_schedule(&arch_qwen4exp, &p, 40, s, err, sizeof err);
     assert(n == 40);
     int attn = 0;
     for (int i = 0; i < n; i++) {
@@ -32,13 +33,10 @@ static void test_qwen35moe_schedule(void) {
         attn += s[i].kind == ARCH_KIND_ATTN;
     }
     assert(attn == 10);
-    p.attn_every = 1; // every layer full attention
-    assert(arch_schedule(&arch_qwen35moe, &p, 3, s, err, sizeof err) == 3 && s[0].kind == ARCH_KIND_ATTN && s[2].kind == ARCH_KIND_ATTN);
-    p.attn_every = 0;
-    assert(arch_schedule(&arch_qwen35moe, &p, 3, s, err, sizeof err) < 0 && strstr(err, "full_attention_interval"));
-    p.attn_every = 4;
-    assert(arch_schedule(&arch_qwen35moe, &p, ARCH_MAX_STEPS + 1, s, err, sizeof err) < 0);
-    puts("schedule: qwen35moe builds 40 visits, 10 of them full attention, identity order and slots");
+    for (int i = 0; i < 3; i++) p.q4.is_attn[i] = 1; // every layer full attention
+    assert(arch_schedule(&arch_qwen4exp, &p, 3, s, err, sizeof err) == 3 && s[0].kind == ARCH_KIND_ATTN && s[2].kind == ARCH_KIND_ATTN);
+    assert(arch_schedule(&arch_qwen4exp, &p, ARCH_MAX_STEPS + 1, s, err, sizeof err) < 0);
+    puts("schedule: qwen4exp builds 40 visits, 10 of them full attention, identity order and slots");
 }
 
 static void expect_refused(const char *what, const arch_step *s, int n, int n_layer, const char *want) {
@@ -111,7 +109,7 @@ static void test_validation(void) {
 
 // ---- 3, 4, 5 -------------------------------------------------------------------------------------------------------------------------------
 
-// A descriptor like qwen35moe's with a schedule the test sets: sched_n entries in sched
+// A descriptor like qwen4exp's with a schedule the test sets: sched_n entries in sched
 static arch_step sched[ARCH_MAX_STEPS];
 static int sched_n;
 static int build_test_schedule(const arch_desc *d, const arch_params *p, int n_layer, arch_step *out, char *err, size_t errsz) {
@@ -158,18 +156,19 @@ static void test_permutation(const char *dir) {
     char pa[512], pb[512];
     snprintf(pa, sizeof pa, "%s/sched_a.gguf", dir);
     snprintf(pb, sizeof pb, "%s/sched_b.gguf", dir);
-    // File A: layers 0..3 are GDN, full attention, GDN, full attention (the plain rule). The schedule visits them as 1, 0, 3, 2: attention, GDN, attention, GDN.
+    // File A: layers 0..3 are GDN, full attention, GDN, full attention (the plain rule). Layer 0 stays at position 0 (PLE layer);
+    // the schedule visits them as 0, 3, 2, 1 (Wait: swap 1 and 2 so kinds change: 0, 2, 1, 3 -> GDN, GDN, ATTN, ATTN).
     cfg a = {.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .vocab = 64, .D = 64, .F = 32, .Fs = 32};
     write_model(pa, &a);
-    // File B stores those weights in the visiting order, kinds attention, GDN, attention, GDN, and is run in plain order.
+    // File B stores those weights in the visiting order, kinds GDN, GDN, attention, attention, and is run in plain order.
     cfg b = a;
     b.has_kinds = 1;
     b.has_src = 1;
-    const int perm[4] = {1, 0, 3, 2}, kinds_b[4] = {ARCH_KIND_ATTN, ARCH_KIND_GDN, ARCH_KIND_ATTN, ARCH_KIND_GDN};
+    const int perm[4] = {0, 2, 1, 3}, kinds_b[4] = {ARCH_KIND_GDN, ARCH_KIND_GDN, ARCH_KIND_ATTN, ARCH_KIND_ATTN};
     for (int i = 0; i < 4; i++) { b.src[i] = perm[i]; b.kinds[i] = kinds_b[i]; }
     write_model(pb, &b);
 
-    test_arch = arch_qwen35moe;
+    test_arch = arch_qwen4exp;
     test_arch.build_schedule = build_test_schedule;
     int tok[12];
     for (int i = 0; i < 12; i++) tok[i] = (i * 5 + 3) % 64;
@@ -190,7 +189,7 @@ static void test_permutation(const char *dir) {
     int differ = 0;
     for (int i = 0; i < model_n_vocab(ma); i++) differ += memcmp(&la[i], &lp[i], 4) != 0;
     assert(differ > 0); // the schedule changes the result
-    printf("schedule: permuted order 1,0,3,2 (kinds attention, GDN, attention, GDN) is bit-identical to the same weights stored in that order; %d of %d logits differ from plain order\n", differ, model_n_vocab(ma));
+    printf("schedule: permuted order 0,2,1,3 (kinds GDN, GDN, attention, attention) is bit-identical to the same weights stored in that order; %d of %d logits differ from plain order\n", differ, model_n_vocab(ma));
     model_free(ma); model_free(mb); model_free(mp);
     free(la); free(lb); free(lp);
 }
@@ -266,7 +265,7 @@ int main(int argc, char **argv) {
         if (mode == 1) set_schedule(phys1, kind_gdn, pass1, 2);
         else if (mode == 2) set_schedule(phys1, kind_attn, pass1, 2);
         else set_schedule(phys3, kind_attn, pass3, 3);
-        test_arch = arch_qwen35moe;
+        test_arch = arch_qwen4exp;
         test_arch.build_schedule = build_test_schedule;
         load_with(argv[2], &test_arch);
         return 0;
@@ -275,7 +274,7 @@ int main(int argc, char **argv) {
         // layer order 1, 0 of two layers
         const int phys[2] = {1, 0}, kind[2] = {ARCH_KIND_ATTN, ARCH_KIND_ATTN}, pass[2] = {0, 0};
         set_schedule(phys, kind, pass, 2);
-        test_arch = arch_qwen35moe;
+        test_arch = arch_qwen4exp;
         test_arch.build_schedule = build_test_schedule;
         gguf *g = gguf_open(argv[2]);
         model_params p = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)64 << 20, .n_threads = 2, .gpu = 1, .arch_override = &test_arch};
@@ -284,7 +283,7 @@ int main(int argc, char **argv) {
     }
     if (argc != 2) die("usage: test_schedule WORKDIR");
     mkdir(argv[1], 0777);
-    test_qwen35moe_schedule();
+    test_qwen4exp_schedule();
     test_validation();
     test_permutation(argv[1]);
     check_repeat_refused(argv[1], "a Gated DeltaNet layer visited twice", 1, 1, ARCH_KIND_GDN);

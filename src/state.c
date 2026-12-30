@@ -1,5 +1,5 @@
 // State descriptors (model_impl.h state_ops): what each layer kind keeps between tokens, and how it is allocated, reset, saved into a checkpoint,
-// snapshotted for drafting rollback and serialised into prompt-cache cells. qwen35moe has two kinds: Gated DeltaNet (a conv history and the DeltaNet
+// snapshotted for drafting rollback and serialised into prompt-cache cells. Layers have two state kinds: Gated DeltaNet (a conv history and the DeltaNet
 // state per slot) and full attention (F16 KV cells). The memory layout, the checkpoint bytes (conv then DeltaNet) and the cell bytes (for each layer
 // all keys, then all values) are the ones the file formats fix; nothing here is called from an inner loop.
 #include "model_impl.h"

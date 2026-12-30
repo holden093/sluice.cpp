@@ -16,28 +16,24 @@ S="$build/sluice"
 tok() { rm -f "$out/t.ids"; "$S" -m "$model" --dump-tokens "$out/t.ids" "$@" 2>"$out/t.err"; }
 has() { grep -Eq -e "$1" "$out/t.err"; }
 
-# -P coder: the documented values and where each comes from
-tok -p hi -P coder
-has '^  temp +0\.6 +<- .*profiles/qwen35moe\.profile \[preset coder\]$' && has '^  top_p +0\.95 +<- .*qwen35moe\.profile \[preset coder' && has '^  top_k +20 +<- .*qwen35moe\.profile \[preset coder' \
-    && has '^  min_p +0 +<- .*qwen35moe\.profile \[preset coder' && has '^  presence_penalty +0 +<- .*qwen35moe\.profile \[preset coder' && has '^  draft_max +1 +<- .*qwen35moe\.profile \[preset coder' \
-    && has '^  cache_mib +8192 +<- .*qwen35moe\.profile \[preset coder' && has '^  think +on +<- .*qwen35moe\.profile \[preset coder'
-check "-P coder values and sources" $?
+# --preset planner: the documented values and where each comes from
 tok -p hi --preset planner
-has '^  temp +1 +<- .*qwen35moe\.profile \[preset planner' && has '^  top_p +0\.95 +<-' && has '^  top_k +20 +<-' && has '^  presence_penalty +0 +<-' && has '^  draft_max +0 +<- .*qwen35moe\.profile \[preset planner' \
-    && has '^  cache_mib +8192 +<-' && has '^  think +on +<-' && has '^  min_p +0 +<-'
-check "--preset planner values" $?
+has '^  temp +1 +<- .*profiles/qwen4exp\.profile \[preset planner' && has '^  top_p +0\.95 +<- .*qwen4exp\.profile \[preset planner' && has '^  top_k +20 +<- .*qwen4exp\.profile \[preset planner' \
+    && has '^  presence_penalty +0 +<- .*qwen4exp\.profile \[preset planner' && has '^  draft_max +1 +<- .*qwen4exp\.profile \[preset planner' \
+    && has '^  cache_mib +8192 +<- .*qwen4exp\.profile \[preset planner' && has '^  think +on +<- .*qwen4exp\.profile \[preset planner' && has '^  min_p +0 +<- .*qwen4exp\.profile \[preset planner'
+check "--preset planner values and sources" $?
 tok -p hi -P chat
-has '^  temp +0\.7 +<- .*qwen35moe\.profile \[preset chat' && has '^  top_p +0\.8 +<-' && has '^  top_k +20 +<-' && has '^  presence_penalty +1\.5 +<- .*qwen35moe\.profile \[preset chat' \
-    && has '^  draft_max +0 +<-' && has '^  cache_mib +8192 +<-' && has '^  think +off +<- .*qwen35moe\.profile \[preset chat' && has '^  min_p +0 +<-'
+has '^  temp +0\.7 +<- .*qwen4exp\.profile \[preset chat' && has '^  top_p +0\.8 +<-' && has '^  top_k +20 +<-' && has '^  presence_penalty +1\.5 +<- .*qwen4exp\.profile \[preset chat' \
+    && has '^  draft_max +1 +<-' && has '^  cache_mib +8192 +<-' && has '^  think +off +<- .*qwen4exp\.profile \[preset chat' && has '^  min_p +0 +<-'
 check "-P chat values" $?
 
 # explicit flags override the preset and are reported as flags
-tok -p hi -P coder --temp 0.2 --draft-max 0 --cache-mib 4096 --top-p 0.5 --min-p 0.1 --presence-penalty 0.5 --think off --top-k 7
+tok -p hi -P planner --temp 0.2 --draft-max 0 --cache-mib 4096 --top-p 0.5 --min-p 0.1 --presence-penalty 0.5 --think off --top-k 7
 has '^  temp +0\.2 +<- flag --temp$' && has '^  draft_max +0 +<- flag --draft-max$' && has '^  cache_mib +4096 +<- flag --cache-mib$' && has '^  top_p +0\.5 +<- flag --top-p$' \
     && has '^  min_p +0\.1 +<- flag --min-p$' && has '^  presence_penalty +0\.5 +<- flag --presence-penalty$' && has '^  think +off +<- flag --think$' && has '^  top_k +7 +<- flag --top-k$'
 check "explicit flags override a preset" $?
 tok -p hi -P chat --think on --temp 0
-has '^  think +on +<- flag --think$' && has '^  temp +0 +<- flag --temp$' && has '^  presence_penalty +1\.5 +<- .*qwen35moe\.profile \[preset chat'
+has '^  think +on +<- flag --think$' && has '^  temp +0 +<- flag --temp$' && has '^  presence_penalty +1\.5 +<- .*qwen4exp\.profile \[preset chat'
 check "a flag overrides one value and leaves the others" $?
 
 # no preset: nothing is printed
@@ -48,20 +44,20 @@ check "no --preset prints no settings" $?
 # unknown preset and a missing architecture profile are errors
 tok -p hi -P nope
 rc=$?
-[ $rc -ne 0 ] && has "unknown preset 'nope'" && has 'available: coder, planner, chat'
+[ $rc -ne 0 ] && has "unknown preset 'nope'" && has 'available: planner, chat'
 check "unknown preset: error listing the presets" $?
 mkdir -p "$out/empty"
 SLUICE_PROFILE_DIR="$out/empty" tok -p hi
 rc=$?
-[ $rc -ne 0 ] && has "no profile for architecture 'qwen35moe'" && has "$out/empty"
+[ $rc -ne 0 ] && has "no profile for architecture 'qwen4exp'" && has "$out/empty"
 check "missing architecture profile: error, no silent fallback" $?
-SLUICE_PROFILE_DIR="$out/empty" tok -p hi -P coder
-[ $? -ne 0 ] && has "no profile for architecture 'qwen35moe'"
+SLUICE_PROFILE_DIR="$out/empty" tok -p hi -P planner
+[ $? -ne 0 ] && has "no profile for architecture 'qwen4exp'"
 check "missing architecture profile with a preset" $?
 
 # --think off: the prompt tokens are those of the template's text
-text_on=$'<|im_start|>user\nWrite a haiku.<|im_end|>\n<|im_start|>assistant\n<think>\n'
-text_off=$'<|im_start|>user\nWrite a haiku.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+text_on=$'<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWrite a haiku.<|im_end|>\n<|im_start|>assistant\n<think>'
+text_off=$'<|im_start|>user\nWrite a haiku.<|im_end|>\n<|im_start|>assistant\n<think></think>'
 tok -p "$text_on"; cp "$out/t.ids" "$out/on.ids"
 tok -p "$text_off"; cp "$out/t.ids" "$out/off.ids"
 ! cmp -s "$out/on.ids" "$out/off.ids"
@@ -97,41 +93,41 @@ PY
 )
 [ -n "$name" ]
 check "GGUF basename found ($name)" $?
-mkdir -p "$out/prof/qwen35moe"
-cp "$repo/profiles/qwen35moe.profile" "$out/prof/"
-printf '[preset bare]\ndraft_max = 0\n' >>"$out/prof/qwen35moe.profile"
-printf 'top_k = 33\n[preset coder]\ntemp = 0.55\n' >"$out/prof/qwen35moe/$name.profile"
-SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P coder
-has "^  temp +0\.55 +<- .*/qwen35moe/$name\.profile \[preset coder\]$" && has '^  top_k +20 +<- .*/qwen35moe\.profile \[preset coder\]$' \
-    && has '^  top_p +0\.95 +<- .*/qwen35moe\.profile \[preset coder\]$'
-check "per-model [preset coder] beats the architecture preset (temp) and a per-model plain top_k does not beat it (-P coder)" $?
+mkdir -p "$out/prof/qwen4exp"
+cp "$repo/profiles/qwen4exp.profile" "$out/prof/"
+printf '[preset bare]\ndraft_max = 0\n' >>"$out/prof/qwen4exp.profile"
+printf 'top_k = 33\n[preset planner]\ntemp = 0.55\n' >"$out/prof/qwen4exp/$name.profile"
+SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P planner
+has "^  temp +0\.55 +<- .*/qwen4exp/$name\.profile \[preset planner\]$" && has '^  top_k +20 +<- .*/qwen4exp\.profile \[preset planner\]$' \
+    && has '^  top_p +0\.95 +<- .*/qwen4exp\.profile \[preset planner\]$'
+check "per-model [preset planner] beats the architecture preset (temp) and a per-model plain top_k does not beat it (-P planner)" $?
 SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P bare
-has "^  top_k +33 +<- .*/qwen35moe/$name\.profile \[default\]$" && has '^  temp +1 +<- gguf general\.sampling\.temp$'
+has "^  top_k +33 +<- .*/qwen4exp/$name\.profile \[default\]$" && has '^  temp +1 +<- gguf general\.sampling\.temp$'
 check "per-model default beats the GGUF's top_k and the profile's" $?
-rm "$out/prof/qwen35moe/$name.profile"
+rm "$out/prof/qwen4exp/$name.profile"
 # The GGUF's recommended sampling sits between the architecture profile and a preset: a preset that sets no sampling value shows it.
-cp "$repo/profiles/qwen35moe.profile" "$out/prof/qwen35moe.profile"
-sed -i 's/^temp = 1.0$/temp = 0.9/; s/^top_k = 20$/top_k = 21/' "$out/prof/qwen35moe.profile"
-printf '[preset bare]\ndraft_max = 0\n' >>"$out/prof/qwen35moe.profile"
+cp "$repo/profiles/qwen4exp.profile" "$out/prof/qwen4exp.profile"
+sed -i 's/^temp = 1.0$/temp = 0.9/; s/^top_k = 20$/top_k = 21/' "$out/prof/qwen4exp.profile"
+printf '[preset bare]\ndraft_max = 0\n' >>"$out/prof/qwen4exp.profile"
 SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P bare
 has '^  temp +1 +<- gguf general\.sampling\.temp$' && has '^  top_k +20 +<- gguf general\.sampling\.top_k$' && has '^  top_p +0\.95 +<- gguf general\.sampling\.top_p$' \
-    && has '^  min_p +0 +<- .*/qwen35moe\.profile \[default\]$'
+    && has '^  min_p +0 +<- .*/qwen4exp\.profile \[default\]$'
 check "the GGUF's general.sampling.* beats the architecture profile's defaults" $?
 
-# The architecture profile's top-level cache_mib (8192, as the three presets) is the default of a start without a preset or flag: a preset that sets no cache shows it
-cp "$repo/profiles/qwen35moe.profile" "$out/prof/qwen35moe.profile"
-printf '[preset bare]\ndraft_max = 0\n' >>"$out/prof/qwen35moe.profile"
+# The architecture profile's top-level cache_mib (8192, as the presets) is the default of a start without a preset or flag: a preset that sets no cache shows it
+cp "$repo/profiles/qwen4exp.profile" "$out/prof/qwen4exp.profile"
+printf '[preset bare]\ndraft_max = 0\n' >>"$out/prof/qwen4exp.profile"
 SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P bare
-has '^  cache_mib +8192 +<- .*/qwen35moe\.profile \[default\]$'
+has '^  cache_mib +8192 +<- .*/qwen4exp\.profile \[default\]$'
 check "the plain default cache_mib is 8192, from the architecture profile's top level" $?
-sed -i '0,/^cache_mib = 8192$/{/^cache_mib = 8192$/d}' "$out/prof/qwen35moe.profile" # the first one is the top-level key
+sed -i '0,/^cache_mib = 8192$/{/^cache_mib = 8192$/d}' "$out/prof/qwen4exp.profile" # the first one is the top-level key
 SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P bare
 has '^  cache_mib +6144 +<- built-in fallback$'
 check "without the profile's cache_mib the built-in 6144 applies (the fallback is still there)" $?
 
 # stop tokens come from the profile: a name the vocabulary lacks is fatal
-cp "$repo/profiles/qwen35moe.profile" "$out/prof/qwen35moe.profile"
-sed -i 's/^stop_tokens = .*/stop_tokens = <|no_such_token|>/' "$out/prof/qwen35moe.profile"
+cp "$repo/profiles/qwen4exp.profile" "$out/prof/qwen4exp.profile"
+sed -i 's/^stop_tokens = .*/stop_tokens = <|no_such_token|>/' "$out/prof/qwen4exp.profile"
 SLUICE_PROFILE_DIR="$out/prof" tok -p hi
 [ $? -ne 0 ] && has "stop token '<\|no_such_token\|>'"
 check "an unknown stop token name is an error" $?

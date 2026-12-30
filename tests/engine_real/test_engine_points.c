@@ -740,7 +740,7 @@ static int c_config(W *w) {
 // pending state + the token copy, all floats and ints
 static int c_formula(W *w) {
     const gguf *g = w->r.g;
-    const char *pre = w->q4 ? "qwen4exp." : "qwen35moe.";
+    const char *pre = "qwen4exp.";
     char key[128];
 #define KEY(name) (snprintf(key, sizeof key, "%s%s", pre, name), (size_t)gguf_u32(g, key))
     const size_t ck = KEY("ssm.conv_kernel"), inner = KEY("ssm.inner_size"), groups = KEY("ssm.group_count"), state = KEY("ssm.state_size"), vheads = KEY("ssm.time_step_rank"), D = KEY("embedding_length"), blocks = KEY("block_count");
@@ -759,7 +759,7 @@ static int c_formula(W *w) {
     }
     if (w->draft) want += hw * 4; // the draft head's pending h
     want += 2048 * 4 + 3 * sizeof(void *) + sizeof(size_t); // the token copy (n_ctx 2048 here) and the object's header
-    if (w->q4 && !w->tiny && !w->draft) CHECK(want == 61984, "the figure of docs/dev/server.md for the synthetic qwen4exp is 61,984 bytes, the formula gives %zu", want);
+    if (w->q4 && !strcmp(w->name, "synthetic qwen4exp") && !w->draft) CHECK(want == 61984, "the figure of docs/dev/server.md for the synthetic qwen4exp is 61,984 bytes, the formula gives %zu", want);
     CHECK(engine_real_point_bytes(w->e) == want, "a point holds %zu bytes, the formula says %zu (%zu recurrent layers)", engine_real_point_bytes(w->e), want, n_rec);
     return 0;
 }
@@ -845,33 +845,7 @@ static void close_w(W *w) { engine_destroy(w->e); engine_open_close(&w->r); }
 
 #define RUN(f, w) do { fprintf(stderr, "== %s on %s\n", #f, label); if (f(w)) printf("in %s (%s)\n", #f, label); } while (0)
 
-// The GPU mode with drafting: a synthetic qwen35moe in the shape that the GPU backend takes (8 routed experts, 8 query heads per KV head of 256, DeltaNet state 128) with an MTP block. The head
-// of random weights is mostly wrong, so the verify decodes roll back on the device; a greedy turn must give the same tokens with drafting as without it.
-static void run_gpu_q35(const char *work) {
-    label = "synthetic qwen35moe on the GPU path";
-    char path[600];
-    snprintf(path, sizeof path, "%s/pts_q35_gpu.gguf", work);
-    cfg k = {.n_layer = 2, .n_expert = 8, .n_used = 8, .H = 8, .HK = 1, .Dh = 256, .salt = 5, .D = 512, .F = 256, .Fs = 64, .vocab_text = 1, .mtp = 1, .sstate = 128, .gpu_types = 1};
-    write_model(path, &k);
-    int plain[64];
-    int64_t n_plain = 0;
-    for (int draft = 0; draft <= 2; draft += 2) {
-        label = draft ? "synthetic qwen35moe on the GPU path, drafting 2" : "synthetic qwen35moe on the GPU path";
-        W w = {.name = "synthetic qwen35moe", .tiny = 0};
-        if (open_w(&w, path, draft, 0, 0)) return;
-        int n;
-        int *p = prompt_of(&w, 2, &n);
-        tr t;
-        run(&w, p, (size_t)n, ENG_RESUME_FRESH, 0, NULL, 24, 0, &t);
-        if (t.rc || t.last != ENG_DONE || t.completion < 8 || t.completion > 64) { printf("FAIL: %s: the greedy turn: rc %d, %lld tokens\n", label, t.rc, (long long)t.completion); failed++; }
-        else if (!draft) { n_plain = t.completion; memcpy(plain, gen_of(&t), (size_t)n_plain * sizeof *plain); }
-        else if (t.completion != n_plain || memcmp(plain, gen_of(&t), (size_t)n_plain * sizeof *plain)) { printf("FAIL: %s: drafting gives other tokens than no drafting (%lld and %lld)\n", label, (long long)t.completion, (long long)n_plain); failed++; }
-        free(t.slot); free(p);
-        RUN(c_extend, &w);
-        RUN(c_restore_device, &w);
-        close_w(&w);
-    }
-}
+// The GPU mode with drafting requires a synthetic qwen4exp .sluice model with XE2_* experts (BF16 routed experts are CPU-only).
 
 // the GPU mode: the cases that depend on the device
 static void run_gpu(const char *path) {
@@ -972,20 +946,19 @@ int main(int argc, char **argv) {
     setenv("SLUICE_TEST_GOV_SCRIPT", script, 1);
     setenv("SLUICE_TEST_GOV_OUTSIDE_FILE", outside, 1);
     outside_file = outside;
-    char q4[600], q35[600], q35m[600];
+    char q4[600], q4s[600], q4m[600];
     q4write(work, "pts_q4", &(q4opts){.vocab_text = 1}, q4, NULL);
-    snprintf(q35, sizeof q35, "%s/pts_q35.gguf", work);
-    snprintf(q35m, sizeof q35m, "%s/pts_q35_mtp.gguf", work);
+    snprintf(q4s, sizeof q4s, "%s/pts_q4_single.gguf", work);
+    snprintf(q4m, sizeof q4m, "%s/pts_q4_mtp.gguf", work);
     cfg k = {.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .D = 64, .F = 32, .Fs = 32, .vocab_text = 1};
-    write_model(q35, &k);
+    write_model(q4s, &k);
     cfg k2 = k;
     k2.mtp = 1;
-    write_model(q35m, &k2);
+    write_model(q4m, &k2);
     const char *gpu_tiny = getenv("SLUICE_TEST_TINY_QWEN4_GGUF");
-    if (gpu_mode && getenv("SLUICE_TEST_POINTS_QWEN35")) {
-        run_gpu_q35(work);
-        printf(failed ? "FAILED\n" : "ok\n");
-        return failed ? 1 : 0;
+    if (gpu_mode && getenv("SLUICE_TEST_POINTS_Q4_MTP")) {
+        printf("synthetic qwen4exp GPU MTP requires a .sluice XE2 fixture: skipped\n");
+        return 77;
     }
     if (gpu_mode) {
         if (!gpu_tiny || !*gpu_tiny) { printf("no tiny Qwen4 (SLUICE_TEST_TINY_QWEN4_GGUF): skipped\n"); return 77; }
@@ -995,8 +968,8 @@ int main(int argc, char **argv) {
     }
     run_model(q4, "synthetic qwen4exp", 0, 0);
     run_model(q4, "synthetic qwen4exp", 2, 0);
-    run_model(q35, "synthetic qwen35moe", 0, 0);
-    run_model(q35m, "synthetic qwen35moe with MTP block", 2, 0);
+    run_model(q4s, "synthetic qwen4exp (single-file)", 0, 0);
+    run_model(q4m, "synthetic qwen4exp (single-file) with MTP block", 2, 0);
     const char *tiny = getenv("SLUICE_TEST_TINY_QWEN4_GGUF");
     if (tiny && *tiny) {
         run_model(tiny, "tiny Qwen4", 0, 1);

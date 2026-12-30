@@ -1,8 +1,8 @@
-// Draft operations are optional per architecture. No model file: small random qwen35moe GGUFs (tests/synth_gguf.h).
+// Draft operations are optional per architecture. No model file: small random qwen4exp GGUFs (tests/synth_gguf.h).
 //   1. a model without MTP tensors loads and decodes without drafting.
 //   2. --draft-max > 0 (model_params.mtp) on it is refused at load: "--draft-max needs a model with one MTP block, found 0".
 //   3. the same on a model that has the MTP block, but whose architecture descriptor has no draft ops (arch_override with draft = NULL): refused, naming the
-//      architecture: "--draft-max needs draft operations, which architecture qwen35moe does not have".
+//      architecture: "--draft-max needs draft operations, which architecture qwen4exp does not have".
 //   4. with the draft ops and the block present, the head loads and a draft step runs.
 // Refusals run in a child (model_load dies). Usage: test_draft_ops WORKDIR
 #define _GNU_SOURCE
@@ -28,7 +28,7 @@ static model *load_as(const char *path, const char *open_as, int draft, int no_o
     static arch_desc bare;
     model_params p = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)64 << 20, .n_threads = 2, .mtp = draft, .draft_max = draft ? 2 : 0};
     if (no_ops) {
-        bare = arch_qwen35moe;
+        bare = arch_qwen4exp;
         bare.draft = NULL;
         p.arch_override = &bare;
     }
@@ -88,23 +88,27 @@ int main(int argc, char **argv) {
     puts("draft ops: a model without MTP tensors loads and decodes without drafting");
 
     refusal(plain, "ops", "--draft-max needs a model with one MTP block, found 0");
-    refusal(head, "noops", "--draft-max needs draft operations, which architecture qwen35moe does not have");
+    refusal(head, "noops", "--draft-max needs draft operations, which architecture qwen4exp does not have");
     refusal(plain, "nofile-ops", "--draft-max needs a model with one MTP block, found 0"); // before the file is opened
-    refusal(head, "nofile-noops", "--draft-max needs draft operations, which architecture qwen35moe does not have");
+    refusal(head, "nofile-noops", "--draft-max needs draft operations, which architecture qwen4exp does not have");
 
     m = load(head, 1, 0);
     model_decode(m, tok, 6, lg);
-    float *h = xaligned((size_t)model_n_embd(m) * 4), *dh = xaligned((size_t)model_n_embd(m) * 4);
-    memcpy(h, model_mtp_pending_h(m), (size_t)model_n_embd(m) * 4);
+    const size_t HW = (size_t)model_h_width(m);
+    float *h = xaligned(HW * 4), *dh = xaligned(HW * 4);
+    memcpy(h, model_mtp_pending_h(m), HW * 4);
     model_mtp_step(m, 11, h, lg, dh);
     for (int i = 0; i < model_n_vocab(m); i++) assert(isfinite(lg[i]));
     model_mtp_rewind(m);
+    free(h);
+    free(dh);
     model_free(m);
     puts("draft ops: with the ops and the block, the head loads and a draft step runs");
 
     // 5. the interplay of the head with reset, rollback and the checkpoint (the pending hidden state and the head's position)
     {
-        const size_t D = (size_t)model_n_embd(m = load(head, 1, 0));
+        m = load(head, 1, 0);
+        const size_t D = (size_t)model_h_width(m);
         float *l1 = xaligned((size_t)model_n_vocab(m) * 4), *l2 = xaligned((size_t)model_n_vocab(m) * 4), *pend = xaligned(D * 4), *h2 = xaligned(D * 4);
         float *in = xaligned(D * 4), *out = xaligned(D * 4);
         for (size_t i = 0; i < D; i++) in[i] = 0.01f * (float)(i % 7) - 0.02f;

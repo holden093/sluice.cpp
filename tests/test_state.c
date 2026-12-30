@@ -34,7 +34,7 @@ static void set_schedule(const int *physical, const int *kind, const int *slot, 
         sched[i] = (arch_step){.physical = physical[i], .kind = kind[i], .slot = slot[i], .pass = visits, .prev_bank = visits ? first : -1};
     }
     sched_n = n;
-    test_arch = arch_qwen35moe;
+    test_arch = arch_qwen4exp;
     test_arch.build_schedule = build_test_schedule;
 }
 
@@ -92,7 +92,8 @@ static size_t reference_checkpoint(const model *m, char *out) {
     return (size_t)(p - out);
 }
 
-// One cache cell written out from the raw KV memory: for each attention layer, the keys [kv head][D] of the cell, then the values [kv head][slice][32].
+// One cache cell written out from the raw KV memory: for each attention layer, the keys [kv head][D] of the cell, then the values [kv head][slice][32],
+// then the indexer's raw key [idx_dim].
 // The memory layout (docs/dev/model.md): keys [kv head][cell][D], values [kv head][D / 32][cell][32].
 static size_t reference_cell(const model *m, int cell, char *out) {
     char *p = out;
@@ -104,6 +105,10 @@ static size_t reference_cell(const model *m, int cell, char *out) {
         for (int kh = 0; kh < m->n_head_kv; kh++)
             for (int sl = 0; sl < slices; sl++, p += 64)
                 memcpy(p, s->kv_v + (((size_t)kh * (size_t)slices + (size_t)sl) * (size_t)m->n_ctx + (size_t)cell) * 32, 64);
+        if (m->idx_dim > 0) {
+            memcpy(p, s->idx_raw + (size_t)cell * (size_t)m->idx_dim, (size_t)m->idx_dim * 2);
+            p += (size_t)m->idx_dim * 2;
+        }
     }
     return (size_t)(p - out);
 }
@@ -118,23 +123,27 @@ static void test_mtp(const char *dir) {
     load_mtp = 1;
     model *m = load_with(path, 0);
     load_mtp = 0;
-    const size_t cell = 2 * (size_t)c.HK * (size_t)c.Dh * 2, conv = (size_t)(KCONV - 1) * CHANNELS * 4, dn = (size_t)VHEADS * SSTATE * SSTATE * 4;
+    const size_t cell = 2 * (size_t)c.HK * (size_t)c.Dh * 2 + (size_t)SG_IDX_D * 2;
+    const size_t conv = (size_t)(KCONV - 1) * CHANNELS * 4, dn = (size_t)VHEADS * SSTATE * SSTATE * 4;
+    const size_t ple = (size_t)SG_HC * (size_t)c.D * (size_t)((SG_PLE_CONV - 1) * SG_PLE_NGRAM) * 4;
+    const size_t hw = (size_t)SG_HC * (size_t)c.D * 4;
     assert(m->n_slots == 4 && m->head_slot == 4 && m->slots[4].kind == ARCH_KIND_ATTN);
     assert(model_kv_cell_bytes(m) == 3 * cell); // the two attention layers and the head
     int tok[6];
     for (int i = 0; i < 6; i++) tok[i] = (i * 7 + 2) % 64;
     float *lg = xaligned((size_t)model_n_vocab(m) * 4);
     model_decode(m, tok, 6, lg); // model_decode runs the head on every token
-    char got[3 * 256], ref[3 * 256];
+    char got[3 * 320], ref[3 * 320];
     assert(3 * cell == sizeof got);
     model_kv_cell_read(m, 4, got);
     size_t n = reference_cell(m, 4, ref); // the schedule's attention layers
-    // the head's cell, from its KV memory: keys [kv head][cell][D], then values [kv head][slice][cell][32]
+    // the head's cell, from its KV memory: keys [kv head][cell][D], values [kv head][slice][cell][32], then indexer raw key
     const slot_state *h = &m->slots[m->head_slot];
     char *p = ref + n;
     for (int kh = 0; kh < c.HK; kh++, p += (size_t)c.Dh * 2) memcpy(p, h->kv_k + ((size_t)kh * (size_t)m->n_ctx + 4) * (size_t)c.Dh, (size_t)c.Dh * 2);
     for (int kh = 0; kh < c.HK; kh++)
         for (int sl = 0; sl < c.Dh / 32; sl++, p += 64) memcpy(p, h->kv_v + (((size_t)kh * (size_t)(c.Dh / 32) + (size_t)sl) * (size_t)m->n_ctx + 4) * 32, 64);
+    if (m->idx_dim > 0) memcpy(p, h->idx_raw + (size_t)4 * (size_t)m->idx_dim, (size_t)m->idx_dim * 2);
     same_bytes("a cell with the draft head's KV last", got, ref, 3 * cell);
     int nonzero = 0;
     for (size_t i = n; i < 3 * cell; i++) nonzero |= ref[i] != 0;
@@ -143,8 +152,8 @@ static void test_mtp(const char *dir) {
     model_state_save(m, st);
     size_t nbytes;
     const char *data = model_state_data(st, &nbytes);
-    assert(nbytes == 2 * (conv + dn) + (size_t)c.D * 4);
-    same_bytes("the pending hidden state ends the checkpoint", data + 2 * (conv + dn), model_mtp_pending_h(m), (size_t)c.D * 4);
+    assert(nbytes == 2 * (conv + dn) + ple + hw);
+    same_bytes("the pending hidden state ends the checkpoint", data + 2 * (conv + dn) + ple, model_mtp_pending_h(m), hw);
     puts("state: with the draft head loaded its KV is the last slot (in the cells) and its pending hidden state ends the checkpoint");
     model_state_free(st);
     model_free(m);
@@ -160,14 +169,16 @@ static void test_layouts(const char *dir) {
     model *m = load_with(path, 0);
 
     // 1. sizes
-    const size_t conv = (size_t)(KCONV - 1) * CHANNELS * 4, dn = (size_t)VHEADS * SSTATE * SSTATE * 4, cell = 2 * (size_t)c.HK * (size_t)c.Dh * 2;
+    const size_t conv = (size_t)(KCONV - 1) * CHANNELS * 4, dn = (size_t)VHEADS * SSTATE * SSTATE * 4;
+    const size_t cell = 2 * (size_t)c.HK * (size_t)c.Dh * 2 + (size_t)SG_IDX_D * 2;
+    const size_t ple = (size_t)SG_HC * (size_t)c.D * (size_t)((SG_PLE_CONV - 1) * SG_PLE_NGRAM) * 4;
     const state_ops *g = state_ops_for(ARCH_KIND_GDN), *a = state_ops_for(ARCH_KIND_ATTN);
     assert(g->recurrent && !a->recurrent);
     assert(g->fixed_bytes(m) == conv + dn && !a->fixed_bytes); // attention has no fixed state
     assert(a->cell_bytes(m) == cell && !g->cell_bytes);
     assert(m->n_recurrent == 2 && m->n_slots == 4);
     assert(model_kv_cell_bytes(m) == 2 * cell);
-    printf("state: gdn slot %zu + %zu bytes, attention cell %zu bytes, 2 + 2 slots: checkpoint %zu, cell %zu\n", conv, dn, cell, 2 * (conv + dn), 2 * cell);
+    printf("state: gdn slot %zu + %zu bytes, attention cell %zu bytes, 2 + 2 slots, ple %zu: checkpoint %zu, cell %zu\n", conv, dn, cell, ple, 2 * (conv + dn) + ple, 2 * cell);
 
     // 2. layouts, after a decode that makes every slot nonzero
     int tok[12];
@@ -178,10 +189,10 @@ static void test_layouts(const char *dir) {
     model_state_save(m, st);
     size_t nbytes;
     const char *data = model_state_data(st, &nbytes);
-    assert(nbytes == 2 * (conv + dn));
+    assert(nbytes == 2 * (conv + dn) + ple);
     char *ref = malloc(nbytes + 4096);
-    assert(reference_checkpoint(m, ref) == nbytes);
-    same_bytes("checkpoint nbytes against the layout written out from the slots", data, ref, nbytes);
+    assert(reference_checkpoint(m, ref) == 2 * (conv + dn));
+    same_bytes("checkpoint recurrent slots against the layout written out from the slots", data, ref, 2 * (conv + dn));
     char *cell_got = malloc(2 * cell), *cell_ref = malloc(2 * cell);
     for (int cl = 0; cl < 9; cl += 4) {
         model_kv_cell_read(m, cl, cell_got);
@@ -228,7 +239,7 @@ static void test_layouts(const char *dir) {
     model *d = load_with(path, 0);
     model_decode(d, tok, 7, lg);
     reference_checkpoint(d, direct);
-    same_bytes("recurrent state after rolling back 2 of 3 kept tokens", rolled, direct, nbytes);
+    same_bytes("recurrent state after rolling back 2 of 3 kept tokens", rolled, direct, 2 * (conv + dn));
     assert(m->n_past == 7);
     model_decode(m, tok + 7, 2, l1);
     model_decode(d, tok + 7, 2, l2);
@@ -243,39 +254,41 @@ static void test_layouts(const char *dir) {
 
 // ---- 4 -------------------------------------------------------------------------------------------------------------------------------------
 
-// A layer of `kind` visited twice (slots 0 and 1) against a model with two layers that have its weights, over the given batches
+// Layer 1 of `kind` visited twice (slots 1 and 2, after PLE layer 0) against a model with three layers where layers 1 and 2 have its weights, over the given batches
 static void test_repeat(const char *dir, const char *what, int kind, const int *batches, int nb, int salt) {
     char pa[512], pb[512];
     snprintf(pa, sizeof pa, "%s/rep_a.gguf", dir);
     snprintf(pb, sizeof pb, "%s/rep_b.gguf", dir);
-    cfg a = {.n_layer = 1, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = salt, .vocab = 64, .D = 64, .F = 32, .Fs = 32, .has_kinds = 1};
-    a.kinds[0] = kind;
+    cfg a = {.n_layer = 2, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = salt, .vocab = 64, .D = 64, .F = 32, .Fs = 32, .has_kinds = 1};
+    a.kinds[0] = ARCH_KIND_GDN;
+    a.kinds[1] = kind;
     write_model(pa, &a);
     cfg b = a;
     b.emb = b.post_norm = b.out_norm = b.gate_inp = b.gate_e = b.up_e = b.down_e = b.output = NULL; // b owns its own reference arrays
-    b.n_layer = 2;
+    b.n_layer = 3;
     b.has_src = 1;
-    b.kinds[1] = kind;
+    b.kinds[2] = kind;
     b.src[0] = 0;
-    b.src[1] = 0;
+    b.src[1] = 1;
+    b.src[2] = 1;
     write_model(pb, &b);
     int tok[16], n = 0;
     for (int i = 0; i < nb; i++) n += batches[i];
     assert(n <= 16);
     for (int i = 0; i < n; i++) tok[i] = (i * 11 + 1) % 64;
 
-    const int phys_a[2] = {0, 0}, kinds[2] = {kind, kind}, own[2] = {0, 1}, same[2] = {0, 0}, phys_b[2] = {0, 1};
-    set_schedule(phys_a, kinds, own, 2); // one layer, two visits, a slot each
+    const int phys_a[3] = {0, 1, 1}, kinds[3] = {ARCH_KIND_GDN, kind, kind}, own[3] = {0, 1, 2}, phys_b[3] = {0, 1, 2};
+    set_schedule(phys_a, kinds, own, 3); // layer 0 once (PLE), layer 1 twice on slots 1 and 2
     model *ma = load_with(pa, 1);
-    assert(ma->n_slots == 2 && ma->slots[0].kind == kind && ma->slots[1].kind == kind);
+    assert(ma->n_slots == 3 && ma->slots[1].kind == kind && ma->slots[2].kind == kind);
     float *la = decode_all(ma, tok, batches, nb);
-    set_schedule(phys_b, kinds, own, 2); // two layers
+    set_schedule(phys_b, kinds, own, 3); // three layers
     model *mb = load_with(pb, 1);
     float *lb = decode_all(mb, tok, batches, nb);
     same_bits(what, la, lb, model_n_vocab(ma));
     // the two visits keep their own state
-    if (kind == ARCH_KIND_GDN) assert(memcmp(ma->slots[0].dn_state, ma->slots[1].dn_state, ma->dn_bytes) != 0);
-    else assert(memcmp(ma->slots[0].kv_k, ma->slots[1].kv_k, 2 * (size_t)ma->n_head_kv * (size_t)ma->head_dim * 2) != 0);
+    if (kind == ARCH_KIND_GDN) assert(memcmp(ma->slots[1].dn_state, ma->slots[2].dn_state, ma->dn_bytes) != 0);
+    else assert(memcmp(ma->slots[1].kv_k, ma->slots[2].kv_k, 2 * (size_t)ma->n_head_kv * (size_t)ma->head_dim * 2) != 0);
     for (int ic = 0; ic < ma->n_caches; ic++) assert(ec_readahead_dropped(ma->caches[ic]) == 0); // the revisit's acquires are in visit order
     printf("state: %s on slots of its own is bit-identical to two layers with its weights (%d batches)\n", what, nb);
     model_free(ma);
@@ -284,7 +297,6 @@ static void test_repeat(const char *dir, const char *what, int kind, const int *
     free(lb);
     free_ref(&a);
     free_ref(&b);
-    (void)same;
 }
 
 int main(int argc, char **argv) {

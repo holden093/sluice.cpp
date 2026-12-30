@@ -126,8 +126,8 @@ def gguf_seeds():
     seeds["scalars"] = gguf([kv("k.u8", U8, 200), kv("k.i8", I8, -5), kv("k.u16", U16, 65535), kv("k.i16", I16, -300), kv("k.u32", U32, 7),
                              kv("k.i32", I32, -7), kv("k.f32", F32, 1.5), kv("k.bool", BOOL, 1), kv("k.u64", U64, 1 << 40),
                              kv("k.i64", I64, -(1 << 40)), kv("k.f64", F64, 2.25)])
-    seeds["strings"] = gguf([kv("general.name", STR, "a model"), kv("k.empty", STR, ""), kv("general.basename", STR, "Qwen3.6"),
-                             kv("general.finetune", STR, "UD"), kv("general.size_label", STR, "35B-A3B"), kv("general.architecture", STR, "qwen35moe")])
+    seeds["strings"] = gguf([kv("general.name", STR, "a model"), kv("k.empty", STR, ""), kv("general.basename", STR, "Qwen4"),
+                             kv("general.finetune", STR, "UD"), kv("general.size_label", STR, "35B-A3B"), kv("general.architecture", STR, "qwen4exp")])
     arrs = []
     for t, vs in ((U8, [1, 2, 3]), (I8, [-1]), (U16, [1, 2]), (I16, [-2]), (U32, [1, 2, 3]), (I32, [-1, 4]), (F32, [0.5]), (BOOL, [1, 0]),
                   (U64, [9]), (I64, [-9]), (F64, [1.0, 2.0]), (STR, ["a", "", "bcd"])):
@@ -139,7 +139,7 @@ def gguf_seeds():
     for typ in sorted(list(ROW) + list(BLOCK)):
         n = 256
         size = row_bytes(typ, n)
-        seeds["tensor_type%d" % typ] = gguf([kv("general.architecture", STR, "qwen35moe")], [tensor("blk.0.w", [n], typ, 0)], b"\1" * size)
+        seeds["tensor_type%d" % typ] = gguf([kv("general.architecture", STR, "qwen4exp")], [tensor("blk.0.w", [n], typ, 0)], b"\1" * size)
     seeds["tensors_2d"] = gguf([], [tensor("a", [256, 2], 12, 0), tensor("b", [32, 2, 2], 8, 288), tensor("c", [4], 0, 424)],
                                b"\2" * (2 * 144 + 4 * 34 + 16))
     seeds["tensor_past_end"] = gguf([], [tensor("x", [256], 12, 1 << 20)], b"\0" * 64)
@@ -156,13 +156,13 @@ def gguf_seeds():
     seeds["bad_type"] = gguf([s("k") + struct.pack("<I", 99) + b"\0" * 8])
     seeds["bad_array_type"] = gguf([s("k") + struct.pack("<IIQ", ARR, 8 + 5, 1) + b"\0" * 8])
     seeds["truncated"] = gguf([kv("a", STR, "hello")])[:-3]
-    seeds["tokenizer_qwen35"] = vocab_file("qwen35moe", "qwen35", 0)
+    seeds["tokenizer_qwen35"] = vocab_file("qwen4exp", "qwen35", 0)
     seeds["tokenizer_qwen4"] = vocab_file("qwen4exp", "qwen4", 1)
-    seeds["tokenizer_no_pre"] = vocab_file("qwen35moe", None, 0)
-    seeds["tokenizer_bad_pre"] = vocab_file("qwen35moe", "gpt2", 0)
-    seeds["tokenizer_no_merges"] = vocab_file("qwen35moe", "qwen35", 0, drop=("merges",))
-    seeds["tokenizer_no_types"] = vocab_file("qwen35moe", "qwen35", 0, drop=("types",))
-    seeds["tokenizer_no_eos"] = vocab_file("qwen35moe", "qwen35", 0, drop=("eos",))
+    seeds["tokenizer_no_pre"] = vocab_file("qwen4exp", None, 0)
+    seeds["tokenizer_bad_pre"] = vocab_file("qwen4exp", "gpt2", 0)
+    seeds["tokenizer_no_merges"] = vocab_file("qwen4exp", "qwen4", 0, drop=("merges",))
+    seeds["tokenizer_no_types"] = vocab_file("qwen4exp", "qwen4", 0, drop=("types",))
+    seeds["tokenizer_no_eos"] = vocab_file("qwen4exp", "qwen4", 0, drop=("eos",))
     seeds["tokenizer_bad_arch"] = vocab_file("llama", "qwen35", 0)
     seeds["tokenizer_no_arch_pre"] = vocab_file("llama", None, 0)
     return seeds

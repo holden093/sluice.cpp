@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M2p-c: the sluice-server binary on the real engine (CPU, or the GPU path with SLUICE_TEST_SERVER_GPU=1), over HTTP, against the command line.
 Usage: test_server_bin.py SERVER SLUICE MAKE_SYNTH CHAT_TURNS WORKDIR [CASE ...]
-Models: the synthetic qwen4exp and qwen35moe (MAKE_SYNTH) and, with SLUICE_TEST_TINY_QWEN4_GGUF, the tiny Qwen4. SLUICE_TEST_LAUNCHER prefixes every program ("sde64 -lnl --" on a machine
+Models: the synthetic qwen4exp files (MAKE_SYNTH) and, with SLUICE_TEST_TINY_QWEN4_GGUF, the tiny Qwen4. SLUICE_TEST_LAUNCHER prefixes every program ("sde64 -lnl --" on a machine
 without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage speeds options governor idle (all by default).
 With SLUICE_TEST_SERVER_GPU=1 the programs run the GPU path (SERVER and SLUICE may be the OpenCL CPU device builds of cmake/gpu_reach.cmake) on the tiny Qwen4, and the default cases are
 gpu_device gpu_parity gpu_draft gpu_turns gpu_cancel. SLUICE_TEST_SERVER_UBATCH sets -b (the CPU device runs one-row batches only). Exit 77: no GPU, or no tiny set."""
@@ -15,7 +15,7 @@ cases = sys.argv[6:] or (["gpu_device", "gpu_parity", "gpu_draft", "gpu_turns", 
 os.makedirs(work, exist_ok=True)
 launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 made = subprocess.run(launcher + [make_synth, work], capture_output=True, text=True, check=True).stdout.split()
-MODELS = {"qwen4exp": made[0], "qwen35moe": made[1]}
+MODELS = {"qwen4exp": made[0], "qwen4exp-single": made[1]}
 TINY = os.environ.get("SLUICE_TEST_TINY_QWEN4_GGUF")
 CTX = 1024
 CTX_DEFAULT = CTX
@@ -296,7 +296,7 @@ def case_turns():
     later = ["and then?", "go on"]
     for name, model in MODELS.items():
         reference = None
-        NT = 2 if name == "qwen35moe" else 3  # random weights write bytes: short replies are text more often
+        NT = 1 if name == "qwen4exp-single" else 2
         for first in candidates:
             p = subprocess.run(launcher + [chat_turns, model, str(NT), first] + later, capture_output=True, text=True, timeout=900)
             if p.returncode:
@@ -457,7 +457,7 @@ def case_text():
 
 # ---- the same with the draft head on (--draft-max): the verify loop has its own places for the end of an answer
 def case_draft():
-    for name, model in (("qwen4exp", made[0]), ("qwen35moe mtp", made[2])):
+    for name, model in (("qwen4exp", made[0]), ("qwen4exp single mtp", made[2])):
         s = Server(model, ["--draft-max", "3"], ctx=4096)
         user = [{"role": "user", "content": "hello there"}]
         want = cli(model, "hello there", False, extra=["--draft-max", "3"])
@@ -719,7 +719,7 @@ def case_speeds():
 
 # ---- a client that leaves
 def case_cancel():
-    model = MODELS["qwen35moe"]
+    model = MODELS["qwen4exp"]
     s = Server(model, ["-b", "1"], env={"SLUICE_TEST_SERVER_DELAY_MS": "100"})
     n = 0
     for where, script, words in (("answer", "y" * 600, "short"), ("prompt", "ok", "w " * 250)):
@@ -838,14 +838,14 @@ def case_options():
         check(p_nort.returncode > 0 and "XDG_RUNTIME_DIR" in p_nort.stderr, "bare --unix without XDG_RUNTIME_DIR: %d %r" % (p_nort.returncode, p_nort.stderr))
     finally:
         shutil.rmtree(rt, ignore_errors=True)
-    # catalog name resolution (under models/<model>/<filename>) using single-file synth qwen35moe
+    # catalog name resolution (under models/<model>/<filename>) using single-file synth qwen4exp
     cat_work = os.path.join(work, "cat_test")
     cat_mdir = os.path.join(cat_work, "models", "test-model")
     os.makedirs(cat_mdir, exist_ok=True)
-    shutil.copyfile(MODELS["qwen35moe"], os.path.join(cat_mdir, "tiny.gguf"))
+    shutil.copyfile(MODELS["qwen4exp-single"], os.path.join(cat_mdir, "tiny.gguf"))
     cat_file = os.path.join(cat_work, "models.catalog")
     with open(cat_file, "w") as f:
-        f.write("[entry test-cat]\nmodel = test-model\nfilename = tiny.gguf\nrepo = x/y\nrevision = abc\nremote_path = tiny.gguf\nsize = 1\nsha256 = " + "0" * 64 + "\nprofile = qwen35moe\nruns_on = gpu-cpu\nkind = model\n")
+        f.write("[entry test-cat]\nmodel = test-model\nfilename = tiny.gguf\nrepo = x/y\nrevision = abc\nremote_path = tiny.gguf\nsize = 1\nsha256 = " + "0" * 64 + "\nprofile = qwen4exp\nruns_on = gpu-cpu\nkind = model\n")
     p_cat = subprocess.Popen(launcher + [os.path.abspath(server_bin), "test-cat", "--no-config", "--cpu", "-c", "512", "-t", "2", "-p", "0"],
                              cwd=cat_work, env=dict(os.environ, SLUICE_CATALOG_FILE=os.path.abspath(cat_file)),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)

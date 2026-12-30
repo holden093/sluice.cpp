@@ -79,12 +79,12 @@ static char *load_child(const char *value, int nonstring, int *status) {
 
 int main(void) {
     // Lookup.
-    const arch_desc *q = arch_find("qwen35moe");
-    assert(q && q == &arch_qwen35moe && !strcmp(q->name, "qwen35moe"));
-    assert(!arch_find("llama") && !arch_find("") && !arch_find("qwen35moe2") && !arch_find("qwen35mo"));
+    const arch_desc *q = arch_find("qwen4exp");
+    assert(q && q == &arch_qwen4exp && !strcmp(q->name, "qwen4exp"));
+    assert(!arch_find("llama") && !arch_find("") && !arch_find("qwen35moe") && !arch_find("qwen4exp2") && !arch_find("qwen4ex"));
     char list[64];
     arch_list(list, sizeof list);
-    assert(!strcmp(list, "qwen35moe, qwen4exp, nemochonk"));
+    assert(!strcmp(list, "qwen4exp, nemochonk"));
 
     const arch_desc *nc = arch_find("nemochonk");
     assert(nc && nc == &arch_nemochonk && !strcmp(nc->name, "nemochonk"));
@@ -101,33 +101,32 @@ int main(void) {
 
     // Key prefix.
     char key[96];
-    assert(!strcmp(arch_key(q, key, sizeof key, "embedding_length"), "qwen35moe.embedding_length"));
-    assert(!strcmp(arch_key(q, key, sizeof key, "ssm.conv_kernel"), "qwen35moe.ssm.conv_kernel"));
+    assert(!strcmp(arch_key(q, key, sizeof key, "embedding_length"), "qwen4exp.embedding_length"));
+    assert(!strcmp(arch_key(q, key, sizeof key, "ssm.conv_kernel"), "qwen4exp.ssm.conv_kernel"));
 
     // Tensor names.
     expect_name(q, 0, ARCH_T_TOKEN_EMBD, "token_embd.weight");
-    expect_name(q, 7, ARCH_T_OUTPUT_NORM, "output_norm.weight");
     expect_name(q, 7, ARCH_T_OUTPUT, "output.weight");
-    expect_name(q, 0, ARCH_T_ATTN_NORM, "blk.0.attn_norm.weight");
+    expect_name(q, 0, ARCH_T_HC_ATTN_NORM, "blk.0.hc_attn_norm.weight");
     expect_name(q, 39, ARCH_T_GATE_EXPS, "blk.39.ffn_gate_exps.weight");
     expect_name(q, 12, ARCH_T_DOWN_SHEXP, "blk.12.ffn_down_shexp.weight");
     expect_name(q, 3, ARCH_T_SSM_DT, "blk.3.ssm_dt.bias");
     expect_name(q, 3, ARCH_T_SSM_A, "blk.3.ssm_a");
     expect_name(q, 3, ARCH_T_ATTN_OUT, "blk.3.attn_output.weight");
-    expect_name(q, 40, ARCH_T_MTP_SHARED_HEAD_NORM, "blk.40.nextn.shared_head_norm.weight");
+    expect_name(q, 40, ARCH_T_MTP_HC_HEAD_NORM, "blk.40.nextn.hc_head_norm.weight");
     expect_name(q, 40, ARCH_T_MTP_EH_PROJ, "blk.40.nextn.eh_proj.weight");
-    assert(q->streamed("blk.5.ffn_up_exps.weight") && q->streamed("token_embd.weight"));
+    assert(q->streamed("blk.5.ffn_up_exps.weight") && q->streamed("token_embd.weight") && q->streamed("per_layer_token_embd.weight"));
     assert(!q->streamed("blk.5.ffn_up_shexp.weight") && !q->streamed("output.weight"));
 
     // arch_from_gguf.
     gguf_kv kv[1];
     uint8_t data[64];
     char err[256];
-    gguf g = fake_gguf("qwen35moe", kv, data, sizeof data, 0);
+    gguf g = fake_gguf("qwen4exp", kv, data, sizeof data, 0);
     assert(arch_from_gguf(&g, err, sizeof err) == q);
     g = fake_gguf("llama", kv, data, sizeof data, 0);
     assert(!arch_from_gguf(&g, err, sizeof err));
-    assert(strstr(err, "'llama'") && strstr(err, "supported: qwen35moe"));
+    assert(strstr(err, "'llama'") && strstr(err, "supported: qwen4exp, nemochonk"));
     g = fake_gguf(NULL, kv, data, sizeof data, 0);
     assert(!arch_from_gguf(&g, err, sizeof err) && strstr(err, "no architecture key"));
 
@@ -139,7 +138,7 @@ int main(void) {
     int st;
     char *msg = load_child("mamba2", 0, &st);
     assert(WIFEXITED(st) && WEXITSTATUS(st) == 1);
-    if (!strstr(msg, "unsupported model architecture 'mamba2'") || !strstr(msg, "supported: qwen35moe") || strstr(msg, "open ") || !strstr(msg, "calloc calls before exit: 0")) {
+    if (!strstr(msg, "unsupported model architecture 'mamba2'") || !strstr(msg, "supported: qwen4exp, nemochonk") || strstr(msg, "open ") || !strstr(msg, "calloc calls before exit: 0")) {
         fprintf(stderr, "unexpected refusal: %s\n", msg);
         assert(0);
     }

@@ -288,7 +288,7 @@ void model_rope_table(const model *m, int pos, float *out);
 
 // Draft operations of an architecture (arch_desc.draft). The core calls them at the points where drafting touches the model: load, free, reset, the
 // checkpoint (the pending hidden state travels with the recurrent state), rollback, the bench fill, the draft step, the verify hand-over (rewind,
-// catch-up) and the decode that keeps the head in step. qwen35moe's MTP head is draft_mtp_ops (model.c).
+// catch-up) and the decode that keeps the head in step. qwen4exp's MTP head is draft_mtp_hc_ops (model.c, model_qwen4.c); nemochonk's is draft_mtp_nc_ops (model_nemochonk.c).
 // State an architecture keeps next to the schedule's slots (arch_desc.extra): the core calls these where it saves, loads, resets, snapshots and rolls back the
 // recurrent slots, and the bytes come after the slots' in a checkpoint (before the draft state). qwen4exp's is the n-gram layer's conv history.
 typedef struct extra_ops {

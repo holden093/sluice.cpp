@@ -1,5 +1,5 @@
 // The CPU path runs on the model's own counts (experts used per token, experts per layer, query heads per KV head), and the GPU backend refuses a model
-// outside the counts it is built for. No model file: the test writes small random qwen35moe GGUFs (Q8_0 matrices) into a work directory.
+// outside the counts it is built for. No model file: the test writes small random qwen4exp GGUFs (BF16 matrices) into a work directory.
 //   1. attention ratios: a model with H query heads sharing HK KV heads gives, bit for bit, the logits of the same model with H KV heads whose
 //      K/V weights repeat those of the HK (ratios 12 and 10, so the last slice of eight query heads is a partial one; decodes of one token take the
 //      split-scan path, longer ones the per-token path).
@@ -98,7 +98,8 @@ static int check_token(const cfg *c, int used, int token, const int *got_ids, co
     const int D = c->D, F = c->F, V = c->vocab, E = c->n_expert;
     double *h = malloc((size_t)D * 8), *x = malloc((size_t)D * 8), *acc = malloc((size_t)D * 8), *pr = malloc((size_t)E * 8), *raw = malloc((size_t)E * 8), *hid = malloc((size_t)F * 8);
     for (int i = 0; i < D; i++) h[i] = c->emb[(size_t)token * (size_t)D + (size_t)i];
-    rms_ref(D, h, c->post_norm, 1e-6, x); // the attention output is zero, so the FFN reads the embedding
+    rms_ref(D, h, c->post_norm, 1e-6, x); // attention, PLE, and HC projections are zero: sigmoid(0) = 0.5, inject = 2 * sigmoid(0) = 1.0
+    for (int i = 0; i < D; i++) x[i] *= 0.5;
     double mx = -1e30, sum = 0;
     for (int e = 0; e < E; e++) {
         double s = 0;
@@ -162,6 +163,7 @@ static int check_token(const cfg *c, int used, int token, const int *got_ids, co
     }
     double *y = malloc((size_t)D * 8), worst = 0, peak = 0;
     rms_ref(D, acc, c->out_norm, 1e-6, y);
+    for (int i = 0; i < D; i++) y[i] *= 0.5;
     for (int v = 0; v < V; v++) {
         double s = 0;
         for (int i = 0; i < D; i++) s += (double)c->output[(size_t)v * (size_t)D + (size_t)i] * y[i];
@@ -329,10 +331,9 @@ int main(int argc, char **argv) {
     check_gpu_refusal(argv[1], "9 experts used", c, "routes 9 experts per token");
     c = base; c.H = 4; c.Dh = 32; // fewer than 8 query heads per KV head
     check_gpu_refusal(argv[1], "4 query heads per KV head", c, "4 query heads per KV head");
-    // the shared expert width is checked from the tensor shape before any weight is loaded: a model the GPU takes in every other size (hidden size 512,
-    // expert width 512, no DeltaNet layer) with a shared expert of 48
-    c = base; c.interval = 1; c.D = 512; c.F = 512; c.Fs = 48; c.n_expert = 8; c.n_used = 8;
-    check_gpu_refusal(argv[1], "shared expert width 48", c, "shared expert width in layer 0 is 48, not a multiple of 64");
+    // the expert width must be a multiple of 64 (qwen4exp shares the same width for the shared expert)
+    c = base; c.interval = 1; c.D = 512; c.F = 48; c.Fs = 48; c.n_expert = 8; c.n_used = 8;
+    check_gpu_refusal(argv[1], "expert width 48", c, "expert width 48 is not a multiple of 64");
     check_rot_refusal(argv[1], 15);
     check_rot_refusal(argv[1], 64);
     puts("counts: PASS");

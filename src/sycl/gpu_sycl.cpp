@@ -97,7 +97,7 @@ struct gpu {
     gpu_q4_stats q4s; // qwen4exp's forward: counters for the tests
     int q4_delay_iters; // SLUICE_TEST_Q4_DELAY_ITERS (tests only)
     int q4_batch_n;     // the tokens of the batch q4_run is running (the timing table's rule)
-    // qwen4exp's expert read-ahead (Q4.10e): the threshold in tokens (SLUICE_Q4_PREFETCH_MIN, default Q4_PREFETCH_MIN_DEFAULT; qwen35moe keeps PREFETCH_MIN_TOKENS), whether the batch q4_run is running reads ahead,
+    // qwen4exp's expert read-ahead (Q4.10e): the threshold in tokens (SLUICE_Q4_PREFETCH_MIN, default Q4_PREFETCH_MIN_DEFAULT), whether the batch q4_run is running reads ahead,
     // and the batch's size and output rows, which gpu_prefetch_pump needs in q4_moe (whose own n is the layer's rows)
     int q4_pf_min, q4_pf_on, q4_pf_n, q4_pf_nout;
     int idx_b0, idx_b1; // the blocks whose rope rows a->idxrope holds in this batch (Q4.10i)
@@ -124,13 +124,13 @@ struct gpu {
     // =2 the time at which the GPU had finished them (a sk_wait after every layer: it changes the overlap, so =2 is for finding the slow layers, =1 for the host/GPU split). Off: nothing runs.
     int slow_diag;
     double diag_t0, diag_enq[128], diag_done[128], diag_enq_end;
-    // SLUICE_GPU_PROFILE=1: every step waits for the GPU (sk_wait) and its wall time is added to its kind; qwen35moe prints totals at exit, qwen4exp one table per
+    // SLUICE_GPU_PROFILE=1: every step waits for the GPU (sk_wait) and its wall time is added to its kind; qwen4exp prints one table per
     // profiled batch (q4_prof: SLUICE_GPU_PROFILE and n >= Q4_TIMING_MIN) and then resets the counters. The steps run one at a time, so the totals are a little above
     // the unprofiled GPU time. Handoffs are not counted.
     // SLUICE_TEST_Q4_PROF_DECODE=1 with it: the calls below Q4_TIMING_MIN tokens are profiled too, up to their output product; each call's stages are added to small_* (q4_prof_small_end) and
     // gpu_destroy prints them once. The MTP head's passes are not in them.
     int profile;
-    // SLUICE_GPU_PROFILE=2 (exactly 2; qwen35moe treats it as 1): qwen4exp's marks INSIDE the stages hc_mix, deltanet, attn_qkv_idxq, moe_route, moe_experts and moe_shared too: these stages' rows
+    // SLUICE_GPU_PROFILE=2 (exactly 2): qwen4exp's marks INSIDE the stages hc_mix, deltanet, attn_qkv_idxq, moe_route, moe_experts and moe_shared too: these stages' rows
     // are replaced by one row per kind of call, stage.part (q4_prof_part, q4_prof_end), which sum to the stage. A part is a call, not a launch: a matrix product (pack, decode, product) is one.
     int prof_parts;      // SLUICE_GPU_PROFILE=2
     int prof_small;      // SLUICE_TEST_Q4_PROF_DECODE
@@ -356,161 +356,6 @@ sk_rms rms_rows(const float *x, float *y, const float *w, int n, float eps, int 
     return p;
 }
 
-// Attention or DeltaNet, the residual and post norm, routing, and the shared expert. The mark after the routing is where the CPU
-// waits; the shared expert kernels enqueued after it overlap the handoff.
-void record_shared(gpu *g, int il, int n);
-
-// Every kind starts with the attention norm and its quantization.
-// mask: the formats the layer's matrices read the norm in (fmt_mask). Q8_0 is the fused norm and quantization; the float is the output itself.
-void a_head(gpu *g, int il, int n, unsigned mask) {
-    sk_layer = il;
-    model *m = g->m;
-    const layer *l = &m->layers[il];
-    Acts *a = &g->a;
-    sk_rms p = rms_rows(a->cur, a->norm, l->attn_norm, m->n_embd, m->rms_eps, n);
-    if (mask & fmt_bit(GPU_IN_Q8_0)) sk_rmsnorm_quant(T_XE2_Q8, &p, a->qx0, a->qx0d);
-    else sk_rmsnorm(&p);
-    prof(g, "attn_norm+quant");
-}
-
-// The layer's norm output in every form a_head made.
-In norm_in(const Acts *a) { return {a->norm, a->qx0, a->qx0d}; }
-In post_in(const Acts *a) { return {a->post, a->qx0, a->qx0d}; }
-
-// Every kind ends with the residual and post norm, the router, and (in drain mode) the shared expert.
-void a_tail(gpu *g, int il, int n) {
-    model *m = g->m;
-    const layer *l = &m->layers[il];
-    Acts *a = &g->a;
-    const int D = m->n_embd;
-    {
-        sk_rms p = rms_rows(a->attn, a->post, l->post_norm, D, m->rms_eps, n);
-        p.add = a->cur;
-        p.sum = a->sa;
-        sk_rmsnorm(&p);
-    }
-    prof(g, "post norm");
-    const In post = post_in(a);
-    mm(&l->gate_inp, post, a->logits_r, n);
-    quant(l->type_up, a->post, n, D, a->qx, a->qxd);
-    const unsigned shexp = fmt_mask({&l->gate_shexp, &l->up_shexp});
-    if (shexp & fmt_bit(GPU_IN_Q8_0)) quant_fmt(GPU_IN_Q8_0, a->post, n, D, a->qx0, a->qx0d);
-    mm(&l->gate_inp_shexp, post, a->sh_g, n);
-    prof(g, "router matrices+quant");
-    sk_route(a->logits_r, a->ids, a->weights, n, m->n_expert);
-    prof(g, "route");
-    if (g->drain) record_shared(g, il, n); // drain mode: everything of part A is enqueued before the wait
-}
-
-// ARCH_KIND_GDN: part A of a Gated DeltaNet layer.
-void record_a_gdn(gpu *g, int il, int slot, int n, int pos0) {
-    (void)pos0;
-    model *m = g->m;
-    const layer *l = &m->layers[il];
-    const slot_state *st = &m->slots[slot]; // the visit's conv and DeltaNet state
-    Acts *a = &g->a;
-    a_head(g, il, n, fmt_mask({&l->wqkv, &l->wqkv_gate, &l->ssm_alpha, &l->ssm_beta}));
-    {
-        const int S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
-        const In in = norm_in(a);
-        mm(&l->wqkv, in, a->big1, n);
-        mm(&l->wqkv_gate, in, a->big2, n);
-        mm(&l->ssm_alpha, in, a->alpha, n);
-        mm(&l->ssm_beta, in, a->beta, n);
-        prof(g, "deltanet matrices");
-        // beta = sigmoid(beta), gamma, z = silu(z) (the gated norm below then multiplies by z as it is)
-        sk_ew_ssm(a->beta, a->alpha, a->gamma, l->ssm_dt, l->ssm_a, a->big2, (size_t)n * V, V, (size_t)n * m->ssm_inner);
-        prof(g, "deltanet elementwise");
-        if (m->ssm_kernel > 8) die("gpu: conv kernel of %d", m->ssm_kernel);
-        // conv, then the L2 norm of each q and k head: rms_norm with eps / S, then 1 / sqrt(S)
-        const int keep = m->gpu_keep; // Y5e: rollback points (a verify batch)
-        if (keep > 0) sk_conv_snap(a->big1, st->conv_state, st->conv_snap, n, ch, m->ssm_kernel, keep);
-        sk_conv(a->big1, st->conv_state, l->ssm_conv1d, a->big4, n, ch, m->ssm_kernel, 2 * G, S, m->rms_eps / (float)S, 1.0f / sqrtf((float)S));
-        prof(g, "deltanet conv+l2");
-        if (S != 128) die("gpu: DeltaNet state of %d", S);
-        if (keep > 0) sk_gdn_snap(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch, st->dn_snap, keep);
-        else sk_gdn(st->dn_state, a->big4, a->gamma, a->beta, a->big3, n, G, V, ch);
-        prof(g, "deltanet update");
-        {
-            const int fo = in_format(l->ssm_out.t->type);
-            sk_rms p = rms_rows(a->big3, a->big3, l->ssm_norm, S, m->rms_eps, n * V);
-            p.mul = a->big2;
-            if (fo == GPU_IN_Q8_0) {
-                sk_rmsnorm_quant(T_XE2_Q8, &p, a->qbig, a->qbigd);
-            } else {
-                sk_rmsnorm(&p);
-            }
-        }
-        prof(g, "deltanet gated norm+quant");
-        mm(&l->ssm_out, in_one(in_format(l->ssm_out.t->type), a->big3, a->qbig, a->qbigd), a->attn, n);
-        prof(g, "deltanet matrices");
-    }
-    a_tail(g, il, n);
-}
-
-// ARCH_KIND_ATTN: part A of a full-attention layer.
-void record_a_attn(gpu *g, int il, int slot, int n, int pos0) {
-    model *m = g->m;
-    const layer *l = &m->layers[il];
-    const slot_state *st = &m->slots[slot]; // the visit's KV cells
-    Acts *a = &g->a;
-    a_head(g, il, n, fmt_mask({&l->wq, &l->wk, &l->wv}));
-    {
-        const int H = m->n_head, HK = m->n_head_kv, HD = m->head_dim;
-        const In in = norm_in(a);
-        mm(&l->wq, in, a->big1, n);
-        if (g->lora) gpu_lora_apply(g, l->wq.t->name, a->norm, a->big1, n);
-        mm(&l->wk, in, a->k, n);
-        if (g->lora) gpu_lora_apply(g, l->wk.t->name, a->norm, a->k, n);
-        mm(&l->wv, in, a->v, n);
-        if (g->lora) gpu_lora_apply(g, l->wv.t->name, a->norm, a->v, n);
-        prof(g, "attention matrices");
-        {
-            sk_rms p = {};
-            p.x = a->big1; p.y = a->big2; p.w = l->q_norm; p.n = HD; p.inner = H; p.x_outer = H * 2 * HD; p.x_inner = 2 * HD;
-            p.y_outer = H * HD; p.y_inner = HD; p.rows = n * H; p.eps = m->rms_eps;
-            sk_rmsnorm(&p);
-            sk_rms pk = rms_rows(a->k, a->k, l->k_norm, HD, m->rms_eps, n * HK);
-            sk_rmsnorm(&pk);
-        }
-        prof(g, "attention norms");
-        sk_rope(a->big2, a->k, a->v, a->rope, st->kv_k, st->kv_v, n, H, HK, HD, m->n_rot, m->n_ctx, pos0);
-        prof(g, "attention rope+kv");
-        sk_attn_args ap = {};
-        ap.q = a->big2; ap.kv_k = st->kv_k; ap.kv_v = st->kv_v; ap.out = a->big3;
-        ap.n = n; ap.pos0 = pos0; ap.heads = H; ap.kv_heads = HK; ap.dim = HD; ap.n_ctx = m->n_ctx;
-        sk_attn(&ap);
-        prof(g, "attention scan");
-        const int fo = in_format(l->wo.t->type);
-        if (fo == GPU_IN_FLOAT || (g->lora && gpu_lora_find(g, l->wo.t->name))) {
-            sk_ew(0, a->big3, a->big3, a->big1, nullptr, (size_t)n * H * HD, HD); // keep gated float in a->big3 for LoRA
-            if (fo != GPU_IN_FLOAT) quant_fmt(fo, a->big3, n, H * HD, a->qbig, a->qbigd);
-        } else {
-            sk_ew_quant(0, l->wo.t->type, a->big3, a->big1, a->qbig, a->qbigd, (size_t)n * H * HD, HD);
-        }
-        prof(g, "attention gate+quant");
-        mm(&l->wo, in_one(fo, a->big3, a->qbig, a->qbigd), a->attn, n);
-        if (g->lora) gpu_lora_apply(g, l->wo.t->name, a->big3, a->attn, n);
-        prof(g, "attention matrices");
-    }
-    a_tail(g, il, n);
-}
-
-// The shared expert, enqueued after the handoff in the default mode (the CPU's wait covers the kernels enqueued so far, see the top of the file).
-void record_shared(gpu *g, int il, int n) {
-    model *m = g->m;
-    const layer *l = &m->layers[il];
-    Acts *a = &g->a;
-    const In post = post_in(a);
-    mm(&l->gate_shexp, post, a->sh_gate, n);
-    mm(&l->up_shexp, post, a->sh_up, n);
-    const int FS = l->up_shexp.n_out, fd = in_format(l->down_shexp.t->type);
-    if (fd == GPU_IN_FLOAT) sk_ew(1, a->sh_gate, a->sh_hid, a->sh_up, nullptr, (size_t)n * FS, 1);
-    else sk_ew_quant(1, l->down_shexp.t->type, a->sh_gate, a->sh_up, a->qshid, a->qshidd, (size_t)n * FS, 1);
-    mm(&l->down_shexp, in_one(fd, a->sh_hid, a->qshid, a->qshidd), a->sh_down, n);
-    prof(g, "shared expert");
-}
-
 // The routed experts' gate and up of layer il for n_tiles tiles into gate and up (XE2_* only).
 void experts_gate_up(gpu *g, int il, int n_tiles, const int8_t *qx, const float *qxd) {
     const model *m = g->m;
@@ -528,53 +373,6 @@ void experts_down(gpu *g, const layer *l, int n_tiles) {
     if (!gguf_is_xe2(l->type_down))
         die("gpu: routed expert down must be XE2_* (got %u)", l->type_down);
     sk_xe2_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, a->qhid, a->qhidd, a->down, m->n_ff, m->n_embd, m->n_embd);
-}
-
-// Routed experts, then the layer's output into cur.
-void record_b(gpu *g, int il, int n, int n_tiles) {
-    sk_layer = il;
-    model *m = g->m;
-    const layer *l = &m->layers[il];
-    Acts *a = &g->a;
-    const int D = m->n_embd, F = m->n_ff;
-    experts_gate_up(g, il, n_tiles, a->qx, a->qxd);
-    prof(g, "experts gate+up");
-    sk_ew_quant(1, l->type_down, a->gate, a->up, a->qhid, a->qhidd, (size_t)n * m->n_used * F, 1);
-    prof(g, "experts silu+quant");
-    experts_down(g, l, n_tiles);
-    prof(g, "experts down");
-    sk_combine(a->down, a->weights, a->sh_down, a->sh_g, a->sa, a->cur, n, D);
-    if (!m->hc && steer_layer_active(m->steer, il, m->steer_scale)) {
-        const size_t bytes = (size_t)m->n_layer * (size_t)D * sizeof(float);
-        const size_t map_bytes = (bytes + 4095) & ~(size_t)4095;
-        if (g->steer_src != m->steer) {
-            if (!g->steer_dev) {
-                g->steer_dev = static_cast<float *>(map_shared(map_bytes));
-                g->steer_dev_bytes = map_bytes;
-            }
-            sk_wait();
-            memcpy(g->steer_dev, steer_all_vecs(m->steer), bytes);
-            g->steer_src = m->steer;
-        }
-        sk_steer_apply(g->steer_dev + (size_t)il * (size_t)D, steer_mode(m->steer), m->steer_scale, a->cur, n, D);
-    }
-    prof(g, "combine");
-}
-
-// Output norm of the last n_output rows, and their logits when there are few.
-void record_head(gpu *g, int n, int n_output) {
-    model *m = g->m;
-    Acts *a = &g->a;
-    const int D = m->n_embd;
-    sk_rms p = rms_rows(a->cur + (size_t)(n - n_output) * (size_t)D, a->hout, m->output_norm, D, m->rms_eps, n_output);
-    sk_rmsnorm(&p);
-    if (n_output <= GPU_LOGIT_ROWS) {
-        const int fmt = in_format(m->output.t->type);
-        if (fmt != GPU_IN_FLOAT) quant_fmt(fmt, a->hout, n_output, D, a->qh, a->qhd);
-        mm(&m->output, in_one(fmt, a->hout, a->qh, a->qhd), a->logits, n_output);
-        if (g->lora) gpu_lora_apply(g, m->output.t->name, a->hout, a->logits, n_output);
-    }
-    prof(g, "output head");
 }
 
 size_t act_take(size_t *at, size_t bytes) {
@@ -750,25 +548,9 @@ int handoff(gpu *g, int il, int si, int n, int crop) { // il: the physical layer
     return n_tiles;
 }
 
-// The GPU operations of one layer kind: part A (attention or DeltaNet, post norm, routing), the CPU's handoff, the shared expert and part B (routed experts and
-// the layer's output). The decode loop reaches them through this table, indexed by arch_kind, once per phase of each layer of a batch. Only part A differs
-// between the kinds today; the others are the shared ones.
-struct gpu_kind {
-    void (*record_a)(gpu *g, int il, int slot, int n, int pos0);
-    int (*handoff)(gpu *g, int il, int si, int n, int crop);
-    void (*record_shared)(gpu *g, int il, int n);
-    void (*record_b)(gpu *g, int il, int n, int n_tiles);
-};
-static_assert(ARCH_KIND_GDN == 0 && ARCH_KIND_ATTN == 1 && ARCH_KIND_COUNT == 2, "gpu_kinds is indexed by arch_kind");
-const gpu_kind gpu_kinds[ARCH_KIND_COUNT] = {
-    {record_a_gdn, handoff, record_shared, record_b},   // ARCH_KIND_GDN
-    {record_a_attn, handoff, record_shared, record_b},  // ARCH_KIND_ATTN
-};
-
 // ---- qwen4exp (Q4.9c): one layer through the backend's own code ------------------------------------------------------------------------------------------------------------
 // hc_mix -> DeltaNet or attention -> hc_combine -> hc_mix -> MoE -> hc_combine (model_q4_run_layer). Reached through gpu_sycl_q4_layer (a test hook) and, since Q4.9e, through q4_run, which the normal decode uses.
-// The hyper-connection kernels are those of Q4.9a, the matrices go through mm with the input format of their weight type, the quantization sites are the ones qwen35moe uses (quant_k,
-// quant_fmt). The stages are unfused where a tap is offered (a float tensor exists after each, so a test can look at it and give the next stage the CPU's). Without a tap on the boundary (Q4.10h-a)
+// The hyper-connection kernels are those of Q4.9a, the matrices go through mm with the input format of their weight type, and the stages are unfused where a tap is offered (a float tensor exists after each, so a test can look at it and give the next stage the CPU's). Without a tap on the boundary (Q4.10h-a)
 // the norm of all streams is ONE launch and makes the Q8_0 form of its output too, and the combine of a block into the residual is fused with the norm of the next mixer (sk_hc_combine_norm);
 // SLUICE_HC_UNFUSED=1 keeps the unfused chain (one norm launch a stream, a separate quantization, a separate combine).
 
@@ -865,7 +647,7 @@ void q4_deltanet(const Q4Run &r, const layer *l, const slot_state *st, const flo
     Acts *a = &g->a;
     const int n = r.n, S = m->ssm_state, G = m->ssm_groups, V = m->ssm_vheads, ch = m->ssm_inner + 2 * G * S;
     if (m->ssm_kernel > 8) die("gpu: conv kernel of %d", m->ssm_kernel);
-    // Q4.9f: rollback points of a verify batch (m->gpu_keep rows), the kernels of the qwen35moe layer (sk_conv_snap, sk_gdn_snap) on the same layouts: the conv state is [channels][K - 1] and the
+    // Q4.9f: rollback points of a verify batch (m->gpu_keep rows), using sk_conv_snap and sk_gdn_snap: the conv state is [channels][K - 1] and the
     // DeltaNet state [heads][128][128] in both architectures (checked here, not assumed: the snapshots are sized from these dimensions)
     const int keep = m->gpu_keep;
     if (keep > 0) {
@@ -884,7 +666,7 @@ void q4_deltanet(const Q4Run &r, const layer *l, const slot_state *st, const flo
     q4_prof_part(g, "deltanet.wqkv_gate");
     mm_pair(&l->ssm_alpha, a->alpha, &l->ssm_beta, a->beta, in, n);
     q4_prof_part(g, "deltanet.alpha_beta");
-    // beta = sigmoid(beta), gamma, and z gated: sigmoid for qwen4exp (m->gdn_gate_sigmoid), silu for qwen35moe
+    // beta = sigmoid(beta), gamma, and z gated: sigmoid for qwen4exp (m->gdn_gate_sigmoid), silu otherwise
     sk_ew_ssm_gate(a->beta, a->alpha, a->gamma, l->ssm_dt, l->ssm_a, a->big2, (size_t)n * V, V, (size_t)n * m->ssm_inner, m->gdn_gate_sigmoid);
     q4_prof_part(g, "deltanet.gate");
     q4_tap(r, "dn_beta", a->beta, n, V);
@@ -989,7 +771,7 @@ void q4_attention(const Q4Run &r, const layer *l, const slot_state *st, int pos0
     q4_prof_mark(g, "attn_out");
 }
 
-// The MoE block with its shared expert (ffn, without the qwen35moe residual term): x [n][D] -> out [n][D]. si: the schedule position of the visit.
+// The MoE block with its shared expert (ffn, without an inline residual term): x [n][D] -> out [n][D]. si: the schedule position of the visit.
 // Batches of at least this many tokens print qwen4exp's per-layer handoff table and summary line under SLUICE_GPU_TIMING (256: the -b 512 chunks of a 1,314-token prompt are 512, 512 and 290).
 #define Q4_TIMING_MIN 256
 
@@ -1069,7 +851,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     q4_tap(r, "ffn_shdown", a->sh_down, n, D);
     sk_combine(a->down, a->weights, a->sh_down, a->sh_g, nullptr, out, n, D);
     q4_prof_end(g, "moe_shared", "moe_shared.combine");
-    // The GPU has this layer's experts, the shared expert and the combine now, and the layer is still pinned: queue the reads of the layers ahead (the qwen35moe loop's order). The handoff of a later layer
+    // The GPU has this layer's experts, the shared expert and the combine now, and the layer is still pinned: queue the reads of the layers ahead. The handoff of a later layer
     // waits for them in its acquire. (Q4.10e: only batches of g->q4_pf_min tokens or more; the gpu struct carries the batch's n and output rows, since `n` here is the layer's rows.)
     if (g->q4_pf_on) {
         const double tp = now_sec();
@@ -1371,8 +1153,7 @@ static void q4_prof_small_print(const gpu *g) {
     fprintf(stderr, "  %-26s %9.3f s %5.1f%%  %6llu runs %9.3f ms a token\n", "(not timed)", wall - sum, 100 * (wall - sum) / wall, 0ULL, 1e3 * (wall - sum) / tok);
 }
 
-// The expert read-ahead of one qwen4exp batch (Q4.10e): the setup of the qwen35moe decode loop (gpu_sycl_decode, "The per-layer quota is for batches that read ahead"), copied and not shared so that the qwen35moe
-// loop stays as it was. A batch reads ahead when the switch is not set (SLUICE_SYCL_NO_PREFETCH=1: nothing below runs, the path is the one before Q4.10e) and it has g->q4_pf_min tokens or more: the
+// The expert read-ahead of one qwen4exp batch (Q4.10e). A batch reads ahead when the switch is not set (SLUICE_SYCL_NO_PREFETCH=1: nothing below runs, the path is the one before Q4.10e) and it has g->q4_pf_min tokens or more: the
 // cache policy (depth, quota) of its caches is chosen, the per-layer quota is switched on for it and off for every other batch (a decode after the prompt goes back to the plain rules), the ordering key is
 // rebuilt and installed, and the reads of the first layers are queued; q4_moe queues the later ones after each layer's kernels.
 void q4_prefetch_setup(gpu *g, int n, int n_output) {
@@ -1569,7 +1350,7 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
 #include "gpu_q4_mtp.inc" // Q4.9f-c-draft hook C4: the MTP head on the GPU (q4_mtp_gpu)
 #include "gpu_nemochonk.inc" // NemoChonk forward pass and companion MTP head on the GPU
 
-// qwen35moe: batches under this many tokens do not prefetch: measured (docs/history/2026-11-gpu/results.md, Phase 10 Step 2). qwen4exp has its own threshold, g->q4_pf_min (below).
+// Default minimum batch size for prefetch (measured in Phase 10 Step 2); SLUICE_Q4_PREFETCH_MIN overrides it for qwen4exp.
 #define PREFETCH_MIN_TOKENS 1024
 
 // qwen4exp's default threshold (Q4.10e; SLUICE_Q4_PREFETCH_MIN overrides it). Batches under it read only the experts the router picks (the acquire's misses); decode batches (one token) are always under it.
@@ -2096,7 +1877,6 @@ void gpu_lora_attach(gpu *g, const struct lora_set *ls) {
     }
 }
 
-static void decode_rows_impl(model *m, const int *tokens, int n, int n_output);
 // Q4.9f-c-draft hook C5: the MTP head's GPU pass (gpu.h); 0 when the CPU head must run
 int gpu_q4_mtp(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
     try {
@@ -2132,131 +1912,10 @@ void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     try {
         if (m->nc.enabled) nc_decode(m, tokens, n, n_output);
         else if (m->hc) q4_decode(m, tokens, n, n_output);
-        else decode_rows_impl(m, tokens, n, n_output);
+        else die("the GPU backend supports qwen4exp and nemochonk only");
     } catch (const sycl::exception &e) {
         sk_fail(e.what(), "");
     }
-}
-
-static void decode_rows_impl(model *m, const int *tokens, int n, int n_output) {
-    gpu *g = m->gpu;
-    sk_layer = -1;
-    // L layers (the physical arrays: caches, keys), NS visits of the schedule; the GPU runs each layer once, in order (model_gpu_fit), so they are equal.
-    const int D = m->n_embd, L = m->n_layer, NS = m->n_sched, pos0 = m->n_past;
-    Acts *a = &g->a;
-    const double t0 = now_sec();
-    m->n_kept = 0;
-    m->n_h = 0;
-    m->gpu_logits = 0;
-    if (m->gpu_keep > 0 && n >= SK_MM_MIN_N) die("gpu: a decode with rollback points of %d tokens (batch invariance needs fewer than %d)", n, SK_MM_MIN_N);
-
-    // The embedding rows are decoded on the CPU into the residual (shared memory): the function the CPU path uses, so the rows are the CPU's to the bit for every type
-    // (Q8_0, Q5_K, BF16, F16, F32); 2,048 values a token are far less work than the read of the row, and a device decode would gain nothing.
-    for (int t = 0; t < n; t++) {
-        m->kv_tokens[pos0 + t] = tokens[t];
-        model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
-    }
-    if (gguf_is_xe2(m->embd_type))
-        for (int t = 0; t < n; t++) model_read_embed_row(m, tokens[t], a->cur + (size_t)t * (size_t)D);
-    else
-        gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
-    const double t_embed = now_sec();
-    m->t.embed += t_embed - t0;
-
-    double t_enq = 0, t_wait = 0, t_cpu = 0, t_pf = 0;
-    const expert_stats st0 = model_expert_stats(m);
-    const double io0 = st0.io_seconds;
-    double lay[128][6] = {}; // per layer, with SLUICE_GPU_TIMING=2: wait for the GPU, handoff, enqueue, prefetch call, prefetch wait inside the handoff, cycle (all s)
-    double tcyc = now_sec(), pw_prev = st0.prefetch_wait_seconds;
-    double tc = now_sec();
-    g->plast = tc;
-    gpu_kinds[m->sched[0].kind].record_a(g, m->sched[0].physical, m->sched[0].slot, n, pos0);
-    t_enq += now_sec() - tc;
-    tc = now_sec();
-    // The per-layer quota is for batches that read ahead (prefetch on, with the governor or without: the governor's cache is as fast as a fixed one since E5.5); any other decode keeps the plain rules.
-    const int reads_ahead = !g->no_prefetch && n >= PREFETCH_MIN_TOKENS;
-    cache_policy(m);
-    for (int ic = 0; ic < m->n_caches; ic++) ec_set_quota(m->caches[ic], reads_ahead && g->cache_quota[ic]);
-    // The persistent counts may have been loaded (--expert-counts, --prompt-cache) or changed by the CPU path since the last batch: rebuild the key.
-    if (reads_ahead) {
-        for (size_t i = 0; i < (size_t)L * (size_t)m->n_expert; i++) g->key[i] = sk_order_key(m->expert_counts[i], g->heat[i]);
-        for (int il = 0; il < L; il++) ec_set_key(m->caches[m->layer_cache[il]], m->layer_local[il], &g->key[(size_t)il * (size_t)m->n_expert]);
-    }
-    for (int ic = 0; ic < m->n_caches; ic++) ec_expect_next(m->caches[ic], 0); // the pass starts at local layer 0 of every cache
-    memset(g->issued, 0, (size_t)NS);
-    g->pf0_seq = g->wait0_seq = 0;
-    gpu_prefetch_pump(m, -1, n, n_output);
-    t_pf += now_sec() - tc;
-    expert_cache *pinned = NULL;
-    for (int si = 0; si < NS; si++) {
-        const arch_step *st = &m->sched[si];
-        const int il = st->physical; // = si
-        const gpu_kind *ops = &gpu_kinds[st->kind];
-        // Layer il - 1 (its experts and output) is finished once the routing of layer il is, in queue order.
-        const double tw = now_sec();
-        if (il == 0) g->wait0_seq = ++g->seq;
-        sk_wait();
-        const double tc2 = now_sec();
-        t_wait += tc2 - tw;
-        if (pinned) ec_release(pinned);
-        pinned = m->caches[m->visit_cache[si]];
-        if (m->dbg_layer && il > 0) {
-            fwrite(a->cur, 4, (size_t)n * (size_t)D, m->dbg_layer);
-        }
-        if (m->tick) m->tick(m->tick_ctx);
-        const int n_tiles = ops->handoff(g, il, si, n, si == NS - 1 ? n - n_output : 0);
-        t_cpu += now_sec() - tc2;
-        const double te = now_sec();
-        if (g->timing >= 2 && il < 128) {
-            const double pw = model_expert_stats(m).prefetch_wait_seconds;
-            lay[il][0] = tc2 - tw;
-            lay[il][1] = te - tc2;
-            lay[il][4] = pw - pw_prev;
-            pw_prev = pw;
-        }
-        g->plast = te;
-        if (!g->drain) ops->record_shared(g, il, n);
-        ops->record_b(g, il, n, n_tiles);
-        if (si + 1 < NS) gpu_kinds[m->sched[si + 1].kind].record_a(g, m->sched[si + 1].physical, m->sched[si + 1].slot, n, pos0);
-        else record_head(g, n, n_output);
-        t_enq += now_sec() - te;
-        // The GPU runs layer il's experts and layer il + 1's attention now; start reading that layer's misses from NVMe in this window.
-        // ec_prefetch returns once the reads are started; the handoff of layer il + 1 (ec_acquire) waits for them.
-        const double tp = now_sec();
-        gpu_prefetch_pump(m, si, n, n_output);
-        const double tq = now_sec();
-        t_pf += tq - tp;
-        if (g->timing >= 2 && il < 128) {
-            lay[il][2] = tp - te;
-            lay[il][3] = tq - tp;
-            lay[il][5] = tq - tcyc;
-            tcyc = tq;
-        }
-    }
-    const double t_loop = now_sec();
-    sk_wait();
-    const double t_fence = now_sec();
-    if (pinned) ec_release(pinned);
-    if (m->dbg_layer) fwrite(a->cur + (size_t)(n - n_output) * (size_t)D, 4, (size_t)n_output * (size_t)D, m->dbg_layer);
-    if (g->timing && n >= 1024)
-        fprintf(stderr, "gpu timing n=%d: decode %.3f s = embed %.3f + run %.3f; CPU: enqueue %.3f s, waiting for the GPU %.3f s (%s), handoffs %.3f s, "
-                "prefetch calls %.3f s, prefetch waits %.3f s (inside the handoffs), final wait %.3f s\n", n, t_fence - t0, t_embed - t0, t_fence - t_embed, t_enq, t_wait, g->drain ? "shared expert before the wait" : "shared expert after the handoff", t_cpu, t_pf,
-                model_expert_stats(m).prefetch_wait_seconds - st0.prefetch_wait_seconds, t_fence - t_loop);
-    if (g->timing >= 2 && n >= 1024) {
-        fprintf(stderr, "gpu layers n=%d (ms): layer wait-gpu handoff(incl. prefetch wait) enqueue prefetch-call prefetch-wait cycle\n", n);
-        for (int il = 0; il < L && il < 128; il++)
-            fprintf(stderr, "  %2d %8.2f %8.2f %8.2f %8.2f %8.2f %8.2f\n", il, 1e3 * lay[il][0], 1e3 * lay[il][1], 1e3 * lay[il][2], 1e3 * lay[il][3], 1e3 * lay[il][4], 1e3 * lay[il][5]);
-    }
-
-    m->h = a->hout;
-    m->n_h = n_output;
-    m->gpu_logits = n_output <= GPU_LOGIT_ROWS ? n_output : 0;
-    m->n_past += n;
-    m->n_kv_valid = m->n_past;
-
-    const double io = model_expert_stats(m).io_seconds - io0, t_end = now_sec();
-    m->t.routing += t_cpu - io;
-    m->t.gpu += (t_end - t_embed) - t_cpu;
 }
 
 } // extern "C"

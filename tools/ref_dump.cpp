@@ -22,7 +22,7 @@ static std::vector<std::string> g_want; // REF_DUMP_NAMES: tensor names (without
 static uint64_t g_names_off;
 
 // Writes every row of a tensor in logical order (rows of ne[0] values over ne[1], ne[2], ne[3]), so a view with a wider stride is dumped as its values.
-// qwen35moe: "l_out-N" is [n_embd, tokens]. qwen4exp: "l_last-N" is the 4-stream residual [n_embd, 4, tokens]: per token, per stream, n_embd floats.
+// qwen4exp: "l_last-N" is the 4-stream residual [n_embd, 4, tokens]: per token, per stream, n_embd floats.
 static size_t dump_rows(const ggml_tensor *t, FILE *f) {
     std::vector<uint8_t> buf(ggml_nbytes(t));
     ggml_backend_tensor_get(t, buf.data(), 0, buf.size());

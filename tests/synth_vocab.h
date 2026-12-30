@@ -4,9 +4,9 @@
 //   ids 256-267    twelve merged tokens: th he the in er an on, Ġt Ġth Ġthe (a space and the letters), ĊĊ (two newlines) and ing; their merges are in tokenizer.ggml.merges
 //   ids 268-276    <|im_start|> <|im_end|> <|endoftext|> <think> </think> <tool_call> </tool_call> <tool_response> </tool_response>
 //   ids 277-287    eleven unused fillers, so the size is 288
-// The special tokens that profiles/qwen4exp.profile and profiles/qwen35moe.profile name (template pieces, stop tokens, thinking and tool-call markers) are control tokens for
-// qwen4exp (it asks for the tags to be shown, render_tokens) and, for the thinking and tool tags, user-defined tokens for qwen35moe, as in the real vocabularies. The end of
-// generation (eos) is <|im_end|>. tokenizer.ggml.pre is "qwen4" or "qwen35".
+// The special tokens that profiles/qwen4exp.profile names (template pieces, stop tokens, thinking and tool-call markers) are control tokens for
+// qwen4exp (it asks for the tags to be shown, render_tokens). The end of
+// generation (eos) is <|im_end|>. tokenizer.ggml.pre is "qwen4" (or "qwen35" when qwen4 == 0).
 #pragma once
 #include <stdint.h>
 #include <stdlib.h>
@@ -53,7 +53,7 @@ static void sv_mapped(char *out, const char *plain) { // plain bytes -> their GP
     out[o] = 0;
 }
 
-// Appends the key/value pairs tokenizer.ggml.pre, tokens, token_type, merges and eos_token_id (five) to b, in GGUF's encoding. qwen4: 1 for the qwen4exp vocabulary, 0 for qwen35moe's.
+// Appends the key/value pairs tokenizer.ggml.pre, tokens, token_type, merges and eos_token_id (five) to b, in GGUF's encoding. qwen4: 1 for the qwen4exp vocabulary.
 // The caller writes tokenizer.ggml.model itself (qwen4exp's writer already does).
 static void synth_vocab_kvs(svb *b, int qwen4) {
     // the twelve merges, in rank order: th he the in er an on (space)t (space t)h (space th)e (nl)(nl) in+g; a pair names the symbols as they stand after the earlier merges

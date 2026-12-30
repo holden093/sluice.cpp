@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Writes the router matrices of every layer (blk.N.ffn_gate_inp.weight, F32 [2048 x 256] in qwen35moe) of a GGUF file, one after the other, to OUT (E5.9 micro-benchmarks).
-Usage: router_dump.py MODEL.gguf OUT.bin   (80 MiB for the 40 layers of Qwen3.6-35B-A3B). The real type and size are checked: anything but F32 stops the tool."""
+"""Writes the router matrices of every layer (blk.N.ffn_gate_inp.weight, F32 [2048 x 256] in qwen4exp) of a GGUF file, one after the other, to OUT (E5.9 micro-benchmarks).
+Usage: router_dump.py MODEL.gguf OUT.bin   (80 MiB for the 40 layers of Qwen4-35B-A3B). The real type and size are checked: anything but F32 stops the tool."""
 import struct
 import sys
 

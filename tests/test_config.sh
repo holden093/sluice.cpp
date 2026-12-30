@@ -39,10 +39,10 @@ PY
 check "GGUF basename found ($name)" $?
 
 # a profile directory with one more preset that sets only draft_max, and a per-model profile with a plain top_k
-mkdir -p "$out/prof/qwen35moe"
-cp "$repo/profiles/qwen35moe.profile" "$out/prof/"
-printf '[preset bare]\ndraft_max = 0\n' >>"$out/prof/qwen35moe.profile"
-printf 'top_k = 33\n' >"$out/prof/qwen35moe/$name.profile"
+mkdir -p "$out/prof/qwen4exp"
+cp "$repo/profiles/qwen4exp.profile" "$out/prof/"
+printf '[preset bare]\ndraft_max = 0\n' >>"$out/prof/qwen4exp.profile"
+printf 'top_k = 33\n' >"$out/prof/qwen4exp/$name.profile"
 export SLUICE_PROFILE_DIR="$out/prof"
 
 C=$out/c.conf
@@ -65,7 +65,7 @@ EOF
 tok --config "$C" -p hi
 [ $rc -eq 0 ] && [ -s "$out/t.ids" ] && has "^sluice: config $C\$" && has '^sluice: preset bare, effective settings'
 check "model and preset from the config file, the file named on stderr" $?
-has "^  temp +0\.44 +<- config $C:9\$" && has "^  top_k +9 +<- config $C:5\$" && has "^  cache_mib +5000 +<- config $C:6\$" && has '^  draft_max +0 +<- .*qwen35moe\.profile \[preset bare\]$'
+has "^  temp +0\.44 +<- config $C:9\$" && has "^  top_k +9 +<- config $C:5\$" && has "^  cache_mib +5000 +<- config $C:6\$" && has '^  draft_max +0 +<- .*qwen4exp\.profile \[preset bare\]$'
 check "[model NAME] beats the top level; config beats the per-model profile; the preset beats the config where it sets a key" $?
 ! has 'temp +0\.01'
 check "a [model OTHER] section is not applied" $?
@@ -73,9 +73,9 @@ check "a [model OTHER] section is not applied" $?
 check "the config's model gives the tokens of the same -m run" $?
 
 # 2. a chosen preset beats the config; -P beats the config's preset
-tok --config "$C" -p hi -P coder
-has '^  temp +0\.6 +<- .*qwen35moe\.profile \[preset coder\]$' && has '^  top_k +20 +<- .*\[preset coder\]$' && ! has 'bare'
-check "-P coder replaces the config's preset and its values beat the config" $?
+tok --config "$C" -p hi -P planner
+has '^  temp +1 +<- .*qwen4exp\.profile \[preset planner\]$' && has '^  top_k +20 +<- .*\[preset planner\]$' && ! has 'bare'
+check "-P planner replaces the config's preset and its values beat the config" $?
 
 # 3. flags beat the config, and say so
 tok --config "$C" -p hi --temp 0.2 --top-k 7 --cache-mib 4096 -m "$model"
@@ -141,7 +141,7 @@ temp = 0.33
 top_p = 0.5
 think = off
 EOF
-printf '/preset bare\n/preset coder\n' | "$S" --config "$out/i.conf" -i -n 2 >"$out/i.out" 2>"$out/i.err"
+printf '/preset bare\n/preset planner\n' | "$S" --config "$out/i.conf" -i -n 2 >"$out/i.out" 2>"$out/i.err"
 rc=$?
 [ $rc -eq 0 ] && grep -q "^sluice: config $out/i.conf\$" "$out/i.err" && grep -q 'preset bare for the next turns' "$out/i.out"
 check "-i starts without -m from the config file" $?
@@ -151,13 +151,13 @@ awk '/effective settings/ {n++} n==2' "$out/i.err" >"$out/i2.err"
 grep -Eq "^  temp +0\.33 +<- config $out/i\.conf:4\$" "$out/i1.err" && grep -Eq "^  top_p +0\.5 +<- config $out/i\.conf:5\$" "$out/i1.err" && grep -Eq "^  think +off +<- config $out/i\.conf:6\$" "$out/i1.err" \
     && grep -Eq '^  draft_max +0 +<- .*\[preset bare\]$' "$out/i1.err" && grep -Eq "^  cache_mib +4096 +<- config $out/i\.conf:2\$" "$out/i1.err"
 check "/preset bare keeps the config's values for the keys the preset does not set" $?
-grep -Eq '^  temp +0\.6 +<- .*\[preset coder\]$' "$out/i2.err" && grep -Eq "^  think +on +<- .*\[preset coder\]$" "$out/i2.err"
-check "/preset coder: the preset beats the config where it sets a key" $?
+grep -Eq '^  temp +1 +<- .*\[preset planner\]$' "$out/i2.err" && grep -Eq "^  think +on +<- .*\[preset planner\]$" "$out/i2.err"
+check "/preset planner: the preset beats the config where it sets a key" $?
 
-# 8. the config's own `preset` is a default below the config's values (the reviewer's example: preset = coder, cache_mib and a [model] temp are not shadowed)
+# 8. the config's own `preset` is a default below the config's values
 cat >"$out/p.conf" <<EOF
 model = $model
-preset = coder
+preset = planner
 cache_mib = 5000
 top_k = 9
 [model $name]
@@ -165,14 +165,14 @@ temp = 0.5
 EOF
 tok --config "$out/p.conf" -p hi
 has "^  temp +0\.5 +<- config $out/p\.conf:6\$" && has "^  cache_mib +5000 +<- config $out/p\.conf:3\$" && has "^  top_k +9 +<- config $out/p\.conf:4\$" \
-    && has '^  top_p +0\.95 +<- .*qwen35moe\.profile \[preset coder\]$' && has '^  draft_max +1 +<- .*\[preset coder\]$'
+    && has '^  top_p +0\.95 +<- .*qwen4exp\.profile \[preset planner\]$' && has '^  draft_max +1 +<- .*\[preset planner\]$'
 check "the config's own values beat the preset it names; the preset fills the keys the config leaves" $?
-tok --config "$out/p.conf" -p hi -P coder
-has '^  temp +0\.6 +<- .*\[preset coder\]$' && has '^  cache_mib +8192 +<- .*\[preset coder\]$' && has '^  top_k +20 +<- .*\[preset coder\]$'
-check "-P coder (chosen at run time) beats the config's values" $?
+tok --config "$out/p.conf" -p hi -P planner
+has '^  temp +1 +<- .*\[preset planner\]$' && has '^  cache_mib +8192 +<- .*\[preset planner\]$' && has '^  top_k +20 +<- .*\[preset planner\]$'
+check "-P planner (chosen at run time) beats the config's values" $?
 tok --config "$out/p.conf" -p hi -P bare
-has "^  temp +0\.5 +<- config" && has '^  draft_max +0 +<- .*\[preset bare\]$' && has '^  top_p +0\.95 +<- .*\[preset coder\]$'
-check "-P bare over the config's coder: bare sets draft_max, the config its own keys, coder the rest" $?
+has "^  temp +0\.5 +<- config" && has '^  draft_max +0 +<- .*\[preset bare\]$' && has '^  top_p +0\.95 +<- .*\[preset planner\]$'
+check "-P bare over the config's planner: bare sets draft_max, the config its own keys, planner the rest" $?
 printf 'preset = nope\n' >"$out/np.conf"
 tok --config "$out/np.conf" -m "$model" -p hi
 [ $rc -ne 0 ] && has "config $out/np\.conf:1: unknown preset 'nope'"
@@ -186,11 +186,11 @@ temp = 0.33
 cache_mib = 4096
 ctx = 4096
 EOF
-printf '/preset coder\n/preset bare\n' | "$S" --config "$out/ip.conf" -i -n 2 >"$out/ip.out" 2>"$out/ip.err"
+printf '/preset planner\n/preset bare\n' | "$S" --config "$out/ip.conf" -i -n 2 >"$out/ip.out" 2>"$out/ip.err"
 for k in 1 2 3; do awk -v k=$k '/effective settings/ {n++} n==k' "$out/ip.err" >"$out/ip$k.err"; done
 grep -Eq "^  temp +0\.33 +<- config $out/ip\.conf:3\$" "$out/ip1.err" && grep -Eq '^  draft_max +0 +<- .*\[preset bare\]$' "$out/ip1.err" \
-    && grep -Eq '^  temp +0\.6 +<- .*\[preset coder\]$' "$out/ip2.err" && grep -Eq "^  temp +0\.33 +<- config $out/ip\.conf:3\$" "$out/ip3.err"
-check "-i: the config's preset at start, /preset coder above the config, /preset bare keeps the config's temp" $?
+    && grep -Eq '^  temp +1 +<- .*\[preset planner\]$' "$out/ip2.err" && grep -Eq "^  temp +0\.33 +<- config $out/ip\.conf:3\$" "$out/ip3.err"
+check "-i: the config's preset at start, /preset planner above the config, /preset bare keeps the config's temp" $?
 
 # 10. tools (--tui) and tools_i (-i) are different keys; /tool shows the mode of a piped -i session without a model turn
 root=$repo
@@ -245,7 +245,7 @@ check "-c, -b, -t, --gpu and --mem-target-gib beat the config" $?
 # 12. tools_max_calls from the config: one call runs, the next is refused, the model answers; --tools-max-calls 3 beats it
 cat >"$out/mc.conf" <<EOF
 model = $model
-preset = coder
+preset = planner
 temp = 0
 ctx = 16384
 cache_mib = 4096

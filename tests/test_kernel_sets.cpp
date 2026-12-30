@@ -1,5 +1,5 @@
 // The GPU backend's choice of kernel set and the sizes of its buffers, without a device (a SYCL build; no model file):
-//   1. gpu_impl_for: qwen35moe's sizes pick the top-8 kernels; a model outside them (counts, hidden size, expert width, DeltaNet sizes, fewest and most experts)
+//   1. gpu_impl_for: qwen4exp's sizes pick the top-8 kernels; a model outside them (counts, hidden size, expert width, DeltaNet sizes, fewest and most experts)
 //      is refused naming the dimension; the limits are exact (256 and 257 experts); model_gpu_fit adds the layer schedule (each layer once, in order).
 //   2. the activation region is sized from the model's experts-used count: n_used + 4 experts per token make every routed buffer that much wider, not the
 //      constant that was compiled in.
@@ -27,7 +27,7 @@ static model fake(int n_used, int n_expert, int n_head, int n_head_kv, int head_
     m.sched = gdn_layer;
     m.n_sched = 1;
     m.n_layer = 1;
-    // qwen35moe's other sizes: hidden 2048, expert width 512, DeltaNet 32 heads of 128 (inner 4096, 16 groups), conv width 4
+    // qwen4exp's other sizes: hidden 2048, expert width 512, DeltaNet 32 heads of 128 (inner 4096, 16 groups), conv width 4
     m.n_embd = 2048; m.n_ff = 512; m.ssm_state = 128; m.ssm_vheads = 32; m.ssm_inner = 4096; m.ssm_groups = 16; m.ssm_kernel = 4;
     return m;
 }
@@ -42,9 +42,9 @@ static void expect_refused(const char *what, const model *m, const char *want) {
 
 static void dispatch(void) {
     char why[256];
-    model q = fake(8, 256, 16, 2, 256); // qwen35moe's counts (8 of 256 experts, 8 query heads per KV head, 256 dims)
+    model q = fake(8, 256, 16, 2, 256); // qwen4exp's counts (8 of 256 experts, 8 query heads per KV head, 256 dims)
     const gpu_impl *impl = gpu_impl_for(&q, why, sizeof why);
-    assert(impl && impl->n_used == 8 && impl->max_experts == 256 && impl->group == 8 && impl->head_dim == 256 && strstr(impl->name, "qwen35moe"));
+    assert(impl && impl->n_used == 8 && impl->max_experts == 256 && impl->group == 8 && impl->head_dim == 256 && strstr(impl->name, "qwen4exp"));
     model fewer = fake(8, 60, 32, 4, 256); // fewer experts: the same kernels
     assert(gpu_impl_for(&fewer, why, sizeof why) == impl);
     model e257 = fake(8, 257, 16, 2, 256);
@@ -132,7 +132,7 @@ static void dispatch(void) {
             assert(gpu_sycl_expert_refusal(UINT32_MAX, b, T_XE2_Q4) && gpu_sycl_expert_refusal(UINT32_MAX, T_XE2_Q4, b));
         }
     }
-    puts("gpu dispatch: qwen35moe's sizes pick the top-8 kernels; models outside them (counts, hidden size, expert width, DeltaNet sizes, minimum experts) are refused with the dimension; the schedule must be each layer once, in order");
+    puts("gpu dispatch: qwen4exp's sizes pick the top-8 kernels; models outside them (counts, hidden size, expert width, DeltaNet sizes, minimum experts) are refused with the dimension; the schedule must be each layer once, in order");
 
     // nemochonk: top-10 routing, 16 query heads per KV head, head size 256, rectangular GDP [h][64][128], hidden size up to 3072 (multiple of 256)
     auto fake_nc = [&](int n_expert, int n_embd, int ssm_vheads, int ssm_inner, int ssm_kernel) {

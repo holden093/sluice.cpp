@@ -1,4 +1,4 @@
-// Forward pass of qwen4exp (GGUF arch qwen4exp), the CPU trunk: hyper-connections around every block, the Gated DeltaNet and attention of qwen35moe, its MoE.
+// Forward pass of qwen4exp (GGUF arch qwen4exp), the CPU trunk: hyper-connections around every block, Gated DeltaNet, attention, and MoE.
 // The math follows llama.cpp's src/models/qwen4exp.cpp (build_hc_mix, build_hc_combine, the trunk loop). The n-gram (PLE) layer is q4_ple below; the sparse-attention
 // indexer, which chooses the cells an attention layer reads once the context is longer than its budget, is src/model_idx.c (called from attn_full in model.c).
 //

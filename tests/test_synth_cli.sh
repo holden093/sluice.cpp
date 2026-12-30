@@ -25,10 +25,12 @@ for i in 0 1 2; do
     n=$(wc -l < "$work/$i.ids")
     [ "$n" -gt 10 ] || fail "$name: only $n tokens"
     grep -q '^272$\|^271$' "$work/$i.ids" || fail "$name: no thinking tag in the chat prompt"
-    run -m "$m" --cpu --no-config --cache-mib 64 -c 512 -b 16 -t 2 --chat -p "hello there" -n 3 --temp 0 > "$work/$i.out" 2>> "$work/$i.err" || { cat "$work/$i.err"; fail "$name: generation"; }
+    extra=()
+    [ "$i" -eq 1 ] && extra=(--draft-max 0)
+    run -m "$m" --cpu --no-config --cache-mib 64 -c 512 -b 16 -t 2 --chat -p "hello there" "${extra[@]}" -n 3 --temp 0 > "$work/$i.out" 2>> "$work/$i.err" || { cat "$work/$i.err"; fail "$name: generation"; }
     echo "$name: loaded with its profile, the chat prompt is $n tokens (first $first), generation ran ($(wc -c < "$work/$i.out") bytes)"
 done
-# qwen4exp's system turn carries the effort line, qwen35moe's has none: the first prompt of qwen4exp is longer by it
+# qwen4exp's system turn carries the effort line and is present in all synthetic models
 n0=$(wc -l < "$work/0.ids"); n1=$(wc -l < "$work/1.ids")
-[ "$n0" -gt "$n1" ] || fail "the qwen4exp chat prompt ($n0 tokens) is not longer than qwen35moe's ($n1): its effort line is missing"
+[ "$n0" -eq "$n1" ] || fail "the two qwen4exp chat prompts differ ($n0 vs $n1 tokens)"
 echo ok

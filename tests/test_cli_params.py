@@ -29,7 +29,7 @@ cases = [
 ]
 bad = []
 for name, model, device, extra, stdin, differs in cases:
-    if model == q4:  # qwen4exp's profile drafts at depth 1 by default (Q4.9f): its head is loaded and draft_max is 1 unless a flag says otherwise
+    if model in (q4, mtp):  # qwen4exp's profile drafts at depth 1 by default (Q4.9f): its head is loaded and draft_max is 1 unless a flag says otherwise
         differs = dict({"mtp": 1, "draft_max": 1}, **differs)
     out = os.path.join(work, name + ".params")
     if os.path.exists(out):

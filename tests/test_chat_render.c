@@ -1,5 +1,5 @@
 // Chat rendering, control-token display and tool-call parsing of the model profiles (Q4.3). No forward pass.
-// test_chat_render PROFILES_DIR                 no model: the profiles qwen4exp and qwen35moe on a GGUF that has only general.architecture: the settings, the
+// test_chat_render PROFILES_DIR                 no model: the profiles qwen4exp and nemochonk on a GGUF that has only general.architecture: the settings, the
 //                                               reasoning effort, the rendered first and later messages against strings written from the chat templates, the tool
 //                                               result turns, and the refusal of a bad effort setting
 // test_chat_render PROFILES_DIR MODEL Q4DIR     also the vocabulary of MODEL (no weights): the profile's render_tokens make the control-token tags decode to their
@@ -131,42 +131,6 @@ static void qwen4_profile(const char *dir) {
     puts("qwen4exp profile and rendering: done");
 }
 
-// Qwen3.6: the rendering stays what it was (one system turn that joins the tools block and the prompt, no effort).
-static void qwen35_profile(const char *dir) {
-    settings st;
-    resolve(dir, "qwen35moe", NULL, &st);
-    CHECK(settings_effort(&st) == NULL && st.v[PK_RENDER_TOKENS].str == NULL && st.v[PK_EFFORT_LINE].str == NULL);
-    tools_configure(TOOLS_OFF, ".", 0);
-    char *w = render(&st, NULL, 1, "Hi", 0);
-    CHECK_STR(w, "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n");
-    free(w);
-    w = render(&st, "Be brief.", 1, "Hi", 0);
-    CHECK_STR(w, "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n");
-    free(w);
-    settings_set_num(&st, PK_THINK, 0, "test");
-    w = render(&st, NULL, 0, "Hi", 0);
-    CHECK_STR(w, "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
-    free(w);
-    settings_set_num(&st, PK_THINK, 1, "test");
-    tools_configure(TOOLS_AUTO, ".", 0);
-    char *block = tools_system_block(&st);
-    char err[256];
-    w = chat_render_prompt(&st, "Be brief.", block, 1, "Hi", err, sizeof err);
-    static const char head[] = "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{";
-    CHECK(w && !strncmp(w, head, sizeof head - 1));
-    CHECK(w && strstr(w, "</IMPORTANT>\n\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"));
-    free(w);
-    free(block);
-    char *rs[2] = {xstrdup("one"), xstrdup("two")};
-    char *t = tools_response_turn(&st, rs, 2);
-    CHECK_STR(t, "<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response>");
-    free(t);
-    free(rs[0]);
-    free(rs[1]);
-    settings_free(&st);
-    puts("qwen35moe profile and rendering: done");
-}
-
 // A bad effort setting is refused when the profile is resolved, naming the key.
 static void bad_effort(void) {
     char dir[] = "./q43_profile_XXXXXX";
@@ -258,7 +222,7 @@ static void model_checks(const char *dir, const char *path) {
     settings_free(&st);
     tokenizer_free(tk);
     gguf_close(g);
-    puts(q4 ? "qwen4exp control tokens and tool-call parsing: done" : "qwen35moe control tokens and tool-call parsing: done");
+    puts(q4 ? "qwen4exp control tokens and tool-call parsing: done" : "other model control tokens and tool-call parsing: done");
 }
 
 // NemoChonk (Mistral 5 Nano Preview): <s>, optional [SYSTEM_PROMPT], [AVAILABLE_TOOLS], [MODEL_SETTINGS], [INST],
@@ -357,7 +321,6 @@ int main(int argc, char **argv) {
     }
     if (argc == 2) {
         qwen4_profile(argv[1]);
-        qwen35_profile(argv[1]);
         nemochonk_profile(argv[1]);
         bad_effort();
     } else {

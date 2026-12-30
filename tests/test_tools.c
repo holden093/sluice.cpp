@@ -181,12 +181,12 @@ static void test_prompt(void) {
         static const char *const names[] = {"list_dir", "read_file", "find_files", "search"};
         for (int i = 0; i < 4; i++) CHECKF(strstr(b, names[i]) != NULL, "tool list names %s", names[i]);
         CHECK(strstr(b, "\"required\": [\"path\"]"));
-        CHECK(strstr(b, "<IMPORTANT>"));
+        CHECK(strstr(b, "You may call one or more functions"));
     }
     free(b);
     char *rs[2] = {xstrdup("one"), xstrdup("two")};
     char *t = tools_response_turn(&st, rs, 2);
-    CHECK(!strcmp(t, "<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response>"));
+    CHECK(!strcmp(t, "<|im_start|>tool\none\n<|im_end|>\n<|im_start|>tool\ntwo\n"));
     free(t);
     free(rs[0]);
     free(rs[1]);

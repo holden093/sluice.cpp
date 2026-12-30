@@ -16,16 +16,16 @@ for n in 1 2; do
     cmake --install "$build" --prefix "$prefix" >"$work/install$n.log" 2>&1
     check "install into prefix$n" $?
     # a marker in the installed profile shows which copy was read
-    sed -i "s/^temp = 0.6\$/temp = 0.6$n/" "$prefix/share/sluice/profiles/qwen35moe.profile"
+    sed -i "s/^temp = 1.0\$/temp = 1.0$n/" "$prefix/share/sluice/profiles/qwen4exp.profile"
 done
 for n in 1 2; do
     prefix=$work/prefix$n
-    (cd "$work" && "$prefix/bin/sluice" -m "$model" -P coder -p hi --dump-tokens "$work/t$n.ids") 2>"$work/run$n.err"
+    (cd "$work" && "$prefix/bin/sluice" -m "$model" -P planner -p hi --dump-tokens "$work/t$n.ids") 2>"$work/run$n.err"
     check "prefix$n binary runs from another directory" $?
-    grep -Fq "<- $prefix/share/sluice/profiles/qwen35moe.profile [preset coder]" "$work/run$n.err"
+    grep -Fq "<- $prefix/share/sluice/profiles/qwen4exp.profile [preset planner]" "$work/run$n.err"
     check "prefix$n binary reads its own profiles" $?
 done
-grep -Eq '^  temp +0\.61 ' "$work/run1.err" && grep -Eq '^  temp +0\.62 ' "$work/run2.err"
-check "each binary used its own edited copy (temp 0.61 / 0.62)" $?
+grep -Eq '^  temp +1\.01 ' "$work/run1.err" && grep -Eq '^  temp +1\.02 ' "$work/run2.err"
+check "each binary used its own edited copy (temp 1.01 / 1.02)" $?
 rm -rf "$work"
 exit $fail

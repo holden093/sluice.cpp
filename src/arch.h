@@ -103,7 +103,6 @@ int ple_table_known(const char *path, const arch_table *list, int n);
 struct draft_ops;
 struct extra_ops;
 struct model;
-extern const struct draft_ops draft_mtp_ops;    // qwen35moe's MTP head (model.c)
 extern const struct draft_ops draft_mtp_hc_ops; // qwen4exp's MTP head, a block of hyper-connection streams (model.c, model_qwen4.c)
 extern const struct draft_ops draft_mtp_nc_ops; // nemochonk's MTP head, single-stream MQA/DSA + MoE (model_nemochonk.c)
 struct arch_desc {
@@ -161,6 +160,5 @@ int arch_schedule(const arch_desc *d, const arch_params *p, int n_layer, arch_st
 // A tensor's name, as the descriptor resolves it.
 char *arch_tensor_name(const arch_desc *d, char *buf, size_t cap, int il, arch_tensor t);
 
-extern const arch_desc arch_qwen35moe;
 extern const arch_desc arch_qwen4exp;
 extern const arch_desc arch_nemochonk;

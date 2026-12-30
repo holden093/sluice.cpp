@@ -61,7 +61,7 @@ def run_model(path, name):
     if "did not take" in txt: failed.append("%s: the engine refused a turn (log)" % name)
     print("%s: %d requests through both APIs, whole and streamed" % (name, n_req))
 
-for path, name in ((models[0], "qwen4exp"), (models[1], "qwen35moe")):
+for path, name in ((models[0], "qwen4exp"), (models[1], "qwen4exp-single")):
     run_model(path, name)
 if failed:
     print("FAIL:\n" + "\n".join(failed))

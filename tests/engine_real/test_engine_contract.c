@@ -45,7 +45,7 @@ static int failed;
 typedef struct {
     engine *e;
     const char *label;
-    int q4;          // the qwen4exp synthetic model (effort line, separate tool turns), else qwen35moe
+    int q4;          // the qwen4exp synthetic model (effort line, separate tool turns)
     int real;
 } ctx;
 static const char *label = "";
@@ -293,8 +293,8 @@ static int t_profile_key(ctx *c, const char *path, const char *work) {
     char dir[700], file[800], err[300];
     snprintf(dir, sizeof dir, "%s/profiles2", work);
     mkdir(dir, 0777);
-    static const char *const names[] = {"qwen4exp.profile", "qwen35moe.profile"};
-    for (int i = 0; i < 2; i++) {
+    static const char *const names[] = {"qwen4exp.profile"};
+    for (int i = 0; i < 1; i++) {
         snprintf(file, sizeof file, "%s/%s", SLUICE_TEST_PROFILES, names[i]);
         FILE *f = fopen(file, "rb");
         CHECK(f, "cannot read %s", file);
@@ -528,13 +528,13 @@ int main(int argc, char **argv) {
     const char *work = argv[1];
     mkdir(work, 0777);
 #ifdef UNDER_REAL
-    for (int q4 = 0; q4 < 2; q4++) {
+    for (int split = 0; split < 2; split++) {
         char path[600];
         static char err[512];
-        if (q4) {
+        if (split) {
             q4write(work, "synth_q4", &(q4opts){.vocab_text = 1}, path, NULL);
         } else {
-            snprintf(path, sizeof path, "%s/synth_q35.gguf", work);
+            snprintf(path, sizeof path, "%s/synth_q4_single.gguf", work);
             cfg k = {.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .D = 64, .F = 32, .Fs = 32, .vocab_text = 1};
             write_model(path, &k);
         }
@@ -542,8 +542,8 @@ int main(int argc, char **argv) {
         o.open = (engine_open_opts){.model = path, .no_config = 1, .n_ctx = 1024, .n_ubatch = 16, .n_threads = 2, .gpu = 0, .given = 1u << PK_CACHE_MIB, .flag = {[PK_CACHE_MIB] = 64}};
         engine *e = engine_real_create(&o, err, sizeof err);
         if (!e) { printf("FAIL: engine_real_create: %s\n", err); return 1; }
-        ctx c = {.e = e, .q4 = q4, .real = 1};
-        label = q4 ? "real qwen4exp" : "real qwen35moe";
+        ctx c = {.e = e, .q4 = 1, .real = 1};
+        label = split ? "real qwen4exp" : "real qwen4exp (single-file)";
         c.label = label;
         RUN(t_tokens_count_key, &c);
         RUN(t_flips, &c);
@@ -561,7 +561,7 @@ int main(int argc, char **argv) {
         e = engine_real_create(&o, err, sizeof err);
         if (!e) { printf("FAIL: engine_real_create (slow): %s\n", err); return 1; }
         c.e = e;
-        label = q4 ? "real qwen4exp, slow turn" : "real qwen35moe, slow turn";
+        label = split ? "real qwen4exp, slow turn" : "real qwen4exp (single-file), slow turn";
         RUN(t_tokenize_while_turn, &c);
         engine_destroy(e);
     }

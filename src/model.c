@@ -1,5 +1,4 @@
-// Forward pass of Qwen3.5/3.6 MoE (GGUF arch qwen35moe). The math follows
-// llama.cpp's src/models/qwen35moe.cpp and delta-net-base.cpp.
+// Forward pass core shared by qwen4exp (src/model_qwen4.c) and nemochonk (src/model_nemochonk.c).
 //
 // Shapes: every activation matrix is [n_tokens][dim], one row per token.
 #define _GNU_SOURCE
@@ -125,10 +124,10 @@ static int sched_is_identity(const model *m) {
     return 1;
 }
 
-// The kernel sets of the GPU backend. qwen35moe's: top-8 routing and combine (kernels_misc.cpp, 8 to 256 experts), attention with 8 query heads per KV
+// The kernel sets of the GPU backend. qwen4exp's: top-8 routing and combine (kernels_misc.cpp, 8 to 256 experts), attention with 8 query heads per KV
 // head of 256 dims (kernels_attn.cpp), hidden size up to 2048 (fused rmsnorm+quant), DeltaNet state 128. A new set is a new line here and the kernels it names.
 static const gpu_impl gpu_impls[] = {
-    {"qwen35moe: top-8 routing, 8 query heads per KV head, head size 256", .n_used = 8, .min_experts = 8, .max_experts = 256, .group = 8, .head_dim = 256,
+    {"qwen4exp: top-8 routing, 8 query heads per KV head, head size 256", .n_used = 8, .min_experts = 8, .max_experts = 256, .group = 8, .head_dim = 256,
      .max_embd = 2048, .embd_multiple = 512, .ff_multiple = 64, .ssm_state = 128, .ssm_v_dim = 0, .min_conv = 2, .max_conv = 8, .shexp_multiple = 64},
     {"nemochonk: top-10 routing, 16 query heads per KV head, head size 256", .n_used = 10, .min_experts = 10, .max_experts = 512, .group = 16, .head_dim = 256,
      .max_embd = 3072, .embd_multiple = 256, .ff_multiple = 64, .ssm_state = 128, .ssm_v_dim = 64, .min_conv = 4, .max_conv = 4, .shexp_multiple = 64},
@@ -1788,7 +1787,7 @@ static float softplus(float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
 // The internal taps of qwen4exp's blocks (model_q4_run_layer sets m->q4_tap; one branch otherwise).
 #define Q4TAP(name, data, rows, width) do { if (m->q4_tap) m->q4_tap(m->q4_tap_ctx, name, -1, data, rows, width); } while (0)
 
-// The Gated DeltaNet output norm: per head, rms_norm(o) * ssm_norm, times the gate of z (silu(z) in qwen35moe, sigmoid(z) in qwen4exp: arch flag gdn_gate_sigmoid).
+// The Gated DeltaNet output norm: per head, rms_norm(o) * ssm_norm, times the gate of z (silu(z) when gdn_gate_sigmoid == 0, sigmoid(z) in qwen4exp).
 // attn and z are [n][vheads][state]; z is overwritten by its gate.
 static void gdn_gated_norm(model *m, const float *ssm_norm, float *attn, float *z, int n) {
     const int S = m->ssm_state, V = m->ssm_vheads;
@@ -1903,7 +1902,7 @@ static void rope_apply(const model *m, float *head) {
 // the KV cache is read once per KV head rather than once per query head. The kernels take eight heads at a time: a group of G query heads
 // is cut into slices of eight (GP = G rounded up to a multiple of 8, GS = GP / 8 slices); the slice's scores are [n_kv][8] in its own slab, and
 // a group that is not a multiple of eight runs its last slice on zero-padded copies of the queries and outputs. Each head is computed on its own
-// lane, so its arithmetic does not depend on G: with G = 8 (qwen35moe) there is one slice and the calls are the ones made before.
+// lane, so its arithmetic does not depend on G: with G = 8 there is one slice.
 typedef struct {
     const model *m;
     const slot_state *st; // the visit's KV cells
@@ -2540,52 +2539,6 @@ static void ffn(model *m, layer *l, int il, int si, const float *x, int n, float
 // Decode
 //
 
-// Test hook SLUICE_TEST_ROUTE_PRED=FILE (read once, E5.9; CPU path only, one-token decodes): for every decode and every schedule position si >= 1, the 16 experts that
-// the router of layer si ranks highest when it is applied to the hidden state at the ENTRY of layer si (the output of layer si - 1, before its attention or DeltaNet; the post
-// norm of layer si is applied first). Records: the marker -1 at the start of a decode, then (n_sched - 1) x 16 ids, best first. tools/spec_pred.py compares them with the
-// real picks (SLUICE_TEST_TRACE_EXPERTS) offline. Without the variable the cost is one branch per layer visit.
-static FILE *route_pred_file(void) {
-    static int init;
-    static FILE *f;
-    if (!init) {
-        init = 1;
-        const char *p = getenv("SLUICE_TEST_ROUTE_PRED");
-        if (p && !(f = fopen(p, "wb"))) die_errno("open %s", p);
-    }
-    return f;
-}
-
-// SLUICE_TEST_ROUTE_PRED_POST=FILE (E5.9, same format): the guess for layer si + 1 made inside layer si, from the hidden state at the input of its router (the layer's attention or DeltaNet
-// output plus the residual) with the post norm and router of layer si + 1: the guess is ready at the routing handoff of layer si, before its experts run.
-static FILE *route_pred_post_file(void) {
-    static int init;
-    static FILE *f;
-    if (!init) {
-        init = 1;
-        const char *p = getenv("SLUICE_TEST_ROUTE_PRED_POST");
-        if (p && !(f = fopen(p, "wb"))) die_errno("open %s", p);
-    }
-    return f;
-}
-
-#define ROUTE_PRED_K 16
-static void route_pred_write(model *m, const layer *l, const float *cur, FILE *f) {
-    const int D = m->n_embd, E = m->n_expert;
-    float *x = arena_alloc(m, (size_t)D * 4);
-    float *logits = arena_alloc(m, (size_t)E * 4);
-    rms_norm_mul(D, x, cur, l->post_norm, m->rms_eps);
-    mat_mul(m, &l->gate_inp, x, 1, logits);
-    int top[ROUTE_PRED_K];
-    int found = 0;
-    for (int e = 0; e < E; e++) {
-        if (found == ROUTE_PRED_K && !(logits[e] > logits[top[ROUTE_PRED_K - 1]])) continue;
-        int j = found < ROUTE_PRED_K ? found++ : ROUTE_PRED_K - 1;
-        for (; j > 0 && logits[e] > logits[top[j - 1]]; j--) top[j] = top[j - 1];
-        top[j] = e;
-    }
-    fwrite(top, sizeof(int), ROUTE_PRED_K, f);
-}
-
 void model_read_embed_row(const model *m, int tok, float *out) {
     if (gguf_is_xe2(m->embd_type)) {
         const size_t r0 = m->embd_plane_row[0];
@@ -2604,89 +2557,6 @@ void model_read_embed_row(const model *m, int tok, float *out) {
 }
 
 static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep);
-
-// A visit of the schedule: one layer of one kind on one batch.
-typedef struct {
-    model *m;
-    layer *l;
-    slot_state *st;        // the visit's state slot
-    int il;                // the physical layer
-    int si;                // its position in the schedule
-    const float *cur;      // [n][n_embd] the layer's input
-    float *next;           // [n - crop][n_embd] its output
-    int n, n_keep, pos0;
-    int crop;              // rows the layer does not compute (the last layer of a batch computes the output rows only)
-} visit;
-
-// Everything after the mixer, shared by the kinds: residual, post norm, FFN, residual, and the layer dump.
-static void layer_tail(const visit *v, const float *attn) {
-    model *m = v->m;
-    const layer *l = v->l;
-    const int D = m->n_embd, n = v->n, crop = v->crop;
-    const int nf = n - crop;
-    float *sa = arena_alloc(m, (size_t)nf * (size_t)D * 4);
-    float *post = arena_alloc(m, (size_t)nf * (size_t)D * 4);
-    for (int t = 0; t < nf; t++) {
-        const float *a = attn + (size_t)(t + crop) * (size_t)D;
-        const float *c = v->cur + (size_t)(t + crop) * (size_t)D;
-        float *s = sa + (size_t)t * (size_t)D;
-        for (int i = 0; i < D; i++) s[i] = a[i] + c[i];
-        rms_norm_mul(D, post + (size_t)t * (size_t)D, s, l->post_norm, m->rms_eps);
-    }
-
-    if (n == 1 && v->si >= 0 && v->si + 1 < m->n_sched && route_pred_post_file()) {
-        FILE *rp = route_pred_post_file();
-        if (v->si == 0) { const int mark = -1; fwrite(&mark, sizeof mark, 1, rp); }
-        route_pred_write(m, &m->layers[m->sched[v->si + 1].physical], sa, rp);
-    }
-    float *ff = arena_alloc(m, (size_t)nf * (size_t)D * 4);
-    ffn(m, v->l, v->il, v->si, post, nf, ff);
-
-    for (int t = 0; t < nf; t++) {
-        float *o = v->next + (size_t)t * (size_t)D;
-        const float *f = ff + (size_t)t * (size_t)D;
-        const float *s = sa + (size_t)t * (size_t)D;
-        for (int i = 0; i < D; i++) o[i] = f[i] + s[i];
-    }
-    if (!(m->mtp && v->il == m->head) && steer_layer_active(m->steer, v->il, m->steer_scale))
-        steer_apply_cpu(steer_layer_vec(m->steer, v->il), steer_mode(m->steer), m->steer_scale, v->next, nf, D);
-    if (m->dbg_layer) fwrite(v->next, 4, (size_t)nf * (size_t)D, m->dbg_layer);
-}
-
-// The attention norm of every kind: the input rows, RMS-normalized with the layer's attn_norm.
-static float *layer_attn_input(const visit *v) {
-    model *m = v->m;
-    const int D = m->n_embd;
-    float *norm = arena_alloc(m, (size_t)v->n * (size_t)D * 4);
-    for (int t = 0; t < v->n; t++)
-        rms_norm_mul(D, norm + (size_t)t * (size_t)D, v->cur + (size_t)t * (size_t)D, v->l->attn_norm, m->rms_eps);
-    return norm;
-}
-
-// ARCH_KIND_GDN: Gated DeltaNet mixer, then the shared tail.
-static void layer_gdn(const visit *v) {
-    model *m = v->m;
-    float *norm = layer_attn_input(v);
-    float *attn = arena_alloc(m, (size_t)v->n * (size_t)m->n_embd * 4);
-    const double t_stage = now_sec();
-    attn_linear(m, v->l, v->st, norm, v->n, v->n_keep, attn);
-    m->t.deltanet += now_sec() - t_stage;
-    layer_tail(v, attn);
-}
-
-// ARCH_KIND_ATTN: full attention mixer, then the shared tail.
-static void layer_attn(const visit *v) {
-    model *m = v->m;
-    float *norm = layer_attn_input(v);
-    float *attn = arena_alloc(m, (size_t)v->n * (size_t)m->n_embd * 4);
-    const double t_stage = now_sec();
-    attn_full(m, v->l, v->st, norm, v->n, v->pos0, attn);
-    m->t.attention += now_sec() - t_stage;
-    layer_tail(v, attn);
-}
-
-// Indexed by arch_kind.
-static void (*const kind_forward[ARCH_KIND_COUNT])(const visit *) = {[ARCH_KIND_GDN] = layer_gdn, [ARCH_KIND_ATTN] = layer_attn};
 
 static int assert_no_import(void) {
     static int on = -1;
@@ -2757,48 +2627,15 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
     double t_stage = now_sec();
     m->arena_used = 0;
     float *cur = arena_alloc(m, (size_t)n * (size_t)D * 4);
-    float *next = arena_alloc(m, (size_t)n * (size_t)D * 4);
     for (int t = 0; t < n; t++) {
         m->kv_tokens[pos0 + t] = tokens[t];
         model_read_embed_row(m, tokens[t], cur + (size_t)t * (size_t)D);
     }
     m->t.embed += now_sec() - t_stage;
 
-    size_t mark_base = m->arena_used;
-
-    if (m->arch->forward) { // the architecture's own layer loop (qwen4exp: the residual is hc streams, model_qwen4.c; it ends with the head mixer)
-        m->h = m->arch->forward(m, cur, n, n_output, n_keep, pos0);
-        m->n_h = n_output;
-        m->n_past += n;
-        m->n_kv_valid = m->n_past;
-        return;
-    }
-
-    // The schedule, one visit per entry; the last visit is the one cropped to the output rows. One call per visit (one per layer and batch) runs the
-    // whole layer of the entry's kind.
-    for (int si = 0; si < m->n_sched; si++) {
-        const arch_step *step = &m->sched[si];
-        m->arena_used = mark_base;
-        if (m->tick) m->tick(m->tick_ctx);
-        if (n == 1 && si > 0 && route_pred_file()) {
-            FILE *rp = route_pred_file();
-            if (si == 1) { const int mark = -1; fwrite(&mark, sizeof mark, 1, rp); }
-            route_pred_write(m, &m->layers[step->physical], cur, rp);
-        }
-        visit v = {.m = m, .l = &m->layers[step->physical], .st = &m->slots[step->slot], .il = step->physical, .si = si, .cur = cur, .next = next, .n = n, .n_keep = n_keep, .pos0 = pos0,
-                   .crop = si == m->n_sched - 1 ? n - n_output : 0};
-        kind_forward[step->kind](&v);
-        float *tmp = cur; cur = next; next = tmp;
-    }
-
-    // cur holds the output rows after the cropped last layer.
-    t_stage = now_sec();
-    m->h = arena_alloc(m, (size_t)n_output * (size_t)D * 4);
-    for (int t = 0; t < n_output; t++)
-        rms_norm_mul(D, m->h + (size_t)t * (size_t)D, cur + (size_t)t * (size_t)D, m->output_norm, m->rms_eps);
+    if (!m->arch->forward) die("architecture %s has no forward pass", m->arch->name);
+    m->h = m->arch->forward(m, cur, n, n_output, n_keep, pos0);
     m->n_h = n_output;
-    m->t.lm_head += now_sec() - t_stage;
-
     m->n_past += n;
     m->n_kv_valid = m->n_past;
 }
@@ -2821,57 +2658,6 @@ void model_row_logits(model *m, int row, float *logits) {
     mat_mul(m, &m->output, h, 1, logits);
     m->arena_used = mark;
     m->t.lm_head += now_sec() - t0;
-}
-
-// One pass of the draft head. h_out is [n][n_embd] and logits covers the last row, if given.
-static void mtp_forward(model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
-    if (!m->mtp) die("the MTP head is not loaded");
-    if (m->mtp_past + n > m->n_ctx) die("MTP context full: %d + %d > %d", m->mtp_past, n, m->n_ctx);
-    const int D = m->n_embd;
-    layer *l = &m->layers[m->head];
-    const model_timers saved = m->t;
-    const double t0 = now_sec();
-
-    m->arena_used = 0;
-    float *concat = arena_alloc(m, (size_t)n * (size_t)D * 2 * 4);
-    float *embd = arena_alloc(m, (size_t)D * 4);
-    for (int t = 0; t < n; t++) {
-        model_read_embed_row(m, tokens[t], embd);
-        float *row = concat + (size_t)t * (size_t)D * 2;
-        rms_norm_mul(D, row, embd, m->enorm, m->rms_eps);
-        rms_norm_mul(D, row + D, h_in + (size_t)t * (size_t)D, m->hnorm, m->rms_eps);
-    }
-    float *inp = arena_alloc(m, (size_t)n * (size_t)D * 4);
-    mat_mul(m, &m->eh_proj, concat, n, inp);
-
-    float *norm = arena_alloc(m, (size_t)n * (size_t)D * 4);
-    for (int t = 0; t < n; t++)
-        rms_norm_mul(D, norm + (size_t)t * (size_t)D, inp + (size_t)t * (size_t)D, l->attn_norm, m->rms_eps);
-    float *attn = arena_alloc(m, (size_t)n * (size_t)D * 4);
-    attn_full(m, l, &m->slots[m->head_slot], norm, n, m->mtp_past, attn);
-
-    float *sa = arena_alloc(m, (size_t)n * (size_t)D * 4);
-    float *post = arena_alloc(m, (size_t)n * (size_t)D * 4);
-    for (int t = 0; t < n; t++) {
-        const float *a = attn + (size_t)t * (size_t)D, *c = inp + (size_t)t * (size_t)D;
-        float *s = sa + (size_t)t * (size_t)D;
-        for (int i = 0; i < D; i++) s[i] = a[i] + c[i];
-        rms_norm_mul(D, post + (size_t)t * (size_t)D, s, l->post_norm, m->rms_eps);
-    }
-    float *ff = arena_alloc(m, (size_t)n * (size_t)D * 4);
-    ffn(m, l, m->head, -1, post, n, ff);
-    float *tmp = arena_alloc(m, (size_t)D * 4);
-    for (int t = 0; t < n; t++) {
-        const float *f = ff + (size_t)t * (size_t)D, *s = sa + (size_t)t * (size_t)D;
-        for (int i = 0; i < D; i++) tmp[i] = f[i] + s[i];
-        rms_norm_mul(D, h_out + (size_t)t * (size_t)D, tmp, m->shared_head_norm, m->rms_eps);
-    }
-    if (logits) mat_mul(m, &m->output, h_out + (size_t)(n - 1) * (size_t)D, 1, logits);
-
-    m->mtp_past += n;
-    m->n_h = 0; // the scratch that held the main model's rows was reused
-    m->t = saved;
-    m->t.mtp += now_sec() - t0;
 }
 
 static void mtp_step(model *m, int tok, const float *h_in, float *logits, float *h_out) {
@@ -2912,18 +2698,6 @@ static void mtp_buffers(model *m, int n_ubatch) {
     m->mtp_pending = xcalloc((size_t)m->h_width, sizeof(float));
     m->mtp_rows = xaligned((size_t)(n_ubatch + 1) * (size_t)m->h_width * sizeof(float));
 }
-static void mtp_load(model *m, const gguf *g, int n_ubatch) {
-    char buf[128];
-    arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_EH_PROJ);
-    load_matrix(m, g, buf, &m->eh_proj);
-    arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_ENORM);
-    m->enorm = load_f32(m, g, buf);
-    arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_HNORM);
-    m->hnorm = load_f32(m, g, buf);
-    arch_tensor_name(m->arch, buf, sizeof buf, m->head, ARCH_T_MTP_SHARED_HEAD_NORM);
-    m->shared_head_norm = load_f32(m, g, buf);
-    mtp_buffers(m, n_ubatch);
-}
 // qwen4exp's head: its tensors are loaded by model_qwen4.c, the buffers are the same as the others.
 static void mtp_load_hc(model *m, const gguf *g, int n_ubatch) {
     model_q4_mtp_load(m, g);
@@ -2951,16 +2725,7 @@ static void mtp_fill(model *m, int n_cells) {
     m->mtp_epoch++;
 }
 
-// qwen35moe's MTP head behind the draft operations, unchanged: one attention + MoE block that re-enters with the embedding of the next token and the main
-// model's hidden state.
-const draft_ops draft_mtp_ops = {
-    .name = "mtp", .blocks = 1, .load = mtp_load, .forward = mtp_forward, .free = mtp_free, .reset = mtp_reset, .state_bytes = mtp_state_bytes, .state_save = mtp_state_save,
-    .state_load = mtp_state_load, .rollback = mtp_rollback, .fill = mtp_fill, .step = mtp_step, .rewind = mtp_rewind, .catchup = mtp_catchup,
-    .pending = mtp_pending_h, .decode = mtp_decode,
-};
-
-
-// qwen4exp's MTP head behind the same operations: the hidden state is the 4 streams of the residual (h_width), the head one hyper-connection block (model_qwen4.c).
+// qwen4exp's MTP head behind the draft operations: the hidden state is the 4 streams of the residual (h_width), the head one hyper-connection block (model_qwen4.c).
 const draft_ops draft_mtp_hc_ops = {
     .name = "mtp-hc", .blocks = 1, .load = mtp_load_hc, .forward = model_q4_mtp_forward, .free = mtp_free, .reset = mtp_reset, .state_bytes = mtp_state_bytes, .state_save = mtp_state_save,
     .state_load = mtp_state_load, .rollback = mtp_rollback, .fill = mtp_fill, .step = mtp_step, .rewind = mtp_rewind, .catchup = mtp_catchup,

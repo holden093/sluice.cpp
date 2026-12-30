@@ -65,11 +65,11 @@ int main(int argc, char **argv) {
     mkdir(work, 0777);
     static const char *const prompts[] = {"hello there", "what is this?", "say something", "tell me more", "describe the sky", "count to ten", "and so on", "why not", "how many", "list them all", "good day", "an example please",
                                           "once upon a time", "which one", "no way", "do it again", "1 2 3 4 5", "yes or no", "write a poem", "the end"};
-    for (int q4 = 1; q4 >= 0; q4--) {
+    for (int split = 1; split >= 0; split--) {
         char path[600], err[400];
-        if (q4) q4write(work, "parity_q4", &(q4opts){.vocab_text = 1}, path, NULL);
+        if (split) q4write(work, "parity_q4", &(q4opts){.vocab_text = 1}, path, NULL);
         else {
-            snprintf(path, sizeof path, "%s/parity_q35.gguf", work);
+            snprintf(path, sizeof path, "%s/parity_q4_single.gguf", work);
             cfg k = {.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .D = 64, .F = 32, .Fs = 32, .vocab_text = 1};
             write_model(path, &k);
         }
@@ -147,11 +147,11 @@ int main(int argc, char **argv) {
                 const chat_usage uz = chat_last_usage(ch);
                 CHECK(uz.prompt_tokens == 0 && uz.cached_tokens == 0 && uz.completion_tokens == 0 && uz.passes == 0, "usage after a refused render: %ld prompt, %ld cached, %ld completion, %d passes", uz.prompt_tokens, uz.cached_tokens, uz.completion_tokens, uz.passes);
             }
-            printf("%s: parity ok on '%s' (first prompt %lld tokens, two turns %lld tokens before the second reply, reply '%s')\n", q4 ? "qwen4exp" : "qwen35moe", prompts[t], (long long)n1, (long long)nb, reply);
+            printf("%s: parity ok on '%s' (first prompt %lld tokens, two turns %lld tokens before the second reply, reply '%s')\n", split ? "qwen4exp" : "qwen4exp (single-file)", prompts[t], (long long)n1, (long long)nb, reply);
             free(tb);
             free(t1);
         }
-        CHECK(found, "no message of the list gave a reply that is valid text for the %s model", q4 ? "qwen4exp" : "qwen35moe");
+        CHECK(found, "no message of the list gave a reply that is valid text for the %s model", split ? "qwen4exp" : "qwen4exp (single-file)");
         chat_free(ch);
         sampler_free(&smp);
         free(sbuf);

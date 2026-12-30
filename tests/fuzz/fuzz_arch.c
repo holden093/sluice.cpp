@@ -1,8 +1,8 @@
-// A stand-in for the architecture registry (src/arch.c) in the fuzz targets. The real descriptors (src/arch_qwen35moe.c, src/arch_qwen4exp.c)
-// point to the forward pass, which does not build on a machine without AVX-VNNI-INT8. The tokenizer and the pre-tokenizer read only the three
-// fields set here, with the values of the real descriptors:
-//   name, key_prefix  src/arch_qwen35moe.c:75-76 "qwen35moe", src/arch_qwen4exp.c:324-325 "qwen4exp"
-//   default_pretok    src/arch_qwen35moe.c:78 "qwen35",       src/arch_qwen4exp.c:327 "qwen4"
+// A stand-in for the architecture registry (src/arch.c) in the fuzz targets. The real descriptor (src/arch_qwen4exp.c)
+// points to the forward pass, which does not build on a machine without AVX-VNNI-INT8. The tokenizer and the pre-tokenizer read only the three
+// fields set here, with the values of the real descriptor:
+//   name, key_prefix  src/arch_qwen4exp.c "qwen4exp"
+//   default_pretok    src/arch_qwen4exp.c "qwen4"
 // arch_find, arch_list and arch_from_gguf do what src/arch.c:12-38 does. Nothing else of arch.h is defined.
 #include "arch.h"
 
@@ -10,9 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const arch_desc fz_qwen35moe = {.name = "qwen35moe", .key_prefix = "qwen35moe", .default_pretok = "qwen35"};
 static const arch_desc fz_qwen4exp = {.name = "qwen4exp", .key_prefix = "qwen4exp", .default_pretok = "qwen4"};
-static const arch_desc *const registry[] = {&fz_qwen35moe, &fz_qwen4exp, NULL};
+static const arch_desc *const registry[] = {&fz_qwen4exp, NULL};
 
 const arch_desc *arch_find(const char *name) {
     for (int i = 0; registry[i]; i++)

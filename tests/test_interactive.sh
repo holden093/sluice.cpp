@@ -2,7 +2,7 @@
 # The interactive mode (-i) on the real model. Usage: tests/test_interactive.sh model.gguf [build dir]
 # Piped sessions (equivalence, state carried, commands, Ctrl-C hook, context) and pseudo-terminal sessions (status bar, real signals).
 # HEAD_SLUICE=<binary built at the base commit> adds the check that the one-shot runs print the same bytes as before; HEAD_PROFILE_DIR=<dir with the base commit's
-# profiles/qwen35moe.profile> is the profile directory that binary uses (the working tree's profile has keys the base binary does not know).
+# profiles/qwen4exp.profile> is the profile directory that binary uses (the working tree's profile has keys the base binary does not know).
 set -u
 model=$1
 build=${2:-build}
@@ -90,8 +90,8 @@ read -r f1 fb fa fg < <(field sysflag 1)
 check "--system renders the same system turn" $?
 
 # 7. /preset: sampling values and their sources are printed; an unknown preset is a message and the session goes on; drafting stays as loaded
-printf '/preset coder\n/preset planner\n/preset chat\n/preset nope\n/stats\n' | "$S" -m "$model" --cache-mib 4096 -c 4096 -i -n 2 >"$out/preset.out" 2>"$out/preset.err"
-grep -Eq '^  temp +0\.6 +<- .*qwen35moe\.profile \[preset coder\]$' "$out/preset.err" && grep -Eq '^  temp +1 +<- .*\[preset planner\]$' "$out/preset.err" && grep -Eq '^  temp +0\.7 +<- .*\[preset chat\]$' "$out/preset.err" \
+printf '/preset planner\n/preset chat\n/preset nope\n/stats\n' | "$S" -m "$model" --cache-mib 4096 -c 4096 -i -n 2 >"$out/preset.out" 2>"$out/preset.err"
+grep -Eq '^  temp +1 +<- .*qwen4exp\.profile \[preset planner\]$' "$out/preset.err" && grep -Eq '^  temp +0\.7 +<- .*\[preset chat\]$' "$out/preset.err" \
     && grep -Eq '^  presence_penalty +1\.5 +<- .*\[preset chat\]$' "$out/preset.err" && grep -q 'preset chat for the next turns' "$out/preset.out"
 check "/preset prints the values and their sources for each preset" $?
 printf '/preset coder\n' | "$S" -m "$model" --cache-mib 4096 -c 4096 -i --temp 0.2 -n 2 >"$out/preset2.out" 2>"$out/preset2.err"

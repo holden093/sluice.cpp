@@ -41,7 +41,7 @@
 //    load and neither wait for a turn nor change it.
 //  - The answer: its bytes are cleaned to UTF-8 (U+FFFD); what may begin a stop string is held back; the calls of the profile's format are parsed (ENG_TOOL_CALL, one event per call, typed by the
 //    request's schemas) and their text never goes out as content; a forced call is rendered after the closed thinking.
-//  - Capability: ENG_TRIM_POINTS for both architectures on the CPU and on the GPU path (model_state_save/load restore the whole per-sequence state of qwen35moe and qwen4exp).
+//  - Capability: ENG_TRIM_POINTS for qwen4exp and nemochonk on the CPU and on the GPU path (model_state_save/load restore the whole per-sequence state).
 //  - Restore points: one at every turn end of a processed prompt (after each token sequence of the profile's user, assistant and system suffix) and at the end of the prompt, the start
 //    of the answer, within a BYTE budget (config key restore_points_mib, default 512 MiB: as many points as fit; it comes out of the expert cache's configured size; docs/runbook/memory.md). One point is the same size for a model
 //    (engine_real_point_bytes; the formula is in docs/dev/server.md), so the budget is a count for it. When the budget is full, the real engine keeps the FIRST point (the end of the system prompt and the tools, which a

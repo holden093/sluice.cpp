@@ -192,27 +192,27 @@ for p in "${programs[@]}"; do
     check "$p --version (status $rc, '$out')" $?
 done
 
-# 6. sluice loads both architectures with the unpacked profiles
+# 6. sluice loads synthetic qwen4exp models with the unpacked profiles
 "$synth" "$work/models" > "$work/models.txt" || stop "make_synth failed"
 q4=$(sed -n 1p "$work/models.txt")
-q35=$(sed -n 2p "$work/models.txt")
+q4s=$(sed -n 2p "$work/models.txt")
 opts=(--cpu --no-config --cache-mib 64 -c 512 -b 16 -t 2 -p hi)
-launch "$top/bin/sluice" -m "$q35" "${opts[@]}" -P coder --dump-tokens "$work/q35.ids" > "$work/q35.out" 2> "$work/q35.err"
-check "sluice loads the synthetic qwen35moe model" $?
-[ -s "$work/q35.ids" ] && grep -qF "$top/share/sluice/profiles/qwen35moe.profile" "$work/q35.err"
+launch "$top/bin/sluice" -m "$q4s" "${opts[@]}" -P chat --dump-tokens "$work/q4s.ids" > "$work/q4s.out" 2> "$work/q4s.err"
+check "sluice loads the single-file synthetic qwen4exp model" $?
+[ -s "$work/q4s.ids" ] && grep -qF "$top/share/sluice/profiles/qwen4exp.profile" "$work/q4s.err"
 check "it reads the unpacked profile" $?
 launch "$top/bin/sluice" -m "$q4" "${opts[@]}" --dump-tokens "$work/q4.ids" > "$work/q4.out" 2> "$work/q4.err"
 [ $? -eq 0 ] && [ -s "$work/q4.ids" ]
-check "sluice loads the synthetic qwen4exp model" $?
+check "sluice loads the split synthetic qwen4exp model" $?
 
 # 7. without the data files it refuses, and does not look in the source tree
 mv "$top/share" "$work/share-away" || exit 1
-launch "$top/bin/sluice" -m "$q35" "${opts[@]}" -P coder --dump-tokens "$work/none.ids" > "$work/none.out" 2> "$work/none.err"
+launch "$top/bin/sluice" -m "$q4s" "${opts[@]}" -P chat --dump-tokens "$work/none.ids" > "$work/none.out" 2> "$work/none.err"
 rc=$?
 mv "$work/share-away" "$top/share" || exit 1
 [ $rc -ne 0 ] && grep -qF "no profile for architecture" "$work/none.err" && ! grep -qF "$src/profiles" "$work/none.err"
 check "without share/ it refuses, and names no folder of the source tree (status $rc)" $?
-[ $fail -eq 0 ] || tail -n 5 "$work/q35.err" "$work/q4.err" "$work/none.err"
+[ $fail -eq 0 ] || tail -n 5 "$work/q4s.err" "$work/q4.err" "$work/none.err"
 
 # 8. the agent talks to the stand-in server
 timeout 300 python3 -I "$src/tests/agent/test_agent_client.py" "$top/bin/sluice-agent" "$server" "$work/client" "$top/share/sluice/agent" > "$work/client.log" 2>&1

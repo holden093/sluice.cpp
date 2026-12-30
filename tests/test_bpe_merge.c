@@ -111,9 +111,9 @@ static void synth_random(bytes *img, uint32_t seed, int nmerge, int drop) {
     put_u32(img, 3);
     put_u64(img, 0);
     put_u64(img, 9);
-    kv_string(img, "general.architecture", "qwen35moe");
+    kv_string(img, "general.architecture", "qwen4exp");
     kv_string(img, "tokenizer.ggml.model", "gpt2");
-    kv_string(img, "tokenizer.ggml.pre", "qwen35");
+    kv_string(img, "tokenizer.ggml.pre", "qwen4");
     put_str(img, "tokenizer.ggml.tokens", 21); put_u32(img, 9); put_u32(img, 8); put_u64(img, (uint64_t)v.n);
     for (int i = 0; i < v.n; i++) put_str(img, v.tok[i], strlen(v.tok[i]));
     {  // the types must start 4-aligned (finding 1 of F1-a), as in synth_vocab

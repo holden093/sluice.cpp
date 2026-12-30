@@ -156,7 +156,7 @@ if(SLUICE_SYCL)
 endif()
 
 set(SLUICE_SOURCES
-    src/util.c src/gguf.c src/sluice_fmt.c src/lora.c src/arch.c src/arch_qwen35moe.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_xe2.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
+    src/util.c src/gguf.c src/sluice_fmt.c src/lora.c src/arch.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_xe2.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
     src/pool.c src/expert_cache.c src/state.c src/model.c src/model_nemochonk.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c)
 set(SLUICE_LIBS m pthread)
 
@@ -370,12 +370,6 @@ target_compile_options(test_state PRIVATE -UNDEBUG)
 target_link_libraries(test_state PRIVATE sluicecore)
 add_test(NAME state COMMAND test_state ${CMAKE_BINARY_DIR}/state_test)
 
-# A prompt-cache file written by the 698f758 build (tests/data/cache_698f758.pc, tests/data/cache_698f758.logits) still loads and is reused.
-add_executable(test_cache_compat tests/test_cache_compat.c)
-target_compile_options(test_cache_compat PRIVATE -UNDEBUG)
-target_link_libraries(test_cache_compat PRIVATE sluicecore)
-add_test(NAME cache_compat COMMAND test_cache_compat ${CMAKE_BINARY_DIR}/cache_compat_test ${CMAKE_SOURCE_DIR}/tests/data/cache_698f758.pc ${CMAKE_SOURCE_DIR}/tests/data/cache_698f758.logits)
-
 add_executable(test_governor tests/test_governor.c)
 target_compile_options(test_governor PRIVATE -UNDEBUG)
 target_link_libraries(test_governor PRIVATE sluicecore)
@@ -508,7 +502,7 @@ endif()
 add_executable(test_tools tests/test_tools.c)
 target_compile_options(test_tools PRIVATE -UNDEBUG)
 target_link_libraries(test_tools PRIVATE sluicecore)
-add_test(NAME tools COMMAND test_tools ${CMAKE_SOURCE_DIR}/profiles/qwen35moe.profile ${CMAKE_BINARY_DIR}/test_tools_work)
+add_test(NAME tools COMMAND test_tools ${CMAKE_SOURCE_DIR}/profiles/qwen4exp.profile ${CMAKE_BINARY_DIR}/test_tools_work)
 
 add_test(NAME tui_refuse COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tui.sh --fast ${CMAKE_BINARY_DIR})
 

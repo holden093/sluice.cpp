@@ -42,28 +42,28 @@ static void selection(void) {
     pretok_list(list, sizeof list);
     assert(!strcmp(list, "qwen35, qwen4, tekken, tekken-num3"));
 
-    gguf g = fake("qwen35moe", "qwen35", 0, kv, d0, d1);
-    assert(pretok_select(&g, &arch_qwen35moe, err, sizeof err) == &pretok_qwen35);
+    gguf g = fake("qwen4exp", "qwen35", 0, kv, d0, d1);
+    assert(pretok_select(&g, &arch_qwen4exp, err, sizeof err) == &pretok_qwen35);
 
     // The key decides: a name that is not registered is refused, naming it and the supported list, whatever the architecture's default is.
-    g = fake("qwen35moe", "llama-bpe", 0, kv, d0, d1);
-    assert(!pretok_select(&g, &arch_qwen35moe, err, sizeof err));
+    g = fake("qwen4exp", "llama-bpe", 0, kv, d0, d1);
+    assert(!pretok_select(&g, &arch_qwen4exp, err, sizeof err));
     if (!strstr(err, "'llama-bpe'") || !strstr(err, "supported: qwen35, qwen4, tekken, tekken-num3")) {
         fprintf(stderr, "unexpected message: %s\n", err);
         assert(0);
     }
-    g = fake("qwen35moe", "qwen35 ", 0, kv, d0, d1);
-    assert(!pretok_select(&g, &arch_qwen35moe, err, sizeof err));
+    g = fake("qwen4exp", "qwen35 ", 0, kv, d0, d1);
+    assert(!pretok_select(&g, &arch_qwen4exp, err, sizeof err));
 
     // A key that is not a string is refused.
-    g = fake("qwen35moe", "qwen35", 1, kv, d0, d1);
-    assert(!pretok_select(&g, &arch_qwen35moe, err, sizeof err) && strstr(err, "not a string"));
+    g = fake("qwen4exp", "qwen35", 1, kv, d0, d1);
+    assert(!pretok_select(&g, &arch_qwen4exp, err, sizeof err) && strstr(err, "not a string"));
 
     // Without the key the architecture's default applies; without a default (or an architecture) it is an error.
-    g = fake("qwen35moe", NULL, 0, kv, d0, d1);
-    assert(pretok_select(&g, &arch_qwen35moe, err, sizeof err) == &pretok_qwen35);
+    g = fake("qwen4exp", NULL, 0, kv, d0, d1);
+    assert(pretok_select(&g, &arch_qwen4exp, err, sizeof err) == &pretok_qwen4);
     assert(!pretok_select(&g, NULL, err, sizeof err) && strstr(err, "no tokenizer.ggml.pre"));
-    arch_desc nodefault = arch_qwen35moe;
+    arch_desc nodefault = arch_qwen4exp;
     nodefault.default_pretok = NULL;
     assert(!pretok_select(&g, &nodefault, err, sizeof err) && strstr(err, "no tokenizer.ggml.pre"));
 
@@ -75,7 +75,7 @@ static void selection(void) {
     if (pid == 0) {
         close(fds[0]);
         dup2(fds[1], 2);
-        g = fake("qwen35moe", "llama-bpe", 0, kv, d0, d1);
+        g = fake("qwen4exp", "llama-bpe", 0, kv, d0, d1);
         tokenizer_create(&g);
         _exit(0);
     }

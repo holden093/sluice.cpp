@@ -160,7 +160,7 @@ static void test_split(void) {
     printf("split: ok\n");
 }
 
-// The Gated DeltaNet output norm against its formula in double precision, for both gates (qwen4exp: sigmoid(z), qwen35moe: silu(z)): o = rms_norm(o) * w * gate(z) per head.
+// The Gated DeltaNet output norm against its formula in double precision, for both gates (qwen4exp: sigmoid(z), default: silu(z)): o = rms_norm(o) * w * gate(z) per head.
 static void test_gated_norm(int sigmoid_gate) {
     const int S = 32, V = 3, n = 4;
     model *m = fake_model(4, 64, 8);

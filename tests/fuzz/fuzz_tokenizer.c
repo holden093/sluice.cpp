@@ -218,7 +218,7 @@ static void init(void) {
         open_tokenizer(real, names, l);
         free(names);
     } else {
-        static const struct { const char *arch, *pre; int control_think; } kinds[2] = {{"qwen35moe", "qwen35", 0}, {"qwen4exp", "qwen4", 1}};
+        static const struct { const char *arch, *pre; int control_think; } kinds[2] = {{"qwen4exp", "qwen35", 0}, {"qwen4exp", "qwen4", 1}};
         for (int k = 0; k < 2; k++) {
             bytes img = {0};
             char render[512];

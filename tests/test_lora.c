@@ -412,7 +412,7 @@ int main(int argc, char **argv) {
     {
         lora_spec sp = {p_bad, 1.0f};
         // Wrong arch
-        write_gguf(p_bad, "adapter", "qwen35moe", "lora", 1, 37.0f, out_f32, 2);
+        write_gguf(p_bad, "adapter", "other_arch", "lora", 1, 37.0f, out_f32, 2);
         assert(lora_load(mg, &sp, 1, err, sizeof err) == NULL);
 
         // Wrong general.type

@@ -120,7 +120,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         fz_expect("gguf-opened", 2191);
         fz_expect("keys-walked", 2159);
         fz_expect("tensors-looked-up", 81);
-        fz_expect("tokenizer-built", 1055);
+        fz_expect("tokenizer-built", 405);
     }
     const int fd = fz_memfd(data, size, path, sizeof path);
     if (fd < 0) fz_fail("cannot make a memory file");

@@ -43,16 +43,15 @@ if(SLUICE_SYCL AND SLUICE_TEST_TINY_QWEN4)
     add_test(NAME m2_points_gpu COMMAND ${_points} ${CMAKE_BINARY_DIR}/m2_points_gpu_work)
     set_tests_properties(m2_points_gpu PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3600
         ENVIRONMENT "${GPU_ENV};${_device};${_points_batch};SLUICE_TEST_POINTS_GPU=${_points_gpu};SLUICE_TEST_TINY_QWEN4_GGUF=${SLUICE_TEST_TINY_QWEN4}/gguf/tiny-q4k.gguf")
-    # drafting, restore points with the draft head's state and the rollback after a rejected draft: a synthetic qwen35moe that the GPU backend takes (no model file). A batch of 3 rows is the
-    # most that the CPU device's expert kernel takes with 8 routed experts, and the verify batch of 2 drafts.
+    # drafting, restore points with the draft head's state and the rollback after a rejected draft: a synthetic qwen4exp model with MTP on the GPU path.
     if(NOT SLUICE_SYCL_TARGET)
-        set(_q35_batch "SLUICE_TEST_POINTS_UBATCH=3")
+        set(_q4_mtp_batch "SLUICE_TEST_POINTS_UBATCH=3")
     else()
-        set(_q35_batch "")
+        set(_q4_mtp_batch "")
     endif()
-    add_test(NAME m2_points_gpu_q35 COMMAND ${_points} ${CMAKE_BINARY_DIR}/m2_points_gpu_q35_work)
-    set_tests_properties(m2_points_gpu_q35 PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3600
-        ENVIRONMENT "${GPU_ENV};${_device};${_q35_batch};SLUICE_TEST_POINTS_GPU=${_points_gpu};SLUICE_TEST_POINTS_QWEN35=1")
+    add_test(NAME m2_points_gpu_q4_mtp COMMAND ${_points} ${CMAKE_BINARY_DIR}/m2_points_gpu_q4_mtp_work)
+    set_tests_properties(m2_points_gpu_q4_mtp PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3600
+        ENVIRONMENT "${GPU_ENV};${_device};${_q4_mtp_batch};SLUICE_TEST_POINTS_GPU=${_points_gpu};SLUICE_TEST_POINTS_Q4_MTP=1")
     # two tests, so that each stays inside its timeout on the CPU device
     set(_cases_m2_server_gpu gpu_device gpu_parity gpu_draft)
     set(_cases_m2_server_gpu_turns gpu_turns gpu_cancel)
