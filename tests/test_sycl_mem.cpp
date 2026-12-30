@@ -471,7 +471,7 @@ int main(int argc, char **argv) {
         {
             gguf *g = gguf_open(argv[1]);
             const size_t before = sy_live_imports();
-            model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)1024 << 20, .n_threads = 8, .mtp = 1, .draft_max = 0, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
+            model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)1024 << 20, .n_threads = 8, .mtp = 1, .draft_max = 0, .draft_model = nullptr, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0, .cpus = nullptr, .n_cpus = 0, .no_pin = 0};
             model *m = model_load(argv[1], g, &mp);
             const size_t during = sy_live_imports();
             model_free(m);
@@ -496,7 +496,7 @@ int main(int argc, char **argv) {
             } tc = {};
             gguf *g = gguf_open(argv[1]);
             const double lck_load0 = vmlck_mib();
-            model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)2048 << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
+            model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)2048 << 20, .n_threads = 8, .mtp = 0, .draft_max = 0, .draft_model = nullptr, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0, .cpus = nullptr, .n_cpus = 0, .no_pin = 0};
             model *m = model_load(argv[1], g, &mp);
             tc.m = m;
             const double lck1 = vmlck_mib();

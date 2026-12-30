@@ -60,7 +60,7 @@ static void cap_tap(void *ctx, const char *name, int, const float *data, int n, 
 static int dump_mode(const char *gguf_path, const char *out_path, int trials, unsigned seed) {
     rng_state ^= (unsigned long long)seed * 0x9e3779b97f4a7c15ull;
     gguf *g = gguf_open(gguf_path);
-    model_params mp = {.n_ctx = 512, .n_ubatch = 64, .expert_cache_bytes = (size_t)256 << 20, .n_threads = 4, .mtp = 1, .draft_max = 8};
+    model_params mp = {.n_ctx = 512, .n_ubatch = 64, .expert_cache_bytes = (size_t)256 << 20, .n_threads = 4, .mtp = 1, .draft_max = 8, .draft_model = nullptr, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0, .cpus = nullptr, .n_cpus = 0, .no_pin = 0};
     model *m = model_load(gguf_path, g, &mp);
     if (m->ple_layer < 0 || !m->hc) die("the model is not a qwen4exp with an n-gram layer");
     const int MAXK = 8;

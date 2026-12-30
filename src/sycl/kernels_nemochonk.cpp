@@ -196,7 +196,7 @@ void hc_read_norm_launch(const float *streams, const float *w_read, const float 
         sycl::local_accessor<float, 1> rowbuf(sycl::range<1>(RB_LEN), h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             sycl::sub_group sg = it.get_sub_group();
-            const uint32_t t = it.get_local_linear_id(), r = it.get_group(0);
+            const uint32_t t = static_cast<uint32_t>(it.get_local_linear_id()), r = static_cast<uint32_t>(it.get_group(0));
             const float *s0 = streams + static_cast<size_t>(r) * 3 * E;
             const float *s1 = s0 + E;
             const float *s2 = s1 + E;
@@ -234,7 +234,7 @@ void layernorm_launch(const float *x, const float *w, const float *b, float *y, 
         sycl::local_accessor<float, 1> rowbuf(sycl::range<1>(RB_LEN), h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             sycl::sub_group sg = it.get_sub_group();
-            const uint32_t t = it.get_local_linear_id(), r = it.get_group(0);
+            const uint32_t t = static_cast<uint32_t>(it.get_local_linear_id()), r = static_cast<uint32_t>(it.get_group(0));
             const float *xr = x + static_cast<size_t>(r) * dim;
             float *yr = y + static_cast<size_t>(r) * dim;
             FF sum = {0.0f, 0.0f};
@@ -283,7 +283,7 @@ void combine_norm_launch(const float *exp_out, const float *weights, const float
         sycl::local_accessor<float, 1> rowbuf(sycl::range<1>(RB_LEN), h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             sycl::sub_group sg = it.get_sub_group();
-            const uint32_t t = it.get_local_linear_id(), r = it.get_group(0);
+            const uint32_t t = static_cast<uint32_t>(it.get_local_linear_id()), r = static_cast<uint32_t>(it.get_group(0));
             const float *wr = weights + static_cast<size_t>(r) * K;
             const float *eb = exp_out + static_cast<size_t>(r) * K * d_lat;
             FF acc = {0.0f, 0.0f};
@@ -327,7 +327,7 @@ void gdp_gate_norm_launch(const float *attn, const float *z, const float *ssm_no
         Q().parallel_for(sycl::nd_range<1>(groups * RPW * 16, RPW * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             sycl::sub_group sg = it.get_sub_group();
             const uint32_t lane = sg.get_local_linear_id();
-            const uint32_t th = it.get_group(0) * RPW + sg.get_group_linear_id();
+            const uint32_t th = static_cast<uint32_t>(it.get_group(0) * RPW + sg.get_group_linear_id());
             if (th >= total_heads) return;
             const uint32_t head = th % h_u;
             const size_t base = static_cast<size_t>(th) * v_u;
@@ -350,7 +350,7 @@ void gdp_gate_norm_launch(const float *attn, const float *z, const float *ssm_no
             sycl::local_accessor<float, 1> rowbuf(sycl::range<1>(RB_LEN), hd);
             hd.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 sycl::sub_group sg = it.get_sub_group();
-                const uint32_t t = it.get_local_linear_id(), r = it.get_group(0);
+                const uint32_t t = static_cast<uint32_t>(it.get_local_linear_id()), r = static_cast<uint32_t>(it.get_group(0));
                 const uint32_t lane = sg.get_local_linear_id(), sgi = sg.get_group_linear_id();
                 const size_t base = static_cast<size_t>(r) * hv;
                 for (uint32_t head = sgi; head < h_u; head += NSG) {
@@ -600,7 +600,7 @@ void sk_nc_eh_concat(uint32_t wtype, const float *e, const float *h, const float
         sycl::local_accessor<FF, 1> red(sycl::range<1>(NSG), hd);
         hd.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * 2 * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             sycl::sub_group sg = it.get_sub_group();
-            const uint32_t t = it.get_local_linear_id(), g = it.get_group(0);
+            const uint32_t t = static_cast<uint32_t>(it.get_local_linear_id()), g = static_cast<uint32_t>(it.get_group(0));
             const uint32_t tok = g / 2, half_idx = g % 2;
             const float *src = (half_idx == 0 ? e : h) + static_cast<size_t>(tok) * E;
             const float *nw = (half_idx == 0 ? enorm : hnorm);

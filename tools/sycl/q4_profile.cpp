@@ -178,7 +178,7 @@ int main(int argc, char **argv) {
     std::vector<int> ids = read_ids(std::string(argv[2]) + "/p1314.ids");
     const int n_prompt = (int)ids.size();
     gguf *g = gguf_open(argv[1]);
-    model_params mp = {.n_ctx = 1500, .n_ubatch = ub, .expert_cache_bytes = cache_mib << 20, .n_threads = 4, .mtp = 0, .draft_max = 0, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
+    model_params mp = {.n_ctx = 1500, .n_ubatch = ub, .expert_cache_bytes = cache_mib << 20, .n_threads = 4, .mtp = 0, .draft_max = 0, .draft_model = nullptr, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0, .cpus = nullptr, .n_cpus = 0, .no_pin = 0};
     model *m = model_load(argv[1], g, &mp);
     if (!m->gpu) die("no GPU backend");
     const int V = m->n_vocab;
@@ -240,7 +240,7 @@ int main(int argc, char **argv) {
                     curs += x.cur;
                 }
             printf("PBUSY pass=%s wall_ms=%.1f rc6_ms=%.0f rc6_share=%.1f%% samples=%ld act_zero_share=%.1f%% act_mean_nonzero_MHz=%.0f cur_mean_MHz=%.0f\n", pass_name[pass], 1e3 * (tp1 - tp0), rc1 - rc0, 100 * (rc1 - rc0) / (1e3 * (tp1 - tp0)), n_in,
-                   n_in ? 100.0 * n_zero / n_in : 0.0, n_in > n_zero ? sum / (n_in - n_zero) : 0.0, n_in ? curs / n_in : 0.0);
+                   n_in ? 100.0 * static_cast<double>(n_zero) / static_cast<double>(n_in) : 0.0, n_in > n_zero ? sum / static_cast<double>(n_in - n_zero) : 0.0, n_in ? curs / static_cast<double>(n_in) : 0.0);
             if (pass == 1) {
                 std::map<std::string, std::pair<double, long>> by;
                 std::map<std::string, long> zero;
@@ -253,7 +253,7 @@ int main(int argc, char **argv) {
                             if (x.act <= 0) zero[std::get<2>(v)]++;
                             break;
                         }
-                for (auto &kv : by) printf("PCLK samples=%ld act_zero=%ld act_mean_nonzero_MHz=%.0f  %s\n", kv.second.second, zero[kv.first], kv.second.second > zero[kv.first] ? kv.second.first / (kv.second.second - zero[kv.first]) : 0.0, kv.first.c_str());
+                for (auto &kv : by) printf("PCLK samples=%ld act_zero=%ld act_mean_nonzero_MHz=%.0f  %s\n", kv.second.second, zero[kv.first], kv.second.second > zero[kv.first] ? kv.second.first / static_cast<double>(kv.second.second - zero[kv.first]) : 0.0, kv.first.c_str());
             }
         }
         {

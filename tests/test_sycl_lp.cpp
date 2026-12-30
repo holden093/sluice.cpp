@@ -288,7 +288,7 @@ static void flash_section() {
     s.vv = sh<uint16_t>(kn);
     for (size_t i = 0; i < kn; i++) {
         const int c = (int)((i / d.HD) % d.n_ctx);
-        s.kk[i] = f2h(rndf(0.2f) * (1.0f + 4.0f * c / d.n_ctx));
+        s.kk[i] = f2h(rndf(0.2f) * (1.0f + 4.0f * static_cast<float>(c) / static_cast<float>(d.n_ctx)));
     }
     for (size_t i = 0; i < kn; i++) s.vv[i] = f2h(rndf(1.0f));
     const int max_cells = 2051;

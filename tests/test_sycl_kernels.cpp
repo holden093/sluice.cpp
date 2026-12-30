@@ -927,7 +927,7 @@ static int check_y5d_layer(model *m, const bigbufs &bb, int il, int n_tok, unsig
             sk_mm_experts_variant(l->type_up, vg, bb.table + np, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb_u, nullptr, bb.q, bb.d, y[3], D, F, F);
         };
         auto dn_mm = [&] { sk_mm_experts_variant(l->type_down, vd, bb.table + 2 * np, bb.tiles, (int)n_tiles, bb.in_idx + 1024, bb.out_idx, rb_d, nullptr, bb.q, bb.d, y[5], F, D, D); };
-        const double mb_gu = (double)np * F * (rb_g + rb_u), mb_dn = (double)np * D * rb_d; // each present expert's matrix read once
+        const double mb_gu = (double)np * F * static_cast<double>(rb_g + rb_u), mb_dn = (double)np * D * static_cast<double>(rb_d); // each present expert's matrix read once
         fill_inputs(bb.x, n_tok, D, (unsigned)(seed * 7 + 1));
         quant_batch(l->type_gate, bb, n_tok, D);
         const double a1 = time_us(gu_new, 20), a2 = time_us(gu_mm, 20);
@@ -1376,7 +1376,7 @@ static void scout_e510(model *m, const bigbufs &bb) {
     // the tables must stay valid while calls are queued: one table per layer
     std::vector<std::vector<const void *>> tabs((size_t)nl, std::vector<const void *>(3 * (size_t)ne));
     (void)tabs;
-    const double mb_gu = (double)ne * 2 * mat_g, mb_dn = (double)ne * mat_d;
+    const double mb_gu = (double)ne * 2 * static_cast<double>(mat_g), mb_dn = (double)ne * static_cast<double>(mat_d);
     // The calls take their table at launch: build it once for every layer in shared memory.
     const void **tabs_dev = (const void **)sy_alloc_shared((size_t)nl * 3 * (size_t)ne * sizeof(void *));
     for (int k = 0; k < nl; k++) {
@@ -1497,7 +1497,7 @@ static void scout_e510(model *m, const bigbufs &bb) {
         quant_batch(T_IQ4_XS, bb, members, F);
         auto d3 = [&](int k) { const void **t = dev + (size_t)k * 3 * members + 2 * members; sk_mm_experts(T_IQ4_XS, t, tiles2, (int)nt2, bb.in_idx + 1024, bb.out_idx, rb_d, nullptr, bb.q, bb.d, yc, F, D, D); };
         const double td3 = per_call(d3, true, reps);
-        const double bg = (double)members * 2 * mat_g, bd = (double)members * mat_d;
+        const double bg = (double)members * 2 * static_cast<double>(mat_g), bd = (double)members * static_cast<double>(mat_d);
         fprintf(stderr, "SCOUT members %2d: gate+up %.2f MB %.1f us (%.1f GB/s), down %.2f MB %.1f us (%.1f GB/s)\n", members, bg / 1e6, tg3, bg / tg3 * 1e-3, bd / 1e6, td3, bd / td3 * 1e-3);
     }
     const int total_rows = m->output.n_out;
@@ -1539,7 +1539,7 @@ static void scout_e510(model *m, const bigbufs &bb) {
     fill_inputs(bb.x, 1, D, 3);
     quant_batch(T_Q6_K, bb, 1, D);
     for (int rows : {1, 64, 512, 2048, 4300, 8192, 16384, 65536, 131072}) {
-        const double bytes = (double)rows * rb_o;
+        const double bytes = (double)rows * static_cast<double>(rb_o);
         auto call = [&](int k) {
             const int slices = std::max(1, total_rows / rows);
             const size_t off = (size_t)(k % slices) * (size_t)rows * rb_o;
@@ -3278,7 +3278,7 @@ static int check_y5f_layer(model *m, const bigbufs &bb, int il, const char *what
         auto gp = [&] { sk_mm_experts2(T_IQ3_S | SK_PLANAR, T_IQ3_S | SK_PLANAR, bb.table + 2 * ne, bb.table + 3 * ne, bb.tiles, (int)n_tiles, bb.in_idx, bb.out_idx, rb, rb, nullptr, bb.q, bb.d, y[2], y[3], D, F, F); };
         double a1 = 1e9, a2 = 1e9;
         for (int r = 0; r < 5; r++) { a1 = std::min(a1, time_us(go, 20)); a2 = std::min(a2, time_us(gp, 20)); }
-        const double bytes = (double)ne * 2 * mat;
+        const double bytes = (double)ne * 2 * static_cast<double>(mat);
         fprintf(stderr, "  TIME y5f layer %d gate+up of %d experts: GGUF layout %.1f us (%.1f GB/s), planar %.1f us (%.1f GB/s)\n", il, ne, a1, bytes / a1 * 1e-3, a2, bytes / a2 * 1e-3);
     }
     // every configuration through the matrix unit's kernels (sweep-only designs past "expert hybrid" excluded)
@@ -3394,7 +3394,7 @@ int main(int argc, char **argv) {
     int ok = fp_selftest();
 
     gguf *g = gguf_open(argv[1]);
-    model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)2048 << 20, .n_threads = 4, .mtp = 0, .draft_max = 0, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0};
+    model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)2048 << 20, .n_threads = 4, .mtp = 0, .draft_max = 0, .draft_model = nullptr, .gpu = 0, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0, .cpus = nullptr, .n_cpus = 0, .no_pin = 0};
     model *m = model_load(argv[1], g, &mp);
 
     if (getenv("SYCL_CHECK_PICK_ONLY")) {
