@@ -81,19 +81,26 @@ Measured in December 2026 on `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` with `--cache-mib 
 | 32,768 tokens | not measured | 17.8 tok/s (19.8 with warmer cache) |
 | 131,072 tokens | not measured | 12.9 tok/s (14.1 with warmer cache; 15.0 at 15 GiB target) |
 
-## Qwen3.6-35B-A3B: comparison with llama.cpp
+## Qwen4-35B-A3B: comparison with llama.cpp
 
-Measured on the same 32 GiB Lunar Lake laptop with the same `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` file and prompts (median of 3 runs, 23 to 24 November 2026, llama.cpp commit `669204e`). llama.cpp keeps MoE experts in host RAM on the CPU (`-ngl 99 --n-cpu-moe 99`) because the full model does not fit in GPU memory. sluice streams routed experts from SSD into an 8,192 MiB GPU-imported cache.
+Measured on 30 December 2026 on the same 32 GiB Lunar Lake laptop with the same `Qwen4-35B-A3B-UD-IQ4_XS` two-part file (29.83 GiB total, `IQ4_NL` n-gram table in part 2), 1,314-token prompt, 64 generated tokens, greedy sampling, `-c 4096 -b 2048`, AC power, and a 20 GiB memory cap (median and range of 3 alternating runs per arm). `llama.cpp` is commit `5595b906d` (CPU-only Release build) with `-lzm auto` and `-ub 512`. `sluice` runs with `--cache-mib 12288` and `--warm-tokens 64`. A desktop app was drawing in every run (47.5 to 76.8 foreign CPU seconds per minute).
 
-| Case | sluice | llama.cpp (best backend) |
-|---|---|---|
-| Prefill, 1,314-token prompt, warm | 718 tok/s | 189 tok/s (its graphics-API backend) |
-| Generation after 1,314-token prompt, warm | 21.5 tok/s | 7.0 tok/s (its graphics-API backend) |
-| Prefill, real 8K prompt, warm | 688 tok/s | 177 tok/s (SYCL with F16) |
-| Prefill, 1,314-token prompt, cold file | 288 tok/s | 141 tok/s (its graphics-API backend) |
-| Memory held in RAM (`MemAvailable` drop) | 12.8 GiB | 3.1 to 16.9 GiB, depends on backend |
+| Engine and mode | Prefill (1,314 tok) | Generation (64 tok) | Peak RSS |
+|---|---|---|---|
+| sluice GPU (default, `--draft-max 1`) | 413.2 tok/s (373.1 to 416.4) | 20.7 tok/s (20.3 to 23.1) | 16.33 GiB |
+| sluice GPU (`--draft-max 0`) | 427.4 tok/s (375.4 to 493.8) | 16.9 tok/s (16.8 to 17.8) | 15.54 GiB |
+| sluice `--cpu -t 8` (`--draft-max 0`) | 40.7 tok/s (40.4 to 40.7) | 13.1 tok/s (13.0 to 13.2) | 14.89 GiB |
+| llama.cpp CPU (`-t 4`) | 38.6 tok/s (37.0 to 39.4) | 10.9 tok/s (9.7 to 11.3) | 20.01 GiB |
+| llama.cpp CPU (`-t 8`) | 17.6 tok/s (15.3 to 18.3) | 6.2 tok/s (6.0 to 6.3) | 20.02 GiB |
 
-The memory row does not compare like with like. sluice locks its memory (`mlock2`) until the governor shrinks it or idle release triggers, while llama.cpp maps the model file so the OS can evict pages under pressure.
+Notes on fairness and other Qwen4 files:
+
+- In this `sluice` run, `--warm-tokens 64` warmed the expert cache only; the n-gram row cache still read 9,096 cold rows (36.0 MiB, 0.59 s) during the prompt, explaining why prompt speed is lower than the 23 December BF16-table run above.
+- With the desktop app using about one core, `llama.cpp` at 8 threads contended across all 8 physical cores and ran much slower than at 4 threads. On the `sluice` CPU path, 8 threads beat `llama.cpp` at 4 threads on both prompt (40.7 vs 38.6 tok/s) and generation (13.1 vs 10.9 tok/s) with 5.1 GiB lower peak RSS.
+- `Qwen4-35B-A3B-Q4_K-Routed-BF16` (60.85 GiB single file) loads in `llama.cpp` with `-lzm on`, but a 1-run probe at `-t 4` (1,314-token prompt, 15 generated tokens) ran at 31.4 tok/s prefill and 0.38 tok/s generation because active expert pages thrashed against the 20 GiB cap.
+- `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` part 1 cannot load in `llama.cpp` `5595b906d` because it expects a matching part 2 file and has no standalone n-gram table flag.
+- Memory does not compare like with like: `sluice` locks its cache in RAM (`mlock2`), while `llama.cpp` maps the model file so the OS can evict pages under pressure.
+- The earlier Qwen3.6 comparison with `llama.cpp` (commit `669204e`, including hybrid GPU backends) is archived in [the November 2026 archive](history/2026-11-epic/results.md).
 
 ## Memory modes and desktop behavior (Qwen3.6)
 

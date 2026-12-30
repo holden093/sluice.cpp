@@ -81,15 +81,17 @@ On Qwen3.6, warm generation is about 18 tok/s at 32K context and 13 tok/s at 131
 
 ### Comparison with llama.cpp on the same laptop
 
-Measured with `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` (median of 3 runs, 23 to 24 November 2026, llama.cpp `669204e`; details in [Results](docs/results.md#qwen36-35b-a3b-comparison-with-llamacpp)). llama.cpp keeps routed experts on the CPU (`-ngl 99 --n-cpu-moe 99`). sluice locks an 8,192 MiB expert cache in RAM (`mlock2`) and runs them on the GPU.
+Measured with `Qwen4-35B-A3B-UD-IQ4_XS` (two-part file with the `IQ4_NL` n-gram table, 29.83 GiB total, identical bytes in both engines), 1,314-token prompt, 64 generated tokens, greedy sampling, `-c 4096 -b 2048`, AC power, median of 3 alternating runs on 30 December 2026 (desktop app drawing, 47.5 to 76.8 foreign CPU seconds per minute; details in [Results](docs/results.md#qwen4-35b-a3b-comparison-with-llamacpp)). `llama.cpp` (`5595b906d`, CPU-only Release build) uses `-lzm auto` to map the n-gram table on demand. `sluice` uses `--cache-mib 12288` with a warm expert cache (cold n-gram rows still read 36.0 MiB in 0.59 s during the prompt).
 
-| Case | sluice | llama.cpp (best backend) |
-|---|---|---|
-| Prefill, 1,314-token prompt, warm | 718 tok/s | 189 tok/s |
-| Generation after 1,314 tokens, warm | 21.5 tok/s | 7.0 tok/s |
-| Prefill, real 8K prompt, warm | 688 tok/s | 177 tok/s (SYCL F16) |
-| Prefill, 1,314-token prompt, cold file | 288 tok/s | 141 tok/s |
-| Memory held in RAM (`MemAvailable` drop) | 12.8 GiB | 3.1 to 16.9 GiB |
+| Engine and mode | Prefill (1,314 tok) | Generation (64 tok) | Peak RSS |
+|---|---|---|---|
+| sluice GPU (default, depth-1 drafting) | 413 tok/s | 20.7 tok/s | 16.33 GiB |
+| sluice GPU (no drafting) | 427 tok/s | 16.9 tok/s | 15.54 GiB |
+| sluice CPU (8 threads, no drafting) | 40.7 tok/s | 13.1 tok/s | 14.89 GiB |
+| llama.cpp CPU (4 threads) | 38.6 tok/s | 10.9 tok/s | 20.01 GiB |
+| llama.cpp CPU (8 threads) | 17.6 tok/s | 6.2 tok/s | 20.02 GiB |
+
+The earlier Qwen3.6 comparison against `llama.cpp` (including GPU-assisted hybrid backends) is archived in [the November 2026 archive](docs/history/2026-11-epic/results.md).
 
 ## Requirements
 
