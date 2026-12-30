@@ -15,7 +15,7 @@ The words that this page uses (expert cache, governor, idle release, preload, KV
 9. For the package power cap and the cache size for daily use, see [Recommended settings](#recommended-settings-power-cap-and-cache-and-the-power-sweep).
 10. `--draft-p-min F` (default 0, as in llama.cpp) stops a draft below that top probability. Leave it at 0 unless you tune drafting. Qwen4 drafts at depth 1 by default ([settings](settings.md#flags)). With `--draft-max N` every step drafts N tokens: the numbers of this chapter (+13 to 15% at `--draft-max 1` and the rest of item 9) were measured in that mode, which is the default. `--draft-cost on` (config key `draft_cost`) lets a cost model choose the depth of each step with N as its upper bound (it measures the verify batches and the head, drafts nothing when drafting does not pay, and one plain step in 64 refreshes its numbers; `--stats` prints what it measured). It is off for every model and preset. The output is the same either way.
 
-    The verify and rollback steps of drafting run on the GPU ([GPU backend](../dev/gpu-backend.md) explains how). On retired Qwen3.6 at an 8 GiB cache (archived: [history](../history/2026-11-sycl/results.md), MTP verify and rollback on the GPU), depth-1 drafting gained +13 to 15% on code (22.7 to 23.6 vs 19.8 to 20.8 tok/s), changed prose by -1 to -3%, and gave no gain on greedy text after a long prompt. Current Qwen4 measurements are in [Results](../results.md). Greedy output and seeded sampled output equal the output without drafting.
+    The verify and rollback steps of drafting run on the GPU ([GPU backend](../dev/gpu-backend.md) explains how). Current Qwen4 measurements are in [Results](../results.md). Greedy output and seeded sampled output equal the output without drafting. (Earlier historical drafting sweeps are archived in [history](../history/2026-11-sycl/results.md).)
 
 ## The governor
 
@@ -116,7 +116,7 @@ The first prompt after a release is cold. Measured at `--cache-mib 8192`, four r
 
 In `--tui` and `-i` on the GPU, sluice loads the expert cache at the idle floor size (`--idle-floor-mib`, default the experts of one layer for each cache, about 1 GiB). The cache then grows in the background to `--cache-mib` (or to the budget of the governor with `--mem-target-gib`). The interface is ready sooner: 0.75 s instead of 1.8 s to the first prompt at `--cache-mib 8192`. It was 6 to 8 s before the pieces stopped asking for huge pages (see below). The cache is full about 1 s later.
 
-- Type as soon as you like. If the growth is not done, the first prompt waits for it. This costs what the old load cost. sluice makes no cache piece while the first prompt runs: the background growth makes the pieces of every pool, also of the one that cannot start smaller (the pool of the odd-sized layers is a few full layers, its pieces are made by the same growth; before the E5 fix they were made inside the first forward). With the governor, later steps that raise the budget make their new pieces inside the prompts that follow (a few at a time, in parallel).
+- Type as soon as you like. If the growth is not done, the first prompt waits for it. This costs what the old load cost. sluice makes no cache piece while the first prompt runs: the background growth makes the pieces of every pool, also of the one that cannot start smaller (the pool of the odd-sized layers is a few full layers; its pieces are made by the same growth). With the governor, later steps that raise the budget make their new pieces inside the prompts that follow (a few at a time, in parallel).
 - The growth itself is not capped by the free memory of the machine: a session that starts on a machine already short of memory holds the whole start budget until the governor's first ticks (they come only from forwards) or the idle release. Outside a cgroup only the cgroup room caps the growth.
 - The status bar shows `cache growing` meanwhile.
 - `--grow-background off` (or `grow_background = off` in the config) loads the full size at the start. A one-shot run always does this.
@@ -127,7 +127,7 @@ The pieces do not ask for huge pages. On a machine whose memory is in use, a hug
 
 In `--tui` and `-i` on the GPU, the idle loop fills the free slots of the cache with the most used experts. It starts when the cache has grown. The experts come from `profiles/<arch>.hotlist`. `profiles/qwen4exp.hotlist` is shipped, and `tools/make_hotlist.py` builds lists from routing traces. The loop loads a chunk at a time while the prompt waits for input, and never during a turn.
 
-- For Qwen4-35B-A3B (`IQ3_S`, `--cache-mib 8192`, desktop drawing), the preload loads 8.28 GiB in about 2.7 s and cuts a cold 920-token first prompt from 4.34 s to 2.69 s (median of 3 alternating runs).
+- For Qwen4-35B-A3B (`--cache-mib 8192`, desktop drawing), preloading hot experts from the list cuts a cold first prompt significantly (see [Results](../results.md) for current `.sluice` v1 measurements).
 - `--preload-hot on|off` sets it (config key `preload_hot`). The default is on when the list exists. If the list is missing, `on` prints a warning.
 - The log line `preload: X GiB of the hot list in Y s` shows with `SLUICE_TEST_IDLE_LOG=1`.
 - Tests: `SLUICE_TEST_HOTLIST=FILE` replaces the list. `SLUICE_TEST_PRELOAD_SYNC=1` loads all of it before the first prompt.
@@ -160,11 +160,11 @@ To turn a feature off:
 - `--preload-hot off`: no preload.
 - `--idle-release 0`: no idle release.
 
-A one-shot run (`-p`, `-f`, `--tokens`) and `--cpu` keep the fixed cache of 8192 MiB. (In archived runs on retired Qwen3.6, `--cpu` generated at 13.6 tok/s at 1.5K and 10.4 tok/s at 9.5K with 11.7 GiB RSS, and `--cache-mib 12288` added 30% generation speed for 4 GiB more RAM; see [the November 2026 archive](../history/2026-11-epic/results.md).)
+A one-shot run (`-p`, `-f`, `--tokens`) and `--cpu` keep the fixed cache of 8192 MiB. (Earlier archived CPU measurements are in [the November 2026 archive](../history/2026-11-epic/results.md).)
 
 ## Recommended settings (power cap and cache) and the power sweep
 
-These power-sweep values come from retired Qwen3.6 runs on 2026-11-17 ([history](../history/2026-11-sycl/results.md), the section on the power and cache sweep). The sweep made one run per cell on a loaded host; read small differences as noise. For current Qwen4 speeds, see [Results](../results.md).
+These power-sweep values come from earlier archived runs on 2026-11-17 ([history](../history/2026-11-sycl/results.md), the section on the power and cache sweep). The sweep made one run per cell on a loaded host; read small differences as noise. For current Qwen4 speeds, see [Results](../results.md).
 
 ### The three settings
 

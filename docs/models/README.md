@@ -1,18 +1,18 @@
 # Models
 
-sluice runs Qwen4-35B-A3B (`qwen4exp`) and experimental NemoChonk Nano 95B-A7B Preview (`nemochonk`). Adding another architecture requires an architecture descriptor and a profile file ([model core](../dev/model.md), [profiles](../dev/profiles.md)).
+sluice runs Qwen4-35B-A3B (`qwen4exp`) from native `.sluice` v1 files paired with a standalone `BF16` n-gram table. It also keeps experimental text-only support for NemoChonk Nano 95B-A7B Preview (`nemochonk`), wired to `XE2_*` and awaiting `.sluice` quantization. Adding another architecture requires an architecture descriptor and a profile file ([model core](../dev/model.md), [profiles](../dev/profiles.md)).
 
-| Model | Architecture | Recommended file | Status | Page |
+| Model | Architecture | Model files | Status | Page |
 |---|---|---|---|---|
-| Qwen4-35B-A3B | `qwen4exp` | Unsloth `UD-IQ4_XS` (32 GB), antirez `Q4_K-Routed-BF16` (65.4 GB), or DASLab `IQ3_S` + table | Supported on GPU and CPU. Q8_0 and Q8_K_XL are CPU only. DASLab IQ3_XXS has a known rare GPU fault. | [Qwen4-35B-A3B](qwen4.md) |
-| NemoChonk Nano 95B-A7B Preview | `nemochonk` | GSQ-RCO (`IQ3_S`–`IQ2_XXS`) + optional `MXFP4` MTP `--draft-model` | Experimental (text only; `IQ3_S` and `MXFP4` MTP verified on CPU and Arc 140V GPU). | [NemoChonk Nano 95B-A7B Preview](nemochonk.md) |
+| Qwen4-35B-A3B | `qwen4exp` | `Qwen4-35B-A3B-XE2-Q4-D8.sluice`, `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice`, `Qwen4-35B-A3B-XE2-Q3_M-D4.sluice` + `Qwen4-35B-A3B-PLE-BF16.gguf` | Supported on GPU and CPU. Download catalog entries are `TODO` placeholders pending upload. | [Qwen4-35B-A3B](qwen4.md) |
+| NemoChonk Nano 95B-A7B Preview | `nemochonk` | Awaiting `.sluice` quantization | Experimental (text only; architecture, CPU loader, and Arc 140V GPU kernels ready for `XE2_*`). | [NemoChonk Nano 95B-A7B Preview](nemochonk.md) |
 | Qwen3.8 | not yet tested | not yet chosen | Planned (known files exceed 32 GiB). | none |
 
-All pinned download URLs, catalog names, and SHA-256 checksums are in [supported files](supported-files.md). Use `build/sluice-download` to download, resume, and verify pinned files into `models/<model>/<filename>` ([download runbook](../runbook/download.md)).
+Catalog names, filenames, and placeholder checksums are in [supported files](supported-files.md). Once published, `build/sluice-download` downloads, resumes, and verifies pinned files into `models/<model>/<filename>` ([download runbook](../runbook/download.md)).
 
 Status meanings:
 
 - Supported: tests pass on this model and [results](../results.md) lists measured numbers for it.
-- Experimental: loads and runs, without test coverage.
+- Experimental: architecture and kernels exist, awaiting `.sluice` release files or full test coverage.
 - In progress: only part of the model works.
 - Planned: nothing runs yet.

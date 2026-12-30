@@ -36,7 +36,7 @@ Writing the model's answer one token at a time, measured in tokens per second (t
 
 ## GGUF
 
-The binary file format used for quantized model weights, tokenizer tables, and metadata.
+The binary file format used by sluice only for the standalone `BF16` n-gram table (`--ngram-table`) and unquantized float (`F32`, `F16`, `BF16`) test fixtures. Model weights use the native `.sluice` v1 container instead; legacy quantized GGUF weight tensors are refused at load time.
 
 ## Governor
 
@@ -52,7 +52,7 @@ The keys and values saved for earlier tokens so the model does not recompute the
 
 ## N-gram table (PLE)
 
-A large per-layer embedding lookup table used by Qwen4-35B-A3B (11.5 to 41.0 GB depending on precision). sluice does not load it into RAM; it reads the rows needed for each token directly from the SSD with `O_DIRECT` on the efficiency cores and reads the next prompt batch ahead during long prompts.
+A large standalone `BF16` per-layer embedding lookup table used by Qwen4-35B-A3B (41.0 GB) and passed with `--ngram-table`. sluice does not load it into RAM; it reads the rows needed for each token directly from the SSD with `O_DIRECT` on the efficiency cores and reads the next prompt batch ahead during long prompts.
 
 ## Piece
 
@@ -64,7 +64,7 @@ Reading and processing the input prompt in batches of tokens before generating t
 
 ## Preload
 
-Filling free expert-cache slots at startup with frequently used experts listed in `profiles/<arch>.hotlist`, cutting cold first-prompt time by about 38% to 50%. See [Memory and power](runbook/memory.md).
+Filling free expert-cache slots at startup with frequently used experts listed in `profiles/<arch>.hotlist` (or an embedded hotlist inside a `.sluice` file), cutting cold first-prompt time by about 38% to 50%. See [Memory and power](runbook/memory.md).
 
 ## Profile
 
@@ -72,7 +72,12 @@ A text file under `profiles/` holding model-specific data: chat template pieces,
 
 ## Quantization
 
-Storing model weights with fewer bits per number (for example, `IQ4_XS` or `Q4_K` at ~4 bits, or `IQ3_S` at ~3 bits) to shrink file size and memory bandwidth at a small accuracy cost.
+Storing model weights with fewer bits per number to shrink file size and memory bandwidth at a small accuracy cost. sluice uses four Intel Xe2-native split-plane formats inside `.sluice` v1 files, each with full 2's-complement signed integer ranges, one FP16 scale per 32 weights, zero-point 0, and `Q8_0` activations (32-element `int8` blocks):
+
+- `XE2_Q8`: `[-128..+127]` (8.50 bits per weight).
+- `XE2_Q4`: `[-8..+7]` (4.50 bits per weight).
+- `XE2_Q3`: `[-4..+3]` (3.50 bits per weight).
+- `XE2_Q2`: `[-2, -1, 0, +1]` (2.50 bits per weight).
 
 ## Restore point
 
@@ -85,6 +90,10 @@ A routed expert is one of the 8 experts selected by the router for a specific to
 ## Slot
 
 One expert-sized entry inside the expert cache. Layers with the same expert byte size share one pool of slots.
+
+## `.sluice` v1 container
+
+sluice's native binary model file format (`SLCE` header, canonical JSON metadata, 128-byte table of contents entries, optional embedded hotlist, and 64-byte-aligned split-plane weight tensors). Routed experts are aligned for direct `O_DIRECT` streaming into Level Zero memory with no repacking.
 
 ## Sparse attention
 

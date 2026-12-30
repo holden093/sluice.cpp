@@ -2,24 +2,24 @@
 
 `sluice-server` keeps one model loaded and serves OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) requests over HTTP. For the wire contract, see [Server API](../dev/server-api.md). For internals, see [Server core](../dev/server.md#the-real-engine). For every flag and alias, see [All command-line options](options.md#sluice-server).
 
-It has passed short GPU runs across Qwen4 (antirez, DASLab `IQ3_S`, Unsloth `UD-IQ4_XS`), matching `sluice --chat` on greedy prompts. With DASLab's IQ3 files, a fresh turn can differ in wording because batch sizes differ ([batch size and bits](../dev/sycl-kernels.md#batch-size-and-bits-measured-at-m12)).
+It runs `.sluice` v1 model files (`XE2_Q8`, `XE2_Q4`, `XE2_Q3`, and `XE2_Q2` with `Q8_0` activations) paired with a standalone `BF16` n-gram table (`--ngram-table`). Legacy quantized GGUF model files are refused with an error pointing to `.sluice` v1 ([Supported model files](../models/supported-files.md)).
 
 ## Quick start
 
 ```sh
-build/sluice-download qwen4-ud-iq4xs
-build/sluice-server qwen4-ud-iq4xs --unix
+build/sluice-download qwen4-xe2-q4-d8
+build/sluice-server qwen4-xe2-q4-d8 --unix
 build/sluice-agent
 ```
 
-`sluice-server` accepts a GGUF file path or a catalog name as a positional argument (or with `-m`/`--model`). When `--ngram-table` is omitted for a Qwen4 split file whose part 2 is missing, it checks the catalog entry and sibling table files in the same folder and prints a `note:` when it selects one.
+`sluice-server` accepts a `.sluice` v1 file path or a catalog name as a positional argument (or with `-m`/`--model`). When `--ngram-table` is omitted for a Qwen4 model, it checks the catalog entry and sibling `BF16` table files in the same folder and prints a `note:` when it selects one.
 
 Bare `--unix` (or `-u` or `--unix auto`) creates `$XDG_RUNTIME_DIR/sluice` with mode `0700` and binds `$XDG_RUNTIME_DIR/sluice/server.sock`. Put bare `--unix` after the positional model name (or use `--unix auto`), because `--unix` before a non-flag argument treats it as the socket path. Without `--host` or `--port`, TCP is disabled. Pass `--port 8080` alongside `--unix` to listen on both.
 
 To listen on TCP `127.0.0.1:8080` (the default for OpenAI and Anthropic clients, model name `sluice`):
 
 ```sh
-build/sluice-server qwen4-ud-iq4xs --cache-mib 12288
+build/sluice-server qwen4-xe2-q4-d8 --cache-mib 12288
 ```
 
 Send a test request:

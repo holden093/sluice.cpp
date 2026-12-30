@@ -110,7 +110,7 @@ If you are not on Ubuntu 26.04, or want to check an existing setup, verify these
    - Compare GPU kernels with `python3 tools/sycl/kernel_compare.py OLD NEW`.
    - If it prints `PASS`, remove `build/sluice.old`. If it prints `FAIL` with named kernels, run the GPU parity checks before trusting the build ([details](../dev/build.md#the-device-compile)).
 
-6. **Disk space and locked RAM:** Make sure `models/` has space (32 to 65 GB for Qwen4) and check free RAM and `ulimit -l`:
+6. **Disk space and locked RAM:** Make sure `models/` has space (about 60 GB or more for a `.sluice` v1 model plus the 41.0 GB `BF16` n-gram table) and check free RAM and `ulimit -l`:
 
    ```sh
    df -h models
@@ -122,65 +122,34 @@ If you are not on Ubuntu 26.04, or want to check an existing setup, verify these
 
 ## Get the model file
 
-Pick one model below and run the commands from the repository root folder. All download URLs are pinned to tested Hugging Face revisions. For every option and CPU-only files, see [supported files](../models/supported-files.md).
+`sluice` loads `.sluice` v1 model files (`XE2_Q8`, `XE2_Q4`, `XE2_Q3`, and `XE2_Q2` weights with `Q8_0` activations) paired with a standalone `BF16` n-gram table passed with `--ngram-table`. Legacy quantized GGUF model files are refused with an error pointing to `.sluice` v1. For full file details, status, and checksums, see [supported files](../models/supported-files.md).
 
 ### Recommended: `build/sluice-download`
 
-After building, `build/sluice-download` downloads pinned files into `models/<model>/<filename>`, resumes `.part` files, and verifies byte size and SHA-256 automatically ([Download models](download.md)):
+After building, `build/sluice-download` downloads pinned files from `catalog/models.catalog` into `models/<model>/<filename>`, resumes `.part` files, and verifies byte size and SHA-256 automatically ([Download models](download.md)):
 
 ```sh
-build/sluice-download qwen4-ud-iq4xs          # Unsloth UD-IQ4_XS + part 2 table
-build/sluice-download qwen4-antirez-q4k-bf16  # antirez Q4_K-Routed-BF16
-build/sluice-download qwen4-daslab-iq3s       # DASLab IQ3_S + BF16 table
+build/sluice-download qwen4-xe2-q4-d8   # Qwen4-35B-A3B-XE2-Q4-D8.sluice + BF16 table
+build/sluice-download qwen4-xe2-q3l-d8  # Qwen4-35B-A3B-XE2-Q3_L-D8.sluice + BF16 table
+build/sluice-download qwen4-xe2-q3m-d4  # Qwen4-35B-A3B-XE2-Q3_M-D4.sluice + BF16 table
 ```
 
-Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). If `sluice-download` was built without `libcurl`, it supports `file:///` mirrors only—use the manual `curl` commands below instead (which place files directly in `models/`).
+Each model command also downloads the paired standalone `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`, catalog ID `qwen4-ple-bf16`).
 
-When you run `sluice` or `sluice-server` with files fetched by `sluice-download`, pass the `models/qwen4-35b-a3b/...` path to `-m` (and `--ngram-table` when using a separate table).
+Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). If `sluice-download` was built without `libcurl`, it supports `file:///` mirrors only.
 
-### Manual download: Qwen4-35B-A3B (recommended)
-
-**Option A: Unsloth UD-IQ4_XS (32.0 GB, fastest at 22 to 23 tok/s)**
-
-Download part 1 (model) and part 2 (IQ4_NL n-gram table):
-
-```sh
-mkdir -p models
-curl -L -o models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/d49b0dd6/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
-curl -L -o models/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
-```
-
-Optional: also download Unsloth's separate BF16 n-gram table (41.0 GB; pass it with `--ngram-table`):
-
-```sh
-curl -L -o models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d/engram/Qwen4-35B-A3B-engram-BF16.gguf_file
-```
-
-**Option B: antirez Q4_K-Routed-BF16 (65.4 GB, single file, 15 to 17 tok/s)**
-
-```sh
-mkdir -p models
-curl -L -o models/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf https://huggingface.co/antirez/qwen4-35b-a3b-gguf/resolve/8afcea34/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
-```
-
-**Option C: DASLab GSQ-RCO IQ3_S (16.6 GB model + 41.0 GB BF16 table, 21 to 22 tok/s)**
-
-```sh
-mkdir -p models
-curl -L -o models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d06/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
-curl -L -o models/Qwen4-35B-A3B-ngram-BF16.gguf https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d06/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
-```
+When you run `sluice` or `sluice-server` with files fetched by `sluice-download`, pass the `models/qwen4-35b-a3b/...` path to `-m` and the `BF16` table to `--ngram-table` (`sluice-server` can also take the catalog ID directly and auto-select the sibling table).
 
 ### Verify the download
 
-1. Compare `sha256sum models/<file>` against [supported files](../models/supported-files.md#checksums-sha-256).
-2. After [Build](setup.md#build), test that sluice reads the GGUF header and tokenizer without loading weights:
+1. Compare `sha256sum models/qwen4-35b-a3b/<file>` against [supported files](../models/supported-files.md).
+2. After [Build](setup.md#build), test that sluice reads the `.sluice` v1 container header and tokenizer without loading weights:
 
    ```sh
-   build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -p "hello" --dump-tokens /dev/stdout
+   build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf -p "hello" --dump-tokens /dev/stdout
    ```
 
-   This prints one token ID per line and exits. If the file is invalid, sluice stops with `error: <path> is not a GGUF file`.
+   This prints one token ID per line and exits. If you pass a legacy quantized GGUF model file, sluice stops with `error: <path>: tensor <name> uses legacy GGUF quantized type (<n>), which is no longer supported; use a .sluice v1 model file (see docs/models/supported-files.md)`.
 
 ## Build
 
@@ -273,7 +242,7 @@ This section is for a tarball you built yourself with `tools/package.sh` ([detai
 1. Run a short Qwen4 prompt with statistics:
 
    ```sh
-   build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --chat -p "Why is the sky blue?" -n 128 --cache-mib 12288 --stats
+   build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf --chat -p "Why is the sky blue?" -n 128 --cache-mib 12288 --stats
    ```
 
    If you have less than 22 GiB of available RAM, change `--cache-mib 12288` to `--cache-mib 8192`. If you have no supported GPU, add `--cpu`.

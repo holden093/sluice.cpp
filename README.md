@@ -1,10 +1,10 @@
 # sluice.cpp
 
-> A personal experiment. I started sluice to learn C and how large language models work. AI coding agents wrote the code under my direction. An independent reviewer checked every change with logit tests against llama.cpp and benchmarks on my laptop. The GPU code has been tested on one laptop only. Use it at your own risk.
+> A personal experiment. I started sluice to learn C and how large language models work. AI coding agents wrote the code under my direction. An independent reviewer checked every change with parity tests and benchmarks on my laptop. The GPU code has been tested on one laptop only. Use it at your own risk.
 
-sluice runs Qwen4-35B-A3B on a 32 GiB Intel Lunar Lake Linux laptop with its built-in Arc 140V GPU. It also has experimental text-only support for NemoChonk Nano 95B-A7B Preview ([model notes](docs/models/nemochonk.md)).
+sluice runs Qwen4-35B-A3B in the native `.sluice` v1 container format (with Xe2-native `XE2_Q8`, `XE2_Q4`, `XE2_Q3`, and `XE2_Q2` weights plus a standalone `BF16` n-gram table) on a 32 GiB Intel Lunar Lake Linux laptop with its built-in Arc 140V GPU. It also keeps experimental text-only architecture support for NemoChonk Nano 95B-A7B Preview, awaiting `.sluice` quantization ([model notes](docs/models/nemochonk.md)).
 
-These models split most weights into 256 small experts per layer and activate 8 experts per token (word piece). sluice keeps dense weights, the KV cache (memory of earlier tokens), and recurrent state in RAM. It streams routed experts from the NVMe SSD into a locked RAM cache mapped directly to the GPU through Level Zero (Intel's GPU interface). A memory governor, hot-list preload, background growth, and idle release after 300 s keep the laptop usable as a desktop.
+These models split most weights into 256 small experts per layer and activate 8 experts per token (word piece). sluice keeps dense weights, the KV cache (memory of earlier tokens), and recurrent state in RAM. It streams routed experts from the NVMe SSD into a locked RAM cache mapped directly to the GPU through Level Zero (Intel's GPU interface) with no repacking. A memory governor, hot-list preload, background growth, and idle release after 300 s keep the laptop usable as a desktop.
 
 The repository includes four programs: `sluice` (terminal chat and CLI), `sluice-server` (HTTP server for OpenAI and Anthropic APIs), `sluice-agent` (terminal coding agent), and `sluice-download` (pinned model downloader).
 
@@ -18,36 +18,37 @@ Build sluice (about 90 s on Lunar Lake; on Ubuntu 26.04 you can run `tools/setup
 cmake -S . -B build && cmake --build build -j4
 ```
 
-Then download Qwen4, start the server on a local Unix socket, and open the coding agent:
+Then download Qwen4 and the standalone `BF16` n-gram table, start the server on a local Unix socket, and open the coding agent:
 
 ```sh
-build/sluice-download qwen4-ud-iq4xs
-build/sluice-server qwen4-ud-iq4xs --unix
+build/sluice-download qwen4-xe2-q4-d8
+build/sluice-server qwen4-xe2-q4-d8 --unix
 build/sluice-agent
 ```
 
-If you prefer manual `curl` downloads (or built `sluice-download` without `libcurl`), use the pinned URLs and SHA-256 checksums in [Supported model files](docs/models/supported-files.md). Do not download from the `main` branch of those repositories because the bytes changed after testing.
+`catalog/models.catalog` and [Supported model files](docs/models/supported-files.md) currently hold `TODO` download placeholders until the published `.sluice` v1 and `BF16` n-gram table artifacts are uploaded to Hugging Face. Once published, `sluice-download` verifies pinned byte sizes and SHA-256 checksums automatically.
 
 ### Pick a model
 
-| Catalog name | Total download | Generation speed | Why pick it |
-|---|---|---|---|
-| `qwen4-ud-iq4xs` | 32.0 GB (61.5 GB with BF16 table) | 22 to 23 tok/s | Fastest on the GPU. Default choice. |
-| `qwen4-antirez-q4k-bf16` | 65.4 GB | 15 to 17 tok/s | One file with the BF16 n-gram table inside. |
-| `qwen4-daslab-iq3s` | 57.6 GB (38.4 GB with Q8_0 table) | 21 to 22 tok/s | Smallest expert weights, paired with a separate table. |
+| Catalog name | File | Description |
+|---|---|---|
+| `qwen4-xe2-q4-d8` | `Qwen4-35B-A3B-XE2-Q4-D8.sluice` | Default choice. `XE2_Q4` dense and routed experts (depth-8). Pairs with `qwen4-ple-bf16`. |
+| `qwen4-xe2-q3l-d8` | `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice` | Smaller `XE2_Q3_L` build (depth-8). Pairs with `qwen4-ple-bf16`. |
+| `qwen4-xe2-q3m-d4` | `Qwen4-35B-A3B-XE2-Q3_M-D4.sluice` | Smallest `XE2_Q3_M` build (depth-4). Pairs with `qwen4-ple-bf16`. |
+| `qwen4-ple-bf16` | `Qwen4-35B-A3B-PLE-BF16.gguf` | Standalone `BF16` n-gram (PLE) table (41.0 GB). Downloaded automatically with the models above; pass with `--ngram-table` if stored elsewhere. |
 
 ### Other ways to run
 
 - Terminal chat with `sluice`:
 
   ```sh
-  build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tui -P chat --cache-mib 12288
+  build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf --tui -P chat --cache-mib 12288
   ```
 
 - HTTP server on TCP `http://127.0.0.1:8080` (for any OpenAI or Anthropic client, model name `sluice`):
 
   ```sh
-  build/sluice-server qwen4-ud-iq4xs --cache-mib 12288
+  build/sluice-server qwen4-xe2-q4-d8 --cache-mib 12288
   ```
 
 - Connect `sluice-agent` to a TCP server:
@@ -56,40 +57,21 @@ If you prefer manual `curl` downloads (or built `sluice-download` without `libcu
   build/sluice-agent -u :8080 -C /path/to/project
   ```
 
-`sluice-server` resolves catalog names from `models/<model>/<filename>`, auto-selects a missing sibling n-gram table for Qwen4 split files, and accepts llama.cpp-style flags such as `--ctx-size`, `--batch-size`, `--threads`, `-a`, `-p`, and `-u`. See [All command-line options](docs/runbook/options.md) and [Qwen4 server and agent guide](docs/runbook/test.md).
+`sluice-server` resolves catalog names from `models/<model>/<filename>`, pairs each `.sluice` model with its standalone `BF16` n-gram table, and accepts llama.cpp-style flags such as `--ctx-size`, `--batch-size`, `--threads`, `-a`, `-p`, and `-u`. See [All command-line options](docs/runbook/options.md) and [Qwen4 server and agent guide](docs/runbook/test.md).
 
 ## Performance
 
-Speeds are in tokens per second (tok/s) after a 1,314-token prompt on the laptop GPU (AC power, warm cache, 12,288 MiB cache, depth-1 drafting, BF16 n-gram table, 23 December 2026).
+Speeds are in tokens per second (tok/s) measured on the laptop GPU using v1 `.sluice` calibration files (30 December 2026, AC power, batch size 2,048, standalone `BF16` n-gram table, greedy sampling, `--warm-tokens 64`, 64 generated tokens, 20 GiB memory cap, medians of 3 alternating runs, desktop app drawing). Final benchmarks for the published v2 `.sluice` files are pending.
 
-| Model file | Reading the prompt | Generation |
+| Prompt and drafting | `qwen4_balanced.sluice` (v1) prefill / gen | `qwen4_fast_dense.sluice` (v1) prefill / gen |
 |---|---|---|
-| Qwen4, Unsloth UD-IQ4_XS | about 550 to 580 | about 22 to 23 |
-| Qwen4, DASLab IQ3_S | about 580 to 610 | about 21 to 22 |
-| Qwen4, antirez Q4_K | about 550 to 600 | about 15 to 17 |
+| 1,314 tok, depth-1 draft (`--cache-mib 12288`) | 534 / 27.5 tok/s | 543 / 33.6 tok/s |
+| 1,314 tok, no draft (`--cache-mib 12288`) | 552 / 23.1 tok/s | 559 / 26.5 tok/s |
+| 8,192 tok, depth-1 draft (`--cache-mib 12288`) | 518 / 32.3 tok/s | 539 / 38.8 tok/s |
+| 20,000 tok, depth-1 draft (`--cache-mib 12288`) | 540 / 27.5 tok/s | 558 / 36.0 tok/s |
+| 128,559 tok, depth-1 draft (`--cache-mib 10240`) | 503 / 27.3 tok/s | 500 / 32.2 tok/s |
 
-For a 128,559-token Qwen4 prompt (29 December 2026, medians of 3 runs, desktop app drawing, `-c 131072`, 20 GiB cap, depth-1 drafting):
-
-| Model file | Reading the prompt | Prompt time | Generation |
-|---|---|---|---|
-| Qwen4, DASLab IQ3_S (10,240 MiB cache) | about 425 | about 5 minutes | about 23 |
-| Qwen4, antirez Q4_K (8,192 MiB cache) | about 435 | about 5 minutes | about 15 |
-
-See [Results](docs/results.md) for full tables (including preliminary `.sluice` container speed benchmarks) and [Troubleshooting](docs/runbook/troubleshooting.md#the-program-is-slow) if runs are slow.
-
-### Comparison with llama.cpp on the same laptop
-
-Measured with `Qwen4-35B-A3B-UD-IQ4_XS` (two-part file with the `IQ4_NL` n-gram table, 29.83 GiB total, identical bytes in both engines), 1,314-token prompt, 64 generated tokens, greedy sampling, `-c 4096 -b 2048`, AC power, a 20 GiB memory cap, median of 3 alternating runs on 30 December 2026 (desktop app drawing, 47.5 to 76.8 CPU seconds per minute from other programs; details in [Results](docs/results.md#qwen4-35b-a3b-comparison-with-llamacpp)). `llama.cpp` (`5595b906d`, CPU-only Release build) uses `-lzm auto` and memory-maps the file under the 20 GiB cap so the OS can evict pages under pressure. `sluice` locks a `--cache-mib 12288` expert cache in RAM (`mlock2`) and runs with a warm expert cache (cold n-gram rows still read 36.0 MiB in 0.59 s during the prompt), so peak RSS does not compare like with like.
-
-| Engine and mode | Prefill (1,314 tok) | Generation (64 tok) | Peak RSS |
-|---|---|---|---|
-| sluice GPU (default, depth-1 drafting) | 413 tok/s | 20.7 tok/s | 16.33 GiB |
-| sluice GPU (no drafting) | 427 tok/s | 16.9 tok/s | 15.54 GiB |
-| sluice CPU (8 threads, no drafting) | 40.7 tok/s | 13.1 tok/s | 14.89 GiB |
-| llama.cpp CPU (4 threads) | 38.6 tok/s | 10.9 tok/s | 20.01 GiB |
-| llama.cpp CPU (8 threads) | 17.6 tok/s | 6.2 tok/s | 20.02 GiB |
-
-The earlier Qwen3.6 comparison against `llama.cpp` (including GPU-assisted hybrid backends) is archived in [the November 2026 archive](docs/history/2026-11-epic/results.md).
+See [Results](docs/results.md) for ranges, per-stage profiles, and conditions, and [Troubleshooting](docs/runbook/troubleshooting.md#the-program-is-slow) if runs are slow. Superseded legacy GGUF measurements (including the retired `llama.cpp` comparison) are archived in [the December 2026 GGUF-retirement archive](docs/history/2026-12-gguf-retire/results.md).
 
 ## Requirements
 
@@ -99,7 +81,7 @@ The earlier Qwen3.6 comparison against `llama.cpp` (including GPU-assisted hybri
 - CMake 3.20 or newer, `make`, and `gcc`.
 - GPU build: Intel oneAPI `icpx`, Level Zero loader, and headers.
 - HTTPS downloads in `sluice-download`: `libcurl` development files (`libcurl4-openssl-dev`). Without `libcurl`, `sluice-download` supports `file:///` mirrors only.
-- Disk space: 32 to 65 GB for Qwen4 files.
+- Model files: a `.sluice` v1 Qwen4 model file plus the standalone `BF16` n-gram table (41.0 GB for the table; final `.sluice` file sizes will be filled in when published).
 - `sluice-agent`: `bwrap` (bubblewrap).
 
 ## Build and package
@@ -110,21 +92,22 @@ The earlier Qwen3.6 comparison against `llama.cpp` (including GPU-assisted hybri
 
 ## Roadmap
 
+- Publish final v2 `.sluice` v1-container files and update catalog URLs, sizes, checksums, and benchmarks.
 - KV cache quantization to reduce memory and generation bandwidth at long context.
 - Faster Qwen4 long-prompt prefill (target: 700 to 1,000 tok/s at 128K).
-- Fix a rare GPU fault on DASLab `IQ3_XXS`.
+- Quantize and benchmark NemoChonk Nano 95B-A7B Preview in `.sluice` format.
 - Longer daily-use runs on `sluice-server` and `sluice-agent`.
 
 ## Documentation
 
 - [Set up sluice](docs/runbook/setup.md): prerequisites, manual Ubuntu 26.04 install, and tarball setup.
 - [Download models](docs/runbook/download.md): using `sluice-download`.
-- [Supported model files](docs/models/supported-files.md): catalog names, pinned URLs, and SHA-256 checksums.
+- [Supported model files](docs/models/supported-files.md): catalog names, file list, and checksum placeholders.
 - [Qwen4 server and agent guide](docs/runbook/test.md): step-by-step commands, health checks, and fault recovery.
 - [All command-line options](docs/runbook/options.md): flags and aliases for all four programs.
 - [Runbook index](docs/runbook/README.md): memory, settings, server, agent, tests, and troubleshooting.
 - [Overview](docs/overview.md): how a prompt moves through sluice.
-- [Results](docs/results.md): current speeds, memory, and comparisons.
+- [Results](docs/results.md): current `.sluice` speeds, memory, and conditions.
 - [Glossary](docs/glossary.md): plain definitions of terms.
 - [Changelog](CHANGELOG.md): release notes and known limits (`build/sluice --version`).
 - [Developer notes](docs/dev/): engine internals, SYCL kernels, server, agent, and tests.
@@ -136,7 +119,7 @@ sluice was inspired by [ds4](https://github.com/antirez/ds4) (which inspired `--
 
 ## How it was made
 
-AI coding agents wrote the code and tests, mostly Anthropic's Claude models, with other models used for review and scouting. I set the goals, made the design decisions, and approved each plan. An independent AI reviewer checked every change with logit tests against llama.cpp and benchmarks on the laptop.
+AI coding agents wrote the code and tests, mostly Anthropic's Claude models, with other models used for review and scouting. I set the goals, made the design decisions, and approved each plan. An independent AI reviewer checked every change with parity tests and benchmarks on the laptop.
 
 ## License
 

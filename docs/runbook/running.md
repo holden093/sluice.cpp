@@ -2,38 +2,36 @@
 
 ## Run Qwen4 (qwen4exp)
 
-Qwen4-35B-A3B runs on the integrated GPU by default (Unsloth `UD-IQ4_XS`, antirez `Q4_K-Routed-BF16`, DASLab `IQ3_S`, and `.sluice` container files; `IQ3_XXS` has a rare GPU fault) and on the CPU with `--cpu` (every supported file, including `Q8_0` and `UD-Q8_K_XL`).
+Qwen4-35B-A3B runs on the integrated GPU by default and on the CPU with `--cpu`. `sluice` loads `.sluice` v1 model files (`XE2_Q8`, `XE2_Q4`, `XE2_Q3`, and `XE2_Q2` with `Q8_0` activations) paired with a standalone `BF16` n-gram table (`--ngram-table`). Legacy quantized GGUF model files are refused with an error pointing to `.sluice` v1 ([Supported model files](../models/supported-files.md)).
 
-- `.sluice` container files: pass the `.sluice` file with `-m` and pair it with the separate Qwen4 n-gram table using `--ngram-table` (no new flags are needed). Routed experts in `.sluice` files stream straight from SSD without repacking, and an embedded hot list seeds preload when present.
+- `.sluice` v1 files: pass the `.sluice` file with `-m` and pair it with the standalone `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`) using `--ngram-table`. Routed experts stream straight from SSD without repacking, and an embedded hot list seeds preload when present.
 
-- Context length: set `-c` as needed. Past 2,051 tokens on the GPU, sluice switches to GPU sparse attention and reads upcoming n-gram table rows ahead on the efficiency cores (a warm 20,000-token prompt takes about 37 to 43 s with DASLab's IQ3_S or antirez's file, measured on 29 December 2026 with `--cache-mib 12288`, drafting on and a desktop app drawing on the screen; [results](../results.md#qwen4-35b-a3b-long-prompts-on-the-gpu)). Setting `SLUICE_GPU_SPARSE=0` disables sparse attention and caps GPU context at 2,051 tokens ([at the GPU's limit](#at-the-gpus-limit)).
-- Drafting: enabled by default at depth 1 on the GPU (`--draft-max 0` disables it; for DASLab IQ3 files keep `--draft-max` at 1 or 2).
-- Long-context example: `build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 20000 --cache-mib 12288 -p "..."`. Keep part 2 (`-00002-of-00002.gguf`) next to part 1, or pass another table with `--ngram-table` ([the n-gram table](#the-n-gram-table)).
+- Context length: set `-c` as needed. Past 2,051 tokens on the GPU, sluice switches to GPU sparse attention and reads upcoming n-gram table rows ahead on the efficiency cores (see [results](../results.md) for current `.sluice` v1 measurements). Setting `SLUICE_GPU_SPARSE=0` disables sparse attention and caps GPU context at 2,051 tokens ([at the GPU's limit](#at-the-gpus-limit)).
+- Drafting: enabled by default at depth 1 on the GPU (`--draft-max 0` disables it).
+- Long-context example: `build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf -c 20000 --cache-mib 12288 -p "..."` ([the n-gram table](#the-n-gram-table)).
 
 See [Qwen4-35B-A3B](../models/qwen4.md) and [Results](../results.md) for model details and speeds.
 
 ### The n-gram table
 
-Qwen4 reads an n-gram table row by row from the SSD with `O_DIRECT` (16 reads of 4 KiB per token; not kept in RAM). By default sluice reads the model's part 2 (`-00002-of-00002.gguf`), or the table built inside antirez's single file. Passing `--ngram-table FILE` overrides the table, and part 2 is then not needed.
-
-DASLab's GSQ-RCO files ship without part 2, so always pass `--ngram-table` with them. For Unsloth's `UD-IQ4_XS`, part 2 works out of the box, or you can pass Unsloth's 41.0 GB BF16 table ([supported files](../models/supported-files.md)):
+Qwen4 reads a standalone `BF16` n-gram table row by row from the SSD with `O_DIRECT` (16 reads of 4 KiB per token; not kept in RAM). Always pass `--ngram-table` with `.sluice` v1 files (or place the table beside the model when using `sluice-server`, which auto-selects it). See [supported files](../models/supported-files.md):
 
 ```sh
-build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --ngram-table models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf --cache-mib 12288 -p "..."
+build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf --cache-mib 12288 -p "..."
 ```
 
 To keep that choice, put it in your own [config file](settings.md#the-config-file-settings-once), in the section of that model, with the full path:
 
 ```
 [model NAME]
-ngram_table = /full/path/models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf
+ngram_table = /full/path/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf
 ```
 
 `NAME` is a name of the model as [per-model sections](settings.md#per-model-sections) describes it. A key at the top level also works: models without an n-gram table print a note and ignore it.
 
 - sluice prints `sluice: n-gram table FILE` at the start when a separate table is used.
-- A file that does not match the model is refused: `the n-gram table FILE does not match the model MODEL: ...`. sluice checks the tensor name, the number type (BF16, Q8_0 or IQ4_NL), the row width and the row count, and any other model setting that the table file carries. The published table files carry no hash settings, so a table of the right shape from another model family cannot be told apart.
-- A named file that passes those checks but is none of the [supported tables](../models/supported-files.md#how-sluice-recognises-a-table) still runs, and sluice prints `sluice: warning: the n-gram table FILE is none of the supported tables`.
+- A file that does not match the model is refused: `the n-gram table FILE does not match the model MODEL: ...`. sluice checks the tensor name, the number type (`BF16` only), the row width and the row count, and any other model setting that the table file carries.
+- A named file that passes those checks but is none of the [supported tables](../models/supported-files.md) still runs, and sluice prints `sluice: warning: the n-gram table FILE is none of the supported tables`.
 - A `--prompt-cache` file made with one table is refused with another (`made for another model file`).
 
 ## Use the prompt cache
@@ -41,7 +39,7 @@ ngram_table = /full/path/models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf
 1. Add `--prompt-cache FILE` to the runs that share a prompt prefix.
 
    ```sh
-   build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cache cache.bin --stats
+   build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cache cache.bin --stats
    ```
 
 2. Expect the first run to write the file. The file holds checkpoints every 128 tokens within a budget of 1 GiB. In the test, the first run for a prompt of 1,252 tokens wrote 0.70 GiB.
@@ -66,7 +64,7 @@ ngram_table = /full/path/models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf
 ## Conversations: turns, commands, editor
 
 ```sh
-build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tui -P chat --cache-mib 12288
+build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf --tui -P chat --cache-mib 12288
 ```
 
 `--tui` ([Full-screen use](running.md#full-screen-use---tui)) is the one interactive interface. It is a loop of turns in one process on one loaded model.
@@ -158,7 +156,7 @@ Files:
 
 With thinking on, the `<think>...</think>` block of a reply stays in the context. If sluice dropped it, it must read the whole history again.
 
-- This differs from the chat template of the GGUF file. By default, the template renders an earlier assistant turn without its think block. It keeps the blocks only with `preserve_thinking=true`.
+- This differs from the chat template embedded in the model file. By default, the template renders an earlier assistant turn without its think block. It keeps the blocks only with `preserve_thinking=true`.
 - The context of sluice is close to the template with `preserve_thinking=true`. The template also trims whitespace around the reasoning, and sluice does not. With thinking off, the kept `<think>\n\n</think>\n\n` is the empty-reasoning form of the template.
 - The thinking of earlier turns uses context. The model sees its own earlier thinking, so later replies can differ from what the default rendering gives.
 - On a terminal, the thinking is dimmed. Otherwise it is between the lines `[thinking]` and `[/thinking]`. `/think hide` prints only `[thinking hidden]`. It changes the display, never the context.
@@ -285,7 +283,7 @@ The soak test is a long piped `-i` session that checks for leaks and drift. The 
 
 ```sh
 flock build/model-run.lock systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 10800 \
-  python3 -I tools/soak.py --sluice build/sluice --model models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --csv soak.csv --turns 500 --reset-every 50 -- --cache-mib 8192 --draft-max 1
+  python3 -I tools/soak.py --sluice build/sluice --model models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --csv soak.csv --turns 500 --reset-every 50 -- --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf --cache-mib 8192 --draft-max 1
 ```
 
 - Flags after `--` go to sluice (`--draft-max 0`, `--cpu`, `--mem-target-gib 14`).
@@ -315,7 +313,7 @@ With the governor, two exceptions apply. The rules compare RSS and VmLck net of 
 ## Full-screen use (`--tui`)
 
 ```sh
-build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tui -P chat -c 65536
+build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf --tui -P chat -c 65536
 ```
 
 `--tui` shows the conversation on the alternate screen of the terminal. The conversation is on top, the input box is under it, and the status bar is on the last line.
@@ -415,7 +413,7 @@ The model can look at the project with four read-only tools: `list_dir(path)`, `
 The call format is the format of the model itself. For Qwen4, it is the `<tool_call><function=NAME><parameter=P>` form of its chat template. It comes from the `tool.*` keys of the profile ([Presets and model profiles](settings.md#presets-and-model-profiles)). The first message of a conversation carries the tool list in the system turn (about 600 tokens, and `/reset` sends it again).
 
 ```sh
-build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tui -P planner -c 32768
+build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf --tui -P planner -c 32768
 build/sluice -m ... --tui --tools auto --tools-root ~/project
 ```
 

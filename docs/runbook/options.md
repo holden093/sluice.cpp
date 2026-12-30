@@ -8,7 +8,7 @@ This page lists every option and alias for `sluice`, `sluice-server`, `sluice-ag
 
 | Option | Default | What it does |
 |---|---|---|
-| `-m FILE` | config `model` | Path to the GGUF model file. |
+| `-m FILE` | config `model` | Path to the `.sluice` v1 model file. |
 | `--config FILE` | `~/.config/sluice/config` | Read defaults from `FILE`. |
 | `--no-config` | off | Ignore `~/.config/sluice/config`. |
 | `-P NAME`, `--preset NAME` | profile default | Apply a named preset from the model profile. |
@@ -30,7 +30,7 @@ This page lists every option and alias for `sluice`, `sluice-server`, `sluice-ag
 | `-t N` | `4` (GPU) or `8` (CPU) | CPU worker thread count. |
 | `--cpus LIST\|all` | P-cores first | CPUs for the worker pool (for example `0-3,6,8-9` or `all` physical cores). |
 | `--no-pin` | off | Do not pin worker threads to specific CPUs. |
-| `--ngram-table FILE` | model part file | Qwen4 only: read the n-gram table from `FILE`. |
+| `--ngram-table FILE` | model part file | Qwen4 only: read the standalone `BF16` n-gram table from `FILE`. |
 | `--steer FILE` | none | Load an activation steering vector (GGUF control vector or raw `SLVS` f32 file). |
 | `--steer-scale F` | `0` | Steering strength (`-100` to `100`). `0` is a strict no-op. |
 | `--steer-mode M` | `add` | Steering mode: `add` or `project`. |
@@ -42,9 +42,9 @@ This page lists every option and alias for `sluice`, `sluice-server`, `sluice-ag
 | `--idle-floor-mib N` | 1 layer per pool | Cache size kept while released. |
 | `--grow-background on\|off` | `on` in `--tui` | GPU: start with a small cache and grow it in the background. |
 | `--preload-hot on\|off` | `on` with hot list | GPU: fill free cache slots from `profiles/<arch>.hotlist` while idle. |
-| `--temp F` | profile / GGUF | Sampling temperature (`0` for greedy). |
-| `--top-k N` | profile / GGUF | Keep the top `N` candidate tokens. |
-| `--top-p F` | profile / GGUF | Nucleus sampling threshold. |
+| `--temp F` | profile / model | Sampling temperature (`0` for greedy). |
+| `--top-k N` | profile / model | Keep the top `N` candidate tokens. |
+| `--top-p F` | profile / model | Nucleus sampling threshold. |
 | `--min-p F` | profile | Drop tokens below `F` times the top token probability (`0` disables). |
 | `--presence-penalty F` | profile | Subtract `F` from logits of tokens seen in the last 64 generated tokens. |
 | `--think on\|off` | profile | With `--chat`: open the thinking block (`on`) or close it empty (`off`). |
@@ -74,11 +74,11 @@ This page lists every option and alias for `sluice`, `sluice-server`, `sluice-ag
 
 `sluice-server` keeps one model loaded and serves OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) endpoints over HTTP. By default it listens on `127.0.0.1` port `8080`.
 
-You can pass the model path or a catalog name as a positional argument (`sluice-server qwen4-ud-iq4xs --unix`) instead of `-m`. When `--ngram-table` is omitted for a Qwen4 split file whose part 2 is absent, `sluice-server` checks the catalog entry and sibling table files in the same folder.
+You can pass the `.sluice` v1 model path or a catalog name as a positional argument (`sluice-server qwen4-xe2-q4-d8 --unix`) instead of `-m`. When `--ngram-table` is omitted for a Qwen4 model, `sluice-server` checks the catalog entry and sibling `BF16` table files in the same folder.
 
 | Option | Default | What it does |
 |---|---|---|
-| `-m FILE`, `--model FILE` | config `model` | GGUF model path or catalog name (can also be passed positionally). |
+| `-m FILE`, `--model FILE` | config `model` | `.sluice` v1 model path or catalog name (can also be passed positionally). |
 | `--config FILE` | `~/.config/sluice/config` | Read defaults from `FILE`. |
 | `--no-config` | off | Ignore `~/.config/sluice/config`. |
 | `-P NAME`, `--preset NAME` | profile default | Default profile preset for requests that do not pick one. |
@@ -89,7 +89,7 @@ You can pass the model path or a catalog name as a positional argument (`sluice-
 | `--no-pin` | off | Do not pin worker threads to specific CPUs. |
 | `--gpu` | on | Decode on the integrated GPU (default when built with SYCL). |
 | `--cpu` | off | Decode on the CPU only. |
-| `--ngram-table FILE` | auto-detected | Qwen4 only: read the n-gram table from `FILE`. |
+| `--ngram-table FILE` | auto-detected | Qwen4 only: read the standalone `BF16` n-gram table from `FILE`. |
 | `--steer FILE` | none | Load an activation steering vector (GGUF control vector or raw `SLVS` f32 file). |
 | `--steer-scale F` | `0` | Default steering strength (`-100` to `100`). Requests can override with `steer_scale`. |
 | `--steer-mode M` | `add` | Steering mode: `add` or `project`. |

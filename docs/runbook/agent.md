@@ -5,8 +5,8 @@
 ## Quick start
 
 ```sh
-build/sluice-download qwen4-ud-iq4xs
-build/sluice-server qwen4-ud-iq4xs --unix
+build/sluice-download qwen4-xe2-q4-d8
+build/sluice-server qwen4-xe2-q4-d8 --unix
 build/sluice-agent
 ```
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — `.sluice` v1 and `XE2_*` only
+
+sluice now runs only the native `.sluice` v1 container format with Xe2-native quantized weights (`XE2_Q8`, `XE2_Q4`, `XE2_Q3`, `XE2_Q2`), `Q8_0` activations, unquantized floats (`F32`, `F16`, `BF16`), and a standalone `BF16` n-gram table (`--ngram-table`).
+
+### Changed
+
+- **GSQ v2 2's-complement grids for `XE2_*`:** Aligned all four Xe2 quantization formats to full 2's-complement signed integer ranges with one FP16 scale per 32 weights and `Q8_0` activations: `XE2_Q8` (`[-128..+127]`), `XE2_Q4` (`[-8..+7]`), `XE2_Q3` (`[-4..+3]`), and `XE2_Q2` (`[-2, -1, 0, +1]`). Updated CPU dot products, GPU unpackers, and boundary-value parity tests for `-128` and `u == 0`.
+- **Native `.sluice` v1 and standalone `BF16` n-gram table:** `catalog/models.catalog`, `docs/models/supported-files.md`, and CLI messages now target `qwen4-xe2-q4-d8`, `qwen4-xe2-q3l-d8`, `qwen4-xe2-q3m-d4`, and `qwen4-ple-bf16` (with `TODO` download placeholders until artifacts are uploaded to Hugging Face).
+- **NemoChonk wired to `XE2_*`:** The experimental `nemochonk` architecture descriptor, CPU loader, and GPU kernels stay in the tree ready for `.sluice` quantization (`F32`, `F16`, `BF16`, and `XE2_Q8`/`Q4`/`Q3`/`Q2`).
+- **Retired legacy GGUF quantized formats:** Removed legacy GGUF weight and table quantization formats from the CPU quant library, GGUF reader, PLE reader, tables, and SYCL kernels. Legacy quantized GGUF weight tensors are now refused at load time. Superseded GGUF benchmarks are archived in [the December 2026 GGUF-retirement archive](docs/history/2026-12-gguf-retire/results.md).
+- **Retired `qwen35moe` test fixture:** Removed `src/arch_qwen35moe.c`, `profiles/qwen35moe.profile`, and the unused `qwen35moe` forward paths in `model.c` and `gpu_sycl.cpp`, and migrated synthetic, CLI, server, config, preset, and fuzz tests to `qwen4exp`. Kept `src/pretok_qwen35.c`, which Qwen4's pre-tokenizer calls.
+
+### Pending
+
+- Publish the final `.sluice` v1 and `BF16` n-gram table artifacts to Hugging Face, fill in catalog URLs, sizes, and SHA-256 checksums, and replace the v1 calibration numbers in [Results](docs/results.md) with final v2 benchmarks.
+
 ## 0.0.1
 
 The first version. This is a personal experiment: I started sluice to learn C and how large language models work, and AI coding agents wrote the code under my direction, checked by an independent reviewer, logit tests against llama.cpp, and hardware benchmarks on one laptop.
