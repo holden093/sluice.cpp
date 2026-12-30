@@ -114,27 +114,29 @@ Preliminary speed measurements of the native `.sluice` container format (`XE2_Q8
 
 **Important:** These two `.sluice` files are v1 calibration builds used to verify the loader, CPU-versus-GPU parity, and Lunar Lake Arc 140V speeds. Do not treat them as final model quality baselines; updated v2 files are generated separately.
 
-Measured on AC power with batch size 2,048, the same external BF16 n-gram table, greedy sampling, `--warm-tokens 64`, 64 generated tokens, and a 20 GiB memory cap (median and range of 3 alternating runs per model per row; `--cache-mib 12288` for 1.3K to 20K and `10240` for 128.5K). A desktop app was drawing during every run (foreign CPU load 51.8 to 122.4 CPU seconds per minute, 1-minute load 6.61 to 21.09).
+Measured on AC power with batch size 2,048, the same external BF16 n-gram table, greedy sampling, `--warm-tokens 64`, 64 generated tokens, and a 20 GiB memory cap (median and range of 3 alternating runs per model per row; `--cache-mib 12288` for 1.3K to 20K and `10240` for 128.5K). A desktop app was drawing during every run (foreign CPU load 50.3 to 88.3 CPU seconds per minute, 1-minute load 4.54 to 22.23).
 
 | Prompt and drafting | `qwen4_balanced.sluice` (v1) pp / tg (acc) | `qwen4_fast_dense.sluice` (v1) pp / tg (acc) | DASLab `IQ3_S` pp / tg (acc) |
 |---|---|---|---|
-| 1,314 tok, depth-1 draft | 403.2 (371.0–469.5) / 25.84 (25.81–25.94) (72.2%) | 455.6 (370.1–476.8) / 30.63 (29.84–31.91) (85.3%) | 370.7 (350.9–465.0) / 22.23 (22.07–22.42) (77.1%) |
-| 1,314 tok, no draft | 492.7 (490.2–512.8) / 20.59 (20.37–21.56) | 511.9 (511.3–533.0) / 23.13 (23.04–23.61) | 395.0 (182.9–441.6) / 19.43 (18.55–19.65) |
-| 8,192 tok, depth-1 draft | 410.8 (395.7–463.9) / 29.42 (26.88–29.58) (90.9%) | 480.9 (358.7–499.1) / 34.08 (33.97–35.09) (90.9%) | 341.3 (330.8–436.1) / 23.31 (20.78–25.71) (90.9%) |
-| 8,192 tok, no draft | 469.2 (419.4–478.0) / 16.12 (12.69–21.93) | 524.1 (459.3–537.7) / 24.12 (22.43–24.77) | 466.0 (396.4–502.6) / 20.48 (18.18–20.56) |
-| 20,000 tok, depth-1 draft | 407.3 (402.2–407.7) / 25.86 (24.62–26.70) (70.3%) | 509.0 (435.1–510.8) / 31.63 (28.11–32.35) (72.2%) | 420.1 (406.4–469.3) / 21.89 (21.00–23.28) (70.3%) |
-| 128,559 tok, depth-1 draft | 422.2 (403.4–433.6) / 24.64 (23.28–25.81) (100.0%) | 413.1 (404.2–451.3) / 29.64 (27.13–29.66) (100.0%) | 398.3 (387.2–412.9) / 22.22 (22.12–23.62) (100.0%) |
+| 1,314 tok, depth-1 draft | 534.2 (530.0–550.6) / 27.45 (27.18–27.92) (72.2%) | 542.9 (500.3–556.6) / 33.64 (33.23–33.78) (80.0%) | 426.8 (403.1–436.6) / 21.09 (19.83–22.08) (77.1%) |
+| 1,314 tok, no draft | 551.5 (549.0–573.9) / 23.14 (22.83–23.22) | 558.8 (551.7–577.0) / 26.46 (26.43–26.63) | 448.9 (435.3–456.9) / 18.46 (18.28–18.94) |
+| 8,192 tok, depth-1 draft | 518.0 (512.9–550.6) / 32.26 (31.82–32.56) (90.9%) | 539.4 (465.0–563.1) / 38.81 (32.84–40.07) (96.9%) | 494.4 (349.0–495.4) / 25.78 (25.00–26.33) (90.9%) |
+| 8,192 tok, no draft | 577.3 (530.6–580.4) / 23.33 (22.90–23.34) | 588.5 (554.6–589.0) / 26.64 (26.16–27.14) | 446.0 (445.3–494.7) / 20.05 (19.69–20.41) |
+| 20,000 tok, depth-1 draft | 539.7 (501.3–564.0) / 27.47 (26.25–27.55) (63.2%) | 558.2 (524.8–569.0) / 35.97 (35.12–36.21) (82.4%) | 412.3 (406.7–456.1) / 21.60 (21.47–23.21) (70.3%) |
+| 128,559 tok, depth-1 draft | 502.8 (492.8–509.6) / 27.26 (26.93–27.96) (100.0%) | 499.5 (487.3–512.6) / 32.22 (31.72–32.25) (100.0%) | 425.7 (408.2–426.8) / 24.93 (24.30–25.16) (100.0%) |
 
-Per-stage GPU profile at 1,314 tokens (no draft, 32 generated tokens, desktop drawing 60.8 to 61.9 CPU s/min):
+Before the tuned Xe2 dense layouts, pre-decoded dense prefill kernels, fused input packing / `silu`+quantize+pack, and fused mixed-type expert launches, 128,559-token medians were 422.2 / 24.64 (`qwen4_balanced.sluice`) and 413.1 / 29.64 (`qwen4_fast_dense.sluice`), and 1,314-token depth-1 medians were 403.2 / 25.84 and 455.6 / 30.63. Raising `--cache-mib` to `14336` on `qwen4_fast_dense.sluice` locked all `13.48 GiB` of routed experts in RAM with zero evictions, yet the short 64-token generation still measured `538.3 / 32.59` (depth-1) and `569.9 / 26.29` (no draft) — matching `--cache-mib 12288` — because both runs hit the same `98.5%` cold-expert hit rate (`0.35 GiB`, `4.1 ms/tok` I/O) on experts not visited during the prompt.
 
-| Stage | `qwen4_balanced.sluice` | `qwen4_fast_dense.sluice` | DASLab `IQ3_S` |
+Per-stage GPU profile at 1,314 tokens (no draft, `--warm-tokens 64`, 32 generated tokens; desktop drawing 65.3 to 115.6 CPU s/min; `moe_handoff` in the decode block includes cold reads from the 64 warm-up tokens):
+
+| Stage | `qwen4_balanced.sluice` | `qwen4_fast_dense.sluice` | DASLab `IQ3_S` (earlier run) |
 |---|---|---|---|
-| Prefill `moe_experts.gate_up` / `down` | 0.314 s / 0.229 s | 0.299 s / 0.223 s | 0.462 s / 0.254 s |
-| Prefill `deltanet.wqkv` / `wqkv_gate` | 0.119 s / 0.063 s | 0.120 s / 0.064 s | 0.169 s / 0.090 s |
-| Prefill `hc_mix.down` / `moe_handoff` | 0.140 s / 0.006 s | 0.119 s / 0.144 s | 0.069 s / 0.275 s |
-| Decode `moe_experts.gate_up` / `down` | 2.459 / 1.366 ms/tok | 2.388 / 1.282 ms/tok | 3.753 / 1.841 ms/tok |
-| Decode `deltanet.wqkv` / `wqkv_gate` | 1.204 / 0.646 ms/tok | 1.129 / 0.645 ms/tok | 2.096 / 0.985 ms/tok |
-| Decode `output` / `moe_handoff` | 1.978 / 21.122 ms/tok | 1.036 / 19.300 ms/tok | 1.730 / 18.294 ms/tok |
+| Prefill `moe_experts.gate_up` / `silu_quant_pack` / `down` | 0.309 / 0.042 / 0.227 s | 0.309 / 0.043 / 0.222 s | 0.462 / 0.040 (unfused) / 0.254 s |
+| Prefill `deltanet.wqkv` / `ssm_out` / `attn_out` | 0.098 / 0.053 / 0.028 s | 0.096 / 0.057 / 0.028 s | 0.169 / 0.099 / 0.043 s |
+| Prefill `hc_mix.down` / `hc_mix.up` | 0.064 / 0.105 s | 0.067 / 0.107 s | 0.069 / 0.112 s |
+| Decode `moe_experts.gate_up` / `down` | 2.585 / 1.363 ms/tok | 2.364 / 1.344 ms/tok | 3.753 / 1.841 ms/tok |
+| Decode `deltanet.wqkv` / `ssm_out` / `attn_out` | 1.376 / 1.068 / 0.497 ms/tok | 1.188 / 0.963 / 0.421 ms/tok | 2.096 / 1.040 / 0.384 ms/tok |
+| Decode `hc_mix.down` / `output` / `moe_handoff` | 1.046 / 1.899 / 20.979 ms/tok | 1.025 / 1.030 / 19.385 ms/tok | 1.382 / 1.730 / 18.294 ms/tok |
 
 ## Detailed archive
 

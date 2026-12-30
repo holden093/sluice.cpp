@@ -566,6 +566,11 @@ if(SLUICE_SYCL)
     # a packed input used after the next stage's pack is an error: the run must end with the lifetime message (removing the generation check in bf16_pk_check fails this test)
     add_test(NAME sycl_pack_stale COMMAND test_sycl_pack stale)
     set_tests_properties(sycl_pack_stale PROPERTIES PASS_REGULAR_EXPRESSION "is used in stage" SKIP_REGULAR_EXPRESSION "no Level Zero GPU .*: skipped" RESOURCE_LOCK model)
+    add_executable(test_sycl_sluice_e2e tests/test_sycl_sluice_e2e.cpp)
+    target_compile_options(test_sycl_sluice_e2e PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+    target_link_libraries(test_sycl_sluice_e2e PRIVATE sluicecore)
+    add_test(NAME sycl_sluice_e2e COMMAND test_sycl_sluice_e2e)
+    set_tests_properties(sycl_sluice_e2e PROPERTIES RESOURCE_LOCK model SKIP_RETURN_CODE 77 TIMEOUT 60)
     # Y1: SYCL kernels against the CPU on real weights. -fp-model=precise keeps the host reference division exact.
     if(SLUICE_TEST_MODEL)
         # Q4.10k-b: the format-generic routed-expert kernel on real expert tensors (tests/test_sycl_moegen.cpp).

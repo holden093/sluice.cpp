@@ -124,7 +124,13 @@ With the GPU backend the head runs on the device (the load prints `gpu         M
 
 ## Packed block inputs and fused expert input (Q4.10k-d-draft, `SLUICE_PACK_ONCE=1`)
 
-With the switch (off by default) a Qwen4 prompt batch of 64 tokens or more packs each block's BF16 input once (`pack_in` after `block_in`: DeltaNet, attention and the MoE block), runs alpha and beta as one launch (`mm_pair`), and `q4_moe` makes the down matrix's quantized and packed input in one launch (`sk_ew_quant_pack`) unless the `ffn_hidden` tap is on. Stage lifetimes and what was checked: [sycl-kernels](sycl-kernels.md#packed-inputs-q410k-d-draft).
+With the switch (off by default for GGUF) a Qwen4 prompt batch of 64 tokens or more packs each block's BF16 input once (`pack_in` after `block_in`: DeltaNet, attention and the MoE block), runs alpha and beta as one launch (`mm_pair`), and `q4_moe` makes the down matrix's quantized and packed input in one launch (`sk_ew_quant_pack`) unless the `ffn_hidden` tap is on. Stage lifetimes and what was checked: [sycl-kernels](sycl-kernels.md#packed-inputs-q410k-d-draft).
+
+For `.sluice` `XE2_*` models, the equivalent `Q8_0` optimizations are **on by default** (disable with `SLUICE_XE2_NO_FUSE=1`):
+
+- `pack_in` stages the block's `Q8_0` input once (`sk_xe2_pack_stage`) whenever two or more `XE2_*` matrices in the block share the same `n_in` at `n >= 64` (separate scratch from routed experts, so `gate_shexp` and `up_shexp` safely reuse it after `experts_gate_up`).
+- `q4_moe` skips the duplicate `quant(l->type_up, x, ...)` when `block_in` already produced `Q8_0` and passes `in.q8` / `in.d8` straight to `experts_gate_up`.
+- For `XE2_*` routed experts' down projection (unless `ffn_hidden` is tapped), `q4_moe` runs `sk_xe2_ew_quant_pack` + `sk_xe2_mm_experts_pk` (fusing `silu(gate) * up -> Q8_0 quant -> VNNI pack` on batch tiles, or `sk_ew_quant(1, ...)` on few-member tiles).
 
 ## Memory: map_shared and imports
 
