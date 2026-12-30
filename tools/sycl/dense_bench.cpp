@@ -106,8 +106,8 @@ int main(int argc, char **argv) {
                 float *d = (float *)sy_alloc_shared((size_t)n * (n_in / 32) * 4 + 64);
                 unsigned seed = 5;
                 for (size_t k = 0; k < (size_t)n * n_in; k++) x[k] = ((float)rand_r(&seed) / (float)RAND_MAX - 0.5f) * 3.0f;
-                if (t->type == T_Q8_0) sk_quant_q8_0(x, q, d, n * n_in);
-                else if (t->type != T_BF16) sk_quant_q8_k(x, q, d, n * n_in);
+                if (gguf_is_xe2(t->type)) sk_quant_q8_0(x, q, d, n * n_in);
+                else if (t->type != T_BF16 && t->type != T_F32) continue;
                 sk_wait();
                 const auto res = [&](const char *path, double us) {
                     printf("RES role=%s type=%s shape=%dx%d n=%d path=%s us=%.1f\n", role, type_name(t->type), n_rows, n_in, n, path, us);
@@ -115,7 +115,7 @@ int main(int argc, char **argv) {
                 };
                 res("cur", time_us([&] { sk_mm(t->type, w, row_bytes, x, q, d, y, n_in, n_rows, n); }, reps));
                 if (t->type != T_BF16) res("bf16", time_us([&] { sk_mm(T_BF16, wb, (size_t)n_in * 2, x, nullptr, nullptr, y, n_in, n_rows, n); }, reps));
-                if (variants && t->type != T_BF16)
+                if (variants && t->type != T_BF16 && !gguf_is_xe2(t->type))
                     for (int v = 0; v < sk_mm_variants(t->type); v++) {
                         if (strstr(sk_mm_variant_name(t->type, v), "expert")) continue; // the routed-expert layouts
                         char name[96];

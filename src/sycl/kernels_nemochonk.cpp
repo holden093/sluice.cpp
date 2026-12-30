@@ -91,11 +91,11 @@ inline FF sg_sum(sycl::sub_group sg, FF a) {
     return a;
 }
 
-// ---- quantization helpers (matching src/quant.c & kernels_misc.cpp bit-for-bit) --------------------------------------------
+// ---- quantization helpers (matching src/quant.c & kernels_misc.cpp bit-for-bit; Q8_0 32-element blocks only) ----
 inline int wtype_qmode(uint32_t wtype) {
     if (wtype == 0 || wtype == T_F32 || wtype == T_BF16 || wtype == T_F16) return 0;
-    if (wtype == T_Q8_0 || wtype == T_MXFP4) return 32;
-    return 256;
+    if (wtype == T_Q8_0 || gguf_is_xe2(wtype)) return 32;
+    die("sycl nemochonk: unsupported weight type %u for fused quantization (expected F32/BF16/F16/Q8_0/XE2_*)", wtype);
 }
 
 inline void quant32_block(const float *rb, int8_t *q_out, float *d_out) {
@@ -122,58 +122,16 @@ inline void quant32_sg(sycl::sub_group sg, uint32_t lane, float v0, float v1, in
     if (lane == 0) *d = static_cast<float>(static_cast<sycl::half>(amax / 127.0f));
 }
 
-// v[i] holds element (lane + 16 * i) of the 256-value block.
-inline void quant256_sg(sycl::sub_group sg, uint32_t lane, const float (&v)[16], int8_t *qb, float *d) {
-    float amax = 0.0f;
-    uint32_t idx = 0;
-    for (uint32_t i = 0; i < 16; i++) {
-        const float ax = sycl::fabs(v[i]);
-        if (ax > amax) { amax = ax; idx = lane + 16 * i; }
-    }
-    for (uint32_t m = 8; m >= 1; m >>= 1) {
-        const float oa = sycl::permute_group_by_xor(sg, amax, m);
-        const uint32_t oi = sycl::permute_group_by_xor(sg, idx, m);
-        if (oa > amax || (oa == amax && oi < idx)) { amax = oa; idx = oi; }
-    }
-    if (amax == 0.0f) {
-        for (uint32_t i = 0; i < 16; i++) qb[lane + 16 * i] = 0;
-        if (lane == 0) *d = 0.0f;
-        return;
-    }
-    float vi = 0.0f;
-    for (uint32_t i = 0; i < 16; i++)
-        if (idx % 16 == lane && idx / 16 == i) vi = v[i];
-    vi = sycl::reduce_over_group(sg, (idx % 16 == lane) ? vi : 0.0f, sycl::plus<float>());
-    const float iscale = -127.0f / vi;
-    for (uint32_t i = 0; i < 16; i++) {
-        const int qi = static_cast<int>(sycl::rint(iscale * v[i]));
-        qb[lane + 16 * i] = static_cast<int8_t>(qi < 127 ? qi : 127);
-    }
-    if (lane == 0) *d = 1.0f / iscale;
-}
-
 template <int QK>
 inline void rowbuf_quant(sycl::nd_item<1> it, uint32_t t, uint32_t r, uint32_t dim, const float *rowbuf, int8_t *q, float *dq) {
+    static_assert(QK == 0 || QK == 32, "only Q8_0 (32-element) fused quant is supported");
     constexpr int WG = 256;
-    constexpr int NSG = WG / 16;
     if constexpr (QK == 32) {
         it.barrier(sycl::access::fence_space::local_space);
         const uint32_t nblk = dim / 32;
         const size_t qo = static_cast<size_t>(r) * dim;
         for (uint32_t blk = t; blk < nblk; blk += WG)
             quant32_block(rowbuf + blk * 33, q + qo + blk * 32, dq + static_cast<size_t>(r) * nblk + blk);
-    } else if constexpr (QK == 256) {
-        it.barrier(sycl::access::fence_space::local_space);
-        sycl::sub_group sg = it.get_sub_group();
-        const uint32_t lane = sg.get_local_linear_id(), sgi = sg.get_group_linear_id();
-        const uint32_t nblk = dim / 256;
-        const size_t qo = static_cast<size_t>(r) * dim;
-        for (uint32_t blk = sgi; blk < nblk; blk += NSG) {
-            const float *rb = rowbuf + blk * 256;
-            float vv[16];
-            for (int i = 0; i < 16; i++) vv[i] = rb[lane + 16 * i];
-            quant256_sg(sg, lane, vv, q + qo + blk * 256, dq + static_cast<size_t>(r) * nblk + blk);
-        }
     }
 }
 
@@ -190,7 +148,7 @@ template <int QK>
 void hc_read_norm_launch(const float *streams, const float *w_read, const float *w_norm, float *y, int8_t *q, float *dq,
                          int n, int E, float eps) {
     constexpr int WG = 256, NSG = WG / 16;
-    constexpr size_t RB_LEN = QK == 32 ? (NC_MAX_EMBD + NC_MAX_EMBD / 32) : (QK == 256 ? NC_MAX_EMBD : 1);
+    constexpr size_t RB_LEN = QK == 32 ? (NC_MAX_EMBD + NC_MAX_EMBD / 32) : 1;
     Q().submit([&](sycl::handler &h) {
         sycl::local_accessor<FF, 1> red(sycl::range<1>(NSG), h);
         sycl::local_accessor<float, 1> rowbuf(sycl::range<1>(RB_LEN), h);
@@ -217,7 +175,6 @@ void hc_read_norm_launch(const float *streams, const float *w_read, const float 
                 const float v = (w0 * s0[j] + w1 * s1[j] + w2 * s2[j]) * inv * w_norm[j];
                 yo[j] = v;
                 if constexpr (QK == 32) rowbuf[j / 32 * 33 + j % 32] = v;
-                else if constexpr (QK == 256) rowbuf[j] = v;
             }
             rowbuf_quant<QK>(it, t, r, static_cast<uint32_t>(E), &rowbuf[0], q, dq);
         });
@@ -316,7 +273,7 @@ template <int QK>
 void gdp_gate_norm_launch(const float *attn, const float *z, const float *ssm_norm, float *y, int8_t *q, float *dq,
                           int n, int h, int v, float eps) {
     constexpr int WG = 256, NSG = WG / 16;
-    constexpr size_t RB_LEN = QK == 32 ? (NC_MAX_EMBD + NC_MAX_EMBD / 32) : (QK == 256 ? NC_MAX_EMBD : 1);
+    constexpr size_t RB_LEN = QK == 32 ? (NC_MAX_EMBD + NC_MAX_EMBD / 32) : 1;
     const uint32_t hv = static_cast<uint32_t>(h * v);
     const uint32_t h_u = static_cast<uint32_t>(h), v_u = static_cast<uint32_t>(v);
     if constexpr (QK == 0) {
@@ -396,7 +353,6 @@ void sk_nc_hc_read_norm(uint32_t wtype, const float *streams, const float *w_rea
         sk_guard("dq", dq, static_cast<size_t>(n) * (E / qm) * 4);
     }
     if (qm == 32) hc_read_norm_launch<32>(streams, w_read, w_norm, y, q, dq, n, E, eps);
-    else if (qm == 256) hc_read_norm_launch<256>(streams, w_read, w_norm, y, q, dq, n, E, eps);
     else hc_read_norm_launch<0>(streams, w_read, w_norm, y, nullptr, nullptr, n, E, eps);
 }
 
@@ -437,7 +393,6 @@ void sk_nc_layernorm(uint32_t wtype, const float *x, const float *w, const float
         sk_guard("dq", dq, static_cast<size_t>(n) * (dim / qm) * 4);
     }
     if (qm == 32) layernorm_launch<32>(x, w, b, y, q, dq, n, dim, eps);
-    else if (qm == 256) layernorm_launch<256>(x, w, b, y, q, dq, n, dim, eps);
     else layernorm_launch<0>(x, w, b, y, nullptr, nullptr, n, dim, eps);
 }
 
@@ -461,42 +416,26 @@ void sk_nc_relu_sqr_clamp_quant(uint32_t wtype, const float *x, float *y, int8_t
         sk_nc_relu_sqr_clamp(x, y, n, limit);
         return;
     }
-    if (n % 256 != 0) die("sk_nc_relu_sqr_clamp_quant: n %zu not a multiple of 256", n);
+    if (n % 32 != 0) die("sk_nc_relu_sqr_clamp_quant: n %zu not a multiple of 32", n);
     if (!q || !dq) die("sk_nc_relu_sqr_clamp_quant: null quant output buffer");
     sk_guard("x", x, n * 4);
     if (y) sk_guard("y", y, n * 4);
     sk_guard("q", q, n);
-    sk_guard("dq", dq, (n / static_cast<size_t>(qm)) * 4);
-    if (qm == 32) {
-        const size_t nblk = n / 32;
-        constexpr int RPW = 8;
-        const size_t groups = (nblk + RPW - 1) / RPW;
-        Q().parallel_for(sycl::nd_range<1>(groups * RPW * 16, RPW * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            sycl::sub_group sg = it.get_sub_group();
-            const uint32_t lane = sg.get_local_linear_id();
-            const size_t blk = static_cast<size_t>(it.get_group(0)) * RPW + sg.get_group_linear_id();
-            if (blk >= nblk) return;
-            const size_t off = blk * 32;
-            const float v0 = relu_sqr_clamped(x[off + lane], limit);
-            const float v1 = relu_sqr_clamped(x[off + lane + 16], limit);
-            if (y) { y[off + lane] = v0; y[off + lane + 16] = v1; }
-            quant32_sg(sg, lane, v0, v1, q + off, dq + blk);
-        });
-    } else {
-        const size_t nblk = n / 256;
-        Q().parallel_for(sycl::nd_range<1>(nblk * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            sycl::sub_group sg = it.get_sub_group();
-            const uint32_t lane = sg.get_local_linear_id();
-            const size_t blk = it.get_group(0);
-            const size_t off = blk * 256;
-            float vv[16];
-            for (int i = 0; i < 16; i++) {
-                vv[i] = relu_sqr_clamped(x[off + lane + 16 * i], limit);
-                if (y) y[off + lane + 16 * i] = vv[i];
-            }
-            quant256_sg(sg, lane, vv, q + off, dq + blk);
-        });
-    }
+    sk_guard("dq", dq, (n / 32) * 4);
+    const size_t nblk = n / 32;
+    constexpr int RPW = 8;
+    const size_t groups = (nblk + RPW - 1) / RPW;
+    Q().parallel_for(sycl::nd_range<1>(groups * RPW * 16, RPW * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        sycl::sub_group sg = it.get_sub_group();
+        const uint32_t lane = sg.get_local_linear_id();
+        const size_t blk = static_cast<size_t>(it.get_group(0)) * RPW + sg.get_group_linear_id();
+        if (blk >= nblk) return;
+        const size_t off = blk * 32;
+        const float v0 = relu_sqr_clamped(x[off + lane], limit);
+        const float v1 = relu_sqr_clamped(x[off + lane + 16], limit);
+        if (y) { y[off + lane] = v0; y[off + lane + 16] = v1; }
+        quant32_sg(sg, lane, v0, v1, q + off, dq + blk);
+    });
 }
 
 void sk_nc_route(const float *logits, const float *exp_probs_b, uint32_t *ids, float *weights,
@@ -578,7 +517,6 @@ void sk_nc_combine_norm(uint32_t wtype, const float *exp_out, const float *weigh
         sk_guard("dq", dq, static_cast<size_t>(n) * (d_lat / qm) * 4);
     }
     if (qm == 32) combine_norm_launch<32>(exp_out, weights, norm_w, y, q, dq, n, K, d_lat, eps);
-    else if (qm == 256) combine_norm_launch<256>(exp_out, weights, norm_w, y, q, dq, n, K, d_lat, eps);
     else combine_norm_launch<0>(exp_out, weights, norm_w, y, nullptr, nullptr, n, K, d_lat, eps);
 }
 
@@ -620,7 +558,6 @@ void sk_nc_eh_concat(uint32_t wtype, const float *e, const float *h, const float
         });
     });
     if (qm == 32) sk_quant_q8_0(y, q, dq, n * 2 * E);
-    else if (qm == 256) sk_quant_q8_k(y, q, dq, n * 2 * E);
 }
 
 void sk_nc_gdp_conv_silu_l2(const float *qo, const float *ko, const float *vo, float *conv_state, float *conv_snap,
@@ -808,7 +745,6 @@ void sk_nc_gdp_gate_norm(uint32_t wtype, const float *attn, const float *z, cons
         sk_guard("dq", dq, static_cast<size_t>(n) * (hv / qm) * 4);
     }
     if (qm == 32) gdp_gate_norm_launch<32>(attn, z, ssm_norm, y, q, dq, n, h, v, eps);
-    else if (qm == 256) gdp_gate_norm_launch<256>(attn, z, ssm_norm, y, q, dq, n, h, v, eps);
     else gdp_gate_norm_launch<0>(attn, z, ssm_norm, y, nullptr, nullptr, n, h, v, eps);
 }
 

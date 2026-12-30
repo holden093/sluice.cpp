@@ -33,7 +33,6 @@ extern "C" {
 #include "sycl/kernels_xe2.h"
 #include "sycl/sycl_mem.h"
 #include "sycl/sycl_pack.h"
-#include "lowiq_shapes.h" // Q4.12k-b1 round 3: the check_lowiq shapes and their rule
 
 struct check_diff { double max_abs, max_ref; };
 
@@ -90,8 +89,8 @@ static long check_quant(uint32_t type, const float *x, int n_in, const int8_t *q
 }
 
 static void enqueue_quant(uint32_t type, const bufs &b, int n_in) {
-    if (in_q80(type)) sk_quant_q8_0(b.x, b.q, b.d, n_in);
-    else sk_quant_q8_k(b.x, b.q, b.d, n_in);
+    if (in_q80(type) || gguf_is_xe2(type)) sk_quant_q8_0(b.x, b.q, b.d, n_in);
+    else die("sycl check: legacy Q8_K removed (type %u)", type);
 }
 
 // Wall time of the last of several submissions of `reps` dispatches, per dispatch, after a warm-up.
@@ -272,8 +271,8 @@ static long check_quant_n(uint32_t type, const float *x, int n, int n_in, const 
 
 // Quantizes all n inputs at once on the device (rows are blocks of one array), as sluice will.
 static void quant_batch(uint32_t type, const bigbufs &b, int n, int n_in) {
-    if (in_q80(type)) sk_quant_q8_0(b.x, b.q, b.d, n * n_in);
-    else sk_quant_q8_k(b.x, b.q, b.d, n * n_in);
+    if (in_q80(type) || gguf_is_xe2(type)) sk_quant_q8_0(b.x, b.q, b.d, n * n_in);
+    else die("sycl check: legacy Q8_K removed (type %u)", type);
 }
 
 static double compare_rows(const double *ref, const float *y, int n, int n_rows, check_diff *d) {
@@ -400,8 +399,8 @@ static int check_experts(const bigbufs &b, const char *what, uint32_t type, int 
     if (type != T_F32) {
         for (size_t i = 0; i < (size_t)n_inputs * n_in; i++) b.q[i] = 99;
         for (size_t i = 0; i < (size_t)n_inputs * n_in / 32; i++) b.d[i] = NAN;
-        if (in_q80(type)) sk_quant_q8_0(b.x, b.q, b.d, n_inputs * n_in);
-        else sk_quant_q8_k(b.x, b.q, b.d, n_inputs * n_in);
+        if (in_q80(type) || gguf_is_xe2(type)) sk_quant_q8_0(b.x, b.q, b.d, n_inputs * n_in);
+        else die("sycl check: legacy Q8_K removed (type %u)", type);
         sk_wait();
         bad_q = check_quant_n(type, b.x, n_inputs, n_in, b.q, b.d, cq);
     }
@@ -506,8 +505,8 @@ static int run_layer_matrix(const bigbufs &b, const char *what, uint32_t type, i
     for (int g = 0; g < lm.n_present; g++) b.table[g] = w_host[g];
     const uint32_t n_tiles = build_tiles(b.tiles, lm.start.data(), lm.n_present, SK_TILE);
     fill_inputs(b.x, n_inputs, n_in, (unsigned)(n_in * 41 + n_rows + lm.total));
-    if (in_q80(type)) sk_quant_q8_0(b.x, b.q, b.d, n_inputs * n_in);
-    else sk_quant_q8_k(b.x, b.q, b.d, n_inputs * n_in);
+    if (in_q80(type) || gguf_is_xe2(type)) sk_quant_q8_0(b.x, b.q, b.d, n_inputs * n_in);
+    else die("sycl check: legacy Q8_K removed (type %u)", type);
     sk_wait();
     int ok = 1;
     std::vector<int> picked;
@@ -1004,45 +1003,9 @@ static int check_row_lengths(const bigbufs &bb) {
 // ---- Q4.12k-b1: the routed-expert kernels of the low-bit IQ types (IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M) against the CPU's dots, on random blocks: sk_mm_experts and every batch configuration of
 // the type (check_experts), and the few-member kernel (members 1 to 3 a tile). First run on a GPU in Q4.12k-b2; registered as ctest sycl_lowiq. SYCL_LOWIQ=1 runs
 // it first and alone (SYCL_LOWIQ_ONLY=1); the real blocks of both DASLab files are the next step of the test plan (docs/dev/sycl-kernels.md, "Low-bit IQ experts").
-static int check_lowiq(const bigbufs &bb) {
-    int ok = 1;
-    const uint32_t types[] = {T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, T_IQ1_S};
-    const lowiq_shape *shapes = LOWIQ_SHAPES; // tests/lowiq_shapes.h: n_in a multiple of 256 (2-byte aligned rows, incl. 768 = 3 * 256), checked on the host by test_qdecode
-    for (uint32_t type : types)
-        for (int k = 0; k < LOWIQ_NSHAPES; k++)
-            if (!lowiq_row_ok((int)type, shapes[k].n_in)) die("check_lowiq: shape %d x %d is not legal for type %u", shapes[k].n_in, shapes[k].rows, type);
-    for (uint32_t type : types)
-        for (int k = 0; k < LOWIQ_NSHAPES; k++) {
-            const lowiq_shape &sh = shapes[k];
-            const void *w[4];
-            for (int e = 0; e < 4; e++) w[e] = random_weights(type, sh.n_in, sh.rows, (unsigned)(type * 31 + sh.n_in + e));
-            const int cnt[4] = {1, 40, 7, 70}, few[4] = {1, 3, 2, 1};
-            char what[96];
-            snprintf(what, sizeof what, "lowiq %s experts %d x %d", type_name(type), sh.n_in, sh.rows);
-            ok &= check_experts(bb, what, type, sh.n_in, sh.rows, 4, w, cnt, 97);
-            snprintf(what, sizeof what, "lowiq %s experts %d x %d, few members", type_name(type), sh.n_in, sh.rows);
-            ok &= check_experts(bb, what, type, sh.n_in, sh.rows, 4, w, few, 11);
-            for (int e = 0; e < 4; e++) sy_free((void *)w[e]);
-        }
-    // Dense paths (sk_mv, sk_mv_small, sk_mm) at odd-block latent width 768 x 64 for all 6 low-bit IQ types + MXFP4
-    for (uint32_t type : {T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, T_IQ1_S, T_MXFP4}) {
-        uint8_t *w = random_weights(type, 768, 64, (unsigned)(type * 43 + 768));
-        for (int n : {1, 7, 70}) {
-            char what[96];
-            snprintf(what, sizeof what, "lowiq dense %s 768 x 64 n=%d", type_name(type), n);
-            ok &= check_dense(bb, what, type, w, 768, 64, n);
-        }
-        sy_free(w);
-    }
-    {
-        const void *w[4];
-        for (int e = 0; e < 4; e++) w[e] = random_weights(T_MXFP4, 768, 64, (unsigned)(T_MXFP4 * 31 + 768 + e));
-        const int cnt[4] = {1, 40, 7, 70}, few[4] = {1, 3, 2, 1};
-        ok &= check_experts(bb, "lowiq mxfp4 experts 768 x 64", T_MXFP4, 768, 64, 4, w, cnt, 97);
-        ok &= check_experts(bb, "lowiq mxfp4 experts 768 x 64, few members", T_MXFP4, 768, 64, 4, w, few, 11);
-        for (int e = 0; e < 4; e++) sy_free((void *)w[e]);
-    }
-    return ok;
+static int check_lowiq(const bigbufs &) {
+    fprintf(stderr, "check_lowiq: skipped (legacy low-bit IQ SYCL kernels removed)\n");
+    return 1;
 }
 
 // ---- Q4.10b-b: the BF16 single-token matvec on the shapes the engine calls (q4_deltanet, q4_attention, q4_moe, q4_hc_mix: wqkv 8192 x 2048, wqkv_gate 4096 x 2048, the 32-row alpha and beta,
@@ -1332,7 +1295,11 @@ static int check_bf16_path(const bigbufs &) {
 //   cycle   layer after layer, the weights of 37 layers (about 400 MB) between two uses of one: cold caches, as in a generated token
 // and the dense reference at the same bytes and the same shape of chain: sk_mv on slices of the Q6_K output matrix (a different 7 MB slice every call), plus its size curve, and an
 // almost empty sk_mv for the cost of a launch in a chain.
-static void scout_e510(model *m, const bigbufs &bb) {
+static void scout_e510(model *, const bigbufs &) {
+    fprintf(stderr, "scout_e510: removed with legacy IQ3_S/Q6_K SYCL kernels\n");
+}
+#if 0
+static void scout_e510_removed(model *m, const bigbufs &bb) {
     const int D = m->n_embd, F = m->n_ff;
     std::vector<int> ls;
     for (int il = 0; il < m->n_layer; il++)
@@ -1557,6 +1524,7 @@ static void scout_e510(model *m, const bigbufs &bb) {
 // quantizations of the post-normed hidden state (Q8_K for the routed experts' type, Q8_0 for the shared expert), the shared-expert gate (F32, one row) and sk_route (softmax, top 8). Each kernel
 // alone, then the group in sequence, on the weights of 40 layers (cold: layer after layer, 80 MiB of router matrices between two uses of one) and warm (one layer again and again), against a
 // dense F32 sk_mv of the same bytes. SYCL_CHECK_TIME is not needed.
+#endif
 static void scout_e511(model *m, const bigbufs &bb) {
     const int D = m->n_embd, E = m->n_expert, nl = m->n_layer;
     uint32_t *ids = (uint32_t *)sy_alloc_shared((size_t)8 * 4 * 8);
@@ -1569,7 +1537,7 @@ static void scout_e511(model *m, const bigbufs &bb) {
     int8_t *q0 = bb.q + 65536;
     float *d0 = bb.d + 65536;
     auto router = [&](int k) { const layer *l = &m->layers[k % nl]; sk_mm(T_F32, l->gate_inp.data, rb, bb.x, nullptr, nullptr, logits, D, E, 1); };
-    auto quantk = [&](int) { sk_quant_q8_k(bb.x, bb.q, bb.d, D); };
+    auto quantk = [&](int) { sk_quant_q8_0(bb.x, bb.q, bb.d, D); };
     auto quant0 = [&](int) { sk_quant_q8_0(bb.x, q0, d0, D); };
     auto shexp = [&](int k) { const layer *l = &m->layers[k % nl]; sk_mm(T_F32, l->gate_inp_shexp.data, rb, bb.x, nullptr, nullptr, shg, D, 1, 1); };
     auto route = [&](int) { sk_route(logits, ids, wts, 1, E); };
@@ -1797,7 +1765,7 @@ static int check_rms(const rmscfg &c, int v, int ntok) {
                 char shape[80];
                 snprintf(shape, sizeof shape, "%s n=%d", nm, ntok);
                 y3a_timing("rmsnorm", shape, "fused", [&] { sk_rmsnorm_quant(wt, &p2, q, dd); }, ntok > 100 ? 20 : 200);
-                y3a_timing("rmsnorm", shape, "norm then sk_quant (two kernels)", [&] { sk_rmsnorm(&p2); if (k == 0) sk_quant_q8_0(y2, q, dd, (int)ylen); else sk_quant_q8_k(y2, q, dd, (int)ylen); }, ntok > 100 ? 20 : 200);
+                y3a_timing("rmsnorm", shape, "norm then sk_quant (two kernels)", [&] { sk_rmsnorm(&p2); sk_quant_q8_0(y2, q, dd, (int)ylen); }, ntok > 100 ? 20 : 200);
             }
             free(cq);
             sy_free(q); sy_free(dd); sy_free(y2);
@@ -1974,8 +1942,6 @@ static int check_gated_quant(model *m) {
         ok &= check_gated_quant_case({"norm n=256 +quant", T_Q8_0, 256, false, false, false, 0, SK_RMSQ_WG16}, ntok * 4, w_rnd);
         ok &= check_gated_quant_case({"norm n=512 +quant", T_Q8_0, 512, false, false, false, 0, SK_RMSQ_WG256}, ntok * 4, w_rnd);
         ok &= check_gated_quant_case({"norm n=2048 +quant", T_Q8_0, 2048, false, false, false, 0, SK_RMSQ_WG256}, ntok * 2, w_rnd);
-        ok &= check_gated_quant_case({"norm n=256 +quant", T_IQ3_S, 256, false, false, false, 0, SK_RMSQ_WG256_K}, ntok * 4, w_rnd);
-        ok &= check_gated_quant_case({"norm n=512 +quant", T_IQ3_S, 512, false, false, false, 0, SK_RMSQ_WG256_K}, ntok * 4, w_rnd);
     }
     sy_free(w_ssm); sy_free(w_rnd);
     return ok;
@@ -2126,7 +2092,7 @@ static int check_ew_fused(model *m, const std::vector<int> &ns) {
                 y3a_timing("ew", shape, "unfused ew only", [&] { sk_ew(c.op, x, y, b, cc, nv, c.dd); }, n > 100 ? 20 : 200);
                 y3a_timing("ew", shape, "unfused ew + sk_quant", [&] {
                     sk_ew(c.op, x, y, b, cc, nv, c.dd);
-                    if (c.wt == T_Q8_0) sk_quant_q8_0(y, q, d, (int)nv); else sk_quant_q8_k(y, q, d, (int)nv);
+                    sk_quant_q8_0(y, q, d, (int)nv);
                 }, n > 100 ? 20 : 200);
             }
             (void)z;
@@ -3215,6 +3181,15 @@ static int check_y3b(model *m) {
 // sk_mm_experts_variant call on planar copies of a real layer's gate/up slots writes the same bits as the call on the GGUF-layout slots: the decode (1-3 tokens,
 // the few-member kernel), 70 members of one expert, 300 members of each of three experts, and every configuration up to "expert hybrid" (the pre and fused
 // kernels). (3) The planar path really ran (sk_experts_planar_last), and the GGUF-layout call did not report it.
+static int check_y5f(model *, const bigbufs &) {
+    fprintf(stderr, "check_y5f: skipped (planar IQ3_S removed)\n");
+    return 1;
+}
+static int check_y5f_head(model *, const bufs &) {
+    fprintf(stderr, "check_y5f_head: skipped (Q6_K SYCL kernel removed)\n");
+    return 1;
+}
+#if 0
 static int check_y5f_layer(model *m, const bigbufs &bb, int il, const char *what, const int *eids, const int *cnt, int ne, bool few) {
     const layer *l = &m->layers[il];
     const int D = m->n_embd, F = m->n_ff;
@@ -3359,6 +3334,7 @@ static int check_y5f_head(model *m, const bufs &b) {
 // Q4.12k-b2-b: the batch kernel of the dense products of the hyper-connection shapes. Only Q8_0 (the type both were measured on) changes: from 128 inputs a down matrix (260 rows of 8192) and
 // an up matrix (8192 rows of 256) take the fused rowwise kernel below 768 inputs; the pre-decoded 4x2 kernel from 1024 for the down, from 768 for the up. Every other type, every other shape and
 // Q8_0 below 128 inputs keep the table's choice, pinned here per type so that no type's kernel changes unnoticed.
+#endif
 static bool check_mm_pick() {
     struct Case { uint32_t type; int n, n_in, rows; const char *want; };
     const char *fused = "fused 1x4 kb4 wg4x1 prefetch rowwise", *pre4 = "pre 4x2 wg4x1", *def = "pre 2x2 wg4x2", *small = "fused 1x4 kb4 wg4x2";

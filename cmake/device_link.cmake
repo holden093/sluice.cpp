@@ -19,9 +19,9 @@ set(SLUICE_DEVICE_PROGRAMS
     sluice_oldcpu sluice_server_oldcpu
     # programs with SYCL sources of their own
     sluice_lp sluice_cpudev sluice_server_cpudev test_engine_points_cpudev
-    test_sycl_mem test_sycl_guard test_sycl_pack test_sycl_moegen test_sycl_kernels test_sycl_gpu test_sycl_bf16 test_sycl_lp test_sycl_lora test_sycl_ple
-    test_sycl_qk test_sycl_hc test_sycl_dense test_sycl_q4layer test_sycl_q4fwd test_sycl_q4snap test_sycl_q4mtp test_sycl_steer test_sycl_nc_kernels test_sycl_nc_fwd test_lowiq_cpu_dev test_sycl_sluice_e2e
-    bf16_bench bf16_own_bench moe_gen_bench dense_bench lp_flash_bench q4_profile
+    test_sycl_mem test_sycl_guard test_sycl_pack test_sycl_kernels test_sycl_gpu test_sycl_bf16 test_sycl_lp test_sycl_lora test_sycl_ple
+    test_sycl_hc test_sycl_dense test_sycl_q4layer test_sycl_q4fwd test_sycl_q4snap test_sycl_q4mtp test_sycl_steer test_sycl_nc_kernels test_sycl_nc_fwd test_sycl_sluice_e2e
+    bf16_bench bf16_own_bench dense_bench lp_flash_bench q4_profile
     # C programs that ask for the GPU (.gpu = 1, Q4_GPU, SLUICE_TEST_POINTS_GPU), and test_q4_loader, whose cases start the GPU runtime
     test_engine_points test_counts test_schedule test_q4_rollback test_draft_limit test_q4_loader)
 set(SLUICE_HOST_PROGRAMS

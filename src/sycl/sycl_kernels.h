@@ -13,15 +13,12 @@
 extern "C" {
 #endif
 
-// Quantizes x (n floats) as the CPU's quant_q8_k (256-value blocks, n % 256 == 0) or quant_q8_0 (32-value blocks,
-// n % 32 == 0): int8 values in q[n] and one float scale per block in d[n / block] (for Q8_0 the float of the f16
-// scale). Bit-exact with src/quant.c (the CPU's Q8_K bsums are not produced).
-void sk_quant_q8_k(const float *x, int8_t *q, float *d, int n);
+// Quantizes x (n floats) as the CPU's quant_q8_0 (32-value blocks, n % 32 == 0): int8 values in q[n] and one float scale per block
+// in d[n / 32] (the float of the f16 scale). Bit-exact with src/quant.c.
 void sk_quant_q8_0(const float *x, int8_t *q, float *d, int n);
 
-// y[r] = dot(weight row r, input) for n_rows rows of a weight tensor of `type` (gguf type), rows row_bytes apart,
-// n_in values each. T_F32 reads the float input x; T_Q8_0 reads Q8_0 input (q, d), T_IQ3_S, T_IQ4_XS and T_Q6_K
-// read Q8_K input, as do T_Q4_K and T_Q5_K (Q4.8). T_BF16 reads the float input x and rounds it to BF16. Uses the default layout for the type.
+// y[r] = dot(weight row r, input) for n_rows rows of a weight tensor of `type` (T_F32, T_BF16, or T_XE2_*), rows row_bytes apart,
+// n_in values each. T_F32 reads the float input x; T_BF16 reads x and rounds it to BF16; T_XE2_* read Q8_0 input (q, d) via sk_xe2_mv.
 void sk_mv(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows);
 // The same with layout v, 0 <= v < sk_mv_variants(type); the name describes rows per sub-group and sub-group size.
 int sk_mv_variants(uint32_t type);
@@ -29,11 +26,8 @@ const char *sk_mv_variant_name(uint32_t type, int v);
 int sk_mv_default(uint32_t type);
 void sk_mv_variant(uint32_t type, int v, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows);
 
-// Batch products (Y2). Weights as above (rows row_bytes apart, n_in % 64 == 0; Q8_0 weights need 16-byte aligned rows,
-// F32 weights 16-byte aligned rows). Inputs: n inputs of n_in values, row t at x + t * n_in (F32) or as sk_quant_q8_0 /
-// sk_quant_q8_k wrote them for all n * n_in values at once (q + t * n_in, d + t * n_in / 32 or / 256).
-// Per (row, input, 32-value sub-block) the integer dot is exact; then acc += (d_w * dx) * float(sum * scale): the math of
-// sk_mv, with only the float summation order changed. The int8 products run on joint_matrix 8x16x32.
+// Batch products. Weights as above (rows row_bytes apart, n_in % 64 == 0; F32/BF16 weights 16-byte aligned rows).
+// Inputs: n inputs of n_in values, row t at x + t * n_in (F32/BF16) or as sk_quant_q8_0 wrote them (q + t * n_in, d + t * n_in / 32) for T_XE2_*.
 // The pointers (also the tables below) must be device-readable memory, as for sk_mv.
 //
 // Dense: y[t * n_rows + r] = dot(weight row r, input t) for t < n, r < n_rows.
@@ -44,10 +38,7 @@ void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const
 #define SK_TILE 64
 void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
                    size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride);
-// Two matrices of the routed experts on the same inputs and tiles in one launch (Y5b: gate and up): weights table_a / table_b of types
-// type_a / type_b (rows row_bytes_a / row_bytes_b apart), outputs y_a / y_b; every value equals what two sk_mm_experts calls write. One
-// fused launch (one pack of the inputs) when both are one type and row size and the fused-expert kernel is the pick; else two launches.
-// The inputs must be quantized in a format both types read (the model's gate and up share a type: sluice rejects others at load).
+// Two matrices of the routed experts on the same inputs and tiles (gate and up): dispatches to sk_xe2_mm_experts2 for T_XE2_*.
 void sk_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *table_a, const void *const *table_b, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx,
                     const uint32_t *out_idx, size_t row_bytes_a, size_t row_bytes_b, const float *x, const int8_t *q, const float *d, float *y_a, float *y_b, int n_in, int n_rows, int y_stride);
 // The same with a chosen kernel configuration v, 0 <= v < sk_mm_variants(type) (the name lists the design and tile shape);
@@ -65,16 +56,6 @@ void sk_mm_experts_variant(uint32_t type, int v, const void *const *table, const
 #define SK_EXP_MV_TILES 24
 enum { SK_EXP_NONE = 0, SK_EXP_MM, SK_EXP_MV };
 int sk_experts_last(void);
-// Y5f planar IQ3_S routed-expert rows. OR-ed into the type argument of sk_mm_experts / sk_mm_experts2 / sk_mm_experts_variant (T_IQ3_S only), SK_PLANAR says the
-// weight rows are in the planar layout of sk_iq3s_repack. Each row is cut into chunks of 512 values (two 110-byte GGUF blocks = 220 bytes, so n_in % 512 == 0 and every chunk
-// starts on a word); a chunk holds its own streams in this order: qs (2 x 64 bytes), qh (2 x 8), signs (2 x 32), scales (2 x 4), d (2 x 2), each in block order: the same bytes, so a slot and its size
-// do not change. A sub-block sb is found from its chunk (sb / 16) alone, not from the row length. Every value the kernels decode is the same as from the GGUF layout, so the outputs are bit-identical; the loads are aligned 32-bit ones.
-#define SK_PLANAR 0x100u
-// Rewrites `rows` rows of IQ3_S weights (n_in values each, n_in % 512 == 0) from the GGUF layout to the planar one, in place; sk_iq3s_unpack is the exact inverse.
-void sk_iq3s_repack(uint8_t *data, size_t rows, uint32_t n_in);
-void sk_iq3s_unpack(uint8_t *data, size_t rows, uint32_t n_in);
-// 1 if the last expert call (sk_experts_last) read planar rows.
-int sk_experts_planar_last(void);
 // Test hook: 0 makes sk_mm_experts / sk_mm_experts2 always launch the joint_matrix kernels (as SK_EXP_NOMV=1 does), 1 allows the few-member kernel again.
 void sk_experts_allow_mv(int on);
 // 1 when sk_mm_experts would take the few-member kernel for these tiles (a decode step's small calls; tiles host-readable).
@@ -128,10 +109,9 @@ void sk_fp_selftest(const float *a, const float *b, float *div, float *sq, float
 // products between them are sk_mm. A token's residual is hc streams of D floats, [n][hc][D]. Checked by tests/test_sycl_hc.cpp.
 // y = rms_norm(x) * w per stream: the weight is w + s * D for stream s ([hc][D]). One sk_rmsnorm launch a stream (the unfused chain; sk_hc_norm_one below is the one-launch kernel).
 void sk_hc_norm(const float *x, float *y, const float *w, int n, int hc, int D, float eps);
-// Q4.10h-a: the same norm in one launch for all hc streams (sk_hc_norm_one); with the quantization of the rows fused, as sk_rmsnorm_quant makes it (sk_hc_norm_quant: wtype T_Q8_0 or another quantized
-// type, q and d laid out as sk_quant_q8_0 / sk_quant_q8_k make them for rows of hc * D values); and the combine fused in front of the norm of the rows that follow (sk_hc_combine_norm): res[n][hc][D] += block
-// * 2 * sigmoid(inject) in place for all n rows (as sk_hc_combine), then y[n - crop][hc][D] = norm of the rows from `crop` on (the rows before it are combined only), y quantized into q and d when
-// wtype is not 0. The norm is bit-equal to sk_hc_norm's. In place on res; inject [n][hc], block [n][D].
+// The same norm in one launch for all hc streams (sk_hc_norm_one); with Q8_0 quantization of the rows fused (sk_hc_norm_quant: q and d laid out as sk_quant_q8_0 makes them for rows
+// of hc * D values); and the combine fused in front of the norm of the rows that follow (sk_hc_combine_norm): res[n][hc][D] += block * 2 * sigmoid(inject) in place for all n rows
+// (as sk_hc_combine), then y[n - crop][hc][D] = norm of the rows from `crop` on (the rows before it are combined only), y quantized into Q8_0 q and d when wtype is not 0.
 void sk_hc_norm_one(const float *x, float *y, const float *w, int n, int hc, int D, float eps);
 void sk_hc_norm_quant(uint32_t wtype, const float *x, float *y, const float *w, int n, int hc, int D, float eps, int8_t *q, float *d);
 void sk_hc_norm_quant_sc(uint32_t wtype, const float *x, const float *w, int n, int hc, int D, float eps, int8_t *q, float *d, float *sc);
@@ -180,11 +160,11 @@ int sk_rmsnorm_variants(void);
 const char *sk_rmsnorm_variant_name(int v);
 int sk_rmsnorm_default(void);
 void sk_rmsnorm_variant(int v, const sk_rms *p);
-// The same, and the rows of y are quantized as sk_quant_q8_0 (wtype T_Q8_0) or sk_quant_q8_k (any other quantized weight type):
-// q[row * n + i], d[row * n / block + b]. y must be contiguous rows (y_outer == n, inner 1), n % block == 0. y is written too.
+// The same, and the rows of y are quantized as sk_quant_q8_0 (32-element blocks):
+// q[row * n + i], d[row * n / 32 + b]. y must be contiguous rows (y_outer == n, inner 1), n % 32 == 0. y is written too.
 void sk_rmsnorm_quant(uint32_t wtype, const sk_rms *p, int8_t *q, float *d);
 // The kernel sk_rmsnorm_quant launches for these arguments (one rule; it launches exactly this), and the kernel its launch switch called last (set in each launcher).
-enum { SK_RMSQ_ROW128 = 1, SK_RMSQ_WG16, SK_RMSQ_WG256, SK_RMSQ_WG256_K };
+enum { SK_RMSQ_ROW128 = 1, SK_RMSQ_WG16, SK_RMSQ_WG256 };
 int sk_rmsnorm_quant_pick(uint32_t wtype, const sk_rms *p, const int8_t *q, const float *d);
 int sk_rmsnorm_quant_last(void);
 
@@ -203,7 +183,7 @@ void sk_ew_ssm_gate(float *beta, const float *alpha, float *gamma, const float *
 // Tests only (SLUICE_TEST_Q4_DELAY_ITERS): a kernel of one work-item that spins for `iters` iterations reading *word, so that the kernels enqueued after it start late. It writes *word only when the
 // spin's wrapped sum equals 12345678, which practically never happens.
 void sk_test_spin(int *word, int iters);
-// ew op 0 or 1 followed by quantization of the result as sk_quant_*(wtype): only q and d are written (n % block == 0).
+// ew op 0 or 1 followed by Q8_0 quantization (32-element blocks): only q and d are written (n % 32 == 0).
 void sk_ew_quant(int op, uint32_t wtype, const float *x, const float *b, int8_t *q, float *d, size_t n, int dd);
 
 // DeltaNet conv of attn_linear (conv_task, then vec_silu): row = [state (K - 1) | qkv[t][ch]], out[t][ch] = silu(sum_i row[t + i] * w[ch][i]),

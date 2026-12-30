@@ -27,7 +27,7 @@ namespace {
 inline sycl::queue &Q() { return sk_queue(); }
 
 static inline bool is_q80_wtype(uint32_t wtype) {
-    return wtype == T_Q8_0 || wtype == T_MXFP4 || gguf_is_xe2(wtype);
+    return wtype == T_Q8_0 || gguf_is_xe2(wtype);
 }
 
 inline float bits_f(uint32_t u) { return sycl::bit_cast<float>(u); }
@@ -96,7 +96,7 @@ inline FF sg_sum(sycl::sub_group sg, FF a, bool comp) {
     return a;
 }
 
-// ---- quantization of 32 / 256 values held in a sub-group (as sk_quant_q8_0 / sk_quant_q8_k) --------------------------------
+// ---- quantization of 32 values held in a sub-group (as sk_quant_q8_0) --------------------------------
 inline void quant32(sycl::sub_group sg, uint32_t lane, float v0, float v1, int8_t *qb, float *d) {
     const float amax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
     const float mul = amax != 0.0f ? 127.0f / amax : 0.0f;
@@ -104,36 +104,6 @@ inline void quant32(sycl::sub_group sg, uint32_t lane, float v0, float v1, int8_
     qb[lane] = static_cast<int8_t>(sycl::clamp(a0, -128.0f, 127.0f));
     qb[lane + 16] = static_cast<int8_t>(sycl::clamp(a1, -128.0f, 127.0f));
     if (lane == 0) *d = static_cast<float>(static_cast<sycl::half>(amax / 127.0f));
-}
-// v[i] is value lane + 16 * i of the block.
-inline void quant256(sycl::sub_group sg, uint32_t lane, const float (&v)[16], int8_t *qb, float *d) {
-    float amax = 0.0f;
-    uint32_t idx = 0;
-    for (uint32_t i = 0; i < 16; i++) {
-        const float ax = sycl::fabs(v[i]);
-        if (ax > amax) { amax = ax; idx = lane + 16 * i; }
-    }
-    for (uint32_t m = 8; m >= 1; m >>= 1) {
-        const float oa = sycl::permute_group_by_xor(sg, amax, m);
-        const uint32_t oi = sycl::permute_group_by_xor(sg, idx, m);
-        if (oa > amax || (oa == amax && oi < idx)) { amax = oa; idx = oi; }
-    }
-    if (amax == 0.0f) {
-        for (uint32_t i = 0; i < 16; i++) qb[lane + 16 * i] = 0;
-        if (lane == 0) *d = 0.0f;
-        return;
-    }
-    // the value at idx, from the lane that holds it
-    float vi = 0.0f;
-    for (uint32_t i = 0; i < 16; i++)
-        if (idx % 16 == lane && idx / 16 == i) vi = v[i];
-    vi = sycl::reduce_over_group(sg, (idx % 16 == lane) ? vi : 0.0f, sycl::plus<float>());
-    const float iscale = -127.0f / vi;
-    for (uint32_t i = 0; i < 16; i++) {
-        const int q = static_cast<int>(sycl::rint(iscale * v[i]));
-        qb[lane + 16 * i] = static_cast<int8_t>(q < 127 ? q : 127);
-    }
-    if (lane == 0) *d = 1.0f / iscale;
 }
 
 // ==== rmsnorm ================================================================================================================
@@ -159,16 +129,16 @@ struct RmsArgs {
 };
 
 // One work-group of WG threads per row. VW values per access (1 or 4). Values of up to KMAX groups per thread stay in registers between the two passes.
-// QK 32 / 256 fuses the quantization of the row into the kernel (the row goes through local memory).
+// QK 32 fuses Q8_0 quantization of the row into the kernel (the row goes through local memory).
 template <int WG, int VW, bool COMP, int QK, int KM = 0, int HC = 0, bool WRITE_Y = true> void rms_wg(const RmsArgs &a) {
+    static_assert(QK == 0 || QK == 32, "only Q8_0 (32-element) fused quant is supported");
     if constexpr (QK == 32 && WG == 16) rmsq_last = SK_RMSQ_WG16;
     else if constexpr (QK == 32 && WG == 256) rmsq_last = SK_RMSQ_WG256;
-    else if constexpr (QK == 256 && WG == 256) rmsq_last = SK_RMSQ_WG256_K;
     constexpr int KMAX = KM ? KM : (2048 / (WG * VW) > 0 ? 2048 / (WG * VW) : 1);
     constexpr int NSG = WG / 16;
     Q().submit([&](sycl::handler &h) {
         sycl::local_accessor<FF, 1> red(sycl::range<1>(NSG), h);
-        sycl::local_accessor<float, 1> rowbuf(sycl::range<1>(QK == 32 ? 2048 + 64 : (QK ? 2048 : 1)), h);
+        sycl::local_accessor<float, 1> rowbuf(sycl::range<1>(QK == 32 ? 2048 + 64 : 1), h);
         const RmsArgs c = a;
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(c.rows) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             sycl::sub_group sg = it.get_sub_group();
@@ -299,17 +269,6 @@ template <int WG, int VW, bool COMP, int QK, int KM = 0, int HC = 0, bool WRITE_
                     uint32_t *qw = reinterpret_cast<uint32_t *>(c.q + qo + blk * 32);
                     for (int i = 0; i < 8; i++) qw[i] = words[i];
                     c.dq[static_cast<size_t>(r) * nblk + blk] = static_cast<float>(static_cast<sycl::half>(amax / 127.0f));
-                }
-            } else if constexpr (QK == 256) {
-                it.barrier(sycl::access::fence_space::local_space);
-                const uint32_t lane = sg.get_local_linear_id(), sgi = sg.get_group_linear_id();
-                const uint32_t nblk = c.n / 256;
-                const size_t qo = static_cast<size_t>(r) * c.n;
-                for (uint32_t blk = sgi; blk < nblk; blk += NSG) {
-                    const float *rb = &rowbuf[0] + blk * 256;
-                    float vv[16];
-                    for (int i = 0; i < 16; i++) vv[i] = rb[lane + 16 * i];
-                    quant256(sg, lane, vv, c.q + qo + blk * 256, c.dq + static_cast<size_t>(r) * nblk + blk);
                 }
             }
         });
@@ -491,7 +450,7 @@ void rms_guard(const RmsArgs &a) {
     if (a.add) sk_guard("add", a.add, xn), sk_guard("sum", a.sum, xn);
     if (a.mul) sk_guard("mul", a.mul, yn);
     if (a.cb) sk_guard("block", a.cb, static_cast<size_t>(a.rows / hc) * a.n * 4), sk_guard("inject", a.ci, static_cast<size_t>(a.rows) * 4);
-    if (a.q) sk_guard("q", a.q, static_cast<size_t>(a.rows) * a.n), sk_guard("d", a.dq, static_cast<size_t>(a.rows) * a.n / 256 * 4);
+    if (a.q) sk_guard("q", a.q, static_cast<size_t>(a.rows) * a.n), sk_guard("d", a.dq, static_cast<size_t>(a.rows) * a.n / 32 * 4);
 }
 
 bool aligned16(const void *p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; }
@@ -540,22 +499,16 @@ const EwFn ew_fns[2][5] = {{ew_launch<0, 1>, ew_launch<1, 1>, ew_launch<2, 1>, e
                            {ew_launch<0, 4>, ew_launch<1, 4>, ew_launch<2, 4>, ew_launch<3, 4>, ew_launch<4, 4>}};
 const char *const ew_names[2] = {"1 value a thread", "4 values a thread"};
 
-// op 0 or 1 followed by quantization: a sub-group a block.
-template <int OP, int QK> void ew_quant_launch(const float *x, const float *b, int8_t *q, float *dq, size_t n, uint32_t d) {
-    const size_t nb = n / QK, groups = (nb + 3) / 4;
+// op 0 or 1 followed by Q8_0 quantization: a sub-group a 32-element block.
+template <int OP> void ew_quant_launch(const float *x, const float *b, int8_t *q, float *dq, size_t n, uint32_t d) {
+    const size_t nb = n / 32, groups = (nb + 3) / 4;
     Q().parallel_for(sycl::nd_range<1>(groups * 64, 64), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         sycl::sub_group sg = it.get_sub_group();
         const uint32_t lane = sg.get_local_linear_id();
         const size_t blk = static_cast<size_t>(it.get_group(0)) * 4 + sg.get_group_linear_id();
         if (blk >= nb) return;
-        const size_t base = blk * QK;
-        if constexpr (QK == 32) {
-            quant32(sg, lane, ew_one<OP>(x, b, nullptr, base + lane, d), ew_one<OP>(x, b, nullptr, base + lane + 16, d), q + base, dq + blk);
-        } else {
-            float v[16];
-            for (int i = 0; i < 16; i++) v[i] = ew_one<OP>(x, b, nullptr, base + lane + 16 * i, d);
-            quant256(sg, lane, v, q + base, dq + blk);
-        }
+        const size_t base = blk * 32;
+        quant32(sg, lane, ew_one<OP>(x, b, nullptr, base + lane, d), ew_one<OP>(x, b, nullptr, base + lane + 16, d), q + base, dq + blk);
     });
 }
 
@@ -1351,25 +1304,24 @@ void sk_rmsnorm(const sk_rms *p) {
 }
 
 // The kernel sk_rmsnorm_quant launches, from the one rule here (tests call it and read sk_rmsnorm_quant_last): Q8_0 rows of 128 values with no residual add, x == the row
-// stride, all pointers 16-byte aligned (the DeltaNet gated norm, in place): rms_row128_q8; other Q8_0 rows of up to 256 values: rms_wg<16>; longer Q8_0 rows: 256 threads;
-// Q8_K rows: 256 threads.
+// stride, all pointers 16-byte aligned (the DeltaNet gated norm, in place): rms_row128_q8; other Q8_0 rows of up to 256 values: rms_wg<16>; longer Q8_0 rows: 256 threads.
 int sk_rmsnorm_quant_pick(uint32_t wtype, const sk_rms *p, const int8_t *q, const float *d) {
+    if (!is_q80_wtype(wtype)) die("sycl kernels: rmsnorm_quant only supports Q8_0/XE2 weight types (got %u)", wtype);
     const RmsArgs a = rms_args(p);
-    if (is_q80_wtype(wtype) && a.n == 128 && a.x_outer == 128 && !a.add && rms_can_vec(a) && aligned16(q) && aligned16(d)) return SK_RMSQ_ROW128;
-    if (is_q80_wtype(wtype)) return a.n <= 256 ? SK_RMSQ_WG16 : SK_RMSQ_WG256;
-    return SK_RMSQ_WG256_K;
+    if (a.n == 128 && a.x_outer == 128 && !a.add && rms_can_vec(a) && aligned16(q) && aligned16(d)) return SK_RMSQ_ROW128;
+    return a.n <= 256 ? SK_RMSQ_WG16 : SK_RMSQ_WG256;
 }
 
 int sk_rmsnorm_quant_last(void) { return rmsq_last; }
 
 void sk_rmsnorm_quant(uint32_t wtype, const sk_rms *p, int8_t *q, float *d) {
     sk_enter("sk_rmsnorm_quant");
+    if (!is_q80_wtype(wtype)) die("sycl kernels: rmsnorm_quant only supports Q8_0/XE2 weight types (got %u)", wtype);
     RmsArgs a = rms_args(p);
     a.q = q;
     a.dq = d;
-    const int qk = is_q80_wtype(wtype) ? 32 : 256;
     if (a.rows == 0) return;
-    if (a.n % qk != 0 || a.n > 2048 || a.inner != 1 || a.y_outer != a.n) die("sycl kernels: rmsnorm_quant of rows of %u values (y_outer %u, inner %u)", a.n, a.y_outer, a.inner);
+    if (a.n % 32 != 0 || a.n > 2048 || a.inner != 1 || a.y_outer != a.n) die("sycl kernels: rmsnorm_quant of rows of %u values (y_outer %u, inner %u)", a.n, a.y_outer, a.inner);
     const int kind = sk_rmsnorm_quant_pick(wtype, p, q, d);
     sk_guard("q", q, 1);
     sk_guard("d", d, 1);
@@ -1377,8 +1329,7 @@ void sk_rmsnorm_quant(uint32_t wtype, const sk_rms *p, int8_t *q, float *d) {
     switch (kind) {
         case SK_RMSQ_ROW128: rms_row128_q8(a); break;
         case SK_RMSQ_WG16: rms_wg<16, 1, true, 32, 16>(a); break;
-        case SK_RMSQ_WG256: rms_wg<256, 1, true, 32>(a); break;
-        default: rms_wg<256, 1, true, 256>(a); break;
+        default: rms_wg<256, 1, true, 32>(a); break;
     }
 }
 
@@ -1431,22 +1382,17 @@ void sk_ew_ssm(float *beta, const float *alpha, float *gamma, const float *dt, c
 
 void sk_ew_quant(int op, uint32_t wtype, const float *x, const float *b, int8_t *q, float *d, size_t n, int dd) {
     sk_enter("sk_ew_quant");
-    const int qk = is_q80_wtype(wtype) ? 32 : 256;
-    if (n % qk != 0 || (op != 0 && op != 1) || (op == 0 && dd <= 0)) die("sycl kernels: ew_quant op %d of %zu values", op, n);
+    if (!is_q80_wtype(wtype)) die("sycl kernels: ew_quant only supports Q8_0/XE2 weight types (got %u)", wtype);
+    if (n % 32 != 0 || (op != 0 && op != 1) || (op == 0 && dd <= 0)) die("sycl kernels: ew_quant op %d of %zu values", op, n);
     if (n) {
         sk_guard("x", x, n * 4);
         sk_guard("b", b, op == 0 ? n * 8 : n * 4);
         sk_guard("q", q, n);
-        sk_guard("d", d, n / qk * 4);
+        sk_guard("d", d, n / 32 * 4);
     }
     const uint32_t du = static_cast<uint32_t>(dd > 0 ? dd : 1);
-    if (op == 0) {
-        if (qk == 32) ew_quant_launch<0, 32>(x, b, q, d, n, du);
-        else ew_quant_launch<0, 256>(x, b, q, d, n, du);
-    } else {
-        if (qk == 32) ew_quant_launch<1, 32>(x, b, q, d, n, du);
-        else ew_quant_launch<1, 256>(x, b, q, d, n, du);
-    }
+    if (op == 0) ew_quant_launch<0>(x, b, q, d, n, du);
+    else ew_quant_launch<1>(x, b, q, d, n, du);
 }
 
 int sk_conv_variants(void) { return N_CONV; }
@@ -1666,8 +1612,8 @@ void sk_hc_norm_one(const float *x, float *y, const float *w, int n, int hc, int
 }
 
 static void hc_quant_check(uint32_t wtype, int D) {
-    const int qk = is_q80_wtype(wtype) ? 32 : 256;
-    if (D % qk != 0 || D > 2048) die("sycl kernels: the hc norm with quantization takes rows of up to 2048 values in blocks of %d (%d)", qk, D);
+    if (!is_q80_wtype(wtype)) die("sycl kernels: hc norm with quantization only supports Q8_0/XE2 weight types (got %u)", wtype);
+    if (D % 32 != 0 || D > 2048) die("sycl kernels: the hc norm with quantization takes rows of up to 2048 values in blocks of 32 (%d)", D);
 }
 
 void sk_hc_norm_quant(uint32_t wtype, const float *x, float *y, const float *w, int n, int hc, int D, float eps, int8_t *q, float *d) {
@@ -1680,8 +1626,7 @@ void sk_hc_norm_quant(uint32_t wtype, const float *x, float *y, const float *w, 
     sk_guard("q", q, 1);
     sk_guard("d", d, 1);
     rms_guard(a);
-    if (is_q80_wtype(wtype)) rms_wg<256, 1, true, 32, 0, 1>(a);
-    else rms_wg<256, 1, true, 256, 0, 1>(a);
+    rms_wg<256, 1, true, 32, 0, 1>(a);
 }
 
 void sk_hc_norm_quant_sc(uint32_t wtype, const float *x, const float *w, int n, int hc, int D, float eps, int8_t *q, float *d, float *sc) {
@@ -1692,15 +1637,13 @@ void sk_hc_norm_quant_sc(uint32_t wtype, const float *x, const float *w, int n, 
     a.q = q;
     a.dq = d;
     a.sc = sc;
-    const int qk = is_q80_wtype(wtype) ? 32 : 256;
     sk_guard("x", a.x, static_cast<size_t>(a.rows) * a.n * 4);
     sk_guard("w", a.w, static_cast<size_t>(a.hc) * a.n * 4);
     sk_guard("q", q, static_cast<size_t>(a.rows) * a.n);
-    sk_guard("d", d, static_cast<size_t>(a.rows) * a.n / qk * 4);
+    sk_guard("d", d, static_cast<size_t>(a.rows) * a.n / 32 * 4);
     sk_guard("sc", sc, static_cast<size_t>(a.rows) * 4);
-    if (is_q80_wtype(wtype) && aligned16(a.x) && D % 4 == 0) rms_wg<256, 4, true, 32, 0, 1, false>(a);
-    else if (is_q80_wtype(wtype)) rms_wg<256, 1, true, 32, 0, 1, false>(a);
-    else rms_wg<256, 1, true, 256, 0, 1, false>(a);
+    if (aligned16(a.x) && D % 4 == 0) rms_wg<256, 4, true, 32, 0, 1, false>(a);
+    else rms_wg<256, 1, true, 32, 0, 1, false>(a);
 }
 
 void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const float *inject, float *y, const float *w, int n, int crop, int hc, int D, float eps, int8_t *q, float *d) {
@@ -1725,8 +1668,7 @@ void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const fl
     a.dq = d;
     if (wtype) sk_guard("q", q, 1), sk_guard("d", d, 1);
     rms_guard(a);
-    if (is_q80_wtype(wtype)) rms_wg<256, 1, true, 32, 0, 2>(a);
-    else if (wtype) rms_wg<256, 1, true, 256, 0, 2>(a);
+    if (wtype) rms_wg<256, 1, true, 32, 0, 2>(a);
     else if (rms_can_vec(a) && aligned16(a.cb) && D % 4 == 0) rms_wg<128, 4, true, 0, 0, 2>(a);
     else rms_wg<256, 1, true, 0, 0, 2>(a);
 }
@@ -1752,17 +1694,15 @@ void sk_hc_combine_norm_sc(uint32_t wtype, float *res, const float *block, const
     a.q = q;
     a.dq = d;
     a.sc = sc;
-    const int qk = is_q80_wtype(wtype) ? 32 : 256;
     sk_guard("x", a.x, static_cast<size_t>(a.rows) * a.n * 4);
     sk_guard("w", a.w, static_cast<size_t>(a.hc) * a.n * 4);
     sk_guard("cb", a.cb, static_cast<size_t>(m) * D * 4);
     sk_guard("ci", a.ci, static_cast<size_t>(a.rows) * 4);
     sk_guard("q", q, static_cast<size_t>(a.rows) * a.n);
-    sk_guard("d", d, static_cast<size_t>(a.rows) * a.n / qk * 4);
+    sk_guard("d", d, static_cast<size_t>(a.rows) * a.n / 32 * 4);
     sk_guard("sc", sc, static_cast<size_t>(a.rows) * 4);
-    if (is_q80_wtype(wtype) && aligned16(a.x) && aligned16(a.cb) && D % 4 == 0) rms_wg<256, 4, true, 32, 0, 2, false>(a);
-    else if (is_q80_wtype(wtype)) rms_wg<256, 1, true, 32, 0, 2, false>(a);
-    else rms_wg<256, 1, true, 256, 0, 2, false>(a);
+    if (aligned16(a.x) && aligned16(a.cb) && D % 4 == 0) rms_wg<256, 4, true, 32, 0, 2, false>(a);
+    else rms_wg<256, 1, true, 32, 0, 2, false>(a);
 }
 
 void sk_hc_split(const float *rows, float *lo, float *inject, int n, int R, int n_inject, int hc) {
@@ -1887,16 +1827,11 @@ void sk_exp_ports(int port, const float *x, float *y, size_t n) {
 
 } // extern "C"
 
-// ---- Q4.10k-d hook M1: the fused silu * up -> quantize -> pack of the routed experts' down input (sycl_pack.h, sk_ew_quant_pack) ---------------------------------------------------------
-// One sub-group a (tile slot, column): the 16 sub-groups of a work-group are the 16 columns of one block of a tile, so the packed words of adjacent columns are adjacent in memory (pack_inputs'
-// order). Each block of the column's row is computed as ew_quant_launch computes it (ew_one<1>, then quant32 / quant256: the same code, so q and d are equal), into local memory; q and dq go
-// out as sk_ew_quant writes them, and the packed form as pack_inputs makes it (bp [blk][sub-block][8 words][16 members], dp, and for Q4_K / Q5_K xs). Columns past the tile's count in a live block
-// are zeros, as in pack_inputs; blocks with no member are not written (the kernels never read them).
-template <int QK, bool MIN>
-static void ew_quant_pack_run(const float *x, const float *b, int8_t *q, float *dq, uint32_t n_in, const uint32_t *tiles, uint32_t n_tiles, const uint32_t *in_idx, uint32_t *bp, float *dp, int *xs) {
-    const uint32_t subs = n_in / 32, nblk = n_in / QK;
+// ---- Fused silu * up -> Q8_0 quantize -> VNNI pack for XE2 routed experts' down input (sycl_pack.h, sk_ew_quant_pack_launch) ----
+static void ew_quant_pack_run_q80(const float *x, const float *b, int8_t *q, float *dq, uint32_t n_in, const uint32_t *tiles, uint32_t n_tiles, const uint32_t *in_idx, uint32_t *bp, float *dp) {
+    const uint32_t subs = n_in / 32;
     Q().submit([&](sycl::handler &h) {
-        sycl::local_accessor<int8_t, 1> lq(16 * 256, h);
+        sycl::local_accessor<int8_t, 1> lq(16 * 32, h);
         sycl::local_accessor<float, 1> ld(16, h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_tiles) * 4 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             sycl::sub_group sg = it.get_sub_group();
@@ -1905,52 +1840,30 @@ static void ew_quant_pack_run(const float *x, const float *b, int8_t *q, float *
             const uint32_t m0 = tiles[4 * g + 1], count = tiles[4 * g + 2];
             if ((blk & 3u) * 16 >= count) return;
             const uint32_t col = (blk & 3u) * 16 + c;
-            const size_t pb = static_cast<size_t>(blk) * subs; // the first sub-block of this block in bp / dp / xs
+            const size_t pb = static_cast<size_t>(blk) * subs;
             if (col >= count) {
                 for (uint32_t u = lane; u < subs * 8; u += 16) bp[(pb + u / 8) * 128 + (u % 8) * 16 + c] = 0;
-                for (uint32_t s = lane; s < subs; s += 16) {
-                    dp[(pb + s) * 16 + c] = 0.0f;
-                    if constexpr (MIN) xs[(pb + s) * 16 + c] = 0;
-                }
+                for (uint32_t s = lane; s < subs; s += 16) dp[(pb + s) * 16 + c] = 0.0f;
                 return;
             }
             const size_t row = in_idx[m0 + col];
-            int8_t *qs = lq.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(c) * 256;
+            int8_t *qs = lq.template get_multi_ptr<sycl::access::decorated::no>().get() + static_cast<size_t>(c) * 32;
             float *ds = ld.template get_multi_ptr<sycl::access::decorated::no>().get() + c;
-            for (uint32_t j = 0; j < nblk; j++) {
-                const size_t base = row * n_in + static_cast<size_t>(j) * QK;
-                if constexpr (QK == 32) {
-                    quant32(sg, lane, ew_one<1>(x, b, nullptr, base + lane, 1), ew_one<1>(x, b, nullptr, base + lane + 16, 1), qs, ds);
-                } else {
-                    float v[16];
-                    for (int i = 0; i < 16; i++) v[i] = ew_one<1>(x, b, nullptr, base + lane + 16 * i, 1);
-                    quant256(sg, lane, v, qs, ds);
+            for (uint32_t j = 0; j < subs; j++) {
+                const size_t base = row * n_in + static_cast<size_t>(j) * 32;
+                quant32(sg, lane, ew_one<1>(x, b, nullptr, base + lane, 1), ew_one<1>(x, b, nullptr, base + lane + 16, 1), qs, ds);
+                sycl::group_barrier(sg);
+                if (lane < 8) {
+                    const uint32_t word = static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * lane])) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * lane + 1])) << 8) |
+                                          (static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * lane + 2])) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * lane + 3])) << 24);
+                    *reinterpret_cast<uint32_t *>(q + base + 4 * lane) = word;
+                    bp[(pb + j) * 128 + lane * 16 + c] = word;
+                }
+                if (lane == 0) {
+                    dq[row * subs + j] = *ds;
+                    dp[(pb + j) * 16 + c] = *ds;
                 }
                 sycl::group_barrier(sg);
-                // q and dq as sk_ew_quant writes them
-                for (uint32_t w = lane; w < QK / 4; w += 16) {
-                    const uint32_t word = static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * w])) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * w + 1])) << 8) |
-                                          (static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * w + 2])) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * w + 3])) << 24);
-                    *reinterpret_cast<uint32_t *>(q + base + 4 * w) = word;
-                }
-                if (lane == 0) dq[row * nblk + j] = *ds;
-                // the packed form: sub-block sb = j * (QK / 32) + s, word kg of its 32 bytes at [(pb + sb) * 128 + kg * 16 + c]
-                constexpr uint32_t SPB = QK / 32;
-                for (uint32_t u = lane; u < SPB * 8; u += 16) {
-                    const uint32_t s = u / 8, kg = u % 8;
-                    const uint32_t word = static_cast<uint32_t>(static_cast<uint8_t>(qs[s * 32 + 4 * kg])) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[s * 32 + 4 * kg + 1])) << 8) |
-                                          (static_cast<uint32_t>(static_cast<uint8_t>(qs[s * 32 + 4 * kg + 2])) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[s * 32 + 4 * kg + 3])) << 24);
-                    bp[(pb + j * SPB + s) * 128 + kg * 16 + c] = word;
-                }
-                if (lane < SPB) {
-                    dp[(pb + j * SPB + lane) * 16 + c] = *ds;
-                    if constexpr (MIN) {
-                        int sum = 0;
-                        for (int k = 0; k < 32; k++) sum += qs[lane * 32 + k];
-                        xs[(pb + j * SPB + lane) * 16 + c] = sum;
-                    }
-                }
-                sycl::group_barrier(sg); // qs and ds are rewritten by the next block
             }
         });
     });
@@ -1958,9 +1871,8 @@ static void ew_quant_pack_run(const float *x, const float *b, int8_t *q, float *
 
 void sk_ew_quant_pack_launch(uint32_t wtype, const float *x, const float *b, int8_t *q, float *dq, uint32_t n_in, const uint32_t *tiles, uint32_t n_tiles, const uint32_t *in_idx, uint32_t *bp,
                              float *dp, int *xs) {
-    const uint32_t qk = is_q80_wtype(wtype) ? 32u : 256u;
-    if (n_in % qk != 0 || n_tiles == 0) die("sycl kernels: ew_quant_pack of %u values, %u tiles", n_in, n_tiles);
-    if (is_q80_wtype(wtype)) ew_quant_pack_run<32, false>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
-    else if (wtype == T_Q4_K || wtype == T_Q5_K) ew_quant_pack_run<256, true>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
-    else ew_quant_pack_run<256, false>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
+    (void)xs;
+    if (!is_q80_wtype(wtype)) die("sycl kernels: ew_quant_pack only supports Q8_0/XE2 weight types (got %u)", wtype);
+    if (n_in % 32 != 0 || n_tiles == 0) die("sycl kernels: ew_quant_pack of %u values, %u tiles", n_in, n_tiles);
+    ew_quant_pack_run_q80(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp);
 }

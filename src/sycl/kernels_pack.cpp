@@ -1,4 +1,4 @@
-// Q4.10k-d-draft: the BF16 input packed once, coalesced (sycl_pack.h). The layout and the bits are those of pack_bf16 (kernels.cpp) for dense inputs; tests/test_sycl_pack.cpp compares them.
+// BF16 input packing and rounding helpers (sycl_pack.h).
 #include "sycl_pack.h"
 #include "sycl_dev.hpp"
 #include "sycl_guard.h"
@@ -7,14 +7,13 @@ extern "C" {
 #include "util.h"
 }
 
-#include <algorithm>
 #include <stdlib.h>
 
 namespace {
 
 sycl::queue &Q() { return sk_queue(); }
 
-// The BF16 rounding of the CPU's quant_input (ggml_compute_fp32_to_bf16), as bf_round in kernels.cpp (a copy: that one is private to its file; the test pins the equality).
+// The BF16 rounding of the CPU's quant_input (ggml_compute_fp32_to_bf16), as bf_round in kernels.cpp.
 inline float bf_round(float x) {
     const uint32_t u = sycl::bit_cast<uint32_t>(x);
     const uint32_t h = (u & 0x7fffffffu) > 0x7f800000u ? (u >> 16) | 64u : (u + (0x7fffu + ((u >> 16) & 1u))) >> 16;
@@ -25,12 +24,7 @@ void *g_stage = nullptr;
 size_t g_stage_bytes = 0;
 unsigned g_gen = 0;
 
-} // namespace
-
-SkPkStage g_pkstage;
-
-// Grows a buffer of the fused stage to exactly `bytes` (the queue is drained first: no kernel still reads the old one).
-static void grow(void *&p, size_t &have, size_t bytes) {
+void grow(void *&p, size_t &have, size_t bytes) {
     if (bytes <= have) return;
     Q().wait();
     if (p) sycl::free(p, Q()), sk_guard_forget();
@@ -39,17 +33,7 @@ static void grow(void *&p, size_t &have, size_t bytes) {
     have = bytes;
 }
 
-void sk_pk_reserve(SkPkStage &s, size_t bp_bytes, size_t dp_bytes, size_t xs_bytes) {
-    void *p = s.bp;
-    grow(p, s.bp_bytes, bp_bytes);
-    s.bp = static_cast<uint32_t *>(p);
-    p = s.dp;
-    grow(p, s.dp_bytes, dp_bytes);
-    s.dp = static_cast<float *>(p);
-    p = s.xs;
-    grow(p, s.xs_bytes, xs_bytes);
-    s.xs = static_cast<int *>(p);
-}
+} // namespace
 
 extern "C" {
 
@@ -85,7 +69,7 @@ void sk_bf16_pack_into(const float *x, int n_in, int n, uint32_t *bp) {
     });
 }
 
-// KO-BF16-TUNE K2: x [n][n_in] rounded to BF16 by the pack's rounding (bf_round above), row-major [n][n_in], 2 bytes a value: the A operand of the own path's E5. One work-item a value.
+// x [n][n_in] rounded to BF16 by bf_round above, row-major [n][n_in], 2 bytes a value.
 void sk_bf16_round_into(const float *x, int n_in, int n, uint16_t *dst) {
     sk_enter("sk_bf16_round_into");
     if (n_in <= 0 || n <= 0) die("sycl kernels: BF16 rounding of %d inputs of %d values", n, n_in);

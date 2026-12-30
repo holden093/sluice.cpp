@@ -165,7 +165,7 @@ target_compile_options(sluice_yyjson PRIVATE -w)
 target_include_directories(sluice_yyjson SYSTEM PUBLIC third_party/yyjson)
 
 if(SLUICE_SYCL)
-    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_xe2.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/kernels_lora.cpp src/sycl/lp_sparse.cpp src/sycl/kernels_steer.cpp src/sycl/kernels_nemochonk.cpp src/sycl/kernels_dsa.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_xe2.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/kernels_lora.cpp src/sycl/lp_sparse.cpp src/sycl/kernels_steer.cpp src/sycl/kernels_nemochonk.cpp src/sycl/kernels_dsa.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     # libumf and libhwloc (which libumf needs) are linked in, kept although no symbol of them is used: the SYCL loader dlopens its
     # Level Zero adapter, whose own RUNPATH does not reach the umf directory, and libumf's RUNPATH does not reach libhwloc, so
     # they are found only because the program has already loaded them through its RPATH. Without this, device discovery fails
@@ -219,7 +219,6 @@ if(SLUICE_SYCL)
     set_source_files_properties(src/sycl/kernels_lora.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/lp_sparse.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise")
     set_source_files_properties(src/sycl/kernels_attn.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
-    set_source_files_properties(src/sycl/kernels_moe_gen.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_pack.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_steer.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_nemochonk.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
@@ -542,10 +541,6 @@ if(SLUICE_SYCL)
     add_executable(bf16_bench tools/sycl/bf16_bench.cpp)
     target_compile_options(bf16_bench PRIVATE -fsycl ${SYCL_AOT})
     target_link_libraries(bf16_bench PRIVATE sluicecore)
-    # Q4.10k-b: the routed-expert prompt kernels on real expert tensors (tools/sycl/moe_gen_bench.cpp).
-    add_executable(moe_gen_bench tools/sycl/moe_gen_bench.cpp)
-    target_compile_options(moe_gen_bench PRIVATE -fsycl ${SYCL_AOT})
-    target_link_libraries(moe_gen_bench PRIVATE sluicecore)
     # Q4.12k-b2-b: the dense prompt products on real matrices (tools/sycl/dense_bench.cpp).
     add_executable(dense_bench tools/sycl/dense_bench.cpp)
     target_compile_options(dense_bench PRIVATE -fsycl ${SYCL_AOT})
@@ -571,27 +566,16 @@ if(SLUICE_SYCL)
     target_link_libraries(test_sycl_sluice_e2e PRIVATE sluicecore)
     add_test(NAME sycl_sluice_e2e COMMAND test_sycl_sluice_e2e)
     set_tests_properties(sycl_sluice_e2e PROPERTIES RESOURCE_LOCK model SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # Standalone XE2 SYCL kernel checks (model-free) + full model checks when SLUICE_TEST_MODEL is set.
+    add_executable(test_sycl_kernels tests/test_sycl_kernels.cpp)
+    target_compile_options(test_sycl_kernels PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+    target_link_libraries(test_sycl_kernels PRIVATE sluicecore)
+    add_test(NAME sycl_xe2 COMMAND test_sycl_kernels --xe2-only)
+    set_tests_properties(sycl_xe2 PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model)
     # Y1: SYCL kernels against the CPU on real weights. -fp-model=precise keeps the host reference division exact.
     if(SLUICE_TEST_MODEL)
-        # Q4.10k-b: the format-generic routed-expert kernel on real expert tensors (tests/test_sycl_moegen.cpp).
-        add_executable(test_sycl_moegen tests/test_sycl_moegen.cpp)
-        target_compile_options(test_sycl_moegen PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
-        target_link_libraries(test_sycl_moegen PRIVATE sluicecore)
-        if(SLUICE_TEST_MODEL_ANTIREZ)
-            add_test(NAME sycl_moegen_antirez COMMAND test_sycl_moegen ${SLUICE_TEST_MODEL_ANTIREZ})
-            set_tests_properties(sycl_moegen_antirez PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 600)
-        endif()
-        if(SLUICE_TEST_MODEL_GSQ_QWEN4)
-            add_test(NAME sycl_moegen_gsq COMMAND test_sycl_moegen ${SLUICE_TEST_MODEL_GSQ_QWEN4})
-            set_tests_properties(sycl_moegen_gsq PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 600)
-        endif()
-        add_executable(test_sycl_kernels tests/test_sycl_kernels.cpp)
-        target_compile_options(test_sycl_kernels PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
-        target_link_libraries(test_sycl_kernels PRIVATE sluicecore)
         add_test(NAME sycl_kernels COMMAND test_sycl_kernels ${SLUICE_TEST_MODEL})
         set_tests_properties(sycl_kernels PROPERTIES SKIP_RETURN_CODE 77)
-        add_test(NAME sycl_xe2 COMMAND test_sycl_kernels --xe2-only)
-        set_tests_properties(sycl_xe2 PROPERTIES SKIP_RETURN_CODE 77)
         # Y4: the SYCL forward pass against the CPU path, rollback fallback and the deferred piece frees inside a GPU decode.
         add_executable(test_sycl_gpu tests/test_sycl_gpu.cpp)
         target_compile_options(test_sycl_gpu PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
@@ -639,9 +623,6 @@ include(cmake/q4_7b.cmake)
 # Q4.12k-a: block decoders of the expert types and the IQ1_S scalar dequantizer (cmake/q4_12k.cmake).
 include(cmake/q4_12k.cmake)
 
-# Q4.8: the GPU matrix kernels of the Qwen4 types (cmake/q4_8.cmake).
-include(cmake/q4_8.cmake)
-
 # Q4.8c: a separate n-gram table file (cmake/q4_8c.cmake).
 include(cmake/q4_8c.cmake)
 
@@ -685,8 +666,6 @@ include(cmake/m2_engine.cmake)
 include(cmake/gpu_reach.cmake)
 # Q4T: the tiny Qwen4 with an independent PyTorch oracle (cmake/q4_tiny.cmake, tools/tiny/).
 include(cmake/q4_tiny.cmake)
-# Q4.12k-b1: DASLab GSQ-RCO files against recorded llama.cpp dumps (cmake/q4_daslab.cmake).
-include(cmake/q4_daslab.cmake)
 
 # Q4.9f-a: the GPU rollback-point kernels of qwen4exp against the CPU path, functionally, on the device the test chooses (cmake/q4_9fa.cmake).
 include(cmake/q4_9fa.cmake)

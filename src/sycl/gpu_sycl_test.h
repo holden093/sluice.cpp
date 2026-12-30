@@ -69,7 +69,7 @@ int gpu_sycl_type_ok(uint32_t weight_type);
 // Q4.9c: why the routed experts of these weight types (gate, up, down) cannot run on the GPU, or NULL when they can (the text gpu_create dies with).
 const char *gpu_sycl_expert_refusal(uint32_t gate, uint32_t up, uint32_t down);
 // Q4.9b: the backend's own dense path and embedding decode, for tests/test_sycl_dense.cpp. The input format of a weight type (GPU_IN_*): the pairing of quant_input in src/quant.c.
-enum { GPU_IN_FLOAT = 0, GPU_IN_Q8_0, GPU_IN_Q8_K };
+enum { GPU_IN_FLOAT = 0, GPU_IN_Q8_0 };
 int gpu_sycl_input_format(uint32_t weight_type);
 // y[n][n_out] = the n input rows of x (n_in floats each) against a weight (device-readable memory; rows row_bytes apart), the input quantized as the backend does for the type's
 // format. q (n * n_in int8) and d (n * n_in / 32 floats) receive a copy of the quantized input (either may be NULL; unused for the float formats). Returns the format used.

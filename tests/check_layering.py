@@ -52,7 +52,6 @@ EXEMPT = [
     ("src/sycl/sycl_mem.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels_lp.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels_lora.cpp", "cpu", SYCL_UNIT),
-    ("src/sycl/kernels_moe_gen.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels_pack.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels_steer.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels_nemochonk.cpp", "cpu", SYCL_UNIT),

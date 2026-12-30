@@ -4,8 +4,8 @@
 // and the NemoChonk / DSA kernels of src/sycl/kernels_nemochonk.h.
 
 // Single-matrix routed expert launch (non-gated 2-part MoE).
-// On GPU: uses generic kernel for low-bit IQ types (when not few-member) or sk_mm_experts.
-// On non-GPU OpenCL CPU device (functional verification only): uses mv_experts when eligible,
+// On GPU: uses sk_xe2_mm_experts for XE2_* or sk_mm_experts for F32/BF16.
+// On non-GPU OpenCL CPU device (functional verification only): uses sk_xe2_mm_experts when eligible,
 // otherwise per-member sk_mv so all batch sizes and types run without joint_matrix.
 void nc_experts_one(gpu *g, uint32_t type, const void *const *tab, int n_tiles,
                     const uint32_t *in_idx, const uint32_t *out_idx, size_t row_bytes,
@@ -15,8 +15,8 @@ void nc_experts_one(gpu *g, uint32_t type, const void *const *tab, int n_tiles,
     Acts *a = &g->a;
     static const bool on_gpu = sk_queue().get_device().is_gpu();
     if (on_gpu) {
-        if (use_generic(g, type, n_tiles, n_in))
-            sk_mm_experts_gen(type, tab, a->tiles, n_tiles, in_idx, out_idx, row_bytes, q, d, y, n_in, n_rows, y_stride);
+        if (gguf_is_xe2(type))
+            sk_xe2_mm_experts(type, tab, a->tiles, n_tiles, in_idx, out_idx, q, d, y, n_in, n_rows, y_stride);
         else
             sk_mm_experts(type, tab, a->tiles, n_tiles, in_idx, out_idx, row_bytes, x, q, d, y, n_in, n_rows, y_stride);
         return;
@@ -26,7 +26,6 @@ void nc_experts_one(gpu *g, uint32_t type, const void *const *tab, int n_tiles,
         sk_mm_experts(type, tab, a->tiles, n_tiles, in_idx, out_idx, row_bytes, x, q, d, y, n_in, n_rows, y_stride);
         return;
     }
-    const size_t xblk = (fmt == GPU_IN_Q8_0) ? 32 : 256;
     for (int ti = 0; ti < n_tiles; ti++) {
         const uint32_t grp = a->tiles[4 * ti];
         const uint32_t m0 = a->tiles[4 * ti + 1];
@@ -38,7 +37,7 @@ void nc_experts_one(gpu *g, uint32_t type, const void *const *tab, int n_tiles,
             const uint32_t yi = out_idx ? out_idx[mi] : mi;
             const float *xr = x ? x + (size_t)xi * (size_t)n_in : nullptr;
             const int8_t *qr = q ? q + (size_t)xi * (size_t)n_in : nullptr;
-            const float *dr = d ? d + (size_t)xi * ((size_t)n_in / xblk) : nullptr;
+            const float *dr = d ? d + (size_t)xi * ((size_t)n_in / 32) : nullptr;
             sk_mv(type, w, row_bytes, xr, qr, dr, y + (size_t)yi * (size_t)y_stride, n_in, n_rows);
         }
     }

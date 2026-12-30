@@ -36,7 +36,6 @@ extern "C" {
 #include "util.h"
 }
 #include "sycl/gpu_sycl_test.h"
-#include "sycl/kernels_moe_gen.h"
 #include "sycl/kernels_nemochonk.h"
 #include "sycl/sycl_kernels.h"
 #include "sycl/sycl_pack.h" // Q4.10k-d hook G0
@@ -55,8 +54,8 @@ struct Acts {
     float *logits_r, *weights, *gate, *up, *hid, *down, *sh_gate, *sh_up, *sh_hid, *sh_down, *sh_g;
     float *rope, *hout, *logits;
     uint32_t *ids;
-    int8_t *qx, *qx0, *qbig, *qhid, *qshid, *qh, *qk0;
-    float *qxd, *qx0d, *qbigd, *qhidd, *qshidd, *qhd, *qk0d; // qk0: the Q8_K form of a layer's norm output (and of the post norm), for the matrices that read Q8_K
+    int8_t *qx, *qx0, *qbig, *qhid, *qshid, *qh;
+    float *qxd, *qx0d, *qbigd, *qhidd, *qshidd, *qhd;
     const void **tab_gate, **tab_up, **tab_down;
     uint32_t *tiles, *mem_tok, *mem_row;
     // qwen4exp (hc > 0): the residual streams and the hyper-connection mixer's tensors
@@ -74,21 +73,12 @@ struct Acts {
 
 }
 
-// ec_set_repack context of one cache (Y5f): which of its cache-local layers hold planar IQ3_S gate/up rows, and their geometry.
-struct RepackCtx {
-    const char *planar; // [cache-local layer]
-    uint32_t n_in;
-    size_t row_gate, row_up;
-};
-
 #define PROF_MAX_NAMES 72 // the names of one profile table: with SLUICE_GPU_PROFILE=2 it has at most 56
 
 struct gpu {
     model *m;
     // The handoff's scratch, sized from the model's expert count at load: per expert and per prefetch candidate
     gpu_scratch sc;
-    char *planar;      // [layer]: the layer's gate/up slots are stored planar (SK_PLANAR), see ec_set_repack
-    RepackCtx *repack; // [cache]
     uint8_t *act;
     size_t act_bytes;
     float *steer_dev;           // lazily allocated [n_layer][n_embd] shared buffer when steering is active
@@ -125,7 +115,6 @@ struct gpu {
     double classic_below; // SLUICE_SYCL_CLASSIC_BELOW (tuning): caches with fewer layers' worth of slots than this use ec_prefetch
     uint64_t seq, pf0_seq, wait0_seq; // order marks of the last decode: the queueing of layer 0's reads and the CPU's first wait for the GPU (gpu_sycl_layer0_prefetch_first)
     int no_prefetch; // SLUICE_SYCL_NO_PREFETCH=1: no prefetch at all (to time what it costs the CPU side; the handoff test, which needs the CPU to wait right after the enqueue)
-    int generic_experts; // SLUICE_GENERIC_EXPERTS=1 (Q4.10k-b, default off): the format-generic routed-expert prompt kernel for Q4_K too (the low-bit types use it without this: use_generic)
     int drain;  // SLUICE_SYCL_HANDOFF=drain: the CPU waits for all enqueued work at each handoff
     int timing; // SLUICE_GPU_TIMING=1: a CPU-side time split after every batch of 1024 rows or more (qwen4exp: 256 rows or more, Q4.10e); 2: also a per-layer table
     // qwen4exp's per-layer handoff table (Q4.10e, SLUICE_GPU_TIMING, batches of Q4_TIMING_MIN rows or more): per layer the handoff time in s (the acquire's wait for reads included), the cache's misses and hits
@@ -261,9 +250,8 @@ static void q4_prof_part(gpu *g, const char *part) {
 static void q4_prof_end(gpu *g, const char *stage, const char *last_part) { q4_prof_mark(g, g->prof_parts ? last_part : stage); }
 static void q4_stage_hook(void *ctx, const char *name) { q4_prof_mark((gpu *)ctx, name); }
 
-// The input format of a weight type (Q4.9b): the pairing of quant_input in src/quant.c. Q8_0 and MXFP4 weights read Q8_0 input (32-value blocks), the K-quants and IQ types read Q8_K (256-value blocks),
-// BF16 and F32 weights read the float input (the BF16 kernels round it as the CPU does).
-int in_format(uint32_t wtype) { return wtype == T_F32 || wtype == T_BF16 ? GPU_IN_FLOAT : (wtype == T_Q8_0 || wtype == T_MXFP4 || gguf_is_xe2(wtype)) ? GPU_IN_Q8_0 : GPU_IN_Q8_K; }
+// The input format of a weight type: F32 and BF16 read floats; XE2_* read Q8_0 (32-element blocks).
+int in_format(uint32_t wtype) { return wtype == T_F32 || wtype == T_BF16 ? GPU_IN_FLOAT : GPU_IN_Q8_0; }
 unsigned fmt_bit(int fmt) { return 1u << fmt; }
 
 // The formats the matrices of one input need (bit per GPU_IN_*); matrices a layer kind does not have (no tensor) count for nothing.
@@ -274,43 +262,35 @@ unsigned fmt_mask(std::initializer_list<const matrix *> ms) {
     return mask;
 }
 
-// Quantizes `rows` rows of dim floats in the format (Q8_0 or Q8_K) into q and d.
+// Quantizes `rows` rows of dim floats into Q8_0 (32-element blocks) in q and d.
 void quant_fmt(int fmt, const float *x, int rows, int dim, int8_t *q, float *d) {
     if (fmt == GPU_IN_Q8_0) sk_quant_q8_0(x, q, d, rows * dim);
-    else if (fmt == GPU_IN_Q8_K) sk_quant_q8_k(x, q, d, rows * dim);
     else die("gpu: the float format is not quantized");
 }
 
-// The Q8_K form of a float input of n_embd values a row, into qk0 / qk0d: the one site that makes it for the norm output (a_head), the post norm (a_tail's shared expert) and qwen4exp's
-// block inputs (the mixed streams).
-void quant_k(gpu *g, const float *x, int n) { sk_quant_q8_k(x, g->a.qk0, g->a.qk0d, n * g->m->n_embd); }
-
-// Input quantization for a weight type: Q8_0, or Q8_K for the K and IQ types.
+// Input quantization for a weight type: Q8_0 for XE2_*.
 void quant(uint32_t wtype, const float *x, int rows, int dim, int8_t *q, float *d) { quant_fmt(in_format(wtype), x, rows, dim, q, d); }
 
-// What one input holds: the float rows and, for each quantized format, its quantized form (null where it was not made).
+// What one input holds: the float rows and optional Q8_0 quantized form.
 struct In {
     const float *x;
     const int8_t *q8;
     const float *d8;
-    const int8_t *qk;
-    const float *dk;
-    // Q4.10k-d hook G1 (SLUICE_PACK_ONCE=1): the float rows packed ONCE for the matrix engine (BF16 products); valid until the next block input is packed (sycl_pack.h)
     bool has_pk = false;
     sk_bfpack pk = {};
     bool has_xe2_pk = false;
     sk_xe2_pack xe2_pk = {};
 };
-In in_one(int fmt, const float *x, const int8_t *q, const float *d) { return {x, fmt == GPU_IN_Q8_0 ? q : nullptr, fmt == GPU_IN_Q8_0 ? d : nullptr, fmt == GPU_IN_Q8_K ? q : nullptr, fmt == GPU_IN_Q8_K ? d : nullptr}; }
+In in_one(int fmt, const float *x, const int8_t *q, const float *d) { return {x, fmt == GPU_IN_Q8_0 ? q : nullptr, fmt == GPU_IN_Q8_0 ? d : nullptr}; }
 
 // out[t][row] = weight row . input row t, the input in the weight type's format.
 void mm_raw(uint32_t type, const void *w, size_t row_bytes, const In &in, float *y, int n_in, int n_rows, int n) {
     const int fmt = in_format(type);
     const float *x = fmt == GPU_IN_FLOAT ? in.x : nullptr;
-    const int8_t *q = fmt == GPU_IN_Q8_0 ? in.q8 : fmt == GPU_IN_Q8_K ? in.qk : nullptr;
-    const float *d = fmt == GPU_IN_Q8_0 ? in.d8 : fmt == GPU_IN_Q8_K ? in.dk : nullptr;
+    const int8_t *q = fmt == GPU_IN_Q8_0 ? in.q8 : nullptr;
+    const float *d = fmt == GPU_IN_Q8_0 ? in.d8 : nullptr;
     if (fmt == GPU_IN_FLOAT ? x == nullptr : q == nullptr) die("gpu: a matrix of weight type %u has no input in format %d", type, fmt);
-    if (type == T_BF16 && in.has_pk && in.pk.n_in == n_in && in.pk.n == n && sk_bf16_pk_ok(n_in, n_rows, n)) { // Q4.10k-d hook G1
+    if (type == T_BF16 && in.has_pk && in.pk.n_in == n_in && in.pk.n == n && sk_bf16_pk_ok(n_in, n_rows, n)) {
         sk_mm_bf16_pk(&in.pk, w, row_bytes, y, n_in, n_rows, n);
         return;
     }
@@ -390,13 +370,12 @@ void a_head(gpu *g, int il, int n, unsigned mask) {
     sk_rms p = rms_rows(a->cur, a->norm, l->attn_norm, m->n_embd, m->rms_eps, n);
     if (mask & fmt_bit(GPU_IN_Q8_0)) sk_rmsnorm_quant(T_Q8_0, &p, a->qx0, a->qx0d);
     else sk_rmsnorm(&p);
-    if (mask & fmt_bit(GPU_IN_Q8_K)) quant_k(g, a->norm, n);
     prof(g, "attn_norm+quant");
 }
 
 // The layer's norm output in every form a_head made.
-In norm_in(const Acts *a) { return {a->norm, a->qx0, a->qx0d, a->qk0, a->qk0d}; }
-In post_in(const Acts *a) { return {a->post, a->qx0, a->qx0d, a->qk0, a->qk0d}; }
+In norm_in(const Acts *a) { return {a->norm, a->qx0, a->qx0d}; }
+In post_in(const Acts *a) { return {a->post, a->qx0, a->qx0d}; }
 
 // Every kind ends with the residual and post norm, the router, and (in drain mode) the shared expert.
 void a_tail(gpu *g, int il, int n) {
@@ -416,7 +395,6 @@ void a_tail(gpu *g, int il, int n) {
     quant(l->type_up, a->post, n, D, a->qx, a->qxd);
     const unsigned shexp = fmt_mask({&l->gate_shexp, &l->up_shexp});
     if (shexp & fmt_bit(GPU_IN_Q8_0)) quant_fmt(GPU_IN_Q8_0, a->post, n, D, a->qx0, a->qx0d);
-    if (shexp & fmt_bit(GPU_IN_Q8_K)) quant_k(g, a->post, n);
     mm(&l->gate_inp_shexp, post, a->sh_g, n);
     prof(g, "router matrices+quant");
     sk_route(a->logits_r, a->ids, a->weights, n, m->n_expert);
@@ -459,9 +437,8 @@ void record_a_gdn(gpu *g, int il, int slot, int n, int pos0) {
             p.mul = a->big2;
             if (fo == GPU_IN_Q8_0) {
                 sk_rmsnorm_quant(T_Q8_0, &p, a->qbig, a->qbigd);
-            } else { // rows of 128 values are not whole Q8_K blocks: the norm first, then the quantization of all rows
+            } else {
                 sk_rmsnorm(&p);
-                if (fo == GPU_IN_Q8_K) sk_quant_q8_k(a->big3, a->qbig, a->qbigd, n * V * S);
             }
         }
         prof(g, "deltanet gated norm+quant");
@@ -534,60 +511,23 @@ void record_shared(gpu *g, int il, int n) {
     prof(g, "shared expert");
 }
 
-// ec_set_repack hook: the gate and up parts of a planar layer's expert (IQ3_S rows of n_in values) become the planar layout right after their read.
-void repack_hook(void *ctx, int layer, int part, uint8_t *data, size_t bytes) {
-    const RepackCtx *r = (const RepackCtx *)ctx;
-    if (part > 1 || !r->planar[layer]) return;
-    const size_t row = part ? r->row_up : r->row_gate;
-    if (bytes % row != 0) die("gpu: expert part of %zu bytes is not whole rows of %zu", bytes, row);
-    sk_iq3s_repack(data, bytes / row, r->n_in);
-}
-
-// The low-bit expert types of DASLab's GSQ-RCO files (Q4.12k-b2): their prompt kernel is the format-generic one, a decode step's small tiles take the few-member kernel.
-bool lowiq_type(uint32_t t) { return t == T_IQ3_XXS || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ1_M || t == T_IQ1_S; }
-
-// The generic kernel for an expert matrix of this type and these tiles (n_in the row length): the low-bit types when the tiles are not for the few-member kernel, Q4_K only with SLUICE_GENERIC_EXPERTS=1.
-bool use_generic(const gpu *g, uint32_t type, int n_tiles, int n_in) {
-    if (lowiq_type(type)) return !sk_mm_experts_few(type, g->a.tiles, n_tiles, n_in);
-    return g->generic_experts && type == T_Q4_K;
-}
-
-// The routed experts' gate and up of layer il for n_tiles tiles into gate and up: the one call of record_b (qwen35moe's decode) and q4_moe (qwen4exp's layer), so that both pass the
-// planar flag of a layer whose slots the cache's hook repacked (SK_PLANAR; IQ3_S layers) and no path can read repacked slots as the GGUF layout.
+// The routed experts' gate and up of layer il for n_tiles tiles into gate and up (XE2_* only).
 void experts_gate_up(gpu *g, int il, int n_tiles, const int8_t *qx, const float *qxd) {
     const model *m = g->m;
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
-    if (gguf_is_xe2(l->type_gate) || gguf_is_xe2(l->type_up)) {
-        sk_xe2_mm_experts2(l->type_gate, l->type_up, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, qx, qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
-        return;
-    }
-    const uint32_t pl = g->planar[il] ? SK_PLANAR : 0;
-    if (!pl && l->type_gate == l->type_up && use_generic(g, l->type_gate, n_tiles, m->n_embd)) { // gate and up in one launch
-        if (l->row_gate == l->row_up)
-            sk_mm_experts_gen2(l->type_gate, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, a->qx, a->qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
-        else {
-            sk_mm_experts_gen(l->type_gate, a->tab_gate, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, a->qx, a->qxd, a->gate, m->n_embd, m->n_ff, m->n_ff);
-            sk_mm_experts_gen(l->type_up, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_up, a->qx, a->qxd, a->up, m->n_embd, m->n_ff, m->n_ff);
-        }
-        return;
-    }
-    sk_mm_experts2(l->type_gate | pl, l->type_up | pl, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, l->row_gate, l->row_up, nullptr, a->qx, a->qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
+    if (!gguf_is_xe2(l->type_gate) || !gguf_is_xe2(l->type_up))
+        die("gpu: layer %d routed gate/up must be XE2_* (got %u, %u)", il, l->type_gate, l->type_up);
+    sk_xe2_mm_experts2(l->type_gate, l->type_up, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, qx, qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
 }
 
-// The routed experts' down matrix: the one call of record_b and q4_moe (the generic kernel when use_generic says so, else sk_mm_experts).
+// The routed experts' down matrix (XE2_* only).
 void experts_down(gpu *g, const layer *l, int n_tiles) {
     const model *m = g->m;
     Acts *a = &g->a;
-    if (gguf_is_xe2(l->type_down)) {
-        sk_xe2_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, a->qhid, a->qhidd, a->down, m->n_ff, m->n_embd, m->n_embd);
-        return;
-    }
-    if (!(l->type_down & SK_PLANAR) && use_generic(g, l->type_down, n_tiles, m->n_ff)) {
-        sk_mm_experts_gen(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, a->qhid, a->qhidd, a->down, m->n_ff, m->n_embd, m->n_embd);
-        return;
-    }
-    sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, m->n_ff, m->n_embd, m->n_embd);
+    if (!gguf_is_xe2(l->type_down))
+        die("gpu: routed expert down must be XE2_* (got %u)", l->type_down);
+    sk_xe2_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, a->qhid, a->qhidd, a->down, m->n_ff, m->n_embd, m->n_embd);
 }
 
 // Routed experts, then the layer's output into cur.
@@ -679,7 +619,6 @@ size_t act_layout(const model *m, int FS, size_t off[96]) { // Q4.9f-c-draft hoo
     TAKE(N * D, 1); TAKE(N * D / 32, 4); TAKE(N * D, 1); TAKE(N * D / 32, 4);                                  // qx qxd qx0 qx0d
     TAKE(N * big, 1); TAKE(N * big / 32, 4); TAKE(N * R * F, 1); TAKE(N * R * F / 32, 4);       // qbig qbigd qhid qhidd
     TAKE(N * FS, 1); TAKE(N * FS / 32, 4); TAKE(GPU_LOGIT_ROWS * D, 1); TAKE(GPU_LOGIT_ROWS * D / 32, 4);      // qshid qshidd qh qhd
-    TAKE(N * D, 1); TAKE(N * D / 32, 4);                                                                         // qk0 qk0d
     if (m->hc) { // qwen4exp: the residual and the hyper-connection mixer
         const int hc = m->hc, RK = m->hc_rank;
         TAKE(N * hc * D, 4); TAKE(N * hc * D, 4); TAKE(N * (RK + hc), 4); TAKE(N * RK, 4); TAKE(N * hc * D, 4);            // res xn rows lo gate4
@@ -713,35 +652,29 @@ size_t act_layout(const model *m, int FS, size_t off[96]) { // Q4.9f-c-draft hoo
     return (at + 4095) & ~(size_t)4095;
 }
 
-// The weight types the SYCL matrix kernels read (all 15 supported types: F32, BF16, Q8_0, K-quants, IQ types, MXFP4).
+// The weight types the SYCL matrix kernels read: F32, BF16, and XE2_*.
 bool type_ok(uint32_t type) {
-    return type == T_F32 || type == T_Q8_0 || type == T_IQ3_S || type == T_IQ4_XS || type == T_Q6_K || type == T_Q4_K || type == T_Q5_K || type == T_BF16 ||
-           type == T_IQ3_XXS || type == T_IQ2_XXS || type == T_IQ2_XS || type == T_IQ2_S || type == T_IQ1_M || type == T_IQ1_S || type == T_MXFP4 || gguf_is_xe2(type);
+    return type == T_F32 || type == T_BF16 || gguf_is_xe2(type);
 }
-// The routed experts run on kernels whose input is Q8_K (the gate and up share one quantization, the down reads the quantized hidden): IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K and the low-bit types (lowiq_type).
-// For 2-part non-gated MoE (gate == UINT32_MAX, NemoChonk — note T_F32 is 0!), up and down may be any type supported by type_ok (including MXFP4, Q8_0, BF16, F32).
-// For 3-part gated MoE (gate != UINT32_MAX, Qwen3.5/Qwen4), XE2_* experts (including mixed XE2_Q2+XE2_Q3) run on Q8_0 kernels; GGUF Q8_0, BF16, F32 and F16 experts stay refused and GGUF gate and up must be one type.
+// For 2-part non-gated MoE (gate == UINT32_MAX, NemoChonk — note T_F32 is 0!), up and down may be F32, BF16, or XE2_*.
+// For 3-part gated MoE (gate != UINT32_MAX), gate/up/down must be XE2_* (mixed XE2_* allowed).
 const char *expert_refusal(uint32_t gate, uint32_t up, uint32_t down) {
     if (gate == UINT32_MAX) {
-        if (!type_ok(up) || !type_ok(down)) return "the GPU runs 2-part routed experts of supported SYCL types only (not F16 or IQ4_NL)";
+        if (!type_ok(up) || !type_ok(down)) return "the GPU runs 2-part routed experts of XE2_*, BF16, or F32 only";
         return nullptr;
     }
     if (gguf_is_xe2(gate) && gguf_is_xe2(up) && gguf_is_xe2(down)) return nullptr;
-    auto ok = [](uint32_t t) { return t == T_IQ3_S || t == T_IQ4_XS || t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || lowiq_type(t); };
-    if (!ok(gate) || !ok(up) || !ok(down)) return "the GPU runs routed experts of the types IQ3_S, IQ3_XXS, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, IQ1_S, Q4_K, Q5_K and Q6_K only (not Q8_0, BF16, F32 or F16)";
-    if (gate != up) return "the GPU needs the gate and up of a routed expert in one type";
-    return nullptr;
+    return "the GPU runs routed experts of XE2_* types only";
 }
 void check_type(uint32_t type, const char *what) {
     if (!type_ok(type)) die("--gpu: no GPU kernel for the weight type of %s (%u)", what, type);
 }
 
-// A dense matrix of a layer (nothing for a tensor the layer kind does not have): its type, and the input length its format needs (64 values for Q8_0, F32 and BF16, a block of 256 for the others).
+// A dense matrix of a layer (nothing for a tensor the layer kind does not have): its type, and the 64-value input alignment.
 void check_matrix(const matrix *w, const char *what) {
     if (!w->t) return;
     check_type(w->t->type, what);
-    const int need = in_format(w->t->type) == GPU_IN_Q8_K ? 256 : 64;
-    if (w->n_in % need) die("--gpu: %s has %d inputs, which its weight type needs in multiples of %d", what, w->n_in, need);
+    if (w->n_in % 64) die("--gpu: %s has %d inputs, which its weight type needs in multiples of 64", what, w->n_in);
 }
 
 // The CPU's part of a layer: find the routed experts of rows from crop on, pin and load them, and write their pointers,
@@ -868,15 +801,14 @@ void q4_tap(const Q4Run &r, const char *name, float *data, int n, int width) {
     r.tap(r.ctx, name, r.il, data, n, width);
 }
 
-// The forms of the block input x [n][n_embd] that the matrices read: Q8_0 into qx0, Q8_K into qk0, the float rows as they are.
+// The forms of the block input x [n][n_embd] that the matrices read: Q8_0 into qx0 and the float rows as they are.
 In block_in(gpu *g, const float *x, int n, unsigned mask) {
     Acts *a = &g->a;
     if (mask & fmt_bit(GPU_IN_Q8_0)) sk_quant_q8_0(x, a->qx0, a->qx0d, n * g->m->n_embd);
-    if (mask & fmt_bit(GPU_IN_Q8_K)) quant_k(g, x, n);
-    return {x, a->qx0, a->qx0d, a->qk0, a->qk0d};
+    return {x, a->qx0, a->qx0d};
 }
 // For the profile: block_in (these formats) or pack_in enqueued something.
-bool in_work(const In &in, unsigned mask) { return in.has_pk || (mask & (fmt_bit(GPU_IN_Q8_0) | fmt_bit(GPU_IN_Q8_K))) != 0; }
+bool in_work(const In &in, unsigned mask) { return in.has_pk || in.has_xe2_pk || (mask & fmt_bit(GPU_IN_Q8_0)) != 0; }
 
 // The hyper-connection mixer: x [n][hc][D] -> mixed [n][D] and, with n_inject = hc, inject [n][hc] (model_q4_hc_mix).
 // normed: the norm of x (and its quantization for the down matrix) is already in a->xn / a->xq: the fused combine and norm made it (q4_combine_norm).
@@ -1113,11 +1045,6 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
         q4_prof_part(g, "moe_experts.silu_quant_pack");
         if (packed) sk_xe2_mm_experts_pk(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, a->qhid, a->qhidd, a->down, F, D, D);
         else experts_down(g, l, n_tiles);
-    } else if (pack_once() && !g->generic_experts && !gguf_is_xe2(l->type_down) && !q4_tapped(r, "ffn_hidden") && in_format(l->type_down) != GPU_IN_FLOAT) { // Q4.10k-d hook G3: silu * up, its quantization and the matrix unit's packed form in one launch
-        const int packed = sk_ew_quant_pack(l->type_down, a->gate, a->up, a->tiles, n_tiles, a->mem_row, a->qhid, a->qhidd, F, l->row_down, D, (size_t)n * R);
-        q4_prof_part(g, "moe_experts.silu_quant_pack");
-        if (packed) sk_mm_experts_pk(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, a->qhid, a->qhidd, a->down, F, D, D);
-        else sk_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, nullptr, a->qhid, a->qhidd, a->down, F, D, D);
     } else {
         sk_ew(1, a->gate, a->hid, a->up, nullptr, (size_t)n * R * F, 1); // silu(gate) * up
         q4_prof_part(g, "moe_experts.silu");
@@ -1742,7 +1669,7 @@ void gpu_mem(const gpu *g, size_t *act_alloc, size_t *act_touched, size_t *heap_
     const model *m = g->m;
     const gpu_scratch_sizes &z = g->sc.sz;
     *heap_bytes = (size_t)m->n_layer * (size_t)m->n_expert * (sizeof(uint32_t) + sizeof(uint64_t)) + // heat, key
-                  (z.count + z.group_of + z.uniq + z.start + z.fill + z.cand) * sizeof(int) + z.ptrs * sizeof(expert_ptrs) + (size_t)m->n_layer * 2; // handoff arrays, planar and issued flags
+                  (z.count + z.group_of + z.uniq + z.start + z.fill + z.cand) * sizeof(int) + z.ptrs * sizeof(expert_ptrs) + (size_t)m->n_layer; // handoff arrays and issued flags
 }
 
 void gpu_import_counts(size_t *total, size_t *live) {
@@ -1861,7 +1788,7 @@ int gpu_sycl_dense(uint32_t type, const void *w, size_t row_bytes, int n_in, int
             quant_fmt(fmt, x, n, n_in, q, d);
             sk_wait();
             if (q_copy) memcpy(q_copy, q, (size_t)n * (size_t)n_in);
-            if (d_copy) memcpy(d_copy, d, (size_t)n * (size_t)n_in / (fmt == GPU_IN_Q8_0 ? 32 : 256) * sizeof(float));
+            if (d_copy) memcpy(d_copy, d, (size_t)n * (size_t)n_in / 32 * sizeof(float));
         }
         mm_raw(type, w, row_bytes, in_one(fmt, x, q, d), y, n_in, n_out, n);
         sk_wait();
@@ -1944,7 +1871,6 @@ static gpu *create_impl(model *m) {
     m->gpu_rollback = 1;
     g->heat = (uint32_t *)xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint32_t));
     g->key = (uint64_t *)xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint64_t));
-    const int D = m->n_embd;
     int FS = 0;
     for (int il = 0; il < m->n_layer; il++) {
         const layer *l = &m->layers[il];
@@ -1972,10 +1898,9 @@ static gpu *create_impl(model *m) {
             }
             continue;
         }
-        // the low-bit expert types have no dense kernel (type_ok), only the routed ones: expert_refusal below is their gate
-        if (!lowiq_type(l->type_gate)) check_type(l->type_gate, "expert gate");
-        if (!lowiq_type(l->type_up)) check_type(l->type_up, "expert up");
-        if (!lowiq_type(l->type_down)) check_type(l->type_down, "expert down");
+        check_type(l->type_gate, "expert gate");
+        check_type(l->type_up, "expert up");
+        check_type(l->type_down, "expert down");
         check_type(l->gate_inp.t->type, "router");
         check_type(l->gate_inp_shexp.t->type, "shared expert gate");
         check_matrix(&l->wqkv, "attn_qkv"); check_matrix(&l->wqkv_gate, "attn_gate"); check_matrix(&l->ssm_alpha, "ssm_alpha"); check_matrix(&l->ssm_beta, "ssm_beta");
@@ -1984,41 +1909,6 @@ static gpu *create_impl(model *m) {
         if (l->up_shexp.n_out > FS) FS = l->up_shexp.n_out;
         if (const char *why = expert_refusal(l->type_gate, l->type_up, l->type_down)) die("--gpu: layer %d: %s (gate %u, up %u, down %u; use --cpu)", il, why, l->type_gate, l->type_up, l->type_down);
         if (l->gate_inp.t->type != T_F32 || l->gate_inp_shexp.t->type != T_F32) die("--gpu: layer %d router weights are not F32", il);
-    }
-    // Planar IQ3_S gate/up slots (Y5f): repacked once after each NVMe read by the cache's hook, read by the planar kernels. Not when the CPU may decode with the same slots.
-    g->planar = (char *)xcalloc((size_t)m->n_load, 1); // one entry more than the layers where there is an MTP head (its index is n_layer): the head's experts are resident, never repacked, so 0
-    {
-        const char *pe = getenv("SLUICE_SYCL_PLANAR");
-        int on = (pe ? atoi(pe) != 0 : 1) && !m->nc.enabled;
-        if (on && !model_gpu_always(m)) {
-            on = 0;
-            fprintf(stderr, "note: --dump-attn decodes on the CPU: IQ3_S expert slots stay in the GGUF layout\n");
-        }
-        g->repack = (RepackCtx *)xcalloc((size_t)m->n_caches, sizeof *g->repack);
-        std::vector<std::vector<char>> loc((size_t)m->n_caches);
-        for (int il = 0; il < m->n_layer; il++) {
-            if (m->layer_cache[il] < 0) continue;
-            const layer *l = &m->layers[il];
-            std::vector<char> &v = loc[(size_t)m->layer_cache[il]];
-            if ((size_t)m->layer_local[il] >= v.size()) v.resize((size_t)m->layer_local[il] + 1, 0);
-            if (on && l->type_gate == T_IQ3_S && l->type_up == T_IQ3_S && D % 512 == 0) {
-                g->planar[il] = 1;
-                v[(size_t)m->layer_local[il]] = 1;
-                g->repack[m->layer_cache[il]].n_in = (uint32_t)D;
-                g->repack[m->layer_cache[il]].row_gate = l->row_gate;
-                g->repack[m->layer_cache[il]].row_up = l->row_up;
-            }
-        }
-        for (int ic = 0; ic < m->n_caches; ic++) {
-            bool any = false;
-            for (char c : loc[(size_t)ic]) any |= c != 0;
-            if (!any) continue;
-            // the flags live as long as the gpu (the hook reads them from the reader threads)
-            char *copy = (char *)xmalloc(loc[(size_t)ic].size());
-            memcpy(copy, loc[(size_t)ic].data(), loc[(size_t)ic].size());
-            g->repack[ic].planar = copy;
-            ec_set_repack(m->caches[ic], repack_hook, &g->repack[ic]);
-        }
     }
     {
         char why[256];
@@ -2043,7 +1933,7 @@ static gpu *create_impl(model *m) {
     P(rope, float); P(hout, float); P(logits, float);
     P(qx, int8_t); P(qxd, float); P(qx0, int8_t); P(qx0d, float);
     P(qbig, int8_t); P(qbigd, float); P(qhid, int8_t); P(qhidd, float);
-    P(qshid, int8_t); P(qshidd, float); P(qh, int8_t); P(qhd, float); P(qk0, int8_t); P(qk0d, float);
+    P(qshid, int8_t); P(qshidd, float); P(qh, int8_t); P(qhd, float);
     if (m->hc) {
         P(res, float); P(xn, float); P(rows, float); P(lo, float); P(gate4, float); P(mixed, float); P(inject, float); P(blk, float);
         P(xq, int8_t); P(xqd, float); P(lq, int8_t); P(lqd, float); P(hc_sc, float); P(pemb, float); P(pemb2, float); P(idxrope, float);
@@ -2061,7 +1951,6 @@ static gpu *create_impl(model *m) {
     const char *hm = getenv("SLUICE_SYCL_HANDOFF");
     g->drain = hm && !strcmp(hm, "drain");
     g->no_prefetch = getenv("SLUICE_SYCL_NO_PREFETCH") != NULL;
-    g->generic_experts = getenv("SLUICE_GENERIC_EXPERTS") && atoi(getenv("SLUICE_GENERIC_EXPERTS")) != 0; // Q4.10k-b-draft: default off
     g->q4_pf_min = Q4_PREFETCH_MIN_DEFAULT;
     if (m->hc && !m->nc.enabled && getenv("SLUICE_Q4_PREFETCH_MIN")) {
         // refused, not clamped: a threshold under 2 would make every decode batch (one token) read ahead and switch the quota on
@@ -2154,13 +2043,6 @@ void gpu_destroy(gpu *g) {
     if (g->steer_dev) unmap_shared(g->steer_dev, g->steer_dev_bytes);
     unmap_shared(g->act, g->act_bytes);
     if (g->nc_dsa) unmap_shared(g->nc_dsa, g->nc_dsa_bytes);
-    for (int ic = 0; ic < g->m->n_caches; ic++)
-        if (g->repack[ic].planar) {
-            ec_set_repack(g->m->caches[ic], NULL, NULL); // dies if the cache read experts: the hook is off before its context is freed
-            free((void *)g->repack[ic].planar);
-        }
-    free(g->repack);
-    free(g->planar);
     free(g->heat);
     free(g->key);
     free(g->issued);

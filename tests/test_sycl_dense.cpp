@@ -35,13 +35,13 @@ static void result(const std::string &what, const char *sub, double rel, long ba
 
 static const char *type_name(uint32_t t) {
     switch (t) {
-        case T_F32: return "f32"; case T_BF16: return "bf16"; case T_Q8_0: return "q8_0"; case T_Q4_K: return "q4_k"; case T_Q5_K: return "q5_k"; case T_Q6_K: return "q6_k";
-        case T_IQ3_S: return "iq3_s"; case T_IQ4_XS: return "iq4_xs"; default: return "?";
+        case T_F32: return "f32"; case T_BF16: return "bf16";
+        case T_XE2_Q8: return "xe2_q8"; case T_XE2_Q4: return "xe2_q4"; case T_XE2_Q3: return "xe2_q3"; case T_XE2_Q2: return "xe2_q2";
+        default: return "?";
     }
 }
-// the pairing the backend must make, written out here independently of the backend
-static int want_format(uint32_t t) { return t == T_F32 || t == T_BF16 ? GPU_IN_FLOAT : t == T_Q8_0 ? GPU_IN_Q8_0 : GPU_IN_Q8_K; }
-static const char *format_name(int f) { return f == GPU_IN_FLOAT ? "float" : f == GPU_IN_Q8_0 ? "q8_0" : f == GPU_IN_Q8_K ? "q8_k" : "?"; }
+static int want_format(uint32_t t) { return t == T_F32 || t == T_BF16 ? GPU_IN_FLOAT : GPU_IN_Q8_0; }
+static const char *format_name(int f) { return f == GPU_IN_FLOAT ? "float" : f == GPU_IN_Q8_0 ? "q8_0" : "?"; }
 
 struct weights {
     uint32_t type;
@@ -60,19 +60,6 @@ static weights read_weights(const gguf *g, const char *name, int max_rows, int e
     if (fd < 0) die_errno("open the model");
     read_full(fd, w.data, w.row_bytes * (size_t)w.n_out, t->offset + (t->ne[2] > 1 ? (size_t)expert * w.row_bytes * (size_t)t->ne[1] : 0));
     close(fd);
-    return w;
-}
-
-static weights random_weights(uint32_t type, int n_in, int rows, unsigned seed) {
-    weights w = {type, n_in, rows, gguf_row_bytes(type, n_in), nullptr};
-    const size_t bytes = w.row_bytes * (size_t)rows;
-    w.data = (uint8_t *)sy_alloc_shared(bytes);
-    for (size_t i = 0; i < bytes; i++) w.data[i] = (uint8_t)rand_r(&seed);
-    const size_t blk = 110; // IQ3_S: d (half) first
-    for (size_t at = 0; at + blk <= bytes; at += blk) {
-        const uint16_t d = (uint16_t)(0x2000 + rand_r(&seed) % 0x0800);
-        memcpy(w.data + at, &d, 2);
-    }
     return w;
 }
 
@@ -113,11 +100,6 @@ static void check_dense(const std::string &what, const weights &w) {
                 const float s = (float)__builtin_bit_cast(_Float16, half);
                 bad_q += memcmp(&s, &d[k], 4) != 0;
                 bad_q += memcmp(&cq[k * 34 + 2], &q[k * 32], 32) != 0;
-            }
-        } else if (fmt == GPU_IN_Q8_K) {
-            for (size_t k = 0; k < (size_t)n * (size_t)w.n_in / 256; k++) { // block_q8_k: float d, int8 qs[256], int16 bsums[16]
-                bad_q += memcmp(&cq[k * 292], &d[k], 4) != 0;
-                bad_q += memcmp(&cq[k * 292 + 4], &q[k * 256], 256) != 0;
             }
         }
         double diff = 0, mx = 0;
@@ -189,11 +171,6 @@ int main(int argc, char **argv) {
         sy_free(w.data);
     }
     if (!seen) die("none of the tensors of the test is in %s", argv[1]);
-    { // IQ3_S: no Qwen4 file holds it
-        const weights w = random_weights(T_IQ3_S, 512, 261, 7);
-        check_dense("random IQ3_S 512 x 261", w);
-        sy_free(w.data);
-    }
     check_embedding(g, file);
     fprintf(stderr, "pairs covered:");
     for (const std::string &c : covered) fprintf(stderr, " [%s]", c.c_str());

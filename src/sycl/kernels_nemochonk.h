@@ -1,6 +1,6 @@
 #pragma once
 // SYCL kernels for NemoChonk (Mistral 5 Nano Preview): static 3-stream residual,
-// LayerNorm, clamped ReLU^2 (+ fused Q8_0/Q8_K quant), 512/top-10 sigmoid router,
+// LayerNorm, clamped ReLU^2 (+ fused Q8_0 quant), 512/top-10 sigmoid router,
 // latent combine+norm, MTP eh_concat, rectangular GDP, MQA-16 NoPE attention,
 // and token-level DSA lightning indexer.
 #include <stddef.h>
@@ -11,8 +11,7 @@ extern "C" {
 
 // Fused quantization rule across all sk_nc_* kernels taking `wtype`:
 //   wtype == 0, T_F32, T_BF16, T_F16 -> float output only (q, dq ignored)
-//   wtype == T_Q8_0, T_MXFP4         -> Q8_0 (32-value blocks)
-//   all other quantized types        -> Q8_K (256-value blocks)
+//   wtype == T_Q8_0 or T_XE2_*       -> Q8_0 (32-value blocks)
 
 // 1. Static 3-stream weighted read + RMSNorm (+ optional fused quant).
 // streams [n][3][E], w_read [3], w_norm [E], y [n][E]. E <= 3072.
@@ -29,7 +28,7 @@ void sk_nc_layernorm(uint32_t wtype, const float *x, const float *w, const float
                      float *y, int8_t *q, float *dq, int n, int dim, float eps);
 
 // 4. Non-gated clamped ReLU^2: (max(0, limit * tanh(x / limit)))^2 (unclamped if limit <= 0).
-// In _quant, y may be NULL (skip float write); n must be a multiple of 256 when quantized.
+// In _quant, y may be NULL (skip float write); n must be a multiple of 32 when quantized.
 void sk_nc_relu_sqr_clamp(const float *x, float *y, size_t n, float limit);
 void sk_nc_relu_sqr_clamp_quant(uint32_t wtype, const float *x, float *y, int8_t *q, float *dq, size_t n, float limit);
 

@@ -117,23 +117,17 @@ struct bufs {
 
 static bool is_float(uint32_t type) { return type == T_F32 || type == T_BF16 || type == T_F16; }
 
-// Values and scales of the device's quantized input (b.q, b.d: the layout of sk_quant_q8_0 / sk_quant_q8_k) that differ from the CPU's quant_input bytes cq, over `total` values.
+// Values and scales of the device's Q8_0 quantized input (b.q, b.d) that differ from the CPU's quant_input bytes cq, over `total` values.
 static long quant_differing(const bufs &b, uint32_t type, const std::vector<uint8_t> &cq, size_t total) {
+    (void)type;
     long bad = 0;
-    if (type == T_Q8_0) {
-        for (size_t k = 0; k < total / 32; k++) { // block_q8_0: f16 scale, int8 qs[32]
-            uint16_t half;
-            memcpy(&half, cq.data() + k * 34, 2);
-            const _Float16 h = __builtin_bit_cast(_Float16, half);
-            const float s = (float)h;
-            bad += memcmp(&s, &b.d[k], 4) != 0;
-            bad += memcmp(cq.data() + k * 34 + 2, b.q + k * 32, 32) != 0;
-        }
-    } else {
-        for (size_t k = 0; k < total / 256; k++) { // block_q8_k: float d, int8 qs[256], int16 bsums[16]
-            bad += memcmp(cq.data() + k * 292, &b.d[k], 4) != 0;
-            bad += memcmp(cq.data() + k * 292 + 4, b.q + k * 256, 256) != 0;
-        }
+    for (size_t k = 0; k < total / 32; k++) { // block_q8_0: f16 scale, int8 qs[32]
+        uint16_t half;
+        memcpy(&half, cq.data() + k * 34, 2);
+        const _Float16 h = __builtin_bit_cast(_Float16, half);
+        const float s = (float)h;
+        bad += memcmp(&s, &b.d[k], 4) != 0;
+        bad += memcmp(cq.data() + k * 34 + 2, b.q + k * 32, 32) != 0;
     }
     return bad;
 }
@@ -149,8 +143,7 @@ static long quantize(const bufs &b, const matrix &m, const float *x, const std::
         return memcmp(cq.data(), dq.data(), cq.size()) != 0;
     }
     const size_t total = (size_t)n * (size_t)m.n_in;
-    if (type == T_Q8_0) sk_quant_q8_0(x, b.q, b.d, (int)total);
-    else sk_quant_q8_k(x, b.q, b.d, (int)total);
+    sk_quant_q8_0(x, b.q, b.d, (int)total);
     sk_wait();
     return quant_differing(b, type, cq, total);
 }
@@ -399,8 +392,9 @@ static void check_fused(model *cpu, const bufs &b, const std::string &what, cons
     sk_wait();
     snprintf(sub, sizeof sub, "sk_hc_norm_one, n=%d (%ld bits differ)", n, bits_differing(want, b.y));
     result(what, sub, rel_diff(want, b.y), bits_differing(want, b.y) + untouched(b.y, nx, nx + guard));
-    // with the quantization of the rows
-    for (uint32_t wtype : {(uint32_t)T_Q8_0, (uint32_t)T_Q4_K}) {
+    // with Q8_0 quantization of the rows
+    {
+        const uint32_t wtype = T_Q8_0;
         const size_t qb = quant_input_bytes(wtype, hc * D);
         std::vector<uint8_t> cq(qb * (size_t)n);
         for (int t = 0; t < n; t++) quant_input(wtype, want.data() + (size_t)t * hc * D, cq.data() + (size_t)t * qb, hc * D);
@@ -408,9 +402,9 @@ static void check_fused(model *cpu, const bufs &b, const std::string &what, cons
         memset(b.q, 0x5a, nx);
         sk_hc_norm_quant(wtype, b.x, b.y, w_norm, n, hc, D, cpu->rms_eps, b.q, b.d);
         sk_wait();
-        snprintf(sub, sizeof sub, "sk_hc_norm_quant %s, n=%d: norm bits differing", wtype == T_Q8_0 ? "Q8_0" : "Q8_K", n);
+        snprintf(sub, sizeof sub, "sk_hc_norm_quant Q8_0, n=%d: norm bits differing", n);
         result(what, sub, rel_diff(want, b.y), bits_differing(want, b.y) + untouched(b.y, nx, nx + guard));
-        snprintf(sub, sizeof sub, "sk_hc_norm_quant %s, n=%d: quantized values differing from the CPU's", wtype == T_Q8_0 ? "Q8_0" : "Q8_K", n);
+        snprintf(sub, sizeof sub, "sk_hc_norm_quant Q8_0, n=%d: quantized values differing from the CPU's", n);
         result(what, sub, 0, quant_differing(b, wtype, cq, nx));
     }
     // skip-xn Q8_0 fast path: sk_hc_norm_quant_sc + sk_hc_gate_mix_res
@@ -447,7 +441,7 @@ static void check_fused(model *cpu, const bufs &b, const std::string &what, cons
     if (n > 1) crops.push_back(n / 2);
     if (n > 2) crops.push_back(n - 1);
     for (int crop : crops) {
-        for (uint32_t wtype : {(uint32_t)0, (uint32_t)T_Q8_0, (uint32_t)T_Q4_K}) {
+        for (uint32_t wtype : {(uint32_t)0, (uint32_t)T_Q8_0}) {
             const int m = n - crop;
             const size_t ny = (size_t)m * hc * D;
             fill_inputs(b.x, nx, 6.0f, (unsigned)n + 11);
@@ -460,7 +454,7 @@ static void check_fused(model *cpu, const bufs &b, const std::string &what, cons
             memset(b.q, 0x5a, nx);
             sk_hc_combine_norm(wtype, b.x, b.z, b.w, b.y, w_norm, n, crop, hc, D, cpu->rms_eps, b.q, b.d);
             sk_wait();
-            const char *wn = wtype == 0 ? "float" : wtype == T_Q8_0 ? "Q8_0" : "Q8_K";
+            const char *wn = wtype == 0 ? "float" : "Q8_0";
             snprintf(sub, sizeof sub, "sk_hc_combine_norm %s, n=%d crop=%d: residual (%ld bits differ)", wn, n, crop, bits_differing(res, b.x));
             result(what, sub, rel_diff(res, b.x), untouched(b.x, nx, nx + guard));
             std::vector<float> got(b.x, b.x + nx), norm(ny);

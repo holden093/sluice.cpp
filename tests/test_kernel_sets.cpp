@@ -111,27 +111,25 @@ static void dispatch(void) {
     q.hc = 4; // Q4.9e: qwen4exp runs on the GPU
     assert(model_gpu_fit(&q, why, sizeof why));
     q.hc = 0;
-    for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_Q8_0, (uint32_t)T_IQ3_S, (uint32_t)T_IQ4_XS, (uint32_t)T_Q6_K, (uint32_t)T_Q4_K, (uint32_t)T_Q5_K, (uint32_t)T_BF16,
-                       (uint32_t)T_IQ3_XXS, (uint32_t)T_IQ2_XXS, (uint32_t)T_IQ2_XS, (uint32_t)T_IQ2_S, (uint32_t)T_IQ1_M, (uint32_t)T_IQ1_S, (uint32_t)T_MXFP4}) assert(gpu_sycl_type_ok(t));
-    for (uint32_t t : {(uint32_t)T_F16, (uint32_t)T_IQ4_NL, 99u}) assert(!gpu_sycl_type_ok(t));
-    // Q4.9c: the routed experts take the types whose input is Q8_K (IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K, low-bit IQ), gate and up of one type; anything else is refused with a message, in any position
+    for (uint32_t t : {(uint32_t)T_F32, (uint32_t)T_BF16, (uint32_t)T_XE2_Q8, (uint32_t)T_XE2_Q4, (uint32_t)T_XE2_Q3, (uint32_t)T_XE2_Q2}) assert(gpu_sycl_type_ok(t));
+    for (uint32_t t : {(uint32_t)T_F16, (uint32_t)T_Q8_0, (uint32_t)T_Q4_K, (uint32_t)T_IQ4_NL, 99u}) assert(!gpu_sycl_type_ok(t));
+    // Routed experts: 3-part gated MoE requires XE2_* only (mixed allowed); 2-part non-gated MoE allows XE2_*, BF16, F32.
     {
-        const uint32_t ok[] = {T_IQ3_S, T_IQ4_XS, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ1_S}, no[] = {T_BF16, T_F32, T_F16, T_Q8_0, T_IQ4_NL, 99};
-        for (uint32_t g : ok)
-            for (uint32_t d : ok) assert(!gpu_sycl_expert_refusal(g, g, d));
+        const uint32_t xe2_ok[] = {T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2}, no[] = {T_BF16, T_F32, T_F16, T_Q8_0, T_IQ4_NL, T_Q4_K, 99};
+        for (uint32_t g : xe2_ok)
+            for (uint32_t u : xe2_ok)
+                for (uint32_t d : xe2_ok) assert(!gpu_sycl_expert_refusal(g, u, d));
         for (uint32_t b : no) {
-            for (uint32_t g : ok) {
+            for (uint32_t g : xe2_ok) {
                 assert(gpu_sycl_expert_refusal(b, b, g) && gpu_sycl_expert_refusal(g, b, g) && gpu_sycl_expert_refusal(b, g, g) && gpu_sycl_expert_refusal(g, g, b));
                 const char *msg = gpu_sycl_expert_refusal(g, g, b);
-                assert(strstr(msg, "routed expert") && strstr(msg, "IQ4_XS"));
+                assert(strstr(msg, "routed expert") && strstr(msg, "XE2_*"));
             }
         }
-        assert(gpu_sycl_expert_refusal(T_Q4_K, T_Q5_K, T_Q4_K) && strstr(gpu_sycl_expert_refusal(T_Q4_K, T_Q5_K, T_Q4_K), "gate and up"));
-        // 2-part non-gated MoE (gate == UINT32_MAX, NemoChonk — T_F32 is 0): accepts all supported SYCL types including MXFP4, IQ1_S, BF16, Q8_0
-        for (uint32_t u : {(uint32_t)T_MXFP4, (uint32_t)T_IQ1_S, (uint32_t)T_IQ2_XXS, (uint32_t)T_IQ3_S, (uint32_t)T_BF16, (uint32_t)T_Q8_0, (uint32_t)T_F32})
+        for (uint32_t u : {(uint32_t)T_XE2_Q8, (uint32_t)T_XE2_Q4, (uint32_t)T_XE2_Q3, (uint32_t)T_XE2_Q2, (uint32_t)T_BF16, (uint32_t)T_F32})
             assert(!gpu_sycl_expert_refusal(UINT32_MAX, u, u));
-        for (uint32_t b : {(uint32_t)T_F16, (uint32_t)T_IQ4_NL, 99u}) {
-            assert(gpu_sycl_expert_refusal(UINT32_MAX, b, T_MXFP4) && gpu_sycl_expert_refusal(UINT32_MAX, T_MXFP4, b));
+        for (uint32_t b : {(uint32_t)T_F16, (uint32_t)T_Q8_0, (uint32_t)T_MXFP4, (uint32_t)T_IQ4_NL, 99u}) {
+            assert(gpu_sycl_expert_refusal(UINT32_MAX, b, T_XE2_Q4) && gpu_sycl_expert_refusal(UINT32_MAX, T_XE2_Q4, b));
         }
     }
     puts("gpu dispatch: qwen35moe's sizes pick the top-8 kernels; models outside them (counts, hidden size, expert width, DeltaNet sizes, minimum experts) are refused with the dimension; the schedule must be each layer once, in order");

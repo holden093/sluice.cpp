@@ -11,7 +11,7 @@
 
 #include <string>
 
-#include "../src/sycl/kernels_moe_gen.h"
+#include "../src/sycl/kernels_xe2.h"
 #include "../src/sycl/sycl_guard.h"
 #include "../src/sycl/sycl_kernels.h"
 #include "../src/sycl/sycl_mem.h"
@@ -59,16 +59,15 @@ int child(const std::string &what) {
     if (what == "null") run(x, nullptr);
     if (what == "short") run(x, shared(4096));
     if (what == "host") run(x, static_cast<float *>(aligned_alloc(4096, BYTES)));
-    if (what == "table-gen" || what == "table-few") { // one tile of one member whose expert has no weights
+    if (what == "table-xe2" || what == "table-few") { // one tile of one member whose expert has no weights
         const void **table = reinterpret_cast<const void **>(shared(64));
         uint32_t *tiles = reinterpret_cast<uint32_t *>(shared(64)), *idx = reinterpret_cast<uint32_t *>(shared(64));
         tiles[2] = 1;
         int8_t *q = reinterpret_cast<int8_t *>(shared(4096));
         float *d = shared(4096), *y = shared(4096);
-        const uint32_t q4_k = 12;
-        const size_t row_bytes = 144;
-        if (what == "table-gen") sk_mm_experts_gen(q4_k, table, tiles, 1, idx, idx, row_bytes, q, d, y, 256, 16, 16);
-        else sk_mm_experts(q4_k, table, tiles, 1, idx, idx, row_bytes, nullptr, q, d, y, 256, 16, 16);
+        const uint32_t xe2_q4 = 102; // T_XE2_Q4
+        if (what == "table-xe2") sk_xe2_mm_experts(xe2_q4, table, tiles, 1, idx, idx, q, d, y, 256, 16, 16);
+        else sk_mm_experts(xe2_q4, table, tiles, 1, idx, idx, 0, nullptr, q, d, y, 256, 16, 16);
         sk_wait();
     }
     if (what == "mm-w" || what == "mm-x" || what == "mm-y") { // bad w/x/y pointer on sk_mm BF16 own path (kills mutant M2)
@@ -117,7 +116,7 @@ int main(int argc, char **argv) {
         {"null", "sk_rmsnorm", "'y'", "is null"},
         {"short", "sk_rmsnorm", "'y'", "is longer than its allocation"},
         {"host", "sk_rmsnorm", "'y'", "is in no device allocation"},
-        {"table-gen", "sk_mm_experts_gen", "'table'", "is null"},
+        {"table-xe2", "sk_xe2_mm_experts", "'table'", "is null"},
         {"table-few", "sk_mm_experts", "'table'", "is null"},
         {"mm-w", "sk_mm", "'w'", "is null"},
         {"mm-x", "sk_mm", "'x'", "is null"},

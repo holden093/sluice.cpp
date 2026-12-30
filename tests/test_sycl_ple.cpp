@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
     const int il = m->ple_layer, hc = m->hc, D = m->n_embd;
     const size_t row = (size_t)hc * (size_t)D;
     memcpy(m->kv_tokens, ids.data(), ids.size() * sizeof(int));
-    fprintf(stderr, "n-gram table: %s rows of %d values (%s)\n", m->ple_type == T_BF16 ? "BF16" : m->ple_type == T_IQ4_NL ? "IQ4_NL" : "other", m->ple_row, "the table tensor of the model file as loaded, not --ngram-table");
+    fprintf(stderr, "n-gram table: %s rows of %d values (%s)\n", m->ple_type == T_BF16 ? "BF16" : "other", m->ple_row, "the table tensor of the model file as loaded, not --ngram-table");
     fprintf(stderr, "n-gram conv weights: %s; key matrix type %u, value matrix type %u (BF16 = %u)\n", m->ple_conv_type == T_BF16 ? "BF16" : "F16", m->layers[m->ple_layer].ple_key.t->type, m->layers[m->ple_layer].ple_value.t->type, (unsigned)T_BF16);
     struct Step { int n, pos0; };
     const std::vector<Step> seq = {{37, 0}, {1, 37}, {2, 38}, {64, 40}, {300, 104}, {512, 404}, {1, 916}, {63, 917}};
