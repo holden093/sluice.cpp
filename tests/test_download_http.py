@@ -9,12 +9,14 @@ Tests:
   5. 302 redirect HTTPS -> HTTP downgrade refused
   6. Tampered body rejected and .part deleted
   7. --verify-only pass (already verified), missing, and tampered cases
+  8. Direct http:// url entry download without --source
 
 Usage: test_download_http.py SLUICE_DOWNLOAD WORK_DIR
 Exit 77 if openssl is unavailable or sluice-download lacks libcurl.
 """
 import hashlib
 import http.server
+import json
 import os
 import shutil
 import ssl
@@ -32,7 +34,6 @@ if not shutil.which("openssl"):
     print("openssl not found: skipped")
     sys.exit(77)
 
-# Detect libcurl support by attempting an http:// URL (without libcurl it prints the exact stub error).
 os.makedirs(WORK, exist_ok=True)
 shutil.rmtree(WORK, ignore_errors=True)
 os.makedirs(WORK, exist_ok=True)
@@ -42,22 +43,6 @@ SHA = hashlib.sha256(DATA).hexdigest()
 BAD_DATA = bytearray(DATA)
 BAD_DATA[len(BAD_DATA) // 2] ^= 0xFF
 BAD_DATA = bytes(BAD_DATA)
-
-CAT = os.path.join(WORK, "models.catalog")
-with open(CAT, "w") as f:
-    f.write(
-        "[entry test-item]\n"
-        "model = test-model\n"
-        "filename = item.bin\n"
-        "repo = org/repo\n"
-        "revision = rev1\n"
-        "remote_path = item.bin\n"
-        f"size = {len(DATA)}\n"
-        f"sha256 = {SHA}\n"
-        "profile = qwen4exp\n"
-        "runs_on = gpu-cpu\n"
-        "kind = model\n"
-    )
 
 # Generate temp CA + localhost server cert.
 ca_key = os.path.join(WORK, "ca.key")
@@ -128,20 +113,51 @@ ctx.load_cert_chain(srv_crt, srv_key)
 https_srv.socket = ctx.wrap_socket(https_srv.socket, server_side=True)
 threading.Thread(target=https_srv.serve_forever, daemon=True).start()
 
+CFG = os.path.join(WORK, "config.json")
+with open(CFG, "w") as f:
+    json.dump({
+        "version": 1,
+        "models": {
+            "test-item": {
+                "model": "test-model",
+                "filename": "item.bin",
+                "repo": "org/repo",
+                "revision": "rev1",
+                "remote_path": "item.bin",
+                "size": len(DATA),
+                "sha256": SHA,
+                "profile": "qwen4exp",
+                "runs_on": "gpu-cpu",
+                "kind": "model",
+            },
+            "direct-item": {
+                "model": "test-model",
+                "filename": "direct.bin",
+                "url": f"http://127.0.0.1:{http_port}/direct.bin",
+                "size": len(DATA),
+                "sha256": SHA,
+                "profile": "qwen4exp",
+                "runs_on": "gpu-cpu",
+                "kind": "model",
+            },
+        },
+    }, f)
 
-def run_dl(out_dir, source, extra=(), env_extra=None):
+
+def run_dl(out_dir, source, extra=(), env_extra=None, item="test-item"):
     env = dict(os.environ)
     env.pop("SLUICE_DOWNLOAD_SOURCES", None)
     if env_extra:
         env.update(env_extra)
-    return subprocess.run(
-        [BIN, "--catalog", CAT, "--dir", out_dir, "--source", source, *extra, "test-item"],
-        capture_output=True, text=True, env=env, timeout=30,
-    )
+    args = [BIN, "--config", CFG, "--dir", out_dir]
+    if source is not None:
+        args += ["--source", source]
+    args += [*extra, item]
+    return subprocess.run(args, capture_output=True, text=True, env=env, timeout=30)
 
 
-def target_of(d):
-    return os.path.join(d, "test-model", "item.bin")
+def target_of(d, name="item.bin"):
+    return os.path.join(d, "test-model", name)
 
 
 def expect(cond, msg):
@@ -227,6 +243,14 @@ try:
     r_bad = run_dl(d7, f"http://127.0.0.1:{http_port}", extra=("--verify-only",))
     expect(r_bad.returncode != 0 and "SHA-256 mismatch" in r_bad.stderr, f"--verify-only bad failed: {r_bad.returncode} {r_bad.stderr}")
     print("7. --verify-only (ok / missing / tampered): PASS")
+
+    # 8. Direct http:// url entry download without --source
+    STATE["mode"] = "normal"
+    d8 = os.path.join(WORK, "d8")
+    r = run_dl(d8, None, item="direct-item")
+    expect(r.returncode == 0 and open(target_of(d8, "direct.bin"), "rb").read() == DATA,
+           f"direct URL download failed: rc={r.returncode} err={r.stderr}")
+    print("8. Direct http:// url download: PASS")
 finally:
     http_srv.shutdown()
     https_srv.shutdown()

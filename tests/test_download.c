@@ -1,4 +1,5 @@
-// Unit tests for sluice-download: SHA-256 NIST vectors, catalog parser + refusals, file:/// fetch, resume, tamper, fallback.
+// Unit tests for sluice-download: SHA-256 NIST vectors, config.json parser + refusals,
+// tilde/path helpers, local-only & direct URL fetch, resume, tamper, fallback.
 #define _POSIX_C_SOURCE 200809L
 
 #include "catalog.h"
@@ -6,6 +7,7 @@
 #include "sha256.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +35,18 @@ static void write_file_bytes(const char *path, const void *data, size_t len) {
 static int file_exists(const char *path) {
     struct stat st;
     return stat(path, &st) == 0;
+}
+
+static void expect_load_fail(const char *path, const char *json, const char *label) {
+    dl_catalog cat;
+    char err[512];
+    write_file_bytes(path, json, strlen(json));
+    int rc = dl_catalog_load(path, &cat, err, sizeof(err));
+    if (rc == 0) {
+        fprintf(stderr, "FAIL: expected load failure for '%s'\n", label);
+        dl_catalog_free(&cat);
+        abort();
+    }
 }
 
 static void test_sha256_vectors(void) {
@@ -72,104 +86,215 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
     char err[512];
 
     assert(dl_catalog_load(real_catalog, &cat, err, sizeof(err)) == 0);
+    assert(cat.version == 1);
+    assert(cat.default_model != NULL && strcmp(cat.default_model, "qwen4-xe2-q4-d8") == 0);
+    assert(cat.models_dir != NULL && strcmp(cat.models_dir, "models") == 0);
+    assert(cat.server.has_unix && cat.server.unix_enabled == 1 && cat.server.unix_path == NULL);
+    assert(cat.server.has_host && strcmp(cat.server.host, "127.0.0.1") == 0);
+    assert(cat.server.has_port && cat.server.port == 8080);
+    assert(cat.server.has_idle_release && fabs(cat.server.idle_release - 300.0) < 1e-9);
+    assert(cat.server.has_grow_background && cat.server.grow_background == 1);
+    assert(cat.server.has_preload_hot && cat.server.preload_hot == 1);
+    assert(cat.server.has_queue && cat.server.queue == 4);
     assert(cat.count == 4u);
+
     const dl_entry *e = dl_catalog_find(&cat, "qwen4-xe2-q4-d8");
     assert(e != NULL);
     assert(strcmp(e->filename, "Qwen4-35B-A3B-XE2-Q4-D8.sluice") == 0);
+    assert(e->has_size && e->has_sha256);
     assert(e->table != NULL && strcmp(e->table, "qwen4-ple-bf16") == 0);
+    assert(e->settings.has_ctx_size && e->settings.ctx_size == 32768);
+    assert(e->settings.has_batch_size && e->settings.batch_size == 2048);
+    assert(e->settings.has_cache_mib && e->settings.cache_mib == 8192);
+    assert(e->settings.has_draft_max && e->settings.draft_max == 1);
+    assert(e->settings.has_think && e->settings.think == 1);
+    assert(e->settings.has_effort && strcmp(e->settings.effort, "high") == 0);
+    assert(e->settings.has_temp && fabs(e->settings.temp - 1.0) < 1e-9);
+    assert(e->settings.has_top_p && fabs(e->settings.top_p - 0.95) < 1e-9);
+    assert(e->settings.has_top_k && e->settings.top_k == 20);
+    assert(e->settings.has_min_p && fabs(e->settings.min_p - 0.0) < 1e-9);
+    assert(e->settings.has_presence_penalty && fabs(e->settings.presence_penalty - 0.0) < 1e-9);
+    assert(e->npresets == 2u);
+    const dl_preset *planner = dl_preset_find(e, "planner");
+    assert(planner != NULL && planner->settings.has_think && planner->settings.think == 1);
+    assert(planner->settings.has_effort && strcmp(planner->settings.effort, "high") == 0);
+    const dl_preset *chat = dl_preset_find(e, "chat");
+    assert(chat != NULL && chat->settings.has_think && chat->settings.think == 0);
+    assert(chat->settings.has_presence_penalty && fabs(chat->settings.presence_penalty - 1.5) < 1e-9);
+    assert(dl_preset_find(e, "missing") == NULL);
+
     const dl_entry *q3l = dl_catalog_find(&cat, "qwen4-xe2-q3l-d8");
     assert(q3l != NULL && q3l->table != NULL && strcmp(q3l->table, "qwen4-ple-bf16") == 0);
+    assert(dl_preset_find(q3l, "planner") != NULL && dl_preset_find(q3l, "chat") != NULL);
     const dl_entry *q3m = dl_catalog_find(&cat, "qwen4-xe2-q3m-d4");
     assert(q3m != NULL && q3m->table != NULL && strcmp(q3m->table, "qwen4-ple-bf16") == 0);
+    assert(dl_preset_find(q3m, "planner") != NULL && dl_preset_find(q3m, "chat") != NULL);
     const dl_entry *tbl = dl_catalog_find(&cat, "qwen4-ple-bf16");
     assert(tbl != NULL && tbl->kind != NULL && strcmp(tbl->kind, "table") == 0);
+    assert(tbl->size == 40960917696ULL);
     dl_catalog_free(&cat);
 
-    // Path traversal refusal in model and filename.
     char bad_path[1024];
-    snprintf(bad_path, sizeof(bad_path), "%s/bad_model.catalog", work);
-    const char *bad_model =
-        "[entry evil]\n"
-        "model = ../escape\n"
-        "filename = a.gguf\n"
-        "repo = o/r\n"
-        "revision = abc123\n"
-        "remote_path = a.gguf\n"
-        "size = 3\n"
-        "sha256 = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n";
-    write_file_bytes(bad_path, bad_model, strlen(bad_model));
-    assert(dl_catalog_load(bad_path, &cat, err, sizeof(err)) != 0);
+    snprintf(bad_path, sizeof(bad_path), "%s/bad_config.json", work);
 
-    const char *bad_fname =
-        "[entry evil]\n"
-        "model = safe\n"
-        "filename = sub/escape.gguf\n"
-        "repo = o/r\n"
-        "revision = abc123\n"
-        "remote_path = a.gguf\n"
-        "size = 3\n"
-        "sha256 = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n";
-    write_file_bytes(bad_path, bad_fname, strlen(bad_fname));
-    assert(dl_catalog_load(bad_path, &cat, err, sizeof(err)) != 0);
+    // Non-object root, bad JSON, legacy INI catalog, missing/bad version.
+    expect_load_fail(bad_path, "[]", "array root");
+    expect_load_fail(bad_path, "{broken", "syntax error");
+    expect_load_fail(bad_path, "[entry legacy]\nmodel = a\n", "legacy ini format");
+    expect_load_fail(bad_path, "{}", "missing version");
+    expect_load_fail(bad_path, "{\"version\": 2}", "version 2");
+    expect_load_fail(bad_path, "{\"version\": \"1\"}", "string version");
+    expect_load_fail(bad_path, "{\"version\": 1, \"extra\": true}", "unknown root key");
+    expect_load_fail(bad_path, "{\"version\": 1, \"version\": 1}", "duplicate root key");
 
-    const char *bad_remote =
-        "[entry evil]\n"
-        "model = safe\n"
-        "filename = a.gguf\n"
-        "repo = o/r\n"
-        "revision = abc123\n"
-        "remote_path = ../secret\n"
-        "size = 3\n"
-        "sha256 = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n";
-    write_file_bytes(bad_path, bad_remote, strlen(bad_remote));
-    assert(dl_catalog_load(bad_path, &cat, err, sizeof(err)) != 0);
+    // Server validation failures.
+    expect_load_fail(bad_path, "{\"version\": 1, \"server\": {\"bogus\": 1}}", "unknown server key");
+    expect_load_fail(bad_path, "{\"version\": 1, \"server\": {\"port\": 0}}", "port 0");
+    expect_load_fail(bad_path, "{\"version\": 1, \"server\": {\"port\": 70000}}", "port too large");
+    expect_load_fail(bad_path, "{\"version\": 1, \"server\": {\"unix\": 123}}", "unix wrong type");
+    expect_load_fail(bad_path, "{\"version\": 1, \"server\": {\"queue\": true}}", "bool for int");
 
-    const char *bad_sha =
-        "[entry evil]\n"
-        "model = safe\n"
-        "filename = a.gguf\n"
-        "repo = o/r\n"
-        "revision = abc123\n"
-        "remote_path = a.gguf\n"
-        "size = 3\n"
-        "sha256 = not-a-sha\n";
-    write_file_bytes(bad_path, bad_sha, strlen(bad_sha));
-    assert(dl_catalog_load(bad_path, &cat, err, sizeof(err)) != 0);
+    // Entry validation failures.
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"evil\":{\"model\":\"../escape\",\"filename\":\"a.sluice\","
+        "\"repo\":\"o/r\",\"revision\":\"r1\",\"remote_path\":\"a.sluice\",\"size\":3,"
+        "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}}}",
+        "model traversal");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"evil\":{\"model\":\"safe\",\"filename\":\"sub/escape.sluice\","
+        "\"repo\":\"o/r\",\"revision\":\"r1\",\"remote_path\":\"a.sluice\",\"size\":3,"
+        "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}}}",
+        "filename slash");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"evil\":{\"model\":\"safe\",\"filename\":\"a.sluice\","
+        "\"repo\":\"o/r\",\"revision\":\"r1\",\"remote_path\":\"../secret\",\"size\":3,"
+        "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}}}",
+        "remote_path traversal");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"evil\":{\"model\":\"safe\",\"filename\":\"a.sluice\","
+        "\"repo\":\"o/r\",\"revision\":\"r1\",\"remote_path\":\"a.sluice\",\"size\":3,"
+        "\"sha256\":\"not-a-sha\"}}}",
+        "bad sha256");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"evil\":{\"model\":\"safe\",\"filename\":\"a.sluice\","
+        "\"url\":\"ftp://example.com/a.sluice\",\"size\":3,"
+        "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}}}",
+        "bad url scheme");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"evil\":{\"model\":\"safe\",\"filename\":\"a.sluice\","
+        "\"url\":\"file://evilhost/a.sluice\",\"size\":3,"
+        "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}}}",
+        "file:// non-empty host");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"evil\":{\"model\":\"safe\",\"filename\":\"a.sluice\","
+        "\"url\":\"https://example.com/a.sluice\",\"repo\":\"o/r\",\"revision\":\"r1\","
+        "\"remote_path\":\"a.sluice\",\"size\":3,"
+        "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}}}",
+        "both url and repo");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"evil\":{\"model\":\"safe\",\"filename\":\"a.sluice\","
+        "\"url\":\"https://example.com/a.sluice\"}}}",
+        "downloadable url missing size/sha256");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"a\":{\"model\":\"safe\",\"filename\":\"a.sluice\","
+        "\"repo\":\"o/r\",\"revision\":\"r1\",\"remote_path\":\"a.sluice\",\"size\":3,"
+        "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\","
+        "\"table\":\"nonexistent\"}}}",
+        "missing table ref");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"default_model\":\"nope\",\"models\":{\"a\":{\"path\":\"/tmp/x.sluice\"}}}",
+        "missing default_model");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"a\":{\"path\":\"/tmp/x.sluice\",\"unknown_entry_key\":1}}}",
+        "unknown entry key");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"a\":{\"path\":\"/tmp/x.sluice\",\"settings\":{\"bad_key\":1}}}}",
+        "unknown settings key");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"a\":{\"path\":\"/tmp/x.sluice\",\"presets\":{\"p\":{\"bad\":1}}}}}",
+        "unknown preset key");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"a\":{\"path\":\"/tmp/x.sluice\",\"settings\":{\"lora\":[123]}}}}",
+        "lora non-string item");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"a\":{\"path\":\"/tmp/x.sluice\",\"sha256\":\"bad\"}}}",
+        "local entry invalid optional sha256");
 
-    const char *missing_ref =
-        "[entry a]\n"
-        "model = safe\n"
-        "filename = a.gguf\n"
-        "repo = o/r\n"
-        "revision = abc123\n"
-        "remote_path = a.gguf\n"
-        "size = 3\n"
-        "sha256 = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
-        "table = nonexistent\n";
-    write_file_bytes(bad_path, missing_ref, strlen(missing_ref));
-    assert(dl_catalog_load(bad_path, &cat, err, sizeof(err)) != 0);
+    // Valid custom config with unix string path, lora string & array, local-only entry, and ~ expansion.
+    const char *custom_json =
+        "{"
+        "  \"version\": 1,"
+        "  \"models_dir\": \"~/my-models\","
+        "  \"server\": { \"unix\": \"/tmp/custom-sluice.sock\", \"port\": 9090 },"
+        "  \"models\": {"
+        "    \"local-a\": {"
+        "      \"path\": \"~/weights/a.sluice\","
+        "      \"settings\": { \"lora\": \"~/lora/one.gguf\", \"preset\": \"fast\" },"
+        "      \"presets\": { \"fast\": { \"lora\": [\"l1.gguf\", \"l2.gguf\"], \"think\": false } }"
+        "    }"
+        "  }"
+        "}";
+    write_file_bytes(bad_path, custom_json, strlen(custom_json));
+    assert(dl_catalog_load(bad_path, &cat, err, sizeof(err)) == 0);
+    assert(cat.server.has_unix && cat.server.unix_enabled == 1);
+    assert(cat.server.unix_path != NULL && strcmp(cat.server.unix_path, "/tmp/custom-sluice.sock") == 0);
+    const dl_entry *la = dl_catalog_find(&cat, "local-a");
+    assert(la != NULL && !la->has_size && !la->has_sha256);
+    assert(la->settings.has_lora && la->settings.nlora == 1u && strcmp(la->settings.lora[0], "~/lora/one.gguf") == 0);
+    const dl_preset *fp = dl_preset_find(la, "fast");
+    assert(fp != NULL && fp->settings.has_lora && fp->settings.nlora == 2u);
+    assert(strcmp(fp->settings.lora[0], "l1.gguf") == 0 && strcmp(fp->settings.lora[1], "l2.gguf") == 0);
 
-    const char *dup_entry =
-        "[entry a]\n"
-        "model = safe\n"
-        "filename = a.gguf\n"
-        "repo = o/r\n"
-        "revision = abc123\n"
-        "remote_path = a.gguf\n"
-        "size = 3\n"
-        "sha256 = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
-        "[entry a]\n"
-        "model = safe\n"
-        "filename = b.gguf\n"
-        "repo = o/r\n"
-        "revision = abc123\n"
-        "remote_path = b.gguf\n"
-        "size = 3\n"
-        "sha256 = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n";
-    write_file_bytes(bad_path, dup_entry, strlen(dup_entry));
-    assert(dl_catalog_load(bad_path, &cat, err, sizeof(err)) != 0);
+    // Tilde expansion + find_by_path.
+    const char *orig_home = getenv("HOME");
+    char *saved_home = orig_home ? strdup(orig_home) : NULL;
+    char fake_home[512];
+    snprintf(fake_home, sizeof(fake_home), "%s/fakehome", work);
+    mkdir(fake_home, 0755);
+    assert(setenv("HOME", fake_home, 1) == 0);
 
-    printf("catalog parse + refusals: ok\n");
+    char resolved[1024], expected_path[1024];
+    snprintf(expected_path, sizeof(expected_path), "%s/weights/a.sluice", fake_home);
+    assert(dl_resolve_entry_path(&cat, la, NULL, resolved, sizeof(resolved)) == 0);
+    assert(strcmp(resolved, expected_path) == 0);
+    assert(dl_catalog_find_by_path(&cat, "~/weights/a.sluice") == la);
+    assert(dl_catalog_find_by_path(&cat, expected_path) == la);
+
+    // Config path resolution order.
+    char xdg_dir[512], xdg_sluice[544], xdg_cfg[600];
+    snprintf(xdg_dir, sizeof(xdg_dir), "%s/xdg", work);
+    snprintf(xdg_sluice, sizeof(xdg_sluice), "%s/sluice", xdg_dir);
+    snprintf(xdg_cfg, sizeof(xdg_cfg), "%s/config.json", xdg_sluice);
+    mkdir(xdg_dir, 0755);
+    mkdir(xdg_sluice, 0755);
+    write_file_bytes(xdg_cfg, "{\"version\":1}", 13);
+
+    const char *orig_xdg = getenv("XDG_CONFIG_HOME");
+    char *saved_xdg = orig_xdg ? strdup(orig_xdg) : NULL;
+    const char *orig_scfg = getenv("SLUICE_CONFIG_FILE");
+    char *saved_scfg = orig_scfg ? strdup(orig_scfg) : NULL;
+
+    unsetenv("SLUICE_CONFIG_FILE");
+    assert(setenv("XDG_CONFIG_HOME", xdg_dir, 1) == 0);
+    int is_exp = -1;
+    assert(dl_config_resolve_path(NULL, resolved, sizeof(resolved), &is_exp, err, sizeof(err)) == 0);
+    assert(is_exp == 0 && strcmp(resolved, xdg_cfg) == 0);
+
+    // Explicit path overrides XDG.
+    assert(dl_config_resolve_path(bad_path, resolved, sizeof(resolved), &is_exp, err, sizeof(err)) == 0);
+    assert(is_exp == 1 && strcmp(resolved, bad_path) == 0);
+
+    // Missing explicit SLUICE_CONFIG_FILE fails with is_explicit == 1.
+    assert(setenv("SLUICE_CONFIG_FILE", "/nonexistent/sluice/config.json", 1) == 0);
+    assert(dl_config_resolve_path(NULL, resolved, sizeof(resolved), &is_exp, err, sizeof(err)) != 0);
+    assert(is_exp == 1);
+
+    if (saved_scfg) { setenv("SLUICE_CONFIG_FILE", saved_scfg, 1); free(saved_scfg); } else { unsetenv("SLUICE_CONFIG_FILE"); }
+    if (saved_xdg) { setenv("XDG_CONFIG_HOME", saved_xdg, 1); free(saved_xdg); } else { unsetenv("XDG_CONFIG_HOME"); }
+    if (saved_home) { setenv("HOME", saved_home, 1); free(saved_home); } else { unsetenv("HOME"); }
+    dl_catalog_free(&cat);
+
+    printf("config.json parse + refusals + resolution: ok\n");
 }
 
 static void test_fetch_resume_tamper_fallback(const char *work) {
@@ -210,7 +335,9 @@ static void test_fetch_resume_tamper_fallback(const char *work) {
     entry.revision = "rev1";
     entry.remote_path = "demo.gguf";
     entry.size = (uint64_t)plen;
+    entry.has_size = 1;
     memcpy(entry.sha256, expected_hex, sizeof(expected_hex));
+    entry.has_sha256 = 1;
 
     char uri1[600], uri2[600], uri_bad[600];
     snprintf(uri1, sizeof(uri1), "file://%s", mirror1);
@@ -286,7 +413,63 @@ static void test_fetch_resume_tamper_fallback(const char *work) {
     assert(vn == strlen(sentinel) && memcmp(vbuf, sentinel, vn) == 0);
     unlink(part);
 
-    printf("fetch/resume/tamper/fallback: ok\n");
+    // 8. Direct file:/// URL download without opts->sources.
+    char direct_url[1100], dst_url[512];
+    snprintf(direct_url, sizeof(direct_url), "file://%s", src_file);
+    snprintf(dst_url, sizeof(dst_url), "%s/dst_url", work);
+    dl_entry url_entry;
+    memset(&url_entry, 0, sizeof(url_entry));
+    url_entry.name = "direct";
+    url_entry.model = "direct-model";
+    url_entry.filename = "direct.sluice";
+    url_entry.url = direct_url;
+    url_entry.size = (uint64_t)plen;
+    url_entry.has_size = 1;
+    memcpy(url_entry.sha256, expected_hex, sizeof(expected_hex));
+    url_entry.has_sha256 = 1;
+    dl_fetch_opts opts_empty = { dst_url, NULL, 0u, 0 };
+    assert(dl_fetch_entry(&url_entry, &opts_empty, err, sizeof(err)) == 0);
+    char url_target[1024];
+    assert(dl_target_path(dst_url, &url_entry, url_target, sizeof(url_target)) == 0);
+    assert(file_exists(url_target));
+
+    // 9. Local-only entry (no size/sha256 pinned): present succeeds, missing fails.
+    dl_entry local_entry;
+    memset(&local_entry, 0, sizeof(local_entry));
+    local_entry.name = "local";
+    local_entry.path = src_file;
+    assert(dl_fetch_entry(&local_entry, &opts_empty, err, sizeof(err)) == 0);
+    local_entry.path = "/nonexistent/sluice/local.sluice";
+    assert(dl_fetch_entry(&local_entry, &opts_empty, err, sizeof(err)) != 0);
+
+    // 10. Entry with explicit path + repo/revision/remote_path (NULL model/filename) fetched from file:// source.
+    char repo_dir1[600], repo_dir2[640], repo_dir3[680], repo_dir4[720], repo_file[768], path_dst[600];
+    snprintf(repo_dir1, sizeof(repo_dir1), "%s/owner", mirror2);
+    snprintf(repo_dir2, sizeof(repo_dir2), "%s/repo", repo_dir1);
+    snprintf(repo_dir3, sizeof(repo_dir3), "%s/resolve", repo_dir2);
+    snprintf(repo_dir4, sizeof(repo_dir4), "%s/rev1", repo_dir3);
+    snprintf(repo_file, sizeof(repo_file), "%s/by_repo.sluice", repo_dir4);
+    snprintf(path_dst, sizeof(path_dst), "%s/dst_path_repo/out.sluice", work);
+    mkdir(repo_dir1, 0755);
+    mkdir(repo_dir2, 0755);
+    mkdir(repo_dir3, 0755);
+    mkdir(repo_dir4, 0755);
+    write_file_bytes(repo_file, payload, plen);
+    dl_entry path_repo_entry;
+    memset(&path_repo_entry, 0, sizeof(path_repo_entry));
+    path_repo_entry.name = "path-repo";
+    path_repo_entry.path = path_dst;
+    path_repo_entry.repo = "owner/repo";
+    path_repo_entry.revision = "rev1";
+    path_repo_entry.remote_path = "by_repo.sluice";
+    path_repo_entry.size = (uint64_t)plen;
+    path_repo_entry.has_size = 1;
+    memcpy(path_repo_entry.sha256, expected_hex, sizeof(expected_hex));
+    path_repo_entry.has_sha256 = 1;
+    assert(dl_fetch_entry(&path_repo_entry, &opts_ok, err, sizeof(err)) == 0);
+    assert(file_exists(path_dst));
+
+    printf("fetch/resume/tamper/fallback/url/local/path+repo: ok\n");
 }
 
 int main(int argc, char **argv) {

@@ -1,4 +1,4 @@
-// Standalone model downloader for sluice (catalog lookup, atomic resume, SHA-256 verification).
+// Standalone model downloader for sluice (config.json lookup, atomic resume, SHA-256 verification).
 #define _POSIX_C_SOURCE 200809L
 
 #include "catalog.h"
@@ -21,12 +21,12 @@ static void print_usage(FILE *out) {
         "Download and verify pinned model files into <dir>/<model>/<filename>.\n"
         "\n"
         "Options:\n"
-        "  --list           List catalog entries and exit.\n"
-        "  --info NAME      Show details for catalog entry NAME and exit.\n"
-        "  --dir DIR        Target base directory (default: models).\n"
+        "  --list           List configured model entries and exit.\n"
+        "  --info NAME      Show details for model entry NAME and exit.\n"
+        "  --dir DIR        Target base directory (default: models_dir from config.json, else models).\n"
         "  --source URI     Source base URI (repeatable, tried in order).\n"
         "                   Overrides SLUICE_DOWNLOAD_SOURCES.\n"
-        "  --catalog FILE   Use catalog FILE instead of the default catalog.\n"
+        "  --config FILE    Use config.json FILE instead of the default config.\n"
         "  --verify-only    Verify already-downloaded files without downloading.\n"
         "  --no-table       Skip downloading the paired n-gram table.\n"
         "  -h, --help       Print this help text and exit.\n"
@@ -34,7 +34,7 @@ static void print_usage(FILE *out) {
         "\n"
         "Environment:\n"
         "  SLUICE_DOWNLOAD_SOURCES  Space- or comma-separated fallback source URIs.\n"
-        "  SLUICE_CATALOG_FILE      Default catalog file path.\n"
+        "  SLUICE_CONFIG_FILE       Default config.json file path.\n"
         "\n"
         "Transports: file:///%s\n",
         dl_has_curl() ? ", http://, https:// (libcurl)" : " (built without libcurl; http/https unavailable)");
@@ -53,39 +53,77 @@ static void print_size_human(uint64_t bytes) {
 static void cmd_list(const dl_catalog *cat) {
     for (size_t i = 0; i < cat->count; i++) {
         const dl_entry *e = &cat->items[i];
-        printf("%-28s  %-6s  %-8s  %10.2f GB  %s/%s\n",
-               e->name,
-               e->kind ? e->kind : "model",
-               e->runs_on ? e->runs_on : "unknown",
-               (double)e->size / 1e9,
-               e->model,
-               e->filename);
+        const int is_def = (cat->default_model && strcmp(cat->default_model, e->name) == 0);
+        char size_buf[32];
+        if (e->has_size) {
+            snprintf(size_buf, sizeof(size_buf), "%10.2f GB", (double)e->size / 1e9);
+        } else {
+            snprintf(size_buf, sizeof(size_buf), "%13s", "local");
+        }
+        if (e->path) {
+            printf("%-28s  %-6s  %-8s  %s  %s%s\n",
+                   e->name,
+                   e->kind ? e->kind : "model",
+                   e->runs_on ? e->runs_on : "unknown",
+                   size_buf,
+                   e->path,
+                   is_def ? " (default)" : "");
+        } else {
+            printf("%-28s  %-6s  %-8s  %s  %s/%s%s\n",
+                   e->name,
+                   e->kind ? e->kind : "model",
+                   e->runs_on ? e->runs_on : "unknown",
+                   size_buf,
+                   e->model,
+                   e->filename,
+                   is_def ? " (default)" : "");
+        }
     }
 }
 
-static int cmd_info(const dl_catalog *cat, const char *name, const char *base_dir) {
+static int cmd_info(const dl_catalog *cat, const char *name, const char *dir_override) {
     const dl_entry *e = dl_catalog_find(cat, name);
     if (!e) {
-        fprintf(stderr, "error: unknown catalog entry '%s' (run --list)\n", name);
+        fprintf(stderr, "error: unknown model entry '%s' (run --list)\n", name);
         return 1;
     }
     char target[4096];
-    if (dl_target_path(base_dir, e, target, sizeof(target)) != 0) {
+    if (dl_resolve_entry_path(cat, e, dir_override, target, sizeof(target)) != 0) {
         fprintf(stderr, "error: invalid target path for '%s'\n", name);
         return 1;
     }
+    const int is_def = (cat->default_model && strcmp(cat->default_model, e->name) == 0);
     printf("name:        %s\n", e->name);
+    if (is_def) {
+        printf("default:     yes\n");
+    }
     printf("kind:        %s\n", e->kind ? e->kind : "model");
-    printf("model:       %s\n", e->model);
-    printf("filename:    %s\n", e->filename);
+    if (e->model) {
+        printf("model:       %s\n", e->model);
+    }
+    if (e->filename) {
+        printf("filename:    %s\n", e->filename);
+    }
+    if (e->path) {
+        printf("path:        %s\n", e->path);
+    }
     printf("target:      %s\n", target);
-    printf("repo:        %s\n", e->repo);
-    printf("revision:    %s\n", e->revision);
-    printf("remote_path: %s\n", e->remote_path);
+    if (e->url) {
+        printf("url:         %s\n", e->url);
+    }
+    if (e->repo) {
+        printf("repo:        %s\n", e->repo);
+        printf("revision:    %s\n", e->revision);
+        printf("remote_path: %s\n", e->remote_path);
+    }
     printf("size:        ");
-    print_size_human(e->size);
+    if (e->has_size) {
+        print_size_human(e->size);
+    } else {
+        printf("unspecified (local-only)");
+    }
     printf("\n");
-    printf("sha256:      %s\n", e->sha256);
+    printf("sha256:      %s\n", e->has_sha256 ? e->sha256 : "unspecified (local-only)");
     printf("profile:     %s\n", e->profile ? e->profile : "none");
     printf("runs_on:     %s\n", e->runs_on ? e->runs_on : "unknown");
     printf("license:     %s\n", e->license ? e->license : "see upstream repository");
@@ -94,6 +132,13 @@ static int cmd_info(const dl_catalog *cat, const char *name, const char *base_di
     }
     for (size_t i = 0; i < e->nparts; i++) {
         printf("part:        %s\n", e->parts[i]);
+    }
+    if (e->npresets > 0) {
+        printf("presets:     ");
+        for (size_t i = 0; i < e->npresets; i++) {
+            printf("%s%s", i ? ", " : "", e->presets[i].name);
+        }
+        printf("\n");
     }
     if (e->notes) {
         printf("notes:       %s\n", e->notes);
@@ -215,8 +260,8 @@ static int fetch_with_deps(const dl_catalog *cat, const dl_entry *entry, const d
 int main(int argc, char **argv) {
     int do_list = 0;
     const char *info_name = NULL;
-    const char *base_dir = "models";
-    const char *catalog_path = NULL;
+    const char *dir_override = NULL;
+    const char *config_path = NULL;
     const char *target_name = NULL;
     int verify_only = 0;
     int no_table = 0;
@@ -254,14 +299,14 @@ int main(int argc, char **argv) {
                 free((void *)cli_sources);
                 return 2;
             }
-            base_dir = argv[++i];
-        } else if (strcmp(arg, "--catalog") == 0) {
+            dir_override = argv[++i];
+        } else if (strcmp(arg, "--config") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "error: --catalog requires a FILE argument\n");
+                fprintf(stderr, "error: --config requires a FILE argument\n");
                 free((void *)cli_sources);
                 return 2;
             }
-            catalog_path = argv[++i];
+            config_path = argv[++i];
         } else if (strcmp(arg, "--source") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --source requires a URI argument\n");
@@ -289,19 +334,18 @@ int main(int argc, char **argv) {
         }
     }
 
-    char resolved_catalog[4096];
-    if (!catalog_path) {
-        if (dl_catalog_default_path(resolved_catalog, sizeof(resolved_catalog)) != 0) {
-            fprintf(stderr, "error: cannot find models.catalog (pass --catalog FILE or set SLUICE_CATALOG_FILE)\n");
-            free((void *)cli_sources);
-            return 1;
-        }
-        catalog_path = resolved_catalog;
+    char resolved_config[4096];
+    int is_explicit = 0;
+    char err[640];
+    if (dl_config_resolve_path(config_path, resolved_config, sizeof(resolved_config),
+                               &is_explicit, err, sizeof(err)) != 0) {
+        fprintf(stderr, "error: %s (pass --config FILE or set SLUICE_CONFIG_FILE)\n", err);
+        free((void *)cli_sources);
+        return 1;
     }
 
     dl_catalog cat;
-    char err[640];
-    if (dl_catalog_load(catalog_path, &cat, err, sizeof(err)) != 0) {
+    if (dl_catalog_load(resolved_config, &cat, err, sizeof(err)) != 0) {
         fprintf(stderr, "error: %s\n", err);
         free((void *)cli_sources);
         return 1;
@@ -315,13 +359,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (info_name) {
-        rc = cmd_info(&cat, info_name, base_dir);
+        rc = cmd_info(&cat, info_name, dir_override);
         dl_catalog_free(&cat);
         free((void *)cli_sources);
         return rc;
     }
     if (!target_name) {
-        fprintf(stderr, "error: specify a catalog entry NAME (or --list / --info NAME)\n");
+        fprintf(stderr, "error: specify a model entry NAME (or --list / --info NAME)\n");
         print_usage(stderr);
         dl_catalog_free(&cat);
         free((void *)cli_sources);
@@ -330,7 +374,18 @@ int main(int argc, char **argv) {
 
     const dl_entry *entry = dl_catalog_find(&cat, target_name);
     if (!entry) {
-        fprintf(stderr, "error: unknown catalog entry '%s' (run --list)\n", target_name);
+        fprintf(stderr, "error: unknown model entry '%s' (run --list)\n", target_name);
+        dl_catalog_free(&cat);
+        free((void *)cli_sources);
+        return 1;
+    }
+
+    const char *raw_base = (dir_override && dir_override[0] != '\0') ? dir_override
+                         : (cat.models_dir && cat.models_dir[0] != '\0') ? cat.models_dir
+                         : "models";
+    char base_dir[4096];
+    if (dl_expand_tilde(raw_base, base_dir, sizeof(base_dir)) != 0) {
+        fprintf(stderr, "error: cannot expand models directory '%s'\n", raw_base);
         dl_catalog_free(&cat);
         free((void *)cli_sources);
         return 1;

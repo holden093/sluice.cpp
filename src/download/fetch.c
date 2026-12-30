@@ -129,7 +129,11 @@ int dl_verify_file(const char *path, const dl_entry *entry, char *err, size_t er
         set_err(err, err_size, msg);
         return -1;
     }
-    if ((uint64_t)st.st_size != entry->size) {
+
+    const int check_size = entry->has_size || !entry->path || entry->size > 0;
+    const int check_sha  = entry->has_sha256 || !entry->path || entry->sha256[0] != '\0';
+
+    if (check_size && (uint64_t)st.st_size != entry->size) {
         char msg[512];
         snprintf(msg, sizeof(msg), "%s: size mismatch for '%s' (got %" PRIu64 ", expected %" PRIu64 ")",
                  entry->name, path, (uint64_t)st.st_size, entry->size);
@@ -137,27 +141,29 @@ int dl_verify_file(const char *path, const dl_entry *entry, char *err, size_t er
         return -1;
     }
 
-    char hex[DL_SHA256_HEX_SIZE];
-    uint64_t actual_size = 0;
-    if (dl_sha256_file(path, hex, &actual_size) != 0) {
-        char msg[512];
-        snprintf(msg, sizeof(msg), "%s: cannot hash '%s': %s", entry->name, path, strerror(errno));
-        set_err(err, err_size, msg);
-        return -1;
-    }
-    if (actual_size != entry->size) {
-        char msg[512];
-        snprintf(msg, sizeof(msg), "%s: size mismatch for '%s' (got %" PRIu64 ", expected %" PRIu64 ")",
-                 entry->name, path, actual_size, entry->size);
-        set_err(err, err_size, msg);
-        return -1;
-    }
-    if (strcmp(hex, entry->sha256) != 0) {
-        char msg[512];
-        snprintf(msg, sizeof(msg), "%s: SHA-256 mismatch for '%s' (got %s, expected %s)",
-                 entry->name, path, hex, entry->sha256);
-        set_err(err, err_size, msg);
-        return -1;
+    if (check_sha) {
+        char hex[DL_SHA256_HEX_SIZE];
+        uint64_t actual_size = 0;
+        if (dl_sha256_file(path, hex, &actual_size) != 0) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "%s: cannot hash '%s': %s", entry->name, path, strerror(errno));
+            set_err(err, err_size, msg);
+            return -1;
+        }
+        if (check_size && actual_size != entry->size) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "%s: size mismatch for '%s' (got %" PRIu64 ", expected %" PRIu64 ")",
+                     entry->name, path, actual_size, entry->size);
+            set_err(err, err_size, msg);
+            return -1;
+        }
+        if (strcmp(hex, entry->sha256) != 0) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "%s: SHA-256 mismatch for '%s' (got %s, expected %s)",
+                     entry->name, path, hex, entry->sha256);
+            set_err(err, err_size, msg);
+            return -1;
+        }
     }
     return 0;
 }
@@ -275,10 +281,19 @@ static int fetch_from_file_uri(const char *uri, const dl_entry *entry, const cha
     for (int i = 0; i < 3; i++) {
         int w = -1;
         if (i == 0) {
+            if (!entry->model || !entry->filename) {
+                continue;
+            }
             w = snprintf(cand, sizeof(cand), sub_fmt[i], root, entry->model, entry->filename);
         } else if (i == 1) {
+            if (!entry->filename) {
+                continue;
+            }
             w = snprintf(cand, sizeof(cand), sub_fmt[i], root, entry->filename);
         } else {
+            if (!entry->repo || !entry->revision || !entry->remote_path) {
+                continue;
+            }
             w = snprintf(cand, sizeof(cand), sub_fmt[i], root, entry->repo, entry->revision, entry->remote_path);
         }
         if (w < 0 || (size_t)w >= sizeof(cand)) {
@@ -294,6 +309,16 @@ static int fetch_from_file_uri(const char *uri, const dl_entry *entry, const cha
     snprintf(msg, sizeof(msg), "file not found under source '%s'", uri);
     set_err(err, err_size, msg);
     return -1;
+}
+
+static int fetch_from_direct_file_url(const char *url, const dl_entry *entry, const char *part_path,
+                                      uint64_t resume_from, char *err, size_t err_size) {
+    char src_path[4096];
+    if (parse_file_uri(url, src_path, sizeof(src_path)) != 0) {
+        set_err(err, err_size, "invalid file:/// URL");
+        return -1;
+    }
+    return copy_from_file(src_path, part_path, entry->size, resume_from, err, err_size);
 }
 
 #ifdef SLUICE_HAVE_CURL
@@ -345,20 +370,8 @@ static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata
     return w;
 }
 
-static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const char *part_path,
-                               uint64_t resume_from, char *err, size_t err_size) {
-    size_t ulen = strlen(uri);
-    while (ulen > 0 && uri[ulen - 1u] == '/') {
-        ulen--;
-    }
-    char url[4096];
-    int uw = snprintf(url, sizeof(url), "%.*s/%s/resolve/%s/%s",
-                      (int)ulen, uri, entry->repo, entry->revision, entry->remote_path);
-    if (uw < 0 || (size_t)uw >= sizeof(url)) {
-        set_err(err, err_size, "constructed URL too long");
-        return -1;
-    }
-
+static int fetch_http_url(const char *url, const dl_entry *entry, const char *part_path,
+                          uint64_t resume_from, char *err, size_t err_size) {
     CURL *curl = curl_easy_init();
     if (!curl) {
         set_err(err, err_size, "curl_easy_init failed");
@@ -394,7 +407,7 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
     char curl_err[CURL_ERROR_SIZE];
     curl_err[0] = '\0';
 
-    const int is_https = (strncmp(uri, "https://", 8) == 0);
+    const int is_https = (strncmp(url, "https://", 8) == 0);
     curl_easy_setopt(curl, CURLOPT_URL, url);
     const char *ca = getenv("CURL_CA_BUNDLE");
     if (!ca || !*ca) ca = getenv("SSL_CERT_FILE");
@@ -434,7 +447,7 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
     if (st.range_ignored || (resume_from > 0 && res == CURLE_RANGE_ERROR && (code == 200L || code == 0L))) {
         // Server ignored Range and replied 200 OK (newer libcurl returns CURLE_RANGE_ERROR before invoking write_cb);
         // retry cleanly from 0 once (opens with O_TRUNC).
-        return fetch_from_http_uri(uri, entry, part_path, 0, err, err_size);
+        return fetch_http_url(url, entry, part_path, 0, err, err_size);
     }
 
     if (res != CURLE_OK) {
@@ -454,14 +467,40 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
     if (resume_from > 0 && code != 206L) {
         if (code == 200L) {
             // Empty or non-chunked 200 response where Range was ignored; restart cleanly from 0 once.
-            return fetch_from_http_uri(uri, entry, part_path, 0, err, err_size);
+            return fetch_http_url(url, entry, part_path, 0, err, err_size);
         }
         set_errf(err, err_size, "unexpected HTTP status %ld on ranged request", code);
         return -1;
     }
     return 0;
 }
+
+static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const char *part_path,
+                               uint64_t resume_from, char *err, size_t err_size) {
+    size_t ulen = strlen(uri);
+    while (ulen > 0 && uri[ulen - 1u] == '/') {
+        ulen--;
+    }
+    char url[4096];
+    int uw = snprintf(url, sizeof(url), "%.*s/%s/resolve/%s/%s",
+                      (int)ulen, uri, entry->repo, entry->revision, entry->remote_path);
+    if (uw < 0 || (size_t)uw >= sizeof(url)) {
+        set_err(err, err_size, "constructed URL too long");
+        return -1;
+    }
+    return fetch_http_url(url, entry, part_path, resume_from, err, err_size);
+}
 #else
+static int fetch_http_url(const char *url, const dl_entry *entry, const char *part_path,
+                          uint64_t resume_from, char *err, size_t err_size) {
+    (void)url;
+    (void)entry;
+    (void)part_path;
+    (void)resume_from;
+    set_err(err, err_size, "http/https transport requires libcurl (rebuild with libcurl-dev and -DSLUICE_DOWNLOAD_CURL=ON)");
+    return -1;
+}
+
 static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const char *part_path,
                                uint64_t resume_from, char *err, size_t err_size) {
     (void)uri;
@@ -475,10 +514,19 @@ static int fetch_from_http_uri(const char *uri, const dl_entry *entry, const cha
 
 int dl_fetch_entry(const dl_entry *entry, const dl_fetch_opts *opts, char *err, size_t err_size) {
     char target[4096];
-    if (dl_target_path(opts->base_dir, entry, target, sizeof(target)) != 0) {
+    if (entry->path && entry->path[0] != '\0') {
+        if (dl_expand_tilde(entry->path, target, sizeof(target)) != 0) {
+            set_err(err, err_size, "invalid target path");
+            return -1;
+        }
+    } else if (dl_target_path(opts->base_dir, entry, target, sizeof(target)) != 0) {
         set_err(err, err_size, "invalid target path");
         return -1;
     }
+
+    const int local_only = (entry->path != NULL && entry->url == NULL && entry->repo == NULL);
+    const int check_size = entry->has_size || !entry->path || entry->size > 0;
+    const int check_sha  = entry->has_sha256 || !entry->path || entry->sha256[0] != '\0';
 
     char part[4096];
     int pw = snprintf(part, sizeof(part), "%s.part", target);
@@ -495,7 +543,11 @@ int dl_fetch_entry(const dl_entry *entry, const dl_fetch_opts *opts, char *err, 
         }
         int vr = dl_verify_file(target, entry, err, err_size);
         if (vr == 0) {
-            printf("%s: already verified (%s)\n", entry->name, target);
+            if (local_only && !check_size && !check_sha) {
+                printf("%s: local-only entry present (%s)\n", entry->name, target);
+            } else {
+                printf("%s: already verified (%s)\n", entry->name, target);
+            }
             return 0;
         }
         return -1;
@@ -506,6 +558,12 @@ int dl_fetch_entry(const dl_entry *entry, const dl_fetch_opts *opts, char *err, 
         return -1;
     }
 
+    if (local_only) {
+        set_errf(err, err_size, "%s: local-only entry has no download source and was not found (%s)",
+                 entry->name, target);
+        return -1;
+    }
+
     if (opts->verify_only) {
         char msg[512];
         snprintf(msg, sizeof(msg), "%s: missing (%s)", entry->name, target);
@@ -513,7 +571,7 @@ int dl_fetch_entry(const dl_entry *entry, const dl_fetch_opts *opts, char *err, 
         return -1;
     }
 
-    if (opts->nsources == 0) {
+    if (!entry->url && opts->nsources == 0) {
         set_err(err, err_size, "no download sources configured");
         return -1;
     }
@@ -559,35 +617,49 @@ int dl_fetch_entry(const dl_entry *entry, const dl_fetch_opts *opts, char *err, 
     char last_err[512];
     last_err[0] = '\0';
 
-    for (size_t i = 0; i < opts->nsources; i++) {
-        const char *uri = opts->sources[i];
+    if (entry->url) {
         int rc = -1;
-        if (strncmp(uri, "file://", 7) == 0) {
-            rc = fetch_from_file_uri(uri, entry, part, resume_from, last_err, sizeof(last_err));
-        } else if (strncmp(uri, "http://", 7) == 0 || strncmp(uri, "https://", 8) == 0) {
-            rc = fetch_from_http_uri(uri, entry, part, resume_from, last_err, sizeof(last_err));
+        if (strncmp(entry->url, "file://", 7) == 0) {
+            rc = fetch_from_direct_file_url(entry->url, entry, part, resume_from, last_err, sizeof(last_err));
+        } else if (strncmp(entry->url, "http://", 7) == 0 || strncmp(entry->url, "https://", 8) == 0) {
+            rc = fetch_http_url(entry->url, entry, part, resume_from, last_err, sizeof(last_err));
         } else {
-            snprintf(last_err, sizeof(last_err), "unsupported source URI scheme: '%s'", uri);
+            snprintf(last_err, sizeof(last_err), "unsupported URL scheme: '%s'", entry->url);
         }
         if (rc == 0) {
             fetched = 1;
-            break;
         }
-        fprintf(stderr, "warning: %s: source %s failed: %s\n", entry->name, uri, last_err);
-        // Re-check .part length before trying next source.
-        if (lstat(part, &part_st) == 0) {
-            if (!S_ISREG(part_st.st_mode)) {
-                set_errf(err, err_size, "%s: '%s' is not a regular file", entry->name, part);
-                return -1;
+    } else {
+        for (size_t i = 0; i < opts->nsources; i++) {
+            const char *uri = opts->sources[i];
+            int rc = -1;
+            if (strncmp(uri, "file://", 7) == 0) {
+                rc = fetch_from_file_uri(uri, entry, part, resume_from, last_err, sizeof(last_err));
+            } else if (strncmp(uri, "http://", 7) == 0 || strncmp(uri, "https://", 8) == 0) {
+                rc = fetch_from_http_uri(uri, entry, part, resume_from, last_err, sizeof(last_err));
+            } else {
+                snprintf(last_err, sizeof(last_err), "unsupported source URI scheme: '%s'", uri);
             }
-            if ((uint64_t)part_st.st_size > entry->size) {
-                unlink(part);
-                set_err(err, err_size, "partial file exceeded expected size");
-                return -1;
+            if (rc == 0) {
+                fetched = 1;
+                break;
             }
-            resume_from = (uint64_t)part_st.st_size;
-        } else {
-            resume_from = 0;
+            fprintf(stderr, "warning: %s: source %s failed: %s\n", entry->name, uri, last_err);
+            // Re-check .part length before trying next source.
+            if (lstat(part, &part_st) == 0) {
+                if (!S_ISREG(part_st.st_mode)) {
+                    set_errf(err, err_size, "%s: '%s' is not a regular file", entry->name, part);
+                    return -1;
+                }
+                if ((uint64_t)part_st.st_size > entry->size) {
+                    unlink(part);
+                    set_err(err, err_size, "partial file exceeded expected size");
+                    return -1;
+                }
+                resume_from = (uint64_t)part_st.st_size;
+            } else {
+                resume_from = 0;
+            }
         }
     }
 

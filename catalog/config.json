@@ -1,0 +1,179 @@
+{
+  "version": 1,
+  "default_model": "qwen4-xe2-q4-d8",
+  "models_dir": "models",
+  "server": {
+    "unix": true,
+    "host": "127.0.0.1",
+    "port": 8080,
+    "idle_release": 300,
+    "grow_background": true,
+    "preload_hot": true,
+    "queue": 4
+  },
+  "models": {
+    "qwen4-xe2-q4-d8": {
+      "model": "qwen4-35b-a3b",
+      "filename": "Qwen4-35B-A3B-XE2-Q4-D8.sluice",
+      "repo": "TODO-owner/Qwen4-35B-A3B-XE2-SLUICE",
+      "revision": "00000000",
+      "remote_path": "Qwen4-35B-A3B-XE2-Q4-D8.sluice",
+      "size": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+      "profile": "qwen4exp",
+      "runs_on": "gpu-cpu",
+      "kind": "model",
+      "table": "qwen4-ple-bf16",
+      "notes": ".sluice v1 XE2_Q4 dense + XE2_Q4 routed experts (depth-8). Pairs with BF16 n-gram table. TODO: replace placeholder repo/revision/remote_path/size/sha256 once published.",
+      "settings": {
+        "ctx_size": 32768,
+        "batch_size": 2048,
+        "cache_mib": 8192,
+        "draft_max": 1,
+        "think": true,
+        "effort": "high",
+        "temp": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0,
+        "presence_penalty": 0
+      },
+      "presets": {
+        "planner": {
+          "think": true,
+          "effort": "high",
+          "temp": 1.0,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "draft_max": 1,
+          "cache_mib": 8192
+        },
+        "chat": {
+          "think": false,
+          "temp": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0,
+          "presence_penalty": 1.5,
+          "draft_max": 1,
+          "cache_mib": 8192
+        }
+      }
+    },
+    "qwen4-xe2-q3l-d8": {
+      "model": "qwen4-35b-a3b",
+      "filename": "Qwen4-35B-A3B-XE2-Q3_L-D8.sluice",
+      "repo": "TODO-owner/Qwen4-35B-A3B-XE2-SLUICE",
+      "revision": "00000000",
+      "remote_path": "Qwen4-35B-A3B-XE2-Q3_L-D8.sluice",
+      "size": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+      "profile": "qwen4exp",
+      "runs_on": "gpu-cpu",
+      "kind": "model",
+      "table": "qwen4-ple-bf16",
+      "notes": ".sluice v1 XE2_Q3_L (depth-8). Pairs with BF16 n-gram table. TODO: replace placeholder repo/revision/remote_path/size/sha256 once published.",
+      "settings": {
+        "ctx_size": 32768,
+        "batch_size": 2048,
+        "cache_mib": 8192,
+        "draft_max": 1,
+        "think": true,
+        "effort": "high",
+        "temp": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0,
+        "presence_penalty": 0
+      },
+      "presets": {
+        "planner": {
+          "think": true,
+          "effort": "high",
+          "temp": 1.0,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "draft_max": 1,
+          "cache_mib": 8192
+        },
+        "chat": {
+          "think": false,
+          "temp": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0,
+          "presence_penalty": 1.5,
+          "draft_max": 1,
+          "cache_mib": 8192
+        }
+      }
+    },
+    "qwen4-xe2-q3m-d4": {
+      "model": "qwen4-35b-a3b",
+      "filename": "Qwen4-35B-A3B-XE2-Q3_M-D4.sluice",
+      "repo": "TODO-owner/Qwen4-35B-A3B-XE2-SLUICE",
+      "revision": "00000000",
+      "remote_path": "Qwen4-35B-A3B-XE2-Q3_M-D4.sluice",
+      "size": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000003",
+      "profile": "qwen4exp",
+      "runs_on": "gpu-cpu",
+      "kind": "model",
+      "table": "qwen4-ple-bf16",
+      "notes": ".sluice v1 XE2_Q3_M (depth-4). Pairs with BF16 n-gram table. TODO: replace placeholder repo/revision/remote_path/size/sha256 once published.",
+      "settings": {
+        "ctx_size": 32768,
+        "batch_size": 2048,
+        "cache_mib": 8192,
+        "draft_max": 1,
+        "think": true,
+        "effort": "high",
+        "temp": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0,
+        "presence_penalty": 0
+      },
+      "presets": {
+        "planner": {
+          "think": true,
+          "effort": "high",
+          "temp": 1.0,
+          "top_p": 0.95,
+          "top_k": 20,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "draft_max": 1,
+          "cache_mib": 8192
+        },
+        "chat": {
+          "think": false,
+          "temp": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0,
+          "presence_penalty": 1.5,
+          "draft_max": 1,
+          "cache_mib": 8192
+        }
+      }
+    },
+    "qwen4-ple-bf16": {
+      "model": "qwen4-35b-a3b",
+      "filename": "Qwen4-35B-A3B-PLE-BF16.gguf",
+      "repo": "TODO-owner/Qwen4-35B-A3B-XE2-SLUICE",
+      "revision": "00000000",
+      "remote_path": "Qwen4-35B-A3B-PLE-BF16.gguf",
+      "size": 40960917696,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000004",
+      "profile": "qwen4exp",
+      "runs_on": "gpu-cpu",
+      "kind": "table",
+      "notes": "BF16 n-gram (PLE) table. Pass with --ngram-table. TODO: replace placeholder repo/revision/remote_path/size/sha256 once published."
+    }
+  }
+}
