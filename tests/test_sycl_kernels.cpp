@@ -3460,7 +3460,7 @@ static int check_xe2_standalone() {
             const uint8_t *p0, *p1, *p2;
             size_t rp0, rp1, rp2;
             fill_xe2_planes(t, sh.n_in, sh.n_rows, (unsigned)(t * 101 + sh.n_in + sh.n_rows), &wbuf, &p0, &p1, &p2, &rp0, &rp1, &rp2, true);
-            const int max_n = 128;
+            const int max_n = 512;
             const int subs = sh.n_in / 32;
             float *x = (float *)sy_alloc_shared((size_t)max_n * sh.n_in * 4);
             int8_t *q = (int8_t *)sy_alloc_shared((size_t)max_n * sh.n_in);
@@ -3488,8 +3488,8 @@ static int check_xe2_standalone() {
                     ok = 0;
                 }
             }
-            // Accuracy <= 1e-5 vs CPU at n = 1, 7, 64, 97, 128
-            for (int n : {1, 7, 64, 97, 128}) {
+            // Accuracy <= 1e-5 vs CPU at n = 1, 7, 64, 97, 128 (2x2 pre) and 256, 512 (4x2 pre)
+            for (int n : {1, 7, 64, 97, 128, 256, 512}) {
                 for (size_t i = 0; i < (size_t)n * sh.n_rows; i++) y[i] = NAN;
                 sk_xe2_mm(t, p0, p1, p2, q, d, y, sh.n_in, sh.n_rows, n);
                 sk_wait();

@@ -140,14 +140,19 @@ inline Xe2Sub<T> xe2_decode_sb(const uint8_t *p0, const uint8_t *p1, const uint8
     return r;
 }
 
-// ---- Device scratch for packed Q8_0 B tiles --------------------------------------------------
+// ---- Device scratch for packed Q8_0 B tiles & pre-decoded dense weights ----------------------
 struct Scratch {
     void *p = nullptr;
     size_t bytes = 0;
 };
-Scratch g_xe2_bp, g_xe2_dp;
+Scratch g_xe2_bp, g_xe2_dp, g_xe2_apre, g_xe2_wdpre;
 int g_xe2_experts_last = SK_EXP_NONE;
 int g_xe2_experts_mv = getenv("SK_EXP_NOMV") == nullptr;
+
+constexpr uint32_t XE2_PRE_ROWS = 32;
+constexpr size_t XE2_PRE_MAX_BYTES = 64u << 20;
+constexpr size_t XE2_SCL_MAX_BYTES = 16u << 20;
+inline uint32_t xe2_pre_rows_pad(uint32_t n_rows) { return (n_rows + XE2_PRE_ROWS - 1u) & ~(XE2_PRE_ROWS - 1u); }
 
 void *scratch_get(Scratch &s, size_t bytes) {
     if (bytes > s.bytes) {
@@ -573,6 +578,129 @@ void xe2_mm_expert_q8_direct(const void *const *table, const void *const *table2
     });
 }
 
+// ---- Kernel 4b: Pre-decoded dense XE2_Q8/Q4/Q3/Q2 (zero SLM decode, zero barriers) ----------
+// Transposes XE2_Q8 FP16 scales into [rows_pad/8][subs][8] so p0 is read directly with zero copy.
+void xe2_transpose_scales_q8(const uint8_t *p1, float *wdpre, uint32_t n_in, uint32_t n_rows) {
+    const uint32_t subs = n_in >> 5, rows_pad = xe2_pre_rows_pad(n_rows);
+    const size_t items = static_cast<size_t>(rows_pad) * subs;
+    const uint16_t *src = reinterpret_cast<const uint16_t *>(p1);
+    Q().parallel_for(sycl::nd_range<1>((items + 63) / 64 * 64, 64), [=](sycl::nd_item<1> it) {
+        const size_t id = it.get_global_id(0);
+        if (id >= items) return;
+        const uint32_t sb = static_cast<uint32_t>(id % subs);
+        const uint32_t row = static_cast<uint32_t>(id / subs);
+        const size_t si = (static_cast<size_t>(row >> 3) * subs + sb) * 8 + (row & 7u);
+        wdpre[si] = (row < n_rows) ? half_f_norm(src[static_cast<size_t>(row) * subs + sb]) : 0.0f;
+    });
+}
+
+// Decodes dense XE2_* weights once per call into [rows_pad][n_in] int8 + [rows_pad/8][subs][8] fp32 scales.
+template <uint32_t T>
+void xe2_decode_weights(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
+                        int8_t *apre, float *wdpre, uint32_t n_in, uint32_t n_rows) {
+    const uint32_t subs = n_in >> 5, rows_pad = xe2_pre_rows_pad(n_rows);
+    const size_t items = static_cast<size_t>(rows_pad) * subs;
+    Q().parallel_for(sycl::nd_range<1>((items + 63) / 64 * 64, 64), [=](sycl::nd_item<1> it) {
+        const size_t id = it.get_global_id(0);
+        if (id >= items) return;
+        const uint32_t sb = static_cast<uint32_t>(id % subs);
+        const uint32_t row = static_cast<uint32_t>(id / subs);
+        uint32_t *o = reinterpret_cast<uint32_t *>(apre + static_cast<size_t>(row) * n_in + static_cast<size_t>(sb) * 32);
+        const size_t si = (static_cast<size_t>(row >> 3) * subs + sb) * 8 + (row & 7u);
+        if (row < n_rows) {
+            const Xe2Sub<T> d = xe2_decode_sb<T>(p0, p1, p2, row, sb, n_in);
+            for (int k = 0; k < 8; k++) o[k] = d.w[k];
+            wdpre[si] = d.d;
+        } else {
+            for (int k = 0; k < 8; k++) o[k] = 0u;
+            wdpre[si] = 0.0f;
+        }
+    });
+}
+
+// Holds TN B tiles per sub-block and streams A tiles one at a time across TM row blocks:
+// keeps <4,2,4,1> and <2,2,4,2,4> at numGRF=128 spill=0 with zero SLM and zero barriers.
+template <int TM, int TN, int WR, int WC, int UN = 1>
+void xe2_mm_pre(const int8_t *apre, const float *wdpre, const uint8_t *bp, const float *dp,
+                float *y, uint32_t n_in, uint32_t n_rows, uint32_t n, uint32_t nt) {
+    constexpr int CSPT = 4 / TN, RR = 8 * TM, WGC = WR * WC;
+    static_assert(4 % TN == 0, "tile is 4 blocks of 16 members");
+    const uint32_t subs = n_in >> 5;
+    const uint32_t n_cs = nt * CSPT;
+    const uint32_t n_rg = (n_rows + RR - 1) / RR;
+    const uint32_t n_wgc = (n_cs + WC - 1) / WC, n_wgr = (n_rg + WR - 1) / WR;
+    Q().parallel_for(sycl::nd_range<2>({n_wgr, static_cast<size_t>(n_wgc) * WGC * 16}, {1, static_cast<size_t>(WGC) * 16}),
+                     [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+        sycl::sub_group sg = it.get_sub_group();
+        const uint32_t lane = sg.get_local_linear_id(), sgi = sg.get_group_linear_id();
+        const uint32_t cs = static_cast<uint32_t>(it.get_group(1)) * WC + sgi / WR;
+        const uint32_t rg = static_cast<uint32_t>(it.get_group(0)) * WR + sgi % WR;
+        if (cs >= n_cs || rg >= n_rg) return;
+        const uint32_t g = cs / CSPT, cb0 = (cs % CSPT) * TN;
+        const TileDesc t = tile_of(nullptr, n, g);
+        if (cb0 * 16 >= t.count) return;
+        const uint32_t nlive = sycl::min(static_cast<uint32_t>(TN), (t.count + 15) / 16 - cb0);
+        const uint32_t row0 = rg * RR;
+
+        jm_cf acc[TM][TN];
+        for (int i = 0; i < TM; i++)
+            for (int j = 0; j < TN; j++) mxe::joint_matrix_fill(sg, acc[i][j], 0.0f);
+
+        auto step = [&](uint32_t sb, bool full) {
+            jm_b bj[TN];
+            float dxj[TN];
+            for (int j = 0; j < TN; j++) {
+                if (!full && static_cast<uint32_t>(j) >= nlive) { dxj[j] = 0.0f; continue; }
+                const size_t blk = static_cast<size_t>(g) * 4 + cb0 + j;
+                mxe::joint_matrix_load(sg, bj[j],
+                    sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                        reinterpret_cast<const int8_t *>(bp) + (blk * subs + sb) * 512),
+                    64);
+                dxj[j] = dp[(blk * subs + sb) * 16 + lane];
+            }
+            for (int i = 0; i < TM; i++) {
+                jm_a am;
+                mxe::joint_matrix_load(sg, am,
+                    sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                        apre + static_cast<size_t>(row0 + i * 8) * n_in + static_cast<size_t>(sb) * 32),
+                    n_in);
+                const float *Ds = wdpre + (static_cast<size_t>((row0 >> 3) + i) * subs + sb) * 8;
+                for (int j = 0; j < TN; j++) {
+                    if (!full && static_cast<uint32_t>(j) >= nlive) continue;
+                    jm_ci mc;
+                    mxe::joint_matrix_fill(sg, mc, 0);
+                    mxe::joint_matrix_mad(sg, mc, am, bj[j], mc);
+                    auto wm = sycl::ext::oneapi::detail::get_wi_data(sg, mc);
+                    auto wa = sycl::ext::oneapi::detail::get_wi_data(sg, acc[i][j]);
+                    for (int e = 0; e < 8; e++)
+                        wa[e] = static_cast<float>(wa[e]) + (Ds[e] * dxj[j]) * static_cast<float>(wm[e]);
+                }
+            }
+        };
+
+        if (nlive == TN) {
+            for (uint32_t sb0 = 0; sb0 < subs; sb0 += UN) {
+                _Pragma("unroll")
+                for (uint32_t u = 0; u < UN; u++)
+                    if (sb0 + u < subs) step(sb0 + u, true);
+            }
+        } else {
+            for (uint32_t sb = 0; sb < subs; sb++) step(sb, false);
+        }
+
+        for (int j = 0; j < TN; j++) {
+            if (static_cast<uint32_t>(j) >= nlive) continue;
+            const uint32_t col = (cb0 + j) * 16 + lane;
+            if (col >= t.count) continue;
+            const uint32_t m = t.m0 + col;
+            for (int i = 0; i < TM; i++) {
+                auto wa = sycl::ext::oneapi::detail::get_wi_data(sg, acc[i][j]);
+                store8(y + static_cast<size_t>(m) * n_rows + row0 + i * 8, wa, row0 + i * 8, n_rows);
+            }
+        }
+    });
+}
+
 // ---- Kernel 5: Unified XE2_Q4 / Q3 / Q2 joint_matrix (0 LUT, 0 HASMIN, 0 TWO_SCALE) --------
 template <uint32_t T, int TM, int TN, int KB, int WR, int WC>
 void xe2_mm_quant(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
@@ -786,6 +914,44 @@ void check_xe2_args(uint32_t type, int n_in) {
     if (n_in <= 0 || n_in % 32 != 0) die("sycl xe2: n_in=%d must be a positive multiple of 32", n_in);
 }
 
+void launch_dense_mm(uint32_t type, const uint8_t *b0, const uint8_t *b1, const uint8_t *b2,
+                     const uint8_t *bp, const float *dp, float *y, uint32_t ni, uint32_t nr, uint32_t nu, uint32_t nt) {
+    const uint32_t subs = ni >> 5;
+    const uint32_t rows_pad = xe2_pre_rows_pad(nr);
+    const size_t apre_bytes = static_cast<size_t>(rows_pad) * ni;
+    const size_t wdpre_bytes = static_cast<size_t>(rows_pad) * subs * sizeof(float);
+    const bool use_4x2 = (nu >= 256);
+    const uint32_t align_rows = use_4x2 ? 32u : 16u;
+    const bool can_q8_zero_copy = (type == T_XE2_Q8) && (nr % align_rows == 0) && (wdpre_bytes <= XE2_SCL_MAX_BYTES);
+    const bool can_pre = can_q8_zero_copy || (apre_bytes <= XE2_PRE_MAX_BYTES && wdpre_bytes <= XE2_SCL_MAX_BYTES);
+    if (can_pre) {
+        float *wdpre = static_cast<float *>(scratch_get(g_xe2_wdpre, wdpre_bytes));
+        const int8_t *apre = nullptr;
+        if (can_q8_zero_copy) {
+            xe2_transpose_scales_q8(b1, wdpre, ni, nr);
+            apre = reinterpret_cast<const int8_t *>(b0);
+        } else {
+            int8_t *dst = static_cast<int8_t *>(scratch_get(g_xe2_apre, apre_bytes));
+            switch (type) {
+                case T_XE2_Q8: xe2_decode_weights<T_XE2_Q8>(b0, b1, b2, dst, wdpre, ni, nr); break;
+                case T_XE2_Q4: xe2_decode_weights<T_XE2_Q4>(b0, b1, b2, dst, wdpre, ni, nr); break;
+                case T_XE2_Q3: xe2_decode_weights<T_XE2_Q3>(b0, b1, b2, dst, wdpre, ni, nr); break;
+                case T_XE2_Q2: xe2_decode_weights<T_XE2_Q2>(b0, b1, b2, dst, wdpre, ni, nr); break;
+            }
+            apre = dst;
+        }
+        if (use_4x2) xe2_mm_pre<4, 2, 4, 1, 1>(apre, wdpre, bp, dp, y, ni, nr, nu, nt);
+        else         xe2_mm_pre<2, 2, 4, 2, 4>(apre, wdpre, bp, dp, y, ni, nr, nu, nt);
+        return;
+    }
+    switch (type) {
+        case T_XE2_Q8: xe2_mm_q8_direct<1, 4, 16, 1>(b0, b1, bp, dp, nullptr, nt, nullptr, y, ni, nr, nu, nr); break;
+        case T_XE2_Q4: xe2_mm_quant<T_XE2_Q4, 1, 4, 4, 16, 1>(b0, b1, b2, bp, dp, nullptr, nt, nullptr, y, ni, nr, nu, nr); break;
+        case T_XE2_Q3: xe2_mm_quant<T_XE2_Q3, 1, 4, 4, 16, 1>(b0, b1, b2, bp, dp, nullptr, nt, nullptr, y, ni, nr, nu, nr); break;
+        case T_XE2_Q2: xe2_mm_quant<T_XE2_Q2, 1, 4, 4, 16, 1>(b0, b1, b2, bp, dp, nullptr, nt, nullptr, y, ni, nr, nu, nr); break;
+    }
+}
+
 void launch_expert_mm(uint32_t type, const void *const *table, const void *const *table2,
                       const uint8_t *bp, const float *dp, const uint32_t *tiles, uint32_t n_tiles,
                       const uint32_t *out_idx, float *y, float *y2, uint32_t n_in, uint32_t n_rows, uint32_t y_stride) {
@@ -888,12 +1054,7 @@ void sk_xe2_mm(uint32_t type, const void *p0, const void *p1, const void *p2,
     xe2_pack_inputs(nullptr, nt, nullptr, static_cast<uint32_t>(n), q, d, static_cast<uint32_t>(n_in), bp, dp);
     const uint8_t *b0 = static_cast<const uint8_t *>(p0), *b1 = static_cast<const uint8_t *>(p1), *b2 = static_cast<const uint8_t *>(p2);
     const uint32_t ni = static_cast<uint32_t>(n_in), nr = static_cast<uint32_t>(n_rows), nu = static_cast<uint32_t>(n);
-    switch (type) {
-        case T_XE2_Q8: xe2_mm_q8_direct<1, 4, 16, 1>(b0, b1, bp, dp, nullptr, nt, nullptr, y, ni, nr, nu, nr); break;
-        case T_XE2_Q4: xe2_mm_quant<T_XE2_Q4, 1, 4, 4, 16, 1>(b0, b1, b2, bp, dp, nullptr, nt, nullptr, y, ni, nr, nu, nr); break;
-        case T_XE2_Q3: xe2_mm_quant<T_XE2_Q3, 1, 4, 4, 16, 1>(b0, b1, b2, bp, dp, nullptr, nt, nullptr, y, ni, nr, nu, nr); break;
-        case T_XE2_Q2: xe2_mm_quant<T_XE2_Q2, 1, 4, 4, 16, 1>(b0, b1, b2, bp, dp, nullptr, nt, nullptr, y, ni, nr, nu, nr); break;
-    }
+    launch_dense_mm(type, b0, b1, b2, bp, dp, y, ni, nr, nu, nt);
 }
 
 void sk_xe2_mm_experts(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles,
@@ -970,9 +1131,13 @@ void sk_xe2_experts_allow_mv(int on) { g_xe2_experts_mv = on ? 1 : 0; }
 void sk_xe2_reset_scratch(void) {
     if (g_xe2_bp.p) sycl::free(g_xe2_bp.p, Q());
     if (g_xe2_dp.p) sycl::free(g_xe2_dp.p, Q());
+    if (g_xe2_apre.p) sycl::free(g_xe2_apre.p, Q());
+    if (g_xe2_wdpre.p) sycl::free(g_xe2_wdpre.p, Q());
     g_xe2_bp = {};
     g_xe2_dp = {};
+    g_xe2_apre = {};
+    g_xe2_wdpre = {};
 }
-size_t sk_xe2_scratch_bytes(void) { return g_xe2_bp.bytes + g_xe2_dp.bytes; }
+size_t sk_xe2_scratch_bytes(void) { return g_xe2_bp.bytes + g_xe2_dp.bytes + g_xe2_apre.bytes + g_xe2_wdpre.bytes; }
 
 } // extern "C"
