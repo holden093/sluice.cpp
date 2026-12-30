@@ -2,7 +2,8 @@
 // Unified Intel Xe2 SYCL kernels for XE2_Q8 (101), XE2_Q4 (102), XE2_Q3 (103), XE2_Q2 (104).
 // All four formats read Q8_0 activations (32-element int8 blocks + float32 scale), use symmetric
 // zero-point 0, single FP16 scale d per 32 weights, zero LUTs, zero HASMIN, and zero TWO_SCALE.
-// Uses Spec 3.3 branchless unpackers (u == 0 supported for both v1 and v2 grids).
+// Uses Spec 3.3 / GSQ v2 branchless 2's-complement unpackers:
+//   XE2_Q8 [-128..+127], XE2_Q4 [-8..+7], XE2_Q3 [-4..+3], XE2_Q2 [-2..+1] (accepts -128 and u == 0).
 // XE2_Q8 batch/expert paths load 8x32 int8 weights directly via joint_matrix_load (zero SLM decode).
 #include <stddef.h>
 #include <stdint.h>

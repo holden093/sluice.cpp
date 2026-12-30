@@ -3716,6 +3716,195 @@ static int check_xe2_standalone() {
         fprintf(stderr, "%-48s ok\n", (std::string("xe2 ew_quant_pack bit-exact n_in=") + std::to_string(f_in)).c_str());
     }
 
+    // 6. GSQ v2 2's-complement boundary parity: Q8=-128, Q4=-8 (u=0), Q3=-4 (u=0), Q2=-2 (u=0)
+    //    paired with int8=-128 activations across sk_xe2_mv, sk_xe2_mm (n=7,64,256),
+    //    sk_xe2_mm_experts (few/batch), and sk_xe2_mm_experts2 (same & mixed, few/batch).
+    {
+        const int n_in = 128, n_rows = 32, bsubs = n_in / 32, bE = 4;
+        const int max_n = 256;
+        const uint16_t one_h = 0x3c00u;
+        const int min_q[4] = {-128, -8, -4, -2};
+
+        auto fill_boundary_planes = [&](uint32_t t, int ti, uint8_t **out_buf,
+                                        const uint8_t **p0, const uint8_t **p1, const uint8_t **p2,
+                                        size_t *rp0, size_t *rp1, size_t *rp2) {
+            *rp0 = xe2_plane_row_bytes(t, 0, n_in);
+            *rp1 = xe2_plane_row_bytes(t, 1, n_in);
+            *rp2 = xe2_plane_row_bytes(t, 2, n_in);
+            const size_t o1 = (size_t)xe2_align_up((uint64_t)n_rows * (*rp0), 64);
+            const size_t o2 = o1 + (size_t)xe2_align_up((uint64_t)n_rows * (*rp1), 64);
+            const size_t total = (*rp2 ? o2 + (size_t)n_rows * (*rp2) : o1 + (size_t)n_rows * (*rp1));
+            uint8_t *buf = (uint8_t *)sy_alloc_shared(total ? total : 64);
+            if (!buf) die("xe2 boundary: sy_alloc_shared(%zu) failed: %s", total, sy_error());
+            memset(buf, 0, total);
+            uint8_t *b0 = buf, *b1 = buf + o1, *b2 = (*rp2 ? buf + o2 : nullptr);
+            uint8_t *dp = (t == T_XE2_Q3) ? b2 : b1;
+            for (int r = 0; r < n_rows; r++) {
+                uint8_t *row0 = b0 + (size_t)r * (*rp0);
+                if (r == 0) {
+                    // All minimum grid values: -128 (Q8), u==0 -> -8 (Q4), -4 (Q3), -2 (Q2)
+                    memset(row0, t == T_XE2_Q8 ? 0x80u : 0x00u, *rp0);
+                    if (t == T_XE2_Q3) memset(b1 + (size_t)r * (*rp1), 0x00u, *rp1);
+                } else if (r == 1) {
+                    // Repeating full grid sweep (hits min, zero, and max values)
+                    if (t == T_XE2_Q8) {
+                        const int8_t pat[4] = {-128, -127, 0, 127};
+                        for (size_t i = 0; i < *rp0; i++) row0[i] = (uint8_t)pat[i & 3];
+                    } else if (t == T_XE2_Q4) {
+                        for (size_t i = 0; i < *rp0; i++) row0[i] = (uint8_t)((i & 1) ? 0xf8u : 0x70u); // u=0,7,8,15
+                    } else if (t == T_XE2_Q3) {
+                        for (size_t i = 0; i < *rp0; i++) row0[i] = 0xe4u; // lo2 = 0,1,2,3
+                        for (size_t i = 0; i < *rp1; i++) b1[(size_t)r * (*rp1) + i] = (uint8_t)((i & 1) ? 0xf0u : 0x0fu);
+                    } else {
+                        for (size_t i = 0; i < *rp0; i++) row0[i] = 0xe4u; // u = 0,1,2,3 -> q = -2,-1,0,+1
+                    }
+                } else {
+                    unsigned s = (unsigned)(t * 313 + r * 29 + ti * 7);
+                    for (size_t i = 0; i < *rp0; i++) row0[i] = (uint8_t)(rand_r(&s) & 255u);
+                    if (t == T_XE2_Q3) {
+                        for (size_t i = 0; i < *rp1; i++) b1[(size_t)r * (*rp1) + i] = (uint8_t)(rand_r(&s) & 255u);
+                    }
+                }
+                for (int sb = 0; sb < bsubs; sb++)
+                    memcpy(dp + ((size_t)r * (size_t)bsubs + (size_t)sb) * 2, &one_h, 2);
+            }
+            *out_buf = buf;
+            *p0 = b0; *p1 = b1; *p2 = b2;
+        };
+
+        // Raw Q8_0 activations with int8=-128 on token 0 (hits -128 * -128 in GPU dot4 & XMX dpas)
+        int8_t *q = (int8_t *)sy_alloc_shared((size_t)max_n * n_in);
+        float *d = (float *)sy_alloc_shared((size_t)max_n * bsubs * 4);
+        const size_t qb = quant_input_bytes(T_XE2_Q8, n_in);
+        std::vector<uint8_t> cq(qb * (size_t)max_n);
+        for (int tok = 0; tok < max_n; tok++) {
+            for (int sb = 0; sb < bsubs; sb++) {
+                d[(size_t)tok * bsubs + sb] = 1.0f;
+                memcpy(cq.data() + (size_t)tok * qb + (size_t)sb * 34, &one_h, 2);
+            }
+            unsigned s = (unsigned)(4242u + tok * 17);
+            for (int i = 0; i < n_in; i++) {
+                int8_t v;
+                if (tok == 0) v = -128;
+                else if (tok == 1) v = (i & 1) ? 127 : -128;
+                else v = (int8_t)((int)(rand_r(&s) % 256) - 128);
+                q[(size_t)tok * n_in + i] = v;
+                cq[(size_t)tok * qb + (size_t)(i / 32) * 34 + 2 + (i % 32)] = (uint8_t)v;
+            }
+        }
+
+        // Dense checks: sk_xe2_mv and sk_xe2_mm (n=7, 64, 256)
+        float *y = (float *)sy_alloc_shared((size_t)max_n * n_rows * 4);
+        for (int ti = 0; ti < 4; ti++) {
+            const uint32_t t = types[ti];
+            uint8_t *wbuf = nullptr; const uint8_t *p0, *p1, *p2; size_t rp0, rp1, rp2;
+            fill_boundary_planes(t, ti, &wbuf, &p0, &p1, &p2, &rp0, &rp1, &rp2);
+            const double exact_min = (double)(n_in * min_q[ti] * (-128));
+
+            for (size_t i = 0; i < (size_t)n_rows; i++) y[i] = NAN;
+            sk_xe2_mv(t, p0, p1, p2, q, d, y, n_in, n_rows);
+            sk_wait();
+            int bad = 0;
+            for (int r = 0; r < n_rows; r++) {
+                const double ref = (double)xe2_dot(t, n_in, p0 + (size_t)r * rp0, p1 + (size_t)r * rp1, p2 ? p2 + (size_t)r * rp2 : nullptr, cq.data());
+                if (r == 0 && ref != exact_min) bad++;
+                if (!std::isfinite(y[r]) || (double)y[r] != ref) bad++;
+            }
+            if (bad) { fprintf(stderr, "xe2 boundary mv %s: %d diffs  FAIL\n", tnames[ti], bad); ok = 0; }
+
+            for (int n : {7, 64, 256}) {
+                for (size_t i = 0; i < (size_t)n * n_rows; i++) y[i] = NAN;
+                sk_xe2_mm(t, p0, p1, p2, q, d, y, n_in, n_rows, n);
+                sk_wait();
+                int mm_bad = 0;
+                for (int tok = 0; tok < n; tok++) {
+                    if (n > 16 && tok >= 4 && tok < n - 4) continue;
+                    const uint8_t *cqk = cq.data() + (size_t)tok * qb;
+                    for (int r = 0; r < n_rows; r++) {
+                        const double ref = (double)xe2_dot(t, n_in, p0 + (size_t)r * rp0, p1 + (size_t)r * rp1, p2 ? p2 + (size_t)r * rp2 : nullptr, cqk);
+                        if (tok == 0 && r == 0 && ref != exact_min) mm_bad++;
+                        const float got = y[(size_t)tok * n_rows + r];
+                        if (!std::isfinite(got) || (double)got != ref) mm_bad++;
+                    }
+                }
+                if (mm_bad) { fprintf(stderr, "xe2 boundary mm %s n=%d: %d diffs  FAIL\n", tnames[ti], n, mm_bad); ok = 0; }
+            }
+            sy_free(wbuf);
+        }
+        sy_free(y);
+
+        // Routed expert checks: sk_xe2_mm_experts and sk_xe2_mm_experts2 (same & mixed Q2+Q3, Q3+Q4)
+        auto run_boundary_exp = [&](const char *label, int tia, int tib, const int cnt[4], bool expect_mv) {
+            const uint32_t ta = types[tia], tb = types[tib];
+            std::vector<uint8_t *> bufa(bE), bufb(bE);
+            std::vector<const uint8_t *> a0(bE), a1(bE), a2(bE), b0(bE), b1(bE), b2(bE);
+            size_t ar0, ar1, ar2, br0, br1, br2;
+            for (int e = 0; e < bE; e++) {
+                fill_boundary_planes(ta, tia, &bufa[e], &a0[e], &a1[e], &a2[e], &ar0, &ar1, &ar2);
+                fill_boundary_planes(tb, tib, &bufb[e], &b0[e], &b1[e], &b2[e], &br0, &br1, &br2);
+            }
+            int start[bE + 1] = {0};
+            for (int e = 0; e < bE; e++) start[e + 1] = start[e] + cnt[e];
+            const int total = start[bE];
+            uint32_t *tiles = (uint32_t *)sy_alloc_shared(256 * 4 * sizeof(uint32_t));
+            uint32_t *in_idx = (uint32_t *)sy_alloc_shared((size_t)total * sizeof(uint32_t));
+            uint32_t *out_idx = (uint32_t *)sy_alloc_shared((size_t)total * sizeof(uint32_t));
+            const void **tab = (const void **)sy_alloc_shared((size_t)bE * 2 * sizeof(void *));
+            for (int e = 0; e < bE; e++) { tab[e] = bufa[e]; tab[bE + e] = bufb[e]; }
+            for (int m = 0; m < total; m++) { in_idx[m] = (uint32_t)m; out_idx[m] = (uint32_t)((total - 1) - m); }
+            const uint32_t n_tiles = build_tiles(tiles, start, bE, SK_TILE);
+
+            float *ya = (float *)sy_alloc_shared((size_t)total * n_rows * 4);
+            float *yb = (float *)sy_alloc_shared((size_t)total * n_rows * 4);
+            const double exact_a = (double)(n_in * min_q[tia] * (-128));
+            const double exact_b = (double)(n_in * min_q[tib] * (-128));
+
+            auto check_out = [&](const char *fn) {
+                int fn_bad = 0;
+                for (int e = 0; e < bE; e++) {
+                    const int m = start[e], tok = (int)in_idx[m], orow = (int)out_idx[m];
+                    const uint8_t *cqk = cq.data() + (size_t)tok * qb;
+                    for (int r = 0; r < n_rows; r++) {
+                        const double ra = (double)xe2_dot(ta, n_in, a0[e] + (size_t)r * ar0, a1[e] + (size_t)r * ar1, a2[e] ? a2[e] + (size_t)r * ar2 : nullptr, cqk);
+                        const double rb = (double)xe2_dot(tb, n_in, b0[e] + (size_t)r * br0, b1[e] + (size_t)r * br1, b2[e] ? b2[e] + (size_t)r * br2 : nullptr, cqk);
+                        if (e == 0 && r == 0 && (ra != exact_a || rb != exact_b)) fn_bad++;
+                        const float ga = ya[(size_t)orow * n_rows + r], gb = yb[(size_t)orow * n_rows + r];
+                        if (!std::isfinite(ga) || (double)ga != ra || !std::isfinite(gb) || (double)gb != rb) fn_bad++;
+                    }
+                }
+                if (fn_bad) { fprintf(stderr, "%s (%s): %d diffs  FAIL\n", label, fn, fn_bad); ok = 0; }
+            };
+
+            sk_xe2_experts_allow_mv(expect_mv ? 1 : 0);
+            for (size_t i = 0; i < (size_t)total * n_rows; i++) ya[i] = yb[i] = NAN;
+            sk_xe2_mm_experts(ta, tab, tiles, (int)n_tiles, in_idx, out_idx, q, d, ya, n_in, n_rows, n_rows);
+            sk_xe2_mm_experts(tb, tab + bE, tiles, (int)n_tiles, in_idx, out_idx, q, d, yb, n_in, n_rows, n_rows);
+            sk_wait();
+            check_out("experts");
+
+            for (size_t i = 0; i < (size_t)total * n_rows; i++) ya[i] = yb[i] = NAN;
+            sk_xe2_mm_experts2(ta, tb, tab, tab + bE, tiles, (int)n_tiles, in_idx, out_idx, q, d, ya, yb, n_in, n_rows, n_rows);
+            sk_wait();
+            check_out("experts2");
+            sk_xe2_experts_allow_mv(1);
+
+            for (int e = 0; e < bE; e++) { sy_free(bufa[e]); sy_free(bufb[e]); }
+            sy_free(tiles); sy_free(in_idx); sy_free(out_idx); sy_free(tab);
+            sy_free(ya); sy_free(yb);
+        };
+        const int bfew[4] = {1, 2, 1, 1}, bbatch[4] = {1, 17, 1, 65};
+        for (int ti = 0; ti < 4; ti++) {
+            run_boundary_exp((std::string("xe2 boundary exp few ") + tnames[ti]).c_str(), ti, ti, bfew, true);
+            run_boundary_exp((std::string("xe2 boundary exp batch ") + tnames[ti]).c_str(), ti, ti, bbatch, false);
+        }
+        run_boundary_exp("xe2 boundary exp mixed few Q2+Q3", 3, 2, bfew, true);
+        run_boundary_exp("xe2 boundary exp mixed batch Q2+Q3", 3, 2, bbatch, false);
+        run_boundary_exp("xe2 boundary exp mixed few Q3+Q4", 2, 1, bfew, true);
+        run_boundary_exp("xe2 boundary exp mixed batch Q3+Q4", 2, 1, bbatch, false);
+        sy_free(q); sy_free(d);
+        fprintf(stderr, "%-48s %s\n", "xe2 GSQ v2 boundary parity (-128,-8,-4,-2)", ok ? "ok" : "FAIL");
+    }
+
     sk_xe2_reset_scratch();
     return ok;
 }

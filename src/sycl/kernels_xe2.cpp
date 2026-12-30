@@ -50,7 +50,9 @@ inline float half_f_norm(uint16_t h) {
     return (h & 0x7fffu) == 0 ? 0.0f : static_cast<float>(sycl::bit_cast<sycl::half>(h));
 }
 
-// Spec 3.3 branchless word unpackers (accept u == 0 for both v1 and v2 grids).
+// Spec 3.3 / GSQ v2 branchless 2's-complement unpackers:
+//   XE2_Q8 [-128..+127], XE2_Q4 [-8..+7] (u=q+8), XE2_Q3 [-4..+3] (u=q+4), XE2_Q2 [-2..+1] (u=q+2).
+// All formats accept -128 (Q8) and u == 0 (Q4/Q3/Q2).
 inline uint32_t unpack_q4_lo16(uint32_t raw16) {
     const uint32_t t = (raw16 & 0x000000ffu) | ((raw16 & 0x0000ff00u) << 8);
     const uint32_t x = (t & 0x000f000fu) | ((t & 0x00f000f0u) << 4);
@@ -65,7 +67,7 @@ inline uint32_t unpack_q3_4(uint32_t b, uint32_t h4) {
 inline uint32_t unpack_q2_4(uint32_t b) {
     const uint32_t t = (b & 0x0fu) | ((b & 0xf0u) << 12);
     const uint32_t x = (t & 0x00030003u) | ((t & 0x000c000cu) << 6);
-    return ((x << 1) + 0x7d7d7d7du) ^ 0x80808080u;
+    return (x + 0x7e7e7e7eu) ^ 0x80808080u;
 }
 
 template <uint32_t T> struct Xe2Sub {

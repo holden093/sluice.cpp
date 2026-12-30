@@ -1,6 +1,7 @@
 // Unit tests for XE2_Q8/Q4/Q3/Q2 CPU reference dequantizers and AVX-VNNI dot products.
-// Exhaustively verifies Spec 3.3 branchless unpackers (including u == 0 for v1/v2 grid compatibility,
-// -0.0 / +0.0 / subnormal / max FP16 scales, and int8 min/max) and checks bit-exact xe2_dot4 vs 4x xe2_dot.
+// Exhaustively verifies Spec 3.3 / GSQ v2 branchless 2's-complement unpackers (Q8 [-128..+127],
+// Q4 [-8..+7], Q3 [-4..+3], Q2 [-2..+1], including -128 * -128 and u == 0, -0.0 / +0.0 / subnormal /
+// max FP16 scales) and checks bit-exact xe2_dot4 vs 4x xe2_dot.
 #include "gguf.h"
 #include "quant.h"
 #include "quant_xe2.h"
@@ -44,13 +45,13 @@ static void check_unpackers(void) {
             }
         }
     }
-    // XE2_Q2: all 256 bytes (u in [0..3] -> {-3,-1,+1,+3})
+    // XE2_Q2: all 256 bytes (GSQ v2 2's-complement u in [0..3] -> {-2,-1,0,+1})
     for (uint32_t b = 0; b < 256; b++) {
         const uint32_t w = xe2_unpack_q2_4(b);
         const int8_t *q = (const int8_t *)&w;
         for (int i = 0; i < 4; i++) {
             const int u = (int)((b >> (2 * i)) & 3u);
-            assert(q[i] == 2 * u - 3);
+            assert(q[i] == u - 2);
         }
     }
 }
@@ -76,7 +77,7 @@ static void check_scale_edges(void) {
                 }
             } else {
                 const float d = _cvtsh_ss(scales[si]);
-                const float want_q = t == T_XE2_Q8 ? 0.0f : t == T_XE2_Q4 ? -8.0f : t == T_XE2_Q3 ? -4.0f : -3.0f;
+                const float want_q = t == T_XE2_Q8 ? 0.0f : t == T_XE2_Q4 ? -8.0f : t == T_XE2_Q3 ? -4.0f : -2.0f;
                 for (int i = 0; i < 32; i++) assert(out[i] == d * want_q);
             }
         }
@@ -90,6 +91,38 @@ static void check_scale_edges(void) {
         p0[2] = (uint8_t)(int8_t)127;
         xe2_decode_row(T_XE2_Q8, p0, (const uint8_t *)&one, NULL, out, 32);
         assert(out[0] == -128.0f && out[1] == -127.0f && out[2] == 127.0f);
+    }
+    // Exact boundary dot products: -128 (Q8), -8 (Q4 u=0), -4 (Q3 u=0), -2 (Q2 u=0) vs -128 int8 activations.
+    // Exercises both __AVXVNNIINT8__ (dpbssd) and __AVXVNNI__ (dpbusd bias) fallback on -128 * -128.
+    {
+        const int n = 64, nb = n / 32;
+        const uint16_t one = 0x3c00u;
+        uint8_t b0[64], b1[64], b2[64];
+        q8_0_blk x[2];
+        for (int sb = 0; sb < nb; sb++) {
+            x[sb].d = one;
+            memset(x[sb].qs, -128, 32);
+        }
+        const void *ins[4] = {x, x, x, x};
+        const float want[4] = {
+            (float)(n * (-128) * (-128)),
+            (float)(n * (-8)   * (-128)),
+            (float)(n * (-4)   * (-128)),
+            (float)(n * (-2)   * (-128)),
+        };
+        for (int ti = 0; ti < 4; ti++) {
+            const uint32_t t = types[ti];
+            memset(b0, t == T_XE2_Q8 ? 0x80u : 0x00u, sizeof b0);
+            memset(b1, 0, sizeof b1);
+            memset(b2, 0, sizeof b2);
+            uint8_t *dp = (t == T_XE2_Q3) ? b2 : b1;
+            for (int sb = 0; sb < nb; sb++) memcpy(dp + (size_t)sb * 2, &one, 2);
+            const float dot1 = xe2_dot(t, n, b0, b1, t == T_XE2_Q3 ? b2 : NULL, x);
+            float dot4[4];
+            xe2_dot4(t, n, b0, b1, t == T_XE2_Q3 ? b2 : NULL, ins, dot4);
+            assert(dot1 == want[ti]);
+            for (int k = 0; k < 4; k++) assert(memcmp(&dot1, &dot4[k], 4) == 0);
+        }
     }
 }
 

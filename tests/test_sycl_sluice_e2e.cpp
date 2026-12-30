@@ -87,8 +87,18 @@ static void fill_xe2_data(uint8_t *base, uint32_t dtype, uint32_t n_in, uint32_t
                 if (dtype == T_XE2_Q8) b = (uint8_t)((int8_t)(b % 15) - 7);
                 p0[i] = b;
             }
+            if (r == 0 && rpb0 > 0) {
+                if (dtype == T_XE2_Q8) {
+                    p0[0] = 0x80u; // -128 (GSQ v2 full signed int8 min)
+                    if (rpb0 > 1) p0[1] = 0x81u; // -127
+                    if (rpb0 > 2) p0[2] = 0x7fu; // +127
+                } else {
+                    p0[0] = 0x00u; // u == 0 (Q4=-8, Q3=-4, Q2=-2)
+                }
+            }
             if (dtype == T_XE2_Q3) {
                 for (uint32_t i = 0; i < rpb1; i++) p1[i] = (uint8_t)(xorshift() & 0xffu);
+                if (r == 0 && rpb1 > 0) p1[0] = 0x00u; // hi bit == 0 so u == 0 (q == -4) for Q3
                 for (uint32_t sb = 0; sb < subs; sb++) {
                     float sc = 0.02f + 0.005f * (float)(xorshift() % 7);
                     if (xorshift() & 1) sc = -sc;
@@ -99,6 +109,7 @@ static void fill_xe2_data(uint8_t *base, uint32_t dtype, uint32_t n_in, uint32_t
                 for (uint32_t sb = 0; sb < subs; sb++) {
                     float sc = (dtype == T_XE2_Q8 ? 0.005f : 0.02f) + 0.002f * (float)(xorshift() % 7);
                     if (xorshift() & 1) sc = -sc;
+                    if (dtype == T_XE2_Q8 && r == 0 && sb == 0) sc *= 0.03125f; // exact /32 keeps -128/+127 well-scaled (~0.02 vs ~0.035)
                     uint16_t h = f32_to_f16(sc);
                     memcpy(p1 + sb * 2, &h, 2);
                 }
