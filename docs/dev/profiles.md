@@ -12,7 +12,7 @@ A missing architecture profile is an error.
 
 ## Search order and install
 
-`cmake --install` installs the four programs in `bin/`, `profiles/` in `share/sluice/profiles/`, the agent's files in `share/sluice/agent/`, the model catalog in `share/sluice/catalog/`, and `CHANGELOG.md` and the licences in `share/doc/sluice/`.
+`cmake --install` installs the four programs in `bin/` (`sluice-cli` is a relative symlink to `sluice-agent`), `profiles/` in `share/sluice/profiles/`, the agent's files in `share/sluice/agent/`, `config.json` in `share/sluice/`, and `CHANGELOG.md` and the licences in `share/doc/sluice/`.
 
 The search order is in [Where profiles are found](../runbook/settings.md#where-profiles-are-found). Its last place, the source tree's `profiles/`, is the compile definition `SLUICE_PROFILE_SRC_DIR`. A build with `-DSLUICE_PACKAGE=ON` does not have it ([the package](build.md#the-package)): its programs then find a profile only through `SLUICE_PROFILE_DIR` or next to themselves.
 
@@ -26,9 +26,9 @@ The config file's plan item (layer 4) is done; see the next section.
 
 ## Unified `config.json`
 
-Runtime configuration and the model catalog live in a single version-1 JSON file (`catalog/config.json`, installed to `share/sluice/config.json`, overridden by `~/.config/sluice/config.json` or `$SLUICE_CONFIG_FILE`), parsed by `src/download/catalog.{h,c}` (`sluice_catalog`, pure C header with vendored `third_party/yyjson/` only in `catalog.c`). Its key tables (`CJSON_ROOT_KEYS`, `CJSON_SERVER_KEYS`, `CJSON_ENTRY_KEYS`, `CJSON_SETTINGS_KEYS`) are verified against `docs/runbook/settings.md` by `tests/check_doc_flags.py`.
+Runtime configuration and the model catalog live in a single version-1 JSON file (`catalog/config.json`, installed to `share/sluice/config.json`, overridden by `~/.config/sluice/config.json` or `$SLUICE_CONFIG_FILE`), parsed by `src/download/catalog.{h,c}` (`sluice_catalog`, pure C header with vendored `third_party/yyjson/` only in `catalog.c`). Its key tables (`CJSON_ROOT_KEYS`, `CJSON_SERVER_KEYS`, `CJSON_FAMILY_KEYS`, `CJSON_ENTRY_KEYS`, `CJSON_SETTINGS_KEYS`) are verified against `docs/runbook/settings.md` by `tests/check_doc_flags.py`.
 
-Resolution order in `src/engine_open.c` and `src/main.c` (`engine_resolve_settings`): **built-in < architecture profile / GGUF `general.sampling.*` / per-model profile < `config.json` `server` defaults < `config.json` `models.<name>.settings` < selected preset (profile `[preset NAME]` overlaid by `models.<name>.presets.<NAME>`, allowing config-only presets) < explicit CLI flags.**
+Resolution order in `src/engine_open.c` and `src/main.c` (`engine_resolve_settings`): **built-in < architecture profile / GGUF `general.sampling.*` / per-model profile < `config.json` `server` defaults < family `settings` overlaid by file `settings` < selected preset (profile `[preset NAME]` overlaid by family/file `presets.<NAME>`, allowing config-only presets) < explicit CLI flags.**
 
 The legacy INI config parser (`config_load`, `config_parse`, `config_effective`, `CK_*`) stays in `src/profile.c` solely so `tests/test_profile.c` and `tests/fuzz/fuzz_profile.c` (`fuzz_replay_profile` reach counts) remain green. Runtime binaries no longer read `~/.config/sluice/config`. Tests: `download`, `download_sh`, `download_http`, `m2_server_config`, `config`, `profile`. Every shell test sources `tests/isolate_config.sh` (empty `XDG_CONFIG_HOME` and unset `SLUICE_CONFIG_FILE`).
 

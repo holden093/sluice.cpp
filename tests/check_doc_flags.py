@@ -36,7 +36,7 @@ if "settings.md" not in pages:
 text = "\n".join(pages.values())
 src = open(os.path.join(repo, "src", "download", "catalog.c"), encoding="utf-8").read()
 keys = []
-for macro in ("CJSON_ROOT_KEYS", "CJSON_SERVER_KEYS", "CJSON_ENTRY_KEYS", "CJSON_SETTINGS_KEYS"):
+for macro in ("CJSON_ROOT_KEYS", "CJSON_SERVER_KEYS", "CJSON_FAMILY_KEYS", "CJSON_ENTRY_KEYS", "CJSON_SETTINGS_KEYS"):
     m = re.search(r"#define\s+" + macro + r"\(X\)(.*?)(?:\n\s*\n|\n#define|\Z)", src, re.S)
     if not m:
         print("FAIL: macro %s not found in src/download/catalog.c" % macro)

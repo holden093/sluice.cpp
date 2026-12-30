@@ -137,7 +137,7 @@ if(SLUICE_AGENT_PYTHON)
     add_test(NAME agent_autostart COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_autostart.py
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_autostart_work)
     set_tests_properties(agent_autostart PROPERTIES TIMEOUT 120)
-    # sluice-cli / --chat mode (no tools, no persona, chat preset, symlink, -p)
+    # sluice-cli / --chat mode (no tools, no persona, non-thinking preset, symlink, -p)
     add_test(NAME agent_cli COMMAND ${SLUICE_AGENT_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/agent/test_cli_mode.py
         $<TARGET_FILE:sluice-agent> $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/agent_cli_work ${PROJECT_VERSION})
     set_tests_properties(agent_cli PROPERTIES TIMEOUT 120)

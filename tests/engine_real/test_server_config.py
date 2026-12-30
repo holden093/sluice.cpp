@@ -116,10 +116,8 @@ def main():
                     "restore_points_mib": 2,
                     "idle_release": 0,
                 },
-                "models": {
-                    "synth-q4": {
-                        "path": model,
-                        "kind": "model",
+                "families": {
+                    "synth-fam": {
                         "settings": {
                             "ctx_size": 512,
                             "batch_size": 32,
@@ -139,9 +137,15 @@ def main():
                                 "temp": 0.0,
                                 "top_k": 5,
                             },
-                            "planner": {
+                            "thinking": {
                                 "temp": 0.42,
                             },
+                        },
+                        "files": {
+                            "synth-q4": {
+                                "path": model,
+                                "kind": "model",
+                            }
                         },
                     }
                 },
@@ -162,7 +166,7 @@ def main():
             code, models_txt = unix_get(sock, "/v1/models")
             models_resp = json.loads(models_txt)
             mids = [m["id"] for m in models_resp.get("data", [])]
-            check(code == 200 and "sluice:custom" in mids and "sluice:planner" in mids, "config-only preset 'custom' missing in /v1/models: %r" % mids)
+            check(code == 200 and "sluice:custom" in mids and "sluice:thinking" in mids, "config-only preset 'custom' missing in /v1/models: %r" % mids)
         err = stop_server(p)
         check("sluice: config " + cfg1 in err, "stderr missing config path line: %r" % err[-300:])
 

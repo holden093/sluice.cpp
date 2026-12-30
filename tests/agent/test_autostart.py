@@ -144,7 +144,7 @@ def main():
         os.remove(pid_file)
         p = subprocess.run(LAUNCHER + [AGENT, "demo", "-p", "flags ok", "-c", "4096", "-b", "512", "-t", "4",
                                        "--cpus", "0-3", "--no-pin", "--cpu", "--cache-mib", "1024",
-                                       "--draft-max", "1", "-P", "chat", "--temp", "0.7", "--top-p", "0.8",
+                                       "--draft-max", "1", "-P", "non-thinking", "--temp", "0.7", "--top-p", "0.8",
                                        "--top-k", "20", "--min-p", "0.05", "--presence-penalty", "1.5",
                                        "--think", "off", "--effort", "low", "--lora", "a.gguf:0.5",
                                        "--lora", "b.gguf", "--steer", "s.gguf", "--steer-scale", "0.2",
@@ -157,7 +157,7 @@ def main():
               "case (b) rc=%d out=%r err=%r" % (p.returncode, p.stdout, p.stderr))
         argv = json.loads(open(args_log).readline())
         for tok in ("-m", "demo", "-c", "4096", "-b", "512", "-t", "4", "--cpus", "0-3", "--no-pin", "--cpu",
-                    "--cache-mib", "1024", "--draft-max", "1", "-P", "chat", "--temp", "0.7", "--top-p", "0.8",
+                    "--cache-mib", "1024", "--draft-max", "1", "-P", "non-thinking", "--temp", "0.7", "--top-p", "0.8",
                     "--top-k", "20", "--min-p", "0.05", "--presence-penalty", "1.5", "--think", "off",
                     "--effort", "low", "a.gguf:0.5", "b.gguf", "--steer", "s.gguf", "--steer-scale", "0.2",
                     "--steer-mode", "add", "--steer-layers", "1-4", "--mem-target-gib", "12",

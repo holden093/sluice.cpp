@@ -46,8 +46,8 @@ Dense float tensors and the standalone n-gram table use `F32`, `F16`, or `BF16`.
 
 | Mode | temp | top_p | top_k | min_p | presence_penalty |
 |---|---|---|---|---|---|
-| Thinking (default, preset `planner`) | 1.0 | 0.95 | 20 | 0 | 0 |
-| Not thinking (preset `chat`) | 0.7 | 0.8 | 20 | 0 | 1.5 |
+| Thinking (default, preset `thinking`) | 1.0 | 0.95 | 20 | 0 | 0 |
+| Not thinking (preset `non-thinking`) | 0.7 | 0.8 | 20 | 0 | 1.5 |
 
 ## Speed and archives
 

@@ -36,10 +36,11 @@ build/sluice-agent
 | `qwen4-xe2-q3l-d8` | `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice` | Smaller `XE2_Q3_L` build (depth-8). Pairs with `qwen4-ple-bf16`. |
 | `qwen4-xe2-q3m-d4` | `Qwen4-35B-A3B-XE2-Q3_M-D4.sluice` | Smallest `XE2_Q3_M` build (depth-4). Pairs with `qwen4-ple-bf16`. |
 | `qwen4-ple-bf16` | `Qwen4-35B-A3B-PLE-BF16.gguf` | Standalone `BF16` n-gram (PLE) table (41.0 GB). Downloaded automatically with the models above; pass with `--ngram-table` if stored elsewhere. |
+| `qwen4-mmproj-bf16` | `Qwen4-35B-A3B-mmproj-BF16.gguf` | Standalone `BF16` vision projector (`mmproj`). Downloaded automatically with the models above (pass `--no-mmproj` to skip). |
 
 ### Other ways to run
 
-- One-shot prompt with `sluice-cli` (no tools, `chat` preset, auto-starts `sluice-server` if needed):
+- One-shot prompt with `sluice-cli` (no tools, `non-thinking` preset, auto-starts `sluice-server` if needed):
 
   ```sh
   build/sluice-cli -p "Why is the sky blue?"

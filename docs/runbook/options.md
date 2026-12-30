@@ -67,11 +67,11 @@ You can pass a `.sluice` v1 model path or a catalog name as a positional argumen
 | `--port N` | none | Shorthand for `--url http://127.0.0.1:N`. Disables auto-start. |
 | `--allow-remote` | off | Allow connecting to an unencrypted address outside this machine and local network. |
 | `--api-key-file FILE` | none | Read the server API key from the first line of `FILE` (TCP only). |
-| `--chat` | off | Plain chat mode: no coding tools, no persona, no default system prompt, `chat` preset by default (same as running `sluice-cli`). |
+| `--chat` | off | Plain chat mode: no coding tools, no persona, no default system prompt, `non-thinking` preset by default (same as running `sluice-cli`). |
 | `--config FILE` | `$SLUICE_CONFIG_FILE`, then `~/.config/sluice/config.json` | Read model defaults and auto-start settings from `FILE`. |
 | `--no-config` | off | Ignore `config.json`. |
 | `-m NAME`, `--model NAME` | `default_model` in `config.json` | Model name sent in requests, or catalog name / `.sluice` path when auto-starting (also accepted positionally). |
-| `-P NAME`, `--preset NAME` | `chat` in `--chat` mode | Preset name from `config.json` or the profile (forwarded to auto-started server). |
+| `-P NAME`, `--preset NAME` | `non-thinking` in `--chat` mode | Preset name from `config.json` or the profile (forwarded to auto-started server). |
 | `-c N`, `--ctx-size N` | `config.json` / `32768` | Context size in tokens (forwarded to auto-started server). |
 | `-b N`, `--batch-size N` | `config.json` / `2048` | Prompt batch size in tokens (forwarded to auto-started server). |
 | `-t N`, `--threads N` | `config.json` / auto | CPU worker thread count (forwarded to auto-started server). |
@@ -129,7 +129,7 @@ You can pass a `.sluice` v1 model path or a catalog name as a positional argumen
 
 ## sluice-cli
 
-`sluice-cli` is a relative symlink to `sluice-agent` that runs in plain chat mode (`--chat`): no coding tools, no persona, no default system prompt, and the `chat` preset by default. It connects to `--url`, a healthy `$XDG_RUNTIME_DIR/sluice/server.sock`, or auto-starts a private `sluice-server` from `config.json`.
+`sluice-cli` is a relative symlink to `sluice-agent` that runs in plain chat mode (`--chat`): no coding tools, no persona, no default system prompt, and the `non-thinking` preset by default. It connects to `--url`, a healthy `$XDG_RUNTIME_DIR/sluice/server.sock`, or auto-starts a private `sluice-server` from `config.json`.
 
 It accepts all shared connection, model, `config.json`, generation, memory, screen, compaction, and session options listed under [sluice-agent](#sluice-agent) above (including `-p`/`--once`, `-u`/`--url`, `--config`, `--no-config`, `-m`/`--model`, `-P`/`--preset`, `-c`, `-b`, `-t`, `--cpus`, `--no-pin`, `--cpu`, `--gpu`, `--cache-mib`, `--draft-max`, `--draft-model`, `--ngram-table`, `--temp`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--think`, `--effort`, `--lora`, `--steer*`, `--mem-target-gib`, `--idle-release`, `--idle-floor-mib`, `--grow-background`, `--preload-hot`, `--restore-points-mib`, `-n`, `-r`, `--mouse`, `--no-mouse`, `--main-screen`, `--theme`, `--ascii`, `--allow-remote`, `--compact-keep`, `--compact-at`, `--auto-compact-at`, `--context-tokens`, `--settings`, `--prompt`, `--timeout`, `-h`/`--help`, `-V`/`--version`).
 
@@ -148,5 +148,6 @@ Coding-agent-only options (`-C`/`--project`, `--task`, `--record`, `--task-time-
 | `--config FILE` | `$SLUICE_CONFIG_FILE`, then default `config.json` | Read model entries from `FILE`. |
 | `--verify-only` | off | Check existing file size and SHA-256 without downloading. |
 | `--no-table` | off | Skip downloading the paired n-gram table. |
+| `--no-mmproj` | off | Skip downloading the paired vision projector (`mmproj`). |
 | `-h`, `--help` | none | Print usage text and exit. |
 | `--version` | none | Print `sluice-download <version>` and exit. |

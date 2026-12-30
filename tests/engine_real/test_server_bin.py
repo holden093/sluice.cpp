@@ -282,10 +282,10 @@ def case_parity():
         s.stop()
     # a preset of the profile, chosen at start as with sluice -P
     model = MODELS["qwen4exp"]
-    s = Server(model, NODRAFT + ["-P", "chat"])
-    want = cli(model, "hello there", False, extra=["-P", "chat"])
+    s = Server(model, NODRAFT + ["-P", "non-thinking"])
+    want = cli(model, "hello there", False, extra=["-P", "non-thinking"])
     r = ask(s, "openai", [{"role": "user", "content": "hello there"}], False)
-    check(want in (r["reasoning"] + r["content"], r["reasoning"] + "</think>" + r["content"]), "preset chat: the server says %r, sluice %r" % (r["content"], want))
+    check(want in (r["reasoning"] + r["content"], r["reasoning"] + "</think>" + r["content"]), "preset non-thinking: the server says %r, sluice %r" % (r["content"], want))
     s.stop()
 
 

@@ -16,24 +16,24 @@ S="$build/sluice"
 tok() { rm -f "$out/t.ids"; "$S" -m "$model" --dump-tokens "$out/t.ids" "$@" 2>"$out/t.err"; }
 has() { grep -Eq -e "$1" "$out/t.err"; }
 
-# --preset planner: the documented values and where each comes from
-tok -p hi --preset planner
-has '^  temp +1 +<- .*profiles/qwen4exp\.profile \[preset planner' && has '^  top_p +0\.95 +<- .*qwen4exp\.profile \[preset planner' && has '^  top_k +20 +<- .*qwen4exp\.profile \[preset planner' \
-    && has '^  presence_penalty +0 +<- .*qwen4exp\.profile \[preset planner' && has '^  draft_max +1 +<- .*qwen4exp\.profile \[preset planner' \
-    && has '^  cache_mib +8192 +<- .*qwen4exp\.profile \[preset planner' && has '^  think +on +<- .*qwen4exp\.profile \[preset planner' && has '^  min_p +0 +<- .*qwen4exp\.profile \[preset planner'
-check "--preset planner values and sources" $?
-tok -p hi -P chat
-has '^  temp +0\.7 +<- .*qwen4exp\.profile \[preset chat' && has '^  top_p +0\.8 +<-' && has '^  top_k +20 +<-' && has '^  presence_penalty +1\.5 +<- .*qwen4exp\.profile \[preset chat' \
-    && has '^  draft_max +1 +<-' && has '^  cache_mib +8192 +<-' && has '^  think +off +<- .*qwen4exp\.profile \[preset chat' && has '^  min_p +0 +<-'
-check "-P chat values" $?
+# --preset thinking: the documented values and where each comes from
+tok -p hi --preset thinking
+has '^  temp +1 +<- .*profiles/qwen4exp\.profile \[preset thinking' && has '^  top_p +0\.95 +<- .*qwen4exp\.profile \[preset thinking' && has '^  top_k +20 +<- .*qwen4exp\.profile \[preset thinking' \
+    && has '^  presence_penalty +0 +<- .*qwen4exp\.profile \[preset thinking' && has '^  draft_max +1 +<- .*qwen4exp\.profile \[preset thinking' \
+    && has '^  cache_mib +8192 +<- .*qwen4exp\.profile \[preset thinking' && has '^  think +on +<- .*qwen4exp\.profile \[preset thinking' && has '^  min_p +0 +<- .*qwen4exp\.profile \[preset thinking'
+check "--preset thinking values and sources" $?
+tok -p hi -P non-thinking
+has '^  temp +0\.7 +<- .*qwen4exp\.profile \[preset non-thinking' && has '^  top_p +0\.8 +<-' && has '^  top_k +20 +<-' && has '^  presence_penalty +1\.5 +<- .*qwen4exp\.profile \[preset non-thinking' \
+    && has '^  draft_max +1 +<-' && has '^  cache_mib +8192 +<-' && has '^  think +off +<- .*qwen4exp\.profile \[preset non-thinking' && has '^  min_p +0 +<-'
+check "-P non-thinking values" $?
 
 # explicit flags override the preset and are reported as flags
-tok -p hi -P planner --temp 0.2 --draft-max 0 --cache-mib 4096 --top-p 0.5 --min-p 0.1 --presence-penalty 0.5 --think off --top-k 7
+tok -p hi -P thinking --temp 0.2 --draft-max 0 --cache-mib 4096 --top-p 0.5 --min-p 0.1 --presence-penalty 0.5 --think off --top-k 7
 has '^  temp +0\.2 +<- flag --temp$' && has '^  draft_max +0 +<- flag --draft-max$' && has '^  cache_mib +4096 +<- flag --cache-mib$' && has '^  top_p +0\.5 +<- flag --top-p$' \
     && has '^  min_p +0\.1 +<- flag --min-p$' && has '^  presence_penalty +0\.5 +<- flag --presence-penalty$' && has '^  think +off +<- flag --think$' && has '^  top_k +7 +<- flag --top-k$'
 check "explicit flags override a preset" $?
-tok -p hi -P chat --think on --temp 0
-has '^  think +on +<- flag --think$' && has '^  temp +0 +<- flag --temp$' && has '^  presence_penalty +1\.5 +<- .*qwen4exp\.profile \[preset chat'
+tok -p hi -P non-thinking --think on --temp 0
+has '^  think +on +<- flag --think$' && has '^  temp +0 +<- flag --temp$' && has '^  presence_penalty +1\.5 +<- .*qwen4exp\.profile \[preset non-thinking'
 check "a flag overrides one value and leaves the others" $?
 
 # no preset: nothing is printed
@@ -44,14 +44,14 @@ check "no --preset prints no settings" $?
 # unknown preset and a missing architecture profile are errors
 tok -p hi -P nope
 rc=$?
-[ $rc -ne 0 ] && has "unknown preset 'nope'" && has 'available: planner, chat'
+[ $rc -ne 0 ] && has "unknown preset 'nope'" && has 'available: thinking, non-thinking'
 check "unknown preset: error listing the presets" $?
 mkdir -p "$out/empty"
 SLUICE_PROFILE_DIR="$out/empty" tok -p hi
 rc=$?
 [ $rc -ne 0 ] && has "no profile for architecture 'qwen4exp'" && has "$out/empty"
 check "missing architecture profile: error, no silent fallback" $?
-SLUICE_PROFILE_DIR="$out/empty" tok -p hi -P planner
+SLUICE_PROFILE_DIR="$out/empty" tok -p hi -P thinking
 [ $? -ne 0 ] && has "no profile for architecture 'qwen4exp'"
 check "missing architecture profile with a preset" $?
 
@@ -66,9 +66,9 @@ tok -p "Write a haiku." --chat; cmp "$out/t.ids" "$out/on.ids"
 check "--chat (thinking on by default) = the template's thinking-on text" $?
 tok -p "Write a haiku." --chat --think off; cmp "$out/t.ids" "$out/off.ids"
 check "--chat --think off = the template's thinking-off text" $?
-tok -p "Write a haiku." --chat -P chat; cmp "$out/t.ids" "$out/off.ids"
-check "-P chat (thinking off) = the template's thinking-off text" $?
-tok -p "Write a haiku." --chat -P chat --think on; cmp "$out/t.ids" "$out/on.ids"
+tok -p "Write a haiku." --chat -P non-thinking; cmp "$out/t.ids" "$out/off.ids"
+check "-P non-thinking (thinking off) = the template's thinking-off text" $?
+tok -p "Write a haiku." --chat -P non-thinking --think on; cmp "$out/t.ids" "$out/on.ids"
 check "--think on overrides the preset's off" $?
 tok -p "Write a haiku." --chat --think maybe
 [ $? -ne 0 ] && has "--think takes on or off"
@@ -96,11 +96,11 @@ check "GGUF basename found ($name)" $?
 mkdir -p "$out/prof/qwen4exp"
 cp "$repo/profiles/qwen4exp.profile" "$out/prof/"
 printf '[preset bare]\ndraft_max = 0\n' >>"$out/prof/qwen4exp.profile"
-printf 'top_k = 33\n[preset planner]\ntemp = 0.55\n' >"$out/prof/qwen4exp/$name.profile"
-SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P planner
-has "^  temp +0\.55 +<- .*/qwen4exp/$name\.profile \[preset planner\]$" && has '^  top_k +20 +<- .*/qwen4exp\.profile \[preset planner\]$' \
-    && has '^  top_p +0\.95 +<- .*/qwen4exp\.profile \[preset planner\]$'
-check "per-model [preset planner] beats the architecture preset (temp) and a per-model plain top_k does not beat it (-P planner)" $?
+printf 'top_k = 33\n[preset thinking]\ntemp = 0.55\n' >"$out/prof/qwen4exp/$name.profile"
+SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P thinking
+has "^  temp +0\.55 +<- .*/qwen4exp/$name\.profile \[preset thinking\]$" && has '^  top_k +20 +<- .*/qwen4exp\.profile \[preset thinking\]$' \
+    && has '^  top_p +0\.95 +<- .*/qwen4exp\.profile \[preset thinking\]$'
+check "per-model [preset thinking] beats the architecture preset (temp) and a per-model plain top_k does not beat it (-P thinking)" $?
 SLUICE_PROFILE_DIR="$out/prof" tok -p hi -P bare
 has "^  top_k +33 +<- .*/qwen4exp/$name\.profile \[default\]$" && has '^  temp +1 +<- gguf general\.sampling\.temp$'
 check "per-model default beats the GGUF's top_k and the profile's" $?
@@ -144,12 +144,12 @@ check "presence penalty: --draft-max 1 gives the --draft-max 0 output" $?
 "${run[@]}" --presence-penalty 0 >"$out/pp00.txt" 2>/dev/null
 [ -s "$out/pp0.txt" ] && cmp "$out/pp0.txt" "$out/pp00.txt"
 check "a presence penalty of 0 changes nothing" $?
-# The chat preset (sampled, presence 1.5) with drafting: deterministic for a seed, and it generates what it was asked to.
-chat=("$S" -m "$model" -p "Say hello in two short sentences." --chat -P chat --seed 5 -n 40 --ignore-eos -c 2048 --cache-mib 4096 --draft-max 1 --stats)
+# The non-thinking preset (sampled, presence 1.5) with drafting: deterministic for a seed, and it generates what it was asked to.
+chat=("$S" -m "$model" -p "Say hello in two short sentences." --chat -P non-thinking --seed 5 -n 40 --ignore-eos -c 2048 --cache-mib 4096 --draft-max 1 --stats)
 "${chat[@]}" >"$out/c1.txt" 2>"$out/c1.err"; rc=$?
 "${chat[@]}" >"$out/c2.txt" 2>/dev/null
 [ $rc -eq 0 ] && cmp "$out/c1.txt" "$out/c2.txt" && grep -Eq '^generation +40 tokens' "$out/c1.err" && grep -Eq '^draft +[0-9]+ drafted' "$out/c1.err"
-check "chat preset with --draft-max 1: deterministic, 40 tokens, drafts made" $?
+check "non-thinking preset with --draft-max 1: deterministic, 40 tokens, drafts made" $?
 
 rm -rf "$out"
 exit $fail

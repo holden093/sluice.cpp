@@ -96,13 +96,17 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
     assert(cat.server.has_grow_background && cat.server.grow_background == 1);
     assert(cat.server.has_preload_hot && cat.server.preload_hot == 1);
     assert(cat.server.has_queue && cat.server.queue == 4);
-    assert(cat.count == 4u);
+    assert(cat.count == 5u);
 
     const dl_entry *e = dl_catalog_find(&cat, "qwen4-xe2-q4-d8");
     assert(e != NULL);
+    assert(strcmp(e->model, "qwen4-35b-a3b") == 0);
+    assert(strcmp(e->profile, "qwen4exp") == 0);
+    assert(strcmp(e->runs_on, "gpu-cpu") == 0);
     assert(strcmp(e->filename, "Qwen4-35B-A3B-XE2-Q4-D8.sluice") == 0);
     assert(e->has_size && e->has_sha256);
     assert(e->table != NULL && strcmp(e->table, "qwen4-ple-bf16") == 0);
+    assert(e->mmproj != NULL && strcmp(e->mmproj, "qwen4-mmproj-bf16") == 0);
     assert(e->settings.has_ctx_size && e->settings.ctx_size == 32768);
     assert(e->settings.has_batch_size && e->settings.batch_size == 2048);
     assert(e->settings.has_cache_mib && e->settings.cache_mib == 8192);
@@ -115,23 +119,36 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
     assert(e->settings.has_min_p && fabs(e->settings.min_p - 0.0) < 1e-9);
     assert(e->settings.has_presence_penalty && fabs(e->settings.presence_penalty - 0.0) < 1e-9);
     assert(e->npresets == 2u);
-    const dl_preset *planner = dl_preset_find(e, "planner");
-    assert(planner != NULL && planner->settings.has_think && planner->settings.think == 1);
-    assert(planner->settings.has_effort && strcmp(planner->settings.effort, "high") == 0);
-    const dl_preset *chat = dl_preset_find(e, "chat");
-    assert(chat != NULL && chat->settings.has_think && chat->settings.think == 0);
-    assert(chat->settings.has_presence_penalty && fabs(chat->settings.presence_penalty - 1.5) < 1e-9);
+    const dl_preset *thinking = dl_preset_find(e, "thinking");
+    assert(thinking != NULL && thinking->settings.has_think && thinking->settings.think == 1);
+    assert(thinking->settings.has_effort && strcmp(thinking->settings.effort, "high") == 0);
+    assert(thinking->settings.has_temp && fabs(thinking->settings.temp - 1.0) < 1e-9);
+    assert(thinking->settings.has_top_p && fabs(thinking->settings.top_p - 0.95) < 1e-9);
+    const dl_preset *non_thinking = dl_preset_find(e, "non-thinking");
+    assert(non_thinking != NULL && non_thinking->settings.has_think && non_thinking->settings.think == 0);
+    assert(non_thinking->settings.has_temp && fabs(non_thinking->settings.temp - 0.7) < 1e-9);
+    assert(non_thinking->settings.has_top_p && fabs(non_thinking->settings.top_p - 0.8) < 1e-9);
+    assert(non_thinking->settings.has_presence_penalty && fabs(non_thinking->settings.presence_penalty - 1.5) < 1e-9);
     assert(dl_preset_find(e, "missing") == NULL);
 
     const dl_entry *q3l = dl_catalog_find(&cat, "qwen4-xe2-q3l-d8");
     assert(q3l != NULL && q3l->table != NULL && strcmp(q3l->table, "qwen4-ple-bf16") == 0);
-    assert(dl_preset_find(q3l, "planner") != NULL && dl_preset_find(q3l, "chat") != NULL);
+    assert(q3l->mmproj != NULL && strcmp(q3l->mmproj, "qwen4-mmproj-bf16") == 0);
+    assert(dl_preset_find(q3l, "thinking") != NULL && dl_preset_find(q3l, "non-thinking") != NULL);
     const dl_entry *q3m = dl_catalog_find(&cat, "qwen4-xe2-q3m-d4");
     assert(q3m != NULL && q3m->table != NULL && strcmp(q3m->table, "qwen4-ple-bf16") == 0);
-    assert(dl_preset_find(q3m, "planner") != NULL && dl_preset_find(q3m, "chat") != NULL);
+    assert(q3m->mmproj != NULL && strcmp(q3m->mmproj, "qwen4-mmproj-bf16") == 0);
+    assert(dl_preset_find(q3m, "thinking") != NULL && dl_preset_find(q3m, "non-thinking") != NULL);
     const dl_entry *tbl = dl_catalog_find(&cat, "qwen4-ple-bf16");
     assert(tbl != NULL && tbl->kind != NULL && strcmp(tbl->kind, "table") == 0);
     assert(tbl->size == 40960917696ULL);
+    assert(tbl->table == NULL && tbl->mmproj == NULL && tbl->npresets == 0u);
+    assert(tbl->profile != NULL && strcmp(tbl->profile, "qwen4exp") == 0);
+    const dl_entry *mm = dl_catalog_find(&cat, "qwen4-mmproj-bf16");
+    assert(mm != NULL && mm->kind != NULL && strcmp(mm->kind, "mmproj") == 0);
+    assert(mm->filename != NULL && strcmp(mm->filename, "Qwen4-35B-A3B-mmproj-BF16.gguf") == 0);
+    assert(mm->table == NULL && mm->mmproj == NULL && mm->npresets == 0u);
+    assert(mm->profile != NULL && strcmp(mm->profile, "qwen4exp") == 0);
     dl_catalog_free(&cat);
 
     char bad_path[1024];
@@ -219,6 +236,64 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
     expect_load_fail(bad_path,
         "{\"version\":1,\"models\":{\"a\":{\"path\":\"/tmp/x.sluice\",\"sha256\":\"bad\"}}}",
         "local entry invalid optional sha256");
+
+    // Family validation failures: unknown key, missing files, invalid mmproj ref, duplicate across families & models.
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"families\":{\"f\":{\"bogus\":1,\"files\":{}}}}",
+        "unknown family key");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"families\":{\"f\":{\"profile\":\"p\"}}}",
+        "family missing files");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"families\":{\"f\":{\"mmproj\":\"missing-mm\",\"files\":{\"a\":{\"path\":\"/tmp/a.sluice\"}}}}}",
+        "family unknown mmproj ref");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"families\":{\"f\":{\"files\":{\"dup\":{\"path\":\"/tmp/a.sluice\"}}}},\"models\":{\"dup\":{\"path\":\"/tmp/b.sluice\"}}}",
+        "duplicate entry across families and models");
+
+    // Family inheritance & per-file partial override (settings + presets merged field-by-field).
+    const char *fam_json =
+        "{"
+        "  \"version\": 1,"
+        "  \"families\": {"
+        "    \"fam1\": {"
+        "      \"profile\": \"qwen4exp\","
+        "      \"runs_on\": \"gpu-cpu\","
+        "      \"table\": \"fam-tbl\","
+        "      \"mmproj\": \"fam-mm\","
+        "      \"settings\": { \"cache_mib\": 8192, \"temp\": 1.0, \"top_k\": 20 },"
+        "      \"presets\": {"
+        "        \"thinking\": { \"think\": true, \"temp\": 1.0, \"top_p\": 0.95 },"
+        "        \"non-thinking\": { \"think\": false, \"temp\": 0.7 }"
+        "      },"
+        "      \"files\": {"
+        "        \"fam-m1\": {"
+        "          \"path\": \"/tmp/m1.sluice\","
+        "          \"settings\": { \"cache_mib\": 4096 },"
+        "          \"presets\": { \"thinking\": { \"temp\": 0.9 }, \"custom\": { \"top_k\": 5 } }"
+        "        },"
+        "        \"fam-tbl\": { \"kind\": \"table\", \"path\": \"/tmp/tbl.gguf\" },"
+        "        \"fam-mm\":  { \"kind\": \"mmproj\", \"path\": \"/tmp/mm.gguf\" }"
+        "      }"
+        "    }"
+        "  }"
+        "}";
+    write_file_bytes(bad_path, fam_json, strlen(fam_json));
+    assert(dl_catalog_load(bad_path, &cat, err, sizeof(err)) == 0);
+    const dl_entry *fm1 = dl_catalog_find(&cat, "fam-m1");
+    assert(fm1 != NULL && strcmp(fm1->table, "fam-tbl") == 0 && strcmp(fm1->mmproj, "fam-mm") == 0);
+    assert(fm1->settings.has_cache_mib && fm1->settings.cache_mib == 4096);
+    assert(fm1->settings.has_temp && fabs(fm1->settings.temp - 1.0) < 1e-9);
+    assert(fm1->settings.has_top_k && fm1->settings.top_k == 20);
+    const dl_preset *fmt = dl_preset_find(fm1, "thinking");
+    assert(fmt != NULL && fmt->settings.has_think && fmt->settings.think == 1);
+    assert(fmt->settings.has_temp && fabs(fmt->settings.temp - 0.9) < 1e-9);
+    assert(fmt->settings.has_top_p && fabs(fmt->settings.top_p - 0.95) < 1e-9);
+    assert(dl_preset_find(fm1, "non-thinking") != NULL);
+    assert(dl_preset_find(fm1, "custom") != NULL);
+    const dl_entry *fmm = dl_catalog_find(&cat, "fam-mm");
+    assert(fmm != NULL && strcmp(fmm->kind, "mmproj") == 0 && fmm->mmproj == NULL && fmm->table == NULL && fmm->npresets == 0u);
+    dl_catalog_free(&cat);
 
     // Valid custom config with unix string path, lora string & array, local-only entry, and ~ expansion.
     const char *custom_json =

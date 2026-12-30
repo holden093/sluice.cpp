@@ -6,7 +6,7 @@ For every flag and alias, see [All command-line options](options.md).
 
 ## Plain chat with `sluice-cli`
 
-`sluice-cli` is a symlink to `sluice-agent` running in chat mode (`--chat`). It runs with no coding tools, no persona, no default system prompt, and the `chat` preset by default.
+`sluice-cli` is a symlink to `sluice-agent` running in chat mode (`--chat`). It runs with no coding tools, no persona, no default system prompt, and the `non-thinking` preset by default.
 
 Interactive full-screen chat (auto-starts a private `sluice-server` from `config.json` and stops it when you exit):
 
@@ -23,7 +23,7 @@ build/sluice-cli -p "Why is the sky blue?"
 Pick another model, preset, or reasoning effort for the session:
 
 ```sh
-build/sluice-cli qwen4-xe2-q3l-d8 -P planner --effort high --cache-mib 12288
+build/sluice-cli qwen4-xe2-q3l-d8 -P thinking --effort high --cache-mib 12288
 ```
 
 Use `/help` inside chat to see commands and editing keys, `/quit` or Ctrl-D to exit, and Ctrl-C to stop a streaming reply (or exit on an empty prompt; press Ctrl-C twice within 1 second when the input box has text).

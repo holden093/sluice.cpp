@@ -2,7 +2,7 @@
 
 `sluice-agent` is a terminal coding agent that talks to [`sluice-server`](server.md) (or another OpenAI-compatible server). It reads and searches your project, edits files, and runs commands inside a `bwrap` sandbox. Every edit and every command outside your allowlist waits for your approval. For internals, see [Agent developer notes](../dev/agent.md). For every flag and alias, see [All command-line options](options.md#sluice-agent).
 
-`sluice-cli` (a symlink to `sluice-agent`, equivalent to `sluice-agent --chat`) is the plain chat client: same screen, Markdown rendering, and server auto-start, with no coding tools, no persona, no default system prompt, and the `chat` preset by default. See [All command-line options](options.md#sluice-cli).
+`sluice-cli` (a symlink to `sluice-agent`, equivalent to `sluice-agent --chat`) is the plain chat client: same screen, Markdown rendering, and server auto-start, with no coding tools, no persona, no default system prompt, and the `non-thinking` preset by default. See [All command-line options](options.md#sluice-cli).
 
 ## Quick start
 

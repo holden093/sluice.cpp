@@ -10,10 +10,11 @@ Direct HTTPS downloads require `libcurl` development files at build time (`-DSLU
 
 ```sh
 build/sluice-download --list                      # list every configured entry
-build/sluice-download --info qwen4-xe2-q4-d8      # show path, url, size, SHA-256, presets, and paired table
-build/sluice-download qwen4-xe2-q4-d8             # download model and paired BF16 table
+build/sluice-download --info qwen4-xe2-q4-d8      # show path, url, size, SHA-256, presets, table, and mmproj
+build/sluice-download qwen4-xe2-q4-d8             # download model, paired BF16 table, and mmproj
 build/sluice-download --config my-config.json --list
 build/sluice-download --no-table qwen4-xe2-q4-d8
+build/sluice-download --no-mmproj qwen4-xe2-q4-d8
 build/sluice-download --dir /path/to/models qwen4-xe2-q4-d8
 build/sluice-download --verify-only qwen4-xe2-q4-d8
 ```

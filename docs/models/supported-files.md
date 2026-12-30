@@ -18,6 +18,7 @@ Qwen4-35B-A3B uses a standalone `BF16` n-gram table (41.0 GB) that sluice reads 
 | `qwen4-xe2-q3l-d8` | `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice` | GPU and CPU | Smaller `XE2_Q3_L` build (depth-8). Pairs with `qwen4-ple-bf16`. |
 | `qwen4-xe2-q3m-d4` | `Qwen4-35B-A3B-XE2-Q3_M-D4.sluice` | GPU and CPU | Smallest `XE2_Q3_M` build (depth-4). Pairs with `qwen4-ple-bf16`. |
 | `qwen4-ple-bf16` | `Qwen4-35B-A3B-PLE-BF16.gguf` | GPU and CPU | Standalone `BF16` n-gram (PLE) table (41.0 GB). Pass with `--ngram-table`. |
+| `qwen4-mmproj-bf16` | `Qwen4-35B-A3B-mmproj-BF16.gguf` | GPU and CPU | Standalone `BF16` vision projector (`mmproj`). |
 
 ## Download: pinned revisions
 
@@ -27,17 +28,18 @@ Once the artifacts are uploaded and `catalog/config.json` is updated with final 
 
 | Catalog name | Downloads to | Paired files fetched automatically |
 |---|---|---|
-| `qwen4-xe2-q4-d8` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice` | `qwen4-ple-bf16` (`BF16` n-gram table) |
-| `qwen4-xe2-q3l-d8` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q3_L-D8.sluice` | `qwen4-ple-bf16` (`BF16` n-gram table) |
-| `qwen4-xe2-q3m-d4` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q3_M-D4.sluice` | `qwen4-ple-bf16` (`BF16` n-gram table) |
+| `qwen4-xe2-q4-d8` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice` | `qwen4-ple-bf16` (`BF16` n-gram table), `qwen4-mmproj-bf16` (`BF16` vision projector) |
+| `qwen4-xe2-q3l-d8` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q3_L-D8.sluice` | `qwen4-ple-bf16` (`BF16` n-gram table), `qwen4-mmproj-bf16` (`BF16` vision projector) |
+| `qwen4-xe2-q3m-d4` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q3_M-D4.sluice` | `qwen4-ple-bf16` (`BF16` n-gram table), `qwen4-mmproj-bf16` (`BF16` vision projector) |
 | `qwen4-ple-bf16` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf` | none |
+| `qwen4-mmproj-bf16` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-mmproj-BF16.gguf` | none |
 
 ```sh
 build/sluice-download --list
 build/sluice-download qwen4-xe2-q4-d8
 ```
 
-Pass `--no-table` to skip the paired n-gram table if you already have `models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf`.
+Pass `--no-table` to skip the paired n-gram table if you already have `models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf`, and `--no-mmproj` to skip the paired vision projector.
 
 ## Checksums (SHA-256)
 
@@ -49,6 +51,7 @@ Run `sha256sum models/qwen4-35b-a3b/<file>` and compare with the table below onc
 | `qwen4-xe2-q3l-d8` | `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice` | `TODO-owner/Qwen4-35B-A3B-XE2-SLUICE` @ `00000000` | TODO (`1` placeholder) | `TODO` (`0000...0002` placeholder) | GPU and CPU |
 | `qwen4-xe2-q3m-d4` | `Qwen4-35B-A3B-XE2-Q3_M-D4.sluice` | `TODO-owner/Qwen4-35B-A3B-XE2-SLUICE` @ `00000000` | TODO (`1` placeholder) | `TODO` (`0000...0003` placeholder) | GPU and CPU |
 | `qwen4-ple-bf16` | `Qwen4-35B-A3B-PLE-BF16.gguf` | `TODO-owner/Qwen4-35B-A3B-XE2-SLUICE` @ `00000000` | `40,960,917,696` | `TODO` (`0000...0004` placeholder) | GPU and CPU |
+| `qwen4-mmproj-bf16` | `Qwen4-35B-A3B-mmproj-BF16.gguf` | `TODO-owner/Qwen4-35B-A3B-XE2-SLUICE` @ `00000000` | TODO (`1` placeholder) | `TODO` (`0000...0005` placeholder) | GPU and CPU |
 
 ## Which table goes with which model
 

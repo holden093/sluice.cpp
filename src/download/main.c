@@ -29,6 +29,7 @@ static void print_usage(FILE *out) {
         "  --config FILE    Use config.json FILE instead of the default config.\n"
         "  --verify-only    Verify already-downloaded files without downloading.\n"
         "  --no-table       Skip downloading the paired n-gram table.\n"
+        "  --no-mmproj      Skip downloading the paired vision projector (mmproj).\n"
         "  -h, --help       Print this help text and exit.\n"
         "  --version        Print version and exit.\n"
         "\n"
@@ -130,6 +131,9 @@ static int cmd_info(const dl_catalog *cat, const char *name, const char *dir_ove
     if (e->table) {
         printf("table:       %s\n", e->table);
     }
+    if (e->mmproj) {
+        printf("mmproj:      %s\n", e->mmproj);
+    }
     for (size_t i = 0; i < e->nparts; i++) {
         printf("part:        %s\n", e->parts[i]);
     }
@@ -226,7 +230,7 @@ static int add_source(const char ***arr, size_t *count, size_t *cap, const char 
     return 0;
 }
 
-static int fetch_with_deps(const dl_catalog *cat, const dl_entry *entry, const dl_fetch_opts *opts, int no_table) {
+static int fetch_with_deps(const dl_catalog *cat, const dl_entry *entry, const dl_fetch_opts *opts, int no_table, int no_mmproj) {
     char err[640];
     if (dl_fetch_entry(entry, opts, err, sizeof(err)) != 0) {
         fprintf(stderr, "error: %s\n", err);
@@ -254,6 +258,17 @@ static int fetch_with_deps(const dl_catalog *cat, const dl_entry *entry, const d
             return 1;
         }
     }
+    if (!no_mmproj && entry->mmproj) {
+        const dl_entry *mm = dl_catalog_find(cat, entry->mmproj);
+        if (!mm) {
+            fprintf(stderr, "error: missing mmproj entry '%s'\n", entry->mmproj);
+            return 1;
+        }
+        if (dl_fetch_entry(mm, opts, err, sizeof(err)) != 0) {
+            fprintf(stderr, "error: %s\n", err);
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -265,6 +280,7 @@ int main(int argc, char **argv) {
     const char *target_name = NULL;
     int verify_only = 0;
     int no_table = 0;
+    int no_mmproj = 0;
 
     const char **cli_sources = NULL;
     size_t n_cli_sources = 0;
@@ -286,6 +302,8 @@ int main(int argc, char **argv) {
             verify_only = 1;
         } else if (strcmp(arg, "--no-table") == 0) {
             no_table = 1;
+        } else if (strcmp(arg, "--no-mmproj") == 0) {
+            no_mmproj = 1;
         } else if (strcmp(arg, "--info") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --info requires a NAME argument\n");
@@ -418,7 +436,7 @@ int main(int argc, char **argv) {
     opts.nsources = n_active_sources;
     opts.verify_only = verify_only;
 
-    rc = fetch_with_deps(&cat, entry, &opts, no_table);
+    rc = fetch_with_deps(&cat, entry, &opts, no_table, no_mmproj);
 
     for (size_t i = 0; i < n_env_sources; i++) {
         free(env_sources[i]);

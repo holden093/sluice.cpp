@@ -80,8 +80,9 @@ typedef struct {
     int         has_sha256;
     char       *profile;
     char       *runs_on;
-    char       *kind;        // "model", "table", or "part"
+    char       *kind;        // "model", "table", "mmproj", or "part"
     char       *table;       // optional paired n-gram table entry name
+    char       *mmproj;      // optional paired vision projector (mmproj) entry name
     char       *parts[DL_MAX_PARTS];
     size_t      nparts;
     char       *license;

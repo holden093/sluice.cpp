@@ -1,5 +1,5 @@
 """sluice-cli and sluice-agent --chat mode: symlink, tailored --help/--version, no tools, no Gideon/persona/system prompt,
-default chat preset (+ -P planner override), hidden /changes & /undo, Markdown rendering, and auto-start Ctrl-C teardown.
+default non-thinking preset (+ -P thinking override), hidden /changes & /undo, Markdown rendering, and auto-start Ctrl-C teardown.
 Usage: test_cli_mode.py AGENT SERVER WORK VERSION"""
 import fcntl
 import glob
@@ -198,7 +198,7 @@ def main():
     pnotty = subprocess.run(LAUNCHER + [CLI], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
     check(pnotty.returncode == 2 and "sluice-cli" in pnotty.stderr, "non-tty: %r" % pnotty)
 
-    # Config with custom chat & planner presets
+    # Config with custom non-thinking & thinking presets
     model_file = os.path.join(WORK, "demo.gguf")
     with open(model_file, "wb") as f:
         f.write(b"GGUF")
@@ -208,14 +208,18 @@ def main():
         "default_model": "demo",
         "models_dir": WORK,
         "server": {"unix": True},
-        "models": {
-            "demo": {
-                "path": model_file,
-                "kind": "model",
+        "families": {
+            "demo-fam": {
                 "settings": {"ctx_size": 32768, "think": True, "effort": "medium", "temp": 0.9},
                 "presets": {
-                    "planner": {"think": True, "effort": "high", "temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0},
-                    "chat": {"think": False, "temp": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5},
+                    "thinking": {"think": True, "effort": "high", "temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0},
+                    "non-thinking": {"think": False, "temp": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5},
+                },
+                "files": {
+                    "demo": {
+                        "path": model_file,
+                        "kind": "model",
+                    }
                 },
             }
         },
@@ -226,7 +230,7 @@ def main():
     srv = RecordingServer()
     try:
         env = dict(os.environ, SLUICE_CONFIG_FILE=cfg_path)
-        # 3. sluice-cli -p "hello" (default chat preset, no tools, no Gideon/Captain/system prompt)
+        # 3. sluice-cli -p "hello" (default non-thinking preset, no tools, no Gideon/Captain/system prompt)
         p = subprocess.run(LAUNCHER + [CLI, "-p", "hello", "--url", srv.url], capture_output=True, text=True, timeout=15, env=env)
         check(p.returncode == 0 and "Hello **bold** world" in p.stdout, "cli -p: rc=%d out=%r err=%r" % (p.returncode, p.stdout, p.stderr))
         r = srv.requests[-1]
@@ -235,16 +239,16 @@ def main():
         check(roles == ["user"], "unexpected roles in sluice-cli: %r" % roles)
         check("Gideon" not in json.dumps(r) and "Captain" not in json.dumps(r), "persona leaked: %r" % r)
         check(r.get("enable_thinking") is False and r.get("temperature") == 0.7 and r.get("top_p") == 0.8 and r.get("presence_penalty") == 1.5,
-              "chat preset mismatch: %r" % r)
+              "non-thinking preset mismatch: %r" % r)
 
-        # 4. -P planner overrides chat preset
-        p = subprocess.run(LAUNCHER + [CLI, "-p", "plan it", "-P", "planner", "--url", srv.url],
+        # 4. -P thinking overrides non-thinking preset
+        p = subprocess.run(LAUNCHER + [CLI, "-p", "plan it", "-P", "thinking", "--url", srv.url],
                            capture_output=True, text=True, timeout=15, env=env)
-        check(p.returncode == 0, "cli -P planner rc=%d err=%r" % (p.returncode, p.stderr))
+        check(p.returncode == 0, "cli -P thinking rc=%d err=%r" % (p.returncode, p.stderr))
         r2 = srv.requests[-1]
         check("tools" not in r2 and r2.get("enable_thinking") is True and r2.get("reasoning_effort") == "high"
               and r2.get("temperature") == 1.0 and r2.get("top_p") == 0.95 and r2.get("presence_penalty") == 0.0,
-              "planner preset mismatch: %r" % r2)
+              "thinking preset mismatch: %r" % r2)
 
         # 5. Interactive PTY: sluice-cli against RecordingServer
         s = PtyProc(CLI, "--url", srv.url, env={"SLUICE_CONFIG_FILE": cfg_path})
@@ -299,7 +303,7 @@ def main():
             s.sees("sluice-cli", 15)
             child_pid = wait_pid_file(pid_file)
             argv = json.loads(open(args_log).readline())
-            check("-P" in argv and "chat" in argv, "expected -P chat forwarded on autostart: %r" % argv)
+            check("-P" in argv and "non-thinking" in argv, "expected -P non-thinking forwarded on autostart: %r" % argv)
             s.send("\x03")
             s.finish(0)
             check(wait_pid_gone(child_pid), "child server %d leaked" % child_pid)

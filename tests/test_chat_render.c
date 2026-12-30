@@ -119,13 +119,13 @@ static void qwen4_profile(const char *dir) {
     free(rs[0]);
     free(rs[1]);
 
-    // The card's non-thinking set is the chat preset: think off, 0.7 / 0.8 / 20 / 0, presence 1.5.
+    // The card's non-thinking set is the non-thinking preset: think off, 0.7 / 0.8 / 20 / 0, presence 1.5.
     settings_free(&st);
-    resolve(dir, "qwen4exp", "chat", &st);
+    resolve(dir, "qwen4exp", "non-thinking", &st);
     CHECK(st.v[PK_THINK].num == 0 && st.v[PK_TEMP].num == 0.7 && st.v[PK_TOP_P].num == 0.8 && st.v[PK_TOP_K].num == 20 && st.v[PK_MIN_P].num == 0 && st.v[PK_PRESENCE].num == 1.5);
     CHECK_STR(settings_effort(&st), "off");
     settings_free(&st);
-    resolve(dir, "qwen4exp", "planner", &st);
+    resolve(dir, "qwen4exp", "thinking", &st);
     CHECK(st.v[PK_THINK].num == 1 && st.v[PK_TEMP].num == 1.0 && st.v[PK_TOP_P].num == 0.95 && st.v[PK_PRESENCE].num == 0);
     settings_free(&st);
     puts("qwen4exp profile and rendering: done");
@@ -305,10 +305,10 @@ static void nemochonk_profile(const char *dir) {
 
     // Presets
     settings_free(&st);
-    resolve(dir, "nemochonk", "planner", &st);
+    resolve(dir, "nemochonk", "thinking", &st);
     CHECK(st.v[PK_THINK].num == 1 && st.v[PK_TEMP].num == 1.0 && st.v[PK_TOP_P].num == 1.0 && st.v[PK_MIN_P].num == 0.005);
     settings_free(&st);
-    resolve(dir, "nemochonk", "chat", &st);
+    resolve(dir, "nemochonk", "non-thinking", &st);
     CHECK(st.v[PK_THINK].num == 0 && st.v[PK_TEMP].num == 0.7 && st.v[PK_TOP_P].num == 0.95 && st.v[PK_MIN_P].num == 0.005);
     settings_free(&st);
     puts("nemochonk profile and rendering: done");

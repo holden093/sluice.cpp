@@ -34,14 +34,12 @@ Pass `--no-config` to ignore `config.json` completely. When a file is loaded, `s
     "preload_hot": true,
     "queue": 4
   },
-  "models": {
-    "qwen4-xe2-q4-d8": {
-      "model": "qwen4-35b-a3b",
-      "filename": "Qwen4-35B-A3B-XE2-Q4-D8.sluice",
-      "kind": "model",
-      "table": "qwen4-ple-bf16",
+  "families": {
+    "qwen4-35b-a3b": {
       "profile": "qwen4exp",
       "runs_on": "gpu-cpu",
+      "table": "qwen4-ple-bf16",
+      "mmproj": "qwen4-mmproj-bf16",
       "settings": {
         "ctx_size": 32768,
         "batch_size": 2048,
@@ -56,8 +54,13 @@ Pass `--no-config` to ignore `config.json` completely. When a file is loaded, `s
         "presence_penalty": 0
       },
       "presets": {
-        "planner": { "think": true, "effort": "high", "temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0, "presence_penalty": 0, "draft_max": 1, "cache_mib": 8192 },
-        "chat": { "think": false, "temp": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0, "presence_penalty": 1.5, "draft_max": 1, "cache_mib": 8192 }
+        "thinking": { "think": true, "effort": "high", "temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0, "presence_penalty": 0, "draft_max": 1, "cache_mib": 8192 },
+        "non-thinking": { "think": false, "temp": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0, "presence_penalty": 1.5, "draft_max": 1, "cache_mib": 8192 }
+      },
+      "files": {
+        "qwen4-xe2-q4-d8": { "filename": "Qwen4-35B-A3B-XE2-Q4-D8.sluice" },
+        "qwen4-ple-bf16": { "kind": "table", "filename": "Qwen4-35B-A3B-PLE-BF16.gguf" },
+        "qwen4-mmproj-bf16": { "kind": "mmproj", "filename": "Qwen4-35B-A3B-mmproj-BF16.gguf" }
       }
     }
   }
@@ -74,7 +77,24 @@ Unknown or duplicate keys at any level are rejected with an error. `~` at the st
 | `default_model` | string | Default catalog name or path used when no model is passed on the command line. |
 | `models_dir` | string | Base folder for downloaded models (default `models`; `~` expanded). |
 | `server` | object | Default server and machine settings (see below). |
-| `models` | object | Map of entry names to model or table definitions (see below). |
+| `families` | object | Map of model family folder names to shared defaults (`profile`, `runs_on`, `table`, `mmproj`, `license`, `notes`, `settings`, `presets`) and `files`. |
+| `models` | object | Optional flat map of standalone entry names to model, table, or projector definitions (see below). |
+
+### `families.<family>` keys
+
+Entries under `families.<family>.files` default their folder (`model`) to `<family>` and inherit `profile`, `runs_on`, `license`, and `notes`. Entries with `kind` `"model"` also inherit `table`, `mmproj`, and field-by-field merged `settings` and `presets` (so a single file can override just one key without repeating the whole block). Entry names stay globally unique across all `families.*.files` and `models`.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `profile` | string | Default architecture profile name for files in this family. |
+| `runs_on` | string | Default supported backends label (for example `"gpu-cpu"` or `"cpu"`). |
+| `table` | string | Default paired n-gram table entry name for `"model"` files. |
+| `mmproj` | string | Default paired vision projector (`mmproj`) entry name for `"model"` files. |
+| `license` | string | Optional default license label. |
+| `notes` | string | Optional default notes. |
+| `settings` | object | Shared default settings for `"model"` files in this family. |
+| `presets` | object | Shared named presets for `"model"` files in this family. |
+| `files` | object | Map of globally unique entry names to file entry objects (same keys as `models.<name>`). |
 
 ### `server` keys
 
@@ -112,9 +132,10 @@ Unknown or duplicate keys at any level are rejected with an error. `~` at the st
 | `sha256` | string | Expected 64-hex-digit SHA-256 digest (required for downloadable entries; optional for local-only entries). |
 | `profile` | string | Architecture profile name (for example `"qwen4exp"`). |
 | `runs_on` | string | Supported backends label (for example `"gpu-cpu"` or `"cpu"`). |
-| `kind` | string | `"model"` or `"table"`. |
-| `table` | string | Name of another entry in `models` providing the paired n-gram table. |
-| `parts` | string array | Optional list of split-file entry names in `models`. |
+| `kind` | string | `"model"`, `"table"`, `"mmproj"`, or `"part"`. |
+| `table` | string | Name of another entry providing the paired n-gram table. |
+| `mmproj` | string | Name of another entry providing the paired vision projector (`mmproj`). |
+| `parts` | string array | Optional list of split-file entry names. |
 | `license` | string | Optional license label shown by `sluice-download --info`. |
 | `notes` | string | Optional human-readable notes. |
 | `settings` | object | Per-model default settings (keys below). |
@@ -162,8 +183,8 @@ From lowest to highest:
 1. Built-in fallbacks
 2. Architecture profile (`profiles/<arch>.profile`), model file `general.sampling.*` metadata, and per-model profile (`profiles/<arch>/<name>.profile`)
 3. `config.json` top-level `server` defaults (machine and memory keys)
-4. `config.json` `models.<name>.settings`
-5. Selected preset (`-P` / `--preset`, or `settings.preset`; defaults to `chat` in `sluice-cli` / `--chat`): profile `[preset NAME]` overlaid by `models.<name>.presets.<NAME>` (config-only presets are allowed)
+4. Family `settings` overlaid by file `settings` (`models.<name>.settings` for flat entries)
+5. Selected preset (`-P` / `--preset`, or `settings.preset`; defaults to `non-thinking` in `sluice-cli` / `--chat`): profile `[preset NAME]` overlaid by family `presets.<NAME>` and file `presets.<NAME>` (config-only presets are allowed)
 6. Explicit CLI flags
 
 ## Presets and model profiles
@@ -174,8 +195,8 @@ Profiles store model-specific facts as data: chat template, thinking switch, sto
 
 | Preset | Thinking | `temp` | `top_p` | `top_k` | `min_p` | `presence_penalty` | `draft_max` | `cache_mib` |
 |---|---|---|---|---|---|---|---|---|
-| `planner` | on | `1.0` | `0.95` | `20` | `0` | `0` | `1` | `8192` |
-| `chat` | off | `0.7` | `0.8` | `20` | `0` | `1.5` | `1` | `8192` |
+| `thinking` | on | `1.0` | `0.95` | `20` | `0` | `0` | `1` | `8192` |
+| `non-thinking` | off | `0.7` | `0.8` | `20` | `0` | `1.5` | `1` | `8192` |
 
 ### Where profiles are found
 

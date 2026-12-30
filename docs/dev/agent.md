@@ -661,7 +661,7 @@ Still to be made where the engine is developed:
 
 Server binary lookup order: `SLUICE_TEST_AGENT_SERVER_BIN` (test hook), `<exe-dir>/sluice-server`, then `PATH`.
 
-`--chat` (and running through the installed relative symlink `bin/sluice-cli -> sluice-agent`) enables plain chat mode: disables coding tools, `AGENTS.md` / project chrome, Gideon persona, and default coding system prompt; defaults preset to `chat`; hides `/undo`, `/changes`, and `/output`; shows `sluice-cli` in the header and `/sessions` hint; rejects coding-agent-only flags when invoked as `sluice-cli`.
+`--chat` (and running through the installed relative symlink `bin/sluice-cli -> sluice-agent`) enables plain chat mode: disables coding tools, `AGENTS.md` / project chrome, Gideon persona, and default coding system prompt; defaults preset to `non-thinking`; hides `/undo`, `/changes`, and `/output`; shows `sluice-cli` in the header and `/sessions` hint; rejects coding-agent-only flags when invoked as `sluice-cli`.
 
 Forwarded engine and `config.json` flags (never server listen flags `--host`, `--port`, `--unix`, `--api-key-file`, `--allow-open-bind`, `--queue`):
 

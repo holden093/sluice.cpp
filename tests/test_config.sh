@@ -44,7 +44,7 @@ with open(path, "w") as f:
                 },
                 "presets": {
                     "bare": {"draft_max": 0},
-                    "planner": {"temp": 0.44},
+                    "thinking": {"temp": 0.44},
                 },
             }
         },

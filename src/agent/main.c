@@ -43,7 +43,7 @@ static const char usage[] =
     "Connects to --url, an already running $XDG_RUNTIME_DIR/sluice/server.sock, or auto-starts a private sluice-server\n"
     "using config.json and stops it on exit.\n"
     "  -C, --project DIR     the project folder (default: the current one)\n"
-    "      --chat            plain chat mode: no tools, no persona, default chat preset (same as sluice-cli)\n"
+    "      --chat            plain chat mode: no tools, no persona, default non-thinking preset (same as sluice-cli)\n"
     "  -p, --once PROMPT     send one prompt and write the reply to standard output\n"
     "  -u, --url URL         http://HOST[:PORT], :PORT, or unix:/path; disables auto-start\n"
     "      --port N          shorthand for --url http://127.0.0.1:N (disables auto-start)\n"
@@ -119,13 +119,13 @@ static const char cli_usage[] =
     "usage: sluice-cli [MODEL] [options]            plain chat on the full screen (needs a terminal)\n"
     "       sluice-cli -p PROMPT [options]          send PROMPT and write the reply to standard output\n"
     "Connects to --url, an already running $XDG_RUNTIME_DIR/sluice/server.sock, or auto-starts a private sluice-server\n"
-    "using config.json and stops it on exit. Runs with no tools, no persona, and the chat preset by default.\n"
+    "using config.json and stops it on exit. Runs with no tools, no persona, and the non-thinking preset by default.\n"
     "  -p, --once PROMPT     send one prompt and write the reply to standard output\n"
     "  -u, --url URL         http://HOST[:PORT], :PORT, or unix:/path; disables auto-start\n"
     "      --config FILE     config.json for model defaults and auto-start (default: $SLUICE_CONFIG_FILE, then ~/.config/sluice/config.json)\n"
     "      --no-config       ignore config.json\n"
     "  -m, --model NAME      model to ask for (or catalog name / .sluice path when auto-starting)\n"
-    "  -P, --preset NAME     preset name from config.json (default: chat)\n"
+    "  -P, --preset NAME     preset name from config.json (default: non-thinking)\n"
     "  -c, --ctx-size N      context size in tokens (forwarded to auto-started server)\n"
     "  -b, --batch-size N    prompt batch size (forwarded)\n"
     "  -t, --threads N       CPU pool threads (forwarded)\n"
@@ -334,7 +334,7 @@ static int parse_real_opt(const char *flag, const char *s, int has_lo, double lo
 
 static int apply_chat_settings(settings *st, const agent_engine_flags *ef, const char *settings_file, char *err, size_t errn) {
     memset(st, 0, sizeof *st);
-    const char *eff_preset = ef->preset ? ef->preset : "chat";
+    const char *eff_preset = ef->preset ? ef->preset : "non-thinking";
     int got_preset = 0;
     if (!ef->no_config) {
         char cfg_path[PATH_MAX], cfg_err[512] = "";
@@ -357,13 +357,13 @@ static int apply_chat_settings(settings *st, const agent_engine_flags *ef, const
             }
         }
     }
-    if (!got_preset && !strcmp(eff_preset, "chat")) {
-        set_num_setting(st, PK_THINK, 0.0, "default chat preset");
-        set_num_setting(st, PK_TEMP, 0.7, "default chat preset");
-        set_num_setting(st, PK_TOP_P, 0.8, "default chat preset");
-        set_num_setting(st, PK_TOP_K, 20.0, "default chat preset");
-        set_num_setting(st, PK_MIN_P, 0.0, "default chat preset");
-        set_num_setting(st, PK_PRESENCE, 1.5, "default chat preset");
+    if (!got_preset && !strcmp(eff_preset, "non-thinking")) {
+        set_num_setting(st, PK_THINK, 0.0, "default non-thinking preset");
+        set_num_setting(st, PK_TEMP, 0.7, "default non-thinking preset");
+        set_num_setting(st, PK_TOP_P, 0.8, "default non-thinking preset");
+        set_num_setting(st, PK_TOP_K, 20.0, "default non-thinking preset");
+        set_num_setting(st, PK_MIN_P, 0.0, "default non-thinking preset");
+        set_num_setting(st, PK_PRESENCE, 1.5, "default non-thinking preset");
     }
     if (settings_file) {
         settings prof = {0};
@@ -759,7 +759,7 @@ int main(int argc, char **argv) {
             return wrong(persona_name == getenv("SLUICE_AGENT_PERSONA") ? "SLUICE_AGENT_PERSONA is gideon or none, not " : "--persona is gideon or none, not ", persona_name);
         }
     }
-    if (chat_mode && !ef.preset) ef.default_preset = "chat";
+    if (chat_mode && !ef.preset) ef.default_preset = "non-thinking";
     if (resume && prompt) { agent_engine_flags_free(&ef); return wrong("--resume goes with the chat screen, not with --once", ""); }
     if (task_arg && (prompt || resume)) { agent_engine_flags_free(&ef); return wrong("--task cannot go with --once or --resume", ""); }
     if (task_arg && chat_mode) { agent_engine_flags_free(&ef); return wrong("--task cannot go with --chat", ""); }

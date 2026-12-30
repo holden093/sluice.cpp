@@ -251,14 +251,14 @@ finally:
         p.communicate(timeout=10)
 EOF
 }
-srv_check "q4s" -m "$q4s" "${server_opts[@]}" -P chat
+srv_check "q4s" -m "$q4s" "${server_opts[@]}" -P non-thinking
 check "sluice-server loads the single-file synthetic qwen4exp model" $?
 srv_check "q4" -m "$q4" "${server_opts[@]}"
 check "sluice-server loads the split synthetic qwen4exp model" $?
 
 # 7. without the data files it refuses, and does not look in the source tree
 mv "$top/share" "$work/share-away" || exit 1
-launch "$top/bin/sluice-server" -m "$q4s" "${server_opts[@]}" -P chat > "$work/none.out" 2> "$work/none.err"
+launch "$top/bin/sluice-server" -m "$q4s" "${server_opts[@]}" -P non-thinking > "$work/none.out" 2> "$work/none.err"
 rc=$?
 mv "$work/share-away" "$top/share" || exit 1
 [ $rc -ne 0 ] && grep -qF "no profile for architecture" "$work/none.err" && ! grep -qF "$src/profiles" "$work/none.err"

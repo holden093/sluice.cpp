@@ -50,7 +50,7 @@ draft_max = 0
 think = on
 cache_mib = 8192
 
-[preset planner]
+[preset thinking]
 think = on
 temp = 1.0
 top_p = 1.0
@@ -60,7 +60,7 @@ presence_penalty = 0
 draft_max = 0
 cache_mib = 8192
 
-[preset chat]
+[preset non-thinking]
 think = off
 temp = 0.7
 top_p = 0.95

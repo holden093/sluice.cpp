@@ -22,7 +22,19 @@
     X("default_model") \
     X("models_dir") \
     X("server") \
+    X("families") \
     X("models")
+
+#define CJSON_FAMILY_KEYS(X) \
+    X("profile") \
+    X("runs_on") \
+    X("table") \
+    X("mmproj") \
+    X("license") \
+    X("notes") \
+    X("settings") \
+    X("presets") \
+    X("files")
 
 #define CJSON_SERVER_KEYS(X) \
     X("unix") \
@@ -56,6 +68,7 @@
     X("runs_on") \
     X("kind") \
     X("table") \
+    X("mmproj") \
     X("parts") \
     X("license") \
     X("notes") \
@@ -97,6 +110,7 @@
 #define AS_ELEM(s) s,
 static const char *const k_root_keys[]     = { CJSON_ROOT_KEYS(AS_ELEM) };
 static const char *const k_server_keys[]   = { CJSON_SERVER_KEYS(AS_ELEM) };
+static const char *const k_family_keys[]   = { CJSON_FAMILY_KEYS(AS_ELEM) };
 static const char *const k_entry_keys[]    = { CJSON_ENTRY_KEYS(AS_ELEM) };
 static const char *const k_settings_keys[] = { CJSON_SETTINGS_KEYS(AS_ELEM) };
 #undef AS_ELEM
@@ -319,6 +333,7 @@ static void entry_free(dl_entry *e) {
     free(e->runs_on);
     free(e->kind);
     free(e->table);
+    free(e->mmproj);
     for (size_t i = 0; i < e->nparts; i++) {
         free(e->parts[i]);
     }
@@ -763,6 +778,135 @@ static int parse_server_obj(yyjson_val *obj, const char *path, dl_server_cfg *sr
     return 0;
 }
 
+static int settings_overlay(dl_settings *dst, const dl_settings *src) {
+    if (src->has_ctx_size) { dst->ctx_size = src->ctx_size; dst->has_ctx_size = 1; }
+    if (src->has_batch_size) { dst->batch_size = src->batch_size; dst->has_batch_size = 1; }
+    if (src->has_threads) { dst->threads = src->threads; dst->has_threads = 1; }
+    if (src->has_cpus) { if (replace_str(&dst->cpus, src->cpus) != 0) return -1; dst->has_cpus = 1; }
+    if (src->has_no_pin) { dst->no_pin = src->no_pin; dst->has_no_pin = 1; }
+    if (src->has_device) { if (replace_str(&dst->device, src->device) != 0) return -1; dst->has_device = 1; }
+    if (src->has_cache_mib) { dst->cache_mib = src->cache_mib; dst->has_cache_mib = 1; }
+    if (src->has_draft_max) { dst->draft_max = src->draft_max; dst->has_draft_max = 1; }
+    if (src->has_draft_model) { if (replace_str(&dst->draft_model, src->draft_model) != 0) return -1; dst->has_draft_model = 1; }
+    if (src->has_draft_cost) { dst->draft_cost = src->draft_cost; dst->has_draft_cost = 1; }
+    if (src->has_restore_points_mib) { dst->restore_points_mib = src->restore_points_mib; dst->has_restore_points_mib = 1; }
+    if (src->has_mem_target_gib) { dst->mem_target_gib = src->mem_target_gib; dst->has_mem_target_gib = 1; }
+    if (src->has_idle_release) { dst->idle_release = src->idle_release; dst->has_idle_release = 1; }
+    if (src->has_idle_floor_mib) { dst->idle_floor_mib = src->idle_floor_mib; dst->has_idle_floor_mib = 1; }
+    if (src->has_grow_background) { dst->grow_background = src->grow_background; dst->has_grow_background = 1; }
+    if (src->has_preload_hot) { dst->preload_hot = src->preload_hot; dst->has_preload_hot = 1; }
+    if (src->has_think) { dst->think = src->think; dst->has_think = 1; }
+    if (src->has_effort) { if (replace_str(&dst->effort, src->effort) != 0) return -1; dst->has_effort = 1; }
+    if (src->has_temp) { dst->temp = src->temp; dst->has_temp = 1; }
+    if (src->has_top_p) { dst->top_p = src->top_p; dst->has_top_p = 1; }
+    if (src->has_top_k) { dst->top_k = src->top_k; dst->has_top_k = 1; }
+    if (src->has_min_p) { dst->min_p = src->min_p; dst->has_min_p = 1; }
+    if (src->has_presence_penalty) { dst->presence_penalty = src->presence_penalty; dst->has_presence_penalty = 1; }
+    if (src->has_ngram_table) { if (replace_str(&dst->ngram_table, src->ngram_table) != 0) return -1; dst->has_ngram_table = 1; }
+    if (src->has_lora) {
+        for (size_t i = 0; i < dst->nlora; i++) free(dst->lora[i]);
+        free(dst->lora);
+        dst->lora = NULL;
+        dst->nlora = 0;
+        if (src->nlora > 0) {
+            dst->lora = (char **)calloc(src->nlora, sizeof(*dst->lora));
+            if (!dst->lora) return -1;
+            for (size_t i = 0; i < src->nlora; i++) {
+                dst->lora[i] = xstrdup(src->lora[i]);
+                if (!dst->lora[i]) return -1;
+                dst->nlora++;
+            }
+        }
+        dst->has_lora = 1;
+    }
+    if (src->has_steer) { if (replace_str(&dst->steer, src->steer) != 0) return -1; dst->has_steer = 1; }
+    if (src->has_steer_scale) { dst->steer_scale = src->steer_scale; dst->has_steer_scale = 1; }
+    if (src->has_steer_mode) { if (replace_str(&dst->steer_mode, src->steer_mode) != 0) return -1; dst->has_steer_mode = 1; }
+    if (src->has_steer_layers) { if (replace_str(&dst->steer_layers, src->steer_layers) != 0) return -1; dst->has_steer_layers = 1; }
+    if (src->has_preset) { if (replace_str(&dst->preset, src->preset) != 0) return -1; dst->has_preset = 1; }
+    return 0;
+}
+
+typedef struct {
+    char       *profile;
+    char       *runs_on;
+    char       *table;
+    char       *mmproj;
+    char       *license;
+    char       *notes;
+    dl_settings settings;
+    dl_preset  *presets;
+    size_t      npresets;
+} dl_family_defaults;
+
+static void family_defaults_free(dl_family_defaults *fd) {
+    free(fd->profile);
+    free(fd->runs_on);
+    free(fd->table);
+    free(fd->mmproj);
+    free(fd->license);
+    free(fd->notes);
+    settings_free(&fd->settings);
+    for (size_t i = 0; i < fd->npresets; i++) {
+        free(fd->presets[i].name);
+        settings_free(&fd->presets[i].settings);
+    }
+    free(fd->presets);
+    memset(fd, 0, sizeof(*fd));
+}
+
+static int parse_presets_obj(yyjson_val *val, const char *path, const char *ctx,
+                             dl_preset **out_presets, size_t *out_count, char *err, size_t err_size) {
+    if (!yyjson_is_obj(val)) {
+        set_errf(err, err_size, "%s: %s.presets must be an object", path, ctx);
+        return -1;
+    }
+    if (has_dup_key(val)) {
+        set_errf(err, err_size, "%s: %s.presets contains duplicate key", path, ctx);
+        return -1;
+    }
+    size_t np = yyjson_obj_size(val);
+    if (np == 0) {
+        return 0;
+    }
+    dl_preset *arr = (dl_preset *)calloc(np, sizeof(*arr));
+    if (!arr) {
+        set_errf(err, err_size, "out of memory");
+        return -1;
+    }
+    size_t count = 0;
+    size_t pidx, pmax;
+    yyjson_val *pk, *pv;
+    yyjson_obj_foreach(val, pidx, pmax, pk, pv) {
+        const char *pname = yyjson_get_str(pk);
+        if (!dl_valid_segment(pname)) {
+            set_errf(err, err_size, "%s: %s.presets has invalid preset name '%s'", path, ctx, pname);
+            goto pfail;
+        }
+        dl_preset *pr = &arr[count++];
+        pr->name = xstrdup(pname);
+        if (!pr->name) {
+            set_errf(err, err_size, "out of memory");
+            goto pfail;
+        }
+        char pctx[480];
+        snprintf(pctx, sizeof(pctx), "%s.presets.%s", ctx, pname);
+        if (parse_settings_obj(pv, path, pctx, &pr->settings, err, err_size) != 0) {
+            goto pfail;
+        }
+    }
+    *out_presets = arr;
+    *out_count = count;
+    return 0;
+pfail:
+    for (size_t i = 0; i < count; i++) {
+        free(arr[i].name);
+        settings_free(&arr[i].settings);
+    }
+    free(arr);
+    return -1;
+}
+
 static int validate_entry(const dl_entry *e, const char *path, char *err, size_t err_size) {
     if (!dl_valid_segment(e->name)) {
         set_errf(err, err_size, "%s: invalid entry name '%s'", path, e->name ? e->name : "");
@@ -843,6 +987,10 @@ static int validate_entry(const dl_entry *e, const char *path, char *err, size_t
         set_errf(err, err_size, "%s: entry '%s' has invalid table reference", path, e->name);
         return -1;
     }
+    if (e->mmproj && !dl_valid_segment(e->mmproj)) {
+        set_errf(err, err_size, "%s: entry '%s' has invalid mmproj reference", path, e->name);
+        return -1;
+    }
     for (size_t i = 0; i < e->nparts; i++) {
         if (!dl_valid_segment(e->parts[i])) {
             set_errf(err, err_size, "%s: entry '%s' has invalid part reference", path, e->name);
@@ -852,10 +1000,102 @@ static int validate_entry(const dl_entry *e, const char *path, char *err, size_t
     return 0;
 }
 
+static int merge_family_defaults(dl_entry *e, const char *fam_name, const dl_family_defaults *fd) {
+    if (!e->path && !e->model) {
+        e->model = xstrdup(fam_name);
+        if (!e->model) return -1;
+    }
+    if (!e->profile && fd->profile) {
+        e->profile = xstrdup(fd->profile);
+        if (!e->profile) return -1;
+    }
+    if (!e->runs_on && fd->runs_on) {
+        e->runs_on = xstrdup(fd->runs_on);
+        if (!e->runs_on) return -1;
+    }
+    if (!e->license && fd->license) {
+        e->license = xstrdup(fd->license);
+        if (!e->license) return -1;
+    }
+    if (!e->notes && fd->notes) {
+        e->notes = xstrdup(fd->notes);
+        if (!e->notes) return -1;
+    }
+    if (strcmp(e->kind, "model") != 0) {
+        return 0;
+    }
+    if (!e->table && fd->table) {
+        e->table = xstrdup(fd->table);
+        if (!e->table) return -1;
+    }
+    if (!e->mmproj && fd->mmproj) {
+        e->mmproj = xstrdup(fd->mmproj);
+        if (!e->mmproj) return -1;
+    }
+    dl_settings merged_st;
+    memset(&merged_st, 0, sizeof(merged_st));
+    if (settings_overlay(&merged_st, &fd->settings) != 0 ||
+        settings_overlay(&merged_st, &e->settings) != 0) {
+        settings_free(&merged_st);
+        return -1;
+    }
+    settings_free(&e->settings);
+    e->settings = merged_st;
+
+    if (fd->npresets > 0) {
+        size_t max_p = fd->npresets + e->npresets;
+        dl_preset *merged_p = (dl_preset *)calloc(max_p, sizeof(*merged_p));
+        if (!merged_p) return -1;
+        size_t mp = 0;
+        for (size_t i = 0; i < fd->npresets; i++) {
+            merged_p[mp].name = xstrdup(fd->presets[i].name);
+            if (!merged_p[mp].name || settings_overlay(&merged_p[mp].settings, &fd->presets[i].settings) != 0) {
+                for (size_t k = 0; k <= mp; k++) { free(merged_p[k].name); settings_free(&merged_p[k].settings); }
+                free(merged_p);
+                return -1;
+            }
+            mp++;
+        }
+        for (size_t i = 0; i < e->npresets; i++) {
+            size_t found = mp;
+            for (size_t j = 0; j < mp; j++) {
+                if (strcmp(merged_p[j].name, e->presets[i].name) == 0) {
+                    found = j;
+                    break;
+                }
+            }
+            if (found == mp) {
+                merged_p[mp].name = xstrdup(e->presets[i].name);
+                if (!merged_p[mp].name) {
+                    for (size_t k = 0; k <= mp; k++) { free(merged_p[k].name); settings_free(&merged_p[k].settings); }
+                    free(merged_p);
+                    return -1;
+                }
+                mp++;
+            }
+            if (settings_overlay(&merged_p[found].settings, &e->presets[i].settings) != 0) {
+                for (size_t k = 0; k < mp; k++) { free(merged_p[k].name); settings_free(&merged_p[k].settings); }
+                free(merged_p);
+                return -1;
+            }
+        }
+        for (size_t i = 0; i < e->npresets; i++) {
+            free(e->presets[i].name);
+            settings_free(&e->presets[i].settings);
+        }
+        free(e->presets);
+        e->presets = merged_p;
+        e->npresets = mp;
+    }
+    return 0;
+}
+
 static int parse_entry_obj(const char *name, yyjson_val *obj, const char *path,
-                           dl_entry *e, char *err, size_t err_size) {
-    char ctx[256];
-    snprintf(ctx, sizeof(ctx), "models.%s", name);
+                           const char *ctx_prefix, const char *fam_name,
+                           const dl_family_defaults *fd, dl_entry *e,
+                           char *err, size_t err_size) {
+    char ctx[384];
+    snprintf(ctx, sizeof(ctx), "%s.%s", ctx_prefix, name);
     if (!dl_valid_segment(name)) {
         set_errf(err, err_size, "%s: invalid entry name '%s'", path, name);
         return -1;
@@ -928,7 +1168,8 @@ static int parse_entry_obj(const char *name, yyjson_val *obj, const char *path,
                 return -1;
             }
             const char *kv = yyjson_get_str(val);
-            if (strcmp(kv, "model") != 0 && strcmp(kv, "table") != 0 && strcmp(kv, "part") != 0) {
+            if (strcmp(kv, "model") != 0 && strcmp(kv, "table") != 0 &&
+                strcmp(kv, "mmproj") != 0 && strcmp(kv, "part") != 0) {
                 set_errf(err, err_size, "%s: %s.kind invalid '%s'", path, ctx, kv);
                 return -1;
             }
@@ -938,6 +1179,8 @@ static int parse_entry_obj(const char *name, yyjson_val *obj, const char *path,
             }
         } else if (strcmp(key, "table") == 0) {
             if (get_str_req(val, path, ctx, key, &e->table, err, err_size) != 0) return -1;
+        } else if (strcmp(key, "mmproj") == 0) {
+            if (get_str_req(val, path, ctx, key, &e->mmproj, err, err_size) != 0) return -1;
         } else if (strcmp(key, "parts") == 0) {
             if (!yyjson_is_arr(val)) {
                 set_errf(err, err_size, "%s: %s.parts must be an array of strings", path, ctx);
@@ -971,50 +1214,23 @@ static int parse_entry_obj(const char *name, yyjson_val *obj, const char *path,
         } else if (strcmp(key, "notes") == 0) {
             if (get_str_req(val, path, ctx, key, &e->notes, err, err_size) != 0) return -1;
         } else if (strcmp(key, "settings") == 0) {
-            char sctx[300];
+            char sctx[400];
             snprintf(sctx, sizeof(sctx), "%s.settings", ctx);
             if (parse_settings_obj(val, path, sctx, &e->settings, err, err_size) != 0) return -1;
         } else if (strcmp(key, "presets") == 0) {
-            if (!yyjson_is_obj(val)) {
-                set_errf(err, err_size, "%s: %s.presets must be an object", path, ctx);
-                return -1;
-            }
-            if (has_dup_key(val)) {
-                set_errf(err, err_size, "%s: %s.presets contains duplicate key", path, ctx);
-                return -1;
-            }
-            size_t np = yyjson_obj_size(val);
-            if (np > 0) {
-                e->presets = (dl_preset *)calloc(np, sizeof(*e->presets));
-                if (!e->presets) {
-                    set_errf(err, err_size, "out of memory");
-                    return -1;
-                }
-                size_t pidx, pmax;
-                yyjson_val *pk, *pv;
-                yyjson_obj_foreach(val, pidx, pmax, pk, pv) {
-                    const char *pname = yyjson_get_str(pk);
-                    if (!dl_valid_segment(pname)) {
-                        set_errf(err, err_size, "%s: %s.presets has invalid preset name '%s'", path, ctx, pname);
-                        return -1;
-                    }
-                    dl_preset *pr = &e->presets[e->npresets++];
-                    pr->name = xstrdup(pname);
-                    if (!pr->name) {
-                        set_errf(err, err_size, "out of memory");
-                        return -1;
-                    }
-                    char pctx[360];
-                    snprintf(pctx, sizeof(pctx), "%s.presets.%s", ctx, pname);
-                    if (parse_settings_obj(pv, path, pctx, &pr->settings, err, err_size) != 0) return -1;
-                }
-            }
+            if (parse_presets_obj(val, path, ctx, &e->presets, &e->npresets, err, err_size) != 0) return -1;
         }
     }
 
     if (!e->kind) {
         e->kind = xstrdup("model");
         if (!e->kind) {
+            set_errf(err, err_size, "out of memory");
+            return -1;
+        }
+    }
+    if (fam_name && fd) {
+        if (merge_family_defaults(e, fam_name, fd) != 0) {
             set_errf(err, err_size, "out of memory");
             return -1;
         }
@@ -1033,6 +1249,110 @@ static int catalog_push(dl_catalog *cat, const dl_entry *src) {
         cat->cap = next_cap;
     }
     cat->items[cat->count++] = *src;
+    return 0;
+}
+
+static int parse_family_obj(const char *fam_name, yyjson_val *obj, const char *path,
+                            dl_catalog *cat, char *err, size_t err_size) {
+    char ctx[256];
+    snprintf(ctx, sizeof(ctx), "families.%s", fam_name);
+    if (!dl_valid_segment(fam_name)) {
+        set_errf(err, err_size, "%s: invalid family name '%s'", path, fam_name);
+        return -1;
+    }
+    if (!yyjson_is_obj(obj)) {
+        set_errf(err, err_size, "%s: %s must be an object", path, ctx);
+        return -1;
+    }
+    if (has_dup_key(obj)) {
+        set_errf(err, err_size, "%s: %s contains duplicate key", path, ctx);
+        return -1;
+    }
+
+    dl_family_defaults fd;
+    memset(&fd, 0, sizeof(fd));
+    yyjson_val *files_val = NULL;
+
+    size_t idx, max;
+    yyjson_val *kval, *val;
+    yyjson_obj_foreach(obj, idx, max, kval, val) {
+        const char *key = yyjson_get_str(kval);
+        if (!key_in_table(key, k_family_keys, sizeof(k_family_keys) / sizeof(k_family_keys[0]))) {
+            set_errf(err, err_size, "%s: unknown key '%s' in %s", path, key, ctx);
+            family_defaults_free(&fd);
+            return -1;
+        }
+        if (strcmp(key, "profile") == 0) {
+            if (get_str_req(val, path, ctx, key, &fd.profile, err, err_size) != 0) { family_defaults_free(&fd); return -1; }
+        } else if (strcmp(key, "runs_on") == 0) {
+            if (get_str_req(val, path, ctx, key, &fd.runs_on, err, err_size) != 0) { family_defaults_free(&fd); return -1; }
+        } else if (strcmp(key, "table") == 0) {
+            if (get_str_req(val, path, ctx, key, &fd.table, err, err_size) != 0) { family_defaults_free(&fd); return -1; }
+            if (!dl_valid_segment(fd.table)) {
+                set_errf(err, err_size, "%s: %s.table has invalid reference '%s'", path, ctx, fd.table);
+                family_defaults_free(&fd);
+                return -1;
+            }
+        } else if (strcmp(key, "mmproj") == 0) {
+            if (get_str_req(val, path, ctx, key, &fd.mmproj, err, err_size) != 0) { family_defaults_free(&fd); return -1; }
+            if (!dl_valid_segment(fd.mmproj)) {
+                set_errf(err, err_size, "%s: %s.mmproj has invalid reference '%s'", path, ctx, fd.mmproj);
+                family_defaults_free(&fd);
+                return -1;
+            }
+        } else if (strcmp(key, "license") == 0) {
+            if (get_str_req(val, path, ctx, key, &fd.license, err, err_size) != 0) { family_defaults_free(&fd); return -1; }
+        } else if (strcmp(key, "notes") == 0) {
+            if (get_str_req(val, path, ctx, key, &fd.notes, err, err_size) != 0) { family_defaults_free(&fd); return -1; }
+        } else if (strcmp(key, "settings") == 0) {
+            char sctx[300];
+            snprintf(sctx, sizeof(sctx), "%s.settings", ctx);
+            if (parse_settings_obj(val, path, sctx, &fd.settings, err, err_size) != 0) { family_defaults_free(&fd); return -1; }
+        } else if (strcmp(key, "presets") == 0) {
+            if (parse_presets_obj(val, path, ctx, &fd.presets, &fd.npresets, err, err_size) != 0) { family_defaults_free(&fd); return -1; }
+        } else if (strcmp(key, "files") == 0) {
+            files_val = val;
+        }
+    }
+
+    if (!files_val || !yyjson_is_obj(files_val)) {
+        set_errf(err, err_size, "%s: %s.files must be an object", path, ctx);
+        family_defaults_free(&fd);
+        return -1;
+    }
+    if (has_dup_key(files_val)) {
+        set_errf(err, err_size, "%s: %s.files contains duplicate key", path, ctx);
+        family_defaults_free(&fd);
+        return -1;
+    }
+
+    char fctx[300];
+    snprintf(fctx, sizeof(fctx), "%s.files", ctx);
+    size_t fidx, fmax;
+    yyjson_val *fk, *fv;
+    yyjson_obj_foreach(files_val, fidx, fmax, fk, fv) {
+        const char *name = yyjson_get_str(fk);
+        if (dl_catalog_find(cat, name) != NULL) {
+            set_errf(err, err_size, "%s: duplicate entry '%s'", path, name);
+            family_defaults_free(&fd);
+            return -1;
+        }
+        dl_entry cur;
+        memset(&cur, 0, sizeof(cur));
+        if (parse_entry_obj(name, fv, path, fctx, fam_name, &fd, &cur, err, err_size) != 0) {
+            entry_free(&cur);
+            family_defaults_free(&fd);
+            return -1;
+        }
+        if (catalog_push(cat, &cur) != 0) {
+            entry_free(&cur);
+            family_defaults_free(&fd);
+            set_errf(err, err_size, "out of memory");
+            return -1;
+        }
+    }
+
+    family_defaults_free(&fd);
     return 0;
 }
 
@@ -1127,6 +1447,23 @@ int dl_catalog_load(const char *path, dl_catalog *cat, char *err, size_t err_siz
             }
         } else if (strcmp(key, "server") == 0) {
             if (parse_server_obj(val, path, &cat->server, err, err_size) != 0) goto fail;
+        } else if (strcmp(key, "families") == 0) {
+            if (!yyjson_is_obj(val)) {
+                set_errf(err, err_size, "%s: families must be an object", path);
+                goto fail;
+            }
+            if (has_dup_key(val)) {
+                set_errf(err, err_size, "%s: families contains duplicate key", path);
+                goto fail;
+            }
+            size_t faidx, famax;
+            yyjson_val *fak, *fav;
+            yyjson_obj_foreach(val, faidx, famax, fak, fav) {
+                const char *fam_name = yyjson_get_str(fak);
+                if (parse_family_obj(fam_name, fav, path, cat, err, err_size) != 0) {
+                    goto fail;
+                }
+            }
         } else if (strcmp(key, "models") == 0) {
             if (!yyjson_is_obj(val)) {
                 set_errf(err, err_size, "%s: models must be an object", path);
@@ -1140,9 +1477,13 @@ int dl_catalog_load(const char *path, dl_catalog *cat, char *err, size_t err_siz
             yyjson_val *mk, *mv;
             yyjson_obj_foreach(val, midx, mmax, mk, mv) {
                 const char *name = yyjson_get_str(mk);
+                if (dl_catalog_find(cat, name) != NULL) {
+                    set_errf(err, err_size, "%s: duplicate entry '%s'", path, name);
+                    goto fail;
+                }
                 dl_entry cur;
                 memset(&cur, 0, sizeof(cur));
-                if (parse_entry_obj(name, mv, path, &cur, err, err_size) != 0) {
+                if (parse_entry_obj(name, mv, path, "models", NULL, NULL, &cur, err, err_size) != 0) {
                     entry_free(&cur);
                     goto fail;
                 }
@@ -1163,12 +1504,19 @@ int dl_catalog_load(const char *path, dl_catalog *cat, char *err, size_t err_siz
         return -1;
     }
 
-    // Verify cross-references (table, parts, and default_model).
+    // Verify cross-references (table, mmproj, parts, and default_model).
     for (size_t i = 0; i < cat->count; i++) {
         const dl_entry *e = &cat->items[i];
         if (e->table) {
             if (strcmp(e->table, e->name) == 0 || !dl_catalog_find(cat, e->table)) {
                 set_errf(err, err_size, "%s: entry '%s' references unknown table '%s'", path, e->name, e->table);
+                dl_catalog_free(cat);
+                return -1;
+            }
+        }
+        if (e->mmproj) {
+            if (strcmp(e->mmproj, e->name) == 0 || !dl_catalog_find(cat, e->mmproj)) {
+                set_errf(err, err_size, "%s: entry '%s' references unknown mmproj '%s'", path, e->name, e->mmproj);
                 dl_catalog_free(cat);
                 return -1;
             }
@@ -1185,7 +1533,7 @@ int dl_catalog_load(const char *path, dl_catalog *cat, char *err, size_t err_siz
         strchr(cat->default_model, '/') == NULL &&
         dl_valid_segment(cat->default_model) &&
         !dl_catalog_find(cat, cat->default_model)) {
-        set_errf(err, err_size, "%s: default_model '%s' is not defined in models", path, cat->default_model);
+        set_errf(err, err_size, "%s: default_model '%s' is not defined in families or models", path, cat->default_model);
         dl_catalog_free(cat);
         return -1;
     }
