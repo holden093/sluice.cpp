@@ -2631,6 +2631,8 @@ int view_main_lines(view *v, int width, int height, rows *out, int *cur_row, int
     const long vp_top = (long)out->n > height ? (long)out->n - height : 0;
     if (watch_first >= 0 && watch_first >= vp_top) v->seen = 1;
     const int vis_n = (int)((long)out->n > vp_top ? (long)out->n - vp_top : 0);
+    reset_plain_rows(v, height);
+    for (int r = 0; r < vis_n && r < height; r++) set_plain_row(v, r + 1, out->p[vp_top + r]);
     if (vis_n > 0 && entry_at) {
         long *shown = realloc(v->shown, (size_t)vis_n * sizeof *shown);
         if (shown) {
@@ -2743,7 +2745,7 @@ char *main_term_leave(const main_term *mt, size_t *out_len) {
         add_move_v(&b, mt->dock_row - mt->hw_row);
         add_s(&b, "\r\x1b[J");
     }
-    add_s(&b, "\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h");
+    add_s(&b, "\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h");
     *out_len = b.len;
     return b.failed ? (free(b.p), NULL) : b.p;
 }

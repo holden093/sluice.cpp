@@ -4,7 +4,7 @@
 #   SLUICE_LP_HASH_APPROVE=1 ./test_sycl_lp --hash --table tests/test_lp_flash_hashes.txt --update
 #
 # Arc 140V xmx hashes MUST be recorded and verified on the laptop GPU gate (never fabricated).
-xmx consec 16 4c415bb781cf49f9
-xmx scatter 16 df97d3bb6c13112d
-emu consec 16 bebb786b2acde164
-emu scatter 16 d28b1552c85c5389
+xmx consec 16 82907968f4006107
+xmx scatter 16 b89059d652fa488f
+emu consec 16 b10062f7c7047cc6
+emu scatter 16 edfcfbeae1cca65f

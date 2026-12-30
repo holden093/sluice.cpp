@@ -37,7 +37,7 @@ foreach(f IQ3XXS IQ3S)
             add_test(NAME q4_gpu_daslab_${_tag} COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_daslab_gpu.sh ${_m} ${_t} ${SLUICE_TEST_QWEN4_ORACLE}/p37.ids ${CMAKE_BINARY_DIR})
             set_tests_properties(q4_gpu_daslab_${_tag} PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
             # One layer at a time on the GPU against the CPU (layers 0 to 15, 38, 39); SLUICE_SYCL_PLANAR=0: the CPU cannot read repacked IQ3_S slots.
-            add_test(NAME sycl_q4layer_daslab_${_tag} COMMAND test_sycl_q4layer ${CMAKE_BINARY_DIR}/daslab_${_tag}/${_name} ${CMAKE_SOURCE_DIR}/docs/roadmap/epic-evidence/Q4/oracle 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,38,39)
+            add_test(NAME sycl_q4layer_daslab_${_tag} COMMAND test_sycl_q4layer ${CMAKE_BINARY_DIR}/daslab_${_tag}/${_name} ${SLUICE_TEST_QWEN4_ORACLE} 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,38,39)
             set_tests_properties(sycl_q4layer_daslab_${_tag} PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000 ENVIRONMENT "SLUICE_SYCL_PLANAR=0")
         endif()
     endif()

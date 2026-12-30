@@ -242,6 +242,8 @@ says "the report names a package with its tested and its installed version, the 
 says "the last message says what to do with the tarball" "unpack the tarball" "bin/sluice --version"
 LACKS=avxvnniint8 INSTALLED=$work/all run "the route runtime reports AVX-VNNI-INT8 missing and AVX-VNNI yes" 0 "" --route runtime
 says "report shows AVX-VNNI-INT8 missing and AVX-VNNI yes" "AVX-VNNI-INT8: missing" "AVX-VNNI: yes"
+LACKS=avxvnni INSTALLED=$work/all run "the route runtime reports AVX-VNNI-INT8 yes and AVX-VNNI missing" 0 "" --route runtime
+says "report shows AVX-VNNI-INT8 yes and AVX-VNNI missing" "AVX-VNNI-INT8: yes" "AVX-VNNI: missing"
 LACKS="avxvnniint8 avxvnni" INSTALLED=$work/all run "the route runtime does not refuse a CPU" 0 "" --route runtime
 says "but the report says what is missing" "AVX-VNNI-INT8: missing" "AVX-VNNI: missing"
 with libze1 1.99.0-1

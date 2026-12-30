@@ -57,6 +57,8 @@ void gpu_sycl_q4_idx_keys(struct model *m, int il, const float *x, int n, int po
 void gpu_sycl_q4_mtp_tap(gpu_q4_tap_fn fn, void *ctx); // the head's stages (tests): mtp_eh, mtp_layer, mtp_head_h, mtp_logits, see gpu_q4_mtp.inc
 // Q4.9f-c-draft: the token ids (ascending) of this model's MTP head's reduced vocabulary (SLUICE_Q4_MTP_VOCAB), at most cap of them; 0 when it is off or not built yet.
 int gpu_sycl_q4_mtp_subset(const struct model *m, int *ids, int cap);
+// Test-only: number of live GPU backends sharing global sk_mm / sk_attn scratch.
+int gpu_sycl_live_count(void);
 int gpu_sycl_q4_forward(struct model *m, const int *tokens, int n, int n_output, int pos0, float *logits, gpu_q4_tap_fn tap, const char *tap_names, void *ctx, char *why, size_t cap);
 // What the last forward did, for the tests that count work: the rows the last layer's MoE computed, the batches that waited for the GPU before the n-gram layer (SLUICE_PLE_CPU=1) and before the indexer (only
 // SLUICE_IDX_CPU=1 or a layer whose idx_k is not BF16: since Q4.10i the keys are GPU kernels), and idx_batches: the indexer layers' key batches, counted on both paths.

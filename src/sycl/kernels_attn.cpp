@@ -457,4 +457,8 @@ void sk_attn_reset_scratch(void) {
     g_qp_halves = 0;
 }
 
+size_t sk_attn_scratch_bytes(void) {
+    return g_ws_floats * sizeof(float) + g_qp_halves * sizeof(half);
+}
+
 } // extern "C"

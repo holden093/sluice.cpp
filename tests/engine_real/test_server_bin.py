@@ -812,6 +812,18 @@ def case_options():
     ask(s, "openai", hist, False)
     check(s.status()["restore_points"]["count"] == 0, "a budget of 0 kept a point")
     s.stop()
+    # bad --unix paths must exit non-zero cleanly (no segfault / signal death)
+    bad_file = os.path.join(work, "not_a_dir")
+    with open(bad_file, "w") as f:
+        f.write("x")
+    for label, bad_unix in (
+        ("empty", ""),
+        ("too-long", "/tmp/" + "a" * 120 + ".sock"),
+        ("file-as-dir", os.path.join(bad_file, "s.sock")),
+    ):
+        p = subprocess.run(launcher + [server_bin, "--model", model, "--no-config", "--cpu", "-c", "512", "-t", "2", "--unix", bad_unix],
+                           capture_output=True, text=True, timeout=300)
+        check(p.returncode > 0 and p.stderr.strip(), "bad --unix %s: exit %d, stderr %r" % (label, p.returncode, p.stderr[-200:]))
     # a Unix socket alone, and a key on TCP (short temp dir so sun_path stays <= 107 bytes)
     sockdir = tempfile.mkdtemp(prefix="sl-s-", dir="/tmp")
     os.chmod(sockdir, 0o700)

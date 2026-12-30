@@ -534,7 +534,7 @@ static int hash_mode(const char *table_path, bool update, int n_tokens) {
         sk_wait();
         double ws_sum = 0.0;
         for (size_t i = 0; i < wsn; i++) ws_sum += ws[i];
-        uint64_t h = 1469598103934665603ull;
+        uint64_t h = 14695981039346656037ull;
         h = fnv1a_update(h, out, qn * sizeof(float));
         if (wsb > 0) h = fnv1a_update(h, ws, wsb);
         c.got = h;
@@ -570,7 +570,7 @@ static int hash_mode(const char *table_path, bool update, int n_tokens) {
         for (std::string &ln : lines) {
             char p[32] = "", nm[64] = "", hv[64] = "";
             int tn = 0;
-            if (sscanf(ln.c_str(), "%31s %63s %d %63s", p, nm, &tn, hv) == 4 && !strcmp(p, policy)) {
+            if (sscanf(ln.c_str(), "%31s %63s %d %63s", p, nm, &tn, hv) == 4 && !strcmp(p, policy) && tn == n) {
                 for (size_t i = 0; i < cases.size(); i++) {
                     if (!strcmp(nm, cases[i].name)) {
                         char out_ln[160];

@@ -175,18 +175,27 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    if (cfg.unix_path && (!*cfg.unix_path || strlen(cfg.unix_path) >= 108))
+        die("the socket path '%s' is empty or too long (at most 107 bytes)", cfg.unix_path);
     char err[2048] = "cannot create the server";
     engine *e = engine_real_create(&opt, err, sizeof err);
     free(lora_args);
     if (!e) die("%s", err);
     api *a = api_create(e, queue);
-    if (!a) die("cannot create the server");
+    if (!a) {
+        engine_destroy(e);
+        die("cannot create the server");
+    }
     api_set_limits(a, max_prompt_bytes, max_prompt_tokens);
     cfg.handler = api_handle;
     cfg.user = a;
     cfg.observe = api_observe;
     srv *s = srv_create(&cfg, err, sizeof err);
-    if (!s) die("%s", err);
+    if (!s) {
+        engine_destroy(e);
+        api_destroy(a);
+        die("%s", err);
+    }
     srv_watch(s, engine_fd(e));
     if (cfg.unix_path) fprintf(stderr, "sluice-server: listening on %s\n", cfg.unix_path);
     if (cfg.host) fprintf(stderr, "sluice-server: listening on %s port %d\n", cfg.host, srv_tcp_port(s));

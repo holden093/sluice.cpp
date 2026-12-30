@@ -2054,6 +2054,8 @@ static gpu *create_impl(model *m) {
     return g;
 }
 
+int gpu_sycl_live_count(void) { return g_gpu_live.load(std::memory_order_acquire); }
+
 void gpu_destroy(gpu *g) {
     if (!g) return;
     sk_lp_stage_hook(nullptr, nullptr);

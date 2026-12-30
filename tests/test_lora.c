@@ -470,6 +470,46 @@ int main(int argc, char **argv) {
         lora_spec sp_zero_bad = {p_bad, 0.0f};
         assert(lora_load(mg, &sp_zero_bad, 1, err, sizeof err) == NULL);
 
+        // Non-finite values in lora_a (F32, F16, BF16) and lora_b (F32) are refused
+        float nan_a[RANK_A * D]; fill_seq(nan_a, RANK_A * D, 5.0f);
+        float ok_b[NQ * RANK_A]; fill_seq(ok_b, NQ * RANK_A, 6.0f);
+        nan_a[3] = NAN;
+        tspec_t bad_nan_f32[] = {
+            {"blk.39.attn_q.weight.lora_a", 2, {D, RANK_A, 1, 1}, T_F32, nan_a},
+            {"blk.39.attn_q.weight.lora_b", 2, {RANK_A, NQ, 1, 1}, T_F32, ok_b},
+        };
+        write_gguf(p_bad, "adapter", "qwen4exp", "lora", 1, 8.0f, bad_nan_f32, 2);
+        assert(lora_load(mg, &sp, 1, err, sizeof err) == NULL);
+
+        // Inf in F16 lora_a (overflowing F16 exponent in raw writer)
+        nan_a[3] = INFINITY;
+        tspec_t bad_inf_f16[] = {
+            {"blk.39.attn_q.weight.lora_a", 2, {D, RANK_A, 1, 1}, T_F16, nan_a},
+            {"blk.39.attn_q.weight.lora_b", 2, {RANK_A, NQ, 1, 1}, T_F16, ok_b},
+        };
+        write_gguf(p_bad, "adapter", "qwen4exp", "lora", 1, 8.0f, bad_inf_f16, 2);
+        assert(lora_load(mg, &sp, 1, err, sizeof err) == NULL);
+
+        // -Inf in lora_b (F32)
+        float ok_a[RANK_A * D]; fill_seq(ok_a, RANK_A * D, 5.0f);
+        float inf_b[NQ * RANK_A]; fill_seq(inf_b, NQ * RANK_A, 6.0f);
+        inf_b[1] = -INFINITY;
+        tspec_t bad_inf_b[] = {
+            {"blk.39.attn_q.weight.lora_a", 2, {D, RANK_A, 1, 1}, T_F32, ok_a},
+            {"blk.39.attn_q.weight.lora_b", 2, {RANK_A, NQ, 1, 1}, T_F32, inf_b},
+        };
+        write_gguf(p_bad, "adapter", "qwen4exp", "lora", 1, 8.0f, bad_inf_b, 2);
+        assert(lora_load(mg, &sp, 1, err, sizeof err) == NULL);
+
+        // Overflowing effective scale: user_scale * alpha / rank -> Inf
+        tspec_t ok_scale[] = {
+            {"blk.39.attn_q.weight.lora_a", 2, {D, RANK_A, 1, 1}, T_F32, ok_a},
+            {"blk.39.attn_q.weight.lora_b", 2, {RANK_A, NQ, 1, 1}, T_F32, ok_b},
+        };
+        write_gguf(p_bad, "adapter", "qwen4exp", "lora", 1, 1e38f, ok_scale, 2);
+        lora_spec sp_ovf = {p_bad, 1e38f};
+        assert(lora_load(mg, &sp_ovf, 1, err, sizeof err) == NULL);
+
         // Missing file
         lora_spec sp_miss = {"/nonexistent/lora.gguf", 1.0f};
         assert(lora_load(mg, &sp_miss, 1, err, sizeof err) == NULL);

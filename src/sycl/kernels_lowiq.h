@@ -1,4 +1,4 @@
-// Q4.12k-b1: the routed-expert types of the GSQ-RCO files that the SYCL kernels did not read: IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M. checked on the GPU in Q4.12k-b2 (test_sycl_moegen and sycl_lowiq).
+// Q4.12k-b1: the routed-expert types of the GSQ-RCO files that the SYCL kernels did not read: IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M and IQ1_S. checked on the GPU in Q4.12k-b2 (test_sycl_moegen and sycl_lowiq).
 // The engine takes these batch kernels only in tests and benches (a prompt uses kernels_moe_gen); the few-member form runs the decode step. Included by kernels.cpp (after `struct Sub`), in the kernels' anonymous namespace.
 //
 // The one hook the kernels need is `decode<T>`: a sub-block of 32 weights of a row as int8 values and two integer scales (kernels.cpp, struct Sub). For these types it is
@@ -20,7 +20,7 @@ template <uint32_t T> constexpr bool LOWIQ = T == T_IQ3_XXS || T == T_IQ2_XXS ||
 // The runtime form of LOWIQ<T>.
 inline bool LOWIQ_TYPE(uint32_t t) { return t == T_IQ3_XXS || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ1_M || t == T_IQ1_S; }
 
-// The grids and the sign table of the five types, in one block of device memory (31,872 bytes).
+// The grids and the sign table of the six types, in one block of device memory (31,872 bytes).
 struct LowIqTables {
     uint8_t ksigns[128];
     uint64_t iq2xxs[256], iq2xs[512], iq2s[1024], iq1s[2048];

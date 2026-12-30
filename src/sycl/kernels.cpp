@@ -2132,6 +2132,12 @@ void sk_mm_reset_scratch(void) {
     }
 }
 
+size_t sk_mm_scratch_bytes(void) {
+    size_t total = 0;
+    for (const Scratch *sc : {&g_bp, &g_dp, &g_ap, &g_wd, &g_lo, &g_hi, &g_xs, &g_wm}) total += sc->bytes;
+    return total;
+}
+
 int sk_mm_variants(uint32_t type) {
     int n, def;
     mm_table(type, &n, &def);

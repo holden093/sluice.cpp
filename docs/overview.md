@@ -12,7 +12,7 @@ Qwen4 adds two extra pieces: an n-gram table (read row by row from the SSD on th
 flowchart LR
     CLI["sluice (--tui / CLI)<br/>or sluice-server + sluice-agent"] --> GPU
     SSD["NVMe SSD: GGUF file<br/>routed experts + Qwen4 n-gram table"] -->|"O_DIRECT on cache miss<br/>(read-ahead in prefill)"| CACHE["RAM: locked expert cache<br/>64 MiB Level Zero pieces"]
-    CACHE -->|"layer experts"| GPU["Integrated GPU (SYCL / Level Zero)<br/>dense matmuls, attention, sparse QSA,<br/>routing, experts, MTP draft head"]
+    CACHE -->|"layer experts"| GPU["Integrated GPU (SYCL / Level Zero)<br/>dense matmuls, attention, sparse attention,<br/>routing, experts, MTP draft head"]
     RAM["RAM: dense weights,<br/>KV cache, recurrent state"] --> GPU
     GPU --> TOK["next token"]
     GOV["memory governor"] -.->|"resizes"| CACHE

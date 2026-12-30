@@ -389,6 +389,13 @@ static int convert_to_f32(const uint8_t *src, uint32_t type, size_t count, float
         snprintf(err, errsz, "LoRA tensor '%s': unsupported type %u (expected F32, F16, or BF16)", tname, type);
         return -1;
     }
+    for (size_t i = 0; i < count; i++) {
+        if (!isfinite(dst[i])) {
+            free(dst);
+            snprintf(err, errsz, "LoRA tensor '%s' contains non-finite value at element %zu", tname, i);
+            return -1;
+        }
+    }
     *out = dst;
     return 0;
 }
@@ -702,6 +709,10 @@ static int load_one_adapter(const gguf *model_g, const lora_spec *spec, lora_ada
         p->rank = rank;
         // Match llama.cpp: scale = alpha ? (user_scale * alpha / rank) : user_scale
         p->scale = (ad->alpha != 0.0f) ? (ad->user_scale * ad->alpha / (float)rank) : ad->user_scale;
+        if (!isfinite(p->scale)) {
+            snprintf(err, errsz, "'%s': effective LoRA scale for '%s' is not finite", spec->path, rp->base);
+            goto done;
+        }
         if (convert_to_f32(buf + data_base + rp->a->rel_off, rp->a->type, (size_t)a_cnt, &p->a, rp->a->name, err, errsz) != 0) goto done;
         if (convert_to_f32(buf + data_base + rp->b->rel_off, rp->b->type, (size_t)b_cnt, &p->b, rp->b->name, err, errsz) != 0) goto done;
     }

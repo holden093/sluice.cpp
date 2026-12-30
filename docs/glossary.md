@@ -86,7 +86,7 @@ A routed expert is one of the 8 experts selected by the router for a specific to
 
 One expert-sized entry inside the expert cache. Layers with the same expert byte size share one pool of slots.
 
-## Sparse attention (QSA)
+## Sparse attention
 
 Qwen4's long-context attention mechanism past 2,051 tokens. An indexer scores 4-token blocks of the context and picks at most 2,051 KV cells for each token, keeping attention cost bounded at long context.
 

@@ -83,6 +83,7 @@ int sk_mm_experts_few(uint32_t type, const uint32_t *tiles, int n_tiles, int n_i
 static inline uint64_t sk_order_key(uint32_t persistent_count, uint32_t session_heat) { return ((uint64_t)persistent_count << 32) | session_heat; }
 // Frees the batch kernels' device scratch (tests: the next call then allocates exactly what it needs).
 void sk_mm_reset_scratch(void);
+size_t sk_mm_scratch_bytes(void);
 // Q4.10k-a: which path the last BF16 sk_mm took (tests; like sk_experts_last). SK_MMPATH_MV: sk_mv (one input) or the few-input kernel (2 .. SK_MM_MIN_N - 1); SIMT: the batch kernel without the matrix
 // engine (fewer than 8 rows); XMX: the in-house matrix-engine kernel; OWN: sluice's own kernels (the default since KO-BF16-SWITCH W1). SK_MMPATH_NONE until the first BF16 call. The value 4 named a path
 // that KO-BF16-SWITCH W2 removed; it is not reused, so a path number in an older log keeps its meaning.
@@ -263,6 +264,7 @@ int sk_attn_default(int n);
 // nsplit 0: automatic (split-K when the tile count is small), else forced (1 = none).
 void sk_attn_variant(int v, const sk_attn_args *p, int nsplit);
 void sk_attn_reset_scratch(void);
+size_t sk_attn_scratch_bytes(void);
 // Test-only: y[i] = the attention softmax's exp (bit-identical with the exp_acc port) on the device.
 void sk_attn_exp(const float *x, float *y, size_t n);
 

@@ -472,13 +472,11 @@ static void draw(ui *u) {
             char *drawer = NULL;
             const char *saved_title = u->v.modal_title, *saved_text = u->v.modal_text, *saved_hint = u->v.hint;
             const int saved_plain = u->v.modal_plain;
-            const long saved_top = u->v.modal_top;
             if (!u->modal && u->drawer) {
                 drawer = drawer_text(u);
                 u->v.modal_title = "Server status";
                 u->v.modal_text = drawer ? drawer : "";
                 u->v.modal_plain = 1;
-                u->v.modal_top = 0;
                 u->v.hint = "Ctrl+K back\nPgUp/PgDn scroll";
             }
             char *frame = view_frame(&u->v, width, height, &len);
@@ -488,7 +486,6 @@ static void draw(ui *u) {
                 u->v.modal_title = saved_title;
                 u->v.modal_text = saved_text;
                 u->v.modal_plain = saved_plain;
-                u->v.modal_top = saved_top;
                 u->v.hint = saved_hint;
                 free(drawer);
             }
@@ -977,7 +974,7 @@ static int scroll_key(ui *u, term_key_kind k, const term_key *tk) {
     else if (k == TK_DOWN) by = 1;
     else if (k == TK_MOUSE && (tk->mb == 64 || tk->mb == 65)) by = tk->mb == 64 ? -WHEEL : WHEEL;
     else return 0;
-    if (u->modal)
+    if (u->modal || (u->cfg->main_screen && u->drawer))
         u->v.modal_top += by;
     else
         view_scroll(&u->v, by);
@@ -1081,7 +1078,7 @@ static void handle_mouse(ui *u, const term_key *tk, int allow_fold) {
         u->v.sel_on = 0;
         u->drag_down = 0;
         const long by = tk->mb == 64 ? -WHEEL : WHEEL;
-        if (u->modal) {
+        if (u->modal || (u->cfg->main_screen && u->drawer)) {
             u->v.modal_top += by;
             if (u->v.modal_top < 0) u->v.modal_top = 0;
         } else {
@@ -1561,7 +1558,10 @@ static int read_keys(ui *u, int wait_ms) {
         }
         if (head[0] == 0x0b && !u->pasting) {  // Ctrl+K, which the decoder does not know: the status drawer (not Ctrl+S or Ctrl+Q: flow control)
             term_discard(1);
-            if (!u->gate.open && !u->modal) u->drawer = !u->drawer;
+            if (!u->gate.open && !u->modal) {
+                u->drawer = !u->drawer;
+                if (u->drawer && u->cfg->main_screen) u->v.modal_top = 0;
+            }
             u->last_active_ms = now_ms();
             u->dirty = 1;
             continue;

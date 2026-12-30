@@ -19,7 +19,9 @@ extern "C" {
 #include "model.h"
 #include "util.h"
 }
+#include "sycl/gpu_sycl_test.h"
 #include "sycl/sycl_dev.hpp"
+#include "sycl/sycl_kernels.h"
 #include "sycl/sycl_mem.h"
 
 enum { N_LAYERS = 16, N_EXPERTS = 32, GATE = 300000, UP = 300000, DOWN = 300000 };
@@ -580,6 +582,40 @@ int main(int argc, char **argv) {
             expect(live1 >= (size_t)p1.live * 62 * MiB && live1 <= (size_t)p1.live * 64 * MiB, "model_cache_piece_bytes does not match the live pieces after the flush");
             model_set_tick(m, nullptr, nullptr);
             model_free(m);
+        }
+        // M3: g_gpu_live refcount across two overlapping GPU backends sharing global sk_mm / sk_attn scratch.
+        {
+            const int live0 = gpu_sycl_live_count();
+            gguf *g1 = gguf_open(argv[1]), *g2 = gguf_open(argv[1]);
+            model_params mp = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)1024 << 20, .n_threads = 4, .mtp = 0, .draft_max = 0, .draft_model = nullptr, .gpu = 1, .dump_attn = 0, .arch_override = nullptr, .start_cache_bytes = 0, .fixed_cache = 0, .cpus = nullptr, .n_cpus = 0, .no_pin = 0};
+            model *m1 = model_load(argv[1], g1, &mp);
+            expect(model_on_gpu(m1) && gpu_sycl_live_count() == live0 + 1, "m1 GPU backend live count");
+            model *m2 = model_load(argv[1], g2, &mp);
+            expect(model_on_gpu(m2) && gpu_sycl_live_count() == live0 + 2, "m2 GPU backend live count");
+            int toks[16];
+            for (int i = 0; i < 16; i++) toks[i] = 1000 + 37 * i;
+            std::vector<float> lg1((size_t)model_n_vocab(m1)), lg2((size_t)model_n_vocab(m2));
+            model_decode(m1, toks, 16, lg1.data());
+            const size_t mm_bytes = sk_mm_scratch_bytes();
+            const size_t attn_bytes = sk_attn_scratch_bytes();
+            printf("M3 after m1 decode (live=%d): mm_scratch=%zu attn_scratch=%zu\n", gpu_sycl_live_count(), mm_bytes, attn_bytes);
+            expect(mm_bytes > 0, "m1 decode allocated sk_mm global scratch");
+            model_free(m1);
+            expect(gpu_sycl_live_count() == live0 + 1, "g_gpu_live decremented after m1 free");
+            expect(sk_mm_scratch_bytes() == mm_bytes && sk_attn_scratch_bytes() == attn_bytes,
+                   "destroying m1 must keep global scratch alive while m2 is live");
+            model_decode(m2, toks, 16, lg2.data());
+            double maxd = 0.0;
+            for (size_t i = 0; i < lg1.size(); i++) {
+                const double d = std::abs((double)lg1[i] - (double)lg2[i]);
+                if (d > maxd) maxd = d;
+            }
+            printf("M3 m2 decode after m1 free: max logit diff=%.3g (live=%d)\n", maxd, gpu_sycl_live_count());
+            expect(maxd == 0.0, "m2 decode matches m1 after m1 destroyed");
+            model_free(m2);
+            expect(gpu_sycl_live_count() == live0, "g_gpu_live back to baseline after m2 free");
+            expect(sk_mm_scratch_bytes() == 0 && sk_attn_scratch_bytes() == 0,
+                   "global scratch freed when last GPU backend is destroyed");
         }
     }
 
