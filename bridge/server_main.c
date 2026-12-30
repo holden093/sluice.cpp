@@ -1,5 +1,5 @@
 // sluice-server: the HTTP API of docs/dev/server-api.md (src/server/) with the real engine (bridge/engine_real.c). One model, one conversation slot.
-// The model, the config file, the profile and its presets are resolved as the command line resolves them (src/engine_open.c). Operator page: docs/runbook/server.md.
+// The model, config.json, the profile and its presets are resolved through src/engine_open.c. Operator page: docs/runbook/server.md.
 #define _GNU_SOURCE
 #include "api.h"
 #include "catalog.h"
@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,18 +20,19 @@
 static const char usage_text[] =
     "Quick start:\n"
     "  sluice-download qwen4-xe2-q4-d8\n"
-    "  sluice-server qwen4-xe2-q4-d8 --unix\n"
+    "  sluice-server              # uses default_model and server defaults from config.json\n"
     "  sluice-agent\n"
     "\n"
     "usage: sluice-server [MODEL|CATALOG_NAME] [options]\n"
     "\n"
     "Serves the model over HTTP (OpenAI and Anthropic requests). One model, one conversation slot.\n"
+    "With no arguments, sluice-server loads default_model and server settings from config.json.\n"
     "\n"
-    "model and settings (as for sluice):\n"
-    "  -m, --model FILE            the .sluice model or catalog name; without it the config file's `model`\n"
-    "      --config FILE           the config file (default ~/.config/sluice/config)\n"
-    "      --no-config             ignore the config file\n"
-    "  -P, --preset NAME           a preset of the model's profile\n"
+    "model and settings:\n"
+    "  -m, --model FILE            the .sluice model or catalog name; without it config.json's default_model\n"
+    "      --config FILE           the config.json file (default: $SLUICE_CONFIG_FILE, then ~/.config/sluice/config.json)\n"
+    "      --no-config             ignore config.json\n"
+    "  -P, --preset NAME           a preset of the model's profile or config.json\n"
     "  -c, --ctx-size N            context size in tokens (default 32768)\n"
     "  -b, --batch-size N          prompt batch size (default 2048)\n"
     "  -t, --threads N             threads of the CPU pool\n"
@@ -49,14 +51,23 @@ static const char usage_text[] =
     "      --draft-model FILE      companion GGUF file holding the MTP draft head\n"
     "      --restore-points-mib N  MiB for the restore points of the conversation (default 512; 0: none)\n"
     "\n"
-    "memory, as sluice --tui (docs/runbook/server.md):\n"
+    "generation defaults (requests may override per call):\n"
+    "      --temp F                temperature, 0 for greedy (default: profile / config.json)\n"
+    "      --top-p F               nucleus sampling threshold 0 to 1\n"
+    "      --top-k N               top-k sampling limit (0: off)\n"
+    "      --min-p F               drop tokens below F times the best token's probability (0: off)\n"
+    "      --presence-penalty F    subtract F from logits of recent distinct generated tokens\n"
+    "      --think on|off          default thinking mode\n"
+    "      --effort LEVEL          default reasoning effort level (or off)\n"
+    "\n"
+    "memory (docs/runbook/server.md):\n"
     "      --mem-target-gib N      keep the process near N GiB: the expert cache follows the memory (0: a fixed cache)\n"
     "      --idle-release SECONDS  give the expert cache back after this long without a request (default 300; 0: never)\n"
     "      --idle-floor-mib N      what the cache keeps while it is given back (default: the smallest it can be)\n"
     "      --grow-background on|off  start with a small cache and grow it in the background (GPU; default on)\n"
     "      --preload-hot on|off    fill the cache from the model's hot list while no request waits (GPU)\n"
     "\n"
-    "where to listen (default 127.0.0.1 port 8080):\n"
+    "where to listen (default from config.json, else Unix socket when XDG_RUNTIME_DIR is set, else 127.0.0.1:8080):\n"
     "  -a, --host ADDR             numeric address\n"
     "  -p, --port N                port; 0 lets the system choose\n"
     "  -u, --unix [PATH|auto]      a Unix socket (bare or auto: $XDG_RUNTIME_DIR/sluice/server.sock); alone, no TCP\n"
@@ -82,11 +93,22 @@ static long long number(const char *flag, const char *v, long long lo, long long
     return n;
 }
 
-// a number from 0 to 1048576, as the command line takes it
 static double fraction(const char *flag, const char *v) {
     char *end;
     const double x = strtod(v, &end);
     if (end == v || *end || !(x >= 0) || x > 1048576) die("%s takes a number from 0 to 1048576, not '%s'", flag, v);
+    return x;
+}
+
+static double real_range(const char *flag, const char *v, int has_lo, double lo, int has_hi, double hi) {
+    char *end;
+    errno = 0;
+    const double x = strtod(v, &end);
+    if (errno || end == v || *end || !isfinite(x) || (has_lo && x < lo) || (has_hi && x > hi)) {
+        if (has_lo && has_hi) die("%s takes a number from %g to %g, not '%s'", flag, lo, hi, v);
+        if (has_lo) die("%s takes a number >= %g, not '%s'", flag, lo, v);
+        die("%s takes a finite number, not '%s'", flag, v);
+    }
     return x;
 }
 
@@ -107,106 +129,6 @@ static const char *read_key(const char *path) {
     return key;
 }
 
-// Copy directory prefix of path (including trailing '/'), or "./" when path has no '/'.
-static void dir_of(const char *path, char *out, size_t cap) {
-    const char *slash = strrchr(path, '/');
-    if (!slash) {
-        snprintf(out, cap, "./");
-        return;
-    }
-    const size_t len = (size_t)(slash - path + 1);
-    if (len >= cap) {
-        out[0] = '\0';
-        return;
-    }
-    memcpy(out, path, len);
-    out[len] = '\0';
-}
-
-// Compute expected part-2 path for a "-00001-of-00002.gguf" split file; returns 1 if path matches that pattern.
-static int split_part2_path(const char *path, char *out, size_t cap) {
-    static const char p1[] = "-00001-of-00002.gguf";
-    static const char p2[] = "-00002-of-00002.gguf";
-    const size_t n = strlen(path);
-    const size_t ln = sizeof p1 - 1;
-    if (n <= ln || strcmp(path + n - ln, p1) != 0) return 0;
-    if (n >= cap) return 0;
-    memcpy(out, path, n - ln);
-    memcpy(out + n - ln, p2, ln + 1);
-    return 1;
-}
-
-static void resolve_model_and_table(engine_real_options *opt) {
-    static char resolved_model[4096];
-    static char resolved_table[4096];
-    if (opt->open.model && access(opt->open.model, F_OK) != 0 && dl_valid_segment(opt->open.model)) {
-        char cat_path[4096];
-        char cat_err[512];
-        dl_catalog cat = {0};
-        if (dl_catalog_default_path(cat_path, sizeof cat_path) == 0 && dl_catalog_load(cat_path, &cat, cat_err, sizeof cat_err) == 0) {
-            const dl_entry *e = dl_catalog_find(&cat, opt->open.model);
-            if (e && e->kind && !strcmp(e->kind, "model")) {
-                char c1[4096], c2[4096];
-                snprintf(c1, sizeof c1, "models/%s/%s", e->model, e->filename);
-                snprintf(c2, sizeof c2, "models/%s", e->filename);
-                const char *hit = access(c1, F_OK) == 0 ? c1 : (access(c2, F_OK) == 0 ? c2 : NULL);
-                if (!hit) {
-                    const char *name = opt->open.model;
-                    fprintf(stderr, "sluice-server: catalog model '%s' was not found at %s or %s (download with: sluice-download %s)\n",
-                            name, c1, c2, name);
-                    dl_catalog_free(&cat);
-                    exit(1);
-                }
-                snprintf(resolved_model, sizeof resolved_model, "%s", hit);
-                fprintf(stderr, "note: resolved catalog model '%s' -> %s\n", opt->open.model, resolved_model);
-                opt->open.model = resolved_model;
-                if (e->table && !opt->open.ngram_table) {
-                    char part2[4096];
-                    const int has_part2 = split_part2_path(resolved_model, part2, sizeof part2) && access(part2, F_OK) == 0;
-                    const dl_entry *te = dl_catalog_find(&cat, e->table);
-                    if (te && !has_part2) {
-                        char mdir[4096], t1[4096], t2[4096], t3[4096];
-                        dir_of(resolved_model, mdir, sizeof mdir);
-                        snprintf(t1, sizeof t1, "%s%s", mdir, te->filename);
-                        snprintf(t2, sizeof t2, "models/%s/%s", te->model, te->filename);
-                        snprintf(t3, sizeof t3, "models/%s", te->filename);
-                        const char *thit = access(t1, F_OK) == 0 ? t1 : (access(t2, F_OK) == 0 ? t2 : (access(t3, F_OK) == 0 ? t3 : NULL));
-                        if (thit) {
-                            snprintf(resolved_table, sizeof resolved_table, "%s", thit);
-                            opt->open.ngram_table = resolved_table;
-                            fprintf(stderr, "note: auto-selected n-gram table %s\n", resolved_table);
-                        }
-                    }
-                }
-            }
-            dl_catalog_free(&cat);
-        }
-    }
-    // Auto-detect sibling n-gram table for Qwen4 split files when part 2 is missing.
-    if (opt->open.model && !opt->open.ngram_table) {
-        char part2[4096];
-        if (split_part2_path(opt->open.model, part2, sizeof part2) && access(part2, F_OK) != 0) {
-            static const char *const tables[] = {
-                "Qwen4-35B-A3B-PLE-BF16.gguf",
-                "Qwen4-35B-A3B-ngram-BF16.gguf",
-            };
-            char mdir[4096];
-            dir_of(opt->open.model, mdir, sizeof mdir);
-            if (mdir[0]) {
-                for (size_t j = 0; j < sizeof tables / sizeof tables[0]; j++) {
-                    char cand[4096];
-                    if (snprintf(cand, sizeof cand, "%s%s", mdir, tables[j]) < (int)sizeof cand && access(cand, F_OK) == 0) {
-                        snprintf(resolved_table, sizeof resolved_table, "%s", cand);
-                        opt->open.ngram_table = resolved_table;
-                        fprintf(stderr, "note: auto-selected n-gram table %s\n", resolved_table);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
 int main(int argc, char **argv) {
     cpu_check("sluice-server", CPU_NEEDED); // first: everything after it may use instructions that this CPU lacks
     srv_config cfg;
@@ -214,7 +136,9 @@ int main(int argc, char **argv) {
     engine_real_options opt = {.log = stderr};
     opt.open.device_from_config = 1;
     opt.open.interactive = 1;
-    int queue = 4, tcp_given = 0, unix_auto = 0;
+    int queue = 4, queue_given = 0;
+    int host_given = 0, port_given = 0, unix_given = 0, unix_auto = 0;
+    int max_prompt_bytes_given = 0, max_prompt_tokens_given = 0;
     const char *positional_model = NULL;
     const char **lora_args = NULL;
     int n_lora_args = 0;
@@ -226,9 +150,10 @@ int main(int argc, char **argv) {
         if (!strcmp(k, "--no-config")) { opt.open.no_config = 1; continue; }
         if (!strcmp(k, "--cpu")) { opt.open.gpu = 0; opt.open.device_from_config = 0; continue; }
         if (!strcmp(k, "--gpu")) { opt.open.gpu = 1; opt.open.device_from_config = 0; continue; }
-        if (!strcmp(k, "--no-pin")) { opt.open.no_pin = 1; continue; }
+        if (!strcmp(k, "--no-pin")) { opt.open.no_pin = 1; opt.open.no_pin_given = 1; continue; }
         if (!strcmp(k, "--allow-open-bind")) { cfg.allow_open_bind = 1; continue; }
         if (!strcmp(k, "--unix") || !strcmp(k, "-u")) {
+            unix_given = 1;
             if (i + 1 >= argc || argv[i + 1][0] == '-') {
                 unix_auto = 1;
                 continue;
@@ -283,28 +208,90 @@ int main(int argc, char **argv) {
         else if (!strcmp(k, "--draft-max")) { opt.open.flag[PK_DRAFT_MAX] = (double)number(k, v, 0, INT_MAX); opt.open.given |= 1u << PK_DRAFT_MAX; }
         else if (!strcmp(k, "--draft-model")) opt.open.draft_model = v;
         else if (!strcmp(k, "--restore-points-mib")) { const long long n = number(k, v, 0, 1 << 30); opt.open.restore_points_mib = n ? (int)n : -1; }
+        else if (!strcmp(k, "--temp")) { opt.open.flag[PK_TEMP] = real_range(k, v, 1, 0.0, 0, 0.0); opt.open.given |= 1u << PK_TEMP; }
+        else if (!strcmp(k, "--top-p")) { opt.open.flag[PK_TOP_P] = real_range(k, v, 1, 0.0, 1, 1.0); opt.open.given |= 1u << PK_TOP_P; }
+        else if (!strcmp(k, "--top-k")) { opt.open.flag[PK_TOP_K] = (double)number(k, v, 0, INT_MAX); opt.open.given |= 1u << PK_TOP_K; }
+        else if (!strcmp(k, "--min-p")) { opt.open.flag[PK_MIN_P] = real_range(k, v, 1, 0.0, 1, 1.0); opt.open.given |= 1u << PK_MIN_P; }
+        else if (!strcmp(k, "--presence-penalty")) { opt.open.flag[PK_PRESENCE] = real_range(k, v, 0, 0.0, 0, 0.0); opt.open.given |= 1u << PK_PRESENCE; }
+        else if (!strcmp(k, "--think")) { opt.open.flag[PK_THINK] = (double)on_off(k, v); opt.open.given |= 1u << PK_THINK; }
+        else if (!strcmp(k, "--effort")) {
+            if (!*v) die("--effort requires a non-empty level name");
+            opt.open.effort = v;
+            opt.open.effort_given = 1;
+        }
         else if (!strcmp(k, "--mem-target-gib")) { opt.open.mem_target_gib = fraction(k, v); opt.open.gov_given |= 1u << CK_MEM_TARGET_GIB; }
         else if (!strcmp(k, "--idle-release")) { opt.open.idle_release = fraction(k, v); opt.open.gov_given |= 1u << CK_IDLE_RELEASE; }
         else if (!strcmp(k, "--idle-floor-mib")) { opt.open.idle_floor_mib = (int)number(k, v, 0, 1 << 30); opt.open.gov_given |= 1u << CK_IDLE_FLOOR_MIB; }
         else if (!strcmp(k, "--grow-background")) { opt.open.grow_bg = on_off(k, v); opt.open.gov_given |= 1u << CK_GROW_BACKGROUND; }
         else if (!strcmp(k, "--preload-hot")) { opt.open.preload_hot = on_off(k, v); opt.open.gov_given |= 1u << CK_PRELOAD_HOT; }
-        else if (!strcmp(k, "--host") || !strcmp(k, "-a")) { cfg.host = v; tcp_given = 1; }
-        else if (!strcmp(k, "--port") || !strcmp(k, "-p")) { cfg.port = (int)number(k, v, 0, 65535); tcp_given = 1; }
+        else if (!strcmp(k, "--host") || !strcmp(k, "-a")) { cfg.host = v; host_given = 1; }
+        else if (!strcmp(k, "--port") || !strcmp(k, "-p")) { cfg.port = (int)number(k, v, 0, 65535); port_given = 1; }
         else if (!strcmp(k, "--api-key-file")) cfg.api_key = read_key(v);
-        else if (!strcmp(k, "--queue")) queue = (int)number(k, v, 0, API_MAX_QUEUE);
-        else if (!strcmp(k, "--max-prompt-bytes")) max_prompt_bytes = number(k, v, 0, LLONG_MAX);
-        else if (!strcmp(k, "--max-prompt-tokens")) max_prompt_tokens = number(k, v, 0, LLONG_MAX);
+        else if (!strcmp(k, "--queue")) { queue = (int)number(k, v, 0, API_MAX_QUEUE); queue_given = 1; }
+        else if (!strcmp(k, "--max-prompt-bytes")) { max_prompt_bytes = number(k, v, 0, LLONG_MAX); max_prompt_bytes_given = 1; }
+        else if (!strcmp(k, "--max-prompt-tokens")) { max_prompt_tokens = number(k, v, 0, LLONG_MAX); max_prompt_tokens_given = 1; }
         else die("unknown option %s (--help)", k);
     }
     if (positional_model) opt.open.model = positional_model;
+    if (opt.open.config_path && opt.open.no_config) die("--config and --no-config exclude each other");
+
+    static char cfg_host[256];
+    static char cfg_unix[108];
     static char auto_sock[108];
-    if (unix_auto) {
-        if (srv_default_unix_path(auto_sock, sizeof auto_sock) != 0)
-            die("XDG_RUNTIME_DIR is not set or socket path is too long: give --unix PATH instead of bare --unix");
-        cfg.unix_path = auto_sock;
+    int has_cat = 0;
+    int cfg_unix_enabled = 0;
+    int cfg_unix_has_path = 0;
+    if (!opt.open.no_config) {
+        char cfg_used[4096], cfg_err[2048];
+        int is_explicit = 0;
+        if (dl_config_resolve_path(opt.open.config_path, cfg_used, sizeof cfg_used, &is_explicit, cfg_err, sizeof cfg_err) == 0) {
+            dl_catalog cat = {0};
+            if (dl_catalog_load(cfg_used, &cat, cfg_err, sizeof cfg_err) != 0) die("%s", cfg_err);
+            has_cat = 1;
+            const dl_server_cfg *sc = &cat.server;
+            if (!host_given && sc->has_host && sc->host) {
+                if (snprintf(cfg_host, sizeof cfg_host, "%s", sc->host) >= (int)sizeof cfg_host)
+                    die("server.host '%s' is too long (at most %zu bytes)", sc->host, sizeof cfg_host - 1);
+                cfg.host = cfg_host;
+            }
+            if (!port_given && sc->has_port) cfg.port = sc->port;
+            if (!queue_given && sc->has_queue) queue = sc->queue;
+            if (!max_prompt_bytes_given && sc->has_max_prompt_bytes) max_prompt_bytes = (long long)sc->max_prompt_bytes;
+            if (!max_prompt_tokens_given && sc->has_max_prompt_tokens) max_prompt_tokens = sc->max_prompt_tokens;
+            if (sc->has_unix && sc->unix_enabled) {
+                cfg_unix_enabled = 1;
+                if (sc->unix_path && sc->unix_path[0]) {
+                    if (snprintf(cfg_unix, sizeof cfg_unix, "%s", sc->unix_path) >= (int)sizeof cfg_unix)
+                        die("the socket path '%s' is empty or too long (at most %zu bytes)", sc->unix_path, sizeof cfg_unix - 1);
+                    cfg_unix_has_path = 1;
+                }
+            }
+            dl_catalog_free(&cat);
+        } else if (is_explicit) {
+            die("%s", cfg_err);
+        }
     }
-    if (cfg.unix_path && !tcp_given) cfg.host = NULL;
-    resolve_model_and_table(&opt);
+
+    const int tcp_given = host_given || port_given;
+    if (unix_given) {
+        if (unix_auto) {
+            if (srv_default_unix_path(auto_sock, sizeof auto_sock) != 0)
+                die("XDG_RUNTIME_DIR is not set or socket path is too long: give --unix PATH instead of bare --unix");
+            cfg.unix_path = auto_sock;
+        }
+        if (!tcp_given) cfg.host = NULL;
+    } else if (!tcp_given && has_cat && cfg_unix_enabled) {
+        if (cfg_unix_has_path) {
+            cfg.unix_path = cfg_unix;
+            cfg.host = NULL;
+        } else if (srv_default_unix_path(auto_sock, sizeof auto_sock) == 0) {
+            cfg.unix_path = auto_sock;
+            cfg.host = NULL;
+        } else {
+            fprintf(stderr, "note: XDG_RUNTIME_DIR is not set; falling back to %s:%d\n", cfg.host ? cfg.host : "127.0.0.1", cfg.port);
+        }
+    }
+
     // test hooks (docs/dev/testing.md): a scripted reply, a slow turn, reuse refused
     opt.test_reply_file = getenv("SLUICE_TEST_SERVER_REPLY");
     if (getenv("SLUICE_TEST_SERVER_DELAY_MS")) opt.test_delay_ms = atoi(getenv("SLUICE_TEST_SERVER_DELAY_MS"));

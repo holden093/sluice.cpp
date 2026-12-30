@@ -518,9 +518,9 @@ def events(st):
 
 def case_governor():
     model = MODELS["qwen4exp"]
-    cfg = os.path.join(work, "gov.cfg")
+    cfg = os.path.join(work, "gov.json")
     with open(cfg, "w") as f:
-        f.write("mem_target_gib = 1\n")
+        json.dump({"version": 1, "server": {"mem_target_gib": 1}}, f)
     base = ["--config", cfg, "--cpu", "-t", "2", "-c", "2048"]
 
     def state(args, base_=None):
@@ -590,9 +590,9 @@ def case_idle():
             check(s.status()["expert_cache"]["phase"] == "released", "%s: the second idle time did not release" % tag)
             s.stop()
     model = MODELS["qwen4exp"]
-    cfg = os.path.join(work, "idle.cfg")
+    cfg = os.path.join(work, "idle.json")
     with open(cfg, "w") as f:
-        f.write("idle_release = 1\n")
+        json.dump({"version": 1, "server": {"idle_release": 1}}, f)
     for args, released in ((["--config", cfg], True), (["--config", cfg, "--idle-release", "0"], False), (["--no-config"], False)):
         s = Server(model, args, base=["--cpu", "-t", "2", "-c", "1024"])
         ask(s, "openai", [{"role": "user", "content": "x"}], False, max_tokens=2)
@@ -843,11 +843,28 @@ def case_options():
     cat_mdir = os.path.join(cat_work, "models", "test-model")
     os.makedirs(cat_mdir, exist_ok=True)
     shutil.copyfile(MODELS["qwen4exp-single"], os.path.join(cat_mdir, "tiny.gguf"))
-    cat_file = os.path.join(cat_work, "models.catalog")
+    cat_file = os.path.join(cat_work, "config.json")
     with open(cat_file, "w") as f:
-        f.write("[entry test-cat]\nmodel = test-model\nfilename = tiny.gguf\nrepo = x/y\nrevision = abc\nremote_path = tiny.gguf\nsize = 1\nsha256 = " + "0" * 64 + "\nprofile = qwen4exp\nruns_on = gpu-cpu\nkind = model\n")
-    p_cat = subprocess.Popen(launcher + [os.path.abspath(server_bin), "test-cat", "--no-config", "--cpu", "-c", "512", "-t", "2", "-p", "0"],
-                             cwd=cat_work, env=dict(os.environ, SLUICE_CATALOG_FILE=os.path.abspath(cat_file)),
+        json.dump({
+            "version": 1,
+            "models_dir": os.path.join(cat_work, "models"),
+            "models": {
+                "test-cat": {
+                    "model": "test-model",
+                    "filename": "tiny.gguf",
+                    "repo": "x/y",
+                    "revision": "abc",
+                    "remote_path": "tiny.gguf",
+                    "size": 1,
+                    "sha256": "0" * 64,
+                    "profile": "qwen4exp",
+                    "runs_on": "gpu-cpu",
+                    "kind": "model",
+                }
+            }
+        }, f)
+    p_cat = subprocess.Popen(launcher + [os.path.abspath(server_bin), "test-cat", "--cpu", "-c", "512", "-t", "2", "-a", "127.0.0.1", "-p", "0"],
+                             cwd=cat_work, env=dict(os.environ, SLUICE_CONFIG_FILE=os.path.abspath(cat_file)),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     line_cat = p_cat.stdout.readline()
     if p_cat.poll() is None:
@@ -866,9 +883,20 @@ def case_options():
     p_sib = subprocess.run(launcher + [server_bin, sib_m, "--no-config", "--cpu", "-c", "512", "-t", "2", "-p", "0"],
                            capture_output=True, text=True, timeout=60)
     check("note: auto-selected n-gram table " + sib_t in p_sib.stderr, "sibling table auto-detect note missing: %r" % (p_sib.stderr[-400:],))
-    cfg = os.path.join(work, "server.cfg")
+    cfg = os.path.join(work, "server.json")
     with open(cfg, "w") as f:
-        f.write("ctx = 512\nrestore_points_mib = 3\ndevice = cpu\nmodel = %s\n" % model)
+        json.dump({
+            "version": 1,
+            "default_model": "srv-m",
+            "server": {"restore_points_mib": 3, "device": "cpu"},
+            "models": {
+                "srv-m": {
+                    "path": model,
+                    "kind": "model",
+                    "settings": {"ctx_size": 512, "device": "cpu"}
+                }
+            }
+        }, f)
 
     def budget(args):
         s = Server(model, args, base=["--config", cfg, "-t", "2"])
@@ -943,9 +971,9 @@ def on_gpu(s):
 
 
 def case_gpu_device():
-    cfg = os.path.join(work, "device.cfg")
+    cfg = os.path.join(work, "device.json")
     with open(cfg, "w") as f:
-        f.write("device = cpu\n")
+        json.dump({"version": 1, "server": {"device": "cpu"}}, f)
     for what, args, base, gpu in (("default", [], None, True), ("--cpu", ["--cpu"], None, False), ("device = cpu in the config", [], ["--config", cfg, "-c", str(CTX), "-t", "2"], False)):
         s = Server(TINY, args, env=DENSE, base=base)
         check(on_gpu(s) == gpu, "%s: the server %s: %s" % (what, "does not run the GPU path" if gpu else "runs the GPU path", s.text()[-600:]))

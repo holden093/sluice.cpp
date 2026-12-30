@@ -699,10 +699,10 @@ static int c_config(W *w) {
     char path[600], cfgp[700];
     (void)w;
     snprintf(path, sizeof path, "%s", w->path);
-    snprintf(cfgp, sizeof cfgp, "%s/c_config.cfg", work_dir);
+    snprintf(cfgp, sizeof cfgp, "%s/c_config.json", work_dir);
     FILE *f = fopen(cfgp, "w");
     CHECK(f != NULL, "fopen %s failed", cfgp);
-    CHECK(fputs("restore_points_mib = 2\n", f) >= 0, "fputs %s failed", cfgp);
+    CHECK(fputs("{\"version\": 1, \"server\": {\"restore_points_mib\": 2}}\n", f) >= 0, "fputs %s failed", cfgp);
     CHECK(fclose(f) == 0, "fclose %s failed", cfgp);
     char err[300];
     cfg_file = cfgp;

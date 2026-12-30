@@ -164,6 +164,10 @@ add_library(sluice_yyjson STATIC third_party/yyjson/yyjson.c)
 target_compile_options(sluice_yyjson PRIVATE -w)
 target_include_directories(sluice_yyjson SYSTEM PUBLIC third_party/yyjson)
 
+# Standalone model downloader and unified config.json parser (cmake/download.cmake).
+# Placed before sluicecore so engine_open.c can link sluice_catalog directly.
+include(cmake/download.cmake)
+
 if(SLUICE_SYCL)
     list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_xe2.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/kernels_lora.cpp src/sycl/lp_sparse.cpp src/sycl/kernels_steer.cpp src/sycl/kernels_nemochonk.cpp src/sycl/kernels_dsa.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     # libumf and libhwloc (which libumf needs) are linked in, kept although no symbol of them is used: the SYCL loader dlopens its
@@ -185,7 +189,7 @@ if(NOT SLUICE_PACKAGE)
     target_compile_definitions(sluicecore PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
 endif()
 install(DIRECTORY profiles/ DESTINATION share/sluice/profiles)
-target_link_libraries(sluicecore PUBLIC ${SLUICE_LIBS} sluice_yyjson)
+target_link_libraries(sluicecore PUBLIC ${SLUICE_LIBS} sluice_yyjson sluice_catalog)
 if(SLUICE_SYCL)
     target_include_directories(sluicecore PUBLIC ${SLUICE_ZE_INCLUDE})
     # The C sources stay C11 and are built by gcc. Only the src/sycl/*.cpp units (and tests/test_sycl_*.cpp) are C++ with -fsycl.
@@ -711,9 +715,6 @@ include(cmake/lora.cmake)
 
 # The CPU check at the start of the programs and its tests (cmake/cpu_check.cmake).
 include(cmake/cpu_check.cmake)
-
-# Standalone model downloader (cmake/download.cmake).
-include(cmake/download.cmake)
 
 # Activation steering tests (cmake/steer.cmake).
 include(cmake/steer.cmake)

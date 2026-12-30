@@ -1,7 +1,8 @@
 #pragma once
-// Opens a model for serving with the same layers as the command line (docs/dev/model.md, "The engine entry"): the config file, the n-gram table, the model's profile and a
-// preset, then the flags; the tokenizer with the profile's render and stop tokens; the model. main.c and the engine adapter (bridge/engine_real.c) share these functions, so the
-// two cannot resolve a setting differently.
+// Opens a model for serving with the same layers as the command line (docs/dev/model.md, "The engine entry"): config.json (server defaults, model settings, presets),
+// the n-gram table, the model's profile and a preset, then the flags; the tokenizer with the profile's render and stop tokens; the model.
+// main.c and the engine adapter (bridge/engine_real.c) share these functions, so the two cannot resolve a setting differently.
+#include "catalog.h"
 #include "gguf.h"
 #include "lora.h"
 #include "model.h"
@@ -14,7 +15,7 @@
 #define IDLE_RELEASE_DEFAULT_S 300 // seconds without input (the server: without a request) before the expert cache is given back; the first turn after is cold: the regrow, then SSD reads
 #define RESTORE_POINTS_MIB_DEFAULT 512 // the bytes budget of the restore points of a serving engine (docs/runbook/memory.md, "Restore points")
 
-// The machine keys of the config file that a flag can also give: -c, -b, -t, --cpu/--gpu, --ngram-table. mgiven has the CK_ bit of every one that a flag gave (those win).
+// The machine keys of the legacy INI config file that a flag can also give: -c, -b, -t, --cpu/--gpu, --ngram-table. mgiven has the CK_ bit of every one that a flag gave (those win).
 typedef struct {
     int n_ctx, n_ubatch, n_threads, gpu;
     const char *ngram_table;
@@ -38,24 +39,26 @@ gguf *engine_open_gguf(gguf *first, const char *path, const char **ngram_table, 
 tokenizer *engine_tokenizer_new(const gguf *g, const settings *st);
 
 typedef struct {
-    const char *model;        // the model file; NULL: the config file's `model`
-    const char *config_path;  // NULL: the default config file (docs/runbook/settings.md)
-    int no_config;            // the tests: the user's config never reaches them
+    const char *model;        // model file path or catalog name; NULL: config.json's default_model
+    const char *config_path;  // NULL: default config.json lookup (dl_config_resolve_path)
+    int no_config;            // tests: skip loading config.json
     const char *ngram_table;  // --ngram-table
-    const char *const *lora_args; // repeatable --lora PATH[:SCALE] (CLI overrides config key `lora`)
+    const char *const *lora_args; // repeatable --lora PATH[:SCALE] (CLI overrides config.json settings.lora)
     int n_lora_args;
     const char *draft_model;  // --draft-model
-    const char *preset;       // -P
+    const char *preset;       // -P / --preset
     unsigned given;           // bits of PK_TEMP .. PK_THINK: the flags given, with their values in flag[]
     double flag[PK_N_NUM];
-    int n_ctx, n_ubatch, n_threads; // 0: the command line's defaults (32768, 2048, CPU_DEFAULT_THREADS or GPU_DEFAULT_THREADS)
+    const char *effort;       // --effort LEVEL
+    int effort_given;
+    int n_ctx, n_ubatch, n_threads; // 0: defaults (32768, 2048, CPU_DEFAULT_THREADS or GPU_DEFAULT_THREADS)
     const char *cpus;               // --cpus LIST|all
     int no_pin;                     // --no-pin
-    int gpu;                  // decode on the GPU where the build has one (the command line's default); 0 is --cpu
-    int device_from_config;   // no --cpu/--gpu was given: the config key `device` decides, else the GPU (gpu is then ignored)
-    int restore_points_mib;   // the budget of the restore points in MiB; 0: not given (the config key restore_points_mib, else RESTORE_POINTS_MIB_DEFAULT); -1: given as 0 (no points)
-    // The memory governor, idle release, start small and preload of a serving engine, the flags and config keys of the same names as the command line's. gov_given has the CK_ bit of
-    // every one that a flag gave; the others come from the config file, else the default.
+    int no_pin_given;               // --no-pin was explicitly passed on CLI
+    int gpu;                  // decode on the GPU where the build has one (default); 0 is --cpu
+    int device_from_config;   // no --cpu/--gpu was given: config.json decides, else GPU
+    int restore_points_mib;   // budget in MiB; 0: not given (config.json, else RESTORE_POINTS_MIB_DEFAULT); -1: given as 0 (no points)
+    // The memory governor, idle release, start small and preload of a serving engine. gov_given has the CK_ bit of every one that a flag gave.
     unsigned gov_given;
     double mem_target_gib; // --mem-target-gib: 0 off
     double idle_release;   // --idle-release seconds: 0 never
@@ -72,27 +75,38 @@ typedef struct {
     settings st;
     tokenizer *tk;
     model *m;
-    profile *cfg_file;
-    cfgvals cv;
+    dl_catalog cat;
+    int has_cat;
+    const dl_entry *cat_entry; // points into cat.items (NULL if no catalog entry matched)
     char *model_copy;
+    char *table_copy;
     int n_ctx, n_ubatch, n_threads, gpu, draft_max;
     int cpu_list[POOL_MAX_CPUS];
     int n_cpus;
     int no_pin;
-    int restore_points_mib;   // as resolved: the flag, else the config key, else the default; 0 means no restore points
-    // Without the memory governor the expert cache and the restore points share the configured cache size: the cache is loaded with cache_mib - restore_points_mib. With it the cache's
-    // most is the target and the governor counts the points in the process memory.
-    size_t cache_request_bytes;      // what the model was asked for: the configured size minus restore_points_mib (0 when that is not positive)
-    size_t cache_bytes;              // what the pools hold: at least one layer's experts each, so it can be above the request
-    size_t restore_points_bytes;     // the budget of the points: restore_points_mib, or what cache_bytes leaves of the configured size when that is less
+    int restore_points_mib;   // as resolved: the flag, else config.json, else the default; 0 means no restore points
+    size_t cache_request_bytes;
+    size_t cache_bytes;
+    size_t restore_points_bytes;
     const char *preset;       // the preset in force, or NULL
-    // as resolved (all 0 for a program that is not interactive, except an explicit target): the governor's target in GiB (0: the cache is fixed), where its budget starts (0: the most),
-    // the idle release's seconds (0: never) and floor, and the preload's setting (-1: on when the model has a hot list)
     double mem_target_gib, idle_release;
     size_t gov_start_bytes, idle_floor_bytes;
     int preload_hot;
     float steer_scale; // resolved default steering scale (0.0f when off)
 } engine_open_result;
+
+// Resolves settings for model G with precedence:
+//   1. neutral defaults + profiles/<arch>.profile + GGUF sampling + per-model .profile
+//   2. config.json models.<name>.settings (if entry != NULL)
+//   3. selected preset (preset_name, else entry->settings.preset): profile [preset] if present, overlaid by config.json models.<name>.presets.<name>
+//   4. explicit CLI flags (o->given/flag, o->effort)
+// Returns 0 on success (writes resolved preset name or NULL to *out_preset), or -1 with reason in err.
+int engine_resolve_settings(const gguf *g, const dl_entry *entry, const engine_open_opts *o, const char *preset_name,
+                            settings *out, const char **out_preset, char *err, size_t errsz);
+
+// Returns a malloc'd array of distinct preset names from the last resolved architecture profile and the matched config.json entry (if any).
+// Returns 0 on success, -1 on error. Caller frees each string and the array.
+int engine_collect_preset_names(const engine_open_result *r, char ***out_names, int *out_count);
 
 // 0, or -1 with the reason in err (a config or profile error, an unknown preset, a draft limit). A file that cannot be read is fatal, as on the command line.
 int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, size_t errsz);

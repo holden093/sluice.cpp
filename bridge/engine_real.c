@@ -1416,18 +1416,29 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     if (engine_open(&opt->open, &e->o, err, errsz)) { free(e); return NULL; }
     e->cpu_only = !model_on_gpu(e->o.m); // the loaded model, not the request: a GPU that is not there leaves the run on the CPU
     e->model_id = lora_identity_mix(gguf_identity(e->o.g), model_lora(e->o.m));
-    // presets: the base, then each of the profile's, resolved once with the same flags
+    // presets: the base, then each of the profile's and config.json entry's, resolved once with the same flags
     const settings *base = &e->o.st;
     e->profile_id = profile_identity(base);
-    e->n_presets = 1 + profile_resolved_n_presets();
+    int n_named = 0;
+    char **named = NULL;
+    engine_collect_preset_names(&e->o, &named, &n_named);
+    e->n_presets = 1 + n_named;
     e->preset_names = xcalloc((size_t)e->n_presets, sizeof *e->preset_names);
     e->preset_st = xcalloc((size_t)e->n_presets, sizeof *e->preset_st);
     e->preset_st[0] = e->o.st; // shallow: the strings belong to e->o.st
-    for (int i = 0; i < e->n_presets - 1; i++) e->preset_names[i] = xstrdup(profile_resolved_preset_name(i));
+    for (int i = 0; i < n_named; i++) e->preset_names[i] = named[i];
+    free(named);
     for (int i = 1; i < e->n_presets; i++) {
         settings s;
-        if (profile_resolve_default(e->o.g, e->preset_names[i - 1], e->o.cfg_file ? &e->o.cv : NULL, &s, err, errsz)) { engine_open_close(&e->o); free(e); return NULL; }
-        settings_apply_flags(&s, opt->open.given, opt->open.flag);
+        if (engine_resolve_settings(e->o.g, e->o.cat_entry, &opt->open, e->preset_names[i - 1], &s, NULL, err, errsz)) {
+            for (int j = 1; j < i; j++) settings_free(&e->preset_st[j]);
+            for (int j = 0; j < n_named; j++) free(e->preset_names[j]);
+            free(e->preset_names);
+            free(e->preset_st);
+            engine_open_close(&e->o);
+            free(e);
+            return NULL;
+        }
         e->preset_st[i] = s;
     }
     e->think_close = e->o.st.v[PK_THINK_CLOSE].str ? tokenizer_lookup(e->o.tk, e->o.st.v[PK_THINK_CLOSE].str) : -1;
