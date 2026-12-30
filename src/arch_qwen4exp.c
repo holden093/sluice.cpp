@@ -80,7 +80,7 @@ static void read_params(const arch_desc *d, const gguf *g, arch_params *o) {
     o->q4.ple_eos = (int)U32("ple.eos_token_id");
     o->q4.ple_image = gguf_find_kv(g, arch_key(d, k, sizeof k, "ple.image_token_id")) ? (int)U32("ple.image_token_id") : o->q4.ple_eos;
     o->q4.ple_row = (int)U32("embedding_length_per_layer_input");
-    // A table row is whole blocks of 32 values (IQ4_NL, 18 bytes each, Q8_0, 34 bytes each, or BF16; the type is checked at load): at most 4,096 values = 8,192 bytes. The reader itself (model_ple.c) takes rows up to 1 MiB of any type.
+    // A table row is whole blocks of 32 BF16 values (the type is checked at load): at most 4,096 values = 8,192 bytes. The reader itself (model_ple.c) takes rows up to 1 MiB.
     if (o->q4.ple_row < 32 || o->q4.ple_row % 32 || o->q4.ple_row > 4096) die("qwen4exp: embedding_length_per_layer_input is %d, it must be a multiple of 32 between 32 and 4096", o->q4.ple_row);
     o->q4.ple_n_heads = (o->q4.ple_ngram - 1) * o->q4.ple_heads;
     if (o->q4.ple_ngram < 2 || o->q4.ple_ngram > 8 || o->q4.ple_n_heads < 1 || o->q4.ple_n_heads > 16) die("qwen4exp: n-gram size %d with %d heads is not supported", o->q4.ple_ngram, o->q4.ple_heads);
@@ -186,7 +186,7 @@ static int want(ck *c, const char *name, int nd, int64_t a, int64_t b, int64_t e
     if (c->err[0]) return 0;
     const gguf_tensor *t = gguf_find_tensor(c->g, name);
     if (!t) { snprintf(c->err, c->errsz, "the model has no tensor %s", name); return 0; }
-    // part 0 asks for nothing (ggml-org's Q8_0 spreads its tensors over parts 2 and 3); the n-gram table must be in part 2
+    // part 0 asks for nothing; the n-gram table must be in part 2 when split
     if (part && t->part != part) { snprintf(c->err, c->errsz, "tensor %s is in part %d of the model, expected part %d", name, t->part + 1, part + 1); return 0; }
     const int64_t ne[3] = {a, b, e};
     for (int i = 0; i < 4; i++) {
@@ -329,7 +329,7 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
     return 1;
 }
 
-// The supported BF16 n-gram table (Unsloth / DASLab share identical bytes after the header): see docs/models/supported-files.md.
+// The supported BF16 n-gram table: see docs/models/supported-files.md.
 static const arch_table TABLES[] = {
     {.size = 40960917696ull, .head = 0x71829e5f9456e77eull, .tail = 0xe71dcf9d4d948f3cull},
 };

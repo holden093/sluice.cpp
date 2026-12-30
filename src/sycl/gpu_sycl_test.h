@@ -64,7 +64,7 @@ int gpu_sycl_q4_forward(struct model *m, const int *tokens, int n, int n_output,
 // SLUICE_IDX_CPU=1 or a layer whose idx_k is not BF16: since Q4.10i the keys are GPU kernels), and idx_batches: the indexer layers' key batches, counted on both paths.
 typedef struct { int last_moe_rows, ple_waits, idx_waits, idx_batches; } gpu_q4_stats;
 gpu_q4_stats gpu_sycl_q4_stats(const struct model *m);
-// 1 when the SYCL matrix kernels read this weight type (check_type): Q8_0, IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K, F32, BF16.
+// 1 when the SYCL matrix kernels read this weight type (check_type): F32, BF16, XE2_Q8, XE2_Q4, XE2_Q3, XE2_Q2.
 int gpu_sycl_type_ok(uint32_t weight_type);
 // Q4.9c: why the routed experts of these weight types (gate, up, down) cannot run on the GPU, or NULL when they can (the text gpu_create dies with).
 const char *gpu_sycl_expert_refusal(uint32_t gate, uint32_t up, uint32_t down);

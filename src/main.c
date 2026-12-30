@@ -71,7 +71,7 @@ static int idle_log_on(void) {
 
 static void usage(void) {
     fprintf(stderr,
-        "usage: sluice -m model.gguf (-p TEXT | -f FILE | --tokens FILE) [options]\n"
+        "usage: sluice -m model.sluice (-p TEXT | -f FILE | --tokens FILE) [options]\n"
         "  --config FILE       read settings from FILE instead of ~/.config/sluice/config; --no-config ignores that file. The file sets defaults the flags override (docs/runbook/settings.md)\n"
         "                      (-m may be left out when the file has a 'model' key)\n"
         "  --tools off|ask|auto  the model may call read-only tools (list_dir, read_file, find_files, search) in --tui: ask = every call is approved, auto = inside the root without\n"
@@ -91,9 +91,9 @@ static void usage(void) {
         "  --no-pin            do not pin worker threads to specific CPUs\n"
         "  --cache-mib N       expert cache in MiB (default: the preset's, else the profile's 8192)\n"
         "  -P, --preset NAME   settings of a preset of the model's profile and the source of each value; the flags below override\n"
-        "                      the preset. The presets come from the model's profile; an unknown name lists them (docs/runbook/settings.md)\n"        "  --temp F            temperature, 0 for greedy (default: the model's profile and GGUF)\n"
-        "  --top-k N           (default: the model's profile and GGUF)\n"
-        "  --top-p F           (default: the model's profile and GGUF)\n"
+        "                      the preset. The presets come from the model's profile; an unknown name lists them (docs/runbook/settings.md)\n"        "  --temp F            temperature, 0 for greedy (default: the model's profile and model file)\n"
+        "  --top-k N           (default: the model's profile and model file)\n"
+        "  --top-p F           (default: the model's profile and model file)\n"
         "  --min-p F           drop tokens below F times the best token's probability, 0 is off (default: the profile)\n"
         "  --presence-penalty F  subtract F from the logit of each of the last 64 generated tokens, once per distinct token (default: the profile)\n"
         "  --think on|off      with --chat: leave the thinking block open (on) or closed and empty (off) (default: the profile)\n"

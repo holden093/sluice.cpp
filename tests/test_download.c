@@ -72,14 +72,17 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
     char err[512];
 
     assert(dl_catalog_load(real_catalog, &cat, err, sizeof(err)) == 0);
-    assert(cat.count >= 12u);
-    const dl_entry *e = dl_catalog_find(&cat, "qwen4-ud-iq4xs");
+    assert(cat.count == 4u);
+    const dl_entry *e = dl_catalog_find(&cat, "qwen4-xe2-q4-d8");
     assert(e != NULL);
-    assert(e->size == 20516282464ULL);
-    assert(strcmp(e->sha256, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c") == 0);
-    assert(e->table != NULL && strcmp(e->table, "qwen4-ud-iq4xs-table") == 0);
-    const dl_entry *q8 = dl_catalog_find(&cat, "qwen4-ggml-q8_0");
-    assert(q8 != NULL && q8->nparts == 2u);
+    assert(strcmp(e->filename, "Qwen4-35B-A3B-XE2-Q4-D8.sluice") == 0);
+    assert(e->table != NULL && strcmp(e->table, "qwen4-ple-bf16") == 0);
+    const dl_entry *q3l = dl_catalog_find(&cat, "qwen4-xe2-q3l-d8");
+    assert(q3l != NULL && q3l->table != NULL && strcmp(q3l->table, "qwen4-ple-bf16") == 0);
+    const dl_entry *q3m = dl_catalog_find(&cat, "qwen4-xe2-q3m-d4");
+    assert(q3m != NULL && q3m->table != NULL && strcmp(q3m->table, "qwen4-ple-bf16") == 0);
+    const dl_entry *tbl = dl_catalog_find(&cat, "qwen4-ple-bf16");
+    assert(tbl != NULL && tbl->kind != NULL && strcmp(tbl->kind, "table") == 0);
     dl_catalog_free(&cat);
 
     // Path traversal refusal in model and filename.

@@ -644,7 +644,7 @@ float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_k
 }
 
 // ---- the MTP head ---------------------------------------------------------------------------------------------------------------------------------------------
-// One block like a trunk layer (hyper-connection mixers, attention with an indexer and its own KV, MoE with Q5_K experts), entered with the embedding of the token and the
+// One block like a trunk layer (hyper-connection mixers, attention with an indexer and its own KV, MoE), entered with the embedding of the token and the
 // main model's residual: per stream, eh_proj(concat(rms(embedding) * enorm, rms(h of the stream) * hnorm[stream])); its own residual is the next step's h; its logits come
 // from its own head mixer (nextn.hc_head_*) and output.weight. The reference is graph_mtp in qwen4exp.cpp.
 

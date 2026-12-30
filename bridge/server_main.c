@@ -18,8 +18,8 @@
 
 static const char usage_text[] =
     "Quick start:\n"
-    "  sluice-download qwen4-ud-iq4xs\n"
-    "  sluice-server qwen4-ud-iq4xs --unix\n"
+    "  sluice-download qwen4-xe2-q4-d8\n"
+    "  sluice-server qwen4-xe2-q4-d8 --unix\n"
     "  sluice-agent\n"
     "\n"
     "usage: sluice-server [MODEL|CATALOG_NAME] [options]\n"
@@ -27,7 +27,7 @@ static const char usage_text[] =
     "Serves the model over HTTP (OpenAI and Anthropic requests). One model, one conversation slot.\n"
     "\n"
     "model and settings (as for sluice):\n"
-    "  -m, --model FILE            the GGUF model or catalog name; without it the config file's `model`\n"
+    "  -m, --model FILE            the .sluice model or catalog name; without it the config file's `model`\n"
     "      --config FILE           the config file (default ~/.config/sluice/config)\n"
     "      --no-config             ignore the config file\n"
     "  -P, --preset NAME           a preset of the model's profile\n"
@@ -187,9 +187,8 @@ static void resolve_model_and_table(engine_real_options *opt) {
         char part2[4096];
         if (split_part2_path(opt->open.model, part2, sizeof part2) && access(part2, F_OK) != 0) {
             static const char *const tables[] = {
+                "Qwen4-35B-A3B-PLE-BF16.gguf",
                 "Qwen4-35B-A3B-ngram-BF16.gguf",
-                "Qwen4-35B-A3B-engram-BF16-unsloth.gguf",
-                "Qwen4-35B-A3B-ngram-Q8_0.gguf",
             };
             char mdir[4096];
             dir_of(opt->open.model, mdir, sizeof mdir);

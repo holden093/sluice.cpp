@@ -30,8 +30,8 @@ enum { EXIT_DONE = 0, EXIT_SERVER = 1, EXIT_USAGE = 2, EXIT_CONNECTION = 3, EXIT
 
 static const char usage[] =
     "Quick start:\n"
-    "  sluice-download qwen4-ud-iq4xs\n"
-    "  sluice-server qwen4-ud-iq4xs --unix\n"
+    "  sluice-download qwen4-xe2-q4-d8\n"
+    "  sluice-server qwen4-xe2-q4-d8 --unix\n"
     "  sluice-agent\n"
     "\n"
     "usage: sluice-agent [options]                  chat on the full screen (needs a terminal)\n"

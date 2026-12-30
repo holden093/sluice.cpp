@@ -59,13 +59,17 @@ run_dl --version | grep -qE '^sluice-download [0-9]+\.[0-9]+\.[0-9]+$'
 
 # --list on real catalog
 run_dl --catalog "$real_catalog" --list > "$work/list.txt"
-grep -qF "qwen4-ud-iq4xs" "$work/list.txt"
+grep -qF "qwen4-xe2-q4-d8" "$work/list.txt"
+grep -qF "qwen4-xe2-q3l-d8" "$work/list.txt"
+grep -qF "qwen4-xe2-q3m-d4" "$work/list.txt"
+grep -qF "qwen4-ple-bf16" "$work/list.txt"
+! grep -qF "qwen4-ud-iq4xs" "$work/list.txt"
 ! grep -qF "qwen3.6-ud-iq4xs" "$work/list.txt"
 
 # --info on real catalog shows DL-layout target
-run_dl --catalog "$real_catalog" --dir "$work/out" --info qwen4-ud-iq4xs > "$work/info.txt"
-grep -qF "$work/out/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" "$work/info.txt"
-grep -qF "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c" "$work/info.txt"
+run_dl --catalog "$real_catalog" --dir "$work/out" --info qwen4-xe2-q4-d8 > "$work/info.txt"
+grep -qF "$work/out/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice" "$work/info.txt"
+grep -qF "0000000000000000000000000000000000000000000000000000000000000001" "$work/info.txt"
 
 # --no-table downloads only model file
 run_dl --catalog "$work/test.catalog" --dir "$work/out_notbl" --source "file://$work/mirror" --no-table tiny

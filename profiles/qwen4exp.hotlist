@@ -1,5 +1,5 @@
 # layers 40 experts 256
-# sluice hot list: the experts most used across code, prose, Italian, math, and 1,314-token prompts (IQ3_S + antirez); made by tools/make_hotlist.py from 10 traces
+# sluice hot list: the experts most used across code, prose, Italian, math, and 1,314-token prompts; made by tools/make_hotlist.py from 10 traces
 32 231 64
 2 112 63
 20 220 63

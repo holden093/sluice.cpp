@@ -112,7 +112,7 @@ void ec_set_slots(expert_cache *c, int n);
 // Installs a hook that rewrites the bytes of a part (0 gate, 1 up, 2 down) of one expert in the slot right after the read of that part, on the thread that read it
 // and before the read counts as finished: every acquire or prefetch wait that returns has the hooked bytes in all its slots, once per read (a slot read again for
 // another expert is hooked again, on its fresh bytes). layer is cache-local; data and bytes are the part's own bytes (the sector padding around them is not
-// passed). Used by the SYCL backend to store IQ3_S rows in a planar layout (src/sycl/kernels.cpp). The hook runs concurrently for different parts. Must be set
+// passed). Available for optional backend slot repacking hooks. The hook runs concurrently for different parts. Must be set
 // before the first read (dies otherwise); fn NULL removes it (at any time, nothing may be reading). A cache with a hook holds bytes the CPU kernels cannot read: ec_repacked says so.
 typedef void (*ec_repack_fn)(void *ctx, int layer, int part, uint8_t *data, size_t bytes);
 void ec_set_repack(expert_cache *c, ec_repack_fn fn, void *ctx);

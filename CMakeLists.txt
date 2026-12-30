@@ -618,11 +618,9 @@ set_tests_properties(memwatch PROPERTIES TIMEOUT 60)
 # Q4.8c: a separate n-gram table file (cmake/q4_8c.cmake).
 include(cmake/q4_8c.cmake)
 
-# Q4.8d: the two Q8_0 files of Qwen4 (cmake/q4_8d.cmake).
-include(cmake/q4_8d.cmake)
-
-# Q4.8e: antirez's file against its reference oracle (cmake/q4_8e.cmake).
-include(cmake/q4_8e.cmake)
+# Guard of the exempted MTP record, on synthetic dumps (no model).
+add_test(NAME mtp_exempt COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_mtp_exempt.py ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/mtp_exempt_work)
+set_tests_properties(mtp_exempt PROPERTIES TIMEOUT 600)
 
 # TD: test dump hygiene (cmake/td.cmake).
 include(cmake/td.cmake)

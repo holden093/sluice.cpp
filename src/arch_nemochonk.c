@@ -1,5 +1,5 @@
 // Architecture nemochonk (Mistral 5 Nano Preview): its GGUF keys, tensor names, schedule, and file validation.
-// Supports trunk-only, MTP-only (companion draft model), and combined GGUF files across all GSQ-RCO quantization builds and MXFP4 MTP.
+// Supports trunk-only, MTP-only (companion draft model), and combined .sluice / BF16 GGUF files.
 #include "arch.h"
 #include "model_impl.h"
 #include "util.h"

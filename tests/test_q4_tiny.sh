@@ -1,10 +1,10 @@
 #!/bin/bash
 # Q4T: sluice on the tiny Qwen4 (docs/dev/testing.md, "Qwen4 tiny") against the PyTorch oracle (transformers' Qwen4MoeTextModel, float32) and llama.cpp's own run of the same
 # file, on the CPU: four token sequences (24 tokens, 44 just past the sparse limit of 35 tokens, 280 and 700), three quantized files (routed experts Q4_K and Q8_0, and the low-bit mix of the DASLab builds: IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M, Q4.12k-b1).
-# Usage: tests/test_q4_tiny.sh <tiny dir> <build dir> [q4k|q8|iq|all] [cases]   (cases: a subset of "s24 p44 x8 x20", default all four)
+# Usage: tests/test_q4_tiny.sh <tiny dir> <build dir> [bf16|q4k|q8|iq|all] [cases]   (cases: a subset of "s24 p44 x8 x20", default all four)
 #   Q4T_ENGINE=<binary> runs that binary instead of <build dir>/sluice (LP-B12: sluice_lp with SLUICE_TEST_LP_HYBRID=full, the sparse path of the GPU forward in the loop on the OpenCL CPU device)
 #   Q4T_GPU=1 runs sluice on the GPU instead of --cpu (no MTP-head part: --dump-mtp is the CPU loop's) (a context past the tiny model's reach of 35 runs on the sparse path by default; work directory q4_tiny_gpu)
-#   <tiny dir> is the output of tools/tiny/make_tiny.sh (-DSLUICE_TEST_TINY_QWEN4=<dir>); the test skips (77) without it.
+#   <tiny dir> is the output of tools/tiny/make_tiny.sh (-DSLUICE_TEST_TINY_QWEN4=<dir>); the test skips (77) without it or without ref-<variant> noise dumps.
 # Judged with tools/ref_compare.cpp by the rule of docs/dev/testing.md ("Qwen4 reference: noise floor and thresholds"): every layer (--cut 7: the tiny model has 8), the output
 # (KL, logit cosine, top token) and the routing, each at most 2 x llama.cpp's own deviation from the oracle plus 1e-6 (factor, floor and margin are the rule's; none is changed).
 # Besides: the blocks the indexer picks against the oracle's (the share of identical sets and the mean overlap at least llama.cpp's minus 0.005, as q4_forward_8k), and the MTP head
@@ -12,17 +12,23 @@
 set -eu
 tiny=${1:-}
 build=$(cd "${2:-build}" && pwd)
-which=${3:-all}
+which=${3:-bf16}
 cases=${4:-"s24 p44 x8 x20"}
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
-if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-q4k.gguf" ]; then
+case $which in all) variants="bf16" ;; bf16|q4k|q8|iq) variants=$which ;; *) echo "bf16, q4k, q8, iq or all"; exit 2 ;; esac
+if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ]; then
     echo "no tiny Qwen4 set ($tiny; tools/tiny/make_tiny.sh makes it): skipped"
     exit 77
 fi
 tiny=$(cd "$tiny" && pwd)
+for v in $variants; do
+    if [ ! -f "$tiny/gguf/tiny-$v.gguf" ] || [ ! -d "$tiny/ref-$v" ]; then
+        echo "tiny Qwen4 variant '$v' missing gguf or llama.cpp ref-$v dumps ($tiny): skipped"
+        exit 77
+    fi
+done
 . "$here/isolate_config.sh"
-case $which in all) variants="q4k q8 iq" ;; q4k|q8|iq) variants=$which ;; *) echo "q4k, q8, iq or all"; exit 2 ;; esac
 # Q4T_GPU=1 (Q4.LP): the same runs on the GPU (no --cpu; the sparse path is the default past the reach); the work directory gets a _gpu suffix. The limits, factors and noise are the CPU's: rule 5.
 dev=(--cpu); suffix=
 if [ -n "${Q4T_GPU:-}" ]; then dev=(--stats); suffix=_gpu; fi
@@ -36,14 +42,14 @@ python3 -I - "$tiny" <<PY || { echo "q4_tiny: FAIL (first sparse position)"; exi
 import json, struct, sys
 t = sys.argv[1]
 want = json.load(open(t + "/oracle/meta.json"))["first_sparse_position"]
-b = open(t + "/oracle-q4k/p44.sel", "rb").read()
+b = open(t + "/oracle/p44.sel", "rb").read()
 pos, i = [], 0
 while i < len(b):
     layer, p, n = struct.unpack_from("<3i", b, i)
     pos.append(p)
     i += 12 + 4 * n
 assert pos and min(pos) == want, "meta says %d, the oracle first picks at %s" % (want, min(pos) if pos else None)
-assert not open(t + "/oracle-q4k/s24.sel", "rb").read(), "the 24-token sequence must have no sparse token"
+assert not open(t + "/oracle/s24.sel", "rb").read(), "the 24-token sequence must have no sparse token"
 PY
 ${CXX_REF:-g++} -O2 -std=c++17 "$repo/tools/ref_compare.cpp" -o "$work/ref_compare"
 engine=("${Q4T_ENGINE:-$build/sluice}")
@@ -62,7 +68,11 @@ for v in $variants; do
             if [ "${SLUICE_TEST_IQ_STUDY:-}" != 1 ]; then echo "q4_tiny ($v $c): skipped (a recorded study: near-tie routing flips; SLUICE_TEST_IQ_STUDY=1 runs it)"; continue; fi
             study_saved=$fail
         fi
-        ora=$tiny/oracle-$v
+        if [ "$v" = "bf16" ]; then
+            ora=$tiny/oracle
+        else
+            ora=$tiny/oracle-$v
+        fi
         ref=$tiny/ref-$v
         ngen=$(wc -w < "$ora/$c.gen.ids")
         nprompt=$(wc -w < "$ora/$c.ids")

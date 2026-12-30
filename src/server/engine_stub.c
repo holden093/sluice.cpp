@@ -808,8 +808,8 @@ void engine_get_status(engine *e, engine_status *s) {
     pthread_mutex_unlock(&e->lock);
     *s = (engine_status){
         .state = loading ? ENG_LOADING : ENG_READY,
-        .model_file = "stand-in-model.gguf",
-        .quantization = "IQ4_XS",
+        .model_file = "stand-in-model.sluice",
+        .quantization = "XE2_Q4",
         .context_used = used,
         .context_limit = e->opt.context ? e->opt.context : 32768,
         .context_configured = e->opt.context ? e->opt.context : 32768,

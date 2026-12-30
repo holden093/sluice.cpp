@@ -1,5 +1,5 @@
 // The n-gram (PLE) table of qwen4exp: the hash from a token and its two predecessors to rows of the table, and the reader of those rows. The table is one tensor
-// (IQ4_NL, 160,003,584 rows of 72 bytes) alone in part 2 of the model; a token needs 16 rows scattered over it, so the reader is made for random 4 KiB reads: its own
+// (BF16, 160,003,584 rows of 256 bytes) in a separate table file or part 2; a token needs 16 rows scattered over it, so the reader is made for random 4 KiB reads: its own
 // file descriptor opened O_DIRECT (no mmap, nothing in the page cache), reads aligned to 4 KiB, rows deduplicated within a batch, a small row cache, and the
 // reads spread over the thread pool.
 #pragma once

@@ -1,165 +1,64 @@
 # Pinned model catalog for sluice-download.
-# Every filename, revision, byte size, and SHA-256 matches docs/models/supported-files.md.
 # Files download into <dir>/<model>/<filename> with original publisher filenames preserved.
+#
+# TODO: replace with final published HF repo/revision/remote_path/size/sha256 for every entry below
+# once the .sluice v1 and BF16 PLE table artifacts are uploaded to Hugging Face.
 
-[entry qwen4-ud-iq4xs]
+# TODO: replace with final published HF repo/revision/remote_path/size/sha256
+[entry qwen4-xe2-q4-d8]
 model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
-repo = unsloth/Qwen4-35B-A3B-GGUF
-revision = d49b0dd6
-remote_path = UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
-size = 20516282464
-sha256 = 513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c
+filename = Qwen4-35B-A3B-XE2-Q4-D8.sluice
+repo = TODO-owner/Qwen4-35B-A3B-XE2-SLUICE
+revision = 00000000
+remote_path = Qwen4-35B-A3B-XE2-Q4-D8.sluice
+size = 1
+sha256 = 0000000000000000000000000000000000000000000000000000000000000001
 profile = qwen4exp
 runs_on = gpu-cpu
 kind = model
-table = qwen4-ud-iq4xs-table
-notes = Recommended start. Pairs with part 2 IQ4_NL n-gram table.
+table = qwen4-ple-bf16
+notes = .sluice v1 XE2_Q4 dense + XE2_Q4 routed experts (depth-8). Pairs with BF16 n-gram table.
 
-[entry qwen4-ud-iq4xs-table]
+# TODO: replace with final published HF repo/revision/remote_path/size/sha256
+[entry qwen4-xe2-q3l-d8]
 model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
-repo = unsloth/Qwen4-35B-A3B-GGUF
-revision = 3260a77d
-remote_path = UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
-size = 11520258240
-sha256 = 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+filename = Qwen4-35B-A3B-XE2-Q3_L-D8.sluice
+repo = TODO-owner/Qwen4-35B-A3B-XE2-SLUICE
+revision = 00000000
+remote_path = Qwen4-35B-A3B-XE2-Q3_L-D8.sluice
+size = 1
+sha256 = 0000000000000000000000000000000000000000000000000000000000000002
 profile = qwen4exp
 runs_on = gpu-cpu
-kind = table
-notes = IQ4_NL n-gram table (part 2 of Unsloth UD-IQ4_XS).
+kind = model
+table = qwen4-ple-bf16
+notes = .sluice v1 XE2_Q3_L (depth-8). Pairs with BF16 n-gram table.
 
-[entry qwen4-engram-bf16-unsloth]
+# TODO: replace with final published HF repo/revision/remote_path/size/sha256
+[entry qwen4-xe2-q3m-d4]
 model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-engram-BF16-unsloth.gguf
-repo = unsloth/Qwen4-35B-A3B-GGUF
-revision = 3260a77d
-remote_path = engram/Qwen4-35B-A3B-engram-BF16.gguf_file
+filename = Qwen4-35B-A3B-XE2-Q3_M-D4.sluice
+repo = TODO-owner/Qwen4-35B-A3B-XE2-SLUICE
+revision = 00000000
+remote_path = Qwen4-35B-A3B-XE2-Q3_M-D4.sluice
+size = 1
+sha256 = 0000000000000000000000000000000000000000000000000000000000000003
+profile = qwen4exp
+runs_on = gpu-cpu
+kind = model
+table = qwen4-ple-bf16
+notes = .sluice v1 XE2_Q3_M (depth-4). Pairs with BF16 n-gram table.
+
+# TODO: replace with final published HF repo/revision/remote_path/size/sha256
+[entry qwen4-ple-bf16]
+model = qwen4-35b-a3b
+filename = Qwen4-35B-A3B-PLE-BF16.gguf
+repo = TODO-owner/Qwen4-35B-A3B-XE2-SLUICE
+revision = 00000000
+remote_path = Qwen4-35B-A3B-PLE-BF16.gguf
 size = 40960917696
-sha256 = a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f
+sha256 = 0000000000000000000000000000000000000000000000000000000000000004
 profile = qwen4exp
 runs_on = gpu-cpu
 kind = table
-notes = Unsloth BF16 n-gram table. Pass with --ngram-table.
-
-[entry qwen4-antirez-q4k-bf16]
-model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
-repo = antirez/qwen4-35b-a3b-gguf
-revision = 8afcea34
-remote_path = Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
-size = 65350746112
-sha256 = 53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3
-profile = qwen4exp
-runs_on = gpu-cpu
-kind = model
-notes = Single file with built-in BF16 n-gram table.
-
-[entry qwen4-daslab-iq3s]
-model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
-repo = ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF
-revision = 5ad37d06
-remote_path = Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
-size = 16613949728
-sha256 = 4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6
-profile = qwen4exp
-runs_on = gpu-cpu
-kind = model
-table = qwen4-daslab-ngram-bf16
-notes = No built-in table. Pass paired table with --ngram-table.
-
-[entry qwen4-daslab-iq3xxs]
-model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-repo = ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF
-revision = 5ad37d06
-remote_path = Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-size = 15537914144
-sha256 = 6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033
-profile = qwen4exp
-runs_on = gpu-cpu
-kind = model
-table = qwen4-daslab-ngram-bf16
-notes = Known rare GPU fault (device loss). Pass paired table with --ngram-table.
-
-[entry qwen4-daslab-ngram-bf16]
-model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-ngram-BF16.gguf
-repo = ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF
-revision = 5ad37d06
-remote_path = ngram/Qwen4-35B-A3B-ngram-BF16.gguf
-size = 40960917696
-sha256 = 7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49
-profile = qwen4exp
-runs_on = gpu-cpu
-kind = table
-notes = DASLab BF16 n-gram table. Pass with --ngram-table.
-
-[entry qwen4-daslab-ngram-q8_0]
-model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-ngram-Q8_0.gguf
-repo = ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF
-revision = 5ad37d06
-remote_path = ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf
-size = 21760487616
-sha256 = 537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e
-profile = qwen4exp
-runs_on = cpu-only
-kind = table
-notes = Smaller Q8_0 n-gram table tested on CPU. Rows decode on CPU in both modes.
-
-[entry qwen4-ud-q8kxl]
-model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
-repo = unsloth/Qwen4-35B-A3B-GGUF
-revision = 3260a77d
-remote_path = UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
-size = 40530169952
-sha256 = 30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8
-profile = qwen4exp
-runs_on = cpu-only
-kind = model
-table = qwen4-engram-bf16-unsloth
-notes = CPU only. Pass Unsloth BF16 table with --ngram-table.
-
-[entry qwen4-ggml-q8_0]
-model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-repo = ggml-org/Qwen4-35B-A3B-GGUF
-revision = 3491e7cd
-remote_path = Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-size = 10948032
-sha256 = b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97
-profile = qwen4exp
-runs_on = cpu-only
-kind = model
-part = qwen4-ggml-q8_0-part2
-part = qwen4-ggml-q8_0-part3
-notes = CPU only. Quality baseline with no drafting head; table is inside part 2.
-
-[entry qwen4-ggml-q8_0-part2]
-model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf
-repo = ggml-org/Qwen4-35B-A3B-GGUF
-revision = 3491e7cd
-remote_path = Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf
-size = 42619392576
-sha256 = 3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7
-profile = qwen4exp
-runs_on = cpu-only
-kind = part
-notes = Part 2 of ggml-org Q8_0 (contains weights and IQ4_NL n-gram table).
-
-[entry qwen4-ggml-q8_0-part3]
-model = qwen4-35b-a3b
-filename = Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf
-repo = ggml-org/Qwen4-35B-A3B-GGUF
-revision = 3491e7cd
-remote_path = Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf
-size = 6373625248
-sha256 = 1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d
-profile = qwen4exp
-runs_on = cpu-only
-kind = part
-notes = Part 3 of ggml-org Q8_0.
+notes = BF16 n-gram (PLE) table. Pass with --ngram-table.
