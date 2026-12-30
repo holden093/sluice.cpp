@@ -128,14 +128,13 @@ template <uint32_t T> inline Sub decode(const uint8_t *row, uint32_t sb, const u
     if constexpr (LOWIQ<T>) { // Q4.12k-b1 (hook 3)
         r = decode_lowiq<T>(row, sb, grid);
     } else if constexpr (T == T_MXFP4) {
-        static constexpr int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
         const uint8_t *mb = row + static_cast<size_t>(sb) * 17;
         for (uint32_t i = 0; i < 4; i++) {
             uint32_t lo = 0, hi = 0;
             for (uint32_t k = 0; k < 4; k++) {
                 const uint8_t q = mb[1 + i * 4 + k];
-                lo |= (static_cast<uint32_t>(static_cast<uint8_t>(kv[q & 0x0fu]))) << (8 * k);
-                hi |= (static_cast<uint32_t>(static_cast<uint8_t>(kv[q >> 4]))) << (8 * k);
+                lo |= (static_cast<uint32_t>(static_cast<uint8_t>(qd_mxfp4_val(q & 0x0fu)))) << (8 * k);
+                hi |= (static_cast<uint32_t>(static_cast<uint8_t>(qd_mxfp4_val(q >> 4)))) << (8 * k);
             }
             r.w[i] = lo;
             r.w[4 + i] = hi;

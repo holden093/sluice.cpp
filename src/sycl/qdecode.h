@@ -281,14 +281,20 @@ QD_FN float qd_e8m0_half(uint8_t x) {
     return f;
 }
 
+// E2M1 nibble -> doubled signed value {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}.
+// Inline 32-bit nibble LUT (no device-global constant array, avoiding global_base injection across kernels.cpp).
+QD_FN int8_t qd_mxfp4_val(uint32_t n) {
+    const int32_t v = (int32_t)((0xc8643210u >> ((n & 7u) * 4u)) & 0xfu);
+    return (int8_t)((n & 8u) ? -v : v);
+}
+
 // MXFP4: 8 consecutive 17-byte blocks (e (1) + qs[16] split-half nibbles) per 256-weight super-block.
 QD_FN void qd_decode_mxfp4(const uint8_t *b, int s, const qd_tables *t, qd_sub *o) {
     (void)t;
-    static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     const uint8_t *mb = b + 17 * s;
     for (int j = 0; j < 16; j++) {
-        o->q[j] = kv[mb[1 + j] & 0x0fu];
-        o->q[j + 16] = kv[mb[1 + j] >> 4];
+        o->q[j] = qd_mxfp4_val(mb[1 + j] & 0x0fu);
+        o->q[j + 16] = qd_mxfp4_val(mb[1 + j] >> 4);
     }
     o->isc[0] = o->isc[1] = 1;
     o->dscale = qd_e8m0_half(mb[0]);
