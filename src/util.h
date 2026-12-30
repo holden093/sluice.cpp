@@ -26,4 +26,5 @@ void unmap_shared(void *p, size_t n);
 
 void read_full(int fd, void *buf, size_t n, uint64_t off);
 double now_sec(void);
+int load_timing_on(void);
 uint32_t crc32c(const void *data, size_t n);

@@ -380,6 +380,11 @@ int model_file_can_draft(const gguf *g) {
 }
 
 model *model_load(const char *path, const gguf *g, const model_params *p) {
+    const int lt = load_timing_on();
+    const double lt_total0 = lt ? now_sec() : 0.0;
+    double lt_t0 = 0.0, lt_dense = 0.0, lt_mtp_map = 0.0, lt_mtp_read = 0.0;
+    (void)lt_t0; (void)lt_dense; (void)lt_mtp_map; (void)lt_mtp_read;
+#define LT_PRINT(stage, dt) fprintf(stderr, "load_timing: %s %.1f ms\n", (stage), (dt) * 1000.0)
     if (p->draft_max > MODEL_MAX_DRAFT) die("draft_max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", p->draft_max, MODEL_MAX_DRAFT);
     // The architecture first: an unknown one is refused before anything is allocated.
     char arch_err[256];
@@ -437,6 +442,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 #ifdef SLUICE_SYCL
     // With a SYCL device, fixed regions are imported into Level Zero and the expert caches are pieces: locked
     // anonymous mappings imported once (map_shared); without one this is the plain map_locked behavior.
+    if (lt) lt_t0 = now_sec();
     if (sy_available()) {
         const char *pk = getenv("SLUICE_TEST_PIECE_KIB"); // test switch: pieces of N KiB (not 64 MiB), so that a tiny model's cache has several
         ec_use_shared_pieces(1, pk ? (size_t)strtoul(pk, NULL, 10) << 10 : 0);
@@ -444,6 +450,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         fprintf(stderr, "note: no SYCL device (%s), using plain memory\n", sy_error());
         ec_use_shared_pieces(0, 0);
     }
+    if (lt) LT_PRINT("sy_available", now_sec() - lt_t0);
 #endif
     model *m = xcalloc(1, sizeof *m);
     m->arch = arch;
@@ -613,13 +620,16 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             }
         }
         m->res_cap = (resident_bound(m->arch, g, extra_res) + 4095) & ~(size_t)4095;
+        if (lt) lt_t0 = now_sec();
         m->res = map_shared(m->res_cap);
+        if (lt) LT_PRINT("res_map", now_sec() - lt_t0);
     }
     expert_layer_spec *specs = xcalloc((size_t)m->n_load, sizeof *specs);
 #define F32(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), l->field = load_f32(m, g, buf))
 #define MAT(field, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, g, buf, &l->field))
 #define MAT_INTO(var, t) (arch_tensor_name(m->arch, buf, sizeof buf, il, t), load_matrix(m, g, buf, &(var)))
 
+    if (lt) lt_t0 = now_sec();
     if (m->nc.enabled) {
         model_nc_load_layers(m, g, &ap, specs);
     } else for (int il = 0; il < m->n_load; il++) {
@@ -733,23 +743,32 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             l->expert_bytes_gate = specs[il].gate_bytes;
             l->expert_bytes_up = specs[il].up_bytes;
             l->expert_bytes_down = specs[il].down_bytes;
+            const double t_mm = lt ? now_sec() : 0.0;
             l->mem_gate = map_shared(g_e->size);
             l->mem_up = map_shared(u_e->size);
             l->mem_down = map_shared(d_e->size);
             l->mem_bytes[0] = g_e->size;
             l->mem_bytes[1] = u_e->size;
             l->mem_bytes[2] = d_e->size;
+            const double t_mr = lt ? now_sec() : 0.0;
             read_full(m->part_fd[g_e->part], l->mem_gate, g_e->size, g_e->offset);
             read_full(m->part_fd[u_e->part], l->mem_up, u_e->size, u_e->offset);
             read_full(m->part_fd[d_e->part], l->mem_down, d_e->size, d_e->offset);
+            if (lt) {
+                const double t_me = now_sec();
+                lt_mtp_map += t_mr - t_mm;
+                lt_mtp_read += t_me - t_mr;
+            }
             m->resident += g_e->size + u_e->size + d_e->size;
         }
     }
+    if (lt) lt_dense += (now_sec() - lt_t0) - lt_mtp_map - lt_mtp_read;
 #undef F32
 #undef MAT
 #undef MAT_INTO
 
     // The state of every slot, by the kind's descriptor (src/state.c).
+    if (lt) lt_t0 = now_sec();
     for (int i = 0; i <= m->n_slots; i++) {
         slot_state *st = &m->slots[i];
         if (st->kind < 0) continue;
@@ -757,7 +776,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         ops->alloc(m, st);
         m->n_recurrent += ops->recurrent;
     }
+    if (lt) LT_PRINT("state_kv_map", now_sec() - lt_t0);
 
+    if (lt) lt_t0 = now_sec();
     if (m->hc) {
         m->out_hc_norm = load_f32(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_NORM));
         load_matrix(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUT_HC_DOWN), &m->out_hc_down);
@@ -779,20 +800,35 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         m->ple_type = tab->type;
         m->ple_rd = ple_reader_open(gguf_part_path(g, tab->part), tab->offset, row, (uint64_t)tab->ne[1], p->n_threads, 16384, 1);
     }
+    if (lt) {
+        lt_dense += now_sec() - lt_t0;
+        LT_PRINT("dense_read", lt_dense);
+        if (lt_mtp_map > 0.0 || lt_mtp_read > 0.0) {
+            LT_PRINT("mtp_experts_map", lt_mtp_map);
+            LT_PRINT("mtp_experts_read", lt_mtp_read);
+        }
+    }
 
+    if (lt) lt_t0 = now_sec();
     create_caches(m, g, path, p->expert_cache_bytes, specs);
+    if (lt) LT_PRINT("ec_create", now_sec() - lt_t0);
 #ifdef SLUICE_SYCL
     // Start small (E5.4): the cache is released from the start, its regrow is begun by the caller; a fixed cache then makes only the pieces of the small size now.
     if (p->start_cache_bytes && sy_available()) {
+        if (lt) lt_t0 = now_sec();
         for (int i = 0; i < m->n_caches; i++) {
             const expert_stats s = ec_stats(m->caches[i]);
             m->released |= ec_start_small(m->caches[i], pool_slots(m, i, p->start_cache_bytes, s.slot_bytes));
         }
         m->starting = m->released;
+        if (lt) LT_PRINT("ec_start_small", now_sec() - lt_t0);
     }
     // A fixed cache (no governor) imports all its pieces now, so no import stalls the GPU during a prompt; with the governor they grow lazily.
-    if (p->fixed_cache && sy_available())
+    if (p->fixed_cache && sy_available()) {
+        if (lt) lt_t0 = now_sec();
         for (int i = 0; i < m->n_caches; i++) ec_preallocate(m->caches[i]);
+        if (lt) LT_PRINT("ec_preallocate", now_sec() - lt_t0);
+    }
 #endif
     m->expert_counts = xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint32_t));
     m->head_used = xcalloc((size_t)m->n_expert, 1);
@@ -815,9 +851,19 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * (size_t)attn_group_padded(m) * sizeof(float));
     m->draft_max = p->draft_max;
     m->dump_attn = p->dump_attn;
-    if (p->gpu) m->gpu = gpu_create(m);
+    if (p->gpu) {
+        if (lt) lt_t0 = now_sec();
+        m->gpu = gpu_create(m);
+        if (lt) LT_PRINT("gpu_create", now_sec() - lt_t0);
+    }
     // Rollback points for the verify decodes (--draft-max is at most 62), allocated (and imported into the GPU) once now, never during a GPU decode.
-    if (m->gpu && m->gpu_rollback && p->mtp && p->draft_max > 0) ensure_snapshots(m, p->draft_max);
+    if (m->gpu && m->gpu_rollback && p->mtp && p->draft_max > 0) {
+        if (lt) lt_t0 = now_sec();
+        ensure_snapshots(m, p->draft_max);
+        if (lt) LT_PRINT("snapshots", now_sec() - lt_t0);
+    }
+    if (lt) LT_PRINT("total", now_sec() - lt_total0);
+#undef LT_PRINT
     return m;
 }
 
@@ -1063,6 +1109,7 @@ static int gov_log(void) {
     return on;
 }
 static double regrow_t0;
+static double initial_regrow_t0;
 static double rel_map0, rel_imp0; // the piece times at the release: a regrow reports what it made since
 static unsigned long long rel_n0;
 
@@ -1098,7 +1145,9 @@ void model_set_regrow_hooks(model *m, size_t (*cap)(void *ctx), void (*done)(voi
 void model_regrow_start_to(model *m, size_t max_bytes) {
     if (!m->released || m->regrowing) return; // already under way: the clock and the begin are not repeated
     if (!max_bytes && m->regrow_cap) max_bytes = m->regrow_cap(m->regrow_ctx); // the governor's budget, whoever starts the regrow (a key, a turn, a decode)
+    const int lt = load_timing_on() && m->starting;
     regrow_t0 = now_sec();
+    if (lt) initial_regrow_t0 = regrow_t0;
     for (int i = 0; i < m->n_caches; i++) {
         int cap = 0;
         if (max_bytes) {
@@ -1114,6 +1163,7 @@ void model_regrow_start_to(model *m, size_t max_bytes) {
         }
     }
     m->regrowing = 1;
+    if (lt) fprintf(stderr, "load_timing: regrow_start %.1f ms\n", (now_sec() - initial_regrow_t0) * 1000.0);
     if (idle_log()) {
         if (max_bytes) fprintf(stderr, "idle: regrow to at most %.0f MiB started\n", (double)max_bytes / (1 << 20));
         else fprintf(stderr, "idle: regrow to the size before the release started\n");
@@ -1125,8 +1175,16 @@ void model_regrow_start(model *m) { model_regrow_start_to(m, 0); }
 void model_regrow_wait(model *m) {
     if (!m->released) return;
     if (!m->regrowing) model_regrow_start(m); // released and not begun (a decode or a turn comes first): begin it now
+    const int lt = load_timing_on() && m->starting;
     const double t_w = now_sec();
     for (int i = 0; i < m->n_caches; i++) ec_regrow_wait(m->caches[i]);
+    if (lt) {
+        const double t_end = now_sec();
+        fprintf(stderr, "load_timing: regrow_wait %.1f ms (total %.1f ms since regrow_start)\n",
+                (t_end - t_w) * 1000.0,
+                (t_end - (initial_regrow_t0 > 0 ? initial_regrow_t0 : t_w)) * 1000.0);
+        initial_regrow_t0 = 0;
+    }
     if (idle_log()) fprintf(stderr, "idle: regrow ready %.3f s after it started (waited %.3f s)\n", now_sec() - (regrow_t0 > 0 ? regrow_t0 : t_w), now_sec() - t_w);
     if (idle_log()) {
         double ms, is;

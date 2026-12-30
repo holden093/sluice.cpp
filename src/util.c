@@ -109,6 +109,15 @@ double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+int load_timing_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("SLUICE_LOAD_TIMING");
+        on = (v && *v && atoi(v) != 0) ? 1 : 0;
+    }
+    return on;
+}
+
 uint32_t crc32c(const void *data, size_t n) {
     const unsigned char *p = data;
     uint64_t c = 0xFFFFFFFFu;

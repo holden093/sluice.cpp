@@ -1698,11 +1698,15 @@ static gpu *create_impl(model *m) {
     g->sc = gpu_sycl_scratch_new(m);
     check_matrix(&m->output, "output");
 
+    const int lt = load_timing_on();
+    double lt_t0 = 0.0;
     Acts o = {};
     size_t off[96];
     int k = 0;
     g->act_bytes = act_layout(m, FS, off);
+    if (lt) lt_t0 = now_sec();
     g->act = (uint8_t *)map_shared(g->act_bytes);
+    if (lt) fprintf(stderr, "load_timing: gpu_act_map %.1f ms\n", (now_sec() - lt_t0) * 1000.0);
     k = 0;
 #define P(field, T) o.field = (T *)(g->act + off[k++])
     P(cur, float); P(sa, float); P(norm, float); P(attn, float); P(post, float);
@@ -1762,7 +1766,9 @@ static gpu *create_impl(model *m) {
             const size_t budget = (size_t)(mb ? atoi(mb) : 32) << 20;
             const int cap = ck ? atoi(ck) : 1024;
             if (budget < 4096 || cap < 1) die("SLUICE_LP_SCORE_MB / SLUICE_LP_CHUNK must be positive");
+            if (lt) lt_t0 = now_sec();
             g->lp = lp_scratch_new(m->idx_top_blocks, m->idx_compress, m->n_ctx / m->idx_compress + 1, budget, cap, map_shared, unmap_shared, m->n_head_kv);
+            if (lt) fprintf(stderr, "load_timing: gpu_lp_scratch %.1f ms\n", (now_sec() - lt_t0) * 1000.0);
             if (getenv("SLUICE_TEST_DUMP_IDX")) g->lp_dump_idx = fopen(getenv("SLUICE_TEST_DUMP_IDX"), "wb");
             if (getenv("SLUICE_TEST_DUMP_IDX_SCORES")) g->lp_dump_scores = fopen(getenv("SLUICE_TEST_DUMP_IDX_SCORES"), "wb");
             fprintf(stderr, "gpu         sparse attention on the device (a context past %d tokens): selection and list-attention scratch %.1f MiB, %d tokens a chunk at most\n", (int)(m->idx_compress * m->idx_top_blocks + m->idx_compress - 1), (double)lp_scratch_bytes(g->lp) / (1 << 20), cap);
@@ -1784,7 +1790,9 @@ static gpu *create_impl(model *m) {
         const size_t wsb = sk_nc_attn_ws_bytes(m->n_ubatch, max_len);
         const size_t o_ws = act_take(&at, wsb);
         g->nc_dsa_bytes = (at + 4095) & ~(size_t)4095;
+        if (lt) lt_t0 = now_sec();
         g->nc_dsa = (uint8_t *)map_shared(g->nc_dsa_bytes);
+        if (lt) fprintf(stderr, "load_timing: gpu_nc_dsa %.1f ms\n", (now_sec() - lt_t0) * 1000.0);
         g->nc_scores = (float *)(g->nc_dsa + o_sc);
         g->nc_cells = (int *)(g->nc_dsa + o_cl);
         g->nc_cnt = (int *)(g->nc_dsa + o_cn);
