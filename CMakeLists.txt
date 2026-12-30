@@ -157,7 +157,7 @@ endif()
 
 set(SLUICE_SOURCES
     src/util.c src/gguf.c src/sluice_fmt.c src/lora.c src/arch.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_xe2.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
-    src/pool.c src/expert_cache.c src/state.c src/model.c src/model_nemochonk.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c)
+    src/pool.c src/expert_cache.c src/state.c src/model.c src/model_nemochonk.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/term.c src/chat.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c)
 set(SLUICE_LIBS m pthread)
 
 add_library(sluice_yyjson STATIC third_party/yyjson/yyjson.c)
@@ -240,9 +240,9 @@ set_source_files_properties(src/main.c PROPERTIES COMPILE_OPTIONS "-Werror=forma
 # What --version prints, for every target built from these files (sluice-agent's main file: cmake/agent.cmake).
 set_source_files_properties(src/main.c bridge/server_main.c PROPERTIES COMPILE_DEFINITIONS SLUICE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(sluice PRIVATE sluicecore)
-# The binary keeps the oneAPI library directories it was linked with (CMAKE_BUILD_RPATH) as its RPATH once installed.
+# The binary keeps the oneAPI library directories it was linked with (CMAKE_BUILD_RPATH) as its RPATH.
+# sluice is an internal benchmark/test binary and is not installed (shipped binaries are sluice-server, sluice-agent, sluice-cli, sluice-download).
 set_target_properties(sluice PROPERTIES INSTALL_RPATH "${CMAKE_BUILD_RPATH}")
-install(TARGETS sluice RUNTIME DESTINATION bin)
 # The licence of sluice and the notices of the code in third_party/. Every installed file is listed in tools/package_files.txt.
 install(FILES LICENSE CHANGELOG.md DESTINATION share/doc/sluice)
 install(FILES third_party/yyjson/LICENSE DESTINATION share/doc/sluice/licenses RENAME yyjson-LICENSE)
@@ -385,8 +385,6 @@ target_compile_options(test_governor_script PRIVATE -UNDEBUG)
 target_link_libraries(test_governor_script PRIVATE sluicecore)
 # E5.6: the offline cache study (tools/sim_hot.py) on a synthetic trace; needs python3, no model.
 add_test(NAME sim_hot COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/test_sim_hot.py)
-# E5.7: the pty tests' wait-until-stable helper (tests/pty_drive.py wait_stable) on a fake value; no model.
-add_test(NAME pty_helper COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/pty_drive.py helper_selftest x x ${CMAKE_BINARY_DIR})
 # E5.6: the hot-list preload on a synthetic model (order, free slots only, chunks, cancel, a step inside a decode dies). No model.
 add_executable(test_preload tests/test_preload.c)
 target_compile_options(test_preload PRIVATE -UNDEBUG)
@@ -457,20 +455,6 @@ if(SLUICE_TEST_MODEL)
     add_test(NAME draft62 COMMAND ${CMAKE_SOURCE_DIR}/tests/test_draft62.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     add_test(NAME cli
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_cli.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
-    # The interactive mode (-i), piped and under a pseudo-terminal (needs python3). HEAD_SLUICE/HEAD_PROFILE_DIR in the environment add the byte comparison with an older binary.
-    add_test(NAME interactive
-             COMMAND ${CMAKE_SOURCE_DIR}/tests/test_interactive.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
-    # Tool calling with the model (piped -i): the prompt with tools off, approval without a terminal, the call limit, one end-to-end task.
-    add_test(NAME tools_model
-             COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tools_model.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
-    # A -DSLUICE_SANITIZE build: -i sessions (cycles, Ctrl-C hooks, drafting, tools) under LeakSanitizer.
-    if(SLUICE_SANITIZE)
-        add_test(NAME leaks COMMAND ${CMAKE_SOURCE_DIR}/tests/test_leaks.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
-        set_tests_properties(leaks PROPERTIES RESOURCE_LOCK model)
-    endif()
-    # The full-screen interface (--tui) under a pseudo-terminal (needs python3).
-    add_test(NAME tui
-             COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tui.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     # E5.3: the governor in a real run on scripted readings (SLUICE_TEST_GOV_SCRIPT): shrinks under scripted pressure, not under calm, same text.
     add_test(NAME governor_model
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_governor_model.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
@@ -483,15 +467,8 @@ if(SLUICE_TEST_MODEL)
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_route_pred.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
     add_test(NAME mem_report
              COMMAND ${CMAKE_SOURCE_DIR}/tests/test_mem_report.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
-    # E5.0: SYCL errors (injected OUT_OF_RESOURCES, DEVICE_LOST, asynchronous) end the run with one clear error, by return, the terminal restored.
+    # E5.0: SYCL errors (injected OUT_OF_RESOURCES, DEVICE_LOST, asynchronous) end the run with one clear error, by return.
     if(SLUICE_SYCL)
-        # E5.2: idle release of the expert cache: VmLck (the kernel's count of the locked pieces) drops, regrows at the first key, the answer is identical; --tui
-        # under a pty and the -i test path. SYCL only: a CPU-only build's plain cache keeps its range locked (VmLck counts it whole) and gives back only RSS.
-        add_test(NAME idle_pty
-                 COMMAND ${CMAKE_SOURCE_DIR}/tests/test_idle_pty.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
-        # E5.4: background growth (start small): VmLck, held growth, no import inside a forward, identical answers; the governor's budget caps it.
-        add_test(NAME grow_pty
-                 COMMAND ${CMAKE_SOURCE_DIR}/tests/test_grow_pty.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
         # E5.5 round 2: the governor honours the cgroup limit (a 12 GiB systemd scope, five turns, no OOM kill).
         add_test(NAME governor_cgroup
                  COMMAND ${CMAKE_SOURCE_DIR}/tests/test_governor_cgroup.sh ${SLUICE_TEST_MODEL} ${CMAKE_BINARY_DIR})
@@ -501,14 +478,11 @@ if(SLUICE_TEST_MODEL)
     endif()
 endif()
 
-# The full-screen interface (--tui): the refusals need no model (python3 for the TERM=dumb pseudo-terminal case).
 # The tool-calling module (parser, tool list, the four tools and their scope rules): no model needed.
 add_executable(test_tools tests/test_tools.c)
 target_compile_options(test_tools PRIVATE -UNDEBUG)
 target_link_libraries(test_tools PRIVATE sluicecore)
 add_test(NAME tools COMMAND test_tools ${CMAKE_SOURCE_DIR}/profiles/qwen4exp.profile ${CMAKE_BINARY_DIR}/test_tools_work)
-
-add_test(NAME tui_refuse COMMAND ${CMAKE_SOURCE_DIR}/tests/test_tui.sh --fast ${CMAKE_BINARY_DIR})
 
 # Y0: the SYCL memory layer (fixed regions, expert cache pieces). The test skips (77) with no Level Zero GPU.
 if(SLUICE_SYCL)
@@ -588,7 +562,7 @@ endif()
 # Tests that load the model or hold GiBs of memory (peak RSS 4-17 GiB each, measured in Y6 round 5, docs/runbook/tests.md) share
 # one lock, so `ctest -j` never runs two of them at the same time (four together were OOM-killed on the 32 GiB machine). The light
 # tests (names, cmake_config, gpu_present, expert_cache, sampler, governor, kernels, io_probe) still run in parallel.
-foreach(t reference reference_gpu rollback prompt_cache config cli interactive tools_model tui sycl_fail mem_report route_pred threads_default idle_pty grow_pty governor_model governor_cgroup draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
+foreach(t reference reference_gpu rollback prompt_cache config cli sycl_fail mem_report route_pred threads_default governor_model governor_cgroup draft62 draft_limit sycl_mem sycl_kernels sycl_gpu)
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES RESOURCE_LOCK model)
     endif()

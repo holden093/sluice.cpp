@@ -21,9 +21,6 @@ cases = [
     ("dump-mtp", mtp, ["--cpu"], ONE + ["--dump-mtp", work + "/mtp.bin"], None, {"mtp": 1}),
     ("mem-target", q4, ["--cpu"], ONE + ["--mem-target-gib", "1"], None, {"fixed_cache": 0, "expert_cache_bytes": 1 << 30}),
     ("gpu-default", q4, [], ONE, None, {"gpu": 1}),
-    ("interactive", q4, [], [], "/quit\n", {"gpu": 1, "start_cache_bytes": 1}),
-    ("interactive-floor", q4, [], ["--idle-floor-mib", "5"], "/quit\n", {"gpu": 1, "start_cache_bytes": 5 << 20}),
-    ("interactive-no-grow", q4, [], ["--grow-background", "off"], "/quit\n", {"gpu": 1}),
     ("no-pin", q4, ["--cpu"], ONE + ["--no-pin"], None, {"no_pin": 1}),
     ("cpus-list", q4, ["--cpu"], ONE + ["--cpus", "0-1"], None, {"cpus_set": 1, "n_cpus": 2}),
 ]
@@ -36,9 +33,6 @@ for name, model, device, extra, stdin, differs in cases:
         os.remove(out)
     env = dict(os.environ, SLUICE_TEST_MODEL_PARAMS=out, XDG_CONFIG_HOME=work + "/config")
     args = ["-m", model, "--no-config", "-c", "512", "-b", "16", "-t", "2", "--cache-mib", "64"] + device + extra
-    if stdin is not None:
-        args.append("-i")
-        env["SLUICE_TEST_REPL"] = "1"
     p = subprocess.run(L + [sluice] + args, input=(stdin or "").encode(), capture_output=True, env=env, timeout=900)
     # A GPU case on a machine with a GPU: the backend refuses the synthetic model (2 experts a token) after the parameters were written, which is all this test reads.
     refused = "gpu" in differs and b"the GPU backend cannot run this model" in p.stderr

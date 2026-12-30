@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A turn that reaches the GPU's dense attention limit stops cleanly when the sparse selection is off (SLUICE_GPU_SPARSE=0), and by default the limit is the context (docs/dev/testing.md, "gpu_reach").
 
-usage: test_reach_gpu.py SLUICE_CPUDEV SERVER_CPUDEV TINY_GGUF WORKDIR [case ...]   (cases: oneshot chat server status)
+usage: test_reach_gpu.py SLUICE_CPUDEV SERVER_CPUDEV TINY_GGUF WORKDIR [case ...]   (cases: oneshot server status)
 
 The programs run the GPU backend on the OpenCL CPU device (cmake/gpu_reach.cmake). The tiny Qwen4 has indexer_budget 32 and compress ratio 4, so the GPU attends at most
 32 + 4 - 1 = 35 tokens of context (2,051 for the real model). Since the long-prompt step (LP-B3) the sparse path is on by default for a context past that reach, so the stop is the behaviour of
@@ -20,7 +20,7 @@ WHY = "at most %d tokens" % REACH
 CTX = "256"
 
 cli, server_bin, model, work = sys.argv[1:5]
-cases = sys.argv[5:] or ["oneshot", "chat", "server", "status"]
+cases = sys.argv[5:] or ["oneshot", "server", "status"]
 os.makedirs(work + "/xdg", exist_ok=True)
 launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 env = dict(os.environ, XDG_CONFIG_HOME=work + "/xdg", ONEAPI_DEVICE_SELECTOR="opencl:cpu", SYCL_CACHE_PERSISTENT="1", SYCL_CACHE_DIR=work + "/sycl-cache", SLUICE_GPU_SPARSE="0")
@@ -54,15 +54,6 @@ def oneshot():
     check(rc == 0, "oneshot: a generation past the limit ends with status 0")
     check("generation stopped" in err and WHY in err, "oneshot: the reason is printed")
     check(bool(out.strip()), "oneshot: the text up to the limit is printed")
-
-
-def chat():
-    # one session: the first reply stops at the limit, the second turn does not fit and is refused, and after /reset a turn is served again
-    rc, out, err = run(["-i", "--think", "off", "--ignore-eos", "-n", "60", "--temp", "0", "--stats"], "hi\nhi\n/reset\nhi\n/quit\n", {"SLUICE_TEST_REPL": "1"})
-    check(rc == 0, "chat: the session ends by /quit with status 0")
-    check(err.count("the reply stopped: the GPU") == 2 and WHY in err, "chat: both served replies stop with the reason")
-    check("does not fit" in err, "chat: the turn that does not fit is refused with the reason")
-    check(err.count("context now %d/%s" % (REACH, CTX)) == 2, "chat: each served turn leaves exactly %d tokens in the context" % REACH)
 
 
 class Server:
@@ -206,7 +197,7 @@ def status():
 
 for case in cases:
     try:
-        {"oneshot": oneshot, "chat": chat, "server": server, "status": status}[case]()
+        {"oneshot": oneshot, "server": server, "status": status}[case]()
     except (OSError, http.client.HTTPException) as e:
         check(False, "%s: %s: %s" % (case, type(e).__name__, e))
 print("%d failures" % len(failures))

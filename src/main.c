@@ -1,85 +1,69 @@
 #define _GNU_SOURCE
 #include "arch.h"
+#include "catalog.h"
 #include "chat.h"
 #include "cpu_check.h"
+#include "draft_ctl.h"
+#include "engine_open.h"
 #include "gguf.h"
 #include "governor.h"
-#include "mem_gov.h"
-#include <time.h>
 #include "gpu.h"
 #include "lora.h"
-#include "draft_ctl.h"
+#include "mem_gov.h"
 #include "model.h"
 #include "profile.h"
 #include "prompt_cache.h"
-#include "repl.h"
 #include "sampler.h"
 #include "steer.h"
 #include "tokenizer.h"
-#include "tools.h"
-#include "term.h"
-#include "tui.h"
 #include "util.h"
-#include "engine_open.h"
 
 #include <limits.h>
-#include <pthread.h>
-#include <signal.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 // About 66 MiB per checkpoint, so about 15 checkpoints.
 #define PROMPT_CACHE_BUDGET_MIB 1024
 #define PROMPT_CACHE_INTERVAL 128
 
 typedef struct {
-    const char *preset, *system;
+    const char *preset, *effort;
+    int effort_given;
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
-    const char *ngram_table; // --ngram-table or the config key: the n-gram table from a file of its own
-    const char *cpus;        // --cpus LIST|all or the config key `cpus`
-    int cpu_list[POOL_MAX_CPUS], n_cpus, no_pin;
-    lora_spec *lora_specs;   // repeatable --lora PATH[:SCALE] (CLI overrides config key `lora`)
+    const char *ngram_table;
+    const char *cpus;
+    int cpu_list[POOL_MAX_CPUS], n_cpus, no_pin, no_pin_given;
+    lora_spec *lora_specs;
     int n_lora_specs;
     int lora_from_cli;
-    const char *draft_model; // --draft-model or the config key: companion MTP draft GGUF file
-    int draft_cost, tools_mode, tools_max_calls; const char *tools_root; int interactive, i_given, tui, tui_mouse, status_off, n_given, chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
+    const char *draft_model;
+    int draft_cost, draft_cost_given;
+    int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
+    int ctx_given, batch_given, threads_given, cpus_given, device_given, draft_model_given, ngram_table_given;
     size_t cache_mib, preload_mib;
-    double mem_target_gib; // --mem-target-gib: -1 not given (the governor is on by default in --tui and -i: auto_mem_target), 0 off
-    double idle_release;  // --idle-release SECONDS: -1 not given (the default: IDLE_RELEASE_DEFAULT_S in --tui and -i, off in a one-shot run), 0 off
-    int preload_hot;      // --preload-hot on|off: -1 not given (on in --tui and -i on the GPU when the model has a hot list), 1 fill the cache from the hot list while the UI waits, 0 do not
-    int grow_bg;          // --grow-background on|off: -1 not given (on in --tui and -i), 1 start with a small expert cache and grow it in the background, 0 load it at its full size
-    size_t gov_start_mib; // the default governor starts the cache at this size (the preset's --cache-mib) and grows it; 0: at its most
-    size_t idle_floor_mib; // --idle-floor-mib: the cache's size while released (0: the smallest it can be)
+    double mem_target_gib; // -1: not given (off for one-shot runs)
+    int mem_target_given;
+    size_t idle_floor_mib;
+    int idle_floor_given;
     float temp, top_p, min_p, presence, draft_p_min;
-    unsigned given; // bit PK_x: the flag was on the command line, so it wins over every profile layer
-    uint64_t mgiven; // bit CK_x: the machine flag (-m, -P, -c, -b, -t, --cpus, --cpu/--gpu, --mem-target-gib, --tools, --tools-max-calls, --tui-mouse, --status, --lora) was on the command line, so it wins over the config file
+    unsigned given; // bit PK_x: explicit CLI flag wins over every profile and config.json layer
     const char *config_path;
     int no_config;
-    const cfgvals *cfg; // the config file's values for this model (NULL without a config file)
     uint64_t seed;
     unsigned steer_given; // STEER_GIVEN_* bits
     const char *steer_path, *steer_mode, *steer_layers;
     float steer_scale;
 } args;
 
-// Test and log switches, read once (E5 fix: they were read with getenv at every release, regrow and preload end).
-static int idle_log_on(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("SLUICE_TEST_IDLE_LOG") != NULL;
-    return on;
-}
-
 static void usage(void) {
     fprintf(stderr,
-        "usage: sluice -m model.sluice (-p TEXT | -f FILE | --tokens FILE) [options]\n"
-        "  --config FILE       read settings from FILE instead of ~/.config/sluice/config; --no-config ignores that file. The file sets defaults the flags override (docs/runbook/settings.md)\n"
-        "                      (-m may be left out when the file has a 'model' key)\n"
-        "  --tools off|ask|auto  the model may call read-only tools (list_dir, read_file, find_files, search) in --tui: ask = every call is approved, auto = inside the root without\n"
-        "                      asking, hidden and secret files ask; off = no tools. Default: auto (docs/runbook/running.md)\n"
-        "  --tools-root DIR    the directory the tools may read (default: the working directory); --tools-max-calls N  calls per user turn (default 8)\n"
-        "  --tui-mouse on|off  mouse wheel and clicks in --tui (default on; off leaves the terminal's own text selection alone)\n"
-        "  --tui               the full-screen interface on the alternate screen (docs/runbook/running.md): the interactive interface; needs a terminal and a usable TERM\n"
-        "  --system TEXT       with --tui: the system prompt (/system changes it)\n"
+        "sluice is an internal benchmark and test binary (not installed).\n"
+        "For normal use, run the shipped programs: sluice-server, sluice-agent, sluice-cli, and sluice-download.\n"
+        "\n"
+        "usage: sluice -m MODEL|CATALOG_NAME (-p TEXT | -f FILE | --tokens FILE) [options]\n"
+        "  --config FILE       read settings from FILE instead of ~/.config/sluice/config.json; --no-config ignores config.json\n"
+        "                      (-m may be left out when config.json sets default_model)\n"
         "  --chat              wrap the prompt in the chat template\n"
         "  --cpu               decode on the CPU only (default: the integrated GPU, see --gpu)\n"
         "  --gpu               decode on the integrated GPU, the default; experts still stream from NVMe\n"
@@ -87,61 +71,38 @@ static void usage(void) {
         "  -c N                context size (default 32768)\n"
         "  -b N                prompt batch size (default 2048)\n"
         "  -t N                threads (default: discovered P-cores on the GPU, 4 on Lunar Lake; all physical cores with --cpu or without a GPU backend)\n"
-        "  --cpus LIST|all     CPUs for the worker pool (e.g. 0-3,6,8-9 or all physical cores; default: discovered P-cores first; config key cpus)\n"
+        "  --cpus LIST|all     CPUs for the worker pool (e.g. 0-3,6,8-9 or all physical cores; default: discovered P-cores first)\n"
         "  --no-pin            do not pin worker threads to specific CPUs\n"
         "  --cache-mib N       expert cache in MiB (default: the preset's, else the profile's 8192)\n"
-        "  -P, --preset NAME   settings of a preset of the model's profile and the source of each value; the flags below override\n"
-        "                      the preset. The presets come from the model's profile; an unknown name lists them (docs/runbook/settings.md)\n"        "  --temp F            temperature, 0 for greedy (default: the model's profile and model file)\n"
-        "  --top-k N           (default: the model's profile and model file)\n"
-        "  --top-p F           (default: the model's profile and model file)\n"
-        "  --min-p F           drop tokens below F times the best token's probability, 0 is off (default: the profile)\n"
-        "  --presence-penalty F  subtract F from the logit of each of the last 64 generated tokens, once per distinct token (default: the profile)\n"
-        "  --think on|off      with --chat: leave the thinking block open (on) or closed and empty (off) (default: the profile)\n"
+        "  -P, --preset NAME   settings of a preset of the model's profile or config.json; flags below override the preset\n"
+        "  --temp F            temperature, 0 for greedy (default: profile / config.json)\n"
+        "  --top-k N           (default: profile / config.json)\n"
+        "  --top-p F           (default: profile / config.json)\n"
+        "  --min-p F           drop tokens below F times the best token's probability, 0 is off\n"
+        "  --presence-penalty F  subtract F from the logit of each of the last 64 generated tokens, once per distinct token\n"
+        "  --think on|off      with --chat: leave the thinking block open (on) or closed and empty (off)\n"
+        "  --effort LEVEL      with --chat: reasoning effort level (or off)\n"
         "  --seed N            (default 1)\n"
         "  --ignore-eos        keep generating past end of turn, for benchmarks\n"
         "  --stats             print memory and per-stage timing to stderr\n"
         "  --draft-max N       draft up to N tokens per step with the MTP head (default: the profile, 0 = off; at most 62)\n"
-        "  --draft-model FILE  companion GGUF file holding the MTP draft head (config key draft_model)\n"
+        "  --draft-model FILE  companion GGUF file holding the MTP draft head\n"
         "  --draft-p-min F     stop a draft below this top probability (default 0, as in llama.cpp)\n"
-        "  --draft-cost on|off the depth of each drafting step comes from a cost model (measured verify\n"
-        "                      times and the head's probabilities; --draft-max is its upper bound);\n"
-        "                      default off: always draft --draft-max tokens (config key draft_cost)\n"
+        "  --draft-cost on|off use the cost model for draft depth (--draft-max is its upper bound; default off)\n"
         "  --dump-mtp FILE     for each generated token, write 3 draft steps of logits and h (raw F32)\n"
-        "  --mem-target-gib F  keep the whole process near this size, shrinking the expert\n"
-        "                      cache as context grows or the system runs short of memory.\n"
-        "                      Replaces --cache-mib. On by default in interactive runs (the\n"
-        "                      GPU, without --cache-mib): up to 24 GiB, 75%% of RAM and of the\n"
-        "                      cgroup memory.max at most. 0 = off\n"
-        "  --idle-release S    --tui and -i: after S seconds without input and no turn running, give the\n"
-        "                      expert cache back (the GPU imports too); it comes back at the next key.\n"
-        "                      0 = never (default 300). The first prompt after a release is cold\n"
-        "  --idle-floor-mib N  the cache's size while released (default: the smallest it can be)\n"
-        "  --preload-hot on|off\n"
-        "                      interactive runs (GPU): while the prompt waits for input, fill the\n"
-        "                      free slots of the expert cache with the most used experts of the\n"
-        "                      model's hot list (profiles/<arch>.hotlist), never during a turn\n"
-        "                      (default on when the list exists)\n"
-        "  --grow-background on|off\n"
-        "                      --tui (GPU): start with a small expert cache (the idle floor) and\n"
-        "                      grow it to its size in the background (default on)\n"
-        "  --ngram-table FILE  models with an n-gram table: read the table from FILE instead of the model's\n"
-        "                      own part file (config key ngram_table)\n"
+        "  --mem-target-gib F  keep the whole process near this size, shrinking the expert cache as needed (0 = off)\n"
+        "  --idle-floor-mib N  lower bound for the expert cache under memory governor pressure\n"
+        "  --ngram-table FILE  models with an n-gram table: read the table from FILE instead of the model's own part file\n"
         "  --steer FILE        activation steering vector (GGUF control vector or raw SLVS f32)\n"
-        "  --steer-scale F     steering strength (default 0: strict no-op; config key steer_scale)\n"
-        "  --steer-mode M      add or project (default add; config key steer_mode)\n"
+        "  --steer-scale F     steering strength (default 0: strict no-op)\n"
+        "  --steer-mode M      add or project (default add)\n"
         "  --steer-layers A-B  0-indexed inclusive layer range (default: all layers in file)\n"
-        "  --lora PATH[:SCALE] apply a GGUF LoRA adapter at run time (repeatable; default scale 1.0;\n"
-        "                      config key lora takes a comma-separated list)\n"
+        "  --lora PATH[:SCALE] apply a GGUF LoRA adapter at run time (repeatable; default scale 1.0)\n"
         "  --prompt-cache FILE reuse the common prefix with the previous run, saved in FILE\n"
-        "  --expert-counts FILE\n"
-        "                      remember expert use between runs (default FILE.counts\n"
-        "                      beside --prompt-cache)\n"
+        "  --expert-counts FILE  remember expert use between runs (default FILE.counts beside --prompt-cache)\n"
         "  --preload-mib N     before the first decode, load this much of the most used experts\n"
-        "  --warm-tokens N     before timing, decode N tokens (the prompt, then greedy\n"
-        "                      output) and reset the state, keeping the expert cache warm\n"
-        "  --bench-fill-context N\n"
-        "                      timing only: after the prompt, fill the KV cache to N cells\n"
-        "                      with copies. Output is meaningless, so none is printed\n"
+        "  --warm-tokens N     before timing, decode N tokens and reset the state, keeping the expert cache warm\n"
+        "  --bench-fill-context N  timing only: after the prompt, fill the KV cache to N cells with copies\n"
         "  --dump-tokens FILE  write prompt token ids, one per line, and exit\n"
         "  --tokens FILE       read prompt token ids, one per line, instead of text\n"
         "  --dump-logits FILE  write the logits of every decode step (raw F32)\n"
@@ -155,39 +116,25 @@ static void usage(void) {
 }
 
 static args parse_args(int argc, char **argv) {
-    args a = {.idle_release = -1, .grow_bg = -1, .preload_hot = -1, .mem_target_gib = -1, .tui_mouse = 1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = -1, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
+    args a = {.mem_target_gib = -1, .n_predict = 128, .n_ctx = 32768, .n_ubatch = 2048, .n_threads = -1, .gpu = 1, .draft_p_min = 0.0f, .seed = 1};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
 #define VAL() (i + 1 < argc ? argv[++i] : (usage(), (char *)NULL))
-        if (!strcmp(s, "-m")) { a.model = VAL(); a.mgiven |= 1u << CK_MODEL; }
+        if (!strcmp(s, "-m")) a.model = VAL();
         else if (!strcmp(s, "--config")) a.config_path = VAL();
         else if (!strcmp(s, "--no-config")) a.no_config = 1;
         else if (!strcmp(s, "-p")) a.prompt = VAL();
         else if (!strcmp(s, "-f")) a.prompt_file = VAL();
         else if (!strcmp(s, "--tokens")) a.tokens_file = VAL();
         else if (!strcmp(s, "--chat")) a.chat = 1;
-        else if (!strcmp(s, "-i") || !strcmp(s, "--interactive")) a.interactive = a.i_given = 1;
-        else if (!strcmp(s, "--tui")) a.interactive = a.tui = 1;
-        else if (!strcmp(s, "--tools")) { const char *v = VAL(); if (!strcmp(v, "off")) a.tools_mode = 1; else if (!strcmp(v, "ask")) a.tools_mode = 2; else if (!strcmp(v, "auto")) a.tools_mode = 3; else die("--tools takes off, ask or auto"); a.mgiven |= 1u << CK_TOOLS; }
-        else if (!strcmp(s, "--tools-root")) a.tools_root = VAL();
-        else if (!strcmp(s, "--tools-max-calls")) { a.tools_max_calls = atoi(VAL()); a.mgiven |= 1u << CK_TOOLS_MAX_CALLS; }
-        else if (!strcmp(s, "--tui-mouse")) { const char *v = VAL(); if (!strcmp(v, "on")) a.tui_mouse = 1; else if (!strcmp(v, "off")) a.tui_mouse = 0; else die("--tui-mouse takes on or off"); a.mgiven |= 1u << CK_TUI_MOUSE; }
-        else if (!strcmp(s, "--system")) a.system = VAL();
-        else if (!strcmp(s, "--status")) {
-            const char *v = VAL();
-            if (!strcmp(v, "on")) a.status_off = 0;
-            else if (!strcmp(v, "off")) a.status_off = 1;
-            else die("--status takes on or off, not '%s'", v);
-            a.mgiven |= 1u << CK_STATUS;
-        }
-        else if (!strcmp(s, "-n")) { a.n_predict = atoi(VAL()); a.n_given = 1; }
-        else if (!strcmp(s, "-c")) { a.n_ctx = atoi(VAL()); a.mgiven |= 1u << CK_CTX; }
-        else if (!strcmp(s, "-b")) { a.n_ubatch = atoi(VAL()); a.mgiven |= 1u << CK_BATCH; }
-        else if (!strcmp(s, "-t")) { a.n_threads = atoi(VAL()); a.mgiven |= 1u << CK_THREADS; }
-        else if (!strcmp(s, "--cpus")) { a.cpus = VAL(); a.mgiven |= 1u << CK_CPUS; }
-        else if (!strcmp(s, "--no-pin")) a.no_pin = 1;
+        else if (!strcmp(s, "-n")) a.n_predict = atoi(VAL());
+        else if (!strcmp(s, "-c")) { a.n_ctx = atoi(VAL()); a.ctx_given = 1; }
+        else if (!strcmp(s, "-b")) { a.n_ubatch = atoi(VAL()); a.batch_given = 1; }
+        else if (!strcmp(s, "-t")) { a.n_threads = atoi(VAL()); a.threads_given = 1; }
+        else if (!strcmp(s, "--cpus")) { a.cpus = VAL(); a.cpus_given = 1; }
+        else if (!strcmp(s, "--no-pin")) { a.no_pin = 1; a.no_pin_given = 1; }
         else if (!strcmp(s, "--cache-mib")) { a.cache_mib = (size_t)atoll(VAL()); a.given |= 1u << PK_CACHE_MIB; }
-        else if (!strcmp(s, "--preset") || !strcmp(s, "-P")) { a.preset = VAL(); a.mgiven |= 1u << CK_PRESET; }
+        else if (!strcmp(s, "--preset") || !strcmp(s, "-P")) a.preset = VAL();
         else if (!strcmp(s, "--temp")) { a.temp = (float)atof(VAL()); a.given |= 1u << PK_TEMP; }
         else if (!strcmp(s, "--top-k")) { a.top_k = atoi(VAL()); a.given |= 1u << PK_TOP_K; }
         else if (!strcmp(s, "--top-p")) { a.top_p = (float)atof(VAL()); a.given |= 1u << PK_TOP_P; }
@@ -200,42 +147,34 @@ static args parse_args(int argc, char **argv) {
             else die("--think takes on or off, not '%s'", v);
             a.given |= 1u << PK_THINK;
         }
+        else if (!strcmp(s, "--effort")) {
+            const char *v = VAL();
+            if (!*v) die("--effort requires a non-empty level name");
+            a.effort = v;
+            a.effort_given = 1;
+        }
         else if (!strcmp(s, "--seed")) a.seed = (uint64_t)atoll(VAL());
         else if (!strcmp(s, "--ignore-eos")) a.ignore_eos = 1;
         else if (!strcmp(s, "--stats")) a.stats = 1;
         else if (!strcmp(s, "--draft-max")) { a.draft_max = atoi(VAL()); a.given |= 1u << PK_DRAFT_MAX; }
-        else if (!strcmp(s, "--draft-model")) { a.draft_model = VAL(); a.mgiven |= 1ULL << CK_DRAFT_MODEL; }
+        else if (!strcmp(s, "--draft-model")) { a.draft_model = VAL(); a.draft_model_given = 1; }
         else if (!strcmp(s, "--draft-p-min")) a.draft_p_min = (float)atof(VAL());
         else if (!strcmp(s, "--draft-cost")) {
             const char *v = VAL();
             if (!strcmp(v, "on")) a.draft_cost = 1; else if (!strcmp(v, "off")) a.draft_cost = 0; else die("--draft-cost takes on or off, not '%s'", v);
-            a.mgiven |= 1u << CK_DRAFT_COST;
+            a.draft_cost_given = 1;
         }
         else if (!strcmp(s, "--dump-mtp")) a.dump_mtp = VAL();
-        else if (!strcmp(s, "--mem-target-gib")) { a.mem_target_gib = atof(VAL()); a.mgiven |= 1u << CK_MEM_TARGET_GIB; }
-        else if (!strcmp(s, "--idle-release")) {
-            const char *v = VAL();
-            char *end;
-            a.idle_release = strtod(v, &end);
-            if (end == v || *end || !(a.idle_release >= 0) || a.idle_release > 1048576) die("--idle-release wants a number of seconds, 0 (never) to 1048576, not '%s'", v);
-            a.mgiven |= 1u << CK_IDLE_RELEASE;
-        } else if (!strcmp(s, "--grow-background")) {
-            const char *v = VAL();
-            if (!strcmp(v, "on")) a.grow_bg = 1; else if (!strcmp(v, "off")) a.grow_bg = 0; else die("--grow-background takes on or off, not '%s'", v);
-            a.mgiven |= 1u << CK_GROW_BACKGROUND;
-        } else if (!strcmp(s, "--preload-hot")) {
-            const char *v = VAL();
-            if (!strcmp(v, "on")) a.preload_hot = 1; else if (!strcmp(v, "off")) a.preload_hot = 0; else die("--preload-hot takes on or off, not '%s'", v);
-            a.mgiven |= 1u << CK_PRELOAD_HOT;
-        } else if (!strcmp(s, "--idle-floor-mib")) {
+        else if (!strcmp(s, "--mem-target-gib")) { a.mem_target_gib = atof(VAL()); a.mem_target_given = 1; }
+        else if (!strcmp(s, "--idle-floor-mib")) {
             const char *v = VAL();
             char *end;
             const long long mib = strtoll(v, &end, 10);
             if (end == v || *end || mib < 0 || mib > (1 << 30)) die("--idle-floor-mib wants a whole number of MiB, 0 to %d, not '%s'", 1 << 30, v);
             a.idle_floor_mib = (size_t)mib;
-            a.mgiven |= 1u << CK_IDLE_FLOOR_MIB;
+            a.idle_floor_given = 1;
         }
-        else if (!strcmp(s, "--ngram-table")) { a.ngram_table = VAL(); a.mgiven |= 1u << CK_NGRAM_TABLE; }
+        else if (!strcmp(s, "--ngram-table")) { a.ngram_table = VAL(); a.ngram_table_given = 1; }
         else if (!strcmp(s, "--steer")) { a.steer_path = VAL(); a.steer_given |= STEER_GIVEN_PATH; }
         else if (!strcmp(s, "--steer-scale")) {
             const char *v = VAL();
@@ -257,7 +196,6 @@ static args parse_args(int argc, char **argv) {
             a.lora_specs = nl;
             a.lora_specs[a.n_lora_specs++] = sp;
             a.lora_from_cli = 1;
-            a.mgiven |= 1ULL << CK_LORA;
         }
         else if (!strcmp(s, "--prompt-cache")) a.prompt_cache_path = VAL();
         else if (!strcmp(s, "--expert-counts")) a.counts_path = VAL();
@@ -271,102 +209,20 @@ static args parse_args(int argc, char **argv) {
         else if (!strcmp(s, "--dump-attn")) a.dump_attn = VAL();
         else if (!strcmp(s, "--dump-attn-from")) a.dump_attn_from = atoi(VAL());
         else if (!strcmp(s, "--dump-kv")) a.dump_kv = VAL();
-        else if (!strcmp(s, "--gpu")) { a.gpu = 1; a.mgiven |= 1u << CK_DEVICE; }
-        else if (!strcmp(s, "--cpu")) { a.gpu = 0; a.mgiven |= 1u << CK_DEVICE; }
+        else if (!strcmp(s, "--gpu")) { a.gpu = 1; a.device_given = 1; }
+        else if (!strcmp(s, "--cpu")) { a.gpu = 0; a.device_given = 1; }
         else if (!strcmp(s, "--version")) { puts("sluice " SLUICE_VERSION); exit(0); }
         else usage();
 #undef VAL
     }
-    if (a.i_given && !getenv("SLUICE_TEST_REPL"))
-        die("-i is not a user option any more. For a conversation use --tui; for one answer use -p TEXT or -f FILE (add --chat for the chat template)");
-    if (a.i_given && a.tui) die("-i and --tui are two different interfaces: use one of them (-i the line interface, --tui the full-screen one)");
     if (a.config_path && a.no_config) die("--config and --no-config exclude each other");
-    if (!a.interactive && !a.prompt && !a.prompt_file && !a.tokens_file) usage();
-    if (a.interactive && (a.prompt || a.prompt_file || a.tokens_file || a.chat || a.dump_tokens || a.dump_logits || a.dump_layers || a.dump_experts || a.dump_attn || a.dump_kv || a.dump_mtp ||
-                          a.prompt_cache_path || a.counts_path || a.preload_mib || a.warm_tokens || a.fill_context))
-        die("-p/-f/--tokens/--chat run once; --tui is interactive: use one or the other (--dump-*, --prompt-cache, --expert-counts, --preload-mib, --warm-tokens and --bench-fill-context are for one-shot runs)");
-    if (!a.interactive && (a.tools_mode || a.tools_root || a.tools_max_calls)) die("--tools, --tools-root and --tools-max-calls need --tui");
-    if (!a.interactive && a.system) die("--system needs --tui");
-    if (!a.interactive && a.status_off) die("--status has no effect here: --tui ignores it and a one-shot run has no status bar");
+    if (!a.prompt && !a.prompt_file && !a.tokens_file) usage();
     if (a.fill_context && (a.dump_logits || a.dump_layers || a.dump_experts))
         die("--bench-fill-context makes results meaningless, so it cannot be used with --dump-*");
     if (a.prompt_cache_path && (a.warm_tokens || a.fill_context))
         die("--prompt-cache cannot be used with --warm-tokens or --bench-fill-context");
     if (a.preload_mib && !a.counts_path && !a.prompt_cache_path) die("--preload-mib needs --expert-counts or --prompt-cache");
     return a;
-}
-
-// The config file's machine keys, for the ones no flag gave. The settings keys (temp ... think) and the preset go through resolve_settings.
-// The governor's target when neither --mem-target-gib nor a cache size was given (E5.5): in --tui and -i on the GPU the cache follows the memory the system has free, up to
-// about 24 GiB for the whole process (75% of RAM on a smaller machine). A --cache-mib on the command line or in the config file (the user chose a size) keeps the fixed cache, and
-// --mem-target-gib 0 turns the governor off.
-static double auto_mem_target(const args *a, const cfgvals *cv) {
-    return mem_gov_auto_target(a->interactive && a->gpu, (a->given & (1u << PK_CACHE_MIB)) != 0 || cv->v[PK_CACHE_MIB].set);
-}
-
-static void apply_config(args *a, const cfgvals *cv) {
-#define FREE(k) (cv->v[k].set && !(a->mgiven & (1ULL << (k))))
-    engine_machine mc = {.n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch, .n_threads = a->n_threads, .gpu = a->gpu, .ngram_table = a->ngram_table, .mgiven = a->mgiven, .restore_points_mib = 0, .cpus = a->cpus, .draft_model = a->draft_model}; // -c, -b, -t, --cpu/--gpu, --ngram-table, --cpus and --draft-model: shared with the engine entry
-    engine_apply_machine_keys(&mc, cv);
-    a->n_ctx = mc.n_ctx;
-    a->n_ubatch = mc.n_ubatch;
-    a->n_threads = mc.n_threads;
-    a->gpu = mc.gpu;
-    a->ngram_table = mc.ngram_table;
-    a->cpus = mc.cpus;
-    a->draft_model = mc.draft_model;
-    if (FREE(CK_MEM_TARGET_GIB)) a->mem_target_gib = cv->v[CK_MEM_TARGET_GIB].num;
-    if (FREE(CK_IDLE_RELEASE)) a->idle_release = cv->v[CK_IDLE_RELEASE].num;
-    if (FREE(CK_IDLE_FLOOR_MIB)) a->idle_floor_mib = (size_t)cv->v[CK_IDLE_FLOOR_MIB].num;
-    if (FREE(CK_GROW_BACKGROUND)) a->grow_bg = cv->v[CK_GROW_BACKGROUND].num != 0;
-    if (FREE(CK_PRELOAD_HOT)) a->preload_hot = cv->v[CK_PRELOAD_HOT].num != 0;
-    if (FREE(CK_TUI_MOUSE)) a->tui_mouse = cv->v[CK_TUI_MOUSE].num != 0;
-    if (FREE(CK_DRAFT_COST)) a->draft_cost = cv->v[CK_DRAFT_COST].num != 0;
-    if (cv->v[CK_STEER].set && !(a->steer_given & STEER_GIVEN_PATH)) a->steer_path = cv->v[CK_STEER].str;
-    if (cv->v[CK_STEER_SCALE].set && !(a->steer_given & STEER_GIVEN_SCALE)) a->steer_scale = (float)cv->v[CK_STEER_SCALE].num;
-    if (cv->v[CK_STEER_MODE].set && !(a->steer_given & STEER_GIVEN_MODE)) a->steer_mode = cv->v[CK_STEER_MODE].str;
-    if (cv->v[CK_STEER_LAYERS].set && !(a->steer_given & STEER_GIVEN_LAYERS)) a->steer_layers = cv->v[CK_STEER_LAYERS].str;
-    if (!a->lora_from_cli && cv->v[CK_LORA].set && cv->v[CK_LORA].str && *cv->v[CK_LORA].str) {
-        char lerr[512];
-        if (lora_parse_config_list(cv->v[CK_LORA].str, &a->lora_specs, &a->n_lora_specs, lerr, sizeof lerr) != 0)
-            die("config lora: %s", lerr);
-    }
-    if (a->interactive) { // these keys mean something only in -i and --tui; a one-shot run ignores them (its flags are an error there)
-        const int tk = a->tui ? CK_TOOLS : CK_TOOLS_I;
-        if (cv->v[tk].set && !(a->mgiven & (1u << CK_TOOLS))) a->tools_mode = !strcmp(cv->v[tk].str, "off") ? 1 : !strcmp(cv->v[tk].str, "ask") ? 2 : 3;
-        if (FREE(CK_TOOLS_MAX_CALLS)) a->tools_max_calls = (int)cv->v[CK_TOOLS_MAX_CALLS].num;
-        if (FREE(CK_STATUS)) a->status_off = cv->v[CK_STATUS].num == 0;
-    }
-#undef FREE
-}
-
-// The preset to show: the one chosen with -P (or /preset), else the one the config file names.
-static const char *shown_preset(const args *a) { return a->preset ? a->preset : a->cfg && a->cfg->v[CK_PRESET].set ? a->cfg->v[CK_PRESET].str : NULL; }
-
-// Layers 1-3, the config file and the preset from the model's profile files, then the flags (the last word). Fills the profile-driven fields of a.
-static void resolve_settings(args *a, const gguf *g, settings *st) {
-    char err[2048];
-    if (profile_resolve_default(g, a->preset, a->cfg, st, err, sizeof err)) die("%s", err);
-    const double flag_value[PK_N_NUM] = {[PK_TEMP] = a->temp, [PK_TOP_K] = a->top_k, [PK_TOP_P] = a->top_p, [PK_MIN_P] = a->min_p, [PK_PRESENCE] = a->presence,
-                                         [PK_DRAFT_MAX] = a->draft_max, [PK_CACHE_MIB] = (double)a->cache_mib, [PK_THINK] = a->think};
-    settings_apply_flags(st, a->given, flag_value);
-    a->temp = (float)st->v[PK_TEMP].num;
-    a->top_k = (int)st->v[PK_TOP_K].num;
-    a->top_p = (float)st->v[PK_TOP_P].num;
-    a->min_p = (float)st->v[PK_MIN_P].num;
-    a->presence = (float)st->v[PK_PRESENCE].num;
-    a->draft_max = (int)st->v[PK_DRAFT_MAX].num;
-    if (a->draft_max > 0 && !(a->given & (1u << PK_DRAFT_MAX)) && !a->draft_model && !model_file_can_draft(g)) { // a default or the config asks for drafting, this file has no head: run without (--draft-max N asks, and is refused)
-        fprintf(stderr, "note: this model file has no MTP head: running without drafting\n");
-        a->draft_max = 0;
-    }
-    a->cache_mib = (size_t)st->v[PK_CACHE_MIB].num;
-    a->think = st->v[PK_THINK].num != 0;
-    if (a->draft_max > MODEL_MAX_DRAFT) die("--draft-max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", a->draft_max, MODEL_MAX_DRAFT);
-    if (shown_preset(a)) {
-        fprintf(stderr, "sluice: preset %s, effective settings and where each comes from:\n", shown_preset(a));
-        settings_print(st, stderr);
-    }
 }
 
 static char *read_text(const char *path, size_t *len) {
@@ -403,7 +259,7 @@ static int *read_token_ids(const char *path, int *n) {
 typedef struct {
     model_timers t;
     expert_stats e;
-    ple_stats ple; // the n-gram table reader (qwen4exp), zero otherwise
+    ple_stats ple;
     double sampling, wall;
 } snapshot;
 
@@ -440,7 +296,7 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
             s.io_seconds > 0 ? (double)s.bytes_read / s.io_seconds / 1e9 : 0);
     fprintf(stderr, "prefetch    %llu experts, %.2f GiB, %.2f s, %llu used, %.2f s waited\n", (unsigned long long)s.prefetched,
             (double)s.prefetch_bytes / (1 << 30), s.prefetch_seconds, (unsigned long long)s.prefetch_used, s.prefetch_wait_seconds);
-    {   // the pools of the cache: a pool at its most holds every expert of its layers (the odd-sized layers do, E5.5)
+    {
         fprintf(stderr, "pools      ");
         for (int i = 0; i < model_n_pools(m); i++) {
             int sl, mx;
@@ -484,13 +340,12 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
     print_stage_line("(attn scan)", b->attention_scan - a->attention_scan, c->attention_scan - b->attention_scan, t_prompt, t_gen, n_gen);
     print_stage_line("(pool wake)", b->pool_wake - a->pool_wake, c->pool_wake - b->pool_wake, t_prompt, t_gen, n_gen);
     print_stage_line("(pool wait)", b->pool_wait - a->pool_wait, c->pool_wait - b->pool_wait, t_prompt, t_gen, n_gen);
-    if (s2->ple.rows) { // qwen4exp: the n-gram table, rows asked, distinct, from the cache, preads and bytes (4 KiB aligned) per phase
+    if (s2->ple.rows) {
         const ple_stats *p0 = &s0->ple, *p1 = &s1->ple, *p2 = &s2->ple;
         fprintf(stderr, "n-gram      prompt %llu rows (%llu distinct, %llu cached), %llu reads, %.1f MiB; generation %llu rows (%llu distinct, %llu cached), %llu reads, %.2f MiB, %.1f reads and %.1f KiB per token\n",
                 (unsigned long long)(p1->rows - p0->rows), (unsigned long long)(p1->unique - p0->unique), (unsigned long long)(p1->cache_hits - p0->cache_hits), (unsigned long long)(p1->reads - p0->reads), (double)(p1->bytes - p0->bytes) / (1 << 20),
                 (unsigned long long)(p2->rows - p1->rows), (unsigned long long)(p2->unique - p1->unique), (unsigned long long)(p2->cache_hits - p1->cache_hits), (unsigned long long)(p2->reads - p1->reads), (double)(p2->bytes - p1->bytes) / (1 << 20),
                 n_gen ? (double)(p2->reads - p1->reads) / n_gen : 0, n_gen ? (double)(p2->bytes - p1->bytes) / 1024.0 / n_gen : 0);
-        // N1: the prompt's batches that took their rows from the read-ahead, and the read-aheads dropped (docs/dev/gpu-backend.md)
         fprintf(stderr, "n-gram      prompt read-ahead: %llu batches from the read-ahead, %llu dropped\n", (unsigned long long)(b->ple_ahead_used - a->ple_ahead_used),
                 (unsigned long long)(b->ple_ahead_dropped - a->ple_ahead_dropped));
     }
@@ -502,7 +357,7 @@ static void print_stats(const model *m, double t_start, double t_load, const sna
     fprintf(stderr, "peak rss    %.2f GiB\n", (double)ru.ru_maxrss / (1 << 20));
 }
 
-// test hook SLUICE_TEST_MODEL_PARAMS=FILE: every field of the parameters that the command line gives model_load (tests/test_cli_params.py). The assert: a new field goes here and there.
+// test hook SLUICE_TEST_MODEL_PARAMS=FILE: every field of the parameters that the command line gives model_load (tests/test_cli_params.py).
 static void test_write_params(const model_params *p) {
     const char *path = getenv("SLUICE_TEST_MODEL_PARAMS");
     if (!path) return;
@@ -514,19 +369,16 @@ static void test_write_params(const model_params *p) {
     fclose(f);
 }
 
-// The end of a generation at the last token the run can hold: the context, or the GPU's attention reach (why: model_context_reach).
 static void print_full(int reach, const char *why) {
     if (why[0]) fprintf(stderr, "\ngeneration stopped at %d tokens of context: %s\n", reach, why);
     else fprintf(stderr, "\ncontext full at %d tokens: generation stopped\n", reach);
 }
 
-// Loads the model and, with --mem-target-gib, starts the memory governor. Shared by the one-shot run and -i.
 static model *open_model(const args *a, const gguf *g, mem_gov *mt) {
-    model_params mp = {.n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch, .expert_cache_bytes = a->cache_mib << 20, .n_threads = a->n_threads, .mtp = a->draft_max > 0 || a->dump_mtp, .draft_max = a->draft_max, .draft_model = a->draft_model, .gpu = a->gpu, .dump_attn = a->dump_attn != NULL,
-                      .fixed_cache = a->mem_target_gib <= 0,
-                      // --tui and -i: start with the idle floor (at least one layer's experts) and grow in the background (run_interactive begins the regrow)
-                      .start_cache_bytes = a->interactive && a->gpu && a->grow_bg != 0 ? (a->idle_floor_mib ? a->idle_floor_mib << 20 : 1) : 0,
-                      .cpus = a->cpu_list, .n_cpus = a->n_cpus, .no_pin = a->no_pin};
+    model_params mp = {.n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch, .expert_cache_bytes = a->cache_mib << 20, .n_threads = a->n_threads,
+                       .mtp = a->draft_max > 0 || a->dump_mtp, .draft_max = a->draft_max, .draft_model = a->draft_model, .gpu = a->gpu,
+                       .dump_attn = a->dump_attn != NULL, .fixed_cache = a->mem_target_gib <= 0, .start_cache_bytes = 0,
+                       .cpus = a->cpu_list, .n_cpus = a->n_cpus, .no_pin = a->no_pin};
     test_write_params(&mp);
     {
         char cbuf[512];
@@ -556,162 +408,115 @@ static model *open_model(const args *a, const gguf *g, mem_gov *mt) {
         model_set_lora(m, ls);
     }
     *mt = (mem_gov){.m = m};
-    if (a->mem_target_gib > 0) mem_gov_start(mt, m, a->mem_target_gib, a->idle_floor_mib << 20, a->gov_start_mib << 20);
+    if (a->mem_target_gib > 0) mem_gov_start(mt, m, a->mem_target_gib, a->idle_floor_mib << 20, 0);
     return m;
 }
 
-typedef struct {
-    const args *a;
-    const gguf *g;
-} preset_ctx;
-
-static int change_preset(void *ctx, const char *name, settings *out, char *err, size_t errsz) {
-    const preset_ctx *p = ctx;
-    settings probe;
-    if (profile_resolve_default(p->g, name, p->a->cfg, &probe, err, errsz)) return -1; // an unknown preset is a message, not the end of the session
-    settings_free(&probe);
-    args b = *p->a;
-    b.preset = name;
-    resolve_settings(&b, p->g, out);
-    return 0;
-}
-
-typedef struct {
-    model *m;
-    size_t floor_bytes;
-    mem_gov *mt; // the governor, or NULL
-} idle_ctx;
-
-// After the idle time (no input, no turn running, so the GPU is idle): the expert cache is given back. The first key of the next input starts the regrow, which
-// overlaps the typing; model_decode_rows waits for it before the prompt is processed.
-static void idle_release_cb(void *arg) {
-    idle_ctx *c = arg;
-    const size_t back = model_release_cache(c->m, c->floor_bytes);
-    if (mem_gov_log() || idle_log_on()) fprintf(stderr, "idle: released %.0f MiB of the expert cache\n", back == (size_t)-1 ? 0.0 : (double)back / (1 << 20));
-    if (idle_log_on()) { // E5.1's report of the released state (a /stats typed now would start the regrow: its first key is input)
-        char rep[2048];
-        model_mem_report(c->m, NULL, 0, rep, sizeof rep);
-        fputs(rep, stderr);
-    }
-}
-
-static void idle_regrow_cb(void *arg) {
-    idle_ctx *c = arg;
-    model_regrow_start(c->m); // the size comes from regrow_cap (the governor's budget) when there is a governor
-}
-
-// With the governor: what it allows at a regrow (given what the system has free), not blindly the size before the release; and when the regrow is complete the
-// governor's no-pressure wait starts again (no immediate 1.05x jump). The size before the release is the governor's own (the limit it held when the cache was given
-// back: ec_idle_release remembers the current limit).
-static size_t gov_regrow_cap(void *arg) { return mem_gov_regrow_cap(((idle_ctx *)arg)->mt); }
-
-static void gov_regrow_done(void *arg) { mem_gov_regrow_done(((idle_ctx *)arg)->mt); }
-
-// Test hook SLUICE_TEST_DIE_AFTER_MS=N (read once): a thread calls die() N ms after the model is loaded, wherever the main thread is (the exit with the cache growing).
-static void *die_after_main(void *arg) {
-    usleep((useconds_t)(size_t)arg * 1000);
-    die("test hook SLUICE_TEST_DIE_AFTER_MS");
-    return NULL;
-}
-
-// The hot-list preload of an interactive run (E5.6): the list of profiles/<arch>.hotlist (SLUICE_TEST_HOTLIST=FILE for the tests) is loaded when the model is on the GPU and the setting
-// allows it; the UI's idle loop then fills the cache's free slots a chunk at a time (term_bg_set), never during a turn. SLUICE_TEST_PRELOAD_SYNC makes the start wait until it is done
-// (the tests look at the filled cache before the first prompt).
-static int preload_bg_step(void *arg) {
-    if (term_busy()) die("the hot-list preload ran during a turn"); // term.c calls it between turns only: a self-check
-    return model_preload_step((model *)arg, 24);
-}
-
-static void setup_preload(const args *a, model *m) {
-    if (a->interactive && mem_preload_start(m, a->gpu, a->preload_hot)) term_bg_set(preload_bg_step, m);
-}
-
-static int run_interactive(args *a, const gguf *g, tokenizer *tk, settings *st) {
-    if (a->mem_target_gib > 0) a->cache_mib = (size_t)(a->mem_target_gib * 1024);
-    if (!a->n_given) a->n_predict = INT_MAX; // a reply ends at a stop token, Ctrl-C or a full context
-    // Ctrl-C and window resizes are for the main thread: blocked while the pool, reader and allocator threads are created, which inherit the mask.
-    sigset_t sigs, old_sigs;
-    sigemptyset(&sigs);
-    sigaddset(&sigs, SIGINT);
-    sigaddset(&sigs, SIGWINCH);
-    pthread_sigmask(SIG_BLOCK, &sigs, &old_sigs);
-    mem_gov mt;
-    model *m = open_model(a, g, &mt);
-    FILE *f_trace = NULL; // test hook SLUICE_TEST_TRACE_EXPERTS=FILE: the routed expert ids of the whole session (with SLUICE_TEST_TRACE_MARKS: one marker per decode)
-    if (getenv("SLUICE_TEST_TRACE_EXPERTS")) {
-        if (!(f_trace = fopen(getenv("SLUICE_TEST_TRACE_EXPERTS"), "wb"))) die_errno("open %s", getenv("SLUICE_TEST_TRACE_EXPERTS"));
-        model_set_debug(m, NULL, f_trace);
-    }
-    if (getenv("SLUICE_TEST_DIE_AFTER_MS")) {
-        pthread_t td;
-        pthread_create(&td, NULL, die_after_main, (void *)(size_t)atoi(getenv("SLUICE_TEST_DIE_AFTER_MS")));
-        pthread_detach(td);
-    }
-    pthread_sigmask(SIG_SETMASK, &old_sigs, NULL);
-    const int nv = model_n_vocab(m);
-    float *logits = xaligned((size_t)nv * 4);
-    sampler_scored *sbuf = xmalloc((size_t)nv * sizeof *sbuf);
-    sampler smp;
-    sampler_init(&smp, a->temp, a->top_k, a->top_p, a->seed);
-    sampler_set_min_p(&smp, a->min_p);
-    sampler_set_presence(&smp, a->presence);
-    idle_ctx ic = {.m = m, .floor_bytes = a->idle_floor_mib << 20, .mt = a->mem_target_gib > 0 ? &mt : NULL};
-    const double idle_s = a->idle_release >= 0 ? a->idle_release : IDLE_RELEASE_DEFAULT_S;
-    if (idle_s > 0) term_idle_set(idle_s, idle_release_cb, idle_regrow_cb, &ic);
-    if (a->mem_target_gib > 0) model_set_regrow_hooks(m, gov_regrow_cap, gov_regrow_done, &ic);
-    setup_preload(a, m);
-    // The cache started small: its growth to the full size (or the governor's budget) runs in the background while the prompt is typed; the first forward waits for it.
-    // (SLUICE_TEST_GROW_HOLD, read here once: the tests leave it small until the first key, like after an idle release.)
-    if (model_cache_released(m) && !getenv("SLUICE_TEST_GROW_HOLD")) model_regrow_start(m);
-    preset_ctx pc = {a, g};
-    repl_cfg c = {.m = m, .tk = tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = st, .preset = shown_preset(a), .system = a->system, .n_ctx = a->n_ctx, .n_ubatch = a->n_ubatch,
-                  .n_predict = a->n_predict, .draft_max = a->draft_max, .cache_mib = a->cache_mib, .draft_p_min = a->draft_p_min, .draft_cost = a->draft_cost, .ignore_eos = a->ignore_eos, .stats = a->stats,
-                  .status = !a->status_off, .set_preset = change_preset, .set_preset_ctx = &pc};
-    if (a->tui) tui_run(&c, a->tui_mouse);
-    else repl_run(&c);
-    sampler_free(&smp);
-    settings_free(st);
-    free(sbuf);
-    free(logits);
-    model_free(m);
-    if (f_trace) fclose(f_trace);
-    tokenizer_free(tk);
-    gguf_close((gguf *)g);
-    return 0;
-}
-
 int main(int argc, char **argv) {
-    cpu_check("sluice", CPU_NEEDED); // first: everything after it may use instructions that this CPU lacks
+    cpu_check("sluice", CPU_NEEDED);
     args a = parse_args(argc, argv);
-    // The config file: a parse error stops here, before anything else is opened. Its top level may name the model.
-    profile *cfg_file = NULL;
-    char *model_copy = NULL; // the config's model path, in a.model
+
+    dl_catalog cat = {0};
+    int has_cat = 0;
     char cfg_used[4096], cfg_err[2048];
     if (!a.no_config) {
-        const int rc = config_load(a.config_path, cfg_used, sizeof cfg_used, &cfg_file, cfg_err, sizeof cfg_err);
-        if (rc < 0) die("%s", cfg_err);
-        if (rc == 0) fprintf(stderr, "sluice: config %s\n", cfg_used);
+        int is_explicit = 0;
+        if (dl_config_resolve_path(a.config_path, cfg_used, sizeof cfg_used, &is_explicit, cfg_err, sizeof cfg_err) == 0) {
+            if (dl_catalog_load(cfg_used, &cat, cfg_err, sizeof cfg_err) != 0) die("%s", cfg_err);
+            has_cat = 1;
+            fprintf(stderr, "sluice: config %s\n", cfg_used);
+        } else if (is_explicit) {
+            die("%s", cfg_err);
+        }
     }
-    cfgvals cv;
-    memset(&cv, 0, sizeof cv);
-    if (cfg_file) {
-        config_effective(cfg_file, NULL, 0, &cv);
-        if (!a.model && cv.v[CK_MODEL].set) a.model = model_copy = xstrdup(cv.v[CK_MODEL].str);
+
+    const char *req_model = a.model;
+    int from_default = 0;
+    if (!req_model && has_cat && cat.default_model && *cat.default_model) {
+        req_model = cat.default_model;
+        from_default = 1;
     }
-    if (!a.model) usage();
-    if (a.tui && tui_refuse()) return 1; // before the model file is opened
+    if (!req_model) usage();
+
+    const dl_entry *entry = NULL;
+    char *model_copy = NULL;
+    if (has_cat) {
+        const dl_entry *by_name = dl_catalog_find(&cat, req_model);
+        if (by_name && by_name->kind && !strcmp(by_name->kind, "model")) {
+            char c0[4096], c1[4096], c2[4096];
+            const char *hit = NULL;
+            if (dl_resolve_entry_path(&cat, by_name, NULL, c0, sizeof c0) == 0 && access(c0, F_OK) == 0) {
+                hit = c0;
+            } else if (!by_name->path && by_name->model && by_name->filename) {
+                snprintf(c1, sizeof c1, "models/%s/%s", by_name->model, by_name->filename);
+                snprintf(c2, sizeof c2, "models/%s", by_name->filename);
+                hit = access(c1, F_OK) == 0 ? c1 : (access(c2, F_OK) == 0 ? c2 : NULL);
+            }
+            if (!hit) die("catalog model '%s' was not found (download with: sluice-download %s)", req_model, req_model);
+            model_copy = xstrdup(hit);
+            a.model = model_copy;
+            entry = by_name;
+            fprintf(stderr, "note: resolved catalog model '%s' -> %s\n", req_model, model_copy);
+        } else if (from_default && access(req_model, F_OK) != 0) {
+            die("default_model '%s' in config.json was not found", req_model);
+        } else if (access(req_model, F_OK) == 0) {
+            a.model = req_model;
+            entry = dl_catalog_find_by_path(&cat, req_model);
+        } else {
+            a.model = req_model;
+        }
+    } else {
+        a.model = req_model;
+    }
+
+    const dl_server_cfg *srv = has_cat ? &cat.server : NULL;
+    const dl_settings *es = entry ? &entry->settings : NULL;
+    if (!a.ctx_given && es && es->has_ctx_size) a.n_ctx = es->ctx_size;
+    if (!a.batch_given && es && es->has_batch_size) a.n_ubatch = es->batch_size;
+    if (!a.threads_given) {
+        if (es && es->has_threads) a.n_threads = es->threads;
+        else if (srv && srv->has_threads) a.n_threads = srv->threads;
+    }
+    if (!a.device_given) {
+        if (es && es->has_device && es->device) a.gpu = !strcmp(es->device, "gpu");
+        else if (srv && srv->device) a.gpu = !strcmp(srv->device, "gpu");
+    }
+    if (!a.cpus_given) {
+        if (es && es->has_cpus && es->cpus) a.cpus = es->cpus;
+        else if (srv && srv->cpus) a.cpus = srv->cpus;
+    }
+    if (!a.no_pin_given) {
+        if (es && es->has_no_pin) a.no_pin = es->no_pin;
+        else if (srv && srv->has_no_pin) a.no_pin = srv->no_pin;
+    }
+    if (!a.draft_model_given && es && es->has_draft_model) a.draft_model = es->draft_model;
+    if (!a.draft_cost_given && es && es->has_draft_cost) a.draft_cost = es->draft_cost != 0.0;
+    if (!a.ngram_table_given && es && es->has_ngram_table) a.ngram_table = es->ngram_table;
+    if (!a.mem_target_given) {
+        if (es && es->has_mem_target_gib) a.mem_target_gib = es->mem_target_gib;
+        else if (srv && srv->has_mem_target_gib) a.mem_target_gib = srv->mem_target_gib;
+    }
+    if (!a.idle_floor_given) {
+        if (es && es->has_idle_floor_mib) a.idle_floor_mib = (size_t)es->idle_floor_mib;
+        else if (srv && srv->has_idle_floor_mib) a.idle_floor_mib = (size_t)srv->idle_floor_mib;
+    }
+    if (!(a.steer_given & STEER_GIVEN_PATH) && es && es->has_steer) a.steer_path = es->steer;
+    if (!(a.steer_given & STEER_GIVEN_SCALE) && es && es->has_steer_scale) a.steer_scale = (float)es->steer_scale;
+    if (!(a.steer_given & STEER_GIVEN_MODE) && es && es->has_steer_mode) a.steer_mode = es->steer_mode;
+    if (!(a.steer_given & STEER_GIVEN_LAYERS) && es && es->has_steer_layers) a.steer_layers = es->steer_layers;
+    if (!a.lora_from_cli && es && es->has_lora && es->nlora > 0) {
+        a.lora_specs = xcalloc(es->nlora, sizeof *a.lora_specs);
+        a.n_lora_specs = (int)es->nlora;
+        for (size_t i = 0; i < es->nlora; i++) {
+            char lerr[512];
+            if (lora_parse_spec(es->lora[i], &a.lora_specs[i], lerr, sizeof lerr) != 0)
+                die("config.json lora: %s", lerr);
+        }
+    }
 
     double t0 = now_sec();
-    gguf *first = gguf_open_first(a.model); // the metadata says which model this is, before its other files are chosen
-    if (cfg_file) { // the [model NAME] sections apply once the GGUF says which model this is
-        char names[3][512];
-        const int n_names = profile_model_names(first, names);
-        cfgvals_free(&cv);
-        config_effective(cfg_file, (const char(*)[512])names, n_names, &cv);
-        apply_config(&a, &cv);
-        a.cfg = &cv;
-    }
-    gguf *g = engine_open_gguf(first, a.model, &a.ngram_table, (a.mgiven & (1u << CK_NGRAM_TABLE)) != 0); // closes `first`; the n-gram table and its checks (src/engine_open.c)
+    gguf *first = gguf_open_first(a.model);
+    gguf *g = engine_open_gguf(first, a.model, &a.ngram_table, a.ngram_table_given);
     {
         char cpu_err[256];
         if (engine_resolve_cpus(a.cpus, a.gpu && gpu_backend_present(), a.n_threads, a.cpu_list, POOL_MAX_CPUS, &a.n_cpus, cpu_err, sizeof cpu_err))
@@ -719,24 +524,45 @@ int main(int argc, char **argv) {
         a.n_threads = a.n_cpus;
     }
     const int auto_gov = a.mem_target_gib < 0;
-    if (auto_gov) a.mem_target_gib = auto_mem_target(&a, &cv);
-    settings st;
-    resolve_settings(&a, g, &st);
-    if (!auto_gov && a.mem_target_gib > 0) { // an explicit target stays inside the cgroup it runs in: 75% of its limit, as the default target does
-        a.mem_target_gib = mem_gov_cap_target(a.mem_target_gib);
-    }
-    if (auto_gov && a.mem_target_gib > 0) a.gov_start_mib = a.cache_mib; // the preset's size (8192): the default governor starts there and grows with the free memory
-    tools_configure(a.tools_mode == 2 ? TOOLS_ASK : a.tools_mode == 3 || (a.tools_mode == 0 && a.tui) ? TOOLS_AUTO : TOOLS_OFF, a.tools_root, a.tools_max_calls);
-    tokenizer *tk = engine_tokenizer_new(g, &st); // the profile's render tokens and stop tokens (src/engine_open.c)
+    if (auto_gov) a.mem_target_gib = 0;
+    else if (a.mem_target_gib > 0) a.mem_target_gib = mem_gov_cap_target(a.mem_target_gib);
 
-    if (a.interactive) {
-        const int rc = run_interactive(&a, g, tk, &st);
-        lora_free_specs(a.lora_specs, a.n_lora_specs);
-        profile_free(cfg_file);
-        cfgvals_free(&cv);
-        free(model_copy);
-        return rc;
+    engine_open_opts oo = {
+        .preset = a.preset,
+        .given = a.given,
+        .flag = {
+            [PK_TEMP] = a.temp, [PK_TOP_K] = a.top_k, [PK_TOP_P] = a.top_p, [PK_MIN_P] = a.min_p,
+            [PK_PRESENCE] = a.presence, [PK_DRAFT_MAX] = a.draft_max, [PK_CACHE_MIB] = (double)a.cache_mib, [PK_THINK] = a.think,
+        },
+        .effort = a.effort,
+        .effort_given = a.effort_given,
+    };
+    settings st;
+    const char *resolved_preset = NULL;
+    char serr[2048];
+    if (engine_resolve_settings(g, entry, &oo, a.preset, &st, &resolved_preset, serr, sizeof serr))
+        die("%s", serr);
+
+    a.temp = (float)st.v[PK_TEMP].num;
+    a.top_k = (int)st.v[PK_TOP_K].num;
+    a.top_p = (float)st.v[PK_TOP_P].num;
+    a.min_p = (float)st.v[PK_MIN_P].num;
+    a.presence = (float)st.v[PK_PRESENCE].num;
+    a.draft_max = (int)st.v[PK_DRAFT_MAX].num;
+    if (a.draft_max > 0 && !(a.given & (1u << PK_DRAFT_MAX)) && !a.draft_model && !model_file_can_draft(g)) {
+        fprintf(stderr, "note: this model file has no MTP head: running without drafting\n");
+        a.draft_max = 0;
     }
+    a.cache_mib = (size_t)st.v[PK_CACHE_MIB].num;
+    a.think = st.v[PK_THINK].num != 0;
+    if (a.draft_max > MODEL_MAX_DRAFT)
+        die("--draft-max %d is above the limit of %d: verify batches are at most 63 rows (the current token plus up to 62 drafts); drafting more is not supported", a.draft_max, MODEL_MAX_DRAFT);
+    if (resolved_preset) {
+        fprintf(stderr, "sluice: preset %s, effective settings and where each comes from:\n", resolved_preset);
+        settings_print(&st, stderr);
+    }
+
+    tokenizer *tk = engine_tokenizer_new(g, &st);
 
     int *ids, n_ids;
     if (a.tokens_file) {
@@ -746,7 +572,7 @@ int main(int argc, char **argv) {
         char *text;
         if (a.prompt_file) text = read_text(a.prompt_file, &len);
         else { text = xstrdup(a.prompt); len = strlen(text); }
-        if (a.chat) { // the same rendering as a turn of --tui (chat_render_prompt: the system turn with the effort line where the profile has one, the thinking switch)
+        if (a.chat) {
             char cerr[256];
             char *w = chat_render_prompt(&st, NULL, NULL, 1, text, cerr, sizeof cerr);
             if (!w) die("--chat: %s", cerr);
@@ -763,6 +589,13 @@ int main(int argc, char **argv) {
         if (!f) die_errno("open %s", a.dump_tokens);
         for (int i = 0; i < n_ids; i++) fprintf(f, "%d\n", ids[i]);
         fclose(f);
+        free(ids);
+        tokenizer_free(tk);
+        settings_free(&st);
+        gguf_close(g);
+        if (has_cat) dl_catalog_free(&cat);
+        free(model_copy);
+        lora_free_specs(a.lora_specs, a.n_lora_specs);
         return 0;
     }
     if (n_ids == 0) die("empty prompt");
@@ -785,7 +618,6 @@ int main(int argc, char **argv) {
     size_t preloaded = 0;
     double t_preload = 0;
     if (counts_path) {
-        // Only a hint, so a bad file costs speed, never a run.
         const char *err = model_counts_load(m, counts_path, identity);
         if (err) fprintf(stderr, "warning: ignoring expert counts %s: %s\n", counts_path, err);
         if (a.preload_mib) {
@@ -807,7 +639,7 @@ int main(int argc, char **argv) {
     sampler_set_min_p(&smp, a.min_p);
     sampler_set_presence(&smp, a.presence);
 
-    FILE *f_experts_warm = NULL; // test hook SLUICE_TEST_TRACE_WARM (E5.9): with --dump-experts, the warm-up decodes are in the dump too (tools/spec_pred.py replays the warm cache)
+    FILE *f_experts_warm = NULL;
     if (a.warm_tokens > 0 && a.dump_experts && getenv("SLUICE_TEST_TRACE_WARM")) {
         if (!(f_experts_warm = fopen(a.dump_experts, "wb"))) die_errno("open %s", a.dump_experts);
         model_set_debug(m, NULL, f_experts_warm);
@@ -816,7 +648,7 @@ int main(int argc, char **argv) {
         const int n_warm_prompt = a.warm_tokens < n_ids ? a.warm_tokens : n_ids;
         for (int i = 0; i < n_warm_prompt; i += a.n_ubatch) {
             const int n = n_warm_prompt - i < a.n_ubatch ? n_warm_prompt - i : a.n_ubatch;
-            const int left = n_warm_prompt - i - n; // N1: the next batch, for the n-gram read-ahead
+            const int left = n_warm_prompt - i - n;
             if (left > 0) model_decode_hint(m, ids + i + n, left < a.n_ubatch ? left : a.n_ubatch);
             model_decode(m, ids + i, n, logits);
         }
@@ -840,7 +672,7 @@ int main(int argc, char **argv) {
 
     prompt_cache *pc = NULL;
     if (a.prompt_cache_path) {
-        const char *iv = getenv("SLUICE_TEST_PCACHE_INTERVAL"); // measurement only: the checkpoint interval in tokens
+        const char *iv = getenv("SLUICE_TEST_PCACHE_INTERVAL");
         pc = pc_create(m, (size_t)PROMPT_CACHE_BUDGET_MIB << 20, iv && atoi(iv) > 0 ? atoi(iv) : PROMPT_CACHE_INTERVAL);
         const char *err = pc_load(pc, a.prompt_cache_path, identity);
         if (err) die("prompt cache %s refused: %s. Delete it to start over", a.prompt_cache_path, err);
@@ -857,7 +689,7 @@ int main(int argc, char **argv) {
     } else {
         for (int i = 0; i < n_ids; i += a.n_ubatch) {
             int n = n_ids - i < a.n_ubatch ? n_ids - i : a.n_ubatch;
-            const int left = n_ids - i - n; // N1: the next batch, for the n-gram read-ahead
+            const int left = n_ids - i - n;
             if (left > 0) model_decode_hint(m, ids + i + n, left < a.n_ubatch ? left : a.n_ubatch);
             model_decode(m, ids + i, n, logits);
         }
@@ -880,9 +712,6 @@ int main(int argc, char **argv) {
         float *rows = xaligned((size_t)(n_max + 2) * (size_t)D * 4);
         int *batch = xmalloc((size_t)(n_max + 1) * sizeof(int));
         draft_ctl *dc = draft_ctl_new(n_max, a.draft_cost);
-        // Test switches (tests/test_q4_draft_tiny.sh): SLUICE_TEST_DRAFT_ORACLE=FILE (the greedy tokens of a run without drafting, one id a line) replaces a draft by the token that run
-        // has there with the probability SLUICE_TEST_DRAFT_RATE (default 0.7, a fixed generator), so that drafts are accepted in part and the rollback of partly accepted batches is
-        // exercised on a model whose head is random; SLUICE_TEST_DUMP_GEN=FILE writes the id of every emitted token. The verify rules below are not touched by either.
         int *oracle = NULL, n_oracle = 0;
         double oracle_rate = getenv("SLUICE_TEST_DRAFT_RATE") ? atof(getenv("SLUICE_TEST_DRAFT_RATE")) : 0.7;
         uint64_t oracle_rng = 88172645463325252ull;
@@ -899,7 +728,6 @@ int main(int argc, char **argv) {
         int tok = sampler_sample(&smp, logits, nv, sbuf);
         t_sampling += now_sec() - ts;
         while (!done) {
-            // Same order as the no-draft loop below: the token is sampled for position n_past, and a full context stops before it is printed.
             if (n_gen >= a.n_predict) break;
             if (model_n_past(m) >= reach) {
                 print_full(reach, reach_why);
@@ -913,10 +741,9 @@ int main(int argc, char **argv) {
             }
             n_gen++;
             if (dump_gen) fprintf(dump_gen, "%d\n", tok);
-            sampler_accept(&smp, tok); // the presence penalty sees what was emitted, never a rejected draft
+            sampler_accept(&smp, tok);
             if (n_gen >= a.n_predict) break;
 
-            // Draft from the head, starting at the token that is about to be decoded. The cost model says how deep (draft_ctl.h); --draft-max bounds it.
             const int cap = draft_ctl_begin(dc);
             int room = reach - model_n_past(m) - 1, want = a.n_predict - n_gen - 1;
             int limit = cap < room ? cap : room;
@@ -933,7 +760,7 @@ int main(int argc, char **argv) {
                 int d = sampler_draft(dlogits, nv, &top_p_value);
                 if (top_p_value < a.draft_p_min) break;
                 if (oracle) {
-                    const int at = n_gen - 1 + n_draft + 1; // the index of the token this draft stands for in the run without drafting
+                    const int at = n_gen - 1 + n_draft + 1;
                     oracle_rng ^= oracle_rng << 13; oracle_rng ^= oracle_rng >> 7; oracle_rng ^= oracle_rng << 17;
                     if (at < n_oracle && (double)(oracle_rng >> 11) / 9007199254740992.0 < oracle_rate) { d = oracle[at]; top_p_value = (float)oracle_rate; }
                 }
@@ -946,7 +773,6 @@ int main(int argc, char **argv) {
             n_drafted += (uint64_t)n_draft;
             n_rounds++;
 
-            // Verify. Rows are sampled in order, stopping at the first difference.
             const double tv = now_sec();
             model_decode_rows(m, batch, n_draft + 1, n_draft + 1, n_draft);
             const double t_verify = now_sec() - tv;
@@ -962,7 +788,6 @@ int main(int argc, char **argv) {
                 t_sampling += now_sec() - ts;
                 if (r == n_draft || next != batch[r + 1]) break;
                 n_accepted++;
-                // An accepted draft is the next output.
                 if (!a.ignore_eos && tokenizer_is_eog(tk, next)) { done = 1; }
                 if (!done && !a.fill_context) {
                     size_t w = tokenizer_decode(tk, next, piece, sizeof piece);
@@ -996,12 +821,10 @@ int main(int argc, char **argv) {
         mtp_logits = xaligned((size_t)nv * 4);
         mtp_h = xaligned((size_t)model_h_width(m) * 4);
     }
-    // Test switch: SLUICE_TEST_FORCE_TOKENS=FILE (one id a line) continues with those tokens instead of the sampled ones, so that the logits of every position are
-    // computed from the same inputs as a recorded run's (no drafting; the reference comparison of tests/test_q4_forward.sh).
     const char *force_path = getenv("SLUICE_TEST_FORCE_TOKENS");
     FILE *force = NULL;
     if (force_path && !(force = fopen(force_path, "r"))) die_errno("open %s", force_path);
-    FILE *dump_gen_plain = a.draft_max == 0 && getenv("SLUICE_TEST_DUMP_GEN") ? fopen(getenv("SLUICE_TEST_DUMP_GEN"), "w") : NULL; // test only: the id of every emitted token
+    FILE *dump_gen_plain = a.draft_max == 0 && getenv("SLUICE_TEST_DUMP_GEN") ? fopen(getenv("SLUICE_TEST_DUMP_GEN"), "w") : NULL;
     for (; a.draft_max == 0 && n_gen < a.n_predict; n_gen++) {
         if (model_n_past(m) >= reach) {
             print_full(reach, reach_why);
@@ -1020,7 +843,6 @@ int main(int argc, char **argv) {
             fflush(stdout);
         }
         if (f_mtp) {
-            // Three draft steps from here, each logits then h, for the reference comparison.
             memcpy(mtp_h, model_mtp_pending_h(m), (size_t)model_h_width(m) * 4);
             int step_tok = tok;
             for (int step = 0; step < 3; step++) {
@@ -1037,6 +859,7 @@ int main(int argc, char **argv) {
     }
     const snapshot s2 = take_snapshot(m, t_sampling);
     if (dump_gen_plain) fclose(dump_gen_plain);
+    if (force) fclose(force);
     if (f_mtp) fclose(f_mtp);
     free(mtp_logits);
     free(mtp_h);
@@ -1071,6 +894,7 @@ int main(int argc, char **argv) {
         pc_free(pc);
     }
 
+    free(draft_stats_text);
     if (f_logits) fclose(f_logits);
     if (f_layers) fclose(f_layers);
     if (f_experts) fclose(f_experts);
@@ -1090,8 +914,7 @@ int main(int argc, char **argv) {
     lora_free_specs(a.lora_specs, a.n_lora_specs);
     tokenizer_free(tk);
     gguf_close(g);
-    profile_free(cfg_file);
-    cfgvals_free(&cv);
+    if (has_cat) dl_catalog_free(&cat);
     free(model_copy);
     return 0;
 }

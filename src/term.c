@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 // The terminal, shared by the interactive modes: terminal state and its restore, signals, raw mode and bracketed paste, key decoding, and the line
-// editor core (items, pastes and files, the rules for typed and pasted text). No UI of its own: a UI (repl.c's scrolling-region bar, later the
+// editor core (items, pastes and files, the rules for typed and pasted text). No UI of its own: a UI (sluice-agent / sluice-cli's
 // full-screen interface) registers what it needs restored with term_restore_register() and gives the editor its window width and resize hook.
 // Where the terminal is restored: term_restore() (raw mode off, bracketed paste off, then every armed registered restore, in registration order) runs
 // from the UI on a normal return, from atexit (exit() and die()), and from on_fatal() for SIGTERM, SIGHUP, SIGSEGV, SIGABRT, SIGBUS, SIGFPE and SIGILL,

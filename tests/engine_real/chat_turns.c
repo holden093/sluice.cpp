@@ -1,4 +1,4 @@
-// M2p-c: the replies of chat.c's own turns (chat_new, chat_run_turn, as the CLI's --tui drives them), greedy and with thinking off, as the reference for the server's multi-turn answers
+// M2p-c: the replies of chat.c's own turns (chat_new, chat_run_turn), greedy and with thinking off, as the reference for the server's multi-turn answers
 // (test_server_bin.py). Usage: chat_turns MODEL N_PREDICT MESSAGE...   one line per turn: the reply's bytes in hex ("-" for none), then 1 if the reply's text tokenizes back to the generated
 // tokens (only then can a client send it back and the template render the same tokens), else 0.
 #define _GNU_SOURCE
@@ -27,7 +27,7 @@ int main(int argc, char **argv) {
     sampler_scored *sbuf = xmalloc((size_t)nv * sizeof *sbuf);
     sampler smp;
     sampler_init(&smp, 0, 0, 0, 1);
-    repl_cfg c = {.m = r.m, .tk = r.tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = &r.st, .n_ctx = r.n_ctx, .n_ubatch = r.n_ubatch, .n_predict = atoi(argv[2])};
+    chat_cfg c = {.m = r.m, .tk = r.tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = &r.st, .n_ctx = r.n_ctx, .n_ubatch = r.n_ubatch, .n_predict = atoi(argv[2])};
     sink out = {0};
     chat_ui ui = {.u = &out, .token = on_token, .message = on_message, .reply_end = on_reply_end};
     tools_configure(TOOLS_OFF, NULL, 0);

@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-// The turn logic of the interactive modes (-i, later the full-screen interface), with no terminal output: see chat.h.
+// The turn logic and conversation template rendering, with no terminal UI in it: see chat.h.
 #include "chat.h"
 #include "draft_ctl.h"
 #include "gpu.h"
@@ -31,121 +31,7 @@ static void chat_int_clear(chat *ch) {
 static void status_tick(chat *ch) { if (ch->ui.status) ch->ui.status(ch->ui.u); }
 static void think_ev(chat *ch, chat_think_ev ev) { if (ch->ui.think) ch->ui.think(ch->ui.u, ev); }
 
-double chat_mem_available_gib(void) {
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (!f) return -1;
-    char line[256];
-    double r = -1;
-    while (fgets(line, sizeof line, f)) {
-        unsigned long long kb;
-        if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { r = (double)kb / (1 << 20); break; }
-    }
-    fclose(f);
-    return r;
-}
-
-static int read_sysfs(const char *dir, const char *name, char *out, size_t n) {
-    char path[256];
-    snprintf(path, sizeof path, "%s/%s", dir, name);
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-    const char *got = fgets(out, (int)n, f);
-    fclose(f);
-    if (!got) return -1;
-    out[strcspn(out, "\n")] = 0;
-    return 0;
-}
-
-// The GPU clock and throttle reasons, from the sysfs files the sweep scripts read (tools/sycl/sweep_cell.py). 0 when unreadable.
-int chat_gpu_state(int *mhz, int *throttled, char *reasons, size_t n) {
-    static const char *dirs[] = {"/sys/class/drm/card1/device/tile0/gt0/freq0", "/sys/class/drm/card0/device/tile0/gt0/freq0"};
-    char v[64];
-    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
-        if (read_sysfs(dirs[i], "act_freq", v, sizeof v)) continue;
-        *mhz = atoi(v);
-        *throttled = 0;
-        snprintf(reasons, n, "none");
-        if (!read_sysfs(dirs[i], "throttle/reasons", reasons, n)) *throttled = reasons[0] && strcmp(reasons, "none") != 0 && strcmp(reasons, "0") != 0;
-        return 1;
-    }
-    return 0;
-}
-
-static double hit_rate(const expert_stats *s) {
-    const uint64_t t = s->hits + s->misses;
-    return t ? 100.0 * (double)s->hits / (double)t : -1;
-}
-
-static int ctx_pct(const chat *ch) { return (int)(100.0 * model_n_past(ch->c->m) / ch->c->n_ctx); }
-
-void chat_status_get(const chat *ch, chat_status *s) {
-    s->n_past = model_n_past(ch->c->m);
-    s->n_ctx = ch->c->n_ctx;
-    s->ctx_pct = ctx_pct(ch);
-    s->live = ch->live;
-    double tps = ch->last_gen_tps;
-    if (ch->live && ch->live_n > 0 && now_sec() > ch->live_t0) tps = ch->live_n / (now_sec() - ch->live_t0);
-    s->gen_tps = tps;
-    const expert_stats es = model_expert_stats(ch->c->m);
-    s->cache_hit = hit_rate(&es);
-}
-
-int chat_bar_fields(const chat *ch, char f[][96], int *warn) {
-    int n = 0;
-    for (int i = 0; i < 6; i++) warn[i] = 0;
-    const repl_cfg *c = ch->c;
-    chat_status cs;
-    chat_status_get(ch, &cs);
-    const char *raw = c->preset ? c->preset : "no preset";
-    const char *think = c->st->v[PK_THINK].num != 0 ? "on" : "off";
-    const size_t tail_len = strlen(", think ") + strlen(think);
-    int mc = 40;
-    char *pn = term_clean(raw, strlen(raw), 0, mc); // the preset name comes from -P or a profile file
-    while (strlen(pn) + tail_len >= 96 && mc > 1) {
-        free(pn);
-        pn = term_clean(raw, strlen(raw), 0, --mc);
-    }
-    if (strlen(pn) + tail_len >= 96) { // a single cluster wider than the field in bytes (e.g. many combining marks)
-        const size_t lim = 96 - 1 - tail_len - 3;
-        size_t cut = 0;
-        for (size_t i = 0; pn[i];) {
-            uint32_t cp;
-            const int l = term_u8dec((const unsigned char *)pn + i, strlen(pn + i), &cp);
-            const size_t step = l > 0 ? (size_t)l : 1;
-            if (i + step > lim) break;
-            i += step;
-            cut = i;
-        }
-        memcpy(pn + cut, "\xe2\x80\xa6", 4);
-    }
-    snprintf(f[n++], 96, "%s, think %s", pn, think);
-    free(pn);
-    char a[24], b[24];
-    fmt_int(a, sizeof a, cs.n_past);
-    fmt_int(b, sizeof b, cs.n_ctx);
-    if (cs.ctx_pct >= 90) { warn[n] = 1; snprintf(f[n++], 96, "!ctx %s/%s (%d%%) /reset", a, b, cs.ctx_pct); }
-    else snprintf(f[n++], 96, "ctx %s/%s (%d%%)", a, b, cs.ctx_pct);
-    if (cs.gen_tps > 0) snprintf(f[n++], 96, "gen %.1f tok/s", cs.gen_tps);
-    else snprintf(f[n++], 96, "gen --");
-    if (model_cache_starting(c->m)) snprintf(f[n++], 96, "cache growing"); // E5.4: started small, grows in the background
-    else if (model_cache_given_back(c->m)) { warn[n] = 1; snprintf(f[n++], 96, "cache released %.1f GiB", (double)model_cache_released_bytes(c->m) / (1 << 30)); } // idle release (E5.2)
-    else if (cs.cache_hit >= 0) snprintf(f[n++], 96, "cache %.1f%%", cs.cache_hit);
-    else snprintf(f[n++], 96, "cache --");
-    const double av = chat_mem_available_gib();
-    if (av >= 0) {
-        if (av < 2.0) { warn[n] = 1; snprintf(f[n++], 96, "!avail %.1f GiB", av); }
-        else snprintf(f[n++], 96, "avail %.1f GiB", av);
-    }
-    int mhz, thr;
-    char reasons[64];
-    if (chat_gpu_state(&mhz, &thr, reasons, sizeof reasons)) {
-        if (thr) { warn[n] = 1; snprintf(f[n++], 96, "!GPU %d MHz throttled (%s)", mhz, reasons); }
-        else snprintf(f[n++], 96, "GPU %d MHz", mhz);
-    }
-    return n;
-}
-
-chat *chat_new(repl_cfg *c, const chat_ui *ui) {
+chat *chat_new(chat_cfg *c, const chat_ui *ui) {
     chat *ch = xcalloc(1, sizeof *ch);
     ch->c = c;
     ch->ui = *ui;
@@ -199,7 +85,7 @@ typedef enum { STOP_EOS, STOP_LENGTH, STOP_INT, STOP_FULL, STOP_REACH } stop_rea
 static const char *const stop_name[] = {"eos", "length", "interrupted", "context full", "gpu limit"};
 
 static void decode_tokens(chat *ch, const int *ids, int n, int check_int, int *done) {
-    repl_cfg *c = ch->c;
+    chat_cfg *c = ch->c;
     int i = 0;
     for (; i < n; i += c->n_ubatch) {
         if (check_int && i > 0 && chat_int(ch)) break;
@@ -215,7 +101,7 @@ static void decode_tokens(chat *ch, const int *ids, int n, int check_int, int *d
 
 // Generates the reply from the logits of the prefill. Every emitted token ends up in the context.
 static stop_reason generate(chat *ch, int lim, int *n_gen_out) {
-    repl_cfg *c = ch->c;
+    chat_cfg *c = ch->c;
     const int nv = model_n_vocab(c->m);
     int n_gen = 0;
     stop_reason why = STOP_LENGTH;
@@ -372,8 +258,6 @@ static char *run_one_call(chat *ch, const tool_call *c, int user, int *status_ou
     return res;
 }
 
-static char *xstrndup_(const char *s, size_t n) { char *r = xmalloc(n + 1); memcpy(r, s, n); r[n] = 0; return r; }
-
 #define TOOL_TURN_BYTES (64 * 1024) // the results of one user turn together
 
 static char *run_tool_call(chat *ch, const tool_call *c) {
@@ -405,7 +289,7 @@ static char *run_tool_call(chat *ch, const tool_call *c) {
 // note in each cut result), keeping room for the assistant suffix and a reply; NULL (after a message) when even the shortest cut does not fit.
 #define REPLY_RESERVE 256
 static char *tool_follow_up(chat *ch, char *const *results, int n) {
-    repl_cfg *c = ch->c;
+    chat_cfg *c = ch->c;
     settings *st = c->st;
     const char *us = st->v[PK_USER_SUFFIX].str;
     const char *ap = st->v[PK_ASSISTANT_PREFIX].str ? st->v[PK_ASSISTANT_PREFIX].str : "";
@@ -455,7 +339,7 @@ static char *tool_follow_up(chat *ch, char *const *results, int n) {
 // One model pass: the prompt text w (owned) is encoded, prefilled, the reply generated and the assistant suffix added. 0: done (ch->last_why says how the reply stopped),
 // 1: Ctrl-C dropped it before the first reply token, 2: it does not fit the context.
 static int run_prompt(chat *ch, char *w) {
-    repl_cfg *c = ch->c;
+    chat_cfg *c = ch->c;
     settings *st = c->st;
     (void)st;
     if (ch->tp) tool_parser_reset(ch->tp);
@@ -534,7 +418,7 @@ static int run_prompt(chat *ch, char *w) {
     if (why == STOP_FULL) msg(ch, CHAT_ERR, "context full at %d tokens: the reply stopped. /reset starts a new conversation\n", c->n_ctx);
     else if (why == STOP_REACH) msg(ch, CHAT_ERR, "the reply stopped: %s. /reset starts a new conversation\n", reach_why);
     else if (why == STOP_INT) msg(ch, CHAT_ERR, "(interrupted)\n");
-    if (ctx_pct(ch) >= 90 && why != STOP_FULL) msg(ch, CHAT_ERR, "ctx %d%% - /reset starts a new conversation\n", ctx_pct(ch));
+    if ((int)(100.0 * model_n_past(c->m) / c->n_ctx) >= 90 && why != STOP_FULL) msg(ch, CHAT_ERR, "ctx %d%% - /reset starts a new conversation\n", (int)(100.0 * model_n_past(c->m) / c->n_ctx));
     if (c->stats)
         msg(ch, CHAT_ERR, "turn %d: prompt %d tokens (context %d -> %d) in %.2f s, generated %d tokens in %.2f s (%.2f tok/s), stop %s, context now %d/%d\n", ch->sess_turns, n_done,
             n_before, ctx_after_prompt, t1 - t0, n_gen, t2 - t1, t2 > t1 ? n_gen / (t2 - t1) : 0.0, stop_name[why],
@@ -587,7 +471,7 @@ char *chat_render_prompt(const settings *st, const char *system, const char *too
 }
 
 static void run_turn_impl(chat *ch, const char *text) {
-    repl_cfg *c = ch->c;
+    chat_cfg *c = ch->c;
     settings *st = c->st;
     ch->usage = (chat_usage){0}; // a turn that is refused before it begins (a profile without its pieces) leaves nothing of the one before
     char *tools_block = ch->turns == 0 && ch->tp ? tools_system_block(st) : NULL; // the first turn of a conversation tells the model about the tools
@@ -634,151 +518,6 @@ void chat_new_conversation(chat *ch) {
     model_reset(ch->c->m);
     ch->turns = 0;
     if (ch->ui.new_conversation) ch->ui.new_conversation(ch->ui.u);
-}
-
-static void stats_view(chat *ch) {
-    repl_cfg *c = ch->c;
-    char a[24], b[24], t[4096];
-    size_t o = 0;
-    fmt_int(a, sizeof a, model_n_past(c->m));
-    fmt_int(b, sizeof b, c->n_ctx);
-    const expert_stats es = model_expert_stats(c->m);
-    const double kv = (double)c->n_ctx * (double)model_kv_cell_bytes(c->m) / (1 << 30);
-    unsigned long long total, resident;
-    double rss = 0;
-    FILE *f = fopen("/proc/self/statm", "r");
-    if (f) { if (fscanf(f, "%llu %llu", &total, &resident) == 2) rss = (double)resident * 4096 / (1 << 30); fclose(f); }
-#define ADD(...) do { o += (size_t)snprintf(t + o, sizeof t - o, __VA_ARGS__); } while (0)
-    ADD("conversation  %s of %s tokens (%d%%), %d turns, preset %s, thinking %s (%s)\n", a, b, ctx_pct(ch), ch->turns, c->preset ? c->preset : "none",
-        c->st->v[PK_THINK].num != 0 ? "on" : "off", ch->show_think ? "shown" : "hidden");
-    ADD("session       %ld prompt tokens, %ld generated tokens\n", ch->sess_prompt, ch->sess_gen);
-    ADD("prefill       last %.1f tok/s, average %.1f tok/s\n", ch->last_prefill_tps, ch->sess_prefill_s > 0 ? (double)ch->sess_prompt / ch->sess_prefill_s : 0.0);
-    ADD("generation    last %.1f tok/s, average %.1f tok/s\n", ch->last_gen_tps, ch->sess_gen_s > 0 ? (double)ch->sess_gen / ch->sess_gen_s : 0.0);
-    if (c->draft_max > 0)
-        ADD("drafting      up to %d per step, %llu drafted, %llu accepted (%.1f%%)\n", c->draft_max, (unsigned long long)ch->drafted, (unsigned long long)ch->accepted,
-            ch->drafted ? 100.0 * (double)ch->accepted / (double)ch->drafted : 0.0);
-    else ADD("drafting      off\n");
-    if (c->draft_max > 0 && ch->dctl) { char dt[1500]; draft_ctl_format(ch->dctl, dt, sizeof dt); ADD("%s", dt); }
-    if (model_cache_starting(c->m)) ADD("expert cache  started small and is growing to its size (the first message waits for it)\n");
-    else if (model_cache_given_back(c->m)) ADD("expert cache  released: %.0f MiB given back while idle, regrown at the next message (this command does not start it)\n", (double)model_cache_released_bytes(c->m) / (1 << 20));
-    else ADD("expert cache  %.2f GiB of %.2f GiB used, hit rate %.1f%%, %.2f GiB read from NVMe\n", (double)es.used_bytes / (1 << 30), (double)es.pool_bytes / (1 << 30),
-        hit_rate(&es) < 0 ? 0.0 : hit_rate(&es), (double)es.bytes_read / (1 << 30));
-    const double av = chat_mem_available_gib();
-    ADD("memory        RSS %.2f GiB, KV %.2f GiB reserved, MemAvailable %.2f GiB\n", rss, kv, av);
-    int mhz, thr;
-    char reasons[64];
-    if (chat_gpu_state(&mhz, &thr, reasons, sizeof reasons)) ADD("gpu           %d MHz, throttle: %s\n", mhz, reasons);
-    else ADD("gpu           clock not readable\n");
-    if (o < sizeof t) model_mem_report(c->m, NULL, 0, t + o, sizeof t - o);
-#undef ADD
-    ch->ui.message(ch->ui.u, CHAT_OUT, t);
-}
-
-static const char help_text[] =
-    "/help                 this list\n"
-    "/quit                 leave (also Ctrl-D at the prompt)\n"
-    "/reset                new conversation: the context is cleared, the system prompt stays\n"
-    "/preset NAME          sampling and thinking of a preset for the next turns (drafting and the cache stay as loaded)\n"
-    "/think on|off         thinking for the next turns\n"
-    "/think show|hide      show or hide the thinking text on screen (it stays in the context)\n"
-    "/system TEXT          set the system prompt and start a new conversation (no TEXT clears it)\n"
-    "/stats                tokens, speeds, expert cache, memory, GPU\n"
-    "/paste N              print paste N of this conversation in full\n"
-    "/file PATH            insert a text file (up to 1 MiB) into the message being typed\n"
-    "a typed line ending in \\ continues on the next line; a typed line of \"\"\" starts and ends a block (pasted ones are literal text)\n"
-    "editor: Alt-Enter or Ctrl-J new line, Up/Down history, Ctrl-U clears, Ctrl-C clears or (empty line, twice) exits\n"
-    "Ctrl-C stops a reply; at the prompt press it twice to exit\n";
-
-static void apply_sampling(chat *ch) {
-    repl_cfg *c = ch->c;
-    sampler *s = c->smp;
-    s->temp = (float)c->st->v[PK_TEMP].num;
-    s->top_k = (int)c->st->v[PK_TOP_K].num;
-    s->top_p = (float)c->st->v[PK_TOP_P].num;
-    sampler_set_min_p(s, (float)c->st->v[PK_MIN_P].num);
-    sampler_set_presence(s, (float)c->st->v[PK_PRESENCE].num);
-}
-
-// Cuts the line at its first blank (the command stays in `line`) and returns the argument without surrounding blanks.
-char *chat_split_command(char *line) {
-    char *arg = line;
-    while (*arg && *arg != ' ' && *arg != '\t') arg++;
-    if (*arg) *arg++ = 0;
-    while (*arg == ' ' || *arg == '\t') arg++;
-    for (char *e = arg + strlen(arg); e > arg && (e[-1] == ' ' || e[-1] == '\t');) *--e = 0;
-    return arg;
-}
-
-// /tool NAME k=v ...: the user runs a tool; it goes through the same checks and approval as the model's calls, and nothing goes to the model.
-static void tool_command(chat *ch, const char *arg) {
-    tool_call c = {0};
-    char *a = xstrdup(arg);
-    char *save = NULL, *w = strtok_r(a, " \t", &save);
-    if (!w) { msg(ch, CHAT_OUT, "usage: /tool NAME [k=v ...]  (tools: list_dir path=, read_file path= start_line= max_lines=, find_files pattern=, search text= path=)\n"); free(a); return; }
-    c.name = xstrdup(w);
-    while ((w = strtok_r(NULL, " \t", &save)) && c.n < TOOL_MAX_ARGS) {
-        char *eq = strchr(w, '=');
-        if (!eq) { msg(ch, CHAT_ERR, "/tool: '%s' is not k=v\n", w); tool_call_free(&c); free(a); return; }
-        c.k[c.n] = xstrndup_(w, (size_t)(eq - w));
-        c.v[c.n++] = xstrdup(eq + 1);
-    }
-    free(a);
-    free(run_one_call(ch, &c, 1, NULL));
-    tool_call_free(&c);
-}
-
-// Returns 1 to quit.
-int chat_command(chat *ch, const char *line, const char *arg) {
-    repl_cfg *c = ch->c;
-    if (!strcmp(line, "/help")) {
-        ch->ui.message(ch->ui.u, CHAT_OUT, help_text);
-        if (settings_effort(c->st)) ch->ui.message(ch->ui.u, CHAT_OUT, "/effort [LEVEL]        the reasoning effort of the model's profile (off is /think off)\n");
-        if (ch->tp) ch->ui.message(ch->ui.u, CHAT_OUT, "/tool NAME [k=v ...]   run a tool yourself, like the model would (list_dir, read_file, find_files, search; nothing goes to the model)\n");
-    } else if (!strcmp(line, "/tool") && ch->tp) tool_command(ch, arg);
-    else if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) return 1;
-    else if (!strcmp(line, "/reset")) { chat_new_conversation(ch); msg(ch, CHAT_OUT, "new conversation\n"); }
-    else if (!strcmp(line, "/stats")) stats_view(ch);
-    else if (!strcmp(line, "/system")) {
-        free(ch->system);
-        ch->system = *arg ? xstrdup(arg) : NULL;
-        chat_new_conversation(ch);
-        msg(ch, CHAT_OUT, "%s; new conversation\n", ch->system ? "system prompt set" : "system prompt cleared");
-    } else if (!strcmp(line, "/think")) {
-        if (!strcmp(arg, "on") || !strcmp(arg, "off")) {
-            settings_set_num(c->st, PK_THINK, !strcmp(arg, "on"), "/think");
-            msg(ch, CHAT_OUT, "thinking %s for the next turns\n", arg);
-        } else if (!strcmp(arg, "show") || !strcmp(arg, "hide")) {
-            ch->show_think = !strcmp(arg, "show");
-            msg(ch, CHAT_OUT, "thinking text %s on screen (it stays in the context)\n", ch->show_think ? "shown" : "hidden");
-        } else msg(ch, CHAT_OUT, "usage: /think on|off|show|hide\n");
-    } else if (!strcmp(line, "/effort") && settings_effort(c->st)) {
-        const char *off = c->st->v[PK_EFFORT_OFF].str;
-        if (!*arg) msg(ch, CHAT_OUT, "reasoning effort is %s (levels: %s); /effort LEVEL sets it for the next conversation\n", settings_effort(c->st), c->st->v[PK_EFFORTS].str);
-        else if (!settings_effort_valid(c->st, arg)) msg(ch, CHAT_ERR, "unknown effort '%s' (levels: %s)\n", arg, c->st->v[PK_EFFORTS].str);
-        else {
-            const int is_off = off && !strcmp(arg, off);
-            if (!is_off) settings_set_str(c->st, PK_EFFORT, arg, "/effort");
-            settings_set_num(c->st, PK_THINK, !is_off, "/effort");
-            msg(ch, CHAT_OUT, "reasoning effort %s: the thinking switch follows at the next turn, the level the model is told starts with the next conversation (/reset)\n", arg);
-        }
-    } else if (!strcmp(line, "/preset")) {
-        if (!*arg) { msg(ch, CHAT_OUT, "usage: /preset NAME\n"); return 0; }
-        settings next;
-        char err[2048];
-        if (c->set_preset(c->set_preset_ctx, arg, &next, err, sizeof err)) { msg(ch, CHAT_ERR, "%s\n", err); return 0; }
-        settings_free(c->st);
-        *c->st = next;
-        free(ch->hint_preset);
-        ch->hint_preset = xstrdup(arg);
-        c->preset = ch->hint_preset;
-        apply_sampling(ch);
-        const int dm = (int)next.v[PK_DRAFT_MAX].num;
-        const size_t cm = (size_t)next.v[PK_CACHE_MIB].num;
-        if (dm != c->draft_max) msg(ch, CHAT_ERR, "note: preset %s has draft_max %d, drafting stays as loaded (%d)\n", arg, dm, c->draft_max);
-        if (cm != c->cache_mib) msg(ch, CHAT_ERR, "note: preset %s has cache_mib %zu, the expert cache stays as loaded (%zu)\n", arg, cm, c->cache_mib);
-        msg(ch, CHAT_OUT, "preset %s for the next turns\n", arg);
-    } else msg(ch, CHAT_ERR, "unknown command '%s' (try /help)\n", line);
-    return 0;
 }
 
 // ---- the message-list entry (M2p-a): a whole conversation rendered as the CLI's turns would have rendered it, for the server's engine

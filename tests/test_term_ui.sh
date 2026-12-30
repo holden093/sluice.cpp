@@ -1,6 +1,6 @@
 #!/bin/bash
 # No-model test of the terminal text rules (TR1 part 1): tests/test_term_ui.c. Usage: tests/test_term_ui.sh [build dir]
-# Needs the build's libsluicecore.a (cmake --build <dir> --target sluicecore). It compiles the test by hand because it includes src/tui.c.
+# Needs the build's libsluicecore.a (cmake --build <dir> --target sluicecore).
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 build=${1:-build}

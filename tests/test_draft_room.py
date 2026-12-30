@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Drafting at the end of the context: a verify batch never passes it (docs/dev/testing.md, "draft_room").
 
-usage: test_draft_room.py SLUICE SLUICE_SERVER MAKE_SYNTH WORKDIR [case ...]   (cases: oneshot chat server)
+usage: test_draft_room.py SLUICE SLUICE_SERVER MAKE_SYNTH WORKDIR [case ...]   (cases: oneshot server)
 
-The room of a draft batch is computed from model_context_reach: -c here, on the CPU; on the GPU (Qwen4 drafts there since Q4.9f), the attention's reach (the GPU cases are q4_gpu_draft_tiny's). Each of the three draft loops
-(main.c, chat.c, bridge/engine_real.c) is driven to the end of a small context on the synthetic models; a batch that ignores the room ends the program with "context full".
+The room of a draft batch is computed from model_context_reach: -c here, on the CPU; on the GPU (Qwen4 drafts there since Q4.9f), the attention's reach (the GPU cases are q4_gpu_draft_tiny's). Each of the two active draft loops
+(main.c, bridge/engine_real.c) is driven to the end of a small context on the synthetic models; a batch that ignores the room ends the program with "context full".
 SLUICE_TEST_LAUNCHER is put before every program.
 """
 import http.client
@@ -19,7 +19,7 @@ CTX = 128
 DRAFT = "4"
 
 cli, server_bin, make_synth, work = sys.argv[1:5]
-cases = sys.argv[5:] or ["oneshot", "chat", "server"]
+cases = sys.argv[5:] or ["oneshot", "server"]
 os.makedirs(work + "/xdg", exist_ok=True)
 launcher = shlex.split(os.environ.get("SLUICE_TEST_LAUNCHER", ""))
 env = dict(os.environ, XDG_CONFIG_HOME=work + "/xdg")
@@ -49,11 +49,6 @@ def oneshot(name, model):
     rc, err = run(model, ["-p", "hello", "-n", "500", "--ignore-eos", "--temp", "0", "--stats"])
     check(rc == 0 and "context full at %d tokens" % CTX in err, "oneshot %s: the reply stops at the end of the context (status %d)" % (name, rc))
     check(" drafted" in err and " 0 drafted" not in err, "oneshot %s: the head drafted" % name)
-
-
-def chat(name, model):
-    rc, err = run(model, ["-i", "--think", "off", "--ignore-eos", "-n", "500", "--temp", "0"], "hi\n/quit\n", {"SLUICE_TEST_REPL": "1"})
-    check(rc == 0 and "context full at %d tokens" % CTX in err, "chat %s: the reply stops at the end of the context and the session goes on (status %d)" % (name, rc))
 
 
 def server(name, model):
@@ -97,6 +92,6 @@ def server(name, model):
 
 for case in cases:
     for name, model in models:
-        {"oneshot": oneshot, "chat": chat, "server": server}[case](name, model)
+        {"oneshot": oneshot, "server": server}[case](name, model)
 print("%d failures" % len(failures))
 sys.exit(1 if failures else 0)

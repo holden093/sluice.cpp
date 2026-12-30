@@ -1,5 +1,5 @@
 // M2p-a: the tokens that the real engine renders for a whole conversation (chat_render_messages, through engine_tokenize) equal the tokens that chat.c's own turns feed the model for the same
-// two-turn conversation (chat_new, chat_run_turn with callbacks, as the CLI's --tui drives them), on both synthetic models; and the per-turn usage of chat_run_turn is in tokens.
+// two-turn conversation (chat_new, chat_run_turn with callbacks), on both synthetic models; and the per-turn usage of chat_run_turn is in tokens.
 // The model is random, so its reply is bytes: the first user message of a list is used for which the greedy reply is valid UTF-8 that tokenizes back to the generated tokens
 // (only then can a client send it back and the template render the same tokens). Usage: test_chat_parity WORKDIR
 #define _GNU_SOURCE
@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
         sampler_scored *sbuf = xmalloc((size_t)nv * sizeof *sbuf);
         sampler smp;
         sampler_init(&smp, 0, 0, 0, 1);
-        repl_cfg c = {.m = r.m, .tk = r.tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = &r.st, .n_ctx = r.n_ctx, .n_ubatch = r.n_ubatch, .n_predict = 2};
+        chat_cfg c = {.m = r.m, .tk = r.tk, .smp = &smp, .sbuf = sbuf, .logits = logits, .st = &r.st, .n_ctx = r.n_ctx, .n_ubatch = r.n_ubatch, .n_predict = 2};
         sink out = {0};
         chat_ui ui = {.u = &out, .token = on_token, .message = on_message, .reply_end = on_reply_end};
         tools_configure(TOOLS_OFF, NULL, 0); // the CLI does this without --tools: no tools block in the first prompt

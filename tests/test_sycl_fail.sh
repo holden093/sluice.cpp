@@ -1,6 +1,6 @@
 #!/bin/bash
 # E5.0: SYCL errors (OUT_OF_RESOURCES, DEVICE_LOST, an asynchronous error) are caught: one error that names the kernel and the memory state, a non-zero exit by
-# return (not an abort or a core dump), the terminal restored in --tui. The failures are injected by SLUICE_TEST_SYCL_FAIL=KIND:WHERE[:N] (src/sycl/sycl_guard.cpp;
+# return (not an abort or a core dump). The failures are injected by SLUICE_TEST_SYCL_FAIL=KIND:WHERE[:N] (src/sycl/sycl_guard.cpp;
 # KIND oor, lost, async, escape; WHERE a kernel name or #N, the Nth kernel entry). Without it nothing changes. Usage: tests/test_sycl_fail.sh model.gguf [build dir]
 set -u
 model=$(readlink -f "${1:?usage: tests/test_sycl_fail.sh model.gguf [build dir]}")
@@ -78,9 +78,4 @@ rc=$?
 [ $rc -eq 1 ] && grep -q "SLUICE_TEST_SYCL_FAIL=bogus: wanted KIND:WHERE" bad.err
 check "a malformed switch is refused" $?
 
-cd "$build/.." || exit 1
-for kind in oor lost async; do
-    python3 -I "$here/pty_drive.py" "tui_gpufail:$kind" "$S" "$model" "$out" | tee "$out/pty_tui_gpufail_$kind.log"
-    check "pty --tui, $kind" "${PIPESTATUS[0]}"
-done
 exit $fail
