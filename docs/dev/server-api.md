@@ -79,7 +79,7 @@ A prompt that is **identical** to the one before is a request that differs at it
 
 To get reuse, send earlier assistant messages back exactly as you received them: `content`, `reasoning_content` and `tool_calls` with the same `id` values. The engine renders the previous answer from the messages, and if its template renders it differently from the tokens that it generated (for example a template that drops the thinking of earlier turns), the prompts differ at that message and the reuse stops there. This is an open question for the Qwen templates; the stand-in's word `stub:render_differs` tests it.
 
-**Text with and without reuse.** Reuse does not promise the text that a fresh start would give. A batched computation and a token-by-token one can differ in the last bits (on the GPU: DASLab's IQ3 files from 4 tokens a batch on; from 64 tokens a batch nothing is promised for any file), so a reused conversation can continue with slightly different, equally valid text ([what was measured](sycl-kernels.md#batch-size-and-bits-measured-at-m12)).
+**Text with and without reuse.** Reuse does not promise the text that a fresh start would give. A batched computation and a token-by-token one can differ in the last bits (from 64 tokens a batch nothing is promised for any file), so a reused conversation can continue with slightly different, equally valid text ([what was measured](sycl-kernels.md#batch-size-and-bits-measured-at-m12)).
 
 **One slot.** Every request replaces what the slot holds, also one that was cancelled or that failed: the slot holds what the engine really computed, so a retry of a request that was cancelled in the middle of its prompt reuses the part that was done. Two clients that send different conversations in turn therefore find each other's slot: only what the conversations share is reused (the start of the template, a shared system prompt), never the rest. Use one slot for one conversation, or start several servers.
 
@@ -298,7 +298,7 @@ It follows [Anthropic's page](https://platform.claude.com/docs/en/api/messages/c
 With an `anthropic-version` header, the list has Anthropic's shape ([its page](https://platform.claude.com/docs/en/api/models/list)):
 
 ```json
-{"data": [{"type": "model", "id": "sluice", "display_name": "sluice: Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+{"data": [{"type": "model", "id": "sluice", "display_name": "sluice: qwen4-35b-a3b-gsq-v2-q3.sluice",
    "created_at": "2026-12-04T09:00:00Z", "max_input_tokens": 32768}],
  "first_id": "sluice", "last_id": "sluice", "has_more": false}
 ```
@@ -344,7 +344,7 @@ The list holds the model and one entry for each preset. A request with an `anthr
 ```json
 {"object": "list", "data": [
   {"id": "sluice", "object": "model", "created": 1796515200, "owned_by": "sluice",
-   "meta": {"file": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "quantization": "IQ4_XS", "sha256": null, "n_ctx": 32768}},
+   "meta": {"file": "qwen4-35b-a3b-gsq-v2-q3.sluice", "quantization": "XE2_Q3", "sha256": null, "n_ctx": 32768}},
   {"id": "sluice:planner", "object": "model", "created": 1796515200, "owned_by": "sluice"}]}
 ```
 
@@ -427,7 +427,7 @@ Example:
 
 ```json
 {"api_version": 1, "state": "busy",
- "model": {"file": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "quantization": "IQ4_XS"},
+ "model": {"file": "qwen4-35b-a3b-gsq-v2-q3.sluice", "quantization": "XE2_Q3"},
  "context": {"used": 4205, "limit": 32768, "configured": 32768},
  "speed": {"generation_live": 11.4, "generation_last": 10.9, "prompt_last": 35.1},
  "expert_cache": {"size_bytes": 8589934592, "target_bytes": 8589934592, "hit_rate": 95.2, "phase": "steady",

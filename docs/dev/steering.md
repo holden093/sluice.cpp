@@ -23,9 +23,6 @@ Activation steering modifies hidden states during the forward pass using a per-l
 
 ## Forward-pass hooks
 
-- **Qwen3.6 (`qwen35moe`):**
-  - CPU: `layer_tail` (`src/model.c`) right after the post-FFN residual add (`nf` rows of width `n_embd`).
-  - GPU: `record_b` (`src/sycl/gpu_sycl.cpp`) right after `sk_combine` (`n` rows of width `n_embd`).
 - **Qwen4 (`qwen4exp`, 4-stream hyper-connection residual):**
   - CPU: `model_q4_run_layer` (`src/model_qwen4.c`) right after the FFN `model_q4_hc_combine`, applied consistently to all `nf * hc` stream rows of width `n_embd`.
   - GPU: `q4_layer_run` (`src/sycl/gpu_sycl.cpp`) right after the FFN `sk_hc_combine` (`rf.n * hc` rows of width `n_embd`). When steering is active for a layer, the cross-layer combine+norm fusion (`sk_hc_combine_norm`) is bypassed for that layer only; when steering is off or inactive for that layer, the fused path runs with zero overhead.
