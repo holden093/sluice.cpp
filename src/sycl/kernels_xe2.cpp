@@ -6,6 +6,7 @@
 #include "kernels_xe2.h"
 #include "sycl_dev.hpp"
 #include "sycl_kernels.h"
+#include "sycl_pack.h"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/sycl.hpp>
@@ -146,6 +147,14 @@ struct Scratch {
     size_t bytes = 0;
 };
 Scratch g_xe2_bp, g_xe2_dp, g_xe2_apre, g_xe2_wdpre;
+Scratch g_xe2_stage_bp, g_xe2_stage_dp;
+unsigned g_xe2_stage_gen = 0;
+struct Xe2ExpPk {
+    bool valid = false;
+    uint32_t type = 0, n_in = 0, n_tiles = 0;
+    const uint32_t *tiles = nullptr, *in_idx = nullptr;
+};
+Xe2ExpPk g_xe2_exp_pk;
 int g_xe2_experts_last = SK_EXP_NONE;
 int g_xe2_experts_mv = getenv("SK_EXP_NOMV") == nullptr;
 
@@ -1128,16 +1137,103 @@ int sk_xe2_experts_few(uint32_t type, const uint32_t *tiles, int n_tiles, int n_
 int sk_xe2_experts_last(void) { return g_xe2_experts_last; }
 void sk_xe2_experts_allow_mv(int on) { g_xe2_experts_mv = on ? 1 : 0; }
 
+sk_xe2_pack sk_xe2_pack_stage(const int8_t *q, const float *d, int n_in, int n) {
+    sk_enter("sk_xe2_pack_stage");
+    if (n_in <= 0 || n_in % 32 != 0 || n <= 0) die("sycl xe2: pack_stage of %d inputs of %d values", n, n_in);
+    const uint32_t nt = (static_cast<uint32_t>(n) + SK_TILE - 1) / SK_TILE;
+    const uint32_t subs = static_cast<uint32_t>(n_in) >> 5;
+    sk_guard("q", q, static_cast<size_t>(n) * static_cast<size_t>(n_in));
+    sk_guard("d", d, static_cast<size_t>(n) * subs * 4);
+    uint8_t *bp = static_cast<uint8_t *>(scratch_get(g_xe2_stage_bp, static_cast<size_t>(nt) * 4 * subs * 512));
+    float   *dp = static_cast<float   *>(scratch_get(g_xe2_stage_dp, static_cast<size_t>(nt) * 4 * subs * 16 * 4));
+    xe2_pack_inputs(nullptr, nt, nullptr, static_cast<uint32_t>(n), q, d, static_cast<uint32_t>(n_in), bp, dp);
+    return {bp, dp, n_in, n, ++g_xe2_stage_gen};
+}
+
+void sk_xe2_mm_pk(uint32_t type, const sk_xe2_pack *pk, const void *p0, const void *p1, const void *p2,
+                  float *y, int n_in, int n_rows, int n) {
+    sk_enter("sk_xe2_mm_pk");
+    check_xe2_args(type, n_in);
+    if (n_rows <= 0 || n <= 0) return;
+    if (!pk || pk->gen != g_xe2_stage_gen || pk->n_in != n_in || pk->n != n)
+        die("sycl xe2: stale or mismatched packed input (gen %u/%u, n_in %d/%d, n %d/%d)",
+            pk ? pk->gen : 0u, g_xe2_stage_gen, pk ? pk->n_in : -1, n_in, pk ? pk->n : -1, n);
+    if (n < SK_MM_MIN_N || n_rows < 8)
+        die("sycl xe2: sk_xe2_mm_pk requires n >= %d and n_rows >= 8 (got n=%d, n_rows=%d)", SK_MM_MIN_N, n, n_rows);
+    guard_xe2_planes(type, p0, p1, p2, n_in, n_rows);
+    sk_guard("bp", pk->bp, 1);
+    sk_guard("dp", pk->dp, 1);
+    sk_guard("y", y, static_cast<size_t>(n) * static_cast<size_t>(n_rows) * 4);
+    const uint32_t nt = (static_cast<uint32_t>(n) + SK_TILE - 1) / SK_TILE;
+    launch_dense_mm(type, static_cast<const uint8_t *>(p0), static_cast<const uint8_t *>(p1), static_cast<const uint8_t *>(p2),
+                    pk->bp, pk->dp, y, static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_rows), static_cast<uint32_t>(n), nt);
+}
+
+int sk_xe2_ew_quant_pack(uint32_t type, const float *gate, const float *up,
+                         const uint32_t *tiles, int n_tiles, const uint32_t *in_idx,
+                         int8_t *q, float *d, int n_in, int n_rows, size_t rows) {
+    sk_enter("sk_xe2_ew_quant_pack");
+    (void)n_rows;
+    check_xe2_args(type, n_in);
+    g_xe2_exp_pk.valid = false;
+    const bool can_pack = tiles && in_idx && n_tiles > 0 && !sk_xe2_experts_few(type, tiles, n_tiles, n_in);
+    if (!can_pack) {
+        sk_ew_quant(1, type, gate, up, q, d, rows * static_cast<size_t>(n_in), 1);
+        return 0;
+    }
+    const size_t subs = static_cast<size_t>(n_in) >> 5, nt = static_cast<size_t>(n_tiles);
+    const size_t values = rows * static_cast<size_t>(n_in);
+    sk_guard("gate", gate, values * 4);
+    sk_guard("up", up, values * 4);
+    sk_guard("q", q, values);
+    sk_guard("d", d, subs * rows * 4);
+    sk_guard("tiles", tiles, nt * 16);
+    sk_guard("in_idx", in_idx, 4);
+    uint8_t *bp = static_cast<uint8_t *>(scratch_get(g_xe2_bp, nt * 4 * subs * 512));
+    float   *dp = static_cast<float   *>(scratch_get(g_xe2_dp, nt * 4 * subs * 16 * 4));
+    sk_ew_quant_pack_launch(type, gate, up, q, d, static_cast<uint32_t>(n_in), tiles, static_cast<uint32_t>(n_tiles), in_idx,
+                            reinterpret_cast<uint32_t *>(bp), dp, nullptr);
+    g_xe2_exp_pk = {true, type, static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_tiles), tiles, in_idx};
+    return 1;
+}
+
+void sk_xe2_mm_experts_pk(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles,
+                          const uint32_t *in_idx, const uint32_t *out_idx,
+                          const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride) {
+    sk_enter("sk_xe2_mm_experts_pk");
+    check_xe2_args(type, n_in);
+    const Xe2ExpPk &s = g_xe2_exp_pk;
+    if (!s.valid || s.type != type || s.n_in != static_cast<uint32_t>(n_in) ||
+        s.n_tiles != static_cast<uint32_t>(n_tiles) || s.tiles != tiles || s.in_idx != in_idx)
+        die("sycl xe2: sk_xe2_mm_experts_pk does not match sk_xe2_ew_quant_pack (type %u/%u, n_in %d/%u, tiles %d/%u)",
+            type, s.type, n_in, s.n_in, n_tiles, s.n_tiles);
+    g_xe2_exp_pk.valid = false;
+    if (n_tiles <= 0 || n_rows <= 0) return;
+    sk_guard_table("table", table, tiles, n_tiles, xe2_expert_stride(type, n_in, n_rows, 64), 1);
+    sk_guard("q", q, 1); sk_guard("d", d, 1); sk_guard("y", y, 1);
+    g_xe2_experts_last = SK_EXP_MM;
+    launch_expert_mm(type, table, nullptr, static_cast<const uint8_t *>(g_xe2_bp.p), static_cast<const float *>(g_xe2_dp.p),
+                     tiles, static_cast<uint32_t>(n_tiles), out_idx, y, nullptr,
+                     static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_rows), static_cast<uint32_t>(y_stride));
+}
+
 void sk_xe2_reset_scratch(void) {
     if (g_xe2_bp.p) sycl::free(g_xe2_bp.p, Q());
     if (g_xe2_dp.p) sycl::free(g_xe2_dp.p, Q());
     if (g_xe2_apre.p) sycl::free(g_xe2_apre.p, Q());
     if (g_xe2_wdpre.p) sycl::free(g_xe2_wdpre.p, Q());
+    if (g_xe2_stage_bp.p) sycl::free(g_xe2_stage_bp.p, Q());
+    if (g_xe2_stage_dp.p) sycl::free(g_xe2_stage_dp.p, Q());
     g_xe2_bp = {};
     g_xe2_dp = {};
     g_xe2_apre = {};
     g_xe2_wdpre = {};
+    g_xe2_stage_bp = {};
+    g_xe2_stage_dp = {};
+    g_xe2_exp_pk = {};
 }
-size_t sk_xe2_scratch_bytes(void) { return g_xe2_bp.bytes + g_xe2_dp.bytes + g_xe2_apre.bytes + g_xe2_wdpre.bytes; }
+size_t sk_xe2_scratch_bytes(void) {
+    return g_xe2_bp.bytes + g_xe2_dp.bytes + g_xe2_apre.bytes + g_xe2_wdpre.bytes + g_xe2_stage_bp.bytes + g_xe2_stage_dp.bytes;
+}
 
 } // extern "C"

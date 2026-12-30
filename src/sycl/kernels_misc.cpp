@@ -1958,7 +1958,8 @@ static void ew_quant_pack_run(const float *x, const float *b, int8_t *q, float *
 
 void sk_ew_quant_pack_launch(uint32_t wtype, const float *x, const float *b, int8_t *q, float *dq, uint32_t n_in, const uint32_t *tiles, uint32_t n_tiles, const uint32_t *in_idx, uint32_t *bp,
                              float *dp, int *xs) {
-    if (n_in % 256 != 0 || n_tiles == 0) die("sycl kernels: ew_quant_pack of %u values, %u tiles", n_in, n_tiles);
+    const uint32_t qk = is_q80_wtype(wtype) ? 32u : 256u;
+    if (n_in % qk != 0 || n_tiles == 0) die("sycl kernels: ew_quant_pack of %u values, %u tiles", n_in, n_tiles);
     if (is_q80_wtype(wtype)) ew_quant_pack_run<32, false>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
     else if (wtype == T_Q4_K || wtype == T_Q5_K) ew_quant_pack_run<256, true>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
     else ew_quant_pack_run<256, false>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);

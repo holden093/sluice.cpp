@@ -298,6 +298,8 @@ struct In {
     // Q4.10k-d hook G1 (SLUICE_PACK_ONCE=1): the float rows packed ONCE for the matrix engine (BF16 products); valid until the next block input is packed (sycl_pack.h)
     bool has_pk = false;
     sk_bfpack pk = {};
+    bool has_xe2_pk = false;
+    sk_xe2_pack xe2_pk = {};
 };
 In in_one(int fmt, const float *x, const int8_t *q, const float *d) { return {x, fmt == GPU_IN_Q8_0 ? q : nullptr, fmt == GPU_IN_Q8_0 ? d : nullptr, fmt == GPU_IN_Q8_K ? q : nullptr, fmt == GPU_IN_Q8_K ? d : nullptr}; }
 
@@ -317,6 +319,10 @@ void mm_raw(uint32_t type, const void *w, size_t row_bytes, const In &in, float 
 void mm(const matrix *w, const In &in, float *y, int n) {
     if (gguf_is_xe2(w->t->type)) {
         if (in.q8 == nullptr) die("gpu: a matrix of weight type %u has no Q8_0 input", w->t->type);
+        if (in.has_xe2_pk && in.xe2_pk.n_in == w->n_in && in.xe2_pk.n == n && n >= SK_MM_MIN_N && w->n_out >= 8) {
+            sk_xe2_mm_pk(w->t->type, &in.xe2_pk, w->plane[0], w->plane[1], w->plane[2], y, w->n_in, w->n_out, n);
+            return;
+        }
         sk_xe2_mm(w->t->type, w->plane[0], w->plane[1], w->plane[2], in.q8, in.d8, y, w->n_in, w->n_out, n);
         return;
     }
@@ -328,8 +334,22 @@ bool pack_once() {
     static const bool on = getenv("SLUICE_PACK_ONCE") != nullptr && strcmp(getenv("SLUICE_PACK_ONCE"), "0") != 0;
     return on;
 }
+bool xe2_fuse_on() {
+    static const bool off = getenv("SLUICE_XE2_NO_FUSE") != nullptr && strcmp(getenv("SLUICE_XE2_NO_FUSE"), "0") != 0;
+    return !off;
+}
 // Packs the float input of a block for the BF16 matrices among ms that the matrix engine serves (at least one, n >= SK_MM_MIN_N); the previous stage's pack ends here.
+// For XE2_* matrices (on by default unless SLUICE_XE2_NO_FUSE=1), packs Q8_0 once whenever 2+ matrices in the block share the same n_in.
 void pack_in(In &in, int n, std::initializer_list<const matrix *> ms) {
+    if (xe2_fuse_on() && n >= SK_MM_MIN_N && in.q8 != nullptr) {
+        int kx = 0, xn_in = 0;
+        for (const matrix *w : ms)
+            if (w->t && gguf_is_xe2(w->t->type) && w->n_out >= 8 && (kx == 0 || w->n_in == xn_in)) { xn_in = w->n_in; kx++; }
+        if (kx >= 2) {
+            in.xe2_pk = sk_xe2_pack_stage(in.q8, in.d8, xn_in, n);
+            in.has_xe2_pk = true;
+        }
+    }
     if (!pack_once()) return;
     int k = 0, n_in = 0;
     for (const matrix *w : ms)
@@ -534,12 +554,12 @@ bool use_generic(const gpu *g, uint32_t type, int n_tiles, int n_in) {
 
 // The routed experts' gate and up of layer il for n_tiles tiles into gate and up: the one call of record_b (qwen35moe's decode) and q4_moe (qwen4exp's layer), so that both pass the
 // planar flag of a layer whose slots the cache's hook repacked (SK_PLANAR; IQ3_S layers) and no path can read repacked slots as the GGUF layout.
-void experts_gate_up(gpu *g, int il, int n_tiles) {
+void experts_gate_up(gpu *g, int il, int n_tiles, const int8_t *qx, const float *qxd) {
     const model *m = g->m;
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
     if (gguf_is_xe2(l->type_gate) || gguf_is_xe2(l->type_up)) {
-        sk_xe2_mm_experts2(l->type_gate, l->type_up, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, a->qx, a->qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
+        sk_xe2_mm_experts2(l->type_gate, l->type_up, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, qx, qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
         return;
     }
     const uint32_t pl = g->planar[il] ? SK_PLANAR : 0;
@@ -577,7 +597,7 @@ void record_b(gpu *g, int il, int n, int n_tiles) {
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
     const int D = m->n_embd, F = m->n_ff;
-    experts_gate_up(g, il, n_tiles);
+    experts_gate_up(g, il, n_tiles, a->qx, a->qxd);
     prof(g, "experts gate+up");
     sk_ew_quant(1, l->type_down, a->gate, a->up, a->qhid, a->qhidd, (size_t)n * m->n_used * F, 1);
     prof(g, "experts silu+quant");
@@ -1060,8 +1080,11 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     mm(&l->gate_inp_shexp, in, a->sh_g, n);
     q4_prof_part(g, "moe_route.shared_gate");
     q4_tap(r, "ffn_shg", a->sh_g, n, 1);
-    quant(l->type_up, x, n, D, a->qx, a->qxd); // the experts' input: Q8_K, shared by gate and up
-    q4_prof_part(g, "moe_route.quant_experts");
+    const bool reuse_q8 = xe2_fuse_on() && (fmts & fmt_bit(GPU_IN_Q8_0)) && in_format(l->type_up) == GPU_IN_Q8_0 && in.q8 != nullptr;
+    if (!reuse_q8) {
+        quant(l->type_up, x, n, D, a->qx, a->qxd); // the experts' input: Q8_K (or Q8_0 when not shared with block_in)
+        q4_prof_part(g, "moe_route.quant_experts");
+    }
     sk_route(a->logits_r, a->ids, a->weights, n, E);
     sk_wait(); // the CPU reads the routed ids
     q4_prof_end(g, "moe_route", "moe_route.route");
@@ -1083,9 +1106,14 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
         t[3] = e1.prefetch_wait_seconds - e0.prefetch_wait_seconds;
         t[4] = 0;
     }
-    experts_gate_up(g, r.il, n_tiles);
+    experts_gate_up(g, r.il, n_tiles, reuse_q8 ? in.q8 : a->qx, reuse_q8 ? in.d8 : a->qxd);
     q4_prof_part(g, "moe_experts.gate_up");
-    if (pack_once() && !g->generic_experts && !gguf_is_xe2(l->type_down) && !q4_tapped(r, "ffn_hidden") && in_format(l->type_down) != GPU_IN_FLOAT) { // Q4.10k-d hook G3: silu * up, its quantization and the matrix unit's packed form in one launch
+    if (xe2_fuse_on() && gguf_is_xe2(l->type_down) && !q4_tapped(r, "ffn_hidden")) {
+        const int packed = sk_xe2_ew_quant_pack(l->type_down, a->gate, a->up, a->tiles, n_tiles, a->mem_row, a->qhid, a->qhidd, F, D, (size_t)n * R);
+        q4_prof_part(g, "moe_experts.silu_quant_pack");
+        if (packed) sk_xe2_mm_experts_pk(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, a->qhid, a->qhidd, a->down, F, D, D);
+        else experts_down(g, l, n_tiles);
+    } else if (pack_once() && !g->generic_experts && !gguf_is_xe2(l->type_down) && !q4_tapped(r, "ffn_hidden") && in_format(l->type_down) != GPU_IN_FLOAT) { // Q4.10k-d hook G3: silu * up, its quantization and the matrix unit's packed form in one launch
         const int packed = sk_ew_quant_pack(l->type_down, a->gate, a->up, a->tiles, n_tiles, a->mem_row, a->qhid, a->qhidd, F, l->row_down, D, (size_t)n * R);
         q4_prof_part(g, "moe_experts.silu_quant_pack");
         if (packed) sk_mm_experts_pk(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, a->qhid, a->qhidd, a->down, F, D, D);

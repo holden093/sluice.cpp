@@ -14,6 +14,28 @@ extern "C" {
 void sk_xe2_mv(uint32_t type, const void *p0, const void *p1, const void *p2,
                const int8_t *q, const float *d, float *y, int n_in, int n_rows);
 
+// Staged packed Q8_0 input for dense XE2 products sharing one block input.
+// Lifetime: valid until the next sk_xe2_pack_stage call (separate from routed-expert scratch).
+typedef struct sk_xe2_pack {
+    const uint8_t *bp;
+    const float *dp;
+    int n_in, n;
+    unsigned gen;
+} sk_xe2_pack;
+
+sk_xe2_pack sk_xe2_pack_stage(const int8_t *q, const float *d, int n_in, int n);
+void sk_xe2_mm_pk(uint32_t type, const sk_xe2_pack *pk, const void *p0, const void *p1, const void *p2,
+                  float *y, int n_in, int n_rows, int n);
+
+// Fused silu(gate) * up -> Q8_0 quantize -> optional VNNI pack for routed XE2 experts' down input.
+// Returns 1 when packed (caller must invoke sk_xe2_mm_experts_pk next), 0 when only q/d were written.
+int sk_xe2_ew_quant_pack(uint32_t type, const float *gate, const float *up,
+                         const uint32_t *tiles, int n_tiles, const uint32_t *in_idx,
+                         int8_t *q, float *d, int n_in, int n_rows, size_t rows);
+void sk_xe2_mm_experts_pk(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles,
+                          const uint32_t *in_idx, const uint32_t *out_idx,
+                          const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride);
+
 // Dense batch product (n >= 1). Bit-exact across n = 1..63; joint_matrix 8x16x32 for n >= 64.
 void sk_xe2_mm(uint32_t type, const void *p0, const void *p1, const void *p2,
                const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n);

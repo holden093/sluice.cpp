@@ -3612,6 +3612,90 @@ static int check_xe2_standalone() {
     }
     run_exp_case("xe2 exp mixed few Q2+Q3", T_XE2_Q2, T_XE2_Q3, few, true);
     run_exp_case("xe2 exp mixed batch Q2+Q3", T_XE2_Q2, T_XE2_Q3, batch, false);
+    // 4. Staged dense pack_once (sk_xe2_pack_stage + sk_xe2_mm_pk) bit-exact vs sk_xe2_mm
+    {
+        const int n_in = 256, n_rows = 64, n_max = 256, psubs = n_in / 32;
+        float *x = (float *)sy_alloc_shared((size_t)n_max * n_in * 4);
+        int8_t *q = (int8_t *)sy_alloc_shared((size_t)n_max * n_in);
+        float *d = (float *)sy_alloc_shared((size_t)n_max * psubs * 4);
+        float *y0 = (float *)sy_alloc_shared((size_t)n_max * n_rows * 4);
+        float *y1 = (float *)sy_alloc_shared((size_t)n_max * n_rows * 4);
+        fill_inputs(x, n_max, n_in, 9911u);
+        sk_quant_q8_0(x, q, d, n_max * n_in);
+        sk_wait();
+        for (int ti = 0; ti < 4; ti++) {
+            const uint32_t t = types[ti];
+            uint8_t *wbuf = nullptr; const uint8_t *p0, *p1, *p2; size_t rp0, rp1, rp2;
+            fill_xe2_planes(t, n_in, n_rows, 500u + t, &wbuf, &p0, &p1, &p2, &rp0, &rp1, &rp2, true);
+            for (int n : {64, 128, 256}) {
+                sk_xe2_pack pk = sk_xe2_pack_stage(q, d, n_in, n);
+                sk_xe2_mm_pk(t, &pk, p0, p1, p2, y1, n_in, n_rows, n);
+                sk_xe2_mm(t, p0, p1, p2, q, d, y0, n_in, n_rows, n);
+                sk_wait();
+                const long bad = bits_differ(y0, y1, (size_t)n * n_rows);
+                if (bad) { fprintf(stderr, "xe2 pack_stage %s n=%d: %ld bits differ  FAIL\n", tnames[ti], n, bad); ok = 0; }
+            }
+            sy_free(wbuf);
+        }
+        fprintf(stderr, "%-48s ok\n", "xe2 pack_stage bit-exact (Q8..Q2, n=64/128/256)");
+        sy_free(x); sy_free(q); sy_free(d); sy_free(y0); sy_free(y1);
+    }
+
+    // 5. Fused silu+quant+pack (sk_xe2_ew_quant_pack + sk_xe2_mm_experts_pk) bit-exact vs unfused (including n_in % 256 != 0)
+    for (int f_in : {512, 96}) {
+        const int f_rows = 64, ne = 4, f_subs = f_in / 32;
+        const uint32_t t = f_in == 512 ? T_XE2_Q4 : T_XE2_Q3;
+        std::vector<uint8_t *> bufs(ne);
+        const void **tab = (const void **)sy_alloc_shared((size_t)ne * sizeof(void *));
+        for (int e = 0; e < ne; e++) {
+            const uint8_t *p0, *p1, *p2; size_t r0, r1, r2;
+            fill_xe2_planes(t, f_in, f_rows, 800u + (unsigned)f_in + (unsigned)e, &bufs[e], &p0, &p1, &p2, &r0, &r1, &r2, false);
+            tab[e] = bufs[e];
+        }
+        for (int is_batch = 0; is_batch < 2; is_batch++) {
+            const int cnt[4] = {is_batch ? 1 : 1, is_batch ? 40 : 2, is_batch ? 7 : 3, is_batch ? 70 : 1};
+            int start[5] = {0};
+            for (int e = 0; e < ne; e++) start[e + 1] = start[e] + cnt[e];
+            const int total = start[ne];
+            uint32_t *tiles = (uint32_t *)sy_alloc_shared(256 * 4 * sizeof(uint32_t));
+            uint32_t *mem_row = (uint32_t *)sy_alloc_shared((size_t)total * sizeof(uint32_t));
+            for (int m = 0; m < total; m++) mem_row[m] = (uint32_t)((total - 1) - m);
+            const uint32_t n_tiles = build_tiles(tiles, start, ne, SK_TILE);
+            float *gt = (float *)sy_alloc_shared((size_t)total * f_in * 4);
+            float *up = (float *)sy_alloc_shared((size_t)total * f_in * 4);
+            float *hid = (float *)sy_alloc_shared((size_t)total * f_in * 4);
+            int8_t *q0 = (int8_t *)sy_alloc_shared((size_t)total * f_in);
+            int8_t *q1 = (int8_t *)sy_alloc_shared((size_t)total * f_in);
+            float *d0 = (float *)sy_alloc_shared((size_t)total * f_subs * 4);
+            float *d1 = (float *)sy_alloc_shared((size_t)total * f_subs * 4);
+            float *y0 = (float *)sy_alloc_shared((size_t)total * f_rows * 4);
+            float *y1 = (float *)sy_alloc_shared((size_t)total * f_rows * 4);
+            fill_inputs(gt, total, f_in, 31337u + (unsigned)is_batch);
+            fill_inputs(up, total, f_in, 73313u + (unsigned)is_batch);
+            sk_ew(1, gt, hid, up, nullptr, (size_t)total * f_in, 1);
+            sk_quant_q8_0(hid, q0, d0, total * f_in);
+            sk_xe2_mm_experts(t, tab, tiles, (int)n_tiles, mem_row, mem_row, q0, d0, y0, f_in, f_rows, f_rows);
+            sk_wait();
+            const int pk = sk_xe2_ew_quant_pack(t, gt, up, tiles, (int)n_tiles, mem_row, q1, d1, f_in, f_rows, (size_t)total);
+            if (pk) sk_xe2_mm_experts_pk(t, tab, tiles, (int)n_tiles, mem_row, mem_row, q1, d1, y1, f_in, f_rows, f_rows);
+            else sk_xe2_mm_experts(t, tab, tiles, (int)n_tiles, mem_row, mem_row, q1, d1, y1, f_in, f_rows, f_rows);
+            sk_wait();
+            const long bad_q = memcmp(q0, q1, (size_t)total * f_in) != 0;
+            const long bad_d = bits_differ(d0, d1, (size_t)total * f_subs);
+            const long bad_y = bits_differ(y0, y1, (size_t)total * f_rows);
+            const int want_pk = is_batch ? 1 : 0;
+            if (pk != want_pk || bad_q || bad_d || bad_y) {
+                fprintf(stderr, "xe2 ew_quant_pack n_in=%d batch=%d: pk=%d(want %d) q=%ld d=%ld y=%ld  FAIL\n", f_in, is_batch, pk, want_pk, bad_q, bad_d, bad_y);
+                ok = 0;
+            }
+            sy_free(tiles); sy_free(mem_row); sy_free(gt); sy_free(up); sy_free(hid);
+            sy_free(q0); sy_free(q1); sy_free(d0); sy_free(d1); sy_free(y0); sy_free(y1);
+        }
+        for (int e = 0; e < ne; e++) sy_free(bufs[e]);
+        sy_free(tab);
+        fprintf(stderr, "%-48s ok\n", (std::string("xe2 ew_quant_pack bit-exact n_in=") + std::to_string(f_in)).c_str());
+    }
+
     sk_xe2_reset_scratch();
     return ok;
 }
