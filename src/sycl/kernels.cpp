@@ -87,7 +87,12 @@ inline uint32_t ldw2(const uint8_t *a) {
     const uint32_t *p = reinterpret_cast<const uint32_t *>(u & ~static_cast<uintptr_t>(3));
     return (u & 2) != 0 ? (p[0] >> 16) | (p[1] << 16) : p[0];
 }
+#if defined(__SYCL_DEVICE_ONLY__)
+extern "C" SYCL_EXTERNAL int __spirv_SDotKHR(int, int, int);
+inline int dot4(uint32_t a, uint32_t b) { return __spirv_SDotKHR(static_cast<int>(a), static_cast<int>(b), 0); }
+#else
 inline int dot4(uint32_t a, uint32_t b) { return sycl::ext::oneapi::dot_acc(static_cast<int32_t>(a), static_cast<int32_t>(b), 0); }
+#endif
 // The sum of the 32 int8 values packed in w.
 inline int sum32(const uint32_t *w) {
     int s = 0;

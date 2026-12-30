@@ -207,7 +207,7 @@ if(SLUICE_SYCL)
     set_source_files_properties(src/sycl/sycl_guard.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT}")
     # gpu_sycl.cpp (the SYCL GPU backend) has host float code (1 / sqrtf(S)) that must equal gcc's: no fast-math.
     set_source_files_properties(src/sycl/gpu_sycl.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise")
-    set_source_files_properties(src/sycl/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
+    set_source_files_properties(src/sycl/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt;-Xspirv-translator;-spirv-ext=+SPV_KHR_integer_dot_product")
     set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_bf16.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_lp.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")

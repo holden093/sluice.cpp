@@ -196,7 +196,7 @@ The build times on the laptop (`-j4`, Unix Makefiles, fresh build directories, t
 | touch `src/model.h`, build `test_sampler` | 49 s | 4.0 s | 3.7 s | 4.4 s |
 | touch `tests/test_sycl_kernels.cpp`, build `test_sycl_kernels` | | | 57 s | 5.1 s |
 
-The slowest single change left is `src/sycl/kernels.cpp`: its device modules are compiled one after the other in its own compile (54.5 s in the experiment before this step, with `-fno-sycl-rdc` alone). Every `cmake --build` links the 29 device programs again, also when nothing changed (icpx's link dependency file names temporary files that are gone); this takes about 4 s in all in an ahead-of-time build, and about a minute in a JIT build.
+The slowest single change left is `src/sycl/kernels.cpp`: its device modules are compiled one after the other in its own compile (54.5 s in the experiment before this step, with `-fno-sycl-rdc` alone). `src/sycl/kernels.cpp` also passes `-Xspirv-translator -spirv-ext=+SPV_KHR_integer_dot_product` so `dot4` emits packed 4x8-bit `__spirv_SDotKHR`. Every `cmake --build` links the 29 device programs again, also when nothing changed (icpx's link dependency file names temporary files that are gone); this takes about 4 s in all in an ahead-of-time build, and about a minute in a JIT build.
 
 ### Known build warnings (oneAPI 2026.2 / 2026.3 and `ocloc`)
 
