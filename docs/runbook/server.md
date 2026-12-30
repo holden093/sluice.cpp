@@ -37,7 +37,7 @@ Stop the server with Ctrl-C or `kill`.
 - Sampling defaults come from the profile, config file, and preset. Requests override them per turn (`sluice-server` does not take `--temp`).
 - On Unix sockets, an empty `PATH.lock` file stays beside the socket after exit to prevent a second server from taking the same path. Leave it there.
 
-## Speed log lines
+## The speed of each request
 
 After each started request ends, `sluice-server` writes one line to stderr (`2>server.log` saves it):
 
@@ -52,7 +52,7 @@ request done: prompt 23 tokens in 0.82 s, 28.17 tok/s (1100 reused); generated 6
 
 If a program pipes stderr from `sluice-server`, it must keep reading the pipe or the server will block.
 
-## GPU and long contexts
+## Long answers on the GPU
 
 The server uses the integrated GPU by default (`--cpu` or `device = cpu` turns it off). Look for a stderr line starting with `gpu` and containing `(SYCL)`. If you see `note: no SYCL GPU`, see [Troubleshooting](troubleshooting.md#the-gpu-is-not-found).
 

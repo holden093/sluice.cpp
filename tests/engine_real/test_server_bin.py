@@ -803,42 +803,57 @@ def case_options():
         p = subprocess.run(launcher + [server_bin] + conflict + ["--no-config", "--cpu"], capture_output=True, text=True, timeout=300)
         check(p.returncode > 0 and p.stderr.strip(), "conflict %r: exit %d %r" % (conflict, p.returncode, p.stderr[-200:]))
     # positional model path + llama.cpp aliases (--ctx-size, --batch-size, --threads, -a, -p)
-    s_pos = Server(model, [], base=[model, "--no-config", "--cpu", "--ctx-size", "512", "--batch-size", "128", "--threads", "2"], listen=("-a", "127.0.0.1", "-p", "0"))
-    check(s_pos.status()["context"]["limit"] == 512 and s_pos.port > 0, "positional model + llama.cpp aliases failed")
-    s_pos.stop()
+    p_pos = subprocess.Popen(launcher + [server_bin, model, "--no-config", "--cpu", "--ctx-size", "512", "--batch-size", "128", "--threads", "2", "-a", "127.0.0.1", "-p", "0"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    line_pos = p_pos.stdout.readline()
+    check(line_pos.startswith("listening "), "positional model + llama.cpp aliases start failed: %r" % (line_pos,))
+    pos_port = int(line_pos.split()[1]) if line_pos.startswith("listening ") else 0
+    if pos_port > 0:
+        conn = http.client.HTTPConnection("127.0.0.1", pos_port, timeout=30)
+        conn.request("GET", "/v1/sluice/status")
+        st_pos = json.loads(conn.getresponse().read().decode("utf-8"))
+        conn.close()
+        check(st_pos["context"]["limit"] == 512, "positional --ctx-size 512 failed: %r" % (st_pos["context"],))
+    os.killpg(p_pos.pid, signal.SIGTERM)
+    p_pos.communicate(timeout=30)
     # bare --unix and --unix auto with XDG_RUNTIME_DIR, plus error when unset
     rt = tempfile.mkdtemp(prefix="sl-rt-", dir="/tmp")
     try:
         for uargs in (["--unix"], ["--unix", "auto"], ["-u"]):
-            s_u = Server(model, [], base=[model, "--no-config", "--cpu", "-c", "512", "-t", "2"], listen=tuple(uargs), env={"XDG_RUNTIME_DIR": rt})
             expected_sock = os.path.join(rt, "sluice", "server.sock")
-            check(s_u.port == 0 and os.path.exists(expected_sock), "bare %r did not create %s" % (uargs, expected_sock))
+            p_u = subprocess.Popen(launcher + [server_bin, model, "--no-config", "--cpu", "-c", "512", "-t", "2"] + uargs,
+                                   env=dict(os.environ, XDG_RUNTIME_DIR=rt),
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            line_u = p_u.stdout.readline()
+            check(line_u.strip() == "listening 0" and os.path.exists(expected_sock), "bare %r did not create %s (got %r)" % (uargs, expected_sock, line_u))
             u = socket.socket(socket.AF_UNIX)
             u.connect(expected_sock)
             u.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             check(b"200" in u.recv(200).split(b"\r\n")[0], "no answer on auto unix socket %r" % (uargs,))
             u.close()
-            s_u.stop()
+            os.killpg(p_u.pid, signal.SIGTERM)
+            p_u.communicate(timeout=30)
         env_no_rt = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
         p_nort = subprocess.run(launcher + [server_bin, model, "--no-config", "--cpu", "--unix"], env=env_no_rt, capture_output=True, text=True, timeout=60)
         check(p_nort.returncode > 0 and "XDG_RUNTIME_DIR" in p_nort.stderr, "bare --unix without XDG_RUNTIME_DIR: %d %r" % (p_nort.returncode, p_nort.stderr))
     finally:
         shutil.rmtree(rt, ignore_errors=True)
-    # catalog name resolution (under models/<model>/<filename>)
+    # catalog name resolution (under models/<model>/<filename>) using single-file synth qwen35moe
     cat_work = os.path.join(work, "cat_test")
     cat_mdir = os.path.join(cat_work, "models", "test-model")
     os.makedirs(cat_mdir, exist_ok=True)
-    shutil.copyfile(model, os.path.join(cat_mdir, "tiny.gguf"))
+    shutil.copyfile(MODELS["qwen35moe"], os.path.join(cat_mdir, "tiny.gguf"))
     cat_file = os.path.join(cat_work, "models.catalog")
     with open(cat_file, "w") as f:
-        f.write("[entry test-cat]\nmodel = test-model\nfilename = tiny.gguf\nrepo = x/y\nrevision = abc\nremote_path = tiny.gguf\nsize = 1\nsha256 = " + "0" * 64 + "\nprofile = qwen4exp\nruns_on = gpu-cpu\nkind = model\n")
-    p_cat = subprocess.Popen(launcher + [server_bin, "test-cat", "--no-config", "--cpu", "-c", "512", "-t", "2", "-p", "0"],
-                             cwd=cat_work, env=dict(os.environ, SLUICE_CATALOG_FILE=cat_file),
+        f.write("[entry test-cat]\nmodel = test-model\nfilename = tiny.gguf\nrepo = x/y\nrevision = abc\nremote_path = tiny.gguf\nsize = 1\nsha256 = " + "0" * 64 + "\nprofile = qwen35moe\nruns_on = gpu-cpu\nkind = model\n")
+    p_cat = subprocess.Popen(launcher + [os.path.abspath(server_bin), "test-cat", "--no-config", "--cpu", "-c", "512", "-t", "2", "-p", "0"],
+                             cwd=cat_work, env=dict(os.environ, SLUICE_CATALOG_FILE=os.path.abspath(cat_file)),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     line_cat = p_cat.stdout.readline()
-    check(line_cat.startswith("listening "), "catalog name start failed: %r" % (line_cat,))
-    os.killpg(p_cat.pid, signal.SIGTERM)
+    if p_cat.poll() is None:
+        os.killpg(p_cat.pid, signal.SIGTERM)
     _, err_cat = p_cat.communicate(timeout=30)
+    check(line_cat.startswith("listening "), "catalog name start failed: %r stderr=%r" % (line_cat, err_cat[-300:]))
     check("note: resolved catalog model 'test-cat'" in err_cat and "models/test-model/tiny.gguf" in err_cat, "catalog note missing: %r" % (err_cat[-300:],))
     # sibling n-gram table auto-detection for -00001-of-00002.gguf when part 2 is missing
     sib_dir = os.path.join(work, "sib_test")
