@@ -27,6 +27,10 @@ Without `--once` the program shows the chat screen; standard input and output mu
 
 | Option | Meaning |
 |---|---|
+- `sluice-server` keeps one model loaded and serves OpenAI and Anthropic requests over HTTP.
+  Start with `build/sluice-server qwen4-ud-iq4xs --unix` and connect `build/sluice-agent`.
+  In `sluice-agent`, you can pass `-p` (`--once`), `-C` (`--project`), `-u :PORT` (`--url`), `--port N`, `-m` (`--model`), `-n` (`--max-tokens`), `-r [ID]` (`--resume`), `-h` (`--help`), and `-V` (`--version`).
+
 | `--once PROMPT` | Send one prompt, print the reply, end. |
 | `--task TEXT\|@FILE` | Do a task without a terminal (see Task mode): the tool loop, a plain transcript on standard output. `@FILE` reads the task from a file. Nothing that needs approval is approved. |
 | `--record FILE` | With `--task`: the run record (JSON) is written to FILE by the program. FILE must be outside the project folder. |

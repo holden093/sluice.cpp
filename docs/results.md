@@ -138,8 +138,8 @@ Takeaways from the profile:
 
 ## Detailed archive
 
-Full per-step logs, rejected experiments (such as offline speculative expert prefetching in E5.9), BF16 kernel micro-benchmarks, and earlier phase tables are archived in:
+Full per-step logs, rejected experiments (such as offline speculative expert prefetching), BF16 kernel micro-benchmarks, and earlier phase tables are archived in:
 
-- [December 2026 detailed results archive](history/2026-12-results/results.md): E5.8 to E5.12 profiling and tuning, Qwen4 CPU and GPU bring-up, BF16 kernel benchmarks, and LP-B3 sparse-attention optimization history.
+- [December 2026 detailed results archive](history/2026-12-results/results.md): profiling and tuning logs, Qwen4 CPU and GPU bring-up, BF16 kernel benchmarks, and sparse-attention optimization history.
 - [December 2026 long-prompt archive](history/2026-12-long-prompts/results.md): Qwen4 prompts of 8,192 to 128,559 tokens before each of the three changes of 28 and 29 December, and every run of the comparisons.
 - [November 2026 epic archive](history/2026-11-epic/results.md): earlier Qwen3.6 bring-up and full llama.cpp backend matrix.
