@@ -1,6 +1,6 @@
 # Supported model files
 
-This page lists every model file and n-gram table that sluice targets in `catalog/models.catalog`, how to download them, and their SHA-256 verification status.
+This page lists every model file and n-gram table that sluice targets in `catalog/config.json`, how to download them, and their SHA-256 verification status.
 
 > **Placeholders pending upload:** Hugging Face repositories, revisions, `.sluice` file sizes, and SHA-256 checksums below are `TODO` placeholders until the published `.sluice` v1 and standalone `BF16` n-gram table artifacts are uploaded.
 
@@ -23,7 +23,7 @@ Qwen4-35B-A3B uses a standalone `BF16` n-gram table (41.0 GB) that sluice reads 
 
 ### Recommended: `build/sluice-download`
 
-Once the artifacts are uploaded and `catalog/models.catalog` is updated with final URLs, sizes, and checksums, `build/sluice-download` reads `catalog/models.catalog`, writes each file to `models/<model>/<filename>`, resumes `.part` files, and verifies byte size and SHA-256 automatically ([Download models](../runbook/download.md)). Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). Without `libcurl`, `sluice-download` supports `file:///` mirrors only.
+Once the artifacts are uploaded and `catalog/config.json` is updated with final URLs, sizes, and checksums, `build/sluice-download` reads `config.json`, writes each file to `<models_dir>/<model>/<filename>` (default `models/<model>/<filename>`), resumes `.part` files, and verifies byte size and SHA-256 automatically ([Download models](../runbook/download.md)). Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). Without `libcurl`, `sluice-download` supports `file:///` mirrors only.
 
 | Catalog name | Downloads to | Paired files fetched automatically |
 |---|---|---|
@@ -41,7 +41,7 @@ Pass `--no-table` to skip the paired n-gram table if you already have `models/qw
 
 ## Checksums (SHA-256)
 
-Run `sha256sum models/qwen4-35b-a3b/<file>` and compare with the table below once published. The values below currently mirror the `TODO` placeholders in `catalog/models.catalog`.
+Run `sha256sum models/qwen4-35b-a3b/<file>` and compare with the table below once published. The values below currently mirror the `TODO` placeholders in `catalog/config.json`.
 
 | Catalog name | File | Repo / revision | Bytes | SHA-256 | Runs on |
 |---|---|---|---|---|---|
@@ -52,7 +52,7 @@ Run `sha256sum models/qwen4-35b-a3b/<file>` and compare with the table below onc
 
 ## Which table goes with which model
 
-Every Qwen4 `.sluice` file requires the standalone `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`). Pass it with `--ngram-table` (or `ngram_table` in `~/.config/sluice/config`) when running `sluice` directly. `sluice-server` pairs each catalog model with `qwen4-ple-bf16` automatically when started by catalog name.
+Every Qwen4 `.sluice` file requires the standalone `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`). `sluice-server`, `sluice-agent`, and `sluice-cli` pair each catalog model with `qwen4-ple-bf16` automatically from `config.json`. Pass `--ngram-table` (or set `ngram_table` in `models.<name>.settings` in `config.json`) if your table lives elsewhere.
 
 ## How sluice recognises a table
 

@@ -38,7 +38,7 @@ Three measurement tools. They only read: the `--stats` block and the timing swit
 
 - `tools/breakdown.py run OUTDIR LABEL [ENV=VALUE ...] -- SLUICE ARGS...` runs the program and saves `LABEL.err` and `LABEL.json`: prompt and generation speed, hit rates, SSD reads, the stage table, the `SLUICE_GPU_PROFILE` table and the `SLUICE_GPU_TIMING=1` lines. Of Qwen4's profile tables (level 1 or 2) it adds up all batches of the run, a warm pass's included (`profile`; `profile_total_s` is the sum of their wall times), and reads the table of the small calls, with its ms a token, apart (`profile_small`). `parse FILE.err` prints the same numbers from a saved log. `bytes MODEL` gives the MiB that one generated token reads per part, from the tensor sizes. `decode PROFILE_N.json PROFILE_1.json` gives the time per generated token and kind of step: the profile of a run with N generated tokens minus the profile of a run with one, divided by the difference of the generated tokens (Qwen4's batch tables hold no generated tokens; use `profile_small`). Divide the bytes by the time to get GB/s for each part. The profile runs the steps one at a time.
 - `tools/thread_probe.py run OUTDIR LABEL -- COMMAND...` runs a command (for example `taskset -c 0-3 build/sluice ... -t 4 --stats`) and samples every 0.5 s: the effective PL1, the GPU clock, the package temperature, the busy share of each CPU and the load. It cannot give watts, because `energy_uj` is readable by root only; the file says `"energy_uj": null`. `table` prints markdown rows.
-- `tools/psi_sampler.py session SLUICE MODEL OUTDIR LABEL [ARGS...]` runs one scripted `-i` session (the test path, `SLUICE_TEST_REPL=1`: load, a first prompt, three turns, the idle release, a regrow) and reads `/proc/pressure/{memory,cpu,io}` every 0.2 s. It reports each phase: the stall time (total deltas) and the highest avg10. `table` prints markdown rows. Run it on a quiet machine and compare builds in alternation.
+- `tools/psi_sampler.py session SLUICE MODEL OUTDIR LABEL [ARGS...]` is a historical helper for the removed `-i` interface.
 - `tools/bench.py context 3 32768 131072` runs only the listed context sizes (all five without the list).
 
 ## server_soak.py
@@ -55,7 +55,7 @@ Three measurement tools. They only read: the `--stats` block and the timing swit
 
 ## sim_cache.py, memhog.py, bench_sustained.py
 
-`tools/sim_cache.py`: replays expert traces (`--dump-experts`) through eviction policies and prints hit rates and the expert bytes read per generated token; `MODEL` (comma-separated parts for a split model) and `CACHE_MIB` select the file and the cache sizes. `tools/memhog.py` and `tools/bench_sustained.py`: stress and sustained runs. `tools/soak.py`: a long piped `-i` session (sets `SLUICE_TEST_REPL=1` itself) (hundreds of turns, `/reset`, `/preset`, `/think`, optional memhog and governor) that samples VmRSS, VmLck and the SYCL import counters per turn into a CSV and fails on a leak or a tok/s drift (rules and command: [Conversations](../runbook/running.md#conversations-turns-commands-editor); the counters need `SLUICE_TEST_MEM_TRACE`, which it sets).
+`tools/sim_cache.py`: replays expert traces (`--dump-experts`) through eviction policies and prints hit rates and the expert bytes read per generated token; `MODEL` (comma-separated parts for a split model) and `CACHE_MIB` select the file and the cache sizes. `tools/memhog.py` and `tools/bench_sustained.py`: stress and sustained runs. (`tools/soak.py` drove the removed `-i` REPL.)
 
 ## kernel_compare.py (BLT B3)
 

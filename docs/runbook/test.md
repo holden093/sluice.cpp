@@ -1,6 +1,6 @@
 # Runbook: Qwen4 server and coding agent
 
-Run `sluice-server` with Qwen4-35B-A3B (`.sluice` v1) on the laptop GPU and connect `sluice-agent` or any OpenAI/Anthropic client. For every option and alias, see [All command-line options](options.md). For file details and SHA-256 checksums, see [Supported model files](../models/supported-files.md).
+Run `sluice-server`, `sluice-cli`, and `sluice-agent` with Qwen4-35B-A3B (`.sluice` v1) on the laptop GPU. For every option and alias, see [All command-line options](options.md). For file details and SHA-256 checksums, see [Supported model files](../models/supported-files.md).
 
 ## Quick start
 
@@ -8,13 +8,19 @@ Run these commands from the repository root (`cmake -S . -B build && cmake --bui
 
 ```sh
 build/sluice-download qwen4-xe2-q4-d8
-build/sluice-server qwen4-xe2-q4-d8 --unix
-build/sluice-agent
+build/sluice-cli      # plain chat (auto-starts sluice-server from config.json)
+build/sluice-agent    # coding agent (auto-starts sluice-server from config.json)
+```
+
+Or run a shared `sluice-server` in terminal 1 and connect clients from terminal 2:
+
+```sh
+build/sluice-server   # reads default_model and server defaults from config.json
 ```
 
 Make sure that `bwrap` (bubblewrap) is installed before starting `sluice-agent`: `command -v bwrap`.
 
-If you want to connect an external OpenAI or Anthropic client on `http://127.0.0.1:8080`, omit `--unix` (or pass `--port 8080` alongside `--unix` to enable both). Point OpenAI clients at `http://127.0.0.1:8080/v1` and Anthropic clients at `http://127.0.0.1:8080` with model name `sluice`.
+If you want to connect an external OpenAI or Anthropic client on `http://127.0.0.1:8080`, pass `--host 127.0.0.1 --port 8080` (or pass `--port 8080` alongside `--unix` to enable both). Point OpenAI clients at `http://127.0.0.1:8080/v1` and Anthropic clients at `http://127.0.0.1:8080` with model name `sluice`.
 
 ## Pick a model
 
@@ -26,10 +32,10 @@ build/sluice-download qwen4-xe2-q3l-d8  # Qwen4-35B-A3B-XE2-Q3_L-D8.sluice + BF1
 build/sluice-download qwen4-xe2-q3m-d4  # Qwen4-35B-A3B-XE2-Q3_M-D4.sluice + BF16 table
 ```
 
-Each model command also downloads the paired standalone `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`, catalog ID `qwen4-ple-bf16`). Start the server in terminal 1 with a catalog name (or a `.sluice` v1 path). `sluice-server` auto-selects a sibling `BF16` n-gram table when `--ngram-table` is omitted:
+Each model command also downloads the paired standalone `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`, catalog ID `qwen4-ple-bf16`). Start the server in terminal 1 with zero arguments (uses `default_model`), or pass a catalog name or `.sluice` v1 path. `sluice-server` auto-selects the paired `BF16` n-gram table from `config.json` (or a sibling file) when `--ngram-table` is omitted:
 
 ```sh
-build/sluice-server qwen4-xe2-q4-d8 --unix --cache-mib 12288
+build/sluice-server --cache-mib 12288
 ```
 
 Start `sluice-agent` in terminal 2. Do not point `-C` / `--project` at your home folder.
@@ -38,7 +44,7 @@ Start `sluice-agent` in terminal 2. Do not point `-C` / `--project` at your home
 build/sluice-agent -C /path/to/project --settings src/agent/models/qwen4.profile
 ```
 
-If the server uses TCP instead of `--unix`, add `-u :8080` (or `--port 8080`).
+If the server uses TCP instead of the default Unix socket, add `-u :8080` (or `--port 8080`).
 
 ## Health and status checks
 

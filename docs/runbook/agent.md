@@ -1,22 +1,32 @@
-# Runbook: the agent
+# Runbook: the agent and `sluice-cli`
 
-`sluice-agent` is a terminal coding agent that connects to a running [`sluice-server`](server.md) (or another OpenAI-compatible server). It reads and searches your project, edits files, and runs commands inside a `bwrap` sandbox. Every edit and every command outside your allowlist waits for your approval. For internals, see [Agent developer notes](../dev/agent.md). For every flag and alias, see [All command-line options](options.md#sluice-agent).
+`sluice-agent` is a terminal coding agent that talks to [`sluice-server`](server.md) (or another OpenAI-compatible server). It reads and searches your project, edits files, and runs commands inside a `bwrap` sandbox. Every edit and every command outside your allowlist waits for your approval. For internals, see [Agent developer notes](../dev/agent.md). For every flag and alias, see [All command-line options](options.md#sluice-agent).
+
+`sluice-cli` (a symlink to `sluice-agent`, equivalent to `sluice-agent --chat`) is the plain chat client: same screen, Markdown rendering, and server auto-start, with no coding tools, no persona, no default system prompt, and the `chat` preset by default. See [All command-line options](options.md#sluice-cli).
 
 ## Quick start
 
 ```sh
 build/sluice-download qwen4-xe2-q4-d8
-build/sluice-server qwen4-xe2-q4-d8 --unix
-build/sluice-agent
+build/sluice-agent    # coding agent (auto-starts sluice-server if needed)
+build/sluice-cli      # plain chat (auto-starts sluice-server if needed)
 ```
 
-`sluice-agent` connects to `$XDG_RUNTIME_DIR/sluice/server.sock` by default. For a TCP server on `127.0.0.1:8080`, use `-u :8080` or `--port 8080`. Common shortcuts:
+How `sluice-agent` and `sluice-cli` pick a server:
 
-- One prompt without the full screen (no tools): `build/sluice-agent -p "Say hello."`
+1. **Explicit `-u`/`--url` or `--port`:** connects directly and never spawns or stops a server.
+2. **Running default socket:** if `$XDG_RUNTIME_DIR/sluice/server.sock` responds healthy to `/health` (and you did not pass explicit model, `--config`, or engine flags), connects to it and leaves it running on exit.
+3. **Transparent auto-start:** otherwise loads `config.json`, validates the model file is on disk (printing `sluice-download <name>` if missing), spawns a private `sluice-server` on a session Unix socket with forwarded engine/config flags, waits for `/health`, and stops the server cleanly when you exit.
+
+Common shortcuts:
+
+- One prompt without the full screen (no tools): `build/sluice-cli -p "Say hello."` or `build/sluice-agent -p "Say hello."`
+- Connect to a TCP server on `127.0.0.1:8080`: `build/sluice-agent -u :8080` or `build/sluice-agent --port 8080`
 - Another project folder: `build/sluice-agent -C /path/to/project` (do not point `-C` / `--project` at your home folder)
-- Resume the latest session: `build/sluice-agent -r`
+- Resume the latest session: `build/sluice-agent -r` (or `build/sluice-cli -r`)
+- Override model settings for the auto-started server: `build/sluice-cli qwen4-xe2-q3l-d8 --cache-mib 12288 --effort low`
 
-Leave the chat screen with `/quit` or Ctrl-D on an empty input box. Commands require [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`).
+Leave the chat screen with `/quit`, Ctrl-D on an empty input box, or Ctrl-C on an empty prompt. When text is typed in the input box, the first Ctrl-C clears it and shows `Press Ctrl-C again to exit`; a second Ctrl-C within 1 second exits. While a reply is streaming, Ctrl-C cancels the active reply and returns to the prompt. Commands in `sluice-agent` require [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`).
 
 ## Screen, copy, paste, and editing
 

@@ -7,7 +7,12 @@ sluice now runs only the native `.sluice` v1 container format with Xe2-native qu
 ### Changed
 
 - **GSQ v2 2's-complement grids for `XE2_*`:** Aligned all four Xe2 quantization formats to full 2's-complement signed integer ranges with one FP16 scale per 32 weights and `Q8_0` activations: `XE2_Q8` (`[-128..+127]`), `XE2_Q4` (`[-8..+7]`), `XE2_Q3` (`[-4..+3]`), and `XE2_Q2` (`[-2, -1, 0, +1]`). Updated CPU dot products, GPU unpackers, and boundary-value parity tests for `-128` and `u == 0`.
-- **Native `.sluice` v1 and standalone `BF16` n-gram table:** `catalog/models.catalog`, `docs/models/supported-files.md`, and CLI messages now target `qwen4-xe2-q4-d8`, `qwen4-xe2-q3l-d8`, `qwen4-xe2-q3m-d4`, and `qwen4-ple-bf16` (with `TODO` download placeholders until artifacts are uploaded to Hugging Face).
+- **Unified `config.json`:** Replaced `catalog/models.catalog` and `~/.config/sluice/config` with one version-1 JSON configuration (`catalog/config.json`, installed to `share/sluice/config.json`, user override at `~/.config/sluice/config.json` or `$SLUICE_CONFIG_FILE`). It holds `default_model`, `models_dir`, `server` defaults, model catalog entries (with optional `url` and local-only `path` entries), per-model `settings`, and `presets`.
+- **Zero-arg `sluice-server` and generation defaults:** `sluice-server` starts with no arguments from `config.json`, defaults to a local Unix socket when `XDG_RUNTIME_DIR` is set (TCP fallback otherwise), and adds `--temp`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--think`, and `--effort`.
+- **Transparent auto-start and Ctrl-C shutdown in `sluice-agent`:** Without `--url`/`--port` or a healthy default Unix socket, `sluice-agent` spawns a private `sluice-server` with forwarded engine/config flags, waits for `/health`, and stops it cleanly on exit, Ctrl-D, empty-prompt Ctrl-C (double Ctrl-C when input is non-empty), or fatal signal. Mid-stream Ctrl-C cancels the active reply.
+- **`sluice-cli` chat mode:** Added `--chat` on `sluice-agent` and installed the relative symlink `bin/sluice-cli -> sluice-agent`. `sluice-cli` runs plain chat (interactive or `-p` one-shot) with no coding tools, no persona, no default system prompt, and the `chat` preset by default.
+- **Removed legacy `--tui` and `repl.c`:** Deleted `src/tui.{c,h}`, `src/repl.{c,h}`, and obsolete TUI/REPL/PTY test scripts, and stopped installing `bin/sluice` (it stays in the build tree as an internal benchmark and test binary).
+- **Native `.sluice` v1 and standalone `BF16` n-gram table:** `catalog/config.json`, `docs/models/supported-files.md`, and CLI messages now target `qwen4-xe2-q4-d8`, `qwen4-xe2-q3l-d8`, `qwen4-xe2-q3m-d4`, and `qwen4-ple-bf16` (with `TODO` download placeholders until artifacts are uploaded to Hugging Face).
 - **NemoChonk wired to `XE2_*`:** The experimental `nemochonk` architecture descriptor, CPU loader, and GPU kernels stay in the tree ready for `.sluice` quantization (`F32`, `F16`, `BF16`, and `XE2_Q8`/`Q4`/`Q3`/`Q2`).
 - **Retired legacy GGUF quantized formats:** Removed legacy GGUF weight and table quantization formats from the CPU quant library, GGUF reader, PLE reader, tables, and SYCL kernels. Legacy quantized GGUF weight tensors are now refused at load time. Superseded GGUF benchmarks are archived in [the December 2026 GGUF-retirement archive](docs/history/2026-12-gguf-retire/results.md).
 - **Retired `qwen35moe` test fixture:** Removed `src/arch_qwen35moe.c`, `profiles/qwen35moe.profile`, and the unused `qwen35moe` forward paths in `model.c` and `gpu_sycl.cpp`, and migrated synthetic, CLI, server, config, preset, and fuzz tests to `qwen4exp`. Kept `src/pretok_qwen35.c`, which Qwen4's pre-tokenizer calls.
@@ -24,7 +29,7 @@ sluice runs two large language models, Qwen3.6-35B-A3B and Qwen4-35B-A3B, on one
 
 ### What is in it
 
-- `sluice`: the command line program. It answers one prompt, or opens a full-screen chat with `--tui`.
+- `sluice`: the command line program (in 0.0.1 it answered one prompt or opened a full-screen chat with `--tui`; the unreleased changes above move user chat to `sluice-cli` and keep `sluice` internal-only).
 - `sluice-server`: keeps one model loaded and answers requests over HTTP, in the form of OpenAI's and Anthropic's APIs.
 - `sluice-agent`: a coding agent on the terminal. It uses a running `sluice-server`. Changes to files, and commands that are not on your list, wait for your yes.
 

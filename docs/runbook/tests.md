@@ -8,7 +8,7 @@
    ctest --test-dir build -R '^(expert_cache|sampler|governor|kernels)$' --output-on-failure
    ```
 
-2. To run every test that needs no model, run `ctest --test-dir build`. It also runs `names` (no old names are left in the tracked files) and `doc_links`, `doc_flags`, and `doc_flags_server`. In a SYCL build, it also runs `cmake_config`. That test makes sure that a plain configure selects SYCL and that a missing oneAPI stops cmake with the `-DSLUICE_SYCL=OFF` message, and that neither the default configure's output, its cache, `CMakeLists.txt` nor `cmake/` holds mkl. It configures the repository three times under `build/check_cmake` and builds nothing.
+2. To run every test that needs no model, run `ctest --test-dir build`. It also runs `names` (no old names are left in the tracked files) and `doc_links`, `doc_flags_server`, `doc_flags_download`, `agent_runbook_flags`, `cli_runbook_flags`, and `agent_doc_flags`. In a SYCL build, it also runs `cmake_config`. That test makes sure that a plain configure selects SYCL and that a missing oneAPI stops cmake with the `-DSLUICE_SYCL=OFF` message, and that neither the default configure's output, its cache, `CMakeLists.txt` nor `cmake/` holds mkl. It configures the repository three times under `build/check_cmake` and builds nothing.
    To run the tests of the server core, the agent and the fuzz targets on any x86-64 machine, without a model, a GPU or oneAPI, build the core-only tree beside the normal one:
 
    ```sh
@@ -190,6 +190,7 @@
 - `sycl_kernels` has a real-layer case. It reads `tests/data/experts-l18-1314.i32`, the routed-expert ids of layer 18 for a prompt of 1,314 tokens (1,314 x 8 int32). The test fails if the file is missing. Regenerate the file with these two commands:
 
   ```sh
+  # internal benchmark binary in the build tree:
   build/sluice -m <model> --tokens build/bench/long.ids --warm-tokens 1314 -n 1 --temp 0 -c 131072 -b 2048 --cache-mib 8192 --dump-experts dump.i32
   python3 tools/sycl/cut_layer.py dump.i32 1314 18 tests/data/experts-l18-1314.i32
   ```

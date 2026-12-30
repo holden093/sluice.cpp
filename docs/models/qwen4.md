@@ -10,16 +10,16 @@ Architecture name: `qwen4exp`.
 
 ## Model files
 
-Catalog entries and checksum placeholders live in [Supported model files](supported-files.md#download-pinned-revisions) and `catalog/models.catalog`:
+Catalog entries and checksum placeholders live in [Supported model files](supported-files.md#download-pinned-revisions) and `catalog/config.json`:
 
 - `qwen4-xe2-q4-d8` — `Qwen4-35B-A3B-XE2-Q4-D8.sluice`: default choice. `XE2_Q4` dense and routed experts (depth-8). Pairs with `qwen4-ple-bf16`.
 - `qwen4-xe2-q3l-d8` — `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice`: smaller `XE2_Q3_L` build (depth-8). Pairs with `qwen4-ple-bf16`.
 - `qwen4-xe2-q3m-d4` — `Qwen4-35B-A3B-XE2-Q3_M-D4.sluice`: smallest `XE2_Q3_M` build (depth-4). Pairs with `qwen4-ple-bf16`.
-- `qwen4-ple-bf16` — `Qwen4-35B-A3B-PLE-BF16.gguf`: standalone `BF16` n-gram (PLE) table (41.0 GB). Pass with `--ngram-table` when running `sluice` directly.
+- `qwen4-ple-bf16` — `Qwen4-35B-A3B-PLE-BF16.gguf`: standalone `BF16` n-gram (PLE) table (41.0 GB). Paired automatically via `table` in `config.json` (or pass `--ngram-table`).
 
 Download URLs, revisions, `.sluice` byte sizes, and SHA-256 checksums are currently `TODO` placeholders until the published artifacts are uploaded to Hugging Face. Once published, run `build/sluice-download qwen4-xe2-q4-d8` to download and verify both the model and the paired table ([download runbook](../runbook/download.md)).
 
-In `~/.config/sluice/config`, `[model NAME]` matches substrings of the model filename ([per-model sections](../runbook/settings.md#per-model-sections)).
+Per-model defaults and presets live under `models.<name>.settings` and `models.<name>.presets` in `config.json` ([settings](../runbook/settings.md)).
 
 ## Weight format
 
@@ -36,7 +36,7 @@ Dense float tensors and the standalone n-gram table use `F32`, `F16`, or `BF16`.
 
 - Tokenizer matches llama.cpp on all test inputs.
 - Profile `profiles/qwen4exp.profile` supplies chat template, stop tokens, tool-call syntax, and Qwen's recommended sampling values. `profiles/qwen4exp.hotlist` (or an embedded `.sluice` hotlist) lists the most used experts for startup preload on the GPU.
-- Reasoning effort supports four levels: `xhigh`, `high` (default), `low`, and `off` (same as `--think off`). In `--tui`, `/effort LEVEL` changes it mid-session.
+- Reasoning effort supports four levels: `xhigh`, `high` (default), `low`, and `off` (same as `--think off`). Set it with `--effort LEVEL` or `effort` in `config.json`.
 - Tool calling parses Qwen4's native tool syntax and feeds results back as `tool` turns.
 - Standalone `BF16` n-gram table (PLE) rows are read from SSD with `O_DIRECT` (16 reads of 4 KiB per token) on the efficiency cores, with batch read-ahead during long GPU prompts (`SLUICE_PLE_AHEAD=0` disables read-ahead).
 - GPU sparse attention runs automatically for contexts past 2,051 tokens (`SLUICE_GPU_SPARSE=0` restricts GPU runs to 2,051 dense tokens).

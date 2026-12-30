@@ -4,16 +4,16 @@ The words that this page uses (expert cache, governor, idle release, preload, KV
 
 ## Choose the memory settings
 
-1. If the machine is shared with a desktop, use the governor. In `--tui` and `-i` on the GPU, it is on by default, so you give no flag. In a one-shot run (`-p`, `-f`, `--tokens`), give `--mem-target-gib 16`. See [The governor](#the-governor).
-2. If the machine is idle and you want the fastest long prompts in a one-shot run, use `--cache-mib 8192` or a larger value. Prefetch is on for GPU prompt batches of 1,024 tokens or more, with the governor or without it.
+1. If the machine is shared with a desktop, use the governor. In `sluice-server` (and auto-started `sluice-agent` / `sluice-cli`) on the GPU, it is on by default, so you give no flag. In a one-shot benchmark run, give `--mem-target-gib 16`. See [The governor](#the-governor).
+2. If the machine is idle and you want the fastest long prompts, use `--cache-mib 8192` or a larger value. Prefetch is on for GPU prompt batches of 1,024 tokens or more, with the governor or without it.
 3. Do not give both options. `--mem-target-gib` replaces `--cache-mib`.
-4. If you give neither option in a one-shot run (`-p`, `-f`, `--tokens`) or with `--cpu`, the expert cache is fixed at 8192 MiB (the top-level `cache_mib` of the profile). Prefetch is on, as with any fixed cache. In `--tui` and `-i` on the GPU, the memory governor is on instead.
+4. If you give neither option in a CPU run (`--cpu`), the expert cache is fixed at 8192 MiB (the default `cache_mib`). Prefetch is on, as with any fixed cache. In `sluice-server` on the GPU, the memory governor is on instead.
 5. If the run stops with `expert cache of N MiB is too small`, raise `--cache-mib` ([Troubleshoot](troubleshooting.md#troubleshoot)).
 6. Choose the context with `-c` (default 32768). For Qwen4 with drafting (its default), the KV cache takes about 25 KiB per token of context (0.8 GiB at `-c 32768`, 3.2 GiB at `-c 131072`). Speed falls as the context fills.
 7. Leave `-b` at its default of 2048, unless you have measured a better value. A larger batch reads each expert once per batch. Qwen4 on the GPU holds the n-gram rows of a batch twice in GPU working memory (the second buffer is for the rows of the next prompt batch, read ahead): `-b` x 16 x 128 x 4 bytes each, 16,777,216 bytes (16 MiB) at the default `-b 2048`. The start-up line `gpu ... GiB activations` includes both.
 8. Leave `-t` alone. The default is the discovered P-cores when the GPU backend decodes (4 on Lunar Lake; 8 threads were as fast in runs with a cache of 8192 MiB or the governor, and the E-cores stay free; the cache-miss reads run on separate reader threads that use all cores, so a small cache does not need `-t 8` either) and all physical cores with `--cpu` or in a CPU-only build (8 on Lunar Lake). `-t N` and the config key `threads` change the count; `--cpus LIST|all` (config key `cpus`) chooses which CPUs the worker pool uses, and `--no-pin` disables pinning.
 9. For the package power cap and the cache size for daily use, see [Recommended settings](#recommended-settings-power-cap-and-cache-and-the-power-sweep).
-10. `--draft-p-min F` (default 0, as in llama.cpp) stops a draft below that top probability. Leave it at 0 unless you tune drafting. Qwen4 drafts at depth 1 by default ([settings](settings.md#flags)). With `--draft-max N` every step drafts N tokens: the numbers of this chapter (+13 to 15% at `--draft-max 1` and the rest of item 9) were measured in that mode, which is the default. `--draft-cost on` (config key `draft_cost`) lets a cost model choose the depth of each step with N as its upper bound (it measures the verify batches and the head, drafts nothing when drafting does not pay, and one plain step in 64 refreshes its numbers; `--stats` prints what it measured). It is off for every model and preset. The output is the same either way.
+10. `--draft-p-min F` (default 0, as in llama.cpp) stops a draft below that top probability. Leave it at 0 unless you tune drafting. Qwen4 drafts at depth 1 by default ([settings](settings.md#settings-and-presetsname-keys)). With `--draft-max N` every step drafts N tokens: the numbers of this chapter (+13 to 15% at `--draft-max 1` and the rest of item 9) were measured in that mode, which is the default. `--draft-cost on` (config key `draft_cost`) lets a cost model choose the depth of each step with N as its upper bound (it measures the verify batches and the head, drafts nothing when drafting does not pay, and one plain step in 64 refreshes its numbers; `--stats` prints what it measured). It is off for every model and preset. The output is the same either way.
 
     The verify and rollback steps of drafting run on the GPU ([GPU backend](../dev/gpu-backend.md) explains how). Current Qwen4 measurements are in [Results](../results.md). Greedy output and seeded sampled output equal the output without drafting. (Earlier historical drafting sweeps are archived in [history](../history/2026-11-sycl/results.md).)
 
@@ -26,9 +26,9 @@ The governor keeps the process near a target size. It makes the expert cache sma
 - For the first 20 seconds after the default governor starts, memory stalls alone do not shrink the cache from its starting budget. This keeps model load stalls from shrinking the cache before work begins. Available memory under 1.5 GiB still shrinks the cache at once, and ends that 20-second wait.
 - Prefetch is on with the governor. The warm prefill is within 3% of a fixed cache of the same size. With prefetch off, it was 30 to 37% slower.
 
-### The default in the interactive modes
+### The default in server mode
 
-In `--tui` and `-i` on the GPU, the governor is on by default. This holds when you give neither `--mem-target-gib` nor `--cache-mib`, on the command line or in the config file. The `cache_mib` of a preset does not count. Then:
+In `sluice-server` (and auto-started `sluice-agent` / `sluice-cli`) on the GPU, the governor is on by default. This holds when you give neither `--mem-target-gib` nor `--cache-mib`, on the command line or in `config.json`. The `cache_mib` of a preset does not count. Then:
 
 - The target is 24 GiB for the whole process, or 75% of RAM on a smaller machine.
 - The budget of the governor starts at 8192 MiB. With background growth on (the default, [Start small](#start-small)), the cache itself is loaded at the start from the idle floor up to that budget. The governor grows the budget by 5% every 5 s after 30 s without pressure, up to what the target and the free memory allow, and it grows only at its ticks inside a forward pass (a prompt batch or a generated token), so an idle session does not grow the cache. It also runs when the cache regrows (at the start, and after an idle release) and, with background growth off, at model load; those calls can shrink the budget and, with the default idle release of 300 s, never grow it. With `--idle-release` below 60 s, one 5% step is possible: the governor restarts its 30 s wait only after a gap of more than 60 s between two ticks, so after a short idle time the regrow can find the wait already over. If the first forward pass comes more than 60 s after the last tick, the 30 s wait without pressure starts again. So a wait before the first prompt grows nothing and shortens nothing: growth starts about 30 s into the turns, and again after any pause of more than 60 s. The governor shrinks the budget under pressure.
@@ -68,23 +68,23 @@ Without the governor (the CPU build, `--cache-mib`, or `--mem-target-gib 0`) the
 
 ## Memory in the server
 
-[`sluice-server`](server.md) does what `--tui` does with the memory, with the same flags, config keys and defaults:
+[`sluice-server`](server.md) enables these memory features with the same flags, `config.json` keys, and defaults:
 
-- **The governor.** On the GPU, without `--cache-mib` and `--mem-target-gib`, it is on with the target of the interactive modes ([The default](#the-default-in-the-interactive-modes)); the CPU build runs it only with `--mem-target-gib`. It looks at the memory between the layers of a forward pass, and at the end of every turn. It does not look while no request runs, as `--tui` does not while you type. Memory stalls during the first 20 seconds after the default governor starts do not shrink the cache from its starting budget, while available memory under 1.5 GiB still shrinks it at once. Give a fixed `--cache-mib` (for example 12288, as in the [test runbook](test.md)) when you want a fixed cache size.
+- **The governor.** On the GPU, without `--cache-mib` and `--mem-target-gib`, it is on with the default target above; the CPU build runs it only with `--mem-target-gib`. It looks at the memory between the layers of a forward pass, and at the end of every turn. It does not look while no request runs. Memory stalls during the first 20 seconds after the default governor starts do not shrink the cache from its starting budget, while available memory under 1.5 GiB still shrinks it at once. Give a fixed `--cache-mib` (for example 12288, as in the [test runbook](test.md)) when you want a fixed cache size.
 - **What it takes, in this order.** First the expert cache, down to its smallest size (`--idle-floor-mib`, or the experts of one layer for each pool). Then restore points: the oldest after the first go first, the first one (the system prompt and the tools) last. It takes points when the target cannot hold the smallest cache and all of them, and, under memory pressure with the cache already at its smallest, at least one at each further step. The cache never goes below its smallest size. A turn that asks for a point that is gone starts from the start; it is slower, and its answer is the same. The log says `memory governor: dropped N restore points`.
-- **Idle release.** After `--idle-release` seconds without a request (default 300, 0 never) the expert cache is given back. The next request starts the regrow while it is tokenized, and its first forward pass waits for the rest: at most the time of one regrow (about 1.2 to 1.5 s for 8 GiB on the GPU, measured with `sluice`, [What it costs](#what-it-costs)). The restore points stay.
-- **Start small and preload** (GPU): as in `--tui` (`--grow-background`, `--preload-hot`).
+- **Idle release.** After `--idle-release` seconds without a request (default 300, 0 never) the expert cache is given back. The next request starts the regrow while it is tokenized, and its first forward pass waits for the rest: at most the time of one regrow (about 1.2 to 1.5 s for 8 GiB on the GPU, [What it costs](#what-it-costs)). The restore points stay.
+- **Start small and preload** (GPU): controlled by `--grow-background` and `--preload-hot`.
 - **What you see.** `GET /v1/sluice/status` has `expert_cache` (size, target, phase, the last actions), `restore_points` and, with the governor, `governor` (target, smallest cache, shrink and grow steps, points dropped).
 
 ## Idle release
 
-In `--tui` and `-i`, sluice gives the expert cache back after `--idle-release SECONDS` without input, while no turn runs.
+In `sluice-server` on the GPU, sluice gives the expert cache back after `--idle-release SECONDS` without a request.
 
 - The default is 300. The value 0 means never. A negative or non-numeric value is an error, on the command line and in the config. A one-shot run never releases the cache.
 - The GPU imports of the pieces are released too, and the memory returns to the system. `VmLck` falls by the size of the cache: 7.1 GiB at `--cache-mib 8192` (measured).
 - `--idle-floor-mib N` sets the size that sluice keeps. The default is the smallest possible size: the experts of one layer for each cache.
 - While the cache is released, the status bar shows `cache released N GiB`, and `/stats` says `expert cache  released: N MiB given back while idle ...`.
-- `idle_release` and `idle_floor_mib` are also config keys ([The config file](settings.md#the-config-file-settings-once)).
+- `idle_release` and `idle_floor_mib` are also keys in `config.json` ([Unified `config.json`](settings.md#unified-configjson)).
 - Set `--idle-release 0` to keep the cache always. Do this on a machine with memory to spare and prompts that must always be warm.
 
 ### What brings the cache back
@@ -114,7 +114,7 @@ The first prompt after a release is cold. Measured at `--cache-mib 8192`, four r
 
 ## Start small
 
-In `--tui` and `-i` on the GPU, sluice loads the expert cache at the idle floor size (`--idle-floor-mib`, default the experts of one layer for each cache, about 1 GiB). The cache then grows in the background to `--cache-mib` (or to the budget of the governor with `--mem-target-gib`). The interface is ready sooner: 0.75 s instead of 1.8 s to the first prompt at `--cache-mib 8192`. It was 6 to 8 s before the pieces stopped asking for huge pages (see below). The cache is full about 1 s later.
+In `sluice-server` on the GPU, sluice loads the expert cache at the idle floor size (`--idle-floor-mib`, default the experts of one layer for each cache, about 1 GiB). The cache then grows in the background to `--cache-mib` (or to the budget of the governor with `--mem-target-gib`). The server is ready sooner: 0.75 s instead of 1.8 s to accept requests at `--cache-mib 8192`. It was 6 to 8 s before the pieces stopped asking for huge pages (see below). The cache is full about 1 s later.
 
 - Type as soon as you like. If the growth is not done, the first prompt waits for it. This costs what the old load cost. sluice makes no cache piece while the first prompt runs: the background growth makes the pieces of every pool, also of the one that cannot start smaller (the pool of the odd-sized layers is a few full layers; its pieces are made by the same growth). With the governor, later steps that raise the budget make their new pieces inside the prompts that follow (a few at a time, in parallel).
 - The growth itself is not capped by the free memory of the machine: a session that starts on a machine already short of memory holds the whole start budget until the governor's first ticks (they come only from forwards) or the idle release. Outside a cgroup only the cgroup room caps the growth.
@@ -125,7 +125,7 @@ The pieces do not ask for huge pages. On a machine whose memory is in use, a hug
 
 ## Preload from the hot list
 
-In `--tui` and `-i` on the GPU, the idle loop fills the free slots of the cache with the most used experts. It starts when the cache has grown. The experts come from `profiles/<arch>.hotlist`. `profiles/qwen4exp.hotlist` is shipped, and `tools/make_hotlist.py` builds lists from routing traces. The loop loads a chunk at a time while the prompt waits for input, and never during a turn.
+In `sluice-server` on the GPU, the idle loop fills the free slots of the cache with the most used experts. It starts when the cache has grown. The experts come from `profiles/<arch>.hotlist`. `profiles/qwen4exp.hotlist` is shipped, and `tools/make_hotlist.py` builds lists from routing traces. The loop loads a chunk at a time while waiting for requests, and never during a turn.
 
 - For Qwen4-35B-A3B (`--cache-mib 8192`, desktop drawing), preloading hot experts from the list cuts a cold first prompt significantly (see [Results](../results.md) for current `.sluice` v1 measurements).
 - `--preload-hot on|off` sets it (config key `preload_hot`). The default is on when the list exists. If the list is missing, `on` prints a warning.

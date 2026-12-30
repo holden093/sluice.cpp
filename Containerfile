@@ -5,7 +5,7 @@
 #   podman build -t sluice .
 # Run it with the folder of the model files as a volume; the models are not part of the image:
 #   podman run --rm -it --device /dev/dri --group-add keep-groups --security-opt label=disable --ulimit memlock=-1 \
-#       -v "$PWD/models:/sluice/models:ro" sluice build/sluice -m models/<model file> --tui -P chat
+#       -v "$PWD/models:/sluice/models:ro" sluice build/sluice-cli
 # sluice locks its memory: rootless podman cannot raise memlock above the hard limit of your user (ulimit -Hl).
 # Not tried in a container: the sandbox of sluice-agent (bubblewrap needs user namespaces).
 

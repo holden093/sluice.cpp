@@ -640,7 +640,7 @@ The files are compiled into a library of the agent's own. The changes that they 
 | `src/profile.c` | The settings file (`profile_parse`, `settings_apply`). | `util.c`, `gguf.c` (it refers to GGUF keys), headers of `model.h` |
 | `src/util.c` | `die` and the allocation helpers. | `-msse4.2` (its checksum) |
 | `src/cpu_check.c` | The check of the CPU, the first statement of `main` ([the CPU check](build.md#the-cpu-check-at-the-start)). | `-march=x86-64` (set in `cmake/cpu_check.cmake`) |
-| `src/tui.c` | Nothing: the agent has its own screen. | |
+| `src/download/catalog.c` | `config.json` loading and model/table lookup (`catalog.h`, pure C header; `sluice_catalog` library). | `yyjson` |
 
 Changes that these files needed, made in the merge (M1): `tools.c` has its path functions and the declaration of a tool public in `tools.h` (`paths.c` no longer includes the `.c` file); `SLUICE_AGENT` is ON by default; the history file names (`.bash_history`, `.zsh_history`, `fish_history`, `.python_history`, `.lesshst`, `.mysql_history`, `.psql_history`) are in `secret_names` of `tools.c` (so the read tools of `sluice` ask about them too), and the wrapper `agent_fnmatch` is gone; `cmake --install` (or `cmake --install BUILD --component agent` for these alone) puts `sluice-agent` in `bin/` and the files of `src/agent/models/` in `share/sluice/agent/` (the test `agent_install`); the [tarball](build.md#the-package) is made from the same install rules.
 
@@ -650,3 +650,21 @@ Still to be made where the engine is developed:
 - Settings: the `SLUICE_AGENT_*` variables are listed in [docs/runbook/settings.md](../runbook/settings.md#sluice-agent-environment-variables).
 - State folder: `$XDG_STATE_HOME/sluice/agent/` (sessions, history) is a new place of the merged tree, next to the edit snapshots under `sluice-agent/`; the two may be joined.
 - Settings: `SLUICE_AGENT_PERSONA`, `SLUICE_AGENT_COMPACT_KEEP`, `SLUICE_AGENT_COMPACT_AT`, `SLUICE_AGENT_AUTO_COMPACT_AT` and `SLUICE_AGENT_CONTEXT_TOKENS` go with the other agent settings, and the persona and the compact instruction move with the prompts if they get a profile key (see `profile.c` above).
+
+## Auto-start, `sluice-cli`, and forwarded flags
+
+`src/agent/autostart.{h,c}` connects `sluice-agent` and `sluice-cli` to `sluice-server`:
+
+1. Explicit `-u`/`--url` or `--port`: connects directly, never spawns or stops a server.
+2. No URL and no explicit model/`--config`/engine override: probes `$XDG_RUNTIME_DIR/sluice/server.sock` (`GET /health`, 1 s timeout) and reuses it without stopping on exit.
+3. Otherwise loads `config.json` (via `sluice_catalog`), verifies the resolved model (and paired n-gram table) exists on disk (printing `sluice-download <name>` if missing), spawns a private `sluice-server` on `<runtime-dir>/session-<pid>.sock` (`setpgid(0, 0)`, `prctl(PR_SET_PDEATHSIG, SIGTERM)`), waits for `/health`, and stops the child process group cleanly on exit, Ctrl-D, empty-prompt Ctrl-C (double Ctrl-C within 1 s when input is non-empty), or fatal signal (via `term_set_fatal_hook` in `src/term.c`, preserving `-SIGTERM`).
+
+Server binary lookup order: `SLUICE_TEST_AGENT_SERVER_BIN` (test hook), `<exe-dir>/sluice-server`, then `PATH`.
+
+`--chat` (and running through the installed relative symlink `bin/sluice-cli -> sluice-agent`) enables plain chat mode: disables coding tools, `AGENTS.md` / project chrome, Gideon persona, and default coding system prompt; defaults preset to `chat`; hides `/undo`, `/changes`, and `/output`; shows `sluice-cli` in the header and `/sessions` hint; rejects coding-agent-only flags when invoked as `sluice-cli`.
+
+Forwarded engine and `config.json` flags (never server listen flags `--host`, `--port`, `--unix`, `--api-key-file`, `--allow-open-bind`, `--queue`):
+
+`--config`, `--no-config`, `--preset`, `--ctx-size`, `--batch-size`, `--threads`, `--cpus`, `--no-pin`, `--cpu`, `--gpu`, `--cache-mib`, `--draft-max`, `--draft-model`, `--ngram-table`, `--temp`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--think`, `--effort`, `--lora`, `--steer`, `--steer-scale`, `--steer-mode`, `--steer-layers`, `--mem-target-gib`, `--idle-release`, `--idle-floor-mib`, `--grow-background`, `--preload-hot`, `--restore-points-mib`.
+
+Tests: `agent_autostart` (`tests/agent/test_autostart.py`), `m2_agent_autostart` (`tests/engine_real/test_agent_autostart.py`), `agent_cli` (`tests/agent/test_cli_mode.py`), `cli_runbook_flags` (`tests/check_doc_flags.py`).

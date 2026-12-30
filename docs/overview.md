@@ -12,7 +12,7 @@ Qwen4 adds two extra pieces: a standalone `BF16` n-gram table passed with `--ngr
 
 ```mermaid
 flowchart LR
-    CLI["sluice (--tui / CLI)<br/>or sluice-server + sluice-agent"] --> GPU
+    CLI["sluice-cli / sluice-agent<br/>+ sluice-server"] --> GPU
     SSD["NVMe SSD: .sluice v1 model<br/>(routed experts, XE2_Q8/Q4/Q3/Q2)<br/>+ standalone BF16 n-gram table"] -->|"O_DIRECT on cache miss<br/>(read-ahead in prefill)"| CACHE["RAM: locked expert cache<br/>64 MiB Level Zero pieces"]
     CACHE -->|"layer experts"| GPU["Integrated GPU (SYCL / Level Zero)<br/>dense matmuls, attention, sparse attention,<br/>routing, experts, MTP draft head"]
     RAM["RAM: dense weights,<br/>KV cache, recurrent state"] --> GPU

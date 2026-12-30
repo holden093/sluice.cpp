@@ -6,7 +6,7 @@ sluice runs Qwen4-35B-A3B in the native `.sluice` v1 container format (with Xe2-
 
 These models split most weights into 256 small experts per layer and activate 8 experts per token (word piece). sluice keeps dense weights, the KV cache (memory of earlier tokens), and recurrent state in RAM. It streams routed experts from the NVMe SSD into a locked RAM cache mapped directly to the GPU through Level Zero (Intel's GPU interface) with no repacking. A memory governor, hot-list preload, background growth, and idle release after 300 s keep the laptop usable as a desktop.
 
-The repository includes four programs: `sluice` (terminal chat and CLI), `sluice-server` (HTTP server for OpenAI and Anthropic APIs), `sluice-agent` (terminal coding agent), and `sluice-download` (pinned model downloader).
+The shipped user programs are `sluice-server` (HTTP/Unix-socket server for OpenAI and Anthropic APIs), `sluice-agent` (terminal coding agent), `sluice-cli` (plain terminal chat client, symlinked to `sluice-agent`), and `sluice-download` (pinned model downloader). `sluice-agent` and `sluice-cli` share a single unified `config.json` and auto-start a private `sluice-server` when needed. The `sluice` binary stays in the build tree as an internal benchmark and test tool and is not installed.
 
 Tested on the GPU on one machine: Intel Core Ultra 7 258V (Arc 140V GPU, 4P+4E), 32 GiB LPDDR5X, PCIe 4 NVMe SSD, Ubuntu 26.04.
 
@@ -18,15 +18,15 @@ Build sluice (about 90 s on Lunar Lake; on Ubuntu 26.04 you can run `tools/setup
 cmake -S . -B build && cmake --build build -j4
 ```
 
-Then download Qwen4 and the standalone `BF16` n-gram table, start the server on a local Unix socket, and open the coding agent:
+Then download Qwen4 and the standalone `BF16` n-gram table, and launch either plain chat or the coding agent (both auto-start a private `sluice-server` from `config.json` and stop it when you exit):
 
 ```sh
 build/sluice-download qwen4-xe2-q4-d8
-build/sluice-server qwen4-xe2-q4-d8 --unix
+build/sluice-cli
 build/sluice-agent
 ```
 
-`catalog/models.catalog` and [Supported model files](docs/models/supported-files.md) currently hold `TODO` download placeholders until the published `.sluice` v1 and `BF16` n-gram table artifacts are uploaded to Hugging Face. Once published, `sluice-download` verifies pinned byte sizes and SHA-256 checksums automatically.
+`catalog/config.json` and [Supported model files](docs/models/supported-files.md) currently hold `TODO` download placeholders until the published `.sluice` v1 and `BF16` n-gram table artifacts are uploaded to Hugging Face. Once published, `sluice-download` verifies pinned byte sizes and SHA-256 checksums automatically.
 
 ### Pick a model
 
@@ -39,25 +39,31 @@ build/sluice-agent
 
 ### Other ways to run
 
-- Terminal chat with `sluice`:
+- One-shot prompt with `sluice-cli` (no tools, `chat` preset, auto-starts `sluice-server` if needed):
 
   ```sh
-  build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf --tui -P chat --cache-mib 12288
+  build/sluice-cli -p "Why is the sky blue?"
   ```
 
-- HTTP server on TCP `http://127.0.0.1:8080` (for any OpenAI or Anthropic client, model name `sluice`):
+- Shared `sluice-server` with zero arguments (reads `default_model` and `server` defaults from `config.json`; listens on `$XDG_RUNTIME_DIR/sluice/server.sock` by default, or falls back to TCP `127.0.0.1:8080` if `XDG_RUNTIME_DIR` is unset):
 
   ```sh
-  build/sluice-server qwen4-xe2-q4-d8 --cache-mib 12288
+  build/sluice-server
   ```
 
-- Connect `sluice-agent` to a TCP server:
+- Shared HTTP server on TCP `http://127.0.0.1:8080` (for any OpenAI or Anthropic client, model name `sluice`):
+
+  ```sh
+  build/sluice-server --host 127.0.0.1 --port 8080 --cache-mib 12288
+  ```
+
+- Connect `sluice-agent` or `sluice-cli` to a running TCP server:
 
   ```sh
   build/sluice-agent -u :8080 -C /path/to/project
   ```
 
-`sluice-server` resolves catalog names from `models/<model>/<filename>`, pairs each `.sluice` model with its standalone `BF16` n-gram table, and accepts llama.cpp-style flags such as `--ctx-size`, `--batch-size`, `--threads`, `-a`, `-p`, and `-u`. See [All command-line options](docs/runbook/options.md) and [Qwen4 server and agent guide](docs/runbook/test.md).
+`sluice-server`, `sluice-agent`, and `sluice-cli` all read `config.json` (override with `--config FILE`, `$SLUICE_CONFIG_FILE`, or `~/.config/sluice/config.json`). They resolve model names from `models_dir`, pair each `.sluice` model with its standalone `BF16` n-gram table, and accept flags such as `--ctx-size`, `--batch-size`, `--threads`, `--temp`, `--think`, and `--effort`. See [All command-line options](docs/runbook/options.md) and [Qwen4 server and agent guide](docs/runbook/test.md).
 
 ## Performance
 
@@ -109,7 +115,7 @@ See [Results](docs/results.md) for ranges, per-stage profiles, and conditions, a
 - [Overview](docs/overview.md): how a prompt moves through sluice.
 - [Results](docs/results.md): current `.sluice` speeds, memory, and conditions.
 - [Glossary](docs/glossary.md): plain definitions of terms.
-- [Changelog](CHANGELOG.md): release notes and known limits (`build/sluice --version`).
+- [Changelog](CHANGELOG.md): release notes and known limits (`build/sluice-server --version`).
 - [Developer notes](docs/dev/): engine internals, SYCL kernels, server, agent, and tests.
 - [AGENTS.md](AGENTS.md): engineering rules for contributors and coding agents.
 

@@ -1,15 +1,18 @@
 # Runbook: Download models
 
-`sluice-download` fetches pinned model files into `<dir>/<model>/<filename>` and checks both byte size and SHA-256 checksum. Entries live in `catalog/models.catalog` and match [Supported model files](../models/supported-files.md). For every flag, see [All command-line options](options.md#sluice-download).
+`sluice-download` fetches pinned model files into `<dir>/<model>/<filename>` (where `<dir>` defaults to `models_dir` from `config.json`, else `models`) and checks both byte size and SHA-256 checksum. Entries live in `config.json` (`catalog/config.json` in the source tree, installed at `share/sluice/config.json`, overridden by `~/.config/sluice/config.json` or `--config`) and match [Supported model files](../models/supported-files.md). For every flag, see [All command-line options](options.md#sluice-download).
+
+Entries can specify either a direct `url` (`file:///`, `http://`, or `https://`) or Hugging Face `repo`, `revision`, and `remote_path`. Local-only entries with `path` and no download source are checked on disk by `--verify-only` instead of downloaded.
 
 Direct HTTPS downloads require `libcurl` development files at build time (`-DSLUICE_DOWNLOAD_CURL=ON`). Without `libcurl`, `sluice-download` supports `file:///` mirrors only.
 
 ## Common commands
 
 ```sh
-build/sluice-download --list                      # list every catalog entry
-build/sluice-download --info qwen4-xe2-q4-d8      # show path, size, SHA-256, and paired table
+build/sluice-download --list                      # list every configured entry
+build/sluice-download --info qwen4-xe2-q4-d8      # show path, url, size, SHA-256, presets, and paired table
 build/sluice-download qwen4-xe2-q4-d8             # download model and paired BF16 table
+build/sluice-download --config my-config.json --list
 build/sluice-download --no-table qwen4-xe2-q4-d8
 build/sluice-download --dir /path/to/models qwen4-xe2-q4-d8
 build/sluice-download --verify-only qwen4-xe2-q4-d8

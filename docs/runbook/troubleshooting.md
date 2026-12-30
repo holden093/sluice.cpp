@@ -67,7 +67,7 @@ Symptoms: `sycl_kernels` or `reference_gpu` fail, `sycl_gpu` stops with `UR_RESU
 
 ### The first answer is slow
 
-1. In `--tui` and `-i`, the first prompt after the start is cold. The preload fills the cache with the most used experts in the first seconds. With it, a prompt of 1,314 tokens takes about 2.5 s after the interface is ready for 12 s. Without it, the same prompt takes 4.3 s. A prompt sent at the moment that the interface is ready takes 4.3 s too.
+1. In `sluice-server` (and auto-started `sluice-agent` / `sluice-cli`), the first prompt after startup is cold. The preload fills the cache with the most used experts in the first seconds. With it, a prompt of 1,314 tokens takes about 2.5 s after the server is ready for 12 s. Without it, the same prompt takes 4.3 s. A prompt sent at the moment the server is ready takes 4.3 s too.
 2. Make sure that the preload is on. `--preload-hot on` turns it on. The line `preload: X GiB of the hot list in Y s` shows with `SLUICE_TEST_IDLE_LOG=1`. If the hot list file is missing, the program prints a warning.
 3. After the idle time (300 s by default), the program gives the cache back. The first message after that waits about 1.3 s for the regrow, and the preload does not run again. Set `--idle-release 0` to never release the cache, or a larger number of seconds.
 4. If the model file is not in the page cache of the system, the first run reads it from the SSD. This is slower (288 tok/s of prefill against 750). Reading the file once (`cat` to `/dev/null`) fills the page cache, if the free RAM allows it.

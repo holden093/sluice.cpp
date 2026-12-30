@@ -18,7 +18,7 @@ The script handles the system checks, installs the tested packages, and builds s
 2. Asks which route you want: `build` installs compiler and runtime packages and builds from source; `runtime` installs only runtime packages for a [tarball](setup.md#install-from-the-tarball) built on another machine.
 3. Prints every `sudo` command and asks once before running them (default is no).
 4. Checks that the installed package versions match the tested ones.
-5. For `build`, configures, compiles, and prints `--version` for `sluice`, `sluice-server`, and `sluice-agent`. It downloads no model.
+5. For `build`, configures, compiles, and prints `--version` for the built programs. It downloads no model.
 
 The script never deletes files in an existing build directory. On a fresh system, the `build` route downloads about 1 GB (mostly Intel's compiler). Note that the full installation has not run on a fresh system yet.
 
@@ -62,9 +62,10 @@ sudo apt-get update
 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2=2026.2.1-990 intel-oneapi-compiler-shared-runtime-2026.2=2026.2.1-990 intel-oneapi-openmp-2026.2=2026.2.1-990 intel-oneapi-umf-1.2=1.2.0-116 intel-oneapi-tcm-1.6=1.6.0-178 libze1=1.34.0-1~26.04~ppa1 libze-intel-gpu1=26.40.40196.15-1~26.04~ppa1 libigc2=2.42.14-1~26.04 intel-oneapi-dpcpp-cpp-2026.2=2026.2.1-990 intel-oneapi-compiler-dpcpp-cpp-common-2026.2=2026.2.1-990 intel-oneapi-compiler-shared-2026.2=2026.2.1-990 intel-oneapi-compiler-shared-common-2026.2=2026.2.1-990 intel-ocloc=26.40.40196.15-1~26.04~ppa1 libze-dev=1.34.0-1~26.04~ppa1 bubblewrap cmake make gcc g++ git python3
 env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$HOME" LC_ALL=C cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSLUICE_SYCL_TARGET=intel_gpu_lnl_m -DCMAKE_CXX_COMPILER=/opt/intel/oneapi/compiler/2026.2/bin/icpx
 cmake --build build -j4
-build/sluice --version
 build/sluice-server --version
 build/sluice-agent --version
+build/sluice-cli --version
+build/sluice-download --version
 ```
 
 The `gpg` check verifies Intel's signing key fingerprints before installing the keyring.
@@ -126,7 +127,7 @@ If you are not on Ubuntu 26.04, or want to check an existing setup, verify these
 
 ### Recommended: `build/sluice-download`
 
-After building, `build/sluice-download` downloads pinned files from `catalog/models.catalog` into `models/<model>/<filename>`, resumes `.part` files, and verifies byte size and SHA-256 automatically ([Download models](download.md)):
+After building, `build/sluice-download` downloads pinned files from `config.json` into `<models_dir>/<model>/<filename>` (default `models/<model>/<filename>`), resumes `.part` files, and verifies byte size and SHA-256 automatically ([Download models](download.md)):
 
 ```sh
 build/sluice-download qwen4-xe2-q4-d8   # Qwen4-35B-A3B-XE2-Q4-D8.sluice + BF16 table
@@ -138,18 +139,12 @@ Each model command also downloads the paired standalone `BF16` n-gram table (`Qw
 
 Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). If `sluice-download` was built without `libcurl`, it supports `file:///` mirrors only.
 
-When you run `sluice` or `sluice-server` with files fetched by `sluice-download`, pass the `models/qwen4-35b-a3b/...` path to `-m` and the `BF16` table to `--ngram-table` (`sluice-server` can also take the catalog ID directly and auto-select the sibling table).
+When you run `sluice-server`, `sluice-agent`, or `sluice-cli`, they resolve catalog names from `config.json` and pair each Qwen4 `.sluice` file with its standalone `BF16` n-gram table automatically (pass `-m` and `--ngram-table` only to override).
 
 ### Verify the download
 
 1. Compare `sha256sum models/qwen4-35b-a3b/<file>` against [supported files](../models/supported-files.md).
-2. After [Build](setup.md#build), test that sluice reads the `.sluice` v1 container header and tokenizer without loading weights:
-
-   ```sh
-   build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf -p "hello" --dump-tokens /dev/stdout
-   ```
-
-   This prints one token ID per line and exits. If you pass a legacy quantized GGUF model file, sluice stops with `error: <path>: tensor <name> uses legacy GGUF quantized type (<n>), which is no longer supported; use a .sluice v1 model file (see docs/models/supported-files.md)`.
+2. Run `build/sluice-download --verify-only qwen4-xe2-q4-d8` to re-verify byte size and SHA-256 on disk. If you pass a legacy quantized GGUF model file to `sluice-server`, it stops with `error: <path>: tensor <name> uses legacy GGUF quantized type (<n>), which is no longer supported; use a .sluice v1 model file (see docs/models/supported-files.md)`.
 
 ## Build
 
@@ -175,13 +170,13 @@ When you run `sluice` or `sluice-server` with files fetched by `sluice-download`
 3. Verify the binaries start and print their version:
 
    ```sh
-   build/sluice --version
    build/sluice-server --version
    build/sluice-agent --version
+   build/sluice-cli --version
    build/sluice-download --version
    ```
 
-4. The binaries embed the oneAPI library directories in `RPATH` and link `libumf` and `libhwloc`, so no `LD_LIBRARY_PATH` is needed (`readelf -d build/sluice | grep RPATH`). If you move oneAPI or switch compiler versions, delete `build/CMakeCache.txt` and configure again.
+4. The binaries embed the oneAPI library directories in `RPATH` and link `libumf` and `libhwloc`, so no `LD_LIBRARY_PATH` is needed (`readelf -d build/sluice-server | grep RPATH`). If you move oneAPI or switch compiler versions, delete `build/CMakeCache.txt` and configure again.
 
 ## Install from the tarball
 
@@ -215,41 +210,40 @@ This section is for a tarball you built yourself with `tools/package.sh` ([detai
 4. Verify shared libraries and versions:
 
    ```sh
-   ldd bin/sluice | grep 'not found'
-   bin/sluice --version; bin/sluice-server --version; bin/sluice-agent --version; bin/sluice-download --version
+   ldd bin/sluice-server | grep 'not found'
+   bin/sluice-server --version; bin/sluice-agent --version; bin/sluice-cli --version; bin/sluice-download --version
    ```
 
    The `ldd` command must print nothing. If a library is missing, see [Troubleshoot](troubleshooting.md#troubleshoot).
 
-5. [Get a model file](setup.md#get-the-model-file) and run one short prompt to verify the GPU is active before launching `--tui`:
+5. [Get a model file](setup.md#get-the-model-file) and run one short prompt (`sluice-cli` auto-starts a private `sluice-server` from `share/sluice/config.json` or `~/.config/sluice/config.json`):
 
    ```sh
-   bin/sluice -m <model file> --chat -p "Why is the sky blue?" -n 64
+   bin/sluice-cli -p "Why is the sky blue?" -n 64
    ```
 
-   Look for `gpu         <device name> (SYCL), ...` above the answer. If it prints `note: no SYCL GPU (...), decoding on the CPU`, see [The GPU is not found](troubleshooting.md#the-gpu-is-not-found).
-
-6. Start a full-screen chat:
+6. Start interactive plain chat or the coding agent:
 
    ```sh
-   bin/sluice -m <model file> --tui -P chat
+   bin/sluice-cli
+   bin/sluice-agent -C /path/to/project
    ```
 
-   In other runbook pages, replace `build/sluice` with `bin/sluice`, and `src/agent/models/qwen4.profile` with `share/sluice/agent/qwen4.profile`.
+   In other runbook pages, replace `build/sluice-server` / `build/sluice-cli` / `build/sluice-agent` with `bin/...`, and `src/agent/models/qwen4.profile` with `share/sluice/agent/qwen4.profile`.
 
 ## First run
 
-1. Run a short Qwen4 prompt with statistics:
+1. Run a short Qwen4 prompt with `sluice-cli` (auto-starts `sluice-server` on the GPU and stops it when done):
 
    ```sh
-   build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf --chat -p "Why is the sky blue?" -n 128 --cache-mib 12288 --stats
+   bin/sluice-cli -p "Why is the sky blue?" -n 128 --cache-mib 12288
    ```
 
    If you have less than 22 GiB of available RAM, change `--cache-mib 12288` to `--cache-mib 8192`. If you have no supported GPU, add `--cpu`.
 
-2. Check the startup lines on stderr. A GPU run prints `gpu         <device name> (SYCL), <n> GiB activations, ...`.
+2. For detailed per-stage timing and memory breakdowns, start `build/sluice-server` directly and check its stderr log (`gpu         <device name> (SYCL), <n> GiB activations, ...` and `request done:` lines), or use the internal `build/sluice --stats` benchmark tool in the build tree.
 3. Wait for the answer. The first prompt is slower because sluice reads experts from NVMe via `O_DIRECT` (bypassing the OS page cache).
-4. Read the `--stats` summary that follows the answer:
+4. Meaning of the lines printed by the internal benchmark tool's `--stats` flag:
 
 | Line | Meaning |
 |---|---|

@@ -8,18 +8,19 @@ It runs `.sluice` v1 model files (`XE2_Q8`, `XE2_Q4`, `XE2_Q3`, and `XE2_Q2` wit
 
 ```sh
 build/sluice-download qwen4-xe2-q4-d8
-build/sluice-server qwen4-xe2-q4-d8 --unix
-build/sluice-agent
+build/sluice-server
 ```
 
-`sluice-server` accepts a `.sluice` v1 file path or a catalog name as a positional argument (or with `-m`/`--model`). When `--ngram-table` is omitted for a Qwen4 model, it checks the catalog entry and sibling `BF16` table files in the same folder and prints a `note:` when it selects one.
+With no arguments, `sluice-server` loads `default_model` and `server` defaults from `config.json` ([Settings](settings.md)). When `server.unix` is `true` (the default) and `XDG_RUNTIME_DIR` is set, it binds `$XDG_RUNTIME_DIR/sluice/server.sock` (mode `0700` on the directory) with TCP disabled. If `XDG_RUNTIME_DIR` is unset, it prints a `note:` and falls back to `host:port` (default `127.0.0.1:8080`).
 
-Bare `--unix` (or `-u` or `--unix auto`) creates `$XDG_RUNTIME_DIR/sluice` with mode `0700` and binds `$XDG_RUNTIME_DIR/sluice/server.sock`. Put bare `--unix` after the positional model name (or use `--unix auto`), because `--unix` before a non-flag argument treats it as the socket path. Without `--host` or `--port`, TCP is disabled. Pass `--port 8080` alongside `--unix` to listen on both.
+`sluice-server` also accepts a `.sluice` v1 file path or a catalog name as a positional argument (or with `-m`/`--model`). When `--ngram-table` is omitted for a Qwen4 model, it checks the catalog entry and sibling `BF16` table files in the same folder and prints a `note:` when it selects one.
 
-To listen on TCP `127.0.0.1:8080` (the default for OpenAI and Anthropic clients, model name `sluice`):
+Passing `--unix` (or `-u` or `--unix auto`) without `--host`/`--port` listens on Unix only. Put bare `--unix` after a positional model name (or use `--unix auto`), because `--unix` before a non-flag argument treats it as the socket path. Passing `--host` or `--port` without `--unix` listens on TCP only. Pass both to listen on both.
+
+To listen on TCP `127.0.0.1:8080` (for OpenAI and Anthropic clients, model name `sluice`):
 
 ```sh
-build/sluice-server qwen4-xe2-q4-d8 --cache-mib 12288
+build/sluice-server --host 127.0.0.1 --port 8080 --cache-mib 12288
 ```
 
 Send a test request:
@@ -30,11 +31,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 Stop the server with Ctrl-C or `kill`.
 
-## Behavior differences from `sluice`
+## Memory and generation defaults
 
-- Memory management matches `sluice --tui`: the governor, idle release, background growth, and hot-list preload are on by default ([Memory](memory.md#memory-in-the-server)).
+- Memory management enables the governor, idle release, background growth, and hot-list preload by default on the GPU ([Memory](memory.md#memory-in-the-server)).
 - The server holds one conversation slot and saves restore points (default 512 MiB, controlled by `--restore-points-mib`).
-- Sampling defaults come from the profile, config file, and preset. Requests override them per turn (`sluice-server` does not take `--temp`).
+- Generation defaults come from the profile, `config.json` (`models.<name>.settings` and selected preset), and CLI flags (`--temp`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--think`, and `--effort`). Individual requests may override them per call.
 - On Unix sockets, an empty `PATH.lock` file stays beside the socket after exit to prevent a second server from taking the same path. Leave it there.
 
 ## The speed of each request

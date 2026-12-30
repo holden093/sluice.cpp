@@ -14,7 +14,7 @@ Vision (`mmproj`) is out of scope. sluice runs text only.
 
 - The loader, CPU path, and GPU kernels accept unquantized floats (`F32`, `F16`, `BF16`) and Xe2-native quantized weights (`XE2_Q8`, `XE2_Q4`, `XE2_Q3`, `XE2_Q2`) with `Q8_0` activations. Legacy quantized GGUF formats are no longer supported.
 - Embeddings (`token_embd.weight`) accept `BF16`, `XE2_Q8`, or `XE2_Q4`.
-- Optional companion multi-token prediction (MTP) drafting uses `--draft-model <path>` (`draft_model` in `~/.config/sluice/config`) at `--draft-max` 1 to 3. Setting `SLUICE_NC_MTP_GPU=0` keeps the MTP head on the CPU when running on GPU.
+- Optional companion multi-token prediction (MTP) drafting uses `--draft-model <path>` (`draft_model` in `config.json`) at `--draft-max` 1 to 3. Setting `SLUICE_NC_MTP_GPU=0` keeps the MTP head on the CPU when running on GPU.
 
 ## Features supported
 
@@ -25,6 +25,6 @@ Vision (`mmproj`) is out of scope. sluice runs text only.
 
 ## Availability
 
-No `.sluice` v1 files for NemoChonk are published yet, so it is not listed in `catalog/models.catalog` or [supported files](supported-files.md). Synthetic CPU and GPU tests verify the architecture loader, forward pass, sparse attention, indexer top-k selection, and MTP drafting on `XE2_*` and float weights.
+No `.sluice` v1 files for NemoChonk are published yet, so it is not listed in `catalog/config.json` or [supported files](supported-files.md). Synthetic CPU and GPU tests verify the architecture loader, forward pass, sparse attention, indexer top-k selection, and MTP drafting on `XE2_*` and float weights.
 
 Superseded measurements taken with retired legacy GGUF files are preserved in [the December 2026 GGUF-retirement archive](../history/2026-12-gguf-retire/results.md#nemochonk-nano-95b-a7b-preview-experimental-retired-gguf-files).

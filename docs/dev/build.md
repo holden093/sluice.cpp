@@ -106,7 +106,7 @@ It builds `sluice`, `sluice-server`, `sluice-agent` and `sluice-download` from n
 ```sh
 podman build -t sluice .
 podman run --rm -it --device /dev/dri --group-add keep-groups --security-opt label=disable --ulimit memlock=-1 \
-    -v "$PWD/models:/sluice/models:ro" sluice build/sluice -m models/<model file> --tui -P chat
+    -v "$PWD/models:/sluice/models:ro" sluice build/sluice-cli
 ```
 
 - The build is for the CPU of the machine that builds the image (`-march=native`). Build it on the laptop that will run it.
