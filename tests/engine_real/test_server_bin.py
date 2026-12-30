@@ -720,7 +720,7 @@ def case_speeds():
 # ---- a client that leaves
 def case_cancel():
     model = MODELS["qwen4exp"]
-    s = Server(model, ["-b", "1"], env={"SLUICE_TEST_SERVER_DELAY_MS": "100"})
+    s = Server(model, ["-b", "1", "--draft-max", "0"], env={"SLUICE_TEST_SERVER_DELAY_MS": "100"})
     n = 0
     for where, script, words in (("answer", "y" * 600, "short"), ("prompt", "ok", "w " * 250)):
         s.script(script)

@@ -540,10 +540,8 @@ const extra_ops q4_extra_ops = {.name = "qwen4exp n-gram conv history", .alloc =
 
 void model_q4_ple_op(model *m, int il, float *res, int n, int pos0, int n_keep) { q4_ple(m, il, res, n, pos0, n_keep, NULL, NULL); }
 
-void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop, int n_keep, q4_tap_fn tap, void *tap_ctx) {
+static void q4_run_step(model *m, int il, int si, float *res, int n, int pos0, int crop, int n_keep, q4_tap_fn tap, void *tap_ctx) {
     const int hc = m->hc, D = m->n_embd;
-    int si = -1;
-    for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
     const int is_head = m->mtp && il == m->head; // the MTP block: not in the schedule, its own slot and no cache visit
     if (si < 0 && !is_head) die("qwen4exp has no layer %d", il);
     layer *l = &m->layers[il];
@@ -588,6 +586,12 @@ void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop,
     m->arena_used = mark;
 }
 
+void model_q4_run_layer(model *m, int il, float *res, int n, int pos0, int crop, int n_keep, q4_tap_fn tap, void *tap_ctx) {
+    int si = -1;
+    for (int i = 0; i < m->n_sched; i++) if (m->sched[i].physical == il) si = i;
+    q4_run_step(m, il, si, res, n, pos0, crop, n_keep, tap, tap_ctx);
+}
+
 // A merged projection (qkv rows then z rows, beta rows then alpha rows) as two matrices over the same weights: the rows [0, n_first) and the rest. No copy.
 void model_q4_split_rows(const matrix *both, int n_first, matrix *first, matrix *second) {
     if (n_first < 1 || n_first >= both->n_out) die("a merged projection of %d rows cannot be split after %d", both->n_out, n_first);
@@ -626,7 +630,7 @@ float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_k
         m->arena_used = keep;
         if (m->tick) m->tick(m->tick_ctx);
         const int crop = si == m->n_sched - 1 ? n - n_output : 0; // the reference's last layer keeps the output rows only
-        model_q4_run_layer(m, il, res, n, pos0, crop, n_keep, NULL, NULL);
+        q4_run_step(m, il, si, res, n, pos0, crop, n_keep, NULL, NULL);
         if (m->dbg_layer) {
             fwrite(res + (size_t)crop * (size_t)hc * (size_t)D, 4, (size_t)(n - crop) * (size_t)hc * (size_t)D, m->dbg_layer);
         }
@@ -688,7 +692,7 @@ void model_q4_mtp_forward(model *m, const int *tokens, const float *h_in, int n,
     float *res = model_arena_alloc(m, (size_t)n * (size_t)hc * (size_t)D * 4);
     model_mat_mul(m, &m->eh_proj, concat, n * hc, res);
 
-    model_q4_run_layer(m, m->head, res, n, m->mtp_past, 0, 0, NULL, NULL);
+    q4_run_step(m, m->head, -1, res, n, m->mtp_past, 0, 0, NULL, NULL);
     memcpy(h_out, res, (size_t)n * (size_t)hc * (size_t)D * 4);
 
     if (logits) {

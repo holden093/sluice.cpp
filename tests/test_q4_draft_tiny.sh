@@ -10,15 +10,15 @@
 #      drafts per 65 rounds (the forced plain round) and no more forced plain rounds than rounds without drafts; with the cost model and the random head the rounds by depth sum to the rounds;
 #      fixed depth 2 drafts in every round; a run without --draft-cost reports the depth as fixed (the cost model is off by default), one with --draft-cost on as the cost model. NOT asserted (printed as notes, they depend on measured times and so on the machine load): how deep the cost model drafts. The choice of depth is
 #      checked by the unit test draft_ctl (tests/test_draft_ctl.c), with times and acceptance fed in.
-# Q4_DRAFT_GPU=1 (Q4.9f, ctest q4_gpu_draft_tiny): the same on the GPU. There the tiny model attends 35 tokens densely, so each prompt is the first 4 ids of a case and 30 tokens are generated, on tiny-q4k only (the
-# GPU refuses Q8_0 experts), with the draft head on the GPU (the default) and on the CPU (SLUICE_Q4_MTP_GPU=0); each run must say where its head ran. Skips (77) without a Level Zero GPU.
-# Usage: tests/test_q4_draft_tiny.sh <tiny dir> <build dir> [FILE:CASE ...]. With FILE:CASE arguments (q4k:p44 q8:p44, the default is all five) only those runs are made (tests/draft_mutants.sh). Skips (77) without the set. SLUICE_TEST_EMULATOR='sde64 -lnl --' runs sluice under Intel SDE.
+# Q4_DRAFT_GPU=1 (Q4.9f, ctest q4_gpu_draft_tiny): the same on the GPU. There the tiny model attends 35 tokens densely, so each prompt is the first 4 ids of a case and 30 tokens are generated, on tiny-bf16,
+# with the draft head on the GPU (the default) and on the CPU (SLUICE_Q4_MTP_GPU=0); each run must say where its head ran. Skips (77) without a Level Zero GPU.
+# Usage: tests/test_q4_draft_tiny.sh <tiny dir> <build dir> [FILE:CASE ...]. With FILE:CASE arguments (bf16:p44, the default is all four) only those runs are made (tests/draft_mutants.sh). Skips (77) without the set. SLUICE_TEST_EMULATOR='sde64 -lnl --' runs sluice under Intel SDE.
 set -eu
 tiny=${1:-}
 build=$(cd "${2:-build}" && pwd)
 only=("${@:3}")
 here=$(cd "$(dirname "$0")" && pwd)
-if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-q4k.gguf" ]; then
+if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-bf16.gguf" ]; then
     echo "no tiny Qwen4 set ($tiny; tools/tiny/make_tiny.sh makes it): skipped"
     exit 77
 fi
@@ -71,11 +71,9 @@ check() { # name base: identical text, logits
 stat() { grep "^draft " "$work/$1.err" | head -1; }
 for head in $heads; do
 [ "$head" != cpu ] || export SLUICE_Q4_MTP_GPU=0
-files="q4k q8"
-[ "$gpu" = 0 ] || files=q4k
+files="bf16"
 for file in $files; do
     cases="s24 p44 x8 x20"
-    [ "$file" = q8 ] && cases="p44"
     for c in $cases; do
         t=$file-$c
         [ "$head" = default ] || t=$file-$c-$head
@@ -139,22 +137,22 @@ done
 if [ "$gpu" != 0 ]; then
     export SLUICE_Q4_MTP_GPU=1
     N=60
-    SLUICE_GPU_SPARSE=0 run reach-0 q4k s24 --draft-max 0
-    SLUICE_GPU_SPARSE=0 SLUICE_TEST_DUMP_GEN="$work/reach.gen" run reach-0g q4k s24 --draft-max 0
+    SLUICE_GPU_SPARSE=0 run reach-0 bf16 s24 --draft-max 0
+    SLUICE_GPU_SPARSE=0 SLUICE_TEST_DUMP_GEN="$work/reach.gen" run reach-0g bf16 s24 --draft-max 0
     grep -q "generation stopped at 35 tokens of context" "$work/reach-0.err" || { echo "q4_draft_tiny: FAIL (the run without drafting does not stop at the reach)"; fail=1; }
     for d in 1 3 8; do
-        SLUICE_GPU_SPARSE=0 SLUICE_TEST_DRAFT_ORACLE="$work/reach.gen" SLUICE_TEST_DRAFT_RATE=0.8 run reach-f$d q4k s24 --draft-max $d
+        SLUICE_GPU_SPARSE=0 SLUICE_TEST_DRAFT_ORACLE="$work/reach.gen" SLUICE_TEST_DRAFT_RATE=0.8 run reach-f$d bf16 s24 --draft-max $d
         check reach-f$d reach-0
         head_ran reach-f$d GPU
         grep -q "generation stopped at 35 tokens of context" "$work/reach-f$d.err" || { echo "q4_draft_tiny: FAIL (drafting $d does not stop at the reach)"; fail=1; }
         echo "reach, oracle 0.8, fixed $d: $(stat reach-f$d | cut -c1-90)"
     done
     unset SLUICE_GPU_SPARSE
-    SLUICE_TEST_DUMP_GEN="$work/sparse.gen" run sparse-0 q4k s24 --draft-max 0
+    SLUICE_TEST_DUMP_GEN="$work/sparse.gen" run sparse-0 bf16 s24 --draft-max 0
     ! grep -q "generation stopped" "$work/sparse-0.err" || { echo "q4_draft_tiny: FAIL (the default run stops at the dense reach)"; fail=1; }
     grep -q "sparse attention on the device" "$work/sparse-0.err" || { echo "q4_draft_tiny: FAIL (the sparse path is not on by default for a context past the reach)"; fail=1; }
     for d in 1 3 8; do
-        SLUICE_TEST_DRAFT_ORACLE="$work/sparse.gen" SLUICE_TEST_DRAFT_RATE=0.8 run sparse-f$d q4k s24 --draft-max $d
+        SLUICE_TEST_DRAFT_ORACLE="$work/sparse.gen" SLUICE_TEST_DRAFT_RATE=0.8 run sparse-f$d bf16 s24 --draft-max $d
         check sparse-f$d sparse-0
         head_ran sparse-f$d GPU
         ! grep -q "generation stopped" "$work/sparse-f$d.err" || { echo "q4_draft_tiny: FAIL (drafting $d stops at the dense reach by default)"; fail=1; }

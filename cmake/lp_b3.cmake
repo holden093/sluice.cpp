@@ -3,8 +3,8 @@
 # oracle, noise set, limits and factors, drafting off (the script pins --draft-max 0); the drafted checks are q4_gpu_draft_long (the text with and without drafting, across 2,051 and at 8K).
 if(SLUICE_SYCL)
     if(SLUICE_TEST_TINY_QWEN4)
-        # the tiny Qwen4 on the GPU against the oracle: the sparse path from token 36 on (its reach is 35); the Q8_0 and low-bit files are refused by the GPU, and the MTP head is judged elsewhere
-        add_test(NAME q4_gpu_tiny COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_tiny.sh ${SLUICE_TEST_TINY_QWEN4} ${CMAKE_BINARY_DIR} q4k "s24 p44 x8 x20")
+        # the tiny Qwen4 on the GPU against the oracle: the sparse path from token 36 on (its reach is 35); the MTP head is judged elsewhere
+        add_test(NAME q4_gpu_tiny COMMAND ${CMAKE_SOURCE_DIR}/tests/test_q4_tiny.sh ${SLUICE_TEST_TINY_QWEN4} ${CMAKE_BINARY_DIR} bf16 "s24 p44 x8 x20")
         set_tests_properties(q4_gpu_tiny PROPERTIES ENVIRONMENT "Q4T_GPU=1" SKIP_RETURN_CODE 77 RESOURCE_LOCK model TIMEOUT 3000)
     endif()
     if(SLUICE_TEST_MODEL_QWEN4)

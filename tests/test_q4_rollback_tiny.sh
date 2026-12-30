@@ -6,7 +6,7 @@ set -eu
 tiny=${1:-}
 build=$(cd "${2:-build}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
-if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-q4k.gguf" ]; then
+if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-bf16.gguf" ]; then
     echo "no tiny Qwen4 set ($tiny; tools/tiny/make_tiny.sh makes it): skipped"
     exit 77
 fi
@@ -14,11 +14,10 @@ tiny=$(cd "$tiny" && pwd)
 . "$here/isolate_config.sh"
 prog=("$build/test_q4_rollback")
 if [ -n "${SLUICE_TEST_EMULATOR:-}" ]; then read -r -a emu <<< "$SLUICE_TEST_EMULATOR"; prog=("${emu[@]}" "$build/test_q4_rollback"); fi
-files="q4k q8"
+files="bf16"
 args=(x20.ids 480)
 if [ "${Q4_GPU:-0}" != 0 ]; then
-    # Q4.9f (ctest q4_gpu_rollback_tiny): on the GPU the tiny model attends 35 tokens densely, so 16 tokens, then batches of 8; tiny-q4k only (the GPU refuses Q8_0 experts)
-    files=q4k
+    # Q4.9f (ctest q4_gpu_rollback_tiny): on the GPU the tiny model attends 35 tokens densely, so 16 tokens, then batches of 8
     args=(x20.ids 16 8)
 fi
 for f in $files; do

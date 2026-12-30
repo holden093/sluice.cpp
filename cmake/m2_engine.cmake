@@ -67,7 +67,7 @@ add_test(NAME m2_api_real COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/engine_re
 set_tests_properties(m2_api_real PROPERTIES TIMEOUT 3000)
 
 # M2p-b: the restore points, resume modes, cancel and errors of the real engine on real forward passes: the synthetic models and, with -DSLUICE_TEST_TINY_QWEN4=<dir of tools/tiny/make_tiny.sh>, the tiny Qwen4
-set(SLUICE_TEST_TINY_QWEN4 "" CACHE PATH "the output of tools/tiny/make_tiny.sh (tiny-q4k.gguf in gguf/): the tiny Qwen4 for the tests of the restore points (m2_points)")
+set(SLUICE_TEST_TINY_QWEN4 "" CACHE PATH "the output of tools/tiny/make_tiny.sh (tiny-bf16.gguf in gguf/): the tiny Qwen4 for the tests of the restore points (m2_points)")
 add_executable(test_engine_points tests/engine_real/test_engine_points.c)
 target_compile_options(test_engine_points PRIVATE -UNDEBUG -Wall -Wextra)
 target_include_directories(test_engine_points PRIVATE tests src bridge src/server)
@@ -75,7 +75,7 @@ target_link_libraries(test_engine_points PRIVATE sluice_engine_real)
 add_test(NAME m2_points COMMAND test_engine_points ${CMAKE_BINARY_DIR}/m2_points_work)
 set_tests_properties(m2_points PROPERTIES TIMEOUT 3600)
 if(SLUICE_TEST_TINY_QWEN4)
-    set_tests_properties(m2_points PROPERTIES ENVIRONMENT "SLUICE_TEST_TINY_QWEN4_GGUF=${SLUICE_TEST_TINY_QWEN4}/gguf/tiny-q4k.gguf")
+    set_tests_properties(m2_points PROPERTIES ENVIRONMENT "SLUICE_TEST_TINY_QWEN4_GGUF=${SLUICE_TEST_TINY_QWEN4}/gguf/tiny-bf16.gguf")
 endif()
 
 # M2p-c: the sluice-server binary over HTTP against the command line (tests/engine_real/test_server_bin.py), with chat.c's own turns as the multi-turn reference
@@ -86,7 +86,7 @@ target_link_libraries(chat_turns PRIVATE sluicecore)
 add_test(NAME m2_server_bin COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/engine_real/test_server_bin.py $<TARGET_FILE:sluice-server> $<TARGET_FILE:sluice> $<TARGET_FILE:make_synth> $<TARGET_FILE:chat_turns> ${CMAKE_BINARY_DIR}/m2_server_bin_work)
 set_tests_properties(m2_server_bin PROPERTIES TIMEOUT 3600)
 if(SLUICE_TEST_TINY_QWEN4)
-    set_tests_properties(m2_server_bin PROPERTIES ENVIRONMENT "SLUICE_TEST_TINY_QWEN4_GGUF=${SLUICE_TEST_TINY_QWEN4}/gguf/tiny-q4k.gguf")
+    set_tests_properties(m2_server_bin PROPERTIES ENVIRONMENT "SLUICE_TEST_TINY_QWEN4_GGUF=${SLUICE_TEST_TINY_QWEN4}/gguf/tiny-bf16.gguf")
 endif()
 
 # M2p-d: the parameters that the command line gives model_load, field by field (main.c open_model)

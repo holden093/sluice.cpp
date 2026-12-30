@@ -133,7 +133,7 @@ static void test_mtp(const char *dir) {
     for (int i = 0; i < 6; i++) tok[i] = (i * 7 + 2) % 64;
     float *lg = xaligned((size_t)model_n_vocab(m) * 4);
     model_decode(m, tok, 6, lg); // model_decode runs the head on every token
-    char got[3 * 320], ref[3 * 320];
+    char got[3 * 288], ref[3 * 288];
     assert(3 * cell == sizeof got);
     model_kv_cell_read(m, 4, got);
     size_t n = reference_cell(m, 4, ref); // the schedule's attention layers

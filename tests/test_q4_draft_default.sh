@@ -1,5 +1,5 @@
 #!/bin/bash
-# Q4.9f round 2: Qwen4 drafts at depth 1 by default (profiles/qwen4exp.profile draft_max = 1), on the GPU and on the CPU. On the tiny Qwen4 (tiny-q4k): a run with no flag counts drafts in --stats
+# Q4.9f round 2: Qwen4 drafts at depth 1 by default (profiles/qwen4exp.profile draft_max = 1), on the GPU and on the CPU. On the tiny Qwen4 (tiny-bf16): a run with no flag counts drafts in --stats
 # and says "up to 1" / depth 1; --draft-max 0 turns it off (no draft line); the text of all runs is identical. A model file without an MTP head (Q8_0_FILE, optional: the real ggml-org file) runs
 # undrafted with the notice and no refusal, while an explicit --draft-max 1 on it is still refused.
 # Usage: tests/test_q4_draft_default.sh <tiny dir> <build dir> [gpu|cpu] [Q8_0_FILE]. Skips (77) without the set, or (gpu) without a Level Zero GPU.
@@ -9,14 +9,14 @@ build=$(cd "${2:-build}" && pwd)
 dev=${3:-cpu}
 nohead=${4:-}
 here=$(cd "$(dirname "$0")" && pwd)
-if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-q4k.gguf" ]; then echo "no tiny Qwen4 set ($tiny): skipped"; exit 77; fi
+if [ -z "$tiny" ] || [ ! -f "$tiny/SHA256SUMS" ] || [ ! -f "$tiny/gguf/tiny-bf16.gguf" ]; then echo "no tiny Qwen4 set ($tiny): skipped"; exit 77; fi
 tiny=$(cd "$tiny" && pwd)
 . "$here/isolate_config.sh"
 work=$build/q4_draft_default_$dev
 rm -rf "$work"; mkdir -p "$work"
 args=(--tokens "$tiny/oracle/s24.ids" -n 8 --temp 0 --ignore-eos -b 512 -c 128 --cache-mib 256 --stats)
 [ "$dev" = cpu ] && args+=(--cpu)
-run() { local n=$1; shift; "$build/sluice" -m "$tiny/gguf/tiny-q4k.gguf" "${args[@]}" "$@" > "$work/$n.out" 2> "$work/$n.err" || { tail -3 "$work/$n.err"; echo "q4_draft_default: FAIL (sluice, run $n)"; exit 1; }; }
+run() { local n=$1; shift; "$build/sluice" -m "$tiny/gguf/tiny-bf16.gguf" "${args[@]}" "$@" > "$work/$n.out" 2> "$work/$n.err" || { tail -3 "$work/$n.err"; echo "q4_draft_default: FAIL (sluice, run $n)"; exit 1; }; }
 if [ "$dev" = gpu ]; then
     run probe
     grep -q '^gpu .*(SYCL)' "$work/probe.err" || { echo "no Level Zero GPU ($(sed -n 's/^note: no SYCL GPU (\(.*\)), decoding on the CPU$/\1/p' "$work/probe.err" | head -1)): skipped"; exit 77; }

@@ -36,9 +36,8 @@ Do not change these without asking the project owner:
 
 ## Current roadmap
 
-- KV cache quantization, to save memory at very long context and, on Qwen3.6, to cut memory traffic during generation.
+- KV cache quantization, to save memory at very long context.
 - Faster prefill for Qwen4 sparse attention (QSA).
-- Investigating the rare GPU fault on DASLab's `IQ3_XXS` file.
 - Longer real-world runs on `sluice-server` and `sluice-agent`.
 
 ## Out of scope for now
