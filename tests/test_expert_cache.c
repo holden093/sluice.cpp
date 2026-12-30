@@ -187,7 +187,27 @@ int main(int argc, char **argv) {
         munmap(q, sz);
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--no-fadvise")) {
+        char fp[4096];
+        snprintf(fp, sizeof fp, "%s.fadv.tmp", argv[0]);
+        const size_t fsz = (size_t)4 << 20, off = 1234, len = fsz - 2345;
+        uint8_t *buf = xmalloc(fsz);
+        for (size_t i = 0; i < fsz; i++) buf[i] = byte_at(i);
+        int fd = open(fp, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        assert(fd >= 0 && write(fd, buf, fsz) == (ssize_t)fsz);
+        close(fd);
+        memset(buf, 0, fsz);
+        fd = open(fp, O_RDONLY);
+        assert(fd >= 0);
+        read_full_dontneed(fd, buf, len, off);
+        check(buf, off, len);
+        close(fd);
+        free(buf);
+        unlink(fp);
+        return 0;
+    }
     unsetenv("SLUICE_TEST_HUGE_MAP");
+    unsetenv("SLUICE_TEST_NO_FADVISE");
     (void)argc;
     char path[4096];
     snprintf(path, sizeof path, "%s.tmp", argv[0]);
@@ -1479,6 +1499,51 @@ int main(int argc, char **argv) {
         int st = 0;
         assert(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && "T36 child");
         puts("T36 map_locked huge pages off by default ok");
+    }
+    {   // T37: read_full_dontneed() + fd_drop_cache() verify data integrity and drop page cache.
+        char fp[4096];
+        snprintf(fp, sizeof fp, "%s.fadv.tmp", argv[0]);
+        const size_t fsz = (size_t)16 << 20, foff = 1234, len = fsz - 2345;
+        uint8_t *buf = xmalloc(fsz);
+        for (size_t i = 0; i < fsz; i++) buf[i] = byte_at(i);
+        int fd = open(fp, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        assert(fd >= 0);
+        for (size_t w = 0; w < fsz; ) {
+            const ssize_t r = write(fd, buf + w, fsz - w);
+            assert(r > 0);
+            w += (size_t)r;
+        }
+        close(fd);
+        memset(buf, 0, fsz);
+        fd = open(fp, O_RDONLY);
+        assert(fd >= 0);
+        read_full_dontneed(fd, buf, len, foff);
+        check(buf, foff, len);
+        fd_drop_cache(fd, 0, 0);
+        void *map = mmap(NULL, fsz, PROT_READ, MAP_SHARED, fd, 0);
+        assert(map != MAP_FAILED);
+        const size_t npages = fsz / 4096;
+        unsigned char *vec = xmalloc(npages);
+        assert(mincore(map, fsz, vec) == 0);
+        size_t res = 0;
+        for (size_t i = 0; i < npages; i++) res += (vec[i] & 1);
+        munmap(map, fsz);
+        free(vec);
+        free(buf);
+        close(fd);
+        unlink(fp);
+        printf("T37 read_full_dontneed + fd_drop_cache: %zu of %zu pages resident\n", res, npages);
+        assert(res <= 2 && "T37: expected page cache to be dropped");
+        fflush(stdout);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            setenv("SLUICE_TEST_NO_FADVISE", "1", 1);
+            execl(argv[0], argv[0], "--no-fadvise", (char *)NULL);
+            _exit(127);
+        }
+        int st = 0;
+        assert(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && "T37 child");
+        puts("T37 read_full_dontneed ok");
     }
     puts("PASS");
     return 0;

@@ -763,8 +763,8 @@ static void nc_mtp_load(model *m, const gguf *g, int n_ubatch) {
     l->mem_bytes[0] = 0;
     l->mem_bytes[1] = u_e->size;
     l->mem_bytes[2] = d_e->size;
-    read_full(fd_ov >= 0 ? fd_ov : m->part_fd[u_e->part], l->mem_up, u_e->size, u_e->offset);
-    read_full(fd_ov >= 0 ? fd_ov : m->part_fd[d_e->part], l->mem_down, d_e->size, d_e->offset);
+    model_load_read_bytes(m, fd_ov >= 0 ? fd_ov : m->part_fd[u_e->part], l->mem_up, u_e->size, u_e->offset);
+    model_load_read_bytes(m, fd_ov >= 0 ? fd_ov : m->part_fd[d_e->part], l->mem_down, d_e->size, d_e->offset);
     m->resident += u_e->size + d_e->size;
 
     m->mtp_pending = xcalloc((size_t)m->h_width, sizeof(float));

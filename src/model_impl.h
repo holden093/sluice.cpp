@@ -207,6 +207,7 @@ struct model {
     size_t pre_bytes, pre_loaded;
     double pre_t0;
     size_t resident;
+    uint64_t load_read_since_drop; // model_load(): bytes read since the last periodic fd_drop_cache()
 
     // MTP head. It is layers[n_layer], with its own KV. mtp_past is its next position.
     size_t deferred_budget;           // a budget the governor asked for inside a decode: applied when the decode is done (E5.5)
@@ -330,6 +331,7 @@ float *model_load_f32(model *m, const gguf *g, const char *name);          // re
 void model_load_matrix(model *m, const gguf *g, const char *name, matrix *out);
 float *model_load_f32_from(model *m, const gguf *g, int fd_override, const char *name);
 void model_load_matrix_from(model *m, const gguf *g, int fd_override, const char *name, matrix *out);
+void model_load_read_bytes(model *m, int fd, void *buf, size_t n, uint64_t off);
 void model_nc_load_layers(model *m, const gguf *g, const arch_params *ap, expert_layer_spec *specs);
 float *model_nc_forward(struct model *m, const float *emb, int n, int n_output, int n_keep, int pos0);
 void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out);

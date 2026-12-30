@@ -27,6 +27,10 @@ void *map_shared(size_t n);
 void unmap_shared(void *p, size_t n);
 
 void read_full(int fd, void *buf, size_t n, uint64_t off);
+// Advisory page-cache drop (POSIX_FADV_DONTNEED; disabled by SLUICE_TEST_NO_FADVISE=1).
+void fd_drop_cache(int fd, uint64_t off, size_t len);
+// Reads n bytes in chunks of at most 64 MiB and drops page cache for chunks >= 1 MiB.
+void read_full_dontneed(int fd, void *buf, size_t n, uint64_t off);
 double now_sec(void);
 int load_timing_on(void);
 uint32_t crc32c(const void *data, size_t n);

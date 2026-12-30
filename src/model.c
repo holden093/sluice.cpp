@@ -51,9 +51,18 @@ void *model_res_alloc(model *m, size_t n) {
     return m->res + a;
 }
 
+void model_load_read_bytes(model *m, int fd, void *buf, size_t n, uint64_t off) {
+    read_full_dontneed(fd, buf, n, off);
+    m->load_read_since_drop += n;
+    if (m->load_read_since_drop >= ((uint64_t)64 << 20)) {
+        fd_drop_cache(fd, 0, 0);
+        m->load_read_since_drop = 0;
+    }
+}
+
 static void *load_bytes_from(model *m, const gguf_tensor *t, int fd_override) {
     void *p = model_res_alloc(m, t->size);
-    read_full(fd_override >= 0 ? fd_override : m->part_fd[t->part], p, t->size, t->offset);
+    model_load_read_bytes(m, fd_override >= 0 ? fd_override : m->part_fd[t->part], p, t->size, t->offset);
     m->resident += t->size;
     return p;
 }
@@ -77,7 +86,7 @@ static float *load_f32_from(model *m, const gguf *g, int fd_override, const char
         uint64_t n = 1;
         for (int i = 0; i < 4; i++) n *= t->ne[i] ? t->ne[i] : 1;
         uint16_t *raw = xmalloc(t->size);
-        read_full(fd_override >= 0 ? fd_override : m->part_fd[t->part], raw, t->size, t->offset);
+        model_load_read_bytes(m, fd_override >= 0 ? fd_override : m->part_fd[t->part], raw, t->size, t->offset);
         float *p = model_res_alloc(m, (size_t)n * sizeof(float));
         quant_decode_row(t->type, raw, p, (int)n);
         free(raw);
@@ -654,7 +663,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
                 const int ch = m->hc * m->n_embd;
                 if ((ct->type != T_F16 && ct->type != T_BF16) || ct->ne[0] != m->ple_conv_kernel || ct->ne[1] != ch) die("%s: expected F16 or BF16 [%d, %d]", buf, m->ple_conv_kernel, ch);
                 uint16_t *half = xmalloc(ct->size);
-                read_full(m->part_fd[ct->part], half, ct->size, ct->offset);
+                model_load_read_bytes(m, m->part_fd[ct->part], half, ct->size, ct->offset);
                 l->ple_conv = model_res_alloc(m, (size_t)ch * (size_t)m->ple_conv_kernel * 4);
                 quant_decode_row(ct->type, half, l->ple_conv, ch * m->ple_conv_kernel);
                 m->ple_conv_type = ct->type;
@@ -751,9 +760,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
             l->mem_bytes[1] = u_e->size;
             l->mem_bytes[2] = d_e->size;
             const double t_mr = lt ? now_sec() : 0.0;
-            read_full(m->part_fd[g_e->part], l->mem_gate, g_e->size, g_e->offset);
-            read_full(m->part_fd[u_e->part], l->mem_up, u_e->size, u_e->offset);
-            read_full(m->part_fd[d_e->part], l->mem_down, d_e->size, d_e->offset);
+            model_load_read_bytes(m, m->part_fd[g_e->part], l->mem_gate, g_e->size, g_e->offset);
+            model_load_read_bytes(m, m->part_fd[u_e->part], l->mem_up, u_e->size, u_e->offset);
+            model_load_read_bytes(m, m->part_fd[d_e->part], l->mem_down, d_e->size, d_e->offset);
             if (lt) {
                 const double t_me = now_sec();
                 lt_mtp_map += t_mr - t_mm;
@@ -791,6 +800,9 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
     }
     load_matrix(m, g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_OUTPUT), &m->output);
     if (m->draft) m->draft->load(m, g, p->n_ubatch);
+    for (int k = 0; k < m->n_part_fd; k++) fd_drop_cache(m->part_fd[k], 0, 0);
+    if (m->draft_fd >= 0) fd_drop_cache(m->draft_fd, 0, 0);
+    m->load_read_since_drop = 0;
     if (m->arch->extra) m->arch->extra->alloc(m);
     if (m->hc && m->ple_layer >= 0) { // the n-gram table: its own descriptor on part 2, O_DIRECT reads (src/model_ple.c)
         const gguf_tensor *tab = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_PLE_TABLE));

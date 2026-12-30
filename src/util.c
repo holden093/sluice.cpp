@@ -2,6 +2,7 @@
 #include "util.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <immintrin.h>
 #include <stdarg.h>
 #include <string.h>
@@ -112,6 +113,37 @@ void read_full(int fd, void *buf, size_t n, uint64_t off) {
         p += r;
         off += (uint64_t)r;
         n -= (size_t)r;
+    }
+}
+
+static int fadvise_disabled(void) {
+    static int off = -1;
+    if (off < 0) {
+        const char *e = getenv("SLUICE_TEST_NO_FADVISE");
+        off = (e && *e && atoi(e) != 0) ? 1 : 0;
+    }
+    return off;
+}
+
+void fd_drop_cache(int fd, uint64_t off, size_t len) {
+    if (fd < 0 || fadvise_disabled()) return;
+    (void)posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+}
+
+void read_full_dontneed(int fd, void *buf, size_t n, uint64_t off) {
+    const size_t CHUNK = (size_t)64 << 20;
+    char *p = buf;
+    while (n) {
+        const size_t take = n < CHUNK ? n : CHUNK;
+        read_full(fd, p, take, off);
+        if (take >= ((size_t)1 << 20)) {
+            const uint64_t base = off & ~(uint64_t)4095;
+            const uint64_t end = (off + take + 4095u) & ~(uint64_t)4095;
+            fd_drop_cache(fd, base, (size_t)(end - base));
+        }
+        p += take;
+        off += take;
+        n -= take;
     }
 }
 
