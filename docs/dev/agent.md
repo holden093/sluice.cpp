@@ -23,19 +23,15 @@ sluice-agent                         # the chat screen, in the project folder
 sluice-agent --once "Say hello."     # one prompt, the reply on standard output
 ```
 
-Without `--once` the program shows the chat screen; standard input and output must be terminals, and `TERM` set and not `dumb`.
+Without `--once` the program shows the chat screen; standard input and output must be terminals, and `TERM` set and not `dumb`. Quick start: `build/sluice-server qwen4-ud-iq4xs --unix` and then `build/sluice-agent` ([options](../runbook/options.md#sluice-agent)).
 
 | Option | Meaning |
 |---|---|
-- `sluice-server` keeps one model loaded and serves OpenAI and Anthropic requests over HTTP.
-  Start with `build/sluice-server qwen4-ud-iq4xs --unix` and connect `build/sluice-agent`.
-  In `sluice-agent`, you can pass `-p` (`--once`), `-C` (`--project`), `-u :PORT` (`--url`), `--port N`, `-m` (`--model`), `-n` (`--max-tokens`), `-r [ID]` (`--resume`), `-h` (`--help`), and `-V` (`--version`).
-
-| `--once PROMPT` | Send one prompt, print the reply, end. |
+| `-p`, `--once PROMPT` | Send one prompt, print the reply, end. |
 | `--task TEXT\|@FILE` | Do a task without a terminal (see Task mode): the tool loop, a plain transcript on standard output. `@FILE` reads the task from a file. Nothing that needs approval is approved. |
 | `--record FILE` | With `--task`: the run record (JSON) is written to FILE by the program. FILE must be outside the project folder. |
 | `--task-time-limit SECONDS` | With `--task`: end the run after this long (exit status 6), 1 to 86400. |
-| `--project DIR` | The project folder of the chat screen. Default: the current folder. |
+| `-C`, `--project DIR` | The project folder of the chat screen. Default: the current folder. |
 | `--mouse` | Capture mouse wheel, clicks, and drag-to-copy (default on fixed screen). |
 | `--no-mouse` | Disable mouse capture (default with `--main-screen`). |
 | `--main-screen` | Render on the main screen with native scrollback and transparent terminal colors (keeps the conversation on exit) instead of the default fixed-viewport alternate screen. |
@@ -47,19 +43,21 @@ Without `--once` the program shows the chat screen; standard input and output mu
 | `--auto-compact-at PERCENT` | The share of the model's context at which the program compacts by itself, 1 to 99; 0 never. Default: `SLUICE_AGENT_AUTO_COMPACT_AT`, else 80. See Compacting. |
 | `--context-tokens N` | The model's context in tokens, 256 to 16000000, for the offer and for compacting by itself, when you know better than the server's model list (or it says nothing). Default: `SLUICE_AGENT_CONTEXT_TOKENS`, else what `/v1/models` says (`context_length`, `max_model_len`, `max_context_length` or `meta.n_ctx`, the first of them that is a whole number); without a usable number there is no offer and no compaction by itself. |
 | `--persona NAME` | `gideon` (the persona of the prompt file, the default) or `none` (a plain assistant: the safety rules alone, and `Agent` in the header). Default: the environment variable `SLUICE_AGENT_PERSONA`, else `gideon`. Any other name is refused (exit status 2). See The persona. |
-| `--resume [ID]` | Go on with the latest saved session of this project, or with the session ID (see Sessions and input history). The chat screen only. |
+| `-r`, `--resume [ID]` | Go on with the latest saved session of this project, or with the session ID (see Sessions and input history). The chat screen only. |
 | `--home-read PATH` | Let commands read this folder or file of your home folder (see What a command can see). May be given more than once; the environment variable `SLUICE_AGENT_HOME_READ` holds more, separated by `:`. |
 | `--command-timeout SECONDS` | The time limit of a command, 1 to 3600. Default: the environment variable `SLUICE_AGENT_COMMAND_TIMEOUT`, else 120. |
 | `--approval-delay MS` | How long a new approval card ignores the keys, 0 to 10000 milliseconds. Default: the environment variable `SLUICE_AGENT_APPROVAL_DELAY`, else 600. |
-| `--url URL` | `unix:/path` or `http://HOST[:PORT]` (port 8080 if not given; a final `/v1` is allowed). Default: the socket `$XDG_RUNTIME_DIR/sluice/server.sock`. `https` is not supported. |
+| `-u`, `--url URL` | `unix:/path`, `:PORT` (`http://127.0.0.1:PORT`), or `http://HOST[:PORT]` (port 8080 if not given; a final `/v1` is allowed). Default: the socket `$XDG_RUNTIME_DIR/sluice/server.sock`. `https` is not supported. |
+| `--port N` | Shorthand for `--url http://127.0.0.1:N`. |
 | `--allow-remote` | Permit a remote address (see below). |
 | `--api-key-file FILE` | The server's API key: the first line of FILE, at most 511 bytes. Sent over TCP only. There is no option that takes the key itself, so that it does not show in the process list. |
-| `--model NAME` | The model to ask for. Default `sluice`. |
+| `-m`, `--model NAME` | The model to ask for. Default `sluice`. |
 | `--settings FILE` | Per-model settings (see below). |
 | `--prompt FILE` | The system prompt, from this file (see The system prompt). Without it the prompt is looked for by the model's name. |
-| `--max-tokens N` | The longest reply. |
+| `-n`, `--max-tokens N` | The longest reply. |
 | `--timeout SECONDS` | Give up after this long without a byte from the server. Default 600. A request that waits in the server's queue is silent until its turn. |
-| `--version` | Print the name and the version of the program (one line on standard output) and end with status 0. No server and no terminal is needed. See [The version](build.md#the-version). |
+| `-h`, `--help` | Print usage text and exit. |
+| `-V`, `--version` | Print the name and the version of the program (one line on standard output) and end with status 0. No server and no terminal is needed. See [The version](build.md#the-version). |
 
 With `--once` the reply goes to standard output as it arrives. No system prompt is sent with `--once`, unless `--prompt` names one: there are no tools to tell the model about. The model's thinking is folded into one line, `[thinking, folded: N characters]`. No tools are offered with `--once`; a tool call that arrives all the same is shown as `[tool call: NAME ARGUMENTS]` at the end and is not run. A reply with more than 64 tool calls, or with more than 1 MiB of arguments in one call, is dropped with a message (exit status 1). Messages of the program go to standard error. Ctrl-C closes the connection, and the server stops the reply.
 

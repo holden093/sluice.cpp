@@ -106,7 +106,7 @@ You can pass the model path or a catalog name as a positional argument (`sluice-
 | `--preload-hot on\|off` | `on` with hot list | GPU: preload hot experts while no request waits. |
 | `-a ADDR`, `--host ADDR` | `127.0.0.1` | Numeric IP address for the TCP HTTP listener. |
 | `-p N`, `--port N` | `8080` | TCP port for the HTTP listener (`0` lets the OS pick a free port). |
-| `-u [PATH\|auto]`, `--unix [PATH\|auto]` | none | Listen on a Unix socket (mode `0700` folder). Bare or `auto` uses `$XDG_RUNTIME_DIR/sluice/server.sock`. Alone, TCP is disabled. |
+| `-u [PATH\|auto]`, `--unix [PATH\|auto]` | none | Listen on a Unix socket (mode `0700` folder). Bare or `auto` uses `$XDG_RUNTIME_DIR/sluice/server.sock` (put bare `--unix` after the positional model, or pass `--unix auto`). Alone, TCP is disabled. |
 | `--api-key-file FILE` | none | Require TCP requests to send the API key from the first line of `FILE`. |
 | `--allow-open-bind` | off | Allow binding a non-loopback `--host` without an API key. Do not use on untrusted networks. |
 | `--queue N` | `4` | Maximum requests waiting behind the active request (`0` to `64`). |

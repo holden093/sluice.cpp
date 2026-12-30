@@ -21,7 +21,7 @@ If you want to connect an external OpenAI or Anthropic client on `http://127.0.0
 Check free RAM with `free -h`. Keep `--cache-mib 12288` if at least 22 GiB is available, or pass `--cache-mib 8192` otherwise.
 
 ```sh
-build/sluice-download qwen4-ud-iq4xs          # 32.0 GB, 22 to 23 tok/s (default)
+build/sluice-download qwen4-ud-iq4xs          # 32.0 GB with built-in IQ4_NL table; 61.5 GB with BF16 table for 22 to 23 tok/s (default)
 build/sluice-download qwen4-antirez-q4k-bf16  # 65.4 GB, single file, 15 to 17 tok/s
 build/sluice-download qwen4-daslab-iq3s       # 57.6 GB with BF16 table, 21 to 22 tok/s
 ```
@@ -32,7 +32,7 @@ Start the server in terminal 1 with a catalog name (or a GGUF path). `sluice-ser
 build/sluice-server qwen4-ud-iq4xs --unix --cache-mib 12288
 ```
 
-Start `sluice-agent` in terminal 2:
+Start `sluice-agent` in terminal 2. Do not point `-C` / `--project` at your home folder.
 
 ```sh
 build/sluice-agent -C /path/to/project --settings src/agent/models/qwen4.profile
@@ -78,6 +78,6 @@ The first request after startup or idle release is slower while experts load fro
 
 - `error: XDG_RUNTIME_DIR is not set`: pass an explicit `--unix PATH` or omit `--unix` to use TCP.
 - `error: no SYCL GPU`: see [Troubleshooting](troubleshooting.md#the-gpu-is-not-found).
-- GPU device loss or hang: save the server stderr log and `journalctl -k --grep=xe --since "10 minutes ago"`. Do not use DASLab `IQ3_XXS` until its rare GPU fault is fixed.
+- GPU device loss or hang: save the server stderr log, `journalctl -k --grep=xe --since "10 minutes ago"`, and any `devcoredump` quickly (it expires soon after the fault). See [Troubleshooting](troubleshooting.md#a-gpu-fault-or-a-launch-guard-stop) (including `SLUICE_GPU_TRACE=1` for narrowing layer-0 faults). Do not use DASLab `IQ3_XXS` until its rare GPU fault is fixed.
 - Slow prompts or replies: see [Troubleshooting](troubleshooting.md#the-program-is-slow).
 - Need a full memory reset: stop the server with Ctrl-C or `kill` and restart it. Leave the empty `server.sock.lock` file beside the socket.

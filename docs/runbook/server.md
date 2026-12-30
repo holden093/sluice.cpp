@@ -14,7 +14,7 @@ build/sluice-agent
 
 `sluice-server` accepts a GGUF file path or a catalog name as a positional argument (or with `-m`/`--model`). When `--ngram-table` is omitted for a Qwen4 split file whose part 2 is missing, it checks the catalog entry and sibling table files in the same folder and prints a `note:` when it selects one.
 
-Bare `--unix` (or `-u` or `--unix auto`) creates `$XDG_RUNTIME_DIR/sluice` with mode `0700` and binds `$XDG_RUNTIME_DIR/sluice/server.sock`. Without `--host` or `--port`, TCP is disabled. Pass `--port 8080` alongside `--unix` to listen on both.
+Bare `--unix` (or `-u` or `--unix auto`) creates `$XDG_RUNTIME_DIR/sluice` with mode `0700` and binds `$XDG_RUNTIME_DIR/sluice/server.sock`. Put bare `--unix` after the positional model name (or use `--unix auto`), because `--unix` before a non-flag argument treats it as the socket path. Without `--host` or `--port`, TCP is disabled. Pass `--port 8080` alongside `--unix` to listen on both.
 
 To listen on TCP `127.0.0.1:8080` (the default for OpenAI and Anthropic clients, model name `sluice`):
 

@@ -13,7 +13,7 @@ build/sluice-agent
 `sluice-agent` connects to `$XDG_RUNTIME_DIR/sluice/server.sock` by default. For a TCP server on `127.0.0.1:8080`, use `-u :8080` or `--port 8080`. Common shortcuts:
 
 - One prompt without the full screen (no tools): `build/sluice-agent -p "Say hello."`
-- Another project folder: `build/sluice-agent -C /path/to/project`
+- Another project folder: `build/sluice-agent -C /path/to/project` (do not point `-C` / `--project` at your home folder)
 - Resume the latest session: `build/sluice-agent -r`
 
 Leave the chat screen with `/quit` or Ctrl-D on an empty input box. Commands require [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`).
