@@ -73,17 +73,6 @@ Teacher-forced quality measured on `sluice` GPU (30 December 2026) against `slui
 
 Quantization quality measured earlier with llama.cpp against ggml-org Q8_0 (PPL ratio / mean KL / same top token): Unsloth UD-IQ4_XS + IQ4_NL (`1.007 / 0.070 / 89.6%` prose, `0.997 / 0.035 / 95.1%` code), Unsloth UD-IQ4_XS + BF16 (`1.007 / 0.071 / 89.6%`, `0.997 / 0.038 / 94.9%`), antirez (`1.016 / 0.062 / 90.4%`, `1.007 / 0.029 / 95.7%`), UD-Q8_K_XL + BF16 (`1.000 / 0.028 / 93.7%`, `1.000 / 0.017 / 97.1%`).
 
-## Qwen3.6-35B-A3B: speed across context lengths
-
-Measured in December 2026 on `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` with `--cache-mib 8192`, drafting off (`--draft-max 0`), greedy sampling, and a warm expert cache. Contexts at 32K and 131K were filled with `--bench-fill-context`.
-
-| Context length | Prefill | Generation |
-|---|---|---|
-| 1,314 tokens | 748 tok/s (719 to 803) | 24.4 tok/s (21.1 to 24.9) |
-| 8,192 tokens | 789 tok/s (670 to 822) | 23.5 tok/s (22.9 to 23.7) |
-| 32,768 tokens | not measured | 17.8 tok/s (19.8 with warmer cache) |
-| 131,072 tokens | not measured | 12.9 tok/s (14.1 with warmer cache; 15.0 at 15 GiB target) |
-
 ## Qwen4-35B-A3B: comparison with llama.cpp
 
 Measured on 30 December 2026 on the same 32 GiB Lunar Lake laptop with the same `Qwen4-35B-A3B-UD-IQ4_XS` two-part file (29.83 GiB total, `IQ4_NL` n-gram table in part 2), 1,314-token prompt, 64 generated tokens, greedy sampling, `-c 4096 -b 2048`, AC power, and a 20 GiB memory cap (median and range of 3 alternating runs per arm). `llama.cpp` is commit `5595b906d` (CPU-only Release build) with `-lzm auto` and `-ub 512`. `sluice` runs with `--cache-mib 12288` and `--warm-tokens 64`. A desktop app was drawing in every run (47.5 to 76.8 CPU seconds per minute from other programs).
@@ -105,38 +94,6 @@ Notes on fairness and other Qwen4 files:
 - Memory does not compare like with like: `sluice` locks its cache in RAM (`mlock2`), while `llama.cpp` maps the model file so the OS can evict pages under pressure.
 - The earlier Qwen3.6 comparison with `llama.cpp` (commit `669204e`, including hybrid GPU backends) is archived in [the November 2026 archive](history/2026-11-epic/results.md).
 
-## Memory modes and desktop behavior (Qwen3.6)
-
-Measured across an 8-turn interactive session (1,527-token turn 1, 1,527-token turn 2, 9,532-token turn 3, then short turns, 128 generated tokens per turn):
-
-| Mode | Warm prefill (turn 2 / 9.5K) | Generation (turns 1 to 2 / at 9.5K) | Peak locked RAM |
-|---|---|---|---|
-| `--cache-mib 4096` | 565 / 600 to 650 tok/s | 13.2 to 14.0 / 12.8 tok/s | 7.5 GiB |
-| `--cache-mib 8192` | 870 / 725 tok/s | 20.3 to 21.5 / 19.6 tok/s | 11.2 GiB |
-| `--cache-mib 12288` | 884 / 746 tok/s | 26.2 to 26.8 / 25.2 tok/s | 15.1 GiB |
-| Default governor (20 GiB cgroup, 15 GiB target) | 820 / 590 to 700 tok/s | 20.6 to 21.8 / 21.8 tok/s | 14.9 GiB |
-| `--cpu` (`--cache-mib 8192`) | 48 / 38 tok/s | 13.6 to 13.9 / 10.4 tok/s | 10.6 GiB |
-
-Key startup and desktop numbers (`--cache-mib 8192`):
-
-- Time until the chat UI is ready: 0.6 to 1.3 s (with background cache growth; 1.85 s on `--cpu`).
-- Cold first prompt (1,527 tokens): 4.3 s without hot-list preload, 1.9 to 2.4 s with preload (after 12 s idle).
-- Idle release (default 300 s): returns 7.1 GiB to the OS immediately; regrows in 1.2 to 1.3 s on the next keypress.
-- Memory pressure (`/proc/pressure/memory` stall): 0 ms across all session phases when free RAM was plentiful (~23 GiB free at start; heavy competing desktop pressure was not tested).
-
-## Where the time goes (one generated token)
-
-Profiled on Qwen3.6-35B-A3B (`--cache-mib 8192`, `SLUICE_GPU_PROFILE=1`, warm cache, 65 generated tokens). Per-stage GB/s figures are in [the December 2026 archive](history/2026-12-results/results.md).
-
-| Stage | MiB/tok | 1.3K ms | 8K ms | 32K ms | 131K ms |
-|---|---|---|---|---|---|
-| DeltaNet / Output head / Routed experts | 1,035 / 398 / 465 | 10.95 / 4.80 / 7.41 | 12.11 / 5.06 / 8.40 | 12.06 / 4.98 / 8.36 | 11.67 / 4.89 / 7.92 |
-| Attention matrices / Shared + router | 304 / 212 | 3.05 / 3.68 | 3.23 / 4.34 | 3.09 / 4.17 | 3.12 / 4.11 |
-| Attention scan (KV cache) / misc | grows / small | 1.14 / 4.16 | 2.72 / 4.45 | 7.69 / 4.48 | 27.64 / 4.36 |
-| Total wall time (of which SSD wait) | | 41.5 ms (4.6 ms) | 44.8 ms (6.6 ms) | 50.5 ms (6.9 ms) | 70.7 ms (7.9 ms) |
-
-Dense matrices run at 90 to 105 GB/s against a ~100 GB/s bus. At 131K context, the KV scan takes 27.6 ms (43% of GPU time) reading ~2.5 GB/token on Qwen3.6; Qwen4 reads at most 2,051 cells per generated token at any context length. Four CPU threads (`-t 4`, GPU default) match eight (`-t 8`); `--cpu` stays fastest with `-t 8`. Full stage tables live in [the December 2026 archive](history/2026-12-results/results.md).
-
 ## NemoChonk Nano 95B-A7B Preview (experimental)
 
 Measured on 30 December 2026 on `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (40.0 GB) and optional `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (3.5 GB) with `-c 4096 -b 512` and greedy sampling (single run per case). Details and checksums are in [the NemoChonk model page](models/nemochonk.md).
@@ -157,4 +114,4 @@ Full per-step logs, rejected experiments (such as offline speculative expert pre
 
 - [December 2026 detailed results archive](history/2026-12-results/results.md): profiling and tuning logs, Qwen4 CPU and GPU bring-up, BF16 kernel benchmarks, and sparse-attention optimization history.
 - [December 2026 long-prompt archive](history/2026-12-long-prompts/results.md): Qwen4 prompts of 8,192 to 128,559 tokens before each of the three changes of 28 and 29 December, and every run of the comparisons.
-- [November 2026 epic archive](history/2026-11-epic/results.md): earlier Qwen3.6 bring-up and full llama.cpp backend matrix.
+- [November 2026 epic archive](history/2026-11-epic/results.md): retired Qwen3.6 bring-up, memory-mode tables, and earlier llama.cpp backend matrix.

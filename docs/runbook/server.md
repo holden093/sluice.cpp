@@ -2,7 +2,7 @@
 
 `sluice-server` keeps one model loaded and serves OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) requests over HTTP. For the wire contract, see [Server API](../dev/server-api.md). For internals, see [Server core](../dev/server.md#the-real-engine). For every flag and alias, see [All command-line options](options.md#sluice-server).
 
-It has passed short GPU runs across Qwen4 (antirez, DASLab `IQ3_S`, Unsloth `UD-IQ4_XS`) and Qwen3.6, matching `sluice --chat` on greedy prompts. With DASLab's IQ3 files, a fresh turn can differ in wording because batch sizes differ ([batch size and bits](../dev/sycl-kernels.md#batch-size-and-bits-measured-at-m12)).
+It has passed short GPU runs across Qwen4 (antirez, DASLab `IQ3_S`, Unsloth `UD-IQ4_XS`), matching `sluice --chat` on greedy prompts. With DASLab's IQ3 files, a fresh turn can differ in wording because batch sizes differ ([batch size and bits](../dev/sycl-kernels.md#batch-size-and-bits-measured-at-m12)).
 
 ## Quick start
 

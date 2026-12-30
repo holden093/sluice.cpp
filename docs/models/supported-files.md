@@ -36,7 +36,6 @@ Qwen4-35B-A3B uses an n-gram table (a large lookup table that sluice reads row b
 | `qwen4-daslab-ngram-q8_0` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-ngram-Q8_0.gguf` | none |
 | `qwen4-ud-q8kxl` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` | `qwen4-engram-bf16-unsloth` (BF16 table) |
 | `qwen4-ggml-q8_0` | `models/qwen4-35b-a3b/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf` | `qwen4-ggml-q8_0-part2`, `qwen4-ggml-q8_0-part3` |
-| `qwen3.6-ud-iq4xs` | `models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` | none |
 
 ```sh
 build/sluice-download --list
@@ -112,15 +111,6 @@ curl -L -o models/Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf https://huggingface.co/
 curl -L -o models/Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/3491e7cd/Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf
 ```
 
-### Qwen3.6-35B-A3B (GPU and CPU)
-
-Single file (18.2 GB, no n-gram table):
-
-```sh
-mkdir -p models
-curl -L -o models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/5bc3e238/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
-```
-
 ## Checksums (SHA-256)
 
 Run `sha256sum models/<file>` and compare with the table below. A different checksum means a different file: sluice can still load it, but the tests and benchmarks do not cover it.
@@ -139,7 +129,6 @@ Run `sha256sum models/<file>` and compare with the table below. A different chec
 | Qwen4, ggml-org Q8_0 part 1 | `Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf` | 10,948,032 | `b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97` | CPU only |
 | Qwen4, ggml-org Q8_0 part 2 | `Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf` | 42,619,392,576 | `3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7` | CPU only |
 | Qwen4, ggml-org Q8_0 part 3 | `Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf` | 6,373,625,248 | `1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d` | CPU only |
-| Qwen3.6, Unsloth UD-IQ4_XS | `Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` | 18,209,036,576 | `df27a780435b7b45c2597536112ea3cb091f8544c3d0c3318d9f4258b31f7adf` | GPU and CPU |
 
 Note on prompt-cache identity: sluice identifies a model for its prompt cache by file size, GGUF header, and n-gram table, not by tensor bytes. The newer Unsloth UD-IQ4_XS release from `main` (commit `9bf17588`, updated drafting weights) shares the same header as the pinned file, so a prompt cache saved with one will load with the other. Only the drafting state differs, not the generated text.
 

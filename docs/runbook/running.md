@@ -39,7 +39,7 @@ ngram_table = /full/path/models/Qwen4-35B-A3B-engram-BF16-unsloth.gguf
 1. Add `--prompt-cache FILE` to the runs that share a prompt prefix.
 
    ```sh
-   build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cache cache.bin --stats
+   build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cache cache.bin --stats
    ```
 
 2. Expect the first run to write the file. The file holds checkpoints every 128 tokens within a budget of 1 GiB. In the test, the first run for a prompt of 1,252 tokens wrote 0.70 GiB.
@@ -283,7 +283,7 @@ The soak test is a long piped `-i` session that checks for leaks and drift. The 
 
 ```sh
 flock build/model-run.lock systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 timeout 10800 \
-  python3 -I tools/soak.py --sluice build/sluice --model models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --csv soak.csv --turns 500 --reset-every 50 -- --cache-mib 4096 --draft-max 2
+  python3 -I tools/soak.py --sluice build/sluice --model models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --csv soak.csv --turns 500 --reset-every 50 -- --cache-mib 8192 --draft-max 1
 ```
 
 - Flags after `--` go to sluice (`--draft-max 0`, `--cpu`, `--mem-target-gib 14`).
@@ -313,7 +313,7 @@ With the governor, two exceptions apply. The rules compare RSS and VmLck net of 
 ## Full-screen use (`--tui`)
 
 ```sh
-build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --tui -P chat -c 65536
+build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tui -P chat -c 65536
 ```
 
 `--tui` shows the conversation on the alternate screen of the terminal. The conversation is on top, the input box is under it, and the status bar is on the last line.
@@ -410,10 +410,10 @@ sluice switches mouse reporting off, then leaves the alternate screen (and shows
 
 The model can look at the project with four read-only tools: `list_dir(path)`, `read_file(path, start_line, max_lines)`, `find_files(pattern)` and `search(text, path)`. The `text` of `search` is a string or an extended regular expression. No tool writes a file, runs a command or reaches the network.
 
-The call format is the format of the model itself. For Qwen3.6, it is the `<tool_call><function=NAME><parameter=P>` form of its chat template. It comes from the `tool.*` keys of the profile ([Presets and model profiles](settings.md#presets-and-model-profiles)). The first message of a conversation carries the tool list in the system turn (about 600 tokens, and `/reset` sends it again).
+The call format is the format of the model itself. For Qwen4, it is the `<tool_call><function=NAME><parameter=P>` form of its chat template. It comes from the `tool.*` keys of the profile ([Presets and model profiles](settings.md#presets-and-model-profiles)). The first message of a conversation carries the tool list in the system turn (about 600 tokens, and `/reset` sends it again).
 
 ```sh
-build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --tui -P coder -c 32768
+build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tui -P planner -c 32768
 build/sluice -m ... --tui --tools auto --tools-root ~/project
 ```
 

@@ -2,7 +2,7 @@
 
 > A personal experiment. I started sluice to learn C and how large language models work. AI coding agents wrote the code under my direction. An independent reviewer checked every change with logit tests against llama.cpp and benchmarks on my laptop. The GPU code has been tested on one laptop only. Use it at your own risk.
 
-sluice runs Qwen4-35B-A3B on a 32 GiB Intel Lunar Lake Linux laptop with its built-in Arc 140V GPU. It also runs Qwen3.6-35B-A3B and has experimental text-only support for NemoChonk Nano 95B-A7B Preview ([model notes](docs/models/nemochonk.md)).
+sluice runs Qwen4-35B-A3B on a 32 GiB Intel Lunar Lake Linux laptop with its built-in Arc 140V GPU. It also has experimental text-only support for NemoChonk Nano 95B-A7B Preview ([model notes](docs/models/nemochonk.md)).
 
 These models split most weights into 256 small experts per layer and activate 8 experts per token (word piece). sluice keeps dense weights, the KV cache (memory of earlier tokens), and recurrent state in RAM. It streams routed experts from the NVMe SSD into a locked RAM cache mapped directly to the GPU through Level Zero (Intel's GPU interface). A memory governor, hot-list preload, background growth, and idle release after 300 s keep the laptop usable as a desktop.
 
@@ -35,7 +35,6 @@ If you prefer manual `curl` downloads (or built `sluice-download` without `libcu
 | `qwen4-ud-iq4xs` | 32.0 GB (61.5 GB with BF16 table) | 22 to 23 tok/s | Fastest on the GPU. Default choice. |
 | `qwen4-antirez-q4k-bf16` | 65.4 GB | 15 to 17 tok/s | One file with the BF16 n-gram table inside. |
 | `qwen4-daslab-iq3s` | 57.6 GB (38.4 GB with Q8_0 table) | 21 to 22 tok/s | Smallest expert weights, paired with a separate table. |
-| `qwen3.6-ud-iq4xs` | 18.2 GB | about 24 tok/s | Smallest download. No n-gram table. |
 
 ### Other ways to run
 
@@ -61,14 +60,13 @@ If you prefer manual `curl` downloads (or built `sluice-download` without `libcu
 
 ## Performance
 
-Speeds are in tokens per second (tok/s) after a 1,314-token prompt on the laptop GPU (AC power, warm cache). Qwen4 used a 12,288 MiB cache, depth-1 drafting, and the BF16 n-gram table (23 December 2026). Qwen3.6 used an 8,192 MiB cache without drafting.
+Speeds are in tokens per second (tok/s) after a 1,314-token prompt on the laptop GPU (AC power, warm cache, 12,288 MiB cache, depth-1 drafting, BF16 n-gram table, 23 December 2026).
 
 | Model file | Reading the prompt | Generation |
 |---|---|---|
 | Qwen4, Unsloth UD-IQ4_XS | about 550 to 580 | about 22 to 23 |
 | Qwen4, DASLab IQ3_S | about 580 to 610 | about 21 to 22 |
 | Qwen4, antirez Q4_K | about 550 to 600 | about 15 to 17 |
-| Qwen3.6, UD-IQ4_XS | about 750 | about 24 |
 
 For a 128,559-token Qwen4 prompt (29 December 2026, medians of 3 runs, desktop app drawing, `-c 131072`, 20 GiB cap, depth-1 drafting):
 
@@ -77,7 +75,7 @@ For a 128,559-token Qwen4 prompt (29 December 2026, medians of 3 runs, desktop a
 | Qwen4, DASLab IQ3_S (10,240 MiB cache) | about 425 | about 5 minutes | about 23 |
 | Qwen4, antirez Q4_K (8,192 MiB cache) | about 435 | about 5 minutes | about 15 |
 
-On Qwen3.6, warm generation is about 18 tok/s at 32K context and 13 tok/s at 131K context. See [Results](docs/results.md) for full tables and [Troubleshooting](docs/runbook/troubleshooting.md#the-program-is-slow) if runs are slow.
+See [Results](docs/results.md) for full tables and [Troubleshooting](docs/runbook/troubleshooting.md#the-program-is-slow) if runs are slow.
 
 ### Comparison with llama.cpp on the same laptop
 
@@ -101,7 +99,7 @@ The earlier Qwen3.6 comparison against `llama.cpp` (including GPU-assisted hybri
 - CMake 3.20 or newer, `make`, and `gcc`.
 - GPU build: Intel oneAPI `icpx`, Level Zero loader, and headers.
 - HTTPS downloads in `sluice-download`: `libcurl` development files (`libcurl4-openssl-dev`). Without `libcurl`, `sluice-download` supports `file:///` mirrors only.
-- Disk space: 32 to 65 GB for Qwen4 files, or 18.2 GB for Qwen3.6.
+- Disk space: 32 to 65 GB for Qwen4 files.
 - `sluice-agent`: `bwrap` (bubblewrap).
 
 ## Build and package

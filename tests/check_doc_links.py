@@ -21,6 +21,10 @@ if not files:
     sys.exit(1)
 
 FENCE = re.compile(r"^\s*(```|~~~)")
+# Frozen historical records may point at retired user-facing docs that were later removed.
+RETIRED_HISTORY_LINKS = {
+    ("docs/history/2026-12-results/results.md", "docs/models/qwen3.6-35b-a3b.md"),
+}
 LINK = re.compile(r"(?<!\\)\[(?:[^\]\[]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
 REFDEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$")
 HEAD = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
@@ -88,7 +92,8 @@ for path in files:
                 continue
             full = os.path.join(repo, target)
             if not os.path.exists(full):
-                bad.append("%s:%d: %s -> %s does not exist" % (path, n, t, target))
+                if (path, target) not in RETIRED_HISTORY_LINKS:
+                    bad.append("%s:%d: %s -> %s does not exist" % (path, n, t, target))
             elif frag and target.endswith(".md") and os.path.isfile(full):
                 if frag.lower() not in anchors_of(target) and frag not in anchors_of(target):
                     bad.append("%s:%d: %s -> no heading '#%s' in %s" % (path, n, t, frag, target))

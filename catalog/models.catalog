@@ -163,16 +163,3 @@ profile = qwen4exp
 runs_on = cpu-only
 kind = part
 notes = Part 3 of ggml-org Q8_0.
-
-[entry qwen3.6-ud-iq4xs]
-model = qwen3.6-35b-a3b
-filename = Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
-repo = unsloth/Qwen3.6-35B-A3B-MTP-GGUF
-revision = 5bc3e238
-remote_path = Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
-size = 18209036576
-sha256 = df27a780435b7b45c2597536112ea3cb091f8544c3d0c3318d9f4258b31f7adf
-profile = qwen35moe
-runs_on = gpu-cpu
-kind = model
-notes = Single file, no n-gram table.

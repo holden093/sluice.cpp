@@ -16,7 +16,7 @@ All tokens currently visible to the model: system prompt, earlier turns, current
 
 ## Drafting (MTP)
 
-Speculative decoding using a small Multi-Token Prediction (MTP) head inside the model. The head guesses the next token(s), and the main model verifies them in one forward pass. Qwen4 drafts at depth 1 by default; Qwen3.6 enables it with `-P coder` or `--draft-max N`. `--draft-max 0` disables drafting.
+Speculative decoding using a small Multi-Token Prediction (MTP) head inside the model. The head guesses the next token(s), and the main model verifies them in one forward pass. Qwen4 drafts at depth 1 by default. `--draft-max 0` disables drafting.
 
 ## Engine entry
 
@@ -24,7 +24,7 @@ Speculative decoding using a small Multi-Token Prediction (MTP) head inside the 
 
 ## Expert
 
-One of many small feed-forward networks inside each Mixture-of-Experts layer. Both Qwen4-35B-A3B and Qwen3.6-35B-A3B have 256 routed experts per layer and activate 8 of them per token.
+One of many small feed-forward networks inside each Mixture-of-Experts layer. Qwen4-35B-A3B has 256 routed experts per layer and activates 8 of them per token.
 
 ## Expert cache
 

@@ -51,7 +51,7 @@ This page lists every option and alias for `sluice`, `sluice-server`, `sluice-ag
 | `--seed N` | `1` | Random number seed for sampling. |
 | `--ignore-eos` | off | Keep generating past end-of-turn tokens (for benchmarks). |
 | `--stats` | off | Print memory and per-stage timing breakdown to stderr. |
-| `--draft-max N` | profile (`1` Qwen4, `0` Qwen3.6) | Draft up to `N` tokens per step with the MTP head (`0` disables; max `62`). |
+| `--draft-max N` | profile (`1` Qwen4) | Draft up to `N` tokens per step with the MTP head (`0` disables; max `62`). |
 | `--draft-model FILE` | none | Companion GGUF file holding the MTP draft head. |
 | `--draft-p-min F` | `0` | Stop drafting when top draft probability falls below `F`. |
 | `--draft-cost on\|off` | `off` | Choose draft depth dynamically from a cost model up to `--draft-max`. |

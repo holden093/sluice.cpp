@@ -7,31 +7,29 @@
 The presets and every other model-specific value are data in a profile file, not code. The model-specific values are the chat template, the thinking switch, the names of the end-of-turn tokens, and the plain sampling defaults. The file is named after the `general.architecture` of the GGUF file. If a model has an architecture without a profile, sluice refuses it with a message. There is no fallback to the Qwen profile.
 
 ```sh
-build/sluice -m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf -P coder --chat -p "Write a function that reverses a list." --stats
+build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -P planner --chat -p "Write a function that reverses a list." --stats
 ```
 
 `--preset` prints each effective value and the layer that it came from. It prints on stderr, once, before the model loads:
 
 ```
-sluice: preset coder, effective settings and where each comes from:
-  temp              0.6      <- /path/to/profiles/qwen35moe.profile [preset coder]
-  draft_max         1        <- /path/to/profiles/qwen35moe.profile [preset coder]
+sluice: preset planner, effective settings and where each comes from:
+  temp              1.0      <- /path/to/profiles/qwen4exp.profile [preset planner]
+  draft_max         1        <- /path/to/profiles/qwen4exp.profile [preset planner]
   ...
 ```
 
-### The presets of `profiles/qwen35moe.profile`
+### The presets of `profiles/qwen4exp.profile`
 
 | Preset | Thinking | temp | top-p | top-k | min-p | presence penalty | `--draft-max` | `--cache-mib` |
 |---|---|---|---|---|---|---|---|---|
-| `coder` | on | 0.6 | 0.95 | 20 | 0 | 0 | 1 | 8192 |
-| `planner` | on | 1.0 | 0.95 | 20 | 0 | 0 | 0 | 8192 |
-| `chat` | off | 0.7 | 0.8 | 20 | 0 | 1.5 | 0 | 8192 |
+| `planner` | on | 1.0 | 0.95 | 20 | 0 | 0 | 1 | 8192 |
+| `chat` | off | 0.7 | 0.8 | 20 | 0 | 1.5 | 1 | 8192 |
 
 Where the values come from:
 
-- The sampling values are the settings that unsloth recommends for this model. The three presets are thinking for precise coding, thinking for general use, and non-thinking for general use.
 - Qwen4 (`profiles/qwen4exp.profile`): `draft_max` is 1 in the profile and in both presets, on the GPU and on the CPU; `--draft-max 0` turns drafting off, 2 and more is opt-in. A model file without an MTP head (ggml-org's Q8_0) runs without drafting and prints `note: this model file has no MTP head: running without drafting`; only an explicit `--draft-max N` on it is refused. The output is the same as without drafting.
-- `--draft-max 1` is for code (+13 to 15% on code and -1 to -3% on prose at an 8 GiB cache, cells of 3 runs: [Choose the memory settings](memory.md#choose-the-memory-settings)); those numbers are for the default, a fixed depth: every step drafts `--draft-max` tokens. `--draft-cost on` (config key `draft_cost`, off by default for every model and preset, not set by any preset) lets a cost model choose the depth of each step, with `--draft-max` as its upper bound; it is unmeasured on the GPU.
+- `--draft-max 1` is the default fixed depth: every step drafts 1 token. `--draft-cost on` (config key `draft_cost`, off by default for every model and preset) lets a cost model choose the depth of each step, with `--draft-max` as its upper bound.
 - The cache of 8192 MiB comes from [Recommended settings](memory.md#recommended-settings-power-cap-and-cache-and-the-power-sweep).
 
 A preset does not turn `--chat` on. Thinking and the template matter only with `--chat`.
@@ -50,7 +48,7 @@ A preset does not turn `--chat` on. Thinking and the template matter only with `
 
 Plain values, from the lowest layer to the highest:
 
-1. Built-in neutral fallbacks. sluice uses them only when no layer below gives a value: temp 1, top-k 0 (off), top-p 1, min-p 0, presence penalty 0, `--draft-max` 0, thinking on. The cache size has no built-in value of its own for a model with a profile. The top-level `cache_mib = 8192` of the architecture profile gives it, and the output shows it as `<- ...qwen35moe.profile`. The value 6144 is only the fallback for a profile that sets none.
+1. Built-in neutral fallbacks. sluice uses them only when no layer below gives a value: temp 1, top-k 0 (off), top-p 1, min-p 0, presence penalty 0, `--draft-max` 0, thinking on. The cache size has no built-in value of its own for a model with a profile. The top-level `cache_mib = 8192` of the architecture profile gives it, and the output shows it as `<- ...qwen4exp.profile`. The value 6144 is only the fallback for a profile that sets none.
 2. The top-level keys of the architecture profile: the plain defaults, the pieces of the chat template, and `stop_tokens`.
 3. The values `general.sampling.temp`, `top_k`, `top_p` and `min_p` of the GGUF file, when present. This model has temp 1.0, top-p 0.95 and top-k 20.
 4. The top-level keys of the per-model profile.
@@ -68,7 +66,7 @@ Without `--preset`, the result is the plain values plus the flags: thinking on, 
 
 The output prints the source of each value as one of these: the path of the profile file with `[default]` or `[preset NAME]`, `gguf general.sampling.KEY`, `built-in fallback`, or `flag --NAME`.
 
-Example: the file `profiles/qwen35moe/Qwen3.6-35B-A3B.profile` (the name is the `general.basename` of the model):
+Example: the file `profiles/qwen4exp/Qwen4-35B-A3B.profile` (the name is the `general.basename` of the model):
 
 ```
 # plain: applies when no preset is chosen (and to keys no chosen preset sets)
@@ -79,11 +77,11 @@ temp = 0.5
 top_k = 40
 ```
 
-With `-P coder`, `temp` is 0.5 from `qwen35moe/Qwen3.6-35B-A3B.profile [preset coder]`, and `top_k` is 40 from the same section. The plain `top_k = 40` alone does not change the top-k of 20 in `coder`. The tests `profile` and `presets` cover this. A `[preset coder]` value of a per-model file beats the architecture preset, and a plain value of a per-model file does not beat the preset.
+With `-P planner`, `temp` is 0.5 from `qwen4exp/Qwen4-35B-A3B.profile [preset planner]`, and `top_k` is 40 from the same section. The plain `top_k = 40` alone does not change the top-k of 20 in `planner`. A `[preset planner]` value of a per-model file beats the architecture preset, and a plain value of a per-model file does not beat the preset.
 
 ### Where profiles are found
 
-sluice looks for `<architecture>.profile` (for example `qwen35moe.profile`) in this order:
+sluice looks for `<architecture>.profile` (for example `qwen4exp.profile`) in this order:
 
 1. If `SLUICE_PROFILE_DIR` is set, only in that directory. An empty directory therefore gives the "no profile" error.
 2. Otherwise, in `<directory of the running binary>/../share/sluice/profiles` if it exists. sluice finds the binary through `/proc/self/exe`. `cmake --install --prefix P` lays out `P/bin/sluice` and `P/share/sluice/profiles`, so a binary that you install under any prefix finds its own profiles, whatever the prefix at configure time.
@@ -125,17 +123,17 @@ Keys only in the top level:
 - `stop_tokens`: vocabulary texts, separated by commas. The eos token of the GGUF file always stops generation too. A name that the vocabulary lacks is a fatal error.
 - `render_tokens`: vocabulary texts, separated by commas, of control tokens whose text the chat must show and parse. Qwen4 made `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>` and `</tool_response>` control tokens, and a control token prints nothing unless it is on this list. The ids do not change. A name that the vocabulary lacks is a fatal error. Chat modes apply it (`-i`, `--tui`).
 - Reasoning effort (a model that has levels, Qwen4):
-  - `chat.effort_line` is the first line of the system turn that the first message always starts with. `{effort}` stands for the level. Without this key there are no levels (Qwen3.6).
+  - `chat.effort_line` is the first line of the system turn that the first message always starts with. `{effort}` stands for the level. Without this key there are no levels.
   - `chat.efforts` lists the levels, separated by commas. `chat.effort_off` is optional: when set, it is the level that means no thinking and is the same as `think = off`; when omitted, `think = off` keeps the effort label and closes the thinking block immediately.
   - `effort` is the level that is used while thinking is on. It must be in `chat.efforts` and (when `chat.effort_off` is set) must not be the `chat.effort_off` level. A wrong value is an error that names the key.
   - `chat.system_separate` (`on`): the system prompt of the user is a system turn of its own after that line. With `off` it is joined to it with `tool.system_join`.
 - `tool.response_separate` (`on`): each tool result is a turn of its own: `tool.response_turn + tool.response_open + result + tool.response_close` (followed by `chat.user_suffix` unless `tool.response_suffix = off`).
 
-Errors name the file and the line (`qwen35moe.profile:12: temp: 'abc' is not a number`). These cases are errors: an unknown key or section, a line without `=`, a duplicate key or preset, a bad number or a bad `on` or `off`, a bad escape, and a string key inside a preset. A per-model file can only override presets that the architecture profile defines.
+Errors name the file and the line (`qwen4exp.profile:12: temp: 'abc' is not a number`). These cases are errors: an unknown key or section, a line without `=`, a duplicate key or preset, a bad number or a bad `on` or `off`, a bad escape, and a string key inside a preset. A per-model file can only override presets that the architecture profile defines.
 
 ### Add a per-model override
 
-To change one value for one model, create `profiles/qwen35moe/Qwen3.6-35B-A3B.profile` (the `general.basename` of the GGUF file). Put only what differs in it:
+To change one value for one model, create `profiles/qwen4exp/Qwen4-35B-A3B.profile` (the `general.basename` of the GGUF file). Put only what differs in it:
 
 ```
 top_k = 40
@@ -160,14 +158,14 @@ A working example:
 
 ```
 # ~/.config/sluice/config
-model = ~/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+model = ~/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 preset = coder
 cache_mib = 6144
 ctx = 32768
 tools = ask
 tui_mouse = off
 
-[model Qwen3.6-35B-A3B]
+[model Qwen4-35B-A3B]
 temp = 0.5
 ```
 
@@ -228,7 +226,7 @@ The names of these keys are the flag names with `_` for `-` and without the dash
 `[model NAME]` applies after sluice opens the GGUF file, to the model whose name is NAME.
 
 - The names are those of the per-model profile ([Presets and model profiles](settings.md#presets-and-model-profiles)): `basename-finetune` (from `general.basename` and `general.finetune`), `general.basename`, and `general.size_label`. sluice does not hash the file.
-- A model can match several sections (`Qwen3.6-35B-A3B` and `35B-A3B`). The more specific name, in the order above, has the last word.
+- A model can match several sections (`Qwen4-35B-A3B` and `35B-A3B`). The more specific name, in the order above, has the last word.
 - The keys of a section override the top level (any key but `model`).
 - A section for another model is not an error, so a section whose name the file does not have is skipped without a word.
 - **The Qwen4 files have different names.** antirez's `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` takes `[model Qwen4]` and `[model 35B-A3B]` (`Qwen4` has the last word). Unsloth's UD-IQ4_XS and UD-Q8_K_XL and ggml-org's Q8_0 take only `[model 256x23B]`: their files have no `general.basename`. A `[model Qwen4]` section does nothing for them. To see which section was used, run with `--stats` and read the `settings` line.
@@ -270,7 +268,7 @@ Your file therefore never changes a measurement, a sweep table or the verdict of
 | `SLUICE_Q4_MTP_FULL_CATCHUP=1` | Qwen4 with drafting, draft head on the GPU: over the prompt, and over the tokens that each drafting step confirms, the draft head normally computes only what later drafts read, and skips the rest of its layer. `1` makes it compute the whole layer there, as it did before; the prompt then takes longer, most of all a long one. Only the exact value `1` does this; it is read once. The drafts and the output are the same either way; "head experts used" in `--stats` is higher with `1`, because it then counts the prompt too. | You compare the two, or you suspect the short computation of a wrong draft. |
 | `SLUICE_Q4_MTP_VOCAB=K` | The draft head scores only the K tokens it has seen most (decayed counts, kept per model and cleared when the head's sequence starts over: a new sequence, a FRESH start, a checkpoint load, a cache fill, or a pass at head position 0) instead of the whole vocabulary: the output matrix is 89% of the bytes a draft step reads on antirez's file. Takes effect with the head on the GPU; K must be a whole number; 0, unset, or the vocabulary size and more: the whole vocabulary. The trunk verifies every token, so by design the output does not change (checked stage by stage on the tiny model; not timed on a real file); acceptance does. | You measure acceptance and speed against K. |
 | `SLUICE_HC_UNFUSED=1` | Qwen4 on the GPU: runs the hyper-connection norms and combines as separate kernel launches instead of fusing the norms across streams and joining each combine with the next norm. | You compare speed or results with the unfused chain, or debug the hyper-connection kernels. Results are bit-identical on the forward tests. |
-| `SLUICE_GENERIC_EXPERTS=1` | Development, off by default: Qwen4 (and Qwen3.6) on the GPU: runs the prompt's routed experts of a Q4_K layer with the format-generic kernel instead of the usual one. The IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M experts of DASLab's files use that kernel for the prompt without this setting (it is their GPU kernel); other types and layers with repacked (planar IQ3_S) slots keep their own kernel. Details: [SYCL kernels](../dev/sycl-kernels.md#the-format-generic-routed-expert-kernel-q410k-b). |
+| `SLUICE_GENERIC_EXPERTS=1` | Development, off by default: Qwen4 on the GPU: runs the prompt's routed experts of a Q4_K layer with the format-generic kernel instead of the usual one. The IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M experts of DASLab's files use that kernel for the prompt without this setting (it is their GPU kernel); other types and layers with repacked (planar IQ3_S) slots keep their own kernel. Details: [SYCL kernels](../dev/sycl-kernels.md#the-format-generic-routed-expert-kernel-q410k-b). |
 | `SLUICE_GENERIC_EXPERTS_NT=N` | Development, for the format-generic kernel (DASLab's low-bit experts, or Q4_K with `SLUICE_GENERIC_EXPERTS=1`): the tiles of one expert that a sub-group handles together: 1 or 2 (unset, 0 or not a number: 2 for IQ2_XS, IQ2_S and IQ1_M, 1 for the other types; any other number is not refused and means 2). 1 is faster for Q4_K. | You tune that kernel's tile shape. |
 | `SLUICE_PACK_ONCE=1` | Qwen4 on the GPU, prompt batches of 64 tokens or more: packs each BF16 block input once for every product that reads it, runs DeltaNet's alpha and beta as one launch, and fuses the routed experts' down input (silu, quantization, packing). Does not apply to DASLab's low-bit types or with `SLUICE_GENERIC_EXPERTS=1`. Off by default until timed on the GPU. | You time or check it (`test_sycl_pack` with `SYCL_PACK_PRODUCTS=1` first). |
 | `SLUICE_GPU_SPARSE=0` or `1` | Qwen4 on the GPU: for a context past 2,051 tokens the indexer selects the cells and the attention reads them on the device (the sparse path, [GPU backend](../dev/gpu-backend.md)). **On by default** when the run's context (`-c`) is past 2,051 tokens; inside it the dense path runs unchanged and no scratch is made. `1` forces it on for any context (the tests of the tiny model, whose reach is 35 tokens); `0` turns it off: the GPU then stops at 2,051 tokens of context with a message, as it did before the long-prompt step, and `--cpu` is the way to go on. | You want the old stop at 2,051 tokens on the GPU (`0`), or a test needs the sparse path on a short context (`1`). |
@@ -278,13 +276,13 @@ Your file therefore never changes a measurement, a sweep table or the verdict of
 | `SLUICE_LP_SCORE_MX=0` | Qwen4 on the GPU, on the sparse path (a context past 2,051 tokens): the scores that decide which blocks of the context a token attends to are computed on the GPU's matrix engine by default. `0` computes them with the plain kernel instead, which is much slower at long contexts. Only the exact value `0` does this; it is read once. The two kernels can differ in the last bits of a score, so in rare near ties they pick a different block, and a long output can then differ in places. | You compare speed or results with the plain kernel, or you suspect the matrix-engine kernel of a wrong result. |
 | `SLUICE_LP_FLASH_GATHER=1` | Qwen4 on the GPU, on the sparse path (a context past 2,051 tokens): the attention over the picked blocks reads the keys of each block where they are by default. `1` runs the older kernel, which copies the keys of most blocks first and is slower. Only the exact value `1` does this; it is read once. The results are the same, bit for bit. | You compare the speed of the two, or you suspect the default kernel of a wrong result. |
 | `SLUICE_LP_CHUNK=N` | Development, on the sparse path (a context past 2,051 tokens on the GPU): the most tokens a chunk of the selection holds. The default is 1024. It sizes the buffers of the picks and cell lists (about 10 KiB a token) and, up to 256 tokens, the attention's split partials (about 64 KiB a token); the results are the same. A value below 1 stops the load. | You tune the sparse path (B4). |
-| `SLUICE_GPU_PROFILE=1` | Qwen3.6 on the GPU: prints GPU time per kind of step at exit. Qwen4 on the GPU: for every batch of 256 tokens or more, after the batch, prints one table to stderr: the header `gpu profile q4 batch N: pos0=P n=N outputs=O, wall W s (steps run one at a time):` (N counts the printed tables from 1 over the process, the warm pass included), one row per stage (`stage seconds percent runs`) and a last `(not timed)` row for the wall time not in any stage. Stages: `batch_setup`, `ple`, `hc_mix`, `deltanet`, `idx_keys`, `idx_pool`, `attn_qkv_idxq`, `attn_dense`, the sparse path's `lp_q_norm`, `lp_idx_rope`, `lp_idx_score`, `lp_idx_topk`, `lp_idx_cells`, `lp_attn_tokens`, `lp_attn_reduce` (and `lp_attn_list` for the plain test kernel), `attn_out`, `moe_route`, `moe_handoff`, `moe_experts`, `moe_shared`, `layer_end` and `head_mix` (their coverage is in [GPU backend](../dev/gpu-backend.md#timing-and-debug-switches)). `SLUICE_GPU_PROFILE=2` splits six of these stages further, for Qwen4 only: `hc_mix`, `deltanet`, `attn_qkv_idxq`, `moe_route`, `moe_experts` and `moe_shared` each become several rows, one per kind of call, such as `deltanet.wqkv` (the names are on the same page); it waits for the GPU more often, so the batch takes longer still. Smaller batches (generation, draft verify) are not profiled and add no waits, unless the test switch `SLUICE_TEST_Q4_PROF_DECODE=1` is also set: then one more table at exit adds up all these small batches (same page of the GPU backend). | You tune or diagnose speed. Every stage mark waits for the GPU, so the stages run one at a time and the batch takes longer than an unprofiled one; its sum can differ from an unprofiled batch's time. |
+| `SLUICE_GPU_PROFILE=1` | Qwen4 on the GPU: for every batch of 256 tokens or more, after the batch, prints one table to stderr: the header `gpu profile q4 batch N: pos0=P n=N outputs=O, wall W s (steps run one at a time):` (N counts the printed tables from 1 over the process, the warm pass included), one row per stage (`stage seconds percent runs`) and a last `(not timed)` row for the wall time not in any stage. Stages: `batch_setup`, `ple`, `hc_mix`, `deltanet`, `idx_keys`, `idx_pool`, `attn_qkv_idxq`, `attn_dense`, the sparse path's `lp_q_norm`, `lp_idx_rope`, `lp_idx_score`, `lp_idx_topk`, `lp_idx_cells`, `lp_attn_tokens`, `lp_attn_reduce` (and `lp_attn_list` for the plain test kernel), `attn_out`, `moe_route`, `moe_handoff`, `moe_experts`, `moe_shared`, `layer_end` and `head_mix` (their coverage is in [GPU backend](../dev/gpu-backend.md#timing-and-debug-switches)). `SLUICE_GPU_PROFILE=2` splits six of these stages further, for Qwen4 only: `hc_mix`, `deltanet`, `attn_qkv_idxq`, `moe_route`, `moe_experts` and `moe_shared` each become several rows, one per kind of call, such as `deltanet.wqkv` (the names are on the same page); it waits for the GPU more often, so the batch takes longer still. Smaller batches (generation, draft verify) are not profiled and add no waits, unless the test switch `SLUICE_TEST_Q4_PROF_DECODE=1` is also set: then one more table at exit adds up all these small batches (same page of the GPU backend). | You tune or diagnose speed. Every stage mark waits for the GPU, so the stages run one at a time and the batch takes longer than an unprofiled one; its sum can differ from an unprofiled batch's time. |
 | `SLUICE_BF16_OWN=0` | On the GPU, large BF16 products (64 or more tokens, 8 or more weight rows) use sluice's own matrix kernels by default. Only exact `0` disables them and selects the fallback `mm_bf16_xmx<2>` kernel. Both pass the reference tests against llama.cpp (bit-equal except split-K partial sums, within 1e-5). With the own kernels on, load prints `gpu         own BF16 kernels: P + Q bytes of device scratch ...` and allocates the fixed device blocks once at the first own product (about 72 MiB at defaults on antirez, growing with `-b`). Historical comparisons against oneMKL are in [results](../history/2026-12-results/results.md). | You want to compare against or fall back to the `mm_bf16_xmx<2>` kernel. |
 | `SLUICE_GPU_TRACE=1` | Development. After every GPU kernel entry of layer 0 one line `gputrace: <kernel> layer 0 n=... keep=... pos=...` (the batch shape is set for Qwen4 only), then a wait for the GPU. A device loss in layer 0 is then reported at the kernel that caused it; one in a later layer is not named by the trace. | You hunt a GPU fault. The waits slow layer 0 and change the timing. |
-| `SLUICE_GPU_TIMING=1` | Prints the GPU busy and idle time of each big batch (the CPU-side split, with `prefetch waits`). The value `2` also prints a per-layer table: wait for the GPU, handoff including the wait for unfinished reads, enqueue, prefetch call, prefetch wait, cycle, in ms. Qwen3.6 prints it for batches of 1,024 tokens or more. Qwen4 prints, for batches of 256 tokens or more (the 512-token chunks of `-b 512` included), one line (`gpu timing q4`) with the handoffs' time (the waits for reads included), the prefetch waits, the read-ahead calls, misses and hits, and the CPU time in the indexer's keys (`CPU indexer keys`: 0 s with the keys on the GPU, the time of `model_idx_prepare` with `SLUICE_IDX_CPU=1`), and with `2` a per-layer table (`gpu layers q4`: handoff, prefetch wait, read-ahead call in ms, misses, hits). | You check whether the GPU waits for the CPU, or how long the expert reads of a prompt block it. |
+| `SLUICE_GPU_TIMING=1` | Prints the GPU busy and idle time of each big batch (the CPU-side split, with `prefetch waits`). The value `2` also prints a per-layer table: wait for the GPU, handoff including the wait for unfinished reads, enqueue, prefetch call, prefetch wait, cycle, in ms. Qwen4 prints, for batches of 256 tokens or more (the 512-token chunks of `-b 512` included), one line (`gpu timing q4`) with the handoffs' time (the waits for reads included), the prefetch waits, the read-ahead calls, misses and hits, and the CPU time in the indexer's keys (`CPU indexer keys`: 0 s with the keys on the GPU, the time of `model_idx_prepare` with `SLUICE_IDX_CPU=1`), and with `2` a per-layer table (`gpu layers q4`: handoff, prefetch wait, read-ahead call in ms, misses, hits). | You check whether the GPU waits for the CPU, or how long the expert reads of a prompt block it. |
 | `SLUICE_SLOW_DIAG=1` | Qwen4, batches of 256 tokens or more: prints `slowdiag n=...: all enqueued at X ms, GPU done at Y ms (...), mode 1, end at epoch T` after the batch. Value `2` also waits after every layer and prints per-layer timings. With the own BF16 kernels enabled (the default), each batch also prints `slowdiag own bf16 scratch: ...`. Off by default. | A warm prompt runs about twice as slow than usual and you want to see which layers stalled. |
-| `SLUICE_SYCL_NO_PREFETCH=1` | Turns expert read-ahead off for Qwen3.6 and Qwen4 on the GPU (no quota, ordering key, or read-ahead call). | You time what read-ahead contributes, or rule it out while debugging. Results are byte-identical either way. |
-| `SLUICE_Q4_PREFETCH_MIN=N` | Qwen4 on the GPU: smallest batch size in tokens that triggers expert read-ahead (default `1024`; must be `>= 2`). Qwen3.6 always uses `1024`. | You tune read-ahead for a different batch size or SSD. |
+| `SLUICE_SYCL_NO_PREFETCH=1` | Turns expert read-ahead off on the GPU (no quota, ordering key, or read-ahead call). | You time what read-ahead contributes, or rule it out while debugging. Results are byte-identical either way. |
+| `SLUICE_Q4_PREFETCH_MIN=N` | Qwen4 on the GPU: smallest batch size in tokens that triggers expert read-ahead (default `1024`; must be `>= 2`). | You tune read-ahead for a different batch size or SSD. |
 | `SLUICE_PREFETCH_AHEAD=N` | The number of layers whose experts sluice reads ahead of the layer that it hands off. This is an upper bound. The default is 3. [expert cache](../dev/expert-cache.md) explains how the depth that sluice uses for each cache comes from it. The value 0 uses the earlier pattern of one layer ahead. The value 4 reads more than an 8 GiB cache keeps and is slower. | You tune prefetch on a machine with a different NVMe or cache size. |
 | `SLUICE_FULL_SMALL_CACHE=0` | Turns off the cache split that gives the slot-size groups of 1 and 2 layers slots for all their layers. [expert cache](../dev/expert-cache.md) has the budget rule and the slot numbers at 8192 MiB. The split differs from about 8 GiB up to the size where the byte share already holds both layers. This includes `--mem-target-gib 10`: at 10240 MiB, 6626 + 358 + 256 become 6444 + 512 + 256. The sizes 600 to 4096 and 16384 MiB do not change. | You compare against the older split, or you need the few hundred MiB back for the big cache. |
 | `SLUICE_SYCL_PLANAR=0/1` | 0 keeps the routed IQ3_S gate/up expert slots in the GGUF layout. The default 1 stores them planar and repacks them after each NVMe read. The bytes, the slot size and the outputs are the same bit for bit, and generation is about 1.4 tok/s faster. [SYCL kernels](../dev/sycl-kernels.md) says where the repack runs. `--dump-attn` turns it off by itself (with a note on stderr). | You compare against the old layout. |

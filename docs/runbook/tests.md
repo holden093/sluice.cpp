@@ -50,7 +50,7 @@
    `<tag>` is the name of the oracle directory without its leading `oracle`: empty for `oracle`, `-antirez` for `oracle-antirez`.
 
    While they run, the long tests still need the space: about 25 GB for the 20,000-token prompt and 10 GB for the 8,192-token one.
-4. To enable the model tests, configure with the model path and build again: some test programs are built only with this option.
+4. To enable the legacy internal `qwen35moe` kernel/fixture model tests, configure with `-DSLUICE_TEST_MODEL=<gguf>` (see item 5 below for the Qwen4 model tests):
 
    ```sh
    cmake -S . -B build -DSLUICE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
@@ -187,9 +187,9 @@
 - The CPU waits for part A up to the routing. Then it does the handoff and enqueues the shared expert, the routed experts and part A of the next layer.
 - `SLUICE_SYCL_HANDOFF=drain` enqueues the shared expert with part A instead. The wait then covers it. The handoff test `sycl_gpu` T5 compares the two.
 - `SLUICE_BF16_OWN=0` turns off sluice's own BF16 kernels: large BF16 products then use the fallback `mm_bf16_xmx<2>` kernel.
-- `SLUICE_SYCL_NO_PREFETCH=1` turns expert read-ahead off for Qwen3.6 and Qwen4 on the GPU (default threshold 1,024 tokens; `SLUICE_Q4_PREFETCH_MIN=N` changes it). `q4_gpu_prefetch` and `q4_gpu_antirez_prefetch` check that results are byte-identical with it on and off.
+- `SLUICE_SYCL_NO_PREFETCH=1` turns expert read-ahead off on the GPU (default threshold 1,024 tokens; `SLUICE_Q4_PREFETCH_MIN=N` changes it). `q4_gpu_prefetch` and `q4_gpu_antirez_prefetch` check that results are byte-identical with it on and off.
 - `SLUICE_GPU_TIMING=1` prints, for each batch of 1,024 tokens or more (Qwen4: 256 tokens or more), the decode time split into CPU enqueue, waiting for the GPU, handoffs and prefetch calls (Qwen4: the handoffs, the prefetch waits and calls, the misses and hits; `=2` adds the per-layer table).
-- `SLUICE_GPU_PROFILE=1` makes every marked step wait for the GPU. Qwen3.6 prints the wall time per kind of step at exit; Qwen4 prints one table per batch of 256 tokens or more, after the batch (`gpu profile q4 batch N: pos0=... n=... outputs=..., wall ... s (steps run one at a time):`, stage rows and `(not timed)`). Batches under 256 tokens, such as generated tokens, are not profiled unless the test switch `SLUICE_TEST_Q4_PROF_DECODE=1` is also set: Qwen4 then prints one more table at exit, which adds them up ([GPU backend](../dev/gpu-backend.md#timing-and-debug-switches)). The steps run one at a time, so the totals are above the unprofiled GPU time. `SLUICE_GPU_PROFILE=2` prints the same Qwen4 tables with six of the stages split into their calls (rows such as `moe_experts.down`); it waits more often and is slower still.
+- `SLUICE_GPU_PROFILE=1` makes every marked step wait for the GPU. Qwen4 prints one table per batch of 256 tokens or more, after the batch (`gpu profile q4 batch N: pos0=... n=... outputs=..., wall ... s (steps run one at a time):`, stage rows and `(not timed)`). Batches under 256 tokens, such as generated tokens, are not profiled unless the test switch `SLUICE_TEST_Q4_PROF_DECODE=1` is also set: Qwen4 then prints one more table at exit, which adds them up ([GPU backend](../dev/gpu-backend.md#timing-and-debug-switches)). The steps run one at a time, so the totals are above the unprofiled GPU time. `SLUICE_GPU_PROFILE=2` prints the same Qwen4 tables with six of the stages split into their calls (rows such as `moe_experts.down`); it waits more often and is slower still.
 - `SLUICE_PIECE_LOG=1` traces the frees of pieces.
 - `SLUICE_GOV_LOG=1` prints one governor line per tick: process memory, budget, pressure steps, memory returning, MemAvailable and PSI.
 

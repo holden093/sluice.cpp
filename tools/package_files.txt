@@ -13,7 +13,6 @@ share/sluice/agent/qwen4.profile
 share/sluice/agent/stand-in.profile
 share/sluice/catalog/models.catalog
 share/sluice/profiles/nemochonk.profile
-share/sluice/profiles/qwen35moe.hotlist
 share/sluice/profiles/qwen35moe.profile
 share/sluice/profiles/qwen4exp.hotlist
 share/sluice/profiles/qwen4exp.profile

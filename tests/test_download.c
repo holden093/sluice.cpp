@@ -72,7 +72,7 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
     char err[512];
 
     assert(dl_catalog_load(real_catalog, &cat, err, sizeof(err)) == 0);
-    assert(cat.count >= 13u);
+    assert(cat.count >= 12u);
     const dl_entry *e = dl_catalog_find(&cat, "qwen4-ud-iq4xs");
     assert(e != NULL);
     assert(e->size == 20516282464ULL);

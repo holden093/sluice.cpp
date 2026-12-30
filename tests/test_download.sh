@@ -60,7 +60,7 @@ run_dl --version | grep -qE '^sluice-download [0-9]+\.[0-9]+\.[0-9]+$'
 # --list on real catalog
 run_dl --catalog "$real_catalog" --list > "$work/list.txt"
 grep -qF "qwen4-ud-iq4xs" "$work/list.txt"
-grep -qF "qwen3.6-ud-iq4xs" "$work/list.txt"
+! grep -qF "qwen3.6-ud-iq4xs" "$work/list.txt"
 
 # --info on real catalog shows DL-layout target
 run_dl --catalog "$real_catalog" --dir "$work/out" --info qwen4-ud-iq4xs > "$work/info.txt"

@@ -4,7 +4,7 @@ This page explains how a prompt moves through sluice and where the memory featur
 
 ## How a prompt runs
 
-sluice runs two Mixture-of-Experts models: Qwen4-35B-A3B (the newer focus) and Qwen3.6-35B-A3B. Both split most of their weights into 256 small experts per layer and activate 8 experts for each token. Because all experts do not fit in RAM alongside a Linux desktop, sluice keeps dense weights, the KV cache, and recurrent state in RAM, and streams routed experts from the NVMe SSD into a locked RAM cache mapped directly into the integrated GPU through Level Zero.
+sluice runs Qwen4-35B-A3B (and experimental NemoChonk Nano 95B-A7B Preview). Qwen4 splits most weights into 256 small experts per layer and activates 8 experts for each token. Because all experts do not fit in RAM alongside a Linux desktop, sluice keeps dense weights, the KV cache, and recurrent state in RAM, and streams routed experts from the NVMe SSD into a locked RAM cache mapped directly into the integrated GPU through Level Zero.
 
 Qwen4 adds two extra pieces: an n-gram table (read row by row from the SSD on the efficiency cores, with prompt read-ahead between batches) and GPU sparse attention past 2,051 tokens (an indexer picks at most 2,051 KV cells per token). Both models also support speculative drafting (MTP head on the GPU; on by default at depth 1 for Qwen4).
 

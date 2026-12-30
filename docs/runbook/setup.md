@@ -1,6 +1,6 @@
 # Runbook: Set up sluice
 
-This page walks you through installing prerequisites, building sluice, downloading Qwen4-35B-A3B (or Qwen3.6-35B-A3B), and running your first prompt. Run every command from the repository root folder.
+This page walks you through installing prerequisites, building sluice, downloading Qwen4-35B-A3B, and running your first prompt. Run every command from the repository root folder.
 
 ## Check the prerequisites
 
@@ -108,9 +108,9 @@ If you are not on Ubuntu 26.04, or want to check an existing setup, verify these
    - Save the old binary first: `[ -e build/sluice.old ] || cp build/sluice build/sluice.old`.
    - Rebuild in place (or use a new build directory like `build-new` if oneAPI moved to a new path).
    - Compare GPU kernels with `python3 tools/sycl/kernel_compare.py OLD NEW`.
-   - If it prints `PASS`, remove `build/sluice.old`. If it prints `FAIL` with named kernels, configure the new build directory with `-DSLUICE_TEST_MODEL=$PWD/models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`, rebuild, and run `ctest --test-dir DIR -R '^(sycl_kernels|sycl_gpu|reference_gpu)$'` before trusting the build ([details](../dev/build.md#the-device-compile)).
+   - If it prints `PASS`, remove `build/sluice.old`. If it prints `FAIL` with named kernels, run the GPU parity checks before trusting the build ([details](../dev/build.md#the-device-compile)).
 
-6. **Disk space and locked RAM:** Make sure `models/` has space (32 to 65 GB for Qwen4, 18.2 GB for Qwen3.6) and check free RAM and `ulimit -l`:
+6. **Disk space and locked RAM:** Make sure `models/` has space (32 to 65 GB for Qwen4) and check free RAM and `ulimit -l`:
 
    ```sh
    df -h models
@@ -132,12 +132,11 @@ After building, `build/sluice-download` downloads pinned files into `models/<mod
 build/sluice-download qwen4-ud-iq4xs          # Unsloth UD-IQ4_XS + part 2 table
 build/sluice-download qwen4-antirez-q4k-bf16  # antirez Q4_K-Routed-BF16
 build/sluice-download qwen4-daslab-iq3s       # DASLab IQ3_S + BF16 table
-build/sluice-download qwen3.6-ud-iq4xs        # Qwen3.6-35B-A3B (smaller alternative)
 ```
 
 Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). If `sluice-download` was built without `libcurl`, it supports `file:///` mirrors only—use the manual `curl` commands below instead (which place files directly in `models/`).
 
-When you run `sluice` or `sluice-server` with files fetched by `sluice-download`, pass the `models/qwen4-35b-a3b/...` or `models/qwen3.6-35b-a3b/...` path to `-m` (and `--ngram-table` when using a separate table).
+When you run `sluice` or `sluice-server` with files fetched by `sluice-download`, pass the `models/qwen4-35b-a3b/...` path to `-m` (and `--ngram-table` when using a separate table).
 
 ### Manual download: Qwen4-35B-A3B (recommended)
 
@@ -170,13 +169,6 @@ curl -L -o models/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf https://huggingface.co/ant
 mkdir -p models
 curl -L -o models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d06/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
 curl -L -o models/Qwen4-35B-A3B-ngram-BF16.gguf https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d06/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
-```
-
-### Manual download: Qwen3.6-35B-A3B (smaller alternative, 18.2 GB)
-
-```sh
-mkdir -p models
-curl -L -o models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/resolve/5bc3e238/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
 ```
 
 ### Verify the download
@@ -284,7 +276,7 @@ This section is for a tarball you built yourself with `tools/package.sh` ([detai
    build/sluice -m models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --chat -p "Why is the sky blue?" -n 128 --cache-mib 12288 --stats
    ```
 
-   If you have less than 22 GiB of available RAM, change `--cache-mib 12288` to `--cache-mib 8192`. If you downloaded Qwen3.6 instead, pass `-m models/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --cache-mib 8192`. If you have no supported GPU, add `--cpu`.
+   If you have less than 22 GiB of available RAM, change `--cache-mib 12288` to `--cache-mib 8192`. If you have no supported GPU, add `--cpu`.
 
 2. Check the startup lines on stderr. A GPU run prints `gpu         <device name> (SYCL), <n> GiB activations, ...`.
 3. Wait for the answer. The first prompt is slower because sluice reads experts from NVMe via `O_DIRECT` (bypassing the OS page cache).
