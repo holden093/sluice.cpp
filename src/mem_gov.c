@@ -194,7 +194,15 @@ int mem_preload_start(model *m, int gpu, int preload_hot) {
     char path[4096], err[256], name[128];
     const char *test = getenv("SLUICE_TEST_HOTLIST");
     if (test && *test) snprintf(path, sizeof path, "%s", test);
-    else {
+    else if (model_has_hot_list(m)) {
+        model_preload_start(m);
+        if (getenv("SLUICE_TEST_PRELOAD_SYNC")) {
+            model_regrow_cache(m);
+            while (model_preload_step(m, 24)) {}
+            return 0;
+        }
+        return 1;
+    } else {
         snprintf(name, sizeof name, "%s.hotlist", model_arch_name(m));
         if (profile_find_file(name, path, sizeof path)) {
             if (preload_hot == 1) fprintf(stderr, "warning: --preload-hot: no hot list %s next to the profiles\n", name);

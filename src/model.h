@@ -164,6 +164,7 @@ size_t model_release_cache(model *m, size_t floor_bytes);
 // current limit are filled, so the governor's budget holds) and returns 1 while there is more to do now, 2 while it must wait (a cache growing at start, a released cache), 0 when done.
 // Returns the bytes loaded so far; the experts load layer by layer, each layer in rank order, as model_preload does.
 int model_hot_list_load(model *m, const char *path, char *err, size_t errsz);
+int model_has_hot_list(const model *m);
 void model_preload_start(model *m);
 int model_preload_step(model *m, int max_experts);
 void model_preload_cancel(model *m);

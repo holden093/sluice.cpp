@@ -3,9 +3,10 @@ target_sources(sluicecore PRIVATE src/engine_open.c)
 
 # yyjson (third_party/) for the adapter: the request's tools and tool-call arguments. The adapter is the one place that knows both the server's engine.h and the engine's headers.
 set(_ll ${CMAKE_SOURCE_DIR}/third_party/llhttp)
-add_library(sluice_bridge_vendor STATIC third_party/yyjson/yyjson.c ${_ll}/src/llhttp.c ${_ll}/src/api.c ${_ll}/src/http.c)
+add_library(sluice_bridge_vendor STATIC ${_ll}/src/llhttp.c ${_ll}/src/api.c ${_ll}/src/http.c)
 target_compile_options(sluice_bridge_vendor PRIVATE -w) # third-party code: the warnings of the full tree are for ours
-target_include_directories(sluice_bridge_vendor SYSTEM PUBLIC third_party/yyjson ${_ll}/include)
+target_include_directories(sluice_bridge_vendor SYSTEM PUBLIC ${_ll}/include)
+target_link_libraries(sluice_bridge_vendor PUBLIC sluice_yyjson)
 find_package(Threads REQUIRED)
 add_library(sluice_engine_real STATIC bridge/engine_real.c)
 target_include_directories(sluice_engine_real PUBLIC bridge src/server PRIVATE src)

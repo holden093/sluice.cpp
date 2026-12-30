@@ -17,9 +17,9 @@ endif()
 
 # The engine's own sources that the agent uses as they are: the terminal, the read tools with their path rules, and the
 # profile parser (with the GGUF reader that it refers to); and the CPU check at the start (its own -march: cmake/cpu_check.cmake).
-add_library(sluice_agent_reused STATIC src/util.c src/term.c src/tools.c src/agent/paths.c src/profile.c src/gguf.c src/cpu_check.c)
+add_library(sluice_agent_reused STATIC src/util.c src/term.c src/tools.c src/agent/paths.c src/profile.c src/gguf.c src/sluice_fmt.c src/cpu_check.c)
 target_include_directories(sluice_agent_reused PUBLIC src)
-target_link_libraries(sluice_agent_reused PUBLIC m)  # profile.c uses floor()
+target_link_libraries(sluice_agent_reused PUBLIC m ${_agent_vendor})  # profile.c uses floor(); sluice_fmt.c uses yyjson
 if(NOT SLUICE_PACKAGE)  # the programs of the package do not look in the source tree (docs/dev/build.md, The package)
     target_compile_definitions(sluice_agent_reused PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
 endif()

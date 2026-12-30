@@ -156,9 +156,13 @@ if(SLUICE_SYCL)
 endif()
 
 set(SLUICE_SOURCES
-    src/util.c src/gguf.c src/lora.c src/arch.c src/arch_qwen35moe.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
+    src/util.c src/gguf.c src/sluice_fmt.c src/lora.c src/arch.c src/arch_qwen35moe.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_iq1s.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
     src/pool.c src/expert_cache.c src/state.c src/model.c src/model_nemochonk.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/repl.c src/term.c src/chat.c src/tui.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c)
 set(SLUICE_LIBS m pthread)
+
+add_library(sluice_yyjson STATIC third_party/yyjson/yyjson.c)
+target_compile_options(sluice_yyjson PRIVATE -w)
+target_include_directories(sluice_yyjson SYSTEM PUBLIC third_party/yyjson)
 
 if(SLUICE_SYCL)
     list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/kernels_lora.cpp src/sycl/lp_sparse.cpp src/sycl/kernels_steer.cpp src/sycl/kernels_nemochonk.cpp src/sycl/kernels_dsa.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
@@ -181,7 +185,7 @@ if(NOT SLUICE_PACKAGE)
     target_compile_definitions(sluicecore PRIVATE SLUICE_PROFILE_SRC_DIR="${CMAKE_SOURCE_DIR}/profiles")
 endif()
 install(DIRECTORY profiles/ DESTINATION share/sluice/profiles)
-target_link_libraries(sluicecore PUBLIC ${SLUICE_LIBS})
+target_link_libraries(sluicecore PUBLIC ${SLUICE_LIBS} sluice_yyjson)
 if(SLUICE_SYCL)
     target_include_directories(sluicecore PUBLIC ${SLUICE_ZE_INCLUDE})
     # The C sources stay C11 and are built by gcc. Only the src/sycl/*.cpp units (and tests/test_sycl_*.cpp) are C++ with -fsycl.

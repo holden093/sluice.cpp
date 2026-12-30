@@ -7,7 +7,30 @@ enum {
     T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_NL = 20,
     T_IQ3_S = 21, T_IQ4_XS = 23, T_BF16 = 30,
     T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_IQ1_S = 19, T_IQ2_S = 22, T_IQ1_M = 29, T_MXFP4 = 39,
+    T_XE2_Q8 = 101, T_XE2_Q4 = 102, T_XE2_Q3 = 103, T_XE2_Q2 = 104,
 };
+
+static inline int gguf_is_xe2(uint32_t t) { return t >= T_XE2_Q8 && t <= T_XE2_Q2; }
+static inline uint64_t xe2_align_up(uint64_t x, uint64_t a) { return (x + a - 1) & ~(a - 1); }
+static inline size_t xe2_plane_row_bytes(uint32_t type, int plane, int64_t n_in) {
+    switch (type) {
+        case T_F32:    return plane == 0 ? (size_t)n_in * 4 : 0;
+        case T_F16:
+        case T_BF16:   return plane == 0 ? (size_t)n_in * 2 : 0;
+        case T_XE2_Q8: return plane == 0 ? (size_t)n_in : plane == 1 ? (size_t)(n_in / 32) * 2 : 0;
+        case T_XE2_Q4: return plane == 0 ? (size_t)(n_in / 2) : plane == 1 ? (size_t)(n_in / 32) * 2 : 0;
+        case T_XE2_Q3: return plane == 0 ? (size_t)(n_in / 4) : plane == 1 ? (size_t)(n_in / 8) : plane == 2 ? (size_t)(n_in / 32) * 2 : 0;
+        case T_XE2_Q2: return plane == 0 ? (size_t)(n_in / 4) : plane == 1 ? (size_t)(n_in / 32) * 2 : 0;
+        default:       return 0;
+    }
+}
+
+static inline uint32_t xe2_expert_stride(uint32_t type, int n_in, int n_rows, uint32_t align) {
+    const uint64_t p0 = xe2_align_up((uint64_t)n_rows * xe2_plane_row_bytes(type, 0, n_in), 64);
+    const uint64_t p1 = xe2_align_up((uint64_t)n_rows * xe2_plane_row_bytes(type, 1, n_in), 64);
+    const uint64_t p2 = xe2_align_up((uint64_t)n_rows * xe2_plane_row_bytes(type, 2, n_in), 64);
+    return (uint32_t)xe2_align_up(p0 + p1 + p2, align);
+}
 
 typedef struct {
     const char *name;
@@ -17,6 +40,8 @@ typedef struct {
     uint64_t offset; // absolute file offset, in the file of its part
     int part;        // the file of a multi-file GGUF the tensor is in (0: the first, the one that was opened)
     uint64_t size;   // bytes
+    uint32_t plane_bytes[3]; // .sluice split-plane byte sizes (per tensor, or per expert if expert_stride > 0); 0 for GGUF
+    uint32_t expert_stride;  // .sluice per-expert byte stride (0 for dense/GGUF)
 } gguf_tensor;
 
 typedef struct {
@@ -39,6 +64,12 @@ typedef struct {
     uint64_t *part_size; // [n_parts]
     char *table;          // a file given to gguf_open_with that stands in for one part, or NULL
     uint64_t table_hash;  // of that file's header and size
+    int is_sluice;
+    uint32_t sluice_flags;
+    uint8_t payload_sha256[32];
+    int has_sha256;
+    uint32_t *hotlist_counts; // optional embedded [hotlist_layers * hotlist_experts] from .sluice metadata
+    int hotlist_layers, hotlist_experts;
 } gguf;
 
 // Bytes of one row of n elements. Aborts on an unsupported type.

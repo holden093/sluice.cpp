@@ -40,6 +40,7 @@ const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap);
 typedef struct {
     const gguf_tensor *t;
     uint8_t *data;
+    const uint8_t *plane[3]; // split-plane pointers (XE2_*); plane[0] == data, [1..2] == NULL for GGUF
     int n_in, n_out;
     size_t row_bytes;
     quant_dot_fn dot;
@@ -159,7 +160,9 @@ struct model {
     int *part_fd, n_part_fd; // one plain descriptor per file of the model: a resident tensor is read from its own part
     uint64_t embd_off;
     size_t embd_row;
-    uint32_t embd_type; // the type of token_embd (Q8_0 or, for qwen4exp, Q5_K or BF16): quant_decode_row
+    uint64_t embd_plane_off[3]; // per-plane file offsets for split-plane XE2_* token_embd
+    size_t embd_plane_row[3];   // per-plane row byte sizes for split-plane XE2_* token_embd
+    uint32_t embd_type; // the type of token_embd (Q8_0, Q5_K, BF16, or XE2_*): model_read_embed_row
     uint32_t ple_type;  // the type of the n-gram table's rows (IQ4_NL, Q8_0 or BF16)
     uint32_t ple_conv_type; // the type of the n-gram conv weights (F16 or BF16): with BF16 the conv's inputs are rounded to BF16
 
@@ -330,6 +333,7 @@ void model_load_matrix_from(model *m, const gguf *g, int fd_override, const char
 void model_nc_load_layers(model *m, const gguf *g, const arch_params *ap, expert_layer_spec *specs);
 float *model_nc_forward(struct model *m, const float *emb, int n, int n_output, int n_keep, int pos0);
 void model_mat_mul(model *m, const matrix *w, const float *in, int n, float *out);
+void model_read_embed_row(const model *m, int tok, float *out);
 void model_rms_norm_mul(int dim, float *y, const float *x, const float *w, float eps);
 void model_attn_linear(model *m, layer *l, slot_state *st, const float *x, int n, int n_keep, float *out);
 void model_attn_full(model *m, layer *l, slot_state *st, const float *x, int n, int pos0, float *out);

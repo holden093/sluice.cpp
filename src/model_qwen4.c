@@ -594,19 +594,23 @@ void model_q4_split_rows(const matrix *both, int n_first, matrix *first, matrix 
     *first = *second = *both;
     first->n_out = n_first;
     second->n_out = both->n_out - n_first;
-    second->data = both->data + (size_t)n_first * both->row_bytes;
+    if (both->t && gguf_is_xe2(both->t->type)) {
+        for (int p = 0; p < 3; p++)
+            second->plane[p] = both->plane[p] ? both->plane[p] + (size_t)n_first * xe2_plane_row_bytes(both->t->type, p, both->n_in) : NULL;
+        second->data = (uint8_t *)second->plane[0];
+    } else {
+        second->data = both->data + (size_t)n_first * both->row_bytes;
+        second->plane[0] = second->data;
+    }
 }
 
 void model_q4_embed_rows(model *m, const int *tokens, int n, float *out) {
     const int hc = m->hc, D = m->n_embd;
-    uint8_t *row = xmalloc(m->embd_row);
     for (int t = 0; t < n; t++) {
         float *first = out + (size_t)t * (size_t)hc * (size_t)D;
-        read_full(m->embd_fd, row, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
-        quant_decode_row(m->embd_type, row, first, D);
+        model_read_embed_row(m, tokens[t], first);
         for (int s = 1; s < hc; s++) memcpy(first + (size_t)s * (size_t)D, first, (size_t)D * 4);
     }
-    free(row);
 }
 
 float *model_q4_forward(model *m, const float *emb, int n, int n_output, int n_keep, int pos0) {
@@ -671,11 +675,9 @@ void model_q4_mtp_forward(model *m, const int *tokens, const float *h_in, int n,
 
     // the input of each stream: the token's normed embedding, then the stream's normed hidden state
     float *concat = model_arena_alloc(m, (size_t)n * (size_t)hc * (size_t)D * 2 * 4);
-    uint8_t *row_buf = model_arena_alloc(m, m->embd_row);
     float *embd = model_arena_alloc(m, (size_t)D * 4), *en = model_arena_alloc(m, (size_t)D * 4);
     for (int t = 0; t < n; t++) {
-        read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
-        quant_decode_row(m->embd_type, row_buf, embd, D);
+        model_read_embed_row(m, tokens[t], embd);
         model_rms_norm_mul(D, en, embd, m->enorm, m->rms_eps);
         for (int s = 0; s < hc; s++) {
             float *row = concat + ((size_t)t * (size_t)hc + (size_t)s) * (size_t)D * 2;

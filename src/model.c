@@ -103,6 +103,15 @@ static void load_matrix_from(model *m, const gguf *g, int fd_override, const cha
     out->dot = quant_dot_for(t->type);
     out->dot4 = quant_dot4_for(t->type);
     out->data = load_bytes_from(m, t, fd_override);
+    out->plane[0] = out->data;
+    if (gguf_is_xe2(t->type)) {
+        const uint64_t p1 = xe2_align_up(t->plane_bytes[0], 64);
+        out->plane[1] = t->plane_bytes[1] ? out->data + p1 : NULL;
+        out->plane[2] = t->plane_bytes[2] ? out->data + p1 + xe2_align_up(t->plane_bytes[1], 64) : NULL;
+    } else {
+        out->plane[1] = NULL;
+        out->plane[2] = NULL;
+    }
 }
 
 static void load_matrix(model *m, const gguf *g, const char *name, matrix *out) { load_matrix_from(m, g, -1, name, out); }
@@ -167,8 +176,8 @@ const gpu_impl *gpu_impl_for(const model *m, char *why, size_t cap) {
 // 1 when a GPU kernel set and the layer schedule fit the model; else 0 and the reason in why.
 int model_gpu_fit(const model *m, char *why, size_t cap) {
     // The embedding rows are decoded by quant_decode_row on the CPU (gpu_sycl_embed): the types of the supported files and the plain ones. (T_F32 = 0: a model struct that was never loaded, in the kernel-set tests)
-    if (m->embd_type != T_Q8_0 && m->embd_type != T_F32 && m->embd_type != T_Q5_K && m->embd_type != T_BF16 && m->embd_type != T_F16) {
-        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not decode (it takes Q8_0, Q5_K, BF16, F16 and F32)", m->embd_type);
+    if (m->embd_type != T_Q8_0 && m->embd_type != T_F32 && m->embd_type != T_Q5_K && m->embd_type != T_BF16 && m->embd_type != T_F16 && !gguf_is_xe2(m->embd_type)) {
+        snprintf(why, cap, "its token embedding has weight type %u, which the GPU backend does not decode (it takes Q8_0, Q5_K, BF16, F16, F32 and XE2_*)", m->embd_type);
         return 0;
     }
     if (!sched_is_identity(m)) {
@@ -525,12 +534,24 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 
     char buf[128];
     const gguf_tensor *embd = need_tensor(g, arch_tensor_name(m->arch, buf, sizeof buf, 0, ARCH_T_TOKEN_EMBD));
-    if (embd->type != T_Q8_0 && embd->type != T_Q5_K && embd->type != T_BF16) die("%s: expected Q8_0, Q5_K or BF16, found type %u", buf, embd->type);
+    if (embd->type != T_Q8_0 && embd->type != T_Q5_K && embd->type != T_BF16 && !gguf_is_xe2(embd->type)) die("%s: expected Q8_0, Q5_K, BF16 or XE2_*, found type %u", buf, embd->type);
     m->embd_type = embd->type;
     m->n_vocab = (int)embd->ne[1];
     m->embd_fd = m->part_fd[embd->part];
     m->embd_off = embd->offset;
     m->embd_row = gguf_row_bytes(embd->type, embd->ne[0]);
+    if (gguf_is_xe2(embd->type)) {
+        const uint64_t p1 = xe2_align_up(embd->plane_bytes[0], 64);
+        m->embd_plane_off[0] = embd->offset;
+        m->embd_plane_off[1] = embd->plane_bytes[1] ? embd->offset + p1 : 0;
+        m->embd_plane_off[2] = embd->plane_bytes[2] ? embd->offset + p1 + xe2_align_up(embd->plane_bytes[1], 64) : 0;
+        for (int p_i = 0; p_i < 3; p_i++) m->embd_plane_row[p_i] = xe2_plane_row_bytes(embd->type, p_i, embd->ne[0]);
+    } else {
+        m->embd_plane_off[0] = embd->offset;
+        m->embd_plane_off[1] = m->embd_plane_off[2] = 0;
+        m->embd_plane_row[0] = m->embd_row;
+        m->embd_plane_row[1] = m->embd_plane_row[2] = 0;
+    }
 
     // The layer schedule: which layers the forward pass visits, in which order and as what kind. A layer's kind (recurrent or full attention) is the
     // kind of its visits.
@@ -701,9 +722,12 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         l->dot4_up = quant_dot4_for(u_e->type);
         l->dot4_down = quant_dot4_for(d_e->type);
         specs[il] = (expert_layer_spec){
-            .gate_off = ec_file_offset(g_e->part, g_e->offset), .gate_bytes = (uint32_t)(g_e->size / (uint64_t)m->n_expert),
-            .up_off = ec_file_offset(u_e->part, u_e->offset), .up_bytes = (uint32_t)(u_e->size / (uint64_t)m->n_expert),
-            .down_off = ec_file_offset(d_e->part, d_e->offset), .down_bytes = (uint32_t)(d_e->size / (uint64_t)m->n_expert),
+            .gate_off = ec_file_offset(g_e->part, g_e->offset),
+            .gate_bytes = g_e->expert_stride ? g_e->expert_stride : (uint32_t)(g_e->size / (uint64_t)m->n_expert),
+            .up_off = ec_file_offset(u_e->part, u_e->offset),
+            .up_bytes = u_e->expert_stride ? u_e->expert_stride : (uint32_t)(u_e->size / (uint64_t)m->n_expert),
+            .down_off = ec_file_offset(d_e->part, d_e->offset),
+            .down_bytes = d_e->expert_stride ? d_e->expert_stride : (uint32_t)(d_e->size / (uint64_t)m->n_expert),
         };
         if (il == m->head) {
             l->expert_bytes_gate = specs[il].gate_bytes;
@@ -772,6 +796,12 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 #endif
     m->expert_counts = xcalloc((size_t)m->n_layer * (size_t)m->n_expert, sizeof(uint32_t));
     m->head_used = xcalloc((size_t)m->n_expert, 1);
+    if (g->hotlist_counts && g->hotlist_layers == m->n_layer && g->hotlist_experts == m->n_expert) {
+        const size_t hn = (size_t)m->n_layer * (size_t)m->n_expert;
+        m->hot_counts = xmalloc(hn * sizeof *m->hot_counts);
+        memcpy(m->hot_counts, g->hotlist_counts, hn * sizeof *m->hot_counts);
+        m->pre_state = 1;
+    }
     free(specs);
     free(layer_kind);
 
@@ -1288,6 +1318,8 @@ size_t model_preload(model *m, size_t bytes) {
 }
 
 const char *model_arch_name(const model *m) { return m->arch->name; }
+
+int model_has_hot_list(const model *m) { return m->hot_counts != NULL; }
 
 int model_hot_list_load(model *m, const char *path, char *err, size_t errsz) {
     FILE *f = fopen(path, "r");
@@ -2426,6 +2458,13 @@ static void route_pred_write(model *m, const layer *l, const float *cur, FILE *f
     fwrite(top, sizeof(int), ROUTE_PRED_K, f);
 }
 
+void model_read_embed_row(const model *m, int tok, float *out) {
+    if (gguf_is_xe2(m->embd_type)) die("XE2_* embedding decode not wired yet (Commit 2)");
+    uint8_t row_buf[m->embd_row];
+    read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tok * m->embd_row);
+    quant_decode_row(m->embd_type, row_buf, out, m->n_embd);
+}
+
 static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep);
 
 // A visit of the schedule: one layer of one kind on one batch.
@@ -2581,11 +2620,9 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
     m->arena_used = 0;
     float *cur = arena_alloc(m, (size_t)n * (size_t)D * 4);
     float *next = arena_alloc(m, (size_t)n * (size_t)D * 4);
-    uint8_t *row_buf = arena_alloc(m, m->embd_row);
     for (int t = 0; t < n; t++) {
         m->kv_tokens[pos0 + t] = tokens[t];
-        read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
-        quant_decode_row(m->embd_type, row_buf, cur + (size_t)t * (size_t)D, D);
+        model_read_embed_row(m, tokens[t], cur + (size_t)t * (size_t)D);
     }
     m->t.embed += now_sec() - t_stage;
 
@@ -2659,11 +2696,9 @@ static void mtp_forward(model *m, const int *tokens, const float *h_in, int n, f
 
     m->arena_used = 0;
     float *concat = arena_alloc(m, (size_t)n * (size_t)D * 2 * 4);
-    uint8_t *row_buf = arena_alloc(m, m->embd_row);
     float *embd = arena_alloc(m, (size_t)D * 4);
     for (int t = 0; t < n; t++) {
-        read_full(m->embd_fd, row_buf, m->embd_row, m->embd_off + (uint64_t)tokens[t] * m->embd_row);
-        quant_decode_row(m->embd_type, row_buf, embd, D);
+        model_read_embed_row(m, tokens[t], embd);
         float *row = concat + (size_t)t * (size_t)D * 2;
         rms_norm_mul(D, row, embd, m->enorm, m->rms_eps);
         rms_norm_mul(D, row + D, h_in + (size_t)t * (size_t)D, m->hnorm, m->rms_eps);

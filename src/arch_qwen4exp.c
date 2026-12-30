@@ -170,6 +170,10 @@ static const char *type_name(uint32_t t) {
         case T_IQ2_XS: return "IQ2_XS";
         case T_IQ2_S: return "IQ2_S";
         case T_IQ3_XXS: return "IQ3_XXS";
+        case T_XE2_Q8: return "XE2_Q8";
+        case T_XE2_Q4: return "XE2_Q4";
+        case T_XE2_Q3: return "XE2_Q3";
+        case T_XE2_Q2: return "XE2_Q2";
         default: return "an unknown type";
     }
 }
@@ -181,15 +185,15 @@ static int type_ok(uint32_t t, const uint32_t *allowed) {
 }
 
 // The weight types the supported files use, by role (docs/models/supported-files.md): a type outside a role's list is refused at load.
-#define PROJ (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_BF16, 0xffffffffu}      // dense matrices: attention, DeltaNet, shared expert, hyper-connection, MTP and output mixer
+#define PROJ (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_BF16, T_XE2_Q8, T_XE2_Q4, 0xffffffffu}      // dense matrices: attention, DeltaNet, shared expert, hyper-connection, MTP and output mixer
 // The GSQ-RCO files (Q4.12k-b1) also have Q4_K and IQ4_XS dense matrices, in these roles only: attention q, k, v and output, the DeltaNet's qkv and gate and output projection, the shared expert, the
 // hyper-connections' inject and up matrices, and the MTP block's eh_proj and head mixer. The beta-alpha matrix and the output mixer keep PROJ (BF16 in every supported file).
-#define PROJ_LOW (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_BF16, T_Q4_K, T_IQ4_XS, 0xffffffffu}
-#define EXPS (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_IQ3_S, T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, 0xffffffffu}         // routed expert matrices of the trunk
-#define EXPS_MTP (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_BF16, T_IQ3_S, T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, 0xffffffffu} // and of the MTP block
-#define HALF (const uint32_t[]){T_BF16, T_F16, T_Q8_0, 0xffffffffu}               // indexer and per-layer-embedding projections
-#define EMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, 0xffffffffu}      // output
-#define TOKEMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, 0xffffffffu}   // token embedding
+#define PROJ_LOW (const uint32_t[]){T_Q8_0, T_Q5_K, T_Q6_K, T_BF16, T_Q4_K, T_IQ4_XS, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu}
+#define EXPS (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_IQ3_S, T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu}         // routed expert matrices of the trunk
+#define EXPS_MTP (const uint32_t[]){T_Q4_K, T_Q5_K, T_Q6_K, T_IQ4_XS, T_Q8_0, T_BF16, T_IQ3_S, T_IQ3_XXS, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ1_M, T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2, 0xffffffffu} // and of the MTP block
+#define HALF (const uint32_t[]){T_BF16, T_F16, T_Q8_0, T_XE2_Q8, 0xffffffffu}               // indexer and per-layer-embedding projections
+#define EMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, T_XE2_Q8, T_XE2_Q4, 0xffffffffu}      // output
+#define TOKEMBD (const uint32_t[]){T_Q5_K, T_Q6_K, T_Q8_0, T_BF16, T_XE2_Q8, T_XE2_Q4, 0xffffffffu}   // token embedding
 #define F32_ONLY (const uint32_t[]){T_F32, 0xffffffffu}
 
 // One tensor: present, in part `part` when that is not 0, with the shape ne[0..nd) (a dimension of 0 is not checked) and one of the allowed types. Returns 0 and sets err on the first problem.
@@ -254,6 +258,10 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
             snprintf(err, errsz, "the n-gram table %s does not match the model %s: it has %lld rows, the model's hash needs %llu to %llu", g->table, model_path, (long long)tb->ne[1], (unsigned long long)rows,
                      (unsigned long long)padded);
         if (err[0]) return 0;
+    }
+    if (g->is_sluice && !g->table && !c.err[0] && !gguf_find_tensor(g, NAME(0, ARCH_T_PLE_TABLE))) {
+        snprintf(err, errsz, ".sluice models omit the external n-gram table (%s): pass it with --ngram-table FILE", NAME(0, ARCH_T_PLE_TABLE));
+        return 0;
     }
     want(&c, NAME(0, ARCH_T_PLE_TABLE), 2, p->q4.ple_row, 0, 0, (const uint32_t[]){T_IQ4_NL, T_Q8_0, T_BF16, 0xffffffffu}, g->n_parts > 1 ? 1 : 0, 3); // a one-file model has it inside
     if (!c.err[0]) {

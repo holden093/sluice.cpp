@@ -1,4 +1,5 @@
 #include "gguf.h"
+#include "sluice_fmt.h"
 #include "util.h"
 
 #include <fcntl.h>
@@ -28,6 +29,10 @@ size_t gguf_row_bytes(uint32_t type, int64_t n) {
         case T_IQ2_S:  return (size_t)(n / 256) * 82;
         case T_IQ3_XXS: return (size_t)(n / 256) * 98;
         case T_MXFP4:  return (size_t)(n / 32) * 17;
+        case T_XE2_Q8: return (size_t)(n / 32) * 34;
+        case T_XE2_Q4: return (size_t)(n / 32) * 18;
+        case T_XE2_Q3: return (size_t)(n / 32) * 14;
+        case T_XE2_Q2: return (size_t)(n / 32) * 10;
     }
     die("unsupported tensor type %u", type);
 }
@@ -64,6 +69,15 @@ static gguf *open_one(const char *path) {
     if (fd < 0) die_errno("open %s", path);
     struct stat st;
     if (fstat(fd, &st)) die_errno("fstat");
+
+    if (st.st_size >= 4) {
+        uint8_t magic[4];
+        read_full(fd, magic, 4, 0);
+        if (memcmp(magic, SLCE_MAGIC, 4) == 0) {
+            close(fd);
+            return sluice_open_one(path);
+        }
+    }
 
     size_t window = (uint64_t)st.st_size < HEADER_WINDOW ? (size_t)st.st_size : HEADER_WINDOW;
     uint8_t *buf = xmalloc(window + 1);
@@ -274,7 +288,16 @@ gguf *gguf_open_with(const char *path, const char *table) {
             gguf_tensor *own = NULL;
             for (int j = 0; j < g->n_tensors && !own; j++)
                 if (!strcmp(g->tensors[j].name, tab->tensors[i].name)) own = &g->tensors[j];
-            if (!own) die("the n-gram table %s does not match the model %s: it holds %s, which the model does not have", table, path, tab->tensors[i].name);
+            if (!own) {
+                if (!g->is_sluice)
+                    die("the n-gram table %s does not match the model %s: it holds %s, which the model does not have", table, path, tab->tensors[i].name);
+                // .sluice files omit the external n-gram table; append it as part 1.
+                g->tensors = grow_(g->tensors, (size_t)(g->n_tensors + 1) * sizeof *g->tensors);
+                gguf_tensor t = tab->tensors[i];
+                t.part = 1;
+                g->tensors[g->n_tensors++] = t;
+                continue;
+            }
             const char *name = own->name;
             *own = tab->tensors[i];
             free((void *)own->name);
@@ -346,10 +369,12 @@ gguf *gguf_open_with(const char *path, const char *table) {
 gguf *gguf_open(const char *path) { return gguf_open_with(path, NULL); }
 
 void gguf_close(gguf *g) {
-    for (int i = 0; i < g->n_parts; i++) free(g->part_path[i]);
+    if (g->part_path)
+        for (int i = 0; i < g->n_parts; i++) free(g->part_path[i]);
     free(g->part_path);
     free(g->part_size);
     free(g->table);
+    free(g->hotlist_counts);
     for (int i = 0; i < g->n_kv; i++) free((void *)g->kv[i].key);
     for (int i = 0; i < g->n_tensors; i++) free((void *)g->tensors[i].name);
     free(g->kv);
@@ -408,6 +433,12 @@ void gguf_string_array(const gguf_kv *kv, const uint8_t **out) {
 }
 
 uint64_t gguf_identity(const gguf *g) {
+    if (g->has_sha256) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (int i = 0; i < 32; i++) h = (h ^ g->payload_sha256[i]) * 0x100000001b3ull;
+        if (g->table) h = (h ^ g->table_hash) * 0x100000001b3ull;
+        return h ? h : 1;
+    }
     uint64_t h = 0xcbf29ce484222325ull ^ g->file_size;
     for (size_t i = 0; i < g->header_size; i++) h = (h ^ g->header[i]) * 0x100000001b3ull;
     if (g->table) h = (h ^ g->table_hash) * 0x100000001b3ull; // another table gives other states: a prompt cache made without it must not be reused
