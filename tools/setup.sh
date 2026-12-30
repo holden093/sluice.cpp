@@ -44,7 +44,7 @@ plain_both=(bubblewrap)                        # the sandbox of sluice-agent
 plain_build=(cmake make gcc g++ git python3)   # git and python3: the tests, tools/package.sh and tools/sycl/kernel_compare.py
 icpx_root=/opt/intel/oneapi/compiler/$oneapi
 changes_kernels=(intel-oneapi-dpcpp-cpp-$oneapi intel-ocloc libigc2) # a new version of one of these can make other GPU kernels
-programs=(sluice sluice-server sluice-agent)
+programs=(sluice-server sluice-agent sluice-cli sluice-download)
 
 usage() {
     cat << EOF

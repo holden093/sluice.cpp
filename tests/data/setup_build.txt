@@ -13,6 +13,7 @@ sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y intel-oneapi-compiler
 cd @SOURCE@
 env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$HOME" LC_ALL=C cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSLUICE_SYCL_TARGET=intel_gpu_lnl_m -DCMAKE_CXX_COMPILER=/opt/intel/oneapi/compiler/2026.2/bin/icpx
 cmake --build build -j4
-build/sluice --version
 build/sluice-server --version
 build/sluice-agent --version
+build/sluice-cli --version
+build/sluice-download --version

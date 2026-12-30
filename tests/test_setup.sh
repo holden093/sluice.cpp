@@ -96,7 +96,7 @@ guard() {
 # $BUILDS set may make it and must leave the three programs in it.
 places=(home tmp elsewhere roots no-marker foreign ours links "a tree")
 state() { (cd "$work" && find "${places[@]}" -type f -printf 'f %m %p\n' -exec cksum {} + -o -printf '%y %m %p -> %l\n' 2> /dev/null | LC_ALL=C sort); }
-but_the_build() { grep -vE ' a tree/build(/sluice(-server|-agent)?)?( -> .*)?$' "$1"; }
+but_the_build() { grep -vE ' a tree/build(/sluice(-server|-agent|-cli|-download)?)?( -> .*)?$' "$1"; }
 starts=0
 start_script() { # WHAT PATH COMMAND...: COMMAND with a time limit and the standard input $STDIN (default: empty); sets rc, writes $work/out and $work/err
     local what=$1 path=$2 p ok=1
@@ -111,7 +111,7 @@ start_script() { # WHAT PATH COMMAND...: COMMAND with a time limit and the stand
     starts=$((starts + 1))
     state > "$work/state.after"
     if [ -n "$BUILDS" ]; then
-        for p in sluice sluice-server sluice-agent; do [ -x "$work/a tree/build/$p" ] || ok=0; done
+        for p in sluice-server sluice-agent sluice-cli sluice-download; do [ -x "$work/a tree/build/$p" ] || ok=0; done
         diff <(but_the_build "$work/state.before") <(but_the_build "$work/state.after") > "$work/state.diff" || ok=0
     else
         diff "$work/state.before" "$work/state.after" > "$work/state.diff" || ok=0
@@ -367,7 +367,7 @@ cat > "$work/fake/cmake" << 'EOF'
 #!/bin/bash
 echo "cmake $*" >> "$CALLS"
 [ "$1" = --build ] || exit 97
-for p in sluice sluice-server sluice-agent; do
+for p in sluice-server sluice-agent sluice-cli sluice-download; do
     printf '#!/bin/bash\necho "$0 $*" >> "$CALLS"\necho "${0##*/} 0.0.1"\n' > "$2/$p"
     [ "$p" != "$BROKEN" ] || echo "exit 1" >> "$2/$p"
     chmod +x "$2/$p"
@@ -514,7 +514,7 @@ for route in build runtime; do
     ! grep -q ': missing' "$work/err"
     check "route $route: and none is called missing" $?
     says "route $route: the report names the packages that are not installed" "  libze1 1.34.0-1~26.04~ppa1: not installed" "  intel-ocloc 26.40.40196.15-1~26.04~ppa1: not installed (route build only)"
-    [ $route = runtime ] || says "the last message names the programs and the next step" "The programs are in $tree/build: sluice sluice-server sluice-agent" docs/models/supported-files.md "First run" \
+    [ $route = runtime ] || says "the last message names the programs and the next step" "The programs are in $tree/build: sluice-server sluice-agent sluice-cli sluice-download" docs/models/supported-files.md "First run" \
         "On a fresh system this is a download of about 1 GB."
 done
 ! grep -qE '1 GB|note: --allow-newer' "$work/err"
