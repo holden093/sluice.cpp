@@ -6,6 +6,7 @@
 // finished: at this file's compile in an ahead-of-time build, at the link in a JIT build, so both get them (the quantization
 // scales use float division, which must equal the CPU's bit for bit). -fp-model=precise is required at the compile.
 #include "sycl_kernels.h"
+#include "kernels_xe2.h"
 #include "sycl_dev.hpp"
 #include "sycl_mem.h"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -2126,11 +2127,12 @@ static void iq3s_permute(uint8_t *data, size_t rows, uint32_t n_in, bool pack) {
 }
 void sk_iq3s_repack(uint8_t *data, size_t rows, uint32_t n_in) { iq3s_permute(data, rows, n_in, true); }
 void sk_iq3s_unpack(uint8_t *data, size_t rows, uint32_t n_in) { iq3s_permute(data, rows, n_in, false); }
-void sk_experts_allow_mv(int on) { g_experts_mv = on != 0; }
+void sk_experts_allow_mv(int on) { g_experts_mv = on != 0; sk_xe2_experts_allow_mv(on); }
 
 void sk_mm_reset_scratch(void) {
     Q().wait();
     sk_bf16_own_reset();
+    sk_xe2_reset_scratch();
     for (Scratch *sc : {&g_bp, &g_dp, &g_ap, &g_wd, &g_lo, &g_hi, &g_xs, &g_wm}) {
         if (sc->p) sycl::free(sc->p, Q()), sk_guard_forget();
         *sc = Scratch();
@@ -2138,7 +2140,7 @@ void sk_mm_reset_scratch(void) {
 }
 
 size_t sk_mm_scratch_bytes(void) {
-    size_t total = 0;
+    size_t total = sk_xe2_scratch_bytes();
     for (const Scratch *sc : {&g_bp, &g_dp, &g_ap, &g_wd, &g_lo, &g_hi, &g_xs, &g_wm}) total += sc->bytes;
     return total;
 }
@@ -2193,6 +2195,14 @@ int sk_mm_pick_dense(uint32_t type, int n, int n_in, int n_rows) {
 
 void sk_mm(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int n) {
     sk_enter("sk_mm");
+    if (gguf_is_xe2(type)) {
+        const uint8_t *base = static_cast<const uint8_t *>(w);
+        const uint64_t o1 = xe2_align_up((uint64_t)n_rows * xe2_plane_row_bytes(type, 0, n_in), 64);
+        const uint8_t *p1 = base + o1;
+        const uint8_t *p2 = type == T_XE2_Q3 ? p1 + xe2_align_up((uint64_t)n_rows * xe2_plane_row_bytes(type, 1, n_in), 64) : nullptr;
+        sk_xe2_mm(type, base, p1, p2, q, d, y, n_in, n_rows, n);
+        return;
+    }
     if (n == 1) {
         if (type == T_BF16) g_bf16_last = SK_MMPATH_MV;
         sk_mv(type, w, row_bytes, x, q, d, y, n_in, n_rows);
@@ -2252,6 +2262,11 @@ static int experts_pick(uint32_t type, const uint32_t *tiles, int n_tiles, size_
 void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx, const uint32_t *out_idx,
                    size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows, int y_stride) {
     sk_enter("sk_mm_experts");
+    if (gguf_is_xe2(type & ~SK_PLANAR)) {
+        sk_xe2_mm_experts(type & ~SK_PLANAR, table, tiles, n_tiles, in_idx, out_idx, q, d, y, n_in, n_rows, y_stride);
+        g_experts_last = sk_xe2_experts_last();
+        return;
+    }
     const uint32_t type_full = type;
     type &= ~SK_PLANAR;
     {
@@ -2269,6 +2284,11 @@ void sk_mm_experts(uint32_t type, const void *const *table, const uint32_t *tile
 void sk_mm_experts2(uint32_t type_a, uint32_t type_b, const void *const *table_a, const void *const *table_b, const uint32_t *tiles, int n_tiles, const uint32_t *in_idx,
                     const uint32_t *out_idx, size_t row_bytes_a, size_t row_bytes_b, const float *x, const int8_t *q, const float *d, float *y_a, float *y_b, int n_in, int n_rows, int y_stride) {
     sk_enter("sk_mm_experts2");
+    if (gguf_is_xe2(type_a & ~SK_PLANAR) || gguf_is_xe2(type_b & ~SK_PLANAR)) {
+        sk_xe2_mm_experts2(type_a & ~SK_PLANAR, type_b & ~SK_PLANAR, table_a, table_b, tiles, n_tiles, in_idx, out_idx, q, d, y_a, y_b, n_in, n_rows, y_stride);
+        g_experts_last = sk_xe2_experts_last();
+        return;
+    }
     const uint32_t full_a = type_a, full_b = type_b;
     if ((full_a & SK_PLANAR) != (full_b & SK_PLANAR)) die("sycl kernels: gate and up must both be planar or both not");
     type_a &= ~SK_PLANAR;
@@ -2353,6 +2373,14 @@ void sk_mv_variant(uint32_t type, int v, const void *w, size_t row_bytes, const 
 
 void sk_mv(uint32_t type, const void *w, size_t row_bytes, const float *x, const int8_t *q, const float *d, float *y, int n_in, int n_rows) {
     sk_enter("sk_mv");
+    if (gguf_is_xe2(type)) {
+        const uint8_t *base = static_cast<const uint8_t *>(w);
+        const uint64_t o1 = xe2_align_up((uint64_t)n_rows * xe2_plane_row_bytes(type, 0, n_in), 64);
+        const uint8_t *p1 = base + o1;
+        const uint8_t *p2 = type == T_XE2_Q3 ? p1 + xe2_align_up((uint64_t)n_rows * xe2_plane_row_bytes(type, 1, n_in), 64) : nullptr;
+        sk_xe2_mv(type, base, p1, p2, q, d, y, n_in, n_rows);
+        return;
+    }
     sk_mv_variant(type, sk_mv_default(type), w, row_bytes, x, q, d, y, n_in, n_rows);
 }
 

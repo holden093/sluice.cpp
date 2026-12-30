@@ -26,6 +26,10 @@ namespace {
 
 inline sycl::queue &Q() { return sk_queue(); }
 
+static inline bool is_q80_wtype(uint32_t wtype) {
+    return wtype == T_Q8_0 || wtype == T_MXFP4 || gguf_is_xe2(wtype);
+}
+
 inline float bits_f(uint32_t u) { return sycl::bit_cast<float>(u); }
 
 // ---- exp ports -------------------------------------------------------------------------------------------------------------
@@ -1351,8 +1355,8 @@ void sk_rmsnorm(const sk_rms *p) {
 // Q8_K rows: 256 threads.
 int sk_rmsnorm_quant_pick(uint32_t wtype, const sk_rms *p, const int8_t *q, const float *d) {
     const RmsArgs a = rms_args(p);
-    if (wtype == T_Q8_0 && a.n == 128 && a.x_outer == 128 && !a.add && rms_can_vec(a) && aligned16(q) && aligned16(d)) return SK_RMSQ_ROW128;
-    if (wtype == T_Q8_0) return a.n <= 256 ? SK_RMSQ_WG16 : SK_RMSQ_WG256;
+    if (is_q80_wtype(wtype) && a.n == 128 && a.x_outer == 128 && !a.add && rms_can_vec(a) && aligned16(q) && aligned16(d)) return SK_RMSQ_ROW128;
+    if (is_q80_wtype(wtype)) return a.n <= 256 ? SK_RMSQ_WG16 : SK_RMSQ_WG256;
     return SK_RMSQ_WG256_K;
 }
 
@@ -1363,7 +1367,7 @@ void sk_rmsnorm_quant(uint32_t wtype, const sk_rms *p, int8_t *q, float *d) {
     RmsArgs a = rms_args(p);
     a.q = q;
     a.dq = d;
-    const int qk = wtype == T_Q8_0 ? 32 : 256;
+    const int qk = is_q80_wtype(wtype) ? 32 : 256;
     if (a.rows == 0) return;
     if (a.n % qk != 0 || a.n > 2048 || a.inner != 1 || a.y_outer != a.n) die("sycl kernels: rmsnorm_quant of rows of %u values (y_outer %u, inner %u)", a.n, a.y_outer, a.inner);
     const int kind = sk_rmsnorm_quant_pick(wtype, p, q, d);
@@ -1427,7 +1431,7 @@ void sk_ew_ssm(float *beta, const float *alpha, float *gamma, const float *dt, c
 
 void sk_ew_quant(int op, uint32_t wtype, const float *x, const float *b, int8_t *q, float *d, size_t n, int dd) {
     sk_enter("sk_ew_quant");
-    const int qk = wtype == T_Q8_0 ? 32 : 256;
+    const int qk = is_q80_wtype(wtype) ? 32 : 256;
     if (n % qk != 0 || (op != 0 && op != 1) || (op == 0 && dd <= 0)) die("sycl kernels: ew_quant op %d of %zu values", op, n);
     if (n) {
         sk_guard("x", x, n * 4);
@@ -1662,7 +1666,7 @@ void sk_hc_norm_one(const float *x, float *y, const float *w, int n, int hc, int
 }
 
 static void hc_quant_check(uint32_t wtype, int D) {
-    const int qk = wtype == T_Q8_0 ? 32 : 256;
+    const int qk = is_q80_wtype(wtype) ? 32 : 256;
     if (D % qk != 0 || D > 2048) die("sycl kernels: the hc norm with quantization takes rows of up to 2048 values in blocks of %d (%d)", qk, D);
 }
 
@@ -1676,7 +1680,7 @@ void sk_hc_norm_quant(uint32_t wtype, const float *x, float *y, const float *w, 
     sk_guard("q", q, 1);
     sk_guard("d", d, 1);
     rms_guard(a);
-    if (wtype == T_Q8_0) rms_wg<256, 1, true, 32, 0, 1>(a);
+    if (is_q80_wtype(wtype)) rms_wg<256, 1, true, 32, 0, 1>(a);
     else rms_wg<256, 1, true, 256, 0, 1>(a);
 }
 
@@ -1688,14 +1692,14 @@ void sk_hc_norm_quant_sc(uint32_t wtype, const float *x, const float *w, int n, 
     a.q = q;
     a.dq = d;
     a.sc = sc;
-    const int qk = wtype == T_Q8_0 ? 32 : 256;
+    const int qk = is_q80_wtype(wtype) ? 32 : 256;
     sk_guard("x", a.x, static_cast<size_t>(a.rows) * a.n * 4);
     sk_guard("w", a.w, static_cast<size_t>(a.hc) * a.n * 4);
     sk_guard("q", q, static_cast<size_t>(a.rows) * a.n);
     sk_guard("d", d, static_cast<size_t>(a.rows) * a.n / qk * 4);
     sk_guard("sc", sc, static_cast<size_t>(a.rows) * 4);
-    if (wtype == T_Q8_0 && aligned16(a.x) && D % 4 == 0) rms_wg<256, 4, true, 32, 0, 1, false>(a);
-    else if (wtype == T_Q8_0) rms_wg<256, 1, true, 32, 0, 1, false>(a);
+    if (is_q80_wtype(wtype) && aligned16(a.x) && D % 4 == 0) rms_wg<256, 4, true, 32, 0, 1, false>(a);
+    else if (is_q80_wtype(wtype)) rms_wg<256, 1, true, 32, 0, 1, false>(a);
     else rms_wg<256, 1, true, 256, 0, 1, false>(a);
 }
 
@@ -1721,7 +1725,7 @@ void sk_hc_combine_norm(uint32_t wtype, float *res, const float *block, const fl
     a.dq = d;
     if (wtype) sk_guard("q", q, 1), sk_guard("d", d, 1);
     rms_guard(a);
-    if (wtype == T_Q8_0) rms_wg<256, 1, true, 32, 0, 2>(a);
+    if (is_q80_wtype(wtype)) rms_wg<256, 1, true, 32, 0, 2>(a);
     else if (wtype) rms_wg<256, 1, true, 256, 0, 2>(a);
     else if (rms_can_vec(a) && aligned16(a.cb) && D % 4 == 0) rms_wg<128, 4, true, 0, 0, 2>(a);
     else rms_wg<256, 1, true, 0, 0, 2>(a);
@@ -1748,7 +1752,7 @@ void sk_hc_combine_norm_sc(uint32_t wtype, float *res, const float *block, const
     a.q = q;
     a.dq = d;
     a.sc = sc;
-    const int qk = wtype == T_Q8_0 ? 32 : 256;
+    const int qk = is_q80_wtype(wtype) ? 32 : 256;
     sk_guard("x", a.x, static_cast<size_t>(a.rows) * a.n * 4);
     sk_guard("w", a.w, static_cast<size_t>(a.hc) * a.n * 4);
     sk_guard("cb", a.cb, static_cast<size_t>(m) * D * 4);
@@ -1756,8 +1760,8 @@ void sk_hc_combine_norm_sc(uint32_t wtype, float *res, const float *block, const
     sk_guard("q", q, static_cast<size_t>(a.rows) * a.n);
     sk_guard("d", d, static_cast<size_t>(a.rows) * a.n / qk * 4);
     sk_guard("sc", sc, static_cast<size_t>(a.rows) * 4);
-    if (wtype == T_Q8_0 && aligned16(a.x) && aligned16(a.cb) && D % 4 == 0) rms_wg<256, 4, true, 32, 0, 2, false>(a);
-    else if (wtype == T_Q8_0) rms_wg<256, 1, true, 32, 0, 2, false>(a);
+    if (is_q80_wtype(wtype) && aligned16(a.x) && aligned16(a.cb) && D % 4 == 0) rms_wg<256, 4, true, 32, 0, 2, false>(a);
+    else if (is_q80_wtype(wtype)) rms_wg<256, 1, true, 32, 0, 2, false>(a);
     else rms_wg<256, 1, true, 256, 0, 2, false>(a);
 }
 
@@ -1955,7 +1959,7 @@ static void ew_quant_pack_run(const float *x, const float *b, int8_t *q, float *
 void sk_ew_quant_pack_launch(uint32_t wtype, const float *x, const float *b, int8_t *q, float *dq, uint32_t n_in, const uint32_t *tiles, uint32_t n_tiles, const uint32_t *in_idx, uint32_t *bp,
                              float *dp, int *xs) {
     if (n_in % 256 != 0 || n_tiles == 0) die("sycl kernels: ew_quant_pack of %u values, %u tiles", n_in, n_tiles);
-    if (wtype == T_Q8_0) ew_quant_pack_run<32, false>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
+    if (is_q80_wtype(wtype)) ew_quant_pack_run<32, false>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
     else if (wtype == T_Q4_K || wtype == T_Q5_K) ew_quant_pack_run<256, true>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
     else ew_quant_pack_run<256, false>(x, b, q, dq, n_in, tiles, n_tiles, in_idx, bp, dp, xs);
 }

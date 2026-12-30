@@ -165,7 +165,7 @@ target_compile_options(sluice_yyjson PRIVATE -w)
 target_include_directories(sluice_yyjson SYSTEM PUBLIC third_party/yyjson)
 
 if(SLUICE_SYCL)
-    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/kernels_lora.cpp src/sycl/lp_sparse.cpp src/sycl/kernels_steer.cpp src/sycl/kernels_nemochonk.cpp src/sycl/kernels_dsa.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
+    list(APPEND SLUICE_SOURCES src/sycl/sycl_mem.cpp src/sycl/kernels.cpp src/sycl/kernels_xe2.cpp src/sycl/kernels_misc.cpp src/sycl/kernels_attn.cpp src/sycl/kernels_moe_gen.cpp src/sycl/kernels_pack.cpp src/sycl/kernels_bf16.cpp src/sycl/kernels_lp.cpp src/sycl/kernels_lora.cpp src/sycl/lp_sparse.cpp src/sycl/kernels_steer.cpp src/sycl/kernels_nemochonk.cpp src/sycl/kernels_dsa.cpp src/sycl/sycl_guard.cpp src/sycl/gpu_sycl.cpp)
     # libumf and libhwloc (which libumf needs) are linked in, kept although no symbol of them is used: the SYCL loader dlopens its
     # Level Zero adapter, whose own RUNPATH does not reach the umf directory, and libumf's RUNPATH does not reach libhwloc, so
     # they are found only because the program has already loaded them through its RPATH. Without this, device discovery fails
@@ -212,6 +212,7 @@ if(SLUICE_SYCL)
     # gpu_sycl.cpp (the SYCL GPU backend) has host float code (1 / sqrtf(S)) that must equal gcc's: no fast-math.
     set_source_files_properties(src/sycl/gpu_sycl.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise")
     set_source_files_properties(src/sycl/kernels.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt;-Xspirv-translator;-spirv-ext=+SPV_KHR_integer_dot_product")
+    set_source_files_properties(src/sycl/kernels_xe2.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt;-Xspirv-translator;-spirv-ext=+SPV_KHR_integer_dot_product")
     set_source_files_properties(src/sycl/kernels_misc.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_bf16.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
     set_source_files_properties(src/sycl/kernels_lp.cpp PROPERTIES COMPILE_OPTIONS "-fsycl;${SYCL_AOT};-fp-model=precise;-foffload-fp32-prec-div;-foffload-fp32-prec-sqrt")
@@ -584,6 +585,8 @@ if(SLUICE_SYCL)
         target_link_libraries(test_sycl_kernels PRIVATE sluicecore)
         add_test(NAME sycl_kernels COMMAND test_sycl_kernels ${SLUICE_TEST_MODEL})
         set_tests_properties(sycl_kernels PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME sycl_xe2 COMMAND test_sycl_kernels --xe2-only)
+        set_tests_properties(sycl_xe2 PROPERTIES SKIP_RETURN_CODE 77)
         # Y4: the SYCL forward pass against the CPU path, rollback fallback and the deferred piece frees inside a GPU decode.
         add_executable(test_sycl_gpu tests/test_sycl_gpu.cpp)
         target_compile_options(test_sycl_gpu PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)

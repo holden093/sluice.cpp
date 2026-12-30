@@ -44,6 +44,7 @@ EXEMPT = [
     ("src/sycl/gpu_stub.c", "sycl", "the GPU backend of a CPU-only build (CMakeLists.txt adds it only with SLUICE_SYCL=OFF); that build compiles and checks it"),
     ("src/sycl/gpu_sycl.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels.cpp", "cpu", SYCL_UNIT),
+    ("src/sycl/kernels_xe2.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels_attn.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels_bf16.cpp", "cpu", SYCL_UNIT),
     ("src/sycl/kernels_misc.cpp", "cpu", SYCL_UNIT),

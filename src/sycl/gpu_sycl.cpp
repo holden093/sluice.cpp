@@ -25,6 +25,7 @@
 extern "C" {
 #include "lp_sparse.h"
 #include "kernels_lp.h"
+#include "kernels_xe2.h"
 #include "kernels_steer.h"
 #include "kernels_lora.h"
 #include "gpu.h"
@@ -262,7 +263,7 @@ static void q4_stage_hook(void *ctx, const char *name) { q4_prof_mark((gpu *)ctx
 
 // The input format of a weight type (Q4.9b): the pairing of quant_input in src/quant.c. Q8_0 and MXFP4 weights read Q8_0 input (32-value blocks), the K-quants and IQ types read Q8_K (256-value blocks),
 // BF16 and F32 weights read the float input (the BF16 kernels round it as the CPU does).
-int in_format(uint32_t wtype) { return wtype == T_F32 || wtype == T_BF16 ? GPU_IN_FLOAT : (wtype == T_Q8_0 || wtype == T_MXFP4) ? GPU_IN_Q8_0 : GPU_IN_Q8_K; }
+int in_format(uint32_t wtype) { return wtype == T_F32 || wtype == T_BF16 ? GPU_IN_FLOAT : (wtype == T_Q8_0 || wtype == T_MXFP4 || gguf_is_xe2(wtype)) ? GPU_IN_Q8_0 : GPU_IN_Q8_K; }
 unsigned fmt_bit(int fmt) { return 1u << fmt; }
 
 // The formats the matrices of one input need (bit per GPU_IN_*); matrices a layer kind does not have (no tensor) count for nothing.
@@ -313,7 +314,14 @@ void mm_raw(uint32_t type, const void *w, size_t row_bytes, const In &in, float 
     }
     sk_mm(type, w, row_bytes, x, q, d, y, n_in, n_rows, n);
 }
-void mm(const matrix *w, const In &in, float *y, int n) { mm_raw(w->t->type, w->data, gguf_row_bytes(w->t->type, w->n_in), in, y, w->n_in, w->n_out, n); }
+void mm(const matrix *w, const In &in, float *y, int n) {
+    if (gguf_is_xe2(w->t->type)) {
+        if (in.q8 == nullptr) die("gpu: a matrix of weight type %u has no Q8_0 input", w->t->type);
+        sk_xe2_mm(w->t->type, w->plane[0], w->plane[1], w->plane[2], in.q8, in.d8, y, w->n_in, w->n_out, n);
+        return;
+    }
+    mm_raw(w->t->type, w->data, gguf_row_bytes(w->t->type, w->n_in), in, y, w->n_in, w->n_out, n);
+}
 
 // Q4.10k-d hook G1: SLUICE_PACK_ONCE=1 packs each BF16 block input once and runs the fused / batched kernels of sycl_pack.h (off by default: the laptop enables it after timing).
 bool pack_once() {
@@ -530,6 +538,10 @@ void experts_gate_up(gpu *g, int il, int n_tiles) {
     const model *m = g->m;
     const layer *l = &m->layers[il];
     Acts *a = &g->a;
+    if (gguf_is_xe2(l->type_gate) || gguf_is_xe2(l->type_up)) {
+        sk_xe2_mm_experts2(l->type_gate, l->type_up, a->tab_gate, a->tab_up, a->tiles, n_tiles, a->mem_tok, a->mem_row, a->qx, a->qxd, a->gate, a->up, m->n_embd, m->n_ff, m->n_ff);
+        return;
+    }
     const uint32_t pl = g->planar[il] ? SK_PLANAR : 0;
     if (!pl && l->type_gate == l->type_up && use_generic(g, l->type_gate, n_tiles, m->n_embd)) { // gate and up in one launch
         if (l->row_gate == l->row_up)
@@ -547,6 +559,10 @@ void experts_gate_up(gpu *g, int il, int n_tiles) {
 void experts_down(gpu *g, const layer *l, int n_tiles) {
     const model *m = g->m;
     Acts *a = &g->a;
+    if (gguf_is_xe2(l->type_down)) {
+        sk_xe2_mm_experts(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, a->qhid, a->qhidd, a->down, m->n_ff, m->n_embd, m->n_embd);
+        return;
+    }
     if (!(l->type_down & SK_PLANAR) && use_generic(g, l->type_down, n_tiles, m->n_ff)) {
         sk_mm_experts_gen(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, a->qhid, a->qhidd, a->down, m->n_ff, m->n_embd, m->n_embd);
         return;
@@ -680,16 +696,17 @@ size_t act_layout(const model *m, int FS, size_t off[96]) { // Q4.9f-c-draft hoo
 // The weight types the SYCL matrix kernels read (all 15 supported types: F32, BF16, Q8_0, K-quants, IQ types, MXFP4).
 bool type_ok(uint32_t type) {
     return type == T_F32 || type == T_Q8_0 || type == T_IQ3_S || type == T_IQ4_XS || type == T_Q6_K || type == T_Q4_K || type == T_Q5_K || type == T_BF16 ||
-           type == T_IQ3_XXS || type == T_IQ2_XXS || type == T_IQ2_XS || type == T_IQ2_S || type == T_IQ1_M || type == T_IQ1_S || type == T_MXFP4;
+           type == T_IQ3_XXS || type == T_IQ2_XXS || type == T_IQ2_XS || type == T_IQ2_S || type == T_IQ1_M || type == T_IQ1_S || type == T_MXFP4 || gguf_is_xe2(type);
 }
 // The routed experts run on kernels whose input is Q8_K (the gate and up share one quantization, the down reads the quantized hidden): IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K and the low-bit types (lowiq_type).
 // For 2-part non-gated MoE (gate == UINT32_MAX, NemoChonk — note T_F32 is 0!), up and down may be any type supported by type_ok (including MXFP4, Q8_0, BF16, F32).
-// For 3-part gated MoE (gate != UINT32_MAX, Qwen3.5/Qwen4), Q8_0, BF16, F32 and F16 experts stay refused and gate and up must be one type.
+// For 3-part gated MoE (gate != UINT32_MAX, Qwen3.5/Qwen4), XE2_* experts (including mixed XE2_Q2+XE2_Q3) run on Q8_0 kernels; GGUF Q8_0, BF16, F32 and F16 experts stay refused and GGUF gate and up must be one type.
 const char *expert_refusal(uint32_t gate, uint32_t up, uint32_t down) {
     if (gate == UINT32_MAX) {
         if (!type_ok(up) || !type_ok(down)) return "the GPU runs 2-part routed experts of supported SYCL types only (not F16 or IQ4_NL)";
         return nullptr;
     }
+    if (gguf_is_xe2(gate) && gguf_is_xe2(up) && gguf_is_xe2(down)) return nullptr;
     auto ok = [](uint32_t t) { return t == T_IQ3_S || t == T_IQ4_XS || t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || lowiq_type(t); };
     if (!ok(gate) || !ok(up) || !ok(down)) return "the GPU runs routed experts of the types IQ3_S, IQ3_XXS, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, IQ1_S, Q4_K, Q5_K and Q6_K only (not Q8_0, BF16, F32 or F16)";
     if (gate != up) return "the GPU needs the gate and up of a routed expert in one type";
@@ -858,7 +875,7 @@ void q4_hc_mix(const Q4Run &r, const float *norm_w, const matrix *down, const ma
         q4_tap(r, "hc_norm", a->xn, n, hc * D);
         if (fd != GPU_IN_FLOAT) quant_fmt(fd, a->xn, n, hc * D, a->xq, a->xqd);
     } else if (fd != GPU_IN_FLOAT && !q4_tapped(r, "hc_norm")) {
-        if (!r.tap && down->t->type == T_Q8_0 && n >= 64) {
+        if (!r.tap && fd == GPU_IN_Q8_0 && n >= 64) {
             sk_hc_norm_quant_sc(down->t->type, x, norm_w, n, hc, D, m->rms_eps, a->xq, a->xqd, a->hc_sc);
             xn_in_res = true;
         } else {
@@ -1068,7 +1085,7 @@ void q4_moe(const Q4Run &r, int si, const float *x, float *out) {
     }
     experts_gate_up(g, r.il, n_tiles);
     q4_prof_part(g, "moe_experts.gate_up");
-    if (pack_once() && !g->generic_experts && !q4_tapped(r, "ffn_hidden") && in_format(l->type_down) != GPU_IN_FLOAT) { // Q4.10k-d hook G3: silu * up, its quantization and the matrix unit's packed form in one launch
+    if (pack_once() && !g->generic_experts && !gguf_is_xe2(l->type_down) && !q4_tapped(r, "ffn_hidden") && in_format(l->type_down) != GPU_IN_FLOAT) { // Q4.10k-d hook G3: silu * up, its quantization and the matrix unit's packed form in one launch
         const int packed = sk_ew_quant_pack(l->type_down, a->gate, a->up, a->tiles, n_tiles, a->mem_row, a->qhid, a->qhidd, F, l->row_down, D, (size_t)n * R);
         q4_prof_part(g, "moe_experts.silu_quant_pack");
         if (packed) sk_mm_experts_pk(l->type_down, a->tab_down, a->tiles, n_tiles, a->mem_row, a->mem_row, l->row_down, a->qhid, a->qhidd, a->down, F, D, D);
@@ -1228,7 +1245,7 @@ int q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_f
     bool ffn_normed = false, ffn_xn_res = false;
     if (r.fuse && !q4_tapped(r, "hc_combine") && !q4_tapped(r, "hc_norm")) {
         // the attention's combine and the FFN mixer's norm (and its quantization) in one kernel; the rows before the crop are combined only
-        if (!r.tap && l->hc_ffn_down.t->type == T_Q8_0 && rf.n >= 64) {
+        if (!r.tap && ffd == GPU_IN_Q8_0 && rf.n >= 64) {
             sk_hc_combine_norm_sc(l->hc_ffn_down.t->type, a->res, a->blk, a->inject, l->hc_ffn_norm, n, crop, hc, D, m->rms_eps, a->xq, a->xqd, a->hc_sc);
             ffn_xn_res = true;
         } else {
@@ -1252,7 +1269,7 @@ int q4_layer_run(gpu *g, int il, int si, int n, int pos0, int crop, gpu_q4_tap_f
     if (next && !steer_here && r.fuse && !q4_tapped(r, "l_last") && !q4_tapped(r, "hc_norm")) {
         // across the layers: the combine and the next layer's attention norm (crop is 0 here: the layer is not the last)
         const int fnd = in_format(next->hc_attn_down.t->type);
-        if (!r.tap && next->hc_attn_down.t->type == T_Q8_0 && rf.n >= 64) {
+        if (!r.tap && fnd == GPU_IN_Q8_0 && rf.n >= 64) {
             sk_hc_combine_norm_sc(next->hc_attn_down.t->type, res_f, a->blk, a->inject, next->hc_attn_norm, rf.n, 0, hc, D, m->rms_eps, a->xq, a->xqd, a->hc_sc);
             q4_prof_end(g, "hc_mix", "hc_mix.combine_norm");
             return 2;
@@ -1451,7 +1468,10 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
         if (rows == a->pemb2) std::swap(a->pemb, a->pemb2); // the kernels of q4_ple_gpu read a->pemb; the next ahead job writes a->pemb2
     }
     // the embedding rows (CPU decode, as the decode loop does), repeated on the streams
-    gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
+    if (gguf_is_xe2(m->embd_type))
+        for (int t = 0; t < n; t++) model_read_embed_row(m, tokens[t], a->cur + (size_t)t * (size_t)D);
+    else
+        gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
     for (int t = 0; t < n; t++)
         for (int s = 0; s < hc; s++) memcpy(a->res + (size_t)t * row + (size_t)s * (size_t)D, a->cur + (size_t)t * (size_t)D, (size_t)D * sizeof(float));
     q4_prof_mark(g, "batch_setup");
@@ -2226,7 +2246,10 @@ static void decode_rows_impl(model *m, const int *tokens, int n, int n_output) {
         m->kv_tokens[pos0 + t] = tokens[t];
         model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
     }
-    gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
+    if (gguf_is_xe2(m->embd_type))
+        for (int t = 0; t < n; t++) model_read_embed_row(m, tokens[t], a->cur + (size_t)t * (size_t)D);
+    else
+        gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
     const double t_embed = now_sec();
     m->t.embed += t_embed - t0;
 

@@ -26,9 +26,11 @@ extern "C" {
 #include "gguf.h"
 #include "model_impl.h"
 #include "quant.h"
+#include "quant_xe2.h"
 #include "util.h"
 }
 #include "sycl/sycl_kernels.h"
+#include "sycl/kernels_xe2.h"
 #include "sycl/sycl_mem.h"
 #include "sycl/sycl_pack.h"
 #include "lowiq_shapes.h" // Q4.12k-b1 round 3: the check_lowiq shapes and their rule
@@ -3381,9 +3383,253 @@ static bool check_mm_pick() {
     return ok;
 }
 
+// ---- XE2_* (XE2_Q8/Q4/Q3/Q2) standalone SYCL checks: bit-exact Q8_0 input quant, <= 1e-5 vs CPU on real Qwen4 shapes
+// (including 8192 x 260 non-multiple-of-8 tail), bit-exact batch invariance across n = 1..63, split-row sub-matrix offset check,
+// mv_experts vs mm_expert bit-exactness, fused same-type sk_xe2_mm_experts2, and mixed-type XE2_Q2+XE2_Q3 sk_xe2_mm_experts2.
+static void fill_xe2_planes(uint32_t type, int n_in, int n_rows, unsigned seed, uint8_t **out_buf,
+                            const uint8_t **p0, const uint8_t **p1, const uint8_t **p2,
+                            size_t *rp0, size_t *rp1, size_t *rp2, bool include_neg_zero_scale) {
+    *rp0 = xe2_plane_row_bytes(type, 0, n_in);
+    *rp1 = xe2_plane_row_bytes(type, 1, n_in);
+    *rp2 = xe2_plane_row_bytes(type, 2, n_in);
+    const size_t o1 = (size_t)xe2_align_up((uint64_t)n_rows * (*rp0), 64);
+    const size_t o2 = o1 + (size_t)xe2_align_up((uint64_t)n_rows * (*rp1), 64);
+    const size_t total = (*rp2 ? o2 + (size_t)n_rows * (*rp2) : o1 + (size_t)n_rows * (*rp1));
+    uint8_t *buf = (uint8_t *)sy_alloc_shared(total ? total : 64);
+    if (!buf) die("xe2 check: sy_alloc_shared(%zu) failed: %s", total, sy_error());
+    memset(buf, 0, total);
+    uint8_t *b0 = buf, *b1 = buf + o1, *b2 = (*rp2 ? buf + o2 : nullptr);
+    for (size_t i = 0; i < (size_t)n_rows * (*rp0); i++) b0[i] = (uint8_t)(rand_r(&seed) & 255u);
+    if (type == T_XE2_Q3) {
+        for (size_t i = 0; i < (size_t)n_rows * (*rp1); i++) b1[i] = (uint8_t)(rand_r(&seed) & 255u);
+    }
+    uint8_t *dp = (type == T_XE2_Q3) ? b2 : b1;
+    const int subs = n_in / 32;
+    for (int r = 0; r < n_rows; r++) {
+        for (int sb = 0; sb < subs; sb++) {
+            uint16_t h;
+            if (include_neg_zero_scale && r == 0 && sb == 0) h = 0x8000u; // -0.0 FP16 scale
+            else if (include_neg_zero_scale && r == 0 && sb == 1) h = 0x0000u; // +0.0 FP16 scale
+            else h = _cvtss_sh((float)(rand_r(&seed) % 400 + 1) * 1e-4f, _MM_FROUND_TO_NEAREST_INT);
+            memcpy(dp + ((size_t)r * (size_t)subs + (size_t)sb) * 2, &h, 2);
+        }
+    }
+    if (include_neg_zero_scale && n_rows > 0) memset(b0, 0, *rp0); // exercises u == 0 for Q4/Q3/Q2
+    *out_buf = buf;
+    *p0 = b0; *p1 = b1; *p2 = b2;
+}
+
+static int check_xe2_standalone() {
+    int ok = 1;
+    const uint32_t types[4] = {T_XE2_Q8, T_XE2_Q4, T_XE2_Q3, T_XE2_Q2};
+    const char *tnames[4] = {"XE2_Q8", "XE2_Q4", "XE2_Q3", "XE2_Q2"};
+
+    // 1. Bit-exact Q8_0 input quantizer vs CPU
+    {
+        const int n_tok = 8, n_in = 2048, subs = n_in / 32;
+        float *x = (float *)sy_alloc_shared((size_t)n_tok * n_in * 4);
+        int8_t *q = (int8_t *)sy_alloc_shared((size_t)n_tok * n_in);
+        float *d = (float *)sy_alloc_shared((size_t)n_tok * subs * 4);
+        fill_inputs(x, n_tok, n_in, 12345u);
+        x[0] = -0.0f; x[1] = 0.0f; x[2] = 1e-7f; x[3] = -1e-7f;
+        sk_quant_q8_0(x, q, d, n_tok * n_in);
+        sk_wait();
+        const size_t qb = quant_input_bytes(T_XE2_Q8, n_in);
+        std::vector<uint8_t> cq(qb * (size_t)n_tok);
+        long bad = 0;
+        for (int t = 0; t < n_tok; t++) {
+            quant_input(T_XE2_Q8, x + (size_t)t * n_in, cq.data() + (size_t)t * qb, n_in);
+            for (int sb = 0; sb < subs; sb++) {
+                uint16_t dh; memcpy(&dh, cq.data() + (size_t)t * qb + (size_t)sb * 34, 2);
+                const float df = _cvtsh_ss(dh);
+                if (memcmp(&df, &d[(size_t)t * subs + sb], 4) != 0) bad++;
+                if (memcmp(cq.data() + (size_t)t * qb + (size_t)sb * 34 + 2, q + (size_t)t * n_in + (size_t)sb * 32, 32) != 0) bad++;
+            }
+        }
+        fprintf(stderr, "%-48s diffs=%ld  %s\n", "xe2 Q8_0 input quant bit-exact vs CPU", bad, bad ? "FAIL" : "ok");
+        ok &= bad == 0;
+        sy_free(x); sy_free(q); sy_free(d);
+    }
+
+    // 2. Dense real Qwen4 shapes: mv/mvn bit-exact 1..63, mm <= 1e-5 vs CPU, split-row offset check
+    const struct { int n_in, n_rows; } shapes[] = {{2048, 256}, {8192, 260}, {256, 512}, {2048, 32}};
+    for (int ti = 0; ti < 4; ti++) {
+        const uint32_t t = types[ti];
+        for (const auto &sh : shapes) {
+            uint8_t *wbuf = nullptr;
+            const uint8_t *p0, *p1, *p2;
+            size_t rp0, rp1, rp2;
+            fill_xe2_planes(t, sh.n_in, sh.n_rows, (unsigned)(t * 101 + sh.n_in + sh.n_rows), &wbuf, &p0, &p1, &p2, &rp0, &rp1, &rp2, true);
+            const int max_n = 128;
+            const int subs = sh.n_in / 32;
+            float *x = (float *)sy_alloc_shared((size_t)max_n * sh.n_in * 4);
+            int8_t *q = (int8_t *)sy_alloc_shared((size_t)max_n * sh.n_in);
+            float *d = (float *)sy_alloc_shared((size_t)max_n * subs * 4);
+            float *y = (float *)sy_alloc_shared((size_t)max_n * sh.n_rows * 4);
+            float *y1 = (float *)sy_alloc_shared((size_t)max_n * sh.n_rows * 4);
+            fill_inputs(x, max_n, sh.n_in, (unsigned)(t * 17 + sh.n_rows));
+            sk_quant_q8_0(x, q, d, max_n * sh.n_in);
+            sk_wait();
+            const size_t qb = quant_input_bytes(t, sh.n_in);
+            std::vector<uint8_t> cq(qb * (size_t)max_n);
+            for (int k = 0; k < max_n; k++) quant_input(t, x + (size_t)k * sh.n_in, cq.data() + (size_t)k * qb, sh.n_in);
+
+            // Bit-exact batch invariance across 1..63
+            for (int k = 0; k < 63; k++)
+                sk_xe2_mv(t, p0, p1, p2, q + (size_t)k * sh.n_in, d + (size_t)k * subs, y1 + (size_t)k * sh.n_rows, sh.n_in, sh.n_rows);
+            sk_wait();
+            for (int n : {2, 3, 7, 17, 32, 63}) {
+                for (size_t i = 0; i < (size_t)n * sh.n_rows; i++) y[i] = NAN;
+                sk_xe2_mm(t, p0, p1, p2, q, d, y, sh.n_in, sh.n_rows, n);
+                sk_wait();
+                const long bad = bits_differ(y, y1, (size_t)n * sh.n_rows);
+                if (bad) {
+                    fprintf(stderr, "xe2 %s %dx%d inv n=%d: %ld bits differ  FAIL\n", tnames[ti], sh.n_rows, sh.n_in, n, bad);
+                    ok = 0;
+                }
+            }
+            // Accuracy <= 1e-5 vs CPU at n = 1, 7, 64, 97, 128
+            for (int n : {1, 7, 64, 97, 128}) {
+                for (size_t i = 0; i < (size_t)n * sh.n_rows; i++) y[i] = NAN;
+                sk_xe2_mm(t, p0, p1, p2, q, d, y, sh.n_in, sh.n_rows, n);
+                sk_wait();
+                double max_abs = 0.0, max_ref = 0.0;
+                for (int k = 0; k < n; k++) {
+                    if (n > 16 && k >= 8 && k < n - 8 && k != n / 2) continue;
+                    const uint8_t *cqk = cq.data() + (size_t)k * qb;
+                    for (int r = 0; r < sh.n_rows; r++) {
+                        const double ref = (double)xe2_dot(t, sh.n_in, p0 + (size_t)r * rp0, p1 + (size_t)r * rp1, p2 ? p2 + (size_t)r * rp2 : nullptr, cqk);
+                        const double got = (double)y[(size_t)k * sh.n_rows + r];
+                        if (std::isnan(got)) max_abs = INFINITY;
+                        max_abs = std::max(max_abs, fabs(got - ref));
+                        max_ref = std::max(max_ref, fabs(ref));
+                    }
+                }
+                const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
+                if (!(rel <= 1e-5)) {
+                    fprintf(stderr, "xe2 %s %dx%d n=%d: rel=%.3e (abs=%.3e ref=%.3e)  FAIL\n", tnames[ti], sh.n_rows, sh.n_in, n, rel, max_abs, max_ref);
+                    ok = 0;
+                }
+            }
+            // Split-row sub-matrix check on second half of rows
+            if (sh.n_rows >= 32) {
+                const int r0 = sh.n_rows / 2, sub_rows = sh.n_rows - r0;
+                sk_xe2_mm(t, p0 + (size_t)r0 * rp0, p1 + (size_t)r0 * rp1, p2 ? p2 + (size_t)r0 * rp2 : nullptr,
+                          q, d, y, sh.n_in, sub_rows, 64);
+                sk_wait();
+                double max_abs = 0.0, max_ref = 0.0;
+                for (int r = 0; r < sub_rows; r++) {
+                    const double ref = (double)xe2_dot(t, sh.n_in, p0 + (size_t)(r0 + r) * rp0, p1 + (size_t)(r0 + r) * rp1,
+                                                       p2 ? p2 + (size_t)(r0 + r) * rp2 : nullptr, cq.data());
+                    max_abs = std::max(max_abs, fabs((double)y[r] - ref));
+                    max_ref = std::max(max_ref, fabs(ref));
+                }
+                if (!(max_ref > 0.0 ? max_abs / max_ref <= 1e-5 : max_abs <= 1e-5)) {
+                    fprintf(stderr, "xe2 %s split %dx%d: FAIL\n", tnames[ti], sub_rows, sh.n_in);
+                    ok = 0;
+                }
+            }
+            fprintf(stderr, "%-48s ok\n", (std::string("xe2 dense ") + tnames[ti] + " " + std::to_string(sh.n_rows) + "x" + std::to_string(sh.n_in)).c_str());
+            sy_free(wbuf); sy_free(x); sy_free(q); sy_free(d); sy_free(y); sy_free(y1);
+        }
+    }
+
+    // 3. Routed experts: same-type mv_experts vs mm_expert bit-exact, <= 1e-5 vs CPU, fused experts2, and mixed XE2_Q2+XE2_Q3
+    const int E = 4, D = 2048, F = 512, subs = D / 32;
+    auto run_exp_case = [&](const char *label, uint32_t ta, uint32_t tb, const int cnt[4], bool expect_mv) {
+        std::vector<uint8_t *> bufa(E), bufb(E);
+        std::vector<const uint8_t *> a0(E), a1(E), a2(E), b0(E), b1(E), b2(E);
+        size_t ar0, ar1, ar2, br0, br1, br2;
+        for (int e = 0; e < E; e++) {
+            fill_xe2_planes(ta, D, F, (unsigned)(ta * 37 + e * 13 + 1), &bufa[e], &a0[e], &a1[e], &a2[e], &ar0, &ar1, &ar2, false);
+            fill_xe2_planes(tb, D, F, (unsigned)(tb * 53 + e * 19 + 7), &bufb[e], &b0[e], &b1[e], &b2[e], &br0, &br1, &br2, false);
+        }
+        int start[E + 1] = {0};
+        for (int e = 0; e < E; e++) start[e + 1] = start[e] + cnt[e];
+        const int total = start[E];
+        uint32_t *tiles = (uint32_t *)sy_alloc_shared(256 * 4 * sizeof(uint32_t));
+        uint32_t *in_idx = (uint32_t *)sy_alloc_shared((size_t)total * sizeof(uint32_t));
+        uint32_t *out_idx = (uint32_t *)sy_alloc_shared((size_t)total * sizeof(uint32_t));
+        const void **tab = (const void **)sy_alloc_shared((size_t)E * 2 * sizeof(void *));
+        for (int e = 0; e < E; e++) { tab[e] = bufa[e]; tab[E + e] = bufb[e]; }
+        for (int m = 0; m < total; m++) { in_idx[m] = (uint32_t)m; out_idx[m] = (uint32_t)((total - 1) - m); }
+        const uint32_t n_tiles = build_tiles(tiles, start, E, SK_TILE);
+
+        float *x = (float *)sy_alloc_shared((size_t)total * D * 4);
+        int8_t *q = (int8_t *)sy_alloc_shared((size_t)total * D);
+        float *d = (float *)sy_alloc_shared((size_t)total * subs * 4);
+        float *ya_mv = (float *)sy_alloc_shared((size_t)total * F * 4);
+        float *yb_mv = (float *)sy_alloc_shared((size_t)total * F * 4);
+        float *ya_mm = (float *)sy_alloc_shared((size_t)total * F * 4);
+        float *yb_mm = (float *)sy_alloc_shared((size_t)total * F * 4);
+        fill_inputs(x, total, D, 777u + ta + tb);
+        sk_quant_q8_0(x, q, d, total * D);
+        sk_wait();
+        for (size_t i = 0; i < (size_t)total * F; i++) ya_mv[i] = yb_mv[i] = ya_mm[i] = yb_mm[i] = NAN;
+
+        sk_xe2_experts_allow_mv(1);
+        sk_xe2_mm_experts2(ta, tb, tab, tab + E, tiles, (int)n_tiles, in_idx, out_idx, q, d, ya_mv, yb_mv, D, F, F);
+        const int last_mv = sk_xe2_experts_last();
+        sk_wait();
+
+        sk_xe2_experts_allow_mv(0);
+        sk_xe2_mm_experts2(ta, tb, tab, tab + E, tiles, (int)n_tiles, in_idx, out_idx, q, d, ya_mm, yb_mm, D, F, F);
+        const int last_mm = sk_xe2_experts_last();
+        sk_wait();
+        sk_xe2_experts_allow_mv(1);
+
+        const long bad_a = bits_differ(ya_mv, ya_mm, (size_t)total * F);
+        const long bad_b = bits_differ(yb_mv, yb_mm, (size_t)total * F);
+        if ((last_mv == SK_EXP_MV) != expect_mv || last_mm != SK_EXP_MM || bad_a || bad_b) {
+            fprintf(stderr, "%-48s mv=%d(want %d) mm=%d bad_a=%ld bad_b=%ld  FAIL\n", label, last_mv, expect_mv ? SK_EXP_MV : SK_EXP_MM, last_mm, bad_a, bad_b);
+            ok = 0;
+        }
+        // Check accuracy vs CPU for first member of each expert
+        const size_t qb = quant_input_bytes(ta, D);
+        std::vector<uint8_t> cq(qb);
+        double max_abs = 0.0, max_ref = 0.0;
+        for (int e = 0; e < E; e++) {
+            const int m = start[e], orow = (int)out_idx[m];
+            quant_input(ta, x + (size_t)in_idx[m] * D, cq.data(), D);
+            for (int r = 0; r < F; r++) {
+                const double ra = (double)xe2_dot(ta, D, a0[e] + (size_t)r * ar0, a1[e] + (size_t)r * ar1, a2[e] ? a2[e] + (size_t)r * ar2 : nullptr, cq.data());
+                const double rb = (double)xe2_dot(tb, D, b0[e] + (size_t)r * br0, b1[e] + (size_t)r * br1, b2[e] ? b2[e] + (size_t)r * br2 : nullptr, cq.data());
+                max_abs = std::max({max_abs, fabs((double)ya_mm[(size_t)orow * F + r] - ra), fabs((double)yb_mm[(size_t)orow * F + r] - rb)});
+                max_ref = std::max({max_ref, fabs(ra), fabs(rb)});
+            }
+        }
+        const double rel = max_ref > 0.0 ? max_abs / max_ref : max_abs;
+        fprintf(stderr, "%-48s rel=%.3e  %s\n", label, rel, rel <= 1e-5 ? "ok" : "FAIL");
+        ok &= rel <= 1e-5;
+        for (int e = 0; e < E; e++) { sy_free(bufa[e]); sy_free(bufb[e]); }
+        sy_free(tiles); sy_free(in_idx); sy_free(out_idx); sy_free(tab);
+        sy_free(x); sy_free(q); sy_free(d); sy_free(ya_mv); sy_free(yb_mv); sy_free(ya_mm); sy_free(yb_mm);
+    };
+    const int few[4] = {1, 3, 2, 1}, batch[4] = {1, 40, 7, 70};
+    for (int ti = 0; ti < 4; ti++) {
+        run_exp_case((std::string("xe2 exp few ") + tnames[ti]).c_str(), types[ti], types[ti], few, true);
+        run_exp_case((std::string("xe2 exp batch ") + tnames[ti]).c_str(), types[ti], types[ti], batch, false);
+    }
+    run_exp_case("xe2 exp mixed few Q2+Q3", T_XE2_Q2, T_XE2_Q3, few, true);
+    run_exp_case("xe2 exp mixed batch Q2+Q3", T_XE2_Q2, T_XE2_Q3, batch, false);
+    sk_xe2_reset_scratch();
+    return ok;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--xe2-only") == 0) {
+        if (!sy_available()) {
+            printf("no Level Zero GPU (%s): skipped\n", sy_error());
+            return 77;
+        }
+        printf("device %s\n", sy_device_name());
+        int ok = fp_selftest();
+        ok &= check_xe2_standalone();
+        printf("%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     if (argc != 2) {
-        fprintf(stderr, "usage: test_sycl_kernels model.gguf\n");
+        fprintf(stderr, "usage: test_sycl_kernels model.gguf | --xe2-only\n");
         return 2;
     }
     if (!sy_available()) {

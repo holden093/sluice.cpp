@@ -77,8 +77,31 @@ void mtp_vocab_release(gpu *g) { // gpu_destroy: the queue is drained by the cal
 }
 // The subset's rows of output.weight, copied into mv.rows (device-visible); the previous copy may still be read by an enqueued product.
 void mtp_vocab_rows(const model *m, MtpVocabGpu &mv) {
-    const size_t rb = m->output.row_bytes, K = mv.v.ids.size(), need = K * rb;
+    const uint32_t type = m->output.t->type;
+    const size_t K = mv.v.ids.size();
     sk_wait();
+    if (gguf_is_xe2(type)) {
+        const size_t rp0 = xe2_plane_row_bytes(type, 0, m->output.n_in);
+        const size_t rp1 = xe2_plane_row_bytes(type, 1, m->output.n_in);
+        const size_t rp2 = xe2_plane_row_bytes(type, 2, m->output.n_in);
+        const size_t o1 = (size_t)xe2_align_up(K * rp0, 64);
+        const size_t o2 = o1 + (size_t)xe2_align_up(K * rp1, 64);
+        const size_t need = rp2 ? o2 + K * rp2 : o1 + K * rp1;
+        if (need > mv.rows_bytes) {
+            if (mv.rows) sy_free(mv.rows);
+            mv.rows = (uint8_t *)sy_alloc_shared(need);
+            if (!mv.rows) die("gpu: the draft vocabulary's %zu bytes of output rows failed", need);
+            mv.rows_bytes = need;
+        }
+        for (size_t i = 0; i < K; i++) {
+            const size_t id = (size_t)mv.v.ids[i];
+            memcpy(mv.rows + i * rp0, m->output.plane[0] + id * rp0, rp0);
+            memcpy(mv.rows + o1 + i * rp1, m->output.plane[1] + id * rp1, rp1);
+            if (rp2) memcpy(mv.rows + o2 + i * rp2, m->output.plane[2] + id * rp2, rp2);
+        }
+        return;
+    }
+    const size_t rb = m->output.row_bytes, need = K * rb;
     if (need > mv.rows_bytes) {
         if (mv.rows) sy_free(mv.rows);
         mv.rows = (uint8_t *)sy_alloc_shared(need);
@@ -131,7 +154,10 @@ int q4_mtp_gpu(model *m, const int *tokens, const float *h_in, int n, float *h_o
     g->q4_delay_iters = getenv("SLUICE_TEST_Q4_DELAY_ITERS") ? atoi(getenv("SLUICE_TEST_Q4_DELAY_ITERS")) : 0;
     for (int t = 0; t < n; t++) model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
     // the input of each stream, as model_q4_mtp_forward builds it
-    gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
+    if (gguf_is_xe2(m->embd_type))
+        for (int t = 0; t < n; t++) model_read_embed_row(m, tokens[t], a->cur + (size_t)t * (size_t)D);
+    else
+        gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
     std::vector<float> en((size_t)D);
     for (int t = 0; t < n; t++) {
         model_rms_norm_mul(D, en.data(), a->cur + (size_t)t * (size_t)D, m->enorm, m->rms_eps);
@@ -176,6 +202,17 @@ int q4_mtp_gpu(model *m, const int *tokens, const float *h_in, int n, float *h_o
             matrix sub = m->output;
             sub.n_out = K;
             sub.data = mv.rows;
+            if (gguf_is_xe2(m->output.t->type)) {
+                const uint32_t ot = m->output.t->type;
+                const size_t rp0 = xe2_plane_row_bytes(ot, 0, m->output.n_in);
+                const size_t rp1 = xe2_plane_row_bytes(ot, 1, m->output.n_in);
+                const size_t rp2 = xe2_plane_row_bytes(ot, 2, m->output.n_in);
+                const size_t o1 = (size_t)xe2_align_up((size_t)K * rp0, 64);
+                const size_t o2 = o1 + (size_t)xe2_align_up((size_t)K * rp1, 64);
+                sub.plane[0] = mv.rows;
+                sub.plane[1] = mv.rows + o1;
+                sub.plane[2] = rp2 ? mv.rows + o2 : nullptr;
+            }
             mm(&sub, in, a->mtp_logits, 1);
             if (g->lora) gpu_lora_apply_rows(g, m->output.t->name, a->mtp_hout, a->mtp_logits, 1, K, mv.v.ids.data());
             mtp_tap("mtp_logits", a->mtp_logits, 1, K);
