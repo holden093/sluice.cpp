@@ -209,6 +209,12 @@ size_t model_preload(model *m, size_t bytes);
 expert_stats model_expert_stats(const model *m);
 size_t model_resident_bytes(const model *m);
 
+// Opt-in expert residency and routing telemetry across all expert cache pools.
+void model_set_expert_telemetry(model *m, int on);
+int model_expert_telemetry_enabled(const model *m);
+void model_expert_dims(const model *m, int *n_layers, int *n_experts);
+int model_expert_map_snapshot(model *m, ec_expert_snapshot *out, size_t cap, int reset);
+
 // Where the memory is, by kind (E5.1). One item per kind: bytes allocated and the part resident in RAM now (mincore, read when asked, nothing counted in a hot
 // path); locked kinds are the sluice-owned regions (mlock ONFAULT: pages are locked as touched, but VmLck counts a locked range whole, so the allocated bytes of the locked kinds add up to VmLck). The scratch arena's alloc is its virtual reserve.
 typedef struct {

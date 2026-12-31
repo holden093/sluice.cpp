@@ -283,6 +283,11 @@ target_compile_options(test_expert_cache PRIVATE -UNDEBUG)
 target_link_libraries(test_expert_cache PRIVATE sluicecore)
 add_test(NAME expert_cache COMMAND test_expert_cache)
 
+add_executable(test_expert_telemetry tests/test_expert_telemetry.c)
+target_compile_options(test_expert_telemetry PRIVATE -UNDEBUG)
+target_link_libraries(test_expert_telemetry PRIVATE sluicecore)
+add_test(NAME expert_telemetry COMMAND test_expert_telemetry)
+
 add_executable(test_quant_xe2 tests/test_quant_xe2.c)
 target_compile_options(test_quant_xe2 PRIVATE -UNDEBUG -Wall -Wextra -Wshadow)
 target_link_libraries(test_quant_xe2 PRIVATE sluicecore)

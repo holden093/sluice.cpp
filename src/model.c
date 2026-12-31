@@ -962,6 +962,86 @@ expert_stats model_expert_stats(const model *m) {
 }
 size_t model_resident_bytes(const model *m) { return m->resident; }
 
+void model_set_expert_telemetry(model *m, int on) {
+    if (!m) return;
+    for (int i = 0; i < m->n_caches; i++)
+        ec_set_telemetry(m->caches[i], on);
+}
+
+int model_expert_telemetry_enabled(const model *m) {
+    if (!m || m->n_caches <= 0) return 0;
+    for (int i = 0; i < m->n_caches; i++)
+        if (ec_telemetry_enabled(m->caches[i])) return 1;
+    return 0;
+}
+
+void model_expert_dims(const model *m, int *n_layers, int *n_experts) {
+    const int has = (m && m->n_caches > 0);
+    if (n_layers) *n_layers = has ? m->n_layer : 0;
+    if (n_experts) *n_experts = has ? m->n_expert : 0;
+}
+
+int model_expert_map_snapshot(model *m, ec_expert_snapshot *out, size_t cap, int reset) {
+    if (!m || !out || !out->tier || m->n_caches <= 0) return -1;
+    if (m->n_layer < 0 || m->n_expert < 0) return -1;
+    if (m->n_expert > 0 && (size_t)m->n_layer > SIZE_MAX / (size_t)m->n_expert) return -1;
+    const size_t total = (size_t)m->n_layer * (size_t)m->n_expert;
+    if (cap < total) return -1;
+
+    out->n_layers = m->n_layer;
+    out->n_experts = m->n_expert;
+    out->slots_used = 0;
+    out->slots_total = 0;
+
+    const size_t E = (size_t)m->n_expert;
+    for (int l = 0; l < m->n_layer; l++) {
+        if (m->layer_cache[l] >= 0) continue;
+        const size_t off = (size_t)l * E;
+        memset(out->tier + off, EC_TIER_RAM, E);
+        if (out->routed) memset(out->routed + off, 0, E * sizeof(uint32_t));
+        if (out->misses) memset(out->misses + off, 0, E * sizeof(uint32_t));
+    }
+
+    uint8_t *tmp_tier = xmalloc(total ? total : 1);
+    uint32_t *tmp_routed = out->routed ? xmalloc((total ? total : 1) * sizeof(uint32_t)) : NULL;
+    uint32_t *tmp_misses = out->misses ? xmalloc((total ? total : 1) * sizeof(uint32_t)) : NULL;
+    int rc = 0;
+
+    for (int i = 0; i < m->n_caches; i++) {
+        ec_expert_snapshot tmp = {
+            .tier = tmp_tier,
+            .routed = tmp_routed,
+            .misses = tmp_misses,
+        };
+        if (ec_expert_map_snapshot(m->caches[i], &tmp, total, reset) != 0 || tmp.n_experts != m->n_expert) {
+            rc = -1;
+            break;
+        }
+        out->slots_used += tmp.slots_used;
+        out->slots_total += tmp.slots_total;
+        for (int l = 0; l < m->n_layer; l++) {
+            if (m->layer_cache[l] != i) continue;
+            const int loc = m->layer_local[l];
+            if (loc < 0 || loc >= tmp.n_layers) continue;
+            const size_t src_off = (size_t)loc * E;
+            const size_t dst_off = (size_t)l * E;
+            memcpy(out->tier + dst_off, tmp_tier + src_off, E);
+            if (out->routed) memcpy(out->routed + dst_off, tmp_routed + src_off, E * sizeof(uint32_t));
+            if (out->misses) memcpy(out->misses + dst_off, tmp_misses + src_off, E * sizeof(uint32_t));
+        }
+    }
+
+    free(tmp_tier);
+    free(tmp_routed);
+    free(tmp_misses);
+    if (rc == 0) {
+        if (out->slots_used < 0) out->slots_used = 0;
+        if (out->slots_total < 0) out->slots_total = 0;
+        if (out->slots_used > out->slots_total) out->slots_used = out->slots_total;
+    }
+    return rc;
+}
+
 // ---- memory by kind (E5.1) -------------------------------------------------------------------------------------------------------------------
 
 int model_mem_items(const model *m, mem_item *out) {

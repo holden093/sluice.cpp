@@ -114,7 +114,14 @@ struct expert_cache {
     int *free_slots;
     int n_free;
     slot *slots;
-    int *map; // [layer * n_experts + expert] -> slot or NIL
+    _Atomic int *map; // [layer * n_experts + expert] -> slot or NIL (relaxed atomics for lock-free snapshots)
+    _Atomic unsigned char *slot_tier; // [max_slots] EC_TIER_*
+    _Atomic int telem_on;             // 0: off (zero counter writes on acquire), 1: on
+    pthread_mutex_t telem_mu;         // serializes 0->1 counter zeroing in ec_set_telemetry only (never taken in acquire or snapshot)
+    _Atomic unsigned int *telem_routed; // [n_layers * n_experts]
+    _Atomic unsigned int *telem_misses; // [n_layers * n_experts]
+    _Atomic int pub_slots_total;
+    _Atomic int pub_slots_used;
     int lru_head, lru_tail;
     int *pinned;
     int n_pinned;
@@ -138,6 +145,21 @@ int ec_use_shared_pieces(int on, size_t piece_bytes) {
     g_shared_pieces = 0;
 #endif
     return g_shared_pieces;
+}
+
+static inline int map_load(const expert_cache *c, int idx) {
+    return atomic_load_explicit(&c->map[idx], memory_order_relaxed);
+}
+static inline void map_store(expert_cache *c, int idx, int s) {
+    atomic_store_explicit(&c->map[idx], s, memory_order_relaxed);
+}
+static inline void slot_tier_store(expert_cache *c, int s, uint8_t tier) {
+    atomic_store_explicit(&c->slot_tier[s], tier, memory_order_relaxed);
+}
+static inline void pub_slots_update(expert_cache *c) {
+    const int used = c->n_used - c->n_free;
+    atomic_store_explicit(&c->pub_slots_total, c->n_slots, memory_order_relaxed);
+    atomic_store_explicit(&c->pub_slots_used, used > 0 ? used : 0, memory_order_relaxed);
 }
 
 static inline uint8_t *slot_ptr(const expert_cache *c, int s) {
@@ -326,8 +348,20 @@ expert_cache *ec_create_visits(pool *p, const char *path, size_t bytes, int n_la
         c->slots[i].layer = NIL;
         c->slots[i].prev = c->slots[i].next = NIL;
     }
-    c->map = xmalloc((size_t)max_slots * sizeof(int));
-    for (int i = 0; i < max_slots; i++) c->map[i] = NIL;
+    c->map = xmalloc((size_t)max_slots * sizeof *c->map);
+    c->slot_tier = xmalloc((size_t)max_slots * sizeof *c->slot_tier);
+    c->telem_routed = xcalloc((size_t)max_slots, sizeof *c->telem_routed);
+    c->telem_misses = xcalloc((size_t)max_slots, sizeof *c->telem_misses);
+    for (int i = 0; i < max_slots; i++) {
+        atomic_init(&c->map[i], NIL);
+        atomic_init(&c->slot_tier[i], EC_TIER_NVME);
+        atomic_init(&c->telem_routed[i], 0u);
+        atomic_init(&c->telem_misses[i], 0u);
+    }
+    atomic_init(&c->telem_on, 0);
+    pthread_mutex_init(&c->telem_mu, NULL);
+    atomic_init(&c->pub_slots_total, c->n_slots);
+    atomic_init(&c->pub_slots_used, 0);
     c->lru_head = c->lru_tail = NIL;
     c->pinned = xmalloc((size_t)n_experts * sizeof(int));
     c->miss_idx = xmalloc((size_t)n_experts * sizeof(int));
@@ -429,6 +463,10 @@ void ec_destroy(expert_cache *c) {
     free(c->specs);
     free(c->slots);
     free(c->map);
+    free(c->slot_tier);
+    free(c->telem_routed);
+    free(c->telem_misses);
+    pthread_mutex_destroy(&c->telem_mu);
     free(c->pinned);
     free(c);
 }
@@ -685,6 +723,7 @@ static int take_slot(expert_cache *c, int batch) {
     int s;
     if (c->n_used - c->n_free < c->n_slots) {
         s = c->n_free ? c->free_slots[--c->n_free] : c->n_used++;
+        pub_slots_update(c);
     } else {
         s = NIL;
         if (batch && c->quota_on) {
@@ -704,7 +743,8 @@ static int take_slot(expert_cache *c, int batch) {
         if (s == NIL) die("expert cache has no free slot");
         lru_unlink(c, s);
         slot *x = &c->slots[s];
-        c->map[x->layer * c->n_experts + x->expert] = NIL;
+        map_store(c, x->layer * c->n_experts + x->expert, NIL);
+        slot_tier_store(c, s, EC_TIER_NVME);
         c->layer_n[x->layer]--;
         c->stats.evictions++;
     }
@@ -733,20 +773,24 @@ static void release_slot_memory(expert_cache *c, int s) {
 // the visit they are read for is above upto. Their reads have finished (the caller waited for them).
 static void drop_prefetched(expert_cache *c, int upto) {
     int w = 0;
+    int dropped = 0;
     for (int i = 0; i < c->n_pf; i++) {
         const int s = c->pf_slot[i];
         slot *x = &c->slots[s];
         if (!x->prefetched || x->pinned) continue;
         if (x->ahead && x->visit > upto) { c->pf_slot[w++] = s; continue; }
         lru_unlink(c, s);
-        c->map[x->layer * c->n_experts + x->expert] = NIL;
+        map_store(c, x->layer * c->n_experts + x->expert, NIL);
+        slot_tier_store(c, s, EC_TIER_NVME);
         c->layer_n[x->layer]--;
         x->layer = NIL;
         x->prefetched = 0;
         x->ahead = 0;
         c->free_slots[c->n_free++] = s;
+        dropped = 1;
     }
     c->n_pf = w;
+    if (dropped) pub_slots_update(c);
 }
 
 
@@ -1069,21 +1113,25 @@ void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch,
         q_fold(c, q_wait(c, -1));
         c->q_old = 0;
         int w = 0;
+        int freed_any = 0;
         for (int i = 0; i < c->n_pf; i++) {
             const int s = c->pf_slot[i];
             slot *x = &c->slots[s];
             if (!x->prefetched || x->pinned) continue;
             if (!x->ahead) { c->pf_slot[w++] = s; continue; } // an ec_prefetch run is dropped by the rule below, as in Y4
             lru_unlink(c, s);
-            c->map[x->layer * c->n_experts + x->expert] = NIL;
+            map_store(c, x->layer * c->n_experts + x->expert, NIL);
+            slot_tier_store(c, s, EC_TIER_NVME);
             c->layer_n[x->layer]--;
             x->layer = NIL;
             x->prefetched = 0;
             x->ahead = 0;
             c->free_slots[c->n_free++] = s;
             c->dropped++;
+            freed_any = 1;
         }
         c->n_pf = w;
+        if (freed_any) pub_slots_update(c);
         for (int i = 0; i < c->n_pr; i++) c->slots[c->pr_slot[i]].protect = 0;
         c->n_pr = 0;
     }
@@ -1102,9 +1150,11 @@ void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch,
     int *miss_idx = c->miss_idx, *miss_slot = c->miss_slot, *miss_expert = c->miss_expert;
     int nmiss = 0;
 
+    const int telem = atomic_load_explicit(&c->telem_on, memory_order_relaxed);
     // Pin the hits first, so that no miss can evict an expert this layer needs.
     for (int i = 0; i < n; i++) {
-        int s = c->map[layer * c->n_experts + ids[i]];
+        const int idx = layer * c->n_experts + ids[i];
+        int s = map_load(c, idx);
         if (s != NIL) {
             lru_unlink(c, s);
             // A prefetched slot was read early: it still counts fresh, so releasing it
@@ -1117,11 +1167,18 @@ void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch,
             }
             c->slots[s].pinned = 1;
             c->slots[s].fresh = was_pf;
+            slot_tier_store(c, s, EC_TIER_PINNED);
             c->pinned[c->n_pinned++] = s;
             c->stats.hits++;
+            if (__builtin_expect(telem, 0))
+                atomic_fetch_add_explicit(&c->telem_routed[idx], 1u, memory_order_relaxed);
         } else {
             miss_idx[nmiss++] = i;
             c->stats.misses++;
+            if (__builtin_expect(telem, 0)) {
+                atomic_fetch_add_explicit(&c->telem_routed[idx], 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(&c->telem_misses[idx], 1u, memory_order_relaxed);
+            }
         }
     }
     // Prefetched experts this layer did not use are dropped; their slots keep their pages for the next load.
@@ -1133,7 +1190,8 @@ void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch,
         int e = ids[miss_idx[m]];
         c->slots[s] = (slot){.layer = layer, .expert = e, .prev = NIL, .next = NIL, .pinned = 1, .fresh = 1, .prefetched = 0, .ahead = 0, .protect = 0, .paged = 1};
         c->layer_n[layer]++;
-        c->map[layer * c->n_experts + e] = s;
+        slot_tier_store(c, s, EC_TIER_PINNED);
+        map_store(c, layer * c->n_experts + e, s);
         c->pinned[c->n_pinned++] = s;
         miss_slot[m] = s;
         miss_expert[m] = e;
@@ -1161,7 +1219,7 @@ void ec_acquire(expert_cache *c, int visit, const int *ids, int n, int in_batch,
     size_t down_start = up_start + align_up(sp->up_bytes) + SECTOR;
     for (int i = 0; i < n; i++) {
         int e = ids[i];
-        const uint8_t *base = slot_ptr(c, c->map[layer * c->n_experts + e]);
+        const uint8_t *base = slot_ptr(c, map_load(c, layer * c->n_experts + e));
         uint64_t g = sp->gate_off + (uint64_t)e * sp->gate_bytes;
         uint64_t u = sp->up_off + (uint64_t)e * sp->up_bytes;
         uint64_t d = sp->down_off + (uint64_t)e * sp->down_bytes;
@@ -1176,6 +1234,7 @@ void ec_release(expert_cache *c) {
         int s = c->pinned[i];
         slot *x = &c->slots[s];
         x->pinned = 0;
+        slot_tier_store(c, s, EC_TIER_RAM);
         // A batch load is the next victim, unless its layer is under its quota: then it is kept like any used expert.
         if (x->fresh && c->in_batch && !(c->quota_on && c->layer_n[x->layer] <= quota_of(c, x->layer))) lru_push_cold(c, s);
         else lru_push_mru(c, s);
@@ -1214,7 +1273,7 @@ static void prefetch_impl(expert_cache *c, int visit, const int *ids, int n, int
         // Present experts of this layer, in ids order, as far as the budget goes: to the MRU end, and protected until an acquire of their layer
         // (a later call for a farther layer must not take them); the rest stay ordinary victims.
         for (int i = 0; i < n && room > 0; i++) {
-            const int s = c->map[layer * c->n_experts + ids[i]];
+            const int s = map_load(c, layer * c->n_experts + ids[i]);
             if (s == NIL || c->slots[s].pinned || c->slots[s].prefetched) continue;
             lru_unlink(c, s);
             lru_push_mru(c, s);
@@ -1225,7 +1284,7 @@ static void prefetch_impl(expert_cache *c, int visit, const int *ids, int n, int
         // ec_prefetch (the classic path): the rule of the Y4 build. Present experts go to the MRU end first, so take_slot cannot evict one of them
         // while this call fills the cache.
         for (int i = 0; i < n; i++) {
-            const int s = c->map[layer * c->n_experts + ids[i]];
+            const int s = map_load(c, layer * c->n_experts + ids[i]);
             if (s != NIL && !c->slots[s].pinned && !c->slots[s].prefetched) {
                 lru_unlink(c, s);
                 lru_push_mru(c, s);
@@ -1238,16 +1297,17 @@ static void prefetch_impl(expert_cache *c, int visit, const int *ids, int n, int
     int nload = 0;
     if (c->shared) {
         int nabsent = 0;
-        for (int i = 0; i < n && nabsent < room; i++) nabsent += c->map[layer * c->n_experts + ids[i]] == NIL;
+        for (int i = 0; i < n && nabsent < room; i++) nabsent += map_load(c, layer * c->n_experts + ids[i]) == NIL;
         reserve_for(c, nabsent);
     }
     for (int i = 0; i < n && nload < room; i++) {
         const int e = ids[i];
-        if (c->map[layer * c->n_experts + e] != NIL) continue;
+        if (map_load(c, layer * c->n_experts + e) != NIL) continue;
         const int s = take_slot(c, 1);
         c->slots[s] = (slot){.layer = layer, .visit = visit, .expert = e, .prev = NIL, .next = NIL, .fresh = 1, .prefetched = 1, .ahead = ahead, .protect = 0, .paged = 1};
         c->layer_n[layer]++;
-        c->map[layer * c->n_experts + e] = s;
+        slot_tier_store(c, s, EC_TIER_PREFETCH);
+        map_store(c, layer * c->n_experts + e, s);
         lru_push_mru(c, s);
         c->pf_slot[c->n_pf++] = s;
         load_slot[nload] = s;
@@ -1294,7 +1354,8 @@ static void empty_high_pieces(expert_cache *c, int n) {
             if (x->layer == NIL) continue;
             if (x->pinned) die("ec_set_slots with a pinned slot");
             lru_unlink(c, s);
-            c->map[x->layer * c->n_experts + x->expert] = NIL;
+            map_store(c, x->layer * c->n_experts + x->expert, NIL);
+            slot_tier_store(c, s, EC_TIER_NVME);
             c->layer_n[x->layer]--;
             x->layer = NIL;
             x->prefetched = 0;
@@ -1312,6 +1373,7 @@ static void empty_high_pieces(expert_cache *c, int n) {
         for (int i = 0; i < c->n_free; i++) if (c->free_slots[i] < limit) c->free_slots[w++] = c->free_slots[i];
         c->n_free = w;
         c->n_used = limit;
+        pub_slots_update(c);
     }
     int w = 0;
     for (int i = 0; i < c->n_pf; i++) if (c->pf_slot[i] < limit) c->pf_slot[w++] = c->pf_slot[i];
@@ -1338,7 +1400,8 @@ void ec_set_slots(expert_cache *c, int n) {
         const int s = c->lru_tail;
         lru_unlink(c, s);
         slot *x = &c->slots[s];
-        c->map[x->layer * c->n_experts + x->expert] = NIL;
+        map_store(c, x->layer * c->n_experts + x->expert, NIL);
+        slot_tier_store(c, s, EC_TIER_NVME);
         c->layer_n[x->layer]--;
         x->layer = NIL;
         x->prefetched = 0;
@@ -1354,6 +1417,14 @@ void ec_set_slots(expert_cache *c, int n) {
         for (int i = 0; i < c->n_free; i++) {
             if (c->slots[c->free_slots[i]].paged) release_slot_memory(c, c->free_slots[i]);
         }
+    }
+    const int used = c->n_used - c->n_free;
+    if (n < c->n_slots) {
+        atomic_store_explicit(&c->pub_slots_used, used > 0 ? used : 0, memory_order_relaxed);
+        atomic_store_explicit(&c->pub_slots_total, n, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&c->pub_slots_total, n, memory_order_relaxed);
+        atomic_store_explicit(&c->pub_slots_used, used > 0 ? used : 0, memory_order_relaxed);
     }
     c->n_slots = n;
     c->stats.slots = n;
@@ -1508,10 +1579,10 @@ int ec_check(const expert_cache *c) {
         in_use++;
         if (s >= c->n_used) BAD("slot %d in use beyond n_used %d", s, c->n_used);
         else if (!USABLE(s)) BAD("slot %d in use in an emptied or freed piece", s);
-        if (c->map[x->layer * c->n_experts + x->expert] != s) BAD("slot %d (L%d e%d) not in the map", s, x->layer, x->expert);
+        if (map_load(c, x->layer * c->n_experts + x->expert) != s) BAD("slot %d (L%d e%d) not in the map", s, x->layer, x->expert);
     }
     for (int i = 0; i < c->max_slots; i++) {
-        const int s = c->map[i];
+        const int s = map_load(c, i);
         if (s == NIL) continue;
         if (s < 0 || s >= c->max_slots || c->slots[s].layer != i / c->n_experts || c->slots[s].expert != i % c->n_experts)
             BAD("map entry %d points at slot %d that does not own it", i, s);
@@ -1606,6 +1677,65 @@ expert_stats ec_stats(const expert_cache *c) {
     s.slots_used = c->n_used - c->n_free;
     s.max_slots = c->max_slots;
     return s;
+}
+
+void ec_set_telemetry(expert_cache *c, int on) {
+    if (!c) return;
+    pthread_mutex_lock(&c->telem_mu);
+    if (!on) {
+        atomic_store_explicit(&c->telem_on, 0, memory_order_relaxed);
+    } else if (!atomic_load_explicit(&c->telem_on, memory_order_relaxed)) {
+        const int total = c->n_layers * c->n_experts;
+        for (int i = 0; i < total; i++) {
+            atomic_store_explicit(&c->telem_routed[i], 0u, memory_order_relaxed);
+            atomic_store_explicit(&c->telem_misses[i], 0u, memory_order_relaxed);
+        }
+        atomic_store_explicit(&c->telem_on, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&c->telem_mu);
+}
+
+int ec_telemetry_enabled(const expert_cache *c) {
+    return c ? atomic_load_explicit(&c->telem_on, memory_order_acquire) : 0;
+}
+
+int ec_expert_map_snapshot(expert_cache *c, ec_expert_snapshot *out, size_t cap, int reset) {
+    if (!c || !out || !out->tier) return -1;
+    if (c->n_layers < 0 || c->n_experts < 0) return -1;
+    if (c->n_experts > 0 && (size_t)c->n_layers > SIZE_MAX / (size_t)c->n_experts) return -1;
+    const size_t total = (size_t)c->n_layers * (size_t)c->n_experts;
+    if (cap < total) return -1;
+
+    out->n_layers = c->n_layers;
+    out->n_experts = c->n_experts;
+    int stot = atomic_load_explicit(&c->pub_slots_total, memory_order_relaxed);
+    int sused = atomic_load_explicit(&c->pub_slots_used, memory_order_relaxed);
+    if (stot < 0) stot = 0;
+    if (sused < 0) sused = 0;
+    if (sused > stot) sused = stot;
+    out->slots_total = stot;
+    out->slots_used = sused;
+
+    for (size_t idx = 0; idx < total; idx++) {
+        const int s = atomic_load_explicit(&c->map[idx], memory_order_relaxed);
+        if (s == NIL || s < 0 || s >= c->max_slots) {
+            out->tier[idx] = EC_TIER_NVME;
+        } else {
+            const uint8_t t = atomic_load_explicit(&c->slot_tier[s], memory_order_relaxed);
+            out->tier[idx] = t <= EC_TIER_PINNED ? t : EC_TIER_NVME;
+        }
+        if (out->routed) {
+            out->routed[idx] = (uint32_t)(reset
+                ? atomic_exchange_explicit(&c->telem_routed[idx], 0u, memory_order_relaxed)
+                : atomic_load_explicit(&c->telem_routed[idx], memory_order_relaxed));
+        }
+        if (out->misses) {
+            out->misses[idx] = (uint32_t)(reset
+                ? atomic_exchange_explicit(&c->telem_misses[idx], 0u, memory_order_relaxed)
+                : atomic_load_explicit(&c->telem_misses[idx], memory_order_relaxed));
+        }
+    }
+    return 0;
 }
 
 void ec_memory(const expert_cache *c, uint8_t **base, size_t *bytes, size_t *slot_bytes) {

@@ -125,6 +125,30 @@ uint64_t ec_parts_read_elsewhere(const expert_cache *c);
 int ec_miss_cpus(const expert_cache *c);
 
 expert_stats ec_stats(const expert_cache *c);
+
+// Opt-in, zero-overhead-when-off expert residency and routing telemetry.
+// All snapshot and toggle calls are thread-safe against concurrent cache activity
+// without holding locks in the acquire hot path or snapshot path.
+enum {
+    EC_TIER_RAM = 0,
+    EC_TIER_NVME = 1,
+    EC_TIER_PREFETCH = 2,
+    EC_TIER_PINNED = 3,
+};
+
+typedef struct {
+    int n_layers;
+    int n_experts;
+    int slots_used;
+    int slots_total;
+    uint8_t *tier;     // [n_layers * n_experts] EC_TIER_*
+    uint32_t *routed;  // [n_layers * n_experts] routed lookups since last reset (optional, may be NULL)
+    uint32_t *misses;  // [n_layers * n_experts] miss counts since last reset (optional, may be NULL)
+} ec_expert_snapshot;
+
+void ec_set_telemetry(expert_cache *c, int on);
+int ec_telemetry_enabled(const expert_cache *c);
+int ec_expert_map_snapshot(expert_cache *c, ec_expert_snapshot *out, size_t cap, int reset);
 // Memory of the cache: bytes allocated (the pieces made so far, or the whole region in the plain mode) and the part of them resident in RAM now (mincore).
 void ec_mem_usage(const expert_cache *c, size_t *alloc, size_t *touched);
 
