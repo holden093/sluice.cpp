@@ -1,6 +1,7 @@
 // BF16 input packing and rounding helpers (sycl_pack.h).
 #include "sycl_pack.h"
 #include "sycl_dev.hpp"
+#include "sycl_math.hpp"
 #include "sycl_guard.h"
 #include "sycl_kernels.h"
 extern "C" {
@@ -13,12 +14,8 @@ namespace {
 
 sycl::queue &Q() { return sk_queue(); }
 
-// The BF16 rounding of the CPU's quant_input (ggml_compute_fp32_to_bf16), as bf_round in kernels.cpp.
-inline float bf_round(float x) {
-    const uint32_t u = sycl::bit_cast<uint32_t>(x);
-    const uint32_t h = (u & 0x7fffffffu) > 0x7f800000u ? (u >> 16) | 64u : (u + (0x7fffu + ((u >> 16) & 1u))) >> 16;
-    return sycl::bit_cast<float>(h << 16);
-}
+// The BF16 rounding of the CPU's quant_input (ggml_compute_fp32_to_bf16).
+using sycl_math::bf_round;
 
 void *g_stage = nullptr;
 size_t g_stage_bytes = 0;

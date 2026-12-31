@@ -5,6 +5,7 @@
 // All kernels submit onto sluice's single in-order queue (sk_queue()).
 #include "kernels_xe2.h"
 #include "sycl_dev.hpp"
+#include "sycl_math.hpp"
 #include "sycl_kernels.h"
 #include "sycl_pack.h"
 
@@ -176,24 +177,9 @@ void *scratch_get(Scratch &s, size_t bytes) {
     return s.p;
 }
 
-struct TileDesc { uint32_t group, m0, count; };
-inline TileDesc tile_of(const uint32_t *tiles, uint32_t n, uint32_t g) {
-    if (tiles) return {tiles[4 * g], tiles[4 * g + 1], tiles[4 * g + 2]};
-    const uint32_t m0 = g * SK_TILE;
-    return {0, m0, n - m0 < SK_TILE ? n - m0 : SK_TILE};
-}
-
-template <class WI>
-__attribute__((always_inline)) inline void store8(float *yp, WI &wa, uint32_t row_first, uint32_t n_rows) {
-    if (row_first + 8 <= n_rows && (reinterpret_cast<uintptr_t>(yp) & 15u) == 0) {
-        sycl::float8 v;
-        for (int e = 0; e < 8; e++) v[e] = static_cast<float>(wa[e]);
-        *reinterpret_cast<sycl::float8 *>(yp) = v;
-    } else {
-        for (int e = 0; e < 8; e++)
-            if (row_first + e < n_rows) yp[e] = static_cast<float>(wa[e]);
-    }
-}
+using sycl_math::TileDesc;
+inline TileDesc tile_of(const uint32_t *tiles, uint32_t n, uint32_t g) { return sycl_math::tile_of<SK_TILE>(tiles, n, g); }
+using sycl_math::store8;
 
 // Pack Q8_0 activations into VNNI B tiles ([tile][block16][sb], 512 B + 16 x float dp).
 void xe2_pack_inputs(const uint32_t *tiles, uint32_t n_tiles, const uint32_t *in_idx, uint32_t n,

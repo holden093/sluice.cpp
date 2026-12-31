@@ -6,6 +6,7 @@
 #include "sycl_kernels.h"
 #include "kernels_xe2.h"
 #include "sycl_dev.hpp"
+#include "sycl_math.hpp"
 #include "sycl_mem.h"
 #include "sycl_pack.h"
 
@@ -56,11 +57,7 @@ sycl::queue &Q() {
 }
 
 // BF16: the weight is the top half of a float; the input is rounded to BF16 as the CPU's quant_input does (ggml_compute_fp32_to_bf16).
-inline float bf_round(float x) {
-    const uint32_t u = sycl::bit_cast<uint32_t>(x);
-    const uint32_t h = (u & 0x7fffffffu) > 0x7f800000u ? (u >> 16) | 64u : (u + (0x7fffu + ((u >> 16) & 1u))) >> 16;
-    return sycl::bit_cast<float>(h << 16);
-}
+using sycl_math::bf_round;
 inline sycl::float4 bf_round4(sycl::float4 v) { return sycl::float4(bf_round(v.x()), bf_round(v.y()), bf_round(v.z()), bf_round(v.w())); }
 
 template <bool BF> inline sycl::float4 wload(const uint8_t *row, size_t i) {
@@ -277,24 +274,9 @@ void *scratch(Scratch &s, size_t bytes) {
     return s.p;
 }
 
-struct TileDesc { uint32_t group, m0, count; };
-inline TileDesc tile_of(const uint32_t *tiles, uint32_t n, uint32_t g) {
-    if (tiles) return {tiles[4 * g], tiles[4 * g + 1], tiles[4 * g + 2]};
-    const uint32_t m0 = g * SK_TILE;
-    return {0, m0, n - m0 < SK_TILE ? n - m0 : SK_TILE};
-}
-
-template <class WI>
-__attribute__((always_inline)) inline void store8(float *yp, WI &wa, uint32_t row_first, uint32_t n_rows) {
-    if (row_first + 8 <= n_rows && (reinterpret_cast<uintptr_t>(yp) & 15u) == 0) {
-        sycl::float8 v;
-        for (int e = 0; e < 8; e++) v[e] = static_cast<float>(wa[e]);
-        *reinterpret_cast<sycl::float8 *>(yp) = v;
-    } else {
-        for (int e = 0; e < 8; e++)
-            if (row_first + e < n_rows) yp[e] = static_cast<float>(wa[e]);
-    }
-}
+using sycl_math::TileDesc;
+inline TileDesc tile_of(const uint32_t *tiles, uint32_t n, uint32_t g) { return sycl_math::tile_of<SK_TILE>(tiles, n, g); }
+using sycl_math::store8;
 
 template <bool BF> void mm_f32(const MmArgs &a, uint32_t n_tiles) {
     constexpr int BM = 64, BN = 64, KT = 16;

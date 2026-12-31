@@ -7,6 +7,7 @@
 #include "kernels_nemochonk.h"
 #include "sycl_kernels.h"
 #include "sycl_dev.hpp"
+#include "sycl_math.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -20,46 +21,11 @@ extern "C" {
 namespace {
 
 inline sycl::queue &Q() { return sk_queue(); }
-inline float bits_f(uint32_t u) { return sycl::bit_cast<float>(u); }
-
-// ---- exp ports (bit-identical to kernels_misc.cpp) -------------------------------------------------------------------------
-inline float exp_acc(float x) {
-    if (x > 88.72283935546875f) return bits_f(0x7f800000u);
-    if (x < -103.97207641601562f) return 0.0f;
-    const float n = sycl::rint(x * 1.4426950408889634f);
-    float r = sycl::fma(n, -0.693145751953125f, x);
-    r = sycl::fma(n, -1.4286067653302226e-06f, r);
-    float p = 1.9841270e-4f;
-    p = sycl::fma(p, r, 1.3888889e-3f);
-    p = sycl::fma(p, r, 8.3333333e-3f);
-    p = sycl::fma(p, r, 4.1666667e-2f);
-    p = sycl::fma(p, r, 1.6666667e-1f);
-    p = sycl::fma(p, r, 0.5f);
-    p = sycl::fma(p, r, 1.0f);
-    p = sycl::fma(p, r, 1.0f);
-    const int ni = static_cast<int>(n);
-    return sycl::ldexp(sycl::ldexp(p, ni / 2), ni - ni / 2);
-}
-
-inline float exp_poly(float x) {
-    const float z = sycl::fma(x, bits_f(0x3fb8aa3bu), bits_f(0x4b400000u));
-    const float n = z - bits_f(0x4b400000u);
-    const float b = sycl::fma(-n, bits_f(0x35bfbe8eu), sycl::fma(-n, bits_f(0x3f317200u), x));
-    const uint32_t e = sycl::bit_cast<uint32_t>(z) << 23;
-    const float k = bits_f(e + 0x3f800000u);
-    const float u = b * b;
-    const float j = sycl::fma(sycl::fma(sycl::fma(bits_f(0x3c072010u), b, bits_f(0x3d2b9f17u)), u,
-                                        sycl::fma(bits_f(0x3e2aaf33u), b, bits_f(0x3efffedbu))), u,
-                              bits_f(0x3f7ffff6u) * b);
-    if (!(sycl::fabs(n) > 126.0f)) return sycl::fma(j, k, k);
-    const uint32_t g = n <= 0.0f ? 0x82000000u : 0u;
-    const float s1 = bits_f(g + 0x7f000000u), s2 = bits_f(e - g);
-    if (sycl::fabs(n) > 192.0f) return s1 * s1;
-    return sycl::fma(s2, j, s2) * s1;
-}
-
-inline float silu_poly(float x) { return x / (1.0f + exp_poly(-x)); }
-inline float sigmoid_acc(float x) { return 1.0f / (1.0f + exp_acc(-x)); }
+using sycl_math::bits_f;
+using sycl_math::exp_acc;
+using sycl_math::exp_poly;
+using sycl_math::silu_poly;
+using sycl_math::sigmoid_acc;
 inline float softplus_acc(float z) { return z > 20.0f ? z : sycl::log1p(exp_acc(z)); }
 inline float relu_sqr_clamped(float x, float limit) {
     if (x <= 0.0f) return 0.0f;
@@ -67,29 +33,11 @@ inline float relu_sqr_clamped(float x, float limit) {
     return c * c;
 }
 
-// ---- compensated float sums ------------------------------------------------------------------------------------------------
-struct FF { float hi, lo; };
-inline FF ff_add_f(FF a, float v) {
-    const float s = a.hi + v;
-    const float bb = s - a.hi;
-    return {s, a.lo + ((a.hi - (s - bb)) + (v - bb))};
-}
-inline FF ff_merge(FF a, FF b) {
-    const float s = a.hi + b.hi;
-    const float bb = s - a.hi;
-    const float e = (a.hi - (s - bb)) + (b.hi - bb);
-    const float t = e + (a.lo + b.lo);
-    const float h = s + t;
-    return {h, t - (h - s)};
-}
-inline float ff_val(FF a) { return a.hi + a.lo; }
-inline FF sg_sum(sycl::sub_group sg, FF a) {
-    for (int m = 8; m >= 1; m >>= 1) {
-        const FF b = {sycl::permute_group_by_xor(sg, a.hi, m), sycl::permute_group_by_xor(sg, a.lo, m)};
-        a = ff_merge(a, b);
-    }
-    return a;
-}
+using sycl_math::FF;
+using sycl_math::ff_add_f;
+using sycl_math::ff_merge;
+using sycl_math::ff_val;
+using sycl_math::sg_sum;
 
 // ---- quantization helpers (matching src/quant.c & kernels_misc.cpp bit-for-bit; Q8_0 32-element blocks only) ----
 inline int wtype_qmode(uint32_t wtype) {
@@ -113,14 +61,7 @@ inline void quant32_block(const float *rb, int8_t *q_out, float *d_out) {
     *d_out = static_cast<float>(static_cast<sycl::half>(amax / 127.0f));
 }
 
-inline void quant32_sg(sycl::sub_group sg, uint32_t lane, float v0, float v1, int8_t *qb, float *d) {
-    const float amax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
-    const float mul = amax != 0.0f ? 127.0f / amax : 0.0f;
-    const float a0 = sycl::rint(v0 * mul), a1 = sycl::rint(v1 * mul);
-    qb[lane] = static_cast<int8_t>(sycl::clamp(a0, -128.0f, 127.0f));
-    qb[lane + 16] = static_cast<int8_t>(sycl::clamp(a1, -128.0f, 127.0f));
-    if (lane == 0) *d = static_cast<float>(static_cast<sycl::half>(amax / 127.0f));
-}
+using sycl_math::quant32_sg;
 
 template <int QK>
 inline void rowbuf_quant(sycl::nd_item<1> it, uint32_t t, uint32_t r, uint32_t dim, const float *rowbuf, int8_t *q, float *dq) {

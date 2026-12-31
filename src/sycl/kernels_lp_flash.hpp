@@ -22,6 +22,7 @@
 #include <cstdint>
 
 #include "kernels_lp.hpp"
+#include "sycl_math.hpp"
 
 namespace lp {
 namespace flash {
@@ -32,7 +33,7 @@ constexpr int D = 256, NQ = 16, BK = 128, SGS = 8, T = SGS * 16, CG = T / NQ, CP
 constexpr float PSCALE = 2048.0f; // p is split as halves of 2048 * p, so the low half stays normal
 static_assert(T % NQ == 0 && BK % CG == 0 && BK % 16 == 0 && D % SGS == 0 && DPS % 16 == 0 && PLD % 2 == 0, "tile");
 
-constexpr size_t al(size_t b) { return (b + 63) / 64 * 64; }
+using sycl_math::al;
 constexpr size_t o_s = 0, sz_s = static_cast<size_t>(BK) * NQ * 4;
 constexpr size_t o_phi = al(o_s + sz_s), sz_p = static_cast<size_t>(NQ) * PLD * 2;
 constexpr size_t o_plo = al(o_phi + sz_p);
@@ -50,26 +51,12 @@ static_assert(local_bytes(Keys::GATHER) <= 131072 - 4096, "local memory");
 static_assert(local_bytes(Keys::BLOCKS) < 65536, "two work-groups must fit in the local memory of a core");
 static_assert(sz_vst >= 4ull * (D / 2) * 2 && D % 32 == 0, "4 half rows of K fit a sub-group's tile");
 
-inline int splits(int len, int nsmax) { return sycl::max(1, sycl::min(nsmax, len / 512)); }
+using sycl_math::splits;
 
-inline float exp_fast(float x) { // bit-identical to exp_acc where the result is a normal float (kernels_attn.cpp)
-    if (!(x > -86.0f)) return lp::exp_acc(x);
-    const float n = sycl::rint(x * 1.4426950408889634f);
-    float r = sycl::fma(n, -0.693145751953125f, x);
-    r = sycl::fma(n, -1.4286067653302226e-06f, r);
-    float p = 1.9841270e-4f;
-    p = sycl::fma(p, r, 1.3888889e-3f);
-    p = sycl::fma(p, r, 8.3333333e-3f);
-    p = sycl::fma(p, r, 4.1666667e-2f);
-    p = sycl::fma(p, r, 1.6666667e-1f);
-    p = sycl::fma(p, r, 0.5f);
-    p = sycl::fma(p, r, 1.0f);
-    p = sycl::fma(p, r, 1.0f);
-    return sycl::bit_cast<float>(sycl::bit_cast<int>(p) + (static_cast<int>(n) << 23));
-}
+using sycl_math::exp_fast;
 
-template <class U> inline auto GP(const U *p) { return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p); }
-template <class U> inline auto LP(U *p) { return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(p); }
+using sycl_math::GP;
+using sycl_math::LP;
 
 // The matrix unit. A: 16 rows x 16 half, row-major with a row stride. Bp: a 16 x 16 half B operand whose memory is already packed (element (k, n) at (k / 2) * stride + 2n + (k & 1)). Br: a 16 x 16 half B
 // operand in row-major memory (element (k, n) at k * stride + n). C: the 16 x 16 fp32 accumulator. A8 and C8: the same with 8 rows (phase 3: the 8 query heads). A4 and C4: with 4 rows (phase 1: a block of 4 cells). Strides are in elements.
@@ -156,7 +143,7 @@ struct Emu {
 // Floats of split partials for n tokens: per (token, KV head, split) 8 x (m, l) and 8 x D values of O.
 inline size_t ws_floats(int n, int kv_heads, int nsmax) { return nsmax > 1 ? static_cast<size_t>(n) * kv_heads * nsmax * 8 * (D + 2) : 0; }
 // The most splits a token of a model with lists of at most max_cells entries can have.
-inline int nsplit_max(int max_cells) { return max_cells / 512 < 1 ? 1 : max_cells / 512 > NSMAX ? NSMAX : max_cells / 512; }
+inline int nsplit_max(int max_cells) { return sycl_math::nsplit_max<NSMAX>(max_cells); }
 
 template <class M, Keys KEYS> inline void attn_tokens(sycl::queue &q, const float *qv, const half *kk, const half *kv, const int *cells, const int *cnt, float *out, float *ws, int n, int kv_heads, int n_ctx, int max_cells,
                                            int nsmax) {

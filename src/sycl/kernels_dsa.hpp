@@ -14,6 +14,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "sycl_math.hpp"
+
 namespace nc_dsa {
 
 using half = sycl::half;
@@ -25,7 +27,7 @@ constexpr int GR = BK / 16, DPS = D / SGS, NN = DPS / 16, PLD = BK + 2, NSMAX = 
 constexpr float PSCALE = 2048.0f;
 static_assert(T % NQ == 0 && BK % CG == 0 && BK % 16 == 0 && D % SGS == 0 && DPS % 16 == 0 && PLD % 2 == 0, "tile");
 
-constexpr size_t al(size_t b) { return (b + 63) / 64 * 64; }
+using sycl_math::al;
 constexpr size_t o_s = 0, sz_s = static_cast<size_t>(BK) * NQ * 4;
 constexpr size_t o_phi = al(o_s + sz_s), sz_p = static_cast<size_t>(NQ) * PLD * 2;
 constexpr size_t o_plo = al(o_phi + sz_p);
@@ -39,39 +41,8 @@ constexpr size_t LOCAL = al(o_vst + SGS * sz_vst);
 static_assert(o_mx - o_s >= 16ull * D * 4, "output stage");
 static_assert(LOCAL <= 131072 - 4096, "local memory");
 
-inline float exp_acc(float x) {
-    if (x > 88.72283935546875f) return sycl::bit_cast<float>(0x7f800000u);
-    if (x < -103.97207641601562f) return 0.0f;
-    const float n = sycl::rint(x * 1.4426950408889634f);
-    float r = sycl::fma(n, -0.693145751953125f, x);
-    r = sycl::fma(n, -1.4286067653302226e-06f, r);
-    float p = 1.9841270e-4f;
-    p = sycl::fma(p, r, 1.3888889e-3f);
-    p = sycl::fma(p, r, 8.3333333e-3f);
-    p = sycl::fma(p, r, 4.1666667e-2f);
-    p = sycl::fma(p, r, 1.6666667e-1f);
-    p = sycl::fma(p, r, 0.5f);
-    p = sycl::fma(p, r, 1.0f);
-    p = sycl::fma(p, r, 1.0f);
-    const int ni = static_cast<int>(n);
-    return sycl::ldexp(sycl::ldexp(p, ni / 2), ni - ni / 2);
-}
-
-inline float exp_fast(float x) {
-    if (!(x > -86.0f)) return exp_acc(x);
-    const float n = sycl::rint(x * 1.4426950408889634f);
-    float r = sycl::fma(n, -0.693145751953125f, x);
-    r = sycl::fma(n, -1.4286067653302226e-06f, r);
-    float p = 1.9841270e-4f;
-    p = sycl::fma(p, r, 1.3888889e-3f);
-    p = sycl::fma(p, r, 8.3333333e-3f);
-    p = sycl::fma(p, r, 4.1666667e-2f);
-    p = sycl::fma(p, r, 1.6666667e-1f);
-    p = sycl::fma(p, r, 0.5f);
-    p = sycl::fma(p, r, 1.0f);
-    p = sycl::fma(p, r, 1.0f);
-    return sycl::bit_cast<float>(sycl::bit_cast<int>(p) + (static_cast<int>(n) << 23));
-}
+using sycl_math::exp_acc;
+using sycl_math::exp_fast;
 
 // Order-preserving float -> uint32 map (normalizes -0.0f to +0.0f).
 inline uint32_t key_of(float f) {
@@ -80,8 +51,8 @@ inline uint32_t key_of(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-inline int splits(int len, int nsmax) { return sycl::max(1, sycl::min(nsmax, len / 512)); }
-inline int nsplit_max(int max_len) { return max_len / 512 < 1 ? 1 : (max_len / 512 > NSMAX ? NSMAX : max_len / 512); }
+using sycl_math::splits;
+inline int nsplit_max(int max_len) { return sycl_math::nsplit_max<NSMAX>(max_len); }
 inline size_t ws_floats(int n, int nsmax) { return nsmax > 1 ? static_cast<size_t>(n) * nsmax * NQ * (D + 2) : 0; }
 
 // ---- KV + optional token-level indexer key store ---------------------------------------------------------------------------
@@ -211,8 +182,8 @@ inline void dsa_topk(sycl::queue &q, const float *scores, int *cells, int *cnt, 
 }
 
 // ---- Matrix policies for MQA-16 flash attention ----------------------------------------------------------------------------
-template <class U> inline auto GP(const U *p) { return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p); }
-template <class U> inline auto LP(U *p) { return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(p); }
+using sycl_math::GP;
+using sycl_math::LP;
 
 struct Xmx {
     static constexpr bool LARGE_GRF = true;

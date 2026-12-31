@@ -30,28 +30,14 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "sycl_math.hpp"
+
 namespace lp {
 
 using half = sycl::half;
 constexpr int SG = 16;
 
-inline float exp_acc(float x) {  // the port of kernels_attn.cpp (and kernels_misc.cpp): bit-identical, never native::exp
-    if (x > 88.72283935546875f) return sycl::bit_cast<float>(0x7f800000u);
-    if (x < -103.97207641601562f) return 0.0f;
-    const float n = sycl::rint(x * 1.4426950408889634f);
-    float r = sycl::fma(n, -0.693145751953125f, x);
-    r = sycl::fma(n, -1.4286067653302226e-06f, r);
-    float p = 1.9841270e-4f;
-    p = sycl::fma(p, r, 1.3888889e-3f);
-    p = sycl::fma(p, r, 8.3333333e-3f);
-    p = sycl::fma(p, r, 4.1666667e-2f);
-    p = sycl::fma(p, r, 1.6666667e-1f);
-    p = sycl::fma(p, r, 0.5f);
-    p = sycl::fma(p, r, 1.0f);
-    p = sycl::fma(p, r, 1.0f);
-    const int ni = static_cast<int>(n);
-    return sycl::ldexp(sycl::ldexp(p, ni / 2), ni - ni / 2);
-}
+using sycl_math::exp_acc;
 
 // order-preserving map float -> uint32 (scores are sums of relu: no NaN, and -0 does not occur)
 inline uint32_t key_of(float f) {

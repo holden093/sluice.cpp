@@ -17,6 +17,7 @@
 // Device math: see kernels_misc.cpp (division/sqrt IEEE-exact with the flags of CMakeLists.txt; never native::exp).
 #include "sycl_kernels.h"
 #include "sycl_dev.hpp"
+#include "sycl_math.hpp"
 #include "sycl_mem.h"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -36,41 +37,8 @@ using half = sycl::half;
 
 inline sycl::queue &Q() { return sk_queue(); }
 
-inline float exp_acc(float x) {
-    if (x > 88.72283935546875f) return sycl::bit_cast<float>(0x7f800000u);
-    if (x < -103.97207641601562f) return 0.0f;
-    const float n = sycl::rint(x * 1.4426950408889634f);
-    float r = sycl::fma(n, -0.693145751953125f, x);
-    r = sycl::fma(n, -1.4286067653302226e-06f, r);
-    float p = 1.9841270e-4f;
-    p = sycl::fma(p, r, 1.3888889e-3f);
-    p = sycl::fma(p, r, 8.3333333e-3f);
-    p = sycl::fma(p, r, 4.1666667e-2f);
-    p = sycl::fma(p, r, 1.6666667e-1f);
-    p = sycl::fma(p, r, 0.5f);
-    p = sycl::fma(p, r, 1.0f);
-    p = sycl::fma(p, r, 1.0f);
-    const int ni = static_cast<int>(n);
-    return sycl::ldexp(sycl::ldexp(p, ni / 2), ni - ni / 2);
-}
-
-// Bit-identical to exp_acc where the result is a normal float (n >= -125: p is in [0.7, 1.5], so adding n to its exponent field is exact scaling);
-// the rare rest falls back to exp_acc.
-inline float exp_fast(float x) {
-    if (!(x > -86.0f)) return exp_acc(x);
-    const float n = sycl::rint(x * 1.4426950408889634f);
-    float r = sycl::fma(n, -0.693145751953125f, x);
-    r = sycl::fma(n, -1.4286067653302226e-06f, r);
-    float p = 1.9841270e-4f;
-    p = sycl::fma(p, r, 1.3888889e-3f);
-    p = sycl::fma(p, r, 8.3333333e-3f);
-    p = sycl::fma(p, r, 4.1666667e-2f);
-    p = sycl::fma(p, r, 1.6666667e-1f);
-    p = sycl::fma(p, r, 0.5f);
-    p = sycl::fma(p, r, 1.0f);
-    p = sycl::fma(p, r, 1.0f);
-    return sycl::bit_cast<float>(sycl::bit_cast<int>(p) + (static_cast<int>(n) << 23));
-}
+using sycl_math::exp_acc;
+using sycl_math::exp_fast;
 
 constexpr int D = 256;      // head_dim (checked at the call)
 constexpr float PSCALE = 2048.0f; // p is split as halves of 2048 * p, so the low half stays normal
@@ -80,8 +48,8 @@ using jBr = mxe::joint_matrix<sycl::sub_group, half, mxe::use::b, 16, 16, mxe::l
 using jBp = mxe::joint_matrix<sycl::sub_group, half, mxe::use::b, 16, 16, mxe::layout::ext_intel_packed>;
 using jC = mxe::joint_matrix<sycl::sub_group, float, mxe::use::accumulator, 16, 16>;
 
-template <class T> inline auto GP(const T *p) { return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p); }
-template <class T> inline auto LP(T *p) { return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(p); }
+using sycl_math::GP;
+using sycl_math::LP;
 
 struct AttnArgs {
     const float *q;

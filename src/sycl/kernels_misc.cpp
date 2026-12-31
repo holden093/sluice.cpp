@@ -10,6 +10,7 @@
 // the CPU sums in double; the "f32" layout sums plain floats as the earlier shader did.
 #include "sycl_kernels.h"
 #include "sycl_dev.hpp"
+#include "sycl_math.hpp"
 #include "sycl_mem.h"
 #include "sycl_pack.h" // Q4.10k-d hook M0
 
@@ -30,81 +31,17 @@ static inline bool is_q80_wtype(uint32_t wtype) {
     return gguf_is_xe2(wtype);
 }
 
-inline float bits_f(uint32_t u) { return sycl::bit_cast<float>(u); }
-
-// ---- exp ports -------------------------------------------------------------------------------------------------------------
-inline float exp_acc(float x) {
-    if (x > 88.72283935546875f) return bits_f(0x7f800000u);
-    if (x < -103.97207641601562f) return 0.0f;
-    const float n = sycl::rint(x * 1.4426950408889634f);
-    float r = sycl::fma(n, -0.693145751953125f, x);
-    r = sycl::fma(n, -1.4286067653302226e-06f, r);
-    float p = 1.9841270e-4f;
-    p = sycl::fma(p, r, 1.3888889e-3f);
-    p = sycl::fma(p, r, 8.3333333e-3f);
-    p = sycl::fma(p, r, 4.1666667e-2f);
-    p = sycl::fma(p, r, 1.6666667e-1f);
-    p = sycl::fma(p, r, 0.5f);
-    p = sycl::fma(p, r, 1.0f);
-    p = sycl::fma(p, r, 1.0f);
-    const int ni = static_cast<int>(n);
-    return sycl::ldexp(sycl::ldexp(p, ni / 2), ni - ni / 2);
-}
-
-inline float exp_poly(float x) {
-    const float z = sycl::fma(x, bits_f(0x3fb8aa3bu), bits_f(0x4b400000u));
-    const float n = z - bits_f(0x4b400000u);
-    const float b = sycl::fma(-n, bits_f(0x35bfbe8eu), sycl::fma(-n, bits_f(0x3f317200u), x));
-    const uint32_t e = sycl::bit_cast<uint32_t>(z) << 23;
-    const float k = bits_f(e + 0x3f800000u);
-    const float u = b * b;
-    const float j = sycl::fma(sycl::fma(sycl::fma(bits_f(0x3c072010u), b, bits_f(0x3d2b9f17u)), u, sycl::fma(bits_f(0x3e2aaf33u), b, bits_f(0x3efffedbu))), u,
-                              bits_f(0x3f7ffff6u) * b);
-    if (!(sycl::fabs(n) > 126.0f)) return sycl::fma(j, k, k);
-    const uint32_t g = n <= 0.0f ? 0x82000000u : 0u;
-    const float s1 = bits_f(g + 0x7f000000u), s2 = bits_f(e - g);
-    if (sycl::fabs(n) > 192.0f) return s1 * s1;
-    return sycl::fma(s2, j, s2) * s1;
-}
-
-inline float silu_poly(float x) { return x / (1.0f + exp_poly(-x)); }
-inline float sigmoid_acc(float x) { return 1.0f / (1.0f + exp_acc(-x)); }
-
-// ---- compensated float sums --------------------------------------------------------------------------------------------------
-struct FF { float hi, lo; };
-inline FF ff_add_f(FF a, float v, bool comp) {
-    const float s = a.hi + v;
-    if (!comp) return {s, 0.0f};
-    const float bb = s - a.hi;
-    return {s, a.lo + ((a.hi - (s - bb)) + (v - bb))};
-}
-inline FF ff_merge(FF a, FF b, bool comp) {
-    const float s = a.hi + b.hi;
-    if (!comp) return {s, 0.0f};
-    const float bb = s - a.hi;
-    const float e = (a.hi - (s - bb)) + (b.hi - bb);
-    const float t = e + (a.lo + b.lo);
-    const float h = s + t;
-    return {h, t - (h - s)};
-}
-inline float ff_val(FF a) { return a.hi + a.lo; }
-inline FF sg_sum(sycl::sub_group sg, FF a, bool comp) {
-    for (int m = 8; m >= 1; m >>= 1) {
-        const FF b = {sycl::permute_group_by_xor(sg, a.hi, m), sycl::permute_group_by_xor(sg, a.lo, m)};
-        a = ff_merge(a, b, comp);
-    }
-    return a;
-}
-
-// ---- quantization of 32 values held in a sub-group (as sk_quant_q8_0) --------------------------------
-inline void quant32(sycl::sub_group sg, uint32_t lane, float v0, float v1, int8_t *qb, float *d) {
-    const float amax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
-    const float mul = amax != 0.0f ? 127.0f / amax : 0.0f;
-    const float a0 = sycl::rint(v0 * mul), a1 = sycl::rint(v1 * mul);
-    qb[lane] = static_cast<int8_t>(sycl::clamp(a0, -128.0f, 127.0f));
-    qb[lane + 16] = static_cast<int8_t>(sycl::clamp(a1, -128.0f, 127.0f));
-    if (lane == 0) *d = static_cast<float>(static_cast<sycl::half>(amax / 127.0f));
-}
+using sycl_math::bits_f;
+using sycl_math::exp_acc;
+using sycl_math::exp_poly;
+using sycl_math::silu_poly;
+using sycl_math::sigmoid_acc;
+using sycl_math::FF;
+using sycl_math::ff_add_f;
+using sycl_math::ff_merge;
+using sycl_math::ff_val;
+using sycl_math::sg_sum;
+using sycl_math::quant32_sg;
 
 // ==== rmsnorm ================================================================================================================
 inline size_t row_off(uint32_t r, uint32_t inner, uint32_t outer, uint32_t in_) { return static_cast<size_t>(r / inner) * outer + static_cast<size_t>(r % inner) * in_; }
@@ -186,7 +123,7 @@ template <int WG, int VW, bool COMP, int QK, int KM = 0, int HC = 0, bool WRITE_
                         load(g, v[k]);
                         for (int e = 0; e < VW; e++) {
                             const float sq = v[k][e] * v[k][e];
-                            acc = ff_add_f(acc, sq, COMP);
+                            acc = ff_add_f<COMP>(acc, sq);
                         }
                     }
                 }
@@ -196,15 +133,15 @@ template <int WG, int VW, bool COMP, int QK, int KM = 0, int HC = 0, bool WRITE_
                     load(g, tmp);
                     for (int e = 0; e < VW; e++) {
                         const float sq = tmp[e] * tmp[e];
-                        acc = ff_add_f(acc, sq, COMP);
+                        acc = ff_add_f<COMP>(acc, sq);
                     }
                 }
             }
-            acc = sg_sum(sg, acc, COMP);
+            acc = sg_sum<COMP>(sg, acc);
             if (sg.get_local_linear_id() == 0) red[sg.get_group_linear_id()] = acc;
             it.barrier(sycl::access::fence_space::local_space);
             FF tot = red[0];
-            for (int i = 1; i < NSG; i++) tot = ff_merge(tot, red[i], COMP);
+            for (int i = 1; i < NSG; i++) tot = ff_merge<COMP>(tot, red[i]);
             const float scale = 1.0f / sycl::sqrt(ff_val(tot) / static_cast<float>(c.n) + c.eps);
             if constexpr (!WRITE_Y) {
                 if (t == 0) c.sc[r] = scale;
@@ -316,7 +253,7 @@ template <bool COMP, int VW> void rms_sg(const RmsArgs &a) {
                     load(g, v[k]);
                     for (int e = 0; e < VW; e++) {
                         const float sq = v[k][e] * v[k][e];
-                        acc = ff_add_f(acc, sq, COMP);
+                        acc = ff_add_f<COMP>(acc, sq);
                     }
                 }
             }
@@ -326,11 +263,11 @@ template <bool COMP, int VW> void rms_sg(const RmsArgs &a) {
                 load(g, tmp);
                 for (int e = 0; e < VW; e++) {
                     const float sq = tmp[e] * tmp[e];
-                    acc = ff_add_f(acc, sq, COMP);
+                    acc = ff_add_f<COMP>(acc, sq);
                 }
             }
         }
-        acc = sg_sum(sg, acc, COMP);
+        acc = sg_sum<COMP>(sg, acc);
         const float scale = 1.0f / sycl::sqrt(ff_val(acc) / static_cast<float>(c.n) + c.eps);
         auto finish = [&](uint32_t g, const float (&in)[VW]) {
             float o[VW];
@@ -385,8 +322,8 @@ void rms_row128_q8(const RmsArgs &a) {
             v[0] = x0.x(); v[1] = x0.y(); v[2] = x0.z(); v[3] = x0.w(); v[4] = x1.x(); v[5] = x1.y(); v[6] = x1.z(); v[7] = x1.w();
         }
         FF acc = {0.0f, 0.0f};
-        for (int e = 0; e < 8; e++) acc = ff_add_f(acc, v[e] * v[e], true);
-        acc = sg_sum(sg, acc, true);
+        for (int e = 0; e < 8; e++) acc = ff_add_f<true>(acc, v[e] * v[e]);
+        acc = sg_sum<true>(sg, acc);
         const float scale = 1.0f / sycl::sqrt(ff_val(acc) / 128.0f + c.eps);
         float o[8], amax = 0.0f;
         for (int e = 0; e < 8; e++) {
@@ -508,7 +445,7 @@ template <int OP> void ew_quant_launch(const float *x, const float *b, int8_t *q
         const size_t blk = static_cast<size_t>(it.get_group(0)) * 4 + sg.get_group_linear_id();
         if (blk >= nb) return;
         const size_t base = blk * 32;
-        quant32(sg, lane, ew_one<OP>(x, b, nullptr, base + lane, d), ew_one<OP>(x, b, nullptr, base + lane + 16, d), q + base, dq + blk);
+        quant32_sg(sg, lane, ew_one<OP>(x, b, nullptr, base + lane, d), ew_one<OP>(x, b, nullptr, base + lane + 16, d), q + base, dq + blk);
     });
 }
 
@@ -595,10 +532,10 @@ template <int TT, bool COMP> void conv_tile(const float *qkv, const float *state
                 o[i] = silu_poly(s);
                 for (uint32_t k = 0; k + 1 < K; k++) win[i][k] = win[i][k + 1];
                 const float sq = o[i] * o[i];
-                acc = ff_add_f(acc, sq, COMP);
+                acc = ff_add_f<COMP>(acc, sq);
             }
             if (l2) {
-                acc = sg_sum(sg, acc, COMP);
+                acc = sg_sum<COMP>(sg, acc);
                 const float scale = 1.0f / sycl::sqrt(ff_val(acc) / static_cast<float>(S) + l2_eps);
                 for (uint32_t i = 0; i < 8; i++) {
                     const float f = o[i] * scale;
@@ -969,9 +906,9 @@ void route_sg(const float *logits, uint32_t *ids, float *weights, uint32_t n, ui
         for (int i = 0; i < EPL; i++) {
             const uint32_t e = lane + 16u * i;
             p[i] = e < E ? exp_poly(p[i] - mx) : 0.0f;
-            acc = ff_add_f(acc, p[i], true);
+            acc = ff_add_f<true>(acc, p[i]);
         }
-        acc = sg_sum(sg, acc, true);
+        acc = sg_sum<true>(sg, acc);
         const float inv = 1.0f / ff_val(acc);
         for (int i = 0; i < EPL; i++) p[i] = (lane + 16u * i) < E ? p[i] * inv : -1.0f;
         float sum = 0.0f;
@@ -1850,7 +1787,7 @@ static void ew_quant_pack_run_q80(const float *x, const float *b, int8_t *q, flo
             float *ds = ld.template get_multi_ptr<sycl::access::decorated::no>().get() + c;
             for (uint32_t j = 0; j < subs; j++) {
                 const size_t base = row * n_in + static_cast<size_t>(j) * 32;
-                quant32(sg, lane, ew_one<1>(x, b, nullptr, base + lane, 1), ew_one<1>(x, b, nullptr, base + lane + 16, 1), qs, ds);
+                quant32_sg(sg, lane, ew_one<1>(x, b, nullptr, base + lane, 1), ew_one<1>(x, b, nullptr, base + lane + 16, 1), qs, ds);
                 sycl::group_barrier(sg);
                 if (lane < 8) {
                     const uint32_t word = static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * lane])) | (static_cast<uint32_t>(static_cast<uint8_t>(qs[4 * lane + 1])) << 8) |
