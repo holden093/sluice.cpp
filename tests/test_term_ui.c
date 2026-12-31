@@ -1,4 +1,4 @@
-// No-model tests of the terminal helpers in src/term.h: term_clean, term_bar_fit, and key decoding.
+// No-model tests of the terminal helpers in src/term.h: term_clean and key decoding.
 #undef NDEBUG
 #include "term.h"
 #include <assert.h>
