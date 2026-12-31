@@ -9,6 +9,9 @@ ASSETS = (
     ("/web/app.css", "app.css", "text/css; charset=utf-8", "asset_app_css"),
     ("/web/md.js", "md.js", "application/javascript; charset=utf-8", "asset_md_js"),
     ("/web/app.js", "app.js", "application/javascript; charset=utf-8", "asset_app_js"),
+    ("/web/fonts/geist-latin-wght.woff2", "fonts/geist-latin-wght.woff2", "font/woff2", "asset_font_geist"),
+    ("/web/fonts/geist-mono-latin-wght.woff2", "fonts/geist-mono-latin-wght.woff2", "font/woff2", "asset_font_geist_mono"),
+    ("/web/fonts/OFL.txt", "fonts/OFL.txt", "text/plain; charset=utf-8", "asset_font_ofl"),
 )
 
 

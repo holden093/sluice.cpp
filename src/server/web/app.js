@@ -3,13 +3,16 @@
 
   var KEY_STORAGE = "sluice_api_key";
   var SPARK_WINDOW_MS = 60000;
+  var FOOTER_METRICS_MS = 5000;
   var MAX_RIPPLES = 64;
   var TIER_NAMES = ["RAM cached", "NVMe cold", "Prefetched", "Pinned"];
+  // Basalt stone palette: lifted slate/teal for RAM, deep obsidian for NVMe,
+  // muted violet for prefetched, luminous ice for pinned; heat glows into ember.
   var TIER_RGB = [
-    [38, 184, 196],   // 0: RAM cached (#26b8c4)
-    [30, 40, 48],     // 1: NVMe cold (#1e2830)
-    [124, 110, 246],  // 2: Prefetched (#7c6ef6)
-    [168, 240, 255]   // 3: Pinned (#a8f0ff)
+    [52, 82, 92],     // 0: RAM cached
+    [22, 27, 32],     // 1: NVMe cold
+    [79, 72, 148],    // 2: Prefetched
+    [156, 224, 238]   // 3: Pinned
   ];
 
   var reducedMotionQuery = window.matchMedia
@@ -19,7 +22,6 @@
   var state = {
     locked: false,
     authRequired: false,
-    started: false,
     activeTab: "cache",
     status: null,
     statusRaw: "",
@@ -29,10 +31,11 @@
     expertsAbort: null,
     expertsPollTimer: null,
     expertsRetryTimer: null,
-    expertsMode: "matrix", // "matrix" | "hex"
+    footerTimer: null,
+    expertsMode: "hex", // "hex" | "matrix" (defaults to crisp 576-cell hex lattice)
+    expertsExpanded: false,
     experts: {
       available: false,
-      reason: "waiting",
       nLayers: 0,
       nExperts: 0,
       total: 0,
@@ -64,8 +67,11 @@
     hover: null,
     rafId: 0,
     lastFrameMs: 0,
+    loadingRafId: 0,
+    loadingActive: false,
+    loadingSparks: [],
     decodeHist: [],
-    prefillHist: [],
+    encodeHist: [],
     modelsLoaded: false,
     hasThinkingPreset: false,
     hasNonThinkingPreset: false,
@@ -152,6 +158,10 @@
     if (state.expertsRetryTimer) {
       clearTimeout(state.expertsRetryTimer);
       state.expertsRetryTimer = null;
+    }
+    if (state.footerTimer) {
+      clearInterval(state.footerTimer);
+      state.footerTimer = null;
     }
     setExpertStreamDot("off");
   }
@@ -287,6 +297,13 @@
     return Math.round(n).toLocaleString();
   }
 
+  function fmtCompact(n) {
+    if (typeof n !== "number" || !isFinite(n)) return "0";
+    if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "k";
+    return String(Math.round(n));
+  }
+
   function fmtBytesGiB(bytes) {
     if (typeof bytes !== "number" || !isFinite(bytes) || bytes < 0) return "--";
     return (bytes / 1073741824).toFixed(2) + " GiB";
@@ -302,8 +319,24 @@
 
   function fmtTimestamp(sec) {
     if (typeof sec !== "number" || !isFinite(sec)) return "--";
-    var d = new Date(sec * 1000);
-    return d.toLocaleTimeString([], { hour12: false });
+    return new Date(sec * 1000).toLocaleTimeString([], { hour12: false });
+  }
+
+  function nowClock() {
+    return new Date().toLocaleTimeString([], { hour12: false });
+  }
+
+  function niceMax(v) {
+    var base = Math.max(10, v || 0);
+    var p = Math.pow(10, Math.floor(Math.log(base) / Math.LN10));
+    var f = base / p;
+    if (f <= 1.2) return 1.2 * p;
+    if (f <= 1.5) return 1.5 * p;
+    if (f <= 2) return 2 * p;
+    if (f <= 3) return 3 * p;
+    if (f <= 5) return 5 * p;
+    if (f <= 7.5) return 7.5 * p;
+    return 10 * p;
   }
 
   function setExpertStreamDot(mode) {
@@ -317,7 +350,7 @@
           : "Experts stream disconnected";
   }
 
-  // ---- Sparklines
+  // ---- Sparklines (tall, minimal obsidian style)
 
   function pushSparkPoint(arr, value) {
     var now = Date.now();
@@ -330,7 +363,7 @@
     }
   }
 
-  function drawSparkline(canvasId, series, strokeColor, fillColor) {
+  function drawSparkline(canvasId, tickId, series, strokeColor, fillTop, floorMax) {
     var canvas = el(canvasId);
     if (!canvas) return;
     var rect = canvas.getBoundingClientRect();
@@ -345,41 +378,52 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle baseline grid
-    ctx.strokeStyle = "rgba(38, 48, 56, 0.7)";
+    // Hairline baseline
+    ctx.strokeStyle = "#1c2228";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, h - 1.5);
     ctx.lineTo(w, h - 1.5);
     ctx.stroke();
 
+    var rawMax = floorMax || 40;
+    for (var i = 0; i < series.length; i++) {
+      if (series[i].v > rawMax) rawMax = series[i].v;
+    }
+    var maxVal = niceMax(rawMax);
+    var tickEl = el(tickId);
+    if (tickEl) {
+      tickEl.textContent = maxVal >= 100 ? String(Math.round(maxVal)) : fmtNum(maxVal, maxVal < 15 ? 1 : 0);
+    }
+
     if (!series.length) return;
     var now = Date.now();
     var start = now - SPARK_WINDOW_MS;
-    var maxVal = 1;
-    for (var i = 0; i < series.length; i++) {
-      if (series[i].v > maxVal) maxVal = series[i].v;
-    }
-    maxVal *= 1.15;
+    var topPad = 14;
+    var botPad = 3;
 
     var pts = [];
     for (var j = 0; j < series.length; j++) {
       var x = ((series[j].t - start) / SPARK_WINDOW_MS) * w;
       if (x < 0) x = 0;
       if (x > w) x = w;
-      var y = h - 3 - (series[j].v / maxVal) * (h - 7);
+      var y = h - botPad - (Math.min(series[j].v, maxVal) / maxVal) * (h - topPad - botPad);
       pts.push({ x: x, y: y });
     }
     if (pts.length === 1) {
-      pts.unshift({ x: Math.max(0, pts[0].x - 6), y: pts[0].y });
+      pts.unshift({ x: 0, y: pts[0].y });
     }
+
+    var grad = ctx.createLinearGradient(0, topPad, 0, h - botPad);
+    grad.addColorStop(0, fillTop);
+    grad.addColorStop(1, "rgba(11, 13, 15, 0.02)");
 
     ctx.beginPath();
     ctx.moveTo(pts[0].x, h - 1.5);
     for (var k = 0; k < pts.length; k++) ctx.lineTo(pts[k].x, pts[k].y);
     ctx.lineTo(pts[pts.length - 1].x, h - 1.5);
     ctx.closePath();
-    ctx.fillStyle = fillColor;
+    ctx.fillStyle = grad;
     ctx.fill();
 
     ctx.beginPath();
@@ -387,23 +431,182 @@
     for (var m = 1; m < pts.length; m++) ctx.lineTo(pts[m].x, pts[m].y);
     ctx.strokeStyle = strokeColor;
     ctx.lineWidth = 1.6;
+    ctx.lineJoin = "round";
     ctx.stroke();
-
-    var last = pts[pts.length - 1];
-    ctx.beginPath();
-    ctx.arc(last.x, last.y, 2.5, 0, Math.PI * 2);
-    ctx.fillStyle = strokeColor;
-    ctx.fill();
   }
 
   function redrawSparklines() {
-    drawSparkline("spark-decode", state.decodeHist, "#26b8c4", "rgba(38, 184, 196, 0.14)");
-    drawSparkline("spark-prefill", state.prefillHist, "#7c6ef6", "rgba(124, 110, 246, 0.14)");
+    var s = state.status || {};
+    var sp = s.speed || {};
+    var liveDec = typeof sp.generation_live === "number";
+    drawSparkline(
+      "spark-decode",
+      "tick-decode",
+      state.decodeHist,
+      liveDec ? "#ff7a3d" : "#a7b0b8",
+      liveDec ? "rgba(255, 122, 61, 0.16)" : "rgba(167, 176, 184, 0.12)",
+      40
+    );
+    drawSparkline(
+      "spark-encode",
+      "tick-encode",
+      state.encodeHist,
+      "#a7b0b8",
+      "rgba(167, 176, 184, 0.09)",
+      50
+    );
+  }
+
+  // ---- Loading / idle hex lattice banner (matches unloaded stone-wall aesthetic)
+
+  function drawLoadingLattice(ts) {
+    if (!state.loadingActive || document.hidden) {
+      state.loadingRafId = 0;
+      return;
+    }
+    var canvas = el("loading-hex-canvas");
+    var box = el("loading-banner");
+    var rect = box.getBoundingClientRect();
+    var w = Math.max(100, Math.floor(rect.width));
+    var h = Math.max(100, Math.floor(rect.height));
+    var dpr = Math.max(1, window.devicePixelRatio || 1);
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    var ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#0b0d0f";
+    ctx.fillRect(0, 0, w, h);
+
+    var cols = 44;
+    var rad = Math.max(10, w / (Math.sqrt(3) * (cols + 0.5)));
+    var dx = Math.sqrt(3) * rad;
+    var dy = 1.5 * rad;
+    var rows = Math.ceil((h - rad) / dy) + 1;
+    var ox = (w - dx * cols) / 2 + dx * 0.5;
+    var oy = rad;
+
+    // Seed occasional subtle ember sparks while loading
+    if (!reducedMotionQuery.matches && state.loadingSparks.length < 3 && Math.random() < 0.04) {
+      var sr = Math.floor(Math.random() * Math.max(1, rows - 1));
+      var sc = Math.floor(Math.random() * cols);
+      state.loadingSparks.push({ r: sr, c: sc, t0: ts, life: 1600 + Math.random() * 1400 });
+    }
+    var sparks = [];
+    for (var si = 0; si < state.loadingSparks.length; si++) {
+      var sp = state.loadingSparks[si];
+      if (ts - sp.t0 < sp.life) sparks.push(sp);
+    }
+    state.loadingSparks = sparks;
+
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        var cx = ox + c * dx + (r % 2 === 1 ? dx * 0.5 : 0);
+        var cy = oy + r * dy;
+        var hash = Math.sin(r * 12.9898 + c * 78.233) * 43758.5453;
+        var n = hash - Math.floor(hash);
+        var shade = 18 + Math.round(n * 24);
+        var fill = "rgb(" + shade + "," + (shade + 5) + "," + (shade + 9) + ")";
+        for (var k = 0; k < sparks.length; k++) {
+          if (sparks[k].r === r && sparks[k].c === c) {
+            var p = (ts - sparks[k].t0) / sparks[k].life;
+            var a = Math.sin(p * Math.PI);
+            if (a > 0.05) {
+              var er = Math.round(shade + (255 - shade) * a);
+              var eg = Math.round(shade + 5 + (122 - (shade + 5)) * a);
+              var eb = Math.round(shade + 9 + (61 - (shade + 9)) * a);
+              fill = "rgb(" + er + "," + eg + "," + eb + ")";
+            }
+          }
+        }
+        hexPath(ctx, cx, cy, Math.max(3, rad - 1.4));
+        ctx.fillStyle = fill;
+        ctx.fill();
+      }
+    }
+
+    if (!reducedMotionQuery.matches) {
+      state.loadingRafId = requestAnimationFrame(drawLoadingLattice);
+    } else {
+      state.loadingRafId = 0;
+    }
+  }
+
+  function setLoadingBanner(show, label) {
+    var banner = el("loading-banner");
+    var hero = el("hero-grid");
+    banner.classList.toggle("hidden", !show);
+    hero.classList.toggle("hidden", show);
+    if (label) el("loading-caption").textContent = label;
+    if (show && !state.loadingActive) {
+      state.loadingActive = true;
+      state.loadingRafId = requestAnimationFrame(drawLoadingLattice);
+    } else if (!show && state.loadingActive) {
+      state.loadingActive = false;
+      if (state.loadingRafId) {
+        cancelAnimationFrame(state.loadingRafId);
+        state.loadingRafId = 0;
+      }
+      state.loadingSparks = [];
+    }
+  }
+
+  // ---- Footer totals (lightweight /metrics parse)
+
+  function parseMetricsTotals(text) {
+    var reqs = 0;
+    var prompt = 0;
+    var gen = 0;
+    var lines = text.split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      if (!ln || ln.charAt(0) === "#") continue;
+      if (ln.indexOf("sluice_requests_total{") === 0) {
+        var sp = ln.lastIndexOf(" ");
+        if (sp > 0) reqs += Number(ln.slice(sp + 1)) || 0;
+      } else if (ln.indexOf("sluice_prompt_tokens_total ") === 0) {
+        prompt = Number(ln.slice(27)) || 0;
+      } else if (ln.indexOf("sluice_generated_tokens_total ") === 0) {
+        gen = Number(ln.slice(30)) || 0;
+      }
+    }
+    return { reqs: reqs, prompt: prompt, gen: gen };
+  }
+
+  function updateFooterTotals(text) {
+    var tot = parseMetricsTotals(text);
+    el("footer-totals").textContent =
+      fmtInt(tot.reqs) + " requests · " + fmtCompact(tot.prompt) + " prompt · " + fmtCompact(tot.gen) + " output";
+  }
+
+  function refreshMetrics(silent) {
+    if (!silent) el("diag-metrics").textContent = "Loading /metrics...";
+    apiFetch("/metrics")
+      .then(function (resp) {
+        if (resp.status === 401) throw new Error("unauthorized");
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        return resp.text();
+      })
+      .then(function (txt) {
+        state.metricsText = txt;
+        state.metricsLoaded = true;
+        updateFooterTotals(txt);
+        if (state.activeTab === "diag" || !silent) {
+          el("diag-metrics").textContent = txt || "(empty)";
+        }
+      })
+      .catch(function (err) {
+        if (!silent && err && err.message !== "unauthorized") {
+          el("diag-metrics").textContent = "Failed to load /metrics: " + err.message;
+        }
+      });
   }
 
   // ---- Status rendering
 
   function applyStatus(s, rawJson) {
+    var prevState = state.status ? state.status.state : null;
     state.status = s;
     state.statusRaw = rawJson || JSON.stringify(s, null, 2);
     setConnBanner("");
@@ -425,6 +628,14 @@
     var badge = el("state-badge");
     badge.className = "state-badge state-" + srvState.replace(/[^a-z_]/gi, "");
     el("state-text").textContent = srvState;
+
+    var mDot = el("model-dot");
+    mDot.className =
+      "model-dot " +
+      (srvState === "busy" ? "busy" : srvState === "ready" ? "live" : srvState === "loading" || srvState === "starting" ? "loading" : "");
+
+    var isLoading = srvState === "starting" || srvState === "loading";
+    setLoadingBanner(isLoading, srvState === "loading" ? "loading model" : "starting server");
 
     var queueWaiting = s.queue && typeof s.queue.waiting === "number" ? s.queue.waiting : 0;
     var qPill = el("queue-pill");
@@ -470,49 +681,57 @@
           : "GPU telemetry unavailable";
     }
 
-    // Speed hero cards
+    // Hero Column 1: DECODE
     var speed = s.speed || {};
     var decodeIsLive = typeof speed.generation_live === "number";
     var decodeVal = decodeIsLive ? speed.generation_live : speed.generation_last;
-    el("decode-mode").textContent = decodeIsLive ? "live" : "last";
-    el("decode-val").textContent = typeof decodeVal === "number" ? fmtNum(decodeVal, 1) : "--";
+    var decValEl = el("decode-val");
+    el("decode-mode").textContent = decodeIsLive ? "live" : "last request";
+    decValEl.textContent = typeof decodeVal === "number" ? fmtNum(decodeVal, 1) : "-";
+    decValEl.classList.toggle("idle", !decodeIsLive);
+    decValEl.classList.toggle("live", decodeIsLive);
     if (typeof decodeVal === "number") pushSparkPoint(state.decodeHist, decodeVal);
 
-    var prefillVal = speed.prompt_last;
-    el("prefill-val").textContent = typeof prefillVal === "number" ? fmtNum(prefillVal, 1) : "--";
-    if (typeof prefillVal === "number") pushSparkPoint(state.prefillHist, prefillVal);
-    redrawSparklines();
+    var dr = s.drafting;
+    var decSub = "1 slot · " + (srvState === "busy" ? "active" : "idle");
+    if (dr && typeof dr.max === "number" && dr.max > 0 && typeof dr.drafted === "number" && dr.drafted > 0) {
+      var acc = typeof dr.accepted === "number" ? dr.accepted : 0;
+      decSub += " · draft " + Math.round((acc / dr.drafted) * 100) + "% (" + fmtInt(acc) + "/" + fmtInt(dr.drafted) + ")";
+    }
+    el("decode-sub").textContent = decSub;
 
-    // Expert cache hero
+    // Hero Column 2: ENCODE
+    var encodeVal = speed.prompt_last;
+    var encValEl = el("encode-val");
+    encValEl.textContent = typeof encodeVal === "number" ? fmtNum(encodeVal, encodeVal >= 100 ? 0 : 1) : "-";
+    if (typeof encodeVal === "number") pushSparkPoint(state.encodeHist, encodeVal);
+    var encSub =
+      "context " +
+      (cUsed !== null ? fmtInt(cUsed) : "--") +
+      " / " +
+      (cLimit !== null ? fmtInt(cLimit) : "--") +
+      " tok";
+    if (queueWaiting > 0) encSub += " · " + queueWaiting + " queued";
+    el("encode-sub").textContent = encSub;
+
+    if (!isLoading) redrawSparklines();
+
+    // Hero Column 3: EXPERTS
     var ec = s.expert_cache || {};
-    el("cache-hit").textContent = typeof ec.hit_rate === "number" ? fmtNum(ec.hit_rate, 1) + "%" : "--";
+    el("cache-hit").textContent = typeof ec.hit_rate === "number" ? fmtNum(ec.hit_rate, 1) + "%" : "-";
     var phase = ec.phase || "--";
     var phaseEl = el("cache-phase");
     phaseEl.textContent = phase;
-    phaseEl.className = "pill pill-phase" + (phase === "growing" ? " phase-growing" : phase === "released" ? " phase-released" : "");
+    phaseEl.className = "phase-text" + (phase === "growing" ? " phase-growing" : phase === "released" ? " phase-released" : "");
     var szText = typeof ec.size_bytes === "number" ? (ec.size_bytes / 1073741824).toFixed(2) : "--";
     var tgtText = typeof ec.target_bytes === "number" ? (ec.target_bytes / 1073741824).toFixed(2) : "--";
     el("cache-size-text").textContent = szText + " / " + tgtText + " GiB";
-    updateCacheShareBar();
+    updateCacheBreakdown();
 
-    // Drafting hero
-    var dr = s.drafting;
-    if (dr && typeof dr.max === "number" && dr.max > 0) {
-      var drafted = typeof dr.drafted === "number" ? dr.drafted : 0;
-      var accepted = typeof dr.accepted === "number" ? dr.accepted : 0;
-      var pct = drafted > 0 ? (accepted / drafted) * 100 : 0;
-      el("draft-max-pill").textContent = "max " + dr.max;
-      el("draft-rate").textContent = drafted > 0 ? fmtNum(pct, 1) + "%" : "--";
-      el("draft-unit").textContent = drafted > 0 ? "accept" : "";
-      el("draft-bar-fill").style.width = drafted > 0 ? Math.min(100, pct).toFixed(1) + "%" : "0%";
-      el("draft-counts").textContent = fmtInt(accepted) + " accepted / " + fmtInt(drafted) + " drafted";
-    } else {
-      el("draft-max-pill").textContent = "off";
-      el("draft-rate").textContent = "off";
-      el("draft-unit").textContent = "";
-      el("draft-bar-fill").style.width = "0%";
-      el("draft-counts").textContent = "drafting disabled";
-    }
+    // Tab inline badges
+    var gov = s.governor;
+    el("tab-meta-cache").textContent = gov ? (ec.phase || "gov on") : "fixed";
+    el("tab-meta-system").textContent = typeof gpu.clock_mhz === "number" ? "1 GPU" : "CPU";
 
     // Detail tab: Cache & Governor
     el("d-cache-size").textContent = fmtBytesAuto(ec.size_bytes);
@@ -522,7 +741,6 @@
     el("d-cache-slots").textContent =
       state.experts.slotsTotal > 0 ? fmtInt(state.experts.slotsUsed) + " / " + fmtInt(state.experts.slotsTotal) : "--";
 
-    var gov = s.governor;
     if (gov) {
       el("d-gov-target").textContent = fmtBytesAuto(gov.target_bytes);
       el("d-gov-min").textContent = fmtBytesAuto(gov.min_cache_bytes);
@@ -545,7 +763,7 @@
 
     renderCacheEvents(ec.events);
 
-    // Detail tab: System / GPU / Memory
+    // Detail tab: System & Hardware
     el("d-gpu-clock").textContent = typeof gpu.clock_mhz === "number" ? Math.round(gpu.clock_mhz) + " MHz" : "--";
     el("d-gpu-throttled").textContent =
       gpu.throttled === true ? "yes" : gpu.throttled === false ? "no" : "--";
@@ -571,11 +789,23 @@
       el("d-draft-stats").textContent = "--";
     }
 
-    // Diagnostics raw JSON
+    // Diagnostics JSON
     try {
       el("diag-status").textContent = JSON.stringify(s, null, 2);
     } catch (_) {
       el("diag-status").textContent = state.statusRaw;
+    }
+
+    // Pinned footer status line
+    var parts = [nowClock(), "engine", srvState];
+    if (ec.size_bytes >= 0) parts.push("cache " + szText + " / " + tgtText + " GiB");
+    if (typeof gpu.clock_mhz === "number") {
+      parts.push("GPU " + Math.round(gpu.clock_mhz) + " MHz" + (gpu.throttled ? " (throttled)" : ""));
+    }
+    el("footer-status").textContent = parts.join("  ·  ");
+
+    if (prevState === "busy" && srvState !== "busy") {
+      refreshMetrics(true);
     }
   }
 
@@ -622,35 +852,42 @@
     }
   }
 
-  function updateCacheShareBar() {
+  function updateCacheBreakdown() {
     var ex = state.experts;
-    var pinnedPct = 0;
-    var prefetchPct = 0;
-    var ramPct = 0;
-    var nvmePct = 0;
-    var label = "--";
-
     if (ex.available && ex.total > 0) {
       var tot = ex.ramExperts + ex.nvmeExperts + ex.prefetchedExperts + ex.pinnedExperts;
       if (tot > 0) {
-        pinnedPct = (ex.pinnedExperts / tot) * 100;
-        prefetchPct = (ex.prefetchedExperts / tot) * 100;
-        ramPct = (ex.ramExperts / tot) * 100;
-        nvmePct = (ex.nvmeExperts / tot) * 100;
-        var inRamPct = pinnedPct + prefetchPct + ramPct;
-        label = fmtNum(inRamPct, 1) + "% RAM";
+        var ramPct = ((ex.ramExperts + ex.pinnedExperts) / tot) * 100;
+        var pfPct = (ex.prefetchedExperts / tot) * 100;
+        var nvmePct = (ex.nvmeExperts / tot) * 100;
+        el("brk-ram").textContent = fmtNum(ramPct, 1) + "%";
+        el("brk-prefetch").textContent = fmtNum(pfPct, 1) + "%";
+        el("brk-nvme").textContent = fmtNum(nvmePct, 1) + "%";
       }
-    } else if (state.status && state.status.expert_cache && typeof state.status.expert_cache.hit_rate === "number") {
-      ramPct = Math.min(100, Math.max(0, state.status.expert_cache.hit_rate));
-      nvmePct = 100 - ramPct;
-      label = "hit fallback";
+      el("d-cache-tiers").textContent =
+        fmtInt(ex.ramExperts) + " / " + fmtInt(ex.prefetchedExperts) + " / " + fmtInt(ex.pinnedExperts) + " / " + fmtInt(ex.nvmeExperts);
+      updateExpertsCaption();
+      return;
     }
+    el("brk-ram").textContent = "--";
+    el("brk-prefetch").textContent = "--";
+    el("brk-nvme").textContent = "--";
+    el("d-cache-tiers").textContent = "--";
+    el("experts-caption").textContent = "Waiting for telemetry";
+  }
 
-    el("share-pinned").style.width = pinnedPct.toFixed(2) + "%";
-    el("share-prefetch").style.width = prefetchPct.toFixed(2) + "%";
-    el("share-ram").style.width = ramPct.toFixed(2) + "%";
-    el("share-nvme").style.width = nvmePct.toFixed(2) + "%";
-    el("cache-share-label").textContent = label;
+  function updateExpertsCaption() {
+    var ex = state.experts;
+    if (!ex.available || ex.total <= 0) {
+      el("experts-caption").textContent = "Waiting for telemetry";
+      return;
+    }
+    if (state.expertsMode === "hex") {
+      var perCell = state.hexCells.length > 0 ? Math.max(1, Math.round(ex.total / state.hexCells.length)) : 1;
+      el("experts-caption").textContent = perCell + " experts/cell · Glow: active · Amber: NVMe miss";
+    } else {
+      el("experts-caption").textContent = ex.nLayers + " layers × " + ex.nExperts + " experts · Glow: active · Amber: NVMe miss";
+    }
   }
 
   // ---- Status stream + fallback polling
@@ -695,12 +932,8 @@
       signal: ac.signal
     })
       .then(function (resp) {
-        if (resp.status === 401) {
-          throw new Error("unauthorized");
-        }
-        if (!resp.ok) {
-          throw new Error("HTTP " + resp.status);
-        }
+        if (resp.status === 401) throw new Error("unauthorized");
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
         stopStatusPolling();
         return readSseStream(
           resp,
@@ -768,7 +1001,8 @@
         heat: 0,
         rate: 0,
         misses: 0,
-        hasPinned: false
+        cx: 0,
+        cy: 0
       };
     }
     state.hexCols = cols;
@@ -809,7 +1043,7 @@
         "Expert telemetry unavailable",
         "The active model is not running with an expert cache or telemetry is disabled."
       );
-      updateCacheShareBar();
+      updateCacheBreakdown();
       scheduleExpertsRedraw();
       return;
     }
@@ -852,7 +1086,6 @@
       for (var sIdx = 0; sIdx < total; sIdx++) sumRouted += routedArr[sIdx] || 0;
     }
 
-    // Detect whether server sends per-snapshot deltas (reset=1) or cumulative counters (reset=0)
     var totalDelta = ex.prevRoutedTotal >= 0 ? (d.routed_total || 0) - ex.prevRoutedTotal : -1;
     var isDeltaMode = false;
     if (ex.prevRoutedTotal < 0) {
@@ -909,18 +1142,12 @@
     hideExpertsEmpty();
 
     el("ex-slots").textContent = fmtInt(ex.slotsUsed) + " / " + fmtInt(ex.slotsTotal);
-    el("ex-dims").textContent = ex.nLayers + " × " + ex.nExperts;
+    el("ex-dims").textContent = ex.nLayers + "×" + ex.nExperts;
     el("ex-routed").textContent = fmtInt(ex.routedTotal);
     el("ex-misses").textContent = fmtInt(ex.missesTotal);
-    el("leg-ram").textContent = fmtInt(ex.ramExperts);
-    el("leg-nvme").textContent = fmtInt(ex.nvmeExperts);
-    el("leg-prefetch").textContent = fmtInt(ex.prefetchedExperts);
-    el("leg-pinned").textContent = fmtInt(ex.pinnedExperts);
-    if (el("d-cache-slots")) {
-      el("d-cache-slots").textContent = fmtInt(ex.slotsUsed) + " / " + fmtInt(ex.slotsTotal);
-    }
+    el("d-cache-slots").textContent = fmtInt(ex.slotsUsed) + " / " + fmtInt(ex.slotsTotal);
 
-    updateCacheShareBar();
+    updateCacheBreakdown();
     scheduleExpertsRedraw();
   }
 
@@ -1011,10 +1238,11 @@
     var g = baseRgb[1];
     var b = baseRgb[2];
     if (heat > 0.01) {
-      var boost = heat * 0.55;
-      r = Math.min(255, Math.round(r + (255 - r) * boost * 0.45));
-      g = Math.min(255, Math.round(g + (255 - g) * boost * 0.72));
-      b = Math.min(255, Math.round(b + (255 - b) * boost * 0.85));
+      // Ember glow: shift warm toward #ff7a3d / #ffaa70 as routing heats up
+      var t = Math.min(1, heat * 0.9);
+      r = Math.min(255, Math.round(r + (255 - r) * t * 0.85));
+      g = Math.min(255, Math.round(g + (138 - g) * t * 0.72));
+      b = Math.min(255, Math.round(b + (68 - b) * t * 0.45));
     }
     if (miss) {
       r = 255;
@@ -1054,8 +1282,8 @@
     var canvas = el("experts-canvas");
     var dims = resizeExpertsCanvas();
     var ctx = canvas.getContext("2d");
-    ctx.setTransform(dims.dpr, 0, 0, dims.dpr, 0, 0);
-    ctx.fillStyle = "#0a0e11";
+    ctx.setTransform(dprScale(dims.dpr), 0, 0, dprScale(dims.dpr), 0, 0);
+    ctx.fillStyle = "#0b0d0f";
     ctx.fillRect(0, 0, dims.w, dims.h);
 
     var ex = state.experts;
@@ -1073,14 +1301,14 @@
       }
     }
 
-    var padLeft = 36;
-    var padRight = 14;
-    var padTop = 14;
-    var padBottom = 24;
-    var plotW = Math.max(20, dims.w - padLeft - padRight);
-    var plotH = Math.max(20, dims.h - padTop - padBottom);
+    var padLeft = 30;
+    var padRight = 6;
+    var padTop = 6;
+    var padBottom = 18;
 
     if (state.expertsMode === "matrix") {
+      var plotW = Math.max(20, dims.w - padLeft - padRight);
+      var plotH = Math.max(20, dims.h - padTop - padBottom);
       var cw = plotW / ex.nExperts;
       var ch = plotH / ex.nLayers;
       var gap = cw >= 4 && ch >= 4 ? 1 : 0;
@@ -1104,42 +1332,40 @@
         }
       }
 
-      // Axis ticks
-      ctx.fillStyle = "#5d6a76";
-      ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "#5f6b76";
+      ctx.font = '10px "Geist Mono", ui-monospace, monospace';
       ctx.textAlign = "right";
       ctx.textBaseline = "middle";
       var yTicks = [0, Math.floor((ex.nLayers - 1) / 2), ex.nLayers - 1];
       for (var yt = 0; yt < yTicks.length; yt++) {
         var ly = yTicks[yt];
-        ctx.fillText("L" + ly, padLeft - 6, padTop + (ly + 0.5) * ch);
+        ctx.fillText("L" + ly, padLeft - 5, padTop + (ly + 0.5) * ch);
       }
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       var xTicks = [0, Math.floor(ex.nExperts / 4), Math.floor(ex.nExperts / 2), Math.floor((ex.nExperts * 3) / 4), ex.nExperts - 1];
       for (var xt = 0; xt < xTicks.length; xt++) {
         var exi = xTicks[xt];
-        ctx.fillText("E" + exi, padLeft + (exi + 0.5) * cw, padTop + plotH + 6);
+        ctx.fillText("E" + exi, padLeft + (exi + 0.5) * cw, padTop + plotH + 4);
       }
 
-      // Hover cell outline
       if (state.hover && state.hover.mode === "matrix") {
         var hl = state.hover.layer;
         var he = state.hover.expert;
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#e9ecee";
+        ctx.lineWidth = 1.4;
         ctx.strokeRect(padLeft + he * cw - 0.5, padTop + hl * ch - 0.5, Math.max(2, cw + 1), Math.max(2, ch + 1));
       }
     } else {
-      // Compact 576-cell Hex Grid
+      // Compact 576-cell Hex Lattice (dark basalt columns aesthetic)
       var cols = state.hexCols;
       var rows = state.hexRows;
       var cells = state.hexCells;
-      var availW = dims.w - 28;
-      var availH = dims.h - 28;
+      var availW = dims.w - 4;
+      var availH = dims.h - 4;
       var radW = availW / (Math.sqrt(3) * (cols + 0.5));
       var radH = availH / (1.5 * rows + 0.5);
-      var rad = Math.max(4, Math.min(radW, radH));
+      var rad = Math.max(3, Math.min(radW, radH));
       var dx = Math.sqrt(3) * rad;
       var dy = 1.5 * rad;
       var gridW = dx * (cols + 0.5);
@@ -1176,12 +1402,17 @@
         cell.cx = cx;
         cell.cy = cy;
 
-        hexPath(ctx, cx, cy, Math.max(2, rad - 1.1));
+        hexPath(ctx, cx, cy, Math.max(1.8, rad - 0.9));
         ctx.fillStyle = blendColor(TIER_RGB[domTier], maxHeat, sumMiss > 0 && maxHeat > 0.15);
         ctx.fill();
+        if (domTier === 0 && maxHeat < 0.05) {
+          ctx.strokeStyle = "rgba(138, 214, 226, 0.12)";
+          ctx.lineWidth = 0.6;
+          ctx.stroke();
+        }
         if (state.hover && state.hover.mode === "hex" && state.hover.index === ci) {
-          ctx.strokeStyle = "#ffffff";
-          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = "#e9ecee";
+          ctx.lineWidth = 1.5;
           ctx.stroke();
         }
       }
@@ -1210,11 +1441,11 @@
           }
         }
         if (rx < 0 || ry < 0) continue;
-        var rr = 3 + prog * 28;
+        var rr = 3 + prog * 24;
         ctx.beginPath();
         ctx.arc(rx, ry, rr, 0, Math.PI * 2);
         ctx.strokeStyle = "rgba(255, 122, 61, " + ((1 - prog) * rp.strength).toFixed(3) + ")";
-        ctx.lineWidth = 1.8 * (1 - prog * 0.5);
+        ctx.lineWidth = 1.6 * (1 - prog * 0.5);
         ctx.stroke();
       }
       state.ripples = alive;
@@ -1222,6 +1453,10 @@
     }
 
     return hasActiveAnim;
+  }
+
+  function dprScale(dpr) {
+    return dpr;
   }
 
   function animationTick(ts) {
@@ -1238,7 +1473,7 @@
   }
 
   function scheduleExpertsRedraw() {
-    if (document.hidden) return;
+    if (document.hidden || state.loadingActive) return;
     if (reducedMotionQuery.matches) {
       drawExperts(0);
       return;
@@ -1348,28 +1583,8 @@
     el("panel-system").classList.toggle("hidden", tab !== "system");
     el("panel-diag").classList.toggle("hidden", tab !== "diag");
     if (tab === "diag" && !state.metricsLoaded) {
-      refreshMetrics();
+      refreshMetrics(false);
     }
-  }
-
-  function refreshMetrics() {
-    el("diag-metrics").textContent = "Loading /metrics...";
-    apiFetch("/metrics")
-      .then(function (resp) {
-        if (resp.status === 401) throw new Error("unauthorized");
-        if (!resp.ok) throw new Error("HTTP " + resp.status);
-        return resp.text();
-      })
-      .then(function (txt) {
-        state.metricsText = txt;
-        state.metricsLoaded = true;
-        el("diag-metrics").textContent = txt || "(empty)";
-      })
-      .catch(function (err) {
-        if (err && err.message !== "unauthorized") {
-          el("diag-metrics").textContent = "Failed to load /metrics: " + err.message;
-        }
-      });
   }
 
   function copyText(text, btn) {
@@ -1389,7 +1604,8 @@
     var model = "sluice";
     if (state.thinkingOn && state.hasThinkingPreset) model = "sluice:thinking";
     else if (!state.thinkingOn && state.hasNonThinkingPreset) model = "sluice:non-thinking";
-    el("chat-model-pill").textContent = model + (!state.hasThinkingPreset && !state.hasNonThinkingPreset ? (state.thinkingOn ? " · think" : " · no-think") : "");
+    el("chat-model-pill").textContent =
+      model + (!state.hasThinkingPreset && !state.hasNonThinkingPreset ? (state.thinkingOn ? " · think" : " · no-think") : "");
   }
 
   function fetchModels() {
@@ -1675,6 +1891,7 @@
             fmtInt(cTok);
           ui.meta.classList.remove("hidden");
         }
+        refreshMetrics(true);
       })
       .catch(function (err) {
         if (ac.signal.aborted) {
@@ -1706,7 +1923,12 @@
     startStatusStream();
     startExpertsStream();
     fetchModels();
-    if (state.activeTab === "diag") refreshMetrics();
+    refreshMetrics(true);
+    if (!state.footerTimer) {
+      state.footerTimer = setInterval(function () {
+        if (!state.locked && !document.hidden) refreshMetrics(true);
+      }, FOOTER_METRICS_MS);
+    }
   }
 
   function attemptUnlock(candidateKey) {
@@ -1750,12 +1972,30 @@
     el("btn-mode-hex").setAttribute("aria-pressed", mode === "hex" ? "true" : "false");
     state.hover = null;
     hideTooltip();
+    updateExpertsCaption();
+    scheduleExpertsRedraw();
+  }
+
+  function setExpertsExpanded(on) {
+    state.expertsExpanded = on;
+    el("hero-grid").classList.toggle("experts-expanded", on);
+    var btn = el("btn-experts-expand");
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.textContent = on ? "Compact" : "Expand";
+    state.hover = null;
+    hideTooltip();
+    setTimeout(function () {
+      redrawSparklines();
+      scheduleExpertsRedraw();
+    }, 200);
     scheduleExpertsRedraw();
   }
 
   function wireEvents() {
     el("btn-mode-matrix").addEventListener("click", function () { setExpertsMode("matrix"); });
     el("btn-mode-hex").addEventListener("click", function () { setExpertsMode("hex"); });
+    el("btn-experts-expand").addEventListener("click", function () { setExpertsExpanded(!state.expertsExpanded); });
 
     var canvas = el("experts-canvas");
     canvas.addEventListener("mousemove", handleExpertsHover);
@@ -1768,7 +2008,7 @@
       });
     }
 
-    el("btn-metrics-refresh").addEventListener("click", refreshMetrics);
+    el("btn-metrics-refresh").addEventListener("click", function () { refreshMetrics(false); });
     el("btn-metrics-copy").addEventListener("click", function (ev) {
       copyText(el("diag-metrics").textContent || "", ev.currentTarget);
     });
@@ -1834,7 +2074,14 @@
           cancelAnimationFrame(state.rafId);
           state.rafId = 0;
         }
+        if (state.loadingRafId) {
+          cancelAnimationFrame(state.loadingRafId);
+          state.loadingRafId = 0;
+        }
       } else {
+        if (state.loadingActive && !state.loadingRafId) {
+          state.loadingRafId = requestAnimationFrame(drawLoadingLattice);
+        }
         redrawSparklines();
         scheduleExpertsRedraw();
       }
@@ -1847,8 +2094,14 @@
             cancelAnimationFrame(state.rafId);
             state.rafId = 0;
           }
+          if (state.loadingRafId) {
+            cancelAnimationFrame(state.loadingRafId);
+            state.loadingRafId = 0;
+          }
           state.ripples = [];
+          state.loadingSparks = [];
         }
+        if (state.loadingActive) drawLoadingLattice(performance.now());
         scheduleExpertsRedraw();
       });
     }
@@ -1857,10 +2110,13 @@
       var ro = new ResizeObserver(function () {
         redrawSparklines();
         scheduleExpertsRedraw();
+        if (state.loadingActive && reducedMotionQuery.matches) {
+          drawLoadingLattice(performance.now());
+        }
       });
       ro.observe(el("experts-stage"));
-      var hero = document.querySelector(".hero-strip");
-      if (hero) ro.observe(hero);
+      ro.observe(el("hero-grid"));
+      ro.observe(el("loading-banner"));
     } else {
       window.addEventListener("resize", function () {
         redrawSparklines();

@@ -357,7 +357,7 @@ The list holds the model and one entry for each preset. A request with an `anthr
 
 ## Embedded web console
 
-`sluice-server` embeds a zero-dependency web console (HTML, CSS, and JavaScript compiled directly into the binary — no external CDN, fonts, or runtime files on disk). It is enabled by default and can be disabled with `--no-web` or `"web": false` under `server` in `config.json`.
+`sluice-server` embeds a zero-dependency web console (HTML, CSS, JavaScript, and SIL OFL 1.1 Geist / Geist Mono variable fonts compiled directly into the binary — no external CDN or runtime web assets on disk). It is enabled by default and can be disabled with `--no-web` or `"web": false` under `server` in `config.json`.
 
 | Path | Method | Content-Type |
 |---|---|---|
@@ -365,6 +365,9 @@ The list holds the model and one entry for each preset. A request with an `anthr
 | `/web/app.css` | `GET`, `HEAD` | `text/css; charset=utf-8` |
 | `/web/md.js` | `GET`, `HEAD` | `application/javascript; charset=utf-8` |
 | `/web/app.js` | `GET`, `HEAD` | `application/javascript; charset=utf-8` |
+| `/web/fonts/geist-latin-wght.woff2` | `GET`, `HEAD` | `font/woff2` |
+| `/web/fonts/geist-mono-latin-wght.woff2` | `GET`, `HEAD` | `font/woff2` |
+| `/web/fonts/OFL.txt` | `GET`, `HEAD` | `text/plain; charset=utf-8` |
 
 Every web console response carries:
 

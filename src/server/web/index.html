@@ -11,24 +11,34 @@
   <header class="topbar" role="banner">
     <div class="topbar-left">
       <div class="brand" aria-label="sluice console">
-        <svg class="brand-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-          <rect x="2" y="3" width="20" height="3.5" rx="1" fill="#26b8c4"/>
-          <rect x="2" y="9" width="14" height="3.5" rx="1" fill="#a8f0ff"/>
-          <rect x="17.5" y="9" width="4.5" height="3.5" rx="1" fill="#7c6ef6"/>
-          <rect x="2" y="15" width="9" height="3.5" rx="1" fill="#26b8c4" opacity="0.65"/>
-          <rect x="12.5" y="15" width="9.5" height="3.5" rx="1" fill="#ff7a3d"/>
+        <svg class="brand-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <rect x="2" y="3" width="20" height="3.2" rx="0.8" fill="#e9ecee"/>
+          <rect x="2" y="9" width="13" height="3.2" rx="0.8" fill="#ff7a3d"/>
+          <rect x="17" y="9" width="5" height="3.2" rx="0.8" fill="#4f5c66"/>
+          <rect x="2" y="15" width="9" height="3.2" rx="0.8" fill="#4f5c66"/>
+          <rect x="13" y="15" width="9" height="3.2" rx="0.8" fill="#a7b0b8"/>
         </svg>
         <span class="brand-name">sluice</span>
       </div>
 
-      <div class="model-chip" id="model-chip">
-        <span class="model-file mono" id="model-file" title="">--</span>
-        <span class="pill pill-muted hidden" id="model-quant"></span>
-      </div>
+      <span class="top-sep" aria-hidden="true"></span>
 
       <span class="state-badge state-starting" id="state-badge" title="Server state">
         <span class="state-dot" aria-hidden="true"></span>
         <span id="state-text">starting</span>
+      </span>
+
+      <span class="top-readout mono" id="ctx-meter" title="Conversation context usage">
+        <span class="top-k">CTX</span>
+        <span id="ctx-meter-val">-- / --</span>
+        <span class="mini-bar" aria-hidden="true">
+          <span class="mini-bar-fill" id="ctx-bar-fill"></span>
+        </span>
+      </span>
+
+      <span class="top-readout mono gpu-chip" id="gpu-chip" title="GPU clock and throttle status">
+        <span id="gpu-clock">--</span>
+        <span class="pill pill-throttle hidden" id="gpu-throttle">THROTTLED</span>
       </span>
 
       <span class="pill pill-queue hidden" id="queue-pill" title="Requests waiting in queue">
@@ -37,30 +47,22 @@
     </div>
 
     <div class="topbar-right">
-      <div class="top-meter" id="ctx-meter" title="Conversation context usage">
-        <span class="top-meter-label">CTX</span>
-        <div class="mini-bar" aria-hidden="true">
-          <div class="mini-bar-fill" id="ctx-bar-fill"></div>
-        </div>
-        <span class="mono top-meter-val" id="ctx-meter-val">-- / --</span>
+      <div class="model-pill" id="model-chip">
+        <span class="model-dot" id="model-dot" aria-hidden="true"></span>
+        <span class="model-file mono" id="model-file" title="">--</span>
+        <span class="model-quant mono hidden" id="model-quant"></span>
       </div>
 
-      <div class="gpu-chip" id="gpu-chip" title="GPU clock and throttle status">
-        <span class="mono" id="gpu-clock">--</span>
-        <span class="pill pill-throttle hidden" id="gpu-throttle">THROTTLED</span>
-      </div>
-
-      <button type="button" class="btn btn-primary" id="btn-chat-toggle" aria-expanded="false" aria-controls="chat-drawer">
-        <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
-          <path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h11A1.5 1.5 0 0 1 17 4.5v8a1.5 1.5 0 0 1-1.5 1.5H9l-4 3v-3H4.5A1.5 1.5 0 0 1 3 12.5v-8z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+      <button type="button" class="icon-btn" id="btn-chat-toggle" title="Chat drawer" aria-label="Toggle chat drawer" aria-expanded="false" aria-controls="chat-drawer">
+        <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+          <path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h11A1.5 1.5 0 0 1 17 4.5v8a1.5 1.5 0 0 1-1.5 1.5H9l-4 3v-3H4.5A1.5 1.5 0 0 1 3 12.5v-8z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
         </svg>
-        <span>Chat</span>
       </button>
 
-      <button type="button" class="btn btn-icon" id="btn-key-open" title="API Key" aria-label="Manage API key">
+      <button type="button" class="icon-btn" id="btn-key-open" title="API Key" aria-label="Manage API key">
         <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-          <circle cx="7" cy="10" r="3.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
-          <path d="M10.5 10H17M14.5 10v2.5M17 10v2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          <circle cx="7" cy="10" r="3.4" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M10.4 10H17M14.4 10v2.4M17 10v2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
         </svg>
         <span class="key-dot hidden" id="key-dot" aria-hidden="true"></span>
       </button>
@@ -72,123 +74,104 @@
       <span id="conn-banner-text"></span>
     </div>
 
-    <section class="hero-strip" aria-label="Key live metrics">
-      <article class="card metric-card">
-        <div class="metric-head">
-          <span class="metric-label">Decode</span>
-          <span class="pill pill-subtle" id="decode-mode">last</span>
+    <section class="loading-banner hidden" id="loading-banner" aria-label="Model loading">
+      <canvas id="loading-hex-canvas" aria-hidden="true"></canvas>
+      <div class="loading-caption mono" id="loading-caption">loading model</div>
+    </section>
+
+    <section class="hero-grid" id="hero-grid" aria-label="Live throughput and active experts">
+      <div class="hero-col">
+        <div class="hero-kicker">
+          <span class="hero-label">DECODE</span>
+          <span class="hero-qual" id="decode-mode">last request</span>
         </div>
-        <div class="metric-value-row">
-          <span class="metric-value mono" id="decode-val">--</span>
-          <span class="metric-unit">tok/s</span>
+        <div class="hero-fig-row">
+          <span class="hero-fig mono idle" id="decode-val">-</span>
+          <span class="hero-unit mono">tok/s</span>
         </div>
-        <div class="spark-wrap">
+        <div class="hero-sub mono" id="decode-sub">1 slot · idle</div>
+        <div class="hero-chart-box">
+          <span class="chart-tick mono" id="tick-decode"></span>
           <canvas class="sparkline" id="spark-decode" aria-label="Decode throughput over the last 60 seconds"></canvas>
         </div>
-      </article>
+      </div>
 
-      <article class="card metric-card">
-        <div class="metric-head">
-          <span class="metric-label">Prefill</span>
-          <span class="pill pill-subtle">last</span>
+      <div class="hero-col">
+        <div class="hero-kicker">
+          <span class="hero-label">ENCODE</span>
+          <span class="hero-qual" id="encode-mode">last prompt</span>
         </div>
-        <div class="metric-value-row">
-          <span class="metric-value mono" id="prefill-val">--</span>
-          <span class="metric-unit">tok/s</span>
+        <div class="hero-fig-row">
+          <span class="hero-fig mono idle" id="encode-val">-</span>
+          <span class="hero-unit mono">tok/s</span>
         </div>
-        <div class="spark-wrap">
-          <canvas class="sparkline" id="spark-prefill" aria-label="Prefill throughput over the last 60 seconds"></canvas>
+        <div class="hero-sub mono" id="encode-sub">context -- / -- tok</div>
+        <div class="hero-chart-box">
+          <span class="chart-tick mono" id="tick-encode"></span>
+          <canvas class="sparkline" id="spark-encode" aria-label="Encode throughput over the last 60 seconds"></canvas>
         </div>
-      </article>
+      </div>
 
-      <article class="card metric-card">
-        <div class="metric-head">
-          <span class="metric-label">Expert Cache</span>
-          <span class="pill pill-phase" id="cache-phase">--</span>
+      <div class="hero-col hero-experts" id="hero-experts-col">
+        <div class="hero-kicker">
+          <div class="hero-kicker-left">
+            <span class="hero-label">EXPERTS</span>
+            <span class="hero-qual" id="cache-phase-qual">cache hit</span>
+          </div>
+          <div class="experts-controls">
+            <span class="stream-dot" id="ex-stream-dot" title="Experts stream status"></span>
+            <div class="segmented" role="group" aria-label="Expert visualizer layout">
+              <button type="button" class="seg-btn active" id="btn-mode-hex" aria-pressed="true">Hex</button>
+              <button type="button" class="seg-btn" id="btn-mode-matrix" aria-pressed="false">Matrix</button>
+            </div>
+            <button type="button" class="seg-expand" id="btn-experts-expand" aria-pressed="false" title="Toggle full-width view">Expand</button>
+          </div>
         </div>
-        <div class="metric-value-row">
-          <span class="metric-value mono" id="cache-hit">--</span>
-          <span class="metric-unit">hit</span>
+        <div class="hero-fig-row">
+          <span class="hero-fig mono" id="cache-hit">-</span>
+          <span class="hero-unit mono hero-unit-dot"><i class="dot-ram" aria-hidden="true"></i>RAM</span>
         </div>
-        <div class="share-bar" title="RAM vs NVMe expert share">
-          <div class="share-seg share-pinned" id="share-pinned"></div>
-          <div class="share-seg share-prefetch" id="share-prefetch"></div>
-          <div class="share-seg share-ram" id="share-ram"></div>
-          <div class="share-seg share-nvme" id="share-nvme"></div>
-        </div>
-        <div class="metric-foot mono">
+        <div class="hero-sub hero-sub-inline mono" id="experts-breakdown">
+          <span class="brk-item"><i class="brk-dot brk-ram"></i>RAM <span id="brk-ram">--</span></span>
+          <span class="brk-item"><i class="brk-dot brk-prefetch"></i>Prefetch <span id="brk-prefetch">--</span></span>
+          <span class="brk-item"><i class="brk-dot brk-nvme"></i>NVMe <span id="brk-nvme">--</span></span>
+          <span class="brk-sep" aria-hidden="true">·</span>
           <span id="cache-size-text">-- / -- GiB</span>
-          <span id="cache-share-label">--</span>
+          <span class="brk-sep" aria-hidden="true">·</span>
+          <span class="phase-text" id="cache-phase">--</span>
         </div>
-      </article>
-
-      <article class="card metric-card">
-        <div class="metric-head">
-          <span class="metric-label">Drafting</span>
-          <span class="pill pill-subtle" id="draft-max-pill">off</span>
-        </div>
-        <div class="metric-value-row">
-          <span class="metric-value mono" id="draft-rate">off</span>
-          <span class="metric-unit" id="draft-unit"></span>
-        </div>
-        <div class="mini-bar draft-bar" aria-hidden="true">
-          <div class="mini-bar-fill draft-fill" id="draft-bar-fill"></div>
-        </div>
-        <div class="metric-foot mono">
-          <span id="draft-counts">0 accepted / 0 drafted</span>
-        </div>
-      </article>
-    </section>
-
-    <section class="card experts-card" aria-label="Live active experts visualizer">
-      <div class="experts-head">
-        <div class="experts-title-group">
-          <h2 class="section-title">Active Experts</h2>
-          <div class="experts-stats mono" id="experts-stats">
-            <span class="stat-chip" title="Cache slots used / total">slots <strong id="ex-slots">--</strong></span>
-            <span class="stat-chip" title="Grid dimensions"><strong id="ex-dims">--</strong></span>
-            <span class="stat-chip" title="Routed lookups"><strong id="ex-routed">0</strong> routed</span>
-            <span class="stat-chip stat-miss" title="NVMe misses"><strong id="ex-misses">0</strong> misses</span>
+        <div class="experts-stage" id="experts-stage">
+          <canvas id="experts-canvas" aria-label="Live expert residency and routing map"></canvas>
+          <div class="experts-empty" id="experts-empty">
+            <div class="empty-title" id="experts-empty-title">Waiting for expert telemetry</div>
+            <div class="empty-sub" id="experts-empty-sub">Connects to /v1/sluice/experts/stream when an expert cache is active.</div>
           </div>
         </div>
-
-        <div class="experts-controls">
-          <span class="stream-dot" id="ex-stream-dot" title="Experts stream status"></span>
-          <div class="segmented" role="group" aria-label="Expert visualizer layout">
-            <button type="button" class="seg-btn active" id="btn-mode-matrix" aria-pressed="true">Matrix</button>
-            <button type="button" class="seg-btn" id="btn-mode-hex" aria-pressed="false">Hex 576</button>
-          </div>
+        <div class="experts-foot mono">
+          <span id="experts-caption">Waiting for telemetry</span>
+          <span class="experts-foot-meta" id="experts-foot-meta">
+            <span id="ex-slots">--</span> slots · <span id="ex-dims">--</span> · <span id="ex-routed">0</span> routed · <span class="miss-num" id="ex-misses">0</span> misses
+          </span>
         </div>
-      </div>
-
-      <div class="experts-legend">
-        <span class="legend-item"><i class="swatch sw-ram"></i>RAM cached <span class="mono" id="leg-ram">0</span></span>
-        <span class="legend-item"><i class="swatch sw-nvme"></i>NVMe cold <span class="mono" id="leg-nvme">0</span></span>
-        <span class="legend-item"><i class="swatch sw-prefetch"></i>Prefetched <span class="mono" id="leg-prefetch">0</span></span>
-        <span class="legend-item"><i class="swatch sw-pinned"></i>Pinned <span class="mono" id="leg-pinned">0</span></span>
-        <span class="legend-item"><i class="swatch sw-miss"></i>NVMe miss pulse</span>
-      </div>
-
-      <div class="experts-stage" id="experts-stage">
-        <canvas id="experts-canvas" aria-label="Live expert residency and routing map"></canvas>
-        <div class="experts-empty" id="experts-empty">
-          <div class="empty-title" id="experts-empty-title">Waiting for expert telemetry</div>
-          <div class="empty-sub" id="experts-empty-sub">Connects to /v1/sluice/experts/stream when the model exposes an expert cache.</div>
-        </div>
-        <div class="experts-tooltip hidden mono" id="experts-tooltip" role="tooltip"></div>
       </div>
     </section>
 
-    <section class="card tabs-card" aria-label="Server details">
+    <section class="tabs-section" aria-label="Server details">
       <div class="tabs-bar" role="tablist" aria-label="Detail views">
-        <button type="button" class="tab-btn active" role="tab" id="tab-cache" aria-selected="true" aria-controls="panel-cache" data-tab="cache">Cache &amp; Governor</button>
-        <button type="button" class="tab-btn" role="tab" id="tab-system" aria-selected="false" aria-controls="panel-system" data-tab="system">System / GPU / Memory</button>
-        <button type="button" class="tab-btn" role="tab" id="tab-diag" aria-selected="false" aria-controls="panel-diag" data-tab="diag">Diagnostics</button>
+        <button type="button" class="tab-btn active" role="tab" id="tab-cache" aria-selected="true" aria-controls="panel-cache" data-tab="cache">
+          Cache &amp; Governor <span class="tab-meta mono" id="tab-meta-cache">--</span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" id="tab-system" aria-selected="false" aria-controls="panel-system" data-tab="system">
+          System &amp; Hardware <span class="tab-meta mono" id="tab-meta-system">--</span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" id="tab-diag" aria-selected="false" aria-controls="panel-diag" data-tab="diag">
+          Diagnostics
+        </button>
       </div>
 
       <div class="tab-panel" id="panel-cache" role="tabpanel" aria-labelledby="tab-cache">
         <div class="kv-grid" id="cache-kv-grid">
-          <div class="kv-box">
+          <div class="kv-group">
             <h3 class="sub-title">Expert Cache</h3>
             <dl class="kv-list">
               <div><dt>Size</dt><dd class="mono" id="d-cache-size">--</dd></div>
@@ -196,10 +179,11 @@
               <div><dt>Hit rate</dt><dd class="mono" id="d-cache-hit">--</dd></div>
               <div><dt>Phase</dt><dd class="mono" id="d-cache-phase">--</dd></div>
               <div><dt>Slots</dt><dd class="mono" id="d-cache-slots">--</dd></div>
+              <div><dt>RAM / Prefetch / Pinned / NVMe</dt><dd class="mono" id="d-cache-tiers">--</dd></div>
             </dl>
           </div>
 
-          <div class="kv-box">
+          <div class="kv-group">
             <h3 class="sub-title">Memory Governor</h3>
             <dl class="kv-list">
               <div><dt>Target</dt><dd class="mono" id="d-gov-target">off</dd></div>
@@ -210,7 +194,7 @@
             </dl>
           </div>
 
-          <div class="kv-box">
+          <div class="kv-group">
             <h3 class="sub-title">Restore Points</h3>
             <dl class="kv-list">
               <div><dt>Count</dt><dd class="mono" id="d-rp-count">--</dd></div>
@@ -242,7 +226,7 @@
 
       <div class="tab-panel hidden" id="panel-system" role="tabpanel" aria-labelledby="tab-system">
         <div class="kv-grid">
-          <div class="kv-box">
+          <div class="kv-group">
             <h3 class="sub-title">GPU</h3>
             <dl class="kv-list">
               <div><dt>Clock</dt><dd class="mono" id="d-gpu-clock">--</dd></div>
@@ -251,7 +235,7 @@
             </dl>
           </div>
 
-          <div class="kv-box">
+          <div class="kv-group">
             <h3 class="sub-title">Memory &amp; Context</h3>
             <dl class="kv-list">
               <div><dt>Available</dt><dd class="mono" id="d-mem-avail">--</dd></div>
@@ -262,7 +246,7 @@
             </dl>
           </div>
 
-          <div class="kv-box">
+          <div class="kv-group">
             <h3 class="sub-title">Queue, Thinking &amp; Drafting</h3>
             <dl class="kv-list">
               <div><dt>Queue waiting</dt><dd class="mono" id="d-queue">--</dd></div>
@@ -303,6 +287,13 @@
     </section>
   </main>
 
+  <footer class="footerbar mono" role="contentinfo">
+    <div class="footer-left" id="footer-status">starting</div>
+    <div class="footer-right" id="footer-totals"></div>
+  </footer>
+
+  <div class="experts-tooltip hidden mono" id="experts-tooltip" role="tooltip"></div>
+
   <div class="drawer-backdrop hidden" id="chat-backdrop"></div>
   <aside class="chat-drawer" id="chat-drawer" aria-label="Chat drawer" aria-hidden="true">
     <div class="drawer-head">
@@ -316,7 +307,7 @@
           <button type="button" class="seg-btn" id="btn-think-off" aria-pressed="false">Non-thinking</button>
         </div>
         <button type="button" class="btn btn-sm" id="btn-chat-clear">New Chat</button>
-        <button type="button" class="btn btn-icon btn-sm" id="btn-chat-close" aria-label="Close chat drawer">&times;</button>
+        <button type="button" class="icon-btn" id="btn-chat-close" aria-label="Close chat drawer">&times;</button>
       </div>
     </div>
 
@@ -330,10 +321,10 @@
     <form class="chat-composer" id="chat-form">
       <textarea id="chat-input" rows="2" placeholder="Ask something... (Enter sends, Shift+Enter newline)" aria-label="Message input"></textarea>
       <div class="composer-actions">
-        <span class="composer-hint" id="chat-hint">Enter to send</span>
+        <span class="composer-hint mono" id="chat-hint">Enter to send</span>
         <div class="composer-btns">
           <button type="button" class="btn btn-danger hidden" id="btn-chat-stop">Stop</button>
-          <button type="submit" class="btn btn-primary" id="btn-chat-send">Send</button>
+          <button type="submit" class="btn btn-accent" id="btn-chat-send">Send</button>
         </div>
       </div>
     </form>
@@ -343,7 +334,7 @@
     <div class="modal-card">
       <div class="modal-head">
         <h2 id="lock-title">API Key Required</h2>
-        <button type="button" class="btn btn-icon btn-sm hidden" id="btn-lock-close" aria-label="Close dialog">&times;</button>
+        <button type="button" class="icon-btn hidden" id="btn-lock-close" aria-label="Close dialog">&times;</button>
       </div>
       <p class="modal-desc">Enter the server bearer key. It is kept only in this tab's session storage and sent via the Authorization header.</p>
       <div class="modal-error hidden" id="lock-error" role="alert"></div>
@@ -352,7 +343,7 @@
         <input type="password" id="lock-key-input" class="text-input mono" placeholder="Enter API key" autocomplete="off" spellcheck="false">
         <div class="modal-actions">
           <button type="button" class="btn btn-sm hidden" id="btn-lock-clear">Clear Key</button>
-          <button type="submit" class="btn btn-primary" id="btn-lock-submit">Unlock</button>
+          <button type="submit" class="btn btn-accent" id="btn-lock-submit">Unlock</button>
         </div>
       </form>
     </div>

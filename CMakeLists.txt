@@ -248,6 +248,7 @@ install(FILES LICENSE CHANGELOG.md DESTINATION share/doc/sluice)
 install(FILES third_party/yyjson/LICENSE DESTINATION share/doc/sluice/licenses RENAME yyjson-LICENSE)
 install(FILES third_party/llhttp/LICENSE DESTINATION share/doc/sluice/licenses RENAME llhttp-LICENSE)
 install(FILES third_party/llhttp/LICENSE-MIT DESTINATION share/doc/sluice/licenses RENAME llhttp-LICENSE-MIT)
+install(FILES src/server/web/fonts/OFL.txt DESTINATION share/doc/sluice/licenses RENAME geist-OFL.txt)
 
 enable_testing()
 

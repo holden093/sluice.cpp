@@ -578,7 +578,7 @@ def test_key_and_bind(binary):
         chat = json.dumps({"messages": [{"role": "user", "content": "keyed"}]})
         json_type = {"Content-Type": "application/json"}
         check(call(s.tcp(), "GET", "/health")[0] == 200, "/health needs no key")
-        for web_path in ("/", "/web/app.js"):
+        for web_path in ("/", "/web/app.js", "/web/fonts/geist-latin-wght.woff2", "/web/fonts/geist-mono-latin-wght.woff2"):
             status, _ = call(s.tcp(), "GET", web_path)
             check(status == 200, "%s shell loads without key: %d" % (web_path, status))
         for method, path, body in [("GET", "/v1/models", None), ("GET", "/v1/sluice/status", None), ("GET", "/metrics", None),
@@ -1538,6 +1538,9 @@ def test_web_console(s, make):
         ("/web/app.css", "text/css; charset=utf-8"),
         ("/web/md.js", "application/javascript; charset=utf-8"),
         ("/web/app.js", "application/javascript; charset=utf-8"),
+        ("/web/fonts/geist-latin-wght.woff2", "font/woff2"),
+        ("/web/fonts/geist-mono-latin-wght.woff2", "font/woff2"),
+        ("/web/fonts/OFL.txt", "text/plain; charset=utf-8"),
     ]:
         status, headers, body = get(conn, path)
         check(status == 200 and headers["Content-Type"] == ctype and len(body) > 0, "%s: %d %r" % (path, status, headers))
@@ -1570,7 +1573,7 @@ def test_web_disabled(binary):
         f.write(KEY + "\n")
     s = Server(binary, "--no-web", "1")
     try:
-        for path in ("/", "/web/app.js"):
+        for path in ("/", "/web/app.js", "/web/fonts/geist-latin-wght.woff2"):
             status, _, _ = get(s.tcp(), path)
             check(status == 404, "--no-web %s: %d" % (path, status))
         s.stop()

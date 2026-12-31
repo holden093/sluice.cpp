@@ -13,6 +13,9 @@ if(NOT DEFINED SLUICE_WEB_ASSETS_C)
             "${_sluice_web_dir}/app.css"
             "${_sluice_web_dir}/md.js"
             "${_sluice_web_dir}/app.js"
+            "${_sluice_web_dir}/fonts/geist-latin-wght.woff2"
+            "${_sluice_web_dir}/fonts/geist-mono-latin-wght.woff2"
+            "${_sluice_web_dir}/fonts/OFL.txt"
         COMMENT "Generating embedded web console assets"
         VERBATIM
     )
