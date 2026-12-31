@@ -23,6 +23,7 @@ typedef struct {
     // qwen4exp (src/arch_qwen4exp.c): hyper-connections, the sparse-attention indexer, the n-gram (PLE) embedding. Zero in every other architecture.
     struct {
         int hc, hc_rank;                     // residual streams, bottleneck rank of the mixers
+        int rope_sections[4];                // IMRoPE dimension sections (e.g. [11, 11, 10, 0]); all 0 when absent
         int idx_heads, idx_dim, idx_top_k;   // indexer query heads, key width, token budget
         int compress[64];                    // per block: the indexer's block size (0: no indexer)
         int is_attn[64];                     // per block: 1 for a full-attention block (recurrent_layers false)

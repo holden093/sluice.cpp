@@ -152,7 +152,7 @@ int q4_mtp_gpu(model *m, const int *tokens, const float *h_in, int n, float *h_o
     g->q4_pf_on = 0; // the head's experts are resident: no read-ahead, no cache visit
     g->q4_batch_n = n;
     g->q4_delay_iters = getenv("SLUICE_TEST_Q4_DELAY_ITERS") ? atoi(getenv("SLUICE_TEST_Q4_DELAY_ITERS")) : 0;
-    for (int t = 0; t < n; t++) model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
+    for (int t = 0; t < n; t++) model_rope_table(m, (m->rope_pos - m->n_past) + pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
     // the input of each stream, as model_q4_mtp_forward builds it
     if (gguf_is_xe2(m->embd_type))
         for (int t = 0; t < n; t++) model_read_embed_row(m, tokens[t], a->cur + (size_t)t * (size_t)D);

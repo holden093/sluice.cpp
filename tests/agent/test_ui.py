@@ -147,7 +147,8 @@ class Session:
         base = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "COLORTERM", "COLORFGBG", "LC_ALL",
                                                                  "LC_CTYPE", "SLUICE_AGENT_THEME")}
         Session.count = getattr(Session, "count", 0) + 1
-        base.update(TERM="xterm", LANG="C.UTF-8", XDG_STATE_HOME="%s/session-state-%d" % (WORK, Session.count))  # one for each session
+        base.update(TERM="xterm", LANG="C.UTF-8", SLUICE_AGENT_NO_SYS_CLIPBOARD="1",
+                    XDG_STATE_HOME="%s/session-state-%d" % (WORK, Session.count))  # one for each session
 
         base.update(env or {})
         self.p = subprocess.Popen(LAUNCHER + [AGENT, *args], stdin=self.slave, stdout=self.slave, stderr=self.slave,
@@ -700,7 +701,7 @@ def main():
         s.send("alpha beta\r")
         s.sees("You said: alpha beta")
         s.send("/copy\r")
-        s.sees("copied 20 bytes to clipboard")
+        s.sees("copied 20 bytes (OSC 52 only — install wl-copy/xclip)")
         m = re.search(rb"\x1b\]52;c;([A-Za-z0-9+/=]+)\x07", s.out[before:])
         check(m is not None and base64.b64decode(m.group(1)) == b"You said: alpha beta", "OSC 52 reply mismatch")
         # /copy code extracts fenced block
@@ -708,7 +709,7 @@ def main():
         s.send("here\x1b\r```c\x1b\rint x = 7;\x1b\r```\r")
         s.sees("int x = 7;")
         s.send("/copy code\r")
-        s.sees("copied 10 bytes to clipboard")
+        s.sees("copied 10 bytes (OSC 52 only — install wl-copy/xclip)")
         m = re.search(rb"\x1b\]52;c;([A-Za-z0-9+/=]+)\x07", s.out[before:])
         check(m is not None and base64.b64decode(m.group(1)) == b"int x = 7;", "OSC 52 code mismatch")
         # /copy N and out-of-range refusal

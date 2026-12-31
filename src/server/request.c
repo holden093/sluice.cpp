@@ -1,11 +1,124 @@
 #include "request.h"
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "yyjson.h"
+
+#define MAX_DECODED_IMAGE_BYTES (16u * 1024u * 1024u)
+
+// ---- self-contained SHA-256 (FIPS 180-4) and strict base64 for image parts
+
+static uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_transform(uint32_t st[8], const uint8_t block[64]) {
+    static const uint32_t K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)block[i * 4] << 24) | ((uint32_t)block[i * 4 + 1] << 16) |
+               ((uint32_t)block[i * 4 + 2] << 8) | (uint32_t)block[i * 4 + 3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+    uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + K[i] + w[i];
+        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+static void srv_sha256_hex(const uint8_t *data, size_t len, char out[65]) {
+    uint32_t st[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    uint8_t buf[64];
+    size_t off = 0;
+    while (len - off >= 64) {
+        sha256_transform(st, data + off);
+        off += 64;
+    }
+    size_t rem = len - off;
+    if (rem) memcpy(buf, data + off, rem);
+    buf[rem++] = 0x80;
+    if (rem > 56) {
+        memset(buf + rem, 0, 64 - rem);
+        sha256_transform(st, buf);
+        rem = 0;
+    }
+    memset(buf + rem, 0, 56 - rem);
+    uint64_t bits = (uint64_t)len * 8u;
+    for (int i = 0; i < 8; i++) buf[56 + i] = (uint8_t)(bits >> (56 - i * 8));
+    sha256_transform(st, buf);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        out[i * 8 + 0] = hex[(st[i] >> 28) & 15];
+        out[i * 8 + 1] = hex[(st[i] >> 24) & 15];
+        out[i * 8 + 2] = hex[(st[i] >> 20) & 15];
+        out[i * 8 + 3] = hex[(st[i] >> 16) & 15];
+        out[i * 8 + 4] = hex[(st[i] >> 12) & 15];
+        out[i * 8 + 5] = hex[(st[i] >> 8) & 15];
+        out[i * 8 + 6] = hex[(st[i] >> 4) & 15];
+        out[i * 8 + 7] = hex[st[i] & 15];
+    }
+    out[64] = 0;
+}
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static int valid_image_media(const char *mt) {
+    return mt && (!strcmp(mt, "image/jpeg") || !strcmp(mt, "image/png") || !strcmp(mt, "image/webp") ||
+                  !strcmp(mt, "image/gif") || !strcmp(mt, "image/bmp") || !strcmp(mt, "image/tiff") ||
+                  !strcmp(mt, "image/x-tiff"));
+}
+
+static int sniffable_image_media(const char *mt) {
+    return mt && (!strcmp(mt, "application/octet-stream") || !strncmp(mt, "image/", 6));
+}
+
+static const char *srv_detect_image_mime(const uint8_t *buf, size_t n) {
+    if (!buf || !n) return NULL;
+    if (n >= 3 && buf[0] == 0xff && buf[1] == 0xd8 && buf[2] == 0xff) return "image/jpeg";
+    if (n >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G' &&
+        buf[4] == 0x0d && buf[5] == 0x0a && buf[6] == 0x1a && buf[7] == 0x0a)
+        return "image/png";
+    if (n >= 12 && !memcmp(buf, "RIFF", 4) && !memcmp(buf + 8, "WEBP", 4)) return "image/webp";
+    if (n >= 6 && (!memcmp(buf, "GIF87a", 6) || !memcmp(buf, "GIF89a", 6))) return "image/gif";
+    if (n >= 2 && buf[0] == 'B' && buf[1] == 'M') return "image/bmp";
+    if (n >= 4 && ((buf[0] == 'I' && buf[1] == 'I' && buf[2] == 0x2a && buf[3] == 0x00) ||
+                   (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0x00 && buf[3] == 0x2a) ||
+                   (buf[0] == 'I' && buf[1] == 'I' && buf[2] == 0x2b && buf[3] == 0x00) ||
+                   (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0x00 && buf[3] == 0x2b)))
+        return "image/tiff";
+    return NULL;
+}
 
 // every allocation of a request, freed together
 typedef struct block {
@@ -53,30 +166,133 @@ static const char *text_of(yyjson_val *v) {
     return s && strlen(s) == yyjson_get_len(v) ? s : NULL;
 }
 
-// content: a string, or a list of text parts that are joined
-static int content_of(parsed *p, yyjson_val *v, size_t i, const char **out) {
+// strict RFC 4648 base64 decoder allocating into p's arena; rejects invalid chars, bad padding, and empty output
+static int decode_image_b64(parsed *p, const char *where, const char *b64, size_t len, const char *media_type,
+                            size_t offset, engine_image *out) {
+    int known_mt = valid_image_media(media_type);
+    if (!known_mt && !sniffable_image_media(media_type))
+        return bad(p, "%s: unsupported image media type \"%.40s\" (supported: image/jpeg, image/png, image/webp, image/gif, image/bmp, image/tiff).",
+                   where, media_type ? media_type : "");
+    if (!len || (len % 4) != 0)
+        return bad(p, "%s: image data is not valid base64.", where);
+    size_t pad = 0;
+    if (b64[len - 1] == '=') pad++;
+    if (len >= 2 && b64[len - 2] == '=') pad++;
+    size_t decoded_len = (len / 4) * 3 - pad;
+    if (!decoded_len)
+        return bad(p, "%s: decoded image data is empty.", where);
+    if (decoded_len > MAX_DECODED_IMAGE_BYTES)
+        return bad(p, "%s: decoded image exceeds the %u MiB limit.", where, MAX_DECODED_IMAGE_BYTES / (1024u * 1024u));
+    uint8_t *buf = grab(p, decoded_len);
+    if (!buf) return -1;
+    size_t o = 0;
+    for (size_t k = 0; k < len; k += 4) {
+        int c0 = b64_val((unsigned char)b64[k]);
+        int c1 = b64_val((unsigned char)b64[k + 1]);
+        int p2 = b64[k + 2] == '=', p3 = b64[k + 3] == '=';
+        int c2 = p2 ? 0 : b64_val((unsigned char)b64[k + 2]);
+        int c3 = p3 ? 0 : b64_val((unsigned char)b64[k + 3]);
+        if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0)
+            return bad(p, "%s: image data contains invalid base64 characters.", where);
+        if ((p2 && !p3) || ((p2 || p3) && k + 4 != len))
+            return bad(p, "%s: image data has invalid base64 padding.", where);
+        if (p2 && (c1 & 0x0f))
+            return bad(p, "%s: image data has non-zero base64 padding bits.", where);
+        if (!p2 && p3 && (c2 & 0x03))
+            return bad(p, "%s: image data has non-zero base64 padding bits.", where);
+        uint32_t v = ((uint32_t)c0 << 18) | ((uint32_t)c1 << 12) | ((uint32_t)c2 << 6) | (uint32_t)c3;
+        buf[o++] = (uint8_t)(v >> 16);
+        if (!p2) buf[o++] = (uint8_t)(v >> 8);
+        if (!p3) buf[o++] = (uint8_t)v;
+    }
+    const char *sniffed = srv_detect_image_mime(buf, o);
+    if (!known_mt && !sniffed)
+        return bad(p, "%s: unsupported image media type \"%.40s\" (supported: image/jpeg, image/png, image/webp, image/gif, image/bmp, image/tiff).",
+                   where, media_type ? media_type : "");
+    const char *final_mt = sniffed ? sniffed : media_type;
+    size_t mt_len = strlen(final_mt);
+    char *mt_copy = grab(p, mt_len + 1);
+    if (!mt_copy) return -1;
+    memcpy(mt_copy, final_mt, mt_len + 1);
+    out->bytes = buf;
+    out->n_bytes = o;
+    out->media_type = mt_copy;
+    out->offset = offset;
+    srv_sha256_hex(buf, o, out->sha256_hex);
+    return 0;
+}
+
+static int parse_data_url_image(parsed *p, const char *where, const char *url, size_t url_len,
+                                size_t offset, engine_image *out) {
+    if (!url || !*url)
+        return bad(p, "%s: image_url.url must be a non-empty string.", where);
+    if (!strncmp(url, "http://", 7) || !strncmp(url, "https://", 8) || strncmp(url, "data:", 5) != 0)
+        return bad(p, "%s: only base64 data URLs are supported for image_url (remote URLs are not supported).", where);
+    const char *mt_start = url + 5;
+    const char *semi = strstr(mt_start, ";base64,");
+    if (!semi || semi == mt_start)
+        return bad(p, "%s: image_url.url must use the format data:image/<type>;base64,<data>.", where);
+    size_t mt_len = (size_t)(semi - mt_start);
+    char mt[64];
+    if (mt_len >= sizeof mt)
+        return bad(p, "%s: unsupported image media type.", where);
+    memcpy(mt, mt_start, mt_len);
+    mt[mt_len] = 0;
+    const char *b64 = semi + 8;
+    size_t b64_len = url_len - (size_t)(b64 - url);
+    return decode_image_b64(p, where, b64, b64_len, mt, offset, out);
+}
+
+// content: a string, or a list of text and image_url parts
+static int content_of(parsed *p, yyjson_val *v, size_t i, engine_message *m) {
+    char where[48];
+    snprintf(where, sizeof where, "messages[%zu].content", i);
     if (yyjson_is_str(v)) {
-        *out = text_of(v);
-        return *out ? 0 : bad(p, "messages[%zu].content holds the character U+0000.", i);
+        m->content = text_of(v);
+        return m->content ? 0 : bad(p, "messages[%zu].content holds the character U+0000.", i);
     }
     if (!yyjson_is_arr(v)) return bad(p, "messages[%zu].content must be a string or a list of text parts.", i);
-    size_t total = 0, idx, max;
+    size_t total = 0, n_imgs = 0, idx, max;
     yyjson_val *part;
     yyjson_arr_foreach(v, idx, max, part) {
         const char *type = text_of(yyjson_obj_get(part, "type"));
-        if (!type || strcmp(type, "text") || !text_of(yyjson_obj_get(part, "text")))
-            return bad(p, "messages[%zu].content: only parts of type \"text\" with a text string are supported.", i);
-        total += yyjson_get_len(yyjson_obj_get(part, "text"));
+        if (!type)
+            return bad(p, "messages[%zu].content: every part needs a type string.", i);
+        if (!strcmp(type, "text")) {
+            if (!text_of(yyjson_obj_get(part, "text")))
+                return bad(p, "messages[%zu].content: a \"text\" part needs a text string.", i);
+            total += yyjson_get_len(yyjson_obj_get(part, "text"));
+        } else if (!strcmp(type, "image_url")) {
+            if (strcmp(m->role, "user") && strcmp(m->role, "tool"))
+                return bad(p, "messages[%zu].content: images are only supported on user and tool messages.", i);
+            yyjson_val *iu = yyjson_obj_get(part, "image_url");
+            if (!yyjson_is_obj(iu) || !text_of(yyjson_obj_get(iu, "url")))
+                return bad(p, "messages[%zu].content: an \"image_url\" part needs an image_url object with a url string.", i);
+            n_imgs++;
+        } else {
+            return bad(p, "messages[%zu].content: only parts of type \"text\" and \"image_url\" are supported.", i);
+        }
     }
     char *all = grab(p, total + 1);
     if (!all) return -1;
-    size_t at = 0;
+    engine_image *imgs = n_imgs ? grab(p, n_imgs * sizeof *imgs) : NULL;
+    if (n_imgs && !imgs) return -1;
+    size_t at = 0, im = 0;
     yyjson_arr_foreach(v, idx, max, part) {
-        yyjson_val *t = yyjson_obj_get(part, "text");
-        memcpy(all + at, yyjson_get_str(t), yyjson_get_len(t));
-        at += yyjson_get_len(t);
+        const char *type = yyjson_get_str(yyjson_obj_get(part, "type"));
+        if (!strcmp(type, "text")) {
+            yyjson_val *t = yyjson_obj_get(part, "text");
+            memcpy(all + at, yyjson_get_str(t), yyjson_get_len(t));
+            at += yyjson_get_len(t);
+        } else {
+            yyjson_val *u = yyjson_obj_get(yyjson_obj_get(part, "image_url"), "url");
+            if (parse_data_url_image(p, where, yyjson_get_str(u), yyjson_get_len(u), at, &imgs[im++]))
+                return -1;
+        }
     }
-    *out = all;
+    m->content = all;
+    m->images = imgs;
+    m->n_images = n_imgs;
     return 0;
 }
 
@@ -155,10 +371,10 @@ static int messages_of(parsed *p, yyjson_val *v) {
         yyjson_val *x = member(msg, "tool_calls");
         if (x && tool_calls_of(p, x, i, m)) return -1;
         x = member(msg, "content");
-        if (x && content_of(p, x, i, &m->content)) return -1;
+        if (x && content_of(p, x, i, m)) return -1;
         x = member(msg, "reasoning_content");
         if (x && !(m->reasoning = text_of(x))) return bad(p, "messages[%zu].reasoning_content must be a string.", i);
-        if (!m->content && !(!strcmp(m->role, "assistant") && (m->n_tool_calls || m->reasoning)))
+        if (!m->content && !m->n_images && !(!strcmp(m->role, "assistant") && (m->n_tool_calls || m->reasoning)))
             return bad(p, "messages[%zu] has no content.", i);
         if (!strcmp(m->role, "tool") && !(m->tool_call_id = text_of(yyjson_obj_get(msg, "tool_call_id"))))
             return bad(p, "messages[%zu] is a tool result and needs a tool_call_id string.", i);
@@ -420,6 +636,19 @@ static int blocks_ok(parsed *p, yyjson_val *blocks, const char *where, const cha
             return bad(p, "%s: a text block needs a text string.", where);
         if (!strcmp(type, "thinking") && !text_of(yyjson_obj_get(item, "thinking")))
             return bad(p, "%s: a thinking block needs a thinking string.", where);
+        if (!strcmp(type, "image")) {
+            yyjson_val *src = yyjson_obj_get(item, "source");
+            if (!yyjson_is_obj(src)) return bad(p, "%s: an image block needs a source object.", where);
+            const char *st = text_of(yyjson_obj_get(src, "type"));
+            if (!st || strcmp(st, "base64"))
+                return bad(p, "%s: only image source type \"base64\" is supported.", where);
+            const char *mt = text_of(yyjson_obj_get(src, "media_type"));
+            if (!valid_image_media(mt) && !sniffable_image_media(mt))
+                return bad(p, "%s: unsupported image media type \"%.40s\".", where, mt ? mt : "");
+            yyjson_val *data = yyjson_obj_get(src, "data");
+            if (!text_of(data) || !yyjson_get_len(data))
+                return bad(p, "%s: a base64 image source needs a non-empty data string.", where);
+        }
     }
     return 0;
 }
@@ -467,8 +696,51 @@ static int calls_of(parsed *p, yyjson_val *blocks, const char *where, engine_mes
     return 0;
 }
 
+// Extract text blocks (joined with "\n\n") and base64 image blocks from an already-validated block array.
+static int extract_text_and_images(parsed *p, yyjson_val *content, const char *where, const char **out_text,
+                                   const engine_image **out_imgs, size_t *out_n_imgs) {
+    size_t n_imgs = 0, idx, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(content, idx, max, item)
+        n_imgs += yyjson_equals_str(yyjson_obj_get(item, "type"), "image");
+    if (!n_imgs) {
+        int failed = 0;
+        *out_text = joined(p, content, "text", "text", &failed);
+        *out_imgs = NULL;
+        *out_n_imgs = 0;
+        return failed ? -1 : 0;
+    }
+    size_t total = 0;
+    yyjson_arr_foreach(content, idx, max, item)
+        if (yyjson_equals_str(yyjson_obj_get(item, "type"), "text")) total += yyjson_get_len(yyjson_obj_get(item, "text")) + 2;
+    char *buf = grab(p, total + 1);
+    engine_image *imgs = grab(p, n_imgs * sizeof *imgs);
+    if (!buf || !imgs) return -1;
+    size_t at = 0, done = 0, im = 0;
+    yyjson_arr_foreach(content, idx, max, item) {
+        if (yyjson_equals_str(yyjson_obj_get(item, "type"), "text")) {
+            if (done++) memcpy(buf + at, "\n\n", 2), at += 2;
+            yyjson_val *t = yyjson_obj_get(item, "text");
+            memcpy(buf + at, yyjson_get_str(t), yyjson_get_len(t));
+            at += yyjson_get_len(t);
+        } else if (yyjson_equals_str(yyjson_obj_get(item, "type"), "image")) {
+            yyjson_val *src = yyjson_obj_get(item, "source");
+            yyjson_val *data = yyjson_obj_get(src, "data");
+            const char *mt = yyjson_get_str(yyjson_obj_get(src, "media_type"));
+            if (decode_image_b64(p, where, yyjson_get_str(data), yyjson_get_len(data), mt, at, &imgs[im++]))
+                return -1;
+        }
+    }
+    buf[at] = 0;
+    *out_text = buf;
+    *out_imgs = imgs;
+    *out_n_imgs = n_imgs;
+    return 0;
+}
+
 // the tool_result blocks of a user message, each an engine message of its own
 static int results_of(parsed *p, yyjson_val *blocks, const char *where, engine_message *out, size_t *n) {
+    static const char *const of_tool_result[] = {"text", "image", NULL};
     size_t i, max;
     yyjson_val *item;
     yyjson_arr_foreach(blocks, i, max, item) {
@@ -480,20 +752,28 @@ static int results_of(parsed *p, yyjson_val *blocks, const char *where, engine_m
         if (flag_of(p, item, "is_error", &m->is_error)) return -1;
         m->content = "";
         yyjson_val *content = member(item, "content");
-        if (content && plain_text(p, content, where, &m->content)) return -1;
+        if (!content) continue;
+        if (yyjson_is_arr(content)) {
+            if (blocks_ok(p, content, where, of_tool_result)) return -1;
+            const char *text = NULL;
+            if (extract_text_and_images(p, content, where, &text, &m->images, &m->n_images)) return -1;
+            m->content = text ? text : "";
+        } else if (plain_text(p, content, where, &m->content)) {
+            return -1;
+        }
     }
     return 0;
 }
 
-// Messages become the engine's turns: the results of a user message first, each as a "tool" turn, then its text.
+// Messages become the engine's turns: the results of a user message first, each as a "tool" turn, then its text and images.
 static int one_message(parsed *p, yyjson_val *msg, size_t i, engine_message *all, size_t *n) {
-    static const char *const of_user[] = {"text", "tool_result", NULL};
+    static const char *const of_user[] = {"text", "tool_result", "image", NULL};
     static const char *const of_assistant[] = {"text", "tool_use", "thinking", "redacted_thinking", NULL};
     static const char *const of_system[] = {"text", NULL};
     char where[48];
     snprintf(where, sizeof where, "messages.%zu.content", i);
     const char *role = text_of(yyjson_obj_get(msg, "role"));
-    if (!role || (strcmp(role, "user") && strcmp(role, "assistant") && strcmp(role, "system")))
+    if (!role || (strcmp(role, "system") && strcmp(role, "user") && strcmp(role, "assistant")))
         return bad(p, "messages.%zu.role must be \"user\", \"assistant\" or \"system\".", i);
     yyjson_val *content = yyjson_obj_get(msg, "content");
     if (!yyjson_is_arr(content)) {
@@ -507,12 +787,21 @@ static int one_message(parsed *p, yyjson_val *msg, size_t i, engine_message *all
     size_t before = *n;
     if (user && results_of(p, content, where, all, n)) return -1;
     int failed = 0;
-    const char *text = joined(p, content, "text", "text", &failed);
-    if (failed) return -1;
-    if (!text && *n != before) return 0;
+    const char *text = NULL;
+    const engine_image *imgs = NULL;
+    size_t n_imgs = 0;
+    if (user) {
+        if (extract_text_and_images(p, content, where, &text, &imgs, &n_imgs)) return -1;
+    } else {
+        text = joined(p, content, "text", "text", &failed);
+        if (failed) return -1;
+    }
+    if (!text && !n_imgs && *n != before) return 0;
     engine_message *m = &all[*n];
     m->role = role;
     m->content = text;
+    m->images = imgs;
+    m->n_images = n_imgs;
     if (assistant) {
         if (calls_of(p, content, where, m)) return -1;
         m->reasoning = joined(p, content, "thinking", "thinking", &failed);

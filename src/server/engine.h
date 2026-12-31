@@ -84,6 +84,14 @@ typedef struct {
 } engine_tool_call;
 
 typedef struct {
+    const uint8_t *bytes;   // decoded image bytes (JPEG/PNG/WEBP/GIF/BMP)
+    size_t n_bytes;         // > 0
+    const char *media_type; // e.g. "image/jpeg"
+    char sha256_hex[65];    // SHA-256 hex digest of decoded bytes
+    size_t offset;          // byte offset in engine_message.content where this image sits
+} engine_image;
+
+typedef struct {
     const char *role;          // "system", "user", "assistant" or "tool"
     const char *content;       // NULL if the message has none
     const char *reasoning;     // an earlier assistant turn's thinking, or NULL
@@ -91,6 +99,8 @@ typedef struct {
     int is_error;              // "tool" messages: the call failed, and content says how
     const engine_tool_call *tool_calls;
     size_t n_tool_calls;
+    const engine_image *images;  // optional images in order (NULL when n_images == 0)
+    size_t n_images;
 } engine_message;
 
 // which sampling fields of engine_request the client gave

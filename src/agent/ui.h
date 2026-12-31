@@ -39,6 +39,8 @@ typedef struct {
     const char *session_error;  // why there is none
     const char *resume_id;    // the session to restore the conversation from (the one in session), or NULL
     const char *prompt_note;  // one line to show at the start about where the prompt came from, or NULL
+    const char *const *images; // startup --image paths attached to the first user message
+    size_t n_images;
 } ui_config;
 
 // Runs until the user leaves. 0, or -1 if there is no memory.

@@ -52,14 +52,14 @@ A request that arrives while the server is busy waits in a queue. The queue hold
 
 ### Limits of a prompt
 
-The prompt is also limited, per request, so that one huge request cannot use the memory of the machine or the time of the tokenizer (about 50 bytes of memory for every byte of prompt text while it is tokenized: 200 MB for the default 4 MiB, 400 MB for the body limit of 8 MiB).
+The prompt is also limited, per request, so that one huge request cannot use the memory of the machine or the time of the tokenizer (about 50 bytes of memory for every byte of prompt text while it is tokenized: 200 MB for the default 4 MiB; the HTTP body cap is 32 MiB to accommodate base64-encoded images).
 
 | Limit | Default | Checked | Refused with |
 |---|---|---|---|
 | The text of the prompt (messages, thinking, tool calls, tools, prefill), `max_prompt_bytes` | 4 MiB | when the request has been read, before anything is tokenized, also for `count_tokens` | 413 `too_large` (Anthropic API: `request_too_large`) |
 | The tokens of the prompt, `max_prompt_tokens` | off: the context limit of the model (on the GPU the smaller of `-c` and the GPU's reach, `context.limit`) | after the tokenization, also for `count_tokens` | with a limit given: 413 `too_large`; without: 400 `context_full` (the same error as a prompt that does not fit), before the engine starts a turn |
 
-The defaults are made so that a normal agent session is never refused: a context of 262,144 tokens holds about 1 MiB of text, and the byte limit is four times that and half the body limit (8 MiB); the token limit that applies without a setting is the context itself, which the model cannot read beyond anyway. The sluice-server program (E7) takes the two limits as options and as the config keys `max_prompt_bytes` and `max_prompt_tokens` (0 for the default); the test program of the core takes `--max-prompt-bytes` and `--max-prompt-tokens`. The refusal leaves the slot, the queue and the running turn as they were. The `message` says the size and the limit.
+The defaults are made so that a normal agent session is never refused: a context of 262,144 tokens holds about 1 MiB of text, and the byte limit is four times that (the HTTP body limit is 32 MiB to accommodate base64-encoded images); the token limit that applies without a setting is the context itself, which the model cannot read beyond anyway. The sluice-server program (E7) takes the two limits as options and as the config keys `max_prompt_bytes` and `max_prompt_tokens` (0 for the default); the test program of the core takes `--max-prompt-bytes` and `--max-prompt-tokens`. The refusal leaves the slot, the queue and the running turn as they were. The `message` says the size and the limit.
 
 ### Prompt reuse
 
@@ -95,7 +95,7 @@ This endpoint follows the OpenAI chat API. The server ignores request fields tha
 
 | Field | Meaning |
 |---|---|
-| `messages` | Required. A list of at least one message with the role `system`, `user`, `assistant` or `tool`. `content` is a string, or a list of parts of type `text`, which are joined. An assistant message can leave out `content` if it has `tool_calls` or `reasoning_content`. An assistant message that asked for tools has `tool_calls`, each with an `id`, `type: "function"` (may be left out) and `function` with a `name` and an `arguments` string. A `tool` message holds a tool result and has a `tool_call_id`, which must be the `id` of a call in an earlier assistant message. |
+| `messages` | Required. A list of at least one message with the role `system`, `user`, `assistant` or `tool`. `content` is a string, or a list of parts of type `text` (joined in order) and `image_url` (`{"url": "data:image/<fmt>;base64,<data>"}`, up to 16 MiB decoded; HTTP body cap 32 MiB; supported on `user` and `tool` messages). Supported formats (detected by magic bytes): `image/jpeg`, `image/png`, `image/webp`, `image/gif`, `image/bmp`, and `image/tiff` (also accepts `image/x-tiff` and `application/octet-stream` when magic bytes match). Remote `http://`/`https://` image URLs are refused with HTTP 400. An assistant message can leave out `content` if it has `tool_calls` or `reasoning_content`. An assistant message that asked for tools has `tool_calls`, each with an `id`, `type: "function"` (may be left out) and `function` with a `name` and an `arguments` string. A `tool` message holds a tool result and has a `tool_call_id`, which must be the `id` of a call in an earlier assistant message. |
 | `tools` | The functions that the model can ask for, in the OpenAI form: `type: "function"` and a `function` object with a `name`, and optionally a `description` (a string) and `parameters` (a JSON Schema object). Each name can appear once. |
 | `tool_choice` | `"auto"` (default): the model decides. `"none"`: no call, and the model does not see the tools. `"required"`: at least one call; it needs a non-empty `tools`. `{"type": "function", "function": {"name": "NAME"}}`: a call of that function, which must be in `tools`. See Forced calls. |
 | `stream` | `true` sends the answer in pieces as it is made. Default `false`. |
@@ -229,7 +229,7 @@ The shapes below follow Anthropic's pages on [streaming](https://platform.claude
 
 ### What is ignored and what is refused
 
-sluice is more lenient than Anthropic's server, so that Claude Code and the SDKs keep working when they send something new. It ignores unknown request fields (with or without `anthropic-beta`), unknown headers and versions, and the unused fields in the table. Each unknown field name is written to the server's log once while the server runs: only printable characters, at most 63, and at most 64 names. It refuses a request that is not valid JSON, a known field of the wrong type or out of range, and a missing required field. It also refuses what it cannot do and must not silently leave out, because the answer would then be wrong: content such as images and documents (the message names the block type), and `max_tokens` 0.
+sluice is more lenient than Anthropic's server, so that Claude Code and the SDKs keep working when they send something new. It ignores unknown request fields (with or without `anthropic-beta`), unknown headers and versions, and the unused fields in the table. Each unknown field name is written to the server's log once while the server runs: only printable characters, at most 63, and at most 64 names. It refuses a request that is not valid JSON, a known field of the wrong type or out of range, and a missing required field. It also refuses what it cannot do and must not silently leave out, because the answer would then be wrong: unsupported content such as `document` blocks (the message names the block type), remote image URLs, image payloads when the server was started without `--mmproj` (HTTP 400), and `max_tokens` 0.
 
 ### Content blocks in the history
 
@@ -238,7 +238,8 @@ sluice is more lenient than Anthropic's server, so that Claude Code and the SDKs
 | any | `text` | Several text blocks of one message are joined with a blank line. |
 | `assistant` | `tool_use` | An earlier call: `id`, `name`, `input` (an object). |
 | `assistant` | `thinking` | Earlier thinking. Its `signature` is not read or checked. `redacted_thinking` is accepted and dropped. |
-| `user` | `tool_result` | The result of a call: `tool_use_id` (the `id` of an earlier `tool_use`), `content` (a string, `text` blocks, or nothing) and `is_error`. |
+| `user` | `image` | A base64-encoded image: `source: {"type": "base64", "media_type": "image/<fmt>", "data": "..."}` (`jpeg`, `png`, `webp`, `gif`, `bmp`, or `tiff`, detected by magic bytes; up to 16 MiB decoded; HTTP body cap 32 MiB). Position relative to `text` blocks is preserved. |
+| `user` | `tool_result` | The result of a call: `tool_use_id` (the `id` of an earlier `tool_use`), `content` (a string, a list of `text` and base64 `image` blocks, or nothing) and `is_error`. |
 
 The engine gets the results of a user message first, one turn each, then the text of that message. Anthropic asks clients to put results first and directly after the calls; sluice does not check this.
 
@@ -540,7 +541,7 @@ This section is for the other requests: those of the Anthropic API have their ow
 | 404 | `not_found` | No such endpoint. |
 | 405 | `method_not_allowed` | The endpoint does not take this HTTP method. The `Allow` header lists the methods. |
 | 408 | `invalid_request` | The request took too long to arrive (limit: 30 s). |
-| 413 | `too_large` | The request body is larger than the limit (8 MiB), or the prompt is larger than `max_prompt_bytes` (before it is tokenized) or `max_prompt_tokens` (see Limits of a prompt). |
+| 413 | `too_large` | The request body is larger than the limit (32 MiB), or the prompt is larger than `max_prompt_bytes` (before it is tokenized) or `max_prompt_tokens` (see Limits of a prompt). |
 | 415 | `invalid_request` | On TCP, a `POST` without `Content-Type: application/json`. |
 | 421 | `invalid_request` | On TCP, the `Host` header names a host that the server does not answer for. |
 | 429 | `busy` | The queue is full (the requests that are still tokenized count), too many tokenizations of clients that left are in flight, there are too many connections (limit: 32), too many status streams, or too many requests waiting to be counted. See `Retry-After`. |

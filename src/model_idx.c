@@ -31,9 +31,9 @@ int model_idx_pool_pad(int nblocks) {
 // ---- keys, pooling, scoring -------------------------------------------------------------------------------------------------------------------------------
 
 // The rotation of the first n_rot values of a head by the table of one position (the same pairs as the attention's rope).
-static void rope_at(const model *m, int pos, float *head) {
+static void rope_at_mrope(const model *m, int pos_t, int pos_h, int pos_w, float *head) {
     float tbl[512];
-    model_rope_table(m, pos, tbl);
+    model_rope_table_mrope(m, pos_t, pos_h, pos_w, tbl);
     const int half = m->n_rot / 2;
     for (int i = 0; i < half; i++) {
         const float c = tbl[2 * i], s = tbl[2 * i + 1];
@@ -42,6 +42,8 @@ static void rope_at(const model *m, int pos, float *head) {
         head[i + half] = x0 * s + x1 * c;
     }
 }
+
+static void rope_at(const model *m, int pos, float *head) { rope_at_mrope(m, pos, pos, pos, head); }
 
 // The pooled key of block b: mean of the raw keys of its cells (summed in order, then scaled), normed, rotated to the block's first position, stored as F16.
 static void pool_block(const model *m, const layer *l, slot_state *st, int b) {
@@ -55,7 +57,12 @@ static void pool_block(const model *m, const layer *l, slot_state *st, int b) {
     const float inv = 1.0f / (float)C;
     for (int i = 0; i < D; i++) acc[i] *= inv;
     model_rms_norm_mul(D, tmp, acc, l->idx_k_norm, m->rms_eps);
-    rope_at(m, b * C, tmp);
+    if (m->kv_rope_pos3 && (m->mrope_pos3 || m->rope_pos != m->n_past)) {
+        const int *rp = m->kv_rope_pos3 + (size_t)(b * C) * 3;
+        rope_at_mrope(m, rp[0], rp[1], rp[2], tmp);
+    } else {
+        rope_at(m, b * C, tmp);
+    }
     f32_to_f16(D, st->idx_pool + (size_t)b * (size_t)D, tmp);
 }
 
@@ -193,7 +200,14 @@ void model_idx_prepare_q(model *m, const layer *l, slot_state *st, const float *
             for (int h = 0; h < H; h++) {
                 float *qh = q + ((size_t)t * (size_t)H + (size_t)h) * (size_t)D;
                 model_rms_norm_mul(D, qh, qh, l->idx_q_norm, m->rms_eps);
-                rope_at(m, pos0 + t, qh);
+                if (m->mrope_pos3) {
+                    const int *rp = m->mrope_pos3 + (size_t)t * 3;
+                    rope_at_mrope(m, rp[0], rp[1], rp[2], qh);
+                } else if (m->rope_pos != m->n_past) {
+                    rope_at(m, m->rope_pos + t, qh);
+                } else {
+                    rope_at(m, pos0 + t, qh);
+                }
             }
         }
         // 4. scores and selection of every sparse token

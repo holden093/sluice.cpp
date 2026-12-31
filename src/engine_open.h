@@ -5,6 +5,7 @@
 #include "catalog.h"
 #include "gguf.h"
 #include "lora.h"
+#include "mmproj.h"
 #include "model.h"
 #include "pool.h"
 #include "profile.h"
@@ -43,6 +44,9 @@ typedef struct {
     const char *config_path;  // NULL: default config.json lookup (dl_config_resolve_path)
     int no_config;            // tests: skip loading config.json
     const char *ngram_table;  // --ngram-table
+    const char *mmproj_path;  // --mmproj
+    const char *vision_device; // --vision-device (auto|npu|cpu)
+    const char *vision_cache_dir; // --vision-cache-dir
     const char *const *lora_args; // repeatable --lora PATH[:SCALE] (CLI overrides config.json settings.lora)
     int n_lora_args;
     const char *draft_model;  // --draft-model
@@ -75,11 +79,13 @@ typedef struct {
     settings st;
     tokenizer *tk;
     model *m;
+    mmproj *mmproj;
     dl_catalog cat;
     int has_cat;
     const dl_entry *cat_entry; // points into cat.items (NULL if no catalog entry matched)
     char *model_copy;
     char *table_copy;
+    char *mmproj_copy;
     int n_ctx, n_ubatch, n_threads, gpu, draft_max;
     int cpu_list[POOL_MAX_CPUS];
     int n_cpus;

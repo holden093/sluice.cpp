@@ -13,9 +13,11 @@
 #include "gpu_sysfs.h"
 #include "lora.h"
 #include "mem_gov.h"
+#include "mmproj.h"
 #include "model.h"
 #include "profile.h"
 #include "sampler.h"
+#include "sha256.h"
 #include "tokenizer.h"
 #include "tools.h"
 #include "util.h"
@@ -35,6 +37,15 @@
 
 #define MAX_POOL 16
 #define MIN_REPLY 16 // a prompt is refused when it plus this many tokens do not fit the context (chat.c's rule)
+#define VIS_CACHE_SLOTS 8
+
+typedef struct {
+    int used;
+    int refs;
+    uint64_t lru_tick;
+    char sha256_hex[65];
+    mmproj_img_emb emb;
+} vis_slot;
 
 typedef struct qev qev;
 struct qev {
@@ -142,6 +153,10 @@ struct engine {
     float *logits, *masked;
     sampler_scored *sbuf;
     unsigned char *allowed;
+    // bounded thread-safe vision embedding cache (shared across tokenizer pool and worker)
+    pthread_mutex_t vis_mu;
+    uint64_t vis_tick;
+    vis_slot vis_cache[VIS_CACHE_SLOTS];
 };
 
 static void logf_(const engine *e, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -324,6 +339,149 @@ static float request_steer_scale(const engine *e, const engine_request *r) {
     return (r->set & ENG_SET_STEER_SCALE) ? (float)r->steer_scale : e->o.steer_scale;
 }
 
+static size_t request_n_images(const engine_request *r) {
+    size_t n = 0;
+    for (size_t i = 0; i < r->n_messages; i++) n += r->messages[i].n_images;
+    return n;
+}
+
+static void request_images_digest(const engine_request *r, char out_hex[65]) {
+    dl_sha256_ctx ctx;
+    dl_sha256_init(&ctx);
+    for (size_t i = 0; i < r->n_messages; i++) {
+        const engine_message *m = &r->messages[i];
+        for (size_t k = 0; k < m->n_images; k++) {
+            uint64_t hdr[3] = {(uint64_t)i, (uint64_t)k, (uint64_t)m->images[k].offset};
+            dl_sha256_update(&ctx, hdr, sizeof hdr);
+            dl_sha256_update(&ctx, m->images[k].sha256_hex, strlen(m->images[k].sha256_hex));
+        }
+    }
+    uint8_t digest[DL_SHA256_DIGEST_SIZE];
+    dl_sha256_final(&ctx, digest);
+    dl_sha256_to_hex(digest, out_hex);
+}
+
+static int vis_cache_find_locked(const engine *e, const char *sha256_hex) {
+    for (int i = 0; i < VIS_CACHE_SLOTS; i++) {
+        if (e->vis_cache[i].used && !strcmp(e->vis_cache[i].sha256_hex, sha256_hex))
+            return i;
+    }
+    return -1;
+}
+
+static int vis_cache_evict_slot_locked(engine *e) {
+    for (int i = 0; i < VIS_CACHE_SLOTS; i++) {
+        if (!e->vis_cache[i].used) return i;
+    }
+    int best = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < VIS_CACHE_SLOTS; i++) {
+        if (e->vis_cache[i].refs == 0 && e->vis_cache[i].lru_tick < oldest) {
+            oldest = e->vis_cache[i].lru_tick;
+            best = i;
+        }
+    }
+    if (best >= 0) {
+        mmproj_img_emb_free(&e->vis_cache[best].emb);
+        memset(&e->vis_cache[best], 0, sizeof e->vis_cache[best]);
+    }
+    return best;
+}
+
+static int vis_cache_meta(engine *e, const engine_image *img, int *n_tokens, int *grid_h, int *grid_w, int *n_embd,
+                          char *err, size_t errsz) {
+    if (!e->o.mmproj) {
+        snprintf(err, errsz, "This server was started without a vision projector (--mmproj).");
+        return -1;
+    }
+    pthread_mutex_lock(&e->vis_mu);
+    int idx = vis_cache_find_locked(e, img->sha256_hex);
+    if (idx >= 0) {
+        e->vis_cache[idx].lru_tick = ++e->vis_tick;
+        *n_tokens = e->vis_cache[idx].emb.n_tokens;
+        *grid_h = e->vis_cache[idx].emb.grid_h;
+        *grid_w = e->vis_cache[idx].emb.grid_w;
+        *n_embd = e->vis_cache[idx].emb.n_embd;
+        pthread_mutex_unlock(&e->vis_mu);
+        return 0;
+    }
+    mmproj_img_emb emb;
+    memset(&emb, 0, sizeof emb);
+    if (mmproj_encode_bytes(e->o.mmproj, img->bytes, img->n_bytes, &emb, err, errsz) != 0) {
+        pthread_mutex_unlock(&e->vis_mu);
+        return -1;
+    }
+    *n_tokens = emb.n_tokens;
+    *grid_h = emb.grid_h;
+    *grid_w = emb.grid_w;
+    *n_embd = emb.n_embd;
+    int slot = vis_cache_evict_slot_locked(e);
+    if (slot >= 0) {
+        e->vis_cache[slot].used = 1;
+        e->vis_cache[slot].refs = 0;
+        e->vis_cache[slot].lru_tick = ++e->vis_tick;
+        memcpy(e->vis_cache[slot].sha256_hex, img->sha256_hex, 65);
+        e->vis_cache[slot].emb = emb;
+    } else {
+        mmproj_img_emb_free(&emb);
+    }
+    pthread_mutex_unlock(&e->vis_mu);
+    return 0;
+}
+
+static int vis_cache_acquire(engine *e, const engine_image *img, mmproj_img_emb **out_emb, int *slot_idx,
+                             char *err, size_t errsz) {
+    if (!e->o.mmproj) {
+        snprintf(err, errsz, "This server was started without a vision projector (--mmproj).");
+        return -1;
+    }
+    pthread_mutex_lock(&e->vis_mu);
+    int idx = vis_cache_find_locked(e, img->sha256_hex);
+    if (idx >= 0) {
+        e->vis_cache[idx].refs++;
+        e->vis_cache[idx].lru_tick = ++e->vis_tick;
+        *out_emb = &e->vis_cache[idx].emb;
+        *slot_idx = idx;
+        pthread_mutex_unlock(&e->vis_mu);
+        return 0;
+    }
+    mmproj_img_emb emb;
+    memset(&emb, 0, sizeof emb);
+    if (mmproj_encode_bytes(e->o.mmproj, img->bytes, img->n_bytes, &emb, err, errsz) != 0) {
+        pthread_mutex_unlock(&e->vis_mu);
+        return -1;
+    }
+    int slot = vis_cache_evict_slot_locked(e);
+    if (slot >= 0) {
+        e->vis_cache[slot].used = 1;
+        e->vis_cache[slot].refs = 1;
+        e->vis_cache[slot].lru_tick = ++e->vis_tick;
+        memcpy(e->vis_cache[slot].sha256_hex, img->sha256_hex, 65);
+        e->vis_cache[slot].emb = emb;
+        *out_emb = &e->vis_cache[slot].emb;
+        *slot_idx = slot;
+    } else {
+        mmproj_img_emb *heap = xmalloc(sizeof *heap);
+        *heap = emb;
+        *out_emb = heap;
+        *slot_idx = -1;
+    }
+    pthread_mutex_unlock(&e->vis_mu);
+    return 0;
+}
+
+static void vis_cache_release(engine *e, int slot_idx, mmproj_img_emb *emb) {
+    if (!emb) return;
+    if (slot_idx >= 0) {
+        pthread_mutex_lock(&e->vis_mu);
+        if (e->vis_cache[slot_idx].refs > 0) e->vis_cache[slot_idx].refs--;
+        pthread_mutex_unlock(&e->vis_mu);
+    } else {
+        mmproj_img_emb_free(emb);
+        free(emb);
+    }
+}
+
 static void state_key(const engine *e, const engine_request *r, char *key, size_t keysz) {
     const char *server_fp = lora_fingerprint(model_lora(e->o.m));
     const char *req_ad = r->adapters ? r->adapters : "";
@@ -335,21 +493,77 @@ static void state_key(const engine *e, const engine_request *r, char *key, size_
     char steer_hex[65] = "";
     if (model_steer_loaded(e->o.m) && sc != 0.0f)
         model_steer_fingerprint_at(e->o.m, sc, steer_hex);
-    snprintf(key, keysz, "sluice-real;model=%016llx;profile=%016llx;kv=cell%zu;dev=%s;adapters=%s%s%s", (unsigned long long)e->model_id, (unsigned long long)e->profile_id,
-             model_kv_cell_bytes(e->o.m), e->cpu_only ? "cpu" : "gpu", ad_buf, steer_hex[0] ? ";steer=" : "", steer_hex);
+    char vis_part[160] = "";
+    if (request_n_images(r) > 0) {
+        char mm16[17] = "none";
+        if (e->o.mmproj) {
+            const char *full = mmproj_sha256_hex(e->o.mmproj);
+            snprintf(mm16, sizeof mm16, "%.16s", full && *full ? full : "none");
+        }
+        const char *vdev = e->o.mmproj ? mmproj_device_name(e->o.mmproj) : "none";
+        char ih[65];
+        request_images_digest(r, ih);
+        snprintf(vis_part, sizeof vis_part, ";mmproj=%s;vdev=%s;img_hashes=%s", mm16, vdev ? vdev : "none", ih);
+    }
+    snprintf(key, keysz, "sluice-real;model=%016llx;profile=%016llx;kv=cell%zu;dev=%s;adapters=%s%s%s%s", (unsigned long long)e->model_id, (unsigned long long)e->profile_id,
+             model_kv_cell_bytes(e->o.m), e->cpu_only ? "cpu" : "gpu", ad_buf, steer_hex[0] ? ";steer=" : "", steer_hex, vis_part);
 }
 
 // the tokens of the request and its state key. 0, or -1 with err.
-static int render_request(const engine *e, const engine_request *r, engine_token **toks, int64_t *n_toks, char *key, size_t keysz, char *err, size_t errsz) {
+static int render_request(engine *e, const engine_request *r, engine_token **toks, int64_t *n_toks, char *key, size_t keysz, char *err, size_t errsz) {
     settings st;
     if (request_settings(e, r, &st, err, errsz)) return -1;
+    const size_t n_imgs_total = request_n_images(r);
+    int img_pad_tok = -1;
+    int *img_ntok = NULL;
+    if (n_imgs_total > 0) {
+        if (!e->o.mmproj) {
+            snprintf(err, errsz, "This server was started without a vision projector (--mmproj).");
+            return -1;
+        }
+        const char *vs = st.v[PK_VISION_START].str, *ip = st.v[PK_IMAGE_PAD].str, *ve = st.v[PK_VISION_END].str;
+        if (!vs || !ip || !ve) {
+            snprintf(err, errsz, "This model profile does not define vision placeholder tokens.");
+            return -1;
+        }
+        const int tv = tokenizer_lookup(e->o.tk, vs), te = tokenizer_lookup(e->o.tk, ve);
+        img_pad_tok = tokenizer_lookup(e->o.tk, ip);
+        if (tv < 0 || te < 0 || img_pad_tok < 0) {
+            snprintf(err, errsz, "The model tokenizer is missing vision placeholder tokens.");
+            return -1;
+        }
+        img_ntok = xcalloc(n_imgs_total, sizeof *img_ntok);
+        size_t im = 0;
+        for (size_t i = 0; i < r->n_messages; i++) {
+            for (size_t k = 0; k < r->messages[i].n_images; k++) {
+                int nt = 0, gh = 0, gw = 0, ne = 0;
+                if (vis_cache_meta(e, &r->messages[i].images[k], &nt, &gh, &gw, &ne, err, errsz) != 0) {
+                    free(img_ntok);
+                    return -1;
+                }
+                if (ne != model_n_embd(e->o.m)) {
+                    snprintf(err, errsz, "vision embedding dim %d does not match model n_embd %d", ne, model_n_embd(e->o.m));
+                    free(img_ntok);
+                    return -1;
+                }
+                img_ntok[im++] = nt;
+            }
+        }
+    }
     rbuild b = {0};
     chat_conversation cv = {.n = r->n_messages, .prefill = r->prefill};
     b.msgs = xcalloc(r->n_messages ? r->n_messages : 1, sizeof *b.msgs);
     int rc = 0;
     for (size_t i = 0; i < r->n_messages && !rc; i++) {
         const engine_message *m = &r->messages[i];
-        b.msgs[i] = (chat_message){.role = m->role, .content = m->content ? m->content : "", .reasoning = m->reasoning};
+        size_t *offs = NULL;
+        if (m->n_images) {
+            offs = xmalloc(m->n_images * sizeof *offs);
+            for (size_t k = 0; k < m->n_images; k++) offs[k] = m->images[k].offset;
+            own(&b, (char *)offs);
+        }
+        b.msgs[i] = (chat_message){.role = m->role, .content = m->content ? m->content : "", .reasoning = m->reasoning,
+                                   .image_offsets = offs, .n_images = m->n_images};
         if (m->n_tool_calls) {
             chat_call *calls = xcalloc(m->n_tool_calls, sizeof *calls);
             b.msgs[i].calls = calls;
@@ -387,10 +601,40 @@ static int render_request(const engine *e, const engine_request *r, engine_token
         if (!text) rc = -1;
     }
     rbuild_free(&b, r->n_messages);
-    if (rc) return -1;
+    if (rc) { free(img_ntok); return -1; }
     int n = 0;
     int *ids = tokenizer_encode(e->o.tk, text, strlen(text), &n);
     free(text);
+    if (n_imgs_total > 0) {
+        size_t total_n = 0, seen = 0;
+        for (int i = 0; i < n; i++) {
+            if (ids[i] == img_pad_tok) {
+                if (seen >= n_imgs_total) {
+                    snprintf(err, errsz, "prompt contains unexpected image placeholder token");
+                    free(ids); free(img_ntok);
+                    return -1;
+                }
+                total_n += (size_t)img_ntok[seen++];
+            } else total_n++;
+        }
+        if (seen != n_imgs_total) {
+            snprintf(err, errsz, "expected %zu image placeholder token(s), found %zu", n_imgs_total, seen);
+            free(ids); free(img_ntok);
+            return -1;
+        }
+        int *exp_ids = xmalloc(total_n * sizeof *exp_ids);
+        size_t w = 0, cur = 0;
+        for (int i = 0; i < n; i++) {
+            if (ids[i] == img_pad_tok) {
+                for (int t = 0; t < img_ntok[cur]; t++) exp_ids[w++] = img_pad_tok;
+                cur++;
+            } else exp_ids[w++] = ids[i];
+        }
+        free(ids);
+        free(img_ntok);
+        ids = exp_ids;
+        n = (int)total_n;
+    }
     *toks = (engine_token *)ids; // int and int32_t are the same type here
     *n_toks = n;
     state_key(e, r, key, keysz);
@@ -890,12 +1134,12 @@ static void publish_gen_end(engine *e, int64_t n_gen, double gen_s) {
     pthread_mutex_unlock(&e->smu);
 }
 
-static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, int n_suf, int64_t *n_gen) {
+static engine_finish generate(engine *e, gen *g, sampler *smp, int64_t limit, int n_suf, int allow_draft, int64_t *n_gen) {
     model *m = e->o.m;
     char unused[300];
     const int n_ctx = model_context_reach(m, unused, sizeof unused), nv = model_n_vocab(m); // the GPU's reach where that is smaller than the context
     engine_finish fin = ENG_FINISH_LENGTH;
-    if (e->o.draft_max <= 0) {
+    if (!allow_draft || e->o.draft_max <= 0) {
         for (;;) {
             if (atomic_load(&e->cancel)) { fin = ENG_FINISH_CANCELLED; break; }
             if (*n_gen >= limit) { fin = ENG_FINISH_LENGTH; break; }
@@ -1020,6 +1264,90 @@ static void run_turn(engine *e, const engine_request *r) {
         return;
     }
     // the mode: reuse what the slot allows and the request asks, else start over (engine.h always allows that), with one log line and the true cached_tokens
+    const size_t n_req_imgs = request_n_images(r);
+    int img_pad_tok = -1;
+    typedef struct {
+        const engine_image *img;
+        size_t start_tok, end_tok;
+        int n_tokens, grid_h, grid_w;
+    } req_img_span;
+    req_img_span *img_spans = NULL;
+    int *mrope_pos3 = NULL;
+    int *img_owner = NULL;
+    if (n_req_imgs > 0) {
+        if (!e->o.mmproj) {
+            free(suf);
+            error_event(e, 400, "invalid_request_error", "This server was started without a vision projector (--mmproj).", (int64_t)n);
+            return;
+        }
+        const char *ip = st.v[PK_IMAGE_PAD].str;
+        img_pad_tok = ip ? tokenizer_lookup(tk, ip) : -1;
+        if (img_pad_tok < 0) {
+            free(suf);
+            error_event(e, 400, "invalid_request_error", "The model tokenizer is missing the image placeholder token.", (int64_t)n);
+            return;
+        }
+        img_spans = xcalloc(n_req_imgs, sizeof *img_spans);
+        size_t im = 0;
+        for (size_t i = 0; i < r->n_messages; i++) {
+            for (size_t k = 0; k < r->messages[i].n_images; k++) {
+                int nt = 0, gh = 0, gw = 0, ne = 0;
+                if (vis_cache_meta(e, &r->messages[i].images[k], &nt, &gh, &gw, &ne, err, sizeof err) != 0) {
+                    free(img_spans); free(suf);
+                    error_event(e, 400, "invalid_request_error", err, (int64_t)n);
+                    return;
+                }
+                img_spans[im++] = (req_img_span){
+                    .img = &r->messages[i].images[k],
+                    .n_tokens = nt, .grid_h = gh, .grid_w = gw,
+                };
+            }
+        }
+        mrope_pos3 = xmalloc(n * 3 * sizeof *mrope_pos3);
+        img_owner = xmalloc(n * sizeof *img_owner);
+        size_t cur_img = 0;
+        int rp = 0;
+        for (size_t w = 0; w < n; ) {
+            if (cur_img < n_req_imgs && r->tokens[w] == img_pad_tok) {
+                req_img_span *sp = &img_spans[cur_img];
+                if (w + (size_t)sp->n_tokens > n) {
+                    free(img_owner); free(mrope_pos3); free(img_spans); free(suf);
+                    error_event(e, 400, "invalid_request_error", "prompt image placeholder span is truncated", (int64_t)n);
+                    return;
+                }
+                sp->start_tok = w;
+                sp->end_tok = w + (size_t)sp->n_tokens;
+                for (int gr = 0; gr < sp->grid_h; gr++) {
+                    for (int gc = 0; gc < sp->grid_w; gc++) {
+                        if (r->tokens[w] != img_pad_tok) {
+                            free(img_owner); free(mrope_pos3); free(img_spans); free(suf);
+                            error_event(e, 400, "invalid_request_error", "prompt image placeholder tokens do not match encoded grid", (int64_t)n);
+                            return;
+                        }
+                        mrope_pos3[w * 3 + 0] = rp;
+                        mrope_pos3[w * 3 + 1] = rp + gr;
+                        mrope_pos3[w * 3 + 2] = rp + gc;
+                        img_owner[w] = (int)cur_img;
+                        w++;
+                    }
+                }
+                rp += sp->grid_h > sp->grid_w ? sp->grid_h : sp->grid_w;
+                cur_img++;
+            } else {
+                mrope_pos3[w * 3 + 0] = rp;
+                mrope_pos3[w * 3 + 1] = rp;
+                mrope_pos3[w * 3 + 2] = rp;
+                img_owner[w] = -1;
+                w++;
+                rp++;
+            }
+        }
+        if (cur_img != n_req_imgs) {
+            free(img_owner); free(mrope_pos3); free(img_spans); free(suf);
+            error_event(e, 400, "invalid_request_error", "prompt does not contain expected image placeholder spans", (int64_t)n);
+            return;
+        }
+    }
     char key[640];
     state_key(e, r, key, sizeof key);
     size_t cached = 0;
@@ -1045,6 +1373,15 @@ static void run_turn(engine *e, const engine_request *r) {
             cached = r->keep;
         }
     } else if (r->resume == ENG_RESUME_TRUNCATE) refused = "TRUNCATE is only for engines that cut their state at any length; this one restores points";
+    if (cached > 0 && img_spans) {
+        for (size_t k = 0; k < n_req_imgs; k++) {
+            if (img_spans[k].start_tok < cached && cached < img_spans[k].end_tok) {
+                refused = "resume position falls inside an image span";
+                cached = 0;
+                break;
+            }
+        }
+    }
     if (refused) logf_(e, "start over: %s (cached 0)", refused);
     if (!cached) {
         model_reset(m);
@@ -1060,32 +1397,111 @@ static void run_turn(engine *e, const engine_request *r) {
     push(e, pq);
     // the prompt in batches, cut at the turn ends: a point is saved at each, and at the end (the start of the answer); a cancel acts between batches, and the slot is what was processed
     size_t *bs = xmalloc((n + 1) * sizeof *bs);
-    const size_t nb = find_boundaries(e, (const engine_token *)r->tokens, n, bs);
+    size_t nb = find_boundaries(e, (const engine_token *)r->tokens, n, bs);
+    if (img_spans && nb) { // never save a restore point inside an image span
+        size_t w = 0;
+        for (size_t i = 0; i < nb; i++) {
+            int inside = 0;
+            for (size_t k = 0; k < n_req_imgs; k++)
+                if (img_spans[k].start_tok < bs[i] && bs[i] < img_spans[k].end_tok) { inside = 1; break; }
+            if (!inside) bs[w++] = bs[i];
+        }
+        nb = w;
+    }
     size_t done = cached, bi = 0;
     while (bi < nb && bs[bi] <= done) bi++;
     int cancelled = 0;
+    int active_img = -1, active_slot = -1, active_imported = 0;
+    mmproj_img_emb *active_emb = NULL;
+    int active_row_pos = 0;
+    int img_failed = 0;
+    char img_err[300] = "";
     const double t_prompt = now_sec();
-    while (done < n && !cancelled) {
+    while (done < n && !cancelled && !img_failed) {
         const size_t seg_end = bi < nb && bs[bi] < n ? bs[bi] : n;
         while (done < seg_end) {
             if (atomic_load(&e->cancel)) { cancelled = 1; break; }
-            const size_t k = seg_end - done < (size_t)n_ubatch ? seg_end - done : (size_t)n_ubatch;
-            const size_t nk = prefill_next(bs, nb, bi, seg_end, done + k, n, (size_t)n_ubatch); // N1: the next batch, for the n-gram read-ahead
-            if (nk) model_decode_hint(m, (const int *)r->tokens + done + k, (int)nk);
-            model_decode(m, (const int *)r->tokens + done, (int)k, e->logits);
+            size_t max_k = seg_end - done < (size_t)n_ubatch ? seg_end - done : (size_t)n_ubatch;
+            size_t k = max_k;
+            int batch_img = -1;
+            if (img_owner) {
+                k = 0;
+                for (; k < max_k; k++) {
+                    int own_i = img_owner[done + k];
+                    if (own_i >= 0) {
+                        if (batch_img < 0) batch_img = own_i;
+                        else if (own_i != batch_img) break;
+                    }
+                }
+            }
+            if (batch_img >= 0) {
+                if (batch_img != active_img) {
+                    if (active_emb) {
+                        if (active_imported) { model_gpu_release_region(m, active_emb->data); active_imported = 0; }
+                        vis_cache_release(e, active_slot, active_emb);
+                        active_emb = NULL; active_slot = -1; active_img = -1;
+                    }
+                    if (vis_cache_acquire(e, img_spans[batch_img].img, &active_emb, &active_slot, img_err, sizeof img_err) != 0) {
+                        img_failed = 1;
+                        break;
+                    }
+                    active_img = batch_img;
+                    active_row_pos = 0;
+                    if (model_on_gpu(m) && active_emb->is_mmap && active_emb->mmap_bytes > 0)
+                        active_imported = model_gpu_import_region(m, active_emb->data, active_emb->mmap_bytes);
+                }
+                model_ext_emb ext = {
+                    .data = active_emb->data,
+                    .mmap_bytes = active_emb->mmap_bytes,
+                    .is_mmap = active_emb->is_mmap,
+                    .n_rows = active_emb->n_tokens,
+                    .row_offset = active_row_pos,
+                    .img_tok = img_pad_tok,
+                };
+                int count_in_batch = 0;
+                for (size_t t = 0; t < k; t++) if (img_owner[done + t] == batch_img) count_in_batch++;
+                model_decode_rows_emb(m, (const int *)r->tokens + done, &ext, mrope_pos3 + done * 3, (int)k, 1, 0);
+                if (done + k == n) model_row_logits(m, 0, e->logits);
+                active_row_pos += count_in_batch;
+                if (active_row_pos == active_emb->n_tokens) {
+                    // Release GPU import strictly BEFORE releasing cache ref / freeing mmap.
+                    if (active_imported) { model_gpu_release_region(m, active_emb->data); active_imported = 0; }
+                    vis_cache_release(e, active_slot, active_emb);
+                    active_emb = NULL; active_slot = -1; active_img = -1;
+                }
+            } else if (mrope_pos3) {
+                model_decode_rows_emb(m, (const int *)r->tokens + done, NULL, mrope_pos3 + done * 3, (int)k, 1, 0);
+                if (done + k == n) model_row_logits(m, 0, e->logits);
+            } else {
+                const size_t nk = prefill_next(bs, nb, bi, seg_end, done + k, n, (size_t)n_ubatch); // N1: the next batch, for the n-gram read-ahead
+                if (nk) model_decode_hint(m, (const int *)r->tokens + done + k, (int)nk);
+                model_decode(m, (const int *)r->tokens + done, (int)k, e->logits);
+            }
             for (size_t i = 0; i < k; i++) slot_add(e, r->tokens[done + i]);
             done += k;
             atomic_fetch_add(&e->prompt_processed, (long long)k);
             atomic_store(&e->ctx_used, model_n_past(m));
             sleep_ms(e->opt.test_delay_ms);
         }
-        if (cancelled) break;
+        if (cancelled || img_failed) break;
         point_add(e, seg_end);
         if (bi < nb && bs[bi] == seg_end) bi++;
     }
+    if (active_emb) {
+        if (active_imported) { model_gpu_release_region(m, active_emb->data); active_imported = 0; }
+        vis_cache_release(e, active_slot, active_emb);
+    }
+    free(img_owner);
+    free(mrope_pos3);
+    free(img_spans);
     const double prompt_s = now_sec() - t_prompt;
     publish_prompt_speed(e, done - cached, prompt_s);
     free(bs);
+    if (img_failed) {
+        free(suf);
+        error_event(e, 400, "invalid_request_error", img_err, (int64_t)n);
+        return;
+    }
     if (cancelled) {
         free(suf);
         logf_(e, "cancelled in the prompt after %zu of %zu tokens", done, n);
@@ -1155,7 +1571,7 @@ static void run_turn(engine *e, const engine_request *r) {
     atomic_store(&e->draft_hash, 0xcbf29ce484222325ull);
     const double t_gen = now_sec();
     publish_gen_start(e, t_gen);
-    engine_finish fin = generate(e, &g, &smp, limit, n_suf, &n_gen);
+    engine_finish fin = generate(e, &g, &smp, limit, n_suf, n_req_imgs == 0, &n_gen);
     const double gen_s = now_sec() - t_gen;
     publish_gen_end(e, n_gen, gen_s);
     gen_end(&g);
@@ -1478,6 +1894,7 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     engine *e = xcalloc(1, sizeof *e);
     e->opt = *opt;
     if (engine_open(&opt->open, &e->o, err, errsz)) { free(e); return NULL; }
+    if (e->o.mmproj) mmproj_set_log(e->o.mmproj, stdout);
     e->cpu_only = !model_on_gpu(e->o.m); // the loaded model, not the request: a GPU that is not there leaves the run on the CPU
     e->model_id = lora_identity_mix(gguf_identity(e->o.g), model_lora(e->o.m));
     // presets: the base, then each of the profile's and config.json entry's, resolved once with the same flags
@@ -1579,6 +1996,7 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     pthread_mutex_init(&e->model_mu, NULL);
     pthread_mutex_init(&e->smu, NULL);
     if (!e->cpu_only) gpu_sysfs_init(&e->gpu_sysfs, getenv("SLUICE_TEST_DRM_ROOT"));
+    pthread_mutex_init(&e->vis_mu, NULL);
     e->pub.cache_size = e->pub.cache_target = e->pub.mem_available = e->pub.shrinks = e->pub.grows = e->pub.dropped = -1;
     e->pub.cache_hits = e->pub.cache_misses = e->pub.cache_bytes_read = -1;
     e->pub.hit_rate = -1;
@@ -1627,6 +2045,10 @@ void engine_destroy(engine *e) {
     free(e->preset_st);
     points_clear(e);
     free(e->pts);
+    for (int i = 0; i < VIS_CACHE_SLOTS; i++) {
+        if (e->vis_cache[i].used) mmproj_img_emb_free(&e->vis_cache[i].emb);
+    }
+    pthread_mutex_destroy(&e->vis_mu);
     pthread_mutex_destroy(&e->model_mu);
     pthread_mutex_destroy(&e->smu);
     if (!e->cpu_only) gpu_sysfs_destroy(&e->gpu_sysfs);

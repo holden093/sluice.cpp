@@ -6,18 +6,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <errno.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "compact.h"
+#include "complete.h"
 #include "endpoint.h"
 #include "history.h"
+#include "paths.h"
 #include "prompt.h"
 #include "session.h"
 #include "request.h"
 #include "sse.h"
+#include "toolrun.h"
 #include "yyjson.h"
 
 static int checks, failures;
@@ -268,7 +274,7 @@ static void test_prompt(const char *models, const char *scratch) {
         CHECK(!strcmp(agent_prompt_builtin(), out));
         CHECK(strstr(out, "Read-Only Allowlist") && strstr(out, "does not forbid") && strstr(out, "sudo") &&
               strstr(out, "approval") && strstr(out, "discarded") && strstr(out, "ask") && strstr(out, "lists for reading"));
-        CHECK(strstr(out, "read_file") && strstr(out, "search") && strstr(out, "edit_file") && strstr(out, "run_command"));
+        CHECK(strstr(out, "read_file") && strstr(out, "search") && strstr(out, "view_image") && strstr(out, "edit_file") && strstr(out, "run_command"));
         CHECK(!strstr(out, "Gideon") && strlen(out) < 3000);
     }
 
@@ -891,17 +897,402 @@ static void test_compact_size(void) {
     free(old);
 }
 
+static void test_images(const char *tmp_profile) {
+    settings st = {0};
+    // plain text emits content as string
+    chat_message plain = cm("user", "hello");
+    char *j = agent_chat_json(&st, "sluice", NULL, &plain, 1, NULL, 16);
+    if (CHECK(j)) {
+        yyjson_doc *d = yyjson_read(j, strlen(j), 0);
+        yyjson_val *c = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(yyjson_doc_get_root(d), "messages")), "content");
+        CHECK(yyjson_is_str(c) && !strcmp(yyjson_get_str(c), "hello"));
+        yyjson_doc_free(d);
+        free(j);
+    }
+    // create a minimal PNG-magic file next to tmp_profile
+    char path[600], bad_path[600], err[256];
+    snprintf(path, sizeof path, "%s.test_img.png", tmp_profile);
+    snprintf(bad_path, sizeof bad_path, "%s.test_img.xyz", tmp_profile);
+    const unsigned char png_bytes[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3};
+    FILE *f = fopen(path, "wb");
+    if (CHECK(f)) {
+        CHECK(fwrite(png_bytes, 1, sizeof png_bytes, f) == sizeof png_bytes);
+        fclose(f);
+    }
+    f = fopen(bad_path, "wb");
+    if (CHECK(f)) {
+        CHECK(fwrite("not an image", 1, 12, f) == 12);
+        fclose(f);
+    }
+    chat_image img = {0};
+    CHECK(agent_image_load_file(path, &img, err, sizeof err) == 0);
+    CHECK(img.data_url && !strncmp(img.data_url, "data:image/png;base64,", 22));
+    chat_message mm = {.role = "user", .content = "describe", .images = &img, .n_images = 1};
+    j = agent_chat_json(&st, "sluice", NULL, &mm, 1, NULL, 16);
+    if (CHECK(j)) {
+        yyjson_doc *d = yyjson_read(j, strlen(j), 0);
+        yyjson_val *c = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(yyjson_doc_get_root(d), "messages")), "content");
+        CHECK(yyjson_is_arr(c) && yyjson_arr_size(c) == 2);
+        yyjson_val *p0 = yyjson_arr_get(c, 0), *p1 = yyjson_arr_get(c, 1);
+        CHECK(yyjson_equals_str(yyjson_obj_get(p0, "type"), "text") && yyjson_equals_str(yyjson_obj_get(p0, "text"), "describe"));
+        CHECK(yyjson_equals_str(yyjson_obj_get(p1, "type"), "image_url"));
+        CHECK(yyjson_equals_str(yyjson_obj_get(yyjson_obj_get(p1, "image_url"), "url"), img.data_url));
+        yyjson_doc_free(d);
+        free(j);
+    }
+    chat_image_free(&img);
+    CHECK(agent_image_load_file(bad_path, &img, err, sizeof err) != 0);
+    CHECK(agent_image_load_file("/no/such/file.png", &img, err, sizeof err) != 0);
+    remove(path);
+    remove(bad_path);
+
+    // Pure magic-byte checks: TIFF LE/BE/BigTIFF, extensionless PNG, and text renamed .png refused
+    static const uint8_t tiff_le[] = {'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00};
+    static const uint8_t tiff_be[] = {'M', 'M', 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08};
+    static const uint8_t btiff_le[] = {'I', 'I', 0x2b, 0x00, 0x08, 0x00, 0x00, 0x00};
+    static const uint8_t btiff_be[] = {'M', 'M', 0x00, 0x2b, 0x00, 0x00, 0x00, 0x08};
+    CHECK(!strcmp(agent_detect_image_mime(tiff_le, sizeof tiff_le), "image/tiff"));
+    CHECK(!strcmp(agent_detect_image_mime(tiff_be, sizeof tiff_be), "image/tiff"));
+    CHECK(!strcmp(agent_detect_image_mime(btiff_le, sizeof btiff_le), "image/tiff"));
+    CHECK(!strcmp(agent_detect_image_mime(btiff_be, sizeof btiff_be), "image/tiff"));
+    CHECK(!agent_detect_image_mime((const uint8_t *)"not an image", 12));
+
+    char noext_png[600], tiff_le_p[600], tiff_be_p[600], fake_png[600];
+    snprintf(noext_png, sizeof noext_png, "%s_img_noext", tmp_profile);
+    snprintf(tiff_le_p, sizeof tiff_le_p, "%s_img_le.tiff", tmp_profile);
+    snprintf(tiff_be_p, sizeof tiff_be_p, "%s_img_be.dat", tmp_profile);
+    snprintf(fake_png, sizeof fake_png, "%s_fake.png", tmp_profile);
+    f = fopen(noext_png, "wb");
+    if (CHECK(f)) { CHECK(fwrite(png_bytes, 1, sizeof png_bytes, f) == sizeof png_bytes); fclose(f); }
+    f = fopen(tiff_le_p, "wb");
+    if (CHECK(f)) { CHECK(fwrite(tiff_le, 1, sizeof tiff_le, f) == sizeof tiff_le); fclose(f); }
+    f = fopen(tiff_be_p, "wb");
+    if (CHECK(f)) { CHECK(fwrite(tiff_be, 1, sizeof tiff_be, f) == sizeof tiff_be); fclose(f); }
+    f = fopen(fake_png, "wb");
+    if (CHECK(f)) { CHECK(fwrite("plain text", 1, 10, f) == 10); fclose(f); }
+
+    CHECK(!strcmp(agent_sniff_image_file(noext_png), "image/png"));
+    CHECK(!strcmp(agent_sniff_image_file(tiff_le_p), "image/tiff"));
+    CHECK(!strcmp(agent_sniff_image_file(tiff_be_p), "image/tiff"));
+    CHECK(!agent_sniff_image_file(fake_png));
+    CHECK(!agent_sniff_image_file("/no/such/file.tiff"));
+
+    CHECK(agent_image_load_file(noext_png, &img, err, sizeof err) == 0);
+    CHECK(img.data_url && !strncmp(img.data_url, "data:image/png;base64,", 22));
+    chat_image_free(&img);
+
+    CHECK(agent_image_load_file(tiff_le_p, &img, err, sizeof err) == 0);
+    CHECK(img.data_url && !strncmp(img.data_url, "data:image/tiff;base64,", 23));
+    chat_image_free(&img);
+
+    CHECK(agent_image_load_file(tiff_be_p, &img, err, sizeof err) == 0);
+    CHECK(img.data_url && !strncmp(img.data_url, "data:image/tiff;base64,", 23));
+    chat_image_free(&img);
+
+    err[0] = 0;
+    CHECK(agent_image_load_file(fake_png, &img, err, sizeof err) != 0 && strstr(err, "TIFF"));
+
+    remove(noext_png);
+    remove(tiff_le_p);
+    remove(tiff_be_p);
+    remove(fake_png);
+}
+
+static void save_env(const char *name, char *buf, size_t n, int *had) {
+    const char *v = getenv(name);
+    if (v) {
+        *had = 1;
+        snprintf(buf, n, "%s", v);
+    } else {
+        *had = 0;
+        buf[0] = 0;
+    }
+}
+
+static void restore_env(const char *name, const char *buf, int had) {
+    if (had)
+        setenv(name, buf, 1);
+    else
+        unsetenv(name);
+}
+
+static void test_clipboard(const char *scratch) {
+    char orig_path[4096], orig_wd[256], orig_disp[256], orig_skip[64];
+    int had_path = 0, had_wd = 0, had_disp = 0, had_skip = 0;
+    save_env("PATH", orig_path, sizeof orig_path, &had_path);
+    save_env("WAYLAND_DISPLAY", orig_wd, sizeof orig_wd, &had_wd);
+    save_env("DISPLAY", orig_disp, sizeof orig_disp, &had_disp);
+    save_env("SLUICE_AGENT_NO_SYS_CLIPBOARD", orig_skip, sizeof orig_skip, &had_skip);
+
+    char via[32] = "stale";
+    // Empty input is always refused.
+    CHECK(agent_clipboard_copy("", 0, via, sizeof via) == -1 && via[0] == 0);
+
+    // SLUICE_AGENT_NO_SYS_CLIPBOARD=1 skips native clipboard unconditionally.
+    setenv("SLUICE_AGENT_NO_SYS_CLIPBOARD", "1", 1);
+    setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+    via[0] = 'x';
+    via[1] = 0;
+    CHECK(agent_clipboard_copy("hello", 5, via, sizeof via) == -1 && via[0] == 0);
+    unsetenv("SLUICE_AGENT_NO_SYS_CLIPBOARD");
+
+    // Empty PATH with DISPLAY set and no WAYLAND_DISPLAY returns -1 cleanly.
+    // (Only skip host-exec check if host xclip/xsel exist; neither is checked when PATH is empty unless host has them.)
+    if (access("/run/host/usr/bin/xclip", X_OK) != 0 && access("/run/host/usr/bin/xsel", X_OK) != 0) {
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("DISPLAY", ":0", 1);
+        setenv("PATH", "", 1);
+        CHECK(agent_clipboard_copy("hello", 5, via, sizeof via) == -1 && via[0] == 0);
+    }
+
+    // Mock wl-copy in a temp dir: captures stdin and backgrounds a short sleep (stays alive like real wl-copy).
+    char bindir[600], mock_path[640], cap_path[640];
+    snprintf(bindir, sizeof bindir, "%s.clipbin", scratch);
+    snprintf(mock_path, sizeof mock_path, "%s/wl-copy", bindir);
+    snprintf(cap_path, sizeof cap_path, "%s.captured", scratch);
+    remove(cap_path);
+    remove(mock_path);
+    rmdir(bindir);
+    CHECK(mkdir(bindir, 0700) == 0);
+
+    FILE *mf = fopen(mock_path, "w");
+    if (CHECK(mf != NULL)) {
+        fprintf(mf, "#!/bin/sh\nPATH=/usr/bin:/bin\ncat > '%s'\nsleep 1 </dev/null >/dev/null 2>&1 &\nexit 0\n", cap_path);
+        fclose(mf);
+        CHECK(chmod(mock_path, 0700) == 0);
+    }
+
+    setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+    unsetenv("DISPLAY");
+    setenv("PATH", bindir, 1);
+
+    // 512 KiB payload exercises the non-blocking poll + send loop across socket/pipe buffers.
+    const size_t big_n = 512 * 1024;
+    char *big = malloc(big_n);
+    if (CHECK(big != NULL)) {
+        for (size_t i = 0; i < big_n; i++) big[i] = (char)('A' + (int)(i % 26));
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        const int rc = agent_clipboard_copy(big, big_n, via, sizeof via);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const double dt = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        CHECK(rc == 0);
+        CHECK(!strcmp(via, "wl-copy"));
+        CHECK(dt < 1.0);
+
+        // Zero zombies: child1 was reaped immediately inside agent_clipboard_copy.
+        int wst = 0;
+        const pid_t z = waitpid(-1, &wst, WNOHANG);
+        CHECK(z == -1 && errno == ECHILD);
+
+        // Wait briefly for the async mock wl-copy to finish flushing stdin after EOF.
+        int matched = 0;
+        for (int tries = 0; tries < 100 && !matched; tries++) {
+            struct stat st;
+            if (stat(cap_path, &st) == 0 && (size_t)st.st_size == big_n) {
+                FILE *cf = fopen(cap_path, "rb");
+                if (cf) {
+                    char *got = malloc(big_n);
+                    if (got && fread(got, 1, big_n, cf) == big_n && memcmp(got, big, big_n) == 0) matched = 1;
+                    free(got);
+                    fclose(cf);
+                }
+            } else {
+                struct timespec nap = {.tv_sec = 0, .tv_nsec = 20000000};
+                nanosleep(&nap, NULL);
+            }
+        }
+        CHECK(matched == 1);
+        free(big);
+    }
+
+    remove(cap_path);
+    remove(mock_path);
+    rmdir(bindir);
+
+    // Non-executable / bad-shebang wl-copy returns -1 cleanly via the exec status pipe.
+    if (mkdir(bindir, 0700) == 0) {
+        mf = fopen(mock_path, "w");
+        if (mf) {
+            fputs("#!/nonexistent/interpreter_xyz\n", mf);
+            fclose(mf);
+            chmod(mock_path, 0700);
+        }
+        CHECK(agent_clipboard_copy("hello", 5, via, sizeof via) == -1 && via[0] == 0);
+        remove(mock_path);
+        rmdir(bindir);
+    }
+
+    restore_env("PATH", orig_path, had_path);
+    restore_env("WAYLAND_DISPLAY", orig_wd, had_wd);
+    restore_env("DISPLAY", orig_disp, had_disp);
+    restore_env("SLUICE_AGENT_NO_SYS_CLIPBOARD", orig_skip, had_skip);
+}
+
+static int vi_stop(void *user) {
+    (void)user;
+    return 0;
+}
+
+static int vi_asked;
+static tool_answer vi_reply;
+static char vi_last_folder[PATH_MAX];
+static int vi_last_hidden;
+
+static tool_answer vi_ask(void *user, const tool_question *q, char *reason, size_t n) {
+    (void)user;
+    vi_asked++;
+    vi_last_hidden = q->hidden;
+    snprintf(vi_last_folder, sizeof vi_last_folder, "%s", q->folder ? q->folder : "");
+    if (n) snprintf(reason, n, "denied by test");
+    return vi_reply;
+}
+
+static void write_bytes_file(const char *path, const void *data, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (CHECK(f != NULL)) {
+        CHECK(fwrite(data, 1, n, f) == n);
+        fclose(f);
+    }
+}
+
+static void test_view_image(const char *scratch) {
+    char base[600], proj[640], outdir[640], p[768], err[300];
+    snprintf(base, sizeof base, "%s.viewimg", scratch);
+    snprintf(proj, sizeof proj, "%s/proj", base);
+    snprintf(outdir, sizeof outdir, "%s/outside", base);
+    char rmcmd[700];
+    snprintf(rmcmd, sizeof rmcmd, "rm -rf '%s'", base);
+    if (system(rmcmd)) {}
+    CHECK(mkdir(base, 0700) == 0);
+    CHECK(mkdir(proj, 0700) == 0);
+    CHECK(mkdir(outdir, 0700) == 0);
+    CHECK(agent_project_set(proj, err, sizeof err) == 0);
+
+    static const uint8_t png_bytes[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3};
+    static const uint8_t tiff_le[] = {'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00};
+
+    snprintf(p, sizeof p, "%s/scan_noext", proj);
+    write_bytes_file(p, png_bytes, sizeof png_bytes);
+    snprintf(p, sizeof p, "%s/doc.tiff", proj);
+    write_bytes_file(p, tiff_le, sizeof tiff_le);
+    snprintf(p, sizeof p, "%s/notes.txt", proj);
+    write_bytes_file(p, "plain text", 10);
+    snprintf(p, sizeof p, "%s/secret.key", proj);
+    write_bytes_file(p, png_bytes, sizeof png_bytes);
+    snprintf(p, sizeof p, "%s/pic.png", outdir);
+    write_bytes_file(p, png_bytes, sizeof png_bytes);
+    snprintf(p, sizeof p, "%s/pic2.tiff", outdir);
+    write_bytes_file(p, tiff_le, sizeof tiff_le);
+
+    tool_grants grants = {0};
+    tool_env env = {.stop = vi_stop, .ask = vi_ask, .grants = &grants};
+    tool_outcome o;
+
+    // 1. Directory listing detects extensionless PNG + TIFF, ignores text, skips secret filename
+    vi_asked = 0;
+    tool_run("view_image", "{\"path\":\".\"}", &env, &o);
+    CHECK(!o.failed && vi_asked == 0);
+    CHECK(o.result && strstr(o.result, "scan_noext") && strstr(o.result, "image/png"));
+    CHECK(o.result && strstr(o.result, "doc.tiff") && strstr(o.result, "image/tiff"));
+    CHECK(o.result && !strstr(o.result, "notes.txt") && !strstr(o.result, "secret.key"));
+    CHECK(o.result && strstr(o.result, "1 secret file skipped"));
+    tool_outcome_free(&o);
+
+    // 2. Loading project image attaches out->images
+    vi_asked = 0;
+    tool_run("view_image", "{\"path\":\"scan_noext\"}", &env, &o);
+    CHECK(!o.failed && vi_asked == 0 && o.n_images == 1 && o.images);
+    CHECK(o.images && o.images[0].data_url && !strncmp(o.images[0].data_url, "data:image/png;base64,", 22));
+    // Verify role="tool" multimodal JSON serialization
+    settings st = {0};
+    chat_message tm = {.role = "tool", .content = o.result, .tool_call_id = "call_1", .images = o.images, .n_images = o.n_images};
+    char *tj = agent_chat_json(&st, "sluice", NULL, &tm, 1, NULL, 16);
+    if (CHECK(tj)) {
+        yyjson_doc *d = yyjson_read(tj, strlen(tj), 0);
+        yyjson_val *msg = yyjson_arr_get_first(yyjson_obj_get(yyjson_doc_get_root(d), "messages"));
+        CHECK(yyjson_equals_str(yyjson_obj_get(msg, "role"), "tool"));
+        CHECK(yyjson_equals_str(yyjson_obj_get(msg, "tool_call_id"), "call_1"));
+        yyjson_val *c = yyjson_obj_get(msg, "content");
+        CHECK(yyjson_is_arr(c) && yyjson_arr_size(c) == 2);
+        CHECK(yyjson_equals_str(yyjson_obj_get(yyjson_arr_get(c, 1), "type"), "image_url"));
+        yyjson_doc_free(d);
+        free(tj);
+    }
+    tool_outcome_free(&o);
+
+    // 3. Loading TIFF image works
+    tool_run("view_image", "{\"path\":\"doc.tiff\"}", &env, &o);
+    CHECK(!o.failed && o.n_images == 1 && o.images && !strncmp(o.images[0].data_url, "data:image/tiff;base64,", 23));
+    tool_outcome_free(&o);
+
+    // 4. Secret file refused unconditionally without asking
+    vi_asked = 0;
+    tool_run("view_image", "{\"path\":\"secret.key\"}", &env, &o);
+    CHECK(o.failed && vi_asked == 0 && o.result && strstr(o.result, "secret"));
+    tool_outcome_free(&o);
+
+    // 5. Outside-project file asks and ANSWER_FOLDER grants the folder for the session
+    char args[1024];
+    snprintf(args, sizeof args, "{\"path\":\"%s/pic.png\"}", outdir);
+    vi_asked = 0;
+    vi_reply = ANSWER_NO;
+    tool_run("view_image", args, &env, &o);
+    CHECK(o.failed && vi_asked == 1 && vi_last_hidden == 0 && o.n_images == 0);
+    tool_outcome_free(&o);
+
+    vi_asked = 0;
+    vi_reply = ANSWER_FOLDER;
+    tool_run("view_image", args, &env, &o);
+    CHECK(!o.failed && vi_asked == 1 && o.n_images == 1 && grants.n == 1);
+    tool_outcome_free(&o);
+
+    // Second file in same granted outside folder runs without asking
+    snprintf(args, sizeof args, "{\"path\":\"%s/pic2.tiff\"}", outdir);
+    vi_asked = 0;
+    tool_run("view_image", args, &env, &o);
+    CHECK(!o.failed && vi_asked == 0 && o.n_images == 1);
+    tool_outcome_free(&o);
+
+    // 6. paths array (> 4 refused; 2 valid loaded)
+    tool_run("view_image", "{\"paths\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}", &env, &o);
+    CHECK(o.failed && o.result && strstr(o.result, "at most 4"));
+    tool_outcome_free(&o);
+
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"paths\":[\"pic.png\",\"pic2.tiff\"]}", outdir);
+    vi_asked = 0;
+    tool_run("view_image", args, &env, &o);
+    CHECK(!o.failed && vi_asked == 0 && o.n_images == 2);
+    tool_outcome_free(&o);
+
+    // 7. read_file on binary image appends view_image hint
+    tool_run("read_file", "{\"path\":\"scan_noext\"}", &env, &o);
+    CHECK(o.failed && o.result && strstr(o.result, "image/png") && strstr(o.result, "view_image"));
+    tool_outcome_free(&o);
+
+    // 8. agent_tools_json includes view_image
+    char *tjson = agent_tools_json();
+    CHECK(tjson && strstr(tjson, "\"view_image\""));
+    free(tjson);
+
+    for (size_t i = 0; i < grants.n; i++) free(grants.g[i].folder);
+    if (system(rmcmd)) {}
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     test_sse();
     test_addresses();
     test_urls();
     test_request(argv[1], argv[2]);
+    test_images(argv[2]);
+    test_view_image(argv[2]);
     test_prompt(argv[1], argv[2]);
     test_session(argv[2]);
     test_history(argv[2]);
     test_compact(argv[1], argv[2]);
     test_compact_size();
+    test_clipboard(argv[2]);
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

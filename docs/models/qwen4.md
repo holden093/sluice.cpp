@@ -16,6 +16,7 @@ Catalog entries and checksum placeholders live in [Supported model files](suppor
 - `qwen4-xe2-q3l-d8` — `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice`: smaller `XE2_Q3_L` build (depth-8). Pairs with `qwen4-ple-bf16`.
 - `qwen4-xe2-q3m-d4` — `Qwen4-35B-A3B-XE2-Q3_M-D4.sluice`: smallest `XE2_Q3_M` build (depth-4). Pairs with `qwen4-ple-bf16`.
 - `qwen4-ple-bf16` — `Qwen4-35B-A3B-PLE-BF16.gguf`: standalone `BF16` n-gram (PLE) table (41.0 GB). Paired automatically via `table` in `config.json` (or pass `--ngram-table`).
+- `qwen4-mmproj-bf16` — `Qwen4-35B-A3B-mmproj-BF16.gguf`: standalone `BF16` vision projector (`qwen3vl_merger`, 27 ViT layers, `D=1152`). Paired automatically via `mmproj` in `config.json` (or pass `--mmproj`).
 
 Download URLs, revisions, `.sluice` byte sizes, and SHA-256 checksums are currently `TODO` placeholders until the published artifacts are uploaded to Hugging Face. Once published, run `build/sluice-download qwen4-xe2-q4-d8` to download and verify both the model and the paired table ([download runbook](../runbook/download.md)).
 
@@ -41,6 +42,7 @@ Dense float tensors and the standalone n-gram table use `F32`, `F16`, or `BF16`.
 - Standalone `BF16` n-gram table (PLE) rows are read from SSD with `O_DIRECT` (16 reads of 4 KiB per token) on the efficiency cores, with batch read-ahead during long GPU prompts (`SLUICE_PLE_AHEAD=0` disables read-ahead).
 - GPU sparse attention runs automatically for contexts past 2,051 tokens (`SLUICE_GPU_SPARSE=0` restricts GPU runs to 2,051 dense tokens).
 - MTP drafting runs on the GPU by default at depth 1 (`--draft-max 0` disables it).
+- Multimodal vision input (`--mmproj`, `--image`, OpenAI `image_url` data URLs, and Anthropic `image` base64 blocks) supports the `qwen3vl_merger` projector with 2D Vision RoPE, interleaved M-RoPE (`IMRoPE`) decoder positions, and zero-copy embedding handoff to the GPU. On Lunar Lake it encodes images on the Intel NPU 4 by default (`--vision-device auto`) with automatic CPU fallback (`--vision-device cpu`). Drafting is automatically turned off for turns that contain images.
 
 ## Sampling defaults
 

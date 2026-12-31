@@ -101,6 +101,9 @@
     X("min_p") \
     X("presence_penalty") \
     X("ngram_table") \
+    X("mmproj") \
+    X("vision_device") \
+    X("vision_cache_dir") \
     X("lora") \
     X("steer") \
     X("steer_scale") \
@@ -302,6 +305,9 @@ static void settings_free(dl_settings *st) {
     free(st->draft_model);
     free(st->effort);
     free(st->ngram_table);
+    free(st->mmproj);
+    free(st->vision_device);
+    free(st->vision_cache_dir);
     for (size_t i = 0; i < st->nlora; i++) {
         free(st->lora[i]);
     }
@@ -621,6 +627,20 @@ static int parse_settings_obj(yyjson_val *obj, const char *path, const char *ctx
         } else if (strcmp(key, "ngram_table") == 0) {
             if (get_str_req(val, path, ctx, key, &st->ngram_table, err, err_size) != 0) return -1;
             st->has_ngram_table = 1;
+        } else if (strcmp(key, "mmproj") == 0) {
+            if (get_str_req(val, path, ctx, key, &st->mmproj, err, err_size) != 0) return -1;
+            st->has_mmproj = 1;
+        } else if (strcmp(key, "vision_device") == 0) {
+            if (get_str_req(val, path, ctx, key, &st->vision_device, err, err_size) != 0) return -1;
+            if (strcmp(st->vision_device, "auto") != 0 && strcmp(st->vision_device, "npu") != 0 &&
+                strcmp(st->vision_device, "cpu") != 0) {
+                set_errf(err, err_size, "%s: %s.vision_device must be \"auto\", \"npu\", or \"cpu\"", path, ctx);
+                return -1;
+            }
+            st->has_vision_device = 1;
+        } else if (strcmp(key, "vision_cache_dir") == 0) {
+            if (get_str_req(val, path, ctx, key, &st->vision_cache_dir, err, err_size) != 0) return -1;
+            st->has_vision_cache_dir = 1;
         } else if (strcmp(key, "lora") == 0) {
             if (yyjson_is_str(val)) {
                 const char *s = yyjson_get_str(val);
@@ -807,6 +827,9 @@ static int settings_overlay(dl_settings *dst, const dl_settings *src) {
     if (src->has_min_p) { dst->min_p = src->min_p; dst->has_min_p = 1; }
     if (src->has_presence_penalty) { dst->presence_penalty = src->presence_penalty; dst->has_presence_penalty = 1; }
     if (src->has_ngram_table) { if (replace_str(&dst->ngram_table, src->ngram_table) != 0) return -1; dst->has_ngram_table = 1; }
+    if (src->has_mmproj) { if (replace_str(&dst->mmproj, src->mmproj) != 0) return -1; dst->has_mmproj = 1; }
+    if (src->has_vision_device) { if (replace_str(&dst->vision_device, src->vision_device) != 0) return -1; dst->has_vision_device = 1; }
+    if (src->has_vision_cache_dir) { if (replace_str(&dst->vision_cache_dir, src->vision_cache_dir) != 0) return -1; dst->has_vision_cache_dir = 1; }
     if (src->has_lora) {
         for (size_t i = 0; i < dst->nlora; i++) free(dst->lora[i]);
         free(dst->lora);

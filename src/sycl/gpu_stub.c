@@ -24,6 +24,8 @@ int gpu_q4_mtp(struct model *m, const int *tokens, const float *h_in, int n, flo
 }
 
 void gpu_lora_attach(gpu *g, const struct lora_set *ls) { (void)g; (void)ls; }
+int gpu_import_region(void *ptr, size_t bytes) { (void)ptr; (void)bytes; return 0; }
+void gpu_release_region(void *ptr) { (void)ptr; }
 int gpu_nc_mtp(struct model *m, const int *tokens, const float *h_in, int n, float *h_out, float *logits) {
     (void)m; (void)tokens; (void)h_in; (void)n; (void)h_out; (void)logits;
     return 0;

@@ -20,7 +20,7 @@ unset SLUICE_PROFILE_DIR SLUICE_AGENT_PROMPT_DIR
 phrase='The project publishes no binary'
 build_bins=(sluice-agent sluice-download sluice-server)                                  # real binaries built in build dir
 programs=(sluice-agent sluice-cli sluice-download sluice-server)                         # all that bin/ holds (sluice-cli is a symlink)
-texts=(CHANGELOG.md LICENSE licenses/geist-OFL.txt licenses/llhttp-LICENSE licenses/llhttp-LICENSE-MIT licenses/yyjson-LICENSE) # in share/doc/sluice/
+texts=(CHANGELOG.md LICENSE licenses/geist-OFL.txt licenses/llhttp-LICENSE licenses/llhttp-LICENSE-MIT licenses/stb-LICENSE licenses/yyjson-LICENSE) # in share/doc/sluice/
 epoch=1000000000                                                         # the time that every entry of the tarball gets
 
 fail=0
@@ -162,6 +162,7 @@ source_of() { # the source of a file of the tarball, empty if this test does not
         share/doc/sluice/licenses/llhttp-LICENSE) echo third_party/llhttp/LICENSE ;;
         share/doc/sluice/licenses/llhttp-LICENSE-MIT) echo third_party/llhttp/LICENSE-MIT ;;
         share/doc/sluice/licenses/geist-OFL.txt) echo src/server/web/fonts/OFL.txt ;;
+        share/doc/sluice/licenses/stb-LICENSE) echo third_party/stb/LICENSE ;;
         share/sluice/agent/*) echo "src/agent/models/${1#share/sluice/agent/}" ;;
         share/sluice/config.json) echo "catalog/config.json" ;;
         share/sluice/profiles/*) echo "profiles/${1#share/sluice/profiles/}" ;;

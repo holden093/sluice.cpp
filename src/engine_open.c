@@ -302,6 +302,28 @@ static char *resolve_auto_table(const dl_catalog *cat, int has_cat, const dl_ent
     return NULL;
 }
 
+static char *resolve_auto_mmproj(const dl_catalog *cat, int has_cat, const dl_entry *entry, const char *model_path) {
+    char mdir[4096];
+    dir_of(model_path, mdir, sizeof mdir);
+    if (has_cat && entry && entry->mmproj) {
+        const dl_entry *me = dl_catalog_find(cat, entry->mmproj);
+        if (me) {
+            char cand[4096];
+            if (dl_resolve_entry_path(cat, me, NULL, cand, sizeof cand) == 0 && access(cand, F_OK) == 0)
+                return xstrdup(cand);
+            if (me->filename) {
+                if (mdir[0] && snprintf(cand, sizeof cand, "%s%s", mdir, me->filename) < (int)sizeof cand && access(cand, F_OK) == 0)
+                    return xstrdup(cand);
+                if (me->model && snprintf(cand, sizeof cand, "models/%s/%s", me->model, me->filename) < (int)sizeof cand && access(cand, F_OK) == 0)
+                    return xstrdup(cand);
+                if (snprintf(cand, sizeof cand, "models/%s", me->filename) < (int)sizeof cand && access(cand, F_OK) == 0)
+                    return xstrdup(cand);
+            }
+        }
+    }
+    return NULL;
+}
+
 int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, size_t errsz) {
     memset(r, 0, sizeof *r);
     dl_catalog cat = {0};
@@ -412,10 +434,62 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
     }
 
     gguf *g = engine_open_gguf(first, path, &table, table_given);
+
+    int mmproj_explicit = o->mmproj_path != NULL;
+    char *mmproj_copy = NULL;
+    const char *mmproj_path = o->mmproj_path;
+    if (!mmproj_path && es && es->has_mmproj && es->mmproj) {
+        char exp_mm[4096];
+        if (dl_expand_tilde(es->mmproj, exp_mm, sizeof exp_mm) == 0) {
+            mmproj_copy = xstrdup(exp_mm);
+            mmproj_path = mmproj_copy;
+        }
+    }
+    if (!mmproj_path) {
+        mmproj_copy = resolve_auto_mmproj(&cat, has_cat, entry, path);
+        mmproj_path = mmproj_copy;
+    }
+    mmproj *mp_vis = NULL;
+    if (mmproj_path && *mmproj_path) {
+        const char *vdev_s = o->vision_device ? o->vision_device
+                           : (es && es->has_vision_device && es->vision_device ? es->vision_device : "auto");
+        const char *vcache_s = o->vision_cache_dir ? o->vision_cache_dir
+                             : (es && es->has_vision_cache_dir && es->vision_cache_dir ? es->vision_cache_dir : NULL);
+        char vcache_exp[4096];
+        if (vcache_s && dl_expand_tilde(vcache_s, vcache_exp, sizeof vcache_exp) == 0) vcache_s = vcache_exp;
+        mmproj_opts mopts = mmproj_opts_default();
+        if (!strcmp(vdev_s, "auto")) mopts.device = MMPROJ_DEV_AUTO;
+        else if (!strcmp(vdev_s, "npu")) mopts.device = MMPROJ_DEV_NPU;
+        else if (!strcmp(vdev_s, "cpu")) mopts.device = MMPROJ_DEV_CPU;
+        else {
+            snprintf(err, errsz, "--vision-device takes auto, npu, or cpu, not '%s'", vdev_s);
+            gguf_close(g);
+            if (has_cat) dl_catalog_free(&cat);
+            free(mmproj_copy); free(table_copy); free(model_copy);
+            return -1;
+        }
+        mopts.cache_dir = vcache_s;
+        if (mopts.device != MMPROJ_DEV_CPU) mmproj_npu_preinit(); // MUST run BEFORE SYCL init
+        if (access(mmproj_path, F_OK) == 0 || mmproj_explicit) {
+            char merr[512];
+            mp_vis = mmproj_load(mmproj_path, &mopts, merr, sizeof merr);
+            if (!mp_vis) {
+                snprintf(err, errsz, "mmproj %s: %s", mmproj_path, merr);
+                gguf_close(g);
+                if (has_cat) dl_catalog_free(&cat);
+                free(mmproj_copy); free(table_copy); free(model_copy);
+                return -1;
+            }
+            fprintf(stderr, "sluice: mmproj %s (device %s)\n", mmproj_path, mmproj_device_name(mp_vis));
+        }
+    }
+
     int cpu_list[POOL_MAX_CPUS], n_cpus = 0;
     if (engine_resolve_cpus(cpus, use_gpu && gpu_backend_present(), n_threads, cpu_list, POOL_MAX_CPUS, &n_cpus, err, errsz)) {
+        mmproj_free(mp_vis);
         gguf_close(g);
         if (has_cat) dl_catalog_free(&cat);
+        free(mmproj_copy);
         free(table_copy);
         free(model_copy);
         return -1;
@@ -572,11 +646,13 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
     r->st = st;
     r->tk = tk;
     r->m = m;
+    r->mmproj = mp_vis;
     r->cat = cat;
     r->has_cat = has_cat;
     r->cat_entry = entry;
     r->model_copy = model_copy;
     r->table_copy = table_copy;
+    r->mmproj_copy = mmproj_copy;
     r->n_ctx = n_ctx;
     r->n_ubatch = n_ubatch;
     r->n_threads = n_threads;
@@ -601,11 +677,13 @@ int engine_open(const engine_open_opts *o, engine_open_result *r, char *err, siz
 
 void engine_open_close(engine_open_result *r) {
     if (!r->m) return;
+    mmproj_free(r->mmproj);
     model_free(r->m);
     tokenizer_free(r->tk);
     settings_free(&r->st);
     gguf_close(r->g);
     if (r->has_cat) dl_catalog_free(&r->cat);
+    free(r->mmproj_copy);
     free(r->table_copy);
     free(r->model_copy);
     memset(r, 0, sizeof *r);

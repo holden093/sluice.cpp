@@ -157,8 +157,9 @@ endif()
 
 set(SLUICE_SOURCES
     src/util.c src/gguf.c src/sluice_fmt.c src/lora.c src/arch.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_xe2.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
-    src/pool.c src/expert_cache.c src/state.c src/model.c src/model_nemochonk.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/term.c src/chat.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c)
-set(SLUICE_LIBS m pthread)
+    src/pool.c src/expert_cache.c src/state.c src/model.c src/model_nemochonk.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/term.c src/chat.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c
+    src/vision/mmproj.c src/vision/mmproj_cpu.c src/vision/ov_ir_vision.c src/vision/vision_npu_dl.c)
+set(SLUICE_LIBS m pthread ${CMAKE_DL_LIBS})
 
 add_library(sluice_yyjson STATIC third_party/yyjson/yyjson.c)
 target_compile_options(sluice_yyjson PRIVATE -w)
@@ -182,6 +183,7 @@ endif()
 
 add_library(sluicecore STATIC ${SLUICE_SOURCES})
 target_include_directories(sluicecore PUBLIC src)
+target_include_directories(sluicecore SYSTEM PRIVATE third_party/stb)
 # Where src/profile.c looks for profiles (docs/runbook/settings.md): $SLUICE_PROFILE_DIR; else <binary dir>/../share/sluice/profiles when it
 # exists (the layout of cmake --install, wherever the prefix is); else the source tree's profiles/ recorded here, but not in a build for the
 # package (SLUICE_PACKAGE).
@@ -249,6 +251,7 @@ install(FILES third_party/yyjson/LICENSE DESTINATION share/doc/sluice/licenses R
 install(FILES third_party/llhttp/LICENSE DESTINATION share/doc/sluice/licenses RENAME llhttp-LICENSE)
 install(FILES third_party/llhttp/LICENSE-MIT DESTINATION share/doc/sluice/licenses RENAME llhttp-LICENSE-MIT)
 install(FILES src/server/web/fonts/OFL.txt DESTINATION share/doc/sluice/licenses RENAME geist-OFL.txt)
+install(FILES third_party/stb/LICENSE DESTINATION share/doc/sluice/licenses RENAME stb-LICENSE)
 
 enable_testing()
 
@@ -328,6 +331,11 @@ add_executable(test_arch tests/test_arch.c)
 target_compile_options(test_arch PRIVATE -UNDEBUG)
 target_link_libraries(test_arch PRIVATE sluicecore)
 add_test(NAME arch COMMAND test_arch)
+
+add_executable(test_mmproj tests/test_mmproj.c)
+target_compile_options(test_mmproj PRIVATE -UNDEBUG -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
+target_link_libraries(test_mmproj PRIVATE sluicecore)
+add_test(NAME mmproj COMMAND test_mmproj)
 
 add_executable(test_nc_load tests/test_nc_load.c)
 target_compile_options(test_nc_load PRIVATE -UNDEBUG)
@@ -697,6 +705,12 @@ include(cmake/cpu_check.cmake)
 
 # Activation steering tests (cmake/steer.cmake).
 include(cmake/steer.cmake)
+
+# Optional Intel NPU 4 Phase 0 benchmark tool (cmake/npu.cmake). Off by default.
+option(SLUICE_NPU "Build optional Intel NPU 4 Phase 0 benchmark tool (tools/npu/npu_bench; requires SLUICE_SYCL=ON)" OFF)
+if(SLUICE_NPU)
+    include(cmake/npu.cmake)
+endif()
 
 # BLT B1: the device link only for the programs that run kernels, and the test link_classes (cmake/device_link.cmake). Last: it
 # reads every target defined above.

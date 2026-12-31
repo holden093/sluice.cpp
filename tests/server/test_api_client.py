@@ -362,7 +362,7 @@ def test_errors(s, make):
 
     big = make()
     try:
-        post(big, b'{"messages":[{"role":"user","content":"' + b"a" * (8 << 20) + b'"}]}')
+        post(big, b'{"messages":[{"role":"user","content":"' + b"a" * (32 << 20) + b'"}]}')
     except BrokenPipeError:
         pass
     status, _, got = answer(big)
@@ -783,7 +783,7 @@ def test_message_errors(s, make):
     refused(400, "invalid_request_error", body=json.dumps({"model": "m", "max_tokens": "5", "messages": []}))
     refused(405, "invalid_request_error", method="GET")
     refused(404, "not_found_error", path="/v1/messages/batches")
-    refused(413, "request_too_large", body="x" * (8 << 20 | 1))
+    refused(413, "request_too_large", body="x" * (32 << 20 | 1))
     if tcp:
         refused(415, "invalid_request_error", headers=dict(VERSION, **{"Content-Type": "text/plain"}))
         refused(403, "permission_error", headers=dict(VERSION, Origin="http://evil.example"))

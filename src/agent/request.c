@@ -1,13 +1,138 @@
 #include "request.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "yyjson.h"
 
 #define MAX_SETTINGS_BYTES 65536
+#define MAX_IMAGE_FILE_BYTES (16u * 1024u * 1024u)
+
+const char *agent_detect_image_mime(const uint8_t *buf, size_t n) {
+    if (!buf || !n) return NULL;
+    if (n >= 3 && buf[0] == 0xff && buf[1] == 0xd8 && buf[2] == 0xff) return "image/jpeg";
+    if (n >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G' &&
+        buf[4] == 0x0d && buf[5] == 0x0a && buf[6] == 0x1a && buf[7] == 0x0a)
+        return "image/png";
+    if (n >= 12 && !memcmp(buf, "RIFF", 4) && !memcmp(buf + 8, "WEBP", 4)) return "image/webp";
+    if (n >= 6 && (!memcmp(buf, "GIF87a", 6) || !memcmp(buf, "GIF89a", 6))) return "image/gif";
+    if (n >= 2 && buf[0] == 'B' && buf[1] == 'M') return "image/bmp";
+    if (n >= 4 && ((buf[0] == 'I' && buf[1] == 'I' && buf[2] == 0x2a && buf[3] == 0x00) ||
+                   (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0x00 && buf[3] == 0x2a) ||
+                   (buf[0] == 'I' && buf[1] == 'I' && buf[2] == 0x2b && buf[3] == 0x00) ||
+                   (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0x00 && buf[3] == 0x2b)))
+        return "image/tiff";
+    return NULL;
+}
+
+const char *agent_sniff_image_file(const char *path) {
+    if (!path || !*path) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    struct stat st;
+    if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode)) {
+        fclose(f);
+        return NULL;
+    }
+    uint8_t hdr[16];
+    size_t n = fread(hdr, 1, sizeof hdr, f);
+    fclose(f);
+    return agent_detect_image_mime(hdr, n);
+}
+
+static char *b64_encode(const uint8_t *in, size_t n, const char *prefix) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t plen = strlen(prefix);
+    size_t olen = ((n + 2) / 3) * 4;
+    char *out = malloc(plen + olen + 1);
+    if (!out) return NULL;
+    memcpy(out, prefix, plen);
+    char *p = out + plen;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16;
+        if (i + 1 < n) v |= (uint32_t)in[i + 1] << 8;
+        if (i + 2 < n) v |= (uint32_t)in[i + 2];
+        *p++ = tbl[(v >> 18) & 63];
+        *p++ = tbl[(v >> 12) & 63];
+        *p++ = (i + 1 < n) ? tbl[(v >> 6) & 63] : '=';
+        *p++ = (i + 2 < n) ? tbl[v & 63] : '=';
+    }
+    *p = 0;
+    return out;
+}
+
+int agent_image_load_file(const char *path, chat_image *out, char *err, size_t errn) {
+    memset(out, 0, sizeof *out);
+    if (!path || !*path) {
+        snprintf(err, errn, "image path is empty");
+        return -1;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        snprintf(err, errn, "cannot open image %s: %s", path, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode)) {
+        fclose(f);
+        snprintf(err, errn, "%s is not a regular file", path);
+        return -1;
+    }
+    if (st.st_size <= 0) {
+        fclose(f);
+        snprintf(err, errn, "image %s is empty", path);
+        return -1;
+    }
+    if ((uint64_t)st.st_size > MAX_IMAGE_FILE_BYTES) {
+        fclose(f);
+        snprintf(err, errn, "image %s is too large (limit %u MiB)", path, MAX_IMAGE_FILE_BYTES / (1024u * 1024u));
+        return -1;
+    }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = malloc(sz);
+    if (!buf) {
+        fclose(f);
+        snprintf(err, errn, "out of memory reading %s", path);
+        return -1;
+    }
+    size_t got = fread(buf, 1, sz, f);
+    int bad = ferror(f) || got != sz;
+    fclose(f);
+    if (bad) {
+        free(buf);
+        snprintf(err, errn, "cannot read image %s: %s", path, strerror(errno));
+        return -1;
+    }
+    const char *mime = agent_detect_image_mime(buf, sz);
+    if (!mime) {
+        free(buf);
+        snprintf(err, errn, "unsupported image format for %s (supported: JPEG, PNG, WEBP, GIF, BMP, TIFF)", path);
+        return -1;
+    }
+    char prefix[80];
+    snprintf(prefix, sizeof prefix, "data:%s;base64,", mime);
+    char *url = b64_encode(buf, sz, prefix);
+    free(buf);
+    if (!url) {
+        snprintf(err, errn, "out of memory encoding %s", path);
+        return -1;
+    }
+    out->data_url = url;
+    out->label = strdup(path);
+    return 0;
+}
+
+void chat_image_free(chat_image *img) {
+    if (!img) return;
+    free(img->data_url);
+    free(img->label);
+    img->data_url = NULL;
+    img->label = NULL;
+}
 
 int agent_settings_load(const char *path, settings *st, char *err, size_t errn) {
     memset(st, 0, sizeof *st);
@@ -48,7 +173,23 @@ char *agent_chat_json(const settings *st, const char *model, const char *system,
         yyjson_mut_val *m = yyjson_mut_arr_add_obj(d, list);
         yyjson_mut_obj_add_str(d, m, "role", messages[i].role);
         const chat_message *msg = &messages[i];
-        yyjson_mut_obj_add_str(d, m, "content", msg->content);
+        if (msg->n_images && msg->images) {
+            yyjson_mut_val *parts = yyjson_mut_obj_add_arr(d, m, "content");
+            if (msg->content && *msg->content) {
+                yyjson_mut_val *tp = yyjson_mut_arr_add_obj(d, parts);
+                yyjson_mut_obj_add_str(d, tp, "type", "text");
+                yyjson_mut_obj_add_str(d, tp, "text", msg->content);
+            }
+            for (size_t k = 0; k < msg->n_images; k++) {
+                if (!msg->images[k].data_url) continue;
+                yyjson_mut_val *ip = yyjson_mut_arr_add_obj(d, parts);
+                yyjson_mut_obj_add_str(d, ip, "type", "image_url");
+                yyjson_mut_val *iu = yyjson_mut_obj_add_obj(d, ip, "image_url");
+                yyjson_mut_obj_add_str(d, iu, "url", msg->images[k].data_url);
+            }
+        } else {
+            yyjson_mut_obj_add_str(d, m, "content", msg->content);
+        }
         if (msg->reasoning) yyjson_mut_obj_add_str(d, m, "reasoning_content", msg->reasoning);
         if (msg->tool_call_id) yyjson_mut_obj_add_str(d, m, "tool_call_id", msg->tool_call_id);
         if (!msg->n_calls) continue;

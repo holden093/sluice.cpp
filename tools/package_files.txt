@@ -8,6 +8,7 @@ share/doc/sluice/LICENSE
 share/doc/sluice/licenses/geist-OFL.txt
 share/doc/sluice/licenses/llhttp-LICENSE
 share/doc/sluice/licenses/llhttp-LICENSE-MIT
+share/doc/sluice/licenses/stb-LICENSE
 share/doc/sluice/licenses/yyjson-LICENSE
 share/sluice/agent/default.prompt
 share/sluice/agent/qwen4.profile

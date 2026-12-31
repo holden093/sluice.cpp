@@ -7,6 +7,7 @@
 
 #include "command.h"
 #include "edit.h"
+#include "request.h"
 
 #define TOOL_ROUNDS_DEFAULT 20  // of tool calls in one turn
 #define TOOL_ROUNDS_MAX 1000
@@ -24,7 +25,7 @@ typedef struct {
     const char *path;  // the target
     const char *why;   // the model's reason, "" for none
     const char *diff;  // of an edit; the command of a command question; else ""
-    const char *folder;  // of a read: the hidden folder that could be allowed for the session, or ""
+    const char *folder;  // of a read: the hidden or outside folder that could be allowed for the session, or ""
     int creates, hidden;
     int user_bus, system_bus;  // QUESTION_SYSTEM: the channels asked for
     size_t added, removed;
@@ -33,11 +34,11 @@ typedef struct {
 // FOLDER: yes, and for the folder. WITHOUT: run the command, but without the access asked for.
 typedef enum { ANSWER_YES, ANSWER_NO, ANSWER_CANCELLED, ANSWER_FOLDER, ANSWER_WITHOUT } tool_answer;
 
-// the hidden folders the user has allowed to be read, until the program ends
+// the hidden or outside folders the user has allowed to be read, until the program ends
 #define MAX_GRANTS 64
 typedef struct {
     struct {
-        char *folder;  // relative to the project, links resolved
+        char *folder;  // relative to the project (hidden) or absolute (outside), links resolved
         time_t when;
     } g[MAX_GRANTS];
     size_t n;
@@ -74,6 +75,8 @@ typedef struct {
     int exit_code, signal, timed_out, cancelled, approved;
     int granted_user_bus, granted_system_bus;  // what the user opened for it
     size_t bytes;  // of output
+    chat_image *images;  // view_image: loaded images to attach to the tool message (transferred or freed in tool_outcome_free)
+    size_t n_images;
 } tool_outcome;
 
 // Runs one call; reads and searches in a child process.

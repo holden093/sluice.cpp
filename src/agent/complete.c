@@ -4,12 +4,17 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../tools.h"
@@ -21,6 +26,7 @@
 static const slash_cmd k_cmds[] = {
     {"/help", "/help", "list commands and keybindings"},
     {"/copy", "/copy [N|code]", "copy reply, entry N, or code block"},
+    {"/image", "/image PATH", "attach an image to the next message"},
     {"/undo", "/undo", "revert the last file change"},
     {"/changes", "/changes", "list changed files and commands"},
     {"/sessions", "/sessions", "list saved sessions for this project"},
@@ -33,6 +39,7 @@ static const slash_cmd k_cmds[] = {
 static const slash_cmd k_chat_cmds[] = {
     {"/help", "/help", "list commands and keybindings"},
     {"/copy", "/copy [N|code]", "copy reply, entry N, or code block"},
+    {"/image", "/image PATH", "attach an image to the next message"},
     {"/sessions", "/sessions", "list saved conversations"},
     {"/compact", "/compact", "summarize older turns to free context"},
     {"/theme", "/theme dark|light|auto", "switch color theme"},
@@ -424,5 +431,228 @@ int osc52_encode(const char *data, size_t len, char **out, size_t *out_len) {
     buf[j] = 0;
     *out = buf;
     if (out_len) *out_len = j;
+    return 0;
+}
+
+static int is_exec_file(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0 && !S_ISDIR(st.st_mode) && access(path, X_OK) == 0;
+}
+
+static int find_in_path(const char *name, char *out, size_t out_n) {
+    const char *path = getenv("PATH");
+    if (!path || !*path || !name || !*name || !out || !out_n) return -1;
+    const char *p = path;
+    for (;;) {
+        const char *colon = strchr(p, ':');
+        const size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        char cand[PATH_MAX];
+        if (dlen < sizeof cand) {
+            int n;
+            if (dlen == 0) {
+                n = snprintf(cand, sizeof cand, "./%s", name);
+            } else if (p[dlen - 1] == '/') {
+                n = snprintf(cand, sizeof cand, "%.*s%s", (int)dlen, p, name);
+            } else {
+                n = snprintf(cand, sizeof cand, "%.*s/%s", (int)dlen, p, name);
+            }
+            if (n > 0 && (size_t)n < sizeof cand && is_exec_file(cand)) {
+                if ((size_t)n >= out_n) return -1;
+                memcpy(out, cand, (size_t)n + 1);
+                return 0;
+            }
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return -1;
+}
+
+int agent_clipboard_copy(const char *data, size_t len, char *via, size_t via_n) {
+    if (via && via_n) via[0] = 0;
+    if (!data || !len) return -1;
+
+    const char *skip = getenv("SLUICE_AGENT_NO_SYS_CLIPBOARD");
+    if (skip && !strcmp(skip, "1")) return -1;
+
+    char prog[PATH_MAX] = "";
+    char arg1[64] = "";
+    char arg2[32] = "";
+    char arg3[32] = "";
+    char *argv[5] = {NULL, NULL, NULL, NULL, NULL};
+    const char *label = NULL;
+
+    const char *wd = getenv("WAYLAND_DISPLAY");
+    const char *disp = getenv("DISPLAY");
+    if (wd && *wd) {
+        if (find_in_path("wl-copy", prog, sizeof prog) == 0) {
+            argv[0] = prog;
+            label = "wl-copy";
+        } else if (is_exec_file("/usr/bin/distrobox-host-exec") && is_exec_file("/run/host/usr/bin/wl-copy")) {
+            snprintf(prog, sizeof prog, "/usr/bin/distrobox-host-exec");
+            snprintf(arg1, sizeof arg1, "/usr/bin/wl-copy");
+            argv[0] = prog;
+            argv[1] = arg1;
+            label = "host wl-copy";
+        }
+    } else if (disp && *disp) {
+        if (find_in_path("xclip", prog, sizeof prog) == 0) {
+            snprintf(arg1, sizeof arg1, "-selection");
+            snprintf(arg2, sizeof arg2, "clipboard");
+            argv[0] = prog;
+            argv[1] = arg1;
+            argv[2] = arg2;
+            label = "xclip";
+        } else if (find_in_path("xsel", prog, sizeof prog) == 0) {
+            snprintf(arg1, sizeof arg1, "--clipboard");
+            snprintf(arg2, sizeof arg2, "--input");
+            argv[0] = prog;
+            argv[1] = arg1;
+            argv[2] = arg2;
+            label = "xsel";
+        } else if (is_exec_file("/usr/bin/distrobox-host-exec") && is_exec_file("/run/host/usr/bin/xclip")) {
+            snprintf(prog, sizeof prog, "/usr/bin/distrobox-host-exec");
+            snprintf(arg1, sizeof arg1, "/usr/bin/xclip");
+            snprintf(arg2, sizeof arg2, "-selection");
+            snprintf(arg3, sizeof arg3, "clipboard");
+            argv[0] = prog;
+            argv[1] = arg1;
+            argv[2] = arg2;
+            argv[3] = arg3;
+            label = "host xclip";
+        } else if (is_exec_file("/usr/bin/distrobox-host-exec") && is_exec_file("/run/host/usr/bin/xsel")) {
+            snprintf(prog, sizeof prog, "/usr/bin/distrobox-host-exec");
+            snprintf(arg1, sizeof arg1, "/usr/bin/xsel");
+            snprintf(arg2, sizeof arg2, "--clipboard");
+            snprintf(arg3, sizeof arg3, "--input");
+            argv[0] = prog;
+            argv[1] = arg1;
+            argv[2] = arg2;
+            argv[3] = arg3;
+            label = "host xsel";
+        }
+    }
+    if (!label) return -1;
+
+    int sv[2] = {-1, -1};
+    int sfd[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return -1;
+    if (pipe2(sfd, O_CLOEXEC) != 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return -1;
+    }
+
+    const pid_t c1 = fork();
+    if (c1 < 0) {
+        close(sv[0]);
+        close(sv[1]);
+        close(sfd[0]);
+        close(sfd[1]);
+        return -1;
+    }
+    if (c1 == 0) {
+        const pid_t c2 = fork();
+        if (c2 < 0) {
+            const unsigned char eb = (unsigned char)(errno ? errno : 1);
+            const ssize_t wr = write(sfd[1], &eb, 1);
+            (void)wr;
+            _exit(127);
+        }
+        if (c2 == 0) {
+            close(sv[1]);
+            close(sfd[0]);
+            (void)setsid();
+            if (dup2(sv[0], STDIN_FILENO) < 0) {
+                const unsigned char eb = (unsigned char)(errno ? errno : 1);
+                const ssize_t wr = write(sfd[1], &eb, 1);
+                (void)wr;
+                _exit(127);
+            }
+            if (sv[0] == STDIN_FILENO)
+                (void)fcntl(STDIN_FILENO, F_SETFD, 0);
+            else
+                close(sv[0]);
+            const int dn = open("/dev/null", O_WRONLY | O_CLOEXEC);
+            if (dn >= 0) {
+                (void)dup2(dn, STDOUT_FILENO);
+                (void)dup2(dn, STDERR_FILENO);
+                if (dn == STDOUT_FILENO || dn == STDERR_FILENO)
+                    (void)fcntl(dn, F_SETFD, 0);
+                else
+                    close(dn);
+            }
+            execv(prog, argv);
+            const unsigned char eb = (unsigned char)(errno ? errno : 1);
+            const ssize_t wr = write(sfd[1], &eb, 1);
+            (void)wr;
+            _exit(127);
+        }
+        close(sv[0]);
+        close(sv[1]);
+        close(sfd[0]);
+        close(sfd[1]);
+        _exit(0);
+    }
+
+    close(sv[0]);
+    close(sfd[1]);
+
+    int wstatus = 0;
+    while (waitpid(c1, &wstatus, 0) < 0 && errno == EINTR) {}
+
+    unsigned char eb = 0;
+    ssize_t sr;
+    do {
+        sr = read(sfd[0], &eb, 1);
+    } while (sr < 0 && errno == EINTR);
+    close(sfd[0]);
+
+    if (sr != 0 || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+        close(sv[1]);
+        return -1;
+    }
+
+    const int fl = fcntl(sv[1], F_GETFL, 0);
+    if (fl < 0 || fcntl(sv[1], F_SETFL, fl | O_NONBLOCK) < 0) {
+        close(sv[1]);
+        return -1;
+    }
+
+    size_t off = 0;
+    int stalls = 0;
+    while (off < len) {
+        struct pollfd pfd = {.fd = sv[1], .events = POLLOUT};
+        const int pr = poll(&pfd, 1, 250);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            close(sv[1]);
+            return -1;
+        }
+        if (pr == 0) {
+            if (++stalls >= 4) {
+                close(sv[1]);
+                return -1;
+            }
+            continue;
+        }
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLOUT)) {
+            close(sv[1]);
+            return -1;
+        }
+        const ssize_t wn = send(sv[1], data + off, len - off, MSG_NOSIGNAL);
+        if (wn > 0) {
+            off += (size_t)wn;
+            stalls = 0;
+        } else if (wn < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        } else {
+            close(sv[1]);
+            return -1;
+        }
+    }
+
+    close(sv[1]);
+    if (via && via_n) snprintf(via, via_n, "%s", label);
     return 0;
 }

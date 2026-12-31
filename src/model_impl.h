@@ -143,9 +143,15 @@ struct model {
     int ssm_state, ssm_groups, ssm_vheads, ssm_kernel, ssm_inner;
     float rms_eps, freq_base;
     int n_rot;
-    int n_ctx, n_ubatch, n_past;
+    int rope_sections[4]; // IMRoPE dimension sections (qwen4exp); all 0 when absent
+    int n_ctx, n_ubatch, n_past, rope_pos;
     int *kv_tokens;  // [n_ctx] token held by each KV cell
+    int *kv_rope_pos3; // [n_ctx][3] logical M-RoPE (pos_t, pos_h, pos_w) per cell (qwen4exp, or NULL)
     int n_kv_valid;  // cells of kv_tokens that match the current history
+    // Transient multimodal decode inputs (valid only during a single decode_rows call):
+    const int *mrope_pos3;  // [n][3] per-token M-RoPE positions, or NULL
+    const float *ext_emb;   // [ext_n][n_embd] contiguous FP32, or NULL
+    int ext_n, ext_row_off, ext_tok;
     int snap_cap, n_kept;
     int gpu_rollback; // the GPU backend keeps rollback points (SYCL, Y5e): a decode with n_keep > 0 of fewer than 64 tokens runs on it, and the snapshots are shared memory it writes
     int gpu_keep;     // n_keep of the decode the GPU backend is running (set by decode_rows before gpu_decode_rows)
@@ -170,7 +176,7 @@ struct model {
     float *output_norm;
     matrix output;
     // qwen4exp (hc > 0): residual streams, bottleneck rank, the head mixer that stands in for the output norm, the n-gram layer (-1: none)
-    int hc, hc_rank, ple_layer, gdn_gate_sigmoid;
+    int hc, hc_rank, ple_layer, ple_image, gdn_gate_sigmoid;
     int q4_inner_taps; // a test sets it: model_q4_run_layer then also gives its tap the tensors inside the blocks (hc_down, blk_out, dn_*, at_*, ffn_*); the layer tests that count taps leave it 0
     q4_tap_fn q4_tap;  // those taps while a layer runs (NULL otherwise)
     void *q4_tap_ctx;
@@ -286,6 +292,9 @@ int model_gpu_over_budget(const model *m, int pos0, int n, char *why, size_t cap
 
 // cos and sin of each rotated pair at pos, [n_rot / 2][2]. Shared with the GPU backend.
 void model_rope_table(const model *m, int pos, float *out);
+// Interleaved M-RoPE table (LLAMA_ROPE_TYPE_IMROPE) for (pos_t, pos_h, pos_w), [n_rot / 2][2].
+// Delegates directly to model_rope_table() when rope_sections are all 0 or pos_t == pos_h == pos_w.
+void model_rope_table_mrope(const model *m, int pos_t, int pos_h, int pos_w, float *out);
 
 // Draft operations of an architecture (arch_desc.draft). The core calls them at the points where drafting touches the model: load, free, reset, the
 // checkpoint (the pending hidden state travels with the recurrent state), rollback, the bench fill, the draft step, the verify hand-over (rewind,

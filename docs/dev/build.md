@@ -16,6 +16,7 @@ Three parts of the tree need neither oneAPI nor AVX-VNNI-INT8 / AVX-VNNI:
 - `-DSLUICE_AGENT` (ON by default; OFF leaves the agent out) builds `sluice-agent`, its tests and the fuzz replays of its input handling next to the full program. The agent runs commands in a sandbox of `bubblewrap` (`bwrap`), so the tests that run commands (`agent_command`, `agent_cmd`) need it installed.
 - The fuzz replay tests of the engine parsers, `bpe_merge_diff`, `bpe_merge_speed`, `gguf_refusals`, and `sluice_refusals` are in every build (`cmake/fuzz_parsers.cmake`; `-DSLUICE_SERVER_FUZZ=ON` with clang also builds the libFuzzer executables; [fuzzing.md](fuzzing.md)).
 - `sluice-download` (`cmake/download.cmake`) is a standalone C program built in both full and core-only builds with no dependency on the engine, server, or agent. `-DSLUICE_DOWNLOAD_CURL` (ON by default) enables `http://` and `https://` transport when `libcurl` is found (`SLUICE_HAVE_CURL`); when `libcurl` is absent or the option is `OFF`, configure emits a status notice and builds `sluice-download` with `file:///` transport only.
+- `-DSLUICE_NPU` (`OFF` by default; `cmake/npu.cmake`) builds the standalone Intel NPU 4 Phase 0 benchmark tool `npu_bench` (`tools/npu/`), which requires `-DSLUICE_SYCL=ON` and uses Level Zero `ZE_extension_graph` (`NGRAPH_LITE`) with zero OpenVINO runtime dependency. Normal builds leave it off.
 
 The server core's own tests are registered by `-DSLUICE_SERVER_CORE_ONLY=ON` builds only; run that build beside the full one.
 

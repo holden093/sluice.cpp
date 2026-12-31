@@ -109,7 +109,7 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 | Ctrl+C | Stop the reply (the request is closed); with no reply coming, empty the box. |
 | Ctrl+D | With an empty box and no reply coming: leave. Otherwise: delete the character under the cursor (nothing in an empty box during a reply). The hint says `Ctrl+D quit` only when it does. |
 | `/help` | Show all slash commands and keybindings in a viewer (`q` or Esc closes). |
-| `/copy [N\|code]` | Copy the last assistant reply, entry `N` (1-based), or the last fenced code block (`/copy code`) to the terminal clipboard with OSC 52 (base64-encoded, up to 1 MiB). |
+| `/copy [N\|code]` | Copy the last assistant reply, entry `N` (1-based), or the last fenced code block (`/copy code`) via OSC 52 (base64-encoded, up to 1 MiB) and a native clipboard helper (`wl-copy`, `xclip`, `xsel`, or `distrobox-host-exec` when available; skipped when `SLUICE_AGENT_NO_SYS_CLIPBOARD=1`). |
 | `/undo` | Take back the last change, after a confirmation (see Approval). |
 | `/output`, Ctrl+O | The output of a command over the whole screen: the lowest command card on the screen, else the last. `/` searches (ASCII text, either case; Enter, then n for the next, round to the first), q or Esc closes. |
 | `/changes`, Ctrl+G | The files changed and the commands run in this session, and (after `--resume`) the changes of the sessions before, marked `(earlier session)`, over the whole screen; `/` searches, q or Esc closes. |
@@ -117,7 +117,7 @@ In replies, headings, lists, `` `code` ``, **bold**, *italic* and fenced code bl
 | `/compact` | Replace the older part of the conversation by a summary that the model writes (see Compacting; the program also does it by itself). |
 | `/quit` | Leave (typed and sent with Enter; during a reply, stop it first with Ctrl+C). |
 | Screen mode | Fixed-viewport alternate screen by default: pinned top banner and pinned bottom composer + telemetry footer (even while scrolling up), clean terminal restore on exit, transparent prose with subtle BCE (`\x1b[K`) surface tints on user turns, tool cards, code blocks, notices, autocomplete selection, and composer dock; generous vertical interline spacing between sections; copy-clean code blocks (no left gutter or trailing spaces); rich Markdown answers (headings, rules, blockquotes, ordered lists, checkboxes, pipe tables, links, strikethrough, word-boundary `_em_`/`__bold__`); live footer showing context usage, compaction headroom, decode speed, encode speed, and cache hit (from `/v1/sluice/status` or client/stream timings and `llama-server` `/v1/models`/`/props`); animated spinner; and full-screen modals (`d`, `/help`, `/output`, `/changes`, `/sessions`). Pass `--main-screen` to render straight onto the main screen with differential updates, native scrollback, and conversation kept on exit. |
-| Mouse | On by default on the fixed screen (`\x1b[?1000h\x1b[?1002h\x1b[?1006h`): wheel scrolls conversation output and modals, click folds/unfolds thought lines and tool cards, and drag-select highlights with reverse video and copies clean plain text to the clipboard via OSC 52 (`Shift+drag` falls back to native terminal selection). Off by default with `--main-screen`; `--no-mouse` disables and `--mouse` forces on. |
+| Mouse | On by default on the fixed screen (`\x1b[?1000h\x1b[?1002h\x1b[?1006h`): wheel scrolls conversation output and modals, click folds/unfolds thought lines and tool cards, and drag-select highlights with reverse video and copies clean plain text via OSC 52 and a native clipboard helper (`Shift+drag` falls back to native terminal selection). Off by default with `--main-screen`; `--no-mouse` disables and `--mouse` forces on. |
 
 The end of the conversation is followed while you are there. Scrolled up, the view stays put as text arrives, and the rule above the input says how many rows are below.
 
@@ -181,12 +181,13 @@ The screen has a margin of 2 cells on each side. Under 68 columns the margin is 
 
 ## Tools
 
-In the chat screen the model is offered four tools with every request. It asks for them in its reply; the agent runs the calls, sends each result back as a `tool` message, and asks again, until a reply asks for none. The reply with its calls (and its thinking) goes back as it came.
+In the chat screen (and `--task`) the model is offered five tools with every request. It asks for them in its reply; the agent runs the calls, sends each result back as a `tool` message (including any loaded images from `view_image`), and asks again, until a reply asks for none. The reply with its calls (and its thinking) goes back as it came.
 
 | Tool | Does |
 |---|---|
-| `read_file` | Sluice's own read tool (`src/tools.c`), with its declaration and limits: numbered lines, 200 by default and 400 at most, a result of at most 32 KiB. |
+| `read_file` | Sluice's own read tool (`src/tools.c`), with its declaration and limits: numbered lines, 200 by default and 400 at most, a result of at most 32 KiB. When it refuses a binary file that matches image magic bytes, the error hints to use `view_image`. |
 | `search` | Sluice's own search: a text or an extended regular expression, at most 100 matches. |
+| `view_image` | Inspect images visually (JPEG, PNG, WebP, GIF, BMP, and TIFF detected purely by magic bytes, up to 16 MiB each) or list image files in a directory. Accepts `path` (a file or directory, or base dir when `paths` is given), `paths` (up to 4 image files per call), and optional `reason`. Secret files and `.git` are always refused (and skipped when listing a directory); hidden paths inside the project and paths outside the project ask for approval (`F` grants the folder for the session). |
 | `edit_file` | `path`, `old_string`, `new_string` and `why` (the model's reason). Replaces a text that occurs exactly once, or creates a file with `old_string` empty, by the rules of Changing files. Nothing is written before your yes. |
 | `run_command` | `command` (a command line) or `argv` (its words), `why`, `user_bus` and `system_bus`. Runs in the project folder inside a sandbox (see Running commands). |
 
@@ -220,7 +221,7 @@ An edit, a read of a hidden file, a command that is not on your list and `/undo`
 | Key | Does |
 |---|---|
 | A | Approve this once: this one file, or this one search of a hidden folder. |
-| F | Only on a read inside a hidden folder, which the card names: allow that folder for the rest of the session. Reads and searches under it then run without asking. The folder is the one named, with its subfolders, by the exact name (another case, or the same name elsewhere, is another folder). A file is in the folder when its real path is (see Tools): a link from elsewhere into it runs without asking, and a link out of it is judged by where it leads. Secret files and `.git` stay closed, and edits still ask. A note says so, and `/changes` lists it. |
+| `F` | On a read of a hidden folder inside the project or a `view_image` read outside the project, which the card names: allow that folder for the rest of the session. Reads, searches, and `view_image` under it then run without asking. The folder is the one named, with its subfolders, by the exact name (another case, or the same name elsewhere, is another folder). A file is in the folder when its real path is (see Tools): a link from elsewhere into it runs without asking, and a link out of it is judged by where it leads. Secret files and `.git` stay closed, and edits still ask. A note says so, and `/changes` lists it. |
 | R | Reject. The model is told that nothing was done. |
 | N | Reject with a reason for the model: type one line, Enter sends it, Esc goes back to the card. |
 | d | The whole change over the whole screen; Up, Down, PgUp, PgDn scroll, q or Esc goes back. No answer can be given from there. |
@@ -370,7 +371,7 @@ If no file is anywhere, the **built-in copy** of `default.prompt` is sent and th
 
 | File | For |
 |---|---|
-| `src/agent/models/default.prompt` | Any model without a file of its own. Plain and short: the role (coding and service operations on this machine), the four tools, that edits and commands that are not on your list wait for your yes and may be rejected with a note that it must follow, that the `Read-Only Allowlist` of `AGENTS.md` lists commands that run without asking and does not forbid edits, that commands run in a sandbox where only the project is writable and the home folder is temporary and empty except for the folders you list for reading (writes there are discarded), that `sudo` and its kind are never run (the model shows the command for you instead), and to stop and ask when unsure. Its `[compact]` section asks for a summary of what the user wants, what was done, what was decided, what is open and the names and numbers that will be needed, in about 500 words, without tools. Its `[persona]` section is the persona (see The persona). |
+| `src/agent/models/default.prompt` | Any model without a file of its own. Plain and short: the role (coding and service operations on this machine), the five tools (including `view_image`), that edits and commands that are not on your list wait for your yes and may be rejected with a note that it must follow, that the `Read-Only Allowlist` of `AGENTS.md` lists commands that run without asking and does not forbid edits, that commands run in a sandbox where only the project is writable and the home folder is temporary and empty except for the folders you list for reading (writes there are discarded), that `sudo` and its kind are never run (the model shows the command for you instead), and to stop and ask when unsure. Its `[compact]` section asks for a summary of what the user wants, what was done, what was decided, what is open and the names and numbers that will be needed, in about 500 words, without tools. Its `[persona]` section is the persona (see The persona). |
 
 The prompt text is the model's and the file's, not the program's. The program only finds, checks and sends it. A file of the model's own, with a stronger or a shorter text, is how a model that misreads the default is helped.
 
@@ -666,5 +667,7 @@ Server binary lookup order: `SLUICE_TEST_AGENT_SERVER_BIN` (test hook), `<exe-di
 Forwarded engine and `config.json` flags (never server listen flags `--host`, `--port`, `--unix`, `--api-key-file`, `--allow-open-bind`, `--queue`):
 
 `--config`, `--no-config`, `--preset`, `--ctx-size`, `--batch-size`, `--threads`, `--cpus`, `--no-pin`, `--cpu`, `--gpu`, `--cache-mib`, `--draft-max`, `--draft-model`, `--ngram-table`, `--temp`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--think`, `--effort`, `--lora`, `--steer`, `--steer-scale`, `--steer-mode`, `--steer-layers`, `--mem-target-gib`, `--idle-release`, `--idle-floor-mib`, `--grow-background`, `--preload-hot`, `--restore-points-mib`.
+
+Multimodal image input: repeatable `--image` (client-side base64 data URL attachment on the first prompt in `--once` and interactive mode) and the `/image PATH` slash command (attaches an image to the next user message; encoding runs server-side).
 
 Tests: `agent_autostart` (`tests/agent/test_autostart.py`), `m2_agent_autostart` (`tests/engine_real/test_agent_autostart.py`), `agent_cli` (`tests/agent/test_cli_mode.py`), `cli_runbook_flags` (`tests/check_doc_flags.py`).

@@ -148,6 +148,15 @@ The operator procedure is [Use the prompt cache](../runbook/running.md#use-the-p
 
 See [interactive.md](interactive.md) for the remaining shared `chat.c` and `term.c` modules.
 
+## Vision encoder and IMRoPE (`src/mmproj.h`, `src/vision/`)
+
+Multimodal image input uses a pure C11 vision stack compiled in both SYCL and CPU-only builds (excluded from `SLUICE_SERVER_CORE_ONLY` via `tests/check_layering.py`):
+
+- `src/vision/mmproj.c`: non-aborting GGUF v3 loader (`qwen3vl_merger`), `third_party/stb/stb_image.h` decoder (JPEG/PNG/WebP/GIF/BMP), exact `smart_resize` and Pillow fixed-point bicubic resize, 2x2 block patch ordering, bilinear `align_corners` position embeddings, and `dl_sha256_file` fingerprinting.
+- `src/vision/mmproj_cpu.c`: pure C11 FP32 ViT/SigLIP oracle (`gelu_pytorch_tanh`, 2D Vision RoPE matching `rotate_pairs`) and `mmproj_merger_cpu()` writing into page-aligned anonymous `mmap` buffers (`mmproj_img_emb`).
+- `src/vision/ov_ir_vision.{h,c}` + `src/vision/ze_graph_ext_min.h` + `src/vision/vision_npu_dl.c`: runtime `dlopen("libze_loader.so.1", RTLD_LAZY)` Intel NPU 4 backend with zero build-time NPU/OpenVINO dependencies, static patch buckets (`256..2304`), 3-layer chunked IR v11 graphs (`MVN` opset6, `SDPA` opset13, `Gelu` opset7 `tanh`), and atomic on-disk `ZE_GRAPH_FORMAT_NATIVE` blob caching. `mmproj_npu_preinit()` **must** run before SYCL initializes Level Zero (called in both `src/main.c` and `src/engine_open.c`) so `ZE_DEVICE_TYPE_VPU` remains visible.
+- **IMRoPE & zero-copy injection (`src/model.{h,c}`, `src/sycl/gpu_sycl.cpp`):** `model_rope_table_mrope()` matches `LLAMA_ROPE_TYPE_IMROPE` (`[11, 11, 10, 0]`) and delegates bit-identically to `model_rope_table()` when sections are all 0 or `pos_t == pos_h == pos_w`. `rope_pos` (and `kv_rope_pos3`) are tracked through `model_state_save`/`load`, `model_rollback`, and `model_reset`. `model_decode_rows_emb()` accepts optional packed `ext_emb` and `mrope_pos3` arrays (`model_decode_rows()` delegates with `NULL`); GPU runs import `mmproj_img_emb.data` with `model_gpu_import_region` and release via `model_gpu_release_region` before `munmap`.
+
 ## The engine entry (src/engine_open.c, M2p-a)
 
 `engine_open` opens a model for serving using unified `config.json` via `sluice_catalog` (`dl_config_resolve_path`, `dl_catalog_load`, `dl_catalog_find`, `dl_catalog_find_by_path`, `dl_resolve_entry_path`, `dl_preset_find`), auto-selects the paired Qwen4 n-gram table when omitted, collects and resolves presets via `engine_collect_preset_names` and `engine_resolve_settings` (allowing config-only presets), handles `--effort`, builds the tokenizer with `engine_tokenizer_new`, and calls `model_load`. The threads default (`CPU_DEFAULT_THREADS`, `GPU_DEFAULT_THREADS`) lives in `engine_open.h`. `no_config` ignores `config.json` (`tests/isolate_config.sh` sets empty `XDG_CONFIG_HOME` and unsets `SLUICE_CONFIG_FILE`).

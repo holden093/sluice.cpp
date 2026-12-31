@@ -4,6 +4,7 @@
 #define SLUICE_AGENT_REQUEST_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "profile.h"
 
@@ -18,13 +19,30 @@ typedef struct {
 } chat_call;
 
 typedef struct {
+    char *data_url;  // "data:image/<fmt>;base64,<data>"
+    char *label;     // display path or name (optional)
+} chat_image;
+
+typedef struct {
     const char *role;  // "user", "assistant" or "tool"
     char *content;
     char *reasoning;      // assistant: its thinking, or NULL
     chat_call *calls;     // assistant: the tools it asked for
     size_t n_calls;
     char *tool_call_id;  // tool: the call this answers
+    chat_image *images;  // user or tool: optional attached images
+    size_t n_images;
 } chat_message;
+
+// Detect image MIME type strictly from magic bytes (JPEG, PNG, WebP, GIF, BMP, TIFF), or NULL if unrecognized.
+const char *agent_detect_image_mime(const uint8_t *buf, size_t n);
+// Open path, read up to 16 bytes, and return agent_detect_image_mime() or NULL if unreadable or unrecognized.
+const char *agent_sniff_image_file(const char *path);
+
+// Loads an image file (JPEG/PNG/WEBP/GIF/BMP/TIFF, identified by magic bytes, <= 16 MiB) into a base64 data URL.
+// 0, or -1 with reason in err.
+int agent_image_load_file(const char *path, chat_image *out, char *err, size_t errn);
+void chat_image_free(chat_image *img);
 
 // The same with a whole conversation. tools: the JSON array of the tools to offer, or NULL.
 // system: the system prompt, sent as the first message of the request, or NULL for none.
