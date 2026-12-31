@@ -102,6 +102,7 @@ Operator runbook index: [docs/runbook/README.md](docs/runbook/README.md) (setup,
 | Fuzzing | [docs/dev/fuzzing.md](docs/dev/fuzzing.md) | the fuzz targets (the engine parsers, the server, the agent's input handling), the replay tests with their reach check, corpora and `set_shares.py`, the findings and the tests that guard their fixes (`bpe_merge_diff`, `gguf_refusals`). |
 | Testing | [docs/dev/testing.md](docs/dev/testing.md) | tests: what the kernel and model tests guard, test hooks and switches, reference tools, mutation tooling, capped scopes. |
 | Tools | [docs/dev/tools.md](docs/dev/tools.md) | measurement tools: bench.py, sim_cache.py, memhog.py, bench_sustained.py, the power-sweep scripts. |
+| NPU Phase 0 | [docs/dev/npu-phase0.md](docs/dev/npu-phase0.md) | Lunar Lake Intel NPU 4 Go/No-Go evaluation (direct `ZE_extension_graph`, zero-copy, prefill contention **NO-GO**, `mmproj` vision **GO** + architecture plan). |
 | Runbook | [docs/runbook/README.md](docs/runbook/README.md) | operator procedures, one page per topic (including [options.md](docs/runbook/options.md) for all CLI flags and [download.md](docs/runbook/download.md) for `sluice-download`). |
 | Qwen4 test | [docs/runbook/test.md](docs/runbook/test.md) | the user's test of the server and the agent on the laptop GPU: files, start commands, expected speeds, what to do after a fault. |
 | Models | [docs/models/README.md](docs/models/README.md) | the supported and planned models, one page per supported model. |
