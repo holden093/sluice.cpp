@@ -59,6 +59,7 @@ EXEMPT = [
     ("src/sycl/lp_sparse.cpp", "cpu", SYCL_UNIT),
     ("src/*", "core", CORE_ONLY),
     ("src/sycl/", "core", CORE_ONLY),
+    ("src/vision/", "core", CORE_ONLY),
     ("bridge/", "core", CORE_ONLY),
 ]
 
