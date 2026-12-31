@@ -263,8 +263,8 @@ static int content_of(parsed *p, yyjson_val *v, size_t i, engine_message *m) {
                 return bad(p, "messages[%zu].content: a \"text\" part needs a text string.", i);
             total += yyjson_get_len(yyjson_obj_get(part, "text"));
         } else if (!strcmp(type, "image_url")) {
-            if (strcmp(m->role, "user"))
-                return bad(p, "messages[%zu].content: images are only supported on user messages.", i);
+            if (strcmp(m->role, "user") && strcmp(m->role, "tool"))
+                return bad(p, "messages[%zu].content: images are only supported on user and tool messages.", i);
             yyjson_val *iu = yyjson_obj_get(part, "image_url");
             if (!yyjson_is_obj(iu) || !text_of(yyjson_obj_get(iu, "url")))
                 return bad(p, "messages[%zu].content: an \"image_url\" part needs an image_url object with a url string.", i);
@@ -696,8 +696,51 @@ static int calls_of(parsed *p, yyjson_val *blocks, const char *where, engine_mes
     return 0;
 }
 
+// Extract text blocks (joined with "\n\n") and base64 image blocks from an already-validated block array.
+static int extract_text_and_images(parsed *p, yyjson_val *content, const char *where, const char **out_text,
+                                   const engine_image **out_imgs, size_t *out_n_imgs) {
+    size_t n_imgs = 0, idx, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(content, idx, max, item)
+        n_imgs += yyjson_equals_str(yyjson_obj_get(item, "type"), "image");
+    if (!n_imgs) {
+        int failed = 0;
+        *out_text = joined(p, content, "text", "text", &failed);
+        *out_imgs = NULL;
+        *out_n_imgs = 0;
+        return failed ? -1 : 0;
+    }
+    size_t total = 0;
+    yyjson_arr_foreach(content, idx, max, item)
+        if (yyjson_equals_str(yyjson_obj_get(item, "type"), "text")) total += yyjson_get_len(yyjson_obj_get(item, "text")) + 2;
+    char *buf = grab(p, total + 1);
+    engine_image *imgs = grab(p, n_imgs * sizeof *imgs);
+    if (!buf || !imgs) return -1;
+    size_t at = 0, done = 0, im = 0;
+    yyjson_arr_foreach(content, idx, max, item) {
+        if (yyjson_equals_str(yyjson_obj_get(item, "type"), "text")) {
+            if (done++) memcpy(buf + at, "\n\n", 2), at += 2;
+            yyjson_val *t = yyjson_obj_get(item, "text");
+            memcpy(buf + at, yyjson_get_str(t), yyjson_get_len(t));
+            at += yyjson_get_len(t);
+        } else if (yyjson_equals_str(yyjson_obj_get(item, "type"), "image")) {
+            yyjson_val *src = yyjson_obj_get(item, "source");
+            yyjson_val *data = yyjson_obj_get(src, "data");
+            const char *mt = yyjson_get_str(yyjson_obj_get(src, "media_type"));
+            if (decode_image_b64(p, where, yyjson_get_str(data), yyjson_get_len(data), mt, at, &imgs[im++]))
+                return -1;
+        }
+    }
+    buf[at] = 0;
+    *out_text = buf;
+    *out_imgs = imgs;
+    *out_n_imgs = n_imgs;
+    return 0;
+}
+
 // the tool_result blocks of a user message, each an engine message of its own
 static int results_of(parsed *p, yyjson_val *blocks, const char *where, engine_message *out, size_t *n) {
+    static const char *const of_tool_result[] = {"text", "image", NULL};
     size_t i, max;
     yyjson_val *item;
     yyjson_arr_foreach(blocks, i, max, item) {
@@ -709,7 +752,15 @@ static int results_of(parsed *p, yyjson_val *blocks, const char *where, engine_m
         if (flag_of(p, item, "is_error", &m->is_error)) return -1;
         m->content = "";
         yyjson_val *content = member(item, "content");
-        if (content && plain_text(p, content, where, &m->content)) return -1;
+        if (!content) continue;
+        if (yyjson_is_arr(content)) {
+            if (blocks_ok(p, content, where, of_tool_result)) return -1;
+            const char *text = NULL;
+            if (extract_text_and_images(p, content, where, &text, &m->images, &m->n_images)) return -1;
+            m->content = text ? text : "";
+        } else if (plain_text(p, content, where, &m->content)) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -722,7 +773,7 @@ static int one_message(parsed *p, yyjson_val *msg, size_t i, engine_message *all
     char where[48];
     snprintf(where, sizeof where, "messages.%zu.content", i);
     const char *role = text_of(yyjson_obj_get(msg, "role"));
-    if (!role || (strcmp(role, "user") && strcmp(role, "assistant") && strcmp(role, "system")))
+    if (!role || (strcmp(role, "system") && strcmp(role, "user") && strcmp(role, "assistant")))
         return bad(p, "messages.%zu.role must be \"user\", \"assistant\" or \"system\".", i);
     yyjson_val *content = yyjson_obj_get(msg, "content");
     if (!yyjson_is_arr(content)) {
@@ -735,41 +786,12 @@ static int one_message(parsed *p, yyjson_val *msg, size_t i, engine_message *all
     if (blocks_ok(p, content, where, assistant ? of_assistant : user ? of_user : of_system)) return -1;
     size_t before = *n;
     if (user && results_of(p, content, where, all, n)) return -1;
-    size_t n_imgs = 0;
-    if (user) {
-        size_t idx, max;
-        yyjson_val *item;
-        yyjson_arr_foreach(content, idx, max, item)
-            n_imgs += yyjson_equals_str(yyjson_obj_get(item, "type"), "image");
-    }
     int failed = 0;
     const char *text = NULL;
-    engine_image *imgs = NULL;
-    if (n_imgs) {
-        size_t total = 0, idx, max;
-        yyjson_val *item;
-        yyjson_arr_foreach(content, idx, max, item)
-            if (yyjson_equals_str(yyjson_obj_get(item, "type"), "text")) total += yyjson_get_len(yyjson_obj_get(item, "text")) + 2;
-        char *buf = grab(p, total + 1);
-        imgs = grab(p, n_imgs * sizeof *imgs);
-        if (!buf || !imgs) return -1;
-        size_t at = 0, done = 0, im = 0;
-        yyjson_arr_foreach(content, idx, max, item) {
-            if (yyjson_equals_str(yyjson_obj_get(item, "type"), "text")) {
-                if (done++) memcpy(buf + at, "\n\n", 2), at += 2;
-                yyjson_val *t = yyjson_obj_get(item, "text");
-                memcpy(buf + at, yyjson_get_str(t), yyjson_get_len(t));
-                at += yyjson_get_len(t);
-            } else if (yyjson_equals_str(yyjson_obj_get(item, "type"), "image")) {
-                yyjson_val *src = yyjson_obj_get(item, "source");
-                yyjson_val *data = yyjson_obj_get(src, "data");
-                const char *mt = yyjson_get_str(yyjson_obj_get(src, "media_type"));
-                if (decode_image_b64(p, where, yyjson_get_str(data), yyjson_get_len(data), mt, at, &imgs[im++]))
-                    return -1;
-            }
-        }
-        buf[at] = 0;
-        text = buf;
+    const engine_image *imgs = NULL;
+    size_t n_imgs = 0;
+    if (user) {
+        if (extract_text_and_images(p, content, where, &text, &imgs, &n_imgs)) return -1;
     } else {
         text = joined(p, content, "text", "text", &failed);
         if (failed) return -1;

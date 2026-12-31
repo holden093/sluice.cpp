@@ -12,7 +12,7 @@ set(_af_reused src/util.c src/term.c src/tools.c src/agent/paths.c src/profile.c
 set(_af_sources_sse ${_af}/fuzz_sse.c ${_af}/support.c src/agent/sse.c)
 set(_af_sources_status ${_af}/fuzz_status.c ${_af}/support.c ${_af_yyjson})
 set(_af_sources_command ${_af}/fuzz_command.c ${_af}/support.c src/agent/command.c ${_af_yyjson} ${_af_reused})
-set(_af_sources_toolcall ${_af}/fuzz_toolcall.c ${_af}/support.c src/agent/toolrun.c src/agent/edit.c src/agent/diff.c src/agent/command.c
+set(_af_sources_toolcall ${_af}/fuzz_toolcall.c ${_af}/support.c src/agent/toolrun.c src/agent/request.c src/agent/edit.c src/agent/diff.c src/agent/command.c
     src/agent/run.c ${_af_yyjson} ${_af_reused})
 set(_af_sources_files ${_af}/fuzz_files.c ${_af}/support.c src/agent/session.c src/agent/history.c src/agent/prompt.c
     ${CMAKE_CURRENT_BINARY_DIR}/agent_default_prompt.c ${_af_yyjson} src/util.c)

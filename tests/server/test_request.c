@@ -364,7 +364,7 @@ static void test_message_tools(void) {
         {HEAD ",{'role':'user','content':[{'type':'tool_result','content':'x'}]}]}", "tool_use_id"},
         {HEAD ",{'role':'user','content':[{'type':'tool_result','tool_use_id':'nobody'}]}]}", "tool_use_id"},
         {HEAD ",{'role':'assistant','content':[{'type':'tool_use','id':'t','name':'f','input':{}}]},"
-              "{'role':'user','content':[{'type':'tool_result','tool_use_id':'t','content':[{'type':'image'}]}]}]}", "\"image\""},
+              "{'role':'user','content':[{'type':'tool_result','tool_use_id':'t','content':[{'type':'image'}]}]}]}", "source object"},
         {HEAD ",{'role':'assistant','content':[{'type':'tool_use','id':'t','name':'f','input':{}}]}]}", "prefill"},
         {"{'model':'m','max_tokens':5,'messages':[{'role':'assistant','content':'x'}]}", "messages"},
     };
@@ -651,7 +651,45 @@ static void test_images(void) {
     BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YW$j'}}]}]}", "base64");
     BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YWJ='}}]}]}", "padding");
     BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,===='}}]}]}", "base64");
-    BAD("{'messages':[{'role':'assistant','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YWJj'}}]}]}", "user messages");
+    BAD("{'messages':[{'role':'assistant','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YWJj'}}]}]}", "user and tool messages");
+    // OpenAI tool message with text + image_url
+    r = parse("{'messages':["
+              "{'role':'assistant','tool_calls':[{'id':'c1','function':{'name':'view_image','arguments':'{}'}}]},"
+              "{'role':'tool','tool_call_id':'c1','content':["
+              "{'type':'text','text':'Loaded: '},"
+              "{'type':'image_url','image_url':{'url':'data:image/tiff;base64,SUkqAA=='}},"
+              "{'type':'text','text':' done'}]}]}");
+    if (CHECK(r)) {
+        CHECK(r->engine.n_messages == 2);
+        CHECK(!strcmp(r->engine.messages[1].role, "tool"));
+        CHECK(!strcmp(r->engine.messages[1].content, "Loaded:  done"));
+        CHECK(r->engine.messages[1].n_images == 1);
+        CHECK(!strcmp(r->engine.messages[1].images[0].media_type, "image/tiff"));
+        CHECK(r->engine.messages[1].images[0].offset == 8);
+        chat_request_free(r);
+    }
+    // Anthropic tool_result with text + base64 image block
+    r = msg("{'model':'m','max_tokens':10,'messages':["
+            "{'role':'assistant','content':[{'type':'tool_use','id':'t1','name':'view_image','input':{}}]},"
+            "{'role':'user','content':[{'type':'tool_result','tool_use_id':'t1','content':["
+            "{'type':'text','text':'img: '},"
+            "{'type':'image','source':{'type':'base64','media_type':'image/png','data':'iVBORw0KGgo='}},"
+            "{'type':'text','text':'ok'}]}]}]}");
+    if (CHECK(r)) {
+        CHECK(r->engine.n_messages == 2);
+        CHECK(!strcmp(r->engine.messages[1].role, "tool"));
+        CHECK(!strcmp(r->engine.messages[1].content, "img: \n\nok"));
+        CHECK(r->engine.messages[1].n_images == 1);
+        CHECK(!strcmp(r->engine.messages[1].images[0].media_type, "image/png"));
+        CHECK(r->engine.messages[1].images[0].offset == 5);
+        chat_request_free(r);
+    }
+    // Anthropic tool_result rejects non-base64 image source
+    r = msg("{'model':'m','max_tokens':10,'messages':["
+            "{'role':'assistant','content':[{'type':'tool_use','id':'t1','name':'view_image','input':{}}]},"
+            "{'role':'user','content':[{'type':'tool_result','tool_use_id':'t1','content':["
+            "{'type':'image','source':{'type':'url','url':'https://example.com/a.png'}}]}]}]}");
+    CHECK(!r && strstr(err, "base64"));
     r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'url','url':'https://example.com/a.png'}}]}]}");
     CHECK(!r && strstr(err, "base64"));
     r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/svg+xml','data':'YWJj'}}]}]}");

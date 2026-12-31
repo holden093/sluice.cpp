@@ -176,7 +176,7 @@ def main():
         s = start()
         sc = say(s, "read", "done after 1 results")
         tools = server.requests[0]["tools"]
-        check([t["function"]["name"] for t in tools] == ["read_file", "search", "edit_file", "run_command"]
+        check([t["function"]["name"] for t in tools] == ["read_file", "search", "view_image", "edit_file", "run_command"]
               and all(t["type"] == "function" and t["function"]["parameters"]["type"] == "object" for t in tools),
               "the tools sent: %r" % tools)
         check(re.search("▸ ✓ Read notes.txt \\(lines 2–3\\) · \\d+ ms", sc.text()), sc.text())

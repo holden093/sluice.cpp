@@ -81,7 +81,7 @@ By default, Qwen4 on the GPU uses sparse attention for contexts longer than 2,05
 
 ### Vision (images)
 
-Pass a standalone `BF16` vision projector (`mmproj`) with `--mmproj` to enable JPEG, PNG, WebP, GIF, and BMP image input (up to 16 MiB decoded per image, 32 MiB HTTP request body limit). On supported Lunar Lake systems, image encoding runs on the Intel NPU by default (`--vision-device auto`), keeping the GPU free for language generation, with automatic CPU fallback when no NPU is available:
+Pass a standalone `BF16` vision projector (`mmproj`) with `--mmproj` to enable JPEG, PNG, WebP, GIF, BMP, and TIFF image input detected by magic bytes (up to 16 MiB decoded per image, 32 MiB HTTP request body limit). On supported Lunar Lake systems, image encoding runs on the Intel NPU by default (`--vision-device auto`), keeping the GPU free for language generation, with automatic CPU fallback when no NPU is available:
 
 ```sh
 build/sluice-server qwen4-xe2-q4-d8 --mmproj models/qwen4-35b-a3b/Qwen4-35B-A3B-mmproj-BF16.gguf
@@ -90,7 +90,7 @@ build/sluice-server qwen4-xe2-q4-d8 --mmproj models/qwen4-35b-a3b/Qwen4-35B-A3B-
 - `--vision-device auto|npu|cpu`: pick the vision encoder device (default `auto`; `npu` fails cleanly if no NPU is found; `cpu` forces the CPU encoder).
 - `--vision-cache-dir DIR`: optional folder for compiled NPU vision graphs (default `$XDG_CACHE_HOME/sluice/npu/` or `~/.cache/sluice/npu/`). Compiled graphs reload in under a second after the first run for each image size bucket.
 - `sluice-cli` and `sluice-agent` accept repeatable `--image FILE` for the first prompt (or `/image PATH` inside interactive chat) when connected to a server started with `--mmproj`.
-- OpenAI `POST /v1/chat/completions` accepts `image_url` data URLs (`data:image/<fmt>;base64,...`), and Anthropic `POST /v1/messages` accepts `image` blocks with `source.type: "base64"`. Remote `http://` image URLs are refused with HTTP 400.
+- OpenAI `POST /v1/chat/completions` accepts `image_url` data URLs (`data:image/<fmt>;base64,...`) on both `user` and `tool` messages, and Anthropic `POST /v1/messages` accepts `image` blocks with `source.type: "base64"` in both `user` messages and `tool_result` content arrays. Remote `http://` image URLs are refused with HTTP 400.
 
 ## Use the prompt cache
 

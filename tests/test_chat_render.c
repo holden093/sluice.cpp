@@ -119,6 +119,22 @@ static void qwen4_profile(const char *dir) {
     free(rs[0]);
     free(rs[1]);
 
+    // Tool message with image offsets renders vision placeholders inside the tool response turn.
+    {
+        char err[512];
+        const size_t offs[1] = {5};
+        chat_message msgs[3] = {
+            {.role = "user", .content = "Check img."},
+            {.role = "tool", .content = "img: ok", .image_offsets = offs, .n_images = 1},
+            {.role = "tool", .content = "plain"},
+        };
+        chat_conversation cv = {.msgs = msgs, .n = 3};
+        char *m = chat_render_messages(&st, &cv, err, sizeof err);
+        CHECK(m != NULL);
+        CHECK(m && strstr(m, "<|im_start|>tool\nimg: <|vision_start|><|image_pad|><|vision_end|>ok\n<|im_end|>\n<|im_start|>tool\nplain\n<|im_end|>\n"));
+        free(m);
+    }
+
     // The card's non-thinking set is the non-thinking preset: think off, 0.7 / 0.8 / 20 / 0, presence 1.5.
     settings_free(&st);
     resolve(dir, "qwen4exp", "non-thinking", &st);

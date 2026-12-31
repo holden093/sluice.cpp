@@ -1,5 +1,6 @@
 #include "toolrun.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
@@ -21,6 +22,13 @@
 #define MAX_OUTPUT (256u << 10)  // of a child; the read tools cut at 32 KiB themselves
 
 static const char declared_only[] =
+    "{\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"description\":\"Inspect image files visually (JPEG, PNG, WebP, "
+    "GIF, BMP, TIFF detected by magic bytes) or list image files in a directory. Pass path (a file or directory) or paths "
+    "(up to 4 image files per call; path may be omitted or used as base directory).\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to an image file "
+    "or directory (or base directory when paths is supplied).\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},"
+    "\"maxItems\":4,\"description\":\"Up to 4 image file paths to view in one call.\"},\"reason\":{\"type\":\"string\","
+    "\"description\":\"The reason, in plain English, for the user.\"}}}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace a text that occurs exactly once "
     "in a file of the project, or create a new file with old_string empty. The user sees the change and must approve it.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_string\":{\"type\":\"string\"},"
@@ -132,6 +140,8 @@ static void title_of(const tool_call *c, char *out, size_t n) {
         snprintf(out, n, "Read%s%.250s", path ? " " : "", path ? path : "");
     else if (!strcmp(c->name, "search"))
         snprintf(out, n, "Search \"%.150s\"%s%.80s", text ? text : "", path ? " in " : "", path ? path : "");
+    else if (!strcmp(c->name, "view_image"))
+        snprintf(out, n, "View image%s%.240s", path ? " " : "", path ? path : "");
     else if (!strcmp(c->name, "edit_file"))
         snprintf(out, n, "Edit%s%.250s", path ? " " : "", path ? path : "");
     else
@@ -244,7 +254,11 @@ void tool_outcome_free(tool_outcome *out) {
     free(out->result);
     free(out->details);
     free(out->command);
+    for (size_t i = 0; i < out->n_images; i++) chat_image_free(&out->images[i]);
+    free(out->images);
     out->result = out->details = out->command = NULL;
+    out->images = NULL;
+    out->n_images = 0;
 }
 
 // the user's no: the model gets the reason, the card shows it
@@ -311,8 +325,10 @@ static int resolved(const char *path, char *rel, size_t n) {
 
 static int granted(const tool_grants *g, const char *rel) {
     for (size_t i = 0; i < g->n; i++) {
-        const size_t n = strlen(g->g[i].folder);
-        if (!strncmp(rel, g->g[i].folder, n) && (!rel[n] || rel[n] == '/')) return 1;
+        const char *gf = g->g[i].folder;
+        const size_t n = strlen(gf);
+        if (n == 1 && gf[0] == '/' && rel[0] == '/') return 1;
+        if (!strncmp(rel, gf, n) && (!rel[n] || rel[n] == '/')) return 1;
     }
     return 0;
 }
@@ -394,6 +410,26 @@ static void run_read(const tool_call *c, const tool_env *env, tool_outcome *out)
     if (!result) {
         fail(out, stopped);
     } else if (!strncmp(result, "error: ", 7)) {
+        if (!strcmp(c->name, "read_file") && strstr(result, "is a binary file")) {
+            const char *rp = tool_arg(c, "path");
+            if (rp) {
+                char full[2 * PATH_MAX];
+                snprintf(full, sizeof full, "%s%s%s", *rp == '/' ? "" : agent_project(), *rp == '/' ? "" : "/", rp);
+                char *real = realpath(full, NULL);
+                if (real && !agent_in_git(real) && agent_read_check(real) != PATH_SECRET) {
+                    const char *mime = agent_sniff_image_file(real);
+                    if (mime) {
+                        char hint[900];
+                        snprintf(hint, sizeof hint, "%s (detected %s image; use view_image to inspect it visually)", result + 7, mime);
+                        fail(out, hint);
+                        free(real);
+                        free(result);
+                        return;
+                    }
+                }
+                free(real);
+            }
+        }
         fail(out, result + 7);
     } else {
         out->ms = (long)(now_ms() - start);
@@ -625,10 +661,447 @@ static void run_command_call(const char *arguments, const tool_env *env, tool_ou
     command_free(&cmd);
 }
 
+// ---- view_image
+
+#define VIEW_IMAGE_MAX_PATHS 4
+#define VIEW_IMAGE_MAX_LIST 200
+
+typedef struct {
+    char *name;
+    const char *mime;
+    long long size;
+} img_entry;
+
+static int cmp_img_entry(const void *a, const void *b) {
+    const img_entry *x = a, *y = b;
+    return strcmp(x->name, y->name);
+}
+
+static int expand_user_path(const char *raw, const char *base, char *out, size_t n, char *err, size_t errn) {
+    if (!raw || !*raw) {
+        snprintf(err, errn, "image path is empty");
+        return -1;
+    }
+    for (const unsigned char *p = (const unsigned char *)raw; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) {
+            snprintf(err, errn, "image path holds a control character");
+            return -1;
+        }
+    }
+    int len;
+    if (raw[0] == '~' && (raw[1] == '/' || !raw[1])) {
+        const char *home = getenv("HOME");
+        if (!home || !*home) {
+            snprintf(err, errn, "cannot expand '~': HOME is not set");
+            return -1;
+        }
+        len = snprintf(out, n, "%s%s", home, raw + 1);
+    } else if (raw[0] == '/') {
+        len = snprintf(out, n, "%s", raw);
+    } else {
+        const char *root = (base && *base) ? base : agent_project();
+        len = snprintf(out, n, "%s/%s", root, raw);
+    }
+    if (len < 0 || (size_t)len >= n) {
+        snprintf(err, errn, "image path is too long");
+        return -1;
+    }
+    return 0;
+}
+
+static int resolve_image_path(const char *raw, const char *base, char *out_real, size_t n, char *err, size_t errn) {
+    char cand[2 * PATH_MAX];
+    if (expand_user_path(raw, base, cand, sizeof cand, err, errn)) return -1;
+    char *real = realpath(cand, NULL);
+    if (!real) {
+        snprintf(err, errn, "%.300s: %s", raw, strerror(errno));
+        return -1;
+    }
+    const int len = snprintf(out_real, n, "%s", real);
+    free(real);
+    if (len < 0 || (size_t)len >= n) {
+        snprintf(err, errn, "resolved image path is too long");
+        return -1;
+    }
+    return 0;
+}
+
+static void parent_dir_of(const char *abs_path, char *out, size_t n) {
+    const char *slash = strrchr(abs_path, '/');
+    if (!slash) {
+        snprintf(out, n, "/");
+    } else if (slash == abs_path) {
+        snprintf(out, n, "/");
+    } else {
+        const size_t len = (size_t)(slash - abs_path);
+        snprintf(out, n, "%.*s", len < n - 1 ? (int)len : (int)(n - 1), abs_path);
+    }
+}
+
+static int check_image_access(const char *real_path, int is_dir, const tool_env *env, tool_outcome *out) {
+    if (agent_in_git(real_path)) {
+        fail(out, "files under .git are never read");
+        return -1;
+    }
+    const path_read pr = agent_read_check(real_path);
+    if (pr == PATH_SECRET) {
+        char msg[PATH_MAX + 64];
+        snprintf(msg, sizeof msg, "%.300s: secret files are never read", real_path);
+        fail(out, msg);
+        return -1;
+    }
+    if (pr == PATH_FINE) return 0;
+
+    char grant_key[PATH_MAX], folder[PATH_MAX] = "", reason[500] = "";
+    const char *shown = real_path;
+    int is_hidden = 0;
+    if (pr == PATH_HIDDEN) {
+        is_hidden = 1;
+        const char *root = agent_project();
+        const size_t rlen = strlen(root);
+        const char *rel = real_path[rlen] ? real_path + rlen + (rlen > 1) : "";
+        snprintf(grant_key, sizeof grant_key, "%s", rel);
+        shown = grant_key;
+        if (env->grants && env->grants->n < MAX_GRANTS) hidden_folder(rel, folder, sizeof folder);
+    } else {
+        snprintf(grant_key, sizeof grant_key, "%s", real_path);
+        if (env->grants && env->grants->n < MAX_GRANTS) {
+            if (is_dir)
+                snprintf(folder, sizeof folder, "%s", real_path);
+            else
+                parent_dir_of(real_path, folder, sizeof folder);
+        }
+    }
+    if (env->grants && granted(env->grants, grant_key)) return 0;
+    if (!env->ask) {
+        fail(out, is_hidden ? "reading this hidden path requires user approval"
+                            : "reading this path outside the project requires user approval");
+        return -1;
+    }
+    const tool_question q = {.kind = QUESTION_READ, .path = shown, .why = out->why, .diff = "", .folder = folder,
+                             .hidden = is_hidden};
+    const tool_answer a = env->ask(env->user, &q, reason, sizeof reason);
+    if (a == ANSWER_NO) {
+        rejected(out, is_hidden ? "reading this hidden path; it was not read" : "reading this path outside the project; it was not read",
+                 reason);
+        return -1;
+    }
+    if (a == ANSWER_CANCELLED) {
+        fail(out, "cancelled by the user");
+        return -1;
+    }
+    if (a == ANSWER_FOLDER && env->grants && env->grants->n < MAX_GRANTS && *folder) {
+        char *dup = strdup(folder);
+        if (dup) {
+            env->grants->g[env->grants->n].folder = dup;
+            env->grants->g[env->grants->n++].when = time(NULL);
+        }
+    }
+    return 0;
+}
+
+static void list_images_dir(const char *dir_path, tool_outcome *out, long long start) {
+    DIR *dp = opendir(dir_path);
+    if (!dp) {
+        char msg[PATH_MAX + 128];
+        snprintf(msg, sizeof msg, "%.300s: %s", dir_path, strerror(errno));
+        fail(out, msg);
+        return;
+    }
+    img_entry *list = NULL;
+    size_t n_list = 0, cap_list = 0;
+    size_t n_checked = 0, n_secrets = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (!strcasecmp(de->d_name, ".git") || agent_secret_name(de->d_name)) {
+            if (!agent_in_git(de->d_name)) n_secrets++;
+            continue;
+        }
+        char full[2 * PATH_MAX];
+        if (snprintf(full, sizeof full, "%s/%s", dir_path, de->d_name) >= (int)sizeof full) continue;
+        char *real = realpath(full, NULL);
+        if (!real) continue;
+        if (agent_in_git(real) || agent_read_check(real) == PATH_SECRET) {
+            if (!agent_in_git(real)) n_secrets++;
+            free(real);
+            continue;
+        }
+        struct stat st;
+        if (stat(real, &st) != 0 || !S_ISREG(st.st_mode)) {
+            free(real);
+            continue;
+        }
+        n_checked++;
+        const char *mime = agent_sniff_image_file(real);
+        free(real);
+        if (!mime) continue;
+        if (n_list == cap_list) {
+            const size_t ncap = cap_list ? cap_list * 2 : 32;
+            img_entry *grown = realloc(list, ncap * sizeof *grown);
+            if (!grown) break;
+            list = grown;
+            cap_list = ncap;
+        }
+        char *name_copy = strdup(de->d_name);
+        if (!name_copy) break;
+        list[n_list++] = (img_entry){.name = name_copy, .mime = mime, .size = (long long)st.st_size};
+    }
+    closedir(dp);
+    if (n_list > 1) qsort(list, n_list, sizeof *list, cmp_img_entry);
+
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    const size_t shown = n_list < VIEW_IMAGE_MAX_LIST ? n_list : VIEW_IMAGE_MAX_LIST;
+    cap = 512 + strlen(dir_path) + shown * 192;
+    buf = malloc(cap);
+    if (!buf) {
+        for (size_t i = 0; i < n_list; i++) free(list[i].name);
+        free(list);
+        fail(out, "memory is short");
+        return;
+    }
+    char sec_note[64] = "";
+    if (n_secrets > 0) snprintf(sec_note, sizeof sec_note, ", %zu secret file%s skipped", n_secrets, n_secrets == 1 ? "" : "s");
+    if (n_list == 0) {
+        len = (size_t)snprintf(buf, cap, "No image files found in %s (%zu regular file%s checked%s).", dir_path, n_checked,
+                               n_checked == 1 ? "" : "s", sec_note);
+    } else {
+        len = (size_t)snprintf(buf, cap, "Images in %s (%zu found%s):\n", dir_path, n_list, sec_note);
+        for (size_t i = 0; i < shown && len + 128 < cap; i++) {
+            const int need = snprintf(buf + len, cap - len, "- %s (%s, %lld bytes)\n", list[i].name, list[i].mime, list[i].size);
+            if (need > 0 && len + (size_t)need < cap) {
+                len += (size_t)need;
+            } else {
+                const size_t ncap = cap * 2 + strlen(list[i].name) + 128;
+                char *grown = realloc(buf, ncap);
+                if (!grown) break;
+                buf = grown;
+                cap = ncap;
+                const int retry = snprintf(buf + len, cap - len, "- %s (%s, %lld bytes)\n", list[i].name, list[i].mime, list[i].size);
+                if (retry > 0 && len + (size_t)retry < cap) len += (size_t)retry;
+            }
+        }
+        if (n_list > shown) {
+            const int more = snprintf(buf + len, cap - len, "... and %zu more\n", n_list - shown);
+            if (more > 0 && len + (size_t)more < cap) len += (size_t)more;
+        }
+        const int tail = snprintf(buf + len, cap - len, "Use view_image with path or paths (up to %d per call) to inspect images.",
+                                  VIEW_IMAGE_MAX_PATHS);
+        if (tail > 0 && len + (size_t)tail < cap) len += (size_t)tail;
+    }
+    for (size_t i = 0; i < n_list; i++) free(list[i].name);
+    free(list);
+    out->result = as_text(buf, len);
+    free(buf);
+    out->ms = (long)(now_ms() - start);
+    snprintf(out->note, sizeof out->note, "%zu image%s", n_list, n_list == 1 ? "" : "s");
+}
+
+static void run_view_image_call(const char *arguments, const tool_env *env, tool_outcome *out) {
+    snprintf(out->title, sizeof out->title, "View image");
+    yyjson_doc *d = yyjson_read(arguments, strlen(arguments), 0);
+    yyjson_val *root = yyjson_doc_get_root(d);
+    const char *bad = NULL;
+    const char *path_arg = NULL;
+    const char *paths_arg[VIEW_IMAGE_MAX_PATHS] = {0};
+    size_t n_paths = 0;
+
+    if (!d || !yyjson_is_obj(root)) {
+        bad = "the arguments are not a JSON object";
+    } else {
+        yyjson_val *pv = yyjson_obj_get(root, "path");
+        yyjson_val *psv = yyjson_obj_get(root, "paths");
+        yyjson_val *rv = yyjson_obj_get(root, "reason");
+        if (rv && yyjson_is_str(rv) && strlen(yyjson_get_str(rv)) == yyjson_get_len(rv))
+            snprintf(out->why, sizeof out->why, "%s", yyjson_get_str(rv));
+        if (pv && !yyjson_is_null(pv)) {
+            if (!yyjson_is_str(pv) || strlen(yyjson_get_str(pv)) != yyjson_get_len(pv))
+                bad = "path must be a string without zero bytes";
+            else
+                path_arg = yyjson_get_str(pv);
+        }
+        if (!bad && psv && !yyjson_is_null(psv)) {
+            if (!yyjson_is_arr(psv)) {
+                bad = "paths must be an array of strings";
+            } else {
+                const size_t sz = yyjson_arr_size(psv);
+                if (sz == 0)
+                    bad = "paths must contain at least 1 image path";
+                else if (sz > VIEW_IMAGE_MAX_PATHS)
+                    bad = "view_image accepts at most 4 image paths per call";
+                else {
+                    size_t idx, max;
+                    yyjson_val *it;
+                    yyjson_arr_foreach(psv, idx, max, it) {
+                        if (!yyjson_is_str(it) || strlen(yyjson_get_str(it)) != yyjson_get_len(it) || !*yyjson_get_str(it)) {
+                            bad = "every entry in paths must be a non-empty string without zero bytes";
+                            break;
+                        }
+                        paths_arg[n_paths++] = yyjson_get_str(it);
+                    }
+                }
+            }
+        }
+        if (!bad && !path_arg && !n_paths)
+            bad = "view_image needs path (an image file or directory) or paths (1 to 4 image files)";
+    }
+    if (bad) {
+        yyjson_doc_free(d);
+        fail(out, bad);
+        return;
+    }
+
+    const long long start = now_ms();
+    char err[PATH_MAX + 256];
+    if (!n_paths) {
+        snprintf(out->title, sizeof out->title, "View image %.240s", path_arg);
+        char real[PATH_MAX];
+        if (resolve_image_path(path_arg, NULL, real, sizeof real, err, sizeof err)) {
+            yyjson_doc_free(d);
+            fail(out, err);
+            return;
+        }
+        struct stat st;
+        if (stat(real, &st) != 0) {
+            snprintf(err, sizeof err, "%.300s: %s", path_arg, strerror(errno));
+            yyjson_doc_free(d);
+            fail(out, err);
+            return;
+        }
+        const int is_dir = S_ISDIR(st.st_mode);
+        if (!is_dir && !S_ISREG(st.st_mode)) {
+            snprintf(err, sizeof err, "%.300s is not a regular file or directory", path_arg);
+            yyjson_doc_free(d);
+            fail(out, err);
+            return;
+        }
+        if (check_image_access(real, is_dir, env, out)) {
+            yyjson_doc_free(d);
+            return;
+        }
+        if (is_dir) {
+            yyjson_doc_free(d);
+            list_images_dir(real, out, start);
+            return;
+        }
+        chat_image *imgs = calloc(1, sizeof *imgs);
+        if (!imgs) {
+            yyjson_doc_free(d);
+            fail(out, "memory is short");
+            return;
+        }
+        if (agent_image_load_file(real, &imgs[0], err, sizeof err) != 0) {
+            free(imgs);
+            yyjson_doc_free(d);
+            fail(out, err);
+            return;
+        }
+        const char *mime = agent_sniff_image_file(real);
+        char msg[PATH_MAX + 192];
+        snprintf(msg, sizeof msg, "Loaded 1 image:\n- %s (%s, %lld bytes)", path_arg, mime ? mime : "image", (long long)st.st_size);
+        yyjson_doc_free(d);
+        out->images = imgs;
+        out->n_images = 1;
+        out->result = as_text(msg, strlen(msg));
+        out->ms = (long)(now_ms() - start);
+        snprintf(out->note, sizeof out->note, "1 image");
+        return;
+    }
+
+    if (n_paths == 1)
+        snprintf(out->title, sizeof out->title, "View image %.240s", paths_arg[0]);
+    else
+        snprintf(out->title, sizeof out->title, "View %zu images", n_paths);
+
+    char base_real[PATH_MAX] = "";
+    if (path_arg && *path_arg) {
+        if (resolve_image_path(path_arg, NULL, base_real, sizeof base_real, err, sizeof err)) {
+            yyjson_doc_free(d);
+            fail(out, err);
+            return;
+        }
+    }
+
+    char reals[VIEW_IMAGE_MAX_PATHS][PATH_MAX];
+    long long sizes[VIEW_IMAGE_MAX_PATHS] = {0};
+    for (size_t i = 0; i < n_paths; i++) {
+        if (resolve_image_path(paths_arg[i], *base_real ? base_real : NULL, reals[i], sizeof reals[i], err, sizeof err)) {
+            yyjson_doc_free(d);
+            fail(out, err);
+            return;
+        }
+        struct stat st;
+        if (stat(reals[i], &st) != 0) {
+            snprintf(err, sizeof err, "%.300s: %s", paths_arg[i], strerror(errno));
+            yyjson_doc_free(d);
+            fail(out, err);
+            return;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            snprintf(err, sizeof err, "%.300s is a directory; pass a single directory in path to list its images", paths_arg[i]);
+            yyjson_doc_free(d);
+            fail(out, err);
+            return;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            snprintf(err, sizeof err, "%.300s is not a regular file", paths_arg[i]);
+            yyjson_doc_free(d);
+            fail(out, err);
+            return;
+        }
+        if (check_image_access(reals[i], 0, env, out)) {
+            yyjson_doc_free(d);
+            return;
+        }
+        sizes[i] = (long long)st.st_size;
+    }
+
+    chat_image *imgs = calloc(n_paths, sizeof *imgs);
+    if (!imgs) {
+        yyjson_doc_free(d);
+        fail(out, "memory is short");
+        return;
+    }
+    size_t cap = 256 + n_paths * (PATH_MAX + 96);
+    char *msg = malloc(cap);
+    if (!msg) {
+        free(imgs);
+        yyjson_doc_free(d);
+        fail(out, "memory is short");
+        return;
+    }
+    size_t len = (size_t)snprintf(msg, cap, "Loaded %zu image%s:", n_paths, n_paths == 1 ? "" : "s");
+    for (size_t i = 0; i < n_paths; i++) {
+        if (agent_image_load_file(reals[i], &imgs[i], err, sizeof err) != 0) {
+            for (size_t j = 0; j < i; j++) chat_image_free(&imgs[j]);
+            free(imgs);
+            free(msg);
+            yyjson_doc_free(d);
+            fail(out, err);
+            return;
+        }
+        const char *mime = agent_sniff_image_file(reals[i]);
+        const int add = snprintf(msg + len, cap - len, "\n- %s (%s, %lld bytes)", paths_arg[i], mime ? mime : "image", sizes[i]);
+        if (add > 0 && len + (size_t)add < cap) len += (size_t)add;
+    }
+    yyjson_doc_free(d);
+    out->images = imgs;
+    out->n_images = n_paths;
+    out->result = as_text(msg, len);
+    free(msg);
+    out->ms = (long)(now_ms() - start);
+    snprintf(out->note, sizeof out->note, "%zu image%s", n_paths, n_paths == 1 ? "" : "s");
+}
+
 void tool_run(const char *name, const char *arguments, const tool_env *env, tool_outcome *out) {
     begin(out);
     if (!strcmp(name, "run_command")) {
         run_command_call(arguments, env, out);
+        return;
+    }
+    if (!strcmp(name, "view_image")) {
+        run_view_image_call(arguments, env, out);
         return;
     }
     tool_call c;
@@ -636,7 +1109,7 @@ void tool_run(const char *name, const char *arguments, const tool_env *env, tool
     if (c.name) title_of(&c, out->title, sizeof out->title);
     char why[300];
     if (strcmp(name, "read_file") && strcmp(name, "search") && strcmp(name, "edit_file")) {
-        snprintf(why, sizeof why, "unknown tool '%.60s'. The tools are read_file, search, edit_file and run_command", name);
+        snprintf(why, sizeof why, "unknown tool '%.60s'. The tools are read_file, search, view_image, edit_file and run_command", name);
         fail(out, why);
     } else if (bad) {
         fail(out, bad);

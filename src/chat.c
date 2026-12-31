@@ -657,6 +657,35 @@ static void render_call(rbuf *b, const settings *st, const chat_call *c) {
     rb_add(b, st->v[PK_TOOL_CALL_CLOSE].str);
 }
 
+static int render_text_with_images(rbuf *o, const settings *st, const chat_message *m, char *err, size_t errsz) {
+    if (m->n_images && m->image_offsets) {
+        const char *vs = st->v[PK_VISION_START].str;
+        const char *ip = st->v[PK_IMAGE_PAD].str;
+        const char *ve = st->v[PK_VISION_END].str;
+        if (!vs || !ip || !ve) {
+            snprintf(err, errsz, "the model's profile lacks chat.vision_start, chat.image_pad, or chat.vision_end");
+            return -1;
+        }
+        const char *content = m->content ? m->content : "";
+        const size_t clen = strlen(content);
+        size_t cur = 0;
+        for (size_t k = 0; k < m->n_images; k++) {
+            size_t off = m->image_offsets[k];
+            if (off > clen) off = clen;
+            if (off < cur) off = cur;
+            rb_add_n(o, content + cur, off - cur);
+            rb_add(o, vs);
+            rb_add(o, ip);
+            rb_add(o, ve);
+            cur = off;
+        }
+        rb_add_n(o, content + cur, clen - cur);
+    } else {
+        rb_add(o, m->content);
+    }
+    return 0;
+}
+
 char *chat_render_messages(const settings *st, const chat_conversation *c, char *err, size_t errsz) {
     const char *up = st->v[PK_USER_PREFIX].str, *us = st->v[PK_USER_SUFFIX].str;
     const char *ap = st->v[PK_ASSISTANT_PREFIX].str ? st->v[PK_ASSISTANT_PREFIX].str : "";
@@ -702,31 +731,9 @@ char *chat_render_messages(const settings *st, const chat_conversation *c, char 
         const chat_message *m = &c->msgs[i];
         if (!strcmp(m->role, "user")) {
             rb_add(&o, up);
-            if (m->n_images && m->image_offsets) {
-                const char *vs = st->v[PK_VISION_START].str;
-                const char *ip = st->v[PK_IMAGE_PAD].str;
-                const char *ve = st->v[PK_VISION_END].str;
-                if (!vs || !ip || !ve) {
-                    snprintf(err, errsz, "the model's profile lacks chat.vision_start, chat.image_pad, or chat.vision_end");
-                    free(o.p);
-                    return NULL;
-                }
-                const char *content = m->content ? m->content : "";
-                const size_t clen = strlen(content);
-                size_t cur = 0;
-                for (size_t k = 0; k < m->n_images; k++) {
-                    size_t off = m->image_offsets[k];
-                    if (off > clen) off = clen;
-                    if (off < cur) off = cur;
-                    rb_add_n(&o, content + cur, off - cur);
-                    rb_add(&o, vs);
-                    rb_add(&o, ip);
-                    rb_add(&o, ve);
-                    cur = off;
-                }
-                rb_add_n(&o, content + cur, clen - cur);
-            } else {
-                rb_add(&o, m->content);
+            if (render_text_with_images(&o, st, m, err, errsz)) {
+                free(o.p);
+                return NULL;
             }
             rb_add(&o, us);
         } else if (!strcmp(m->role, "assistant")) {
@@ -755,12 +762,33 @@ char *chat_render_messages(const settings *st, const chat_conversation *c, char 
                 free(o.p);
                 return NULL;
             }
-            char **res = xmalloc((j - i) * sizeof *res);
-            for (size_t k = i; k < j; k++) res[k - i] = (char *)(c->msgs[k].content ? c->msgs[k].content : "");
-            char *turn = tools_response_turn(st, res, (int)(j - i));
+            const size_t nt = j - i;
+            char **res = xmalloc(nt * sizeof *res);
+            char **owned = xcalloc(nt, sizeof *owned);
+            for (size_t k = i; k < j; k++) {
+                const chat_message *tm = &c->msgs[k];
+                if (tm->n_images && tm->image_offsets) {
+                    rbuf tmp = {0};
+                    if (render_text_with_images(&tmp, st, tm, err, errsz)) {
+                        free(tmp.p);
+                        for (size_t q = 0; q < nt; q++) free(owned[q]);
+                        free(owned);
+                        free(res);
+                        free(o.p);
+                        return NULL;
+                    }
+                    owned[k - i] = rb_take(&tmp);
+                    res[k - i] = owned[k - i];
+                } else {
+                    res[k - i] = (char *)(tm->content ? tm->content : "");
+                }
+            }
+            char *turn = tools_response_turn(st, res, (int)nt);
             rb_add(&o, turn);
             if (add_resp_suf) rb_add(&o, us);
             free(turn);
+            for (size_t q = 0; q < nt; q++) free(owned[q]);
+            free(owned);
             free(res);
             i = j - 1;
         } else if (!strcmp(m->role, "system")) { // a system message after the conversation began

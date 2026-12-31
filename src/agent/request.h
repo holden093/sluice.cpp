@@ -30,7 +30,7 @@ typedef struct {
     chat_call *calls;     // assistant: the tools it asked for
     size_t n_calls;
     char *tool_call_id;  // tool: the call this answers
-    chat_image *images;  // user: optional attached images
+    chat_image *images;  // user or tool: optional attached images
     size_t n_images;
 } chat_message;
 

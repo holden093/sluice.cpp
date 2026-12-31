@@ -2224,11 +2224,18 @@ static int run_calls(ui *u, const char *refuse) {
         log_new_changes(u);
         if (u->grants.n > grants) {
             char line[PATH_MAX + 120];
-            snprintf(line, sizeof line, "The hidden folder %s/ is read without asking until you quit (secret files stay closed).",
-                     u->grants.g[u->grants.n - 1].folder);
+            const char *gf = u->grants.g[u->grants.n - 1].folder;
+            snprintf(line, sizeof line, "The %sfolder %s/ is read without asking until you quit (secret files stay closed).",
+                     gf[0] == '/' ? "" : "hidden ", gf);
             note(u, TONE_WARN, line);
         }
         chat_message *r = o.result ? keep(u, "tool", o.result, strlen(o.result)) : NULL;
+        if (r && o.n_images && o.images) {
+            r->images = o.images;
+            r->n_images = o.n_images;
+            o.images = NULL;
+            o.n_images = 0;
+        }
         tool_outcome_free(&o);
         if (!r || !(r->tool_call_id = strdup(call->id))) goto short_of_memory;
         save_pending(u);

@@ -379,7 +379,8 @@ static tool_answer task_ask(void *user, const tool_question *q, char *reason, si
             what = "a command outside the allowlist";
             break;
         case QUESTION_READ:
-            what = "reading a hidden folder (never approved without a person)";
+            what = q->hidden ? "reading a hidden folder (never approved without a person)"
+                             : "reading a path outside the project (never approved without a person)";
             break;
         case QUESTION_SYSTEM:
             what = "access to the user's or the system's services (never approved without a person)";
@@ -409,6 +410,8 @@ static void message_free(chat_message *m) {
     free(m->content);
     free(m->reasoning);
     free(m->tool_call_id);
+    for (size_t i = 0; i < m->n_images; i++) chat_image_free(&m->images[i]);
+    free(m->images);
     for (size_t i = 0; i < m->n_calls; i++) {
         free(m->calls[i].id);
         free(m->calls[i].name);
@@ -485,6 +488,12 @@ static int one_call(state *s, const acall *a, int round, const char *id, const c
     }
     chat_message *m = &(*talk)[(*n_talk)++];
     *m = (chat_message){.role = "tool", .content = strdup(o.result ? o.result : "error: no result"), .tool_call_id = strdup(id)};
+    if (o.n_images && o.images) {
+        m->images = o.images;
+        m->n_images = o.n_images;
+        o.images = NULL;
+        o.n_images = 0;
+    }
     tool_outcome_free(&o);
     write_record(s);
     return m->content && m->tool_call_id ? 0 : -1;

@@ -18,10 +18,12 @@
 #include "complete.h"
 #include "endpoint.h"
 #include "history.h"
+#include "paths.h"
 #include "prompt.h"
 #include "session.h"
 #include "request.h"
 #include "sse.h"
+#include "toolrun.h"
 #include "yyjson.h"
 
 static int checks, failures;
@@ -272,7 +274,7 @@ static void test_prompt(const char *models, const char *scratch) {
         CHECK(!strcmp(agent_prompt_builtin(), out));
         CHECK(strstr(out, "Read-Only Allowlist") && strstr(out, "does not forbid") && strstr(out, "sudo") &&
               strstr(out, "approval") && strstr(out, "discarded") && strstr(out, "ask") && strstr(out, "lists for reading"));
-        CHECK(strstr(out, "read_file") && strstr(out, "search") && strstr(out, "edit_file") && strstr(out, "run_command"));
+        CHECK(strstr(out, "read_file") && strstr(out, "search") && strstr(out, "view_image") && strstr(out, "edit_file") && strstr(out, "run_command"));
         CHECK(!strstr(out, "Gideon") && strlen(out) < 3000);
     }
 
@@ -1127,6 +1129,156 @@ static void test_clipboard(const char *scratch) {
     restore_env("SLUICE_AGENT_NO_SYS_CLIPBOARD", orig_skip, had_skip);
 }
 
+static int vi_stop(void *user) {
+    (void)user;
+    return 0;
+}
+
+static int vi_asked;
+static tool_answer vi_reply;
+static char vi_last_folder[PATH_MAX];
+static int vi_last_hidden;
+
+static tool_answer vi_ask(void *user, const tool_question *q, char *reason, size_t n) {
+    (void)user;
+    vi_asked++;
+    vi_last_hidden = q->hidden;
+    snprintf(vi_last_folder, sizeof vi_last_folder, "%s", q->folder ? q->folder : "");
+    if (n) snprintf(reason, n, "denied by test");
+    return vi_reply;
+}
+
+static void write_bytes_file(const char *path, const void *data, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (CHECK(f != NULL)) {
+        CHECK(fwrite(data, 1, n, f) == n);
+        fclose(f);
+    }
+}
+
+static void test_view_image(const char *scratch) {
+    char base[600], proj[640], outdir[640], p[768], err[300];
+    snprintf(base, sizeof base, "%s.viewimg", scratch);
+    snprintf(proj, sizeof proj, "%s/proj", base);
+    snprintf(outdir, sizeof outdir, "%s/outside", base);
+    char rmcmd[700];
+    snprintf(rmcmd, sizeof rmcmd, "rm -rf '%s'", base);
+    if (system(rmcmd)) {}
+    CHECK(mkdir(base, 0700) == 0);
+    CHECK(mkdir(proj, 0700) == 0);
+    CHECK(mkdir(outdir, 0700) == 0);
+    CHECK(agent_project_set(proj, err, sizeof err) == 0);
+
+    static const uint8_t png_bytes[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3};
+    static const uint8_t tiff_le[] = {'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00};
+
+    snprintf(p, sizeof p, "%s/scan_noext", proj);
+    write_bytes_file(p, png_bytes, sizeof png_bytes);
+    snprintf(p, sizeof p, "%s/doc.tiff", proj);
+    write_bytes_file(p, tiff_le, sizeof tiff_le);
+    snprintf(p, sizeof p, "%s/notes.txt", proj);
+    write_bytes_file(p, "plain text", 10);
+    snprintf(p, sizeof p, "%s/secret.key", proj);
+    write_bytes_file(p, png_bytes, sizeof png_bytes);
+    snprintf(p, sizeof p, "%s/pic.png", outdir);
+    write_bytes_file(p, png_bytes, sizeof png_bytes);
+    snprintf(p, sizeof p, "%s/pic2.tiff", outdir);
+    write_bytes_file(p, tiff_le, sizeof tiff_le);
+
+    tool_grants grants = {0};
+    tool_env env = {.stop = vi_stop, .ask = vi_ask, .grants = &grants};
+    tool_outcome o;
+
+    // 1. Directory listing detects extensionless PNG + TIFF, ignores text, skips secret filename
+    vi_asked = 0;
+    tool_run("view_image", "{\"path\":\".\"}", &env, &o);
+    CHECK(!o.failed && vi_asked == 0);
+    CHECK(o.result && strstr(o.result, "scan_noext") && strstr(o.result, "image/png"));
+    CHECK(o.result && strstr(o.result, "doc.tiff") && strstr(o.result, "image/tiff"));
+    CHECK(o.result && !strstr(o.result, "notes.txt") && !strstr(o.result, "secret.key"));
+    CHECK(o.result && strstr(o.result, "1 secret file skipped"));
+    tool_outcome_free(&o);
+
+    // 2. Loading project image attaches out->images
+    vi_asked = 0;
+    tool_run("view_image", "{\"path\":\"scan_noext\"}", &env, &o);
+    CHECK(!o.failed && vi_asked == 0 && o.n_images == 1 && o.images);
+    CHECK(o.images && o.images[0].data_url && !strncmp(o.images[0].data_url, "data:image/png;base64,", 22));
+    // Verify role="tool" multimodal JSON serialization
+    settings st = {0};
+    chat_message tm = {.role = "tool", .content = o.result, .tool_call_id = "call_1", .images = o.images, .n_images = o.n_images};
+    char *tj = agent_chat_json(&st, "sluice", NULL, &tm, 1, NULL, 16);
+    if (CHECK(tj)) {
+        yyjson_doc *d = yyjson_read(tj, strlen(tj), 0);
+        yyjson_val *msg = yyjson_arr_get_first(yyjson_obj_get(yyjson_doc_get_root(d), "messages"));
+        CHECK(yyjson_equals_str(yyjson_obj_get(msg, "role"), "tool"));
+        CHECK(yyjson_equals_str(yyjson_obj_get(msg, "tool_call_id"), "call_1"));
+        yyjson_val *c = yyjson_obj_get(msg, "content");
+        CHECK(yyjson_is_arr(c) && yyjson_arr_size(c) == 2);
+        CHECK(yyjson_equals_str(yyjson_obj_get(yyjson_arr_get(c, 1), "type"), "image_url"));
+        yyjson_doc_free(d);
+        free(tj);
+    }
+    tool_outcome_free(&o);
+
+    // 3. Loading TIFF image works
+    tool_run("view_image", "{\"path\":\"doc.tiff\"}", &env, &o);
+    CHECK(!o.failed && o.n_images == 1 && o.images && !strncmp(o.images[0].data_url, "data:image/tiff;base64,", 23));
+    tool_outcome_free(&o);
+
+    // 4. Secret file refused unconditionally without asking
+    vi_asked = 0;
+    tool_run("view_image", "{\"path\":\"secret.key\"}", &env, &o);
+    CHECK(o.failed && vi_asked == 0 && o.result && strstr(o.result, "secret"));
+    tool_outcome_free(&o);
+
+    // 5. Outside-project file asks and ANSWER_FOLDER grants the folder for the session
+    char args[1024];
+    snprintf(args, sizeof args, "{\"path\":\"%s/pic.png\"}", outdir);
+    vi_asked = 0;
+    vi_reply = ANSWER_NO;
+    tool_run("view_image", args, &env, &o);
+    CHECK(o.failed && vi_asked == 1 && vi_last_hidden == 0 && o.n_images == 0);
+    tool_outcome_free(&o);
+
+    vi_asked = 0;
+    vi_reply = ANSWER_FOLDER;
+    tool_run("view_image", args, &env, &o);
+    CHECK(!o.failed && vi_asked == 1 && o.n_images == 1 && grants.n == 1);
+    tool_outcome_free(&o);
+
+    // Second file in same granted outside folder runs without asking
+    snprintf(args, sizeof args, "{\"path\":\"%s/pic2.tiff\"}", outdir);
+    vi_asked = 0;
+    tool_run("view_image", args, &env, &o);
+    CHECK(!o.failed && vi_asked == 0 && o.n_images == 1);
+    tool_outcome_free(&o);
+
+    // 6. paths array (> 4 refused; 2 valid loaded)
+    tool_run("view_image", "{\"paths\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}", &env, &o);
+    CHECK(o.failed && o.result && strstr(o.result, "at most 4"));
+    tool_outcome_free(&o);
+
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"paths\":[\"pic.png\",\"pic2.tiff\"]}", outdir);
+    vi_asked = 0;
+    tool_run("view_image", args, &env, &o);
+    CHECK(!o.failed && vi_asked == 0 && o.n_images == 2);
+    tool_outcome_free(&o);
+
+    // 7. read_file on binary image appends view_image hint
+    tool_run("read_file", "{\"path\":\"scan_noext\"}", &env, &o);
+    CHECK(o.failed && o.result && strstr(o.result, "image/png") && strstr(o.result, "view_image"));
+    tool_outcome_free(&o);
+
+    // 8. agent_tools_json includes view_image
+    char *tjson = agent_tools_json();
+    CHECK(tjson && strstr(tjson, "\"view_image\""));
+    free(tjson);
+
+    for (size_t i = 0; i < grants.n; i++) free(grants.g[i].folder);
+    if (system(rmcmd)) {}
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     test_sse();
@@ -1134,6 +1286,7 @@ int main(int argc, char **argv) {
     test_urls();
     test_request(argv[1], argv[2]);
     test_images(argv[2]);
+    test_view_image(argv[2]);
     test_prompt(argv[1], argv[2]);
     test_session(argv[2]);
     test_history(argv[2]);
