@@ -19,6 +19,8 @@ enum {
     PK_RENDER_TOKENS, PK_EFFORT_LINE, PK_EFFORTS, PK_EFFORT_OFF, PK_EFFORT, PK_SYSTEM_SEPARATE, PK_TOOL_RESPONSE_SEPARATE,
     // Generic chat and JSON tool-call keys (docs/dev/profiles.md, docs/dev/tools-calling.md)
     PK_BOS, PK_SYSTEM_FIRST, PK_TOOL_FORMAT, PK_TOOL_ARGS_OPEN, PK_TOOL_ITEM_SEP, PK_TOOL_RESPONSE_SUFFIX,
+    // Vision placeholder tokens (optional; qwen4exp)
+    PK_VISION_START, PK_VISION_END, PK_IMAGE_PAD,
     PK_N
 };
 

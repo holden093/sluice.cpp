@@ -44,3 +44,7 @@ const float *gpu_row_logits(const gpu *g, int row);
 // Attaches (or clears when ls is NULL or inactive) runtime LoRA adapters on the GPU backend.
 void gpu_lora_attach(gpu *g, const struct lora_set *ls);
 
+// Zero-copy import/release of a page-aligned host mmap buffer (returns 1 if imported, 0 otherwise).
+int gpu_import_region(void *ptr, size_t bytes);
+void gpu_release_region(void *ptr);
+

@@ -14,6 +14,9 @@ chat.system_suffix = <|im_end|>\n
 chat.assistant_suffix = <|im_end|>\n
 chat.think_close = </think>
 chat.system_separate = on
+chat.vision_start = <|vision_start|>
+chat.vision_end = <|vision_end|>
+chat.image_pad = <|image_pad|>
 
 # --- reasoning effort: four levels. `off` is the same as think = off; the others are told to the model in the system turn. The default is high.
 chat.effort_line = Reasoning effort is set to {effort}.

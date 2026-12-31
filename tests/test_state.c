@@ -299,11 +299,103 @@ static void test_repeat(const char *dir, const char *what, int kind, const int *
     free_ref(&b);
 }
 
+static void test_imrope_and_ext_emb(const char *dir) {
+    // 1. Exact IMRoPE math check for Qwen4 sections [11, 11, 10, 0], n_rot = 64.
+    model dummy = {0};
+    dummy.n_rot = 64;
+    dummy.freq_base = 10000000.0f;
+    dummy.rope_sections[0] = 11;
+    dummy.rope_sections[1] = 11;
+    dummy.rope_sections[2] = 10;
+    dummy.rope_sections[3] = 0;
+
+    float plain[64], mrope[64], ref[64];
+    model_rope_table(&dummy, 17, plain);
+    model_rope_table_mrope(&dummy, 17, 17, 17, mrope);
+    assert(memcmp(plain, mrope, sizeof plain) == 0); // bit-identical for text positions
+
+    // Exact ops.cpp:6387-6412 interleaved formula for (pos_t=10, pos_h=13, pos_w=17)
+    const float theta_scale = powf(dummy.freq_base, -2.0f / (float)dummy.n_rot);
+    float tt = 10.0f, th = 13.0f, tw = 17.0f;
+    for (int i = 0; i < 32; i++) {
+        float theta = tt;
+        if (i % 3 == 1 && i < 3 * 11) theta = th;
+        else if (i % 3 == 2 && i < 3 * 10) theta = tw;
+        else if (i % 3 == 0 && i < 3 * 11) theta = tt;
+        ref[2 * i] = cosf(theta);
+        ref[2 * i + 1] = sinf(theta);
+        tt *= theta_scale;
+        th *= theta_scale;
+        tw *= theta_scale;
+    }
+    model_rope_table_mrope(&dummy, 10, 13, 17, mrope);
+    assert(memcmp(ref, mrope, sizeof ref) == 0);
+
+    // Zero sections fall back bit-identically to model_rope_table(pos_t)
+    memset(dummy.rope_sections, 0, sizeof dummy.rope_sections);
+    model_rope_table(&dummy, 10, plain);
+    model_rope_table_mrope(&dummy, 10, 13, 17, mrope);
+    assert(memcmp(plain, mrope, sizeof plain) == 0);
+
+    // 2. model_decode_rows_emb + rope_pos tracking + state save/load + rollback
+    char path[512];
+    snprintf(path, sizeof path, "%s/imrope_ext.gguf", dir);
+    cfg c = mixed();
+    write_model(path, &c);
+    model *m = load_with(path, 0);
+    const int D = model_n_embd(m), V = model_n_vocab(m);
+    const int prefix[3] = {1, 2, 3};
+    const int img_tok = 40;
+    const int img_ids[6] = {img_tok, img_tok, img_tok, img_tok, img_tok, img_tok};
+    const int pos3[6 * 3] = {
+        3, 3, 3,  3, 3, 4,  3, 3, 5,
+        3, 4, 3,  3, 4, 4,  3, 4, 5,
+    };
+    float *emb = xmalloc((size_t)6 * (size_t)D * sizeof(float));
+    for (int i = 0; i < 6 * D; i++) emb[i] = 0.25f * sinf((float)i * 0.13f);
+    model_ext_emb ext = {.data = emb, .n_rows = 6, .img_tok = img_tok};
+
+    float *lg_noext = xaligned((size_t)V * sizeof(float));
+    float *lg_ext = xaligned((size_t)V * sizeof(float));
+    model_decode(m, prefix, 3, lg_noext);
+    assert(model_n_past(m) == 3 && model_rope_pos(m) == 3);
+    model_decode_rows_emb(m, img_ids, NULL, NULL, 6, 1, 0);
+    model_row_logits(m, 0, lg_noext);
+    assert(model_n_past(m) == 9 && model_rope_pos(m) == 9);
+
+    model_reset(m);
+    assert(model_n_past(m) == 0 && model_rope_pos(m) == 0);
+    model_decode(m, prefix, 3, lg_ext);
+    model_decode_rows_emb(m, img_ids, &ext, pos3, 6, 1, 0);
+    model_row_logits(m, 0, lg_ext);
+    assert(model_n_past(m) == 9 && model_rope_pos(m) == 6); // 3 + max(2, 3) == 6
+    assert(memcmp(lg_noext, lg_ext, (size_t)V * sizeof(float)) != 0);
+
+    model_state *s_img = model_state_new(m);
+    model_state_save(m, s_img);
+    const int tail[2] = {5, 7};
+    model_decode_rows_emb(m, tail, NULL, NULL, 2, 1, 2);
+    assert(model_n_past(m) == 11 && model_rope_pos(m) == 8);
+    model_rollback(m, 1);
+    assert(model_n_past(m) == 10 && model_rope_pos(m) == 7);
+    assert(model_state_load(m, s_img) == 1);
+    assert(model_n_past(m) == 9 && model_rope_pos(m) == 6);
+
+    model_state_free(s_img);
+    free(lg_ext);
+    free(lg_noext);
+    free(emb);
+    model_free(m);
+    free_ref(&c);
+    printf("state: IMRoPE formula, ext_emb injection, and rope_pos save/load/rollback pass\n");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) die("usage: test_state WORKDIR");
     mkdir(argv[1], 0777);
     test_layouts(argv[1]);
     test_mtp(argv[1]);
+    test_imrope_and_ext_emb(argv[1]);
     const int one[1] = {9}, three[3] = {5, 3, 1}, four[4] = {6, 4, 1, 1};
     test_repeat(argv[1], "a Gated DeltaNet layer visited twice, 1 batch", ARCH_KIND_GDN, one, 1, 21);
     test_repeat(argv[1], "a Gated DeltaNet layer visited twice, 3 batches", ARCH_KIND_GDN, three, 3, 22);

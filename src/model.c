@@ -512,6 +512,8 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
         m->h_width = m->n_embd;
     }
     if (m->hc) {
+        memcpy(m->rope_sections, ap.q4.rope_sections, sizeof m->rope_sections);
+        m->ple_image = ap.q4.ple_image;
         m->ple_conv_kernel = ap.q4.ple_conv;
         m->ple_row = ap.q4.ple_row;
         m->ple_hist_len = (ap.q4.ple_conv - 1) * ap.q4.ple_ngram;
@@ -859,6 +861,7 @@ model *model_load(const char *path, const gguf *g, const model_params *p) {
 
     if (m->n_rot > 0) m->rope_table = xaligned((size_t)m->n_rot * sizeof(float));
     m->kv_tokens = xmalloc((size_t)p->n_ctx * sizeof(int));
+    if (m->hc) m->kv_rope_pos3 = xcalloc((size_t)p->n_ctx * 3, sizeof(int));
     m->attn_scores = xcalloc((size_t)p->n_threads, sizeof *m->attn_scores);
     for (int i = 0; i < p->n_threads; i++) m->attn_scores[i] = xaligned((size_t)p->n_ctx * (size_t)attn_group_padded(m) * sizeof(float));
     m->draft_max = p->draft_max;
@@ -911,6 +914,7 @@ void model_free(model *m) {
     free(m->head_used);
     free(m->rope_table);
     free(m->kv_tokens);
+    free(m->kv_rope_pos3);
     if (m->draft) m->draft->free(m);
     free_snapshots(m);
     for (int il = 0; il < m->n_load; il++) {
@@ -932,6 +936,7 @@ void model_free(model *m) {
 
 int model_n_vocab(const model *m) { return m->n_vocab; }
 int model_n_past(const model *m) { return m->n_past; }
+int model_rope_pos(const model *m) { return m->rope_pos; }
 int model_n_threads(const model *m) { return m->n_threads; }
 int model_n_ctx(const model *m) { return m->n_ctx; }
 int model_n_embd(const model *m) { return m->n_embd; }
@@ -1069,6 +1074,7 @@ void model_reset(model *m) {
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->recurrent) state_ops_for(m->slots[i].kind)->reset(m, &m->slots[i]);
     if (m->arch->extra) m->arch->extra->reset(m);
     m->n_past = 0;
+    m->rope_pos = 0;
     m->n_kept = 0;
     if (m->draft) m->draft->reset(m);
 }
@@ -1533,6 +1539,7 @@ void model_rollback(model *m, int n) {
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->recurrent) state_ops_for(m->slots[i].kind)->restore(m, &m->slots[i], n);
     if (m->arch->extra) m->arch->extra->restore(m, n);
     m->n_past -= n;
+    m->rope_pos -= n;
     if (m->draft) m->draft->rollback(m);
     m->n_kv_valid = m->n_past;
     m->n_kept = 0;
@@ -1541,6 +1548,7 @@ void model_rollback(model *m, int n) {
 
 struct model_state {
     int n_past;
+    int rope_pos;
     int *tokens;
     char *data;      // per recurrent layer, in layer order: conv, then dn
     size_t bytes;
@@ -1562,6 +1570,7 @@ void model_state_free(model_state *s) {
 
 void model_state_save(const model *m, model_state *s) {
     s->n_past = m->n_past;
+    s->rope_pos = m->rope_pos;
     memcpy(s->tokens, m->kv_tokens, (size_t)m->n_past * sizeof(int));
     char *p = s->data;
     for (int i = 0; i < m->n_slots; i++) { // the recurrent slots in slot order, each as its kind saves it
@@ -1582,6 +1591,7 @@ void *model_state_data(const model_state *s, size_t *bytes) {
 
 void model_state_set_position(const model *m, model_state *s, int pos) {
     s->n_past = pos;
+    s->rope_pos = pos;
     memcpy(s->tokens, m->kv_tokens, (size_t)pos * sizeof(int));
 }
 
@@ -1644,6 +1654,7 @@ int model_state_load(model *m, const model_state *s) {
     if (m->arch->extra) { m->arch->extra->load(m, p); p += m->arch->extra->state_bytes(m); }
     if (m->draft) m->draft->state_load(m, p, s->n_past);
     m->n_past = s->n_past;
+    m->rope_pos = s->rope_pos;
     m->n_kept = 0;
     m->n_h = 0;
     return 1;
@@ -1656,6 +1667,7 @@ void model_bench_fill_context(model *m, int n_cells) {
         if (m->slots[i].kind >= 0 && state_ops_for(m->slots[i].kind)->cell_fill) state_ops_for(m->slots[i].kind)->cell_fill(m, &m->slots[i], m->n_past, n_cells);
     for (int r = m->n_past; r < n_cells; r++) m->kv_tokens[r] = m->kv_tokens[r % m->n_past];
     m->n_past = n_cells;
+    m->rope_pos = n_cells;
     if (m->draft) m->draft->fill(m, n_cells);
     m->n_kv_valid = n_cells;
     m->n_kept = 0;
@@ -1956,6 +1968,33 @@ void model_rope_table(const model *m, int pos, float *out) {
     }
 }
 
+void model_rope_table_mrope(const model *m, int pos_t, int pos_h, int pos_w, float *out) {
+    const int s0 = m->rope_sections[0], s1 = m->rope_sections[1], s2 = m->rope_sections[2];
+    if (((s0 | s1 | s2 | m->rope_sections[3]) == 0) || (pos_t == pos_h && pos_h == pos_w)) {
+        model_rope_table(m, pos_t, out);
+        return;
+    }
+    const int half = m->n_rot / 2;
+    const int sect_dims = s0 + s1 + s2 + m->rope_sections[3];
+    const float theta_scale = powf(m->freq_base, -2.0f / (float)m->n_rot);
+    float theta_t = (float)pos_t;
+    float theta_h = (float)pos_h;
+    float theta_w = (float)pos_w;
+    for (int i = 0; i < half; i++) {
+        const int sector = sect_dims > 0 ? (i % sect_dims) : i;
+        float theta = theta_t;
+        if (sector % 3 == 1 && sector < 3 * s1) theta = theta_h;
+        else if (sector % 3 == 2 && sector < 3 * s2) theta = theta_w;
+        else if (sector % 3 == 0 && sector < 3 * s0) theta = theta_t;
+        else theta = theta_t;
+        out[2 * i] = cosf(theta);
+        out[2 * i + 1] = sinf(theta);
+        theta_t *= theta_scale;
+        theta_h *= theta_scale;
+        theta_w *= theta_scale;
+    }
+}
+
 static void rope_prepare(const model *m, int pos) { model_rope_table(m, pos, m->rope_table); }
 
 static void rope_apply(const model *m, float *head) {
@@ -2193,7 +2232,14 @@ static void attn_full(model *m, layer *l, slot_state *st, const float *x, int n,
     float *gate = arena_alloc(m, (size_t)n * (size_t)H * (size_t)D * 4);
     for (int t = 0; t < n; t++) {
         const float *full = qfull + (size_t)t * (size_t)H * (size_t)D * 2;
-        rope_prepare(m, pos0 + t);
+        if (m->mrope_pos3) {
+            const int *rp = m->mrope_pos3 + (size_t)t * 3;
+            model_rope_table_mrope(m, rp[0], rp[1], rp[2], m->rope_table);
+        } else if (m->rope_pos != m->n_past) {
+            rope_prepare(m, m->rope_pos + t);
+        } else {
+            rope_prepare(m, pos0 + t);
+        }
         for (int h = 0; h < H; h++) {
             float *qh = q + ((size_t)t * (size_t)H + (size_t)h) * (size_t)D;
             const float *qs = full + (size_t)h * (size_t)D * 2;
@@ -2626,12 +2672,37 @@ void model_read_embed_row(const model *m, int tok, float *out) {
     quant_decode_row(m->embd_type, row_buf, out, m->n_embd);
 }
 
+int model_gpu_import_region(const model *m, void *ptr, size_t bytes) {
+    if (!m || !m->gpu || !ptr || bytes == 0) return 0;
+    return gpu_import_region(ptr, bytes);
+}
+
+void model_gpu_release_region(const model *m, void *ptr) {
+    if (!m || !m->gpu || !ptr) return;
+    gpu_release_region(ptr);
+}
+
 static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep);
 
 static int assert_no_import(void) {
     static int on = -1;
     if (on < 0) on = getenv("SLUICE_TEST_ASSERT_NO_IMPORT") != NULL;
     return on;
+}
+
+void model_decode_rows_emb(model *m, const int *tokens, const model_ext_emb *ext,
+                           const int *mrope_pos3, int n, int n_output, int n_keep) {
+    m->ext_emb = (ext && ext->data && ext->n_rows > 0) ? ext->data : NULL;
+    m->ext_n = m->ext_emb ? ext->n_rows : 0;
+    m->ext_row_off = m->ext_emb ? ext->row_offset : 0;
+    m->ext_tok = m->ext_emb ? ext->img_tok : 0;
+    m->mrope_pos3 = mrope_pos3;
+    model_decode_rows(m, tokens, n, n_output, n_keep);
+    m->ext_emb = NULL;
+    m->ext_n = 0;
+    m->ext_row_off = 0;
+    m->ext_tok = 0;
+    m->mrope_pos3 = NULL;
 }
 
 void model_decode_rows(model *m, const int *tokens, int n, int n_output, int n_keep) {
@@ -2697,15 +2768,44 @@ static void decode_rows(model *m, const int *tokens, int n, int n_output, int n_
     double t_stage = now_sec();
     m->arena_used = 0;
     float *cur = arena_alloc(m, (size_t)n * (size_t)D * 4);
+    int ext_idx = m->ext_emb ? m->ext_row_off : 0;
     for (int t = 0; t < n; t++) {
         m->kv_tokens[pos0 + t] = tokens[t];
-        model_read_embed_row(m, tokens[t], cur + (size_t)t * (size_t)D);
+        if (m->kv_rope_pos3) {
+            int *dst = m->kv_rope_pos3 + (size_t)(pos0 + t) * 3;
+            if (m->mrope_pos3) {
+                dst[0] = m->mrope_pos3[(size_t)t * 3 + 0];
+                dst[1] = m->mrope_pos3[(size_t)t * 3 + 1];
+                dst[2] = m->mrope_pos3[(size_t)t * 3 + 2];
+            } else {
+                dst[0] = dst[1] = dst[2] = m->rope_pos + t;
+            }
+        }
+        if (m->ext_emb && tokens[t] == m->ext_tok) {
+            if (ext_idx >= m->ext_n) die("ext_emb exhausted at token %d (row %d of %d)", t, ext_idx, m->ext_n);
+            memcpy(cur + (size_t)t * (size_t)D, m->ext_emb + (size_t)ext_idx * (size_t)D, (size_t)D * sizeof(float));
+            ext_idx++;
+        } else {
+            model_read_embed_row(m, tokens[t], cur + (size_t)t * (size_t)D);
+        }
     }
     m->t.embed += now_sec() - t_stage;
 
     if (!m->arch->forward) die("architecture %s has no forward pass", m->arch->name);
     m->h = m->arch->forward(m, cur, n, n_output, n_keep, pos0);
     m->n_h = n_output;
+    if (m->mrope_pos3) {
+        int next_rp = m->rope_pos;
+        for (int t = 0; t < n; t++) {
+            const int *rp = m->mrope_pos3 + (size_t)t * 3;
+            if (rp[0] + 1 > next_rp) next_rp = rp[0] + 1;
+            if (rp[1] + 1 > next_rp) next_rp = rp[1] + 1;
+            if (rp[2] + 1 > next_rp) next_rp = rp[2] + 1;
+        }
+        m->rope_pos = next_rp;
+    } else {
+        m->rope_pos += n;
+    }
     m->n_past += n;
     m->n_kv_valid = m->n_past;
 }

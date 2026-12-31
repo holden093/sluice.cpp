@@ -169,6 +169,9 @@ Entries under `families.<family>.files` default their folder (`model`) to `<fami
 | `min_p` | `--min-p` | Min-p threshold (`0` disables). |
 | `presence_penalty` | `--presence-penalty` | Presence penalty subtracted from recent generated tokens. |
 | `ngram_table` | `--ngram-table` | Path to standalone `BF16` n-gram table (`~` expanded). |
+| `mmproj` | `--mmproj` | Path to paired vision projector (`mmproj`) GGUF file (`~` expanded). |
+| `vision_device` | `--vision-device` | Vision encoder device: `"auto"`, `"npu"`, or `"cpu"`. |
+| `vision_cache_dir` | `--vision-cache-dir` | Optional directory for cached compiled vision graphs (`~` expanded). |
 | `lora` | `--lora` | String `PATH[:SCALE]` or array of strings. |
 | `steer` | `--steer` | Path to activation steering vector (`GGUF` or raw `SLVS`). |
 | `steer_scale` | `--steer-scale` | Default steering strength. |

@@ -71,6 +71,9 @@ static const key_def keys[PK_N] = {
     [PK_TOOL_ARGS_OPEN] = {"tool.args_open", K_STR},
     [PK_TOOL_ITEM_SEP] = {"tool.item_sep", K_STR},
     [PK_TOOL_RESPONSE_SUFFIX] = {"tool.response_suffix", K_STR, 0, 0, "on|off"},
+    [PK_VISION_START] = {"chat.vision_start", K_STR},
+    [PK_VISION_END] = {"chat.vision_end", K_STR},
+    [PK_IMAGE_PAD] = {"chat.image_pad", K_STR},
 };
 
 const char *profile_key_name(int key) { return keys[key].name; }

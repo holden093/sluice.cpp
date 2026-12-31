@@ -882,7 +882,16 @@ void q4_idx_rope_rows(gpu *g, int b0, int b1) {
     model *m = g->m;
     const int C = m->idx_compress;
     if (b1 > m->n_ctx / C + 2 || b1 - b0 < 0) die("gpu: %d pooled blocks do not fit the rope rows", b1 - b0);
-    for (int b = b0; b < b1; b++) model_rope_table(m, b * C, g->a.idxrope + (size_t)(b - b0) * (size_t)m->n_rot);
+    for (int b = b0; b < b1; b++) {
+        const int cell = b * C;
+        float *dst = g->a.idxrope + (size_t)(b - b0) * (size_t)m->n_rot;
+        if (m->kv_rope_pos3 && (m->mrope_pos3 || m->rope_pos != m->n_past)) {
+            const int *rp = m->kv_rope_pos3 + (size_t)cell * 3;
+            model_rope_table_mrope(m, rp[0], rp[1], rp[2], dst);
+        } else {
+            model_rope_table(m, cell, dst);
+        }
+    }
     g->idx_b0 = b0;
     g->idx_b1 = b1;
 }
@@ -1193,23 +1202,58 @@ void q4_run(model *m, const int *tokens, int n, int n_output, int pos0, gpu_q4_t
     g->q4_idx0 = m->t.idx;
     sk_wait(); // nothing of an earlier batch is pending; the CPU writes the residual next
     if (g->slow_diag && n >= Q4_TIMING_MIN) { g->diag_t0 = now_sec(); memset(g->diag_enq, 0, sizeof g->diag_enq); memset(g->diag_done, 0, sizeof g->diag_done); g->diag_enq_end = 0; }
-    q4_idx_rope_prepare(g, n, pos0); // the indexer's pooling kernels read these rope rows; no kernel runs now, so the host may write them
     for (int t = 0; t < n; t++) {
         m->kv_tokens[pos0 + t] = tokens[t];
-        model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
+        if (m->kv_rope_pos3) {
+            int *dst = m->kv_rope_pos3 + (size_t)(pos0 + t) * 3;
+            if (m->mrope_pos3) {
+                dst[0] = m->mrope_pos3[(size_t)t * 3 + 0];
+                dst[1] = m->mrope_pos3[(size_t)t * 3 + 1];
+                dst[2] = m->mrope_pos3[(size_t)t * 3 + 2];
+            } else {
+                dst[0] = dst[1] = dst[2] = m->rope_pos + t;
+            }
+        }
+    }
+    q4_idx_rope_prepare(g, n, pos0); // the indexer's pooling kernels read these rope rows; no kernel runs now, so the host may write them
+    for (int t = 0; t < n; t++) {
+        if (m->mrope_pos3) {
+            const int *rp = m->mrope_pos3 + (size_t)t * 3;
+            model_rope_table_mrope(m, rp[0], rp[1], rp[2], a->rope + (size_t)t * (size_t)m->n_rot);
+        } else if (m->rope_pos != m->n_past) {
+            model_rope_table(m, m->rope_pos + t, a->rope + (size_t)t * (size_t)m->n_rot);
+        } else {
+            model_rope_table(m, pos0 + t, a->rope + (size_t)t * (size_t)m->n_rot);
+        }
     }
     q4_prefetch_setup(g, n, n_output);
     if (q4_ple_on_gpu(m)) { // the n-gram rows on the E-cores while the embedding and layer 0 run, or (N1) taken from the read-ahead that ran during the batch before
         float *rows = model_q4_ple_pre_batch(m, tokens, n, pos0, a->pemb, a->pemb2);
         if (rows == a->pemb2) std::swap(a->pemb, a->pemb2); // the kernels of q4_ple_gpu read a->pemb; the next ahead job writes a->pemb2
     }
-    // the embedding rows (CPU decode, as the decode loop does), repeated on the streams
-    if (gguf_is_xe2(m->embd_type))
-        for (int t = 0; t < n; t++) model_read_embed_row(m, tokens[t], a->cur + (size_t)t * (size_t)D);
-    else
-        gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
-    for (int t = 0; t < n; t++)
-        for (int s = 0; s < hc; s++) memcpy(a->res + (size_t)t * row + (size_t)s * (size_t)D, a->cur + (size_t)t * (size_t)D, (size_t)D * sizeof(float));
+    // the embedding rows (CPU decode or direct copy from imported mmap ext_emb), repeated on the streams
+    if (m->ext_emb && m->ext_n > 0) {
+        int ext_idx = m->ext_row_off;
+        for (int t = 0; t < n; t++) {
+            const float *src;
+            if (tokens[t] == m->ext_tok) {
+                if (ext_idx >= m->ext_n) die("gpu: ext_emb exhausted at token %d (row %d of %d)", t, ext_idx, m->ext_n);
+                src = m->ext_emb + (size_t)ext_idx * (size_t)D;
+                ext_idx++;
+            } else {
+                model_read_embed_row(m, tokens[t], a->cur + (size_t)t * (size_t)D);
+                src = a->cur + (size_t)t * (size_t)D;
+            }
+            for (int s = 0; s < hc; s++) memcpy(a->res + (size_t)t * row + (size_t)s * (size_t)D, src, (size_t)D * sizeof(float));
+        }
+    } else {
+        if (gguf_is_xe2(m->embd_type))
+            for (int t = 0; t < n; t++) model_read_embed_row(m, tokens[t], a->cur + (size_t)t * (size_t)D);
+        else
+            gpu_sycl_embed(m->embd_type, m->embd_fd, m->embd_off, m->embd_row, tokens, n, D, a->cur);
+        for (int t = 0; t < n; t++)
+            for (int s = 0; s < hc; s++) memcpy(a->res + (size_t)t * row + (size_t)s * (size_t)D, a->cur + (size_t)t * (size_t)D, (size_t)D * sizeof(float));
+    }
     q4_prof_mark(g, "batch_setup");
     int normed = 0; // 0 not normed, 1 normed in a->xn, 2 normed in a->res + a->hc_sc
     for (int si = 0; si < m->n_sched; si++) {
@@ -1307,6 +1351,7 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
     q4_prof_small_end(g, n);
     q4_diag_end(g, n);
     m->n_past = pos0 + n;
+    m->rope_pos = pos0 + n;
     m->n_kv_valid = m->n_past;
     return 0;
 }
@@ -1341,6 +1386,18 @@ void q4_decode(model *m, const int *tokens, int n, int n_output) {
     m->n_h = n_output;
     // the draft head reads the streams before the head mixer (model_row_h: m->hid, h_width = hc * D wide): the residual of the output rows, which the GPU left in a->res (valid until the next decode)
     m->hid = a->res + (size_t)(n - n_output) * (size_t)m->hc * (size_t)D;
+    if (m->mrope_pos3) {
+        int next_rp = m->rope_pos;
+        for (int t = 0; t < n; t++) {
+            const int *rp = m->mrope_pos3 + (size_t)t * 3;
+            if (rp[0] + 1 > next_rp) next_rp = rp[0] + 1;
+            if (rp[1] + 1 > next_rp) next_rp = rp[1] + 1;
+            if (rp[2] + 1 > next_rp) next_rp = rp[2] + 1;
+        }
+        m->rope_pos = next_rp;
+    } else {
+        m->rope_pos += n;
+    }
     m->n_past = pos0 + n;
     m->n_kv_valid = m->n_past;
     m->t.gpu += now_sec() - t0;
@@ -1915,6 +1972,16 @@ int gpu_nc_mtp(model *m, const int *tokens, const float *h_in, int n, float *h_o
     }
     return 0;
 }
+int gpu_import_region(void *ptr, size_t bytes) {
+    if (!ptr || bytes == 0) return 0;
+    return sy_import_region(ptr, bytes) > 0 ? 1 : 0;
+}
+
+void gpu_release_region(void *ptr) {
+    if (!ptr) return;
+    sy_release_region(ptr);
+}
+
 // A sycl::exception from any submit or wait of the decode ends the run with one error naming the kernel and the memory state (sycl_guard.h).
 void gpu_decode_rows(model *m, const int *tokens, int n, int n_output) {
     try {

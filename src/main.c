@@ -10,6 +10,7 @@
 #include "gpu.h"
 #include "lora.h"
 #include "mem_gov.h"
+#include "mmproj.h"
 #include "model.h"
 #include "profile.h"
 #include "prompt_cache.h"
@@ -32,6 +33,9 @@ typedef struct {
     int effort_given;
     const char *model, *prompt, *prompt_file, *tokens_file, *dump_tokens, *dump_logits, *dump_layers, *dump_experts, *prompt_cache_path, *counts_path, *dump_mtp, *dump_attn, *dump_kv;
     const char *ngram_table;
+    const char *mmproj, *vision_device, *vision_cache_dir;
+    const char **images;
+    int n_images;
     const char *cpus;
     int cpu_list[POOL_MAX_CPUS], n_cpus, no_pin, no_pin_given;
     lora_spec *lora_specs;
@@ -41,6 +45,7 @@ typedef struct {
     int draft_cost, draft_cost_given;
     int chat, n_predict, n_ctx, n_ubatch, n_threads, top_k, think, stats, ignore_eos, warm_tokens, fill_context, draft_max, dump_attn_from, gpu;
     int ctx_given, batch_given, threads_given, cpus_given, device_given, draft_model_given, ngram_table_given;
+    int mmproj_given, vision_device_given, vision_cache_dir_given;
     size_t cache_mib, preload_mib;
     double mem_target_gib; // -1: not given (off for one-shot runs)
     int mem_target_given;
@@ -93,6 +98,10 @@ static void usage(void) {
         "  --mem-target-gib F  keep the whole process near this size, shrinking the expert cache as needed (0 = off)\n"
         "  --idle-floor-mib N  lower bound for the expert cache under memory governor pressure\n"
         "  --ngram-table FILE  models with an n-gram table: read the table from FILE instead of the model's own part file\n"
+        "  --mmproj FILE       vision projector GGUF file (enables --image)\n"
+        "  --vision-device D   vision encoder device: auto, npu, or cpu (default auto)\n"
+        "  --vision-cache-dir DIR  optional directory for cached compiled vision graphs\n"
+        "  --image FILE        input image file to encode and prepend to prompt (repeatable)\n"
         "  --steer FILE        activation steering vector (GGUF control vector or raw SLVS f32)\n"
         "  --steer-scale F     steering strength (default 0: strict no-op)\n"
         "  --steer-mode M      add or project (default add)\n"
@@ -175,6 +184,22 @@ static args parse_args(int argc, char **argv) {
             a.idle_floor_given = 1;
         }
         else if (!strcmp(s, "--ngram-table")) { a.ngram_table = VAL(); a.ngram_table_given = 1; }
+        else if (!strcmp(s, "--mmproj")) { a.mmproj = VAL(); a.mmproj_given = 1; }
+        else if (!strcmp(s, "--vision-device")) {
+            const char *v = VAL();
+            if (strcmp(v, "auto") && strcmp(v, "npu") && strcmp(v, "cpu"))
+                die("--vision-device takes auto, npu, or cpu, not '%s'", v);
+            a.vision_device = v;
+            a.vision_device_given = 1;
+        }
+        else if (!strcmp(s, "--vision-cache-dir")) { a.vision_cache_dir = VAL(); a.vision_cache_dir_given = 1; }
+        else if (!strcmp(s, "--image")) {
+            const char *v = VAL();
+            const char **ni = realloc(a.images, (size_t)(a.n_images + 1) * sizeof *ni);
+            if (!ni) die("out of memory");
+            a.images = ni;
+            a.images[a.n_images++] = v;
+        }
         else if (!strcmp(s, "--steer")) { a.steer_path = VAL(); a.steer_given |= STEER_GIVEN_PATH; }
         else if (!strcmp(s, "--steer-scale")) {
             const char *v = VAL();
@@ -222,6 +247,9 @@ static args parse_args(int argc, char **argv) {
     if (a.prompt_cache_path && (a.warm_tokens || a.fill_context))
         die("--prompt-cache cannot be used with --warm-tokens or --bench-fill-context");
     if (a.preload_mib && !a.counts_path && !a.prompt_cache_path) die("--preload-mib needs --expert-counts or --prompt-cache");
+    if (a.n_images > 0 && a.tokens_file) die("--image cannot be used with --tokens");
+    if (a.n_images > 0 && a.fill_context) die("--image cannot be used with --bench-fill-context");
+    if (a.n_images > 0 && a.prompt_cache_path) die("--image cannot be used with --prompt-cache");
     return a;
 }
 
@@ -492,6 +520,11 @@ int main(int argc, char **argv) {
     if (!a.draft_model_given && es && es->has_draft_model) a.draft_model = es->draft_model;
     if (!a.draft_cost_given && es && es->has_draft_cost) a.draft_cost = es->draft_cost != 0.0;
     if (!a.ngram_table_given && es && es->has_ngram_table) a.ngram_table = es->ngram_table;
+    if (!a.mmproj_given && es && es->has_mmproj) a.mmproj = es->mmproj;
+    if (!a.vision_device_given && es && es->has_vision_device) a.vision_device = es->vision_device;
+    if (!a.vision_cache_dir_given && es && es->has_vision_cache_dir) a.vision_cache_dir = es->vision_cache_dir;
+    if (a.n_images > 0 && (!a.mmproj || !*a.mmproj))
+        die("--image requires --mmproj FILE (or mmproj in config.json)");
     if (!a.mem_target_given) {
         if (es && es->has_mem_target_gib) a.mem_target_gib = es->mem_target_gib;
         else if (srv && srv->has_mem_target_gib) a.mem_target_gib = srv->mem_target_gib;
@@ -515,6 +548,26 @@ int main(int argc, char **argv) {
     }
 
     double t0 = now_sec();
+    mmproj *mp_vis = NULL;
+    char mmproj_exp[4096], vcache_exp[4096];
+    if (a.mmproj && *a.mmproj && (a.n_images > 0 || a.mmproj_given)) {
+        const char *mm_path = a.mmproj;
+        if (dl_expand_tilde(mm_path, mmproj_exp, sizeof mmproj_exp) == 0) mm_path = mmproj_exp;
+        const char *vd = a.vision_device ? a.vision_device : "auto";
+        const char *vc = a.vision_cache_dir;
+        if (vc && dl_expand_tilde(vc, vcache_exp, sizeof vcache_exp) == 0) vc = vcache_exp;
+        mmproj_opts mopts = mmproj_opts_default();
+        if (!strcmp(vd, "auto")) mopts.device = MMPROJ_DEV_AUTO;
+        else if (!strcmp(vd, "npu")) mopts.device = MMPROJ_DEV_NPU;
+        else mopts.device = MMPROJ_DEV_CPU;
+        mopts.cache_dir = vc;
+        // CRITICAL: initialize Level Zero for NPU BEFORE SYCL probes/creates GPU context.
+        if (mopts.device != MMPROJ_DEV_CPU) mmproj_npu_preinit();
+        char merr[512];
+        mp_vis = mmproj_load(mm_path, &mopts, merr, sizeof merr);
+        if (!mp_vis) die("mmproj %s: %s", mm_path, merr);
+        fprintf(stderr, "sluice: mmproj %s (device %s)\n", mm_path, mmproj_device_name(mp_vis));
+    }
     gguf *first = gguf_open_first(a.model);
     gguf *g = engine_open_gguf(first, a.model, &a.ngram_table, a.ngram_table_given);
     {
@@ -553,6 +606,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "note: this model file has no MTP head: running without drafting\n");
         a.draft_max = 0;
     }
+    if (a.n_images > 0 && a.draft_max > 0) {
+        fprintf(stderr, "note: disabling MTP drafting for multimodal --image prompt\n");
+        a.draft_max = 0;
+    }
     a.cache_mib = (size_t)st.v[PK_CACHE_MIB].num;
     a.think = st.v[PK_THINK].num != 0;
     if (a.draft_max > MODEL_MAX_DRAFT)
@@ -564,7 +621,11 @@ int main(int argc, char **argv) {
 
     tokenizer *tk = engine_tokenizer_new(g, &st);
 
-    int *ids, n_ids;
+    int *ids = NULL, n_ids = 0;
+    int *mrope_pos3 = NULL;
+    mmproj_img_emb *img_embs = NULL;
+    int *img_owner = NULL;      // per token in ids: -1 for text, else index into img_embs
+    int img_pad_tok = -1;
     if (a.tokens_file) {
         ids = read_token_ids(a.tokens_file, &n_ids);
     } else {
@@ -572,6 +633,30 @@ int main(int argc, char **argv) {
         char *text;
         if (a.prompt_file) text = read_text(a.prompt_file, &len);
         else { text = xstrdup(a.prompt); len = strlen(text); }
+        if (a.n_images > 0) {
+            const char *vs = st.v[PK_VISION_START].str;
+            const char *ve = st.v[PK_VISION_END].str;
+            const char *ip = st.v[PK_IMAGE_PAD].str;
+            if (!vs || !ve || !ip)
+                die("model profile has no chat.vision_start / chat.vision_end / chat.image_pad keys");
+            const int tv = tokenizer_lookup(tk, vs), te = tokenizer_lookup(tk, ve);
+            img_pad_tok = tokenizer_lookup(tk, ip);
+            if (tv < 0 || te < 0 || img_pad_tok < 0)
+                die("tokenizer is missing vision special tokens (%s=%d, %s=%d, %s=%d)", vs, tv, ve, te, ip, img_pad_tok);
+            size_t ph_one = strlen(vs) + strlen(ip) + strlen(ve);
+            size_t ph_len = ph_one * (size_t)a.n_images;
+            char *pref = xmalloc(ph_len + len + 1);
+            size_t off = 0;
+            for (int k = 0; k < a.n_images; k++) {
+                memcpy(pref + off, vs, strlen(vs)); off += strlen(vs);
+                memcpy(pref + off, ip, strlen(ip)); off += strlen(ip);
+                memcpy(pref + off, ve, strlen(ve)); off += strlen(ve);
+            }
+            memcpy(pref + off, text, len + 1);
+            free(text);
+            text = pref;
+            len = off + len;
+        }
         if (a.chat) {
             char cerr[256];
             char *w = chat_render_prompt(&st, NULL, NULL, 1, text, cerr, sizeof cerr);
@@ -584,12 +669,78 @@ int main(int argc, char **argv) {
         free(text);
     }
 
+    if (a.n_images > 0) {
+        if (!mp_vis) die("internal: mmproj not loaded");
+        img_embs = xcalloc((size_t)a.n_images, sizeof *img_embs);
+        for (int k = 0; k < a.n_images; k++) {
+            char merr[512];
+            if (mmproj_encode_file(mp_vis, a.images[k], &img_embs[k], merr, sizeof merr) != 0)
+                die("encode image %s: %s", a.images[k], merr);
+            fprintf(stderr, "sluice: image[%d] %s: grid=%dx%d tokens=%d embd=%d dev=%s (pre=%.1fms enc=%.1fms merge=%.1fms total=%.1fms)\n",
+                    k, a.images[k], img_embs[k].grid_h, img_embs[k].grid_w, img_embs[k].n_tokens,
+                    img_embs[k].n_embd, img_embs[k].dev_used, img_embs[k].preproc_ms,
+                    img_embs[k].encode_ms, img_embs[k].merge_ms,
+                    img_embs[k].preproc_ms + img_embs[k].encode_ms + img_embs[k].merge_ms);
+        }
+        int total_n = 0, seen_img = 0;
+        for (int i = 0; i < n_ids; i++) {
+            if (ids[i] == img_pad_tok) {
+                if (seen_img >= a.n_images) die("prompt has more image placeholders than --image arguments");
+                total_n += img_embs[seen_img++].n_tokens;
+            } else {
+                total_n++;
+            }
+        }
+        if (seen_img != a.n_images)
+            die("expected %d image placeholder token(s) (id %d), found %d", a.n_images, img_pad_tok, seen_img);
+        int *exp_ids = xmalloc((size_t)total_n * sizeof(int));
+        mrope_pos3 = xmalloc((size_t)total_n * 3 * sizeof(int));
+        img_owner = xmalloc((size_t)total_n * sizeof(int));
+        int w = 0, rp = 0, cur_img = 0;
+        for (int i = 0; i < n_ids; i++) {
+            if (ids[i] == img_pad_tok) {
+                const mmproj_img_emb *e = &img_embs[cur_img];
+                for (int r = 0; r < e->grid_h; r++) {
+                    for (int c = 0; c < e->grid_w; c++) {
+                        exp_ids[w] = img_pad_tok;
+                        mrope_pos3[(size_t)w * 3 + 0] = rp;
+                        mrope_pos3[(size_t)w * 3 + 1] = rp + r;
+                        mrope_pos3[(size_t)w * 3 + 2] = rp + c;
+                        img_owner[w] = cur_img;
+                        w++;
+                    }
+                }
+                rp += e->grid_h > e->grid_w ? e->grid_h : e->grid_w;
+                cur_img++;
+            } else {
+                exp_ids[w] = ids[i];
+                mrope_pos3[(size_t)w * 3 + 0] = rp;
+                mrope_pos3[(size_t)w * 3 + 1] = rp;
+                mrope_pos3[(size_t)w * 3 + 2] = rp;
+                img_owner[w] = -1;
+                w++;
+                rp++;
+            }
+        }
+        free(ids);
+        ids = exp_ids;
+        n_ids = total_n;
+    }
+
     if (a.dump_tokens) {
         FILE *f = fopen(a.dump_tokens, "w");
         if (!f) die_errno("open %s", a.dump_tokens);
         for (int i = 0; i < n_ids; i++) fprintf(f, "%d\n", ids[i]);
         fclose(f);
         free(ids);
+        free(mrope_pos3);
+        free(img_owner);
+        if (img_embs) {
+            for (int k = 0; k < a.n_images; k++) mmproj_img_emb_free(&img_embs[k]);
+            free(img_embs);
+        }
+        mmproj_free(mp_vis);
+        free(a.images);
         tokenizer_free(tk);
         settings_free(&st);
         gguf_close(g);
@@ -686,6 +837,68 @@ int main(int argc, char **argv) {
     int n_reused = 0;
     if (pc) {
         n_reused = pc_decode_prompt(pc, ids, n_ids, a.n_ubatch, logits);
+    } else if (a.n_images > 0) {
+        for (int k = 0; k < a.n_images; k++) {
+            if (img_embs[k].n_embd != model_n_embd(m))
+                die("mmproj image[%d] embedding dim %d does not match model n_embd %d",
+                    k, img_embs[k].n_embd, model_n_embd(m));
+        }
+        int *img_imported = xcalloc((size_t)a.n_images, sizeof(int));
+        int *img_row_pos = xcalloc((size_t)a.n_images, sizeof(int));
+        for (int i = 0; i < n_ids; ) {
+            int max_n = n_ids - i < a.n_ubatch ? n_ids - i : a.n_ubatch;
+            int active_img = -1;
+            int n = 0;
+            for (; n < max_n; n++) {
+                int own = img_owner[i + n];
+                if (own >= 0) {
+                    if (active_img < 0) active_img = own;
+                    else if (own != active_img) break;
+                }
+            }
+            const int is_last = (i + n == n_ids);
+            if (active_img >= 0) {
+                mmproj_img_emb *e = &img_embs[active_img];
+                if (!img_imported[active_img] && a.gpu && e->is_mmap && e->mmap_bytes > 0) {
+                    img_imported[active_img] = model_gpu_import_region(m, e->data, e->mmap_bytes);
+                    fprintf(stderr, "sluice: vision zero-copy GPU import image[%d] %s (%.2f MiB, mmap=%d)\n",
+                            active_img, img_imported[active_img] ? "active" : "skipped",
+                            (double)e->mmap_bytes / (1024.0 * 1024.0), e->is_mmap);
+                }
+                model_ext_emb ext = {
+                    .data = e->data,
+                    .mmap_bytes = e->mmap_bytes,
+                    .is_mmap = e->is_mmap,
+                    .n_rows = e->n_tokens,
+                    .row_offset = img_row_pos[active_img],
+                    .img_tok = img_pad_tok,
+                };
+                int count_in_batch = 0;
+                for (int t = 0; t < n; t++) if (img_owner[i + t] == active_img) count_in_batch++;
+                model_decode_rows_emb(m, ids + i, &ext, mrope_pos3 + (size_t)i * 3, n, 1, 0);
+                img_row_pos[active_img] += count_in_batch;
+                if (img_row_pos[active_img] == e->n_tokens) {
+                    // Release GPU import strictly BEFORE munmap in mmproj_img_emb_free().
+                    if (img_imported[active_img]) {
+                        model_gpu_release_region(m, e->data);
+                        img_imported[active_img] = 0;
+                    }
+                    mmproj_img_emb_free(e);
+                }
+            } else {
+                model_decode_rows_emb(m, ids + i, NULL, mrope_pos3 + (size_t)i * 3, n, 1, 0);
+            }
+            if (is_last) model_row_logits(m, 0, logits);
+            i += n;
+        }
+        for (int k = 0; k < a.n_images; k++) {
+            if (img_imported[k]) model_gpu_release_region(m, img_embs[k].data);
+            mmproj_img_emb_free(&img_embs[k]);
+        }
+        free(img_imported);
+        free(img_row_pos);
+        free(img_embs);
+        img_embs = NULL;
     } else {
         for (int i = 0; i < n_ids; i += a.n_ubatch) {
             int n = n_ids - i < a.n_ubatch ? n_ids - i : a.n_ubatch;
@@ -906,6 +1119,14 @@ int main(int argc, char **argv) {
         fclose(f);
     }
     free(ids);
+    free(mrope_pos3);
+    free(img_owner);
+    if (img_embs) {
+        for (int k = 0; k < a.n_images; k++) mmproj_img_emb_free(&img_embs[k]);
+        free(img_embs);
+    }
+    mmproj_free(mp_vis);
+    free(a.images);
     sampler_free(&smp);
     settings_free(&st);
     free(sbuf);

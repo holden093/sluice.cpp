@@ -61,7 +61,10 @@ static void read_params(const arch_desc *d, const gguf *g, arch_params *o) {
     o->q4.idx_top_k = (int)U32("attention.indexer.top_k");
     if (o->n_block > 64) die("qwen4exp: %u blocks, at most 64 are supported", o->n_block);
     uint64_t a[64];
-    int n = read_arr(g, d, "attention.compress_ratios", a, 64);
+    uint64_t rs[4] = {0};
+    int n = read_arr(g, d, "rope.dimension_sections", rs, 4);
+    for (int i = 0; i < n; i++) o->q4.rope_sections[i] = (int)rs[i];
+    n = read_arr(g, d, "attention.compress_ratios", a, 64);
     for (int i = 0; i < n; i++) o->q4.compress[i] = (int)a[i];
     n = read_arr(g, d, "attention.recurrent_layers", a, 64);
     if (n) {

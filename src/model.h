@@ -54,8 +54,25 @@ const struct lora_set *model_lora(const model *m);
 
 int model_n_vocab(const model *m);
 int model_n_past(const model *m);
+int model_rope_pos(const model *m); // logical M-RoPE position (equals model_n_past for text-only)
 int model_n_threads(const model *m);
 int model_n_ctx(const model *m);
+
+// Optional external FP32 embedding rows for multimodal decode (e.g. from mmproj_img_emb).
+// Substituted in order for tokens matching img_tok instead of reading token_embd.
+typedef struct {
+    const float *data;   // [n_rows][n_embd] contiguous FP32 (page-aligned mmap base when is_mmap != 0)
+    size_t mmap_bytes;   // byte size of mmap region when is_mmap != 0
+    int is_mmap;         // 1 if data is a page-aligned mmap region eligible for zero-copy GPU import
+    int n_rows;          // total rows in data
+    int row_offset;      // starting row index for the current batch (used across n_ubatch splits)
+    int img_tok;         // placeholder token id matching external rows (e.g. <|image_pad|>)
+} model_ext_emb;
+
+// Zero-copy import/release of a page-aligned host mmap region on the GPU backend (no-op on CPU).
+// Returns 1 if imported, 0 if skipped/CPU/unavailable. Caller must release BEFORE munmap.
+int model_gpu_import_region(const model *m, void *ptr, size_t bytes);
+void model_gpu_release_region(const model *m, void *ptr);
 
 // Decodes tokens at the current position and writes the last token's logits.
 // n must not exceed n_ubatch, and the context must have room.
@@ -67,6 +84,11 @@ void model_decode(model *m, const int *tokens, int n, float *logits);
 // the CPU, with SLUICE_PLE_AHEAD=0, for fewer than 64 or more than n_ubatch tokens, and when that batch
 // would end past the context; a second hint before the next decode replaces the first.
 void model_decode_hint(model *m, const int *next_tokens, int n_next);
+
+// Decodes tokens with optional external embeddings (ext) and optional per-token M-RoPE positions
+// (mrope_pos3: [n][3] holding {pos_t, pos_h, pos_w} per token, or NULL for sequential text).
+void model_decode_rows_emb(model *m, const int *tokens, const model_ext_emb *ext,
+                           const int *mrope_pos3, int n, int n_output, int n_keep);
 
 // Decodes tokens at the current position without computing logits. The last
 // n_output rows get an output, read with model_row_h and model_row_logits until

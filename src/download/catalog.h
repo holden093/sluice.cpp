@@ -32,6 +32,9 @@ typedef struct {
     double  min_p;              int has_min_p;
     double  presence_penalty;   int has_presence_penalty;
     char   *ngram_table;        int has_ngram_table;
+    char   *mmproj;             int has_mmproj;
+    char   *vision_device;      int has_vision_device;
+    char   *vision_cache_dir;   int has_vision_cache_dir;
     char  **lora;               size_t nlora; int has_lora;
     char   *steer;              int has_steer;
     double  steer_scale;        int has_steer_scale;
