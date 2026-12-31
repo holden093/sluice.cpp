@@ -25,6 +25,7 @@ Common shortcuts:
 - Another project folder: `build/sluice-agent -C /path/to/project` (do not point `-C` / `--project` at your home folder)
 - Resume the latest session: `build/sluice-agent -r` (or `build/sluice-cli -r`)
 - Override model settings for the auto-started server: `build/sluice-cli qwen4-xe2-q3l-d8 --cache-mib 12288 --effort low`
+- Attach an image (JPEG, PNG, WebP, GIF, or BMP) to the first prompt when the server runs with `--mmproj`: `build/sluice-cli --image photo.jpg -p "Describe this image."` (repeatable; not accepted with `--task`)
 
 Leave the chat screen with `/quit`, Ctrl-D on an empty input box, or Ctrl-C on an empty prompt. When text is typed in the input box, the first Ctrl-C clears it and shows `Press Ctrl-C again to exit`; a second Ctrl-C within 1 second exits. While a reply is streaming, Ctrl-C cancels the active reply and returns to the prompt. Commands in `sluice-agent` require [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`).
 
@@ -35,6 +36,7 @@ Leave the chat screen with `/quit`, Ctrl-D on an empty input box, or Ctrl-C on a
 - On the fixed screen, the mouse wheel scrolls, clicking folds or unfolds thought lines and tool cards, and dragging copies plain text via OSC 52. Hold `Shift` to select natively, or pass `--no-mouse`.
 - `/copy` copies the last reply, `/copy code` copies the last fenced code block, and `/copy N` copies entry `N`.
 - `/help` lists all slash commands and editing keys.
+- `/image PATH` attaches an image file (up to 16 MiB) to your next message when connected to a server started with `--mmproj`. Session logs store only the image label, not raw image data.
 - Type `/` at the start of input for command completion, or `@` for project file completion (`.git`, secret files, and external links are excluded).
 - Bracketed paste preserves tabs and line breaks and never runs pasted commands or approvals.
 - Standard editing keys work: `Ctrl+A`/`Ctrl+E`, `Ctrl`/`Alt+Left`/`Right`, `Alt+B`/`Alt+F`, `Ctrl+W`, `Alt+Backspace`, `Alt+D`, `Ctrl+U`, `Ctrl+Y`, and `Ctrl+Z`/`Ctrl+_`.

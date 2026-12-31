@@ -168,3 +168,20 @@ Static ViT/SigLIP stack (`D=1152`, `MLP=4304`, `H=16`, `HD=72`), chunked into `6
      - `src/server/engine.h`: add image attachments to `engine_message` and include image content hashes in `engine_tokenize` / `state_key` so prefix reuse never collides across distinct images.
      - `bridge/engine_real.c` & `src/chat.h`: extend `chat_message` / `chat_render_messages` for image placeholders, include vision device/mmproj fingerprint in `state_key`, and invoke `mmproj_encode` in `run_turn` before/during prefill batching (keeping restore points outside image spans).
      - `sluice-agent` / `sluice-cli` (`src/agent/request.c`, `main.c`, `ui.c`): emit OpenAI `content` array when attachments are present; keep image encoding server-side so `AGENT_ENGINE` stays unchanged.
+
+---
+
+## Implementation Status (`feat/mmproj-vision-npu`)
+
+All four implementation steps for `mmproj` Vision on Intel NPU 4 are complete and committed on `feat/mmproj-vision-npu`:
+
+- `5f385fda` — `vision: add stb_image, mmproj C API, and pure C11 CPU FP32 oracle`
+- `1ce3f33e` — `vision: add pure C11 Intel NPU 4 dlopen backend and blob cache`
+- `e47b6b16` — `engine: add Qwen4 IMRoPE, zero-copy vision injection, and CLI --mmproj/--image`
+- `b2cc1601` — `multimodal: add vision image support to sluice-server, sluice-agent, and sluice-cli`
+
+Verified real-model results on Lunar Lake (`mmproj-Qwen4-35B-A3B-BF16.gguf` + `qwen4_balanced.sluice` + `test-1.jpeg`, NYT July 21 1969 Apollo 11 front page):
+- **NPU 4 vs CPU FP32 parity** (`--max-pixels 262144`, `234` tokens, `bucket=1024`, `9 x 3L`): cosine **`0.998586`**, `nonfinite=0`, `rel_l2=0.053186`, `max_abs=0.342636`.
+- **Vision encode speed** (default `768x768`, `300` tokens, `bucket=1600`, `9 x 3L`): **`400.1–402.3 ms`** NPU encode vs **`24,497.8 ms`** CPU encode (**60.9× faster**; total vision pipeline `1,159.9–1,162.9 ms` vs `25,285.6 ms`, **21.7× faster**).
+- **Warm blob cache reload** (`bucket=1024`, 9 chunks, `857.30 MB`): **`0.97 ms`** reload + **`477.90 ms`** init (`rss=228.8 MB`).
+- **End-to-end multimodal checks:** zero-copy GPU import active (`2.34 MiB`, released cleanly before `munmap`), byte-identical greedy output between `--vision-device npu` and `--vision-device cpu` on `sluice`, HTTP 200 accurate descriptions via `sluice-server` OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and `sluice-cli --image`, plus distinct-image `state_key` isolation verified (red vs blue `64x64` BMPs).
