@@ -100,7 +100,6 @@ See [Results](docs/results.md) for ranges, per-stage profiles, and conditions, a
 ## Roadmap
 
 - Publish final v2 `.sluice` v1-container files and update catalog URLs, sizes, checksums, and benchmarks.
-- KV cache quantization to reduce memory and generation bandwidth at long context.
 - Faster Qwen4 long-prompt prefill (target: 700 to 1,000 tok/s at 128K).
 - Quantize and benchmark NemoChonk Nano 95B-A7B Preview in `.sluice` format.
 - Longer daily-use runs on `sluice-server` and `sluice-agent`.
