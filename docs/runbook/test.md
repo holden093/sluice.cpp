@@ -7,7 +7,7 @@ Run `sluice-server`, `sluice-cli`, and `sluice-agent` with Qwen4-35B-A3B (`.slui
 Run these commands from the repository root (`cmake -S . -B build && cmake --build build -j4` first; see [Set up sluice](setup.md)):
 
 ```sh
-build/sluice-download qwen4-xe2-q4-d8
+build/sluice-download qwen4-xe2-q3l-d8
 build/sluice-cli      # plain chat (auto-starts sluice-server from config.json)
 build/sluice-agent    # coding agent (auto-starts sluice-server from config.json)
 ```
@@ -27,12 +27,11 @@ If you want to connect an external OpenAI or Anthropic client on `http://127.0.0
 Check free RAM with `free -h`. Keep `--cache-mib 12288` if at least 22 GiB is available, or pass `--cache-mib 8192` otherwise.
 
 ```sh
-build/sluice-download qwen4-xe2-q4-d8   # Qwen4-35B-A3B-XE2-Q4-D8.sluice + BF16 table (default)
-build/sluice-download qwen4-xe2-q3l-d8  # Qwen4-35B-A3B-XE2-Q3_L-D8.sluice + BF16 table
-build/sluice-download qwen4-xe2-q3m-d4  # Qwen4-35B-A3B-XE2-Q3_M-D4.sluice + BF16 table
+build/sluice-download qwen4-xe2-q3l-d8  # Qwen4-35B-A3B-XE2-Q3_L-D8.sluice + BF16 table + mmproj (default)
+build/sluice-download qwen4-xe2-q4-d8   # Qwen4-35B-A3B-XE2-Q4-D8.sluice + BF16 table + mmproj (max quality)
 ```
 
-Each model command also downloads the paired standalone `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`, catalog ID `qwen4-ple-bf16`). Start the server in terminal 1 with zero arguments (uses `default_model`), or pass a catalog name or `.sluice` v1 path. `sluice-server` auto-selects the paired `BF16` n-gram table from `config.json` (or a sibling file) when `--ngram-table` is omitted:
+Each model command also downloads the paired standalone `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`, catalog ID `qwen4-ple-bf16`) and vision projector (`Qwen4-35B-A3B-mmproj-BF16.gguf`, catalog ID `qwen4-mmproj-bf16`). Start the server in terminal 1 with zero arguments (uses `default_model`), or pass a catalog name or `.sluice` v1 path. `sluice-server` auto-selects the paired `BF16` n-gram table from `config.json` (or a sibling file) when `--ngram-table` is omitted:
 
 ```sh
 build/sluice-server --cache-mib 12288
@@ -76,7 +75,7 @@ See [Results](../results.md) for current `.sluice` v1 prompt and generation spee
 
 - `error: XDG_RUNTIME_DIR is not set`: pass an explicit `--unix PATH` or omit `--unix` to use TCP.
 - `error: no SYCL GPU`: see [Troubleshooting](troubleshooting.md#the-gpu-is-not-found).
-- Legacy quantized GGUF refused (`uses legacy GGUF quantized type`): use a `.sluice` v1 model file (`qwen4-xe2-q4-d8`, `qwen4-xe2-q3l-d8`, or `qwen4-xe2-q3m-d4`) paired with `qwen4-ple-bf16` ([Supported model files](../models/supported-files.md)).
+- Legacy quantized GGUF refused (`uses legacy GGUF quantized type`): use a `.sluice` v1 model file (`qwen4-xe2-q3l-d8` or `qwen4-xe2-q4-d8`) paired with `qwen4-ple-bf16` ([Supported model files](../models/supported-files.md)).
 - GPU device loss or hang: save the server stderr log, `journalctl -k --grep=xe --since "10 minutes ago"`, and any `devcoredump` quickly (it expires soon after the fault). See [Troubleshooting](troubleshooting.md#a-gpu-fault-or-a-launch-guard-stop) (including `SLUICE_GPU_TRACE=1` for narrowing layer-0 faults).
 - Slow prompts or replies: see [Troubleshooting](troubleshooting.md#the-program-is-slow).
 - Need a full memory reset: stop the server with Ctrl-C or `kill` and restart it. Leave the empty `server.sock.lock` file beside the socket.

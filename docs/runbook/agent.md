@@ -7,7 +7,7 @@
 ## Quick start
 
 ```sh
-build/sluice-download qwen4-xe2-q4-d8
+build/sluice-download qwen4-xe2-q3l-d8
 build/sluice-agent    # coding agent (auto-starts sluice-server if needed)
 build/sluice-cli      # plain chat (auto-starts sluice-server if needed)
 ```
@@ -24,7 +24,7 @@ Common shortcuts:
 - Connect to a TCP server on `127.0.0.1:8080`: `build/sluice-agent -u :8080` or `build/sluice-agent --port 8080`
 - Another project folder: `build/sluice-agent -C /path/to/project` (do not point `-C` / `--project` at your home folder)
 - Resume the latest session: `build/sluice-agent -r` (or `build/sluice-cli -r`)
-- Override model settings for the auto-started server: `build/sluice-cli qwen4-xe2-q3l-d8 --cache-mib 12288 --effort low`
+- Override model settings for the auto-started server: `build/sluice-cli qwen4-xe2-q4-d8 --cache-mib 12288 --effort low`
 - Attach an image (JPEG, PNG, WebP, GIF, BMP, or TIFF, detected by file content) to the first prompt when the server runs with `--mmproj`: `build/sluice-cli --image photo.jpg -p "Describe this image."` (repeatable; not accepted with `--task`)
 
 Leave the chat screen with `/quit`, Ctrl-D on an empty input box, or Ctrl-C on an empty prompt. When text is typed in the input box, the first Ctrl-C clears it and shows `Press Ctrl-C again to exit`; a second Ctrl-C within 1 second exits. While a reply is streaming, Ctrl-C cancels the active reply and returns to the prompt. Commands in `sluice-agent` require [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`).

@@ -21,22 +21,21 @@ cmake -S . -B build && cmake --build build -j4
 Then download Qwen4 and the standalone `BF16` n-gram table, and launch either plain chat or the coding agent (both auto-start a private `sluice-server` from `config.json` and stop it when you exit):
 
 ```sh
-build/sluice-download qwen4-xe2-q4-d8
+build/sluice-download qwen4-xe2-q3l-d8
 build/sluice-cli
 build/sluice-agent
 ```
 
-`catalog/config.json` and [Supported model files](docs/models/supported-files.md) currently hold `TODO` download placeholders until the published `.sluice` v1 and `BF16` n-gram table artifacts are uploaded to Hugging Face. Once published, `sluice-download` verifies pinned byte sizes and SHA-256 checksums automatically.
+Published Qwen4-35B-A3B files live at [`holden093/Qwen4-35B-A3B-XE2`](https://huggingface.co/holden093/Qwen4-35B-A3B-XE2), and the quantization recipes live at [`holden093/sluice-quant`](https://github.com/holden093/sluice-quant). `sluice-download` verifies pinned byte sizes and SHA-256 checksums automatically ([Supported model files](docs/models/supported-files.md)).
 
 ### Pick a model
 
-| Catalog name | File | Description |
-|---|---|---|
-| `qwen4-xe2-q4-d8` | `Qwen4-35B-A3B-XE2-Q4-D8.sluice` | Default choice. `XE2_Q4` dense and routed experts (depth-8). Pairs with `qwen4-ple-bf16`. |
-| `qwen4-xe2-q3l-d8` | `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice` | Smaller `XE2_Q3_L` build (depth-8). Pairs with `qwen4-ple-bf16`. |
-| `qwen4-xe2-q3m-d4` | `Qwen4-35B-A3B-XE2-Q3_M-D4.sluice` | Smallest `XE2_Q3_M` build (depth-4). Pairs with `qwen4-ple-bf16`. |
-| `qwen4-ple-bf16` | `Qwen4-35B-A3B-PLE-BF16.gguf` | Standalone `BF16` n-gram (PLE) table (41.0 GB). Downloaded automatically with the models above; pass with `--ngram-table` if stored elsewhere. |
-| `qwen4-mmproj-bf16` | `Qwen4-35B-A3B-mmproj-BF16.gguf` | Standalone `BF16` vision projector (`mmproj`). Downloaded automatically with the models above (pass `--no-mmproj` to skip). |
+| Catalog name | File | Size | Description |
+|---|---|---|---|
+| `qwen4-xe2-q3l-d8` | `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice` | 16.79 GiB | Recommended Lunar Lake default. `XE2_Q8` dense projections and `{XE2_Q3, XE2_Q4}` GSQ-RCO routed experts. Pairs with `qwen4-ple-bf16` and `qwen4-mmproj-bf16`. |
+| `qwen4-xe2-q4-d8` | `Qwen4-35B-A3B-XE2-Q4-D8.sluice` | 20.27 GiB | Maximum quality. `XE2_Q8` dense projections and uniform `XE2_Q4` routed experts. Pairs with `qwen4-ple-bf16` and `qwen4-mmproj-bf16`. |
+| `qwen4-ple-bf16` | `Qwen4-35B-A3B-PLE-BF16.gguf` | 38.15 GiB | Shared standalone `BF16` n-gram (PLE) table (4096-byte aligned). Downloaded automatically with the models above; pass with `--ngram-table` if stored elsewhere. |
+| `qwen4-mmproj-bf16` | `Qwen4-35B-A3B-mmproj-BF16.gguf` | 861 MiB | Shared standalone `BF16` vision projector (`mmproj`). Downloaded automatically with the models above (pass `--no-mmproj` to skip). |
 
 ### Other ways to run
 
@@ -68,17 +67,17 @@ build/sluice-agent
 
 ## Performance
 
-Speeds are in tokens per second (tok/s) measured on the laptop GPU using v1 `.sluice` calibration files (30 December 2026, AC power, batch size 2,048, standalone `BF16` n-gram table, greedy sampling, `--warm-tokens 64`, 64 generated tokens, 20 GiB memory cap, medians of 3 alternating runs, desktop app drawing). Final benchmarks for the published v2 `.sluice` files are pending.
+Speeds are in tokens per second (tok/s) measured on the laptop GPU with the published `.sluice` files (31 December 2026, AC power, batch size 2,048, standalone `BF16` n-gram table, greedy sampling, `--warm-tokens 64`, 64 generated tokens, 20 GiB memory cap, medians of 3 alternating runs, desktop app drawing).
 
-| Prompt and drafting | `qwen4_balanced.sluice` (v1) prefill / gen | `qwen4_fast_dense.sluice` (v1) prefill / gen |
+| Prompt and drafting | `Q3_L-D8` (default) prefill / gen | `Q4-D8` (max quality) prefill / gen |
 |---|---|---|
-| 1,314 tok, depth-1 draft (`--cache-mib 12288`) | 534 / 27.5 tok/s | 543 / 33.6 tok/s |
-| 1,314 tok, no draft (`--cache-mib 12288`) | 552 / 23.1 tok/s | 559 / 26.5 tok/s |
-| 8,192 tok, depth-1 draft (`--cache-mib 12288`) | 518 / 32.3 tok/s | 539 / 38.8 tok/s |
-| 20,000 tok, depth-1 draft (`--cache-mib 12288`) | 540 / 27.5 tok/s | 558 / 36.0 tok/s |
-| 128,559 tok, depth-1 draft (`--cache-mib 10240`) | 503 / 27.3 tok/s | 500 / 32.2 tok/s |
+| 1,314 tok, depth-1 draft (`--cache-mib 12288`) | 437 / 31.1 tok/s | 378 / 26.2 tok/s |
+| 1,314 tok, no draft (`--cache-mib 12288`) | 464 / 23.6 tok/s | 392 / 19.7 tok/s |
+| 8,192 tok, depth-1 draft (`--cache-mib 12288`) | 515 / 31.5 tok/s | 485 / 27.0 tok/s |
+| 20,000 tok, depth-1 draft (`--cache-mib 12288`) | 566 / 30.8 tok/s | 549 / 23.8 tok/s |
+| 128,559 tok, depth-1 draft (`--cache-mib 10240`) | 505 / 25.7 tok/s | 490 / 21.3 tok/s |
 
-See [Results](docs/results.md) for ranges, per-stage profiles, and conditions, and [Troubleshooting](docs/runbook/troubleshooting.md#the-program-is-slow) if runs are slow. Superseded legacy GGUF measurements (including the retired `llama.cpp` comparison) are archived in [the December 2026 GGUF-retirement archive](docs/history/2026-12-gguf-retire/results.md).
+Both builds also scored 10/10 on needle recall (20K, 64K, and 128K), 12/12 on `sluice-agent`, and 0 errors across 16-minute server soaks (+0.1 MiB RSS drift, 0 `xe` kernel lines). See [Results](docs/results.md) for ranges, tight-RAM runs, per-stage profiles, and conditions, and [Troubleshooting](docs/runbook/troubleshooting.md#the-program-is-slow) if runs are slow. Superseded legacy GGUF measurements (including the retired `llama.cpp` comparison) are archived in [the December 2026 GGUF-retirement archive](docs/history/2026-12-gguf-retire/results.md).
 
 ## Requirements
 
@@ -88,7 +87,7 @@ See [Results](docs/results.md) for ranges, per-stage profiles, and conditions, a
 - CMake 3.20 or newer, `make`, and `gcc`.
 - GPU build: Intel oneAPI `icpx`, Level Zero loader, and headers.
 - HTTPS downloads in `sluice-download`: `libcurl` development files (`libcurl4-openssl-dev`). Without `libcurl`, `sluice-download` supports `file:///` mirrors only.
-- Model files: a `.sluice` v1 Qwen4 model file plus the standalone `BF16` n-gram table (41.0 GB for the table; final `.sluice` file sizes will be filled in when published).
+- Model files: a `.sluice` v1 Qwen4 model file (16.79 GiB for `Q3_L-D8` or 20.27 GiB for `Q4-D8`) plus the standalone `BF16` n-gram table (38.15 GiB / 41.0 GB) and optional vision projector (861 MiB).
 - `sluice-agent`: `bwrap` (bubblewrap).
 
 ## Build and package
@@ -99,7 +98,6 @@ See [Results](docs/results.md) for ranges, per-stage profiles, and conditions, a
 
 ## Roadmap
 
-- Publish final v2 `.sluice` v1-container files and update catalog URLs, sizes, checksums, and benchmarks.
 - Faster Qwen4 long-prompt prefill (target: 700 to 1,000 tok/s at 128K).
 - Quantize and benchmark NemoChonk Nano 95B-A7B Preview in `.sluice` format.
 - Longer daily-use runs on `sluice-server` and `sluice-agent`.
@@ -108,7 +106,7 @@ See [Results](docs/results.md) for ranges, per-stage profiles, and conditions, a
 
 - [Set up sluice](docs/runbook/setup.md): prerequisites, manual Ubuntu 26.04 install, and tarball setup.
 - [Download models](docs/runbook/download.md): using `sluice-download`.
-- [Supported model files](docs/models/supported-files.md): catalog names, file list, and checksum placeholders.
+- [Supported model files](docs/models/supported-files.md): catalog names, file list, and pinned SHA-256 checksums.
 - [Qwen4 server and agent guide](docs/runbook/test.md): step-by-step commands, health checks, and fault recovery.
 - [All command-line options](docs/runbook/options.md): flags and aliases for all four programs.
 - [Runbook index](docs/runbook/README.md): memory, settings, server, agent, tests, and troubleshooting.

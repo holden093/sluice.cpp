@@ -34,7 +34,7 @@ static const char *prog_name = "sluice-agent";
 
 static const char usage[] =
     "Quick start:\n"
-    "  sluice-download qwen4-xe2-q4-d8\n"
+    "  sluice-download qwen4-xe2-q3l-d8\n"
     "  sluice-agent                                   # auto-starts sluice-server if none is running\n"
     "\n"
     "usage: sluice-agent [MODEL] [options]          chat on the full screen (needs a terminal)\n"
@@ -114,7 +114,7 @@ static const char usage[] =
 
 static const char cli_usage[] =
     "Quick start:\n"
-    "  sluice-download qwen4-xe2-q4-d8\n"
+    "  sluice-download qwen4-xe2-q3l-d8\n"
     "  sluice-cli                                     # uses config.json; auto-starts sluice-server if needed\n"
     "\n"
     "usage: sluice-cli [MODEL] [options]            plain chat on the full screen (needs a terminal)\n"

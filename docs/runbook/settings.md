@@ -23,7 +23,7 @@ Pass `--no-config` to ignore `config.json` completely. When a file is loaded, `s
 ```json
 {
   "version": 1,
-  "default_model": "qwen4-xe2-q4-d8",
+  "default_model": "qwen4-xe2-q3l-d8",
   "models_dir": "~/models",
   "server": {
     "unix": true,
@@ -58,7 +58,7 @@ Pass `--no-config` to ignore `config.json` completely. When a file is loaded, `s
         "non-thinking": { "think": false, "temp": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0, "presence_penalty": 1.5, "draft_max": 1, "cache_mib": 8192 }
       },
       "files": {
-        "qwen4-xe2-q4-d8": { "filename": "Qwen4-35B-A3B-XE2-Q4-D8.sluice" },
+        "qwen4-xe2-q3l-d8": { "filename": "Qwen4-35B-A3B-XE2-Q3_L-D8.sluice" },
         "qwen4-ple-bf16": { "kind": "table", "filename": "Qwen4-35B-A3B-PLE-BF16.gguf" },
         "qwen4-mmproj-bf16": { "kind": "mmproj", "filename": "Qwen4-35B-A3B-mmproj-BF16.gguf" }
       }

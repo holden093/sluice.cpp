@@ -19,7 +19,7 @@
 
 static const char usage_text[] =
     "Quick start:\n"
-    "  sluice-download qwen4-xe2-q4-d8\n"
+    "  sluice-download qwen4-xe2-q3l-d8\n"
     "  sluice-server              # uses default_model and server defaults from config.json\n"
     "  sluice-agent\n"
     "\n"

@@ -10,13 +10,13 @@ Direct HTTPS downloads require `libcurl` development files at build time (`-DSLU
 
 ```sh
 build/sluice-download --list                      # list every configured entry
-build/sluice-download --info qwen4-xe2-q4-d8      # show path, url, size, SHA-256, presets, table, and mmproj
-build/sluice-download qwen4-xe2-q4-d8             # download model, paired BF16 table, and mmproj
+build/sluice-download --info qwen4-xe2-q3l-d8     # show path, url, size, SHA-256, presets, table, and mmproj
+build/sluice-download qwen4-xe2-q3l-d8            # download model, paired BF16 table, and mmproj
 build/sluice-download --config my-config.json --list
-build/sluice-download --no-table qwen4-xe2-q4-d8
-build/sluice-download --no-mmproj qwen4-xe2-q4-d8
-build/sluice-download --dir /path/to/models qwen4-xe2-q4-d8
-build/sluice-download --verify-only qwen4-xe2-q4-d8
+build/sluice-download --no-table qwen4-xe2-q3l-d8
+build/sluice-download --no-mmproj qwen4-xe2-q3l-d8
+build/sluice-download --dir /path/to/models qwen4-xe2-q3l-d8
+build/sluice-download --verify-only qwen4-xe2-q3l-d8
 ```
 
 ## Fallback mirrors
@@ -24,7 +24,7 @@ build/sluice-download --verify-only qwen4-xe2-q4-d8
 Pass `--source URI` more than once (or set `SLUICE_DOWNLOAD_SOURCES` to a space- or comma-separated list). `--source` overrides `SLUICE_DOWNLOAD_SOURCES`.
 
 ```sh
-build/sluice-download --source file:///mnt/mirror --source https://huggingface.co qwen4-xe2-q4-d8
+build/sluice-download --source file:///mnt/mirror --source https://huggingface.co qwen4-xe2-q3l-d8
 ```
 
 A `file:///` mirror can store files as `<root>/<model>/<filename>`, `<root>/<filename>`, or `<root>/<repo>/resolve/<revision>/<remote_path>`.

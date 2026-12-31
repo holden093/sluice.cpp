@@ -105,19 +105,19 @@ run_dl --version | grep -qE '^sluice-download [0-9]+\.[0-9]+\.[0-9]+$'
 
 # --list on real config.json
 run_dl --config "$real_config" --list > "$work/list.txt"
-grep -qF "qwen4-xe2-q4-d8" "$work/list.txt"
-grep -qF "(default)" "$work/list.txt"
 grep -qF "qwen4-xe2-q3l-d8" "$work/list.txt"
-grep -qF "qwen4-xe2-q3m-d4" "$work/list.txt"
+grep -qF "(default)" "$work/list.txt"
+grep -qF "qwen4-xe2-q4-d8" "$work/list.txt"
+! grep -qF "qwen4-xe2-q3m-d4" "$work/list.txt"
 grep -qF "qwen4-ple-bf16" "$work/list.txt"
 grep -qF "qwen4-mmproj-bf16" "$work/list.txt"
 ! grep -qF "qwen4-ud-iq4xs" "$work/list.txt"
 ! grep -qF "qwen3.6-ud-iq4xs" "$work/list.txt"
 
 # --info on real config.json shows DL-layout target and presets
-run_dl --config "$real_config" --dir "$work/out" --info qwen4-xe2-q4-d8 > "$work/info.txt"
-grep -qF "$work/out/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice" "$work/info.txt"
-grep -qF "0000000000000000000000000000000000000000000000000000000000000001" "$work/info.txt"
+run_dl --config "$real_config" --dir "$work/out" --info qwen4-xe2-q3l-d8 > "$work/info.txt"
+grep -qF "$work/out/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q3_L-D8.sluice" "$work/info.txt"
+grep -qF "8cc9e146a36d59db0f3dd2565981ec46a91ebabee0d80dfbce6525d525c711be" "$work/info.txt"
 grep -qF "default:     yes" "$work/info.txt"
 grep -qF "mmproj:      qwen4-mmproj-bf16" "$work/info.txt"
 grep -qF "thinking" "$work/info.txt"

@@ -786,9 +786,10 @@ int main(int argc, char **argv) {
     }
     broken("IQ4_NL output", (q4opts){.nl_output = 1}, "uses legacy GGUF quantized type (20)", NULL);
 
-    // ---- the supported BF16 n-gram table of the descriptor (docs/models/supported-files.md)
+    // ---- the supported BF16 n-gram tables of the descriptor (docs/models/supported-files.md)
     {
         const struct { const char *what; uint64_t size, head, tail; } want[] = {
+            {"Published 4096B-aligned BF16 PLE table", 40960921600ull, 0x39a40f980d69365bull, 0xe71dcf9d4d948f3cull},
             {"Unsloth BF16 (and DASLab's BF16: the same bytes)", 40960917696ull, 0x71829e5f9456e77eull, 0xe71dcf9d4d948f3cull},
         };
         for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
@@ -797,7 +798,7 @@ int main(int argc, char **argv) {
                 found |= arch_qwen4exp.tables[k].size == want[i].size && arch_qwen4exp.tables[k].head == want[i].head && arch_qwen4exp.tables[k].tail == want[i].tail;
             CHECK(found, "the table list of qwen4exp has %s", want[i].what);
         }
-        CHECK(arch_qwen4exp.n_tables == 1, "the table list of qwen4exp has %d entries", arch_qwen4exp.n_tables);
+        CHECK(arch_qwen4exp.n_tables == 2, "the table list of qwen4exp has %d entries", arch_qwen4exp.n_tables);
     }
 
     // ---- is a named table one of the supported ones? Size and two 1 MiB samples (at 1 MiB and at the end).

@@ -130,12 +130,11 @@ If you are not on Ubuntu 26.04, or want to check an existing setup, verify these
 After building, `build/sluice-download` downloads pinned files from `config.json` into `<models_dir>/<model>/<filename>` (default `models/<model>/<filename>`), resumes `.part` files, and verifies byte size and SHA-256 automatically ([Download models](download.md)):
 
 ```sh
-build/sluice-download qwen4-xe2-q4-d8   # Qwen4-35B-A3B-XE2-Q4-D8.sluice + BF16 table
-build/sluice-download qwen4-xe2-q3l-d8  # Qwen4-35B-A3B-XE2-Q3_L-D8.sluice + BF16 table
-build/sluice-download qwen4-xe2-q3m-d4  # Qwen4-35B-A3B-XE2-Q3_M-D4.sluice + BF16 table
+build/sluice-download qwen4-xe2-q3l-d8  # Qwen4-35B-A3B-XE2-Q3_L-D8.sluice + BF16 table + mmproj (default)
+build/sluice-download qwen4-xe2-q4-d8   # Qwen4-35B-A3B-XE2-Q4-D8.sluice + BF16 table + mmproj (max quality)
 ```
 
-Each model command also downloads the paired standalone `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`, catalog ID `qwen4-ple-bf16`).
+Each model command also downloads the paired standalone `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`, catalog ID `qwen4-ple-bf16`) and vision projector (`Qwen4-35B-A3B-mmproj-BF16.gguf`, catalog ID `qwen4-mmproj-bf16`).
 
 Direct HTTPS downloads require `libcurl` development files at build time (`libcurl4-openssl-dev` on Ubuntu/Debian). If `sluice-download` was built without `libcurl`, it supports `file:///` mirrors only.
 
@@ -144,7 +143,7 @@ When you run `sluice-server`, `sluice-agent`, or `sluice-cli`, they resolve cata
 ### Verify the download
 
 1. Compare `sha256sum models/qwen4-35b-a3b/<file>` against [supported files](../models/supported-files.md).
-2. Run `build/sluice-download --verify-only qwen4-xe2-q4-d8` to re-verify byte size and SHA-256 on disk. If you pass a legacy quantized GGUF model file to `sluice-server`, it stops with `error: <path>: tensor <name> uses legacy GGUF quantized type (<n>), which is no longer supported; use a .sluice v1 model file (see docs/models/supported-files.md)`.
+2. Run `build/sluice-download --verify-only qwen4-xe2-q3l-d8` to re-verify byte size and SHA-256 on disk. If you pass a legacy quantized GGUF model file to `sluice-server`, it stops with `error: <path>: tensor <name> uses legacy GGUF quantized type (<n>), which is no longer supported; use a .sluice v1 model file (see docs/models/supported-files.md)`.
 
 ## Build
 

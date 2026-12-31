@@ -12,7 +12,7 @@ sluice now runs only the native `.sluice` v1 container format with Xe2-native qu
 - **Transparent auto-start and Ctrl-C shutdown in `sluice-agent`:** Without `--url`/`--port` or a healthy default Unix socket, `sluice-agent` spawns a private `sluice-server` with forwarded engine/config flags, waits for `/health`, and stops it cleanly on exit, Ctrl-D, empty-prompt Ctrl-C (double Ctrl-C when input is non-empty), or fatal signal. Mid-stream Ctrl-C cancels the active reply.
 - **`sluice-cli` chat mode:** Added `--chat` on `sluice-agent` and installed the relative symlink `bin/sluice-cli -> sluice-agent`. `sluice-cli` runs plain chat (interactive or `-p` one-shot) with no coding tools, no persona, no default system prompt, and the `non-thinking` preset by default.
 - **Removed legacy `--tui` and `repl.c`:** Deleted `src/tui.{c,h}`, `src/repl.{c,h}`, and obsolete TUI/REPL/PTY test scripts, and stopped installing `bin/sluice` (it stays in the build tree as an internal benchmark and test binary).
-- **Native `.sluice` v1 and standalone `BF16` n-gram table:** `catalog/config.json`, `docs/models/supported-files.md`, and CLI messages now target `qwen4-xe2-q4-d8`, `qwen4-xe2-q3l-d8`, `qwen4-xe2-q3m-d4`, and `qwen4-ple-bf16` (with `TODO` download placeholders until artifacts are uploaded to Hugging Face).
+- **Native `.sluice` v1 and standalone `BF16` n-gram table:** `catalog/config.json`, `docs/models/supported-files.md`, and CLI messages now pin `qwen4-xe2-q3l-d8` (default Lunar Lake build), `qwen4-xe2-q4-d8` (max quality), `qwen4-ple-bf16` (4096-byte aligned), and `qwen4-mmproj-bf16` from `holden093/Qwen4-35B-A3B-XE2`, with Lunar Lake Arc 140V benchmarks, needle recall, `sluice-agent`, and soak results in [Results](docs/results.md).
 - **NemoChonk wired to `XE2_*`:** The experimental `nemochonk` architecture descriptor, CPU loader, and GPU kernels stay in the tree ready for `.sluice` quantization (`F32`, `F16`, `BF16`, and `XE2_Q8`/`Q4`/`Q3`/`Q2`).
 - **Retired legacy GGUF quantized formats:** Removed legacy GGUF weight and table quantization formats from the CPU quant library, GGUF reader, PLE reader, tables, and SYCL kernels. Legacy quantized GGUF weight tensors are now refused at load time. Superseded GGUF benchmarks are archived in [the December 2026 GGUF-retirement archive](docs/history/2026-12-gguf-retire/results.md).
 - **Retired `qwen35moe` test fixture:** Removed `src/arch_qwen35moe.c`, `profiles/qwen35moe.profile`, and the unused `qwen35moe` forward paths in `model.c` and `gpu_sycl.cpp`, and migrated synthetic, CLI, server, config, preset, and fuzz tests to `qwen4exp`. Kept `src/pretok_qwen35.c`, which Qwen4's pre-tokenizer calls.
@@ -23,10 +23,6 @@ sluice now runs only the native `.sluice` v1 container format with Xe2-native qu
 - **On-demand Active Experts telemetry and SSE stream:** Added opt-in, zero-overhead-when-off expert residency and lookup counters in the expert cache, plus `GET /v1/sluice/experts` and SSE `GET /v1/sluice/experts/stream` (shared <=4 Hz snapshot, max 8 streams, auto-disabled after 10 s idle).
 - **Enriched Prometheus `/metrics` and high-water marks:** Added 20 cache, throughput, drafting, context, memory, governor, GPU, and monotonic peak gauges/counters while keeping all 7 existing `sluice_*` metrics unchanged and omitting unavailable metrics.
 - **Intel `xe` DRM GPU telemetry:** On GPU runs, `sluice-server` reads integrated GPU clock frequency and throttle state/reasons from sysfs (rate-limited to at most 2 Hz, omitted on CPU-only runs or when unreadable).
-
-### Pending
-
-- Publish the final `.sluice` v1 and `BF16` n-gram table artifacts to Hugging Face, fill in catalog URLs, sizes, and SHA-256 checksums, and replace the v1 calibration numbers in [Results](docs/results.md) with final v2 benchmarks.
 
 ## 0.0.1
 

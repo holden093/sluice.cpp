@@ -1,6 +1,6 @@
 # Results
 
-This page summarizes the current `.sluice` v1 speeds on the test laptop. Superseded legacy GGUF measurements (including the retired `llama.cpp` GGUF comparison and NemoChonk GGUF runs) live in [the December 2026 GGUF-retirement archive](history/2026-12-gguf-retire/results.md). Earlier phase logs live in [the December 2026 archive](history/2026-12-results/results.md), [the December 2026 long-prompt archive](history/2026-12-long-prompts/results.md), and [the November 2026 archive](history/2026-11-epic/results.md).
+This page summarizes the current `.sluice` v1 speeds, quality checks, and stability soak results on the test laptop for the published Qwen4-35B-A3B builds ([`holden093/Qwen4-35B-A3B-XE2`](https://huggingface.co/holden093/Qwen4-35B-A3B-XE2), recipes in [`holden093/sluice-quant`](https://github.com/holden093/sluice-quant)). Superseded legacy GGUF measurements (including the retired `llama.cpp` GGUF comparison and NemoChonk GGUF runs) live in [the December 2026 GGUF-retirement archive](history/2026-12-gguf-retire/results.md). Earlier phase logs live in [the December 2026 archive](history/2026-12-results/results.md), [the December 2026 long-prompt archive](history/2026-12-long-prompts/results.md), and [the November 2026 archive](history/2026-11-epic/results.md).
 
 ## Test machine and conditions
 
@@ -15,48 +15,61 @@ All measurements come from one laptop unless noted otherwise.
 
 ## Qwen4-35B-A3B: GPU speeds
 
-Current measurements use the native `.sluice` v1 container format (`XE2_Q8`, `XE2_Q4`, `XE2_Q3`, and `XE2_Q2` weights using `Q8_0` activations and direct `O_DIRECT` expert streaming without repacking) with the standalone BF16 n-gram table.
+Current measurements use the two published `.sluice` v1 files paired with the standalone 4096-byte-aligned `BF16` n-gram table (`Qwen4-35B-A3B-PLE-BF16.gguf`, 38.15 GiB):
 
-> **Calibration status:** These two `.sluice` files are v1 calibration builds measured on 30 December 2026 to verify the loader, CPU-versus-GPU parity, and Arc 140V speeds. Final benchmarks for the published v2 `.sluice` files (`Qwen4-35B-A3B-XE2-Q4-D8.sluice`, `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice`, and `Qwen4-35B-A3B-XE2-Q3_M-D4.sluice`) are pending.
+- **`Qwen4-35B-A3B-XE2-Q3_L-D8.sluice`** (16.79 GiB, recommended default: `XE2_Q8` dense + `{XE2_Q3, XE2_Q4}` GSQ-RCO routed experts)
+- **`Qwen4-35B-A3B-XE2-Q4-D8.sluice`** (20.27 GiB, max quality: `XE2_Q8` dense + uniform `XE2_Q4` routed experts)
 
-Measured on AC power with batch size 2,048, the external BF16 n-gram table, greedy sampling, `--warm-tokens 64`, 64 generated tokens, `--cache-mib 12288`, and a 20 GiB memory cap (median and range of 3 alternating runs per model per row). A desktop app was drawing during every run (foreign CPU load 50.3 to 88.3 CPU seconds per minute, 1-minute load 4.54 to 22.23).
+Measured on 31 December 2026 on AC power with batch size 2,048, greedy sampling, `--warm-tokens 64`, 64 generated tokens, and a 20 GiB memory cap (median and range of 3 alternating runs per row). A desktop app was drawing during every run (1-minute load average 6.35 to 22.50, foreign CPU 40.2 to 107.4 CPU seconds per minute).
 
-| Prompt and drafting | `qwen4_balanced.sluice` (v1) prefill / gen (accept) | `qwen4_fast_dense.sluice` (v1) prefill / gen (accept) |
+| Prompt and drafting (`--cache-mib`) | `Q3_L-D8` (default) prefill / gen (accept) | `Q4-D8` (max quality) prefill / gen (accept) |
 |---|---|---|
-| 1,314 tok, depth-1 draft | 534.2 (530.0–550.6) / 27.45 (27.18–27.92) tok/s (72.2%) | 542.9 (500.3–556.6) / 33.64 (33.23–33.78) tok/s (80.0%) |
-| 1,314 tok, no draft | 551.5 (549.0–573.9) / 23.14 (22.83–23.22) tok/s | 558.8 (551.7–577.0) / 26.46 (26.43–26.63) tok/s |
-
-Raising `--cache-mib` to `14336` on `qwen4_fast_dense.sluice` locked all `13.48 GiB` of routed experts in RAM with zero evictions, yet the short 64-token generation still measured `538.3 / 32.59` tok/s (depth-1) and `569.9 / 26.29` tok/s (no draft) — matching `--cache-mib 12288` — because both runs hit the same `98.5%` cold-expert hit rate (`0.35 GiB`, `4.1 ms/tok` I/O) on experts not visited during the prompt. See [The program is slow](runbook/troubleshooting.md#the-program-is-slow) for slow modes.
+| 1,314 tok, depth-1 draft (`12288`) | 436.7 (421.1–450.6) / 31.07 (31.06–31.67) tok/s (90.9%) | 378.5 (271.3–380.8) / 26.16 (24.43–26.30) tok/s (87.9%) |
+| 1,314 tok, no draft (`12288`) | 463.7 (439.2–468.5) / 23.62 (23.47–23.76) tok/s | 392.2 (391.5–393.0) / 19.66 (19.63–19.74) tok/s |
 
 ## Qwen4-35B-A3B: long prompts on the GPU
 
-Past 2,051 tokens, Qwen4 switches to GPU sparse attention: for each token, an indexer scores 4-token blocks of the context on the GPU's matrix engine, and the attention reads only the best blocks directly in place. During long prompts, the efficiency cores read upcoming n-gram table rows ahead of time while the GPU computes.
+Past 2,051 tokens, Qwen4 switches to GPU sparse attention: an indexer scores 4-token blocks of the context on the GPU's matrix engine, and attention reads only the best blocks directly in place while the efficiency cores read upcoming n-gram table rows ahead of time.
 
-Measured on 30 December 2026 under the same conditions as above (AC power, batch size 2,048, BF16 n-gram table, greedy sampling, `--warm-tokens 64`, 64 generated tokens, 20 GiB memory cap, desktop app drawing). `--cache-mib` was `12288` for 8,192 and 20,000 tokens and `10240` for 128,559 tokens. Each cell is the median and range of 3 alternating runs.
-
-| Prompt and drafting | `qwen4_balanced.sluice` (v1) prefill / gen (accept) | `qwen4_fast_dense.sluice` (v1) prefill / gen (accept) |
+| Prompt and drafting (`--cache-mib`) | `Q3_L-D8` (default) prefill / gen (accept) | `Q4-D8` (max quality) prefill / gen (accept) |
 |---|---|---|
-| 8,192 tok, depth-1 draft | 518.0 (512.9–550.6) / 32.26 (31.82–32.56) tok/s (90.9%) | 539.4 (465.0–563.1) / 38.81 (32.84–40.07) tok/s (96.9%) |
-| 8,192 tok, no draft | 577.3 (530.6–580.4) / 23.33 (22.90–23.34) tok/s | 588.5 (554.6–589.0) / 26.64 (26.16–27.14) tok/s |
-| 20,000 tok, depth-1 draft | 539.7 (501.3–564.0) / 27.47 (26.25–27.55) tok/s (63.2%) | 558.2 (524.8–569.0) / 35.97 (35.12–36.21) tok/s (82.4%) |
-| 128,559 tok, depth-1 draft | 502.8 (492.8–509.6) / 27.26 (26.93–27.96) tok/s (100.0%) | 499.5 (487.3–512.6) / 32.22 (31.72–32.25) tok/s (100.0%) |
+| 8,192 tok, depth-1 draft (`12288`) | 514.6 (510.9–515.4) / 31.50 (31.38–31.59) tok/s (85.3%) | 484.8 (480.9–487.1) / 27.01 (15.33–27.26) tok/s (90.9%) |
+| 8,192 tok, no draft (`12288`) | 522.3 (519.9–522.4) / 23.85 (23.81–23.88) tok/s | 498.2 (497.7–501.1) / 19.77 (19.74–19.80) tok/s |
+| 20,000 tok, depth-1 draft (`12288`) | 566.4 (540.4–570.2) / 30.75 (29.62–31.04) tok/s (80.0%) | 549.1 (454.2–559.3) / 23.80 (23.35–25.19) tok/s (67.6%) |
+| 128,559 tok, depth-1 draft (`10240`) | 505.2 (496.5–513.4) / 25.72 (25.07–27.58) tok/s (77.1%) | 490.1 (480.8–492.2) / 21.34 (21.15–21.57) tok/s (67.6%) |
 
-Before the tuned Xe2 dense layouts, pre-decoded dense prefill kernels, fused input packing / `silu`+quantize+pack, and fused mixed-type expert launches, 128,559-token medians were `422.2 / 24.64` tok/s (`qwen4_balanced.sluice`) and `413.1 / 29.64` tok/s (`qwen4_fast_dense.sluice`), and 1,314-token depth-1 medians were `403.2 / 25.84` and `455.6 / 30.63` tok/s.
+### Tight-RAM check (8,192 tokens, `--cache-mib 8192`)
 
-The long prompt is a list of names and numbers that is easy to draft (every draft was accepted), so other text generates more slowly. The goal for long prompts is 700 to 1,000 tok/s; at 128,559 tokens these v1 calibration runs reach about 500 tok/s.
+Two alternating runs with depth-1 drafting and `-n 128` under the same desktop load:
+
+| Model | Prefill range | Mean gen (accept) | Peak RSS |
+|---|---|---|---|
+| `Q3_L-D8` (default) | 447.2–456.9 tok/s | 23.36 tok/s (90.9%) | 12,694 MiB |
+| `Q4-D8` (max quality) | 397.3–436.3 tok/s | 21.20 tok/s (95.4%) | 13,036 MiB |
+
+## Quality and stability checks
+
+Both models were tested on needle recall, the `sluice-agent` coding task suite, diverse drafting prompts, and a 16-minute mixed-context `sluice-server` soak (`-c 32768 --cache-mib 12288 --draft-max 1 --idle-release 60`, including a 75 s idle pause and post-idle regrow).
+
+| Check | `Q3_L-D8` (default) | `Q4-D8` (max quality) |
+|---|---|---|
+| Needle recall (20K, 64K, 128K greedy; 64K, 128K thinking) | 10/10 | 10/10 |
+| `sluice-agent` coding suite | 12/12 (100%), 484.2 s, 70/70 valid tool calls | 12/12 (100%), 600.8 s |
+| Diverse MTP acceptance (greedy / default) and mean speed | 79.8% / 69.2% (28.32 tok/s) | 86.8% / 80.0% (24.49 tok/s) |
+| 16-minute soak (requests / errors / RSS drift / `xe` kernel lines) | 211 / 0 / +0.1 MiB / 0 (regrow 4.27 s) | 191 / 0 / +0.1 MiB / 0 (regrow 4.39 s) |
 
 ## Per-stage GPU profile (1,314 tokens)
 
-Measured on 30 December 2026 on the v1 calibration files (no draft, `--warm-tokens 64`, 32 generated tokens; desktop drawing 65.3 to 115.6 CPU s/min; `moe_handoff` in the decode block includes cold reads from the 64 warm-up tokens):
+Measured on 31 December 2026 (no draft, `--warm-tokens 64`, 32 generated tokens):
 
-| Stage | `qwen4_balanced.sluice` (v1) | `qwen4_fast_dense.sluice` (v1) |
+| Stage | `Q3_L-D8` (default) | `Q4-D8` (max quality) |
 |---|---|---|
-| Prefill `moe_experts.gate_up` / `silu_quant_pack` / `down` | 0.309 / 0.042 / 0.227 s | 0.309 / 0.043 / 0.222 s |
-| Prefill `deltanet.wqkv` / `ssm_out` / `attn_out` | 0.098 / 0.053 / 0.028 s | 0.096 / 0.057 / 0.028 s |
-| Prefill `hc_mix.down` / `hc_mix.up` | 0.064 / 0.105 s | 0.067 / 0.107 s |
-| Decode `moe_experts.gate_up` / `down` | 2.585 / 1.363 ms/tok | 2.364 / 1.344 ms/tok |
-| Decode `deltanet.wqkv` / `ssm_out` / `attn_out` | 1.376 / 1.068 / 0.497 ms/tok | 1.188 / 0.963 / 0.421 ms/tok |
-| Decode `hc_mix.down` / `output` / `moe_handoff` | 1.046 / 1.899 / 20.979 ms/tok | 1.025 / 1.030 / 19.385 ms/tok |
+| Prefill `moe_experts.gate_up` / `silu_quant_pack` / `down` | 0.295 / 0.037 / 0.214 s | 0.366 / 0.037 / 0.212 s |
+| Prefill `deltanet.wqkv` / `ssm_out` / `attn_out` | 0.084 / 0.049 / 0.027 s | 0.075 / 0.044 / 0.026 s |
+| Prefill `hc_mix.down` / `hc_mix.up` / `moe_handoff` | 0.061 / 0.096 / 0.215 s | 0.061 / 0.095 / 0.682 s |
+| Decode `moe_experts.gate_up` / `down` | 2.992 / 1.458 ms/tok | 3.372 / 1.535 ms/tok |
+| Decode `deltanet.wqkv` / `ssm_out` / `attn_out` | 1.497 / 0.933 / 0.400 ms/tok | 2.078 / 1.234 / 0.458 ms/tok |
+| Decode `hc_mix.down` / `hc_mix.up` / `output` / `moe_handoff` | 1.224 / 1.146 / 1.866 / 15.691 ms/tok | 1.204 / 1.187 / 1.885 / 19.635 ms/tok |
 
 ## Detailed archive
 

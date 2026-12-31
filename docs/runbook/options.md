@@ -8,7 +8,7 @@ The `sluice` binary stays in the build tree as an internal benchmark and test to
 
 `sluice-server` keeps one model loaded and serves OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) requests over HTTP or a Unix socket. With no arguments, it loads `default_model` and `server` defaults from `config.json`.
 
-You can pass a `.sluice` v1 model path or a catalog name as a positional argument (`sluice-server qwen4-xe2-q4-d8`) instead of `-m`. When `--ngram-table` is omitted for a Qwen4 model, `sluice-server` checks the catalog entry and sibling `BF16` table files in the same folder.
+You can pass a `.sluice` v1 model path or a catalog name as a positional argument (`sluice-server qwen4-xe2-q3l-d8`) instead of `-m`. When `--ngram-table` is omitted for a Qwen4 model, `sluice-server` checks the catalog entry and sibling `BF16` table files in the same folder.
 
 | Option | Default | What it does |
 |---|---|---|

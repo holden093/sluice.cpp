@@ -23,7 +23,7 @@ build/sluice-cli -p "Why is the sky blue?"
 Pick another model, preset, or reasoning effort for the session:
 
 ```sh
-build/sluice-cli qwen4-xe2-q3l-d8 -P thinking --effort high --cache-mib 12288
+build/sluice-cli qwen4-xe2-q4-d8 -P thinking --effort high --cache-mib 12288
 ```
 
 Use `/help` inside chat to see commands and editing keys, `/quit` or Ctrl-D to exit, and Ctrl-C to stop a streaming reply (or exit on an empty prompt; press Ctrl-C twice within 1 second when the input box has text).
@@ -68,7 +68,7 @@ See [Qwen4-35B-A3B](../models/qwen4.md) and [Results](../results.md) for model d
 Qwen4 reads a standalone `BF16` n-gram table row by row from the SSD with `O_DIRECT` (16 reads of 4 KiB per token; not kept in RAM). `sluice-server`, `sluice-agent`, and `sluice-cli` pair each catalog model with `qwen4-ple-bf16` automatically from `config.json` (and check sibling files beside the model). Pass `--ngram-table FILE` or set `ngram_table` under `models.<name>.settings` in `config.json` if the table lives elsewhere:
 
 ```sh
-build/sluice-server qwen4-xe2-q4-d8 --ngram-table /full/path/Qwen4-35B-A3B-PLE-BF16.gguf
+build/sluice-server qwen4-xe2-q3l-d8 --ngram-table /full/path/Qwen4-35B-A3B-PLE-BF16.gguf
 ```
 
 - sluice prints `sluice: n-gram table FILE` at startup when a separate table is used.
@@ -84,7 +84,7 @@ By default, Qwen4 on the GPU uses sparse attention for contexts longer than 2,05
 Pass a standalone `BF16` vision projector (`mmproj`) with `--mmproj` to enable JPEG, PNG, WebP, GIF, BMP, and TIFF image input detected by magic bytes (up to 16 MiB decoded per image, 32 MiB HTTP request body limit). On supported Lunar Lake systems, image encoding runs on the Intel NPU by default (`--vision-device auto`), keeping the GPU free for language generation, with automatic CPU fallback when no NPU is available:
 
 ```sh
-build/sluice-server qwen4-xe2-q4-d8 --mmproj models/qwen4-35b-a3b/Qwen4-35B-A3B-mmproj-BF16.gguf
+build/sluice-server qwen4-xe2-q3l-d8 --mmproj models/qwen4-35b-a3b/Qwen4-35B-A3B-mmproj-BF16.gguf
 ```
 
 - `--vision-device auto|npu|cpu`: pick the vision encoder device (default `auto`; `npu` fails cleanly if no NPU is found; `cpu` forces the CPU encoder).
@@ -99,7 +99,7 @@ The internal build-tree benchmark binary `build/sluice` supports `--prompt-cache
 1. Add `--prompt-cache FILE` to repeated one-shot runs:
 
    ```sh
-   build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cache cache.bin --stats
+   build/sluice -m models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q3_L-D8.sluice --ngram-table models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-BF16.gguf -f prompt.txt --chat --mem-target-gib 16 --prompt-cache cache.bin --stats
    ```
 
 2. The first run writes checkpoints every 128 tokens within a 1 GiB budget and stores expert-use counts in `cache.bin.counts`.

@@ -308,8 +308,9 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
     return 1;
 }
 
-// The supported BF16 n-gram table: see docs/models/supported-files.md.
+// The supported BF16 n-gram tables: see docs/models/supported-files.md.
 static const arch_table TABLES[] = {
+    {.size = 40960921600ull, .head = 0x39a40f980d69365bull, .tail = 0xe71dcf9d4d948f3cull},
     {.size = 40960917696ull, .head = 0x71829e5f9456e77eull, .tail = 0xe71dcf9d4d948f3cull},
 };
 

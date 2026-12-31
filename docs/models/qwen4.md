@@ -10,15 +10,14 @@ Architecture name: `qwen4exp`.
 
 ## Model files
 
-Catalog entries and checksum placeholders live in [Supported model files](supported-files.md#download-pinned-revisions) and `catalog/config.json`:
+Published files live at [`holden093/Qwen4-35B-A3B-XE2`](https://huggingface.co/holden093/Qwen4-35B-A3B-XE2) (recipes in [`holden093/sluice-quant`](https://github.com/holden093/sluice-quant)). Catalog entries and SHA-256 checksums live in [Supported model files](supported-files.md#download-pinned-revisions) and `catalog/config.json`:
 
-- `qwen4-xe2-q4-d8` — `Qwen4-35B-A3B-XE2-Q4-D8.sluice`: default choice. `XE2_Q4` dense and routed experts (depth-8). Pairs with `qwen4-ple-bf16`.
-- `qwen4-xe2-q3l-d8` — `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice`: smaller `XE2_Q3_L` build (depth-8). Pairs with `qwen4-ple-bf16`.
-- `qwen4-xe2-q3m-d4` — `Qwen4-35B-A3B-XE2-Q3_M-D4.sluice`: smallest `XE2_Q3_M` build (depth-4). Pairs with `qwen4-ple-bf16`.
-- `qwen4-ple-bf16` — `Qwen4-35B-A3B-PLE-BF16.gguf`: standalone `BF16` n-gram (PLE) table (41.0 GB). Paired automatically via `table` in `config.json` (or pass `--ngram-table`).
-- `qwen4-mmproj-bf16` — `Qwen4-35B-A3B-mmproj-BF16.gguf`: standalone `BF16` vision projector (`qwen3vl_merger`, 27 ViT layers, `D=1152`). Paired automatically via `mmproj` in `config.json` (or pass `--mmproj`).
+- `qwen4-xe2-q3l-d8` — `Qwen4-35B-A3B-XE2-Q3_L-D8.sluice` (16.79 GiB): recommended Lunar Lake default. `XE2_Q8` dense projections and `{XE2_Q3, XE2_Q4}` GSQ-RCO routed experts, with baked-in depth-1 MTP and `BF16` PLE projections. Pairs with `qwen4-ple-bf16` and `qwen4-mmproj-bf16`.
+- `qwen4-xe2-q4-d8` — `Qwen4-35B-A3B-XE2-Q4-D8.sluice` (20.27 GiB): maximum quality. `XE2_Q8` dense projections and uniform `XE2_Q4` routed experts, with baked-in depth-1 MTP and `BF16` PLE projections. Pairs with `qwen4-ple-bf16` and `qwen4-mmproj-bf16`.
+- `qwen4-ple-bf16` — `Qwen4-35B-A3B-PLE-BF16.gguf` (38.15 GiB): shared standalone `BF16` n-gram (PLE) table, 4096-byte aligned. Paired automatically via `table` in `config.json` (or pass `--ngram-table`).
+- `qwen4-mmproj-bf16` — `Qwen4-35B-A3B-mmproj-BF16.gguf` (861 MiB): shared standalone `BF16` vision projector (`qwen3vl_merger`, 27 ViT layers, `D=1152`). Paired automatically via `mmproj` in `config.json` (or pass `--mmproj`).
 
-Download URLs, revisions, `.sluice` byte sizes, and SHA-256 checksums are currently `TODO` placeholders until the published artifacts are uploaded to Hugging Face. Once published, run `build/sluice-download qwen4-xe2-q4-d8` to download and verify both the model and the paired table ([download runbook](../runbook/download.md)).
+Run `build/sluice-download qwen4-xe2-q3l-d8` to download and verify the default model together with the paired table and vision projector ([download runbook](../runbook/download.md)).
 
 Per-model defaults and presets live under `models.<name>.settings` and `models.<name>.presets` in `config.json` ([settings](../runbook/settings.md)).
 
@@ -29,7 +28,7 @@ Inside `.sluice` v1 files, quantized tensors use full 2's-complement split-plane
 - `XE2_Q8` (`[-128..+127]`, 8.50 bpw)
 - `XE2_Q4` (`[-8..+7]`, 4.50 bpw)
 - `XE2_Q3` (`[-4..+3]`, 3.50 bpw)
-- `XE2_Q2` (`[-2, -1, 0, +1]`, 2.50 bpw)
+- `XE2_Q2` (`[-2, -1, 0, +1]`, 2.50 bpw; unused in the published `Q3_L-D8` and `Q4-D8` builds)
 
 Dense float tensors and the standalone n-gram table use `F32`, `F16`, or `BF16`. Routed experts are aligned for direct `O_DIRECT` streaming into Level Zero memory with no repacking.
 
@@ -53,6 +52,6 @@ Dense float tensors and the standalone n-gram table use `F32`, `F16`, or `BF16`.
 
 ## Speed and archives
 
-- Current `.sluice` v1 calibration speeds (pending final v2 `.sluice` benchmarks): [Results](../results.md#qwen4-35b-a3b-gpu-speeds).
+- Current Lunar Lake GPU speeds, quality checks, and soak results: [Results](../results.md#qwen4-35b-a3b-gpu-speeds).
 - Retired legacy GGUF benchmarks and quality comparisons: [December 2026 GGUF-retirement archive](../history/2026-12-gguf-retire/results.md).
 - Detailed bring-up, BF16 kernel tuning, and earlier sparse-attention measurements: [December 2026 archive](../history/2026-12-results/results.md).

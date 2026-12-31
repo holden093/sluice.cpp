@@ -53,7 +53,7 @@
 4. To enable the real-model tests for a `.sluice` v1 file, configure with `-DSLUICE_TEST_MODEL=<path.sluice>` (and see item 5 below for the Qwen4 oracle and tiny-model tests):
 
    ```sh
-   cmake -S . -B build -DSLUICE_TEST_MODEL=$PWD/models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice
+   cmake -S . -B build -DSLUICE_TEST_MODEL=$PWD/models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q3_L-D8.sluice
    cmake --build build -j4
    ```
 
@@ -152,8 +152,8 @@
 8. To run the reference comparison by hand, use `tests/verify_reference.sh` with a `.sluice` v1 model file:
 
    ```sh
-   tests/verify_reference.sh models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice build
-   tests/verify_reference.sh models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q4-D8.sluice build --cpu
+   tests/verify_reference.sh models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q3_L-D8.sluice build
+   tests/verify_reference.sh models/qwen4-35b-a3b/Qwen4-35B-A3B-XE2-Q3_L-D8.sluice build --cpu
    ```
 
    Without `--cpu`, in a SYCL build (the `CMakeCache.txt` of the build directory has `SLUICE_SYCL:BOOL=ON`), the script starts sluice once on the verify prompt. It prints `no Level Zero GPU (<reason>): skipped` and exits 77 only when sluice reports the note "no SYCL GPU". It exits 1 when sluice dies or runs without a report of `(SYCL)`. In a CPU-only build (`SLUICE_SYCL=OFF`), it prints a skip note and exits 77. ctest names the GPU run `reference_gpu`.

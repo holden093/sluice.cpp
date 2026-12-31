@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "default_model": "qwen4-xe2-q4-d8",
+  "default_model": "qwen4-xe2-q3l-d8",
   "models_dir": "models",
   "server": {
     "unix": true,
@@ -55,52 +55,43 @@
         }
       },
       "files": {
-        "qwen4-xe2-q4-d8": {
-          "filename": "Qwen4-35B-A3B-XE2-Q4-D8.sluice",
-          "repo": "TODO-owner/Qwen4-35B-A3B-XE2-SLUICE",
-          "revision": "00000000",
-          "remote_path": "Qwen4-35B-A3B-XE2-Q4-D8.sluice",
-          "size": 1,
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000001",
-          "notes": ".sluice v1 XE2_Q4 dense + XE2_Q4 routed experts (depth-8). Pairs with BF16 n-gram table and mmproj. TODO: replace placeholder repo/revision/remote_path/size/sha256 once published."
-        },
         "qwen4-xe2-q3l-d8": {
           "filename": "Qwen4-35B-A3B-XE2-Q3_L-D8.sluice",
-          "repo": "TODO-owner/Qwen4-35B-A3B-XE2-SLUICE",
-          "revision": "00000000",
+          "repo": "holden093/Qwen4-35B-A3B-XE2",
+          "revision": "main",
           "remote_path": "Qwen4-35B-A3B-XE2-Q3_L-D8.sluice",
-          "size": 1,
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000002",
-          "notes": ".sluice v1 XE2_Q3_L (depth-8). Pairs with BF16 n-gram table and mmproj. TODO: replace placeholder repo/revision/remote_path/size/sha256 once published."
+          "size": 18026283776,
+          "sha256": "8cc9e146a36d59db0f3dd2565981ec46a91ebabee0d80dfbce6525d525c711be",
+          "notes": "Recommended Lunar Lake default. .sluice v1 with XE2_Q8 dense projections, {XE2_Q3, XE2_Q4} GSQ-RCO routed experts, and baked-in depth-1 MTP head and BF16 PLE projections. Pairs with qwen4-ple-bf16 and qwen4-mmproj-bf16."
         },
-        "qwen4-xe2-q3m-d4": {
-          "filename": "Qwen4-35B-A3B-XE2-Q3_M-D4.sluice",
-          "repo": "TODO-owner/Qwen4-35B-A3B-XE2-SLUICE",
-          "revision": "00000000",
-          "remote_path": "Qwen4-35B-A3B-XE2-Q3_M-D4.sluice",
-          "size": 1,
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000003",
-          "notes": ".sluice v1 XE2_Q3_M (depth-4). Pairs with BF16 n-gram table and mmproj. TODO: replace placeholder repo/revision/remote_path/size/sha256 once published."
+        "qwen4-xe2-q4-d8": {
+          "filename": "Qwen4-35B-A3B-XE2-Q4-D8.sluice",
+          "repo": "holden093/Qwen4-35B-A3B-XE2",
+          "revision": "main",
+          "remote_path": "Qwen4-35B-A3B-XE2-Q4-D8.sluice",
+          "size": 21767602944,
+          "sha256": "cbc8a9576caabf206dcf397412f174165e4e8af8eee12f4f32a17f3048c3327b",
+          "notes": "Maximum quality. .sluice v1 with XE2_Q8 dense projections, uniform XE2_Q4 routed experts, and baked-in depth-1 MTP head and BF16 PLE projections. Pairs with qwen4-ple-bf16 and qwen4-mmproj-bf16."
         },
         "qwen4-ple-bf16": {
           "kind": "table",
           "filename": "Qwen4-35B-A3B-PLE-BF16.gguf",
-          "repo": "TODO-owner/Qwen4-35B-A3B-XE2-SLUICE",
-          "revision": "00000000",
+          "repo": "holden093/Qwen4-35B-A3B-XE2",
+          "revision": "main",
           "remote_path": "Qwen4-35B-A3B-PLE-BF16.gguf",
-          "size": 40960917696,
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000004",
-          "notes": "BF16 n-gram (PLE) table. Pass with --ngram-table. TODO: replace placeholder repo/revision/remote_path/size/sha256 once published."
+          "size": 40960921600,
+          "sha256": "39e530d2a1ddd0eb5d81278a3f69bfd9f6c947aacc1ede44c52aa5a6b5251122",
+          "notes": "Shared standalone BF16 n-gram (PLE) table (4096-byte aligned). Pass with --ngram-table when stored elsewhere."
         },
         "qwen4-mmproj-bf16": {
           "kind": "mmproj",
           "filename": "Qwen4-35B-A3B-mmproj-BF16.gguf",
-          "repo": "TODO-owner/Qwen4-35B-A3B-XE2-SLUICE",
-          "revision": "00000000",
+          "repo": "holden093/Qwen4-35B-A3B-XE2",
+          "revision": "main",
           "remote_path": "Qwen4-35B-A3B-mmproj-BF16.gguf",
-          "size": 1,
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000005",
-          "notes": "BF16 vision projector (mmproj). TODO: replace placeholder repo/revision/remote_path/size/sha256 once published."
+          "size": 902821920,
+          "sha256": "c42ecdebb3c7d73f72351fadd6ca8f7dc48d9020813832907151f88e5d2bb16c",
+          "notes": "Shared standalone BF16 vision projector (qwen3vl_merger, 334 tensors). Pass with --mmproj when stored elsewhere."
         }
       }
     }

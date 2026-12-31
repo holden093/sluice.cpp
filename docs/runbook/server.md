@@ -7,7 +7,7 @@ It runs `.sluice` v1 model files (`XE2_Q8`, `XE2_Q4`, `XE2_Q3`, and `XE2_Q2` wit
 ## Quick start
 
 ```sh
-build/sluice-download qwen4-xe2-q4-d8
+build/sluice-download qwen4-xe2-q3l-d8
 build/sluice-server
 ```
 

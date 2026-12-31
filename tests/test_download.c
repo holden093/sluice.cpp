@@ -87,7 +87,7 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
 
     assert(dl_catalog_load(real_catalog, &cat, err, sizeof(err)) == 0);
     assert(cat.version == 1);
-    assert(cat.default_model != NULL && strcmp(cat.default_model, "qwen4-xe2-q4-d8") == 0);
+    assert(cat.default_model != NULL && strcmp(cat.default_model, "qwen4-xe2-q3l-d8") == 0);
     assert(cat.models_dir != NULL && strcmp(cat.models_dir, "models") == 0);
     assert(cat.server.has_unix && cat.server.unix_enabled == 1 && cat.server.unix_path == NULL);
     assert(cat.server.has_host && strcmp(cat.server.host, "127.0.0.1") == 0);
@@ -96,15 +96,17 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
     assert(cat.server.has_grow_background && cat.server.grow_background == 1);
     assert(cat.server.has_preload_hot && cat.server.preload_hot == 1);
     assert(cat.server.has_queue && cat.server.queue == 4);
-    assert(cat.count == 5u);
+    assert(cat.count == 4u);
 
-    const dl_entry *e = dl_catalog_find(&cat, "qwen4-xe2-q4-d8");
+    const dl_entry *e = dl_catalog_find(&cat, "qwen4-xe2-q3l-d8");
     assert(e != NULL);
     assert(strcmp(e->model, "qwen4-35b-a3b") == 0);
     assert(strcmp(e->profile, "qwen4exp") == 0);
     assert(strcmp(e->runs_on, "gpu-cpu") == 0);
-    assert(strcmp(e->filename, "Qwen4-35B-A3B-XE2-Q4-D8.sluice") == 0);
-    assert(e->has_size && e->has_sha256);
+    assert(strcmp(e->filename, "Qwen4-35B-A3B-XE2-Q3_L-D8.sluice") == 0);
+    assert(strcmp(e->repo, "holden093/Qwen4-35B-A3B-XE2") == 0);
+    assert(strcmp(e->revision, "main") == 0);
+    assert(e->has_size && e->size == 18026283776ULL && e->has_sha256);
     assert(e->table != NULL && strcmp(e->table, "qwen4-ple-bf16") == 0);
     assert(e->mmproj != NULL && strcmp(e->mmproj, "qwen4-mmproj-bf16") == 0);
     assert(e->settings.has_ctx_size && e->settings.ctx_size == 32768);
@@ -131,22 +133,22 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
     assert(non_thinking->settings.has_presence_penalty && fabs(non_thinking->settings.presence_penalty - 1.5) < 1e-9);
     assert(dl_preset_find(e, "missing") == NULL);
 
-    const dl_entry *q3l = dl_catalog_find(&cat, "qwen4-xe2-q3l-d8");
-    assert(q3l != NULL && q3l->table != NULL && strcmp(q3l->table, "qwen4-ple-bf16") == 0);
-    assert(q3l->mmproj != NULL && strcmp(q3l->mmproj, "qwen4-mmproj-bf16") == 0);
-    assert(dl_preset_find(q3l, "thinking") != NULL && dl_preset_find(q3l, "non-thinking") != NULL);
-    const dl_entry *q3m = dl_catalog_find(&cat, "qwen4-xe2-q3m-d4");
-    assert(q3m != NULL && q3m->table != NULL && strcmp(q3m->table, "qwen4-ple-bf16") == 0);
-    assert(q3m->mmproj != NULL && strcmp(q3m->mmproj, "qwen4-mmproj-bf16") == 0);
-    assert(dl_preset_find(q3m, "thinking") != NULL && dl_preset_find(q3m, "non-thinking") != NULL);
+    const dl_entry *q4 = dl_catalog_find(&cat, "qwen4-xe2-q4-d8");
+    assert(q4 != NULL && strcmp(q4->filename, "Qwen4-35B-A3B-XE2-Q4-D8.sluice") == 0);
+    assert(q4->has_size && q4->size == 21767602944ULL && q4->has_sha256);
+    assert(q4->table != NULL && strcmp(q4->table, "qwen4-ple-bf16") == 0);
+    assert(q4->mmproj != NULL && strcmp(q4->mmproj, "qwen4-mmproj-bf16") == 0);
+    assert(dl_preset_find(q4, "thinking") != NULL && dl_preset_find(q4, "non-thinking") != NULL);
+    assert(dl_catalog_find(&cat, "qwen4-xe2-q3m-d4") == NULL);
     const dl_entry *tbl = dl_catalog_find(&cat, "qwen4-ple-bf16");
     assert(tbl != NULL && tbl->kind != NULL && strcmp(tbl->kind, "table") == 0);
-    assert(tbl->size == 40960917696ULL);
+    assert(tbl->size == 40960921600ULL);
     assert(tbl->table == NULL && tbl->mmproj == NULL && tbl->npresets == 0u);
     assert(tbl->profile != NULL && strcmp(tbl->profile, "qwen4exp") == 0);
     const dl_entry *mm = dl_catalog_find(&cat, "qwen4-mmproj-bf16");
     assert(mm != NULL && mm->kind != NULL && strcmp(mm->kind, "mmproj") == 0);
     assert(mm->filename != NULL && strcmp(mm->filename, "Qwen4-35B-A3B-mmproj-BF16.gguf") == 0);
+    assert(mm->has_size && mm->size == 902821920ULL && mm->has_sha256);
     assert(mm->table == NULL && mm->mmproj == NULL && mm->npresets == 0u);
     assert(mm->profile != NULL && strcmp(mm->profile, "qwen4exp") == 0);
     dl_catalog_free(&cat);
