@@ -14,6 +14,11 @@
 #include "yyjson.h"
 
 #define BATCH 16  // tokens of the prompt that one step processes
+#define STUB_EXP_LAYERS 40
+#define STUB_EXP_PER_LAYER 256
+#define STUB_EXP_TOTAL (STUB_EXP_LAYERS * STUB_EXP_PER_LAYER)
+#define STUB_EXP_SLOTS_TOTAL 5301
+#define STUB_EXP_SLOTS_USED 5120
 
 // The stand-in's tokens: a byte is its own token (0..255), and these are markers.
 enum {
@@ -90,6 +95,14 @@ struct engine {
     long long context_used;
     long long processed;  // tokens of prompts that were processed (engine_stub_processed)
     int64_t cache_hits, cache_misses, cache_bytes_read;
+    int exp_telem_on;
+    uint32_t exp_tick;
+    uint8_t exp_tier[STUB_EXP_TOTAL];
+    uint32_t exp_routed[STUB_EXP_TOTAL];
+    uint32_t exp_misses[STUB_EXP_TOTAL];
+    uint8_t exp_tier_out[STUB_EXP_TOTAL];
+    uint32_t exp_routed_out[STUB_EXP_TOTAL];
+    uint32_t exp_misses_out[STUB_EXP_TOTAL];
     // of the worker, for the turn in progress
     int64_t completion, prompt, cached;
     const char *matched;  // the stop string that ended the reply
@@ -701,6 +714,13 @@ engine *engine_stub_create(const engine_stub_options *opt) {
     e->max_points = opt->max_points > 0 && opt->max_points < 64 ? opt->max_points : 8;
     if (opt->key_extra) snprintf(e->key_extra, sizeof e->key_extra, "%s", opt->key_extra);
     e->ready_at = now_ms() + opt->load_ms;
+    for (int l = 0; l < STUB_EXP_LAYERS; l++) {
+        for (int x = 0; x < STUB_EXP_PER_LAYER; x++) {
+            uint32_t h = ((uint32_t)l * 2654435761u ^ (uint32_t)x * 2246822519u) % 100u;
+            size_t idx = (size_t)l * STUB_EXP_PER_LAYER + (size_t)x;
+            e->exp_tier[idx] = h < 50u ? 0 : (h < 52u ? 2 : 1);
+        }
+    }
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
@@ -848,6 +868,55 @@ void engine_get_status(engine *e, engine_status *s) {
         .n_thinking_levels = 4,
         .draft_max = 0,
     };
+}
+
+void engine_set_experts_telemetry(engine *e, int on) {
+    if (!e) return;
+    pthread_mutex_lock(&e->lock);
+    int next = on ? 1 : 0;
+    if (next && !e->exp_telem_on) {
+        memset(e->exp_routed, 0, sizeof e->exp_routed);
+        memset(e->exp_misses, 0, sizeof e->exp_misses);
+    }
+    e->exp_telem_on = next;
+    pthread_mutex_unlock(&e->lock);
+}
+
+int engine_get_experts(engine *e, engine_experts *out, int reset) {
+    if (!e || !out) return -1;
+    if (now_ms() < e->ready_at) return -1;
+    pthread_mutex_lock(&e->lock);
+    if (e->exp_telem_on) {
+        uint32_t tick = ++e->exp_tick;
+        int hits_per_layer = e->active ? 8 : 2;
+        for (int l = 0; l < STUB_EXP_LAYERS; l++) {
+            for (int k = 0; k < hits_per_layer; k++) {
+                uint32_t h = (tick * 2654435761u + (uint32_t)l * 2246822519u + (uint32_t)k * 3266489917u) >> 16;
+                uint32_t idx_in_layer = (h % 100u < 60u) ? (h % 24u) : (h % STUB_EXP_PER_LAYER);
+                size_t idx = (size_t)l * STUB_EXP_PER_LAYER + idx_in_layer;
+                e->exp_routed[idx] += 1;
+                if (e->exp_tier[idx] == 1) e->exp_misses[idx] += 1;
+            }
+        }
+    }
+    memcpy(e->exp_tier_out, e->exp_tier, sizeof e->exp_tier);
+    memcpy(e->exp_routed_out, e->exp_routed, sizeof e->exp_routed);
+    memcpy(e->exp_misses_out, e->exp_misses, sizeof e->exp_misses);
+    if (reset) {
+        memset(e->exp_routed, 0, sizeof e->exp_routed);
+        memset(e->exp_misses, 0, sizeof e->exp_misses);
+    }
+    pthread_mutex_unlock(&e->lock);
+    *out = (engine_experts){
+        .n_layers = STUB_EXP_LAYERS,
+        .n_experts = STUB_EXP_PER_LAYER,
+        .slots_used = STUB_EXP_SLOTS_USED,
+        .slots_total = STUB_EXP_SLOTS_TOTAL,
+        .tier = e->exp_tier_out,
+        .routed = e->exp_routed_out,
+        .misses = e->exp_misses_out,
+    };
+    return 0;
 }
 
 const char *const *engine_presets(const engine *e) {

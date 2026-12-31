@@ -178,6 +178,31 @@ void engine_get_status(engine *e, engine_status *s) {
                          .n_cache_events = 1, .gpu_throttled = -1, .thinking_levels = levels, .n_thinking_levels = 2};
 }
 
+static int fake_exp_telem;
+
+void engine_set_experts_telemetry(engine *e, int on) {
+    (void)e;
+    fake_exp_telem = on ? 1 : 0;
+}
+
+int engine_get_experts(engine *e, engine_experts *out, int reset) {
+    (void)reset;
+    if (!e || !out || (e->options & OPT_LOADING)) return -1;
+    static const uint8_t tier[8] = {0, 1, 2, 3, 0, 1, 0, 1};
+    static const uint32_t routed[8] = {3, 1, 0, 2, 0, 0, 1, 0};
+    static const uint32_t misses[8] = {0, 1, 0, 0, 0, 0, 0, 0};
+    *out = (engine_experts){
+        .n_layers = 2,
+        .n_experts = 4,
+        .slots_used = 4,
+        .slots_total = 6,
+        .tier = tier,
+        .routed = routed,
+        .misses = misses,
+    };
+    return 0;
+}
+
 const char *const *engine_presets(const engine *e) {
     (void)e;
     static const char *const presets[] = {"coder", "planner", NULL};

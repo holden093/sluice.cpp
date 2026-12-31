@@ -67,6 +67,29 @@ def run_model(path, name):
         for absent in ("sluice_gpu_clock_mhz ", "sluice_gpu_throttled "):
             if absent in mtxt:
                 failed.append("%s GET /metrics unexpectedly emitted %r on CPU-only" % (name, absent))
+    # Verify /v1/sluice/experts enables telemetry, then records routed lookups on the next turn.
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("GET", "/v1/sluice/experts")
+    r = c.getresponse()
+    ex0 = json.loads(r.read().decode("utf-8", "replace"))
+    c.close()
+    if r.status != 200 or not ex0.get("available"):
+        failed.append("%s GET /v1/sluice/experts initial: HTTP %d %r" % (name, r.status, ex0))
+    else:
+        nl, ne = ex0["n_layers"], ex0["n_experts"]
+        if nl <= 0 or ne <= 0 or len(ex0["tier"]) != nl * ne or not set(ex0["tier"]).issubset({"0", "1", "2", "3"}):
+            failed.append("%s GET /v1/sluice/experts bad dims/tier: %dx%d" % (name, nl, ne))
+        st2, data2 = post("/v1/chat/completions", {"messages": [{"role": "user", "content": "expert telemetry turn"}], "max_tokens": 2})
+        if st2 != 200:
+            failed.append("%s post-telemetry turn failed: HTTP %d %s" % (name, st2, data2[:200]))
+        else:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            c.request("GET", "/v1/sluice/experts")
+            r = c.getresponse()
+            ex1 = json.loads(r.read().decode("utf-8", "replace"))
+            c.close()
+            if r.status != 200 or not ex1.get("available") or ex1.get("routed_total", 0) <= 0:
+                failed.append("%s GET /v1/sluice/experts after turn: HTTP %d routed_total=%r" % (name, r.status, ex1.get("routed_total")))
     p.stdin.close()  # the server ends at the end of its standard input (a signal to the emulator's launcher is not always passed on)
     try: p.wait(timeout=120)
     except subprocess.TimeoutExpired:

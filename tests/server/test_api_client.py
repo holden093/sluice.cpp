@@ -579,7 +579,8 @@ def test_key_and_bind(binary):
         json_type = {"Content-Type": "application/json"}
         check(call(s.tcp(), "GET", "/health")[0] == 200, "/health needs no key")
         for method, path, body in [("GET", "/v1/models", None), ("GET", "/v1/sluice/status", None), ("GET", "/metrics", None),
-                                   ("GET", "/v1/sluice/events", None), ("POST", "/v1/chat/completions", chat),
+                                   ("GET", "/v1/sluice/events", None), ("GET", "/v1/sluice/experts", None),
+                                   ("GET", "/v1/sluice/experts/stream", None), ("POST", "/v1/chat/completions", chat),
                                    ("GET", "/nowhere", None)]:
             for auth in ({}, {"Authorization": "Bearer " + KEY[:-1] + "x"}):
                 status, data = call(s.tcp(), method, path, dict(json_type, **auth), body)
@@ -1434,6 +1435,87 @@ def test_events(s, make):
     until(free, "closed subscribers keep their places")
 
 
+def test_experts(s, make):
+    conn = make()
+    status, headers, body = get(conn, "/v1/sluice/experts")
+    check(status == 200 and headers["Content-Type"] == "application/json", "experts GET %d" % status)
+    ex = json.loads(body)
+    check(ex["api_version"] == 1 and ex["available"] is True, "experts header %r" % list(ex))
+    nl, ne = ex["n_layers"], ex["n_experts"]
+    total = nl * ne
+    check(nl == 40 and ne == 256 and total == 10240, "experts dims %dx%d" % (nl, ne))
+    check(ex["slots_used"] == 5120 and ex["slots_total"] == 5301, "experts slots")
+    tier = ex["tier"]
+    check(isinstance(tier, str) and len(tier) == total and set(tier).issubset({"0", "1", "2", "3"}), "experts tier")
+    check(ex["ram_experts"] == tier.count("0") and ex["nvme_experts"] == tier.count("1")
+          and ex["prefetched_experts"] == tier.count("2") and ex["pinned_experts"] == tier.count("3"),
+          "experts tier counts")
+    check(ex["ram_experts"] + ex["nvme_experts"] + ex["prefetched_experts"] + ex["pinned_experts"] == total,
+          "experts tier sum")
+    check(len(ex["routed"]) == total and len(ex["misses"]) == total, "experts array lens")
+    check(ex["routed_total"] == sum(ex["routed"]) and ex["misses_total"] == sum(ex["misses"]), "experts sums")
+    check(ex["routed_total"] > 0, "experts routed delta positive")
+
+    status, _, body = get(conn, "/v1/sluice/experts", "HEAD")
+    check(status == 200 and body == b"", "HEAD experts")
+    status, headers, body = get(conn, "/v1/sluice/experts", "POST")
+    check(status == 405 and headers["Allow"] == "GET, HEAD", "POST experts 405: %d" % status)
+    error_of(json.loads(body), "method_not_allowed")
+    status, headers, body = get(conn, "/v1/sluice/experts/stream", "HEAD")
+    check(status == 405 and headers["Allow"] == "GET", "HEAD experts/stream 405: %d" % status)
+
+    # SSE stream receives JSON frames, updates active_streams{kind="experts"}, and caps at 8 subscribers.
+    c = make()
+    c.request("GET", "/v1/sluice/experts/stream")
+    r = c.getresponse()
+    check(r.status == 200 and r.getheader("Content-Type") == "text/event-stream", "experts stream headers")
+    got, buf, stop = [], [b""], threading.Event()
+
+    def read():
+        while not stop.is_set():
+            try:
+                piece = r.read1(16384)
+            except (OSError, ValueError, http.client.HTTPException):
+                return
+            if not piece:
+                return
+            buf[0] += piece
+            while b"\n\n" in buf[0]:
+                block, buf[0] = buf[0].split(b"\n\n", 1)
+                if block.startswith(b"data: "):
+                    got.append(json.loads(block[6:]))
+
+    t = threading.Thread(target=read, daemon=True)
+    t.start()
+    until(lambda: len(got) >= 2, "no expert SSE frames", 2)
+    check(got[0]["available"] is True and got[1]["routed_total"] > 0, "expert SSE payload")
+    m = metrics(make())
+    check(m.get(("sluice_active_streams", (("kind", "experts"),)), 0) == 1, "active experts stream metric")
+
+    others = []
+    for i in range(7):
+        o = make()
+        o.request("GET", "/v1/sluice/experts/stream")
+        check(o.getresponse().status == 200, "expert subscriber %d" % (i + 2))
+        others.append(o)
+    status, _, body = get(make(), "/v1/sluice/experts/stream")
+    check(status == 429, "ninth expert subscriber: %d" % status)
+    error_of(json.loads(body), "busy")
+    check(metrics(make()).get(("sluice_active_streams", (("kind", "experts"),)), 0) == 8, "8 active expert streams")
+
+    for o in others:
+        o.sock.shutdown(socket.SHUT_RDWR) if o.sock else None
+        o.close()
+    stop.set()
+    c.sock.shutdown(socket.SHUT_RDWR)
+    t.join(5)
+    check(not t.is_alive(), "expert reader did not end")
+    r.close()
+    c.close()
+    until(lambda: metrics(make()).get(("sluice_active_streams", (("kind", "experts"),)), 0) == 0,
+          "closed expert streams keep their places")
+
+
 def main():
     binary, work = os.path.abspath(sys.argv[1]), sys.argv[2]
     os.makedirs(work, exist_ok=True)
@@ -1449,7 +1531,7 @@ def main():
             return s.unix()
 
         for make in (tcp, unix):
-            for test in (test_basic_endpoints, test_browser_rules, test_answers, test_tools, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_metrics,
+            for test in (test_basic_endpoints, test_browser_rules, test_answers, test_tools, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_experts, test_metrics,
                          test_messages, test_message_errors, test_message_leniency, test_message_tools, test_message_dropped_tools,
                          test_message_thinking, test_message_prefill, test_version_log,
                          test_count_tokens, test_model_names, test_slow_count, test_count_log,

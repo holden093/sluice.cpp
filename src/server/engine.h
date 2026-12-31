@@ -293,6 +293,24 @@ int engine_next(engine *e, engine_event *ev);
 //
 // A snapshot; its pointers live until the next call.
 void engine_get_status(engine *e, engine_status *s);
+
+typedef struct {
+    int n_layers;
+    int n_experts;
+    int slots_used;
+    int slots_total;
+    // Pointers valid until the next engine_get_experts() call on this engine.
+    const uint8_t *tier;    // [n_layers * n_experts]: 0=RAM, 1=NVMe, 2=prefetched, 3=pinned
+    const uint32_t *routed; // [n_layers * n_experts]: lookups since last snapshot
+    const uint32_t *misses; // [n_layers * n_experts]: NVMe misses since last snapshot
+} engine_experts;
+
+// Opt-in active-expert telemetry toggle (0 = off, zero hot-path overhead; 1 = on).
+void engine_set_experts_telemetry(engine *e, int on);
+// Fills *out with a snapshot (resetting routed/misses deltas when reset != 0).
+// Returns 0 on success, -1 if this engine has no routed experts (or model is loading).
+int engine_get_experts(engine *e, engine_experts *out, int reset);
+
 // The preset names, ended by NULL; they live as long as the engine.
 const char *const *engine_presets(const engine *e);
 // Stops any turn, ends the worker and frees everything.

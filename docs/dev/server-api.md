@@ -368,7 +368,7 @@ The same rules as for the other endpoints apply: the browser rules and the API k
 |---|---|---|
 | `sluice_requests_total{endpoint,code}` | counter | Requests answered. `endpoint` is one of the paths on this page, or `other`. `code` is the HTTP status. A request refused before its path was read counts as `other`. A request whose client left before the answer is not counted. A stream counts when it starts. |
 | `sluice_queue_length` | gauge | Requests waiting. |
-| `sluice_active_streams{kind}` | gauge | Open streams: `chat` (a streamed answer) and `events` (status streams). |
+| `sluice_active_streams{kind}` | gauge | Open streams: `chat` (a streamed answer), `events` (status streams), and `experts` (expert map streams). |
 | `sluice_generated_tokens_total` | counter | Tokens generated. |
 | `sluice_prompt_tokens_total` | counter | Prompt tokens. |
 | `sluice_cached_tokens_total` | counter | Prompt tokens that were reused. |
@@ -406,6 +406,38 @@ These endpoints are under `/v1/sluice/`. Other OpenAI-style servers do not have 
 
 - `GET /v1/sluice/status` returns one JSON object: the state now.
 - `GET /v1/sluice/events` is an SSE stream of the same object. The server sends it once at connect, then when it changes, at most 4 times a second. At most 8 such streams can be open. The next one gets status 429.
+- `GET /v1/sluice/experts` (also `HEAD`) returns one JSON snapshot of the model's routed expert residency and lookup deltas since the previous snapshot.
+- `GET /v1/sluice/experts/stream` is an SSE stream of the same expert snapshot object, broadcast at most 4 times a second (shared snapshot: all subscribers receive the same serialized JSON). At most 8 such streams can be open; the next one gets status 429 (`busy`).
+
+Both expert endpoints require the API key when one is set (TCP), and obey the same browser rules as the other endpoints.
+
+### Active-expert telemetry lifecycle
+
+Expert routing counters in the engine stay **off by default** (zero hot-path overhead when nobody watches them). Requesting `GET /v1/sluice/experts` or opening `GET /v1/sluice/experts/stream` automatically turns telemetry on. When no expert stream is open and no poll arrives for 10 seconds, the server automatically turns telemetry back off.
+
+When one or more subscribers are connected to `/v1/sluice/experts/stream`, `GET /v1/sluice/experts` reuses the latest shared snapshot if it is less than 250 ms old so polling does not double-reset the delta counters.
+
+### Expert snapshot fields
+
+When the engine has routed experts (and is ready):
+
+| Field | Meaning |
+|---|---|
+| `api_version` | Version of this object (`1`). |
+| `available` | `true` when expert telemetry is available, `false` otherwise. |
+| `n_layers`, `n_experts` | Model dimensions (routed experts per layer). |
+| `slots_used`, `slots_total` | Resident cache slots used and total slot capacity. |
+| `ram_experts`, `nvme_experts`, `prefetched_experts`, `pinned_experts` | Counts of experts in each tier (`ram + nvme + prefetched + pinned == n_layers * n_experts`). |
+| `routed_total`, `misses_total` | Sums of `routed` and `misses` over all `n_layers * n_experts` entries since the previous snapshot. |
+| `tier` | String of length `n_layers * n_experts` in layer-major order. Each character encodes the tier: `'0'` = RAM, `'1'` = NVMe, `'2'` = prefetched, `'3'` = pinned. |
+| `routed` | Array of `n_layers * n_experts` lookup counts since the previous snapshot (delta reset on read). |
+| `misses` | Array of `n_layers * n_experts` NVMe miss counts since the previous snapshot (delta reset on read). |
+
+When the engine has no routed experts or is still loading:
+
+```json
+{"api_version": 1, "available": false, "n_layers": 0, "n_experts": 0}
+```
 
 ### Status fields
 

@@ -17,6 +17,8 @@
 #include "yyjson.h"
 
 #define EVENT_MS 250  // between two status events of one subscriber
+#define EXPERT_EVENT_MS 250      // between two expert map SSE events (<= 4 Hz)
+#define EXPERT_IDLE_OFF_MS 10000 // turn expert telemetry off after 10 s idle
 #define MAX_PUMP 64   // engine events passed on before the sockets are looked at again
 #define MAX_NOTED 64  // different values of one kind that are logged
 #define NOTED_BYTES 64
@@ -75,10 +77,11 @@ typedef struct sub {
 } sub;
 
 // the endpoints, in the order of the routes; "other" is every other target
-static const char *const endpoints[] = {"/v1/chat/completions", "/health",          "/v1/models", "/v1/sluice/status",
-                                        "/v1/sluice/events",    "/metrics",         "/v1/messages",
-                                        "/v1/messages/count_tokens", "other"};
-#define N_ENDPOINTS 9
+static const char *const endpoints[] = {"/v1/chat/completions", "/health",                  "/v1/models",
+                                        "/v1/sluice/status",    "/v1/sluice/events",        "/metrics",
+                                        "/v1/messages",         "/v1/messages/count_tokens", "/v1/sluice/experts",
+                                        "/v1/sluice/experts/stream", "other"};
+#define N_ENDPOINTS 11
 // the statuses that the server sends; 0 is any other
 static const int codes[] = {200, 400, 401, 403, 404, 405, 408, 413, 415, 421, 429, 431, 500, 503, 529, 0};
 #define N_CODES 16
@@ -93,6 +96,14 @@ struct api {
     int n_tokenizing; // jobs with tok == 1 in the queue, and the orphans: the tokenizations in flight
     sub *subs;
     int n_subs;
+    sub *expert_subs;
+    int n_expert_subs;
+    long long next_expert_check;
+    int experts_telem_on;
+    long long experts_last_seen;
+    long long expert_idle_ms;
+    char *last_experts_json;
+    long long last_experts_at;
     pending_count *counts;
     int n_counts;
     long long next_check;
@@ -973,8 +984,8 @@ static void sub_send(sub *s, const char *status, long long now) {
     srv_sse_send(s->conn, NULL, status);  // a failure ends in sub_closed
 }
 
-static void sweep_subs(api *a) {
-    for (sub **p = &a->subs; *p;) {
+static void sweep_sub_list(sub **head, int *count) {
+    for (sub **p = head; *p;) {
         sub *s = *p;
         if (s->conn) {
             p = &s->next;
@@ -983,8 +994,188 @@ static void sweep_subs(api *a) {
         *p = s->next;
         free(s->last);
         free(s);
-        a->n_subs--;
+        (*count)--;
     }
+}
+
+static void sweep_subs(api *a) {
+    sweep_sub_list(&a->subs, &a->n_subs);
+}
+
+static void experts_touch(api *a, long long now) {
+    if (!a->experts_telem_on) {
+        engine_set_experts_telemetry(a->e, 1);
+        a->experts_telem_on = 1;
+    }
+    a->experts_last_seen = now;
+}
+
+static void experts_maybe_idle_off(api *a, long long now) {
+    if (!a->n_expert_subs && a->experts_telem_on && now - a->experts_last_seen >= a->expert_idle_ms) {
+        engine_set_experts_telemetry(a->e, 0);
+        a->experts_telem_on = 0;
+        free(a->last_experts_json);
+        a->last_experts_json = NULL;
+    }
+}
+
+static int text_append_bytes(text *t, const char *s, size_t n) {
+    if (t->len + n + 1 > t->cap) {
+        size_t cap = t->cap ? t->cap : 256;
+        while (cap < t->len + n + 1) cap *= 2;
+        char *p = realloc(t->p, cap);
+        if (!p) return -1;
+        t->p = p;
+        t->cap = cap;
+    }
+    memcpy(t->p + t->len, s, n);
+    t->len += n;
+    t->p[t->len] = '\0';
+    return 0;
+}
+
+static int append_u32_array(text *t, const uint32_t *arr, size_t n, unsigned long long *sum) {
+    if (text_append_bytes(t, "[", 1)) return -1;
+    char buf[32];
+    for (size_t i = 0; i < n; i++) {
+        uint32_t v = arr ? arr[i] : 0;
+        *sum += (unsigned long long)v;
+        int len = snprintf(buf, sizeof buf, i ? ",%u" : "%u", v);
+        if (len < 0 || text_append_bytes(t, buf, (size_t)len)) return -1;
+    }
+    return text_append_bytes(t, "]", 1);
+}
+
+static char *build_experts_json(api *a) {
+    engine_experts ex;
+    if (engine_get_experts(a->e, &ex, 1) < 0 || ex.n_layers <= 0 || ex.n_experts <= 0 || !ex.tier ||
+        (size_t)ex.n_layers > SIZE_MAX / (size_t)ex.n_experts) {
+        return strdup("{\"api_version\":1,\"available\":false,\"n_layers\":0,\"n_experts\":0}");
+    }
+    const size_t total = (size_t)ex.n_layers * (size_t)ex.n_experts;
+    char *tier = malloc(total + 1);
+    if (!tier) return NULL;
+    size_t counts[4] = {0, 0, 0, 0};
+    for (size_t i = 0; i < total; i++) {
+        uint8_t tv = ex.tier[i] <= 3 ? ex.tier[i] : 1;
+        tier[i] = (char)('0' + tv);
+        counts[tv]++;
+    }
+    tier[total] = '\0';
+
+    text routed_txt = {0}, misses_txt = {0};
+    unsigned long long routed_total = 0, misses_total = 0;
+    int bad = append_u32_array(&routed_txt, ex.routed, total, &routed_total);
+    bad |= append_u32_array(&misses_txt, ex.misses, total, &misses_total);
+
+    text out = {0};
+    if (!bad) {
+        char head[512];
+        int hlen = snprintf(head, sizeof head,
+                            "{\"api_version\":1,\"available\":true,\"n_layers\":%d,\"n_experts\":%d,"
+                            "\"slots_used\":%d,\"slots_total\":%d,"
+                            "\"ram_experts\":%zu,\"nvme_experts\":%zu,\"prefetched_experts\":%zu,\"pinned_experts\":%zu,"
+                            "\"routed_total\":%llu,\"misses_total\":%llu,\"tier\":\"",
+                            ex.n_layers, ex.n_experts, ex.slots_used, ex.slots_total,
+                            counts[0], counts[1], counts[2], counts[3], routed_total, misses_total);
+        bad |= hlen < 0 || text_append_bytes(&out, head, (size_t)hlen);
+        bad |= text_append_bytes(&out, tier, total);
+        bad |= text_append_bytes(&out, "\",\"routed\":", 11);
+        bad |= text_append_bytes(&out, routed_txt.p, routed_txt.len);
+        bad |= text_append_bytes(&out, ",\"misses\":", 10);
+        bad |= text_append_bytes(&out, misses_txt.p, misses_txt.len);
+        bad |= text_append_bytes(&out, "}", 1);
+    }
+    free(tier);
+    free(routed_txt.p);
+    free(misses_txt.p);
+    if (bad) {
+        free(out.p);
+        return NULL;
+    }
+    return out.p;
+}
+
+static void experts_get(api *a, srv_conn *c) {
+    long long now = now_ms();
+    experts_touch(a, now);
+    if (a->n_expert_subs > 0 && a->last_experts_json && now - a->last_experts_at < EXPERT_EVENT_MS) {
+        srv_respond(c, 200, "application/json", NULL, a->last_experts_json, strlen(a->last_experts_json));
+        return;
+    }
+    char *json = build_experts_json(a);
+    if (!json) {
+        srv_respond_error(c, 500, "server_error", "The server is out of memory.", "Try again later.");
+        return;
+    }
+    free(a->last_experts_json);
+    a->last_experts_json = json;
+    a->last_experts_at = now;
+    srv_respond(c, 200, "application/json", NULL, json, strlen(json));
+}
+
+static void subscribe_experts(api *a, srv_conn *c) {
+    sweep_sub_list(&a->expert_subs, &a->n_expert_subs);
+    if (a->n_expert_subs >= API_MAX_SUBSCRIBERS) {
+        srv_respond_error(c, 429, "busy", "The server has too many expert streams.",
+                          "Close one, or poll /v1/sluice/experts.");
+        return;
+    }
+    long long now = now_ms();
+    experts_touch(a, now);
+    char *json = NULL;
+    if (a->last_experts_json && now - a->last_experts_at < EXPERT_EVENT_MS) {
+        json = a->last_experts_json;
+    } else {
+        json = build_experts_json(a);
+        if (!json) {
+            srv_respond_error(c, 500, "server_error", "The server is out of memory.", "Try again later.");
+            return;
+        }
+        free(a->last_experts_json);
+        a->last_experts_json = json;
+        a->last_experts_at = now;
+    }
+    sub *s = calloc(1, sizeof *s);
+    if (!s) {
+        srv_respond_error(c, 500, "server_error", "The server is out of memory.", "Try again later.");
+        return;
+    }
+    s->a = a;
+    s->conn = c;
+    srv_on_close(c, sub_closed, s);
+    s->next = a->expert_subs;
+    a->expert_subs = s;
+    a->n_expert_subs++;
+    if (a->n_expert_subs == 1 || a->next_expert_check < now) a->next_expert_check = now + EXPERT_EVENT_MS;
+    if (!srv_sse_start(c)) {
+        s->sent_at = now;
+        srv_sse_send(c, NULL, json);
+    }
+}
+
+static void publish_experts(api *a) {
+    sweep_sub_list(&a->expert_subs, &a->n_expert_subs);
+    long long now = now_ms();
+    if (!a->n_expert_subs) {
+        experts_maybe_idle_off(a, now);
+        return;
+    }
+    a->experts_last_seen = now;
+    if (now < a->next_expert_check) return;
+    char *json = build_experts_json(a);
+    if (json) {
+        free(a->last_experts_json);
+        a->last_experts_json = json;
+        a->last_experts_at = now;
+        for (sub *s = a->expert_subs; s; s = s->next) {
+            if (now - s->sent_at >= EXPERT_EVENT_MS) {
+                s->sent_at = now;
+                srv_sse_send(s->conn, NULL, json);
+            }
+        }
+    }
+    a->next_expert_check = now + EXPERT_EVENT_MS;
 }
 
 static void subscribe(api *a, srv_conn *c) {
@@ -1047,8 +1238,9 @@ static void metrics(api *a, srv_conn *c) {
     engine_status st;
     engine_get_status(a->e, &st);
     update_peaks(a, &st);
-    int events = 0;
+    int events = 0, expert_events = 0;
     for (const sub *s = a->subs; s; s = s->next) events += s->conn != NULL;
+    for (const sub *s = a->expert_subs; s; s = s->next) expert_events += s->conn != NULL;
     text t = {0};
     int bad = family(&t, "sluice_requests_total", "counter", "Requests answered, by endpoint and HTTP status.");
     for (int e = 0; e < N_ENDPOINTS; e++)
@@ -1061,9 +1253,10 @@ static void metrics(api *a, srv_conn *c) {
         }
     bad |= family(&t, "sluice_queue_length", "gauge", "Requests waiting behind the running one.");
     bad |= line(&t, "sluice_queue_length %d\n", a->n_queue);
-    bad |= family(&t, "sluice_active_streams", "gauge", "Open event streams: chat answers and status streams.");
+    bad |= family(&t, "sluice_active_streams", "gauge", "Open event streams: chat answers, status streams, and expert map streams.");
     bad |= line(&t, "sluice_active_streams{kind=\"chat\"} %d\n", a->running && a->running->conn && a->running->streaming);
     bad |= line(&t, "sluice_active_streams{kind=\"events\"} %d\n", events);
+    bad |= line(&t, "sluice_active_streams{kind=\"experts\"} %d\n", expert_events);
     const struct {
         const char *name, *help;
         unsigned long long value;
@@ -1150,15 +1343,16 @@ static void metrics(api *a, srv_conn *c) {
 
 void api_handle(srv_conn *c, const srv_request *r, void *user) {
     api *a = user;
-    static const char *const allow_of[] = {"POST", "GET, HEAD", "GET, HEAD", "GET, HEAD", "GET", "GET, HEAD", "POST", "POST"};
+    static const char *const allow_of[] = {"POST",      "GET, HEAD", "GET, HEAD", "GET, HEAD", "GET",
+                                           "GET, HEAD", "POST",      "POST",      "GET, HEAD", "GET"};
     int route = endpoint_of(r->target);
     if (route == N_ENDPOINTS - 1) route = -1;
     if (route < 0) {
         srv_respond_error(c, 404, "not_found", "No such endpoint.", "See docs/dev/server-api.md for the endpoints.");
         return;
     }
-    int ok = route == 0 || route >= 6 ? !strcmp(r->method, "POST")
-             : !strcmp(r->method, "GET") || (route != 4 && !strcmp(r->method, "HEAD"));
+    int ok = route == 0 || route == 6 || route == 7 ? !strcmp(r->method, "POST")
+             : !strcmp(r->method, "GET") || (route != 4 && route != 9 && !strcmp(r->method, "HEAD"));
     if (!ok) {
         char allow[32];
         snprintf(allow, sizeof allow, "Allow: %s\r\n", allow_of[route]);
@@ -1174,7 +1368,10 @@ void api_handle(srv_conn *c, const srv_request *r, void *user) {
     case 4: subscribe(a, c); break;
     case 5: metrics(a, c); break;
     case 6: chat(a, c, r); break;
-    default: count_tokens(a, c, r); break;
+    case 7: count_tokens(a, c, r); break;
+    case 8: experts_get(a, c); break;
+    case 9: subscribe_experts(a, c); break;
+    default: break;
     }
 }
 
@@ -1241,12 +1438,27 @@ void api_pump(api *a) {
         end_job(a, j);
     }
     publish(a);
+    publish_experts(a);
 }
 
 int api_wait_ms(const api *a) {
-    if (!a->subs) return -1;
-    long long left = a->next_check - now_ms();
-    return left < 1 ? 1 : left > EVENT_MS ? EVENT_MS : (int)left;
+    long long now = now_ms();
+    long long wait = -1;
+    if (a->subs) {
+        long long left = a->next_check - now;
+        left = left < 1 ? 1 : left > EVENT_MS ? EVENT_MS : left;
+        if (wait < 0 || left < wait) wait = left;
+    }
+    if (a->n_expert_subs) {
+        long long left = a->next_expert_check - now;
+        left = left < 1 ? 1 : left > EXPERT_EVENT_MS ? EXPERT_EVENT_MS : left;
+        if (wait < 0 || left < wait) wait = left;
+    } else if (a->experts_telem_on) {
+        long long left = (a->experts_last_seen + a->expert_idle_ms) - now;
+        left = left < 1 ? 1 : left > 60000 ? 60000 : left;
+        if (wait < 0 || left < wait) wait = left;
+    }
+    return wait < 0 ? -1 : (int)wait;
 }
 
 api *api_create(engine *e, int queue) {
@@ -1256,6 +1468,7 @@ api *api_create(engine *e, int queue) {
     a->e = e;
     a->max_queue = queue;
     a->max_prompt_bytes = API_DEFAULT_PROMPT_BYTES;
+    a->expert_idle_ms = EXPERT_IDLE_OFF_MS;
     a->peak_queue_length = 0;
     a->peak_context_used = -1;
     a->peak_cache_size_bytes = -1;
@@ -1269,6 +1482,10 @@ void api_set_log(api *a, FILE *log) { a->log = log; }
 void api_set_limits(api *a, long long max_prompt_bytes, long long max_prompt_tokens) {
     a->max_prompt_bytes = max_prompt_bytes > 0 ? max_prompt_bytes : API_DEFAULT_PROMPT_BYTES;
     a->max_prompt_tokens = max_prompt_tokens > 0 ? max_prompt_tokens : 0;
+}
+
+void api_set_expert_idle_ms(api *a, long long ms) {
+    a->expert_idle_ms = ms > 0 ? ms : EXPERT_IDLE_OFF_MS;
 }
 
 void api_destroy(api *a) {
@@ -1297,5 +1514,12 @@ void api_destroy(api *a) {
         free(a->subs);
         a->subs = next;
     }
+    while (a->expert_subs) {
+        sub *next = a->expert_subs->next;
+        free(a->expert_subs->last);
+        free(a->expert_subs);
+        a->expert_subs = next;
+    }
+    free(a->last_experts_json);
     free(a);
 }

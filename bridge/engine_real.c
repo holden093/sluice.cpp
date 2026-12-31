@@ -131,6 +131,9 @@ struct engine {
     atomic_int pts_count;   // for the status: read from the loop thread
     gpu_sysfs_reader gpu_sysfs;
     char gpu_reasons_out[128];
+    uint8_t *exp_tier;
+    uint32_t *exp_routed, *exp_misses;
+    size_t exp_cap;
     engine_token *bsuf[3];  // the token sequences that end a turn of the template (the profile's user, assistant and system suffix)
     int nbsuf[3], n_bsuf;
     int hw;                 // model_h_width, for drafting
@@ -1429,6 +1432,44 @@ void engine_get_status(engine *e, engine_status *s) {
     s->restore_point_bytes = (int64_t)e->point_bytes;
 }
 
+void engine_set_experts_telemetry(engine *e, int on) {
+    if (!e || !e->o.m) return;
+    model_set_expert_telemetry(e->o.m, on ? 1 : 0);
+}
+
+int engine_get_experts(engine *e, engine_experts *out, int reset) {
+    if (!e || !e->o.m || !out) return -1;
+    int nl = 0, ne = 0;
+    model_expert_dims(e->o.m, &nl, &ne);
+    if (nl <= 0 || ne <= 0 || (size_t)nl > SIZE_MAX / (size_t)ne) return -1;
+    const size_t total = (size_t)nl * (size_t)ne;
+    if (total > e->exp_cap) {
+        free(e->exp_tier);
+        free(e->exp_routed);
+        free(e->exp_misses);
+        e->exp_tier = xmalloc(total);
+        e->exp_routed = xmalloc(total * sizeof *e->exp_routed);
+        e->exp_misses = xmalloc(total * sizeof *e->exp_misses);
+        e->exp_cap = total;
+    }
+    ec_expert_snapshot snap = {
+        .tier = e->exp_tier,
+        .routed = e->exp_routed,
+        .misses = e->exp_misses,
+    };
+    if (model_expert_map_snapshot(e->o.m, &snap, total, reset ? 1 : 0) != 0) return -1;
+    *out = (engine_experts){
+        .n_layers = snap.n_layers,
+        .n_experts = snap.n_experts,
+        .slots_used = snap.slots_used,
+        .slots_total = snap.slots_total,
+        .tier = e->exp_tier,
+        .routed = e->exp_routed,
+        .misses = e->exp_misses,
+    };
+    return 0;
+}
+
 const char *const *engine_presets(const engine *e) { return (const char *const *)e->preset_names; }
 
 static void *strdup_n(const char *s, size_t n) { char *r = xmalloc(n + 1); memcpy(r, s, n); r[n] = 0; return r; }
@@ -1589,6 +1630,9 @@ void engine_destroy(engine *e) {
     pthread_mutex_destroy(&e->model_mu);
     pthread_mutex_destroy(&e->smu);
     if (!e->cpu_only) gpu_sysfs_destroy(&e->gpu_sysfs);
+    free(e->exp_tier);
+    free(e->exp_routed);
+    free(e->exp_misses);
     free(e->script);
     for (int i = 0; i < e->n_bsuf; i++) free(e->bsuf[i]);
     free(e->dlogits);
