@@ -566,6 +566,7 @@ int main(int argc, char **argv) {
     CHECK(tab && tab->part == 1 && tab->type == T_BF16 && tab->ne[0] == Q4S_PLE_ROW && tab->size == (uint64_t)Q4S_PLE_ROWS * (uint64_t)Q4S_PLE_ROW * 2, "the table is a tensor of part 2 with BF16 rows");
     close(fd[0]); close(fd[1]);
     gguf_close(g);
+    q4free(m);
 
     // ---- the descriptor accepts it, with a report
     {

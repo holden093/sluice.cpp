@@ -16,10 +16,12 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof path, "%s/synth_q4_single.gguf", argv[1]);
     cfg k = {.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .D = 64, .F = 32, .Fs = 32, .vocab_text = 1};
     write_model(path, &k);
+    free_ref(&k);
     printf("%s\n", path);
     snprintf(path, sizeof path, "%s/synth_q4_mtp.gguf", argv[1]);
     cfg k2 = {.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .D = 64, .F = 32, .Fs = 32, .vocab_text = 1, .mtp = 1};
     write_model(path, &k2);
+    free_ref(&k2);
     printf("%s\n", path);
     return 0;
 }

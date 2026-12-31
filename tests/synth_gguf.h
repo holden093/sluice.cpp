@@ -18,6 +18,7 @@
 
 typedef struct { char *buf; size_t n, cap; } bytes;
 SYN void put(bytes *b, const void *p, size_t n) {
+    if (n == 0) return;
     if (b->n + n > b->cap) {
         b->cap = (b->n + n) * 2;
         b->buf = realloc(b->buf, b->cap);

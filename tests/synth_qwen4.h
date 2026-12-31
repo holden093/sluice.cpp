@@ -19,6 +19,7 @@ enum { Q4S_E = 256, Q4S_HC = 4, Q4S_R = 256, Q4S_NE = 8, Q4S_FF = 32, Q4S_LAYERS
 typedef struct { char *buf; size_t n, cap; } q4b;
 static int q4_kvn __attribute__((unused)); // key/value pairs written since the last reset
 SQ void q4put(q4b *b, const void *p, size_t n) {
+    if (n == 0) return;
     if (b->n + n > b->cap) { b->cap = (b->n + n) * 2; b->buf = realloc(b->buf, b->cap); assert(b->buf); }
     memcpy(b->buf + b->n, p, n);
     b->n += n;
@@ -275,6 +276,14 @@ SQ void q4file(q4b *out, const q4model *m, int part, int nparts, int split_no, i
     free(h.buf);
 }
 
+SQ void q4free(q4model *m) {
+    if (!m) return;
+    free(m->data[0].buf);
+    free(m->data[1].buf);
+    free(m->data[2].buf);
+    free(m);
+}
+
 // Writes <base>-00001-of-00002.gguf (and -00002-of-00002.gguf unless no_part2) into dir; returns the path of the first part in out_path (cap 512). Returns the model description for the test.
 SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_path, q4model **model_out) {
     q4model *m = calloc(1, sizeof *m);
@@ -316,7 +325,7 @@ SQ void q4write(const char *dir, const char *base, const q4opts *o, char *out_pa
     }
     q4_bf16 = q4_spread = q4_single = q4_antirez = 0;
     free(f1.buf); free(f2.buf);
-    if (model_out) *model_out = m; else { free(m->data[0].buf); free(m->data[1].buf); free(m->data[2].buf); free(m); }
+    if (model_out) *model_out = m; else q4free(m);
 }
 
 // The values of an exact Q8_0 table (q4table.exact_q8): the scale of block b of row r is k/64 with k from 1 to 13 (exact in fp16), the quants are in -127 to 127.
