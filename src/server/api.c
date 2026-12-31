@@ -14,6 +14,7 @@
 #include "messages.h"
 #include "prefix.h"
 #include "request.h"
+#include "web_assets.h"
 #include "yyjson.h"
 
 #define EVENT_MS 250  // between two status events of one subscriber
@@ -117,6 +118,7 @@ struct api {
     int64_t peak_context_used;
     int64_t peak_cache_size_bytes;
     long long max_prompt_bytes, max_prompt_tokens;
+    int web_enabled;
     prefix_slot slot;  // what the engine reported at the end of the last turn, and the request that made it
 };
 
@@ -1341,8 +1343,40 @@ static void metrics(api *a, srv_conn *c) {
 
 // ---- routing and the loop
 
+static const char web_headers[] =
+    "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:\r\n"
+    "X-Content-Type-Options: nosniff\r\n"
+    "Cache-Control: no-cache\r\n";
+
+static int try_serve_web(const api *a, srv_conn *c, const srv_request *r) {
+    size_t n = strcspn(r->target, "?");
+    int is_root = (n == 1 && r->target[0] == '/');
+    int is_web = (n >= 5 && !strncmp(r->target, "/web/", 5));
+    if (!is_root && !is_web) return 0;
+    if (!a->web_enabled || n >= 128 || strstr(r->target, "..") || memchr(r->target, '\\', n) || memchr(r->target, '%', n)) {
+        srv_respond_error(c, 404, "not_found", "No such endpoint.", "See docs/dev/server-api.md for the endpoints.");
+        return 1;
+    }
+    char path[128];
+    memcpy(path, r->target, n);
+    path[n] = '\0';
+    const web_asset *wa = web_asset_find(path);
+    if (!wa) {
+        srv_respond_error(c, 404, "not_found", "No such endpoint.", "See docs/dev/server-api.md for the endpoints.");
+        return 1;
+    }
+    if (strcmp(r->method, "GET") && strcmp(r->method, "HEAD")) {
+        srv_respond_error_with(c, 405, "method_not_allowed", "This endpoint does not take this HTTP method.",
+                               "Use the method in the Allow header.", "Allow: GET, HEAD\r\n");
+        return 1;
+    }
+    srv_respond(c, 200, wa->content_type, web_headers, wa->data, wa->len);
+    return 1;
+}
+
 void api_handle(srv_conn *c, const srv_request *r, void *user) {
     api *a = user;
+    if (try_serve_web(a, c, r)) return;
     static const char *const allow_of[] = {"POST",      "GET, HEAD", "GET, HEAD", "GET, HEAD", "GET",
                                            "GET, HEAD", "POST",      "POST",      "GET, HEAD", "GET"};
     int route = endpoint_of(r->target);
@@ -1469,6 +1503,7 @@ api *api_create(engine *e, int queue) {
     a->max_queue = queue;
     a->max_prompt_bytes = API_DEFAULT_PROMPT_BYTES;
     a->expert_idle_ms = EXPERT_IDLE_OFF_MS;
+    a->web_enabled = 1;
     a->peak_queue_length = 0;
     a->peak_context_used = -1;
     a->peak_cache_size_bytes = -1;
@@ -1486,6 +1521,10 @@ void api_set_limits(api *a, long long max_prompt_bytes, long long max_prompt_tok
 
 void api_set_expert_idle_ms(api *a, long long ms) {
     a->expert_idle_ms = ms > 0 ? ms : EXPERT_IDLE_OFF_MS;
+}
+
+void api_set_web(api *a, int enabled) {
+    a->web_enabled = enabled ? 1 : 0;
 }
 
 void api_destroy(api *a) {

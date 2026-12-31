@@ -52,7 +52,7 @@ build/sluice-agent
   build/sluice-server
   ```
 
-- Shared HTTP server on TCP `http://127.0.0.1:8080` (for any OpenAI or Anthropic client, model name `sluice`):
+- Shared HTTP server on TCP `http://127.0.0.1:8080` (for any OpenAI or Anthropic client, model name `sluice`, plus the built-in offline web console with a live Active Experts visualizer and Prometheus `/metrics` endpoint):
 
   ```sh
   build/sluice-server --host 127.0.0.1 --port 8080 --cache-mib 12288

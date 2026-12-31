@@ -63,6 +63,7 @@ typedef struct {
     int     no_pin;             int has_no_pin;
     size_t  max_prompt_bytes;   int has_max_prompt_bytes;
     int     max_prompt_tokens;  int has_max_prompt_tokens;
+    int     web;                int has_web;
 } dl_server_cfg;
 
 typedef struct {

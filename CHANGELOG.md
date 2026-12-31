@@ -17,6 +17,13 @@ sluice now runs only the native `.sluice` v1 container format with Xe2-native qu
 - **Retired legacy GGUF quantized formats:** Removed legacy GGUF weight and table quantization formats from the CPU quant library, GGUF reader, PLE reader, tables, and SYCL kernels. Legacy quantized GGUF weight tensors are now refused at load time. Superseded GGUF benchmarks are archived in [the December 2026 GGUF-retirement archive](docs/history/2026-12-gguf-retire/results.md).
 - **Retired `qwen35moe` test fixture:** Removed `src/arch_qwen35moe.c`, `profiles/qwen35moe.profile`, and the unused `qwen35moe` forward paths in `model.c` and `gpu_sycl.cpp`, and migrated synthetic, CLI, server, config, preset, and fuzz tests to `qwen4exp`. Kept `src/pretok_qwen35.c`, which Qwen4's pre-tokenizer calls.
 
+### Added
+
+- **Built-in offline web console:** `sluice-server` now embeds a zero-dependency web console (`GET /` and `/web/*`) with live throughput and memory charts, an interactive Active Experts visualizer, a streaming Chat drawer, strict Content Security Policy headers, and an API-key prompt when `--api-key-file` is set. Disable with `--no-web` or `"web": false` under `server` in `config.json`.
+- **On-demand Active Experts telemetry and SSE stream:** Added opt-in, zero-overhead-when-off expert residency and lookup counters in the expert cache, plus `GET /v1/sluice/experts` and SSE `GET /v1/sluice/experts/stream` (shared <=4 Hz snapshot, max 8 streams, auto-disabled after 10 s idle).
+- **Enriched Prometheus `/metrics` and high-water marks:** Added 20 cache, throughput, drafting, context, memory, governor, GPU, and monotonic peak gauges/counters while keeping all 7 existing `sluice_*` metrics unchanged and omitting unavailable metrics.
+- **Intel `xe` DRM GPU telemetry:** On GPU runs, `sluice-server` reads integrated GPU clock frequency and throttle state/reasons from sysfs (rate-limited to at most 2 Hz, omitted on CPU-only runs or when unreadable).
+
 ### Pending
 
 - Publish the final `.sluice` v1 and `BF16` n-gram table artifacts to Hugging Face, fill in catalog URLs, sizes, and SHA-256 checksums, and replace the v1 calibration numbers in [Results](docs/results.md) with final v2 benchmarks.

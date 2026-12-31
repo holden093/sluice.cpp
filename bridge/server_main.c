@@ -73,6 +73,7 @@ static const char usage_text[] =
     "  -u, --unix [PATH|auto]      a Unix socket (bare or auto: $XDG_RUNTIME_DIR/sluice/server.sock); alone, no TCP\n"
     "      --api-key-file FILE     the first line of FILE is the key that TCP requests must send\n"
     "      --allow-open-bind       listen beyond this machine without a key\n"
+    "      --no-web                disable the embedded web console (GET / and /web/*)\n"
     "\n"
     "limits:\n"
     "      --queue N               requests that may wait behind the running one (0 to 64, default 4)\n"
@@ -139,6 +140,7 @@ int main(int argc, char **argv) {
     int queue = 4, queue_given = 0;
     int host_given = 0, port_given = 0, unix_given = 0, unix_auto = 0;
     int max_prompt_bytes_given = 0, max_prompt_tokens_given = 0;
+    int no_web = 0, web_enabled = 1;
     const char *positional_model = NULL;
     const char **lora_args = NULL;
     int n_lora_args = 0;
@@ -152,6 +154,7 @@ int main(int argc, char **argv) {
         if (!strcmp(k, "--gpu")) { opt.open.gpu = 1; opt.open.device_from_config = 0; continue; }
         if (!strcmp(k, "--no-pin")) { opt.open.no_pin = 1; opt.open.no_pin_given = 1; continue; }
         if (!strcmp(k, "--allow-open-bind")) { cfg.allow_open_bind = 1; continue; }
+        if (!strcmp(k, "--no-web")) { no_web = 1; web_enabled = 0; continue; }
         if (!strcmp(k, "--unix") || !strcmp(k, "-u")) {
             unix_given = 1;
             if (i + 1 >= argc || argv[i + 1][0] == '-') {
@@ -258,6 +261,7 @@ int main(int argc, char **argv) {
             if (!queue_given && sc->has_queue) queue = sc->queue;
             if (!max_prompt_bytes_given && sc->has_max_prompt_bytes) max_prompt_bytes = (long long)sc->max_prompt_bytes;
             if (!max_prompt_tokens_given && sc->has_max_prompt_tokens) max_prompt_tokens = sc->max_prompt_tokens;
+            if (!no_web && sc->has_web) web_enabled = sc->web ? 1 : 0;
             if (sc->has_unix && sc->unix_enabled) {
                 cfg_unix_enabled = 1;
                 if (sc->unix_path && sc->unix_path[0]) {
@@ -312,6 +316,8 @@ int main(int argc, char **argv) {
         die("cannot create the server");
     }
     api_set_limits(a, max_prompt_bytes, max_prompt_tokens);
+    api_set_web(a, web_enabled);
+    cfg.web_enabled = web_enabled;
     cfg.handler = api_handle;
     cfg.user = a;
     cfg.observe = api_observe;

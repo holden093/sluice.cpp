@@ -464,9 +464,20 @@ static int key_sent(const srv_conn *c) {
     return ok;
 }
 
-// GET and HEAD /health need no key, so that a start-up probe works without one
-static int open_to_all(const llhttp_t *p, const char *target) {
-    return (p->method == HTTP_GET || p->method == HTTP_HEAD) && strcspn(target, "?") == 7 && !strncmp(target, "/health", 7);
+// GET and HEAD /health need no key, so that a start-up probe works without one.
+// When web_enabled is set, GET and HEAD / and safe /web/* paths load the console shell without a key.
+static int open_to_all(const srv *s, const llhttp_t *p, const char *target) {
+    if (p->method != HTTP_GET && p->method != HTTP_HEAD) return 0;
+    size_t n = strcspn(target, "?");
+    if (n == 7 && !strncmp(target, "/health", 7)) return 1;
+    if (!s->cfg.web_enabled) return 0;
+    if (n == 1 && target[0] == '/') return 1;
+    if (n > 5 && !strncmp(target, "/web/", 5)) {
+        if (strstr(target, "..")) return 0;
+        if (memchr(target, '\\', n) || memchr(target, '%', n)) return 0;
+        return 1;
+    }
+    return 0;
 }
 
 static int on_headers_complete(llhttp_t *p) {
@@ -493,7 +504,7 @@ static int on_headers_complete(llhttp_t *p) {
     if (c->tcp && origin && (n > 1 || !origin_allowed(c->s, origin)))
         return fail(c, 403, "invalid_request", "This server does not take requests from that web page.",
                     "Use a page on localhost, or add its name to the server's allowed_hosts setting.");
-    if (c->tcp && c->s->cfg.api_key && !open_to_all(p, target) && !key_sent(c))
+    if (c->tcp && c->s->cfg.api_key && !open_to_all(c->s, p, target) && !key_sent(c))
         return fail(c, 401, "authentication", "The API key is missing or wrong.",
                     "Send the key as Authorization: Bearer KEY or as x-api-key: KEY.");
     const char *te = header(c, "Transfer-Encoding", &n);
@@ -813,6 +824,7 @@ void srv_config_defaults(srv_config *cfg) {
         .request_timeout_ms = 30000,
         .write_timeout_ms = 30000,
         .sse_keepalive_ms = 10000,
+        .web_enabled = 1,
     };
 }
 

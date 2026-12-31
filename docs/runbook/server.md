@@ -31,6 +31,17 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 Stop the server with Ctrl-C or `kill`.
 
+## Built-in web console
+
+When `sluice-server` listens on TCP (for example `http://127.0.0.1:8080`), open that address in a web browser to use the built-in offline web console. It needs no internet connection or extra files and shows:
+
+- **Status and metrics:** live throughput, context usage, expert cache size and hit rate, GPU clock and throttle state, memory governor activity, 60-second live sparklines fed by status updates (`/v1/sluice/events` with `/v1/sluice/status` polling fallback), and a Diagnostics tab showing raw `/metrics` text and status JSON.
+- **Active Experts visualizer:** a live grid of which routed experts sit in RAM, on SSD, prefetched, or pinned, plus lookup heat and NVMe miss ripples. Expert routing counters stay off until you open the visualizer and turn back off automatically after 10 seconds idle.
+- **Chat drawer:** send OpenAI-compatible streaming chat turns directly from the browser with collapsible thinking blocks and Markdown rendering.
+- **API key lock screen:** when `--api-key-file` is set, the console shell still loads and asks for your API key, storing it only in your browser tab's `sessionStorage` and sending it as a Bearer header on API requests.
+
+To disable the web console, pass `--no-web` or set `"web": false` under `server` in `config.json`.
+
 ## Memory and generation defaults
 
 - Memory management enables the governor, idle release, background growth, and hot-list preload by default on the GPU ([Memory](memory.md#memory-in-the-server)).

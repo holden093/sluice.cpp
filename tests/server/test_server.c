@@ -455,6 +455,10 @@ static void test_api_key(void) {
         {"GET /a", "Authorization: Bearer s3cret-key\r\n", 200},
         {"GET /a", "authorization:   bEARER  s3cret-key  \r\n", 200},
         {"GET /health", "", 200}, {"HEAD /health", "", 200}, {"GET /health?x=1", "", 200},
+        {"GET /", "", 200}, {"HEAD /", "", 200}, {"GET /?tab=experts", "", 200},
+        {"GET /web/app.js", "", 200}, {"HEAD /web/app.css", "", 200},
+        {"GET /web/../secret", "", 401}, {"GET /web/%2e%2e/x", "", 401}, {"GET /web/a\\b", "", 401},
+        {"POST /", "", 401}, {"GET /webz", "", 401},
         {"GET /health", "Authorization: Bearer wrong\r\n", 200},
         {"GET /a", "", 401}, {"POST /health", "", 401}, {"GET /health/x", "", 401}, {"GET /healthz", "", 401},
         {"OPTIONS /a", "", 401},
@@ -494,6 +498,18 @@ static void test_api_key(void) {
     cfg.api_key = "";
     char err[256] = "";
     CHECK(srv_create(&cfg, err, sizeof err) == NULL && strstr(err, "api_key"));
+
+    // With web_enabled = 0, / and /web/* are no longer exempt from auth.
+    cfg = test_config();
+    cfg.api_key = "s3cret-key";
+    cfg.web_enabled = 0;
+    s = start(&cfg);
+    if (CHECK(s)) {
+        CHECK(tcp_status(s, "GET /", "", out, sizeof out) == 401);
+        CHECK(tcp_status(s, "GET /web/app.js", "", out, sizeof out) == 401);
+        CHECK(tcp_status(s, "GET /health", "", out, sizeof out) == 200);
+        srv_destroy(s);
+    }
 }
 
 static void test_bind(void) {

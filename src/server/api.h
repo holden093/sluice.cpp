@@ -39,6 +39,8 @@ int api_wait_ms(const api *a);
 void api_set_limits(api *a, long long max_prompt_bytes, long long max_prompt_tokens);
 // Idle timeout (ms) after which auto-enabled expert telemetry turns off when no stream or poll is active. Default 10000 ms.
 void api_set_expert_idle_ms(api *a, long long ms);
+// Enables or disables serving the embedded web console at / and /web/* (default 1).
+void api_set_web(api *a, int enabled);
 void api_destroy(api *a);
 
 #endif

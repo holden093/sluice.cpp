@@ -52,7 +52,8 @@
     X("cpus") \
     X("no_pin") \
     X("max_prompt_bytes") \
-    X("max_prompt_tokens")
+    X("max_prompt_tokens") \
+    X("web")
 
 #define CJSON_ENTRY_KEYS(X) \
     X("model") \
@@ -773,6 +774,9 @@ static int parse_server_obj(yyjson_val *obj, const char *path, dl_server_cfg *sr
         } else if (strcmp(key, "max_prompt_tokens") == 0) {
             if (get_int_range(val, path, ctx, key, 0, INT_MAX, &srv->max_prompt_tokens, err, err_size) != 0) return -1;
             srv->has_max_prompt_tokens = 1;
+        } else if (strcmp(key, "web") == 0) {
+            if (get_bool_req(val, path, ctx, key, &srv->web, err, err_size) != 0) return -1;
+            srv->has_web = 1;
         }
     }
     return 0;

@@ -50,6 +50,7 @@ You can pass a `.sluice` v1 model path or a catalog name as a positional argumen
 | `-u [PATH\|auto]`, `--unix [PATH\|auto]` | from `config.json` (else auto if `XDG_RUNTIME_DIR` set) | Listen on a Unix socket (mode `0700` folder). Bare or `auto` uses `$XDG_RUNTIME_DIR/sluice/server.sock` (put bare `--unix` after a positional model, or pass `--unix auto`). Alone, TCP is disabled. |
 | `--api-key-file FILE` | none | Require TCP requests to send the API key from the first line of `FILE`. |
 | `--allow-open-bind` | off | Allow binding a non-loopback `--host` without an API key. Do not use on untrusted networks. |
+| `--no-web` | off | Disable the built-in web console (`GET /` and `/web/*`). |
 | `--queue N` | `4` | Maximum requests waiting behind the active request (`0` to `64`). |
 | `--max-prompt-bytes N` | `4194304` (4 MiB) | Maximum prompt text size accepted per request. |
 | `--max-prompt-tokens N` | none | Maximum prompt token count accepted per request. |

@@ -116,6 +116,7 @@ Entries under `families.<family>.files` default their folder (`model`) to `<fami
 | `no_pin` | `--no-pin` | Do not pin worker threads to specific CPUs. |
 | `max_prompt_bytes` | `--max-prompt-bytes` | Maximum request prompt size in bytes (default `4194304`). |
 | `max_prompt_tokens` | `--max-prompt-tokens` | Maximum request prompt size in tokens. |
+| `web` | `--no-web` | Enable the built-in web console at `/` and `/web/*` (default `true`). |
 
 ### `models.<name>` entry keys
 

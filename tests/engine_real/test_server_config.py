@@ -270,6 +270,31 @@ def main():
             }, f)
         r = subprocess.run(launcher + [os.path.abspath(server_bin), "--config", cfg_long_unix], capture_output=True, text=True, timeout=60)
         check(r.returncode != 0 and "too long" in r.stderr, "overlong server.unix should fail: rc=%d stderr=%r" % (r.returncode, r.stderr[-200:]))
+
+        # 7. server.web: false disables GET / and /web/*, and --no-web overrides default true
+        cfg_noweb = os.path.join(work, "noweb.json")
+        with open(cfg_noweb, "w") as f:
+            json.dump({
+                "version": 1,
+                "default_model": "synth-q4",
+                "server": {"unix": False, "host": "127.0.0.1", "web": False},
+                "models": {"synth-q4": {"path": model, "kind": "model"}},
+            }, f)
+        p, line = start_server(["--config", cfg_noweb, "--port", "0", "--cpu"], env={})
+        port = int(line.split()[1]) if line.startswith("listening ") else 0
+        check(port > 0, "server.web=false failed to start: %r" % (line,))
+        if port > 0:
+            code, _ = tcp_json(port, "GET", "/")
+            check(code == 404, "server.web=false GET /: expected 404, got %d" % code)
+        stop_server(p)
+
+        p, line = start_server(["--host", "127.0.0.1", "--port", "0", "--cpu", "--no-web"], env={"SLUICE_CONFIG_FILE": cfg1, "XDG_RUNTIME_DIR": rt})
+        port = int(line.split()[1]) if line.startswith("listening ") else 0
+        check(port > 0, "--no-web failed to start: %r" % (line,))
+        if port > 0:
+            code, _ = tcp_json(port, "GET", "/")
+            check(code == 404, "--no-web GET /: expected 404, got %d" % code)
+        stop_server(p)
     finally:
         shutil.rmtree(rt, ignore_errors=True)
 

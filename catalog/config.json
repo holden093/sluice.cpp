@@ -9,7 +9,8 @@
     "idle_release": 300,
     "grow_background": true,
     "preload_hot": true,
-    "queue": 4
+    "queue": 4,
+    "web": true
   },
   "families": {
     "qwen4-35b-a3b": {

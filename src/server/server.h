@@ -49,6 +49,7 @@ typedef struct {
     // Kept by the caller as long as the server lives. The Unix socket does not ask for it.
     const char *api_key;
     int allow_open_bind;        // permits a TCP address other than loopback without an api_key
+    int web_enabled;            // serves GET/HEAD / and /web/* without API key (default 1)
     FILE *log;                  // gets the start-up warning; NULL for stderr
     // NULL, or told of every answer: its status and the request target, "" if the request was not read that far.
     void (*observe)(void *user, const char *target, int status);

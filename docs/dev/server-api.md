@@ -19,7 +19,7 @@ The server listens on `127.0.0.1:8080` by default. You can change the host and t
 
 An API key is a secret that a client sends with each request, as `Authorization: Bearer KEY` or as `x-api-key: KEY`. There is none by default. The server will read it from a file (`--api-key-file`), never from the command line.
 
-With a key set, every request on TCP needs it, except `GET /health` and `HEAD /health`. A request without it, or with a wrong one, gets status 401. Every 401 answer has the header `WWW-Authenticate: Bearer`. The Unix socket does not ask for the key: file permissions already decide who can use it.
+With a key set, every request on TCP needs it, except `GET /health`, `HEAD /health`, and (when the embedded web console is enabled) `GET`/`HEAD` `/` and safe `/web/*` asset paths so the console shell can show its API-key prompt. A request without it, or with a wrong one, gets status 401. Every 401 answer has the header `WWW-Authenticate: Bearer`. The Unix socket does not ask for the key: file permissions already decide who can use it.
 
 ### Listening on another address
 
@@ -354,6 +354,27 @@ The list holds the model and one entry for each preset. A request with an `anthr
 - `quantization`: the compressed number format of the weights.
 - `sha256`: the checksum of the file, or `null` when the server does not know it. The server does not read the whole file only to compute it.
 - `n_ctx`: the context limit, in tokens (the status's `context.limit`: on the GPU it can be smaller than `-c`). The context is all the text that the model can see at once. `sluice-agent` reads it once, at its start, for the point at which it offers `/compact`.
+
+## Embedded web console
+
+`sluice-server` embeds a zero-dependency web console (HTML, CSS, and JavaScript compiled directly into the binary — no external CDN, fonts, or runtime files on disk). It is enabled by default and can be disabled with `--no-web` or `"web": false` under `server` in `config.json`.
+
+| Path | Method | Content-Type |
+|---|---|---|
+| `/` | `GET`, `HEAD` | `text/html; charset=utf-8` |
+| `/web/app.css` | `GET`, `HEAD` | `text/css; charset=utf-8` |
+| `/web/md.js` | `GET`, `HEAD` | `application/javascript; charset=utf-8` |
+| `/web/app.js` | `GET`, `HEAD` | `application/javascript; charset=utf-8` |
+
+Every web console response carries:
+
+- `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:`
+- `X-Content-Type-Options: nosniff`
+- `Cache-Control: no-cache`
+
+Requests with `..`, `\`, `%`, or unknown `/web/*` names return status 404. Other methods return status 405 (`Allow: GET, HEAD`). `Host` (421) and `Origin` (403) checks still run before serving static assets.
+
+When an API key is configured, `GET`/`HEAD` `/` and safe `/web/*` assets bypass auth so the browser can load the console shell and prompt for the key (stored in `sessionStorage` and sent as `Authorization: Bearer KEY` on API calls). All API endpoints (`/v1/sluice/status`, `/v1/sluice/events`, `/v1/sluice/experts`, `/v1/sluice/experts/stream`, `/metrics`, `/v1/chat/completions`, `/v1/messages`, `/v1/models`) continue to require the key. With `--no-web` or `server.web: false`, `/` and `/web/*` are no longer exempt from auth and return 404.
 
 ## Other endpoints
 

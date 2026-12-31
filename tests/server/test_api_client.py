@@ -173,7 +173,7 @@ def test_basic_endpoints(s, make):
         check(status == 405 and headers["Allow"] == allow, "405 for %s %s: %d" % (method, path, status))
         if method != "HEAD":
             error_of(json.loads(body), "method_not_allowed")
-    for path in ["/", "/v1/completions", "/metrics/x", "/v1/sluice/cancel", "/health/x"]:
+    for path in ["/v1/completions", "/metrics/x", "/v1/sluice/cancel", "/health/x"]:
         status, _, body = get(conn, path)
         check(status == 404, "404 for %s" % path)
         error_of(json.loads(body), "not_found")
@@ -578,6 +578,9 @@ def test_key_and_bind(binary):
         chat = json.dumps({"messages": [{"role": "user", "content": "keyed"}]})
         json_type = {"Content-Type": "application/json"}
         check(call(s.tcp(), "GET", "/health")[0] == 200, "/health needs no key")
+        for web_path in ("/", "/web/app.js"):
+            status, _ = call(s.tcp(), "GET", web_path)
+            check(status == 200, "%s shell loads without key: %d" % (web_path, status))
         for method, path, body in [("GET", "/v1/models", None), ("GET", "/v1/sluice/status", None), ("GET", "/metrics", None),
                                    ("GET", "/v1/sluice/events", None), ("GET", "/v1/sluice/experts", None),
                                    ("GET", "/v1/sluice/experts/stream", None), ("POST", "/v1/chat/completions", chat),
@@ -1516,6 +1519,75 @@ def test_experts(s, make):
           "closed expert streams keep their places")
 
 
+WEB_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+
+
+def test_web_console(s, make):
+    conn = make()
+    status, headers, body = get(conn, "/")
+    check(status == 200 and headers["Content-Type"] == "text/html; charset=utf-8", "GET / %d %r" % (status, headers))
+    check(headers.get("Content-Security-Policy") == WEB_CSP, "CSP %r" % headers.get("Content-Security-Policy"))
+    check(headers.get("X-Content-Type-Options") == "nosniff", "nosniff %r" % headers)
+    check(headers.get("Cache-Control") == "no-cache", "cache-control %r" % headers)
+    check(b"<html" in body.lower(), "HTML body missing")
+
+    status, headers, body = get(conn, "/", "HEAD")
+    check(status == 200 and body == b"" and headers.get("Content-Security-Policy") == WEB_CSP, "HEAD /")
+
+    for path, ctype in [
+        ("/web/app.css", "text/css; charset=utf-8"),
+        ("/web/md.js", "application/javascript; charset=utf-8"),
+        ("/web/app.js", "application/javascript; charset=utf-8"),
+    ]:
+        status, headers, body = get(conn, path)
+        check(status == 200 and headers["Content-Type"] == ctype and len(body) > 0, "%s: %d %r" % (path, status, headers))
+        check(headers.get("Content-Security-Policy") == WEB_CSP, "%s CSP" % path)
+
+    for path in ("/", "/web/app.js"):
+        status, headers, body = get(conn, path, "POST")
+        check(status == 405 and headers.get("Allow") == "GET, HEAD", "POST %s: %d" % (path, status))
+        error_of(json.loads(body), "method_not_allowed")
+
+    for bad in ("/web/missing.js", "/web/../secret", "/web/%2e%2e/etc/passwd", "/web/..\\x"):
+        status, _, body = get(conn, bad)
+        check(status == 404, "%s: %d" % (bad, status))
+
+    if not isinstance(make(), UnixConnection):
+        conn = make()
+        conn.request("GET", "/", headers={"Host": "evil.example"})
+        r = conn.getresponse()
+        r.read()
+        check(r.status == 421, "GET / bad Host: %d" % r.status)
+        conn = make()
+        conn.request("GET", "/", headers={"Origin": "http://evil.example"})
+        r = conn.getresponse()
+        r.read()
+        check(r.status == 403, "GET / bad Origin: %d" % r.status)
+
+
+def test_web_disabled(binary):
+    with open("key-noweb", "w") as f:
+        f.write(KEY + "\n")
+    s = Server(binary, "--no-web", "1")
+    try:
+        for path in ("/", "/web/app.js"):
+            status, _, _ = get(s.tcp(), path)
+            check(status == 404, "--no-web %s: %d" % (path, status))
+        s.stop()
+    finally:
+        if s.p.poll() is None:
+            s.p.kill()
+
+    s = Server(binary, "--no-web", "1", "--api-key-file", "key-noweb")
+    try:
+        status, _, _ = get(s.tcp(), "/")
+        check(status == 401, "--no-web + key GET /: %d" % status)
+        s.stop()
+    finally:
+        if s.p.poll() is None:
+            s.p.kill()
+
+
 def main():
     binary, work = os.path.abspath(sys.argv[1]), sys.argv[2]
     os.makedirs(work, exist_ok=True)
@@ -1531,7 +1603,7 @@ def main():
             return s.unix()
 
         for make in (tcp, unix):
-            for test in (test_basic_endpoints, test_browser_rules, test_answers, test_tools, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_experts, test_metrics,
+            for test in (test_basic_endpoints, test_web_console, test_browser_rules, test_answers, test_tools, test_errors, test_refused_start, test_cancel_within_a_piece, test_events, test_experts, test_metrics,
                          test_messages, test_message_errors, test_message_leniency, test_message_tools, test_message_dropped_tools,
                          test_message_thinking, test_message_prefill, test_version_log,
                          test_count_tokens, test_model_names, test_slow_count, test_count_log,
@@ -1594,6 +1666,8 @@ def main():
     print("ok   ignored field log")
     test_key_and_bind(binary)
     print("ok   api key and bind")
+    test_web_disabled(binary)
+    print("ok   web disabled")
 
 
 if __name__ == "__main__":
