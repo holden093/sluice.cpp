@@ -814,7 +814,90 @@ static void test_image_formats(void) {
     assert(mmproj_decode_image_mem(bad_webp, sizeof(bad_webp), &rgb, &w, &h, err, sizeof(err)) != 0);
     assert(rgb == NULL && err[0] != '\0');
 
-    printf("PASS: image_formats (magic bytes, LE+BE TIFF exact RGB, extensionless PNG exact RGB, bad WebP)\n");
+    /* Truncated magic-byte prefixes must not misidentify or read out of bounds */
+    assert(mmproj_detect_image_mime(png_m, 7) == NULL);
+    assert(mmproj_detect_image_mime(jpg_m, 2) == NULL);
+    assert(mmproj_detect_image_mime(gif87_m, 5) == NULL);
+    assert(mmproj_detect_image_mime(bmp_m, 1) == NULL);
+    assert(mmproj_detect_image_mime(webp_m, 11) == NULL);
+    assert(mmproj_detect_image_mime(tiff_le, 3) == NULL);
+    assert(mmproj_detect_image_mime(psd_m, 3) == NULL);
+    assert(strcmp(mmproj_detect_image_mime(pgm_m, 2), "image/x-portable-graymap") == 0);
+
+    /* Minimal valid 2x2 uncompressed 24-bit BMP (bottom-up rows, 4-byte row stride) */
+    uint8_t bmp[54 + 16];
+    memset(bmp, 0, sizeof(bmp));
+    bmp[0] = 'B'; bmp[1] = 'M';
+    put_u32(bmp + 2, (uint32_t)sizeof(bmp), 0);
+    put_u32(bmp + 10, 54u, 0);
+    put_u32(bmp + 14, 40u, 0);
+    put_u32(bmp + 18, 2u, 0);
+    put_u32(bmp + 22, 2u, 0);
+    put_u16(bmp + 26, 1u, 0);
+    put_u16(bmp + 28, 24u, 0);
+    put_u32(bmp + 34, 16u, 0);
+    /* Bottom row (y=1): BL=(0,0,255), BR=(10,20,30) in BGR */
+    bmp[54 + 0] = 255; bmp[54 + 1] = 0;  bmp[54 + 2] = 0;
+    bmp[54 + 3] = 30;  bmp[54 + 4] = 20; bmp[54 + 5] = 10;
+    /* Top row (y=0): TL=(255,0,0), TR=(0,255,0) in BGR */
+    bmp[54 + 8]  = 0; bmp[54 + 9]  = 0;   bmp[54 + 10] = 255;
+    bmp[54 + 11] = 0; bmp[54 + 12] = 255; bmp[54 + 13] = 0;
+    rgb = NULL;
+    assert(strcmp(mmproj_detect_image_mime(bmp, sizeof(bmp)), "image/bmp") == 0);
+    assert(mmproj_decode_image_mem(bmp, sizeof(bmp), &rgb, &w, &h, err, sizeof(err)) == 0);
+    assert(rgb != NULL && w == 2 && h == 2 && memcmp(rgb, px, sizeof(px)) == 0);
+    free(rgb);
+
+    /* Corrupt/truncated PNG, JPEG, and BMP must fail cleanly without crashing */
+    const uint8_t trunc_png[12] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13 };
+    const uint8_t trunc_jpg[8]  = { 0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F' };
+    const uint8_t trunc_bmp[10] = { 'B', 'M', 0x46, 0, 0, 0, 0, 0, 0, 0 };
+    assert(mmproj_decode_image_mem(trunc_png, sizeof(trunc_png), &rgb, &w, &h, err, sizeof(err)) != 0 && rgb == NULL && err[0] != '\0');
+    assert(mmproj_decode_image_mem(trunc_jpg, sizeof(trunc_jpg), &rgb, &w, &h, err, sizeof(err)) != 0 && rgb == NULL && err[0] != '\0');
+    assert(mmproj_decode_image_mem(trunc_bmp, sizeof(trunc_bmp), &rgb, &w, &h, err, sizeof(err)) != 0 && rgb == NULL && err[0] != '\0');
+    assert(mmproj_decode_image_mem(NULL, 0, &rgb, &w, &h, err, sizeof(err)) != 0 && rgb == NULL);
+    assert(mmproj_decode_image_file("", &rgb, &w, &h, err, sizeof(err)) != 0 && rgb == NULL);
+    assert(mmproj_decode_image_file("/nonexistent/sluice_no_such_image.png", &rgb, &w, &h, err, sizeof(err)) != 0 && rgb == NULL);
+
+    /* Extreme dimension / size-limit refusal (no giant allocation) */
+    uint8_t huge_bmp[54];
+    memset(huge_bmp, 0, sizeof(huge_bmp));
+    huge_bmp[0] = 'B'; huge_bmp[1] = 'M';
+    put_u32(huge_bmp + 2, 54u, 0);
+    put_u32(huge_bmp + 10, 54u, 0);
+    put_u32(huge_bmp + 14, 40u, 0);
+    put_u32(huge_bmp + 18, 70000u, 0);
+    put_u32(huge_bmp + 22, 70000u, 0);
+    put_u16(huge_bmp + 26, 1u, 0);
+    put_u16(huge_bmp + 28, 24u, 0);
+    assert(mmproj_decode_image_mem(huge_bmp, sizeof(huge_bmp), &rgb, &w, &h, err, sizeof(err)) != 0 && rgb == NULL && err[0] != '\0');
+
+    uint8_t huge_png[33];
+    static const uint8_t png_sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    memcpy(huge_png, png_sig, 8);
+    uint8_t huge_ihdr[13] = { 0 };
+    put_u32(huge_ihdr + 0, 70000u, 1);
+    put_u32(huge_ihdr + 4, 1u, 1);
+    huge_ihdr[8] = 8;
+    huge_ihdr[9] = 2;
+    png_chunk(huge_png + 8, "IHDR", huge_ihdr, 13u);
+    assert(mmproj_decode_image_mem(huge_png, sizeof(huge_png), &rgb, &w, &h, err, sizeof(err)) != 0 && rgb == NULL && err[0] != '\0');
+
+    /* Oversized TIFF (20000x20000 > MMPROJ_DL_MAX_DIM=16384 and MMPROJ_DL_MAX_PIXELS=64M) */
+    uint8_t huge_tiff[160];
+    size_t htlen = build_rgb_tiff_2x2(huge_tiff, sizeof(huge_tiff), px, 0);
+    put_ifd_entry(huge_tiff + 10 + 0 * 12, 256u, 4u, 1u, 20000u, 0);
+    put_ifd_entry(huge_tiff + 10 + 1 * 12, 257u, 4u, 1u, 20000u, 0);
+    assert(mmproj_decode_image_mem(huge_tiff, htlen, &rgb, &w, &h, err, sizeof(err)) != 0 && rgb == NULL && err[0] != '\0');
+
+    /* Resize dimension limits */
+    uint8_t dummy_px[12] = { 0 };
+    assert(mmproj_resize_bicubic(dummy_px, 2, 2, dummy_px, 65537, 2, err, sizeof(err)) != 0 && err[0] != '\0');
+    assert(mmproj_resize_bicubic(dummy_px, 2, 2, dummy_px, 2, 65537, err, sizeof(err)) != 0 && err[0] != '\0');
+    assert(mmproj_resize_bicubic(dummy_px, 0, 2, dummy_px, 2, 2, err, sizeof(err)) != 0 && err[0] != '\0');
+    assert(mmproj_resize_bicubic(NULL, 2, 2, dummy_px, 2, 2, err, sizeof(err)) != 0 && err[0] != '\0');
+
+    printf("PASS: image_formats (magic bytes, LE+BE TIFF, PNG, BMP, truncations, dim limits)\n");
 }
 
 static void test_synthetic_oracle(int use_bf16) {

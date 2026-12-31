@@ -337,6 +337,16 @@ target_compile_options(test_mmproj PRIVATE -UNDEBUG -Wall -Wextra -Wshadow -Wcon
 target_link_libraries(test_mmproj PRIVATE sluicecore)
 add_test(NAME mmproj COMMAND test_mmproj)
 
+add_executable(test_vision_npu tests/test_vision_npu.c)
+target_compile_options(test_vision_npu PRIVATE -UNDEBUG -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
+target_link_libraries(test_vision_npu PRIVATE sluicecore)
+add_test(NAME vision_npu COMMAND test_vision_npu)
+
+add_executable(test_imrope_emb tests/test_imrope_emb.c)
+target_compile_options(test_imrope_emb PRIVATE -UNDEBUG)
+target_link_libraries(test_imrope_emb PRIVATE sluicecore)
+add_test(NAME imrope_emb COMMAND test_imrope_emb ${CMAKE_BINARY_DIR}/imrope_emb_test)
+
 add_executable(test_nc_load tests/test_nc_load.c)
 target_compile_options(test_nc_load PRIVATE -UNDEBUG)
 target_link_libraries(test_nc_load PRIVATE sluicecore)
@@ -551,6 +561,11 @@ if(SLUICE_SYCL)
     target_link_libraries(test_sycl_sluice_e2e PRIVATE sluicecore)
     add_test(NAME sycl_sluice_e2e COMMAND test_sycl_sluice_e2e)
     set_tests_properties(sycl_sluice_e2e PROPERTIES RESOURCE_LOCK model SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_executable(test_sycl_imrope tests/test_sycl_imrope.cpp)
+    target_compile_options(test_sycl_imrope PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
+    target_link_libraries(test_sycl_imrope PRIVATE sluicecore)
+    add_test(NAME sycl_imrope COMMAND test_sycl_imrope)
+    set_tests_properties(sycl_imrope PROPERTIES RESOURCE_LOCK model SKIP_RETURN_CODE 77 TIMEOUT 60)
     # Standalone XE2 SYCL kernel checks (model-free) + full model checks when SLUICE_TEST_MODEL is set.
     add_executable(test_sycl_kernels tests/test_sycl_kernels.cpp)
     target_compile_options(test_sycl_kernels PRIVATE -UNDEBUG -fsycl ${SYCL_AOT} -fp-model=precise)
