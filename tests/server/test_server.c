@@ -71,7 +71,7 @@ int __wrap_bind(int fd, const struct sockaddr *a, socklen_t n) {
 static int n_requests, n_closed;
 static srv_conn *held;
 static char last_body[4096];
-static size_t last_body_len;
+static size_t last_body_len, last_raw_body_len;
 static char last_headers[512];
 
 static void on_close(void *user) {
@@ -83,6 +83,7 @@ static void on_close(void *user) {
 static void handle(srv_conn *c, const srv_request *r, void *user) {
     (void)user;
     n_requests++;
+    last_raw_body_len = r->body_len;
     last_body_len = r->body_len < sizeof last_body - 1 ? r->body_len : sizeof last_body - 1;
     memcpy(last_body, r->body, last_body_len);
     last_body[last_body_len] = 0;
@@ -609,6 +610,113 @@ static void test_limits(void) {
     srv_destroy(s);
 }
 
+// Stream `n` filler bytes over `c` in 64 KiB pieces without allocating a huge client buffer.
+static int cl_send_fill(client *c, srv *s, char fill, size_t n) {
+    char chunk[65536];
+    memset(chunk, fill, sizeof chunk);
+    long long end = now_ms() + 15000;
+    while (n && now_ms() < end && !c->eof) {
+        size_t want = n < sizeof chunk ? n : sizeof chunk;
+        size_t off = 0;
+        while (off < want && now_ms() < end && !c->eof) {
+            ssize_t w = send(c->fd, chunk + off, want - off, MSG_NOSIGNAL);
+            if (w > 0) off += (size_t)w;
+            else if (errno != EAGAIN && errno != EINTR) return 0;
+            srv_poll(s, 0);
+            cl_read(c);
+        }
+        n -= off;
+    }
+    return n == 0;
+}
+
+static int wait_413_too_large(client *c, srv *s) {
+    long long end = now_ms() + 15000;
+    while (!c->eof && now_ms() < end) {
+        srv_poll(s, 5);
+        cl_read(c);
+    }
+    if (!c->eof || strncmp(c->in, "HTTP/1.1 413 ", 13) != 0) return 0;
+    const char *body = strstr(c->in, "\r\n\r\n");
+    if (!body) return 0;
+    yyjson_doc *d = yyjson_read(body + 4, strlen(body + 4), 0);
+    yyjson_val *e = d ? yyjson_obj_get(yyjson_doc_get_root(d), "error") : NULL;
+    const char *t = yyjson_get_str(yyjson_obj_get(e, "type"));
+    int ok = t && !strcmp(t, "too_large");
+    yyjson_doc_free(d);
+    return ok;
+}
+
+static void send_chunk(client *c, srv *s, const char *buf, size_t n) {
+    char hdr[32];
+    int h = snprintf(hdr, sizeof hdr, "%zx\r\n", n);
+    cl_send(c, s, hdr, (size_t)h);
+    if (n) cl_send(c, s, buf, n);
+    cl_send(c, s, "\r\n", 2);
+}
+
+static void test_default_body_limit(void) {
+    const size_t cap = (size_t)32 * 1024 * 1024;
+    srv_config cfg;
+    srv_config_defaults(&cfg);
+    CHECK(cfg.max_body_bytes == cap);
+    cfg.port = 0;
+    cfg.handler = handle;
+    cfg.allowed_hosts = test_hosts;
+    srv *s = start(&cfg);
+    if (!CHECK(s)) return;
+
+    char hdr[256];
+    client c;
+    // 1. Exact 32 MiB with Content-Length is accepted.
+    cl_open_tcp(&c, s);
+    int h = snprintf(hdr, sizeof hdr, "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", cap);
+    cl_send(&c, s, hdr, (size_t)h);
+    CHECK(cl_send_fill(&c, s, 'a', cap));
+    CHECK(cl_wait(&c, s, "HTTP/1.1 200 ", 1));
+    CHECK(n_requests == 1 && last_raw_body_len == cap);
+    cl_close(&c);
+
+    // 2. 32 MiB + 1 byte with Content-Length is rejected with 413 without reaching the handler.
+    cl_open_tcp(&c, s);
+    h = snprintf(hdr, sizeof hdr, "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n", cap + 1);
+    cl_send(&c, s, hdr, (size_t)h);
+    CHECK(wait_413_too_large(&c, s));
+    CHECK(n_requests == 1);
+    cl_close(&c);
+
+    // 3. Exact 32 MiB chunked is accepted.
+    static char blk[65536];
+    memset(blk, 'b', sizeof blk);
+    cl_open_tcp(&c, s);
+    cl_puts(&c, s, "POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
+    for (size_t sent = 0; sent < cap && !c.eof; sent += sizeof blk)
+        send_chunk(&c, s, blk, sizeof blk);
+    if (!c.eof) cl_puts(&c, s, "0\r\n\r\n");
+    CHECK(cl_wait(&c, s, "HTTP/1.1 200 ", 1));
+    CHECK(n_requests == 2 && last_raw_body_len == cap);
+    cl_close(&c);
+
+    // 4. 32 MiB + 1 byte chunked is rejected with 413 without reaching the handler.
+    cl_open_tcp(&c, s);
+    cl_puts(&c, s, "POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
+    for (size_t sent = 0; sent < cap && !c.eof; sent += sizeof blk)
+        send_chunk(&c, s, blk, sizeof blk);
+    if (!c.eof) send_chunk(&c, s, "x", 1);
+    if (!c.eof) cl_puts(&c, s, "0\r\n\r\n");
+    CHECK(wait_413_too_large(&c, s));
+    CHECK(n_requests == 2);
+    cl_close(&c);
+
+    // 5. Server stays healthy afterwards.
+    cl_open_tcp(&c, s);
+    cl_puts(&c, s, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(cl_wait(&c, s, "GET /health []", 1));
+    CHECK(n_requests == 3);
+    cl_close(&c);
+    srv_destroy(s);
+}
+
 static void test_chunked_and_fragments(void) {
     srv_config cfg = test_config();
     srv *s = start(&cfg);
@@ -1016,6 +1124,7 @@ int main(int argc, char **argv) {
         void (*fn)(void);
     } tests[] = {
         {"basic_and_keepalive", test_basic_and_keepalive}, {"malformed", test_malformed}, {"limits", test_limits},
+        {"default_body_limit", test_default_body_limit},
         {"chunked_and_fragments", test_chunked_and_fragments}, {"pipelining", test_pipelining}, {"timeouts", test_timeouts},
         {"disconnect_and_slow_reader", test_disconnect_and_slow_reader}, {"sse", test_sse},
         {"max_connections", test_max_connections}, {"unix_socket", test_unix_socket},

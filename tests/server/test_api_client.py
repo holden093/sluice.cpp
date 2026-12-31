@@ -370,6 +370,38 @@ def test_errors(s, make):
     error_of(got, "too_large")
 
 
+def test_default_body_cap(s):
+    """Exact 32 MiB body is accepted; 32 MiB + 1 byte chunked is 413; server stays healthy."""
+    cap = 32 * 1024 * 1024
+    head = b'{"messages":[{"role":"user","content":"ok"}]}'
+    exact = head + b" " * (cap - len(head))
+    conn = s.tcp()
+    post(conn, exact)
+    status, _, body = answer(conn)
+    check(status == 200 and body["choices"][0]["message"]["content"] == "You said: ok",
+          "exact 32 MiB status %d" % status)
+    del exact
+
+    def gen_over_chunked():
+        block = b"a" * 65536
+        sent = 0
+        while sent < cap:
+            yield block
+            sent += len(block)
+        yield b"x"
+
+    c = s.tcp()
+    try:
+        c.request("POST", "/v1/chat/completions", body=gen_over_chunked(),
+                  headers={"Content-Type": "application/json"}, encode_chunked=True)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    status, _, got = answer(c)
+    check(status == 413, "chunked 32 MiB + 1 status %d" % status)
+    error_of(got, "too_large")
+    check(get(s.tcp(), "/health")[0] == 200, "health after 413")
+
+
 def test_absolute_form(s):
     for target in ["http://evil.example/health", "http://localhost/health", "health"]:
         c = socket.create_connection(("127.0.0.1", s.port), timeout=5)
@@ -435,20 +467,25 @@ def metrics(conn, headers={}):
     body = r.read().decode()
     check(r.status == 200 and r.getheader("Content-Type").startswith("text/plain; version=0.0.4"), "metrics %d" % r.status)
     check(body.endswith("\n"), "a final newline")
-    types, out = {}, {}
+    types, helps, out = {}, set(), {}
     for line in body[:-1].split("\n"):
-        if line.startswith("# TYPE "):
+        if line.startswith("# HELP "):
+            parts = line.split(" ", 3)
+            check(len(parts) == 4 and parts[2] not in helps and parts[3], "HELP %r" % line)
+            helps.add(parts[2])
+        elif line.startswith("# TYPE "):
             _, _, name, kind = line.split(" ")
             check(name not in types and kind in ("counter", "gauge"), "TYPE %r" % line)
             check(kind != "counter" or name.endswith("_total"), "counter name %r" % name)
             types[name] = kind
-        elif not line.startswith("# HELP "):
+        else:
             m = SAMPLE.match(line)
             check(m and m.group(1) in types, "sample without a TYPE: %r" % line)
             labels = tuple(sorted(re.findall(r'([a-z_]+)="([^"]*)"', m.group(2) or "")))
             check((m.group(1), labels) not in out, "twice: %r" % line)
             raw_val = m.group(3)
             out[m.group(1), labels] = float(raw_val) if "." in raw_val else int(raw_val)
+    check(helps == set(types), "HELP/TYPE mismatch: %r vs %r" % (helps, set(types)))
     return out
 
 
@@ -1456,6 +1493,8 @@ def test_experts(s, make):
     check(ex["ram_experts"] + ex["nvme_experts"] + ex["prefetched_experts"] + ex["pinned_experts"] == total,
           "experts tier sum")
     check(len(ex["routed"]) == total and len(ex["misses"]) == total, "experts array lens")
+    check(all(type(v) is int and v >= 0 for v in ex["routed"]), "experts routed ints")
+    check(all(type(v) is int and v >= 0 for v in ex["misses"]), "experts misses ints")
     check(ex["routed_total"] == sum(ex["routed"]) and ex["misses_total"] == sum(ex["misses"]), "experts sums")
     check(ex["routed_total"] > 0, "experts routed delta positive")
 
@@ -1466,13 +1505,15 @@ def test_experts(s, make):
     error_of(json.loads(body), "method_not_allowed")
     status, headers, body = get(conn, "/v1/sluice/experts/stream", "HEAD")
     check(status == 405 and headers["Allow"] == "GET", "HEAD experts/stream 405: %d" % status)
+    status, headers, body = get(conn, "/v1/sluice/experts/stream", "POST")
+    check(status == 405 and headers["Allow"] == "GET", "POST experts/stream 405: %d" % status)
 
     # SSE stream receives JSON frames, updates active_streams{kind="experts"}, and caps at 8 subscribers.
     c = make()
     c.request("GET", "/v1/sluice/experts/stream")
     r = c.getresponse()
     check(r.status == 200 and r.getheader("Content-Type") == "text/event-stream", "experts stream headers")
-    got, buf, stop = [], [b""], threading.Event()
+    got, buf, stop, bad_frame = [], [b""], threading.Event(), []
 
     def read():
         while not stop.is_set():
@@ -1485,13 +1526,20 @@ def test_experts(s, make):
             buf[0] += piece
             while b"\n\n" in buf[0]:
                 block, buf[0] = buf[0].split(b"\n\n", 1)
-                if block.startswith(b"data: "):
-                    got.append(json.loads(block[6:]))
+                if block.startswith(b":"):
+                    continue
+                if not block.startswith(b"data: ") or b"\n" in block:
+                    bad_frame.append(block[:80])
+                    continue
+                got.append(json.loads(block[6:]))
 
     t = threading.Thread(target=read, daemon=True)
     t.start()
     until(lambda: len(got) >= 2, "no expert SSE frames", 2)
-    check(got[0]["available"] is True and got[1]["routed_total"] > 0, "expert SSE payload")
+    check(not bad_frame, "malformed expert SSE frame: %r" % bad_frame)
+    check(got[0]["api_version"] == 1 and got[0]["available"] is True and got[1]["routed_total"] > 0, "expert SSE payload")
+    check(got[0]["n_layers"] == nl and got[0]["n_experts"] == ne and len(got[0]["tier"]) == total, "expert SSE dims")
+    check(len(got[0]["routed"]) == total and len(got[0]["misses"]) == total, "expert SSE arrays")
     m = metrics(make())
     check(m.get(("sluice_active_streams", (("kind", "experts"),)), 0) == 1, "active experts stream metric")
 
@@ -1545,13 +1593,24 @@ def test_web_console(s, make):
         status, headers, body = get(conn, path)
         check(status == 200 and headers["Content-Type"] == ctype and len(body) > 0, "%s: %d %r" % (path, status, headers))
         check(headers.get("Content-Security-Policy") == WEB_CSP, "%s CSP" % path)
+        check(headers.get("X-Content-Type-Options") == "nosniff", "%s nosniff" % path)
+        check(headers.get("Cache-Control") == "no-cache", "%s cache-control" % path)
+        if path in ("/web/app.css", "/web/md.js", "/web/app.js", "/web/fonts/geist-latin-wght.woff2"):
+            hs, hh, hb = get(conn, path, "HEAD")
+            check(hs == 200 and hb == b"" and hh["Content-Type"] == ctype, "HEAD %s: %d" % (path, hs))
+            check(hh.get("Content-Security-Policy") == WEB_CSP, "HEAD %s CSP" % path)
 
-    for path in ("/", "/web/app.js"):
-        status, headers, body = get(conn, path, "POST")
-        check(status == 405 and headers.get("Allow") == "GET, HEAD", "POST %s: %d" % (path, status))
+    for qpath, qtype in (("/?tab=experts", "text/html; charset=utf-8"), ("/web/app.js?v=1", "application/javascript; charset=utf-8")):
+        status, headers, body = get(conn, qpath)
+        check(status == 200 and headers["Content-Type"] == qtype and len(body) > 0, "%s: %d" % (qpath, status))
+
+    for path, method in (("/", "POST"), ("/web/app.js", "POST"), ("/web/md.js", "DELETE"), ("/web/app.css", "PUT")):
+        status, headers, body = get(conn, path, method)
+        check(status == 405 and headers.get("Allow") == "GET, HEAD", "%s %s: %d" % (method, path, status))
         error_of(json.loads(body), "method_not_allowed")
 
-    for bad in ("/web/missing.js", "/web/../secret", "/web/%2e%2e/etc/passwd", "/web/..\\x"):
+    for bad in ("/web/", "/web/missing.js", "/web/../secret", "/web/%2e%2e/etc/passwd", "/web/..\\x",
+                "/web/" + "a" * 130 + ".js"):
         status, _, body = get(conn, bad)
         check(status == 404, "%s: %d" % (bad, status))
 
@@ -1617,6 +1676,8 @@ def main():
             print("ok   %s test_queue_and_cancel" % make.__name__, flush=True)
         test_absolute_form(s)
         print("ok   absolute-form refused")
+        test_default_body_cap(s)
+        print("ok   default 32 MiB body cap")
         # a clean exit with a turn running and one waiting
         a, b = s.tcp(), s.tcp()
         ask(a, "stub:forever at-exit")

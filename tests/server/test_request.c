@@ -696,6 +696,43 @@ static void test_images(void) {
     CHECK(!r && strstr(err, "media type"));
     r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/bmp','data':'not!b64!'}}]}]}");
     CHECK(!r && strstr(err, "base64"));
+
+    // Additional malformed OpenAI image_url data URL and padding edge cases
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':''}}]}]}", "non-empty");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':123}}]}]}", "url string");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png,YWJj'}}]}]}", "data:image/");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:;base64,YWJj'}}]}]}", "data:image/");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,'}}]}]}", "base64");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YR=='}}]}]}", "non-zero");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YWJ='}}]}]}", "non-zero");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YW==YWJj'}}]}]}", "padding");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;base64,YWJj'}}]}]}", "media type");
+
+    // Valid declared MIME mismatched with PNG magic bytes normalizes to image/png
+    r = parse("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/jpeg;base64,iVBORw0KGgo='}}]}]}");
+    if (CHECK(r)) {
+        CHECK(r->engine.messages[0].n_images == 1 && !strcmp(r->engine.messages[0].images[0].media_type, "image/png"));
+        chat_request_free(r);
+    }
+
+    // Additional malformed Anthropic image source edge cases
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image'}]}]}");
+    CHECK(!r && strstr(err, "source object"));
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':'nope'}]}]}");
+    CHECK(!r && strstr(err, "source object"));
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/png','data':''}}]}]}");
+    CHECK(!r && strstr(err, "non-empty"));
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'base64','data':'YWJj'}}]}]}");
+    CHECK(!r && strstr(err, "media type"));
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/png','data':'YR=='}}]}]}");
+    CHECK(!r && strstr(err, "non-zero"));
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/foo','data':'YWJj'}}]}]}");
+    CHECK(!r && strstr(err, "media type"));
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/jpeg','data':'iVBORw0KGgo='}}]}]}");
+    if (CHECK(r)) {
+        CHECK(r->engine.messages[0].n_images == 1 && !strcmp(r->engine.messages[0].images[0].media_type, "image/png"));
+        chat_request_free(r);
+    }
 }
 
 int main(void) {

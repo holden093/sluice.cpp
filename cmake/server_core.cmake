@@ -58,6 +58,8 @@ add_test(NAME server_prefix COMMAND test_prefix)
 add_test(NAME server_reuse COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_reuse_client.py $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/server_reuse_work)
 add_test(NAME server_tokenize COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_tokenize_client.py $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/server_tokenize_work)
 add_test(NAME server_api COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_api_client.py $<TARGET_FILE:test_api_main> ${CMAKE_BINARY_DIR}/server_api_work)
+add_test(NAME server_web_js COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_web_js.py ${CMAKE_SOURCE_DIR}/src/server/web)
+set_tests_properties(server_web_js PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 add_test(NAME server_fixtures COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_fixtures.py $<TARGET_FILE:test_api_main> ${CMAKE_SOURCE_DIR}/tests/server/fixtures/strata)
 add_test(NAME server_soak_rules COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tests/server/test_soak_rules.py ${CMAKE_SOURCE_DIR})
 # 2 minutes of mixed load with the leak rule; not in a sanitizer build, whose memory use says nothing
