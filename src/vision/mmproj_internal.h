@@ -93,6 +93,7 @@ struct mmproj {
     mmproj_layer *layers;       /* [n_layer] */
 
     mmproj_npu_ctx *npu;        /* non-NULL when NPU backend is active */
+    FILE *log_out;              /* optional progress log stream (NULL disables) */
 
     pool *work_pool;
     int n_threads;

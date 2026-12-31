@@ -566,6 +566,7 @@ int main(int argc, char **argv) {
         char merr[512];
         mp_vis = mmproj_load(mm_path, &mopts, merr, sizeof merr);
         if (!mp_vis) die("mmproj %s: %s", mm_path, merr);
+        mmproj_set_log(mp_vis, stderr);
         fprintf(stderr, "sluice: mmproj %s (device %s)\n", mm_path, mmproj_device_name(mp_vis));
     }
     gguf *first = gguf_open_first(a.model);

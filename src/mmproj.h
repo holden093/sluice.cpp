@@ -1,6 +1,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,6 +44,7 @@ mmproj_opts mmproj_opts_default(void);
 
 /* Load a qwen3vl_merger mmproj GGUF file. Returns NULL and writes err on failure. */
 mmproj *mmproj_load(const char *path, const mmproj_opts *opts, char *err, size_t errsz);
+void mmproj_set_log(mmproj *mp, FILE *out);
 void mmproj_free(mmproj *mp);
 
 /* Loaded projector metadata. */

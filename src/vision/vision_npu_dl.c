@@ -475,7 +475,8 @@ static void save_native_blob(mmproj_npu_ctx *nc, mp_ze_graph_handle_t g,
 }
 
 static int compile_or_load_chunk(mmproj_npu_ctx *nc, const mmproj *mp,
-                                 int64_t S, int chunk_idx, int layer_start, int n_layers,
+                                 int64_t S, int chunk_idx, int n_chunks,
+                                 int layer_start, int n_layers,
                                  npu_chunk_graph *out, char *err, size_t errsz) {
     memset(out, 0, sizeof(*out));
 
@@ -567,6 +568,11 @@ static int compile_or_load_chunk(mmproj_npu_ctx *nc, const mmproj *mp,
 
     mp_ze_graph_handle_t gh = NULL;
     mp_ze_graph_build_log_handle_t log = NULL;
+    if (mp->log_out) {
+        fprintf(mp->log_out, "sluice: compiling NPU vision bucket S=%lld chunk %d/%d (layers %d-%d)...\n",
+                (long long)S, chunk_idx + 1, n_chunks, layer_start, layer_start + n_layers - 1);
+        fflush(mp->log_out);
+    }
     double t0 = now_sec();
     mp_ze_result_t rc = nc->gtbl->pfnCreate3(nc->ctx, nc->dev, &desc, &gh, &log);
     double c_ms = (now_sec() - t0) * 1000.0;
@@ -590,6 +596,13 @@ static int compile_or_load_chunk(mmproj_npu_ctx *nc, const mmproj *mp,
         mmproj_set_err(err, errsz, "NPU graph initialize failed for S=%lld chunk=%d",
                        (long long)S, chunk_idx);
         return -1;
+    }
+
+    if (mp->log_out) {
+        fprintf(mp->log_out, "sluice: compiled NPU vision bucket S=%lld chunk %d/%d in %.1f s (%.1f MiB%s)\n",
+                (long long)S, chunk_idx + 1, n_chunks, c_ms / 1000.0,
+                (double)blob_bytes / (1024.0 * 1024.0), cache_path[0] ? ", cached" : "");
+        fflush(mp->log_out);
     }
 
     out->handle = gh;
@@ -618,17 +631,38 @@ static npu_bucket_entry *ensure_bucket(mmproj_npu_ctx *nc, const mmproj *mp,
         return NULL;
     }
 
+    double t_bucket0 = now_sec();
+    int n_hits = 0;
+    int n_misses = 0;
+    size_t total_blob_bytes = 0;
     for (int ci = 0; ci < n_chunks; ci++) {
         int l0 = ci * NPU_CHUNK_LAYERS;
         int nl = n_total - l0;
         if (nl > NPU_CHUNK_LAYERS) nl = NPU_CHUNK_LAYERS;
-        if (compile_or_load_chunk(nc, mp, S, ci, l0, nl, &chunks[ci], err, errsz) != 0) {
+        if (compile_or_load_chunk(nc, mp, S, ci, n_chunks, l0, nl, &chunks[ci], err, errsz) != 0) {
             for (int j = 0; j < ci; j++) {
                 if (chunks[j].handle) nc->gtbl->pfnDestroy(chunks[j].handle);
             }
             free(chunks);
             return NULL;
         }
+        if (chunks[ci].loaded_from_cache) n_hits++;
+        else n_misses++;
+        total_blob_bytes += chunks[ci].blob_bytes;
+    }
+    double total_s = now_sec() - t_bucket0;
+    if (mp->log_out) {
+        if (n_misses > 0) {
+            fprintf(mp->log_out,
+                    "sluice: NPU vision bucket S=%lld ready (compiled %d/%d chunks in %.1f s, %d from cache, %.1f MiB)\n",
+                    (long long)S, n_misses, n_chunks, total_s, n_hits,
+                    (double)total_blob_bytes / (1024.0 * 1024.0));
+        } else {
+            fprintf(mp->log_out,
+                    "sluice: loaded NPU vision bucket S=%lld from cache (%d chunks, %.1f MiB in %.2f s)\n",
+                    (long long)S, n_chunks, (double)total_blob_bytes / (1024.0 * 1024.0), total_s);
+        }
+        fflush(mp->log_out);
     }
 
     be->S_bucket = S;

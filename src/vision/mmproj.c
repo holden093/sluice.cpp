@@ -895,6 +895,10 @@ fail:
     return NULL;
 }
 
+void mmproj_set_log(mmproj *mp, FILE *out) {
+    if (mp) mp->log_out = out;
+}
+
 void mmproj_free(mmproj *mp) {
     if (!mp) return;
     if (mp->npu) mmproj_npu_destroy(mp->npu);

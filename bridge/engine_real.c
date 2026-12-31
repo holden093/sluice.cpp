@@ -1830,6 +1830,7 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     engine *e = xcalloc(1, sizeof *e);
     e->opt = *opt;
     if (engine_open(&opt->open, &e->o, err, errsz)) { free(e); return NULL; }
+    if (e->o.mmproj) mmproj_set_log(e->o.mmproj, stdout);
     e->cpu_only = !model_on_gpu(e->o.m); // the loaded model, not the request: a GPU that is not there leaves the run on the CPU
     e->model_id = lora_identity_mix(gguf_identity(e->o.g), model_lora(e->o.m));
     // presets: the base, then each of the profile's and config.json entry's, resolved once with the same flags

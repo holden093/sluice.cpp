@@ -913,6 +913,12 @@ static void test_npu_api_and_fallback(void) {
     mmproj *mp = mmproj_load(tmp, &opts, err, sizeof(err));
     assert(mp != NULL);
     assert(strcmp(mmproj_device_name(mp), "cpu") == 0);
+    mmproj_set_log(mp, NULL);
+    FILE *tf = tmpfile();
+    assert(tf != NULL);
+    mmproj_set_log(mp, tf);
+    mmproj_set_log(mp, NULL);
+    fclose(tf);
     mmproj_free(mp);
 
     /* Invalid/readonly cache dir must NOT crash or fail mmproj_load in AUTO mode. */
