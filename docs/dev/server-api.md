@@ -373,8 +373,30 @@ The same rules as for the other endpoints apply: the browser rules and the API k
 | `sluice_prompt_tokens_total` | counter | Prompt tokens. |
 | `sluice_cached_tokens_total` | counter | Prompt tokens that were reused. |
 | `sluice_engine_state{state}` | gauge | 1 for the present state (`starting`, `loading`, `ready`, `busy`, `cache_released`), 0 for the others. |
+| `sluice_expert_cache_size_bytes` | gauge | Current resident size of the expert cache, in bytes. |
+| `sluice_expert_cache_target_bytes` | gauge | Target size of the expert cache (governor budget or fixed size), in bytes. |
+| `sluice_expert_cache_hit_rate` | gauge | Expert cache hit ratio, from `0` to `1` (`expert_cache.hit_rate / 100`). |
+| `sluice_expert_cache_hits_total` | counter | Cumulative expert cache hits. |
+| `sluice_expert_cache_misses_total` | counter | Cumulative expert cache misses. |
+| `sluice_expert_cache_nvme_read_bytes_total` | counter | Cumulative bytes read from NVMe into the expert cache (demand reads plus prefetch reads). |
+| `sluice_decode_tokens_per_second` | gauge | Live decode throughput while generating, else the last answer's decode throughput, in tokens per second. |
+| `sluice_prompt_tokens_per_second` | gauge | Last prompt processing throughput, in tokens per second. |
+| `sluice_draft_offered_total` | counter | Cumulative draft tokens offered. Emitted only when drafting is enabled (`draft_max > 0`). |
+| `sluice_draft_accepted_total` | counter | Cumulative draft tokens accepted. Emitted only when drafting is enabled (`draft_max > 0`). |
+| `sluice_context_used_tokens` | gauge | Tokens in the conversation slot (matches `context.used`). |
+| `sluice_context_limit_tokens` | gauge | Usable context limit, in tokens. |
+| `sluice_memory_available_bytes` | gauge | System memory available (`MemAvailable`), in bytes. |
+| `sluice_governor_shrinks_total` | counter | Cumulative memory governor shrink steps. |
+| `sluice_governor_grows_total` | counter | Cumulative memory governor grow steps. |
+| `sluice_gpu_clock_mhz` | gauge | Integrated GPU clock frequency, in MHz (from Intel `xe` DRM sysfs). |
+| `sluice_gpu_throttled` | gauge | `1` if the GPU is throttled, `0` otherwise (from Intel `xe` DRM sysfs). |
+| `sluice_queue_length_peak` | gauge | Monotonic high-water mark of `sluice_queue_length` since server start. Always emitted. |
+| `sluice_context_used_tokens_peak` | gauge | Monotonic high-water mark of `sluice_context_used_tokens` since server start. |
+| `sluice_expert_cache_size_bytes_peak` | gauge | Monotonic high-water mark of `sluice_expert_cache_size_bytes` since server start. |
 
-The token counters grow when a request ends. A request that ends with an error adds nothing.
+The token counters grow when a request ends. A request that ends with an error adds nothing. Any metric whose underlying value is unavailable (negative or non-finite) is omitted completely (no `# HELP`, `# TYPE`, or sample line), rather than emitted as zero. The three `*_peak` gauges only increase over the lifetime of the server process.
+
+Note the unit difference for expert cache hit rate: `GET /v1/sluice/status` reports `expert_cache.hit_rate` as a percentage (`0–100`), whereas `GET /metrics` reports `sluice_expert_cache_hit_rate` as a ratio (`0–1`).
 
 The values come from the engine. The real engine gives the model file, the context, the speeds, the expert cache, the governor and the restore points, the thinking levels, drafting, and (on GPU runs, when Intel `xe` DRM sysfs is readable) GPU clock and throttle fields. The program writes the speeds of each request that it began to process to its error output ([the speed of each request](../runbook/server.md#the-speed-of-each-request)).
 

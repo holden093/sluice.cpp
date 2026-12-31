@@ -425,7 +425,7 @@ def test_browser_rules(s, make):
         check(not [x for x in s.log if "refused-" + tag in x], "a refused request reached the engine")
 
 
-SAMPLE = re.compile(r'^([a-z_]+)(?:\{([^}]*)\})? (\d+)$')
+SAMPLE = re.compile(r'^([a-z_]+)(?:\{([^}]*)\})? (\d+(?:\.\d+)?)$')
 
 
 def metrics(conn, headers={}):
@@ -447,7 +447,8 @@ def metrics(conn, headers={}):
             check(m and m.group(1) in types, "sample without a TYPE: %r" % line)
             labels = tuple(sorted(re.findall(r'([a-z_]+)="([^"]*)"', m.group(2) or "")))
             check((m.group(1), labels) not in out, "twice: %r" % line)
-            out[m.group(1), labels] = int(m.group(3))
+            raw_val = m.group(3)
+            out[m.group(1), labels] = float(raw_val) if "." in raw_val else int(raw_val)
     return out
 
 
@@ -498,6 +499,39 @@ def test_metrics(s, make):
     states = {k[1][0][1]: v for k, v in last.items() if k[0] == "sluice_engine_state"}
     check(states == {"starting": 0, "loading": 0, "ready": 1, "busy": 0, "cache_released": 0}, "state %r" % states)
 
+    # Enriched metrics: cache counters grow, hit rate is a 0..1 ratio, unavailable metrics are omitted.
+    check(value(last, "sluice_expert_cache_size_bytes") == 8589934592, "cache size metric")
+    check(value(last, "sluice_expert_cache_target_bytes") == 8589934592, "cache target metric")
+    check(value(last, "sluice_expert_cache_size_bytes_peak") == 8589934592, "cache size peak metric")
+    hr = value(last, "sluice_expert_cache_hit_rate")
+    check((("sluice_expert_cache_hit_rate", ()) in last) and 0.0 <= hr <= 1.0, "hit rate ratio %r" % hr)
+    check(delta(value, "sluice_expert_cache_hits_total") > 0, "cache hits grew")
+    check(delta(value, "sluice_expert_cache_misses_total") > 0, "cache misses grew")
+    check(delta(value, "sluice_expert_cache_nvme_read_bytes_total") > 0, "cache nvme bytes grew")
+    check(value(last, "sluice_decode_tokens_per_second") > 0, "decode tok/s metric")
+    check(value(last, "sluice_prompt_tokens_per_second") > 0, "prompt tok/s metric")
+    check(value(last, "sluice_context_used_tokens") > 0, "context used metric")
+    check(value(last, "sluice_context_limit_tokens") > 0, "context limit metric")
+    check(value(last, "sluice_memory_available_bytes") > 0, "mem available metric")
+    check(value(last, "sluice_gpu_clock_mhz") == 1850, "gpu clock metric")
+    check(("sluice_gpu_throttled", ()) in last and value(last, "sluice_gpu_throttled") == 0, "gpu throttled metric")
+    for absent in ("sluice_governor_shrinks_total", "sluice_governor_grows_total",
+                   "sluice_draft_offered_total", "sluice_draft_accepted_total"):
+        check((absent, ()) not in last, "unavailable metric emitted: %s" % absent)
+
+    # Monotonic context peak: a shorter prompt lowers current usage without lowering the peak.
+    ask(conn, "x" * 200)
+    answer(conn)
+    m_long = metrics(make())
+    ctx_long = value(m_long, "sluice_context_used_tokens")
+    ctx_peak = value(m_long, "sluice_context_used_tokens_peak")
+    check(ctx_peak >= ctx_long and ctx_long > 100, "long context %r peak %r" % (ctx_long, ctx_peak))
+    ask(conn, "hi")
+    answer(conn)
+    m_short = metrics(make())
+    check(value(m_short, "sluice_context_used_tokens") < ctx_long, "context shrank on shorter prompt")
+    check(value(m_short, "sluice_context_used_tokens_peak") >= ctx_peak, "context peak stayed monotonic")
+
     running, waiting_one, watcher = make(), make(), make()
     ask(running, "stub:forever metrics-" + make.__name__, stream=True)
     r = running.getresponse()
@@ -508,6 +542,7 @@ def test_metrics(s, make):
     check(watcher.getresponse().status == 200, "events")
     m = metrics(make())
     check(value(m, "sluice_queue_length") == 1, "queue length")
+    check(value(m, "sluice_queue_length_peak") >= 1, "queue length peak while busy")
     check(value(m, "sluice_active_streams", kind="chat") == 1 and value(m, "sluice_active_streams", kind="events") == 1,
           "active streams %r" % m)
     check(value(m, "sluice_engine_state", state="busy") == 1, "busy")
@@ -517,6 +552,9 @@ def test_metrics(s, make):
     running.close()
     check(answer(waiting_one)[0] == 200, "the queued one")
     until(lambda: value(metrics(make()), "sluice_active_streams", kind="events") == 0, "events stream not gone")
+    after_drain = metrics(make())
+    check(value(after_drain, "sluice_queue_length") == 0, "queue drained")
+    check(value(after_drain, "sluice_queue_length_peak") >= 1, "queue length peak stayed monotonic after drain")
 
 
 KEY = "k-9f2c1a7e5b-secret"

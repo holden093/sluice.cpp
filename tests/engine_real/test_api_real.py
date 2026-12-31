@@ -51,6 +51,22 @@ def run_model(path, name):
             j = json.loads(data)
             text = j["choices"][0]["message"].get("content") or "" if api == 0 else "".join(b.get("text", "") for b in j["content"] if b.get("type") == "text")
         hist.append(("assistant", text if text else "ok"))
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("GET", "/metrics")
+    r = c.getresponse()
+    mtxt = r.read().decode("utf-8", "replace")
+    c.close()
+    if r.status != 200:
+        failed.append("%s GET /metrics: HTTP %d" % (name, r.status))
+    else:
+        for want in ("sluice_expert_cache_hits_total ", "sluice_expert_cache_misses_total ",
+                     "sluice_expert_cache_nvme_read_bytes_total ", "sluice_expert_cache_size_bytes_peak ",
+                     "sluice_context_used_tokens_peak ", "sluice_queue_length_peak "):
+            if want not in mtxt:
+                failed.append("%s GET /metrics missing %r" % (name, want))
+        for absent in ("sluice_gpu_clock_mhz ", "sluice_gpu_throttled "):
+            if absent in mtxt:
+                failed.append("%s GET /metrics unexpectedly emitted %r on CPU-only" % (name, absent))
     p.stdin.close()  # the server ends at the end of its standard input (a signal to the emulator's launcher is not always passed on)
     try: p.wait(timeout=120)
     except subprocess.TimeoutExpired:

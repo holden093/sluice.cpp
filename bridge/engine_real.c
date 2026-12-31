@@ -102,6 +102,7 @@ struct engine {
     pthread_mutex_t smu;     // the published status
     struct {
         int64_t cache_size, cache_target, mem_available, shrinks, grows, dropped;
+        int64_t cache_hits, cache_misses, cache_bytes_read;
         double hit_rate;
         const char *phase;
         double gen_last, prompt_last, gen_t0;
@@ -1212,6 +1213,9 @@ static void publish(engine *e, const char *kind) {
     e->pub.cache_size = size;
     e->pub.cache_target = target;
     e->pub.hit_rate = s.hits + s.misses ? 100.0 * (double)s.hits / (double)(s.hits + s.misses) : -1;
+    e->pub.cache_hits = (int64_t)s.hits;
+    e->pub.cache_misses = (int64_t)s.misses;
+    e->pub.cache_bytes_read = (int64_t)(s.bytes_read + s.prefetch_bytes);
     e->pub.mem_available = e->has_gov && e->gov.reading.mem_available != SIZE_MAX ? (int64_t)e->gov.reading.mem_available : -1;
     e->pub.shrinks = e->has_gov ? e->gov.g.shrinks : -1;
     e->pub.grows = e->has_gov ? e->gov.g.grows : -1;
@@ -1384,6 +1388,9 @@ void engine_get_status(engine *e, engine_status *s) {
     s->cache_size_bytes = e->pub.cache_size;
     s->cache_target_bytes = e->pub.cache_target;
     s->cache_hit_rate = e->pub.hit_rate;
+    s->cache_hits = e->pub.cache_hits;
+    s->cache_misses = e->pub.cache_misses;
+    s->cache_bytes_read = e->pub.cache_bytes_read;
     s->cache_phase = e->pub.phase;
     memcpy(e->ev_out, e->pub.ev, sizeof e->ev_out);
     s->cache_events = e->ev_out;
@@ -1532,6 +1539,7 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     pthread_mutex_init(&e->smu, NULL);
     if (!e->cpu_only) gpu_sysfs_init(&e->gpu_sysfs, getenv("SLUICE_TEST_DRM_ROOT"));
     e->pub.cache_size = e->pub.cache_target = e->pub.mem_available = e->pub.shrinks = e->pub.grows = e->pub.dropped = -1;
+    e->pub.cache_hits = e->pub.cache_misses = e->pub.cache_bytes_read = -1;
     e->pub.hit_rate = -1;
     e->pub.gen_last = e->pub.prompt_last = -1;
     e->last_activity = mono_sec();

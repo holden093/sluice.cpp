@@ -89,6 +89,7 @@ struct engine {
     long long ready_at;
     long long context_used;
     long long processed;  // tokens of prompts that were processed (engine_stub_processed)
+    int64_t cache_hits, cache_misses, cache_bytes_read;
     // of the worker, for the turn in progress
     int64_t completion, prompt, cached;
     const char *matched;  // the stop string that ended the reply
@@ -213,6 +214,9 @@ static void piece(engine *e, engine_event_type type, const char *text, size_t n)
     e->completion++;
     pthread_mutex_lock(&e->lock);
     e->context_used++;
+    e->cache_hits += 9;
+    e->cache_misses += 1;
+    e->cache_bytes_read += 4096;
     pthread_mutex_unlock(&e->lock);
     if (type == ENG_REASONING) {
         if (!e->in_think) tv_add(&e->slot, T_THINK_OPEN);
@@ -621,6 +625,9 @@ static int process_prompt(engine *e, const engine_token *tok, size_t n, size_t k
         for (size_t i = pos; i < q; i++) tv_add(&e->slot, tok[i]);
         pthread_mutex_lock(&e->lock);
         e->processed += (long long)(q - pos);
+        e->cache_hits += 19;
+        e->cache_misses += 1;
+        e->cache_bytes_read += 4096;
         pthread_mutex_unlock(&e->lock);
         add_points(e, tok, n, pos, q);
         pos = q;
@@ -805,7 +812,11 @@ void engine_get_status(engine *e, engine_status *s) {
     pthread_mutex_lock(&e->lock);
     long long used = e->context_used;
     int active = e->active;
+    int64_t cache_hits = e->cache_hits;
+    int64_t cache_misses = e->cache_misses;
+    int64_t cache_bytes_read = e->cache_bytes_read;
     pthread_mutex_unlock(&e->lock);
+    double hit_rate = (cache_hits + cache_misses > 0) ? 100.0 * (double)cache_hits / (double)(cache_hits + cache_misses) : 95.2;
     *s = (engine_status){
         .state = loading ? ENG_LOADING : ENG_READY,
         .model_file = "stand-in-model.sluice",
@@ -820,7 +831,10 @@ void engine_get_status(engine *e, engine_status *s) {
         .governor_target_bytes = -1, .governor_min_bytes = -1, .governor_shrinks = -1, .governor_grows = -1, .restore_points_dropped = -1,
         .cache_size_bytes = 8589934592LL,
         .cache_target_bytes = 8589934592LL,
-        .cache_hit_rate = 95.2,
+        .cache_hit_rate = hit_rate,
+        .cache_hits = cache_hits,
+        .cache_misses = cache_misses,
+        .cache_bytes_read = cache_bytes_read,
         .cache_phase = "steady",
         .cache_events = cache_events,
         .n_cache_events = 1,

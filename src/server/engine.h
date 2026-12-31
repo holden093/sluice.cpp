@@ -242,6 +242,7 @@ typedef struct {
     double generation_live, generation_last, prompt_last;  // tokens/s
     int64_t cache_size_bytes, cache_target_bytes;
     double cache_hit_rate;  // percent
+    int64_t cache_hits, cache_misses, cache_bytes_read; // cumulative expert cache counters; negative: unavailable
     const char *cache_phase;
     const engine_cache_event *cache_events;
     size_t n_cache_events;

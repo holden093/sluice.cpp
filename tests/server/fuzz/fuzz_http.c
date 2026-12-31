@@ -172,7 +172,9 @@ void engine_get_status(engine *e, engine_status *s) {
     static const char *const levels[] = {"high", "off"};
     static const engine_cache_event events[] = {{1, "grow", 2}};
     *s = (engine_status){.state = (e->options & OPT_LOADING) ? ENG_LOADING : ENG_READY, .model_file = "m.gguf",
-                         .context_used = e->step, .context_limit = 100, .generation_live = -1, .cache_events = events,
+                         .context_used = e->step, .context_limit = 100, .generation_live = -1,
+                         .cache_hits = -1, .cache_misses = -1, .cache_bytes_read = -1,
+                         .cache_events = events,
                          .n_cache_events = 1, .gpu_throttled = -1, .thinking_levels = levels, .n_thinking_levels = 2};
 }
 

@@ -102,9 +102,28 @@ struct api {
     noted ignored, versions, dropped, fallbacks;
     unsigned long long requests[N_ENDPOINTS][N_CODES];
     unsigned long long generated_tokens, prompt_tokens, cached_tokens;
+    int peak_queue_length;
+    int64_t peak_context_used;
+    int64_t peak_cache_size_bytes;
     long long max_prompt_bytes, max_prompt_tokens;
     prefix_slot slot;  // what the engine reported at the end of the last turn, and the request that made it
 };
+
+static int is_finite_nonneg(double v) {
+    return v == v && v >= 0.0 && v <= 1e300;
+}
+
+static int64_t effective_context_used(const api *a, const engine_status *st) {
+    return (!a->running && a->slot.valid) ? (int64_t)a->slot.n : st->context_used;
+}
+
+static void update_peaks(api *a, const engine_status *st) {
+    if (a->n_queue > a->peak_queue_length) a->peak_queue_length = a->n_queue;
+    int64_t ctx_used = effective_context_used(a, st);
+    if (ctx_used >= 0 && ctx_used > a->peak_context_used) a->peak_context_used = ctx_used;
+    if (st->cache_size_bytes >= 0 && st->cache_size_bytes > a->peak_cache_size_bytes)
+        a->peak_cache_size_bytes = st->cache_size_bytes;
+}
 
 static long long now_ms(void) {
     struct timespec t;
@@ -414,6 +433,9 @@ static void start_next(api *a);
 static void end_job(api *a, job *j) {
     a->running = NULL;
     job_free(j);
+    engine_status st;
+    engine_get_status(a->e, &st);
+    update_peaks(a, &st);
     start_next(a);
 }
 
@@ -768,6 +790,7 @@ static void chat(api *a, srv_conn *c, const srv_request *r) {
         a->head = j;
     a->tail = j;
     a->n_queue++;
+    if (a->n_queue > a->peak_queue_length) a->peak_queue_length = a->n_queue;
     srv_on_close(c, job_closed, j);
 }
 
@@ -783,7 +806,8 @@ static const char *state_name(const api *a, engine_state s) {
 static char *status_json(api *a) {
     engine_status s;
     engine_get_status(a->e, &s);
-    if (!a->running && a->slot.valid) s.context_used = (int64_t)a->slot.n;  // the tokens that the engine's state holds
+    update_peaks(a, &s);
+    s.context_used = effective_context_used(a, &s);  // the tokens that the engine's state holds when idle
     yyjson_mut_val *root, *o;
     yyjson_mut_doc *d = new_doc(&root);
     if (!d) return NULL;
@@ -1022,6 +1046,7 @@ static int family(text *t, const char *name, const char *type, const char *help)
 static void metrics(api *a, srv_conn *c) {
     engine_status st;
     engine_get_status(a->e, &st);
+    update_peaks(a, &st);
     int events = 0;
     for (const sub *s = a->subs; s; s = s->next) events += s->conn != NULL;
     text t = {0};
@@ -1053,6 +1078,67 @@ static void metrics(api *a, srv_conn *c) {
     static const char *const states[] = {"starting", "loading", "ready", "busy", "cache_released"};
     for (int i = 0; i < 5; i++)
         bad |= line(&t, "sluice_engine_state{state=\"%s\"} %d\n", states[i], !strcmp(states[i], state_name(a, st.state)));
+    const int64_t ctx_used = effective_context_used(a, &st);
+    const double decode_tps = st.generation_live >= 0 ? st.generation_live : st.generation_last;
+    if (st.cache_size_bytes >= 0)
+        bad |= family(&t, "sluice_expert_cache_size_bytes", "gauge", "Current resident size of the expert cache, in bytes.") |
+               line(&t, "sluice_expert_cache_size_bytes %lld\n", (long long)st.cache_size_bytes);
+    if (st.cache_target_bytes >= 0)
+        bad |= family(&t, "sluice_expert_cache_target_bytes", "gauge", "Target size of the expert cache, in bytes.") |
+               line(&t, "sluice_expert_cache_target_bytes %lld\n", (long long)st.cache_target_bytes);
+    if (is_finite_nonneg(st.cache_hit_rate))
+        bad |= family(&t, "sluice_expert_cache_hit_rate", "gauge", "Expert cache hit ratio from 0 to 1.") |
+               line(&t, "sluice_expert_cache_hit_rate %.6f\n", st.cache_hit_rate / 100.0);
+    if (st.cache_hits >= 0)
+        bad |= family(&t, "sluice_expert_cache_hits_total", "counter", "Cumulative expert cache hits.") |
+               line(&t, "sluice_expert_cache_hits_total %lld\n", (long long)st.cache_hits);
+    if (st.cache_misses >= 0)
+        bad |= family(&t, "sluice_expert_cache_misses_total", "counter", "Cumulative expert cache misses.") |
+               line(&t, "sluice_expert_cache_misses_total %lld\n", (long long)st.cache_misses);
+    if (st.cache_bytes_read >= 0)
+        bad |= family(&t, "sluice_expert_cache_nvme_read_bytes_total", "counter", "Cumulative bytes read from NVMe into the expert cache (including prefetch).") |
+               line(&t, "sluice_expert_cache_nvme_read_bytes_total %lld\n", (long long)st.cache_bytes_read);
+    if (is_finite_nonneg(decode_tps))
+        bad |= family(&t, "sluice_decode_tokens_per_second", "gauge", "Live or last decode throughput, in tokens per second.") |
+               line(&t, "sluice_decode_tokens_per_second %.2f\n", decode_tps);
+    if (is_finite_nonneg(st.prompt_last))
+        bad |= family(&t, "sluice_prompt_tokens_per_second", "gauge", "Last prompt processing throughput, in tokens per second.") |
+               line(&t, "sluice_prompt_tokens_per_second %.2f\n", st.prompt_last);
+    if (st.draft_max > 0 && st.drafted >= 0)
+        bad |= family(&t, "sluice_draft_offered_total", "counter", "Cumulative draft tokens offered.") |
+               line(&t, "sluice_draft_offered_total %lld\n", (long long)st.drafted);
+    if (st.draft_max > 0 && st.accepted >= 0)
+        bad |= family(&t, "sluice_draft_accepted_total", "counter", "Cumulative draft tokens accepted.") |
+               line(&t, "sluice_draft_accepted_total %lld\n", (long long)st.accepted);
+    if (ctx_used >= 0)
+        bad |= family(&t, "sluice_context_used_tokens", "gauge", "Tokens currently held in the conversation slot.") |
+               line(&t, "sluice_context_used_tokens %lld\n", (long long)ctx_used);
+    if (st.context_limit >= 0)
+        bad |= family(&t, "sluice_context_limit_tokens", "gauge", "Usable context limit, in tokens.") |
+               line(&t, "sluice_context_limit_tokens %lld\n", (long long)st.context_limit);
+    if (st.memory_available_bytes >= 0)
+        bad |= family(&t, "sluice_memory_available_bytes", "gauge", "System memory available (MemAvailable), in bytes.") |
+               line(&t, "sluice_memory_available_bytes %lld\n", (long long)st.memory_available_bytes);
+    if (st.governor_shrinks >= 0)
+        bad |= family(&t, "sluice_governor_shrinks_total", "counter", "Cumulative memory governor shrink steps.") |
+               line(&t, "sluice_governor_shrinks_total %lld\n", (long long)st.governor_shrinks);
+    if (st.governor_grows >= 0)
+        bad |= family(&t, "sluice_governor_grows_total", "counter", "Cumulative memory governor grow steps.") |
+               line(&t, "sluice_governor_grows_total %lld\n", (long long)st.governor_grows);
+    if (st.gpu_clock_mhz >= 0)
+        bad |= family(&t, "sluice_gpu_clock_mhz", "gauge", "Integrated GPU clock frequency, in MHz.") |
+               line(&t, "sluice_gpu_clock_mhz %lld\n", (long long)st.gpu_clock_mhz);
+    if (st.gpu_throttled >= 0)
+        bad |= family(&t, "sluice_gpu_throttled", "gauge", "1 if the GPU is currently throttled, 0 otherwise.") |
+               line(&t, "sluice_gpu_throttled %d\n", st.gpu_throttled != 0 ? 1 : 0);
+    bad |= family(&t, "sluice_queue_length_peak", "gauge", "Highest observed queue length since server start.") |
+           line(&t, "sluice_queue_length_peak %d\n", a->peak_queue_length);
+    if (a->peak_context_used >= 0)
+        bad |= family(&t, "sluice_context_used_tokens_peak", "gauge", "Highest observed conversation slot usage, in tokens, since server start.") |
+               line(&t, "sluice_context_used_tokens_peak %lld\n", (long long)a->peak_context_used);
+    if (a->peak_cache_size_bytes >= 0)
+        bad |= family(&t, "sluice_expert_cache_size_bytes_peak", "gauge", "Highest observed resident expert cache size, in bytes, since server start.") |
+               line(&t, "sluice_expert_cache_size_bytes_peak %lld\n", (long long)a->peak_cache_size_bytes);
     if (bad)
         srv_respond_error(c, 500, "server_error", "The server is out of memory.", "Try again later.");
     else
@@ -1170,6 +1256,9 @@ api *api_create(engine *e, int queue) {
     a->e = e;
     a->max_queue = queue;
     a->max_prompt_bytes = API_DEFAULT_PROMPT_BYTES;
+    a->peak_queue_length = 0;
+    a->peak_context_used = -1;
+    a->peak_cache_size_bytes = -1;
     a->started = (long long)time(NULL);
     a->log = stderr;
     return a;
