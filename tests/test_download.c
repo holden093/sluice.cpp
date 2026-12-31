@@ -245,13 +245,34 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
         "{\"version\":1,\"families\":{\"f\":{\"profile\":\"p\"}}}",
         "family missing files");
     expect_load_fail(bad_path,
+        "{\"version\":1,\"families\":{\"f\":{\"files\":[]}}}",
+        "family files not object");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"families\":{\"../bad\":{\"files\":{}}}}",
+        "invalid family name");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"families\":{\"f\":{\"mmproj\":\"sub/mm\",\"files\":{\"a\":{\"path\":\"/tmp/a.sluice\"}}}}}",
+        "family invalid mmproj segment");
+    expect_load_fail(bad_path,
         "{\"version\":1,\"families\":{\"f\":{\"mmproj\":\"missing-mm\",\"files\":{\"a\":{\"path\":\"/tmp/a.sluice\"}}}}}",
         "family unknown mmproj ref");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"families\":{\"f\":{\"mmproj\":\"fam-mm\",\"files\":{\"fam-mm\":{\"kind\":\"mmproj\",\"path\":\"/tmp/mm.gguf\"},\"a\":{\"path\":\"/tmp/a.sluice\",\"mmproj\":\"missing-file-mm\"}}}}}",
+        "family entry broken mmproj override");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"families\":{\"f\":{\"files\":{\"self-mm\":{\"kind\":\"mmproj\",\"path\":\"/tmp/mm.gguf\",\"mmproj\":\"self-mm\"}}}}}",
+        "entry self mmproj ref");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"families\":{\"f\":{\"presets\":{\"../bad\":{\"think\":true}},\"files\":{\"a\":{\"path\":\"/tmp/a.sluice\"}}}}}",
+        "family invalid preset name");
+    expect_load_fail(bad_path,
+        "{\"version\":1,\"models\":{\"a\":{\"path\":\"/tmp/x.sluice\",\"settings\":{\"vision_device\":\"gpu\"}}}}",
+        "invalid vision_device value");
     expect_load_fail(bad_path,
         "{\"version\":1,\"families\":{\"f\":{\"files\":{\"dup\":{\"path\":\"/tmp/a.sluice\"}}}},\"models\":{\"dup\":{\"path\":\"/tmp/b.sluice\"}}}",
         "duplicate entry across families and models");
 
-    // Family inheritance & per-file partial override (settings + presets merged field-by-field).
+    // Family inheritance & per-file partial override (settings + presets + mmproj + model name).
     const char *fam_json =
         "{"
         "  \"version\": 1,"
@@ -261,7 +282,7 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
         "      \"runs_on\": \"gpu-cpu\","
         "      \"table\": \"fam-tbl\","
         "      \"mmproj\": \"fam-mm\","
-        "      \"settings\": { \"cache_mib\": 8192, \"temp\": 1.0, \"top_k\": 20 },"
+        "      \"settings\": { \"cache_mib\": 8192, \"temp\": 1.0, \"top_k\": 20, \"vision_device\": \"auto\" },"
         "      \"presets\": {"
         "        \"thinking\": { \"think\": true, \"temp\": 1.0, \"top_p\": 0.95 },"
         "        \"non-thinking\": { \"think\": false, \"temp\": 0.7 }"
@@ -272,8 +293,30 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
         "          \"settings\": { \"cache_mib\": 4096 },"
         "          \"presets\": { \"thinking\": { \"temp\": 0.9 }, \"custom\": { \"top_k\": 5 } }"
         "        },"
+        "        \"fam-m2\": {"
+        "          \"filename\": \"m2.sluice\","
+        "          \"url\": \"https://example.com/m2.sluice\","
+        "          \"size\": 3,"
+        "          \"sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\","
+        "          \"mmproj\": \"fam-mm2\","
+        "          \"settings\": { \"vision_device\": \"cpu\" }"
+        "        },"
+        "        \"fam-m3\": {"
+        "          \"model\": \"explicit-model\","
+        "          \"filename\": \"m3.sluice\","
+        "          \"url\": \"https://example.com/m3.sluice\","
+        "          \"size\": 3,"
+        "          \"sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\","
+        "          \"mmproj\": \"other-mm\""
+        "        },"
         "        \"fam-tbl\": { \"kind\": \"table\", \"path\": \"/tmp/tbl.gguf\" },"
-        "        \"fam-mm\":  { \"kind\": \"mmproj\", \"path\": \"/tmp/mm.gguf\" }"
+        "        \"fam-mm\":  { \"kind\": \"mmproj\", \"path\": \"/tmp/mm.gguf\" },"
+        "        \"fam-mm2\": { \"kind\": \"mmproj\", \"path\": \"/tmp/mm2.gguf\" }"
+        "      }"
+        "    },"
+        "    \"fam2\": {"
+        "      \"files\": {"
+        "        \"other-mm\": { \"kind\": \"mmproj\", \"path\": \"/tmp/other-mm.gguf\" }"
         "      }"
         "    }"
         "  }"
@@ -285,12 +328,20 @@ static void test_catalog_real_and_refusals(const char *work, const char *real_ca
     assert(fm1->settings.has_cache_mib && fm1->settings.cache_mib == 4096);
     assert(fm1->settings.has_temp && fabs(fm1->settings.temp - 1.0) < 1e-9);
     assert(fm1->settings.has_top_k && fm1->settings.top_k == 20);
+    assert(fm1->settings.has_vision_device && strcmp(fm1->settings.vision_device, "auto") == 0);
     const dl_preset *fmt = dl_preset_find(fm1, "thinking");
     assert(fmt != NULL && fmt->settings.has_think && fmt->settings.think == 1);
     assert(fmt->settings.has_temp && fabs(fmt->settings.temp - 0.9) < 1e-9);
     assert(fmt->settings.has_top_p && fabs(fmt->settings.top_p - 0.95) < 1e-9);
     assert(dl_preset_find(fm1, "non-thinking") != NULL);
     assert(dl_preset_find(fm1, "custom") != NULL);
+    const dl_entry *fm2 = dl_catalog_find(&cat, "fam-m2");
+    assert(fm2 != NULL && fm2->model != NULL && strcmp(fm2->model, "fam1") == 0);
+    assert(fm2->mmproj != NULL && strcmp(fm2->mmproj, "fam-mm2") == 0);
+    assert(fm2->settings.has_vision_device && strcmp(fm2->settings.vision_device, "cpu") == 0);
+    const dl_entry *fm3 = dl_catalog_find(&cat, "fam-m3");
+    assert(fm3 != NULL && fm3->model != NULL && strcmp(fm3->model, "explicit-model") == 0);
+    assert(fm3->mmproj != NULL && strcmp(fm3->mmproj, "other-mm") == 0);
     const dl_entry *fmm = dl_catalog_find(&cat, "fam-mm");
     assert(fmm != NULL && strcmp(fmm->kind, "mmproj") == 0 && fmm->mmproj == NULL && fmm->table == NULL && fmm->npresets == 0u);
     dl_catalog_free(&cat);

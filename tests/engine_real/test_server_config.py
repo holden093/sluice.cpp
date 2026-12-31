@@ -295,6 +295,198 @@ def main():
             code, _ = tcp_json(port, "GET", "/")
             check(code == 404, "--no-web GET /: expected 404, got %d" % code)
         stop_server(p)
+
+        # 8. thinking vs non-thinking preset switching/resolution and unknown config preset rejection
+        p, line = start_server(
+            ["--host", "127.0.0.1", "--port", "0", "--cpu", "--cache-mib", "64", "-P", "thinking"],
+            env={"SLUICE_CONFIG_FILE": cfg1, "XDG_RUNTIME_DIR": rt},
+        )
+        port = int(line.split()[1]) if line.startswith("listening ") else 0
+        check(port > 0, "-P thinking override failed: %r" % (line,))
+        if port > 0:
+            code, st = tcp_json(port, "GET", "/v1/sluice/status")
+            check(code == 200 and st.get("thinking", {}).get("default") == "on",
+                  "-P thinking should turn thinking on over custom preset: %r" % st.get("thinking"))
+        stop_server(p)
+
+        cfg_think = os.path.join(work, "cfg_think.json")
+        with open(cfg_think, "w") as f:
+            json.dump({
+                "version": 1,
+                "default_model": "synth-q4",
+                "server": {"unix": False, "host": "127.0.0.1", "device": "cpu", "threads": 2, "idle_release": 0},
+                "families": {
+                    "synth-fam": {
+                        "settings": {"ctx_size": 512, "batch_size": 32, "cache_mib": 64, "draft_max": 0, "preset": "thinking"},
+                        "presets": {
+                            "thinking": {"think": True, "temp": 1.0},
+                            "non-thinking": {"think": False, "temp": 0.7},
+                        },
+                        "files": {"synth-q4": {"path": model, "kind": "model"}},
+                    }
+                },
+            }, f)
+        p, line = start_server(["--config", cfg_think, "--port", "0", "--cpu", "--cache-mib", "64"])
+        port = int(line.split()[1]) if line.startswith("listening ") else 0
+        check(port > 0, "cfg_think default start failed: %r" % (line,))
+        if port > 0:
+            code, st = tcp_json(port, "GET", "/v1/sluice/status")
+            check(code == 200 and st.get("thinking", {}).get("default") == "on",
+                  "cfg_think default thinking.default should be on: %r" % st.get("thinking"))
+            code, models_resp = tcp_json(port, "GET", "/v1/models")
+            mids = [m["id"] for m in models_resp.get("data", [])]
+            check(code == 200 and "sluice:thinking" in mids and "sluice:non-thinking" in mids,
+                  "thinking/non-thinking presets missing in /v1/models: %r" % mids)
+        stop_server(p)
+
+        p, line = start_server(["--config", cfg_think, "--port", "0", "--cpu", "--cache-mib", "64", "-P", "non-thinking"])
+        port = int(line.split()[1]) if line.startswith("listening ") else 0
+        check(port > 0, "cfg_think -P non-thinking failed: %r" % (line,))
+        if port > 0:
+            code, st = tcp_json(port, "GET", "/v1/sluice/status")
+            check(code == 200 and st.get("thinking", {}).get("default") == "off",
+                  "-P non-thinking should set thinking.default off: %r" % st.get("thinking"))
+        stop_server(p)
+
+        p, line = start_server(["--config", cfg_think, "--port", "0", "--cpu", "--cache-mib", "64", "--think", "off"])
+        port = int(line.split()[1]) if line.startswith("listening ") else 0
+        check(port > 0, "cfg_think --think off failed: %r" % (line,))
+        if port > 0:
+            code, st = tcp_json(port, "GET", "/v1/sluice/status")
+            check(code == 200 and st.get("thinking", {}).get("default") == "off",
+                  "--think off should override config preset thinking: %r" % st.get("thinking"))
+        stop_server(p)
+
+        cfg_bad_preset = os.path.join(work, "cfg_bad_preset.json")
+        with open(cfg_bad_preset, "w") as f:
+            json.dump({
+                "version": 1,
+                "default_model": "synth-q4",
+                "server": {"unix": False, "host": "127.0.0.1", "device": "cpu", "threads": 2, "idle_release": 0},
+                "models": {
+                    "synth-q4": {
+                        "path": model,
+                        "kind": "model",
+                        "settings": {"ctx_size": 512, "batch_size": 32, "cache_mib": 64, "draft_max": 0, "preset": "no_such_preset"},
+                    }
+                },
+            }, f)
+        r = subprocess.run(launcher + [os.path.abspath(server_bin), "--config", cfg_bad_preset, "--port", "0", "--cpu"],
+                           capture_output=True, text=True, timeout=60)
+        check(r.returncode != 0 and "unknown preset" in r.stderr,
+              "config settings.preset unknown should fail: rc=%d stderr=%r" % (r.returncode, r.stderr[-200:]))
+
+        # 9. mmproj resolution precedence (CLI --mmproj > settings.mmproj > family mmproj ref > absent) and broken ref
+        mm_entry = os.path.join(work, "mm_entry.gguf")
+        mm_settings = os.path.join(work, "mm_settings.gguf")
+        mm_cli = os.path.join(work, "mm_cli.gguf")
+        mm_absent = os.path.join(work, "mm_absent.gguf")
+        for mp in (mm_entry, mm_settings, mm_cli):
+            with open(mp, "wb") as f:
+                f.write(b"not-a-valid-mmproj")
+
+        cfg_mm_absent = os.path.join(work, "cfg_mm_absent.json")
+        with open(cfg_mm_absent, "w") as f:
+            json.dump({
+                "version": 1,
+                "default_model": "synth-q4",
+                "server": {"unix": False, "host": "127.0.0.1", "device": "cpu", "threads": 2, "idle_release": 0},
+                "families": {
+                    "synth-fam": {
+                        "mmproj": "fam-mm",
+                        "settings": {"ctx_size": 512, "batch_size": 32, "cache_mib": 64, "draft_max": 0},
+                        "files": {
+                            "synth-q4": {"path": model, "kind": "model"},
+                            "fam-mm": {"path": mm_absent, "kind": "mmproj"},
+                        },
+                    }
+                },
+            }, f)
+        p, line = start_server(["--config", cfg_mm_absent, "--port", "0", "--cpu", "--vision-device", "cpu"])
+        port = int(line.split()[1]) if line.startswith("listening ") else 0
+        check(port > 0, "absent auto mmproj should still start: %r" % (line,))
+        if port > 0:
+            code, _ = tcp_json(port, "GET", "/health")
+            check(code == 200, "absent auto mmproj /health failed: %d" % code)
+        err = stop_server(p)
+        check("sluice: mmproj " not in err, "absent auto mmproj should not log load: %r" % err[-300:])
+
+        cfg_mm_entry = os.path.join(work, "cfg_mm_entry.json")
+        with open(cfg_mm_entry, "w") as f:
+            json.dump({
+                "version": 1,
+                "default_model": "synth-q4",
+                "server": {"unix": False, "host": "127.0.0.1", "device": "cpu", "threads": 2, "idle_release": 0},
+                "families": {
+                    "synth-fam": {
+                        "mmproj": "fam-mm",
+                        "settings": {"ctx_size": 512, "batch_size": 32, "cache_mib": 64, "draft_max": 0},
+                        "files": {
+                            "synth-q4": {"path": model, "kind": "model"},
+                            "fam-mm": {"path": mm_entry, "kind": "mmproj"},
+                        },
+                    }
+                },
+            }, f)
+        r = subprocess.run(launcher + [os.path.abspath(server_bin), "--config", cfg_mm_entry, "--port", "0", "--cpu", "--vision-device", "cpu"],
+                           capture_output=True, text=True, timeout=60)
+        check(r.returncode != 0 and mm_entry in r.stderr,
+              "family mmproj ref should be attempted: rc=%d stderr=%r" % (r.returncode, r.stderr[-300:]))
+
+        cfg_mm_settings = os.path.join(work, "cfg_mm_settings.json")
+        with open(cfg_mm_settings, "w") as f:
+            json.dump({
+                "version": 1,
+                "default_model": "synth-q4",
+                "server": {"unix": False, "host": "127.0.0.1", "device": "cpu", "threads": 2, "idle_release": 0},
+                "families": {
+                    "synth-fam": {
+                        "mmproj": "fam-mm",
+                        "settings": {"ctx_size": 512, "batch_size": 32, "cache_mib": 64, "draft_max": 0, "mmproj": mm_settings},
+                        "files": {
+                            "synth-q4": {"path": model, "kind": "model"},
+                            "fam-mm": {"path": mm_entry, "kind": "mmproj"},
+                        },
+                    }
+                },
+            }, f)
+        r = subprocess.run(launcher + [os.path.abspath(server_bin), "--config", cfg_mm_settings, "--port", "0", "--cpu", "--vision-device", "cpu"],
+                           capture_output=True, text=True, timeout=60)
+        check(r.returncode != 0 and mm_settings in r.stderr and mm_entry not in r.stderr,
+              "settings.mmproj should override family mmproj ref: rc=%d stderr=%r" % (r.returncode, r.stderr[-300:]))
+
+        r = subprocess.run(
+            launcher + [os.path.abspath(server_bin), "--config", cfg_mm_settings, "--port", "0", "--cpu", "--vision-device", "cpu", "--mmproj", mm_cli],
+            capture_output=True, text=True, timeout=60,
+        )
+        check(r.returncode != 0 and mm_cli in r.stderr and mm_settings not in r.stderr and mm_entry not in r.stderr,
+              "CLI --mmproj should override settings.mmproj and family ref: rc=%d stderr=%r" % (r.returncode, r.stderr[-300:]))
+
+        r = subprocess.run(
+            launcher + [os.path.abspath(server_bin), "--config", cfg_mm_absent, "--port", "0", "--cpu", "--vision-device", "cpu", "--mmproj", mm_absent],
+            capture_output=True, text=True, timeout=60,
+        )
+        check(r.returncode != 0 and mm_absent in r.stderr,
+              "explicit CLI --mmproj missing file must fail: rc=%d stderr=%r" % (r.returncode, r.stderr[-300:]))
+
+        cfg_mm_broken = os.path.join(work, "cfg_mm_broken.json")
+        with open(cfg_mm_broken, "w") as f:
+            json.dump({
+                "version": 1,
+                "default_model": "synth-q4",
+                "server": {"unix": False, "host": "127.0.0.1", "device": "cpu", "threads": 2, "idle_release": 0},
+                "families": {
+                    "synth-fam": {
+                        "files": {
+                            "synth-q4": {"path": model, "kind": "model", "mmproj": "no-such-mmproj"},
+                        },
+                    }
+                },
+            }, f)
+        r = subprocess.run(launcher + [os.path.abspath(server_bin), "--config", cfg_mm_broken, "--port", "0", "--cpu"],
+                           capture_output=True, text=True, timeout=60)
+        check(r.returncode != 0 and "unknown mmproj" in r.stderr,
+              "broken family entry mmproj ref should fail: rc=%d stderr=%r" % (r.returncode, r.stderr[-200:]))
     finally:
         shutil.rmtree(rt, ignore_errors=True)
 

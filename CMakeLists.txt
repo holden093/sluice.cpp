@@ -721,6 +721,10 @@ include(cmake/cpu_check.cmake)
 # Activation steering tests (cmake/steer.cmake).
 include(cmake/steer.cmake)
 
+# SLUICE_LOAD_TIMING=1 per-stage stderr output on synthetic CPU models (both SYCL and CPU-only builds).
+add_test(NAME load_timing COMMAND bash ${CMAKE_SOURCE_DIR}/tests/test_load_timing.sh $<TARGET_FILE:sluice> $<TARGET_FILE:make_synth> ${CMAKE_BINARY_DIR}/load_timing_work)
+set_tests_properties(load_timing PROPERTIES TIMEOUT 300)
+
 # Optional Intel NPU 4 Phase 0 benchmark tool (cmake/npu.cmake). Off by default.
 option(SLUICE_NPU "Build optional Intel NPU 4 Phase 0 benchmark tool (tools/npu/npu_bench; requires SLUICE_SYCL=ON)" OFF)
 if(SLUICE_NPU)
