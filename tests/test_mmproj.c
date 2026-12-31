@@ -608,9 +608,213 @@ static void test_refusals(void) {
     assert(mmproj_decode_image_mem(garbage, sizeof(garbage), &rgb, &w, &h, err, sizeof(err)) != 0);
     assert(rgb == NULL);
 
+    /* Truncated TIFF must fail cleanly without crashing or stderr chatter */
+    const uint8_t bad_tiff[8] = { 'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00 };
+    assert(mmproj_decode_image_mem(bad_tiff, sizeof(bad_tiff), &rgb, &w, &h, err, sizeof(err)) != 0);
+    assert(rgb == NULL && err[0] != '\0');
+
     sl_free(&sl);
     unlink(tmp);
     printf("PASS: refusals\n");
+}
+
+static void put_u16(uint8_t *p, uint16_t v, int be) {
+    if (be) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+    else    { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+}
+
+static void put_u32(uint8_t *p, uint32_t v, int be) {
+    if (be) {
+        p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+        p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+    } else {
+        p[0] = (uint8_t)v;         p[1] = (uint8_t)(v >> 8);
+        p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+    }
+}
+
+static void put_ifd_entry(uint8_t *p, uint16_t tag, uint16_t type, uint32_t count,
+                          uint32_t val, int be) {
+    put_u16(p + 0, tag, be);
+    put_u16(p + 2, type, be);
+    put_u32(p + 4, count, be);
+    if (type == 3u && count == 1u) {
+        put_u16(p + 8, (uint16_t)val, be);
+        put_u16(p + 10, 0u, be);
+    } else {
+        put_u32(p + 8, val, be);
+    }
+}
+
+static size_t build_rgb_tiff_2x2(uint8_t *buf, size_t cap, const uint8_t px[12], int be) {
+    /* Header(8) + IFD(2 + 8*12 + 4 = 102) + BitsPerSample(6) + Pixels(12) = 128 bytes */
+    const uint32_t ifd_off = 8u;
+    const uint32_t bps_off = ifd_off + 2u + 8u * 12u + 4u;
+    const uint32_t pix_off = bps_off + 6u;
+    const uint32_t total   = pix_off + 12u;
+    assert(cap >= total);
+    memset(buf, 0, total);
+    buf[0] = be ? 'M' : 'I';
+    buf[1] = be ? 'M' : 'I';
+    put_u16(buf + 2, 42u, be);
+    put_u32(buf + 4, ifd_off, be);
+    put_u16(buf + ifd_off, 8u, be);
+    uint8_t *e = buf + ifd_off + 2u;
+    put_ifd_entry(e + 0 * 12, 256u, 4u, 1u, 2u, be);      /* ImageWidth = 2 */
+    put_ifd_entry(e + 1 * 12, 257u, 4u, 1u, 2u, be);      /* ImageLength = 2 */
+    put_ifd_entry(e + 2 * 12, 258u, 3u, 3u, bps_off, be); /* BitsPerSample = 8,8,8 */
+    put_ifd_entry(e + 3 * 12, 259u, 3u, 1u, 1u, be);      /* Compression = None */
+    put_ifd_entry(e + 4 * 12, 262u, 3u, 1u, 2u, be);      /* Photometric = RGB */
+    put_ifd_entry(e + 5 * 12, 273u, 4u, 1u, pix_off, be); /* StripOffsets */
+    put_ifd_entry(e + 6 * 12, 277u, 3u, 1u, 3u, be);      /* SamplesPerPixel = 3 */
+    put_ifd_entry(e + 7 * 12, 279u, 4u, 1u, 12u, be);     /* StripByteCounts */
+    put_u32(e + 8 * 12, 0u, be);
+    put_u16(buf + bps_off + 0, 8u, be);
+    put_u16(buf + bps_off + 2, 8u, be);
+    put_u16(buf + bps_off + 4, 8u, be);
+    memcpy(buf + pix_off, px, 12u);
+    return total;
+}
+
+static uint32_t png_crc32(const uint8_t *data, size_t len) {
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < len; i++) {
+        c ^= data[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ ((c & 1u) ? 0xedb88320u : 0u);
+    }
+    return c ^ 0xffffffffu;
+}
+
+static uint32_t png_adler32(const uint8_t *data, size_t len) {
+    uint32_t a = 1u, b = 0u;
+    for (size_t i = 0; i < len; i++) {
+        a = (a + data[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+static size_t png_chunk(uint8_t *dst, const char tag[4], const uint8_t *data, uint32_t len) {
+    put_u32(dst, len, 1);
+    memcpy(dst + 4, tag, 4);
+    if (len > 0) memcpy(dst + 8, data, len);
+    uint32_t crc = png_crc32(dst + 4, (size_t)len + 4u);
+    put_u32(dst + 8 + len, crc, 1);
+    return (size_t)len + 12u;
+}
+
+static size_t build_rgb_png_2x2(uint8_t *buf, size_t cap, const uint8_t px[12]) {
+    assert(cap >= 128u);
+    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    size_t off = 0;
+    memcpy(buf + off, sig, 8);
+    off += 8;
+    uint8_t ihdr[13] = { 0 };
+    put_u32(ihdr + 0, 2u, 1);
+    put_u32(ihdr + 4, 2u, 1);
+    ihdr[8] = 8; /* bit depth */
+    ihdr[9] = 2; /* color type RGB */
+    off += png_chunk(buf + off, "IHDR", ihdr, 13u);
+
+    /* Two scanlines, each: filter(0) + 2*3 bytes = 7 bytes; total raw = 14 bytes */
+    uint8_t raw[14];
+    raw[0] = 0;
+    memcpy(raw + 1, px, 6);
+    raw[7] = 0;
+    memcpy(raw + 8, px + 6, 6);
+
+    uint8_t zbuf[2 + 5 + 14 + 4];
+    zbuf[0] = 0x78;
+    zbuf[1] = 0x01;
+    zbuf[2] = 0x01; /* final uncompressed block */
+    zbuf[3] = 14;   zbuf[4] = 0;
+    zbuf[5] = (uint8_t)(~14u & 0xffu); zbuf[6] = (uint8_t)((~14u >> 8) & 0xffu);
+    memcpy(zbuf + 7, raw, 14);
+    put_u32(zbuf + 21, png_adler32(raw, 14u), 1);
+    off += png_chunk(buf + off, "IDAT", zbuf, (uint32_t)sizeof(zbuf));
+    off += png_chunk(buf + off, "IEND", NULL, 0u);
+    return off;
+}
+
+static void test_image_formats(void) {
+    static const uint8_t png_m[8]   = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a };
+    static const uint8_t jpg_m[3]   = { 0xff, 0xd8, 0xff };
+    static const uint8_t gif87_m[6] = { 'G', 'I', 'F', '8', '7', 'a' };
+    static const uint8_t gif89_m[6] = { 'G', 'I', 'F', '8', '9', 'a' };
+    static const uint8_t bmp_m[2]   = { 'B', 'M' };
+    static const uint8_t webp_m[12] = { 'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P' };
+    static const uint8_t tiff_le[4] = { 'I', 'I', 0x2a, 0x00 };
+    static const uint8_t tiff_be[4] = { 'M', 'M', 0x00, 0x2a };
+    static const uint8_t btf_le[4]  = { 'I', 'I', 0x2b, 0x00 };
+    static const uint8_t btf_be[4]  = { 'M', 'M', 0x00, 0x2b };
+    static const uint8_t pgm_m[3]   = { 'P', '5', '\n' };
+    static const uint8_t ppm_m[3]   = { 'P', '6', ' ' };
+    static const uint8_t psd_m[4]   = { '8', 'B', 'P', 'S' };
+    static const uint8_t bad_pnm[3] = { 'P', '5', '0' };
+    static const uint8_t txt_m[4]   = { 'h', 'i', '!', '\n' };
+
+    assert(strcmp(mmproj_detect_image_mime(png_m, sizeof(png_m)), "image/png") == 0);
+    assert(strcmp(mmproj_detect_image_mime(jpg_m, sizeof(jpg_m)), "image/jpeg") == 0);
+    assert(strcmp(mmproj_detect_image_mime(gif87_m, sizeof(gif87_m)), "image/gif") == 0);
+    assert(strcmp(mmproj_detect_image_mime(gif89_m, sizeof(gif89_m)), "image/gif") == 0);
+    assert(strcmp(mmproj_detect_image_mime(bmp_m, sizeof(bmp_m)), "image/bmp") == 0);
+    assert(strcmp(mmproj_detect_image_mime(webp_m, sizeof(webp_m)), "image/webp") == 0);
+    assert(strcmp(mmproj_detect_image_mime(tiff_le, sizeof(tiff_le)), "image/tiff") == 0);
+    assert(strcmp(mmproj_detect_image_mime(tiff_be, sizeof(tiff_be)), "image/tiff") == 0);
+    assert(strcmp(mmproj_detect_image_mime(btf_le, sizeof(btf_le)), "image/tiff") == 0);
+    assert(strcmp(mmproj_detect_image_mime(btf_be, sizeof(btf_be)), "image/tiff") == 0);
+    assert(strcmp(mmproj_detect_image_mime(pgm_m, sizeof(pgm_m)), "image/x-portable-graymap") == 0);
+    assert(strcmp(mmproj_detect_image_mime(ppm_m, sizeof(ppm_m)), "image/x-portable-pixmap") == 0);
+    assert(strcmp(mmproj_detect_image_mime(psd_m, sizeof(psd_m)), "image/vnd.adobe.photoshop") == 0);
+    assert(mmproj_detect_image_mime(bad_pnm, sizeof(bad_pnm)) == NULL);
+    assert(mmproj_detect_image_mime(txt_m, sizeof(txt_m)) == NULL);
+    assert(mmproj_detect_image_mime(NULL, 0) == NULL);
+
+    /* Asymmetric 2x2 RGB pixels: TL=red, TR=green, BL=blue, BR=(10,20,30) */
+    const uint8_t px[12] = {
+        255,   0,   0,
+          0, 255,   0,
+          0,   0, 255,
+         10,  20,  30
+    };
+    char err[256];
+
+    for (int be = 0; be <= 1; be++) {
+        uint8_t tiff[160];
+        size_t tlen = build_rgb_tiff_2x2(tiff, sizeof(tiff), px, be);
+        assert(strcmp(mmproj_detect_image_mime(tiff, tlen), "image/tiff") == 0);
+        uint8_t *rgb = NULL;
+        int w = 0, h = 0;
+        int rc = mmproj_decode_image_mem(tiff, tlen, &rgb, &w, &h, err, sizeof(err));
+        assert(rc == 0 && rgb != NULL && w == 2 && h == 2);
+        assert(memcmp(rgb, px, sizeof(px)) == 0);
+        free(rgb);
+    }
+
+    /* Extensionless minimal 2x2 PNG file */
+    uint8_t png[160];
+    size_t plen = build_rgb_png_2x2(png, sizeof(png), px);
+    assert(strcmp(mmproj_detect_image_mime(png, plen), "image/png") == 0);
+    char tmp[] = "/tmp/test_mmproj_png_noext_XXXXXX";
+    int fd = mkstemp(tmp);
+    assert(fd >= 0);
+    assert(write(fd, png, plen) == (ssize_t)plen);
+    close(fd);
+    uint8_t *rgb = NULL;
+    int w = 0, h = 0;
+    assert(mmproj_decode_image_file(tmp, &rgb, &w, &h, err, sizeof(err)) == 0);
+    assert(rgb != NULL && w == 2 && h == 2 && memcmp(rgb, px, sizeof(px)) == 0);
+    free(rgb);
+    unlink(tmp);
+
+    /* Malformed WebP must fail cleanly via dlopen libwebp or clean unavailable error */
+    const uint8_t bad_webp[16] = { 'R', 'I', 'F', 'F', 8, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ' };
+    rgb = NULL;
+    err[0] = '\0';
+    assert(mmproj_decode_image_mem(bad_webp, sizeof(bad_webp), &rgb, &w, &h, err, sizeof(err)) != 0);
+    assert(rgb == NULL && err[0] != '\0');
+
+    printf("PASS: image_formats (magic bytes, LE+BE TIFF exact RGB, extensionless PNG exact RGB, bad WebP)\n");
 }
 
 static void test_synthetic_oracle(int use_bf16) {
@@ -1037,6 +1241,7 @@ int main(int argc, char **argv) {
     test_smart_resize();
     test_rope_2d();
     test_refusals();
+    test_image_formats();
     test_synthetic_oracle(0);
     test_synthetic_oracle(1);
     test_npu_api_and_fallback();

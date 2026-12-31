@@ -939,6 +939,57 @@ static void test_images(const char *tmp_profile) {
     CHECK(agent_image_load_file("/no/such/file.png", &img, err, sizeof err) != 0);
     remove(path);
     remove(bad_path);
+
+    // Pure magic-byte checks: TIFF LE/BE/BigTIFF, extensionless PNG, and text renamed .png refused
+    static const uint8_t tiff_le[] = {'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00};
+    static const uint8_t tiff_be[] = {'M', 'M', 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08};
+    static const uint8_t btiff_le[] = {'I', 'I', 0x2b, 0x00, 0x08, 0x00, 0x00, 0x00};
+    static const uint8_t btiff_be[] = {'M', 'M', 0x00, 0x2b, 0x00, 0x00, 0x00, 0x08};
+    CHECK(!strcmp(agent_detect_image_mime(tiff_le, sizeof tiff_le), "image/tiff"));
+    CHECK(!strcmp(agent_detect_image_mime(tiff_be, sizeof tiff_be), "image/tiff"));
+    CHECK(!strcmp(agent_detect_image_mime(btiff_le, sizeof btiff_le), "image/tiff"));
+    CHECK(!strcmp(agent_detect_image_mime(btiff_be, sizeof btiff_be), "image/tiff"));
+    CHECK(!agent_detect_image_mime((const uint8_t *)"not an image", 12));
+
+    char noext_png[600], tiff_le_p[600], tiff_be_p[600], fake_png[600];
+    snprintf(noext_png, sizeof noext_png, "%s_img_noext", tmp_profile);
+    snprintf(tiff_le_p, sizeof tiff_le_p, "%s_img_le.tiff", tmp_profile);
+    snprintf(tiff_be_p, sizeof tiff_be_p, "%s_img_be.dat", tmp_profile);
+    snprintf(fake_png, sizeof fake_png, "%s_fake.png", tmp_profile);
+    f = fopen(noext_png, "wb");
+    if (CHECK(f)) { CHECK(fwrite(png_bytes, 1, sizeof png_bytes, f) == sizeof png_bytes); fclose(f); }
+    f = fopen(tiff_le_p, "wb");
+    if (CHECK(f)) { CHECK(fwrite(tiff_le, 1, sizeof tiff_le, f) == sizeof tiff_le); fclose(f); }
+    f = fopen(tiff_be_p, "wb");
+    if (CHECK(f)) { CHECK(fwrite(tiff_be, 1, sizeof tiff_be, f) == sizeof tiff_be); fclose(f); }
+    f = fopen(fake_png, "wb");
+    if (CHECK(f)) { CHECK(fwrite("plain text", 1, 10, f) == 10); fclose(f); }
+
+    CHECK(!strcmp(agent_sniff_image_file(noext_png), "image/png"));
+    CHECK(!strcmp(agent_sniff_image_file(tiff_le_p), "image/tiff"));
+    CHECK(!strcmp(agent_sniff_image_file(tiff_be_p), "image/tiff"));
+    CHECK(!agent_sniff_image_file(fake_png));
+    CHECK(!agent_sniff_image_file("/no/such/file.tiff"));
+
+    CHECK(agent_image_load_file(noext_png, &img, err, sizeof err) == 0);
+    CHECK(img.data_url && !strncmp(img.data_url, "data:image/png;base64,", 22));
+    chat_image_free(&img);
+
+    CHECK(agent_image_load_file(tiff_le_p, &img, err, sizeof err) == 0);
+    CHECK(img.data_url && !strncmp(img.data_url, "data:image/tiff;base64,", 23));
+    chat_image_free(&img);
+
+    CHECK(agent_image_load_file(tiff_be_p, &img, err, sizeof err) == 0);
+    CHECK(img.data_url && !strncmp(img.data_url, "data:image/tiff;base64,", 23));
+    chat_image_free(&img);
+
+    err[0] = 0;
+    CHECK(agent_image_load_file(fake_png, &img, err, sizeof err) != 0 && strstr(err, "TIFF"));
+
+    remove(noext_png);
+    remove(tiff_le_p);
+    remove(tiff_be_p);
+    remove(fake_png);
 }
 
 int main(int argc, char **argv) {

@@ -4,10 +4,12 @@
 #include "sha256.h"
 #include "util.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1181,7 +1183,366 @@ void mmproj_rope_rotate_vec(const float *src, float *dst, int d_head,
     }
 }
 
-/* ---- Image decoding (stb_image) ---- */
+/* ---- Magic-byte image detection and decoding (stb_image + runtime dlopen TIFF/WebP) ---- */
+
+#define MMPROJ_DL_MAX_DIM    16384u
+#define MMPROJ_DL_MAX_PIXELS 64000000ull
+
+const char *mmproj_detect_image_mime(const void *bytes, size_t len) {
+    if (!bytes || len == 0) return NULL;
+    const uint8_t *b = (const uint8_t *)bytes;
+    if (len >= 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4e && b[3] == 0x47 &&
+        b[4] == 0x0d && b[5] == 0x0a && b[6] == 0x1a && b[7] == 0x0a)
+        return "image/png";
+    if (len >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff)
+        return "image/jpeg";
+    if (len >= 6 && (memcmp(b, "GIF87a", 6) == 0 || memcmp(b, "GIF89a", 6) == 0))
+        return "image/gif";
+    if (len >= 2 && b[0] == 'B' && b[1] == 'M')
+        return "image/bmp";
+    if (len >= 12 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0)
+        return "image/webp";
+    if (len >= 4 && ((b[0] == 'I' && b[1] == 'I' && b[2] == 0x2a && b[3] == 0x00) ||
+                     (b[0] == 'M' && b[1] == 'M' && b[2] == 0x00 && b[3] == 0x2a) ||
+                     (b[0] == 'I' && b[1] == 'I' && b[2] == 0x2b && b[3] == 0x00) ||
+                     (b[0] == 'M' && b[1] == 'M' && b[2] == 0x00 && b[3] == 0x2b)))
+        return "image/tiff";
+    if (len >= 2 && b[0] == 'P' && (b[1] == '5' || b[1] == '6') &&
+        (len == 2 || b[2] == ' ' || b[2] == '\t' || b[2] == '\r' || b[2] == '\n' || b[2] == '#'))
+        return b[1] == '5' ? "image/x-portable-graymap" : "image/x-portable-pixmap";
+    if (len >= 4 && memcmp(b, "8BPS", 4) == 0)
+        return "image/vnd.adobe.photoshop";
+    return NULL;
+}
+
+static int mmproj_dl_sym(void *handle, const char *name, void *out_fn) {
+    void *sym = dlsym(handle, name);
+    if (!sym) return -1;
+    memcpy(out_fn, &sym, sizeof(sym));
+    return 0;
+}
+
+static int mmproj_check_dl_dims(uint64_t w, uint64_t h, const char *fmt, char *err, size_t errsz) {
+    if (w < 1 || h < 1 || w > MMPROJ_DL_MAX_DIM || h > MMPROJ_DL_MAX_DIM ||
+        w * h > MMPROJ_DL_MAX_PIXELS) {
+        mmproj_set_err(err, errsz, "%s image dimensions %llux%llu out of supported bounds (1..%u, max %llu pixels)",
+                       fmt, (unsigned long long)w, (unsigned long long)h,
+                       MMPROJ_DL_MAX_DIM, (unsigned long long)MMPROJ_DL_MAX_PIXELS);
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- Runtime dlopen libtiff decoder ---- */
+
+#define MMPROJ_TIFFTAG_IMAGEWIDTH   256u
+#define MMPROJ_TIFFTAG_IMAGELENGTH  257u
+#define MMPROJ_ORIENTATION_TOPLEFT  1
+
+typedef void *mm_thandle_t;
+typedef uint64_t mm_toff_t;
+typedef int64_t mm_tmsize_t;
+typedef void (*mm_tiff_err_fn)(const char *, const char *, va_list);
+typedef mm_tmsize_t (*mm_tiff_rw_fn)(mm_thandle_t, void *, mm_tmsize_t);
+typedef mm_toff_t (*mm_tiff_seek_fn)(mm_thandle_t, mm_toff_t, int);
+typedef int (*mm_tiff_close_fn)(mm_thandle_t);
+typedef mm_toff_t (*mm_tiff_size_fn)(mm_thandle_t);
+typedef int (*mm_tiff_map_fn)(mm_thandle_t, void **, mm_toff_t *);
+typedef void (*mm_tiff_unmap_fn)(mm_thandle_t, void *, mm_toff_t);
+
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+} mm_tiff_mem;
+
+typedef struct {
+    int tried;
+    int ok;
+    void *handle;
+    void *(*client_open)(const char *, const char *, mm_thandle_t,
+                         mm_tiff_rw_fn, mm_tiff_rw_fn, mm_tiff_seek_fn,
+                         mm_tiff_close_fn, mm_tiff_size_fn,
+                         mm_tiff_map_fn, mm_tiff_unmap_fn);
+    void (*close_fn)(void *);
+    int (*get_field)(void *, uint32_t, ...);
+    int (*read_rgba_oriented)(void *, uint32_t, uint32_t, uint32_t *, int, int);
+    mm_tiff_err_fn (*set_error_handler)(mm_tiff_err_fn);
+    mm_tiff_err_fn (*set_warning_handler)(mm_tiff_err_fn);
+} mm_tiff_api;
+
+static pthread_mutex_t g_tiff_mu = PTHREAD_MUTEX_INITIALIZER;
+static mm_tiff_api g_tiff_api;
+
+static mm_tmsize_t mm_tiff_read(mm_thandle_t h, void *buf, mm_tmsize_t size) {
+    mm_tiff_mem *m = (mm_tiff_mem *)h;
+    if (!m || !buf || size < 0) return -1;
+    if (m->pos >= m->len) return 0;
+    size_t avail = m->len - m->pos;
+    size_t want = (size_t)size;
+    if (want > avail) want = avail;
+    if (want > 0) memcpy(buf, m->data + m->pos, want);
+    m->pos += want;
+    return (mm_tmsize_t)want;
+}
+
+static mm_tmsize_t mm_tiff_write(mm_thandle_t h, void *buf, mm_tmsize_t size) {
+    (void)h; (void)buf; (void)size;
+    return -1;
+}
+
+static mm_toff_t mm_tiff_seek(mm_thandle_t h, mm_toff_t off, int whence) {
+    mm_tiff_mem *m = (mm_tiff_mem *)h;
+    if (!m) return (mm_toff_t)-1;
+    uint64_t next = 0;
+    if (whence == SEEK_SET) {
+        next = off;
+    } else if (whence == SEEK_CUR) {
+        int64_t rel = (int64_t)off;
+        if (rel >= 0) {
+            if ((uint64_t)rel > UINT64_MAX - (uint64_t)m->pos) return (mm_toff_t)-1;
+            next = (uint64_t)m->pos + (uint64_t)rel;
+        } else {
+            uint64_t back = (uint64_t)(-(rel + 1)) + 1u;
+            if (back > (uint64_t)m->pos) return (mm_toff_t)-1;
+            next = (uint64_t)m->pos - back;
+        }
+    } else if (whence == SEEK_END) {
+        int64_t rel = (int64_t)off;
+        if (rel >= 0) {
+            if ((uint64_t)rel > UINT64_MAX - (uint64_t)m->len) return (mm_toff_t)-1;
+            next = (uint64_t)m->len + (uint64_t)rel;
+        } else {
+            uint64_t back = (uint64_t)(-(rel + 1)) + 1u;
+            if (back > (uint64_t)m->len) return (mm_toff_t)-1;
+            next = (uint64_t)m->len - back;
+        }
+    } else {
+        return (mm_toff_t)-1;
+    }
+    if (next > (uint64_t)m->len) return (mm_toff_t)-1;
+    m->pos = (size_t)next;
+    return (mm_toff_t)m->pos;
+}
+
+static int mm_tiff_close(mm_thandle_t h) {
+    (void)h;
+    return 0;
+}
+
+static mm_toff_t mm_tiff_size(mm_thandle_t h) {
+    mm_tiff_mem *m = (mm_tiff_mem *)h;
+    return m ? (mm_toff_t)m->len : 0;
+}
+
+static int mm_tiff_map(mm_thandle_t h, void **base, mm_toff_t *size) {
+    (void)h; (void)base; (void)size;
+    return 0;
+}
+
+static void mm_tiff_unmap(mm_thandle_t h, void *base, mm_toff_t size) {
+    (void)h; (void)base; (void)size;
+}
+
+static int mm_tiff_load_locked(char *err, size_t errsz) {
+    if (g_tiff_api.tried) {
+        if (!g_tiff_api.ok) {
+            mmproj_set_err(err, errsz, "TIFF decoding requires libtiff (libtiff.so.6 or libtiff.so.5), which is unavailable");
+            return -1;
+        }
+        return 0;
+    }
+    g_tiff_api.tried = 1;
+    void *h = dlopen("libtiff.so.6", RTLD_LAZY);
+    if (!h) h = dlopen("libtiff.so.5", RTLD_LAZY);
+    if (!h) {
+        mmproj_set_err(err, errsz, "TIFF decoding requires libtiff (libtiff.so.6 or libtiff.so.5): %s", dlerror());
+        return -1;
+    }
+    if (mmproj_dl_sym(h, "TIFFClientOpen", &g_tiff_api.client_open) != 0 ||
+        mmproj_dl_sym(h, "TIFFClose", &g_tiff_api.close_fn) != 0 ||
+        mmproj_dl_sym(h, "TIFFGetField", &g_tiff_api.get_field) != 0 ||
+        mmproj_dl_sym(h, "TIFFReadRGBAImageOriented", &g_tiff_api.read_rgba_oriented) != 0 ||
+        mmproj_dl_sym(h, "TIFFSetErrorHandler", &g_tiff_api.set_error_handler) != 0 ||
+        mmproj_dl_sym(h, "TIFFSetWarningHandler", &g_tiff_api.set_warning_handler) != 0) {
+        mmproj_set_err(err, errsz, "loaded libtiff is missing required symbols");
+        dlclose(h);
+        memset(&g_tiff_api, 0, sizeof(g_tiff_api));
+        g_tiff_api.tried = 1;
+        return -1;
+    }
+    g_tiff_api.handle = h;
+    g_tiff_api.ok = 1;
+    return 0;
+}
+
+static int mmproj_decode_tiff_mem(const void *bytes, size_t len,
+                                  uint8_t **out_rgb, int *out_w, int *out_h,
+                                  char *err, size_t errsz) {
+    pthread_mutex_lock(&g_tiff_mu);
+    if (mm_tiff_load_locked(err, errsz) != 0) {
+        pthread_mutex_unlock(&g_tiff_mu);
+        return -1;
+    }
+
+    mm_tiff_err_fn prev_err = g_tiff_api.set_error_handler(NULL);
+    mm_tiff_err_fn prev_warn = g_tiff_api.set_warning_handler(NULL);
+
+    mm_tiff_mem mem = { .data = (const uint8_t *)bytes, .len = len, .pos = 0 };
+    void *tif = g_tiff_api.client_open("memory.tiff", "rm", &mem,
+                                       mm_tiff_read, mm_tiff_write, mm_tiff_seek,
+                                       mm_tiff_close, mm_tiff_size,
+                                       mm_tiff_map, mm_tiff_unmap);
+    if (!tif) {
+        g_tiff_api.set_error_handler(prev_err);
+        g_tiff_api.set_warning_handler(prev_warn);
+        pthread_mutex_unlock(&g_tiff_mu);
+        mmproj_set_err(err, errsz, "failed to decode TIFF image header");
+        return -1;
+    }
+
+    uint32_t w = 0, h = 0;
+    int got_w = g_tiff_api.get_field(tif, MMPROJ_TIFFTAG_IMAGEWIDTH, &w);
+    int got_h = g_tiff_api.get_field(tif, MMPROJ_TIFFTAG_IMAGELENGTH, &h);
+    if (!got_w || !got_h || mmproj_check_dl_dims(w, h, "TIFF", err, errsz) != 0) {
+        if (!got_w || !got_h) mmproj_set_err(err, errsz, "TIFF image is missing width or height tag");
+        g_tiff_api.close_fn(tif);
+        g_tiff_api.set_error_handler(prev_err);
+        g_tiff_api.set_warning_handler(prev_warn);
+        pthread_mutex_unlock(&g_tiff_mu);
+        return -1;
+    }
+
+    size_t npix = (size_t)w * (size_t)h;
+    uint32_t *rgba = (uint32_t *)malloc(npix * sizeof(uint32_t));
+    uint8_t *rgb = (uint8_t *)malloc(npix * 3u);
+    if (!rgba || !rgb) {
+        free(rgba);
+        free(rgb);
+        g_tiff_api.close_fn(tif);
+        g_tiff_api.set_error_handler(prev_err);
+        g_tiff_api.set_warning_handler(prev_warn);
+        pthread_mutex_unlock(&g_tiff_mu);
+        mmproj_set_err(err, errsz, "out of memory decoding %ux%u TIFF image", w, h);
+        return -1;
+    }
+
+    int ok = g_tiff_api.read_rgba_oriented(tif, w, h, rgba, MMPROJ_ORIENTATION_TOPLEFT, 0);
+    g_tiff_api.close_fn(tif);
+    g_tiff_api.set_error_handler(prev_err);
+    g_tiff_api.set_warning_handler(prev_warn);
+    pthread_mutex_unlock(&g_tiff_mu);
+
+    if (!ok) {
+        free(rgba);
+        free(rgb);
+        mmproj_set_err(err, errsz, "failed to decode TIFF pixel data");
+        return -1;
+    }
+
+    for (size_t i = 0; i < npix; i++) {
+        uint32_t p = rgba[i];
+        rgb[i * 3u + 0] = (uint8_t)(p & 0xffu);
+        rgb[i * 3u + 1] = (uint8_t)((p >> 8) & 0xffu);
+        rgb[i * 3u + 2] = (uint8_t)((p >> 16) & 0xffu);
+    }
+    free(rgba);
+    *out_rgb = rgb;
+    *out_w = (int)w;
+    *out_h = (int)h;
+    return 0;
+}
+
+/* ---- Runtime dlopen libwebp decoder ---- */
+
+typedef struct {
+    int tried;
+    int ok;
+    void *handle;
+    int (*get_info)(const uint8_t *, size_t, int *, int *);
+    uint8_t *(*decode_rgb)(const uint8_t *, size_t, int *, int *);
+    void (*webp_free)(void *);
+} mm_webp_api;
+
+static pthread_mutex_t g_webp_mu = PTHREAD_MUTEX_INITIALIZER;
+static mm_webp_api g_webp_api;
+
+static int mm_webp_load(char *err, size_t errsz) {
+    pthread_mutex_lock(&g_webp_mu);
+    if (g_webp_api.tried) {
+        int ok = g_webp_api.ok;
+        pthread_mutex_unlock(&g_webp_mu);
+        if (!ok) {
+            mmproj_set_err(err, errsz, "WebP decoding requires libwebp (libwebp.so.7 or libwebp.so.6), which is unavailable");
+            return -1;
+        }
+        return 0;
+    }
+    g_webp_api.tried = 1;
+    void *h = dlopen("libwebp.so.7", RTLD_LAZY);
+    if (!h) h = dlopen("libwebp.so.6", RTLD_LAZY);
+    if (!h) {
+        mmproj_set_err(err, errsz, "WebP decoding requires libwebp (libwebp.so.7 or libwebp.so.6): %s", dlerror());
+        pthread_mutex_unlock(&g_webp_mu);
+        return -1;
+    }
+    if (mmproj_dl_sym(h, "WebPGetInfo", &g_webp_api.get_info) != 0 ||
+        mmproj_dl_sym(h, "WebPDecodeRGB", &g_webp_api.decode_rgb) != 0 ||
+        mmproj_dl_sym(h, "WebPFree", &g_webp_api.webp_free) != 0) {
+        mmproj_set_err(err, errsz, "loaded libwebp is missing required symbols");
+        dlclose(h);
+        memset(&g_webp_api, 0, sizeof(g_webp_api));
+        g_webp_api.tried = 1;
+        pthread_mutex_unlock(&g_webp_mu);
+        return -1;
+    }
+    g_webp_api.handle = h;
+    g_webp_api.ok = 1;
+    pthread_mutex_unlock(&g_webp_mu);
+    return 0;
+}
+
+static int mmproj_decode_webp_mem(const void *bytes, size_t len,
+                                  uint8_t **out_rgb, int *out_w, int *out_h,
+                                  char *err, size_t errsz) {
+    if (mm_webp_load(err, errsz) != 0) return -1;
+
+    int w = 0, h = 0;
+    if (!g_webp_api.get_info((const uint8_t *)bytes, len, &w, &h)) {
+        mmproj_set_err(err, errsz, "failed to parse WebP image header");
+        return -1;
+    }
+    if (w <= 0 || h <= 0 || mmproj_check_dl_dims((uint64_t)w, (uint64_t)h, "WebP", err, errsz) != 0) {
+        if (w <= 0 || h <= 0) mmproj_set_err(err, errsz, "invalid WebP dimensions %dx%d", w, h);
+        return -1;
+    }
+
+    int dw = 0, dh = 0;
+    uint8_t *decoded = g_webp_api.decode_rgb((const uint8_t *)bytes, len, &dw, &dh);
+    if (!decoded) {
+        mmproj_set_err(err, errsz, "failed to decode WebP image data");
+        return -1;
+    }
+    if (dw <= 0 || dh <= 0 || mmproj_check_dl_dims((uint64_t)dw, (uint64_t)dh, "WebP", err, errsz) != 0) {
+        if (dw <= 0 || dh <= 0) mmproj_set_err(err, errsz, "invalid decoded WebP dimensions %dx%d", dw, dh);
+        g_webp_api.webp_free(decoded);
+        return -1;
+    }
+
+    size_t nbytes = (size_t)dw * (size_t)dh * 3u;
+    uint8_t *rgb = (uint8_t *)malloc(nbytes);
+    if (!rgb) {
+        g_webp_api.webp_free(decoded);
+        mmproj_set_err(err, errsz, "out of memory decoding %dx%d WebP image", dw, dh);
+        return -1;
+    }
+    memcpy(rgb, decoded, nbytes);
+    g_webp_api.webp_free(decoded);
+    *out_rgb = rgb;
+    *out_w = dw;
+    *out_h = dh;
+    return 0;
+}
 
 int mmproj_decode_image_mem(const void *bytes, size_t len,
                             uint8_t **out_rgb, int *out_w, int *out_h,
@@ -1189,6 +1550,16 @@ int mmproj_decode_image_mem(const void *bytes, size_t len,
     if (!bytes || len == 0 || !out_rgb || !out_w || !out_h) {
         mmproj_set_err(err, errsz, "invalid image decode arguments");
         return -1;
+    }
+    *out_rgb = NULL;
+    *out_w = 0;
+    *out_h = 0;
+    const char *mime = mmproj_detect_image_mime(bytes, len);
+    if (mime && strcmp(mime, "image/tiff") == 0) {
+        return mmproj_decode_tiff_mem(bytes, len, out_rgb, out_w, out_h, err, errsz);
+    }
+    if (mime && strcmp(mime, "image/webp") == 0) {
+        return mmproj_decode_webp_mem(bytes, len, out_rgb, out_w, out_h, err, errsz);
     }
     if (len > (size_t)INT_MAX) {
         mmproj_set_err(err, errsz, "encoded image size %zu exceeds INT_MAX", len);
@@ -1202,7 +1573,9 @@ int mmproj_decode_image_mem(const void *bytes, size_t len,
         mmproj_set_err(err, errsz, "failed to decode image: %s", reason ? reason : "unknown error");
         return -1;
     }
-    if (w > MMPROJ_MAX_DIM || h > MMPROJ_MAX_DIM) {
+    if (w > MMPROJ_MAX_DIM || h > MMPROJ_MAX_DIM ||
+        (uint64_t)w > UINT64_MAX / (uint64_t)h ||
+        (uint64_t)w * (uint64_t)h > UINT64_MAX / 3u) {
         stbi_image_free(rgb);
         mmproj_set_err(err, errsz, "decoded image %dx%d exceeds max dimension %d", w, h, MMPROJ_MAX_DIM);
         return -1;

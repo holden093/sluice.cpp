@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 
 #include "yyjson.h"
@@ -13,7 +12,8 @@
 #define MAX_SETTINGS_BYTES 65536
 #define MAX_IMAGE_FILE_BYTES (16u * 1024u * 1024u)
 
-static const char *detect_image_mime(const uint8_t *buf, size_t n, const char *path) {
+const char *agent_detect_image_mime(const uint8_t *buf, size_t n) {
+    if (!buf || !n) return NULL;
     if (n >= 3 && buf[0] == 0xff && buf[1] == 0xd8 && buf[2] == 0xff) return "image/jpeg";
     if (n >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G' &&
         buf[4] == 0x0d && buf[5] == 0x0a && buf[6] == 0x1a && buf[7] == 0x0a)
@@ -21,15 +21,27 @@ static const char *detect_image_mime(const uint8_t *buf, size_t n, const char *p
     if (n >= 12 && !memcmp(buf, "RIFF", 4) && !memcmp(buf + 8, "WEBP", 4)) return "image/webp";
     if (n >= 6 && (!memcmp(buf, "GIF87a", 6) || !memcmp(buf, "GIF89a", 6))) return "image/gif";
     if (n >= 2 && buf[0] == 'B' && buf[1] == 'M') return "image/bmp";
-    const char *dot = path ? strrchr(path, '.') : NULL;
-    if (dot) {
-        if (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg")) return "image/jpeg";
-        if (!strcasecmp(dot, ".png")) return "image/png";
-        if (!strcasecmp(dot, ".webp")) return "image/webp";
-        if (!strcasecmp(dot, ".gif")) return "image/gif";
-        if (!strcasecmp(dot, ".bmp")) return "image/bmp";
-    }
+    if (n >= 4 && ((buf[0] == 'I' && buf[1] == 'I' && buf[2] == 0x2a && buf[3] == 0x00) ||
+                   (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0x00 && buf[3] == 0x2a) ||
+                   (buf[0] == 'I' && buf[1] == 'I' && buf[2] == 0x2b && buf[3] == 0x00) ||
+                   (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0x00 && buf[3] == 0x2b)))
+        return "image/tiff";
     return NULL;
+}
+
+const char *agent_sniff_image_file(const char *path) {
+    if (!path || !*path) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    struct stat st;
+    if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode)) {
+        fclose(f);
+        return NULL;
+    }
+    uint8_t hdr[16];
+    size_t n = fread(hdr, 1, sizeof hdr, f);
+    fclose(f);
+    return agent_detect_image_mime(hdr, n);
 }
 
 static char *b64_encode(const uint8_t *in, size_t n, const char *prefix) {
@@ -95,10 +107,10 @@ int agent_image_load_file(const char *path, chat_image *out, char *err, size_t e
         snprintf(err, errn, "cannot read image %s: %s", path, strerror(errno));
         return -1;
     }
-    const char *mime = detect_image_mime(buf, sz, path);
+    const char *mime = agent_detect_image_mime(buf, sz);
     if (!mime) {
         free(buf);
-        snprintf(err, errn, "unsupported image format for %s (supported: JPEG, PNG, WEBP, GIF, BMP)", path);
+        snprintf(err, errn, "unsupported image format for %s (supported: JPEG, PNG, WEBP, GIF, BMP, TIFF)", path);
         return -1;
     }
     char prefix[80];

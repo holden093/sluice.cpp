@@ -606,10 +606,47 @@ static void test_images(void) {
         CHECK(!strcmp(im->sha256_hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
         chat_request_free(r);
     }
+    // TIFF LE (II*\0 -> "SUkqAA==") and TIFF BE (MM\0* -> "TU0AKg==") magic normalization
+    r = parse("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/tiff;base64,SUkqAA=='}}]}]}");
+    if (CHECK(r)) {
+        CHECK(r->engine.messages[0].n_images == 1 && !strcmp(r->engine.messages[0].images[0].media_type, "image/tiff"));
+        chat_request_free(r);
+    }
+    r = parse("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/x-tiff;base64,TU0AKg=='}}]}]}");
+    if (CHECK(r)) {
+        CHECK(r->engine.messages[0].n_images == 1 && !strcmp(r->engine.messages[0].images[0].media_type, "image/tiff"));
+        chat_request_free(r);
+    }
+    r = parse("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:application/octet-stream;base64,SUkqAA=='}}]}]}");
+    if (CHECK(r)) {
+        CHECK(r->engine.messages[0].n_images == 1 && !strcmp(r->engine.messages[0].images[0].media_type, "image/tiff"));
+        chat_request_free(r);
+    }
+    // Mislabelled MIME with recognized magic bytes normalizes to the magic MIME
+    r = parse("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/svg+xml;base64,iVBORw0KGgo='}}]}]}");
+    if (CHECK(r)) {
+        CHECK(r->engine.messages[0].n_images == 1 && !strcmp(r->engine.messages[0].images[0].media_type, "image/png"));
+        chat_request_free(r);
+    }
+    // Anthropic image block with image/x-tiff and application/octet-stream carrying TIFF BE magic
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':["
+            "{'type':'image','source':{'type':'base64','media_type':'image/x-tiff','data':'SUkqAA=='}}]}]}");
+    if (CHECK(r)) {
+        CHECK(r->engine.messages[0].n_images == 1 && !strcmp(r->engine.messages[0].images[0].media_type, "image/tiff"));
+        chat_request_free(r);
+    }
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':["
+            "{'type':'image','source':{'type':'base64','media_type':'application/octet-stream','data':'TU0AKg=='}}]}]}");
+    if (CHECK(r)) {
+        CHECK(r->engine.messages[0].n_images == 1 && !strcmp(r->engine.messages[0].images[0].media_type, "image/tiff"));
+        chat_request_free(r);
+    }
     // refusals: remote URL, bad media type, invalid base64, bad padding, non-zero pad bits, non-user image
     BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'http://example.com/a.png'}}]}]}", "data URLs");
     BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'https://example.com/a.png'}}]}]}", "data URLs");
     BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/svg+xml;base64,YWJj'}}]}]}", "media type");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:application/octet-stream;base64,YWJj'}}]}]}", "media type");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:text/plain;base64,SUkqAA=='}}]}]}", "media type");
     BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YWJ'}}]}]}", "base64");
     BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YW$j'}}]}]}", "base64");
     BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YWJ='}}]}]}", "padding");

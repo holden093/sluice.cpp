@@ -56,8 +56,12 @@ const char *mmproj_device_name(const mmproj *mp);
  * Returns 0 on success, -1 on invalid inputs. */
 int mmproj_smart_resize(const mmproj *mp, int in_w, int in_h, int *out_w, int *out_h);
 
-/* Decode encoded image bytes (JPEG/PNG/BMP/GIF/TGA/PSD/PNM) to packed 8-bit RGB.
- * Caller frees *out_rgb with free(). Returns 0 on success, -1 on failure. */
+/* Detect image MIME type strictly from magic bytes (PNG, JPEG, GIF, BMP, WebP, TIFF, PNM, PSD).
+ * Returns a static MIME string or NULL if unrecognized. */
+const char *mmproj_detect_image_mime(const void *bytes, size_t len);
+
+/* Decode encoded image bytes (JPEG/PNG/BMP/GIF/TGA/PSD/PNM, plus WebP/TIFF via runtime dlopen)
+ * to packed 8-bit RGB. Caller frees *out_rgb with free(). Returns 0 on success, -1 on failure. */
 int mmproj_decode_image_mem(const void *bytes, size_t len,
                             uint8_t **out_rgb, int *out_w, int *out_h,
                             char *err, size_t errsz);

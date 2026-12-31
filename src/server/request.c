@@ -95,7 +95,29 @@ static int b64_val(unsigned char c) {
 
 static int valid_image_media(const char *mt) {
     return mt && (!strcmp(mt, "image/jpeg") || !strcmp(mt, "image/png") || !strcmp(mt, "image/webp") ||
-                  !strcmp(mt, "image/gif") || !strcmp(mt, "image/bmp"));
+                  !strcmp(mt, "image/gif") || !strcmp(mt, "image/bmp") || !strcmp(mt, "image/tiff") ||
+                  !strcmp(mt, "image/x-tiff"));
+}
+
+static int sniffable_image_media(const char *mt) {
+    return mt && (!strcmp(mt, "application/octet-stream") || !strncmp(mt, "image/", 6));
+}
+
+static const char *srv_detect_image_mime(const uint8_t *buf, size_t n) {
+    if (!buf || !n) return NULL;
+    if (n >= 3 && buf[0] == 0xff && buf[1] == 0xd8 && buf[2] == 0xff) return "image/jpeg";
+    if (n >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G' &&
+        buf[4] == 0x0d && buf[5] == 0x0a && buf[6] == 0x1a && buf[7] == 0x0a)
+        return "image/png";
+    if (n >= 12 && !memcmp(buf, "RIFF", 4) && !memcmp(buf + 8, "WEBP", 4)) return "image/webp";
+    if (n >= 6 && (!memcmp(buf, "GIF87a", 6) || !memcmp(buf, "GIF89a", 6))) return "image/gif";
+    if (n >= 2 && buf[0] == 'B' && buf[1] == 'M') return "image/bmp";
+    if (n >= 4 && ((buf[0] == 'I' && buf[1] == 'I' && buf[2] == 0x2a && buf[3] == 0x00) ||
+                   (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0x00 && buf[3] == 0x2a) ||
+                   (buf[0] == 'I' && buf[1] == 'I' && buf[2] == 0x2b && buf[3] == 0x00) ||
+                   (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0x00 && buf[3] == 0x2b)))
+        return "image/tiff";
+    return NULL;
 }
 
 // every allocation of a request, freed together
@@ -147,8 +169,9 @@ static const char *text_of(yyjson_val *v) {
 // strict RFC 4648 base64 decoder allocating into p's arena; rejects invalid chars, bad padding, and empty output
 static int decode_image_b64(parsed *p, const char *where, const char *b64, size_t len, const char *media_type,
                             size_t offset, engine_image *out) {
-    if (!valid_image_media(media_type))
-        return bad(p, "%s: unsupported image media type \"%.40s\" (supported: image/jpeg, image/png, image/webp, image/gif, image/bmp).",
+    int known_mt = valid_image_media(media_type);
+    if (!known_mt && !sniffable_image_media(media_type))
+        return bad(p, "%s: unsupported image media type \"%.40s\" (supported: image/jpeg, image/png, image/webp, image/gif, image/bmp, image/tiff).",
                    where, media_type ? media_type : "");
     if (!len || (len % 4) != 0)
         return bad(p, "%s: image data is not valid base64.", where);
@@ -161,10 +184,7 @@ static int decode_image_b64(parsed *p, const char *where, const char *b64, size_
     if (decoded_len > MAX_DECODED_IMAGE_BYTES)
         return bad(p, "%s: decoded image exceeds the %u MiB limit.", where, MAX_DECODED_IMAGE_BYTES / (1024u * 1024u));
     uint8_t *buf = grab(p, decoded_len);
-    size_t mt_len = strlen(media_type);
-    char *mt_copy = grab(p, mt_len + 1);
-    if (!buf || !mt_copy) return -1;
-    memcpy(mt_copy, media_type, mt_len + 1);
+    if (!buf) return -1;
     size_t o = 0;
     for (size_t k = 0; k < len; k += 4) {
         int c0 = b64_val((unsigned char)b64[k]);
@@ -185,6 +205,15 @@ static int decode_image_b64(parsed *p, const char *where, const char *b64, size_
         if (!p2) buf[o++] = (uint8_t)(v >> 8);
         if (!p3) buf[o++] = (uint8_t)v;
     }
+    const char *sniffed = srv_detect_image_mime(buf, o);
+    if (!known_mt && !sniffed)
+        return bad(p, "%s: unsupported image media type \"%.40s\" (supported: image/jpeg, image/png, image/webp, image/gif, image/bmp, image/tiff).",
+                   where, media_type ? media_type : "");
+    const char *final_mt = sniffed ? sniffed : media_type;
+    size_t mt_len = strlen(final_mt);
+    char *mt_copy = grab(p, mt_len + 1);
+    if (!mt_copy) return -1;
+    memcpy(mt_copy, final_mt, mt_len + 1);
     out->bytes = buf;
     out->n_bytes = o;
     out->media_type = mt_copy;
@@ -614,7 +643,7 @@ static int blocks_ok(parsed *p, yyjson_val *blocks, const char *where, const cha
             if (!st || strcmp(st, "base64"))
                 return bad(p, "%s: only image source type \"base64\" is supported.", where);
             const char *mt = text_of(yyjson_obj_get(src, "media_type"));
-            if (!valid_image_media(mt))
+            if (!valid_image_media(mt) && !sniffable_image_media(mt))
                 return bad(p, "%s: unsupported image media type \"%.40s\".", where, mt ? mt : "");
             yyjson_val *data = yyjson_obj_get(src, "data");
             if (!text_of(data) || !yyjson_get_len(data))
