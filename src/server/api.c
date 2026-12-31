@@ -14,6 +14,7 @@
 #include "messages.h"
 #include "prefix.h"
 #include "request.h"
+#include "server_util.h"
 #include "web_assets.h"
 #include "yyjson.h"
 
@@ -136,12 +137,6 @@ static void update_peaks(api *a, const engine_status *st) {
     if (ctx_used >= 0 && ctx_used > a->peak_context_used) a->peak_context_used = ctx_used;
     if (st->cache_size_bytes >= 0 && st->cache_size_bytes > a->peak_cache_size_bytes)
         a->peak_cache_size_bytes = st->cache_size_bytes;
-}
-
-static long long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static int text_add(text *t, const char *s) {
@@ -1099,7 +1094,7 @@ static char *build_experts_json(api *a) {
 }
 
 static void experts_get(api *a, srv_conn *c) {
-    long long now = now_ms();
+    long long now = srv_now_ms();
     experts_touch(a, now);
     if (a->n_expert_subs > 0 && a->last_experts_json && now - a->last_experts_at < EXPERT_EVENT_MS) {
         srv_respond(c, 200, "application/json", NULL, a->last_experts_json, strlen(a->last_experts_json));
@@ -1123,7 +1118,7 @@ static void subscribe_experts(api *a, srv_conn *c) {
                           "Close one, or poll /v1/sluice/experts.");
         return;
     }
-    long long now = now_ms();
+    long long now = srv_now_ms();
     experts_touch(a, now);
     char *json = NULL;
     if (a->last_experts_json && now - a->last_experts_at < EXPERT_EVENT_MS) {
@@ -1158,7 +1153,7 @@ static void subscribe_experts(api *a, srv_conn *c) {
 
 static void publish_experts(api *a) {
     sweep_sub_list(&a->expert_subs, &a->n_expert_subs);
-    long long now = now_ms();
+    long long now = srv_now_ms();
     if (!a->n_expert_subs) {
         experts_maybe_idle_off(a, now);
         return;
@@ -1199,14 +1194,14 @@ static void subscribe(api *a, srv_conn *c) {
     s->next = a->subs;
     a->subs = s;
     a->n_subs++;
-    if (!srv_sse_start(c)) sub_send(s, status, now_ms());
+    if (!srv_sse_start(c)) sub_send(s, status, srv_now_ms());
     free(status);
 }
 
 static void publish(api *a) {
     sweep_subs(a);
     if (!a->subs) return;
-    long long now = now_ms();
+    long long now = srv_now_ms();
     if (now < a->next_check) return;
     char *status = status_json(a);
     long long next = now + EVENT_MS;
@@ -1476,7 +1471,7 @@ void api_pump(api *a) {
 }
 
 int api_wait_ms(const api *a) {
-    long long now = now_ms();
+    long long now = srv_now_ms();
     long long wait = -1;
     if (a->subs) {
         long long left = a->next_check - now;

@@ -1605,12 +1605,6 @@ static void run_turn(engine *e, const engine_request *r) {
 
 // ---- the memory: status, the governor's hooks, idle time
 
-static double mono_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
-}
-
 static void event_add(engine *e, const char *kind, int64_t size) { // smu is held
     if (e->pub.n_ev == sizeof e->pub.ev / sizeof *e->pub.ev) {
         memmove(e->pub.ev, e->pub.ev + 1, (e->pub.n_ev - 1) * sizeof *e->pub.ev);
@@ -1706,7 +1700,7 @@ static int wait_for_turn(engine *e) {
         }
         double wait = e->preload_on ? 0.05 : 0;
         if (e->o.idle_release > 0 && !e->idle_done) {
-            const double left = e->last_activity + e->o.idle_release - mono_sec();
+            const double left = e->last_activity + e->o.idle_release - now_sec();
             if (left <= 0) {
                 e->idle_done = 1;
                 pthread_mutex_unlock(&e->wmu);
@@ -1739,7 +1733,7 @@ static int wait_for_turn(engine *e) {
 // a request arrives (the loop thread): the idle clock starts again, and a cache that was given back starts to come back
 static void activity(engine *e) {
     pthread_mutex_lock(&e->wmu);
-    e->last_activity = mono_sec();
+    e->last_activity = now_sec();
     e->idle_done = 0;
     e->regrow_wanted = 1;
     pthread_cond_signal(&e->wcv);
@@ -1762,7 +1756,7 @@ static void *worker_main(void *arg) {
         publish(e, NULL); // a turn that ended in an error
         pthread_mutex_unlock(&e->model_mu);
         pthread_mutex_lock(&e->wmu);
-        e->last_activity = mono_sec();
+        e->last_activity = now_sec();
         e->idle_done = 0;
         pthread_mutex_unlock(&e->wmu);
     }
@@ -2001,7 +1995,7 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     e->pub.cache_hits = e->pub.cache_misses = e->pub.cache_bytes_read = -1;
     e->pub.hit_rate = -1;
     e->pub.gen_last = e->pub.prompt_last = -1;
-    e->last_activity = mono_sec();
+    e->last_activity = now_sec();
     if (e->o.mem_target_gib > 0) { // as the command line starts it (src/mem_gov.c), with the restore points as what the process holds that it may take back
         e->has_gov = 1;
         e->gov = (mem_gov){.held_bytes = held_bytes, .free_held = free_held, .after_tick = after_tick, .ctx = e};

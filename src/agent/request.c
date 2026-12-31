@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "agent_util.h"
 #include "yyjson.h"
 
 #define MAX_SETTINGS_BYTES 65536
@@ -45,23 +46,13 @@ const char *agent_sniff_image_file(const char *path) {
 }
 
 static char *b64_encode(const uint8_t *in, size_t n, const char *prefix) {
-    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t plen = strlen(prefix);
     size_t olen = ((n + 2) / 3) * 4;
     char *out = malloc(plen + olen + 1);
     if (!out) return NULL;
     memcpy(out, prefix, plen);
-    char *p = out + plen;
-    for (size_t i = 0; i < n; i += 3) {
-        uint32_t v = (uint32_t)in[i] << 16;
-        if (i + 1 < n) v |= (uint32_t)in[i + 1] << 8;
-        if (i + 2 < n) v |= (uint32_t)in[i + 2];
-        *p++ = tbl[(v >> 18) & 63];
-        *p++ = tbl[(v >> 12) & 63];
-        *p++ = (i + 1 < n) ? tbl[(v >> 6) & 63] : '=';
-        *p++ = (i + 2 < n) ? tbl[v & 63] : '=';
-    }
-    *p = 0;
+    size_t wrote = agent_b64_encode(in, n, out + plen);
+    out[plen + wrote] = 0;
     return out;
 }
 
@@ -132,6 +123,28 @@ void chat_image_free(chat_image *img) {
     free(img->label);
     img->data_url = NULL;
     img->label = NULL;
+}
+
+void chat_message_free(chat_message *m) {
+    if (!m) return;
+    free(m->content);
+    free(m->reasoning);
+    free(m->tool_call_id);
+    for (size_t i = 0; i < m->n_images; i++) chat_image_free(&m->images[i]);
+    free(m->images);
+    for (size_t i = 0; i < m->n_calls; i++) {
+        free(m->calls[i].id);
+        free(m->calls[i].name);
+        free(m->calls[i].arguments);
+    }
+    free(m->calls);
+    m->content = NULL;
+    m->reasoning = NULL;
+    m->tool_call_id = NULL;
+    m->images = NULL;
+    m->n_images = 0;
+    m->calls = NULL;
+    m->n_calls = 0;
 }
 
 int agent_settings_load(const char *path, settings *st, char *err, size_t errn) {

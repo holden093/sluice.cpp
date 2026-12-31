@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "agent_util.h"
 #include "llhttp.h"
 #include "sse.h"
 #include "yyjson.h"
@@ -36,12 +37,6 @@ typedef struct {
     int page;    // a plain answer: the body is kept, whatever the status
     long long req_start_ms, first_tok_ms;
 } reply;
-
-static long long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
 
 static void failed(agent_result *res, agent_status status, const char *what) {
     res->status = status;
@@ -129,16 +124,16 @@ static int on_event(void *user, const char *event, const char *data, size_t len)
     yyjson_val *think = yyjson_obj_get(delta, "reasoning_content");
     if (!yyjson_is_str(think)) think = yyjson_obj_get(delta, "reasoning");  // other servers
     if (yyjson_get_len(think) && yyjson_is_str(think)) {
-        if (!r->first_tok_ms) r->first_tok_ms = now_ms();
+        if (!r->first_tok_ms) r->first_tok_ms = agent_now_ms();
         if (r->h->reasoning) r->h->reasoning(r->h->user, yyjson_get_str(think), yyjson_get_len(think));
     }
     yyjson_val *content = yyjson_obj_get(delta, "content");
     if (yyjson_is_str(content) && yyjson_get_len(content)) {
-        if (!r->first_tok_ms) r->first_tok_ms = now_ms();
+        if (!r->first_tok_ms) r->first_tok_ms = agent_now_ms();
         if (r->h->content) r->h->content(r->h->user, yyjson_get_str(content), yyjson_get_len(content));
     }
     yyjson_val *tcs = yyjson_obj_get(delta, "tool_calls");
-    if (yyjson_is_arr(tcs) && yyjson_arr_size(tcs) && !r->first_tok_ms) r->first_tok_ms = now_ms();
+    if (yyjson_is_arr(tcs) && yyjson_arr_size(tcs) && !r->first_tok_ms) r->first_tok_ms = agent_now_ms();
     tool_calls(r, tcs);
     const char *finish = yyjson_get_str(yyjson_obj_get(choice, "finish_reason"));
     if (finish) snprintf(r->res->finish, sizeof r->res->finish, "%s", finish);
@@ -239,10 +234,10 @@ static void conclude(reply *r) {
 
 // 1: ready for events; 0: the caller wants to stop; -1: nothing for timeout_ms, or poll failed
 static int wait_for(const agent_handlers *h, int fd, short events, long long timeout_ms) {
-    long long end = now_ms() + timeout_ms;
+    long long end = agent_now_ms() + timeout_ms;
     for (;;) {
         if (h->stop && h->stop(h->user)) return 0;
-        long long left = end - now_ms();
+        long long left = end - agent_now_ms();
         if (left <= 0) {
             errno = ETIMEDOUT;
             return -1;
@@ -430,13 +425,13 @@ void agent_chat(const endpoint *ep, const char *api_key, const char *body, size_
         return;
     }
 
-    reply r = {.h = h, .res = res, .req_start_ms = now_ms()};
+    reply r = {.h = h, .res = res, .req_start_ms = agent_now_ms()};
     sse_init(&r.events);
     llhttp_settings_t cb;
     reader(&r, &cb);
     receive(&r, fd, timeout_s);
     if (res->status == AG_OK) {
-        const long long end_ms = now_ms();
+        const long long end_ms = agent_now_ms();
         if (res->speed_gen < 0 && res->completion_tokens >= 2 && r.first_tok_ms > 0 && end_ms > r.first_tok_ms)
             res->speed_gen = (double)res->completion_tokens * 1000.0 / (double)(end_ms - r.first_tok_ms);
         if (res->speed_prompt < 0 && res->prompt_tokens > 0 && r.first_tok_ms > r.req_start_ms) {

@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "../tools.h"
+#include "agent_util.h"
 #include "paths.h"
 
 #define AC_MAX_WALK 2000
@@ -403,7 +404,6 @@ int extract_last_code_block(const char *text, size_t len, const char **out_start
 }
 
 int osc52_encode(const char *data, size_t len, char **out, size_t *out_len) {
-    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if (!data || !len) return -1;
     if (len > OSC52_MAX_BYTES) return -2;
     const size_t enc_len = ((len + 2) / 3) * 4;
@@ -412,17 +412,7 @@ int osc52_encode(const char *data, size_t len, char **out, size_t *out_len) {
     char *buf = malloc(total + 1);
     if (!buf) return -3;
     memcpy(buf, "\x1b]52;c;", head_len);
-    size_t j = head_len;
-    for (size_t i = 0; i < len; i += 3) {
-        const unsigned int a = (unsigned char)data[i];
-        const unsigned int b = i + 1 < len ? (unsigned char)data[i + 1] : 0;
-        const unsigned int c = i + 2 < len ? (unsigned char)data[i + 2] : 0;
-        const unsigned int v = (a << 16) | (b << 8) | c;
-        buf[j++] = b64[(v >> 18) & 0x3f];
-        buf[j++] = b64[(v >> 12) & 0x3f];
-        buf[j++] = i + 1 < len ? b64[(v >> 6) & 0x3f] : '=';
-        buf[j++] = i + 2 < len ? b64[v & 0x3f] : '=';
-    }
+    size_t j = head_len + agent_b64_encode(data, len, buf + head_len);
     buf[j++] = '\x07';
     buf[j] = 0;
     *out = buf;

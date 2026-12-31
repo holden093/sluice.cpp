@@ -20,6 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "agent_util.h"
 #include "paths.h"
 
 typedef struct {
@@ -181,8 +182,6 @@ void run_helper(int argc, char **argv) {
     _exit(127);
 }
 
-static int within(const char *path, const char *dir);
-
 // ---- the user's home
 //
 // No command sees it: it is an empty folder of the sandbox's own, with the project put back at its place if it is inside.
@@ -220,7 +219,7 @@ static size_t home_folders(char out[2][4096]) {
     return n;
 }
 
-// 1 if a is b or is inside it, by whole names and whatever the case
+// 1 if a is b or is inside it, by whole names and whatever the case (relative names; kept separate from agent_path_within)
 static int inside(const char *a, const char *b) {
     const size_t n = strlen(b);
     return !strncasecmp(a, b, n) && (!a[n] || a[n] == '/');
@@ -246,8 +245,8 @@ int run_home_read(const char *path, char *err, size_t errn) {
     const char *rel = NULL;  // below the nearest home folder that holds it
     int rc = 0;
     for (size_t h = 0; !rc && h < n; h++) {
-        if (within(homes[h], real)) rc = refuse(err, errn, path, "it is, or holds, a whole home folder");
-        if (rc || !within(real, homes[h]) || !real[strlen(homes[h])]) continue;
+        if (agent_path_within(homes[h], real)) rc = refuse(err, errn, path, "it is, or holds, a whole home folder");
+        if (rc || !agent_path_within(real, homes[h]) || !real[strlen(homes[h])]) continue;
         const char *below = real + strlen(homes[h]) + 1;
         // judged against every home folder that holds it
         for (size_t i = 0; !rc && i < sizeof secret_places / sizeof *secret_places; i++)
@@ -291,13 +290,13 @@ static int hide_home(words *a, const char *project, char *err, size_t errn) {
     char homes[2][4096];
     const size_t n = home_folders(homes);
     for (size_t i = 0; i < n; i++)
-        if (!strcmp(project, "/") || within(homes[i], project)) {
+        if (agent_path_within(homes[i], project)) {
             snprintf(err, errn, "the project folder holds your home folder, which no command sees: nothing is run there");
             return -1;
         }
     // the outer one first, if one is inside the other
     for (size_t i = 0; i < n; i++) {
-        const size_t k = n == 2 && within(homes[0], homes[1]) ? 1 - i : i;
+        const size_t k = n == 2 && agent_path_within(homes[0], homes[1]) ? 1 - i : i;
         add3(a, "--perms", "0700", NULL);
         add3(a, "--tmpfs", homes[k], NULL);
     }
@@ -320,11 +319,6 @@ static int hide_home(words *a, const char *project, char *err, size_t errn) {
         }
     }
     return 0;
-}
-
-static int within(const char *path, const char *dir) {
-    const size_t n = strlen(dir);
-    return !strncmp(path, dir, n) && (!path[n] || path[n] == '/');
 }
 
 #define SYSTEM_BUS "/run/dbus/system_bus_socket"
@@ -435,7 +429,7 @@ static int sandbox(words *a, const words *env, const char *bwrap, const command 
     const char *own;
     const int n_dirs = runtime_dirs(dirs, &own);
     for (int i = 0; i < n_dirs; i++)
-        if (within(project, dirs[i])) {
+        if (agent_path_within(project, dirs[i])) {
             snprintf(err, errn, "the project is inside the user's runtime directory, which commands do not get to see");
             return -1;
         }
@@ -474,12 +468,6 @@ static int sandbox(words *a, const words *env, const char *bwrap, const command 
     return 0;
 }
 
-static long long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
 static void deliver(const run_options *o, run_result *res, size_t cap, const char *p, size_t n) {
     size_t before = res->bytes;
     res->bytes += n;
@@ -495,7 +483,7 @@ static void deliver(const run_options *o, run_result *res, size_t cap, const cha
 // Reads the output until the command has ended; kills it when the time is up or the caller says stop.
 static void follow(const run_options *o, run_result *res, pid_t pid, int fd) {
     const size_t cap = o->max_output ? o->max_output : RUN_MAX_OUTPUT;
-    const long long end = now_ms() + 1000LL * (o->timeout_s > 0 ? o->timeout_s : RUN_TIMEOUT_S);
+    const long long end = agent_now_ms() + 1000LL * (o->timeout_s > 0 ? o->timeout_s : RUN_TIMEOUT_S);
     long long drain_until = 0;  // set once the command has ended
     int status = 0, open = 1, killed = 0;
     char buf[8192];
@@ -508,13 +496,13 @@ static void follow(const run_options *o, run_result *res, pid_t pid, int fd) {
                 deliver(o, res, cap, buf, (size_t)n);
             else if (!n || (errno != EAGAIN && errno != EINTR))
                 open = 0;
-            if (n <= 0 || (!killed && now_ms() >= end)) break;
+            if (n <= 0 || (!killed && agent_now_ms() >= end)) break;
         }
-        if (!drain_until && waitpid(pid, &status, WNOHANG) == pid) drain_until = now_ms() + 500;
-        if (drain_until && now_ms() >= drain_until) break;
+        if (!drain_until && waitpid(pid, &status, WNOHANG) == pid) drain_until = agent_now_ms() + 500;
+        if (drain_until && agent_now_ms() >= drain_until) break;
         if (!drain_until && !killed) {
             if (o->stop && o->stop(o->user)) res->cancelled = 1;
-            if (now_ms() >= end) res->timed_out = 1;
+            if (agent_now_ms() >= end) res->timed_out = 1;
             if (res->cancelled || res->timed_out) {
                 // bwrap's death ends its namespace, and with it every process of the command (--die-with-parent)
                 killed = 1;

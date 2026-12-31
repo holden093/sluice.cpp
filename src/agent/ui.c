@@ -10,6 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "agent_util.h"
 #include "client.h"
 #include "compact.h"
 #include "complete.h"
@@ -141,12 +142,6 @@ typedef struct {
     long long drawn_at, escape_at, spin_start_ms;
     char note_text[MAX_NOTE + 8];  // the reason typed for a no
 } ui;
-
-static long long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
 
 static void note(ui *u, tone t, const char *text) {
     entry *e = view_add(&u->v, ENTRY_NOTE, text, strlen(text));
@@ -405,7 +400,7 @@ static void draw(ui *u) {
     snprintf(search, sizeof search, "history search: %.160s%s\nEnter take it\nCtrl+R older\nEsc cancel", u->hs.query,
              u->hs.len && u->hs.match < 0 ? "  (no match)" : "");
     char footer[512];
-    if (u->toast[0] && now_ms() >= u->toast_until_ms) u->toast[0] = 0;
+    if (u->toast[0] && agent_now_ms() >= u->toast_until_ms) u->toast[0] = 0;
     if (u->ac.kind != AC_NONE && u->ac.n)
         snprintf(footer, sizeof footer, "Tab accept\nEsc dismiss");
     else if (u->toast[0])
@@ -418,10 +413,10 @@ static void draw(ui *u) {
         snprintf(footer, sizeof footer, "Ctrl+T think\n/copy\n/help");
     u->v.hint = u->hs.on ? search
                 : u->modal && u->v.modal_plain ? viewer
-                : unread && now_ms() - u->gate.shown_at >= u->cfg->approval_delay_ms
+                : unread && agent_now_ms() - u->gate.shown_at >= u->cfg->approval_delay_ms
                     ? "Scroll up to read all of it\nCtrl+C stop"
                 : u->gate.noting  ? "Enter send the note\nEsc back"
-                : u->gate.open && now_ms() - u->gate.shown_at < u->cfg->approval_delay_ms
+                : u->gate.open && agent_now_ms() - u->gate.shown_at < u->cfg->approval_delay_ms
                     ? "Keys are ignored for a moment\nCtrl+C stop"
                 : u->gate.open ? "Waiting for your answer\nCtrl+C stop"
                 : u->browsing ? "t thinking\nany other key types"
@@ -447,7 +442,7 @@ static void draw(ui *u) {
         static const char *const braille[] = {"\u280b", "\u2819", "\u2839", "\u2838", "\u283c",
                                               "\u2834", "\u2826", "\u2827", "\u2807", "\u280f"};
         static const char *const ascii_sp[] = {"-", "\\", "|", "/"};
-        const long long elapsed = u->spin_start_ms > 0 ? now_ms() - u->spin_start_ms : 0;
+        const long long elapsed = u->spin_start_ms > 0 ? agent_now_ms() - u->spin_start_ms : 0;
         const int idx = u->v.look.ascii ? (int)((elapsed / 100) % 4) : (int)((elapsed / 100) % 10);
         const char *sym = u->v.look.ascii ? ascii_sp[idx] : braille[idx];
         const double sec = elapsed > 0 ? (double)elapsed / 1000.0 : 0.0;
@@ -522,7 +517,7 @@ static void draw(ui *u) {
     u->v.ac_n = 0;
     u->v.ac_sel = 0;
     u->dirty = seen != u->v.seen || missed != u->v.modal_missed;  // the hint then says something else
-    u->drawn_at = now_ms();
+    u->drawn_at = agent_now_ms();
     u->v.hint = NULL;  // it may point into this frame's buffer
 }
 
@@ -1119,7 +1114,7 @@ static void handle_mouse(ui *u, const term_key *tk, int allow_fold) {
                         snprintf(u->toast, sizeof u->toast, "copied %zu bytes (%s)", tlen, via);
                     else
                         snprintf(u->toast, sizeof u->toast, "copied %zu bytes (OSC 52 only — install wl-copy/xclip)", tlen);
-                    u->toast_until_ms = now_ms() + 2500;
+                    u->toast_until_ms = agent_now_ms() + 2500;
                 }
             }
             free(txt);
@@ -1244,7 +1239,7 @@ static void gate_key(ui *u, term_key_kind k, const term_key *tk) {
     if (k == TK_PASTE_BEGIN) u->pasting = 1;
     if (k == TK_PASTE_END) u->pasting = 0;
     if (u->pasting || k != TK_CHAR) return;
-    if (now_ms() - u->gate.shown_at < u->cfg->approval_delay_ms) return;
+    if (agent_now_ms() - u->gate.shown_at < u->cfg->approval_delay_ms) return;
     const uint32_t c = tk->cp | 0x20;  // either case
     if (u->modal) {
         if (c == 'q') close_modal(u);
@@ -1275,7 +1270,7 @@ static void gate_key(ui *u, term_key_kind k, const term_key *tk) {
 
 static void key(ui *u, term_key_kind k, const term_key *tk) {
     u->dirty = 1;
-    u->last_active_ms = now_ms();
+    u->last_active_ms = agent_now_ms();
     if (k != TK_MOUSE) {
         u->v.sel_on = 0;
         u->drag_down = 0;
@@ -1525,7 +1520,7 @@ static void key(ui *u, term_key_kind k, const term_key *tk) {
             erase(u, 0, u->len);
             ac_clear(u);
             snprintf(u->toast, sizeof u->toast, "Press Ctrl-C again to exit");
-            u->toast_until_ms = now_ms() + 1000;
+            u->toast_until_ms = agent_now_ms() + 1000;
         } else {
             u->quit = 1;
         }
@@ -1578,7 +1573,7 @@ static int read_keys(ui *u, int wait_ms) {
                 u->drawer = !u->drawer;
                 if (u->drawer && u->cfg->main_screen) u->v.modal_top = 0;
             }
-            u->last_active_ms = now_ms();
+            u->last_active_ms = agent_now_ms();
             u->dirty = 1;
             continue;
         }
@@ -1591,8 +1586,8 @@ static int read_keys(ui *u, int wait_ms) {
         const term_key_kind k = term_key_decode(&tk);
         if (k == TK_MORE_ESC || k == TK_MORE_UTF8) {
             if (term_wait(0) > 0) continue;
-            if (!u->escape_at) u->escape_at = now_ms();
-            if (now_ms() - u->escape_at < ESC_MS) return 0;  // the rest may still come
+            if (!u->escape_at) u->escape_at = agent_now_ms();
+            if (agent_now_ms() - u->escape_at < ESC_MS) return 0;  // the rest may still come
             size_t n;
             const unsigned char *q = term_queue(&n);
             if (n == 1 && q[0] == 0x1b) {  // the Escape key
@@ -1639,15 +1634,15 @@ static int pump(void *user) {
         u->dirty = 1;
     }
     status_tick(u);
-    if (u->streaming && u->reply < 0 && now_ms() - u->drawn_at >= 100) u->dirty = 1;
-    if (u->dirty && now_ms() - u->drawn_at >= FRAME_MS) draw(u);
+    if (u->streaming && u->reply < 0 && agent_now_ms() - u->drawn_at >= 100) u->dirty = 1;
+    if (u->dirty && agent_now_ms() - u->drawn_at >= FRAME_MS) draw(u);
     return u->stop;
 }
 
 // ---- the reply
 
 static void note_stream_chunk(ui *u) {
-    const long long now = now_ms();
+    const long long now = agent_now_ms();
     if (!u->stream_first_ms) u->stream_first_ms = now;
     u->stream_chunks++;
     if (u->stream_chunks >= 3 && now - u->stream_first_ms >= 250)
@@ -1782,7 +1777,7 @@ static void apply_status(ui *u) {
 // or a reply every 30. Never waits.
 static void status_tick(ui *u) {
     if (!u->poll) return;
-    const long long now = now_ms();
+    const long long now = agent_now_ms();
     const int gap = u->streaming ? STATUS_LIVE_MS : now - u->last_active_ms > u->quiet_ms ? STATUS_QUIET_MS : STATUS_IDLE_MS;
     if (status_poll_step(u->poll, now, gap)) apply_status(u);
 }
@@ -1790,7 +1785,7 @@ static void status_tick(ui *u) {
 // after a reply, the status is asked for as soon as the minimum gap allows
 static void refresh(ui *u) {
     if (u->poll) status_poll_now(u->poll);
-    u->last_active_ms = now_ms();
+    u->last_active_ms = agent_now_ms();
     u->dirty = 1;  // the end of a turn changes the hint
 }
 
@@ -1901,19 +1896,9 @@ static void greet(ui *u) {
 
 // ---- the conversation
 
-static void message_free(chat_message *m) {
-    for (size_t k = 0; k < m->n_calls; k++) free(m->calls[k].id), free(m->calls[k].name), free(m->calls[k].arguments);
-    free(m->calls);
-    for (size_t k = 0; k < m->n_images; k++) chat_image_free(&m->images[k]);
-    free(m->images);
-    free(m->content);
-    free(m->reasoning);
-    free(m->tool_call_id);
-}
-
 static void forget_last(ui *u) {
     if (!u->n_talk) return;
-    message_free(&u->talk[--u->n_talk]);
+    chat_message_free(&u->talk[--u->n_talk]);
     if (u->anchor_n > u->n_talk) u->anchor_n = 0;
     if (u->n_saved > u->n_talk) {  // it was in the file: the file says it is gone
         u->n_saved = u->n_talk;
@@ -1963,11 +1948,11 @@ static tool_answer wait_answer(ui *u, long card, ask_kind kind) {
     u->v.follow = 1;
     u->v.watch = kind == ASK_COMMAND || kind == ASK_SYSTEM ? card : -1;
     u->v.seen = 0;
-    u->gate.shown_at = now_ms();
+    u->gate.shown_at = agent_now_ms();
     draw(u);
     tcflush(STDIN_FILENO, TCIFLUSH);  // the keys not yet read,
     term_discard((size_t)-1);         // and those read but not yet taken
-    u->gate.shown_at = now_ms();
+    u->gate.shown_at = agent_now_ms();
     int hushed = u->cfg->approval_delay_ms > 0;
     while (!u->gate.answered && !u->quit && !u->stop) {
         if (read_keys(u, u->escape_at ? ESC_MS : 50)) u->quit = u->stop = 1;
@@ -1979,7 +1964,7 @@ static tool_answer wait_answer(ui *u, long card, ask_kind kind) {
             term_winch = 0;
             u->dirty = 1;
         }
-        if (hushed && now_ms() - u->gate.shown_at >= u->cfg->approval_delay_ms) hushed = 0, u->dirty = 1;
+        if (hushed && agent_now_ms() - u->gate.shown_at >= u->cfg->approval_delay_ms) hushed = 0, u->dirty = 1;
         if (u->dirty) draw(u);
     }
     if (u->gate.noting) end_note(u);
@@ -2447,7 +2432,7 @@ static void say_full(ui *u, const char *reason) {
 static void turn(ui *u) {
     u->streaming = 1;
     u->stop = 0;
-    u->spin_start_ms = now_ms();
+    u->spin_start_ms = agent_now_ms();
     // retried: the one retry after a length stop is used. resend: this request is that retry. failed: no further automatic try
     int retried = 0, resend = 0, failed = 0;
     for (int rounds = 0;; rounds++) {
@@ -2581,7 +2566,7 @@ static int apply_compact(ui *u, const char *summary, size_t cut) {
     snprintf(text, size, "%s%s", COMPACT_HEAD, summary);
     fresh[0] = (chat_message){.role = "user", .content = text};
     memcpy(fresh + 1, u->talk + cut, kept * sizeof *fresh);
-    for (size_t i = 0; i < cut; i++) message_free(&u->talk[i]);
+    for (size_t i = 0; i < cut; i++) chat_message_free(&u->talk[i]);
     free(u->talk);
     u->talk = fresh;
     u->n_talk = u->cap_talk = kept + 1;
@@ -2635,7 +2620,7 @@ static int compact_run(ui *u, size_t cut, int automatic) {
     const int was_streaming = u->streaming;
     u->streaming = 1;
     u->stop = 0;
-    u->spin_start_ms = now_ms();
+    u->spin_start_ms = agent_now_ms();
     draw(u);
     const agent_handlers h = {.user = u, .reasoning = sum_thinking, .content = sum_text, .tool_call = sum_call, .stop = pump};
     agent_result res;
@@ -2868,7 +2853,7 @@ static void restore_event(void *user, yyjson_val *e) {
             compact_card(u, yyjson_get_bool(yyjson_obj_get(e, "auto")), (size_t)yyjson_get_sint(yyjson_obj_get(e, "turns")), (size_t)yyjson_get_sint(yyjson_obj_get(e, "before")),
                          (size_t)yyjson_get_sint(yyjson_obj_get(e, "after")), summary);
     } else if (!strcmp(t, "pop")) {
-        if (u->n_talk) message_free(&u->talk[--u->n_talk]);
+        if (u->n_talk) chat_message_free(&u->talk[--u->n_talk]);
     } else if (!strcmp(t, "ran")) {
         void *grown = realloc(u->ran, (u->n_ran + 1) * sizeof *u->ran);
         const char *how = yyjson_get_str(yyjson_obj_get(e, "how")), *line = yyjson_get_str(yyjson_obj_get(e, "line"));
@@ -3016,7 +3001,7 @@ int ui_run(const ui_config *cfg) {
 
     u.sess = cfg->session;
     u.poll = status_poll_new(cfg->ep, cfg->api_key);
-    u.last_active_ms = now_ms();
+    u.last_active_ms = agent_now_ms();
     u.quiet_ms = 60000;
     if (getenv("SLUICE_TEST_AGENT_QUIET_MS") && atol(getenv("SLUICE_TEST_AGENT_QUIET_MS")) > 0) u.quiet_ms = atol(getenv("SLUICE_TEST_AGENT_QUIET_MS"));  // for the tests
     apply_status(&u);
@@ -3057,7 +3042,7 @@ int ui_run(const ui_config *cfg) {
                 erase(&u, 0, u.len);
                 ac_clear(&u);
                 snprintf(u.toast, sizeof u.toast, "Press Ctrl-C again to exit");
-                u.toast_until_ms = now_ms() + 1000;
+                u.toast_until_ms = agent_now_ms() + 1000;
             } else {
                 u.quit = 1;
             }
@@ -3083,7 +3068,7 @@ int ui_run(const ui_config *cfg) {
 
     for (size_t i = 0; i < u.n_pending_images; i++) chat_image_free(&u.pending_images[i]);
     free(u.pending_images);
-    while (u.n_talk) message_free(&u.talk[--u.n_talk]);  // the file keeps all of it
+    while (u.n_talk) chat_message_free(&u.talk[--u.n_talk]);  // the file keeps all of it
     session_close(u.sess);
     for (size_t i = 0; i < u.n_old; i++) free(u.old[i].path);
     free(u.old);

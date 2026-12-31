@@ -1,5 +1,6 @@
 // Sessions: one file of JSON lines for each conversation (docs/dev/agent.md, "Sessions and input history").
 #include "session.h"
+#include "agent_util.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -61,12 +62,6 @@ static int resolve_loose(const char *path, char *out, size_t n) {
     }
 }
 
-// "a" is "b" or lies inside it
-static int within(const char *a, const char *b) {
-    const size_t n = strlen(b);
-    return !strncmp(a, b, n) && (!a[n] || a[n] == '/' || !strcmp(b, "/"));
-}
-
 // A folder of ours, 0700, made with the folders above it that are missing. Not inside the project, and no link.
 static int private_dir(const char *path, char *err, size_t errn) {
     char part[PATH_MAX];
@@ -90,8 +85,8 @@ int agent_state_subdir(const char *name, const char *project, char *out, size_t 
     // the project's own folder is no place for what the user approved to be read
     if (resolve_loose(where, real, sizeof real) || !realpath(project, proj))
         return fail(err, errn, where, "cannot find where it is");
-    if (within(real, proj)) return fail(err, errn, where, "the state folder is inside the project, where the model could read it");
-    if (within(proj, real)) return fail(err, errn, where, "the project is inside the state folder");
+    if (agent_path_within(real, proj)) return fail(err, errn, where, "the state folder is inside the project, where the model could read it");
+    if (agent_path_within(proj, real)) return fail(err, errn, where, "the project is inside the state folder");
     if (private_dir(base, err, errn) || private_dir(where, err, errn)) return -1;
     if (snprintf(out, n, "%s", where) >= (int)n) return snprintf(err, errn, "the state folder's name is too long"), -1;
     return 0;

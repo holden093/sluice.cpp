@@ -11,6 +11,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "agent_util.h"
 #include "client.h"
 #include "paths.h"
 #include "task.h"
@@ -28,18 +29,7 @@ static void on_signal(int sig) {
     interrupted = 1;
 }
 
-static long long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
 // ---- the two checks
-
-static int inside(const char *path, const char *dir) {
-    const size_t n = strlen(dir);
-    return !strncmp(path, dir, n) && (!path[n] || path[n] == '/' || !strcmp(dir, "/"));
-}
 
 // The path as written, made absolute and with "." and ".." taken out, without looking at any link. 0, or -1 if it does not fit.
 static int lexical_abs(const char *path, char *out, size_t n) {
@@ -76,7 +66,7 @@ int task_record_path_check(const char *record, const char *project, char *why, s
     if (!record || !*record) return snprintf(why, n, "--record needs a file name"), -1;
     {
         char lex[2 * PATH_MAX], *proj_real = realpath(project, NULL);
-        const int in = lexical_abs(record, lex, sizeof lex) || !proj_real || inside(lex, proj_real);
+        const int in = lexical_abs(record, lex, sizeof lex) || !proj_real || agent_path_within(lex, proj_real);
         free(proj_real);
         if (in) return snprintf(why, n, "the record %.300s is, as written, inside the project (or its place cannot be told): a link in the project could lead it out, and a command could then change what is behind the link", record), -1;
     }
@@ -98,7 +88,7 @@ int task_record_path_check(const char *record, const char *project, char *why, s
     char full[2 * PATH_MAX];
     snprintf(full, sizeof full, "%s%s%s", real, strcmp(real, "/") ? "/" : "", base);
     int bad = 0;
-    if (inside(full, proj) || inside(proj, full)) {
+    if (agent_path_within(full, proj) || agent_path_within(proj, full)) {
         snprintf(why, n, "the record %.300s would be inside the project: a command or the model could then change it", record);
         bad = 1;
     } else {
@@ -147,7 +137,7 @@ int task_runner_copy_check(const char *project, char *why, size_t n) {
     }
     const char *home = getenv("HOME");
     char *hr = !bad && home && *home ? realpath(home, NULL) : NULL;
-    if (hr && inside(hr, proj)) {
+    if (hr && agent_path_within(hr, proj)) {
         snprintf(why, n, "the unattended approval needs a task's own copy of a project: this folder holds your home folder");
         bad = 1;
     }
@@ -247,7 +237,7 @@ static int write_record(const state *s) {
         yyjson_mut_val *e = yyjson_mut_obj(d);
         yyjson_mut_obj_add_str(d, e, "reason", s->reason);
         yyjson_mut_obj_add_int(d, e, "rounds", s->rounds);
-        yyjson_mut_obj_add_int(d, e, "wall_ms", now_ms() - s->start);
+        yyjson_mut_obj_add_int(d, e, "wall_ms", agent_now_ms() - s->start);
         yyjson_mut_obj_add_val(d, root, "end", e);
     } else {
         yyjson_mut_obj_add_null(d, root, "end");
@@ -357,7 +347,7 @@ static void on_tool_call(void *user, int index, const char *id, const char *name
 
 static int task_stop(void *user) {
     state *s = user;
-    if (s->deadline && now_ms() >= s->deadline) s->time_up = 1;
+    if (s->deadline && agent_now_ms() >= s->deadline) s->time_up = 1;
     return interrupted || s->time_up || s->out_failed;
 }
 
@@ -404,20 +394,6 @@ static void free_reply(reply *r) {
         free(r->calls[i].arguments);
         free(r->calls[i].id);
     }
-}
-
-static void message_free(chat_message *m) {
-    free(m->content);
-    free(m->reasoning);
-    free(m->tool_call_id);
-    for (size_t i = 0; i < m->n_images; i++) chat_image_free(&m->images[i]);
-    free(m->images);
-    for (size_t i = 0; i < m->n_calls; i++) {
-        free(m->calls[i].id);
-        free(m->calls[i].name);
-        free(m->calls[i].arguments);
-    }
-    free(m->calls);
 }
 
 static int add_call(state *s, const rcall *c) {
@@ -500,7 +476,7 @@ static int one_call(state *s, const acall *a, int round, const char *id, const c
 }
 
 int task_run(const task_config *c) {
-    state s = {.c = c, .start = now_ms(), .policy = c->policy, .unattended = c->policy != TASK_NEVER, .reply = strdup("")};
+    state s = {.c = c, .start = agent_now_ms(), .policy = c->policy, .unattended = c->policy != TASK_NEVER, .reply = strdup("")};
     if (c->time_limit_s > 0) s.deadline = s.start + (long long)c->time_limit_s * 1000;
     struct sigaction sa = {.sa_handler = on_signal};
     sigaction(SIGINT, &sa, NULL);
@@ -562,11 +538,11 @@ int task_run(const task_config *c) {
         reply r = {.s = &s};
         const agent_handlers h = {.user = &r, .reasoning = on_reasoning, .content = on_content, .tool_call = on_tool_call, .stop = reply_stop};
         agent_result res;
-        const long long t0 = now_ms();
+        const long long t0 = agent_now_ms();
         agent_chat(c->ep, c->api_key, body, strlen(body), c->timeout_s, &h, &res);
         free(body);
         s.rounds = round + 1;
-        rreq rq = {.round = round + 1, .prompt = res.prompt_tokens, .completion = res.completion_tokens, .cached = res.cached_tokens, .ms = (long)(now_ms() - t0)};
+        rreq rq = {.round = round + 1, .prompt = res.prompt_tokens, .completion = res.completion_tokens, .cached = res.cached_tokens, .ms = (long)(agent_now_ms() - t0)};
         snprintf(rq.finish, sizeof rq.finish, "%s", res.status == AG_OK ? res.finish : "");
         add_request(&s, &rq);
         free(s.reply);
@@ -674,7 +650,7 @@ done:
     finish(&s, reason);
     if (s.record_failed && !exit_code) exit_code = 1;  // a run whose record is not where it was asked is not a good run
     if (s.dirfd >= 0) close(s.dirfd);
-    for (size_t i = 0; i < n_talk; i++) message_free(&talk[i]);
+    for (size_t i = 0; i < n_talk; i++) chat_message_free(&talk[i]);
     free(talk);
     free(tools);
     if (edits) edit_session_close(edits);

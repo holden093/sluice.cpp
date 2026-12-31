@@ -11,6 +11,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "server_util.h"
 #include "yyjson.h"
 
 #define BATCH 16  // tokens of the prompt that one step processes
@@ -123,18 +124,12 @@ static const char *const presets[] = {"planner", "coder", NULL};
 static const char *const levels[] = {"xhigh", "high", "low", "off"};
 static const engine_cache_event cache_events[] = {{1796515100, "grow", 8589934592LL}};
 
-static long long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
 // Waits up to ms, or until the turn is cancelled or the engine ends. 1 if it must stop.
 static int stopped(engine *e, int ms) {
-    long long end = now_ms() + ms;
+    long long end = srv_now_ms() + ms;
     struct timespec t = {.tv_sec = (time_t)(end / 1000), .tv_nsec = (long)(end % 1000) * 1000000};
     pthread_mutex_lock(&e->lock);
-    while (!e->cancel && !e->quit && now_ms() < end) pthread_cond_timedwait(&e->wake, &e->lock, &t);
+    while (!e->cancel && !e->quit && srv_now_ms() < end) pthread_cond_timedwait(&e->wake, &e->lock, &t);
     int s = e->cancel || e->quit;
     pthread_mutex_unlock(&e->lock);
     return s;
@@ -529,10 +524,10 @@ static void *queue_work(engine *e, int tokens) {
         const char *msg = last_user(c->r), *w = tokens ? strstr(msg, "stub:slow_tokenize=") : strstr(msg, "stub:slow_count=");
         // a line when the work begins: a test sees whether a request that the server should have refused reached the tokenizer
         if (e->opt.log) fprintf(e->opt.log, "%s %.100s\n", tokens ? "tokenize" : "count", msg);
-        long long end = now_ms() + (w ? atoi(w + (tokens ? 19 : 16)) : 0);
+        long long end = srv_now_ms() + (w ? atoi(w + (tokens ? 19 : 16)) : 0);
         struct timespec t = {.tv_sec = (time_t)(end / 1000), .tv_nsec = (long)(end % 1000) * 1000000};
         pthread_mutex_lock(&e->lock);
-        while (!e->quit && now_ms() < end) pthread_cond_timedwait(&e->wake, &e->lock, &t);
+        while (!e->quit && srv_now_ms() < end) pthread_cond_timedwait(&e->wake, &e->lock, &t);
         int quit = e->quit;
         pthread_mutex_unlock(&e->lock);
         if (!quit) {
@@ -721,7 +716,7 @@ engine *engine_stub_create(const engine_stub_options *opt) {
     e->trim = !opt->trim || !strcmp(opt->trim, "any") ? ENG_TRIM_ANY : !strcmp(opt->trim, "none") ? ENG_TRIM_NONE : ENG_TRIM_POINTS;
     e->max_points = opt->max_points > 0 && opt->max_points < 64 ? opt->max_points : 8;
     if (opt->key_extra) snprintf(e->key_extra, sizeof e->key_extra, "%s", opt->key_extra);
-    e->ready_at = now_ms() + opt->load_ms;
+    e->ready_at = srv_now_ms() + opt->load_ms;
     for (int l = 0; l < STUB_EXP_LAYERS; l++) {
         for (int x = 0; x < STUB_EXP_PER_LAYER; x++) {
             uint32_t h = ((uint32_t)l * 2654435761u ^ (uint32_t)x * 2246822519u) % 100u;
@@ -836,7 +831,7 @@ int engine_next(engine *e, engine_event *ev) {
 }
 
 void engine_get_status(engine *e, engine_status *s) {
-    int loading = now_ms() < e->ready_at;
+    int loading = srv_now_ms() < e->ready_at;
     pthread_mutex_lock(&e->lock);
     long long used = e->context_used;
     int active = e->active;
@@ -892,7 +887,7 @@ void engine_set_experts_telemetry(engine *e, int on) {
 
 int engine_get_experts(engine *e, engine_experts *out, int reset) {
     if (!e || !out) return -1;
-    if (now_ms() < e->ready_at) return -1;
+    if (srv_now_ms() < e->ready_at) return -1;
     pthread_mutex_lock(&e->lock);
     if (e->exp_telem_on) {
         uint32_t tick = ++e->exp_tick;

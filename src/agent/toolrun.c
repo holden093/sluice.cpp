@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "agent_util.h"
 #include "paths.h"
 #include "run.h"
 #include "term.h"
@@ -162,12 +163,6 @@ void tool_skip(const char *name, const char *arguments, const char *why, tool_ou
     fail(out, why);
 }
 
-static long long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
 // tools_execute in a child process, so that it can be ended. The result (malloc'd), or NULL with *why.
 static char *in_child(const tool_call *c, int allow, const tool_env *env, const char **why) {
     int fd[2];
@@ -192,12 +187,12 @@ static char *in_child(const tool_call *c, int allow, const tool_env *env, const 
     close(fd[1]);
     char *out = pid > 0 ? malloc(MAX_OUTPUT + 1) : NULL;
     size_t len = 0;
-    const long long end = now_ms() + TOOL_SECONDS * 1000;
+    const long long end = agent_now_ms() + TOOL_SECONDS * 1000;
     *why = out ? NULL : "cannot start the tool";
     while (!*why) {
         if (env->stop(env->user))
             *why = "cancelled by the user";
-        else if (now_ms() > end)
+        else if (agent_now_ms() > end)
             *why = "the tool took too long and was ended";
         else {
             struct pollfd p = {.fd = fd[0], .events = POLLIN};
@@ -404,7 +399,7 @@ static void run_read(const tool_call *c, const tool_env *env, tool_outcome *out)
         }
         allow = TA_HIDDEN;
     }
-    const long long start = now_ms();
+    const long long start = agent_now_ms();
     const char *stopped = NULL;
     char *result = in_child(c, allow, env, &stopped);
     if (!result) {
@@ -432,7 +427,7 @@ static void run_read(const tool_call *c, const tool_env *env, tool_outcome *out)
         }
         fail(out, result + 7);
     } else {
-        out->ms = (long)(now_ms() - start);
+        out->ms = (long)(agent_now_ms() - start);
         out->result = as_text(result, strlen(result));
         describe(c, result, out);
     }
@@ -557,12 +552,12 @@ static void execute(const command *cmd, int user_bus, int system_bus, const tool
     run_result res;
     char err[600];
     env->running(env->user, cmd->line);
-    const long long start = now_ms();
+    const long long start = agent_now_ms();
     if (command_run(cmd, &opt, &res, err, sizeof err)) {
         fail(out, err);
     } else {
         out->ran = 1;
-        out->ms = (long)(now_ms() - start);
+        out->ms = (long)(agent_now_ms() - start);
         out->exit_code = res.exit_code;
         out->signal = res.signal;
         out->timed_out = res.timed_out;
@@ -894,7 +889,7 @@ static void list_images_dir(const char *dir_path, tool_outcome *out, long long s
     free(list);
     out->result = as_text(buf, len);
     free(buf);
-    out->ms = (long)(now_ms() - start);
+    out->ms = (long)(agent_now_ms() - start);
     snprintf(out->note, sizeof out->note, "%zu image%s", n_list, n_list == 1 ? "" : "s");
 }
 
@@ -952,7 +947,7 @@ static void run_view_image_call(const char *arguments, const tool_env *env, tool
         return;
     }
 
-    const long long start = now_ms();
+    const long long start = agent_now_ms();
     char err[PATH_MAX + 256];
     if (!n_paths) {
         snprintf(out->title, sizeof out->title, "View image %.240s", path_arg);
@@ -1004,7 +999,7 @@ static void run_view_image_call(const char *arguments, const tool_env *env, tool
         out->images = imgs;
         out->n_images = 1;
         out->result = as_text(msg, strlen(msg));
-        out->ms = (long)(now_ms() - start);
+        out->ms = (long)(agent_now_ms() - start);
         snprintf(out->note, sizeof out->note, "1 image");
         return;
     }
@@ -1090,7 +1085,7 @@ static void run_view_image_call(const char *arguments, const tool_env *env, tool
     out->n_images = n_paths;
     out->result = as_text(msg, len);
     free(msg);
-    out->ms = (long)(now_ms() - start);
+    out->ms = (long)(agent_now_ms() - start);
     snprintf(out->note, sizeof out->note, "%zu image%s", n_paths, n_paths == 1 ? "" : "s");
 }
 

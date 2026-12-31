@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "agent_util.h"
 #include "catalog.h"
 #include "client.h"
 #include "term.h"
@@ -34,12 +35,6 @@ static volatile sig_atomic_t g_start_int;
 static void on_start_sig(int sig) {
     (void)sig;
     g_start_int = 1;
-}
-
-static long long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 void agent_server_fatal_kill(void) {
@@ -97,7 +92,7 @@ void agent_server_stop(agent_server *as) {
     const pid_t pgid = as->pgid > 0 ? as->pgid : pid;
     if (pid > 0) {
         if (kill(-pgid, SIGTERM) < 0 && errno != ESRCH) kill(pid, SIGTERM);
-        const long long deadline = mono_ms() + AUTOSTART_STOP_MS;
+        const long long deadline = agent_now_ms() + AUTOSTART_STOP_MS;
         int reaped = 0;
         for (;;) {
             int st = 0;
@@ -107,7 +102,7 @@ void agent_server_stop(agent_server *as) {
                 break;
             }
             if (r < 0 && errno == EINTR) continue;
-            if (mono_ms() >= deadline) break;
+            if (agent_now_ms() >= deadline) break;
             usleep(25000);
         }
         if (!reaped) {
@@ -486,7 +481,7 @@ int agent_server_ensure(agent_server *as, const char *url, const agent_engine_fl
 
     const int tty = isatty(STDERR_FILENO);
     int shown = 0;
-    const long long deadline = mono_ms() + AUTOSTART_TIMEOUT_MS;
+    const long long deadline = agent_now_ms() + AUTOSTART_TIMEOUT_MS;
     int rc = -1;
 
     for (;;) {
@@ -530,7 +525,7 @@ int agent_server_ensure(agent_server *as, const char *url, const agent_engine_fl
             rc = 0;
             break;
         }
-        if (mono_ms() >= deadline) {
+        if (agent_now_ms() >= deadline) {
             clear_loading(tty, &shown);
             char *tail = read_log_tail(as->log_path);
             if (tail && *tail)

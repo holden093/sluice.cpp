@@ -43,6 +43,7 @@ const char *agent_sniff_image_file(const char *path);
 // 0, or -1 with reason in err.
 int agent_image_load_file(const char *path, chat_image *out, char *err, size_t errn);
 void chat_image_free(chat_image *img);
+void chat_message_free(chat_message *m);
 
 // The same with a whole conversation. tools: the JSON array of the tools to offer, or NULL.
 // system: the system prompt, sent as the first message of the request, or NULL for none.

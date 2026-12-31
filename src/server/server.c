@@ -7,6 +7,7 @@
 //   DEAD      to be freed by the sweep, the only place that frees a connection
 #define _GNU_SOURCE
 #include "server.h"
+#include "server_util.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -95,12 +96,6 @@ struct srv {
     int open_bind;  // TCP is not on loopback
 };
 
-static long long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
 static int buf_add(buf *b, const void *p, size_t n) {
     if (n > SIZE_MAX / 4 - b->len) return -1;
     if (b->len + n + 1 > b->cap) {
@@ -128,7 +123,7 @@ static void flush(srv_conn *c) {
         ssize_t n = send(c->fd, c->out.p + c->out_off, unsent(c), MSG_NOSIGNAL);
         if (n > 0) {
             c->out_off += (size_t)n;
-            c->progress = now_ms();
+            c->progress = srv_now_ms();
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -151,7 +146,7 @@ static int out_reserve(srv_conn *c, size_t n) {
         c->state = DEAD;
         return -1;
     }
-    if (!c->out.len) c->progress = now_ms();
+    if (!c->out.len) c->progress = srv_now_ms();
     return 0;
 }
 
@@ -200,7 +195,7 @@ static void answer_done(srv_conn *c) {
     c->close_cb = NULL;
     c->streaming = 0;
     c->state = FLUSHING;
-    c->since = now_ms();
+    c->since = srv_now_ms();
     flush(c);
 }
 
@@ -214,7 +209,7 @@ int srv_respond(srv_conn *c, int status, const char *content_type, const char *e
     size_t type = content_type ? strlen(content_type) + 16 : 0;
     // the limit bounds what piles up; one answer of any size may be queued on an empty buffer
     if (unsent(c) && out_reserve(c, (size_t)n + extra + type + len + 2) != 0) return -1;
-    if (!unsent(c)) c->out.len = c->out_off = 0, c->progress = now_ms();
+    if (!unsent(c)) c->out.len = c->out_off = 0, c->progress = srv_now_ms();
     if (out_add(c, head, (size_t)n) != 0) return -1;
     if (content_type && (out_add(c, "Content-Type: ", 14) || out_add(c, content_type, type - 16) || out_add(c, "\r\n", 2)))
         return -1;
@@ -237,7 +232,7 @@ int srv_sse_start(srv_conn *c) {
     if (out_reserve(c, (size_t)n) || out_add(c, head, (size_t)n)) return -1;
     c->state = WAITING;
     c->streaming = 1;
-    c->last_event = now_ms();
+    c->last_event = srv_now_ms();
     report(c, 200);
     flush(c);
     return c->state == DEAD ? -1 : 0;
@@ -246,7 +241,7 @@ int srv_sse_start(srv_conn *c) {
 static int stream_write(srv_conn *c, const char *p, size_t n) {
     char size[24];
     int s = c->chunked ? snprintf(size, sizeof size, "%zx\r\n", n) : 0;
-    c->last_event = now_ms();
+    c->last_event = srv_now_ms();
     if (c->head) return 0;  // nothing is sent, but the keep-alive clock still moves
     if (out_reserve(c, (size_t)s + n + 2) || out_add(c, size, (size_t)s) || out_add(c, p, n) ||
         (c->chunked && out_add(c, "\r\n", 2)))
@@ -553,7 +548,7 @@ static void next_request(srv_conn *c) {
     c->started = c->headers_done = c->complete = c->url_done = 0;
     c->head = c->http11 = 0;
     c->state = READING;
-    c->since = now_ms();
+    c->since = srv_now_ms();
     // a large body's memory is not kept for an idle connection
     if (c->body.cap > 65536) {
         free(c->body.p);
@@ -579,7 +574,7 @@ static void dispatch(srv_conn *c) {
         .body_len = c->body.len,
     };
     c->state = WAITING;
-    c->since = now_ms();
+    c->since = srv_now_ms();
     c->s->cfg.handler(c, &r, c->s->cfg.user);
 }
 
@@ -591,7 +586,7 @@ static void parse(srv_conn *c) {
         const char *at = c->in + c->in_off;
         if (!c->started && *at != '\r' && *at != '\n') {
             c->started = 1;
-            c->since = now_ms();
+            c->since = srv_now_ms();
         }
         int in_headers = !c->headers_done;
         llhttp_errno_t e = llhttp_execute(&c->parser, at, n);
@@ -648,7 +643,7 @@ static void advance(srv_conn *c) {
                 shutdown(c->fd, SHUT_WR);
                 c->state = c->rd_eof ? DEAD : LINGER;
                 c->in_off = c->in_len = 0;
-                c->since = now_ms();
+                c->since = srv_now_ms();
             }
             continue;
         }
@@ -681,7 +676,7 @@ static void accept_one(srv *s, int listen_fd) {
     int fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (fd < 0) {
         if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM)
-            s->accept_paused_until = now_ms() + ACCEPT_PAUSE_MS;
+            s->accept_paused_until = srv_now_ms() + ACCEPT_PAUSE_MS;
         return;
     }
     if (listen_fd == s->tcp_fd) {
@@ -704,7 +699,7 @@ static void accept_one(srv *s, int listen_fd) {
     c->fd = fd;
     c->tcp = listen_fd == s->tcp_fd;
     c->state = READING;
-    c->since = c->progress = now_ms();
+    c->since = c->progress = srv_now_ms();
     llhttp_init(&c->parser, HTTP_REQUEST, &settings);
     new_request_id(c);
     c->parser.data = c;
@@ -758,7 +753,7 @@ int srv_poll(srv *s, int max_wait_ms) {
         if (s->conns[i]) advance(s->conns[i]);
     sweep(s);
 
-    long long now = now_ms(), wake = LLONG_MAX;
+    long long now = srv_now_ms(), wake = LLONG_MAX;
     nfds_t n = 0;
     int listeners[2] = {s->tcp_fd, s->unix_fd};
     if (now >= s->accept_paused_until) {
@@ -803,7 +798,7 @@ int srv_poll(srv *s, int max_wait_ms) {
         if (c->state != DEAD && (got & (POLLIN | POLLHUP)) && !c->rd_eof) receive(c);
         if (c->state != DEAD) advance(c);
     }
-    now = now_ms();
+    now = srv_now_ms();
     for (int i = 0; i < s->n_slots; i++)
         if (s->conns[i]) expire(s->conns[i], now);
     sweep(s);
