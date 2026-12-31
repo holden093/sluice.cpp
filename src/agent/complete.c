@@ -21,6 +21,7 @@
 static const slash_cmd k_cmds[] = {
     {"/help", "/help", "list commands and keybindings"},
     {"/copy", "/copy [N|code]", "copy reply, entry N, or code block"},
+    {"/image", "/image PATH", "attach an image to the next message"},
     {"/undo", "/undo", "revert the last file change"},
     {"/changes", "/changes", "list changed files and commands"},
     {"/sessions", "/sessions", "list saved sessions for this project"},
@@ -33,6 +34,7 @@ static const slash_cmd k_cmds[] = {
 static const slash_cmd k_chat_cmds[] = {
     {"/help", "/help", "list commands and keybindings"},
     {"/copy", "/copy [N|code]", "copy reply, entry N, or code block"},
+    {"/image", "/image PATH", "attach an image to the next message"},
     {"/sessions", "/sessions", "list saved conversations"},
     {"/compact", "/compact", "summarize older turns to free context"},
     {"/theme", "/theme dark|light|auto", "switch color theme"},

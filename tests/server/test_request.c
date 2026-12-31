@@ -222,7 +222,7 @@ static void test_messages(void) {
         {"{'model':'m','max_tokens':1,'messages':[]}", "messages"},
         {"{'model':'m','max_tokens':1,'messages':[{'role':'tool','content':'x'}]}", "role"},
         {"{'model':'m','max_tokens':1,'messages':[{'role':'user'}]}", "content"},
-        {"{'model':'m','max_tokens':1,'messages':[{'role':'user','content':[{'type':'image'}]}]}", "not supported"},
+        {"{'model':'m','max_tokens':1,'messages':[{'role':'user','content':[{'type':'video'}]}]}", "not supported"},
         {"{'model':'m','max_tokens':1,'messages':[{'role':'user','content':[{'type':'text'}]}]}", "content"},
         {"{" M ",'system':5}", "system"},
         {"{" M ",'system':[{'type':'image'}]}", "system"},
@@ -355,7 +355,7 @@ static void test_message_tools(void) {
         {"{" M "," TOOLS ",'tool_choice':{'type':'auto','disable_parallel_tool_use':1}}", "disable_parallel_tool_use"},
         {"{" M ",'thinking':{'type':'enabled'}}", "budget_tokens"},
         {"{" M ",'thinking':{'type':'enabled','budget_tokens':'many'}}", "budget_tokens"},
-        {HEAD ",{'role':'user','content':[{'type':'image','source':{}}]}]}", "\"image\""},
+        {HEAD ",{'role':'user','content':[{'type':'image','source':{}}]}]}", "base64"},
         {HEAD ",{'role':'user','content':[{'type':'document','source':{}}]}]}", "\"document\""},
         {HEAD ",{'role':'user','content':[{'type':'tool_use','id':'t','name':'f','input':{}}]}]}", "\"tool_use\""},
         {HEAD ",{'role':'assistant','content':[{'type':'tool_result','tool_use_id':'t'}]}," U "]}", "\"tool_result\""},
@@ -566,6 +566,63 @@ static void test_large(void) {
     chat_request_free(r);
 }
 
+static void test_images(void) {
+    // 1x1-like dummy bytes: "abc" -> "YWJj", "abd" -> "YWJk" (same length, different SHA-256)
+    chat_request *r = parse("{'messages':[{'role':'user','content':["
+                         "{'type':'text','text':'hi '},"
+                         "{'type':'image_url','image_url':{'url':'data:image/png;base64,YWJj'}},"
+                         "{'type':'text','text':' bye'},"
+                         "{'type':'image_url','image_url':{'url':'data:image/jpeg;base64,YWJk'}}]}]}");
+    if (r) {
+        CHECK(!strcmp(r->engine.messages[0].content, "hi  bye"));
+        CHECK(r->engine.messages[0].n_images == 2);
+        const engine_image *i0 = &r->engine.messages[0].images[0];
+        const engine_image *i1 = &r->engine.messages[0].images[1];
+        CHECK(i0->n_bytes == 3 && !memcmp(i0->bytes, "abc", 3) && !strcmp(i0->media_type, "image/png") && i0->offset == 3);
+        CHECK(i1->n_bytes == 3 && !memcmp(i1->bytes, "abd", 3) && !strcmp(i1->media_type, "image/jpeg") && i1->offset == 7);
+        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+        CHECK(!strcmp(i0->sha256_hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        CHECK(strlen(i1->sha256_hex) == 64 && strcmp(i0->sha256_hex, i1->sha256_hex) != 0);
+        chat_request_free(r);
+    }
+    // image-only OpenAI user message
+    r = parse("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/webp;base64,YWJj'}}]}]}");
+    if (r) {
+        CHECK(r->engine.messages[0].content && !strcmp(r->engine.messages[0].content, ""));
+        CHECK(r->engine.messages[0].n_images == 1 && !strcmp(r->engine.messages[0].images[0].media_type, "image/webp"));
+        chat_request_free(r);
+    }
+    // Anthropic base64 image block
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':["
+            "{'type':'text','text':'look'},"
+            "{'type':'image','source':{'type':'base64','media_type':'image/gif','data':'YWJj'}},"
+            "{'type':'text','text':'now'}]}]}");
+    if (r) {
+        CHECK(!strcmp(r->engine.messages[0].content, "look\n\nnow"));
+        CHECK(r->engine.messages[0].n_images == 1);
+        const engine_image *im = &r->engine.messages[0].images[0];
+        CHECK(im->n_bytes == 3 && !memcmp(im->bytes, "abc", 3) && !strcmp(im->media_type, "image/gif"));
+        CHECK(im->offset == 4);
+        CHECK(!strcmp(im->sha256_hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        chat_request_free(r);
+    }
+    // refusals: remote URL, bad media type, invalid base64, bad padding, non-zero pad bits, non-user image
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'http://example.com/a.png'}}]}]}", "data URLs");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'https://example.com/a.png'}}]}]}", "data URLs");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/svg+xml;base64,YWJj'}}]}]}", "media type");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YWJ'}}]}]}", "base64");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YW$j'}}]}]}", "base64");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YWJ='}}]}]}", "padding");
+    BAD("{'messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,===='}}]}]}", "base64");
+    BAD("{'messages':[{'role':'assistant','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,YWJj'}}]}]}", "user messages");
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'url','url':'https://example.com/a.png'}}]}]}");
+    CHECK(!r && strstr(err, "base64"));
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/svg+xml','data':'YWJj'}}]}]}");
+    CHECK(!r && strstr(err, "media type"));
+    r = msg("{'model':'m','max_tokens':10,'messages':[{'role':'user','content':[{'type':'image','source':{'type':'base64','media_type':'image/bmp','data':'not!b64!'}}]}]}");
+    CHECK(!r && strstr(err, "base64"));
+}
+
 int main(void) {
     test_minimal();
     test_all_fields();
@@ -580,6 +637,7 @@ int main(void) {
     test_unknown_selector();
     test_counting();
     test_refused();
+    test_images();
     test_large();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

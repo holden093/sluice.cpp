@@ -96,6 +96,8 @@ typedef struct {
     const char *content, *reasoning; // reasoning: an assistant's thinking, or NULL (the message then renders as an answer given with thinking off)
     const chat_call *calls;
     size_t n_calls;
+    const size_t *image_offsets; // optional ascending byte offsets in content for images (NULL when n_images == 0)
+    size_t n_images;
 } chat_message;
 typedef struct {
     const chat_message *msgs;

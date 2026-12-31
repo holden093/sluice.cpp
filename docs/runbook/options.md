@@ -24,6 +24,9 @@ You can pass a `.sluice` v1 model path or a catalog name as a positional argumen
 | `--gpu` | on | Decode on the integrated GPU (default when built with SYCL). |
 | `--cpu` | off | Decode on the CPU only. |
 | `--ngram-table FILE` | auto-detected | Qwen4 only: read the standalone `BF16` n-gram table from `FILE`. |
+| `--mmproj FILE` | auto-detected | Vision projector GGUF file (enables multimodal image input). |
+| `--vision-device D` | `auto` | Vision encoder device: `auto`, `npu`, or `cpu`. |
+| `--vision-cache-dir DIR` | none | Optional directory for cached compiled vision graphs. |
 | `--steer FILE` | none | Load an activation steering vector (GGUF control vector or raw `SLVS` f32 file). |
 | `--steer-scale F` | `0` | Default steering strength (`-100` to `100`). Requests can override with `steer_scale`. |
 | `--steer-mode M` | `add` | Steering mode: `add` or `project`. |
@@ -71,6 +74,7 @@ You can pass a `.sluice` v1 model path or a catalog name as a positional argumen
 | `--config FILE` | `$SLUICE_CONFIG_FILE`, then `~/.config/sluice/config.json` | Read model defaults and auto-start settings from `FILE`. |
 | `--no-config` | off | Ignore `config.json`. |
 | `-m NAME`, `--model NAME` | `default_model` in `config.json` | Model name sent in requests, or catalog name / `.sluice` path when auto-starting (also accepted positionally). |
+| `--image FILE` | none | Attach an image file (JPEG, PNG, WebP, GIF, or BMP) to the first prompt (repeatable). |
 | `-P NAME`, `--preset NAME` | `non-thinking` in `--chat` mode | Preset name from `config.json` or the profile (forwarded to auto-started server). |
 | `-c N`, `--ctx-size N` | `config.json` / `32768` | Context size in tokens (forwarded to auto-started server). |
 | `-b N`, `--batch-size N` | `config.json` / `2048` | Prompt batch size in tokens (forwarded to auto-started server). |
@@ -131,7 +135,7 @@ You can pass a `.sluice` v1 model path or a catalog name as a positional argumen
 
 `sluice-cli` is a relative symlink to `sluice-agent` that runs in plain chat mode (`--chat`): no coding tools, no persona, no default system prompt, and the `non-thinking` preset by default. It connects to `--url`, a healthy `$XDG_RUNTIME_DIR/sluice/server.sock`, or auto-starts a private `sluice-server` from `config.json`.
 
-It accepts all shared connection, model, `config.json`, generation, memory, screen, compaction, and session options listed under [sluice-agent](#sluice-agent) above (including `-p`/`--once`, `-u`/`--url`, `--config`, `--no-config`, `-m`/`--model`, `-P`/`--preset`, `-c`, `-b`, `-t`, `--cpus`, `--no-pin`, `--cpu`, `--gpu`, `--cache-mib`, `--draft-max`, `--draft-model`, `--ngram-table`, `--temp`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--think`, `--effort`, `--lora`, `--steer*`, `--mem-target-gib`, `--idle-release`, `--idle-floor-mib`, `--grow-background`, `--preload-hot`, `--restore-points-mib`, `-n`, `-r`, `--mouse`, `--no-mouse`, `--main-screen`, `--theme`, `--ascii`, `--allow-remote`, `--compact-keep`, `--compact-at`, `--auto-compact-at`, `--context-tokens`, `--settings`, `--prompt`, `--timeout`, `-h`/`--help`, `-V`/`--version`).
+It accepts all shared connection, model, `config.json`, generation, memory, screen, compaction, and session options listed under [sluice-agent](#sluice-agent) above (including `-p`/`--once`, `-u`/`--url`, `--config`, `--no-config`, `-m`/`--model`, `--image`, `-P`/`--preset`, `-c`, `-b`, `-t`, `--cpus`, `--no-pin`, `--cpu`, `--gpu`, `--cache-mib`, `--draft-max`, `--draft-model`, `--ngram-table`, `--temp`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--think`, `--effort`, `--lora`, `--steer*`, `--mem-target-gib`, `--idle-release`, `--idle-floor-mib`, `--grow-background`, `--preload-hot`, `--restore-points-mib`, `-n`, `-r`, `--mouse`, `--no-mouse`, `--main-screen`, `--theme`, `--ascii`, `--allow-remote`, `--compact-keep`, `--compact-at`, `--auto-compact-at`, `--context-tokens`, `--settings`, `--prompt`, `--timeout`, `-h`/`--help`, `-V`/`--version`).
 
 Coding-agent-only options (`-C`/`--project`, `--task`, `--record`, `--task-time-limit`, `--tool-rounds`, `--command-timeout`, `--home-read`, `--approval-delay`, `--persona`) and server listen options (`--host`, `--port`, `--unix`, `--api-key-file`, `--allow-open-bind`, `--queue`) are not accepted by `sluice-cli`.
 

@@ -523,12 +523,16 @@ void chat_new_conversation(chat *ch) {
 // ---- the message-list entry (M2p-a): a whole conversation rendered as the CLI's turns would have rendered it, for the server's engine
 
 typedef struct { char *p; size_t n, cap; } rbuf;
+static void rb_add_n(rbuf *b, const char *s, size_t l) {
+    if (!s || !l) return;
+    if (b->n + l + 1 > b->cap) { b->cap = (b->n + l + 1) * 2; b->p = realloc(b->p, b->cap); if (!b->p) die("out of memory"); }
+    memcpy(b->p + b->n, s, l);
+    b->n += l;
+    b->p[b->n] = 0;
+}
 static void rb_add(rbuf *b, const char *s) {
     if (!s) return;
-    const size_t l = strlen(s);
-    if (b->n + l + 1 > b->cap) { b->cap = (b->n + l + 1) * 2; b->p = realloc(b->p, b->cap); if (!b->p) die("out of memory"); }
-    memcpy(b->p + b->n, s, l + 1);
-    b->n += l;
+    rb_add_n(b, s, strlen(s));
 }
 static char *rb_take(rbuf *b) { if (!b->p) rb_add(b, ""); return b->p; }
 
@@ -698,7 +702,32 @@ char *chat_render_messages(const settings *st, const chat_conversation *c, char 
         const chat_message *m = &c->msgs[i];
         if (!strcmp(m->role, "user")) {
             rb_add(&o, up);
-            rb_add(&o, m->content);
+            if (m->n_images && m->image_offsets) {
+                const char *vs = st->v[PK_VISION_START].str;
+                const char *ip = st->v[PK_IMAGE_PAD].str;
+                const char *ve = st->v[PK_VISION_END].str;
+                if (!vs || !ip || !ve) {
+                    snprintf(err, errsz, "the model's profile lacks chat.vision_start, chat.image_pad, or chat.vision_end");
+                    free(o.p);
+                    return NULL;
+                }
+                const char *content = m->content ? m->content : "";
+                const size_t clen = strlen(content);
+                size_t cur = 0;
+                for (size_t k = 0; k < m->n_images; k++) {
+                    size_t off = m->image_offsets[k];
+                    if (off > clen) off = clen;
+                    if (off < cur) off = cur;
+                    rb_add_n(&o, content + cur, off - cur);
+                    rb_add(&o, vs);
+                    rb_add(&o, ip);
+                    rb_add(&o, ve);
+                    cur = off;
+                }
+                rb_add_n(&o, content + cur, clen - cur);
+            } else {
+                rb_add(&o, m->content);
+            }
             rb_add(&o, us);
         } else if (!strcmp(m->role, "assistant")) {
             rb_add(&o, ap);

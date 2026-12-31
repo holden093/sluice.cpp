@@ -667,4 +667,6 @@ Forwarded engine and `config.json` flags (never server listen flags `--host`, `-
 
 `--config`, `--no-config`, `--preset`, `--ctx-size`, `--batch-size`, `--threads`, `--cpus`, `--no-pin`, `--cpu`, `--gpu`, `--cache-mib`, `--draft-max`, `--draft-model`, `--ngram-table`, `--temp`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--think`, `--effort`, `--lora`, `--steer`, `--steer-scale`, `--steer-mode`, `--steer-layers`, `--mem-target-gib`, `--idle-release`, `--idle-floor-mib`, `--grow-background`, `--preload-hot`, `--restore-points-mib`.
 
+Multimodal image input: repeatable `--image` (client-side base64 data URL attachment on the first prompt in `--once` and interactive mode) and the `/image PATH` slash command (attaches an image to the next user message; encoding runs server-side).
+
 Tests: `agent_autostart` (`tests/agent/test_autostart.py`), `m2_agent_autostart` (`tests/engine_real/test_agent_autostart.py`), `agent_cli` (`tests/agent/test_cli_mode.py`), `cli_runbook_flags` (`tests/check_doc_flags.py`).

@@ -41,6 +41,9 @@ static const char usage_text[] =
     "      --cpu                   decode on the CPU\n"
     "      --gpu                   decode on the GPU (the default, where the build has one)\n"
     "      --ngram-table FILE      Qwen4: the n-gram table file (auto-detected when omitted)\n"
+    "      --mmproj FILE           vision projector GGUF file (enables multimodal image input)\n"
+    "      --vision-device D       vision encoder device: auto, npu, or cpu (default auto)\n"
+    "      --vision-cache-dir DIR  optional directory for cached compiled vision graphs\n"
     "      --steer FILE            activation steering vector (GGUF control vector or raw SLVS f32)\n"
     "      --steer-scale F         default steering strength (default 0: strict no-op)\n"
     "      --steer-mode M          add or project (default add)\n"
@@ -186,6 +189,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(k, "-t") || !strcmp(k, "--threads")) opt.open.n_threads = (int)number(k, v, 1, INT_MAX);
         else if (!strcmp(k, "--cpus")) opt.open.cpus = v;
         else if (!strcmp(k, "--ngram-table")) opt.open.ngram_table = v;
+        else if (!strcmp(k, "--mmproj")) opt.open.mmproj_path = v;
+        else if (!strcmp(k, "--vision-device")) {
+            if (strcmp(v, "auto") && strcmp(v, "npu") && strcmp(v, "cpu"))
+                die("--vision-device takes auto, npu, or cpu, not '%s'", v);
+            opt.open.vision_device = v;
+        }
+        else if (!strcmp(k, "--vision-cache-dir")) opt.open.vision_cache_dir = v;
         else if (!strcmp(k, "--steer")) { opt.open.steer_path = v; opt.open.steer_given |= STEER_GIVEN_PATH; }
         else if (!strcmp(k, "--steer-scale")) {
             char *end;

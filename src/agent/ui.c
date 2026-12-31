@@ -100,6 +100,8 @@ typedef struct {
     size_t n_old;
     chat_message *talk;
     size_t n_talk, cap_talk;
+    chat_image *pending_images;
+    size_t n_pending_images;
     char model[200], thinking[32];
     int streaming, stop, quit, browsing, pasting, dirty;
     long thought, reply;  // entries of the reply that is arriving, or -1
@@ -1898,6 +1900,8 @@ static void greet(ui *u) {
 static void message_free(chat_message *m) {
     for (size_t k = 0; k < m->n_calls; k++) free(m->calls[k].id), free(m->calls[k].name), free(m->calls[k].arguments);
     free(m->calls);
+    for (size_t k = 0; k < m->n_images; k++) chat_image_free(&m->images[k]);
+    free(m->images);
     free(m->content);
     free(m->reasoning);
     free(m->tool_call_id);
@@ -2322,6 +2326,38 @@ static void send_message(ui *u) {
                 u->v.look.transparent = 1;
             } else
                 note(u, TONE_WARN, "/theme takes dark, light or auto");
+        } else if (!strncmp(u->input, "/image", 6) && (!u->input[6] || u->input[6] == ' ')) {
+            const char *arg = u->input + 6 + strspn(u->input + 6, " \t");
+            if (!*arg) {
+                note(u, TONE_WARN, "/image PATH attaches an image file to your next message");
+            } else {
+                char path_buf[4096], err_buf[512];
+                size_t alen = strlen(arg);
+                while (alen && (arg[alen - 1] == ' ' || arg[alen - 1] == '\t')) alen--;
+                if (alen >= 2 && ((arg[0] == '"' && arg[alen - 1] == '"') || (arg[0] == '\'' && arg[alen - 1] == '\''))) {
+                    arg++;
+                    alen -= 2;
+                }
+                if (alen >= sizeof path_buf) alen = sizeof path_buf - 1;
+                memcpy(path_buf, arg, alen);
+                path_buf[alen] = 0;
+                chat_image img = {0};
+                if (agent_image_load_file(path_buf, &img, err_buf, sizeof err_buf) != 0) {
+                    note(u, TONE_ERR, err_buf);
+                } else {
+                    chat_image *grown = realloc(u->pending_images, (u->n_pending_images + 1) * sizeof *grown);
+                    if (!grown) {
+                        chat_image_free(&img);
+                        note(u, TONE_ERR, "memory is short");
+                    } else {
+                        u->pending_images = grown;
+                        u->pending_images[u->n_pending_images++] = img;
+                        char line[512];
+                        snprintf(line, sizeof line, "attached image: %.350s (%zu pending for next message)", path_buf, u->n_pending_images);
+                        note(u, TONE_OK, line);
+                    }
+                }
+            }
         } else if (!u->cfg->chat_mode && !strcmp(u->input, "/output")) {
             show_output(u);
         } else if (!u->cfg->chat_mode && !strcmp(u->input, "/changes")) {
@@ -2338,17 +2374,39 @@ static void send_message(ui *u) {
             return;
         } else {
             note(u, TONE_WARN,
-                 u->cfg->chat_mode ? "unknown command (/help, /copy, /sessions, /compact, /theme, /quit)"
-                                   : "unknown command (/help, /copy, /undo, /changes, /sessions, /compact, /output, /theme, /quit)");
+                 u->cfg->chat_mode ? "unknown command (/help, /copy, /image, /sessions, /compact, /theme, /quit)"
+                                   : "unknown command (/help, /copy, /image, /undo, /changes, /sessions, /compact, /output, /theme, /quit)");
         }
         set_input(u, "");
         return;
     }
     send_notes(u);
-    if (!keep(u, "user", u->input, u->len)) return;
+    chat_message *um = keep(u, "user", u->input, u->len);
+    if (!um) return;
+    if (u->n_pending_images) {
+        um->images = u->pending_images;
+        um->n_images = u->n_pending_images;
+        u->pending_images = NULL;
+        u->n_pending_images = 0;
+    }
     save_pending(u);  // the notes about undone changes, and the message
     remember(u, u->input);
-    view_add(&u->v, ENTRY_USER, u->input, u->len);
+    if (um->n_images) {
+        char marker[512];
+        int mn = snprintf(marker, sizeof marker, "[attached %zu image%s] ", um->n_images, um->n_images == 1 ? "" : "s");
+        size_t total = (mn > 0 ? (size_t)mn : 0) + u->len;
+        char *shown = malloc(total + 1);
+        if (shown) {
+            if (mn > 0) memcpy(shown, marker, (size_t)mn);
+            memcpy(shown + (mn > 0 ? (size_t)mn : 0), u->input, u->len + 1);
+            view_add(&u->v, ENTRY_USER, shown, total);
+            free(shown);
+        } else {
+            view_add(&u->v, ENTRY_USER, u->input, u->len);
+        }
+    } else {
+        view_add(&u->v, ENTRY_USER, u->input, u->len);
+    }
     set_input(u, "");
     u->recall = -1;
     u->v.follow = 1;  // sending shows the end of the conversation
@@ -2905,6 +2963,25 @@ int ui_run(const ui_config *cfg) {
     }
 
     if (cfg->prompt_note) note(&u, TONE_WARN, cfg->prompt_note);
+    for (size_t k = 0; k < cfg->n_images; k++) {
+        chat_image img = {0};
+        char err_buf[512];
+        if (agent_image_load_file(cfg->images[k], &img, err_buf, sizeof err_buf) != 0) {
+            note(&u, TONE_ERR, err_buf);
+        } else {
+            chat_image *grown = realloc(u.pending_images, (u.n_pending_images + 1) * sizeof *grown);
+            if (!grown) {
+                chat_image_free(&img);
+                note(&u, TONE_ERR, "memory is short");
+            } else {
+                u.pending_images = grown;
+                u.pending_images[u.n_pending_images++] = img;
+                char line[512];
+                snprintf(line, sizeof line, "attached image: %.350s (%zu pending for next message)", cfg->images[k], u.n_pending_images);
+                note(&u, TONE_OK, line);
+            }
+        }
+    }
 
     if (!cfg->chat_mode) {
         if (!(u.tools = agent_tools_json())) note(&u, TONE_ERR, "Memory is short: no tools are offered.");
@@ -2989,6 +3066,8 @@ int ui_run(const ui_config *cfg) {
     }
     term_restore();
 
+    for (size_t i = 0; i < u.n_pending_images; i++) chat_image_free(&u.pending_images[i]);
+    free(u.pending_images);
     while (u.n_talk) message_free(&u.talk[--u.n_talk]);  // the file keeps all of it
     session_close(u.sess);
     for (size_t i = 0; i < u.n_old; i++) free(u.old[i].path);

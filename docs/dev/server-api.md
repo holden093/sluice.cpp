@@ -52,14 +52,14 @@ A request that arrives while the server is busy waits in a queue. The queue hold
 
 ### Limits of a prompt
 
-The prompt is also limited, per request, so that one huge request cannot use the memory of the machine or the time of the tokenizer (about 50 bytes of memory for every byte of prompt text while it is tokenized: 200 MB for the default 4 MiB, 400 MB for the body limit of 8 MiB).
+The prompt is also limited, per request, so that one huge request cannot use the memory of the machine or the time of the tokenizer (about 50 bytes of memory for every byte of prompt text while it is tokenized: 200 MB for the default 4 MiB; the HTTP body cap is 32 MiB to accommodate base64-encoded images).
 
 | Limit | Default | Checked | Refused with |
 |---|---|---|---|
 | The text of the prompt (messages, thinking, tool calls, tools, prefill), `max_prompt_bytes` | 4 MiB | when the request has been read, before anything is tokenized, also for `count_tokens` | 413 `too_large` (Anthropic API: `request_too_large`) |
 | The tokens of the prompt, `max_prompt_tokens` | off: the context limit of the model (on the GPU the smaller of `-c` and the GPU's reach, `context.limit`) | after the tokenization, also for `count_tokens` | with a limit given: 413 `too_large`; without: 400 `context_full` (the same error as a prompt that does not fit), before the engine starts a turn |
 
-The defaults are made so that a normal agent session is never refused: a context of 262,144 tokens holds about 1 MiB of text, and the byte limit is four times that and half the body limit (8 MiB); the token limit that applies without a setting is the context itself, which the model cannot read beyond anyway. The sluice-server program (E7) takes the two limits as options and as the config keys `max_prompt_bytes` and `max_prompt_tokens` (0 for the default); the test program of the core takes `--max-prompt-bytes` and `--max-prompt-tokens`. The refusal leaves the slot, the queue and the running turn as they were. The `message` says the size and the limit.
+The defaults are made so that a normal agent session is never refused: a context of 262,144 tokens holds about 1 MiB of text, and the byte limit is four times that (the HTTP body limit is 32 MiB to accommodate base64-encoded images); the token limit that applies without a setting is the context itself, which the model cannot read beyond anyway. The sluice-server program (E7) takes the two limits as options and as the config keys `max_prompt_bytes` and `max_prompt_tokens` (0 for the default); the test program of the core takes `--max-prompt-bytes` and `--max-prompt-tokens`. The refusal leaves the slot, the queue and the running turn as they were. The `message` says the size and the limit.
 
 ### Prompt reuse
 
@@ -462,7 +462,7 @@ This section is for the other requests: those of the Anthropic API have their ow
 | 404 | `not_found` | No such endpoint. |
 | 405 | `method_not_allowed` | The endpoint does not take this HTTP method. The `Allow` header lists the methods. |
 | 408 | `invalid_request` | The request took too long to arrive (limit: 30 s). |
-| 413 | `too_large` | The request body is larger than the limit (8 MiB), or the prompt is larger than `max_prompt_bytes` (before it is tokenized) or `max_prompt_tokens` (see Limits of a prompt). |
+| 413 | `too_large` | The request body is larger than the limit (32 MiB), or the prompt is larger than `max_prompt_bytes` (before it is tokenized) or `max_prompt_tokens` (see Limits of a prompt). |
 | 415 | `invalid_request` | On TCP, a `POST` without `Content-Type: application/json`. |
 | 421 | `invalid_request` | On TCP, the `Host` header names a host that the server does not answer for. |
 | 429 | `busy` | The queue is full (the requests that are still tokenized count), too many tokenizations of clients that left are in flight, there are too many connections (limit: 32), too many status streams, or too many requests waiting to be counted. See `Retry-After`. |

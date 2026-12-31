@@ -308,6 +308,9 @@ static char *describe(const engine_request *r) {
     if (r->set & ENG_SET_SEED) yyjson_mut_obj_add_sint(d, o, "seed", r->seed);
     if (r->prefill) yyjson_mut_obj_add_str(d, o, "prefill", r->prefill);
     if (r->one_tool_call) yyjson_mut_obj_add_bool(d, o, "one_tool_call", 1);
+    size_t total_images = 0;
+    for (size_t i = 0; i < r->n_messages; i++) total_images += r->messages[i].n_images;
+    if (total_images) yyjson_mut_obj_add_uint(d, o, "n_images", total_images);
     yyjson_mut_obj_add_sint(d, o, "max_tokens", r->max_tokens);
     yyjson_mut_val *stop = yyjson_mut_obj_add_arr(d, o, "stop");
     for (size_t i = 0; i < r->n_stop; i++) yyjson_mut_arr_add_str(d, stop, r->stop[i]);
@@ -451,6 +454,11 @@ static void render(const engine_request *r, tvec *v) {
             tv_add(v, T_THINK_CLOSE);
         }
         if (m->content) tv_str(v, m->content, strlen(m->content));
+        for (size_t k = 0; k < m->n_images; k++) {
+            tv_str(v, "<img:", 5);
+            tv_str(v, m->images[k].sha256_hex, strlen(m->images[k].sha256_hex));
+            tv_str(v, ">", 1);
+        }
         for (size_t k = 0; k < m->n_tool_calls; k++) {
             tv_add(v, T_CALL_OPEN);
             tv_str(v, m->tool_calls[k].name, strlen(m->tool_calls[k].name));

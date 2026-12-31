@@ -806,7 +806,7 @@ void srv_config_defaults(srv_config *cfg) {
         .host = "127.0.0.1",
         .port = 8080,
         .max_header_bytes = 16 * 1024,
-        .max_body_bytes = 8 * 1024 * 1024,
+        .max_body_bytes = 32 * 1024 * 1024,
         .max_output_bytes = 4 * 1024 * 1024,
         .max_connections = 32,
         .idle_timeout_ms = 60000,

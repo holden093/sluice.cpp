@@ -247,6 +247,11 @@ int session_log_message(session *s, const chat_message *m) {
     yyjson_mut_obj_add_str(d, o, "t", "msg");
     yyjson_mut_obj_add_str(d, o, "role", m->role);
     yyjson_mut_obj_add_str(d, o, "content", m->content ? m->content : "");
+    if (m->n_images && m->images) {
+        yyjson_mut_val *imgs = yyjson_mut_obj_add_arr(d, o, "images");
+        for (size_t k = 0; k < m->n_images; k++)
+            yyjson_mut_arr_add_str(d, imgs, m->images[k].label ? m->images[k].label : "image");
+    }
     if (m->reasoning) yyjson_mut_obj_add_str(d, o, "reasoning", m->reasoning);
     if (m->tool_call_id) yyjson_mut_obj_add_str(d, o, "tool_call_id", m->tool_call_id);
     if (m->n_calls) {

@@ -891,12 +891,63 @@ static void test_compact_size(void) {
     free(old);
 }
 
+static void test_images(const char *tmp_profile) {
+    settings st = {0};
+    // plain text emits content as string
+    chat_message plain = cm("user", "hello");
+    char *j = agent_chat_json(&st, "sluice", NULL, &plain, 1, NULL, 16);
+    if (CHECK(j)) {
+        yyjson_doc *d = yyjson_read(j, strlen(j), 0);
+        yyjson_val *c = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(yyjson_doc_get_root(d), "messages")), "content");
+        CHECK(yyjson_is_str(c) && !strcmp(yyjson_get_str(c), "hello"));
+        yyjson_doc_free(d);
+        free(j);
+    }
+    // create a minimal PNG-magic file next to tmp_profile
+    char path[600], bad_path[600], err[256];
+    snprintf(path, sizeof path, "%s.test_img.png", tmp_profile);
+    snprintf(bad_path, sizeof bad_path, "%s.test_img.xyz", tmp_profile);
+    const unsigned char png_bytes[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3};
+    FILE *f = fopen(path, "wb");
+    if (CHECK(f)) {
+        CHECK(fwrite(png_bytes, 1, sizeof png_bytes, f) == sizeof png_bytes);
+        fclose(f);
+    }
+    f = fopen(bad_path, "wb");
+    if (CHECK(f)) {
+        CHECK(fwrite("not an image", 1, 12, f) == 12);
+        fclose(f);
+    }
+    chat_image img = {0};
+    CHECK(agent_image_load_file(path, &img, err, sizeof err) == 0);
+    CHECK(img.data_url && !strncmp(img.data_url, "data:image/png;base64,", 22));
+    chat_message mm = {.role = "user", .content = "describe", .images = &img, .n_images = 1};
+    j = agent_chat_json(&st, "sluice", NULL, &mm, 1, NULL, 16);
+    if (CHECK(j)) {
+        yyjson_doc *d = yyjson_read(j, strlen(j), 0);
+        yyjson_val *c = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(yyjson_doc_get_root(d), "messages")), "content");
+        CHECK(yyjson_is_arr(c) && yyjson_arr_size(c) == 2);
+        yyjson_val *p0 = yyjson_arr_get(c, 0), *p1 = yyjson_arr_get(c, 1);
+        CHECK(yyjson_equals_str(yyjson_obj_get(p0, "type"), "text") && yyjson_equals_str(yyjson_obj_get(p0, "text"), "describe"));
+        CHECK(yyjson_equals_str(yyjson_obj_get(p1, "type"), "image_url"));
+        CHECK(yyjson_equals_str(yyjson_obj_get(yyjson_obj_get(p1, "image_url"), "url"), img.data_url));
+        yyjson_doc_free(d);
+        free(j);
+    }
+    chat_image_free(&img);
+    CHECK(agent_image_load_file(bad_path, &img, err, sizeof err) != 0);
+    CHECK(agent_image_load_file("/no/such/file.png", &img, err, sizeof err) != 0);
+    remove(path);
+    remove(bad_path);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     test_sse();
     test_addresses();
     test_urls();
     test_request(argv[1], argv[2]);
+    test_images(argv[2]);
     test_prompt(argv[1], argv[2]);
     test_session(argv[2]);
     test_history(argv[2]);

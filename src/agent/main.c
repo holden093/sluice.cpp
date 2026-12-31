@@ -50,6 +50,7 @@ static const char usage[] =
     "      --config FILE     config.json for auto-started server (default: $SLUICE_CONFIG_FILE, then ~/.config/sluice/config.json)\n"
     "      --no-config       ignore config.json when auto-starting\n"
     "  -m, --model NAME      model to ask for (or catalog name / .sluice path when auto-starting)\n"
+    "      --image FILE      attach an image file to the first prompt (repeatable)\n"
     "  -P, --preset NAME     preset for auto-started server\n"
     "  -c, --ctx-size N      context size in tokens (forwarded to auto-started server)\n"
     "  -b, --batch-size N    prompt batch size (forwarded)\n"
@@ -125,6 +126,7 @@ static const char cli_usage[] =
     "      --config FILE     config.json for model defaults and auto-start (default: $SLUICE_CONFIG_FILE, then ~/.config/sluice/config.json)\n"
     "      --no-config       ignore config.json\n"
     "  -m, --model NAME      model to ask for (or catalog name / .sluice path when auto-starting)\n"
+    "      --image FILE      attach an image file to the first prompt (repeatable)\n"
     "  -P, --preset NAME     preset name from config.json (default: non-thinking)\n"
     "  -c, --ctx-size N      context size in tokens (forwarded to auto-started server)\n"
     "  -b, --batch-size N    prompt batch size (forwarded)\n"
@@ -481,6 +483,8 @@ int main(int argc, char **argv) {
     int home_flag = 0;  // --home-read was given
     int model_flag = 0;
     const char *positional_model = NULL;
+    const char **images = NULL;
+    size_t n_images = 0;
     agent_engine_flags ef = {0};
     for (int i = 1; i < argc; i++) {
         const char *k = argv[i];
@@ -529,11 +533,19 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strcmp(k, "--lora")) {
-            if (++i == argc) { agent_engine_flags_free(&ef); return wrong("a value is missing after ", k); }
+            if (++i == argc) { free(images); agent_engine_flags_free(&ef); return wrong("a value is missing after ", k); }
             const char **nl = realloc(ef.lora, (ef.n_lora + 1) * sizeof *nl);
-            if (!nl) { agent_engine_flags_free(&ef); return wrong("memory is short", ""); }
+            if (!nl) { free(images); agent_engine_flags_free(&ef); return wrong("memory is short", ""); }
             ef.lora = nl;
             ef.lora[ef.n_lora++] = argv[i];
+            continue;
+        }
+        if (!strcmp(k, "--image")) {
+            if (++i == argc) { free(images); agent_engine_flags_free(&ef); return wrong("a value is missing after ", k); }
+            const char **ni = realloc(images, (n_images + 1) * sizeof *ni);
+            if (!ni) { free(images); agent_engine_flags_free(&ef); return wrong("memory is short", ""); }
+            images = ni;
+            images[n_images++] = argv[i];
             continue;
         }
         if (!strcmp(k, "--home-read")) {  // may be given more than once
@@ -762,7 +774,8 @@ int main(int argc, char **argv) {
     if (chat_mode && !ef.preset) ef.default_preset = "non-thinking";
     if (resume && prompt) { agent_engine_flags_free(&ef); return wrong("--resume goes with the chat screen, not with --once", ""); }
     if (task_arg && (prompt || resume)) { agent_engine_flags_free(&ef); return wrong("--task cannot go with --once or --resume", ""); }
-    if (task_arg && chat_mode) { agent_engine_flags_free(&ef); return wrong("--task cannot go with --chat", ""); }
+    if (task_arg && chat_mode) { free(images); agent_engine_flags_free(&ef); return wrong("--task cannot go with --chat", ""); }
+    if (task_arg && n_images) { free(images); agent_engine_flags_free(&ef); return wrong("--image cannot go with --task", ""); }
     if (!task_arg && (record || task_time || runner_approve)) { agent_engine_flags_free(&ef); return wrong("--record, --task-time-limit and the unattended approval go with --task", ""); }
     task_policy policy = TASK_NEVER;
     if (runner_approve) {
@@ -876,9 +889,31 @@ int main(int argc, char **argv) {
             return wrong(err, "");
         }
     } else if (prompt) {
-        const chat_message ask = {.role = "user", .content = (char *)prompt};  // only read
+        chat_image *loaded_imgs = n_images ? calloc(n_images, sizeof *loaded_imgs) : NULL;
+        if (n_images && !loaded_imgs) {
+            free(images);
+            free(system);
+            settings_free(&st);
+            agent_engine_flags_free(&ef);
+            return wrong("memory is short", "");
+        }
+        for (size_t k = 0; k < n_images; k++) {
+            if (agent_image_load_file(images[k], &loaded_imgs[k], err, sizeof err) != 0) {
+                for (size_t j = 0; j < k; j++) chat_image_free(&loaded_imgs[j]);
+                free(loaded_imgs);
+                free(images);
+                free(system);
+                settings_free(&st);
+                agent_engine_flags_free(&ef);
+                return wrong(err, "");
+            }
+        }
+        const chat_message ask = {.role = "user", .content = (char *)prompt, .images = loaded_imgs, .n_images = n_images};  // only read
         once_body = agent_chat_json(&st, model, system, &ask, 1, NULL, max_tokens);
+        for (size_t k = 0; k < n_images; k++) chat_image_free(&loaded_imgs[k]);
+        free(loaded_imgs);
         if (!once_body) {
+            free(images);
             free(system);
             settings_free(&st);
             agent_engine_flags_free(&ef);
@@ -981,14 +1016,18 @@ int main(int argc, char **argv) {
                                .session = sess,
                                .session_error = *session_error ? session_error : NULL,
                                .resume_id = *resume_id ? resume_id : NULL,
-                               .prompt_note = *prompt_note ? prompt_note : NULL};
+                               .prompt_note = *prompt_note ? prompt_note : NULL,
+                               .images = images,
+                               .n_images = n_images};
         const int rc = ui_run(&cfg);
         agent_server_stop(&srv);
         allowlist_free(rules);
+        free(images);
         settings_free(&st);
         free(system);
         return rc ? EXIT_SERVER : EXIT_DONE;
     }
+    free(images);
     settings_free(&st);
     free(system);
     if (ep.remote) fprintf(stderr, "[REMOTE %s:%d] The connection is not encrypted.\n", ep.host, ep.port);
