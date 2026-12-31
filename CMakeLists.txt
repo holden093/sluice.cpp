@@ -692,6 +692,12 @@ include(cmake/cpu_check.cmake)
 # Activation steering tests (cmake/steer.cmake).
 include(cmake/steer.cmake)
 
+# Optional Intel NPU 4 Phase 0 benchmark tool (cmake/npu.cmake). Off by default.
+option(SLUICE_NPU "Build optional Intel NPU 4 Phase 0 benchmark tool (tools/npu/npu_bench; requires SLUICE_SYCL=ON)" OFF)
+if(SLUICE_NPU)
+    include(cmake/npu.cmake)
+endif()
+
 # BLT B1: the device link only for the programs that run kernels, and the test link_classes (cmake/device_link.cmake). Last: it
 # reads every target defined above.
 include(cmake/device_link.cmake)
