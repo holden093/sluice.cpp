@@ -147,11 +147,6 @@ void dl_sha256_update(dl_sha256_ctx *ctx, const void *data, size_t len) {
 }
 
 void dl_sha256_final(dl_sha256_ctx *ctx, uint8_t digest[DL_SHA256_DIGEST_SIZE]) {
-    uint8_t pad[64];
-    for (size_t i = 0; i < 64u; i++) {
-        pad[i] = 0;
-    }
-
     ctx->buf[ctx->buf_len++] = 0x80u;
     if (ctx->buf_len > 56u) {
         while (ctx->buf_len < 64u) {
@@ -169,7 +164,6 @@ void dl_sha256_final(dl_sha256_ctx *ctx, uint8_t digest[DL_SHA256_DIGEST_SIZE]) 
     for (size_t i = 0; i < 8u; i++) {
         store_be32(digest + i * 4u, ctx->state[i]);
     }
-    (void)pad;
 }
 
 void dl_sha256_to_hex(const uint8_t digest[DL_SHA256_DIGEST_SIZE], char hex[DL_SHA256_HEX_SIZE]) {

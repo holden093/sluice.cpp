@@ -4,6 +4,7 @@
 //   - Raw SLVS v1 f32 format (24-byte LE header: magic "SLVS", u32 version=1, u32 n_layer, u32 n_embd, u32 site, u32 flags=0, then float[n_layer * n_embd])
 #include "steer.h"
 #include "gguf.h"
+#include "sha256.h"
 #include "util.h"
 
 #include <errno.h>
@@ -31,162 +32,11 @@ struct steer_vec {
     float *vecs;     // [n_layer][n_embd] F32 (inactive rows zeroed; PROJECT rows unit-normalized)
 };
 
-// ---- Self-contained FIPS 180-4 SHA-256 ----------------------------------------------------------------------------
-
-typedef struct {
-    uint32_t h[8];
-    uint64_t total;
-    uint8_t buf[64];
-    size_t used;
-} sha256_ctx;
-
-static uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
-
-static void sha256_init(sha256_ctx *c) {
-    c->h[0] = 0x6a09e667u;
-    c->h[1] = 0xbb67ae85u;
-    c->h[2] = 0x3c6ef372u;
-    c->h[3] = 0xa54ff53au;
-    c->h[4] = 0x510e527fu;
-    c->h[5] = 0x9b05688cu;
-    c->h[6] = 0x1f83d9abu;
-    c->h[7] = 0x5be0cd19u;
-    c->total = 0;
-    c->used = 0;
-}
-
-static void sha256_block(sha256_ctx *c, const uint8_t b[64]) {
-    static const uint32_t K[64] = {
-        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-    };
-    uint32_t w[64];
-    for (int i = 0; i < 16; i++) {
-        w[i] = ((uint32_t)b[i * 4] << 24) | ((uint32_t)b[i * 4 + 1] << 16) |
-               ((uint32_t)b[i * 4 + 2] << 8) | (uint32_t)b[i * 4 + 3];
-    }
-    for (int i = 16; i < 64; i++) {
-        const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = c->h[0], bb = c->h[1], cc = c->h[2], d = c->h[3];
-    uint32_t e = c->h[4], f = c->h[5], g = c->h[6], hh = c->h[7];
-    for (int i = 0; i < 64; i++) {
-        const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-        const uint32_t ch = (e & f) ^ ((~e) & g);
-        const uint32_t t1 = hh + S1 + ch + K[i] + w[i];
-        const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-        const uint32_t maj = (a & bb) ^ (a & cc) ^ (bb & cc);
-        const uint32_t t2 = S0 + maj;
-        hh = g;
-        g = f;
-        f = e;
-        e = d + t1;
-        d = cc;
-        cc = bb;
-        bb = a;
-        a = t1 + t2;
-    }
-    c->h[0] += a;
-    c->h[1] += bb;
-    c->h[2] += cc;
-    c->h[3] += d;
-    c->h[4] += e;
-    c->h[5] += f;
-    c->h[6] += g;
-    c->h[7] += hh;
-}
-
-static void sha256_update(sha256_ctx *c, const void *data, size_t len) {
-    const uint8_t *p = data;
-    c->total += len;
-    while (len > 0) {
-        const size_t take = (64 - c->used < len) ? (64 - c->used) : len;
-        memcpy(c->buf + c->used, p, take);
-        c->used += take;
-        p += take;
-        len -= take;
-        if (c->used == 64) {
-            sha256_block(c, c->buf);
-            c->used = 0;
-        }
-    }
-}
-
-static void sha256_final(sha256_ctx *c, uint8_t out[32]) {
-    const uint64_t bits = c->total * 8u;
-    const uint8_t pad = 0x80u;
-    const uint8_t zero = 0;
-    sha256_update(c, &pad, 1);
-    while (c->used != 56) sha256_update(c, &zero, 1);
-    uint8_t len_be[8];
-    for (int i = 0; i < 8; i++) len_be[i] = (uint8_t)(bits >> (56 - i * 8));
-    sha256_update(c, len_be, 8);
-    for (int i = 0; i < 8; i++) {
-        out[i * 4] = (uint8_t)(c->h[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(c->h[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(c->h[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)(c->h[i]);
-    }
-}
-
 void steer_sha256(const void *data, size_t len, uint8_t digest[32]) {
-    sha256_ctx c;
-    sha256_init(&c);
-    sha256_update(&c, data, len);
-    sha256_final(&c, digest);
-}
-
-static void to_hex(const uint8_t d[32], char out[65]) {
-    static const char H[] = "0123456789abcdef";
-    for (int i = 0; i < 32; i++) {
-        out[i * 2] = H[d[i] >> 4];
-        out[i * 2 + 1] = H[d[i] & 15];
-    }
-    out[64] = '\0';
-}
-
-// ---- Float conversion helpers -------------------------------------------------------------------------------------
-
-static float fp16_to_f32(uint16_t h) {
-    const uint32_t s = (uint32_t)(h >> 15) << 31;
-    const uint32_t e = (h >> 10) & 0x1fu;
-    const uint32_t m = h & 0x3ffu;
-    uint32_t u;
-    if (e == 0) {
-        if (m == 0) {
-            u = s;
-        } else {
-            uint32_t mm = m;
-            uint32_t ee = 127u - 15u + 1u;
-            while ((mm & 0x400u) == 0) {
-                mm <<= 1;
-                ee--;
-            }
-            u = s | (ee << 23) | ((mm & 0x3ffu) << 13);
-        }
-    } else if (e == 31) {
-        u = s | 0x7f800000u | (m << 13);
-    } else {
-        u = s | ((e + (127u - 15u)) << 23) | (m << 13);
-    }
-    float f;
-    memcpy(&f, &u, sizeof f);
-    return f;
-}
-
-static float bf16_to_f32(uint16_t b) {
-    const uint32_t u = (uint32_t)b << 16;
-    float f;
-    memcpy(&f, &u, sizeof f);
-    return f;
+    dl_sha256_ctx c;
+    dl_sha256_init(&c);
+    dl_sha256_update(&c, data, len);
+    dl_sha256_final(&c, digest);
 }
 
 // ---- Parsing helpers ----------------------------------------------------------------------------------------------
@@ -261,16 +111,6 @@ static int cur_u64(bcur *c, uint64_t *out) {
     return 1;
 }
 
-static int gguf_scalar_bytes(uint32_t t, size_t *out) {
-    switch (t) {
-        case 0: case 1: case 7: *out = 1; return 1;
-        case 2: case 3: *out = 2; return 1;
-        case 4: case 5: case 6: *out = 4; return 1;
-        case 10: case 11: case 12: *out = 8; return 1;
-        default: return 0;
-    }
-}
-
 static int cur_skip_gguf_val(bcur *c, uint32_t t, int depth) {
     if (depth > 8) return 0;
     if (t == 8) { // string
@@ -283,9 +123,9 @@ static int cur_skip_gguf_val(bcur *c, uint32_t t, int depth) {
         uint32_t et = 0;
         uint64_t n = 0;
         if (!cur_u32(c, &et) || !cur_u64(c, &n)) return 0;
-        size_t esz = 0;
-        if (gguf_scalar_bytes(et, &esz)) {
-            if (esz && n > (uint64_t)(c->end - c->p) / esz) return 0;
+        const size_t esz = gguf_scalar_size(et);
+        if (esz) {
+            if (n > (uint64_t)(c->end - c->p) / esz) return 0;
             const uint8_t *p = NULL;
             return cur_take(c, (size_t)n * esz, &p);
         }
@@ -294,9 +134,9 @@ static int cur_skip_gguf_val(bcur *c, uint32_t t, int depth) {
         }
         return 1;
     }
-    size_t sz = 0;
+    const size_t sz = gguf_scalar_size(t);
     const uint8_t *p = NULL;
-    return gguf_scalar_bytes(t, &sz) && cur_take(c, sz, &p);
+    return sz != 0 && cur_take(c, sz, &p);
 }
 
 static int parse_direction_layer(const char *name, int *out_layer) {
@@ -519,11 +359,11 @@ static int load_gguf_cv(const uint8_t *buf, size_t size, int n_layer, int n_embd
             } else if (t->type == T_F16) {
                 uint16_t h = 0;
                 memcpy(&h, src + (size_t)j * 2, 2);
-                v = fp16_to_f32(h);
+                v = gguf_f16_to_f32(h);
             } else {
                 uint16_t b = 0;
                 memcpy(&b, src + (size_t)j * 2, 2);
-                v = bf16_to_f32(b);
+                v = gguf_bf16_to_f32(b);
             }
             if (!isfinite(v)) {
                 if (err && errsz) snprintf(err, errsz, "GGUF control vector: non-finite value in direction.%d[%d]", t->layer, j);
@@ -590,7 +430,7 @@ steer_vec *steer_load(const char *path, int n_layer, int n_embd, int mode, int l
     sv->vecs = xcalloc((size_t)n_layer * (size_t)n_embd, sizeof(float));
 
     steer_sha256(buf, fsz, sv->file_sha256);
-    to_hex(sv->file_sha256, sv->file_sha256_hex);
+    dl_sha256_to_hex(sv->file_sha256, sv->file_sha256_hex);
 
     int rc = -1;
     if (!memcmp(buf, "GGUF", 4)) {
@@ -696,9 +536,9 @@ static void put_u32_le(uint8_t out[4], uint32_t v) {
 }
 
 static void steer_fp_digest(const steer_vec *sv, float scale, uint8_t digest[32]) {
-    sha256_ctx c;
-    sha256_init(&c);
-    sha256_update(&c, sv->file_sha256, 32);
+    dl_sha256_ctx c;
+    dl_sha256_init(&c);
+    dl_sha256_update(&c, sv->file_sha256, 32);
     // Canonicalize -0.0f to +0.0f (and scale == 0.0f already skipped by caller).
     float cs = (scale == 0.0f) ? 0.0f : scale;
     uint32_t sb = 0;
@@ -709,8 +549,8 @@ static void steer_fp_digest(const steer_vec *sv, float scale, uint8_t digest[32]
     put_u32_le(meta + 8, (uint32_t)sv->layer_first);
     put_u32_le(meta + 12, (uint32_t)sv->layer_last);
     put_u32_le(meta + 16, (uint32_t)sv->site);
-    sha256_update(&c, meta, sizeof meta);
-    sha256_final(&c, digest);
+    dl_sha256_update(&c, meta, sizeof meta);
+    dl_sha256_final(&c, digest);
 }
 
 void steer_fingerprint(const steer_vec *sv, float scale, char out_hex[65]) {
@@ -720,7 +560,7 @@ void steer_fingerprint(const steer_vec *sv, float scale, char out_hex[65]) {
     }
     uint8_t d[32];
     steer_fp_digest(sv, scale, d);
-    to_hex(d, out_hex);
+    dl_sha256_to_hex(d, out_hex);
 }
 
 uint64_t steer_fingerprint_u64(const steer_vec *sv, float scale) {

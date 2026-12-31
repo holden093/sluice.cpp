@@ -1,12 +1,55 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 // Tensor types supported by sluice (GGUF accepts F32/F16/BF16; .sluice v1 adds XE2_*).
 enum {
     T_F32 = 0, T_F16 = 1, T_BF16 = 30,
     T_XE2_Q8 = 101, T_XE2_Q4 = 102, T_XE2_Q3 = 103, T_XE2_Q2 = 104,
 };
+
+// Byte size of a GGUF scalar metadata type (0..12); returns 0 for invalid or non-scalar (string/array) types.
+static inline size_t gguf_scalar_size(uint32_t t) {
+    static const uint8_t sz[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+    return t <= 12 ? sz[t] : 0;
+}
+
+// Software IEEE-754 F16 -> F32 conversion (preserves sNaN payload bits: 0x7f800000u | (m << 13)).
+static inline float gguf_f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h >> 15) << 31;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x3ffu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x3ffu;
+            bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+// BF16 -> F32 conversion.
+static inline float gguf_bf16_to_f32(uint16_t b) {
+    const uint32_t bits = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
 
 static inline int gguf_is_xe2(uint32_t t) { return t >= T_XE2_Q8 && t <= T_XE2_Q2; }
 static inline uint64_t xe2_align_up(uint64_t x, uint64_t a) { return (x + a - 1) & ~(a - 1); }

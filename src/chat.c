@@ -536,10 +536,6 @@ static void rb_add(rbuf *b, const char *s) {
 }
 static char *rb_take(rbuf *b) { if (!b->p) rb_add(b, ""); return b->p; }
 
-static int tool_is_json(const settings *st) {
-    return st->v[PK_TOOL_FORMAT].str && !strcmp(st->v[PK_TOOL_FORMAT].str, "json");
-}
-
 static void rb_json_str(rbuf *b, const char *s) {
     rb_add(b, "\"");
     for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {

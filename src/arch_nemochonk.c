@@ -8,16 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint64_t kv_elem(const gguf_kv *kv, uint64_t i) {
-    const uint8_t *p = kv->data;
-    switch (kv->el_type) {
-        case 4: case 5: { uint32_t v; memcpy(&v, p + 4 * i, 4); return v; }
-        case 10: case 11: { uint64_t v; memcpy(&v, p + 8 * i, 8); return v; }
-        case 7: case 0: case 1: return p[i];
-    }
-    return 0;
-}
-
 static int read_u32_arr_or_scalar(const gguf *g, const arch_desc *d, const char *suffix, int *out, int n_block, int req) {
     char k[96];
     const gguf_kv *kv = gguf_find_kv(g, arch_key(d, k, sizeof k, suffix));
@@ -27,7 +17,7 @@ static int read_u32_arr_or_scalar(const gguf *g, const arch_desc *d, const char 
     }
     if (kv->type == 9) {
         if (kv->n < (uint64_t)n_block) die("%s has %llu entries for %d blocks", k, (unsigned long long)kv->n, n_block);
-        for (int i = 0; i < n_block; i++) out[i] = (int)kv_elem(kv, (uint64_t)i);
+        for (int i = 0; i < n_block; i++) out[i] = (int)arch_kv_elem(kv, (uint64_t)i);
         return n_block;
     }
     const int v = (int)gguf_u32(g, k);
@@ -215,19 +205,6 @@ typedef struct {
     uint64_t bytes_resident, bytes_experts, bytes_embd, bytes_mtp;
 } nc_ck;
 
-static const char *nc_type_name(uint32_t t) {
-    switch (t) {
-        case T_F32: return "F32";
-        case T_F16: return "F16";
-        case T_BF16: return "BF16";
-        case T_XE2_Q8: return "XE2_Q8";
-        case T_XE2_Q4: return "XE2_Q4";
-        case T_XE2_Q3: return "XE2_Q3";
-        case T_XE2_Q2: return "XE2_Q2";
-        default: return "an unknown type";
-    }
-}
-
 static int nc_type_ok(uint32_t t, const uint32_t *allowed) {
     for (; *allowed != 0xffffffffu; allowed++)
         if (*allowed == t) return 1;
@@ -257,7 +234,7 @@ static int nc_want(nc_ck *c, const char *name, int nd, int64_t a, int64_t b, int
         }
     }
     if (!nc_type_ok(t->type, types)) {
-        snprintf(c->err, c->errsz, "tensor %s has weight type %s (%u), which nemochonk does not use there", name, nc_type_name(t->type), t->type);
+        snprintf(c->err, c->errsz, "tensor %s has weight type %s (%u), which nemochonk does not use there", name, arch_type_name(t->type), t->type);
         return 0;
     }
     if (t->size == 0) {

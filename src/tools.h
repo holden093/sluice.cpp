@@ -38,6 +38,7 @@ typedef enum { TOOLS_OFF, TOOLS_ASK, TOOLS_AUTO } tools_mode;
 void tools_configure(tools_mode mode, const char *root, int max_calls); // root NULL: the working directory; max_calls < 1: the default (8)
 const char *tools_root(void);      // the resolved root, "" when the directory cannot be resolved
 int tools_max_calls(void);
+int tool_is_json(const settings *st); // 1 when the profile selects JSON tool-call formatting (tool.format = json)
 int tools_active(const settings *st); // mode is not off and the profile supports tools (tool.supported = on and every tool.* key present)
 
 // The text that follows the system prefix of the first turn: tool.system_head, one tool.item_prefix + JSON per tool, tool.system_tail. malloc'd; NULL when tools are not active.

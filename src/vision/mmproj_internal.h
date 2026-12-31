@@ -1,4 +1,5 @@
 #pragma once
+#include "gguf.h"
 #include "mmproj.h"
 #include "pool.h"
 
@@ -100,10 +101,7 @@ struct mmproj {
 };
 
 static inline float mmproj_bf16_to_f32(uint16_t b) {
-    uint32_t u = (uint32_t)b << 16;
-    float f;
-    memcpy(&f, &u, sizeof(f));
-    return f;
+    return gguf_bf16_to_f32(b);
 }
 
 static inline uint16_t mmproj_f32_to_f16(float f) {
@@ -135,27 +133,7 @@ static inline uint16_t mmproj_f32_to_f16(float f) {
 }
 
 static inline float mmproj_f16_to_f32(uint16_t h) {
-    const uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
-    uint32_t exp = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x3FFu;
-    uint32_t f = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            f = sign;
-        } else {
-            exp = 1;
-            while ((mant & 0x400u) == 0) { mant <<= 1; exp--; }
-            mant &= 0x3FFu;
-            f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        f = sign | 0x7F800000u | (mant << 13);
-    } else {
-        f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    memcpy(&out, &f, 4);
-    return out;
+    return gguf_f16_to_f32(h);
 }
 
 static inline float mmproj_gelu_f32(float x) {

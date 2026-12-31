@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 // Hyperparameters, as read from the GGUF.
 typedef struct {
@@ -160,6 +161,31 @@ int arch_schedule(const arch_desc *d, const arch_params *p, int n_layer, arch_st
 
 // A tensor's name, as the descriptor resolves it.
 char *arch_tensor_name(const arch_desc *d, char *buf, size_t cap, int il, arch_tensor t);
+
+// Reads integer element i from a GGUF array kv (u8/i8/bool/u32/i32/u64/i64).
+static inline uint64_t arch_kv_elem(const gguf_kv *kv, uint64_t i) {
+    const uint8_t *p = kv->data;
+    switch (kv->el_type) {
+        case 4: case 5: { uint32_t v; memcpy(&v, p + 4 * i, 4); return v; }
+        case 10: case 11: { uint64_t v; memcpy(&v, p + 8 * i, 8); return v; }
+        case 7: case 0: case 1: return p[i];
+    }
+    return 0;
+}
+
+// Human-readable name of a GGML/.sluice tensor type for diagnostics.
+static inline const char *arch_type_name(uint32_t t) {
+    switch (t) {
+        case T_F32: return "F32";
+        case T_F16: return "F16";
+        case T_BF16: return "BF16";
+        case T_XE2_Q8: return "XE2_Q8";
+        case T_XE2_Q4: return "XE2_Q4";
+        case T_XE2_Q3: return "XE2_Q3";
+        case T_XE2_Q2: return "XE2_Q2";
+        default: return "an unknown type";
+    }
+}
 
 extern const arch_desc arch_qwen4exp;
 extern const arch_desc arch_nemochonk;

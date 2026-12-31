@@ -42,26 +42,6 @@ static void emit(splitter *s, int start, int end) {
     s->emit(s->ud, s->text + s->bytes[start], s->bytes[end] - s->bytes[start]);
 }
 
-// Strict UTF-8 sequence length matching pretok_qwen4 / llama.cpp unicode_cpt_from_utf8 (surrogates accepted).
-static size_t valid_len(const uint8_t *u, size_t n) {
-    if (u[0] < 0x80) return 1;
-    if (!(u[0] & 0x40)) return 0;
-    if (!(u[0] & 0x20)) {
-        if (n < 2 || (u[1] & 0xC0) != 0x80) return 0;
-        return (((u[0] & 0x1Fu) << 6) | (u[1] & 0x3Fu)) < 0x80 ? 0 : 2;
-    }
-    if (!(u[0] & 0x10)) {
-        if (n < 3 || (u[1] & 0xC0) != 0x80 || (u[2] & 0xC0) != 0x80) return 0;
-        return (((u[0] & 0x0Fu) << 12) | ((u[1] & 0x3Fu) << 6) | (u[2] & 0x3Fu)) < 0x800 ? 0 : 3;
-    }
-    if (!(u[0] & 0x08)) {
-        if (n < 4 || (u[1] & 0xC0) != 0x80 || (u[2] & 0xC0) != 0x80 || (u[3] & 0xC0) != 0x80) return 0;
-        const uint32_t cp = ((u[0] & 0x07u) << 18) | ((u[1] & 0x3Fu) << 12) | ((u[2] & 0x3Fu) << 6) | (u[3] & 0x3Fu);
-        return cp < 0x10000 || cp > 0x10FFFF ? 0 : 4;
-    }
-    return 0;
-}
-
 // Match [upper]* [lower]+ with greedy backtracking.
 static int match_ul(const splitter *s, int start) {
     int u = start;
@@ -168,7 +148,7 @@ static void split_run(const char *text, size_t len, pretok_emit_fn on_word, void
     uint8_t *clean = xmalloc(len * 3 + 1);
     size_t w = 0;
     for (size_t i = 0; i < len;) {
-        const size_t k = valid_len((const uint8_t *)text + i, len - i);
+        const size_t k = pretok_valid_len((const uint8_t *)text + i, len - i);
         if (k == 0) {
             clean[w++] = 0xEF;
             clean[w++] = 0xBF;

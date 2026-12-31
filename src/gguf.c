@@ -41,9 +41,9 @@ static char *rd_str(cursor *c) {
 }
 
 static size_t scalar_size(uint32_t t) {
-    static const uint8_t sz[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
-    if (t > 12 || sz[t] == 0) die("bad GGUF scalar type %u", t);
-    return sz[t];
+    const size_t n = gguf_scalar_size(t);
+    if (n == 0) die("bad GGUF scalar type %u", t);
+    return n;
 }
 
 // Strings hold 11 MiB of tokenizer data. Read generously, then trim.

@@ -122,12 +122,6 @@ static int rd_str_alloc(rd_cur *c, char **out) {
     return 0;
 }
 
-static size_t mp_scalar_size(uint32_t t) {
-    static const uint8_t sz[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
-    if (t > 12) return 0;
-    return sz[t];
-}
-
 static size_t mp_elem_bytes(uint32_t type) {
     if (type == MMPROJ_GGUF_F32) return 4;
     if (type == MMPROJ_GGUF_BF16) return 2;
@@ -265,7 +259,7 @@ static int mp_gguf_parse_fd(int fd, uint64_t file_size, mp_gguf *g, char *err, s
                     c.p += (size_t)len;
                 }
             } else {
-                size_t es = mp_scalar_size(kv->el_type);
+                size_t es = gguf_scalar_size(kv->el_type);
                 if (es == 0 || kv->n > (uint64_t)(c.end - c.p) / es) {
                     mmproj_set_err(err, errsz, "invalid GGUF array kv '%s' (el_type=%u, n=%llu)",
                                    kv->key, kv->el_type, (unsigned long long)kv->n);
@@ -275,7 +269,7 @@ static int mp_gguf_parse_fd(int fd, uint64_t file_size, mp_gguf *g, char *err, s
                 c.p += es * (size_t)kv->n;
             }
         } else {
-            size_t es = mp_scalar_size(kv->type);
+            size_t es = gguf_scalar_size(kv->type);
             if (es == 0 || !rd_need(&c, es)) {
                 mmproj_set_err(err, errsz, "invalid GGUF scalar kv '%s' (type=%u)", kv->key, kv->type);
                 mp_gguf_free(g);

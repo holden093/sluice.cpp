@@ -9,16 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint64_t kv_elem(const gguf_kv *kv, uint64_t i) {
-    const uint8_t *p = kv->data;
-    switch (kv->el_type) {
-        case 4: case 5: { uint32_t v; memcpy(&v, p + 4 * i, 4); return v; }
-        case 10: case 11: { uint64_t v; memcpy(&v, p + 8 * i, 8); return v; }
-        case 7: case 0: case 1: return p[i];
-    }
-    return 0;
-}
-
 // An array key into out[0..max); returns the number of elements read (0 when the key is absent).
 static int read_arr(const gguf *g, const arch_desc *d, const char *suffix, uint64_t *out, int max) {
     char k[96];
@@ -26,7 +16,7 @@ static int read_arr(const gguf *g, const arch_desc *d, const char *suffix, uint6
     if (!kv) return 0;
     if (kv->type != 9) die("%s is not an array", k);
     const int n = kv->n < (uint64_t)max ? (int)kv->n : max;
-    for (int i = 0; i < n; i++) out[i] = kv_elem(kv, (uint64_t)i);
+    for (int i = 0; i < n; i++) out[i] = arch_kv_elem(kv, (uint64_t)i);
     return n;
 }
 
@@ -154,20 +144,6 @@ typedef struct {
     int in_mtp;
 } ck;
 
-// The name of a GGML type for a message; the number alone for a type this file does not name.
-static const char *type_name(uint32_t t) {
-    switch (t) {
-        case T_F32: return "F32";
-        case T_F16: return "F16";
-        case T_BF16: return "BF16";
-        case T_XE2_Q8: return "XE2_Q8";
-        case T_XE2_Q4: return "XE2_Q4";
-        case T_XE2_Q3: return "XE2_Q3";
-        case T_XE2_Q2: return "XE2_Q2";
-        default: return "an unknown type";
-    }
-}
-
 static int type_ok(uint32_t t, const uint32_t *allowed) {
     for (; *allowed != 0xffffffffu; allowed++)
         if (*allowed == t) return 1;
@@ -200,7 +176,7 @@ static int want(ck *c, const char *name, int nd, int64_t a, int64_t b, int64_t e
             return 0;
         }
     }
-    if (!type_ok(t->type, types) && types[0] != 0xffffffffu) { snprintf(c->err, c->errsz, "tensor %s has weight type %s (%u), which this model does not use there: the file is not supported (the supported files are listed in docs/models/supported-files.md)", name, type_name(t->type), t->type); return 0; }
+    if (!type_ok(t->type, types) && types[0] != 0xffffffffu) { snprintf(c->err, c->errsz, "tensor %s has weight type %s (%u), which this model does not use there: the file is not supported (the supported files are listed in docs/models/supported-files.md)", name, arch_type_name(t->type), t->type); return 0; }
     if (t->size == 0) { snprintf(c->err, c->errsz, "tensor %s has a type the loader cannot size (%u)", name, t->type); return 0; }
     c->n_seen++;
     if (c->in_mtp) c->bytes_mtp += t->size;
@@ -239,7 +215,7 @@ static int check(const arch_desc *d, const gguf *g, const arch_params *p, char *
         if (!tb || strcmp(gguf_part_path(g, tb->part), g->table))
             snprintf(err, errsz, "the n-gram table %s does not match the model %s: it has no tensor %s", g->table, model_path, name);
         else if (tb->type != T_BF16)
-            snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows are type %s, not BF16", g->table, model_path, type_name(tb->type));
+            snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows are type %s, not BF16", g->table, model_path, arch_type_name(tb->type));
         else if (tb->ne[0] != p->q4.ple_row)
             snprintf(err, errsz, "the n-gram table %s does not match the model %s: its rows have %lld values, the model's %d", g->table, model_path, (long long)tb->ne[0], p->q4.ple_row);
         else if ((uint64_t)tb->ne[1] < rows || (uint64_t)tb->ne[1] > padded)

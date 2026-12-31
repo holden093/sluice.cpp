@@ -73,7 +73,7 @@ const char *tools_root(void) {
 }
 int tools_max_calls(void) { return g_max_calls; }
 
-static int tool_is_json(const settings *st) {
+int tool_is_json(const settings *st) {
     return st->v[PK_TOOL_FORMAT].str && !strcmp(st->v[PK_TOOL_FORMAT].str, "json");
 }
 
