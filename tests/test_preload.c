@@ -20,10 +20,12 @@
 
 static cfg config(void) { return (cfg){.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .vocab = 64, .D = 64, .F = 32, .Fs = 32}; }
 
-static model *load(const char *path) {
+static model *load(const char *path, gguf **gp) {
     gguf *g = gguf_open(path);
     model_params p = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)64 << 20, .n_threads = 2};
-    return model_load(path, g, &p);
+    model *m = model_load(path, g, &p);
+    if (gp) *gp = g;
+    return m;
 }
 
 typedef struct { int il, e, count; } hot;
@@ -54,7 +56,8 @@ static void tick_step(void *ctx) { (void)ctx; tick_calls_step++; model_preload_s
 
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--decode-child")) { // a step inside a decode must die with the message
-        g_m = load(argv[2]);
+        gguf *gm = NULL;
+        g_m = load(argv[2], &gm);
         char err[PATH_MAX + 256]; // the messages carry the list's path
         assert(!model_hot_list_load(g_m, argv[3], err, sizeof err));
         model_preload_start(g_m);
@@ -62,6 +65,9 @@ int main(int argc, char **argv) {
         const int tok[2] = {3, 9};
         float *lg = xaligned((size_t)model_n_vocab(g_m) * 4);
         model_decode(g_m, tok, 2, lg);
+        free(lg);
+        model_free(g_m);
+        gguf_close(gm);
         return 0;
     }
     if (argc != 2) die("usage: test_preload WORKDIR");
@@ -76,7 +82,8 @@ int main(int argc, char **argv) {
 
     // the list is checked against the model: dimensions, an empty or missing list
     write_list(bad, "# layers 40 experts 256\n");
-    model *m = load(path);
+    gguf *gm = NULL;
+    model *m = load(path, &gm);
     assert(model_hot_list_load(m, bad, err, sizeof err) == -1 && strstr(err, "another layer or expert count"));
     assert(model_hot_list_load(m, "/nonexistent/list", err, sizeof err) == -1);
     FILE *f = fopen(bad, "w");
@@ -105,10 +112,11 @@ int main(int argc, char **argv) {
     assert(!resident(m, 3, 0) && "a lower count is not (this acquire loads it: asked last)");
     assert(model_preload_step(m, 2) == 0 && "done stays done");
     model_free(m);
+    gguf_close(gm);
     puts("preload: the highest counts load first into free slots only, in chunks, nothing is evicted");
 
     // a prompt that came first keeps its experts: the preload takes the slots that are free
-    m = load(path);
+    m = load(path, &gm);
     model_set_cache_budget(m, 10 * sl);
     float *lg = xaligned((size_t)model_n_vocab(m) * 4);
     const int tok[6] = {3, 9, 27, 14, 5, 40};
@@ -122,24 +130,26 @@ int main(int argc, char **argv) {
     assert(after.used_bytes <= 10 * sl && after.evictions == before.evictions && "the preload fills free slots, it evicts nothing");
     assert(model_preload_loaded(m) <= 10 * sl - before.used_bytes);
     model_free(m);
+    gguf_close(gm);
     puts("preload: after a prompt only the free slots are filled");
 
     // a prompt that comes while the preload is going (the plan is made, a chunk is done): the experts it loads take free slots, the rest of the preload evicts nothing
-    m = load(path);
+    m = load(path, &gm);
     model_set_cache_budget(m, 10 * sl);
     assert(model_hot_list_load(m, list, err, sizeof err) == 0);
     model_preload_start(m);
     assert(model_preload_step(m, 2) == 1);
-    lg = xaligned((size_t)model_n_vocab(m) * 4);
     model_decode(m, tok, 6, lg);
     const expert_stats mid = model_expert_stats(m);
     while (model_preload_step(m, 3)) {}
     assert(model_expert_stats(m).evictions == mid.evictions && model_expert_stats(m).used_bytes <= 10 * sl && "a prompt in the middle of the preload: nothing is evicted by it");
+    free(lg);
     model_free(m);
+    gguf_close(gm);
     puts("preload: a prompt in the middle of the preload keeps its experts");
 
     // an idle release during the preload ends it: what was loaded is given back with the cache, the regrow does not run the preload again
-    m = load(path);
+    m = load(path, &gm);
     model_set_cache_budget(m, 10 * sl);
     assert(model_hot_list_load(m, list, err, sizeof err) == 0);
     model_preload_start(m);
@@ -153,6 +163,7 @@ int main(int argc, char **argv) {
     assert(model_preload_step(m, 2) == 0 && model_preload_step(m, 2) == 0 && "the regrow does not run the preload again");
     assert(model_preload_loaded(m) == loaded_before && model_expert_stats(m).used_bytes == regrown.used_bytes && model_expert_stats(m).misses == regrown.misses && "nothing was loaded again");
     model_free(m);
+    gguf_close(gm);
     puts("preload: an idle release ends the preload and the regrow does not run it again");
 
     // with the governor: scripted readings (calm for 3 s, then pressure), every tick's budget applied as the interactive run does; the preload fills only free slots under the
@@ -163,7 +174,7 @@ int main(int argc, char **argv) {
     fputs("0 8192 0\n3 1024 0\n", sf);
     fclose(sf);
     setenv("SLUICE_TEST_GOV_SCRIPT", bad, 1);
-    m = load(path);
+    m = load(path, &gm);
     model_set_cache_budget(m, 24 * sl);
     assert(model_hot_list_load(m, list, err, sizeof err) == 0);
     model_preload_start(m);
@@ -192,10 +203,11 @@ int main(int argc, char **argv) {
     assert(fin.used_bytes <= fin.pool_bytes && fin.used_bytes <= model_preload_loaded(m));
     unsetenv("SLUICE_TEST_GOV_SCRIPT");
     model_free(m);
+    gguf_close(gm);
     puts("preload: with the governor on the preload stays inside the budget it applies");
 
     // cancel: the chunk done stays, nothing more happens
-    m = load(path);
+    m = load(path, &gm);
     model_set_cache_budget(m, 10 * sl);
     assert(model_hot_list_load(m, list, err, sizeof err) == 0);
     model_preload_start(m);
@@ -203,6 +215,8 @@ int main(int argc, char **argv) {
     model_preload_cancel(m);
     assert(model_preload_step(m, 2) == 0 && model_preload_loaded(m) == 2 * sl);
     model_free(m);
+    gguf_close(gm);
+    free_ref(&c);
     puts("preload: a cancelled preload keeps what it loaded and stops");
 
     // a step inside a decode dies (a child: the GPU is not idle)

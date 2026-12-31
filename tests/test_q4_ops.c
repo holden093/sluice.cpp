@@ -92,6 +92,12 @@ static model *fake_model(int hc, int D, int R) {
     return m;
 }
 
+static void free_fake_model(model *m) {
+    if (m->pool) pool_destroy(m->pool);
+    if (m->arena) munmap(m->arena, m->arena_cap);
+    free(m);
+}
+
 static void test_mix(int n_inject, int hc, int D, int R, int n) {
     model *m = fake_model(hc, D, R);
     float *x = xmalloc(sizeof(float) * (size_t)n * (size_t)hc * (size_t)D);
@@ -111,6 +117,7 @@ static void test_mix(int n_inject, int hc, int D, int R, int n) {
     }
     printf("hc_mix n_inject %d: mixed within %.2e of %.2e\n", n_inject, d, mx);
     free(x); free(wn); free((void *)down.data); free((void *)up.data); free(mixed); free(inject); free(rm); free(ri);
+    free_fake_model(m);
 }
 
 static void test_combine(int hc, int D, int n) {
@@ -141,6 +148,7 @@ static void test_combine(int hc, int D, int n) {
         for (int i = 0; i < D; i++) CHECK(fabs(res[(size_t)s * (size_t)D + (size_t)i] - (res0[(size_t)s * (size_t)D + (size_t)i] + block[i])) <= 1e-6 * (1 + fabs(res0[(size_t)s * (size_t)D + (size_t)i])), "zero inject is a plain residual add (stream %d, i %d)", s, i);
     printf("hc_combine: within %.2e of %.2e\n", d, mx);
     free(res); free(res0); free(block); free(inject); free(ref);
+    free_fake_model(m);
 }
 
 static void test_split(void) {
@@ -158,6 +166,8 @@ static void test_split(void) {
         CHECK(!memcmp(ob + t * 8, full + t * 24 + 16, 8 * 4), "the second part of the split is the last rows (token %d)", t);
     }
     printf("split: ok\n");
+    free(x); free(full); free(oa); free(ob); free((void *)both.data);
+    free_fake_model(m);
 }
 
 // The Gated DeltaNet output norm against its formula in double precision, for both gates (qwen4exp: sigmoid(z), default: silu(z)): o = rms_norm(o) * w * gate(z) per head.
@@ -181,6 +191,8 @@ static void test_gated_norm(int sigmoid_gate) {
     double mx, d = max_abs_diff(o, ref, (size_t)n * V * S, &mx);
     CHECK(d <= 1e-5 * mx, "gated norm (%s gate): max difference %.3e, largest value %.3e", sigmoid_gate ? "sigmoid" : "silu", d, mx);
     printf("gated norm (%s gate): within %.2e of %.2e\n", sigmoid_gate ? "sigmoid" : "silu", d, mx);
+    free(o); free(z); free(w); free(ref);
+    free_fake_model(m);
 }
 
 int main(void) {

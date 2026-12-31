@@ -39,10 +39,12 @@ static void set_schedule(const int *physical, const int *kind, const int *slot, 
 }
 
 static int load_mtp; // model_params.mtp for load_with
-static model *load_with(const char *path, int use_test_arch) {
+static model *load_with(const char *path, int use_test_arch, gguf **gp) {
     gguf *g = gguf_open(path);
     model_params p = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)64 << 20, .n_threads = 2, .mtp = load_mtp, .arch_override = use_test_arch ? &test_arch : NULL};
-    return model_load(path, g, &p);
+    model *m = model_load(path, g, &p);
+    if (gp) *gp = g;
+    return m;
 }
 
 static float *decode_all(model *m, const int *tok, const int *batches, int nb) {
@@ -121,7 +123,8 @@ static void test_mtp(const char *dir) {
     c.mtp = 1;
     write_model(path, &c);
     load_mtp = 1;
-    model *m = load_with(path, 0);
+    gguf *g = NULL;
+    model *m = load_with(path, 0, &g);
     load_mtp = 0;
     const size_t cell = 2 * (size_t)c.HK * (size_t)c.Dh * 2 + (size_t)SG_IDX_D * 2;
     const size_t conv = (size_t)(KCONV - 1) * CHANNELS * 4, dn = (size_t)VHEADS * SSTATE * SSTATE * 4;
@@ -157,6 +160,7 @@ static void test_mtp(const char *dir) {
     puts("state: with the draft head loaded its KV is the last slot (in the cells) and its pending hidden state ends the checkpoint");
     model_state_free(st);
     model_free(m);
+    gguf_close(g);
     free(lg);
     free_ref(&c);
 }
@@ -166,7 +170,8 @@ static void test_layouts(const char *dir) {
     snprintf(path, sizeof path, "%s/state_a.gguf", dir);
     cfg c = mixed();
     write_model(path, &c);
-    model *m = load_with(path, 0);
+    gguf *gm = NULL, *gd = NULL;
+    model *m = load_with(path, 0, &gm);
 
     // 1. sizes
     const size_t conv = (size_t)(KCONV - 1) * CHANNELS * 4, dn = (size_t)VHEADS * SSTATE * SSTATE * 4;
@@ -236,7 +241,7 @@ static void test_layouts(const char *dir) {
     model_rollback(m, 2);
     char *rolled = malloc(nbytes + 4096), *direct = malloc(nbytes + 4096);
     reference_checkpoint(m, rolled);
-    model *d = load_with(path, 0);
+    model *d = load_with(path, 0, &gd);
     model_decode(d, tok, 7, lg);
     reference_checkpoint(d, direct);
     same_bytes("recurrent state after rolling back 2 of 3 kept tokens", rolled, direct, 2 * (conv + dn));
@@ -246,7 +251,9 @@ static void test_layouts(const char *dir) {
     same_bits("decode after a rollback", l1, l2, model_n_vocab(m));
     puts("state: save/load, cell write/read and rollback to the kept tokens restore the state exactly");
     model_free(m);
+    gguf_close(gm);
     model_free(d);
+    gguf_close(gd);
     free(ref); free(cell_got); free(cell_ref); free(after); free(rolled); free(direct);
     free(lg); free(l1); free(l2);
     free_ref(&c);
@@ -278,12 +285,13 @@ static void test_repeat(const char *dir, const char *what, int kind, const int *
     for (int i = 0; i < n; i++) tok[i] = (i * 11 + 1) % 64;
 
     const int phys_a[3] = {0, 1, 1}, kinds[3] = {ARCH_KIND_GDN, kind, kind}, own[3] = {0, 1, 2}, phys_b[3] = {0, 1, 2};
+    gguf *ga = NULL, *gb = NULL;
     set_schedule(phys_a, kinds, own, 3); // layer 0 once (PLE), layer 1 twice on slots 1 and 2
-    model *ma = load_with(pa, 1);
+    model *ma = load_with(pa, 1, &ga);
     assert(ma->n_slots == 3 && ma->slots[1].kind == kind && ma->slots[2].kind == kind);
     float *la = decode_all(ma, tok, batches, nb);
     set_schedule(phys_b, kinds, own, 3); // three layers
-    model *mb = load_with(pb, 1);
+    model *mb = load_with(pb, 1, &gb);
     float *lb = decode_all(mb, tok, batches, nb);
     same_bits(what, la, lb, model_n_vocab(ma));
     // the two visits keep their own state
@@ -292,7 +300,9 @@ static void test_repeat(const char *dir, const char *what, int kind, const int *
     for (int ic = 0; ic < ma->n_caches; ic++) assert(ec_readahead_dropped(ma->caches[ic]) == 0); // the revisit's acquires are in visit order
     printf("state: %s on slots of its own is bit-identical to two layers with its weights (%d batches)\n", what, nb);
     model_free(ma);
+    gguf_close(ga);
     model_free(mb);
+    gguf_close(gb);
     free(la);
     free(lb);
     free_ref(&a);
@@ -342,7 +352,8 @@ static void test_imrope_and_ext_emb(const char *dir) {
     snprintf(path, sizeof path, "%s/imrope_ext.gguf", dir);
     cfg c = mixed();
     write_model(path, &c);
-    model *m = load_with(path, 0);
+    gguf *g = NULL;
+    model *m = load_with(path, 0, &g);
     const int D = model_n_embd(m), V = model_n_vocab(m);
     const int prefix[3] = {1, 2, 3};
     const int img_tok = 40;
@@ -386,6 +397,7 @@ static void test_imrope_and_ext_emb(const char *dir) {
     free(lg_noext);
     free(emb);
     model_free(m);
+    gguf_close(g);
     free_ref(&c);
     printf("state: IMRoPE formula, ext_emb injection, and rope_pos save/load/rollback pass\n");
 }

@@ -27,10 +27,12 @@
 
 // ---- running the engine --------------------------------------------------------------------------------------------------------------------
 
-static model *load(const char *path, int gpu) {
+static model *load(const char *path, int gpu, gguf **gp) {
     gguf *g = gguf_open(path);
     model_params p = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)64 << 20, .n_threads = 2, .gpu = gpu};
-    return model_load(path, g, &p);
+    model *m = model_load(path, g, &p);
+    if (gp) *gp = g;
+    return m;
 }
 
 // Logits after decoding the tokens in batches of the given sizes, [vocab]
@@ -60,8 +62,9 @@ static void test_ratio(const char *dir, int H, int HK) {
     // a prompt of 48 tokens (three batches: the per-token scan path, scans past the first half of the 64-cell context), then single tokens (the split
     // scan path in A, the per-token path in B)
     const int batches[6] = {16, 16, 16, 1, 1, 1};
-    model *ma = load(pa, 0);
-    model *mb = load(pb, 0);
+    gguf *ga = NULL, *gb = NULL;
+    model *ma = load(pa, 0, &ga);
+    model *mb = load(pb, 0, &gb);
     float *la = run_logits(ma, tok, batches, 6);
     float *lb = run_logits(mb, tok, batches, 6);
     int nan = 0;
@@ -75,7 +78,9 @@ static void test_ratio(const char *dir, int H, int HK) {
     }
     printf("ratio %d query heads / %d KV head(s): bit-identical to %d KV heads with repeated weights\n", H, HK, H);
     model_free(ma);
+    gguf_close(ga);
     model_free(mb);
+    gguf_close(gb);
     free(la);
     free(lb);
     free_ref(&a);
@@ -96,6 +101,7 @@ static float rms_ref(int n, const double *x, const float *w, double eps, double 
 // With got_ids NULL it only tells whether the router separates the token's experts well enough (returns 1), without running the engine.
 static int check_token(const cfg *c, int used, int token, const int *got_ids, const float *got_logits, const char *what) {
     const int D = c->D, F = c->F, V = c->vocab, E = c->n_expert;
+    assert(D > 0);
     double *h = malloc((size_t)D * 8), *x = malloc((size_t)D * 8), *acc = malloc((size_t)D * 8), *pr = malloc((size_t)E * 8), *raw = malloc((size_t)E * 8), *hid = malloc((size_t)F * 8);
     for (int i = 0; i < D; i++) h[i] = c->emb[(size_t)token * (size_t)D + (size_t)i];
     rms_ref(D, h, c->post_norm, 1e-6, x); // attention, PLE, and HC projections are zero: sigmoid(0) = 0.5, inject = 2 * sigmoid(0) = 1.0
@@ -209,7 +215,8 @@ static void test_experts(const char *dir, int E, int used, int with_key, int sal
     }
     int got[16];
     float *lg = xaligned((size_t)c.vocab * 4);
-    model *m = load(path, 0);
+    gguf *g = NULL;
+    model *m = load(path, 0, &g);
     for (int t = 0; t < N; t++) { // one token at a time
         decode_ids(m, idsf, tok + t, 1, used, got, lg);
         check_token(&c, used, tok[t], got, lg, what);
@@ -219,6 +226,7 @@ static void test_experts(const char *dir, int E, int used, int with_key, int sal
     check_token(&c, used, tok[N - 1], got, lg, what);
     printf("%s: expert ids and logits equal the double-precision reference (%d single decodes and one batch of %d)\n", what, N, N);
     model_free(m);
+    gguf_close(g);
     free(lg);
     free_ref(&c);
 }
@@ -303,11 +311,17 @@ static void check_rot_refusal(const char *dir, int n_rot) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--cpu-child")) {
-        load(argv[2], 0);
+        gguf *g = NULL;
+        model *m = load(argv[2], 0, &g);
+        model_free(m);
+        gguf_close(g);
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "--gpu-child")) {
-        load(argv[2], 1);
+        gguf *g = NULL;
+        model *m = load(argv[2], 1, &g);
+        model_free(m);
+        gguf_close(g);
         return 0;
     }
     if (argc != 2) die("usage: test_counts WORKDIR");

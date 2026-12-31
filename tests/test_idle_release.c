@@ -19,10 +19,12 @@
 
 static cfg config(void) { return (cfg){.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .vocab = 64, .D = 64, .F = 32, .Fs = 32}; }
 
-static model *load(const char *path) {
+static model *load(const char *path, gguf **gp) {
     gguf *g = gguf_open(path);
     model_params p = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)64 << 20, .n_threads = 2};
-    return model_load(path, g, &p);
+    model *m = model_load(path, g, &p);
+    if (gp) *gp = g;
+    return m;
 }
 
 static size_t g_cap_bytes; // the stand-in for the governor: its budget at a regrow, and a count of the regrows it was told about
@@ -46,10 +48,14 @@ static int same(const float *a, const float *b, int n) { return !memcmp(a, b, (s
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--decode-child")) { // the test hook releases inside the decode: it must die with the message
-        model *m = load(argv[2]);
+        gguf *gm = NULL;
+        model *m = load(argv[2], &gm);
         const int tok[2] = {3, 9};
         float *lg = xaligned((size_t)model_n_vocab(m) * 4);
         model_decode(m, tok, 2, lg);
+        free(lg);
+        model_free(m);
+        gguf_close(gm);
         return 0;
     }
     if (argc != 2) die("usage: test_idle_release WORKDIR");
@@ -59,7 +65,8 @@ int main(int argc, char **argv) {
     cfg c = config();
     write_model(path, &c);
     const int tok[10] = {3, 9, 27, 14, 5, 40, 2, 31, 8, 19};
-    model *a = load(path), *b = load(path);
+    gguf *ga = NULL, *gb = NULL;
+    model *a = load(path, &ga), *b = load(path, &gb);
     float *la = xaligned((size_t)model_n_vocab(a) * 4), *lb = xaligned((size_t)model_n_vocab(a) * 4);
     model_decode(a, tok, 6, la);
     model_decode(b, tok, 6, lb);
@@ -106,7 +113,8 @@ int main(int argc, char **argv) {
     puts("idle release: a decode after a release regrows first, by itself, and gives the same logits");
 
     // a regrow that was begun and not awaited (a key, a command) does not stop a later release: the state follows the cache
-    model *c2 = load(path);
+    gguf *gc2 = NULL;
+    model *c2 = load(path, &gc2);
     model_decode(c2, tok, 6, la);
     assert(model_release_cache(c2, 0) != (size_t)-1 && model_cache_given_back(c2));
     model_regrow_start(c2);
@@ -119,10 +127,12 @@ int main(int argc, char **argv) {
     assert(!model_cache_released(c2) && model_expert_stats(c2).pool_bytes == 8 * (full.pool_bytes / 24));
     puts("idle release: a regrow begun and not awaited does not block the next release; a regrow capped at the governor's budget restores at most that many slots");
     model_free(c2);
+    gguf_close(gc2);
 
     // The rules of the governor with the release (E5.3). One cache of 24 slots; the governor's budget is in bytes.
     {
-        model *g = load(path);
+        gguf *gg = NULL;
+        model *g = load(path, &gg);
         model_decode(g, tok, 6, la);
         const size_t sl = full.pool_bytes / 24;
         // (b) the governor's smallest budget is one layer's experts (ec_set_slots' minimum): a budget of 0 gives 6 slots, never fewer
@@ -172,10 +182,16 @@ int main(int argc, char **argv) {
         assert(g_ticks > 0 && !g_tick_moved && "the limit did not move inside the forward");
         assert(model_expert_stats(g).pool_bytes == 9 * slot && "the budget asked for in the forward is applied when the decode is done");
         model_free(g);
+        gguf_close(gg);
         model_free(b);
+        gguf_close(gb);
     }
     puts("idle release: governor rules: the minimum is one layer's experts, a release keeps the governor's shrunk size, the governor's door is shut during the release and the regrow");
     model_free(a);
+    gguf_close(ga);
+    free(la);
+    free(lb);
+    free_ref(&c);
 
     // a release inside a decode dies
     int fds[2];

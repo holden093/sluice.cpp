@@ -22,7 +22,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static model *load_synth(const char *path) {
+static model *load_synth(const char *path, gguf **gp) {
     gguf *g = gguf_open(path);
     model_params p = {
         .n_ctx = 64,
@@ -32,6 +32,7 @@ static model *load_synth(const char *path) {
     };
     model *m = model_load(path, g, &p);
     assert(m != NULL);
+    *gp = g;
     /* Enable genuine 3D IMRoPE sections (sum == n_rot / 2 for synth_gguf n_rot = 16 -> half = 8). */
     const int half = m->n_rot / 2;
     assert(half >= 3);
@@ -77,7 +78,8 @@ int main(int argc, char **argv) {
     };
     write_model(path, &c);
 
-    model *m = load_synth(path);
+    gguf *g = NULL;
+    model *m = load_synth(path, &g);
     const int D = model_n_embd(m);
     const int V = model_n_vocab(m);
     const int prefix[3] = { 1, 2, 3 };
@@ -171,6 +173,7 @@ int main(int argc, char **argv) {
     free(lg_lin);
     free(emb);
     model_free(m);
+    gguf_close(g);
     free_ref(&c);
     unlink(path);
     if (own_dir) rmdir(dir);

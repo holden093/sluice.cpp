@@ -128,10 +128,12 @@ static void set_schedule(const int *physical, const int *kind, const int *pass, 
     sched_n = n;
 }
 
-static model *load_with(const char *path, const arch_desc *a) {
+static model *load_with(const char *path, const arch_desc *a, gguf **gp) {
     gguf *g = gguf_open(path);
     model_params p = {.n_ctx = 64, .n_ubatch = 16, .expert_cache_bytes = (size_t)64 << 20, .n_threads = 2, .arch_override = a};
-    return model_load(path, g, &p);
+    model *m = model_load(path, g, &p);
+    if (gp) *gp = g;
+    return m;
 }
 
 static float *decode_all(model *m, const int *tok, const int *batches, int nb) {
@@ -162,6 +164,7 @@ static void test_permutation(const char *dir) {
     write_model(pa, &a);
     // File B stores those weights in the visiting order, kinds GDN, GDN, attention, attention, and is run in plain order.
     cfg b = a;
+    b.emb = b.post_norm = b.out_norm = b.gate_inp = b.gate_e = b.up_e = b.down_e = b.output = NULL;
     b.has_kinds = 1;
     b.has_src = 1;
     const int perm[4] = {0, 2, 1, 3}, kinds_b[4] = {ARCH_KIND_GDN, ARCH_KIND_GDN, ARCH_KIND_ATTN, ARCH_KIND_ATTN};
@@ -175,23 +178,27 @@ static void test_permutation(const char *dir) {
     const int batches[4] = {6, 4, 1, 1}; // a prompt, a second prompt batch on its state, single tokens
     const int pass0[4] = {0, 0, 0, 0}, kinds_a[4] = {ARCH_KIND_GDN, ARCH_KIND_ATTN, ARCH_KIND_GDN, ARCH_KIND_ATTN};
 
+    gguf *ga = NULL, *gb = NULL, *gp = NULL;
     set_schedule(perm, kinds_b, pass0, 4); // A, permuted
-    model *ma = load_with(pa, &test_arch);
+    model *ma = load_with(pa, &test_arch, &ga);
     float *la = decode_all(ma, tok, batches, 4);
     int plain[4] = {0, 1, 2, 3};
     set_schedule(plain, kinds_b, pass0, 4); // B, in its own order
-    model *mb = load_with(pb, &test_arch);
+    model *mb = load_with(pb, &test_arch, &gb);
     float *lb = decode_all(mb, tok, batches, 4);
     same_bits("permuted schedule against the same weights stored in that order", la, lb, model_n_vocab(ma));
     set_schedule(plain, kinds_a, pass0, 4); // A in plain order
-    model *mp = load_with(pa, &test_arch);
+    model *mp = load_with(pa, &test_arch, &gp);
     float *lp = decode_all(mp, tok, batches, 4);
     int differ = 0;
     for (int i = 0; i < model_n_vocab(ma); i++) differ += memcmp(&la[i], &lp[i], 4) != 0;
     assert(differ > 0); // the schedule changes the result
     printf("schedule: permuted order 0,2,1,3 (kinds GDN, GDN, attention, attention) is bit-identical to the same weights stored in that order; %d of %d logits differ from plain order\n", differ, model_n_vocab(ma));
-    model_free(ma); model_free(mb); model_free(mp);
+    model_free(ma); gguf_close(ga);
+    model_free(mb); gguf_close(gb);
+    model_free(mp); gguf_close(gp);
     free(la); free(lb); free(lp);
+    free_ref(&a); free_ref(&b);
 }
 
 // Runs this program again as `--xxx-child PATH [ARG]` with stderr captured in out; returns the wait status.
@@ -267,7 +274,10 @@ int main(int argc, char **argv) {
         else set_schedule(phys3, kind_attn, pass3, 3);
         test_arch = arch_qwen4exp;
         test_arch.build_schedule = build_test_schedule;
-        load_with(argv[2], &test_arch);
+        gguf *g = NULL;
+        model *m = load_with(argv[2], &test_arch, &g);
+        model_free(m);
+        gguf_close(g);
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "--gpu-child")) {

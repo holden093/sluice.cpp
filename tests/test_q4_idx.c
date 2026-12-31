@@ -70,12 +70,34 @@ static layer make_layer(void) {
     return l;
 }
 
+static void free_model(model *m) {
+    if (m->attn_scores) {
+        for (int i = 0; i < m->n_threads; i++) free(m->attn_scores[i]);
+        free(m->attn_scores);
+    }
+    free(m->rope_table);
+    if (m->pool) pool_destroy(m->pool);
+    if (m->arena) munmap(m->arena, m->arena_cap);
+    free(m);
+}
+
+static void free_layer(layer *l) {
+    free((void *)l->idx_k.data);
+    free((void *)l->idx_q.data);
+    free(l->idx_q_norm);
+    free(l->idx_k_norm);
+}
+
 static slot_state make_slot(model *m) {
     slot_state s;
     memset(&s, 0, sizeof s);
     s.kind = ARCH_KIND_ATTN;
     state_ops_for(ARCH_KIND_ATTN)->alloc(m, &s);
     return s;
+}
+
+static void free_slot(model *m, slot_state *s) {
+    state_ops_for(ARCH_KIND_ATTN)->free(m, s);
 }
 
 // ---- the formulas in double --------------------------------------------------------------------------------------------------------------------------------
@@ -269,6 +291,10 @@ static void test_indexer(void) {
     CHECK(!memcmp(cp.idx_pool, fresh.idx_pool, (size_t)(NTOK / C) * DIM * 2), "cells copied into another slot: the pooled keys are made again identically");
     CHECK(ops->cell_bytes(m) == 2 * 2 * 64 * 2 + DIM * 2, "a cell holds the K and V of the layer and the raw indexer key: %zu bytes", ops->cell_bytes(m));
     printf("indexer: %d tokens (%d sparse), pooled keys, selection, split batches, rollback, cell copy\n", NTOK, n_sparse);
+    free(x); free(cnt0); free(cells0); free(pool0); free(x2); free(cell); free(x3);
+    free_slot(m, &st); free_slot(m, &sp); free_slot(m, &fresh); free_slot(m, &cp);
+    free_layer(&l);
+    free_model(m);
 }
 
 // ---- the gathered attention --------------------------------------------------------------------------------------------------------------------------------
@@ -325,6 +351,9 @@ static void test_scan(void) {
     CHECK(worst <= 1e-4 * mx, "the gathered scan against its formula: max difference %.3e, largest %.3e", worst, mx);
     CHECK(memcmp(sub, dense, sizeof sub) != 0, "a subset is not the dense result");
     printf("gathered attention: the list of all cells is the dense scan; a subset within %.2e of %.2e\n", worst, mx);
+    free(kf); free(vf);
+    free_slot(m, &st);
+    free_model(m);
 }
 
 int main(void) {

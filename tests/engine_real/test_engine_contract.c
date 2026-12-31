@@ -121,7 +121,7 @@ static void run_turn(engine *e, const engine_request *r0, turnres *o) {
     r.resume = ENG_RESUME_FRESH;
     r.keep = 0;
     o->start_rc = engine_start(e, &r);
-    if (o->start_rc) return;
+    if (o->start_rc) { free(t.p); return; }
     engine_event ev;
     for (;;) {
         next(e, &ev);
@@ -136,6 +136,7 @@ static void run_turn(engine *e, const engine_request *r0, turnres *o) {
             o->n_slot = ev.n_slot_tokens;
             o->slot = dupt(ev.slot_tokens, ev.n_slot_tokens);
             if (ev.error_message) snprintf(o->err, sizeof o->err, "%s", ev.error_message);
+            free(t.p);
             return;
         }
     }
@@ -160,7 +161,10 @@ static int t_tokens_count_key(ctx *c) {
     // a longer prompt: count equals n_tokens there too
     engine_message m2[] = {system_("Be brief."), user_("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen"), asst_("ok", NULL), user_("and then?")};
     engine_request r2 = mkreq(m2, 4);
+    free(b.p);
     CHECK(!tokenize(c->e, &r2, 5, &b) && b.ok && count_of(c->e, &r2, 6) == b.n, "count != n_tokens for a longer prompt");
+    free(a.p);
+    free(b.p);
     return 0;
 }
 
@@ -193,6 +197,7 @@ static int t_flips(ctx *c) {
     rs2.enable_thinking = 1;
     tokres sys2;
     CHECK(!tokenize(c->e, &rs2, 16, &sys2) && sys2.ok && !same(&sys, &sys2), "another system prompt gives the same tokens");
+    free(base.p); free(on.p); free(off.p); free(sys.p); free(pre.p); free(eff.p); free(sys2.p);
     return 0;
 }
 
@@ -221,6 +226,7 @@ static int t_key_rules(ctx *c) {
     tokres smp2;
     CHECK(!tokenize(c->e, &rt2, 25, &smp2) && !strcmp(smp.key, smp2.key), "the temperature is in the key");
     CHECK(engine_trim_kind(c->e) == ENG_TRIM_POINTS || !c->real, "the capability is not POINTS");
+    free(a.p); free(ad.p); free(ad2.p); free(empty.p); free(smp.p); free(smp2.p);
     return 0;
 }
 
@@ -274,6 +280,7 @@ static int t_tools_render(ctx *c) {
           "thinking on changes how a forced call's answer begins (opener at %lld of %lld, and %lld of %lld)", (long long)at, (long long)forced.n, (long long)at_off, (long long)forced_off.n);
     rf.tool_choice = ENG_TOOL_AUTO;
     CHECK(!tokenize(c->e, &rf, 34, &plain) && plain.ok && forced_off.n > plain.n && forced_off.p[plain.n - 1] == plain.p[plain.n - 1] && count_tok(&forced_off, SV_TOOL_CALL) == count_tok(&plain, SV_TOOL_CALL) + 1, "the forced call is not in the tokens");
+    free(with_calls.p); free(no_tools.p); free(no_calls.p); free(forced.p); free(forced_off.p); free(plain.p);
     return 0;
 }
 
@@ -285,6 +292,7 @@ static int t_reasoning_render(ctx *c) {
     a.enable_thinking = b.enable_thinking = 1;
     tokres ta, tb;
     CHECK(!tokenize(c->e, &a, 40, &ta) && !tokenize(c->e, &b, 41, &tb) && ta.ok && tb.ok && !same(&ta, &tb), "the assistant's reasoning is not in the tokens");
+    free(ta.p); free(tb.p);
     return 0;
 }
 
@@ -324,6 +332,7 @@ static int t_profile_key(ctx *c, const char *path, const char *work) {
     CHECK(!tokenize(c->e, &r, 70, &a) && !tokenize(e2, &r, 71, &b) && a.ok && b.ok);
     CHECK(same(&a, &b), "the other profile changed the tokens of a request that does not use the piece");
     CHECK(strcmp(a.key, b.key), "two profiles share a state key");
+    free(a.p); free(b.p);
     engine_destroy(e2);
     return 0;
 }
@@ -361,7 +370,9 @@ static int t_back_to_back(ctx *c) {
         engine_event ev;
         do next(c->e, &ev);
         while (ev.type != ENG_DONE && ev.type != ENG_ERROR);
+        free(u.p);
     }
+    free(t.p);
     return 0;
 }
 
@@ -385,6 +396,7 @@ static int t_system_messages(ctx *c) {
     CHECK(!tokenize(c->e, &rl, 94, &l) && !tokenize(c->e, &rn, 95, &n) && l.ok && n.ok && l.n > n.n && !same(&l, &n), "a system message after the conversation began is not in the tokens");
     // the earlier prompt is still a prefix of the longer one when the system message comes late
     CHECK(!memcmp(l.p, n.p, (size_t)3 * sizeof *n.p), "the first tokens of the conversation changed");
+    free(a.p); free(j.p); free(o.p); free(s.p); free(l.p); free(n.p);
     return 0;
 }
 
@@ -405,7 +417,7 @@ static int t_extension_thinking(ctx *c) {
         CHECK(t.start_rc == 0 && t.last == ENG_DONE, "turn: start %d: %s", t.start_rc, t.err);
         int has_close = 0;
         for (int64_t i = t.prompt_prompt; i < t.n_slot; i++) has_close |= t.slot[i] == SV_THINK_END;
-        if ((has_close && closed) || (!has_close && open)) continue;
+        if ((has_close && closed) || (!has_close && open)) { free(t.slot); continue; }
         char reasoning[4096], content[4096];
         snprintf(reasoning, sizeof reasoning, "%s", t.reasoning);
         snprintf(content, sizeof content, "%s", t.content);
@@ -427,6 +439,8 @@ static int t_extension_thinking(ctx *c) {
             fprintf(stderr, "7(b) thinking on, no closing tag generated: the re-render diverges at token %lld (prompt %lld + %lld generated), where the template writes the closing tag\n", (long long)d,
                     (long long)t.prompt_prompt, (long long)t.completion);
         }
+        free(t.slot);
+        free(second.p);
     }
     CHECK(closed && open, "the seeds gave %s", closed ? "no answer without a closing tag" : "no answer that closes its thinking");
     return 0;
@@ -458,6 +472,7 @@ static int t_extension(ctx *c) {
     while (d < t.n_slot && d < second.n && t.slot[d] == second.p[d]) d++;
     CHECK(d == t.n_slot, "7(b): the re-render of the engine's own answer differs at token %lld of %lld (slot %lld tokens, next prompt %lld)", (long long)d, (long long)t.n_slot, (long long)t.n_slot, (long long)second.n);
 #endif
+    free(t.slot); free(first.p); free(second.p);
     return 0;
 }
 
@@ -519,6 +534,8 @@ static int t_tokenize_while_turn(ctx *c) {
     engine_real_info_get(c->e, &after);
     CHECK(after.on_worker == 0 && after.on_caller == 0, "tokenizations ran on the worker (%lld) or the caller (%lld)", (long long)after.on_worker, (long long)after.on_caller);
     CHECK(after.pool_threads_seen >= 2 && after.jobs - before.jobs >= N, "the pool: %d threads, %lld jobs", after.pool_threads_seen, (long long)(after.jobs - before.jobs));
+    free(t.p);
+    for (int i = 0; i < N; i++) { free(quiet[i].p); free(got_t[i].p); }
     return 0;
 }
 #endif
@@ -537,6 +554,7 @@ int main(int argc, char **argv) {
             snprintf(path, sizeof path, "%s/synth_q4_single.gguf", work);
             cfg k = {.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .D = 64, .F = 32, .Fs = 32, .vocab_text = 1};
             write_model(path, &k);
+            free_ref(&k);
         }
         engine_real_options o = {.tokenize_threads = 2, .test_ascii_only = 1, .test_delay_ms = 0};
         o.open = (engine_open_opts){.model = path, .no_config = 1, .n_ctx = 1024, .n_ubatch = 16, .n_threads = 2, .gpu = 0, .given = 1u << PK_CACHE_MIB, .flag = {[PK_CACHE_MIB] = 64}};

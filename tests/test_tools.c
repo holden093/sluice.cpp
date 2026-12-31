@@ -642,6 +642,7 @@ static void test_nested_hidden(void) {
             char why[256], cls[64];
             tool_call c = mkcall(tools[t], "path", targets[i], !strcmp(tools[t], "search") ? "text" : NULL, "plain");
             const tool_verdict v = tools_check(&c, why, 256, cls, 64, &last_need);
+            tool_call_free(&c);
             CHECKF(v == TV_ASK && last_need == TA_HIDDEN, "%s %s: verdict %d need %d", tools[t], targets[i], v, last_need);
             int cut;
             char *r = run(tools[t], "path", targets[i], !strcmp(tools[t], "search") ? "text" : NULL, "plain", 0, &cut);

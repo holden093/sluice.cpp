@@ -228,6 +228,24 @@ static model *make_model(const char *table_path, pool *pl) {
     return m;
 }
 
+static void free_model(model *m) {
+    model_q4_ple_pre_free(m);
+    ple_reader_close(m->ple_rd);
+    q4_extra_ops.snap_free(m);
+    layer *l = &m->layers[1];
+    free((void *)l->ple_key.data);
+    free((void *)l->ple_value.data);
+    free(l->ple_conv);
+    free(l->ple_norm_key);
+    free(l->ple_norm_query);
+    free(l->ple_norm_conv);
+    free(m->layers);
+    free(m->kv_tokens);
+    free(m->res);
+    munmap(m->arena, m->arena_cap);
+    free(m);
+}
+
 static double sigmoid(double x) { return 1.0 / (1.0 + exp(-x)); }
 
 // The operator in double precision, whole sequence at once with a zero history: res[t][s][i] += gated + silu(conv).
@@ -352,6 +370,9 @@ static void test_operator(const char *work) {
     }
     q4_extra_ops.snap_free(m);
     printf("operator: history, checkpoint and rollback\n");
+    free(res0); free(ref); free(res); free(whole); free(ck);
+    free_model(m);
+    pool_destroy(pl);
 }
 
 // ---- the read-ahead (N1) -----------------------------------------------------------------------------------------------------------------------------------
@@ -390,6 +411,16 @@ static void rig_open(ahead_rig *r, const char *path) {
     r->want = xmalloc((size_t)AUB * AROW * 4);
     memset(r->a, 0, (size_t)AUB * AROW * 4);
     memset(r->b, 0, (size_t)AUB * AROW * 4);
+}
+
+static void rig_close(ahead_rig *r) {
+    free_model(r->m);
+    free_model(r->ref);
+    pool_destroy(r->pl);
+    pool_destroy(r->pref);
+    free(r->a);
+    free(r->b);
+    free(r->want);
 }
 
 // One batch as q4_run runs it; returns the rows it got.
@@ -764,11 +795,10 @@ static void test_ahead(const char *work) {
         else COUNTS(r2, u0, d0, 1, 0, "9d (SLUICE_PLE_AHEAD=1: on)");
         model_q4_ple_pre_free(r2->m); // on: the second hint's job is dropped here
         COUNTS(r2, u0, d0, k, k, "9d (after the worker is freed)");
-        model_q4_ple_pre_free(r2->ref);
+        rig_close(r2);
     }
 
-    model_q4_ple_pre_free(m);
-    model_q4_ple_pre_free(r->ref);
+    rig_close(r);
     printf("read-ahead: the pairing, the drop and settle rules, the ignored hints, the races, the EOS rule\n");
 }
 

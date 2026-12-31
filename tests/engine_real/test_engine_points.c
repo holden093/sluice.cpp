@@ -952,9 +952,12 @@ int main(int argc, char **argv) {
     snprintf(q4m, sizeof q4m, "%s/pts_q4_mtp.gguf", work);
     cfg k = {.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .D = 64, .F = 32, .Fs = 32, .vocab_text = 1};
     write_model(q4s, &k);
+    free_ref(&k);
     cfg k2 = k;
+    k2.emb = k2.post_norm = k2.out_norm = k2.gate_inp = k2.gate_e = k2.up_e = k2.down_e = k2.output = NULL;
     k2.mtp = 1;
     write_model(q4m, &k2);
+    free_ref(&k2);
     const char *gpu_tiny = getenv("SLUICE_TEST_TINY_QWEN4_GGUF");
     if (gpu_mode && getenv("SLUICE_TEST_POINTS_Q4_MTP")) {
         printf("synthetic qwen4exp GPU MTP requires a .sluice XE2 fixture: skipped\n");

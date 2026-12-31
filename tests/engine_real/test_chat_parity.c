@@ -72,6 +72,7 @@ int main(int argc, char **argv) {
             snprintf(path, sizeof path, "%s/parity_q4_single.gguf", work);
             cfg k = {.n_layer = 4, .n_expert = 6, .n_used = 3, .H = 8, .HK = 2, .Dh = 32, .salt = 5, .D = 64, .F = 32, .Fs = 32, .vocab_text = 1};
             write_model(path, &k);
+            free_ref(&k);
         }
         engine_real_options o = {.tokenize_threads = 2};
         o.open = (engine_open_opts){.model = path, .no_config = 1, .n_ctx = 1024, .n_ubatch = 16, .n_threads = 2, .given = 1u << PK_CACHE_MIB, .flag = {[PK_CACHE_MIB] = 64}};
