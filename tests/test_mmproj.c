@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 /* ---- Tiny GGUF v3 writer for synthetic & refusal tests ---- */
@@ -638,6 +639,7 @@ static void test_synthetic_oracle(int use_bf16) {
         for (int nt = 1; nt <= 4; nt += 3) {
             char err[256];
             mmproj_opts opts = mmproj_opts_default();
+            opts.device = MMPROJ_DEV_CPU;
             opts.n_threads = nt;
             opts.min_pixels = 64;
             opts.max_pixels = 65536;
@@ -678,9 +680,68 @@ static void test_synthetic_oracle(int use_bf16) {
     printf("PASS: synthetic_oracle (%s, 16x16 & 24x16, 1t & 4t)\n", use_bf16 ? "BF16" : "F32");
 }
 
+static void test_npu_api_and_fallback(void) {
+    /* Verify preinit is idempotent and returns 0 or 1 cleanly. */
+    int p1 = mmproj_npu_preinit();
+    int p2 = mmproj_npu_preinit();
+    assert((p1 == 0 || p1 == 1) && p1 == p2);
+    int avail = mmproj_npu_available();
+    assert(avail == 0 || avail == 1);
+
+    /* Synthetic model with explicit MMPROJ_DEV_CPU must stay on CPU even if NPU exists. */
+    syn_cfg cfg = { .n_layer = 2, .D = 16, .n_ff = 32, .n_head = 2, .d_head = 8,
+                    .patch = 4, .merge = 2, .proj = 12, .pos_side = 4, .eps = 1e-6f,
+                    .use_bf16 = 0 };
+    syn_list sl;
+    build_syn_tensors(&cfg, &sl, 0x55667788ull);
+    char tmp[] = "/tmp/test_mmproj_npu_XXXXXX";
+    int fd = mkstemp(tmp);
+    assert(fd >= 0);
+    close(fd);
+    write_syn_gguf(tmp, &cfg, &sl, "clip", "qwen3vl_merger", NULL, NULL);
+
+    char err[256];
+    mmproj_opts opts = mmproj_opts_default();
+    opts.device = MMPROJ_DEV_CPU;
+    opts.cache_dir = "/dev/null/impossible_cache_dir";
+    opts.min_pixels = 64;
+    opts.max_pixels = 65536;
+    mmproj *mp = mmproj_load(tmp, &opts, err, sizeof(err));
+    assert(mp != NULL);
+    assert(strcmp(mmproj_device_name(mp), "cpu") == 0);
+    mmproj_free(mp);
+
+    /* Invalid/readonly cache dir must NOT crash or fail mmproj_load in AUTO mode. */
+    opts.device = MMPROJ_DEV_AUTO;
+    opts.cache_dir = "/dev/null/impossible_cache_dir";
+    mp = mmproj_load(tmp, &opts, err, sizeof(err));
+    assert(mp != NULL);
+    const char *dn = mmproj_device_name(mp);
+    assert(strcmp(dn, "npu") == 0 || strcmp(dn, "cpu") == 0);
+    mmproj_free(mp);
+
+    /* Also exercise mmproj_npu_create with invalid cache dir directly if NPU exists. */
+    if (avail) {
+        mmproj_npu_ctx *nc = mmproj_npu_create("/dev/null/impossible_cache_dir", err, sizeof(err));
+        assert(nc != NULL);
+        mmproj_npu_destroy(nc);
+    }
+
+    sl_free(&sl);
+    unlink(tmp);
+    printf("PASS: npu_api_and_fallback (preinit=%d avail=%d)\n", p1, avail);
+}
+
+static size_t peak_rss_kib(void) {
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    if (getrusage(RUSAGE_SELF, &ru) == 0) return (size_t)ru.ru_maxrss;
+    return 0;
+}
+
 static int run_real(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s --real <mmproj.gguf> <image> [--max-pixels N] [--min-pixels N] [--threads T] [--dump-emb OUT.bin]\n", argv[0]);
+        fprintf(stderr, "usage: %s --real <mmproj.gguf> <image> [--max-pixels N] [--min-pixels N] [--threads T] [--device auto|npu|cpu] [--cache-dir DIR] [--dump-emb OUT.bin]\n", argv[0]);
         return 2;
     }
     const char *mmproj_path = argv[2];
@@ -695,6 +756,14 @@ static int run_real(int argc, char **argv) {
             opts.min_pixels = strtoll(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             opts.n_threads = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
+            opts.cache_dir = argv[++i];
+        } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+            const char *d = argv[++i];
+            if (strcmp(d, "auto") == 0) opts.device = MMPROJ_DEV_AUTO;
+            else if (strcmp(d, "npu") == 0) opts.device = MMPROJ_DEV_NPU;
+            else if (strcmp(d, "cpu") == 0) opts.device = MMPROJ_DEV_CPU;
+            else { fprintf(stderr, "unknown --device '%s'\n", d); return 2; }
         } else if (strcmp(argv[i], "--dump-emb") == 0 && i + 1 < argc) {
             dump_path = argv[++i];
         } else {
@@ -740,9 +809,20 @@ static int run_real(int argc, char **argv) {
     printf("emb: patch=%dx%d grid=%dx%d tokens=%d embd=%d is_mmap=%d mmap_bytes=%zu dev=%s\n",
            emb.patch_w, emb.patch_h, emb.grid_w, emb.grid_h,
            emb.n_tokens, emb.n_embd, emb.is_mmap, emb.mmap_bytes, emb.dev_used);
-    printf("timing: preproc=%.2f ms encode=%.2f ms merge=%.2f ms total=%.2f ms\n",
+    printf("timing: preproc=%.2f ms encode=%.2f ms merge=%.2f ms total=%.2f ms rss_mb=%.1f\n",
            emb.preproc_ms, emb.encode_ms, emb.merge_ms,
-           emb.preproc_ms + emb.encode_ms + emb.merge_ms);
+           emb.preproc_ms + emb.encode_ms + emb.merge_ms,
+           (double)peak_rss_kib() / 1024.0);
+    if (strcmp(emb.dev_used, "npu") == 0) {
+        int64_t bucket = 0;
+        double c_ms = 0.0, r_ms = 0.0, i_ms = 0.0;
+        size_t blob_bytes = 0;
+        int hits = 0, misses = 0;
+        mmproj_npu_last_stats(mp, &bucket, &c_ms, &r_ms, &i_ms, &blob_bytes, &hits, &misses);
+        printf("npu: bucket=%lld chunks=%d hits=%d misses=%d compile=%.2f ms reload=%.2f ms init=%.2f ms blob_mb=%.2f\n",
+               (long long)bucket, hits + misses, hits, misses,
+               c_ms, r_ms, i_ms, (double)blob_bytes / (1024.0 * 1024.0));
+    }
     printf("stats: norm=%.6f mean=%.6f std=%.6f min=%.6f max=%.6f nonfinite=%zu\n",
            norm, mean, std, mn, mx, n_bad);
     printf("first8:");
@@ -772,17 +852,193 @@ static int run_real(int argc, char **argv) {
 
     mmproj_img_emb_free(&emb);
     mmproj_free(mp);
-    return n_bad == 0 ? 0 : 1;
+    return (n_bad == 0 && norm > 0.0) ? 0 : 1;
+}
+
+static int load_slve_ref(const char *path, int32_t hdr[8], float **out_data) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    if (fread(hdr, sizeof(int32_t), 8, fp) != 8 || hdr[0] != 0x45564C53) {
+        fclose(fp);
+        return -1;
+    }
+    if (hdr[1] <= 0 || hdr[2] <= 0) {
+        fclose(fp);
+        return -1;
+    }
+    size_t n_el = (size_t)hdr[1] * (size_t)hdr[2];
+    float *buf = (float *)malloc(n_el * sizeof(float));
+    if (!buf) {
+        fclose(fp);
+        return -1;
+    }
+    if (fread(buf, sizeof(float), n_el, fp) != n_el) {
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+    *out_data = buf;
+    return 0;
+}
+
+static int run_parity(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s --parity <mmproj.gguf> <image> [--max-pixels N] [--min-pixels N] [--ref-emb FILE.bin] [--cache-dir DIR]\n", argv[0]);
+        return 2;
+    }
+    const char *mmproj_path = argv[2];
+    const char *img_path = argv[3];
+    const char *ref_path = NULL;
+    mmproj_opts opts = mmproj_opts_default();
+    opts.device = MMPROJ_DEV_NPU;
+
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--max-pixels") == 0 && i + 1 < argc) {
+            opts.max_pixels = strtoll(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--min-pixels") == 0 && i + 1 < argc) {
+            opts.min_pixels = strtoll(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--ref-emb") == 0 && i + 1 < argc) {
+            ref_path = argv[++i];
+        } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
+            opts.cache_dir = argv[++i];
+        } else {
+            fprintf(stderr, "unknown argument: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    char err[512];
+    mmproj_opts ref_opts = opts;
+    ref_opts.device = MMPROJ_DEV_CPU;
+    float *ref_data = NULL;
+    int32_t ref_hdr[8] = {0};
+    mmproj_img_emb ref_emb;
+    memset(&ref_emb, 0, sizeof(ref_emb));
+
+    if (ref_path) {
+        if (load_slve_ref(ref_path, ref_hdr, &ref_data) != 0) {
+            fprintf(stderr, "failed to load reference embedding '%s'\n", ref_path);
+            return 1;
+        }
+        printf("ref: loaded %s (tokens=%d embd=%d grid=%dx%d patch=%dx%d)\n",
+               ref_path, ref_hdr[1], ref_hdr[2], ref_hdr[4], ref_hdr[3], ref_hdr[6], ref_hdr[5]);
+    } else {
+        mmproj *mp_cpu = mmproj_load(mmproj_path, &ref_opts, err, sizeof(err));
+        if (!mp_cpu) {
+            fprintf(stderr, "CPU mmproj_load failed: %s\n", err);
+            return 1;
+        }
+        if (mmproj_encode_file(mp_cpu, img_path, &ref_emb, err, sizeof(err)) != 0) {
+            fprintf(stderr, "CPU mmproj_encode_file failed: %s\n", err);
+            mmproj_free(mp_cpu);
+            return 1;
+        }
+        ref_hdr[1] = ref_emb.n_tokens;
+        ref_hdr[2] = ref_emb.n_embd;
+        ref_hdr[3] = ref_emb.grid_h;
+        ref_hdr[4] = ref_emb.grid_w;
+        ref_hdr[5] = ref_emb.patch_h;
+        ref_hdr[6] = ref_emb.patch_w;
+        ref_data = ref_emb.data;
+        printf("ref: computed on CPU (tokens=%d embd=%d encode=%.2f ms merge=%.2f ms)\n",
+               ref_emb.n_tokens, ref_emb.n_embd, ref_emb.encode_ms, ref_emb.merge_ms);
+        mmproj_free(mp_cpu);
+    }
+
+    mmproj *mp_npu = mmproj_load(mmproj_path, &opts, err, sizeof(err));
+    if (!mp_npu) {
+        fprintf(stderr, "NPU mmproj_load failed: %s\n", err);
+        if (ref_path) free(ref_data); else mmproj_img_emb_free(&ref_emb);
+        return 1;
+    }
+    assert(strcmp(mmproj_device_name(mp_npu), "npu") == 0);
+
+    mmproj_img_emb got;
+    if (mmproj_encode_file(mp_npu, img_path, &got, err, sizeof(err)) != 0) {
+        fprintf(stderr, "NPU mmproj_encode_file failed: %s\n", err);
+        mmproj_free(mp_npu);
+        if (ref_path) free(ref_data); else mmproj_img_emb_free(&ref_emb);
+        return 1;
+    }
+    assert(strcmp(got.dev_used, "npu") == 0);
+
+    int shape_ok = (got.n_tokens == ref_hdr[1] && got.n_embd == ref_hdr[2] &&
+                    got.grid_h == ref_hdr[3] && got.grid_w == ref_hdr[4] &&
+                    got.patch_h == ref_hdr[5] && got.patch_w == ref_hdr[6]);
+    if (!shape_ok) {
+        fprintf(stderr, "shape mismatch: got tokens=%d embd=%d grid=%dx%d patch=%dx%d, ref tokens=%d embd=%d grid=%dx%d patch=%dx%d\n",
+                got.n_tokens, got.n_embd, got.grid_w, got.grid_h, got.patch_w, got.patch_h,
+                ref_hdr[1], ref_hdr[2], ref_hdr[4], ref_hdr[3], ref_hdr[6], ref_hdr[5]);
+        mmproj_img_emb_free(&got);
+        mmproj_free(mp_npu);
+        if (ref_path) free(ref_data); else mmproj_img_emb_free(&ref_emb);
+        return 1;
+    }
+
+    size_t n_el = (size_t)got.n_tokens * (size_t)got.n_embd;
+    double dot = 0.0, ng2 = 0.0, nr2 = 0.0, diff2 = 0.0;
+    float max_abs = 0.0f;
+    size_t nonfinite = 0;
+    for (size_t i = 0; i < n_el; i++) {
+        float g = got.data[i];
+        float r = ref_data[i];
+        if (!isfinite(g) || !isfinite(r)) { nonfinite++; continue; }
+        double d = (double)g - (double)r;
+        dot += (double)g * (double)r;
+        ng2 += (double)g * (double)g;
+        nr2 += (double)r * (double)r;
+        diff2 += d * d;
+        float ad = fabsf(g - r);
+        if (ad > max_abs) max_abs = ad;
+    }
+    double cos_sim = (ng2 > 0.0 && nr2 > 0.0) ? (dot / (sqrt(ng2) * sqrt(nr2))) : 0.0;
+    double rel_l2 = (nr2 > 0.0) ? sqrt(diff2 / nr2) : 0.0;
+
+    int64_t bucket = 0;
+    double c_ms = 0.0, r_ms = 0.0, i_ms = 0.0;
+    size_t blob_bytes = 0;
+    int hits = 0, misses = 0;
+    mmproj_npu_last_stats(mp_npu, &bucket, &c_ms, &r_ms, &i_ms, &blob_bytes, &hits, &misses);
+
+    printf("emb: patch=%dx%d grid=%dx%d tokens=%d embd=%d dev=%s bucket=%lld\n",
+           got.patch_w, got.patch_h, got.grid_w, got.grid_h,
+           got.n_tokens, got.n_embd, got.dev_used, (long long)bucket);
+    printf("cache: hits=%d misses=%d compile=%.2f ms reload=%.2f ms init=%.2f ms blob_mb=%.2f\n",
+           hits, misses, c_ms, r_ms, i_ms, (double)blob_bytes / (1024.0 * 1024.0));
+    printf("timing: preproc=%.2f ms encode=%.2f ms merge=%.2f ms total=%.2f ms rss_mb=%.1f\n",
+           got.preproc_ms, got.encode_ms, got.merge_ms,
+           got.preproc_ms + got.encode_ms + got.merge_ms,
+           (double)peak_rss_kib() / 1024.0);
+    printf("parity: cosine=%.6f rel_l2=%.6f max_abs=%.6f nonfinite=%zu norm_npu=%.6f norm_ref=%.6f\n",
+           cos_sim, rel_l2, max_abs, nonfinite, sqrt(ng2), sqrt(nr2));
+    printf("first8_npu:");
+    for (int i = 0; i < 8 && (size_t)i < n_el; i++) printf(" %.6f", got.data[i]);
+    printf("\nfirst8_ref:");
+    for (int i = 0; i < 8 && (size_t)i < n_el; i++) printf(" %.6f", ref_data[i]);
+    printf("\n");
+
+    int pass = (nonfinite == 0 && cos_sim >= 0.998);
+    printf("%s: NPU parity (threshold cos >= 0.998, nonfinite == 0)\n", pass ? "PASS" : "FAIL");
+
+    mmproj_img_emb_free(&got);
+    mmproj_free(mp_npu);
+    if (ref_path) free(ref_data); else mmproj_img_emb_free(&ref_emb);
+    return pass ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--real") == 0) {
         return run_real(argc, argv);
     }
+    if (argc >= 2 && strcmp(argv[1], "--parity") == 0) {
+        return run_parity(argc, argv);
+    }
     test_smart_resize();
     test_rope_2d();
     test_refusals();
     test_synthetic_oracle(0);
     test_synthetic_oracle(1);
+    test_npu_api_and_fallback();
     return 0;
 }

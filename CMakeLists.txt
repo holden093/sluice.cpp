@@ -158,8 +158,8 @@ endif()
 set(SLUICE_SOURCES
     src/util.c src/gguf.c src/sluice_fmt.c src/lora.c src/arch.c src/arch_nemochonk.c src/tables.c src/quant.c src/quant_xe2.c src/tokenizer.c src/pretok.c src/pretok_qwen35.c src/pretok_tekken.c
     src/pool.c src/expert_cache.c src/state.c src/model.c src/model_nemochonk.c src/sampler.c src/profile.c src/prompt_cache.c src/governor.c src/mem_gov.c src/term.c src/chat.c src/tools.c src/draft_ctl.c src/steer.c src/cpu_check.c
-    src/vision/mmproj.c src/vision/mmproj_cpu.c)
-set(SLUICE_LIBS m pthread)
+    src/vision/mmproj.c src/vision/mmproj_cpu.c src/vision/ov_ir_vision.c src/vision/vision_npu_dl.c)
+set(SLUICE_LIBS m pthread ${CMAKE_DL_LIBS})
 
 add_library(sluice_yyjson STATIC third_party/yyjson/yyjson.c)
 target_compile_options(sluice_yyjson PRIVATE -w)

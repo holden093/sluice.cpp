@@ -76,8 +76,12 @@ int mmproj_encode_file(mmproj *mp, const char *path,
 
 void mmproj_img_emb_free(mmproj_img_emb *e);
 
-/* Optional NPU runtime pre-initialization hook (stub returning 0 on CPU-only builds). */
+/* Runtime NPU pre-initialization hook (dlopen libze_loader.so.1 + zeInit(0) BEFORE SYCL).
+ * Returns 1 if Level Zero initialized, 0 if unavailable. */
 int mmproj_npu_preinit(void);
+
+/* Returns 1 if a ZE_DEVICE_TYPE_VPU device is discoverable via dlopen, 0 otherwise. */
+int mmproj_npu_available(void);
 
 #ifdef __cplusplus
 }

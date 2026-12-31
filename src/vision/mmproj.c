@@ -56,10 +56,6 @@ mmproj_opts mmproj_opts_default(void) {
     return o;
 }
 
-int mmproj_npu_preinit(void) {
-    return 0;
-}
-
 /* ---- Minimal non-aborting GGUF v3 reader ---- */
 
 typedef struct {
@@ -871,7 +867,22 @@ mmproj *mmproj_load(const char *path, const mmproj_opts *opts, char *err, size_t
         mp->work_pool = pool_create(nt);
     }
 
-    snprintf(mp->dev_name, sizeof(mp->dev_name), "cpu");
+    if (mp->opts.device == MMPROJ_DEV_CPU) {
+        snprintf(mp->dev_name, sizeof(mp->dev_name), "cpu");
+    } else {
+        char nerr[256];
+        mp->npu = mmproj_npu_create(mp->opts.cache_dir, nerr, sizeof(nerr));
+        if (mp->npu) {
+            snprintf(mp->dev_name, sizeof(mp->dev_name), "npu");
+        } else if (mp->opts.device == MMPROJ_DEV_NPU) {
+            mmproj_set_err(err, errsz, "NPU requested but unavailable: %s", nerr);
+            mmproj_free(mp);
+            return NULL;
+        } else {
+            fprintf(stderr, "[mmproj] NPU unavailable (%s); falling back to CPU\n", nerr);
+            snprintf(mp->dev_name, sizeof(mp->dev_name), "cpu");
+        }
+    }
     return mp;
 
 fail:
@@ -883,6 +894,7 @@ fail:
 
 void mmproj_free(mmproj *mp) {
     if (!mp) return;
+    if (mp->npu) mmproj_npu_destroy(mp->npu);
     if (mp->work_pool) pool_destroy(mp->work_pool);
     free(mp->layers);
     free(mp->patch_embd_sum);
@@ -1479,7 +1491,21 @@ int mmproj_encode_rgb(mmproj *mp, const uint8_t *rgb, int w, int h,
     }
     double t1 = now_sec();
 
-    int rc = mmproj_encode_cpu(mp, &pp, out, err, errsz);
+    int rc = 0;
+    if (mp->npu) {
+        char nerr[512];
+        rc = mmproj_npu_encode(mp, &pp, out, nerr, sizeof(nerr));
+        if (rc != 0) {
+            if (mp->opts.device == MMPROJ_DEV_AUTO) {
+                fprintf(stderr, "[mmproj] NPU encode failed (%s); falling back to CPU\n", nerr);
+                rc = mmproj_encode_cpu(mp, &pp, out, err, errsz);
+            } else {
+                mmproj_set_err(err, errsz, "%s", nerr);
+            }
+        }
+    } else {
+        rc = mmproj_encode_cpu(mp, &pp, out, err, errsz);
+    }
     out->preproc_ms = (t1 - t0) * 1000.0;
     mmproj_preproc_free(&pp);
     return rc;

@@ -42,7 +42,7 @@ static void ln_task(void *ctx_, int task, int thread) {
     }
 }
 
-static void layernorm_cpu(pool *p, const float *x, const float *w, const float *b,
+void mmproj_layernorm_cpu(pool *p, const float *x, const float *w, const float *b,
                           float *y, int M, int D, float eps) {
     ln_ctx c = { x, w, b, y, M, D, eps };
     if (p && M >= 8) {
@@ -276,7 +276,7 @@ int mmproj_vit_cpu(const mmproj *mp, const mmproj_preproc *pp, float *vit_out,
         const mmproj_layer *l = &mp->layers[il];
 
         /* LN1 -> QKV */
-        layernorm_cpu(mp->work_pool, vit_out, l->ln1_w, l->ln1_b, norm_buf, n_pos, D, hp->eps);
+        mmproj_layernorm_cpu(mp->work_pool, vit_out, l->ln1_w, l->ln1_b, norm_buf, n_pos, D, hp->eps);
         linear_cpu(mp->work_pool, norm_buf, &l->qkv_w, l->qkv_b, qkv_buf, n_pos, D, 3 * D, 0);
 
         /* 2D Vision RoPE on Q and K */
@@ -304,14 +304,14 @@ int mmproj_vit_cpu(const mmproj *mp, const mmproj_preproc *pp, float *vit_out,
         for (size_t i = 0; i < hidden_el; i++) vit_out[i] += proj_buf[i];
 
         /* LN2 -> FFN up (with GELU) -> FFN down + residual 2 */
-        layernorm_cpu(mp->work_pool, vit_out, l->ln2_w, l->ln2_b, norm_buf, n_pos, D, hp->eps);
+        mmproj_layernorm_cpu(mp->work_pool, vit_out, l->ln2_w, l->ln2_b, norm_buf, n_pos, D, hp->eps);
         linear_cpu(mp->work_pool, norm_buf, &l->ffn_up_w, l->ffn_up_b, ffn_buf, n_pos, D, n_ff, 1);
         linear_cpu(mp->work_pool, ffn_buf, &l->ffn_down_w, l->ffn_down_b, proj_buf, n_pos, n_ff, D, 0);
         for (size_t i = 0; i < hidden_el; i++) vit_out[i] += proj_buf[i];
     }
 
     /* Post-LayerNorm in place (through norm_buf) */
-    layernorm_cpu(mp->work_pool, vit_out, mp->post_ln_w, mp->post_ln_b, norm_buf, n_pos, D, hp->eps);
+    mmproj_layernorm_cpu(mp->work_pool, vit_out, mp->post_ln_w, mp->post_ln_b, norm_buf, n_pos, D, hp->eps);
     memcpy(vit_out, norm_buf, hidden_el * sizeof(float));
 
     free(norm_buf);

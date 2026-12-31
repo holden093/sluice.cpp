@@ -63,6 +63,8 @@ typedef struct {
     int n_pos;
 } mmproj_preproc;
 
+typedef struct mmproj_npu_ctx mmproj_npu_ctx;
+
 struct mmproj {
     mmproj_hparams hp;
     mmproj_opts opts;
@@ -90,6 +92,8 @@ struct mmproj {
 
     mmproj_layer *layers;       /* [n_layer] */
 
+    mmproj_npu_ctx *npu;        /* non-NULL when NPU backend is active */
+
     pool *work_pool;
     int n_threads;
 };
@@ -99,6 +103,58 @@ static inline float mmproj_bf16_to_f32(uint16_t b) {
     float f;
     memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+static inline uint16_t mmproj_f32_to_f16(float f) {
+    uint32_t x = 0;
+    memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x00800000u;
+        const uint32_t shift = (uint32_t)(1 - exp + 13);
+        const uint32_t half = 1u << (shift - 1u);
+        const uint32_t lsb = (mant >> shift) & 1u;
+        return (uint16_t)(sign | ((mant + (half - 1u) + lsb) >> shift));
+    }
+    if (exp >= 31) {
+        if (exp == 143 && mant != 0) return (uint16_t)(sign | 0x7E00u);
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    const uint32_t lsb = (mant >> 13) & 1u;
+    uint32_t h = (mant + 0x0FFFu + lsb) >> 13;
+    if (h >= 0x400u) {
+        h = 0;
+        exp++;
+        if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | h);
+}
+
+static inline float mmproj_f16_to_f32(uint16_t h) {
+    const uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t f = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            f = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x3FFu;
+            f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        f = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    memcpy(&out, &f, 4);
+    return out;
 }
 
 static inline float mmproj_gelu_f32(float x) {
@@ -140,9 +196,21 @@ int mmproj_emb_alloc_mmap(mmproj_img_emb *out, int n_tokens, int n_embd,
                           char *err, size_t errsz);
 
 /* CPU FP32 reference forward helpers (used by Step 1 and as Step 2 NPU fallback). */
+void mmproj_layernorm_cpu(pool *p, const float *x, const float *w, const float *b,
+                          float *y, int M, int D, float eps);
 int mmproj_vit_cpu(const mmproj *mp, const mmproj_preproc *pp, float *vit_out,
                    char *err, size_t errsz);
 int mmproj_merger_cpu(const mmproj *mp, const float *vit_out, int n_pos,
                       float *emb_out, char *err, size_t errsz);
 int mmproj_encode_cpu(mmproj *mp, const mmproj_preproc *pp,
                       mmproj_img_emb *out, char *err, size_t errsz);
+
+/* Pure C11 dlopen NPU 4 backend (vision_npu_dl.c). */
+mmproj_npu_ctx *mmproj_npu_create(const char *cache_dir_override, char *err, size_t errsz);
+void mmproj_npu_destroy(mmproj_npu_ctx *nc);
+int mmproj_npu_encode(mmproj *mp, const mmproj_preproc *pp,
+                      mmproj_img_emb *out, char *err, size_t errsz);
+void mmproj_npu_last_stats(const mmproj *mp, int64_t *bucket_out,
+                           double *compile_ms_out, double *reload_ms_out,
+                           double *init_ms_out, size_t *blob_bytes_out,
+                           int *cache_hits_out, int *cache_misses_out);
