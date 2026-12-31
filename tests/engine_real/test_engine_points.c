@@ -1,4 +1,4 @@
-// Coverage of the equality checks: the synthetic models and tiny-q4k only. A reused turn equals a fresh one only where the batch-size rule holds (docs/dev/sycl-kernels.md, "Batch size and
+// Coverage of the equality checks: the synthetic models and the tiny Qwen4 fixture (tiny-bf16.gguf on CPU; GPU mode awaits a tiny .sluice XE2_* fixture; legacy tiny-q4k.gguf was retired). A reused turn equals a fresh one only where the batch-size rule holds (docs/dev/sycl-kernels.md, "Batch size and
 // bits"): not for DASLab's IQ3 files at batches of 4 or more, and nothing is promised for any file when one way reads 64 or more rows at once on the GPU.
 // M2p-b: the real engine's restore points, resume modes, slot report, cancel and errors, on real forward passes: the two synthetic models (tests/synth_vocab.h) and, when
 // SLUICE_TEST_TINY_QWEN4_GGUF names it, the tiny Qwen4 (docs/dev/testing.md, "Qwen4 tiny"). Requests are made of tokens (engine_start needs only them, the mode and `keep`), built from

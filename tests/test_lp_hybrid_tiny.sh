@@ -14,8 +14,8 @@ build=$(cd "${2:-build}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 bin=$build/sluice_lp
-if [ -z "$tiny" ] || [ ! -f "$tiny/gguf/tiny-q4k.gguf" ] || [ ! -x "$bin" ]; then
-    echo "no tiny Qwen4 set ($tiny) or no sluice_lp (a SYCL build with -DSLUICE_SYCL_TARGET=): skipped"
+if [ -z "$tiny" ] || [ ! -f "$tiny/gguf/tiny-bf16.gguf" ] || [ ! -x "$bin" ]; then
+    echo "no tiny Qwen4 tiny-bf16.gguf ($tiny) or no sluice_lp (a SYCL build with -DSLUICE_SYCL_TARGET=): skipped"
     exit 77
 fi
 tiny=$(cd "$tiny" && pwd)
@@ -47,7 +47,7 @@ run() { # name length batch mode
     SLUICE_TEST_LP_HYBRID=$mode SLUICE_TEST_LP_STATS="$work/$name.stats" \
         SLUICE_TEST_DUMP_IDX="$work/$name.cpu.sel" SLUICE_TEST_DUMP_IDX_SCORES="$work/$name.cpu.scores" \
         SLUICE_TEST_LP_DUMP_IDX="$work/$name.gpu.sel" SLUICE_TEST_LP_DUMP_IDX_SCORES="$work/$name.gpu.scores" \
-        "${engine[@]}" -m "$tiny/gguf/tiny-q4k.gguf" --cpu --tokens "$work/L$len.ids" -n 8 --temp 0 --ignore-eos --draft-max 0 -b "$ub" -c $((len + 64)) --cache-mib 512 \
+        "${engine[@]}" -m "$tiny/gguf/tiny-bf16.gguf" --cpu --tokens "$work/L$len.ids" -n 8 --temp 0 --ignore-eos --draft-max 0 -b "$ub" -c $((len + 64)) --cache-mib 512 \
         --dump-logits "$work/$name.logits" > "$work/$name.out" 2> "$work/$name.err" || { tail -5 "$work/$name.err"; echo "lp_hybrid_tiny: FAIL (sluice_lp $name)"; return 1; }
 }
 judge() { # name

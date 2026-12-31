@@ -8,9 +8,9 @@ tiny=$1
 build=$(cd "${2:-build}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 bin=$build/test_sycl_q4snap
-gguf=$tiny/gguf/tiny-q4k.gguf
+gguf=$tiny/gguf/tiny-bf16.gguf
 if [ ! -f "$gguf" ] || [ ! -x "$bin" ]; then
-    echo "no tiny Qwen4 set or no test_sycl_q4snap: skipped"
+    echo "no tiny Qwen4 tiny-bf16.gguf ($tiny) or no test_sycl_q4snap: skipped"
     exit 77
 fi
 . "$here/isolate_config.sh"

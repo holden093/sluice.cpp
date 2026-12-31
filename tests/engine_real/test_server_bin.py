@@ -5,7 +5,7 @@ Models: the synthetic qwen4exp files (MAKE_SYNTH) and, with SLUICE_TEST_TINY_QWE
 without AVX-VNNI-INT8). Cases: parity turns tools draft text cancel usage speeds options governor idle (all by default).
 With SLUICE_TEST_SERVER_GPU=1 the programs run the GPU path (SERVER and SLUICE may be the OpenCL CPU device builds of cmake/gpu_reach.cmake) on the tiny Qwen4, and the default cases are
 gpu_device gpu_parity gpu_draft gpu_turns gpu_cancel. SLUICE_TEST_SERVER_UBATCH sets -b (the CPU device runs one-row batches only). Exit 77: no GPU, or no tiny set."""
-# Coverage of the reuse-against-fresh equality checks: the synthetic models and tiny-q4k only; they do not hold for every file (docs/dev/sycl-kernels.md, "Batch size and bits").
+# Coverage of the reuse-against-fresh equality checks: the synthetic models and the tiny Qwen4 fixture (tiny-bf16.gguf on CPU; GPU mode awaits a tiny .sluice XE2_* fixture; legacy tiny-q4k.gguf was retired); they do not hold for every file (docs/dev/sycl-kernels.md, "Batch size and bits").
 import atexit, http.client, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time
 
 server_bin, cli_bin, make_synth, chat_turns, work = sys.argv[1:6]
