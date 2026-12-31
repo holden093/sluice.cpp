@@ -220,9 +220,12 @@ def main():
         s.send("a")  # too early
         s.pump(1.0)
         sc = s.screen()
-        for want in ("Run a command", "cat notes.txt | head -1", "Why: The first line is enough.", "Folder: ",
+        for want in ("Run a command", "cat notes.txt | head -1", "Why: The first line is enough.",
                      "Sandbox: ", "[A] approve and run", "[R] reject", "[N] reject with a note"):
             check(want in sc.text(), "not on the card: %r\n%s" % (want, sc.text()))
+        folder_flat = re.sub(r"[\s\u2502|]+", "", sc.text())
+        check(re.search(r"Folder:\s+\S", sc.text()) and ("Folder:" + re.sub(r"\s+", "", project)) in folder_flat,
+              "folder not on the card: %r\n%s" % (project, sc.text()))
         check("done after" not in sc.text() and "[d]" not in sc.text() and "[W]" not in sc.text(), sc.text())
         capture("35-command-card", sc)
         s.send("\r\x1b[200~a\x1b[201~")

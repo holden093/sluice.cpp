@@ -45,26 +45,55 @@ passes() { # name ids ctx args...: the same run with the head's short pass (NAME
 parts() { # the log of a run of p2030 with SLUICE_GPU_PROFILE=2
     python3 -I - "$1" "$(basename "$oracle")" <<'PY' || exit 1
 import re, sys
-want = {"hc_mix": "norm down split up gate_mix combine_norm combine", "deltanet": "wqkv wqkv_gate alpha_beta gate conv gdn norm ssm_out", "moe_experts": "gate_up silu quant down"}
-if not sys.argv[2].endswith("-antirez"): # its mixers and DeltaNet matrices are BF16, which read the float rows: nothing is quantized for them
-    want["hc_mix"] += " quant"
-    want["deltanet"] += " quant_in quant_out"
-want = {"%s.%s" % (s, p) for s, ps in want.items() for p in ps.split()}
+is_antirez = sys.argv[2].endswith("-antirez") # its mixers and DeltaNet matrices are BF16, which read the float rows: nothing is quantized for them
+order = {
+    "hc_mix": ["norm", "down", "split"] + ([] if is_antirez else ["quant"]) + ["up", "gate_mix", "combine_norm", "combine"],
+    "deltanet": ([] if is_antirez else ["quant_in"]) + ["wqkv", "wqkv_gate", "alpha_beta", "gate", "conv", "gdn", "norm"] + ([] if is_antirez else ["quant_out"]) + ["ssm_out"],
+    "moe_experts": ["gate_up", "silu", "quant", "down"],
+}
+bare_stages = {"hc_mix", "deltanet", "attn_qkv_idxq", "moe_route", "moe_experts", "moe_shared"}
+heavy = {"hc_mix.down", "hc_mix.up", "deltanet.wqkv", "deltanet.wqkv_gate", "deltanet.gdn", "deltanet.ssm_out", "moe_experts.gate_up", "moe_experts.down"}
 def fail(why):
     print("q4_gpu_draft_long: FAIL (p2030, SLUICE_GPU_PROFILE=2: %s)" % why)
     sys.exit(1)
 tables = []
 for l in open(sys.argv[1], errors="replace"):
     m = re.match(r"gpu profile q4 batch \d+: pos0=\d+ n=\d+ outputs=\d+, wall ([\d.]+) s ", l)
-    if m: tables.append((float(m[1]), {}))
-    m = re.match(r"  (\S+) +([\d.]+) s +[\d.]+% +\d+ runs$", l)
-    if m and tables: tables[-1][1][m[1]] = float(m[2])
+    if m: tables.append((float(m[1]), []))
+    m = re.match(r"  (\S+) +([\d.]+) s +[\d.]+% +(\d+) runs$", l)
+    if m and tables: tables[-1][1].append((m[1], float(m[2]), int(m[3])))
 if len(tables) != 4: fail("%d tables, not one for each of the 4 batches" % len(tables))
-for i, (wall, rows) in enumerate(tables, 1):
-    have = {r for r in rows if r.split(".")[0] in ("hc_mix", "deltanet", "moe_experts")}
-    if have != want: fail("batch %d: missing %s, not expected %s" % (i, sorted(want - have), sorted(have - want)))
+for i, (wall, entries) in enumerate(tables, 1):
+    names = [nm for nm, _, _ in entries]
+    if len(names) != len(set(names)): fail("batch %d: duplicate row names" % i)
+    bad_bare = sorted(bare_stages & set(names))
+    if bad_bare: fail("batch %d: unexpected bare stage row(s) %s" % (i, bad_bare))
+    rows = {nm: sec for nm, sec, _ in entries}
+    runs = {nm: cnt for nm, _, cnt in entries}
+    for stage, seq in order.items():
+        want_seq = ["%s.%s" % (stage, p) for p in seq]
+        have_seq = [nm for nm in names if nm.split(".")[0] == stage]
+        if have_seq != want_seq:
+            fail("batch %d: %s rows %s, expected order %s" % (i, stage, have_seq, want_seq))
+    hc_n = runs["hc_mix.down"]
+    hc_same = ["hc_mix.%s" % p for p in ("down", "split", "up", "gate_mix") + (() if is_antirez else ("quant",))]
+    if hc_n <= 0 or any(runs[k] != hc_n for k in hc_same):
+        fail("batch %d: inconsistent hc_mix run counts %s" % (i, {k: runs[k] for k in hc_same}))
+    if runs["hc_mix.combine_norm"] + runs["hc_mix.combine"] != hc_n:
+        fail("batch %d: hc_mix.combine_norm (%d) + hc_mix.combine (%d) != %d" % (i, runs["hc_mix.combine_norm"], runs["hc_mix.combine"], hc_n))
+    if not (1 <= runs["hc_mix.norm"] < hc_n):
+        fail("batch %d: hc_mix.norm runs %d out of [1, %d)" % (i, runs["hc_mix.norm"], hc_n))
+    for stage in ("deltanet", "moe_experts"):
+        ks = ["%s.%s" % (stage, p) for p in order[stage]]
+        if len({runs[k] for k in ks}) != 1 or runs[ks[0]] <= 0:
+            fail("batch %d: inconsistent %s run counts %s" % (i, stage, {k: runs[k] for k in ks}))
+    if runs["moe_experts.gate_up"] * 2 != hc_n:
+        fail("batch %d: moe_experts runs (%d) * 2 != hc_mix runs (%d)" % (i, runs["moe_experts.gate_up"], hc_n))
+    zero_heavy = sorted(k for k in heavy if rows[k] <= 0.0)
+    if zero_heavy:
+        fail("batch %d: heavy part(s) reported 0.000 s (misplaced mark?): %s" % (i, zero_heavy))
     if wall <= 0 or abs(sum(rows.values()) - wall) > 0.0005 * (len(rows) + 1) + 1e-9: fail("batch %d: the rows add up to %.3f s, the wall is %.3f s" % (i, sum(rows.values()), wall)) # every number is rounded to 1 ms
-print("q4_gpu_draft_long (p2030): SLUICE_GPU_PROFILE=2: 4 batch tables of %d rows, the names inside the three stages complete" % len(tables[0][1]))
+print("q4_gpu_draft_long (p2030): SLUICE_GPU_PROFILE=2: 4 batch tables of %d rows, the names, order, counts and timings inside the three stages complete" % len(tables[0][1]))
 PY
 }
 drafts() { sed -n 's/^draft  *\([0-9]* drafted, [0-9]* accepted, [0-9]* rounds\).*/\1/p' "$1"; }

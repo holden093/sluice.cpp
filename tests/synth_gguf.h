@@ -51,7 +51,7 @@ SYN uint64_t rng(void) {
 }
 SYN float rnd(void) { return (float)((double)(rng() >> 11) / 9007199254740992.0 * 2.0 - 1.0); } // [-1, 1)
 SYN void seed_name(const char *name, int salt) {
-    uint64_t h = 1469598103934665603ull ^ (uint64_t)salt;
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)salt; // pinned PRNG seed (not an FNV-1a digest): keeps synthetic test weights stable
     for (; *name; name++) h = (h ^ (uint8_t)*name) * 1099511628211ull;
     rng_state = h;
 }

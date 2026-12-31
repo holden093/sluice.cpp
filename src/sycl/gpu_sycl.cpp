@@ -1351,7 +1351,18 @@ int q4_forward(model *m, const int *tokens, int n, int n_output, int pos0, float
     q4_prof_small_end(g, n);
     q4_diag_end(g, n);
     m->n_past = pos0 + n;
-    m->rope_pos = pos0 + n;
+    if (m->mrope_pos3) {
+        int next_rp = m->rope_pos;
+        for (int t = 0; t < n; t++) {
+            const int *rp = m->mrope_pos3 + (size_t)t * 3;
+            if (rp[0] + 1 > next_rp) next_rp = rp[0] + 1;
+            if (rp[1] + 1 > next_rp) next_rp = rp[1] + 1;
+            if (rp[2] + 1 > next_rp) next_rp = rp[2] + 1;
+        }
+        m->rope_pos = next_rp;
+    } else {
+        m->rope_pos = pos0 + n;
+    }
     m->n_kv_valid = m->n_past;
     return 0;
 }

@@ -78,15 +78,15 @@ typedef struct {
     int wrong_weight_type;  // 1: blk.1.ffn_gate_shexp.weight is F32, a type no weight matrix of the model uses
     int mixed;              // 1: a different expert type pair in every layer (so the layers' slot sizes differ) and BF16 where the loader takes it (embedding, n-gram tensors, keys, values)
     int old_types;          // a type that no supported file has in that role: 1: blk.0 gate experts Q3_K; 2: IQ4_NL; 3: blk.3.attn_q IQ2_S; 4: blk.4 (MTP) ffn_gate_shexp IQ2_S
-    int daslab;             // 1 (with mixed): the types of the GSQ-RCO files (Q4.12k-b1): IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_S, IQ1_M and Q4_K experts, IQ4_XS and Q4_K dense matrices
+    int daslab;             // legacy unused option (kept for struct compatibility)
     int spread;             // 1: three files as ggml-org's Q8_0 splits it: part 1 without tensors, the tensors (and the experts of one layer) over parts 2 and 3, the table in part 2
     int bf16;               // 1: the types of Unsloth's UD-Q8_K_XL: BF16 dense matrices (trunk and MTP), Q8_0 experts, BF16 experts in the MTP block, Q8_0 embedding and output
     int single;             // 1: one file, the n-gram table inside it (antirez's layout)
-    int antirez;            // 1: antirez's types: Q4_K experts everywhere, every other matrix BF16 (embedding, output and table too)
-    int nl_output;          // 1: output.weight is IQ4_NL
-    int bf16_expert;        // 1: blk.1.ffn_gate_exps (a trunk layer) is BF16
-    int low_dense;          // 1: blk.1.ffn_gate_shexp.weight is IQ2_S, an expert type in a dense matrix
-    int wrong_role;         // 1: blk.1.ssm_beta_alpha is Q4_K; 2: blk.1.ffn_gate_shexp is IQ4_NL; 3: blk.1.hc_attn_up is BF16; 4: blk.3.attn_k is IQ4_NL; 5: blk.4 (MTP) ffn_gate_shexp is IQ4_NL
+    int antirez;            // legacy unused option (kept for struct compatibility)
+    int nl_output;          // 1: output.weight is IQ4_NL (refused legacy type 20)
+    int bf16_expert;        // 1: blk.1.ffn_gate_exps (a trunk layer) is F16 (1)
+    int low_dense;          // 1: blk.1.ffn_gate_shexp.weight is IQ2_S (refused legacy type 22)
+    int wrong_role;         // 1: blk.1.ssm_beta_alpha is F16 (1); 2: blk.1.ffn_gate_shexp is IQ4_NL (20); 3: blk.1.hc_attn_up is F16 (1); 4: blk.3.attn_k is IQ4_NL (20); 5: blk.4 (MTP) ffn_gate_shexp is IQ4_NL (20)
     int vocab_text; // M2p-a: a byte-level GPT-2 vocabulary of SV_VOCAB tokens (tests/synth_vocab.h) in the file, and the embedding and output tensors that long; 0 (the default): the 40 rows of Q4S_V and no vocabulary text
 } q4opts;
 
@@ -95,7 +95,7 @@ typedef struct { q4t t[256]; int n; q4b data[3]; } q4model;
 
 // the byte j of a tensor of this name: a function of the name, the position and the part's salt
 SQ uint8_t q4byte(const char *name, size_t j) {
-    uint64_t h = 1469598103934665603ull;
+    uint64_t h = 1469598103934665603ull; // pinned PRNG seed (not an FNV-1a digest): m2_server_bin case_turns depends on these weights
     for (const char *p = name; *p; p++) h = (h ^ (uint8_t)*p) * 1099511628211ull;
     h ^= (uint64_t)j * 0x9e3779b97f4a7c15ull;
     h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ull; h ^= h >> 32;

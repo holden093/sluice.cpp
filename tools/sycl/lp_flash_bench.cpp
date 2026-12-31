@@ -205,7 +205,7 @@ int main(int argc, char **argv) {
             std::sort(v.begin(), v.end());
             double sum = 0.0; // of the split partials: shows that the kernel wrote (the lists of 512 cells or more go to ws)
             for (size_t i = 0; i < wsn; i++) sum += ws[i];
-            uint64_t hash = 1469598103934665603ull; // FNV-1a over the bytes of out, then of ws
+            uint64_t hash = 14695981039346656037ull; // FNV-1a over the bytes of out, then of ws
             for (size_t i = 0; i < qn * 4; i++) hash = (hash ^ ((const uint8_t *)out)[i]) * 1099511628211ull;
             for (size_t i = 0; i < wsn * 4; i++) hash = (hash ^ ((const uint8_t *)ws)[i]) * 1099511628211ull;
             printf("RES case=%s keys=%s policy=%s ms_med=%.2f ms_min=%.2f ms_max=%.2f tokens=%d groups16=%ld runs16=%ld run_share=%.3f ws_sum=%.6g out_hash=%016llx\n", c.name.c_str(), gather ? "gather" : "blocks", pol == 0 ? "xmx" : "nomat",

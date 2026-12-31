@@ -568,6 +568,7 @@ static int hash_mode(const char *table_path, bool update, int n_tokens) {
         }
         std::vector<bool> replaced(cases.size(), false);
         for (std::string &ln : lines) {
+            if (ln.empty() || ln[0] == '#') continue;
             char p[32] = "", nm[64] = "", hv[64] = "";
             int tn = 0;
             if (sscanf(ln.c_str(), "%31s %63s %d %63s", p, nm, &tn, hv) == 4 && !strcmp(p, policy) && tn == n) {

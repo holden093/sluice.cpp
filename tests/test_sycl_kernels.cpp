@@ -1010,9 +1010,7 @@ static int check_row_lengths(const bigbufs &bb) {
     return ok;
 }
 
-// ---- Q4.12k-b1: the routed-expert kernels of the low-bit IQ types (IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M) against the CPU's dots, on random blocks: sk_mm_experts and every batch configuration of
-// the type (check_experts), and the few-member kernel (members 1 to 3 a tile). First run on a GPU in Q4.12k-b2; registered as ctest sycl_lowiq. SYCL_LOWIQ=1 runs
-// it first and alone (SYCL_LOWIQ_ONLY=1); the real blocks of both DASLab files are the next step of the test plan (docs/dev/sycl-kernels.md, "Low-bit IQ experts").
+// Removed with legacy low-bit IQ SYCL kernels; kept as a skip stub for the unmigrated main(model) path.
 static int check_lowiq(const bigbufs &) {
     fprintf(stderr, "check_lowiq: skipped (legacy low-bit IQ SYCL kernels removed)\n");
     return 1;
@@ -1299,12 +1297,7 @@ static int check_bf16_path(const bigbufs &) {
     return ok;
 }
 
-// ---- E5.10 scout (SYCL_CHECK_E510_SCOUT=1, timing only): why do the decode's routed-expert kernels read below the bus rate? One decode's gate+up (sk_mm_experts2, 8 members of 8
-// experts, planar IQ3_S) and down (sk_mm_experts, IQ4_XS) on copies of real slots, 37 layers (IQ3_S gate/up, IQ4_XS down), each matrix its own allocation (scattered, as the slots are):
-//   warm    the same layer again and again (what the Y5d timing does: the weights stay in the GPU's caches)
-//   cycle   layer after layer, the weights of 37 layers (about 400 MB) between two uses of one: cold caches, as in a generated token
-// and the dense reference at the same bytes and the same shape of chain: sk_mv on slices of the Q6_K output matrix (a different 7 MB slice every call), plus its size curve, and an
-// almost empty sk_mv for the cost of a launch in a chain.
+// Removed with legacy IQ3_S/Q6_K SYCL kernels; kept as a stub for the unmigrated main(model) path.
 static void scout_e510(model *, const bigbufs &) {
     fprintf(stderr, "scout_e510: removed with legacy IQ3_S/Q6_K SYCL kernels\n");
 }
@@ -2965,10 +2958,7 @@ static int check_y3b(model *m) {
     return ok;
 }
 
-// Y5f: planar IQ3_S routed-expert rows (sk_iq3s_repack, SK_PLANAR). (1) The repack is a permutation and unpack is its exact inverse. (2) Every sk_mm_experts2 /
-// sk_mm_experts_variant call on planar copies of a real layer's gate/up slots writes the same bits as the call on the GGUF-layout slots: the decode (1-3 tokens,
-// the few-member kernel), 70 members of one expert, 300 members of each of three experts, and every configuration up to "expert hybrid" (the pre and fused
-// kernels). (3) The planar path really ran (sk_experts_planar_last), and the GGUF-layout call did not report it.
+// Removed with planar IQ3_S and Q6_K SYCL kernels; kept as skip stubs for the unmigrated main(model) path.
 static int check_y5f(model *, const bigbufs &) {
     fprintf(stderr, "check_y5f: skipped (planar IQ3_S removed)\n");
     return 1;

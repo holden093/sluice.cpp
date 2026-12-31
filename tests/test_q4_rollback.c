@@ -15,6 +15,7 @@
 #include "../src/model.h"
 #include "../src/util.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,7 +66,10 @@ int main(int argc, char **argv) {
     if (argc >= 5) PRE = atoi(argv[4]);
     if (PRE < (gpu ? 8 : 64) || PRE > 4000) { fprintf(stderr, "PRE %d is out of range\n", PRE); return 2; }
     FILE *f = fopen(path, "r");
-    if (!f) die("open %s", path);
+    if (!f) {
+        if (errno == ENOENT) { printf("no %s: skipped\n", path); return 77; }
+        die("open %s", path);
+    }
     int ids[4300], n_ids = 0;
     while (n_ids < 4300 && fscanf(f, "%d", &ids[n_ids]) == 1) n_ids++;
     fclose(f);
