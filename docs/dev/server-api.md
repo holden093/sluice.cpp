@@ -376,7 +376,7 @@ The same rules as for the other endpoints apply: the browser rules and the API k
 
 The token counters grow when a request ends. A request that ends with an error adds nothing.
 
-The values come from the engine. The real engine gives the model file, the context, the speeds, the expert cache, the governor and the restore points, the thinking levels and drafting; it does not yet give GPU values. The program writes the speeds of each request that it began to process to its error output ([the speed of each request](../runbook/server.md#the-speed-of-each-request)).
+The values come from the engine. The real engine gives the model file, the context, the speeds, the expert cache, the governor and the restore points, the thinking levels, drafting, and (on GPU runs, when Intel `xe` DRM sysfs is readable) GPU clock and throttle fields. The program writes the speeds of each request that it began to process to its error output ([the speed of each request](../runbook/server.md#the-speed-of-each-request)).
 
 ## sluice extensions
 
@@ -389,7 +389,7 @@ These endpoints are under `/v1/sluice/`. Other OpenAI-style servers do not have 
 
 The **expert cache** is the memory that holds the most used parts of the model (the experts). The rest stays on the SSD. The server can give this memory back when it is idle, and fill it again later. These are the phases `released` and `growing`.
 
-"Today" means that sluice already has the value, for example in the status bar or in `/stats`, or that the server gives it. "E7" means that E7 adds it. A field that has no value is absent. `sluice-server` sends today: `api_version`, `state`, `model.file`, `context`, `speed` (`generation_live` while an answer is being generated, `generation_last` and `prompt_last` once a phase has completed), `expert_cache` (size, target, hit rate, phase, events), `restore_points`, `governor` and `memory.available_bytes` (with the governor), `thinking`, `drafting` and `queue.waiting`; it does not yet send `model.quantization`, `memory.cgroup_limit_bytes` or `gpu`.
+"Today" means that sluice already has the value, for example in the status bar or in `/stats`, or that the server gives it. "E7" means that E7 adds it. A field that has no value is absent. `sluice-server` sends today: `api_version`, `state`, `model.file`, `context`, `speed` (`generation_live` while an answer is being generated, `generation_last` and `prompt_last` once a phase has completed), `expert_cache` (size, target, hit rate, phase, events), `restore_points`, `governor` and `memory.available_bytes` (with the governor), `gpu` (on GPU runs when Intel `xe` DRM sysfs is readable, rate-limited to at most 2 Hz; omitted on CPU-only runs or when unreadable), `thinking`, `drafting` and `queue.waiting`; it does not yet send `model.quantization` or `memory.cgroup_limit_bytes`.
 
 | Field | Unit | Meaning | When |
 |---|---|---|---|
@@ -414,9 +414,9 @@ The **expert cache** is the memory that holds the most used parts of the model (
 | `restore_points.budget_bytes`, `restore_points.point_bytes` | bytes | The budget in force (`restore_points_mib`, or less when the cache is already at its smallest) and the size of one point. | Today (real engine) |
 | `memory.available_bytes` | bytes | `MemAvailable`: memory that Linux can still give out. | Today |
 | `memory.cgroup_limit_bytes` | bytes | The memory limit of the process group (cgroup). Absent without a limit. | Today inside the program (the memory governor reads it); E7 reports it |
-| `gpu.clock_mhz` | MHz | Clock of the integrated GPU. It has no memory of its own. Absent when not readable. | Today |
-| `gpu.throttled` | true/false | The GPU is slowed down, for example by heat or power. Absent when not readable. | Today |
-| `gpu.throttle_reasons` | text | The reasons that the driver reports. | Today |
+| `gpu.clock_mhz` | MHz | Clock of the integrated GPU (read from Intel `xe` DRM sysfs, rate-limited to at most 2 Hz). It has no memory of its own. Omitted on CPU-only runs or when not readable. | Today |
+| `gpu.throttled` | true/false | The GPU is slowed down, for example by heat or power (Intel `xe` DRM sysfs, rate-limited to at most 2 Hz). Omitted on CPU-only runs or when not readable. | Today |
+| `gpu.throttle_reasons` | text | The reasons that the driver reports (`"none"` when not throttled, or comma-separated active reasons). Omitted on CPU-only runs or when not readable. | Today |
 | `thinking.default` | text | The level for a request without `reasoning_effort`. Absent for a model without levels. | Today |
 | `thinking.levels` | list | The levels that the model has. | Today |
 | `drafting.max` | tokens | Drafting is on: a small part of the model guesses up to this many tokens ahead. The whole `drafting` object is absent when drafting is off. | Today |

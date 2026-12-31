@@ -10,6 +10,7 @@
 
 #include "chat.h"
 #include "gpu.h"
+#include "gpu_sysfs.h"
 #include "lora.h"
 #include "mem_gov.h"
 #include "model.h"
@@ -127,6 +128,8 @@ struct engine {
     int points_peak;        // the most point states that have been alive at once
     size_t point_bytes, budget_bytes;
     atomic_int pts_count;   // for the status: read from the loop thread
+    gpu_sysfs_reader gpu_sysfs;
+    char gpu_reasons_out[128];
     engine_token *bsuf[3];  // the token sequences that end a turn of the template (the profile's user, assistant and system suffix)
     int nbsuf[3], n_bsuf;
     int hw;                 // model_h_width, for drafting
@@ -1394,6 +1397,19 @@ void engine_get_status(engine *e, engine_status *s) {
     s->governor_min_bytes = e->has_gov ? (int64_t)e->gov.min_cache : -1;
     s->gpu_clock_mhz = -1;
     s->gpu_throttled = -1;
+    s->gpu_throttle_reasons = NULL;
+    if (!e->cpu_only) {
+        gpu_sysfs_sample gs;
+        if (gpu_sysfs_read(&e->gpu_sysfs, &gs)) {
+            s->gpu_clock_mhz = gs.clock_mhz;
+            s->gpu_throttled = gs.throttled;
+            if (gs.reasons[0]) {
+                memcpy(e->gpu_reasons_out, gs.reasons, sizeof e->gpu_reasons_out);
+                e->gpu_reasons_out[sizeof e->gpu_reasons_out - 1] = '\0';
+                s->gpu_throttle_reasons = e->gpu_reasons_out;
+            }
+        }
+    }
     s->thinking_default = e->preset_st[0].v[PK_THINK].num != 0 ? "on" : "off";
     s->thinking_levels = (const char *const *)e->levels;
     s->n_thinking_levels = (size_t)e->n_levels;
@@ -1514,6 +1530,7 @@ engine *engine_real_create(const engine_real_options *opt, char *err, size_t err
     }
     pthread_mutex_init(&e->model_mu, NULL);
     pthread_mutex_init(&e->smu, NULL);
+    if (!e->cpu_only) gpu_sysfs_init(&e->gpu_sysfs, getenv("SLUICE_TEST_DRM_ROOT"));
     e->pub.cache_size = e->pub.cache_target = e->pub.mem_available = e->pub.shrinks = e->pub.grows = e->pub.dropped = -1;
     e->pub.hit_rate = -1;
     e->pub.gen_last = e->pub.prompt_last = -1;
@@ -1563,6 +1580,7 @@ void engine_destroy(engine *e) {
     free(e->pts);
     pthread_mutex_destroy(&e->model_mu);
     pthread_mutex_destroy(&e->smu);
+    if (!e->cpu_only) gpu_sysfs_destroy(&e->gpu_sysfs);
     free(e->script);
     for (int i = 0; i < e->n_bsuf; i++) free(e->bsuf[i]);
     free(e->dlogits);
