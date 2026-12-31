@@ -36,13 +36,12 @@ Do not change these without asking the project owner:
 
 ## Current roadmap
 
-- KV cache quantization, to save memory at very long context.
 - Faster prefill for Qwen4 sparse attention (QSA).
 - Longer real-world runs on `sluice-server` and `sluice-agent`.
 
 ## Out of scope for now
 
-Vision encoders, the NPU, multi-GPU setups, and serving multiple concurrent conversations at once.
+NPU prefill offload, multi-GPU setups, and serving multiple concurrent conversations at once. (Vision encoding via `mmproj` on Intel NPU 4 is implemented in `src/vision/`.)
 
 ## Next models
 
