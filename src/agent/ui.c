@@ -86,7 +86,7 @@ typedef struct {
     char state_text[48], thinking_default[40];
     int drawer;                    // the status drawer is open
     int drag_down, drag_moved;
-    char toast[64];
+    char toast[96];
     long long toast_until_ms;
     long long quiet_ms;            // without a key or a reply for this long, the status is asked for less often
     int save_said;                 // the file cannot be written, and the user was told
@@ -1114,7 +1114,11 @@ static void handle_mouse(ui *u, const term_key *tk, int allow_fold) {
                 if (!osc52_encode(txt, tlen, &seq, &seq_len) && seq) {
                     term_wr(seq, seq_len);
                     free(seq);
-                    snprintf(u->toast, sizeof u->toast, "copied %zu bytes", tlen);
+                    char via[32] = "";
+                    if (agent_clipboard_copy(txt, tlen, via, sizeof via) == 0 && via[0])
+                        snprintf(u->toast, sizeof u->toast, "copied %zu bytes (%s)", tlen, via);
+                    else
+                        snprintf(u->toast, sizeof u->toast, "copied %zu bytes (OSC 52 only — install wl-copy/xclip)", tlen);
                     u->toast_until_ms = now_ms() + 2500;
                 }
             }
@@ -2297,8 +2301,12 @@ static void copy_command(ui *u, const char *arg) {
     }
     term_wr(seq, seq_len);
     free(seq);
+    char via[32] = "";
     char msg[96];
-    snprintf(msg, sizeof msg, "copied %zu bytes to clipboard", slen);
+    if (agent_clipboard_copy(src, slen, via, sizeof via) == 0 && via[0])
+        snprintf(msg, sizeof msg, "copied %zu bytes (%s)", slen, via);
+    else
+        snprintf(msg, sizeof msg, "copied %zu bytes (OSC 52 only — install wl-copy/xclip)", slen);
     note(u, TONE_OK, msg);
 }
 

@@ -58,4 +58,11 @@ int extract_last_code_block(const char *text, size_t len, const char **out_start
 // Returns 0 on success (*out malloc'd, caller frees), -1 if empty, -2 if > OSC52_MAX_BYTES, -3 on OOM.
 int osc52_encode(const char *data, size_t len, char **out, size_t *out_len);
 
+// Copy `data[0..len)` to the native system clipboard via wl-copy, xclip, xsel,
+// or distrobox-host-exec when running inside a container.
+// Skipped when SLUICE_AGENT_NO_SYS_CLIPBOARD=1.
+// Returns 0 on success (writing a short helper label such as "wl-copy" or "host wl-copy"
+// to `via[0..via_n)` when non-NULL), or -1 if skipped, unavailable, or failed.
+int agent_clipboard_copy(const char *data, size_t len, char *via, size_t via_n);
+
 #endif

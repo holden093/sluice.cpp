@@ -6,12 +6,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <errno.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "compact.h"
+#include "complete.h"
 #include "endpoint.h"
 #include "history.h"
 #include "prompt.h"
@@ -992,6 +996,137 @@ static void test_images(const char *tmp_profile) {
     remove(fake_png);
 }
 
+static void save_env(const char *name, char *buf, size_t n, int *had) {
+    const char *v = getenv(name);
+    if (v) {
+        *had = 1;
+        snprintf(buf, n, "%s", v);
+    } else {
+        *had = 0;
+        buf[0] = 0;
+    }
+}
+
+static void restore_env(const char *name, const char *buf, int had) {
+    if (had)
+        setenv(name, buf, 1);
+    else
+        unsetenv(name);
+}
+
+static void test_clipboard(const char *scratch) {
+    char orig_path[4096], orig_wd[256], orig_disp[256], orig_skip[64];
+    int had_path = 0, had_wd = 0, had_disp = 0, had_skip = 0;
+    save_env("PATH", orig_path, sizeof orig_path, &had_path);
+    save_env("WAYLAND_DISPLAY", orig_wd, sizeof orig_wd, &had_wd);
+    save_env("DISPLAY", orig_disp, sizeof orig_disp, &had_disp);
+    save_env("SLUICE_AGENT_NO_SYS_CLIPBOARD", orig_skip, sizeof orig_skip, &had_skip);
+
+    char via[32] = "stale";
+    // Empty input is always refused.
+    CHECK(agent_clipboard_copy("", 0, via, sizeof via) == -1 && via[0] == 0);
+
+    // SLUICE_AGENT_NO_SYS_CLIPBOARD=1 skips native clipboard unconditionally.
+    setenv("SLUICE_AGENT_NO_SYS_CLIPBOARD", "1", 1);
+    setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+    via[0] = 'x';
+    via[1] = 0;
+    CHECK(agent_clipboard_copy("hello", 5, via, sizeof via) == -1 && via[0] == 0);
+    unsetenv("SLUICE_AGENT_NO_SYS_CLIPBOARD");
+
+    // Empty PATH with DISPLAY set and no WAYLAND_DISPLAY returns -1 cleanly.
+    // (Only skip host-exec check if host xclip/xsel exist; neither is checked when PATH is empty unless host has them.)
+    if (access("/run/host/usr/bin/xclip", X_OK) != 0 && access("/run/host/usr/bin/xsel", X_OK) != 0) {
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("DISPLAY", ":0", 1);
+        setenv("PATH", "", 1);
+        CHECK(agent_clipboard_copy("hello", 5, via, sizeof via) == -1 && via[0] == 0);
+    }
+
+    // Mock wl-copy in a temp dir: captures stdin and backgrounds a short sleep (stays alive like real wl-copy).
+    char bindir[600], mock_path[640], cap_path[640];
+    snprintf(bindir, sizeof bindir, "%s.clipbin", scratch);
+    snprintf(mock_path, sizeof mock_path, "%s/wl-copy", bindir);
+    snprintf(cap_path, sizeof cap_path, "%s.captured", scratch);
+    remove(cap_path);
+    remove(mock_path);
+    rmdir(bindir);
+    CHECK(mkdir(bindir, 0700) == 0);
+
+    FILE *mf = fopen(mock_path, "w");
+    if (CHECK(mf != NULL)) {
+        fprintf(mf, "#!/bin/sh\nPATH=/usr/bin:/bin\ncat > '%s'\nsleep 1 </dev/null >/dev/null 2>&1 &\nexit 0\n", cap_path);
+        fclose(mf);
+        CHECK(chmod(mock_path, 0700) == 0);
+    }
+
+    setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+    unsetenv("DISPLAY");
+    setenv("PATH", bindir, 1);
+
+    // 512 KiB payload exercises the non-blocking poll + send loop across socket/pipe buffers.
+    const size_t big_n = 512 * 1024;
+    char *big = malloc(big_n);
+    if (CHECK(big != NULL)) {
+        for (size_t i = 0; i < big_n; i++) big[i] = (char)('A' + (int)(i % 26));
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        const int rc = agent_clipboard_copy(big, big_n, via, sizeof via);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const double dt = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        CHECK(rc == 0);
+        CHECK(!strcmp(via, "wl-copy"));
+        CHECK(dt < 1.0);
+
+        // Zero zombies: child1 was reaped immediately inside agent_clipboard_copy.
+        int wst = 0;
+        const pid_t z = waitpid(-1, &wst, WNOHANG);
+        CHECK(z == -1 && errno == ECHILD);
+
+        // Wait briefly for the async mock wl-copy to finish flushing stdin after EOF.
+        int matched = 0;
+        for (int tries = 0; tries < 100 && !matched; tries++) {
+            struct stat st;
+            if (stat(cap_path, &st) == 0 && (size_t)st.st_size == big_n) {
+                FILE *cf = fopen(cap_path, "rb");
+                if (cf) {
+                    char *got = malloc(big_n);
+                    if (got && fread(got, 1, big_n, cf) == big_n && memcmp(got, big, big_n) == 0) matched = 1;
+                    free(got);
+                    fclose(cf);
+                }
+            } else {
+                struct timespec nap = {.tv_sec = 0, .tv_nsec = 20000000};
+                nanosleep(&nap, NULL);
+            }
+        }
+        CHECK(matched == 1);
+        free(big);
+    }
+
+    remove(cap_path);
+    remove(mock_path);
+    rmdir(bindir);
+
+    // Non-executable / bad-shebang wl-copy returns -1 cleanly via the exec status pipe.
+    if (mkdir(bindir, 0700) == 0) {
+        mf = fopen(mock_path, "w");
+        if (mf) {
+            fputs("#!/nonexistent/interpreter_xyz\n", mf);
+            fclose(mf);
+            chmod(mock_path, 0700);
+        }
+        CHECK(agent_clipboard_copy("hello", 5, via, sizeof via) == -1 && via[0] == 0);
+        remove(mock_path);
+        rmdir(bindir);
+    }
+
+    restore_env("PATH", orig_path, had_path);
+    restore_env("WAYLAND_DISPLAY", orig_wd, had_wd);
+    restore_env("DISPLAY", orig_disp, had_disp);
+    restore_env("SLUICE_AGENT_NO_SYS_CLIPBOARD", orig_skip, had_skip);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     test_sse();
@@ -1004,6 +1139,7 @@ int main(int argc, char **argv) {
     test_history(argv[2]);
     test_compact(argv[1], argv[2]);
     test_compact_size();
+    test_clipboard(argv[2]);
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

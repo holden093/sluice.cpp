@@ -260,6 +260,7 @@ Per-model overrides live at `<profiles-dir>/<architecture>/<name>.profile`, wher
 | `SLUICE_AGENT_HOME_READ` | none | Colon-separated paths in home allowed read-only for commands (`--home-read`). |
 | `SLUICE_AGENT_PERSONA` | `gideon` | `gideon` or `none` (`--persona`; ignored by `sluice-cli` / `--chat`). |
 | `SLUICE_AGENT_PROMPT_DIR` | none | Only folder searched for agent prompt files. |
+| `SLUICE_AGENT_NO_SYS_CLIPBOARD` | unset | Set to `1` to skip native clipboard helpers (`wl-copy`, `xclip`, `xsel`, `distrobox-host-exec`) and emit OSC 52 only. |
 
 ## `sluice-download` and config environment variables
 
