@@ -122,7 +122,7 @@ See [Results](docs/results.md) for ranges, per-stage profiles, and conditions, a
 
 ## Acknowledgements
 
-sluice was inspired by [ds4](https://github.com/antirez/ds4) (which inspired `--preload-hot`), [colibri](https://github.com/JustVugg/colibri) (which inspired the tiny-model oracle workflow and `--draft-cost`), and llama.cpp (numerical reference and lookup tables).
+sluice was inspired by [ds4](https://github.com/antirez/ds4) (which inspired `--preload-hot`), [colibri](https://github.com/JustVugg/colibri) (which inspired the tiny-model oracle workflow and `--draft-cost`), [basalt](https://github.com/jesdga95/basalt) (which inspired the embedded web console design and active-experts visualization), and llama.cpp (numerical reference and lookup tables).
 
 ## How it was made
 
