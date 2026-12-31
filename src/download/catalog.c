@@ -1662,12 +1662,3 @@ int dl_config_resolve_path(const char *explicit_path, char *out, size_t out_size
     set_errf(err, err_size, "cannot find config.json");
     return -1;
 }
-
-int dl_config_default_path(char *out, size_t out_size) {
-    int is_explicit = 0;
-    return dl_config_resolve_path(NULL, out, out_size, &is_explicit, NULL, 0);
-}
-
-int dl_catalog_default_path(char *out, size_t out_size) {
-    return dl_config_default_path(out, out_size);
-}

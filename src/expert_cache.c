@@ -166,7 +166,6 @@ static inline uint8_t *slot_ptr(const expert_cache *c, int s) {
     if (!c->shared) return c->mem + (size_t)s * c->slot_bytes;
     return c->piece[s / c->spp] + (size_t)(s % c->spp) * c->slot_bytes;
 }
-uint8_t *ec_slot_ptr(const expert_cache *c, int s) { return slot_ptr(c, s); }
 
 static inline uint64_t align_down(uint64_t v) { return v & ~(uint64_t)(SECTOR - 1); }
 static inline uint64_t align_up(uint64_t v) { return (v + SECTOR - 1) & ~(uint64_t)(SECTOR - 1); }
@@ -1739,7 +1738,7 @@ int ec_expert_map_snapshot(expert_cache *c, ec_expert_snapshot *out, size_t cap,
 }
 
 void ec_memory(const expert_cache *c, uint8_t **base, size_t *bytes, size_t *slot_bytes) {
-    if (c->shared) die("ec_memory: the SYCL expert cache has no single region, use ec_slot_ptr");
+    if (c->shared) die("ec_memory: the SYCL expert cache has no single region");
     *base = c->mem;
     *bytes = (size_t)c->max_slots * c->slot_bytes;
     *slot_bytes = c->slot_bytes;

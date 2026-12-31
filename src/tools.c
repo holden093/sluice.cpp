@@ -67,7 +67,6 @@ void tools_configure(tools_mode mode, const char *root, int max_calls) {
     size_t n = strlen(g_root);
     while (n > 1 && g_root[n - 1] == '/') g_root[--n] = 0;
 }
-tools_mode tools_get_mode(void) { return g_mode; }
 const char *tools_root(void) {
     if (!g_root) tools_configure(g_mode, NULL, g_max_calls);
     return g_root;

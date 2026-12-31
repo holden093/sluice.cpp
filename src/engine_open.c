@@ -12,19 +12,6 @@
 #include <string.h>
 #include <unistd.h>
 
-void engine_apply_machine_keys(engine_machine *m, const cfgvals *cv) {
-#define FREE(k) (cv->v[k].set && !(m->mgiven & (1ULL << (k))))
-    if (FREE(CK_CTX)) m->n_ctx = (int)cv->v[CK_CTX].num;
-    if (FREE(CK_BATCH)) m->n_ubatch = (int)cv->v[CK_BATCH].num;
-    if (FREE(CK_THREADS)) m->n_threads = (int)cv->v[CK_THREADS].num;
-    if (FREE(CK_DEVICE)) m->gpu = !strcmp(cv->v[CK_DEVICE].str, "gpu");
-    if (FREE(CK_NGRAM_TABLE)) m->ngram_table = cv->v[CK_NGRAM_TABLE].str;
-    if (FREE(CK_DRAFT_MODEL)) m->draft_model = cv->v[CK_DRAFT_MODEL].str;
-    if (FREE(CK_RESTORE_POINTS_MIB)) m->restore_points_mib = (int)cv->v[CK_RESTORE_POINTS_MIB].num;
-    if (FREE(CK_CPUS)) m->cpus = cv->v[CK_CPUS].str;
-#undef FREE
-}
-
 int engine_resolve_cpus(const char *cpus_spec, int is_gpu, int req_threads, int *out_cpus, int max_out, int *out_n_threads, char *err, size_t errsz) {
     if (err && errsz) err[0] = 0;
     pool_topo topo;

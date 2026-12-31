@@ -158,7 +158,6 @@ typedef struct {
 void sk_rmsnorm(const sk_rms *p);
 int sk_rmsnorm_variants(void);
 const char *sk_rmsnorm_variant_name(int v);
-int sk_rmsnorm_default(void);
 void sk_rmsnorm_variant(int v, const sk_rms *p);
 // The same, and the rows of y are quantized as sk_quant_q8_0 (32-element blocks):
 // q[row * n + i], d[row * n / 32 + b]. y must be contiguous rows (y_outer == n, inner 1), n % 32 == 0. y is written too.

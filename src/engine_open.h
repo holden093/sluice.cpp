@@ -25,7 +25,6 @@ typedef struct {
     const char *cpus;       // --cpus or config key `cpus` (NULL: discovered defaults)
     const char *draft_model;
 } engine_machine;
-void engine_apply_machine_keys(engine_machine *m, const cfgvals *cv);
 
 // Resolves the CPU list and thread count from cpus_spec (--cpus / config `cpus`), is_gpu, and req_threads (-t / config `threads`, <= 0 for default).
 // Returns 0 on success, or -1 with an error message in err.

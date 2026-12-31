@@ -32,7 +32,6 @@ void draft_ctl_end(draft_ctl *c, int n_draft, int n_accepted, double verify_seco
 
 // For the tests and --stats.
 double draft_ctl_T(const draft_ctl *c, int rows);   // measured or extrapolated seconds of a verify batch of rows (0 until T(1) is measured)
-double draft_ctl_head(const draft_ctl *c);
 int draft_ctl_samples(const draft_ctl *c, int rows);
 // Writes the lines of --stats (T(n) of the sizes measured, acceptance by draft position, depth histogram, plain and probe rounds) into buf; returns the length.
 int draft_ctl_format(const draft_ctl *c, char *buf, size_t cap);

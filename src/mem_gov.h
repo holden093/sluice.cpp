@@ -28,7 +28,7 @@ typedef struct mem_gov {
 
 int mem_gov_log(void); // SLUICE_GOV_LOG
 int mem_gov_idle_log(void); // SLUICE_TEST_IDLE_LOG
-// The default target in GiB of a session that waits for its input (--tui, -i, the server): min(24 GiB, 75 % of RAM or of the cgroup's limit), in the SYCL build on the GPU when no
+// The default target in GiB of a session that waits for its input (the server): min(24 GiB, 75 % of RAM or of the cgroup's limit), in the SYCL build on the GPU when no
 // cache size was chosen; else 0 (no governor).
 double mem_gov_auto_target(int gpu, int cache_given);
 // An explicit target stays inside the cgroup it runs in: 75 % of its limit, with one warning line.

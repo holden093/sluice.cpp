@@ -1281,7 +1281,6 @@ const char *sk_rmsnorm_variant_name(int v) {
     if (v < 0 || v >= N_RMS) die("sycl kernels: rmsnorm layout %d of %d", v, N_RMS);
     return rms_variants[v].name;
 }
-int sk_rmsnorm_default(void) { return 0; }
 
 void sk_rmsnorm_variant(int v, const sk_rms *p) {
     sk_enter("sk_rmsnorm_variant");

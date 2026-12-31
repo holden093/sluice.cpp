@@ -48,15 +48,9 @@ steer_vec *steer_load(const char *path, int n_layer, int n_embd, int mode, int l
 void steer_free(steer_vec *sv);
 
 // Accessors.
-int steer_n_layer(const steer_vec *sv);
-int steer_n_embd(const steer_vec *sv);
 int steer_mode(const steer_vec *sv);
 int steer_format(const steer_vec *sv);
-int steer_site(const steer_vec *sv);
-int steer_layer_first(const steer_vec *sv);
-int steer_layer_last(const steer_vec *sv);
 int steer_active_count(const steer_vec *sv);
-const char *steer_file_sha256(const steer_vec *sv);
 
 // Returns 1 if steering is active for `layer` at `scale`, else 0.
 int steer_layer_active(const steer_vec *sv, int layer, float scale);

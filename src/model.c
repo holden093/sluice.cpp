@@ -1303,9 +1303,7 @@ void model_regrow_cache(model *m) {
 }
 
 int model_cache_released(const model *m) { return m->released; }
-int model_cache_starting(const model *m) { return m->starting; }
 int model_cache_given_back(const model *m) { return m->released && !m->regrowing && !m->starting; }
-size_t model_cache_released_bytes(const model *m) { return m->released_bytes; }
 
 void model_cache_piece_bytes(const model *m, size_t *live_bytes, uint64_t *freed_bytes) {
     *live_bytes = 0;
@@ -3053,12 +3051,7 @@ int model_set_steer(model *m, const char *path, float scale, int mode, int layer
 }
 
 void model_set_steer_scale(model *m, float scale) { m->steer_scale = scale; }
-float model_steer_scale(const model *m) { return m ? m->steer_scale : 0.0f; }
 int model_steer_loaded(const model *m) { return m && m->steer != NULL; }
-void model_steer_fingerprint(const model *m, char out_hex[65]) {
-    if (!m) { out_hex[0] = '\0'; return; }
-    steer_fingerprint(m->steer, m->steer_scale, out_hex);
-}
 void model_steer_fingerprint_at(const model *m, float scale, char out_hex[65]) {
     if (!m) { out_hex[0] = '\0'; return; }
     steer_fingerprint(m->steer, scale, out_hex);

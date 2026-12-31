@@ -37,8 +37,6 @@ int api_wait_ms(const api *a);
 // engine's context limit (the answer is then context_full, not too_large). Over a cap: status 413 (bytes, or tokens when one is given).
 #define API_DEFAULT_PROMPT_BYTES (4 << 20)
 void api_set_limits(api *a, long long max_prompt_bytes, long long max_prompt_tokens);
-// Idle timeout (ms) after which auto-enabled expert telemetry turns off when no stream or poll is active. Default 10000 ms.
-void api_set_expert_idle_ms(api *a, long long ms);
 // Enables or disables serving the embedded web console at / and /web/* (default 1).
 void api_set_web(api *a, int enabled);
 void api_destroy(api *a);

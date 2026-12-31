@@ -198,9 +198,7 @@ void model_regrow_start_to(model *m, size_t max_bytes); // to at most max_bytes 
 void model_regrow_wait(model *m);
 void model_regrow_cache(model *m);
 int model_cache_released(const model *m);   // released and not regrown yet (a regrow that has begun counts: the governor leaves the cache alone)
-int model_cache_starting(const model *m); // the cache started small (model_params.start_cache_bytes) and has not reached its size yet (its growth may be held or under way)
 int model_cache_given_back(const model *m); // given back and its regrow not begun: what the status bar and /stats show
-size_t model_cache_released_bytes(const model *m);
 void model_cache_limits(const model *m, size_t *min_bytes, size_t *max_bytes);
 size_t model_cache_resident(const model *m);
 // Expert cache pieces summed over the caches (SYCL builds with a device; all zero otherwise): live, pending
@@ -261,8 +259,6 @@ void model_dump_kv(const model *m, FILE *out);
 // Passing path == NULL clears steering. Returns 0 on success, -1 with err populated on failure.
 int model_set_steer(model *m, const char *path, float scale, int mode, int layer_first, int layer_last, char *err, size_t errsz);
 void model_set_steer_scale(model *m, float scale);
-float model_steer_scale(const model *m);
 int model_steer_loaded(const model *m);
-void model_steer_fingerprint(const model *m, char out_hex[65]);
 void model_steer_fingerprint_at(const model *m, float scale, char out_hex[65]);
 uint64_t model_steer_fingerprint_u64(const model *m);

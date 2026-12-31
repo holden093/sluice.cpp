@@ -1676,7 +1676,7 @@ static void after_tick(void *ctx, size_t before) {
 static size_t regrow_cap(void *ctx) { return mem_gov_regrow_cap(&((engine *)ctx)->gov); }
 static void regrow_done(void *ctx) { mem_gov_regrow_done(&((engine *)ctx)->gov); }
 
-// The worker waits for a turn. Meanwhile, as --tui does while it waits for a key: a cache that was given back comes back when a request arrives, the hot list is loaded a chunk at a time,
+// The worker waits for a turn. Meanwhile, while it waits for a request: a cache that was given back comes back when a request arrives, the hot list is loaded a chunk at a time,
 // and after idle_release seconds without a request the expert cache is given back. 0: stop the worker.
 static int wait_for_turn(engine *e) {
     model *m = e->o.m;

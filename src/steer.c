@@ -636,15 +636,9 @@ void steer_free(steer_vec *sv) {
     free(sv);
 }
 
-int steer_n_layer(const steer_vec *sv) { return sv ? sv->n_layer : 0; }
-int steer_n_embd(const steer_vec *sv) { return sv ? sv->n_embd : 0; }
 int steer_mode(const steer_vec *sv) { return sv ? sv->mode : STEER_ADD; }
 int steer_format(const steer_vec *sv) { return sv ? sv->format : -1; }
-int steer_site(const steer_vec *sv) { return sv ? sv->site : STEER_SITE_FFN; }
-int steer_layer_first(const steer_vec *sv) { return sv ? sv->layer_first : -1; }
-int steer_layer_last(const steer_vec *sv) { return sv ? sv->layer_last : -1; }
 int steer_active_count(const steer_vec *sv) { return sv ? sv->active_count : 0; }
-const char *steer_file_sha256(const steer_vec *sv) { return sv ? sv->file_sha256_hex : ""; }
 
 int steer_layer_active(const steer_vec *sv, int layer, float scale) {
     if (!sv || scale == 0.0f || layer < 0 || layer >= sv->n_layer) return 0;

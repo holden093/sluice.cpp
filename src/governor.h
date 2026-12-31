@@ -50,7 +50,7 @@ size_t gov_min_cache(size_t model_min, size_t idle_floor, size_t max_cache);
 
 // Starts the governor at `start` (between min_cache and max_cache) instead of at max_cache: it grows from there by its slow steps (GROW_FACTOR every GROW_INTERVAL, after
 // RECOVER_AFTER without pressure) while the system is calm, and ignores PSI stalls alone during a short load grace window (low MemAvailable still shrinks at once).
-// Used by the default governor of --tui and sluice-server (E5.5), so load-time allocation and stalls do not shrink the cache from its starting budget.
+// Used by the default governor of sluice-server (E5.5), so load-time allocation and stalls do not shrink the cache from its starting budget.
 void gov_set_start(governor *g, size_t start, double now); // the wait before the first growth counts from `now`
 
 // Hysteresis for the cache the governor applies (E5.5): the budget jitters by tens of MiB from tick to tick (process memory moves), and every change of the slot limit

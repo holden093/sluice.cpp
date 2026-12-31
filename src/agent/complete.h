@@ -16,7 +16,6 @@ typedef struct {
 } slash_cmd;
 
 // Single source of truth for slash commands (used by autocomplete, /help, and unknown command notice).
-const slash_cmd *agent_slash_cmds(size_t *n);
 const slash_cmd *agent_slash_cmds_mode(size_t *n, int chat_mode);
 // Format the /help viewer text (malloc'd; caller frees).
 char *agent_help_text(void);

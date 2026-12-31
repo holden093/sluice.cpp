@@ -196,8 +196,6 @@ typedef struct {
     uint64_t allocated_by_helpers; // of those, allocated by the allocator threads (a load's pieces are made in parallel, see reserve_fresh), not by the thread that needed them
 } expert_pieces;
 expert_pieces ec_pieces(const expert_cache *c);
-// Address of slot s (any mode). Valid while the slot's piece is live.
-uint8_t *ec_slot_ptr(const expert_cache *c, int s);
 // Pending pieces whose memory the SYCL runtime still resolves, i.e. not yet freed (for tests).
 int ec_pending_unfreed(const expert_cache *c);
 // 1 if p lies inside a live piece that is not pending (any mode: the whole region when not shared).

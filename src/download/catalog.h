@@ -140,12 +140,6 @@ int dl_resolve_entry_path(const dl_catalog *cat, const dl_entry *e, const char *
 int dl_config_resolve_path(const char *explicit_path, char *out, size_t out_size,
                            int *is_explicit, char *err, size_t err_size);
 
-// Convenience wrapper calling dl_config_resolve_path(NULL, ...).
-int dl_config_default_path(char *out, size_t out_size);
-
-// Compatibility alias for callers not yet migrated to dl_config_default_path.
-int dl_catalog_default_path(char *out, size_t out_size);
-
 // Validates a single path segment (no empty, '.', '..', '/', '\', control chars, or leading '-').
 int dl_valid_segment(const char *s);
 

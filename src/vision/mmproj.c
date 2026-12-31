@@ -27,8 +27,6 @@
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #endif
 #define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_THREAD_LOCALS 0
-#undef STBI_NO_THREAD_LOCALS
 #define STBI_ASSERT(x) do { if (!(x)) abort(); } while (0)
 #include "stb_image.h"
 #if defined(__GNUC__) || defined(__clang__)

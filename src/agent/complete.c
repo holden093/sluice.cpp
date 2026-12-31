@@ -55,10 +55,6 @@ const slash_cmd *agent_slash_cmds_mode(size_t *n, int chat_mode) {
     return k_cmds;
 }
 
-const slash_cmd *agent_slash_cmds(size_t *n) {
-    return agent_slash_cmds_mode(n, 0);
-}
-
 char *agent_help_text_mode(int chat_mode) {
     const size_t cap = 2048;
     char *buf = malloc(cap);

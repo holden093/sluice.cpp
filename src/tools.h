@@ -36,7 +36,6 @@ const tool_call *tool_parser_call(const tool_parser *p, int i);
 // ---- configuration (set once by main.c; the interactive modes read it)
 typedef enum { TOOLS_OFF, TOOLS_ASK, TOOLS_AUTO } tools_mode;
 void tools_configure(tools_mode mode, const char *root, int max_calls); // root NULL: the working directory; max_calls < 1: the default (8)
-tools_mode tools_get_mode(void);
 const char *tools_root(void);      // the resolved root, "" when the directory cannot be resolved
 int tools_max_calls(void);
 int tools_active(const settings *st); // mode is not off and the profile supports tools (tool.supported = on and every tool.* key present)

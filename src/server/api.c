@@ -1519,10 +1519,6 @@ void api_set_limits(api *a, long long max_prompt_bytes, long long max_prompt_tok
     a->max_prompt_tokens = max_prompt_tokens > 0 ? max_prompt_tokens : 0;
 }
 
-void api_set_expert_idle_ms(api *a, long long ms) {
-    a->expert_idle_ms = ms > 0 ? ms : EXPERT_IDLE_OFF_MS;
-}
-
 void api_set_web(api *a, int enabled) {
     a->web_enabled = enabled ? 1 : 0;
 }

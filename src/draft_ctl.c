@@ -46,7 +46,6 @@ draft_ctl *draft_ctl_new(int n_max, int cost_model) {
 
 void draft_ctl_free(draft_ctl *c) { free(c); }
 
-double draft_ctl_head(const draft_ctl *c) { return c->head_cnt ? c->head : 0; }
 int draft_ctl_samples(const draft_ctl *c, int rows) { return rows >= 1 && rows <= DRAFT_CTL_MAX + 1 ? c->cnt[rows] : 0; }
 
 // T(rows): measured, else interpolated between the nearest measured sizes, else the line through the last two measured sizes below it, else the prior slope. A batch of more rows never
